@@ -4094,6 +4094,19 @@
         "mobile/src/components/streamContext.ts",
         "src/renderer/src/components/SubagentTranscript.tsx"
       ]
+    },
+    "747": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/browserActivityProjection.test.ts",
+        "src/renderer/src/components/control/browserActivityModel.test.ts",
+        "src/renderer/src/components/ControlStatusBadges.test.tsx"
+      ],
+      "owner": [
+        "src/main/browser/browserActivityProjection.ts",
+        "src/renderer/src/components/control/BrowserActivityPanel.tsx",
+        "src/renderer/src/components/ControlStatusBadges.tsx"
+      ]
     }
   }
 }

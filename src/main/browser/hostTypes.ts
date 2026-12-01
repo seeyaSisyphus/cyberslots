@@ -15,6 +15,8 @@ export interface BrowserHostLike {
   readonly running: boolean;
   /** 进程/连接退出钩子（BrowserService 注入：状态回 off + 会话桶清场）。 */
   setExitHook(fn: () => void): void;
+  /** 可选目标变动同步钩子（Builtin 宿主目标增删/标题/URL 变化时通知服务重算会话投影）。 */
+  setTargetsChangedHook?(fn: (() => void) | null): void;
   /** 懒启动 + 并发去重；返回 CDP 调试端口。 */
   ensure(): Promise<number>;
   /** 关停：受管宿主杀 Chrome；日常宿主只断开（绝不 kill 用户浏览器）。 */

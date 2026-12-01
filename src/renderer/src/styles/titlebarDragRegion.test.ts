@@ -136,6 +136,7 @@ describe('Chromium 152 drag 继承性回归守卫', () => {
   const APP = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
   const NOTIF = readFileSync(resolve(__dirname, '../components/NotificationCenterButton.tsx'), 'utf8');
   const CONTROL = readFileSync(resolve(__dirname, '../components/ControlStatusBadges.tsx'), 'utf8');
+  const BROWSER_PANEL = readFileSync(resolve(__dirname, '../components/control/BrowserActivityPanel.tsx'), 'utf8');
 
   /** 从 className 字面量里抽出含指定定位 token 的类名串。 */
   function positionedClasses(src: string, kind: 'fixed' | 'absolute'): string[] {
@@ -212,6 +213,18 @@ describe('Chromium 152 drag 继承性回归守卫', () => {
     expect(
       noDragClasses.some((cls) => /\bw-72\b/.test(cls)),
       `ControlStatusBadges 面板应带 no-drag + w-72：${noDragClasses.join(' | ')}`,
+    ).toBe(true);
+    const panelClasses = collectClassNames(BROWSER_PANEL).filter((cls) => /\bno-drag\b/.test(cls));
+    expect(
+      panelClasses.some((cls) => /\bw-96\b/.test(cls) && /max-w-\[calc\(100vw-24px\)\]/.test(cls)),
+      `BrowserActivityPanel 面板应带 no-drag + w-96 + 窄窗回退 max-w：${panelClasses.join(' | ')}`,
+    ).toBe(true);
+    const allBrowserPanelClasses = collectClassNames(BROWSER_PANEL);
+    expect(
+      allBrowserPanelClasses.some(
+        (cls) => /\bscroll-quiet\b/.test(cls) && /\boverscroll-contain\b/.test(cls) && /\boverflow-y-auto\b/.test(cls),
+      ),
+      `BrowserActivityPanel 列表滚动容器 className 必须同时包含 overflow-y-auto / scroll-quiet / overscroll-contain：${allBrowserPanelClasses.join(' | ')}`,
     ).toBe(true);
   });
 

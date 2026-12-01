@@ -321,3 +321,42 @@ describe('同 requestId 重复 request（守卫 + 已记录 finding）', () => {
     await expect(first).resolves.toBe(false);
   });
 });
+
+describe('onPendingChange 与 pendingSnapshot（异常隔离）', () => {
+  it('onPendingChange 抛错绝不阻断 timeout / answer 结算与记忆写入，且 pendingSnapshot 返回只读快照', async () => {
+    const onPendingChange = vi.fn(() => {
+      throw new Error('pushState exploded');
+    });
+    const { broker, grants } = harness({ timeoutMs: 500, onPendingChange });
+
+    const p1 = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'browser:p1'),
+      summary: '点击保存',
+      memKey: 's1|tool:click',
+    });
+    expect(broker.pendingSnapshot()).toEqual([
+      {
+        requestId: 'browser:p1',
+        sessionId: 's1',
+        summary: '点击保存',
+        requestedAt: expect.any(Number),
+      },
+    ]);
+
+    expect(broker.answer('browser:p1', 'allow_session')).toBe(true);
+    await expect(p1).resolves.toBe(true);
+    expect(grants.has('s1|tool:click')).toBe(true);
+    expect(broker.pendingSnapshot()).toEqual([]);
+
+    const p2 = broker.request({
+      sessionId: 's2',
+      envelope: envelope('s2', 'browser:p2'),
+      summary: '读取缓冲',
+    });
+    await vi.advanceTimersByTimeAsync(600);
+    await expect(p2).resolves.toBe(false);
+    expect(broker.pendingSnapshot()).toEqual([]);
+    expect(onPendingChange).toHaveBeenCalledTimes(4);
+  });
+});

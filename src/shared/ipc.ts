@@ -12,6 +12,7 @@ import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
   AppSettings,
   BrowserPanelState,
+  BrowserRevealResult,
   ComputerPanelState,
   ContextMenuStatus,
   CompatAuditSnapshot,
@@ -392,6 +393,7 @@ export const IPC = {
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
   browserStop: 'browser:stop',
+  browserRevealSessionPage: 'browser:reveal-session-page',
   // 内置浏览器（WebContentsView dock + 页面批注；与受管浏览器独立域）
   webOpen: 'web:open',
   webClose: 'web:close',
@@ -2279,6 +2281,8 @@ export interface CyberSlotsApi {
   browserEnsure(): Promise<BrowserPanelState>;
   /** 停止受管 Chrome 并释放调试端口。 */
   browserStop(): Promise<void>;
+  /** 只读查看某会话当前/指定浏览器页面（仅 builtin 模式；不改 Agent 动作目标绑定）。 */
+  browserRevealSessionPage(sessionId: string, pageId?: string): Promise<BrowserRevealResult>;
   /** 订阅受管浏览器状态全量推送（main → renderer）。 */
   onBrowserEvent(listener: (state: BrowserPanelState) => void): () => void;
   // --- 受管桌面（computer use；settings.computerUse 开启后可用） ---

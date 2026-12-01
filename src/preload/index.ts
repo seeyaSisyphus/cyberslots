@@ -373,6 +373,7 @@ const api: CyberSlotsApi = {
   browserGetState: () => ipcRenderer.invoke(IPC.browserGetState),
   browserEnsure: () => ipcRenderer.invoke(IPC.browserEnsure),
   browserStop: () => ipcRenderer.invoke(IPC.browserStop),
+  browserRevealSessionPage: (sessionId, pageId) => ipcRenderer.invoke(IPC.browserRevealSessionPage, sessionId, pageId),
   onBrowserEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, state: BrowserPanelState): void => listener(state);
     ipcRenderer.on(IPC.browserEvent, wrapped);

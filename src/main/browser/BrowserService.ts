@@ -23,7 +23,9 @@ import { IPC } from "@shared/ipc";
 import type {
   BrowserActionPreview,
   BrowserPanelState,
+  BrowserRevealResult,
   BrowserServiceStatus,
+  BrowserSessionActivity,
   EngineEventEnvelope,
   EngineId,
   RemoteInputAction,
@@ -106,6 +108,11 @@ import { dismissPendingDialog } from "./inputTools";
 import { approvalDenial } from "./approvalText";
 import { createBrowserHost } from "./hostFactory";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import {
+  BrowserActivityTracker,
+  revealBuiltinSessionPage,
+  sessionActivitiesSignature,
+} from "./browserActivityProjection";
 import {
   NAV_READY_POLL_MS,
   gotoResolvingLostLifecycle,
@@ -266,8 +273,17 @@ export class BrowserService {
     return this.sessionGate.locks;
   }
   /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
-  private readonly acting = new ActingLedger(() => this.pushState());
+  private readonly acting = new ActingLedger(
+    () => this.pushState(),
+    ({ key, active, globalEdge }) => {
+      if (!active) this.activityTracker.clearInFlight(key);
+      if (!globalEdge) this.pushState();
+    },
+  );
   private readonly actionHistory = new BrowserActionHistory(() => this.pushState());
+  /** 多会话活动投影跟踪（首次入桶序 / 在途动作摘要 / 页面标题缓存）。 */
+  private readonly activityTracker = new BrowserActivityTracker();
+  private lastPushedSessionSig = "";
 
   /** MCP loopback 出口与注册面（token/端口/endpoint.json/脚本物化状态唯一持有者）。 */
   private readonly mcp = new McpLoopback({
@@ -290,6 +306,7 @@ export class BrowserService {
     scope: "browser",
     send: (envelope) => this.envelopeRouter.emit(this.target, IPC.engineEvent, envelope),
     grants: this.grants,
+    onPendingChange: () => this.pushState(),
   });
   private sessionInfo: SessionInfoResolver | undefined;
 
@@ -333,9 +350,18 @@ export class BrowserService {
     this.installExitHook(this.host);
   }
 
-  /** 装退出钩子（捕获宿主做身份判定）。 */
+  /** 装退出钩子与 builtin 目标变动同步钩子（捕获宿主做身份判定）。 */
   private installExitHook(host: BrowserHostLike): void {
     host.setExitHook(() => this.onChromeGone(host));
+    host.setTargetsChangedHook?.(() => this.onBuiltinTargetsChanged(host));
+  }
+
+  private onBuiltinTargetsChanged(sourceHost: BrowserHostLike): void {
+    if (sourceHost !== this.host || this.status !== "running" || this.pages.size === 0) return;
+    const sessions = this.buildSessionActivities();
+    const sig = sessionActivitiesSignature(sessions);
+    if (sig === this.lastPushedSessionSig) return;
+    this.pushState(sessions);
   }
 
   attach(target: WebContents): void {
@@ -349,12 +375,28 @@ export class BrowserService {
 
   // ------------------------------------------------------------ 状态面板
 
+  private buildSessionActivities(actions = this.actionHistory.list()): BrowserSessionActivity[] {
+    return this.activityTracker.buildSessions({
+      host: this.host,
+      pages: this.pages,
+      ledger: this.ledger,
+      acting: this.acting,
+      pendingApprovals: this.broker.pendingSnapshot(),
+      actions,
+    });
+  }
+
   getState(): BrowserPanelState {
+    return this.buildState();
+  }
+
+  private buildState(prebuiltSessions?: BrowserSessionActivity[]): BrowserPanelState {
     // 页面信息/截图取「最近一次有工具活动的会话」的桶；桶已回收则不带焦点。
     const focus =
       this.focusSessionId !== undefined
         ? this.pages.get(this.focusSessionId)
         : undefined;
+    const actions = this.actionHistory.list();
     return {
       mode: this.host.mode,
       status: this.status,
@@ -364,21 +406,38 @@ export class BrowserService {
       pageTitle: focus?.pageTitle,
       pageUrl: focus?.pageUrl,
       screenshot: focus?.screenshot,
-      actions: this.actionHistory.list(),
+      actions,
       acting: this.acting.active,
       ...(this.remoteObservers > 0 ? { remoteObservers: this.remoteObservers } : {}),
       error: this.error,
+      sessions: prebuiltSessions ?? this.buildSessionActivities(actions),
     };
   }
 
-  private pushState(): void {
-    if (this.target && !this.target.isDestroyed()) {
-      this.target.send(IPC.browserEvent, this.getState());
-    }
-    if (this.stateListeners.size > 0) {
-      const state = this.getState();
-      const actingSessions = this.acting.activeByKey;
-      for (const cb of this.stateListeners) cb(state, actingSessions);
+  /** 只读查看内置浏览器会话目标页（不改 Agent 动作页绑定）。 */
+  revealSessionPage(sessionId: string, expectedPageId?: string): BrowserRevealResult {
+    return revealBuiltinSessionPage(
+      this.host,
+      this.pages,
+      this.ledger,
+      sessionId,
+      expectedPageId,
+    );
+  }
+
+  private pushState(prebuiltSessions?: BrowserSessionActivity[]): void {
+    try {
+      const state = this.buildState(prebuiltSessions);
+      this.lastPushedSessionSig = sessionActivitiesSignature(state.sessions ?? []);
+      if (this.target && !this.target.isDestroyed()) {
+        this.target.send(IPC.browserEvent, state);
+      }
+      if (this.stateListeners.size > 0) {
+        const actingSessions = this.acting.activeByKey;
+        for (const cb of this.stateListeners) cb(state, actingSessions);
+      }
+    } catch (err) {
+      log.error("browser", "pushState failed", undefined, err);
     }
   }
 
@@ -405,6 +464,8 @@ export class BrowserService {
     if (ref) void dismissPendingDialog(ref);
     this.sessionGate.abort(sessionId); // 代次 +1 + 中止全部在途 execute（含锁等待者）
     this.actionScopes.abort(sessionId, source); // 本会话在途动作立即收口（不等自身超时）
+    this.activityTracker.clearInFlight(sessionId);
+    this.activityTracker.noteTurnEnded(sessionId);
     this.acting.reset(sessionId);
     // 回合结束回收该会话的 agent tab（用户手动打开的 tab 永不触碰）。
     if (isBuiltinHost(this.host)) {
@@ -530,6 +591,7 @@ export class BrowserService {
       const mode = this.settings.get().browserUse.mode ?? "managed";
       if ((this.host.mode ?? "managed") === mode) return;
       await this.scheduleTeardown("宿主模式已切换");
+      this.host.setTargetsChangedHook?.(null);
       this.host.stop();
       this.host = createBrowserHost(this.settings, this.webBrowser);
       this.installExitHook(this.host);
@@ -577,6 +639,8 @@ export class BrowserService {
     life: number,
   ): Promise<BrowserPanelState> {
     const host = this.host;
+    // stop() 会清除 targetsChangedHook，同宿主再次 ensure 时必须重装（幂等）。
+    this.installExitHook(host);
     this.status = "starting";
     this.error = undefined;
     this.pushState();
@@ -662,6 +726,8 @@ export class BrowserService {
     const stops = this.stopCasts([...sessions].filter((sid) => this.screencasts.has(sid)));
     for (const sid of sessions) {
       this.broker.rejectSession(sid); // 断连结算（文案在 execute 侧映射）
+      this.activityTracker.clearInFlight(sid);
+      this.activityTracker.clearSessionError(sid);
       this.acting.reset(sid);
       this.sessionGate.abort(sid);
       this.actionScopes.abort(sid, "disconnected");
@@ -720,6 +786,8 @@ export class BrowserService {
       ...[...this.pages.values()].map((ref) => this.closeIsolatedContexts(ref)),
     ]).then(() => this.closeQuietly(browser, "stop"));
     for (const ref of this.pages.values()) {
+      ref.offPage?.();
+      for (const off of [...(ref.appPageOff?.values() ?? [])]) off();
       disposeIssuesCollector(ref);
       ref.lastPerfReport = undefined;
     }
@@ -739,7 +807,9 @@ export class BrowserService {
     // 在途执行段随浏览器关闭自然失败收尾；未终态写屏障仍由 SessionGate 保留。
     this.sessionGate.clearAll();
     await this.mcp.close();
+    this.host.setTargetsChangedHook?.(null);
     this.host.stop();
+    this.activityTracker.clearAll();
     this.acting.clear();
     this.status = "off";
     this.error = undefined;
@@ -823,6 +893,7 @@ export class BrowserService {
     // 4) 串行锁：不在这里等待在途执行段；清锁登记不等于取消底层动作，
     //    未终态页面屏障仍由 SessionGate 持有到 actionSettled。
     this.sessionGate.clearSession(sessionId);
+    this.activityTracker.forgetSession(sessionId);
     log.info("browser", "session released", { sessionId });
     this.pushState();
   }
@@ -894,7 +965,7 @@ export class BrowserService {
     return { context: ctx, key, ephemeral };
   }
 
-  /** 摘账本活记录：ref 当前持有的页（活动页 + app/builtin 多页）全部标 stale。 */
+  /** 摘账本活记录：ref 当前持有的页（活动页 + app/builtin 多页）全部标 stale（后台托管页交 releaseSession/clearWhere 闭页后再摘）。 */
   private releaseRefPages(ref: PageRef, reason: string): void {
     const pages = new Set<Page>();
     if (ref.page) pages.add(ref.page);
@@ -910,10 +981,11 @@ export class BrowserService {
   }
 
   /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。
-   *  reason 透传账本 stale 文案（断连/会话回收各自的失效说明）。 */
+   *  preserveAlive=true（仅单活动页关闭时）保留仍存活且归属本会话的后台托管页监听。 */
   private resetRef(
     ref: PageRef,
     reason = "页面已关闭或连接已换代",
+    preserveAlive = false,
   ): void {
     resetMockState(ref);
     clearAgentTabClosed(ref);
@@ -937,7 +1009,11 @@ export class BrowserService {
     ref.offPage = undefined;
     ref.appLabel = undefined;
     ref.appConnId = undefined;
-    for (const off of [...(ref.appPageOff?.values() ?? [])]) off();
+    for (const [p, off] of [...(ref.appPageOff?.entries() ?? [])]) {
+      if (!preserveAlive || p.isClosed() || this.ledger.ownerOf(p) === undefined) {
+        off();
+      }
+    }
     ref.appPages.clear();
     ref.builtinPageMeta.clear();
     ref.uidRegistry.clear();
@@ -951,8 +1027,19 @@ export class BrowserService {
   }
 
   /** 页面级 CDP 缓存与 freshness：实现在 pageRuntime.ts 叶子。 */
+  private pageRuntimeHost(): PageRuntimeHost {
+    return {
+      pages: this.pages,
+      ledger: this.ledger,
+      sessionGate: this.sessionGate,
+      focusSessionId: this.focusSessionId,
+      notePageTitle: (page, title) => this.activityTracker.notePageTitle(page, title),
+      pushState: () => this.pushState(),
+    };
+  }
+
   private async getPageCdp(ref: PageRef, page: Page): Promise<CDPSession> {
-    return getRuntimePageCdp(this as unknown as PageRuntimeHost, ref, page);
+    return getRuntimePageCdp(this.pageRuntimeHost(), ref, page);
   }
 
   private dropPageCdp(ref: PageRef): Promise<void> {
@@ -992,21 +1079,44 @@ export class BrowserService {
     return ref;
   }
 
-  /** 挂当前活动页 close/crash 监听（替换旧监听；app/builtin 多页各自挂）。 */
+  /** 为托管页/后台 popup 幂等挂载 close/crash/framenavigated 监听，登记到 ref.appPageOff 统一清理。 */
+  private ensurePageLifecycleWatch(sessionId: string, ref: PageRef, page: Page): void {
+    if (ref.appPageOff?.has(page)) return;
+    const onGone = (): void => this.onPageGone(sessionId, ref, page);
+    const onFrameNavigated = (frame: unknown): void => {
+      if (this.pages.get(sessionId) !== ref) return;
+      if (typeof page.mainFrame === "function" && frame && frame !== page.mainFrame()) return;
+      if (ref.page === page) {
+        this.refreshPageInfoAsync(ref, page, sessionId);
+        return;
+      }
+      if (this.ledger.ownerOf(page) === sessionId) {
+        void this.refreshTrackedPageInfo(ref, page, sessionId);
+      }
+    };
+    const off = (): void => {
+      page.off?.("close", onGone);
+      page.off?.("crash", onGone);
+      page.off?.("framenavigated", onFrameNavigated);
+      ref.appPageOff?.delete(page);
+    };
+    (ref.appPageOff ??= new Map()).set(page, off);
+    page.on("close", onGone);
+    page.on("crash", onGone);
+    page.on("framenavigated", onFrameNavigated);
+  }
+
+  /** 挂当前活动页 dialog 监听（替换旧 dialog 监听）并确保周期监听留在 appPageOff 上。 */
   private watchPage(sessionId: string, ref: PageRef, page: Page): void {
     ref.offPage?.();
     this.pwDebug.ensureAttached(page);
-    const onGone = () => this.onPageGone(sessionId, ref, page);
+    this.ensurePageLifecycleWatch(sessionId, ref, page);
     const onDialog = (dialog: Dialog) => {
       if (this.handledDialogs.has(dialog)) return;
       this.capturePendingDialog(ref, page, dialog);
     };
-    page.on("close", onGone);
-    page.on("crash", onGone);
     page.on("dialog", onDialog);
     ref.offPage = () => {
-      page.off?.("close", onGone);
-      page.off?.("crash", onGone);
       page.off?.("dialog", onDialog);
     };
   }
@@ -1327,7 +1437,9 @@ export class BrowserService {
         void isoMeta.context.close().catch(() => undefined);
       }
     }
+    ref.appPageOff?.get(page)?.();
     const rec = this.ledger.recordOf(page);
+    const ownedBeforeRelease = rec?.owner === sessionId;
     if (rec) {
       if (rec.origin === "builtin") {
         // 跨进程导航会销毁旧 Page 但 tab 仍在：只 release（id 休眠），tab 真消失
@@ -1364,11 +1476,7 @@ export class BrowserService {
         "builtin page closed/crashed, removed from bucket",
         { sessionId, active: wasActive },
       );
-      if (
-        this.pages.get(sessionId) === ref &&
-        this.focusSessionId === sessionId
-      )
-        this.pushState();
+      if (this.pages.get(sessionId) === ref) this.pushState();
       return;
     }
     if (ref.origin === "app") {
@@ -1381,16 +1489,13 @@ export class BrowserService {
           "cdp app page closed/crashed, removed from bucket",
           { sessionId, active: wasActive },
         );
-        if (
-          this.pages.get(sessionId) === ref &&
-          this.focusSessionId === sessionId
-        )
-          this.pushState();
+        if (this.pages.get(sessionId) === ref) this.pushState();
         return;
       }
       // 桶空：落入下面整桶重置
     } else if (ref.page !== page) {
-      return; // 桶已换页/已回收（releaseSession），旧事件不处理
+      if (ownedBeforeRelease && this.pages.get(sessionId) === ref) this.pushState();
+      return; // 桶已换页/已回收或后台托管页已关闭，不破坏当前活动页
     }
     if (ref.origin === "browser" && ref.isolatedContexts?.size) {
       const nextRec = this.ledger
@@ -1398,17 +1503,15 @@ export class BrowserService {
         .find((r) => r.owner === sessionId && r.origin === "browser" && r.page !== page && !(r.page as Page).isClosed());
       if (nextRec) {
         this.bindRefPage(sessionId, ref, nextRec.page as Page, nextRec.ownsPage);
-        if (this.pages.get(sessionId) === ref && this.focusSessionId === sessionId)
-          this.pushState();
+        if (this.pages.get(sessionId) === ref) this.pushState();
         return;
       }
     }
-    this.resetRef(ref);
+    this.resetRef(ref, undefined, true);
     log.info("browser", "session tab closed/crashed, bucket reset", {
       sessionId,
     });
-    if (this.pages.get(sessionId) === ref && this.focusSessionId === sessionId)
-      this.pushState();
+    if (this.pages.get(sessionId) === ref) this.pushState();
   }
 
   private context(): BrowserContext {
@@ -1444,7 +1547,18 @@ export class BrowserService {
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),
       pushState: () => this.pushState(),
       onPageGone: (sessionId, ref, page) => this.onPageGone(sessionId, ref, page),
-      onAdoptPage: (page) => this.pwDebug.ensureAttached(page),
+      onAdoptPage: (page) => {
+        this.pwDebug.ensureAttached(page);
+        const owner = this.ledger.ownerOf(page);
+        const ref = owner ? this.pages.get(owner) : undefined;
+        if (ref) {
+          if (ref.page === page && ref.pageTitle) {
+            this.activityTracker.notePageTitle(page, ref.pageTitle);
+          } else if (ref.page !== page) {
+            void this.refreshPageInfo(ref, page);
+          }
+        }
+      },
       closeQuietly: (browser, what) => this.closeQuietly(browser, what),
     };
   }
@@ -1461,6 +1575,7 @@ export class BrowserService {
   private clearManagedBuckets(reason = "浏览器连接已断开或已换代"): void {
     for (const [sid, ref] of this.pages) {
       if (ref.origin === "app") continue;
+      this.activityTracker.clearInFlight(sid);
       this.resetRef(ref, reason);
       this.pages.delete(sid);
     }
@@ -1586,6 +1701,13 @@ export class BrowserService {
       ensure: () => this.ensure(),
       beginActing: (sessionId) => this.beginActing(sessionId),
       endActing: (sessionId, generation) => this.endActing(sessionId, generation),
+      beginInFlightAction: (sessionId, tool, summary) => {
+        const hadActive = (this.acting.activeByKey.get(sessionId) ?? 0) > 0;
+        const token = this.activityTracker.beginInFlight(sessionId, tool, summary);
+        if (hadActive) this.pushState();
+        return token;
+      },
+      endInFlightAction: (sessionId, token) => this.activityTracker.endInFlight(sessionId, token),
       inspectContextHost: (sessionId) => this.inspectContextHost(sessionId),
       inspectContextSnapshot: (sessionId, toolName, args) =>
         this.inspectContextSnapshot(sessionId, toolName, args),
@@ -1596,8 +1718,8 @@ export class BrowserService {
       requestApproval: (sessionId, def, args, reason, memKey) =>
         this.requestApproval(sessionId, def, args, reason, memKey),
       deniedByApproval: (summary, hint) => this.deniedByApproval(summary, hint),
-      recordAction: (def, summary, ms, ok, error, sessionId) =>
-        this.recordAction(def, summary, ms, ok, error, sessionId),
+      recordAction: (def, summary, ms, ok, error, sessionId, turnStale) =>
+        this.recordAction(def, summary, ms, ok, error, sessionId, turnStale),
       run: (
         sessionId,
         def,
@@ -2271,7 +2393,7 @@ export class BrowserService {
         openerId,
       );
     } else {
-      // 后续 popup：只入账 + 挂 close/crash，不抢 ref.page；关闭时释放账本。
+      // 后续 popup：只入账 + 挂周期监听，不抢 ref.page；关闭或导航时释放账本并刷新面板。
       const rec = this.ledger.bind(popup, {
         origin: "browser",
         ownsPage: this.host.mode === "managed",
@@ -2281,12 +2403,7 @@ export class BrowserService {
       // popup 也可能已被其他会话先认领：绝不把对方页面挂进本会话监听。
       if (rec.owner !== undefined && rec.owner !== sessionId) return;
       if (rec.owner === undefined) this.ledger.claim(rec.id, sessionId);
-      const onGone = (): void => {
-        this.ledger.markStale(rec.id, "页面已关闭");
-        this.ledger.release(popup);
-      };
-      popup.once("close", onGone);
-      popup.once("crash", onGone);
+      this.ensurePageLifecycleWatch(sessionId, ref, popup);
     }
     this.sessionGate.trackPage(sessionId, popup);
     void syncSessionMockRoutesToPage(ref, popup);
@@ -2451,6 +2568,13 @@ export class BrowserService {
     // 完整路径不出主进程（手机端 ActionPreview 渲染 summary，spec §5.8）。
     const approvalText = approvalSummary(def.name, args);
     const preview = await this.buildPreview(def, args, approvalText, sessionId);
+    if (!this.target || this.target.isDestroyed()) {
+      log.warn("browser", "write action denied: approval target destroyed during preview", {
+        tool: def.name,
+        sessionId,
+      });
+      return false;
+    }
     // 卡片选项恒按「无会话记忆」口径取（省略 mode）：能走到这里的 mock_route 要么是
     // 默认档、要么是免审批档下的 fetchReal / Set-Cookie 凭据级规则，两者 memKey 均为
     // undefined（grantKey 不给 mock 归键），给「本会话允许」只会是说了不记的假按钮。
@@ -2500,6 +2624,7 @@ export class BrowserService {
     const approved = this.broker.request({
       sessionId,
       envelope,
+      summary: approvalText,
       memKey,
       grantOnAllow,
     });
@@ -2596,7 +2721,24 @@ export class BrowserService {
 
   /** 页面信息刷新：实现在 pageRuntime.ts 叶子，迟到结果不写回。 */
   private async refreshPageInfo(ref: PageRef, page: Page): Promise<void> {
-    return refreshRuntimePageInfo(this as unknown as PageRuntimeHost, ref, page);
+    await refreshRuntimePageInfo(this.pageRuntimeHost(), ref, page);
+  }
+
+  /** 非活动托管页主框导航后的轻量刷新：URL 变化但标题未变时也补推一次面板状态。 */
+  private async refreshTrackedPageInfo(
+    ref: PageRef,
+    page: Page,
+    sessionId: string,
+  ): Promise<void> {
+    const pushedOnTitle = await refreshRuntimePageInfo(this.pageRuntimeHost(), ref, page);
+    if (
+      !pushedOnTitle &&
+      this.pages.get(sessionId) === ref &&
+      this.ledger.ownerOf(page) === sessionId &&
+      !page.isClosed()
+    ) {
+      this.pushState();
+    }
   }
 
   private refreshPageInfoAsync(
@@ -2605,7 +2747,7 @@ export class BrowserService {
     sessionId: string,
   ): void {
     return refreshRuntimePageInfoAsync(
-      this as unknown as PageRuntimeHost,
+      this.pageRuntimeHost(),
       ref,
       page,
       sessionId,
@@ -2622,7 +2764,9 @@ export class BrowserService {
     ok: boolean,
     error?: string,
     sessionId?: string,
+    turnStale = false,
   ): void {
+    this.activityTracker.noteRecordedOutcome(sessionId, ok, turnStale);
     return this.actionHistory.record(def, summary, durationMs, ok, error, sessionId);
   }
 }
