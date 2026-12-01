@@ -1727,6 +1727,7 @@ export interface MobileOnlyTranslations {
   antigravitySessionSwitchFailed: string;
   antigravitySessionSwitchProMissing: string;
   antigravitySessionSwitchChannelMissing: string;
+  antigravitySessionSwitchModelUnsupported: string;
   antigravitySessionSwitchTierPro: string;
   antigravitySessionSwitchTierFree: string;
   antigravitySessionSwitchNoAccounts: string;

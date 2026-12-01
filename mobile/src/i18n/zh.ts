@@ -1682,6 +1682,7 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   antigravitySessionSwitchFailed: '切换账号失败：{err}',
   antigravitySessionSwitchProMissing: '当前模型需要 Pro 会员',
   antigravitySessionSwitchChannelMissing: '当前账号缺少该模型通道权限',
+  antigravitySessionSwitchModelUnsupported: '当前账号不支持该模型',
   antigravitySessionSwitchTierPro: 'Pro',
   antigravitySessionSwitchTierFree: '免费版',
   antigravitySessionSwitchNoAccounts: '暂无可用切换账号',

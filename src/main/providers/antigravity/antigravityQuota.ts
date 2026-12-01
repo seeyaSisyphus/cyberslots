@@ -1,8 +1,8 @@
 import {
   antigravityChannelForModel,
   antigravityEffectiveQuotaWindows,
-  antigravityModelKey,
   antigravityRequiredQuotaWindows,
+  antigravityUsageModelsInclude,
   type AntigravityAccountQuotaView,
   type AntigravityQuotaChannel as KnownQuotaChannel,
   type AntigravityQuotaModelChannel,
@@ -17,7 +17,7 @@ import type { AntigravityQuotaClassifier } from './ports';
 export type AntigravityQuotaChannel = AntigravityQuotaModelChannel;
 export type AntigravityQuotaWindow = AntigravityQuotaWindowId;
 
-export { antigravityChannelForModel, antigravityRequiredQuotaWindows };
+export { antigravityChannelForModel, antigravityRequiredQuotaWindows, antigravityUsageModelsInclude };
 
 export class AntigravityUsageError extends Error {
   constructor(readonly kind: 'auth-required' | 'restricted' | 'protocol' | 'unavailable', message: string) {
@@ -78,35 +78,6 @@ function parseGroupModelNames(description: string | undefined): string[] | undef
   const tail = current.trim();
   if (tail) items.push(tail);
   return items.length > 0 ? items : undefined;
-}
-
-function normalizedModelTokens(value: string): string[] {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-}
-
-/** 零硬编码：用词元比对判断 `/usage` 某通道的模型清单是否已明确列出目标模型（如 `"Gemini 4 Hydrogen"` ↔ `gemini-4-hydrogen`，`"Claude Opus 4.6"` ↔ `claude-opus-4-6-thinking`）。 */
-export function antigravityUsageModelsInclude(
-  groupModels: Partial<Record<KnownQuotaChannel, readonly string[]>> | undefined,
-  channel: AntigravityQuotaModelChannel,
-  modelId: string | undefined,
-): boolean {
-  if (!groupModels || channel === 'unknown' || !modelId) return false;
-  const list = groupModels[channel];
-  if (!list || list.length === 0) return false;
-  const targetTokens = normalizedModelTokens(antigravityModelKey(modelId));
-  if (targetTokens.length === 0) return false;
-  const targetSet = new Set(targetTokens);
-  for (const entry of list) {
-    const entryTokens = normalizedModelTokens(entry);
-    if (entryTokens.length < 2) continue;
-    if (entryTokens.every((tok) => targetSet.has(tok))) return true;
-  }
-  return false;
 }
 
 /** 从 `agy -p /usage` 的结构化 `groups` 中提取通道模型数量、模型名列表与变更指纹（同通道多组累加不覆写，零硬编码模型名）。 */

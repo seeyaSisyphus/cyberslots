@@ -5,10 +5,9 @@ import {
   ANTIGRAVITY_DEFAULT_SLOTS,
   ANTIGRAVITY_MAX_SLOT_ID,
   ANTIGRAVITY_QUOTA_CHANNELS,
+  antigravityAccountModelBlockReason,
   antigravityEffectiveQuotaWindows,
   antigravityModelKey,
-  antigravityQuotaLacksChannel,
-  antigravityQuotaLacksModelAccess,
   isAntigravityAccountSlot,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountQuotaView,
@@ -70,7 +69,10 @@ import {
   antigravityCatalogKeyForSlot,
   antigravityCatalogSupportsModel,
   configureAntigravityCatalogCache,
+  findAntigravityCatalogDisplayName,
   forgetAntigravityCatalog,
+  getAntigravityCatalog,
+  getAntigravityCatalogTier,
   pruneAntigravityCatalogSlots,
 } from '../../engine/antigravity/antigravityCatalog';
 import { antigravityDiagnostic as diagnostic } from '../../engine/antigravity/antigravityProtocol';
@@ -622,18 +624,24 @@ export class AntigravityAccountPool {
   }
 
   isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean {
-    if (this.isModelKnownUnavailable(slot, modelId)) return true;
     if (!modelId) return false;
-    const catalogSupport = antigravityCatalogSupportsModel(
-      antigravityCatalogKeyForSlot(this.options.cliPath, slot),
-      modelId,
-    );
-    if (catalogSupport === 'no') return true;
+    const catalogKey = antigravityCatalogKeyForSlot(this.options.cliPath, slot);
+    const catalog = getAntigravityCatalog(catalogKey);
+    const tier = catalog?.tier ?? getAntigravityCatalogTier(catalogKey);
     const cached = currentQuota(this.views.get(slot)?.quota ?? this.quotaCache.get(slot), this.now());
-    if (catalogSupport === 'yes') {
-      return antigravityQuotaLacksChannel(cached, antigravityChannelForModel(modelId));
-    }
-    return antigravityQuotaLacksModelAccess(cached, modelId);
+    const unavailable = this.unavailableModels.get(slot);
+    return (
+      antigravityAccountModelBlockReason({
+        modelId,
+        modelDisplayName: findAntigravityCatalogDisplayName(this.options.cliPath, modelId),
+        quota: cached,
+        tier,
+        catalogModels: catalog?.models.map((m) => m.slug),
+        usageModels: this.usageMeta.get(slot)?.groupModels,
+        unavailableModels: unavailable && unavailable.size > 0 ? [...unavailable] : undefined,
+        proDowngraded: this.proDowngraded.has(slot),
+      }) !== undefined
+    );
   }
 
   slotEmail(slot: AntigravityAccountSlotId): string | undefined {
@@ -731,6 +739,7 @@ export class AntigravityAccountPool {
       isSlotProDowngraded: (slot) => this.proDowngraded.has(slot),
       usageGroupModelCounts: (slot) => this.usageMeta.get(slot)?.groupModelCounts,
       usageGroupModels: (slot) => this.usageMeta.get(slot)?.groupModels,
+      modelDisplayName: (modelId) => findAntigravityCatalogDisplayName(this.options.cliPath, modelId),
       isChannelSuspected: (slot, channel) =>
         this.channelHealth.isSuspected(slot, channel, channel, this.now()),
       noteQuotaSuspect: (slot, modelId) => this.noteQuotaSuspect(slot, modelId),
@@ -843,6 +852,27 @@ export class AntigravityAccountPool {
         // （`shouldQuery` 已不再为它发查询，靠 view.status 永远等不到 ready）。
         // 未配置的隔离槽不受影响（保持 `auth-required`，登录入口才不会被这条错误顶掉）。
         const missingCliError = configured && quota === undefined && staleQuota === undefined ? cliMissingError : undefined;
+        const blockedAccount =
+          !configured ||
+          this.loggedOut.has(slot) ||
+          this.restricted(slot) ||
+          (this.authBlocked(slot) && !this.credentialsRefreshedSinceAuthRequired(slot));
+        const catalogKey = antigravityCatalogKeyForSlot(this.options.cliPath, slot);
+        const catalog = !blockedAccount ? getAntigravityCatalog(catalogKey) : undefined;
+        const tier = !blockedAccount ? (catalog?.tier ?? getAntigravityCatalogTier(catalogKey)) : undefined;
+        const catalogModels =
+          catalog && catalog.models.length > 0
+            ? [...new Set(catalog.models.map((m) => antigravityModelKey(m.slug)).filter(Boolean))]
+            : undefined;
+        const rawUsageModels = !blockedAccount && quota ? this.usageMeta.get(slot)?.groupModels : undefined;
+        const usageModels: Partial<Record<KnownQuotaChannel, string[]>> | undefined =
+          rawUsageModels && Object.keys(rawUsageModels).length > 0
+            ? Object.fromEntries(
+                Object.entries(rawUsageModels).map(([ch, list]) => [ch, [...(list ?? [])]]),
+              )
+            : undefined;
+        const rawUnavailable = !blockedAccount ? this.unavailableModels.get(slot) : undefined;
+        const unavailableModels = rawUnavailable && rawUnavailable.size > 0 ? [...rawUnavailable] : undefined;
         return {
           slot,
           isolated: slot !== 1,
@@ -859,6 +889,10 @@ export class AntigravityAccountPool {
           ...(persisted?.cooldownUntil ? { cooldownUntil: persisted.cooldownUntil } : {}),
           ...(persisted?.cooldowns ? { cooldowns: { ...persisted.cooldowns } } : {}),
           ...((this.logins.get(slot)?.state ?? view?.login) ? { login: { ...(this.logins.get(slot)?.state ?? view?.login)! } } : {}),
+          ...(tier ? { tier } : {}),
+          ...(catalogModels && catalogModels.length > 0 ? { catalogModels } : {}),
+          ...(usageModels && Object.keys(usageModels).length > 0 ? { usageModels } : {}),
+          ...(unavailableModels ? { unavailableModels } : {}),
         };
       }),
       queriedAt: this.queriedAt,

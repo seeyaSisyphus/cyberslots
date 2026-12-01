@@ -1686,6 +1686,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   antigravitySessionSwitchFailed: 'Failed to switch account: {err}',
   antigravitySessionSwitchProMissing: 'Current model requires Pro',
   antigravitySessionSwitchChannelMissing: 'Account lacks quota channel for this model',
+  antigravitySessionSwitchModelUnsupported: 'Account does not support this model',
   antigravitySessionSwitchTierPro: 'Pro',
   antigravitySessionSwitchTierFree: 'Free',
   antigravitySessionSwitchNoAccounts: 'No accounts available',

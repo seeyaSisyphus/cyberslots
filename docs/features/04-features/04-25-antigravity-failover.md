@@ -133,7 +133,7 @@
 
 - 通道真源只剩 `gemini` / `thirdParty`（详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17），自动切号 / 快切缓存 / 通道健康 / 发问前预切全部按两通道键记账，不再有「有效通道折叠」。
 - 旧 `accounts.json` 的 `cooldowns.argon` 在加载时取 `max` 并入 `cooldowns.gemini`，升级后不会把「argon 已耗尽」误判成「Gemini 满额」而切回该号。
-- **Pro 门槛不变**：`antigravityModelRequiresPro` 仍把 `argon` / `hydrogen` / `orchestrator` 系列判为 Pro 模型；`antigravityQuotaHasProChannels` 现在等价于「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不能承接 Pro 模型）。
+- **Pro 门槛不变**：`antigravityModelRequiresPro` 此时仍把 `argon` / `hydrogen` / `orchestrator` 系列判为 Pro 模型（**2026-12-01 起改判：`hydrogen` / `flash` 降为基础模型，`neon` / `carbon` 纳入高阶，见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §22**）；`antigravityQuotaHasProChannels` 现在等价于「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不能承接 Pro 模型）。
 - **切号门槛不变**：仍是「硬错误 + `/usage` 坐实」双证据，`antigravityAutoSwitch` 默认关闭、风险自担的口径与文案一字不动。
 
 ## 2026-11-26：第三方模型 `Third-party quota reached` 模板纳入硬额度识别（XAgent 不再断线）

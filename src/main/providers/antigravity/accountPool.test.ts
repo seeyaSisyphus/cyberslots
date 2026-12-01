@@ -1786,8 +1786,9 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     slot1Downgraded = true;
 
     // 上游只报了额度错误（未显式标 model-unavailable），而 /usage 复检已坐实 Pro 掉级。
-    // 不得因免费 gemini 桶仍 available 返回 unconfirmed，也不得切到同为免费号的槽 2。
-    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    // 跑高阶 Pro 模型（gemini-4-neon）时不得因免费 gemini 桶仍 available 返回 unconfirmed，也不得切到免费号槽 2；
+    // 而全档位基础模型（gemini-4-hydrogen）不应被旧规则误判成 source-model-unavailable。
+    await expect(pool.findFailover(1, 'gemini-4-neon')).resolves.toEqual({ kind: 'switch', slot: 3 });
 
     const noProRoot = makeRoot();
     seedCredentials(noProRoot, 2);
@@ -1799,9 +1800,78 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     );
     await noProPool.queryAccount(1, true);
     downgraded = true;
-    await expect(noProPool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({
+    await expect(noProPool.findFailover(1, 'gemini-4-neon')).resolves.toEqual({
       kind: 'model-unavailable',
     });
+    // 掉 Pro 后跑 gemini-4-hydrogen：槽 1 自身不会因 proDowngraded 被误拉黑，槽 2 也仍可用于手动切号
+    await noProPool.queryAccount(2, true);
+    expect(noProPool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
+    expect(noProPool.isSlotModelUnavailable(2, 'gemini-4-neon')).toBe(true);
+    await expect(noProPool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({
+      kind: 'unconfirmed',
+    });
+    expect(noProPool.isSlotModelUnavailable(1, 'gemini-4-hydrogen')).toBe(false);
+  });
+
+  it('snapshot 透传 tier/catalogModels/usageModels，手动切号校验精准放行仅含 Hydrogen 的非 3P 账号并匹配 Orchestrator (Carbon)', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const cli = join(root, 'fake-usage-models.cjs');
+    const script = `#!/usr/bin/env node
+const home = process.env.GEMINI_HOME || '';
+const isSlot2 = home.includes('slot-2');
+const groups = isSlot2
+  ? [
+      { name: 'Gemini Models', description: 'Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Carbon)', buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+      { name: 'Claude and GPT models', description: 'Models within this group: Claude Opus 5.5', buckets: [{ window: '5h', remaining_fraction: 1 }, { window: 'weekly', remaining_fraction: 1 }] },
+    ]
+  : [
+      { name: 'Gemini Models', description: 'Models within this group: Gemini 4 Hydrogen', buckets: [{ window: '5h', remaining_fraction: 1 }, { window: 'weekly', remaining_fraction: 0.5 }] },
+    ];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(cli, script);
+    chmodSync(cli, 0o755);
+    const clock = { now: 1_000_000 };
+    rememberAntigravityCatalog(
+      [
+        { slug: 'gemini-4-neon', efforts: ['high'] },
+        { slug: 'gemini-4-hydrogen', efforts: ['high', 'xhigh'] },
+        { slug: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', efforts: [] },
+      ],
+      antigravityCatalogKeyForSlot(cli, 1),
+      '1.5.20',
+      { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    );
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath: cli,
+      isolatedCredentialsSupported: true,
+      now: () => clock.now,
+    });
+    pools.push(pool);
+    await pool.queryAll(true);
+
+    const snap = pool.snapshot();
+    const acc1 = snap.accounts.find((a) => a.slot === 1)!;
+    const acc2 = snap.accounts.find((a) => a.slot === 2)!;
+    const acc3 = snap.accounts.find((a) => a.slot === 3)!;
+    expect(acc1.tier).toEqual({ id: 'g1-pro-tier', name: 'Google AI Pro' });
+    expect(acc1.catalogModels).toEqual(['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator']);
+    expect(acc3.usageModels).toEqual({ gemini: ['Gemini 4 Hydrogen'] });
+
+    // 仅含 Hydrogen 的非 3P 账号 3：允许切 Hydrogen，拦截 Neon / Orchestrator (Carbon) / Claude
+    expect(pool.isSlotModelUnavailable(3, 'gemini-4-hydrogen')).toBe(false);
+    expect(pool.isSlotModelUnavailable(3, 'gemini-4-hydrogen-xhigh')).toBe(false);
+    expect(pool.isSlotModelUnavailable(3, 'gemini-4-neon')).toBe(true);
+    expect(pool.isSlotModelUnavailable(3, 'gemini-pro-orchestrator')).toBe(true);
+    expect(pool.isSlotModelUnavailable(3, 'claude-opus-5-5')).toBe(true);
+
+    // 尚未探测 ACP 目录但 /usage 列出 Orchestrator (Carbon) 的账号 2：跨槽查到 displayName 后正常放行
+    expect(acc2.catalogModels).toBeUndefined();
+    expect(pool.isSlotModelUnavailable(2, 'gemini-pro-orchestrator')).toBe(false);
   });
 
   it('已移除或退出登录的槽位：resolveAntigravitySessionAccount 不重建 slot-N 目录，并通知失效监听与切回可用 Pro 槽', async () => {

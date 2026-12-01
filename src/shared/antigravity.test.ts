@@ -507,9 +507,11 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(antigravityQuotaExtraHigherChannels(proAccount, 'thirdParty')).toBe(0);
   });
 
-  it('Pro 模型识别与 Pro 优先级代价值：argon/hydrogen/claude 优先留驻 Pro 账号，flash 仍消耗纯 Gemini 号', () => {
-    expect(antigravityModelRequiresPro('gemini-4-hydrogen')).toBe(true);
-    expect(antigravityModelRequiresPro('gemini-4-hydrogen-xhigh')).toBe(true);
+  it('Pro 模型识别与 Pro 优先级代价值：neon/carbon/argon/orchestrator/claude 优先留驻 Pro 账号，hydrogen/flash 开放给纯 Gemini 号', () => {
+    expect(antigravityModelRequiresPro('gemini-4-hydrogen')).toBe(false);
+    expect(antigravityModelRequiresPro('gemini-4-hydrogen-xhigh')).toBe(false);
+    expect(antigravityModelRequiresPro('gemini-4-neon')).toBe(true);
+    expect(antigravityModelRequiresPro('gemini-4-carbon')).toBe(true);
     expect(antigravityModelRequiresPro('gemini-4-argon')).toBe(true);
     expect(antigravityModelRequiresPro('gemini-pro-orchestrator-g1-pro')).toBe(true);
     expect(antigravityModelRequiresPro('gemini-pro-orchestrator-neon')).toBe(true);
@@ -542,17 +544,20 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(antigravityQuotaLacksProChannels(proFull)).toBe(false);
     expect(antigravityQuotaLacksProChannels(undefined)).toBe(false);
 
-    // gemini-4-hydrogen / gemini-4-argon 优先 Pro 号，未知账号居中，明确免费号垫底
-    expect(antigravityQuotaCandidatePenalty(proFull, 'gemini-4-hydrogen')).toBeLessThan(
-      antigravityQuotaCandidatePenalty(undefined, 'gemini-4-hydrogen'),
+    // gemini-4-neon / gemini-4-argon 优先 Pro 号，未知账号居中，明确免费号垫底
+    expect(antigravityQuotaCandidatePenalty(proFull, 'gemini-4-neon')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(undefined, 'gemini-4-neon'),
     );
-    expect(antigravityQuotaCandidatePenalty(undefined, 'gemini-4-hydrogen')).toBeLessThan(
-      antigravityQuotaCandidatePenalty(freeAccount, 'gemini-4-hydrogen'),
+    expect(antigravityQuotaCandidatePenalty(undefined, 'gemini-4-neon')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(freeAccount, 'gemini-4-neon'),
     );
     expect(antigravityQuotaCandidatePenalty(proFull, 'gemini-4-argon')).toBe(1);
     expect(antigravityQuotaCandidatePenalty(undefined, 'gemini-4-argon')).toBe(5);
     expect(antigravityQuotaCandidatePenalty(freeAccount, 'gemini-4-argon')).toBe(10);
-    // gemini-3.8-flash 仍先消耗纯 Gemini 免费号，保护 Pro 号
+    // gemini-4-hydrogen / gemini-3.8-flash 优先消耗纯 Gemini 号，保护 Pro 号
+    expect(antigravityQuotaCandidatePenalty(freeAccount, 'gemini-4-hydrogen')).toBeLessThan(
+      antigravityQuotaCandidatePenalty(proFull, 'gemini-4-hydrogen'),
+    );
     expect(antigravityQuotaCandidatePenalty(freeAccount, 'gemini-3.8-flash')).toBeLessThan(
       antigravityQuotaCandidatePenalty(proFull, 'gemini-3.8-flash'),
     );
@@ -663,36 +668,42 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       ],
     };
 
-    const hydrogenOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-4-hydrogen', 1);
+    const neonOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-4-neon', 1);
     // 始终按槽位升序排列，不因当前绑定、Pro 权限、参考缓存或不可用状态重排
-    expect(hydrogenOpts.map((o) => o.slot)).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(hydrogenOpts.find((o) => o.slot === 3)).toMatchObject({
+    expect(neonOpts.map((o) => o.slot)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(neonOpts.find((o) => o.slot === 3)).toMatchObject({
       selectable: true,
       hasPro: true,
       proMissingForModel: false,
       current: false,
     });
-    expect(hydrogenOpts.find((o) => o.slot === 2)).toMatchObject({
+    expect(neonOpts.find((o) => o.slot === 2)).toMatchObject({
       selectable: true,
       hasPro: undefined,
       proMissingForModel: false,
     });
-    expect(hydrogenOpts.find((o) => o.slot === 1)).toMatchObject({
+    expect(neonOpts.find((o) => o.slot === 1)).toMatchObject({
       current: true,
       selectable: false,
       proMissingForModel: true,
       disabledReason: 'current',
     });
-    expect(hydrogenOpts.find((o) => o.slot === 4)).toMatchObject({
+    expect(neonOpts.find((o) => o.slot === 4)).toMatchObject({
       selectable: false,
       hasPro: false,
       proMissingForModel: true,
       disabledReason: 'pro-missing',
     });
-    expect(hydrogenOpts.find((o) => o.slot === 5)?.disabledReason).toBe('auth-required');
-    expect(hydrogenOpts.find((o) => o.slot === 6)?.disabledReason).toBe('restricted');
+    expect(neonOpts.find((o) => o.slot === 5)?.disabledReason).toBe('auth-required');
+    expect(neonOpts.find((o) => o.slot === 6)?.disabledReason).toBe('restricted');
 
-    // 普通 Gemini 模型允许切到其他已登录免费号
+    // Hydrogen 与普通 Gemini 模型允许切到其他已登录纯 Gemini 号
+    const hydrogenOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-4-hydrogen', 1);
+    expect(hydrogenOpts.find((o) => o.slot === 4)).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+    expect(hydrogenOpts.find((o) => o.slot === 4)?.disabledReason).toBeUndefined();
     const flashOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-3-flash', 1);
     const slot4Flash = flashOpts.find((o) => o.slot === 4);
     expect(slot4Flash).toMatchObject({
@@ -839,6 +850,134 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       selectable: true,
       proMissingForModel: false,
     });
+  });
+
+  it('antigravitySessionSwitchOptions 结合真实 catalogModels / usageModels / tier 放行仅含 Hydrogen 的非 3P 账号并精确拦截缺模型槽', () => {
+    const now = 1_700_000_000_000;
+    const pool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 7,
+      queriedAt: now,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 7,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+          catalogModels: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator', 'claude-opus-5-5'],
+          quota: {
+            queriedAt: now,
+            windows: [
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+        {
+          slot: 6,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          usageModels: {
+            gemini: ['Gemini 4 Neon', 'Gemini 4 Hydrogen', 'Orchestrator (Carbon)'],
+            thirdParty: ['Claude Opus 5.5'],
+          },
+          quota: {
+            queriedAt: now,
+            windows: [
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+        {
+          slot: 10,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+          catalogModels: ['gemini-4-hydrogen'],
+          usageModels: { gemini: ['Gemini 4 Hydrogen'] },
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.3 }],
+          },
+        },
+        {
+          slot: 13,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          usageModels: { gemini: ['Gemini 4 Hydrogen'] },
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
+          },
+        },
+        {
+          slot: 15,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+          usageModels: {
+            gemini: ['Gemini 4 Hydrogen', 'Gemini 3.8 Flash'],
+            thirdParty: ['Claude Opus 4.6', 'Claude Sonnet 4.6'],
+          },
+          quota: {
+            queriedAt: now,
+            windows: [
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+      ],
+    };
+
+    // Hydrogen（含思考档后缀）：#10 / #13 虽无 thirdParty 通道，但目录 /usage 明确含 Hydrogen → 可选且不报 pro-missing
+    const hydrogenOpts = antigravitySessionSwitchOptions(pool, 7, 'gemini-4-hydrogen-xhigh', now);
+    expect(hydrogenOpts.find((o) => o.slot === 10)).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+    expect(hydrogenOpts.find((o) => o.slot === 13)).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+
+    // Neon（高阶 Pro 模型）：#10/#13 无 Neon 且无 thirdParty → pro-missing；#15 有 thirdParty 但 /usage 不含 Neon → model-unsupported
+    const neonOpts = antigravitySessionSwitchOptions(pool, 7, 'gemini-4-neon', now);
+    expect(neonOpts.find((o) => o.slot === 6)?.selectable).toBe(true);
+    expect(neonOpts.find((o) => o.slot === 10)).toMatchObject({
+      selectable: false,
+      proMissingForModel: true,
+      disabledReason: 'pro-missing',
+    });
+    expect(neonOpts.find((o) => o.slot === 13)).toMatchObject({
+      selectable: false,
+      proMissingForModel: true,
+      disabledReason: 'pro-missing',
+    });
+    expect(neonOpts.find((o) => o.slot === 15)).toMatchObject({
+      selectable: false,
+      proMissingForModel: false,
+      disabledReason: 'model-unsupported',
+    });
+
+    // Claude Opus 5.5：#10/#13 缺 thirdParty → pro-missing；#15 仅含 4.6 → model-unsupported
+    const opus55Opts = antigravitySessionSwitchOptions(pool, 7, 'claude-opus-5-5', now);
+    expect(opus55Opts.find((o) => o.slot === 13)?.disabledReason).toBe('pro-missing');
+    expect(opus55Opts.find((o) => o.slot === 15)?.disabledReason).toBe('model-unsupported');
+
+    // Orchestrator (Carbon)（slug 不含 carbon 字样）：传 modelDisplayName 后 #6 经 /usage 匹配放行，#13 仍拦截
+    const orchCarbonOpts = antigravitySessionSwitchOptions(pool, 7, 'gemini-pro-orchestrator', {
+      now,
+      modelDisplayName: 'Orchestrator (Carbon)',
+    });
+    expect(orchCarbonOpts.find((o) => o.slot === 6)?.selectable).toBe(true);
+    expect(orchCarbonOpts.find((o) => o.slot === 13)?.disabledReason).toBe('pro-missing');
   });
 
   it('antigravityUsageAccountErrors 过滤未配置/已退出登录槽位（configured === false），保留已配置槽位的真实报错', () => {
