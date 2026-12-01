@@ -6,7 +6,9 @@
  * 主仓永远干净；git 原生 MERGE_HEAD 是唯一状态机（重启自愈，不落自己的台账）。
  */
 
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { promisify } from 'node:util';
 
 import type {
   WorktreeMergeApplyEntry,
@@ -29,6 +31,7 @@ import {
   existsOnDisk,
   filterDepLinks,
   git,
+  gitEnv,
   gitErrTail,
   gitOk,
   gitRaw,
@@ -51,8 +54,10 @@ const AUTO_STASH_MAX_FILES = 100;
  *  标记的条目 = 崩溃残留（见 stashResidues）。 */
 const AUTO_STASH_MARKER = 'cyberslots-merge ';
 
-/** merge-tree --write-tree 能力（git ≥ 2.38）一次性探测缓存（机器级）。 */
-let mergeTreeCapable: boolean | null = null;
+const execFileAsync = promisify(execFile);
+
+/** 本机 git 版本（major, minor）一次性探测缓存（机器级；仅缓存成功结果，瞬时失败允许重试）。 */
+let gitVersionCache: readonly [number, number] | null = null;
 
 /** 按检出路径去重（同仓多目录共享同一 worktree，清理/预检/合流只跑一遍）。 */
 export function uniqueEntriesByPath(entries: WorktreeEntry[]): WorktreeEntry[] {
@@ -67,17 +72,33 @@ export function uniqueEntriesByPath(entries: WorktreeEntry[]): WorktreeEntry[] {
   return out;
 }
 
-/** merge-tree --write-tree 能力一次性探测（git ≥ 2.38，机器级缓存）。 */
-async function canMergeTree(cwd: string): Promise<boolean> {
-  if (mergeTreeCapable !== null) return mergeTreeCapable;
-  try {
-    const v = await gitRead(cwd, ['version']);
-    const m = v.match(/(\d+)\.(\d+)/);
-    mergeTreeCapable = !!m && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 38));
-  } catch {
-    mergeTreeCapable = false;
+/** 本机 git 版本下限判定（机器级缓存，与具体仓库 cwd 解耦）。 */
+async function gitVersionAtLeast(major: number, minor: number): Promise<boolean> {
+  if (gitVersionCache === null) {
+    try {
+      const { stdout } = await execFileAsync('git', ['version'], {
+        timeout: 15000,
+        windowsHide: true,
+        env: gitEnv({ GIT_OPTIONAL_LOCKS: '0' }),
+      });
+      const m = stdout.match(/\bgit version\s+(\d+)\.(\d+)/i) ?? stdout.match(/(\d+)\.(\d+)/);
+      if (m) gitVersionCache = [Number(m[1]), Number(m[2])];
+    } catch {
+      /* 瞬时失败不写负缓存，下次重探 */
+    }
   }
-  return mergeTreeCapable;
+  if (gitVersionCache === null) return false;
+  return gitVersionCache[0] > major || (gitVersionCache[0] === major && gitVersionCache[1] >= minor);
+}
+
+/** merge-tree --write-tree 能力（git ≥ 2.38）。 */
+async function canMergeTree(): Promise<boolean> {
+  return gitVersionAtLeast(2, 38);
+}
+
+/** git merge --no-verify 能力（git ≥ 2.24，绕过 pre-merge-commit / commit-msg 钩子）。 */
+async function canMergeNoVerify(): Promise<boolean> {
+  return gitVersionAtLeast(2, 24);
 }
 
 /** 合流目标分支解析：记录值 → 仓内 config 双写（orca 式防台账丢失）→
@@ -223,7 +244,7 @@ export async function runMergePrecheck(wt: SessionWorktree): Promise<WorktreeMer
       row.baseMoved = !!mergeBase && mergeBase !== baseTip && !row.alreadyMerged;
       if (row.baseMoved) {
         row.behind = Number(await gitRead(e.repoRoot, ['rev-list', '--count', `${e.branch}..${row.baseBranch}`]).catch(() => '0')) || 0;
-        if (!row.checkoutMissing && (await canMergeTree(e.repoRoot))) {
+        if (!row.checkoutMissing && (await canMergeTree())) {
           const r = await gitRaw(e.repoRoot, ['merge-tree', '--write-tree', '--name-only', '-z', row.baseBranch, e.branch], 60000);
           const tokens = r.stdout.split('\0');
           const names: string[] = [];
@@ -310,8 +331,14 @@ export async function runMergeApply(host: WorktreeManageHost, wt: SessionWorktre
         out.push(row);
         continue;
       }
+      // 反向 merge 只是把已提交的基线吸收进任务分支以实现后续纯 ff，非用户新写业务提交；
+      // 传 `--no-verify`（git ≥ 2.24，对齐 quickCommit）跳过 pre-merge-commit / commit-msg 钩子，
+      // 防止仓库自定义 commit-msg 规则或旧快照缺脚本把非交互式 `Merge branch ...` 永久拦死。
+      const mergeArgs = (await canMergeNoVerify())
+        ? ['merge', '--no-edit', '--no-verify', baseBranch]
+        : ['merge', '--no-edit', baseBranch];
       await host.repoMutex(e.repoRoot, async () => {
-        const r = await gitRaw(e.path, ['merge', '--no-edit', baseBranch], 120000);
+        const r = await gitRaw(e.path, mergeArgs, 120000);
         if (r.code === 0) {
           row.status = 'merged';
           return;

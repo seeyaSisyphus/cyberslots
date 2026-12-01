@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -208,6 +208,74 @@ describe('合流：基线已动', () => {
     expect(readFileSync(join(repo, 'base.txt'), 'utf8')).toBe('base moved');
     await worktreeService.mergeCleanupEntry(e, newTip);
     expect(branchExists(repo, e.branch)).toBe(false);
+  });
+
+  it('仓库有拦截默认合并信息的 commit-msg / pre-merge-commit 钩子时，mergeApply 经 --no-verify 仍能无冲突合流', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(repo, 'base.txt', 'base moved', 'base work');
+    commitIn(e.path, 'task.txt', 'task', 'task work');
+
+    // 模拟真实事故：仓库装了严格 commit-msg（要求特定 trailer）与 pre-merge-commit 钩子，
+    // 产品自动执行的 `git merge --no-edit main` 无法交互改写提交信息，缺少 --no-verify 会直接失败回滚。
+    // 显式钉死临时仓本地 core.hooksPath，隔离宿主全局 core.hooksPath（防假绿）。
+    const hooksDir = resolve(e.path, git(e.path, ['rev-parse', '--git-common-dir']).trim(), 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    git(repo, ['config', 'core.hooksPath', hooksDir]);
+    writeFileSync(
+      join(hooksDir, 'commit-msg'),
+      '#!/bin/sh\necho "[commit-msg] missing required trailer" >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(hooksDir, 'pre-merge-commit'),
+      '#!/bin/sh\necho "[pre-merge-commit] blocked" >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    try {
+      const applied = await worktreeService.mergeApply(wt);
+      expect(applied.entries[0]!.status).toBe('merged');
+      expect(applied.readyToFinalize).toBe(true);
+
+      const { tip: newTip } = await worktreeService.mergeFinalizeEntry(e);
+      expect(branchTip(repo, 'main')).toBe(newTip);
+      expect(readFileSync(join(repo, 'task.txt'), 'utf8')).toBe('task');
+      expect(readFileSync(join(repo, 'base.txt'), 'utf8')).toBe('base moved');
+      await worktreeService.mergeCleanupEntry(e, newTip);
+      expect(branchExists(repo, e.branch)).toBe(false);
+    } finally {
+      await rm(join(hooksDir, 'commit-msg'), { force: true });
+      await rm(join(hooksDir, 'pre-merge-commit'), { force: true });
+    }
+  });
+
+  it('防副作用锚点：加 --no-verify 后遇到真冲突仍如实落入 conflicted', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(repo, 'a.txt', 'base version', 'base edits a');
+    commitIn(e.path, 'a.txt', 'task version', 'task edits a');
+
+    const hooksDir = resolve(e.path, git(e.path, ['rev-parse', '--git-common-dir']).trim(), 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    git(repo, ['config', 'core.hooksPath', hooksDir]);
+    writeFileSync(
+      join(hooksDir, 'commit-msg'),
+      '#!/bin/sh\necho "[commit-msg] missing required trailer" >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    try {
+      const applied = await worktreeService.mergeApply(wt);
+      expect(applied.entries[0]!.status).toBe('conflicted');
+      expect(applied.entries[0]!.conflictFiles).toEqual(['a.txt']);
+      expect(applied.conflicted).toBe(true);
+      expect(applied.readyToFinalize).toBe(false);
+      await worktreeService.mergeAbort(wt);
+    } finally {
+      await rm(join(hooksDir, 'commit-msg'), { force: true });
+    }
+    await worktreeService.cleanup(wt);
   });
 
   it('冲突全链路：预演列文件 → apply conflicted → precheck 恢复态 → 手动解决 → finalize → abort 路径', async () => {

@@ -89,6 +89,7 @@
 | BP-WORKTREE-007 | 同 ownerKey 跨回合写意图共用单槽，旧回合结算释放新回合窗口，跨会话写被错领 | 2 | worktree | writeIntent 键加回合 `intentId`，空扫描只保留他回合意图；扫描异常 defer 回队首不丢 pending | ✅ 单测锚点（`changeTracker.attributionRaces.test.ts`） | 2026-12-01 |
 | BP-UI-021 | 全选判定拿 `textContent` 比 `Selection.toString()`，多行 / 带胶囊时全选被判成部分选择、带图复制丢图 | 1 | ui | 全选只比**同一序列化函数**对输入框与选区克隆片段的输出（换行 / 胶囊 / nbsp 同口径）；禁跨 API 比文本 | ✅ 契约 740 + 单测 / 真实 Chromium 锚点 | 2026-12-01 |
 | BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | ⚠️ 观察中 | 2026-12-01 |
+| BP-PROC-013 | 提交策略钩子用「暂存区 vs HEAD」取改动面，合并提交把上游继承的改动全算本次 | 1 | process | 合并态读 `MERGE_HEAD` 逐父 `merge-base --all` 判「上游单边干净继承」（暂存=父 ∧ 父改过 ∧ HEAD 未改）才豁免；evil merge / 双边 `--theirs` / criss-cross / unrelated 覆盖 / `--squash` 全拦，异常 fail-closed | ✅ selftest（`commit-msg.mjs --selftest` 21 组反例） | 2026-12-02 |
 
 ## 归档
 
