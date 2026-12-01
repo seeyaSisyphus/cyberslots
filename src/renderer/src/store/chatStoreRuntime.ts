@@ -10,6 +10,7 @@ import {
   type DesktopProjectorHost,
 } from './desktopEventProjector';
 import { useRaceStore } from './raceStore';
+import { forgetRightDockSessionWidth } from './rightDockLayoutStore';
 import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
@@ -495,6 +496,7 @@ export function cleanupSessionRuntime(sessionId: string): void {
   hydrateSeq.delete(sessionId);
   inFlightHydrate.delete(sessionId);
   modelSwitchTracks.delete(sessionId);
+  forgetRightDockSessionWidth(sessionId);
   if (deferredEvict?.blockedBySessionId === sessionId) {
     flushDeferredEvictSessionHistories();
   }

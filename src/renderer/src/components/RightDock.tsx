@@ -7,8 +7,9 @@
  *
  * tab 数量不设上限：tab 栏用 w-0 min-w-full 避免撑宽 dock（dock 宽度
  * 始终由内容面板决定），装不下时栏内横向滚动 + 「全部标签页」下拉兜底；
- * dock 左缘拖拽把手调整所有 tab 全局统一的面板宽度（全部 tab 共用一份
- * 宽度，切换 tab 不跳宽、拖拽后所有 tab 处处生效）。
+ * dock 左缘拖拽把手调整当前对话内所有 tab 统一的面板宽度（单对话内切换
+ * tab 不跳宽；不同对话按 sessionId 隔离并持久化，未单独调整的对话沿用
+ * 全局 settings.panelDefaultWidth，双击把手恢复默认）。
  */
 
 import { memo, useEffect, useRef, useState } from 'react';
@@ -17,6 +18,7 @@ import { ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText,
 import type { SessionMeta } from '@shared/types';
 import { summarizeChanges } from '@shared/changesVisibility';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { useRightDockLayoutStore } from '../store/rightDockLayoutStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useT } from '../i18n';
@@ -36,11 +38,13 @@ import { Tip } from './Tip';
 import { EdgeFade } from './FadeScroll';
 import {
   PANEL_DEF,
+  PANEL_MAX,
+  PANEL_MIN,
+  clampFocusPanelWidth,
   clampNormalPanelWidth,
   focusMaxPanelWidth,
   resolveDraggedPanelWidth,
   resolvePersistedPanelWidthOnDragEnd,
-  resolveRestoredPanelWidthOnFocusExit,
 } from './rightDockWidth';
 
 /** tab id 约定：固定 tab 用字面量；动态 tab 用 `term:<id>` / `side:<会话id>`。 */
@@ -48,12 +52,6 @@ export const TERM_PREFIX = 'term:';
 export const SIDE_PREFIX = 'side:';
 /** sidechat fork 进行中的占位 tab id（乐观先开面板，fork 完成后替换）。 */
 export const SIDE_PENDING = `${SIDE_PREFIX}pending`;
-
-/** 放大模式进入前宽度（模块级，跨 RightDock 卸载/重建仍能恢复）。 */
-let dockFocusRestoreWidth: number | null = null;
-
-/** 面板宽度动态钳制：正常模式受 PANEL_MAX（1140）与「窗口宽 - 420」双重上限。 */
-const clampPanelWidth = (w: number): number => clampNormalPanelWidth(w, window.innerWidth);
 
 
 interface Props {
@@ -87,6 +85,8 @@ const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?
 
 /** tab 条两端渐隐宽度（px）— 与 FadeScroll x 轴遮罩 w-4 保持一致。 */
 const STRIP_FADE = 16;
+/** 触发拖拽调宽的最小横向位移（px），防止轻触/双击微颤误建会话宽度覆盖。 */
+const DRAG_THRESHOLD_PX = 3;
 
 function RightDock({
   sessionId,
@@ -164,52 +164,125 @@ function RightDock({
 
   const isPanelTab = activeTab === 'files' || activeTab === 'changes';
 
-  // 面板宽度状态（所有 tab 统一）：拖动中直接改 state（无过渡），松手写穿 settings。
-  const [panelWidth, setPanelWidth] = useState<number>(() =>
-    clampPanelWidth(useChatStore.getState().settings?.panelDefaultWidth ?? PANEL_DEF));
-  const drag = useRef<{ startX: number; startW: number } | null>(null);
+  // 会话级面板宽度（所有 tab 统一）：优先取本对话持久化宽度，未单独调整则沿用全局 settings.panelDefaultWidth。
   // WorkspacePanel 的树宽就是面板宽度：打开文件预览/diff 时只在其内部收窄
   // 文件树/变更清单，面板总宽始终不变；宽度不够时详情变小，由用户自行拖宽面板。
-
-  // 网页调试模式（chatStore.dockFocus）：进入时记住当前面板宽度并拉到「窗口宽 - 420」，
-  // 退出时按记忆恢复；settings 里的用户宽度全程不动。
-  // 放大期间用户手动展开侧栏时，必须把侧栏实际宽度从可用宽度里扣掉：否则 panel 仍按
-  // 侧栏收起时的宽布局，DockReveal 只能裁边，面板看起来像被对话区盖住。
+  //
+  // 网页调试模式（chatStore.dockFocus）：进入时临时拉宽到「窗口宽 - 420 - 侧栏」，
+  // 期间仅内存生效（不写回会话宽度或全局设置）；退出时直接恢复当前会话自己的正常宽度，
+  // 切到其他对话再退出也不会串用上一对话的宽度。
   const dockFocus = useChatStore((s) => s.dockFocus);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
-  const panelWidthRef = useRef(panelWidth);
-  panelWidthRef.current = panelWidth;
-
-  // 设置页改 panelDefaultWidth → 面板实时跟随（拖拽写穿后回流同值即 no-op）。
-  // dockFocus（网页调试放大）期间跳过：该模式临时拉宽，退出走 dockFocusRestoreWidth 恢复。
   const settingsPanelWidth = useChatStore((s) => s.settings?.panelDefaultWidth);
+  const storedSessionWidth = useRightDockLayoutStore((s) => s.sessionWidths[sessionId]);
+  const setSessionWidth = useRightDockLayoutStore((s) => s.setSessionWidth);
+  const clearSessionWidth = useRightDockLayoutStore((s) => s.clearSessionWidth);
+
+  const [windowWidth, setWindowWidth] = useState<number>(() => window.innerWidth);
   useEffect(() => {
-    if (dockFocus) return;
-    if (settingsPanelWidth !== undefined) setPanelWidth(clampPanelWidth(settingsPanelWidth));
-  }, [settingsPanelWidth, dockFocus]);
+    const onResize = (): void => setWindowWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const sidebarReserve = sidebarCollapsed ? 0 : sidebarWidth;
+  const baseNormalWidth = storedSessionWidth ?? settingsPanelWidth ?? PANEL_DEF;
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const [resizing, setResizing] = useState(false);
+  const normalPanelWidth = clampNormalPanelWidth(dragWidth ?? baseNormalWidth, windowWidth);
+  const [focusWidth, setFocusWidth] = useState<number | null>(null);
 
   useEffect(() => {
     if (!dockFocus) {
-      const restored = resolveRestoredPanelWidthOnFocusExit(dockFocusRestoreWidth, window.innerWidth);
-      if (restored !== undefined) {
-        setPanelWidth(restored);
-        dockFocusRestoreWidth = null;
-      }
+      setFocusWidth(null);
       return;
     }
-    const applyFocusWidth = (): void => {
-      // 进入放大前只记一次原始宽度；侧栏展开/窗口 resize 都不得覆盖它。
-      if (dockFocusRestoreWidth === null) dockFocusRestoreWidth = panelWidthRef.current;
-      // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出其当前宽度
-      // （可拖拽调宽 224~420，硬编码 256 会在扩宽后把对话区挤没）。
-      const sidebar = sidebarCollapsed ? 0 : sidebarWidth;
-      setPanelWidth(focusMaxPanelWidth(window.innerWidth, sidebar));
-    };
-    applyFocusWidth();
-    window.addEventListener('resize', applyFocusWidth);
-    return () => window.removeEventListener('resize', applyFocusWidth);
-  }, [dockFocus, sidebarCollapsed, sidebarWidth]);
+    // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出其当前宽度
+    // （可拖拽调宽 224~420，硬编码 256 会在扩宽后把对话区挤没）。
+    // 窗口缩放或侧栏变化时保留用户手动拖出的放大宽度并按新上限钳制，不直接重置回满宽。
+    const max = focusMaxPanelWidth(windowWidth, sidebarReserve);
+    setFocusWidth((prev) => (prev === null ? max : clampFocusPanelWidth(prev, windowWidth, sidebarReserve)));
+  }, [dockFocus, windowWidth, sidebarReserve]);
+
+  const panelWidth = dockFocus
+    ? (focusWidth ?? focusMaxPanelWidth(windowWidth, sidebarReserve))
+    : normalPanelWidth;
+  const resizerMax = dockFocus
+    ? focusMaxPanelWidth(windowWidth, sidebarReserve)
+    : clampNormalPanelWidth(PANEL_MAX, windowWidth);
+
+  const drag = useRef<{
+    pointerId: number;
+    startX: number;
+    startW: number;
+    moved: boolean;
+    focus: boolean;
+    baseW: number;
+    hadButtons: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    drag.current = null;
+    setDragWidth(null);
+    setResizing(false);
+  }, [sessionId, dockFocus]);
+
+  const releaseCapture = (el: HTMLDivElement, pointerId: number): void => {
+    try {
+      if (el.hasPointerCapture?.(pointerId)) {
+        el.releasePointerCapture(pointerId);
+      }
+    } catch {
+      /* 测试环境或合成事件无 pointer capture 时静默降级 */
+    }
+  };
+
+  const cancelResizeDrag = (e?: React.PointerEvent<HTMLDivElement>): void => {
+    const d = drag.current;
+    if (!d) return;
+    if (e && d.pointerId !== (e.pointerId ?? 0)) return;
+    drag.current = null;
+    if (e) releaseCapture(e.currentTarget, e.pointerId);
+    setResizing(false);
+    if (d.focus) setFocusWidth(dockFocus ? d.startW : null);
+    else setDragWidth(null);
+  };
+
+  const finishResizeDrag = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const d = drag.current;
+    if (!d || d.pointerId !== (e.pointerId ?? 0)) return;
+    drag.current = null;
+    releaseCapture(e.currentTarget, e.pointerId);
+    setResizing(false);
+    if (!d.focus) setDragWidth(null);
+    if (d.focus !== dockFocus) {
+      if (d.focus) setFocusWidth(null);
+      return;
+    }
+    const moved = d.moved || Math.abs(e.clientX - d.startX) >= DRAG_THRESHOLD_PX;
+    if (!moved) return;
+    const liveInnerWidth = window.innerWidth;
+    const finalW = resolveDraggedPanelWidth(
+      d.startW + (d.startX - e.clientX),
+      d.focus,
+      liveInnerWidth,
+      sidebarReserve,
+    );
+    if (d.focus) {
+      setFocusWidth(finalW);
+      return;
+    }
+    if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
+    const persisted = resolvePersistedPanelWidthOnDragEnd(
+      finalW,
+      false,
+      liveInnerWidth,
+      d.baseW,
+    );
+    if (persisted === undefined) return;
+    setSessionWidth(sessionId, persisted);
+  };
 
   // tab 描述集中生成（顺序 = 展示顺序）。
   const tabs: TabDesc[] = [];
@@ -272,34 +345,66 @@ function RightDock({
 
   return (
     <div className="relative flex min-h-0 shrink-0 flex-col border-x border-line bg-bg">
-      {/* 左缘拖拽把手 — 始终控制全局面板宽度（所有 tab 共享） */}
+      {/* 左缘拖拽把手 — 按当前对话控制并持久化右侧面板宽度（双击恢复全局默认） */}
       <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('resizeRightPanel')}
+        aria-valuemin={PANEL_MIN}
+        aria-valuemax={resizerMax}
+        aria-valuenow={panelWidth}
+        data-right-dock-resizer="true"
         onPointerDown={(e) => {
-          drag.current = { startX: e.clientX, startW: panelWidth };
-          (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          if (e.button !== 0 || drag.current) return;
+          e.preventDefault();
+          drag.current = {
+            pointerId: e.pointerId ?? 0,
+            startX: e.clientX,
+            startW: panelWidth,
+            moved: false,
+            focus: dockFocus,
+            baseW: baseNormalWidth,
+            hadButtons: e.buttons > 0,
+          };
+          setResizing(true);
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            /* 测试环境或合成事件无 pointer capture 时静默降级 */
+          }
         }}
         onPointerMove={(e) => {
           const d = drag.current;
-          if (!d) return;
+          if (!d || d.pointerId !== (e.pointerId ?? 0)) return;
+          if (d.hadButtons && e.buttons === 0) {
+            cancelResizeDrag(e);
+            return;
+          }
+          if (d.focus !== dockFocus) {
+            cancelResizeDrag(e);
+            return;
+          }
+          if (!d.moved && Math.abs(e.clientX - d.startX) < DRAG_THRESHOLD_PX) return;
+          d.moved = true;
           const raw = d.startW + (d.startX - e.clientX);
-          setPanelWidth(
-            resolveDraggedPanelWidth(
-              raw,
-              dockFocus,
-              window.innerWidth,
-              sidebarCollapsed ? 0 : sidebarWidth,
-            ),
-          );
-        }}
-        onPointerUp={() => {
-          drag.current = null;
-          const persisted = resolvePersistedPanelWidthOnDragEnd(
-            panelWidthRef.current,
-            dockFocus,
+          const next = resolveDraggedPanelWidth(
+            raw,
+            d.focus,
             window.innerWidth,
+            sidebarReserve,
           );
-          if (persisted === undefined) return;
-          void useChatStore.getState().saveSettings({ panelDefaultWidth: persisted });
+          if (d.focus) setFocusWidth(next);
+          else setDragWidth(next);
+        }}
+        onPointerUp={finishResizeDrag}
+        onPointerCancel={cancelResizeDrag}
+        onLostPointerCapture={cancelResizeDrag}
+        onDoubleClick={() => {
+          if (dockFocus) {
+            setFocusWidth(focusMaxPanelWidth(windowWidth, sidebarReserve));
+            return;
+          }
+          clearSessionWidth(sessionId);
         }}
         className="absolute inset-y-0 left-0 z-30 w-1 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
       />
@@ -490,7 +595,7 @@ function RightDock({
         {activeTab === 'plan' && planText !== undefined && (
           <PlanDocPanel sessionId={sessionId} text={planText} width={panelWidth} onClose={() => onCloseTab('plan')} />
         )}
-        {activeTab === 'web' && <WebBrowserPanel sessionId={sessionId} meta={meta} width={panelWidth} />}
+        {activeTab === 'web' && <WebBrowserPanel sessionId={sessionId} meta={meta} width={panelWidth} resizing={resizing} />}
       </div>
     </div>
   );

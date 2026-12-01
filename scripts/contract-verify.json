@@ -4053,6 +4053,19 @@
         "src/main/webbrowser/WebBrowserService.ts",
         "src/main/webbrowser/webTabLifecycle.ts"
       ]
+    },
+    "744": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/rightDockLayoutStore.test.ts",
+        "src/renderer/src/components/RightDock.widthIsolation.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/store/rightDockLayoutStore.ts",
+        "src/renderer/src/components/RightDock.tsx",
+        "src/renderer/src/components/rightDockWidth.ts",
+        "src/shared/panelWidth.ts"
+      ]
     }
   }
 }

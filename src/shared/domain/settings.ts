@@ -409,7 +409,8 @@ export interface AppSettings {
   htmlPreviewExternalResources: boolean;
   /** 手机端整段加载延迟阈值（ms）：RTT <= 该值时进入会话一次性全量加载；默认 200，范围 50-2000。 */
   fullLoadRttMs?: number;
-  /** 右侧辅助面板默认宽度（px）：设置页与面板左缘拖拽把手共用此值。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
+  /** 右侧辅助面板全局默认宽度（px）：为未单独拖拽调宽的对话提供初始宽度
+   *  （对话内左缘拖拽仅持久化到该对话，双击把手恢复此默认）。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
   panelDefaultWidth: number;
   /** 双端 Composer 动作位置偏好（设备 × 引擎稀疏；缺省 = 各平台默认位置）。
    *  `mobileActiveShortcuts` 为移动端设置级开关，与位置档案同存。 */

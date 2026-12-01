@@ -297,7 +297,8 @@ export interface ChatState {
   setWsCollapsed: (collapsed: boolean) => void;
   setProjCollapsed: (collapsed: boolean) => void;
   /** 网页调试模式：收窄对话区、扩大右侧 dock（收起侧栏 + 面板宽度拉满，纯内存）。
-   *  面板宽度的记忆/恢复在 RightDock 侧（宽度状态局部于组件 + localStorage）。 */
+   *  普通模式面板宽度按会话在 rightDockLayoutStore（localStorage）隔离持久化，
+   *  退出放大模式自动回落当前会话的持久化宽度或全局 settings.panelDefaultWidth。 */
   dockFocus: boolean;
   /** 进入网页调试模式前的侧栏折叠态（退出时按此恢复；null = 不在该模式）。 */
   dockFocusSidebar: boolean | null;

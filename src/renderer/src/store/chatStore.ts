@@ -8,6 +8,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 
 import { useRaceStore } from './raceStore';
 import { registerChatRaceBridge } from './chatRaceBridge';
+import { copyRightDockSessionWidth, reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
@@ -452,6 +453,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 桌面已有更新标题），整表替换会把新标题打回旧值。
         const next = mergeSessionListTitles(get().sessions, list);
         set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
+        reconcileRightDockSessionWidths(next.map((m) => m.id));
         meta = next.find((m) => m.id === sessionId);
       } catch (err) {
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
@@ -567,6 +569,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
         efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
       }));
+      copyRightDockSessionWidth(id, meta.id);
       get().selectSession(meta.id);
       // 主进程已在 fork 产物上挂好「定时任务去向」rail（源会话无绑定任务则不挂）；
       // 这里补拉一次任务列表，保证候选计数/清单首帧就是最新。
@@ -582,6 +585,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
       efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
     }));
+    if (meta.parentId) copyRightDockSessionWidth(meta.parentId, meta.id);
     if (opts?.switchTo !== false) {
       get().selectSession(meta.id);
       get().requestSidebarReveal(meta.id);
@@ -1695,6 +1699,7 @@ useChatStore.subscribe((s, prev) => {
 registerChatRaceBridge({
   setSessions(sessions) {
     useChatStore.setState({ sessions });
+    reconcileRightDockSessionWidths(sessions.map((m) => m.id));
   },
   announceSystem,
   getWorkspaceAutoTrust() {
