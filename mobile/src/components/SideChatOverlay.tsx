@@ -37,7 +37,7 @@ import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderConte
 import { OverlayScrollThumb } from './OverlayScrollThumb';
 import { RowIconSlot } from './RowIconSlot';
 import { SessionIdContext } from './sessionScope';
-import { hasTailOpenActivityGroup, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
+import { buildTurnConclusions, hasTailOpenActivityGroup, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -946,6 +946,7 @@ export default function SideChatOverlay({
   // 流尾活动组驻留：与 send / Working 分支共用（防止第二份进行态）。
   const tailHold = turnActive && hasTailOpenActivityGroup(shown);
   const turnTexts = useTurnTexts(messages);
+  const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   // 审批/提问记录行不再过滤：none 隔离组引擎（claude/dsh/omp）的分支仍可能
   // 触发工具审批，记录行点击走 onOpenApproval 打开 ApprovalCard（P2-3）。
   const visibleItems = items;
@@ -968,6 +969,7 @@ export default function SideChatOverlay({
       sessionEngine: branch?.engine,
       sessionModelId: branch?.modelId,
       turnTexts,
+      turnConclusions,
       turnMetrics,
       turnCosts,
       onToast: toast,
@@ -980,7 +982,7 @@ export default function SideChatOverlay({
       userPreviews,
       renderToolCall: renderToolStandalone,
     }),
-    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, awaiting, bgActive, userPreviews],
+    [branch?.engine, branch?.modelId, turnTexts, turnConclusions, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, awaiting, bgActive, userPreviews],
   );
   // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
   // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。

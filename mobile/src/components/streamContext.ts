@@ -19,8 +19,11 @@ export interface StreamRenderContext {
   /** turn_end 统计行信息卡用的会话引擎/模型（缺省仍渲染统计，只是没有引擎名）。 */
   sessionEngine?: string;
   sessionModelId?: string;
-  /** 各回合结论正文（TurnStats 复制结论用）；不传则统计行只给复制回答。 */
+  /** 各回合结论正文（TurnStats 复制回答用）；不传则统计行只给复制回答。 */
   turnTexts?: Map<number, string[]>;
+  /** 各回合最终可见结论（键 = turn_end 消息 id，@shared/turnFold.buildTurnConclusions 产出；
+   *  **身份必须稳定**，由调用方按 `[messages]` `useMemo` 缓存）。 */
+  turnConclusions?: Map<string, string>;
   /** 各回合过程指标（键 = turn_end 消息 id，@shared/usageSummary.summarizeTurnMetrics 产出）。
    *  **身份必须稳定**：本对象进 RenderItemNode 的 memo 比较器（p.ctx === n.ctx），
    *  每次渲染新建 Map 会让全列表 memo 静默失效（见 StreamItems 尾 memo 契约）。 */

@@ -376,7 +376,8 @@ export class TurnLifecycleKernel {
       if (
         (frame.kind === 'text.delta' ||
           frame.kind === 'thinking.delta' ||
-          frame.kind === 'thinking.promote') &&
+          frame.kind === 'thinking.promote' ||
+          frame.kind === 'text.continued') &&
         this.isSlotLocked(frameTurnId)
       ) {
         this.onLifecycleAnomaly?.(`late-frame-on-settled-slot:${frame.kind}:${frameTurnId}`, frame);

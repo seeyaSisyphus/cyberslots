@@ -1302,7 +1302,7 @@ export interface RemoteRemoveQueuedResult {
  *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
-  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
+  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string; continuedAfterStop?: 'todo_reminder' }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
       kind: 'tool_call';

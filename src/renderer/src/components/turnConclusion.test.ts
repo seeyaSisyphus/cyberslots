@@ -6,7 +6,7 @@ import { buildTurnConclusions, getTurnConclusion } from './turnConclusion';
 
 let nextId = 0;
 
-function text(turnId: number, body: string, planDoc = false): UnifiedMessage {
+function text(turnId: number, body: string, planDoc = false): Extract<UnifiedMessage, { kind: 'text' }> {
   return {
     kind: 'text',
     id: `m${nextId++}`,
@@ -106,5 +106,22 @@ describe('buildTurnConclusions（Worked for 外最终结论提取）', () => {
     const end = messages[5] as Extract<UnifiedMessage, { kind: 'turn_end' }>;
     expect(getTurnConclusion(messages, end)).toBe('开头陈述\n\n可见结论');
     expect(buildTurnConclusions(messages).get(end.id)).toBe('开头陈述\n\n可见结论');
+  });
+
+  it('带 continuedAfterStop 的完整方案 + todo_reminder 清理 + 补充说明，合并两段可见结论', () => {
+    const fullPlan: UnifiedMessage = {
+      ...text(1, '完整方案正文'),
+      continuedAfterStop: 'todo_reminder',
+    };
+    const messages = [
+      tool(1, 'bash'),
+      fullPlan,
+      thinking(1),
+      tool(1, 'todo'),
+      text(1, '补充说明'),
+      turnEnd(1),
+    ];
+    const end = messages[5] as Extract<UnifiedMessage, { kind: 'turn_end' }>;
+    expect(getTurnConclusion(messages, end)).toBe('完整方案正文\n\n补充说明');
   });
 });

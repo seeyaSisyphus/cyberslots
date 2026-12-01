@@ -838,6 +838,8 @@ export type UnifiedMessage =
       /** plan_exit question 的 requestId（opencode 实验计划模式）——「按此计划实施」
        *  按钮据此答 Yes 触发 opencode 原生 plan→build 切换。 */
       planExitRequestId?: string;
+      /** 该正文对应的 assistant 消息已按原生 stop 正常结束，随后引擎在同回合因待办提醒续跑。 */
+      continuedAfterStop?: 'todo_reminder';
     }
   | {
       kind: 'thinking';

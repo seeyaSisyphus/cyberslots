@@ -504,6 +504,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           planDoc: raw.planDoc,
           planImplemented: raw.planImplemented,
           planExitRequestId: raw.planExitRequestId,
+          ...(raw.continuedAfterStop ? { continuedAfterStop: raw.continuedAfterStop } : {}),
         });
         break;
       case 'thinking':

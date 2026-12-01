@@ -26,7 +26,7 @@ function freshStates(): Record<OmpBodyChannel, ChannelState> {
   };
 }
 
-function ompMessageHasToolCall(message: Record<string, unknown>): boolean {
+export function ompMessageHasToolCall(message: Record<string, unknown>): boolean {
   if (message.stopReason === 'toolUse') return true;
   const content = Array.isArray(message.content) ? message.content : [];
   return content.some((part) => typeof part === 'object' && part !== null && (part as Record<string, unknown>).type === 'toolCall');

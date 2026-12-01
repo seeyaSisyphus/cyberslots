@@ -289,6 +289,7 @@ export class SessionEventRouter {
         else this.host.dropTowerSnapshot(sessionId);
         return { stop: false, event };
       case 'thinking.promote':
+      case 'text.continued':
       case 'subagents.conflict':
       case 'usage.subagent-duration':
       case 'swarm.update':

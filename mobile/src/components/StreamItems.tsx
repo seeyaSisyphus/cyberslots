@@ -57,6 +57,7 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       <TurnStats
         msg={m}
         turnTexts={ctx.turnTexts?.get(m.turnId) ?? []}
+        conclusionText={ctx.turnConclusions ? (ctx.turnConclusions.get(m.id) ?? '') : undefined}
         sessionEngine={ctx.sessionEngine}
         sessionModelId={ctx.sessionModelId}
         metrics={ctx.turnMetrics?.get(m.id)}

@@ -18,7 +18,7 @@ import {
   TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
   TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
 } from '../ompShared/textToolTranscriptGuard';
-import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
+import { ompMessageHasToolCall, OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -75,6 +75,7 @@ import {
   extractOmpMessageFields,
   extractOmpNarrationTexts,
   extractOmpUsageFields,
+  ompMessageHasDeliverableText,
 } from './dialect/wireParse';
 import {
   type ActiveTurn,
@@ -82,6 +83,7 @@ import {
   GENERATION_FAILED_RE,
   type TurnFailure,
   asyncJobOf,
+  mapOmpTodos,
   num,
   parseTaskResultEnvelopes,
   resolvedToolLocationsFor,
@@ -140,6 +142,7 @@ export class OmpTurnLifecycle {
 
   private activeBackgroundPending = false;
   private currentMessageId: string | undefined;
+  private lastCompletedStopMessage: { turnId: number; messageId: string } | undefined;
   private turnTextBuffer = '';
   private turnTextTail = '';
   private turnTextSinceTool = '';
@@ -166,6 +169,7 @@ export class OmpTurnLifecycle {
   set activeTurn(value: ActiveTurn | undefined) {
     if (value === undefined) {
       this.activeBackgroundPending = false;
+      this.lastCompletedStopMessage = undefined;
       this.turnSettlement.submit({ kind: 'turn.settlement', op: 'turn-abandoned' });
       return;
     }
@@ -253,6 +257,7 @@ export class OmpTurnLifecycle {
     this.turnFailure = undefined;
     this.turnDurationObservedMs = undefined;
     this.activeBackgroundPending = false;
+    this.lastCompletedStopMessage = undefined;
     let id: number;
     if (host) {
       id = this.turnSettlement.turnId + 1;
@@ -286,6 +291,9 @@ export class OmpTurnLifecycle {
     if (delta === undefined) return;
     const turn = this.ensureTurn(false);
     const messageId = str(frame.messageId);
+    if (this.lastCompletedStopMessage && messageId !== this.lastCompletedStopMessage.messageId) {
+      this.lastCompletedStopMessage = undefined;
+    }
     if (messageId !== undefined) this.currentMessageId = messageId;
     this.toolPlaceholders.push(turn, eventType, this.currentMessageId, delta);
   }
@@ -294,12 +302,16 @@ export class OmpTurnLifecycle {
     const message = extractOmpMessageFields(frame);
     if (!message) return;
     if (message.role === 'custom') {
+      this.lastCompletedStopMessage = undefined;
       this.onCustomMessage(message);
       return;
     }
     if (message.role !== 'assistant') {
-      if (this.activeTurn && (message.role === 'user' || message.role === 'toolResult')) {
-        this.host.notifySteerBoundary?.();
+      if (message.role === 'user' || message.role === 'toolResult') {
+        this.lastCompletedStopMessage = undefined;
+        if (this.activeTurn) {
+          this.host.notifySteerBoundary?.();
+        }
       }
       return;
     }
@@ -308,7 +320,8 @@ export class OmpTurnLifecycle {
     this.accountUsage(message);
     void this.host.refreshContextUsage(undefined);
     const stopReason = str(message.stopReason);
-    if (stopReason === 'error' || num(message.errorStatus) !== undefined) {
+    const hasError = stopReason === 'error' || num(message.errorStatus) !== undefined;
+    if (hasError) {
       const errorId = num(message.errorId);
       this.turnFailure = {
         message: str(message.errorMessage) ?? L('上游生成失败', 'Upstream generation failed'),
@@ -316,11 +329,44 @@ export class OmpTurnLifecycle {
         status: num(message.errorStatus),
       };
     }
+    const completedMessageId = str(frame.messageId) ?? this.currentMessageId;
+    this.currentMessageId = undefined;
+    const activeTurn = this.activeTurn;
+    if (
+      activeTurn &&
+      !hasError &&
+      !this.turnFailure &&
+      stopReason === 'stop' &&
+      completedMessageId !== undefined &&
+      !ompMessageHasToolCall(message) &&
+      !this.retryKernel.activeChain &&
+      ompMessageHasDeliverableText(message)
+    ) {
+      this.lastCompletedStopMessage = { turnId: activeTurn.id, messageId: completedMessageId };
+    } else {
+      this.lastCompletedStopMessage = undefined;
+    }
+  }
+
+  onTodoReminder(frame: OmpFrame): void {
+    const completed = this.lastCompletedStopMessage;
+    this.lastCompletedStopMessage = undefined;
+    const activeTurn = this.activeTurn;
+    if (!activeTurn || !completed || completed.turnId !== activeTurn.id) return;
+    const entries = Array.isArray(frame.todos) ? mapOmpTodos(frame.todos) : undefined;
+    if (!entries || entries.length === 0) return;
+    this.host.kernel.applyIntent({
+      kind: 'text.continued',
+      turnId: activeTurn.id,
+      messageId: completed.messageId,
+      reason: 'todo_reminder',
+    });
   }
 
   onToolStart(frame: OmpFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
+    this.lastCompletedStopMessage = undefined;
     this.toolPlaceholders.discardPending();
     this.noteRealToolCall(toolCallId);
     const turn = this.ensureTurn(false);
@@ -486,6 +532,7 @@ export class OmpTurnLifecycle {
   }
 
   onAutoRetryStart(frame: OmpFrame): void {
+    this.lastCompletedStopMessage = undefined;
     const turnId = this.ensureTurn(false);
     const attempt = num(frame.attempt) ?? 1;
     const maxAttempts = num(frame.maxAttempts) ?? 10;
@@ -574,6 +621,7 @@ export class OmpTurnLifecycle {
     this.host.controlPlane.settleOpenQuestions(settleReason);
     this.settleEngineRetry(finalStop);
     this.currentMessageId = undefined;
+    this.lastCompletedStopMessage = undefined;
     const usage = this.finishUsage(turn.id);
     const durationMs = Date.now() - turn.startedAt;
     const bgPending = extra.backgroundPending || this.host.bgLedger.hasPending();
@@ -611,6 +659,7 @@ export class OmpTurnLifecycle {
     this.toolTitles.clear();
     this.pendingPrompt = undefined;
     this.activeBackgroundPending = false;
+    this.lastCompletedStopMessage = undefined;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
   }
 

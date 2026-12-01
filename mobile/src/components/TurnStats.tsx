@@ -215,6 +215,7 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
 export function TurnStats({
   msg,
   turnTexts,
+  conclusionText,
   sessionEngine,
   sessionModelId,
   metrics,
@@ -223,6 +224,8 @@ export function TurnStats({
 }: {
   msg: Extract<RemoteMessage, { kind: 'turn_end' }>;
   turnTexts: string[];
+  /** 与桌面 TurnStats 同口径的最终可见结论（由 @shared/turnFold.buildTurnConclusions 产出）；缺省回落末段正文。 */
+  conclusionText?: string;
   sessionEngine?: string;
   sessionModelId?: string;
   /** 本回合过程指标（@shared/usageSummary.summarizeTurnMetrics 产出；缺省 = 不渲染新指标行）。 */
@@ -296,15 +299,15 @@ export function TurnStats({
       if (!ok) onToast(t('copyFailed'));
     });
   };
-  const conclusionText = turnTexts[turnTexts.length - 1] ?? '';
+  const conclusionTextValue = conclusionText !== undefined ? conclusionText : (turnTexts[turnTexts.length - 1] ?? '');
 
   return (
     <div ref={containerRef} className="-my-1 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
       {/* 移动端自适应：若单行放得下则整行展示；若放不下换行，则将 token 统计独立换至第二行 */}
       <div className={`flex ${wrapTokens ? 'flex-col items-start gap-y-1' : 'flex-wrap items-center gap-x-[2px] gap-y-0.5'}`}>
         <div ref={metaRef} className="flex items-center gap-x-[2px] shrink-0">
-          {!!conclusionText && (
-            <button onClick={() => copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: isCopied('conclusion') ? 'var(--ok)' : undefined }} aria-label={t('copyConclusion')}>
+          {!!conclusionTextValue && (
+            <button onClick={() => copy(conclusionTextValue, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: isCopied('conclusion') ? 'var(--ok)' : undefined }} aria-label={t('copyConclusion')}>
               <Ic name={isCopied('conclusion') ? 'check' : 'clipCheck'} size={11} />
             </button>
           )}

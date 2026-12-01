@@ -340,6 +340,12 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
         remote.handleThinkingPromote?.(env.sessionId, ev.turnId);
       }
       break;
+    case 'text.continued':
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        remote.closeThinkingSegment?.(env.sessionId, ev.turnId);
+        remote.noteStreamDivider(env.sessionId, ev.turnId);
+      }
+      break;
     case 'tool.upsert':
       // 执行过程可见性：仅新 toolCallId 才切正文/思考段（同 id 就地刷新不打断思考或正文流）。
       if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {

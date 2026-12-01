@@ -4,7 +4,7 @@
  * 将原有的扁平联合按产出责任拆为三个互不相交的子联合：
  * 1. `EngineStreamEvent` — 引擎适配器协议帧的规范化投影（30 种）
  * 2. `HostSessionEvent` — 宿主 / SessionManager 产出的会话与队列控制事件（15 种）
- * 3. `ProductFeatureEvent` — 本产品特有能力事件（6 种）
+ * 3. `ProductFeatureEvent` — 本产品特有能力事件（7 种）
  *
  * `EngineEvent` 继续作为唯一 IPC 传输联合保持向后兼容，不改变总线或折叠顺序；
  * 运行时可通过 `ENGINE_EVENT_OWNERSHIP` 与类型守卫区分归属。
@@ -385,7 +385,7 @@ export type HostSessionEvent =
   | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message?: string; source?: 'client' | 'engine' | 'provider' }
   | { type: 'turn.retry.cancelled'; turnId: number; retryId: string };
 
-/** 产品特性事件（6 种）：本产品增强功能事件，无直接统一的原始引擎协议帧。 */
+/** 产品特性事件（7 种）：本产品增强功能事件，无直接统一的原始引擎协议帧。 */
 export type ProductFeatureEvent =
   /** 把已落地的思考段改判为**正文**（omp `ThinkingContent.narration`：模型在工具调用
    *  之间写给用户的答复，上游以 signed thinking 块返回，语义是「当正文显示」）。
@@ -396,6 +396,9 @@ export type ProductFeatureEvent =
    *  文本的**后缀**」命中并切分；命中不了就原样返回 —— 宁可不动，绝不把推理内容
    *  错当正文塞给用户。 */
   | { type: 'thinking.promote'; turnId: number; text: string; messageId?: string }
+  /** 标记已按原生 stop 完成的正文随后因引擎提醒在同一回合内被续跑（目前仅 omp `todo_reminder`）。
+   *  单开事件避免污染跨引擎通用的 `plan.update`，并与 `thinking.promote` 同级承接事后回标。 */
+  | { type: 'text.continued'; turnId: number; messageId: string; reason: 'todo_reminder' }
   /** 检测到全局 env 覆盖逐角色配置（如 CLAUDE_CODE_SUBAGENT_MODEL）；仅 CLI <2.1.251 旧语义下可能 active（2.1.251 起该变量仅作子代理默认模型，角色 model: 优先，不再构成覆盖冲突 —— 适配层按版本门控不再上报）。 */
   | { type: 'subagents.conflict'; env?: string; active: boolean }
   /** Opencode v2 subagent output duration for fairer t/s denominator (2026-10-15).
@@ -420,7 +423,7 @@ export type AnyOwnedEngineEvent = EngineStreamEvent | HostSessionEvent | Product
 
 export type EngineEventOwnership = 'engine' | 'host' | 'product';
 
-/** 编译期穷举的三层事件归属真源表（51 个变体）。 */
+/** 编译期穷举的三层事件归属真源表（53 个变体）。 */
 export const ENGINE_EVENT_OWNERSHIP: Readonly<Record<AnyOwnedEngineEvent['type'], EngineEventOwnership>> = {
   // ---- 引擎流：30 种 ----
   'session.status': 'engine',
@@ -470,8 +473,9 @@ export const ENGINE_EVENT_OWNERSHIP: Readonly<Record<AnyOwnedEngineEvent['type']
   'turn.retry.recovered': 'host',
   'turn.retry.exhausted': 'host',
   'turn.retry.cancelled': 'host',
-  // ---- 产品特性：6 种 ----
+  // ---- 产品特性：7 种 ----
   'thinking.promote': 'product',
+  'text.continued': 'product',
   'subagents.conflict': 'product',
   'usage.subagent-duration': 'product',
   'swarm.update': 'product',

@@ -54,6 +54,7 @@ import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import { buildTurnConclusions } from '@shared/turnFold';
 import { normalizeEngineId, planModeSupported, engineLabel, type EngineId } from '@shared/types';
 import { canSessionTriggerXAgent } from '@shared/xagentDispatch';
 import { canMobileSessionTriggerXAgent } from './session/xagentMobileCapability';
@@ -1313,6 +1314,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   gapAnchorKeyRef.current = gapAnchorKey;
 
   const turnTexts = useTurnTexts(messages);
+  const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
   const turnCosts = useTurnCosts(sessionId, messages);
 
@@ -1352,6 +1354,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       sessionEngine: session?.engine,
       sessionModelId: session?.modelId,
       turnTexts,
+      turnConclusions,
       turnMetrics,
       turnCosts,
       onToast: showToast,
@@ -1377,6 +1380,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       session?.engine,
       session?.modelId,
       turnTexts,
+      turnConclusions,
       turnMetrics,
       turnCosts,
       showToast,

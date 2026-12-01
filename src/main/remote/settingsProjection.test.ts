@@ -1659,4 +1659,29 @@ describe('toRemoteMessages — 交互策略字段逐字段透传', () => {
       changeKind: 'modify',
     });
   });
+
+  it('toRemoteMessages 透传 text.continuedAfterStop，普通 text 不增加多余键', () => {
+    const continued: UnifiedMessage = {
+      kind: 'text',
+      id: 'txt-cont',
+      turnId: 1,
+      text: '完整方案',
+      streaming: false,
+      createdAt: 1,
+      continuedAfterStop: 'todo_reminder',
+    };
+    const plain: UnifiedMessage = {
+      kind: 'text',
+      id: 'txt-plain',
+      turnId: 1,
+      text: '普通正文',
+      streaming: false,
+      createdAt: 2,
+    };
+    const [r1, r2] = toRemoteMessages([continued, plain], 'zh');
+    expect(r1?.kind).toBe('text');
+    expect(r2?.kind).toBe('text');
+    if (r1?.kind === 'text') expect(r1.continuedAfterStop).toBe('todo_reminder');
+    if (r2?.kind === 'text') expect('continuedAfterStop' in r2).toBe(false);
+  });
 });

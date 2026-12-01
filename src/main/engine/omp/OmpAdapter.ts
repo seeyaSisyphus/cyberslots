@@ -798,6 +798,7 @@ export class OmpAdapter
         this.runtimeSync.onGoalUpdated(frame);
         return;
       case 'todo_reminder':
+        this.turnLifecycle.onTodoReminder(frame);
         this.runtimeSync.onTodoReminder(frame);
         return;
       case 'available_commands_update':

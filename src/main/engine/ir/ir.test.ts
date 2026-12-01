@@ -35,6 +35,7 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
       { kind: 'text.delta', turnId: 1, text: 'chunk' },
       { kind: 'thinking.delta', turnId: 1, text: 'think' },
       { kind: 'thinking.promote', turnId: 1, text: 'promoted' },
+      { kind: 'text.continued', turnId: 1, messageId: 'm-1', reason: 'todo_reminder' },
       {
         kind: 'tool.upsert',
         turnId: 1,
@@ -152,6 +153,11 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
       mode: 'patch',
     });
     expect(resEmptyId.ok).toBe(false);
+
+    // text.continued 校验必填字段与合法 reason
+    expect(validateCanonicalFrame({ kind: 'text.continued', turnId: 1, messageId: ' ', reason: 'todo_reminder' }).ok).toBe(false);
+    expect(validateCanonicalFrame({ kind: 'text.continued', turnId: 1, messageId: 'm-1', reason: 'other' }).ok).toBe(false);
+    expect(validateCanonicalFrame({ kind: 'text.continued', turnId: Number.NaN, messageId: 'm-1', reason: 'todo_reminder' }).ok).toBe(false);
   });
 
   it('permission.request 校验 blocking/persistence/reopen 并经 IR 转换原样落到 EngineEvent', () => {
