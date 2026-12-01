@@ -41,7 +41,7 @@ export function AgentStateBadge({ state }: { state: WorkflowAgentState }): JSX.E
   return (
     <span
       className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-        done ? 'bg-ok/10 text-ok' : failed ? 'bg-err/10 text-err' : 'bg-bg-hover text-ink-faint'
+        done ? 'subagent-done-avatar' : failed ? 'bg-err/10 text-err' : 'bg-bg-hover text-ink-faint'
       }`}
     >
       {done ? <CircleCheck size={11} /> : failed ? <CircleAlert size={11} /> : <CircleSlash size={11} />}

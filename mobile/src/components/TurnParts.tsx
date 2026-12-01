@@ -618,7 +618,7 @@ export const renderToolStandalone = (msg: ToolCallMsg): JSX.Element => <ToolStan
 export { SubagentStats };
 
 const TASK_AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
-  done: 'bg-ok/10 text-ok',
+  done: 'subagent-done-avatar',
   failed: 'bg-err/10 text-err',
   canceled: 'bg-bg-hover text-ink-faint',
   unknown: 'bg-bg-hover text-ink-faint',
@@ -626,7 +626,7 @@ const TASK_AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
 };
 
 const TASK_TERMINAL_TEXT_CLASS: Record<Exclude<TaskCardTerminalBadge, 'none'>, string> = {
-  done: 'inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-ok',
+  done: 'inline-flex shrink-0 items-center gap-1 text-[11px] font-medium subagent-done-text',
   unknown: 'shrink-0 text-[11px] text-ink-faint',
   failed: 'shrink-0 text-[11px] font-medium text-err',
   canceled: 'shrink-0 text-[11px] text-ink-faint',

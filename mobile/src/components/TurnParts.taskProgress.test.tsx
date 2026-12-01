@@ -392,7 +392,7 @@ describe('TurnParts 实时子代理执行过程推进', () => {
     });
 
     expect(host.querySelector('.engine-orbit-ring')).toBeNull();
-    expect(host.querySelector('span[aria-hidden].rounded-full')?.className).toContain('bg-ok/10');
+    expect(host.querySelector('span[aria-hidden].rounded-full')?.className).toContain('subagent-done-avatar');
     expect(host.querySelector('[data-badge="subagent-terminal"]')?.textContent).toContain('Done');
     expect(host.querySelector('[data-badge="subagent-name"]')?.textContent).toBe('OS & System Integration Auditor');
     expect(host.textContent).not.toContain('≈ deepseek-flash');

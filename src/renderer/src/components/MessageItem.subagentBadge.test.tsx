@@ -221,15 +221,14 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
   const iconCircle = (host: HTMLElement): HTMLElement | null =>
     host.querySelector('span[aria-hidden].rounded-full') as HTMLElement | null;
 
-  it('真完成态：左侧 Bot 圆片浅绿底绿图标，右侧显示绿色对号「已完成」', async () => {
+  it('真完成态：左侧 Bot 圆片淡鼠尾草绿底图标，右侧显示淡绿对号「已完成」', async () => {
     const host = await render(taskMsg(undefined, '审计任务', { model: 'deepseek-flash' }, undefined, { status: 'completed' }));
     expect(host.querySelector('.engine-orbit-ring')).toBeNull();
     const circle = iconCircle(host);
-    expect(circle?.className).toContain('bg-ok/10');
-    expect(circle?.className).toContain('text-ok');
+    expect(circle?.className).toContain('subagent-done-avatar');
     const badge = host.querySelector('[data-badge="subagent-terminal"]');
     expect(badge?.getAttribute('data-badge-kind')).toBe('done');
-    expect(badge?.className).toContain('text-ok');
+    expect(badge?.className).toContain('subagent-done-text');
     expect(badge?.querySelector('.lucide-circle-check')).toBeTruthy();
     expect(badge?.textContent).toContain('已完成');
   });
@@ -252,7 +251,7 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
 
     const canceled = await render(taskMsg(undefined, '取消任务', undefined, undefined, { status: 'canceled' }));
     expect(iconCircle(canceled)?.className).toContain('bg-bg-hover');
-    expect(iconCircle(canceled)?.className).not.toContain('bg-ok/10');
+    expect(iconCircle(canceled)?.className).not.toContain('subagent-done-avatar');
     const canceledBadge = canceled.querySelector('[data-badge="subagent-terminal"]');
     expect(canceledBadge?.getAttribute('data-badge-kind')).toBe('canceled');
     expect(canceledBadge?.textContent).toBe('Canceled');
@@ -260,7 +259,7 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
 
   it('诚实性边界：bgFallbackSettled / detached / receipt / proposed 绝不亮绿标', async () => {
     const fallback = await render(taskMsg(undefined, '兜底任务', undefined, { bgFallbackSettled: true }, { status: 'completed' }));
-    expect(iconCircle(fallback)?.className).not.toContain('bg-ok/10');
+    expect(iconCircle(fallback)?.className).not.toContain('subagent-done-avatar');
     expect(fallback.querySelector('[data-badge="subagent-terminal"]')?.getAttribute('data-badge-kind')).toBe('unknown');
     expect(fallback.textContent).not.toContain('已完成');
 
@@ -271,7 +270,7 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
     ] as const) {
       const host = await render(taskMsg(undefined, '边界任务', undefined, { ...extra }, { status }));
       expect(iconCircle(host)?.className).toContain('bg-bg-hover');
-      expect(iconCircle(host)?.className).not.toContain('bg-ok/10');
+      expect(iconCircle(host)?.className).not.toContain('subagent-done-avatar');
       expect(host.querySelector('[data-badge="subagent-terminal"]')).toBeNull();
       expect(host.textContent).not.toContain('已完成');
       expect(host.textContent).not.toContain('Done');

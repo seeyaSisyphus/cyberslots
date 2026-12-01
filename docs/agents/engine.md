@@ -6,7 +6,7 @@
 
 ## 契约
 
-29. **子代理任务卡动效赋能与极简紧凑状态机（强制）**：子代理卡（`TaskCard`）双端严禁堆叠 `Delegating` 或免审批冗余标；执行态由左圆片挂载金色星轨与脉冲星芒（`engine-orbit-ring`+`brand-sparkle`）让位标题；真完成态左圆片转浅绿底绿图标（`bg-ok/10 text-ok`）并右显绿色对号 `已完成`/`Done`（`bgFallbackSettled`/`detached`/回执/proposed 绝不亮绿标，异常显 `Failed`/灰 `Canceled`），展开首位呈指标与摘要。
+29. **子代理任务卡动效赋能与极简紧凑状态机（强制）**：`TaskCard` 双端严禁堆叠 `Delegating` 或免审批标；执行态左圆片挂金色星轨与脉冲星芒（`engine-orbit-ring`）让位标题；真完成态左圆片转柔绿（`.subagent-done-avatar`/`.subagent-done-text` = 鼠尾草绿，**禁改回 `--ok` 亮绿**）并右显同色对号 `已完成`/`Done`（`bgFallbackSettled`/`detached`/回执/proposed 绝不亮绿标，异常 `Failed`/灰 `Canceled`），展开出指标。
 
 62. **引擎会话级状态跨端投影规范（强制）**：桌面端 Composer 级引擎状态面（如 GoalBar 的 goal 状态）在手机端的可见性必须经 `SessionRuntimeView`（或专用 RPC 推送）投影同语义数据——引擎事件喂值、complete/clear 置 null、生命周期（展示/互斥/收起）双端同语义，严禁只做桌面渲染层本地态导致手机端状态面整体缺失（2026-09-06 GoalStatusPill 补齐前即此病：goal 只能在手机端发出、发出后无任何在途感知）。
 
