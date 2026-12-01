@@ -46,4 +46,27 @@ describe('OmpSubagentBatch', () => {
     expect(batch.applySubagentResult(v, 'FRESH', { receivedAt: Date.now() + 100, durationMs: 50 })).toBe(true);
     expect(emitted.at(-1)).toMatchObject({ cardId: v.cardId, status: 'completed', text: 'FRESH' });
   });
+
+  it('keeps human-readable title once resolved and never lets id frames overwrite it', () => {
+    const { batch } = makeBatch();
+    const v = batch.ensureSplitView('call_3', 0, { id: 'ReviewBackend-2' });
+
+    batch.fillSplitViewFromPayload(v, { id: 'ReviewBackend-2', status: 'started' });
+    expect(v.title).toBe('ReviewBackend-2');
+
+    batch.fillSplitViewFromPayload(v, {
+      assignment: '# 你的审核切片：后端 app-api\n更多内容',
+      progress: { id: 'ReviewBackend-2' },
+    });
+    expect(v.title).toBe('# 你的审核切片：后端 app-api');
+
+    batch.fillSplitViewFromPayload(v, { id: 'ReviewBackend-2', status: 'running' });
+    expect(v.title).toBe('# 你的审核切片：后端 app-api');
+
+    batch.fillSplitViewFromPayload(v, {
+      assignment: '# 另一段新任务描述',
+      progress: { id: 'ReviewBackend-2' },
+    });
+    expect(v.title).toBe('# 你的审核切片：后端 app-api');
+  });
 });

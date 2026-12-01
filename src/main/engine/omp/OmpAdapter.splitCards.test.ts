@@ -486,6 +486,136 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     expect([...new Set(upserts(events).map((e) => e.toolCallId))].sort()).toEqual([...before].sort());
     void adapter.dispose();
   });
+
+  it('★ lifecycle → progress → lifecycle 交替：首次拿到 assignment 后标题锁定，后续 lifecycle/event 不得再用 id 覆盖', async () => {
+    const { adapter, as, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'tool_execution_start',
+      toolCallId: SPLIT,
+      toolName: 'task',
+      args: {
+        tasks: [
+          { id: 'ReviewBackend-2', agent: 'task' },
+          { id: 'ReviewCli', agent: 'task' },
+        ],
+      },
+    });
+    expect(lastCard(events, CARD_A)!.title).toBe('ReviewBackend-2');
+    expect(lastCard(events, CARD_B)!.title).toBe('ReviewCli');
+
+    // ① lifecycle(started) 无描述，仍按 id 兜底
+    as.handleFrame(lifecycleFrame('ReviewBackend-2', 0, 'started'));
+    expect(lastCard(events, CARD_A)!.title).toBe('ReviewBackend-2');
+
+    // ② progress 带 assignment（id 在 progress.id），升级为人类可读中文标题
+    as.handleFrame({
+      type: 'subagent_progress',
+      payload: {
+        index: 0,
+        parentToolCallId: SPLIT,
+        detached: true,
+        assignment: '# 你的审核切片：后端 app-api\n逐条核查接口',
+        task: 'Complete assignment thoroughly:\n\n# 你的审核切片：后端 app-api',
+        progress: {
+          index: 0,
+          id: 'ReviewBackend-2',
+          status: 'running',
+          lastIntent: 'Reading backend handlers',
+          tokens: 120,
+          durationMs: 200,
+          toolCount: 1,
+        },
+      },
+    });
+    expect(lastCard(events, CARD_A)!.title).toBe('# 你的审核切片：后端 app-api');
+
+    // ③ 后续 lifecycle / subagent_event / progress 反复交替到达，标题始终保持不变
+    as.handleFrame(lifecycleFrame('ReviewBackend-2', 0, 'running'));
+    as.handleFrame({
+      type: 'subagent_event',
+      payload: {
+        id: 'ReviewBackend-2',
+        event: { type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'src/srv.ts' } },
+      },
+    });
+    as.handleFrame({
+      type: 'subagent_progress',
+      payload: {
+        index: 0,
+        parentToolCallId: SPLIT,
+        detached: true,
+        assignment: '# 你的审核切片：后端 app-api\n逐条核查接口',
+        progress: {
+          index: 0,
+          id: 'ReviewBackend-2',
+          status: 'running',
+          lastIntent: 'Checking auth middleware',
+          tokens: 240,
+          durationMs: 400,
+          toolCount: 2,
+        },
+      },
+    });
+    as.handleFrame(lifecycleFrame('ReviewBackend-2', 0, 'completed'));
+
+    // 从首次拿到 assignment 起，之后每一帧卡标题全部一致（绝不回退成 ReviewBackend-2）
+    const titlesAfterProgress = cardsFor(events, CARD_A)
+      .slice(2)
+      .map((c) => c.title);
+    expect(titlesAfterProgress.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(titlesAfterProgress)).toEqual(new Set(['# 你的审核切片：后端 app-api']));
+    void adapter.dispose();
+  });
+
+  it('★ start 带 name + task，ack/lifecycle → progress → lifecycle 全链路标题稳定为中文切片标题', async () => {
+    const { adapter, as, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'tool_execution_start',
+      toolCallId: SPLIT,
+      toolName: 'task',
+      args: {
+        tasks: [
+          { name: 'ReviewCli', agent: 'task', task: '# 你的审核切片：CLI 工具\n检查参数解析' },
+          { name: 'ReviewWeb', agent: 'task', task: '# 你的审核切片：前端视图\n检查渲染状态' },
+        ],
+      },
+    });
+    as.handleFrame({
+      type: 'tool_execution_end',
+      toolCallId: SPLIT,
+      toolName: 'task',
+      result: {
+        content: [{ type: 'text', text: 'Spawned 2 background agents.' }],
+        details: {
+          async: { state: 'running', jobId: 'ReviewCli', type: 'task' },
+          progress: [
+            { index: 0, id: 'ReviewCli', agent: 'task', status: 'pending', assignment: '# 你的审核切片：CLI 工具\n检查参数解析' },
+            { index: 1, id: 'ReviewWeb', agent: 'task', status: 'pending', assignment: '# 你的审核切片：前端视图\n检查渲染状态' },
+          ],
+        },
+      },
+    });
+    as.handleFrame(lifecycleFrame('ReviewCli', 0, 'started'));
+    as.handleFrame({
+      type: 'subagent_progress',
+      payload: {
+        index: 0,
+        parentToolCallId: SPLIT,
+        detached: true,
+        assignment: '# 你的审核切片：CLI 工具\n检查参数解析',
+        progress: { index: 0, id: 'ReviewCli', status: 'running', lastIntent: 'Reading cli.ts', tokens: 100, durationMs: 100, toolCount: 1 },
+      },
+    });
+    as.handleFrame(lifecycleFrame('ReviewCli', 0, 'completed'));
+
+    // ack 之后（含 lifecycle → progress → lifecycle），CLI 卡标题始终稳定，不被 ReviewCli 覆盖
+    const postAckTitles = cardsFor(events, CARD_A)
+      .slice(1)
+      .map((c) => c.title);
+    expect(postAckTitles.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(postAckTitles)).toEqual(new Set(['# 你的审核切片：CLI 工具']));
+    void adapter.dispose();
+  });
 });
 
 describe('parseOmpDurationMs（真实信封 duration 字符串）', () => {

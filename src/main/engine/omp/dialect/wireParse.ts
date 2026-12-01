@@ -29,6 +29,42 @@ export function firstNonEmptyLine(text: string | undefined): string | undefined 
   return undefined;
 }
 
+export type SubagentTitleTier = 'id' | 'name' | 'description';
+
+export interface SubagentTitleCandidate {
+  title: string;
+  tier: SubagentTitleTier;
+}
+
+/** 提取子代理候选标题及优先级（`description` / `assignment` > `name` > `task` > `id`，不用 `agent`）。 */
+export function subagentTitleCandidate(payload: Record<string, unknown>): SubagentTitleCandidate | undefined {
+  const progress = isRecord(payload.progress) ? payload.progress : undefined;
+  const description =
+    firstNonEmptyLine(str(payload.description)) ??
+    firstNonEmptyLine(progress ? str(progress.description) : undefined) ??
+    firstNonEmptyLine(str(payload.assignment)) ??
+    firstNonEmptyLine(progress ? str(progress.assignment) : undefined);
+  if (description !== undefined) return { title: description, tier: 'description' };
+  const name =
+    firstNonEmptyLine(str(payload.name)) ??
+    firstNonEmptyLine(progress ? str(progress.name) : undefined);
+  if (name !== undefined) return { title: name, tier: 'name' };
+  const task =
+    firstNonEmptyLine(str(payload.task)) ??
+    firstNonEmptyLine(progress ? str(progress.task) : undefined);
+  if (task !== undefined) return { title: task, tier: 'description' };
+  const id =
+    firstNonEmptyLine(str(payload.id)) ??
+    firstNonEmptyLine(progress ? str(progress.id) : undefined);
+  if (id !== undefined) return { title: id, tier: 'id' };
+  return undefined;
+}
+
+/** 子代理 rail 标题：人类可读描述/任务书首行 → 模型自选 name → 帧 id 兜底（不用 `agent`）。 */
+export function subagentBackgroundTitle(payload: Record<string, unknown>): string | undefined {
+  return subagentTitleCandidate(payload)?.title;
+}
+
 /** 批量 task（`args.tasks[]`）首个槽位的任务书（RPC 实测派发恒走批量形态）。 */
 export function batchTaskOf(args: Record<string, unknown>): unknown {
   const tasks = args.tasks;
@@ -408,19 +444,33 @@ export function extractOmpBatchJobEntries(
 
 export function extractOmpDispatchMembers(
   args: Record<string, unknown> | undefined,
-): Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> {
+): Array<{ id: string; title?: string; titleTier?: SubagentTitleTier; agent?: string; taskPrompt?: string }> {
   const tasks = args?.tasks;
   if (!Array.isArray(tasks) || tasks.length <= 1) return [];
-  const out: Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> = [];
+  const out: Array<{
+    id: string;
+    title?: string;
+    titleTier?: SubagentTitleTier;
+    agent?: string;
+    taskPrompt?: string;
+  }> = [];
   tasks.forEach((entry, index) => {
     if (!isRecord(entry)) return;
     const name = str(entry.name);
-    const id = name ?? str(entry.id) ?? `slot:${index}`;
+    const rawId = str(entry.id);
+    const id = name ?? rawId ?? `slot:${index}`;
     const agent = str(entry.agent);
     const taskPrompt = str(entry.task);
+    const titleCandidate = subagentTitleCandidate({
+      ...(str(entry.description) ? { description: entry.description } : {}),
+      ...(str(entry.assignment) ? { assignment: entry.assignment } : {}),
+      ...(name ? { name } : {}),
+      ...(!name && taskPrompt ? { task: taskPrompt } : {}),
+      ...(rawId ? { id: rawId } : {}),
+    });
     out.push({
       id,
-      ...(name ? { title: name } : {}),
+      ...(titleCandidate ? { title: titleCandidate.title, titleTier: titleCandidate.tier } : {}),
       ...(agent ? { agent } : {}),
       ...(taskPrompt ? { taskPrompt } : {}),
     });
@@ -433,6 +483,8 @@ export function extractOmpBatchAckProgress(frame: OmpFrame): {
   items: Array<{
     index: number;
     id: string;
+    title?: string;
+    titleTier?: SubagentTitleTier;
     agent?: string;
     taskPrompt?: string;
     taskPromptTruncated?: boolean;
@@ -451,6 +503,8 @@ export function extractOmpBatchAckProgress(frame: OmpFrame): {
   const items: Array<{
     index: number;
     id: string;
+    title?: string;
+    titleTier?: SubagentTitleTier;
     agent?: string;
     taskPrompt?: string;
     taskPromptTruncated?: boolean;
@@ -466,6 +520,7 @@ export function extractOmpBatchAckProgress(frame: OmpFrame): {
     const id = str(entry.id) ?? str(entry.name) ?? `slot:${index}`;
     const agent = str(entry.agent);
     const captured = captureTaskPrompt(entry.task) ?? captureTaskPrompt(entry.assignment);
+    const titleCandidate = subagentTitleCandidate(entry);
     const tokens = num(entry.tokens);
     const durationMs = num(entry.durationMs);
     const toolCount = num(entry.toolCount);
@@ -474,6 +529,7 @@ export function extractOmpBatchAckProgress(frame: OmpFrame): {
     items.push({
       index,
       id,
+      ...(titleCandidate !== undefined ? { title: titleCandidate.title, titleTier: titleCandidate.tier } : {}),
       ...(agent !== undefined ? { agent } : {}),
       ...(captured !== undefined
         ? { taskPrompt: captured.taskPrompt, taskPromptTruncated: captured.taskPromptTruncated }

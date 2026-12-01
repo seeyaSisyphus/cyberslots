@@ -84,6 +84,15 @@ describe('ompWire', () => {
     expect(backgroundStatusFromAsyncState('weird')).toBe('lost');
     expect(subagentBackgroundTaskId({ id: 'a', parentToolCallId: 'p1' })).toBe('subagent:p1:a');
     expect(subagentBackgroundTitle({ agent: 'task', name: 'WorkerA' })).toBe('WorkerA');
+    expect(subagentBackgroundTitle({ id: 'ReviewBackend-2', description: '后端审核' })).toBe('后端审核');
+    expect(
+      subagentBackgroundTitle({
+        id: 'ReviewBackend-2',
+        assignment: '# 你的审核切片：后端 app-api\n细节',
+        task: 'Complete assignment thoroughly:\n\n# 你的审核切片：后端 app-api',
+      }),
+    ).toBe('# 你的审核切片：后端 app-api');
+    expect(subagentBackgroundTitle({ id: 'ReviewBackend-2' })).toBe('ReviewBackend-2');
     expect(engineProgressLine({ recentTools: [{ intent: 'Reading file' }] })).toBe('Reading file');
     expect(outputTailLines(['l1', { line: 'l2' }])).toEqual(['l1', 'l2']);
     expect(frameBytes({ type: 'ping' })).toBe(Buffer.byteLength('{"type":"ping"}\n', 'utf8'));

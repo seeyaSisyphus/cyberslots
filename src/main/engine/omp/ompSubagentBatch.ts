@@ -26,11 +26,18 @@ import {
   num,
   parseTaskResultEnvelopes,
   str,
-  subagentBackgroundTitle,
+  subagentTitleCandidate,
   toolStatusFromEnvelope,
+  type SubagentTitleTier,
   type SubagentView,
 } from './ompWire';
 import type { OmpFrame } from './rpcTransport';
+
+const TITLE_TIER_RANK: Record<SubagentTitleTier, number> = {
+  id: 1,
+  name: 2,
+  description: 3,
+};
 
 export interface OmpSubagentBatchHost {
   readonly settledTools: SettledTools;
@@ -330,16 +337,25 @@ export class OmpSubagentBatch {
     }
   }
 
+  private applyViewTitle(view: SubagentView, title: string | undefined, tier: SubagentTitleTier): void {
+    if (title === undefined) return;
+    const currentRank = view.title !== undefined ? TITLE_TIER_RANK[view.titleTier ?? 'id'] : 0;
+    if (TITLE_TIER_RANK[tier] > currentRank) {
+      view.title = title;
+      view.titleTier = tier;
+    }
+  }
+
   dispatchMembersFromArgs(
     args: Record<string, unknown> | undefined,
-  ): Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> {
+  ): Array<{ id: string; title?: string; titleTier?: SubagentTitleTier; agent?: string; taskPrompt?: string }> {
     return extractOmpDispatchMembers(args);
   }
 
   ensureSplitView(
     parentToolCallId: string,
     slotIndex: number,
-    member: { id: string; title?: string; agent?: string; taskPrompt?: string },
+    member: { id: string; title?: string; titleTier?: SubagentTitleTier; agent?: string; taskPrompt?: string },
   ): SubagentView {
     const cardId = this.splitCardId(parentToolCallId, slotIndex);
     const existing = this.subagents.get(cardId);
@@ -349,7 +365,7 @@ export class OmpSubagentBatch {
         existing.lineLockedToEngine = undefined;
       }
       if (existing.id !== member.id) this.setViewId(existing, member.id);
-      if (existing.title === undefined && member.title !== undefined) existing.title = member.title;
+      this.applyViewTitle(existing, member.title, member.titleTier ?? 'name');
       if (existing.agentType === undefined && member.agent !== undefined) existing.agentType = member.agent;
       if (existing.taskPrompt === undefined && member.taskPrompt !== undefined) {
         existing.taskPrompt = member.taskPrompt;
@@ -368,7 +384,7 @@ export class OmpSubagentBatch {
       slotIndex,
       parentToolCallId,
       turnId,
-      ...(member.title !== undefined ? { title: member.title } : {}),
+      ...(member.title !== undefined ? { title: member.title, titleTier: member.titleTier ?? 'name' } : {}),
       ...(member.agent !== undefined ? { agentType: member.agent } : {}),
       ...(member.taskPrompt !== undefined ? { taskPrompt: member.taskPrompt, taskPromptTruncated: false } : {}),
       startedAt: Date.now(),
@@ -402,8 +418,8 @@ export class OmpSubagentBatch {
   }
 
   fillSplitViewFromPayload(view: SubagentView, payload: Record<string, unknown>): SubagentView {
-    const title = subagentBackgroundTitle(payload);
-    if (title !== undefined) view.title = title;
+    const candidate = subagentTitleCandidate(payload);
+    if (candidate !== undefined) this.applyViewTitle(view, candidate.title, candidate.tier);
     const agent = str(payload.agent);
     if (agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) view.agentType = agent;
     if (view.taskPrompt === undefined) {
@@ -431,6 +447,7 @@ export class OmpSubagentBatch {
         if (!view) {
           view = this.ensureSplitView(toolCallId, item.index, {
             id: item.id,
+            ...(item.title !== undefined ? { title: item.title, titleTier: item.titleTier } : {}),
             ...(item.agent !== undefined ? { agent: item.agent } : {}),
             ...(item.taskPrompt !== undefined ? { taskPrompt: item.taskPrompt } : {}),
           });
@@ -440,6 +457,7 @@ export class OmpSubagentBatch {
             view.lineLockedToEngine = undefined;
           }
           this.setViewId(view, item.id);
+          if (item.title !== undefined) this.applyViewTitle(view, item.title, item.titleTier ?? 'id');
           if (item.agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) {
             view.agentType = item.agent;
           }

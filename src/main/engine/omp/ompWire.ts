@@ -50,6 +50,10 @@ import {
   outputTailLines,
   resolvedToolLocationsFor,
   str,
+  subagentBackgroundTitle,
+  subagentTitleCandidate,
+  type SubagentTitleCandidate,
+  type SubagentTitleTier,
 } from './dialect/wireParse';
 export {
   asyncJobOf,
@@ -65,6 +69,10 @@ export {
   outputTailLines,
   resolvedToolLocationsFor,
   str,
+  subagentBackgroundTitle,
+  subagentTitleCandidate,
+  type SubagentTitleCandidate,
+  type SubagentTitleTier,
 };
 
 /** 权限轴档位全集（与旧 omp 同构）：plan 已拆为独立开关、不进此列。 */
@@ -264,16 +272,6 @@ export function subagentBackgroundTaskId(view: { id: string; parentToolCallId?: 
 /** 异步作业 taskId：带**进程代际**。 */
 export function asyncBackgroundTaskId(spawnGen: number, jobId: string): string {
   return `async:${spawnGen}:${jobId}`;
-}
-
-/** 子代理 rail 标题：模型自选 name（= 帧 `id`）→ 任务书首行（不用 `agent`）。 */
-export function subagentBackgroundTitle(payload: Record<string, unknown>): string | undefined {
-  return (
-    firstNonEmptyLine(str(payload.name)) ??
-    firstNonEmptyLine(str(payload.id)) ??
-    firstNonEmptyLine(str(payload.description)) ??
-    firstNonEmptyLine(str(payload.assignment) ?? str(payload.task))
-  );
 }
 
 /** 子代理终态（lifecycle / progress / async-result）→ 后台任务终态。 */
@@ -622,6 +620,7 @@ export interface SubagentView {
   detached?: boolean;
   startedAt?: number;
   title?: string;
+  titleTier?: SubagentTitleTier;
   stream: SubagentStream;
   line: string;
   confirmed: boolean;
