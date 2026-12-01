@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, buildTurnConclusions, collapseSnapshotRuns, foldFinishedTurns, getTurnConclusion, hasInFlightTurn, hasTailOpenActivityGroup, hasVisibleActivity, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, buildTurnConclusions, collapseSnapshotRuns, foldFinishedTurns, getTurnConclusion, hasInFlightTurn, hasTailOpenActivityGroup, hasVisibleActivity, isTransparentPlanMsg, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel, type StreamMsg } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -3071,6 +3071,108 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
       ];
       expect(hasInFlightTurn(closedAfterUnbound)).toBe(false);
       expect(shouldShowWorkingTail(closedAfterUnbound)).toBe(false);
+    });
+
+    it('透明 plan 快照（turnId<=0 / sessionLevel / 空 entries）前后置都不造虚假 Working…；无 turn_end 仍在途', () => {
+      // 可失败性自检（契约 203）：删掉 hasInFlightTurn 的 isTransparentPlanMsg 分支，
+      // 下列含前置或迟到 plan(turnId: 0) 的已收尾断言会当场变红（hasInFlightTurn 误报 true）。
+      const planEntries = [{ content: 'step 1', status: 'completed' }];
+      const planMsg = (
+        turnId: number,
+        over: { id?: string; sessionLevel?: boolean; entries?: typeof planEntries } = {},
+      ) => ({
+        kind: 'plan' as const,
+        id: over.id ?? `p-${turnId}`,
+        turnId,
+        entries: over.entries ?? planEntries,
+        ...(over.sessionLevel !== undefined ? { sessionLevel: over.sessionLevel } : {}),
+        createdAt: 4,
+      });
+
+      expect(isTransparentPlanMsg(planMsg(0))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(-1))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(1, { sessionLevel: true }))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(1, { entries: [] }))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(1))).toBe(false);
+      expect(isTransparentPlanMsg({ kind: 'text', id: 'pd', turnId: 1, text: '## 计划', planDoc: true })).toBe(false);
+
+      // 前置 plan(turnId: 0)：与已封口回合 turn_end(1) 编号不同，不得反推流尾仍在跑。
+      const leadingZeroPlan = [planMsg(0), user(1), doneTool(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(leadingZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(leadingZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(leadingZeroPlan, { turnActive: true })).toBe(false);
+
+      // 迟到透明 plan 落在 turn_end(1) 之后：同样不得污染已收尾态。
+      const lateZeroPlan = [user(1), doneTool(1), turnEnd(1, 'end_turn'), planMsg(0)];
+      expect(hasInFlightTurn(lateZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(lateZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(lateZeroPlan, { turnActive: true })).toBe(false);
+
+      // sessionLevel / 空 entries 变体同规。
+      const lateSessionPlan = [user(1), doneTool(1), turnEnd(1, 'end_turn'), planMsg(2, { sessionLevel: true })];
+      expect(hasInFlightTurn(lateSessionPlan)).toBe(false);
+      expect(shouldShowWorkingTail(lateSessionPlan)).toBe(false);
+      const leadingEmptyPlan = [planMsg(9, { entries: [] }), user(1), doneTool(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(leadingEmptyPlan)).toBe(false);
+      expect(shouldShowWorkingTail(leadingEmptyPlan)).toBe(false);
+
+      // 去掉 turn_end 后同一消息流真实在途：hasInFlightTurn 必须保持 true。
+      const inFlightWithLeadingPlan = [planMsg(0), user(1), doneTool(1)];
+      expect(hasInFlightTurn(inFlightWithLeadingPlan)).toBe(true);
+      expect(shouldShowWorkingTail(inFlightWithLeadingPlan)).toBe(true);
+      const inFlightWithTrailingPlan = [user(1), doneTool(1), planMsg(0)];
+      expect(hasInFlightTurn(inFlightWithTrailingPlan)).toBe(true);
+      expect(shouldShowWorkingTail(inFlightWithTrailingPlan)).toBe(true);
+      expect(hasTailOpenActivityGroup(inFlightWithTrailingPlan)).toBe(true);
+
+      // 正常 turnId > 0 的非空 plan 与 planDoc 行为保持不变。
+      const normalClosedPlan = [user(1), planMsg(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(normalClosedPlan)).toBe(false);
+      expect(shouldShowWorkingTail(normalClosedPlan)).toBe(false);
+      expect(buildStream(normalClosedPlan).some((it) => it.type === 'msg' && it.msg.kind === 'plan')).toBe(true);
+
+      const normalOpenPlanAfterEnd = [user(1), turnEnd(1, 'end_turn'), planMsg(2)];
+      expect(hasInFlightTurn(normalOpenPlanAfterEnd)).toBe(true);
+      expect(shouldShowWorkingTail(normalOpenPlanAfterEnd)).toBe(true);
+      expect(hasTailOpenActivityGroup([user(1), doneTool(1), planMsg(1)])).toBe(false);
+
+      const planDocOpen: StreamMsg[] = [user(1), { kind: 'text', id: 'pd1', turnId: 1, text: '## 计划', planDoc: true, createdAt: 2 }];
+      expect(hasInFlightTurn(planDocOpen)).toBe(true);
+      expect(shouldShowWorkingTail(planDocOpen)).toBe(true);
+      expect(buildStream(planDocOpen).some((it) => it.type === 'msg' && it.msg.planDoc === true)).toBe(true);
+
+      const planDocClosed = [...planDocOpen, turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(planDocClosed)).toBe(false);
+      expect(shouldShowWorkingTail(planDocClosed)).toBe(false);
+      expect(
+        hasInFlightTurn([
+          user(1),
+          turnEnd(1, 'end_turn'),
+          { kind: 'text', id: 'pd2', turnId: 2, text: '## 下轮计划', planDoc: true, createdAt: 4 },
+        ]),
+      ).toBe(true);
+    });
+
+    it('已收口 compact 卡（无独立 turn_end）不拖累后续已封口回合误判在途；仍在跑的 compact 仍算在途', () => {
+      const compactCard = (turnId: number, status: 'completed' | 'failed' | 'in_progress') => ({
+        kind: 'tool_call' as const,
+        id: `cmp-${turnId}`,
+        turnId,
+        toolName: 'compact',
+        toolKind: 'compact',
+        status,
+        title: 'Compressed context',
+        createdAt: 4,
+      });
+
+      expect(
+        hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'completed'), user(3), turnEnd(3, 'end_turn')]),
+      ).toBe(false);
+      expect(
+        hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(1, 'failed'), user(2), turnEnd(2, 'end_turn')]),
+      ).toBe(false);
+      expect(hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'completed')])).toBe(false);
+      expect(hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'in_progress')])).toBe(true);
     });
   });
 

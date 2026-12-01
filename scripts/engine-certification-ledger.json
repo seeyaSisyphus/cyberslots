@@ -1549,7 +1549,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "24a8f0ba6ac42a287f9b0fe0dba48004eb2705fa2f76820713098137c11156ac",
+      "evidenceSha256": "c4ad9e44a6c5581cfc464e74fe9085be67f606924fe6e215a59cf215decaa602",
       "recordedAt": "2026-11-30T15:09:05.000Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
@@ -1557,9 +1557,9 @@
         "accepted-review: CLEAN 为 cancel、compact、resume（零差异）；VALUE_ONLY 为 approval、basic-turn、edit、plan、question、question-multi、shell、steer，差异仅在 _mergedLength、usage.contextUsed（19701→19700 / 19800→19801）等单次录制字面值与 text.delta 切片条数（契约 598 非不变量）；SEMANTIC_CHANGED 三例：background 少了 permission.request/permission.resolved 并新增 thinking.delta（只读命令走 2.8.0 起既有的只读直放路径 + 模型思考块有无）、shell-error 由 thinking.delta 换 text.delta 使 eventTypes 14→13、subagent 的 subagent.stats.totalTokens 15688→15723 及 subagent.ids 波动；14/14 场景 drive=ok、wire 结构差异 0（kimi 模型可选 description 已按 optionalLeafPaths 归一）、0 unclassifiedFrames、kimi native 21/21、census 无新增/消失帧类型。"
       ],
       "revision": {
-        "gitHead": "70d16db4c8cb8b12ff3ee2e7f1b1b66d7cd62d2f",
+        "gitHead": "7e1aa2907b20e97dc533cb110ee2fbd1e43023d5",
         "dirty": true,
-        "filesSha256": "6256f436822e77f285eb15c3465c9001004090585e14ac7f86d5fad483250bf4"
+        "filesSha256": "e8e15a2455c5a04846535c000487036c873afaeff3022532f6711ea9c24a1817"
       },
       "rollbackCompatible": false,
       "wireCompatible": false,

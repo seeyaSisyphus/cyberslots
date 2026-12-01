@@ -1705,12 +1705,6 @@ for (const scenario of SCENARIOS) {
       const run = await runScenario(scenario);
       const summary = normalizeTokens(summarizeRun(run));
       const serialized = stableStringify(normalizeTurnEndOrder(summary));
-      if (mode === 'refresh') {
-        writeExpected(REF_OF(scenario), summary);
-      } else if (mode !== 'eval') {
-        const expected = readExpected(REF_OF(scenario));
-        expect(serialized).toBe(stableStringify(normalizeTurnEndOrder(expected)));
-      }
 
       expect(run.report.ok).toBe(true);
       expect(run.report.violations).toEqual([]);
@@ -1962,6 +1956,14 @@ for (const scenario of SCENARIOS) {
           )
           .find((event) => event.status === 'completed');
         expect(terminal?.locations ?? []).toEqual([`${run.data.cwd}/WIRE_EDIT.txt`]);
+      }
+
+      // ---- 结构层（expected.json）：全部不变量与场景断言通过后方允许写盘 ----
+      if (mode === 'refresh') {
+        writeExpected(REF_OF(scenario), summary);
+      } else if (mode !== 'eval') {
+        const expected = readExpected(REF_OF(scenario));
+        expect(serialized).toBe(stableStringify(normalizeTurnEndOrder(expected)));
       }
     });
 

@@ -583,4 +583,244 @@ describe('TurnLifecycleKernel · WireDecodeResult · ShadowDualRunComparator', (
     tk.setStatus('error', 'boom');
     expect(tk.shouldEmitIdleOnFinally(false, false)).toBe(false);
   });
+
+  it('initialState:"idle" 不预置 emittedStatus，首次 running→turn.ended 与无显式 running 帧回合均可落回 idle', () => {
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-init-idle',
+      engine: 'kimi',
+      initialState: 'idle',
+      emit: (e) => emitted.push(e),
+    });
+
+    tk.emitTurnStarted(1);
+    tk.setStatus('running');
+    tk.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(tk.state()).toBe('idle');
+    expect(emitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(0);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(true);
+    expect(emitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(1);
+
+    // 未显式发射 session.status('running') 的首个回合也应允许收尾补发 idle
+    const emittedNoRunning: EngineEvent[] = [];
+    const tkNoRunning = new TurnLifecycleKernel({
+      sessionId: 'sess-init-idle-no-running',
+      engine: 'kimi',
+      initialState: 'idle',
+      emit: (e) => emittedNoRunning.push(e),
+    });
+    expect(tkNoRunning.shouldEmitIdleOnFinally(false)).toBe(true);
+    tkNoRunning.emitTurnStarted(1);
+    tkNoRunning.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(tkNoRunning.state()).toBe('idle');
+    expect(tkNoRunning.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tkNoRunning.emitIdleIfQuiescent(false)).toBe(true);
+    expect(emittedNoRunning.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(1);
+
+    // beginPrompt({ emitFrames: false }) 未及发出 turn.started 即异常结束时，也不得被 initialState:'idle' 锁死
+    const emittedEarlyErr: EngineEvent[] = [];
+    const tkEarlyErr = new TurnLifecycleKernel({
+      sessionId: 'sess-init-idle-early-err',
+      engine: 'kimi',
+      initialState: 'idle',
+      emit: (e) => emittedEarlyErr.push(e),
+    });
+    tkEarlyErr.beginPrompt({ turnId: 1, emitFrames: false });
+    tkEarlyErr.emitTurnEnded({ turnId: 1, stopReason: 'error' });
+    expect(tkEarlyErr.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tkEarlyErr.emitIdleIfQuiescent(false)).toBe(true);
+    expect(emittedEarlyErr.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(1);
+  });
+
+  it('已发射 idle 后拦截迟到 finally 重复补发，并仅由后续 turn.started 复位闩锁', () => {
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-idle-latch',
+      engine: 'kimi',
+      initialState: 'idle',
+      emit: (e) => emitted.push(e),
+    });
+
+    // Turn 1: 正常收敛发射首个 idle，之后迟到 finally 不得重复发射
+    tk.beginPrompt();
+    tk.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(tk.emitIdleIfQuiescent(false)).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(false);
+    expect(emitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(1);
+
+    // Turn 2: turn.started 复位闩锁；若先发射 idle 再收 turn.ended，turn.ended 不得反向抹除 emittedStatus
+    tk.emitTurnStarted(2);
+    tk.setStatus('idle');
+    tk.emitTurnEnded({ turnId: 2, stopReason: 'end_turn' });
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(false);
+    expect(emitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(2);
+
+    // Turn 3: 即使未显式再发 session.status('running')，turn.started 也已复位 idle 闩锁，收尾允许再发唯一 idle
+    tk.emitTurnStarted(3);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+    tk.emitTurnEnded({ turnId: 3, stopReason: 'end_turn' });
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(emitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(3);
+  });
+
+  it('契约 600：单回合可恢复 error(stopReason:"error") 仍可回落 idle，会话级 error/closed 与无开回合 error 永久阻断 idle', () => {
+    // 1. 回合内可恢复错误（有开回合 + turn.ended(stopReason:'error')）必须回落 idle 以便用户继续输入/重试
+    const recEmitted: EngineEvent[] = [];
+    const tkRec = new TurnLifecycleKernel({
+      sessionId: 'sess-rec-err',
+      engine: 'kimi',
+      emit: (e) => recEmitted.push(e),
+    });
+    tkRec.beginPrompt();
+    tkRec.ingest({ kind: 'error', turnId: 1, message: 'HTTP 409 transient', source: 'engine' });
+    expect(tkRec.state()).toBe('running');
+    tkRec.emitTurnEnded({ turnId: 1, stopReason: 'error' });
+    expect(tkRec.state()).toBe('idle');
+    expect(tkRec.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tkRec.emitIdleIfQuiescent(false)).toBe(true);
+    expect(tkRec.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(recEmitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(1);
+
+    // 2. 会话级 setStatus('error') 阻断 idle（即使收到 turn.ended 或无 running 的游离 turn.started→turn.ended）
+    const errEmitted: EngineEvent[] = [];
+    const tkSessErr = new TurnLifecycleKernel({
+      sessionId: 'sess-fatal-err',
+      engine: 'kimi',
+      emit: (e) => errEmitted.push(e),
+    });
+    tkSessErr.beginPrompt();
+    tkSessErr.setStatus('error', 'fatal-auth');
+    expect(tkSessErr.shouldEmitIdleOnFinally(false)).toBe(false);
+    tkSessErr.emitTurnEnded({ turnId: 1, stopReason: 'error' });
+    expect(tkSessErr.state()).toBe('error');
+    expect(tkSessErr.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tkSessErr.emitIdleIfQuiescent(false)).toBe(false);
+    // 游离 turn.started（无 setStatus('running')）不得清掉 emittedStatus='error'
+    tkSessErr.emitTurnStarted(2);
+    tkSessErr.emitTurnEnded({ turnId: 2, stopReason: 'end_turn' });
+    expect(tkSessErr.state()).toBe('idle');
+    expect(tkSessErr.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(errEmitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(0);
+
+    // 3. 会话级 setStatus('closed') 阻断 idle（包括游离 turn.started→turn.ended 不得清掉 emittedStatus='closed'）
+    const closedEmitted: EngineEvent[] = [];
+    const tkClosed = new TurnLifecycleKernel({
+      sessionId: 'sess-closed-latch',
+      engine: 'kimi',
+      emit: (e) => closedEmitted.push(e),
+    });
+    tkClosed.beginPrompt();
+    tkClosed.setStatus('closed', 'eof');
+    expect(tkClosed.shouldEmitIdleOnFinally(false)).toBe(false);
+    tkClosed.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(tkClosed.state()).toBe('closed');
+    expect(tkClosed.shouldEmitIdleOnFinally(false)).toBe(false);
+    tkClosed.emitTurnStarted(2);
+    tkClosed.emitTurnEnded({ turnId: 2, stopReason: 'end_turn' });
+    expect(tkClosed.state()).toBe('idle');
+    expect(tkClosed.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tkClosed.emitIdleIfQuiescent(false)).toBe(false);
+    expect(closedEmitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(0);
+
+    // 4. 无开回合时的 error 帧将状态切入 error 并阻断 idle
+    const idleErrEmitted: EngineEvent[] = [];
+    const tkIdleErr = new TurnLifecycleKernel({
+      sessionId: 'sess-idle-err',
+      engine: 'kimi',
+      emit: (e) => idleErrEmitted.push(e),
+    });
+    tkIdleErr.ingest({ kind: 'error', message: 'process crashed', source: 'engine' });
+    expect(tkIdleErr.state()).toBe('error');
+    expect(tkIdleErr.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tkIdleErr.emitIdleIfQuiescent(false)).toBe(false);
+    expect(idleErrEmitted.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(0);
+  });
+
+  it('覆盖 start / permission.request -> permission.resolved / advanceEpoch / dispose 状态转移与 idle 收口', async () => {
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-transitions',
+      engine: 'kimi',
+      initialState: 'starting',
+      emit: (e) => emitted.push(e),
+    });
+
+    // start: starting -> idle（发射 idle 后锁住重复 idle）
+    expect(tk.state()).toBe('starting');
+    tk.setStatus('starting');
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(true);
+    tk.setStatus('idle');
+    expect(tk.state()).toBe('idle');
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+
+    // permission.request -> permission.resolved（回合内阻塞交互切 awaiting，解决后回 running，回合结束再落 idle）
+    tk.emitTurnStarted(1);
+    tk.setStatus('running');
+    tk.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'perm-1',
+      isQuestion: false,
+      title: 'Approve command',
+      options: [],
+    });
+    tk.setStatus('awaiting');
+    expect(tk.state()).toBe('awaiting');
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+
+    tk.ingest({ kind: 'permission.resolved', requestId: 'perm-1', optionId: 'allow' });
+    expect(tk.state()).toBe('running');
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+
+    tk.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(tk.state()).toBe('idle');
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+
+    // advanceEpoch 保留 openTurnIds 且不代发 turn.ended，直到宿主显式 emitTurnEnded 后才允许发 idle
+    const h2 = tk.beginPrompt();
+    const endedBeforeEpoch = emitted.filter((e) => e.type === 'turn.ended').length;
+    expect(tk.advanceEpoch()).toBe(2);
+    expect(emitted.filter((e) => e.type === 'turn.ended')).toHaveLength(endedBeforeEpoch);
+    expect(tk.hasOpenTurn()).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+    await expect(h2.whenSettled()).resolves.toMatchObject({
+      status: 'commandRejected',
+      reason: 'adapter-epoch-advanced',
+      staleEpoch: true,
+    });
+    tk.emitTurnEnded({ turnId: 2, stopReason: 'cancelled' });
+    expect(tk.hasOpenTurn()).toBe(false);
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(true);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(true);
+
+    // dispose（无 emitClosedStatus 与 emitClosedStatus:true）均永久阻断 idle
+    tk.beginPrompt();
+    tk.dispose();
+    expect(tk.isDisposed()).toBe(true);
+    expect(tk.state()).toBe('closed');
+    expect(tk.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tk.emitIdleIfQuiescent(false)).toBe(false);
+
+    const emittedWithClosed: EngineEvent[] = [];
+    const tkWithClosed = new TurnLifecycleKernel({
+      sessionId: 'sess-dispose-closed',
+      engine: 'kimi',
+      emit: (e) => emittedWithClosed.push(e),
+    });
+    tkWithClosed.beginPrompt();
+    tkWithClosed.dispose({ stopReason: 'cancelled', emitClosedStatus: true, closedDetail: 'disposed' });
+    expect(tkWithClosed.state()).toBe('closed');
+    expect(tkWithClosed.shouldEmitIdleOnFinally(false)).toBe(false);
+    expect(tkWithClosed.shouldEmitIdleOnFinally(true)).toBe(false);
+    expect(tkWithClosed.emitIdleIfQuiescent(false)).toBe(false);
+    expect(emittedWithClosed.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(0);
+    expect(emittedWithClosed.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(true);
+  });
 });

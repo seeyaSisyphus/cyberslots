@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRenderItems } from '../../src/shared/streamItems';
-import { buildStream, type StreamMsg } from '../../src/shared/turnFold';
+import { buildStream, hasInFlightTurn, isTransparentPlanMsg, type StreamMsg } from '../../src/shared/turnFold';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** `test/` 根（本文件位于 test/snapshot/）。 */
@@ -598,6 +598,29 @@ export function listScenarios(engine: string, root?: string): string[] {
     .sort();
 }
 
+/**
+ * 倒扫定位最后一个非透明流尾消息（与 `hasInFlightTurn` 在尚未遇到 `turn_end` 时的
+ * 透明项口径一致：跳过 `system` 与透明 `plan`，保留流尾未绑号 `user(turnId <= 0)`）。
+ */
+function lastNonTransparentMsg(messages: readonly StreamMsg[]): StreamMsg | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'system' || isTransparentPlanMsg(m)) continue;
+    return m;
+  }
+  return undefined;
+}
+
+function assertClosedTailNotInFlight(
+  messages: StreamMsg[],
+  surface: 'messages' | 'remoteMessages',
+  label: string,
+): void {
+  if (lastNonTransparentMsg(messages)?.kind === 'turn_end' && hasInFlightTurn(messages)) {
+    throw new Error(`${label}: ${surface} has turn_end as last non-transparent item but hasInFlightTurn returned true`);
+  }
+}
+
 /** 跨端流渲染项断言（P1.5）：验证 messages / remoteMessages 均能稳定走通 buildStream + buildRenderItems。 */
 export function assertBuildStreamProjection(
   messages: readonly StreamMsg[],
@@ -624,6 +647,7 @@ export function assertBuildStreamProjection(
       throw new Error(`${label}: buildRenderItems produced empty worked group`);
     }
   }
+  assertClosedTailNotInFlight(mutable, 'messages', label);
   if (remoteMessages !== undefined) {
     const mutableRemote = [...remoteMessages];
     if (mutable.length > 0 && mutableRemote.length === 0) {
@@ -641,5 +665,6 @@ export function assertBuildStreamProjection(
         `${label}: buildRenderItems length mismatch between desktop (${rendered.length}) and remote (${remoteRendered.length})`,
       );
     }
+    assertClosedTailNotInFlight(mutableRemote, 'remoteMessages', label);
   }
 }

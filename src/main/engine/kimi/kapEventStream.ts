@@ -126,6 +126,7 @@ export interface KapEventStreamHost {
   setLastGoalStatus(status: string | undefined): void;
   setLastGoal?(goal: GoalInfo | null): void;
   isTerminated(): boolean;
+  emitIdleIfSessionQuiescent(): void;
   holdTool(id: string): void;
   releaseTool(id: string): void;
   refreshStatus(): void;
@@ -279,11 +280,6 @@ export class KapEventStream {
     return Number.isFinite(value) && value >= 0 ? value : undefined;
   }
 
-  private hasOpenActive(): boolean {
-    const active = this.host.getActive();
-    return active !== undefined && active.settled !== true;
-  }
-
   private latestOpenTurn(): number | undefined {
     const turns = this.host.getBgTurns().map((turn) => turn.localTurn);
     const active = this.host.getActive();
@@ -364,7 +360,10 @@ export class KapEventStream {
       this.subagentEvents.onSubagentStream(type, decoded.rawPayload, sub);
       return;
     }
-    const fromMain = !this.mainAgentId || !agentId || agentId === this.mainAgentId;
+    const fromMain =
+      this.mainAgentId === undefined
+        ? !agentId || agentId === KAP_MAIN_AGENT_ID
+        : !agentId || agentId === this.mainAgentId;
     const turnId = this.currentTurn(decoded.rawPayload);
     if (agentId === KAP_MAIN_AGENT_ID && decoded.rawEngineTurnId !== undefined) {
       this.host.setLastMainEngineTurnId(decoded.rawEngineTurnId);
@@ -564,11 +563,7 @@ export class KapEventStream {
       // handled 的 turn.ended 不一定在 decoded.result 里：自发回合必须显式走 pipeline 收口，
       // 否则后台会话级提问永远等不到 turn-end 结算。
       this.host.settleQuestionsOnTurnEnd({ stopReason, turnId: local });
-      const active = this.host.getActive();
-      if ((!active || active.settled === true) && this.host.getBgTurns().length === 0 &&
-        this.host.getCompactTurn() === undefined && !this.host.isTerminated()) {
-        this.kernel.setStatus('idle');
-      }
+      this.host.emitIdleIfSessionQuiescent();
     }
   }
 
@@ -846,8 +841,6 @@ export class KapEventStream {
       backgroundPending: this.subagentEvents.hasPendingBackground(),
       emitIdle: false,
     });
-    if (!this.hasOpenActive() && this.host.getBgTurns().length === 0 && !this.host.isTerminated()) {
-      this.kernel.setStatus('idle');
-    }
+    this.host.emitIdleIfSessionQuiescent();
   }
 }

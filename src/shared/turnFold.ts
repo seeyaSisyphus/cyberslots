@@ -214,12 +214,20 @@ function trailingActivityGroup<T extends StreamMsg>(items: Array<StreamItemOf<T>
   return prev?.type === 'tools' ? prev : undefined;
 }
 
+/**
+ * 透明 plan 快照判定（不落对话流，也不构成在途或活动组封口信号）：
+ * 空条目、会话级同步（`sessionLevel: true`）或未绑号快照（`turnId <= 0`）。
+ */
+export function isTransparentPlanMsg(m: StreamMsg): boolean {
+  return m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId <= 0);
+}
+
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
   const items: Array<StreamItemOf<T>> = [];
   for (const m of messages) {
-    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（turnId=0）
+    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（sessionLevel / turnId<=0）
     // 不属于任何回合，只喂 PlanWidget，不落对话流。
-    if (m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
+    if (isTransparentPlanMsg(m)) continue;
     // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；它不切断分组，
     // 见 trailingActivityGroup）。
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
@@ -860,8 +868,12 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
   const closedTurns = new Set<number>();
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
-    // 会话公告可以在 turn_end 后到达，但它不开启新回合。
-    if (m.kind === 'system') continue;
+    // 会话公告与透明 plan（空条目 / sessionLevel / turnId<=0）可以在 turn_end 前后到达，
+    // 均不落对话流、不开启新回合。
+    if (m.kind === 'system' || isTransparentPlanMsg(m)) continue;
+    // 已收口的 compact 纯记录卡在多引擎下走 `!showStats`（不产出 turn_end）或借用前一回合号，
+    // 一旦退出活跃态即视为已收口，不得让后续已封口回合被倒扫误判为仍在途。
+    if (m.kind === 'tool_call' && toolPresentationOf(m) === 'compact' && !isToolCallActive(m)) continue;
     if (m.kind === 'turn_end') {
       closedTurns.add(m.turnId);
       continue;
@@ -914,7 +926,7 @@ export function shouldShowWorkingTail<T extends StreamMsg>(
  *  - 尚未作答的 `permission`（批准后整行消失，不能先折叠再展开）；
  *  - 非 planDoc 的空白正文（流式首字未到仍是同一工具阶段）；
  *  - 已定稿空正文 / 裸围栏碎片 / 引擎内部记账文本 / todowrite·todoread；
- *  - 空计划、会话级计划与 turnId=0 的待办快照；
+ *  - 空计划、会话级计划与 turnId<=0 的待办快照；
  *  - thinking（`buildStream` 会把它并入紧邻的 tools 组）。
  *
  * 永久后继（任一到达即返回 false → 组封口）：有实际字符的正文（流式或定稿）、
@@ -941,8 +953,8 @@ export function hasTailOpenActivityGroup<T extends StreamMsg>(messages: T[]): bo
       return false;
     }
     if (m.kind === 'plan') {
-      // 与 buildStream 同规：空计划 / 会话级待办 / turnId=0 不落对话流。
-      if ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0) continue;
+      // 与 buildStream 同规：空计划 / 会话级待办 / turnId<=0 不落对话流。
+      if (isTransparentPlanMsg(m)) continue;
       return false;
     }
     if (m.kind === 'tool_call') {

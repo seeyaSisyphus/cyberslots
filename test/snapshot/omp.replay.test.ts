@@ -554,25 +554,38 @@ function assertPromptCorrespondence(
 }
 
 /**
- * G1 交互生命周期四码（定义见 src/main/engine/turnInvariantLedger.ts:80-83）。
- * 所有走 `buildRichSummary` 的 OMP 回放用例统一观测，消除「只有 cancel 场景断言
+ * G1 交互生命周期四码 + 终局状态闭环码（定义见 src/main/engine/turnInvariantLedger.ts）。
+ * 所有 OMP 回放用例在 writeExpected 前统一观测，消除「只有部分场景断言
  * finalize().violations」的盲区。断言只读终局报告，不写入 expected 数据。
  */
-const G1_PERMISSION_CODES: ReadonlySet<string> = new Set([
+const G1_REPLAY_CODES: ReadonlySet<string> = new Set([
   'permission.tombstone-replay-conflict',
   'permission.blocking-mismatch',
   'permission.premature-cancel-on-turn-end',
   'permission.foreground-unsettled-at-turn-end',
+  'session.status.running-at-finalize',
 ]);
+
+function assertOmpReplayInvariants(
+  harness: OmpTestHarness,
+  label: string,
+  requireCleanViolations = false,
+) {
+  assertBuildStreamProjection(harness.driver.messages, harness.driver.remoteMessages, label);
+  const report = harness.driver.finalize();
+  expect(
+    report.violations.map((violation) => violation.code).filter((code) => G1_REPLAY_CODES.has(code)),
+    `${label} 回放不得命中 G1 不变量违例`,
+  ).toEqual([]);
+  if (requireCleanViolations) {
+    expect(report.violations, `${label} 回放不得存在任何不变量违例`).toEqual([]);
+  }
+  return report;
+}
 
 async function buildRichSummary(harness: OmpTestHarness, env: ReplayEnv) {
   const events = harness.driver.events;
-  assertBuildStreamProjection(harness.driver.messages, harness.driver.remoteMessages, 'omp');
-  const report = harness.driver.finalize();
-  expect(
-    report.violations.map((violation) => violation.code).filter((code) => G1_PERMISSION_CODES.has(code)),
-    'omp 回放不得命中 G1 交互生命周期四码',
-  ).toEqual([]);
+  const report = assertOmpReplayInvariants(harness, 'omp');
   const ends = eventsOf(events, 'turn.ended');
   const starts = eventsOf(events, 'turn.started');
   const counts = new Map<string, number>();
@@ -720,6 +733,7 @@ describe('omp 真实录制回放', () => {
       remote: summarizeRemote(harness.driver.remoteMessages),
     });
     const actual = stableStringify(summary);
+    assertOmpReplayInvariants(harness, 'omp/basic-turn', true);
     if (mode === 'refresh') writeExpected(BASIC_REF, actual);
     else if (mode !== 'eval') expect(actual, '录制回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(BASIC_REF)));
   });
@@ -1200,6 +1214,7 @@ describe('omp 真实录制回放', () => {
       remote: summarizeRemote(harness.driver.remoteMessages),
     });
     const actual = stableStringify(summary);
+    assertOmpReplayInvariants(harness, 'omp/background', true);
     if (mode === 'refresh') writeExpected(BACKGROUND_REF, actual);
     else if (mode !== 'eval') {
       expect(actual, 'background 回放摘要与 expected.json 不一致').toBe(
@@ -1267,6 +1282,7 @@ describe('omp 真实录制回放', () => {
       remote: summarizeRemote(harness.driver.remoteMessages),
     });
     const actual = stableStringify(summary);
+    assertOmpReplayInvariants(harness, 'omp/resume', true);
     if (mode === 'refresh') writeExpected(RESUME_REF, actual);
     else if (mode !== 'eval') {
       expect(actual, 'resume 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(RESUME_REF)));

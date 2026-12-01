@@ -118,6 +118,7 @@ export type TurnInvariantCode =
   | 'steer.unsettled-at-turn-end'
   | 'turn.ended-order-inversion'
   | 'session.status.activity-after-idle'
+  | 'session.status.running-at-finalize'
   | 'event.after-close'
   | 'event.after-seal';
 
@@ -158,6 +159,7 @@ export const INVARIANT_CODE_DISPOSITION: Readonly<
   'steer.unsettled-at-turn-end': 'ci-only',
   'turn.ended-order-inversion': 'runtime',
   'session.status.activity-after-idle': 'runtime',
+  'session.status.running-at-finalize': 'ci-only',
   'event.after-close': 'ci-only',
   'event.after-seal': 'ci-only',
 };
@@ -368,6 +370,8 @@ interface SessionState {
   backgroundAlive: number;
   backgroundPending: number;
   idle: boolean;
+  /** 正常回合收尾闭合全部 openTurns 时仍为 running，期待后续 idle（closed('disposed') 刻意保留，防 Pi 拆壳掩盖漏 idle）。 */
+  pendingIdleAfterNormalTurn: boolean;
   reported: Map<TurnInvariantCode, number>;
   sealed?: { reason: string; at: number };
 }
@@ -447,6 +451,7 @@ function emptySessionState(): SessionState {
     backgroundAlive: 0,
     backgroundPending: 0,
     idle: false,
+    pendingIdleAfterNormalTurn: false,
     reported: new Map(),
   };
 }
@@ -587,12 +592,21 @@ export class TurnInvariantLedger {
       case 'session.status': {
         state.sessionStatus = event.status;
         state.idle = event.status === 'idle';
+        if (
+          event.status === 'idle' ||
+          event.status === 'awaiting' ||
+          event.status === 'error' ||
+          (event.status === 'closed' && event.detail !== 'disposed')
+        ) {
+          state.pendingIdleAfterNormalTurn = false;
+        }
         this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         return;
       }
 
       case 'turn.started': {
         state.idle = false;
+        state.pendingIdleAfterNormalTurn = false;
         state.steer.lastStartedTurnId = event.turnId;
         if (state.openTurns.has(event.turnId) || state.recentStarted.has(event.turnId)) {
           this.record(sessionId, engine, 'turn.started.duplicate', eventIndex, event.type, {
@@ -679,6 +693,13 @@ export class TurnInvariantLedger {
             : Math.max(state.endedHighWater, event.turnId);
         addBounded(state.recentEnded, event.turnId, INVARIANT_TURN_WINDOW);
         state.openTurns.delete(event.turnId);
+        if (
+          state.openTurns.size === 0 &&
+          (event.stopReason === 'end_turn' || event.stopReason === 'background') &&
+          state.sessionStatus === 'running'
+        ) {
+          state.pendingIdleAfterNormalTurn = true;
+        }
         // 回合收尾先结清交互卡的存活判定：正常 end_turn/background 下会话级卡可跨回合
         // 等待作答；显式中止则把存活位清掉（随后被裸 resolved 取消属合法收口）。
         this.applyTurnEndToInteractions(sessionId, engine, state, event, eventIndex);
@@ -1105,6 +1126,14 @@ export class TurnInvariantLedger {
 
   isSealed(sessionId: string): boolean {
     return this.states.get(sessionId)?.sealed !== undefined;
+  }
+
+  /** 只读查询会话当前是否仍有未闭合回合（不建新状态，不改 LRU 顺序）。 */
+  hasOpenTurns(sessionId: string): boolean {
+    const state = this.states.get(sessionId);
+    if (state !== undefined) return state.openTurns.size > 0;
+    const evicted = this.evicted.get(sessionId);
+    return evicted !== undefined && evicted.openTurns.size > 0;
   }
 
   /** 拆除会话（delete / dispose）：留短 TTL tombstone，迟到帧仍按 `event.after-close` 留证。 */
@@ -1756,6 +1785,20 @@ export class TurnInvariantLedger {
         this.finalizeViolation('turn.retry.active-at-finalize', {
           turnId: retry.turnId,
           retryId: retry.retryId,
+        }),
+      );
+    }
+    if (
+      openTurns.length === 0 &&
+      activeRetries.length === 0 &&
+      state.recentEnded.size > 0 &&
+      ((state.sessionStatus === 'running' && state.sealed?.reason !== 'disposed') ||
+        state.pendingIdleAfterNormalTurn)
+    ) {
+      finalizeViolations.push(
+        this.finalizeViolation('session.status.running-at-finalize', {
+          status: state.sessionStatus ?? null,
+          pendingIdleAfterNormalTurn: state.pendingIdleAfterNormalTurn,
         }),
       );
     }

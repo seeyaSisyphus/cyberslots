@@ -2228,6 +2228,18 @@ async function wireHttpEngineBoundary(
   vi.spyOn(deps.dshCatalog, 'get').mockResolvedValue(catalog);
 }
 
+async function pollUntil(
+  predicate: () => boolean,
+  timeoutMs: number,
+  onTimeout: () => string,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(onTimeout());
+    await new Promise<void>((resolve) => setTimeout(resolve, 15));
+  }
+}
+
 async function runProductionCompositionSmoke(engine: EngineId, mode: SmokeMode): Promise<void> {
   const deps = createProductionHarness(mode);
   if (engine === 'kimi' || engine === 'opencode' || engine === 'dsh') {
@@ -2285,18 +2297,25 @@ async function runProductionCompositionSmoke(engine: EngineId, mode: SmokeMode):
     ]);
 
     // 等待回合落出 turn.ended（含异步 WS / SSE 推送）。
-    const deadline = Date.now() + 5_000;
-    while (!driver.events.some((ev) => ev.type === 'turn.ended')) {
-      if (Date.now() > deadline) {
-        throw new Error(`${engine} (${mode}) timed out waiting for turn.ended; events=${driver.events.map((e) => e.type).join(',')}`);
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 15));
-    }
+    await pollUntil(
+      () => driver.events.some((ev) => ev.type === 'turn.ended'),
+      5_000,
+      () => `${engine} (${mode}) timed out waiting for turn.ended; events=${driver.events.map((e) => e.type).join(',')}`,
+    );
 
     if (mode === 'interactive') {
       expect(answered).toBe(true);
       expect(driver.events.some((ev) => ev.type === 'permission.resolved')).toBe(true);
     }
+
+    // G4：dispose() 之前确认宿主 SessionManager 状态真实落回 idle（防 dispose 掩盖）。
+    await pollUntil(
+      () => deps.sm.metaOf(meta.id)?.status === 'idle',
+      2_000,
+      () =>
+        `${engine} (${mode}) status stayed ${String(deps.sm.metaOf(meta.id)?.status)} after turn.ended (expected idle); events=${driver.events.map((e) => e.type).join(',')}`,
+    );
+    expect(deps.sm.metaOf(meta.id)?.status).toBe('idle');
 
     await driver.dispose({ waitForSettle: true });
     await driver.settleChanges();

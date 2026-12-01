@@ -57,8 +57,10 @@ function ended(
   };
 }
 
-function status(value: SessionStatus): EngineEvent {
-  return { type: 'session.status', status: value };
+function status(value: SessionStatus, detail?: string): EngineEvent {
+  return detail === undefined
+    ? { type: 'session.status', status: value }
+    : { type: 'session.status', status: value, detail };
 }
 
 function permissionRequest(
@@ -1178,6 +1180,249 @@ describe('steer 台账有界', () => {
       ledger.noteSteerAccepted(SESSION, `steer-${index}`, { turnId: 1 });
     }
     expect(ledger.stats(SESSION).steerEntries).toBeLessThanOrEqual(INVARIANT_MAX_STEER_ENTRIES);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G1 终局状态闭环：session.status.running-at-finalize（ci-only）与 hasOpenTurns
+// ---------------------------------------------------------------------------
+
+describe('session.status.running-at-finalize（ci-only）', () => {
+  it('规则登记为 ci-only 且不进入 runtime 分区', () => {
+    expect(INVARIANT_CODE_DISPOSITION['session.status.running-at-finalize']).toBe('ci-only');
+    expect(CI_ONLY_CODES.has('session.status.running-at-finalize')).toBe(true);
+    expect(RUNTIME_CODES.has('session.status.running-at-finalize')).toBe(false);
+  });
+
+  it('反例：end_turn / background 闭合全部回合后仍卡 running（未发 idle）→ finalize 拦截', () => {
+    for (const stopReason of ['end_turn', 'background'] as const) {
+      const ledger = createInvariantLedger();
+      ledger.observe(SESSION, status('idle'));
+      ledger.observe(SESSION, started(1));
+      ledger.observe(SESSION, status('running'));
+      ledger.observe(SESSION, ended(1, stopReason));
+
+      const report = ledger.finalize(SESSION);
+      expect(report.ok, stopReason).toBe(false);
+      expect(report.violations.map((v) => v.code)).toEqual(['session.status.running-at-finalize']);
+      expect(report.violations[0]?.detail).toEqual({
+        status: 'running',
+        pendingIdleAfterNormalTurn: true,
+      });
+    }
+  });
+
+  it('反例（防 Pi dispose 掩盖）：正常 end_turn 漏发 idle 后紧跟 closed("disposed") → 仍拦截', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, status('running'));
+    ledger.observe(SESSION, ended(1, 'end_turn'));
+    ledger.observe(SESSION, status('closed', 'disposed'));
+
+    const report = ledger.finalize(SESSION);
+    expect(report.ok).toBe(false);
+    expect(report.violations.map((v) => v.code)).toEqual(['session.status.running-at-finalize']);
+    expect(report.violations[0]?.detail).toEqual({
+      status: 'closed',
+      pendingIdleAfterNormalTurn: true,
+    });
+  });
+
+  it('正例（Pi 截断录制）：dispose 补发 cancelled + closed("disposed") → 不误报', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, status('running'));
+    ledger.observe(SESSION, ended(1, 'cancelled'));
+    ledger.observe(SESSION, status('closed', 'disposed'));
+
+    const report = ledger.finalize(SESSION);
+    expect(report.ok).toBe(true);
+    expect(report.violations).toEqual([]);
+  });
+
+  it('在途 dispose 与非 dispose 取消边界：mid-turn seal("disposed") 豁免，非 dispose 取消漏 idle 与正常收尾后 seal("disposed") 仍拦截', () => {
+    // 1. 静默 dispose 适配器（kimi/omp/dsh/antigravity）在途 dispose：只发 cancelled，不发 idle/closed，由驱动 seal(SESSION, 'disposed') → 不误报
+    const midTurnDispose = createInvariantLedger();
+    midTurnDispose.observe(SESSION, started(1));
+    midTurnDispose.observe(SESSION, status('running'));
+    midTurnDispose.observe(SESSION, ended(1, 'cancelled'));
+    midTurnDispose.seal(SESSION, 'disposed');
+    expect(midTurnDispose.finalize(SESSION).violations).toEqual([]);
+
+    // 2. 非 dispose 取消（无 seal('disposed')）漏发 idle → 仍必须拦截
+    const nonDisposedCancel = createInvariantLedger();
+    nonDisposedCancel.observe(SESSION, started(1));
+    nonDisposedCancel.observe(SESSION, status('running'));
+    nonDisposedCancel.observe(SESSION, ended(1, 'cancelled'));
+    const nonDisposedReport = nonDisposedCancel.finalize(SESSION);
+    expect(nonDisposedReport.ok).toBe(false);
+    expect(nonDisposedReport.violations.map((v) => v.code)).toEqual([
+      'session.status.running-at-finalize',
+    ]);
+    expect(nonDisposedReport.violations[0]?.detail).toEqual({
+      status: 'running',
+      pendingIdleAfterNormalTurn: false,
+    });
+
+    // 3. 正常 end_turn / background 漏发 idle 后再 seal(SESSION, 'disposed') → pendingIdleAfterNormalTurn 仍拦截
+    for (const stopReason of ['end_turn', 'background'] as const) {
+      const normalLeaked = createInvariantLedger();
+      normalLeaked.observe(SESSION, started(1));
+      normalLeaked.observe(SESSION, status('running'));
+      normalLeaked.observe(SESSION, ended(1, stopReason));
+      normalLeaked.seal(SESSION, 'disposed');
+      const leakedReport = normalLeaked.finalize(SESSION);
+      expect(leakedReport.ok, stopReason).toBe(false);
+      expect(leakedReport.violations.map((v) => v.code)).toEqual([
+        'session.status.running-at-finalize',
+      ]);
+      expect(leakedReport.violations[0]?.detail).toEqual({
+        status: 'running',
+        pendingIdleAfterNormalTurn: true,
+      });
+    }
+  });
+
+  it('正例：非 disposed 的 closed / error / 跨回合 awaiting 均清标志且不误报', () => {
+    for (const terminal of [
+      status('idle'),
+      status('error'),
+      status('closed'),
+      status('closed', 'process-exit'),
+    ]) {
+      const ledger = createInvariantLedger();
+      ledger.observe(SESSION, started(1));
+      ledger.observe(SESSION, status('running'));
+      ledger.observe(SESSION, ended(1, 'end_turn'));
+      ledger.observe(SESSION, terminal);
+
+      const report = ledger.finalize(SESSION);
+      expect(report.ok).toBe(true);
+      expect(report.violations).toEqual([]);
+    }
+
+    // 跨回合阻塞交互：回合收尾后合法留在 awaiting（不由本规则拦截）
+    const awaitingAfterEnd = createInvariantLedger();
+    awaitingAfterEnd.observe(SESSION, started(1));
+    awaitingAfterEnd.observe(SESSION, status('running'));
+    awaitingAfterEnd.observe(
+      SESSION,
+      permissionRequest('sess-q', { background: false, persistence: 'session' }),
+    );
+    awaitingAfterEnd.observe(SESSION, ended(1, 'end_turn'));
+    awaitingAfterEnd.observe(SESSION, status('awaiting'));
+    expect(awaitingAfterEnd.finalize(SESSION).violations).toEqual([]);
+
+    const awaitingBeforeEnd = createInvariantLedger();
+    awaitingBeforeEnd.observe(SESSION, started(1));
+    awaitingBeforeEnd.observe(
+      SESSION,
+      permissionRequest('sess-q2', { background: false, persistence: 'session' }),
+    );
+    awaitingBeforeEnd.observe(SESSION, status('awaiting'));
+    awaitingBeforeEnd.observe(SESSION, ended(1, 'end_turn'));
+    expect(awaitingBeforeEnd.finalize(SESSION).violations).toEqual([]);
+  });
+
+  it('正例：极简测试只发 turn.started / turn.ended（无 session.status 帧）不误报', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1, 'end_turn'));
+    expect(ledger.finalize(SESSION).violations).toEqual([]);
+  });
+
+  it('正例与边界：多回合 steer 依次闭合落 idle 不报；未全部闭合或有活跃重试时不报本码', () => {
+    const multiSteer = createInvariantLedger();
+    multiSteer.observe(SESSION, started(1));
+    multiSteer.observe(SESSION, status('running'));
+    multiSteer.observe(SESSION, started(2));
+    multiSteer.observe(SESSION, ended(1, 'end_turn'));
+    // 回合 2 仍打开：不能在回合 1 闭合时提前置 pendingIdleAfterNormalTurn
+    expect(multiSteer.hasOpenTurns(SESSION)).toBe(true);
+    multiSteer.observe(SESSION, ended(2, 'end_turn'));
+    expect(multiSteer.hasOpenTurns(SESSION)).toBe(false);
+    multiSteer.observe(SESSION, status('idle'));
+    expect(multiSteer.finalize(SESSION).violations).toEqual([]);
+
+    // 仍有开回合时只报 turn.open-at-finalize，不报 running-at-finalize
+    const stillOpen = createInvariantLedger();
+    stillOpen.observe(SESSION, started(1));
+    stillOpen.observe(SESSION, status('running'));
+    stillOpen.observe(SESSION, started(2));
+    stillOpen.observe(SESSION, ended(1, 'end_turn'));
+    expect(stillOpen.finalize(SESSION).violations.map((v) => v.code)).toEqual(['turn.open-at-finalize']);
+
+    // 有活跃重试时不报 running-at-finalize
+    const activeRetry = createInvariantLedger();
+    activeRetry.observe(SESSION, started(1));
+    activeRetry.observe(SESSION, status('running'));
+    activeRetry.observe(SESSION, {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'r1',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 100,
+      nextAt: 200,
+      message: 'retry',
+    });
+    activeRetry.observe(SESSION, ended(1, 'error'));
+    expect(activeRetry.finalize(SESSION).violations.map((v) => v.code)).toEqual([
+      'turn.retry.unsettled-at-turn-end',
+      'turn.retry.active-at-finalize',
+    ]);
+  });
+
+  it('turn.started / reset / forget 清除 pendingIdleAfterNormalTurn；无已结束回合不报', () => {
+    // 1. 回合 1 漏发 idle，但回合 2 新开后按正常取消+dispose 收尾，不得误归咎于回合 1
+    const nextTurnCleared = createInvariantLedger();
+    nextTurnCleared.observe(SESSION, started(1));
+    nextTurnCleared.observe(SESSION, status('running'));
+    nextTurnCleared.observe(SESSION, ended(1, 'end_turn'));
+    nextTurnCleared.observe(SESSION, started(2));
+    nextTurnCleared.observe(SESSION, ended(2, 'cancelled'));
+    nextTurnCleared.observe(SESSION, status('closed', 'disposed'));
+    expect(nextTurnCleared.finalize(SESSION).violations).toEqual([]);
+
+    // 2. reset / forget 清掉 pendingIdleAfterNormalTurn
+    for (const clear of ['reset', 'forget'] as const) {
+      const ledger = createInvariantLedger();
+      ledger.observe(SESSION, started(1));
+      ledger.observe(SESSION, status('running'));
+      ledger.observe(SESSION, ended(1, 'end_turn'));
+      if (clear === 'reset') ledger.reset(SESSION);
+      else ledger.forget(SESSION);
+      expect(ledger.finalize(SESSION).violations).toEqual([]);
+    }
+
+    // 3. 仅有 status('running') 但从未有 turn.ended → 不报
+    const neverEnded = createInvariantLedger();
+    neverEnded.observe(SESSION, status('running'));
+    expect(neverEnded.finalize(SESSION).violations).toEqual([]);
+  });
+
+  it('hasOpenTurns 只读查询：未知会话不建账、多回合与 reset/forget 语义准确', () => {
+    const ledger = createInvariantLedger();
+    expect(ledger.hasOpenTurns('unknown-session')).toBe(false);
+    expect(ledger.stats().sessions).toBe(0);
+
+    ledger.observe(SESSION, started(1));
+    expect(ledger.hasOpenTurns(SESSION)).toBe(true);
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(1));
+    expect(ledger.hasOpenTurns(SESSION)).toBe(true);
+    ledger.observe(SESSION, ended(2));
+    expect(ledger.hasOpenTurns(SESSION)).toBe(false);
+
+    ledger.observe(SESSION, started(3));
+    expect(ledger.hasOpenTurns(SESSION)).toBe(true);
+    ledger.reset(SESSION);
+    expect(ledger.hasOpenTurns(SESSION)).toBe(false);
+
+    ledger.observe(SESSION, started(4));
+    expect(ledger.hasOpenTurns(SESSION)).toBe(true);
+    ledger.forget(SESSION);
+    expect(ledger.hasOpenTurns(SESSION)).toBe(false);
   });
 });
 
