@@ -581,6 +581,7 @@ export class KimiKapAdapter
           this.lastGoal = goal;
         },
         isTerminated: () => this.terminatedByEngine,
+        emitIdleIfSessionQuiescent: () => this.emitIdleIfSessionQuiescent(),
         holdTool: (id) => this.turnWatchdog.holdTool(id),
         releaseTool: (id) => this.turnWatchdog.releaseTool(id),
         refreshStatus: () => void this.refreshStatus().catch(() => undefined),
@@ -997,23 +998,23 @@ export class KimiKapAdapter
       this.finalizeQuestionsOnTurnEnd(promptStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      this.emitIdleIfTurnOwnsSession(localTurn);
+      this.emitIdleIfSessionQuiescent();
     }
   }
 
   /**
-   * 仅当本回合仍是最新回合（没有 steer 续跑或自发回合接手收尾职责）时才兜底切 idle；
-   * 若续跑回合已在 kapEventStream 收尾并发出 idle，旧 prompt/skill 的 finally 不得重复补发。
+   * 仅当会话已完全静默（无活跃回合/后台回合/压缩回合/阻塞交互）且本代内核尚未发射
+   * `idle` 或 `error`/`closed` 终态时，由内核发射闩统一补发唯一 `session.status('idle')`。
    */
-  private emitIdleIfTurnOwnsSession(localTurn: number): void {
-    if (
-      !this.disposed &&
-      !this.active &&
-      !this.bgTurn &&
-      this.turnId === localTurn &&
-      this.compactTurn === undefined &&
-      !this.terminatedByEngine
-    ) {
+  private emitIdleIfSessionQuiescent(): void {
+    const extraTurnActive =
+      this.turnSettlement.isTurnActive() ||
+      this.active !== undefined ||
+      this.bgTurns.size > 0 ||
+      this.compactTurn !== undefined ||
+      this.pendingApprovals.size > 0 ||
+      this.hasBlockingQuestion();
+    if (this.kernel.shouldEmitIdleOnFinally(this.disposed || this.terminatedByEngine, extraTurnActive)) {
       this.kernel.setStatus('idle');
     }
   }
@@ -1022,10 +1023,10 @@ export class KimiKapAdapter
    *（server 僵死时自身会挂）→ fire-and-forget；宽限未收尾重启共享 kap-server。 */
   private onTurnWatchdogFire(min: number): void {
     if (!this.active) return;
-    log.warn('engine.kimi', 'turn watchdog fired — no WS activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionId });
+    log.warn('engine.kimi', 'turn watchdog fired — no WS activity', { idleMin: min, turnId: this.active.localTurn, sessionId: this.sessionId });
     this.kernel.applyIntent({
       kind: 'error',
-      turnId: this.turnId,
+      turnId: this.active.localTurn,
       source: 'client',
       message: L(`kimi 回合无响应（${min} 分钟无活动），已发送中断信号`, `kimi turn unresponsive (no activity for ${min} min) — interrupt sent`),
       // 看门狗中止 ≠ 用户主动停止（文案含「中断」会命中 NEVER_RETRY）：显式声明瞬时。
@@ -1043,7 +1044,7 @@ export class KimiKapAdapter
     log.warn('engine.kimi', 'abort failed to recover the turn — restarting shared kap-server', { sessionId: this.sessionId });
     this.kernel.applyIntent({
       kind: 'error',
-      turnId: this.turnId,
+      turnId: this.active.localTurn,
       source: 'client',
       message: L('kimi 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'kimi interrupt ineffective — engine killed (session auto-resumes on next message)'),
       code: 'watchdog-kill-escalated',
@@ -1479,7 +1480,7 @@ export class KimiKapAdapter
       this.finalizeQuestionsOnTurnEnd(skillStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      this.emitIdleIfTurnOwnsSession(localTurn);
+      this.emitIdleIfSessionQuiescent();
     }
   }
 

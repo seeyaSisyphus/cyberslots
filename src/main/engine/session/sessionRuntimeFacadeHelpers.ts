@@ -145,11 +145,14 @@ export async function compactSessionRuntime(deps: {
 
 export function evaluateLongSilenceInvariantsForSessions(
   sessions: Map<string, LiveSession>,
-  turnInvariants: Pick<TurnInvariantMonitor, 'evaluateSilentFinalize'>,
+  turnInvariants: Pick<TurnInvariantMonitor, 'evaluateSilentFinalize' | 'hasOpenTurns'>,
   now = Date.now(),
 ): void {
   for (const s of sessions.values()) {
-    if (!s.adapter || s.meta.status !== 'idle') continue;
+    const idleOrStuckRunning =
+      s.meta.status === 'idle' ||
+      (s.meta.status === 'running' && !turnInvariants.hasOpenTurns(s.meta.id));
+    if (!s.adapter || !idleOrStuckRunning) continue;
     if (now - s.adapterLastUsedAt < 10 * 60_000) continue;
     turnInvariants.evaluateSilentFinalize(s.meta.id, s.meta.engine);
   }

@@ -296,6 +296,7 @@ describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
         'permission.resolved.answer-mismatch',
         'permission.tombstone-replay-conflict',
         'session.status.activity-after-idle',
+        'session.status.running-at-finalize',
         'steer.confirmed-unknown-or-stale-epoch',
         'steer.echo-after-own-turn-end',
         'steer.echo-duplicate',
@@ -1151,5 +1152,45 @@ describe('TurnInvariantMonitor / G1 steer 生命周期', () => {
     expect(silent.map((violation) => violation.code)).toContain('steer.unsettled-at-turn-end');
     // 去重：重复收尾不重复取证。
     expect(m.evaluateSilentFinalize(SESSION, ENGINE)).toEqual(silent);
+  });
+
+  it('session.status.running-at-finalize 是 ci-only 且暴露只读 hasOpenTurns', () => {
+    const silentSeen: string[] = [];
+    const runtimeSeen: string[] = [];
+    const m = new TurnInvariantMonitor({
+      onRuntimeViolation: (_sid, _eng, v) => runtimeSeen.push(v.code),
+      onSilentInvariant: (_sid, _eng, v) => silentSeen.push(v.code),
+    });
+    try {
+      expect(INVARIANT_CODE_DISPOSITION['session.status.running-at-finalize']).toBe('ci-only');
+      expect(CI_ONLY_CODES.has('session.status.running-at-finalize')).toBe(true);
+      expect(m.hasOpenTurns(SESSION)).toBe(false);
+
+      m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+      m.observe(SESSION, ENGINE, { type: 'session.status', status: 'running' });
+      expect(m.hasOpenTurns(SESSION)).toBe(true);
+
+      m.observe(SESSION, ENGINE, ended(1));
+      expect(m.hasOpenTurns(SESSION)).toBe(false);
+      expect(codes()).toEqual([]);
+      expect(runtimeSeen).toEqual([]);
+      expect(logState.warn).not.toHaveBeenCalled();
+
+      const report = m.evaluateSilentFinalize(SESSION, ENGINE);
+      expect(report.map((v) => v.code)).toEqual(['session.status.running-at-finalize']);
+      expect(silentSeen).toEqual(['session.status.running-at-finalize']);
+
+      // 重复 evaluateSilentFinalize 去重（onSilentInvariant 不重复触发）。
+      expect(m.evaluateSilentFinalize(SESSION, ENGINE).map((v) => v.code)).toEqual([
+        'session.status.running-at-finalize',
+      ]);
+      expect(silentSeen).toEqual(['session.status.running-at-finalize']);
+
+      m.reset(SESSION);
+      expect(m.hasOpenTurns(SESSION)).toBe(false);
+      expect(m.evaluateSilentFinalize(SESSION, ENGINE)).toEqual([]);
+    } finally {
+      m.dispose();
+    }
   });
 });

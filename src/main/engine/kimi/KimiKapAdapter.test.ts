@@ -2988,7 +2988,10 @@ type RetryInternals = AdapterInternals & {
   bgTurn?: unknown;
   compactTurn?: number;
   curModel: string;
+  readonly turnId: number;
   turnWatchdog: { feed(): void };
+  onTurnWatchdogFire(min: number): void;
+  onTurnWatchdogKill(): void;
   onEvent(type: string, p: Json): void;
   onWsMessage(msg: Json): void;
   runSkill(name: string, args?: string): Promise<void>;
@@ -6392,5 +6395,312 @@ describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
       toolName: 'StrReplaceFile',
       toolKind: 'other',
     });
+  });
+});
+
+describe('KimiKapAdapter 静默 idle 收尾与跨代/看门狗归属回归（A2）', () => {
+  it('★ 回归：主回合内子代理 transcript 绑定推进 nextTurnId 后，end_turn 仍发射 session.status(idle)', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    Object.assign(as, {
+      wire: { transport: 'v1', events: 'conversation', interaction: 'interaction', source: 'meta', gen: 1 },
+      attachedAt: 0,
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-sub-idle' })));
+    const nowIso = '2026-12-01T00:00:00.000Z';
+    const send = (type: string, payload: Json): void => {
+      as.onWsMessage({ type, session_id: 'sess-1', event_created_at: nowIso, ...payload });
+    };
+
+    const p = adapter.prompt('run subagent');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    send('turn.started', {
+      agent_id: 'main',
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    send('item.started', {
+      agent_id: 'main',
+      turn_id: 't_1',
+      item: {
+        type: 'tool_call',
+        item_id: 'tc-agent-1',
+        status: 'running',
+        created_at: nowIso,
+        started_at: nowIso,
+        name: 'Agent',
+        display: { kind: 'agent_call', agent_name: 'coder', prompt: 'sub task' },
+        agent_refs: [{ agent_id: 'agent-0', role: 'child' }],
+      },
+    });
+    send('task', {
+      agent_id: 'main',
+      task_id: 'task-sub-0',
+      kind: 'subagent',
+      status: 'running',
+      detached: false,
+      description: 'sub task',
+      child_agent_id: 'agent-0',
+      parent_tool_call_id: 'tc-agent-1',
+    });
+    // 子代理 transcript 回合绑定推进 nextTurnId（this.turnId 变为 2，大于主回合 localTurn=1）
+    send('turn.started', {
+      agent_id: 'agent-0',
+      turn: { turn_id: 'ct_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    expect(as.turnId).toBeGreaterThan(1);
+
+    send('turn.ended', {
+      agent_id: 'agent-0',
+      turn: {
+        turn_id: 'ct_1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: nowIso,
+        ended_at: nowIso,
+        steps: [],
+      },
+    });
+    send('turn.ended', {
+      agent_id: 'main',
+      turn: {
+        turn_id: 't_1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: nowIso,
+        ended_at: nowIso,
+        steps: [],
+      },
+    });
+    await p;
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ turnId: 1, stopReason: 'end_turn' });
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['running', 'idle']);
+    await adapter.dispose();
+  });
+
+  it('★ 回归：runSkill 回合内子代理推进 nextTurnId 后，收尾仍发射唯一 session.status(idle)', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    Object.assign(as, {
+      wire: { transport: 'v1', events: 'conversation', interaction: 'interaction', source: 'meta', gen: 1 },
+      attachedAt: 0,
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({})));
+    const nowIso = '2026-12-01T00:00:00.000Z';
+    const send = (type: string, payload: Json): void => {
+      as.onWsMessage({ type, session_id: 'sess-1', event_created_at: nowIso, ...payload });
+    };
+
+    const p = as.runSkill('demo');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    send('turn.started', {
+      agent_id: 'main',
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    send('task', {
+      agent_id: 'main',
+      task_id: 'task-skill-sub',
+      kind: 'subagent',
+      status: 'running',
+      detached: false,
+      description: 'skill child',
+      child_agent_id: 'agent-skill-0',
+      parent_tool_call_id: 'tc-skill',
+    });
+    send('turn.started', {
+      agent_id: 'agent-skill-0',
+      turn: { turn_id: 'ct_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    expect(as.turnId).toBeGreaterThan(1);
+
+    send('turn.ended', {
+      agent_id: 'agent-skill-0',
+      turn: {
+        turn_id: 'ct_1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: nowIso,
+        ended_at: nowIso,
+        steps: [],
+      },
+    });
+    send('turn.ended', {
+      agent_id: 'main',
+      turn: {
+        turn_id: 't_1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: nowIso,
+        ended_at: nowIso,
+        steps: [],
+      },
+    });
+    await p;
+
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['running', 'idle']);
+    await adapter.dispose();
+  });
+
+  it('★ 回归：onWsMessage steer 续跑已发 idle 后旧 prompt finally 不再重复发射第二个 idle', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    Object.assign(as, {
+      wire: { transport: 'v1', events: 'conversation', interaction: 'interaction', source: 'meta', gen: 1 },
+      attachedAt: 0,
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-steer-v1' })));
+    const nowIso = '2026-12-01T00:00:00.000Z';
+    const send = (type: string, payload: Json): void => {
+      as.onWsMessage({ type, session_id: 'sess-1', agent_id: 'main', event_created_at: nowIso, ...payload });
+    };
+
+    const p = adapter.prompt('steer race');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    send('turn.started', {
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    send('turn.ended', {
+      turn: {
+        turn_id: 't_1',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'interrupted',
+        started_at: nowIso,
+        ended_at: nowIso,
+        steps: [],
+      },
+    });
+    // 旧 prompt 的 finally 尚未恢复前，续跑回合在同一 tick 开跑并收尾发出 idle
+    send('turn.started', {
+      turn: { turn_id: 't_2', ordinal: 2, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    send('turn.ended', {
+      turn: {
+        turn_id: 't_2',
+        ordinal: 2,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: nowIso,
+        ended_at: nowIso,
+        steps: [],
+      },
+    });
+    await p;
+
+    const idles = events.filter((e) => e.type === 'session.status' && e.status === 'idle');
+    expect(idles).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual([
+      'running',
+      'running',
+      'idle',
+    ]);
+    await adapter.dispose();
+  });
+
+  it('★ 回归：WS 重连 onGenerationChanged(advanceEpoch) -> reconcileActivePrompt -> emitActivePromptEnded -> finally 正常落回 idle', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === 'POST' && url.endsWith('/prompts')) return okEnvelope({ prompt_id: 'p-reconn' });
+        if (url.endsWith('/prompts')) return okEnvelope({ active: null });
+        if (url.endsWith('/sessions/sess-1')) return okEnvelope({ id: 'sess-1', activity: 'idle', main_turn_active: false });
+        return okEnvelope({});
+      }),
+    );
+
+    const p = adapter.prompt('reconnect turn');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(as.active?.promptId).toBe('p-reconn');
+
+    as.wsClient.host.onGenerationChanged();
+    await as.reconcileActivePrompt?.();
+    await p;
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ turnId: 1, stopReason: 'end_turn' });
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['running', 'idle']);
+    await adapter.dispose();
+  });
+
+  it('★ 回归：看门狗报警与强杀报错归属 this.active.localTurn（不被子代理推进的 this.turnId 带偏）', async () => {
+    const stopMock = vi.fn();
+    const { adapter, as, events } = makeRetryAdapter({ stop: stopMock });
+    Object.assign(as, {
+      wire: { transport: 'v1', events: 'conversation', interaction: 'interaction', source: 'meta', gen: 1 },
+      attachedAt: 0,
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'p-watchdog' })));
+    const nowIso = '2026-12-01T00:00:00.000Z';
+
+    const p = adapter.prompt('slow turn');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    as.onWsMessage({
+      type: 'task',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      task_id: 'task-wd',
+      kind: 'subagent',
+      status: 'running',
+      detached: false,
+      description: 'sub wd',
+      child_agent_id: 'agent-wd',
+      parent_tool_call_id: 'tc-wd',
+    });
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'agent-wd',
+      event_created_at: nowIso,
+      turn: { turn_id: 'ct_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    expect(as.turnId).toBeGreaterThan(1);
+
+    as.onTurnWatchdogFire(30);
+    const fireErr = errorEvents(events).find((e) => e.code === 'watchdog-idle-timeout');
+    expect(fireErr?.turnId).toBe(1);
+
+    as.onTurnWatchdogKill();
+    const killErr = errorEvents(events).find((e) => e.code === 'watchdog-kill-escalated');
+    expect(killErr?.turnId).toBe(1);
+    expect(stopMock).toHaveBeenCalledTimes(1);
+
+    await p;
+    expect(events.filter((e) => e.type === 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
+  it('存在未决阻塞审批时 prompt finally 不抢发 idle（维持 awaiting）', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'p-await' })));
+    const p = adapter.prompt('needs approval');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    as.surfaceApproval({ approval_id: 'app-blocking-1', tool_name: 'Bash', action: 'rm' });
+    as.active?.resolve('completed');
+    await p;
+
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['running', 'awaiting']);
+    await adapter.dispose();
   });
 });

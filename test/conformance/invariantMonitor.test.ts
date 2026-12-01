@@ -1010,10 +1010,105 @@ describe('EngineInvariantMonitor / G1 steer 生命周期', () => {
     for (const code of [
       'permission.foreground-unsettled-at-turn-end',
       'steer.unsettled-at-turn-end',
+      'session.status.running-at-finalize',
       'interaction-resolve-unknown',
     ]) {
       expect(extractRuntimeInvariantCodes(`[engine-invariant] ${code}`)).toEqual([]);
       expect(aggregateVerdict([{ ...clean, runtimeInvariantViolations: [code] }])).toBe('PASS');
     }
+  });
+});
+
+describe('EngineInvariantMonitor / G1 终局状态闭环（session.status.running-at-finalize）', () => {
+  it('正向：正常 end_turn / 多回合 steer / 无状态帧 / 跨回合 awaiting 均不误报', () => {
+    const normal = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      ended(1),
+      { type: 'session.status', status: 'idle' },
+    ]).finalize();
+    expect(normal.violations).toEqual([]);
+    expect(normal.ok).toBe(true);
+
+    const minimal = observeAll(makeMonitor(), [started(1), ended(1)]).finalize();
+    expect(minimal.violations).toEqual([]);
+
+    const multiSteer = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      started(2),
+      ended(1),
+      ended(2),
+      { type: 'session.status', status: 'idle' },
+    ]).finalize();
+    expect(multiSteer.violations).toEqual([]);
+
+    const crossTurnAwaiting = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      permissionRequest('sess-q', ['a'], { blocking: true, persistence: 'session' }),
+      ended(1),
+      { type: 'session.status', status: 'awaiting' },
+    ]).finalize();
+    expect(crossTurnAwaiting.violations).toEqual([]);
+  });
+
+  it('正向（Pi 截断录制 & 在途 dispose）：cancelled + closed/seal("disposed") 不误报', () => {
+    const truncated = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' },
+      { type: 'session.status', status: 'closed', detail: 'disposed' },
+    ]).finalize();
+    expect(truncated.violations).toEqual([]);
+    expect(truncated.ok).toBe(true);
+
+    const midTurnDispose = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' },
+    ]);
+    midTurnDispose.dispose();
+    expect(midTurnDispose.finalize().violations).toEqual([]);
+  });
+
+  it('反例：回合闭合后停在 running，以及 Pi closed("disposed") / 驱动 dispose() 掩盖漏发 idle 均必须拦截', () => {
+    const stuckRunning = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      ended(1),
+    ]).finalize();
+    expect(codes(stuckRunning)).toEqual(['session.status.running-at-finalize']);
+    expect(stuckRunning.ok).toBe(false);
+    expect(stuckRunning.violations[0]?.detail).toEqual({
+      status: 'running',
+      pendingIdleAfterNormalTurn: true,
+    });
+
+    const piMasked = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      ended(1),
+      { type: 'session.status', status: 'closed', detail: 'disposed' },
+    ]).finalize();
+    expect(codes(piMasked)).toEqual(['session.status.running-at-finalize']);
+    expect(piMasked.ok).toBe(false);
+    expect(piMasked.violations[0]?.detail).toEqual({
+      status: 'closed',
+      pendingIdleAfterNormalTurn: true,
+    });
+
+    const normalThenDispose = observeAll(makeMonitor(), [
+      started(1),
+      { type: 'session.status', status: 'running' },
+      ended(1),
+    ]);
+    normalThenDispose.dispose();
+    const normalThenDisposeReport = normalThenDispose.finalize();
+    expect(codes(normalThenDisposeReport)).toEqual(['session.status.running-at-finalize']);
+    expect(normalThenDisposeReport.violations[0]?.detail).toEqual({
+      status: 'running',
+      pendingIdleAfterNormalTurn: true,
+    });
   });
 });
