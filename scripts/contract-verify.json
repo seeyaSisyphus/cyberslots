@@ -4002,6 +4002,16 @@
         "src/main/ipc/engine.ipc.ts",
         "src/renderer/src/components/EngineCliVersionSection.tsx"
       ]
+    },
+    "740": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/ChipInput.copyCut.test.tsx",
+        "test/composerMultilineCopyPaste.chromium.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/ChipInput.tsx"
+      ]
     }
   }
 }

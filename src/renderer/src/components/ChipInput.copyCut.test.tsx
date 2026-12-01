@@ -84,4 +84,87 @@ describe('isFullSelection', () => {
     select();
     expect(isFullSelection(el, window.getSelection()!)).toBe(false);
   });
+
+  it('多行 <br> 纯文本全选 → true', () => {
+    const { el, select } = setup('第一行<br>第二行');
+    select();
+    expect(isFullSelection(el, window.getSelection()!)).toBe(true);
+  });
+
+  it('多行 <br> + 多个文件胶囊全选 → true', () => {
+    const { el, select } = setup(
+      '第一行 <span data-chip="1" data-name="a.ts" data-path="/x/a.ts">a.ts</span>\u00A0<br>第二行 <span data-chip="1" data-name="b.tsx" data-path="/x/b.tsx">b.tsx</span>\u00A0',
+    );
+    select();
+    expect(isFullSelection(el, window.getSelection()!)).toBe(true);
+  });
+
+  it('<div> 块级换行（含空行与末尾哨兵 <br>）全选 → true', () => {
+    const { el, select } = setup('<div>第一行</div><div><br></div><div>第二行</div>');
+    select();
+    expect(isFullSelection(el, window.getSelection()!)).toBe(true);
+
+    // 末尾哨兵 <br> 不被选区覆盖时，仍应判定为全选。
+    const { el: el2 } = setup('第一行<br>第二行<br>');
+    const range = document.createRange();
+    range.setStart(el2.firstChild!, 0);
+    range.setEnd(el2.childNodes[2]!, 3);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    expect(isFullSelection(el2, sel)).toBe(true);
+  });
+
+  it('多行部分选中（只选第一行或漏选末尾胶囊）→ false', () => {
+    const { el, select } = setup('第一行<br>第二行');
+    select(0, 3);
+    expect(isFullSelection(el, window.getSelection()!)).toBe(false);
+
+    const { el: elWithChip, select: selectWithChip } = setup(
+      '第一行<br>第二行 <span data-chip="1" data-name="a.ts" data-path="/x/a.ts">a.ts</span>\u00A0',
+    );
+    selectWithChip(0, 7); // '第一行' + '第二行 '，未包含 a.ts
+    expect(isFullSelection(elWithChip, window.getSelection()!)).toBe(false);
+  });
+
+  it('仅含文件胶囊（选区覆盖胶囊节点，即使 Selection.toString() 为空）→ true', () => {
+    const { el } = setup('<span data-chip="1" data-name="a.ts" data-path="/x/a.ts">a.ts</span>\u00A0');
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    expect(isFullSelection(el, sel)).toBe(true);
+  });
+
+  it('无选区或选区落在输入框外部 → false', () => {
+    const { el } = setup('hello world');
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    expect(isFullSelection(el, sel)).toBe(false);
+
+    const outside = document.createElement('div');
+    outside.textContent = 'hello world';
+    document.body.appendChild(outside);
+    const range = document.createRange();
+    range.selectNodeContents(outside);
+    sel.addRange(range);
+    expect(isFullSelection(el, sel)).toBe(false);
+  });
+
+  it('模拟真实 Chromium Selection.toString()（<br> 产出 \\n 且跳过 user-select:none 胶囊）仍判定为全选 → true', () => {
+    const { el } = setup(
+      '第一行 <span data-chip="1" data-name="a.ts" data-path="/x/a.ts">a.ts</span>\u00A0<br>第二行 <span data-chip="1" data-name="b.tsx" data-path="/x/b.tsx">b.tsx</span>\u00A0',
+    );
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const chromiumLikeSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => range,
+      // 真实 Chromium 下 <br> 产出 \n，且 .oc-file-chip 的 user-select:none 使胶囊文字被省略。
+      toString: () => '第一行 \u00A0\n第二行 \u00A0',
+    } as unknown as Selection;
+    expect(isFullSelection(el, chromiumLikeSel)).toBe(true);
+  });
 });
