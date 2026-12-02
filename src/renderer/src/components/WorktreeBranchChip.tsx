@@ -115,7 +115,7 @@ export default function WorktreeBranchChip({ sessionId, worktree }: { sessionId:
       <button
         onClick={() => useChatStore.getState().openWorktreeMerge(sessionId)}
         aria-label={branch}
-        className={`flex cursor-pointer items-center rounded-md px-1.5 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] transition hover:bg-bg-hover ${
+        className={`flex shrink-0 cursor-pointer items-center rounded-md px-1.5 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] transition hover:bg-bg-hover ${
           tone === 'conflict'
             ? 'bg-warn/10 text-warn hover:text-warn'
             : tone === 'pending'

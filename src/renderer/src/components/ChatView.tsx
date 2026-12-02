@@ -6,7 +6,7 @@
  * dock (item 3/4/8).
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -75,6 +75,12 @@ import { useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
 import PopoverSurface from './PopoverSurface';
 import { CHAT_CONTENT_COLUMN, CHAT_SCROLLER_GUTTER } from './chatColumnLayout';
+import {
+  DEFAULT_CHAT_HEADER_LAYOUT,
+  resolveChatHeaderLayout,
+  resolveHeartbeatView,
+  type ChatHeaderLayout,
+} from './chatHeaderLayout';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -199,6 +205,29 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   isolateSessionRef.current = sessionId;
   const isolateNonceRef = useRef(0);
   const changesRefreshTick = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
+  // 顶栏窄列档位：ResizeObserver + 12px 迟滞（纯决策见 chatHeaderLayout）。
+  // useLayoutEffect 在首帧绘制前同步测宽，避免 340px 先按宽档闪一帧；
+  // jsdom 下 clientWidth=0 / 无 ResizeObserver 时回落宽档，不误判紧凑。
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [headerLayout, setHeaderLayout] = useState<ChatHeaderLayout>(DEFAULT_CHAT_HEADER_LAYOUT);
+  useLayoutEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const update = (): void => {
+      const width = el.clientWidth;
+      setHeaderLayout((prev) => {
+        const next = resolveChatHeaderLayout(width, prev);
+        return next.compact === prev.compact && next.hideSecondaryCwd === prev.hideSecondaryCwd
+          ? prev
+          : next;
+      });
+    };
+    update();
+    if (typeof ResizeObserver !== 'function') return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const messages = useMemo(
     () => (pending.length > 0 ? [...persistedMessages, ...pending] : persistedMessages),
@@ -684,7 +713,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     <div className="view-enter relative flex h-full min-w-0">
       {/* 中间列保底宽度 — 防右侧 dock 把会话流/Composer 挤成条（溢出时由 dock 一侧收缩） */}
       <div className="relative flex h-full min-w-[340px] flex-1 flex-col">
-        <header className={`flex h-12 shrink-0 items-center gap-3 px-5 ${overlayActive ? 'pointer-events-none select-none' : ''}`}>
+        <header ref={headerRef} className={`flex h-12 shrink-0 items-center gap-3 px-5 ${overlayActive ? 'pointer-events-none select-none' : ''}`}>
+          {/* 左簇：会话身份（标题/锁/定时/菜单/cwd/worktree/dsh），可收缩让位 */}
+          <div className="flex min-w-0 flex-1 items-center gap-3">
           {renaming ? (
             <input
               autoFocus
@@ -695,7 +726,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 else if (e.key === 'Escape') setRenaming(false);
               }}
               onBlur={commitRename}
-              className="w-64 rounded-md border border-line bg-bg-input px-2 py-0.5 text-sm font-medium outline-none transition focus:border-accent"
+              className="w-64 min-w-0 max-w-full rounded-md border border-line bg-bg-input px-2 py-0.5 text-sm font-medium outline-none transition focus:border-accent"
             />
           ) : (
             <span className="min-w-0 truncate text-sm font-medium">{meta?.title ?? t('sessionFallback')}</span>
@@ -710,7 +741,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             // （质心 +0.98），外层 translate-y-px 对图标是过头校正，回移 1px 后≈标题质心；
             // 数字不做位移：实测 num-title=-0.10 已居中（10.5px mono 数字在 items-center
             // 下天然抵消外层 +1px），动 0.5px 会被 dpr=1 栅格化吸附、1px 直接过头。
-            <span className="relative top-px flex items-center">
+            <span className="relative top-px flex shrink-0 items-center">
               <IconButton
                 onClick={() => useChatStore.getState().openCronListForSession(sessionId)}
                 bare
@@ -727,7 +758,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             // 拉丁小写墨迹心比 em 盒心低 ~1.6px（CJK 墨迹填满 em 盒无此偏差），
             // 下移 1px 两种文字都落在 ±1px 内（FileChip 同款校正，见品牌规范）；
             // relative top-px 而非 translate-y-px：避免常驻 transform 合成层丢 LCD 抗锯齿。
-            <span className="relative top-px flex items-center">
+            <span className="relative top-px flex shrink-0 items-center">
               <DotMenu
                 hoverReveal={false}
                 align="left"
@@ -905,7 +936,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               />
             </span>
           )}
-          {isWork && meta && (
+          {isWork && meta && !headerLayout.hideSecondaryCwd && (
             // pt/pb 非对称光学校正（离屏墨迹实测 scripts/_badge-align.cjs）：11px mono
             // 路径文字墨迹质心比标题/图标/定时任务计数高 ~1.1px（py 对称 3px 时），
             // 改 pt4/pb2 把文字压下 1px，胶囊盒总高不变保持几何居中，全行收敛 ±0.4px 内。
@@ -923,17 +954,25 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 </div>
               }
             >
-              <span className="max-w-64 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">
+              <span className="min-w-0 max-w-64 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">
                 {displayRoots.length > 1 ? workspaceLabel : displayCwd}
               </span>
             </Tip>
           )}
           {meta?.worktree && <WorktreeBranchChip sessionId={sessionId} worktree={meta.worktree} />}
           {/* dsh 模式 chip（只读）：模式是会话身份、事后不可改，且没有别的显示面 */}
-          <DshModeChip meta={meta} />
-          <div className="flex-1" />
-          <SessionUsageChip sessionId={sessionId} />
-          <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching} awaiting={meta?.status === 'awaiting'} />
+          <DshModeChip meta={meta} compact={headerLayout.compact} />
+          </div>
+          {/* 右簇：状态与用量，固定不收缩，保证 Heartbeat 永不换行 */}
+          <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+            <SessionUsageChip sessionId={sessionId} />
+            <Heartbeat
+              sessionId={sessionId}
+              busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching}
+              awaiting={meta?.status === 'awaiting'}
+              compact={headerLayout.compact}
+            />
+          </div>
         </header>
 
         {/* 宿主容器（ColumnOverlay portal 目标）：位于 header 下方，弹窗遮罩从标题栏下方起跑，保留对话标题清晰 */}
@@ -1100,7 +1139,18 @@ function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {  const 
  * rarely raise an error, they just go silent; this surfaces "seconds
  * since the last engine event" and escalates color when it stalls.
  */
-const Heartbeat = memo(function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boolean; awaiting?: boolean }): JSX.Element | null {
+export const Heartbeat = memo(function Heartbeat({
+  sessionId,
+  busy,
+  awaiting,
+  compact = false,
+}: {
+  sessionId: string;
+  busy: boolean;
+  awaiting?: boolean;
+  /** 顶栏紧凑档：只显示圆点 + 秒数/短授权词，完整状态走 Tip 与 aria-label。 */
+  compact?: boolean;
+}): JSX.Element | null {
   const t = useT();
   // 秒级量化订阅：Heartbeat UI 仅按秒展示，避免每 16ms 毫秒时间戳把组件拖成 60Hz 重渲染。
   const lastActivitySec = useChatStore((s) => {
@@ -1121,41 +1171,36 @@ const Heartbeat = memo(function Heartbeat({ sessionId, busy, awaiting }: { sessi
 
   if (!busy || !lastActivitySec) return null;
   const idleSec = Math.max(0, Math.floor(Date.now() / 1000) - lastActivitySec);
-
-  // 等待授权不是停滞 — 引擎在等用户点按钮，不走静默升级逻辑。
-  if (awaiting) {
-    return (
-      <div className="flex items-center gap-1.5" title={t('hbAwaitingPerm')}>
-        <span className="h-1.5 w-1.5 translate-y-px animate-pulse rounded-full bg-warn" />
-        <span className="text-[11px] text-warn">{t('hbAwaitingPerm')}</span>
-      </div>
-    );
-  }
-
-  let dot = 'bg-ok animate-pulse';
-  let label = t('hbWorking');
-  let tone = 'text-ink-faint';
-  // 正常执行中（未进入静默升级档）在「执行中」后附本轮实时用时；
-  // 等待/停滞档已有各自的静默秒数语义，不混排。
-  const showElapsed = idleSec < 12 && turnStart !== undefined;
-  if (idleSec >= 45) {
-    dot = 'bg-err';
-    label = `${t('hbStalled')} ${idleSec}s`;
-    tone = 'text-err';
-  } else if (idleSec >= 12) {
-    dot = 'bg-warn';
-    label = `${t('hbWaiting')} ${idleSec}s`;
-    tone = 'text-warn';
-  }
+  // 状态/阈值/文案/颜色/Tip 全部由 chatHeaderLayout 的单一事实源求解，
+  // 12s / 45s 不允许在组件里再写一遍。
+  const view = resolveHeartbeatView({
+    awaiting: !!awaiting,
+    idleSec,
+    turnStart,
+    now: Date.now(),
+    fmtElapsed: fmtTurnElapsed,
+    labels: {
+      working: t('hbWorking'),
+      waiting: t('hbWaiting'),
+      stalled: t('hbStalled'),
+      awaitingPerm: t('hbAwaitingPerm'),
+      awaitingPermShort: t('hbAwaitingPermShort'),
+      idleSince: t('chatIdleSince', { s: idleSec }),
+    },
+  });
 
   return (
-    <div className="flex items-center gap-1.5" title={t('chatIdleSince', { s: idleSec })}>
-      <span className={`h-1.5 w-1.5 translate-y-px rounded-full ${dot}`} />
-      <span className={`text-[11px] tabular-nums ${tone}`}>
-        {label}
-        {showElapsed && <span> · {fmtTurnElapsed(Date.now() - turnStart)}</span>}
-      </span>
-    </div>
+    <Tip content={view.tooltip}>
+      <div
+        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+        aria-label={view.ariaLabel}
+      >
+        <span className={`h-1.5 w-1.5 shrink-0 translate-y-px rounded-full ${view.dotClass}`} />
+        <span className={`whitespace-nowrap text-[11px] tabular-nums ${view.toneClass}`}>
+          {compact ? view.compactLabel : view.normalLabel}
+        </span>
+      </div>
+    </Tip>
   );
 });
 

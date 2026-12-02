@@ -62,4 +62,26 @@
 
 修复前实现：Heartbeat 按「最后一个 `turn_end` 之后的首条消息」推算起点。断开 app 重启一个被杀的回合（远程控制 / 进程崩溃 / 用户强退）没有 `turn_end` 收尾，旧消息被误判为「本轮」起点 → 用户一续聊立刻显示「执行中 · 70m」。修复后：store `turnStartedAt` 重启清零（瞬态不持久化），续聊从零起表；纯内存语义与 lastActivityAt 等其他瞬态字段一致。
 
+## 窄列单行化（顶栏紧凑档 + 12px 迟滞）
+
+**背景 / 判据**：右 dock 打开或窗口收窄时中间列压到保底 `min-w-[340px]`，「疑似停滞 59s」/「Possibly stalled 59s」整串换行成两行、把 `h-12` 顶栏撑破；英文状态词更宽，再叠加 cwd chip 与 dsh 模式 chip 同排挤占，会话标题被压到只剩两三个字。原设计只按宽列规划了「状态词全量常显」，**没规划窄列档位** —— 属功能设计遗漏。
+
+**改法**（纯决策收进 `src/renderer/src/components/chatHeaderLayout.ts`）：
+
+- 顶栏拆两簇：左 identity（`flex min-w-0 flex-1 items-center gap-3`，装标题 / 锁 / 定时徽标 / `⋯` 菜单 / cwd chip / worktree 分支 / dsh 模式）+ 右 status（`flex shrink-0 items-center gap-3 whitespace-nowrap`，装用量 chip + Heartbeat），删掉原先的裸 `<div className="flex-1" />` 占位；重命名输入补 `min-w-0 max-w-full`，`⋯` 与定时徽标外层、worktree 分支钮补 `shrink-0`。
+- `headerRef` 用 `useLayoutEffect` 在首帧绘制前同步测 `clientWidth`（避免 340px 先按宽档闪一帧），再挂 `ResizeObserver` 跟随后续变宽变窄；档位由纯函数 `resolveChatHeaderLayout(width, prev)` 求解，带 12px 迟滞防边界抖动；宽度 `0` / 未测量（jsdom、首帧）回落宽档。
+- 紧凑档 Heartbeat 只留「圆点 + 秒数」（停滞 → `59s` + `bg-err`、等待响应 → `20s` + `bg-warn`、执行中 → 本轮用时 `1m03s` + `bg-ok`，尚无用时则只剩圆点），等待授权用短词 `hbAwaitingPermShort`（`待授权` / `Approve`）；完整状态 + 静默时长仍走 `<Tip>` 悬浮与根节点 `aria-label`，原生 `title` 一律移除。
+- `12s` / `45s` 阈值、状态映射、文案、颜色、Tip 全部由 `resolveHeartbeatView()` 单一事实源给出（该模块同时导出 `HEARTBEAT_WAITING_SEC` / `HEARTBEAT_STALLED_SEC`），组件内不再重写阈值；`h-1.5 w-1.5 translate-y-px` 圆点光学校正、`fmtTurnElapsed` 输出、`bg-ok` / `bg-warn` / `bg-err` 语义一律不动。
+- `<header>` 的 `flex h-12 shrink-0 items-center gap-3 px-5` 类名逐字保留（WCO 安全区契约锚点）。
+
+| 档位（`header.clientWidth`） | Heartbeat | cwd chip | dsh 模式名上限 |
+|---|---|---|---|
+| `>= 492px` | 完整文案（`执行中 · 1m03s` / `等待响应 Ns` / `疑似停滞 Ns` / `等待授权`） | 显示 | `max-w-40` |
+| `480–491px` | 迟滞带：保持进入前档位 | 显示 | 随档位 |
+| `412–479px` | 紧凑（圆点 + 秒数 / `待授权`） | 显示 | `max-w-24` |
+| `400–411px` | 紧凑 | 迟滞带：保持进入前档位 | `max-w-24` |
+| `< 400px` | 紧凑 | 隐藏 | `max-w-24` |
+
+**验证**：`src/renderer/src/components/ChatView.heartbeat.test.tsx` 覆盖档位与 12px 迟滞（±10px 来回抖动 6 轮不振荡）、`12s` / `44s` / `45s` 阈值边界、zh / en 双档文案、`<Tip>` 悬浮内容与 `aria-label`、零原生 `title`、头部两簇类名与重命名输入可收缩，以及 `ResizeObserver` 在 340 / 420 / 490 / 492px 四段的实际档位切换。jsdom 只能验类名与状态，真实像素级单行判定（`getClientRects().length === 1`、`header.scrollWidth <= header.clientWidth`）**待真机实测**。
+
 > [← 返回总览](../index.md)

@@ -26,7 +26,14 @@ import { useLang, useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { Tip } from './Tip';
 
-export default function DshModeChip({ meta }: { meta?: SessionMeta | null }): JSX.Element | null {
+export default function DshModeChip({
+  meta,
+  compact = false,
+}: {
+  meta?: SessionMeta | null;
+  /** 顶栏紧凑档：收紧模式名上限，给标题与 Heartbeat 让位。 */
+  compact?: boolean;
+}): JSX.Element | null {
   const t = useT();
   const lang = useLang();
   const catalog = useChatStore((s) => s.dshCatalog);
@@ -54,10 +61,10 @@ export default function DshModeChip({ meta }: { meta?: SessionMeta | null }): JS
         </div>
       }
     >
-      <span className="flex items-center gap-1.5 rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] text-[11px] leading-[1.2] text-ink-soft">
+      <span className="flex min-w-0 items-center gap-1.5 rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] text-[11px] leading-[1.2] text-ink-soft">
         <EngineIcon engine="dsh" size={11} className="shrink-0 self-center" />
         {/* 模式名来自引擎清单（可能很长）→ 截断保护，完整值在 Tip 里 */}
-        <span className="max-w-40 truncate">{label}</span>
+        <span className={`${compact ? 'max-w-24' : 'max-w-40'} truncate`}>{label}</span>
       </span>
     </Tip>
   );
