@@ -357,7 +357,7 @@ describe('ShadowGit Checked API & 深层连通性核验', () => {
       expect(checked.states.get('keep.env')).toBe('not-ignored');
 
       // 模拟旧版已存在的影子仓尚未生成 info/empty-excludes：后续 snapshot 与 checkIgnored 仍自动补齐并隔离。
-      const gitdir = (git as unknown as { gitdirFor(r: string): string }).gitdirFor(work);
+      const gitdir = join(userData, 'shadow-git', ShadowGit.repoNameFor(work));
       rmSync(join(gitdir, 'info', 'empty-excludes'), { force: true });
       writeFileSync(keepEnv, 'GLOBAL_SECRET=v2\n');
       const nextTree = await git.snapshot(work);

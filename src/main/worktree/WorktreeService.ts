@@ -62,6 +62,7 @@ import { L } from '../i18n';
 import { findNestedRepos } from '../fs/fsService';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
+import { canonicalPathOf } from '../util/pathIdentity';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../workspace/workspacePaths';
 import {
   DIRTY_LIST_CAP,
@@ -171,14 +172,19 @@ interface PlanRepo {
 /** 把源目录映射到 worktree 内生效路径（子目录项目 = worktree 内同相对位置；
  *  未命中条目（混合模式直通的非 git 目录）恒等返回原路径）。 */
 export function mapRootToWorktree(wt: SessionWorktree, root: string): string {
-  const e = wt.entries.find((en) => isSameWorkspacePath(en.sourceRepo, root));
+  const e =
+    wt.entries.find((en) => isSameWorkspacePath(en.sourceRepo, root)) ??
+    wt.entries.find((en) => isSameWorkspacePath(en.sourceRepo, canonicalPathOf(root)));
   if (!e) return root;
   return e.relCwd ? join(e.path, ...e.relCwd.split('/')) : e.path;
 }
 
 /** 反映射（合流回源）：worktree 内生效路径 → 用户侧源目录；未命中恒等返回。 */
 export function mapWorktreeToRoot(wt: SessionWorktree, root: string): string {
-  const e = wt.entries.find((en) => isSameWorkspacePath(en.relCwd ? join(en.path, ...en.relCwd.split('/')) : en.path, root));
+  const entryTarget = (en: WorktreeEntry) => (en.relCwd ? join(en.path, ...en.relCwd.split('/')) : en.path);
+  const e =
+    wt.entries.find((en) => isSameWorkspacePath(entryTarget(en), root)) ??
+    wt.entries.find((en) => isSameWorkspacePath(entryTarget(en), canonicalPathOf(root)));
   return e ? e.sourceRepo : root;
 }
 

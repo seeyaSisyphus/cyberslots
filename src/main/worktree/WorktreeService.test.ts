@@ -5,14 +5,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, rm, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
-const userDataRoot = mkdtempSync(join(tmpdir(), 'cyberslots-worktree-test-'));
+const userDataRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-worktree-test-')));
 
 vi.mock('electron', () => ({
   app: { getPath: () => userDataRoot },
@@ -37,6 +37,7 @@ import {
   worktreeService,
 } from './WorktreeService';
 import { linkSharedDeps } from './sharedDeps';
+import { filterDepLinks } from './gitRunner';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
@@ -44,7 +45,7 @@ function git(cwd: string, args: string[]): string {
 
 /** 建一个带一次提交的临时仓库；返回仓库根。 */
 async function makeRepo(): Promise<string> {
-  const dir = mkdtempSync(join(tmpdir(), 'cyberslots-wt-repo-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-wt-repo-')));
   git(dir, ['init', '-b', 'main']);
   git(dir, ['config', 'user.email', 't@t']);
   git(dir, ['config', 'user.name', 't']);
@@ -178,7 +179,7 @@ describe('create（隔离检出创建）', () => {
   });
 
   it('全非 git 抛 NOT_GIT；混合工作区部分隔离（git 目录建检出、非 git 直通并点名警告）', async () => {
-    const plain = mkdtempSync(join(tmpdir(), 'cyberslots-wt-plain-'));
+    const plain = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-wt-plain-')));
     await expect(worktreeService.create([plain], 'codex')).rejects.toThrow(/WORKTREE_NOT_GIT/);
     // v2 混合模式：git + 非 git → git 目录正常建隔离，非 git 直通且 warnings 点名
     const repo = await makeRepo();
@@ -318,8 +319,14 @@ describe('共享依赖软链（create/ensureAlive 自动 junction node_modules�
     const repo = await makePkgRepo();
     const { worktree: wt } = await worktreeService.create([repo], 'codex'); // 自动建链
     const e = wt.entries[0]!;
-    // git 裸口径：软链确为未跟踪条目（gitignore 尾斜杠只匹配目录，symlink 是文件条目）
-    expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    // git 裸口径：POSIX 下 symlink 确为未跟踪条目（gitignore 尾斜杠只匹配目录，symlink 是文件条目）；
+    // Windows 下 junction 被 Git 视作目录条目被 node_modules/ 忽略，filterDepLinks 同时覆盖这两种 porcelain 形态。
+    if (process.platform !== 'win32') {
+      expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    }
+    expect(filterDepLinks('?? node_modules\n?? node_modules/\n?? real-dirty.txt\n', ['node_modules'])).toEqual([
+      'real-dirty.txt',
+    ]);
     // 服务口径：自建共享依赖软链不算未提交产出，不得卡删除预检与待合流探测
     expect((await worktreeService.precheckDelete(wt)).dirty).toBe(false);
     expect((await worktreeService.pendingSummary(wt)).dirty).toBe(false);
@@ -407,8 +414,8 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
     expect(wtB.branch).toBe('feat/a-b');
     expect(wtB.branchPathStyle).toBe('custom-slug');
     expect(wtA.entries[0]!.path).not.toBe(wtB.entries[0]!.path);
-    expect(worktreeDirFor(repo, 'feat/a/b', 'custom-slug')).toBe(wtA.entries[0]!.path);
-    expect(worktreeDirFor(repo, 'feat/a/b', 'legacy')).not.toBe(wtA.entries[0]!.path);
+    expect(worktreeDirFor(wtA.entries[0]!.repoRoot, 'feat/a/b', 'custom-slug')).toBe(wtA.entries[0]!.path);
+    expect(worktreeDirFor(wtA.entries[0]!.repoRoot, 'feat/a/b', 'legacy')).not.toBe(wtA.entries[0]!.path);
     expect(branchExists(repo, 'feat/a/b')).toBe(true);
     expect(branchExists(repo, 'feat/a-b')).toBe(true);
     expect(lstatSync(join(wtA.entries[0]!.path, 'node_modules')).isSymbolicLink()).toBe(true);
@@ -446,8 +453,9 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
       worktreeService.create([repo1, repo2], 'codex', 'feat/multi-collide', { exactBranch: true }),
     ).rejects.toThrow(/WORKTREE_BRANCH_EXISTS: feat\/multi-collide/);
 
+    const root1 = git(repo1, ['rev-parse', '--show-toplevel']);
     expect(branchExists(repo1, 'feat/multi-collide')).toBe(false);
-    expect(existsSync(worktreeDirFor(repo1, 'feat/multi-collide', 'custom-slug'))).toBe(false);
+    expect(existsSync(worktreeDirFor(root1, 'feat/multi-collide', 'custom-slug'))).toBe(false);
 
     await rm(repo1, { recursive: true, force: true });
     await rm(repo2, { recursive: true, force: true });
@@ -467,9 +475,11 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
     git(repo, ['commit', '-m', 'pkg']);
     symlinkSync(extDeps, join(repo, 'node_modules'), 'junction');
 
-    // 验证 raw porcelain 确实会把软链报出来，证明测试走了真实过滤逻辑而非空目录被 git 忽略。
+    // 验证 raw porcelain 在 POSIX 下会把软链报出来（Windows NTFS junction 会匹配 node_modules/ 目录忽略规则）。
     const rawPorcelain = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' });
-    expect(rawPorcelain).toContain('node_modules');
+    if (process.platform !== 'win32') {
+      expect(rawPorcelain).toContain('node_modules');
+    }
 
     const clean = await worktreeService.inspectForIsolate([repo]);
     expect(clean).toEqual({
@@ -583,10 +593,11 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
         join(repo, 'ignored.local'), // .gitignore 忽略文件（+1）
         join(repo, 'ignored-dir/sub/x.ts'), // .gitignore 忽略目录内文件（+1）
         join(nestedRepo, 'inner.ts'), // 嵌套 git 仓内文件（+1）
-        outsidePath, // 逃出仓外路径（+1）
+        outsidePath, // 逃出仓外路径（不阻断，归入 externalSessionChangedCount=1）
       ],
     });
-    expect(mixedRes.uncommittedSessionChangedCount).toBe(7);
+    expect(mixedRes.uncommittedSessionChangedCount).toBe(6);
+    expect(mixedRes.externalSessionChangedCount).toBe(1);
 
     // 4) 未诞生 HEAD（0 commit 空仓）全部计为未提交
     const unbornRepo = mkdtempSync(join(tmpdir(), 'cyberslots-unborn-'));
@@ -624,6 +635,7 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
       sessionChangedAbsPaths: [join(extLink, 'ext.ts')],
     });
     expect(symOutside.uncommittedSessionChangedCount).toBe(1);
+    expect(symOutside.externalSessionChangedCount).toBeUndefined();
 
     // (c) 未跟踪叶节点符号链接指向已提交文件也必须拦截（不把链本体漏放）
     const leafLink = join(repo, 'untracked-leaf-link.ts');
@@ -649,6 +661,34 @@ describe('exactBranch + custom-slug + inspectForIsolate', () => {
       sessionChangedAbsPaths: [join(repoSymlink, 'committed.ts')],
     });
     expect(symSubRes.uncommittedSessionChangedCount).toBe(0);
+
+    // (f) 纯仓外路径（如引擎脑目录/计划文件）不阻断隔离且按规范路径去重计入 externalSessionChangedCount
+    const extPlanA = join(outsideDir, 'plan-a.md');
+    const extPlanB = join(outsideDir, 'sub', 'plan-b.md');
+    mkdirSync(join(outsideDir, 'sub'), { recursive: true });
+    writeFileSync(extPlanA, 'plan a');
+    writeFileSync(extPlanB, 'plan b');
+    const pureExternal = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [extPlanA, join(outsideDir, '.', 'plan-a.md'), extPlanB],
+    });
+    expect(pureExternal.uncommittedSessionChangedCount).toBe(0);
+    expect(pureExternal.externalSessionChangedCount).toBe(2);
+
+    // (g) 仓外符号链接指向仓内未提交文件仍必须穿透核验并阻断（防止通过仓外软链绕过未提交拦截）
+    const extLinkToRepoFile = join(outsideDir, 'link-to-partial.ts');
+    symlinkSync(join(repo, 'partial.ts'), extLinkToRepoFile, 'file');
+    const extSymIntoRepo = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [extLinkToRepoFile],
+    });
+    expect(extSymIntoRepo.uncommittedSessionChangedCount).toBe(1);
+    expect(extSymIntoRepo.externalSessionChangedCount).toBeUndefined();
+
+    // (h) Monorepo 子目录会话修改同仓兄弟目录里的未提交文件仍必须阻断
+    const siblingDirty = await worktreeService.inspectForIsolate([join(repo, 'packages/app')], {
+      sessionChangedAbsPaths: [join(repo, 'partial.ts')],
+    });
+    expect(siblingDirty.uncommittedSessionChangedCount).toBe(1);
+    expect(siblingDirty.externalSessionChangedCount).toBeUndefined();
 
     await rm(repoSymlink, { recursive: true, force: true });
     await rm(outsideDir, { recursive: true, force: true });

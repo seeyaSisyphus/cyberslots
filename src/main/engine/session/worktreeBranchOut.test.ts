@@ -11,7 +11,7 @@ vi.mock('../../i18n', () => ({
 }));
 
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import type { AppSettings, EngineEvent, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
+import type { EngineEvent, EngineId, SessionMeta, SessionWorktree, UnifiedMessage, WorktreeBranchPathStyle } from '@shared/types';
 import {
   branchSessionToWorktree,
   evaluateWorktreeIsolateEligibility,
@@ -22,6 +22,7 @@ import type { LiveSession } from './sessionTypes';
 import type { SessionIsolateChangeCheck } from '../changeTrackerTypes';
 import { WorktreeError } from '../../worktree/gitRunner';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
+import { makeFakeEngineAdapter, makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const ROOT = '/repo/alpha';
 const WT_PATH = '/tmp/worktrees/hash/feat-custom';
@@ -112,7 +113,7 @@ function makeHost(overrides?: {
   let seq = 0;
 
   const create = vi.fn(
-    async (_folders: string[], _engine: string, wantedBranch?: string, opts?: { pathStyle?: SessionWorktree['branchPathStyle'] }) => ({
+    async (_folders: string[], _engine: EngineId, wantedBranch?: string, opts?: { exactBranch?: boolean; pathStyle?: WorktreeBranchPathStyle }) => ({
       worktree: makeCreatedWorktree(wantedBranch || 'cs/0906-ab12', opts?.pathStyle ?? 'legacy'),
       warnings: [] as string[],
     }),
@@ -127,9 +128,9 @@ function makeHost(overrides?: {
 
   const host: WorktreeBranchOutHost = {
     sessions,
-    settings: { get: () => ({ workspaces: [], engineDefaults: {} } as unknown as AppSettings) },
+    settings: { get: () => makeTestAppSettings({ workspaces: [], engineDefaults: {} }) },
     worktree: {
-      create: create as unknown as WorktreeBranchOutHost['worktree']['create'],
+      create,
       inspectForIsolate: vi.fn(async () => ({
         available: true,
         nonGitFolders: [],
@@ -341,6 +342,41 @@ describe('evaluateWorktreeIsolateEligibility', () => {
     expect((await evaluateWorktreeIsolateEligibility(scanning, 'src-1')).reason).toBe('busy');
   });
 
+  it('allows isolation with externalChangedCount when only out-of-repo files changed, and preserves externalChangedCount on has-changes', async () => {
+    const extOnly = makeHost({
+      changeCheck: { changedCount: 2, changedAbsPaths: ['/ext/a.md', '/ext/b.md'] },
+      gitInfo: {
+        available: true,
+        nonGitFolders: [],
+        baseBranches: ['main'],
+        sourceDirtyCount: 0,
+        uncommittedSessionChangedCount: 0,
+        externalSessionChangedCount: 2,
+      },
+    }).host;
+    const extRes = await evaluateWorktreeIsolateEligibility(extOnly, 'src-1');
+    expect(extRes.eligible).toBe(true);
+    expect(extRes.changedCount).toBe(0);
+    expect(extRes.externalChangedCount).toBe(2);
+
+    const mixed = makeHost({
+      changeCheck: { changedCount: 3, changedAbsPaths: [`${ROOT}/dirty.ts`, '/ext/a.md', '/ext/b.md'] },
+      gitInfo: {
+        available: true,
+        nonGitFolders: [],
+        baseBranches: ['main'],
+        sourceDirtyCount: 1,
+        uncommittedSessionChangedCount: 1,
+        externalSessionChangedCount: 2,
+      },
+    }).host;
+    const mixedRes = await evaluateWorktreeIsolateEligibility(mixed, 'src-1');
+    expect(mixedRes.eligible).toBe(false);
+    expect(mixedRes.reason).toBe('has-changes');
+    expect(mixedRes.changedCount).toBe(1);
+    expect(mixedRes.externalChangedCount).toBe(2);
+  });
+
   it('gates awaiting sessions strictly by forPlan and non-plan interaction cards', async () => {
     const awaitingPlanOnly = makeHost({
       live: makeLive(makeMeta({ status: 'awaiting', planMode: true })),
@@ -550,6 +586,26 @@ describe('branchSessionToWorktree', () => {
     expect(auto.meta.worktree?.branch).toBe('cs/0906-ab12');
   });
 
+  it('appends non-blocking externalChangedCount note to child system message without polluting warnings', async () => {
+    const { host, systemNotes } = makeHost({
+      changeCheck: { changedCount: 2, changedAbsPaths: ['/ext/plan-1.md', '/ext/plan-2.md'] },
+      gitInfo: {
+        available: true,
+        nonGitFolders: [],
+        baseBranches: ['main'],
+        sourceDirtyCount: 0,
+        uncommittedSessionChangedCount: 0,
+        externalSessionChangedCount: 2,
+      },
+    });
+    const res = await branchSessionToWorktree(host, { sessionId: 'src-1' });
+    expect(res.warnings).toEqual([]);
+    expect(systemNotes[0]!.note).toMatchObject({
+      kind: 'system',
+      text: expect.stringContaining('本会话另有 2 个工作区外文件改动，不受隔离区影响。'),
+    });
+  });
+
   it('rejects unsafe branch name via INVALID_BRANCH before creating worktree', async () => {
     const { host, mocks } = makeHost();
     await expect(
@@ -564,7 +620,7 @@ describe('branchSessionToWorktree', () => {
     const kimiHost = makeHost({
       live: makeLive(
         makeMeta({ engine: 'kimi' }),
-        { fork: kimiFork, forkSource: kimiForkSource } as unknown as FacetedEngineAdapter,
+        makeFakeEngineAdapter({ fork: kimiFork, forkSource: kimiForkSource }),
       ),
       messages: { 'src-1': [{ kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 }] },
     });
@@ -577,7 +633,7 @@ describe('branchSessionToWorktree', () => {
     const claudeHost = makeHost({
       live: makeLive(
         makeMeta({ engine: 'claude', engineSessionId: 'claude-native-1' }),
-        { fork: claudeFork } as unknown as FacetedEngineAdapter,
+        makeFakeEngineAdapter({ fork: claudeFork }),
       ),
       prepareFileLevelFork: () => ({
         forkPendingFromId: 'claude-native-1',
@@ -597,7 +653,7 @@ describe('branchSessionToWorktree', () => {
     const codexHost = makeHost({
       live: makeLive(
         makeMeta({ engine: 'codex' }),
-        { fork: codexFork, forkSource: codexForkSource } as unknown as FacetedEngineAdapter,
+        makeFakeEngineAdapter({ fork: codexFork, forkSource: codexForkSource }),
       ),
     });
     const codexRes = await branchSessionToWorktree(codexHost.host, { sessionId: 'src-1' });
@@ -651,7 +707,7 @@ describe('implementPlanInWorktree', () => {
     const { host, forwarded, mocks } = makeHost({
       live: makeLive(
         makeMeta({ engine: 'claude', status: 'awaiting', planMode: true, engineSessionId: 'c1' }),
-        { answerPermission } as unknown as FacetedEngineAdapter,
+        makeFakeEngineAdapter({ answerPermission }),
       ),
       messages: {
         'src-1': [

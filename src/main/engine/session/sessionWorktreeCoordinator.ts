@@ -359,7 +359,15 @@ export class SessionWorktreeCoordinator {
     }
     this.assertIdleForWorktreeOps(s, '调整工作区', 'changing the workspace');
     const settings = this.host.settings.get();
-    const currentRoots = this.effectiveWorkspaceRoots(s.meta);
+    const tryCanonicalRoot = (p: string): string => {
+      try {
+        return canonicalWorkspaceRoot(p);
+      } catch {
+        return p;
+      }
+    };
+    const currentRoots = this.effectiveWorkspaceRoots(s.meta).map(tryCanonicalRoot);
+    const currentCwd = tryCanonicalRoot(s.meta.cwd);
     const setChanged = req.members !== undefined;
     let members = req.members
       ? canonicalWorkspaceFolders(req.members)
@@ -380,10 +388,10 @@ export class SessionWorktreeCoordinator {
         );
       }
     } else {
-      activeCwd = members.find((m) => isSameWorkspacePath(m, s.meta.cwd)) ?? members[0]!;
+      activeCwd = members.find((m) => isSameWorkspacePath(m, currentCwd)) ?? members[0]!;
     }
 
-    const activeChanged = !isSameWorkspacePath(activeCwd, s.meta.cwd);
+    const activeChanged = !isSameWorkspacePath(activeCwd, currentCwd);
     const added = members.filter((m) => !currentRoots.some((r) => isSameWorkspacePath(r, m)));
     const removed = currentRoots.filter((r) => !members.some((m) => isSameWorkspacePath(m, r)));
     const orderChanged =

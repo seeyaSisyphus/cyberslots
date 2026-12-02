@@ -7,14 +7,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
-const userDataRoot = mkdtempSync(join(tmpdir(), 'cyberslots-merge-test-'));
+const userDataRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-merge-test-')));
 
 /** 分隔符归一：git porcelain 输出正斜杠、宿主 `join` 在 Windows 用反斜杠 ——
  *  比较路径前统一成正斜杠，断言不再绑定宿主平台（此前写死把 `/` 换成 `\`，
@@ -44,7 +44,7 @@ function git(cwd: string, args: string[]): string {
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
 async function makeRepo(): Promise<string> {
-  const dir = mkdtempSync(join(tmpdir(), 'cyberslots-mg-repo-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-mg-repo-')));
   git(dir, ['init', '-b', 'main']);
   git(dir, ['config', 'user.email', 't@t']);
   git(dir, ['config', 'user.name', 't']);
@@ -172,7 +172,7 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     commitIn(e.path, 'd.txt', 'x', 'task');
     git(repo, ['checkout', '-b', 'dev']); // main 无检出 → CAS 路径
     // 外力推进 main（从另一检出/另一 worktree 提交）：借任务检出外的临时检出
-    const tmp = mkdtempSync(join(tmpdir(), 'cyberslots-mg-other-'));
+    const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-mg-other-')));
     git(repo, ['worktree', 'add', tmp, 'main']);
     commitIn(tmp, 'e.txt', 'external', 'external move');
     git(repo, ['worktree', 'remove', '--force', tmp]);
@@ -1121,8 +1121,8 @@ describe('共享依赖软链不算未提交产出（node_modules symlink 合流�
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
     expect(lstatSync(join(e.path, 'node_modules')).isSymbolicLink()).toBe(true);
-    // git 裸口径下软链确为未跟踪条目（仓库 node_modules/ 尾斜杠 ignore 不覆盖 symlink）
-    expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    // git 裸口径下软链确为未跟踪条目（仓库 node_modules/ 尾斜杠 ignore 不覆盖 symlink；Windows junction 带尾斜杠）
+    expect(git(e.path, ['status', '--porcelain'])).toMatch(/^\?\? node_modules\/?$/);
     // 但合流链路全程不得把它当未提交产出
     writeFileSync(join(e.path, 'task.txt'), 'work');
     git(e.path, ['add', 'task.txt']); // 定点 add：AI/用户 `git add .` 误收软链属另一层危害，由类型对撞闸兜底
@@ -1149,8 +1149,8 @@ describe('共享依赖软链不算未提交产出（node_modules symlink 合流�
     // 软链入树 = 合流把 node_modules symlink 写进基线的灾难口子，必须封死
     expect(git(e.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).not.toContain('node_modules');
     expect(git(e.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).toContain('real.txt');
-    // 软链仍是未跟踪条目，但不再被当作脏阻断收尾
-    expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    // 软链仍是未跟踪条目，但不再被当作脏阻断收尾（Windows junction 带尾斜杠）
+    expect(git(e.path, ['status', '--porcelain'])).toMatch(/^\?\? node_modules\/?$/);
     const { tip } = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
     expect(readFileSync(join(repo, 'real.txt'), 'utf8')).toBe('real work');

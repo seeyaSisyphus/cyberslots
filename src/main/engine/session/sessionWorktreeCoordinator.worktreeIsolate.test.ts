@@ -47,6 +47,7 @@ import {
 } from '../../worktree/WorktreeService';
 import { ChangeTracker } from '../changeTracker';
 import { InFlightTurnTracker } from './inFlightTurnTracker';
+import { makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { resetSessionCloseState, type SessionCloseResetHost } from './sessionLifecycleReset';
 import type { SessionStateBags } from './sessionManagerState';
 import type { LiveSession } from './sessionTypes';
@@ -97,7 +98,7 @@ function makeHarness() {
   const compactingSessions = new Set<string>();
   const rehomeTrimCache = new Map<string, { signature: string; value: boolean }>();
   const forwarded: Array<{ sessionId: string; event: EngineEvent }> = [];
-  let settings: AppSettings = { workspaces: [], engineDefaults: {} } as unknown as AppSettings;
+  let settings: AppSettings = makeTestAppSettings({ workspaces: [], engineDefaults: {} });
   let seq = 0;
 
   const deleteMessages = vi.fn(async (sessionId: string) => {
@@ -608,5 +609,84 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
 
     await worktreeService.cleanup(branched.meta.worktree!);
     rmSync(join(testRepo, 'unrelated-wip.txt'), { force: true });
+  }, 60000);
+
+  it('allows isolation and Plan-in-Worktree when session writes plan files outside cwd (completed & open Plan awaiting turns)', async () => {
+    const h = makeHarness();
+    const sid = 's-outside-plan-e2e';
+    const extBrain = mkdtempSync(join(tmpdir(), 'cs-ext-brain-'));
+    const extPlan1 = join(extBrain, 'initial-plan.md');
+    const extPlan2 = join(extBrain, 'revised-plan.md');
+    try {
+      h.sessions.set(sid, {
+        meta: makeMeta({ id: sid, cwd: testRepo, status: 'idle' }),
+        adapter: undefined,
+        adapterEpoch: 0,
+        adapterLastUsedAt: 1,
+        bgAlive: 0,
+        bgPending: 0,
+      });
+      h.messages.set(sid, [{ kind: 'user', id: 'u1', turnId: 1, text: '先写一份外部计划', createdAt: 1 }]);
+
+      // 1. 已闭合回合写了 cwd 外计划文件 → 进变更清单（tracked:false 且不带 gitState:'ignored'），但允许派生 worktree
+      await h.tracker.onTurnStart(sid, testRepo);
+      h.tracker.noteEdit(sid, extPlan1, testRepo, { toolCallId: 'e-ext-1', status: 'in_progress' });
+      writeFileSync(extPlan1, '# Plan v1\n');
+      h.tracker.noteEdit(sid, extPlan1, testRepo, { toolCallId: 'e-ext-1', status: 'completed' });
+      await h.tracker.scanTurnEnd(sid, testRepo);
+
+      const list = await h.tracker.list(sid, testRepo);
+      expect(list).toHaveLength(1);
+      expect(list[0]).toMatchObject({ path: extPlan1, tracked: false });
+      expect(list[0]?.gitState).toBeUndefined();
+
+      const preIdle = await h.app.isolatePrecheck({ sessionId: sid });
+      expect(preIdle.eligible).toBe(true);
+      expect(preIdle.changedCount).toBe(0);
+      expect(preIdle.externalChangedCount).toBe(1);
+
+      // 2. Plan 审批挂起态在途回合继续改另一个 cwd 外计划文件 → 同样允许「在 Worktree 中实施」
+      h.sessions.get(sid)!.meta.status = 'awaiting';
+      h.sessions.get(sid)!.meta.planMode = true;
+      h.messages.set(sid, [
+        ...h.messages.get(sid)!,
+        { kind: 'text', id: 'plan-ext-doc', turnId: 2, text: '# Plan v2', streaming: false, createdAt: 2, planDoc: true },
+        {
+          kind: 'permission',
+          id: 'perm-ext-plan',
+          turnId: 2,
+          requestId: 'req-ext-plan',
+          title: 'ExitPlanMode',
+          body: '# Plan v2',
+          planReview: true,
+          options: [],
+          createdAt: 3,
+        },
+      ]);
+      await h.tracker.onTurnStart(sid, testRepo);
+      h.tracker.noteEdit(sid, extPlan2, testRepo, { toolCallId: 'e-ext-2', status: 'in_progress' });
+      writeFileSync(extPlan2, '# Plan v2\n');
+      h.tracker.noteEdit(sid, extPlan2, testRepo, { toolCallId: 'e-ext-2', status: 'completed' });
+      h.tracker.noteToolTerminal(sid, 'e-ext-2', 'completed');
+
+      const prePlan = await h.app.isolatePrecheck({
+        sessionId: sid,
+        forPlan: true,
+        planRequestId: 'req-ext-plan',
+      });
+      expect(prePlan.eligible).toBe(true);
+      expect(prePlan.changedCount).toBe(0);
+      expect(prePlan.externalChangedCount).toBe(2);
+
+      // 关闭在途后从普通分支路径派生隔离 worktree 并清理
+      h.tracker.discardOpenPendingTurn(sid);
+      h.sessions.get(sid)!.meta.status = 'idle';
+      h.sessions.get(sid)!.meta.planMode = false;
+      const branched = await h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/outside-plan-ok' });
+      expect(existsSync(branched.meta.cwd)).toBe(true);
+      await worktreeService.cleanup(branched.meta.worktree!);
+    } finally {
+      rmSync(extBrain, { recursive: true, force: true });
+    }
   }, 60000);
 });
