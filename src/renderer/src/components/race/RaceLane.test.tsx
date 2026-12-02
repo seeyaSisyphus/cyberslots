@@ -534,7 +534,7 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     const ta = container.querySelector('textarea') as HTMLTextAreaElement | null;
     expect(ta?.value).toBe('先修边界再跑编译');
     // 已恢复图片预览占位 → 不加文字只点发送也可送出原附件 + replaceSteerId
-    const submitBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '发送');
+    const submitBtn = container.querySelector<HTMLButtonElement>('button[data-race-steer-submit][aria-label="发送"]');
     expect(submitBtn?.disabled).toBe(false);
     await act(async () => {
       submitBtn?.click();
@@ -784,10 +784,35 @@ describe('RaceLane · 泳道内容区底部留白', () => {
       trigger.click();
     });
 
-    expect(container.querySelector('[data-steer-mode="steer"]')).not.toBeNull();
-    expect(container.querySelector('[data-steer-mode="after_turn"]')).not.toBeNull();
-    expect(container.querySelector('[data-steer-mode="interrupt"]')).not.toBeNull();
+    const toolbar = container.querySelector('[data-race-steer-toolbar]');
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.className).not.toContain('flex-wrap');
+    expect(container.querySelector('[data-race-steer-dock] button[aria-label="收起输入框"]')).toBeNull();
+
+    const steerRadio = container.querySelector('[data-steer-mode="steer"]') as HTMLButtonElement | null;
+    const afterRadio = container.querySelector('[data-steer-mode="after_turn"]') as HTMLButtonElement | null;
+    const interruptRadio = container.querySelector('[data-steer-mode="interrupt"]') as HTMLButtonElement | null;
+    expect(steerRadio).not.toBeNull();
+    expect(afterRadio).not.toBeNull();
+    expect(interruptRadio).not.toBeNull();
     expect(container.querySelector('button[aria-label="选择文件…"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="添加图片"]')).not.toBeNull();
+
+    const submitBtn = container.querySelector('[data-race-steer-submit]') as HTMLButtonElement | null;
+    expect(submitBtn?.className).toContain('rounded-full');
+    expect(submitBtn?.getAttribute('aria-label')).toBe('发送');
+    expect(submitBtn?.querySelector('svg.lucide-corner-down-right')).not.toBeNull();
+
+    await act(async () => {
+      afterRadio!.click();
+    });
+    expect(submitBtn?.getAttribute('aria-label')).toBe('排队发送');
+    expect(submitBtn?.querySelector('svg.lucide-clock')).not.toBeNull();
+
+    await act(async () => {
+      interruptRadio!.click();
+    });
+    expect(submitBtn?.getAttribute('aria-label')).toBe('打断发送');
+    expect(submitBtn?.querySelector('svg.lucide-zap')).not.toBeNull();
   });
 });

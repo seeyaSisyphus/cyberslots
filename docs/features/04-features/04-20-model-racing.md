@@ -1237,7 +1237,7 @@
 
 ### ④ M2 双端对等
 
-- **介入坞三档（`src/shared-ui/hooks/useRaceInterventionController.ts`）** —— 原生 steer 引擎三档 `⚡ 立即插话 | ↳ 本轮后 | ⏹ 打断重做`，非 steer 引擎两档（默认 `after_turn`）；`steerNative` 变更自动裁剪到合法档；手机短词 `插话 / 本轮后 / 打断` 防 360px 折行，打断档描边切 `warn`、发送钮文案改「打断并发送」；`interrupt` 档覆盖全 8 引擎（下沉编排器，非引擎能力）。
+- **介入坞三档（`src/shared-ui/hooks/useRaceInterventionController.ts`）** —— 原生 steer 引擎三档「立即插话 / 本轮后追加 / 打断并发送」、非 steer 引擎两档（默认 `after_turn`）；`steerNative` 变更自动裁剪到合法档；手机短词 `插话 / 本轮后 / 打断` 防 360px 折行，打断档描边切 `warn`（2026-12-02 起分段胶囊只出文字、三档各有专属图标改由 32px 圆形发送钮承载，见本文末「赛马介入坞底栏单行化」小节）；`interrupt` 档覆盖全 8 引擎（下沉编排器，非引擎能力）。
 - **桌面介入坞文档附件** —— 补 `<Paperclip>` 文档按钮（复用 `useAttachmentDraftPipeline`），`race.ipc.ts` 改调 `apps.raceControl.steerRole` 并放开文档路径校验，与手机 `rpcRaceHandlers.raceSteer` 同一条主进程通道。
 - **背景摘录回看** —— `RACE_ARTIFACT_KINDS` 新增 `'contextSeed'`（按需 `race.artifact` 拉全文），轻投影只发 `hasContextSeed` + `contextSeedCount`；手机产物区首行胶囊「背景摘录（N 条）」点开用既有 `RaceArtifactSheet` 只读查看。
 - **手机工作中反悔策略** —— `canRevokeAdopt` 且裁判正在出方案时，`RaceDecisionCard` 出单行轻底工作条「已选策略：以 A 为准 · 重选策略」（绝不复播流式输出，严守契约 73）。
@@ -1290,5 +1290,36 @@
 - **手机端修正** —— `raceRoleModel.ts` 的 `deriveRaceRoleFieldState` / `buildRoleEngineSwitchPatch` / `buildRoleModelSwitchPatch` / `materializeRoleCatalogDefaults` 全部改吃 `engineTargetModel.ts` 的 `deriveEngineTargetModel`（一次查表出模型、档位、预设）；修正切引擎取 `efforts[0]` 最低档的旧缺陷；`materializeRoleCatalogDefaults` 不再因 `catalog` 为空整体早退（目录未到时先按 `engineDefaults` 物化）；档位文案统一走 `effortLabel`（`High` / `Max`），不再显示裸小写 slug。
 - **桌面状态转移契约** —— `useEngineRoleSelection.applyConcreteRoleChange` 返回的**整对象**必须整体替换草稿：`RoleTuneDialog` 原先的浅合并 `patch()` 会把已 `delete` 的 `agentPreset` 又拼回去，导致未锁定执行者从「DSH 极简」切到 `codex` 再切回时模式静默变回极简。
 - **验证与待实测** —— `RaceRoleRows.test.tsx` / `RoleTuneDialog.test.tsx` / `RaceSetup.piCatalog.test.tsx` / `SettingsRace.piCatalog.test.tsx` / `raceRoleModel.test.ts` / `SettingsPage.raceDefaults.test.tsx` / `RaceFireSheet.dsh.test.tsx` 均在 37 文件 / 446 例终态套件内全绿；`npm run typecheck` 四段 exit 0，按契约 417 未跑全量。**待用户实测**：① 设置→引擎给某引擎配默认模型 + 档位 → 赛马设置行、发令卡、调参弹窗都直接显示该值且无「跟随引擎默认 / 默认（最大档）」；② 选回默认后改引擎设置 → 角色随之生效；③ 未锁定执行者 `DSH(极简) → codex → DSH` 往返 → 模式回到「标准模式」而非沿用极简。
+
+---
+
+## 赛马介入坞底栏单行化与三档语义图标去重（2026-12-02 追加，契约 11 / 43 收口）
+
+用户贴手机端截图报「赛马插话按钮换行了，不好，设计下」：泳道底部介入坞展开后工具栏折成两行（`[×]` 与 `[⚡ Send]` 掉到第二行），且同屏三枚闪电并排（模式胶囊 `⚡ Steer` / `⚡ Stop & Go` 与发送钮 `⚡ Send`）。
+
+### ① 判据：功能设计遗漏（收口对齐，非纯代码 bug）
+
+契约 11 已给移动端 Composer 底栏定了「严禁 `flex-wrap`、必须单行」的口径，但赛马介入坞是**第二个输入面**，2026-11-26 落地时只按「把控件塞进一行、放不下就换行」实现，从未核算窄屏预算：移动端底栏 5 组控件（图片 32 + 文件 32 + 三档胶囊 ≈160–216 + 收起 32 + 带文字发送钮 72–92）合计约 360–395px，而 360–390px 屏的输入卡内宽只有约 318–348px ⇒ `[×] [⚡ Send]` 必然掉到第二行，软键盘弹起时再白吃一行高度。同批还欠三处语义去重：三档胶囊与发送钮共用 `Zap`、发送钮文字（Queue / Interrupt）与左侧胶囊复读同一档位、底栏 `×` 与泳道头 `💬` 开关重复承担收起职责。桌面端同病更重（`Live steer | After turn | Interrupt & send` 之外再挂一枚 `Interrupt & send`），多泳道 / 开右栏即折行。
+
+### ② 底栏改单行固定序（`mobile/src/components/RaceInterventionDock.tsx` / `src/renderer/src/components/race/RaceInterventionDock.tsx`）
+
+- **布局**：`[data-race-steer-toolbar]` 去掉 `flex-wrap`，结构锁死为「幽灵图片 / 文件圆钮（`rounded-full`，去灰底去边框）→ `min-w-0 flex-1` 弹性空白 → 纯文字三档滑动分段胶囊（`shrink-0`）→ 32px 圆形发送钮」——收缩压力全部由弹性空白吸收，胶囊与发送钮恒不折行、也不被压缩。
+- **桌面编码提示外移**：`attachmentsSaving`（「图片处理中，暂不可发送…」）从底栏内挪到输入区上方独立一行，避免编码期间把底栏撑宽挤行；移动端图片 / 文档草稿托盘保持在 `textarea` 下方、工具栏上方（不参与工具栏宽度计算）。
+- **圆角同构**：输入卡外层统一 `rounded-modal`（24px），与主输入框 / SideChat 分支输入框一致（此前移动端 `rounded-2xl`、桌面端 `rounded-xl`）。
+
+### ③ 三档图标单一出口 `ModeGlyph`
+
+- `steer` = `CornerDownRight`（↳ 即时注入）、`after_turn` = `Clock`（◷ 本轮后）、`interrupt` 独占 `Zap`（⚡，保留 `--warn` 警示色）；收起态引导条的模式微标复用同一出口（10px）。
+- **分段胶囊只出文字**（桌面全称、手机短词），语义图标与提交动词统一由圆形发送钮承担：`aria-label` 随档切「发送 / 排队发送 / 打断发送」，底色随档切品牌金 / 琥珀 `--warn`，提交中态换 `BrandSpinner`(14px)。
+- **收起职责唯一**：只留泳道头 `💬` 开关与贴底触发条（`data-race-steer-dock-trigger`），底栏不再挂第二枚 `×`。
+
+### ④ 验证与待用户实测
+
+- 定向 `npx vitest run mobile/src/components/RaceLaneSheet.test.tsx src/renderer/src/components/race/RaceLane.test.tsx test/conformance/rails.conformance.test.ts mobile/src/pages/SessionPage.raceM3.test.tsx src/renderer/src/components/race/RaceM3Controls.test.tsx src/shared-ui/hooks/useRaceInterventionController.test.tsx` → **6 文件 / 101 例全绿**。
+- 新增回归锚点（双端同构）：`[data-race-steer-toolbar]` 的 `className` **不含 `flex-wrap`**、底栏内**不存在** `aria-label="收起输入框"` 的第二枚按钮、`[data-race-steer-submit]` 为 `rounded-full` 且随三档切出 `svg.lucide-corner-down-right` / `svg.lucide-clock` / `svg.lucide-zap` 与对应 `aria-label`。
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；`npm run lint` 通过（基线外无新增）；按契约 417 **未跑全量**。
+- **待用户实测**：手机端赛马运行中（执行 / 审计阶段）打开「执行过程」抽屉 → 展开介入坞并唤起软键盘 → 底栏严格单行、发送钮不掉行；切三档时胶囊滑块与发送钮图标同步切换；桌面泳道窄栏 / 开右栏展开介入坞同观感。
+
+**行为口诀**：**「第二个输入面也得按单行预算设计 —— 放不下就减控件，不许换行；一枚闪电只代表一档，模式归胶囊、动词归发送钮、收起归泳道头」**。
 
 > [← 返回总览](../index.md)

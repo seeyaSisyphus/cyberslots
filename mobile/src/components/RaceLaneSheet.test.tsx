@@ -2097,7 +2097,7 @@ describe("RaceLaneSheet 实时流式输出（打字机平滑与按需订阅）",
     expect(msgCalls).toBe(2);
   });
 
-  it("steerNative=true 时介入坞开放三档并展示窄屏紧凑文案（插话 / 本轮后 / 打断）", async () => {
+  it("steerNative=true 时介入坞开放三档并展示窄屏紧凑文案（插话 / 本轮后 / 打断），底栏单行不折行且圆形发送钮随模式切换语义图标", async () => {
     const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
     root = r.root;
 
@@ -2106,6 +2106,11 @@ describe("RaceLaneSheet 实时流式输出（打字机平滑与按需订阅）",
     expect(trigger?.textContent).toContain("立即插话");
 
     await clickEl(trigger);
+    const toolbar = r.host.querySelector("[data-race-steer-toolbar]");
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.className).not.toContain("flex-wrap");
+    expect(r.host.querySelector('[data-race-steer-dock] button[aria-label="收起输入框"]')).toBeNull();
+
     const steerRadio = r.host.querySelector('[data-steer-mode="steer"]') as HTMLButtonElement | null;
     const afterRadio = r.host.querySelector('[data-steer-mode="after_turn"]') as HTMLButtonElement | null;
     const intRadio = r.host.querySelector('[data-steer-mode="interrupt"]') as HTMLButtonElement | null;
@@ -2113,5 +2118,18 @@ describe("RaceLaneSheet 实时流式输出（打字机平滑与按需订阅）",
     expect(afterRadio?.textContent?.trim()).toBe("本轮后");
     expect(intRadio?.textContent?.trim()).toBe("打断");
     expect(steerRadio?.getAttribute("aria-checked")).toBe("true");
+
+    const submitBtn = findSendButton(r.host);
+    expect(submitBtn?.className).toContain("rounded-full");
+    expect(submitBtn?.getAttribute("aria-label")).toBe("发送");
+    expect(submitBtn?.querySelector("svg.lucide-corner-down-right")).not.toBeNull();
+
+    await clickEl(afterRadio);
+    expect(submitBtn?.getAttribute("aria-label")).toBe("排队发送");
+    expect(submitBtn?.querySelector("svg.lucide-clock")).not.toBeNull();
+
+    await clickEl(intRadio);
+    expect(submitBtn?.getAttribute("aria-label")).toBe("打断发送");
+    expect(submitBtn?.querySelector("svg.lucide-zap")).not.toBeNull();
   });
 });

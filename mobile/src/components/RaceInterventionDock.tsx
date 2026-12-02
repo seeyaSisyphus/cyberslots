@@ -1,5 +1,5 @@
-import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { CornerDownRight, ImagePlus, MessageCircle, Paperclip, X, Zap } from 'lucide-react';
+import { type CSSProperties, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Clock, CornerDownRight, ImagePlus, MessageCircle, Paperclip, X, Zap } from 'lucide-react';
 import { raceInterventionModes, type RaceInterventionMode } from '@shared/race';
 import { useT } from '../i18n';
 import type { DraftDocument, LocalImage } from '../store/remoteStore';
@@ -40,15 +40,31 @@ interface ModeOption {
   id: RaceInterventionMode;
   label: string;
   shortLabel: string;
-  icon: 'zap' | 'queue';
   warn?: boolean;
+}
+
+/** 三档介入模式统一图标：插话用 CornerDownRight、本轮后用 Clock、打断独占 Zap。 */
+function ModeGlyph({
+  mode,
+  size,
+  className,
+  style,
+}: {
+  mode: RaceInterventionMode;
+  size: number;
+  className?: string;
+  style?: CSSProperties;
+}): JSX.Element {
+  if (mode === 'after_turn') return <Clock size={size} className={className} style={style} />;
+  if (mode === 'interrupt') return <Zap size={size} className={className} style={style} />;
+  return <CornerDownRight size={size} className={className} style={style} />;
 }
 
 /**
  * 移动端泳道抽屉底部一体式介入坞（Unified Intervention Dock）：
  * - 紧贴抽屉底部并适配安全区（pb-[max(0.625rem,env(safe-area-inset-bottom))]）
  * - 收起态：极简 40px 底部触发条 + 当前默认模式微标
- * - 展开态：单层圆角焦点容器 + 无框自适应 textarea + 纯图标附件入口 + 实测滑动分段胶囊
+ * - 展开态：rounded-modal 单层焦点容器 + 无框自适应 textarea + 单行不折行工具栏（幽灵附件钮 + 实测滑动分段胶囊 + 圆形模式发送钮）
  */
 export default function RaceInterventionDock({
   open,
@@ -84,19 +100,17 @@ export default function RaceInterventionDock({
     () =>
       allowedModes.map((id) =>
         id === 'steer'
-          ? { id: 'steer', label: t('raceSteerModeNow'), shortLabel: t('raceSteerModeNowShort'), icon: 'zap' }
+          ? { id: 'steer', label: t('raceSteerModeNow'), shortLabel: t('raceSteerModeNowShort') }
           : id === 'after_turn'
             ? {
                 id: 'after_turn',
                 label: t('raceSteerModeAfterTurn'),
                 shortLabel: t('raceSteerModeAfterTurnShort'),
-                icon: 'queue',
               }
             : {
                 id: 'interrupt',
                 label: t('raceSteerModeInterrupt'),
                 shortLabel: t('raceSteerModeInterruptShort'),
-                icon: 'zap',
                 warn: true,
               },
       ),
@@ -182,7 +196,7 @@ export default function RaceInterventionDock({
               color: activeOption.warn ? 'var(--warn)' : 'var(--accent)',
             }}
           >
-            {activeOption.icon === 'zap' ? <Zap size={10} /> : <CornerDownRight size={10} />}
+            <ModeGlyph mode={activeOption.id} size={10} />
             <span>{activeOption.label}</span>
           </span>
         </button>
@@ -200,7 +214,7 @@ export default function RaceInterventionDock({
       }}
     >
       <div
-        className="rounded-2xl border transition-colors"
+        className="rounded-modal border transition-colors"
         style={{
           borderColor: isInterrupt
             ? 'color-mix(in srgb, var(--warn) 60%, transparent)'
@@ -224,7 +238,7 @@ export default function RaceInterventionDock({
           rows={2}
           autoFocus
           enterKeyHint={touch ? 'enter' : 'send'}
-          className="no-scrollbar block max-h-[116px] min-h-[44px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-faint"
+          className="no-scrollbar block max-h-[116px] min-h-[44px] w-full resize-none bg-transparent px-4 pb-1 pt-2.5 text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-faint"
         />
 
         {images.length > 0 && (
@@ -287,40 +301,42 @@ export default function RaceInterventionDock({
           }}
         />
 
-        <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1">
-          <button
-            type="button"
-            onClick={() => {
-              haptics.impact('light');
-              triggerImagePicker(fileInputRef.current);
-            }}
-            aria-label={t('addImage')}
-            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-ink-soft ${RAIL_PRESS}`}
-            style={{ background: 'color-mix(in srgb, var(--ink) 5%, transparent)' }}
-          >
-            <ImagePlus size={15} />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              haptics.impact('light');
-              triggerDocumentPicker(docInputRef.current);
-            }}
-            aria-label={t('addFile')}
-            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-ink-soft ${RAIL_PRESS}`}
-            style={{ background: 'color-mix(in srgb, var(--ink) 5%, transparent)' }}
-          >
-            <Paperclip size={15} />
-          </button>
+        <div data-race-steer-toolbar="" className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
+          <div className="flex shrink-0 items-center">
+            <button
+              type="button"
+              onClick={() => {
+                haptics.impact('light');
+                triggerImagePicker(fileInputRef.current);
+              }}
+              aria-label={t('addImage')}
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink ${RAIL_PRESS}`}
+            >
+              <ImagePlus size={15} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                haptics.impact('light');
+                triggerDocumentPicker(docInputRef.current);
+              }}
+              aria-label={t('addFile')}
+              className={`-ml-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink ${RAIL_PRESS}`}
+            >
+              <Paperclip size={15} />
+            </button>
+          </div>
 
-          {/* 严格同心圆角分段胶囊：外层 rounded-xl p-0.5 + 内层 rounded-[10px] */}
+          <div className="min-w-0 flex-1" />
+
+          {/* 严格同心圆角分段胶囊：外层 rounded-xl p-0.5 + 内层 rounded-[10px]；
+              纯文字短标签保持单行不折行，模式图标交由右侧圆形发送钮呈现以防图标撞车。 */}
           <div
             role="radiogroup"
             aria-label={t('raceLaneSteer')}
-            className="relative isolate inline-flex items-center gap-0.5 rounded-xl p-0.5 select-none"
+            className="relative isolate inline-flex shrink-0 items-center gap-0.5 rounded-xl p-0.5 select-none"
             style={{
-              background: 'color-mix(in srgb, var(--ink) 5%, transparent)',
-              border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+              background: 'color-mix(in srgb, var(--bg-hover) 80%, transparent)',
             }}
           >
             {pill && (
@@ -336,7 +352,8 @@ export default function RaceInterventionDock({
                     : 'var(--bg)',
                   border: isInterrupt
                     ? '1px solid color-mix(in srgb, var(--warn) 38%, transparent)'
-                    : '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
+                    : undefined,
+                  boxShadow: isInterrupt ? 'none' : '0 1px 2px rgba(0,0,0,.06)',
                 }}
               />
             )}
@@ -357,9 +374,7 @@ export default function RaceInterventionDock({
                     haptics.selection();
                     onModeChange(opt.id);
                   }}
-                  className={`relative z-10 inline-flex items-center gap-1 rounded-[10px] px-2 py-1 text-[11px] transition active:scale-[0.98] ${
-                    active ? 'font-semibold' : 'font-medium'
-                  }`}
+                  className="relative z-10 inline-flex items-center rounded-[10px] px-2 py-1 text-[11px] font-medium transition active:scale-[0.98]"
                   style={{
                     color: active
                       ? opt.warn
@@ -368,56 +383,26 @@ export default function RaceInterventionDock({
                       : 'var(--ink-faint)',
                   }}
                 >
-                  {opt.icon === 'zap' ? (
-                    <Zap
-                      size={11}
-                      style={{ color: active && !opt.warn ? 'var(--accent)' : undefined }}
-                    />
-                  ) : (
-                    <CornerDownRight
-                      size={11}
-                      style={{ color: active ? 'var(--accent)' : undefined }}
-                    />
-                  )}
                   <span className="whitespace-nowrap">{opt.shortLabel}</span>
                 </button>
               );
             })}
           </div>
 
-          <div className="ml-auto flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                haptics.impact('light');
-                onOpenChange(false);
-              }}
-              aria-label={t('raceSteerDockClose')}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl text-ink-faint ${RAIL_PRESS}`}
-            >
-              <X size={14} />
-            </button>
-            <button
-              type="button"
-              data-race-steer-submit=""
-              onClick={() => {
-                haptics.impact('light');
-                onSubmit();
-              }}
-              disabled={!canSubmit}
-              className={`inline-flex h-8 items-center gap-1 rounded-xl px-3 text-[12px] font-semibold text-white transition active:scale-95 disabled:opacity-40`}
-              style={{ background: isInterrupt ? 'var(--warn)' : 'var(--accent)' }}
-            >
-              {sending ? (
-                <BrandSpinner size={10} color="#fff" />
-              ) : mode === 'after_turn' ? (
-                <CornerDownRight size={11} />
-              ) : (
-                <Zap size={11} />
-              )}
-              <span>{submitLabel}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            data-race-steer-submit=""
+            aria-label={submitLabel}
+            onClick={() => {
+              haptics.impact('light');
+              onSubmit();
+            }}
+            disabled={!canSubmit}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:pointer-events-none disabled:opacity-35"
+            style={{ background: isInterrupt ? 'var(--warn)' : 'var(--accent)' }}
+          >
+            {sending ? <BrandSpinner size={14} color="#fff" /> : <ModeGlyph mode={mode} size={15} />}
+          </button>
         </div>
       </div>
     </div>
