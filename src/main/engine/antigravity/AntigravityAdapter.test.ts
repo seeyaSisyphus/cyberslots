@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { foldMessages } from '@shared/messageFold';
-import type { EngineEvent, EngineEventEnvelope, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineEvent, EngineEventEnvelope, UnifiedMessage } from '@shared/types';
 
 import { ApprovalTracker } from '../../remote/approvalTracker';
 import { compatAudit } from '../compatAudit';
@@ -20,7 +20,7 @@ import {
   getAntigravityCatalog,
   getAntigravityCatalogTier,
 } from './antigravityCatalog';
-import { antigravityAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { antigravityAdapterSeam, makeTestSessionMeta } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import {
   createAntigravityHarness,
   waitFor,
@@ -376,7 +376,7 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
   });
 
   it('契约 326：重建适配器实例后再次 elicitation 不撞号，ApprovalTracker 照常弹卡且历史 ask_user 回显卡不被覆盖', async () => {
-    const meta = { id: 'agy-recreate', archived: false, sidechat: false } as unknown as SessionMeta;
+    const meta = makeTestSessionMeta('agy-recreate', 'antigravity', { archived: false, sidechat: false });
     const liveTracker = new ApprovalTracker();
     let messages: UnifiedMessage[] = [];
     let tick = 0;

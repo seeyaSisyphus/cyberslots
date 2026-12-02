@@ -606,23 +606,13 @@ describe('G5 真实适配器与 TurnUsageAccumulator 驱动的检查点完备性
       new FakeDshHost(),
       () => undefined,
     );
-    dshAdapterSeam(dshAdapter).onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
-    const internals = dshAdapter as unknown as {
-      turnUsage: TurnUsageAccumulator;
-      subagentRuntime: {
-        host: {
-          addTurnUsage: (
-            raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
-            opts: { calls?: number; model?: string; toolCalls?: number },
-          ) => void;
-        };
-      };
-    };
-    internals.subagentRuntime.host.addTurnUsage(
+    const dshSeam = dshAdapterSeam(dshAdapter);
+    dshSeam.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    dshSeam.addSubagentTurnUsage(
       { input: 60, cacheRead: 0, cacheWrite: 0, output: 45 },
       { calls: 1, model: 'deepseek-chat', toolCalls: 2 },
     );
-    const dshSettled = internals.turnUsage.finish();
+    const dshSettled = dshSeam.finishTurnUsage();
     expect(dshSettled).toMatchObject({
       inputTokens: 60,
       outputTokens: 45,

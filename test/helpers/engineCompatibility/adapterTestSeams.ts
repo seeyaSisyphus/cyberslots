@@ -47,8 +47,11 @@ import type {
   ResolvedSubagentDef,
   SessionMeta,
   SessionUsageCost,
+  ShadowRefusal,
   SlashCommandInfo,
+  UsageInfo,
 } from '@shared/types';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
 import type { WebContents } from 'electron';
 import { SettingsStore } from '../../../src/main/config/settings';
 import type { CronService } from '../../../src/main/cron/CronService';
@@ -63,6 +66,13 @@ import type { BackgroundTaskRegistry } from '../../../src/main/engine/background
 import type { AntigravityAdapter } from '../../../src/main/engine/antigravity/AntigravityAdapter';
 import type { AntigravityAccountPool } from '../../../src/main/providers/antigravity/accountPool';
 import type { ChangeTracker } from '../../../src/main/engine/changeTracker';
+import type {
+  InFlightTurnStart,
+  PendingTurn,
+  SessionState as ChangeSessionState,
+  WriteIntent,
+} from '../../../src/main/engine/changeTrackerTypes';
+import type { ShadowGit } from '../../../src/main/engine/shadowGit';
 import type { TurnSettlementController } from '../../../src/main/engine/ir';
 import type { RetryCancelReason, RetryChain } from '../../../src/main/engine/lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../../../src/main/engine/messageStore';
@@ -72,6 +82,8 @@ import type { SteerEchoTracker } from '../../../src/main/engine/session/steerEch
 import type { TurnClock } from '../../../src/main/engine/session/turnClock';
 import type { TurnOrdering } from '../../../src/main/engine/session/turnOrdering';
 import { rowSegments, type UsageRowCacheEntry } from '../../../src/main/engine/session/sessionUsageLedgerCoordinator';
+import type { UsageRuntimeHost } from '../../../src/main/engine/session/sessionUsageRuntimeCoordinator';
+import type { TurnUsageAccumulator } from '../../../src/main/engine/turnUsage';
 import type { InFlightTurnStore } from '../../../src/main/engine/session/inFlightTurnTracker';
 import type { TurnInvariantMonitor } from '../../../src/main/engine/turnInvariantMonitor';
 import type { AntigravityAcpClientHandlers, AntigravityAcpProcess } from '../../../src/main/engine/antigravity/AntigravityAcpProcess';
@@ -114,17 +126,18 @@ export class MemoryChildProcess extends EventEmitter implements ChildProcessWith
   connected = false;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
-  pid = 424242;
+  pid: number | undefined = undefined;
   spawnargs: string[];
   spawnfile: string;
   readonly stdinChunks: string[] = [];
   private exited = false;
   private readonly autoExitOnKill: boolean;
 
-  constructor(spawnfile = 'fake-cli', spawnargs: string[] = [], options?: { autoExitOnKill?: boolean }) {
+  constructor(spawnfile = 'fake-cli', spawnargs: string[] = [], options?: { autoExitOnKill?: boolean; pid?: number }) {
     super();
     this.spawnfile = spawnfile;
     this.spawnargs = spawnargs;
+    this.pid = options?.pid;
     this.autoExitOnKill = options?.autoExitOnKill !== false;
     this.stdin = new PassThrough();
     this.stdout = new PassThrough();
@@ -719,6 +732,11 @@ export interface SessionManagerTestSeam {
   attachFakeWebContents(send?: (channel: string, ...args: unknown[]) => void, isDestroyed?: () => boolean): void;
   clearPersistTimers(): void;
   pendingAgyRecovery(sessionId: string): Promise<void> | undefined;
+  readonly agyRecovery: {
+    notePrompt(sessionId: string, input: { text: string; unattendedAuto?: boolean }): void;
+    pending(sessionId: string): Promise<void> | undefined;
+  };
+  bumpAdapterEpoch(s: LiveSession): number;
   readonly runtimeLifecycle: {
     reconcileInvalidatedAntigravitySlot(slot: number, reason: 'removed' | 'logged-out'): Promise<void>;
   };
@@ -963,6 +981,10 @@ export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
     },
     pendingAgyRecovery: (sessionId) =>
       (Reflect.get(sm, 'agyRecovery') as { pending(id: string): Promise<void> | undefined }).pending(sessionId),
+    get agyRecovery() {
+      return Reflect.get(sm, 'agyRecovery') as SessionManagerTestSeam['agyRecovery'];
+    },
+    bumpAdapterEpoch: (s) => call('bumpAdapterEpoch', s),
     get runtimeLifecycle() {
       return Reflect.get(sm, 'runtimeLifecycle') as SessionManagerTestSeam['runtimeLifecycle'];
     },
@@ -1298,7 +1320,7 @@ export interface FakeKimiSession {
 
 export function createFakeKimiSession(
   options: Partial<Omit<KimiKapAdapterOptions, 'host' | 'fetchImpl' | 'createWebSocket'>> & {
-    onRest?: (method: string, path: string, body?: Json) => unknown;
+    onRest?: (method: string, path: string, body?: Json) => unknown | Promise<unknown>;
     sessionId?: string;
   } = {},
 ): FakeKimiSession {
@@ -1324,7 +1346,7 @@ export function createFakeKimiSession(
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Json) : undefined;
     calls.push({ method, path, body });
 
-    let data: unknown = options.onRest?.(method, path, body);
+    let data: unknown = await options.onRest?.(method, path, body);
     if (data === undefined) {
       if (method === 'POST' && path === '/sessions') {
         data = { id: sessionId };
@@ -1922,6 +1944,11 @@ export interface DshAdapterTestSeam {
   readonly workflowChildIds: Set<string>;
   bookChildUsage(childId: string, detail: unknown, lane: string): void;
   readonly workflowTerminalErrors: Map<string, unknown>;
+  addSubagentTurnUsage(
+    raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
+    opts?: { calls?: number; model?: string; toolCalls?: number },
+  ): void;
+  finishTurnUsage(): UsageInfo | undefined;
 }
 
 export function dshAdapterSeam(adapter: DshAdapter): DshAdapterTestSeam {
@@ -1987,6 +2014,66 @@ export function dshAdapterSeam(adapter: DshAdapter): DshAdapterTestSeam {
     get workflowTerminalErrors() {
       return Reflect.get(adapter, 'workflowTerminalErrors') as Map<string, unknown>;
     },
+    addSubagentTurnUsage: (raw, opts) => {
+      const runtime = Reflect.get(adapter, 'subagentRuntime') as {
+        host: {
+          addTurnUsage: (
+            r: { input: number; cacheRead: number; cacheWrite: number; output: number },
+            o?: { calls?: number; model?: string; toolCalls?: number },
+          ) => void;
+        };
+      };
+      runtime.host.addTurnUsage(raw, opts);
+    },
+    finishTurnUsage: () => {
+      const acc = Reflect.get(adapter, 'turnUsage') as TurnUsageAccumulator;
+      return acc.finish();
+    },
+  };
+}
+
+export function makeUsageRuntimeHostStub(overrides: Partial<UsageRuntimeHost> = {}): UsageRuntimeHost {
+  return {
+    sessions: new Map(),
+    settings: {
+      get: () => ({
+        cnyRate: 7.2,
+        usageGrouping: { enabled: false },
+        notifications: { taskComplete: false, question: false, error: false },
+      }),
+    },
+    usageRollbackLedger: { entries: () => [] },
+    usageCheckpointLedger: {
+      entries: () => [],
+      append: async () => undefined,
+      removeTurns: async () => undefined,
+    },
+    resolveModelContextWindow: async () => undefined,
+    turnOpen: new Set(),
+    turnOutputDuration: new Map(),
+    turnIdBase: new Map(),
+    maxSessionTurnId: new Map(),
+    bgFlushTs: new Map(),
+    deferredCompletion: new Set(),
+    deferredRealizeTimers: new Map(),
+    lastUsageSnapshot: new Map(),
+    usageSeedCache: new Map(),
+    inFlightTurn: new Map(),
+    policyOf: (meta) => sessionPolicyFor(meta),
+    messageRevisionStamp: () => undefined,
+    getMessages: () => [],
+    knownContextWindowFor: () => undefined,
+    persistMetas: () => undefined,
+    forward: () => undefined,
+    raceRoleSessionsOf: () => [],
+    usageRows: () => [],
+    repairLedgerRows: (_id, _eng, rows) => [...rows],
+    authoritativeRowsFor: () => [],
+    notifyTaskComplete: () => undefined,
+    flushBackgroundUsage: () => undefined,
+    tagsUsageRepairedOnWrite: () => false,
+    ownUsageCost: () => null,
+    ...overrides,
   };
 }
 
@@ -2104,5 +2191,69 @@ export function createTestRemoteServiceDeps(
     sessions,
     notifications: new NotificationCenter(settings),
     cron,
+  };
+}
+
+export type ShadowGitTestInstance = Omit<ShadowGit, 'git' | 'gitBuffer' | 'refusals' | 'diffFailedRoots'> & {
+  git(
+    gitdir: string,
+    root: string,
+    args: string[],
+  ): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }>;
+  gitBuffer(
+    gitdir: string,
+    root: string,
+    args: string[],
+  ): Promise<{ code: number; stdout: Buffer; stderr: string }>;
+  refusals: Map<string, ShadowRefusal>;
+  diffFailedRoots: Set<string>;
+};
+
+export interface ChangeTrackerTestSeam {
+  readonly shadow: ShadowGitTestInstance;
+  readonly sessions: Map<string, ChangeSessionState>;
+  readonly loaded: Set<string>;
+  readonly pendingTurns: Map<string, PendingTurn>;
+  readonly closedPendings: Map<string, PendingTurn[]>;
+  readonly scanningPendings: Map<string, PendingTurn[]>;
+  readonly inFlightTurnStarts: Map<string, InFlightTurnStart>;
+  readonly closedInFlightStarts: Map<string, InFlightTurnStart[]>;
+  readonly writeIntents: Map<string, WriteIntent>;
+  persist(sessionId: string): void;
+}
+
+export function changeTrackerSeam(tracker: ChangeTracker): ChangeTrackerTestSeam {
+  return {
+    get shadow() {
+      return Reflect.get(tracker, 'shadow') as ShadowGitTestInstance;
+    },
+    get sessions() {
+      return Reflect.get(tracker, 'sessions') as Map<string, ChangeSessionState>;
+    },
+    get loaded() {
+      return Reflect.get(tracker, 'loaded') as Set<string>;
+    },
+    get pendingTurns() {
+      return Reflect.get(tracker, 'pendingTurns') as Map<string, PendingTurn>;
+    },
+    get closedPendings() {
+      return Reflect.get(tracker, 'closedPendings') as Map<string, PendingTurn[]>;
+    },
+    get scanningPendings() {
+      return Reflect.get(tracker, 'scanningPendings') as Map<string, PendingTurn[]>;
+    },
+    get inFlightTurnStarts() {
+      return Reflect.get(tracker, 'inFlightTurnStarts') as Map<string, InFlightTurnStart>;
+    },
+    get closedInFlightStarts() {
+      return Reflect.get(tracker, 'closedInFlightStarts') as Map<string, InFlightTurnStart[]>;
+    },
+    get writeIntents() {
+      return Reflect.get(tracker, 'writeIntents') as Map<string, WriteIntent>;
+    },
+    persist: (sessionId) => {
+      const fn = Reflect.get(tracker, 'persist') as (id: string) => void;
+      Reflect.apply(fn, tracker, [sessionId]);
+    },
   };
 }

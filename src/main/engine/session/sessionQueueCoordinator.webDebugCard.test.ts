@@ -24,7 +24,7 @@ import {
   WEB_DEBUG_CARD_MAX_URL_CHARS,
 } from '@shared/webDebugCard';
 import { OutboxStore } from '../../outbox/OutboxStore';
-import { handleQueueConsumedImpl, handleQueuesSyncImpl } from '../../remote/remoteProjectionHelpers';
+import { handleQueueConsumedImpl, handleQueuesSyncImpl, type RemoteQueueSyncHost } from '../../remote/remoteProjectionHelpers';
 import { toRemoteQueueConsumedItem, toRemoteQueuedItem } from '../../remote/RemoteProjectionSubscriber';
 import { toRemoteMessages } from '../../remote/settingsProjection';
 import { CommandCausalityTracker } from './commandCausality';
@@ -210,13 +210,13 @@ describe('SessionQueueCoordinator · webDebugCard 全链路透传', () => {
 
     const pushed: Array<{ method: string; params: unknown }> = [];
     const queueMirror = new Map();
-    const host = {
+    const host: RemoteQueueSyncHost = {
       isInactive: () => false,
       queueMirror,
-      push: (method: string, params: unknown) => pushed.push({ method, params }),
+      push: (method, params) => pushed.push({ method, params }),
     };
-    handleQueuesSyncImpl(host as never, [{ sessionId: SID, items: [remoteItem] }]);
-    handleQueueConsumedImpl(host as never, { sessionId: SID, item: remoteConsumed });
+    handleQueuesSyncImpl(host, [{ sessionId: SID, items: [remoteItem] }]);
+    handleQueueConsumedImpl(host, { sessionId: SID, item: remoteConsumed });
 
     expect(queueMirror.get(SID)?.[0]?.webDebugCard).toEqual(NET_CARD);
     expect((pushed[0]!.params as { items: Array<{ webDebugCard?: WebDebugCard }> }).items[0]?.webDebugCard).toEqual(NET_CARD);

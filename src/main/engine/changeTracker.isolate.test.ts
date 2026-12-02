@@ -21,11 +21,10 @@ vi.mock('./shadowGit', async (importOriginal) => {
   };
 });
 
-import type { ShadowRefusal } from '@shared/types';
 import { ChangeTracker } from './changeTracker';
-import type { PendingTurn, SessionState } from './changeTrackerTypes';
 import { trackToolUpsertAttribution } from './fileMutationRisk';
 import { ShadowGit } from './shadowGit';
+import { changeTrackerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 afterAll(() => {
   rmSync(userData, { recursive: true, force: true });
@@ -137,10 +136,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
   it('detects pendingTurns and closedPendings as inFlightScan and counts direct-reported pending paths', async () => {
     const tracker = new ChangeTracker();
     const sidPending = 'pending-turn-session';
-    const internal = tracker as unknown as {
-      pendingTurns: Map<string, PendingTurn>;
-      closedPendings: Map<string, PendingTurn[]>;
-    };
+    const internal = changeTrackerSeam(tracker);
     internal.pendingTurns.set(sidPending, {
       hash: 'a'.repeat(40),
       ts: Date.now(),
@@ -183,12 +179,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
 
     const refusedRoot = join(userData, 'refused-root');
     mkdirSync(refusedRoot, { recursive: true });
-    const internal = tracker as unknown as {
-      shadow: {
-        refusals: Map<string, ShadowRefusal>;
-        diffFailedRoots: Set<string>;
-      };
-    };
+    const internal = changeTrackerSeam(tracker);
     internal.shadow.refusals.set(refusedRoot, { reason: 'too-large', files: 250_000 });
     const refRes = await tracker.inspectForIsolate('refused-session', refusedRoot);
     expect(refRes.shadowUnavailable).toBe(true);
@@ -211,10 +202,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     writeFileSync(join(changesDir, `${corruptChildSid}.json`), '{ broken-child');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as {
-      sessions: Map<string, SessionState>;
-      loaded: Set<string>;
-    };
+    const internal = changeTrackerSeam(tracker);
     internal.loaded.add(hostSid);
     internal.loaded.add(childSid);
     internal.sessions.set(childSid, {
@@ -302,10 +290,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     // nextTurnSeq > 1 且 baselineHash === null 时 persist 不应删盘，重启后仍报 missingBaselineAfterTurns
     const missingBaseSid = 'persist-missing-base';
     await t1.onTurnStart(missingBaseSid, root);
-    const internal = t1 as unknown as {
-      sessions: Map<string, SessionState>;
-      persist: (sid: string) => void;
-    };
+    const internal = changeTrackerSeam(t1);
     const st = internal.sessions.get(missingBaseSid)!;
     st.baselineHash = null;
     st.nextTurnSeq = 2;
@@ -326,13 +311,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     const childBRefusedRoot = join(userData, 'bfs-refused-root');
     mkdirSync(childBRefusedRoot, { recursive: true });
 
-    const internal = tracker as unknown as {
-      sessions: Map<string, SessionState>;
-      loaded: Set<string>;
-      pendingTurns: Map<string, PendingTurn>;
-      closedPendings: Map<string, PendingTurn[]>;
-      shadow: { refusals: Map<string, ShadowRefusal> };
-    };
+    const internal = changeTrackerSeam(tracker);
     internal.loaded.add(sid);
     internal.loaded.add(childA);
     internal.loaded.add(childB);
@@ -542,9 +521,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     await tracker.onTurnStart(sid, root);
     await tracker.scanTurnEnd(sid, root);
 
-    const internal = tracker as unknown as {
-      shadow: { snapshot: (r: string, ctx?: unknown) => Promise<string | null> };
-    };
+    const internal = changeTrackerSeam(tracker);
     const origSnapshot = internal.shadow.snapshot.bind(internal.shadow);
     let releaseSnapshot!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -570,9 +547,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
 
   it('captures shell & opaque writes during in-flight onTurnStart snapshot and fails closed on discard or post-snapshot inspect (Round 3 P1-1)', async () => {
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as {
-      shadow: { snapshot: (r: string, ctx?: unknown) => Promise<string | null> };
-    };
+    const internal = changeTrackerSeam(tracker);
     const origSnapshot = internal.shadow.snapshot.bind(internal.shadow);
 
     // 场景 1：Turn 2 onTurnStart 快照在途期间出现可写 shell，且在快照完成前会话被 close(discard) → 必须持久化 unverifiedClosedTurn=true
@@ -719,5 +694,45 @@ describe('ChangeTracker.inspectForIsolate', () => {
     expect(res.changedCount).toBe(3);
     expect(res.changedAbsPaths).toHaveLength(3);
     expect(new Set(res.changedAbsPaths)).toEqual(new Set([join(root, 'a.ts'), join(root, 'b.ts'), join(root, 'c.ts')]));
+  }, 60000);
+
+  it('does not mark openTurnUnverifiedWrite or unverifiedClosedTurn for outside-root edits while keeping in-root edits guarded', async () => {
+    const tracker = new ChangeTracker();
+    const sidOutside = 'plan-outside-edit';
+    const outsideDir = join(userData, 'ext-brain');
+    mkdirSync(outsideDir, { recursive: true });
+    const outsidePlan = join(outsideDir, 'plan.md');
+    writeFileSync(outsidePlan, '# plan');
+
+    await tracker.onTurnStart(sidOutside, root);
+    tracker.noteEdit(sidOutside, outsidePlan, root, { toolCallId: 'ext-1', status: 'completed' });
+    tracker.noteToolTerminal(sidOutside, 'ext-1', 'completed');
+
+    const outsideRes = await tracker.inspectForIsolate(sidOutside, root);
+    expect(outsideRes.openTurnPending).toBe(true);
+    expect(outsideRes.openTurnUnverifiedWrite).toBe(false);
+    expect(outsideRes.changedCount).toBe(1);
+    expect(outsideRes.changedAbsPaths).toEqual([outsidePlan]);
+
+    tracker.discardOpenPendingTurn(sidOutside);
+    const afterDiscardOutside = await tracker.inspectForIsolate(sidOutside, root);
+    expect(afterDiscardOutside.openTurnPending).toBe(false);
+    expect(afterDiscardOutside.unverifiedClosedTurn).toBe(false);
+
+    // 对照：根内编辑仍必须置 openTurnUnverifiedWrite=true 与 unverifiedClosedTurn=true
+    const sidInside = 'plan-inside-edit';
+    const insideFile = join(root, 'in-root.ts');
+    writeFileSync(insideFile, 'export const x = 1;\n');
+    await tracker.onTurnStart(sidInside, root);
+    tracker.noteEdit(sidInside, insideFile, root, { toolCallId: 'in-1', status: 'completed' });
+    tracker.noteToolTerminal(sidInside, 'in-1', 'completed');
+
+    const insideRes = await tracker.inspectForIsolate(sidInside, root);
+    expect(insideRes.openTurnPending).toBe(true);
+    expect(insideRes.openTurnUnverifiedWrite).toBe(true);
+
+    tracker.discardOpenPendingTurn(sidInside);
+    const afterDiscardInside = await tracker.inspectForIsolate(sidInside, root);
+    expect(afterDiscardInside.unverifiedClosedTurn).toBe(true);
   }, 60000);
 });

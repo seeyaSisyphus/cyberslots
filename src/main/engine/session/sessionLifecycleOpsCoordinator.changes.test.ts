@@ -25,6 +25,96 @@ import {
   classifySessionChangeGitStatesDetailed,
 } from '../../worktree/sessionGitState';
 import { SessionLifecycleOpsCoordinator, type LifecycleOpsHost } from './sessionLifecycleOpsCoordinator';
+import { changeTrackerSeam, createTestLiveSession, makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+
+function makeLifecycleHost(opts: {
+  meta: SessionMeta;
+  changes: LifecycleOpsHost['changes'];
+  worktree?: Partial<LifecycleOpsHost['worktree']>;
+  roots?: string[];
+}): LifecycleOpsHost {
+  const sid = opts.meta.id;
+  const sessions = new Map([[sid, createTestLiveSession(opts.meta)]]);
+  const unused = (name: string) => () => {
+    throw new Error(`unused host method: ${name}`);
+  };
+  return {
+    sessions,
+    settings: { get: () => makeTestAppSettings() },
+    userDataDir: userData,
+    trust: { isTrusted: async () => ({ trusted: true, source: 'store' as const }), confirm: async () => ({ propagated: true }) },
+    worktree: {
+      create: unused('worktree.create'),
+      markOwnership: unused('worktree.markOwnership'),
+      precheckDelete: unused('worktree.precheckDelete'),
+      cleanup: unused('worktree.cleanup'),
+      classifySessionChanges: classifySessionChangeGitStates,
+      classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
+      ...opts.worktree,
+    },
+    createUntrustedWorkspaceError: (e, c) => new Error(`untrusted ${e}:${c}`),
+    createWorktreeError: (code, message) => new Error(`${code}: ${message}`),
+    mapRootToWorktree: (_wt, r) => r,
+    sharesWorktree: () => false,
+    supportsAgentPreset: () => true,
+    retainTowerSessionHint: () => undefined,
+    messageStore: { evict: async () => undefined, delete: async () => undefined },
+    changes: opts.changes,
+    usageRollbackLedger: { append: async () => undefined },
+    usageCheckpointLedger: { removeTurns: async () => undefined },
+    usageLedger: { append: async () => undefined },
+    closingSessions: new Set(),
+    closingInFlight: new Map(),
+    undoingSessions: new Set(),
+    retiredPromptMarks: new Map(),
+    recoveredChangeSessions: new Set([sid]),
+    scanSettle: new Map(),
+    getTarget: () => undefined,
+    require: (id) => {
+      const s = sessions.get(id);
+      if (!s) throw new Error(`missing session ${id}`);
+      return s;
+    },
+    policyOf: unused('policyOf'),
+    effectiveWorkspaceRoots: () => opts.roots ?? [opts.meta.cwd],
+    makeScratchDir: (id) => join(userData, 'scratch', id),
+    forkWindowFor: async () => undefined,
+    nativeHandover: unused('nativeHandover'),
+    startRuntime: async () => undefined,
+    trackStarting: async (_s, p) => p,
+    saveMessages: async () => undefined,
+    getMessages: () => [],
+    messagesFile: (id) => join(userData, 'messages', `${id}.json`),
+    isDispatching: () => false,
+    raceActiveForHost: () => false,
+    cancelTurnRetry: () => undefined,
+    checkpointInFlightUsage: () => undefined,
+    markRetiredEpoch: () => undefined,
+    bumpAdapterEpoch: () => 0,
+    clearPendingSteerEcho: () => undefined,
+    abortPendingDispatches: () => false,
+    clearSubagentTranscriptCache: () => undefined,
+    flushBackgroundUsage: () => undefined,
+    resetEngineBgTasks: () => undefined,
+    releaseBuiltinMcpSession: () => undefined,
+    emitLocal: () => undefined,
+    onSessionClosed: () => undefined,
+    pruneSubagentApplyPending: () => undefined,
+    onSessionDeletedState: () => undefined,
+    usageRows: () => [],
+    dropUsageRowCacheEntry: () => undefined,
+    dropSearchIndex: () => undefined,
+    flushBatchNow: () => undefined,
+    replaySeedBudgetForSync: () => 0,
+    queueSeedDocumentUpgrade: () => undefined,
+    forward: () => undefined,
+    notifyMetasChanged: () => undefined,
+    persistMetas: () => undefined,
+    prepareRaceContextHandover: unused('prepareRaceContextHandover'),
+    forgetSessionRuntimeStateOnClose: () => undefined,
+    resetSessionMetaOnUndo: () => undefined,
+  };
+}
 
 const tempDirs: string[] = [];
 
@@ -88,19 +178,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const sessions = new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]);
-    const host = {
-      sessions,
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost;
-    const coord = new SessionLifecycleOpsCoordinator(host);
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
 
     const list1 = await coord.changesList(sid);
     const byName1 = new Map(list1.map((e) => [e.name, e]));
@@ -179,35 +259,25 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const sessions = new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]);
-
     // 1. 探测返回 checkFailed=true → changesRevert 与 changesAccept 均必须抛错中止且不改动磁盘
-    const failingCoord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      changes: tracker,
-      worktree: {
-        classifySessionChangesDetailed: async () => ({ states: new Map(), checkFailed: true }),
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const failingCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({
+        meta,
+        changes: tracker,
+        worktree: {
+          classifySessionChangesDetailed: async () => ({ states: new Map(), checkFailed: true }),
+        },
+        roots: [repo],
+      }),
+    );
     await expect(failingCoord.changesRevert(sid)).rejects.toThrow();
     await expect(failingCoord.changesAccept(sid)).rejects.toThrow();
     expect(readFileSync(trackedFile, 'utf8')).toBe('v1-committed\n');
 
     // 2. 正常探测下：被删的未跟踪 draft.ts 不应误标 committed，且可正常从影子快照回退找回
-    const normalCoord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const normalCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
     const list = await normalCoord.changesList(sid);
     expect(list.find((e) => e.name === 'a.ts')?.gitState).toBe('committed');
     expect(list.find((e) => e.name === 'draft.ts')?.gitState).toBeUndefined();
@@ -255,20 +325,10 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const sessions = new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]);
-
     // 1. 真实 ChangeTracker + 协调器链路：secret.txt 必须产出 gitState='ignored'（绝不误标 committed）
-    const realCoord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const realCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
     const list = await realCoord.changesList(sid);
     expect(list.find((e) => e.name === 'committed.ts')?.gitState).toBe('committed');
     expect(list.find((e) => e.name === 'secret.txt')?.gitState).toBe('ignored');
@@ -280,17 +340,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     ];
     degradedTracker.baselineGitHeadFor = () => undefined;
     degradedTracker.baselineGitHeadsFor = () => new Map();
-    const degradedCoord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      changes: degradedTracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const degradedCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: degradedTracker, roots: [repo] }),
+    );
 
     // 方案 2A：批量回退跳过已提交与已忽略文件；单文件回退仍允许显式回退有基线的已忽略文件，但坚决拦截已提交文件
     const bulkRes = await degradedCoord.changesRevert(sid, undefined, true);
@@ -347,17 +399,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions: new Map([[hostSid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([hostSid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
 
     const list = await coord.changesList(hostSid);
     expect(list.find((e) => e.name === 'builder.ts')?.gitState).toBe('committed');
@@ -379,17 +423,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     writeFileSync(plainFile, 'after\n');
     await tracker.scanTurnEnd(nonGitSid, nonGit);
     const ngMeta = { ...meta, id: nonGitSid, cwd: nonGit } as SessionMeta;
-    const ngCoord = new SessionLifecycleOpsCoordinator({
-      sessions: new Map([[nonGitSid, { meta: ngMeta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([nonGitSid]),
-      effectiveWorkspaceRoots: () => [nonGit],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const ngCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta: ngMeta, changes: tracker, roots: [nonGit] }),
+    );
     const ngRev = await ngCoord.changesRevert(nonGitSid);
     expect(ngRev.reverted.map((p) => p.split(/[\\/]/).pop())).toEqual(['plain.ts']);
     expect(readFileSync(plainFile, 'utf8')).toBe('before\n');
@@ -446,17 +482,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions: new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
 
     const list = await coord.changesList(sid);
     const byName = new Map(list.map((e) => [e.name, e]));
@@ -507,19 +535,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     tracker.noteEdit(ngSid, ngIgnored, nonGit);
     writeFileSync(ngIgnored, 'sec-1\n');
     await tracker.scanTurnEnd(ngSid, nonGit);
-    const ngCoord = new SessionLifecycleOpsCoordinator({
-      sessions: new Map([
-        [ngSid, { meta: { ...meta, id: ngSid, cwd: nonGit } } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]],
-      ]),
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([ngSid]),
-      effectiveWorkspaceRoots: () => [nonGit],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const ngCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta: { ...meta, id: ngSid, cwd: nonGit }, changes: tracker, roots: [nonGit] }),
+    );
     const ngList = await ngCoord.changesList(ngSid);
     expect(ngList.find((e) => e.name === 'local.secret')?.gitState).toBe('ignored');
     expect(ngList.find((e) => e.name === 'local.secret')?.tracked).toBe(false);
@@ -570,17 +588,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions: new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
 
     // 1. 单文件普通回退 & force=true 回退：必须阻断并保留 keep.env，绝不按「不在基线=新建」删除或抹空
     const rev1 = await coord.changesRevert(sid, keepEnv, false);
@@ -666,17 +676,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       createdAt: Date.now(),
       updatedAt: Date.now(),
     } as SessionMeta;
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions: new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
-      changes: tracker,
-      worktree: {
-        classifySessionChanges: classifySessionChangeGitStates,
-        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-      },
-      recoveredChangeSessions: new Set([sid]),
-      effectiveWorkspaceRoots: () => [repo],
-      getMessages: () => [],
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
 
     // 1. P2-1：真实 .git/info/exclude 文件保留影子基线（tracked !== false），真实 Git 归类为 ignored
     const list1 = await coord.changesList(sid);
@@ -724,7 +726,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     });
 
     // 3. P0-2：当 shadow.checkIgnored 探测失败返回 unknown 时，scanTurnEnd 不剪枝且 revert fail-closed 不删盘
-    const shadow = (tracker as unknown as { shadow: { checkIgnored: (...a: unknown[]) => Promise<unknown> } }).shadow;
+    const shadow = changeTrackerSeam(tracker).shadow;
     const origCheck = shadow.checkIgnored.bind(shadow);
     const envUnknown = join(repo, 'unknown-probe.local');
     writeFileSync(join(repo, '.gitignore'), '.env.local\n.env.example\nunknown-probe.local\n');
@@ -835,17 +837,9 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
         createdAt: Date.now(),
         updatedAt: Date.now(),
       } as SessionMeta;
-      const coord = new SessionLifecycleOpsCoordinator({
-        sessions: new Map([[sid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
-        changes: tracker,
-        worktree: {
-          classifySessionChanges: classifySessionChangeGitStates,
-          classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
-        },
-        recoveredChangeSessions: new Set([sid]),
-        effectiveWorkspaceRoots: () => [repo],
-        getMessages: () => [],
-      } as unknown as LifecycleOpsHost);
+      const coord = new SessionLifecycleOpsCoordinator(
+        makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+      );
 
       // 验证 P0-1：global-keep.env 有影子基线，force=true 回退恢复原文而不删盘
       const gRev = await coord.changesRevert(sid, globalKeep, true);
@@ -1137,13 +1131,13 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
 
       // 4. P1-2：onTurnStart 异步 snapshot 等待窗内，工具在快照返回前/后失败均完整撤销 E2 与 confirmedCreated
       const raceSid = 'sess-r3-inflight';
-      const shadowInternals = (tracker as unknown as { shadow: { snapshot: (...args: unknown[]) => Promise<string | null> } }).shadow;
+      const shadowInternals = changeTrackerSeam(tracker).shadow;
       const origSnapshot = shadowInternals.snapshot.bind(shadowInternals);
       let releaseSnap!: () => void;
       const snapGate = new Promise<void>((r) => {
         releaseSnap = r;
       });
-      const snapSpy = vi.spyOn(shadowInternals, 'snapshot').mockImplementationOnce(async (...args: unknown[]) => {
+      const snapSpy = vi.spyOn(shadowInternals, 'snapshot').mockImplementationOnce(async (...args: Parameters<typeof origSnapshot>) => {
         await snapGate;
         return origSnapshot(...args);
       });
@@ -1267,5 +1261,67 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       restore('GIT_CONFIG_KEY_0', prevKey0);
       restore('GIT_CONFIG_VALUE_0', prevVal0);
     }
+  }, 60_000);
+
+  it('changesList 对 cwd 外 E2 变更展示 tracked:false 且不误标 gitState:ignored，changesAccept 仅放行台账内区外路径', async () => {
+    mkdirSync(userData, { recursive: true });
+    const repo = makeTempDir('cs-coord-ext-repo-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    git(repo, ['config', 'user.name', 'Test User']);
+    writeFileSync(join(repo, 'README.md'), 'init\n');
+    git(repo, ['add', 'README.md']);
+    git(repo, ['commit', '-m', 'init']);
+
+    const extDir = makeTempDir('cs-coord-ext-brain-');
+    const extPlan = join(extDir, 'usage-plan.md');
+    const unrelatedOutside = join(extDir, 'unrelated-secret.md');
+    writeFileSync(extPlan, '# initial\n');
+    writeFileSync(unrelatedOutside, 'do not touch\n');
+
+    const tracker = new ChangeTracker();
+    const sid = 'sess-ext-changes';
+    await tracker.onTurnStart(sid, repo);
+    tracker.noteEdit(sid, extPlan, repo, { toolCallId: 'ext-edit-1', status: 'in_progress' });
+    writeFileSync(extPlan, '# updated plan\n');
+    tracker.noteEdit(sid, extPlan, repo, { toolCallId: 'ext-edit-1', status: 'completed' });
+    await tracker.scanTurnEnd(sid, repo);
+
+    // 模拟历史台账曾把区外路径误写入 protectedUntracked
+    changeTrackerSeam(tracker).sessions.get(sid)?.protectedUntracked.add(extPlan);
+
+    const meta = {
+      id: sid,
+      title: 'ext-changes',
+      cwd: repo,
+      chatMode: 'work',
+      engine: 'antigravity',
+      status: 'idle',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as SessionMeta;
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({ meta, changes: tracker, roots: [repo] }),
+    );
+
+    const listed = await coord.changesList(sid);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ path: extPlan, tracked: false });
+    expect(listed[0]?.gitState).toBeUndefined();
+
+    // 不在会话台账中的区外路径必须继续被 changesAccept 拒绝
+    const acceptSpy = vi.spyOn(tracker, 'acceptMerged');
+    await coord.changesAccept(sid, unrelatedOutside);
+    expect(acceptSpy).not.toHaveBeenCalled();
+
+    // 已在会话台账中的区外路径允许单独 accept 并保持 tracked:false、无 gitState:'ignored'
+    await coord.changesAccept(sid, extPlan);
+    expect(acceptSpy).toHaveBeenCalledWith(sid, repo, extPlan, undefined);
+    acceptSpy.mockRestore();
+
+    const afterAccept = await coord.changesList(sid);
+    expect(afterAccept).toHaveLength(1);
+    expect(afterAccept[0]).toMatchObject({ path: extPlan, status: 'accepted', tracked: false });
+    expect(afterAccept[0]?.gitState).toBeUndefined();
   }, 60_000);
 });

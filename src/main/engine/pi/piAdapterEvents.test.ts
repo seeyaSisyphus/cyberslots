@@ -272,7 +272,7 @@ describe('piAdapterEvents', () => {
         usage: { input: 100, output: 20, cacheRead: 10, cacheWrite: 0 },
         content: [{ type: 'text', text: 'step1' }],
       },
-    } as never);
+    });
 
     // Duplicate replay with same responseId
     handlePiFrame(h.host, {
@@ -284,7 +284,7 @@ describe('piAdapterEvents', () => {
         usage: { input: 100, output: 20, cacheRead: 10, cacheWrite: 0 },
         content: [{ type: 'text', text: 'step1' }],
       },
-    } as never);
+    });
 
     // toolResult message_end with durationMs MUST be ignored
     handlePiFrame(h.host, {
@@ -294,7 +294,7 @@ describe('piAdapterEvents', () => {
         durationMs: 500,
         timestamp: 123456,
       },
-    } as never);
+    });
 
     // Zero-token aborted assistant message_end with durationMs > 0 credits mainGenMs without inflating apiCalls
     handlePiFrame(h.host, {
@@ -307,7 +307,7 @@ describe('piAdapterEvents', () => {
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         content: [],
       },
-    } as never);
+    });
 
     const finished = h.host.turnUsage.finish();
     expect(finished).toMatchObject({

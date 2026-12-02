@@ -191,7 +191,7 @@ function installPathNpm(root: string): { binDir: string; cli: string } {
     writeFileSync(cli, '// stub');
     writeFileSync(
       join(binDir, 'npm.cmd'),
-      '@ECHO off\r\n"%_prog%"  "%~dp0\\node_modules\\npm\\bin\\npm-cli.js" %*\r\n',
+      '@ECHO off\r\n"%_prog%"  "%~dp0\\..\\node_modules\\npm\\bin\\npm-cli.js" %*\r\n',
     );
     return { binDir, cli };
   }
@@ -1914,7 +1914,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       // npm 自身 CLI 以脚本形态直传（第一个参数），安装参数逐元素独立紧随其后。
       expect(spec.args[0]).toBe(npmCliJs);
       expect(spec.args[1]).toBe('install');
-      expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(tmp);
+      expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(tmp.replace(/\\/g, '/'));
       expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@2.0.0');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -2055,7 +2055,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       expect(spec.shell).not.toBe(true);
       expect(spec.args[0]).toBe(npmCliJs);
       expect(prefixArg).toBeGreaterThan(-1);
-      expect(spec.args[prefixArg + 1]).toBe(tmp);
+      expect(spec.args[prefixArg + 1]).toBe(tmp.replace(/\\/g, '/'));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -28,17 +28,61 @@ import type { XAgentSessionPort } from '../xagent/ports';
 import { XAgentTaskStore } from '../xagent/XAgentTaskStore';
 import { DEFAULT_XAGENT_SETTINGS, type XAgentTaskRecord } from '@shared/xagent';
 
+function makeXAgentPort(
+  overrides: Pick<
+    XAgentSessionPort,
+    'metaOf' | 'hasSession' | 'statusOf' | 'automatedPromptBlockingStatus' | 'pendingAccountRecovery' | 'prompt'
+  > &
+    Partial<XAgentSessionPort>,
+): XAgentSessionPort {
+  return {
+    createDerivedSession: async () => makeTestSessionMeta('derived-unused', 'codex'),
+    steer: async () => false,
+    cancel: async () => undefined,
+    closeDerived: async () => undefined,
+    closeAndDeleteDerived: async () => undefined,
+    configureDerivedForReuse: async () => undefined,
+    subscribe: () => () => undefined,
+    transcript: () => '',
+    answerPermission: () => undefined,
+    injectHostEvent: () => false,
+    announceUser: () => undefined,
+    linkChanges: () => undefined,
+    settleWindowMs: () => 0,
+    createSubagentStream: () => ({
+      transcript: [],
+      pushText: () => undefined,
+      pushThink: () => undefined,
+      pushToolCall: () => undefined,
+      pushToolResult: () => undefined,
+      setLine: () => undefined,
+      close: () => undefined,
+      cancel: () => undefined,
+    }),
+    ...overrides,
+  };
+}
+
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 const notify = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
 vi.mock('../notify', () => ({ notifyWithSession: (opts: Record<string, unknown>) => notify.calls.push(opts) }));
 
 const dirs: string[] = [];
+const managers: SessionManager[] = [];
 
-afterEach(() => {
+afterEach(async () => {
+  while (managers.length > 0) {
+    const sm = managers.pop()!;
+    try {
+      await sm.disposeAll();
+    } catch {
+      /* ignore */
+    }
+  }
   vi.useRealTimers();
   vi.restoreAllMocks();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 beforeEach(() => {
@@ -48,11 +92,13 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  return createTestSessionManager(state.dir, {
+  const { sm } = createTestSessionManager(state.dir, {
     notifications: { taskComplete: true, question: true, error: true },
     errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
     workspaces: [],
-  }).sm;
+  });
+  managers.push(sm);
+  return sm;
 }
 
 function injectSession(sm: SessionManager, id: string, engine: EngineId = 'antigravity'): void {
@@ -651,7 +697,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
     };
     store.upsert(task);
     const askEvents: string[][] = [];
-    const sessionPort = {
+    const sessionPort = makeXAgentPort({
       metaOf: (id: string) => sm.metaOf(id),
       hasSession: (id: string) => Boolean(sm.metaOf(id)),
       statusOf: (id: string) => sm.metaOf(id)?.status,
@@ -681,7 +727,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
           undefined,
           onPostAckError,
         ),
-    } as unknown as XAgentSessionPort;
+    });
     const scheduler = new ReturnScheduler(
       sessionPort,
       store,
@@ -733,6 +779,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
       errorRetry: { enabled: true, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
       workspaces: [],
     }).sm;
+    managers.push(sm);
     const sid = 's-preturn-clean';
     let promptCalls = 0;
     const fakeAdapter: FacetedEngineAdapter = {
@@ -873,7 +920,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
     store.upsert(makeTask('t-async-1'));
 
     const askEvents: string[][] = [];
-    const sessionPort = {
+    const sessionPort = makeXAgentPort({
       metaOf: (id: string) => sm.metaOf(id),
       hasSession: (id: string) => Boolean(sm.metaOf(id)),
       statusOf: (id: string) => sm.metaOf(id)?.status,
@@ -903,7 +950,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
           undefined,
           onPostAckError,
         ),
-    } as unknown as XAgentSessionPort;
+    });
 
     const scheduler = new ReturnScheduler(
       sessionPort,
@@ -1227,7 +1274,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
       updatedAt: Date.now(),
       endedAt: Date.now(),
     });
-    const sessionPort = {
+    const sessionPort = makeXAgentPort({
       metaOf: (id: string) => sm.metaOf(id),
       hasSession: (id: string) => Boolean(sm.metaOf(id)),
       statusOf: (id: string) => sm.metaOf(id)?.status,
@@ -1243,11 +1290,24 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
         ack?: 'dispatch',
         onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
       ) =>
-        sm.prompt(id, text, attachments, effort, undefined, origin, undefined, ack, false, undefined, undefined, (info) => {
-          postAckErrors.push(info);
-          onPostAckError?.(info);
-        }),
-    } as unknown as XAgentSessionPort;
+        sm.prompt(
+          id,
+          text,
+          attachments,
+          effort,
+          undefined,
+          origin,
+          undefined,
+          ack,
+          false,
+          undefined,
+          undefined,
+          (info) => {
+            postAckErrors.push(info);
+            onPostAckError?.(info);
+          },
+        ),
+    });
     const scheduler = new ReturnScheduler(
       sessionPort,
       store,
@@ -1361,7 +1421,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
     });
     let parentStatus: 'idle' | 'closed' = 'idle';
     let capturedOnPostAck: ((info: { reason: string; turnStarted: boolean }) => void) | undefined;
-    const port = {
+    const port = makeXAgentPort({
       metaOf: () => makeTestSessionMeta('p-close', 'claude', { status: parentStatus }),
       hasSession: () => true,
       statusOf: () => parentStatus,
@@ -1379,7 +1439,7 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
         capturedOnPostAck = onPostAckError;
         return { delivered: true };
       },
-    } as unknown as XAgentSessionPort;
+    });
     const scheduler = new ReturnScheduler(
       port,
       store,

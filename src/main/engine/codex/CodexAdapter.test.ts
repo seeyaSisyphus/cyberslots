@@ -1336,8 +1336,11 @@ describe('CodexAdapter 压缩卡生命周期（2026-10-11 事故回归）', () =
 
   it('★ 看门狗中止的压缩回合（完成帧缺失）→ 兜底按 failed 收（契约 349），不得落「未发生压缩」', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let session: FakeCodexSession | undefined;
     try {
-      const { session, events } = await makeAdapter({ turnTimeoutMin: 1 });
+      const made = await makeAdapter({ turnTimeoutMin: 1 });
+      session = made.session;
+      const { events } = made;
       const { done } = await session.startTurn();
       await session.pushNotification('item/started', {
         threadId: 'thread-parent',
@@ -1353,9 +1356,9 @@ describe('CodexAdapter 压缩卡生命周期（2026-10-11 事故回归）', () =
       const last = cards[cards.length - 1];
       expect(last?.status).toBe('failed');
       expect(last?.title).toContain('上下文压缩失败');
-      await session.dispose();
     } finally {
       vi.useRealTimers();
+      await session?.dispose();
     }
   });
 
@@ -1935,13 +1938,13 @@ describe('CodexAdapter 引导中遇停止与有限迟到确认窗口', () => {
     await expect(session.adapter.steer('race-2', undefined, 'q-race-2')).resolves.toBe(true);
 
     // 同步推进 turn/completed（不 await done，保持在 runTurn finally 清理 activeCodexTurnId 之前）
-    session.adapter.ingestEngineFrame({
+    void session.adapter.ingestEngineFrame({
       method: 'turn/completed',
       params: { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'interrupted' } },
     });
 
     // 窗口内到达真实 userMessage(q-race-1)：放行 1 次，重复帧去重
-    session.adapter.ingestEngineFrame({
+    void session.adapter.ingestEngineFrame({
       method: 'item/started',
       params: {
         threadId: 'thread-parent',
@@ -1949,7 +1952,7 @@ describe('CodexAdapter 引导中遇停止与有限迟到确认窗口', () => {
         item: { type: 'userMessage', id: 'um-1', clientId: 'q-race-1' },
       },
     });
-    session.adapter.ingestEngineFrame({
+    void session.adapter.ingestEngineFrame({
       method: 'item/started',
       params: {
         threadId: 'thread-parent',

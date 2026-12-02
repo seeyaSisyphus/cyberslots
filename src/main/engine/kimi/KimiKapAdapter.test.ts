@@ -1963,7 +1963,7 @@ describe('KimiKapAdapter 回合用量口径', () => {
 
   it('子代理逐步 usage 并入同一回合账并记 usageSteps；终态 cumulative 跳过（防双计）', async () => {
     const { adapter, as, events } = makeEventAdapter();
-    (adapter as unknown as AdapterInternals).api = async () => ({ turns: [], has_more: false });
+    as.api = async () => ({ turns: [], has_more: false });
     as.onEvent('turn.step.completed', { usage: { inputOther: 100, output: 10 } });
     as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore' });
     as.onEvent('turn.step.completed', { agentId: 'sa-1', usage: { inputOther: 40, inputCacheRead: 5, output: 8 } });

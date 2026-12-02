@@ -23,12 +23,13 @@ import type { RaceGroup } from '@shared/race';
 import { SessionManager } from '../../src/main/engine/SessionManager';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { normalizeFollowItem } from '../../src/main/engine/dsh/protocol';
-import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import {
   FakeDshHost,
+  createFakeKimiSession,
   createTestLiveSession,
   createTestSessionManager,
   dshAdapterSeam,
+  hookMethod,
   makeFakeEngineAdapter,
   makeTestSessionMeta,
   sessionManagerSeam,
@@ -74,13 +75,10 @@ function makeSM(opts?: { enableRetry?: boolean }): SessionManager {
 
 function captureForwarded(sm: SessionManager, sessionId: string): EngineEvent[] {
   const out: EngineEvent[] = [];
-  const orig = (sm as unknown as { forward: (sid: string, ev: EngineEvent) => unknown }).forward.bind(sm);
-  vi.spyOn(sm as unknown as { forward: (sid: string, ev: EngineEvent) => unknown }, 'forward').mockImplementation(
-    (sid: string, ev: EngineEvent) => {
-      if (sid === sessionId) out.push(ev);
-      return orig(sid, ev);
-    },
-  );
+  hookMethod<[string, EngineEvent], unknown>(sm, 'forward', (orig) => (sid, ev) => {
+    if (sid === sessionId) out.push(ev);
+    return orig(sid, ev);
+  });
   return out;
 }
 
@@ -168,11 +166,7 @@ describe('P2-1 全 8 引擎：steer 受理 → 用户停止 → turn.ended 统�
       expect(settled).toEqual([]);
       expect(sm.commandCausality.entryOf(`cmd-${engine}-2`)?.status).toBe('queued');
       // 6. TurnInvariantLedger 零 steer 未结算违规
-      const invViolations = (
-        sm as unknown as {
-          turnInvariants: { evaluateSilentFinalize: (id: string, eng?: EngineId) => ReadonlyArray<{ code: string }> };
-        }
-      ).turnInvariants.evaluateSilentFinalize(sid, engine);
+      const invViolations = sessionManagerSeam(sm).turnInvariants.evaluateSilentFinalize(sid, engine);
       expect(invViolations.filter((v) => v.code === 'steer.unsettled-at-turn-end')).toEqual([]);
     },
   );
@@ -383,11 +377,7 @@ describe('P2-5 & P2-6 steer RPC 跨过 turn.ended（补偿取消）与 bumpEpoch
         { id: itemId, steering: false },
       ]);
       expect(sm.commandCausality.entryOf(`cmd-${cfg.sid}`)?.status).toBe('queued');
-      const invViolations = (
-        sm as unknown as {
-          turnInvariants: { evaluateSilentFinalize: (id: string, eng?: EngineId) => ReadonlyArray<{ code: string }> };
-        }
-      ).turnInvariants.evaluateSilentFinalize(cfg.sid, cfg.engine);
+      const invViolations = sessionManagerSeam(sm).turnInvariants.evaluateSilentFinalize(cfg.sid, cfg.engine);
       expect(invViolations.filter((v) => v.code === 'steer.unsettled-at-turn-end')).toEqual([]);
     }
   });
@@ -413,7 +403,7 @@ describe('P2-5 & P2-6 steer RPC 跨过 turn.ended（补偿取消）与 bumpEpoch
     await expect(sm.outboxSteer(sid, itemId)).resolves.toMatchObject({ outcome: 'steered' });
 
     // 模拟适配器换代（如 cancel 超时退役或进程崩溃）
-    (sm as unknown as { bumpAdapterEpoch: (s: typeof live) => number }).bumpAdapterEpoch(live);
+    sessionManagerSeam(sm).bumpAdapterEpoch(live);
     live.meta.status = 'idle';
     await vi.advanceTimersByTimeAsync(5_000);
 
@@ -445,11 +435,7 @@ describe('P2-5 & P2-6 steer RPC 跨过 turn.ended（补偿取消）与 bumpEpoch
     await expect(smClose.outboxSteer(sidClose, enqClose.enqueued!.id)).resolves.toMatchObject({ outcome: 'steered' });
 
     const silentSpy = vi.spyOn(
-      (
-        smClose as unknown as {
-          turnInvariants: { evaluateSilentFinalize: (id: string, eng?: EngineId) => ReadonlyArray<{ code: string }> };
-        }
-      ).turnInvariants,
+      sessionManagerSeam(smClose).turnInvariants,
       'evaluateSilentFinalize',
     );
     await smClose.close(sidClose);
@@ -464,13 +450,27 @@ describe('P2-5 & P2-6 steer RPC 跨过 turn.ended（补偿取消）与 bumpEpoch
 
 describe('P2-7 & P2-8 赛马 steer 退回与迟到确认 + DSH / Kimi KAP 适配器协议验证', () => {
   it('赛马：accepted → returned（steer.cancelled）→ 真实迟到 user.echo 仅消费一次且不自动推进阶段', () => {
-    const baseGroup = {
+    const baseGroup: RaceGroup = {
       id: 'race-1',
+      prompt: 'test race',
+      cwd: '/repo',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5', label: 'A' },
+        racerB: { engine: 'claude', modelId: 'claude-sonnet', label: 'B' },
+        judge: { engine: 'codex', modelId: 'gpt-5', label: 'Judge' },
+        builder: { engine: 'codex', modelId: 'gpt-5', label: 'Builder' },
+      },
       stage: 'building',
+      sessions: {},
+      finalPlanVersion: 1,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 2,
       revision: 1,
       stageNotes: {},
+      createdAt: 1000,
       updatedAt: 1000,
-    } as unknown as RaceGroup;
+    };
     const baseRuntime: RaceRuntimeState = {
       chainActive: true,
       resuming: false,
@@ -632,81 +632,132 @@ describe('P2-7 & P2-8 赛马 steer 退回与迟到确认 + DSH / Kimi KAP 适配
   });
 
   it('Kimi KAP 适配器：cancel 并行先 abort steer prompt 再 abort 主 prompt；无 steer 时零额外请求；steer 跨越 cancel 立即补 abort', async () => {
+    vi.useRealTimers();
     const apiCalls: Array<{ method: string; path: string }> = [];
     let holdSteerPost = false;
     let releaseSteerPost!: () => void;
+    let mainSeq = 0;
+    let steerSeq = 0;
+    let steerMode = false;
 
-    const events: EngineEvent[] = [];
-    const adapter = new KimiKapAdapter(
-      {
-        cwd: tmpState.dir,
-        permissionMode: 'default',
-        turnTimeoutMin: 10,
-      },
-      (e) => events.push(e),
-    );
-    const priv = adapter as unknown as {
-      sessionId: string;
-      active: { promptId: string; localTurn: number; startedAt: number; resolve: (r: string) => void } | undefined;
-      api: (method: string, path: string, body?: unknown) => Promise<Record<string, unknown>>;
-      cancelPendingSteersOnTurnEnd: (localTurn: number, stopReason: string) => void;
-    };
-
-    priv.sessionId = 'kap-s1';
-    priv.active = { promptId: 'p-main', localTurn: 1, startedAt: Date.now(), resolve: () => undefined };
-    let seq = 0;
-    priv.api = vi.fn(async (method: string, path: string) => {
-      apiCalls.push({ method, path });
-      if (method === 'POST' && path.endsWith('/prompts')) {
-        seq += 1;
-        if (holdSteerPost) {
-          await new Promise<void>((r) => {
-            releaseSteerPost = r;
-          });
+    const kimi = createFakeKimiSession({
+      sessionId: 'kap-s1',
+      cwd: tmpState.dir,
+      permissionMode: 'default',
+      turnTimeoutMin: 10,
+      onRest: (method, path) => {
+        apiCalls.push({ method, path });
+        if (method === 'POST' && path === '/sessions/kap-s1/prompts') {
+          if (!steerMode) {
+            mainSeq += 1;
+            return { prompt_id: `p-main-${mainSeq}`, status: 'running' };
+          }
+          steerSeq += 1;
+          const id = `p-steer-${steerSeq}`;
+          if (holdSteerPost) {
+            return new Promise<void>((r) => {
+              releaseSteerPost = r;
+            }).then(() => ({ prompt_id: id, status: 'queued' }));
+          }
+          return { prompt_id: id, status: 'queued' };
         }
-        return { prompt_id: `p-steer-${seq}`, status: 'queued' };
-      }
-      return {};
+        return undefined;
+      },
     });
+    const now = new Date().toISOString();
 
     try {
-      // 1. 正常注册 steer 后点 cancel：先 abort p-steer-1，再 abort p-main
-      await expect(adapter.steer('steer-kap-1', undefined, 'm-kap-1')).resolves.toBe(true);
+      await kimi.start();
+
+      // 1. 正常注册 steer 后点 cancel：先 abort p-steer-1，再 abort p-main-1
+      const p1 = kimi.adapter.prompt('main-1');
+      await vi.waitFor(() => expect(apiCalls.some((c) => c.method === 'POST' && c.path === '/sessions/kap-s1/prompts')).toBe(true));
+      steerMode = true;
+      await expect(kimi.adapter.steer('steer-kap-1', undefined, 'm-kap-1')).resolves.toBe(true);
       apiCalls.length = 0;
-      await adapter.cancel();
+      await kimi.adapter.cancel();
       expect(apiCalls.map((c) => `${c.method} ${c.path}`)).toEqual([
         'POST /sessions/kap-s1/prompts/p-steer-1:abort',
-        'POST /sessions/kap-s1/prompts/p-main:abort',
+        'POST /sessions/kap-s1/prompts/p-main-1:abort',
       ]);
 
-      // 哪怕服务端把 stopReason 退化成 end_turn，因 cancelledTurns 已记录 localTurn=1，仍取消待确认项（不依赖 cancelRequested）
-      priv.cancelPendingSteersOnTurnEnd(1, 'end_turn');
-      expect(events.filter((e) => e.type === 'steer.cancelled' && e.messageId === 'm-kap-1')).toHaveLength(1);
+      // 哪怕服务端把 stopReason 退化成 completed，因 cancelledTurns 已记录 localTurn=1，仍取消待确认项（不依赖 cancelRequested）
+      await kimi.pushTurnStarted({ turn_id: 't-1', ordinal: 1, kind: 'agent', status: 'running', started_at: now, steps: [] });
+      await kimi.pushItemStarted('t-1', {
+        type: 'user_message',
+        item_id: 'um-1',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: now,
+        prompt_ids: ['p-main-1'],
+        placement: 'opener',
+        origin: {},
+        text: 'main-1',
+      });
+      await kimi.pushTurnEnded({ turn_id: 't-1', ordinal: 1, kind: 'agent', status: 'ended', outcome: 'completed', started_at: now, ended_at: now, steps: [] });
+      await p1;
+      expect(kimi.events.filter((e) => e.type === 'steer.cancelled' && e.messageId === 'm-kap-1')).toHaveLength(1);
 
       // 2. 无 pending steer 时 cancel 零额外请求（只 abort 主 prompt）
-      priv.active = { promptId: 'p-main-2', localTurn: 2, startedAt: Date.now(), resolve: () => undefined };
+      steerMode = false;
       apiCalls.length = 0;
-      await adapter.cancel();
+      const p2 = kimi.adapter.prompt('main-2');
+      await vi.waitFor(() => expect(apiCalls.some((c) => c.method === 'POST' && c.path === '/sessions/kap-s1/prompts')).toBe(true));
+      apiCalls.length = 0;
+      await kimi.adapter.cancel();
       expect(apiCalls.map((c) => `${c.method} ${c.path}`)).toEqual([
         'POST /sessions/kap-s1/prompts/p-main-2:abort',
       ]);
+      await kimi.pushTurnStarted({ turn_id: 't-2', ordinal: 2, kind: 'agent', status: 'running', started_at: now, steps: [] });
+      await kimi.pushItemStarted('t-2', {
+        type: 'user_message',
+        item_id: 'um-2',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: now,
+        prompt_ids: ['p-main-2'],
+        placement: 'opener',
+        origin: {},
+        text: 'main-2',
+      });
+      await kimi.pushTurnEnded({ turn_id: 't-2', ordinal: 2, kind: 'agent', status: 'ended', outcome: 'completed', started_at: now, ended_at: now, steps: [] });
+      await p2;
 
       // 3. steer() 在 await POST /prompts 期间遇到 cancel()：返回后立即补 abort 新 prompt_id 且返回 false
-      priv.active = { promptId: 'p-main-3', localTurn: 3, startedAt: Date.now(), resolve: () => undefined };
+      steerMode = false;
+      apiCalls.length = 0;
+      const p3 = kimi.adapter.prompt('main-3');
+      await vi.waitFor(() => expect(apiCalls.some((c) => c.method === 'POST' && c.path === '/sessions/kap-s1/prompts')).toBe(true));
+      steerMode = true;
       apiCalls.length = 0;
       holdSteerPost = true;
-      const inflightSteer = adapter.steer('late-kap-steer', undefined, 'm-kap-race');
-      await vi.advanceTimersByTimeAsync(0);
-      await adapter.cancel();
+      const inflightSteer = kimi.adapter.steer('late-kap-steer', undefined, 'm-kap-race');
+      await vi.waitFor(() => expect(apiCalls.some((c) => c.method === 'POST' && c.path === '/sessions/kap-s1/prompts')).toBe(true));
+      await kimi.adapter.cancel();
       holdSteerPost = false;
       releaseSteerPost();
       await expect(inflightSteer).resolves.toBe(false);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(apiCalls.map((c) => `${c.method} ${c.path}`)).toContain(
-        'POST /sessions/kap-s1/prompts/p-steer-2:abort',
+      await vi.waitFor(() =>
+        expect(apiCalls.map((c) => `${c.method} ${c.path}`)).toContain(
+          'POST /sessions/kap-s1/prompts/p-steer-2:abort',
+        ),
       );
+      await kimi.pushTurnStarted({ turn_id: 't-3', ordinal: 3, kind: 'agent', status: 'running', started_at: now, steps: [] });
+      await kimi.pushItemStarted('t-3', {
+        type: 'user_message',
+        item_id: 'um-3',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: now,
+        prompt_ids: ['p-main-3'],
+        placement: 'opener',
+        origin: {},
+        text: 'main-3',
+      });
+      await kimi.pushTurnEnded({ turn_id: 't-3', ordinal: 3, kind: 'agent', status: 'ended', outcome: 'completed', started_at: now, ended_at: now, steps: [] });
+      await p3;
     } finally {
-      await adapter.dispose();
+      await kimi.dispose();
     }
   });
 });

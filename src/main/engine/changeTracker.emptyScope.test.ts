@@ -5,7 +5,7 @@
  * （线上实测：`entries:0` 却耗时 10.6s；影子库实测冷索引整树 16.9s）。
  * 这里锁住：空域不跑 diffStat；同时留一条对照，防止上一条退化成「什么都没跑」的假绿。
  */
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -23,6 +23,7 @@ vi.mock('electron', () => ({
 
 import { ChangeTracker } from './changeTracker';
 import { ShadowGit } from './shadowGit';
+import { changeTrackerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 describe('ChangeTracker 空域短路', () => {
   const root = join(userData, 'work');
@@ -100,4 +101,45 @@ describe('ChangeTracker 空域短路', () => {
       spy.mockRestore();
     }
   });
+
+  it('根外 E2 文件保留在变更清单（tracked:false 且不标 gitState:ignored），不触发 checkIgnored 且不受 revert 破坏', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'outside-visible-e2';
+    const outsideDir = join(userData, 'outside-e2-plan');
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideFile = join(outsideDir, 'plan.md');
+    writeFileSync(outsideFile, 'original external plan\n');
+
+    await tracker.onTurnStart(sid, root);
+    tracker.noteEdit(sid, outsideFile, root, { toolCallId: 'e-out-1', status: 'in_progress' });
+    writeFileSync(outsideFile, 'updated external plan\n');
+    tracker.noteEdit(sid, outsideFile, root, { toolCallId: 'e-out-1', status: 'completed' });
+
+    const checkIgnoredSpy = vi.spyOn(ShadowGit.prototype, 'checkIgnored');
+    try {
+      await tracker.scanTurnEnd(sid, root);
+      const listAfterTurn = await tracker.list(sid, root);
+      const entry = listAfterTurn.find((e) => e.path === outsideFile);
+      expect(entry).toMatchObject({ path: outsideFile, tracked: false });
+      expect(entry?.gitState).toBeUndefined();
+      expect(checkIgnoredSpy).not.toHaveBeenCalled();
+
+      // 即使历史遗留台账中 protectedUntracked 误含该根外路径，list / accept 后也绝不伪装为 gitState:'ignored'
+      changeTrackerSeam(tracker).sessions.get(sid)?.protectedUntracked.add(outsideFile);
+      const listWithLegacyProtected = await tracker.list(sid, root);
+      expect(listWithLegacyProtected.find((e) => e.path === outsideFile)?.gitState).toBeUndefined();
+
+      const rev = await tracker.revert(sid, root, outsideFile, true);
+      expect(rev.reverted).toEqual([]);
+      expect(readFileSync(outsideFile, 'utf8')).toBe('updated external plan\n');
+
+      await tracker.accept(sid, root, outsideFile);
+      const listAfterAccept = await tracker.list(sid, root);
+      const acceptedEntry = listAfterAccept.find((e) => e.path === outsideFile);
+      expect(acceptedEntry).toMatchObject({ path: outsideFile, status: 'accepted', tracked: false });
+      expect(acceptedEntry?.gitState).toBeUndefined();
+    } finally {
+      checkIgnoredSpy.mockRestore();
+    }
+  }, 60000);
 });

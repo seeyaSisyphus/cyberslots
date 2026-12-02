@@ -1073,7 +1073,7 @@ describe('dsh 子代理卡 · 子会话实时流（运行中可见）', () => {
 
   it('★ 首次补读失败后重复结算可补回 stats；continuable 续跑增量更新 stats（同值重复仍静默）', async () => {
     let callCount = 0;
-    const h = makeHydratingAdapter({} as unknown as Record<string, unknown>);
+    const h = makeHydratingAdapter({});
     vi.stubGlobal('fetch', async (url: string) => {
       h.urls.push(url);
       callCount += 1;
@@ -1126,7 +1126,7 @@ describe('dsh 子代理卡 · 子会话实时流（运行中可见）', () => {
 
   it('★ 并发乱序补读：较早发起但晚返回的旧响应不得回退卡面 stats', async () => {
     const deferred: Array<(res: Response) => void> = [];
-    const h = makeHydratingAdapter({} as unknown as Record<string, unknown>);
+    const h = makeHydratingAdapter({});
     vi.stubGlobal('fetch', (url: string) => {
       h.urls.push(url);
       return new Promise<Response>((resolve) => {

@@ -418,7 +418,7 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     const sm = makeSM();
     injectSession(sm, 's-cron-retry', 'antigravity');
     const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({ delivered: true });
-    const agyRecovery = (sm as unknown as { agyRecovery: { notePrompt: (id: string, input: { text: string; unattendedAuto?: boolean }) => void } }).agyRecovery;
+    const agyRecovery = sessionManagerSeam(sm).agyRecovery;
 
     // 1) 定时 Cron 回合瞬时失败：起链即快照 unattendedAuto=true，第 1 次与第 2 次重放均走 'cron'
     agyRecovery.notePrompt('s-cron-retry', { text: 'nightly task', unattendedAuto: true });

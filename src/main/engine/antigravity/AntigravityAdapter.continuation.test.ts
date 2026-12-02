@@ -9,7 +9,7 @@ import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
 import { SessionUsageRuntimeCoordinator } from '../session/sessionUsageRuntimeCoordinator';
 import { createInvariantLedger, type TurnInvariantViolation } from '../turnInvariantLedger';
-import { antigravityAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { antigravityAdapterSeam, makeUsageRuntimeHostStub } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { FAKE_AGENT_SESSION_ID, createAntigravityHarness, fakeAgentSource, waitFor } from './fixtures/fakeAgent';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -3919,10 +3919,12 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
     const childId = '9f400000-0000-4000-8000-000000000001';
     const turnIdBase = new Map<string, number>([['s-hyd-turn', 2]]);
     const maxSessionTurnId = new Map<string, number>([['s-hyd-turn', 2]]);
-    const usageCoord = new SessionUsageRuntimeCoordinator({
-      turnIdBase,
-      maxSessionTurnId,
-    } as never);
+    const usageCoord = new SessionUsageRuntimeCoordinator(
+      makeUsageRuntimeHostStub({
+        turnIdBase,
+        maxSessionTurnId,
+      }),
+    );
     const ledger = createInvariantLedger({ engine: 'antigravity' });
     const mappedEvents: EngineEvent[] = [];
     const h = createAntigravityHarness({

@@ -25,26 +25,8 @@ vi.mock('electron', () => ({
 
 import { ChangeTracker } from './changeTracker';
 import { ANON_OWNER_KEY, ownerKeyOfToolId } from './changeTrackerSemantic';
-import type { InFlightTurnStart, PendingTurn, SessionState, WriteIntent } from './changeTrackerTypes';
 import { trackToolUpsertAttribution } from './fileMutationRisk';
-
-type TrackerInternals = {
-  shadow: {
-    snapshot: (root: string, ctx?: unknown) => Promise<string | null>;
-    diffNamesChecked: (root: string, before: string, after: string, ctx?: unknown) => Promise<{ ok: boolean; files: string[] }>;
-    diffStatChecked: (root: string, hash: string, paths?: readonly string[], ctx?: unknown) => Promise<{ ok: boolean; changes: Map<string, unknown> }>;
-    merge3: (current: string, base: string, other: string) => Promise<{ content: string; conflicts: number }>;
-    git: (gitdir: string, root: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }>;
-    gitBuffer: (gitdir: string, root: string, args: string[]) => Promise<{ code: number; stdout: Buffer; stderr: string }>;
-  };
-  sessions: Map<string, SessionState>;
-  pendingTurns: Map<string, PendingTurn>;
-  closedPendings: Map<string, PendingTurn[]>;
-  scanningPendings: Map<string, PendingTurn[]>;
-  inFlightTurnStarts: Map<string, InFlightTurnStart>;
-  closedInFlightStarts: Map<string, InFlightTurnStart[]>;
-  writeIntents: Map<string, WriteIntent>;
-};
+import { changeTrackerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -72,7 +54,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(e3File, 'base-e3\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const origSnap = internal.shadow.snapshot.bind(internal.shadow);
     // 预先拍下回合前状态（e2File/e3File 仍为 base），模拟 onTurnStart 拍完起始树后因慢 I/O 延迟返回
     const preTurn1Hash = await origSnap(root);
@@ -154,7 +136,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(sh1, 'v0\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const origSnap = internal.shadow.snapshot.bind(internal.shadow);
 
     const sid = 'fifo-session';
@@ -272,7 +254,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(shellFile, 'base\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const origSnap = internal.shadow.snapshot.bind(internal.shadow);
     const sid = 'rebind-midturn-s1';
 
@@ -382,7 +364,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(shFile, 'init\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const origSnap = internal.shadow.snapshot.bind(internal.shadow);
     const midHash = await origSnap(midRoot);
     const newHash = await origSnap(newRoot);
@@ -572,7 +554,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const rebuilt = join(root, 'rebuilt.env');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'p2-5-s1';
 
     // Turn 1：AI 新建被忽略文件 rebuilt.env
@@ -632,7 +614,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(noId, 'PREEXISTING_C=1\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'p2-6-s1';
     await tracker.onTurnStart(sid, root);
 
@@ -713,7 +695,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(join(root, '.gitignore'), 'pre-scan-aba.env\nlegacy-nometa.env\nreconf-aba.env\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r5-p1-1-s1';
     await tracker.markPrompt(sid, root, 'r5-m1');
     await tracker.onTurnStart(sid, root);
@@ -839,7 +821,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const rebornPlain = join(root, 'reborn.txt');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r5-p1-3-s1';
     await tracker.onTurnStart(sid, root);
     tracker.noteEdit(sid, rebornIgn, root, { toolCallId: 'ul-1', status: 'in_progress' });
@@ -884,7 +866,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const forceTarget = join(root, 'toctou-force.env');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r5-p1-4-s1';
     await tracker.onTurnStart(sid, root);
     tracker.noteEdit(sid, mergeTarget, root, { toolCallId: 'tm-1', status: 'in_progress' });
@@ -954,7 +936,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(join(root, '.gitignore'), 'anon-aba.env\nanon-late.env\npreterm-ign.env\npreterm-t2.env\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r6-p1-1-s1';
 
     // 1a. 匿名工具（无 toolCallId）in_progress 写前登记 → 写盘 → noteToolTerminal(undefined, 'completed') → 外部删建 → 同回合取消忽略 → scanTurnEnd
@@ -1043,7 +1025,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const patchDup = join(root, 'patch-dup-replay.txt');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r6-p1-2-s1';
     await tracker.onTurnStart(sid, root);
 
@@ -1152,7 +1134,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(directUndoFile, 'BASE_DIRECT_UNDO\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     // 1a. 有回合路径（mergeTurnsOut → expectedIdentity=null）：runRevert 在 merge3 期间外部新建同名文件
     const sid1a = 'r6-p1-3-merge-rev';
@@ -1219,14 +1201,14 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     internal.sessions.get(sid2a)!.turns = [];
 
     const origGit = internal.shadow.git.bind(internal.shadow);
-    const origRevertFile = (internal.shadow as unknown as { revertFile: (...a: unknown[]) => Promise<boolean> }).revertFile.bind(internal.shadow);
+    const origRevertFile = internal.shadow.revertFile.bind(internal.shadow);
     const gate3 = deferred();
     const entered3 = deferred();
     let inRevertFileRev = false;
     let hitCatFileRev = false;
     const rfSpy3 = vi
-      .spyOn(internal.shadow as unknown as { revertFile: (...a: unknown[]) => Promise<boolean> }, 'revertFile')
-      .mockImplementation(async (...args: unknown[]) => {
+      .spyOn(internal.shadow, 'revertFile')
+      .mockImplementation(async (...args) => {
         inRevertFileRev = true;
         try {
           return await origRevertFile(...args);
@@ -1271,8 +1253,8 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     let inRevertFileUndo = false;
     let hitCatFileUndo = false;
     const rfSpy4 = vi
-      .spyOn(internal.shadow as unknown as { revertFile: (...a: unknown[]) => Promise<boolean> }, 'revertFile')
-      .mockImplementation(async (...args: unknown[]) => {
+      .spyOn(internal.shadow, 'revertFile')
+      .mockImplementation(async (...args) => {
         inRevertFileUndo = true;
         try {
           return await origRevertFile(...args);
@@ -1311,7 +1293,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(fileB, 'line1\nline2\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r6-p1-4-builder';
     const hostSid = 'r6-p1-4-host';
     await tracker.onTurnStart(sid, root);
@@ -1397,7 +1379,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const target = join(root, 'stream-reconf.env');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r6-p2-5-s1';
 
     // Turn 1：AI 合法新建被忽略文件
@@ -1441,7 +1423,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     );
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r7-p1-1-s1';
 
     // 先为 unk-ambig.env 建立 Turn 1 合法新建（含两处重复词，便于 Turn 2 触发 ambiguous-replace -> unknown）
@@ -1574,7 +1556,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     );
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r7-p1-2-s1';
 
     // Turn 1：创建 4 个被忽略文件（均尚未收到终态即先 noteTurnEnded）
@@ -1661,7 +1643,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const target = join(root, 'e3-new-mismatch.txt');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r7-p1-3-s1';
     await tracker.onTurnStart(sid, root);
 
@@ -1716,7 +1698,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(raceConflict, 'line1\nline2\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     // 4a. 直接 runRevert（无 turns 旧台账）在 cat-file blob 窗口内外部新建
     const sidRev = 'r7-p1-4-rev';
@@ -1839,7 +1821,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(fileB, 'BASE_B\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r7-p1-5-s1';
     await tracker.onTurnStart(sid, root);
     writeFileSync(fileA, 'AI_A\n');
@@ -1891,7 +1873,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const targetReverse = join(root, 'mixed-reverse.txt');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r8-p1-1-s1';
 
     // 1a. 正向：t1 带 full 回执、t2 无回执同时登记 targetForward；外部替换后 t1 丢终态、t2 迟到完成
@@ -1968,7 +1950,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
       writeFileSync(outsideRd, 'OUTSIDE_RD\n');
 
       const tracker = new ChangeTracker();
-      const internal = tracker as unknown as TrackerInternals;
+      const internal = changeTrackerSeam(tracker);
       const sid = 'r8-p1-2-s1';
 
       // 1. undoLastRevert 父目录 symlink 复现 + R9 P2-1 零恢复不消费安全快照且解除后可重试成功
@@ -2115,7 +2097,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(lockedWriteFile, 'BASE_WRITE\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     // 1. direct undo（turns=[]）：cat-file blob 返回普通 Git 错误（不改盘）→ 必须进 conflicts 且保留原 mark 可重试
     const sid1 = 'r8-p2-2-direct';
@@ -2215,7 +2197,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(join(root, '.gitignore'), 'mixed-term.txt\nmixed-direct.txt\nseq-legit.txt\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r9-p1-s1';
 
     // 1. 通用 noteToolTerminal 路径：t1(full A) 与 t2(full B) 登记同一被忽略文件 → 外部 ABA 重建为 A → t1 先终态、t2 后终态
@@ -2325,7 +2307,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     );
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r10-p1-s1';
 
     const lateOrder = join(root, 'late-order.txt');
@@ -2470,7 +2452,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(join(root, '.gitignore'), 'sec-term.txt\nsec-edit.txt\nsec-direct.txt\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r10-p2-1-s1';
 
     const secTerm = join(root, 'sec-term.txt');
@@ -2547,7 +2529,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(join(root, '.gitignore'), 'scan-window-fail.txt\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     // 1. Kimi R11 原样复现：可见新文件 → noteTurnEnded → scanTurnEnd 阻塞在 shadow.snapshot（closedPendings 已出队）
     //    → 外部删建 EXTERNAL → 迟到 noteEdit(completed, full AI) 必须命中 scanningPendings 并即时撤销
@@ -2645,7 +2627,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(join(root, '.gitignore'), 'ns-conc-anonymous.txt\nns-conc-anon.txt\nns-seq-anonymous.txt\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r11-p1-2-s1';
 
     const concAnonymous = join(root, 'ns-conc-anonymous.txt');
@@ -2723,7 +2705,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(trackedOoo, 'BASE\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r11-p2-s1';
 
     const createdOoo = join(root, 'seq-ooo-created.txt');
@@ -2821,7 +2803,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const root = join(userData, 'r12-p1-1-late-opaque');
     mkdirSync(root, { recursive: true });
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     // 1a. Kimi R12 原样复现：scanningPendings 阻塞在 shadow.snapshot 期间迟到 noteOpaqueWrite + 同字节 ABA
     const sidScan = 'r12-p1-1-scan';
@@ -2981,7 +2963,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(sharedFile, 'base\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sidA = 'r12-p1-2-a';
     const sidB = 'r12-p1-2-b';
 
@@ -3107,7 +3089,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(peerFile, 'base\n');
 
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     // 4a. 首次快照失败：回合退回 closedPendings 队首，写窗口闭合但不释放；peer 不得抢领，恢复后可原回合重试。
     const sidClosed = 'r12-p2-4-closed';
@@ -3169,7 +3151,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const root = join(userData, 'r13-p1-1-opaque-overlap');
     mkdirSync(root, { recursive: true });
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const seedVerifiedCreate = async (sid: string, target: string, toolCallId: string): Promise<void> => {
       await tracker.onTurnStart(sid, root);
       tracker.noteEdit(sid, target, root, {
@@ -3306,7 +3288,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     writeFileSync(first, 'base\n');
     writeFileSync(second, 'base\n');
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sidA = 'r13-p1-2-a';
     const sidB = 'r13-p1-2-b';
 
@@ -3366,7 +3348,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const root = join(userData, 'r13-p1-3-anonymous-e2');
     mkdirSync(root, { recursive: true });
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
 
     const openTarget = join(root, 'open-failed.txt');
     writeFileSync(openTarget, 'base\n');
@@ -3424,7 +3406,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const root = join(userData, 'r13-p2-owner-namespace');
     mkdirSync(root, { recursive: true });
     const tracker = new ChangeTracker();
-    const internal = tracker as unknown as TrackerInternals;
+    const internal = changeTrackerSeam(tracker);
     const sid = 'r13-p2-s1';
     const first = join(root, 'ws-fails.txt');
     const second = join(root, 'anon-fails.txt');

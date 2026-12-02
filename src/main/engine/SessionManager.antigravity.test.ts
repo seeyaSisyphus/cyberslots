@@ -11,6 +11,7 @@ import { antigravityCatalogKeyForSlot, rememberAntigravityCatalog } from './anti
 import {
   antigravityPoolViews,
   createTestLiveSession,
+  createTestSessionManager,
   hookMethod,
   sessionManagerSeam,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
@@ -1841,10 +1842,9 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
     });
 
-    vi.spyOn(
-      manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> },
-      'buildAdapter',
-    ).mockImplementation(async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1));
+    sessionManagerSeam(manager).setBuildAdapter(
+      async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1),
+    );
 
     const mountSession = (sid: string) => {
       const m: SessionMeta = { ...fakeMeta(sid), antigravityAccountSlot: 1, engineSessionId: `conv-${sid}-slot-1` };
@@ -1896,14 +1896,11 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
 
   it('瞬时重试链保留原始来源：定时 Cron 重试再遇配额仍禁切号，普通 auto 重试再遇配额正常自动切号', async () => {
     const retryEnabledSettings = () => ({
-      ...settings(),
+      antigravityAutoSwitch: true,
+      antigravityCliPath: antigravityCliPathOverride ?? join(state.dir, 'usage.cjs'),
       errorRetry: { enabled: true, maxAttempts: 2, initialDelayMs: 20, maxDelayMs: 50, jitterRatio: 0 },
     });
-    manager = new SessionManager(
-      { get: retryEnabledSettings } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, retryEnabledSettings).sm;
     const pool = antigravityAccountPool({
       rootDir: join(state.dir, 'antigravity'),
       cliPath: join(state.dir, 'usage.cjs'),
@@ -1953,10 +1950,9 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
     });
 
-    vi.spyOn(
-      manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> },
-      'buildAdapter',
-    ).mockImplementation(async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1));
+    sessionManagerSeam(manager).setBuildAdapter(
+      async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1),
+    );
 
     const mountSession = (sid: string) => {
       const m: SessionMeta = { ...fakeMeta(sid), antigravityAccountSlot: 1, engineSessionId: `conv-${sid}-slot-1` };
