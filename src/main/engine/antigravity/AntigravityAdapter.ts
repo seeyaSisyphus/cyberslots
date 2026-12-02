@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type {
   ClientSideConnection,
   ContentBlock,
@@ -308,7 +310,6 @@ export class AntigravityAdapter
     this.turnDriver.selfResumed = value;
   }
 
-  private elicitationCounter = 0;
   private readonly suppression: AntigravityTurnSuppression;
   private spawnedSkipPermissions = false;
   private pendingPermissionRespawn = false;
@@ -676,7 +677,7 @@ export class AntigravityAdapter
       markTurnVisibleOutput: () => {
         this.turnHasVisibleOutput = true;
       },
-      nextElicitationId: () => `elicitation-${++this.elicitationCounter}`,
+      nextElicitationId: () => `elicitation-${randomUUID()}`,
       settleQuestionsOnTurnEnd: (opts) => this.pipeline.settleQuestionsOnTurnEnd(opts),
     });
     this.commandsReady = new Promise<void>((resolve) => {

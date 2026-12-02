@@ -4200,6 +4200,15 @@
         "src/shared/planAnnotation.ts",
         "src/shared/subagentPresets.ts"
       ]
+    },
+    "754": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteService.approvalInvalidate.test.ts"
+      ],
+      "owner": [
+        "src/main/remote/remoteProjectionHelpers.ts"
+      ]
     }
   }
 }

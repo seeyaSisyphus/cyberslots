@@ -1645,3 +1645,38 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 ### 行为口诀
 
 **「先分流再开通道，就绪看单腿；提示词只给 Tip 与一键复制、绝不带真凭据；配对先探活再连，等授权别打断」**。
+
+---
+
+## 54. 手机端作答提问卡后立刻出现「问题 + 作答」回显卡：交互事件补发整窗重拉信号（2026-12-02，功能设计遗漏补齐 + 纯 bug 修复（BP-ENG-001）· 契约 754，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）
+
+### 54.1 用户诉求与现场
+
+- 两处反馈：① Antigravity 会话里模型问「根目录就剩 15 MB 了，怎么释放？」，桌面与手机**都没有弹提问卡**，顶栏挂着 `?`、流尾停在 `Waiting for approval`，用户手动点停止才解开；② 重启客户端后同一会话再问，手机弹卡了，但**作答后消息流里没有那张「AI 提问 → 我选了哪个」的回显卡**。
+- 桌面消息库（`messages/<sessionId>.json`）取证：前一天第 4 回合的三问 `elicitation-1:0` / `:1` / `:2` 已作答留存；第 6 回合与第 32 回合的新提问算出的 `requestId` 与它们**完全相同**，于是新卡被判「旧卡重放」丢弃，作答反而把十几小时前的旧卡 `answeredNote` / `resolvedAt` 就地改写。
+
+### 54.2 判据
+
+- **① 纯代码 bug（已登记 BP-ENG-001，不入功能列表）**：`AntigravityAdapter` 用实例字段 `elicitationCounter` 自增造提问流 id（`elicitation-1:0` …），适配器代重建即从 1 重计 —— 与**契约 326**「引擎自造提问 / 审批 requestId 必须每次造流唯一」的既有口径不符，属实现漂移。同进程重建时 `ApprovalTracker.recentlyResolved` 直接挡下新卡（两端都不弹）；重启后内存台账清空、卡片能弹，但落盘消息库里的旧卡仍按同 id 命中，折叠层丢弃新卡、作答覆盖旧卡（没有回显卡）。
+- **② 功能设计遗漏（本模块收口）**：手机端消息流的刷新触发源此前只覆盖 `thinking.delta` / `tool.upsert` / `plan.update` / `user.echo` / `session.noteAppended` 等，**未规划交互事件** —— `permission.request` / `permission.resolved` 只推 `approval.new` / `approval.resolved`（只动审批列表），不作整窗重拉。答案落盘后手机端要等下一次无关事件（工具行 / 思考 / 回合收尾）才拉得到那张已答 `ask_user` 回显卡；模型进入静默思考时，用户看到的就是「答完了什么都没发生」。
+
+### 54.3 改法
+
+- **提问流 id 跨代唯一（`src/main/engine/antigravity/AntigravityAdapter.ts`）**：删 `elicitationCounter`，`nextElicitationId` 改 `` `elicitation-${randomUUID()}` ``（多问仍在其后拼 `:${index}`，`__back__` 重开语义不变；与 claude / codex / dsh 的 `randomUUID` 口径对齐）。
+- **交互事件补发重拉信号（`src/main/remote/remoteProjectionHelpers.ts`）**：抽 `hasStreamTarget()`（`hasStreamConsumer` 优先，缺省退回 `isRemoteEventVisible`）与 `emitSessionInvalidate()`（`pushSessionInvalidate` 优先，缺省退回 `push('session.invalidate')`）；`permission.request` 在「新卡 / 合法 `reopen` 卡」以及「`tracker.add` 因可见性不收录但仍有流消费端（`sidechat`、赛马泳道）」时推重拉；`permission.resolved` 只要有流消费端就推。已收卡同 id 重放（`recentlyResolved` 挡下、`card === undefined`）与打开中同 id 原位升级（`duplicateSurface`）**不重复推**；归档会话不推。
+- **回显卡本体不动**：手机端 `QuestionRecordCard`（`mobile/src/components/TurnStats.tsx`，见 [04-113](04-113-mobile-approval-plan-review-and-implementation-state.md)）早就按 `answeredOptionId` / `answeredNote` 渲染「✓ 选项名 / Other: 原文 / 跳过」——缺的只是「作答后把最新落盘消息拉下来」这一个信号，故本次不在 UI 侧另加状态。
+
+### 54.4 测试
+
+- `src/main/engine/antigravity/AntigravityAdapter.test.ts`：新增契约 326 跨代重建用例（两个适配器实例 + 同一 `ApprovalTracker` + 同一折叠消息库：新卡照常收录、两张 `ask_user` 并存、旧卡 `answeredNote` / `resolvedAt` 不被改写）；既有 elicitation 用例改从事件读 `requestId` 并断言 `/^elicitation-[0-9a-f-]+:0$/`（多问同前缀、`__back__` 重开）。
+- 新建 `src/main/remote/remoteService.approvalInvalidate.test.ts`：可见会话新卡推 `approval.new` + `session.invalidate`；打开中重放不重复推；已决重放既不推 `approval.*` 也不推重拉；自由文本作答收卡推 `approval.resolved` + 重拉；`sidechat` 不推 `approval.*` 但推重拉；`archived` 全静默。
+- 一致性面同步：`test/conformance/capability.anchors.test.ts` / `capability.conformance.test.ts` 的 antigravity 提问锚点改为动态读取 `requestId`（不再钉字面 `elicitation-1:0`）。
+
+### 54.5 验证与待实测
+
+- 定向 `npx vitest run`（串行）**10 文件 / 263 例全绿**；`npx vitest run test/conformance/capability.anchors.test.ts -t "antigravity"` **13 例全绿**；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）**exit 0**；涉改 7 文件 `oxlint` **0 error**（全仓 `npm run lint` 只在另两个无关文件报基线外既定违规）。按契约 417 **未跑全量**。
+- **待用户实测**：桌面与手机都更新到本次构建 → 打开一个曾提问过的 Antigravity 会话（或在提问后重启客户端再恢复该会话）→ 让模型再 `ask_question`：两端都应弹出新卡；在手机端选一项或填 `Other:` 提交：当前回合消息流内**立即**出现「AI 提问 + 作答」回显卡，历史回合的旧提问卡内容不变。
+
+### 行为口诀
+
+**「提问卡的 id 不许按本代重数 —— 换一代就得换一个号；答案落盘了必须主动喊手机重拉，别等下一次工具行」**。

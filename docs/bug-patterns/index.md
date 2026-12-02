@@ -91,6 +91,7 @@
 | BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | ⚠️ 观察中 | 2026-12-01 |
 | BP-PROC-013 | 提交策略钩子用「暂存区 vs HEAD」取改动面，合并提交把上游继承的改动全算本次 | 1 | process | 合并态读 `MERGE_HEAD` 逐父 `merge-base --all` 判「上游单边干净继承」（暂存=父 ∧ 父改过 ∧ HEAD 未改）才豁免；evil merge / 双边 `--theirs` / criss-cross / unrelated 覆盖 / `--squash` 全拦，异常 fail-closed | ✅ selftest（`commit-msg.mjs --selftest` 21 组反例） | 2026-12-02 |
 | BP-UI-022 | 分通道冷却缺目标键时回落账户级字段，同号另一通道被误判 0% | 1 | ui | 有 `cooldowns` 映射只读 `cooldowns[channel]`（未命中即无冷却），仅无映射才回落 `cooldownUntil`；抽单一取冷却函数 | ✅ 契约 599 / 700 + 单测锚点（`antigravity.test.ts`、手机 `+` 菜单胶囊） | 2026-12-02 |
+| BP-ENG-001 | 合成 id 用适配器局部计数器，跨代重计后并进历史旧卡或静默不弹卡 | 2 | engine | 跨代复用同一 id 空间的合成 id 一律 `randomUUID`（toolCallId 走 `syntheticCardId`，提问流 flowId 同） | ✅ 契约 326 + R6 守卫 + 单测锚点（`AntigravityAdapter.test.ts` 跨代重建） | 2026-12-02 |
 
 ## 归档
 
@@ -98,7 +99,6 @@
 
 | ID | 症状 | 次数 | 归档日期 | 备注 |
 |---|---|---|---|---|
-| BP-ENG-001 | 合成 toolCallId 用局部计数器/墙钟，跨适配器代并进历史旧卡 | 1 | 2026-11-05 | R6 静态守卫（`toolCard.syntheticCardId(randomUUID)`）长期覆盖，2026-10-02 起未复发，不再占用活跃行 |
 | BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | 2026-11-03 | `hooks-guard` 静态门禁长期覆盖（2026-08-27 至今未复发），已由门禁永久拦截 |
 | BP-ENG-003 | stdio 行缓冲无上限/溢出策略漂移，畸形流撑爆堆或丢帧 | 1 | 2026-11-06 | 已由 `stdioLines` 统一行帧器 + 溢出审计长期覆盖；为保持活跃表 ≤30 提前归档 |
 | BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | 2026-11-10 | 适配器装配守卫（`as any` 构造拦截）长期覆盖（2026-10-30 起未复发）；为保持活跃表 ≤30 提前归档 |

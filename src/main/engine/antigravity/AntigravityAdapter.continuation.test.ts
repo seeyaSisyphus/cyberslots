@@ -1580,7 +1580,8 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     expect(of(h.events, 'turn.started')).toHaveLength(2);
     expect(of(h.events, 'thinking.delta').filter((e) => e.text === 'ASK_THOUGHT_ONCE')).toHaveLength(1);
     const req = of(h.events, 'permission.request')[0]!;
-    expect(req).toMatchObject({ requestId: 'elicitation-1:0', isQuestion: true });
+    expect(req).toMatchObject({ isQuestion: true });
+    expect(req.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
 
     h.adapter.answerPermission(req.requestId, 'continue');
     await waitFor(() => of(h.events, 'turn.ended').length === 2);

@@ -4,12 +4,15 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent } from '@shared/types';
+import { foldMessages } from '@shared/messageFold';
+import type { EngineEvent, EngineEventEnvelope, SessionMeta, UnifiedMessage } from '@shared/types';
 
+import { ApprovalTracker } from '../../remote/approvalTracker';
 import { compatAudit } from '../compatAudit';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { EngineSessionPipeline } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
+import { persistAskUserAnswer } from '../session/askUserPatch';
 import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
 import {
@@ -229,16 +232,22 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     await h.adapter.start();
     const turn = h.adapter.prompt('ask me');
     await waitFor(() => of(h.events, 'permission.request').length === 1);
-    expect(of(h.events, 'permission.request')[0]).toMatchObject({ requestId: 'elicitation-1:0', isQuestion: true });
-    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    const req0 = of(h.events, 'permission.request')[0]!;
+    expect(req0).toMatchObject({ isQuestion: true });
+    expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    const flowId = req0.requestId.slice(0, -2);
+    h.adapter.answerPermission(req0.requestId, 'safe');
     await waitFor(() => of(h.events, 'permission.request').length === 2);
+    expect(of(h.events, 'permission.request')[1]).toMatchObject({ requestId: `${flowId}:1`, isQuestion: true });
     expect(of(h.events, 'session.status').at(-1)?.status).toBe('awaiting');
-    h.adapter.answerPermission('elicitation-1:1', '__back__');
+    h.adapter.answerPermission(`${flowId}:1`, '__back__');
     await waitFor(() => of(h.events, 'permission.request').length === 3);
-    h.adapter.answerPermission('elicitation-1:0', 'fast');
+    expect(of(h.events, 'permission.request')[2]).toMatchObject({ requestId: req0.requestId, reopen: true });
+    h.adapter.answerPermission(req0.requestId, 'fast');
     await waitFor(() => of(h.events, 'permission.request').length === 4);
+    expect(of(h.events, 'permission.request')[3]).toMatchObject({ requestId: `${flowId}:1`, reopen: true });
     expect(of(h.events, 'session.status').at(-1)?.status).toBe('awaiting');
-    h.adapter.answerPermission('elicitation-1:1', undefined, '  keep spacing  ');
+    h.adapter.answerPermission(`${flowId}:1`, undefined, '  keep spacing  ');
     expect(of(h.events, 'session.status').at(-1)?.status).toBe('running');
     await turn;
     expect(of(h.events, 'session.status').at(-1)?.status).toBe('idle');
@@ -278,19 +287,20 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     await h.adapter.start();
     const turn = h.adapter.prompt('strict ask');
     await waitFor(() => of(h.events, 'permission.request').length === 1);
-    expect(of(h.events, 'permission.request')[0]).toMatchObject({
-      requestId: 'elicitation-1:0',
+    const req0 = of(h.events, 'permission.request')[0]!;
+    expect(req0).toMatchObject({
       isQuestion: true,
       allowFreeText: false,
     });
-    expect(() => h.adapter.answerPermission('elicitation-1:0', undefined, 'custom-mode')).toThrow(
+    expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    expect(() => h.adapter.answerPermission(req0.requestId, undefined, 'custom-mode')).toThrow(
       /不支持自由文本|free-text/i,
     );
     expect(of(h.events, 'permission.resolved')).toHaveLength(0);
     expect(h.requests().find((message) => message.id === 89 && message.result)).toBeUndefined();
 
     // 随后选合法枚举项 safe 正常完成
-    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    h.adapter.answerPermission(req0.requestId, 'safe');
     await turn;
     const response = h.requests().find((message) => message.id === 89 && message.result);
     expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'safe' } });
@@ -323,8 +333,10 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     await h.adapter.start();
     const turn = h.adapter.prompt('ask multi');
     await waitFor(() => of(h.events, 'permission.request').length === 1);
-    expect(of(h.events, 'permission.request')[0]).toMatchObject({ requestId: 'elicitation-1:0', isQuestion: true, multiSelect: true });
-    h.adapter.answerPermission('elicitation-1:0', ['fast', 'safe']);
+    const req0 = of(h.events, 'permission.request')[0]!;
+    expect(req0).toMatchObject({ isQuestion: true, multiSelect: true });
+    expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    h.adapter.answerPermission(req0.requestId, ['fast', 'safe']);
     await turn;
     expect(of(h.events, 'permission.resolved')[0]?.optionId).toEqual(['fast', 'safe']);
     const response = h.requests().find((message) => message.id === 88 && message.result);
@@ -346,16 +358,146 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     await h.adapter.start();
     const turn = h.adapter.prompt('ask me');
     await waitFor(() => of(h.events, 'permission.request').length === 1);
-    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    const req0 = of(h.events, 'permission.request')[0]!;
+    expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    const flowId = req0.requestId.slice(0, -2);
+    h.adapter.answerPermission(req0.requestId, 'safe');
     await waitFor(() => of(h.events, 'permission.request').length === 2);
+    const req1 = of(h.events, 'permission.request')[1]!;
+    expect(req1.requestId).toBe(`${flowId}:1`);
     // 旧卡 :0 已收卡；重复提交只能被幂等丢弃 —— 不得改写当前题（:1）或多发 resolved。
-    h.adapter.answerPermission('elicitation-1:0', 'fast');
+    h.adapter.answerPermission(req0.requestId, 'fast');
     expect(of(h.events, 'permission.resolved')).toHaveLength(1);
     expect(of(h.events, 'permission.request')).toHaveLength(2);
-    h.adapter.answerPermission('elicitation-1:1', undefined, 'note');
+    h.adapter.answerPermission(req1.requestId, undefined, 'note');
     await turn;
     const response = h.requests().find((message) => message.id === 90 && message.result);
     expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'safe', note: 'note' } });
+  });
+
+  it('契约 326：重建适配器实例后再次 elicitation 不撞号，ApprovalTracker 照常弹卡且历史 ask_user 回显卡不被覆盖', async () => {
+    const meta = { id: 'agy-recreate', archived: false, sidechat: false } as unknown as SessionMeta;
+    const liveTracker = new ApprovalTracker();
+    let messages: UnifiedMessage[] = [];
+    let tick = 0;
+
+    const consumeEvents = (events: EngineEvent[], startIndex: number, trackers: ApprovalTracker[]): number => {
+      for (let i = startIndex; i < events.length; i += 1) {
+        const ev = events[i]!;
+        messages = foldMessages(messages, ev, { now: () => 1_700_000_000_000 + (++tick) * 100 });
+        const env = { sessionId: meta.id, ts: Date.now(), event: ev } as EngineEventEnvelope;
+        for (const t of trackers) {
+          if (ev.type === 'permission.request') t.add(meta, env);
+          else if (ev.type === 'permission.resolved') t.remove(meta.id, ev.requestId);
+        }
+      }
+      return events.length;
+    };
+
+    const patchMessage = (messageId: string, updater: (m: UnifiedMessage) => UnifiedMessage): void => {
+      messages = messages.map((m) => (m.id === messageId ? updater(m) : m));
+    };
+
+    const makeQuestionHarness = (rpcId: number, questionTitle: string) =>
+      harness({
+        promptHandler: `
+          send({
+            jsonrpc: '2.0',
+            id: ${rpcId},
+            method: 'elicitation/create',
+            params: {
+              sessionId: state.sessionId,
+              toolCallId: 'call-ask-${rpcId}',
+              mode: 'form',
+              message: ${JSON.stringify(questionTitle)},
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  q1: {
+                    type: 'string',
+                    title: ${JSON.stringify(questionTitle)},
+                    oneOf: [{ const: '1', title: 'Option 1' }],
+                  },
+                  q1_other: {
+                    type: 'string',
+                    title: 'Other',
+                    description: 'Optional free-form answer to: ' + ${JSON.stringify(questionTitle)},
+                  },
+                },
+                required: ['q1'],
+              },
+            },
+          });
+        `,
+        responseHandler: `
+          if (message.id === ${rpcId} && message.result) {
+            result(lastPromptId, { stopReason: 'end_turn' });
+            continue;
+          }
+        `,
+      });
+
+    // 实例 1：Turn 1 提问并作答，在 liveTracker.recentlyResolved 与 messages 中留档
+    const h1 = makeQuestionHarness(101, 'First question?');
+    await h1.adapter.start();
+    const turn1 = h1.adapter.prompt('first');
+    await waitFor(() => of(h1.events, 'permission.request').length === 1);
+    let cursor1 = consumeEvents(h1.events, 0, [liveTracker]);
+    const req1 = of(h1.events, 'permission.request')[0]!;
+    expect(req1.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    expect(liveTracker.list().map((c) => c.requestId)).toEqual([req1.requestId]);
+
+    h1.adapter.answerPermission(req1.requestId, '1', 'first note');
+    await turn1;
+    cursor1 = consumeEvents(h1.events, cursor1, [liveTracker]);
+    persistAskUserAnswer(messages, patchMessage, req1.requestId, '1', 'first note');
+
+    expect(liveTracker.list()).toHaveLength(0);
+    const firstAskBefore = messages.find((m) => m.kind === 'ask_user' && m.requestId === req1.requestId);
+    expect(firstAskBefore).toMatchObject({ answeredOptionId: '1', answeredNote: 'first note' });
+    const firstResolvedAt = firstAskBefore?.kind === 'ask_user' ? firstAskBefore.resolvedAt : undefined;
+    expect(firstResolvedAt).toBeTypeOf('number');
+    await h1.cleanup();
+
+    // 实例 2：模拟 ACP 崩溃重启 / 应用重启后重建适配器，再次提问
+    const restartedTracker = new ApprovalTracker();
+    const h2 = makeQuestionHarness(102, 'Second question?');
+    await h2.adapter.start();
+    const turn2 = h2.adapter.prompt('second');
+    await waitFor(() => of(h2.events, 'permission.request').length === 1);
+    const req2 = of(h2.events, 'permission.request')[0]!;
+    expect(req2.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    expect(req2.requestId).not.toBe(req1.requestId);
+
+    let cursor2 = consumeEvents(h2.events, 0, [liveTracker, restartedTracker]);
+    // 1) 同进程重建（liveTracker.recentlyResolved 仍在）：必须正常弹出新卡
+    expect(liveTracker.list().map((c) => c.requestId)).toEqual([req2.requestId]);
+    // 2) 重启后新进程（restartedTracker）：同样正常弹出新卡
+    expect(restartedTracker.list().map((c) => c.requestId)).toEqual([req2.requestId]);
+    // 3) 折叠流中产生第二张独立 ask_user 卡
+    expect(messages.filter((m) => m.kind === 'ask_user')).toHaveLength(2);
+
+    h2.adapter.answerPermission(req2.requestId, undefined, 'second note');
+    await turn2;
+    cursor2 = consumeEvents(h2.events, cursor2, [liveTracker, restartedTracker]);
+    persistAskUserAnswer(messages, patchMessage, req2.requestId, undefined, 'second note');
+
+    const askCards = messages.filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'ask_user' }> => m.kind === 'ask_user',
+    );
+    expect(askCards).toHaveLength(2);
+    expect(askCards[0]).toMatchObject({
+      requestId: req1.requestId,
+      answeredOptionId: '1',
+      answeredNote: 'first note',
+      resolvedAt: firstResolvedAt,
+    });
+    expect(askCards[1]).toMatchObject({
+      requestId: req2.requestId,
+      answeredOptionId: '__note__',
+      answeredNote: 'second note',
+    });
+    expect(askCards[1]?.resolvedAt).toBeTypeOf('number');
   });
 
   it('自起接续：prompt 已 end_turn 后 agy 被后台任务唤醒继续推送，适配器接管为合成回合并可审批', async () => {
@@ -1143,14 +1285,18 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
       await waitFor(() => of(h.events, 'permission.request').length === 1);
       resumeSpy.mockClear();
 
+      const req0 = of(h.events, 'permission.request')[0]!;
+      expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+
       h.adapter.answerPermission('unknown-id', 'x');
       expect(resumeSpy).not.toHaveBeenCalled();
 
-      h.adapter.answerPermission('elicitation-1:0', 'x');
+      h.adapter.answerPermission(req0.requestId, 'x');
       await waitFor(() => of(h.events, 'permission.request').length === 2);
+      const req1 = of(h.events, 'permission.request')[1]!;
       expect(resumeSpy).not.toHaveBeenCalled();
 
-      h.adapter.answerPermission('elicitation-1:1', undefined, 'done');
+      h.adapter.answerPermission(req1.requestId, undefined, 'done');
       expect(resumeSpy).toHaveBeenCalledTimes(1);
       await turn;
     } finally {

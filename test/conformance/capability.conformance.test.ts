@@ -872,13 +872,14 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     }, async (h) => {
       const turn = h.adapter.prompt('ask me');
       await waitFor(() => of(h.events, 'permission.request').length === 1);
-      expect(of(h.events, 'permission.request')[0]).toMatchObject({
-        requestId: 'elicitation-1:0',
+      const req0 = of(h.events, 'permission.request')[0]!;
+      expect(req0).toMatchObject({
         isQuestion: true,
         title: 'Mode',
       });
-      expect(of(h.events, 'permission.request')[0]?.options?.some((option) => option.optionId === 'skip')).toBe(true);
-      h.adapter.answerPermission('elicitation-1:0', 'fast');
+      expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+      expect(req0.options?.some((option) => option.optionId === 'skip')).toBe(true);
+      h.adapter.answerPermission(req0.requestId, 'fast');
       await turn;
     });
   });

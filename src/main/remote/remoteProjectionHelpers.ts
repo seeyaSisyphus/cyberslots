@@ -23,6 +23,7 @@ import {
 } from '@shared/sessionRuntimeFold';
 import {
   isRemoteEventVisible,
+  isRemoteVisible,
   type PendingApproval,
   type RemoteQueueConsumedItem,
   type RemoteQueuedItem,
@@ -134,6 +135,17 @@ export interface RemoteEnvelopeHost {
   handleThinkingPromote?(sessionId: string, turnId: number): void;
   noteToolDivider(sessionId: string, turnId: number, toolCallId: string): boolean | void;
   dispatchApprovalPush(card: PendingApproval): void;
+}
+
+function hasStreamTarget(remote: RemoteEnvelopeHost, sessionId: string, meta: SessionMeta | undefined): boolean {
+  return remote.hasStreamConsumer
+    ? remote.hasStreamConsumer(sessionId, meta)
+    : Boolean(meta && isRemoteEventVisible(meta));
+}
+
+function emitSessionInvalidate(remote: RemoteEnvelopeHost, sessionId: string): void {
+  if (remote.pushSessionInvalidate) remote.pushSessionInvalidate(sessionId);
+  else remote.push('session.invalidate', { sessionId });
 }
 
 /** 处理单条桌面事件信封：更新 runtime 缓存、审批追踪器与流式/刷新推送。 */
@@ -292,6 +304,12 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
         remote.push('approval.new', card);
         if (!duplicateSurface) remote.dispatchApprovalPush(card);
       }
+      if (
+        (card !== undefined && !duplicateSurface) ||
+        ((!meta || !isRemoteVisible(meta)) && hasStreamTarget(remote, env.sessionId, meta))
+      ) {
+        emitSessionInvalidate(remote, env.sessionId);
+      }
       break;
     }
     case 'permission.resolved': {
@@ -299,6 +317,9 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       remote.notifications.markReadForRequest(env.sessionId, ev.requestId);
       const removed = remote.tracker.remove(env.sessionId, ev.requestId);
       if (removed) remote.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId, optionId });
+      if (hasStreamTarget(remote, env.sessionId, meta)) {
+        emitSessionInvalidate(remote, env.sessionId);
+      }
       break;
     }
     case 'plan.document': {

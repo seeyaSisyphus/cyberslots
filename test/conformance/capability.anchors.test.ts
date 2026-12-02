@@ -2227,20 +2227,22 @@ describe('锚点 · antigravity（ACP）', () => {
     await h.adapter.start();
     const turn = h.adapter.prompt('ask me');
     await waitFor(() => of(h.events, 'permission.request').length === 1);
-    expect(of(h.events, 'permission.request')[0]).toMatchObject({
-      requestId: 'elicitation-1:0',
+    const req0 = of(h.events, 'permission.request')[0]!;
+    expect(req0).toMatchObject({
       isQuestion: true,
       title: '(1/2) Mode',
     });
-    expect(of(h.events, 'permission.request')[0]?.options?.some((option) => option.optionId === 'skip')).toBe(true);
-    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    expect(req0.options?.some((option) => option.optionId === 'skip')).toBe(true);
+    h.adapter.answerPermission(req0.requestId, 'safe');
     await waitFor(() => of(h.events, 'permission.request').length === 2);
-    expect(of(h.events, 'permission.request')[1]).toMatchObject({
-      requestId: 'elicitation-1:1',
+    const req1 = of(h.events, 'permission.request')[1]!;
+    expect(req1).toMatchObject({
+      requestId: `${req0.requestId.slice(0, -2)}:1`,
       isQuestion: true,
       title: '(2/2) Instructions',
     });
-    h.adapter.answerPermission('elicitation-1:1', undefined, 'note');
+    h.adapter.answerPermission(req1.requestId, undefined, 'note');
     await turn;
   });
 
@@ -2259,7 +2261,9 @@ describe('锚点 · antigravity（ACP）', () => {
     await h.adapter.start();
     const turn = h.adapter.prompt('ask me');
     await waitFor(() => of(h.events, 'permission.request').length === 1);
-    h.adapter.answerPermission('elicitation-1:0', undefined, '  keep spacing  ');
+    const req0 = of(h.events, 'permission.request')[0]!;
+    expect(req0.requestId).toMatch(/^elicitation-[0-9a-f-]+:0$/);
+    h.adapter.answerPermission(req0.requestId, undefined, '  keep spacing  ');
     await turn;
     const response = h.requests().find((message) => message.id === 89 && message.result);
     expect(response?.result).toMatchObject({ action: 'accept', content: { note: '  keep spacing  ' } });
