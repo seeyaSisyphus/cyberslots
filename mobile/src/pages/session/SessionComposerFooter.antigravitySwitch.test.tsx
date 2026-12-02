@@ -843,4 +843,79 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     });
     expect(document.body.textContent).not.toContain('locked@example.com');
   });
+
+  it('Claude 通道冷却写有 cooldownUntil 时，切到 Gemini 模型胶囊仍展示 Gemini 5h/7d 余量而不误判 0%', async () => {
+    const now = Date.now();
+    const mixedCooldownPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 3,
+      queriedAt: now,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'slot1@example.com',
+          quota: {
+            queriedAt: now,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 0 },
+              { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
+              { channel: 'gemini', window: '5h', remainingFraction: 0.92 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.52 },
+            ],
+          },
+        },
+        {
+          slot: 3,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'pro3@example.com',
+          cooldownUntil: now + 60_000,
+          cooldowns: { thirdParty: now + 60_000 },
+          quota: {
+            queriedAt: now,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 0 },
+              { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.5 },
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.68 },
+            ],
+          },
+        },
+      ],
+    };
+
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accounts') return mixedCooldownPool;
+      return {};
+    });
+
+    const runtimeForModel = (current: string): SessionComposerFooterProps['runtime'] => ({
+      models: { current, available: ['gemini-4-neon', 'claude-opus-4-6'] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+    });
+
+    const geminiContainer = renderFooter(makeSession({ antigravityAccountSlot: 3, modelId: 'claude-opus-4-6' }), {
+      runtime: runtimeForModel('gemini-4-neon'),
+    });
+    await flushMicrotasks();
+
+    const geminiTrigger = Array.from(geminiContainer.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#3'),
+    );
+    expect(geminiTrigger?.querySelector('[data-account-pill-quota]')?.textContent).toBe('100%/68%');
+
+    const claudeContainer = renderFooter(makeSession({ antigravityAccountSlot: 3, modelId: 'claude-opus-4-6' }), {
+      runtime: runtimeForModel('claude-opus-4-6'),
+    });
+    await flushMicrotasks();
+
+    const claudeTrigger = Array.from(claudeContainer.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#3'),
+    );
+    expect(claudeTrigger?.querySelector('[data-account-pill-quota]')?.textContent).toBe('0%');
+  });
 });

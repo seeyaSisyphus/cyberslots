@@ -90,6 +90,7 @@
 | BP-UI-021 | 全选判定拿 `textContent` 比 `Selection.toString()`，多行 / 带胶囊时全选被判成部分选择、带图复制丢图 | 1 | ui | 全选只比**同一序列化函数**对输入框与选区克隆片段的输出（换行 / 胶囊 / nbsp 同口径）；禁跨 API 比文本 | ✅ 契约 740 + 单测 / 真实 Chromium 锚点 | 2026-12-01 |
 | BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | ⚠️ 观察中 | 2026-12-01 |
 | BP-PROC-013 | 提交策略钩子用「暂存区 vs HEAD」取改动面，合并提交把上游继承的改动全算本次 | 1 | process | 合并态读 `MERGE_HEAD` 逐父 `merge-base --all` 判「上游单边干净继承」（暂存=父 ∧ 父改过 ∧ HEAD 未改）才豁免；evil merge / 双边 `--theirs` / criss-cross / unrelated 覆盖 / `--squash` 全拦，异常 fail-closed | ✅ selftest（`commit-msg.mjs --selftest` 21 组反例） | 2026-12-02 |
+| BP-UI-022 | 分通道冷却缺目标键时回落账户级字段，同号另一通道被误判 0% | 1 | ui | 有 `cooldowns` 映射只读 `cooldowns[channel]`（未命中即无冷却），仅无映射才回落 `cooldownUntil`；抽单一取冷却函数 | ✅ 契约 599 / 700 + 单测锚点（`antigravity.test.ts`、手机 `+` 菜单胶囊） | 2026-12-02 |
 
 ## 归档
 

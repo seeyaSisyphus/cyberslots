@@ -845,6 +845,18 @@ export interface AntigravityChannelBadge {
   stale?: boolean;
 }
 
+/**
+ * 读取指定通道的有效 429 冷却截止时刻：
+ * 存在分通道 `cooldowns` 映射时严格按通道键读取（未命中的通道即为无冷却），
+ * 仅在完全无 `cooldowns` 时回落旧版账户级 `cooldownUntil`（避免单通道冷却误伤另一通道）。
+ */
+function antigravityChannelCooldownUntil(
+  account: Pick<AntigravityAccountView, 'cooldowns' | 'cooldownUntil'>,
+  channel: AntigravityQuotaChannel,
+): number | undefined {
+  return account.cooldowns ? account.cooldowns[channel] : account.cooldownUntil;
+}
+
 /** 归一化菜单入口胶囊要展示的百分比片段（无细分窗口或冷却时回落单值）。 */
 export function antigravityChannelBadgeWindows(
   badge: Pick<AntigravityChannelBadge, 'percent' | 'tone' | 'windows'>,
@@ -885,7 +897,7 @@ export function antigravityAccountChannelBadge(
     channel: AntigravityQuotaChannel,
     windows: readonly AntigravityChannelQuotaWindowSummary[],
   ): { percent: number; tone: AntigravityQuotaTone; windows?: AntigravityChannelBadgeWindow[] } => {
-    const cdUntil = account.cooldowns?.[channel] ?? account.cooldownUntil;
+    const cdUntil = antigravityChannelCooldownUntil(account, channel);
     if (typeof cdUntil === 'number' && cdUntil > now) {
       return { percent: 0, tone: 'err' };
     }
@@ -1001,7 +1013,7 @@ export function antigravityPoolQuotaSummary(
       );
       const rawMin = Math.min(...entries.map(([, v]) => v.percent));
       const statusBlocked = account.status === 'restricted' || account.status === 'auth-required';
-      const cdUntil = account.cooldowns ? account.cooldowns[channel] : account.cooldownUntil;
+      const cdUntil = antigravityChannelCooldownUntil(account, channel);
       const cooldownActive = typeof cdUntil === 'number' && cdUntil > now;
       const usable = !statusBlocked && !cooldownActive && rawMin > 0;
 

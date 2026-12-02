@@ -1875,6 +1875,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
           isolated: true,
           configured: true,
           status: 'ready',
+          cooldownUntil: now + 60_000,
           cooldowns: { thirdParty: now + 60_000 },
           quota: {
             queriedAt: now,
@@ -2034,6 +2035,23 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       percent: 72,
       tone: 'ok',
       windows: [{ window: '5h', percent: 72, tone: 'ok' }],
+    });
+    // 仅有另一通道冷却（cooldowns.thirdParty + 账户级 cooldownUntil）时，Gemini 通道不得误回落 Claude 的 cooldownUntil
+    const thirdPartyOnlyCooldown = wrap({
+      ...baseAccount,
+      cooldownUntil: now + 60_000,
+      cooldowns: { thirdParty: now + 60_000 },
+    });
+    expect(antigravityAccountChannelBadge(thirdPartyOnlyCooldown, 1, 'gemini-4-neon', now)).toEqual({
+      channel: 'gemini',
+      percent: 72,
+      tone: 'ok',
+      windows: [{ window: '5h', percent: 72, tone: 'ok' }],
+    });
+    expect(antigravityAccountChannelBadge(thirdPartyOnlyCooldown, 1, 'claude-opus-4-6', now)).toEqual({
+      channel: 'thirdParty',
+      percent: 0,
+      tone: 'err',
     });
 
     // >30m 进入参考缓存（stale: true）；>24h 不再误导展示（undefined）
