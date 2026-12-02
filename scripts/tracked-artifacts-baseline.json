@@ -1,10 +1,5 @@
 {
   "$comment": "仓库卫生门禁（scripts/verify-tracked-artifacts.mjs）基线：存量一次性散落物。只减不增 —— 新增违规一律被门禁拦下；存量按人工确认逐个 `git rm --cached`（保留磁盘文件）后，运行 `node scripts/verify-tracked-artifacts.mjs --update-baseline` 退出基线。",
   "generatedBy": "scripts/verify-tracked-artifacts.mjs --update-baseline",
-  "violations": [
-    {
-      "path": "scripts/probe-relay-health.mjs",
-      "rule": "oneshot-probe"
-    }
-  ]
+  "violations": []
 }

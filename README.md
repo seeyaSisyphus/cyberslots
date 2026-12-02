@@ -23,17 +23,27 @@
 
 - **8 Engines, Direct Local CLI** — Supports **Claude Code, Codex, Kimi Code, opencode, Oh My Pi (omp), Pi, DeepSeek Harness (DSH), and Antigravity (agy)**. Zero proxies — reuses your local CLI configs and auth, switches engines mid-chat with automatic context handover, and unifies MCP / Skill projection and CLI updates.
 - **Cross-Engine Subagents (XAgent) & Native Orchestration** — Any engine can spawn any other engine as a subagent via built-in MCP (live task cards, permission forwarding, worktree isolation, auto-return). Deep native UI for **Claude Workflows & Agent Teams**, **Kimi Tower + Inbox**, and **Antigravity Swarm Live Board** & **multi-account auto-failover**.
-- **Multi-Model Race** — Pit 2–3 models (even across different engines) against each other: read-only blind planning → cross-critique → judge synthesis with design traceability → build → independent audit with automatic fix loops.
-- **Full Mobile PWA Client** — Scan a QR code to run the entire desktop workbench from your phone (auto-switching LAN direct + self-hostable relay): launch sessions, approve tools with AI risk explanation, run Races, review diffs, edit code, merge worktrees, use voice input, and remotely view/control your desktop or browser.
-- **Dev Browser & Cross-Platform Computer Use** — Built-in frontend browser with action recording, inline page annotation, background tabs, and DevTools / Playwright MCP tools (Console, Network, Storage, Core Web Vitals trace, WCAG/SEO audit, visual diff, route mocking). Computer Use on **Windows, macOS & Linux** uses accessibility-tree targeting + pixel-diff verification for faster, lower-token automation.
+- **Multi-Model Race** — Pit 2–3 models (even across different engines) against each other: read-only blind planning → cross-rebuttal → judge synthesis with design traceability → build → independent audit with automatic fix loops and stage-by-stage cost breakdown.
+- **Full Mobile PWA Client** — Scan a QR code to run the entire desktop workbench from your phone (auto-switching LAN direct + self-hostable relay): launch sessions & Races, **live Steer mid-run**, approve tools with AI risk explanation, review diffs, edit code, merge worktrees, monitor PC load, and remotely view/control your desktop or browser.
+- **Dev Browser & Cross-Platform Computer Use** — Built-in frontend browser with action recording, inline region annotation, Console/Network capture straight to chat, and DevTools / Playwright MCP tools (CWV trace, WCAG/SEO audit, visual diff, route mocking). Computer Use on **Windows, macOS & Linux** uses accessibility-tree targeting + pixel-diff verification for faster, lower-token automation.
 - **Shadow Git & Worktree Isolation** — Out-of-repo Shadow Git snapshots every turn with zero `.git` pollution for one-click turn rollback (code, chat & prompt draft). Session-level Git Worktrees isolate parallel edits and merge cleanly back to your branch.
-- **IDE Workspace & Power Tools** — Built-in CodeMirror 6 editor, 3-mode Diff viewer, live HTML & auto-repaired Mermaid preview, **Mission Control**, Sidechat branching, queued prompts & live Steer, visual Cron automations, **SlotBot** desktop companion, and exact token / cache / `tok/s` / cost analytics (`$` / `¥`).
+- **IDE Workspace & Power Tools** — Built-in CodeMirror 6 editor, 3-mode Diff viewer, live HTML & auto-repaired Mermaid preview, **Mission Control** (with 1-click resume for interrupted tasks), Sidechat branching, queued prompts, visual Cron automations, **SlotBot** desktop companion, and exact token / cache / `tok/s` / cost analytics (`$` / `¥`).
 
 ## Screenshots
 
-### Desktop
+### Desktop (Light & Dark)
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-race-plans.png" alt="Multi-Model Race in Dark Mode" /><br />
+      <sub><strong>Multi-Model Race (Dark)</strong> — 3 engines side-by-side planning &amp; cross-rebuttal</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-browser-annotate.png" alt="Dev Browser and Inline Annotation" /><br />
+      <sub><strong>Dev Browser (Dark)</strong> — Region page annotation &amp; Network capture to chat</sub>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/desktop-mission-control.png" alt="Mission Control" /><br />
@@ -69,8 +79,26 @@
       <sub><strong>Cross-Engine Subagents</strong></sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-race.png" alt="Multi-Model Race" /><br />
-      <sub><strong>Multi-Model Race</strong></sub>
+      <img src="docs/images/mobile-race-launch.png" alt="Launch Multi-Model Race on Mobile" /><br />
+      <sub><strong>Launch Race</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-race-rebuttal.png" alt="Live Race Cross-Rebuttal on Mobile" /><br />
+      <sub><strong>Race Cross-Rebuttal</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-live-steer.png" alt="Live Steer Mid-Run on Mobile" /><br />
+      <sub><strong>Live Steer Mid-Run</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-diff.png" alt="Mobile Diff Viewer" /><br />
+      <sub><strong>Mobile Diff Viewer</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-worktree.png" alt="Worktree Merge" /><br />
+      <sub><strong>Worktree Merge</strong></sub>
     </td>
     <td align="center" width="25%">
       <img src="docs/images/mobile-usage.png" alt="Usage and Cost" /><br />
@@ -80,28 +108,68 @@
 </table>
 
 <details>
-  <summary><strong>More screenshots</strong> (Swarm Live Board, Mobile Diff, Worktree Merge, Automations)</summary>
+  <summary><strong>More screenshots</strong> (Race Audit &amp; Stats, Interrupted Resume, Browser Recording, Automations, Swarm, Mobile Editor &amp; PC Monitor)</summary>
   <br />
   <table>
     <tr>
-      <td align="center" width="33%">
-        <img src="docs/images/mobile-swarm.png" alt="Swarm Live Board" /><br />
-        <sub><strong>Swarm Live Board</strong></sub>
+      <td align="center" width="50%">
+        <img src="docs/images/desktop-race-audit.png" alt="Race Audit and Post-Race Cost Stats" /><br />
+        <sub><strong>Race Audit &amp; Cost Stats (Dark)</strong> — Independent audit &amp; stage breakdown</sub>
       </td>
-      <td align="center" width="33%">
-        <img src="docs/images/mobile-diff.png" alt="Mobile Diff Viewer" /><br />
-        <sub><strong>Mobile Diff Viewer</strong></sub>
+      <td align="center" width="50%">
+        <img src="docs/images/desktop-dark-resume.png" alt="1-Click Resume for Interrupted Tasks" /><br />
+        <sub><strong>1-Click Resume (Dark)</strong> — Recover interrupted tasks &amp; races</sub>
       </td>
-      <td align="center" width="33%">
-        <img src="docs/images/mobile-worktree.png" alt="Worktree Merge" /><br />
-        <sub><strong>Worktree Merge</strong></sub>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/images/desktop-browser-recording.png" alt="Browser Action Recording" /><br />
+        <sub><strong>Browser Action Recording</strong> — Multi-step capture sent to agent</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/images/desktop-automations.png" alt="Visual Automations" /><br />
+        <sub><strong>Visual Automations</strong> — Multi-chat scheduled &amp; manual workflows</sub>
       </td>
     </tr>
   </table>
-  <p align="center">
-    <img src="docs/images/desktop-automations.png" alt="Visual Automations" width="60%" /><br />
-    <sub><strong>Visual Automations</strong> — Multi-chat scheduled &amp; manual workflows</sub>
-  </p>
+  <table>
+    <tr>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-swarm.png" alt="Swarm Live Board" /><br />
+        <sub><strong>Swarm Live Board</strong></sub>
+      </td>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-race-audit.png" alt="Race Audit and Artifacts" /><br />
+        <sub><strong>Race Audit &amp; Artifacts</strong></sub>
+      </td>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-race-roles.png" alt="Hot-Swap Race Roles" /><br />
+        <sub><strong>Hot-Swap Race Roles</strong></sub>
+      </td>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-thinking.png" alt="Model and Thinking Effort" /><br />
+        <sub><strong>Model &amp; Thinking Effort</strong></sub>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-editor.png" alt="Mobile Code Editor" /><br />
+        <sub><strong>Mobile Code Editor</strong></sub>
+      </td>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-changes.png" alt="Session Changes on Mobile" /><br />
+        <sub><strong>Session Changes</strong></sub>
+      </td>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-pc-monitor.png" alt="Remote PC Load Monitor" /><br />
+        <sub><strong>PC Load Monitor</strong></sub>
+      </td>
+      <td align="center" width="25%">
+        <img src="docs/images/mobile-race.png" alt="Race Defaults Config" /><br />
+        <sub><strong>Race Defaults</strong></sub>
+      </td>
+    </tr>
+  </table>
 </details>
 
 ## Quick Start

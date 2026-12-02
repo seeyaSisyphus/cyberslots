@@ -107,6 +107,9 @@ coverage/
 # 已入库的存量由门禁的棘轮基线接管（见 docs/tracked-artifacts-cleanup.md）。
 .tmp-*
 .tmp_*
+.merge_file_*
+/index.js
+/dist*/
 # 测试用 Windows 盘符路径在 Linux 下误生成的 C:/ 目录（C:/dummy、C:/tmp/...）
 /C:/
 # shell 重定向写错文件描述符（`cmd 2> 1` 少个 &）落下的纯数字文件名

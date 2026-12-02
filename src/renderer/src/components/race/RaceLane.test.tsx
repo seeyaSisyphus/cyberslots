@@ -348,7 +348,7 @@ describe('RaceLane · 泳道内容区底部留白', () => {
       root.render(
         <RaceLane
           title="选手 C"
-          subtitle="Oh My Pi · provider-b/claude-opus-4-6 · xhigh"
+          subtitle="Oh My Pi · relay-a/claude-opus-4-6 · xhigh"
           badge="C"
           sessionId="sess-builder"
           running
@@ -358,7 +358,7 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     });
     const sub = container.querySelector('.pl-8.font-mono');
     expect(sub).not.toBeNull();
-    expect(sub?.textContent).toBe('Oh My Pi · provider-b/claude-opus-4-6 · xhigh');
+    expect(sub?.textContent).toBe('Oh My Pi · relay-a/claude-opus-4-6 · xhigh');
     // 确认副标题与右侧状态不在同一行容器里（避免横向挤压）
     expect(sub?.parentElement?.textContent).toContain('进行中');
     expect(sub?.previousElementSibling?.textContent).toContain('选手 C');

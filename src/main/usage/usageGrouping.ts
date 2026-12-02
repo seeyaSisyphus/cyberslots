@@ -41,9 +41,8 @@ interface FamilyRule {
  * 渠道规则（有序，首条命中）。**顺序是语义**：
  * - `wb/…` / `workbuddy/…` 必须排在 `deepseek-official/` 之前 ——
  *   `deepseek-official/wb/g:deepseek-flash` 实际是 WorkBuddy 国际（用户裁决）；
- * - **裸 `wb/…`（无 `g:` / `global:` / `cn:` 分段）归国内站**：该网关的模型名协议是
- *   「无 realm 前缀 → 默认 cn」（`gateway/resolve_model`），实测日志里裸名请求
- *   全部由 `realm=cn` 账号承接；旧实现把裸名兜底成国际，导致 opencode 的
+ * - **裸 `wb/…`（无 `g:` / `global:` / `cn:` 分段）归国内站**：WorkBuddy 模型名协议规定
+ *   无 realm 前缀默认国内站（`cn`）；旧实现把裸名兜底成国际，导致 opencode 的
  *   `wb/kimi-k3.1-pro`（裸名 = 国内站）被显示成 `wb/g:` 冒充国际（2026-11-11 用户报障）；
  * - `qoder/` / `trae/` 等显式前缀排在 `cantus` 家族规则之前 —— `trae/cantus`
  *   归 trae，只有裸 `cantus`（无前缀）才落到 qoder；

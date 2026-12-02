@@ -233,121 +233,6 @@
       "count": 1
     },
     {
-      "path": "scripts/_align-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_badge-align.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_confirm-integration-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_confirm-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_cron-align.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_cron-once-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_dbgdrawer-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_descender-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_img-ph-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_mc-align.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_netcap-probe.cjs",
-      "rule": "eslint(no-unused-vars)",
-      "count": 2
-    },
-    {
-      "path": "scripts/_netcap-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_relay-binary-smoke.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_select-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_stat-align.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_timepanel-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_toast-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_touch-scroll-debug.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_touch-scroll-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_ua-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/_ws-tip-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/check-template-status.mjs",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "scripts/chip15-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
       "path": "scripts/deploy-all.mjs",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -373,22 +258,7 @@
       "count": 2
     },
     {
-      "path": "scripts/oc-chip-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/pet-error-anim-probe.cjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
       "path": "scripts/phase0-verify.mjs",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/subagent-badge-probe.cjs",
       "rule": "typescript(no-floating-promises)",
       "count": 1
     },

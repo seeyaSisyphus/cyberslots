@@ -5,8 +5,8 @@
  * 全部纯函数测试：**绝不碰真实 `~/.dsh`**（`writeDshSessionLog` 的 `dshHome` 由每个
  * 用例指到临时目录；用例结束即删），不启动 Electron、不 spawn CLI、不连任何服务。
  *
- * 断言口径对齐：探针 `.dev/probe-dsh-synth.mjs`（文件级合成 + 暗号回忆 PASS）、
- * 真实 `~/.dsh/sessions/**` 的只读采样（slug 目录名 + 工具事件形状）、以及 dsh 源码
+ * 断言口径对齐：文件级合成与暗号回忆口径、
+ * `~/.dsh/sessions/**` 只读采样规则、以及 dsh 源码
  * （`format.ts` 的 projectKey/encodeSegment/isHeaderLine、`payload.ts` 的 SURFACE_TYPES
  * 与内容块白名单、`invariant.ts` 的 turn/step 关系）—— 逐条引用见 dshCodec.ts 文件头。
  */
@@ -117,13 +117,12 @@ async function eventsOf(messages: UnifiedMessage[], over: Partial<DshCodecContex
 }
 
 describe('dshProjectKey：cwd → 会话子目录名（与 dsh 源码 projectKey 逐字同款）', () => {
-  it('★ 真实 ~/.dsh/sessions 目录名逐条比对（本机只读采样的 ground truth）', () => {
-    // 这些是本机真实存在过的目录名（采样自 ~/.dsh/sessions 与探针隔离 home），
-    // 逐条断言 —— 算错任何一条都意味着 resume 找不到文件（历史凭空丢）。
+  it('★ 真实 ~/.dsh/sessions 目录名逐条比对（slug 编码规则）', () => {
+    // 覆盖 Windows 盘符、点号目录、多级分隔符与 worktree 命名，算错即会导致 resume 找不到文件。
     expect(dshProjectKey('C:\\Users\\user\\.codex')).toBe('--C-Users-user-.codex--');
-    expect(dshProjectKey('D:\\ai-agent\\cyberslots')).toBe('--D-ai-agent-cyberslots--');
-    expect(dshProjectKey('D:\\ai-agent\\cyberslots\\.dev\\_dsh-lab\\ws')).toBe(
-      '--D-ai-agent-cyberslots-.dev-_dsh-lab-ws--',
+    expect(dshProjectKey('D:\\work\\demo-app')).toBe('--D-work-demo-app--');
+    expect(dshProjectKey('D:\\work\\demo-app\\.dev\\_dsh-lab\\ws')).toBe(
+      '--D-work-demo-app-.dev-_dsh-lab-ws--',
     );
     expect(dshProjectKey('D:\\work\\demo-dsh')).toBe('--D-work-demo-dsh--');
     expect(dshProjectKey('C:\\Users\\user\\AppData\\Roaming\\CyberSlots\\worktrees\\4dba74da-cs-0909-uqaz')).toBe(

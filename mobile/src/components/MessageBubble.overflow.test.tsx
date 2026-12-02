@@ -19,8 +19,8 @@ describe('MessageBubble 防溢出断行', () => {
     const root = createRoot(host);
 
     const longError =
-      "会话启动失败: dsh web 提前退出 at resolveBaseSync (file:///D:/work/demo-dsh/node_modules/.pnpm/tsx@4.22.4/node_modules/tsx/dist/CqMfTiWi.mjs:2:8745)\n" +
-      "at resolveDirectorySync (file:///D:/work/demo-dsh/node_modules/.pnpm/tsx@4.22.4/node_modules/tsx/dist/CqMfTiWi.mjs:2:9958)\n" +
+      "会话启动失败: dsh web 提前退出 at resolveBaseSync (file:///D:/work/demo-app/node_modules/.pnpm/tsx@4.22.4/node_modules/tsx/dist/CqMfTiWi.mjs:2:8745)\n" +
+      "at resolveDirectorySync (file:///D:/work/demo-app/node_modules/.pnpm/tsx@4.22.4/node_modules/tsx/dist/CqMfTiWi.mjs:2:9958)\n" +
       "{ code: 'ERR_MODULE_NOT_FOUND' } Node.js v24.20.0";
 
     const errorMsg: RemoteMessage = {

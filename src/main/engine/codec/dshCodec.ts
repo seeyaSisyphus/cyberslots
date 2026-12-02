@@ -10,11 +10,11 @@
  * 文本种子，而是合成**目标引擎自己的会话文件**，让引擎把历史当自己的真回合读。
  *
  * 格式事实来源（逐条标注出处，**先读真实样本再写，不照抄别的引擎的形状**）：
- *   ① 探针 `.dev/probe-dsh-synth.mjs`（文件级合成 + 暗号回忆 PASS）—— **可直接依赖**；
- *   ② 真实 `~/.dsh/sessions/**` 的**只读**采样（本机 dsh 0.1.6-alpha.1 会话，含
+ *   ① 文件级合成探针（暗号回忆 PASS）—— **可直接依赖**；
+ *   ② `~/.dsh/sessions/**` 的**只读**采样（dsh 0.1.6-alpha.1 会话，含
  *      1424 帧 / 2389 事件的完整工具回合日志）—— 用于复核 slug（projectKey）规则
  *      与工具事件形状；
- *   ③ dsh 源码（`D:\work\demo-dsh`）—— 用于解释「为什么」，逐条引用：
+ *   ③ 上游 `deepseek-ai/deepseek-harness` 源码 —— 用于解释「为什么」，逐条引用：
  *      · `packages/session/session-persistence-jsonl/src/format.ts`（`projectKey` /
  *        `encodeSegment` / `isHeaderLine` / `scanZstdFrames`）；
  *      · `packages/session/session-format-v2-to-v3/src/payload.ts`（`SURFACE_TYPES` /

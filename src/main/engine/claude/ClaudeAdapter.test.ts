@@ -2561,7 +2561,7 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
   });
 
   it('★ 挂起态用户停止：引擎对 interrupt 零响应 → 短宽限杀树、按 interrupted 收尾', async () => {
-    // 2026-09-28 真机事故（会话 sess-sample-1）：后台 bash 轮询任务挂起后连续两次点停止，
+    // 2026-09-28 实测回归（会话 sess-sample-1）：后台 bash 轮询任务挂起后连续两次点停止，
     // CLI 对 interrupt 零帧零收尾（transcript 不再更新），UI 只能干等 30 分钟看门狗。
     // 本锚点锁死修复：宽限内没有收尾就杀进程树，exit 按 interrupted 收尾（不报错误）。
     vi.useFakeTimers();
