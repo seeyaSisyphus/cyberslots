@@ -12,7 +12,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -43,7 +43,7 @@ afterAll(() => {
 
 /** 临时目录里造一个「假 Pi 包」：cli.js 把收到的 argv 原样打回 stdout。 */
 function makeFakePi(): { dir: string; cliJs: string } {
-  const dir = mkdtempSync(join(tmpdir(), 'cs-pi-shim-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cs-pi-shim-')));
   const cliJs = join(dir, 'node_modules', ...PI_NPM_PACKAGE.split('/'), 'dist', 'bundle', 'cli.js');
   mkdirSync(join(cliJs, '..'), { recursive: true });
   writeFileSync(cliJs, "process.stdout.write(JSON.stringify(process.argv.slice(2)) + '\\n');\n", 'utf8');
@@ -124,7 +124,7 @@ describe('resolvePi · shim 解析（契约 408，不经 shell）', () => {
   });
 
   it('pnpm 形态（%~dp0\\..\\lib\\node_modules）与 PowerShell（$basedir）也能解析', () => {
-    const base = mkdtempSync(join(tmpdir(), 'cs-pi-pnpm-'));
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'cs-pi-pnpm-')));
     try {
       const cliJs = join(base, 'lib', 'node_modules', ...PI_NPM_PACKAGE.split('/'), 'dist', 'bundle', 'cli.js');
       mkdirSync(join(cliJs, '..'), { recursive: true });

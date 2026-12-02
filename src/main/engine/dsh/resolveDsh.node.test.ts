@@ -11,7 +11,7 @@
  * `--version` 报的是 Electron 自身版本（44.5.1 / 旧版 33.x），绝不能当 Node 版本。
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -136,7 +136,12 @@ describe('resolveDshCliForUpdate · 升级锚定的形态判定', () => {
     const binDir = join(root, 'bin');
     mkdirSync(binDir, { recursive: true });
     const fakeNode = join(root, process.platform === 'win32' ? 'node.exe' : 'node');
-    writeFileSync(fakeNode, '');
+    if (process.platform === 'win32') {
+      copyFileSync(process.execPath, fakeNode);
+    } else {
+      writeFileSync(fakeNode, "#!/bin/sh\nprintf '%s\\n' '22.14.0'\nexit 0\n", 'utf8');
+      chmodSync(fakeNode, 0o755);
+    }
 
     try {
       let bareCmd: string;

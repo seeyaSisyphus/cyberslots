@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 
@@ -90,7 +90,12 @@ describe('resolveAntigravity', () => {
       const dir = mkdtempSync(join(tmpdir(), 'agy-node-env-'));
       dirs.push(dir);
       const nodeBin = join(dir, process.platform === 'win32' ? 'node.exe' : 'node');
-      writeFileSync(nodeBin, '');
+      if (process.platform === 'win32') {
+        copyFileSync(process.execPath, nodeBin);
+      } else {
+        writeFileSync(nodeBin, "#!/bin/sh\nprintf '%s\\n' '22.14.0'\nexit 0\n", 'utf8');
+        chmodSync(nodeBin, 0o755);
+      }
       process.env.AGY_NODE = nodeBin;
       clearSystemNodeCache();
       const jsFile = join(dir, 'node_modules', 'agy-cli', 'dist', 'agy.cjs');

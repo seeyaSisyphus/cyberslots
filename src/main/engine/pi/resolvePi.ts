@@ -169,8 +169,12 @@ function findSiblingCliJs(
 
 /** 系统 Node + JS 入口（Pi 1.4 要求 Node ≥22.19；Electron 内置 Node 不可用）。 */
 function nodeSpec(jsPath: string, entry: string, timeoutMs?: number): ResolvedEntry {
-  const node = resolveSystemNode('PI_NODE');
+  const startedAt = Date.now();
+  const node = resolveSystemNode('PI_NODE', timeoutMs);
   if (!node) {
+    if (timeoutMs !== undefined && Date.now() - startedAt >= timeoutMs) {
+      throw new NodeVersionProbeTimeout();
+    }
     throw new Error(
       L(
         `Pi 需要 Node.js ≥ 22.19.0，但本机未找到系统 Node（可用环境变量 PI_NODE 指定）。请安装 Node 22+ 后重试。`,
@@ -178,7 +182,8 @@ function nodeSpec(jsPath: string, entry: string, timeoutMs?: number): ResolvedEn
       ),
     );
   }
-  assertNodeVersion(node, timeoutMs);
+  const leftMs = timeoutMs !== undefined ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : undefined;
+  assertNodeVersion(node, leftMs);
   return { command: node, args: [jsPath], label: `node ${jsPath}`, installType: 'npm', entry };
 }
 

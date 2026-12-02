@@ -12,7 +12,7 @@
  * 「探测成功」（装了但探测抖动/超时也要如实显示为已安装）。
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, win32 } from 'node:path';
 
@@ -181,7 +181,12 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
     mkdirSync(dirname(jsEntry), { recursive: true });
     writeFileSync(jsEntry, '#!/usr/bin/env node\n');
     const fakeNode = join(home, process.platform === 'win32' ? 'node.exe' : 'node');
-    writeFileSync(fakeNode, '');
+    if (process.platform === 'win32') {
+      copyFileSync(process.execPath, fakeNode);
+    } else {
+      writeFileSync(fakeNode, "#!/bin/sh\nprintf '%s\\n' '22.14.0'\nexit 0\n", 'utf8');
+      chmodSync(fakeNode, 0o755);
+    }
 
     process.env.OPENCODE_NODE = fakeNode;
     process.env.ELECTRON_RUN_AS_NODE = '1';

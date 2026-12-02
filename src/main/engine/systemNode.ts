@@ -23,6 +23,7 @@ export interface SystemNodeLookupOptions {
   fileExists?: (path: string) => boolean;
   readDir?: (path: string) => string[];
   probeVersion?: (path: string) => boolean;
+  probeTimeoutMs?: number;
   customEnvVar?: string;
 }
 
@@ -42,6 +43,7 @@ function defaultProbeNodeVersion(candidate: string, timeoutMs = NODE_PROBE_TIMEO
   const proc = spawnSync(candidate, ['-p', 'process.versions.node'], {
     encoding: 'utf8',
     timeout: Math.max(1, Math.min(NODE_PROBE_TIMEOUT_MS, timeoutMs)),
+    killSignal: 'SIGKILL',
     stdio: ['ignore', 'pipe', 'ignore'],
     windowsHide: true,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
@@ -62,24 +64,40 @@ function defaultProbeNodeVersion(candidate: string, timeoutMs = NODE_PROBE_TIMEO
  * 或 dsh 源码树模式要求 Node ≥24.9，0.2.1-rc.2 起根 engines 收窄）在 Electron 内置的老版本 Node（如 Electron 33 的 Node 20.18）
  * 下会因缺少新原生 API 产生 SyntaxError/Crash 并瞬间断开 ACP 连接，必须由系统独立安装的现代 Node 运行。
  */
-function sameExecutable(a: string, b: string): boolean {
-  try {
-    return pathKeyOf(realpathSync.native(a)) === pathKeyOf(realpathSync.native(b));
-  } catch {
-    return pathKeyOf(a) === pathKeyOf(b);
-  }
+function canonicalComparable(p: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') return pathKeyOf(p);
+  // POSIX 候选即使运行在 Windows 测试宿主上，也必须按 POSIX 大小写敏感、`/` 分隔符比较。
+  const cleaned = p.replace(/\/+$/, '') || '/';
+  return cleaned.startsWith('/') ? posix.resolve(cleaned) : posix.normalize(cleaned);
 }
 
-export function resolveSystemNode(customEnvVar?: string): string | undefined {
+function sameExecutable(a: string, b: string, platform: NodeJS.Platform): boolean {
+  if ((process.platform === 'win32') === (platform === 'win32')) {
+    try {
+      return canonicalComparable(realpathSync.native(a), platform) === canonicalComparable(realpathSync.native(b), platform);
+    } catch {
+      return canonicalComparable(a, platform) === canonicalComparable(b, platform);
+    }
+  }
+  return canonicalComparable(a, platform) === canonicalComparable(b, platform);
+}
+
+export function resolveSystemNode(customEnvVar?: string, probeTimeoutMs?: number): string | undefined {
   const now = Date.now();
-  const cacheKey = customEnvVar ?? '';
+  const envVal = customEnvVar ? (process.env[customEnvVar]?.trim() ?? '') : '';
+  const cacheKey = customEnvVar ? `${customEnvVar}=${envVal}` : '';
   if (cachedNode?.key === cacheKey && now - cachedNode.at < SYSTEM_NODE_CACHE_TTL_MS) {
     if (cachedNode.value === null || defaultIsExecutableFile(cachedNode.value, process.platform)) {
       return cachedNode.value ?? undefined;
     }
   }
-  const found = findSystemNode({ customEnvVar });
-  cachedNode = { value: found, at: now, key: cacheKey };
+  const found = findSystemNode({
+    customEnvVar,
+    ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
+  });
+  if (found !== null || probeTimeoutMs === undefined) {
+    cachedNode = { value: found, at: now, key: cacheKey };
+  }
   return found ?? undefined;
 }
 
@@ -102,20 +120,24 @@ export function findSystemNode(options: SystemNodeLookupOptions = {}): string | 
   const ops = platform === 'win32' ? win32 : posix;
   const exe = platform === 'win32' ? 'node.exe' : 'node';
   const startedAt = Date.now();
+  const budgetMs =
+    options.probeTimeoutMs !== undefined
+      ? Math.max(1, Math.min(MAX_PROBE_BUDGET_MS, options.probeTimeoutMs))
+      : MAX_PROBE_BUDGET_MS;
   let probesUsed = 0;
   const usable = (candidate: string, allowExplicitSelf = false): boolean => {
-    if (!allowExplicitSelf && sameExecutable(candidate, execPath)) return false;
+    if (!allowExplicitSelf && sameExecutable(candidate, execPath, platform)) return false;
     if (options.fileExists) {
       if (!options.fileExists(candidate)) return false;
       return options.probeVersion ? options.probeVersion(candidate) : true;
     }
     if (!defaultIsExecutableFile(candidate, platform)) return false;
-    if (probesUsed >= MAX_PROBE_COUNT || Date.now() - startedAt >= MAX_PROBE_BUDGET_MS) {
+    if (probesUsed >= MAX_PROBE_COUNT || Date.now() - startedAt >= budgetMs) {
       return false;
     }
     probesUsed += 1;
     if (options.probeVersion) return options.probeVersion(candidate);
-    return defaultProbeNodeVersion(candidate, MAX_PROBE_BUDGET_MS - (Date.now() - startedAt));
+    return defaultProbeNodeVersion(candidate, budgetMs - (Date.now() - startedAt));
   };
 
   if (options.customEnvVar) {

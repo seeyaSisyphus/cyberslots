@@ -125,6 +125,9 @@ export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatal
   let cliIdentity: string;
   try {
     cliIdentity = piCliIdentity(opts.explicitPath, { timeoutMs: remaining() });
+    if (remaining() <= 0) {
+      throw new NodeVersionProbeTimeout();
+    }
   } catch (err) {
     const timedOut = err instanceof NodeVersionProbeTimeout || remaining() <= 0;
     if (timedOut) {

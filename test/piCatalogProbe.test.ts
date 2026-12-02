@@ -18,17 +18,20 @@ import { FakePiChannel, PI_TEST_MODELS } from '../src/main/engine/pi/fixtures/fa
 import type { PiChannel, PiTransportOptions } from '../src/main/engine/pi/PiTransport';
 import type { PiResponseFrame } from '../src/main/engine/pi/piProtocol';
 import { clearPiCatalog, getPiCatalog, rememberPiCatalog, setPiCatalogAuthority } from '../src/main/engine/pi/piCatalog';
+import { clearSystemNodeCache } from '../src/main/engine/systemNode';
 import { piCliIdentity, piModelViews } from '../src/main/engine/pi/resolvePi';
 import { PI_CATALOG_PROBE_ARGS, piCatalogSnapshotFromProbe, resetPiCatalogProbe, warmPiCatalog } from '../src/main/engine/pi/piCatalogProbe';
 
 let cwd = '';
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'cs-pi-catalog-test-'));
+  clearSystemNodeCache();
   clearPiCatalog();
   resetPiCatalogProbe();
 });
 afterEach(() => {
   rmSync(cwd, { recursive: true, force: true });
+  clearSystemNodeCache();
   clearPiCatalog();
   resetPiCatalogProbe();
 });
