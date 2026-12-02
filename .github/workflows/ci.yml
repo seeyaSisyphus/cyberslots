@@ -21,11 +21,10 @@
 #   于是 CI 照常跑、失败照常红、但拦不住合并；连续 2 周绿后把它勾成 required 即可，
 #   一行 YAML 都不用改，聚合判定逻辑在灰度期就已经被真实失败验证过了。
 #
-# ⚠️ lockfile 私服残留：package-lock.json 里有 114 条 tarball 指向某个内网私服
-#   （形如 http://<PRIVATE_REGISTRY_HOST>:<PORT>，历史遗留）。GitHub runner 到不了该地址，原样 `npm ci`
-#   会 ECONNRESET/502 挂在第一步。npm 的 replace-registry-host=always 会把 lock 里的
-#   host 段整体改写成 --registry 指定的源，两条必须成对出现。这一组只作用于本次 runner
-#   的安装过程，不改仓库里的 lockfile。（与 release.yml 的 NPM_CI_FLAGS 同源）
+# ⚠️ lockfile 源重写：package-lock.json 中部分 tarball 指向国内镜像源（npmmirror）。
+#   为避免境外 GitHub runner 下载延迟或抖动，npm 的 replace-registry-host=always
+#   会在安装时把 lock 里的 host 段统一重写为 --registry 指定的官方源，两条必须成对出现。
+#   这一组只作用于本次 runner 的安装过程，不改仓库里的 lockfile。（与 release.yml 的 NPM_CI_FLAGS 同源）
 name: CI
 
 on:

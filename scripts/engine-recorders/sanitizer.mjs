@@ -92,6 +92,8 @@ const BODY_KEYS = new Set(
     'customanswer',
     'answer',
     'partialargs',
+    'arguments',
+    'argumentsdelta',
     'intent',
     'before',
     'after',

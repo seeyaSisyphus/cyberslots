@@ -75,7 +75,7 @@ const CREDENTIAL_RE = new RegExp(
     String.raw`\bAKIA[0-9A-Z]{16}\b`,
     String.raw`\bxox[baprs]-[A-Za-z0-9-]{30,}`,
     String.raw`\bAIza[0-9A-Za-z_-]{35,}`,
-    String.raw`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,400}?[A-Za-z0-9+/]{64,}`,
+    String.raw`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,2000}?[A-Za-z0-9+/]{64,}`,
     String.raw`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{32,}`,
   ].join('|'),
   'gu',
@@ -138,7 +138,7 @@ export const RULE_NAMES = Object.freeze([
   'phone',
 ]);
 
-function isPlaceholderUser(name) {
+export function isPlaceholderUser(name) {
   const lower = name.toLowerCase();
   return PLACEHOLDER_USERS.has(lower) || lower.startsWith('.') || name.startsWith('<');
 }
@@ -422,6 +422,7 @@ function selftest() {
       ['public-endpoint', '{"relay":"https://203.0.113.9.sslip.io"}', { isPublicIp: () => true }],
       ['credential', `{"key":"sk-${'a'.repeat(40)}"}`],
       ['credential', `-----BEGIN RSA PRIVATE KEY-----\n${'MIIEow'.repeat(20)}\n-----END RSA PRIVATE KEY-----`],
+      ['credential', `-----BEGIN PRIVATE KEY-----\n${'A'.repeat(450)}\n${'MIIEow'.repeat(20)}\n-----END PRIVATE KEY-----`],
       ['secret-literal', `const HOST_SECRET = '${'abcd'.repeat(14)}';`],
       ['phone', `{"tel":"139${'12345678'}"}`],
     ];

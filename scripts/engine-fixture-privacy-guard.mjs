@@ -31,6 +31,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isPlaceholderUser } from './repo-pii-guard.mjs';
 
 const ROOT = process.cwd();
 const SNAPSHOTS = join(ROOT, 'test', 'snapshots');
@@ -40,8 +41,12 @@ const FIXTURE_FILES = new Set(['wire.jsonl', 'snapshot.json', 'expected.json', '
 /** 规则表：name → 正则。顺序只在报告里影响可读性，不影响判定（全部规则都跑）。 */
 export const RULES = Object.freeze({
   'home-path': /(?:\/(?:home|Users|root)\/|[A-Za-z]:(?:\\\\?|\/)Users(?:\\\\|\/))[A-Za-z0-9._-]+/g,
+  'home-slug': /(?<![A-Za-z0-9])-(?:home|Users)-([A-Za-z0-9._]+)-(?=[A-Za-z0-9._-]+)/gu,
   'api-key':
     /\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|gh[pou]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{16,})\b/g,
+  jwt: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{32,}\b/gu,
+  'secret-literal':
+    /(?:secret|token|password|passwd|api[_-]?key|apikey|auth)[^\n]{0,20}[=:]\s*['"]([0-9a-fA-F]{40,128})['"]/giu,
   bearer: /Bearer\s+(?!<)[A-Za-z0-9._~+/-]{12,}=*/gi,
   pem: /-----BEGIN\s+[A-Z0-9 ]+-----/gi,
   email: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g,
@@ -76,6 +81,7 @@ export function scanText(text) {
     pattern.lastIndex = 0;
     for (const match of text.matchAll(pattern)) {
       const value = match[0];
+      if (rule === 'home-slug' && isPlaceholderUser(match[1])) continue;
       if (rule === 'public-ip' && isNonPublicIpv4(value)) continue;
       findings.push({ rule, masked: mask(value), index: match.index ?? 0 });
     }
@@ -161,17 +167,20 @@ function selftest() {
   try {
     check('干净夹具不误报（私网/回环 IP / 占位符 / 版本号）', scan(
       '{"host":"127.0.0.1","lan":"192.168.1.25","corp":"10.2.3.4","vpc":"172.16.0.8","link":"169.254.1.2","port":45231,"text":"<text:length=12>","version":"2.2.7","tmp":"<tmp>/x"}\n' +
-        '{"cwd":"<cwd>","home":"<home>","authorization":"Bearer <redacted>"}\n',
+        '{"cwd":"<cwd>","home":"<home>","slug":"-home-user-ai-agent-","authorization":"Bearer <redacted>"}\n',
     ).length === 0);
     const cases = [
       ['home-path', '{"cwd":"/home/alice/project"}'],
       ['home-path', '{"cwd":"/root/.config/app"}'],
       ['home-path', '{"cwd":"C:/Users/alice/project"}'],
+      ['home-slug', `{"slug":"-home-${'demo' + 'acct'}-ai-agent-"}`],
       ['api-key', '{"key":"sk-abcdefghijklmnopqrstuvwx"}'],
       ['api-key', '{"gh":"gho_abcdefghijklmnopqrstuvwx"}'],
       ['api-key', '{"pat":"github_pat_abcdefghijklmnopqrstuvwx"}'],
       ['api-key', '{"g":"AIzaSyDummyKeyValue1234567890abcdefghi"}'],
       ['api-key', '{"gl":"glpat-abcdefghijklmnopqrst"}'],
+      ['jwt', `{"jwt":"eyJhbGciOiJIUzI1NiJ9.${'a'.repeat(16)}.${'b'.repeat(34)}"}`],
+      ['secret-literal', `{"secret":"${'abcd'.repeat(12)}"}`],
       ['bearer', '{"authorization":"bearer abcdefghijklmnop"}'],
       ['pem', '-----begin rsa private key-----'],
       ['pem', '-----BEGIN OPENSSH PRIVATE KEY-----'],

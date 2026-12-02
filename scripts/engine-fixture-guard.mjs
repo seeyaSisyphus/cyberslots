@@ -73,17 +73,17 @@ export function resolveBaseRef(root, base) {
   if (ref === undefined) ref = readBaselineBase(root);
   if (ref === undefined) {
     try {
-      git(root, ['rev-parse', '--verify', '--quiet', 'origin/main']);
+      git(root, ['rev-parse', '--verify', '--quiet', 'origin/main^{commit}']);
       ref = 'origin/main';
     } catch {
       return undefined;
     }
   }
   try {
-    git(root, ['rev-parse', '--verify', '--quiet', ref]);
+    git(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
   } catch {
     try {
-      git(root, ['rev-parse', '--verify', '--quiet', 'origin/main']);
+      git(root, ['rev-parse', '--verify', '--quiet', 'origin/main^{commit}']);
       ref = 'origin/main';
     } catch {
       throw new Error(`基线 ${ref} 不在本地历史里，且没有 origin/main（CI 请 fetch --unshallow）`);
@@ -439,7 +439,16 @@ export function runSelftest() {
     writeBaseline(dir, 'selftest：前移到含违规的提交，验证不再追溯');
     out = evaluate({ changed: collectChangedFiles({ root: dir }) });
     assert(out.violations.length === 0, '基线前移后历史提交不应再被判红');
-    // 基线回退/非法前移必须被拒：把基线改成一个不在历史里的 sha，前移校验应抛错。
+    // 基线回退/非法前移必须被拒：把基线改成一个不在历史里的 sha，前移校验应抛错，且 resolveBaseRef 也不得盲认不存在的 40 位 hex。
+    const missingSha = 'deadbeef'.repeat(5);
+    let missingRefRejected = false;
+    try {
+      resolveBaseRef(dir, missingSha);
+    } catch {
+      missingRefRejected = true;
+    }
+    assert(missingRefRejected, 'resolveBaseRef 不得把不存在的 40 位 hex SHA 当成有效提交');
+
     writeFileSync(join(dir, BASELINE_FILE), `${JSON.stringify({ base: '0'.repeat(40) })}\n`, 'utf8');
     let refused = false;
     try {

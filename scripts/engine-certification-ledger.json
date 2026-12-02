@@ -1184,7 +1184,7 @@
         "subagent",
         "todowrite"
       ],
-      "evidenceSha256": "80fffe105cc498418c99f4b7c5aa2c1ce7ec4cc6a8de288e9aefa6dac2b70a30",
+      "evidenceSha256": "fed4eeeb13692cf9750df0e400204026f1844c5d915339268cd1f09f268c8136",
       "recordedAt": "2026-11-24T01:50:26.345Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
@@ -1254,7 +1254,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "d66aecd7d29ec583d4e72b723d9b098bc2ce5403d9833d83f69a8459612efccf",
+      "evidenceSha256": "81043750e7a12ee2a9e8829ba4632346ada86c8ba9538523c5b6a0cee69f6fd0",
       "recordedAt": "2026-11-25T14:27:11.601Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
@@ -1512,7 +1512,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "63b2917fbc81755207ccd870176973e0f0d27cfc1f8f3b23ebd193e668c52283",
+      "evidenceSha256": "52e182ef75a72df57930f70ab2ca9bd0966c9f852c6fb1a114f1d2a67b6b86e2",
       "recordedAt": "2026-11-29T23:42:32.628Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",

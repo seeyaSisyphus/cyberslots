@@ -11,7 +11,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v3
         with:
-          node-version-file: '.nvmrc'
+          node-version: '24'
           cache: 'npm'
       
       - name: Install dependencies
@@ -28,7 +28,7 @@ jobs:
       
       - name: Verify Artifacts (Desktop-Only Mode)
         run: |
-          node scripts/verify-artifacts --profile=desktop-only
+          node scripts/verify-artifacts.mjs --profile=desktop-only
           # Assert no remote chunks in output
           find out/main -name "*.js" -exec grep -l "remoteService\|RemoteHost" {} \; | grep -q "." && exit 1 || true
       

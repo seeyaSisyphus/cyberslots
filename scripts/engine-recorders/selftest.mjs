@@ -351,6 +351,23 @@ export async function runSelftest(options = {}) {
         { pathTokens },
       );
       assert(dshToolCall.data.name === 'subagent', 'dsh tool/call 的直接 data.name 应保真');
+      assert(
+        String(dshToolCall.data.arguments).startsWith('<text:length='),
+        'dsh tool/call 的 arguments 字符串必须占位脱敏',
+      );
+      const dshArgPathJson = sanitizeForWire(
+        {
+          type: 'tool-call-delta',
+          arguments: JSON.stringify({ file_path: `${homedir()}/secret-notes.md` }),
+          argumentsDelta: JSON.stringify({ path: `${homedir()}/private-file.txt` }),
+        },
+        { pathTokens },
+      );
+      assert(
+        String(dshArgPathJson.arguments).startsWith('<text:length=') &&
+          String(dshArgPathJson.argumentsDelta).startsWith('<text:length='),
+        '无空白但含路径的 arguments / argumentsDelta JSON 串不得绕过脱敏',
+      );
       const dshNaturalName = sanitizeForWire(
         { type: 'tool/call', seq: 3, data: { callId: 'c2', name: 'my custom tool name' } },
         { pathTokens },

@@ -55,7 +55,7 @@
 #   Linux 用 `node scripts/dist.mjs --linux`（不走 npm run，见下面 build 步骤的镜像注释）。
 #
 # 为什么不用 Actions Artifacts 中转：
-#   Windows/Linux/macOS 成品合计近 2GB，而私有仓库免费额度只有 500MB Actions 存储；
+#   Windows/Linux/macOS 成品合计近 2GB，而 Actions Artifacts 存储额度有限；
 #   一旦超限，upload-artifact 会把整个发布 job 拖红。所以这里改成 **Release 当交接区**：
 #     ① meta job 先建一个**草稿** Release（对外不可见）；
 #     ② 各 build job 各自把本平台成品 `gh release upload --clobber` 传上去；
@@ -217,8 +217,7 @@ jobs:
             exit 0
           fi
           # tag 推送时 tag 一定在远端 → --verify-tag；手动运行时再探一次（远端有就
-          # 校验已有 tag，没有就在当前 SHA 上建 tag）。ls-remote 走 checkout 持久化的
-          # 凭据，私有仓库也能读。
+          # 校验已有 tag，没有就在当前 SHA 上建 tag）。ls-remote 走 checkout 持久化的凭据。
           if [ "$REF_TYPE" = "tag" ]; then
             tag_args=(--verify-tag)
           elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
