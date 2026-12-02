@@ -25,8 +25,9 @@ describe('引擎版本认证清单', () => {
     expect(isVersionCertified('claude', undefined)).toBe(false);
     // 有清单（即使为空）≠ 未建立体系：闸门必须仍然生效。
     expect(certifiedVersionList('claude')).toEqual(['2.1.331']);
-    expect(certifiedVersionList('kimi')).toEqual([]);
-    expect(certifiedVersionList('kimi')).not.toBeUndefined();
+    expect(certifiedVersionList('kimi')).toEqual(['2.8.1']);
+    expect(certifiedVersionList('omp')).toEqual([]);
+    expect(certifiedVersionList('omp')).not.toBeUndefined();
     // 「未建立认证体系」的对照：**8 个引擎现在全部已建体系**（opencode / pi 已建体系），
     // 所以只能用未登记的 id 走同一张查表路径 —— 这不是造数据，而是守住「查表未命中原样返回
     // undefined」这条分支（若哪天有人把未命中改成空数组，未建体系的引擎会被误判成

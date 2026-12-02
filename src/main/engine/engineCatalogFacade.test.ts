@@ -267,6 +267,7 @@ describe('engineCatalogFacade', () => {
         value: 'anthropic/claude-sonnet-4',
         label: 'anthropic / Claude Sonnet 4',
         efforts: ['off', 'low', 'high', 'max'],
+        defaultEffort: 'max',
         provider: 'anthropic',
         providerLabel: undefined,
       },

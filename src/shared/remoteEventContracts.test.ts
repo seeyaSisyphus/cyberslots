@@ -161,6 +161,12 @@ const EXPECTED: Record<string, ExpectedContract> = {
     consumer: 'store',
     replayKind: 'append',
   },
+  'session.steerCancelled': {
+    delivery: 'broadcast',
+    payloadKind: 'edge-event',
+    consumer: 'store',
+    replayKind: 'append',
+  },
   'session.stream': {
     delivery: 'both',
     payloadKind: 'stream',
@@ -244,10 +250,10 @@ const EXPECTED: Record<string, ExpectedContract> = {
 const ALL_METHODS = Object.keys(EXPECTED);
 
 describe('REMOTE_EVENT_CONTRACTS · 全量契约表', () => {
-  it('恰好 31 条事件，方法与期望表一一对应且列表冻结', () => {
-    expect(REMOTE_EVENT_METHODS).toHaveLength(31);
-    expect(ALL_METHODS).toHaveLength(31);
-    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(31);
+  it('恰好 32 条事件，方法与期望表一一对应且列表冻结', () => {
+    expect(REMOTE_EVENT_METHODS).toHaveLength(32);
+    expect(ALL_METHODS).toHaveLength(32);
+    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(32);
     expect(Object.isFrozen(REMOTE_EVENT_METHODS)).toBe(true);
     expect([...REMOTE_EVENT_METHODS].sort()).toEqual([...ALL_METHODS].sort());
     expect(Object.keys(REMOTE_EVENT_CONTRACTS).sort()).toEqual([...ALL_METHODS].sort());

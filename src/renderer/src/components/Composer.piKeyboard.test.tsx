@@ -147,11 +147,11 @@ describe('Composer · Pi 冷目录键盘', () => {
   it('★ Ctrl+M 在两个 piModels 间循环（空 runtime + modelId 空）', () => {
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('');
     press('m');
-    expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-a');
-    press('m');
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-b');
     press('m');
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-a');
+    press('m');
+    expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-b');
   });
 
   it('★ 冷目录首次直接 Ctrl+E（不先按 M）：目录默认 max → off', () => {
@@ -162,7 +162,7 @@ describe('Composer · Pi 冷目录键盘', () => {
 
   it('★ Ctrl+E 用同一份 piModels 解析档位：默认 max → off', () => {
     press('m');
-    expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-a');
+    expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-b');
     // 默认档 = 目录声明的 max；Ctrl+E 正向循环回卷到 off。
     press('e');
     expect(useChatStore.getState().efforts[SID]).toBe('off');
