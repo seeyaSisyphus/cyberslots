@@ -22,6 +22,7 @@ import { canonicalSwarmToolName } from './dialect';
 import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
 import {
   antigravityAppDataPath,
+  antigravityDisplayPath,
   antigravityTranscriptCandidates,
   buildTranscriptToolCallUpdate,
   isValidAntigravitySessionId,
@@ -69,8 +70,7 @@ export function describeAntigravityTranscriptToolCall(
     str(call.args.DirectoryPath) ??
     str(call.args.SearchPath) ??
     str(call.args.AbsolutePath);
-  const displayPath =
-    rawPath && cwd && isAbsolute(rawPath) ? relative(cwd, rawPath) || rawPath : rawPath;
+  const displayPath = antigravityDisplayPath(rawPath, cwd);
 
   const queryText =
     str(call.args.Query) ??

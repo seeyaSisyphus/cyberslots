@@ -1908,6 +1908,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
         cliPath: join(root, 'fake-agy.cjs'),
         slot: 5,
         modelId: 'gemini-4-hydrogen',
+        isolatedCredentialsSupported: true,
       });
       // 无 slot-5 凭据目录且已移除：安全回落到可用槽，且绝不重新创建 accounts/slot-5 目录。
       expect(resolved.account.slot).not.toBe(5);
@@ -4133,6 +4134,7 @@ describe('AntigravityAccountPool (English localization)', () => {
           cliPath: '/nonexistent/agy',
           slot: 2,
           modelId: 'gemini-4-hydrogen',
+          isolatedCredentialsSupported: true,
         }),
       ).toThrow('Antigravity account slot 2 is unavailable or was removed, and no other usable accounts are available');
     } finally {

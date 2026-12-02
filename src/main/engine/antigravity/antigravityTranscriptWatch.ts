@@ -19,11 +19,12 @@
  * 日志只记 step/id 计数摘要（绝不落正文）。
  */
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative } from 'node:path';
+import { join, win32 } from 'node:path';
 
 import type { ToolCallStatus, UsageInfo } from '@shared/types';
 
 import { isValidSwarmSessionId, resolveSwarmAppDataPath } from '../../swarm/swarmPath';
+import { isAbsolutePath, pathOpsForPaths, relativePath } from '../../util/pathFlavor';
 
 import { acpCumulativeBreakdown } from '../acp/acpWire';
 import { ZERO_BREAKDOWN, addBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
@@ -358,6 +359,14 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
   return undefined;
 }
 
+/** 计算工具卡相对工作区展示路径：先按路径 flavor 算 relative，再将 Windows 相对反斜杠统一为 `/`（跨平台一致，根外保持原绝对路径）。 */
+export function antigravityDisplayPath(rawPath: string | undefined, cwd: string): string | undefined {
+  if (!rawPath || !cwd || !isAbsolutePath(rawPath)) return rawPath;
+  const rel = relativePath(cwd, rawPath);
+  if (!rel || isAbsolutePath(rel)) return rawPath;
+  return pathOpsForPaths(cwd, rawPath) === win32 ? rel.split(/[\\/]/).join('/') : rel;
+}
+
 /** 将转录里的 `tool_calls` 项转为与 ACP `tool_call` 同构的 update 载荷。 */
 export function buildTranscriptToolCallUpdate(
   call: TranscriptToolCall,
@@ -372,10 +381,7 @@ export function buildTranscriptToolCallUpdate(
     str(call.args.TargetFile) ??
     str(call.args.DirectoryPath) ??
     str(call.args.SearchPath);
-  const displayPath =
-    rawPath && cwd && isAbsolute(rawPath)
-      ? relative(cwd, rawPath) || rawPath
-      : rawPath;
+  const displayPath = antigravityDisplayPath(rawPath, cwd);
   const rawInput: Record<string, unknown> =
     swarmTool === 'swarm' ? { toolName: swarmTool, ...call.args } : { name: call.name, ...call.args };
 

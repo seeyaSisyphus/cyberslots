@@ -563,7 +563,7 @@ export class OpencodeAdapter
         (this.catalog.defaultModel
           ? this.entryOf(this.catalog.defaultModel) ?? (!catalogSettled ? { slug: this.catalog.defaultModel } : undefined)
           : undefined) ??
-        this.catalog.models.find((m) => this.catalog.defaults[m.providerID] === m.modelID);
+        this.catalog.models.find((m) => this.catalog.defaults?.[m.providerID] === m.modelID);
       const free = this.catalog.models.find((m) => m.providerID === 'opencode' && (m.costInput ?? 1) === 0);
       this.modelId = (configuredDefault ?? free ?? this.catalog.models[0])?.slug ?? '';
     } else if (!known && this.modelId && !catalogSettled) {

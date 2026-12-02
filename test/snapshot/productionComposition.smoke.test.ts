@@ -2074,8 +2074,8 @@ async function wireHttpEngineBoundary(
           costInput: 0,
         },
       ],
+      defaults: {},
       settled: true,
-      efforts: {},
     });
     vi.spyOn(deps.opencodeHost, 'stop').mockImplementation(() => undefined);
     vi.spyOn(deps.opencodeHub, 'subscribe').mockImplementation((_dir, _sid, cb) => {

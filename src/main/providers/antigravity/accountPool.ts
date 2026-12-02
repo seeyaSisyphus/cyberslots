@@ -1910,8 +1910,15 @@ export function resolveAntigravitySessionAccount(options: {
   cliPath?: string;
   slot?: AntigravityAccountSlotId;
   modelId?: string;
+  isolatedCredentialsSupported?: boolean;
 }): { account: AntigravityCredentialSpec; quota: AntigravityQuotaClassifier } {
-  const pool = antigravityAccountPool({ rootDir: options.rootDir, cliPath: options.cliPath });
+  const pool = antigravityAccountPool({
+    rootDir: options.rootDir,
+    cliPath: options.cliPath,
+    ...(options.isolatedCredentialsSupported !== undefined
+      ? { isolatedCredentialsSupported: options.isolatedCredentialsSupported }
+      : {}),
+  });
   const requested = options.slot;
   if (requested !== undefined && requested > 1 && !pool.credentialIsolated(requested)) {
     throw new Error(sharedCredentialSlotText('start'));

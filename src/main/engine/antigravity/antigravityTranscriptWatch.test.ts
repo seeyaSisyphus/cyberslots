@@ -37,7 +37,15 @@ describe('antigravityTranscriptWatch', () => {
       ['acp', '--gemini-dir', '/slot2/.gemini', '--app-data-dir', 'antigravity-cli'],
     );
     expect(candidates[0]).toBe(
-      '/slot2/.gemini/antigravity-cli/brain/69575178-09ee-4870-a091-f525b0391288/.system_generated/logs/transcript_full.jsonl',
+      join(
+        '/slot2/.gemini',
+        'antigravity-cli',
+        'brain',
+        '69575178-09ee-4870-a091-f525b0391288',
+        '.system_generated',
+        'logs',
+        'transcript_full.jsonl',
+      ),
     );
   });
 
