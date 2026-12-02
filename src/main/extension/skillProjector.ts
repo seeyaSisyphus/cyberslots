@@ -26,7 +26,7 @@ import type {
 } from '@shared/types';
 
 import { computeContentHash, copyDirFiltered, ORIGIN_MARKER } from './skillStore';
-import { isPathWithinIdentity } from '../util/pathIdentity';
+import { canonicalPathOf, isPathWithinIdentity } from '../util/pathIdentity';
 
 /** 目标 skills 根目录解析器：生产侧由 skillService 用 homedir/codexHomeDir/
  *  kimiHomeDir 构建；测试注入临时目录。 */
@@ -74,9 +74,9 @@ export async function verifyOrigin(destDir: string, managedRoot: string, managed
   }
   if (st.isSymbolicLink()) {
     try {
-      // realpath 结果可能带 extended-length 前缀，身份键统一剥离后再判包含
-      // （见 util/pathIdentity；`/a/root2` 不会命中 `/a/root`）。
-      return isPathWithinIdentity(await fs.realpath(destDir), managedRoot);
+      // realpath 结果可能带 extended-length 前缀或 /var -> /private/var 别名；
+      // 两侧都规范化到真实物理根再判包含，避免 Windows 8.3/macOS tmpdir 误判。
+      return isPathWithinIdentity(await fs.realpath(destDir), canonicalPathOf(managedRoot));
     } catch {
       return false;
     }

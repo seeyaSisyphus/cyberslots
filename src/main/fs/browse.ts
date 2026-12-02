@@ -134,7 +134,7 @@ async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T
 /** 根层列表：Windows 枚举盘符（stat 探测 A:\–Z:\，不可达盘自然淘汰）；macOS 附加 /Volumes 挂载卷（隔离探测防堵 libuv）；其它 POSIX 只有 /。 */
 export async function listRoots(deps?: DarwinVolumeProbeDeps): Promise<FsListing> {
   if (process.platform !== 'win32') {
-    const dirs: Array<RemoteFsEntry & { mtime?: number }> = [{ name: '/', path: path.sep }];
+    const dirs: Array<RemoteFsEntry & { mtime?: number }> = [{ name: '/', path: '/' }];
     if (process.platform === 'darwin') {
       const now = deps?.now ?? Date.now;
       const readdirVolumes =

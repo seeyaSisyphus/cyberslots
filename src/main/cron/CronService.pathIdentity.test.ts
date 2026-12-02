@@ -31,6 +31,7 @@ vi.mock('../config/engineConfigs', () => ({
 }));
 
 import { CronService } from './CronService';
+import { pathVolumeCaseInsensitive } from '../util/pathIdentity';
 
 const dirs: string[] = [];
 
@@ -115,7 +116,7 @@ function makeAttachDir(taskId: string): string {
 }
 
 describe('CronService 附件路径身份', () => {
-  it.skipIf(process.platform === 'win32')('POSIX：大小写不同的邻任务目录不被当成本任务自有附件', () => {
+  it.skipIf(process.platform === 'win32' || pathVolumeCaseInsensitive(tmpdir()))('POSIX：大小写不同的邻任务目录不被当成本任务自有附件', () => {
     const neighbouring = join(state.dir, 'cron-attachments', 'casetask');
     mkdirSync(neighbouring, { recursive: true });
     const src = join(neighbouring, 'a.png');

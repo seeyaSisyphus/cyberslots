@@ -883,8 +883,16 @@ describe('HTTP 调用审计（X-Cyberslots-Client）', () => {
 });
 
 describe('后台模式路由（computerUseMode=background）', () => {
-  /** bg 模式 harness：settings 带 computerUseMode，恢复真实 run + host.call 打桩。 */
+  const origPlatform = process.platform;
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+  });
+
+  /** bg 模式 harness：固定非 darwin 平台覆盖 Win/Linux handle 路由；macOS 限制在 darwin describe 单独钉死。 */
   function bgHarness(): { svc: ComputerService; hostCall: ReturnType<typeof vi.fn> } {
+    if (process.platform === 'darwin') {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    }
     const { svc } = harness({ computerUseMode: 'background' });
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
     // harness 桩掉了 run —— 恢复真实实现，打桩侧车出口 host.call。

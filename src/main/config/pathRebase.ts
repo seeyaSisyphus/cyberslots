@@ -11,12 +11,10 @@
  * 继续，绝不阻断迁移。
  */
 
-import { win32 } from 'node:path';
-
 import type { CronTask, QueuedMessage, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { RaceGroup } from '@shared/race';
 
-import { pathOps } from '../util/pathFlavor';
+import { isWindowsPath } from '../util/pathFlavor';
 
 export interface PathRebaseOptions {
   caseInsensitive?: boolean;
@@ -26,7 +24,7 @@ export interface PathRebaseOptions {
  *  后者让 `D:\…` 这类**持久化数据里嵌的跨平台路径**在 Linux 宿主上也能正确改写
  *  （迁移可能在另一平台执行；语义只看字符串，不看宿主）。 */
 function winLike(p: string): boolean {
-  return pathOps(p) === win32;
+  return isWindowsPath(p);
 }
 
 /** 路径比较键：分隔符统一；Windows 语义下大小写不敏感。

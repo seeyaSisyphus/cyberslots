@@ -73,7 +73,7 @@ describe('remoteFs 会话边界', () => {
     expect(sessionRootsOf(m)).toEqual([win ? 'C:\\work' : '/work']);
   });
 
-  it('★ resolveSessionReadFs：放行工作区外引擎产物只读预览（inWorkspace=false），写闸口 resolveSessionFs 仍拦截', () => {
+  it.skipIf(win)('★ resolveSessionReadFs：POSIX 路径放行工作区外引擎产物只读预览（inWorkspace=false），写闸口 resolveSessionFs 仍拦截', () => {
     const m = meta({ cwd: '/home/user/ai-agent/cyberslots' });
     const agyPlan =
       '/home/user/.config/CyberSlots/antigravity/accounts/slot-2/home/.gemini/antigravity-cli/brain/e7f167a9-4d07-4aa3-9328-02c7083eecbd/engine-compat-final-plan.md';
@@ -99,6 +99,29 @@ describe('remoteFs 会话边界', () => {
     expect(() => resolveSessionReadFs(m, '/home/user/.codex/config.toml')).toThrow('path_outside_workspace');
     expect(() => resolveSessionReadFs(m, '/home/user/.claude/../../etc/passwd')).toThrow('path_outside_workspace');
     expect(() => resolveSessionReadFs(m, '/other/a.ts')).toThrow('path_outside_workspace');
+  });
+
+  it('★ resolveSessionReadFs（Windows 形态）：放行工作区外受管产物只读预览并拦截凭据与越界', () => {
+    const m = meta({ cwd: 'C:\\Users\\u\\ai-agent\\cyberslots' });
+    const agyPlan =
+      'C:\\Users\\u\\.config\\CyberSlots\\antigravity\\accounts\\slot-2\\home\\.gemini\\antigravity-cli\\brain\\e7f167a9-4d07-4aa3-9328-02c7083eecbd\\engine-compat-final-plan.md';
+    const readRes = resolveSessionReadFs(m, agyPlan);
+    expect(readRes.inWorkspace).toBe(false);
+    expect(readRes.target).toBe(agyPlan);
+    expect(() => resolveSessionFs(m, agyPlan)).toThrow('path_outside_workspace');
+
+    const chatMeta = meta({ cwd: '', workspaceRoots: [], chatMode: 'chat' });
+    expect(resolveSessionReadFs(chatMeta, 'C:\\Users\\u\\.claude\\plans\\plan.md').inWorkspace).toBe(false);
+
+    expect(() =>
+      resolveSessionReadFs(
+        m,
+        'C:\\Users\\u\\.config\\CyberSlots\\antigravity\\accounts\\slot-2\\home\\.gemini\\antigravity-cli\\antigravity-oauth-token',
+      ),
+    ).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, 'C:\\Users\\u\\.claude\\.credentials.json')).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, 'C:\\Users\\u\\.codex\\config.toml')).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, 'C:\\other\\a.ts')).toThrow('path_outside_workspace');
   });
 });
 

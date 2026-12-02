@@ -103,8 +103,10 @@ describe('pathIdentity realpath', () => {
     } else {
       expect(samePhysicalPath(upper, lower)).toBe(true);
     }
-    expect(physicalPathKey(upper, { caseInsensitive: true })).toBe(physicalPathKey(lower, { caseInsensitive: true }));
-    expect(physicalPathKey(upper, { caseInsensitive: false })).not.toBe(physicalPathKey(lower, { caseInsensitive: false }));
+    const missingUpper = join(base, 'MissingWork');
+    const missingLower = join(base, 'missingwork');
+    expect(physicalPathKey(missingUpper, { caseInsensitive: true })).toBe(physicalPathKey(missingLower, { caseInsensitive: true }));
+    expect(physicalPathKey(missingUpper, { caseInsensitive: false })).not.toBe(physicalPathKey(missingLower, { caseInsensitive: false }));
   });
 
   it.skipIf(process.platform !== 'darwin')('macOS 卷属性只读探测不创建探针文件，大小写别名按实际卷判定', () => {

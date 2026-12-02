@@ -19,6 +19,7 @@ import {
   verifyOrigin,
 } from './skillProjector';
 import { computeContentHash, ORIGIN_MARKER } from './skillStore';
+import { pathVolumeCaseInsensitive } from '../util/pathIdentity';
 
 let dir: string;
 let managedRoot: string;
@@ -217,7 +218,7 @@ describe('verifyOrigin', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('POSIX：大小写不同的兄弟目录不算 managedRoot 内', async () => {
+  it.skipIf(process.platform === 'win32' || pathVolumeCaseInsensitive(tmpdir()))('POSIX：大小写不同的兄弟目录不算 managedRoot 内', async () => {
     const caseRoot = join(dir, 'Managed');
     const lowerRoot = join(dir, 'managed');
     const link = join(dir, 'link-case');

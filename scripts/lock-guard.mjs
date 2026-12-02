@@ -52,7 +52,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isDirectExecution } from './module-main.mjs';
@@ -270,13 +270,13 @@ export function collectProcProcesses({ procRoot = '/proc', readdir = readdirSync
     if (!/^\d+$/u.test(String(entry))) continue;
     let target;
     try {
-      target = String(readlink(join(procRoot, String(entry), 'exe')));
+      target = String(readlink(posix.join(procRoot, String(entry), 'exe')));
     } catch {
       continue; // 读不到（权限 / 已退出）→ 跳过，不伪造成空路径条目
     }
     const path = target.replace(/ \(deleted\)$/u, '');
     if (!path) continue;
-    processes.push({ pid: Number(entry), name: basename(path), path });
+    processes.push({ pid: Number(entry), name: posix.basename(path), path });
   }
   return { processes, error: null };
 }

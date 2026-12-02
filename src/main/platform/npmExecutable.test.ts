@@ -6,7 +6,7 @@
  *  - PATH 解析必须按 PATH 顺序命中用户实际执行的 npm，绝不从任意 npm 全局根
  *    挑一份旧副本（否则 `npm prefix -g` / registry 读数会错，升级计划随之漂移）。
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -72,7 +72,7 @@ describe.skipIf(process.platform === 'win32')('resolveNpmCliJs — PATH 顺序�
   });
 
   it.skipIf(process.platform === 'win32')('POSIX symlink 经 realpath 直接得到 npm-cli.js', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'npm-exec-link-'));
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'npm-exec-link-')));
     try {
       const cli = join(tmp, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
       mkdirSync(dirname(cli), { recursive: true });

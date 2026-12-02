@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, posix } from 'node:path';
 
 import { log } from '../log/logger';
 
@@ -168,32 +168,32 @@ export function darwinManagedNodeBinDirs(
   if (!homeDir) return [];
   const out: string[] = [];
   const fnmDir = env.FNM_DIR?.trim();
-  if (fnmDir) out.push(join(fnmDir, 'aliases', 'default', 'bin'));
+  if (fnmDir) out.push(posix.join(fnmDir, 'aliases', 'default', 'bin'));
   out.push(
-    join(homeDir, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin'),
-    join(homeDir, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'),
-    join(homeDir, '.fnm', 'aliases', 'default', 'bin'),
+    posix.join(homeDir, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin'),
+    posix.join(homeDir, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'),
+    posix.join(homeDir, '.fnm', 'aliases', 'default', 'bin'),
   );
   const fnmBases = [
-    fnmDir ? join(fnmDir, 'node-versions') : undefined,
-    join(homeDir, 'Library', 'Application Support', 'fnm', 'node-versions'),
-    join(homeDir, '.local', 'share', 'fnm', 'node-versions'),
+    fnmDir ? posix.join(fnmDir, 'node-versions') : undefined,
+    posix.join(homeDir, 'Library', 'Application Support', 'fnm', 'node-versions'),
+    posix.join(homeDir, '.local', 'share', 'fnm', 'node-versions'),
   ].filter((v): v is string => Boolean(v));
   for (const base of fnmBases) {
     const vers = readDir(base)
       .filter((entry) => /^v?\d+/.test(entry))
       .sort(compareSemverDesc);
     for (const version of vers) {
-      out.push(join(base, version, 'installation', 'bin'));
+      out.push(posix.join(base, version, 'installation', 'bin'));
     }
   }
-  const nvmDir = env.NVM_DIR?.trim() || join(homeDir, '.nvm');
-  const nvmNodesDir = join(nvmDir, 'versions', 'node');
+  const nvmDir = env.NVM_DIR?.trim() || posix.join(homeDir, '.nvm');
+  const nvmNodesDir = posix.join(nvmDir, 'versions', 'node');
   const versions = readDir(nvmNodesDir)
     .filter((entry) => /^v?\d+/.test(entry))
     .sort(compareSemverDesc);
   for (const version of versions) {
-    out.push(join(nvmNodesDir, version, 'bin'));
+    out.push(posix.join(nvmNodesDir, version, 'bin'));
   }
   return out;
 }
@@ -217,25 +217,25 @@ export function darwinStaticBinDirs(
   ];
 
   if (homeDir) {
-    const bunInstall = env.BUN_INSTALL?.trim() || join(homeDir, '.bun');
-    const cargoHome = env.CARGO_HOME?.trim() || join(homeDir, '.cargo');
-    const voltaHome = env.VOLTA_HOME?.trim() || join(homeDir, '.volta');
+    const bunInstall = env.BUN_INSTALL?.trim() || posix.join(homeDir, '.bun');
+    const cargoHome = env.CARGO_HOME?.trim() || posix.join(homeDir, '.cargo');
+    const voltaHome = env.VOLTA_HOME?.trim() || posix.join(homeDir, '.volta');
     const pnpmHome = env.PNPM_HOME?.trim();
 
     candidates.push(
-      join(homeDir, '.local', 'bin'),
-      join(homeDir, '.opencode', 'bin'),
-      join(bunInstall, 'bin'),
-      join(cargoHome, 'bin'),
-      join(voltaHome, 'bin'),
+      posix.join(homeDir, '.local', 'bin'),
+      posix.join(homeDir, '.opencode', 'bin'),
+      posix.join(bunInstall, 'bin'),
+      posix.join(cargoHome, 'bin'),
+      posix.join(voltaHome, 'bin'),
     );
     if (pnpmHome) candidates.push(pnpmHome);
     candidates.push(
-      join(homeDir, 'Library', 'pnpm'),
-      join(homeDir, '.local', 'share', 'pnpm'),
-      join(homeDir, '.npm-global', 'bin'),
-      join(homeDir, '.asdf', 'shims'),
-      join(homeDir, '.local', 'share', 'mise', 'shims'),
+      posix.join(homeDir, 'Library', 'pnpm'),
+      posix.join(homeDir, '.local', 'share', 'pnpm'),
+      posix.join(homeDir, '.npm-global', 'bin'),
+      posix.join(homeDir, '.asdf', 'shims'),
+      posix.join(homeDir, '.local', 'share', 'mise', 'shims'),
       ...darwinManagedNodeBinDirs(homeDir, env, ports.readDir),
     );
   }

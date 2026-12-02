@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WATCH_DEBOUNCE_MS, clearWatcher, disposeAll, initFileWatcher, setWatchedFiles } from './fileWatcher';
+import { pathVolumeCaseInsensitive } from '../util/pathIdentity';
 
 let dir: string;
 /** 推送收集器：每轮用例前重置。 */
@@ -79,6 +80,8 @@ describe('fileWatcher —— 外部改盘推送', () => {
     writeFileSync(target, 'one');
     writeFileSync(other, 'one');
     setWatchedFiles(1, [target]);
+    // 等待 macOS FSEvents 冲刷初始建档脉冲，再清收集器开始观测邻居改写。
+    await settle();
     pushed = [];
 
     writeFileSync(other, 'changed a lot');
@@ -211,7 +214,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     expect(pushed).toEqual([[target]]);
   });
 
-  it.skipIf(process.platform === 'win32')('POSIX：同目录仅大小写不同的文件是两份独立订阅', async () => {
+  it.skipIf(process.platform === 'win32' || pathVolumeCaseInsensitive(tmpdir()))('POSIX：同目录仅大小写不同的文件是两份独立订阅', async () => {
     const upper = join(dir, 'Case.ts');
     const lower = join(dir, 'case.ts');
     writeFileSync(upper, 'one');
@@ -230,7 +233,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     expect(pushed).toEqual([[lower]]);
   });
 
-  it.skipIf(process.platform === 'win32')('POSIX：覆盖式摘除按同一身份键生效（detach 不改大小写）', async () => {
+  it.skipIf(process.platform === 'win32' || pathVolumeCaseInsensitive(tmpdir()))('POSIX：覆盖式摘除按同一身份键生效（detach 不改大小写）', async () => {
     const upper = join(dir, 'Case.ts');
     const lower = join(dir, 'case.ts');
     writeFileSync(upper, 'one');

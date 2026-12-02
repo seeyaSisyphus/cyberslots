@@ -53,8 +53,9 @@ function shellSingleQuote(value: string): string {
 
 /** Extract enclosing `.app` bundle directory from `.../Foo.app/Contents/MacOS/Foo` when packaged. */
 export function resolveDarwinAppBundle(execPath: string): string | null {
-  const match = /^(.*\/[^/]+\.app)\/Contents\/MacOS\/[^/]+$/.exec(execPath);
-  return match?.[1] ?? null;
+  const normalized = process.platform === 'win32' ? execPath.replace(/\\/g, '/') : execPath;
+  const match = /^(.*\/[^/]+\.app)\/Contents\/MacOS\/[^/]+$/.exec(normalized);
+  return match?.[1] ? execPath.slice(0, match[1].length) : null;
 }
 
 /** Resolve workflow bundle directory under `~/Library/Services/`. */
