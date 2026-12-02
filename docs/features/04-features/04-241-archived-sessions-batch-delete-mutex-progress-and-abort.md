@@ -130,6 +130,22 @@ if (!live || !live.archived) {
 3. **按键防误触规范（`ConfirmTrashButton.tsx`）**：
    - `ConfirmTrashButton` 补充 `disabled?: boolean` 属性；在处于外部互斥锁激活时，点击仅置灰、不进入 3 秒武装计时，杜绝连带误触。
 
+### 3.6 移动端批量运行态上移 store · 逐条静默与收尾一次汇总 · 删除期防误跳出（契约 755，2026-12-02）
+
+- **背景与用户诉求**：用户报「手机端触发了清理归档对话，一共要清理 300 多，顶部不停地弹出『已删除归档对话』的提示。离开归档对话页再回去，删除的进度行就不显示了。」
+- **根因与判据：功能设计遗漏（同一系统的两处缺口，收口补齐）**
+  1. **提示口径未按批量规划**：契约 188 规划了单飞互斥 / 实时进度 / 可中止，**未规划**「批量流程里逐条删除该不该各自报提示」。单条 `deleteArchivedSession` 自带 `archivedDeleteToast`，批量循环直接复用它 ⇒ 300 条清理由此弹 300 次顶部 Toast（每次覆盖上一条并重置 2.5s 定时器，视觉上就是全程不停闪）。
+  2. **在途运行态住在页面闭包里**：`cleaning` / `stopRequested` / `abortRef` / `runningRef` 与异步循环都定义在 `ArchivePage` 组件内，而 `App.tsx` 用 `key={route.page}` 换页 ⇒ 离开 `#archive` 整页卸载，**循环不会停**（继续在已卸载闭包里逐条删，于是切到别的页面也照弹 toast），重挂载的新实例 `cleaning` 归零 ⇒ 进度横幅、停止按钮、互斥锁全丢；更糟的是新实例 `locked = false`，用户可以再触发一轮批量删除，直接破坏契约 188 的单飞闸。
+  3. **返回键只拦一次**：`useBackIntercept(deleting, …)` 只压入一条虚拟历史帧，首次 `popstate` 被消费后 `entries` 已空且不会重装，连按两次返回即可离开归档页。
+- **落地细节**
+  1. **store 级单飞执行器（新增 `mobile/src/store/archiveBatchActions.ts`）**：`runArchiveDeleteFlowAction` / `stopArchiveDeleteFlowAction` / `runArchiveBatchRestoreAction` 三个纯执行器 + `bumpArchiveBatchEpoch()`；单飞判据为「已有在途 flow / 正在批量还原」，每条执行前按 live `archivedSessions` 重新对账（已还原或已在他处删除的目标跳过），逐条删除/还原一律传 `{ toast: false, refresh: false }`，**收尾只按「中止 / 部分失败 / 清空全部 / 按天清理」四态各弹 1 条汇总提示**并按需刷新一次归档列表；`archiveBatchEpoch` 换代（换主机 / 解绑 / 撤销配对）令旧循环在下个边界静默退出，不覆盖新状态、不误弹旧主机完成提示。
+  2. **运行态托管进 store（`mobile/src/store/remoteStore.ts`）**：新增投影字段 `archiveDeleteFlow`（`{ kind, current, total, stopRequested }`）与 `archiveBatchRestoring`，以及 `runArchiveDeleteFlow` / `stopArchiveDeleteFlow` / `runArchiveBatchRestore` 三个 action；`deleteArchivedSession` / `restoreArchivedSession` 增可选 `{ toast, refresh }`（默认均为 `true`，单条删除/还原行为与文案完全不变）。`setPairingTarget` / `unpair` / `client.onRevoked` 递增批量代次，并在 `mobile/src/store/remoteHostProjection.ts` 的 `buildHostProjectionResetPatch` 里一并复位这两个字段（跨主机不残留别人的删除进度）。
+  3. **归档页退化为纯投影（`mobile/src/pages/ArchivePage.tsx`）**：`cleaning` / `deleting` / `stopRequested` / `locked` 全部由 store 派生 ⇒ 重挂载即恢复「正在删除 X/Y」+ 停止按钮 + 全局互斥；命中在途态时跳过挂载刷新（防与逐条变更竞态闪回）；删除期锁死卡片点击与 Enter / Space、工具栏搜索按钮与搜索结果跳转、分组全选、预览横幅退出、多选底栏（含「完成」）、两个确认弹窗的关闭回调；流程结束回到本页时自动退出多选模式。
+  4. **返回键持续拦截（`mobile/src/hooks/useBackIntercept.ts`）**：`useBackIntercept` 新增第五个可选参 `rearmKey`（`useEffect` 依赖追加该键，`usePageBack` 仍只依赖 `[active]`）；归档页用 `busyBackTick` 在每次被吞掉的 `popstate` 上 +1 触发重装，连按返回始终停留在归档页，流程收尾后由 hook 自行回收虚拟历史记录。
+- **涉及文件**：`mobile/src/store/archiveBatchActions.ts`（新增）、`mobile/src/store/remoteStore.ts`、`mobile/src/store/remoteHostProjection.ts`、`mobile/src/store/remoteStore.archiveBatch.test.ts`（新增）、`mobile/src/pages/ArchivePage.tsx`、`mobile/src/pages/ArchivePage.test.tsx`、`mobile/src/hooks/useBackIntercept.ts`、`mobile/src/hooks/useBackIntercept.test.tsx`。
+- **验证结果**：定向 `npx vitest run` **10 文件 / 84 例全绿**（`ArchivePage` 17、`ArchivePage.searchSwipe` 3、`useBackIntercept` 17、`remoteStore.archiveBatch` 5、`remoteStore.archiveEcho` 9、`remoteStore.archiveRace` 4、`remoteStore.digests` 5、`remoteStore.persist` 10、`App.toast` 3、`test/integration/remoteSyncFaults` 11）；新增锚点钉住「批量删除 5 条只弹 1 条汇总 / 单条仍弹单条提示」「部分失败循环内不弹失败 toast 且只刷新一次」「批量还原只弹 1 条并各刷新一次」「在途 `unpair` 复位进度且旧循环静默退出、零旧提示」「离开归档页再返回后进度 2/3 与停止按钮、互斥锁原样恢复且仍可中止」「删除在途点卡片 / 按 Enter / 连按系统返回都不离开归档页」；`npm run typecheck:node` / `typecheck:mobile` / `typecheck:tests` **exit 0**（`typecheck:web` 的 tsc 段被并行会话在途文件 `src/renderer/src/hooks/useBackgroundRunningIds.test.ts` 的 2 个 `TS2353` 中断，其后的 23 项静态治理守卫单独实跑全部通过）；涉改 8 文件 `oxlint` **0 warning / 0 error**；`npm run verify:artifacts` 通过；按契约 417 **未跑全量**。
+- **待用户实测**：手机端归档页一次清理 300+ 条 → 顶部不再逐条闪「已删除归档对话」，收尾只出现 1 条汇总；删除中点卡片 / 搜索 / 连按系统返回都留在归档页；用地址栏或别的方式离开 `#archive` 再回来，进度行与「停止」仍在且可继续中止。
+
 ---
 
 ## 4. 研发与设计契约强制固化（`AGENTS.md`）

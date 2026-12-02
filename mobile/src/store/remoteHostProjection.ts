@@ -31,6 +31,7 @@ import type {
   WorktreePendingSummary,
 } from '../rpc/protocol';
 import type { DispatchAbortedNotice } from './dispatchAborted';
+import type { ArchiveDeleteFlowState } from './archiveBatchActions';
 import type { QueuedMessage } from './remoteStoreEvents';
 import type { StreamBufferEntry } from './streamBuffer';
 import type { TaskProgressMap, ToolActivityMap } from './taskProgressOverlay';
@@ -46,6 +47,8 @@ export interface RemoteHostProjectionState {
   sessions: SessionSummary[];
   archivedLoaded: boolean;
   archivedSessions: SessionSummary[];
+  archiveDeleteFlow: ArchiveDeleteFlowState | null;
+  archiveBatchRestoring: boolean;
   digests: Record<string, SessionDigest>;
   raceDefaults: RemoteRaceDefaults | null;
   antigravityWarmupStatus: AntigravityWarmupStatus | null;
@@ -117,6 +120,8 @@ export function buildHostProjectionResetPatch(
     sessions: [],
     archivedLoaded: false,
     archivedSessions: [],
+    archiveDeleteFlow: null,
+    archiveBatchRestoring: false,
     digests: {},
     raceDefaults: null,
     antigravityWarmupStatus: null,

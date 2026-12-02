@@ -322,11 +322,6 @@ function ensureListener(): void {
   listenerAttached = true;
 }
 
-/**
- * @param active 弹层是否打开。
- * @param onClose 系统返回时应执行的关闭动作。
- * @param state pushState 携带的标识（便于调试/测试；默认带 modalBack）。
- */
 /** 页面本身消费系统返回；只在无可见弹层时触发，弹层返回仍由原栈优先处理。 */
 export function usePageBack(active: boolean, onBack: () => void): void {
   const ref = useRef(onBack);
@@ -340,7 +335,20 @@ export function usePageBack(active: boolean, onBack: () => void): void {
   }, [active]);
 }
 
-export function useBackIntercept(active: boolean, onClose: () => void, state?: unknown, adoptCurrent = false): void {
+/**
+ * @param active 弹层是否打开。
+ * @param onClose 系统返回时应执行的关闭动作。
+ * @param state pushState 携带的标识（便于调试/测试；默认带 modalBack）。
+ * @param adoptCurrent 是否接管当前已匹配的虚拟历史帧（搜索返场用）。
+ * @param rearmKey 可选重装键：active 仍为 true 且前一次 popstate 被拦截未关闭时递增，用于重新压入拦截帧。
+ */
+export function useBackIntercept(
+  active: boolean,
+  onClose: () => void,
+  state?: unknown,
+  adoptCurrent = false,
+  rearmKey?: unknown,
+): void {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const stateRef = useRef(state);
@@ -372,5 +380,5 @@ export function useBackIntercept(active: boolean, onClose: () => void, state?: u
       if (!hasActiveAbove) entries.splice(idx, 1);
       scheduleReconcile();
     };
-  }, [active]);
+  }, [active, rearmKey]);
 }

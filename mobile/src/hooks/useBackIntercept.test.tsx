@@ -612,4 +612,59 @@ describe('useBackIntercept', () => {
       vi.useRealTimers();
     }
   });
+
+  it('rearmKey re-arms interception on repeated popstate while guard stays active and pops when released', async () => {
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => undefined);
+    const pushSpy = vi.spyOn(history, 'pushState');
+    const pageBack = vi.fn();
+    window.addEventListener('cyberslots:page-back', pageBack);
+
+    function StickyGuardHarness({ active }: { active: boolean }): JSX.Element {
+      const [tick, setTick] = useState(0);
+      useBackIntercept(
+        active,
+        () => setTick((n) => n + 1),
+        { modal: 'archive-delete-busy' },
+        false,
+        tick,
+      );
+      return <span>{tick}</span>;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<StickyGuardHarness active />);
+        await Promise.resolve();
+      });
+      expect(pushSpy).toHaveBeenCalledTimes(1);
+
+      // 连续 3 次系统返回：每次都消费并重新压回拦截帧，绝不触发 cyberslots:page-back
+      for (let i = 1; i <= 3; i += 1) {
+        await act(async () => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+          await Promise.resolve();
+        });
+        expect(host.textContent).toBe(String(i));
+        expect(pushSpy).toHaveBeenCalledTimes(i + 1);
+      }
+      expect(pageBack).not.toHaveBeenCalled();
+      expect(backSpy).not.toHaveBeenCalled();
+
+      // 释放拦截后，回收当前重装出的那 1 条虚拟历史记录
+      await act(async () => {
+        root.render(<StickyGuardHarness active={false} />);
+        await Promise.resolve();
+      });
+      expect(backSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('cyberslots:page-back', pageBack);
+      await act(async () => {
+        root.unmount();
+      });
+    }
+  });
 });

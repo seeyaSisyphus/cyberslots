@@ -4209,6 +4209,20 @@
       "owner": [
         "src/main/remote/remoteProjectionHelpers.ts"
       ]
+    },
+    "755": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/store/remoteStore.archiveBatch.test.ts",
+        "mobile/src/pages/ArchivePage.test.tsx",
+        "mobile/src/hooks/useBackIntercept.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/store/archiveBatchActions.ts",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/pages/ArchivePage.tsx",
+        "mobile/src/hooks/useBackIntercept.ts"
+      ]
     }
   }
 }

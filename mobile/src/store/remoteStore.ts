@@ -77,6 +77,17 @@ import {
   type RemoteSyncEnvelopeMeta,
 } from '../rpc/protocol';
 import { buildSyncEntityKey } from '@shared/remoteEventContracts';
+import {
+  bumpArchiveBatchEpoch,
+  runArchiveBatchRestoreAction,
+  runArchiveDeleteFlowAction,
+  stopArchiveDeleteFlowAction,
+  type ArchiveBatchDeps,
+  type ArchiveDeleteFlowKind,
+  type ArchiveDeleteFlowState,
+  type ArchivedSessionActionOptions,
+} from './archiveBatchActions';
+export type { ArchiveDeleteFlowKind, ArchiveDeleteFlowState, ArchivedSessionActionOptions };
 import { buildHostProjectionResetPatch } from './remoteHostProjection';
 import {
   reconcileThinkingEndedWithItems,
@@ -292,6 +303,10 @@ export interface RemoteStore extends PersistedState {
   /** 已归档会话投影（session.listArchived；归档页专用，普通首页列表不含）。 */
   archivedLoaded: boolean;
   archivedSessions: SessionSummary[];
+  /** 归档批量删除在途状态（挂在 store 内：跨路由卸载保留进度、互斥与停止能力）。 */
+  archiveDeleteFlow: ArchiveDeleteFlowState | null;
+  /** 归档批量还原在途状态（与删除共用互斥锁）。 */
+  archiveBatchRestoring: boolean;
   /** 首页卡片摘要（session.digests）：上下文占用/todo 进度/当前执行行。 */
   digests: Record<string, SessionDigest>;
   /** 桌面赛马默认配置（race.defaults；旧桌面无此方法时 null）。 */
@@ -462,10 +477,16 @@ export interface RemoteStore extends PersistedState {
   refreshSessionDomain: () => Promise<void>;
   /** 拉取已归档会话（归档页；旧桌面无此方法时静默空数组并标记已加载）。 */
   refreshArchivedSessions: () => Promise<void>;
-  /** 还原归档到普通会话列表；成功返回 true 并刷新首页列表。 */
-  restoreArchivedSession: (sessionId: string) => Promise<boolean>;
+  /** 还原归档到普通会话列表；成功返回 true 并按需提示/刷新首页列表。 */
+  restoreArchivedSession: (sessionId: string, opts?: ArchivedSessionActionOptions) => Promise<boolean>;
   /** 彻底删除已归档会话；成功返回 true。 */
-  deleteArchivedSession: (sessionId: string) => Promise<boolean>;
+  deleteArchivedSession: (sessionId: string, opts?: ArchivedSessionActionOptions) => Promise<boolean>;
+  /** 归档批量删除唯一执行器（清空全部 / 按天清理 / 多选批量删除共用）。 */
+  runArchiveDeleteFlow: (targets: readonly SessionSummary[], kind: ArchiveDeleteFlowKind) => Promise<void>;
+  /** 请求中止当前归档批量删除（在途条收尾后停止）。 */
+  stopArchiveDeleteFlow: () => void;
+  /** 归档批量还原执行器（静默逐条执行，收尾统一提示与对账）。 */
+  runArchiveBatchRestore: (sessionIds: readonly string[]) => Promise<number>;
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
    *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
   upsertSession: (summary: SessionSummary) => void;
@@ -669,6 +690,25 @@ function clearCtxOverflowDismissIfResolved(
   set({ ctxOverflowDismissed: next });
 }
 
+function createArchiveBatchDeps(
+  set: (partial: Partial<RemoteStore>) => void,
+  get: () => RemoteStore,
+): ArchiveBatchDeps {
+  return {
+    getArchivedSessions: () => get().archivedSessions,
+    getDeleteFlow: () => get().archiveDeleteFlow,
+    setDeleteFlow: (flow) => set({ archiveDeleteFlow: flow }),
+    isBatchRestoring: () => get().archiveBatchRestoring,
+    setBatchRestoring: (restoring) => set({ archiveBatchRestoring: restoring }),
+    clearActiveSwipe: () => set({ activeSwipeId: null }),
+    deleteOne: (id, opts) => get().deleteArchivedSession(id, opts),
+    restoreOne: (id, opts) => get().restoreArchivedSession(id, opts),
+    refreshSessions: () => get().refreshSessions(),
+    refreshArchivedSessions: () => get().refreshArchivedSessions(),
+    showToast: (msg) => get().showToast(msg),
+  };
+}
+
 export const useRemoteStore = create<RemoteStore>()(
   persist(
     (set, get) => ({
@@ -696,6 +736,8 @@ export const useRemoteStore = create<RemoteStore>()(
       sessions: [],
       archivedLoaded: false,
       archivedSessions: [],
+      archiveDeleteFlow: null,
+      archiveBatchRestoring: false,
       digests: {},
       approvals: [],
       planDismissed: readDismissedMap(PLAN_DISMISS_KEY),
@@ -859,6 +901,7 @@ export const useRemoteStore = create<RemoteStore>()(
         resetAntigravityPoolCache(client.call);
         resetMobileXAgentStore();
         bumpRaceWindowEpoch();
+        bumpArchiveBatchEpoch();
         set({
           deviceToken: '',
           deviceId: '',
@@ -915,6 +958,7 @@ export const useRemoteStore = create<RemoteStore>()(
         resetAntigravityPoolCache(client.call);
         resetMobileXAgentStore();
         bumpRaceWindowEpoch();
+        bumpArchiveBatchEpoch();
         set({
           deviceToken: '',
           deviceId: '',
@@ -1538,7 +1582,9 @@ export const useRemoteStore = create<RemoteStore>()(
         });
       },
 
-      restoreArchivedSession: async (sessionId) => {
+      restoreArchivedSession: async (sessionId, opts) => {
+        const showFeedback = opts?.toast !== false;
+        const shouldRefresh = opts?.refresh !== false;
         const prev = Array.isArray(get().archivedSessions) ? get().archivedSessions : [];
         const target = prev.find((s) => s.id === sessionId);
         if (!target) return false;
@@ -1551,18 +1597,22 @@ export const useRemoteStore = create<RemoteStore>()(
           // 会话当回声滤掉、卡片回不到首页。
           reviveSession(sessionId);
           set({ sessions: [target, ...get().sessions.filter((s) => s.id !== sessionId)] });
-          get().showToast(translate('archivedRestoreToast'));
-          void get().refreshSessions();
-          void get().refreshArchivedSessions();
+          if (showFeedback) get().showToast(translate('archivedRestoreToast'));
+          if (shouldRefresh) {
+            void get().refreshSessions();
+            void get().refreshArchivedSessions();
+          }
           return true;
         } catch {
-          get().showToast(translate('archivedRestoreFailed'));
-          void get().refreshArchivedSessions();
+          if (showFeedback) get().showToast(translate('archivedRestoreFailed'));
+          if (shouldRefresh) void get().refreshArchivedSessions();
           return false;
         }
       },
 
-      deleteArchivedSession: async (sessionId) => {
+      deleteArchivedSession: async (sessionId, opts) => {
+        const showFeedback = opts?.toast !== false;
+        const shouldRefresh = opts?.refresh !== false;
         const prev = Array.isArray(get().archivedSessions) ? get().archivedSessions : [];
         const target = prev.find((s) => s.id === sessionId);
         if (!target) return false;
@@ -1570,14 +1620,26 @@ export const useRemoteStore = create<RemoteStore>()(
         try {
           await client.call('session.delete', { sessionId }, 120_000);
           clearMobileXAgentSession(sessionId);
-          get().showToast(translate('archivedDeleteToast'));
+          if (showFeedback) get().showToast(translate('archivedDeleteToast'));
           return true;
         } catch {
-          get().showToast(translate('archivedDeleteFailed'));
-          void get().refreshArchivedSessions();
+          if (showFeedback) get().showToast(translate('archivedDeleteFailed'));
+          if (shouldRefresh) void get().refreshArchivedSessions();
           return false;
         }
       },
+
+      runArchiveDeleteFlow: (targets, kind) =>
+        runArchiveDeleteFlowAction(createArchiveBatchDeps(set, get), targets, kind),
+
+      stopArchiveDeleteFlow: () =>
+        stopArchiveDeleteFlowAction(
+          () => get().archiveDeleteFlow,
+          (flow) => set({ archiveDeleteFlow: flow }),
+        ),
+
+      runArchiveBatchRestore: (sessionIds) =>
+        runArchiveBatchRestoreAction(createArchiveBatchDeps(set, get), sessionIds),
 
       compactSession: async (sessionId) => {
         try {
@@ -2344,6 +2406,7 @@ function ensureClientWiring(): void {
       resetAntigravityPoolCache(client.call);
       resetMobileXAgentStore();
       bumpRaceWindowEpoch();
+      bumpArchiveBatchEpoch();
       useRemoteStore.setState({
         deviceToken: '',
         deviceId: '',

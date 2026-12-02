@@ -13,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
 import ArchivePage, { resetArchiveListMemoryForTest } from './ArchivePage';
+import { resetBackInterceptForTest } from '../hooks/useBackIntercept';
+import { bumpArchiveBatchEpoch } from '../store/archiveBatchActions';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
@@ -21,12 +23,21 @@ const now = Date.now();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.spyOn(history, 'back').mockImplementation(() => undefined);
+  vi.spyOn(history, 'go').mockImplementation(() => undefined);
   resetArchiveListMemoryForTest();
+  resetBackInterceptForTest();
+  bumpArchiveBatchEpoch();
+  location.hash = '#archive';
+  history.replaceState(null, '', '#archive');
   useI18nStore.getState().setLocale('zh');
   useRemoteStore.setState({
     connState: 'ready',
     deviceToken: 'token',
     archivedLoaded: true,
+    archiveDeleteFlow: null,
+    archiveBatchRestoring: false,
+    toast: null,
     archivedSessions: [
       { id: 'a-1', title: '归档会话一', engine: 'codex', status: 'idle', cwd: 'D:/work', chatMode: 'work', updatedAt: now - 1000 } as never,
       { id: 'a-2', title: '归档会话二', engine: 'kimi', status: 'idle', cwd: '', chatMode: 'chat', updatedAt: now - 2000 } as never,
@@ -38,12 +49,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  bumpArchiveBatchEpoch();
+  useRemoteStore.setState({ archiveDeleteFlow: null, archiveBatchRestoring: false });
   for (const root of roots.splice(0)) {
     await act(async () => {
       root.unmount();
     });
   }
+  resetBackInterceptForTest();
   document.body.innerHTML = '';
+  vi.restoreAllMocks();
 });
 
 async function mount(): Promise<HTMLDivElement> {
@@ -73,7 +88,7 @@ function typeInput(input: HTMLInputElement, value: string): void {
 }
 
 /** 进入批量选择 → 全选 → 批量删除 → 确认，停在删除在途（首条删除由 mock 挂起）。 */
-async function startBatchDeleteInFlight(container: HTMLDivElement): Promise<void> {
+async function startBatchDeleteInFlight(container: HTMLDivElement, expectedCount = 2): Promise<void> {
   const batchBtn = Array.from(container.querySelectorAll('button')).find((b) =>
     b.getAttribute('aria-label')?.includes('批量选择'),
   );
@@ -89,7 +104,7 @@ async function startBatchDeleteInFlight(container: HTMLDivElement): Promise<void
   });
 
   const batchDeleteBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-    b.textContent?.includes('删除 (2)'),
+    b.textContent?.includes(`删除 (${expectedCount})`),
   );
   expect(batchDeleteBtn).toBeTruthy();
   await act(async () => {
@@ -277,8 +292,8 @@ describe('ArchivePage', () => {
     await act(async () => {
       confirmBtn!.click();
     });
-    expect(deleteSpy).toHaveBeenCalledWith('a-1');
-    expect(deleteSpy).toHaveBeenCalledWith('a-2');
+    expect(deleteSpy).toHaveBeenCalledWith('a-1', { toast: false, refresh: false });
+    expect(deleteSpy).toHaveBeenCalledWith('a-2', { toast: false, refresh: false });
   });
 
   it('批量删除在途显示进度，点「停止」后剩余目标不再执行删除', async () => {
@@ -292,7 +307,7 @@ describe('ArchivePage', () => {
     // 第 1 条在途：进度横幅可见
     expect(container.textContent).toContain('正在删除 1/2');
     expect(deleteSpy).toHaveBeenCalledTimes(1);
-    expect(deleteSpy).toHaveBeenCalledWith('a-1');
+    expect(deleteSpy).toHaveBeenCalledWith('a-1', { toast: false, refresh: false });
 
     // 点「停止」→ 只置中止标记；在途那条自然收尾后中断，剩余目标零删除
     const stopBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '停止');
@@ -311,7 +326,7 @@ describe('ArchivePage', () => {
     expect(buttonByLabel(container, '按天清理')?.disabled).toBe(false);
   });
 
-  it('删除在途时全局互斥：还原/删除入口与清理、刷新、返回入口全部禁用', async () => {
+  it('删除在途时全局互斥：还原/删除入口与清理、刷新、搜索、返回入口与卡片打开全部禁用', async () => {
     const first = deferred<boolean>();
     const deleteSpy = vi.fn().mockImplementationOnce(() => first.promise).mockResolvedValue(true);
     useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
@@ -326,24 +341,154 @@ describe('ArchivePage', () => {
     expect(rowActions.length).toBeGreaterThan(0);
     expect(rowActions.every((b) => b.disabled)).toBe(true);
 
-    // 工具栏破坏性入口、刷新、返回按钮禁用
+    // 工具栏破坏性入口、搜索、刷新、返回按钮全部禁用
     expect(buttonByLabel(container, '按天清理')?.disabled).toBe(true);
+    expect(buttonByLabel(container, '搜索归档会话')?.disabled).toBe(true);
     expect(buttonByLabel(container, '刷新')?.disabled).toBe(true);
     expect(buttonByLabel(container, '返回')?.disabled).toBe(true);
 
-    // 多选底栏的批量还原 / 批量删除同样锁定
+    // 多选底栏的批量还原 / 批量删除 / 完成同样锁定
     const batchRestore = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('还原 (2)'),
     );
     const batchDelete = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('删除 (2)'),
     );
+    const batchDone = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent === '完成',
+    );
     expect(batchRestore?.disabled).toBe(true);
     expect(batchDelete?.disabled).toBe(true);
+    expect(batchDone?.disabled).toBe(true);
+
+    // 点击卡片 / 按回车也不会跳转离开归档页
+    const cardBtn = container.querySelector<HTMLElement>('[data-session-id="a-1"] [role="button"]');
+    expect(cardBtn).toBeTruthy();
+    await act(async () => {
+      cardBtn!.click();
+      cardBtn!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(location.hash).toBe('#archive');
 
     await act(async () => {
       first.resolve(true);
     });
+  });
+
+  it('离开归档页再返回，删除进度行与停止按钮及互斥锁定无损恢复', async () => {
+    const first = deferred<boolean>();
+    const second = deferred<boolean>();
+    useRemoteStore.setState({
+      archivedSessions: [
+        { id: 'a-1', title: '归档会话一', engine: 'codex', status: 'idle', cwd: 'D:/work', chatMode: 'work', updatedAt: now - 1000 } as never,
+        { id: 'a-2', title: '归档会话二', engine: 'kimi', status: 'idle', cwd: '', chatMode: 'chat', updatedAt: now - 2000 } as never,
+        { id: 'a-3', title: '归档会话三', engine: 'codex', status: 'idle', cwd: '', chatMode: 'chat', updatedAt: now - 3000 } as never,
+      ],
+    });
+    const deleteSpy = vi
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockResolvedValue(true);
+    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+
+    const firstMount = await mount();
+    await startBatchDeleteInFlight(firstMount, 3);
+    expect(firstMount.textContent).toContain('正在删除 1/3');
+
+    // 模拟离开归档页（App key=route.page 卸载组件）
+    const unmounted = roots.pop()!;
+    await act(async () => {
+      unmounted.unmount();
+    });
+
+    // 离开期间第 1 条完成，推进到第 2/3 条
+    await act(async () => {
+      first.resolve(true);
+    });
+    expect(useRemoteStore.getState().archiveDeleteFlow).toEqual({
+      kind: 'manual',
+      current: 2,
+      total: 3,
+      stopRequested: false,
+    });
+
+    // 回到归档页（重新挂载新实例）：进度条与停止钮立即呈现、非手动删除也保持互斥锁定
+    const remounted = await mount();
+    expect(remounted.textContent).toContain('正在删除 2/3');
+    expect(buttonByLabel(remounted, '返回')?.disabled).toBe(true);
+    expect(buttonByLabel(remounted, '搜索归档会话')?.disabled).toBe(true);
+    expect(buttonByLabel(remounted, '按天清理')?.disabled).toBe(true);
+
+    // 仍可在重挂载后的页面点击「停止」安全中止
+    const stopBtn = Array.from(remounted.querySelectorAll('button')).find((b) => b.textContent === '停止');
+    expect(stopBtn).toBeTruthy();
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopBtn!.disabled).toBe(true);
+
+    await act(async () => {
+      second.resolve(true);
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(2);
+    expect(remounted.textContent).not.toContain('正在删除');
+    expect(useRemoteStore.getState().toast?.message).toBe('已中止：已删除 2 条，保留 1 条');
+    expect(buttonByLabel(remounted, '返回')?.disabled).toBe(false);
+  });
+
+  it('平铺模式下删除在途时点击卡片与连按系统返回键均不会离开归档页', async () => {
+    localStorage.setItem('cs.mobile.archive.groupByProject', '0');
+    const first = deferred<boolean>();
+    const deleteSpy = vi.fn().mockImplementationOnce(() => first.promise).mockResolvedValue(true);
+    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+
+    const pageBackListener = vi.fn();
+    window.addEventListener('cyberslots:page-back', pageBackListener);
+
+    try {
+      const container = await mount();
+      // 点击「清全」路径：清理抽屉 → 清空全部 → 确认弹窗
+      await act(async () => {
+        buttonByLabel(container, '按天清理')!.click();
+      });
+      const clearAllBtn = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent === '清空全部');
+      expect(clearAllBtn).toBeTruthy();
+      await act(async () => {
+        clearAllBtn!.click();
+      });
+      const confirmClearAll = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(
+        (b) => b.textContent === '清空全部归档会话',
+      );
+      expect(confirmClearAll).toBeTruthy();
+      await act(async () => {
+        confirmClearAll!.click();
+      });
+
+      expect(container.textContent).toContain('正在删除 1/2');
+      // 点卡片不会跳转
+      const cardBtn = container.querySelector<HTMLElement>('[data-session-id="a-1"] [role="button"]')!;
+      await act(async () => {
+        cardBtn.click();
+      });
+      expect(location.hash).toBe('#archive');
+
+      // 连续触发两次 popstate（系统返回），每次都应重装拦截而不放行页面后退
+      await act(async () => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await act(async () => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      expect(pageBackListener).not.toHaveBeenCalled();
+
+      await act(async () => {
+        first.resolve(true);
+      });
+    } finally {
+      window.removeEventListener('cyberslots:page-back', pageBackListener);
+      localStorage.setItem('cs.mobile.archive.groupByProject', '1');
+    }
   });
 
   it('实时对账：执行中被还原/移除的目标跳过，不再对其调用删除', async () => {
@@ -362,7 +507,7 @@ describe('ArchivePage', () => {
     });
 
     expect(deleteSpy).toHaveBeenCalledTimes(1);
-    expect(deleteSpy).toHaveBeenCalledWith('a-1');
+    expect(deleteSpy).toHaveBeenCalledWith('a-1', { toast: false, refresh: false });
     expect(container.textContent).not.toContain('正在删除');
     expect(useRemoteStore.getState().toast?.message).toBe('已清理 1 个归档会话');
   });
