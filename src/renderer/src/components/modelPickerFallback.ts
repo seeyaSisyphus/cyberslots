@@ -8,10 +8,10 @@
  * 用 Record 表而非 engine 字面量比较（契约 311/450），新增引擎只登记一张表。
  */
 
-import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
+import type { AppSettings, DshCatalog, EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
 import { antigravityCanonicalModelId, type AntigravityCatalogModelView } from '@shared/antigravity';
 import { engineManifest, engineUsesOmpCatalog, engineUsesOpencodeCatalog, type EngineModelCatalogSource } from '@shared/engines';
-import { engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
+import { engineModelDefault, engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
 import { OMP_RUNTIME_PROVIDERS } from '@shared/types';
 import { filterHiddenSlugs, withCurrent } from '@shared/modelCatalog';
 
@@ -30,6 +30,8 @@ export interface ModelPickerFallbackInput {
   piModels: readonly PiConfigModelView[];
   antigravityModels: readonly AntigravityCatalogModelView[];
   hidden: readonly string[];
+  settings?: AppSettings | null;
+  dshCatalog?: DshCatalog | null;
 }
 
 interface Slugs {
@@ -68,6 +70,7 @@ const FALLBACKS: Partial<Record<EngineModelCatalogSource, FallbackFn>> = {
 export function modelPickerFallback(input: ModelPickerFallbackInput): {
   current: string;
   available: string[];
+  active: string;
 } {
   const manifest = engineManifest(input.engine);
   const agyEngine = needsAntigravityCatalog(input.engine);
@@ -113,5 +116,22 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     raw = [...new Set(raw.map((id) => antigravityCanonicalModelId(id, agySlugs)))];
   }
   const available = filterHiddenSlugs(raw, input.hidden, current);
-  return { current, available };
+  const catalogDefault = input.engine
+    ? engineModelDefault(input.engine, {
+        snap: null,
+        settings: input.settings ?? undefined,
+        ompCatalog: input.ompCatalog ?? null,
+        ocCatalog: input.opencodeCatalog ?? null,
+        dshCatalog: input.dshCatalog ?? null,
+        piModels: input.piModels,
+        antigravityModels: input.antigravityModels,
+        lang: input.settings?.language ?? 'zh',
+      })
+    : '';
+  const active =
+    current ||
+    (catalogDefault && available.includes(catalogDefault) ? catalogDefault : '') ||
+    available[0] ||
+    '';
+  return { current, available, active };
 }

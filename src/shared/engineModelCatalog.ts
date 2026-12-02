@@ -199,7 +199,11 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
       if (!ocCatalog) return '';
       const hidden = new Set(hiddenModelSlugs(src.settings, engine));
       const visible = ocCatalog.models.filter((m) => !hidden.has(m.slug));
-      const def = visible.find((m) => ocCatalog.defaults[m.providerID] === m.modelID);
+      const explicit = ocCatalog.defaultModel ? visible.find((m) => m.slug === ocCatalog.defaultModel) : undefined;
+      const defaultsMap = ocCatalog.defaults;
+      const def =
+        explicit ??
+        (defaultsMap ? visible.find((m) => Boolean(m.providerID) && defaultsMap[m.providerID] === m.modelID) : undefined);
       return def?.slug ?? visible[0]?.slug ?? '';
     },
   };

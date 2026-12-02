@@ -16,6 +16,42 @@ ObjC.import('AppKit');
 ObjC.import('CoreGraphics');
 ObjC.import('ApplicationServices');
 
+// D3: JXA does not auto-bridge ApplicationServices / CoreGraphics / CoreFoundation C functions;
+// bind each explicitly (per-entry try/catch so missing OS symbols degrade without crashing startup).
+(function bindNativeApis() {
+  var defs = [
+    ['AXIsProcessTrusted', ['bool', []]],
+    ['AXUIElementCreateApplication', ['id', ['int']]],
+    ['AXUIElementCopyAttributeValue', ['int', ['id', 'id', 'id*']]],
+    ['AXUIElementSetAttributeValue', ['int', ['id', 'id', 'id']]],
+    ['AXUIElementPerformAction', ['int', ['id', 'id']]],
+    ['AXUIElementCopyActionNames', ['int', ['id', 'id*']]],
+    ['AXUIElementSetMessagingTimeout', ['int', ['id', 'float']]],
+    ['AXValueGetValue', ['bool', ['id', 'uint32', 'void*']]],
+    ['CFCopyDescription', ['id', ['id']]],
+    ['CGMainDisplayID', ['uint32', []]],
+    ['CGDisplayBounds', ['CGRect', ['uint32']]],
+    ['CGWindowListCopyWindowInfo', ['id', ['uint32', 'uint32']]],
+    ['CGPointMake', ['CGPoint', ['double', 'double']]],
+    ['CGEventSourceCreate', ['id', ['uint32']]],
+    ['CGEventCreateMouseEvent', ['id', ['id', 'uint32', 'CGPoint', 'uint32']]],
+    ['CGEventCreateKeyboardEvent', ['id', ['id', 'uint16', 'bool']]],
+    ['CGEventCreateScrollWheelEvent2', ['id', ['id', 'uint32', 'uint32', 'int32', 'int32', 'int32']]],
+    ['CGEventCreateScrollWheelEvent', ['id', ['id', 'uint32', 'uint32', 'int32']]],
+    ['CGEventKeyboardSetUnicodeString', ['void', ['id', 'uint64', 'void*']]],
+    ['CGEventSetFlags', ['void', ['id', 'uint64']]],
+    ['CGEventSetIntegerValueField', ['void', ['id', 'uint32', 'int64']]],
+    ['CGEventPost', ['void', ['uint32', 'id']]],
+  ];
+  for (var i = 0; i < defs.length; i++) {
+    try {
+      ObjC.bindFunction(defs[i][0], defs[i][1]);
+    } catch {
+      /* Missing symbol degrades cleanly at call site */
+    }
+  }
+})();
+
 var MAX_ELEMENTS = 600;
 var TREE_TIME_BUDGET_SEC = 3.5;
 var SHOT_MAX_DIM = 1568;
@@ -209,7 +245,7 @@ function safeCloseHandle(handle) {
 
 function safeRemovePath(fm, path) {
   try {
-    fm.removeItemAtPathError($(path), null);
+    fm.removeItemAtPathError($(path), $());
   } catch {
     /* ignore */
   }
@@ -249,8 +285,8 @@ function runCommand(launchPath, args, stdinStr, timeoutSec) {
   var fm = $.NSFileManager.defaultManager;
   var outPath = makeCmdTempFile('out');
   var errPath = makeCmdTempFile('err');
-  fm.createFileAtPathContentsAttributes($(outPath), $.NSData.data, null);
-  fm.createFileAtPathContentsAttributes($(errPath), $.NSData.data, null);
+  fm.createFileAtPathContentsAttributes($(outPath), $.NSData.data, $());
+  fm.createFileAtPathContentsAttributes($(errPath), $.NSData.data, $());
   var outHandle = $.NSFileHandle.fileHandleForWritingAtPath($(outPath));
   var errHandle = $.NSFileHandle.fileHandleForWritingAtPath($(errPath));
   if (!outHandle || !errHandle) {
@@ -364,15 +400,10 @@ function axCopyArray(element, attrName) {
   var val = axCopyAttr(element, attrName);
   if (!val) return [];
   try {
-    var count = Number($.CFArrayGetCount(val));
-    var out = [];
-    for (var i = 0; i < count; i++) {
-      out.push($.CFArrayGetValueAtIndex(val, i));
-    }
-    return out;
-  } catch {
     var arr = ObjC.unwrap(val);
     return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
   }
 }
 
@@ -530,7 +561,7 @@ function listWindows() {
 
   var infoList = $.CGWindowListCopyWindowInfo(
     $.kCGWindowListOptionAll | $.kCGWindowListExcludeDesktopElements,
-    $.kCGNullWindowID
+    0
   );
   if (!infoList) return { windows: [] };
 
@@ -1152,7 +1183,10 @@ function scroll(params) {
   var dir = delta >= 0 ? 1 : -1;
   var src = $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
   for (var i = 0; i < notches; i++) {
-    var evt = $.CGEventCreateScrollWheelEvent(src, $.kCGScrollEventUnitLine, 1, dir);
+    var evt =
+      typeof $.CGEventCreateScrollWheelEvent2 === 'function'
+        ? $.CGEventCreateScrollWheelEvent2(src, $.kCGScrollEventUnitLine, 1, dir, 0, 0)
+        : $.CGEventCreateScrollWheelEvent(src, $.kCGScrollEventUnitLine, 1, dir);
     if (!evt) throw new ToolError('创建 CGEvent 滚轮事件失败');
     $.CGEventPost($.kCGHIDEventTap, evt);
     if (i + 1 < notches) sleepSec(0.02);
@@ -1383,7 +1417,7 @@ function captureWindow(params) {
     if (meta.blank) out.blank = true;
     return out;
   } finally {
-    $.NSFileManager.defaultManager.removeItemAtPathError($(tmp), null);
+    $.NSFileManager.defaultManager.removeItemAtPathError($(tmp), $());
   }
 }
 
@@ -1417,7 +1451,7 @@ function captureScreen(params) {
     if (meta.blank) out.blank = true;
     return out;
   } finally {
-    $.NSFileManager.defaultManager.removeItemAtPathError($(tmp), null);
+    $.NSFileManager.defaultManager.removeItemAtPathError($(tmp), $());
   }
 }
 
@@ -1442,9 +1476,9 @@ function findBundleByName(name) {
   var bases = ['/Applications', home + '/Applications', '/System/Applications', '/System/Applications/Utilities'];
   var fuzzyMatch = null;
   for (var i = 0; i < bases.length; i++) {
-    var entries = ObjC.unwrap(fm.contentsOfDirectoryAtPathError($(bases[i]), null)) || [];
+    var entries = ObjC.unwrap(fm.contentsOfDirectoryAtPathError($(bases[i]), $())) || [];
     for (var j = 0; j < entries.length; j++) {
-      var entry = String(entries[j]);
+      var entry = String(ObjC.unwrap(entries[j]));
       if (!/\.app$/i.test(entry)) continue;
       var stem = entry.slice(0, -4).toLowerCase();
       if (stem === needle || stem === rawNeedle) {
@@ -1545,17 +1579,22 @@ function main() {
     if (len === 0) break;
     buf.appendData(chunk);
 
+    var nlSep = $('\n').dataUsingEncoding($.NSUTF8StringEncoding);
     while (true) {
+      var bufLen = Number(buf.length);
+      if (bufLen === 0) break;
       var nlRange = buf.rangeOfDataOptionsRange(
-        $('\n').dataUsingEncoding($.NSUTF8StringEncoding),
+        nlSep,
         0,
-        $.NSMakeRange(0, Number(buf.length))
+        $.NSMakeRange(0, bufLen)
       );
-      if (nlRange.location === $.NSNotFound) break;
+      var nlLoc = Number(nlRange.location);
+      var nlLen = Number(nlRange.length);
+      if (!(nlLoc >= 0) || nlLen <= 0 || nlLoc >= bufLen) break;
 
-      var lineData = buf.subdataWithRange($.NSMakeRange(0, nlRange.location));
-      var tailOffset = nlRange.location + nlRange.length;
-      var tailData = buf.subdataWithRange($.NSMakeRange(tailOffset, Number(buf.length) - tailOffset));
+      var lineData = buf.subdataWithRange($.NSMakeRange(0, nlLoc));
+      var tailOffset = nlLoc + nlLen;
+      var tailData = buf.subdataWithRange($.NSMakeRange(tailOffset, bufLen - tailOffset));
       buf.setData(tailData);
 
       var line = (ObjC.unwrap($.NSString.alloc.initWithDataEncoding(lineData, $.NSUTF8StringEncoding)) || '').trim();

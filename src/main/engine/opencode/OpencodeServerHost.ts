@@ -44,6 +44,7 @@ import { OC_V2_ROUTES, isOpencodeTodoCapableVersion, looksLikeHtml } from './ope
 import {
   parseOpencodeCatalogJson,
   parseOpencodeConfigPayload,
+  parseOpencodeDefaultModel,
   parseOpencodePluginRegistryRows,
 } from './dialect/wireParse';
 import { decideOpencodeExperimental, mergeOpencodeContent } from './subagentConfig';
@@ -662,10 +663,20 @@ export class OpencodeServerHost {
         catalog.settled = settled;
         lastCatalog = catalog;
         if (settled) {
-          if (this.generation === gen) {
-            this.catalogCache = { gen, catalog };
-            this.catalogRetry = undefined;
+          if (this.generation !== gen) {
+            catalog.settled = false;
+            lastCatalog = catalog;
+            break;
           }
+          const def = await this.fetchDefaultModel(Math.min(2_000, Math.max(250, remaining())));
+          if (this.generation !== gen) {
+            catalog.settled = false;
+            lastCatalog = catalog;
+            break;
+          }
+          catalog = this.applyDefaultModel(catalog, def);
+          this.catalogCache = { gen, catalog };
+          this.catalogRetry = undefined;
           return catalog;
         }
       }
@@ -673,8 +684,12 @@ export class OpencodeServerHost {
 
     // 预算用尽仍不就绪：返回**当前最好结果**并如实标 `settled:false`（不缓存就绪性，
     // 下次调用按节流窗重拉自愈）。绝不谎报就绪。
-    const best: OpencodeCatalog = lastCatalog ?? { models: [], defaults: {} };
+    let best: OpencodeCatalog = lastCatalog ?? { models: [], defaults: {} };
     best.settled = false;
+    if (best.models.length > 0 && remaining() > 0 && this.generation === gen) {
+      const def = await this.fetchDefaultModel(Math.min(1_000, Math.max(250, remaining())));
+      if (this.generation === gen) best = this.applyDefaultModel(best, def);
+    }
     // 有残缺目录时不贴 error（UI 仍可展示已有模型）；空目录才把最后一次失败原因透出。
     if (!best.models.length && lastError) best.error = lastError;
     // **不降级**：已就绪的旧缓存不能被本次 503/网络失败的空结果覆盖 —— 否则目录事件
@@ -700,6 +715,34 @@ export class OpencodeServerHost {
       error: best.error,
     });
     return best;
+  }
+
+  private async fetchDefaultModel(
+    timeoutMs: number,
+  ): Promise<{ providerID: string; modelID: string; slug: string } | undefined> {
+    try {
+      const { res, text: raw } = await opencodeFetchWithTimeoutBody(
+        `${this.baseUrl}${OC_V2_ROUTES.modelDefault}`,
+        { headers: this.headers() },
+        timeoutMs,
+      );
+      if (!res.ok || looksLikeHtml(raw)) return undefined;
+      return parseOpencodeDefaultModel(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private applyDefaultModel(
+    catalog: OpencodeCatalog,
+    def: { providerID: string; modelID: string; slug: string } | undefined,
+  ): OpencodeCatalog {
+    if (!def) return catalog;
+    return {
+      ...catalog,
+      defaultModel: def.slug,
+      defaults: { ...catalog.defaults, [def.providerID]: def.modelID },
+    };
   }
 
   /**

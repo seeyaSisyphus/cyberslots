@@ -1842,4 +1842,64 @@ describe('EngineCliVersionSection：独立更新源（npm registry）按需弹�
     expect(dialog).toContain('更新源');
     expect(dialog).toContain('https://registry.npmjs.org');
   });
+
+  it('B3 回归：npm 进度超过 15s 无新进展时隐藏陈旧速率并显示停滞等待提示', async () => {
+    vi.useFakeTimers();
+    try {
+      let emitProgress: ((p: import('@shared/types').EngineCliUpdateProgress) => void) | undefined;
+      installApi({
+        versions: [base({ engine: 'opencode', state: 'outdated', current: '2.4.1', latest: '2.4.3' })],
+        updating: ['opencode'],
+        queued: [],
+        progress: {
+          opencode: {
+            engine: 'opencode',
+            phase: 'installing',
+            via: 'npm',
+            receivedBytes: 8_800,
+            bytesPerSec: 1_600,
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        },
+      });
+      (window as unknown as { cyberslots: { onEngineCliUpdateProgress: unknown } }).cyberslots.onEngineCliUpdateProgress = (
+        cb: (p: import('@shared/types').EngineCliUpdateProgress) => void,
+      ) => {
+        emitProgress = cb;
+        return () => {};
+      };
+
+      await renderSection();
+      // 刚收到进度时：展示实时速率，不误报停滞
+      expect(container.textContent).toContain('/s');
+      expect(container.textContent).not.toContain('无新进展');
+
+      // 停滞 16 秒无新日志写入 → 隐藏冻结的 1.6 KB/s，显式提示已停滞秒数
+      await act(async () => {
+        vi.advanceTimersByTime(16_000);
+      });
+      expect(container.textContent).not.toContain('/s');
+      expect(container.textContent).toContain('16s');
+      expect(container.textContent).toContain('无新进展');
+
+      // 恢复写入新进展 → 停滞提示消失，恢复显示速率
+      const now = Date.now();
+      await act(async () => {
+        emitProgress?.({
+          engine: 'opencode',
+          phase: 'installing',
+          via: 'npm',
+          receivedBytes: 12_000,
+          bytesPerSec: 2_400,
+          startedAt: now - 20_000,
+          updatedAt: now,
+        });
+      });
+      expect(container.textContent).toContain('/s');
+      expect(container.textContent).not.toContain('无新进展');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

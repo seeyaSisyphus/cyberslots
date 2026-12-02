@@ -518,6 +518,29 @@ export function EngineCliVersionSection({
   const queuedRollingBack = useMemo(() => new Set(snap?.queuedRollingBack ?? []), [snap?.queuedRollingBack]);
   const updatable = useMemo(() => displayList.filter((v) => v.state === 'outdated'), [displayList]);
   const isAnyUpdating = updating.size > 0 || Object.keys(progress).length > 0;
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  const progressObservedRef = useRef<PartialEngineMap<{ key: string; since: number }>>({});
+  useEffect(() => {
+    const obs = progressObservedRef.current;
+    const now = Date.now();
+    for (const eng of Object.keys(obs) as EngineId[]) {
+      const p = progress[eng];
+      if (!p || p.phase === 'done') delete obs[eng];
+    }
+    for (const [eng, p] of Object.entries(progress) as Array<[EngineId, EngineCliUpdateProgress | undefined]>) {
+      if (!p || p.phase === 'done') continue;
+      const key = `${p.startedAt}|${p.updatedAt}|${p.receivedBytes ?? ''}`;
+      if (obs[eng]?.key !== key) {
+        obs[eng] = { key, since: now };
+        setTickNow(now);
+      }
+    }
+  }, [progress]);
+  useEffect(() => {
+    if (!isAnyUpdating) return;
+    const id = setInterval(() => setTickNow(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [isAnyUpdating]);
   const savedHost = registryHost(savedRegistry);
   const detectedRegistry = useMemo(
     () => (savedRegistry ? undefined : snap?.versions.find((v) => v.registry)?.registry),
@@ -849,6 +872,13 @@ export function EngineCliVersionSection({
               live && live.receivedBytes != null && live.totalBytes
                 ? Math.min(100, Math.max(0, Math.floor((live.receivedBytes / live.totalBytes) * 100)))
                 : undefined;
+            const liveObs = progressObservedRef.current[info.engine];
+            const liveKey = live ? `${live.startedAt}|${live.updatedAt}|${live.receivedBytes ?? ''}` : '';
+            const idleSec =
+              live && liveObs && liveObs.key === liveKey ? Math.max(0, Math.floor((tickNow - liveObs.since) / 1000)) : 0;
+            const progressStalled = Boolean(
+              live && live.phase !== 'done' && (live.via === 'npm' || live.via === 'direct') && idleSec >= 15,
+            );
             // 检查在途时锁住写入口：此刻的 state 还是上一轮读数，据此发起升级
             // 会用旧结论做破坏性动作（停引擎 + 替换 CLI）。
             const canUpdate =
@@ -1100,10 +1130,15 @@ export function EngineCliVersionSection({
                           {fmtBytes(live.receivedBytes)} / {fmtBytes(live.totalBytes)}
                         </span>
                       )}
-                      {live.bytesPerSec != null && live.bytesPerSec > 0 && (
+                      {live.bytesPerSec != null && live.bytesPerSec > 0 && !progressStalled && (
                         <span className="shrink-0 font-mono tabular-nums">{fmtBytes(live.bytesPerSec)}/s</span>
                       )}
-                      {live.etaMs != null && live.etaMs > 0 && <span className="shrink-0">{fmtEta(t, live.etaMs)}</span>}
+                      {live.etaMs != null && live.etaMs > 0 && !progressStalled && (
+                        <span className="shrink-0">{fmtEta(t, live.etaMs)}</span>
+                      )}
+                      {progressStalled && (
+                        <span className="shrink-0 text-warn">{t('cliNpmStalledWait', { sec: idleSec })}</span>
+                      )}
                       {live.resumedFrom != null && live.resumedFrom > 0 && (
                         <span className="shrink-0">{t('cliProgressResumed', { size: fmtBytes(live.resumedFrom) })}</span>
                       )}

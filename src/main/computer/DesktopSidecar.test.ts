@@ -310,5 +310,54 @@ for k in invalid_inputs:
     expect(jxaSource).toContain('NSUTF16LittleEndianStringEncoding');
     expect(jxaSource).toContain('utf16.bytes');
     expect(jxaSource).not.toContain('var utf16 = [];');
+
+    // D1–D6 macOS JXA 回归守卫：
+    //  - D1: main() 数值化比较 nlRange.location/length 与 bufLen，禁止 === $.NSNotFound；
+    //  - D2: ObjC 可空指针参数传 $() 而非 JS null；
+    //  - D3: 显式 ObjC.bindFunction（且 AXUIElementSetMessagingTimeout 为 float，含 CFCopyDescription / CGEvent）；
+    //  - D4: listWindows 使用字面量 0 替代 undefined 的 $.kCGNullWindowID；
+    //  - D5: findBundleByName 对目录元素再执行 ObjC.unwrap(entries[j])；
+    //  - D6: axCopyArray 使用 ObjC.unwrap(val)，禁止无效的 $.CFArrayGetValueAtIndex。
+    expect(jxaSource).not.toContain('$.NSNotFound');
+    expect(jxaSource).toContain('var nlLoc = Number(nlRange.location)');
+    expect(jxaSource).toContain('var nlLen = Number(nlRange.length)');
+    expect(jxaSource).not.toContain('kCGNullWindowID');
+    expect(jxaSource).not.toContain('CFArrayGetValueAtIndex');
+    expect(jxaSource).toContain('ObjC.unwrap(entries[j])');
+    expect(jxaSource).toContain('AXUIElementSetMessagingTimeout');
+    expect(jxaSource).toMatch(/['"]AXUIElementSetMessagingTimeout['"]\s*,\s*\[\s*['"]int['"]\s*,\s*\[\s*['"]id['"]\s*,\s*['"]float['"]\s*\]\s*\]/);
+    expect(jxaSource).toContain("['CFCopyDescription', ['id', ['id']]]");
+    expect(jxaSource).toContain("['AXIsProcessTrusted', ['bool', []]]");
+    expect(jxaSource).toContain("['CGWindowListCopyWindowInfo', ['id', ['uint32', 'uint32']]]");
+    expect(jxaSource).toContain("['CGEventKeyboardSetUnicodeString', ['void', ['id', 'uint64', 'void*']]]");
+    expect(jxaSource).not.toMatch(/removeItemAtPathError\([^)]*,\s*null\s*\)/);
+    expect(jxaSource).not.toMatch(/createFileAtPathContentsAttributes\([^)]*,\s*null\s*\)/);
+    expect(jxaSource).not.toMatch(/contentsOfDirectoryAtPathError\([^)]*,\s*null\s*\)/);
   });
+
+  it.runIf(process.platform === 'darwin')(
+    'macOS-only 冒烟：osascript 启动 DesktopSidecar.js 并连发 3 条 get_screen_size 全部返回有效 JSON',
+    () => {
+      const payload = [
+        JSON.stringify({ id: 1, method: 'get_screen_size' }),
+        JSON.stringify({ id: 2, method: 'get_screen_size' }),
+        JSON.stringify({ id: 3, method: 'get_screen_size' }),
+      ].join('\n') + '\n';
+      const proc = spawnSync('osascript', ['-l', 'JavaScript', JXA_SIDECAR], {
+        input: payload,
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      expect(proc.status, `osascript stderr: ${proc.stderr}`).toBe(0);
+      const lines = proc.stdout.trim().split(/\r?\n/).filter(Boolean);
+      expect(lines).toHaveLength(3);
+      for (const [idx, line] of lines.entries()) {
+        const parsed = JSON.parse(line) as { id?: number; result?: { width?: number; height?: number }; error?: unknown };
+        expect(parsed.id).toBe(idx + 1);
+        expect(parsed.error).toBeUndefined();
+        expect(parsed.result?.width).toBeGreaterThan(0);
+        expect(parsed.result?.height).toBeGreaterThan(0);
+      }
+    },
+  );
 });

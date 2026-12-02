@@ -3156,6 +3156,44 @@ describe('OpencodeAdapter 残缺目录不得重置用户模型', () => {
     expect(of(events, 'models.update').at(-1)?.current).toBe('opencode/free');
     await adapter.dispose();
   });
+
+  it('C1 回归：会话初始 modelId 为空时采纳 catalog.defaultModel（先于 free 与 models[0]）', async () => {
+    const { adapter, events } = await makeAdapter({
+      modelId: '',
+      deferredStart: true,
+      catalog: {
+        models: [
+          { slug: 'openrouter/stepfun/step-5', providerID: 'openrouter', providerName: 'OpenRouter', modelID: 'stepfun/step-5' },
+          { slug: 'opencode/free', providerID: 'opencode', providerName: 'OpenCode', modelID: 'free', costInput: 0 },
+          { slug: 'deepseek/deepseek-flash', providerID: 'deepseek', providerName: 'DeepSeek', modelID: 'deepseek-flash' },
+        ],
+        defaults: { deepseek: 'deepseek-flash' },
+        defaultModel: 'deepseek/deepseek-flash',
+        settled: true,
+      },
+    });
+    await adapter.start();
+    expect(of(events, 'models.update').at(-1)?.current).toBe('deepseek/deepseek-flash');
+    await adapter.dispose();
+  });
+
+  it('C1 回归：catalog.settled=false 且默认模型尚未进残缺目录时仍保留 catalog.defaultModel', async () => {
+    const { adapter, events } = await makeAdapter({
+      modelId: '',
+      deferredStart: true,
+      catalog: {
+        models: [
+          { slug: 'openrouter/stepfun/step-5', providerID: 'openrouter', providerName: 'OpenRouter', modelID: 'stepfun/step-5' },
+        ],
+        defaults: { deepseek: 'deepseek-flash' },
+        defaultModel: 'deepseek/deepseek-flash',
+        settled: false,
+      },
+    });
+    await adapter.start();
+    expect(of(events, 'models.update').at(-1)?.current).toBe('deepseek/deepseek-flash');
+    await adapter.dispose();
+  });
 });
 
 /**

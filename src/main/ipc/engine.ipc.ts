@@ -48,6 +48,7 @@ import type { IpcRegisterContext } from './types';
 let engineConfigsCache: { at: number; key: string; snap: EngineConfigsSnapshot } | null = null;
 let engineConfigsLoading: Promise<EngineConfigsSnapshot> | null = null;
 let engineConfigsLoadingKey = '';
+let engineConfigsLoadingForce = false;
 /** 缓存代数：升级尝试后作废时 ++，作废前发出的读取不得再写回（哪怕它后来才落定）。 */
 let engineConfigsGen = 0;
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
@@ -64,6 +65,17 @@ export function invalidateEngineConfigsSnapshot(): void {
   engineConfigsCache = null;
   engineConfigsLoading = null;
   engineConfigsLoadingKey = '';
+  engineConfigsLoadingForce = false;
+}
+
+function engineConfigProbeOpts(s: ReturnType<IpcRegisterContext['settings']['get']>) {
+  return {
+    claudeCliPath: s.claudeCliPath ?? '',
+    dshCliPath: s.dshCliPath,
+    dshSourceDir: s.dshSourceDir,
+    piCliPath: s.piCliPath,
+    antigravityCliPath: s.antigravityCliPath,
+  };
 }
 
 /** 快照 → 单引擎计划读数（版本 + 安装态）的映射在
@@ -73,6 +85,13 @@ function readEngineConfigsCached(
   force: boolean,
   opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; antigravityCliPath?: string },
 ): Promise<EngineConfigsSnapshot> {
+  // force 必须清失败探针并作废快照，防止命中并行 non-force 在途请求里残留的失败读数。
+  if (force) {
+    const clearedProbes = invalidateFailedCliVersionProbes() > 0;
+    if (clearedProbes || (engineConfigsLoading && !engineConfigsLoadingForce)) {
+      invalidateEngineConfigsSnapshot();
+    }
+  }
   // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
   const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.antigravityCliPath ?? ''}`;
   const now = Date.now();
@@ -84,9 +103,8 @@ function readEngineConfigsCached(
   ) {
     return Promise.resolve(engineConfigsCache.snap);
   }
-  // 并发读取（含 force）汇合到同一次在途读取；force 只绕过上面的 10s 结果缓存。
-  // 升级收尾的 invalidate 会清掉在途账本，所以这里 join 到的必是作废后新起的读取。
-  if (engineConfigsLoading && engineConfigsLoadingKey === key) {
+  // 并发读取（含 force 与 force，或 non-force 与任意在途读取）汇合；force 不得 join earlier non-force 读取。
+  if (engineConfigsLoading && engineConfigsLoadingKey === key && (!force || engineConfigsLoadingForce)) {
     return engineConfigsLoading;
   }
   const gen = engineConfigsGen;
@@ -97,10 +115,12 @@ function readEngineConfigsCached(
   });
   engineConfigsLoading = loaded;
   engineConfigsLoadingKey = key;
+  engineConfigsLoadingForce = force;
   return loaded.finally(() => {
     if (engineConfigsLoading === loaded) {
       engineConfigsLoading = null;
       engineConfigsLoadingKey = '';
+      engineConfigsLoadingForce = false;
     }
   });
 }
@@ -147,8 +167,7 @@ export function registerEngineIpc({
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
   handle(IPC.engineConfigsGet, async (_e, force?: boolean) => {
     await waitForDarwinLoginShellEnv();
-    const s = settings.get();
-    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
+    return readEngineConfigsCached(!!force, engineConfigProbeOpts(settings.get()));
   });
   // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
   handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) =>
@@ -160,18 +179,7 @@ export function registerEngineIpc({
   handle(IPC.engineCliVersionsGet, async (_e, force?: boolean) => {
     await waitForDarwinLoginShellEnv();
     const s = settings.get();
-    // force = 显式「检查更新」/ 升级终态后的重拉：必须绕过 10s 快照与在途读取，
-    // 否则会 join 到升级替换窗口里发起的旧读取，把瞬态「未安装」再端回来。
-    // 失败探测还有 5 分钟 TTL：用户可能刚按提示修好运行时（如升 Bun），此时
-    // 「检查更新」必须真的重探失败项，否则界面继续报「未检测到」，看起来像无响应。
-    if (force) invalidateFailedCliVersionProbes();
-    const snap = await readEngineConfigsCached(!!force, {
-      claudeCliPath: s.claudeCliPath ?? '',
-      dshCliPath: s.dshCliPath,
-      dshSourceDir: s.dshSourceDir,
-      piCliPath: s.piCliPath,
-      antigravityCliPath: s.antigravityCliPath,
-    });
+    const snap = await readEngineConfigsCached(!!force, engineConfigProbeOpts(s));
     const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force, {
       allowUncertified: true,
       historyDir: app.getPath('userData'),
@@ -203,14 +211,7 @@ export function registerEngineIpc({
       externalRunning: (e: EngineId) => sessions.externalEngineRunning(e),
     },
     readCurrent: async (e: EngineId) => {
-      const s = settings.get();
-      const snap = await readEngineConfigsCached(true, {
-        claudeCliPath: s.claudeCliPath ?? '',
-        dshCliPath: s.dshCliPath,
-        dshSourceDir: s.dshSourceDir,
-        piCliPath: s.piCliPath,
-        antigravityCliPath: s.antigravityCliPath,
-      });
+      const snap = await readEngineConfigsCached(true, engineConfigProbeOpts(settings.get()));
       return engineCliReadingFromSnapshot(snap, e).version;
     },
   };

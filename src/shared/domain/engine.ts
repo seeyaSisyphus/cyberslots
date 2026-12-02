@@ -515,6 +515,8 @@ export interface OpencodeCatalog {
   models: OpencodeModelEntry[];
   /** providerID → 默认 modelID（server 侧声明）。 */
   defaults: Record<string, string>;
+  /** opencode server 声明的全局默认模型 slug（来自 `/api/model/default`，对应 `opencode.json` 的 `model`）。 */
+  defaultModel?: string;
   /**
    * 目录是否已「就绪」（= 用户配置的 provider 已全部注册完）。
    *

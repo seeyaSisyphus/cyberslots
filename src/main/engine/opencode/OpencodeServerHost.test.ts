@@ -699,6 +699,49 @@ describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () 
     expect(cat.models[0]).not.toHaveProperty('settings');
     expect(cat.models[0]).not.toHaveProperty('headers');
   });
+
+  it('C1 回归：/api/model/default 填充 defaultModel 与 defaults，且剥离 settings/headers 密钥', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41262));
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      }
+      if (u.includes('/api/model/default')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              data: {
+                id: 'deepseek-flash',
+                modelID: 'deepseek-flash',
+                providerID: 'deepseek',
+                settings: { apiKey: 'sk-SECRET-DEFAULT-KEY' },
+                headers: { Authorization: 'Bearer SECRET-DEFAULT-TOKEN' },
+              },
+            }),
+        };
+      }
+      if (u.includes('/api/model')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              data: [model('step-5', 'openrouter'), model('deepseek-flash', 'deepseek')],
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    expect(cat.settled).toBe(true);
+    expect(cat.defaultModel).toBe('deepseek/deepseek-flash');
+    expect(cat.defaults).toEqual({ deepseek: 'deepseek-flash' });
+    expect(JSON.stringify(cat)).not.toContain('SECRET');
+  });
 });
 
 /**

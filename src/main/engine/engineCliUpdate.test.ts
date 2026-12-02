@@ -3003,4 +3003,68 @@ describe('排队留痕（C2）：忙闸明细与复查限频', () => {
       vi.useRealTimers();
     }
   });
+
+  it('B1 回归：npmGlobalPrefix 探测失败在短 TTL 过后自动失效，且 runEngineCliUpdate 不吃旧失败缓存', async () => {
+    vi.useFakeTimers();
+    try {
+      primeLatest('2.0.0');
+      resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+
+      // 首次非 force 检查：npm prefix -g 失败
+      spawnSyncStub.fn.mockReturnValue({ stdout: '', status: 1 });
+      const cold = await computeAllEngineCliPlans(settings, { kimi: { version: '1.0.0' } }, false);
+      expect(cold.find((v) => v.engine === 'kimi')?.state).toBe('unmanaged');
+
+      // npm 随后恢复：
+      primeNpm(PREFIX);
+
+      // 1) 同批/短 TTL（<10s）内 non-force 避免重复卡死主线程；超过 10s 后即使 non-force 也能自动恢复
+      vi.advanceTimersByTime(10_001);
+      const recovered = await computeAllEngineCliPlans(settings, { kimi: { version: '1.0.0' } }, false);
+      expect(recovered.find((v) => v.engine === 'kimi')?.state).toBe('outdated');
+
+      // 2) 失败缓存还在 10s TTL 内时直接点「升级」（runEngineCliUpdate），内部会先重探 prefix 并正常完成升级
+      resetNpmGlobalPrefixCache();
+      spawnSyncStub.fn.mockReturnValue({ stdout: '', status: 1 });
+      const coldAgain = await computeAllEngineCliPlans(settings, { kimi: { version: '1.0.0' } }, false);
+      expect(coldAgain.find((v) => v.engine === 'kimi')?.state).toBe('unmanaged');
+      primeNpm(PREFIX);
+      const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+      const updated = await runEngineCliUpdate('kimi', settings, depsOf({ readCurrent }));
+      expect(updated).toMatchObject({ ok: true, from: '1.0.0', to: '2.0.0' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B2 回归：停滞升级自动回滚成功后作废并重探版本，首次冷启动超时可重试恢复且不留死缓存', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 正向安装 stalled 超时，自动回滚（第二次 spawnProbeStub）成功
+    spawnProbeStub.fn
+      .mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true, stalled: true })
+      .mockResolvedValueOnce({ status: 0, stdout: 'added 1 package', stderr: '', timedOut: false });
+
+    const probeMod = await import('./cliVersionProbe');
+    let calls = 0;
+    const probe = probeMod.createCliVersionProbe<void>({
+      resolve: () => ({ command: 'noop', args: [] }),
+      timeoutMs: 1_000,
+      parse: () => undefined,
+      // 模拟回滚前返回 1.0.0；回滚后首次探测瞬时失败（undefined），第二次重探恢复 1.0.0
+      readDirect: () => {
+        calls++;
+        if (calls === 1) return '1.0.0';
+        if (calls === 2) return undefined;
+        return '1.0.0';
+      },
+    });
+    const readCurrent = vi.fn(async () => probe.version(undefined));
+    const res = await runEngineCliUpdate('kimi', settings, depsOf({ readCurrent }));
+    expect(res.ok).toBe(false);
+    expect(res.rolledBack).toBe(true);
+    // 回滚收尾已预热并通过重试拿到恢复后的版本（而不是把首次 undefined 写进 5min 失败缓存）
+    expect(probe.hasFailure()).toBe(false);
+    expect(probe.peek()).toBe('1.0.0');
+  });
 });

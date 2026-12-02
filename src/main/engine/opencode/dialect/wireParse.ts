@@ -38,6 +38,34 @@ export function parseOpencodeCatalogJson(raw: string): Json {
   return JSON.parse(raw) as Json;
 }
 
+/** 白名单解码 `/api/model/default`：只取 `providerID` 与 `modelID`/`id`，严禁把 `settings`/`headers`（含 apiKey）带出 dialect。 */
+export function parseOpencodeDefaultModel(
+  raw: string,
+): { providerID: string; modelID: string; slug: string } | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const data = isRecord(parsed.data) ? parsed.data : undefined;
+  if (!data) return undefined;
+  const providerID = typeof data.providerID === 'string' ? data.providerID.trim() : '';
+  const rawModelID =
+    typeof data.modelID === 'string'
+      ? data.modelID.trim()
+      : typeof data.id === 'string'
+        ? data.id.trim()
+        : '';
+  if (!providerID || !rawModelID) return undefined;
+  const modelID = rawModelID.startsWith(`${providerID}/`)
+    ? rawModelID.slice(providerID.length + 1)
+    : rawModelID;
+  if (!modelID) return undefined;
+  return { providerID, modelID, slug: `${providerID}/${modelID}` };
+}
+
 export function parseOpencodePluginRegistryRows(raw: string): unknown[] | undefined {
   const body = JSON.parse(raw) as Json;
   return Array.isArray(body.data) ? (body.data as unknown[]) : undefined;

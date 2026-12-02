@@ -561,8 +561,13 @@ export class OpencodeAdapter
     const known = !!this.entryOf(this.modelId);
     const modelValid = this.modelId.includes('/') && (!this.catalog.models.length || known || !catalogSettled);
     if (!modelValid) {
+      const configuredDefault =
+        (this.catalog.defaultModel
+          ? this.entryOf(this.catalog.defaultModel) ?? (!catalogSettled ? { slug: this.catalog.defaultModel } : undefined)
+          : undefined) ??
+        this.catalog.models.find((m) => this.catalog.defaults[m.providerID] === m.modelID);
       const free = this.catalog.models.find((m) => m.providerID === 'opencode' && (m.costInput ?? 1) === 0);
-      this.modelId = (free ?? this.catalog.models[0])?.slug ?? '';
+      this.modelId = (configuredDefault ?? free ?? this.catalog.models[0])?.slug ?? '';
     } else if (!known && this.modelId && !catalogSettled) {
       // 如实留痕（不阻断启动）：模型未命中且目录残缺 —— 下次 prompt 会重拉目录复核。
       // 走 log 而非 compatAudit：新增审计 kind 要连带 i18n 四处齐备（契约 206），

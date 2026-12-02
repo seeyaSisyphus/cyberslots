@@ -214,6 +214,21 @@ describe('engineModelDefault · 默认模型', () => {
     expect(engineModelDefault('antigravity' as never, src)).toBe('');
   });
 
+  it('opencode 优先采纳 catalog.defaultModel（来自 opencode.json / /api/model/default），除非被隐藏过滤', () => {
+    const ocCatalog = {
+      models: [
+        { slug: 'openrouter/stepfun/step-5', providerID: 'openrouter', providerName: 'OpenRouter', modelID: 'stepfun/step-5' },
+        { slug: 'deepseek/deepseek-flash', providerID: 'deepseek', providerName: 'DeepSeek', modelID: 'deepseek-flash' },
+      ],
+      defaults: { deepseek: 'deepseek-flash' },
+      defaultModel: 'deepseek/deepseek-flash',
+    } as never;
+    expect(engineModelDefault('opencode', source({ ocCatalog }))).toBe('deepseek/deepseek-flash');
+    expect(
+      engineModelDefault('opencode', source({ ocCatalog, settings: { opencodeHiddenModels: ['deepseek/deepseek-flash'] } as never })),
+    ).toBe('openrouter/stepfun/step-5');
+  });
+
   it('dsh 优先取 defaultSelection 对应 slug，不在目录时回退首项', () => {
     const dshCatalog = {
       models: [

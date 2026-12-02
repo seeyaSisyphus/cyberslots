@@ -85,6 +85,8 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
         piModels: s.piModels,
         antigravityModels: s.antigravityModels,
         hidden: hiddenModelSlugs(s.settings, m.engine),
+        settings: s.settings,
+        dshCatalog: s.dshCatalog,
       });
     };
 
@@ -92,12 +94,13 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
       const s = useChatStore.getState();
       const m = s.sessions.find((x) => x.id === sessionId);
       if (!m || m.archived) return;
-      const { current, available } = fallbackFor(s, m);
+      const { current, active, available } = fallbackFor(s, m);
       if (available.length < 2) return;
-      const idx = available.indexOf(current);
+      const base = current || active;
+      const idx = available.indexOf(base);
       const next =
         idx >= 0 ? available[(idx + dir + available.length) % available.length]! : available[dir === 1 ? 0 : available.length - 1]!;
-      if (next !== current) void s.setModel(next, sessionId);
+      if (next !== base) void s.setModel(next, sessionId);
     };
 
     const cycleEffort = (dir: 1 | -1): void => {
@@ -105,8 +108,8 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
       const m = s.sessions.find((x) => x.id === sessionId);
       if (!m || m.archived) return;
       const uiState = s.ui[sessionId];
-      const { current, available } = fallbackFor(s, m);
-      const activeModel = current || available[0] || m.modelId || '';
+      const { current, active, available } = fallbackFor(s, m);
+      const activeModel = current || active || available[0] || m.modelId || '';
       const resolved = resolveEffectiveEffort({
         engine: m.engine,
         override: s.efforts[sessionId],

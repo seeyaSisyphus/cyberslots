@@ -90,7 +90,7 @@ export function useModelPickerState(sessionId: string) {
   const antigravityModels = useChatStore((s) => s.antigravityModels);
 
   const catalogSlugs = catalog.map((c) => c.slug);
-  const { current, available } = modelPickerFallback({
+  const { current, available, active: fallbackActive } = modelPickerFallback({
     engine: meta?.engine,
     current: uiModels?.current || meta?.modelId || '',
     runtimeAvailable: uiModels?.available ?? [],
@@ -100,6 +100,8 @@ export function useModelPickerState(sessionId: string) {
     piModels,
     antigravityModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
+    settings,
+    dshCatalog,
   });
   const [open, setOpen] = useState(false);
   const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
@@ -133,7 +135,7 @@ export function useModelPickerState(sessionId: string) {
     if (open) effortNotified.current = false;
   }, [open]);
 
-  const activeId = current || available[0] || '';
+  const activeId = current || fallbackActive || available[0] || '';
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
     modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });

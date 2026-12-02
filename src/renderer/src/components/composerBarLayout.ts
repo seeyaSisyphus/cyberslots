@@ -362,7 +362,7 @@ export function useComposerBarLayout(
   const races = useRaceStore((s) => s.races);
   const raceActive = racesForComposer(Object.values(races), sessionId).some((r) => r.stage !== 'done');
 
-  const { current, available } = modelPickerFallback({
+  const { current, available, active: fallbackActive } = modelPickerFallback({
     engine: meta?.engine,
     current: uiModels?.current || meta?.modelId || '',
     runtimeAvailable: uiModels?.available ?? [],
@@ -372,8 +372,10 @@ export function useComposerBarLayout(
     piModels,
     antigravityModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
+    settings,
+    dshCatalog,
   });
-  const activeModelId = current || available[0] || '';
+  const activeModelId = current || fallbackActive || available[0] || '';
   const modelLabel = activeModelId
     ? modelDisplayLabel(meta?.engine, activeModelId, {
         codexCatalog: catalog,

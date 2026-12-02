@@ -8,6 +8,7 @@ import { xagentDispatchEn, xagentDispatchZh } from '@shared/i18n/xagentDispatch'
 
 export const zh = {
   send: "发送",
+  switchModel: "切换模型",
   injectedIntoRunningTurn: "已注入当前回合 —— 后台任务等待中，不再排队等它跑完",
   injectIntoRun: "注入当前回合",
   addToChat: "添加到对话",
@@ -56,6 +57,7 @@ export const zh = {
 
 export const en: Record<keyof typeof zh, string> = {
   send: "Send",
+  switchModel: "Switch model",
   injectedIntoRunningTurn: "Injected into the running turn — it was waiting on a background task",
   injectIntoRun: "Inject into current turn",
   addToChat: "Add to chat",

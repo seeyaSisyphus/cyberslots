@@ -492,3 +492,71 @@ describe('ModelPicker Pi 无活会话冷目录（真实消费端）', () => {
     container.remove();
   });
 });
+
+describe('ModelPicker opencode 默认模型解析与切换入口可发现性（C1 / C3）', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    useChatStore.setState({ sessions: [], ui: {}, opencodeCatalog: null, efforts: {}, activeSessionId: null });
+  });
+
+  it('C1 + C3：opencode 冷会话优先展示 opencodeCatalog.defaultModel（非 models[0]），且 Dashboard 显式标出「切换模型」入口', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'opencode', modelId: '' }],
+      ui: { [SID]: emptyUi() },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      opencodeCatalog: {
+        models: [
+          {
+            slug: 'openrouter/stepfun/step-5',
+            providerID: 'openrouter',
+            providerName: 'OpenRouter',
+            modelID: 'stepfun/step-5',
+            displayName: 'Step 5',
+          },
+          {
+            slug: 'deepseek/deepseek-flash',
+            providerID: 'deepseek',
+            providerName: 'DeepSeek',
+            modelID: 'deepseek-flash',
+            displayName: 'DeepSeek Flash',
+          },
+        ],
+        defaults: { deepseek: 'deepseek-flash' },
+        defaultModel: 'deepseek/deepseek-flash',
+      } as never,
+      efforts: {},
+    });
+
+    const { container, root } = mountPicker();
+    await act(async () => {
+      root.render(<ModelPicker sessionId={SID} />);
+    });
+
+    // 触发胶囊呈现配置默认模型，而不是目录下第 0 条（Step 5）
+    const trigger = container.querySelector('button')!;
+    expect(trigger.textContent).toContain('DeepSeek Flash');
+    expect(trigger.textContent).not.toContain('Step 5');
+
+    // 点开 Dashboard：顶部模型行带 ✦ 与显式「切换模型」动作提示
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(mainRow).toBeDefined();
+    expect(mainRow.textContent).toContain('DeepSeek Flash');
+    expect(mainRow.textContent).toContain('切换模型');
+
+    // 点击该行可正常进入模型目录
+    await act(async () => {
+      mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('[data-model-option]')).toHaveLength(2);
+
+    root.unmount();
+    container.remove();
+  });
+});

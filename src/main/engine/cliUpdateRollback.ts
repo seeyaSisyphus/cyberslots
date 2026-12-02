@@ -15,7 +15,12 @@ import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { blockersOf } from './cliUpdateBusyGate';
-import { invalidateSelfCheckCache, npmRegistry } from './cliUpdateDiscovery';
+import {
+  invalidateSelfCheckCache,
+  npmRegistry,
+  resetNpmGlobalPrefixCache,
+  resetNpmRegistryCache,
+} from './cliUpdateDiscovery';
 import { restoreNativeBinaryBackup, spawnNpmInstall, tail } from './cliUpdateExecutors';
 import { recordCliRollbackSuccess } from './cliUpdateHistory';
 import { computeEngineCliPlan, npmAllowScripts } from './cliUpdatePlan';
@@ -127,6 +132,8 @@ async function runEngineCliRollbackCore(
   };
 
   try {
+    resetNpmGlobalPrefixCache();
+    resetNpmRegistryCache();
     const current = await deps.readCurrent(engine);
     const computed = await computeEngineCliPlan({
       engine,
@@ -343,7 +350,13 @@ async function runEngineCliRollbackCore(
     clearPiCatalog();
     invalidateSelfCheckCache();
 
-    const after = await deps.readCurrent(engine);
+    let after = await deps.readCurrent(engine);
+    if (!after) {
+      // Newly restored binaries can cold-start timeout once right after extraction; retry once before reporting unreadable.
+      invalidateAllCliVersionProbes();
+      invalidateEngineConfigVersionCache();
+      after = await deps.readCurrent(engine);
+    }
     if (!after) {
       return {
         ok: false,

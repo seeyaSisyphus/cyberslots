@@ -90,14 +90,20 @@ export function ModelPickerDashboard({
   return (
     <div className="space-y-3 p-3">
       <button
+        type="button"
         onClick={onOpenModels}
-        className="group flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-center transition hover:bg-bg-hover active:scale-[0.99]"
+        className="group flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line/60 bg-bg/50 px-2.5 py-2 text-left transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.99]"
       >
-        <span className="shrink-0 text-accent text-[12px]">✦</span>
-        <span className="truncate text-[13.5px] font-semibold text-ink transition-colors group-hover:text-accent">
-          {activeLabel}
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="shrink-0 text-[12px] text-accent">✦</span>
+          <span className="min-w-0 truncate text-[13px] font-semibold text-ink transition-colors group-hover:text-accent">
+            {activeLabel}
+          </span>
         </span>
-        <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />
+        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-ink-faint transition-colors group-hover:text-accent">
+          <span>{t('switchModel')}</span>
+          <ChevronRight size={13} className="shrink-0 transition-transform group-hover:translate-x-0.5" />
+        </span>
       </button>
 
       <HeightMorph open={!!resolved} duration={180}>

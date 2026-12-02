@@ -161,6 +161,45 @@ export type {
   PlanInput,
 };
 
+async function probeCurrentSafe(deps: EngineCliUpdateDeps, engine: EngineId): Promise<string | undefined> {
+  try {
+    return await deps.readCurrent(engine);
+  } catch {
+    return undefined;
+  }
+}
+
+async function settleRollbackOutcome(
+  engine: EngineId,
+  deps: EngineCliUpdateDeps,
+  failure: EngineCliUpdateOutcome,
+  patch: RollbackPatch,
+  onWarmed?: () => void,
+): Promise<EngineCliUpdateOutcome> {
+  if (patch.rolledBack) {
+    emitProgress(engine, { phase: 'verifying', action: 'rollback' }, true);
+    invalidateAllCliVersionProbes();
+    invalidateEngineConfigVersionCache();
+    clearPiCatalog();
+    invalidateSelfCheckCache();
+    // Restored binaries (e.g. Gatekeeper cold-start on macOS) can fail the first probe; warm with a retry
+    // and clear any transient failure cache so post-rollback reload never sticks on unknown version.
+    let restored = await probeCurrentSafe(deps, engine);
+    if (!restored) {
+      invalidateAllCliVersionProbes();
+      invalidateEngineConfigVersionCache();
+      restored = await probeCurrentSafe(deps, engine);
+    }
+    if (restored) {
+      onWarmed?.();
+    } else {
+      invalidateAllCliVersionProbes();
+      invalidateEngineConfigVersionCache();
+    }
+  }
+  return { ...failure, ...patch };
+}
+
 /**
  * 执行一次引擎 CLI 升级（**唯一入口**）。
  *
@@ -233,7 +272,13 @@ async function runEngineCliUpdateCore(
   };
   let succeeded = false;
   let shouldInvalidate = false;
+  const finishWithRollback = (failure: EngineCliUpdateOutcome, patch: RollbackPatch) =>
+    settleRollbackOutcome(engine, deps, failure, patch, () => {
+      shouldInvalidate = false;
+    });
   try {
+    resetNpmGlobalPrefixCache();
+    resetNpmRegistryCache();
     const computed = await computeEngineCliPlan({
       engine,
       settings,
@@ -530,19 +575,17 @@ async function runEngineCliUpdateCore(
                 )
               : L(`npm 安装超时（${timeoutMinutes} 分钟）`, `npm install timed out (${timeoutMinutes} minutes)`),
       };
-      return {
-        ...failure,
-        ...(await rollbackDestructiveFailure({
-          engine,
-          method,
-          plan,
-          execCommand: method === 'self' ? exec?.command : undefined,
-          npmExecuted,
-          reason: 'upgrade-timeout',
-          backupPath: selfBackup?.backupPath,
-          preTargetIdentity: selfBackup?.targetIdentity,
-        })),
-      };
+      const patch = await rollbackDestructiveFailure({
+        engine,
+        method,
+        plan,
+        execCommand: method === 'self' ? exec?.command : undefined,
+        npmExecuted,
+        reason: 'upgrade-timeout',
+        backupPath: selfBackup?.backupPath,
+        preTargetIdentity: selfBackup?.targetIdentity,
+      });
+      return await finishWithRollback(failure, patch);
     }
     if (res.status !== 0) {
       const combined = `${res.stderr}\n${res.stdout}`;
@@ -590,21 +633,19 @@ async function runEngineCliUpdateCore(
         message: registryHint ? `${registryHint}\n\n${rawMessage}` : rawMessage,
       };
       const updaterRan = method !== 'self' || res.error === undefined;
-      return {
-        ...failure,
-        ...(updaterRan
-          ? await rollbackDestructiveFailure({
-              engine,
-              method,
-              plan,
-              execCommand: method === 'self' ? exec?.command : undefined,
-              npmExecuted,
-              reason: 'upgrade-failed',
-              backupPath: selfBackup?.backupPath,
-              preTargetIdentity: selfBackup?.targetIdentity,
-            })
-          : {}),
-      };
+      const patch = updaterRan
+        ? await rollbackDestructiveFailure({
+            engine,
+            method,
+            plan,
+            execCommand: method === 'self' ? exec?.command : undefined,
+            npmExecuted,
+            reason: 'upgrade-failed',
+            backupPath: selfBackup?.backupPath,
+            preTargetIdentity: selfBackup?.targetIdentity,
+          })
+        : {};
+      return await finishWithRollback(failure, patch);
     }
 
     invalidateAllCliVersionProbes();
@@ -644,7 +685,7 @@ async function runEngineCliUpdateCore(
         preTargetIdentity: selfBackup?.targetIdentity,
       });
       if (rollbackPatch.rolledBack) recordCliAutoRollback(deps.markerDir, { engine, badVersion: plan.to });
-      return { ...failure, ...rollbackPatch };
+      return await finishWithRollback(failure, rollbackPatch);
     }
     const updater = enginePlugin(engine)?.cliSpec?.selfUpdater;
     const updaterOutput = `${res.stdout}\n${res.stderr}`;
@@ -687,19 +728,17 @@ async function runEngineCliUpdateCore(
           `The upgrade command succeeded but the version is still ${after} (target ${plan.to}) — another install may be shadowing it.`,
         ),
       };
-      return {
-        ...failure,
-        ...(await rollbackDestructiveFailure({
-          engine,
-          method,
-          plan,
-          execCommand: method === 'self' ? exec?.command : undefined,
-          npmExecuted,
-          reason: 'version-unchanged',
-          backupPath: selfBackup?.backupPath,
-          preTargetIdentity: selfBackup?.targetIdentity,
-        })),
-      };
+      const patch = await rollbackDestructiveFailure({
+        engine,
+        method,
+        plan,
+        execCommand: method === 'self' ? exec?.command : undefined,
+        npmExecuted,
+        reason: 'version-unchanged',
+        backupPath: selfBackup?.backupPath,
+        preTargetIdentity: selfBackup?.targetIdentity,
+      });
+      return await finishWithRollback(failure, patch);
     }
 
     const afterDecision = decideAfterInstall({
@@ -734,19 +773,17 @@ async function runEngineCliUpdateCore(
             'Certify it with npm run engine:doctor first; only an explicit "upgrade anyway" may skip this gate.',
         ),
       };
-      return {
-        ...failure,
-        ...(await rollbackDestructiveFailure({
-          engine,
-          method,
-          plan,
-          execCommand: method === 'self' ? exec?.command : undefined,
-          npmExecuted,
-          reason: 'uncertified-after-install',
-          backupPath: selfBackup?.backupPath,
-          preTargetIdentity: selfBackup?.targetIdentity,
-        })),
-      };
+      const patch = await rollbackDestructiveFailure({
+        engine,
+        method,
+        plan,
+        execCommand: method === 'self' ? exec?.command : undefined,
+        npmExecuted,
+        reason: 'uncertified-after-install',
+        backupPath: selfBackup?.backupPath,
+        preTargetIdentity: selfBackup?.targetIdentity,
+      });
+      return await finishWithRollback(failure, patch);
     }
 
     const to = after ?? plan.to;
@@ -791,14 +828,14 @@ async function runEngineCliUpdateCore(
             preTargetIdentity: selfBackup?.targetIdentity,
           })
         : {};
-    return {
+    const failure: EngineCliUpdateOutcome = {
       ok: false,
       engine,
       code: method === 'self' ? 'updater-failed' : 'npm-failed',
       reason: 'upgrade-threw',
       message: err instanceof Error ? err.message : String(err),
-      ...patch,
     };
+    return await finishWithRollback(failure, patch);
   } finally {
     if (succeeded) queued.delete(engine);
     running.delete(engine);

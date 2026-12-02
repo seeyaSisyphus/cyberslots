@@ -142,7 +142,8 @@ export function locateAnchorViaShim(command: string, declaredPackage?: string): 
 
 // ------------------------------------------------------- npm 全局 prefix
 
-let npmGlobalPrefixCache: string | null | undefined;
+const NPM_PREFIX_FAIL_TTL_MS = 10_000;
+let npmGlobalPrefixCache: { value: string } | { failedAt: number } | undefined;
 
 /** npm 缓存目录（默认 `<home>/.npm`），其 `_logs/*-debug-0.log` 是 npm 侧的活动真源：
  *  非 TTY 安装不打印进度条，但每条网络/解包动作都会追加一行日志。
@@ -178,7 +179,11 @@ export function newestNpmDebugLog(sinceMs: number, cacheDir = npmCacheDir()): { 
 }
 
 export function npmGlobalPrefix(): string | undefined {
-  if (npmGlobalPrefixCache !== undefined) return npmGlobalPrefixCache ?? undefined;
+  if (npmGlobalPrefixCache) {
+    if ('value' in npmGlobalPrefixCache) return npmGlobalPrefixCache.value;
+    if (Date.now() - npmGlobalPrefixCache.failedAt < NPM_PREFIX_FAIL_TTL_MS) return undefined;
+    npmGlobalPrefixCache = undefined;
+  }
   try {
     const launch = npmLaunch(['prefix', '-g']);
     const res = spawnSync(launch.command, launch.args, {
@@ -189,11 +194,12 @@ export function npmGlobalPrefix(): string | undefined {
       timeout: 15_000,
     });
     const line = (res.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
-    npmGlobalPrefixCache = line ? normalizePath(line) : null;
+    const ok = (res.status === 0 || res.status === undefined) && !res.error && Boolean(line);
+    npmGlobalPrefixCache = ok ? { value: normalizePath(line!) } : { failedAt: Date.now() };
   } catch {
-    npmGlobalPrefixCache = null;
+    npmGlobalPrefixCache = { failedAt: Date.now() };
   }
-  return npmGlobalPrefixCache ?? undefined;
+  return npmGlobalPrefixCache && 'value' in npmGlobalPrefixCache ? npmGlobalPrefixCache.value : undefined;
 }
 
 export function resetNpmGlobalPrefixCache(): void {
