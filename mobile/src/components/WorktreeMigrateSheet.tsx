@@ -188,6 +188,12 @@ export default function WorktreeMigrateSheet({
           </p>
         )}
 
+        {(ctrl.precheck?.externalChangedCount ?? 0) > 0 && (
+          <p className="text-[11.5px] leading-relaxed text-ink-faint">
+            {t('worktreeIsolateExternalChangesNote', { n: ctrl.precheck!.externalChangedCount! })}
+          </p>
+        )}
+
         {ctrl.precheck?.rehomeTrimsContext && (
           <p className="text-[11.5px] leading-relaxed text-ink-faint">
             {t('worktreeIsolateTrimsContextNote')}

@@ -503,9 +503,16 @@ export function normalizeTurnStats(value: unknown): Record<string, TurnFileStat>
   return out;
 }
 
+const WINDOWS_ABS_REL_RE = /^[A-Za-z]:[\\/]/;
+
 export function normRel(root: string, abs: string): string {
   const rel = relativePathOr(root, abs);
   return pathOpsForPaths(root, abs) === win32 ? rel.split(/[\\/]/).join('/') : rel;
+}
+
+/** 判定 `normRel(root, abs)` 产出的相对路径是否落在 `root` 之外（空串、`..`、`../...`、根/UNC 绝对路径、跨盘符路径）。 */
+export function isOutsideRootRel(rel: string): boolean {
+  return !rel || rel === '..' || rel.startsWith('../') || rel.startsWith('/') || WINDOWS_ABS_REL_RE.test(rel);
 }
 
 export function safeRead(path: string): string | null {

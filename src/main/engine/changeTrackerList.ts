@@ -6,13 +6,13 @@
  */
 
 import { existsSync, statSync } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import type { SessionChangeEntry, SessionRevertResult } from '@shared/ipc';
 import { pathKeyOf } from '../util/pathFlavor';
 import { reclaimAbsentConfirmedCreated } from './changeTrackerAttribution';
 import * as fallback from './changeTrackerFallback';
-import { normRel, sameBlobHash, semanticCounts } from './changeTrackerSemantic';
+import { isOutsideRootRel, normRel, sameBlobHash, semanticCounts } from './changeTrackerSemantic';
 import type {
   DetailedDiffEntry,
   DiffEntry,
@@ -24,7 +24,6 @@ import type {
 import { isHeavyShadowExcludedRel, type ShadowGit, type ShadowOpContext } from './shadowGit';
 
 const DIFFSTAT_SCOPE_MAX_PATHS = 200;
-const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
 
 export interface ChangeListHost {
   readonly shadow: ShadowGit;
@@ -159,7 +158,7 @@ export function computeDiffScopeFor(
   let over = false;
   for (const abs of paths) {
     const rel = relOf(root, abs);
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel) && !WINDOWS_ABS_RE.test(rel)) rels.push(rel);
+    if (!isOutsideRootRel(rel)) rels.push(rel);
     if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS) over = true;
   }
   if (rels.length === 0) return [];

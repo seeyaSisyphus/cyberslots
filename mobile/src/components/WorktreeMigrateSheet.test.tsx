@@ -130,6 +130,7 @@ describe('WorktreeMigrateSheet 抽屉', () => {
         return makePrecheck({
           baseBranches: ['main'],
           sourceDirtyCount: 2,
+          externalChangedCount: 2,
           rehomeTrimsContext: true,
         });
       }
@@ -148,6 +149,7 @@ describe('WorktreeMigrateSheet 抽屉', () => {
     // 基准分支提示与条件提示行均完整呈现
     expect(host.textContent).toContain('基于当前分支 main');
     expect(host.textContent).toContain('源目录当前有 2 处未提交改动');
+    expect(host.textContent).toContain('本会话另有 2 个工作区外文件改动，不受隔离区影响。');
     expect(host.textContent).toContain('摘要窗口交接上下文');
 
     // 钉底双按钮位于卡片直接子节点 shrink-0 容器中，不在 scroll-body 里
@@ -229,6 +231,17 @@ describe('WorktreeMigrateSheet 抽屉', () => {
     expect(host.textContent).toContain('本会话有 3 个未提交的文件改动');
     expect(btnByText('创建并切换')?.disabled).toBe(true);
     expect((host.querySelector('input') as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it('externalChangedCount 为 0 或省略时不渲染工作区外提示', async () => {
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'worktree.isolatePrecheck') return makePrecheck({ externalChangedCount: 0 });
+      return {};
+    });
+
+    await mount();
+
+    expect(host.textContent).not.toContain('工作区外文件改动');
   });
 
   it('提交成功：在途显示 BrandSpinner 并禁用关闭与按钮，完成后调用 onSuccess', async () => {

@@ -252,6 +252,7 @@ class WorktreeService {
     baseBranches: string[];
     sourceDirtyCount: number;
     uncommittedSessionChangedCount?: number;
+    externalSessionChangedCount?: number;
     sessionCommitCheckFailed?: boolean;
   }> {
     const nonGitFolders: string[] = [];
@@ -283,6 +284,7 @@ class WorktreeService {
     }
     const available = folders.length > 0 && nonGitFolders.length === 0;
     let uncommittedSessionChangedCount: number | undefined;
+    let externalSessionChangedCount: number | undefined;
     let sessionCommitCheckFailed: boolean | undefined;
     const sessionPaths = opts?.sessionChangedAbsPaths;
     if (sessionPaths && sessionPaths.length > 0) {
@@ -294,6 +296,7 @@ class WorktreeService {
           folderPairs,
         );
         uncommittedSessionChangedCount = res.uncommittedCount;
+        if (res.externalCount > 0) externalSessionChangedCount = res.externalCount;
         if (res.checkFailed) sessionCommitCheckFailed = true;
       } else {
         uncommittedSessionChangedCount = sessionPaths.length;
@@ -305,6 +308,7 @@ class WorktreeService {
       baseBranches,
       sourceDirtyCount,
       ...(uncommittedSessionChangedCount !== undefined ? { uncommittedSessionChangedCount } : {}),
+      ...(externalSessionChangedCount !== undefined ? { externalSessionChangedCount } : {}),
       ...(sessionCommitCheckFailed ? { sessionCommitCheckFailed: true } : {}),
     };
   }

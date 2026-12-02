@@ -20,6 +20,8 @@ export interface WorktreeIsolatePrecheck {
   eligible: boolean;
   reason?: WorktreeIsolateIneligibleReason;
   changedCount: number;
+  /** 本会话记录到的工作区/仓库之外的文件改动数（不阻断转入隔离区，仅供提示）。 */
+  externalChangedCount?: number;
   nonGitFolders: string[];
   shadowRefusal?: ShadowRefusal;
   baseBranches: string[];

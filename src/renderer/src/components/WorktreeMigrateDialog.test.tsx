@@ -140,11 +140,12 @@ afterEach(async () => {
 });
 
 describe('WorktreeMigrateDialog', () => {
-  it('移除携带改动勾选框，并展示基分支、sourceDirtyCount 与上下文精简提示', async () => {
+  it('移除携带改动勾选框，并展示基分支、sourceDirtyCount、externalChangedCount 与上下文精简提示', async () => {
     mockPrecheck.mockResolvedValue(
       makePrecheck({
         baseBranches: ['release/v2'],
         sourceDirtyCount: 3,
+        externalChangedCount: 3,
         rehomeTrimsContext: true,
       }),
     );
@@ -155,7 +156,14 @@ describe('WorktreeMigrateDialog', () => {
     expect(document.body.textContent).not.toContain('携带源目录未提交改动');
     expect(document.body.textContent).toContain('release/v2');
     expect(document.body.textContent).toContain('3 处未提交改动，不会带入隔离区');
+    expect(document.body.textContent).toContain('本会话另有 3 个工作区外文件改动，不受隔离区影响。');
     expect(document.body.textContent).toContain('摘要窗口交接上下文');
+  });
+
+  it('externalChangedCount 为 0 或省略时不渲染工作区外提示', async () => {
+    mockPrecheck.mockResolvedValue(makePrecheck({ externalChangedCount: 0 }));
+    await mountDialog();
+    expect(document.body.textContent).not.toContain('工作区外文件改动');
   });
 
   it('非法分支名实时拦截并禁用提交按钮，合法后解除', async () => {

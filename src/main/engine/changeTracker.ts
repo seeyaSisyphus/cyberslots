@@ -119,7 +119,7 @@ import {
   sharedDiffStat,
   type ChangeListHost,
 } from './changeTrackerList';
-import { markOpaqueWrite, normRel, routeOpaqueWrite, safeRead } from './changeTrackerSemantic';
+import { isOutsideRootRel, markOpaqueWrite, normRel, routeOpaqueWrite, safeRead } from './changeTrackerSemantic';
 import { applySettledOpaqueWrite, runTurnEndScan, type TurnScanHost } from './changeTrackerTurnScan';
 import {
   MAX_MARKS,
@@ -944,15 +944,18 @@ export class ChangeTracker {
     if (inFlight?.hasMutation || (inFlight?.windows?.size ?? 0) > 0) return true;
     if ((this.fileToolWindows.get(sessionId)?.size ?? 0) > 0) return true;
     const pending = this.pendingTurns.get(sessionId);
+    if (!pending || pending.closed) return false;
+    const hasInRootPendingFiles = [...pending.files].some((r) => !isOutsideRootRel(r));
+    const hasInRootToolPaths = [...(pending.toolPaths?.values() ?? [])].some((set) =>
+      [...set].some((r) => !isOutsideRootRel(r)),
+    );
     return Boolean(
-      pending &&
-        !pending.closed &&
-        (pending.allowUnattributed ||
-          pending.opaqueWrites === true ||
-          pending.anySuccessfulMutation === true ||
-          pending.files.size > 0 ||
-          (pending.shellNamed?.size ?? 0) > 0 ||
-          (pending.toolPaths?.size ?? 0) > 0),
+      pending.allowUnattributed ||
+        pending.opaqueWrites === true ||
+        pending.anySuccessfulMutation === true ||
+        hasInRootPendingFiles ||
+        (pending.shellNamed?.size ?? 0) > 0 ||
+        hasInRootToolPaths,
     );
   }
 
@@ -1330,8 +1333,9 @@ export class ChangeTracker {
     return isForeignPath(this.attributionHost(), this.pendingTurns, sessionId, root, rel, abs);
   }
 
-  /** 引擎直报但影子 git 不可见判定。 */
+  /** 引擎直报但影子 git 不可见判定（嵌套仓库或位于会话工作区根之外）。 */
   private isGitInvisible(root: string, abs: string): boolean {
+    if (!root || isOutsideRootRel(this.relOf(root, abs))) return true;
     const rootKey = pathKeyOf(root);
     let dir = dirname(abs);
     for (;;) {

@@ -188,6 +188,15 @@ export default function WorktreeMigrateDialog({
         </div>
       )}
 
+      {(precheck?.externalChangedCount ?? 0) > 0 && (
+        <div
+          className={`${precheck && precheck.sourceDirtyCount > 0 ? 'mt-1.5' : 'mt-2.5'} flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft`}
+        >
+          <Info size={13} className="shrink-0 self-center text-ink-faint" />
+          <span>{t('worktreeIsolateExternalChangesNote', { n: precheck!.externalChangedCount! })}</span>
+        </div>
+      )}
+
       {precheck?.rehomeTrimsContext && (
         <div className="mt-1.5 flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft">
           <Info size={13} className="shrink-0 self-center text-ink-faint" />

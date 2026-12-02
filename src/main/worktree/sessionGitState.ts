@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 import type { ChangeGitState } from '@shared/changesVisibility';
 
-import { pathOpsForPaths } from '../util/pathFlavor';
+import { isAbsolutePath, pathOpsForPaths, relativePath } from '../util/pathFlavor';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import { existsOnDisk, gitRaw, gitRead, gitReadExact, LIT, porcelainStatus } from './gitRunner';
 
@@ -144,15 +144,39 @@ function hasNestedGitRoot(canonicalTop: string, abs: string, cache: Map<string, 
   }
 }
 
-/** 将单条会话路径解析为需要在仓库内核验的相对路径集合（叶节点符号链接返回 [链本体, 目标]）；
- *  逃出检出根、指向仓外/嵌套仓或不可读时返回 null。 */
-function resolveSessionPathCandidates(
+type SessionPathClassifyResult =
+  | { kind: 'in-repo'; rels: string[] }
+  | { kind: 'blocked' }
+  | { kind: 'external'; key: string };
+
+function isInsideTopLexically(top: string, abs: string): boolean {
+  const rel = relativePath(top, abs);
+  if (rel === undefined) return false;
+  const ops = pathOpsForPaths(top, abs);
+  return (
+    rel === '' ||
+    rel === '.' ||
+    (rel !== '..' &&
+      !rel.startsWith(`..${ops.sep}`) &&
+      !rel.startsWith('../') &&
+      !ops.isAbsolute(rel) &&
+      !/^[A-Za-z]:[\\/]/.test(rel))
+  );
+}
+
+function isLexicallyInsideRepo(rawTop: string, canonicalTop: string, abs: string): boolean {
+  if (isInsideTopLexically(canonicalTop, abs)) return true;
+  return workspacePathKey(rawTop) !== workspacePathKey(canonicalTop) && isInsideTopLexically(rawTop, abs);
+}
+
+/** 将单条会话路径分类为仓内相对路径集合、仓内不安全/受阻路径（.git / 逃逸软链 / 嵌套仓）或纯仓外路径。 */
+function classifySessionPathCandidate(
   rawTop: string,
   canonicalTop: string,
   rawAbs: string,
   folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
   nestedCache: Map<string, boolean>,
-): string[] | null {
+): SessionPathClassifyResult {
   let abs = rawAbs;
   for (const pair of folderPairs) {
     if (workspacePathKey(pair.raw) === workspacePathKey(pair.canonical)) continue;
@@ -169,18 +193,46 @@ function resolveSessionPathCandidates(
       break;
     }
   }
+  if (!isAbsolutePath(abs)) return { kind: 'blocked' };
+  if (relativePath(canonicalTop, abs) === undefined && relativePath(rawTop, abs) === undefined) {
+    return { kind: 'external', key: workspacePathKey(abs) };
+  }
+
+  const lexicalInside = isLexicallyInsideRepo(rawTop, canonicalTop, abs);
   const ancestorResolved = canonicalizeAncestorDir(abs);
   const base = toRepoRel(rawTop, canonicalTop, ancestorResolved);
-  if (!base || hasNestedGitRoot(canonicalTop, base.abs, nestedCache)) return null;
+  if (!base) {
+    if (lexicalInside) return { kind: 'blocked' };
+    try {
+      const st = lstatSync(ancestorResolved);
+      if (st.isSymbolicLink()) {
+        const targetReal = realpathSync.native(ancestorResolved);
+        const target = toRepoRel(rawTop, canonicalTop, targetReal);
+        if (target) {
+          return hasNestedGitRoot(canonicalTop, target.abs, nestedCache)
+            ? { kind: 'blocked' }
+            : { kind: 'in-repo', rels: [target.rel] };
+        }
+        if (isLexicallyInsideRepo(rawTop, canonicalTop, targetReal)) {
+          return { kind: 'blocked' };
+        }
+      }
+    } catch {
+      /* 非符号链接或不存在时按仓外路径处理 */
+    }
+    return { kind: 'external', key: workspacePathKey(ancestorResolved) };
+  }
+
+  if (hasNestedGitRoot(canonicalTop, base.abs, nestedCache)) return { kind: 'blocked' };
 
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(base.abs);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return [base.rel];
+      return { kind: 'in-repo', rels: [base.rel] };
     }
-    return null;
+    return { kind: 'blocked' };
   }
 
   if (st.isSymbolicLink()) {
@@ -188,25 +240,38 @@ function resolveSessionPathCandidates(
       const targetReal = realpathSync.native(base.abs);
       const target = toRepoRel(rawTop, canonicalTop, targetReal);
       if (!target || hasNestedGitRoot(canonicalTop, target.abs, nestedCache)) {
-        return null;
+        return { kind: 'blocked' };
       }
-      return target.rel === base.rel ? [base.rel] : [base.rel, target.rel];
+      return { kind: 'in-repo', rels: target.rel === base.rel ? [base.rel] : [base.rel, target.rel] };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return [base.rel];
+        return { kind: 'in-repo', rels: [base.rel] };
       }
-      return null;
+      return { kind: 'blocked' };
     }
   }
 
   try {
     const leafReal = realpathSync.native(base.abs);
     const resolved = toRepoRel(rawTop, canonicalTop, leafReal);
-    if (!resolved || hasNestedGitRoot(canonicalTop, resolved.abs, nestedCache)) return null;
-    return [resolved.rel];
+    if (!resolved || hasNestedGitRoot(canonicalTop, resolved.abs, nestedCache)) return { kind: 'blocked' };
+    return { kind: 'in-repo', rels: [resolved.rel] };
   } catch {
-    return null;
+    return { kind: 'blocked' };
   }
+}
+
+/** 将单条会话路径解析为需要在仓库内核验的相对路径集合（叶节点符号链接返回 [链本体, 目标]）；
+ *  逃出检出根、指向仓外/嵌套仓或不可读时返回 null。 */
+function resolveSessionPathCandidates(
+  rawTop: string,
+  canonicalTop: string,
+  rawAbs: string,
+  folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
+  nestedCache: Map<string, boolean>,
+): string[] | null {
+  const res = classifySessionPathCandidate(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache);
+  return res.kind === 'in-repo' ? res.rels : null;
 }
 
 interface PorcelainDirtyIndex {
@@ -357,8 +422,9 @@ export async function readBaselineGitHead(root: string): Promise<string | undefi
 }
 
 /** 只读核验一组绝对路径在 checkoutTop 中是否全部已干净提交进 HEAD（fail-closed）。
- *  - 未诞生 HEAD（0 commit）、路径逃出检出根、经符号链接指向仓外、位于嵌套仓库/子模块、
+ *  - 未诞生 HEAD（0 commit）、仓内不安全/受阻路径（经符号链接逃出仓外、位于嵌套仓库/子模块、.git 目录）、
  *    被 .gitignore 忽略但仍落盘、未跟踪/已暂存未提交/工作树已修改/未提交删除/冲突，全部计入 uncommittedCount；
+ *  - 纯仓外路径（词法与物理均在仓库之外，且未通过符号链接指向仓内）单独计入 externalCount，不计入 uncommittedCount；
  *  - 全仓 `git status --porcelain -z --no-renames` 兜底大小写不敏感仓库（Windows / macOS core.ignorecase=true），
  *    再仅对磁盘现存路径做作用域 `--ignored=traditional` 探测（避免全仓扫描 node_modules 等大目录）；
  *  - git 探测异常置 checkFailed=true（调用方 fail-closed 拒绝）。 */
@@ -367,13 +433,9 @@ export async function countUncommittedSessionPaths(
   canonicalTop: string,
   sessionChangedAbsPaths: readonly string[],
   folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
-): Promise<{ uncommittedCount: number; checkFailed: boolean }> {
+): Promise<{ uncommittedCount: number; externalCount: number; checkFailed: boolean }> {
   if (sessionChangedAbsPaths.length === 0) {
-    return { uncommittedCount: 0, checkFailed: false };
-  }
-  const headSha = (await gitRead(canonicalTop, ['rev-parse', '--verify', '-q', 'HEAD']).catch(() => '')).trim();
-  if (!headSha) {
-    return { uncommittedCount: sessionChangedAbsPaths.length, checkFailed: false };
+    return { uncommittedCount: 0, externalCount: 0, checkFailed: false };
   }
 
   const caseInsensitive = await detectCaseInsensitive(canonicalTop);
@@ -381,28 +443,39 @@ export async function countUncommittedSessionPaths(
   let uncommittedCount = 0;
   const groups: Array<{ rels: string[] }> = [];
   const seenGroupKeys = new Set<string>();
+  const seenExternalKeys = new Set<string>();
   const nestedCache = new Map<string, boolean>();
   for (const rawAbs of sessionChangedAbsPaths) {
-    const rels = resolveSessionPathCandidates(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache);
-    if (!rels) {
+    const classified = classifySessionPathCandidate(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache);
+    if (classified.kind === 'blocked') {
       uncommittedCount += 1;
       continue;
     }
-    const gKey = rels.map((r) => normalizeRepoRelKey(r, caseInsensitive)).join('\u0000');
+    if (classified.kind === 'external') {
+      seenExternalKeys.add(classified.key);
+      continue;
+    }
+    const gKey = classified.rels.map((r) => normalizeRepoRelKey(r, caseInsensitive)).join('\u0000');
     if (seenGroupKeys.has(gKey)) continue;
     seenGroupKeys.add(gKey);
-    groups.push({ rels });
+    groups.push({ rels: classified.rels });
+  }
+  const externalCount = seenExternalKeys.size;
+
+  const headSha = (await gitRead(canonicalTop, ['rev-parse', '--verify', '-q', 'HEAD']).catch(() => '')).trim();
+  if (!headSha) {
+    return { uncommittedCount: uncommittedCount + groups.length, externalCount, checkFailed: false };
   }
 
   if (groups.length === 0) {
-    return { uncommittedCount, checkFailed: false };
+    return { uncommittedCount, externalCount, checkFailed: false };
   }
 
   let repoStatusOut: string;
   try {
     repoStatusOut = await gitReadExact(canonicalTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30000);
   } catch {
-    return { uncommittedCount: sessionChangedAbsPaths.length, checkFailed: true };
+    return { uncommittedCount: sessionChangedAbsPaths.length, externalCount, checkFailed: true };
   }
   const repoDirty = indexPorcelainDirty(repoStatusOut, caseInsensitive);
 
@@ -425,12 +498,12 @@ export async function countUncommittedSessionPaths(
   }
 
   if (ignoredCheckRels.length === 0) {
-    return { uncommittedCount, checkFailed: false };
+    return { uncommittedCount, externalCount, checkFailed: false };
   }
 
   const ignoredDirty = await scanIgnoredDirty(canonicalTop, ignoredCheckRels, caseInsensitive, 30000);
   if (!ignoredDirty) {
-    return { uncommittedCount: sessionChangedAbsPaths.length, checkFailed: true };
+    return { uncommittedCount: sessionChangedAbsPaths.length, externalCount, checkFailed: true };
   }
   for (const g of remainingGroups) {
     if (g.rels.some((r) => matchesDirtyIndex(r, ignoredDirty, caseInsensitive))) {
@@ -438,7 +511,7 @@ export async function countUncommittedSessionPaths(
     }
   }
 
-  return { uncommittedCount, checkFailed: false };
+  return { uncommittedCount, externalCount, checkFailed: false };
 }
 
 async function scanIgnoredDirty(

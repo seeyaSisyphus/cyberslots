@@ -138,6 +138,9 @@ function rejectPrecheck(
     eligible: false,
     reason,
     changedCount: extra?.changedCount ?? 0,
+    ...(extra?.externalChangedCount && extra.externalChangedCount > 0
+      ? { externalChangedCount: extra.externalChangedCount }
+      : {}),
     nonGitFolders: extra?.nonGitFolders ?? [],
     baseBranches: extra?.baseBranches ?? [],
     sourceDirtyCount: extra?.sourceDirtyCount ?? 0,
@@ -148,6 +151,7 @@ function rejectPrecheck(
     eligible: false,
     reason,
     changedCount: result.changedCount,
+    ...(result.externalChangedCount ? { externalChangedCount: result.externalChangedCount } : {}),
     sourceDirtyCount: result.sourceDirtyCount,
   });
   return result;
@@ -285,11 +289,13 @@ export async function evaluateWorktreeIsolateEligibility(
       sourceDirtyCount: gitInfo.sourceDirtyCount,
     });
   }
+  const externalChangedCount = gitInfo.externalSessionChangedCount ?? 0;
   if (chk.changedCount > 0) {
     if (gitInfo.sessionCommitCheckFailed) {
       return rejectPrecheck(sessionId, 'shadow-unavailable', {
         baseBranches: gitInfo.baseBranches,
         sourceDirtyCount: gitInfo.sourceDirtyCount,
+        ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
       });
     }
     let uncommittedCount = chk.changedCount;
@@ -302,6 +308,7 @@ export async function evaluateWorktreeIsolateEligibility(
         changedCount: uncommittedCount,
         baseBranches: gitInfo.baseBranches,
         sourceDirtyCount: gitInfo.sourceDirtyCount,
+        ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
       });
     }
   }
@@ -326,12 +333,14 @@ export async function evaluateWorktreeIsolateEligibility(
     sessionId,
     eligible: true,
     changedCount: 0,
+    ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
     sourceDirtyCount: gitInfo.sourceDirtyCount,
   });
 
   return {
     eligible: true,
     changedCount: 0,
+    ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
     nonGitFolders: [],
     baseBranches: gitInfo.baseBranches,
     sourceDirtyCount: gitInfo.sourceDirtyCount,
@@ -578,6 +587,14 @@ async function branchSessionToWorktreeLocked(
         `⎇ 已基于原对话创建隔离 Worktree 会话（分支 ${created.worktree.branch}）`,
         `⎇ Created isolated worktree session from the original conversation (branch ${created.worktree.branch})`,
       ),
+      ...(pre.externalChangedCount && pre.externalChangedCount > 0
+        ? [
+            L(
+              `本会话另有 ${pre.externalChangedCount} 个工作区外文件改动，不受隔离区影响。`,
+              `${pre.externalChangedCount} file change(s) outside the workspace are not affected by worktree isolation.`,
+            ),
+          ]
+        : []),
       ...created.warnings.map((w) => `⚠ ${w}`),
     ];
     await host.appendSystemNote(childId, {

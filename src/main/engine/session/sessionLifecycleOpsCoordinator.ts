@@ -608,7 +608,12 @@ export class SessionLifecycleOpsCoordinator {
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
-    if (path && !this.changePathInsideSession(s.meta, path)) return;
+    if (path && !this.changePathInsideSession(s.meta, path)) {
+      const inLedger = (this.host.changes.touchedPathsFor?.(sessionId, s.meta.cwd) ?? []).some(
+        (p) => pathKeyOf(p) === pathKeyOf(path),
+      );
+      if (!inLedger) return;
+    }
     let excludePaths: Set<string> | undefined;
     const gate = await this.committedPathsForSafetyGate(s, 'accept', path);
     if (gate.checkFailed) {

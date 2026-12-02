@@ -19,6 +19,7 @@ import {
   hasCompletedEditOwner,
   hasOtherActiveCreateOwner,
   isConfirmedNewFileReceipt,
+  isOutsideRootRel,
   markCompletedEditOwner,
   matchesFileIdentity,
   matchesPreOpState,
@@ -317,10 +318,11 @@ export function recordToolTerminal(
   if (!buf) return;
   (buf.toolStatus ??= new Map()).set(key, status === 'completed' ? 'success' : 'failed');
   if (status === 'completed') {
+    const hasInRootToolPath = [...(buf.toolPaths?.get(key) ?? [])].some((r) => !isOutsideRootRel(r));
     if (
       pending?.windows?.has(key) ||
       inFlight?.windows?.has(key) ||
-      buf.toolPaths?.has(key) ||
+      hasInRootToolPath ||
       buf.shellNamedByTool?.has(key) ||
       buf.mutationTools?.has(key) ||
       host.fileToolWindows.get(sessionId)?.has(key)
@@ -471,6 +473,7 @@ export function recordEdit(
   // 是反斜杠 —— 不归一会出现同一文件两份键（变更清单双行/证据丢一份）。
   const canonical = host.canonicalAbs(root, rawPath);
   const rel = normRel(root, canonical);
+  const outsideRoot = isOutsideRootRel(rel);
   const toolId = opts?.toolCallId || undefined;
   const ownerKey = ownerKeyOfToolId(toolId);
   const isTerminalEdit =
@@ -629,7 +632,7 @@ export function recordEdit(
   // 编辑事件直报 = 最硬的归属证据，直接记入进行中回合（或 onTurnStart/rebind 等待窗缓冲）。
   if (buf) {
     buf.files.add(rel);
-    (buf.mutationTools ??= new Set()).add(ownerKey);
+    if (!outsideRoot) (buf.mutationTools ??= new Set()).add(ownerKey);
     noteToolPath(buf, ownerKey, rel, 'success');
     if (opts?.status === 'completed') markCompletedEditOwner(buf, canonical, ownerKey);
     const owners = (buf.successOwners ??= new Map()).get(rel) ?? new Set<string>();
@@ -651,7 +654,7 @@ export function recordEdit(
     if (markedCreated || (hasCreateProof && !fileExistsNow && !s.protectedUntracked.has(canonical))) {
       (buf.confirmedNewFiles ??= new Set()).add(canonical);
     }
-    if (inFlight) inFlight.hasMutation = true;
+    if (inFlight && !outsideRoot) inFlight.hasMutation = true;
   }
   if (isNew || markedCreated || stampedMeta || revokedStale) host.persist(sessionId);
 }
