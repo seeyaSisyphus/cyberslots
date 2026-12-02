@@ -1,5 +1,5 @@
 {
-  "base": "29c3537fa890e690c7d02c8d4aeb5be7306d9135",
-  "updatedAt": "2026-11-25",
-  "reason": "2c9edb97/f60a80c0/408c0fd6/59b1f7ff 已附测试（跨目录路径未命中逐提交正则），基准前移至 HEAD"
+  "base": "1551755683ce86f9cd653ae65333a4000bf0bc79",
+  "updatedAt": "2026-12-02",
+  "reason": "对齐开源导出重写后的提交历史基线"
 }
