@@ -196,3 +196,36 @@
 - **⑥ 观察期的用户可见后果（未转正，如实记录）** —— 观察期只进 `ENGINE_PROBATION_VERSIONS`，而设置页徽标唯一判据 `certifiedState` 只读 certified 清单，故本机 `2.4.1` 显示「未认证」；一键升级闸 `needsCertification` 同理。零事故后按唯一写口 `--promote --graduate --write` 转正即恢复。
 - **待用户实测** —— 设置 › 引擎：opencode 显示 `2.4.1`（观察期，「未认证」徽标属预期，见 ⑥）；新建 opencode 会话发普通消息、触发一次 shell 审批、弹一次提问卡（选项与自由文本各一次）、派一个后台子代理并在完成后收卡、手动压缩（压缩卡成对）、重启应用后 resume 续接上下文；全程不应出现未知协议告警或整段正文丢失。
 - **行为口诀** —— **「没有生成式协议产物的引擎，版本因果只能靠真机 wire + 适配器回放；上游 401 是窗口不是回归，方差跑够再签字」**。
+
+## 2026-12-02 收口（默认模型真源接入与切换入口可发现性 —— `GET /api/model/default` 白名单解码 · 冷会话不再落到目录首条 · Dashboard 显式「切换模型」）
+
+**现场（macOS 打包版 VM 实测）**：opencode 会话一发消息即 `API key expired`（`upstream provider.auth HTTP 401`）。逐层核实得到三个事实：ⓐ VM 里 `opencode models` 共 **379** 条（models.dev 全量 + 配置 provider 合并）；ⓑ `~/.config/opencode/opencode.json` 的 `model` 写的是 `deepseek/deepseek-flash`，界面底部却显示 `openrouter/stepfun/step-5`，`sessions.json` 里 3 个会话的 `modelId` 全钉在 `openrouter/stepfun/step-5`；ⓒ 该 openrouter key 真的过期（`GET /api/v1/models` 返 200 是公开端点的假绿，`chat/completions` 才回 `invalid_token`）—— **属环境数据**，本次不动。另两处是产品面缺口：**默认模型解析**把 `opencode.json` 的 `model` 整条丢了；**切换入口**过深（底部胶囊点开只有「思考深度 / 子代理模型」，还要再点 Dashboard 顶部的 `✦ {模型名} ›` 才进目录），且把 `sessions.json` 的 `modelId` 改成 deepseek 重启后仍显示 Step 5。
+
+**判据：功能设计遗漏（不是纯代码 bug）** —— `OC_V2_ROUTES.modelDefault` 在 v2 协议迁移时已登记，但目录装配只规划了 `/api/model` 的模型列表，默认值注释写着「留空由消费方按需拉取」，而**从来没有消费方**。于是「新会话用哪个模型」只能退化成「内置免费模型 → 目录首条」，`opencode.json` 的 `model` 声明整条被丢掉；同一处遗漏带出兜底链分叉（适配器 / 选择器 / 发送各写一份）+ UX 缺口（看不出这里能改）。
+
+### ① 目录装配：`/api/model/default` 白名单解码（`OpencodeServerHost.ts` / `dialect/wireParse.ts` / `src/shared/domain/engine.ts`）
+
+- `OpencodeCatalog` 新增 `defaultModel?: string`（server 声明的全局默认 slug，对应 `opencode.json` 的 `model`）。
+- 新增 `parseOpencodeDefaultModel(raw)`：**白名单解码**只取 `data.providerID` 与 `data.modelID ?? data.id`，剥 `${providerID}/` 前缀后拼 `${providerID}/${modelID}`；`settings` / `headers`（实测含 `apiKey` 明文）绝不带出 dialect（与 `normalizeCatalog` 同一条凭据红线）。
+- `OpencodeServerHost.fetchDefaultModel`：目录 `settled` 时拉取（≤2s 预算，失败静默不影响目录本身）；预算用尽但有模型时用 ≤1s 预算再补拉一次；两处都校验 `generation`，跨代回写一律丢弃。`applyDefaultModel` 合并进 `defaultModel` 与 `defaults[providerID]`（与 v1 的 `defaults` 语义对齐）。
+
+### ② 默认模型优先级单一化（`OpencodeAdapter.ts` / `engineModelCatalog.ts` / `modelPickerFallback.ts` / `chatStore.ts`）
+
+- `OpencodeAdapter`：模型为空 / 非法时的解析顺序改为 **`catalog.defaultModel`（目录未就绪时也保留这个字符串）→ `defaults` 命中的条目 → 内置免费模型 → `models[0]`**，不再一上来就挑免费模型。
+- `engineModelDefault('opencode')`：先按 `defaultModel` 命中且未被隐藏过滤，再回落 `defaults[providerID] === modelID` 的条目，最后才是首个可见项。
+- `modelPickerFallback` 新增 `active` 返回值（`current || 目录默认 || available[0]`），`useModelPicker` / `composerBarLayout`（底栏标签）/ `Ctrl+M` 循环共用同一份 ⇒ 「改 `sessions.json` 重启仍显示旧值」这条兜底链（原先取 `available[0]`）也随之收口。
+- `chatStore.sendPromptTo`：`ui.models.current` 与 `meta.modelId` 都为空时用同一 resolver 求生效模型，保证「界面显示的档」与「下发的档」同源（不把空 `modelId` 发下去让引擎自己挑）。
+
+### ③ 入口可发现性（`composer/ModelPickerViews.tsx` / i18n `composer.ts`）
+
+- `ModelPickerDashboard` 顶部主模型行从「居中一行模型名」改为**左名右动作**的卡片行：左 `✦ + 模型名`（`min-w-0` + `truncate`）、右 `切换模型 ›`（hover 随 accent 提亮），`type="button"`、hover 走 `border-accent/40` —— 一眼看出这里可点且点进去是模型目录。
+- 新增 i18n 键 `switchModel`（zh「切换模型」/ en「Switch model」），双端词表一致性由 `test/i18nParity.test.ts` 守。
+
+### ④ 验证与待实测
+
+- 定向 `npx vitest run` 13 文件 **494 passed / 1 skipped**（含 `OpencodeServerHost.test.ts` 45 例、`OpencodeAdapter.test.ts` 166 例、`engineModelCatalog.test.ts` 22 例、`Composer.modelPicker.test.tsx` 10 例、`Composer.hiddenModels.test.tsx`、`Composer.barAdaptive.test.tsx`、i18n parity / purity 等）。新增用例：`/api/model/default` 填充 `defaultModel` + `defaults`，且 `JSON.stringify(catalog)` 不含 `SECRET`（`settings` / `headers` 不外洩）；冷会话 `modelId: ''` 采纳 `defaultModel`（先于 free 与 `models[0]`）；`settled:false` 且默认模型尚未进残缺目录时仍保留 `defaultModel`；`engineModelDefault` 在默认模型被隐藏时回落第二项；Dashboard 显示默认模型并含「切换模型」，点进去得到 2 条模型项。
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；涉改文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+- **待用户实测（真机）**：在 `~/.config/opencode/opencode.json` 写一个**凭据可用**的 `model`（改完重启已常驻的 `opencode serve`），新建 opencode 会话 —— ① 底部胶囊直接显示该模型（不是目录首条、也不是内置免费模型）；② 点开卡片顶部一行是 `✦ <模型名> | 切换模型 ›`，点它进完整模型目录并切换成功；③ 把 `sessions.json` 的 `modelId` 改成另一个模型后重启，界面与下发都以新值为准。
+- **注**：`openrouter` key 过期属环境数据，换 key 或摧掉该 provider 即可，不在本对话改动面。
+
+> 行为口诀：**「`opencode.json` 说用哪个模型，就得用哪个 —— 默认值只认 `/api/model/default`，别拿『目录第一条』当默认；选择器要让人一眼看出能改」**。

@@ -1308,4 +1308,34 @@
 
 > 行为口诀：**「回合的所有权是『谁还活着』，不是『编号涨到几』—— 补发 idle 的幂等只认真实已发出的状态；终态之后还显示在跑，不是界面慢了，是守卫把唯一出口悄悄关了」**。
 
+## 引擎 CLI 升级 / 回退的三处状态缺口收口：npm 全局根失败缓存自愈 · 回滚后版本读数自动恢复 · npm 进度停滞如实表达（2026-12-02，功能设计遗漏补齐）
+
+**用户诉求与现场**：macOS 打包版走完一次 opencode `2.4.0 → 2.4.3` 升级与一次 claude 停滞回滚（`stalled:true` 中止、`rollback succeeded`、CLI 保持完好）后，实测交回三条状态问题：① `npmGlobalPrefix` 探测失败后结果被**永久缓存**，此后一直显示「安装位置不在 npm 全局根」直到重启应用；② 回滚成功后 UI 版本显示 `—` /「状态未知」，要再点一次「检查更新」才恢复；③ npm 安装进度显示「活动 8.8 KB（日志量，非下载量）1.6 KB/s」，停滞时数字不动，容易被读成「很慢的下载」。
+
+**判据：功能设计遗漏（三处状态各缺一条规划，均为补齐；非纯代码 bug）** —— ⓐ 探针只规划了「成功要缓存」，没规划「失败必须能自行重试」；ⓑ 回滚只规划了「把二进制换回去」，没规划「换回后的读数由谁重新建立」；ⓒ 进度只规划了「有进展时报速率」，没规划「没有进展时该说什么」。
+
+### ① npm 全局根失败缓存带 TTL，升级 / 回退入口先作废（`cliUpdateDiscovery.ts` / `engineCliUpdate.ts` / `cliUpdateRollback.ts`）
+
+- 缓存类型从 `string | null` 改为 `{ value } | { failedAt }`：成功长期缓存（与旧行为一致），失败项 **10s**（`NPM_PREFIX_FAIL_TTL_MS`）后自动失效重探；`ok` 判据叠加「`status === 0 || status === undefined`、无 `res.error`、行非空」，把「探测失败」与「装在非 npm 全局根」分开（失败时 `channel: 'unknown'`、原因指向 npm 自身）。
+- `runEngineCliUpdateCore` 与 `runEngineCliRollbackCore` 开头各 `resetNpmGlobalPrefixCache()` / `resetNpmRegistryCache()`：用户点升级 / 回退是对「现在环境」的显式断言，不得沿用上一轮读数（刚改完 prefix 或切了源）。
+
+### ② 回滚后的版本读数自动恢复（`engineCliUpdate.ts` / `cliUpdateRollback.ts`）
+
+- 抽出 `probeCurrentSafe`（吞掉抛错、返回 `undefined`）与 `settleRollbackOutcome`：**所有**带 `rolledBack` 的失败出口（超时 / 安装失败 / 版本未变 / 未认证 / 抛错）统一走它 —— 作废全部 CLI 版本探针与 `engineConfigs` 快照 → 读一次；读不到再作废并**重试一次**（新解出的二进制在 Gatekeeper 下首次探测可能冷启超时）；两次都读不到才留作废态。
+- 手动回滚同口径：`invalidateAllCliVersionProbes()` + `invalidateEngineConfigVersionCache()` 后重试一次再判定 `version-unreadable`，不把一次瞬时超时当回滚失败。
+- 顺带收口读入口（`src/main/ipc/engine.ipc.ts`）：`readEngineConfigsCached` 新增 `engineConfigsLoadingForce` 账本，`force` 只与 `force` 合并（不再 join 在途 non-force 读取）；`force` 且清掉了失败探针、或存在在途 non-force 读取时先作废快照并 `engineConfigsGen++`，作废前发出的读取不得写回 —— 升级 / 回滚收尾的 `engineCliVersionsGet(true)` 不再拿到替换窗口里探到的「未安装」。
+
+### ③ npm / 直连进度停滞如实表达（`EngineCliVersionSection.tsx` / i18n `settings.ts`）
+
+- `progressObservedRef` 按 `startedAt|updatedAt|receivedBytes` 记「最后一次有新进展的时刻」，在途时 1s tick。
+- `via` 为 `npm` / `direct` 且在途但 **≥15s** 无新进展时：隐藏冻结的 `bytesPerSec` 与 `etaMs`，改显 `cliNpmStalledWait`（「已 {sec}s 无新进展（等待响应中）」/「No new activity for {sec}s (waiting)」）；一旦有新进展立即回到速率显示。进度量本身（`cliNpmActivity` 已标注「日志量，非下载量」）不变。
+
+### ④ 验证与待实测
+
+- 定向 `npx vitest run src/main/engine/engineCliUpdate.test.ts src/main/engine/cliUpdateRollback.test.ts src/renderer/src/components/EngineCliVersionSection.test.tsx` → **202 passed**（`engineCliUpdate` 138 / `cliUpdateRollback` 8 / `EngineCliVersionSection` 56）。新增三组回归：**B1** npm `prefix` 失败后 10s TTL 过期自动恢复为 `outdated`，且失败缓存仍在 TTL 内直接点升级也照常完成；**B2** 停滞升级自动回滚后探针 `peek() === '1.0.0'` 且 `hasFailure() === false`（首次 `undefined` 不落 5min 失败缓存）；**B3** 进度 16s 无新进展后隐藏 `/s`、显示 `16s` 与「无新进展」，恢复写入后回到速率。
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；涉改文件 `oxlint -D no-unused-vars -D no-floating-promises` 0 warning / 0 error。按契约 417 **未跑全量**。
+- **待用户实测**：① 修好 npm 后 10s 内（无需重启、无需点检查更新）版本行自行恢复为可升级；② 回滚结束后不点「检查更新」，版本号直接回显（不再是 `—` /「状态未知」）；③ npm 安装停滞 >15s 时行内改显「已 Xs 无新进展」，有新进展立即回到速率与 ETA。
+
+> 行为口诀：**「探测失败也要有保质期；回滚把文件换回去还不够，得把读数也重新建立起来；没有新进展就别继续报旧速率 —— 停滞要说成停滞」**。
+
 > [← 返回总览](../index.md)

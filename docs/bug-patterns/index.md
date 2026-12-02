@@ -59,6 +59,7 @@
 | BP-ENG-027 | 一次性预热只认 RPC 成功与 `end_turn`，额度耗尽与 403 藏在正文里被记成功 | 1 | engine | 成功判据累积正文尾部并校验 stopReason / 配额通知 / 终止日志；异常附 `stderrTail` 与可判别标记 | ✅ 单测锚点（`antigravityWarmup.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-001 | `xdotool mousemove --sync` 指针已在目标点时死等，同坐标连点/连滚必 4s 超时且动作未发出 | 13 | computer | 坐标注入禁用 `--sync`（XTest 同连接天然 FIFO）；负坐标经 `--` 分隔防被当选项 | ✅ 单测锚点（`DesktopSidecar.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
+| BP-COMPUTER-003 | JXA 侧车把桥接语义当 ObjC：连发命令崩、窗口枚举空、授权后控件树仍空 | 1 | computer | C 函数先 `ObjC.bindFunction`、可空参数传 `$()`、`NSNotFound`/`NSRange` 数值化、容器元素 `ObjC.unwrap` | ✅ 契约 759 + 单测锚点（`DesktopSidecar.test.ts`） | 2026-12-02 |
 | BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
 | BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 2 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者；`CS_USER_DATA_DIR` 恒最高优先 | ✅ selftest（三个 `scan.mjs --selftest`）+ 影子 git 两脚本定向用例 | 2026-11-18 |
 | BP-UI-015 | 主包占位符/附属面各自取 ink-soft 与旧墨色，主包收敛后注入层与浮窗残留旧值 | 2 | ui | 占位符一律 ink-faint 且覆盖面含注入层/独立弹窗；主题同源断言按各文件 dark 块分块比对，禁全文 toContain | ✅ 契约 162/611 + `test/typography.test.ts` 锚点 | 2026-11-18 |

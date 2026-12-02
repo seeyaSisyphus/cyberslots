@@ -4271,6 +4271,15 @@
         "src/main/infra/mcpLoopback.ts",
         "src/main/engine/plugins/omp.plugin.ts"
       ]
+    },
+    "759": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/computer/DesktopSidecar.test.ts"
+      ],
+      "owner": [
+        "resources/computer-sidecar/DesktopSidecar.js"
+      ]
     }
   }
 }
