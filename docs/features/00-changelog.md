@@ -2927,7 +2927,7 @@
 >
 > 最后更新：2026-11-11（**工具行标签动宾去重与真实目标提取 + `matches` 行内邻近排布** —— 消除 `Globbed glob` / `Read read` 复读 · DSH/Claude/子代理目标提取 · `· N` 紧随目标取消右悬空 · 定向 235 例绿，待用户实测）
 
-> 🆕 **2026-11-11 追加（用量渠道归因：裸 `wb/…` 归国内站 `wb/cn:`，不再冒充国际 `wb/g:` —— 网关无 realm 前缀默认 cn · 渠道兜底反转 · 国内/国际各占一行，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户附手机端用量页截图问「opencode 里 wb 的 kimi 3.1 pro，为何费率这里显示有个 `g:`，走的是国际版模型吗」。核对确认属**功能设计遗漏**：渠道规则只规划了「显式 `g:`/`global:` → 国际、显式 `cn:` → 国内」，把没有 realm 分段的裸 `wb/…` 兜底成国际；而 my-gateway 的模型名协议是「无 realm 前缀 → 默认 cn」，`wb/kimi-k3.1-pro` 的请求实际全部由 `realm=cn`（codebuddy.cn）账号承接 —— 面板却标成 `wb/g:k3.1 pro`，渠道归因正好相反。落地：
+> 🆕 **2026-11-11 追加（用量渠道归因：裸 `wb/…` 归国内站 `wb/cn:`，不再冒充国际 `wb/g:` —— 网关无 realm 前缀默认 cn · 渠道兜底反转 · 国内/国际各占一行，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户附手机端用量页截图问「opencode 里 wb 的 kimi 3.1 pro，为何费率这里显示有个 `g:`，走的是国际版模型吗」。核对确认属**功能设计遗漏**：渠道规则只规划了「显式 `g:`/`global:` → 国际、显式 `cn:` → 国内」，把没有 realm 分段的裸 `wb/…` 兜底成国际；而该网关的模型名协议是「无 realm 前缀 → 默认 cn」，`wb/kimi-k3.1-pro` 的请求实际全部由 `realm=cn`（codebuddy.cn）账号承接 —— 面板却标成 `wb/g:k3.1 pro`，渠道归因正好相反。落地：
 > - **① 兜底反转（`src/main/usage/usageGrouping.ts`）** —— 显式 `wb/g:` / `wb/global:` / `workbuddy/global:` 仍归 `workbuddy-intl`（前缀 `wb/g:`）；显式 `wb/cn:` 与裸名（`wb/…`、`wb:…`、`workbuddy/…`）统一归 `workbuddy-cn`（前缀 `wb/cn:`）。渠道匹配仍按显示名任意位置的 `wb/` 段，嵌套 `deepseek-official/wb/deepseek-flash` 与顶层 `wb/deepseek-flash` 同桶。
 > - **② 分桶后果** —— 同一模型的裸名（国内站）与 `g:`（国际站）不再合并：`wb/cn:deepseek-flash` 与 `wb/g:deepseek-flash` 各占一行（2026-10-30「嵌套裸 wb 与 wb/g: 同组」的旧合并语义随之作废），两行仍各自查得到费率、不出现「—」。
 > - **③ 回归锚点** —— `usageGrouping.test.ts` 新增「裸 wb 归国内站」用例并改写嵌套网关用例；`SessionManager.usageGrouping.test.ts` 改为断言国内/国际两行各有一价。
@@ -5732,7 +5732,7 @@
 > - **② 改法（`src/renderer/src/components/NewSessionView.tsx`）** —— PROJECTS 网格补上 `auto-rows-max`（`grid-auto-rows: max-content`），让行轨道保持内容高度，溢出交给容器内部滚动。实测行轨道 `24.80px ×5` → `32px ×5`，`scrollHeight` 148（不滚动）→ 184（正常内部滚动），胶囊回到设计尺寸 32px。
 > - **③ 全仓排查（同族隐患清零）** —— 扫描 `src/renderer/src/**` 与 `mobile/src/**` 共 84 个 `display:grid` 元素：同时命中「grid + 自身 overflow + 限高 + 缺 auto-rows」四条判据的**仅此一处**；看似相似的 `FolderBrowserModal`、`mobile/HomePage` 等因滚动发生在**祖先**容器、网格自身按内容撑高而不受影响。
 > - **④ 验证** —— `NewSessionView.test.tsx` 新增回归锚点（断言 `auto-rows-max` / `overflow-y-auto` / 限高三者同时在场），该文件 **11 例全绿**；**契约 203 可失败性自检**：临时回退 `auto-rows-max` → 用例精准转红（`expected false to be true`），恢复即绿。**真实 Electron/Chromium 像素实测**（编译后 CSS，dpr=1/2/4）：修复前胶囊盒高 24.8px、墨迹距裁剪边 −0.2px（被切）；修复后盒高 32px、上下留白各 6px、墨迹距裁剪边 7px（安全）。
-> - **⑤ 待用户实测** —— 重启后落地页 PROJECTS 胶囊：文字上下居中、下边距回来，「cyberslots / demo-proxy」等带 g/y 的项目名不再被切尾。
+> - **⑤ 待用户实测** —— 重启后落地页 PROJECTS 胶囊：文字上下居中、下边距回来，「cyberslots / my-gateway」等带 g/y 的项目名不再被切尾。
 >
 > 🆕 **2026-10-08 追加（回合回答信息 tip 补齐四项过程指标 + 手机端 tip 内呈现单回合预估费用 —— 双端 ⓘ 信息卡新增「API 调用次数 / LLM 执行时间 / 工具调用次数 / 工具调用耗时」，手机端另补「预估费用」（桌面端费用仍在统计行外部显示），功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md)）**：用户提出「每人任务完成后那个信息的小 tip 里面，增加该轮任务的 API 调用次数、LLM 执行时间、工具调用的次数、工具调用的执行时间；手机端和桌面端都要；手机端不是没有空间显示费用吗？可以把费用放到那个 tip 里。桌面端本来可以外面显示费用，桌面那个 tip 里就不需要显示费用了」。
 > - **① 根因（功能设计遗漏：ⓘ 信息卡只按「静态归属快照」规划过）** —— 回答信息 tip 自 2026-08-12 落地起只承载「完成时间 / 引擎 / 模型 / 思考深度」四项**归属**快照，而「这一轮到底调了几次 API、模型自己跑了多久、工具调了几次、工具花了多久」这四项**过程成本**数据其实**早就在同一批消息里**（`turn_end.usage.apiCalls`、`turn_end.apiDurationMs`、`tool_call.durationMs`），只是从未在信息卡里露过面；用户只能看统计行的 token 与总用时，无法归因「慢在模型还是慢在工具」。手机端另有独立缺口：费率表恒留主进程、远端**没有按回合取费用的通道**，费用无处可显。
@@ -6146,7 +6146,7 @@
 > - **② 停止回合整轮不折叠与纯函数判据单一真源（`src/shared/turnFold.ts`，契约 24/328）** —— 新增纯函数 `isUserStoppedTurn(stopReason)`（涵盖 `cancelled` 与 `interrupted`）；`foldFinishedTurns` 检测到中止收尾时直接返回 `false` 跳过折叠，所有思考块与工具卡按原始时序 100% 完整保留在原地，忠实保留中断现场以供排查。
 > - **③ 双端统计行状态词收口（`MessageItem.tsx` 与 `TurnParts.tsx`）** —— 桌面端与移动端统计行统一改由 `isUserStoppedTurn(msg.stopReason)` 驱动前缀渲染「已停止」，根治 Claude 等引擎中断后状态词缺失缺陷。
 > - **④ 研发规范沉淀** —— 根目录 `AGENTS.md` 沉淀第 328 条强制契约「用户主动停止回合过程块保留现场与已停止状态对齐契约（强制）」。
-> - **⑤ 自动化测试与工程验证** —— `src/shared/turnFold.test.ts` 新增 5 项单测覆盖中断不折叠、取消不折叠、中间正文保留与混排隔离，并通过契约 203 可失败性反向自检（临时撤销门控 4 项精确转红，还原后全绿）；真实落盘会话数据（my-gateway turn 102）端到端管线验证第 102 轮所有工具卡原位保留、无折叠项，正常回合折叠完全不受影响；全工程 `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误全通过。
+> - **⑤ 自动化测试与工程验证** —— `src/shared/turnFold.test.ts` 新增 5 项单测覆盖中断不折叠、取消不折叠、中间正文保留与混排隔离，并通过契约 203 可失败性反向自检（临时撤销门控 4 项精确转红，还原后全绿）；真实落盘会话数据（网关会话 turn 102）端到端管线验证第 102 轮所有工具卡原位保留、无折叠项，正常回合折叠完全不受影响；全工程 `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误全通过。
 
 > 🆕 **2026-10-03 追加（移动端吸顶提问胶囊回跳后视口被历史分页前插甩偏根治 · 零位移补偿改锚视口首个可见项 · 契约 279 补齐，功能设计遗漏收口，详见 [index.md](index.md)、[04-features/04-289-mobile-scroll-question-pin-jump-concurrency.md](04-features/04-289-mobile-scroll-question-pin-jump-concurrency.md) 同日条目）**：用户报障「手机端现在还有问题，有时候手机端进入对话点击最后一个提问的气泡，然后自动滚到了稍微中间的位置，而且被上滑的距离还挺远的，3-5个屏幕以上」。排查与落地：
 > - **① 根因（功能设计遗漏：前插零位移补偿盲目取窗口首项）** —— 高延迟网络下进入长对话，首屏仅加载尾部 80 条，后台历史分页链持续逐页前插（每 ~300ms 一页，持续数秒）。每页前插时 `capturePrependAnchor` 负责捕获锚点以在 `messages` 布局效应中执行零位移补偿。但它此前盲目取**已加载窗口的第一条渲染项**（`content.querySelector('[data-item-key]')`）；当新前插的那一页**补全了窗口顶部被截断回合的头部**时，窗口首条的 `worked-*` 折叠组会按首个折叠项**重新改座到前插区域内部** —— 它的内容坐标位移远小于整页真实新增高度（实测：页面长高 9739px，组项仅下移 4269px，**单页欠补 5470px**）。随着后台分页链每一页推进，每页欠补累加，导致用户刚通过胶囊跳回去的提问节点在后续分页到达时被不断向上甩开，实测累积漂移达 **10552px（约 15 屏）**，提问被顶到视口中间甚至更上方。属前插补偿锚点选取只按「窗口首项」规划、未按「视口可见项」规划的功能设计遗漏。

@@ -188,10 +188,10 @@ describe('shellCommandTitle：主时间线标题不丢信息', () => {
 
 describe('stripEchoedCommand：剥掉工具结果头部的命令回显段', () => {
   it('omp ACP 回显形态：`$ <命令>` + 换行 + 真实输出 → 只留输出', () => {
-    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp my-gateway.exe gateway.exe.bak-20260916-1218';
-    const text = `${cmd}\n=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168 Sep 23 11:53 gateway.exe.bak-20260916-1218`;
+    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp demo.exe demo.exe.bak-20260916-1218';
+    const text = `${cmd}\n=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168 Sep 23 11:53 demo.exe.bak-20260916-1218`;
     expect(stripEchoedCommand(text, cmd)).toBe(
-      '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168 Sep 23 11:53 gateway.exe.bak-20260916-1218',
+      '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168 Sep 23 11:53 demo.exe.bak-20260916-1218',
     );
   });
 

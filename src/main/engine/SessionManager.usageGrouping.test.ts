@@ -157,7 +157,7 @@ describe('SessionManager 用量自动合并', () => {
 
   it('裸 wb 与 wb/g: 分属国内/国际两行（各有一价，不再混桶）', () => {
     // 2026-10-30 实测的两种 relay 形态。2026-11-11 起口径改为「裸 wb = 国内站」
-    // （my-gateway 模型名协议：无 realm 前缀默认 cn），故两行不再合并；仍须各自查到费率
+    // （该网关模型名协议：无 realm 前缀默认 cn），故两行不再合并；仍须各自查到费率
     // （旧实现裸名计费键 `wb/deepseek-flash` 查不到价 → 该行显示「—」）。
     const { sm, setEnabled } = harness([
       row({ turnId: 1, model: 'wb/deepseek-flash', display: 'deepseek-official/wb/deepseek-flash', input: 100 }),

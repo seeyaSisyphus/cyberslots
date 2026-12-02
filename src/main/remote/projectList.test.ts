@@ -76,13 +76,13 @@ describe('project.list RPC 去重与排序', () => {
     const svc = makeService([
       meta({ id: 's1', cwd: 'D:\\ai-agent\\cyberslots', updatedAt: 200 }),
       meta({ id: 's2', cwd: 'D:/ai-agent/cyberslots', updatedAt: 300 }),
-      meta({ id: 's3', cwd: 'D:\\work\\demo-proxy', updatedAt: 150 }),
+      meta({ id: 's3', cwd: 'D:\\work\\demo-app', updatedAt: 150 }),
     ]);
 
     const res = (await svc.rpc.handle('project.list', {}, ctx)) as RemoteProjectEntry[];
     expect(res).toHaveLength(2);
     expect(res[0]!.name).toBe('cyberslots');
-    expect(res[1]!.name).toBe('demo-proxy');
+    expect(res[1]!.name).toBe('demo-app');
   });
 
   it('大小写与末尾斜杠不同的路径正确去重', async () => {
@@ -127,14 +127,14 @@ describe('project.list RPC 去重与排序', () => {
     const svc = makeService(
       [
         meta({ id: 's1', cwd: 'D:\\ai-agent\\cyberslots', workspaceId: 'ws-1' }),
-        meta({ id: 's2', cwd: 'D:\\work\\demo-proxy' }),
+        meta({ id: 's2', cwd: 'D:\\work\\demo-app' }),
       ],
       [{ id: 'ws-1', name: 'WS', folders: ['D:\\ai-agent\\cyberslots'] }],
     );
 
     const res = (await svc.rpc.handle('project.list', {}, ctx)) as RemoteProjectEntry[];
     expect(res).toHaveLength(1);
-    expect(res[0]!.name).toBe('demo-proxy');
+    expect(res[0]!.name).toBe('demo-app');
   });
 
   it('按 updatedAt 降序排序', async () => {

@@ -8,6 +8,7 @@
  * 纳入判定，覆盖：
  *   · 家目录绝对路径：`/home/<user>` / `/Users/<user>` / `C:\Users\<user>`；
  *   · dash 编码家目录：`-home-<user>-…` / `-Users-<user>-…`（claude/codex 临时目录 slug）；
+ *   · 私有路径段（哈希黑名单，含嵌套/POSIX 形态；如作者本机的服务器根目录）与数字前缀 `api` 的私有项目命名式；
  *   · 个人邮箱域：gmail / qq / 163 / 126 / outlook / hotmail / yahoo / icloud / proton 等；
  *   · 公网端点：URL 或 `IP:port` / `<ip>.sslip.io` 形式出现的非保留 IPv4；
  *   · 凭证形态：sk- / gh[pou]_ / github_pat_ / AKIA / xox?- / AIza / PEM（含正文）/ JWT；
@@ -30,9 +31,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -91,10 +91,46 @@ const ENDPOINT_RES = [
   new RegExp(String.raw`(${IPV4})\.sslip\.io`, 'giu'),
 ];
 
+/**
+ * 私有顶层目录的段名哈希（sha256 前 16 位）：作者本机的私有服务器根目录等。
+ * 门禁本身要随仓库公开，所以这里只存哈希、不落原文；新增私有目录时用
+ * `printf '%s' '<dir>' | sha256sum | cut -c1-16` 生成后追加。
+ */
+const PRIVATE_DIR_SEGMENT_SHA256 = new Set([
+  '43c77cd2d4fd6565', // 私有服务器根目录
+  '3d801ce607e1c652', // 私有项目（只存哈希，勿回填原文）
+  '290abd3147a14f4d', // 私有项目（只存哈希，勿回填原文）
+]);
+/**
+ * 路径候选：盘符绝对路径或 POSIX 绝对路径。逐段比对黑名单（不只首段），覆盖
+ * `D:/work/<private>/x`、`/opt/<private>/x` 这类嵌套形态；URL 的 `://` 与 `//`
+ * 因前一字符是 `:` / `/` 被 lookbehind 排除。
+ */
+const PATH_CANDIDATE_RE =
+  /(?<![A-Za-z0-9:/])(?:[A-Za-z]:[\\/]{1,2}|\/)([A-Za-z0-9._-]+(?:[\\/]{1,2}[A-Za-z0-9._-]+)*)/gu;
+const segmentHashCache = new Map();
+const segmentHash = (segment) => {
+  const key = segment.toLowerCase();
+  let hash = segmentHashCache.get(key);
+  if (hash === undefined) {
+    hash = sha16(key);
+    segmentHashCache.set(key, hash);
+  }
+  return hash;
+};
+/** 私有网关项目名带数字前缀（`2` 紧接 `api`）：公开仓库不应出现。 */
+const PRIVATE_PROJECT_SUFFIX_RE = new RegExp(
+  String.raw`(?<![A-Za-z0-9])[A-Za-z0-9_-]{2,}2` + 'api' + String.raw`(?![A-Za-z0-9])`,
+  'gu',
+);
+const sha16 = (value) => createHash('sha256').update(value).digest('hex').slice(0, 16);
+
 /** 规则名 → 是否命中；保持顺序稳定，便于基线 diff 阅读。 */
 export const RULE_NAMES = Object.freeze([
   'home-path',
   'home-slug',
+  'private-path',
+  'private-project-suffix',
   'personal-email',
   'public-endpoint',
   'credential',
@@ -129,7 +165,10 @@ function mask(value) {
 }
 
 /** 扫一段文本，返回 `{ rule, value, index }[]`。 */
-export function scanText(text) {
+export function scanText(
+  text,
+  { privateDirSegmentSha256 = PRIVATE_DIR_SEGMENT_SHA256, isPublicIp = isPublicIpv4 } = {},
+) {
   const findings = [];
   const push = (rule, value, index, identity = `${index}\0${value}`) =>
     findings.push({ rule, value, index, identity });
@@ -142,6 +181,14 @@ export function scanText(text) {
     if (isPlaceholderUser(match[1])) continue;
     push('home-slug', match[0], match.index ?? 0);
   }
+  for (const match of text.matchAll(PATH_CANDIDATE_RE)) {
+    const segments = match[0].split(/[\\/]+/u).filter(Boolean);
+    if (!segments.some((segment) => privateDirSegmentSha256.has(segmentHash(segment)))) continue;
+    push('private-path', match[0], match.index ?? 0);
+  }
+  for (const match of text.matchAll(PRIVATE_PROJECT_SUFFIX_RE)) {
+    push('private-project-suffix', match[0], match.index ?? 0);
+  }
   for (const match of text.matchAll(PERSONAL_EMAIL_RE)) {
     const local = match[0].slice(0, match[0].lastIndexOf('@')).toLowerCase().split('+')[0];
     if (PLACEHOLDER_EMAIL_LOCALS.has(local)) continue;
@@ -149,7 +196,7 @@ export function scanText(text) {
   }
   for (const pattern of ENDPOINT_RES) {
     for (const match of text.matchAll(pattern)) {
-      if (!isPublicIpv4(match[1])) continue;
+      if (!isPublicIp(match[1])) continue;
       const index = match.index ?? 0;
       push('public-endpoint', match[1], index, `${match[1]}#${lineOf(text, index)}`);
     }
@@ -176,7 +223,7 @@ export function scanText(text) {
       seen.add(key);
       return true;
     })
-    .map(({ identity, ...rest }) => rest);
+    .map(({ identity: _identity, ...rest }) => rest);
 }
 
 function lineOf(text, index) {
@@ -351,43 +398,56 @@ function selftest() {
     failed += 1;
     console.error(`  [FAIL] ${name}${detail === undefined ? '' : `：${detail}`}`);
   };
-  const rulesOf = (text) => scanText(text).map((f) => f.rule);
+  const rulesOf = (text, options) => scanText(text, options).map((f) => f.rule);
 
   try {
     const clean = [
       '{"cwd":"/home/user/project","win":"C:\\\\Users\\\\me\\\\x"}',
       '{"version":"2.5.2.1","endpoint":"127.0.0.1:9190","lan":"192.168.1.5:9190"}',
       '{"author":"alice@example.com"}',
+      '{"dir":"D:/work/demo-app","group":"trae"}',
       'docs/04-81-mobile-home-branding-and-state-parity.md',
       '{"phone":"13800138000"}',
     ].join('\n');
     check('干净样本不误报（占位用户名/私网/回环/示例邮箱/文件名 slug/公共假号）', rulesOf(clean).length === 0, JSON.stringify(rulesOf(clean)));
 
-    // 反例里的“敏感值”全部运行时拼出来：门禁自身也在扫描面内，字面量会把自己扫红。
+    // 反例值一律用虚构占位并在运行时拼接：门禁自身也在扫描面内，真实值与连续敏感词会把门禁自己扫红。
     const cases = [
-      ['home-path', `{"cwd":"/home/${'ac' + 'me'}/ai-agent/cyberslots"}`],
-      ['home-path', '{"cwd":"C:\\\\Users\\\\' + 'ac' + 'me' + '\\\\work"}'],
+      ['home-path', `{"cwd":"/home/${'acme' + '-user'}/ai-agent/cyberslots"}`],
+      ['home-path', '{"cwd":"C:\\\\Users\\\\' + 'acme' + '-user' + '\\\\work"}'],
       ['home-slug', `"<tmp>/claude-1000/-home-${'demo' + 'acct'}-ai-agent-cyberslots-node-modules--wire"`],
+      ['private-project-suffix', `{"group":"${'acme' + '2' + 'api'}"}`],
       ['personal-email', `{"email":"${'person' + '8472'}@gmail.com"}`],
-      ['public-endpoint', `{"relay":"wss://${'203.0.' + '113.9'}:9190/ws"}`],
-      ['public-endpoint', `{"relay":"https://${'203.0.' + '113.9'}.sslip.io"}`],
+      ['public-endpoint', '{"relay":"wss://203.0.113.9:9190/ws"}', { isPublicIp: () => true }],
+      ['public-endpoint', '{"relay":"https://203.0.113.9.sslip.io"}', { isPublicIp: () => true }],
       ['credential', `{"key":"sk-${'a'.repeat(40)}"}`],
       ['credential', `-----BEGIN RSA PRIVATE KEY-----\n${'MIIEow'.repeat(20)}\n-----END RSA PRIVATE KEY-----`],
-      ['secret-literal', `const HOST_SECRET = '${'34c6'.repeat(14)}';`],
+      ['secret-literal', `const HOST_SECRET = '${'abcd'.repeat(14)}';`],
       ['phone', `{"tel":"139${'12345678'}"}`],
     ];
-    for (const [rule, content] of cases) {
-      const found = rulesOf(`${content}\n`);
+    for (const [rule, content, options] of cases) {
+      const found = rulesOf(`${content}\n`, options);
       check(`${rule} 必须命中（${content.slice(0, 28)}）`, found.includes(rule), JSON.stringify(found));
+    }
+    // 私有目录段规则用注入的假黑名单验证：既证明“任意路径段”能命中，又不必在
+    // 门禁源码里写下真实私有目录名（门禁自身也在扫描面内）。
+    const fakePrivateDir = 'acme' + '-private';
+    const fakeSegments = new Set([sha16(fakePrivateDir)]);
+    for (const [label, content] of [
+      ['盘符嵌套段', `{"cwd":"D:/work/${fakePrivateDir}/x"}`],
+      ['POSIX 嵌套段', `"/opt/${fakePrivateDir}/x"`],
+    ]) {
+      const found = rulesOf(`${content}\n`, { privateDirSegmentSha256: fakeSegments });
+      check(`private-path 必须命中（${label}）`, found.includes('private-path'), JSON.stringify(found));
     }
     const sampleUser = 'demo' + 'acct';
     const masked = scanText(`{"cwd":"/home/${sampleUser}/x"}`)[0];
     check('报告掩码不回显原文', masked !== undefined && !mask(masked.value).includes(sampleUser), mask(masked?.value ?? ''));
-    const sampleRelay = `{"relay":"wss://${'203.0.' + '113.9'}:9190"}`;
+    const sampleRelay = '{"relay":"wss://203.0.113.9:9190"}';
     check(
       '同一端点不重复计数（URL 与 IP:port 两条规则只报一次）',
-      scanText(sampleRelay).filter((f) => f.rule === 'public-endpoint').length === 1,
-      JSON.stringify(scanText(sampleRelay)),
+      scanText(sampleRelay, { isPublicIp: () => true }).filter((f) => f.rule === 'public-endpoint').length === 1,
+      JSON.stringify(scanText(sampleRelay, { isPublicIp: () => true })),
     );
 
     const current = new Map([

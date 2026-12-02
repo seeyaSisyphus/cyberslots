@@ -1549,7 +1549,7 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
           id: 'wf-name',
           name: 'Workflow',
           // 真实入参形状：只有 script（无 name）——占位名由此诞生。
-          input: { script: "export const meta = { name: 'demo-borrow-scan', phases: [] }" },
+          input: { script: "export const meta = { name: 'upstream-borrow-scan', phases: [] }" },
         }],
       },
     }));
@@ -1562,15 +1562,15 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
       task_id: 'wf-task-name',
       tool_use_id: 'wf-name',
       task_type: 'local_workflow',
-      workflow_name: 'demo-borrow-scan',
-      description: 'Demo vs CyberSlots deep comparison',
+      workflow_name: 'upstream-borrow-scan',
+      description: 'Upstream vs CyberSlots deep comparison',
     }));
 
     const after = upserts(events).filter((e) => e.toolCallId === 'wf-name').at(-1);
-    expect(after?.title).toBe('demo-borrow-scan');
-    expect(after?.content?.workflow?.name).toBe('demo-borrow-scan');
+    expect(after?.title).toBe('upstream-borrow-scan');
+    expect(after?.content?.workflow?.name).toBe('upstream-borrow-scan');
     // 后台账本徽标同源：登记标题必须是真名（此前同样出 "Workflow"）。
-    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'started', alive: 1, title: 'demo-borrow-scan' });
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'started', alive: 1, title: 'upstream-borrow-scan' });
     await adapter.dispose();
   });
 

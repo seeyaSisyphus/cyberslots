@@ -593,7 +593,7 @@ describe('ArchivedView', () => {
         ...useChatStore.getState().settings!,
         workspaces: [
           // 静态配置里 ws-old 在前、ws-mid 在后 —— 验证组序不再被静态配置顺序锁死
-          { id: 'ws-old', name: 'slots + demo-cli', folders: ['/repo/slots', '/repo/demo-cli'], createdAt: 1 },
+          { id: 'ws-old', name: 'slots + toolkit', folders: ['/repo/slots', '/repo/toolkit'], createdAt: 1 },
           { id: 'ws-mid', name: 'slots + kimi-code', folders: ['/repo/slots', '/repo/kimi'], createdAt: 2 },
         ],
       },
@@ -653,7 +653,7 @@ describe('ArchivedView', () => {
       [...document.body.querySelectorAll<HTMLElement>('[data-session-id]')].map((el) => el.dataset.sessionId!);
 
     // 默认「最近归档」分组模式：1h 前的 cyberslots 项目组排第一，随后 2d Chats → 7d ws-mid → 22d ws-old
-    expect(groupLabels()).toEqual(['cyberslots', 'Chats', 'slots + kimi-code', 'slots + demo-cli']);
+    expect(groupLabels()).toEqual(['cyberslots', 'Chats', 'slots + kimi-code', 'slots + toolkit']);
     expect(rowIds()).toEqual(['s-proj-recent', 's-proj-older', 's-chat-mid', 's-ws-mid', 's-ws-old']);
 
     // 排序下拉框只渲染一个下拉箭头（消除外层遗留的第二枚 ChevronDown）
@@ -662,9 +662,9 @@ describe('ArchivedView', () => {
 
     // 标题正序 / 倒序：组间也同步按组名排序
     await pickSort('title-asc');
-    expect(groupLabels()).toEqual(['Chats', 'cyberslots', 'slots + demo-cli', 'slots + kimi-code']);
+    expect(groupLabels()).toEqual(['Chats', 'cyberslots', 'slots + kimi-code', 'slots + toolkit']);
     await pickSort('title-desc');
-    expect(groupLabels()).toEqual(['slots + kimi-code', 'slots + demo-cli', 'cyberslots', 'Chats']);
+    expect(groupLabels()).toEqual(['slots + toolkit', 'slots + kimi-code', 'cyberslots', 'Chats']);
 
     // 切回「最近归档」并切换到「平铺」视图：取消分组聚拢，严格按全局归档时间顺排，且展示归属徽标（不泄露 scratch 路径）
     await pickSort('archived-desc');

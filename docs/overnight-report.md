@@ -43,7 +43,7 @@
 
 1. **新建 `C:\Users\user\.kimi-code\config.toml`** —— 内容拷自原 app 管理的 kimi-home 配置（kimi coding + minimax 端点/key）。这是 kimi CLI 的标准配置位置，新架构"直连"模式依赖它。不需要可直接删。
 2. **改写 `%APPDATA%\cyberslots\settings.json`** —— 移除旧 provider 密文块，加 `routing: { kimi: false, codex: true }`（codex 保持路由开，行为与你之前一致；kimi 直连已探针验证）。
-3. `resources/ai-server/` 增加了 `openai-server.js`（kimi 路由前端，拷自 D:\work\demo-server 原样）。
+3. `resources/demo-server/` 增加了 `openai-server.js`（kimi 路由前端，拷自 `D:\work\demo-server` 原样）。
 
 ## 四、问题清单（需要你拍板）
 

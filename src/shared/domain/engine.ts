@@ -552,7 +552,7 @@ export interface DshModelEntry {
   contextWindow?: number;
   /** 该模型可用思考档（DeepSeek adapter：off/low/high/max）。 */
   efforts?: string[];
-  /** 目录声明的默认思考档（deepseek-official 组有声明，my-gateway 组无）。 */
+  /** 目录声明的默认思考档（deepseek-official 组有声明，trae 代理组无）。 */
   defaultEffort?: string;
 }
 

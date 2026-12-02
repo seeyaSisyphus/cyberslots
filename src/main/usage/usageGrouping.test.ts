@@ -158,7 +158,7 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
 
   it('嵌套网关：裸 wb 归国内站、wb/g: 归国际站（分行但都查得到费率）', () => {
     // 2026-10-30 实测的同一物理模型两种 relay 形态。2026-11-11 起口径改为
-    // 「裸 wb = 国内站」（my-gateway 的模型名协议：无 realm 前缀默认 cn），故两者是
+    // 「裸 wb = 国内站」（该网关的模型名协议：无 realm 前缀默认 cn），故两者是
     // 不同渠道、各占一行；仍须保证两行都查得到费率（旧实现裸名计费键
     // `wb/deepseek-flash` 查不到价 → 该行显示「—」）。
     const cn = group('deepseek-official/wb/deepseek-flash', 'wb/deepseek-flash');
@@ -175,7 +175,7 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
   });
 
   it('★ 裸 wb/… 归国内站（2026-11-11 报障：opencode 的 wb/kimi-k3.1-pro 被显示成 wb/g:）', () => {
-    // my-gateway 模型名协议：`g:`/`global:` → 国际；`cn:` → 国内；**无前缀默认国内**。
+    // 该网关模型名协议：`g:`/`global:` → 国际；`cn:` → 国内；**无前缀默认国内**。
     // opencode 配的 `wb/kimi-k3.1-pro` 是裸名 → 实际走 codebuddy.cn，展示名不得写成 wb/g:。
     const bare = group('wb/kimi-k3.1-pro', 'kimi-k3.1-pro');
     expect(bare.label).toBe('wb/cn:k3.1 pro');

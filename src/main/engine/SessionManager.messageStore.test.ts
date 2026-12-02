@@ -1111,7 +1111,7 @@ describe('SessionManager × messageStore 接线', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp');
     attachTarget(sm);
-    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp my-gateway.exe gateway.exe.bak-20260916-1218';
+    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp demo.exe demo.exe.bak-20260916-1218';
     const out = '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168';
     // 老形态（omp ACP 回显段 + 真实结果两段都进 text）：卡面 title / COMMAND 段 /
     // 输出头部同一命令行连排三次 —— 用户实测截图的那张卡。
