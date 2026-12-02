@@ -2165,7 +2165,7 @@ export async function runSelftest(options = {}) {
       const outsideTranscript = join(agyOutsideDir, '.system_generated', 'logs', 'transcript.jsonl');
       writeFileSync(outsideTranscript, `${JSON.stringify({ step_index: 1, input_tokens: 999 })}\n`);
       const symlinkChildDir = join(agyDefaultHome, '.gemini', 'antigravity-cli', 'brain', escapedChildId);
-      symlinkSync(agyOutsideDir, symlinkChildDir);
+      symlinkSync(agyOutsideDir, symlinkChildDir, process.platform === 'win32' ? 'junction' : 'dir');
       assert(
         findAntigravityChildTranscriptFile(escapedChildId, 1, { tempHome: agyDefaultHome, electronHome: agyDefaultHome }) === undefined,
         'Antigravity 父目录软链逃逸必须被 realpathSync+isWithinDir 拒绝',

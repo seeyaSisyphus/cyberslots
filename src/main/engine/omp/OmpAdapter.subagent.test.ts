@@ -400,6 +400,7 @@ describe('OmpAdapter 子代理卡', () => {
         }) + '\n',
       );
       const { adapter, as } = makeAdapter();
+      as.handleFrame({ type: 'agent_start' });
       as.handleFrame({
         type: 'subagent_lifecycle',
         payload: { id: 'SubOk', agent: 'task', parentToolCallId: 'call_1', detached: true, status: 'started', sessionFile: file, index: 0 },

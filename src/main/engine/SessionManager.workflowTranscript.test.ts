@@ -305,7 +305,7 @@ describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
       },
     };
     injectSession(sm, metaOf('s1', parent), adapter);
-    appendCard(sm, taskCard(outside));
+    appendCard(sm, { ...taskCard(outside), status: 'completed' });
 
     const first = await sm.workflowAgentTranscript('s1', 'm1', 'SubA');
     expect(first.source).toBe('rpc-fallback');

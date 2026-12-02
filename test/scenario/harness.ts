@@ -5,7 +5,7 @@
  * `clock` / `idGenerator` / 计时窗参数），不再覆写私有 `buildAdapter`，也不受真实 2s/5s/45s
  * 墙钟等待拖慢，保持毫秒级确定性执行。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -99,11 +99,11 @@ export interface World {
 }
 
 export function createUserDataDir(): string {
-  return mkdtempSync(join(tmpdir(), 'cs-scenario-'));
+  return realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-scenario-')));
 }
 
 export function removeUserDataDir(dir: string): void {
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 export function makeScenarioSettings(extra?: { userPricing?: WorldOptions['userPricing'] }) {
@@ -289,7 +289,10 @@ export function createWorld(userData: string, script: EngineScript, opts: WorldO
     cancelCalls,
     modelChanges,
     shutdown: async () => {
+      races.dispose();
+      await sessions.flushMessageWrites().catch(() => undefined);
       await sessions.disposeAll();
+      await sessions.flushMessageWrites().catch(() => undefined);
     },
   };
 }

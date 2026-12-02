@@ -541,7 +541,7 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     expect(finalMsgs[5]).toMatchObject({ kind: 'turn_end', turnId: 2, durationMs: 42_000 });
   });
 
-  it('原回合以 cancelled 收尾时：未产出新回复的 steer 仍落在 turn_end 后且不抢占后续无关回合', async () => {
+  it('原回合以 cancelled 收尾时：未产出新回复的 steer 直接撤销，不落残留气泡且不抢占后续无关回合', async () => {
     const sm = makeSM();
     const adapter = orderingAdapter(sm, 's1');
     injectOrderingSession(sm, 's1', 'kimi', adapter);
@@ -553,8 +553,8 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     fire(sm, 's1', { type: 'turn.started', turnId: 2, origin: 'background' });
 
     const msgs = sm.getMessages('s1');
-    expect(messageKinds(msgs)).toEqual(['text', 'turn_end', 'user']);
-    expect(msgs[2]).toMatchObject({ kind: 'user', id: 'guide-cancel', turnId: 0 });
+    expect(messageKinds(msgs)).toEqual(['text', 'turn_end']);
+    expect(sm.outboxList('s1')).toEqual([]);
   });
 
   it('steer 在途期间原回合已 turn.ended 且 steer 受理成功：user.echo 仍落在该 turn_end 之后，新回合启动后自动认领', async () => {

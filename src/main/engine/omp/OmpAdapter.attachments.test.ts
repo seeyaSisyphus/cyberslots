@@ -86,6 +86,7 @@ describe('OmpAdapter 非图片附件 → 路径注记', () => {
 describe('OmpAdapter steer 非图片附件 → 路径注记', () => {
   it('纯文档 steer：不再返回 false，注记随 message 下发', async () => {
     const s = await makeAdapter();
+    s.emitFrame({ type: 'agent_start' });
     const ok = await s.adapter.steer('', ['/tmp/spec.txt']);
 
     expect(ok).toBe(true);
@@ -95,6 +96,7 @@ describe('OmpAdapter steer 非图片附件 → 路径注记', () => {
 
   it('正文 + 文档 steer：正文在前、注记在后', async () => {
     const s = await makeAdapter();
+    s.emitFrame({ type: 'agent_start' });
     const ok = await s.adapter.steer('换个方向', ['/tmp/a.json']);
 
     expect(ok).toBe(true);

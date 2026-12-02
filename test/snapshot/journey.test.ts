@@ -12,7 +12,7 @@
  * 注：本套件经真实适配器公开方法 + 本地进程/传输边界驱动（不访问外部付费 LLM API；
  * 真实外部 CLI 线上录制由用户环境实测）。
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -79,11 +79,11 @@ const prevFetch = globalThis.fetch;
 afterEach(() => {
   vi.unstubAllGlobals();
   globalThis.fetch = prevFetch;
-  for (const dir of tempRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of tempRoots.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function createEnv(engine: EngineId) {
-  const root = mkdtempSync(join(tmpdir(), `cs-journey-${engine}-`));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), `cs-journey-${engine}-`)));
   const userData = join(root, 'userData');
   const cwd = join(root, 'cwd');
   const sessionsDir = join(root, 'sessions');
@@ -200,8 +200,13 @@ rl.on('line', (line) => {
     out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-bg', name: 'Bash', input: { command: 'echo WIRE_BG_DONE', run_in_background: true } }] } });
     out({ type: 'system', subtype: 'task_started', task_id: 'bg-j-1', tool_use_id: 'tu-bg', task_type: 'local_bash', is_backgrounded: true });
     out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-bg', content: 'started' }] } });
-    out({ type: 'system', subtype: 'task_notification', task_id: 'bg-j-1', tool_use_id: 'tu-bg', status: 'completed', summary: 'WIRE_BG_DONE' });
-    out({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 30, output_tokens: 15 }, duration_ms: 10 });
+    out({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 20, output_tokens: 10 }, duration_ms: 5 });
+    setImmediate(() => {
+      out({ type: 'system', subtype: 'task_notification', task_id: 'bg-j-1', tool_use_id: 'tu-bg', status: 'completed', summary: 'WIRE_BG_DONE' });
+      out({ type: 'system', subtype: 'init', session_id: SESSION_ID, capabilities: ['msg_lifecycle_v1'] });
+      out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'WIRE_BG_DONE' }] } });
+      out({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 }, duration_ms: 5 });
+    });
   } else if (text.includes('SUBAGENT_OK')) {
     out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-sub', name: 'Agent', input: { prompt: 'SUBAGENT_OK', subagent_type: 'Explore', description: 'sub' } }] } });
     out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-sub', content: 'SUBAGENT_OK' }] }, tool_use_result: { status: 'completed', totalDurationMs: 10, totalTokens: 30, totalToolUseCount: 1 } });
@@ -293,12 +298,14 @@ rl.on('line', (line) => {
     } else if (text.includes('run_in_background')) {
       out({ method: 'item/started', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-bg-1', type: 'collabAgentToolCall', tool: 'spawn_agent', receiverThreadIds: ['child-bg-1'], prompt: 'bg shell', status: 'inProgress' } } });
       out({ method: 'item/completed', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-bg-1', type: 'collabAgentToolCall', tool: 'spawn_agent', receiverThreadIds: ['child-bg-1'], prompt: 'bg shell', status: 'completed' } } });
+      out({ method: 'turn/completed', params: { threadId: 'child-bg-1', turn: { id: 'child-bg-turn-1', status: 'completed' } } });
       out({ method: 'item/started', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-bg-wait', type: 'collabAgentToolCall', tool: 'wait_agent', receiverThreadIds: ['child-bg-1'], status: 'inProgress' } } });
       out({ method: 'item/completed', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-bg-wait', type: 'collabAgentToolCall', tool: 'wait_agent', receiverThreadIds: ['child-bg-1'], status: 'completed' } } });
       out({ method: 'turn/completed', params: { threadId: 'thr-journey', turn: { id: tid, status: 'completed' } } });
     } else if (text.includes('SUBAGENT_OK')) {
-      out({ method: 'item/started', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-1', type: 'subAgentActivity', agentThreadId: 'sub-thr-1', activityKind: 'started', agentPath: '/agent/explore' } } });
-      out({ method: 'item/completed', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-1', type: 'subAgentActivity', agentThreadId: 'sub-thr-1', activityKind: 'completed', agentPath: '/agent/explore' } } });
+      out({ method: 'item/started', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-1', type: 'subAgentActivity', agentThreadId: 'sub-thr-1', kind: 'started', agentPath: '/agent/explore' } } });
+      out({ method: 'turn/completed', params: { threadId: 'sub-thr-1', turn: { id: 'sub-thr-turn-1', status: 'completed' } } });
+      out({ method: 'item/completed', params: { threadId: 'thr-journey', turnId: tid, item: { id: 'sub-1', type: 'subAgentActivity', agentThreadId: 'sub-thr-1', kind: 'completed', agentPath: '/agent/explore' } } });
       out({ method: 'turn/completed', params: { threadId: 'thr-journey', turn: { id: tid, status: 'completed' } } });
     } else if (text.includes('ask_user')) {
       pendingQuestionTurn = tid;
@@ -805,11 +812,13 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (pathname.endsWith(':compact')) {
         const sysTid = `sys-cmp-${++ord}`;
+        const curOrd = ord;
         const st = nowIso();
         setImmediate(() => {
-          kap.sendTurnStarted({ turn_id: sysTid, ordinal: ord, kind: 'system', status: 'running', started_at: st, steps: [] });
+          kap.sendTurnStarted({ turn_id: sysTid, ordinal: curOrd, kind: 'system', status: 'running', started_at: st, steps: [] });
           kap.sendItemStarted(sysTid, { item_id: 'cmp-1', type: 'system', kind: 'compaction', trigger: 'manual', status: 'running', created_at: st });
           kap.sendItemEnded(sysTid, { item_id: 'cmp-1', type: 'system', kind: 'compaction', trigger: 'manual', status: 'ended', outcome: 'completed', tokens_before: 5000, tokens_after: 1000, created_at: nowIso() });
+          kap.sendTurnEnded({ turn_id: sysTid, ordinal: curOrd, kind: 'system', status: 'ended', outcome: 'completed', started_at: st, ended_at: nowIso(), duration_ms: 5, steps: [] });
         });
       } else if (pathname.includes('/interactions/') && pendingInteractionPromptId) {
         pendingInteractionPromptId = '';
@@ -844,6 +853,14 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
             kap.sendTask({ task_id: 'k-bg-1', kind: 'shell', detached: true, command: 'sleep 5; echo WIRE_BG_DONE', description: 'sleep', status: 'running' });
             kap.sendTask({ task_id: 'k-bg-1', kind: 'shell', detached: true, command: 'sleep 5; echo WIRE_BG_DONE', description: 'sleep', status: 'ended', outcome: 'completed' });
             kap.sendTurnEnded(endTurnPayload(eid, curOrd, st));
+            const contEid = `et-bg-${++pSeq}`;
+            const contOrd = ++ord;
+            const contSt = nowIso();
+            setImmediate(() => {
+              kap.sendTurnStarted({ turn_id: contEid, ordinal: contOrd, kind: 'agent', status: 'running', started_at: contSt, steps: [] });
+              kap.sendItemStarted(contEid, { item_id: `a-bg-${contEid}`, type: 'assistant_message', status: 'ended', outcome: 'completed', text: 'WIRE_BG_DONE', created_at: contSt });
+              kap.sendTurnEnded(endTurnPayload(contEid, contOrd, contSt));
+            });
           } else if (text.includes('SUBAGENT_OK')) {
             kap.sendItemStarted(eid, { item_id: 'k-sub-1', type: 'tool_call', status: 'running', name: 'Agent', input: { prompt: 'SUBAGENT_OK', description: 'Explore' }, display: { kind: 'agent_call', agent_name: 'Explore', prompt: 'SUBAGENT_OK' }, agent_refs: [{ agent_id: 'child-k-1', role: 'child' }], created_at: st });
             kap.sendItemEnded(eid, { item_id: 'k-sub-1', type: 'tool_call', status: 'ended', outcome: 'completed', name: 'Agent', output: 'SUBAGENT_OK', created_at: nowIso() });
@@ -898,7 +915,8 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
     const pipe = createPipeline('opencode', 'j-opencode', cwd);
     const rec = new MemoryRecorder();
     const stages = clipJourneyStages('opencode', nativeByEngine.opencode);
-    let hubCb: ((ev: OpencodeSseEvent) => void) | undefined;
+    const hubSubs = new Map<string, (ev: OpencodeSseEvent) => void>();
+    const emitParent = (ev: OpencodeSseEvent) => hubSubs.get('oc-j-1')?.(ev);
     let dirCb: ((ev: OpencodeSseEvent) => void) | undefined;
     const host: OpencodeServerHostLike = {
       running: true,
@@ -911,9 +929,9 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
       stop: () => {},
     };
     const hub: OpencodeEventHubLike = {
-      subscribe: (_dir, _sid, fn) => {
-        hubCb = fn;
-        return () => { if (hubCb === fn) hubCb = undefined; };
+      subscribe: (_dir, sid, fn) => {
+        hubSubs.set(sid, fn);
+        return () => { if (hubSubs.get(sid) === fn) hubSubs.delete(sid); };
       },
       subscribeDirectory: (_dir, fn) => {
         dirCb = fn;
@@ -933,16 +951,16 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
       if (pathname === '/api/command') return new Response(JSON.stringify({ data: [] }), { status: 200 });
       if (pathname.endsWith('/compact')) {
         setImmediate(() => {
-          hubCb?.({ type: 'session.compaction.started', data: { sessionID: 'oc-j-1' } });
-          hubCb?.({ type: 'session.compaction.ended', data: { sessionID: 'oc-j-1' } });
-          hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+          emitParent({ type: 'session.compaction.started', data: { sessionID: 'oc-j-1' } });
+          emitParent({ type: 'session.compaction.ended', data: { sessionID: 'oc-j-1' } });
+          emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
         });
         return new Response(JSON.stringify({ data: { ok: true } }), { status: 200 });
       }
       if (/\/form\/[^/]+\/reply$/.test(pathname)) {
         setImmediate(() => {
-          hubCb?.({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'WIRE_QUESTION_OK' } });
-          hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+          emitParent({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'WIRE_QUESTION_OK' } });
+          emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
         });
         return new Response(JSON.stringify({ data: { ok: true } }), { status: 200 });
       }
@@ -950,33 +968,40 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
         const text = String(body.text ?? (body.parts as Array<{ text?: string }> | undefined)?.[0]?.text ?? '');
         if (body.delivery === 'steer') {
           setImmediate(() => {
-            hubCb?.({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'Steer done' } });
-            hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            emitParent({ type: 'session.inbox.delivered', data: { sessionID: 'oc-j-1', inboxID: 'oc-steer-1' } });
+            emitParent({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'Steer done' } });
+            emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
           });
-          return new Response(JSON.stringify({ data: { id: 'oc-steer-1' } }), { status: 200 });
+          return new Response(JSON.stringify({ data: { id: 'oc-steer-1', delivery: 'steer' } }), { status: 200 });
         }
         setImmediate(() => {
           if (text.includes('WIRE_EDIT.txt')) {
             writeFileSync(join(cwd, 'WIRE_EDIT.txt'), 'WIRE_EDIT_OK');
-            hubCb?.({ type: 'session.tool.called', data: { sessionID: 'oc-j-1', id: 'oc-e1', name: 'write', input: { filePath: join(cwd, 'WIRE_EDIT.txt') } } });
-            hubCb?.({ type: 'session.tool.success', data: { sessionID: 'oc-j-1', id: 'oc-e1', name: 'write', output: 'ok', metadata: {} } });
-            hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            emitParent({ type: 'session.tool.called', data: { sessionID: 'oc-j-1', id: 'oc-e1', name: 'write', input: { filePath: join(cwd, 'WIRE_EDIT.txt') } } });
+            emitParent({ type: 'session.tool.success', data: { sessionID: 'oc-j-1', id: 'oc-e1', name: 'write', output: 'ok', metadata: {} } });
+            emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
           } else if (text.includes('run_in_background') || text.includes('background: true')) {
-            hubCb?.({ type: 'session.tool.called', data: { sessionID: 'oc-j-1', id: 'oc-bg-1', name: 'subagent', input: { background: true, prompt: 'bg' } } });
-            hubCb?.({ type: 'session.tool.success', data: { sessionID: 'oc-j-1', id: 'oc-bg-1', name: 'subagent', content: 'done', metadata: { status: 'running', sessionID: 'oc-child-1' } } });
-            hubCb?.({ type: 'session.synthetic', data: { sessionID: 'oc-j-1', text: '<subagent sessionID="oc-child-1" state="completed">' } });
-            hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            emitParent({ type: 'session.tool.called', data: { sessionID: 'oc-j-1', id: 'oc-bg-1', name: 'subagent', input: { background: true, prompt: 'bg' } } });
+            dirCb?.({ type: 'session.created', data: { sessionID: 'oc-child-1', parentID: 'oc-j-1' } });
+            emitParent({ type: 'session.tool.success', data: { sessionID: 'oc-j-1', id: 'oc-bg-1', name: 'subagent', content: 'done', metadata: { status: 'running', sessionID: 'oc-child-1' } } });
+            emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            setImmediate(() => {
+              emitParent({ type: 'session.execution.started', data: { sessionID: 'oc-j-1' } });
+              emitParent({ type: 'session.synthetic', data: { sessionID: 'oc-j-1', text: '<subagent sessionID="oc-child-1" state="completed">WIRE_BG_DONE</subagent>' } });
+              emitParent({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'WIRE_BG_DONE' } });
+              emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            });
           } else if (text.includes('SUBAGENT_OK')) {
-            hubCb?.({ type: 'session.tool.called', data: { sessionID: 'oc-j-1', id: 'oc-sub-1', name: 'subagent', input: { prompt: 'SUBAGENT_OK', subagent_type: 'explore' } } });
-            hubCb?.({ type: 'session.tool.success', data: { sessionID: 'oc-j-1', id: 'oc-sub-1', name: 'subagent', content: 'SUBAGENT_OK', metadata: { status: 'completed', sessionID: 'oc-child-2' } } });
-            hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            emitParent({ type: 'session.tool.called', data: { sessionID: 'oc-j-1', id: 'oc-sub-1', name: 'subagent', input: { prompt: 'SUBAGENT_OK', subagent_type: 'explore' } } });
+            emitParent({ type: 'session.tool.success', data: { sessionID: 'oc-j-1', id: 'oc-sub-1', name: 'subagent', content: 'SUBAGENT_OK', metadata: { status: 'completed', sessionID: 'oc-child-2' } } });
+            emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
           } else if (text.includes('ask_user')) {
-            hubCb?.({ type: 'form.created', data: { sessionID: 'oc-j-1', form: { id: 'f-j-1', title: 'Ask', description: 'Pick?', fields: [{ key: 'q0', title: 'Pick?', type: 'select', options: [{ value: 'yes', label: 'yes' }, { value: 'no', label: 'no' }] }] } } });
+            emitParent({ type: 'form.created', data: { sessionID: 'oc-j-1', form: { id: 'f-j-1', title: 'Ask', description: 'Pick?', fields: [{ key: 'q0', title: 'Pick?', type: 'select', options: [{ value: 'yes', label: 'yes' }, { value: 'no', label: 'no' }] }] } } });
           } else if (text.includes('CPU pipeline')) {
-            hubCb?.({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'Part 1 ' } });
+            emitParent({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'Part 1 ' } });
           } else {
-            hubCb?.({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'WIRE_RESUME_B 42' } });
-            hubCb?.({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
+            emitParent({ type: 'session.text.delta', data: { sessionID: 'oc-j-1', delta: 'WIRE_RESUME_B 42' } });
+            emitParent({ type: 'session.execution.succeeded', data: { sessionID: 'oc-j-1' } });
           }
         });
         return new Response(JSON.stringify({ data: { id: 'oc-msg-1' } }), { status: 200 });

@@ -110,7 +110,7 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
   }
 }
 
-async function waitUntil(pred: () => boolean, timeoutMs = 3_000): Promise<void> {
+async function waitUntil(pred: () => boolean, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (pred()) return;

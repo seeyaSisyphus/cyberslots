@@ -105,7 +105,7 @@ afterEach(async () => {
   }
   vi.unstubAllGlobals();
   vi.mocked(dshRpc).mockReset();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function advance(ms: number): Promise<void> {
@@ -504,6 +504,26 @@ describe('kimi 看门狗接线（假时钟）', () => {
     expect(eventsOf(pipeline.driver.events, 'turn.ended')).toHaveLength(2);
   });
 
+  async function advanceWithPing(pipeline: KimiWatchdogPipeline, totalMs: number): Promise<void> {
+    const chunkMs = 20_000;
+    let remaining = totalMs;
+    while (remaining > 0) {
+      const step = Math.min(chunkMs, remaining);
+      await advance(step);
+      remaining -= step;
+      // 假时钟每跨 <=20s 发一次 WS ping 保活（< KAP_INBOUND_STALE_MS 25s），
+      // kapWsClient 仅回 pong，不喂 turnWatchdog。
+      const expectedPongs =
+        pipeline.server.inboundFrames.filter((frame) => frame.type === 'pong').length + 1;
+      pipeline.server.sendRecordedFrame({ type: 'ping' });
+      await pumpUntil(
+        () =>
+          pipeline.server.inboundFrames.filter((frame) => frame.type === 'pong').length >= expectedPongs,
+        'kimi ws keepalive pong',
+      );
+    }
+  }
+
   it('hold：前台 Bash 工具在途期间不火灾，结算后按剩余窗口重排', async () => {
     const pipeline = await kimiPipeline();
     const prompt = pipeline.prompt('long foreground tool');
@@ -519,7 +539,7 @@ describe('kimi 看门狗接线（假时钟）', () => {
       'kimi tool card in_progress',
     );
 
-    await advance(FIRE_WINDOW_MS + 1_000);
+    await advanceWithPing(pipeline, FIRE_WINDOW_MS + 1_000);
     expect(watchdogErrorsOf(pipeline.driver.events, 'watchdog-idle-timeout')).toEqual([]);
 
     sendKimiTool(pipeline, 'done');
@@ -530,7 +550,7 @@ describe('kimi 看门狗接线（假时钟）', () => {
         ),
       'kimi tool card completed',
     );
-    await advance(FIRE_WINDOW_MS - 1_000);
+    await advanceWithPing(pipeline, FIRE_WINDOW_MS - 1_000);
     expect(watchdogErrorsOf(pipeline.driver.events, 'watchdog-idle-timeout')).toEqual([]);
     await advance(2_000);
     expect(watchdogErrorsOf(pipeline.driver.events, 'watchdog-idle-timeout')).toHaveLength(1);

@@ -167,8 +167,9 @@ describe('OmpAdapter 出站帧预算', () => {
   });
 
   it('steer 大图同样按预算收敛，整帧不超过 1MiB', async () => {
-    const { adapter, transport } = await makeAdapter();
+    const { adapter, handleFrame, transport } = await makeAdapter();
     const image = writeImage('photo.jpg', 1_000_000);
+    handleFrame({ type: 'agent_start' });
 
     const ok = await adapter.steer('看这张图', [image]);
 

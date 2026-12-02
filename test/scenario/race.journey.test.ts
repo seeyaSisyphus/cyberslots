@@ -13,7 +13,7 @@
  * 引擎只用脚本替身；任何一层被改坏（编排器、SessionManager 的 race 分支、投影、持久化、共享判据），
  * 这里都会红。纪律见 harness.ts 文件头。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -86,12 +86,12 @@ describe('赛马全链旅程（场景）', () => {
   let workDir = '';
   beforeEach(() => {
     state.dir = createUserDataDir();
-    workDir = mkdtempSync(join(tmpdir(), 'cs-race-cwd-'));
+    workDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cs-race-cwd-')));
   });
   afterEach(async () => {
     await world?.shutdown().catch(() => undefined);
     removeUserDataDir(state.dir);
-    if (workDir) rmSync(workDir, { recursive: true, force: true });
+    if (workDir) rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it('J1 完赛 delivered：全链走通，双端读数一致，重启后终局态不变', async () => {
@@ -579,6 +579,7 @@ describe('赛马全链旅程（场景）', () => {
             : '## 审计结论\n实现完整且干净。\nVERDICT: PASS';
         }
         if (ctx.prompt.includes('审计未通过')) {
+          if (ctx.meta.engine !== 'codex') return HANG;
           builderTurns += 1;
           return {
             text: '新执行者干净重做完毕。\nREPAIR_DECISION: ACCEPT_ALL',

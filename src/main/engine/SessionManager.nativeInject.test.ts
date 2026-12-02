@@ -363,7 +363,7 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     expect(plan.handover.channel).toBe('native-file');
     const artifact = readFileSync(sessionFiles(fakeAgentDir)[0]!, 'utf8');
     expect(artifact).toContain('【附件 1（race-resume.pdf，自动提取失败）】');
-    expect(artifact).toContain(pdf);
+    expect(artifact).toContain(JSON.stringify(pdf).slice(1, -1));
     // 落库/UI 必须用**原始**消息（createInner 直接 saveMessages(plan.messages)）：
     // 提取正文只进 seed/产物，否则角色气泡被污染，且协议级注入会再提取一次。
     expect(plan.messages).toBe(snapshot.messages);

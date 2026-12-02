@@ -183,7 +183,7 @@ afterEach(async () => {
     await rig.teardown().catch(() => undefined);
   }
   vi.unstubAllGlobals();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   vi.mocked(dshRpc).mockReset();
 });
 

@@ -1585,12 +1585,13 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
 
   it('omp.steer：steer 帧注入在途回合（受理即回返回 true）', async () => {
     let rejectSteer = false;
-    const { adapter, requests, dispose } = await omp((cmd) => {
+    const { adapter, emit, requests, dispose } = await omp((cmd) => {
       if (cmd.type === 'steer' && rejectSteer) {
         return { success: false, error: 'Subagent not running' };
       }
       return undefined;
     });
+    emit({ type: 'agent_start' });
     await expect(adapter.steer('补一句')).resolves.toBe(true);
     const frame = requests.find((c) => c.type === 'steer');
     expect(frame?.message).toBe('补一句');
@@ -1642,6 +1643,7 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
 
   it('omp.inFlightUsage：在途快照先收子代理增量再返回', async () => {
     const { adapter, emit, dispose } = await omp();
+    emit({ type: 'agent_start' });
     // RPC 逐消息 usage 是**逐 API 调用增量**（禁差分）——两帧相加才是在途真值。
     emit(assistantMessageEnd({ input: 100, output: 20, cacheRead: 30, cacheWrite: 0 }));
     emit(assistantMessageEnd({ input: 50, output: 10, cacheRead: 0, cacheWrite: 0 }));

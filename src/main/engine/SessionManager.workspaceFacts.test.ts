@@ -21,7 +21,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -69,7 +69,7 @@ const dirs: string[] = [];
 const managers: SessionManager[] = [];
 
 beforeEach(() => {
-  state.dir = mkdtempSync(join(tmpdir(), 'sm-wsfacts-'));
+  state.dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'sm-wsfacts-')));
   dirs.push(state.dir);
   logState.info.length = 0;
 });
@@ -202,7 +202,7 @@ function git(cwd: string, args: string[]): string {
 
 /** 真实临时 git 仓库（worktree 迁移用例；口径同 src/main/worktree/*.test.ts）。 */
 function makeRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'sm-wsfacts-repo-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'sm-wsfacts-repo-')));
   dirs.push(dir);
   git(dir, ['init', '-b', 'main']);
   git(dir, ['config', 'user.email', 't@t']);
