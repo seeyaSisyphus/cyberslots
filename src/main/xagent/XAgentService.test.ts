@@ -2620,6 +2620,9 @@ describe('XAgentService', () => {
       ...(retaskedFromTaskId ? { retaskedFromTaskId } : {}),
       usage: { inputTokens: 100, outputTokens: 50 },
       costUsd: 0.0015,
+      genMs: 1_000,
+      rateMs: 1_000,
+      rateOutput: 50,
     });
     store.upsert(makeRecord('task-c', 100, 'task-b'));
     store.upsert(makeRecord('task-b', 300, 'task-a'));
@@ -2633,6 +2636,15 @@ describe('XAgentService', () => {
       retaskedFromTaskId: undefined,
       usageCarriedForward: { inputTokens: 200, outputTokens: 100 },
       costCarriedForward: 0.003,
+      timingCarriedForward: { genMs: 2_000, rateMs: 2_000, rateOutput: 100 },
+    });
+    const carriedSnap = service.getDerivedUsageSnapshots('p-1').find((s) => s.snapshotKey === 'xagent:task-c:carried');
+    expect(carriedSnap).toMatchObject({
+      input: 200,
+      output: 100,
+      genMs: 2_000,
+      rateMs: 2_000,
+      rateOutput: 100,
     });
   });
 
@@ -2702,6 +2714,154 @@ describe('XAgentService', () => {
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('subtracts retask timing baseline without N-counting, preserves timingBeforeHandover on resume, and keeps snapshot timing atomic', async () => {
+    harness.addParent('p-1', 'codex', 'yolo');
+    const firstSpawn = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'kimi', prompt: 'task 1' }));
+    expect(firstSpawn.ok).toBe(true);
+    const t1 = firstSpawn.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(t1)!.childSessionId!;
+
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 100, outputTokens: 40, apiCalls: 1 },
+      costUsd: 0.01,
+      resolvedModel: 'kimi-k2.5',
+      genMs: 2_000,
+      rateMs: 2_000,
+      rateOutput: 40,
+    });
+    harness.completeChildTurn(childId, 'done 1', { inputTokens: 100, outputTokens: 40, apiCalls: 1 });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(t1)).toMatchObject({ genMs: 2_000, rateMs: 2_000, rateOutput: 40 });
+
+    // Retask reuses childId: snapshot is cumulative, so baseline (2_000ms, 40out) must be subtracted
+    const retask = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: t1, prompt: 'task 2' }));
+    expect(retask.ok).toBe(true);
+    const t2 = retask.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(t2)?.timingBaselineForRetask).toEqual({
+      genMs: 2_000,
+      rateMs: 2_000,
+      rateOutput: 40,
+    });
+
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 250, outputTokens: 70, apiCalls: 2 },
+      costUsd: 0.025,
+      resolvedModel: 'kimi-k2.5',
+      genMs: 3_500,
+      rateMs: 3_500,
+      rateOutput: 70,
+    });
+    const midSnaps = service.getDerivedUsageSnapshots('p-1');
+    expect(midSnaps).toHaveLength(2);
+    expect(midSnaps.find((s) => s.snapshotKey === `xagent:${t1}`)).toMatchObject({
+      genMs: 2_000,
+      rateMs: 2_000,
+      rateOutput: 40,
+    });
+    expect(midSnaps.find((s) => s.snapshotKey === `xagent:${t2}`)).toMatchObject({
+      genMs: 1_500,
+      rateMs: 1_500,
+      rateOutput: 30,
+    });
+
+    harness.completeChildTurn(childId, 'done 2', { inputTokens: 150, outputTokens: 30, apiCalls: 1 });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(t2)).toMatchObject({
+      status: 'completed',
+      genMs: 1_500,
+      rateMs: 1_500,
+      rateOutput: 30,
+    });
+
+    // Atomic source test: untimed snapshot (rateMs undefined) wins over result and must NOT borrow result.rateMs
+    const spawn3 = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'task 3' }));
+    expect(spawn3.ok).toBe(true);
+    const t3 = spawn3.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const child3 = store.get(t3)!.childSessionId!;
+    harness.usageSnapshots.set(child3, {
+      usage: { inputTokens: 300, outputTokens: 80, untimedOutputTokens: 80, apiCalls: 2 },
+      resolvedModel: 'gpt-5.4',
+      genMs: 0,
+    });
+    harness.completeChildTurn(child3, 'done 3', {
+      inputTokens: 100,
+      outputTokens: 20,
+      genMs: 900,
+      apiCalls: 1,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(t3)?.rateMs).toBeUndefined();
+    expect(store.get(t3)?.rateOutput).toBeUndefined();
+
+    // Handover timing preservation test: getDerivedUsageSnapshots keeps timingBeforeHandover + post-handover delta
+    store.upsert({
+      id: 'xa_handover_timing',
+      parentSessionId: 'p-1',
+      parentEngine: 'codex',
+      parentPermissionMode: 'yolo',
+      permissionMode: 'yolo',
+      engine: 'omp',
+      access: 'shared',
+      status: 'completed',
+      closeReason: 'normal',
+      startedAt: Date.now() - 5_000,
+      updatedAt: Date.now(),
+      endedAt: Date.now(),
+      usageBeforeHandover: { inputTokens: 50, outputTokens: 20, apiCalls: 1 },
+      timingBeforeHandover: { genMs: 1_000, rateMs: 1_000, rateOutput: 20 },
+      usage: { inputTokens: 120, outputTokens: 50, apiCalls: 2 },
+      genMs: 2_500,
+      rateMs: 2_500,
+      rateOutput: 50,
+    });
+    const snapsAfterHandover = service.getDerivedUsageSnapshots('p-1');
+    expect(snapsAfterHandover.find((s) => s.snapshotKey === 'xagent:xa_handover_timing:before-handover')).toMatchObject({
+      input: 50,
+      output: 20,
+      genMs: 1_000,
+      rateMs: 1_000,
+      rateOutput: 20,
+    });
+    expect(snapsAfterHandover.find((s) => s.snapshotKey === 'xagent:xa_handover_timing')).toMatchObject({
+      input: 70,
+      output: 30,
+      genMs: 1_500,
+      rateMs: 1_500,
+      rateOutput: 30,
+    });
+
+    // Abort on retasked child where snapshot has 0 tokens and settleResult provides per-turn delta:
+    // retask baseline must NOT be subtracted from settleResult.
+    const retaskAbort = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: t2, prompt: 'task 4 abort' }));
+    expect(retaskAbort.ok).toBe(true);
+    const t4 = retaskAbort.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    harness.usageSnapshots.set(childId, { usage: { inputTokens: 0, outputTokens: 0 } });
+    harness.cancelHook = async () => {
+      harness.completeChildTurn(childId, 'partial', {
+        inputTokens: 40,
+        outputTokens: 15,
+        genMs: 700,
+        apiCalls: 1,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    };
+    const cancel4Promise = service.handleToolCall('p-1', 'agent_cancel', { task_id: t4 });
+    await vi.advanceTimersByTimeAsync(200);
+    await cancel4Promise;
+    harness.cancelHook = undefined;
+    expect(store.get(t4)).toMatchObject({
+      status: 'cancelled',
+      usage: { inputTokens: 40, outputTokens: 15 },
+      genMs: 700,
+      rateMs: 700,
+      rateOutput: 15,
+    });
   });
 
   it('returns and persists full conclusions above 12k chars without truncation across store, wait, status, TaskCard, Auto-Return, and recoverySnapshot', async () => {

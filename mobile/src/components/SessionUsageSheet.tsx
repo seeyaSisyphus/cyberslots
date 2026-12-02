@@ -8,8 +8,8 @@
  * 3. 按模型明细列表：多模型/子代理场景下各模型的 Token 占比与分摊费用。
  *
  * 口径算术走 @shared/usageSummary 的 mergeSessionUsageTotals（与桌面同源，端内不另写
- * 一份求和）：总 token 全量合并；生成速率 = 合并 output / 合并 genMs（含派生流实测
- * 时长），与「↓ 下行」「LLM 耗时」同集合，可逐位验算。
+ * 一份求和）：三源走 `(genMs, rateMs, rateOutput)` 与 `wallMs` 统一合并；生成速率
+ * 仅在有效计时子集（覆盖率 ≥ 50%）上计算。
  *
  * 用户裁决（2026-10-11，桌面截图逐行画线，双端同构）：抽屉**不再**渲染口径说明行、
  * 「其中今日」行、「其中台账补账」行及其两条说明，以及「生成速率」标签后的括号小字；
@@ -83,14 +83,13 @@ export function SessionUsageSheet({
   );
 
   // 面板合计的唯一算术在 @shared/usageSummary（mergeSessionUsageTotals，与桌面
-  // SessionUsageChip 同源）：本会话自有回合 + 台账兜底 + 赛马归并。总 token 全量合并；
-  // 生成速率在合并集上重算（分母 = genMs，含派生流实测时长；分子 = 「↓ 下行」同一集合）。
+  // SessionUsageChip 同源）：本会话自有回合 + 台账兜底 + 赛马归并。三源按统一
+  // `(genMs, rateMs, rateOutput)` 与 `wallMs` 合并。
   const ledgerAgg = cost?.ledger;
   const raceAgg = cost?.race;
   const totals = mergeSessionUsageTotals(summary, {
     ledger: ledgerAgg,
     race: raceAgg,
-    backfillGenMs: cost?.backfillGenMs,
   });
   const hasRace = totals.raceActive;
   const showRaceCost = hasRace && ((raceAgg?.costUsd ?? 0) > 0 || raceAgg?.costPartial === true);
@@ -352,7 +351,6 @@ export function SessionUsageSheet({
                 <div className="mb-2.5 text-[12px] font-medium text-ink">{t('sessUsageByModel')}</div>
                 <div className="space-y-2">
                   {cost.byModel.map((bm) => {
-                    const rowTokens = bm.input + bm.output;
                     const rowFresh = Math.max(0, bm.input - bm.cached);
                     const rowCachePct = bm.input > 0 ? (bm.cached / bm.input) * 100 : 0;
                     return (

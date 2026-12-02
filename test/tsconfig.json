@@ -90,6 +90,8 @@
     "conformance/p3.planDocumentHandover.conformance.test.ts",
     "conformance/p3.epochStaleIsolation.conformance.test.ts",
     "conformance/p4.virtualEngineExtensibility.conformance.test.ts",
+    "conformance/usageSummary.property.test.ts",
+    "conformance/usageTiming.conformance.test.ts",
     "../scripts/engine-wire-recorder.test.ts",
     "../scripts/engine-compatibility-guard.test.ts",
     "composerMultilineCopyPaste.chromium.test.ts",

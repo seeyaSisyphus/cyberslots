@@ -86,6 +86,39 @@ function unwrapRecordedFrame(raw: unknown): unknown {
   return raw;
 }
 
+/** G4：动态汇总录制中唯一 assistant `message_end.durationMs`（按 responseId/messageId/timestamp 去重）。 */
+function sumUniquePiMessageEndDurations(frames: readonly unknown[]): number {
+  let sum = 0;
+  const seen = new Set<string>();
+  let fallbackIdx = 0;
+  for (const raw of frames) {
+    const frame = unwrapRecordedFrame(raw);
+    if (!isRecord(frame) || frame.type !== 'message_end') continue;
+    const msg = frame.message;
+    if (!isRecord(msg) || msg.role !== 'assistant') continue;
+    const responseId =
+      typeof msg.responseId === 'string' && msg.responseId.length > 0 ? msg.responseId : undefined;
+    const messageId =
+      (typeof frame.messageId === 'string' && frame.messageId.length > 0 ? frame.messageId : undefined) ??
+      (typeof msg.id === 'string' && msg.id.length > 0 ? msg.id : undefined);
+    const ts =
+      typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp) ? String(msg.timestamp) : undefined;
+    const key = responseId
+      ? `resp:${responseId}`
+      : messageId
+        ? `msg:${messageId}`
+        : ts
+          ? `ts:${ts}`
+          : `idx:${fallbackIdx++}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (typeof msg.durationMs === 'number' && Number.isFinite(msg.durationMs) && msg.durationMs > 0) {
+      sum += msg.durationMs;
+    }
+  }
+  return sum;
+}
+
 /**
  * 归一化器：通过 `EngineTestDriver` 驱动真实 `PiAdapter`，跑出**可比对的事件序列**与合规判决。
  *
@@ -115,6 +148,7 @@ async function replayScenario(scenario: string, frames: unknown[]) {
     sessionId: `pi-replay-${scenario}`,
     cwd: '/work',
     eventSource,
+    skipTimingConservation: true,
   });
   await driver.start();
   // 启动序列的事件（models/thinking/commands/usage/status）不属于本场景的比较面：
@@ -126,6 +160,7 @@ async function replayScenario(scenario: string, frames: unknown[]) {
   // 压缩场景在等一个永不到来的 `turn.started`，只能以 60s 超时假红。
   const turn = scenario === 'compact' ? driver.compact() : driver.prompt('list files');
   await Promise.resolve();
+  const midTurnSnapshots: Array<ReturnType<PiAdapter['snapshotInFlightUsage']>> = [];
   for (const raw of frames) {
     // 两种夹具形态都接受：
     //   · 老夹具 = 裸 stdout 帧（`{type:...}`）；
@@ -135,6 +170,9 @@ async function replayScenario(scenario: string, frames: unknown[]) {
     const parsed = parsePiFrame(JSON.stringify(frame));
     if (parsed.frame) {
       channel.emit(parsed.frame);
+      if (parsed.frame.type === 'message_end' && !driver.events.some((ev) => ev.type === 'turn.ended')) {
+        midTurnSnapshots.push(adapter.snapshotInFlightUsage());
+      }
     }
     // 让适配器的异步收尾（refreshSessionStats 等）插进来，保持事件顺序稳定。
     await Promise.resolve();
@@ -159,7 +197,7 @@ async function replayScenario(scenario: string, frames: unknown[]) {
     }
     return { ...e };
   });
-  return { events, driver, report };
+  return { events, driver, report, midTurnSnapshots };
 }
 
 const scenarios = listScenarios(ENGINE);
@@ -187,7 +225,7 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       const frames = readWireFrames(ref);
       const phaseStart = phaseCounts.slice(0, -1).reduce((sum, n) => sum + n, 0);
       const replayable = phaseCounts.length > 1 ? frames.slice(phaseStart) : frames;
-      const { events: actual, driver, report } = await replayScenario(scenario, replayable);
+      const { events: actual, driver, report, midTurnSnapshots } = await replayScenario(scenario, replayable);
 
       expect(report.violations, `${scenario} 违反回合不变量`).toEqual([]);
       expect(driver.messages.length, `${scenario} 折叠消息为空`).toBeGreaterThan(0);
@@ -207,6 +245,34 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
           ended.some((event) => event.stopReason === 'background' && event.backgroundKind === 'compact'),
           'compact 终态必须是 background/compact（不是普通 end_turn）',
         ).toBe(true);
+      } else {
+        const expectedApiMs = sumUniquePiMessageEndDurations(replayable);
+        if (expectedApiMs > 0) {
+          const ended = actual.filter((event) => event.type === 'turn.ended');
+          expect(ended.length, `${scenario} 没有 turn.ended`).toBe(1);
+          expect(ended[0]!.apiDurationMs, `${scenario} apiDurationMs 应等于唯一 message_end.durationMs 之和`).toBeCloseTo(
+            expectedApiMs,
+            3,
+          );
+          expect(ended[0]!.usage?.mainGenMs, `${scenario} usage.mainGenMs 应等于唯一 message_end.durationMs 之和`).toBeCloseTo(
+            expectedApiMs,
+            3,
+          );
+          const endedOut = ended[0]!.usage?.outputTokens ?? 0;
+          const posSnaps = midTurnSnapshots.filter((s) => s != null && s.outputTokens > 0);
+          if (endedOut > 0) {
+            expect(
+              posSnaps.length,
+              `${scenario} 有输出时必须采集到至少 1 份正输出在途 snapshot`,
+            ).toBeGreaterThan(0);
+          }
+          for (const snap of posSnaps) {
+            expect(
+              (snap!.mainGenMs ?? 0) + (snap!.subagentGenMs ?? 0),
+              `${scenario} 在途 snapshot outputTokens > 0 时生成耗时必须 > 0`,
+            ).toBeGreaterThan(0);
+          }
+        }
       }
 
       if (mode === 'refresh') {

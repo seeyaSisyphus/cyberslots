@@ -218,11 +218,23 @@ export class CodexSubagents {
     }
     if (!sub && !subCalls) return usage;
     const base = breakdownOf(usage?.inputTokens ?? 0, usage?.cachedInputTokens ?? 0, usage?.outputTokens ?? 0);
+    const subOut = sub?.outputTokens ?? 0;
+    const mainGenMs = usage?.mainGenMs ?? 0;
+    const subGenMs = usage?.subagentGenMs ?? 0;
+    const genMs = usage?.genMs ?? mainGenMs + subGenMs;
+    const prevUntimedSub = usage?.untimedSubagentOutputTokens ?? 0;
+    const untimedSub = subGenMs > 0 ? prevUntimedSub : prevUntimedSub + subOut;
+    const untimedTotal = (usage?.untimedOutputTokens ?? 0) + (subGenMs > 0 ? 0 : subOut);
     return usageFromBreakdown(addBreakdown(base, sub), {
       apiCalls: (usage?.apiCalls ?? 0) + subCalls || undefined,
       contextUsed: usage?.contextUsed,
       contextMax: usage?.contextMax,
       byModel: segs,
+      ...(genMs > 0 ? { genMs } : {}),
+      ...(mainGenMs > 0 ? { mainGenMs } : {}),
+      ...(subGenMs > 0 ? { subagentGenMs: subGenMs } : {}),
+      ...(untimedTotal > 0 ? { untimedOutputTokens: untimedTotal } : {}),
+      ...(untimedSub > 0 ? { untimedSubagentOutputTokens: untimedSub } : {}),
     });
   }
 
@@ -731,7 +743,11 @@ export class CodexSubagents {
       if (nb) turnTokens = nb.inputTokens + nb.outputTokens;
       const calls = card.apiCalls ?? 0;
       if (this.settledTurns.has(ownerTurn)) {
-        this.backgroundUsage.addBackground(nb, { calls, ...(card.model ? { model: card.model } : {}) });
+        this.backgroundUsage.addBackground(nb, {
+          calls,
+          ...(card.model ? { model: card.model } : {}),
+          timing: { untimed: 'engine-no-signal' },
+        });
       } else {
         let bucket = this.pendingSubagentByTurn.get(ownerTurn);
         if (!bucket) {

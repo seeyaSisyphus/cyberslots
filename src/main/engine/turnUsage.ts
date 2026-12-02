@@ -9,6 +9,7 @@
 
 import type { UsageInfo } from '@shared/types';
 import type { InFlightUsageSnapshot } from './EngineAdapter';
+import type { GenTiming, SubagentBatchSample } from './ir/evidenceTypes';
 import {
   DEFAULT_USAGE_KERNEL_PROFILE,
   UsageKernelController,
@@ -63,46 +64,95 @@ export {
   snapshotFromBreakdown,
   usageFromBreakdown,
   type CumulativeUsageSnapshot,
+  type GenTiming,
   type NormalizedUsageDelta,
   type RawTokenBuckets,
+  type SubagentBatchSample,
   type UsageBreakdown,
   type UsageExtras,
 };
 
+function splitGenMsAcrossSegments(
+  segs: ReadonlyArray<{ outputTokens: number }>,
+  timing: GenTiming,
+): GenTiming[] {
+  if (!('genMs' in timing) || !(timing.genMs > 0)) {
+    return segs.map((s) => (s.outputTokens > 0 ? timing : { untimed: 'n/a' }));
+  }
+  const totalOut = segs.reduce((sum, s) => sum + Math.max(0, s.outputTokens), 0);
+  if (totalOut <= 0) {
+    return segs.map((_s, idx) => (idx === 0 ? timing : { untimed: 'n/a' }));
+  }
+  let remaining = Math.round(timing.genMs);
+  const posIndices: number[] = [];
+  for (let i = 0; i < segs.length; i += 1) {
+    if (segs[i]!.outputTokens > 0) posIndices.push(i);
+  }
+  const lastPos = posIndices[posIndices.length - 1] ?? 0;
+  return segs.map((s, idx) => {
+    const out = Math.max(0, s.outputTokens);
+    if (out <= 0) return { untimed: 'n/a' };
+    if (idx === lastPos) {
+      const share = Math.max(0, remaining);
+      remaining = 0;
+      return share > 0 ? { genMs: share } : { untimed: 'n/a' };
+    }
+    const minReserveForRemainingPos = Math.max(0, posIndices.filter((p) => p > idx).length);
+    const maxAssignable = Math.max(0, remaining - minReserveForRemainingPos);
+    const ideal = Math.round((timing.genMs * out) / totalOut);
+    const share = Math.max(remaining > 0 ? 1 : 0, Math.min(ideal, maxAssignable));
+    remaining -= share;
+    return share > 0 ? { genMs: share } : { untimed: 'n/a' };
+  });
+}
+
 /**
- * 把一份已成型的 `UsageInfo` 整份喂进账（`add` / `hold` 两槽共用一套算法）。
+ * 把一份已成型的 `UsageInfo` 整份喂进账（`add` / `hold` 两槽共用一套算法；`timing` 编译期必填）。
  */
 export function feedUsage(
   acc: TurnUsageAccumulator,
   usage: UsageInfo | undefined,
-  opts?: { mode?: 'add' | 'hold'; model?: string; callsEstimated?: boolean; turnId?: number },
+  opts: { mode?: 'add' | 'hold'; model?: string; callsEstimated?: boolean; turnId?: number; timing: GenTiming },
 ): void {
   if (!usage) return;
-  const mode = opts?.mode ?? 'add';
+  const mode = opts.mode ?? 'add';
   const feed = (
     b: UsageBreakdown | undefined,
-    o: { calls?: number; model?: string; callsEstimated?: boolean },
+    o: { timing: GenTiming; calls?: number; model?: string; callsEstimated?: boolean },
   ): void => {
-    const withTurn = { ...o, ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}) };
+    const withTurn = { ...o, ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}) };
     if (mode === 'hold') acc.hold(b, withTurn);
     else acc.add(b, withTurn);
   };
   const segs = usage.byModel;
   if (segs?.length) {
+    const segTimings = splitGenMsAcrossSegments(segs, opts.timing);
     let segCalls = 0;
-    for (const s of segs) {
+    for (let i = 0; i < segs.length; i += 1) {
+      const s = segs[i]!;
       const calls = s.calls ?? 0;
       segCalls += calls;
-      feed(breakdownOf(s.inputTokens, s.cachedInputTokens ?? 0, s.outputTokens), { model: s.model, calls });
+      feed(breakdownOf(s.inputTokens, s.cachedInputTokens ?? 0, s.outputTokens), {
+        timing: segTimings[i]!,
+        model: s.model,
+        calls,
+      });
     }
     const rest = (usage.apiCalls ?? 0) - segCalls;
-    if (rest > 0) feed(undefined, { calls: rest, callsEstimated: opts?.callsEstimated ?? usage.apiCallsEstimated });
+    if (rest > 0) {
+      feed(undefined, {
+        timing: { untimed: 'n/a' },
+        calls: rest,
+        callsEstimated: opts.callsEstimated ?? usage.apiCallsEstimated,
+      });
+    }
     return;
   }
   feed(breakdownOf(usage.inputTokens ?? 0, usage.cachedInputTokens ?? 0, usage.outputTokens ?? 0), {
-    model: opts?.model,
+    timing: opts.timing,
+    model: opts.model,
     calls: usage.apiCalls ?? 0,
-    callsEstimated: opts?.callsEstimated ?? usage.apiCallsEstimated,
+    callsEstimated: opts.callsEstimated ?? usage.apiCallsEstimated,
   });
 }
 
@@ -157,41 +207,44 @@ export class TurnUsageAccumulator {
 
   add(
     b: UsageBreakdown | undefined,
-    opts?: { calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number; turnId?: number },
+    opts: { timing: GenTiming; calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number; turnId?: number },
   ): void {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'main-step',
       mode: 'acc',
+      timing: opts.timing,
       ...(b !== undefined ? { breakdown: b } : {}),
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
-      ...(opts?.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
     });
   }
 
   addRaw(
     raw: RawTokenBuckets,
-    opts?: { calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number; turnId?: number },
+    opts: { timing: GenTiming; calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number; turnId?: number },
   ): void {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'main-step',
       mode: 'acc',
+      timing: opts.timing,
       raw,
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
-      ...(opts?.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
     });
   }
 
   addSubagent(
     b: UsageBreakdown | undefined,
-    opts?: {
+    opts: {
+      timing: GenTiming;
       calls?: number;
       callsEstimated?: boolean;
       model?: string;
@@ -203,19 +256,21 @@ export class TurnUsageAccumulator {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'subagent',
-      mode: opts?.mode ?? 'acc',
+      mode: opts.mode ?? 'acc',
+      timing: opts.timing,
       ...(b !== undefined ? { breakdown: b } : {}),
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
-      ...(opts?.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
     });
   }
 
   addSubagentRaw(
     raw: RawTokenBuckets,
-    opts?: {
+    opts: {
+      timing: GenTiming;
       calls?: number;
       callsEstimated?: boolean;
       model?: string;
@@ -227,19 +282,41 @@ export class TurnUsageAccumulator {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'subagent',
-      mode: opts?.mode ?? 'acc',
+      mode: opts.mode ?? 'acc',
+      timing: opts.timing,
       raw,
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
-      ...(opts?.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.toolCalls !== undefined ? { toolCalls: opts.toolCalls } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
+    });
+  }
+
+  addSubagentBatch(
+    samples: readonly SubagentBatchSample[],
+    opts: {
+      timing: GenTiming;
+      turnId?: number;
+      mode?: 'acc' | 'held' | 'background';
+      callsEstimated?: boolean;
+    },
+  ): void {
+    this.controller.submit({
+      kind: 'usage.sample',
+      lane: 'subagent',
+      mode: opts.mode ?? 'acc',
+      timing: opts.timing,
+      samples,
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
     });
   }
 
   addCumulative(
     breakdown: UsageBreakdown,
-    opts?: {
+    opts: {
+      timing: GenTiming;
       calls?: number;
       model?: string;
       mode?: 'acc' | 'held' | 'in-flight';
@@ -250,26 +327,28 @@ export class TurnUsageAccumulator {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'main-cumulative',
+      timing: opts.timing,
       breakdown,
-      ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
-      ...(opts?.origin !== undefined ? { origin: opts.origin } : {}),
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts.mode !== undefined ? { mode: opts.mode } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.origin !== undefined ? { origin: opts.origin } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
     });
   }
 
   addBackground(
     b: UsageBreakdown | undefined,
-    opts?: { calls?: number; callsEstimated?: boolean; model?: string },
+    opts: { timing: GenTiming; calls?: number; callsEstimated?: boolean; model?: string },
   ): void {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'background-pool',
+      timing: opts.timing,
       ...(b !== undefined ? { breakdown: b } : {}),
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
     });
   }
 
@@ -298,6 +377,7 @@ export class TurnUsageAccumulator {
       kind: 'usage.sample',
       lane: 'main-step',
       mode: 'in-flight',
+      timing: { untimed: 'n/a' },
       ...(b !== undefined ? { breakdown: b } : {}),
       ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
       ...(opts?.model !== undefined ? { model: opts.model } : {}),
@@ -313,27 +393,36 @@ export class TurnUsageAccumulator {
     });
   }
 
-  addDelta(delta: UsageBreakdown, opts?: { calls?: number; callsEstimated?: boolean; model?: string; turnId?: number }): void {
+  addDelta(
+    delta: UsageBreakdown,
+    opts: { timing: GenTiming; calls?: number; callsEstimated?: boolean; model?: string; turnId?: number },
+  ): void {
     this.add(delta, opts);
   }
 
-  bumpCalls(n = 1, opts?: { estimated?: boolean; turnId?: number }): void {
-    this.add(undefined, { calls: n, callsEstimated: opts?.estimated, turnId: opts?.turnId });
+  bumpCalls(n = 1, opts?: { estimated?: boolean; turnId?: number; timing?: GenTiming }): void {
+    this.add(undefined, {
+      timing: opts?.timing ?? { untimed: 'n/a' },
+      calls: n,
+      callsEstimated: opts?.estimated,
+      turnId: opts?.turnId,
+    });
   }
 
   hold(
     b: UsageBreakdown | undefined,
-    opts?: { calls?: number; callsEstimated?: boolean; model?: string; turnId?: number },
+    opts: { timing: GenTiming; calls?: number; callsEstimated?: boolean; model?: string; turnId?: number },
   ): void {
     this.controller.submit({
       kind: 'usage.sample',
       lane: 'main-step',
       mode: 'held',
+      timing: opts.timing,
       ...(b !== undefined ? { breakdown: b } : {}),
-      ...(opts?.calls !== undefined ? { calls: opts.calls } : {}),
-      ...(opts?.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
-      ...(opts?.model !== undefined ? { model: opts.model } : {}),
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts.calls !== undefined ? { calls: opts.calls } : {}),
+      ...(opts.callsEstimated !== undefined ? { callsEstimated: opts.callsEstimated } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
     });
   }
 
@@ -369,7 +458,15 @@ export class TurnUsageAccumulator {
 
   isEmpty(turnId?: number): boolean {
     const s = this.slotView(turnId);
-    return isZeroBreakdown(s.acc) && isZeroBreakdown(s.held) && s.calls === 0;
+    return (
+      isZeroBreakdown(s.acc) &&
+      isZeroBreakdown(s.held) &&
+      s.calls === 0 &&
+      s.mainGenMs === 0 &&
+      s.subagentGenMs === 0 &&
+      s.heldMainGenMs === 0 &&
+      s.heldSubagentGenMs === 0
+    );
   }
 
   snapshot(opts?: { includeHeld?: boolean; turnId?: number }): InFlightUsageSnapshot | null {
@@ -387,6 +484,7 @@ export class TurnUsageAccumulator {
     apiCallsEstimated?: boolean;
     fallbackSnapshot?: UsageInfo;
     compactBeforeUsed?: number;
+    mainGenMs?: number;
   }): UsageInfo | undefined {
     return this.controller.finish(opts);
   }
@@ -399,6 +497,7 @@ export class TurnUsageAccumulator {
       apiCallsEstimated?: boolean;
       fallbackSnapshot?: UsageInfo;
       compactBeforeUsed?: number;
+      mainGenMs?: number;
     },
   ): UsageInfo | undefined {
     return this.controller.finish({ ...opts, turnId });

@@ -35,7 +35,6 @@ import type {
   TurnUsageCostRequest,
   UnifiedMessage,
   UsageInfo,
-  UsageModelSegment,
   UsageStatsQuery,
   UsageStatsResult,
   WebDebugCard,
@@ -318,6 +317,8 @@ export class SessionManager implements SessionPort {
   private readonly changes = new ChangeTracker();
   private readonly turnInvariants = new TurnInvariantMonitor({
     steerProfileOf: (_sessionId, engine) => resolvePluginProtocolProfile(engine)?.steer,
+    usageTimingProfileOf: (_sessionId, engine) => resolvePluginProtocolProfile(engine)?.usage.timing,
+    checkTimingDeficit: false,
   });
   private readonly flightRecorder = new FlightRecorder({
     userDataDir: () => this.userDataDir,
@@ -728,8 +729,6 @@ export class SessionManager implements SessionPort {
       notifyTaskComplete: (meta) => this.notifyTaskComplete(meta),
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
       checkpointInFlightUsage: (sessionId, adapter) => this.checkpointInFlightUsage(sessionId, adapter),
-      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource) =>
-        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource),
       ownUsageCost: (sessionId) => this.ownUsageCost(sessionId),
       bgTasksFor: (sessionId) => this.bgTasksFor(sessionId),
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
@@ -2547,7 +2546,14 @@ export class SessionManager implements SessionPort {
   }
 
   /** 读取单会话当前累计用量与费用快照（不含赛马归并；用于派生会话终止回收前留档）。 */
-  snapshotSessionUsage(sessionId: string): { usage: UsageInfo; costUsd?: number; resolvedModel?: string } | undefined {
+  snapshotSessionUsage(sessionId: string): {
+    usage: UsageInfo;
+    costUsd?: number;
+    resolvedModel?: string;
+    genMs?: number;
+    rateMs?: number;
+    rateOutput?: number;
+  } | undefined {
     return this.usageRuntimeCoordinator.snapshotSessionUsage(sessionId);
   }
 
@@ -2741,33 +2747,6 @@ export class SessionManager implements SessionPort {
 
   private sessionMaxTurnId(sessionId: string, startupFacts: MessageStartupFacts): number {
     return this.usageRuntimeCoordinator.sessionMaxTurnId(sessionId, startupFacts);
-  }
-
-  // ------------------------------------------------ 在途兜底记账（checkpoint ledger）
-
-  /** 构造兜底台账行。 */
-  private checkpointRow(
-    turnId: number | undefined,
-    model: string,
-    calls: number,
-    input: number,
-    output: number,
-    cached: number,
-    contextUsed: number | undefined,
-    ts = Date.now(),
-    engine?: LedgerEngineId,
-    /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量参数）。 */
-    byModel?: UsageModelSegment[],
-    /** 随本批 token 同批入账的派生模型流生成时长（ms）：异步子代理批次才有。
-     *  刻意只作数据列 —— 严禁进 merge 键/内容指纹（否则历史副本双计）。 */
-    genMs?: number,
-    /** 本行内**子会话**工具调用次数（dsh 子代理/workflow 成员补读）。同样只作数据列，
-     *  严禁进 merge 键/内容指纹。 */
-    toolCalls?: number,
-    outputDurationMs?: number,
-    checkpointSource?: UsageRow['checkpointSource'],
-  ): UsageRow {
-    return this.usageRuntimeCoordinator.checkpointRow(turnId, model, calls, input, output, cached, contextUsed, ts, engine, byModel, genMs, toolCalls, outputDurationMs, checkpointSource);
   }
 
   /** **冲账**：把「引擎已发生、但不属于任何在途回合」的用量落成兜底台账行。 */

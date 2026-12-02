@@ -226,6 +226,8 @@ export function absorbResultDelta(usageDelta: ModelUsageMap | undefined, target:
   if (!usageDelta || typeof usageDelta !== 'object') return;
   for (const [model, mu] of Object.entries(usageDelta)) {
     const breakdown = readModelBreakdown(mu);
-    if (!isZeroBreakdown(breakdown)) target.add(breakdown, { model });
+    if (!isZeroBreakdown(breakdown)) {
+      target.add(breakdown, { model, timing: { untimed: 'engine-no-signal' } });
+    }
   }
 }

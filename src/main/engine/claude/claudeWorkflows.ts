@@ -36,7 +36,6 @@ export interface ClaudeWorkflowsHost {
   isBackgroundAlive: (id: string) => boolean;
   onMonitorSettled: (toolUseId: string) => void;
   markBgReceiptTombstone?: (toolUseId: string) => void;
-  addBackgroundDurationMs: (ms: number) => void;
 }
 
 export class ClaudeWorkflows {
@@ -466,22 +465,31 @@ export class ClaudeWorkflows {
     this.activeWorkflowToolUseId = undefined;
   }
 
-  /** workflow 终态入账（只喂 calls 与墙钟，成员 token 已含在进程级 modelUsage 中）。 */
+  /** workflow 终态入账（只喂 calls，不把 run 墙钟冒充生成时长；成员 token 已含在进程级 modelUsage 中）。 */
   private feedWorkflowCalls(view: WorkflowRunView): void {
-    const runMs = view.usage?.durationMs ?? 0;
-    if (runMs > 0) this.host.addBackgroundDurationMs(runMs);
     let perAgent = 0;
     for (const phase of view.phases) {
       for (const a of phase.agents) {
         const toolCalls = a.toolCalls ?? 0;
         if (toolCalls <= 0 && !(a.tokens ?? 0)) continue;
         const calls = 1 + toolCalls;
-        this.host.backgroundUsage.add(undefined, { calls, callsEstimated: true, model: a.model || undefined });
+        this.host.backgroundUsage.add(undefined, {
+          calls,
+          callsEstimated: true,
+          model: a.model || undefined,
+          timing: { untimed: 'engine-no-signal' },
+        });
         perAgent += calls;
       }
     }
     if (perAgent > 0) return;
     const toolUses = view.usage?.toolUses ?? 0;
-    if (toolUses > 0) this.host.backgroundUsage.add(undefined, { calls: toolUses, callsEstimated: true });
+    if (toolUses > 0) {
+      this.host.backgroundUsage.add(undefined, {
+        calls: toolUses,
+        callsEstimated: true,
+        timing: { untimed: 'engine-no-signal' },
+      });
+    }
   }
 }

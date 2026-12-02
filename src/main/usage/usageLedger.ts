@@ -77,15 +77,16 @@ export interface UsageRow {
   byModel?: UsageModelSegment[];
   /** 检查点来源权威度（message > adapter > inflight）：只参与合并择优，严禁进 usageRowKey/内容指纹。 */
   checkpointSource?: CheckpointSource;
-  /** 该行携带的派生模型流生成/墙钟时长（ms）：只服务 LLM 耗时展示，可能含
-   *  TTFT 或工具区间，严禁充当纯输出速率分母。缺省 = 旧行/无派生流 = 0。
+  /** 该行全部模型流生成时长（ms；主线 + 派生流）：缺省 / ≤ 0 视为未计时。
    *  **严禁进入 `usageRowKey` 与内容指纹**（契约 215/298：身份/去重键加字段会让
    *  同一行的历史副本认不出来而双计）。 */
   genMs?: number;
-  /** 可靠纯输出区间（首 delta → 末 delta，ms）；只有它可作为纯输出速率分母。
-   *  0 = 本行存在不可测输出，分子分母一起退出速率；缺省 = 没有可靠样本。
-   *  与 genMs 严格分离，严禁用派生流/墙钟时长代替。不得进入 merge 键或内容指纹。 */
-  outputDurationMs?: number;
+  /** 本行下行 token 中未计时的部分（ms 无真值时显式扣除出速率分子，防除零/除爆）。
+   *  **严禁进入 `usageRowKey` 与内容指纹**。 */
+  untimedOutput?: number;
+  /** 本行对应的墙钟耗时（ms；与 `turn_end.durationMs` 同口径，供跨回退/恢复面板核对）。
+   *  **严禁进入 `usageRowKey` 与内容指纹**。 */
+  wallMs?: number;
   /** 该行内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员补读；父侧无对应
    *  帧）。只作统计列（会话累计面板「工具调用」格的台账段），不参与 token/费用算术。
    *  **严禁进入 `usageRowKey` 与内容指纹**（同 `genMs`：身份键加字段会让同一行的
@@ -151,7 +152,27 @@ function pickMergedRow(prev: UsageRow | undefined, next: UsageRow): UsageRow {
   const prevTok = rowTotalTokens(prev);
   const nextTok = rowTotalTokens(next);
   if (nextTok !== prevTok) return nextTok > prevTok ? next : prev;
-  return next;
+  const prevGen = prev.genMs ?? 0;
+  const nextGen = next.genMs ?? 0;
+  const mergedGen = Math.max(prevGen, nextGen);
+  const mergedWall = Math.max(prev.wallMs ?? 0, next.wallMs ?? 0);
+  let mergedUntimed: number | undefined;
+  if (nextGen > prevGen) {
+    mergedUntimed = next.untimedOutput;
+  } else if (prevGen > nextGen) {
+    mergedUntimed = prev.untimedOutput;
+  } else if (prev.untimedOutput !== undefined || next.untimedOutput !== undefined) {
+    const minUntimed = Math.min(prev.untimedOutput ?? 0, next.untimedOutput ?? 0);
+    mergedUntimed = minUntimed > 0 ? minUntimed : undefined;
+  }
+  const out: UsageRow = { ...next };
+  if (mergedGen > 0) out.genMs = mergedGen;
+  else delete out.genMs;
+  if (mergedWall > 0) out.wallMs = mergedWall;
+  else delete out.wallMs;
+  if (mergedUntimed !== undefined && mergedUntimed > 0) out.untimedOutput = mergedUntimed;
+  else delete out.untimedOutput;
+  return out;
 }
 
 /** merge 模式合并：同标识行按来源权威度与 token 单调性择优，按时间排序。 */

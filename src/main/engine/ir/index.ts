@@ -86,8 +86,10 @@ export {
   type EvidenceKind,
   type EvidenceQuestionItem,
   type EvidenceValidationResult,
+  type GenTiming,
   type QuestionSignalEvidence,
   type RetrySignalEvidence,
+  type SubagentBatchSample,
   type SubagentSignalEvidence,
   type TurnSignalEvidence,
   type UsageSampleEvidence,
@@ -117,6 +119,7 @@ export {
   type SubagentCardKernelProfile,
   type TurnSettlementKernelProfile,
   type UsageKernelProfile,
+  type UsageTimingProfile,
 } from './protocolProfile';
 export {
   createInitialBackgroundState,
@@ -179,6 +182,8 @@ export {
   type ModelCreditEntry,
   type NormalizedUsageDelta,
   type RawTokenBuckets,
+  type SnapshotTimingExtras,
+  type TurnUsageSlot,
   type UsageBreakdown,
   type UsageExtras,
   type UsageInFlightSnapshot,

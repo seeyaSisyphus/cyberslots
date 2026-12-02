@@ -170,6 +170,7 @@ function toPermissionRemote(raw: Extract<UnifiedMessage, { kind: 'permission' }>
     requestId: raw.requestId,
     title: raw.title,
     body: raw.body,
+    ...(raw.toolCallId !== undefined ? { toolCallId: raw.toolCallId } : {}),
     options: raw.options,
     origin: raw.origin,
     browserAction,
@@ -178,6 +179,7 @@ function toPermissionRemote(raw: Extract<UnifiedMessage, { kind: 'permission' }>
     ...(raw.blocking !== undefined ? { blocking: raw.blocking } : {}),
     ...(raw.persistence !== undefined ? { persistence: raw.persistence } : {}),
     answeredOptionId: raw.answeredOptionId,
+    ...(raw.resolvedAt !== undefined ? { resolvedAt: raw.resolvedAt } : {}),
     createdAt: raw.createdAt,
   };
 }
@@ -620,6 +622,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           answeredOptionId: raw.answeredOptionId,
           answeredOptionIds: raw.answeredOptionIds,
           answeredNote: raw.answeredNote,
+          ...(raw.resolvedAt !== undefined ? { resolvedAt: raw.resolvedAt } : {}),
           createdAt: raw.createdAt,
         });
         break;
@@ -679,6 +682,13 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
                 apiCalls: raw.usage.apiCalls,
                 apiCallsEstimated: raw.usage.apiCallsEstimated,
                 approx: raw.usage.approx,
+                ...(raw.usage.toolCalls !== undefined ? { toolCalls: raw.usage.toolCalls } : {}),
+                ...(raw.usage.untimedOutputTokens !== undefined
+                  ? { untimedOutputTokens: raw.usage.untimedOutputTokens }
+                  : {}),
+                ...(raw.usage.untimedSubagentOutputTokens !== undefined
+                  ? { untimedSubagentOutputTokens: raw.usage.untimedSubagentOutputTokens }
+                  : {}),
               }
             : undefined,
           engine: raw.engine,

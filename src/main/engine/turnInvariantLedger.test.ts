@@ -1505,3 +1505,276 @@ describe('历史快照零误报预检（steer 四条 runtime 码）', () => {
     expect(failures).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// G3 时间守恒不变量：usage.timing-conservation（runtime）
+// ---------------------------------------------------------------------------
+
+describe('usage.timing-conservation（per-call 引擎耗时守恒）', () => {
+  it('正向：per-call 引擎且工具耗时全已知时，串行 + 并行工具并集 + 独立审批等待守恒不报警', () => {
+    let clock = 1_000;
+    const ledger = createInvariantLedger({
+      engine: 'omp',
+      usageTimingProfile: { main: 'per-call', subagent: 'transcript-clock' },
+      now: () => clock,
+    });
+    ledger.observe(SESSION, started(1));
+    // 并行工具区间 [2_000, 6_000] 与 [3_000, 6_000] -> 并集 4_000ms（非 7_000ms）
+    clock = 2_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-a',
+      toolKind: 'execute',
+      status: 'in_progress',
+    });
+    clock = 3_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-b',
+      toolKind: 'read',
+      status: 'in_progress',
+    });
+    clock = 6_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-a',
+      status: 'completed',
+    });
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-b',
+      status: 'completed',
+    });
+    // 独立提问等待 [7_000, 10_000] -> 3_000ms
+    clock = 7_000;
+    ledger.observe(SESSION, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-standalone',
+      isQuestion: true,
+      title: 'Confirm',
+      options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }],
+    });
+    clock = 10_000;
+    ledger.observe(SESSION, { type: 'permission.resolved', requestId: 'q-standalone', optionId: 'yes' });
+    // api 5_000 + toolUnion 4_000 + wait 3_000 = 12_000 === wall 12_000
+    clock = 13_000;
+    ledger.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 12_000,
+      apiDurationMs: 5_000,
+    });
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('反例（单位错/双计）：apiDurationMs > wallMs + 1000 即时记 usage.timing-conservation', () => {
+    const ledger = createInvariantLedger({ engine: 'omp' });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 4_000,
+      apiDurationMs: 6_000,
+    });
+    expect(codes(ledger)).toEqual(['usage.timing-conservation']);
+  });
+
+  it('反例（覆盖而非累加）：|api + toolUnion + wait - wall| 超容差即时记 usage.timing-conservation', () => {
+    let clock = 0;
+    const ledger = createInvariantLedger({ engine: 'pi', now: () => clock });
+    ledger.observe(SESSION, started(1));
+    clock = 1_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 't1',
+      status: 'in_progress',
+    });
+    clock = 3_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 't1',
+      status: 'completed',
+    });
+    // wall=15_000, toolUnion=2_000, api=2_000 -> residual=11_000 > max(3_000, 150)
+    clock = 15_000;
+    ledger.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 15_000,
+      apiDurationMs: 2_000,
+    });
+    expect(codes(ledger)).toEqual(['usage.timing-conservation']);
+  });
+
+  it('误报抑制：非 per-call 引擎与未知工具时长回合不误报', () => {
+    const claude = createInvariantLedger({
+      engine: 'claude',
+      usageTimingProfile: { main: 'none', subagent: 'none' },
+    });
+    claude.observe(SESSION, started(1));
+    claude.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 2_000,
+      apiDurationMs: 12_000,
+    });
+    expect(codes(claude)).toEqual([]);
+
+    const unknownTool = createInvariantLedger({ engine: 'omp' });
+    unknownTool.observe(SESSION, started(1));
+    // 首帧即 completed -> 无开卡时刻，工具耗时未知
+    unknownTool.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'instant',
+      status: 'completed',
+    });
+    unknownTool.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 20_000,
+      apiDurationMs: 3_000,
+    });
+    expect(codes(unknownTool)).toEqual([]);
+  });
+
+  it('不双计工具与并发阻塞审批重叠时长，且保留转后台工具的前台等待片段', () => {
+    let clock = 0;
+    const ledger = createInvariantLedger({ engine: 'omp', now: () => clock });
+    ledger.observe(SESSION, started(1));
+    // 工具 [1_000, 9_000] 与无 toolCallId 审批 [2_000, 8_000] 完全重叠 -> 并集=8_000（绝非 8_000+6_000=14_000）
+    clock = 1_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bash-wait',
+      toolKind: 'execute',
+      status: 'in_progress',
+    });
+    clock = 2_000;
+    ledger.observe(SESSION, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'perm-no-tcid',
+      isQuestion: false,
+      title: 'Approve command',
+      options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }],
+    });
+    clock = 8_000;
+    ledger.observe(SESSION, { type: 'permission.resolved', requestId: 'perm-no-tcid', optionId: 'yes' });
+    // bash-wait 随后从前台转为后台 detached [1_000, 9_000] -> 前台等待 8_000 仍应计入并集
+    clock = 9_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bash-wait',
+      toolKind: 'execute',
+      status: 'in_progress',
+      content: { background: true, receipt: true },
+    });
+    // api 2_000 + busyUnion 8_000 = wall 10_000
+    clock = 10_000;
+    ledger.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 10_000,
+      apiDurationMs: 2_000,
+    });
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('即使存在未知/未终态工具，apiDurationMs > wallMs + 1000 仍前置触发 usage.timing-conservation', () => {
+    let clock = 0;
+    const ledger = createInvariantLedger({ engine: 'omp', now: () => clock });
+    ledger.observe(SESSION, started(1));
+    clock = 1_000;
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'instant-tool',
+      status: 'completed',
+    });
+    clock = 4_000;
+    ledger.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 4_000,
+      apiDurationMs: 6_500,
+    });
+    expect(codes(ledger)).toEqual(['usage.timing-conservation']);
+  });
+
+  it('checkTimingDeficit=false 只检物理超界、不因合法 otherMs / 重试 / 压缩 / 错误误报', () => {
+    // 生产默认（checkTimingDeficit=false）：合法 otherMs 不报错，但超界溢出照抓
+    const prod = createInvariantLedger({ engine: 'omp', checkTimingDeficit: false });
+    prod.observe(SESSION, started(1));
+    prod.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 20_000,
+      apiDurationMs: 2_000,
+    });
+    expect(codes(prod)).toEqual([]);
+
+    let clock = 0;
+    const prodOverflow = createInvariantLedger({ engine: 'omp', checkTimingDeficit: false, now: () => clock });
+    prodOverflow.observe(SESSION, started(1));
+    clock = 1_000;
+    prodOverflow.observe(SESSION, { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+    clock = 8_000;
+    prodOverflow.observe(SESSION, { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    clock = 10_000;
+    prodOverflow.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 10_000,
+      // api(8_000) + toolUnion(7_000) = 15_000 > wall(10_000) + 3_000
+      apiDurationMs: 8_000,
+    });
+    expect(codes(prodOverflow)).toEqual(['usage.timing-conservation']);
+
+    // 严格模式（checkTimingDeficit=true）下也豁免带 retry / 压缩公告的回合亏空
+    const retried = createInvariantLedger({ engine: 'pi', checkTimingDeficit: true });
+    retried.observe(SESSION, started(1));
+    retried.observe(SESSION, {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'r1',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 5_000,
+      nextAt: 6_000,
+      message: 'rate limit',
+    });
+    retried.observe(SESSION, {
+      type: 'turn.retry.recovered',
+      turnId: 1,
+      retryId: 'r1',
+      attempts: 1,
+    });
+    retried.observe(SESSION, {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 20_000,
+      apiDurationMs: 2_000,
+    });
+    expect(codes(retried)).toEqual([]);
+  });
+});

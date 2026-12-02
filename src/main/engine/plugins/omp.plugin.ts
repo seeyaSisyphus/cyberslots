@@ -22,7 +22,7 @@ export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfi
   kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative', steer: 'authoritative' },
   background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', exemptTaskKinds: ['task'], perJobCeilingMs: 30 * 60_000, survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'], scenarioLifecycle: 'spontaneous-two-turn' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.omp, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false },
-  usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true },
+  usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true, timing: { main: 'per-call', subagent: 'transcript-clock' } },
   compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, openCardMode: 'patch', settleCardMode: 'snapshot' },
   retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: true, defaultMaxAttempts: 10, requireActiveOnEnd: true, emitsCancelOnAbort: true },
   // `supportsBackNavigation` 是 K6 的「step-back 信号受理」闸门，不是 UI 能力位：

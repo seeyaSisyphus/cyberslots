@@ -140,17 +140,50 @@ describe('UsageLedger', () => {
     expect(usageRowFpVariants(fpC)).toEqual(usageRowFpVariants(fpD));
   });
 
-  it('outputDurationMs 独立落盘且保留 0；merge 键与内容指纹不随它变化', async () => {
+  it('untimedOutput 与 wallMs 独立落盘，同 rank 同 token 合并保持 genMs/wallMs 单调、untimedOutput 不倒退；指纹不随其变化', async () => {
     const { ledger, file } = makeLedger();
-    await ledger.append('s1', 'omp', [row({ turnId: 1, output: 50, outputDurationMs: 4_500 })], { merge: true });
-    expect(readEntries(file)[0]!.rows[0]!.outputDurationMs).toBe(4_500);
-    await ledger.append('s1', 'omp', [row({ turnId: 1, ts: 2_000, output: 50, outputDurationMs: 0 })], { merge: true });
-    const rows = ledger.entries().find((e) => e.sessionId === 's1')!.rows;
+    await ledger.append(
+      's1',
+      'omp',
+      [row({ turnId: 1, output: 50, genMs: 4_500, wallMs: 5_000, untimedOutput: 20 })],
+      { merge: true },
+    );
+    expect(readEntries(file)[0]!.rows[0]).toMatchObject({ genMs: 4_500, wallMs: 5_000, untimedOutput: 20 });
+
+    // 迟到同 token 行 genMs 退回但墙钟更长、或同 genMs 带更小 untimedOutput → genMs/wallMs 保持单调最大
+    await ledger.append(
+      's1',
+      'omp',
+      [row({ turnId: 1, ts: 2_000, output: 50, genMs: 3_000, wallMs: 6_200, untimedOutput: 50 })],
+      { merge: true },
+    );
+    let rows = ledger.entries().find((e) => e.sessionId === 's1')!.rows;
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.outputDurationMs).toBe(0);
+    expect(rows[0]).toMatchObject({ genMs: 4_500, wallMs: 6_200, untimedOutput: 20 });
+
+    // 同 genMs 带来更低 untimedOutput（覆盖度提升）→ 取更小 untimedOutput；genMs 推进则取新行 untimedOutput
+    await ledger.append(
+      's1',
+      'omp',
+      [row({ turnId: 1, ts: 2_500, output: 50, genMs: 4_500, wallMs: 6_000, untimedOutput: 10 })],
+      { merge: true },
+    );
+    rows = ledger.entries().find((e) => e.sessionId === 's1')!.rows;
+    expect(rows[0]).toMatchObject({ genMs: 4_500, wallMs: 6_200, untimedOutput: 10 });
+
+    await ledger.append(
+      's1',
+      'omp',
+      [row({ turnId: 1, ts: 3_000, output: 50, genMs: 5_200, wallMs: 6_500 })],
+      { merge: true },
+    );
+    rows = ledger.entries().find((e) => e.sessionId === 's1')!.rows;
+    expect(rows[0]).toMatchObject({ genMs: 5_200, wallMs: 6_500 });
+    expect(rows[0]!.untimedOutput).toBeUndefined();
+
     const base = { ts: 5_000, model: 'deepseek-chat', calls: 1, input: 10, output: 50, cached: 0 };
-    const fpA: UsageRow = { ...base, outputDurationMs: 1 };
-    const fpB: UsageRow = { ...base, outputDurationMs: 9_999 };
+    const fpA: UsageRow = { ...base, untimedOutput: 10, wallMs: 1_000 };
+    const fpB: UsageRow = { ...base, untimedOutput: 40, wallMs: 9_999 };
     expect(usageRowFpVariants(fpA)).toEqual(usageRowFpVariants(fpB));
   });
 

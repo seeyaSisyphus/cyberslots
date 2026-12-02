@@ -1656,7 +1656,7 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
       apiCalls: 2,
       toolCalls: 2,
     });
-    expect(usage?.durationMs).toBeGreaterThan(0);
+    expect(usage?.genMs).toBeGreaterThan(0);
     expect(usage?.byModel?.some((segment) => segment.model === 'gemini-3.8-flash-low')).toBe(true);
     expect(h.adapter.takeBackgroundUsage()).toBeUndefined();
   });

@@ -59,7 +59,6 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     revokeBackground: vi.fn(),
     isBackgroundAlive: () => true,
     onMonitorSettled: vi.fn(),
-    addBackgroundDurationMs: vi.fn(),
   });
   let finishTurnFn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void =
     vi.fn();

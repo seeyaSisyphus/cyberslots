@@ -65,6 +65,7 @@ export interface PiStreamBuffer {
   thinking: string;
   usage: ReturnType<typeof bucketsToBreakdown> | undefined;
   repairNoticed: boolean;
+  seenUsageKeys?: Set<string>;
 }
 
 export interface PiTurnErrorState {
@@ -334,7 +335,11 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       host.resumeWatchdog('compaction');
       if (host.isTurnActive()) {
         if (e.reason !== 'manual' && e.usageBuckets) {
-          host.turnUsage.add(bucketsToBreakdown(e.usageBuckets), { calls: 1, model: modelSlug || undefined });
+          host.turnUsage.add(bucketsToBreakdown(e.usageBuckets), {
+            calls: 1,
+            model: modelSlug || undefined,
+            timing: { untimed: 'engine-no-signal' },
+          });
           if (e.usageCost !== undefined) host.addSessionCostUsd(e.usageCost);
         }
         host.turnWatchdog.feed();
@@ -495,6 +500,15 @@ function handleMessageEnd(
 ): void {
   host.syncPersistedSessionFile(true);
   if (!host.isTurnActive() || !e.isAssistant) return;
+  const dedupKey = e.responseId
+    ? `resp:${e.responseId}`
+    : e.messageId
+      ? `id:${e.messageId}`
+      : e.timestamp !== undefined
+        ? `ts:${e.timestamp}`
+        : undefined;
+  const seen = (host.stream.seenUsageKeys ??= new Set<string>());
+  const alreadyAccounted = dedupKey !== undefined && seen.has(dedupKey);
   const accounted = piMessageUsage(
     e.usageBuckets
       ? {
@@ -507,15 +521,24 @@ function handleMessageEnd(
         }
       : undefined,
   );
-  if (accounted.countable && accounted.breakdown) {
-    host.turnUsage.add(accounted.breakdown, { calls: 1, model: e.messageModel });
-    host.turnUsage.clearInFlight();
-    host.stream.usage = undefined;
-    if (accounted.totals) host.setContextUsed(accounted.totals.total);
-    if (accounted.costUsd !== undefined) host.addSessionCostUsd(accounted.costUsd);
-    host.kernel.applyIntent(
-      decodePiUsageFrame(host.getContextUsed(), host.getContextMax(), host.getSessionCostUsd()),
-    );
+  if (!alreadyAccounted) {
+    const timing = e.durationMs !== undefined ? { genMs: e.durationMs } : ({ untimed: 'engine-no-signal' } as const);
+    if (accounted.countable && accounted.breakdown) {
+      if (dedupKey) seen.add(dedupKey);
+      host.turnUsage.add(accounted.breakdown, { calls: 1, model: e.messageModel, timing });
+      host.turnUsage.clearInFlight();
+      host.stream.usage = undefined;
+      if (accounted.totals) host.setContextUsed(accounted.totals.total);
+      if (accounted.costUsd !== undefined) host.addSessionCostUsd(accounted.costUsd);
+      host.kernel.applyIntent(
+        decodePiUsageFrame(host.getContextUsed(), host.getContextMax(), host.getSessionCostUsd()),
+      );
+    } else if (e.durationMs !== undefined) {
+      if (dedupKey) seen.add(dedupKey);
+      host.turnUsage.add(undefined, { calls: 0, model: e.messageModel, timing: { genMs: e.durationMs } });
+      host.turnUsage.clearInFlight();
+      host.stream.usage = undefined;
+    }
   }
   if (e.text) repairStream(host, 'text', e.text);
   if (e.thinking) repairStream(host, 'thinking', e.thinking);

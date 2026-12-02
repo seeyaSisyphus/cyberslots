@@ -95,12 +95,18 @@ describe('CodexSubagents', () => {
       cachedInputTokens: 0,
       outputTokens: 30,
       totalTokens: 130,
+      mainGenMs: 900,
+      genMs: 900,
     });
     expect(merged).toMatchObject({
       inputTokens: 180,
       cachedInputTokens: 10,
       outputTokens: 50,
       totalTokens: 230,
+      mainGenMs: 900,
+      genMs: 900,
+      untimedOutputTokens: 20,
+      untimedSubagentOutputTokens: 20,
     });
     subagents.dispose();
   });

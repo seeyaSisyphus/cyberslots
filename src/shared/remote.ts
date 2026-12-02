@@ -1378,6 +1378,7 @@ export type RemoteMessage =
       requestId: string;
       title: string;
       body?: string;
+      toolCallId?: string;
       options: PermissionOptionViewLite[];
       origin?: 'engine' | 'browser' | 'computer';
       browserAction?: RemoteBrowserActionPreview;
@@ -1387,6 +1388,8 @@ export type RemoteMessage =
       blocking?: boolean;
       persistence?: 'turn' | 'session';
       answeredOptionId?: string;
+      /** 审批作答时刻（手机端用量里的独立审批等待计时与桌面端一致）。 */
+      resolvedAt?: number;
       createdAt: number;
     }
   | {
@@ -1409,6 +1412,8 @@ export type RemoteMessage =
       answeredOptionId?: string;
       answeredOptionIds?: string[];
       answeredNote?: string;
+      /** 提问作答时刻（手机端用量里的独立提问等待计时与桌面端一致）。 */
+      resolvedAt?: number;
       createdAt: number;
     }
   | {
@@ -1459,6 +1464,10 @@ export type RemoteMessage =
         /** true = apiCalls 是工具循环估算值（omp ACP 无逐 API 调用信号），UI 据此显示 ≈。 */
         apiCallsEstimated?: boolean;
         approx?: boolean;
+        toolCalls?: number;
+        /** 本回合未计时的下行 token 总量 / 派生流子集（供手机端面板扣出速率集合）。 */
+        untimedOutputTokens?: number;
+        untimedSubagentOutputTokens?: number;
       };
       /** 引擎/模型/思考深度快照（回答信息卡；旧消息缺省回退会话当前值）。 */
       engine?: EngineId;

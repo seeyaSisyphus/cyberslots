@@ -15,6 +15,7 @@ import {
 } from '@shared/workflowSettle';
 
 import type { CanonicalFrame, CanonicalToolUpsertFrame } from '../ir';
+import type { GenTiming } from '../turnUsage';
 import { buildToolContent } from '../toolCard';
 import {
   workflowViewAddUsage,
@@ -73,9 +74,8 @@ export interface AntigravityWorkflowHost {
   discoverWorkflowBindings?(): readonly AntigravityWorkflowTaskBinding[];
   addBackgroundUsage(
     delta: { input: number; cacheRead: number; output: number },
-    opts: { calls?: number; toolCalls?: number; model?: string },
+    opts: { calls?: number; toolCalls?: number; model?: string; timing: GenTiming },
   ): void;
-  addBackgroundDurationMs(ms: number): void;
   isTurnActive(): boolean;
   isDisposed(): boolean;
   continueTurn(reason: string): void;
@@ -877,12 +877,12 @@ export class AntigravityWorkflowCoordinator {
     const calls = Math.max(0, snapshot.plannerCalls - previousUsage.plannerCalls);
     const toolCalls = Math.max(0, snapshot.toolCalls - previousUsage.toolCalls);
     const generationMs = Math.max(0, (snapshot.generationMs ?? 0) - previousUsage.generationMs);
-    if (delta.input + delta.cacheRead + delta.output > 0 || calls > 0 || toolCalls > 0) {
-      if (generationMs > 0) this.host.addBackgroundDurationMs(generationMs);
+    if (delta.input + delta.cacheRead + delta.output > 0 || calls > 0 || toolCalls > 0 || generationMs > 0) {
       this.host.addBackgroundUsage(delta, {
         ...(calls > 0 ? { calls } : {}),
         ...(toolCalls > 0 ? { toolCalls } : {}),
         ...(snapshot.model !== undefined ? { model: snapshot.model } : {}),
+        timing: generationMs > 0 ? { genMs: generationMs } : { untimed: 'engine-no-signal' },
       });
     }
     return this.applySnapshotToMember(run, childId, snapshot);

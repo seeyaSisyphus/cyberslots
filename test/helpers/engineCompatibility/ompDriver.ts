@@ -519,6 +519,7 @@ export function createOmpTestHarness(options: OmpTestHarnessOptions): OmpTestHar
     cwd: options.cwd,
     eventSource: source,
     modelId: options.modelId ?? `${MODEL.provider}/${MODEL.id}`,
+    skipTimingConservation: options.replay !== undefined,
   });
 
   return {

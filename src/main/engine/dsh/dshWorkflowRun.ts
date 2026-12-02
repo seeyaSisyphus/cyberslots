@@ -55,7 +55,6 @@ export interface DshWorkflowHost {
   railWorkflowEnd: (runId: string, status: 'completed' | 'canceled' | 'failed') => void;
   bookChildUsage: (childId: string, detail: DshSubagentDetail, lane: 'turn-or-background' | 'background') => void;
   childTotalTokens: (childId: string) => number;
-  addBackgroundDurationMs: (ms: number) => void;
   controlTimeoutMs: number;
 }
 
@@ -293,11 +292,10 @@ export class DshWorkflowCoordinator {
   }
 
   /** 终态补读成员自耗 tokens：逐个成员读一次 `session/projections(childId)`。 */
-  private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[], runWallMs?: number): void {
+  private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[], _runWallMs?: number): void {
     const conn = this.host.conn();
     const pending = memberIds.filter((id) => !this.workflowUsageSettled.has(id));
     const settleRun = (): void => {
-      if (runWallMs !== undefined && runWallMs > 0) this.host.addBackgroundDurationMs(runWallMs);
       let total = 0;
       const perMember = new Map<string, number>();
       for (const childId of memberIds) {

@@ -29,7 +29,6 @@ function setup() {
     isSessionSettled: () => false,
     emitSubagentStream: (viewKey, frame) => coord.onSubagentStream(viewKey, frame),
     emitSubagentCard: (view, extra) => coord.emitSubagentCard(view, extra),
-    emitSubagentDuration: () => {},
   });
 
   const background = new OmpBackgroundJobs({

@@ -335,6 +335,21 @@
         "src/main/engine/omp/OmpAdapter.ts"
       ]
     },
+    "215": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/turnUsage.test.ts",
+        "src/main/engine/SessionManager.checkpoint.test.ts",
+        "test/conformance/usageTiming.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/usageKernel.ts",
+        "src/main/engine/turnUsage.ts",
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.ts",
+        "src/main/usage/usageLedger.ts"
+      ]
+    },
     "218": {
       "kind": "invariant",
       "verify": [
@@ -416,6 +431,21 @@
       ],
       "owner": [
         "src/main/engine/turnWatchdog.ts"
+      ]
+    },
+    "251": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/turnUsage.test.ts",
+        "src/main/engine/SessionManager.checkpoint.test.ts",
+        "test/conformance/usageTiming.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/usageKernel.ts",
+        "src/main/engine/turnUsage.ts",
+        "src/main/engine/session/inFlightTurnTracker.ts",
+        "src/main/usage/phantomCheckpointRows.ts"
       ]
     },
     "256": {
@@ -860,6 +890,19 @@
         "scripts/_wfcard-row-probe-entry.tsx"
       ]
     },
+    "376": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/usageSummary.test.ts",
+        "test/conformance/usageSummary.property.test.ts",
+        "src/main/remote/usageProjection.integration.test.ts"
+      ],
+      "owner": [
+        "src/shared/usageSummary.ts",
+        "src/shared/turnStatsViewModel.ts",
+        "src/main/remote/settingsProjection.ts"
+      ]
+    },
     "383": {
       "kind": "invariant",
       "verify": [
@@ -892,6 +935,24 @@
         "src/main/engine/SessionManager.ts"
       ]
     },
+    "391": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/usageSummary.test.ts",
+        "test/conformance/usageSummary.property.test.ts",
+        "src/main/usage/usageConservation.test.ts",
+        "src/main/engine/turnInvariantLedger.test.ts",
+        "test/conformance/usageTiming.conformance.test.ts"
+      ],
+      "owner": [
+        "src/shared/usageSummary.ts",
+        "src/main/usage/usageLedger.ts",
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.ts",
+        "src/main/engine/turnInvariantLedger.ts",
+        "src/renderer/src/components/SessionUsageChip.tsx",
+        "mobile/src/components/SessionUsageSheet.tsx"
+      ]
+    },
     "408": {
       "kind": "process",
       "verify": [
@@ -915,12 +976,23 @@
       "kind": "invariant",
       "verify": [
         "src/main/engine/outputDuration.test.ts",
-        "src/main/usage/usageLedger.test.ts"
+        "src/main/usage/usageLedger.test.ts",
+        "src/main/usage/usageConservation.test.ts",
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/omp/ompSubagentBatch.test.ts",
+        "test/conformance/usageTiming.conformance.test.ts",
+        "test/snapshot/omp.replay.test.ts",
+        "test/piSnapshot.replay.test.ts"
       ],
       "owner": [
+        "src/main/engine/ir/usageKernel.ts",
+        "src/main/engine/turnUsage.ts",
         "src/main/engine/outputDuration.ts",
         "src/main/engine/omp/OmpAdapter.ts",
+        "src/main/engine/omp/ompSubagentBatch.ts",
         "src/main/engine/opencode/OpencodeAdapter.ts",
+        "src/main/engine/opencode/opencodeSubagents.ts",
+        "src/main/engine/session/sessionUsageLedgerCoordinator.ts",
         "src/main/usage/usageLedger.ts"
       ]
     },

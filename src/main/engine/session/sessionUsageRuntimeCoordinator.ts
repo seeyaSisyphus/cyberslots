@@ -32,10 +32,15 @@ import type { CheckpointSource, LedgerEngineId, UsageLedger, UsageLedgerEntry, U
 import type { AuthoritativeRow } from '../../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../../usage/usageGrouping';
 import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../../usage/derivedCostRollup';
-import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
+import type { FacetedEngineAdapter, InFlightUsageSnapshot } from '../EngineAdapter';
+import { asContextWindowAware, asTelemetryReadable } from '../EngineAdapter';
 import { readClaudeAliasModelMap } from '../engineHostBridges';
 import type { MessageStartupFacts } from '../messageStore';
 import { TurnOutputDurationTracker } from '../outputDuration';
+import {
+  buildCheckpointRowFromSnapshot,
+  buildCheckpointRowFromUsage,
+} from './sessionUsageCheckpointRow';
 import { maxTurnIdWithFallback } from './usageSeedStart';
 import type { LiveSession } from './sessionTypes';
 import { normalizeModelName, priceRowSegments, rowSegments } from './sessionUsageLedgerCoordinator';
@@ -127,7 +132,8 @@ function sameUsageRow(a: UsageRow, b: UsageRow): boolean {
     a.display === b.display &&
     a.engine === b.engine &&
     a.genMs === b.genMs &&
-    a.outputDurationMs === b.outputDurationMs &&
+    a.untimedOutput === b.untimedOutput &&
+    a.wallMs === b.wallMs &&
     a.toolCalls === b.toolCalls &&
     a.usageRepaired === b.usageRepaired &&
     (a.byModel?.length ?? 0) === (b.byModel?.length ?? 0) &&
@@ -339,7 +345,7 @@ export class SessionUsageRuntimeCoordinator {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0, wallMs: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const meta = this.host.sessions.get(sessionId)?.meta;
@@ -407,24 +413,23 @@ export class SessionUsageRuntimeCoordinator {
         if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
         if (liveTurnIds.has(inflight.turnId)) continue;
         const liveSnap = asTelemetryReadable(s.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
-        if (!liveSnap || liveSnap.inputTokens + liveSnap.outputTokens + liveSnap.cachedInputTokens <= 0) continue;
+        if (
+          !liveSnap ||
+          (liveSnap.inputTokens + liveSnap.outputTokens + liveSnap.cachedInputTokens <= 0 &&
+            (liveSnap.mainGenMs ?? 0) + (liveSnap.subagentGenMs ?? 0) <= 0)
+        ) {
+          continue;
+        }
         inFlightRows.push(
-          this.checkpointRow(
-            inflight.turnId,
-            inflight.model,
-            liveSnap.apiCalls || 1,
-            liveSnap.inputTokens,
-            liveSnap.outputTokens,
-            liveSnap.cachedInputTokens,
-            liveSnap.contextUsed,
-            Date.now(),
-            inflight.engine,
-            liveSnap.byModel,
-            liveSnap.durationMs,
-            liveSnap.toolCalls,
-            undefined,
-            'inflight',
-          ),
+          this.checkpointRowFromSnapshot({
+            turnId: inflight.turnId,
+            model: inflight.model,
+            engine: inflight.engine,
+            source: 'inflight',
+            snap: liveSnap,
+            startedAt: inflight.startedAt,
+            ts: Date.now(),
+          }),
         );
       }
       return inFlightRows;
@@ -455,11 +460,13 @@ export class SessionUsageRuntimeCoordinator {
       cachedInputTokens += r.cached;
       apiCalls += r.calls;
       if (provenance !== 'live') {
-        ledgerGenMs += r.genMs ?? 0;
-        const ms = Math.max(0, r.outputDurationMs ?? 0);
-        if (ms > 0 && r.output > 0) {
-          ledgerRateMs += ms;
-          ledgerRateOutput += r.output;
+        const rowGenMs = Math.max(0, r.genMs ?? 0);
+        ledgerGenMs += rowGenMs;
+        const rowUntimed = Math.max(0, r.untimedOutput ?? 0);
+        const timedOut = rowGenMs > 0 ? Math.max(0, r.output - rowUntimed) : 0;
+        if (rowGenMs > 0 && timedOut > 0) {
+          ledgerRateMs += rowGenMs;
+          ledgerRateOutput += timedOut;
         }
       }
       if (typeof r.contextUsed === 'number' && Number.isFinite(r.contextUsed) && r.contextUsed > 0) {
@@ -581,7 +588,7 @@ export class SessionUsageRuntimeCoordinator {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0, wallMs: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
@@ -610,11 +617,14 @@ export class SessionUsageRuntimeCoordinator {
       out.ledger.input += r0.input;
       out.ledger.output += r0.output;
       out.ledger.cached += r0.cached;
-      out.ledger.genMs += r0.genMs ?? 0;
-      const ms = Math.max(0, r0.outputDurationMs ?? 0);
-      if (ms > 0 && r0.output > 0) {
-        out.ledger.rateMs! += ms;
-        out.ledger.rateOutput! += r0.output;
+      const rowGenMs = Math.max(0, r0.genMs ?? 0);
+      out.ledger.genMs += rowGenMs;
+      out.ledger.wallMs = (out.ledger.wallMs ?? 0) + Math.max(0, r0.wallMs ?? 0);
+      const rowUntimed = Math.max(0, r0.untimedOutput ?? 0);
+      const timedOut = rowGenMs > 0 ? Math.max(0, r0.output - rowUntimed) : 0;
+      if (rowGenMs > 0 && timedOut > 0) {
+        out.ledger.rateMs! += rowGenMs;
+        out.ledger.rateOutput! += timedOut;
       }
       out.ledger.toolCalls += r0.toolCalls ?? 0;
       rows.calls += r0.calls;
@@ -760,42 +770,35 @@ export class SessionUsageRuntimeCoordinator {
     return max;
   }
 
-  checkpointRow(
-    turnId: number | undefined,
-    model: string,
-    calls: number,
-    input: number,
-    output: number,
-    cached: number,
-    contextUsed: number | undefined,
-    ts = Date.now(),
-    engine?: LedgerEngineId,
-    byModel?: UsageModelSegment[],
-    genMs?: number,
-    toolCalls?: number,
-    outputDurationMs?: number,
-    checkpointSource?: CheckpointSource,
-  ): UsageRow {
+  checkpointRowFromSnapshot(args: {
+    turnId?: number;
+    model: string;
+    engine?: LedgerEngineId;
+    source: CheckpointSource;
+    snap: InFlightUsageSnapshot;
+    startedAt?: number;
+    ts?: number;
+  }): UsageRow {
     const tagsUsageRepaired =
-      typeof engine === 'string' && this.host.tagsUsageRepairedOnWrite(engine);
-    return {
-      ts,
-      turnId,
-      calls,
-      input,
-      output,
-      cached,
-      contextUsed,
-      model,
-      engine,
-      questions: 0,
-      ...(tagsUsageRepaired ? { usageRepaired: true as const } : {}),
-      ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}),
-      ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
-      ...(toolCalls !== undefined && toolCalls > 0 ? { toolCalls } : {}),
-      outputDurationMs,
-      ...(checkpointSource ? { checkpointSource } : {}),
-    };
+      typeof args.engine === 'string' && this.host.tagsUsageRepairedOnWrite(args.engine);
+    return buildCheckpointRowFromSnapshot({ ...args, tagsUsageRepaired });
+  }
+
+  checkpointRowFromUsage(args: {
+    turnId?: number;
+    model: string;
+    engine?: LedgerEngineId;
+    source: CheckpointSource;
+    usage: UsageInfo;
+    apiDurationMs?: number;
+    subagentDurationMs?: number;
+    durationMs?: number;
+    startedAt?: number;
+    ts?: number;
+  }): UsageRow {
+    const tagsUsageRepaired =
+      typeof args.engine === 'string' && this.host.tagsUsageRepairedOnWrite(args.engine);
+    return buildCheckpointRowFromUsage({ ...args, tagsUsageRepaired });
   }
 
   private recordCheckpointAppend(sessionId: string, engine: LedgerEngineId, row: UsageRow): void {
@@ -934,26 +937,18 @@ export class SessionUsageRuntimeCoordinator {
     const output = u.outputTokens ?? 0;
     const cached = u.cachedInputTokens ?? 0;
     const calls = u.apiCalls ?? (input + output + cached > 0 ? 1 : 0);
-    if (!input && !output && !cached && !calls && !(u.durationMs ?? 0)) return;
+    const genMs = (u.genMs ?? 0) || ((u.mainGenMs ?? 0) + (u.subagentGenMs ?? 0));
+    if (!input && !output && !cached && !calls && !genMs) return;
     const ts = Math.max(Date.now(), (this.host.bgFlushTs.get(sessionId) ?? 0) + 1);
     this.host.bgFlushTs.set(sessionId, ts);
     const model = u.byModel?.[0]?.model ?? s.meta.modelId ?? '';
-    const row = this.checkpointRow(
-      undefined,
+    const row = this.checkpointRowFromUsage({
       model,
-      calls,
-      input,
-      output,
-      cached,
-      undefined,
+      engine: s.meta.engine,
+      source: 'adapter',
+      usage: { ...u, apiCalls: calls },
       ts,
-      s.meta.engine,
-      u.byModel,
-      u.durationMs,
-      u.toolCalls,
-      undefined,
-      'adapter',
-    );
+    });
     this.recordCheckpointAppend(sessionId, s.meta.engine, row);
     log.info('session', 'background usage flushed to checkpoint ledger', {
       sessionId,
@@ -963,7 +958,7 @@ export class SessionUsageRuntimeCoordinator {
       output,
       cached,
       calls: u.apiCalls ?? 0,
-      genMs: u.durationMs ?? 0,
+      genMs: row.genMs ?? 0,
     });
   }
 
@@ -1002,44 +997,41 @@ export class SessionUsageRuntimeCoordinator {
       model: s.meta.modelId || '',
     };
     const u = event.usage;
-    const usable = u != null && u.approx !== true && (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0;
+    const uGenMs = (u?.genMs ?? 0) || ((u?.mainGenMs ?? 0) + (u?.subagentGenMs ?? 0));
+    const usable =
+      u != null &&
+      u.approx !== true &&
+      ((u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0 || uGenMs > 0);
     let row: UsageRow | null = null;
     if (usable && u) {
-      row = this.checkpointRow(
-        inflight.turnId,
-        event.resolvedModel || inflight.model,
-        u.apiCalls || 1,
-        u.inputTokens ?? 0,
-        u.outputTokens ?? 0,
-        u.cachedInputTokens ?? 0,
-        u.contextUsed,
-        Date.now(),
-        inflight.engine,
-        u.byModel,
-        u.durationMs,
-        u.toolCalls,
-        event.outputDurationMs,
-        'adapter',
-      );
+      row = this.checkpointRowFromUsage({
+        turnId: inflight.turnId,
+        model: event.resolvedModel || inflight.model,
+        engine: inflight.engine,
+        source: 'adapter',
+        usage: { ...u, apiCalls: u.apiCalls || 1 },
+        apiDurationMs: event.apiDurationMs,
+        subagentDurationMs: event.subagentDurationMs,
+        durationMs: event.durationMs,
+        startedAt: inflight.startedAt,
+        ts: Date.now(),
+      });
     } else {
       const snap = asTelemetryReadable(s.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
-        row = this.checkpointRow(
-          inflight.turnId,
-          inflight.model,
-          snap.apiCalls || 1,
-          snap.inputTokens,
-          snap.outputTokens,
-          snap.cachedInputTokens,
-          snap.contextUsed,
-          Date.now(),
-          inflight.engine,
-          snap.byModel,
-          snap.durationMs,
-          snap.toolCalls,
-          event.outputDurationMs,
-          'inflight',
-        );
+      if (
+        snap &&
+        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0 ||
+          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) > 0)
+      ) {
+        row = this.checkpointRowFromSnapshot({
+          turnId: inflight.turnId,
+          model: inflight.model,
+          engine: inflight.engine,
+          source: 'inflight',
+          snap,
+          startedAt: inflight.startedAt,
+          ts: Date.now(),
+        });
       }
     }
     if (row) this.recordCheckpointAppend(sessionId, inflight.engine, row);
@@ -1056,25 +1048,24 @@ export class SessionUsageRuntimeCoordinator {
       const activeEpoch = s?.adapterEpoch ?? 0;
       if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
       const snap = asTelemetryReadable(s?.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
+      if (
+        !snap ||
+        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0 &&
+          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) === 0)
+      ) {
+        continue;
+      }
       const nextSig = buildCheckpointSig(snap);
       if (sameCheckpointSig(inflight.lastWritten, nextSig)) continue;
-      const row = this.checkpointRow(
-        inflight.turnId,
-        inflight.model,
-        snap.apiCalls || 1,
-        snap.inputTokens,
-        snap.outputTokens,
-        snap.cachedInputTokens,
-        snap.contextUsed,
-        Date.now(),
-        inflight.engine,
-        snap.byModel,
-        snap.durationMs,
-        snap.toolCalls,
-        undefined,
-        'inflight',
-      );
+      const row = this.checkpointRowFromSnapshot({
+        turnId: inflight.turnId,
+        model: inflight.model,
+        engine: inflight.engine,
+        source: 'inflight',
+        snap,
+        startedAt: inflight.startedAt,
+        ts: Date.now(),
+      });
       this.recordCheckpointAppend(sessionId, inflight.engine, row);
       inflight.lastWritten = nextSig;
     }
@@ -1086,24 +1077,50 @@ export class SessionUsageRuntimeCoordinator {
     for (const inflight of listTurnSlots(this.host.inFlightTurn, sessionId)) {
       if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
       const snap = telemetry?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0) continue;
-      const row = this.checkpointRow(
-        inflight.turnId,
-        inflight.model,
-        snap.apiCalls || 1,
-        snap.inputTokens,
-        snap.outputTokens,
-        snap.cachedInputTokens,
-        snap.contextUsed,
-        Date.now(),
-        inflight.engine,
-        snap.byModel,
-        snap.durationMs,
-        snap.toolCalls,
-        undefined,
-        'inflight',
-      );
+      if (
+        !snap ||
+        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0 &&
+          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) <= 0)
+      ) {
+        continue;
+      }
+      const row = this.checkpointRowFromSnapshot({
+        turnId: inflight.turnId,
+        model: inflight.model,
+        engine: inflight.engine,
+        source: 'inflight',
+        snap,
+        startedAt: inflight.startedAt,
+        ts: Date.now(),
+      });
       this.recordCheckpointAppend(sessionId, inflight.engine, row);
     }
+  }
+
+  checkpointAllInFlight(): void {
+    for (const [sessionId, inflight] of this.host.inFlightTurn) {
+      const s = this.host.sessions.get(sessionId);
+      const activeEpoch = s?.adapterEpoch ?? 0;
+      if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
+      const snap = asTelemetryReadable(s?.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
+      if (
+        !snap ||
+        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0 &&
+          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) <= 0)
+      ) {
+        continue;
+      }
+      const row = this.checkpointRowFromSnapshot({
+        turnId: inflight.turnId,
+        model: inflight.model,
+        engine: inflight.engine,
+        source: 'inflight',
+        snap,
+        startedAt: inflight.startedAt,
+        ts: Date.now(),
+      });
+      this.recordCheckpointAppend(sessionId, inflight.engine, row);
+    }
+    this.host.inFlightTurn.clear();
   }
 }

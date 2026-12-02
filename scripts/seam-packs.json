@@ -9,6 +9,9 @@
         "src/main/engine/ir/**",
         "src/main/engine/*/*Adapter.ts",
         "src/main/engine/*/*WireDecoder.ts",
+        "src/main/engine/*/*.ts",
+        "src/main/engine/outputDuration.ts",
+        "src/main/engine/turnTimingConservation.ts",
         "src/main/engine/*/dialect/**",
         "src/main/engine/*/dialect.ts",
         "src/main/engine/*/dialectInbound.ts",
@@ -23,6 +26,7 @@
         "test/conformance/p3.elicitationShapes.conformance.test.ts",
         "test/conformance/p3.planDocumentHandover.conformance.test.ts",
         "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts",
+        "test/conformance/usageTiming.conformance.test.ts",
         "src/main/engine/ir/dialectInboundAllEngines.test.ts",
         "src/main/engine/ir/steerKernel.test.ts",
         "src/main/engine/turnInvariantLedger.test.ts",
@@ -32,7 +36,8 @@
       "scripts": [
         "scripts/engine-lifecycle-bypass-guard.mjs",
         "scripts/arch-hub-guard.mjs",
-        "scripts/check-deps.mjs"
+        "scripts/check-deps.mjs",
+        "scripts/usage-timing-guard.mjs"
       ]
     },
     {
@@ -327,9 +332,14 @@
       "patterns": [
         "src/main/usage/**",
         "src/shared/usage*",
+        "src/shared/turnStatsViewModel*",
         "src/shared/offpeak*",
         "src/main/remote/*usage*",
-        "src/main/engine/session/*Usage*"
+        "src/main/engine/session/*Usage*",
+        "src/main/engine/turnUsage*",
+        "src/main/engine/outputDuration*",
+        "src/main/engine/turnTimingConservation*",
+        "src/main/engine/ir/usageKernel*"
       ],
       "vitest": [
         "src/main/usage/pricing.test.ts",
@@ -337,18 +347,29 @@
         "src/main/usage/derivedCostRollup.test.ts",
         "src/main/usage/usageLedger.test.ts",
         "src/main/usage/usageLedger.fp.test.ts",
+        "src/main/usage/usageConservation.test.ts",
         "src/main/usage/usageGrouping.test.ts",
         "src/main/usage/directUsage.test.ts",
         "src/main/engine/SessionManager.usageGrouping.test.ts",
         "src/main/engine/SessionManager.usageRowCache.test.ts",
         "src/main/engine/SessionManager.usageSeed.test.ts",
+        "src/main/engine/SessionManager.checkpoint.test.ts",
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/turnUsage.test.ts",
+        "src/main/engine/turnInvariantLedger.test.ts",
         "src/main/race/RaceManager.costKey.test.ts",
         "src/main/remote/usageProjection.integration.test.ts",
         "src/shared/usageSummary.test.ts",
+        "src/shared/turnStatsViewModel.test.ts",
+        "test/conformance/usageSummary.property.test.ts",
         "src/shared/usageChart.test.ts",
-        "src/shared/offpeakWindow.test.ts"
+        "src/shared/offpeakWindow.test.ts",
+        "test/conformance/p3.usageRollup.conformance.test.ts",
+        "test/conformance/usageTiming.conformance.test.ts"
       ],
-      "scripts": []
+      "scripts": [
+        "scripts/usage-timing-guard.mjs"
+      ]
     },
     {
       "id": "engine-catalog-efforts",

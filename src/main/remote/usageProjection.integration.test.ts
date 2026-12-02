@@ -34,6 +34,8 @@ vi.mock('../engine/modelContextWindow', () => ({ resolveModelContextWindow: asyn
 
 import type { EngineAdapter } from '../engine/EngineAdapter';
 import type { EngineEvent, SessionMeta } from '@shared/types';
+import { summarizeMessages } from '@shared/usageSummary';
+import { toRemoteMessages } from './settingsProjection';
 import type { SessionRuntimeView } from '@shared/remote';
 import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -167,5 +169,64 @@ describe('上下文占用：适配器 → SessionManager → 手机端 runtime �
     // 事件到达后：事件值（更新鲜）优先于种子。
     svc.ingestEngineEvents([{ sessionId: SID, event: { type: 'usage.update', used: 60_000, size: 200_000 }, ts: Date.now() }]);
     expect(svc.buildRuntimeView(META).usage).toEqual({ used: 60_000, size: 200_000 });
+  });
+
+  it('⑥ 远程消息投影保留 permission/ask_user 的 toolCallId/resolvedAt 与 usage.toolCalls，保证双端 llmMs / t/s / toolCalls 一致', () => {
+    const t0 = 1_700_000_000_000;
+    const desktopMsgs = [
+      { kind: 'user' as const, id: 'u-1', turnId: 1, text: 'run', createdAt: t0 },
+      {
+        kind: 'tool_call' as const,
+        id: 'tc-1',
+        turnId: 1,
+        toolCallId: 'tc-1',
+        title: 'bash',
+        toolKind: 'execute' as const,
+        status: 'completed' as const,
+        durationMs: 3_000,
+        createdAt: t0 + 1_000,
+      },
+      // 工具内嵌审批：带 toolCallId，不重复计入 standaloneWaitMs
+      {
+        kind: 'permission' as const,
+        id: 'perm-1',
+        turnId: 1,
+        requestId: 'req-1',
+        toolCallId: 'tc-1',
+        title: 'Approve',
+        options: [],
+        answeredOptionId: 'yes',
+        createdAt: t0 + 1_500,
+        resolvedAt: t0 + 3_500,
+      },
+      // 独立提问：必须保留 resolvedAt 才扣出 4_000ms standaloneWaitMs
+      {
+        kind: 'ask_user' as const,
+        id: 'ask-1',
+        turnId: 1,
+        requestId: 'req-ask',
+        question: 'Continue?',
+        options: [],
+        answeredOptionId: 'yes',
+        createdAt: t0 + 5_000,
+        resolvedAt: t0 + 9_000,
+      },
+      {
+        kind: 'turn_end' as const,
+        id: 'te-1',
+        turnId: 1,
+        stopReason: 'end_turn',
+        durationMs: 12_000,
+        createdAt: t0 + 12_000,
+        usage: { inputTokens: 100, outputTokens: 250, apiCalls: 2, toolCalls: 4 },
+      },
+    ];
+    const remoteMsgs = toRemoteMessages(desktopMsgs);
+    const desktopSummary = summarizeMessages(desktopMsgs);
+    const remoteSummary = summarizeMessages(remoteMsgs);
+    expect(remoteSummary.llmMs).toBe(desktopSummary.llmMs);
+    expect(remoteSummary.toolMs).toBe(desktopSummary.toolMs);
+    expect(remoteSummary.tokensPerSec).toBeCloseTo(desktopSummary.tokensPerSec!, 6);
+    expect(remoteMsgs.at(-1)).toMatchObject({ kind: 'turn_end', usage: { toolCalls: 4 } });
   });
 });

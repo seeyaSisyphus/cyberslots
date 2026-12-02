@@ -113,16 +113,16 @@ function infoRows(): Record<string, string> {
 }
 
 describe('桌面端回答信息 tip 的单回合指标行', () => {
-  it('MessageList 管线：2 张工具卡 + apiDuration 的 turn_end → 4 行指标逐行钉值', async () => {
+  it('MessageList 管线：2 张并行工具卡 + apiDuration 的 turn_end → 工具取实测并集且 4 行指标逐行钉值', async () => {
     const messages: UnifiedMessage[] = [
       user('u1', 1, 1000),
-      tool('tc1', 1, 10_000, 1100),
-      tool('tc2', 1, 5_000, 1200),
+      tool('tc1', 1, 20_000, 1100),
+      tool('tc2', 1, 10_000, 1200),
       turnEnd(
         'te1',
         1,
         { inputTokens: 100, outputTokens: 50, apiCalls: 4 },
-        { durationMs: 60_000, apiDurationMs: 40_000 },
+        { durationMs: 60_000, apiDurationMs: 25_000, createdAt: 61_000 },
       ),
     ];
     await act(async () => {
@@ -133,9 +133,9 @@ describe('桌面端回答信息 tip 的单回合指标行', () => {
 
     const rows = infoRows();
     expect(rows['API 调用次数']).toBe('4');
-    expect(rows['LLM 执行时间']).toBe('40s');
+    expect(rows['LLM 执行时间']).toBe('25s');
     expect(rows['工具调用次数']).toBe('2');
-    expect(rows['工具调用耗时']).toBe('20s');
+    expect(rows['工具调用耗时']).toBe('20s'); // 实测区间并集 [1100, 21100]，不再反推 wall-llm=35s
   });
 
   it('estimatedCalls → 调用次数带 `≈` 前缀', async () => {

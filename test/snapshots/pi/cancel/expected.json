@@ -13,10 +13,15 @@
     "type": "thinking.delta"
   },
   {
+    "apiDurationMs": 776,
     "durationMs": 0,
     "stopReason": "cancelled",
     "turnId": 1,
-    "type": "turn.ended"
+    "type": "turn.ended",
+    "usage": {
+      "genMs": 776,
+      "mainGenMs": 776
+    }
   },
   {
     "status": "idle",

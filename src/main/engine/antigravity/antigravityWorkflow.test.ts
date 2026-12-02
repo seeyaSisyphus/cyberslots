@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CanonicalFrame } from '../ir';
+import type { GenTiming } from '../turnUsage';
 import {
   AntigravityWorkflowCoordinator,
   type AntigravityWorkflowHost,
@@ -107,10 +108,9 @@ function createHarness(opts?: { enableDiscovery?: boolean }) {
   const frames: CanonicalFrame[] = [];
   const bgRegisters: Array<{ key: string; title: string }> = [];
   const bgSettles: Array<{ key: string; expectContinuation?: boolean }> = [];
-  const durations: number[] = [];
   const usage: Array<{
     delta: { input: number; cacheRead: number; output: number };
-    opts: { calls?: number; toolCalls?: number; model?: string };
+    opts: { calls?: number; toolCalls?: number; model?: string; timing: GenTiming };
   }> = [];
   const continues: string[] = [];
   const held: string[] = [];
@@ -142,7 +142,6 @@ function createHarness(opts?: { enableDiscovery?: boolean }) {
     },
     ...(opts?.enableDiscovery ? { discoverWorkflowBindings: () => [...discoveredBindings] } : {}),
     addBackgroundUsage: (delta, opts) => usage.push({ delta, opts }),
-    addBackgroundDurationMs: (ms) => durations.push(ms),
     isTurnActive: () => turnActive,
     isDisposed: () => false,
     continueTurn: (reason) => continues.push(reason),
@@ -262,7 +261,6 @@ function createHarness(opts?: { enableDiscovery?: boolean }) {
     frames,
     bgRegisters,
     bgSettles,
-    durations,
     usage,
     continues,
     held,
@@ -402,7 +400,10 @@ describe('antigravityWorkflow 协调器', () => {
           frame.kind === 'background.task.settled' && frame.status === 'completed',
       ),
     ).toBe(true);
-    expect(h.durations, '没有子转录时间戳时不拿 run 墙钟冒充生成时长').toHaveLength(0);
+    expect(
+      h.usage,
+      '没有子转录时间戳时不拿 run 墙钟冒充生成时长',
+    ).toHaveLength(0);
     expect(h.released).toHaveLength(1);
   });
 
@@ -450,7 +451,11 @@ describe('antigravityWorkflow 协调器', () => {
       content: 'Task is complete',
     })}\n`);
     h.advance(101);
-    expect(h.durations, 'Generic 行不再单独放大生成时长').toEqual([4_000, 4_000]);
+    expect(
+      h.usage.slice(0, 2).map((entry) => entry.opts.timing),
+      'Generic 行不再单独放大生成时长',
+    ).toEqual([{ genMs: 4_000 }, { genMs: 4_000 }]);
+    expect(h.usage).toHaveLength(3);
     const card = h.latestCard();
     expect(card?.content?.workflow?.usage?.totalTokens).toBe(450);
     expect(card?.content?.workflow?.phases[0]?.agents.map((agent) => agent.tokens)).toEqual([
@@ -971,7 +976,6 @@ describe('antigravityWorkflow 协调器', () => {
         readTaskLog: () => undefined,
         readChildTranscript: () => undefined,
         addBackgroundUsage: () => undefined,
-        addBackgroundDurationMs: () => undefined,
         isTurnActive: () => false,
         isDisposed: () => false,
         continueTurn: () => undefined,

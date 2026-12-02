@@ -30,6 +30,7 @@ const SCHEMAS = {
   'scripts/repo-pii-baseline.json': 'pii-entries',
   'scripts/rpc-wire-baseline.json': 'rpc-wire',
   'scripts/tracked-artifacts-baseline.json': 'violations-list',
+  'scripts/usage-timing-baseline.json': 'counts-map',
 };
 export const REGISTERED_BASELINE_SCHEMAS = Object.freeze(SCHEMAS);
 

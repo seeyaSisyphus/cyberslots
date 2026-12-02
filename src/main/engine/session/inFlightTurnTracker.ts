@@ -7,7 +7,8 @@ export interface InFlightCheckpointSig {
   output: number;
   cached: number;
   contextUsed?: number;
-  durationMs?: number;
+  genMs?: number;
+  untimedOutputTokens?: number;
   toolCalls?: number;
   byModelSig?: string;
 }
@@ -22,24 +23,29 @@ export interface InFlightTurnSlot {
   lastWritten?: InFlightCheckpointSig;
 }
 
-/** 构造检查点增量对比指纹（全字段覆盖，防止只增 contextUsed/durationMs/toolCalls 时漏写）。 */
+/** 构造检查点增量对比指纹（全字段覆盖，防止只增 contextUsed/genMs/untimedOutputTokens/toolCalls 时漏写）。 */
 export function buildCheckpointSig(snap: {
   apiCalls: number;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
   contextUsed?: number;
-  durationMs?: number;
+  mainGenMs?: number;
+  subagentGenMs?: number;
+  untimedOutputTokens?: number;
   toolCalls?: number;
   byModel?: UsageModelSegment[];
 }): InFlightCheckpointSig {
+  const genMs = (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0);
+  const untimedOutputTokens = snap.untimedOutputTokens ?? 0;
   return {
     calls: snap.apiCalls,
     input: snap.inputTokens,
     output: snap.outputTokens,
     cached: snap.cachedInputTokens,
     ...(snap.contextUsed !== undefined ? { contextUsed: snap.contextUsed } : {}),
-    ...(snap.durationMs !== undefined ? { durationMs: snap.durationMs } : {}),
+    ...(genMs > 0 ? { genMs } : {}),
+    ...(untimedOutputTokens > 0 ? { untimedOutputTokens } : {}),
     ...(snap.toolCalls !== undefined ? { toolCalls: snap.toolCalls } : {}),
     ...(snap.byModel?.length ? { byModelSig: JSON.stringify(snap.byModel) } : {}),
   };
@@ -56,7 +62,8 @@ export function sameCheckpointSig(
     a.output === b.output &&
     a.cached === b.cached &&
     a.contextUsed === b.contextUsed &&
-    a.durationMs === b.durationMs &&
+    a.genMs === b.genMs &&
+    a.untimedOutputTokens === b.untimedOutputTokens &&
     a.toolCalls === b.toolCalls &&
     a.byModelSig === b.byModelSig
   );

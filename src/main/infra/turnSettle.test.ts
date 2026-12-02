@@ -83,7 +83,13 @@ describe('turnSettle', () => {
     expect(h.settled).toEqual([
       {
         stopReason: 'end_turn',
-        usage: { inputTokens: 300, outputTokens: 50, cachedInputTokens: 10, approx: true },
+        usage: {
+          inputTokens: 300,
+          outputTokens: 50,
+          cachedInputTokens: 10,
+          approx: true,
+          untimedOutputTokens: 50,
+        },
         quotaExhausted: undefined,
         contextUsed: 900,
         resolvedModel: 'm-2',
@@ -278,7 +284,12 @@ describe('turnSettle', () => {
     });
     await vi.advanceTimersByTimeAsync(150);
     expect(settled).toHaveLength(1);
-    expect(settled[0]?.usage).toEqual({ inputTokens: 40, outputTokens: 10, cachedInputTokens: 0 });
+    expect(settled[0]?.usage).toEqual({
+      inputTokens: 40,
+      outputTokens: 10,
+      cachedInputTokens: 0,
+      untimedOutputTokens: 10,
+    });
     off();
   });
 
@@ -325,6 +336,7 @@ describe('turnSettle', () => {
           inputTokens: 1300,
           outputTokens: 240,
           cachedInputTokens: 600,
+          untimedOutputTokens: 240,
           apiCalls: 6,
           apiCallsEstimated: true,
           byModel: [
@@ -405,6 +417,7 @@ describe('turnSettle', () => {
       inputTokens: 1_400,
       outputTokens: 100,
       cachedInputTokens: 800,
+      untimedOutputTokens: 100,
       apiCalls: 12,
       byModel: [{ model: 'deepseek-flash', inputTokens: 800, outputTokens: 60, cachedInputTokens: 600, calls: 8 }],
     });
@@ -592,5 +605,85 @@ describe('turnSettle', () => {
     expect(h3.settled).toHaveLength(1);
     expect(h3.settled[0]?.stopReason).toBe('end_turn');
     h3.off();
+  });
+
+  it('sums multi-turn GenTiming fields and computes rateMs/rateOutput excluding untimedOutputTokens', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 2_000,
+      apiDurationMs: 1_200,
+      subagentDurationMs: 300,
+      usage: {
+        inputTokens: 500,
+        outputTokens: 120,
+        genMs: 1_500,
+        mainGenMs: 1_200,
+        subagentGenMs: 300,
+        untimedOutputTokens: 20,
+        untimedSubagentOutputTokens: 20,
+      },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      durationMs: 3_000,
+      usage: {
+        inputTokens: 400,
+        outputTokens: 80,
+        untimedOutputTokens: 80,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.usage).toMatchObject({
+      inputTokens: 900,
+      outputTokens: 200,
+      genMs: 1_500,
+      mainGenMs: 1_200,
+      subagentGenMs: 300,
+      untimedOutputTokens: 100,
+      untimedSubagentOutputTokens: 20,
+    });
+    expect(h.settled[0]).toMatchObject({
+      genMs: 1_500,
+      rateMs: 1_500,
+      rateOutput: 100,
+    });
+    h.off();
+  });
+
+  it('marks full output of a 0-genMs folded turn as untimed even when another turn emits zero-output genMs', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 1_500,
+      apiDurationMs: 800,
+      usage: { inputTokens: 100, outputTokens: 0, apiCalls: 1 },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      durationMs: 2_000,
+      // No apiDurationMs / genMs on turn 2 -> output=90 must become untimedOutputTokens
+      usage: { inputTokens: 200, outputTokens: 90, apiCalls: 1 },
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.usage.untimedOutputTokens).toBe(90);
+    expect(h.settled[0]?.genMs).toBe(800);
+    expect(h.settled[0]?.rateMs).toBeUndefined();
+    expect(h.settled[0]?.rateOutput).toBeUndefined();
+    h.off();
   });
 });

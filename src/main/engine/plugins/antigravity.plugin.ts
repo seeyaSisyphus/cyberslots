@@ -25,7 +25,7 @@ export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProto
   kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative', steer: 'authoritative' },
   background: { keyed: true, pendingChannel: true, pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'], scenarioLifecycle: 'dispatch-pending' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.antigravity, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
-  usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
+  usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, timing: { main: 'none', subagent: 'transcript-clock' } },
   compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, emitsCard: false },
   retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'none', settleOpenOnTurnEnd: false },
   // supportsBackNavigation 是 K6 的「step-back 信号受理」闸门，不是 UI 能力位：

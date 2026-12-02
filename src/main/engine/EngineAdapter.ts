@@ -10,8 +10,9 @@
  * `FacetedEngineAdapter` 与运行时窄化守卫消费。
  */
 
-import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
+import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, WorkflowAgentTranscript } from '@shared/types';
 import type { DialectCensusSnapshot } from './ir/dialectCatalog';
+import type { UsageInFlightSnapshot } from './ir/usageKernel';
 import type { SteerTurnTopology } from '@shared/steerPolicy';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
@@ -21,23 +22,8 @@ import type { SteerTurnTopology } from '@shared/steerPolicy';
  *  · `unknown`     —— 协议错误/超时等无法判定。 */
 export type { SteerCancelResult } from '@shared/types';
 
-/** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
-export interface InFlightUsageSnapshot {
-  inputTokens: number;
-  outputTokens: number;
-  cachedInputTokens: number;
-  apiCalls: number;
-  contextUsed?: number;
-  /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量字段）——检查点台账
-   *  也按真模型计费，否则中断回合的子代理 token 会按主模型费率计价。 */
-  byModel?: UsageModelSegment[];
-  /** 本回合派生模型流（异步子代理等）的实测生成时长累计（ms）：随快照落台账行
-   *  `genMs`（omp 异步子代理在 lossy/中断回合的唯一时长通道）；缺省 = 无派生流。 */
-  durationMs?: number;
-  /** 本回合内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员补读）：
-   *  随检查点台账行落账，供会话累计面板的「工具调用」格与回合行同口径。 */
-  toolCalls?: number;
-}
+/** 在途回合用量快照的返回形状（唯一真源在 `ir/usageKernel.ts` 的 `UsageInFlightSnapshot`）。 */
+export type InFlightUsageSnapshot = UsageInFlightSnapshot;
 
 /** 适配器核心必选面（8 个成员）：生命周期、投递、模型/模式切换、审批回执。 */
 export interface EngineAdapter {

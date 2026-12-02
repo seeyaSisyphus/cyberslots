@@ -80,7 +80,6 @@ import {
   decodeOmpModesFrame,
   decodeOmpModelsFrame,
   decodeOmpPlanUpdateFrame,
-  decodeOmpSubagentDurationFrame,
   decodeOmpTaskToolCardFrame,
   decodeOmpThinkingUpdateFrame,
   decodeOmpUsageFrame,
@@ -171,9 +170,12 @@ export class OmpAdapter
         settled: this.settledTools,
       },
     });
-    this.turnUsage = new TurnUsageAccumulator({ profile: this.pipeline.profile.usage });
     this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.pipeline.turnKernel.toolCards;
+    this.turnUsage = new TurnUsageAccumulator({
+      profile: this.pipeline.profile.usage,
+      emit: (frame) => this.kernel.applyIntent(frame),
+    });
 
     this.approvalMode = new OmpApprovalMode(opts.permissionMode, {
       hasActiveTurn: () => this.activeTurn !== undefined,
@@ -231,9 +233,6 @@ export class OmpAdapter
       emitSubagentStream: (viewKey: string, frame: SubagentProgressFrame) =>
         this.subagentCoord.onSubagentStream(viewKey, frame),
       emitSubagentCard: (view, extra) => this.subagentCoord.emitSubagentCard(view, extra),
-      emitSubagentDuration: (turnId, durationMs) => {
-        this.kernel.applyIntent(decodeOmpSubagentDurationFrame(durationMs, turnId));
-      },
     });
     this.background = new OmpBackgroundJobs({
       bgLedger: this.bgLedger,
@@ -627,10 +626,7 @@ export class OmpAdapter
 
   takeBackgroundUsage(): UsageInfo | undefined {
     this.subagentBatch.harvestSubagentUsage();
-    const u = this.turnUsage.takeBackground();
-    const durationMs = this.subagentBatch.takeBackgroundDurationMs();
-    if (!u) return durationMs > 0 ? { apiCalls: 0, durationMs } : undefined;
-    return durationMs > 0 ? { ...u, durationMs } : u;
+    return this.turnUsage.takeBackground();
   }
 
   setContextWindow(size: number): void {

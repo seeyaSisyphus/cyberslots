@@ -218,7 +218,7 @@ export class PiAdapter
   private readonly toolCards: ToolCardController;
   readonly dialectCensus = new DialectCensusTracker('pi');
   private readonly toolProgressAt = new Map<string, number>();
-  private readonly stream: PiStreamBuffer = { text: '', thinking: '', usage: undefined, repairNoticed: false };
+  private readonly stream: PiStreamBuffer = { text: '', thinking: '', usage: undefined, repairNoticed: false, seenUsageKeys: new Set() };
   private readonly pendingUi = new Map<string, PiPendingUi>();
   /** 提问卡控制器（内核件 `lifecycle/questionFlowController`）：开卡 / 作答 / 收卡唯一真源。
    *  pi 的扩展 UI 是单对话框，应答同步回写引擎，控制器保证终态出口不擦答案。 */
@@ -815,7 +815,7 @@ export class PiAdapter
       const buckets = piUsageBuckets(usage);
       if (buckets) {
         const b = bucketsToBreakdown(buckets);
-        this.turnUsage.add(b, { calls: 1, model: this.modelSlug });
+        this.turnUsage.add(b, { calls: 1, model: this.modelSlug, timing: { untimed: 'engine-no-signal' } });
       }
       // **上下文水位取 `estimatedTokensAfter`，不取 summarization 调用的 usage.totalTokens**。
       // 2026-10-26 真实 Pi 1.4 探针实证：estimatedTokensAfter:1492 / usage.totalTokens:1824
@@ -1149,6 +1149,7 @@ export class PiAdapter
     this.stream.text = '';
     this.stream.thinking = '';
     this.stream.usage = undefined;
+    this.stream.seenUsageKeys?.clear();
     this.steeredTurnId = undefined;
     this.turnUsage.reset();
     this.stream.repairNoticed = false;
@@ -1213,6 +1214,7 @@ export class PiAdapter
       ...(backgroundKind === undefined ? {} : { backgroundKind }),
       showStats: false,
       usage,
+      ...(usage?.mainGenMs !== undefined && usage.mainGenMs > 0 ? { apiDurationMs: usage.mainGenMs } : {}),
       ...(error
         ? {
             errorMessage: L(`Pi 引擎错误：${error.message}`, `Pi engine error: ${error.message}`),
@@ -1225,6 +1227,7 @@ export class PiAdapter
     this.stream.text = '';
     this.stream.thinking = '';
     this.stream.usage = undefined;
+    this.stream.seenUsageKeys?.clear();
     void this.refreshSessionStats().catch(() => undefined);
   }
 

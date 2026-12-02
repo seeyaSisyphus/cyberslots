@@ -1,4 +1,4 @@
-本章 335 个功能模块（编号至 4.365）已按模块拆分为独立文件：
+本章 350 个功能模块（编号至 4.368）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -351,3 +351,4 @@
 | 4.365 macOS 桌面端首版支持（`PACK_TARGETS` 扩 darwin + Mach-O 架构校验 · GUI 登录 PATH 水合与 `waitForDarwinLoginShellEnv` 门闩 · open-file/命令行/右键统一外部目录投递队列与序号 ACK · Finder 快速操作完整 bundle + 备份回滚 · LaunchAgent 三态自启与旧登录项迁移 · `darwin-managed-children.json` 归属台账 + 身份复核孤儿清扫 · Computer Use JXA 侧车与后台能力矩阵 · 红绿灯安全区、全选路由与退出编排） | [04-365-macos-desktop-support.md](04-365-macos-desktop-support.md) |
 | 4.366 英文界面 AI 面向文案与工具回执全量本地化（起标题 / 脚本风险解释 / 赛马全环节内置提示词与结果汇报 / 历史种子与交接 / 技能展开 / 子代理预置 / 浏览器与电脑工具与审批 / 账号池与技能 / 手机语音全跟随界面语言 · `argValidation` / `truncateMain` / `staleSessionResult` / `assertSupportedComputerPlatform` / `accountPoolSnapshot` / `sttShared` 公共件收口 · 中英解析器双向兼容历史数据，契约 753） | [04-366-english-localization-ai-facing-and-shared-helpers.md](04-366-english-localization-ai-facing-and-shared-helpers.md) |
 | 4.367 桌面端多会话并发压力收口与进程级健壮性（多会话事件按会话合批为单次 `set()` + 每会话单次 `applyOpsTolerant` · 总控台运行卡轻量投影 / 完成与中断卡摘要化去 pin · 侧栏 `liveWorkspaceIdSet` / `liveProjectKeySet` 与 `useBackgroundRunningIds` 引用缓存 · 主进程 `tryFoldTailAppend` O(1) 尾段追加 · OMP 内置 MCP `in-process` 直调零子进程 · 主窗崩溃留痕 + 有界自愈、POSIX `SIGTERM` 跳过确认、DSH 连接关闭竞态，契约 757/758） | [04-367-desktop-multisession-pressure-and-crash-resilience.md](04-367-desktop-multisession-pressure-and-crash-resilience.md) |
+| 4.368 用量计时权威化（`GenTiming` 显式「已计时 / 未计时」+ `UsageTimingProfile` 8 引擎能力声明 · K3 `UsageKernel` token 与时长同槽、子代理批量原子入账 · 检查点/回退台账两个具名构造入口与 `genMs` / `untimedOutput` / `wallMs` 落盘 · 面板加性三元组 `(genMs, rateMs, rateOutput)` 同集合速率守卫（覆盖率 <50% 显示 `—`）· `splitTurnDurations` 恒用实测工具并集 + `otherMs` 残差 · XAgent retask/交接跨代计时 · 双端投影补 `toolCallId` / `resolvedAt` / `toolCalls` · G1–G8 门禁 + 契约 215/251/376/391/412 由弱绑定升强绑定） | [04-368-usage-timing-co-slot-and-rate-scope-closure.md](04-368-usage-timing-co-slot-and-rate-scope-closure.md) |

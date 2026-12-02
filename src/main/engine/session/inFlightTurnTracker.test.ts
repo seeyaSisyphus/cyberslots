@@ -77,7 +77,9 @@ describe('InFlightTurnTracker', () => {
       outputTokens: 20,
       cachedInputTokens: 10,
       contextUsed: 500,
-      durationMs: 300,
+      mainGenMs: 200,
+      subagentGenMs: 100,
+      untimedOutputTokens: 5,
       toolCalls: 2,
       byModel: [{ model: 'm', inputTokens: 100, outputTokens: 20, cachedInputTokens: 10, calls: 1 }],
     });
@@ -87,13 +89,16 @@ describe('InFlightTurnTracker', () => {
       outputTokens: 20,
       cachedInputTokens: 10,
       contextUsed: 500,
-      durationMs: 300,
+      mainGenMs: 200,
+      subagentGenMs: 100,
+      untimedOutputTokens: 5,
       toolCalls: 2,
       byModel: [{ model: 'm', inputTokens: 100, outputTokens: 20, cachedInputTokens: 10, calls: 1 }],
     });
     expect(sameCheckpointSig(undefined, a)).toBe(false);
     expect(sameCheckpointSig(a, b)).toBe(true);
-    expect(sameCheckpointSig(a, { ...b, durationMs: 350 })).toBe(false);
+    expect(sameCheckpointSig(a, { ...b, genMs: 350 })).toBe(false);
+    expect(sameCheckpointSig(a, { ...b, untimedOutputTokens: 10 })).toBe(false);
     expect(sameCheckpointSig(a, { ...b, toolCalls: 3 })).toBe(false);
   });
 });

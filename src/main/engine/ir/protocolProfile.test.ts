@@ -122,7 +122,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     const samples = [
       { kind: 'bg.evidence', action: 'dispatched', key: 'bg-1', atMs: 100 },
       { kind: 'turn.signal', phase: 'turn-finished', turnId: 1, stopReason: 'end_turn', origin: 'user', atMs: 200 },
-      { kind: 'usage.sample', lane: 'main-step', raw: { input: 10, output: 5 }, atMs: 300 },
+      { kind: 'usage.sample', lane: 'main-step', timing: { genMs: 100 }, raw: { input: 10, output: 5 }, atMs: 300 },
       { kind: 'compaction.signal', phase: 'started', compactionId: 'c1', atMs: 400 },
       { kind: 'retry.signal', phase: 'scheduled', retryId: 'r1', attempt: 1, maxAttempts: 3, atMs: 500 },
       { kind: 'question.signal', phase: 'requested', flowId: 'q1', turnId: 1, atMs: 600 },
@@ -133,8 +133,26 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     for (const sample of samples) {
       expect(validateEvidenceFrame(sample)).toEqual({ ok: true });
     }
+    expect(validateEvidenceFrame({ kind: 'usage.sample', lane: 'context-pressure', used: 10, size: 100 }).ok).toBe(true);
+    expect(validateEvidenceFrame({ kind: 'usage.sample', lane: 'approx-chars', chars: 42 }).ok).toBe(true);
+    expect(validateEvidenceFrame({ kind: 'usage.sample', lane: 'subagent', timing: { genMs: 50 }, samples: [] }).ok).toBe(true);
+
     expect(validateEvidenceFrame({ kind: 'subagent.signal', phase: 'opened', toolCallId: '' }).ok).toBe(false);
     expect(validateEvidenceFrame({ kind: 'turn.signal', phase: 'activity', atMs: Number.NaN }).ok).toBe(false);
+    // 计费 lane 缺席或畸形 timing、以及非计费 lane 夹带 timing 必须被拒绝
+    for (const lane of ['main-step', 'main-cumulative', 'subagent', 'background-pool'] as const) {
+      expect(validateEvidenceFrame({ kind: 'usage.sample', lane, raw: { input: 1, output: 1 } }).ok).toBe(false);
+      expect(validateEvidenceFrame({ kind: 'usage.sample', lane, timing: { genMs: Number.NaN } }).ok).toBe(false);
+      expect(validateEvidenceFrame({ kind: 'usage.sample', lane, timing: { genMs: -1 } }).ok).toBe(false);
+      expect(validateEvidenceFrame({ kind: 'usage.sample', lane, timing: { untimed: 'invalid' } }).ok).toBe(false);
+      expect(validateEvidenceFrame({ kind: 'usage.sample', lane, timing: { genMs: 10, untimed: 'n/a' } }).ok).toBe(false);
+    }
+    expect(
+      validateEvidenceFrame({ kind: 'usage.sample', lane: 'context-pressure', used: 10, timing: { untimed: 'n/a' } }).ok,
+    ).toBe(false);
+    expect(
+      validateEvidenceFrame({ kind: 'usage.sample', lane: 'approx-chars', chars: 10, timing: { genMs: 5 } }).ok,
+    ).toBe(false);
   });
 
   it('ShadowDualRunComparator filters conclusion subsequences per kernel with injected clock', () => {
@@ -203,6 +221,22 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     }
   });
 
+  it('declares UsageTimingProfile on all 8 plugins matching P0 capabilities', () => {
+    const expected = {
+      omp: { main: 'per-call', subagent: 'transcript-clock' },
+      opencode: { main: 'none', subagent: 'step-boundary' },
+      codex: { main: 'wall-minus-busy', subagent: 'none' },
+      pi: { main: 'per-call', subagent: 'none' },
+      claude: { main: 'none', subagent: 'none' },
+      kimi: { main: 'none', subagent: 'none' },
+      dsh: { main: 'none', subagent: 'none' },
+      antigravity: { main: 'none', subagent: 'transcript-clock' },
+    } as const;
+    for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
+      expect(resolvePluginProtocolProfile(id)?.usage.timing, `${id}.usage.timing`).toEqual(expected[id]);
+    }
+  });
+
   it('keeps every adapter fallback profile identical to its plugin profile', () => {
     for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
       const plugin = resolvePluginProtocolProfile(id);
@@ -220,7 +254,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     const budgets = new Map([
       ['BackgroundKernelProfile', 9],
       ['TurnSettlementKernelProfile', 13],
-      ['UsageKernelProfile', 6],
+      ['UsageKernelProfile', 7],
       ['CompactionKernelProfile', 14],
       ['RetryKernelProfile', 11],
       ['QuestionKernelProfile', 7],

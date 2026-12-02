@@ -144,7 +144,8 @@ describe('SessionManager 在途兜底记账', () => {
     await flushLedger(sm);
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ turnId: 3, input: 55, output: 66, calls: 2, outputDurationMs: 12_345 });
+    expect(rows[0]).toMatchObject({ turnId: 3, input: 55, output: 66, calls: 2, untimedOutput: 66 });
+    expect('outputDurationMs' in rows[0]!).toBe(false);
   });
 
   it('★ claude 台账行带 usageRepaired 标（写路径闭合，P0 同病）', async () => {
@@ -423,7 +424,8 @@ describe('SessionManager 在途兜底记账', () => {
     // 明细行名忠实于引擎上报（`gateway/` 供应商前缀保留）—— 归一裸名只用于查费率。
     expect(cost.byModel.find((m) => m.model === 'gateway/deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
     // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
-    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
+    expect(cost.ledger).toMatchObject({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
+    expect(cost.ledger.wallMs).toBeGreaterThanOrEqual(0);
     expect(cost.costPartial).toBe(false);
   });
 
@@ -1075,7 +1077,7 @@ describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', 
     const sumIn = (c: { byModel: Array<{ input: number }> }): number => c.byModel.reduce((a, m) => a + m.input, 0);
     const cost = sm.sessionUsageCost('child');
     expect(sumIn(cost)).toBe(300_388); // 只算子会话自己的回合
-    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
+    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0, wallMs: 0 });
     // 父会话不受影响：仍是它自己的两个回合
     const parent = sm.sessionUsageCost('parent');
     expect(sumIn(parent)).toBe(11_000_000);
@@ -1400,7 +1402,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     // 消费点①：全局统计聚合。
     expect(statsOf(sm).totals.inputTokens).toBe(204_951);
     // 消费点②：会话费用条（台账行并入 ledger 合计）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0, wallMs: 0 });
   });
 
   it('★ 幂等与不覆盖：取出即空（第二次不建行）；两次真冲账各成一行（ts 单调）', async () => {
@@ -1564,7 +1566,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
     // 消费点①：会话费用条 —— 台账行照常并入（没被当幻影剔掉）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0, wallMs: 0 });
     // 消费点②：全局统计聚合 —— 权威行 + 冲账行**各自计一次**（它们是两笔真实消耗：
     // 一个来自父会话的回合，一个来自后台子代理；五元组相同纯属本用例刻意构造）。
     expect(statsOf(sm).totals.inputTokens).toBe(600);
@@ -1583,8 +1585,8 @@ describe('SessionManager 未入账后台用量冲账', () => {
   });
 });
 
-describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-10-16）', () => {
-  it('lossy 终账：outputDurationMs 独立落台账，rate 不认 genMs', async () => {
+describe('genMs（同槽模型流时长与未计时下行）入账链（契约 412 扩面，2026-10-16）', () => {
+  it('lossy 终账：genMs 与 untimedOutputTokens 独立落台账并精确约束 rate', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
     track(sm, 's1', { type: 'turn.started', turnId: 5 });
@@ -1592,30 +1594,70 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
       type: 'turn.ended',
       turnId: 5,
       stopReason: 'error',
-      outputDurationMs: 4_500,
-      usage: { inputTokens: 100, outputTokens: 50, apiCalls: 2, durationMs: 45_000 },
+      durationMs: 50_000,
+      usage: { inputTokens: 100, outputTokens: 50, apiCalls: 2, genMs: 45_000, untimedOutputTokens: 20 },
     });
     await flushLedger(sm);
-    expect(checkpointRows(sm, 's1')[0]).toMatchObject({ genMs: 45_000, outputDurationMs: 4_500 });
-    expect(sm.sessionUsageCost('s1').ledger).toMatchObject({ genMs: 45_000, rateMs: 4_500, rateOutput: 50 });
+    expect(checkpointRows(sm, 's1')[0]).toMatchObject({ genMs: 45_000, wallMs: 50_000, untimedOutput: 20 });
+    expect(sm.sessionUsageCost('s1').ledger).toMatchObject({
+      genMs: 45_000,
+      wallMs: 50_000,
+      rateMs: 45_000,
+      rateOutput: 30,
+    });
   });
 
-  it('快照只有生成/墙钟时长时保留 genMs，但速率样本显式为 0', async () => {
+  it('快照只有 genMs 且 untimedOutputTokens=output 时保留 genMs，速率样本显式为 0；已计时快照正常进速率', async () => {
     const sm = makeSM();
     const holder = {
-      value: { inputTokens: 70, outputTokens: 80, cachedInputTokens: 0, apiCalls: 2, durationMs: 8_000 } as InFlightUsageSnapshot,
+      value: {
+        inputTokens: 70,
+        outputTokens: 80,
+        cachedInputTokens: 0,
+        apiCalls: 2,
+        subagentGenMs: 8_000,
+        untimedOutputTokens: 80,
+      } as InFlightUsageSnapshot,
     };
     injectSession(sm, 's1', 'omp', stubAdapter(holder));
     track(sm, 's1', { type: 'turn.started', turnId: 6 });
     track(sm, 's1', { type: 'turn.ended', turnId: 6, stopReason: 'error' });
     await flushLedger(sm);
-    expect(checkpointRows(sm, 's1')[0]!.genMs).toBe(8_000);
+    expect(checkpointRows(sm, 's1')[0]).toMatchObject({ genMs: 8_000, untimedOutput: 80 });
     expect(sm.sessionUsageCost('s1').ledger).toMatchObject({ genMs: 8_000, rateMs: 0, rateOutput: 0 });
+
+    const sm2 = makeSM();
+    injectSession(
+      sm2,
+      's2',
+      'omp',
+      stubAdapter({
+        value: {
+          inputTokens: 70,
+          outputTokens: 80,
+          cachedInputTokens: 0,
+          apiCalls: 2,
+          mainGenMs: 4_000,
+        } as InFlightUsageSnapshot,
+      }),
+    );
+    track(sm2, 's2', { type: 'turn.started', turnId: 7 });
+    track(sm2, 's2', { type: 'turn.ended', turnId: 7, stopReason: 'error' });
+    await flushLedger(sm2);
+    expect(checkpointRows(sm2, 's2')[0]!.genMs).toBe(4_000);
+    expect(checkpointRows(sm2, 's2')[0]!.untimedOutput).toBeUndefined();
+    expect(sm2.sessionUsageCost('s2').ledger).toMatchObject({ genMs: 4_000, rateMs: 4_000, rateOutput: 80 });
   });
 
-  it('后台冲账：携带池 durationMs 只进 LLM 耗时，不拼出纯输出速率', async () => {
+  it('后台冲账：携带池 genMs 与 untimedOutputTokens 不把未计时输出拼进速率', async () => {
     const sm = makeSM();
-    let pending: UsageInfo | undefined = { inputTokens: 100, outputTokens: 50, apiCalls: 1, durationMs: 12_000 };
+    let pending: UsageInfo | undefined = {
+      inputTokens: 100,
+      outputTokens: 50,
+      apiCalls: 1,
+      genMs: 12_000,
+      untimedOutputTokens: 50,
+    };
     const adapter = makeFakeEngineAdapter({
       takeBackgroundUsage: () => {
         const u = pending;
@@ -1628,7 +1670,7 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     await flushLedger(sm);
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.genMs).toBe(12_000);
+    expect(rows[0]).toMatchObject({ genMs: 12_000, untimedOutput: 50 });
     expect(sm.sessionUsageCost('s1').ledger).toMatchObject({ genMs: 12_000, rateMs: 0, rateOutput: 0 });
   });
 
@@ -1636,7 +1678,7 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     const sm = makeSM();
     const pending: UsageInfo[] = [
       { inputTokens: 100, outputTokens: 50, apiCalls: 1 },
-      { inputTokens: 0, outputTokens: 0, apiCalls: 0, durationMs: 12_000 },
+      { inputTokens: 0, outputTokens: 0, apiCalls: 0, genMs: 12_000 },
     ];
     const adapter = makeFakeEngineAdapter({
       takeBackgroundUsage: () => pending.shift(),
@@ -1652,7 +1694,7 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     const totals = mergeSessionUsageTotals(summarizeMessages([]), { ledger });
     expect(totals.output).toBe(50);
     expect(totals.genMs).toBe(12_000);
-    expect(totals.tokensPerSec).toBe(50 / 12);
+    expect(totals.tokensPerSec).toBeUndefined();
   });
 
   it('赛马归并：角色会话 genMs（父级 llmMs + 派生流时长）并入宿主 race.genMs', () => {
@@ -1696,7 +1738,6 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     expect(cost.race).toMatchObject({ rateMs: 11_000, rateOutput: 200 });
     // 宿主自身无时长字段：台账段与赛马段之外的存量不受影响（零影响口径）。
     expect(cost.ledger.genMs).toBe(0);
-    expect(cost.backfillGenMs).toBeUndefined();
   });
 
 });

@@ -97,6 +97,10 @@ export type PiDecodedEventInbound =
       readonly stopReason?: string;
       readonly errorMessage?: string;
       readonly rawStopReason?: string;
+      readonly durationMs?: number;
+      readonly responseId?: string;
+      readonly messageId?: string;
+      readonly timestamp?: number;
     }
   | {
       readonly kind: 'tool_execution_start';
@@ -222,6 +226,14 @@ export function decodePiEventInbound(
       const rawModel = typeof msg?.model === 'string' ? msg.model : undefined;
       const messageModel =
         explicitModel || (rawProvider && rawModel ? `${rawProvider}/${rawModel}` : rawModel || ctx.fallbackModel);
+      const durationMs =
+        isAssistant && typeof msg?.durationMs === 'number' && Number.isFinite(msg.durationMs) && msg.durationMs > 0
+          ? msg.durationMs
+          : undefined;
+      const responseId = isAssistant && typeof msg?.responseId === 'string' && msg.responseId ? msg.responseId : undefined;
+      const messageId = isAssistant && typeof msg?.id === 'string' && msg.id ? msg.id : undefined;
+      const timestamp =
+        isAssistant && typeof msg?.timestamp === 'number' && Number.isFinite(msg.timestamp) ? msg.timestamp : undefined;
       event = {
         kind: 'message_end',
         isAssistant,
@@ -235,6 +247,10 @@ export function decodePiEventInbound(
         stopReason: typeof msg?.stopReason === 'string' ? msg.stopReason : undefined,
         errorMessage: typeof msg?.errorMessage === 'string' && msg.errorMessage ? msg.errorMessage : undefined,
         rawStopReason: typeof msg?.rawStopReason === 'string' ? msg.rawStopReason : undefined,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(responseId !== undefined ? { responseId } : {}),
+        ...(messageId !== undefined ? { messageId } : {}),
+        ...(timestamp !== undefined ? { timestamp } : {}),
       };
       break;
     }

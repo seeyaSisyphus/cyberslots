@@ -1233,6 +1233,7 @@
     "type": "permission.resolved"
   },
   {
+    "apiDurationMs": 1632,
     "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
@@ -1251,7 +1252,9 @@
       "cachedInputTokens": 4736,
       "contextMax": 200000,
       "contextUsed": 6137,
+      "genMs": 1632,
       "inputTokens": 5898,
+      "mainGenMs": 1632,
       "outputTokens": 239,
       "totalTokens": 6137
     }

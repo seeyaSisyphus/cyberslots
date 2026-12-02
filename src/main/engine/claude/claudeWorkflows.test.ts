@@ -25,7 +25,6 @@ function setup() {
   });
   const backgroundUsage = new TurnUsageAccumulator();
   const settled = new Set<string>();
-  let bgDurationMs = 0;
   const workflows = new ClaudeWorkflows({
     toolCards: kernel.toolCards,
     backgroundUsage,
@@ -38,16 +37,13 @@ function setup() {
     revokeBackground: vi.fn(),
     isBackgroundAlive: () => true,
     onMonitorSettled: vi.fn(),
-    addBackgroundDurationMs: (ms) => {
-      bgDurationMs += ms;
-    },
   });
-  return { workflows, events, backgroundUsage, settled, getBgDurationMs: () => bgDurationMs };
+  return { workflows, events, backgroundUsage, settled };
 }
 
 describe('ClaudeWorkflows', () => {
   it('tracks workflow phases, agents, authoritative title, and background calls on notification', () => {
-    const { workflows, events, backgroundUsage, settled, getBgDurationMs } = setup();
+    const { workflows, events, backgroundUsage, settled } = setup();
     workflows.ensureWorkflowView('wf-tool-1', 'Workflow');
     workflows.handleWorkflowTaskStarted(
       decodeSystemSub('task_started', {
@@ -77,8 +73,9 @@ describe('ClaudeWorkflows', () => {
     );
 
     expect(settled.has('wf-tool-1')).toBe(true);
-    expect(getBgDurationMs()).toBe(4200);
-    expect(backgroundUsage.finish()?.apiCalls).toBe(3);
+    const bgFinished = backgroundUsage.finish();
+    expect(bgFinished?.apiCalls).toBe(3);
+    expect(bgFinished?.genMs).toBeUndefined();
     const last = events.filter((e) => e.type === 'tool.upsert').at(-1);
     expect(last && 'title' in last ? last.title : '').toBe('Audit Codebase');
   });

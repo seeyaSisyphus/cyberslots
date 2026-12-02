@@ -294,13 +294,13 @@ export class ClaudeResultRouter {
           for (const seg of postSettle.byModel) {
             this.host.subagents.backgroundUsage.add(
               breakdownOf(seg.inputTokens, seg.cachedInputTokens ?? 0, seg.outputTokens),
-              { calls: seg.calls ?? 0, model: seg.model },
+              { calls: seg.calls ?? 0, model: seg.model, timing: { untimed: 'engine-no-signal' } },
             );
           }
         } else {
           this.host.subagents.backgroundUsage.add(
             breakdownOf(postSettle.inputTokens ?? 0, postSettle.cachedInputTokens ?? 0, postSettle.outputTokens ?? 0),
-            { calls: postSettle.apiCalls ?? 0 },
+            { calls: postSettle.apiCalls ?? 0, timing: { untimed: 'engine-no-signal' } },
           );
         }
       }

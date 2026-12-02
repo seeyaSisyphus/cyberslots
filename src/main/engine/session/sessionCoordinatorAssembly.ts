@@ -209,22 +209,6 @@ export interface SessionCoordinatorAssemblyDeps {
   notifyTaskComplete: (meta: SessionMeta) => void;
   flushBackgroundUsage: (sessionId: string, adapter?: FacetedEngineAdapter) => void;
   checkpointInFlightUsage: (sessionId: string, adapter?: FacetedEngineAdapter) => void;
-  checkpointRow: (
-    turnId: UsageRow['turnId'],
-    model: string,
-    apiCalls: number,
-    input: number,
-    output: number,
-    cached: number,
-    contextUsed: UsageRow['contextUsed'],
-    ts: number,
-    engine?: UsageRow['engine'],
-    byModel?: UsageRow['byModel'],
-    durationMs?: number,
-    toolCalls?: number,
-    outputDurationMs?: number,
-    checkpointSource?: UsageRow['checkpointSource'],
-  ) => UsageRow;
   ownUsageCost: (sessionId: string) => ReturnType<SessionUsageRuntimeCoordinator['ownUsageCost']>;
   bgTasksFor: (sessionId: string) => BackgroundTaskRegistry | undefined;
   resetEngineBgTasks: (s: LiveSession) => void;
@@ -855,7 +839,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       startupFacts ? deps.sessionMaxTurnId(sessionId, startupFacts) : 0,
     flushBackgroundUsage: deps.flushBackgroundUsage,
     checkpointInFlightUsage: deps.checkpointInFlightUsage,
-    checkpointRow: deps.checkpointRow,
+    checkpointAllInFlight: () => usageRuntimeCoordinator.checkpointAllInFlight(),
     flushBatch: deps.flushBatch,
     persistMetas: deps.persistMetas,
     persistMetasNow: deps.persistMetasNow,

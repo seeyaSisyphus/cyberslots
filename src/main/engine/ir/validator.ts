@@ -52,6 +52,30 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
     case 'turn.ended':
       if (!isFiniteNum(f.turnId)) errors.push('turn.ended 缺少有限数值 turnId');
       if (!isNonEmptyStr(f.stopReason)) errors.push('turn.ended 缺少 stopReason');
+      if (f.durationMs !== undefined && (!isFiniteNum(f.durationMs) || f.durationMs < 0)) {
+        errors.push('turn.ended.durationMs 必须是非负有限数');
+      }
+      if (f.apiDurationMs !== undefined && (!isFiniteNum(f.apiDurationMs) || f.apiDurationMs < 0)) {
+        errors.push('turn.ended.apiDurationMs 必须是非负有限数');
+      }
+      if (f.outputDurationMs !== undefined && (!isFiniteNum(f.outputDurationMs) || f.outputDurationMs < 0)) {
+        errors.push('turn.ended.outputDurationMs 必须是非负有限数');
+      }
+      if (f.subagentDurationMs !== undefined && (!isFiniteNum(f.subagentDurationMs) || f.subagentDurationMs < 0)) {
+        errors.push('turn.ended.subagentDurationMs 必须是非负有限数');
+      }
+      if (f.usage !== undefined) {
+        if (!isPlainRecord(f.usage)) {
+          errors.push('turn.ended.usage 必须是对象');
+        } else {
+          for (const key of ['genMs', 'mainGenMs', 'subagentGenMs', 'untimedOutputTokens', 'untimedSubagentOutputTokens'] as const) {
+            const val = (f.usage as Record<string, unknown>)[key];
+            if (val !== undefined && (!isFiniteNum(val) || val < 0)) {
+              errors.push(`turn.ended.usage.${key} 必须是非负有限数`);
+            }
+          }
+        }
+      }
       break;
     case 'user.echo':
       if (!isFiniteNum(f.turnId)) errors.push('user.echo 缺少有限数值 turnId');
@@ -151,6 +175,9 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
       if (!isFiniteNum(f.size) || f.size < 0) errors.push('usage.update.size 必须是非负有限数');
       break;
     case 'usage.subagent-duration':
+      if (f.turnId !== undefined && !isFiniteNum(f.turnId)) {
+        errors.push('usage.subagent-duration.turnId 必须是有限数');
+      }
       if (!isFiniteNum(f.durationMs) || f.durationMs < 0) {
         errors.push('usage.subagent-duration.durationMs 必须是非负有限数');
       }

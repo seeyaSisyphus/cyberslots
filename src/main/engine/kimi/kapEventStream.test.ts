@@ -45,7 +45,7 @@ function createEventStreamHarness(pipeline?: EngineSessionPipeline) {
     markSubagentHistoryReady: () => undefined,
     applyTaskFrame: () => undefined,
     applyTaskList: () => undefined,
-    addStepUsage: (u, opts, turnId) => stream.addStepUsage(u, opts, turnId),
+    addSubagentStepUsage: (u, opts, turnId) => stream.addSubagentStepUsage(u, opts, turnId),
   };
   const subagentEvents = new KapSubagentEvents(subHost);
 

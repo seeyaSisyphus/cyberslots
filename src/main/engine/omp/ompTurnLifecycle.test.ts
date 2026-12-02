@@ -23,7 +23,9 @@ function setup() {
     emit: (e) => events.push(e),
     toolCardOptions: { getCwd: () => '/tmp/project', settled: settledTools },
   });
-  const turnUsage = new TurnUsageAccumulator();
+  const turnUsage = new TurnUsageAccumulator({
+    emit: (frame) => kernel.applyIntent(frame),
+  });
   const bgLedger = new BackgroundLedger({ emit: () => {}, log: () => {} }, { pendingChannel: false });
   const turnWatchdog = new TurnWatchdog(() => 5, () => {}, () => {});
   const approvalMode = new OmpApprovalMode('default', {
@@ -48,7 +50,6 @@ function setup() {
     isSessionSettled: () => false,
     emitSubagentStream: (k, f) => coord.onSubagentStream(k, f),
     emitSubagentCard: (v, x) => coord.emitSubagentCard(v, x),
-    emitSubagentDuration: () => {},
   });
   const background = new OmpBackgroundJobs({
     bgLedger,
@@ -130,7 +131,7 @@ function setup() {
     refreshContextUsage: async () => undefined,
   });
 
-  return { tl, kernel, events, bgLedger };
+  return { tl, kernel, events, bgLedger, turnUsage, batch };
 }
 
 describe('OmpTurnLifecycle', () => {
@@ -330,5 +331,150 @@ describe('OmpTurnLifecycle', () => {
       tl.onTodoReminder({ type: 'todo_reminder', todos: [] });
       expect(events.some((e) => e.type === 'text.continued')).toBe(false);
     }
+  });
+
+  it('accumulates per-call message_end.duration across steps, deduplicates replays, and ignores onTurnEnd duration', () => {
+    const { tl, events } = setup();
+    tl.openTurn(true);
+
+    // Step 1 assistant message_end
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'm1',
+      message: {
+        role: 'assistant',
+        responseId: 'resp-1',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        duration: 1_200,
+        usage: { input: 100, output: 40, cacheRead: 20, cacheWrite: 0 },
+      },
+    });
+
+    // Duplicate replay with same responseId should NOT double-count tokens or duration
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'm1-dup',
+      message: {
+        role: 'assistant',
+        responseId: 'resp-1',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        duration: 1_200,
+        usage: { input: 100, output: 40, cacheRead: 20, cacheWrite: 0 },
+      },
+    });
+
+    // toolResult duration must be ignored
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'tool-1',
+      message: {
+        role: 'toolResult',
+        duration: 9_999,
+      },
+    });
+
+    // Step 2 assistant message_end (different responseId)
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'm2',
+      message: {
+        role: 'assistant',
+        responseId: 'resp-2',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        duration: 800,
+        usage: { input: 150, output: 60, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+
+    // onTurnEnd with last message duration must NOT overwrite accumulated mainGenMs (1200 + 800 = 2000)
+    tl.onTurnEnd({
+      type: 'turn_end',
+      message: { role: 'assistant', duration: 800 },
+    });
+
+    tl.settleTurn('end_turn', { backgroundPending: false });
+    const ended = events.find((e) => e.type === 'turn.ended');
+    expect(ended).toMatchObject({
+      type: 'turn.ended',
+      turnId: 1,
+      apiDurationMs: 2_000,
+      usage: {
+        inputTokens: 270,
+        outputTokens: 100,
+        apiCalls: 2,
+        mainGenMs: 2_000,
+        genMs: 2_000,
+      },
+    });
+  });
+
+  it('credits zero-token aborted message_end duration and separates subagentGenMs from apiDurationMs', () => {
+    const { tl, events, batch } = setup();
+    tl.openTurn(true);
+
+    // Zero-token aborted call with measured duration
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'm-abort',
+      message: {
+        role: 'assistant',
+        responseId: 'resp-abort',
+        stopReason: 'aborted',
+        duration: 650,
+      },
+    });
+
+    // Subagent batch harvested during open turn 1
+    vi.spyOn(batch.subagentUsage, 'harvestByTurn').mockReturnValueOnce([
+      {
+        turnId: 1,
+        samples: [{ model: 'anthropic/claude-haiku', breakdown: { inputTokens: 50, outputTokens: 25, cachedInputTokens: 0 }, calls: 1 }],
+        durationMs: 1_500,
+      },
+    ]);
+    batch.harvestSubagentUsage();
+
+    expect(events).toContainEqual({ type: 'usage.subagent-duration', turnId: 1, durationMs: 1_500 });
+
+    tl.settleTurn('aborted', { backgroundPending: false });
+    const ended = events.find((e) => e.type === 'turn.ended') as Extract<EngineEvent, { type: 'turn.ended' }> | undefined;
+    expect(ended).toMatchObject({
+      type: 'turn.ended',
+      turnId: 1,
+      apiDurationMs: 650,
+      subagentDurationMs: 1_500,
+      usage: {
+        inputTokens: 50,
+        outputTokens: 25,
+        apiCalls: 2,
+        mainGenMs: 650,
+        subagentGenMs: 1_500,
+        genMs: 2_150,
+      },
+    });
+  });
+
+  it('routes late message_end with no activeTurn into background pool instead of root slot', () => {
+    const { tl, turnUsage } = setup();
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'late-msg-1',
+      message: {
+        role: 'assistant',
+        responseId: 'resp-late',
+        duration: 900,
+        usage: { input: 40, output: 15, cacheRead: 10, cacheWrite: 0 },
+      },
+    });
+    expect(turnUsage.takeBackground()).toMatchObject({
+      inputTokens: 50,
+      cachedInputTokens: 10,
+      outputTokens: 15,
+      apiCalls: 1,
+      genMs: 900,
+    });
   });
 });

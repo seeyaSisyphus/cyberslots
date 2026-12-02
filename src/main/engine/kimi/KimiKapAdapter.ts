@@ -514,7 +514,7 @@ export class KimiKapAdapter
       applyTaskFrame: (task, meta) => this.transcriptIngress.applyTaskFrame(task, meta),
       applyTaskList: (ownerAgentId, entries, rejected) =>
         this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected),
-      addStepUsage: (u, opts, turnId) => this.eventStream.addStepUsage(u, opts, turnId),
+      addSubagentStepUsage: (u, opts, turnId) => this.eventStream.addSubagentStepUsage(u, opts, turnId),
       backgroundProfile: this.pipeline.profile.background,
       subagentCardProfile: this.pipeline.profile.subagentCard,
     });

@@ -59,7 +59,7 @@ const DEFAULT_OMP_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { QuestionSettleReason } from '../lifecycle/questionFlowController';
 import { buildToolContent } from '../toolCard';
-import type { TurnUsageAccumulator } from '../turnUsage';
+import { bucketsToBreakdown, type TurnUsageAccumulator } from '../turnUsage';
 import type { TurnWatchdog } from '../turnWatchdog';
 import type { OmpApprovalMode } from './approvalMode';
 import { ompAudit } from './identity';
@@ -149,7 +149,7 @@ export class OmpTurnLifecycle {
   private turnTextSinceTool = '';
   private readonly turnToolCallIds = new Set<string>();
   private turnFailure: TurnFailure | undefined;
-  private turnDurationObservedMs: number | undefined;
+  private readonly seenUsageKeys = new Set<string>();
   private readonly toolPlaceholders: OmpToolPlaceholderFilter;
 
   get turnId(): number {
@@ -256,7 +256,7 @@ export class OmpTurnLifecycle {
     this.turnTextSinceTool = '';
     this.turnToolCallIds.clear();
     this.turnFailure = undefined;
-    this.turnDurationObservedMs = undefined;
+    this.seenUsageKeys.clear();
     this.activeBackgroundPending = false;
     this.lastCompletedStopMessage = undefined;
     let id: number;
@@ -317,8 +317,9 @@ export class OmpTurnLifecycle {
       return;
     }
     this.toolPlaceholders.end(this.turnId, message);
-    this.promoteNarration(this.turnId, str(frame.messageId), message);
-    this.accountUsage(message);
+    const frameMessageId = str(frame.messageId);
+    this.promoteNarration(this.turnId, frameMessageId, message);
+    this.accountUsage(message, frameMessageId);
     void this.host.refreshContextUsage(undefined);
     const stopReason = str(message.stopReason);
     const hasError = stopReason === 'error' || num(message.errorStatus) !== undefined;
@@ -475,8 +476,6 @@ export class OmpTurnLifecycle {
   onTurnEnd(frame: OmpFrame): void {
     const message = extractOmpMessageFields(frame);
     if (!message || message.role !== 'assistant') return;
-    const duration = num(message.duration);
-    if (duration !== undefined) this.turnDurationObservedMs = duration;
     if (this.activeTurn) this.host.notifySteerBoundary?.();
   }
 
@@ -634,7 +633,7 @@ export class OmpTurnLifecycle {
       stopReason: finalStop,
       ...(usage ? { usage } : {}),
       durationMs,
-      ...(this.turnDurationObservedMs !== undefined ? { apiDurationMs: this.turnDurationObservedMs } : {}),
+      ...(usage?.mainGenMs !== undefined && usage.mainGenMs > 0 ? { apiDurationMs: usage.mainGenMs } : {}),
       ...(bgPending ? { backgroundPending: true } : {}),
       ...(extra.backgroundKind !== undefined ? { backgroundKind: extra.backgroundKind } : {}),
       ...(extra.emitIdle !== undefined ? { emitIdle: extra.emitIdle } : {}),
@@ -741,21 +740,63 @@ export class OmpTurnLifecycle {
     this.host.batch.harvestSubagentUsage();
   }
 
-  private accountUsage(message: Record<string, unknown>): void {
+  private accountUsage(message: Record<string, unknown>, frameMessageId?: string): void {
+    const role = str(message.role);
+    if (role && role !== 'assistant') return;
+    const responseId = str(message.responseId);
+    const msgId = frameMessageId ?? str(message.id);
+    const ts = num(message.timestamp);
+    const dedupKey = responseId
+      ? `resp:${responseId}`
+      : msgId
+        ? `id:${msgId}`
+        : ts !== undefined
+          ? `ts:${ts}`
+          : undefined;
     const usage = extractOmpUsageFields(message);
-    if (!usage) return;
+    const rawDuration = num(message.duration);
+    const durationMs = rawDuration !== undefined && rawDuration > 0 ? rawDuration : undefined;
+    if (!usage && durationMs === undefined) return;
+    if (dedupKey) {
+      if (this.seenUsageKeys.has(dedupKey)) return;
+      this.seenUsageKeys.add(dedupKey);
+    }
     const provider = str(message.provider);
     const model = str(message.model);
     const modelKey = provider && model ? `${provider}/${model}` : model;
-    this.host.turnUsage.addRaw(
-      {
-        input: num(usage.input),
-        cacheRead: num(usage.cacheRead),
-        cacheWrite: num(usage.cacheWrite),
-        output: num(usage.output),
-      },
-      { calls: 1, ...(modelKey ? { model: modelKey } : {}), ...(this.activeTurn ? { turnId: this.activeTurn.id } : {}) },
-    );
+    const timing = durationMs !== undefined ? { genMs: durationMs } : { untimed: 'engine-no-signal' as const };
+    const modelOpt = modelKey ? { model: modelKey } : {};
+    if (!this.activeTurn) {
+      if (usage) {
+        const b = bucketsToBreakdown(
+          {
+            input: num(usage.input),
+            cacheRead: num(usage.cacheRead),
+            cacheWrite: num(usage.cacheWrite),
+            output: num(usage.output),
+          },
+          this.host.turnUsage.controller.currentProfile.rawInputIncludesCache,
+        );
+        this.host.turnUsage.addBackground(b, { calls: 1, ...modelOpt, timing });
+      } else if (durationMs !== undefined) {
+        this.host.turnUsage.addBackground(undefined, { calls: 1, ...modelOpt, timing });
+      }
+      return;
+    }
+    const turnOpt = { turnId: this.activeTurn.id };
+    if (usage) {
+      this.host.turnUsage.addRaw(
+        {
+          input: num(usage.input),
+          cacheRead: num(usage.cacheRead),
+          cacheWrite: num(usage.cacheWrite),
+          output: num(usage.output),
+        },
+        { calls: 1, ...modelOpt, ...turnOpt, timing },
+      );
+    } else if (durationMs !== undefined) {
+      this.host.turnUsage.add(undefined, { calls: 1, ...modelOpt, ...turnOpt, timing });
+    }
   }
 
   private takeToolTitle(toolCallId: string, candidate: string | undefined): string | undefined {

@@ -108,10 +108,13 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
     const facets: string[] = [];
     for (const m of SRC.matchAll(facet)) {
       const [, name, body] = m;
-      if (name === 'EngineAdapter' || name === 'InFlightUsageSnapshot') continue;
+      if (name === 'EngineAdapter') continue;
       expect(body, `facet ${name} 不得 extends EngineAdapter`).not.toMatch(/extends\s+EngineAdapter/);
       facets.push(name!);
     }
+    // 契约 202：InFlightUsageSnapshot 唯一真源收敛在 ir/usageKernel.ts，EngineAdapter.ts 只保留类型别名
+    expect(SRC).not.toMatch(/export interface InFlightUsageSnapshot\b/);
+    expect(SRC).toMatch(/export type InFlightUsageSnapshot = UsageInFlightSnapshot;/);
     // 至少有一个 facet 作为写法样板（`Continuable` 是首个）。
     expect(facets.length, '必须存在至少一个 facet interface 作为样板').toBeGreaterThan(0);
   });

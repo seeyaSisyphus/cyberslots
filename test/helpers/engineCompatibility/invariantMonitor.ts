@@ -20,6 +20,7 @@
  */
 import type { ToolTerminalSemantics } from '@shared/engineCapabilities';
 import type { EngineEvent, EngineId } from '@shared/types';
+import type { UsageTimingProfile } from '../../../src/main/engine/ir';
 
 import {
   createInvariantLedger,
@@ -51,6 +52,10 @@ export interface EngineInvariantMonitorOptions {
   engine?: EngineId;
   /** 显式帧语义声明（优先于按 engine 查 `TOOL_TERMINAL_SEMANTICS`）。 */
   toolTerminalSemantics?: ToolTerminalSemantics;
+  /** 用量计时画像覆盖（测试可注入）。 */
+  usageTimingProfile?: UsageTimingProfile;
+  /** 无虚拟时钟的录播线回放可跳过 `usage.timing-conservation`（录制 apiMs vs 瞬时 CPU 墙钟）。 */
+  skipTimingConservation?: boolean;
 }
 
 const TEST_SESSION_ID = 'engine-invariant-monitor';
@@ -68,6 +73,8 @@ export class EngineInvariantMonitor {
       retainViolations: true,
       dedupeByCode: false,
       checkUnknownEngineStructure: options.engine === undefined,
+      ...(options.usageTimingProfile === undefined ? {} : { usageTimingProfile: options.usageTimingProfile }),
+      ...(options.skipTimingConservation === true ? { checkTimingConservation: false } : {}),
     });
   }
 

@@ -25,7 +25,7 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
         { model: 'claude-3-7-sonnet', costUsd: 0.045, input: 12000, output: 1500, cached: 8000 },
         { model: 'deepseek-chat', costUsd: 0.007, input: 4000, output: 800, cached: 0 },
       ],
-      ledger: { calls: 1, input: 1000, output: 200, cached: 0, genMs: 0, toolCalls: 0 },
+      ledger: { calls: 1, input: 1000, output: 200, cached: 0, genMs: 0, toolCalls: 0, wallMs: 1500 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
 
@@ -98,14 +98,15 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('首 Token 响应');
     expect(host.textContent).toContain('平均响应');
     expect(host.textContent).toContain('LLM 耗时');
-    // 合并 output = 2100 自有 + 200 台账，genMs = 3.3s ⇒ 697.0 t/s。
-    expect(host.textContent).toContain('697.0 t/s');
-    expect(host.textContent).not.toContain('636.4 t/s');
+    // 台账 200 未计时不拉高速率：仅算已计时 2100 / 3.3s ⇒ 636.4 t/s（覆盖率 91.3% >= 50%）。
+    expect(host.textContent).toContain('636.4 t/s');
+    expect(host.textContent).not.toContain('697.0 t/s');
     expect(host.textContent).toContain('生成速率');
     expect(host.textContent).not.toMatch(/总 \d+/);
     expect(host.textContent).toContain('工具调用');
     expect(host.textContent).toContain('1 次');
     expect(host.textContent).toContain('墙钟合计');
+    expect(host.textContent).toContain('6s'); // 4.5s + 1.5s ledger.wallMs
     // 「LLM + 工具 ≤ 墙钟」hint 已删（fan-out 会话 genMs 按串行累加可超墙钟，
     // 不等号是伪约束 —— 契约 391；键已整体移除，复活即红）
     expect(host.textContent).not.toContain('≤');
@@ -198,7 +199,7 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
           costUsd: 1.5,
           costPartial: false,
           byModel: [],
-          ledger: { calls: 3, input: 900_000, output: 90_000, cached: 0, genMs: 0, toolCalls: 0 },
+          ledger: { calls: 3, input: 900_000, output: 500, cached: 0, genMs: 0, toolCalls: 0 },
           race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
         } satisfies SessionUsageCost;
       }
@@ -245,14 +246,14 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     host.remove();
   });
 
-  it('LLM 耗时与速率分母读 genMs（父级 + 派生流 + 台账）', async () => {
+  it('LLM 耗时与速率读统一三元组 (genMs, rateMs, rateOutput)（父级 + 派生流 + 台账）', async () => {
     // genMs = 本会话 3.3s + 派生流 4s + 台账 0.7s = 8s；
-    // 合并 output = 2300 ⇒ 287.5 t/s。
+    // 已计时 output = 2100 + 200 = 2300 ⇒ 287.5 t/s。
     vi.spyOn(client, 'call').mockResolvedValue({
       costUsd: 0.01,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 1, input: 1000, output: 200, cached: 0, genMs: 700, toolCalls: 0 },
+      ledger: { calls: 1, input: 1000, output: 200, cached: 0, genMs: 700, rateMs: 700, rateOutput: 200, toolCalls: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     } satisfies SessionUsageCost);
 
@@ -283,6 +284,45 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('8s'); // LLM 耗时 = genMs（退回 llmMs 的 3s 即红）
     expect(host.textContent).toContain('287.5 t/s'); // 2300 / 8s（退回 llmMs 得 697.0 即红）
     expect(host.textContent).not.toContain('697.0 t/s');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('有效计时覆盖率 < 50% 时隐藏生成速率，保留 LLM 耗时与墙钟合计', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue({
+      costUsd: 1.5,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 3, input: 900_000, output: 90_000, cached: 0, genMs: 0, toolCalls: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
+    } satisfies SessionUsageCost);
+
+    const messages: RemoteMessage[] = [
+      {
+        kind: 'turn_end',
+        id: 'te-low-cov',
+        turnId: 1,
+        stopReason: 'stop',
+        durationMs: 20_000,
+        apiDurationMs: 20_000,
+        usage: { inputTokens: 2_000, outputTokens: 1_000 },
+        createdAt: 60_000,
+      },
+    ];
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionUsageSheet open={true} onClose={vi.fn()} sessionId="s-lowcov" messages={messages} />);
+    });
+
+    expect(host.textContent).toContain('LLM 耗时');
+    expect(host.textContent).toContain('墙钟合计');
+    expect(host.textContent).not.toContain('生成速率');
+    expect(host.textContent).not.toContain('t/s');
 
     await act(async () => root.unmount());
     host.remove();

@@ -155,6 +155,47 @@ describe('TurnStats · 移动端回合统计行与自适应换行', () => {
     expect(text).not.toContain('t/s');
   });
 
+  it('outputDurationMs 与 apiDurationMs 均缺省时不回退墙钟 durationMs 冒算 t/s', () => {
+    const msg: TurnEndMsg = {
+      kind: 'turn_end',
+      id: 'te-no-timing',
+      turnId: 1,
+      stopReason: 'completed',
+      createdAt: Date.now(),
+      durationMs: 12000,
+      usage: { inputTokens: 1200, outputTokens: 340 },
+    };
+
+    act(() => {
+      root.render(<TurnStats msg={msg} turnTexts={['完成回答']} onToast={() => undefined} />);
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('↓ 340');
+    expect(text).toContain('12s');
+    expect(text).not.toContain('t/s');
+  });
+
+  it('outputDurationMs 缺省而 apiDurationMs 在位时使用 apiDurationMs 计算 t/s', () => {
+    const msg: TurnEndMsg = {
+      kind: 'turn_end',
+      id: 'te-api-fallback',
+      turnId: 1,
+      stopReason: 'completed',
+      createdAt: Date.now(),
+      durationMs: 12000,
+      apiDurationMs: 4000,
+      usage: { inputTokens: 1200, outputTokens: 340 },
+    };
+
+    act(() => {
+      root.render(<TurnStats msg={msg} turnTexts={['完成回答']} onToast={() => undefined} />);
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('85.0 t/s');
+  });
+
   it('放不下时自适应换行：第一行包含已停止与用时，第二行包含 token 统计', async () => {
     // 模拟用户截图中的数据：已停止、用时 106m 57s、8.27M (99.3%)、452.4k、87.5 t/s
     const msg: TurnEndMsg = {

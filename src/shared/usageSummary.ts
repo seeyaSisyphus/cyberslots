@@ -17,14 +17,20 @@
  *   回合墙钟窗口内的部分（并行卡不叠加、跨回合的 background/子代理卡不吃掉
  *   LLM 栏）；totals 与 byTurn 同源（同一份**代级**中间态），面板与单回合 tip
  *   不再打架；速率分子分母同 scope，并另暴露 wallMs 供面板交叉验算。
- * - 面板 LLM 耗时与生成速率共用 output / genMs：genMs = 父级 `llmMs` + 各回合
- *   `subagentDurationMs` + 台账行 / 赛马 genMs + 存量回算；派生流按串行累加，
- *   并行流总和可超墙钟。`outputDurationMs` 只供单回合 tip，不作面板分母。
- * - rateMs / rateOutput 保留聚合快照字段形状；面板合计出口
- *   mergeSessionUsageTotals 仍直接合并三源 output 与 genMs 后重算速率。
+ * - 面板 LLM 耗时与生成速率走统一加性三元组 `(genMs, rateMs, rateOutput)`：
+ *   `genMs = llmMs + subagentMs + ledger.genMs + race.genMs`（含全部已测模型流，
+ *   并行流按串行累加可超墙钟）；速率只在同时拥有 `genMs > 0` 与已计时下行
+ *   的样本子集上计算（显式扣除 `untimedOutputTokens`），合并出口仅在有效计时
+ *   覆盖率 ≥ 50% 时展示 `tokensPerSec`。`outputDurationMs` 只供单回合 tip。
+ * - `splitTurnDurations()` 恒取实测工具区间并集 `toolUnionMs`，严禁再用
+ *   `wallMs - llmMs` 反推工具耗时；墙钟残差单列为 `otherMs`。
  */
 
 import type { SessionUsageCost, UnifiedMessage, UsageInfo } from './types';
+
+function safeNonNeg(n: unknown): number {
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : 0;
+}
 
 export interface TurnUsageNumbers {
   /** API 调用次数（无逐调用信号时按 1 + 回合内工具调用数估算）。 */
@@ -101,11 +107,10 @@ export interface SessionUsageSummary {
   input: number;
   output: number;
   cached: number;
-  /** 墙钟合计（仅 durationMs 有值的行）：面板「墙钟合计」行，供用户交叉验算
-   *  llmMs / toolMs / tokensPerSec 三行（llmMs + toolMs ≤ wallMs）。 */
+  /** 墙钟合计（turn_end.durationMs；mergeSessionUsageTotals 另并入台账 wallMs）。 */
   wallMs: number;
   /** LLM/API 纯模型耗时合计。优先 apiDurationMs；缺失时按
-   *  墙钟 − 工具耗时**区间并集** − 无工具绑定的审批等待折算；老数据既无
+   *  墙钟 − 工具耗时**区间并集** − 独立提问/审批等待折算；老数据既无
    *  apiDuration 也无工具耗时且回合内有工具调用时，该回合两栏都
    *  不折算（避免把工具时间误算成 LLM 时间）。**仅父级主线**（派生流时长在
    *  subagentMs / genMs）。 */
@@ -114,22 +119,21 @@ export interface SessionUsageSummary {
    * （只累计对应回合有 token 入账的行 —— 时长与 token 同集合）。 */
   subagentMs: number;
   /** 面板「LLM 耗时」分母钟：`llmMs + subagentMs`（本对话全部模型流；
-   *  无派生流时退化为 llmMs）。含台账/赛马/回算段的合并版见
-   *  `SessionUsageTotals.genMs`。 */
+   *  无派生流时退化为 llmMs）。含台账/赛马段的合并版见 `SessionUsageTotals.genMs`。 */
   genMs: number;
-  /** 工具调用耗时合计。优先工具卡 durationMs 的**区间并集**（并行工具卡不叠加，
-   *  且只计落在本回合墙钟窗口内的部分）；仅 apiDuration 可用时按墙钟 − LLM 反推。 */
+  /** 工具调用耗时合计（实测工具卡 durationMs 的**区间并集**，并行工具卡不叠加，
+   *  且只计落在本回合墙钟窗口内的部分；不再用 `wallMs - llmMs` 反推）。 */
   toolMs: number;
   /** 工具调用总次数（tool_call 消息总数）。 */
   toolCallsCount: number;
   /** 首 token 平均耗时（ms）。仅统计同时有回合起点与首个文本/思考输出的
    *  可计 token 回合；缺省 = 无样本。 */
   firstTokenAvgMs?: number;
-  /** 会话内速率样本分母：逐回合 genMs 之和（保留字段形状供快照消费）。 */
+  /** 会话内速率样本分母：有实测模型流时长且有已计时输出的回合 genMs 之和。 */
   rateMs: number;
-  /** 与 rateMs 同回合集合的下行 token。 */
+  /** 与 rateMs 同回合集合的已计时下行 token（已扣除 untimedOutput）。 */
   rateOutput: number;
-  /** 会话内生成速率 = rateOutput / (rateMs / 1000)；无生成样本时缺省。 */
+  /** 会话内生成速率 = rateOutput / (rateMs / 1000)；无有效计时样本时缺省。 */
   tokensPerSec?: number;
 }
 
@@ -178,6 +182,10 @@ export type UsageSummarizableMessage = {
     apiCallsEstimated?: boolean;
     /** 子会话工具调用次数（dsh 补读；缺省 = 0）。 */
     toolCalls?: number;
+    /** 本回合未计时的下行 token 总量（主线 + 派生流）。 */
+    untimedOutputTokens?: number;
+    /** 本回合未计时下行 token 中属于派生流/后台的子集。 */
+    untimedSubagentOutputTokens?: number;
   };
 };
 
@@ -200,7 +208,7 @@ export interface TurnMetrics {
 
 /** 工具卡实测耗时区间 [createdAt, createdAt + durationMs]：工具耗时按**并集**记账，
  *  并行工具卡的重叠部分只计一次（逐卡求和会把并行放大成墙钟的数倍）。 */
-interface ToolInterval {
+export interface ToolInterval {
   start: number;
   end: number;
 }
@@ -228,7 +236,7 @@ function emptyTurnAggregate(): TurnAggregate {
 function accumulateTurnMessage(agg: TurnAggregate, m: UnifiedMessage | UsageSummarizableMessage): void {
   if (m.kind === 'tool_call') {
     agg.toolCalls += 1;
-    if (m.durationMs !== undefined && Number.isFinite(m.createdAt)) {
+    if (m.durationMs !== undefined && Number.isFinite(m.durationMs) && Number.isFinite(m.createdAt)) {
       const duration = Math.max(0, m.durationMs);
       agg.toolIntervals.push({ start: m.createdAt, end: m.createdAt + duration });
       agg.boundaries.push(m.createdAt + duration);
@@ -252,10 +260,11 @@ function accumulateTurnMessage(agg: TurnAggregate, m: UnifiedMessage | UsageSumm
  *  跨回合的 background/子代理卡、继承历史里更早的卡只计与本回合重叠的部分 ——
  *  否则「llm = 墙钟 − 工具」会被这些卡吃成 0（面板 LLM 栏被并行/跨回合卡清空，
  *  M2 复现 A / D）。墙钟未知时无窗口可夹，按原始区间求并。 */
-function toolUnionMs(intervals: readonly ToolInterval[], turnEndAt: number, wallMs: number): number {
+export function toolUnionMs(intervals: readonly ToolInterval[], turnEndAt: number, wallMs: number): number {
   if (intervals.length === 0) return 0;
-  const lo = wallMs > 0 ? turnEndAt - wallMs : Number.NEGATIVE_INFINITY;
-  const hi = wallMs > 0 ? turnEndAt : Number.POSITIVE_INFINITY;
+  const clamp = wallMs > 0 && Number.isFinite(turnEndAt);
+  const lo = clamp ? turnEndAt - wallMs : Number.NEGATIVE_INFINITY;
+  const hi = clamp ? turnEndAt : Number.POSITIVE_INFINITY;
   const spans: ToolInterval[] = [];
   for (const iv of intervals) {
     const start = Math.max(iv.start, lo);
@@ -301,19 +310,20 @@ function firstTokenStartAt(agg: TurnAggregate, end: { createdAt: number }, wallM
 }
 
 /** 回合耗时拆分（唯一算术，summarizeMessages 与 summarizeTurnMetrics 共用）：
- *  llmMs 优先 apiDurationMs；apiDurationMs 有值且有工具调用时按
- *  max(0, 墙钟 − llm) 反推工具耗时；无 apiDurationMs 且（无工具调用或
- *  全部工具卡都有耗时）时按 墙钟 − 工具耗时区间并集 − 无工具绑定审批等待 折算；
- *  有工具调用但既无 apiDurationMs 也无完整工具卡耗时（老数据）→
- *  `unreliable` 置真：累计口径照旧只计已实测的部分和，单回合出口两栏留
- *  undefined（严禁把工具时间误算成 LLM 时间）。 */
-interface TurnDurationSplit {
+ *  - `toolMs` 恒为实测工具区间并集 `toolUnionMs`，严禁以 `wallMs - llmMs` 反推工具耗时；
+ *  - `llmMs` 优先 `apiDurationMs`（有墙钟时夹到 `wallMs`）；缺失时且（无工具调用或
+ *    全部工具卡都有耗时）按 `max(0, wallMs - toolMs - standaloneWaitMs)` 折算；
+ *  - 有工具调用但既无 `apiDurationMs` 也无完整工具卡耗时（老数据）→ `unreliable = true`，
+ *    `llmMs = 0`，单回合出口两栏留 undefined（严禁把工具时间误算成 LLM 时间）；
+ *  - `otherMs` 为墙钟残差（重试退避/排队/宿主间隙等），`wallMs > 0` 时单列不倒灌进 `toolMs`/`llmMs`。 */
+export interface TurnDurationSplit {
   llmMs: number;
   toolMs: number;
+  otherMs: number;
   unreliable: boolean;
 }
 
-function splitTurnDurations(args: {
+export function splitTurnDurations(args: {
   wallMs: number;
   turnEndAt: number;
   apiDurationMs: number;
@@ -322,31 +332,84 @@ function splitTurnDurations(args: {
   toolDurationKnown: number;
   standaloneWaitMs: number;
 }): TurnDurationSplit {
-  const { wallMs, turnEndAt, apiDurationMs, toolIntervals, toolCalls, toolDurationKnown, standaloneWaitMs } = args;
+  const {
+    wallMs: rawWall,
+    turnEndAt,
+    apiDurationMs: rawApi,
+    toolIntervals,
+    toolCalls,
+    toolDurationKnown,
+    standaloneWaitMs: rawWait,
+  } = args;
+  const wallMs = Number.isFinite(rawWall) && rawWall > 0 ? rawWall : 0;
+  // `!(> 0)` 与非有限值一并视为「无可用 apiDuration」。
+  const apiDurationMs = Number.isFinite(rawApi) && rawApi > 0 ? rawApi : 0;
+  const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 0;
   const hasToolCalls = toolCalls > 0;
   const allToolDurationsKnown = hasToolCalls && toolDurationKnown === toolCalls;
   const toolMs = toolUnionMs(toolIntervals, turnEndAt, wallMs);
-  // `!(> 0)` 而非 `<= 0`：NaN 等非法值同样视为「无可用 apiDuration」。
-  const unreliable = hasToolCalls && !(apiDurationMs > 0) && !allToolDurationsKnown;
-  if (wallMs > 0) {
-    if (apiDurationMs > 0) {
-      // apiDuration 是「墙钟 − 工具/审批区间并集」：反推的工具时间不会因并行工具
-      // 被重复累计，优先于工具卡逐卡求和。apiDuration 超墙钟属引擎侧脏数据，
-      // 夹到墙钟以保证 llmMs + toolMs ≤ 墙钟。
-      const llmMs = Math.min(apiDurationMs, wallMs);
-      return { llmMs, toolMs: hasToolCalls ? Math.max(0, wallMs - llmMs) : toolMs, unreliable };
-    }
-    if (!hasToolCalls || allToolDurationsKnown) {
-      // 新数据有工具卡耗时可扣（工具卡耗已含工具审批等待）；
-      // 纯文本/纯提问回合没有工具区间，墙钟扣独立提问等待后即 LLM。
-      const subtractWait = hasToolCalls ? 0 : standaloneWaitMs;
-      return { llmMs: Math.max(0, wallMs - toolMs - subtractWait), toolMs, unreliable };
-    }
-    // 有工具调用但既无 apiDuration 也无工具卡耗时（历史行）→ 无法拆分。
-    return { llmMs: 0, toolMs, unreliable };
+
+  let llmMs = 0;
+  let unreliable = false;
+  if (apiDurationMs > 0) {
+    llmMs = wallMs > 0 ? Math.min(apiDurationMs, wallMs) : apiDurationMs;
+  } else if (wallMs > 0 && (!hasToolCalls || allToolDurationsKnown)) {
+    // standaloneWaitMs 已在 accumulateTurnMessage 中排除带 toolCallId 的工具审批。
+    llmMs = Math.max(0, wallMs - toolMs - waitMs);
+  } else if (wallMs > 0) {
+    llmMs = 0;
+    unreliable = true;
+  } else {
+    llmMs = 0;
+    unreliable = hasToolCalls && !allToolDurationsKnown;
   }
-  // 无墙钟的行仍可计入引擎已给的单侧值（apiDuration / 工具卡耗时）。
-  return { llmMs: Math.max(0, apiDurationMs), toolMs, unreliable };
+
+  const otherMs = wallMs > 0 ? Math.max(0, wallMs - llmMs - toolMs - waitMs) : 0;
+  return { llmMs, toolMs, otherMs, unreliable };
+}
+
+export interface TurnTimingResolution {
+  /** 本回合全部模型流生成时长（ms）：split.llmMs + subagentDurationMs。 */
+  genMs: number;
+  /** 本回合仍未计时的下行 token 数（wall - toolUnion 补测出主线时只保留 untimedSubagentOutputTokens）。 */
+  untimedOutput: number;
+  /** 给定本回合总下行 token，返回计入速率分子的已计时下行 token。 */
+  timedOutput: (rowOutput: number) => number;
+}
+
+/**
+ * 单回合计时与未计时下行收敛（`accumulate()` 与 `extractUsageRows()` 共用唯一真源，契约 202）：
+ * - 当无 `apiDurationMs` 但 `split.llmMs > 0`（由 `wall - toolUnion` 补测主线耗时）时，
+ *   主线输出视为已计时，只扣除 `untimedSubagentOutputTokens`；
+ * - 否则（`apiDurationMs > 0` 或 `split.llmMs === 0` 含 `unreliable`）扣除全部 `untimedOutputTokens`，
+ *   避免未计时主线输出被错误归入派生流时长拉高速率。
+ */
+export function resolveTurnTiming(
+  end: Pick<UsageSummarizableMessage, 'apiDurationMs' | 'subagentDurationMs' | 'usage'>,
+  split: Pick<TurnDurationSplit, 'llmMs'> | { llmMs?: number } | undefined,
+): TurnTimingResolution {
+  const llmMs = split?.llmMs !== undefined && Number.isFinite(split.llmMs) ? Math.max(0, split.llmMs) : 0;
+  const subMs =
+    typeof end.subagentDurationMs === 'number' && Number.isFinite(end.subagentDurationMs)
+      ? Math.max(0, end.subagentDurationMs)
+      : 0;
+  const genMs = llmMs + subMs;
+  const hasApiDuration =
+    typeof end.apiDurationMs === 'number' && Number.isFinite(end.apiDurationMs) && end.apiDurationMs > 0;
+  const rawUntimed =
+    !hasApiDuration && llmMs > 0
+      ? (end.usage?.untimedSubagentOutputTokens ?? 0)
+      : (end.usage?.untimedOutputTokens ?? 0);
+  const untimedOutput =
+    typeof rawUntimed === 'number' && Number.isFinite(rawUntimed) ? Math.max(0, rawUntimed) : 0;
+  return {
+    genMs,
+    untimedOutput,
+    timedOutput: (rowOutput: number): number => {
+      if (genMs <= 0 || !Number.isFinite(rowOutput)) return 0;
+      return Math.max(0, rowOutput - untimedOutput);
+    },
+  };
 }
 
 /** 单回合出口的一条指标：approx 行不产出；无 token 的行 calls 照给、耗时留 undefined。 */
@@ -356,7 +419,7 @@ function turnMetricsOf(
 ): TurnMetrics | undefined {
   const row = normalizeTurnUsage(end.usage, agg.toolCalls);
   if (!row) return undefined; // approx 行（字符估算）不产出条目
-  const wallMs = end.durationMs ?? 0;
+  const wallMs = typeof end.durationMs === 'number' && Number.isFinite(end.durationMs) ? end.durationMs : 0;
   const metrics: TurnMetrics = {
     calls: row.calls,
     estimatedCalls: row.estimatedCalls,
@@ -450,7 +513,7 @@ function accumulate(
     s.cached += row.cached;
 
     // ---- 耗时口径：优先引擎/工具卡实测，老数据只在能可靠拆分时折算 ----
-    const wallMs = m.durationMs ?? 0;
+    const wallMs = typeof m.durationMs === 'number' && Number.isFinite(m.durationMs) && m.durationMs > 0 ? m.durationMs : 0;
     const split = splitTurnDurations({
       wallMs,
       turnEndAt: m.createdAt,
@@ -464,13 +527,17 @@ function accumulate(
     const llmMs = Math.max(0, split.llmMs);
     s.llmMs += llmMs;
     s.toolMs += Math.max(0, split.toolMs);
-    const subMs = Math.max(0, m.subagentDurationMs ?? 0);
+    const subMs =
+      typeof m.subagentDurationMs === 'number' && Number.isFinite(m.subagentDurationMs)
+        ? Math.max(0, m.subagentDurationMs)
+        : 0;
     s.subagentMs += subMs;
-    const genMs = llmMs + subMs;
-    // 面板速率与下行共用 genMs（契约 391）；outputDurationMs 只供单回合提示。
-    if (genMs > 0 && row.output > 0) {
-      s.rateMs += genMs;
-      s.rateOutput += row.output;
+    const timing = resolveTurnTiming(m, split);
+    const timedOut = timing.timedOutput(row.output);
+    // 面板速率只在同时有 genMs > 0 与已计时下行输出的样本子集上计算（契约 391）；outputDurationMs 只供单回合提示。
+    if (timing.genMs > 0 && timedOut > 0) {
+      s.rateMs += timing.genMs;
+      s.rateOutput += timedOut;
     }
 
     // ---- 首 token 平均：本代回合起点（上一个非 LLM 边界之后）→ 首个文本/思考块 ----
@@ -525,20 +592,25 @@ export interface SessionUsageTotals {
   fresh: number;
   /** 上行 + 下行（面板 chip 与「总 Token」栏）。 */
   total: number;
-  /** 墙钟合计（**仅本会话引擎回合**：台账/赛马只回合计值，无逐回合墙钟）。 */
+  /** 墙钟合计（本会话引擎回合 + 台账兜底 wallMs）。 */
   wallMs: number;
-  /** LLM/API 纯模型耗时合计（仅本会话引擎回合的**父级主线**，同 wallMs 的边界；
+  /** LLM/API 纯模型耗时合计（仅本会话引擎回合的**父级主线**，
    *  派生流时长不在此列 —— 面板「LLM 耗时」栏读 genMs，不读本字段）。 */
   llmMs: number;
   /** 面板「LLM 耗时」栏：本会话 genMs（llmMs + 派生流时长）+ 台账行 genMs +
-   *  赛马角色会话 genMs + 存量回算。派生流按串行累加，并行流总和可超墙钟。 */
+   *  赛马角色会话 genMs。派生流按串行累加，并行流总和可超墙钟。 */
   genMs: number;
+  /** 合并后的已计时速率样本分母（ms）：summary.rateMs + ledger.rateMs + race.rateMs。 */
+  rateMs: number;
+  /** 合并后的已计时速率样本分子（tokens）：summary.rateOutput + ledger.rateOutput + race.rateOutput。 */
+  rateOutput: number;
   /** 工具调用耗时合计（仅本会话引擎回合）。 */
   toolMs: number;
   /** 工具调用次数合计：本会话回合行（父级工具卡 + 子会话补读）+ 台账段。
    *  面板「工具调用」格读本字段（不再是 summary.toolCallsCount —— 那样会漏台账段）。 */
   toolCalls: number;
-  /** 生成速率（tok/s）：合并后的 output / (genMs / 1000)，与面板下行和 LLM 栏同集合。 */
+  /** 生成速率（tok/s）：仅在已计时子集 rateOutput / (rateMs / 1000) 上计算，
+   *  且要求有效计时覆盖率（rateOutput / output）>= 50%；不达标时缺省隐藏。 */
   tokensPerSec?: number;
   /** 台账兜底是否有量：面板据此决定是否披露「其中台账补账」行（任一项 > 0）。 */
   ledgerActive: boolean;
@@ -548,8 +620,8 @@ export interface SessionUsageTotals {
 
 /**
  * 面板合计的唯一算术（桌面 SessionUsageChip 与手机端 SessionUsageSheet 共用）。
- * 三源 output 与 genMs 各自合并后重算速率；rateMs / rateOutput 仅保留快照字段
- * 形状，不参与面板计算。wallMs / llmMs / toolMs 仍仅是本会话引擎回合口径。
+ * 三源走统一加性三元组 `(genMs, rateMs, rateOutput)` 与 `wallMs` 合并，
+ * 速率严格仅在已计时子集且覆盖率 ≥ 50% 时计算（未计时下行绝不进入速率分子）。
  */
 export function mergeSessionUsageTotals(
   summary: SessionUsageSummary,
@@ -558,20 +630,24 @@ export function mergeSessionUsageTotals(
     ledger?: SessionUsageCost['ledger'] | null;
     /** 赛马归并（本对话作为宿主的全部角色会话消耗）。 */
     race?: SessionUsageCost['race'] | null;
-    /** 存量回算的派生流时长（omp 历史会话只读回算；只进分母不进分子）。 */
-    backfillGenMs?: number;
   } = {},
 ): SessionUsageTotals {
   const ledger = extras.ledger ?? null;
   const race = extras.race ?? null;
-  const calls = summary.calls + (ledger?.calls ?? 0) + (race?.calls ?? 0);
-  const input = summary.input + (ledger?.input ?? 0) + (race?.input ?? 0);
-  const output = summary.output + (ledger?.output ?? 0) + (race?.output ?? 0);
-  const cached = summary.cached + (ledger?.cached ?? 0) + (race?.cached ?? 0);
-  const toolCalls = summary.toolCallsCount + (ledger?.toolCalls ?? 0);
-  const genMs =
-    summary.genMs + (ledger?.genMs ?? 0) + (race?.genMs ?? 0) + Math.max(0, extras.backfillGenMs ?? 0);
-  const rateSec = genMs / 1000;
+  const calls = summary.calls + safeNonNeg(ledger?.calls) + safeNonNeg(race?.calls);
+  const input = summary.input + safeNonNeg(ledger?.input) + safeNonNeg(race?.input);
+  const output = summary.output + safeNonNeg(ledger?.output) + safeNonNeg(race?.output);
+  const cached = summary.cached + safeNonNeg(ledger?.cached) + safeNonNeg(race?.cached);
+  const toolCalls = summary.toolCallsCount + safeNonNeg(ledger?.toolCalls);
+  const genMs = summary.genMs + safeNonNeg(ledger?.genMs) + safeNonNeg(race?.genMs);
+  const rateMs = summary.rateMs + safeNonNeg(ledger?.rateMs) + safeNonNeg(race?.rateMs);
+  const rateOutput = summary.rateOutput + safeNonNeg(ledger?.rateOutput) + safeNonNeg(race?.rateOutput);
+  const wallMs = summary.wallMs + safeNonNeg(ledger?.wallMs);
+  const hasSufficientCoverage = output > 0 && rateOutput > 0 && rateOutput / output >= 0.5;
+  const tokensPerSec =
+    rateMs > 0 && rateOutput > 0 && hasSufficientCoverage
+      ? rateOutput / (rateMs / 1000)
+      : undefined;
   return {
     calls,
     input,
@@ -579,12 +655,14 @@ export function mergeSessionUsageTotals(
     cached,
     fresh: Math.max(0, input - cached),
     total: input + output,
-    wallMs: summary.wallMs,
+    wallMs,
     llmMs: summary.llmMs,
     genMs,
+    rateMs,
+    rateOutput,
     toolMs: summary.toolMs,
     toolCalls,
-    ...(rateSec > 0 && output > 0 ? { tokensPerSec: output / rateSec } : {}),
+    ...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
     ledgerActive: ledger != null && ledger.calls + ledger.input + ledger.output + ledger.cached > 0,
     raceActive: race != null && race.sessions > 0,
   };

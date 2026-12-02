@@ -77,6 +77,8 @@ export interface EngineTestDriverOptions {
   agentPreset?: string;
   /** 传给 EngineInvariantMonitor；默认 false（后台任务可合法跨回合存活）。 */
   requireBackgroundQuiescence?: boolean;
+  /** 无虚拟时钟的录播线回放可跳过 `usage.timing-conservation`。 */
+  skipTimingConservation?: boolean;
 }
 
 export class EngineTestDriver {
@@ -96,6 +98,7 @@ export class EngineTestDriver {
     this.monitor = new EngineInvariantMonitor({
       requireBackgroundQuiescence: opts.requireBackgroundQuiescence,
       engine: opts.engine,
+      skipTimingConservation: opts.skipTimingConservation,
     });
     this.changeTracker = new ChangeTracker();
     opts.eventSource.subscribe((event) => this.ingest(event));

@@ -19,7 +19,7 @@ export const DEFAULT_OPENCODE_FALLBACK_PROFILE: ProtocolProfile = defineProtocol
   kernels: createAuthoritativeKernelModes(),
   background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'], scenarioLifecycle: 'spontaneous-two-turn' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.opencode, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
-  usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
+  usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true, supportsNegativeResetDetection: true, timing: { main: 'none', subagent: 'step-boundary' } },
   compaction: { mode: 'rest-async', autoTriggersSpontaneousTurn: true, noopMeansCancel: false, requiresProjectionRefreshAfter: true, openCardMode: 'patch', settleCardMode: 'snapshot', includeSummaryContent: true },
   retry: { ownership: 'engine-frames', maxEngineAttempts: 5, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: true, defaultMaxAttempts: 11, requireActiveOnEnd: true, emitsCancelOnAbort: true },
   // supportsBackNavigation 是 K6 的「step-back 信号受理」闸门，不是 UI 能力位：

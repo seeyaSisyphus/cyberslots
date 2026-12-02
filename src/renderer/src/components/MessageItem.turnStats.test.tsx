@@ -60,4 +60,35 @@ describe('TurnStats · 桌面端纯输出速率', () => {
     expect(text).toContain('12s');
     expect(text).not.toContain('t/s');
   });
+
+  it('outputDurationMs 与 apiDurationMs 均缺省时不回退墙钟 durationMs 冒算 t/s', async () => {
+    await render({
+      kind: 'turn_end',
+      id: 'te-no-timing',
+      turnId: 1,
+      stopReason: 'end_turn',
+      createdAt: 12_000,
+      durationMs: 12_000,
+      usage: { inputTokens: 1_200, outputTokens: 340 },
+    });
+    const text = host.textContent ?? '';
+    expect(text).toContain('↓ 340');
+    expect(text).toContain('12s');
+    expect(text).not.toContain('t/s');
+  });
+
+  it('outputDurationMs 缺省而 apiDurationMs 在位时使用 apiDurationMs 计算 t/s', async () => {
+    await render({
+      kind: 'turn_end',
+      id: 'te-api-only',
+      turnId: 1,
+      stopReason: 'end_turn',
+      createdAt: 12_000,
+      durationMs: 12_000,
+      apiDurationMs: 4_000,
+      usage: { inputTokens: 1_200, outputTokens: 340 },
+    });
+    const text = host.textContent ?? '';
+    expect(text).toContain('85.0 t/s');
+  });
 });

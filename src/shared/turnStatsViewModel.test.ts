@@ -55,4 +55,70 @@ describe('deriveTurnStatsViewModel', () => {
     expect(vm.tokenParts).toEqual([]);
     expect(vm.hintKind).toBeUndefined();
   });
+
+  it('outputDurationMs 与 apiDurationMs 均缺省时不得回退墙钟 durationMs 冒算 t/s（契约 412）', () => {
+    const vm = deriveTurnStatsViewModel({
+      usage: { inputTokens: 100, outputTokens: 200 },
+      durationMs: 20_000,
+      stoppedLabel: '已停止',
+    });
+    expect(vm.tokenParts).toEqual(['↑ 100', '↓ 200']);
+    expect(vm.inlineParts).toEqual(['↑ 100', '↓ 200', '20s']);
+  });
+
+  it('outputDurationMs 缺省但 apiDurationMs > 500 时回退 apiDurationMs 计算 t/s', () => {
+    const vm = deriveTurnStatsViewModel({
+      usage: { inputTokens: 100, outputTokens: 200 },
+      apiDurationMs: 4_000,
+      durationMs: 20_000,
+      stoppedLabel: '已停止',
+    });
+    expect(vm.tokenParts).toEqual(['↑ 100', '↓ 200', '50.0 t/s']);
+  });
+
+  it('outputDurationMs=0 时不回退 apiDurationMs 或 durationMs', () => {
+    const vm = deriveTurnStatsViewModel({
+      usage: { inputTokens: 100, outputTokens: 200 },
+      outputDurationMs: 0,
+      apiDurationMs: 4_000,
+      durationMs: 20_000,
+      stoppedLabel: '已停止',
+    });
+    expect(vm.tokenParts).toEqual(['↑ 100', '↓ 200']);
+  });
+
+  it('t/s 排除未计时下行 token 并拦截 Infinity 等非有限耗时', () => {
+    // 1. apiDurationMs 路径排除全部 untimedOutputTokens（200 - 150 = 50 -> 50 / 2s = 25.0 t/s）
+    const apiVm = deriveTurnStatsViewModel({
+      usage: { inputTokens: 100, outputTokens: 200, untimedOutputTokens: 150 },
+      apiDurationMs: 2_000,
+      durationMs: 10_000,
+      stoppedLabel: '已停止',
+    });
+    expect(apiVm.tokenParts).toEqual(['↑ 100', '↓ 200', '25.0 t/s']);
+
+    // 2. outputDurationMs 路径只排除未计时的 subagent 子集（200 - 50 = 150 -> 150 / 2s = 75.0 t/s）
+    const outVm = deriveTurnStatsViewModel({
+      usage: {
+        inputTokens: 100,
+        outputTokens: 200,
+        untimedOutputTokens: 120,
+        untimedSubagentOutputTokens: 50,
+      },
+      outputDurationMs: 2_000,
+      apiDurationMs: 4_000,
+      durationMs: 10_000,
+      stoppedLabel: '已停止',
+    });
+    expect(outVm.tokenParts).toEqual(['↑ 100', '↓ 200', '75.0 t/s']);
+
+    // 3. Infinity rateMs 不渲染 t/s
+    const infVm = deriveTurnStatsViewModel({
+      usage: { inputTokens: 100, outputTokens: 200 },
+      apiDurationMs: Number.POSITIVE_INFINITY,
+      durationMs: 10_000,
+      stoppedLabel: '已停止',
+    });
+    expect(infVm.tokenParts).toEqual(['↑ 100', '↓ 200']);
+  });
 });

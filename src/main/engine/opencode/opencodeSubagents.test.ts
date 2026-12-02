@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
+import { TurnUsageAccumulator } from '../turnUsage';
+import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from '../plugins/opencode.plugin';
 import { OpencodeSubagents, type OpencodeSubagentsHost } from './opencodeSubagents';
 import { decodeOpencodeInboundSse } from './opencodeWireDecoder';
 function createHarness() {
@@ -19,9 +21,11 @@ function createHarness() {
   const toolSingles: Array<{ turnId: number; toolCallId: string; status: string; text?: string }> = [];
   const bgRegistered: Array<{ id: string; title?: string }> = [];
   const bgSettled: Array<{ key: string; title?: string }> = [];
-  const turnUsages: Array<{ raw: { input: number; output: number }; model?: string }> = [];
-  const bgUsages: Array<{ raw: { input: number; output: number }; model?: string }> = [];
-  const bgDurations: number[] = [];
+  const turnUsage = new TurnUsageAccumulator({
+    profile: DEFAULT_OPENCODE_FALLBACK_PROFILE.usage,
+    emit: (frame) => kernel.applyIntent(frame),
+  });
+  turnUsage.openTurn(3);
   const permissionsForwarded: Array<{ sid: string; id: string }> = [];
   const formsForwarded: Array<{ sid: string; type: string }> = [];
   const childListeners = new Map<string, (evt: OpencodeSseEvent) => void>();
@@ -50,9 +54,7 @@ function createHarness() {
     emitToolSingle: (f) => toolSingles.push({ turnId: f.turnId, toolCallId: f.toolCallId, status: f.status, text: f.content?.text }),
     registerBg: (id, opts) => bgRegistered.push({ id, title: opts.title }),
     settleBg: (opts) => bgSettled.push({ key: opts.key, title: opts.title }),
-    addTurnUsage: (raw, opts) => turnUsages.push({ raw, model: opts.model }),
-    addBackgroundUsage: (raw, opts) => bgUsages.push({ raw, model: opts.model }),
-    addBackgroundDurationMs: (ms) => bgDurations.push(ms),
+    turnUsage,
     markStepUsage: () => {
       stepUsageMarked++;
     },
@@ -66,9 +68,7 @@ function createHarness() {
     toolSingles,
     bgRegistered,
     bgSettled,
-    turnUsages,
-    bgUsages,
-    bgDurations,
+    turnUsage,
     permissionsForwarded,
     formsForwarded,
     childListeners,
@@ -79,6 +79,7 @@ function createHarness() {
     },
     setTurnStartedAt: (v: number) => {
       turnStartedAt = v;
+      if (v === 0) turnUsage.finishTurn(3);
     },
   };
 }
@@ -114,7 +115,8 @@ describe('OpencodeSubagents', () => {
       data: { tokens: { input: 300, output: 50, reasoning: 0, cacheRead: 10, cacheWrite: 0 } },
     });
 
-    expect(h.turnUsages).toHaveLength(1);
+    const turnSnap = h.turnUsage.finishTurn(3);
+    expect(turnSnap).toMatchObject({ inputTokens: 100, outputTokens: 25, apiCalls: 1 });
     expect(h.getStepUsageMarked()).toBe(1);
     expect(h.sub.subagentMetaFor('call-1', 'child-1')).toEqual({
       model: 'openai/gpt-5',
@@ -161,8 +163,12 @@ describe('OpencodeSubagents', () => {
       type: 'session.step.ended',
       data: { tokens: { input: 40, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
     });
-    expect(h.bgUsages).toHaveLength(1);
-    expect(h.bgUsages[0]!.model).toBe('anthropic/claude-sonnet');
+    expect(h.turnUsage.takeBackground()).toMatchObject({
+      inputTokens: 40,
+      outputTokens: 10,
+      apiCalls: 1,
+      byModel: [{ model: 'anthropic/claude-sonnet', inputTokens: 40, outputTokens: 10 }],
+    });
 
     // synthetic 终态一次结算后台卡并防重复收卡
     const syn1 = decodeOpencodeInboundSse({
@@ -237,6 +243,65 @@ describe('OpencodeSubagents', () => {
       toolCallId: 'call-230',
       status: 'completed',
       text: '<text:length=126>',
+    });
+  });
+
+  it('tracks first-step duration from subscribeChild and resets on session.step.started across steps', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000);
+      const h = createHarness();
+      h.sub.markOpened('call-time', 3);
+      h.sub.subscribeChild('child-time', 'call-time', 'explore');
+      const feed = h.childListeners.get('child-time')!;
+
+      // Step 1 started at subscribeChild(1000) and ended at 1350 -> 350ms
+      vi.setSystemTime(1_350);
+      feed({
+        type: 'session.step.ended',
+        data: { tokens: { input: 50, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
+      });
+
+      // Idle between steps (1350 -> 2000) must be excluded when session.step.started resets clock at 2000
+      vi.setSystemTime(2_000);
+      feed({ type: 'session.step.started', data: {} });
+      vi.setSystemTime(2_250);
+      feed({
+        type: 'session.step.ended',
+        data: { tokens: { input: 40, output: 15, reasoning: 0, cacheRead: 0, cacheWrite: 0 } },
+      });
+
+      const durEvents = h.events.filter(
+        (e): e is Extract<EngineEvent, { type: 'usage.subagent-duration' }> => e.type === 'usage.subagent-duration',
+      );
+      expect(durEvents).toEqual([
+        { type: 'usage.subagent-duration', turnId: 3, durationMs: 350 },
+        { type: 'usage.subagent-duration', turnId: 3, durationMs: 250 },
+      ]);
+      expect(h.turnUsage.finishTurn(3)).toMatchObject({
+        subagentGenMs: 600,
+        genMs: 600,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('routes child usage for a closed/untracked ownerTurn to background instead of orphaned root slot', () => {
+    const h = createHarness();
+    h.sub.markOpened('call-orphan', 3);
+    // Turn 3 finishes before child reports usage (so turnSlots has no open turn 3)
+    h.turnUsage.finishTurn(3);
+    h.sub.subscribeChild('child-orphan', 'call-orphan', 'explore');
+    const feed = h.childListeners.get('child-orphan')!;
+    feed({
+      type: 'session.step.ended',
+      data: { tokens: { input: 70, output: 20, reasoning: 0, cache: { read: 10, write: 0 } } },
+    });
+    expect(h.turnUsage.takeBackground()).toMatchObject({
+      inputTokens: 80,
+      cachedInputTokens: 10,
+      outputTokens: 20,
     });
   });
 });

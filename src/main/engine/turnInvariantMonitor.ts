@@ -22,6 +22,7 @@ import type { EngineEvent, EngineId } from '@shared/types';
 
 import { log } from '../log/logger';
 import { compatAudit, type CompatAuditNotification } from './compatAudit';
+import type { UsageTimingProfile } from './ir';
 import {
   createInvariantLedger,
   isRuntimeInvariantCode,
@@ -48,6 +49,14 @@ export interface TurnInvariantMonitorOptions {
   steerProfile?: SteerInvariantProfile;
   /** 按会话解析 `ProtocolProfile.steer`（生产由 SessionManager 接线）。 */
   steerProfileOf?: (sessionId: string, engine: EngineId | undefined) => SteerInvariantProfile | undefined;
+  /** 静态用量计时画像（单引擎/测试）；优先于 `usageTimingProfileOf`。 */
+  usageTimingProfile?: UsageTimingProfile;
+  /** 按会话解析 `ProtocolProfile.usage.timing`（生产由 SessionManager 接线）。 */
+  usageTimingProfileOf?: (sessionId: string, engine: EngineId | undefined) => UsageTimingProfile | undefined;
+  /** 是否检查 `usage.timing-conservation`（默认 true）。 */
+  checkTimingConservation?: boolean;
+  /** 是否检查 `wall - (api + busy) > tolerance` 下界亏空（默认 true；生产运行时仅检物理超界）。 */
+  checkTimingDeficit?: boolean;
   onRuntimeViolation?: TurnInvariantViolationHandler;
   onSilentInvariant?: TurnInvariantViolationHandler;
 }
@@ -71,6 +80,14 @@ export class TurnInvariantMonitor {
       checkUnknownEngineStructure: false,
       ...(options.steerProfile === undefined ? {} : { steerProfile: options.steerProfile }),
       ...(options.steerProfileOf === undefined ? {} : { steerProfileOf: options.steerProfileOf }),
+      ...(options.usageTimingProfile === undefined ? {} : { usageTimingProfile: options.usageTimingProfile }),
+      ...(options.usageTimingProfileOf === undefined ? {} : { usageTimingProfileOf: options.usageTimingProfileOf }),
+      ...(options.checkTimingConservation === undefined
+        ? {}
+        : { checkTimingConservation: options.checkTimingConservation }),
+      ...(options.checkTimingDeficit === undefined
+        ? {}
+        : { checkTimingDeficit: options.checkTimingDeficit }),
       onViolation: (violation, context) => {
         if (isRuntimeInvariantCode(violation.code)) {
           this.surface(context.sessionId, context.engine, violation);

@@ -13,7 +13,7 @@
  * 文本长度序列、工具 path/diff/locations、ChangeTracker 条目。时间、墙钟耗时、
  * message id / request id / toolCallId、自然语言正文都不入 expected。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -157,9 +157,14 @@ function summarizeRemote(messages: readonly RemoteMessage[]) {
     }));
 }
 
-/** 把临时 cwd/sessionDir 路径收回占位，expected 不落随机临时目录。 */
+/** 把临时 cwd/sessionDir 路径收回占位，并统一分隔符为正斜杠，expected 不落随机临时目录。 */
 function normalizePath(value: string, env: ReplayEnv): string {
-  return value.split(env.cwd).join('<cwd>').split(env.sessionDir).join('<sessionDir>');
+  const toPosix = (p: string) => p.split('\\').join('/');
+  return toPosix(value)
+    .split(toPosix(env.cwd))
+    .join('<cwd>')
+    .split(toPosix(env.sessionDir))
+    .join('<sessionDir>');
 }
 
 function digestOptionalText(value: string | undefined): TextDigest | null {
@@ -427,7 +432,7 @@ const tempDirs: string[] = [];
 const harnesses: OmpTestHarness[] = [];
 
 function makeEnv(): ReplayEnv {
-  const root = mkdtempSync(join(tmpdir(), 'omp-replay-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omp-replay-')));
   tempDirs.push(root);
   const userData = join(root, 'user-data');
   const cwd = join(root, 'workspace');
@@ -634,7 +639,7 @@ afterEach(async () => {
     await harness.driver.settleChanges().catch(() => undefined);
     await harness.driver.dispose().catch(() => undefined);
   }
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   electronState.userData = '';
 });
 
@@ -831,11 +836,11 @@ describe('omp 真实录制回放', () => {
     expect(writeCard?.content?.diff).toBeTruthy();
     expect(writeCard?.content?.diff?.newText).toMatch(/^<text:length=\d+>$/);
     expect(writeCard?.locations?.map((path) => normalizePath(path, env))).toContain(
-      join('<cwd>', 'WIRE_EDIT.txt'),
+      '<cwd>/WIRE_EDIT.txt',
     );
     const changes = await harness.driver.changes();
     expect(changes.map((change) => normalizePath(change.path, env))).toContain(
-      join('<cwd>', 'WIRE_EDIT.txt'),
+      '<cwd>/WIRE_EDIT.txt',
     );
   });
 
@@ -1576,4 +1581,240 @@ describe('omp 真实录制回放', () => {
     if (mode === 'refresh') writeExpected(CANCEL_REF, actual);
     else if (mode !== 'eval') expect(actual, 'cancel 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(CANCEL_REF)));
   });
+});
+
+/**
+ * 动态读取录制 wire.jsonl，按真实回合边界（prompt/agent_start → prompt_result/session_settled）
+ * 累加每个回合内唯一 assistant `message_end` 的正有限 `message.duration`（按 responseId →
+ * messageId → timestamp 去重；契约 598：钉语义不变量，不钉字面量）。
+ */
+function sumUniqueMessageEndDurationsByTurn(ref: ScenarioRef): number[] {
+  const meta = readMeta(ref);
+  const allFrames = readWireFrames(ref);
+  const frames =
+    ref.scenario === 'resume' && meta.phases?.length === 2
+      ? allFrames.slice(meta.phases[0]!.frames)
+      : allFrames;
+  const envelopes = frames.filter(isEnvelope).filter((item) => item.channel === 'rpc');
+
+  const turnSums: number[] = [];
+  let inTurn = false;
+  let sum = 0;
+  let seenKeys = new Set<string>();
+  let fallbackIndex = 0;
+
+  const closeTurn = (): void => {
+    if (!inTurn) return;
+    turnSums.push(sum);
+    inTurn = false;
+    sum = 0;
+    seenKeys = new Set<string>();
+    fallbackIndex = 0;
+  };
+
+  for (const env of envelopes) {
+    const p = env.payload;
+    if (env.direction === 'out' && (p.type === 'prompt' || p.type === 'compact')) {
+      inTurn = true;
+      continue;
+    }
+    if (env.direction !== 'in') continue;
+    if (p.type === 'agent_start' || p.type === 'manual_compaction_start') {
+      inTurn = true;
+      continue;
+    }
+    if (p.type === 'message_end' && isRecord(p.message) && p.message.role === 'assistant') {
+      if (!inTurn) inTurn = true;
+      const msg = p.message;
+      const responseId =
+        typeof msg.responseId === 'string' && msg.responseId.length > 0 ? msg.responseId : undefined;
+      const messageId =
+        (typeof p.messageId === 'string' && p.messageId.length > 0 ? p.messageId : undefined) ??
+        (typeof msg.id === 'string' && msg.id.length > 0 ? msg.id : undefined);
+      const ts =
+        typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+          ? String(msg.timestamp)
+          : undefined;
+      const dedupeKey = responseId
+        ? `resp:${responseId}`
+        : messageId
+          ? `msg:${messageId}`
+          : ts
+            ? `ts:${ts}`
+            : `idx:${fallbackIndex++}`;
+      if (!seenKeys.has(dedupeKey)) {
+        seenKeys.add(dedupeKey);
+        const dur = msg.duration;
+        if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
+          sum += dur;
+        }
+      }
+      continue;
+    }
+    if (p.type === 'prompt_result' || p.type === 'session_settled' || p.type === 'manual_compaction_end') {
+      closeTurn();
+    }
+  }
+  if (inTurn) closeTurn();
+  return turnSums;
+}
+
+describe('omp G4 / 契约 598：apiDurationMs 动态求和语义不变量', () => {
+  const scenarios: Array<{
+    name: string;
+    ref: ScenarioRef;
+    drive: (harness: OmpTestHarness, plan: ReplayPlanInfo) => Promise<void>;
+  }> = [
+    {
+      name: 'basic-turn（单步基准）',
+      ref: BASIC_REF,
+      drive: async (harness) => {
+        await harness.driver.prompt('replay basic duration invariant');
+      },
+    },
+    {
+      name: 'approval（多步审批）',
+      ref: APPROVAL_REF,
+      drive: async (harness) => {
+        const promptPromise = harness.driver.prompt('replay approval duration invariant');
+        void promptPromise.catch(() => undefined);
+        const approval = await waitForPermission(harness, false);
+        const sessionOption = approval.options.find((option) => option.kind === 'allow_session');
+        harness.driver.answerPermission(approval.requestId, sessionOption!.optionId);
+        await promptPromise;
+      },
+    },
+    {
+      name: 'shell（多步命令审批）',
+      ref: SHELL_REF,
+      drive: async (harness, plan) => {
+        const promptPromise = harness.driver.prompt('replay shell duration invariant');
+        void promptPromise.catch(() => undefined);
+        const expectedApprovals = plan.interactions?.length ?? 0;
+        for (let index = 0; index < expectedApprovals; index += 1) {
+          const approval = await waitForPermissionAt(harness, index);
+          harness.driver.answerPermission(approval.requestId, approval.options[0]!.optionId);
+        }
+        await promptPromise;
+      },
+    },
+    {
+      name: 'question-multi（多步连续提问）',
+      ref: MULTI_REF,
+      drive: async (harness) => {
+        const promptPromise = harness.driver.prompt('replay multi-question duration invariant');
+        void promptPromise.catch(() => undefined);
+        for (let index = 0; index < 2; index += 1) {
+          const question = await waitForPermissionAt(harness, index);
+          harness.driver.answerPermission(question.requestId, question.options[0]!.optionId);
+        }
+        await promptPromise;
+      },
+    },
+    {
+      name: 'steer（在途注入多步）',
+      ref: STEER_REF,
+      drive: async (harness) => {
+        const recordedSteer = readWireFrames(STEER_REF)
+          .filter(isEnvelope)
+          .filter((item) => item.channel === 'rpc' && item.direction === 'out')
+          .map((item) => item.payload)
+          .find((payload) => payload.type === 'steer');
+        const recordedMessage =
+          typeof recordedSteer?.message === 'string' ? recordedSteer.message : '';
+        const promptPromise = harness.driver.prompt('replay steer duration invariant');
+        void promptPromise.catch(() => undefined);
+        await harness.driver.steer(recordedMessage);
+        await promptPromise;
+      },
+    },
+    {
+      name: 'subagent（多步子代理调用）',
+      ref: SUBAGENT_REF,
+      drive: async (harness) => {
+        const promptPromise = harness.driver.prompt('replay subagent duration invariant');
+        void promptPromise.catch(() => undefined);
+        let promptSettled = false;
+        void promptPromise.then(
+          () => {
+            promptSettled = true;
+          },
+          () => {
+            promptSettled = true;
+          },
+        );
+        for (let index = 0; index < MAX_REPLAY_APPROVALS && !promptSettled; index += 1) {
+          const next = await waitForApprovalOrSettled(harness, index, () => promptSettled);
+          if (next === undefined) break;
+          harness.driver.answerPermission(next.requestId, next.optionId);
+        }
+        await promptPromise;
+      },
+    },
+    {
+      name: 'background（宿主多步 + 后台自发回合）',
+      ref: BACKGROUND_REF,
+      drive: async (harness) => {
+        const promptPromise = harness.driver.prompt('replay background duration invariant');
+        void promptPromise.catch(() => undefined);
+        const approval = await waitForPermissionAt(harness, 0);
+        harness.driver.answerPermission(approval.requestId, approval.options[0]!.optionId);
+        await promptPromise;
+      },
+    },
+  ];
+
+  it.each(scenarios)(
+    '$name：turn.ended.apiDurationMs 必须等于 wire 唯一 message_end.duration 之和',
+    async ({ ref, drive }) => {
+      const expectedByTurn = sumUniqueMessageEndDurationsByTurn(ref);
+      expect(expectedByTurn.some((ms) => ms > 0)).toBe(true);
+
+      const env = makeEnv();
+      const plan = buildReplayPlan(ref, env);
+      const harness = makeHarness(env, plan);
+      await harness.start();
+      const midTurnSnapshots: Array<ReturnType<typeof harness.adapter.snapshotInFlightUsage>> = [];
+      const unsubMid = harness.eventSource.subscribe((ev) => {
+        if (ev.type === 'permission.request' || ev.type === 'tool.upsert') {
+          const snap = harness.adapter.snapshotInFlightUsage();
+          if (snap) midTurnSnapshots.push(snap);
+        }
+      });
+      await drive(harness, plan);
+      unsubMid();
+      await settleAndDispose(harness);
+
+      const posMid = midTurnSnapshots.filter((s) => s != null && s.outputTokens > 0);
+      if (
+        ref.scenario === 'approval' ||
+        ref.scenario === 'shell' ||
+        ref.scenario === 'question-multi' ||
+        ref.scenario === 'subagent' ||
+        ref.scenario === 'background'
+      ) {
+        expect(posMid.length, `${ref.scenario} 多步工具回合必须采集到至少 1 份正输出在途 snapshot`).toBeGreaterThan(0);
+      }
+      for (const snap of posMid) {
+        expect(
+          (snap!.mainGenMs ?? 0) + (snap!.subagentGenMs ?? 0),
+          `${ref.scenario} 在途 snapshot outputTokens > 0 时生成耗时必须 > 0`,
+        ).toBeGreaterThan(0);
+      }
+
+      const ends = eventsOf(harness.driver.events, 'turn.ended');
+      expect(ends, `${ref.scenario}: turn.ended 数量与 wire 回合段不一致`).toHaveLength(
+        expectedByTurn.length,
+      );
+      for (let i = 0; i < expectedByTurn.length; i += 1) {
+        const expectedSum = expectedByTurn[i]!;
+        if (expectedSum > 0) {
+          expect(
+            ends[i]!.apiDurationMs,
+            `${ref.scenario} turn[${i}] apiDurationMs 应等于唯一 message_end.duration 之和`,
+          ).toBeCloseTo(expectedSum, 3);
+        }
+      }
+    },
+  );
 });

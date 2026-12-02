@@ -15,12 +15,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
-import { SessionUsageLedgerCoordinator, type UsageLedgerHost } from '../engine/session/sessionUsageLedgerCoordinator';
+import { isInheritedTurnEnd, mergeSessionUsageTotals, summarizeMessages } from '@shared/usageSummary';
+import { extractUsageRows, SessionUsageLedgerCoordinator, type UsageLedgerHost } from '../engine/session/sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from '../engine/session/sessionUsageRuntimeCoordinator';
 import type { LiveSession } from '../engine/session/sessionTypes';
 import { collectEffectiveSessionRows, computePricedRowSegments } from './effectiveUsageCore';
 import { pricingTable } from './pricing';
-import type { UsageLedgerEntry, UsageRow } from './usageLedger';
+import { UsageLedger, type UsageLedgerEntry, type UsageRow } from './usageLedger';
 import type { DerivedUsageSnapshot } from './derivedCostRollup';
 
 const tempDirs: string[] = [];
@@ -78,6 +79,7 @@ function createUsageHarness(init: {
   sessions: Map<string, LiveSession>;
   messages: Map<string, UnifiedMessage[]>;
   rollbackEntries: UsageLedgerEntry[];
+  rollbackLedger?: Pick<UsageLedger, 'entries'>;
   checkpointEntries: UsageLedgerEntry[];
   derivedSessionSources?: (sessionId: string) => Array<{ id: string; isRace: boolean }>;
   derivedClosedSnapshots?: (sessionId: string) => DerivedUsageSnapshot[];
@@ -99,7 +101,7 @@ function createUsageHarness(init: {
     settings: { get: () => ({ cnyRate: settings.cnyRate, usageGrouping: settings.usageGrouping }) },
     userDataDir: dir,
     usageLedger: { entries: () => [] },
-    usageRollbackLedger: { entries: () => init.rollbackEntries },
+    usageRollbackLedger: init.rollbackLedger ?? { entries: () => init.rollbackEntries },
     usageCheckpointLedger: { entries: () => init.checkpointEntries },
     directUsage: { entries: () => [] },
     messagesFile: (id) => join(dir, 'messages', `${id}.json`),
@@ -118,7 +120,7 @@ function createUsageHarness(init: {
         notifications: { taskComplete: false, question: false, error: false },
       }),
     },
-    usageRollbackLedger: { entries: () => init.rollbackEntries },
+    usageRollbackLedger: init.rollbackLedger ?? { entries: () => init.rollbackEntries },
     usageCheckpointLedger: {
       entries: () => init.checkpointEntries,
       append: async () => undefined,
@@ -253,7 +255,6 @@ describe('effectiveUsageCore & 4-Exit Conservation', () => {
             questionTs: 3900,
             questions: 1,
             genMs: 350,
-            outputDurationMs: 250,
           },
         ],
       },
@@ -277,7 +278,6 @@ describe('effectiveUsageCore & 4-Exit Conservation', () => {
             engine: 'codex',
             questions: 0,
             genMs: 500,
-            outputDurationMs: 300,
             checkpointSource: 'adapter',
           },
           // Turn 5: phantom duplicate of Turn 2's 5-tuple (must be dropped by dropPhantomCheckpointRows)
@@ -377,12 +377,12 @@ describe('effectiveUsageCore & 4-Exit Conservation', () => {
     );
     expect(liveUsdSum + ledgerUsdSum).toBeCloseTo(own!.cost.costUsd, 9);
 
-    // Generation duration & pure output rate metrics conservation:
-    // live m1 (1200 api + 400 subagent) + live m2 (800 api) + rollback (350 gen / 250 outDur) + checkpoint (500 gen / 300 outDur)
+    // Generation duration & rate metrics conservation:
+    // live m1 (1200 api + 400 subagent) + live m2 (800 api) + rollback (350 gen) + checkpoint (500 gen)
     expect(own!.genMs).toBe(3250);
     expect(snap!.genMs).toBe(3250);
-    expect(own!.rateMs).toBe(2950);
-    expect(snap!.rateMs).toBe(2950);
+    expect(own!.rateMs).toBe(3250);
+    expect(snap!.rateMs).toBe(3250);
     expect(own!.rateOutput).toBe(540);
     expect(snap!.rateOutput).toBe(540);
   });
@@ -434,7 +434,6 @@ describe('effectiveUsageCore & 4-Exit Conservation', () => {
             engine: 'codex',
             questions: 0,
             genMs: 400,
-            outputDurationMs: 300,
             byModel: [
               { model: 'gpt-5.4', inputTokens: 1000, outputTokens: 100, cachedInputTokens: 100, calls: 1 },
               { model: 'gpt-5.4-mini', inputTokens: 500, outputTokens: 50, cachedInputTokens: 0, calls: 1 },
@@ -540,5 +539,291 @@ describe('effectiveUsageCore & 4-Exit Conservation', () => {
       { turnId: 3, provenance: 'checkpoint', input: 500 },
       { turnId: 2, provenance: 'inflight', input: 380 },
     ]);
+  });
+
+  it('G7: conserves genMs, wallMs, rateMs, rateOutput, and tokensPerSec across real extractUsageRows -> UsageLedger undo -> ownUsageCost -> mergeSessionUsageTotals', async () => {
+    const ledgerDir = makeTmpDir('usage-undo-ledger-');
+    const rollbackLedger = new UsageLedger(join(ledgerDir, 'usage-rollback-ledger.json'));
+    const sessionMeta = makeMeta('s-undo', {
+      engine: 'omp',
+      modelId: 'gpt-5.4',
+      createdAt: 1_000,
+    });
+
+    // Turn 1 (kept after undo): apiDurationMs + subagentDurationMs + tool_call
+    // Turn 2 (undone): apiDurationMs + subagentDurationMs + tool_call
+    // Turn 3 (undone): no apiDurationMs, known tool_call durationMs (llmMs = wallMs - toolMs)
+    const allMessages: UnifiedMessage[] = [
+      { id: 'u1', kind: 'user', turnId: 1, text: 'turn 1', createdAt: 10_000 },
+      {
+        id: 'tc1',
+        kind: 'tool_call',
+        turnId: 1,
+        toolCallId: 'call-1',
+        title: 'bash',
+        toolKind: 'execute',
+        status: 'completed',
+        durationMs: 1_500,
+        createdAt: 11_000,
+      },
+      {
+        id: 'te1',
+        kind: 'turn_end',
+        turnId: 1,
+        stopReason: 'end_turn',
+        modelId: 'gpt-5.4',
+        engine: 'omp',
+        createdAt: 15_000,
+        durationMs: 5_000,
+        apiDurationMs: 3_000,
+        outputDurationMs: 2_000,
+        subagentDurationMs: 500,
+        usage: {
+          apiCalls: 2,
+          inputTokens: 1_000,
+          outputTokens: 200,
+          cachedInputTokens: 100,
+        },
+      },
+      { id: 'u2', kind: 'user', turnId: 2, text: 'turn 2', createdAt: 20_000 },
+      {
+        id: 'tc2',
+        kind: 'tool_call',
+        turnId: 2,
+        toolCallId: 'call-2',
+        title: 'read',
+        toolKind: 'read',
+        status: 'completed',
+        durationMs: 2_000,
+        createdAt: 21_000,
+      },
+      {
+        id: 'te2',
+        kind: 'turn_end',
+        turnId: 2,
+        stopReason: 'end_turn',
+        modelId: 'gpt-5.4',
+        engine: 'omp',
+        createdAt: 28_000,
+        durationMs: 8_000,
+        apiDurationMs: 4_500,
+        outputDurationMs: 1_200,
+        subagentDurationMs: 1_500,
+        usage: {
+          apiCalls: 3,
+          inputTokens: 1_500,
+          outputTokens: 350,
+          cachedInputTokens: 200,
+        },
+      },
+      { id: 'u3', kind: 'user', turnId: 3, text: 'turn 3', createdAt: 30_000 },
+      {
+        id: 'tc3',
+        kind: 'tool_call',
+        turnId: 3,
+        toolCallId: 'call-3',
+        title: 'bash',
+        toolKind: 'execute',
+        status: 'completed',
+        durationMs: 2_500,
+        createdAt: 31_000,
+      },
+      {
+        id: 'te3',
+        kind: 'turn_end',
+        turnId: 3,
+        stopReason: 'end_turn',
+        modelId: 'gpt-5.4',
+        engine: 'opencode',
+        createdAt: 37_000,
+        durationMs: 7_000,
+        outputDurationMs: 900,
+        usage: {
+          apiCalls: 2,
+          inputTokens: 800,
+          outputTokens: 250,
+          cachedInputTokens: 50,
+        },
+      },
+    ];
+
+    const sessionMessages = new Map<string, UnifiedMessage[]>([['s-undo', allMessages]]);
+    const sessions = new Map<string, LiveSession>([['s-undo', makeSession('s-undo', sessionMeta)]]);
+    const { ledgerCoord, runtimeCoord } = createUsageHarness({
+      sessions,
+      messages: sessionMessages,
+      rollbackEntries: [],
+      rollbackLedger,
+      checkpointEntries: [],
+    });
+
+    try {
+      const ownBefore = runtimeCoord.ownUsageCost('s-undo');
+      expect(ownBefore).not.toBeNull();
+      const summaryBefore = summarizeMessages(
+        allMessages.filter((m) => !isInheritedTurnEnd(m, sessionMeta.createdAt)),
+      );
+      const totalsBefore = mergeSessionUsageTotals(summaryBefore, {
+        ledger: ownBefore!.cost.ledger,
+        race: ownBefore!.cost.race,
+      });
+      const snapBefore = runtimeCoord.snapshotSessionUsage('s-undo');
+      expect(snapBefore).toBeDefined();
+
+      // Turn 1: 3000+500=3500; Turn 2: 4500+1500=6000; Turn 3: (7000-2500)=4500 => genMs=14000, wallMs=20000
+      expect(totalsBefore.genMs).toBe(14_000);
+      expect(totalsBefore.wallMs).toBe(20_000);
+      expect(totalsBefore.output).toBe(800);
+      expect(totalsBefore.tokensPerSec).toBeCloseTo(800 / 14, 9);
+
+      const undoIdx = allMessages.findIndex((m) => m.kind === 'user' && m.id === 'u2');
+      expect(undoIdx).toBeGreaterThan(0);
+      const removedRows = extractUsageRows(
+        allMessages,
+        sessionMeta.modelId,
+        undoIdx,
+        sessionMeta.engine,
+        sessionMeta.createdAt,
+      );
+      expect(removedRows).toHaveLength(2);
+      await rollbackLedger.append('s-undo', sessionMeta.engine, removedRows, { merge: true });
+
+      const truncated = allMessages.slice(0, undoIdx);
+      sessionMessages.set('s-undo', truncated);
+      ledgerCoord.dropCacheEntry('s-undo');
+
+      const ownAfter = runtimeCoord.ownUsageCost('s-undo');
+      expect(ownAfter).not.toBeNull();
+      const summaryAfter = summarizeMessages(
+        truncated.filter((m) => !isInheritedTurnEnd(m, sessionMeta.createdAt)),
+      );
+      const totalsAfter = mergeSessionUsageTotals(summaryAfter, {
+        ledger: ownAfter!.cost.ledger,
+        race: ownAfter!.cost.race,
+      });
+      const snapAfter = runtimeCoord.snapshotSessionUsage('s-undo');
+      expect(snapAfter).toBeDefined();
+
+      expect(ownAfter!.rows).toEqual(ownBefore!.rows);
+      expect(ownAfter!.cost.costUsd).toBeCloseTo(ownBefore!.cost.costUsd, 9);
+      expect(ownAfter!.genMs).toBe(ownBefore!.genMs);
+      expect(ownAfter!.rateMs).toBe(ownBefore!.rateMs);
+      expect(ownAfter!.rateOutput).toBe(ownBefore!.rateOutput);
+      expect(snapAfter!.genMs).toBe(snapBefore!.genMs);
+      expect(snapAfter!.rateMs).toBe(snapBefore!.rateMs);
+      expect(snapAfter!.rateOutput).toBe(snapBefore!.rateOutput);
+      expect(totalsAfter.genMs).toBe(totalsBefore.genMs);
+      expect(totalsAfter.wallMs).toBe(totalsBefore.wallMs);
+      expect(totalsAfter.output).toBe(totalsBefore.output);
+      expect(totalsAfter.tokensPerSec).toBeCloseTo(totalsBefore.tokensPerSec!, 9);
+    } finally {
+      ledgerCoord.clearAll();
+    }
+  });
+
+  it('G7: conserves rate and wallMs when undoing an untimed turn alongside a timed kept turn', async () => {
+    const ledgerDir = makeTmpDir('usage-undo-untimed-');
+    const rollbackLedger = new UsageLedger(join(ledgerDir, 'usage-rollback-ledger.json'));
+    const sessionMeta = makeMeta('s-undo-untimed', {
+      engine: 'kimi',
+      modelId: 'gpt-5.4',
+      createdAt: 1_000,
+    });
+
+    // Turn 1 (kept): timed (apiDurationMs=3000, wallMs=5000, output=200)
+    // Turn 2 (undone): untimed (tool_call missing durationMs, turn_end missing apiDurationMs, wallMs=6000, output=100)
+    const allMessages: UnifiedMessage[] = [
+      { id: 'u1', kind: 'user', turnId: 1, text: 'turn 1', createdAt: 10_000 },
+      {
+        id: 'te1',
+        kind: 'turn_end',
+        turnId: 1,
+        stopReason: 'end_turn',
+        modelId: 'gpt-5.4',
+        engine: 'omp',
+        createdAt: 15_000,
+        durationMs: 5_000,
+        apiDurationMs: 3_000,
+        usage: { apiCalls: 1, inputTokens: 600, outputTokens: 200, cachedInputTokens: 0 },
+      },
+      { id: 'u2', kind: 'user', turnId: 2, text: 'turn 2', createdAt: 20_000 },
+      {
+        id: 'tc2',
+        kind: 'tool_call',
+        turnId: 2,
+        toolCallId: 'call-2',
+        title: 'bash',
+        toolKind: 'execute',
+        status: 'completed',
+        createdAt: 21_000,
+      },
+      {
+        id: 'te2',
+        kind: 'turn_end',
+        turnId: 2,
+        stopReason: 'end_turn',
+        modelId: 'gpt-5.4',
+        engine: 'kimi',
+        createdAt: 26_000,
+        durationMs: 6_000,
+        usage: { apiCalls: 2, inputTokens: 400, outputTokens: 100, cachedInputTokens: 0 },
+      },
+    ];
+
+    const sessionMessages = new Map<string, UnifiedMessage[]>([['s-undo-untimed', allMessages]]);
+    const sessions = new Map<string, LiveSession>([
+      ['s-undo-untimed', makeSession('s-undo-untimed', sessionMeta)],
+    ]);
+    const { ledgerCoord, runtimeCoord } = createUsageHarness({
+      sessions,
+      messages: sessionMessages,
+      rollbackEntries: [],
+      rollbackLedger,
+      checkpointEntries: [],
+    });
+
+    try {
+      const ownBefore = runtimeCoord.ownUsageCost('s-undo-untimed')!;
+      const summaryBefore = summarizeMessages(
+        allMessages.filter((m) => !isInheritedTurnEnd(m, sessionMeta.createdAt)),
+      );
+      const totalsBefore = mergeSessionUsageTotals(summaryBefore, {
+        ledger: ownBefore.cost.ledger,
+        race: ownBefore.cost.race,
+      });
+
+      const undoIdx = allMessages.findIndex((m) => m.kind === 'user' && m.id === 'u2');
+      const removedRows = extractUsageRows(
+        allMessages,
+        sessionMeta.modelId,
+        undoIdx,
+        sessionMeta.engine,
+        sessionMeta.createdAt,
+      );
+      await rollbackLedger.append('s-undo-untimed', sessionMeta.engine, removedRows, { merge: true });
+
+      const truncated = allMessages.slice(0, undoIdx);
+      sessionMessages.set('s-undo-untimed', truncated);
+      ledgerCoord.dropCacheEntry('s-undo-untimed');
+
+      const ownAfter = runtimeCoord.ownUsageCost('s-undo-untimed')!;
+      const summaryAfter = summarizeMessages(
+        truncated.filter((m) => !isInheritedTurnEnd(m, sessionMeta.createdAt)),
+      );
+      const totalsAfter = mergeSessionUsageTotals(summaryAfter, {
+        ledger: ownAfter.cost.ledger,
+        race: ownAfter.cost.race,
+      });
+
+      // Untimed turn 2 has 0 genMs and 100 output; coverage = 200/300 >= 50%, so rate stays 200/3s (not 300/3s)
+      expect(ownAfter.genMs).toBe(ownBefore.genMs);
+      expect(ownAfter.rateMs).toBe(ownBefore.rateMs);
+      expect(ownAfter.rateOutput).toBe(ownBefore.rateOutput);
+      expect(totalsAfter.genMs).toBe(totalsBefore.genMs);
+      expect(totalsAfter.wallMs).toBe(totalsBefore.wallMs);
+      expect(totalsAfter.tokensPerSec).toBeCloseTo(200 / 3, 9);
+    } finally {
+      ledgerCoord.clearAll();
+    }
   });
 });

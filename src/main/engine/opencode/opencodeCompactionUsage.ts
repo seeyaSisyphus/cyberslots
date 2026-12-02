@@ -21,10 +21,12 @@ import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
   breakdownOf,
+  bucketsToBreakdown,
   bucketsToCumulative,
   diffCumulative,
   snapshotFromBreakdown,
   TurnUsageAccumulator,
+  type GenTiming,
 } from '../turnUsage';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
@@ -73,16 +75,13 @@ export class OpencodeCompactionUsage {
   private lastCumulative: OpencodeTokenBucket | undefined;
   private turnBaseCumulative: OpencodeTokenBucket | undefined;
   private stepSeq = 0;
-  private readonly turnUsage: TurnUsageAccumulator;
+  readonly turnUsage: TurnUsageAccumulator;
   private hasStepUsage = false;
   private turnCost = 0;
-  private readonly backgroundUsage: TurnUsageAccumulator;
-  private backgroundDurationMs = 0;
   private readonly compaction: CompactionKernelController;
 
   constructor(private readonly host: OpencodeCompactionUsageHost) {
-    this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
-    this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+    this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile, emit: host.kernelSink });
     const sink =
       host.kernelSink ??
       ((frame: CanonicalFrame) => {
@@ -98,21 +97,33 @@ export class OpencodeCompactionUsage {
     );
   }
 
+  private activeTurnSlotId(): number | undefined {
+    const tid = this.host.getTurnId();
+    return tid > 0 && this.turnUsage.hasOpenTurn(tid) ? tid : undefined;
+  }
+
+  markStepUsage(): void {
+    this.hasStepUsage = true;
+  }
+
   /** 新回合起跑（prompt 回合 & 自发接续回合共用）：捕获差分基准并重置回合账。 */
   onTurnStart(): void {
+    const tid = this.host.getTurnId();
     this.turnTokens = undefined;
     this.turnBaseCumulative = this.lastCumulative;
     this.lastCumulative = undefined;
-    this.turnUsage.reset();
+    if (tid > 0) this.turnUsage.openTurn(tid);
+    else this.turnUsage.reset();
     this.hasStepUsage = false;
     this.turnCost = 0;
   }
 
   /** `session.step.ended`：逐步用量入回合账，刷新上下文水位与 `stepSeq` 代次。 */
   onStepEnded(t: OpencodeTokenBucket, cost = 0): void {
+    const turnId = this.activeTurnSlotId();
     this.turnUsage.addRaw(
       { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning },
-      { calls: 1 },
+      { calls: 1, timing: { untimed: 'engine-no-signal' }, ...(turnId !== undefined ? { turnId } : {}) },
     );
     this.hasStepUsage = true;
     this.turnCost += cost;
@@ -129,23 +140,19 @@ export class OpencodeCompactionUsage {
     this.lastCumulative = t;
     this.turnTokens = t;
   }
-  addChildTurnUsage(
-    raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
-    opts: { calls: number; model?: string },
-  ): void {
-    this.turnUsage.addRaw(raw, opts);
-    this.hasStepUsage = true;
-  }
 
   addChildBackgroundUsage(
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
-    opts: { calls: number; model?: string },
+    opts: { calls: number; model?: string; timing?: GenTiming },
   ): void {
-    this.backgroundUsage.addRaw(raw, opts);
-  }
-
-  addBackgroundDurationMs(ms: number): void {
-    this.backgroundDurationMs += ms;
+    this.turnUsage.addBackground(
+      bucketsToBreakdown(raw, this.host.usageProfile?.rawInputIncludesCache ?? false),
+      {
+        calls: opts.calls,
+        ...(opts.model !== undefined ? { model: opts.model } : {}),
+        timing: opts.timing ?? { untimed: 'engine-no-signal' },
+      },
+    );
   }
 
   dispose(): void {
@@ -155,7 +162,7 @@ export class OpencodeCompactionUsage {
 
   /** dispose 时检查未冲账的携带池：有残量则写入兼容审计 + 告警，不静默丢弃。 */
   warnLeftoverBackgroundOnDispose(): void {
-    const leftover = this.backgroundUsage.peek();
+    const leftover = this.turnUsage.controller.currentState.background;
     if (leftover && (leftover.inputTokens || leftover.outputTokens || leftover.cachedInputTokens)) {
       compatAudit.record(
         'opencode',
@@ -173,25 +180,23 @@ export class OpencodeCompactionUsage {
 
   /** 取出并清空未入账的后台子代理用量与派生时长。 */
   takeBackgroundUsage(): UsageInfo | undefined {
-    const u = this.backgroundUsage.finish();
+    const u = this.turnUsage.takeBackground();
     if (!u) return undefined;
-    const durationMs = this.backgroundDurationMs;
-    this.backgroundUsage.reset();
-    this.backgroundDurationMs = 0;
     log.info('engine.opencode', 'background subagent usage taken for ledger flush', {
       inputTokens: u.inputTokens,
       outputTokens: u.outputTokens,
       cachedInputTokens: u.cachedInputTokens ?? 0,
       apiCalls: u.apiCalls ?? 0,
-      durationMs,
+      genMs: u.genMs ?? 0,
     });
-    return durationMs > 0 ? { ...u, durationMs } : u;
+    return u;
   }
 
   /** 在途检查点用量只读快照（与兜底差分同口径、不写回累加器）。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    this.syncUsageContext();
-    const base = this.turnUsage.snapshot();
+    const turnId = this.activeTurnSlotId();
+    this.syncUsageContext(turnId);
+    const base = turnId !== undefined ? this.turnUsage.snapshotTurnInFlight(turnId) : this.turnUsage.snapshot();
     const t = this.turnTokens;
     if (this.hasStepUsage || !t) return base;
     const cum = this.turnBaseCumulative;
@@ -210,14 +215,30 @@ export class OpencodeCompactionUsage {
     });
     const fallback = diffCumulative(baseB, curB, this.host.usageProfile?.supportsNegativeResetDetection ?? true);
     const cur = base ? breakdownOf(base.inputTokens, base.cachedInputTokens, base.outputTokens) : undefined;
-    return snapshotFromBreakdown(addBreakdown(cur, fallback), base?.apiCalls ?? 0, base?.contextUsed);
+    const mergedUntimedOut = (base?.untimedOutputTokens ?? 0) + Math.max(0, fallback.outputTokens);
+    return snapshotFromBreakdown(
+      addBreakdown(cur, fallback),
+      base?.apiCalls ?? 0,
+      base?.contextUsed,
+      base?.byModel,
+      base?.toolCalls ?? 0,
+      {
+        ...(base?.mainGenMs !== undefined ? { mainGenMs: base.mainGenMs } : {}),
+        ...(base?.subagentGenMs !== undefined ? { subagentGenMs: base.subagentGenMs } : {}),
+        ...(mergedUntimedOut > 0 ? { untimedOutputTokens: mergedUntimedOut } : {}),
+        ...(base?.untimedSubagentOutputTokens !== undefined
+          ? { untimedSubagentOutputTokens: base.untimedSubagentOutputTokens }
+          : {}),
+      },
+    );
   }
 
   /** 回合收尾汇总：`feedFallbackUsage` + 上下文同步 + `turnCost` 上报，返回本回合 `UsageInfo`。 */
   finishTurnUsage(): UsageInfo | undefined {
-    this.feedFallbackUsage();
-    this.syncUsageContext();
-    const usage = this.turnUsage.finish();
+    const turnId = this.activeTurnSlotId();
+    this.feedFallbackUsage(turnId);
+    this.syncUsageContext(turnId);
+    const usage = turnId !== undefined ? this.turnUsage.finishTurn(turnId) : this.turnUsage.finish();
     if (this.turnCost > 0) {
       this.host.emitUsageUpdate({
         used: usage?.contextUsed ?? 0,
@@ -318,7 +339,7 @@ export class OpencodeCompactionUsage {
     });
   }
 
-  private feedFallbackUsage(): void {
+  private feedFallbackUsage(turnId?: number): void {
     const t = this.turnTokens;
     if (this.hasStepUsage || !t) return;
     const base = this.turnBaseCumulative;
@@ -337,14 +358,17 @@ export class OpencodeCompactionUsage {
     });
     const delta = diffCumulative(baseB, curB, this.host.usageProfile?.supportsNegativeResetDetection ?? true);
     if (delta.inputTokens || delta.outputTokens || delta.cachedInputTokens) {
-      this.turnUsage.add(delta);
+      this.turnUsage.add(delta, {
+        timing: { untimed: 'engine-no-signal' },
+        ...(turnId !== undefined ? { turnId } : {}),
+      });
     }
     this.hasStepUsage = true;
   }
 
-  private syncUsageContext(): void {
+  private syncUsageContext(turnId?: number): void {
     const t = this.lastStepTokens;
-    const acc = t ? undefined : this.turnUsage.peek();
+    const acc = t ? undefined : this.turnUsage.peek(turnId);
     const used = t
       ? t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
       : acc

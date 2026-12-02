@@ -1,5 +1,5 @@
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
-import type { UsageSampleEvidence } from './evidenceTypes';
+import type { GenTiming, SubagentBatchSample, UsageSampleEvidence } from './evidenceTypes';
 import type { UsageKernelProfile } from './protocolProfile';
 import type { ShadowDualRunComparator } from './shadowComparator';
 import type { CanonicalFrame } from './types';
@@ -77,6 +77,10 @@ export interface UsageInFlightSnapshot {
   contextUsed?: number;
   byModel?: UsageModelSegment[];
   toolCalls?: number;
+  mainGenMs?: number;
+  subagentGenMs?: number;
+  untimedOutputTokens?: number;
+  untimedSubagentOutputTokens?: number;
 }
 
 export const ZERO_BREAKDOWN: Readonly<UsageBreakdown> = Object.freeze({
@@ -92,6 +96,7 @@ export const DEFAULT_USAGE_KERNEL_PROFILE: UsageKernelProfile = {
   allowApproxFallback: false,
   contextResetOnCompaction: false,
   supportsNegativeResetDetection: true,
+  timing: { main: 'none', subagent: 'none' },
 };
 
 export function breakdownOf(inputTokens: number, cachedInputTokens: number, outputTokens: number): UsageBreakdown {
@@ -194,6 +199,14 @@ export function estimateApiCalls(dedupToolCalls: number): number {
   return Math.max(1, 1 + dedupToolCalls);
 }
 
+function finitePositive(v: number | undefined): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function resolveGenMs(timing: GenTiming): number {
+  return 'genMs' in timing ? finitePositive(timing.genMs) : 0;
+}
+
 export interface UsageExtras {
   apiCalls?: number;
   apiCallsEstimated?: boolean;
@@ -201,6 +214,11 @@ export interface UsageExtras {
   contextMax?: number;
   byModel?: UsageModelSegment[];
   toolCalls?: number;
+  genMs?: number;
+  mainGenMs?: number;
+  subagentGenMs?: number;
+  untimedOutputTokens?: number;
+  untimedSubagentOutputTokens?: number;
 }
 
 export function modelSegments(
@@ -229,6 +247,16 @@ function withExtras(out: UsageInfo, extras?: UsageExtras): UsageInfo {
   if (extras.contextMax != null && extras.contextMax > 0) out.contextMax = extras.contextMax;
   if (extras.byModel?.length) out.byModel = extras.byModel;
   if (extras.toolCalls) out.toolCalls = extras.toolCalls;
+  const mainGenMs = finitePositive(extras.mainGenMs);
+  const subagentGenMs = finitePositive(extras.subagentGenMs);
+  const genMs = finitePositive(extras.genMs) || mainGenMs + subagentGenMs;
+  const untimedOut = finitePositive(extras.untimedOutputTokens);
+  const untimedSub = finitePositive(extras.untimedSubagentOutputTokens);
+  if (genMs > 0) out.genMs = genMs;
+  if (mainGenMs > 0) out.mainGenMs = mainGenMs;
+  if (subagentGenMs > 0) out.subagentGenMs = subagentGenMs;
+  if (untimedOut > 0) out.untimedOutputTokens = untimedOut;
+  if (untimedSub > 0) out.untimedSubagentOutputTokens = untimedSub;
   return out;
 }
 
@@ -248,15 +276,27 @@ export function approxUsage(chars: number, extras?: UsageExtras): UsageInfo {
   return withExtras({ outputTokens: estimateTokens(chars), approx: true }, extras);
 }
 
+export interface SnapshotTimingExtras {
+  mainGenMs?: number;
+  subagentGenMs?: number;
+  untimedOutputTokens?: number;
+  untimedSubagentOutputTokens?: number;
+}
+
 export function snapshotFromBreakdown(
   total: UsageBreakdown,
   apiCalls: number,
   contextUsed?: number,
   byModel?: UsageModelSegment[],
   toolCalls = 0,
+  timing?: SnapshotTimingExtras,
 ): UsageInFlightSnapshot | null {
   const n = normalizeBreakdown(total);
-  if (isZeroBreakdown(n) && apiCalls === 0 && toolCalls === 0) return null;
+  const mainGenMs = finitePositive(timing?.mainGenMs);
+  const subagentGenMs = finitePositive(timing?.subagentGenMs);
+  const untimedOut = finitePositive(timing?.untimedOutputTokens);
+  const untimedSub = finitePositive(timing?.untimedSubagentOutputTokens);
+  if (isZeroBreakdown(n) && apiCalls === 0 && toolCalls === 0 && mainGenMs === 0 && subagentGenMs === 0) return null;
   const snap: UsageInFlightSnapshot = {
     inputTokens: n.inputTokens,
     outputTokens: n.outputTokens,
@@ -266,6 +306,10 @@ export function snapshotFromBreakdown(
   if (contextUsed != null) snap.contextUsed = contextUsed;
   if (byModel?.length) snap.byModel = byModel;
   if (toolCalls > 0) snap.toolCalls = toolCalls;
+  if (mainGenMs > 0) snap.mainGenMs = mainGenMs;
+  if (subagentGenMs > 0) snap.subagentGenMs = subagentGenMs;
+  if (untimedOut > 0) snap.untimedOutputTokens = untimedOut;
+  if (untimedSub > 0) snap.untimedSubagentOutputTokens = untimedSub;
   return snap;
 }
 
@@ -312,13 +356,25 @@ export interface TurnUsageSlot {
   readonly callsEstimated: boolean;
   readonly toolCalls: number;
   readonly models: Readonly<Record<string, ModelCreditEntry>>;
+  readonly mainGenMs: number;
+  readonly subagentGenMs: number;
+  readonly untimedMainOutput: number;
+  readonly untimedSubagentOutput: number;
   readonly held: UsageBreakdown | undefined;
   readonly heldCalls: number;
   readonly heldCallsEstimated: boolean;
   readonly heldModels: Readonly<Record<string, ModelCreditEntry>>;
+  readonly heldMainGenMs: number;
+  readonly heldSubagentGenMs: number;
+  readonly heldUntimedMainOutput: number;
+  readonly heldUntimedSubagentOutput: number;
   readonly inFlight: UsageBreakdown | undefined;
   readonly inFlightCalls: number;
   readonly inFlightModels: Readonly<Record<string, ModelCreditEntry>>;
+  readonly inFlightMainGenMs: number;
+  readonly inFlightSubagentGenMs: number;
+  readonly inFlightUntimedMainOutput: number;
+  readonly inFlightUntimedSubagentOutput: number;
   readonly turnBaseCumulative: CumulativeUsageSnapshot | undefined;
   readonly lastTurnSnapshot: UsageInfo | undefined;
   readonly compactBeforeUsed: number | undefined;
@@ -332,18 +388,31 @@ export interface UsageKernelState {
   readonly callsEstimated: boolean;
   readonly toolCalls: number;
   readonly models: Readonly<Record<string, ModelCreditEntry>>;
+  readonly mainGenMs: number;
+  readonly subagentGenMs: number;
+  readonly untimedMainOutput: number;
+  readonly untimedSubagentOutput: number;
   readonly held: UsageBreakdown | undefined;
   readonly heldCalls: number;
   readonly heldCallsEstimated: boolean;
   readonly heldModels: Readonly<Record<string, ModelCreditEntry>>;
+  readonly heldMainGenMs: number;
+  readonly heldSubagentGenMs: number;
+  readonly heldUntimedMainOutput: number;
+  readonly heldUntimedSubagentOutput: number;
   readonly inFlight: UsageBreakdown | undefined;
   readonly inFlightCalls: number;
   readonly inFlightModels: Readonly<Record<string, ModelCreditEntry>>;
+  readonly inFlightMainGenMs: number;
+  readonly inFlightSubagentGenMs: number;
+  readonly inFlightUntimedMainOutput: number;
+  readonly inFlightUntimedSubagentOutput: number;
   readonly background: UsageBreakdown | undefined;
   readonly backgroundCalls: number;
   readonly backgroundCallsEstimated: boolean;
   readonly backgroundModels: Readonly<Record<string, ModelCreditEntry>>;
-  readonly backgroundDurationMs: number;
+  readonly backgroundGenMs: number;
+  readonly backgroundUntimedOutput: number;
   readonly cumulativeBaselines: Readonly<Record<string, CumulativeUsageSnapshot>>;
   readonly latestTotalCumulative: CumulativeUsageSnapshot | undefined;
   readonly turnBaseCumulative: CumulativeUsageSnapshot | undefined;
@@ -360,7 +429,7 @@ export interface UsageKernelState {
 
 export type UsageKernelSignal =
   | (UsageSampleEvidence & {
-      readonly mode?: 'acc' | 'held' | 'in-flight';
+      readonly mode?: 'acc' | 'held' | 'in-flight' | 'background';
       readonly toolCalls?: number;
       readonly callsEstimated?: boolean;
       readonly emitFrame?: boolean;
@@ -425,14 +494,6 @@ export type UsageKernelSignal =
     }
   | {
       readonly kind: 'usage.control';
-      readonly op: 'background-duration';
-      readonly durationMs: number;
-      readonly turnId?: number;
-      readonly emitFrame?: boolean;
-      readonly atMs?: number;
-    }
-  | {
-      readonly kind: 'usage.control';
       readonly op: 'background-flushed';
       readonly atMs?: number;
     }
@@ -445,6 +506,7 @@ export type UsageKernelSignal =
       readonly apiCallsEstimated?: boolean;
       readonly fallbackSnapshot?: UsageInfo;
       readonly compactBeforeUsed?: number;
+      readonly mainGenMs?: number;
       readonly atMs?: number;
     };
 
@@ -462,18 +524,31 @@ export function createInitialUsageState(): UsageKernelState {
     callsEstimated: false,
     toolCalls: 0,
     models: {},
+    mainGenMs: 0,
+    subagentGenMs: 0,
+    untimedMainOutput: 0,
+    untimedSubagentOutput: 0,
     held: undefined,
     heldCalls: 0,
     heldCallsEstimated: false,
     heldModels: {},
+    heldMainGenMs: 0,
+    heldSubagentGenMs: 0,
+    heldUntimedMainOutput: 0,
+    heldUntimedSubagentOutput: 0,
     inFlight: undefined,
     inFlightCalls: 0,
     inFlightModels: {},
+    inFlightMainGenMs: 0,
+    inFlightSubagentGenMs: 0,
+    inFlightUntimedMainOutput: 0,
+    inFlightUntimedSubagentOutput: 0,
     background: undefined,
     backgroundCalls: 0,
     backgroundCallsEstimated: false,
     backgroundModels: {},
-    backgroundDurationMs: 0,
+    backgroundGenMs: 0,
+    backgroundUntimedOutput: 0,
     cumulativeBaselines: {},
     latestTotalCumulative: undefined,
     turnBaseCumulative: undefined,
@@ -495,13 +570,25 @@ const EMPTY_TURN_SLOT: TurnUsageSlot = {
   callsEstimated: false,
   toolCalls: 0,
   models: {},
+  mainGenMs: 0,
+  subagentGenMs: 0,
+  untimedMainOutput: 0,
+  untimedSubagentOutput: 0,
   held: undefined,
   heldCalls: 0,
   heldCallsEstimated: false,
   heldModels: {},
+  heldMainGenMs: 0,
+  heldSubagentGenMs: 0,
+  heldUntimedMainOutput: 0,
+  heldUntimedSubagentOutput: 0,
   inFlight: undefined,
   inFlightCalls: 0,
   inFlightModels: {},
+  inFlightMainGenMs: 0,
+  inFlightSubagentGenMs: 0,
+  inFlightUntimedMainOutput: 0,
+  inFlightUntimedSubagentOutput: 0,
   turnBaseCumulative: undefined,
   lastTurnSnapshot: undefined,
   compactBeforeUsed: undefined,
@@ -518,13 +605,25 @@ function extractTurnSlot(s: UsageKernelState): TurnUsageSlot {
     callsEstimated: s.callsEstimated,
     toolCalls: s.toolCalls,
     models: s.models,
+    mainGenMs: s.mainGenMs,
+    subagentGenMs: s.subagentGenMs,
+    untimedMainOutput: s.untimedMainOutput,
+    untimedSubagentOutput: s.untimedSubagentOutput,
     held: s.held,
     heldCalls: s.heldCalls,
     heldCallsEstimated: s.heldCallsEstimated,
     heldModels: s.heldModels,
+    heldMainGenMs: s.heldMainGenMs,
+    heldSubagentGenMs: s.heldSubagentGenMs,
+    heldUntimedMainOutput: s.heldUntimedMainOutput,
+    heldUntimedSubagentOutput: s.heldUntimedSubagentOutput,
     inFlight: s.inFlight,
     inFlightCalls: s.inFlightCalls,
     inFlightModels: s.inFlightModels,
+    inFlightMainGenMs: s.inFlightMainGenMs,
+    inFlightSubagentGenMs: s.inFlightSubagentGenMs,
+    inFlightUntimedMainOutput: s.inFlightUntimedMainOutput,
+    inFlightUntimedSubagentOutput: s.inFlightUntimedSubagentOutput,
     turnBaseCumulative: s.turnBaseCumulative,
     lastTurnSnapshot: s.lastTurnSnapshot,
     compactBeforeUsed: s.compactBeforeUsed,
@@ -595,12 +694,26 @@ function mergeModelEntries(
   return [...merged.values()];
 }
 
-function resolveSignalBreakdown(
-  signal: Extract<UsageKernelSignal, { kind: 'usage.sample' }>,
+function resolveRawOrBreakdown(
+  raw: RawTokenBuckets | undefined,
+  breakdown: UsageBreakdown | undefined,
   profile: UsageKernelProfile,
 ): UsageBreakdown | undefined {
-  if (signal.raw) return bucketsToBreakdown(signal.raw, profile.rawInputIncludesCache);
-  if (signal.breakdown) return normalizeBreakdown(signal.breakdown);
+  if (raw) return bucketsToBreakdown(raw, profile.rawInputIncludesCache);
+  if (breakdown) return normalizeBreakdown(breakdown);
+  return undefined;
+}
+
+interface SlotCreditTiming {
+  mainGenMs?: number;
+  subagentGenMs?: number;
+  untimedMainOutput?: number;
+  untimedSubagentOutput?: number;
+}
+
+function timingCreditFor(genMs: number, out: number, role: 'main' | 'subagent'): SlotCreditTiming | undefined {
+  if (genMs > 0) return role === 'main' ? { mainGenMs: genMs } : { subagentGenMs: genMs };
+  if (out > 0) return role === 'main' ? { untimedMainOutput: out } : { untimedSubagentOutput: out };
   return undefined;
 }
 
@@ -608,11 +721,16 @@ function applySlotCredit(
   state: UsageKernelState,
   slot: 'acc' | 'held' | 'in-flight' | 'background',
   nb: UsageBreakdown | undefined,
-  opts: { calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number },
+  opts: { calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number; timing?: SlotCreditTiming },
 ): UsageKernelState {
   const hasNonZero = nb !== undefined && !isZeroBreakdown(nb);
   const calls = opts.calls ?? 0;
   const est = opts.callsEstimated === true;
+  const mainGenMs = finitePositive(opts.timing?.mainGenMs);
+  const subagentGenMs = finitePositive(opts.timing?.subagentGenMs);
+  const untimedMain = finitePositive(opts.timing?.untimedMainOutput);
+  const untimedSub = finitePositive(opts.timing?.untimedSubagentOutput);
+
   if (slot === 'held') {
     let heldModels = state.heldModels;
     if (hasNonZero && opts.model) heldModels = creditModelMap(heldModels, opts.model, nb, calls);
@@ -623,6 +741,10 @@ function applySlotCredit(
       heldCalls: state.heldCalls + calls,
       heldCallsEstimated: state.heldCallsEstimated || (calls > 0 && est),
       heldModels,
+      heldMainGenMs: state.heldMainGenMs + mainGenMs,
+      heldSubagentGenMs: state.heldSubagentGenMs + subagentGenMs,
+      heldUntimedMainOutput: state.heldUntimedMainOutput + untimedMain,
+      heldUntimedSubagentOutput: state.heldUntimedSubagentOutput + untimedSub,
     };
   }
   if (slot === 'in-flight') {
@@ -633,6 +755,10 @@ function applySlotCredit(
       inFlight: hasNonZero ? addBreakdown(state.inFlight, nb) : state.inFlight,
       inFlightCalls: state.inFlightCalls + calls,
       inFlightModels,
+      inFlightMainGenMs: state.inFlightMainGenMs + mainGenMs,
+      inFlightSubagentGenMs: state.inFlightSubagentGenMs + subagentGenMs,
+      inFlightUntimedMainOutput: state.inFlightUntimedMainOutput + untimedMain,
+      inFlightUntimedSubagentOutput: state.inFlightUntimedSubagentOutput + untimedSub,
     };
   }
   if (slot === 'background') {
@@ -645,6 +771,8 @@ function applySlotCredit(
       backgroundCalls: state.backgroundCalls + calls,
       backgroundCallsEstimated: state.backgroundCallsEstimated || (calls > 0 && est),
       backgroundModels,
+      backgroundGenMs: state.backgroundGenMs + mainGenMs + subagentGenMs,
+      backgroundUntimedOutput: state.backgroundUntimedOutput + untimedMain + untimedSub,
     };
   }
   let models = state.models;
@@ -657,7 +785,75 @@ function applySlotCredit(
     callsEstimated: state.callsEstimated || (calls > 0 && est),
     toolCalls: state.toolCalls + (opts.toolCalls ?? 0),
     models,
+    mainGenMs: state.mainGenMs + mainGenMs,
+    subagentGenMs: state.subagentGenMs + subagentGenMs,
+    untimedMainOutput: state.untimedMainOutput + untimedMain,
+    untimedSubagentOutput: state.untimedSubagentOutput + untimedSub,
   };
+}
+
+interface SubagentCreditItem {
+  readonly nb: UsageBreakdown | undefined;
+  readonly calls: number;
+  readonly callsEstimated: boolean | undefined;
+  readonly model: string | undefined;
+  readonly toolCalls: number | undefined;
+}
+
+function collectSubagentItems(
+  signal: Extract<UsageKernelSignal, { kind: 'usage.sample'; lane: 'subagent' }>,
+  profile: UsageKernelProfile,
+): SubagentCreditItem[] {
+  const items: SubagentCreditItem[] = [];
+  if (signal.samples) {
+    for (const s of signal.samples as readonly SubagentBatchSample[]) {
+      items.push({
+        nb: resolveRawOrBreakdown(s.raw, s.breakdown, profile),
+        calls: s.calls ?? 0,
+        callsEstimated: s.callsEstimated ?? signal.callsEstimated,
+        model: s.model,
+        toolCalls: undefined,
+      });
+    }
+  }
+  const topNb = resolveRawOrBreakdown(signal.raw, signal.breakdown, profile);
+  const topCalls = signal.calls ?? 0;
+  if (topNb !== undefined || topCalls > 0 || (signal.toolCalls ?? 0) > 0) {
+    items.push({
+      nb: topNb,
+      calls: topCalls,
+      callsEstimated: signal.callsEstimated,
+      model: signal.model,
+      toolCalls: signal.toolCalls,
+    });
+  }
+  return items;
+}
+
+function applySubagentCredit(
+  state: UsageKernelState,
+  slot: 'acc' | 'held' | 'in-flight' | 'background',
+  signal: Extract<UsageKernelSignal, { kind: 'usage.sample'; lane: 'subagent' }>,
+  profile: UsageKernelProfile,
+): { state: UsageKernelState; emittedGenMs: number } {
+  const items = collectSubagentItems(signal, profile);
+  let next = state;
+  let batchOut = 0;
+  for (const item of items) {
+    batchOut += finitePositive(item.nb?.outputTokens);
+    next = applySlotCredit(next, slot, item.nb, {
+      calls: item.calls,
+      callsEstimated: item.callsEstimated,
+      model: item.model,
+      toolCalls: item.toolCalls,
+    });
+  }
+  const genMs = resolveGenMs(signal.timing);
+  const timing = timingCreditFor(genMs, batchOut, 'subagent');
+  if (timing) {
+    next = applySlotCredit(next, slot, undefined, { timing });
+  }
+  return { state: next, emittedGenMs: slot !== 'in-flight' && slot !== 'background' ? genMs : 0 };
 }
 
 export function selectInFlightUsageSnapshot(
@@ -683,16 +879,43 @@ export function selectInFlightUsageSnapshot(
     ...(withHeld ? [entriesOfModelMap(effective.heldModels)] : []),
     entriesOfModelMap(effective.inFlightModels),
   ];
+  const mainGenMs =
+    effective.mainGenMs + (withHeld ? effective.heldMainGenMs : 0) + effective.inFlightMainGenMs;
+  const subagentGenMs =
+    effective.subagentGenMs + (withHeld ? effective.heldSubagentGenMs : 0) + effective.inFlightSubagentGenMs;
+  let extraFallbackUntimedMain = 0;
   if (isZeroBreakdown(total) && effective.latestTotalCumulative && effective.turnBaseCumulative) {
     const supportsReset = opts?.profile?.supportsNegativeResetDetection ?? true;
-    total = addBreakdown(
-      normalizeBreakdown(diffCumulative(effective.turnBaseCumulative, effective.latestTotalCumulative, supportsReset)),
-      withHeld ? effective.held : undefined,
+    const fallbackDelta = normalizeBreakdown(
+      diffCumulative(effective.turnBaseCumulative, effective.latestTotalCumulative, supportsReset),
     );
+    total = addBreakdown(fallbackDelta, withHeld ? effective.held : undefined);
     calls = effective.calls + (withHeld ? effective.heldCalls : 0);
+    if (mainGenMs === 0) {
+      extraFallbackUntimedMain = finitePositive(fallbackDelta.outputTokens);
+    }
   }
   const segs = modelSegments(mergeModelEntries(segLists));
-  return snapshotFromBreakdown(total, calls, effective.contextUsed, segs, effective.toolCalls);
+  const untimedMain =
+    effective.untimedMainOutput +
+    (withHeld ? effective.heldUntimedMainOutput : 0) +
+    effective.inFlightUntimedMainOutput +
+    extraFallbackUntimedMain;
+  const untimedSub =
+    effective.untimedSubagentOutput +
+    (withHeld ? effective.heldUntimedSubagentOutput : 0) +
+    effective.inFlightUntimedSubagentOutput;
+  return snapshotFromBreakdown(total, calls, effective.contextUsed, segs, effective.toolCalls, {
+    mainGenMs,
+    subagentGenMs,
+    untimedOutputTokens: untimedMain + untimedSub,
+    untimedSubagentOutputTokens: untimedSub,
+  });
+}
+
+function attachTimingExtras(info: UsageInfo | undefined, timingExtras: UsageExtras): UsageInfo | undefined {
+  if (!info) return undefined;
+  return withExtras({ ...info }, timingExtras);
 }
 
 export function selectFinishTurnUsage(
@@ -704,6 +927,7 @@ export function selectFinishTurnUsage(
     apiCallsEstimated?: boolean;
     fallbackSnapshot?: UsageInfo;
     compactBeforeUsed?: number;
+    mainGenMs?: number;
   },
 ): UsageInfo | undefined {
   const heldSegEntries = entriesOfModelMap(state.heldModels);
@@ -713,6 +937,24 @@ export function selectFinishTurnUsage(
   const estimated = opts?.apiCallsEstimated ?? (state.callsEstimated || state.heldCallsEstimated);
   const beforeUsed = opts?.compactBeforeUsed ?? state.compactBeforeUsed;
 
+  const overrideMainGenMs = finitePositive(opts?.mainGenMs);
+  const resolvedMainGenMs =
+    overrideMainGenMs > 0 ? overrideMainGenMs : state.mainGenMs + state.heldMainGenMs;
+  const totalSubagentGenMs = state.subagentGenMs + state.heldSubagentGenMs;
+  const genMs = resolvedMainGenMs + totalSubagentGenMs;
+  const totalUntimedMain =
+    overrideMainGenMs > 0 ? 0 : state.untimedMainOutput + state.heldUntimedMainOutput;
+  const totalUntimedSubagent = state.untimedSubagentOutput + state.heldUntimedSubagentOutput;
+  const totalUntimedOutput = totalUntimedMain + totalUntimedSubagent;
+
+  const timingExtras: UsageExtras = {
+    ...(genMs > 0 ? { genMs } : {}),
+    ...(resolvedMainGenMs > 0 ? { mainGenMs: resolvedMainGenMs } : {}),
+    ...(totalSubagentGenMs > 0 ? { subagentGenMs: totalSubagentGenMs } : {}),
+    ...(totalUntimedOutput > 0 ? { untimedOutputTokens: totalUntimedOutput } : {}),
+    ...(totalUntimedSubagent > 0 ? { untimedSubagentOutputTokens: totalUntimedSubagent } : {}),
+  };
+
   if (!isZeroBreakdown(totalAccAndHeld) || calls > 0 || state.toolCalls > 0) {
     const info = usageFromBreakdown(totalAccAndHeld, {
       apiCalls: calls,
@@ -721,29 +963,46 @@ export function selectFinishTurnUsage(
       contextMax: state.contextMax,
       byModel: modelSegments(mergeModelEntries([entriesOfModelMap(state.models), heldSegEntries])),
       toolCalls: state.toolCalls,
+      ...timingExtras,
     });
     return applyCompactContextGuardWithProfile(info, beforeUsed, profile);
   }
 
+  const attachFallbackTiming = (settled: UsageInfo | undefined): UsageInfo | undefined => {
+    if (!settled) return undefined;
+    const outTok = settled.outputTokens ?? 0;
+    const extraUntimedMain =
+      resolvedMainGenMs === 0 && !settled.approx && outTok > 0 ? outTok : 0;
+    const untimedAll = totalUntimedOutput + extraUntimedMain;
+    return attachTimingExtras(settled, {
+      ...timingExtras,
+      ...(untimedAll > 0 ? { untimedOutputTokens: untimedAll } : {}),
+    });
+  };
+
   const snapshot = opts?.fallbackSnapshot ?? state.lastTurnSnapshot;
   if (state.latestTotalCumulative && state.turnBaseCumulative) {
-    const settled = settleUsageFromSnapshotsWithProfile(
-      state.latestTotalCumulative,
-      snapshot,
-      state.turnBaseCumulative,
-      opts?.apiCalls ?? state.calls,
-      profile,
+    const settled = attachFallbackTiming(
+      settleUsageFromSnapshotsWithProfile(
+        state.latestTotalCumulative,
+        snapshot,
+        state.turnBaseCumulative,
+        opts?.apiCalls ?? state.calls,
+        profile,
+      ),
     );
     return applyCompactContextGuardWithProfile(settled, beforeUsed, profile);
   }
 
   if (snapshot) {
-    const settled = settleUsageFromSnapshotsWithProfile(
-      undefined,
-      snapshot,
-      undefined,
-      opts?.apiCalls ?? state.calls,
-      profile,
+    const settled = attachFallbackTiming(
+      settleUsageFromSnapshotsWithProfile(
+        undefined,
+        snapshot,
+        undefined,
+        opts?.apiCalls ?? state.calls,
+        profile,
+      ),
     );
     return applyCompactContextGuardWithProfile(settled, beforeUsed, profile);
   }
@@ -755,7 +1014,15 @@ export function selectFinishTurnUsage(
       apiCallsEstimated: true,
       contextUsed: state.contextUsed,
       contextMax: state.contextMax,
+      ...timingExtras,
     });
+  }
+
+  if (genMs > 0) {
+    const base: UsageInfo = {
+      ...(beforeUsed != null && !profile.contextResetOnCompaction ? { contextUsed: beforeUsed } : {}),
+    };
+    return withExtras(base, timingExtras);
   }
 
   return beforeUsed != null && !profile.contextResetOnCompaction ? { contextUsed: beforeUsed } : undefined;
@@ -764,15 +1031,18 @@ export function selectFinishTurnUsage(
 export function selectBackgroundPoolUsage(state: UsageKernelState): UsageInfo | undefined {
   const calls = state.backgroundCalls;
   const total = state.background;
+  const genMs = finitePositive(state.backgroundGenMs);
+  const untimed = finitePositive(state.backgroundUntimedOutput);
   if (isZeroBreakdown(total) && !calls) {
-    return state.backgroundDurationMs > 0 ? { apiCalls: 0, durationMs: state.backgroundDurationMs } : undefined;
+    return genMs > 0 ? { apiCalls: 0, genMs } : undefined;
   }
-  const u = usageFromBreakdown(total ?? ZERO_BREAKDOWN, {
+  return usageFromBreakdown(total ?? ZERO_BREAKDOWN, {
     apiCalls: calls,
     apiCallsEstimated: state.backgroundCallsEstimated,
     byModel: modelSegments(entriesOfModelMap(state.backgroundModels)),
+    ...(genMs > 0 ? { genMs } : {}),
+    ...(untimed > 0 ? { untimedOutputTokens: untimed } : {}),
   });
-  return state.backgroundDurationMs > 0 ? { ...u, durationMs: state.backgroundDurationMs } : u;
 }
 
 function reduceSettledOrOrphanSample(
@@ -783,62 +1053,92 @@ function reduceSettledOrOrphanSample(
 ): UsageKernelStepResult {
   const withTime = (next: UsageKernelState): UsageKernelState =>
     next.lastUpdatedAtMs === nowMs ? next : { ...next, lastUpdatedAtMs: nowMs };
-  const nb = resolveSignalBreakdown(signal, profile);
-  const calls = signal.calls ?? 0;
   if (signal.lane === 'subagent') {
     if (profile.foldSubagentIntoParent === false) return { state: withTime(state), frames: [] };
     return {
-      state: withTime(
-        applySlotCredit(state, 'background', nb, {
-          calls,
-          callsEstimated: signal.callsEstimated,
-          model: signal.model,
-        }),
-      ),
+      state: withTime(applySubagentCredit(state, 'background', signal, profile).state),
       frames: [],
     };
   }
-  if (signal.lane === 'main-cumulative' && nb) {
-    const cumNb = toCumulativeSnapshot(nb);
-    const modelKey = signal.model ?? '__total__';
-    if (signal.origin === 'resume-seed') {
+  if (signal.lane === 'context-pressure' || signal.lane === 'approx-chars') {
+    return { state: withTime(state), frames: [] };
+  }
+  const nb = resolveRawOrBreakdown(signal.raw, signal.breakdown, profile);
+  const calls = signal.calls ?? 0;
+  if (signal.lane === 'main-cumulative') {
+    const genMs = resolveGenMs(signal.timing);
+    if (nb) {
+      const cumNb = toCumulativeSnapshot(nb);
+      const modelKey = signal.model ?? '__total__';
+      if (signal.origin === 'resume-seed') {
+        return {
+          state: withTime({
+            ...state,
+            cumulativeBaselines: { ...state.cumulativeBaselines, [modelKey]: cumNb },
+            latestTotalCumulative: modelKey === '__total__' ? cumNb : state.latestTotalCumulative,
+          }),
+          frames: [],
+        };
+      }
+      const delta = diffCumulative(state.cumulativeBaselines[modelKey], cumNb, profile.supportsNegativeResetDetection);
+      let next: UsageKernelState = {
+        ...state,
+        cumulativeBaselines: { ...state.cumulativeBaselines, [modelKey]: cumNb },
+        latestTotalCumulative: modelKey === '__total__' ? cumNb : state.latestTotalCumulative,
+      };
+      if (!isZeroBreakdown(delta) || calls > 0 || genMs > 0) {
+        next = applySlotCredit(next, 'background', delta, {
+          calls,
+          callsEstimated: signal.callsEstimated,
+          model: signal.model,
+          timing: timingCreditFor(genMs, finitePositive(delta.outputTokens), 'main'),
+        });
+      }
+      return { state: withTime(next), frames: [] };
+    }
+    if (signal.origin !== 'resume-seed' && (calls > 0 || genMs > 0)) {
       return {
-        state: withTime({
-          ...state,
-          cumulativeBaselines: { ...state.cumulativeBaselines, [modelKey]: cumNb },
-          latestTotalCumulative: modelKey === '__total__' ? cumNb : state.latestTotalCumulative,
-        }),
+        state: withTime(
+          applySlotCredit(state, 'background', undefined, {
+            calls,
+            callsEstimated: signal.callsEstimated,
+            model: signal.model,
+            timing: genMs > 0 ? { mainGenMs: genMs } : undefined,
+          }),
+        ),
         frames: [],
       };
     }
-    const delta = diffCumulative(state.cumulativeBaselines[modelKey], cumNb, profile.supportsNegativeResetDetection);
-    let next: UsageKernelState = {
-      ...state,
-      cumulativeBaselines: { ...state.cumulativeBaselines, [modelKey]: cumNb },
-      latestTotalCumulative: modelKey === '__total__' ? cumNb : state.latestTotalCumulative,
-    };
-    if (!isZeroBreakdown(delta) || calls > 0) {
-      next = applySlotCredit(next, 'background', delta, {
-        calls,
-        callsEstimated: signal.callsEstimated,
-        model: signal.model,
-      });
-    }
-    return { state: withTime(next), frames: [] };
+    return { state: withTime(state), frames: [] };
   }
   if (signal.lane === 'main-step' && signal.mode !== 'in-flight') {
+    const genMs = resolveGenMs(signal.timing);
     return {
       state: withTime(
         applySlotCredit(state, 'background', nb, {
           calls,
           callsEstimated: signal.callsEstimated,
           model: signal.model,
+          timing: timingCreditFor(genMs, finitePositive(nb?.outputTokens), 'main'),
         }),
       ),
       frames: [],
     };
   }
   return { state: withTime(state), frames: [] };
+}
+
+function attachTurnIdToFrames(frames: readonly CanonicalFrame[], turnId: number): readonly CanonicalFrame[] {
+  if (frames.length === 0) return frames;
+  let changed = false;
+  const next = frames.map((frame) => {
+    if (frame.kind === 'usage.subagent-duration' && frame.turnId === undefined) {
+      changed = true;
+      return { ...frame, turnId };
+    }
+    return frame;
+  });
+  return changed ? next : frames;
 }
 
 function reduceTurnScopedSignal(
@@ -865,6 +1165,10 @@ function reduceTurnScopedSignal(
               heldCalls: curSlot.heldCalls,
               heldCallsEstimated: curSlot.heldCallsEstimated,
               heldModels: curSlot.heldModels,
+              heldMainGenMs: curSlot.heldMainGenMs,
+              heldSubagentGenMs: curSlot.heldSubagentGenMs,
+              heldUntimedMainOutput: curSlot.heldUntimedMainOutput,
+              heldUntimedSubagentOutput: curSlot.heldUntimedSubagentOutput,
             }
           : {}),
         turnBaseCumulative: clearBase ? undefined : state.latestTotalCumulative,
@@ -889,6 +1193,7 @@ function reduceTurnScopedSignal(
         apiCallsEstimated: signal.apiCallsEstimated,
         fallbackSnapshot: signal.fallbackSnapshot,
         compactBeforeUsed: signal.compactBeforeUsed,
+        mainGenMs: signal.mainGenMs,
       });
       const restSlots = { ...state.turnSlots };
       delete restSlots[turnId];
@@ -917,13 +1222,16 @@ function reduceTurnScopedSignal(
 
   const targetSlot = state.turnSlots?.[turnId];
   if (!targetSlot) {
-    return reduceUsageKernel(state, stripTurnIdFromSignal(signal), profile, clockMs);
+    const res = reduceUsageKernel(state, stripTurnIdFromSignal(signal), profile, clockMs);
+    const frames = attachTurnIdToFrames(res.frames, turnId);
+    return frames === res.frames ? res : { ...res, frames };
   }
   const view = projectTurnSlot(state, targetSlot);
   const res = reduceUsageKernel(view, stripTurnIdFromSignal(signal), profile, clockMs);
   const rootSlots = extractTurnSlot(state);
   return {
     ...res,
+    frames: attachTurnIdToFrames(res.frames, turnId),
     state: {
       ...res.state,
       ...rootSlots,
@@ -939,11 +1247,7 @@ export function reduceUsageKernel(
   profile: UsageKernelProfile,
   clockMs: number,
 ): UsageKernelStepResult {
-  if (
-    'turnId' in signal &&
-    signal.turnId !== undefined &&
-    !(signal.kind === 'usage.control' && signal.op === 'background-duration')
-  ) {
+  if ('turnId' in signal && signal.turnId !== undefined) {
     return reduceTurnScopedSignal(state, signal as UsageKernelSignal & { readonly turnId: number }, profile, clockMs);
   }
   const nowMs = signal.atMs ?? clockMs;
@@ -964,13 +1268,25 @@ export function reduceUsageKernel(
             callsEstimated: false,
             toolCalls: 0,
             models: {},
+            mainGenMs: 0,
+            subagentGenMs: 0,
+            untimedMainOutput: 0,
+            untimedSubagentOutput: 0,
             held: keepHeld ? state.held : undefined,
             heldCalls: keepHeld ? state.heldCalls : 0,
             heldCallsEstimated: keepHeld ? state.heldCallsEstimated : false,
             heldModels: keepHeld ? state.heldModels : {},
+            heldMainGenMs: keepHeld ? state.heldMainGenMs : 0,
+            heldSubagentGenMs: keepHeld ? state.heldSubagentGenMs : 0,
+            heldUntimedMainOutput: keepHeld ? state.heldUntimedMainOutput : 0,
+            heldUntimedSubagentOutput: keepHeld ? state.heldUntimedSubagentOutput : 0,
             inFlight: undefined,
             inFlightCalls: 0,
             inFlightModels: {},
+            inFlightMainGenMs: 0,
+            inFlightSubagentGenMs: 0,
+            inFlightUntimedMainOutput: 0,
+            inFlightUntimedSubagentOutput: 0,
             contextUsed: undefined,
             contextMax: undefined,
             compactBeforeUsed: undefined,
@@ -990,6 +1306,10 @@ export function reduceUsageKernel(
             inFlight: undefined,
             inFlightCalls: 0,
             inFlightModels: {},
+            inFlightMainGenMs: 0,
+            inFlightSubagentGenMs: 0,
+            inFlightUntimedMainOutput: 0,
+            inFlightUntimedSubagentOutput: 0,
           }),
           frames: [],
         };
@@ -1002,6 +1322,10 @@ export function reduceUsageKernel(
             heldCalls: 0,
             heldCallsEstimated: false,
             heldModels: {},
+            heldMainGenMs: 0,
+            heldSubagentGenMs: 0,
+            heldUntimedMainOutput: 0,
+            heldUntimedSubagentOutput: 0,
           }),
           frames: [],
         };
@@ -1060,26 +1384,6 @@ export function reduceUsageKernel(
           frames: [],
         };
 
-      case 'background-duration': {
-        const frames: CanonicalFrame[] =
-          signal.emitFrame === true
-            ? [
-                {
-                  kind: 'usage.subagent-duration',
-                  ...(signal.turnId !== undefined ? { turnId: signal.turnId } : {}),
-                  durationMs: Math.max(0, signal.durationMs),
-                },
-              ]
-            : [];
-        return {
-          state: withTime({
-            ...state,
-            backgroundDurationMs: state.backgroundDurationMs + Math.max(0, signal.durationMs),
-          }),
-          frames,
-        };
-      }
-
       case 'background-flushed': {
         const backgroundFlushed = selectBackgroundPoolUsage(state);
         return {
@@ -1089,7 +1393,8 @@ export function reduceUsageKernel(
             backgroundCalls: 0,
             backgroundCallsEstimated: false,
             backgroundModels: {},
-            backgroundDurationMs: 0,
+            backgroundGenMs: 0,
+            backgroundUntimedOutput: 0,
           }),
           frames: [],
           backgroundFlushed,
@@ -1104,6 +1409,7 @@ export function reduceUsageKernel(
           apiCallsEstimated: signal.apiCallsEstimated,
           fallbackSnapshot: signal.fallbackSnapshot,
           compactBeforeUsed: signal.compactBeforeUsed,
+          mainGenMs: signal.mainGenMs,
         });
         return {
           state: withTime(
@@ -1114,6 +1420,10 @@ export function reduceUsageKernel(
                   heldCalls: 0,
                   heldCallsEstimated: false,
                   heldModels: {},
+                  heldMainGenMs: 0,
+                  heldSubagentGenMs: 0,
+                  heldUntimedMainOutput: 0,
+                  heldUntimedSubagentOutput: 0,
                 }
               : state,
           ),
@@ -1125,19 +1435,21 @@ export function reduceUsageKernel(
   }
 
   // `usage.sample` Evidence IR
-  const nb = resolveSignalBreakdown(signal, profile);
-  const calls = signal.calls ?? 0;
   let next = state;
   const frames: CanonicalFrame[] = [];
 
   switch (signal.lane) {
     case 'main-step': {
+      const nb = resolveRawOrBreakdown(signal.raw, signal.breakdown, profile);
+      const calls = signal.calls ?? 0;
+      const genMs = resolveGenMs(signal.timing);
       const slot = signal.mode === 'held' ? 'held' : signal.mode === 'in-flight' ? 'in-flight' : 'acc';
       next = applySlotCredit(next, slot, nb, {
         calls,
         callsEstimated: signal.callsEstimated,
         model: signal.model,
         toolCalls: signal.toolCalls,
+        timing: timingCreditFor(genMs, finitePositive(nb?.outputTokens), 'main'),
       });
       if (signal.used !== undefined || signal.size !== undefined) {
         next = {
@@ -1158,6 +1470,10 @@ export function reduceUsageKernel(
     }
 
     case 'main-cumulative': {
+      const nb = resolveRawOrBreakdown(signal.raw, signal.breakdown, profile);
+      const calls = signal.calls ?? 0;
+      const genMs = resolveGenMs(signal.timing);
+      const slot = signal.mode === 'in-flight' ? 'in-flight' : signal.mode === 'held' ? 'held' : 'acc';
       if (nb) {
         const cumNb = toCumulativeSnapshot(nb);
         const modelKey = signal.model ?? '__total__';
@@ -1177,20 +1493,20 @@ export function reduceUsageKernel(
           cumulativeBaselines: { ...next.cumulativeBaselines, [modelKey]: cumNb },
           latestTotalCumulative: modelKey === '__total__' ? cumNb : next.latestTotalCumulative,
         };
-        if (signal.mode === 'in-flight') {
-          next = applySlotCredit(next, 'in-flight', delta, { calls, model: signal.model });
-        } else if (signal.mode === 'held') {
-          next = applySlotCredit(next, 'held', delta, { calls, callsEstimated: signal.callsEstimated, model: signal.model });
-        } else {
-          next = applySlotCredit(next, 'acc', delta, {
-            calls,
-            callsEstimated: signal.callsEstimated,
-            model: signal.model,
-            toolCalls: signal.toolCalls,
-          });
-        }
-      } else if (calls > 0) {
-        next = applySlotCredit(next, 'acc', undefined, { calls, callsEstimated: signal.callsEstimated, model: signal.model });
+        next = applySlotCredit(next, slot, delta, {
+          calls,
+          ...(signal.mode !== 'in-flight' ? { callsEstimated: signal.callsEstimated } : {}),
+          model: signal.model,
+          ...(signal.mode !== 'in-flight' && signal.mode !== 'held' ? { toolCalls: signal.toolCalls } : {}),
+          timing: timingCreditFor(genMs, finitePositive(delta.outputTokens), 'main'),
+        });
+      } else if (signal.origin !== 'resume-seed' && (calls > 0 || genMs > 0)) {
+        next = applySlotCredit(next, slot, undefined, {
+          calls,
+          callsEstimated: signal.callsEstimated,
+          model: signal.model,
+          timing: genMs > 0 ? { mainGenMs: genMs } : undefined,
+        });
       }
       return { state: withTime(next), frames };
     }
@@ -1199,21 +1515,31 @@ export function reduceUsageKernel(
       if (profile.foldSubagentIntoParent === false) {
         return { state: withTime(next), frames };
       }
-      const slot = signal.mode === 'held' ? 'held' : 'acc';
-      next = applySlotCredit(next, slot, nb, {
-        calls,
-        callsEstimated: signal.callsEstimated,
-        model: signal.model,
-        toolCalls: signal.toolCalls,
-      });
+      const slot =
+        signal.mode === 'held'
+          ? 'held'
+          : signal.mode === 'in-flight'
+            ? 'in-flight'
+            : signal.mode === 'background'
+              ? 'background'
+              : 'acc';
+      const applied = applySubagentCredit(next, slot, signal, profile);
+      next = applied.state;
+      if (applied.emittedGenMs > 0) {
+        frames.push({ kind: 'usage.subagent-duration', durationMs: applied.emittedGenMs });
+      }
       return { state: withTime(next), frames };
     }
 
     case 'background-pool': {
+      const nb = resolveRawOrBreakdown(signal.raw, signal.breakdown, profile);
+      const calls = signal.calls ?? 0;
+      const genMs = resolveGenMs(signal.timing);
       next = applySlotCredit(next, 'background', nb, {
         calls,
         callsEstimated: signal.callsEstimated,
         model: signal.model,
+        timing: timingCreditFor(genMs, finitePositive(nb?.outputTokens), 'main'),
       });
       return { state: withTime(next), frames };
     }
@@ -1302,6 +1628,7 @@ export class UsageKernelController {
     apiCallsEstimated?: boolean;
     fallbackSnapshot?: UsageInfo;
     compactBeforeUsed?: number;
+    mainGenMs?: number;
   }): UsageInfo | undefined {
     return this.submit({ kind: 'usage.control', op: 'turn-settled', ...opts }).settledUsage;
   }

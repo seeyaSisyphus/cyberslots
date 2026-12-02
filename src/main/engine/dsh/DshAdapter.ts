@@ -322,10 +322,6 @@ export class DshAdapter
    *  由 `takeBackgroundUsage()` 交 SessionManager 冲进兜底台账（与 opencode
    *  后台子代理同一条通道）。 */
   private readonly backgroundUsage: TurnUsageAccumulator;
-  /** 携带池同行的 **run 墙钟时长**（ms）：workflow 成员 token 补读落池时，其 run 的
-   *  墙钟（run-end.time − run-start.time）同批累计，`takeBackgroundUsage()` 一并
-   *  带出（台账行 `genMs`；契约 412 的 dsh 时长真源）。 */
-  private backgroundDurationMs = 0;
   /** 最后一次 API 调用的总量（≈ 当前上下文占用；output 已含 reasoning）。 */
   private lastCallTotal = 0;
   /** request/context 事件的上下文上限（0 = 未知）。 */
@@ -433,8 +429,10 @@ export class DshAdapter
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       railSubagentStart: (id, label) => this.railTasks.subagentStart(id, label),
       subagentBg: this.subagentBackground,
-      addTurnUsage: (raw, accOpts) => this.turnUsage.addRaw(raw, accOpts),
-      addBackgroundUsage: (raw, accOpts) => this.backgroundUsage.addRaw(raw, accOpts),
+      addTurnUsage: (raw, accOpts) =>
+        this.turnUsage.addSubagentRaw(raw, { ...accOpts, timing: { untimed: 'engine-no-signal' } }),
+      addBackgroundUsage: (raw, accOpts) =>
+        this.backgroundUsage.addRaw(raw, { ...accOpts, timing: { untimed: 'engine-no-signal' } }),
       hydrateSubagent: (childId, callId, hOpts) => this.hydrateSubagent(childId, callId, hOpts),
       subagentCardProfile: this.pipeline.profile.subagentCard,
     });
@@ -451,9 +449,6 @@ export class DshAdapter
       railWorkflowEnd: (runId, status) => this.railTasks.workflowEnd(runId, status),
       bookChildUsage: (childId, detail, lane) => this.subagentRuntime.bookChildUsage(childId, detail, lane),
       childTotalTokens: (childId) => this.subagentRuntime.childTotalTokens(childId),
-      addBackgroundDurationMs: (ms) => {
-        this.backgroundDurationMs += ms;
-      },
       controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
     });
     this.compaction = new DshCompaction({
@@ -1546,11 +1541,8 @@ export class DshAdapter
    *  `SessionManager.flushBackgroundUsage`）。 */
   takeBackgroundUsage(): UsageInfo | undefined {
     const u = this.backgroundUsage.finish();
-    const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
-    this.backgroundDurationMs = 0;
-    if (!u) return durationMs > 0 ? { apiCalls: 0, durationMs } : undefined;
-    return durationMs > 0 ? { ...u, durationMs } : u;
+    return u;
   }
 
   /** 上下文水位同步进回合账。`lastCallTotal` / `contextMax` 在事件流里独立更新，
@@ -1886,10 +1878,10 @@ export class DshAdapter
   private applyUsage(u: DshTokenUsage, turn?: number): void {
     const raw = { input: u.input, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output };
     if (turn && this.engineTurn && turn !== this.engineTurn) {
-      this.backgroundUsage.addRaw(raw, { calls: 1 });
+      this.backgroundUsage.addRaw(raw, { calls: 1, timing: { untimed: 'engine-no-signal' } });
       return;
     }
-    this.turnUsage.addRaw(raw, { calls: 1 });
+    this.turnUsage.addRaw(raw, { calls: 1, timing: { untimed: 'engine-no-signal' } });
     this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
     if (this.lastCallTotal > 0) this.kernel.applyIntent(decodeDshUsageFrame(this.lastCallTotal, this.contextMax));
   }

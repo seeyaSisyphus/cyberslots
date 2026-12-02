@@ -86,9 +86,83 @@ export function weakMentions(root = ROOT) {
   return hits;
 }
 
+/** 检查 JSON 文本任意对象层级是否存在重复键（防 3-way merge 后 `JSON.parse` 静默后键覆盖前键）。 */
+export function findDuplicateJsonKeys(text) {
+  const errs = [];
+  const stack = [];
+  let i = 0;
+  let expectingKey = false;
+  const readString = () => {
+    const start = i++;
+    while (i < text.length) {
+      const ch = text[i++];
+      if (ch === '\\') {
+        if (i < text.length) i++;
+      } else if (ch === '"') {
+        const raw = text.slice(start, i);
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return text.slice(start + 1, i - 1);
+        }
+      }
+    }
+    return text.slice(start + 1);
+  };
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      const str = readString();
+      let j = i;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (expectingKey && text[j] === ':') {
+        const frame = stack[stack.length - 1];
+        if (frame && frame.type === 'object') {
+          if (frame.keys.has(str)) errs.push(`manifest JSON 存在重复键「${str}」`);
+          frame.keys.add(str);
+        }
+        expectingKey = false;
+      }
+      continue;
+    }
+    i++;
+    if (ch === '{') {
+      stack.push({ type: 'object', keys: new Set() });
+      expectingKey = true;
+    } else if (ch === '[') {
+      stack.push({ type: 'array' });
+      expectingKey = false;
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+      expectingKey = false;
+    } else if (ch === ',') {
+      expectingKey = stack[stack.length - 1]?.type === 'object';
+    } else if (ch === ':') {
+      expectingKey = false;
+    }
+  }
+  return errs;
+}
+
 export function loadManifest(root = ROOT) {
   const f = path.join(root, MANIFEST);
-  return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : { contracts: {} };
+  if (!existsSync(f)) return { contracts: {} };
+  const raw = readFileSync(f, 'utf8');
+  return JSON.parse(raw);
+}
+
+export function loadManifestWithDuplicateErrors(root = ROOT) {
+  const f = path.join(root, MANIFEST);
+  if (!existsSync(f)) return { manifest: { contracts: {} }, duplicateErrors: [] };
+  const raw = readFileSync(f, 'utf8');
+  return {
+    manifest: JSON.parse(raw),
+    duplicateErrors: findDuplicateJsonKeys(raw),
+  };
 }
 
 /** 纯函数：校验 manifest，返回错误列表。 */
@@ -113,13 +187,13 @@ export function boundSet(manifest, weak) {
 
 export function analyze(root = ROOT) {
   const contracts = parseContracts(root);
-  const manifest = loadManifest(root);
+  const { manifest, duplicateErrors } = loadManifestWithDuplicateErrors(root);
   const weak = weakMentions(root);
   const strongSet = new Set(Object.keys(manifest.contracts ?? {}).map(Number));
   const weakOnly = [...weak.keys()].filter((id) => contracts.has(id) && !strongSet.has(id)).sort((a, b) => a - b);
   const bound = boundSet(manifest, weak);
   const unbound = [...contracts.keys()].filter((id) => !bound.has(id)).sort((a, b) => a - b);
-  const errs = validateManifest(manifest, contracts, (p) => existsSync(path.join(root, p)));
+  const errs = [...duplicateErrors, ...validateManifest(manifest, contracts, (p) => existsSync(path.join(root, p)))];
   return { contracts, manifest, weak, strongSet, weakOnly, bound, unbound, errs };
 }
 
@@ -280,6 +354,14 @@ function selftest() {
     rmSync(path.join(tmp, 'src/guard.test.ts'));
     a = analyze(tmp);
     if (!a.errs.some((e) => e.includes('verify 路径不存在'))) fails.push('verify 路径不存在必须报错');
+    // 重复 JSON 键（如 3-way merge 残留重复契约条，含转义键等价重复）必须报错
+    put(
+      MANIFEST,
+      '{\n  "contracts": {\n    "1": { "kind": "invariant", "verify": ["src/a.test.ts"], "owner": ["a"] },\n    "\\u0031": { "kind": "invariant", "verify": ["src/a.test.ts"], "owner": ["a"] }\n  }\n}\n',
+    );
+    a = analyze(tmp);
+    if (!a.errs.some((e) => e.includes('重复键'))) fails.push(`重复 JSON 键（含转义）必须报错，实际 ${a.errs}`);
+
     // manifest 非法 kind / 空 owner / 幽灵契约
     put(MANIFEST, JSON.stringify({ contracts: { 1: { kind: 'x', verify: ['src/a.test.ts'], owner: [] }, 99: { kind: 'process', verify: ['src/a.test.ts'], owner: ['a'] } } }));
     a = analyze(tmp);

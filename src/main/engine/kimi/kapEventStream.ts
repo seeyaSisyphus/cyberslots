@@ -230,7 +230,12 @@ export class KapEventStream {
     this.setUsageContext(this.usageForTurn(turnId));
   }
 
-  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId = this.currentTurn()): void {
+  private recordStepUsage(
+    u: Json | undefined,
+    lane: 'main-step' | 'subagent',
+    opts?: { calls?: number; model?: string },
+    turnId = this.currentTurn(),
+  ): void {
     if (!u) return;
     const raw = {
       input: Number(u.inputOther ?? 0),
@@ -238,12 +243,27 @@ export class KapEventStream {
       cacheWrite: Number(u.inputCacheCreation ?? 0),
       output: Number(u.output ?? 0),
     };
+    const timing = { untimed: 'engine-no-signal' as const };
     if (!this.turnUsages.has(turnId) && this.settledUsageTurns.has(turnId)) {
       const b = bucketsToBreakdown(raw, this.backgroundUsage.controller.currentProfile.rawInputIncludesCache);
-      this.backgroundUsage.addBackground(b, opts);
+      this.backgroundUsage.addBackground(b, { ...opts, timing });
       return;
     }
-    this.usageForTurn(turnId).addRaw(raw, opts);
+    const target = this.usageForTurn(turnId);
+    if (lane === 'subagent') target.addSubagentRaw(raw, { ...opts, timing });
+    else target.addRaw(raw, { ...opts, timing });
+  }
+
+  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId = this.currentTurn()): void {
+    this.recordStepUsage(u, 'main-step', opts, turnId);
+  }
+
+  addSubagentStepUsage(
+    u: Json | undefined,
+    opts?: { calls?: number; model?: string },
+    turnId = this.currentTurn(),
+  ): void {
+    this.recordStepUsage(u, 'subagent', opts, turnId);
   }
 
   emitGoal(raw: Json | null | undefined): void {

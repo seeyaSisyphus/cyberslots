@@ -112,7 +112,9 @@
         "contextUsed": 20094,
         "inputTokens": 55531,
         "outputTokens": 253,
-        "totalTokens": 55784
+        "totalTokens": 55784,
+        "untimedOutputTokens": 253,
+        "untimedSubagentOutputTokens": 5
       }
     },
     {

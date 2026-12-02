@@ -43,6 +43,7 @@ export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProf
     foldSubagentIntoParent: true,
     allowApproxFallback: false,
     contextResetOnCompaction: true,
+    timing: { main: 'none', subagent: 'none' },
   },
   compaction: {
     mode: 'rest-async',

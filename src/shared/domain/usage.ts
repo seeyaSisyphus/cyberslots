@@ -48,11 +48,21 @@ export interface UsageInfo {
   byModel?: UsageModelSegment[];
   /** 字符数估算值（kimi ACP 不推 usage 时的兜底），UI 带 ~ 标注。 */
   approx?: boolean;
-  /** 本批次用量对应的**派生流生成时长**（ms；omp 异步子代理转写时间戳实测 /
-   *  workflow 成员步长 / dsh run 墙钟）。仅用于 lossy/后台批次随台账行落账
-   * （→ `UsageRow.genMs`），正常回合的派生流时长走 `turn_end.subagentDurationMs`
+  /** 本批次用量对应的模型流生成时长（ms；主线 `per-call` 累计、异步子代理转写实测 /
+   *  workflow 成员步长 / background 批次等）。仅用于内存快照、结算返回值与后台批次落账
+   * （→ `UsageRow.genMs`）；正常回合的派生流时长走 `turn_end.subagentDurationMs`
    *  消息字段 —— 双通道按收尾形态互斥，不双计（契约 412）。缺省 = 无真值。 */
-  durationMs?: number;
+  genMs?: number;
+  /** 本回合主线模型流实测生成时长（ms；仅结算返回值供适配器透传 `apiDurationMs`）。 */
+  mainGenMs?: number;
+  /** 本回合派生模型流（子代理等）实测生成时长（ms；仅结算/快照返回值透传 `subagentDurationMs`）。 */
+  subagentGenMs?: number;
+  /** 本回合/本批次未计时的下行 token 总量（主线 + 派生流/后台；> 0 时随 `turn_end.usage` 落盘）。 */
+  untimedOutputTokens?: number;
+  /** 本回合未计时下行 token 中属于派生流/后台的子集（<= `untimedOutputTokens`；
+   *  > 0 时随 `turn_end.usage` 落盘，供 `usageSummary` 在 `wall - toolUnion`
+   *  已补测主线耗时时只扣除仍未计时的派生流部分）。 */
+  untimedSubagentOutputTokens?: number;
   /** 本回合/本批次内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员补读：
    *  父侧无对应帧，只能从子会话 `sessionStats.toolCalls` 取）。只作统计列，
    *  不参与 token 与费用算术；缺省 = 引擎未提供（不填 0 冒充「测到了」）。 */
@@ -155,18 +165,14 @@ export interface SessionUsageCost {
   byModel: SessionModelCost[];
   /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
    *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。
-   *  `genMs` = 台账行携带的派生流生成时长合计；`rateMs` / `rateOutput` 是
-   *  有可信输出时长的速率样本（旧快照缺省，消费端按 genMs 兼容回退）。 */
-  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs?: number; rateOutput?: number };
+   *  `genMs` = 台账行携带的模型流生成时长合计；`rateMs` / `rateOutput` 是
+   *  有可信输出时长的速率样本；`wallMs` = 台账行墙钟合计（跨端旧缓存缺省按 0）。 */
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs?: number; rateOutput?: number; wallMs?: number };
   /** 赛马归并：本对话作为宿主发起的全部赛马的角色会话消耗合计（展示层归并，
    *  全局用量统计按会话各自聚合、不受影响）。其 costUsd 已并入上方总额与
    *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。
-   *  `genMs` = 角色会话 LLM 耗时；`rateMs` / `rateOutput` 是纯输出速率样本。 */
+   *  `genMs` = 角色会话 LLM 耗时；`rateMs` / `rateOutput` 是已计时输出速率样本。 */
   race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number; rateMs?: number; rateOutput?: number };
-  /** **legacy-only**（ACP 时代 omp 会话的存量回算）：当前主进程不再产出
-   *  （omp ACP 已移除，omp 走实时采集），仅旧快照可能携带该字段。
-   *  语义保留仅为旧数据可读：只进速率分母、不进分子；新快照恒 undefined。 */
-  backfillGenMs?: number;
 }
 
 /** 单个模型在该会话中的累计费用。 */

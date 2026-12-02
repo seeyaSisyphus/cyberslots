@@ -60,7 +60,6 @@ export interface ClaudeSubagentsHost {
 export class ClaudeSubagents {
   readonly turnUsage: TurnUsageAccumulator;
   readonly backgroundUsage: TurnUsageAccumulator;
-  backgroundDurationMs = 0;
   heldDurationMs = 0;
   turnHeld = false;
   agentSettleTimer: NodeJS.Timeout | undefined;
@@ -123,7 +122,10 @@ export class ClaudeSubagents {
   // --------------------------------------------------- held/background usage
 
   holdResultUsage(usage: UsageInfo | undefined): void {
-    feedUsage(this.turnUsage, usage, { mode: 'hold' });
+    feedUsage(this.turnUsage, usage, {
+      mode: 'hold',
+      timing: usage?.genMs && usage.genMs > 0 ? { genMs: usage.genMs } : { untimed: 'engine-no-signal' },
+    });
   }
 
   accumulateHeldResult(usage: UsageInfo, durationMs: number | undefined): void {
@@ -145,11 +147,8 @@ export class ClaudeSubagents {
 
   takeBackgroundUsage(): UsageInfo | undefined {
     const u = this.backgroundUsage.finish();
-    const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
-    this.backgroundDurationMs = 0;
-    if (!u) return undefined;
-    return durationMs > 0 ? { ...u, durationMs } : u;
+    return u;
   }
 
   // -------------------------------------------------------- background ledger

@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { cutText } from '@shared/text';
 import { extractXAgentToolName } from '@shared/mcpToolName';
-import { XAGENT_MAX_DEPTH, type XAgentParentSignal, type XAgentResumeMode, type XAgentRetaskMode, type XAgentTaskPublicView, type XAgentTaskRecord } from '@shared/xagent';
+import { XAGENT_MAX_DEPTH, type XAgentParentSignal, type XAgentResumeMode, type XAgentRetaskMode, type XAgentTaskPublicView, type XAgentTaskRecord, type XAgentTimingTotals } from '@shared/xagent';
 import type { EngineId, UsageInfo, UsageModelSegment } from '@shared/types';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import {
@@ -31,7 +31,16 @@ import {
   type XAgentEngineSnapshot,
 } from '@shared/xagentResolve';
 import { ApprovalRelay } from './ApprovalRelay';
-import { ChildRunner, mergeResumedUsage, subtractRetaskCost, subtractRetaskUsage, type ChildRunnerSettleOverrides } from './ChildRunner';
+import {
+  ChildRunner,
+  mergeResumedTiming,
+  mergeResumedUsage,
+  subtractRetaskCost,
+  subtractRetaskTiming,
+  subtractRetaskUsage,
+  timingOfRecord,
+  type ChildRunnerSettleOverrides,
+} from './ChildRunner';
 import type { XAgentCatalogPort, XAgentNotifyPort, XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentSettingsPort } from './ports';
 import { buildHostBackgroundEvent, toPublicTaskView } from './projections';
 import { asDeduplicatedSpawnResult, dispatchTaskResult, findReusableDispatchTask, inFlightDispatchKey } from './dispatchSpawn';
@@ -158,20 +167,24 @@ export class XAgentService {
       pending.delete(source.id);
       const usage = mergeResumedUsage(source.usageCarriedForward, source.usage, source.resolvedModel ?? source.modelId);
       const costUsd = sumTaskCost(source.costCarriedForward, source.costUsd);
+      const timing = timingOfRecord(mergeResumedTiming(source.timingCarriedForward, timingOfRecord(source)));
       const descendant = [...pending.values(), ...this.deps.store.listByParent(source.parentSessionId)].find(
         (candidate) => candidate.retaskedFromTaskId === source.id,
       );
       if (!descendant) continue;
       const carriedUsage = mergeResumedUsage(descendant.usageCarriedForward, usage, source.resolvedModel ?? source.modelId);
       const carriedCost = sumTaskCost(descendant.costCarriedForward, costUsd);
+      const carriedTiming = timingOfRecord(mergeResumedTiming(descendant.timingCarriedForward, timing));
       if (pending.has(descendant.id)) {
         descendant.usageCarriedForward = carriedUsage;
         descendant.costCarriedForward = carriedCost;
+        descendant.timingCarriedForward = carriedTiming;
         descendant.retaskedFromTaskId = source.retaskedFromTaskId;
       } else {
         this.deps.store.update(descendant.id, {
           usageCarriedForward: carriedUsage,
           costCarriedForward: carriedCost,
+          ...(carriedTiming ? { timingCarriedForward: carriedTiming } : {}),
           retaskedFromTaskId: source.retaskedFromTaskId,
         });
       }
@@ -503,9 +516,7 @@ export class XAgentService {
       let effectiveUsage = t.usage;
       let effectiveCost = t.costUsd;
       let effectiveModel = t.resolvedModel ?? t.modelId;
-      let genMs = t.genMs;
-      let rateMs = t.rateMs;
-      let rateOutput = t.rateOutput;
+      let effectiveTiming: XAgentTimingTotals = timingOfRecord(t) ?? {};
       if (t.childSessionId && latestByChild.get(t.childSessionId) === t) {
         const snapshot = this.usageSnapshotFor(t);
         if (snapshot) {
@@ -521,9 +532,8 @@ export class XAgentService {
             effectiveUsage = candidateUsage;
             effectiveCost = maxTaskCost(t.costUsd, sumTaskCost(t.costBeforeHandover, subtractRetaskCost(snapshotCost, t.costBaselineForRetask)));
             effectiveModel = snapshot.resolvedModel ?? effectiveModel;
-            genMs = snapshot.genMs ?? genMs;
-            rateMs = snapshot.rateMs ?? rateMs;
-            rateOutput = snapshot.rateOutput ?? rateOutput;
+            const currentTiming = subtractRetaskTiming(snapshot, t.timingBaselineForRetask);
+            effectiveTiming = mergeResumedTiming(t.timingBeforeHandover, currentTiming);
           }
         }
       }
@@ -532,22 +542,24 @@ export class XAgentService {
         costUsd: number | undefined;
         childSessionId?: string;
         snapshotKey: string;
-        includeTiming: boolean;
+        timing?: XAgentTimingTotals;
       }> = [];
+      const carriedTiming = timingOfRecord(t.timingCarriedForward);
       if (t.usageCarriedForward) {
         segments.push({
           usage: t.usageCarriedForward,
           costUsd: t.costCarriedForward,
           snapshotKey: `xagent:${t.id}:carried`,
-          includeTiming: false,
+          ...(carriedTiming ? { timing: carriedTiming } : {}),
         });
       }
+      const beforeHandoverTiming = timingOfRecord(t.timingBeforeHandover);
       if (t.usageBeforeHandover) {
         segments.push({
           usage: t.usageBeforeHandover,
           costUsd: t.costBeforeHandover,
           snapshotKey: `xagent:${t.id}:before-handover`,
-          includeTiming: false,
+          ...(beforeHandoverTiming ? { timing: beforeHandoverTiming } : {}),
         });
       }
       segments.push({
@@ -557,7 +569,9 @@ export class XAgentService {
         costUsd: t.usageBeforeHandover ? subtractRetaskCost(effectiveCost, t.costBeforeHandover) : effectiveCost,
         ...(t.childSessionId ? { childSessionId: t.childSessionId } : {}),
         snapshotKey: `xagent:${t.id}`,
-        includeTiming: true,
+        timing: t.usageBeforeHandover
+          ? subtractRetaskTiming(effectiveTiming, beforeHandoverTiming)
+          : effectiveTiming,
       });
       for (const segment of segments) {
         const input = segment.usage?.inputTokens ?? 0;
@@ -576,9 +590,9 @@ export class XAgentService {
           ...(segment.usage?.apiCalls !== undefined ? { calls: segment.usage.apiCalls } : {}),
           ...(segment.usage?.byModel?.length ? { byModel: segment.usage.byModel } : {}),
           ...(segment.costUsd !== undefined ? { costUsd: segment.costUsd } : {}),
-          ...(segment.includeTiming && genMs !== undefined ? { genMs } : {}),
-          ...(segment.includeTiming && rateMs !== undefined ? { rateMs } : {}),
-          ...(segment.includeTiming && rateOutput !== undefined ? { rateOutput } : {}),
+          ...(segment.timing?.genMs !== undefined ? { genMs: segment.timing.genMs } : {}),
+          ...(segment.timing?.rateMs !== undefined ? { rateMs: segment.timing.rateMs } : {}),
+          ...(segment.timing?.rateOutput !== undefined ? { rateOutput: segment.timing.rateOutput } : {}),
           ts: t.endedAt ?? t.updatedAt ?? t.startedAt,
         });
       }
@@ -1183,6 +1197,7 @@ export class XAgentService {
     const mode: XAgentRetaskMode = reuseChildSessionId ? 'retasked' : 'retasked_with_handover';
     let usageBaseline: XAgentTaskRecord['usage'];
     let costBaseline: number | undefined;
+    let timingBaseline: XAgentTimingTotals | undefined;
     if (reuseChildSessionId) {
       const snapshot = this.deps.sessions.captureUsageSnapshot?.(reuseChildSessionId);
       usageBaseline = snapshot?.usage ?? (latestSource.usageBeforeHandover
@@ -1190,6 +1205,13 @@ export class XAgentService {
         : latestSource.usageBaselineForRetask
           ? mergeResumedUsage(latestSource.usageBaselineForRetask, latestSource.usage, latestSource.resolvedModel ?? latestSource.modelId)
           : latestSource.usage);
+      timingBaseline = timingOfRecord(snapshot) ?? timingOfRecord(
+        latestSource.usageBeforeHandover
+          ? subtractRetaskTiming(timingOfRecord(latestSource), latestSource.timingBeforeHandover)
+          : latestSource.timingBaselineForRetask
+            ? mergeResumedTiming(latestSource.timingBaselineForRetask, timingOfRecord(latestSource))
+            : timingOfRecord(latestSource),
+      );
       costBaseline = snapshot?.costUsd;
       if (costBaseline === undefined && snapshot && usageBaseline) {
         costBaseline = this.deps.sessions.estimateCostUsd?.(
@@ -1232,6 +1254,7 @@ export class XAgentService {
       retaskMode: mode,
       ...(usageBaseline ? { usageBaselineForRetask: usageBaseline } : {}),
       ...(costBaseline !== undefined ? { costBaselineForRetask: costBaseline } : {}),
+      ...(timingBaseline ? { timingBaselineForRetask: timingBaseline } : {}),
       status: 'spawning',
       startedAt: now,
       updatedAt: now,

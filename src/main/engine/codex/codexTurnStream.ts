@@ -113,7 +113,16 @@ export class CodexTurnStream {
   private readonly codexTurnToLocal = new Map<string, number>();
   private readonly bgTurns = new Map<
     string,
-    { localTurn: number; isCompact: boolean; baseline: CumulativeUsageSnapshot | undefined; calls: number }
+    {
+      localTurn: number;
+      isCompact: boolean;
+      baseline: CumulativeUsageSnapshot | undefined;
+      calls: number;
+      startedAt: number;
+      busyMs: number;
+      busySince: number;
+      busyKeys: Set<string>;
+    }
   >();
   private backgroundCodexTurnId = '';
   private backgroundLocalTurnId = 0;
@@ -284,15 +293,32 @@ export class CodexTurnStream {
     }
   }
 
-  busyAdd(key: string): void {
+  busyAdd(key: string, turnId?: number): void {
+    const now = Date.now();
+    let targetBg = turnId !== undefined ? [...this.bgTurns.values()].find((bg) => bg.localTurn === turnId) : undefined;
+    if (!targetBg && turnId === undefined && !this.host.turnSettlement.isPromptPending() && this.bgTurns.size === 1) {
+      targetBg = [...this.bgTurns.values()][0];
+    }
+    if (targetBg) {
+      if (targetBg.busyKeys.size === 0) targetBg.busySince = now;
+      targetBg.busyKeys.add(key);
+      return;
+    }
     if (!this.host.turnSettlement.isTurnActive()) return;
-    if (this.busyKeys.size === 0) this.busySince = Date.now();
+    if (this.busyKeys.size === 0) this.busySince = now;
     this.busyKeys.add(key);
   }
 
   busyRemove(key: string): void {
-    if (!this.busyKeys.delete(key)) return;
-    if (this.busyKeys.size === 0) this.turnBusyMs += Date.now() - this.busySince;
+    const now = Date.now();
+    if (this.busyKeys.delete(key) && this.busyKeys.size === 0) {
+      this.turnBusyMs += now - this.busySince;
+    }
+    for (const bg of this.bgTurns.values()) {
+      if (bg.busyKeys.delete(key) && bg.busyKeys.size === 0) {
+        bg.busyMs += now - bg.busySince;
+      }
+    }
   }
 
   busyFlush(): void {
@@ -307,7 +333,16 @@ export class CodexTurnStream {
     const promptTurnId = this.host.turnSettlement.activeTurn?.turnId;
 
     let bgEntry:
-      | { localTurn: number; isCompact: boolean; baseline: CumulativeUsageSnapshot | undefined; calls: number }
+      | {
+          localTurn: number;
+          isCompact: boolean;
+          baseline: CumulativeUsageSnapshot | undefined;
+          calls: number;
+          startedAt: number;
+          busyMs: number;
+          busySince: number;
+          busyKeys: Set<string>;
+        }
       | undefined;
     let useBg = false;
 
@@ -336,11 +371,27 @@ export class CodexTurnStream {
     const pool = this.subagents.pendingSubagentTotal(targetTurnId);
     const total = addBreakdown(diffCumulative(baseline, this.latestTotalUsage, false), pool.b);
     const apiCalls = (useBg ? (bgEntry?.calls ?? 0) : this.turnApiCalls) + pool.calls;
+    const now = Date.now();
+    const startedAt = useBg ? bgEntry?.startedAt : this.turnStartedAt;
+    const liveBusyMs = useBg
+      ? (bgEntry?.busyMs ?? 0) + (bgEntry && bgEntry.busyKeys.size > 0 ? Math.max(0, now - bgEntry.busySince) : 0)
+      : this.turnBusyMs + (this.busyKeys.size > 0 ? Math.max(0, now - this.busySince) : 0);
+    const liveWallMs = startedAt ? Math.max(0, now - startedAt) : 0;
+    const liveMainGenMs = liveWallMs > 0 ? Math.max(0, liveWallMs - liveBusyMs) : 0;
+    const untimedSubOut = Math.max(0, pool.b?.outputTokens ?? 0);
+    const mainOut = Math.max(0, (total?.outputTokens ?? 0) - untimedSubOut);
+    const untimedTotalOut = untimedSubOut + (liveMainGenMs <= 0 ? mainOut : 0);
     return snapshotFromBreakdown(
       total,
       apiCalls,
       this.lastTurnUsage?.contextUsed,
       this.subagents.pendingSubagentSegments(targetTurnId),
+      0,
+      {
+        ...(liveMainGenMs > 0 ? { mainGenMs: liveMainGenMs } : {}),
+        ...(untimedTotalOut > 0 ? { untimedOutputTokens: untimedTotalOut } : {}),
+        ...(untimedSubOut > 0 ? { untimedSubagentOutputTokens: untimedSubOut } : {}),
+      },
     );
   }
 
@@ -382,6 +433,10 @@ export class CodexTurnStream {
       isCompact,
       baseline: this.latestTotalUsage,
       calls: 0,
+      startedAt: Date.now(),
+      busyMs: 0,
+      busySince: 0,
+      busyKeys: new Set(),
     });
     this.backgroundCodexTurnId = codexTurnId ?? '';
     this.backgroundLocalTurnId = localTurn;
@@ -513,6 +568,13 @@ export class CodexTurnStream {
       const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
       this.settleCompactCardFallback(compactStatus, localTurn);
       this.bgUsageBaseline = undefined;
+      if (entry.busyKeys.size > 0) {
+        entry.busyMs += Date.now() - entry.busySince;
+        entry.busyKeys.clear();
+      }
+      const bgWallMs = entry.startedAt ? Math.max(0, Date.now() - entry.startedAt) : 0;
+      const bgApiDurationMs = bgWallMs > 0 ? Math.max(0, bgWallMs - entry.busyMs) : undefined;
+      const bgDurationMs = durationMs && durationMs > 0 ? durationMs : bgWallMs || undefined;
       this.host.turnSettlement.submit({
         kind: 'turn.settlement',
         op: 'turn-finished',
@@ -521,7 +583,8 @@ export class CodexTurnStream {
         backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
         showStats: !isCompact,
         usage: this.subagents.mergeSubagentUsage(settledUsage, localTurn),
-        durationMs: this.turnDurationMs(durationMs),
+        durationMs: bgDurationMs,
+        ...(bgApiDurationMs !== undefined && bgApiDurationMs > 0 ? { apiDurationMs: bgApiDurationMs } : {}),
         backgroundPending: this.subagents.hasPendingBackground(),
         emitIdle: !promptPending && this.bgTurns.size === 0 && !this.host.isDisposed(),
       });
@@ -565,7 +628,7 @@ export class CodexTurnStream {
       stopReason: status === 'completed' ? 'end_turn' : status,
       usage: this.subagents.mergeSubagentUsage(usage, promptTurnId),
       durationMs: this.turnDurationMs(durationMs),
-      apiDurationMs,
+      ...(apiDurationMs !== undefined && apiDurationMs > 0 ? { apiDurationMs } : {}),
       backgroundPending: this.subagents.hasPendingBackground(),
       emitIdle: false,
     });
@@ -619,7 +682,7 @@ export class CodexTurnStream {
       case 'tool': {
         if (item.trackBusy) {
           const busyKey = `tool:${item.id}`;
-          if (started) this.busyAdd(busyKey);
+          if (started) this.busyAdd(busyKey, turnId);
           else this.busyRemove(busyKey);
         }
         if (item.holdTool) {
@@ -639,7 +702,7 @@ export class CodexTurnStream {
       }
       case 'collabToolCall': {
         const busyKey = `tool:${item.id}`;
-        if (started) this.busyAdd(busyKey);
+        if (started) this.busyAdd(busyKey, turnId);
         else this.busyRemove(busyKey);
         this.subagents.handleCollabToolCall(item);
         return;

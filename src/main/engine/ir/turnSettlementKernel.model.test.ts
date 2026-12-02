@@ -217,4 +217,77 @@ describe('TurnSettlementKernel (K2) fast-check properties across all 8 profiles'
     expect(state.spontaneousTurns).toBeUndefined();
     expect(state.activeSpontaneousTurn).toBeUndefined();
   });
+
+  it('propagates subagentDurationMs from K3 usage.subagentGenMs onto turn.ended across finish/watchdog/dispose', () => {
+    const profile = ENGINE_PLUGINS.omp.protocolProfile.turnSettlement;
+
+    // 1. turn-finished derives subagentDurationMs from usage.subagentGenMs (>0) when omitted
+    let s = createInitialTurnSettlementState();
+    s = reduceTurnSettlement(s, { kind: 'turn.settlement', op: 'prompt-dispatched', origin: 'user' }, profile, 1_000).state;
+    const ended = reduceTurnSettlement(
+      s,
+      {
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        turnId: 1,
+        stopReason: 'end_turn',
+        usage: { inputTokens: 100, outputTokens: 40, genMs: 1_500, mainGenMs: 500, subagentGenMs: 1_000 },
+      },
+      profile,
+      2_000,
+    );
+    const frame = ended.frames.find((f) => f.kind === 'turn.ended');
+    expect(frame).toMatchObject({ kind: 'turn.ended', turnId: 1, subagentDurationMs: 1_000 });
+
+    // 2. Explicit subagentDurationMs overrides usage.subagentGenMs if both provided; zero/missing omits key
+    let s2 = createInitialTurnSettlementState();
+    s2 = reduceTurnSettlement(s2, { kind: 'turn.settlement', op: 'prompt-dispatched', origin: 'user' }, profile, 1_000).state;
+    const explicit = reduceTurnSettlement(
+      s2,
+      {
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        turnId: 1,
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, outputTokens: 5, subagentGenMs: 900 },
+        subagentDurationMs: 750,
+      },
+      profile,
+      2_000,
+    );
+    expect(explicit.frames.find((f) => f.kind === 'turn.ended')).toMatchObject({ subagentDurationMs: 750 });
+
+    // 3. watchdog-killed & disposed propagate usage.subagentGenMs too, and omit when 0/missing
+    let s3 = createInitialTurnSettlementState();
+    s3 = reduceTurnSettlement(s3, { kind: 'turn.settlement', op: 'prompt-dispatched', origin: 'user' }, profile, 1_000).state;
+    const killed = reduceTurnSettlement(
+      s3,
+      {
+        kind: 'turn.settlement',
+        op: 'watchdog-killed',
+        message: 'timeout',
+        usage: { inputTokens: 20, outputTokens: 10, subagentGenMs: 420 },
+      },
+      profile,
+      3_000,
+    );
+    expect(killed.frames.find((f) => f.kind === 'turn.ended')).toMatchObject({ subagentDurationMs: 420 });
+
+    let s4 = createInitialTurnSettlementState();
+    s4 = reduceTurnSettlement(s4, { kind: 'turn.settlement', op: 'prompt-dispatched', origin: 'user' }, profile, 1_000).state;
+    const disposedZero = reduceTurnSettlement(
+      s4,
+      {
+        kind: 'turn.settlement',
+        op: 'disposed',
+        settleOpenTurn: true,
+        usage: { inputTokens: 20, outputTokens: 10, subagentGenMs: 0 },
+      },
+      profile,
+      4_000,
+    );
+    const disposedFrame = disposedZero.frames.find((f) => f.kind === 'turn.ended');
+    expect(disposedFrame).toBeDefined();
+    expect('subagentDurationMs' in disposedFrame!).toBe(false);
+  });
 });

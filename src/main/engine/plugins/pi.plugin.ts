@@ -31,7 +31,7 @@ export const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfil
   kernels: createAuthoritativeKernelModes(),
   background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [], scenarioLifecycle: 'unsupported' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.pi, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false, spontaneousShowStats: false, keepDurationKey: true, keepUsageKey: true },
-  usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
+  usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true, timing: { main: 'per-call', subagent: 'none' } },
   compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, emitsCard: false },
   retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: false, defaultMaxAttempts: 3, requireActiveOnEnd: false, emitsCancelOnAbort: false },
   question: { authority: 'tool-lifecycle', flow: 'single-request', settleOpenOnTurnEnd: true, supportsBackNavigation: false, defaultSkipOptionId: null, emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },

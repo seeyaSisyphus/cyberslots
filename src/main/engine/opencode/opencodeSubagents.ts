@@ -18,7 +18,7 @@ import type { ToolCardController } from '../lifecycle/toolCardController';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { ThinkSplitter } from '../thinkSplitter';
 import { buildToolContent } from '../toolCard';
-import { addBreakdown, bucketsToBreakdown, type UsageBreakdown } from '../turnUsage';
+import { addBreakdown, bucketsToBreakdown, TurnUsageAccumulator, type GenTiming, type UsageBreakdown } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
@@ -71,9 +71,7 @@ export interface OpencodeSubagentsHost {
   }) => void;
   registerBg: (id: string, opts: { title?: string }) => void;
   settleBg: (opts: { key: string; title?: string; onUnderflow: 'ignore' }) => void;
-  addTurnUsage: (raw: { input: number; cacheRead: number; cacheWrite: number; output: number }, opts: { calls: number; model?: string }) => void;
-  addBackgroundUsage: (raw: { input: number; cacheRead: number; cacheWrite: number; output: number }, opts: { calls: number; model?: string }) => void;
-  addBackgroundDurationMs: (ms: number) => void;
+  readonly turnUsage: TurnUsageAccumulator;
   markStepUsage: () => void;
   onChildPermissionAsked: (childSessionId: string, permission: OpencodeDecodedPermissionAsked) => void;
   onChildFormEvent: (childSessionId: string, event: OpencodeDecodedFormEvent) => void;
@@ -153,6 +151,7 @@ export class OpencodeSubagents {
       splitter: new ThinkSplitter(),
       stream: new SubagentStream({ emit: (frame) => this.emitChildProgress(toolCallId, frame) }),
       agentType,
+      stepStartMs: Date.now(),
     };
     this.childSessions.set(childSessionId, view);
     this.pendingChildIds.delete(childSessionId);
@@ -263,6 +262,10 @@ export class OpencodeSubagents {
           this.childModels.set(childSessionId, view.model);
           this.rememberChildModel(view.toolCallId, view.model);
         }
+        return;
+      }
+      case 'session.step.started': {
+        view.stepStartMs = Date.now();
         return;
       }
       case 'session.step.ended': {
@@ -555,45 +558,47 @@ export class OpencodeSubagents {
 
   private addChildStepUsage(view: ChildSubagentView, t: OpencodeTokenBucket): void {
     const raw = { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning };
-    const ownerTurn = this.ownerTurnOf(view.toolCallId);
-    const isCurrentOwner = Boolean(this.host.getTurnStartedAt()) && ownerTurn > 0 && ownerTurn === this.host.getTurnId();
-    if (raw.input || raw.cacheRead || raw.cacheWrite || raw.output) {
+    const hasTokens = Boolean(raw.input || raw.cacheRead || raw.cacheWrite || raw.output);
+    let timing: GenTiming = { untimed: 'engine-no-signal' };
+    if (hasTokens) {
       view.sawStepUsage = true;
       const now = Date.now();
-      let stepDuration = 0;
-      if (view.stepStartMs) {
-        stepDuration = now - view.stepStartMs;
-        if (stepDuration > 0 && isCurrentOwner) {
-          this.host.emitFrame({
-            kind: 'usage.subagent-duration',
-            turnId: ownerTurn,
-            durationMs: stepDuration,
-          });
-        }
-      }
+      const stepDuration = view.stepStartMs !== undefined ? Math.max(0, now - view.stepStartMs) : 0;
+      if (stepDuration > 0) timing = { genMs: stepDuration };
       view.stepStartMs = now;
-      this.bookChildUsage(view, raw, stepDuration, isCurrentOwner);
-      return;
     }
-    this.bookChildUsage(view, raw, 0, isCurrentOwner);
+    this.bookChildUsage(view, raw, timing);
   }
   private bookChildUsage(
     view: ChildSubagentView,
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
-    stepDurationMs = 0,
-    isCurrentOwner = Boolean(this.host.getTurnStartedAt()) && this.ownerTurnOf(view.toolCallId) === this.host.getTurnId(),
+    timing: GenTiming,
   ): void {
-    if (isCurrentOwner) {
-      this.host.addTurnUsage(raw, { calls: 1, model: view.model });
+    const ownerTurn = this.ownerTurnOf(view.toolCallId);
+    const activeOpen = ownerTurn > 0 && this.host.turnUsage.hasOpenTurn(ownerTurn);
+    const rawInputIncludesCache = this.host.turnUsage.controller.currentProfile.rawInputIncludesCache;
+    if (activeOpen) {
+      this.host.turnUsage.addSubagentRaw(raw, {
+        calls: 1,
+        ...(view.model ? { model: view.model } : {}),
+        timing,
+        turnId: ownerTurn,
+      });
+    } else {
+      this.host.turnUsage.addBackground(bucketsToBreakdown(raw, rawInputIncludesCache), {
+        calls: 1,
+        ...(view.model ? { model: view.model } : {}),
+        timing,
+      });
+    }
+    if (Boolean(this.host.getTurnStartedAt()) && activeOpen) {
       this.host.markStepUsage();
     } else {
-      this.host.addBackgroundUsage(raw, { calls: 1, model: view.model });
-      if (stepDurationMs > 0) this.host.addBackgroundDurationMs(stepDurationMs);
       log.info('engine.opencode', 'child usage carried past turn end (will be flushed to ledger)', {
         toolCallId: view.toolCallId,
       });
     }
-    const b = bucketsToBreakdown(raw);
+    const b = bucketsToBreakdown(raw, rawInputIncludesCache);
     const cur = this.childUsage.get(view.toolCallId) ?? {
       b: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
       calls: 0,
@@ -623,7 +628,7 @@ export class OpencodeSubagents {
     const dr = Math.max(0, t.cacheRead - prev.cacheRead);
     const dw = Math.max(0, t.cacheWrite - prev.cacheWrite);
     if (di || dout || dr || dw) {
-      this.bookChildUsage(view, { input: di, cacheRead: dr, cacheWrite: dw, output: dout });
+      this.bookChildUsage(view, { input: di, cacheRead: dr, cacheWrite: dw, output: dout }, { untimed: 'engine-no-signal' });
     }
   }
 

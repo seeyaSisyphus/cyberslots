@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
+import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from '../plugins/opencode.plugin';
 import { OpencodeCompactionUsage } from './opencodeCompactionUsage';
 
 function makeHarness(opts: {
@@ -25,6 +26,8 @@ function makeHarness(opts: {
     isTurnActive: () => opts.turnActive ?? true,
     isDisposed: () => false,
     getContextWindow: () => 200_000,
+    usageProfile: DEFAULT_OPENCODE_FALLBACK_PROFILE.usage,
+    kernelSink: kernel,
     toolCards: kernel.toolCards,
     emitUsageUpdate: (u) => kernel.ingest({ kind: 'usage.update', ...u }),
     api: async (path) => {
@@ -58,9 +61,11 @@ describe('OpencodeCompactionUsage', () => {
     h.usage.resetAfterTurnEnd();
 
     // Background carryover pool + one-shot take
-    h.usage.addChildBackgroundUsage({ input: 20, cacheRead: 5, cacheWrite: 0, output: 10 }, { calls: 1, model: 'openai/gpt-5' });
-    h.usage.addBackgroundDurationMs(1200);
-    expect(h.usage.takeBackgroundUsage()).toMatchObject({ inputTokens: 25, outputTokens: 10, durationMs: 1200 });
+    h.usage.addChildBackgroundUsage(
+      { input: 20, cacheRead: 5, cacheWrite: 0, output: 10 },
+      { calls: 1, model: 'openai/gpt-5', timing: { genMs: 1200 } },
+    );
+    expect(h.usage.takeBackgroundUsage()).toMatchObject({ inputTokens: 25, outputTokens: 10, genMs: 1200 });
     expect(h.usage.takeBackgroundUsage()).toBeUndefined();
   });
 
@@ -99,5 +104,28 @@ describe('OpencodeCompactionUsage', () => {
       expect(settled.content?.text).toContain('10200');
       expect(settled.content?.text).toContain('→ ?');
     }
+  });
+
+  it('snapshotInFlightUsage preserves child timing, byModel, and toolCalls during cumulative fallback', () => {
+    const h = makeHarness();
+    h.usage.onTurnStart();
+    h.usage.onUsageUpdated({ input: 500, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
+    h.usage.resetAfterTurnEnd();
+
+    h.usage.onTurnStart();
+    h.usage.onUsageUpdated({ input: 800, output: 160, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
+    h.usage.turnUsage.addSubagentRaw(
+      { input: 40, cacheRead: 0, cacheWrite: 0, output: 20 },
+      { calls: 1, model: 'anthropic/claude-haiku', toolCalls: 2, timing: { genMs: 1_500 }, turnId: 1 },
+    );
+    const snap = h.usage.snapshotInFlightUsage();
+    expect(snap).toMatchObject({
+      inputTokens: 340,
+      outputTokens: 80,
+      subagentGenMs: 1_500,
+      toolCalls: 2,
+      untimedOutputTokens: 60,
+    });
+    expect(snap?.byModel?.some((m) => m.model === 'anthropic/claude-haiku')).toBe(true);
   });
 });

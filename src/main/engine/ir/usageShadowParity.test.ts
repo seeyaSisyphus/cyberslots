@@ -57,12 +57,13 @@ describe('UsageKernel (K3) shadow dual-run parity', () => {
 
       clock += 100;
       const stepRaw = { input: 600, cacheRead: 200, cacheWrite: 50, output: 120 };
-      ctrl.submit({ kind: 'usage.sample', lane: 'main-step', raw: stepRaw, calls: 1, model: 'm-main' });
+      ctrl.submit({ kind: 'usage.sample', lane: 'main-step', timing: { genMs: 400 }, raw: stepRaw, calls: 1, model: 'm-main' });
 
       const subRaw = { input: 100, cacheRead: 0, output: 30 };
       ctrl.submit({
         kind: 'usage.sample',
         lane: 'subagent',
+        timing: { genMs: 100 },
         raw: subRaw,
         calls: 1,
         model: 'm-sub',
@@ -91,6 +92,9 @@ describe('UsageKernel (K3) shadow dual-run parity', () => {
         contextUsed: 24_000,
         contextMax: 128_000,
         byModel: segs,
+        genMs: profile.foldSubagentIntoParent ? 500 : 400,
+        mainGenMs: 400,
+        ...(profile.foldSubagentIntoParent ? { subagentGenMs: 100 } : {}),
       };
 
       comparator.recordLegacy({
@@ -138,6 +142,7 @@ describe('UsageKernel (K3) shadow dual-run parity', () => {
     ctrl.submit({
       kind: 'usage.sample',
       lane: 'main-cumulative',
+      timing: { untimed: 'n/a' },
       breakdown: { inputTokens: 50_000, cachedInputTokens: 10_000, outputTokens: 2_000 },
       model: 'claude-sonnet',
       origin: 'resume-seed',
@@ -173,13 +178,19 @@ describe('UsageKernel (K3) shadow dual-run parity', () => {
     ctrl.submit({
       kind: 'usage.sample',
       lane: 'main-cumulative',
+      timing: { untimed: 'engine-no-signal' },
       turnId: 1,
       breakdown: { inputTokens: 52_000, cachedInputTokens: 11_000, outputTokens: 2_300 },
       calls: 2,
       model: 'claude-sonnet',
     });
     const settled1 = ctrl.finish({ turnId: 1 });
-    comparator.recordLegacy({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', usage: legacy1 });
+    comparator.recordLegacy({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      usage: legacy1 ? { ...legacy1, untimedOutputTokens: 300 } : undefined,
+    });
     comparator.recordKernel({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', usage: settled1 });
 
     // 3. Turn 2: negative reset (counter reset below Turn 1: 1k+500=1.5k input, 500 cached, 200 output)
@@ -213,13 +224,19 @@ describe('UsageKernel (K3) shadow dual-run parity', () => {
     ctrl.submit({
       kind: 'usage.sample',
       lane: 'main-cumulative',
+      timing: { untimed: 'engine-no-signal' },
       turnId: 2,
       breakdown: { inputTokens: 1_500, cachedInputTokens: 500, outputTokens: 200 },
       calls: 1,
       model: 'claude-sonnet',
     });
     const settled2 = ctrl.finish({ turnId: 2 });
-    comparator.recordLegacy({ type: 'turn.ended', turnId: 2, stopReason: 'end_turn', usage: legacy2 });
+    comparator.recordLegacy({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      usage: legacy2 ? { ...legacy2, untimedOutputTokens: 200 } : undefined,
+    });
     comparator.recordKernel({ type: 'turn.ended', turnId: 2, stopReason: 'end_turn', usage: settled2 });
 
     expect(settled2).toMatchObject({ inputTokens: 1_500, cachedInputTokens: 500, outputTokens: 200 });

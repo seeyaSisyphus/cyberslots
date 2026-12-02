@@ -67,15 +67,22 @@ export type TurnSignalEvidence = {
   readonly atMs?: number;
 };
 
-export type UsageSampleEvidence = {
+export type GenTiming =
+  | { readonly genMs: number }
+  | { readonly untimed: 'engine-no-signal' | 'lost' | 'n/a' };
+
+export interface SubagentBatchSample {
+  readonly breakdown?: UsageBreakdown;
+  readonly raw?: RawTokenBuckets;
+  readonly calls?: number;
+  readonly callsEstimated?: boolean;
+  readonly model?: string;
+}
+
+type MainBillingUsageSample<L extends 'main-step' | 'main-cumulative' | 'background-pool'> = {
   readonly kind: 'usage.sample';
-  readonly lane:
-    | 'main-step'
-    | 'main-cumulative'
-    | 'subagent'
-    | 'background-pool'
-    | 'context-pressure'
-    | 'approx-chars';
+  readonly lane: L;
+  readonly timing: GenTiming;
   readonly raw?: RawTokenBuckets;
   readonly breakdown?: UsageBreakdown;
   readonly used?: number;
@@ -83,12 +90,45 @@ export type UsageSampleEvidence = {
   readonly costUsd?: number;
   readonly calls?: number;
   readonly model?: string;
-  readonly chars?: number;
-  readonly dedupToolCalls?: number;
   readonly origin?: 'model-switch' | 'resume-seed' | 'compaction';
   readonly turnId?: number;
   readonly atMs?: number;
 };
+
+export type UsageSampleEvidence =
+  | MainBillingUsageSample<'main-step'>
+  | MainBillingUsageSample<'main-cumulative'>
+  | MainBillingUsageSample<'background-pool'>
+  | {
+      readonly kind: 'usage.sample';
+      readonly lane: 'subagent';
+      readonly timing: GenTiming;
+      readonly raw?: RawTokenBuckets;
+      readonly breakdown?: UsageBreakdown;
+      readonly samples?: readonly SubagentBatchSample[];
+      readonly calls?: number;
+      readonly model?: string;
+      readonly turnId?: number;
+      readonly atMs?: number;
+    }
+  | {
+      readonly kind: 'usage.sample';
+      readonly lane: 'context-pressure';
+      readonly used?: number;
+      readonly size?: number;
+      readonly costUsd?: number;
+      readonly origin?: 'model-switch' | 'resume-seed' | 'compaction';
+      readonly turnId?: number;
+      readonly atMs?: number;
+    }
+  | {
+      readonly kind: 'usage.sample';
+      readonly lane: 'approx-chars';
+      readonly chars?: number;
+      readonly dedupToolCalls?: number;
+      readonly turnId?: number;
+      readonly atMs?: number;
+    };
 
 export type CompactionSignalEvidence = {
   readonly kind: 'compaction.signal';
@@ -176,6 +216,22 @@ export const EVIDENCE_FRAME_KIND_SET: ReadonlySet<string> = new Set<string>(EVID
 
 export type EvidenceValidationResult = { readonly ok: true } | { readonly ok: false; readonly errors: readonly string[] };
 
+const BILLING_USAGE_LANES = new Set(['main-step', 'main-cumulative', 'subagent', 'background-pool']);
+const NON_BILLING_USAGE_LANES = new Set(['context-pressure', 'approx-chars']);
+const UNTIMED_REASONS = new Set(['engine-no-signal', 'lost', 'n/a']);
+
+function isValidGenTiming(value: unknown): value is GenTiming {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  const hasGen = 'genMs' in rec && rec.genMs !== undefined;
+  const hasUntimed = 'untimed' in rec && rec.untimed !== undefined;
+  if (hasGen === hasUntimed) return false;
+  if (hasGen) {
+    return typeof rec.genMs === 'number' && Number.isFinite(rec.genMs) && rec.genMs >= 0;
+  }
+  return typeof rec.untimed === 'string' && UNTIMED_REASONS.has(rec.untimed);
+}
+
 export function validateEvidenceFrame(frame: unknown): EvidenceValidationResult {
   if (typeof frame !== 'object' || frame === null || Array.isArray(frame)) {
     return { ok: false, errors: ['EvidenceFrame must be a non-null plain object'] };
@@ -190,6 +246,22 @@ export function validateEvidenceFrame(frame: unknown): EvidenceValidationResult 
   }
   if (f.kind === 'subagent.signal' && (typeof f.toolCallId !== 'string' || f.toolCallId.trim().length === 0)) {
     errors.push('subagent.signal requires non-empty toolCallId');
+  }
+  if (f.kind === 'usage.sample') {
+    const raw = frame as Record<string, unknown>;
+    const lane = raw.lane;
+    if (typeof lane !== 'string' || (!BILLING_USAGE_LANES.has(lane) && !NON_BILLING_USAGE_LANES.has(lane))) {
+      errors.push(`usage.sample.lane invalid: ${String(lane)}`);
+    } else if (BILLING_USAGE_LANES.has(lane)) {
+      if (!isValidGenTiming(raw.timing)) {
+        errors.push(`usage.sample(${lane}) requires valid GenTiming timing`);
+      }
+      if (lane === 'subagent' && raw.samples !== undefined && !Array.isArray(raw.samples)) {
+        errors.push('usage.sample(subagent).samples must be an array');
+      }
+    } else if (raw.timing !== undefined) {
+      errors.push(`usage.sample(${lane}) must not specify timing`);
+    }
   }
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }

@@ -1131,6 +1131,7 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
           },
           stopReason: 'stop',
+          durationMs: 25,
         };
         sendLine({ type: 'message_start', message: messageObj });
         sendLine({
@@ -1228,6 +1229,7 @@ function makeFakeChildProcess(engine: 'codex' | 'claude' | 'pi' | 'omp' | 'antig
         const message = {
           role: 'assistant',
           content: [{ type: 'text', text }],
+          duration: 25,
           usage: { input: 6, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 9 },
         };
         sendLine({ type: 'message_start', message });
@@ -2264,6 +2266,7 @@ async function runProductionCompositionSmoke(engine: EngineId, mode: SmokeMode):
     cwd: harness.cwd,
     eventSource,
     modelId: meta.modelId,
+    skipTimingConservation: mode.startsWith('fixture-'),
   });
 
   const autoAnswerUnsub = eventSource.subscribe((ev) => {
@@ -2641,6 +2644,7 @@ async function runRecordedSteerComposition(engine: RecordedSteerEngine): Promise
     cwd: harness.cwd,
     eventSource,
     modelId: meta.modelId,
+    skipTimingConservation: true,
   });
   const capture = attachEnvelopeCapture(deps.sm, meta.id);
   let disposed = false;

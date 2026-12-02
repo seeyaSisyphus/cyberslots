@@ -312,6 +312,7 @@ describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
         'turn.retry.settled-after-turn-end',
         'turn.retry.unsettled-at-turn-end',
         'turn.started.duplicate',
+        'usage.timing-conservation',
       ].sort(),
     );
     for (const code of ALL_INVARIANT_CODES) {
@@ -1189,6 +1190,29 @@ describe('TurnInvariantMonitor / G1 steer 生命周期', () => {
       m.reset(SESSION);
       expect(m.hasOpenTurns(SESSION)).toBe(false);
       expect(m.evaluateSilentFinalize(SESSION, ENGINE)).toEqual([]);
+    } finally {
+      m.dispose();
+    }
+  });
+
+  it('usage.timing-conservation 是 runtime 且通过 TurnInvariantMonitor 上报审计', () => {
+    const runtimeSeen: string[] = [];
+    const m = new TurnInvariantMonitor({
+      onRuntimeViolation: (_sid, _eng, v) => runtimeSeen.push(v.code),
+    });
+    try {
+      expect(INVARIANT_CODE_DISPOSITION['usage.timing-conservation']).toBe('runtime');
+      expect(RUNTIME_CODES.has('usage.timing-conservation')).toBe(true);
+      m.observe(SESSION, 'omp', { type: 'turn.started', turnId: 1 });
+      m.observe(SESSION, 'omp', {
+        type: 'turn.ended',
+        turnId: 1,
+        stopReason: 'end_turn',
+        durationMs: 2_000,
+        apiDurationMs: 6_500,
+      });
+      expect(runtimeSeen).toEqual(['usage.timing-conservation']);
+      expect(codes()).toEqual(['usage.timing-conservation']);
     } finally {
       m.dispose();
     }

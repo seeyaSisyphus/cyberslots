@@ -26,7 +26,8 @@
       "contextUsed": 14132,
       "inputTokens": 14126,
       "outputTokens": 6,
-      "totalTokens": 14132
+      "totalTokens": 14132,
+      "untimedOutputTokens": 6
     }
   },
   {
@@ -87,7 +88,8 @@
       "contextUsed": 14200,
       "inputTokens": 14164,
       "outputTokens": 36,
-      "totalTokens": 14200
+      "totalTokens": 14200,
+      "untimedOutputTokens": 36
     }
   },
   {

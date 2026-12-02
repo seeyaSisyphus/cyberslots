@@ -424,10 +424,8 @@ export class OpencodeAdapter
       emitToolSingle: (frame) => this.toolCards.emitSettle({ ...frame, mode: 'snapshot' }),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       settleBg: (bgOpts) => this.bg.settle(bgOpts),
-      addTurnUsage: (raw, usageOpts) => this.usage.addChildTurnUsage(raw, usageOpts),
-      addBackgroundUsage: (raw, usageOpts) => this.usage.addChildBackgroundUsage(raw, usageOpts),
-      addBackgroundDurationMs: (ms) => this.usage.addBackgroundDurationMs(ms),
-      markStepUsage: () => {},
+      turnUsage: this.usage.turnUsage,
+      markStepUsage: () => this.usage.markStepUsage(),
       onChildPermissionAsked: (childSessionId, perm) => this.handlePermissionAsked(childSessionId, perm),
       onChildFormEvent: (childSessionId, event) => this.forms.handleDecodedSse(childSessionId, event),
       onSseTap: this.opts.onSseTap,
@@ -837,10 +835,10 @@ export class OpencodeAdapter
       this.settleCurrentTurn('background', undefined, false);
     }
     this.splitter.reset();
-    this.usage.onTurnStart();
     this.toolEvents.clear();
     this.toolCards.clear();
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    this.usage.onTurnStart();
     const turnId = this.turnId;
     this.kernel.beginPrompt({ turnId });
     this.bg.drain();
@@ -1395,9 +1393,9 @@ export class OpencodeAdapter
       case 'session.execution.started': {
         if (!this.turnSettlement.isPromptPending() && !this.turnSettlement.isSpontaneous()) {
           this.splitter.reset();
-          this.usage.onTurnStart();
           this.toolCards.clear();
           this.turnSettlement.submit({ kind: 'turn.settlement', op: 'spontaneous-started', origin: 'background' });
+          this.usage.onTurnStart();
         }
         return;
       }

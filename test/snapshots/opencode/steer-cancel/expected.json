@@ -466,7 +466,8 @@
       "contextUsed": 14897,
       "inputTokens": 14126,
       "outputTokens": 771,
-      "totalTokens": 14897
+      "totalTokens": 14897,
+      "untimedOutputTokens": 771
     }
   }
 ]

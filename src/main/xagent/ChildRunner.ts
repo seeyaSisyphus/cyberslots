@@ -11,7 +11,15 @@
 
 import { redactErrorMessage } from '@shared/errorDetail';
 import type { EngineEvent, SessionStatus, UsageInfo, UsageModelSegment } from '@shared/types';
-import type { XAgentAccess, XAgentLiveProgress, XAgentResumeMode, XAgentRetaskMode, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
+import type {
+  XAgentAccess,
+  XAgentLiveProgress,
+  XAgentResumeMode,
+  XAgentRetaskMode,
+  XAgentTaskRecord,
+  XAgentTaskStatus,
+  XAgentTimingTotals,
+} from '@shared/xagent';
 import { canResumeXAgentTask, findActiveXAgentChildUser, isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
 import type { ApprovalRelay } from './ApprovalRelay';
@@ -82,8 +90,10 @@ interface ActiveChildRun {
   childReleased: boolean;
   usageBaseline?: UsageInfo;
   costBaseline?: number;
+  timingBaseline?: XAgentTimingTotals;
   usageSubtract?: UsageInfo;
   costSubtract?: number;
+  timingSubtract?: XAgentTimingTotals;
   lastError?: string;
   lastChildStatus?: SessionStatus;
   lastProgressPushAt: number;
@@ -183,7 +193,11 @@ export function mergeResumedUsage(base: UsageInfo | undefined, incoming: UsageIn
     totalTokens: sumMetric(base.totalTokens, incoming.totalTokens),
     cachedInputTokens: sumMetric(base.cachedInputTokens, incoming.cachedInputTokens),
     apiCalls: sumMetric(base.apiCalls, incoming.apiCalls),
-    durationMs: sumMetric(base.durationMs, incoming.durationMs),
+    genMs: sumMetric(base.genMs, incoming.genMs),
+    mainGenMs: sumMetric(base.mainGenMs, incoming.mainGenMs),
+    subagentGenMs: sumMetric(base.subagentGenMs, incoming.subagentGenMs),
+    untimedOutputTokens: sumMetric(base.untimedOutputTokens, incoming.untimedOutputTokens),
+    untimedSubagentOutputTokens: sumMetric(base.untimedSubagentOutputTokens, incoming.untimedSubagentOutputTokens),
     toolCalls: sumMetric(base.toolCalls, incoming.toolCalls),
     contextUsed: incoming.contextUsed,
     contextMax: incoming.contextMax,
@@ -238,7 +252,11 @@ export function subtractRetaskUsage(current: UsageInfo | undefined, baseline: Us
     totalTokens: subtractMetric(current.totalTokens, baseline.totalTokens),
     cachedInputTokens: subtractMetric(current.cachedInputTokens, baseline.cachedInputTokens),
     apiCalls: subtractMetric(current.apiCalls, baseline.apiCalls),
-    durationMs: subtractMetric(current.durationMs, baseline.durationMs),
+    genMs: subtractMetric(current.genMs, baseline.genMs),
+    mainGenMs: subtractMetric(current.mainGenMs, baseline.mainGenMs),
+    subagentGenMs: subtractMetric(current.subagentGenMs, baseline.subagentGenMs),
+    untimedOutputTokens: subtractMetric(current.untimedOutputTokens, baseline.untimedOutputTokens),
+    untimedSubagentOutputTokens: subtractMetric(current.untimedSubagentOutputTokens, baseline.untimedSubagentOutputTokens),
     toolCalls: subtractMetric(current.toolCalls, baseline.toolCalls),
     byModel,
   };
@@ -246,6 +264,66 @@ export function subtractRetaskUsage(current: UsageInfo | undefined, baseline: Us
 
 export function subtractRetaskCost(current: number | undefined, baseline: number | undefined): number | undefined {
   return current === undefined && baseline === undefined ? undefined : Math.max(0, (current ?? 0) - (baseline ?? 0));
+}
+
+export function timingOfRecord(t?: XAgentTimingTotals): XAgentTimingTotals | undefined {
+  if (!t) return undefined;
+  const genMs = positiveOrUndefined(t.genMs);
+  const rateMs = positiveOrUndefined(t.rateMs);
+  const rateOutput = positiveOrUndefined(t.rateOutput);
+  if (genMs === undefined && rateMs === undefined && rateOutput === undefined) return undefined;
+  return compactDefined({ genMs, rateMs, rateOutput });
+}
+
+export function subtractRetaskTiming(
+  current?: XAgentTimingTotals,
+  baseline?: XAgentTimingTotals,
+): XAgentTimingTotals {
+  if (!current) return {};
+  if (!baseline) return timingOfRecord(current) ?? {};
+  const genMs = positiveOrUndefined(subtractMetric(positiveOrUndefined(current.genMs), positiveOrUndefined(baseline.genMs)));
+  const rateMs = positiveOrUndefined(subtractMetric(positiveOrUndefined(current.rateMs), positiveOrUndefined(baseline.rateMs)));
+  const rateOutput = positiveOrUndefined(
+    subtractMetric(positiveOrUndefined(current.rateOutput), positiveOrUndefined(baseline.rateOutput)),
+  );
+  return compactDefined({ genMs, rateMs, rateOutput });
+}
+
+export function mergeResumedTiming(
+  base?: XAgentTimingTotals,
+  incoming?: XAgentTimingTotals,
+): XAgentTimingTotals {
+  if (!base) return timingOfRecord(incoming) ?? {};
+  if (!incoming) return timingOfRecord(base) ?? {};
+  const genMs = positiveOrUndefined(sumMetric(positiveOrUndefined(base.genMs), positiveOrUndefined(incoming.genMs)));
+  const rateMs = positiveOrUndefined(sumMetric(positiveOrUndefined(base.rateMs), positiveOrUndefined(incoming.rateMs)));
+  const rateOutput = positiveOrUndefined(
+    sumMetric(positiveOrUndefined(base.rateOutput), positiveOrUndefined(incoming.rateOutput)),
+  );
+  return compactDefined({ genMs, rateMs, rateOutput });
+}
+
+function timingFromSettleResult(settleResult: TurnSettleResult): XAgentTimingTotals {
+  const genMs = positiveOrUndefined(settleResult.genMs ?? settleResult.usage?.genMs);
+  const hasTurnSettleTiming =
+    settleResult.genMs !== undefined ||
+    settleResult.rateMs !== undefined ||
+    settleResult.rateOutput !== undefined;
+  if (hasTurnSettleTiming) {
+    return compactDefined({
+      genMs,
+      rateMs: positiveOrUndefined(settleResult.rateMs),
+      rateOutput: positiveOrUndefined(settleResult.rateOutput),
+    });
+  }
+  const untimedOut = settleResult.usage?.untimedOutputTokens ?? 0;
+  const rawOut = settleResult.usage?.outputTokens ?? 0;
+  const fallbackRateOut = genMs !== undefined && rawOut > untimedOut ? rawOut - untimedOut : undefined;
+  return compactDefined({
+    genMs,
+    rateMs: fallbackRateOut !== undefined ? genMs : undefined,
+    rateOutput: fallbackRateOut,
+  });
 }
 
 async function raceWithTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -304,8 +382,14 @@ export class ChildRunner {
       childReleased: false,
       ...(opts?.resumed && task.usageBeforeHandover ? { usageBaseline: task.usageBeforeHandover } : {}),
       ...(opts?.resumed && task.costBeforeHandover !== undefined ? { costBaseline: task.costBeforeHandover } : {}),
+      ...(opts?.resumed && timingOfRecord(task.timingBeforeHandover)
+        ? { timingBaseline: timingOfRecord(task.timingBeforeHandover) }
+        : {}),
       ...(task.usageBaselineForRetask ? { usageSubtract: task.usageBaselineForRetask } : {}),
       ...(task.costBaselineForRetask !== undefined ? { costSubtract: task.costBaselineForRetask } : {}),
+      ...(timingOfRecord(task.timingBaselineForRetask)
+        ? { timingSubtract: timingOfRecord(task.timingBaselineForRetask) }
+        : {}),
       lastProgressPushAt: 0,
       toolCallCount: 0,
       seenTools: new Map(),
@@ -413,8 +497,10 @@ export class ChildRunner {
           ? {
               usageBeforeHandover: cur.usage,
               costBeforeHandover: cur.costUsd,
+              timingBeforeHandover: timingOfRecord(cur),
               usageBaselineForRetask: undefined,
               costBaselineForRetask: undefined,
+              timingBaselineForRetask: undefined,
             }
           : {}),
       }) ?? cur;
@@ -795,26 +881,28 @@ export class ChildRunner {
     preSnap: XAgentSessionUsageSnapshot | undefined,
     settleResult: TurnSettleResult | undefined,
     fallbackModel?: string,
-  ): XAgentSessionUsageSnapshot | undefined {
+  ): { snapshot: XAgentSessionUsageSnapshot; fromSnapshot: boolean } | undefined {
     const postTok = totalUsageTokens(postSnap?.usage);
     const preTok = totalUsageTokens(preSnap?.usage);
     let chosen: XAgentSessionUsageSnapshot | undefined;
+    let fromSnapshot = false;
     if (postSnap && postTok > 0 && postTok >= preTok) {
       chosen = postSnap;
+      fromSnapshot = true;
     } else if (preSnap && preTok > 0) {
       chosen = preSnap;
+      fromSnapshot = true;
     } else if (settleResult && hasPositiveUsageTokens(settleResult.usage)) {
       const model = settleResult.resolvedModel ?? fallbackModel;
       const usageWithCtx =
         settleResult.usage.contextUsed === undefined && settleResult.contextUsed !== undefined
           ? { ...settleResult.usage, contextUsed: settleResult.contextUsed }
           : settleResult.usage;
+      const settleTiming = timingFromSettleResult(settleResult);
       chosen = {
         usage: usageWithCtx,
         ...(model ? { resolvedModel: model } : {}),
-        ...(settleResult.usage.durationMs !== undefined && settleResult.usage.durationMs > 0
-          ? { genMs: settleResult.usage.durationMs }
-          : {}),
+        ...settleTiming,
       };
     }
     if (!chosen) return undefined;
@@ -826,10 +914,10 @@ export class ChildRunner {
         chosen.resolvedModel ?? fallbackModel,
       );
       if (costUsd !== undefined) {
-        return { ...chosen, costUsd };
+        return { snapshot: { ...chosen, costUsd }, fromSnapshot };
       }
     }
-    return chosen;
+    return { snapshot: chosen, fromSnapshot };
   }
 
   /** 先取快照再真正 abort 子会话（待有限窗口后才进 finishTerminal 释放运行时），
@@ -937,9 +1025,9 @@ export class ChildRunner {
         postTranscript,
         streamTranscript: run.stream.transcript,
       });
-      let picked: XAgentSessionUsageSnapshot | undefined;
+      let pickedResult: { snapshot: XAgentSessionUsageSnapshot; fromSnapshot: boolean } | undefined;
       try {
-        picked = this.pickAuthoritativeUsage(
+        pickedResult = this.pickAuthoritativeUsage(
           childSessionId,
           postSnap,
           preSnap,
@@ -950,11 +1038,13 @@ export class ChildRunner {
         // 快照/计价异常不得丢弃已抢救的正文，亦不得阻断 finishTerminal 收口
       }
 
-      const hasCumulativeSnapshot = !!(postSnap ?? preSnap);
+      const picked = pickedResult?.snapshot;
+      const hasCumulativeSnapshot = !!pickedResult?.fromSnapshot;
       const taskUsage = hasCumulativeSnapshot
         ? subtractRetaskUsage(picked?.usage, run.usageSubtract, picked?.resolvedModel ?? run.lastObservedModel)
         : picked?.usage;
       const taskCostUsd = hasCumulativeSnapshot ? subtractRetaskCost(picked?.costUsd, run.costSubtract) : picked?.costUsd;
+      const taskTiming = hasCumulativeSnapshot ? subtractRetaskTiming(picked, run.timingSubtract) : timingOfRecord(picked);
 
       await this.finishTerminal(run, {
         status: opts.status,
@@ -965,9 +1055,9 @@ export class ChildRunner {
           usage: taskUsage,
           costUsd: taskCostUsd,
           resolvedModel: picked?.resolvedModel || undefined,
-          genMs: picked?.genMs,
-          rateMs: picked?.rateMs,
-          rateOutput: picked?.rateOutput,
+          genMs: taskTiming?.genMs,
+          rateMs: taskTiming?.rateMs,
+          rateOutput: taskTiming?.rateOutput,
         }),
         skipTerminalXlog: true,
       });
@@ -1011,9 +1101,10 @@ export class ChildRunner {
         (snap.usage.approx !== true && snapTok >= resTok));
     const effectiveUsage = useSnapshot ? snap.usage : result.usage;
     const effectiveModel = useSnapshot ? (snap.resolvedModel ?? result.resolvedModel) : result.resolvedModel;
-    const genMs = useSnapshot ? (snap.genMs ?? result.usage?.durationMs) : (result.usage?.durationMs ?? snap?.genMs);
-    const rateMs = useSnapshot ? snap.rateMs : undefined;
-    const rateOutput = useSnapshot ? snap.rateOutput : undefined;
+    const rawTiming = useSnapshot
+      ? (timingOfRecord(snap) ?? {})
+      : timingFromSettleResult(result);
+    const taskTiming = useSnapshot ? subtractRetaskTiming(rawTiming, run.timingSubtract) : rawTiming;
     const costUsd = useSnapshot && snap.costUsd !== undefined
       ? snap.costUsd
       : this.safeEstimateCostUsd(
@@ -1039,9 +1130,9 @@ export class ChildRunner {
         error,
         usage: taskUsage,
         costUsd: taskCostUsd,
-        genMs: positiveOrUndefined(genMs),
-        rateMs: positiveOrUndefined(rateMs),
-        rateOutput: positiveOrUndefined(rateOutput),
+        genMs: taskTiming.genMs,
+        rateMs: taskTiming.rateMs,
+        rateOutput: taskTiming.rateOutput,
         resolvedModel: effectiveModel,
         stopReason: result.stopReason,
       }),
@@ -1144,6 +1235,7 @@ export class ChildRunner {
       outcome.resolvedModel ?? run.lastObservedModel ?? cur.resolvedModel ?? cur.modelId,
     );
     const costUsd = sumMetric(run.costBaseline, outcome.costUsd);
+    const mergedTiming = mergeResumedTiming(run.timingBaseline, outcome);
     const updated = this.store.update(run.taskId, {
       status: transitionXAgentStatus(cur.status, outcome.status),
       closeReason: outcome.closeReason,
@@ -1156,9 +1248,9 @@ export class ChildRunner {
         error: outcome.error,
         usage,
         costUsd,
-        genMs: outcome.genMs,
-        rateMs: outcome.rateMs,
-        rateOutput: outcome.rateOutput,
+        genMs: mergedTiming.genMs,
+        rateMs: mergedTiming.rateMs,
+        rateOutput: mergedTiming.rateOutput,
       }),
     });
 
@@ -1256,14 +1348,16 @@ export class ChildRunner {
     const usage = mergeResumedUsage(run.usageBaseline, taskUsage, model);
     const taskCostUsd = subtractRetaskCost(snapshotCost, run.costSubtract);
     const costUsd = sumMetric(run.costBaseline, taskCostUsd);
+    const taskTiming = subtractRetaskTiming(snapshot, run.timingSubtract);
+    const mergedTiming = mergeResumedTiming(run.timingBaseline, taskTiming);
     if (totalUsageTokens(usage) < totalUsageTokens(task.usage)) return;
     this.store.update(run.taskId, compactDefined({
       usage,
       costUsd,
       resolvedModel: model || undefined,
-      genMs: snapshot.genMs,
-      rateMs: snapshot.rateMs,
-      rateOutput: snapshot.rateOutput,
+      genMs: mergedTiming.genMs,
+      rateMs: mergedTiming.rateMs,
+      rateOutput: mergedTiming.rateOutput,
       updatedAt: task.updatedAt,
     }));
   }
@@ -1362,18 +1456,20 @@ export class ChildRunner {
           : undefined;
         const snapshotCost = subtractRetaskCost(rawSnapshotCost, run.costSubtract);
         const snapshotUsage = snap ? subtractRetaskUsage(snap.usage, run.usageSubtract, fallbackModel) : undefined;
+        const snapshotTiming = snap ? subtractRetaskTiming(snap, run.timingSubtract) : undefined;
         const usage = snapshotUsage && hasPositiveUsageTokens(snapshotUsage)
           ? mergeResumedUsage(run.usageBaseline, snapshotUsage, fallbackModel)
           : undefined;
         const costUsd = sumMetric(run.costBaseline, snapshotCost);
+        const mergedTiming = snapshotTiming ? mergeResumedTiming(run.timingBaseline, snapshotTiming) : timingOfRecord(run.timingBaseline);
         const transcript = this.readChildTranscript(run, run.childSessionId, { fallbackToStreamOnMask: true });
         const curTask = this.store.get(run.taskId);
         this.store.update(run.taskId, compactDefined({
           usage,
           costUsd,
-          genMs: snap?.genMs,
-          rateMs: snap?.rateMs,
-          rateOutput: snap?.rateOutput,
+          genMs: mergedTiming?.genMs,
+          rateMs: mergedTiming?.rateMs,
+          rateOutput: mergedTiming?.rateOutput,
           resolvedModel: fallbackModel || undefined,
           recoverySnapshot: transcript || undefined,
           updatedAt: curTask?.updatedAt,

@@ -223,11 +223,8 @@ export class TurnOutputDurationTracker {
       }
       case 'turn.ended': {
         const measured = this.finish();
-        if (measured === undefined) return event;
-        // 派生流时长单列透出（>0 才带）：面板 genMs 口径的消息通道来源。
-        const sub = measured.subagentMs > 0 ? { subagentDurationMs: measured.subagentMs } : undefined;
-        if (event.outputDurationMs !== undefined) return { ...event, ...sub };
-        return { ...event, outputDurationMs: measured.outputDurationMs, ...sub };
+        if (measured === undefined || event.outputDurationMs !== undefined) return event;
+        return { ...event, outputDurationMs: measured };
       }
       default:
         return event;
@@ -280,14 +277,13 @@ export class TurnOutputDurationTracker {
     clock.cumulativeSubagentMs += event.durationMs;
   }
 
-  /** 收尾测量：`outputDurationMs` 语义不变（父级输出流 + 派生流，tip 口径），
-   *  `subagentMs` 是纯派生流时长的单列透出（面板 genMs 用，互不双计）。 */
-  private finish(): { outputDurationMs: number; subagentMs: number } | undefined {
+  /** 收尾测量：`outputDurationMs` 仅服务单回合 TurnStats `t/s`（父级输出流 + 派生流）；
+   *  `subagentDurationMs` 由 K3 UsageKernel 唯一产出，此处不再附加。 */
+  private finish(): number | undefined {
     if (!this.clock) return undefined;
     this.closeSegment(this.clock);
-    const subagentMs = this.clock.cumulativeSubagentMs;
-    const total = this.clock.totalMs + subagentMs;
+    const total = this.clock.totalMs + this.clock.cumulativeSubagentMs;
     this.clock = undefined;
-    return total > 0 ? { outputDurationMs: total, subagentMs } : undefined;
+    return total > 0 ? total : undefined;
   }
 }

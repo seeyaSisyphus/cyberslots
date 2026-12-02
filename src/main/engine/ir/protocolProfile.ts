@@ -83,6 +83,11 @@ export interface TurnSettlementKernelProfile {
   /** error 帧缺省 `code` 时是否自动回退到 `errorMessage`（antigravity 口径）。 */
   readonly errorCodeFallbackToMessage?: boolean;
 }
+export interface UsageTimingProfile {
+  readonly main: 'per-call' | 'wall-minus-busy' | 'none';
+  readonly subagent: 'transcript-clock' | 'step-boundary' | 'none';
+}
+
 export interface UsageKernelProfile {
   readonly accountingSource: 'cumulative' | 'delta' | 'step-snapshot' | 'result-only';
   /** 原始输入字段是否已包含缓存命中量。 */
@@ -91,6 +96,8 @@ export interface UsageKernelProfile {
   readonly allowApproxFallback: boolean;
   readonly contextResetOnCompaction: boolean;
   readonly supportsNegativeResetDetection: boolean;
+  /** 用量生成时长能力声明（仅服务门禁、测试与 TurnInvariantMonitor；K3 禁读引擎 id）。 */
+  readonly timing: UsageTimingProfile;
 }
 
 export interface CompactionKernelProfile {
@@ -277,7 +284,7 @@ export function resolveProtocolProfile(
     kernels: { ...profile.kernels },
     background: { ...profile.background },
     turnSettlement: { ...profile.turnSettlement },
-    usage: { ...profile.usage },
+    usage: { ...profile.usage, timing: { ...profile.usage.timing } },
     compaction: { ...profile.compaction },
     retry: { ...profile.retry },
     question: { ...profile.question },
@@ -296,7 +303,13 @@ export function resolveProtocolProfile(
         kernels: p.kernels ? { ...merged.kernels, ...p.kernels } : merged.kernels,
         background: p.background ? { ...merged.background, ...p.background } : merged.background,
         turnSettlement: p.turnSettlement ? { ...merged.turnSettlement, ...p.turnSettlement } : merged.turnSettlement,
-        usage: p.usage ? { ...merged.usage, ...p.usage } : merged.usage,
+        usage: p.usage
+          ? {
+              ...merged.usage,
+              ...p.usage,
+              timing: p.usage.timing ? { ...merged.usage.timing, ...p.usage.timing } : merged.usage.timing,
+            }
+          : merged.usage,
         compaction: p.compaction ? { ...merged.compaction, ...p.compaction } : merged.compaction,
         retry: p.retry ? { ...merged.retry, ...p.retry } : merged.retry,
         question: p.question ? { ...merged.question, ...p.question } : merged.question,
@@ -345,6 +358,7 @@ const DEFAULT_PROTOCOL_PROFILE_BASE: ProtocolProfileBase = {
     allowApproxFallback: false,
     contextResetOnCompaction: false,
     supportsNegativeResetDetection: false,
+    timing: { main: 'none', subagent: 'none' },
   },
   compaction: {
     mode: 'prompt-command',

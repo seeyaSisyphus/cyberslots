@@ -143,22 +143,22 @@ describe('SessionUsageChip 行集合（2026-10-11 用户裁决：披露面移除
     expect(text).toContain('预估费用');
   });
 
-  it('生成速率 = 合并 output / genMs：台账下行与面板分子同集合', async () => {
+  it('生成速率仅统计已计时集合：未计时台账下行不抬高 tok/s', async () => {
     await openPanel();
     const text = panelText();
-    expect(text).toContain('150 tok/s'); // (1000 + 500) / 10s
-    expect(text).not.toContain('100 tok/s');
+    expect(text).toContain('100 tok/s'); // 仅已计时 1000 / 10s；未计时台账 500 不进分子
+    expect(text).not.toContain('150 tok/s');
     expect(text).toContain('↓ 下行');
     expect(text).toContain('1.5k');
   });
 
-  it('LLM 行与速率分母读 genMs（父级 + 派生流 + 台账 + 存量回算）', async () => {
-    // genMs = 10s + 30s + 5s + 5s = 50s；合并 output = 1500 ⇒ 30 tok/s。
+  it('LLM / 速率 / 墙钟合计读统一三元组 (genMs, rateMs, rateOutput) 与 ledger.wallMs', async () => {
+    // genMs = 10s + 30s + 10s = 50s；rateOutput = 1000 + 500 = 1500 ⇒ 30 tok/s；
+    // wallMs = 20s (turns) + 12s (ledger.wallMs) = 32s。
     (window as unknown as { cyberslots: unknown }).cyberslots = {
       sessionUsageCost: vi.fn(async () => ({
         ...COST,
-        ledger: { ...COST.ledger, genMs: 5_000 },
-        backfillGenMs: 5_000,
+        ledger: { ...COST.ledger, genMs: 10_000, rateMs: 10_000, rateOutput: 500, wallMs: 12_000 },
       })),
       turnUsageCosts,
     };
@@ -177,6 +177,74 @@ describe('SessionUsageChip 行集合（2026-10-11 用户裁决：披露面移除
     expect(text).toContain('50s');
     expect(text).toContain('30 tok/s');
     expect(text).not.toContain('150 tok/s');
+    expect(text).toContain('32s');
     expect(text).toContain('1.5k');
+  });
+
+  it('有效计时覆盖率 < 50% 时隐藏生成速率行，保留 ↓ 下行与 LLM 耗时', async () => {
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionUsageCost: vi.fn(async () => ({
+        ...COST,
+        ledger: { ...COST.ledger, output: 5_000, genMs: 0, rateMs: 0, rateOutput: 0 },
+      })),
+      turnUsageCosts,
+    };
+    await openPanel();
+    const text = panelText();
+    expect(text).toContain('6k');
+    expect(text).toContain('10s');
+    expect(text).not.toContain('生成速率');
+    expect(text).not.toContain('tok/s');
+  });
+
+  it('回合完成自动弹卡时，墙钟合计滚动起点纳入上一状态的 ledger.wallMs', async () => {
+    const ledgerOnlyCost: SessionUsageCost = {
+      costUsd: 0.5,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 1, input: 100, output: 50, cached: 0, genMs: 5_000, rateMs: 5_000, rateOutput: 50, wallMs: 12_000, toolCalls: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
+    };
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionUsageCost: vi.fn(async () => ledgerOnlyCost),
+      turnUsageCosts,
+    };
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const initialMsgs: UnifiedMessage[] = [
+      { kind: 'turn_end', id: 'te-0', turnId: 1, stopReason: 'end_turn', createdAt: dayStart },
+    ];
+    useChatStore.setState({
+      ui: { [SID]: { messages: initialMsgs, hydrated: true } },
+    } as never);
+    await act(async () => {
+      root.render(<SessionUsageChip sessionId={SID} />);
+    });
+    await flush();
+
+    const nextMsgs: UnifiedMessage[] = [
+      ...initialMsgs,
+      {
+        kind: 'turn_end',
+        id: 'te-1',
+        turnId: 2,
+        stopReason: 'end_turn',
+        durationMs: 11_000,
+        apiDurationMs: 10_000,
+        usage: { inputTokens: 200, outputTokens: 100 },
+        createdAt: dayStart + 60_000,
+      },
+    ];
+    await act(async () => {
+      useChatStore.setState({
+        ui: { [SID]: { messages: nextMsgs, hydrated: true } },
+      } as never);
+    });
+    await flush();
+
+    // 墙钟合计当前值为 11s + 12s = 23s，且因 prevTotals.wallMs=12s (!== '23s') 触发了卷轴滚动态
+    const wallRolling = document.body.querySelector('[aria-label="23s"]');
+    expect(wallRolling).not.toBeNull();
+    // 卷轴态每个数字位都会渲染一个 w-[1ch] 滚筒（静态态无 w-[1ch] 子节点）
+    expect(wallRolling!.querySelectorAll('.w-\\[1ch\\]').length).toBeGreaterThan(0);
   });
 });

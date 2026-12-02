@@ -13,7 +13,6 @@ function createHarness() {
   const railEnds: Array<{ runId: string; status: string }> = [];
   const booked: Array<{ childId: string; detail: DshSubagentDetail; lane: string }> = [];
   const childTotals = new Map<string, number>();
-  let bgDurationMs = 0;
   let disposed = false;
 
   const host: DshWorkflowHost = {
@@ -32,9 +31,6 @@ function createHarness() {
       if (detail.totalTokens) childTotals.set(childId, detail.totalTokens);
     },
     childTotalTokens: (childId) => childTotals.get(childId) ?? 0,
-    addBackgroundDurationMs: (ms) => {
-      bgDurationMs += ms;
-    },
     controlTimeoutMs: 5_000,
   };
 
@@ -48,7 +44,6 @@ function createHarness() {
     railStarts,
     railEnds,
     booked,
-    getBgDurationMs: () => bgDurationMs,
     setDisposed: (v: boolean) => {
       disposed = v;
     },
@@ -133,7 +128,6 @@ describe('DshWorkflowCoordinator', () => {
     expect(h.released).toEqual(['workflow-run:run-1']);
     expect(h.bgSettled).toEqual([{ key: 'run-1', onUnderflow: 'ignore' }]);
     expect(h.railEnds).toEqual([{ runId: 'run-1', status: 'completed' }]);
-    expect(h.getBgDurationMs()).toBe(1_500);
 
     const auditFrames = h.frames.filter((f) => f.toolCallId === 'call-audit');
     const lastWorkflow = auditFrames.at(-1)?.content?.workflow;

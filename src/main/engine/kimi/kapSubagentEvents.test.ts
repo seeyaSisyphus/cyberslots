@@ -38,7 +38,7 @@ function createSubagentHarness() {
     markSubagentHistoryReady: () => undefined,
     applyTaskFrame: (task, meta) => appliedFrames.push({ task, meta }),
     applyTaskList: (ownerAgentId, entries) => appliedLists.push({ owner: ownerAgentId, count: entries.length }),
-    addStepUsage: () => undefined,
+    addSubagentStepUsage: () => undefined,
   };
 
   const sub = new KapSubagentEvents(host);

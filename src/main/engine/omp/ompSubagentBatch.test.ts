@@ -6,8 +6,13 @@ import { OmpSubagentBatch } from './ompSubagentBatch';
 
 function makeBatch() {
   const settledTools = new SettledTools();
-  const turnUsage = new TurnUsageAccumulator();
   const emitted: Array<{ cardId: string; status?: string; text?: string }> = [];
+  const emittedFrames: Array<{ kind: string; turnId?: number; durationMs?: number }> = [];
+  const turnUsage = new TurnUsageAccumulator({
+    emit: (frame) => {
+      if (frame.kind === 'usage.subagent-duration') emittedFrames.push(frame);
+    },
+  });
   const batch = new OmpSubagentBatch({
     settledTools,
     turnUsage,
@@ -16,9 +21,8 @@ function makeBatch() {
     isSessionSettled: () => false,
     emitSubagentStream: vi.fn(),
     emitSubagentCard: (view, extra) => emitted.push({ cardId: view.cardId, status: extra.status, text: view.resultText ?? extra.text }),
-    emitSubagentDuration: vi.fn(),
   });
-  return { batch, emitted, settledTools };
+  return { batch, emitted, emittedFrames, settledTools, turnUsage };
 }
 
 describe('OmpSubagentBatch', () => {
@@ -98,5 +102,75 @@ describe('OmpSubagentBatch', () => {
 
     expect(batch.subagents.has(active.viewKey)).toBe(true);
     expect(active.stream.transcript.length).toBeGreaterThan(0);
+  });
+
+  it('routes subagent samples + duration atomically via addSubagentBatch to open turn vs background', () => {
+    const { batch, emittedFrames, turnUsage } = makeBatch();
+    turnUsage.openTurn(1);
+
+    vi.spyOn(batch.subagentUsage, 'harvestByTurn').mockReturnValueOnce([
+      {
+        turnId: 1,
+        samples: [
+          { model: 'anthropic/claude-haiku', breakdown: { inputTokens: 80, outputTokens: 20, cachedInputTokens: 0 }, calls: 1 },
+        ],
+        durationMs: 1_200,
+      },
+      {
+        turnId: 99,
+        samples: [
+          { model: 'anthropic/claude-haiku', breakdown: { inputTokens: 30, outputTokens: 10, cachedInputTokens: 0 }, calls: 1 },
+        ],
+        durationMs: 400,
+      },
+    ]);
+
+    batch.harvestSubagentUsage();
+
+    expect(emittedFrames).toEqual([{ kind: 'usage.subagent-duration', turnId: 1, durationMs: 1_200 }]);
+    expect(turnUsage.finishTurn(1)).toMatchObject({
+      inputTokens: 80,
+      outputTokens: 20,
+      subagentGenMs: 1_200,
+      genMs: 1_200,
+    });
+    expect(turnUsage.takeBackground()).toMatchObject({
+      inputTokens: 30,
+      outputTokens: 10,
+      genMs: 400,
+    });
+  });
+
+  it('routes subagent batch with undefined ownerTurn into background pool instead of root slot', () => {
+    const emittedFrames: Array<{ kind: string; turnId?: number; durationMs?: number }> = [];
+    const settledTools = new SettledTools();
+    const turnUsage = new TurnUsageAccumulator({
+      emit: (frame) => {
+        if (frame.kind === 'usage.subagent-duration') emittedFrames.push(frame);
+      },
+    });
+    const batch = new OmpSubagentBatch({
+      settledTools,
+      turnUsage,
+      getTurnId: () => 0,
+      getActiveTurnId: () => undefined,
+      isSessionSettled: () => true,
+      emitSubagentStream: vi.fn(),
+      emitSubagentCard: vi.fn(),
+    });
+    vi.spyOn(batch.subagentUsage, 'harvestByTurn').mockReturnValueOnce([
+      {
+        turnId: undefined,
+        samples: [{ model: 'anthropic/claude-haiku', breakdown: { inputTokens: 60, outputTokens: 25, cachedInputTokens: 0 }, calls: 1 }],
+        durationMs: 750,
+      },
+    ]);
+    batch.harvestSubagentUsage();
+    expect(emittedFrames).toEqual([]);
+    expect(turnUsage.takeBackground()).toMatchObject({
+      inputTokens: 60,
+      outputTokens: 25,
+      genMs: 750,
+    });
   });
 });

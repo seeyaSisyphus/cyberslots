@@ -48,6 +48,14 @@ import { readInteractionResolution } from '@shared/interactionResolution';
 import { ASK_BACK_OPTION_ID, type EngineEvent, type EngineId, type SessionStatus } from '@shared/types';
 import { isAbortingTurnStopReason } from '@shared/steerPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
+import type { UsageTimingProfile } from './ir';
+import {
+  createTurnTimingState,
+  evaluateTurnTimingConservation,
+  isPerCallTimingEngine,
+  recordTurnToolTiming,
+  type TurnTimingState,
+} from './turnTimingConservation';
 
 export const INVARIANT_TURN_WINDOW = 64;
 export const INVARIANT_MAX_OPEN_TURNS = 128;
@@ -117,6 +125,7 @@ export type TurnInvariantCode =
   | 'steer.echo-after-own-turn-end'
   | 'steer.unsettled-at-turn-end'
   | 'turn.ended-order-inversion'
+  | 'usage.timing-conservation'
   | 'session.status.activity-after-idle'
   | 'session.status.running-at-finalize'
   | 'event.after-close'
@@ -158,6 +167,7 @@ export const INVARIANT_CODE_DISPOSITION: Readonly<
   'steer.echo-after-own-turn-end': 'runtime',
   'steer.unsettled-at-turn-end': 'ci-only',
   'turn.ended-order-inversion': 'runtime',
+  'usage.timing-conservation': 'runtime',
   'session.status.activity-after-idle': 'runtime',
   'session.status.running-at-finalize': 'ci-only',
   'event.after-close': 'ci-only',
@@ -285,6 +295,14 @@ export interface TurnInvariantLedgerOptions {
    *  缺省按引擎能力面推断 `ackMode`；拓扑无法从能力面推断，只有注入了真实
    *  profile 才启用 hybrid/turn-splitting 的交接窗口语义。 */
   steerProfileOf?: (sessionId: string, engine?: EngineId) => SteerInvariantProfile | undefined;
+  /** 静态用量计时画像（测试/单引擎监控用）；优先于 `usageTimingProfileOf`。 */
+  usageTimingProfile?: UsageTimingProfile;
+  /** 按会话解析 `ProtocolProfile.usage.timing`（生产由 SessionManager 从插件档注入）。 */
+  usageTimingProfileOf?: (sessionId: string, engine?: EngineId) => UsageTimingProfile | undefined;
+  /** 是否检查 `usage.timing-conservation`（默认 true；无虚拟时钟的录播线回放可关）。 */
+  checkTimingConservation?: boolean;
+  /** 是否检查 `wall - (api + busy) > tolerance` 下界亏空（默认 true；生产运行时仅检物理超界，合法 `otherMs` 不误报）。 */
+  checkTimingDeficit?: boolean;
   onViolation?: (violation: TurnInvariantViolation, context: InvariantViolationContext) => void;
   now?: () => number;
 }
@@ -373,6 +391,7 @@ interface SessionState {
   /** 正常回合收尾闭合全部 openTurns 时仍为 running，期待后续 idle（closed('disposed') 刻意保留，防 Pi 拆壳掩盖漏 idle）。 */
   pendingIdleAfterNormalTurn: boolean;
   reported: Map<TurnInvariantCode, number>;
+  turnTimings: Map<number, TurnTimingState>;
   sealed?: { reason: string; at: number };
 }
 
@@ -453,6 +472,7 @@ function emptySessionState(): SessionState {
     idle: false,
     pendingIdleAfterNormalTurn: false,
     reported: new Map(),
+    turnTimings: new Map(),
   };
 }
 
@@ -495,6 +515,10 @@ export class TurnInvariantLedger {
   private readonly checkUnknownEngineStructure: boolean;
   private readonly steerProfile?: SteerInvariantProfile;
   private readonly steerProfileOf?: TurnInvariantLedgerOptions['steerProfileOf'];
+  private readonly usageTimingProfile?: UsageTimingProfile;
+  private readonly usageTimingProfileOf?: TurnInvariantLedgerOptions['usageTimingProfileOf'];
+  private readonly checkTimingConservation: boolean;
+  private readonly checkTimingDeficit: boolean;
   private readonly onViolation?: TurnInvariantLedgerOptions['onViolation'];
   private readonly now: () => number;
   private eventCount = 0;
@@ -511,6 +535,10 @@ export class TurnInvariantLedger {
     this.checkUnknownEngineStructure = options.checkUnknownEngineStructure ?? true;
     this.steerProfile = options.steerProfile;
     this.steerProfileOf = options.steerProfileOf;
+    this.usageTimingProfile = options.usageTimingProfile;
+    this.usageTimingProfileOf = options.usageTimingProfileOf;
+    this.checkTimingConservation = options.checkTimingConservation ?? true;
+    this.checkTimingDeficit = options.checkTimingDeficit ?? true;
     this.onViolation = options.onViolation;
     this.now = options.now ?? Date.now;
   }
@@ -620,6 +648,12 @@ export class TurnInvariantLedger {
           state.startedHighWater === null
             ? event.turnId
             : Math.max(state.startedHighWater, event.turnId);
+        touchBounded(
+          state.turnTimings,
+          event.turnId,
+          createTurnTimingState(this.now()),
+          INVARIANT_MAX_OPEN_TURNS,
+        );
         return;
       }
 
@@ -735,6 +769,7 @@ export class TurnInvariantLedger {
         // 回合已结束：非后台 in_progress 卡不会再有合法终态，移出活跃表，
         // 避免跨回合积累把真正在跑的工具挤出 LRU。
         for (const toolCallId of endedTools) state.activeTools.delete(toolCallId);
+        this.evaluateTimingConservation(sessionId, engine, state, event, eventIndex);
         return;
       }
 
@@ -755,6 +790,8 @@ export class TurnInvariantLedger {
 
       case 'turn.retry.scheduled':
       case 'turn.retry.started': {
+        const turnTiming = state.turnTimings.get(event.turnId);
+        if (turnTiming !== undefined) turnTiming.hasRetry = true;
         touchBounded(
           state.activeRetries,
           retryKey(event.turnId, event.retryId),
@@ -827,6 +864,21 @@ export class TurnInvariantLedger {
         );
         // 新卡可能即时改变前台/后台混合态（awaiting 新增非阻塞卡、idle 新增阻塞卡）：
         // 不等下一帧 session.status，立即按当前 status 重评。
+        if (
+          !event.toolCallId &&
+          isBlockingInteraction(shape) &&
+          interactionPersistenceOf(shape) !== 'session'
+        ) {
+          const turnTiming = state.turnTimings.get(event.turnId);
+          if (turnTiming !== undefined && !turnTiming.openWaits.has(event.requestId)) {
+            touchBounded(
+              turnTiming.openWaits,
+              event.requestId,
+              this.now(),
+              INVARIANT_MAX_OPEN_INTERACTIONS,
+            );
+          }
+        }
         this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         return;
       }
@@ -863,6 +915,15 @@ export class TurnInvariantLedger {
             );
           }
           state.openInteractions.delete(event.requestId);
+          const turnTiming = state.turnTimings.get(interaction.turnId);
+          const waitStartedAt = turnTiming?.openWaits.get(event.requestId);
+          if (turnTiming !== undefined && waitStartedAt !== undefined) {
+            turnTiming.openWaits.delete(event.requestId);
+            turnTiming.waitIntervals.push({
+              start: waitStartedAt,
+              end: Math.max(waitStartedAt, this.now()),
+            });
+          }
         }
         // 结清后重评；awaiting 只剩非阻塞卡的收卡过渡留给下一状态帧 / finalize。
         this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
@@ -954,6 +1015,22 @@ export class TurnInvariantLedger {
             card,
             INVARIANT_MAX_ACTIVE_TOOLS,
           );
+        }
+        recordTurnToolTiming(
+          state.turnTimings.get(event.turnId),
+          event,
+          terminal,
+          previous?.background === true,
+          this.now(),
+          INVARIANT_MAX_ACTIVE_TOOLS,
+        );
+        return;
+      }
+
+      case 'system.notice': {
+        const turnTiming = state.turnTimings.get(event.turnId);
+        if (turnTiming !== undefined && /compact|压缩/iu.test(event.text)) {
+          turnTiming.hasCompactionNotice = true;
         }
         return;
       }
@@ -1928,6 +2005,33 @@ export class TurnInvariantLedger {
     }
     if (engine !== undefined) return toolTerminalCarriesStructure(engine);
     return this.checkUnknownEngineStructure;
+  }
+
+  private evaluateTimingConservation(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    event: Extract<EngineEvent, { type: 'turn.ended' }>,
+    eventIndex: number,
+  ): void {
+    const turnTiming = state.turnTimings.get(event.turnId);
+    state.turnTimings.delete(event.turnId);
+    if (!this.checkTimingConservation) return;
+    const perCall = isPerCallTimingEngine(
+      {
+        staticEngine: this.staticEngine,
+        usageTimingProfile: this.usageTimingProfile,
+        usageTimingProfileOf: this.usageTimingProfileOf,
+      },
+      sessionId,
+      engine,
+    );
+    const violation = evaluateTurnTimingConservation(turnTiming, event, this.now(), perCall, {
+      checkDeficit: this.checkTimingDeficit,
+    });
+    if (violation) {
+      this.record(sessionId, engine, 'usage.timing-conservation', eventIndex, event.type, violation);
+    }
   }
 
   private ensureState(sessionId: string): SessionState {

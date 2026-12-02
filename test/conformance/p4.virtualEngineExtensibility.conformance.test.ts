@@ -174,7 +174,7 @@ describe('P4.1 Conformance: Unified manifest/plugin contracts, explicit SessionP
     expect(bg.aliveCount).toBe(1);
 
     settlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', turnId: 1, origin: 'user', atMs: 1_000 });
-    usage.submit({ kind: 'usage.sample', turnId: 1, lane: 'main-step', raw: { input: 80, output: 20 }, calls: 1, atMs: 1_010 });
+    usage.submit({ kind: 'usage.sample', turnId: 1, lane: 'main-step', timing: { genMs: 100 }, raw: { input: 80, output: 20 }, calls: 1, atMs: 1_010 });
     compaction.submit({ kind: 'compaction.signal', phase: 'requested', atMs: 1_020 });
     retry.submit({ kind: 'retry.signal', phase: 'attempt-started', turnId: 1, attempt: 1, message: 'transient', atMs: 1_030 });
     question.submit({

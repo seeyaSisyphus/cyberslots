@@ -17,8 +17,8 @@
  * 台账兜底（中断/已回退，无 turn_end 行）与赛马归并的 token / 费用**照旧**经
  * mergeSessionUsageTotals 并入合计（只是不再单列、不再解释来源）。
  * 合计与速率走 @shared/usageSummary 的 mergeSessionUsageTotals（双端唯一算术）：
- * 总 token 全量合并；生成速率 = 合并 output / 合并 genMs（含派生流实测时长），
- * 与面板「↓ 下行」「LLM 耗时」同一集合，可逐位验算。
+ * 三源走 `(genMs, rateMs, rateOutput)` 与 `wallMs` 统一合并；生成速率仅在有效计时
+ * 子集（覆盖率 ≥ 50%）上计算。
  */
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -305,15 +305,13 @@ const SessionUsageChipInner = function SessionUsageChip({ sessionId }: { session
   }, [open]);
 
   // 面板合计的唯一算术在 @shared/usageSummary（mergeSessionUsageTotals）：本会话
-  // 自有回合 + 台账兜底 + 赛马归并，双端同源。总 token 全量合并；生成速率在合并集上
-  // 重算 —— 分母是 genMs（父级 llmMs + 派生流实测时长 + 台账/赛马 genMs + 存量回算），
-  // 分子与面板「↓ 下行」同一集合，故「速率 × LLM 耗时 = ↓」可逐位验算。
+  // 自有回合 + 台账兜底 + 赛马归并，双端同源。走 `(genMs, rateMs, rateOutput)` 与
+  // `wallMs` 统一合并；生成速率只在有效计时子集上计算。
   const ledgerAgg = cost?.ledger;
   const raceAgg = cost?.race;
   const totals = mergeSessionUsageTotals(summary, {
     ledger: ledgerAgg,
     race: raceAgg,
-    backfillGenMs: cost?.backfillGenMs,
   });
   const hasLedger = totals.ledgerActive;
   const hasRace = totals.raceActive;
@@ -350,7 +348,6 @@ const SessionUsageChipInner = function SessionUsageChip({ sessionId }: { session
   const prevTotals = mergeSessionUsageTotals(prev ?? EMPTY_SESSION_USAGE, {
     ledger: prevLedger,
     race: prevRace,
-    backfillGenMs: prevCost?.backfillGenMs,
   });
   const prevHas =
     prev != null &&
@@ -369,7 +366,7 @@ const SessionUsageChipInner = function SessionUsageChip({ sessionId }: { session
         : undefined,
     llm: prevHas && prevTotals.genMs > 0 ? fmtDurationCompact(prevTotals.genMs) : undefined,
     tool: prevCountable && prev.toolMs > 0 ? fmtDurationCompact(prev.toolMs) : undefined,
-    wall: prevCountable && prev.wallMs > 0 ? fmtDurationCompact(prev.wallMs) : undefined,
+    wall: prevHas && prevTotals.wallMs > 0 ? fmtDurationCompact(prevTotals.wallMs) : undefined,
     firstTokenAvg:
       prevCountable && prev.firstTokenAvgMs != null
         ? fmtSecondsCompact(prev.firstTokenAvgMs)

@@ -17,7 +17,7 @@ import { isKnownEngineId, type AppSettings, type EngineEvent, type EngineId, typ
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { UsageLedger, UsageRow } from '../../usage/usageLedger';
+import type { UsageLedger } from '../../usage/usageLedger';
 import { workspacePathKey } from '../../workspace/workspacePaths';
 import {
   isAntigravityModelUnavailableError,
@@ -30,7 +30,7 @@ import {
   resolveAntigravitySlotModelFallback,
   type AntigravitySlotModelFallback,
 } from '../engineCatalogFacade';
-import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
+import { asContextWindowAware, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
@@ -88,7 +88,7 @@ export interface RuntimeLifecycleHost {
   readonly steerEcho: Pick<SteerEchoTracker, 'hasPending'>;
   readonly usageLedger: Pick<UsageLedger, 'flush'>;
   readonly usageRollbackLedger: Pick<UsageLedger, 'flush'>;
-  readonly usageCheckpointLedger: Pick<UsageLedger, 'append' | 'flush'>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'flush'>;
   readonly closingSessions: Set<string>;
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: Set<string>;
@@ -138,22 +138,7 @@ export interface RuntimeLifecycleHost {
   sessionMaxTurnId: (sessionId: string, startupFacts?: MessageStartupFacts) => number;
   flushBackgroundUsage: (sessionId: string, adapter?: FacetedEngineAdapter) => void;
   checkpointInFlightUsage: (sessionId: string, adapter?: FacetedEngineAdapter) => void;
-  checkpointRow: (
-    turnId: UsageRow['turnId'],
-    model: string,
-    apiCalls: number,
-    input: number,
-    output: number,
-    cached: number,
-    contextUsed: UsageRow['contextUsed'],
-    ts: number,
-    engine?: UsageRow['engine'],
-    byModel?: UsageRow['byModel'],
-    durationMs?: number,
-    toolCalls?: number,
-    outputDurationMs?: number,
-    checkpointSource?: UsageRow['checkpointSource'],
-  ) => UsageRow;
+  checkpointAllInFlight: () => void;
   flushBatch: () => void;
   persistMetas: () => void;
   persistMetasNow: () => Promise<void>;
@@ -988,30 +973,7 @@ export class SessionRuntimeLifecycle {
     this.host.retryPromptMarkers.clear();
     this.host.turnError.clear();
     this.host.handoverReceipts.clear();
-    for (const [sessionId, inflight] of this.host.inFlightTurn) {
-      const s = this.host.sessions.get(sessionId);
-      if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < (s?.adapterEpoch ?? 0)) continue;
-      const snap = asTelemetryReadable(s?.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
-      const row = this.host.checkpointRow(
-        inflight.turnId,
-        inflight.model,
-        snap.apiCalls || 1,
-        snap.inputTokens,
-        snap.outputTokens,
-        snap.cachedInputTokens,
-        snap.contextUsed,
-        Date.now(),
-        inflight.engine,
-        snap.byModel,
-        snap.durationMs,
-        snap.toolCalls,
-        undefined,
-        'inflight',
-      );
-      void this.host.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
-    }
-    this.host.inFlightTurn.clear();
+    this.host.checkpointAllInFlight();
     for (const s of this.host.sessions.values()) {
       s.bgTasks?.dispose();
       s.bgTasks = undefined;

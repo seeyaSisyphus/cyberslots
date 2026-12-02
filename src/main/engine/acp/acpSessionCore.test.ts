@@ -81,7 +81,10 @@ describe('AcpSessionCore', () => {
     expect(core.findConfigOption('thought_level')?.id).toBe('cfg-1');
     expect(core.findConfigOption('cfg-1')?.currentValue).toBe('high');
 
-    core.turnUsage.add({ inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 });
+    core.turnUsage.add(
+      { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 },
+      { timing: { untimed: 'engine-no-signal' } },
+    );
     const usage = core.finishTurnUsage();
     expect(usage?.contextUsed).toBe(1200);
     expect(usage?.contextMax).toBe(1_000_000);

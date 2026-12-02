@@ -274,7 +274,6 @@ export class AntigravityAdapter
   private readonly background: BackgroundLedger;
   /** workflow / 子代理等派生流「不属于任何在途回合」的携带用量池。 */
   private readonly backgroundUsage: TurnUsageAccumulator;
-  private backgroundDurationMs = 0;
   private readonly workflow: AntigravityWorkflowCoordinator;
   private readonly subagents: AntigravitySubagentController;
   private readonly bgCommands: AntigravityBackgroundCommandTracker;
@@ -558,9 +557,6 @@ export class AntigravityAdapter
         discoverWorkflowBindings: () => this.transcriptWatcher.peekWorkflowTaskBindings(),
         addBackgroundUsage: (delta, usageOpts) =>
           this.backgroundUsage.addRaw(delta, usageOpts),
-        addBackgroundDurationMs: (ms) => {
-          this.backgroundDurationMs += ms;
-        },
         isTurnActive: () => this.turnActive,
         isDisposed: () => this.disposed,
         continueTurn: (reason) => this.continueBackgroundTurn(reason),
@@ -1485,11 +1481,8 @@ export class AntigravityAdapter
    */
   takeBackgroundUsage(): UsageInfo | undefined {
     const usage = this.backgroundUsage.finish();
-    const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
-    this.backgroundDurationMs = 0;
-    if (!usage) return durationMs > 0 ? { apiCalls: 0, durationMs } : undefined;
-    return durationMs > 0 ? { ...usage, durationMs } : usage;
+    return usage;
   }
 
   async dispose(): Promise<void> {
@@ -1520,7 +1513,6 @@ export class AntigravityAdapter
       });
     }
     this.backgroundUsage.reset();
-    this.backgroundDurationMs = 0;
     clearAntigravityWorkflowIoCache();
     if (this.background.hasPending()) this.background.rollback();
     this.bgCommands.clear();
@@ -1602,7 +1594,10 @@ export class AntigravityAdapter
       this.core.contextUsed = summary.contextUsed;
     }
     if (summary.usage) {
-      feedUsage(this.core.turnUsage, summary.usage, { model: this.model || undefined });
+      feedUsage(this.core.turnUsage, summary.usage, {
+        model: this.model || undefined,
+        timing: summary.usage.genMs && summary.usage.genMs > 0 ? { genMs: summary.usage.genMs } : { untimed: 'engine-no-signal' },
+      });
     }
   }
 

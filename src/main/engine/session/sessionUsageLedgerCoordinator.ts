@@ -13,7 +13,7 @@ import {
   type UsageStatsQuery,
   type UsageStatsResult,
 } from '@shared/types';
-import { isInheritedTurnEnd, normalizeTurnUsage } from '@shared/usageSummary';
+import { isInheritedTurnEnd, normalizeTurnUsage, resolveTurnTiming, summarizeTurnMetrics } from '@shared/usageSummary';
 import { log } from '../../log/logger';
 import { writeJsonAtomic } from '../../util/atomicFile';
 import {
@@ -45,7 +45,7 @@ import {
 import type { MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 
-export const USAGE_ROW_CACHE_VERSION = 6;
+export const USAGE_ROW_CACHE_VERSION = 7;
 
 export interface UsageRowCacheEntry {
   mtimeMs: number;
@@ -130,6 +130,7 @@ export function extractUsageRows(
       lastTurnEndBeforeStart = i;
     }
   }
+  const turnMetrics = summarizeTurnMetrics(messages);
   let orphanCursor = 0;
   let lastTurnEndIndex = lastTurnEndBeforeStart;
   return messages.flatMap((m, index) => {
@@ -156,6 +157,13 @@ export function extractUsageRows(
       }
     }
     const byModel = m.usage?.byModel?.length ? m.usage.byModel.map((s) => ({ ...s })) : undefined;
+    const hasTokens = u.input + u.output + u.cached > 0;
+    const metrics = m.id ? turnMetrics.get(m.id) : undefined;
+    const timing = hasTokens ? resolveTurnTiming(m, metrics) : undefined;
+    const wallMs =
+      hasTokens && typeof m.durationMs === 'number' && Number.isFinite(m.durationMs) && m.durationMs > 0
+        ? m.durationMs
+        : 0;
     return [
       {
         ts: m.createdAt,
@@ -172,11 +180,13 @@ export function extractUsageRows(
         questionId: question?.id,
         questions: question ? 1 : 0,
         ...(m.usageRepaired ? { usageRepaired: true as const } : {}),
-        ...(byModel ? { byModel } : {}),
-        outputDurationMs: m.outputDurationMs,
-        ...(m.subagentDurationMs !== undefined && m.subagentDurationMs > 0
-          ? { genMs: Math.max(0, m.subagentDurationMs) }
+        ...(typeof m.usage?.toolCalls === 'number' && Number.isFinite(m.usage.toolCalls) && m.usage.toolCalls > 0
+          ? { toolCalls: m.usage.toolCalls }
           : {}),
+        ...(byModel ? { byModel } : {}),
+        ...(timing && timing.genMs > 0 ? { genMs: timing.genMs } : {}),
+        ...(timing && timing.untimedOutput > 0 ? { untimedOutput: timing.untimedOutput } : {}),
+        ...(wallMs > 0 ? { wallMs } : {}),
       },
     ];
   });

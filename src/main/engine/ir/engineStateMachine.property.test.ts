@@ -567,6 +567,7 @@ describe('engine state-machine property invariants', () => {
           allowApproxFallback: false,
           contextResetOnCompaction: true,
           supportsNegativeResetDetection: true,
+          timing: { main: 'none', subagent: 'none' },
         };
         const usage = new UsageKernelController(profile, undefined, { now: () => now });
         let turnId = 1;
@@ -582,15 +583,40 @@ describe('engine state-machine property invariants', () => {
         };
         const checkInfo = (value: UsageInfo | UsageInFlightSnapshot | undefined): void => {
           if (!value) return;
-          for (const n of [value.inputTokens, value.cachedInputTokens, value.outputTokens, value.apiCalls]) {
+          for (const n of [
+            value.inputTokens,
+            value.cachedInputTokens,
+            value.outputTokens,
+            value.apiCalls,
+            value.mainGenMs,
+            value.subagentGenMs,
+            value.untimedOutputTokens,
+            value.untimedSubagentOutputTokens,
+            'genMs' in value ? value.genMs : undefined,
+          ]) {
             if (n === undefined) continue;
             expect(Number.isFinite(n)).toBe(true);
             expect(n).toBeGreaterThanOrEqual(0);
           }
+          expect(value.untimedOutputTokens ?? 0).toBeLessThanOrEqual(value.outputTokens ?? 0);
+          expect(value.untimedSubagentOutputTokens ?? 0).toBeLessThanOrEqual(value.untimedOutputTokens ?? 0);
         };
         const checkState = (): void => {
           const state = usage.currentState;
-          for (const n of [state.calls, state.heldCalls, state.inFlightCalls, state.backgroundCalls, state.backgroundDurationMs, state.observedChars, state.observedDedupToolCalls]) {
+          for (const n of [
+            state.calls,
+            state.heldCalls,
+            state.inFlightCalls,
+            state.backgroundCalls,
+            state.backgroundGenMs,
+            state.backgroundUntimedOutput,
+            state.observedChars,
+            state.observedDedupToolCalls,
+            state.mainGenMs,
+            state.subagentGenMs,
+            state.untimedMainOutput,
+            state.untimedSubagentOutput,
+          ]) {
             expect(Number.isFinite(n)).toBe(true);
             expect(n).toBeGreaterThanOrEqual(0);
           }
@@ -603,6 +629,24 @@ describe('engine state-machine property invariants', () => {
             checkBreakdown(slot.held);
             checkBreakdown(slot.inFlight);
             expect(slot.calls).toBeGreaterThanOrEqual(0);
+            for (const n of [
+              slot.mainGenMs,
+              slot.subagentGenMs,
+              slot.untimedMainOutput,
+              slot.untimedSubagentOutput,
+              slot.heldMainGenMs,
+              slot.heldSubagentGenMs,
+              slot.heldUntimedMainOutput,
+              slot.heldUntimedSubagentOutput,
+              slot.inFlightMainGenMs,
+              slot.inFlightSubagentGenMs,
+              slot.inFlightUntimedMainOutput,
+              slot.inFlightUntimedSubagentOutput,
+            ]) {
+              expect(Number.isFinite(n)).toBe(true);
+              expect(n).toBeGreaterThanOrEqual(0);
+            }
+            expect(slot.untimedMainOutput + slot.untimedSubagentOutput).toBeLessThanOrEqual(slot.acc?.outputTokens ?? 0);
           }
           const snapshot = usage.snapshot({ turnId });
           if (snapshot) checkInfo(snapshot);
@@ -623,7 +667,7 @@ describe('engine state-machine property invariants', () => {
             checkInfo(info);
             const settledSlot = usage.currentState.turnSlots?.[turnId];
             const lateRaw = { input: 11, cacheRead: 3, cacheWrite: 2, output: 7 };
-            usage.submit({ kind: 'usage.sample', lane: 'main-step', turnId, raw: lateRaw, calls: 1 });
+            usage.submit({ kind: 'usage.sample', lane: 'main-step', timing: { genMs: 25 }, turnId, raw: lateRaw, calls: 1 });
             expect(usage.currentState.turnSlots?.[turnId]).toEqual(settledSlot);
             checkState();
             continue;
@@ -637,6 +681,7 @@ describe('engine state-machine property invariants', () => {
             usage.submit({
               kind: 'usage.sample',
               lane: 'main-cumulative',
+              timing: next.increment ? { genMs: 30 } : { untimed: 'engine-no-signal' },
               turnId,
               model: '__total__',
               breakdown: {
@@ -654,6 +699,7 @@ describe('engine state-machine property invariants', () => {
           usage.submit({
             kind: 'usage.sample',
             lane: op === 'main' ? 'main-step' : 'subagent',
+            timing: op === 'main' ? { genMs: 15 } : { untimed: 'engine-no-signal' },
             turnId,
             raw,
             calls: 1,

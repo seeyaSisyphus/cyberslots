@@ -127,7 +127,7 @@ export interface KapSubagentEventsHost {
   markSubagentHistoryReady(agentId: string): void;
   applyTaskFrame(task: TranscriptTask, meta: Parameters<KapTranscriptIngress['applyTaskFrame']>[1]): void;
   applyTaskList(ownerAgentId: string, entries: TranscriptTask[], rejected: string[]): void;
-  addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId?: number): void;
+  addSubagentStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId?: number): void;
   backgroundProfile?: BackgroundKernelProfile;
   subagentCardProfile?: SubagentCardKernelProfile;
 }
@@ -473,7 +473,7 @@ export class KapSubagentEvents {
     const terminal: ToolCallStatus =
       type === 'subagent.completed' ? 'completed' : type === 'subagent.failed' ? 'failed' : 'canceled';
     if (!(view.usageSteps ?? 0) && !view.usageTakenByTask) {
-      this.host.addStepUsage(usage, { model: view.model }, view.turnId ?? turnId);
+      this.host.addSubagentStepUsage(usage, { model: view.model }, view.turnId ?? turnId);
       if (usage) view.usageTakenByTask = true;
     }
     const summaryText =
@@ -592,7 +592,7 @@ export class KapSubagentEvents {
         view.stepTokensTotal = (view.stepTokensTotal ?? 0) + sumUsage(stepUsage);
       }
       pushSubagentUsage(view, p, (usage, calls) =>
-        this.host.addStepUsage(usage, { calls, model: view.model }, view.turnId),
+        this.host.addSubagentStepUsage(usage, { calls, model: view.model }, view.turnId),
       );
     }
   }

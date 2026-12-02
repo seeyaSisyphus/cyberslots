@@ -2,7 +2,16 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, UnifiedMessage, UsageInfo } from './types';
 import { foldMessages } from './messageFold';
-import { isInheritedTurnEnd, mergeSessionUsageTotals, normalizeTurnUsage, summarizeMessages, summarizeTurnMetrics, type UsageSummarizableMessage } from './usageSummary';
+import {
+  isInheritedTurnEnd,
+  mergeSessionUsageTotals,
+  normalizeTurnUsage,
+  resolveTurnTiming,
+  splitTurnDurations,
+  summarizeMessages,
+  summarizeTurnMetrics,
+  type UsageSummarizableMessage,
+} from './usageSummary';
 import { TurnOutputDurationTracker } from '../main/engine/outputDuration';
 
 describe('normalizeTurnUsage', () => {
@@ -250,21 +259,54 @@ describe('summarizeMessages 耗时/性能口径', () => {
     expect(s.firstTokenAvgMs).toBe(2_000);
   });
 
-  it('有 apiDuration 时工具耗时按墙钟反推（并行工具不重复累计）', () => {
+  it('有 apiDuration 时仍取实测工具区间并集（禁止 wall - llm 反推），残差归 otherMs', () => {
     const toolNoDuration = { ...tool(1, 0), durationMs: undefined };
     const s = summarizeMessages([
       toolNoDuration,
       end(1, { inputTokens: 10, outputTokens: 100 }, 100_000, 40_000),
     ]);
     expect(s.llmMs).toBe(40_000);
-    expect(s.toolMs).toBe(60_000);
+    expect(s.toolMs).toBe(0); // 缺工具卡耗时不再用 wallMs - llmMs 填 60s
 
     const parallel = summarizeMessages([
       tool(1, 30_000, 0),
       tool(1, 30_000, 0),
       end(1, { inputTokens: 10, outputTokens: 100 }, 60_000, 40_000),
     ]);
-    expect(parallel.toolMs).toBe(20_000);
+    expect(parallel.toolMs).toBe(30_000); // 并行工具并集 30s，不反推成 20s
+
+    const split = splitTurnDurations({
+      wallMs: 70_000,
+      turnEndAt: 70_000,
+      apiDurationMs: 20_000,
+      toolIntervals: [{ start: 10_000, end: 40_000 }],
+      toolCalls: 1,
+      toolDurationKnown: 1,
+      standaloneWaitMs: 5_000,
+    });
+    expect(split).toEqual({ llmMs: 20_000, toolMs: 30_000, otherMs: 15_000, unreliable: false });
+    expect(split.llmMs + split.toolMs + 5_000 + split.otherMs).toBe(70_000);
+  });
+
+  it('无 apiDuration 且全部工具耗时已知时扣除 standaloneWaitMs（ask_user + 工具并行）', () => {
+    const T = 1_700_000_000_000;
+    const ask = {
+      kind: 'ask_user',
+      id: 'q-with-tool',
+      turnId: 1,
+      requestId: 'rq-1',
+      question: '?',
+      options: [],
+      createdAt: T + 72_000,
+      resolvedAt: T + 87_000,
+    } as UnifiedMessage;
+    const s = summarizeMessages([
+      { kind: 'tool_call', id: 'tc1', turnId: 1, toolCallId: 'tc1', title: 't', toolKind: 'other', status: 'completed', durationMs: 10_000, createdAt: T + 60_000 } as UnifiedMessage,
+      ask,
+      end(1, { inputTokens: 10, outputTokens: 100 }, 60_000),
+    ]);
+    expect(s.toolMs).toBe(10_000);
+    expect(s.llmMs).toBe(35_000); // 60s - 10s tool - 15s ask_user
   });
 
   it('老数据有工具调用但无 apiDuration/工具耗时 → 不把整段墙钟误算成 LLM', () => {
@@ -358,7 +400,7 @@ describe('summarizeTurnMetrics（单回合指标，双端回答信息 tip 共用
     expect(m.get('te1')).toEqual({ calls: 3, estimatedCalls: true, toolCalls: 1 });
   });
 
-  it('apiDuration + 工具卡耗时 → llmMs 取 apiDuration、toolMs 按墙钟反推', () => {
+  it('apiDuration + 工具卡耗时 → llmMs 取 apiDuration、toolMs 恒取工具区间并集', () => {
     const m = summarizeTurnMetrics([
       tool(1, 'tc1', T + 60_000, 30_000),
       tool(1, 'tc2', T + 60_000, 30_000),
@@ -369,7 +411,7 @@ describe('summarizeTurnMetrics（单回合指标，双端回答信息 tip 共用
       estimatedCalls: false,
       llmMs: 40_000,
       toolCalls: 2,
-      toolMs: 20_000,
+      toolMs: 30_000,
       wallMs: 60_000,
     });
   });
@@ -442,7 +484,7 @@ describe('summarizeTurnMetrics（单回合指标，双端回答信息 tip 共用
       estimatedCalls: false,
       llmMs: 10_000,
       toolCalls: 2,
-      toolMs: 50_000,
+      toolMs: 20_000,
       wallMs: 60_000,
     });
   });
@@ -785,7 +827,19 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
         usage: { inputTokens: 1_000, outputTokens: 500, cachedInputTokens: 400 },
       }),
     ]);
-  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs: number; rateOutput: number }> = {}) => ({
+  const ledgerOf = (
+    o: Partial<{
+      calls: number;
+      input: number;
+      output: number;
+      cached: number;
+      genMs: number;
+      toolCalls: number;
+      rateMs: number;
+      rateOutput: number;
+      wallMs: number;
+    }> = {},
+  ) => ({
     calls: 0,
     input: 0,
     output: 0,
@@ -837,7 +891,7 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(t.fresh).toBe(0);
   });
 
-  it('合并样本 = 三源 output / 三源 genMs；无 genMs 的下行仍保留在分子', () => {
+  it('合并速率仅在已计时样本子集上计算：无 genMs 的台账/赛马下行不抬高 tok/s', () => {
     const s = ownSummary();
     expect(s.tokensPerSec).toBe(50);
     const t = mergeSessionUsageTotals(s, {
@@ -845,28 +899,32 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
       race: raceOf(),
     });
     expect(t.output).toBe(625);
-    expect(t.tokensPerSec).toBe(62.5);
-    expect(t.tokensPerSec! * (t.genMs / 1000)).toBe(t.output);
+    expect(t.rateMs).toBe(10_000);
+    expect(t.rateOutput).toBe(500); // 500 / 625 = 80% >= 50%
+    expect(t.tokensPerSec).toBe(50); // 未计时下行 125 不拉高 500 / 10s
   });
 
-  it('rateMs/rateOutput 快照字段保留但不替代 output/genMs 面板口径', () => {
+  it('统一三元组 (genMs, rateMs, rateOutput) 合并：仅已计时样本进速率分子分母', () => {
     const t = mergeSessionUsageTotals(ownSummary(), {
-      ledger: ledgerOf({ output: 100, genMs: 1_000, rateMs: 100, rateOutput: 20 }),
-      race: raceOf({ genMs: 500, rateMs: 500, rateOutput: 5 }),
+      ledger: ledgerOf({ output: 100, genMs: 1_000, rateMs: 1_000, rateOutput: 80 }),
+      race: raceOf({ output: 25, genMs: 500, rateMs: 500, rateOutput: 25 }),
     });
     expect(t.output).toBe(625);
     expect(t.genMs).toBe(11_500);
-    expect(t.tokensPerSec).toBeCloseTo(625 / 11.5, 6);
-    expect(t.tokensPerSec! * (t.genMs / 1000)).toBeCloseTo(t.output, 6);
+    expect(t.rateMs).toBe(11_500);
+    expect(t.rateOutput).toBe(605);
+    expect(t.tokensPerSec).toBeCloseTo(605 / 11.5, 6);
   });
 
-  it('显式 rateMs=0 的快照也不改变三源 output/genMs 合并', () => {
+  it('显式 rateMs=0 / rateOutput=0 的分量只贡献 genMs/output，不扭曲速率', () => {
     const t = mergeSessionUsageTotals(ownSummary(), {
       race: raceOf({ genMs: 1_000, rateMs: 0, rateOutput: 0 }),
     });
     expect(t.output).toBe(525);
     expect(t.genMs).toBe(11_000);
-    expect(t.tokensPerSec).toBeCloseTo(525 / 11, 6);
+    expect(t.rateMs).toBe(10_000);
+    expect(t.rateOutput).toBe(500);
+    expect(t.tokensPerSec).toBe(50);
   });
 
   it('台账判据：只有下行/缓存的台账行也算「有量」（旧手机端判据 calls>0||input>0 判无 → 红）', () => {
@@ -883,28 +941,73 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(mergeSessionUsageTotals(ownSummary(), { race: null }).raceActive).toBe(false);
   });
 
-  it('耗时三栏恒等于本会话口径；genMs 额外并入台账/赛马段供 LLM 栏展示', () => {
+  it('wallMs 合并台账段（ledger.wallMs）；genMs 与 rateMs/rateOutput 按三源相加', () => {
     const s = ownSummary();
     const t = mergeSessionUsageTotals(s, {
-      ledger: ledgerOf({ calls: 2, input: 300, output: 100, genMs: 2_000 }),
-      race: raceOf({ genMs: 500 }),
+      ledger: ledgerOf({ calls: 2, input: 300, output: 100, genMs: 2_000, rateMs: 2_000, rateOutput: 100, wallMs: 3_500 }),
+      race: raceOf({ genMs: 500, rateMs: 500, rateOutput: 25 }),
     });
-    expect(t.wallMs).toBe(s.wallMs);
+    expect(t.wallMs).toBe(s.wallMs + 3_500);
     expect(t.llmMs).toBe(s.llmMs);
     expect(t.toolMs).toBe(s.toolMs);
     expect(t.genMs).toBe(12_500);
+    expect(t.rateMs).toBe(12_500);
+    expect(t.rateOutput).toBe(625);
     expect(t.tokensPerSec).toBe(50);
     expect(t.output).toBe(625);
   });
 
-  it('存量回算 backfillGenMs 只进分母不进分子（↓ 行不变），负值按 0 容错（只向少计容错）', () => {
-    const s = ownSummary();
-    const t = mergeSessionUsageTotals(s, { backfillGenMs: 2_500 });
-    expect(t.output).toBe(500); // 分子一个 token 不动
-    expect(t.genMs).toBe(12_500); // 10s + 2.5s
-    expect(t.tokensPerSec).toBe(40); // 500 / 12.5s
-    const neg = mergeSessionUsageTotals(s, { backfillGenMs: -999 });
-    expect(neg.genMs).toBe(10_000);
+  it('有效计时覆盖率 < 50% 时隐藏 tokensPerSec；>= 50% 时正常展示', () => {
+    const s = ownSummary(); // rateOutput = 500, rateMs = 10_000
+    const belowHalf = mergeSessionUsageTotals(s, {
+      ledger: ledgerOf({ output: 501, genMs: 0, rateMs: 0, rateOutput: 0 }),
+    });
+    // 500 / 1001 < 0.5
+    expect(belowHalf.tokensPerSec).toBeUndefined();
+
+    const atHalf = mergeSessionUsageTotals(s, {
+      ledger: ledgerOf({ output: 500, genMs: 0, rateMs: 0, rateOutput: 0 }),
+    });
+    // 500 / 1000 === 0.5
+    expect(atHalf.tokensPerSec).toBe(50);
+  });
+
+  it('resolveTurnTiming & untimedOutputTokens / untimedSubagentOutputTokens 口径', () => {
+    // 1) per-call 引擎（apiDurationMs > 0）：扣全部 untimedOutputTokens
+    const perCallMsgs: UnifiedMessage[] = [
+      end(1, 'te-percall', T + 10_000, {
+        durationMs: 10_000,
+        apiDurationMs: 4_000,
+        usage: { inputTokens: 10, outputTokens: 1_200, untimedOutputTokens: 1_000, untimedSubagentOutputTokens: 200 },
+      }),
+    ];
+    const perCallSummary = summarizeMessages(perCallMsgs);
+    expect(perCallSummary.rateMs).toBe(4_000);
+    expect(perCallSummary.rateOutput).toBe(200);
+    expect(perCallSummary.tokensPerSec).toBe(50);
+
+    // 2) none 主线引擎（无 apiDurationMs，wall - toolUnion > 0）：只扣 untimedSubagentOutputTokens
+    const wallTimedSummary = summarizeMessages([
+      end(1, 'te-wall', T + 10_000, {
+        durationMs: 10_000,
+        usage: { inputTokens: 10, outputTokens: 1_200, untimedOutputTokens: 1_200, untimedSubagentOutputTokens: 200 },
+      }),
+    ]);
+    expect(wallTimedSummary.rateMs).toBe(10_000);
+    expect(wallTimedSummary.rateOutput).toBe(1_000); // 仅子代理 200 未计时，主线 1000 已被墙钟补测
+    expect(wallTimedSummary.tokensPerSec).toBe(100);
+
+    // 3) split.unreliable=true（split.llmMs=0）且有 subagentDurationMs > 0：扣全部 untimedOutputTokens
+    const unreliableMainWithSub = resolveTurnTiming(
+      {
+        subagentDurationMs: 5_000,
+        usage: { outputTokens: 1_200, untimedOutputTokens: 1_000, untimedSubagentOutputTokens: 0 },
+      },
+      { llmMs: 0 },
+    );
+    expect(unreliableMainWithSub.genMs).toBe(5_000);
+    expect(unreliableMainWithSub.untimedOutput).toBe(1_000);
+    expect(unreliableMainWithSub.timedOutput(1_200)).toBe(200);
   });
 
   it('无 LLM 耗时（拆分不可靠）或无下行 → 速率缺省，不落 NaN/Infinity', () => {
@@ -939,7 +1042,12 @@ describe('tracker → turn_end → 面板汇总集成', () => {
       durationMs: 5_000,
       usage: { inputTokens: 100, outputTokens: 2_300 },
     };
-    const messages = foldMessages([], tracker.observe(ended));
+    const tracked = tracker.observe(ended) as Extract<EngineEvent, { type: 'turn.ended' }>;
+    expect(tracked.outputDurationMs).toBe(23_000);
+    // subagentDurationMs 由 K3 UsageKernel + TurnSettlementKernel 产出，tracker 不再附加
+    expect(tracked.subagentDurationMs).toBeUndefined();
+
+    const messages = foldMessages([], { ...tracked, subagentDurationMs: 20_000 });
     const turnEnd = messages.find((m) => m.kind === 'turn_end');
     expect(turnEnd).toMatchObject({ outputDurationMs: 23_000, subagentDurationMs: 20_000 });
 
@@ -952,11 +1060,18 @@ describe('tracker → turn_end → 面板汇总集成', () => {
     expect(summary.tokensPerSec).toBe(92); // 2300 / 25s；若用 outputDurationMs 则得 100
 
     const panel = mergeSessionUsageTotals(summary, {
-      ledger: { calls: 0, input: 0, output: 200, cached: 0, genMs: 5_000, toolCalls: 0, rateMs: 1, rateOutput: 1 },
+      ledger: { calls: 0, input: 0, output: 200, cached: 0, genMs: 5_000, toolCalls: 0, rateMs: 5_000, rateOutput: 200, wallMs: 6_000 },
     });
     expect(panel.genMs).toBe(30_000);
+    expect(panel.wallMs).toBe(11_000);
     expect(panel.output).toBe(2_500);
+    expect(panel.rateMs).toBe(30_000);
+    expect(panel.rateOutput).toBe(2_500);
     expect(panel.tokensPerSec).toBeCloseTo(2_500 / 30, 6);
-    expect(panel.tokensPerSec! * (panel.genMs / 1000)).toBeCloseTo(panel.output, 6);
+
+    const untimedLedgerPanel = mergeSessionUsageTotals(summary, {
+      ledger: { calls: 0, input: 0, output: 200, cached: 0, genMs: 0, toolCalls: 0 },
+    });
+    expect(untimedLedgerPanel.tokensPerSec).toBe(92);
   });
 });

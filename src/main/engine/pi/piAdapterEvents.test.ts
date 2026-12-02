@@ -257,4 +257,66 @@ describe('piAdapterEvents', () => {
       reopen: true,
     });
   });
+
+  it('accumulates per-call durationMs, deduplicates responseId replays, ignores toolResult duration, and credits 0-token abort duration', () => {
+    const h = createHost();
+    h.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+
+    // Assistant step 1
+    handlePiFrame(h.host, {
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        responseId: 'pi-r1',
+        durationMs: 1_100,
+        usage: { input: 100, output: 20, cacheRead: 10, cacheWrite: 0 },
+        content: [{ type: 'text', text: 'step1' }],
+      },
+    } as never);
+
+    // Duplicate replay with same responseId
+    handlePiFrame(h.host, {
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        responseId: 'pi-r1',
+        durationMs: 1_100,
+        usage: { input: 100, output: 20, cacheRead: 10, cacheWrite: 0 },
+        content: [{ type: 'text', text: 'step1' }],
+      },
+    } as never);
+
+    // toolResult message_end with durationMs MUST be ignored
+    handlePiFrame(h.host, {
+      type: 'message_end',
+      message: {
+        role: 'toolResult',
+        durationMs: 500,
+        timestamp: 123456,
+      },
+    } as never);
+
+    // Zero-token aborted assistant message_end with durationMs > 0 credits mainGenMs without inflating apiCalls
+    handlePiFrame(h.host, {
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        responseId: 'pi-abort',
+        stopReason: 'aborted',
+        durationMs: 400,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        content: [],
+      },
+    } as never);
+
+    const finished = h.host.turnUsage.finish();
+    expect(finished).toMatchObject({
+      inputTokens: 110,
+      outputTokens: 20,
+      cachedInputTokens: 10,
+      apiCalls: 1,
+      mainGenMs: 1_500,
+      genMs: 1_500,
+    });
+  });
 });

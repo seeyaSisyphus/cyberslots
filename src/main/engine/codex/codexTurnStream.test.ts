@@ -163,4 +163,137 @@ describe('CodexTurnStream', () => {
     expect(events.find((e) => e.type === 'turn.ended')?.type).toBe('turn.ended');
     stream.busyRemove('perm-1');
   });
+
+  it('tracks independent startedAt and busyMs for spontaneous bgTurns and emits apiDurationMs', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100);
+      const { events, stream } = createFixture();
+      stream.turnStartedAt = 100;
+      stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'completed' } });
+
+      vi.setSystemTime(1_000);
+      stream.onNotification('turn/started', { turn: { id: 'codex-bg-1' } });
+      vi.setSystemTime(1_200);
+      stream.onNotification('item/started', {
+        turnId: 'codex-bg-1',
+        item: { id: 'cmd-1', type: 'commandExecution', command: 'sleep 1' },
+      });
+      vi.setSystemTime(1_600);
+      stream.onNotification('item/completed', {
+        turnId: 'codex-bg-1',
+        item: { id: 'cmd-1', type: 'commandExecution', command: 'sleep 1', status: 'completed', exitCode: 0 },
+      });
+      vi.setSystemTime(2_000);
+      stream.onNotification('turn/completed', { turn: { id: 'codex-bg-1', status: 'completed' } });
+
+      const bgEnded = events.filter((e) => e.type === 'turn.ended').at(-1);
+      expect(bgEnded).toMatchObject({
+        type: 'turn.ended',
+        stopReason: 'background',
+        durationMs: 1_000,
+        apiDurationMs: 600,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('populates live mainGenMs and untimed subagent output in snapshotInFlightUsage and omits apiDurationMs=0', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(500);
+      const { events, stream } = createFixture();
+      // Turn 0 establishes cumulative session baseline (100 in / 10 out)
+      stream.onNotification('thread/tokenUsage/updated', {
+        turnId: 'codex-t0',
+        tokenUsage: {
+          total: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 0 },
+          last: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 0 },
+        },
+      });
+      stream.resetTurnCounters();
+      vi.setSystemTime(1_000);
+      stream.turnStartedAt = 1_000;
+      // Advance 2_000ms of pure LLM generation, then run a busy collab agent call (500ms busy so far)
+      vi.setSystemTime(3_000);
+      stream.onNotification('item/started', {
+        turnId: 'codex-t1',
+        item: {
+          id: 'collab-1',
+          type: 'collabToolCall',
+          tool: 'spawn_agent',
+          status: 'inProgress',
+          prompt: 'inspect timing',
+          receiverThreadIds: ['sub-1'],
+          model: 'gpt-5-mini',
+        },
+      });
+      vi.setSystemTime(3_500);
+      stream.onNotification('thread/tokenUsage/updated', {
+        turnId: 'codex-t1',
+        tokenUsage: {
+          total: { inputTokens: 250, outputTokens: 60, cachedInputTokens: 0 },
+          last: { inputTokens: 150, outputTokens: 50, cachedInputTokens: 0 },
+        },
+      });
+      stream.onNotification('thread/tokenUsage/updated', {
+        threadId: 'sub-1',
+        tokenUsage: {
+          last: { inputTokens: 40, cachedInputTokens: 0, outputTokens: 25 },
+          total: { inputTokens: 40, cachedInputTokens: 0, outputTokens: 25 },
+        },
+      });
+      stream.onNotification('turn/completed', { threadId: 'sub-1', turn: { status: 'completed' } });
+      const snap = stream.snapshotInFlightUsage(1);
+      expect(snap).toMatchObject({
+        inputTokens: 190,
+        outputTokens: 75,
+        mainGenMs: 2_000,
+        untimedOutputTokens: 25,
+        untimedSubagentOutputTokens: 25,
+      });
+
+      // Keep another busy key open across an idle/wait interval that exceeds remaining non-busy time
+      stream.busyAdd('wait-1');
+      vi.setSystemTime(3_500);
+      stream.busyRemove('wait-1');
+      // Now make wallMs === busyMs cleanly in a second turn where busy spans 100% of wallMs -> apiDurationMs omitted
+      stream.onNotification('item/completed', {
+        turnId: 'codex-t1',
+        item: {
+          id: 'collab-1',
+          type: 'collabToolCall',
+          tool: 'spawn_agent',
+          status: 'completed',
+          receiverThreadIds: ['sub-1'],
+        },
+      });
+      stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'completed' } });
+
+      vi.setSystemTime(10_000);
+      stream.onNotification('turn/started', { turn: { id: 'codex-bg-zero' } });
+      stream.busyAdd('bg-busy', 2);
+      stream.onNotification('thread/tokenUsage/updated', {
+        turnId: 'codex-bg-zero',
+        tokenUsage: {
+          total: { inputTokens: 280, outputTokens: 78, cachedInputTokens: 0 },
+          last: { inputTokens: 30, outputTokens: 18, cachedInputTokens: 0 },
+        },
+      });
+      const zeroSnap = stream.snapshotInFlightUsage(2);
+      expect(zeroSnap).toMatchObject({
+        outputTokens: 18,
+        untimedOutputTokens: 18,
+      });
+      expect(zeroSnap?.mainGenMs).toBeUndefined();
+      vi.setSystemTime(11_000);
+      stream.onNotification('turn/completed', { turn: { id: 'codex-bg-zero', status: 'completed' } });
+      const zeroBgEnded = events.filter((e) => e.type === 'turn.ended').at(-1);
+      expect(zeroBgEnded?.stopReason).toBe('background');
+      expect(zeroBgEnded?.apiDurationMs).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

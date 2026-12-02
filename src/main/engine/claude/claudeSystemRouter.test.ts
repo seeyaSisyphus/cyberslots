@@ -59,7 +59,6 @@ function setup() {
     revokeBackground: vi.fn(),
     isBackgroundAlive: () => true,
     onMonitorSettled: vi.fn(),
-    addBackgroundDurationMs: vi.fn(),
   });
   const subagents = new ClaudeSubagents({
     toolCards,

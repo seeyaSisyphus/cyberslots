@@ -54,6 +54,7 @@
     "used": 5896
   },
   {
+    "apiDurationMs": 1045,
     "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
@@ -72,7 +73,9 @@
       "cachedInputTokens": 5632,
       "contextMax": 200000,
       "contextUsed": 5896,
+      "genMs": 1045,
       "inputTokens": 5888,
+      "mainGenMs": 1045,
       "outputTokens": 8,
       "totalTokens": 5896
     }

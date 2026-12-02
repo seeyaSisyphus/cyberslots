@@ -716,7 +716,6 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
         },
       },
       usageCheckpointLedger: {
-        append: async () => undefined,
         flush: async () => {
           disposed.checkpoint += 1;
         },
@@ -767,16 +766,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       sessionMaxTurnId: () => 0,
       flushBackgroundUsage: () => undefined,
       checkpointInFlightUsage: () => undefined,
-      checkpointRow: (turnId, model, apiCalls, inputTokens, outputTokens, cachedInputTokens, contextUsed, timestamp) => ({
-        ts: timestamp,
-        turnId,
-        model,
-        calls: apiCalls,
-        input: inputTokens,
-        output: outputTokens,
-        cached: cachedInputTokens,
-        contextUsed,
-      }),
+      checkpointAllInFlight: () => undefined,
       flushBatch: () => undefined,
       persistMetas: () => undefined,
       persistMetasNow: async () => undefined,

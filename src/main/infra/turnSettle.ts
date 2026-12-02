@@ -48,6 +48,9 @@ export interface TurnSettleResult {
   quotaExhausted?: boolean;
   contextUsed?: number;
   resolvedModel?: string;
+  genMs?: number;
+  rateMs?: number;
+  rateOutput?: number;
 }
 
 export interface TurnSettleOptions {
@@ -116,10 +119,15 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   let sawExplicitApiCalls = false;
   let explicitApiCalls = 0;
   let implicitCallTurns = 0;
+  let totalRateMs = 0;
+  let totalRateOutput = 0;
   let sawExplicitByModel = false;
   let invalidByModel = false;
   const byModelMap = new Map<string, UsageModelSegment>();
   const pendingPlainTurns: UsageModelSegment[] = [];
+
+  const positive = (v: number | undefined): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
 
   const addModelSegment = (seg: UsageModelSegment): void => {
     const model = seg.model.trim();
@@ -146,17 +154,46 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     }
   };
 
-  const fold = (usage?: UsageInfo, turnModel?: string): void => {
-    if (!usage) return;
-    const input = usage.inputTokens ?? 0;
-    const output = usage.outputTokens ?? 0;
-    const cached = usage.cachedInputTokens ?? 0;
+  const fold = (
+    usage?: UsageInfo,
+    turnModel?: string,
+    turnMeta?: { apiDurationMs?: number; subagentDurationMs?: number },
+  ): void => {
+    const hasTurnMetaTiming =
+      positive(turnMeta?.apiDurationMs) > 0 || positive(turnMeta?.subagentDurationMs) > 0;
+    if (!usage && !hasTurnMetaTiming) return;
+    const input = usage?.inputTokens ?? 0;
+    const output = usage?.outputTokens ?? 0;
+    const cached = usage?.cachedInputTokens ?? 0;
     const tokens = input + output + cached;
     acc.inputTokens = (acc.inputTokens ?? 0) + input;
     acc.outputTokens = (acc.outputTokens ?? 0) + output;
     acc.cachedInputTokens = (acc.cachedInputTokens ?? 0) + cached;
-    if (usage.contextUsed != null) lastContextUsed = usage.contextUsed;
-    if (usage.approx) acc.approx = true;
+    if (usage?.contextUsed != null) lastContextUsed = usage.contextUsed;
+    if (usage?.approx) acc.approx = true;
+
+    const mainMs = positive(usage?.mainGenMs) || positive(turnMeta?.apiDurationMs);
+    const subMs = positive(usage?.subagentGenMs) || positive(turnMeta?.subagentDurationMs);
+    const turnGenMs = Math.max(positive(usage?.genMs), mainMs + subMs);
+    if (mainMs > 0) acc.mainGenMs = (acc.mainGenMs ?? 0) + mainMs;
+    if (subMs > 0) acc.subagentGenMs = (acc.subagentGenMs ?? 0) + subMs;
+    if (turnGenMs > 0) acc.genMs = (acc.genMs ?? 0) + turnGenMs;
+
+    const untimedSub = positive(usage?.untimedSubagentOutputTokens);
+    const mainTimedByTurnEvent = usage?.mainGenMs === undefined && positive(turnMeta?.apiDurationMs) > 0;
+    const explicitUntimed =
+      turnGenMs <= 0 ? output : mainTimedByTurnEvent ? untimedSub : positive(usage?.untimedOutputTokens);
+    if (explicitUntimed > 0) acc.untimedOutputTokens = (acc.untimedOutputTokens ?? 0) + explicitUntimed;
+    if (untimedSub > 0) acc.untimedSubagentOutputTokens = (acc.untimedSubagentOutputTokens ?? 0) + untimedSub;
+    if (turnGenMs > 0 && output > 0) {
+      const timedOut = Math.max(0, output - explicitUntimed);
+      if (timedOut > 0) {
+        totalRateMs += turnGenMs;
+        totalRateOutput += timedOut;
+      }
+    }
+
+    if (!usage) return;
 
     if (typeof usage.apiCalls === 'number' && Number.isFinite(usage.apiCalls)) {
       sawExplicitApiCalls = true;
@@ -262,12 +299,16 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
         finalUsage = { ...acc, byModel: segs };
       }
     }
+    const accGenMs = positive(acc.genMs);
     opts.onSettled({
       stopReason,
       usage: finalUsage,
       quotaExhausted,
       contextUsed: lastContextUsed,
       resolvedModel: lastResolvedModel,
+      ...(accGenMs > 0 ? { genMs: accGenMs } : {}),
+      ...(totalRateMs > 0 ? { rateMs: totalRateMs } : {}),
+      ...(totalRateOutput > 0 ? { rateOutput: totalRateOutput } : {}),
     });
   };
 
@@ -414,7 +455,10 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     if (event.type !== 'turn.ended') return;
     if (isForeignTurn(event, event.turnId)) return;
     if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
-    fold(event.usage, event.resolvedModel?.trim() || lastResolvedModel);
+    fold(event.usage, event.resolvedModel?.trim() || lastResolvedModel, {
+      apiDurationMs: event.apiDurationMs,
+      subagentDurationMs: event.subagentDurationMs,
+    });
     const reason = event.stopReason;
     if (reason === 'error' || reason === 'cancelled' || reason === 'interrupted') {
       clearSettle();

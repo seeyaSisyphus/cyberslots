@@ -68,6 +68,12 @@ export interface XAgentPendingApproval {
   summary?: string;
 }
 
+export interface XAgentTimingTotals {
+  genMs?: number;
+  rateMs?: number;
+  rateOutput?: number;
+}
+
 export interface XAgentTaskRecord {
   id: string;
   parentSessionId: string;
@@ -96,13 +102,16 @@ export interface XAgentTaskRecord {
   lastResumeMode?: XAgentResumeMode;
   usageBeforeHandover?: UsageInfo;
   costBeforeHandover?: number;
+  timingBeforeHandover?: XAgentTimingTotals;
   retaskedFromTaskId?: string;
   supersededByTaskId?: string;
   retaskMode?: XAgentRetaskMode;
   usageBaselineForRetask?: UsageInfo;
   costBaselineForRetask?: number;
+  timingBaselineForRetask?: XAgentTimingTotals;
   usageCarriedForward?: UsageInfo;
   costCarriedForward?: number;
+  timingCarriedForward?: XAgentTimingTotals;
   status: XAgentTaskStatus;
   closeReason?: XAgentCloseReason;
   startedAt: number;

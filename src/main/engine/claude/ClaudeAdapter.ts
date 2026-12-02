@@ -40,7 +40,7 @@ import type {
 } from '../EngineAdapter';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
-import { killEngineTree } from '../killTree';
+import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   DialectCensusTracker,
@@ -289,9 +289,6 @@ export class ClaudeAdapter
       isBackgroundAlive: (id) => this.subagents.bg.isAlive(id),
       onMonitorSettled: (id) => this.subagents.cleanMonitorIds(id),
       markBgReceiptTombstone: (id) => boundedSetAdd(this.subagents.bgReceiptTombstones, id, 64),
-      addBackgroundDurationMs: (ms) => {
-        this.subagents.backgroundDurationMs += ms;
-      },
     });
 
     this.controlPlane = new ClaudeControlPlane({
@@ -695,7 +692,6 @@ export class ClaudeAdapter
     if (!this.subagents.backgroundUsage.isEmpty()) {
       const leftover = this.subagents.backgroundUsage.finish();
       this.subagents.backgroundUsage.reset();
-      this.subagents.backgroundDurationMs = 0;
       const calls = leftover?.apiCalls ?? 0;
       const tokens = leftover?.totalTokens ?? 0;
       compatAudit.record('claude', 'usage-dropped', `background usage dropped at dispose: apiCalls=${calls} tokens=${tokens}`);
@@ -717,8 +713,12 @@ export class ClaudeAdapter
     this.goalRuntime.dispose();
     this.turnInterruptOrigin = undefined;
     this.pipeline.dispose({ settleOpenTurn: false });
-    if (this.child) killEngineTree(this.child);
+    const child = this.child;
     this.child = undefined;
+    if (child) {
+      killEngineTree(child);
+      await awaitEngineTreeExit(child);
+    }
   }
 
   // ------------------------------------------------------------- actions

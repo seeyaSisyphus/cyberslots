@@ -316,6 +316,15 @@ function settleTurnSlot(
       ? true
       : undefined;
 
+  const resolvedSubagentDurationMs =
+    opts.subagentDurationMs !== undefined
+      ? opts.subagentDurationMs
+      : opts.usage?.subagentGenMs !== undefined &&
+          Number.isFinite(opts.usage.subagentGenMs) &&
+          opts.usage.subagentGenMs > 0
+        ? opts.usage.subagentGenMs
+        : undefined;
+
   const turnEndedFrame: Extract<IrCanonicalFrame, { kind: 'turn.ended' }> = {
     kind: 'turn.ended',
     turnId: targetTurnId,
@@ -324,7 +333,7 @@ function settleTurnSlot(
     ...(keepDuration || computedDuration !== undefined ? { durationMs: computedDuration } : {}),
     ...(opts.apiDurationMs !== undefined ? { apiDurationMs: opts.apiDurationMs } : {}),
     ...(opts.outputDurationMs !== undefined ? { outputDurationMs: opts.outputDurationMs } : {}),
-    ...(opts.subagentDurationMs !== undefined ? { subagentDurationMs: opts.subagentDurationMs } : {}),
+    ...(resolvedSubagentDurationMs !== undefined ? { subagentDurationMs: resolvedSubagentDurationMs } : {}),
     ...(opts.resolvedModel ? { resolvedModel: opts.resolvedModel } : {}),
     ...(showStats !== undefined ? { showStats } : {}),
     ...(backgroundKind !== undefined ? { backgroundKind } : {}),

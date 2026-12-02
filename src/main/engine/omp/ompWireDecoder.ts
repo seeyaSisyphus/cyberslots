@@ -236,13 +236,6 @@ export function isOmpCustomMessageEndFrame(frame: OmpFrame | undefined): boolean
   return message?.role === 'custom';
 }
 
-export function decodeOmpSubagentDurationFrame(durationMs: number, turnId?: number): CanonicalFrame {
-  return {
-    kind: 'usage.subagent-duration',
-    ...(turnId !== undefined ? { turnId } : {}),
-    durationMs,
-  };
-}
 
 function modelKeyOfRecord(model: Record<string, unknown>): string | undefined {
   const provider = str(model.provider);

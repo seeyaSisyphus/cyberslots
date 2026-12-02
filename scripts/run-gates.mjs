@@ -740,6 +740,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/run-seam-tests.mjs', '--selftest'],
   },
+  'usage-timing': {
+    label: 'G2 用量生成时长同槽与显式未计时棘轮（usage-timing-guard.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/usage-timing-guard.mjs'],
+  },
+  'usage-timing:selftest': {
+    label: 'G2 用量生成时长守卫自检（usage-timing-guard.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/usage-timing-guard.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -822,6 +832,8 @@ const AGGREGATES = {
     'health-report:selftest',
     'seam:validate',
     'seam:selftest',
+    'usage-timing',
+    'usage-timing:selftest',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
