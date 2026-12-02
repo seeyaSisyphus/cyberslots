@@ -84,3 +84,53 @@ export class ActingLedger {
     this.generation.clear();
   }
 }
+
+/**
+ * 会话级在途工具摘要跟踪器（与 ActingLedger 配合，供 ComputerService 等无独立
+ * 活动投影表的服务向 ScreencastHub 实时提供当前正在执行动作的摘要）。
+ */
+export class InFlightSummaryTracker {
+  private nextToken = 1;
+  private readonly entries = new Map<string, Map<number, string>>();
+  private readonly latest = new Map<string, string>();
+
+  get summaries(): ReadonlyMap<string, string> {
+    return this.latest;
+  }
+
+  begin(key: string, summary: string): number {
+    const token = this.nextToken++;
+    let bucket = this.entries.get(key);
+    if (!bucket) {
+      bucket = new Map();
+      this.entries.set(key, bucket);
+    }
+    bucket.set(token, summary);
+    this.latest.set(key, summary);
+    return token;
+  }
+
+  end(key: string, token: number): void {
+    const bucket = this.entries.get(key);
+    if (!bucket) return;
+    bucket.delete(token);
+    if (bucket.size === 0) {
+      this.entries.delete(key);
+      this.latest.delete(key);
+      return;
+    }
+    let last: string | undefined;
+    for (const s of bucket.values()) last = s;
+    if (last !== undefined) this.latest.set(key, last);
+  }
+
+  clearKey(key: string): void {
+    this.entries.delete(key);
+    this.latest.delete(key);
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.latest.clear();
+  }
+}

@@ -4223,6 +4223,23 @@
         "mobile/src/pages/ArchivePage.tsx",
         "mobile/src/hooks/useBackIntercept.ts"
       ]
+    },
+    "756": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/computer/ComputerService.test.ts",
+        "src/main/remote/screencastHub.test.ts",
+        "mobile/src/store/remoteStore.taskProgress.test.ts",
+        "mobile/src/pages/SessionPage.livePill.test.tsx"
+      ],
+      "owner": [
+        "src/main/actingLedger.ts",
+        "src/main/computer/ComputerService.ts",
+        "src/main/remote/screencastHub.ts",
+        "mobile/src/store/taskProgressOverlay.ts",
+        "mobile/src/hooks/useLinger.ts",
+        "mobile/src/pages/SessionPage.tsx"
+      ]
     }
   }
 }

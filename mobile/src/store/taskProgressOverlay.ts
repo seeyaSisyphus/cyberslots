@@ -54,26 +54,47 @@ export function isActiveToolStatus(status: ToolCallStatus): boolean {
   return status === 'pending' || status === 'in_progress';
 }
 
-export function applyToolActivityEvent(curMap: ToolActivityMap, payload: unknown): ToolActivityMap {
+const toolActivityLocalAt = new Map<string, number>();
+
+export function getToolActivityLocalAt(sessionId: string): number | undefined {
+  return toolActivityLocalAt.get(sessionId);
+}
+
+export function clearToolActivityLocalAt(sessionId?: string): void {
+  if (sessionId === undefined) toolActivityLocalAt.clear();
+  else toolActivityLocalAt.delete(sessionId);
+}
+
+export function applyToolActivityEvent(
+  curMap: ToolActivityMap,
+  payload: unknown,
+  now = Date.now(),
+): ToolActivityMap {
   const a = payload as RemoteToolActivity;
   const sid = String(a?.sessionId ?? '');
   if (!sid || (a.kind !== 'browser' && a.kind !== 'computer')) return curMap;
   const cur = curMap[sid] ?? {};
   const prev = cur[a.kind];
+  if (a.acting || prev?.acting) {
+    toolActivityLocalAt.set(sid, now);
+  }
   const merged = prev ? { ...prev, ...a } : a;
   return { ...curMap, [sid]: { ...cur, [a.kind]: merged } };
 }
 
 /**
  * Reconciles a session's authoritative tool-activity snapshot (from `screencast.activity` RPC).
- * When a kind is present, updates it; when absent, marks/clears any stale `acting: true` entry.
+ * When a kind is present, updates it; when absent, clears stale `acting: true` entries
+ * while preserving already-settled `acting: false` records used for the 30s linger pill.
  */
 export function reconcileToolActivitiesSnapshot(
   curMap: ToolActivityMap,
   sessionId: string,
   activities: readonly RemoteToolActivity[],
+  now = Date.now(),
 ): ToolActivityMap {
   if (!sessionId) return curMap;
+  const curEntry = curMap[sessionId];
   const byKind: { browser?: RemoteToolActivity; computer?: RemoteToolActivity } = {};
   for (const act of activities) {
     if (!act || act.sessionId !== sessionId) continue;
@@ -81,12 +102,25 @@ export function reconcileToolActivitiesSnapshot(
       byKind[act.kind] = act;
     }
   }
+  if (!byKind.browser && curEntry?.browser && !curEntry.browser.acting) {
+    byKind.browser = curEntry.browser;
+  }
+  if (!byKind.computer && curEntry?.computer && !curEntry.computer.acting) {
+    byKind.computer = curEntry.computer;
+  }
+  if ((byKind.browser?.acting && !curEntry?.browser?.acting) || (byKind.computer?.acting && !curEntry?.computer?.acting)) {
+    toolActivityLocalAt.set(sessionId, now);
+  }
   const hasAny = Boolean(byKind.browser || byKind.computer);
   if (!hasAny) {
+    toolActivityLocalAt.delete(sessionId);
     if (!(sessionId in curMap)) return curMap;
     const next = { ...curMap };
     delete next[sessionId];
     return next;
+  }
+  if (curEntry && curEntry.browser === byKind.browser && curEntry.computer === byKind.computer) {
+    return curMap;
   }
   return { ...curMap, [sessionId]: byKind };
 }

@@ -29,6 +29,7 @@ import type {
   WorktreeMergePrecheckRpcResult,
 } from '../rpc/protocol';
 import { getRuntimePushGen } from '../store/remoteRuntimePush';
+import { getToolActivityLocalAt } from '../store/taskProgressOverlay';
 import {
   client,
   useRemoteStore,
@@ -171,9 +172,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const liveActivity = useRemoteStore((s) => s.toolActivity[sessionId]);
   const liveCap = settings?.screencast;
   const liveCapable = !!liveCap && (liveCap.browserEnabled || liveCap.computerEnabled);
+  const liveHasRecord = !!(liveActivity?.browser || liveActivity?.computer);
   const liveActingNow = !!(liveActivity?.browser?.acting || liveActivity?.computer?.acting);
-  const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS);
-  const showLivePill = liveCapable && livePillLinger;
+  const liveRecentAt = liveHasRecord ? getToolActivityLocalAt(sessionId) : undefined;
+  const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS, {
+    resetKey: sessionId,
+    recentAt: liveRecentAt,
+  });
+  const showLivePill = liveCapable && liveHasRecord && livePillLinger;
 
   const raceFireClone = useRemoteStore((s) => s.raceFireClone);
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);

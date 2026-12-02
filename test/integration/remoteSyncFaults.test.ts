@@ -569,9 +569,11 @@ describe('Cross-End Sync Distributed Fault Matrix (11 Dimensions)', () => {
     );
     expect(reconciled['s1']?.browser).toBeUndefined();
     expect(reconciled['s1']?.computer?.acting).toBe(true);
-    expect(applyToolActivityEvent(reconciled, { ...compAct, acting: false, running: 0 })['s1']?.computer?.acting).toBe(
-      false,
-    );
+    const settled = applyToolActivityEvent(reconciled, { ...compAct, acting: false, running: 0 });
+    expect(settled['s1']?.computer?.acting).toBe(false);
+    // Settled acting:false linger entry must survive subsequent empty screencast.activity pulls
+    const afterEmptyPull = reconcileToolActivitiesSnapshot(settled, 's1', []);
+    expect(afterEmptyPull['s1']?.computer?.acting).toBe(false);
   });
 
   it('D10: unpair & setPairingTarget reset ALL host projections, abort in-flight pulls, preserve local drafts, and pause local queues', () => {

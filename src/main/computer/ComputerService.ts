@@ -60,7 +60,7 @@ import { L, truncateMain } from '../i18n';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
 import { findFreePort } from '../util/net';
-import { ActingLedger } from '../actingLedger';
+import { ActingLedger, InFlightSummaryTracker } from '../actingLedger';
 import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, ApprovalEnvelopeRouter } from '../infra/approvalBroker';
 import { MCP_CALL_BODY_MAX, McpLoopback } from '../infra/mcpLoopback';
 import { COMPUTER_MCP as MCP_SERVER } from '../infra/mcpServerScript';
@@ -216,8 +216,15 @@ export class ComputerService {
   private remoteInputQueue: Promise<void> = Promise.resolve();
   private actions: ComputerActionRecord[] = [];
   private seq = 0;
-  /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
-  private readonly acting = new ActingLedger(() => this.pushState());
+  private readonly inFlightSummaries = new InFlightSummaryTracker();
+  /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行；非全局边沿按会话补推）。 */
+  private readonly acting = new ActingLedger(
+    () => this.pushState(),
+    ({ key, active, globalEdge }) => {
+      if (!active) this.inFlightSummaries.clearKey(key);
+      if (!globalEdge) this.pushState();
+    },
+  );
 
   /** MCP loopback 出口与注册面（token/端口/endpoint.json/脚本物化状态唯一持有者）。 */
   private readonly mcp = new McpLoopback({
@@ -293,6 +300,7 @@ export class ComputerService {
     if (this.status === 'off') return;
     log.warn('computer', 'desktop sidecar exited; will auto-relaunch on next call', {});
     this.releaseOwner(L('侧车退出', 'Sidecar exited'));
+    this.inFlightSummaries.clear();
     this.acting.clear();
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
@@ -500,7 +508,8 @@ export class ComputerService {
     if (this.stateListeners.size > 0) {
       const state = this.getState();
       const actingSessions = this.acting.activeByKey;
-      for (const cb of this.stateListeners) cb(state, actingSessions);
+      const summaries = this.inFlightSummaries.summaries;
+      for (const cb of this.stateListeners) cb(state, actingSessions, summaries);
     }
   }
 
@@ -517,15 +526,19 @@ export class ComputerService {
   /** 回合结束（SessionManager 接线）：强制清掉该会话仍悬挂的执行计数。 */
   turnEnded(sessionId: string): void {
     if (!sessionId) return;
+    const hadActing = (this.acting.activeByKey.get(sessionId) ?? 0) > 0;
     this.acting.reset(sessionId);
-    // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
-    this.pushState();
+    this.inFlightSummaries.clearKey(sessionId);
+    // reset 只在仍有在途计数时触发 onEdge/onChange → 无在途时显式补推保语义不变。
+    if (!hadActing) this.pushState();
   }
 
   // ------------------------------------------------------------ 远程画面观测（手机端 screencast 源）
 
-  /** 远程 acting 投影订阅（ScreencastHub）：状态快照 + 各会话进行中计数表。 */
-  private readonly stateListeners = new Set<(state: ComputerPanelState, acting: ReadonlyMap<string, number>) => void>();
+  /** 远程 acting 投影订阅（ScreencastHub）：状态快照 + 各会话进行中计数表 + 在途摘要表。 */
+  private readonly stateListeners = new Set<
+    (state: ComputerPanelState, acting: ReadonlyMap<string, number>, inFlightSummaries?: ReadonlyMap<string, string>) => void
+  >();
   /** 正在观测画面流的手机设备数（面板知悉徽标）。 */
   private remoteObservers = 0;
   /** 桌面推流订阅者（全局单流多路扇出：屏幕只有一块，所有观测会话共享同一抓帧循环）。 */
@@ -545,7 +558,9 @@ export class ComputerService {
   private streamFailing = false;
   private streamProfile: ComputerStreamProfile = { intervalMs: 700, quality: 60, maxDim: 1280 };
 
-  onStateChange(cb: (state: ComputerPanelState, acting: ReadonlyMap<string, number>) => void): () => void {
+  onStateChange(
+    cb: (state: ComputerPanelState, acting: ReadonlyMap<string, number>, inFlightSummaries?: ReadonlyMap<string, string>) => void,
+  ): () => void {
     this.stateListeners.add(cb);
     return () => this.stateListeners.delete(cb);
   }
@@ -865,6 +880,7 @@ export class ComputerService {
     this.invalidateTreeCache();
     await this.mcp.close();
     this.host.stop();
+    this.inFlightSummaries.clear();
     this.acting.clear();
     log.info('computer', 'service stopped');
     this.pushState();
@@ -919,6 +935,7 @@ export class ComputerService {
     let ok = false;
     let error: string | undefined;
     let actingGeneration: number | undefined;
+    let inFlightToken: number | undefined;
     try {
       // 双保险（同 BrowserService.execute 的 CDP 活性检查）：status 还挂着
       // running 但侧车进程已死（钩子竞态/漏投）时，这里也能当场自愈。
@@ -942,7 +959,10 @@ export class ComputerService {
       if (AX_REQUIRED_TOOLS.has(def.name)) {
         this.assertDarwinAccessibility();
       }
+      const hadKeyActive = (this.acting.activeByKey.get(sessionId) ?? 0) > 0;
+      inFlightToken = this.inFlightSummaries.begin(sessionId, summary);
       actingGeneration = this.beginActing(sessionId);
+      if (hadKeyActive) this.pushState();
       if (gate.decision === 'approve') {
         // 会话独占：占用属于其它会话且未过期 → 连闸口都过不了（不占位、不弹
         // 卡；yolo/「本会话允许」记忆直通也只对 owner 生效）。锁屏硬拒在
@@ -1002,6 +1022,7 @@ export class ComputerService {
       error = err instanceof Error ? err.message : String(err);
       return textResult(L(`执行失败：${error}`, `Execution failed: ${error}`), true);
     } finally {
+      if (inFlightToken !== undefined) this.inFlightSummaries.end(sessionId, inFlightToken);
       if (actingGeneration !== undefined) this.endActing(sessionId, actingGeneration);
       this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
     }

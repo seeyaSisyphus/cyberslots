@@ -28,7 +28,11 @@ import { ScreencastHub } from './screencastHub';
 
 // ------------------------------------------------------------------ stubs
 
-type StateListener = (state: never, acting: ReadonlyMap<string, number>) => void;
+type StateListener = (
+  state: never,
+  acting: ReadonlyMap<string, number>,
+  inFlightSummaries?: ReadonlyMap<string, string>,
+) => void;
 
 class BrowserStub {
   startScreencast = vi.fn(async (_sid: string, profile: ScreencastProfile, cbs: { onFrame: (f: ScreencastFrameOut) => void; onState: (s: ScreencastStateOut) => void }) => {
@@ -476,5 +480,45 @@ describe('ScreencastHub', () => {
     h.computer.lastCbs!.onFrame({ data: '', jpeg: Buffer.from([1, 2]), width: 800, height: 600, screenWidth: 1920, screenHeight: 1080 });
     await h.hub.input('dev1', { sessionId: 's2', kind: 'wheel', x: 100, y: 100, deltaY: 5000, wheelMode: 'dom' });
     expect(h.computer.remoteInput).toHaveBeenLastCalledWith('s2', expect.objectContaining({ kind: 'wheel', deltaY: -600 }));
+  });
+
+  it('toolActivity 优先采用在途摘要（computer inFlightSummaries 与 browser sessions.inFlight）而非上一条已完成 actions', () => {
+    const h = makeHarness();
+    // computer：actions 为空但带当次 inFlightSummaries；随后 actions 仍有旧记录时仍取最新 inFlightSummaries
+    h.computer.stateListener!(
+      { actions: [{ sessionId: 's1', id: 'c0', tool: 'screenshot', tier: 'read', summary: '旧截图', at: 1, ok: true }] } as never,
+      new Map([['s1', 1]]),
+      new Map([['s1', '点击 (120, 340)']]),
+    );
+    const compEv = h.pushedAll.filter((m) => m.method === 'session.toolActivity').pop();
+    expect(compEv?.params).toMatchObject({
+      sessionId: 's1',
+      kind: 'computer',
+      acting: true,
+      running: 1,
+      summary: '点击 (120, 340)',
+    });
+
+    // browser：sessions[].inFlight.summary 优先于 actions[] 中上一条历史动作
+    h.browser.stateListener!(
+      {
+        actions: [{ sessionId: 's2', id: 'b0', tool: 'navigate_page', tier: 'navigate', summary: '旧导航', at: 1, ok: true }],
+        sessions: [
+          {
+            sessionId: 's2',
+            inFlight: { tool: 'click', summary: '点击 提交', startedAt: 2 },
+          },
+        ],
+      } as never,
+      new Map([['s2', 1]]),
+    );
+    const brEv = h.pushedAll.filter((m) => m.method === 'session.toolActivity').pop();
+    expect(brEv?.params).toMatchObject({
+      sessionId: 's2',
+      kind: 'browser',
+      acting: true,
+      running: 1,
+      summary: '点击 提交',
+    });
   });
 });

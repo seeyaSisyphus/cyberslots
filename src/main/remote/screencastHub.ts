@@ -204,7 +204,9 @@ export class ScreencastHub {
     }
     if (deps.computer) {
       this.unsubscribeServices.push(
-        deps.computer.onStateChange((state, acting) => this.onServiceState('computer', state, acting)),
+        deps.computer.onStateChange((state, acting, inFlightSummaries) =>
+          this.onServiceState('computer', state, acting, inFlightSummaries),
+        ),
       );
     }
     this.upgradeTimer = setInterval(() => this.scanUpgrades(), UPGRADE_SCAN_MS);
@@ -726,14 +728,24 @@ export class ScreencastHub {
 
   // ------------------------------------------------------------ acting 投影
 
-  private onServiceState(kind: RemoteScreencastKind, state: BrowserPanelState | ComputerPanelState, acting: ReadonlyMap<string, number>): void {
+  private onServiceState(
+    kind: RemoteScreencastKind,
+    state: BrowserPanelState | ComputerPanelState,
+    acting: ReadonlyMap<string, number>,
+    inFlightSummaries?: ReadonlyMap<string, string>,
+  ): void {
     if (this.disposed) return;
     const prev = this.acting[kind];
     const allKeys = new Set([...prev.keys(), ...acting.keys()]);
     for (const sid of allKeys) {
       const was = prev.get(sid) ?? 0;
       const now = acting.get(sid) ?? 0;
-      const summary = now > 0 ? state.actions.find((a) => a.sessionId === sid)?.summary : undefined;
+      const summary =
+        now > 0
+          ? (inFlightSummaries?.get(sid) ??
+              ('sessions' in state ? state.sessions?.find((s) => s.sessionId === sid)?.inFlight?.summary : undefined) ??
+              state.actions.find((a) => a.sessionId === sid)?.summary)
+          : undefined;
       const activity: RemoteToolActivity = {
         sessionId: sid,
         kind,

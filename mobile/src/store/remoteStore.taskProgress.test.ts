@@ -16,6 +16,10 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import { useRemoteStore } from './remoteStore';
 import {
   applyTaskProgressEvent,
+  applyToolActivityEvent,
+  clearToolActivityLocalAt,
+  getToolActivityLocalAt,
+  reconcileToolActivitiesSnapshot,
   resolveEffectiveTaskState,
   resolveEffectiveWorkflowState,
   taskProgressKey,
@@ -27,10 +31,12 @@ const handle = (method: string, params: Record<string, unknown>): void =>
 
 describe('remoteStore taskProgress 叠加层', () => {
   beforeEach(() => {
+    clearToolActivityLocalAt();
     useRemoteStore.setState({
       sessions: [],
       taskProgressByKey: {},
       messagesInvalidated: {},
+      toolActivity: {},
     });
   });
 
@@ -475,5 +481,29 @@ describe('remoteStore taskProgress 叠加层', () => {
     });
     expect(wave2Done.durationMs).toBe(15_000);
     expect(wave2Done.subagent?.stats).toEqual({ totalTokens: 350 });
+  });
+
+  it('reconcileToolActivitiesSnapshot 保留已收口的 acting=false 驻留记录，仅清理悬挂的 acting=true', () => {
+    let map = applyToolActivityEvent({}, { sessionId: 's1', kind: 'computer', acting: true, running: 1, summary: '截取主屏', at: 10 }, 1000);
+    map = applyToolActivityEvent(map, { sessionId: 's1', kind: 'computer', acting: false, running: 0, at: 12 }, 1050);
+    expect(getToolActivityLocalAt('s1')).toBe(1050);
+
+    // 30s 驻留期内 screencast.activity 返回空列表：已收口的 computer 必须保留，摘要与 localAt 不丢
+    const afterReconcile = reconcileToolActivitiesSnapshot(map, 's1', []);
+    expect(afterReconcile).toBe(map);
+    expect(afterReconcile.s1?.computer).toMatchObject({ acting: false, running: 0, summary: '截取主屏' });
+    expect(getToolActivityLocalAt('s1')).toBe(1050);
+
+    // 若同时存在悬挂的 acting=true（断线漏掉结束边沿）：只清悬挂的 browser，仍保住已收口的 computer
+    const mixed = applyToolActivityEvent(afterReconcile, { sessionId: 's1', kind: 'browser', acting: true, running: 1, at: 20 }, 2000);
+    const cleaned = reconcileToolActivitiesSnapshot(mixed, 's1', []);
+    expect(cleaned.s1?.browser).toBeUndefined();
+    expect(cleaned.s1?.computer).toMatchObject({ acting: false, summary: '截取主屏' });
+
+    // 仅剩悬挂的 acting=true 且快照为空时整条清理并清 localAt
+    const onlyStale = applyToolActivityEvent({}, { sessionId: 's2', kind: 'computer', acting: true, running: 1, at: 30 }, 3000);
+    const wiped = reconcileToolActivitiesSnapshot(onlyStale, 's2', []);
+    expect(wiped.s2).toBeUndefined();
+    expect(getToolActivityLocalAt('s2')).toBeUndefined();
   });
 });

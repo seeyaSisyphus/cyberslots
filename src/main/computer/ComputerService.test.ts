@@ -1651,3 +1651,63 @@ describe('darwin TCC 权限预检与降级', () => {
     });
   });
 });
+
+describe('远程观测状态推送（多会话并发 + 在途动作摘要）', () => {
+  it('会话 s1 阻塞期间 s2 执行只读动作仍实时触发 onStateChange（非全局边沿不漏推）且携带当次在途摘要', async () => {
+    const { svc, send } = harness();
+    svc.bindSessionResolver(((id: string) =>
+      id === 's2' ? { engine: 'pi', permissionMode: 'yolo' } : { engine: 'pi', permissionMode: 'default' }) as never);
+
+    const snapshots: Array<{
+      acting: Record<string, number>;
+      summaries: Record<string, string>;
+    }> = [];
+    svc.onStateChange((_state, acting, inFlightSummaries) => {
+      snapshots.push({
+        acting: Object.fromEntries(acting),
+        summaries: Object.fromEntries(inFlightSummaries ?? new Map()),
+      });
+    });
+
+    // s1 发起写动作并在审批处挂起（全局 acting 0 → 1）
+    const p1 = svc.execute('s1', 'click', { x: 100, y: 200 });
+    await waitRequests(send, 1);
+
+    // s2 并发执行只读 screenshot（全局 acting 1 → 2，不触发 globalEdge；actions 中尚无 s2 记录）
+    let releaseS2!: () => void;
+    const s2Gate = new Promise<void>((r) => {
+      releaseS2 = r;
+    });
+    (svc as unknown as { run: unknown }).run = vi.fn(async () => {
+      await s2Gate;
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+
+    const p2 = svc.execute('s2', 'screenshot', {});
+    await vi.waitFor(() => {
+      expect(snapshots.some((s) => s.acting.s2 === 1)).toBe(true);
+    });
+    const s2Enter = snapshots.find((s) => s.acting.s2 === 1)!;
+    expect(s2Enter.acting.s1).toBe(1);
+    expect(s2Enter.summaries.s2).toBe('截屏（jpeg q75 ≤1568px）');
+
+    // s2 结束（全局 acting 2 → 1）：立即推送 s2 归零
+    releaseS2();
+    await p2;
+    const s2Exit = snapshots[snapshots.length - 1]!;
+    expect(s2Exit.acting.s2).toBeUndefined();
+    expect(s2Exit.acting.s1).toBe(1);
+    expect(s2Exit.summaries.s2).toBeUndefined();
+
+    // 验证连续二次调用（即使 s2 已有历史 action）在途摘要仍是当次工具而非上一条完成记录
+    const p3 = svc.execute('s2', 'list_windows', {});
+    await vi.waitFor(() => {
+      expect(snapshots.some((s) => s.acting.s2 === 1 && s.summaries.s2 === '枚举顶层窗口列表')).toBe(true);
+    });
+    await p3;
+
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    await p1;
+    await svc.stop();
+  });
+});

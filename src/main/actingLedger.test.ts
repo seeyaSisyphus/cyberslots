@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { ActingLedger } from './actingLedger';
+import { ActingLedger, InFlightSummaryTracker } from './actingLedger';
 
 describe('ActingLedger', () => {
   it('跨 key 聚合，首尾边沿回调各一次', () => {
@@ -67,5 +67,33 @@ describe('ActingLedger', () => {
     expect(ledger.active).toBe(false);
     expect(ledger.activeByKey.size).toBe(0);
     expect(onEdge).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('InFlightSummaryTracker', () => {
+  it('同会话并发跟踪并在先结束时回退其余在途摘要；clearKey/clear 彻底清空', () => {
+    const tracker = new InFlightSummaryTracker();
+    const t1 = tracker.begin('s1', '截图');
+    expect(tracker.summaries.get('s1')).toBe('截图');
+
+    const t2 = tracker.begin('s1', '点击 (10, 20)');
+    expect(tracker.summaries.get('s1')).toBe('点击 (10, 20)');
+
+    // 后发的 t2 尚未结束而 t1 先结束：保留 t2 摘要
+    tracker.end('s1', t1);
+    expect(tracker.summaries.get('s1')).toBe('点击 (10, 20)');
+
+    // 全部结束后清空
+    tracker.end('s1', t2);
+    expect(tracker.summaries.has('s1')).toBe(false);
+
+    // clearKey 与 clear
+    tracker.begin('s1', 'A');
+    tracker.begin('s2', 'B');
+    tracker.clearKey('s1');
+    expect(tracker.summaries.has('s1')).toBe(false);
+    expect(tracker.summaries.get('s2')).toBe('B');
+    tracker.clear();
+    expect(tracker.summaries.size).toBe(0);
   });
 });

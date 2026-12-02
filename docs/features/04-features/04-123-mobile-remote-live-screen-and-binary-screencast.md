@@ -275,4 +275,16 @@ export interface RemoteScreencastInputParams {
 
 ---
 
+## 8. 2026-12-02 补强：观测行条（`LiveScreenPill`）整链路收口 —— 多会话不漏推 · 摘要取在途 · 30s 驻留不被对账抹掉
+
+- **判据：功能设计遗漏（跨端工具活动投影只规划了「正在跑」，没规划「刚跑完还要站 30 秒」与「第二路会话」）** —— 用户问「这个对话在操作电脑，为何没有操作电脑时观测的 rail」，排查整条 `ComputerService → ScreencastHub → LiveScreenPill` 链路时发现四处口径缺口（该会话当时本身是走 `bash` + `xdotool` 绕过内置 MCP，属引擎侧工具选择，不在本条改动面）：① `ComputerService` 的 `ActingLedger` 只接 `onEdge`（全局 0→1 / →0 才推），而 `BrowserService` 在契约 747 已补 `onChange` 的 `!globalEdge` 补推 —— 会话 A 长挂审批/执行时，会话 B 的 `screenshot` / `list_windows` 不产生全局边沿，B 的 `session.toolActivity` 永不推；② `summary` 只能从已完成 `actions`（最新在前）里取，computer 侧没有在途摘要来源 ⇒ 正在点击时行条显示上一条「截取主屏」；③ 手机端 `reconcileToolActivitiesSnapshot` 把「快照里没有的 kind」一律当删除，而 30s 驻留是行条的设计前提 ⇒ 50ms 的截图结束后回前台/重连触发一次 `screencast.activity` 对账就把驻留记录抹掉；④ `useLinger` 只在 effect 里 `setVisible(true)` 承接 active，同一次渲染前完成的 `true → false` 脉冲永远看不到，切会话时旧会话的可见态与倒计时还会残留。
+- **① 宿主侧在途摘要与按会话补推** —— `src/main/actingLedger.ts` 新增 `InFlightSummaryTracker`（`begin` / `end` / `clearKey` / `clear` / `summaries`：同会话并发按 token 记账，先结束的条目退出后回退到仍在途的摘要）；`src/main/computer/ComputerService.ts` 的 `acting` 账本接 `onChange`（非活跃清该会话摘要、`!globalEdge` 补推 `pushState()`），`execute()` 在 `beginActing` 之前登记在途摘要、`finally` 收尾，`turnEnded` / `onHostGone` / `stop` 一并清摘要（`turnEnded` 只在无在途时显式补推，避免与账本 `onEdge` 双推）；`onStateChange` 第三参透传 `inFlightSummaries`。
+- **② 摘要取值优先级** —— `src/main/remote/screencastHub.ts` 的 `onServiceState` 改为 `inFlightSummaries` → `state.sessions[].inFlight.summary`（browser 侧既有投影）→ `state.actions`（已完成历史），在途动作不再被上一条历史摘要顶替。
+- **③ 手机端对账保留驻留记录** —— `mobile/src/store/taskProgressOverlay.ts` 新增 `toolActivityLocalAt` 本地到达台账（`getToolActivityLocalAt` / `clearToolActivityLocalAt`）；`applyToolActivityEvent`（新增 `now` 参数）在 `acting`（含 `prev.acting`）时记时刻；`reconcileToolActivitiesSnapshot`（新增 `now` 参数）只清**悬挂的 `acting: true`**，已收口 `acting: false` 记录保留到驻留窗结束，值未变时返回原引用（零多余重渲染）。
+- **④ 驻留 hook 与行条门控** —— `mobile/src/hooks/useLinger.ts` 增 `{ resetKey, recentAt }`：`resetKey`（会话 id）变化即按新会话重算并清旧态，`recentAt` 让「进页前刚结束」与「同帧极短脉冲」按剩余驻留时长展示（渲染期同步 `setVisible`），在途见证过 `true → false` 迁移时给足完整 30s；`mobile/src/pages/SessionPage.tsx` 以 `liveHasRecord`（有 browser/computer 记录）才占槽位、`recentAt = getToolActivityLocalAt(sessionId)` 驱动 `useLinger(..., { resetKey: sessionId, recentAt })`，杜绝「没有记录却留下空行条槽位与多余分隔线」。
+- **验证与待实测** —— 定向 `npx vitest run` **12 文件 / 186 例全绿**（新增 `InFlightSummaryTracker` 并发回退与 `clearKey` / `clear`；`ComputerService` 非全局边沿补推 + 在途摘要直出；`ScreencastHub`「在途摘要优先于已完成 actions」；`remoteStore.taskProgress` 收口驻留对账；`useLinger` 的 `resetKey` 复位与 `recentAt` 剩余窗；`SessionPage.livePill` 三例：驻留 30s 内重连对账不提前消失、同帧脉冲仍出条、悬挂 `acting: true` 被清空后不留假分隔线）。契约 203 必红自检：分别撤掉「`!globalEdge` 补推 / 在途摘要读取 / 保留收口记录」三处，对应用例各红 1 例，恢复后复绿。`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）**exit 0**；涉改 13 文件 `oxlint` **0/0**；按契约 417 **未跑全量**。**待用户实测**：电脑控制动作进行中（含「另一会话正在审批/执行」时的第二路会话）行条显示当次动作摘要；动作结束后切后台再回前台或重进会话，行条继续走完 30s 驻留再消失，且不留空槽位与多余分隔线。
+- **行为口诀** —— **「正在跑要立刻说，跑完了还得再站 30 秒 —— 对账只清悬挂的『在跑』，别把刚停下的记录一起抹掉；同一块屏幕的第二路会话也得各自有行条」**。
+
+---
+
 > [← 返回功能索引](../index.md)
