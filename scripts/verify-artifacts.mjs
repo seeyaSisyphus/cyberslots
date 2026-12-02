@@ -5,9 +5,10 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { resolveProfile } from './pack-target.mjs';
 
 const ROOT = process.cwd();
-const PROFILE = process.argv[2] === '--profile' ? process.argv[3] : 'full';
+const PROFILE = resolveProfile(process.argv.slice(2));
 
 function main() {
   console.log(`Verifying ${PROFILE} build artifacts...`);

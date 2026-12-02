@@ -20,6 +20,21 @@ const BUILD_AT = new Date().toISOString();
 
 // HMR_OFF=1 时冻结渲染进程热更新（配合 dev:frozen 使用）
 const hmrOff = process.env.HMR_OFF === '1';
+const desktopOnly = process.env.CS_BUILD_PROFILE === 'desktop-only';
+
+const desktopOnlyRemoteStubPlugin: Plugin = {
+  name: 'cs:desktop-only-remote-stub',
+  resolveId(source, importer) {
+    if (!desktopOnly || !importer) return null;
+    if (
+      importer.replace(/\\/g, '/').endsWith('/src/main/index.ts') &&
+      (source === './remote' || source === './remote/antigravityAccounts')
+    ) {
+      return resolve('src/main/desktopRemoteStub.ts');
+    }
+    return null;
+  },
+};
 
 /**
  * 外部 agent（如 dsh 引擎 fsio.writeFileAtomic）在源码目录里原子写时，会就地落一个暂存目录
@@ -54,11 +69,12 @@ const watcherErrorGuard: Plugin = {
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()],
+    plugins: [externalizeDepsPlugin(), desktopOnlyRemoteStubPlugin],
     resolve: {
       alias: { '@shared': resolve('src/shared') },
     },
     build: {
+      ...(desktopOnly ? { minify: 'esbuild' as const } : {}),
       rollupOptions: {
         input: { index: resolve('src/main/index.ts') },
       },

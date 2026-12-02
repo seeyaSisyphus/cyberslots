@@ -127,6 +127,7 @@ let phantomCiReported = false;
 function buildEnv() {
   const { env, stripped } = applyCiPolicyForProcess({
     ...process.env,
+    ...(CURRENT_PROFILE === 'desktop-only' ? { CS_BUILD_PROFILE: 'desktop-only' } : {}),
     NO_PROXY: process.env.NO_PROXY || '*',
     ELECTRON_MIRROR: process.env.ELECTRON_MIRROR || 'https://npmmirror.com/mirrors/electron/',
     ELECTRON_BUILDER_BINARIES_MIRROR:
@@ -308,6 +309,7 @@ export function formatDoneLine(advisoryFailures = []) {
 
 /** 运行时状态（仅在 main() 直接执行时按解析结果赋值；被测试 import 时不解析 process.argv）。 */
 let TARGET = DEFAULT_PACK_TARGET;
+let CURRENT_PROFILE = 'full';
 let SKIP_CHECKS = false;
 let SKIP_LOCK_GATE = false;
 let FULL_TEST = false;
@@ -766,6 +768,7 @@ async function main() {
   }
 
   const PROFILE = resolveProfile(process.argv.slice(2));
+  CURRENT_PROFILE = PROFILE;
   TARGET = parsed.target;
   SKIP_CHECKS = parsed.skipChecks;
   SKIP_LOCK_GATE = parsed.skipLockGate;
