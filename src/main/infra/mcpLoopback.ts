@@ -16,7 +16,7 @@
  * 本类持有 —— 服务侧对应字段已删除，禁止双写。
  */
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
@@ -46,6 +46,18 @@ export interface McpToolCallMeta {
   callId?: string;
   /** 响应写回终局回调（HTTP 200 完整写完=true / 序列化失败、断连或写入异常=false）。 */
   onDeliverySettled?: (cb: (ok: boolean) => void) => void;
+}
+
+/** 进程内直调 MCP 规格（结构与 `HostMcpServerInProcess` 同形，叶子层零反向依赖 engine/）。 */
+export interface InProcessMcpServerSpec {
+  name: string;
+  type: 'in-process';
+  listTools: () => Array<{ name: string; description?: string; inputSchema?: unknown }>;
+  callTool: (
+    name: string,
+    args: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ) => Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }>;
 }
 
 export interface McpLoopbackCfg {
@@ -175,6 +187,102 @@ export class McpLoopback {
       command: process.execPath,
       args: [this.scriptPath()],
       env: Object.entries(this.manifestEnv(sessionId)).map(([name, value]) => ({ name, value })),
+    };
+  }
+
+  /**
+   * 进程内直调规格（OMP host tools 用）：跳过 `ELECTRON_RUN_AS_NODE=1` 派生
+   * `CyberSlots.exe` 子进程 + loopback HTTP 回环，直接在同一主进程内读 manifest 与执行 `onCall`。
+   * 保留完整的 `callId` / `onDeliverySettled` / `AbortSignal` 语义（与 HTTP 通道同口径）。
+   */
+  inProcessHostServer(sessionId: string): InProcessMcpServerSpec {
+    return {
+      name: this.cfg.serverName,
+      type: 'in-process',
+      listTools: () => {
+        const parsed = JSON.parse(this.cfg.manifestJson()) as unknown;
+        return Array.isArray(parsed)
+          ? (parsed as Array<{ name: string; description?: string; inputSchema?: unknown }>)
+          : [];
+      },
+      callTool: async (name, args, options) => {
+        const signal = options?.signal;
+        if (signal?.aborted) {
+          const err = new Error(`MCP call aborted (${this.cfg.serverName}/${name})`);
+          err.name = 'AbortError';
+          throw err;
+        }
+        const normArgs = args && typeof args === 'object' ? args : {};
+        const callId = randomUUID();
+        let deliveryOutcome: boolean | undefined;
+        let deliveryListener: ((ok: boolean) => void) | undefined;
+        const notifyDelivery = (ok: boolean): void => {
+          if (deliveryOutcome !== undefined) return;
+          deliveryOutcome = ok;
+          try {
+            deliveryListener?.(ok);
+          } catch {
+            // ignore observer failures
+          }
+        };
+        const meta: McpToolCallMeta = {
+          callId,
+          onDeliverySettled: (cb) => {
+            deliveryListener = cb;
+            if (deliveryOutcome !== undefined) {
+              try {
+                cb(deliveryOutcome);
+              } catch {
+                // ignore observer failures
+              }
+            }
+          },
+        };
+        const passMeta = this.cfg.scope === 'xagent.call';
+        const callPromise = passMeta
+          ? this.cfg.onCall(sessionId, name, normArgs, meta)
+          : this.cfg.onCall(sessionId, name, normArgs);
+        let result: McpToolResult;
+        if (signal) {
+          let onAbort: (() => void) | undefined;
+          const abortPromise = new Promise<never>((_, reject) => {
+            onAbort = () => {
+              const err = new Error(`MCP call aborted (${this.cfg.serverName}/${name})`);
+              err.name = 'AbortError';
+              reject(err);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+          try {
+            result = await Promise.race([callPromise, abortPromise]);
+          } catch (err) {
+            notifyDelivery(false);
+            // 防止 abort 抢先返回后底层 callPromise 晚到拒绝对进程抛出 unhandledRejection。
+            void callPromise.catch(() => undefined);
+            throw err;
+          } finally {
+            if (onAbort) signal.removeEventListener('abort', onAbort);
+          }
+        } else {
+          try {
+            result = await callPromise;
+          } catch (err) {
+            notifyDelivery(false);
+            throw err;
+          }
+        }
+        if (signal?.aborted) {
+          notifyDelivery(false);
+          const err = new Error(`MCP call aborted (${this.cfg.serverName}/${name})`);
+          err.name = 'AbortError';
+          throw err;
+        }
+        notifyDelivery(true);
+        return {
+          content: result.content as Array<Record<string, unknown>>,
+          ...(result.isError ? { isError: true } : {}),
+        };
+      },
     };
   }
 

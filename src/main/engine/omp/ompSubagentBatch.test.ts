@@ -69,4 +69,34 @@ describe('OmpSubagentBatch', () => {
     });
     expect(v.title).toBe('# 你的审核切片：后端 app-api');
   });
+
+  it('releases terminated subagent transcripts and settled views on onSessionSettled()', () => {
+    const { batch } = makeBatch();
+    const settled = batch.ensureSplitView('call_settled', 0, { id: 'SubDone' });
+    settled.stream.pushText('large transcript chunk');
+    batch.applySubagentResult(settled, 'FINAL_RESULT', { status: 'completed', receivedAt: Date.now() + 10, durationMs: 5 });
+
+    const terminatedUnsettled = batch.ensureSplitView('call_term', 0, { id: 'SubTerm' });
+    terminatedUnsettled.stream.pushText('another large transcript chunk');
+    terminatedUnsettled.terminated = true;
+    terminatedUnsettled.taskPrompt = 'very long prompt';
+    terminatedUnsettled.resultText = 'partial text';
+
+    const active = batch.ensureSplitView('call_active', 0, { id: 'SubActive' });
+    active.stream.pushText('still running');
+
+    batch.onSessionSettled();
+
+    expect(batch.subagents.has(settled.viewKey)).toBe(false);
+    expect(batch.idIndex.has('SubDone')).toBe(false);
+    expect(settled.stream.transcript).toEqual([]);
+
+    expect(batch.subagents.has(terminatedUnsettled.viewKey)).toBe(true);
+    expect(terminatedUnsettled.stream.transcript).toEqual([]);
+    expect(terminatedUnsettled.taskPrompt).toBeUndefined();
+    expect(terminatedUnsettled.resultText).toBeUndefined();
+
+    expect(batch.subagents.has(active.viewKey)).toBe(true);
+    expect(active.stream.transcript.length).toBeGreaterThan(0);
+  });
 });

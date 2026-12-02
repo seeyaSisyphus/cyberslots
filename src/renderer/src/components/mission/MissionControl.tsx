@@ -49,8 +49,10 @@ interface FlatItem {
   id: string;
 }
 
-/** done 列懒水合帽 — 只有前 N 张卡拉取历史做成果摘要。 */
+/** done 列懒水合帽 — 只有前 N 张卡拉取历史做成果摘要（免 pin，淘汰后保轻量摘要）。 */
 const DONE_HYDRATE_CAP = 12;
+/** interrupted 列懒水合帽 — 限制冷启批量拉取，避免 16+ 中断会话同时灌入历史堆。 */
+const INTERRUPTED_HYDRATE_CAP = 8;
 
 /**
  * 进行中泳道的稳定排序：只有「新成员」置顶，已在列内的会话保持相对顺序不动。
@@ -267,7 +269,8 @@ export default function MissionControl(): JSX.Element {
           useRaceStore.getState().openRace(item.id);
           return;
         }
-        const req = findPendingRequest(useChatStore.getState().ui[item.id]?.messages);
+        const itemUi = useChatStore.getState().ui[item.id];
+        const req = itemUi?.pendingRequest ?? findPendingRequest(itemUi?.messages);
         if (req) void useChatStore.getState().answerPermissionTo(item.id, req.requestId, defaultAllowOption(req));
       } else if (e.key === 's' && idx >= 0) {
         const item = flat[idx]!;
@@ -368,16 +371,29 @@ export default function MissionControl(): JSX.Element {
                 {/* 被打断：独立网格另起一行，绝不与待审批或运行中混在同一行 */}
                 {columns.interrupted.length > 0 && (
                   <div data-mc-interrupted-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
-                    {columns.interrupted.map((s) => (
-                      <SessionCard key={s.id} meta={s} column="interrupted" selected={selectedKey === `s:${s.id}`} hydrate />
+                    {columns.interrupted.map((s, i) => (
+                      <SessionCard
+                        key={s.id}
+                        meta={s}
+                        column="interrupted"
+                        selected={selectedKey === `s:${s.id}`}
+                        hydrate={i < INTERRUPTED_HYDRATE_CAP}
+                      />
                     ))}
                   </div>
                 )}
-                {/* 正常进行中任务：在独立网格中平铺，绝不上浮挤入待审批/打断行的空位 */}
+                {/* 正常进行中任务：在独立网格中平铺，绝不上浮挤入待审批/打断行的空位；
+                    运行卡完全由轻量运行时投影驱动（lastActivity/usage/planProgress/goal），不拉全量磁盘历史、不 pin。 */}
                 {columns.running.length > 0 && (
                   <div data-mc-running-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
                     {columns.running.map((s) => (
-                      <SessionCard key={s.id} meta={s} column="running" selected={selectedKey === `s:${s.id}`} hydrate />
+                      <SessionCard
+                        key={s.id}
+                        meta={s}
+                        column="running"
+                        selected={selectedKey === `s:${s.id}`}
+                        hydrate={false}
+                      />
                     ))}
                   </div>
                 )}

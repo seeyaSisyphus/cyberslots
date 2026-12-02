@@ -444,6 +444,17 @@ export class SubagentStream {
     }
   }
 
+  /** 终态释放内存：停表并清空已落入消息库的转录条目与全文缓存，避免长会话驻留 MB 级过程流。 */
+  clear(): void {
+    this.cancel();
+    this.entries = [];
+    this.openSeq = undefined;
+    this.buf = '';
+    this.openText = '';
+    this.lineText = '';
+    this.tailDirty = false;
+  }
+
   /**
    * 终态：**先冲刷尾条再停表**（绝不丢最后一截）。此后调用方**不应**再 push
    *（卡已收；再 push 仍会 append 并重排节流器 —— 本类没有 closed 硬闸，靠调用方

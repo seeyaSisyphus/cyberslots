@@ -1008,4 +1008,84 @@ describe('desktopEventProjector batch coalescing & sequence continuity', () => {
       vi.useRealTimers();
     }
   });
+
+  it('merges interleaved multi-session batchable UI envelopes into a single set() call and maintains lightweight planProgress', () => {
+    const s1 = 's-batch-1';
+    const s2 = 's-batch-2';
+    const s3 = 's-batch-3';
+    useChatStore.setState({
+      sessions: [
+        baseSession({ id: s1, status: 'running' }),
+        baseSession({ id: s2, status: 'running' }),
+        baseSession({ id: s3, status: 'running' }),
+      ],
+      ui: {
+        [s1]: {
+          hydrated: false,
+          messages: [{ kind: 'text', id: 'm1', turnId: 1, text: 'A', streaming: true, createdAt: 1 }],
+          models: { current: 'm0', available: [] },
+          modes: { current: 'default', available: [], planMode: false },
+          commands: [],
+        },
+        [s2]: {
+          hydrated: false,
+          messages: [{ kind: 'text', id: 'm2', turnId: 1, text: 'B', streaming: true, createdAt: 1 }],
+          models: { current: 'm0', available: [] },
+          modes: { current: 'default', available: [], planMode: false },
+          commands: [],
+        },
+      },
+    } as never);
+
+    let setCalls = 0;
+    const countedSet: typeof useChatStore.setState = ((partial: unknown, replace?: unknown) => {
+      setCalls += 1;
+      return useChatStore.setState(partial as never, replace as never);
+    }) as typeof useChatStore.setState;
+
+    applyEnvelopeBatch(countedSet, useChatStore.getState, [
+      {
+        sessionId: s1,
+        ts: 1,
+        event: { type: 'text.delta', turnId: 1, text: '1' },
+        ops: [{ op: 'appendText', id: 'm1', text: '1' }],
+      },
+      {
+        sessionId: s2,
+        ts: 2,
+        event: { type: 'text.delta', turnId: 1, text: '2' },
+        ops: [{ op: 'appendText', id: 'm2', text: '2' }],
+      },
+      {
+        sessionId: s1,
+        ts: 3,
+        event: { type: 'text.delta', turnId: 1, text: '3' },
+        ops: [{ op: 'appendText', id: 'm1', text: '3' }],
+      },
+      {
+        sessionId: s3,
+        ts: 4,
+        event: {
+          type: 'plan.update',
+          turnId: 1,
+          entries: [
+            { content: 'a', status: 'completed' },
+            { content: 'b', status: 'in_progress' },
+          ],
+        },
+      },
+      {
+        sessionId: s2,
+        ts: 5,
+        event: { type: 'text.delta', turnId: 1, text: '4' },
+        ops: [{ op: 'appendText', id: 'm2', text: '4' }],
+      },
+    ]);
+
+    expect(setCalls).toBe(1);
+    const st = useChatStore.getState();
+    expect((st.ui[s1]?.messages[0] as { text: string }).text).toBe('A13');
+    expect((st.ui[s2]?.messages[0] as { text: string }).text).toBe('B24');
+    expect(st.ui[s3]?.planProgress).toEqual({ done: 1, total: 2 });
+  });
 });

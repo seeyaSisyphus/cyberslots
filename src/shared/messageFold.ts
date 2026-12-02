@@ -19,6 +19,7 @@ import type {
   EngineEvent,
   UnifiedMessage,
 } from './types';
+import type { MessageOp } from './messageOps';
 import { planModeSupported } from './types';
 import { isEngineProbeNotice } from './engineProbeNotice';
 import { xagentDispatchSignature } from './xagentDispatch';
@@ -52,6 +53,38 @@ export {
 };
 
 // ------------------------------------------------------------------ 折叠本体
+
+/**
+ * 尾段纯文本/思考增量快路径：在完全等价于 `foldMessages + diffMessages` 的前提下，
+ * 直接 O(1) 产出新数组与唯一 `appendText` op，跳过 `tryFastDiff` 全数组扫描及
+ * `pureTextAppend` 中 O(L) 的 `next.text.startsWith(old.text)` ConsString 扁平化
+ * （长正文流式期由 O(L²) 降至 O(1)）。
+ * 任一前提不满足（非尾段、非流式、segmentBreak、附带新 messageId 或新 durationMs）
+ * 返回 undefined，交由通用 `foldMessages + diffMessages` 路径处理。
+ */
+export function tryFoldTailAppend(
+  messages: UnifiedMessage[],
+  event: EngineEvent,
+): { next: UnifiedMessage[]; ops: [MessageOp] } | undefined {
+  if (event.type !== 'text.delta' && event.type !== 'thinking.delta') return undefined;
+  if (!event.text) return undefined;
+  const last = messages[messages.length - 1];
+  const kind = event.type === 'text.delta' ? 'text' : 'thinking';
+  if (!last || last.kind !== kind || last.turnId !== event.turnId || !last.streaming) return undefined;
+  if (event.messageId !== undefined && event.messageId !== last.messageId) return undefined;
+  if (
+    last.kind === 'thinking' &&
+    event.type === 'thinking.delta' &&
+    event.durationMs !== undefined &&
+    event.durationMs !== last.durationMs
+  ) {
+    return undefined;
+  }
+  const updated: UnifiedMessage = { ...last, text: last.text + event.text };
+  const next = messages.slice();
+  next[next.length - 1] = updated;
+  return { next, ops: [{ op: 'appendText', id: last.id, text: event.text }] };
+}
 
 /**
  * 把一条事件折叠进消息列表，返回新数组（不改入参）。

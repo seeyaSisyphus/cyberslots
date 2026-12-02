@@ -66,6 +66,11 @@ export class AgentsMcpProvider implements BuiltinMcpProvider {
     return [this.mcp.acpServer(sessionId)];
   }
 
+  /** OMP host tools 进程内直调规格（免派生 CyberSlots 子进程与 loopback 回环）。 */
+  ompHostMcpServers(sessionId: string): ReturnType<McpLoopback['inProcessHostServer']>[] {
+    return [this.mcp.inProcessHostServer(sessionId)];
+  }
+
   claudeMcpConfigPath(sessionId: string): string {
     return this.mcp.claudeConfigPath(sessionId, this.opts.settings.getSettings().claudeMcpConfig);
   }

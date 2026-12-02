@@ -66,6 +66,7 @@ import type {
 } from '@shared/webBrowser';
 import type { ChipDraftSnapshot } from '../chipMarkers';
 import type { EngineConfigsRefreshResult } from './engineConfigsRefresh';
+import type { PendingCardRequest, SessionCardSummary, SessionPlanProgress } from './sessionCardSummary';
 
 export interface SidebarFilter {
   sort: 'status' | 'updated' | 'created';
@@ -152,6 +153,12 @@ export interface SessionUiState {
   hydrated?: boolean;
   /** 最近一次加载持久化历史失败的错误摘要（仅 !hydrated 时展示重试态）。 */
   hydrateError?: string;
+  /** 总控台轻量计划进度投影（plan.update / 水合同步维护，运行中卡免订阅全量 messages）。 */
+  planProgress?: SessionPlanProgress | null;
+  /** 总控台轻量待审批/提问投影（permission.request/resolved / 终态 / 水合同步维护）。 */
+  pendingRequest?: PendingCardRequest | null;
+  /** 总控台卡片轻量成果摘要（~200B，水合时提取、LRU 淘汰历史时保留，done/interrupted 卡免 pin）。 */
+  cardSummary?: SessionCardSummary;
 }
 
 /** 运行中切换设置时，弹出生效说明浮窗的对象类型。 */

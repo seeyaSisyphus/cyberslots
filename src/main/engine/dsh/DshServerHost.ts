@@ -752,7 +752,14 @@ export class DshServerHost {
     if (ws) {
       try {
         ws.removeAllListeners();
-        ws.close();
+        // ws 在 CONNECTING 阶段调用 close()/terminate() 会异步触发 'error'（WebSocket was closed
+        // before the connection was established）；先挂空监听吞掉关闭期预期错误，杜绝 uncaughtException。
+        ws.on('error', () => undefined);
+        if (ws.readyState === WebSocket.CONNECTING) {
+          ws.terminate();
+        } else {
+          ws.close();
+        }
       } catch {
         /* best effort */
       }

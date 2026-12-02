@@ -313,6 +313,45 @@ function createWindow(appSettings: AppSettings): void {
   }
   log.info('app.window', 'main window created', { mode: appearance.mode, isDev, savedBounds });
 
+  // 渲染进程崩溃/OOM 观测与有界自愈：防止窗口永久停在深色背景黑屏空壳且无任何日志。
+  const winForHealth = mainWindow;
+  let rendererRecoveryAttempts = 0;
+  let lastRendererRecoveryAt = 0;
+  winForHealth.webContents.on('render-process-gone', (_event, details) => {
+    log.error('app.window', 'main renderer process gone', {
+      reason: details.reason,
+      exitCode: details.exitCode,
+      quitting,
+      osSessionEnding,
+    });
+    if (quitting || osSessionEnding || winForHealth.isDestroyed() || details.reason === 'clean-exit') return;
+    const now = Date.now();
+    if (now - lastRendererRecoveryAt > 60_000) rendererRecoveryAttempts = 0;
+    if (rendererRecoveryAttempts >= 3) {
+      log.error('app.window', 'main renderer recovery limit reached; skipping auto-reload', {
+        reason: details.reason,
+        exitCode: details.exitCode,
+      });
+      return;
+    }
+    rendererRecoveryAttempts += 1;
+    lastRendererRecoveryAt = now;
+    log.warn('app.window', 'reloading main window after renderer crash', {
+      attempt: rendererRecoveryAttempts,
+      reason: details.reason,
+    });
+    setTimeout(() => {
+      if (quitting || osSessionEnding || winForHealth.isDestroyed()) return;
+      winForHealth.reload();
+    }, 500).unref();
+  });
+  winForHealth.on('unresponsive', () => {
+    log.warn('app.window', 'main window became unresponsive', {});
+  });
+  winForHealth.on('responsive', () => {
+    log.info('app.window', 'main window became responsive again', {});
+  });
+
   // 托盘模式只隐藏；直接退出先拦下 close 进入确认，取消时原文档与滚动/草稿现场仍在。
   mainWindow.on('close', (event) => {
     const action = mainWindowCloseAction({
@@ -1514,4 +1553,13 @@ function startApp(): void {
   });
   quitFlow = flow;
   app.on('before-quit', (event) => flow.beforeQuit(event));
+  // POSIX 外部 SIGTERM（systemd scope stop / 桌面注销 / 系统管理终止）：跳过交互退出确认弹窗，
+  // 直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。
+  if (process.platform !== 'win32') {
+    process.once('SIGTERM', () => {
+      log.info('app.shutdown', 'external SIGTERM received; bypassing quit confirmation', {});
+      osSessionEnding = true;
+      app.quit();
+    });
+  }
 }

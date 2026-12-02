@@ -30,6 +30,8 @@ export interface BuiltinMcpProvider {
   readonly hintFlag?: BuiltinMcpHintFlag;
   isEnabled(ctx: BuiltinMcpContext): boolean;
   acpMcpServers(sessionId: string): McpServerStdio[];
+  /** 可选 OMP 宿主直调规格（优先走进程内直调，免派生 CyberSlots 子进程）。 */
+  ompHostMcpServers?(sessionId: string): HostMcpServerSpec[];
   claudeMcpConfigPath(sessionId: string): string;
   codexConfigArgs(sessionId: string): string[];
   logDegraded(engine: EngineId): void;
@@ -42,6 +44,7 @@ export interface BuiltinMcpProvider {
 export interface CollectedBuiltinMcp {
   active: BuiltinMcpProvider[];
   acpMcpServers: McpServerStdio[];
+  ompHostMcpServers: HostMcpServerSpec[];
   codexConfigArgs: string[];
   hintFlags: McpToolHintFlags;
   logDegraded(engine: EngineId): void;
@@ -60,6 +63,7 @@ export function adaptLegacyToolProvider(
     hintFlag,
     isEnabled,
     acpMcpServers: (sessionId) => provider.acpMcpServers(sessionId),
+    ...(provider.ompHostMcpServers ? { ompHostMcpServers: (sessionId) => provider.ompHostMcpServers!(sessionId) } : {}),
     claudeMcpConfigPath: (sessionId) => provider.claudeMcpConfigPath(sessionId),
     codexConfigArgs: (sessionId) => provider.codexConfigArgs(sessionId),
     logDegraded: (engine) => provider.logDegraded(engine),
@@ -86,6 +90,13 @@ export function collectBuiltinMcp(
   return {
     active,
     acpMcpServers: active.flatMap((p) => p.acpMcpServers(ctx.sessionId)),
+    ompHostMcpServers: active.flatMap((p) => {
+      if (p.ompHostMcpServers) return p.ompHostMcpServers(ctx.sessionId);
+      return p.acpMcpServers(ctx.sessionId).flatMap((s) => {
+        const spec = acpServerToHostSpec(s);
+        return spec ? [spec] : [];
+      });
+    }),
     codexConfigArgs: active.flatMap((p) => p.codexConfigArgs(ctx.sessionId)),
     hintFlags,
     logDegraded(engine: EngineId) {
@@ -159,10 +170,21 @@ export function acpServerToHostSpec(server: McpServer): HostMcpServerSpec | unde
 
 export function projectOmpHostMcpServers(
   sessionId: string,
-  acpMcpServers: readonly McpServerStdio[],
+  builtinServers: readonly (McpServerStdio | HostMcpServerSpec)[],
   mcpEntries: McpServerEntry[],
 ): HostMcpServerSpec[] {
-  return [...acpMcpServers, ...registryAcpServers(mcpEntries, 'omp')].flatMap((server) => {
+  const builtinSpecs = builtinServers.flatMap((server) => {
+    if ('type' in server && server.type === 'in-process') return [server];
+    const spec = acpServerToHostSpec(server as McpServer);
+    if (!spec) {
+      log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
+        sessionId,
+        name: server.name,
+      });
+    }
+    return spec ? [spec] : [];
+  });
+  const registrySpecs = registryAcpServers(mcpEntries, 'omp').flatMap((server) => {
     const spec = acpServerToHostSpec(server);
     if (!spec) {
       log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
@@ -172,6 +194,7 @@ export function projectOmpHostMcpServers(
     }
     return spec ? [spec] : [];
   });
+  return [...builtinSpecs, ...registrySpecs];
 }
 
 export function projectPiMcpServers(

@@ -220,4 +220,48 @@ describe('OmpHostToolsBridge 连接与调用（真起 stdio server）', () => {
     expect(bridge.definitions).toEqual([]);
     expect(kinds).toContain('rejected-method:host-mcp-sse-transport-unsupported');
   });
+
+  it('in-process 变体零子进程直调 listTools / callTool / close 与取消信号', async () => {
+    const { audit } = collectAudit();
+    let closed = false;
+    const called: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const bridge = await OmpHostToolsBridge.connect(
+      [
+        {
+          name: 'cyberslots-browser',
+          type: 'in-process',
+          listTools: () => [
+            {
+              name: 'snapshot',
+              description: 'Take snapshot',
+              inputSchema: { type: 'object', properties: { depth: { type: 'number' } } },
+            },
+          ],
+          callTool: async (name, args) => {
+            called.push({ name, args });
+            return { content: [{ type: 'text', text: `ok:${name}:${String(args.depth ?? 0)}` }] };
+          },
+          close: () => {
+            closed = true;
+          },
+        },
+      ],
+      { cwd: tmpdir(), audit },
+    );
+    try {
+      expect(bridge.definitions.map((d) => d.name)).toEqual(['mcp__cyberslots-browser__snapshot']);
+      const res = await bridge.call('mcp__cyberslots-browser__snapshot', { depth: 3 });
+      expect(res.content).toEqual([{ type: 'text', text: 'ok:snapshot:3' }]);
+      expect(called).toEqual([{ name: 'snapshot', args: { depth: 3 } }]);
+
+      const ac = new AbortController();
+      ac.abort();
+      await expect(
+        bridge.call('mcp__cyberslots-browser__snapshot', {}, { signal: ac.signal }),
+      ).rejects.toThrow(/aborted/i);
+    } finally {
+      await bridge.close();
+    }
+    expect(closed).toBe(true);
+  });
 });

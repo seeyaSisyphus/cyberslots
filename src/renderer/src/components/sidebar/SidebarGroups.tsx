@@ -47,6 +47,8 @@ import {
   inProject,
   isLiveProjectMember,
   isLiveWorkspaceMember,
+  liveProjectKeySet,
+  liveWorkspaceIdSet,
   projectWorkspaceName,
 } from './sidebarModel';
 
@@ -401,9 +403,9 @@ export function WorkspaceGroup({
   const removeWorkspace = useChatStore((s) => s.removeWorkspace);
   const createSession = useChatStore((s) => s.createSession);
   // 组内还有对话时禁止移除（查全量列表，不受侧栏筛选器影响；已归档的不算）。
-  // 口径与展示集同源（isLiveWorkspaceMember）：不入侧栏的 sidechat 分支/赛马角色
-  // 会话不算成员 —— 用户看不见它们，也就无从归档，计入会永久卡住移除。
-  const hasSessions = useChatStore((s) => s.sessions.some((x) => isLiveWorkspaceMember(x, workspace.id)));
+  // 口径与展示集同源（isLiveWorkspaceMember / liveWorkspaceIdSet）：不入侧栏的
+  // sidechat 分支/赛马角色会话不算成员 —— 用户看不见它们，也就无从归档，计入会永久卡住移除。
+  const hasSessions = useChatStore((s) => liveWorkspaceIdSet(s.sessions).has(workspace.id));
   const activities = useSessionActivityMap();
   const collapsed = useChatStore((s) => Boolean(s.collapsedWorkspaces[workspace.id]));
   const toggleWorkspaceCollapse = useChatStore((s) => s.toggleWorkspaceCollapse);
@@ -564,15 +566,12 @@ export function ProjectGroup({
     return summarizeDesktopSessionDeleteWarning(races, ids, t);
   }, [races, allSessions, workspacesSetting, cwd, t]);
   // 组内是否还有未归档会话（取全量列表，不受侧栏筛选器影响）。谓词与
-  // groupSessions 的项目分组规则一致（inProject：worktree 会话归源仓库组）：
-  // 无 workspaceId 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员
+  // groupSessions 的项目分组规则一致（inProject / liveProjectKeySet：worktree 会话
+  // 归源仓库组）：无 workspaceId 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员
   // ——与下方 archiveAll 同源。
-  const hasLiveSessions = useChatStore((s) => {
-    const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
-    return s.sessions.some((x) => isLiveProjectMember(x, cwd, wsIds));
-  });
-  const activities = useSessionActivityMap();
   const projectKey = pathKey(cwd);
+  const hasLiveSessions = useChatStore((s) => liveProjectKeySet(s.sessions, s.settings?.workspaces).has(projectKey));
+  const activities = useSessionActivityMap();
   const collapsed = useChatStore((s) => Boolean(s.collapsedProjects[projectKey]));
   const toggleProjectCollapse = useChatStore((s) => s.toggleProjectCollapse);
   const expanded = !collapsed;

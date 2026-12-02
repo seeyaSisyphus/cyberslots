@@ -25,7 +25,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync
 import { appendFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { foldMessages, type FoldCtx } from '@shared/messageFold';
+import { foldMessages, tryFoldTailAppend, type FoldCtx } from '@shared/messageFold';
 import { applyOps, applyOpsTolerant, diffMessages, messagesDigest, type MessageOp } from '@shared/messageOps';
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
@@ -436,6 +436,14 @@ export class MessageStore {
   /** 折叠一条事件进权威数组，返回产出的 ops（供随事件下发渲染层视图）。 */
   fold(sessionId: string, event: EngineEvent, ctx?: FoldCtx): MessageOp[] {
     const st = this.state(sessionId);
+    const fast = tryFoldTailAppend(st.messages, event);
+    if (fast) {
+      st.messages = fast.next;
+      st.rev += 1;
+      st.lastMutatedAt = Date.now();
+      this.queueJournal(sessionId, st, fast.ops);
+      return fast.ops;
+    }
     const next = foldMessages(st.messages, event, ctx);
     if (next === st.messages) return [];
     const ops = diffMessages(st.messages, next);

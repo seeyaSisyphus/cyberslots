@@ -4240,6 +4240,37 @@
         "mobile/src/hooks/useLinger.ts",
         "mobile/src/pages/SessionPage.tsx"
       ]
+    },
+    "757": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/desktopEventProjector.test.ts",
+        "src/renderer/src/hooks/useBackgroundRunningIds.test.ts",
+        "src/renderer/src/components/mission/MissionControl.layout.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/renderer/src/store/sessionCardSummary.ts",
+        "src/renderer/src/store/chatStoreHelpers.ts",
+        "src/renderer/src/components/mission/SessionCard.tsx",
+        "src/renderer/src/components/mission/MissionControl.tsx",
+        "src/renderer/src/components/sidebar/sidebarModel.ts",
+        "src/renderer/src/hooks/useBackgroundRunningIds.ts"
+      ]
+    },
+    "758": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/omp/hostToolsBridge.test.ts",
+        "src/main/engine/builtinMcp.test.ts",
+        "src/main/infra/mcpLoopback.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/omp/hostToolsBridge.ts",
+        "src/main/engine/builtinMcp.ts",
+        "src/main/infra/mcpLoopback.ts",
+        "src/main/engine/plugins/omp.plugin.ts"
+      ]
     }
   }
 }

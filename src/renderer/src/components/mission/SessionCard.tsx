@@ -5,7 +5,7 @@
  * 输入、停止/标记已读。所有操作都不必切入会话（IPC 本就按 sessionId 寻址）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CircleHelp,
   CornerDownLeft,
@@ -27,6 +27,15 @@ import { cleanGoalObjective } from '@shared/goal';
 import { isSessionTurnActive, NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from '../../store/chatStore';
+import {
+  fileStats,
+  finalReply,
+  findPendingRequest,
+  hasUnansweredUserTurn,
+  lastError,
+  lastStep,
+  planProgress,
+} from '../../store/sessionCardSummary';
 import { useXAgentStore } from '../../store/xagentStore';
 import { useT } from '../../i18n';
 import { pathBaseName, sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
@@ -38,101 +47,11 @@ import { Tip } from '../Tip';
 import { WorkspaceFoldersTip } from '../Sidebar';
 // ------------------------------------------------------------- helpers
 
-/** 最后一条未应答的 permission/ask_user（卡面直批的数据源）。 */
-export function findPendingRequest(
-  messages: UnifiedMessage[] | undefined,
-): Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }> | null {
-  if (!messages) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) return m;
-  }
-  return null;
-}
+export { findPendingRequest, hasUnansweredUserTurn };
 
 /** 默认批准项：第一个 allow 类选项（键盘流 a 键与卡面主按钮共用）。 */
 export function defaultAllowOption(req: Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>): string | undefined {
   return (req.options.find((o) => o.kind.startsWith('allow')) ?? req.options[0])?.optionId;
-}
-
-/** done 列成果摘要：最后一段正文的首两行。 */
-function finalReply(messages: UnifiedMessage[] | undefined): string | null {
-  if (!messages) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.kind === 'text' && m.text.trim()) {
-      return m.text.trim().split('\n').filter(Boolean).slice(0, 2).join(' ').slice(0, 160);
-    }
-    if (m.kind === 'user') break; // 提问之后还没有产出
-  }
-  return null;
-}
-
-/** 被打断卡片「进行到哪一步」：从尾部找最近一次有内容的工具调用 / 回答 / 提问。 */
-function lastStep(messages: UnifiedMessage[] | undefined): string | null {
-  if (!messages) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return m.title.trim().slice(0, 80);
-    if (m.kind === 'text' && m.text.trim()) return m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
-    if (m.kind === 'user' && m.text.trim()) return m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
-  }
-  return null;
-}
-
-function lastError(messages: UnifiedMessage[] | undefined): string | null {
-  if (!messages) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.kind === 'error') return m.message.split('\n', 1)[0]!.slice(0, 140);
-    if (m.kind === 'user') break;
-  }
-  return null;
-}
-/** 错误卡双态分流守卫（契约：引擎失败 ≠ 回合失败）：
- *  尾扫消息流——最后一条 user 之前存在 turn_end（含 error 收尾，见
- *  messageFold：error/background 不产统计行、但「该提问已结案」不变）即
- *  「已应答」；只有「发出提问但从未收到任何 turn_end」才是真正的未应答
- *  回合，才允许重试提问。引擎启动/握手失败（reportRuntimeStartFailure）
- *  落的 error 消息前面恒有 turn_end（上一轮问答已完结）——此时点重试
- *  会把用户上一条提问原样再发一遍（重复提问事故根因），必须改为重连引擎。 */
-export function hasUnansweredUserTurn(messages: UnifiedMessage[] | undefined): boolean {
-  if (!messages) return false;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.kind === 'turn_end') return false; // 该 user 之前已有回合收尾 → 已应答
-    if (m.kind === 'user') return true; // 从尾部到该 user 之间无 turn_end → 未应答
-  }
-  return false;
-}
-
-/** 文件变更统计：聚合本会话 edit 类工具调用（去重路径 + 行数增减）。 */
-function fileStats(messages: UnifiedMessage[] | undefined): { files: number; add: number; del: number } | null {
-  if (!messages) return null;
-  const paths = new Set<string>();
-  let add = 0;
-  let del = 0;
-  for (const m of messages) {
-    if (m.kind !== 'tool_call' || m.toolKind !== 'edit' || m.status !== 'completed') continue;
-    for (const loc of m.locations ?? []) paths.add(loc);
-    if (m.content?.diff?.path) paths.add(m.content.diff.path);
-    add += m.content?.additions ?? 0;
-    del += m.content?.deletions ?? 0;
-  }
-  if (paths.size === 0 && add === 0 && del === 0) return null;
-  return { files: Math.max(paths.size, 1), add, del };
-}
-
-/** 最新 plan 的完成度（进度环数据源）。
- *
- *  **以最后一条 plan 为准**（含空表）：`entries: []` 是清空快照，必须收起进度环；
- *  倒扫跳过空 plan 会让更早的陈旧进度一直显示到下一次非空 plan（与主进程
- *  `digestPlan` 同口径）。 */
-function planProgress(messages: UnifiedMessage[] | undefined): { done: number; total: number } | null {
-  if (!messages) return null;
-  const m = messages.findLast((x) => x.kind === 'plan');
-  if (!m || m.entries.length === 0) return null;
-  return { done: m.entries.filter((e) => e.status === 'completed').length, total: m.entries.length };
 }
 
 const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
@@ -205,11 +124,17 @@ export interface SessionCardProps {
   hydrate: boolean;
 }
 
-export default function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX.Element {
+function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX.Element {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const subscribeMessages = column !== 'running';
   const uiHydrated = useChatStore((s) => s.ui[meta.id]?.hydrated === true);
-  const messages = useChatStore((s) => s.ui[meta.id]?.messages);
+  const messages = useChatStore((s) => (subscribeMessages ? s.ui[meta.id]?.messages : undefined));
+  const uiPlanProgress = useChatStore((s) => s.ui[meta.id]?.planProgress);
+  const uiPendingRequest = useChatStore((s) => s.ui[meta.id]?.pendingRequest ?? null);
+  const uiCardSummary = useChatStore((s) =>
+    column === 'done' || column === 'interrupted' ? s.ui[meta.id]?.cardSummary : undefined,
+  );
   const uiBgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
   const uiBgTasks = useChatStore((s) => s.ui[meta.id]?.backgroundTasks?.tasks);
   const uiUsage = useChatStore((s) => s.ui[meta.id]?.usage);
@@ -227,22 +152,29 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const [resuming, setResuming] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   const tipTimer = useRef<ReturnType<typeof setTimeout>>();
+  const hydratedForRef = useRef<string | null>(null);
   const pinHistory = useChatStore((s) => s.pinHistory);
   const unpinHistory = useChatStore((s) => s.unpinHistory);
 
-  // 卡片挂载期间 pin 住历史。不能只靠「hydrated 后不卸载」：renderer LRU
-  // 会把闲置历史卸下，一旦这里看到 hydrated 回退 false 就再次水合，
-  // 形成 hydrate→evict→hydrate 抖动循环（总控台崩溃根因）。
+  // 仅 inbox 卡在挂载期间 pin 住历史（需要卡面实时直批/错误重试）；
+  // running 卡走轻量投影免水合；done / interrupted 卡提取 200B 级 cardSummary 后
+  // 允许 LRU 立即回收 50MiB+ 历史，并用 hydratedForRef 阻断 hydrate→evict 抖动循环。
   useEffect(() => {
-    if (!hydrate) return;
+    if (!hydrate || column !== 'inbox') return;
     pinHistory(meta.id);
     return () => unpinHistory(meta.id);
-  }, [hydrate, meta.id, pinHistory, unpinHistory]);
+  }, [hydrate, column, meta.id, pinHistory, unpinHistory]);
 
-  // 懒水合：卡面直批/成果摘要都要读历史消息（只读拉取，不碰落盘）。
+  // 懒水合：inbox 随时拉取完整历史；done / interrupted 每代 (id, updatedAt) 最多水合一次提取摘要。
   useEffect(() => {
-    if (hydrate && !uiHydrated) useChatStore.getState().hydrateSession(meta.id);
-  }, [hydrate, uiHydrated, meta.id]);
+    if (!hydrate || uiHydrated) return;
+    const key = `${meta.id}:${meta.updatedAt}`;
+    if (column !== 'inbox') {
+      if (hydratedForRef.current === key) return;
+      hydratedForRef.current = key;
+    }
+    useChatStore.getState().hydrateSession(meta.id);
+  }, [hydrate, uiHydrated, column, meta.id, meta.updatedAt]);
 
   // 键盘流选中 → 滚入视野。
   useEffect(() => {
@@ -259,9 +191,15 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     return () => window.removeEventListener('mc:steer', onSteer);
   }, [meta.id]);
 
-
-  const pending = useMemo(() => findPendingRequest(messages), [messages]);
-  const plan = useMemo(() => planProgress(messages), [messages]);
+  const hasLiveMessages = subscribeMessages && (uiHydrated || (messages !== undefined && messages.length > 0));
+  const pending = useMemo(
+    () => (hasLiveMessages ? findPendingRequest(messages) : uiPendingRequest),
+    [hasLiveMessages, messages, uiPendingRequest],
+  );
+  const plan = useMemo(
+    () => (hasLiveMessages ? planProgress(messages) : (uiPlanProgress ?? uiCardSummary?.plan ?? null)),
+    [hasLiveMessages, messages, uiPlanProgress, uiCardSummary],
+  );
   // 归属标识（workspace/project 名）：与侧栏 groupSessions 分组规则同源——
   // workspaceId 命中现有工作区 → 工作区名；否则（含孤儿 workspaceId）回退
   // 分组键末段目录名（worktree 会话 = 源仓库主工作区根，不显示检出目录名）；
@@ -274,15 +212,27 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       ? { name: ws.name, workspace: true, workspaceInfo: ws }
       : { name: pathBaseName(key), workspace: false };
   }, [meta, workspaces]);
-  const err = meta.status === 'error' ? lastError(messages) : null;
+  const err = useMemo(() => (meta.status === 'error' ? lastError(messages) : null), [meta.status, messages]);
   // 错误卡双态分流（hasUnansweredUserTurn 见上方注释）：未应答回合 → 重试提问；
   // 已应答/纯启动失败 → 只重连引擎（warmUp → ensureRuntime → startRuntime），
   // 绝不把上一条提问再发一遍。错误消息可能尚未入库（rendering 层 view 乐观
   // error 卡），守卫只看已水合消息流，天然容忍该竞态（倾向「重连」侧，安全）。
-  const unanswered = hasUnansweredUserTurn(messages);
-  const summary = column === 'done' ? finalReply(messages) : null;
-  const stats = column === 'done' ? fileStats(messages) : null;
-  const step = column === 'interrupted' ? lastStep(messages) : null;
+  const unanswered = useMemo(
+    () => (meta.status === 'error' ? hasUnansweredUserTurn(messages) : false),
+    [meta.status, messages],
+  );
+  const summary = useMemo(
+    () => (column === 'done' ? (hasLiveMessages ? finalReply(messages) : (uiCardSummary?.summary ?? null)) : null),
+    [column, hasLiveMessages, messages, uiCardSummary],
+  );
+  const stats = useMemo(
+    () => (column === 'done' ? (hasLiveMessages ? fileStats(messages) : (uiCardSummary?.stats ?? null)) : null),
+    [column, hasLiveMessages, messages, uiCardSummary],
+  );
+  const step = useMemo(
+    () => (column === 'interrupted' ? (hasLiveMessages ? lastStep(messages) : (uiCardSummary?.step ?? null)) : null),
+    [column, hasLiveMessages, messages, uiCardSummary],
+  );
   // 发送/主进程投递在途（消息已发出）属于真实对话在途。mainDispatching 覆盖
   // cron/赛马等主进程来源（无 sending 标记）。普通会话卡显式 NO_HOST_RACE：
   // 宿主赛马另有总控台条带，绝不把赛马当回合状态。
@@ -709,3 +659,5 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     </div>
   );
 }
+
+export default memo(SessionCard);

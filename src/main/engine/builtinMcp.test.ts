@@ -4,7 +4,13 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings, EngineId, McpServerEntry, SessionMeta } from '@shared/types';
 
-import { adaptLegacyToolProvider, collectBuiltinMcp, mergeClaudeMcpConfigs, type BuiltinMcpProvider } from './builtinMcp';
+import {
+  adaptLegacyToolProvider,
+  collectBuiltinMcp,
+  mergeClaudeMcpConfigs,
+  projectOmpHostMcpServers,
+  type BuiltinMcpProvider,
+} from './builtinMcp';
 
 function makeProvider(id: string, opts: { enabled?: boolean; acpName?: string; codexArgs?: string[]; claudeFile?: string } = {}): BuiltinMcpProvider {
   return {
@@ -126,5 +132,32 @@ describe('builtinMcp', () => {
     expect(combined.serverNames).toEqual(['github', 'cyberslots-browser', 'cyberslots-agents', 'custom']);
     const parsed = JSON.parse(readFileSync(combined.path!, 'utf8')) as { mcpServers: Record<string, unknown> };
     expect(Object.keys(parsed.mcpServers)).toEqual(['github', 'cyberslots-browser', 'cyberslots-agents', 'custom']);
+  });
+
+  it('prefers in-process ompHostMcpServers over stdio acpMcpServers when provider supplies them', () => {
+    const inProcProvider: BuiltinMcpProvider = {
+      ...makeProvider('browser', { acpName: 'cyberslots-browser' }),
+      ompHostMcpServers: () => [
+        {
+          name: 'cyberslots-browser',
+          type: 'in-process',
+          listTools: () => [],
+          callTool: async () => ({ content: [] }),
+        },
+      ],
+    };
+    const fallbackProvider = makeProvider('agents', { acpName: 'cyberslots-agents' });
+
+    const collected = collectBuiltinMcp([inProcProvider, fallbackProvider], {
+      sessionId: 's-omp',
+      meta: { id: 's-omp', engine: 'omp' } as SessionMeta,
+      settings: {} as AppSettings,
+      engine: 'omp',
+    });
+
+    const projected = projectOmpHostMcpServers('s-omp', collected.ompHostMcpServers, []);
+    expect(projected).toHaveLength(2);
+    expect('type' in projected[0]! && projected[0]!.type).toBe('in-process');
+    expect('command' in projected[1]! && projected[1]!.command).toBe('node');
   });
 });

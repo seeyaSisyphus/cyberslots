@@ -214,12 +214,18 @@ function pureTextAppend(old: UnifiedMessage, next: UnifiedMessage): string | und
   if (old.kind !== 'text' && old.kind !== 'thinking') return undefined;
   if (next.kind !== 'text' && next.kind !== 'thinking') return undefined;
   if (next.text.length <= old.text.length) return undefined;
-  if (!next.text.startsWith(old.text)) return undefined;
-  const keys = new Set([...Object.keys(old), ...Object.keys(next)]);
-  for (const k of keys) {
+  const oRec = old as unknown as Record<string, unknown>;
+  const nRec = next as unknown as Record<string, unknown>;
+  // 先比廉价标量键（零 Set 分配），确认其他字段全等后再做 startsWith，避免不命中时白扁平化 ConsString。
+  for (const k in oRec) {
     if (k === 'text') continue;
-    if ((old as Record<string, unknown>)[k] !== (next as Record<string, unknown>)[k]) return undefined;
+    if (oRec[k] !== nRec[k]) return undefined;
   }
+  for (const k in nRec) {
+    if (k === 'text') continue;
+    if (!(k in oRec) && nRec[k] !== undefined) return undefined;
+  }
+  if (!next.text.startsWith(old.text)) return undefined;
   return next.text.slice(old.text.length);
 }
 

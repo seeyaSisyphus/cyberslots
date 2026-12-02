@@ -1631,6 +1631,11 @@ export class BrowserService {
     return [this.mcp.acpServer(sessionId)];
   }
 
+  /** OMP host tools 进程内直调规格（免派生 CyberSlots 子进程与 loopback 回环）。 */
+  ompHostMcpServers(sessionId: string): ReturnType<McpLoopback['inProcessHostServer']>[] {
+    return [this.mcp.inProcessHostServer(sessionId)];
+  }
+
   /** claude --mcp-config 配置文件路径：与用户 claudeMcpConfig 合并后按会话物化
    *  （per-session 文件：sessionId env 随会话不同，共享文件会互相覆写）。 */
   claudeMcpConfigPath(sessionId: string): string {

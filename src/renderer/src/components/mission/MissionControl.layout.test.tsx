@@ -465,4 +465,64 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(strips).not.toBeNull();
     expect(strips!.textContent).toContain('恢复失败');
   });
+
+  it('运行中卡片不触发全量历史水合，且通过轻量 planProgress 正常展示进度条', async () => {
+    const getMessagesSpy = vi.fn().mockResolvedValue([]);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesGet = getMessagesSpy;
+
+    useChatStore.setState({
+      sessions: [mockMeta('s-run-1', { status: 'running', title: '并行运行任务' })],
+      ui: {
+        's-run-1': {
+          messages: [],
+          models: { current: '', available: [] },
+          modes: { current: 'default', available: [], planMode: false },
+          commands: [],
+          planProgress: { done: 2, total: 5 },
+        },
+      },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const card = container.querySelector('[data-mc-card="s-run-1"]');
+    expect(card).not.toBeNull();
+    expect(card?.textContent).toContain('2/5');
+    expect(getMessagesSpy).not.toHaveBeenCalled();
+  });
+
+  it('已完成卡片在历史被 LRU 淘汰后仍保留轻量成果摘要且不循环重水合', async () => {
+    const getMessagesSpy = vi.fn().mockResolvedValue([
+      { kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 },
+      { kind: 'text', id: 't1', turnId: 1, text: '任务已经顺利交付', streaming: false, createdAt: 2 },
+    ]);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesGet = getMessagesSpy;
+
+    useChatStore.setState({
+      sessions: [mockMeta('s-done-evict', { status: 'idle', completedAt: 2000, updatedAt: 2000, title: '大历史完成卡' })],
+      ui: {},
+    });
+
+    const { container } = await mount(<MissionControl />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-mc-card="s-done-evict"]')?.textContent).toContain('任务已经顺利交付');
+    });
+    expect(getMessagesSpy).toHaveBeenCalledTimes(1);
+
+    // 模拟 LRU 淘汰：清掉 messages 与 hydrated，但保留轻量 cardSummary。
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        ui: {
+          ...s.ui,
+          's-done-evict': {
+            ...s.ui['s-done-evict']!,
+            messages: [],
+            hydrated: false,
+          },
+        },
+      }));
+    });
+    expect(container.querySelector('[data-mc-card="s-done-evict"]')?.textContent).toContain('任务已经顺利交付');
+    // 不得再次触发 sessionMessagesGet 形成 hydrate→evict→hydrate 抖动循环
+    expect(getMessagesSpy).toHaveBeenCalledTimes(1);
+  });
 });

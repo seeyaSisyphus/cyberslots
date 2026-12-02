@@ -1,6 +1,8 @@
+import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 
 import { describe, expect, it, vi } from 'vitest';
+import WebSocket from 'ws';
 
 import { MemoryChildProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { EngineStartError, attributeStartupError } from '../engineError';
@@ -156,5 +158,39 @@ describe('DSH 跨重启回收生命周期', () => {
     if (typeof reset !== 'function') throw new Error('reset 不可调用');
     reset.call(host);
     expect(unregister).not.toHaveBeenCalled();
+  });
+
+  it('closeWs 在 WebSocket CONNECTING 阶段终止连接且吞掉关闭期 error，不触发 uncaughtException', () => {
+    const host = Object.create(DshServerHost.prototype) as DshServerHost;
+    class FakeConnectingWs extends EventEmitter {
+      readyState = WebSocket.CONNECTING;
+      terminated = false;
+      closed = false;
+      terminate(): void {
+        this.terminated = true;
+        // 复现 ws 库在 CONNECTING 期间关闭时触发的错误事件：若未挂 error 监听会直接抛异常。
+        this.emit('error', new Error('WebSocket was closed before the connection was established'));
+      }
+      close(): void {
+        this.closed = true;
+        this.emit('error', new Error('WebSocket was closed before the connection was established'));
+      }
+    }
+    const fakeWs = new FakeConnectingWs();
+    fakeWs.on('error', () => undefined);
+    Object.assign(host, {
+      ws: fakeWs,
+      wsRetry: undefined,
+      wsGen: 1,
+      eventsClientId: 'c1',
+      followStreams: new Map(),
+      waterfallSessions: new Map(),
+    });
+
+    const closeWs = Reflect.get(host, 'closeWs');
+    if (typeof closeWs !== 'function') throw new Error('closeWs 不可调用');
+    expect(() => closeWs.call(host)).not.toThrow();
+    expect(fakeWs.terminated).toBe(true);
+    expect(fakeWs.closed).toBe(false);
   });
 });

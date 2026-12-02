@@ -109,7 +109,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
         import('../omp/rpcTransport'),
       ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
-    const hostMcpServers = projectOmpHostMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
+    const hostMcpServers = projectOmpHostMcpServers(meta.id, builtinMcp.ompHostMcpServers, mcpEntries);
     const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
     builtinMcp.prewarm();
     return new OmpAdapter(

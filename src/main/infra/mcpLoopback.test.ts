@@ -627,4 +627,44 @@ describe('注册面（脚本物化 / ACP / claude / codex）', () => {
     expect(badRes.status).toBe(500);
     expect(settledEvents).toEqual([false]);
   });
+
+  it('inProcessHostServer：不启动 HTTP 监听即可 listTools/callTool，并保持 onDeliverySettled 与 AbortSignal 语义', async () => {
+    const settledEvents: boolean[] = [];
+    let releaseSlow!: () => void;
+    let mode: 'ok' | 'slow' = 'ok';
+    const loop = makeLoop({
+      scope: 'xagent.call',
+      serverName: 'cyberslots-agents',
+      manifestJson: () => JSON.stringify([{ name: 'agent_status', description: 'Status', inputSchema: { type: 'object' } }]),
+      onCall: async (sid, name, args, meta) => {
+        meta?.onDeliverySettled?.((ok) => settledEvents.push(ok));
+        if (mode === 'slow') {
+          await new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+        }
+        return { content: [{ type: 'text', text: `${sid}:${name}:${String(args.x ?? '')}` }] };
+      },
+    });
+
+    // 未调用 loop.ensure()（port === 0），进程内直调无需起 HTTP server
+    expect(loop.port).toBe(0);
+    const spec = loop.inProcessHostServer('s-inproc');
+    expect(spec.type).toBe('in-process');
+    expect(spec.listTools()).toHaveLength(1);
+    const out = await spec.callTool('agent_status', { x: 42 });
+    expect(out.content).toEqual([{ type: 'text', text: 's-inproc:agent_status:42' }]);
+    expect(settledEvents).toEqual([true]);
+    expect(loop.port).toBe(0);
+
+    // AbortSignal 中止在途调用 → 回调 onDeliverySettled(false) 且不产生未捕获拒绝
+    mode = 'slow';
+    settledEvents.length = 0;
+    const ac = new AbortController();
+    const pending = spec.callTool('agent_status', {}, { signal: ac.signal });
+    ac.abort();
+    await expect(pending).rejects.toThrow(/aborted/i);
+    releaseSlow();
+    expect(settledEvents).toEqual([false]);
+  });
 });

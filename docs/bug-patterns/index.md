@@ -92,6 +92,9 @@
 | BP-PROC-013 | 提交策略钩子用「暂存区 vs HEAD」取改动面，合并提交把上游继承的改动全算本次 | 1 | process | 合并态读 `MERGE_HEAD` 逐父 `merge-base --all` 判「上游单边干净继承」（暂存=父 ∧ 父改过 ∧ HEAD 未改）才豁免；evil merge / 双边 `--theirs` / criss-cross / unrelated 覆盖 / `--squash` 全拦，异常 fail-closed | ✅ selftest（`commit-msg.mjs --selftest` 21 组反例） | 2026-12-02 |
 | BP-UI-022 | 分通道冷却缺目标键时回落账户级字段，同号另一通道被误判 0% | 1 | ui | 有 `cooldowns` 映射只读 `cooldowns[channel]`（未命中即无冷却），仅无映射才回落 `cooldownUntil`；抽单一取冷却函数 | ✅ 契约 599 / 700 + 单测锚点（`antigravity.test.ts`、手机 `+` 菜单胶囊） | 2026-12-02 |
 | BP-ENG-001 | 合成 id 用适配器局部计数器，跨代重计后并进历史旧卡或静默不弹卡 | 2 | engine | 跨代复用同一 id 空间的合成 id 一律 `randomUUID`（toolCallId 走 `syntheticCardId`，提问流 flowId 同） | ✅ 契约 326 + R6 守卫 + 单测锚点（`AntigravityAdapter.test.ts` 跨代重建） | 2026-12-02 |
+| BP-ENG-036 | 流式每条 delta 对累计全文做前缀比对 / 整串 `trim`，`ConsString` 反复平坦化成 O(L²) | 1 | engine | 尾段增量走 O(1) `tryFoldTailAppend` 直出 `appendText`；前缀判定先比廉价标量键、末段才 `startsWith`；预览先切 400 字再 trim | ✅ 单测锚点（`messageOps.test.ts`） | 2026-12-02 |
+| BP-ENG-037 | 会话收口只清索引，已终态子代理转录 / 入参与结果正文随 adapter 生命期常驻 | 1 | engine | `onSessionSettled` 释放终态视图的 `transcript` / `taskPrompt` / `resultText`（仅留去重壳），在跑视图不动 | ✅ 单测锚点（`ompSubagentBatch.test.ts`） | 2026-12-02 |
+| BP-ENG-038 | WebSocket 在 `CONNECTING` 阶段被 `close()`，异步 error 落成主进程 `uncaughtException` | 1 | engine | 关闭前先挂空 `error` 监听，`CONNECTING` 走 `terminate()`、其余 `close()`；关闭期预期错误不外溢 | ✅ 单测锚点（`DshServerHost.error.test.ts`） | 2026-12-02 |
 
 ## 归档
 

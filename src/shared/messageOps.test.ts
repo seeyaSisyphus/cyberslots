@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { applyOps, applyOpsTolerant, diffMessages, messagesDigest, type MessageOp } from './messageOps';
-import { foldMessages } from './messageFold';
+import { foldMessages, tryFoldTailAppend } from './messageFold';
 import type { EngineEvent, UnifiedMessage } from './types';
 
 /** 最简消息构造（kind='text' 变体的必填字段全集）。 */
@@ -493,5 +493,33 @@ describe('patchTool 增量 op（500KB+ 子代理工具卡防写放大）', () =>
     // 紧接相同待办的 plan.update：零 op、原引用返回
     const afterPlan = foldMessages(afterContinued, { type: 'plan.update', turnId: 1, entries } as EngineEvent, ctx);
     expect(diffMessages(afterContinued, afterPlan)).toEqual([]);
+  });
+
+  it('tryFoldTailAppend 与 foldMessages+diffMessages 逐字段等价并在边界条件安全回落', () => {
+    const base: UnifiedMessage[] = [
+      { kind: 'text', id: 'm1', turnId: 1, text: 'hello', streaming: true, createdAt: 1, messageId: 'msg-1' },
+    ];
+    const ev: EngineEvent = { type: 'text.delta', turnId: 1, text: ' world', messageId: 'msg-1' };
+    const fast = tryFoldTailAppend(base, ev);
+    const slowNext = foldMessages(base, ev);
+    const slowOps = diffMessages(base, slowNext);
+    expect(fast).toBeDefined();
+    expect(fast!.next).toEqual(slowNext);
+    expect(fast!.ops).toEqual(slowOps);
+
+    // 附带新 messageId（从 undefined → 有值）或 segmentBreak 时回落通用路径
+    const noMsgId: UnifiedMessage[] = [
+      { kind: 'text', id: 'm2', turnId: 1, text: 'a', streaming: true, createdAt: 1 },
+    ];
+    expect(tryFoldTailAppend(noMsgId, { type: 'text.delta', turnId: 1, text: 'b', messageId: 'msg-new' })).toBeUndefined();
+    expect(tryFoldTailAppend(base, { type: 'text.delta', turnId: 1, text: 'b', messageId: 'msg-other' })).toBeUndefined();
+
+    // thinking.delta 携带变更 durationMs 时回落通用路径
+    const thinkBase: UnifiedMessage[] = [
+      { kind: 'thinking', id: 't1', turnId: 1, text: 'hmm', streaming: true, createdAt: 1, durationMs: 10 },
+    ];
+    expect(tryFoldTailAppend(thinkBase, { type: 'thinking.delta', turnId: 1, text: '...', durationMs: 25 })).toBeUndefined();
+    const thinkFast = tryFoldTailAppend(thinkBase, { type: 'thinking.delta', turnId: 1, text: '...' });
+    expect(thinkFast?.ops).toEqual([{ op: 'appendText', id: 't1', text: '...' }]);
   });
 });

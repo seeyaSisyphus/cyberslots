@@ -8,6 +8,7 @@ import type { WebErrorReport } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { persistDismissMap } from './dismissMap';
+import { findPendingRequest, planProgress } from './sessionCardSummary';
 import type {
   ChatGetFn,
   ChatSetFn,
@@ -259,13 +260,23 @@ export function applySessionMessagesTruncated(
   // 回退 = 引擎会话被换新（主进程 close → 台账 reset）。即使本端视图里已找不到
   // 锚点（本端发起的回退已自行截断），也必须清掉后台任务台账与隐藏签名 ——
   // 否则旧引擎的幽灵任务会一直留在 rail 上，直到下一次新任务出现。
-  mutateUi(set, payload.sessionId, (u) => ({
-    ...u,
-    backgroundTasks: undefined,
-    backgroundRailDismissed: undefined,
-    swarmSnapshot: undefined,
-    ...(idx >= 0 ? { messages: u.messages.slice(0, idx) } : {}),
-  }));
+  mutateUi(set, payload.sessionId, (u) => {
+    const truncated = idx >= 0 ? u.messages.slice(0, idx) : undefined;
+    return {
+      ...u,
+      backgroundTasks: undefined,
+      backgroundRailDismissed: undefined,
+      swarmSnapshot: undefined,
+      ...(truncated !== undefined
+        ? {
+            messages: truncated,
+            planProgress: planProgress(truncated),
+            pendingRequest: findPendingRequest(truncated),
+            cardSummary: undefined,
+          }
+        : {}),
+    };
+  });
 }
 
 /**
@@ -379,6 +390,26 @@ export function removePendingMessage(set: ChatSetFn, sessionId: string, messageI
 
 export function mutateUi(set: ChatSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState): void {
   set((s) => ({ ui: { ...s.ui, [sessionId]: fn(s.ui[sessionId] ?? emptyUi()) } }));
+}
+
+/** 批量合并多个会话的 `ui` 更新为单次 Zustand `set()` 广播：消除 16+ 路交错流式信封每条触发一次全树 selector 重算。 */
+export function mutateUiBatch(
+  set: ChatSetFn,
+  updates: ReadonlyMap<string, (ui: SessionUiState) => SessionUiState>,
+): void {
+  if (updates.size === 0) return;
+  set((s) => {
+    let nextUi: Record<string, SessionUiState> | undefined;
+    for (const [sessionId, fn] of updates) {
+      const prev = s.ui[sessionId];
+      const base = prev ?? emptyUi();
+      const updated = fn(base);
+      if (updated === prev) continue;
+      if (!nextUi) nextUi = { ...s.ui };
+      nextUi[sessionId] = updated;
+    }
+    return nextUi ? { ui: nextUi } : s;
+  });
 }
 
 /** 默认标题哨兵：主进程按当前语言建会话（新会话 / New chat），两种都视为未命名。 */

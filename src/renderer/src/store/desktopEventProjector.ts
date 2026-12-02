@@ -14,7 +14,7 @@ import {
   envelopeCursorKey,
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
-import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
+import { applyOpsTolerant, messagesDigest, type MessageOp } from '@shared/messageOps';
 import {
   decodeRuntimeFoldWirePatch,
   foldSessionRuntime,
@@ -43,6 +43,7 @@ import {
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { useWebAcceptStore } from './webAcceptStore';
+import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
 export type DesktopSetFn = ChatSetFn;
@@ -54,6 +55,10 @@ export type DesktopGetFn = ChatGetFn;
  */
 export interface DesktopProjectorHost {
   mutateUi: (set: DesktopSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState) => void;
+  mutateUiBatch?: (
+    set: DesktopSetFn,
+    updates: ReadonlyMap<string, (ui: SessionUiState) => SessionUiState>,
+  ) => void;
   removePendingMessage: (set: DesktopSetFn, sessionId: string, messageId: string) => void;
   clearCancelling: (set: DesktopSetFn, sessionId: string) => void;
   isBusyStatus: (status: SessionMeta['status'] | undefined) => boolean;
@@ -113,6 +118,192 @@ export function forgetDesktopSessionEnvelopeState(sessionId: string): void {
 export function resetDesktopEnvelopeCursorsForTest(): void {
   for (const key of [...gapBuffers.keys()]) clearGapBuffer(key);
   envelopeCursors.clear();
+}
+
+const BATCHABLE_UI_EVENTS = new Set<EngineEvent['type']>([
+  'text.delta',
+  'thinking.delta',
+  'tool.upsert',
+  'plan.update',
+  'usage.update',
+  'system.notice',
+  'session.shadowRefusal',
+  'background.tasks',
+  'background.status',
+  'subagents.update',
+  'subagents.conflict',
+  'thinking.update',
+  'commands.update',
+  'swarm.update',
+  'tower.snapshot',
+  'tower.members',
+]);
+
+function samePlanProgress(
+  a: SessionPlanProgress | null | undefined,
+  b: SessionPlanProgress | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.done === b.done && a.total === b.total;
+}
+
+function isBatchableUiEnvelope(envelope: EngineEventEnvelope): boolean {
+  if (envelope.resync) return false;
+  return isMainOwnedQueueEvent(envelope.event) || BATCHABLE_UI_EVENTS.has(envelope.event.type);
+}
+
+function isActivitySideEffectEvent(event: EngineEvent): boolean {
+  return event.type === 'tool.upsert' || event.type === 'thinking.delta' || event.type === 'text.delta';
+}
+
+function resolveSessionPlanContext(
+  sessions: readonly SessionMeta[],
+  sessionId: string,
+  event: EngineEvent,
+): { planModeAllowed: boolean; fallbackPermissionMode: PermissionMode } {
+  const sessionMeta = sessions.find((m) => m.id === sessionId);
+  const metaPatch = event.type === 'session.meta' ? event.patch : undefined;
+  const effectiveEngine = metaPatch?.engine ?? sessionMeta?.engine;
+  const effectivePreset = metaPatch?.agentPreset ?? sessionMeta?.agentPreset;
+  return {
+    planModeAllowed: effectiveEngine ? planModeSupported(effectiveEngine, effectivePreset) : true,
+    fallbackPermissionMode: metaPatch?.permissionMode ?? sessionMeta?.permissionMode ?? 'default',
+  };
+}
+
+function applyLightweightProjections(ui: SessionUiState, event: EngineEvent): SessionUiState {
+  if (event.type === 'plan.update') {
+    const nextPlan = summarizePlanEntries(event.entries);
+    if (samePlanProgress(ui.planProgress, nextPlan)) return ui;
+    return { ...ui, planProgress: nextPlan };
+  }
+  if (event.type === 'permission.request' || event.type === 'permission.resolved') {
+    const nextPending = findPendingRequest(ui.messages);
+    if (ui.pendingRequest === nextPending) return ui;
+    return { ...ui, pendingRequest: nextPending };
+  }
+  return ui;
+}
+
+/** 将一批多会话交错的纯 UI 信封合为单次 Zustand `set()` 与每会话单次 `applyOpsTolerant`，
+ *  消除 16+ 路并发流下每信封一次全树 selector 广播风暴；严格保持每会话事件与 ops 顺序。 */
+function processBatchableEnvelopes(
+  set: DesktopSetFn,
+  get: DesktopGetFn,
+  host: DesktopProjectorHost,
+  envelopes: readonly EngineEventEnvelope[],
+): void {
+  interface SessionBatchPlan {
+    ops: MessageOp[];
+    runtimeSteps: Array<{ event: EngineEvent; runtimePatch: RuntimeFoldWirePatch | undefined }>;
+    planEntries?: Extract<EngineEvent, { type: 'plan.update' }>['entries'];
+    lastTextDeltaTurnId?: number;
+    lastUsage?: { used: number; size: number };
+    lastActivityEvent?: EngineEvent;
+  }
+
+  const perSession = new Map<string, SessionBatchPlan>();
+  for (const envelope of envelopes) {
+    const { sessionId, event, ops, runtimePatch } = envelope;
+    let plan = perSession.get(sessionId);
+    if (!plan) {
+      plan = { ops: [], runtimeSteps: [] };
+      perSession.set(sessionId, plan);
+    }
+    if (ops?.length) {
+      for (const op of ops) plan.ops.push(op);
+    }
+    const isQueueOnly = isMainOwnedQueueEvent(event);
+    if (!isQueueOnly) {
+      if (RUNTIME_PATCH_EVENTS.has(event.type)) {
+        plan.runtimeSteps.push({ event, runtimePatch });
+      }
+      if (event.type === 'plan.update') {
+        plan.planEntries = event.entries;
+      } else if (event.type === 'text.delta') {
+        plan.lastTextDeltaTurnId = event.turnId;
+      } else if (event.type === 'usage.update') {
+        plan.lastUsage = { used: event.used, size: event.size };
+      }
+      if (isActivitySideEffectEvent(event)) {
+        plan.lastActivityEvent = event;
+      }
+    }
+  }
+
+  const now = Date.now();
+  const sessionsSnapshot = get().sessions;
+  const missingAnchors: Array<{ sessionId: string; afterId: string }> = [];
+  const updaters = new Map<string, (ui: SessionUiState) => SessionUiState>();
+
+  for (const [sessionId, plan] of perSession) {
+    const sessionCtx =
+      plan.runtimeSteps.length > 0
+        ? resolveSessionPlanContext(sessionsSnapshot, sessionId, plan.runtimeSteps[0]!.event)
+        : undefined;
+    updaters.set(sessionId, (ui) => {
+      let next: SessionUiState = { ...ui, lastActivityAt: now };
+      if (plan.ops.length > 0) {
+        next = {
+          ...next,
+          messages: applyOpsTolerant(next.messages, plan.ops, (op) => {
+            missingAnchors.push({ sessionId, afterId: op.afterId ?? '' });
+          }),
+        };
+      }
+      if (plan.runtimeSteps.length > 0 && sessionCtx) {
+        for (const step of plan.runtimeSteps) {
+          const patch = resolveRuntimePatch(next, step.event, step.runtimePatch, sessionCtx.planModeAllowed);
+          if (patch) {
+            next = applyRuntimePatchToUi(
+              next,
+              patch,
+              sessionCtx.planModeAllowed,
+              sessionCtx.fallbackPermissionMode,
+            );
+          }
+        }
+      }
+      if (plan.planEntries !== undefined) {
+        const nextPlan = summarizePlanEntries(plan.planEntries);
+        if (!samePlanProgress(next.planProgress, nextPlan)) {
+          next = { ...next, planProgress: nextPlan };
+        }
+      }
+      return next;
+    });
+  }
+
+  host.mutateUiBatch!(set, updaters);
+
+  for (const miss of missingAnchors) {
+    scheduleMissingAnchorHydration(get, miss.sessionId, miss.afterId);
+  }
+  const stateAfter = get();
+  for (const [sessionId, plan] of perSession) {
+    const curUi = stateAfter.ui[sessionId];
+    if (curUi?.hydrated || (curUi?.messages?.length ?? 0) > 0) host.touchHistory(sessionId);
+    if (plan.lastTextDeltaTurnId !== undefined && get().planPreview[sessionId]) {
+      const msgs = get().ui[sessionId]?.messages ?? [];
+      const cur = msgs.find((m) => m.id === get().planPreview[sessionId]);
+      if (cur && cur.kind === 'text' && !cur.planDoc) {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i]!;
+          if (m.kind === 'text' && m.planDoc && m.turnId === plan.lastTextDeltaTurnId) {
+            get().setPlanPreview(sessionId, m.id);
+            break;
+          }
+        }
+      }
+    }
+    if (plan.lastUsage) {
+      clearOverflowDismissIfResolved(set, get, sessionId, plan.lastUsage);
+    }
+    if (plan.lastActivityEvent) {
+      host.noteActivity(set, get, sessionId, plan.lastActivityEvent);
+    }
+  }
 }
 
 const RUNTIME_PATCH_EVENTS = new Set<EngineEvent['type']>([
@@ -350,7 +541,27 @@ function handleTurnEnded(
       sessionId,
     ),
   }));
-  host.mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
+  host.mutateUi(set, sessionId, (ui) => {
+    const nextPending = findPendingRequest(ui.messages);
+    const nextSummary = ui.hydrated ? extractSessionCardSummary(ui.messages) : undefined;
+    const nextPlan = nextSummary ? nextSummary.plan : ui.planProgress;
+    if (
+      ui.turnStartedAt === undefined &&
+      ui.pendingRequest === nextPending &&
+      nextSummary === undefined &&
+      ui.cardSummary === undefined
+    ) {
+      return ui;
+    }
+    return {
+      ...ui,
+      turnStartedAt: undefined,
+      pendingRequest: nextPending,
+      ...(nextSummary
+        ? { cardSummary: nextSummary, planProgress: nextPlan }
+        : { cardSummary: undefined }),
+    };
+  });
   if (digest && get().ui[sessionId]?.hydrated && messagesDigest(get().ui[sessionId]!.messages) !== digest) {
     rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
     get().hydrateSession(sessionId, { force: true });
@@ -438,8 +649,27 @@ function flushReadyItems(items: PendingGapItem[]): void {
       j - i > 1
         ? coalesceEngineEventEnvelopes(items.slice(i, j).map((item) => item.envelope))
         : [head.envelope];
-    for (const envelope of coalesced) {
-      processDesktopEnvelope(head.set, head.get, head.host, envelope);
+    if (head.host.mutateUiBatch && coalesced.length > 1) {
+      let k = 0;
+      while (k < coalesced.length) {
+        if (!isBatchableUiEnvelope(coalesced[k]!)) {
+          processDesktopEnvelope(head.set, head.get, head.host, coalesced[k]!);
+          k += 1;
+          continue;
+        }
+        let end = k + 1;
+        while (end < coalesced.length && isBatchableUiEnvelope(coalesced[end]!)) end += 1;
+        if (end - k > 1) {
+          processBatchableEnvelopes(head.set, head.get, head.host, coalesced.slice(k, end));
+        } else {
+          processDesktopEnvelope(head.set, head.get, head.host, coalesced[k]!);
+        }
+        k = end;
+      }
+    } else {
+      for (const envelope of coalesced) {
+        processDesktopEnvelope(head.set, head.get, head.host, envelope);
+      }
     }
     i = j;
   }
@@ -720,6 +950,9 @@ function processDesktopEnvelope(
         next = applyRuntimePatchToUi(next, patch, planModeAllowed, fallbackPermissionMode);
       }
     }
+    if (!isQueueOnly) {
+      next = applyLightweightProjections(next, event);
+    }
     return next;
   });
 
@@ -746,7 +979,11 @@ function processDesktopEnvelope(
       if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {
         host.activityTerminalSessions.add(sessionId);
         host.clearActivity(set, get, sessionId);
-        host.mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
+        host.mutateUi(set, sessionId, (ui) => {
+          const nextPending = findPendingRequest(ui.messages);
+          if (ui.turnStartedAt === undefined && ui.pendingRequest === nextPending) return ui;
+          return { ...ui, turnStartedAt: undefined, pendingRequest: nextPending };
+        });
         host.clearCancelling(set, sessionId);
         host.scheduleEvictHistories?.(set, get);
         void get().refreshWorktreePending();

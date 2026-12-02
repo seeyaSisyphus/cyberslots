@@ -29,6 +29,7 @@ import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
 import { copyRightDockSessionWidth } from './rightDockLayoutStore';
+import { extractSessionCardSummary, findPendingRequest } from './sessionCardSummary';
 import { showToast } from './toastStore';
 import { useTrustStore } from './trustStore';
 
@@ -104,6 +105,8 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             const live = get().ui[id]?.messages ?? [];
             const { messages: merged, dropped } = mergeHydratedMessages(list, live);
             const persistedIds = new Set(list.map((m) => m.id));
+            const cardSummary = extractSessionCardSummary(merged);
+            const pendingRequest = findPendingRequest(merged);
             set((s) => ({
               ...confirmPendingMessages(s, id, persistedIds),
               ui: {
@@ -113,6 +116,9 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
                   messages: merged,
                   hydrated: true,
                   hydrateError: undefined,
+                  planProgress: cardSummary.plan,
+                  pendingRequest,
+                  cardSummary,
                 },
               },
               efforts: seedEffortsFromMetas(s.efforts, s.sessions),

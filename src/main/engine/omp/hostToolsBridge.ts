@@ -60,7 +60,22 @@ export interface HostMcpServerRemote {
   headers?: Array<{ name: string; value: string }>;
 }
 
-export type HostMcpServerSpec = HostMcpServerStdio | HostMcpServerRemote;
+/** 进程内直调变体（内置 browser / computer / agents MCP 专用，零子进程、零 HTTP 回环）。 */
+export interface HostMcpServerInProcess {
+  name: string;
+  type: 'in-process';
+  listTools: () =>
+    | Array<{ name: string; description?: string; inputSchema?: unknown }>
+    | Promise<Array<{ name: string; description?: string; inputSchema?: unknown }>>;
+  callTool: (
+    name: string,
+    args: Record<string, unknown>,
+    options?: HostToolCallOptions,
+  ) => Promise<HostToolCallOutcome>;
+  close?: () => void | Promise<void>;
+}
+
+export type HostMcpServerSpec = HostMcpServerStdio | HostMcpServerRemote | HostMcpServerInProcess;
 
 /** `set_host_tools` 的工具定义（`RpcHostToolDefinition` 的宿主侧投影）。 */
 export interface HostToolDefinition {
@@ -522,6 +537,40 @@ class McpHttpClient implements McpClient {
   }
 }
 
+// ------------------------------------------------------------------ in-process
+
+class McpInProcessClient implements McpClient {
+  private closed = false;
+
+  constructor(private readonly spec: HostMcpServerInProcess) {}
+
+  get serverName(): string {
+    return this.spec.name;
+  }
+
+  async listTools(): Promise<RawMcpTool[]> {
+    if (this.closed) throw new Error(`MCP server ${this.serverName} closed`);
+    const tools = await this.spec.listTools();
+    return extractMcpToolEntries({ tools });
+  }
+
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    options: HostToolCallOptions = {},
+  ): Promise<HostToolCallOutcome> {
+    if (this.closed) throw new Error(`MCP server ${this.serverName} closed`);
+    if (options.signal?.aborted) throw abortError(`MCP call aborted (${this.serverName})`);
+    return this.spec.callTool(name, args, options);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.spec.close?.();
+  }
+}
+
 // ------------------------------------------------------------------ 桥
 
 export class OmpHostToolsBridge {
@@ -555,9 +604,11 @@ export class OmpHostToolsBridge {
             return undefined;
           }
           const client =
-            'type' in spec && spec.type === 'http'
-              ? await McpHttpClient.connect(spec, timeoutMs, options.audit)
-              : await McpStdioClient.spawn(spec as HostMcpServerStdio, options);
+            'type' in spec && spec.type === 'in-process'
+              ? new McpInProcessClient(spec)
+              : 'type' in spec && spec.type === 'http'
+                ? await McpHttpClient.connect(spec, timeoutMs, options.audit)
+                : await McpStdioClient.spawn(spec as HostMcpServerStdio, options);
           let tools: RawMcpTool[];
           try {
             tools = await client.listTools();

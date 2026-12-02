@@ -559,6 +559,28 @@ export class OmpSubagentBatch {
     for (const id of this.ambiguousIds) this.idIndex.delete(id);
     this.ambiguousIds.clear();
     this.recentRuns.clear();
+    // 回合/后台任务全部结算后释放已终态子代理的转录缓冲与正文，避免长 OMP 会话跨多轮无界累积堆内存。
+    const activeParents = new Set<string>();
+    for (const [key, view] of [...this.subagents.entries()]) {
+      if (!view.terminated) {
+        if (view.parentToolCallId) activeParents.add(view.parentToolCallId);
+        continue;
+      }
+      view.stream.clear();
+      view.taskPrompt = undefined;
+      if (view.resultSettled) {
+        this.subagents.delete(key);
+        if (this.idIndex.get(view.id) === key) this.idIndex.delete(view.id);
+        this.cardMemberSeq.delete(view.cardId);
+      } else {
+        // 保留轻量壳（resultLen/terminated/cardId）以容忍极晚到达的迟到结果去重，仅释放大正文。
+        view.resultText = undefined;
+        if (view.parentToolCallId) activeParents.add(view.parentToolCallId);
+      }
+    }
+    for (const parentId of [...this.batchTaskParents]) {
+      if (!activeParents.has(parentId)) this.batchTaskParents.delete(parentId);
+    }
   }
 
   dispose(): void {

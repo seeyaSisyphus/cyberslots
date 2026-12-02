@@ -18,6 +18,7 @@ import {
   clearSwarmRefreshSeq,
   isBusyStatus,
   mutateUi,
+  mutateUiBatch,
   removePendingMessage,
   sessionTurnBusy,
   stampTurnStart,
@@ -53,9 +54,13 @@ export const activityLatestTurn = new Map<string, number>();
  *  lastActivity 更新频率上限 ~5 次/秒，消除每 delta 触发的副作用。 */
 const activityThrottleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-/** 节流窗口内最新待发标签（sessionId → label）：后到事件覆盖先到，
- *  避免工具标题/新正文段在窗口内被「首帧语义」丢弃。 */
-const activityPendingLabels = new Map<string, string>();
+/** 节流窗口内最新待发标签（sessionId → 待定项）：后到事件覆盖先到；
+ *  `text.delta` 仅记延迟计算标记，在 200ms 回调触发时才扫描最近正文段并只取首 400 字，
+ *  避免每条 delta 都扫描消息数组并对长 ConsString 做整串 `.trim()` 扁平化。 */
+type PendingActivityEntry =
+  | { kind: 'label'; label: string }
+  | { kind: 'text'; fallback?: string };
+const activityPendingLabels = new Map<string, PendingActivityEntry>();
 
 /** 已进入终态、尚未起新回合的会话：丢弃迟到事件，防止旧活动行回填
  *  并遮住被打断列从消息尾扫出的新鲜 step。 */
@@ -384,6 +389,56 @@ export function clearActivity(set: ChatSetFn, get: ChatGetFn, sessionId: string)
   });
 }
 
+/** 取正文首行非空预览（先切前 400 字符再 trimStart，避免对 100KB+ ConsString 全串 .trim() 扁平化）。 */
+function firstLinePreview(text: string): string | undefined {
+  const len = text.length;
+  if (len === 0) return undefined;
+  const head = len > 400 ? text.slice(0, 400) : text;
+  const trimmed = head.trimStart();
+  if (trimmed.length > 0) {
+    const nl = trimmed.indexOf('\n');
+    return (nl >= 0 ? trimmed.slice(0, nl) : trimmed).slice(0, 80);
+  }
+  if (len <= 400) return undefined;
+  const rest = text.trimStart();
+  if (!rest) return undefined;
+  const nl = rest.indexOf('\n');
+  return (nl >= 0 ? rest.slice(0, nl) : rest).slice(0, 80);
+}
+
+/** 取「最近一条非空正文」首行，遇到 user 边界即停（steer 后未出新正文不回退旧回答）。 */
+function extractTextActivityLabel(msgs: readonly UnifiedMessage[] | undefined): string | undefined {
+  if (!msgs || msgs.length === 0) return undefined;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]!;
+    if (m.kind === 'text') {
+      const preview = firstLinePreview(m.text);
+      if (preview) return preview;
+    } else if (m.kind === 'user') {
+      break;
+    }
+  }
+  return undefined;
+}
+
+function scheduleActivityFlush(set: ChatSetFn, get: ChatGetFn, sessionId: string): void {
+  activityThrottleTimers.set(
+    sessionId,
+    setTimeout(() => {
+      activityThrottleTimers.delete(sessionId);
+      const pending = activityPendingLabels.get(sessionId);
+      activityPendingLabels.delete(sessionId);
+      if (!pending) return;
+      const latest =
+        pending.kind === 'text'
+          ? (extractTextActivityLabel(get().ui[sessionId]?.messages) ?? pending.fallback)
+          : pending.label;
+      if (latest === undefined || get().lastActivity[sessionId] === latest) return;
+      set((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: latest } }));
+    }, ACTIVITY_THROTTLE_MS),
+  );
+}
+
 export function noteActivity(set: ChatSetFn, get: ChatGetFn, sessionId: string, event: EngineEvent): void {
   // 回合起跑/用户新输入：旧活动行立即失效（含尚未触发的节流定时器）。
   if (event.type === 'turn.started') {
@@ -402,57 +457,48 @@ export function noteActivity(set: ChatSetFn, get: ChatGetFn, sessionId: string, 
   // error 先写入、随后 turn.ended / status 终态会清掉活动行。
   if (activityTerminalSessions.has(sessionId) && event.type !== 'error') return;
 
+  if (event.type === 'text.delta') {
+    if (!event.text) return;
+    const prev = activityPendingLabels.get(sessionId);
+    if (activityThrottleTimers.has(sessionId)) {
+      if (prev?.kind !== 'text') {
+        activityPendingLabels.set(sessionId, {
+          kind: 'text',
+          ...(prev?.kind === 'label' ? { fallback: prev.label } : {}),
+        });
+      }
+      return;
+    }
+    activityPendingLabels.set(sessionId, { kind: 'text' });
+    scheduleActivityFlush(set, get, sessionId);
+    return;
+  }
+
   let label: string | undefined;
   if (event.type === 'tool.upsert') {
     label = event.title;
   } else if (event.type === 'thinking.delta') {
     label = get().settings?.language === 'en' ? 'Thinking…' : '思考中…';
-  } else if (event.type === 'text.delta' && event.text) {
-    // 取「最近一条非空正文」并遇到 user 边界即停：同一 turn 内 steer 后
-    // 还没产出新正文时，不要再显示 steer 前的旧回答。
-    const msgs = get().ui[sessionId]?.messages ?? [];
-    let current: Extract<UnifiedMessage, { kind: 'text' }> | undefined;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i]!;
-      if (m.kind === 'text' && m.text.trim()) {
-        current = m;
-        break;
-      }
-      if (m.kind === 'user') break;
-    }
-    if (current) {
-      // 每拍都从当前段取首行：同一消息内首行也会随 appendText 增长
-      // （首 delta 可能只有一两个字），不能按 messageId 缓存冻结残词。
-      // 先截 400 字符再切行，避免超长单行每拍全量 split。
-      label = current.text.trimStart().slice(0, 400).split('\n', 1)[0]!.slice(0, 80);
-    }
   } else if (event.type === 'error') {
     label = event.message.split('\n', 1)[0]!.slice(0, 80);
   }
   if (!label) return;
   // 200ms 节流：窗口内后到事件覆盖先到值（工具标题/新正文段不被丢弃）。
   if (activityThrottleTimers.has(sessionId)) {
-    if (activityPendingLabels.get(sessionId) !== label) {
-      activityPendingLabels.set(sessionId, label);
+    const prev = activityPendingLabels.get(sessionId);
+    if (prev?.kind !== 'label' || prev.label !== label) {
+      activityPendingLabels.set(sessionId, { kind: 'label', label });
     }
     return;
   }
   if (get().lastActivity[sessionId] === label) return;
-  activityPendingLabels.set(sessionId, label);
-  activityThrottleTimers.set(
-    sessionId,
-    setTimeout(() => {
-      activityThrottleTimers.delete(sessionId);
-      const latest = activityPendingLabels.get(sessionId);
-      activityPendingLabels.delete(sessionId);
-      if (latest === undefined || get().lastActivity[sessionId] === latest) return;
-      set((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: latest } }));
-    }, ACTIVITY_THROTTLE_MS),
-  );
+  activityPendingLabels.set(sessionId, { kind: 'label', label });
+  scheduleActivityFlush(set, get, sessionId);
 }
 
 export const PROJECTOR_HOST: DesktopProjectorHost = {
   mutateUi,
+  mutateUiBatch,
   removePendingMessage,
   clearCancelling,
   isBusyStatus,

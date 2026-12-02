@@ -62,6 +62,59 @@ export function isLiveProjectMember(meta: SessionMeta, cwd: string, wsIds: Set<s
   return isSidebarMember(meta) && !meta.archived && inProject(meta, cwd) && (!meta.workspaceId || !wsIds.has(meta.workspaceId));
 }
 
+let cachedLiveWsSessions: readonly SessionMeta[] | undefined;
+let cachedLiveWsIds: ReadonlySet<string> = new Set();
+
+/** 按 sessions 引用缓存「存在未归档侧栏成员的 workspaceId 集」—— 同源契约 134，
+ *  避免每个 WorkspaceGroup 在高频流式 set() 时全表线性扫描数百条会话。 */
+export function liveWorkspaceIdSet(sessions: readonly SessionMeta[]): ReadonlySet<string> {
+  if (sessions === cachedLiveWsSessions) return cachedLiveWsIds;
+  const set = new Set<string>();
+  for (const meta of sessions) {
+    if (isSidebarMember(meta) && !meta.archived && meta.workspaceId) {
+      set.add(meta.workspaceId);
+    }
+  }
+  cachedLiveWsSessions = sessions;
+  cachedLiveWsIds = set;
+  return set;
+}
+
+let cachedLiveProjSessions: readonly SessionMeta[] | undefined;
+let cachedLiveProjWorkspaces: readonly WorkspaceInfo[] | undefined;
+let cachedLiveProjKeys: ReadonlySet<string> = new Set();
+
+/** 按 (sessions, workspaces) 引用缓存「存在未归档侧栏成员的 projectKey 集」——
+ *  与 isLiveProjectMember 严格同源（契约 134），把 25+ ProjectGroup 的每次流式
+ *  selector 从 O(groups × sessions × pathKey) 降为 O(1) 指针命中 + 哈希查询。 */
+export function liveProjectKeySet(
+  sessions: readonly SessionMeta[],
+  workspaces: readonly WorkspaceInfo[] | undefined,
+): ReadonlySet<string> {
+  if (sessions === cachedLiveProjSessions && workspaces === cachedLiveProjWorkspaces) {
+    return cachedLiveProjKeys;
+  }
+  const wsIds = new Set<string>();
+  if (workspaces) {
+    for (const w of workspaces) wsIds.add(w.id);
+  }
+  const set = new Set<string>();
+  for (const meta of sessions) {
+    if (
+      isSidebarMember(meta) &&
+      !meta.archived &&
+      meta.chatMode === 'work' &&
+      (!meta.workspaceId || !wsIds.has(meta.workspaceId))
+    ) {
+      set.add(pathKey(sessionProjectKey(meta)));
+    }
+  }
+  cachedLiveProjSessions = sessions;
+  cachedLiveProjWorkspaces = workspaces;
+  cachedLiveProjKeys = set;
+  return set;
+}
+
 /** 项目组成员判定：分组键与 groupSessions 同源（worktree 会话归源仓库主
  *  工作区根），路径比较经 pathKey 归一化（Windows 不区分大小写/斜杠向）。 */
 export function inProject(x: SessionMeta, cwd: string): boolean {
