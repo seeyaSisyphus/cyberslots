@@ -153,6 +153,32 @@ export default function App(): JSX.Element {
     return () => window.clearInterval(timer);
   }, [hasPendingApprovals]);
 
+  // 等待态缺失审批卡一次性自愈：若有会话处于 awaiting 但 approvals 里找不到该会话的卡
+  // （推送在断线/后台窗丢失等极端情形），等待 250ms 避开正常事件到达微差后补一次
+  // approval.list，恢复首页顶部提示横幅与会话内弹窗（按缺失集合去重，不循环轮询）。
+  const missingAwaitingApprovalKey = useRemoteStore((s) => {
+    if (s.connState !== 'ready' || !Array.isArray(s.sessions)) return '';
+    const hasApproval = new Set(Array.isArray(s.approvals) ? s.approvals.map((a) => a.sessionId) : []);
+    const ids = s.sessions
+      .filter((x) => x.status === 'awaiting' && !hasApproval.has(x.id))
+      .map((x) => x.id)
+      .sort();
+    return ids.join(',');
+  });
+  const reconciledAwaitingKeyRef = useRef('');
+  useEffect(() => {
+    if (!missingAwaitingApprovalKey) {
+      reconciledAwaitingKeyRef.current = '';
+      return;
+    }
+    if (reconciledAwaitingKeyRef.current === missingAwaitingApprovalKey) return;
+    const timer = window.setTimeout(() => {
+      reconciledAwaitingKeyRef.current = missingAwaitingApprovalKey;
+      void useRemoteStore.getState().reconcileApprovals();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [missingAwaitingApprovalKey]);
+
   // 未配对强制回 #pair —— 必须等 persist 水合完成再判定（F5 首帧 token 还是空）。
   useEffect(() => {
     if (!hydrated) return;

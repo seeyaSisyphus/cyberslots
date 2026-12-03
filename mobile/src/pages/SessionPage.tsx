@@ -19,6 +19,7 @@ import { useMobileXAgentBridge } from '../hooks/useMobileXAgentComposerPresence'
 import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
+import { useSessionApproval } from '../hooks/useSessionApproval';
 import type {
   RemoteSessionChangeEntry,
   RemoteSwarmBoardView,
@@ -813,46 +814,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const swarmPopupRef = useAnchoredPopup(swarmTipMenu.mounted, swarmPopupStyle);
   const enginePopupRef = useAnchoredPopup(engineMenu.mounted, enginePopupStyle);
 
-  // ── 审批/提问弹窗卡 ──
-  const approvals = useRemoteStore((s) => (Array.isArray(s.approvals) ? s.approvals : (EMPTY_ARR as never)));
-  const sessionApprovals = useMemo(
-    () => approvals.filter((a) => a.sessionId === sessionId).sort((a, b) => a.createdAt - b.createdAt),
-    [approvals, sessionId],
-  );
-  const [approvalId, setApprovalId] = useState<string | null>(null);
-  const currentApproval = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
-  const [showApproval, setShowApproval] = useState(false);
-  const seenApprovalIdsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    const head = sessionApprovals[0];
-    if (!head || seenApprovalIdsRef.current.has(head.requestId)) return;
-    seenApprovalIdsRef.current.add(head.requestId);
-    setApprovalId(head.requestId);
-    setShowApproval(true);
-  }, [sessionApprovals]);
-
-  const openApprovalFor = useCallback(
-    (requestId?: string) => {
-      const hit = requestId ? sessionApprovals.find((a) => a.requestId === requestId) : sessionApprovals[0];
-      if (!hit) return;
-      setApprovalId(hit.requestId);
-      setShowApproval(true);
-    },
-    [sessionApprovals],
-  );
-  const respondApproval = useCallback(
-    (optionId: string | string[] | null, note?: string): Promise<unknown> => {
-      const req = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
-      if (!req) return Promise.resolve();
-      return client.call('approval.respond', {
-        sessionId: req.sessionId,
-        requestId: req.requestId,
-        optionId,
-        note,
-      });
-    },
-    [sessionApprovals, approvalId],
-  );
+  // ── 审批/提问弹窗卡（含缺失自愈与点击对账兜底）──
+  const {
+    sessionApprovals,
+    currentApproval,
+    showApproval,
+    setShowApproval,
+    openApprovalFor,
+    respondApproval,
+    resetApprovalUI,
+  } = useSessionApproval(sessionId, {
+    messages,
+    skipSelfHeal: effectiveArchivedView,
+  });
   const implementingPlanRef = useRef(false);
   const deliverActionPrompt = useCallback(
     (text: string) => {
@@ -942,8 +916,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const nextQueue = useRemoteStore.getState().queues[sessionId] ?? [];
     lastQueueRef.current = nextQueue;
     prevQueueLenRef.current = nextQueue.length;
-    setShowApproval(false);
-    setApprovalId(null);
+    resetApprovalUI();
     resetSidechatOnSwitch();
   };
 

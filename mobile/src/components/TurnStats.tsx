@@ -81,9 +81,17 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
   const skipped =
     !msg.answeredNote &&
     (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID);
+  const handleBodyClick = (): void => {
+    if (answered) return;
+    // 用户拖选复制问题正文时不误触弹卡；纯点按则与点卡头同口径弹出选项卡。
+    const selected = typeof window !== 'undefined' ? window.getSelection?.()?.toString() : '';
+    if (selected && selected.length > 0) return;
+    onOpen();
+  };
   return (
     <div className="overflow-hidden rounded-xl border" style={{ borderColor: 'var(--line)' }}>
       <button
+        type="button"
         onClick={() => !answered && onOpen()}
         className={`flex w-full items-center gap-2 border-b px-3 py-2 text-left ${answered ? 'cursor-default' : ''}`}
         style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
@@ -108,12 +116,27 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
           )}
         </span>
       </button>
-      <div className="space-y-1.5 px-3 py-2.5">
+      <div
+        onClick={!answered ? handleBodyClick : undefined}
+        className={`space-y-1.5 px-3 py-2.5${!answered ? ' cursor-pointer' : ''}`}
+      >
         <div className="scroll-quiet max-h-40 overflow-y-auto text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
         {!answered ? (
-          <span className="activity-text block w-full text-left text-[13px]" data-text={t('awaitingAnswer')}>
-            {t('awaitingAnswer')}
-          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen();
+            }}
+            className="flex w-full items-baseline justify-between gap-2 text-left"
+          >
+            <span className="activity-text block text-left text-[13px]" data-text={t('awaitingAnswer')}>
+              {t('awaitingAnswer')}
+            </span>
+            <span className="flex shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+              <Ic name="chevR" size={12} />
+            </span>
+          </button>
         ) : msg.answeredNote ? (
           <div className="scroll-quiet max-h-32 overflow-y-auto text-[13px] leading-snug" style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}>
             <span style={{ color: 'var(--ink-faint)' }}>Other: </span>

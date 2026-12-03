@@ -96,6 +96,7 @@
 | BP-ENG-036 | 流式每条 delta 对累计全文做前缀比对 / 整串 `trim`，`ConsString` 反复平坦化成 O(L²) | 1 | engine | 尾段增量走 O(1) `tryFoldTailAppend` 直出 `appendText`；前缀判定先比廉价标量键、末段才 `startsWith`；预览先切 400 字再 trim | ✅ 单测锚点（`messageOps.test.ts`） | 2026-12-02 |
 | BP-ENG-037 | 会话收口只清索引，已终态子代理转录 / 入参与结果正文随 adapter 生命期常驻 | 1 | engine | `onSessionSettled` 释放终态视图的 `transcript` / `taskPrompt` / `resultText`（仅留去重壳），在跑视图不动 | ✅ 单测锚点（`ompSubagentBatch.test.ts`） | 2026-12-02 |
 | BP-ENG-038 | WebSocket 在 `CONNECTING` 阶段被 `close()`，异步 error 落成主进程 `uncaughtException` | 1 | engine | 关闭前先挂空 `error` 监听，`CONNECTING` 走 `terminate()`、其余 `close()`；关闭期预期错误不外溢 | ✅ 单测锚点（`DshServerHost.error.test.ts`） | 2026-12-02 |
+| BP-REMOTE-007 | 多域刷新共用一个拉取代次，并发刷新抢先即整轮丢弃其余域快照 | 1 | remote | 代次按域拆（`refreshAll` / `sessionList` / `archived`），只让位被抢先的那一域，其余按各自同步车道落地；单路失败不连坐、被取代轮次不刷新鲜度 | ✅ 单测锚点（`remoteStore.approvalsReconcile` / `archiveEcho` / `navigateRefresh`） | 2026-12-03 |
 
 ## 归档
 

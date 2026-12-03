@@ -196,12 +196,22 @@ describe('session.list 请求代次：并发乱序防护', () => {
     call.mockRestore();
   });
 
-  it('refreshAll 在途回包不覆盖更新的 refreshSessions 结果（sessions 让位）', async () => {
-    useRemoteStore.setState({ sessions: [] });
+  it('refreshAll 在途回包不覆盖更新的 refreshSessions 结果（sessions 让位，其余域照常落地）', async () => {
+    useRemoteStore.setState({ sessions: [], settings: null, approvals: [] });
     const resolvers: ((v: unknown) => void)[] = [];
+    const approvalCard = {
+      sessionId: 's-race-2',
+      requestId: 'elicitation-1:0',
+      isQuestion: true,
+      title: '请确认下一步处理方式',
+      options: [{ optionId: '1', name: '选项一', kind: 'allow_once' }],
+      dangerous: false,
+      createdAt: 1_700_000_000_000,
+    };
     const call = vi.spyOn(client, 'call').mockImplementation((method: string) => {
       if (method === 'session.list') return new Promise((resolve) => { resolvers.push(resolve); });
-      if (method === 'settings.getPublic') return Promise.resolve({ engineOrder: [] });
+      if (method === 'approval.list') return Promise.resolve([approvalCard]);
+      if (method === 'settings.getPublic') return Promise.resolve({ engineOrder: ['antigravity'] });
       return Promise.resolve([]);
     });
     const all = useRemoteStore.getState().refreshAll(); // 先发：session.list 挂起
@@ -211,8 +221,9 @@ describe('session.list 请求代次：并发乱序防护', () => {
     expect(ids()).toEqual(['s-race-2']);
     resolvers[0]!([summary('s-race-1')]); // 先发的旧快照后回
     await all;
-    expect(ids()).toEqual(['s-race-2']); // 不被旧回包覆盖；其余投影照常落地
-    expect(useRemoteStore.getState().settings).toEqual({ engineOrder: [] });
+    expect(ids()).toEqual(['s-race-2']); // sessions 让位给更新的 refreshSessions
+    expect(useRemoteStore.getState().settings).toEqual({ engineOrder: ['antigravity'] });
+    expect(useRemoteStore.getState().approvals.map((a) => a.requestId)).toEqual(['elicitation-1:0']);
     call.mockRestore();
   });
 });

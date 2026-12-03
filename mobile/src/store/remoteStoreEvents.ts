@@ -140,11 +140,15 @@ function abortRefreshTokens(tokens?: RefreshAllSyncTokens): void {
   if (tokens.settings) remoteSyncGate.abortPull(tokens.settings);
 }
 
-/** 归并 `refreshAll` 的六路并发行情并生成安全 store patch（过期代次绝不覆盖其他域；同代走版本对账）。 */
+/** 归并 `refreshAll` 的六路并发行情并生成安全 store patch（过期 refreshAll 整体让位；仅 session.list 被并发 refreshSessions 抢先时只让位 sessions，其余四域照常按各自同步车道落地）。 */
 export function resolveRefreshAllPatch(
   params: {
+    /** refreshAll 自身代次（仅被更新的 refreshAll 抬升；并发 refreshSessions 不抬此代次）。 */
     epoch: number;
     currentEpoch: number;
+    /** session.list 共享代次（refreshAll 与 refreshSessions 共用）；缺省回退 epoch/currentEpoch。 */
+    sessionEpoch?: number;
+    currentSessionEpoch?: number;
     archivedEpoch: number;
     results: [
       SettledRpc<SessionSummary[]>,
@@ -164,6 +168,7 @@ export function resolveRefreshAllPatch(
   safeApprovals: PendingApproval[];
   ok: boolean;
   linkDown: boolean;
+  superseded: boolean;
 } {
   const [sR, aR, apR, nR, cR, stR] = params.results;
   const linkLevel = (err: unknown): boolean =>
@@ -181,21 +186,28 @@ export function resolveRefreshAllPatch(
       safeApprovals: current.approvals,
       ok: params.results.every((r) => r.ok),
       linkDown,
+      superseded: true,
     };
   }
 
   const toks = params.syncTokens;
+  const sessionEpoch = params.sessionEpoch ?? params.epoch;
+  const currentSessionEpoch = params.currentSessionEpoch ?? params.currentEpoch;
+  const sessionSuperseded = sessionEpoch !== currentSessionEpoch;
 
   let safeCrons = current.crons;
+  let cronsApplied = false;
   if (cR.ok && Array.isArray(cR.v)) {
     if (!toks?.crons || remoteSyncGate.acceptScalarPull(toks.crons, cR.sync).accept) {
       safeCrons = cR.v;
+      cronsApplied = true;
     }
   } else if (toks?.crons) {
     remoteSyncGate.abortPull(toks.crons);
   }
 
   let safeApprovals = current.approvals;
+  let approvalsApplied = false;
   if (apR.ok && Array.isArray(apR.v)) {
     if (toks?.approvals) {
       const reconciled = remoteSyncGate.resolveCollectionPull(
@@ -205,34 +217,50 @@ export function resolveRefreshAllPatch(
         (a) => buildSyncEntityKey(a.sessionId, a.requestId),
         apR.sync,
       );
-      if (reconciled.applied) safeApprovals = reconciled.items;
+      if (reconciled.applied) {
+        safeApprovals = reconciled.items;
+        approvalsApplied = true;
+      }
     } else {
       safeApprovals = apR.v;
+      approvalsApplied = true;
     }
   } else if (toks?.approvals) {
     remoteSyncGate.abortPull(toks.approvals);
   }
 
   let safeNotifications = current.notifications;
+  let notificationsApplied = false;
   if (nR.ok && Array.isArray(nR.v)) {
     if (!toks?.notifications || remoteSyncGate.acceptScalarPull(toks.notifications, nR.sync).accept) {
       safeNotifications = nR.v;
+      notificationsApplied = true;
     }
   } else if (toks?.notifications) {
     remoteSyncGate.abortPull(toks.notifications);
   }
 
   let safeSettings = current.settings;
+  let settingsApplied = false;
   if (stR.ok && stR.v && Array.isArray(stR.v.engineOrder)) {
     if (!toks?.settings || remoteSyncGate.acceptScalarPull(toks.settings, stR.sync).accept) {
       safeSettings = stR.v;
+      settingsApplied = true;
     }
   } else if (toks?.settings) {
     remoteSyncGate.abortPull(toks.settings);
   }
 
-  let patch: Partial<RemoteStore> | undefined;
-  if (sR.ok && Array.isArray(sR.v)) {
+  const basePatch: Partial<RemoteStore> = {
+    ...archivedPatch,
+    ...(approvalsApplied ? { approvals: safeApprovals } : {}),
+    ...(notificationsApplied ? { notifications: safeNotifications } : {}),
+    ...(cronsApplied ? { crons: safeCrons } : {}),
+    ...(settingsApplied ? { settings: safeSettings } : {}),
+  };
+
+  let patch: Partial<RemoteStore> | undefined = Object.keys(basePatch).length > 0 ? basePatch : undefined;
+  if (!sessionSuperseded && sR.ok && Array.isArray(sR.v)) {
     const filtered = sR.v.filter((s) => !params.isBuried(s.id));
     let nextList = filtered;
     let sessionsApplied = true;
@@ -250,22 +278,10 @@ export function resolveRefreshAllPatch(
     if (sessionsApplied) {
       const visible = mergeVisibleSessions(current.sessions, nextList);
       patch = {
-        ...archivedPatch,
+        ...basePatch,
         sessions: visible,
-        approvals: safeApprovals,
-        notifications: safeNotifications,
-        crons: safeCrons,
-        settings: safeSettings,
         sessionsLoaded: true,
         ...stripStaleActivity(visible, current.dispatching, current.streamBySession, current.thinkingBySession),
-      };
-    } else {
-      patch = {
-        ...archivedPatch,
-        approvals: safeApprovals,
-        notifications: safeNotifications,
-        crons: safeCrons,
-        settings: safeSettings,
       };
     }
   } else if (toks?.sessions) {
@@ -278,6 +294,7 @@ export function resolveRefreshAllPatch(
     safeApprovals,
     ok: params.results.every((r) => r.ok),
     linkDown,
+    superseded: false,
   };
 }
 

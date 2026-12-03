@@ -1347,3 +1347,103 @@ describe('ApprovalCard · Plan 1A 在 Worktree 中实施', () => {
     expect(host.textContent).not.toContain('Worktree');
   });
 });
+
+describe('QuestionRecordCard 全卡点击热区与已作答禁点守卫', () => {
+  it('未作答提问卡：点击卡头、问题正文与「等待回答」行均触发且仅触发一次 onOpen', async () => {
+    const onOpen = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <QuestionRecordCard
+            msg={{
+              kind: 'ask_user',
+              id: 'msg-q-open',
+              turnId: 2,
+              requestId: 'elicitation-1:0',
+              question: '请确认下一步处理方式：',
+              options: [{ optionId: '1', name: '选项 1', kind: 'allow_once' }],
+              createdAt: 1000,
+            }}
+            onOpen={onOpen}
+          />,
+        );
+      });
+
+      const buttons = Array.from(host.querySelectorAll('button'));
+      expect(buttons.length).toBe(2);
+      const headerBtn = buttons[0]!;
+      const awaitingBtn = buttons[1]!;
+      const questionBody = host.querySelector('.max-h-40') as HTMLElement;
+      expect(questionBody).toBeTruthy();
+
+      await act(async () => {
+        headerBtn.click();
+      });
+      expect(onOpen).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        questionBody.click();
+      });
+      expect(onOpen).toHaveBeenCalledTimes(2);
+
+      // 点击「等待回答」按钮须 stopPropagation，不得冒泡造成二次触发。
+      await act(async () => {
+        awaitingBtn.click();
+      });
+      expect(onOpen).toHaveBeenCalledTimes(3);
+
+      // 拖选文字时不误触弹卡。
+      const getSelSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+        toString: () => '下一步',
+      } as unknown as Selection);
+      await act(async () => {
+        questionBody.click();
+      });
+      expect(onOpen).toHaveBeenCalledTimes(3);
+      getSelSpy.mockRestore();
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('已作答提问卡：点击卡头或正文均不触发 onOpen', async () => {
+    const onOpen = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <QuestionRecordCard
+            msg={{
+              kind: 'ask_user',
+              id: 'msg-q-done',
+              turnId: 2,
+              requestId: 'elicitation-1:0',
+              question: '已完成提问',
+              options: [{ optionId: '1', name: '选项 1', kind: 'allow_once' }],
+              answeredOptionId: '1',
+              createdAt: 1000,
+            }}
+            onOpen={onOpen}
+          />,
+        );
+      });
+
+      const headerBtn = host.querySelector('button') as HTMLButtonElement;
+      const questionBody = host.querySelector('.max-h-40') as HTMLElement;
+      await act(async () => {
+        headerBtn.click();
+        questionBody.click();
+      });
+      expect(onOpen).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
+});

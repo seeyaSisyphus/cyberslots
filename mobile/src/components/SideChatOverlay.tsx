@@ -43,6 +43,7 @@ import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useForeground } from '../hooks/useForeground';
+import { useSessionApproval } from '../hooks/useSessionApproval';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useLiveStreamMessages } from '../hooks/useLiveStream';
@@ -255,42 +256,19 @@ export default function SideChatOverlay({
   useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
   // 删除确认弹层打开时，系统返回键先关确认层。
   useBackIntercept(showDeleteConfirm, () => setShowDeleteConfirm(false), { modal: 'sidechat-delete-confirm' });
-  // ── 审批/提问应答卡（与 SessionPage 同源）：SideChat 对 none 隔离组引擎
+  // ── 审批/提问应答卡（与 SessionPage 共用 useSessionApproval）：SideChat 对 none 隔离组引擎
   //    （claude/dsh/omp）仍可能触发工具审批，不能像旧实现那样把记录行直接藏掉。 ──
-  const approvals = useRemoteStore((s) => s.approvals);
-  const sessionApprovals = useMemo(
-    () => approvals.filter((a) => a.sessionId === sessionId).sort((a, b) => a.createdAt - b.createdAt),
-    [approvals, sessionId],
-  );
-  const [approvalId, setApprovalId] = useState<string | null>(null);
-  const currentApproval = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
-  const [showApproval, setShowApproval] = useState(false);
+  const {
+    currentApproval,
+    showApproval,
+    setShowApproval,
+    openApprovalFor,
+    respondApproval,
+  } = useSessionApproval(sessionId, {
+    messages,
+    onToast: toast,
+  });
   useBackIntercept(showApproval && !!currentApproval, () => setShowApproval(false), { modal: 'approval' });
-  const seenApprovalIdsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    const head = sessionApprovals[0];
-    if (!head || seenApprovalIdsRef.current.has(head.requestId)) return;
-    seenApprovalIdsRef.current.add(head.requestId);
-    setApprovalId(head.requestId);
-    setShowApproval(true);
-  }, [sessionApprovals]);
-  const openApprovalFor = useCallback(
-    (requestId?: string): void => {
-      const hit = requestId ? sessionApprovals.find((a) => a.requestId === requestId) : sessionApprovals[0];
-      if (!hit) return;
-      setApprovalId(hit.requestId);
-      setShowApproval(true);
-    },
-    [sessionApprovals],
-  );
-  const respondApproval = useCallback(
-    (optionId: string | string[] | null, note?: string): Promise<unknown> => {
-      const req = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
-      if (!req) return Promise.resolve();
-      return client.call('approval.respond', { sessionId: req.sessionId, requestId: req.requestId, optionId, note });
-    },
-    [sessionApprovals, approvalId],
-  );
 
   // ── 挂载：清该分支 id 的 stream/dispatching 残留（上次打开期间的回合收尾推送
   //    可能在后台/断线窗口丢失，只清这一个 id），再拉尾部窗口 + runtime。

@@ -4352,6 +4352,21 @@
       "owner": [
         "resources/computer-sidecar/DesktopSidecar.js"
       ]
+    },
+    "760": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/store/remoteStore.approvalsReconcile.test.ts",
+        "mobile/src/pages/SessionPage.approvalRecovery.test.tsx",
+        "mobile/src/store/remoteStore.navigateRefresh.test.ts"
+      ],
+      "owner": [
+        "mobile/src/hooks/useSessionApproval.ts",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/store/remoteStoreEvents.ts",
+        "mobile/src/App.tsx",
+        "mobile/src/components/TurnStats.tsx"
+      ]
     }
   }
 }

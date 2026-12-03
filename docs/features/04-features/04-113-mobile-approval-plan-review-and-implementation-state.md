@@ -170,6 +170,24 @@ export function PermissionWaitRow({
 - **按钮顺序（同文件）**：非提问卡用稳定排序 `allow_once`(2) > `allow_always`(1) > 其余(0)，拒绝/取消类在左、允许类在右、`allow_once` 主操作最右；`KIND_MAIN` 主按钮样式不变，提问卡选项顺序不动。
 - **验证**：`ApprovalCard.test.tsx` 新增「RPC 成功立即乐观移除」「RPC 失败保留供重试」「拒绝在左、允许在右」3 例，`StreamItems.memo.test.tsx` 新增已答 permission 不渲染 Waiting 锚点，两文件 **30 例全绿**；契约 203 反向破坏（移除乐观结算 / 恢复原顺序 / 移除历史 guard）均实际转红后恢复；`typecheck:mobile` / `typecheck:tests` 通过，定向 `oxlint` 0 警告 0 错误。**待用户实测**：手机端点「允许」后卡片立即消失；已答历史不再显示 Waiting；允许按钮位于右侧，拒绝在左。
 
+### 后续演进（2026-12-03 待审批 / 提问卡「缺失自愈 + 点击对账」与拉取代次按域拆分）
+
+用户报「手机端这个提问卡对话里点击也弹不出来选项，首页也没提示。桌面端正常」。日志显示宿主侧 `approval.list` 已返回数据（`17:00:07` / `17:00:08` 两次 `rpc ok`），问题全在客户端。
+
+- **判据：功能设计遗漏（入口规划不全）+ 一条纯代码 bug** ——
+  - 待审批 / 提问卡的三个可见面（首页横幅、会话页自动弹卡、流内记录卡）原先只吃「`approval.new` 推送 + 整轮 `refreshAll` 快照」两个来源，**没有规划「本地没有这张卡时向宿主对账」的入口**（只有首页横幅点按带 `reconcileApprovals`）；等待态（`SessionMeta.status === 'awaiting'`）既不在回前台对账判据里，也不在首页自愈判据里。推送在断线 / 后台窗口丢一次，就成了「桌面有卡、手机永远没有」。
+  - `QuestionRecordCard` 只规划了卡头顶部一个热区，点问题正文与「等待回答」行无响应。
+  - 纯代码 bug（不入功能列表，登记 `BP-REMOTE-007`）：`refreshAll` 与并发 `refreshSessions` 共用 `sessionListEpoch`，`session.markRead → refreshSessions` 抢先抬代次后，`resolveRefreshAllPatch` 丢弃整轮（含已拉回的 `approvals`）却仍返回 `ok: true`，把随后 60s 的导航刷新一并跳过，而 15s 审批对账又以 `approvals.length > 0` 为启动条件 —— `approvals` 恒空即永不启动。
+- **拉取代次按域拆分**（`mobile/src/store/remoteStoreEvents.ts`、`mobile/src/store/remoteStore.ts`）—— `resolveRefreshAllPatch` 拆出 `refreshAllEpoch`（只被更新的 `refreshAll` 抬升）与 `sessionEpoch`（`refreshAll` / `refreshSessions` 共用）：整轮被更新的 `refreshAll` 取代时返回 `superseded: true` 让位；仅 `session.list` 被并发 `refreshSessions` 抢先时**只让位 `sessions`**，`approvals` / `notifications` / `crons` / `settings` 按各自 `remoteSyncGate` 车道落地。`session.list` 单路失败不再连坐其余四域；被取代轮次不写 `lastRefreshAllOkAt`、不重复扇出 `race.list` / `digests` / `subagent.getApplyStatus`；在途 `refreshAll` 计数阻止 `refreshAllOnNavigate` 叠发第二轮。
+- **共享 hook 补齐三个自愈入口**（新增 `mobile/src/hooks/useSessionApproval.ts`，接入 `mobile/src/pages/SessionPage.tsx` 与 `mobile/src/components/SideChatOverlay.tsx`）——
+  - 流内存在未作答 `ask_user` / `permission` 而本地 `approvals` 缺失时，250ms 后一次性 `reconcileApprovals()`（按缺失集合去重，不循环轮询；归档只读视角 `skipSelfHeal` 跳过）。
+  - `openApprovalFor` 本地未命中不再静默 `return`：先调用 `approval.list` 对账 —— 追回即弹卡；确已处理则 toast `approvalGone` 并 `invalidateMessages(sessionId)` 刷新流内状态；RPC 失败（返回 `null`）保持沉默不误报。
+  - 自动弹卡的 seen 集合改为 `sessionId|requestId` 键控（防跨会话 `requestId` 撞号）；卸载后迟到回包丢弃。
+- **首页与回前台自愈**（`mobile/src/App.tsx`、`remoteStore.ts` 的 `onForeground`）—— 有会话 `status === 'awaiting'` 却找不到该会话的待审批卡时，250ms 后补一次 `reconcileApprovals()` 恢复首页提示横幅（按缺失集合去重）；`onForeground` 由「`approvals.length > 0` 才对账」扩为「有待审批 **或** 有会话处于 `awaiting` 即对账」。
+- **流内提问卡全卡热区**（`mobile/src/components/TurnStats.tsx`）—— 未作答时点问题正文（检测到文本拖选则不弹卡，避免误触打断复制）与底部「等待回答」行（改为带右向微箭头的按钮 + `stopPropagation` 防双触发）均可弹出选项卡；已作答仍整卡禁点；`max-h-40` / `max-h-32` + `overflow-y-auto` + `.scroll-quiet` 限高滚动（契约 481）不变。
+- **验证** —— 定向 `npx vitest run` **11 文件 / 106 例全绿**：新增 `mobile/src/pages/SessionPage.approvalRecovery.test.tsx`（点流内卡正文对账弹卡 / 缺失自愈 / 已失效 toast）、扩充 `mobile/src/store/remoteStore.approvalsReconcile.test.ts`（并发 `refreshSessions` 不丢 `approvals`、`session.list` 失败不连坐四域）与 `mobile/src/components/ApprovalCard.test.tsx`（全卡热区）；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）**exit 0**；涉改 11 文件 `oxlint` 0 警告 0 错误；按契约 417 **未跑全量**。**待用户实测**：桌面留一条未答提问 → 手机端回前台看首页横幅是否出现、进会话是否自动弹卡、点问题正文与「等待回答」行是否都能弹出选项并可作答。
+- **行为口诀** —— **「一个域被抢先，就只让位那一个域 —— 代次不许跨域共用；卡片弹不出来先去问宿主，别再静默 return；卡片能看见的地方，就都该点得动」**。
+
 ---
 
 

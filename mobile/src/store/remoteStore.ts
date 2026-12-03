@@ -661,6 +661,10 @@ let subagentApplySnapshotPinned: Set<string> | null = null;
  *  这份旧回包的 sessions 整表覆盖即让位（refreshAll 的其余投影照常落地，无人再补）。
  *  它管不到「归档成功但新请求尚未发出」的窗口，那段由墓碑拦截，两道闸互补。 */
 let sessionListEpoch = 0;
+/** refreshAll 自身代次（仅被更新的 refreshAll 递增；并发 refreshSessions 只递增 sessionListEpoch，不得误弃 approvals/notifications/crons/settings）。 */
+let refreshAllEpoch = 0;
+/** 在途 refreshAll 计数：用于阻止 refreshAllOnNavigate 在刚发起 auth-ok/home-mount refreshAll 尚未回包时重复叠发第二轮。 */
+let refreshAllInFlightCount = 0;
 
 /**
  * 待审批对账在途句柄（单飞）：首页横幅点按、会话页与「有待审批时的低频轮询」
@@ -969,8 +973,10 @@ export const useRemoteStore = create<RemoteStore>()(
 
       refreshAll: async (reason?: string) => {
         if (reason !== 'manual' && reason !== 'paired') autoRefreshLastAt = Date.now();
-        const epoch = ++sessionListEpoch;
+        const allEpoch = ++refreshAllEpoch;
+        const sessionEpoch = ++sessionListEpoch;
         const archivedEpoch = nextArchivedListEpoch();
+        refreshAllInFlightCount += 1;
         refreshReasonCounts[reason ?? 'unknown'] = (refreshReasonCounts[reason ?? 'unknown'] ?? 0) + 1;
         const syncTokens = {
           sessions: remoteSyncGate.beginPull('sessions'),
@@ -984,34 +990,42 @@ export const useRemoteStore = create<RemoteStore>()(
         ): Promise<{ ok: true; v: T; sync?: RemoteSyncEnvelopeMeta } | { ok: false; err: unknown }> =>
           p.then((v) => ({ ok: true as const, v, sync: readRpcSync(p) })).catch((err: unknown) => ({ ok: false as const, err }));
 
-        const [sR, aR, apR, nR, cR, stR] = await Promise.all([
-          settle(client.call<SessionSummary[]>('session.list')),
-          settle(client.call<SessionSummary[]>('session.listArchived')),
-          settle(client.call<PendingApproval[]>('approval.list')),
-          settle(client.call<RemoteNotificationItem[]>('notification.list')),
-          settle(client.call<RemoteCronTask[]>('cron.list')),
-          settle(client.call<PublicSettings>('settings.getPublic')),
-        ]);
-        const { patch, safeNotifications, safeApprovals, ok, linkDown } = resolveRefreshAllPatch(
-          {
-            epoch,
-            currentEpoch: sessionListEpoch,
-            archivedEpoch,
-            results: [sR, aR, apR, nR, cR, stR],
-            isBuried: isSessionBuried,
-            syncTokens,
-          },
-          get(),
-        );
-        if (patch) set(patch);
-        reconcileActivePushNotifications(safeNotifications, safeApprovals);
-        if (ok) lastRefreshAllOkAt = Date.now();
-        if (!linkDown) {
-          void get().refreshRaces();
-          void get().refreshDigests();
-          void get().refreshSubagentApplyStatus();
+        try {
+          const [sR, aR, apR, nR, cR, stR] = await Promise.all([
+            settle(client.call<SessionSummary[]>('session.list')),
+            settle(client.call<SessionSummary[]>('session.listArchived')),
+            settle(client.call<PendingApproval[]>('approval.list')),
+            settle(client.call<RemoteNotificationItem[]>('notification.list')),
+            settle(client.call<RemoteCronTask[]>('cron.list')),
+            settle(client.call<PublicSettings>('settings.getPublic')),
+          ]);
+          const { patch, safeNotifications, safeApprovals, ok, linkDown, superseded } = resolveRefreshAllPatch(
+            {
+              epoch: allEpoch,
+              currentEpoch: refreshAllEpoch,
+              sessionEpoch,
+              currentSessionEpoch: sessionListEpoch,
+              archivedEpoch,
+              results: [sR, aR, apR, nR, cR, stR],
+              isBuried: isSessionBuried,
+              syncTokens,
+            },
+            get(),
+          );
+          if (patch) set(patch);
+          if (!superseded) {
+            reconcileActivePushNotifications(safeNotifications, safeApprovals);
+            if (ok) lastRefreshAllOkAt = Date.now();
+            if (!linkDown) {
+              void get().refreshRaces();
+              void get().refreshDigests();
+              void get().refreshSubagentApplyStatus();
+            }
+          }
+          return ok;
+        } finally {
+          refreshAllInFlightCount = Math.max(0, refreshAllInFlightCount - 1);
         }
-        return ok;
       },
 
       reconcileApprovals: () => {
@@ -2243,6 +2257,9 @@ export function refreshAllOnNavigate(reason: string): void {
   if (st.connState === 'connecting' || st.connState === 'authenticating' || st.connState === 'reconnecting') {
     return;
   }
+  if (refreshAllInFlightCount > 0) {
+    return;
+  }
   if (!st.sessionsLoaded || Date.now() - lastRefreshAllOkAt > NAVIGATE_REFRESH_MAX_AGE_MS) {
     void st.refreshAll(reason);
   }
@@ -2251,6 +2268,7 @@ export function refreshAllOnNavigate(reason: string): void {
 /** 仅供单测：清掉数据新鲜度判据的模块级状态。 */
 export function __resetNavigateRefreshForTest(): void {
   lastRefreshAllOkAt = 0;
+  refreshAllInFlightCount = 0;
 }
 
 /** 自动触发源入口。`reason` 是**归因口径**的一部分，不要漏传（漏了会记为 unknown）。 */
@@ -2461,7 +2479,7 @@ function ensureClientWiring(): void {
           ) {
             void st.refreshRaces();
           }
-          if (st.approvals.length > 0) {
+          if (st.approvals.length > 0 || st.sessions.some((s) => s.status === 'awaiting')) {
             void st.reconcileApprovals();
           }
         });
