@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License" />
   </p>
 
-  <img src="docs/images/desktop-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" />
+  <img src="docs/images/desktop-en-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="90%" />
 </div>
 
 ---
@@ -31,37 +31,37 @@
 
 ## Screenshots
 
-### Desktop (Light & Dark)
+### Desktop
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/desktop-race-plans.png" alt="Multi-Model Race in Dark Mode" /><br />
-      <sub><strong>Multi-Model Race (Dark)</strong> — 3 engines side-by-side planning &amp; cross-rebuttal</sub>
+      <img src="docs/images/desktop-en-race-rebuttal.png" alt="Multi-Model Race Cross-Rebuttal" /><br />
+      <sub><strong>Multi-Model Race</strong> — 3 engines in cross-rebuttal &amp; synthesis</sub>
     </td>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-en-race-complete.png" alt="Race Independent Audit and Cost Stats" /><br />
+      <sub><strong>Audit &amp; Post-Race Stats</strong> — Independent verification &amp; cost breakdown</sub>
+    </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <img src="docs/images/desktop-browser-annotate.png" alt="Dev Browser and Inline Annotation" /><br />
-      <sub><strong>Dev Browser (Dark)</strong> — Region page annotation &amp; Network capture to chat</sub>
+      <sub><strong>Dev Browser</strong> — Region page annotation &amp; Network capture to chat</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-en-sidechat.png" alt="Workspace and Sidechat" /><br />
+      <sub><strong>Workspace &amp; Sidechat</strong> — Main session with isolated branch chat</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/desktop-mission-control.png" alt="Mission Control" /><br />
-      <sub><strong>Mission Control</strong> — Parallel tasks across engines</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-workspace.png" alt="Chat and Sidechat Workspace" /><br />
-      <sub><strong>Workspace &amp; Sidechat</strong> — Live steps, questions &amp; branch chat</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-editor.png" alt="Built-in Code Editor" /><br />
+      <img src="docs/images/desktop-en-editor.png" alt="Built-in Code Editor" /><br />
       <sub><strong>Code Editor</strong> — File tree &amp; CodeMirror 6 with Git gutter</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/desktop-changes.png" alt="Session Changes" /><br />
-      <sub><strong>Shadow Git Changes</strong> — Uncommitted, committed &amp; rollback</sub>
+      <img src="docs/images/desktop-en-changes.png" alt="Changes and Diff Viewer" /><br />
+      <sub><strong>Changes &amp; Diff Viewer</strong> — 3-mode diff &amp; Shadow Git rollback</sub>
     </td>
   </tr>
 </table>
@@ -71,102 +71,84 @@
 <table>
   <tr>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-home.png" alt="Mobile Home" /><br />
-      <sub><strong>Live Sessions</strong></sub>
+      <img src="docs/images/mobile-en-chat.png" alt="Mobile Live Session" /><br />
+      <sub><strong>Live Session</strong></sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-xagent.png" alt="Cross-Engine Subagents" /><br />
-      <sub><strong>Cross-Engine Subagents</strong></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-race-launch.png" alt="Launch Multi-Model Race on Mobile" /><br />
+      <img src="docs/images/mobile-en-race-launch.png" alt="Launch Multi-Model Race on Mobile" /><br />
       <sub><strong>Launch Race</strong></sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-race-rebuttal.png" alt="Live Race Cross-Rebuttal on Mobile" /><br />
+      <img src="docs/images/mobile-en-race-rebuttal.png" alt="Race Cross-Rebuttal on Mobile" /><br />
       <sub><strong>Race Cross-Rebuttal</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-en-race-complete.png" alt="Race Audit Passed on Mobile" /><br />
+      <sub><strong>Audit &amp; Artifacts</strong></sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-live-steer.png" alt="Live Steer Mid-Run on Mobile" /><br />
-      <sub><strong>Live Steer Mid-Run</strong></sub>
+      <img src="docs/images/mobile-en-race-stats.png" alt="Post-Race Stats on Mobile" /><br />
+      <sub><strong>Race Breakdown</strong></sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-diff.png" alt="Mobile Diff Viewer" /><br />
-      <sub><strong>Mobile Diff Viewer</strong></sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-worktree.png" alt="Worktree Merge" /><br />
+      <img src="docs/images/mobile-en-worktree.png" alt="Worktree Merge on Mobile" /><br />
       <sub><strong>Worktree Merge</strong></sub>
     </td>
     <td align="center" width="25%">
-      <img src="docs/images/mobile-usage.png" alt="Usage and Cost" /><br />
+      <img src="docs/images/mobile-en-pc-monitor.png" alt="Remote PC Load Monitor" /><br />
+      <sub><strong>PC Load Monitor</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-en-usage.png" alt="Usage and Cost on Mobile" /><br />
       <sub><strong>Usage &amp; Cost</strong></sub>
     </td>
   </tr>
 </table>
 
 <details>
-  <summary><strong>More screenshots</strong> (Race Audit &amp; Stats, Interrupted Resume, Browser Recording, Automations, Swarm, Mobile Editor &amp; PC Monitor)</summary>
+  <summary><strong>More screenshots</strong> (SlotBot Companion, Engine Manager, Browser Recording, Automations, Mobile Settings &amp; XAgent)</summary>
   <br />
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/images/desktop-race-audit.png" alt="Race Audit and Post-Race Cost Stats" /><br />
-        <sub><strong>Race Audit &amp; Cost Stats (Dark)</strong> — Independent audit &amp; stage breakdown</sub>
+        <img src="docs/images/desktop-en-engines.png" alt="Engine Manager and Compatibility Diagnostics" /><br />
+        <sub><strong>Engine Manager</strong> — Version updates, ordering &amp; protocol diagnostics</sub>
       </td>
-      <td align="center" width="50%">
-        <img src="docs/images/desktop-dark-resume.png" alt="1-Click Resume for Interrupted Tasks" /><br />
-        <sub><strong>1-Click Resume (Dark)</strong> — Recover interrupted tasks &amp; races</sub>
-      </td>
-    </tr>
-    <tr>
       <td align="center" width="50%">
         <img src="docs/images/desktop-browser-recording.png" alt="Browser Action Recording" /><br />
         <sub><strong>Browser Action Recording</strong> — Multi-step capture sent to agent</sub>
       </td>
+    </tr>
+    <tr>
       <td align="center" width="50%">
-        <img src="docs/images/desktop-automations.png" alt="Visual Automations" /><br />
+        <img src="docs/images/desktop-en-automations.png" alt="Visual Automations" /><br />
         <sub><strong>Visual Automations</strong> — Multi-chat scheduled &amp; manual workflows</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/images/desktop-slotbot.png" alt="SlotBot Desktop Companion" /><br />
+        <sub><strong>SlotBot Companion</strong> — Floating pet &amp; task-done notifications</sub>
       </td>
     </tr>
   </table>
   <table>
     <tr>
       <td align="center" width="25%">
-        <img src="docs/images/mobile-swarm.png" alt="Swarm Live Board" /><br />
-        <sub><strong>Swarm Live Board</strong></sub>
+        <img src="docs/images/mobile-en-new-chat.png" alt="8-Engine and Worktree Launcher" /><br />
+        <sub><strong>8-Engine Launcher</strong></sub>
       </td>
       <td align="center" width="25%">
-        <img src="docs/images/mobile-race-audit.png" alt="Race Audit and Artifacts" /><br />
-        <sub><strong>Race Audit &amp; Artifacts</strong></sub>
+        <img src="docs/images/mobile-en-settings.png" alt="Engine and Subagent Settings" /><br />
+        <sub><strong>Engine &amp; Subagent Config</strong></sub>
       </td>
       <td align="center" width="25%">
-        <img src="docs/images/mobile-race-roles.png" alt="Hot-Swap Race Roles" /><br />
-        <sub><strong>Hot-Swap Race Roles</strong></sub>
+        <img src="docs/images/mobile-en-automations.png" alt="Mobile Automations" /><br />
+        <sub><strong>Mobile Automations</strong></sub>
       </td>
       <td align="center" width="25%">
-        <img src="docs/images/mobile-thinking.png" alt="Model and Thinking Effort" /><br />
-        <sub><strong>Model &amp; Thinking Effort</strong></sub>
-      </td>
-    </tr>
-    <tr>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-editor.png" alt="Mobile Code Editor" /><br />
-        <sub><strong>Mobile Code Editor</strong></sub>
-      </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-changes.png" alt="Session Changes on Mobile" /><br />
-        <sub><strong>Session Changes</strong></sub>
-      </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-pc-monitor.png" alt="Remote PC Load Monitor" /><br />
-        <sub><strong>PC Load Monitor</strong></sub>
-      </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-race.png" alt="Race Defaults Config" /><br />
-        <sub><strong>Race Defaults</strong></sub>
+        <img src="docs/images/mobile-xagent.png" alt="Cross-Engine Subagents" /><br />
+        <sub><strong>Cross-Engine Subagents</strong></sub>
       </td>
     </tr>
   </table>

@@ -132,6 +132,10 @@
       </td>
     </tr>
   </table>
+  <p align="center">
+    <img src="docs/images/desktop-slotbot.png" alt="SlotBot 桌面萌宠与任务完成提示" width="420" /><br />
+    <sub><strong>SlotBot 桌面萌宠</strong> — 主窗最小化时悬浮桌面并推送任务完成提醒</sub>
+  </p>
   <table>
     <tr>
       <td align="center" width="25%">
