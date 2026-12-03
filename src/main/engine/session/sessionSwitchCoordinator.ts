@@ -217,7 +217,9 @@ export class SessionSwitchCoordinator {
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
     let runtimeEnsureFailed = false;
     const needsRuntimeForFork =
-      !sourceBusyAtEntry && (this.host.supportsRuntimeFork?.(src.meta.engine) ?? true);
+      !sourceBusyAtEntry &&
+      Boolean(src.adapter || src.meta.engineSessionId) &&
+      (this.host.supportsRuntimeFork?.(src.meta.engine) ?? true);
     if (needsRuntimeForFork) {
       try {
         await this.host.ensureRuntime(src);

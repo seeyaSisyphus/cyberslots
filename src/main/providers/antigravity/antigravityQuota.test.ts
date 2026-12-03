@@ -556,4 +556,10 @@ describe('antigravityQuota', () => {
     expect(antigravityQuotaStatus(weeklyOnlyExhausted, 'gemini')).toBe('exhausted');
     expect(antigravityQuotaResetAt(weeklyOnlyExhausted, 'gemini')).toBe(RESET_GEMINI_WEEKLY);
   });
+
+  it('classifyAntigravityAccountError 识别 agy usage 未登录提示 Please sign in', () => {
+    expect(
+      classifyAntigravityAccountError('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'),
+    ).toBe('auth-required');
+  });
 });

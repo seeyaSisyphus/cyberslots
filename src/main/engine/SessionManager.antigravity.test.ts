@@ -13,6 +13,7 @@ import {
   createTestLiveSession,
   createTestSessionManager,
   hookMethod,
+  makeFakeEngineAdapter,
   sessionManagerSeam,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import type { AntigravityAdapterOptions } from './antigravity/AntigravityAdapter';
@@ -1222,6 +1223,34 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     expect(
       manager.getMessages(branch.id).some((m) => m.kind === 'system' && m.text.includes('gemini-pro-orchestrator') && m.text.includes('gemini-pro-orchestrator-g1-pro')),
     ).toBe(true);
+  }, 60_000);
+
+  it('Antigravity 原生 fork（adapter.fork 返回分支 sessionId）：落分支 engineSessionId 且不注入重放种子', async () => {
+    antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true }).setActiveSlot(1);
+    manager = managerWithSettings();
+    const id = 's-fork-native';
+    const fork = vi.fn(async () => ({ engineSessionId: 'conv-forked-1' }));
+    const adapter = makeFakeEngineAdapter({ fork });
+    sessionManagerSeam(manager).sessions.set(
+      id,
+      createTestLiveSession(
+        {
+          ...fakeMeta(id),
+          engineSessionId: 'conv-parent-1',
+          antigravityAccountSlot: 1,
+          status: 'idle',
+        },
+        { adapter },
+      ),
+    );
+    sessionManagerSeam(manager).messageStore.append(id, {
+      kind: 'user', id: 'u-native-1', turnId: 1, text: '原生分叉保留的历史', createdAt: 1,
+    });
+
+    const branch = await manager.fork(id);
+    expect(fork).toHaveBeenCalledTimes(1);
+    expect(branch.engineSessionId).toBe('conv-forked-1');
+    expect(branch.contextSeed).toBeUndefined();
   }, 60_000);
 });
 

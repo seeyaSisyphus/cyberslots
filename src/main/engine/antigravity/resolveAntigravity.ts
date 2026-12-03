@@ -189,12 +189,29 @@ const cliProbe = createCliVersionProbe<string | undefined>({
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
 });
 
-export function probeAntigravityVersion(explicitPath?: string): string | undefined {
-  return cliProbe.version(explicitPath);
+const versionByPath = new Map<string, string>();
+
+function rememberVersion(explicitPath: string | undefined, version: string | undefined): string | undefined {
+  if (cliProbe.peek() === undefined) versionByPath.clear();
+  if (version) versionByPath.set(explicitPath?.trim() ?? '', version);
+  return version;
 }
 
-export function probeAntigravityVersionAsync(explicitPath?: string): Promise<string | undefined> {
-  return cliProbe.versionAsync(explicitPath);
+/** 返回该 cliPath 已探测缓存的版本号（零子进程开销，随 cliProbe 一起作废）。 */
+export function cachedAntigravityVersion(explicitPath?: string): string | undefined {
+  if (cliProbe.peek() === undefined) {
+    versionByPath.clear();
+    return undefined;
+  }
+  return versionByPath.get(explicitPath?.trim() ?? '');
+}
+
+export function probeAntigravityVersion(explicitPath?: string): string | undefined {
+  return rememberVersion(explicitPath, cliProbe.version(explicitPath));
+}
+
+export async function probeAntigravityVersionAsync(explicitPath?: string): Promise<string | undefined> {
+  return rememberVersion(explicitPath, await cliProbe.versionAsync(explicitPath));
 }
 
 export function antigravityVersionAtLeast(version: string | undefined, minimum: string): boolean {

@@ -10,12 +10,12 @@
 - **主链路 ACP**：`initialize`、`session/new|load|resume|close`、`prompt`、`steer`、`cancel`、权限问答、elicitation 表单、图片与嵌入资源、命令目录、模型/思考档、逐回合 usage 与实时上下文水位。
 - **唯一例外**：账号池的 `/usage` 只读额度查询走 stream-json；它不是对话通道，不进入 `AntigravityAdapter`。
 - **compact / Goal**：ACP 没有完整生命周期与水位契约，如实声明 `unsupported`，双端入口隐藏，不用 headless 补齐。`/compact`、`/goal` 若作为普通文本发送，只进入 ACP `session/prompt`。
-- **其他 ACP 缺口**：原生 fork/delete、逐子代理实时过程流与逐子代理用量、Goal 状态、swarm Roster/Posts 看板。agy 1.5.8 的异步子代理终态改由本地转录的 `SYSTEM_MESSAGE` 补齐，不把 ACP 空回执当终态；缺口与升级条件见 §11。
+- **其他 ACP 缺口**：原生 delete、逐子代理实时过程流与逐子代理用量、Goal 状态、swarm Roster/Posts 看板。agy 1.5.8 的异步子代理终态改由本地转录的 `SYSTEM_MESSAGE` 补齐，不把 ACP 空回执当终态；缺口与升级条件见 §11。**原生 fork 已于 2026-12-03（agy 1.5.22+ `sessionCapabilities.fork`）解锁**，见 §34。
 
 ## 2. 引擎接入与双端能力
 
 - 适配器：`src/main/engine/antigravity/AntigravityAdapter.ts`。负责 ACP 进程生命周期、帧归一、工具卡、权限/提问应答、steer、取消与进程树销毁、会话恢复、system prompt append、模型/档位/模式切换、逐回合用量；异步子代理由旁路 `antigravitySubagentLifecycle.ts` + `antigravitySubagentController.ts` 管理，原生转录由 `antigravityTranscriptWatch.ts` 增量尾随。
-- **能力面**：MCP 注入、Plan、多工作目录、原生图片、elicitation、steer、后台任务账本、子代理后台生命周期为支持；fork 走历史种子降级；逐子代理实时过程流、逐子代理用量、compact、Goal 仍不支持。声明与 `src/shared/engineCapabilities.ts` 逐面一致。
+- **能力面**：MCP 注入、Plan、多工作目录、原生图片、elicitation、steer、原生 fork（1.5.22+ 广告 `session/fork` 即原生、未广告或拒绝回落历史种子）、后台任务账本、子代理后台生命周期为支持；逐子代理实时过程流、逐子代理用量、compact、Goal 仍不支持。声明与 `src/shared/engineCapabilities.ts` 逐面一致。
 - **双端**：桌面/手机模型选择器、权限卡、提问卡、设置页、用量页；引擎名与短名统一为 `Antigravity`，不再显示 `AGY`。子代理卡运行中显示金色星轨，只有真实完成或明确中断后才收敛为静态状态。
   - **移动端设置与账号池视觉收口（2026-11-10）**：
     - **契约 53 一体化卡片收口**：将孤立单挂的「额度耗尽自动切号（风险自担）」行并入引擎默认配置（默认模型、思考深度）同一 `SettingGroup` 内，通过半透明微细线自然分割，消除双层嵌套与多余孤立卡片；
@@ -89,7 +89,7 @@
 
 - **会话挂起**：存在未终态工具卡（running/in_progress/pending）时不得被 idle-sweep 回收；已判结果未知的卡不算在途。
 - **加载收敛**：只有回合 `stopReason` 为 aborted/canceled 或回合中途被杀才写 `canceled`；后台任务成功但未收到终态的卡保留运行态并标记结果未知，不伪造成功或取消。
-- **fork / 换引擎**：分支继承 `antigravityAccountSlot` 与标题；源会话忙或历史已被恢复时禁用原生分叉，改走种子并公告。
+- **fork / 换引擎**：分支继承 `antigravityAccountSlot` 与标题；运行时已就绪且握手广告 `session/fork` 时走原生分叉（分支落引擎侧新 `sessionId`、不再注入重放种子），源会话忙 / 未广告 / 服务端拒绝时回落种子并公告；从未绑定引擎会话的已关闭空会话不为 fork 唤醒运行时。
 - **cwd 绑定**：Antigravity 纳入 cwd 绑死引擎；worktree 合流/迁移导致 cwd 变化时写 `engineSessionCwd`，下次启动走新会话 + 种子，不再用旧 conversationId 在旧目录执行工具。
 - **账号池并发**：同槽登录用 in-flight 复用，保证一个槽只起一个 CLI；失败/取消清理登录视图；未登录槽不可选中，强制刷新跳过空槽。
 - **桌面列表**：工作区回包、通知激活、`runCronNow` 回拉均走标题版本合并；目录探针按 `catalogKey` 分键；conformance 期望对齐 canonical 模型 id。
@@ -108,7 +108,7 @@
 - **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
 - **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
 - **后台任务与异步子代理**：当前身份/终态依赖本地 `transcript_full.jsonl` 的 `GENERIC`/`SYSTEM_MESSAGE`；ACP 仍没有 task_started/task_notification 直连事件。每次升级必须复核转录路径、回执文案、`plannerStep + 1 + callIndex` 关系与 `conversationId` 字段，缺失时只允许有界降级，不得把回执当终态。
-- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 仍无 ACP 级 Roster/Posts 事件流，会话级 `setSwarm` 能力面因此保持 `unsupported`、双端不渲染 ⚡ 开关；成员状态与消息板改由宿主**只读**投影 `brain/<engineSessionId>/.system_generated/swarm/` 补齐（见 [04-358](04-358-antigravity-native-swarm-live-board.md)），不虚构任何协议帧。**（逐子代理「过程流」已于 2026-11-15、模型名已于 2026-11-18 由本地 brain 转录补齐，见 §13 / §20，不再属本条待办；逐子代理用量仍待 ACP 正式通道。）**
+- **原生 delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；**原生 fork 已于 2026-12-03 由 `sessionCapabilities.fork` 解锁（§34），不再挂账**；swarm 仍无 ACP 级 Roster/Posts 事件流，会话级 `setSwarm` 能力面因此保持 `unsupported`、双端不渲染 ⚡ 开关；成员状态与消息板改由宿主**只读**投影 `brain/<engineSessionId>/.system_generated/swarm/` 补齐（见 [04-358](04-358-antigravity-native-swarm-live-board.md)），不虚构任何协议帧。**（逐子代理「过程流」已于 2026-11-15、模型名已于 2026-11-18 由本地 brain 转录补齐，见 §13 / §20，不再属本条待办；逐子代理用量仍待 ACP 正式通道。）**
 - **费用字段**：`usage_update.cost` 已归一并有模拟测试，但真机 1.5.8 录制未出现；上游补字段后重录再宣称真机费用。
 - **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
 - 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
@@ -716,6 +716,41 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 **关键文件**：`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/{1.5.18,1.5.19}/**`、`src/shared/engineCertification.test.ts`、`test/engineCertification.snapshots.test.ts`、`src/main/engine/antigravity/antigravityCatalogProbe.test.ts`。
 
 **行为口诀**：**「补丁版也要走完真机取证；握手同形 + wire 结构 0 就零适配 —— 模型目录扩条只是数据面，别动解码器；被后续版本超越的观察期按台账 superseded 记账」**。
+
+## 34. 2026-12-03：agy `1.5.20` → `1.5.23` 对接与观察期晋级（原生 `session/fork` 解锁 · `edit_file` 多 hunk diff · 只读 `agy usage` 额度探测）
+
+**背景**：用户提出「`/engine-upgrade` agy引擎更新了，做好对接」。`engine:doctor --status --engine antigravity` 停在 `T1 | 1.5.20 | probe | PROMOTED_PROBATION`，本机 `agy --version` 已 `1.5.23`。本次判级 **Class C（能力面新增）**：`initialize.agentCapabilities.sessionCapabilities.fork` 首次出现（1.5.22+），配合 `edit_file` / `write_file` 工具族与专用只读子命令 `agy usage`，正好命中三处「只按旧形态规划」的功能设计遗漏。
+
+**判据：三处功能设计遗漏（非纯代码 bug）**
+
+1. **原生 fork 解锁后仍守旧挂账**：`parseAntigravityInitialize` 早已认 `sessionCapabilities.fork` 位，但 `ENGINE_CAPABILITIES.antigravity.fork` 一直声明 `emulated`（「agy 未广告 fork，走 historySeed 文本重放」），适配器也没有 `Forkable` 实现 ⇒ 上游一解锁，用户侧拿到的仍是整段种子重放。
+2. **同一交互只按单 hunk / 单一入参形态规划**：`EDIT_TOOL` 只认 `write_to_file|replace_file_content|multi_replace_file_content|notebook_edit|sed_file`，1.5.22+ 的 `edit_file` / `write_file` 落成 `other` 卡；`acpToolContent` 的同路径多段 `diff` 只保留**最后一段** hunk（前几段静默丢失）；审批卡正文只从 `rawInput` 的 `CommandLine` / `command` / `description` 取，纯编辑（无命令字段）时授权卡正文为空，两处分散改动只剩第一段可见。
+3. **额度探测只规划对话式查询**：1.5.22+ 提供专用只读子命令 `agy usage`（实测 `--output-format stream-json` 约 6.7–7.0s，与 `-p /usage` 相当但不再占对话通道），旧实现固定 `-p /usage`；且未登录文案由 `authentication required` 变为 `Please sign in`，旧正则不认 ⇒ 白等到 15s 超时，极端情况重演「后台探测拉起浏览器授权页」。
+
+**改法**
+
+- **原生分叉（`AntigravityAdapter.ts` / `antigravityAcp.ts` / `sessionSwitchCoordinator.ts`）** —— 适配器实现 `Forkable`，按握手结果记 `nativeForkSessions`；新增 `forkAntigravitySession({ connection, params, preferNativeFork, canCloseForkedChild })`：`session/fork` 走 30s deadline，拿到新 `sessionId` 后若引擎广告了 `close`，以 1s deadline 关闭**父进程侧**的分支句柄（失败只记 debug，不阻断），让分支在自家进程 `resume` 接管；未广告 / 服务端拒绝 / 超时一律 `compatAudit.record('antigravity','rejected-method', …)` 并返回 `null` 回落历史种子。`SessionSwitchCoordinator` 的 `needsRuntimeForFork` 补 `Boolean(src.adapter || src.meta.engineSessionId)`：从未绑定引擎会话的已关闭空会话不再为 fork 空启引擎进程（既有「不唤醒源会话」纪律延伸）。
+- **多 hunk 编辑与审批预览（`antigravityAcp.ts` / `dialect/wireParse.ts` / `antigravityAdapterInteractions.ts` / `antigravityWireDecoder.ts`）** —— `EDIT_TOOL` 补 `edit_file|write_file`；`acpToolContent` 按同一路径**依次聚合**多段 `diff`（`oldText` / `newText` 以 `\n` 连接，path 变化即重置聚合），`Edits` / `Target` / `Replacement` 计入 `changeKind: 'modify'`；`extractAcpPermissionBody(rawInput, content?)` 在无命令字段时按 hunk 生成 `path\n- old\n+ new` 预览（多段以 `\n---\n` 分隔），真链路（`onRequestPermission`）与回放解码器（`decodeAntigravityWireEnvelope`）两处同源传入 `toolCall.content`，保证回放与真机同一份正文。
+- **额度探测（`antigravityHeadless.ts` / `resolveAntigravity.ts` / `accountPool.ts` / `antigravityQuota.ts`）** —— `runAntigravityHeadless` 增 `subcommand: 'usage'`（argv `usage --output-format stream-json`）；新增 `runAntigravityUsageProbe`：`cachedAntigravityVersion(cliPath) >= 1.5.22` 走子命令，版本未知或更旧仍回落 `-p /usage`；`cachedAntigravityVersion` 复用 `cliProbe` 已探测结果（零额外子进程，缓存随探针一起作废）；`AUTH_REQUIRED_OUTPUT_RE` 与 `classifyAntigravityAccountError` 增 `please sign in`，未登录立即收手。
+- **能力面与夹具** —— `ENGINE_CAPABILITIES.antigravity.fork` 由 `emulated` 升 `native`（锚点改名 `antigravity.fork`：原生分叉返回分支 id + 关闭父进程句柄；未广告返回 `null` 不发明 `session/fork`；服务端拒绝也返回 `null`）；`fixtures/fakeAgent.ts` 增 `fork` 行为（缺省按 1.5.22+ 广告 `fork: {}`、`fork: false` 不广告、`{ error }` 模拟拒绝）。
+
+**取证与晋级（同一写口）**
+
+- **模型退役适配** —— 服务端在 `1.5.23` 下线 `gemini-3.8-flash` / `gemini-4-argon`，基线夹具自报的 `modelId` 已无法复录：探针改 `gemini-4-hydrogen`，`test/snapshot/antigravity.replay.test.ts` 解除字面模型绑定（只断言 `modelId` 非空），`engineVersion` / `engineVersionSource=probe` 与结构层比对照旧。
+- **录制** —— 12 个正式场景（`approval` / `background` / `basic-turn` / `cancel` / `edit` / `plan` / `question` / `question-multi` / `resume` / `shell` / `shell-error` / `subagent`）+ `capability-probe` 在 slot-6 各录两遍，**方差 0**；`capability-probe` 证实 `forked: true`（原生分叉真实可用），`candidate-eval` 12/12 `drive=ok`。
+- **结构差异（审阅后接受）** —— 12 个正式场景各 2 处：`$.result.agentCapabilities.sessionCapabilities.fork` 与 `session_capabilities.fork`（能力位新增）；`edit` 另 4 处：`$.params.update.rawOutput` 由 `object` 变 `object|string`、`$.params.update.content[].content.{type,text}` 新增（1.5.23 在编辑后会补一次 `view_file` 校验步骤，卡片种类与终态不变）。
+- **S1b 复查（`required`，触发源 sideChannel 消失键 `antigravity.subagent.brain:thinking`）** —— 结论：`fork` 升 `native`；`thinking` 是 planner 转录的可选字段（子代理卡仍读 `token` / `tool_calls` / `content`，不依赖它）；`ENGINE_CAPABILITIES` 21 `unsupported` 与 1 `emulated`（`commandCatalog`）、`SUBAGENT_CARD_FIELDS.name`、`ENGINE_PARITY` 9 `waived`、`compact` unrecordable 全部维持原判。`engine-capability-evidence --check --engine antigravity`：`proven=0` / `unproven=3`（`totalTokens` / `totalDurationMs` / `totalToolUseCount`，基线已豁免）/ `contradiction=0`。
+- **原子晋级** —— `--promote --write --accept-structural-change … --accept-review … --accept-capability-audit …`：12 场景三件套刷新为 `1.5.23`（`evidenceSha256=de43908a…`）、`1.5.20` 全量归档 `test/snapshots/_archive/antigravity/1.5.20/`、台账 `1.5.20 → superseded` / `1.5.23 live(probation)`、`ENGINE_PROBATION_VERSIONS.antigravity = ['1.5.23']`（认证清单仍 `[]`，观察期轻提示）、覆盖总表 12 格同步；辅助探针 `capability-probe`（`1.5.12`）按纪律留 live 不归档。归档回滚 `1.5.12`/`1.5.13`/`1.5.14`/`1.5.17`/`1.5.18`/`1.5.19`/`1.5.20` 全通过 → `rollbackCompatible: true`；历史 wire 无 `session/fork` 帧，`wireCompatible: false` 如实记账。
+
+**验证**
+
+- 定向 `npx vitest run` **63 文件 / 1218 例全绿**（`src/main/engine/antigravity/`、`src/main/providers/antigravity/`、`SessionManager.antigravity` / `.antigravityHardening` / `.codexFork` / `.seedGate`、`engineCertification` 与 `engineCertification.snapshots`、`capability.anchors`、`antigravity.replay`、`journey` / `projectionParity` / `productionComposition.smoke`、`engineParity` / `engineCapabilities(.typecheck)`、`publicPipeline.antigravity`、`xagentAntigravityFailover`）。新增/扩写锚点：`antigravityAcp.test.ts`（`edit_file` / `write_file` 分类、多 hunk 聚合、无命令时 diff 预览、有命令时命令优先）、`antigravityProtocol.test.ts`（1.5.23 广告 `fork` 位）、`antigravityHeadless.test.ts`（`usage` 子命令 argv 与 `Please sign in` 立即收手）、`antigravityQuota.test.ts`（未登录分类）、`capability.anchors`（fork 正 / 负 / 拒绝三态）、`SessionManager.antigravity.test.ts`（原生 fork 落分支 `engineSessionId` 且不注入重放种子）。
+- 静态：`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；涉改 110 文件 `npx oxlint` 0 warning / 0 error；`engine:compat:guard`（107/107 基线）、`engine:lifecycle:guard`、`engine:onboard:inventory`、`engine:contract-binding`、`engine:fixture:privacy`（1722 夹具 0 敏感信息）、`privacy:guard`、`verify:artifacts`、`hooks-guard`、`check-reuse`、`arch-budget-guard`（新增越界 0）、`agents-md check`、`notes-guard`、`baseline-ratchet-guard` 通过；覆盖表 `--check --fail-on-drift`（covered=81 / extra=47 / legacy=1 / n/a=7 / unregisteredDrift=0，drift 4 均为并行会话在途）。按契约 417 **未跑全量**。
+- **待用户实测**：① 已跑过对话的 `antigravity` 会话点分叉 / 开 Sidechat → 分支直接继承引擎上下文并正常追问，源会话保持可继续、无整段种子重放；对从未发过消息的已关闭空会话点分叉 → 不报错也不唤醒空进程。② 让 `agy` 用 `edit_file` 改一个文件里的两处分散文本 → 审批卡显示文件与**两段** diff，确认后两处都落盘。③ 账号池刷新 → 已登录槽正常出 Gemini / Claude 额度，未登录槽快速转「需登录」（不卡 15s、不弹浏览器）。
+
+**关键文件**：`src/main/engine/antigravity/{AntigravityAdapter,antigravityAcp,antigravityAdapterInteractions,antigravityWireDecoder,antigravityHeadless,resolveAntigravity}.ts`、`src/main/engine/antigravity/dialect/wireParse.ts`、`src/main/engine/antigravity/fixtures/fakeAgent.ts`、`src/main/engine/session/sessionSwitchCoordinator.ts`、`src/main/providers/antigravity/{accountPool,antigravityQuota}.ts`、`src/shared/engineCapabilities.ts`、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/1.5.20/**`、`test/conformance/capability.anchors.test.ts`、`test/snapshot/antigravity.replay.test.ts`。
+
+**行为口诀**：**「能力位一解锁就别再守旧挂账 —— fork 走原生、失败才回落种子；同一次编辑的多段 hunk 是一张卡，别只留最后一段；额度有专用只读子命令就用它，版本未知才退回对话式」**。
 
 ## 行为口诀
 

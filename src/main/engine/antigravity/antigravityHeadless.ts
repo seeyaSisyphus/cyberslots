@@ -8,7 +8,13 @@ import { createStdioLineReader } from '../stdioLines';
 import { bucketsToBreakdown, usageFromBreakdown } from '../turnUsage';
 import { num, str } from './antigravityProtocol';
 import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
-import { antigravityCliMissingMessage, antigravitySpawnEnv, resolveAntigravityCli } from './resolveAntigravity';
+import {
+  antigravityCliMissingMessage,
+  antigravitySpawnEnv,
+  antigravityVersionAtLeast,
+  cachedAntigravityVersion,
+  resolveAntigravityCli,
+} from './resolveAntigravity';
 
 export interface AntigravityHeadlessStep {
   conversationId?: string;
@@ -41,6 +47,7 @@ export interface AntigravityHeadlessController {
 export interface AntigravityHeadlessOptions {
   cwd: string;
   prompt: string;
+  subcommand?: 'usage';
   conversationId?: string;
   modelId?: string;
   effort?: string;
@@ -68,10 +75,13 @@ function stepUsage(rawValue: unknown): UsageInfo | undefined {
 }
 
 /** agy 未登录时的 stderr 特征（见 runAntigravityHeadless 内的注释）。 */
-const AUTH_REQUIRED_OUTPUT_RE = /authentication required|waiting for authentication/i;
+const AUTH_REQUIRED_OUTPUT_RE = /authentication required|waiting for authentication|please sign in/i;
 
 export function runAntigravityHeadless(options: AntigravityHeadlessOptions): AntigravityHeadlessController {
-  const args = ['-p', options.prompt, '--output-format', 'stream-json', '--print-timeout', options.printTimeout ?? '30m', ...(options.extraArgs ?? [])];
+  const args =
+    options.subcommand === 'usage'
+      ? ['usage', '--output-format', 'stream-json', ...(options.extraArgs ?? [])]
+      : ['-p', options.prompt, '--output-format', 'stream-json', '--print-timeout', options.printTimeout ?? '30m', ...(options.extraArgs ?? [])];
   if (options.conversationId) args.push('--conversation', options.conversationId);
   if (options.modelId) args.push('--model', options.modelId);
   if (options.effort && /^claude/i.test(options.modelId ?? '') && !/thinking/i.test(options.modelId ?? '')) {
@@ -208,4 +218,21 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
       await awaitEngineTreeExit(child);
     },
   };
+}
+
+/**
+ * 查询 Antigravity 账户额度；若已知 CLI 版本 >= 1.5.22 则走专用只读子命令 `agy usage`，
+ * 否则兼容旧版 `agy -p /usage`。
+ */
+export function runAntigravityUsageProbe(
+  options: Omit<AntigravityHeadlessOptions, 'prompt' | 'subcommand' | 'printTimeout'>,
+): AntigravityHeadlessController {
+  const version = cachedAntigravityVersion(options.cliPath);
+  const useUsageSubcommand = Boolean(version && antigravityVersionAtLeast(version, '1.5.22'));
+  return runAntigravityHeadless({
+    ...options,
+    prompt: '/usage',
+    printTimeout: '15s',
+    ...(useUsageSubcommand ? { subcommand: 'usage' as const } : {}),
+  });
 }

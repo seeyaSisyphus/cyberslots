@@ -204,7 +204,7 @@ export class AntigravityInteractionCoordinator {
     const options = acpPermissionOptions(params.options);
     const requestId = str(params.toolCall.toolCallId) ?? `permission-${randomUUID()}`;
     const title = str(params.toolCall.title) ?? L('需要授权', 'Permission required');
-    const body = extractAcpPermissionBody(params.toolCall.rawInput);
+    const body = extractAcpPermissionBody(params.toolCall.rawInput, params.toolCall.content);
     const planText = this.host.core.planTextByTool.get(requestId);
     if (!this.host.isTurnActive()) this.host.adoptSelfResumedTurn('permission');
     const decision = planAcpPermission({

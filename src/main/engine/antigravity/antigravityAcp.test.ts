@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import type { UnifiedMessage } from '@shared/types';
 
 import { acpSubagentIsDetached, acpToolContent, acpToolKind, isInvokeSubagent, parseAntigravityChildToolCallId, reconcileAntigravityToolHistory, resolveAntigravityModelId } from './antigravityAcp';
+import { extractAcpPermissionBody } from './dialect/wireParse';
 
 const tool = (over: Record<string, unknown>): UnifiedMessage =>
   ({
@@ -150,5 +151,47 @@ describe('parseAntigravityChildToolCallId', () => {
     expect(parseAntigravityChildToolCallId(`${parentId}:call_123`, parentId)).toBeUndefined();
     expect(parseAntigravityChildToolCallId('call_123', parentId)).toBeUndefined();
     expect(parseAntigravityChildToolCallId('elicitation-1:0', parentId)).toBeUndefined();
+  });
+});
+
+describe('agy 1.5.22+ edit_file / write_file 多 hunk diff 与权限预览', () => {
+  it('acpToolKind 识别 edit_file 与 write_file', () => {
+    expect(acpToolKind(undefined, { name: 'edit_file' })).toBe('edit');
+    expect(acpToolKind(undefined, { name: 'write_file' })).toBe('edit');
+  });
+
+  it('acpToolContent 聚合同一路径的多段 diff hunk 且保留单 hunk 语义', () => {
+    const content = acpToolContent(
+      {
+        kind: 'edit',
+        content: [
+          { type: 'diff', path: '/tmp/a.txt', oldText: 'foo', newText: 'FOO' },
+          { type: 'diff', path: '/tmp/a.txt', oldText: 'baz', newText: 'BAZ' },
+        ],
+      },
+      { Edits: [{ Target: 'foo', Replacement: 'FOO' }, { Target: 'baz', Replacement: 'BAZ' }], Path: '/tmp/a.txt' },
+    );
+    expect(content).toMatchObject({
+      changeKind: 'modify',
+      diff: { path: '/tmp/a.txt', oldText: 'foo\nbaz', newText: 'FOO\nBAZ' },
+    });
+  });
+
+  it('extractAcpPermissionBody 在无 CommandLine 时从多 hunk diff content 提取授权预览', () => {
+    expect(
+      extractAcpPermissionBody(
+        { Edits: [{ Target: 'foo', Replacement: 'FOO' }], Path: '/tmp/a.txt' },
+        [
+          { type: 'diff', path: '/tmp/a.txt', oldText: 'foo', newText: 'FOO' },
+          { type: 'diff', path: '/tmp/a.txt', oldText: 'baz', newText: 'BAZ' },
+        ],
+      ),
+    ).toBe('/tmp/a.txt\n- foo\n+ FOO\n---\n/tmp/a.txt\n- baz\n+ BAZ');
+    expect(
+      extractAcpPermissionBody(
+        { CommandLine: 'git status' },
+        [{ type: 'diff', path: '/tmp/a.txt', oldText: 'a', newText: 'b' }],
+      ),
+    ).toBe('git status');
   });
 });

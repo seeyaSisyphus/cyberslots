@@ -12,7 +12,9 @@ import { isSwarmAuxiliaryMember } from '@shared/swarmRail';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import { log } from '../../log/logger';
+import { withDeadline } from '../../util/async';
 import { acpText } from '../acp/acpWire';
+import { compatAudit } from '../compatAudit';
 import { num, str } from './antigravityProtocol';
 import {
   acpRecordProp,
@@ -50,7 +52,7 @@ export function antigravityArg(
 
 const SUBAGENT_TOOL = /invoke_subagent|start_subagent|define_subagent|subagent/;
 const EXECUTE_TOOL = /run_command|send_command_input|command_status|notebook_execution/;
-const EDIT_TOOL = /write_to_file|replace_file_content|multi_replace_file_content|notebook_edit|sed_file/;
+const EDIT_TOOL = /write_to_file|replace_file_content|multi_replace_file_content|edit_file|write_file|notebook_edit|sed_file/;
 const READ_TOOL = /view_file|list_dir|grep_search|find_by_name|search_web|read_url_content|read_resource|list_resources|read_board/;
 const EXACT_SUBAGENT_TOOL = new RegExp(`^(?:${SUBAGENT_TOOL.source})$`);
 const EXACT_EXECUTE_TOOL = new RegExp(`^(?:${EXECUTE_TOOL.source})$`);
@@ -382,17 +384,40 @@ export function acpToolContent(
   const out: Parameters<typeof import('../toolCard').buildToolContent>[0] = {};
   const toolKind = acpToolKind(update.kind, rawInput, str(update.title), updateName);
   const content = Array.isArray(update.content) ? update.content as AcpToolCallContent[] : [];
+  let diffPath: string | undefined;
+  const oldHunks: string[] = [];
+  const newHunks: string[] = [];
+  let hasOldText = false;
+  let hasNewText = false;
   for (const rawItem of content) {
     const item = agyRecord(rawItem);
     if (!item || item.type !== 'diff') continue;
     const path = str(item.path);
-    if (path) {
-      out.diff = {
-        path,
-        ...(str(item.oldText) !== undefined ? { oldText: str(item.oldText) } : {}),
-        ...(str(item.newText) !== undefined ? { newText: str(item.newText) } : {}),
-      };
+    if (!path) continue;
+    if (diffPath !== undefined && diffPath !== path) {
+      oldHunks.length = 0;
+      newHunks.length = 0;
+      hasOldText = false;
+      hasNewText = false;
     }
+    diffPath = path;
+    const oldText = str(item.oldText);
+    const newText = str(item.newText);
+    if (oldText !== undefined) {
+      hasOldText = true;
+      oldHunks.push(oldText);
+    }
+    if (newText !== undefined) {
+      hasNewText = true;
+      newHunks.push(newText);
+    }
+  }
+  if (diffPath) {
+    out.diff = {
+      path: diffPath,
+      ...(hasOldText ? { oldText: oldHunks.join('\n') } : {}),
+      ...(hasNewText ? { newText: newHunks.join('\n') } : {}),
+    };
   }
   const output = acpToolOutputText(update);
   if (output) out.text = output;
@@ -404,7 +429,16 @@ export function acpToolContent(
   const exitCode = num(input.exitCode) ?? num(rawOutput?.exitCode) ?? num(rawOutput?.exit_code);
   if (exitCode !== undefined) out.exitCode = exitCode;
   if (typeof input.content === 'string' && !('old_string' in input)) out.changeKind = 'add';
-  else if ('old_string' in input || 'new_string' in input || 'oldText' in input) out.changeKind = 'modify';
+  else if (
+    'old_string' in input ||
+    'new_string' in input ||
+    'oldText' in input ||
+    'Edits' in input ||
+    'Target' in input ||
+    'Replacement' in input
+  ) {
+    out.changeKind = 'modify';
+  }
 
   // 任务书只在**确认是子代理卡**时捕获：普通命令的 `description` 是命令说明，
   // 不是派发任务书（把它当子代理证据会让命令卡永久逃过历史收敛）。
@@ -549,4 +583,48 @@ export async function resumeOrLoadAntigravitySession(input: {
     (result) => result.expectReplay,
   );
   return outcome.session;
+}
+
+/**
+ * Fork the active ACP session via `session/fork` when advertised (`agy >= 1.5.22`), closing
+ * the forked child handle in the parent ACP process so the branch resumes cleanly later.
+ */
+export async function forkAntigravitySession(input: {
+  connection: Pick<ClientSideConnection, 'unstable_forkSession' | 'closeSession'>;
+  params: AntigravitySessionParams & { sessionId: string };
+  preferNativeFork: boolean;
+  canCloseForkedChild: boolean;
+}): Promise<{ engineSessionId: string } | null> {
+  if (!input.preferNativeFork || typeof input.connection.unstable_forkSession !== 'function') {
+    return null;
+  }
+  try {
+    const forked = await withDeadline(
+      input.connection.unstable_forkSession(input.params),
+      30_000,
+      () => new Error('Antigravity session/fork timed out'),
+    );
+    const forkedId = str(forked.sessionId)?.trim();
+    if (!forkedId || forkedId === input.params.sessionId) return null;
+    if (input.canCloseForkedChild && typeof input.connection.closeSession === 'function') {
+      try {
+        await withDeadline(
+          input.connection.closeSession({ sessionId: forkedId }),
+          1_000,
+          () => new Error('Antigravity forked session/close timed out'),
+        );
+      } catch (closeError) {
+        log.debug('engine.antigravity', 'forked session close skipped', {
+          forkedId,
+          detail: closeError instanceof Error ? closeError.message : String(closeError),
+        });
+      }
+    }
+    return { engineSessionId: forkedId };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    compatAudit.record('antigravity', 'rejected-method', 'session/fork failed; falling back to seed', detail);
+    log.warn('engine.antigravity', 'session/fork rejected; falling back to seed', { detail });
+    return null;
+  }
 }

@@ -71,6 +71,20 @@ describe('antigravityProtocol', () => {
     ]);
   });
 
+  it('agy >= 1.5.22 initialize 广告 sessionCapabilities.fork 时识别 native fork', () => {
+    const parsed = parseAntigravityInitialize({
+      ...realInitialize,
+      agentCapabilities: {
+        ...realInitialize.agentCapabilities,
+        sessionCapabilities: { ...realInitialize.agentCapabilities.sessionCapabilities, fork: {} },
+        session_capabilities: { ...realInitialize.agentCapabilities.session_capabilities, fork: {} },
+      },
+      agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+    });
+    expect(parsed.agentVersion).toBe('1.5.23');
+    expect(parsed.capabilities.sessions.fork).toBe(true);
+  });
+
   it('snake_case 能力别名与 camelCase 同义', () => {
     const parsed = parseAntigravityInitialize({
       protocolVersion: 1,

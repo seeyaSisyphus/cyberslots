@@ -1378,10 +1378,9 @@ export const ENGINE_CAPABILITIES = {
       'agy ACP 无 steer 注入面；session/cancel 只能整回合中止，不能按 messageId 撤回',
       '引导中行不显示撤回图标；只能整回合停止',
     ),
-    fork: E(
-      'SessionManager.forkSession：agy 1.5.3 未广告 session/fork，走 historySeed 文本重放',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 adapter.fork（initialize 未广告 fork）' },
-      { file: 'src/main/engine/SessionManager.seedGate.test.ts', title: '★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍' },
+    fork: N(
+      'test/conformance/capability.anchors.test.ts',
+      'antigravity.fork：ACP session/fork 返回分支 sessionId 并关闭父进程句柄；未广告时返回 null 回落种子',
     ),
     compact: U(
       'agy ACP 没有 compact 方法与压缩结果/水位回流契约；按用户决策不再经 headless /compact 补齐（docs/features/04-features/04-340-antigravity-acp-boundary.md）',

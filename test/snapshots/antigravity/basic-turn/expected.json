@@ -20,15 +20,12 @@
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator",
         "gemini-pro-orchestrator-argon",
-        "gemini-3.8-flash",
         "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b-medium"
+        "claude-sonnet-5-5"
       ],
       "current": "gemini-4-neon",
       "type": "models.update"
@@ -58,17 +55,14 @@
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator",
         "gemini-pro-orchestrator-argon",
-        "gemini-3.8-flash",
         "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b-medium"
+        "claude-sonnet-5-5"
       ],
-      "current": "gemini-3.8-flash",
+      "current": "gemini-4-hydrogen",
       "type": "models.update"
     },
     {
@@ -79,7 +73,7 @@
         "xhigh"
       ],
       "current": "high",
-      "model": "gemini-3.8-flash",
+      "model": "gemini-4-hydrogen",
       "type": "thinking.update"
     },
     {
@@ -113,27 +107,25 @@
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator",
         "gemini-pro-orchestrator-argon",
-        "gemini-3.8-flash",
         "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b-medium"
+        "claude-sonnet-5-5"
       ],
-      "current": "gemini-3.8-flash",
+      "current": "gemini-4-hydrogen",
       "type": "models.update"
     },
     {
       "available": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "current": "high",
-      "model": "gemini-3.8-flash",
+      "model": "gemini-4-hydrogen",
       "type": "thinking.update"
     },
     {
@@ -150,27 +142,25 @@
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
         "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator",
         "gemini-pro-orchestrator-argon",
-        "gemini-3.8-flash",
         "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "gpt-oss-120b-medium"
+        "claude-sonnet-5-5"
       ],
-      "current": "gemini-3.8-flash",
+      "current": "gemini-4-hydrogen",
       "type": "models.update"
     },
     {
       "available": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
       "current": "high",
-      "model": "gemini-3.8-flash",
+      "model": "gemini-4-hydrogen",
       "type": "thinking.update"
     },
     {
@@ -188,6 +178,10 @@
       "type": "commands.update"
     },
     {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
       "size": 1048576,
       "type": "usage.update",
       "used": 0
@@ -197,12 +191,8 @@
       "type": "commands.update"
     },
     {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
       "patch": {
-        "title": "<text:length=36>"
+        "title": "<text:length=30>"
       },
       "type": "session.meta"
     },
@@ -214,16 +204,16 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15637
+      "used": 15775
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15637
+      "used": 15775
     },
     {
       "backgroundPending": false,
-      "resolvedModel": "gemini-3.8-flash",
+      "resolvedModel": "gemini-4-hydrogen",
       "stopReason": "end_turn",
       "turnId": 1,
       "type": "turn.ended",
@@ -233,15 +223,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 15597,
-            "outputTokens": 40
+            "inputTokens": 15736,
+            "outputTokens": 39
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 15637,
-        "inputTokens": 15597,
-        "outputTokens": 40,
-        "totalTokens": 15637
+        "contextUsed": 15775,
+        "inputTokens": 15736,
+        "outputTokens": 39,
+        "totalTokens": 15775
       }
     },
     {
@@ -260,8 +250,8 @@
       "backgroundPending": false,
       "engine": "antigravity",
       "kind": "turn_end",
-      "modelId": "gemini-3.8-flash",
-      "resolvedModel": "gemini-3.8-flash",
+      "modelId": "gemini-4-hydrogen",
+      "resolvedModel": "gemini-4-hydrogen",
       "stopReason": "end_turn",
       "turnId": 1,
       "usage": {
@@ -270,15 +260,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 15597,
-            "outputTokens": 40
+            "inputTokens": 15736,
+            "outputTokens": 39
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 15637,
-        "inputTokens": 15597,
-        "outputTokens": 40,
-        "totalTokens": 15637
+        "contextUsed": 15775,
+        "inputTokens": 15736,
+        "outputTokens": 39,
+        "totalTokens": 15775
       }
     }
   ],
@@ -334,7 +324,7 @@
         "jsonrpc": "2.0",
         "method": "session/set_model",
         "params": {
-          "modelId": "gemini-3.8-flash",
+          "modelId": "gemini-4-hydrogen",
           "sessionId": "<uuid>"
         }
       },

@@ -69,6 +69,8 @@ export interface FakeAgentBehavior {
   replayOnLoad?: boolean;
   /** 模拟未提供 mode 配置的旧版/降级 ACP 会话。 */
   omitMode?: boolean;
+  /** 模拟 `session/fork` 能力与响应（默认按 `agy >= 1.5.22` 广告 `fork: {}`；传 `false` 模拟旧版未广告）。 */
+  fork?: false | { forkedSessionId?: string; error?: string };
   /** 模拟 agy 1.5.8 在模型或思考档变化后推送上下文水位与可选费用。 */
   usageOnConfigChange?: { used: number; size: number; cost?: { amount: number; currency: string } };
 }
@@ -84,6 +86,21 @@ export function fakeAgentSource(logPath: string, behavior: FakeAgentBehavior): s
     },
     configOptions: behavior.omitMode ? configOptions.filter((option) => option.id !== 'mode') : configOptions,
   };
+  const initPayload =
+    behavior.fork === false
+      ? initialize
+      : {
+          ...initialize,
+          agentCapabilities: {
+            ...initialize.agentCapabilities,
+            sessionCapabilities: {
+              ...initialize.agentCapabilities.sessionCapabilities,
+              fork: {},
+            },
+          },
+        };
+  const forkConfig = behavior.fork && typeof behavior.fork === 'object' ? behavior.fork : {};
+  const forkedSessionId = forkConfig.forkedSessionId ?? 'session-forked';
   return `
 const fs = require('node:fs');
 const logPath = ${JSON.stringify(logPath)};
@@ -108,7 +125,7 @@ process.stdin.on('data', (chunk) => {
     const message = JSON.parse(line);
     record(message);
     ${behavior.responseHandler ?? ''}
-    if (message.method === 'initialize') { result(message.id, ${JSON.stringify(initialize)}); continue; }
+    if (message.method === 'initialize') { result(message.id, ${JSON.stringify(initPayload)}); continue; }
     if (message.method === 'session/new') {
       result(message.id, state);
       update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact now' }, { name: 'goal', description: 'Run a goal' }] });
@@ -144,6 +161,12 @@ process.stdin.on('data', (chunk) => {
       promptCount += 1;
       lastPromptId = message.id;
       ${behavior.promptHandler}
+      continue;
+    }
+    if (message.method === 'session/fork') {
+      ${forkConfig.error
+        ? `send({ jsonrpc: '2.0', id: message.id, error: { code: -32002, message: ${JSON.stringify(forkConfig.error)} } });`
+        : `result(message.id, { ...state, sessionId: ${JSON.stringify(forkedSessionId)} });`}
       continue;
     }
     if (message.method === 'session/close') { result(message.id, {}); continue; }

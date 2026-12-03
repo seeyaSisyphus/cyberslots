@@ -28,7 +28,7 @@ export class AntigravityUsageError extends Error {
 }
 
 export function classifyAntigravityAccountError(message: string): 'auth-required' | 'restricted' | 'unavailable' {
-  if (/authentication (?:required|failed)|not signed in|login required|invalid_grant/i.test(message)) return 'auth-required';
+  if (/authentication (?:required|failed)|not signed in|login required|please sign in|invalid_grant/i.test(message)) return 'auth-required';
   if (/terms of service|\bToS\b|suspended|blocked account|\b403\b/i.test(message)) return 'restricted';
   return 'unavailable';
 }

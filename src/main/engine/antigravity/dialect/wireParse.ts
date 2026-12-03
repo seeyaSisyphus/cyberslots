@@ -22,12 +22,25 @@ export function parseAgyJsonRecord(raw: string): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-/** 从 ACP request_permission rawInput 提取命令/描述摘要，收敛在 dialect 边界内。 */
-export function extractAcpPermissionBody(rawInput: unknown): string | undefined {
-  if (!isRecord(rawInput)) return undefined;
-  for (const key of ['CommandLine', 'command', 'description'] as const) {
-    const v = rawInput[key];
-    if (typeof v === 'string' && v.length > 0) return v;
+/** 从 ACP request_permission 提取命令/描述摘要或 diff 预览，收敛在 dialect 边界内。 */
+export function extractAcpPermissionBody(rawInput: unknown, content?: unknown): string | undefined {
+  if (isRecord(rawInput)) {
+    for (const key of ['CommandLine', 'command', 'description'] as const) {
+      const v = rawInput[key];
+      if (typeof v === 'string' && v.length > 0) return v;
+    }
   }
-  return undefined;
+  if (!Array.isArray(content)) return undefined;
+  const previews: string[] = [];
+  for (const item of content) {
+    if (!isRecord(item) || item.type !== 'diff') continue;
+    const path = typeof item.path === 'string' ? item.path : '';
+    const oldText = typeof item.oldText === 'string' ? item.oldText : '';
+    const newText = typeof item.newText === 'string' ? item.newText : '';
+    if (!path && !oldText && !newText) continue;
+    const header = path ? `${path}\n` : '';
+    const body = oldText ? `- ${oldText}\n+ ${newText}` : `+ ${newText}`;
+    previews.push(`${header}${body}`);
+  }
+  return previews.length > 0 ? previews.join('\n---\n') : undefined;
 }

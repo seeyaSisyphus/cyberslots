@@ -1,0 +1,19 @@
+{
+  "description": "antigravity question-multi: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "1.5.20",
+  "protocolGen": "antigravity.acp.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-30T15:30:58.249Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "antigravity.acp",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "modelId": "gemini-3.8-flash"
+}

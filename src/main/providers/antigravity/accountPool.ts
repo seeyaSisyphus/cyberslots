@@ -54,7 +54,7 @@ import {
   type AccountFailoverHost,
 } from './accountFailover';
 import { startAntigravityLogin, type AntigravityLoginProcess } from './accountLogin';
-import { runAntigravityHeadless, type AntigravityHeadlessController } from '../../engine/antigravity/antigravityHeadless';
+import { runAntigravityUsageProbe, type AntigravityHeadlessController } from '../../engine/antigravity/antigravityHeadless';
 import {
   antigravityChannelForModel,
   antigravityQuotaStatus,
@@ -77,7 +77,11 @@ import {
   pruneAntigravityCatalogSlots,
 } from '../../engine/antigravity/antigravityCatalog';
 import { antigravityDiagnostic as diagnostic } from '../../engine/antigravity/antigravityProtocol';
-import { antigravityCliMissing, antigravityCliMissingMessage, invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
+import {
+  antigravityCliMissing,
+  antigravityCliMissingMessage,
+  invalidateAntigravityCliPresence,
+} from '../../engine/antigravity/resolveAntigravity';
 import type {
   AntigravityBalancedSlotOptions,
   AntigravityCredentialProvider,
@@ -1279,12 +1283,10 @@ export class AntigravityAccountPool {
     mkdirSync(this.options.rootDir, { recursive: true, mode: 0o700 });
     const account = this.account(slot);
     const probeStartedAtMs = Date.now();
-    const controller = runAntigravityHeadless({
+    const controller = runAntigravityUsageProbe({
       cwd: this.options.rootDir,
-      prompt: '/usage',
       cliPath: this.options.cliPath,
       env: account.env,
-      printTimeout: '15s',
     });
     this.usageChildren.set(slot, controller);
     const result = await withDeadline(controller.result, 20_000, () => {

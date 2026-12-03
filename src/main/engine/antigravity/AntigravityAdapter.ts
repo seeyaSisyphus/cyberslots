@@ -47,6 +47,7 @@ import type {
   ContextWindowAware,
   DialectCensusAware,
   EngineAdapter,
+  Forkable,
   PromptPreparable,
 } from '../EngineAdapter';
 import {
@@ -76,6 +77,7 @@ import {
 import { acpConfigValues as configValues, acpToolStatus } from '../acp/acpWire';
 import {
   acpToolOutputText,
+  forkAntigravitySession,
   parseAntigravityChildToolCallId,
   resolveAntigravityModelId,
   resumeOrLoadAntigravitySession,
@@ -240,7 +242,7 @@ export interface AntigravityAdapterOptions {
 export { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE };
 
 export class AntigravityAdapter
-  implements EngineAdapter, CommandCatalogAware, ContextWindowAware, PromptPreparable, DialectCensusAware
+  implements EngineAdapter, Forkable, CommandCatalogAware, ContextWindowAware, PromptPreparable, DialectCensusAware
 {
   readonly commandsReady: Promise<void>;
   readonly dialectCensus = new DialectCensusTracker('antigravity');
@@ -253,6 +255,7 @@ export class AntigravityAdapter
   private detectedCliVersion: string | undefined;
   private nativeResumeSessions = false;
   private nativeCloseSessions = false;
+  private nativeForkSessions = false;
   private models: string[] = [];
   private model: string;
   private permissionMode: PermissionMode;
@@ -924,6 +927,7 @@ export class AntigravityAdapter
     this.initializeSystemPrompt = capabilities.systemPromptAppend;
     this.nativeResumeSessions = capabilities.sessions.resume;
     this.nativeCloseSessions = capabilities.sessions.close;
+    this.nativeForkSessions = capabilities.sessions.fork;
   }
 
   private suppressPostCancel(): void {
@@ -1483,6 +1487,16 @@ export class AntigravityAdapter
     const usage = this.backgroundUsage.finish();
     this.backgroundUsage.reset();
     return usage;
+  }
+
+  async fork(): Promise<{ engineSessionId: string } | null> {
+    if (!this.started || this.disposed || !this.process || !this.sessionId) return null;
+    return forkAntigravitySession({
+      connection: this.connection(),
+      params: { ...this.sessionParams(), sessionId: this.sessionId },
+      preferNativeFork: this.nativeForkSessions,
+      canCloseForkedChild: this.nativeCloseSessions,
+    });
   }
 
   async dispose(): Promise<void> {

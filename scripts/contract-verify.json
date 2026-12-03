@@ -4399,6 +4399,19 @@
         "src/renderer/src/components/workspace/WorkspacePanel.tsx",
         "src/renderer/src/components/workspace/FilePreview.tsx"
       ]
+    },
+    "763": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/capability.anchors.test.ts",
+        "src/main/engine/SessionManager.antigravity.test.ts",
+        "src/main/engine/antigravity/antigravityAcp.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/antigravity/antigravityAcp.ts",
+        "src/main/engine/antigravity/AntigravityAdapter.ts",
+        "src/main/engine/session/sessionSwitchCoordinator.ts"
+      ]
     }
   }
 }

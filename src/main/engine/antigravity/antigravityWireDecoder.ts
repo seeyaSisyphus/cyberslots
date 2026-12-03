@@ -28,7 +28,7 @@ import {
 } from '../ir';
 import type { buildToolContent } from '../toolCard';
 import { str } from './antigravityProtocol';
-import { agyRecord } from './dialect/wireParse';
+import { agyRecord, extractAcpPermissionBody } from './dialect/wireParse';
 import { ANTIGRAVITY_ACP_METHOD_CATALOG, ANTIGRAVITY_SESSION_UPDATE_CATALOG } from './dialect';
 import { buildAntigravityToolPatch, type ToolPatchInput, type ToolPatchResult } from './antigravityToolPatch';
 import { buildAntigravityTurnEnd, type AntigravityTurnEndInput } from './antigravityTurnEnd';
@@ -238,6 +238,7 @@ export function decodeAntigravityWireEnvelope(
     const toolCall = agyRecord(msgParams.toolCall) ?? {};
     const requestId = str(toolCall.toolCallId) ?? 'permission-1';
     const title = str(toolCall.title) ?? str(toolCall.name) ?? 'Permission required';
+    const body = extractAcpPermissionBody(toolCall.rawInput, toolCall.content);
     const rawOpts = Array.isArray(msgParams.options) ? msgParams.options : [];
     const options: PermissionOptionView[] = rawOpts
       .map((o) => agyRecord(o))
@@ -253,6 +254,7 @@ export function decodeAntigravityWireEnvelope(
         turnId,
         requestId,
         title,
+        ...(body === undefined ? {} : { body }),
         toolCallId: requestId,
         options,
       }),

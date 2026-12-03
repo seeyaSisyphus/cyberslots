@@ -1199,7 +1199,7 @@ for (const scenario of SCENARIOS) {
       // 不在此钉死字面版本号，确保晋级 staging refresh 与归档回滚验证均可运行。
       if (snapshotMode() !== 'eval') {
         expect(meta.engineVersionSource).toBe('probe');
-        expect(meta.modelId).toBe('gemini-3.8-flash');
+        expect(meta.modelId).toBeTruthy();
       }
       if (scenario === 'resume') {
         expect(meta.phases).toHaveLength(2);

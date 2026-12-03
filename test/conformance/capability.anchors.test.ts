@@ -2162,10 +2162,26 @@ describe('锚点 · antigravity（ACP）', () => {
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
   });
 
-  it('antigravity 负锚点：不实现 adapter.fork（initialize 未广告 fork）', async () => {
+  it('antigravity.fork：ACP session/fork 返回分支 sessionId 并关闭父进程句柄；未广告时返回 null 回落种子', async () => {
     const h = agy({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
     await h.adapter.start();
-    expect(Reflect.get(h.adapter, 'fork')).toBeUndefined();
+    const forked = await h.adapter.fork();
+    expect(forked).toEqual({ engineSessionId: 'session-forked' });
+    const forkReq = h.requests().find((message) => message.method === 'session/fork');
+    expect(forkReq?.params).toMatchObject({ sessionId: 'session-new' });
+    const closeForkReq = h.requests().find(
+      (message) => message.method === 'session/close' && (message.params as { sessionId?: string } | undefined)?.sessionId === 'session-forked',
+    );
+    expect(closeForkReq).toBeDefined();
+
+    const older = agy({ fork: false, promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
+    await older.adapter.start();
+    expect(await older.adapter.fork()).toBeNull();
+    expect(older.requests().some((message) => message.method === 'session/fork')).toBe(false);
+
+    const rejected = agy({ fork: { error: 'Session not found' }, promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
+    await rejected.adapter.start();
+    expect(await rejected.adapter.fork()).toBeNull();
   });
 
   it('antigravity 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）', async () => {

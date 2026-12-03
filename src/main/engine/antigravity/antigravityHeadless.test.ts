@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -90,5 +90,30 @@ describe('antigravityHeadless · 未登录快速收手', () => {
     );
     const controller = runAntigravityHeadless({ cwd: dir, prompt: '/usage', cliPath: script, env: process.env });
     await expect(controller.result).rejects.toThrow(/without result|code=2/);
+  });
+
+  it('stderr 报 Please sign in（agy usage 未登录）→ 立刻中止并返回 auth 错误', async () => {
+    const dir = tempDir();
+    const logPath = join(dir, 'argv.jsonl');
+    const script = writeHeadlessScript(
+      dir,
+      `
+        process.stderr.write('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\\n');
+        process.exit(1);
+      `,
+      'headless-usage-signout.cjs',
+      logPath,
+    );
+    const controller = runAntigravityHeadless({
+      cwd: dir,
+      prompt: '/usage',
+      subcommand: 'usage',
+      cliPath: script,
+      env: process.env,
+    });
+    const result = await controller.result;
+    expect(result).toMatchObject({ status: 'ERROR', error: 'authentication required' });
+    const argv = JSON.parse(readFileSync(logPath, 'utf8').trim()) as string[];
+    expect(argv).toEqual(['usage', '--output-format', 'stream-json']);
   });
 });

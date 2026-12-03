@@ -169,3 +169,20 @@
 **待用户实测** —— 设置 → 引擎 → Antigravity（≥ 6 槽让账号组出现内层滚动）：把页面滚到最后一个已登录槽贴住视窗底缘 → 点 `⋯` →「退出登录」（或「移除槽位」）。期望列表 / 页面自动平滑下滚，确认框与「取消 / 确认退出」按钮完整进入可视区；对已在视窗中部的槽位做同样动作时页面不乱跳。
 
 **行为口诀**：**「就地长出来的框，自己滚进视野 —— 只滚容器不惊动祖先，已经在看得见的地方就别乱动」**。
+
+## 2026-12-03：额度探测改走专用只读 `agy usage`（未登录文案 `Please sign in` 识别）
+
+**判据：功能设计遗漏（非纯代码 bug）**。额度探测自接入起只按「对话式查询」规划 —— 固定 `agy -p /usage --output-format stream-json --print-timeout 15s`，把额度查询塞进对话通道。`agy 1.5.22+` 提供了专用只读子命令 `agy usage`（实测 `--output-format stream-json` 约 6.7–7.0s，与 `-p /usage` 相当但不占对话通道），另有一处同轮失效：未登录文案从 `authentication required` 变为 `Please sign in …`，旧正则不认 ⇒ 要等满 15s 才按超时收手（极端情况已进入上游的浏览器授权等待）。
+
+**改法**
+
+- **子命令与版本门（`src/main/engine/antigravity/antigravityHeadless.ts`）** —— `AntigravityHeadlessOptions` 增 `subcommand?: 'usage'`，命中时 argv 为 `usage --output-format stream-json`（不带 `-p` / `--print-timeout`）；新增 `runAntigravityUsageProbe`：`cachedAntigravityVersion(cliPath) >= 1.5.22` 走子命令，**版本未知或更旧仍回落 `-p /usage`**（不猜版本、不假设新开关存在）。
+- **零成本版本读（`src/main/engine/antigravity/resolveAntigravity.ts`）** —— 新增 `cachedAntigravityVersion(cliPath)`：按 `cliPath` 复用 `cliProbe` 已探测结果，随探针缓存一起作废；`probeAntigravityVersion(.Async)` 落盘时顺带记入该表，额度刷新不再为取版本多起一个子进程。
+- **未登录快收手（同上 + `src/main/providers/antigravity/antigravityQuota.ts`）** —— `AUTH_REQUIRED_OUTPUT_RE` 与 `classifyAntigravityAccountError` 增 `please sign in`，stderr 一出现即杀进程树并按 `auth-required` 归类（沿用既有粘性锁号与 60s 刷新地板纪律，见 2026-11-12 小节）。
+- **调用点（`src/main/providers/antigravity/accountPool.ts`）** —— `fetchUsage` 由 `runAntigravityHeadless({ prompt: '/usage', … })` 改调 `runAntigravityUsageProbe({ … })`，`printTimeout` / `prompt` 不再由调用方写死。
+
+**验证** —— 定向 `npx vitest run src/main/engine/antigravity/antigravityHeadless.test.ts src/main/providers/antigravity/antigravityQuota.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/engine/SessionManager.antigravity.test.ts` 覆盖：`usage` 子命令 argv 精确为 `['usage','--output-format','stream-json']`、`Please sign in` 立即中止并归类 `auth-required`、账号池探测路径与切号交接仍走同一探针（含 `usage-home.jsonl` 记录）。同批全套定向 **63 文件 / 1218 例全绿**、`npm run typecheck` 四段 exit 0、涉改 110 文件 `oxlint` 0 warning / 0 error；按契约 417 **未跑全量**。详见 [04-342](04-342-antigravity-acp-boundary.md) §34。
+
+**待用户实测** —— 设置 → 引擎 → Antigravity：点刷新，已登录槽正常显示 Gemini / Claude 双通道额度；未登录槽迅速转为「需登录」，不再卡满 15 秒，也不再周期性弹出浏览器授权页。
+
+**行为口诀**：**「额度是只读查询，有专用子命令就别塞进对话通道；版本不知道就退回老开关，未登录信号一出现立刻收手」**。
