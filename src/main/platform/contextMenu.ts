@@ -45,15 +45,21 @@ const SCOPE = 'platform.contextMenu';
 
 /** 后端装配是否已完成（进程内幂等）。 */
 let assembled = false;
+/** 仅测试：环境覆写（让跨平台门面单测可在非 Linux 宿主验证 Linux 映射）。 */
+let testEnvOverride: Partial<ContextMenuEnv> | undefined;
+
+function resolvedContextMenuEnv(): ContextMenuEnv {
+  return testEnvOverride ? { ...currentContextMenuEnv(), ...testEnvOverride } : currentContextMenuEnv();
+}
 
 /** 无集成面平台的固定状态（`supported: false`，UI 显示「本平台不支持」）。 */
-function unsupportedStatus(currentPath: string): ContextMenuStatus {
+function unsupportedStatus(currentPath: string, env: ContextMenuEnv): ContextMenuStatus {
   return {
     supported: false,
     enabled: false,
     pathMismatch: false,
     currentPath,
-    platform: process.platform,
+    platform: env.platform ?? (env.isLinux ? 'linux' : process.platform),
   };
 }
 
@@ -82,10 +88,10 @@ export function assembleContextMenuBackends(env?: ContextMenuEnv): void {
 
 /** 当前生效的后端（可能为 null：平台无集成面）。 */
 export async function activeContextMenuBackend(lang: string): Promise<ContextMenuBackend | null> {
-  assembleContextMenuBackends();
+  const env = resolvedContextMenuEnv();
+  assembleContextMenuBackends(env);
   const candidates = registeredContextMenuBackends().filter((b) => b.supported());
   if (candidates.length === 0) return null;
-  const env = currentContextMenuEnv();
   return pickContextMenuBackend(candidates, env.desktopEnv, lang);
 }
 
@@ -116,7 +122,7 @@ function project(
     currentPath: status.currentPath ?? command?.execPath ?? env.execPath,
     ...(status.queryFailed ? { queryFailed: true } : {}),
     ...(status.readOnly ? { readOnly: true } : {}),
-    platform: process.platform,
+    platform: env.platform ?? (env.isLinux ? 'linux' : process.platform),
     ...(backend ? { backendId: backend.id, backendLabel: backend.displayName(lang) } : {}),
   };
 }
@@ -131,10 +137,10 @@ export async function getContextMenuStatus(
   preferredEnabled?: boolean,
   lang = 'zh',
 ): Promise<ContextMenuStatus> {
-  const env = currentContextMenuEnv();
+  const env = resolvedContextMenuEnv();
   const backend = await activeContextMenuBackend(lang);
   if (!backend) {
-    return unsupportedStatus(launchCommandFor(env)?.execPath ?? env.execPath);
+    return unsupportedStatus(launchCommandFor(env)?.execPath ?? env.execPath, env);
   }
   try {
     const status = await backend.probeStatus(preferredEnabled === true, lang);
@@ -153,10 +159,10 @@ export async function enableContextMenu(
   label?: string,
   lang = 'zh',
 ): Promise<{ success: boolean; error?: string }> {
-  const env = currentContextMenuEnv();
+  const env = resolvedContextMenuEnv();
   const backend = await activeContextMenuBackend(lang);
   if (!backend) {
-    return { success: false, error: `Platform not supported: ${process.platform}` };
+    return { success: false, error: `Platform not supported: ${env.platform ?? process.platform}` };
   }
   void label; // 文案由内核统一给（`defaultContextMenuLabel`），保留参数仅为兼容旧调用点。
   const res = await backend.enable(lang);
@@ -168,9 +174,10 @@ export async function enableContextMenu(
 
 /** 注销系统右键菜单（按当前生效后端）。 */
 export async function disableContextMenu(lang = 'zh'): Promise<{ success: boolean; error?: string }> {
+  const env = resolvedContextMenuEnv();
   const backend = await activeContextMenuBackend(lang);
   if (!backend) {
-    return { success: false, error: `Platform not supported: ${process.platform}` };
+    return { success: false, error: `Platform not supported: ${env.platform ?? process.platform}` };
   }
   const res = await backend.disable();
   if (res.success) {
@@ -198,7 +205,7 @@ export async function ensureContextMenuRegistration(
 ): Promise<void> {
   if (!preferredEnabled) return;
   try {
-    const env = currentContextMenuEnv();
+    const env = resolvedContextMenuEnv();
     const backend = await activeContextMenuBackend(lang);
     if (!backend) return;
     const status = await backend.probeStatus(true, lang);
@@ -228,6 +235,10 @@ export async function ensureContextMenuRegistration(
 /** 仅测试：解析后端 id（断言门面按桌面环境选中了正确的后端）。 */
 export function contextMenuBackendById(id: string): ContextMenuBackend | undefined {
   return getContextMenuBackend(id);
+}
+
+export function __setContextMenuEnvForTest(override?: Partial<ContextMenuEnv>): void {
+  testEnvOverride = override;
 }
 
 /**

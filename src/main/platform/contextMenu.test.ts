@@ -33,6 +33,7 @@ vi.mock('electron', () => ({
 
 import {
   __resetContextMenuAssemblyForTest,
+  __setContextMenuEnvForTest,
   contextMenuBackendById,
   disableContextMenu,
   enableContextMenu,
@@ -58,7 +59,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  __setContextMenuEnvForTest(undefined);
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   delete process.env.APPIMAGE;
   delete process.env.XDG_CURRENT_DESKTOP;
 });
@@ -95,6 +97,11 @@ describe('contextMenu platform registrar', () => {
 });
 
 describe('门面 · 桌面环境 → 后端映射', () => {
+  beforeEach(() => {
+    __setContextMenuEnvForTest({ isLinux: true, platform: 'linux' });
+    __resetContextMenuAssemblyForTest();
+  });
+
   it('XFCE → Thunar 后端（含 platform/backendLabel 投影）', async () => {
     const status = await getContextMenuStatus(false, 'zh');
     expect(status.supported).toBe(true);
@@ -131,6 +138,11 @@ describe('门面 · 桌面环境 → 后端映射', () => {
 });
 
 describe('门面 · 端到端开关与自愈', () => {
+  beforeEach(() => {
+    __setContextMenuEnvForTest({ isLinux: true, platform: 'linux' });
+    __resetContextMenuAssemblyForTest();
+  });
+
   it('enable → 状态如实 → disable', async () => {
     const enabled = await enableContextMenu(undefined, 'zh');
     expect(enabled.success).toBe(true);
