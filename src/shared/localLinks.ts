@@ -340,6 +340,51 @@ export function isEngineArtifactPath(rawPath: string): boolean {
   return extractEngineArtifactRoot(rawPath) !== null;
 }
 
+/** 按 baseFilePath 所在目录拼接相对路径，并安全折叠 `.` / `..`（不越过盘根或 POSIX 根）。 */
+function joinNormalizedPath(baseFilePath: string, relPath: string): string {
+  const cleanBase = baseFilePath.trim();
+  const sep: '/' | '\\' = cleanBase.includes('\\') && !cleanBase.startsWith('/') ? '\\' : '/';
+  const lastSlash = Math.max(cleanBase.lastIndexOf('/'), cleanBase.lastIndexOf('\\'));
+  const dir = lastSlash > 0 ? cleanBase.slice(0, lastSlash) : lastSlash === 0 ? cleanBase[0]! : '';
+  const combined = dir ? (dir === '/' || dir === '\\' ? `${dir}${relPath}` : `${dir}${sep}${relPath}`) : relPath;
+  const unified = combined.replace(/[\\/]+/g, '/');
+  const posixAbs = unified.startsWith('/');
+  const winDriveMatch = /^([A-Za-z]:)(?:\/(.*))?$/.exec(unified);
+  const uncMatch = !posixAbs && !winDriveMatch && cleanBase.startsWith('\\\\') ? /^\/\/([^/]+\/[^/]+)(?:\/(.*))?$/.exec(unified) : null;
+
+  let prefix = '';
+  let body = unified;
+  let absolute = posixAbs;
+  if (winDriveMatch) {
+    prefix = winDriveMatch[1]!;
+    body = winDriveMatch[2] ?? '';
+    absolute = true;
+  } else if (uncMatch) {
+    prefix = `${sep}${sep}${uncMatch[1]!.replace(/\//g, sep)}`;
+    body = uncMatch[2] ?? '';
+    absolute = true;
+  } else if (posixAbs) {
+    prefix = '';
+    body = unified.slice(1);
+  }
+
+  const parts: string[] = [];
+  for (const part of body.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+      else if (!absolute) parts.push('..');
+      continue;
+    }
+    parts.push(part);
+  }
+
+  if (winDriveMatch) return `${prefix}${sep}${parts.join(sep)}`;
+  if (uncMatch) return parts.length ? `${prefix}${sep}${parts.join(sep)}` : prefix;
+  if (posixAbs) return `/${parts.join('/')}`;
+  return parts.join(sep);
+}
+
 /**
  * 外部文档（如引擎 `brain/<id>/plan.md`）内部包含相对链接（`./walkthrough.md`）时，
  * 按当前文档所在目录拼装为同风格绝对路径；已是绝对路径时原样返回。
@@ -350,10 +395,118 @@ export function resolveRelativeSiblingPath(baseFilePath: string, targetPath: str
   if (!cleanTarget || ABS_PATH_RE.test(cleanTarget) || !ABS_PATH_RE.test(cleanBase)) return targetPath;
   const parsed = parseLocalFileHref(cleanTarget);
   if (!parsed || ABS_PATH_RE.test(parsed.path)) return targetPath;
-  const sep = cleanBase.includes('\\') && !cleanBase.startsWith('/') ? '\\' : '/';
-  const dir = cleanBase.replace(/[\\/][^\\/]*$/, '');
-  const rel = parsed.path.replace(/^\.[\\/]+/, '');
-  return `${dir}${sep}${rel}${parsed.suffix ?? ''}${formatLocation(parsed)}`;
+  const joined = joinNormalizedPath(cleanBase, parsed.path);
+  return `${joined}${parsed.suffix ?? ''}${formatLocation(parsed)}`;
+}
+
+/**
+ * Markdown 文件预览内的 `<a>` href 归一化：
+ *  - 只读外置文档（`readOnly`）一律按文档所在目录解析相对链接；
+ *  - 工作区内 `.md` 文档中显式 `./` / `../`（及 `.\` / `..\`）相对链接同样按文档所在目录解析，
+ *    避免子目录文档点 `./sibling.md` 或 `../README.md` 时错按工作区根目录解析。
+ */
+export function resolveMdLinkHref(baseFilePath: string, href: string | undefined, readOnly: boolean): string | undefined {
+  if (!href) return href;
+  const trimmed = href.trim();
+  if (readOnly || /^\.{1,2}[\\/]/.test(trimmed)) {
+    return resolveRelativeSiblingPath(baseFilePath, href);
+  }
+  return href;
+}
+
+export interface MdImageSourceResolution {
+  kind: 'remote' | 'local' | 'blocked';
+  url: string;
+}
+
+/**
+ * 解析 Markdown 文件预览中 `<img src>` 的来源：
+ *  - `http(s):` / `blob:` 直接作为远端/浏览器原生资源放行；
+ *  - `javascript:` / `vbscript:` / `data:`（含控制字符混淆）与纯锚点 `#` 拦截；
+ *  - `file:` URL、绝对路径与相对路径（`resources/icon.png`、`./a.png`、`../b.png`）
+ *    统一归一化为本地文件路径，供桌面端（attachmentDataUrl）与移动端（fs.read）读取内联。
+ */
+export function resolveMdImageSource(baseFilePath: string, rawSrc: string | undefined): MdImageSourceResolution {
+  if (typeof rawSrc !== 'string') return { kind: 'blocked', url: '' };
+  const trimmed = rawSrc.trim();
+  if (!trimmed || markdownUrlTransform(trimmed) === '' || trimmed.startsWith('#')) {
+    return { kind: 'blocked', url: '' };
+  }
+  if (/^(?:https?:|blob:)/i.test(trimmed)) {
+    return { kind: 'remote', url: trimmed };
+  }
+  if (/^file:/i.test(trimmed)) {
+    const localPath = filePathFromFileUrl(trimmed);
+    return localPath ? { kind: 'local', url: localPath } : { kind: 'blocked', url: '' };
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed)) {
+    return { kind: 'blocked', url: '' };
+  }
+  const decoded = safeDecode(trimmed);
+  const baseNamePart = pathFileName(decoded);
+  const cleaned = !FILE_EXT_RE.test(baseNamePart) ? decoded.replace(/[?#].*$/, '') : decoded;
+  if (!cleaned) return { kind: 'blocked', url: '' };
+  if (ABS_PATH_RE.test(cleaned)) {
+    return { kind: 'local', url: cleaned };
+  }
+  return { kind: 'local', url: joinNormalizedPath(baseFilePath, cleaned) };
+}
+
+/**
+ * 桌面端 Markdown 文件预览加载本地图片的边界检查（防止工作区外任意文件读取）：
+ *  - 若当前文档本身落在会话工作区根或引擎受管产物目录内，图片也必须落在这两类安全根内；
+ *  - 否则（非工作区独立文档/单测相对路径），仅放行位于文档所在目录子树内的图片。
+ */
+export function isPathAllowedForMdImage(
+  localPath: string,
+  docPath: string,
+  allowedRoots: readonly string[],
+): boolean {
+  if (allowedRoots.length > 0 && isPathInsideAnyRoot(docPath, allowedRoots, true)) {
+    return isPathInsideAnyRoot(localPath, allowedRoots, true);
+  }
+  const cleanDoc = docPath.trim();
+  const lastSlash = Math.max(cleanDoc.lastIndexOf('/'), cleanDoc.lastIndexOf('\\'));
+  const docDir = lastSlash > 0 ? cleanDoc.slice(0, lastSlash) : lastSlash === 0 ? cleanDoc[0]! : '.';
+  return isPathInside(localPath, docDir);
+}
+
+/**
+ * 轻量有界 LRU 异步缓存（双端 MdPreviewImg 共用，防重复发 IPC/RPC 拉取同一张工作区图片）。
+ */
+export function createBoundedAsyncCache<T>(maxEntries = 64): {
+  getOrLoad: (key: string, loader: () => Promise<T>) => Promise<T>;
+  clear: () => void;
+} {
+  const map = new Map<string, Promise<T>>();
+  return {
+    getOrLoad(key: string, loader: () => Promise<T>): Promise<T> {
+      const hit = map.get(key);
+      if (hit) {
+        map.delete(key);
+        map.set(key, hit);
+        return hit;
+      }
+      const pending = loader()
+        .then((res) => {
+          if ((res === null || res === undefined) && map.get(key) === pending) map.delete(key);
+          return res;
+        })
+        .catch((err) => {
+          if (map.get(key) === pending) map.delete(key);
+          throw err;
+        });
+      map.set(key, pending);
+      if (map.size > maxEntries) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      return pending;
+    },
+    clear() {
+      map.clear();
+    },
+  };
 }
 
 /**

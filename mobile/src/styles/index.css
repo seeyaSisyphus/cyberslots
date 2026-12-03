@@ -507,6 +507,61 @@ body {
   margin: 0.9em 0;
 }
 
+.md-body img {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
+.md-body center {
+  display: block;
+  text-align: center;
+}
+
+.md-body [align='center'],
+.md-body th[align='center'],
+.md-body td[align='center'] {
+  text-align: center;
+}
+
+.md-body [align='right'],
+.md-body th[align='right'],
+.md-body td[align='right'] {
+  text-align: right;
+}
+
+.md-body [align='left'],
+.md-body th[align='left'],
+.md-body td[align='left'] {
+  text-align: left;
+}
+
+.md-body details {
+  margin: 0.7em 0;
+}
+
+.md-body summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.md-body sub,
+.md-body sup {
+  font-size: 0.78em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+.md-body sup {
+  top: -0.45em;
+}
+
+.md-body sub {
+  bottom: -0.2em;
+}
+
 /* ============ KaTeX 数学公式渲染 ============ */
 .md-body .katex {
   font-size: 1.05em;

@@ -25,7 +25,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import { normalizeMarkdownForRender, setMdFenceObserver, type MdFenceEvent } from '@shared/mdFence';
 import { stripThinkTagResidue } from '@shared/thinkTagResidue';
 
-import { defaultRehypePlugins, defaultRemarkPlugins, markdownUrlTransform } from '../mdPlugins';
+import { defaultRehypePlugins, defaultRemarkPlugins, filePreviewRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import MdPre from './MdCodeBlock';
 import { rlog } from '../log/logger';
@@ -69,6 +69,8 @@ export interface MdRenderProps extends MdRenderComponents {
   /** 归一调用点上下文（日志用，仅 id，无正文）。 */
   sessionId?: string;
   messageId?: string;
+  /** 仅磁盘 .md 文件预览启用：经 rehype-raw + rehype-sanitize 解析安全内嵌 HTML（模型正文禁用）。 */
+  allowRawHtml?: boolean;
 }
 
 /** 流式生成期 Markdown 全文重解析最小间隔（ms）：首帧与流式收尾零延迟直出，
@@ -89,6 +91,7 @@ export function MdRender({
   as = 'div',
   sessionId,
   messageId,
+  allowRawHtml = false,
 }: MdRenderProps): JSX.Element {
   const [renderedText, setRenderedText] = useState(text);
   const [prevStreaming, setPrevStreaming] = useState(streaming);
@@ -171,14 +174,14 @@ export function MdRender({
         <ReactMarkdown
           remarkPlugins={defaultRemarkPlugins}
           urlTransform={markdownUrlTransform}
-          rehypePlugins={defaultRehypePlugins}
+          rehypePlugins={allowRawHtml ? filePreviewRehypePlugins : defaultRehypePlugins}
           components={components}
         >
           {source}
         </ReactMarkdown>
       </MdFenceScope>
     ),
-    [source, streaming, components],
+    [source, streaming, components, allowRawHtml],
   );
 
   if (as === null) return <>{body}</>;

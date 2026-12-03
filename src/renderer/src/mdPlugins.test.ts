@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import React from 'react';
 import ReactDOMServer from 'react-dom/server';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, filePreviewRehypePlugins } from './mdPlugins';
 
 describe('Markdown LaTeX 公式渲染支持', () => {
   it('正确渲染行内 LaTeX 公式 ($...$)', () => {
@@ -85,5 +85,92 @@ describe('Markdown LaTeX 公式渲染支持', () => {
     expect(html).toContain('class="katex"');
     expect(html).toContain('<code class="language-ts">');
     expect(html).toContain('$notMath$');
+  });
+});
+
+describe('文件预览安全 HTML 管线（filePreviewRehypePlugins）', () => {
+  it('把 README 顶部 <div align="center"> / <table> / <details> 渲染为真实 HTML 元素，而非源码文本', () => {
+    const readmeTop = [
+      '<div align="center">',
+      '  <img src="resources/icon.png" alt="CyberSlots" width="80" height="80" />',
+      '  <h1>CyberSlots</h1>',
+      '  <p><strong>One desktop &amp; mobile workbench</strong></p>',
+      '  <p><a href="./README.zh-CN.md">简体中文</a></p>',
+      '</div>',
+      '',
+      '---',
+      '',
+      '## Highlights',
+      '',
+      '<table><tr><td align="center" width="50%"><sub><strong>Caption</strong></sub></td></tr></table>',
+      '<details><summary>More</summary><p>Detail body</p></details>',
+    ].join('\n');
+
+    const html = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(
+        ReactMarkdown,
+        { remarkPlugins: defaultRemarkPlugins, rehypePlugins: filePreviewRehypePlugins },
+        readmeTop,
+      ),
+    );
+
+    expect(html).toContain('<div align="center">');
+    expect(html).toContain('<h1>CyberSlots</h1>');
+    expect(html).toContain('<img src="resources/icon.png" alt="CyberSlots" width="80" height="80"/>');
+    expect(html).toContain('One desktop &amp; mobile workbench');
+    expect(html).toContain('<a href="./README.zh-CN.md">简体中文</a>');
+    expect(html).toContain('<h2>Highlights</h2>');
+    expect(html).toContain('<td width="50%" style="text-align:center">');
+    expect(html).toContain('<details><summary>More</summary>');
+    expect(html).not.toContain('&lt;div align=&quot;center&quot;&gt;');
+  });
+
+  it('剥离 <script>/<style>/on* 事件与 javascript:/data: 危险协议，且模型正文默认管线仍不渲染 HTML', () => {
+    const xss = [
+      '<div align="center" onclick="alert(1)">ok</div>',
+      '<script>window.__xss=1</script>',
+      '<style>body{display:none}</style>',
+      '<img src="x.png" onerror="alert(2)" />',
+      '<a href="javascript:alert(3)">bad</a>',
+    ].join('\n');
+
+    const previewHtml = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(
+        ReactMarkdown,
+        { remarkPlugins: defaultRemarkPlugins, rehypePlugins: filePreviewRehypePlugins },
+        xss,
+      ),
+    );
+    expect(previewHtml).toContain('<div align="center">ok</div>');
+    expect(previewHtml).not.toContain('<script');
+    expect(previewHtml).not.toContain('__xss');
+    expect(previewHtml).not.toContain('<style');
+    expect(previewHtml).not.toContain('display:none');
+    expect(previewHtml).not.toContain('onclick');
+    expect(previewHtml).not.toContain('onerror');
+    expect(previewHtml).not.toContain('javascript:');
+
+    // 模型正文 defaultRehypePlugins 仍把原始 HTML 作为普通文本显示（不注入 DOM）
+    const proseHtml = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(
+        ReactMarkdown,
+        { remarkPlugins: defaultRemarkPlugins, rehypePlugins: defaultRehypePlugins },
+        '<div align="center">ok</div>',
+      ),
+    );
+    expect(proseHtml).toContain('&lt;div align=&quot;center&quot;&gt;');
+  });
+
+  it('先清洗再 KaTeX：行内公式与 $$ display 公式仍正常渲染', () => {
+    const text = '说明：$$E=mc^2$$ 与 $a+b$';
+    const html = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(
+        ReactMarkdown,
+        { remarkPlugins: defaultRemarkPlugins, rehypePlugins: filePreviewRehypePlugins },
+        text,
+      ),
+    );
+    expect(html).toContain('class="katex-display"');
+    expect(html).toContain('class="katex"');
   });
 });

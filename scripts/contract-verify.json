@@ -4465,6 +4465,27 @@
         "src/main/browser/screenshotProvenance.ts",
         "src/main/browser/screenshotTool.ts"
       ]
+    },
+    "769": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/mdPlugins.test.ts",
+        "src/shared/localLinks.test.ts",
+        "src/renderer/src/mdPlugins.test.ts",
+        "mobile/src/components/mdPlugins.test.ts",
+        "src/renderer/src/components/workspace/FilePreviewPanels.mdHtml.test.tsx",
+        "mobile/src/components/workspace/FilePreviewView.mdHtml.test.tsx"
+      ],
+      "owner": [
+        "src/shared/mdPlugins.ts",
+        "src/shared/localLinks.ts",
+        "src/shared-ui/components/MdPreviewImgView.tsx",
+        "src/renderer/src/mdPlugins.ts",
+        "mobile/src/components/mdPlugins.ts",
+        "src/renderer/src/components/MdRender.tsx",
+        "src/renderer/src/components/workspace/FilePreviewPanels.tsx",
+        "mobile/src/components/workspace/FilePreviewView.tsx"
+      ]
     }
   }
 }

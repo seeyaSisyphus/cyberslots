@@ -146,3 +146,59 @@ export function rehypeCodeContext(): (tree: unknown) => void {
   };
   return (tree: unknown) => walk(tree, undefined);
 }
+
+// ------------------------------------------------------------ 文件预览 HTML 清洗契约
+
+export type MdSanitizePropertyDef =
+  | string
+  | [string, ...Array<string | boolean | number | RegExp | null | undefined>];
+
+/** 最小结构化的 hast-util-sanitize Schema 形态（避免 shared 引入三方类型依赖，守住 R2 纯净性）。 */
+export interface MdSanitizeSchemaLike {
+  tagNames?: string[] | null;
+  strip?: string[] | null;
+  attributes?: Record<string, MdSanitizePropertyDef[]> | null;
+  protocols?: Record<string, string[] | null | undefined> | null;
+}
+
+const DRIVE_PROTOCOLS: readonly string[] = Array.from({ length: 26 }, (_, i) => [
+  String.fromCharCode(97 + i),
+  String.fromCharCode(65 + i),
+]).flat();
+
+const uniqStrings = (items: ReadonlyArray<string>): string[] => [...new Set(items)];
+
+/**
+ * 为「磁盘 .md 文件预览」生成安全 HTML 清洗 Schema（双端唯一真源）：
+ *  - 基于 rehype-sanitize 的 GitHub defaultSchema，保留常见 README 排版标签与属性
+ *    （div/p/table/td/th/details/summary/sub/sup/img/a 的 align/width/height 等），
+ *    同时剥离 <script>/<style>/<noscript>/<template>/<textarea>（含正文）与 on* 事件、
+ *    javascript:/vbscript:/data: 协议；
+ *  - 放行 `math-inline` / `math-display` 类名，确保先 sanitize 再跑 rehypeKatex 时
+ *    `$...$` 与 `$$...$$`（含 remarkMathNormalize 提升的块）不被误洗掉；
+ *  - href / src 放行 `file:` 与单字母 Windows 盘符（`D:/...`），与 markdownUrlTransform 同口径。
+ */
+export function buildMdFileSanitizeSchema<T extends MdSanitizeSchemaLike>(base: T): T {
+  const baseAttrs = base.attributes ?? {};
+  const baseCodeAttrs = (baseAttrs.code ?? []).filter(
+    (entry) => !(Array.isArray(entry) && entry[0] === 'className'),
+  );
+  const baseImgAttrs = baseAttrs.img ?? [];
+  const baseProtocols = base.protocols ?? {};
+
+  return {
+    ...base,
+    tagNames: uniqStrings([...(base.tagNames ?? []), 'center', 'u']),
+    strip: uniqStrings([...(base.strip ?? ['script']), 'style', 'noscript', 'template', 'textarea']),
+    attributes: {
+      ...baseAttrs,
+      code: [...baseCodeAttrs, ['className', /^language-./, 'math-inline', 'math-display']],
+      img: [...baseImgAttrs, ['loading', 'lazy', 'eager']],
+    },
+    protocols: {
+      ...baseProtocols,
+      href: uniqStrings([...(baseProtocols.href ?? ['http', 'https', 'mailto']), 'tel', 'file', 'vscode', ...DRIVE_PROTOCOLS]),
+      src: uniqStrings([...(baseProtocols.src ?? ['http', 'https']), 'file', ...DRIVE_PROTOCOLS]),
+    },
+  };
+}

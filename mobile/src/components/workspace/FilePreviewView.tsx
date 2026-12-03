@@ -32,8 +32,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import { defaultRemarkPlugins, filePreviewRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MessageSquarePlus, Pencil, Save } from 'lucide-react';
 
 import type { RemoteFileContent, RemoteFsExistsResult, RemoteGitBaseContent } from '../../rpc/protocol';
@@ -43,6 +43,7 @@ import FileIcon from './fileIcons';
 import HtmlFilePreview from './HtmlFilePreview';
 import { BrandSpinner } from '../BrandSpinner';
 import { MobileMdLink, type OpenLocalFile } from '../MobileMdLink';
+import { MdPreviewImg } from './MdPreviewImg';
 import { CodeViewer } from './CodeViewer';
 import type { CodeViewerSelection } from './CodeViewer';
 import { CodeEditor } from './CodeEditor';
@@ -53,7 +54,7 @@ import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
 import { previewLineDiff } from './sourcePreview';
 import { fmtBytes } from '@shared/format';
-import { resolveRelativeSiblingPath } from '@shared/localLinks';
+import { resolveMdLinkHref } from '@shared/localLinks';
 
 const GIT_COLORS: Record<string, string> = {
   M: 'var(--warn)',
@@ -445,6 +446,26 @@ export function FilePreviewView({
   useBackIntercept(unsavedAsk, () => { if (!saving) setUnsavedAsk(false); }, { modal: 'file-unsaved' });
 
   const canEdit = !readOnly && !!data && !data.binary && !data.imageUrl;
+  const mdComponents = useMemo<Components>(
+    () => ({
+      a: (props) => (
+        <MobileMdLink
+          {...props}
+          href={resolveMdLinkHref(path, props.href, readOnly)}
+          onOpenFile={onOpenFile}
+        />
+      ),
+      img: (props) => (
+        <MdPreviewImg
+          {...props}
+          docPath={path}
+          sessionId={sessionId}
+          refreshKey={refreshKey}
+        />
+      ),
+    }),
+    [path, readOnly, onOpenFile, sessionId, refreshKey],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -606,16 +627,8 @@ export function FilePreviewView({
                 <ReactMarkdown
                   remarkPlugins={defaultRemarkPlugins}
                   urlTransform={markdownUrlTransform}
-                  rehypePlugins={defaultRehypePlugins}
-                  components={{
-                    a: (props) => (
-                      <MobileMdLink
-                        {...props}
-                        href={readOnly && props.href ? resolveRelativeSiblingPath(path, props.href) : props.href}
-                        onOpenFile={onOpenFile}
-                      />
-                    ),
-                  }}
+                  rehypePlugins={filePreviewRehypePlugins}
+                  components={mdComponents}
                 >
                   {data.text}
                 </ReactMarkdown>

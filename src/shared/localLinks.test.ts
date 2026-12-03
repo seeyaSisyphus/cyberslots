@@ -12,16 +12,20 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  createBoundedAsyncCache,
   extractEngineArtifactRoot,
   filePathFromFileUrl,
   fileUrlFromPath,
   isBrowserDocumentPath,
   isBuiltinBrowserDocumentPath,
   isEngineArtifactPath,
+  isPathAllowedForMdImage,
   isPathInside,
   isPathInsideAnyRoot,
   markdownUrlTransform,
   parseLocalFileHref,
+  resolveMdImageSource,
+  resolveMdLinkHref,
   resolveRelativeSiblingPath,
 } from './localLinks';
 
@@ -343,5 +347,96 @@ describe('localLinks 解析边界（覆盖率补强）', () => {
 
   it('相对路径开头的 `..` 不折叠越界（isPathInside）', () => {
     expect(isPathInside('../a', 'x')).toBe(false);
+  });
+});
+
+describe('Markdown 文件预览链接与图片解析（resolveMdLinkHref / resolveMdImageSource / 缓存）', () => {
+  it('resolveRelativeSiblingPath 折叠子目录中的 `..` 与 `.` 段，且不越过根', () => {
+    expect(resolveRelativeSiblingPath('/repo/docs/guide.md', '../README.md')).toBe('/repo/README.md');
+    expect(resolveRelativeSiblingPath('D:\\repo\\docs\\guide.md', '..\\README.md')).toBe('D:\\repo\\README.md');
+    expect(resolveRelativeSiblingPath('/README.md', '../etc/a.md')).toBe('/etc/a.md');
+  });
+
+  it('resolveMdLinkHref 在工作区内对 ./ 与 ../ 显式相对链接按文档所在目录解析', () => {
+    expect(resolveMdLinkHref('/repo/docs/guide.md', './README.zh-CN.md', false)).toBe('/repo/docs/README.zh-CN.md');
+    expect(resolveMdLinkHref('/repo/docs/guide.md', '../README.md', false)).toBe('/repo/README.md');
+    expect(resolveMdLinkHref('/repo/docs/guide.md', 'src/index.ts', false)).toBe('src/index.ts');
+    expect(resolveMdLinkHref('/repo/docs/guide.md', 'notes.txt', true)).toBe('/repo/docs/notes.txt');
+    expect(resolveMdLinkHref('/repo/README.md', 'https://example.com', false)).toBe('https://example.com');
+  });
+
+  it('resolveMdImageSource 区分远端 / 本地相对 / 危险协议', () => {
+    expect(resolveMdImageSource('/repo/README.md', 'https://img.shields.io/badge/a.svg')).toEqual({
+      kind: 'remote',
+      url: 'https://img.shields.io/badge/a.svg',
+    });
+    expect(resolveMdImageSource('/repo/README.md', 'blob:https://app/1')).toEqual({
+      kind: 'remote',
+      url: 'blob:https://app/1',
+    });
+    expect(resolveMdImageSource('/repo/README.md', 'resources/icon.png')).toEqual({
+      kind: 'local',
+      url: '/repo/resources/icon.png',
+    });
+    expect(resolveMdImageSource('/repo/docs/guide.md', '../resources/icon.png?raw=1#top')).toEqual({
+      kind: 'local',
+      url: '/repo/resources/icon.png',
+    });
+    expect(resolveMdImageSource('D:\\repo\\README.md', 'docs/images/a.png')).toEqual({
+      kind: 'local',
+      url: 'D:\\repo\\docs\\images\\a.png',
+    });
+    expect(resolveMdImageSource('/README.md', 'resources/icon.png')).toEqual({
+      kind: 'local',
+      url: '/resources/icon.png',
+    });
+    expect(resolveMdImageSource('/repo/README.md', 'file:///repo/a%20b.png')).toEqual({
+      kind: 'local',
+      url: '/repo/a b.png',
+    });
+    expect(resolveMdImageSource('/repo/README.md', 'javascript:alert(1)').kind).toBe('blocked');
+    expect(resolveMdImageSource('/repo/README.md', 'java\nscript:alert(1)').kind).toBe('blocked');
+    expect(resolveMdImageSource('/repo/README.md', 'data:image/png;base64,AAA').kind).toBe('blocked');
+    expect(resolveMdImageSource('/repo/README.md', '#anchor').kind).toBe('blocked');
+    expect(resolveMdImageSource('/repo/README.md', '').kind).toBe('blocked');
+  });
+
+  it('isPathAllowedForMdImage 拦截越界路径，工作区内与独立文档各守其界', () => {
+    expect(isPathAllowedForMdImage('/repo/resources/icon.png', '/repo/README.md', ['/repo'])).toBe(true);
+    expect(isPathAllowedForMdImage('/etc/passwd.png', '/repo/README.md', ['/repo'])).toBe(false);
+    expect(isPathAllowedForMdImage('/tmp/sub/a.png', '/tmp/doc.md', [])).toBe(true);
+    expect(isPathAllowedForMdImage('/etc/a.png', '/tmp/doc.md', [])).toBe(false);
+  });
+
+  it('createBoundedAsyncCache 并发去重、LRU 淘汰及 null/reject 不脏缓存', async () => {
+    const cache = createBoundedAsyncCache<string | null>(2);
+    let calls = 0;
+    const [a1, a2] = await Promise.all([
+      cache.getOrLoad('k1', async () => {
+        calls += 1;
+        return 'v1';
+      }),
+      cache.getOrLoad('k1', async () => {
+        calls += 1;
+        return 'v1-dup';
+      }),
+    ]);
+    expect(a1).toBe('v1');
+    expect(a2).toBe('v1');
+    expect(calls).toBe(1);
+
+    // null 结果自动清出缓存，下次允许重试
+    expect(await cache.getOrLoad('nullKey', async () => null)).toBeNull();
+    expect(await cache.getOrLoad('nullKey', async () => 'recovered')).toBe('recovered');
+
+    // 超过容量 2 时淘汰最老项
+    await cache.getOrLoad('k2', async () => 'v2');
+    await cache.getOrLoad('k3', async () => 'v3');
+    let reloaded = false;
+    await cache.getOrLoad('nullKey', async () => {
+      reloaded = true;
+      return 'v-again';
+    });
+    expect(reloaded).toBe(true);
   });
 });

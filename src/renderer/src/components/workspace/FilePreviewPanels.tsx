@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef } from 'react';
+import type { ExtraProps } from 'react-markdown';
 import hljs from 'highlight.js';
 import { ChevronDown, ChevronRight, MessageSquarePlus } from 'lucide-react';
 import { computeStickyChain, VS_FIND_ICON_PATHS } from './cmFindPanel';
@@ -6,13 +7,15 @@ import { LANG_BY_EXT } from '@shared/highlightLangs';
 import type { LineDiff } from '@shared/diffRows';
 import type { CodeSelection } from '@shared/types';
 import type { GitBaseContent } from '@shared/ipc';
-import { resolveRelativeSiblingPath } from '@shared/localLinks';
+import { resolveMdLinkHref } from '@shared/localLinks';
+import { sessionRootsOf } from '@shared/sessionRoots';
 import { useChatStore } from '../../store/chatStore';
 import { useT, type MsgKey, type TParams } from '../../i18n';
 import { BrandSpinner } from '../brand';
 import { IconButton } from '../IconButton';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
+import { MdPreviewImg } from './MdPreviewImg';
 import { Tip } from '../Tip';
 import {
   buildPreviewFoldRanges,
@@ -197,6 +200,8 @@ function visualCols(line: string): number {
  *  复用与 NumberedSource 相同的 evalSelection 逻辑：
  *  - 把 DOM 选区钳制到渲染区内，换算为源文本行号（indexOf 反查）。
  *  - 弹出「添加到对话」按钮（与源码视图同款外观）。 */
+const EMPTY_ROOTS: readonly string[] = [];
+
 export function MdSelectionArea({
   text,
   path,
@@ -219,6 +224,29 @@ export function MdSelectionArea({
   t: (key: MsgKey, params?: TParams) => string;
 }): JSX.Element {
   const effectiveLinkSessionId = linkSessionId ?? sessionId;
+  const sessionMeta = useChatStore((s) => s.sessions.find((m) => m.id === effectiveLinkSessionId));
+  const allowedRoots = useMemo(() => (sessionMeta ? sessionRootsOf(sessionMeta) : EMPTY_ROOTS), [sessionMeta]);
+  const renderLink = useCallback(
+    (props: ComponentPropsWithoutRef<'a'> & ExtraProps) => (
+      <MdLink
+        {...props}
+        href={resolveMdLinkHref(path, props.href, readOnly)}
+        sessionId={effectiveLinkSessionId}
+      />
+    ),
+    [path, readOnly, effectiveLinkSessionId],
+  );
+  const renderImg = useCallback(
+    (props: ComponentPropsWithoutRef<'img'> & ExtraProps) => (
+      <MdPreviewImg
+        {...props}
+        docPath={path}
+        sessionId={effectiveLinkSessionId}
+        allowedRoots={allowedRoots}
+      />
+    ),
+    [path, effectiveLinkSessionId, allowedRoots],
+  );
   const rootRef = useRef<HTMLDivElement>(null);
   const [selBtn, setSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
 
@@ -269,15 +297,11 @@ export function MdSelectionArea({
     >
       <MdRender
         text={text}
+        allowRawHtml
         className="md-body px-4 py-3"
         sessionId={effectiveLinkSessionId}
-        a={(props) => (
-          <MdLink
-            {...props}
-            href={readOnly && props.href ? resolveRelativeSiblingPath(path, props.href) : props.href}
-            sessionId={effectiveLinkSessionId}
-          />
-        )}
+        a={renderLink}
+        img={renderImg}
       />
       {selBtn && (
         <button

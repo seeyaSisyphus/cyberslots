@@ -295,6 +295,22 @@
       },
       "wrapperBudget": { "lines": 42, "statements": 8, "tokens": 260 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "MdPreviewImg",
+      "shared": "src/shared-ui/components/MdPreviewImgView.tsx",
+      "desktop": "src/renderer/src/components/workspace/MdPreviewImg.tsx",
+      "mobile": "mobile/src/components/workspace/MdPreviewImg.tsx",
+      "exports": ["MdPreviewImgView"],
+      "publicExports": { "MdPreviewImg": "MdPreviewImgView" },
+      "extraExports": ["clearMdPreviewImgCache"],
+      "defaultExport": "MdPreviewImgView",
+      "adapter": {
+        "desktop": "memo 适配器：注入 isPathAllowedForMdImage 边界校验与 Electron attachmentDataUrl IPC",
+        "mobile": "memo 适配器：注入远程 RPC fs.read 内联图片读取通道"
+      },
+      "wrapperBudget": { "lines": 45, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }

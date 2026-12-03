@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { rehypeCodeContext, remarkMathNormalize } from './mdPlugins';
+import { buildMdFileSanitizeSchema, rehypeCodeContext, remarkMathNormalize } from './mdPlugins';
 
 /** 最小 mdast 结构构造器（测试夹具）。 */
 const node = (o: Record<string, unknown>): Record<string, unknown> => o;
@@ -195,5 +195,40 @@ describe('mdPlugins 共享内核（rehypeCodeContext）', () => {
     rehypeCodeContext()(t);
     rehypeCodeContext()(t);
     expect(codeClasses(t)).toEqual([['code-latin-ctx', 'code-latin-ctx']]); // 仅注释：追加语义与旧实现一致
+  });
+});
+
+describe('mdPlugins 共享内核（buildMdFileSanitizeSchema）', () => {
+  it('扩展 code className 保留 math-inline / math-display，不污染基础 schema，且剥离 style/script', () => {
+    const base = {
+      tagNames: ['div', 'code', 'a', 'img'],
+      strip: ['script'],
+      attributes: {
+        code: [['className', /^language-./]] as Array<[string, RegExp]>,
+        img: ['src'],
+      },
+      protocols: {
+        href: ['http', 'https'],
+        src: ['http', 'https'],
+      },
+    };
+    const next = buildMdFileSanitizeSchema(base);
+
+    expect(next.strip).toContain('script');
+    expect(next.strip).toContain('style');
+    expect(next.tagNames).toContain('center');
+    expect(next.tagNames).toContain('u');
+    // base 对象不被原地修改
+    expect(base.strip).toEqual(['script']);
+
+    const codeClassRule = next.attributes?.code?.find((d) => Array.isArray(d) && d[0] === 'className');
+    expect(codeClassRule).toEqual(['className', /^language-./, 'math-inline', 'math-display']);
+
+    expect(next.protocols?.href).toContain('file');
+    expect(next.protocols?.href).toContain('D');
+    expect(next.protocols?.href).not.toContain('javascript');
+    expect(next.protocols?.href).not.toContain('data');
+    expect(next.protocols?.src).toContain('file');
+    expect(next.protocols?.src).not.toContain('data');
   });
 });
