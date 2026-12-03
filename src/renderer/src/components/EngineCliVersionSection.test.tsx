@@ -25,7 +25,7 @@ import type {
   EngineCliVersionInfo,
   EngineCliVersionsSnapshot,
 } from '@shared/types';
-import { EngineCliVersionSection } from './EngineCliVersionSection';
+import { EngineCliVersionSection, resolveVerticalDragTarget, type DragRowSlot } from './EngineCliVersionSection';
 import { useChatStore } from '../store/chatStore';
 
 let container: HTMLDivElement;
@@ -1901,5 +1901,307 @@ describe('EngineCliVersionSection：独立更新源（npm registry）按需弹�
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('EngineCliVersionSection：拖拽排序防边缘抖动', () => {
+  function layoutSlotsFromHeights(heights: readonly number[], topStart = 100): DragRowSlot[] {
+    let top = topStart;
+    return heights.map((height) => {
+      const slot: DragRowSlot = { top, height };
+      top += height;
+      return slot;
+    });
+  }
+
+  function makeDragEvent(type: string, clientY?: number): Event {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    if (clientY !== undefined) {
+      Object.defineProperty(ev, 'clientY', { value: clientY, configurable: true });
+    }
+    Object.defineProperty(ev, 'dataTransfer', {
+      value: {
+        effectAllowed: 'none',
+        dropEffect: 'none',
+        setData: vi.fn(),
+        setDragImage: vi.fn(),
+      },
+      configurable: true,
+    });
+    return ev;
+  }
+
+  function makePointerEvent(type: string, button = 0): Event {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, 'button', { value: button, configurable: true });
+    return ev;
+  }
+
+  it('resolveVerticalDragTarget：任意等高/不等高组合下，换位后同坐标与微抖动均为不动点（零振荡）', () => {
+    const heightCases: number[][] = [
+      [56, 56, 56, 56],
+      [56, 57, 57, 57],
+      [56, 120, 56],
+      [120, 56, 80],
+      [48, 220, 48, 96],
+    ];
+
+    for (const initialHeights of heightCases) {
+      const total = initialHeights.reduce((a, b) => a + b, 0);
+      for (let from = 0; from < initialHeights.length; from++) {
+        const slots1 = layoutSlotsFromHeights(initialHeights, 100);
+        for (let y = 80; y <= 100 + total + 20; y += 1) {
+          const to = resolveVerticalDragTarget(slots1, from, y);
+          if (to === from) continue;
+
+          // 模拟换位后的新布局槽位：在同坐标 y 以及 ±10px 边缘微抖动下绝不得弹回。
+          const nextHeights = [...initialHeights];
+          const [dragH] = nextHeights.splice(from, 1);
+          nextHeights.splice(to, 0, dragH!);
+          const slots2 = layoutSlotsFromHeights(nextHeights, 100);
+
+          expect(resolveVerticalDragTarget(slots2, to, y)).toBe(to);
+          // 换位后与反向阈值的迟滞带宽至少等于被拖行高度 dragH（任意反向微抖动绝不弹回）
+          const dir = to > from ? 1 : -1;
+          for (const d of [1, Math.min(10, dragH! - 1), dragH! - 1]) {
+            expect(resolveVerticalDragTarget(slots2, to, y - dir * d)).toBe(to);
+          }
+          // 继续同向移动 1px 只允许停在原地或继续前进一步，绝不反向回跳
+          const forwardRes = resolveVerticalDragTarget(slots2, to, y + dir);
+          if (dir > 0) expect(forwardRes).toBeGreaterThanOrEqual(to);
+          else expect(forwardRes).toBeLessThanOrEqual(to);
+        }
+      }
+    }
+  });
+
+  it('停在行边缘、不等高行重叠区或 FLIP 过渡期子节点反复触发 dragenter 时，两行不来回互换', async () => {
+    installApi({
+      versions: [
+        base({ engine: 'codex', state: 'current', current: '1.0.0' }),
+        base({
+          engine: 'kimi',
+          state: 'unmanaged',
+          current: '2.0.0',
+          reason: '原生安装（高度显著高于普通行）',
+        }),
+        base({ engine: 'claude', state: 'current', current: '3.0.0' }),
+      ],
+      updating: [],
+      queued: [],
+    });
+
+    const onOrderCommit = vi.fn();
+    const onOpenEngine = vi.fn();
+    await act(async () => {
+      root.render(
+        <EngineCliVersionSection
+          order={['codex', 'kimi', 'claude']}
+          onOrderCommit={onOrderCommit}
+          onOpenEngine={onOpenEngine}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const rowHeights = { codex: 56, kimi: 120, claude: 56 };
+    const heightOf = (id: string): number => (rowHeights as Record<string, number>)[id] ?? 56;
+    const listEl = container.querySelector('[aria-busy]') as HTMLDivElement;
+    expect(listEl).not.toBeNull();
+
+    // 容器未变换 rect，同时模拟真实浏览器中各行受 FLIP translateY 影响的 getBoundingClientRect
+    const listTop = 100;
+    const totalHeight = rowHeights.codex + rowHeights.kimi + rowHeights.claude;
+    vi.spyOn(listEl, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          top: listTop,
+          bottom: listTop + totalHeight,
+          left: 0,
+          right: 600,
+          width: 600,
+          height: totalHeight,
+          x: 0,
+          y: listTop,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+
+    const rowOrder = (): string[] =>
+      Array.from(listEl.querySelectorAll<HTMLElement>('[data-engine-row]')).map(
+        (el) => el.getAttribute('data-engine-row') ?? '',
+      );
+
+    const installDynamicRowRects = (): void => {
+      for (const row of Array.from(listEl.querySelectorAll<HTMLElement>('[data-engine-row]'))) {
+        const id = row.getAttribute('data-engine-row')!;
+        vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+          const ids = rowOrder();
+          let top = listTop;
+          for (const curId of ids) {
+            if (curId === id) break;
+            top += heightOf(curId);
+          }
+          // 若当前行正处于 FLIP translateY 过渡，视觉 top 会叠加偏移（用来验证不污染判定）
+          const m = /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(row.style.transform || '');
+          const ty = m ? Number.parseFloat(m[1]!) : 0;
+          const height = heightOf(id);
+          return {
+            top: top + ty,
+            bottom: top + ty + height,
+            left: 0,
+            right: 600,
+            width: 600,
+            height,
+            x: 0,
+            y: top + ty,
+            toJSON: () => ({}),
+          } as DOMRect;
+        });
+      }
+    };
+    installDynamicRowRects();
+
+    expect(rowOrder()).toEqual(['codex', 'kimi', 'claude']);
+
+    const codexRow = listEl.querySelector<HTMLElement>('[data-engine-row="codex"]')!;
+    const codexHandle = codexRow.querySelector<HTMLElement>('[data-drag-handle]')!;
+    const kimiRow = listEl.querySelector<HTMLElement>('[data-engine-row="kimi"]')!;
+
+    // 点击拖拽手柄不误打开引擎详情
+    await act(async () => {
+      codexHandle.click();
+    });
+    expect(onOpenEngine).not.toHaveBeenCalled();
+
+    // 起拖 codex（初始槽位：codex [100,156), kimi [156,276) 中线 216, claude [276,332)）
+    await act(async () => {
+      codexHandle.dispatchEvent(makePointerEvent('pointerdown', 0));
+    });
+    await act(async () => {
+      codexRow.dispatchEvent(makeDragEvent('dragstart'));
+    });
+
+    // 1. 停在 kimi 顶部边缘（y=158 / 160，未过 kimi 中线 216）+ 子节点反复 dragenter：不得提前换位
+    await act(async () => {
+      kimiRow.dispatchEvent(makeDragEvent('dragenter', 158));
+      kimiRow.dispatchEvent(makeDragEvent('dragover', 158));
+      kimiRow.firstElementChild?.dispatchEvent(makeDragEvent('dragenter', 160));
+      kimiRow.dispatchEvent(makeDragEvent('dragover', 160));
+    });
+    expect(rowOrder()).toEqual(['codex', 'kimi', 'claude']);
+
+    // 2. 越过 kimi 中线（y=217 > 216）：换位一次到 ['kimi', 'codex', 'claude']
+    await act(async () => {
+      kimiRow.dispatchEvent(makeDragEvent('dragover', 217));
+    });
+    expect(rowOrder()).toEqual(['kimi', 'codex', 'claude']);
+
+    // 3. 换位后新布局：kimi [100,220) 中线 160, codex [220,276)。
+    //    此时 y=217 仍落在较高的 kimi 行内部，且 FLIP translateY 尚未清零；
+    //    在边缘来回微抖并不断触发 kimi 及其子节点的 dragenter/dragover，绝不得弹回！
+    await act(async () => {
+      for (const y of [217, 216, 218, 215, 217, 210, 219]) {
+        kimiRow.dispatchEvent(makeDragEvent('dragenter', y));
+        kimiRow.firstElementChild?.dispatchEvent(makeDragEvent('dragenter', y));
+        listEl.dispatchEvent(makeDragEvent('dragover', y));
+      }
+    });
+    expect(rowOrder()).toEqual(['kimi', 'codex', 'claude']);
+
+    // 4. 松手 drop：按最终稳定顺序提交一次
+    await act(async () => {
+      listEl.dispatchEvent(makeDragEvent('drop', 217));
+      codexRow.dispatchEvent(makeDragEvent('dragend'));
+    });
+    expect(onOrderCommit).toHaveBeenCalledTimes(1);
+    expect(onOrderCommit).toHaveBeenCalledWith(['kimi', 'codex', 'claude']);
+  });
+
+  it('拖拽到容器外取消（无 drop 直接 dragend）时回滚顺序且不调用 onOrderCommit', async () => {
+    installApi({
+      versions: [
+        base({ engine: 'codex', state: 'current', current: '1.0.0' }),
+        base({ engine: 'kimi', state: 'current', current: '2.0.0' }),
+        base({ engine: 'claude', state: 'current', current: '3.0.0' }),
+      ],
+      updating: [],
+      queued: [],
+    });
+
+    const onOrderCommit = vi.fn();
+    await act(async () => {
+      root.render(
+        <EngineCliVersionSection
+          order={['codex', 'kimi', 'claude']}
+          onOrderCommit={onOrderCommit}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const listEl = container.querySelector('[aria-busy]') as HTMLDivElement;
+    vi.spyOn(listEl, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 168,
+      left: 0,
+      right: 600,
+      width: 600,
+      height: 168,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    for (const [idx, row] of Array.from(listEl.querySelectorAll<HTMLElement>('[data-engine-row]')).entries()) {
+      vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({
+        top: idx * 56,
+        bottom: (idx + 1) * 56,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 56,
+        x: 0,
+        y: idx * 56,
+        toJSON: () => ({}),
+      } as DOMRect);
+    }
+
+    const rowOrder = (): string[] =>
+      Array.from(listEl.querySelectorAll<HTMLElement>('[data-engine-row]')).map(
+        (el) => el.getAttribute('data-engine-row') ?? '',
+      );
+
+    const codexRow = listEl.querySelector<HTMLElement>('[data-engine-row="codex"]')!;
+    const codexHandle = codexRow.querySelector<HTMLElement>('[data-drag-handle]')!;
+
+    // 非手柄起拖应被拒绝
+    const unArmedStart = makeDragEvent('dragstart');
+    await act(async () => {
+      codexRow.dispatchEvent(unArmedStart);
+    });
+    expect(unArmedStart.defaultPrevented).toBe(true);
+
+    // 正常手柄起拖并拖到第 3 行中线下方（claude [112,168) 中线 140）
+    await act(async () => {
+      codexHandle.dispatchEvent(makePointerEvent('pointerdown', 0));
+    });
+    await act(async () => {
+      codexRow.dispatchEvent(makeDragEvent('dragstart'));
+    });
+    await act(async () => {
+      listEl.dispatchEvent(makeDragEvent('dragover', 145));
+    });
+    expect(rowOrder()).toEqual(['kimi', 'claude', 'codex']);
+
+    // 直接 dragend（未触发 drop）→ 回滚回原始顺序且不提交
+    await act(async () => {
+      codexRow.dispatchEvent(makeDragEvent('dragend'));
+    });
+    expect(rowOrder()).toEqual(['codex', 'kimi', 'claude']);
+    expect(onOrderCommit).not.toHaveBeenCalled();
   });
 });

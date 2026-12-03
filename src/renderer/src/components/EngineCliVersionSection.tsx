@@ -114,6 +114,64 @@ if (DRAG_BLANK_IMG) {
   DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 }
 
+export interface DragRowSlot {
+  top: number;
+  height: number;
+}
+
+/**
+ * 垂直拖拽排序目标下标解析（无振荡单调迟滞）。
+ *
+ * 为什么不能用行级 `onDragEnter` 见行就换：
+ *  1. 交换后两行正在做 240ms FLIP `translateY` 位移，相邻行及其子节点会从静止光标下
+ *     滑过并反复触发 `dragenter`，立即把两行换回来，形成高频来回互换；
+ *  2. 行高不等时（如带 `reason` / 进度条 / 失败卡的行，甚至首行无 `border-t` 的 1px 差），
+ *     较矮行与较高行换位后静止光标仍留在较高行内，再次命中即无限乒乓。
+ *
+ * 解法：只认未变换布局坐标系下各行中线 `mid_i = top_i + height_i / 2`：
+ *  - 向上（`i < from`）：取首个满足 `clientY < mid_i` 的下标；
+ *  - 向下（`i > from`）：取末尾满足 `clientY > mid_i` 的下标；
+ *  - 数学保证：对任意正行高组合，换位后反向越界阈值至少拉开一个被拖行高度 `h_drag`，
+ *    光标停在任意边缘或中线处都不会反向弹回。
+ */
+export function resolveVerticalDragTarget(
+  slots: readonly DragRowSlot[],
+  from: number,
+  clientY: number,
+): number {
+  if (from < 0 || from >= slots.length || !Number.isFinite(clientY)) return from;
+  for (let i = 0; i < from; i++) {
+    const slot = slots[i]!;
+    if (slot.height > 0 && clientY < slot.top + slot.height / 2) return i;
+  }
+  for (let i = slots.length - 1; i > from; i--) {
+    const slot = slots[i]!;
+    if (slot.height > 0 && clientY > slot.top + slot.height / 2) return i;
+  }
+  return from;
+}
+
+function parseTranslateY(transform: string | null | undefined): number {
+  if (!transform || transform === 'none') return 0;
+  const trimmed = transform.trim();
+  const m3d = /^matrix3d\(([^)]+)\)$/.exec(trimmed);
+  if (m3d) {
+    const ty = Number.parseFloat(m3d[1]!.split(',')[13] ?? '0');
+    return Number.isFinite(ty) ? ty : 0;
+  }
+  const m2d = /^matrix\(([^)]+)\)$/.exec(trimmed);
+  if (m2d) {
+    const ty = Number.parseFloat(m2d[1]!.split(',')[5] ?? '0');
+    return Number.isFinite(ty) ? ty : 0;
+  }
+  const tyMatch = /translateY\(\s*([^)\s]+)px\s*\)/.exec(trimmed);
+  if (tyMatch) {
+    const ty = Number.parseFloat(tyMatch[1] ?? '0');
+    return Number.isFinite(ty) ? ty : 0;
+  }
+  return 0;
+}
+
 /** 空集合常量：`rechecking` 清空时复用同一引用，避免每次 load 起始都换引用触发重渲染。 */
 const NO_ENGINES: ReadonlySet<EngineId> = new Set();
 
@@ -210,9 +268,15 @@ export function EngineCliVersionSection({
   const [dragId, setDragId] = useState<EngineId | null>(null);
   const [dragArmedId, setDragArmedId] = useState<EngineId | null>(null);
   const [draft, setDraft] = useState<EngineId[] | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const dragIdRef = useRef<EngineId | null>(null);
+  const dragArmedIdRef = useRef<EngineId | null>(null);
+  const draftRef = useRef<EngineId[] | null>(null);
+  const dragStartDraftRef = useRef<EngineId[] | null>(null);
   const dropCommitted = useRef(false);
   const rowRefs = useRef(new Map<EngineId, HTMLDivElement>());
   const flipTops = useRef(new Map<EngineId, number>());
+  const flipCleanupRef = useRef<(() => void) | null>(null);
 
   // 基础展示序列：
   // 1. 若外部显式传入 order，优先遵守；
@@ -236,60 +300,176 @@ export function EngineCliVersionSection({
   };
 
   useLayoutEffect(() => {
+    if (flipTops.current.size === 0) return;
+    flipCleanupRef.current?.();
+    flipCleanupRef.current = null;
+
+    const entries: Array<{ el: HTMLDivElement; prevTop: number }> = [];
     for (const [id, el] of rowRefs.current) {
       if (!el) continue;
       const prevTop = flipTops.current.get(id);
       if (prevTop === undefined) continue;
-      const dy = prevTop - el.getBoundingClientRect().top;
-      if (!dy) continue;
-      el.style.transition = 'none';
-      el.style.transform = `translateY(${dy}px)`;
-      requestAnimationFrame(() => {
-        el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
-        el.style.transform = '';
-      });
+      entries.push({ el, prevTop });
     }
     flipTops.current.clear();
+    if (entries.length === 0) return;
+
+    // 先清空旧过渡与位移再量新布局位置：连拖跨多行时若不先清空，getBoundingClientRect()
+    // 会夹带上一轮未跑完的 translateY，算出错误 dy 导致行瞬移回弹。
+    for (const { el } of entries) {
+      el.style.transition = 'none';
+      el.style.transform = '';
+    }
+
+    const moved: Array<{ el: HTMLDivElement; dy: number }> = [];
+    for (const { el, prevTop } of entries) {
+      const dy = prevTop - el.getBoundingClientRect().top;
+      if (Math.abs(dy) >= 0.5) {
+        moved.push({ el, dy });
+      } else {
+        el.style.transition = '';
+      }
+    }
+    if (moved.length === 0) return;
+
+    for (const { el, dy } of moved) {
+      el.style.transform = `translateY(${dy}px)`;
+    }
+    // 强制提交首帧倒置位置，避免浏览器把倒置设值与清空合并进同一帧跳过过渡。
+    void listRef.current?.offsetHeight;
+
+    const cleanups: Array<() => void> = [];
+    const rafId = requestAnimationFrame(() => {
+      for (const { el } of moved) {
+        el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
+        el.style.transform = '';
+        const onEnd = (ev: TransitionEvent): void => {
+          if (ev.target !== el || ev.propertyName !== 'transform') return;
+          el.style.transition = '';
+          el.removeEventListener('transitionend', onEnd);
+          el.removeEventListener('transitioncancel', onEnd);
+        };
+        el.addEventListener('transitionend', onEnd);
+        el.addEventListener('transitioncancel', onEnd);
+        cleanups.push(() => {
+          el.removeEventListener('transitionend', onEnd);
+          el.removeEventListener('transitioncancel', onEnd);
+        });
+      }
+    });
+    flipCleanupRef.current = () => {
+      cancelAnimationFrame(rafId);
+      for (const fn of cleanups) fn();
+    };
   });
 
-  const previewMove = (overId: EngineId): void => {
-    if (!dragId || dragId === overId) return;
-    const cur = draft ?? baseOrder;
-    const from = cur.indexOf(dragId);
-    const to = cur.indexOf(overId);
-    if (from < 0 || to < 0 || from === to) return;
+  /**
+   * 计算各行在当前逻辑序 `cur` 下的未变换布局槽位。
+   * 优先从容器 `listRef` 顶边累加每行高度（不受子行 FLIP `translateY` 污染，且在
+   * React 尚未提交重排的同帧连发 `dragover` 中也能立刻得到新序槽位）；容器未测量时
+   * 退回剥除 `translateY` 后的行顶边顺排。
+   */
+  const measureLayoutSlots = (cur: readonly EngineId[]): DragRowSlot[] => {
+    const listEl = listRef.current;
+    const listRect = listEl?.getBoundingClientRect();
+    if (listEl && listRect && listRect.height > 0) {
+      let cursorTop = listRect.top + (listEl.clientTop || 0);
+      return cur.map((id) => {
+        const el = rowRefs.current.get(id);
+        const height = el ? el.getBoundingClientRect().height : 0;
+        const slot: DragRowSlot = { top: cursorTop, height };
+        cursorTop += height;
+        return slot;
+      });
+    }
+    const raw = cur.map((id) => {
+      const el = rowRefs.current.get(id);
+      if (!el) return { top: 0, height: 0 };
+      const rect = el.getBoundingClientRect();
+      const ty = parseTranslateY(el.style.transform || getComputedStyle(el).transform);
+      return { top: rect.top - ty, height: rect.height };
+    });
+    const validTops = raw.filter((r) => r.height > 0).map((r) => r.top);
+    if (validTops.length === 0) return raw;
+    let cursorTop = Math.min(...validTops);
+    return raw.map((r) => {
+      const slot: DragRowSlot = { top: cursorTop, height: r.height };
+      cursorTop += r.height;
+      return slot;
+    });
+  };
+
+  const previewMoveAt = (clientY: number): void => {
+    const activeId = dragIdRef.current;
+    if (!activeId) return;
+    const cur = draftRef.current ?? baseOrder;
+    const from = cur.indexOf(activeId);
+    if (from < 0) return;
+    const to = resolveVerticalDragTarget(measureLayoutSlots(cur), from, clientY);
+    if (to === from) return;
     const next = [...cur];
     next.splice(from, 1);
-    next.splice(to, 0, dragId);
+    next.splice(to, 0, activeId);
+    draftRef.current = next;
     snapshotRows();
     setDraft(next);
   };
 
   const commitDrag = (): void => {
-    if (draft && draft.join('|') !== baseOrder.join('|')) {
-      onOrderCommit?.(draft);
+    const finalDraft = draftRef.current;
+    if (finalDraft && finalDraft.join('|') !== baseOrder.join('|')) {
+      onOrderCommit?.(finalDraft);
     }
     dropCommitted.current = true;
   };
 
   const endDrag = (): void => {
+    dragIdRef.current = null;
+    dragArmedIdRef.current = null;
     setDragId(null);
     setDragArmedId(null);
-    if (!dropCommitted.current && draft) {
-      snapshotRows();
-      setDraft(null);
+    if (!dropCommitted.current) {
+      const startDraft = dragStartDraftRef.current;
+      const curKey = draftRef.current?.join('|') ?? null;
+      const startKey = startDraft?.join('|') ?? null;
+      if (curKey !== startKey) {
+        draftRef.current = startDraft;
+        snapshotRows();
+        setDraft(startDraft);
+      }
     }
+    dragStartDraftRef.current = null;
     dropCommitted.current = false;
   };
 
   useEffect(() => {
-    if (draft && !dragId && draft.join('|') === baseOrder.join('|')) setDraft(null);
+    if (!dragArmedId || dragId) return;
+    const disarm = (): void => {
+      if (dragIdRef.current) return;
+      dragArmedIdRef.current = null;
+      setDragArmedId(null);
+    };
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('pointercancel', disarm);
+    return () => {
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('pointercancel', disarm);
+    };
+  }, [dragArmedId, dragId]);
+
+  useEffect(() => {
+    if (draft && !dragId && draft.join('|') === baseOrder.join('|')) {
+      draftRef.current = null;
+      setDraft(null);
+    }
   }, [draft, dragId, baseOrder]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      flipCleanupRef.current?.();
+      flipCleanupRef.current = null;
     };
   }, []);
 
@@ -841,9 +1021,23 @@ export function EngineCliVersionSection({
       {hint && <p className="mb-2.5 text-[11.5px] leading-relaxed text-ink-faint">{hint}</p>}
 
       <div
+        ref={listRef}
         aria-busy={checkingAll || rechecking.size > 0}
         className="overflow-hidden rounded-xl border border-line bg-bg-panel"
-        onDragOver={(e) => e.preventDefault()}
+        onDragEnter={(e) => {
+          if (dragIdRef.current) e.preventDefault();
+        }}
+        onDragOver={(e) => {
+          if (!dragIdRef.current) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+          previewMoveAt(e.clientY);
+        }}
+        onDrop={(e) => {
+          if (!dragIdRef.current) return;
+          e.preventDefault();
+          commitDrag();
+        }}
       >
         {displayList.length === 0 ? (
           <div className="flex items-center justify-center gap-2 px-4 py-6 text-ui text-ink-faint">
@@ -909,26 +1103,26 @@ export function EngineCliVersionSection({
             return (
               <div
                 key={info.engine}
+                data-engine-row={info.engine}
                 ref={(el) => {
                   if (el) rowRefs.current.set(info.engine, el);
                   else rowRefs.current.delete(info.engine);
                 }}
-                draggable={dragArmedId === info.engine}
+                draggable={dragArmedId === info.engine || dragId === info.engine}
                 onDragStart={(e) => {
-                  if (dragArmedId !== info.engine) {
+                  if (dragArmedIdRef.current !== info.engine && dragArmedId !== info.engine) {
                     e.preventDefault();
                     return;
                   }
-                  setDragId(info.engine);
+                  dragIdRef.current = info.engine;
+                  dragStartDraftRef.current = draftRef.current;
                   dropCommitted.current = false;
-                  e.dataTransfer.effectAllowed = 'move';
-                  if (DRAG_BLANK_IMG) e.dataTransfer.setDragImage(DRAG_BLANK_IMG, 0, 0);
-                }}
-                onDragEnter={() => previewMove(info.engine)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  commitDrag();
+                  setDragId(info.engine);
+                  if (e.dataTransfer) {
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData?.('text/plain', info.engine);
+                    if (DRAG_BLANK_IMG) e.dataTransfer.setDragImage?.(DRAG_BLANK_IMG, 0, 0);
+                  }
                 }}
                 onDragEnd={endDrag}
                 onClick={() => {
@@ -938,20 +1132,27 @@ export function EngineCliVersionSection({
                 }}
                 className={`group/row transition ${i > 0 ? 'border-t border-line' : ''} ${
                   onOpenEngine ? 'cursor-pointer hover:bg-bg-hover/60' : ''
-                } ${dragging ? 'z-10 opacity-70 bg-bg-hover shadow-lg' : ''} ${off ? 'opacity-60' : ''}`}
+                } ${dragging ? 'relative z-10 opacity-70 bg-bg-hover shadow-lg' : ''} ${off ? 'opacity-60' : ''}`}
               >
                 <div className={ROW_GRID_CLS}>
                   {/* 列 1：排序手柄（绝对居中，接入 Tip 组件） */}
                   <div className="flex w-[20px] shrink-0 items-center justify-center self-center">
-                    <Tip content={t('engineOrderDrag')} side="top">
+                    <Tip content={t('engineOrderDrag')} side="top" disabled={dragId !== null}>
                       <div
                         data-drag-handle
                         className="group/drag flex h-6 w-5 items-center justify-center select-none text-ink-faint/50 hover:text-ink cursor-grab active:cursor-grabbing rounded hover:bg-bg-hover/60 transition"
                         onPointerDown={(e) => {
+                          if (e.button !== 0) return;
                           e.stopPropagation();
+                          dragArmedIdRef.current = info.engine;
                           setDragArmedId(info.engine);
                         }}
-                        onPointerUp={() => setDragArmedId(null)}
+                        onPointerUp={() => {
+                          if (dragIdRef.current) return;
+                          dragArmedIdRef.current = null;
+                          setDragArmedId(null);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
                       >
                         <GripVertical size={13} className="shrink-0 group-hover/drag:text-accent transition" />
                       </div>

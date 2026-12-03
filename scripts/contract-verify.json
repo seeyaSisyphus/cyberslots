@@ -4412,6 +4412,15 @@
         "src/main/engine/antigravity/AntigravityAdapter.ts",
         "src/main/engine/session/sessionSwitchCoordinator.ts"
       ]
+    },
+    "764": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/EngineCliVersionSection.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/EngineCliVersionSection.tsx"
+      ]
     }
   }
 }
