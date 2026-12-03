@@ -21,7 +21,8 @@ vi.mock('../compatAudit', () => ({
   compatAudit: { record: audit.record, snapshot: () => ({ engines: {}, logFile: '' }) },
 }));
 
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, UnifiedMessage } from '@shared/types';
+import { foldMessages } from '@shared/messageFold';
 import { createFakeCodexSession, type FakeCodexSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 type Json = Record<string, unknown>;
@@ -444,5 +445,90 @@ describe('CodexAdapter 子代理任务书取证：压缩 rollout（.jsonl.zst，
     expect(h.events.some((e) => e.type === 'error')).toBe(false);
     expect(lastTaskPrompt(h.events)).toBeUndefined();
     expect(lastSubagent(h.events)?.model).toBe('wb/g:deepseek-flash');
+  });
+});
+
+describe('CodexAdapter 0.173+ 子代理落盘滞后补拉与 activity.model 兜底', () => {
+  it('★ subAgentActivity 时 thread/list 返回空 → 子线程 turn/started 触发补拉并回填模型/角色/任务书', async () => {
+    let calls = 0;
+    const file = join(home!, 'sessions', '2026', '12', '03', 'rollout-sub.jsonl');
+    writeRollout(file, '/root/review_x', '0.173 滞后落盘的派发任务书');
+    const h = await makeHarness(() => {
+      calls += 1;
+      return calls === 1 ? { data: [] } : { data: [threadRow({ path: file, agentRole: 'explorer' })] };
+    });
+    await h.session.pushNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: {
+        type: 'subAgentActivity',
+        id: 'sa-1',
+        kind: 'started',
+        agentThreadId: 'sub-1',
+        agentPath: '/root/review_x',
+        model: 'wb/g:deepseek-flash',
+      },
+    });
+    await vi.waitFor(() => expect(calls).toBe(1));
+    expect(lastSubagent(h.events)).toBeUndefined();
+    await h.session.pushNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-t1' } });
+    await vi.waitFor(() => expect(lastTaskPrompt(h.events)).toBe('0.173 滞后落盘的派发任务书'));
+    await h.session.dispose();
+    expect(calls).toBe(2);
+    expect(lastSubagent(h.events)).toMatchObject({
+      model: 'wb/g:deepseek-flash',
+      modelSource: 'engine',
+      agentType: 'explorer',
+    });
+  });
+
+  it('★ thread/list 失败且 subAgentActivity 带 model → 收卡兜底回填模型并按模型入账 byModel', async () => {
+    const h = await makeHarness(() => {
+      throw Object.assign(new Error('Method not found'), { code: -32601 });
+    });
+    const { done } = await h.session.startTurn();
+    await h.session.pushNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: {
+        type: 'subAgentActivity',
+        id: 'sa-1',
+        kind: 'started',
+        agentThreadId: 'sub-1',
+        agentPath: '/root/review_x',
+        model: 'wb/g:deepseek-flash',
+      },
+    });
+    await vi.waitFor(() => expect(h.calls.length).toBeGreaterThanOrEqual(1));
+    await h.session.pushNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-t1' } });
+    await vi.waitFor(() => expect(h.calls.length).toBeLessThanOrEqual(2));
+    await h.session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-1',
+      tokenUsage: {
+        last: { inputTokens: 100, cachedInputTokens: 20, outputTokens: 25 },
+        total: { inputTokens: 100, cachedInputTokens: 20, outputTokens: 25 },
+      },
+    });
+    await h.session.pushNotification('turn/completed', { threadId: 'sub-1', turn: { id: 'sub-t1', status: 'completed' } });
+    await h.session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await done;
+    await h.session.dispose();
+
+    let folded: UnifiedMessage[] = [];
+    for (const ev of h.events) folded = foldMessages(folded, ev);
+    const card = folded.find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolCallId === CARD);
+    expect(card?.content?.subagent).toMatchObject({
+      model: 'wb/g:deepseek-flash',
+      modelSource: 'engine',
+      stats: { totalTokens: 125 },
+    });
+    const turnEnd = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(turnEnd?.usage?.byModel).toEqual([
+      expect.objectContaining({
+        model: 'wb/g:deepseek-flash',
+        inputTokens: 100,
+        outputTokens: 25,
+      }),
+    ]);
   });
 });

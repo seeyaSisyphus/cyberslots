@@ -97,6 +97,7 @@
 | BP-ENG-037 | 会话收口只清索引，已终态子代理转录 / 入参与结果正文随 adapter 生命期常驻 | 1 | engine | `onSessionSettled` 释放终态视图的 `transcript` / `taskPrompt` / `resultText`（仅留去重壳），在跑视图不动 | ✅ 单测锚点（`ompSubagentBatch.test.ts`） | 2026-12-02 |
 | BP-ENG-038 | WebSocket 在 `CONNECTING` 阶段被 `close()`，异步 error 落成主进程 `uncaughtException` | 1 | engine | 关闭前先挂空 `error` 监听，`CONNECTING` 走 `terminate()`、其余 `close()`；关闭期预期错误不外溢 | ✅ 单测锚点（`DshServerHost.error.test.ts`） | 2026-12-02 |
 | BP-REMOTE-007 | 多域刷新共用一个拉取代次，并发刷新抢先即整轮丢弃其余域快照 | 1 | remote | 代次按域拆（`refreshAll` / `sessionList` / `archived`），只让位被抢先的那一域，其余按各自同步车道落地；单路失败不连坐、被取代轮次不刷新鲜度 | ✅ 单测锚点（`remoteStore.approvalsReconcile` / `archiveEcho` / `navigateRefresh`） | 2026-12-03 |
+| BP-ENG-039 | 旁路列表/落盘取证只在事件到达瞬间查一次，异步落盘未就绪被当作不存在 | 2 | engine | 未命中不判无：后续生命周期信号补拉 + 事件自报字段兜底；RPC 明确 `-32600`/`-32601` 才短路 | ✅ 单测锚点（`CodexAdapter.subagentMetaFetch`） | 2026-12-03 |
 
 ## 归档
 

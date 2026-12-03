@@ -88,6 +88,8 @@ export interface SubagentCard {
   taskPromptFrozen?: boolean;
   model?: string;
   modelSource?: 'engine' | 'inherited' | 'configured';
+  /** `subAgentActivity(started)` 自报模型，作为 `thread/list` 未命中时的保底兜底。 */
+  activityModel?: string;
   role?: string;
   taskPromptSent?: boolean;
   taskPromptAuthoritative?: boolean;

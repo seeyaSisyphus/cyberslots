@@ -94,6 +94,7 @@ export class CodexSubagents {
   private readonly pendingMissingTaskPromptIds = new Set<string>();
   private curMultiAgentVersion: CodexMultiAgentVersion | undefined;
   private subagentMetaFetch: Promise<void> | undefined;
+  private subagentMetaUnsupported = false;
   private readonly subagentMetaDone = new Set<string>();
   private subagentMetaCursor = '';
   private readonly subagentMetaPending = new Set<string>();
@@ -250,6 +251,7 @@ export class CodexSubagents {
     this.pendingMissingTaskPromptIds.clear();
     this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
     this.guardianThreads.clear();
+    this.subagentMetaUnsupported = false;
     this.subagentMetaDone.clear();
     this.subagentMetaPending.clear();
   }
@@ -277,6 +279,11 @@ export class CodexSubagents {
       case 'turn.started': {
         const subCard = this.subagentCard(thread);
         if (event.codexTurnId) subCard.codexTurnId = event.codexTurnId;
+        // codex >=0.173 在 subAgentActivity(started) 时子线程尚未落盘 state_db，
+        // 若前置 thread/list 未命中（未进 subagentMetaDone），于子线程首个 turn/started 补拉一次。
+        if (!this.subagentMetaDone.has(thread)) {
+          this.ensureSubagentMeta(thread);
+        }
         return;
       }
       case 'tokenUsage.updated': {
@@ -385,6 +392,7 @@ export class CodexSubagents {
     const kind = item.activityKind;
     if (kind === 'started') {
       const card = this.subagentCard(agentThread);
+      if (item.model) card.activityModel = item.model;
       const path = item.agentPath;
       this.countBackgroundAgent(agentThread, path ? agentDisplayName(path) : undefined);
       if (path && card.path !== path) {
@@ -404,7 +412,7 @@ export class CodexSubagents {
     }
   }
   ensureSubagentMeta(thread: string): void {
-    if (!thread || this.host.isDisposed()) return;
+    if (!thread || this.host.isDisposed() || this.subagentMetaUnsupported) return;
     if (this.subagentMetaDone.has(thread)) return;
     if (this.subagentMetaFetch) {
       this.subagentMetaPending.add(thread);
@@ -659,6 +667,9 @@ export class CodexSubagents {
         );
       } catch (err) {
         const code = (err as { code?: number } | null | undefined)?.code;
+        if (code === -32600 || code === -32601) {
+          this.subagentMetaUnsupported = true;
+        }
         if (code === -32600) {
           compatAudit.record('codex', 'rejected-method', `thread/list(${parentThreadId}): invalid_request`, {
             code,
@@ -735,6 +746,12 @@ export class CodexSubagents {
   private closeSubagentCard(thread: string, status: ToolCallStatus): void {
     const card = this.subagentCards.get(thread);
     if (!card) return;
+    if ((!card.model || card.modelSource === 'configured') && card.activityModel) {
+      if (this.takeSubagentModel(card, card.activityModel, 'engine')) {
+        this.auditCodexRoleModelDrift(card);
+        this.emitSubagentMeta(card);
+      }
+    }
     card.stream.close();
     const ownerTurn = card.localTurnId;
     let turnTokens: number | undefined;

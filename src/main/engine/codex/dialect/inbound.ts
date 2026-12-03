@@ -63,6 +63,7 @@ export type CodexDecodedItem =
       readonly agentThreadId: string;
       readonly activityKind: string;
       readonly agentPath: string;
+      readonly model?: string;
     }
   | {
       readonly kind: 'contextCompaction';
@@ -495,6 +496,7 @@ function decodeMainItem(
         agentThreadId: String(item.agentThreadId ?? ''),
         activityKind: String(item.kind ?? ''),
         agentPath: String(item.agentPath ?? ''),
+        ...(typeof item.model === 'string' && item.model.trim() ? { model: item.model.trim() } : {}),
       };
     case 'contextCompaction':
       return {
