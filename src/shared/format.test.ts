@@ -443,6 +443,12 @@ describe('format 共享真源', () => {
     [999, "999 B"],
     [1025, "1.0 KB"],
     [4096, "4.0 KB"],
+    // <1KB 的小数（速率 = 字节/耗时，会带浮点长尾）：最多两位小数，去尾零，不归零
+    [14.010507880910684, "14.01 B"],
+    [7.2, "7.2 B"],
+    [0.5, "0.5 B"],
+    [0.004, "0.01 B"],
+    [1023.99, "1023.99 B"],
     ];
     for (const [n, expected] of cases) expect(fmtBytes(n)).toBe(expected);
     expect(cases.length).toBeGreaterThanOrEqual(20);

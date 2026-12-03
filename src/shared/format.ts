@@ -151,12 +151,16 @@ export function fmtCtxWindow(n: number): string {
   return String(n);
 }
 
-/** 字节大小：KB/MB/GB 一位小数，<1KB 原值 B。 */
+/** 字节大小：KB/MB/GB 一位小数；<1KB 整数原值，小数最多两位（速率等）。 */
 export function fmtBytes(n: number): string {
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
   if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${n} B`;
+  // <1KB：字节计数天然是整数（原值直出）；速率等带小数的值最多两位，绝不吐浮点长尾
+  // （`bytes/elapsed` 会给出 14.010507880910684 这种尾巴）。真小到 0.01 以下的正值也不归零（同 `fmtSeconds`）。
+  if (Number.isInteger(n)) return `${n} B`;
+  const v = n > 0 ? Math.max(0.01, Math.round(n * 100) / 100) : n;
+  return `${v.toFixed(2).replace(/\.?0+$/, '')} B`;
 }
 
 // ---------------------------------------------------------------------- 时长
