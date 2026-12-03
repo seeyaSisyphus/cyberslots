@@ -59,9 +59,16 @@ describe('ci-guard：假 CI 识别与剥离', () => {
   });
 
   it('真探针在当前环境（开发壳注入 CI=true）判为假 CI', () => {
-    // 子进程默认环境：harness 会把 CI=true 注入进来，但不带任何 vendor 变量。
-    // 若这里为真，说明探针把「注入的 CI」当成了真 CI 信号 —— 剥离会整体失效。
-    const out = execFileSync(process.execPath, ['--input-type=module', '-e', PROBE], { encoding: 'utf8' });
+    // 子进程默认环境：即使宿主跑在真 CI（含 GITHUB_ACTIONS 等 vendor 变量），此处只注 CI=true
+    // 不带 vendor 变量，证明「仅有假 CI」时仍被正确识别并剥离。
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', PROBE], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        SYSTEMROOT: process.env.SYSTEMROOT,
+        CI: 'true',
+      },
+    });
     expect(out).toBe('false');
   });
 

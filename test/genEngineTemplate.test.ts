@@ -17,7 +17,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterAll, describe, expect, it } from 'vitest';
@@ -50,7 +50,17 @@ afterAll(() => {
 });
 
 function makeTmpDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'cs-gen-engine-'));
+  const repoRootDrive = parse(ROOT).root.toLowerCase();
+  for (const candidate of [tmpdir(), process.env.RUNNER_TEMP]) {
+    if (candidate && parse(candidate).root.toLowerCase() === repoRootDrive) {
+      const dir = mkdtempSync(join(candidate, 'cs-gen-engine-'));
+      tmpDirs.push(dir);
+      return dir;
+    }
+  }
+  const base = join(ROOT, 'node_modules', '.tsout');
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(join(base, 'cs-gen-engine-'));
   tmpDirs.push(dir);
   return dir;
 }

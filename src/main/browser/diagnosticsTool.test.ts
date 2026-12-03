@@ -431,8 +431,10 @@ describe("SourceMap v3 Base64-VLQ 解码与 Console 堆栈还原", () => {
       );
       const appParsed = jsonOf(appOut);
       const ownedDir = join(appHeapDir, "owned");
-      expect(statSync(ownedDir).mode & 0o777).toBe(0o700);
-      expect(statSync(appParsed.filePath as string).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") {
+        expect(statSync(ownedDir).mode & 0o777).toBe(0o700);
+        expect(statSync(appParsed.filePath as string).mode & 0o777).toBe(0o600);
+      }
 
       const wsDir = join(dir, "workspace-out");
       mkdirSync(wsDir, { recursive: true, mode: 0o755 });

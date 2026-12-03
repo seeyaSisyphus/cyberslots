@@ -57,7 +57,9 @@ describe('materializeRecordNet（勾选才落盘）', () => {
     expect(n).toBeTruthy();
     created.push(n!.path);
     expect(existsSync(n!.path)).toBe(true);
-    expect(statSync(n!.path).mode & 0o077).toBe(0);
+    if (process.platform !== 'win32') {
+      expect(statSync(n!.path).mode & 0o077).toBe(0);
+    }
     expect(readFileSync(n!.path, 'utf8')).toContain('"entries"');
     expect(materializeRecordNet(tab)).toBe(n);
   });

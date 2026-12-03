@@ -6,7 +6,7 @@
  *  3. `codex` 不再在方言目录 `codex/dialect/` 外保留 `KNOWN_IGNORED_*` 开关表。
  */
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -57,7 +57,7 @@ describe('P1.1 / P1.2: 8/8 dialect census, unknown-frame issue, and WireDecoder 
     expect(wireDecoders.length).toBe(8);
 
     for (const decoderPath of wireDecoders) {
-      const base = decoderPath.split('/').pop()!.replace(/\.ts$/u, '');
+      const base = basename(decoderPath, '.ts');
       const importers = prodFiles.filter(
         (file) => file !== decoderPath && new RegExp(`['"][^'"]*${base}['"]`, 'u').test(readFileSync(file, 'utf8')),
       );
@@ -65,7 +65,7 @@ describe('P1.1 / P1.2: 8/8 dialect census, unknown-frame issue, and WireDecoder 
     }
 
     const codexNonDialect = collectProdFiles(join(ENGINE_ROOT, 'codex')).filter(
-      (file) => !file.includes('/codex/dialect/'),
+      (file) => !file.replaceAll('\\', '/').includes('/codex/dialect/'),
     );
     for (const file of codexNonDialect) {
       expect(readFileSync(file, 'utf8')).not.toMatch(/KNOWN_IGNORED_/u);

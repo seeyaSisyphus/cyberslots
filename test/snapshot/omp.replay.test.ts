@@ -777,7 +777,9 @@ describe('omp 真实录制回放', () => {
     const endResult = isRecord(toolEnd?.result) ? toolEnd.result : undefined;
     const endDetails = endResult && isRecord(endResult.details) ? endResult.details : undefined;
     // 夹具里的 `<cwd>` 必须被映射到本次临时 cwd，路径证据才可用于归因判断。
-    expect(endDetails?.resolvedPath).toBe(join(env.cwd, 'WIRE_EDIT.txt'));
+    expect(String(endDetails?.resolvedPath).replace(/\\/g, '/')).toBe(
+      join(env.cwd, 'WIRE_EDIT.txt').replace(/\\/g, '/'),
+    );
     assertPromptCorrespondence(harness, plan);
 
     await settleAndDispose(harness);

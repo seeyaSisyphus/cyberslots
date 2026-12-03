@@ -13,9 +13,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, parse, relative } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
@@ -232,6 +232,19 @@ describe('假引擎演练 · 编译期穷举（真 tsc）', () => {
  * 并用真 tsc 证明漏传确实报错。
  */
 describe('planModeSupported 签名收紧（真 tsc fixture）', () => {
+  /** 创建与 ROOT 同盘符的临时目录（Windows 下 os.tmpdir() 常在 C: 而仓库在 D:，relative 会退回绝对盘符）。 */
+  function makeSameDriveTmpDir(prefix: string): string {
+    const repoRootDrive = parse(ROOT).root.toLowerCase();
+    for (const candidate of [tmpdir(), process.env.RUNNER_TEMP]) {
+      if (candidate && parse(candidate).root.toLowerCase() === repoRootDrive) {
+        return mkdtempSync(join(candidate, prefix));
+      }
+    }
+    const base = join(ROOT, 'node_modules', '.tsout');
+    mkdirSync(base, { recursive: true });
+    return mkdtempSync(join(base, prefix));
+  }
+
   /** 从临时目录指向真实 `src/shared/types.ts` 的相对模块说明符（跨平台正斜杠）。 */
   function typesSpecifier(dir: string): string {
     const rel = relative(dir, join(ROOT, 'src/shared/types')).replace(/\\/g, '/');
@@ -242,7 +255,7 @@ describe('planModeSupported 签名收紧（真 tsc fixture）', () => {
   const FLAGS = ['--target', 'es2022', '--module', 'esnext', '--moduleResolution', 'bundler'];
 
   it('★ 负样本：planModeSupported 漏传 agentPreset → TS2554', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cs-planmode-bad-'));
+    const dir = makeSameDriveTmpDir('cs-planmode-bad-');
     try {
       const file = join(dir, 'bad.ts');
       writeFileSync(
@@ -261,7 +274,7 @@ describe('planModeSupported 签名收紧（真 tsc fixture）', () => {
   }, 120_000);
 
   it('★ 正样本：显式 undefined 与 planModeEngineSupported 单参均编译通过', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cs-planmode-good-'));
+    const dir = makeSameDriveTmpDir('cs-planmode-good-');
     try {
       const file = join(dir, 'good.ts');
       writeFileSync(

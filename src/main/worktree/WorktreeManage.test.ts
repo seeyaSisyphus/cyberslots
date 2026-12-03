@@ -16,7 +16,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -50,7 +50,7 @@ vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
 const dirs: string[] = [];
 beforeEach(() => {
-  state.dir = mkdtempSync(join(tmpdir(), 'cyberslots-wtmanage-'));
+  state.dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-wtmanage-')));
   dirs.push(state.dir);
 });
 afterEach(() => {
@@ -59,7 +59,7 @@ afterEach(() => {
 });
 
 async function makeRepo(): Promise<string> {
-  const dir = mkdtempSync(join(tmpdir(), 'cyberslots-wtm-repo-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'cyberslots-wtm-repo-')));
   dirs.push(dir);
   git(dir, ['init', '-b', 'main']);
   git(dir, ['config', 'user.email', 't@t']);

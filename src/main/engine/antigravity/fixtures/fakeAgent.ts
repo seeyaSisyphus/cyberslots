@@ -7,7 +7,7 @@
  * ACP 侧按行收发 JSON-RPC，只依赖 Node 标准库。
  */
 
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -196,7 +196,7 @@ function readJsonl(path: string): Array<Record<string, unknown>> {
 
 /** 起一个真实 ACP stdio fake agent 并构造真实适配器。 */
 export function createAntigravityHarness(options: AntigravityHarnessOptions): AntigravityHarness {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-conformance-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'agy-conformance-')));
   const logPath = join(dir, 'requests.jsonl');
   const script = join(dir, 'agent.cjs');
   writeFileSync(script, fakeAgentSource(logPath, options));
@@ -226,7 +226,7 @@ export function createAntigravityHarness(options: AntigravityHarnessOptions): An
       if (cleaned) return;
       cleaned = true;
       await adapter.dispose();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     },
   };
 }

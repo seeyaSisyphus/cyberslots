@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -112,8 +113,8 @@ describe('LanRelayService 密钥生命周期', () => {
     expect(h.proc.start).toHaveBeenCalledTimes(2);
     expect(h.proc.start.mock.calls[1]?.[0].secret).toBe('secret-2');
     expect(h.proc.start.mock.calls[1]?.[0].extraEnv).toMatchObject({
-      RELAY_TLS_CERT: '/tmp/cyberslots-lan-lifecycle/remote-lan/cert.pem',
-      RELAY_TLS_KEY: '/tmp/cyberslots-lan-lifecycle/remote-lan/key.pem',
+      RELAY_TLS_CERT: join('/tmp/cyberslots-lan-lifecycle', 'remote-lan', 'cert.pem'),
+      RELAY_TLS_KEY: join('/tmp/cyberslots-lan-lifecycle', 'remote-lan', 'key.pem'),
     });
     expect(svc.legSpecs()[0]).toMatchObject({ ca: 'CERT-PEM' });
     expect(svc.exportCertificatePem()).toBe('CERT-PEM');

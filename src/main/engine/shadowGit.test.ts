@@ -313,12 +313,13 @@ describe('ShadowGit Checked API & 深层连通性核验', () => {
     const fakeHome = join(baseWork, 'fake-home');
     mkdirSync(join(fakeHome, '.config', 'git'), { recursive: true });
     const globalIgnore = join(baseWork, 'user-global-ignore');
+    const globalIgnoreGit = globalIgnore.replaceAll('\\', '/');
     const globalConfig = join(baseWork, 'user-gitconfig');
     const systemConfig = join(baseWork, 'system-gitconfig');
     writeFileSync(globalIgnore, 'keep.env\n');
-    writeFileSync(globalConfig, `[core]\n\texcludesFile = ${globalIgnore}\n`);
-    writeFileSync(systemConfig, `[core]\n\texcludesFile = ${globalIgnore}\n`);
-    writeFileSync(join(fakeHome, '.gitconfig'), `[core]\n\texcludesFile = ${globalIgnore}\n`);
+    writeFileSync(globalConfig, `[core]\n\texcludesFile = ${globalIgnoreGit}\n`);
+    writeFileSync(systemConfig, `[core]\n\texcludesFile = ${globalIgnoreGit}\n`);
+    writeFileSync(join(fakeHome, '.gitconfig'), `[core]\n\texcludesFile = ${globalIgnoreGit}\n`);
     writeFileSync(join(fakeHome, '.config', 'git', 'ignore'), 'keep.env\n');
     const keepEnv = join(work, 'keep.env');
     writeFileSync(keepEnv, 'GLOBAL_SECRET=orig\n');

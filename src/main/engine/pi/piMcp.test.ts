@@ -209,8 +209,10 @@ describe('piMcp · 生成扩展（凭据泄漏回归）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cs-pi-mcp-mode-'));
     try {
       const path = writePiMcpExtension(dir);
-      // 只断言「组/其他无权限位」——umask 不影响 owner 位。
-      expect(statSync(path).mode & 0o077).toBe(0);
+      if (process.platform !== 'win32') {
+        // 只断言「组/其他无权限位」——umask 不影响 owner 位（Windows NTFS 不支持 POSIX 权限位）。
+        expect(statSync(path).mode & 0o077).toBe(0);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

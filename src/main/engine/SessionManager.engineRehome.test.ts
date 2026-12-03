@@ -9,7 +9,7 @@
  *     不重复灌；cwd 锚点随成功建链刷新（仅 cwd 绑死引擎）。
  */
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -38,7 +38,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 beforeEach(() => {
-  state.dir = mkdtempSync(join(tmpdir(), 'sm-rehome-'));
+  state.dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'sm-rehome-')));
   dirs.push(state.dir);
 });
 

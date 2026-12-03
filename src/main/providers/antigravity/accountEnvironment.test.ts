@@ -62,8 +62,10 @@ describe('accountEnvironment', () => {
     });
     expect(existsSync(xdgConfig)).toBe(true);
     expect(existsSync(join(geminiDir, appDataDir))).toBe(true);
-    expect(statSync(xdgConfig).mode & 0o777).toBe(0o700);
-    expect(statSync(join(geminiDir, appDataDir)).mode & 0o777).toBe(0o700);
+    if (process.platform !== 'win32') {
+      expect(statSync(xdgConfig).mode & 0o777).toBe(0o700);
+      expect(statSync(join(geminiDir, appDataDir)).mode & 0o777).toBe(0o700);
+    }
   });
 
   it('隔离路径互不包含默认 HOME，各槽之间也不互相嵌套', () => {
@@ -240,9 +242,11 @@ describe('accountEnvironment · 凭据隔离事实', () => {
       DBUS_SESSION_BUS_ADDRESS: 'unix:path=/dev/null',
       BROWSER: '/bin/true',
     });
-    expect(statSync(join(home, '.cache')).mode & 0o777).toBe(0o700);
-    expect(statSync(join(home, '.local', 'share')).mode & 0o777).toBe(0o700);
-    expect(statSync(join(home, '.local', 'state')).mode & 0o777).toBe(0o700);
+    if (process.platform !== 'win32') {
+      expect(statSync(join(home, '.cache')).mode & 0o777).toBe(0o700);
+      expect(statSync(join(home, '.local', 'share')).mode & 0o777).toBe(0o700);
+      expect(statSync(join(home, '.local', 'state')).mode & 0o777).toBe(0o700);
+    }
   });
 
   it('Windows 隔离槽保留必要系统变量、规范化 Path 并隔离 APPDATA / LOCALAPPDATA / HOMEDRIVE', () => {
@@ -276,8 +280,14 @@ describe('accountEnvironment · 凭据隔离事实', () => {
       APPDATA: join(home, 'AppData', 'Roaming'),
       LOCALAPPDATA: join(home, 'AppData', 'Local'),
     });
-    expect(account.env?.HOMEDRIVE).toBeUndefined();
-    expect(account.env?.HOMEPATH).toBeUndefined();
+    const driveMatch = /^([A-Za-z]:)([\\/].*)$/.exec(home);
+    if (driveMatch) {
+      expect(account.env?.HOMEDRIVE).toBe(driveMatch[1]);
+      expect(account.env?.HOMEPATH).toBe(driveMatch[2]);
+    } else {
+      expect(account.env?.HOMEDRIVE).toBeUndefined();
+      expect(account.env?.HOMEPATH).toBeUndefined();
+    }
     expect(account.env?.GOOGLE_CLOUD_PROJECT).toBeUndefined();
     expect(account.env?.SECRET_TOKEN).toBeUndefined();
     expect(existsSync(join(home, 'AppData', 'Roaming'))).toBe(true);

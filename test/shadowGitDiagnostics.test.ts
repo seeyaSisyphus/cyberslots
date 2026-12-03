@@ -29,6 +29,15 @@ import {
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dirs: string[] = [];
 
+function resolvePythonBin(): string {
+  for (const bin of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+    const probe = spawnSync(bin, ['--version'], { stdio: 'ignore' });
+    if (probe.status === 0) return bin;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+const PYTHON_BIN = resolvePythonBin();
+
 function makeTmp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
@@ -140,7 +149,7 @@ describe('ShadowGit 诊断工具口径校验', () => {
       'utf8',
     );
 
-    const out = execFileSync('python3', [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
+    const out = execFileSync(PYTHON_BIN, [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
       cwd: ROOT,
       env: { ...process.env, CS_USER_DATA_DIR: base },
       encoding: 'utf8',
@@ -236,7 +245,7 @@ describe('ShadowGit 诊断工具口径校验', () => {
       events.map((e) => JSON.stringify({ ts: Date.now(), traceId: 't-ext', root: 'repo', ...e })).join('\n') + '\n',
       'utf8',
     );
-    const out = execFileSync('python3', [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
+    const out = execFileSync(PYTHON_BIN, [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
       cwd: ROOT,
       env: { ...process.env, CS_USER_DATA_DIR: base },
       encoding: 'utf8',

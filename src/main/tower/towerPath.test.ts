@@ -30,7 +30,7 @@ afterEach(async () => {
 describe('towerPath', () => {
   it('使用完整 sha256 隔离物理目录，并拒绝逃出 .tower', () => {
     expect(towerInstanceKey('session-test')).toBe('0a66466c292b4d132cb8baf7bd4447457020ff863f0ee6b2b18099c7ff2e0c0d');
-    expect(towerInstancePath('/repo', 'session-test', '.tower/comms/state.json')).toBe(
+    expect(towerInstancePath('/repo', 'session-test', '.tower/comms/state.json').replaceAll('\\', '/')).toBe(
       '/repo/.tower/instances/0a66466c292b4d132cb8baf7bd4447457020ff863f0ee6b2b18099c7ff2e0c0d/comms/state.json',
     );
     expect(() => towerInstancePath('/repo', 'session-test', '/outside')).toThrow(/escapes/);

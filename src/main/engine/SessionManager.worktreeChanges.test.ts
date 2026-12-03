@@ -183,7 +183,7 @@ describe('SessionManager worktree / 工作区切根 ShadowGit 同步', () => {
 
   it('4. sessionWorkspaceUpdate 仅调整非主目录顺序不清空台账，切换 activeCwd 时重绑', async () => {
     const { sm, seam } = setupSM();
-    const rootBase = realpathSync(mkdtempSync(join(tmpdir(), 'ws-switch-')));
+    const rootBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'ws-switch-')));
     dirs.push(rootBase);
     const dirA = makeWorkDir(rootBase, 'dirA');
     const dirB = makeWorkDir(rootBase, 'dirB');
@@ -209,7 +209,7 @@ describe('SessionManager worktree / 工作区切根 ShadowGit 同步', () => {
 
   it('5. worktreeManageRemoveCheckout 删除孤儿检出销毁影子库，宿主持有检出保留影子库', async () => {
     const { sm, seam } = setupSM();
-    const rootBase = realpathSync(mkdtempSync(join(tmpdir(), 'wt-manage-')));
+    const rootBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'wt-manage-')));
     dirs.push(rootBase);
     const sourceRepo = makeWorkDir(rootBase, 'repo');
     const orphanWt = makeWorkDir(rootBase, 'wt-orphan');

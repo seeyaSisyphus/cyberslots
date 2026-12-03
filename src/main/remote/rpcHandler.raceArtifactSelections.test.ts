@@ -9,7 +9,7 @@
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -374,11 +374,12 @@ describe('rpcHandler · 全量 4 类魔法贴 selections + removeQueued + select
       unknown,
       { displayText: string; selections: ChatSelection[] },
     ];
-    expect(engineText).toContain('<selection path="/repo/src/app.ts" lines="5-12">');
+    const expectedAppTs = resolve('/repo/src/app.ts');
+    expect(engineText).toContain(`<selection path="${expectedAppTs}" lines="5-12">`);
     expect(engineText).toContain('<terminal cwd="/repo">');
     expect(engineText).toContain('<browser-annotation>');
     expect(engineText).toContain('Request: 把提交按钮改宽');
-    expect(extras.selections[0]).toEqual({ ...codeSel, path: '/repo/src/app.ts', ext: '' });
+    expect(extras.selections[0]).toEqual({ ...codeSel, path: expectedAppTs, ext: '' });
     expect(extras.selections[1]).toEqual(termSel);
     expect(extras.selections[2]).toEqual(annSel);
     expect('attachmentPath' in (extras.selections[2] as unknown as Record<string, unknown>)).toBe(false);
@@ -400,11 +401,12 @@ describe('rpcHandler · 全量 4 类魔法贴 selections + removeQueued + select
     expect(annRpc.sessions.rename).toHaveBeenCalledWith('s1', '把提交按钮改宽');
 
     const codeRpc = setup();
+    const expectedCodePath = resolve('/repo/src/app.ts');
     await codeRpc.rpc.handle(
       'session.send',
       {
         sessionId: 's1',
-        text: 'app.ts#L5-12(/repo/src/app.ts)',
+        text: `app.ts#L5-12(${expectedCodePath})`,
         nonce: 'n-title-code',
         selections: [{ ...codeSel, path: '/repo/src/app.ts' }],
       },
