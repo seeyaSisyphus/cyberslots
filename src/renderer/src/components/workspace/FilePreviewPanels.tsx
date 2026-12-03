@@ -203,6 +203,7 @@ export function MdSelectionArea({
   fileName,
   ext,
   sessionId,
+  linkSessionId,
   readOnly = false,
   addSelection,
   t,
@@ -212,10 +213,12 @@ export function MdSelectionArea({
   fileName: string;
   ext: string;
   sessionId: string;
+  linkSessionId?: string;
   readOnly?: boolean;
   addSelection: (sessionId: string, sel: CodeSelection) => void;
   t: (key: MsgKey, params?: TParams) => string;
 }): JSX.Element {
+  const effectiveLinkSessionId = linkSessionId ?? sessionId;
   const rootRef = useRef<HTMLDivElement>(null);
   const [selBtn, setSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
 
@@ -267,12 +270,12 @@ export function MdSelectionArea({
       <MdRender
         text={text}
         className="md-body px-4 py-3"
-        sessionId={sessionId}
+        sessionId={effectiveLinkSessionId}
         a={(props) => (
           <MdLink
             {...props}
             href={readOnly && props.href ? resolveRelativeSiblingPath(path, props.href) : props.href}
-            sessionId={sessionId}
+            sessionId={effectiveLinkSessionId}
           />
         )}
       />

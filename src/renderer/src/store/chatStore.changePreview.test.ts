@@ -9,7 +9,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { activateLocalFileLink, activateWebLink } from '../linkActions';
 import { useChatStore } from './chatStore';
+import { cleanupDeletedSidechatHostArtifacts } from './chatStoreHelpers';
+import { useConfirmStore } from './confirmStore';
+import { useToastStore } from './toastStore';
 
 type AnyBridge = Record<string, unknown>;
 
@@ -44,6 +48,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  useConfirmStore.getState().answer('cancel');
+  useToastStore.setState({ active: null });
   delete (window as unknown as { cyberslots?: AnyBridge }).cyberslots;
 });
 
@@ -135,5 +142,505 @@ describe('requestChangePreview — 多根工作区', () => {
     resolveFn('D:/projects/app/app-api/config/config.uat.json');
     await tick();
     expect(useChatStore.getState().pendingChangePreview['s-multi']).toBeUndefined();
+  });
+});
+
+describe('sidechat 分支 → 宿主 RightDock 面板路由', () => {
+  it('requestFilePreview：用分支自身解析路径，预览信号落到宿主 parentId（worktree 同样适用）', async () => {
+    const parent = {
+      id: 's-parent',
+      chatMode: 'work',
+      cwd: 'D:/repo/main',
+      workspaceRoots: ['D:/repo/main'],
+    };
+    const side = {
+      id: 's-side',
+      chatMode: 'work',
+      sidechat: true,
+      parentId: 's-parent',
+      cwd: 'D:/userData/worktrees/side-branch',
+      workspaceRoots: ['D:/userData/worktrees/side-branch'],
+    };
+    useChatStore.setState({
+      activeSessionId: 's-parent',
+      sessions: [parent as never, side as never],
+      pendingFilePreview: {},
+    } as never);
+    const bridge = installBridge(async () => 'D:/userData/worktrees/side-branch/liulanqi.md');
+
+    const res = await useChatStore.getState().requestFilePreview('s-side', 'liulanqi.md', 42);
+    expect(res).toMatchObject({ ok: true, path: 'D:/userData/worktrees/side-branch/liulanqi.md' });
+    expect(bridge.fsResolve).toHaveBeenCalledWith('s-side', 'liulanqi.md');
+    expect(useChatStore.getState().pendingFilePreview['s-parent']).toMatchObject({
+      path: 'D:/userData/worktrees/side-branch/liulanqi.md',
+      line: 42,
+    });
+    expect(useChatStore.getState().pendingFilePreview['s-side']).toBeUndefined();
+  });
+
+  it('requestChangePreview：sidechat 分支走分支解析并落到宿主文件预览，透传 line，失败弹瞬态 Toast', async () => {
+    const parent = {
+      id: 's-parent',
+      chatMode: 'work',
+      cwd: 'D:/repo/main',
+      workspaceRoots: ['D:/repo/main'],
+    };
+    const side = {
+      id: 's-side',
+      chatMode: 'work',
+      sidechat: true,
+      parentId: 's-parent',
+      cwd: 'D:/repo/main',
+      workspaceRoots: ['D:/repo/main'],
+    };
+    useChatStore.setState({
+      activeSessionId: 's-parent',
+      sessions: [parent as never, side as never],
+      pendingFilePreview: {},
+      pendingChangePreview: {},
+    } as never);
+    const bridge = installBridge(async () => 'D:/repo/main/src/foo.ts');
+
+    useChatStore.getState().requestChangePreview('s-side', 'src/foo.ts', 200);
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().pendingFilePreview['s-parent']).toMatchObject({
+        path: 'D:/repo/main/src/foo.ts',
+        line: 200,
+        sourceSessionId: 's-side',
+      });
+    });
+    expect(bridge.fsResolve).toHaveBeenCalledWith('s-side', 'src/foo.ts');
+    expect(useChatStore.getState().pendingChangePreview['s-parent']).toBeUndefined();
+    expect(useChatStore.getState().pendingChangePreview['s-side']).toBeUndefined();
+
+    // 找不到文件 → 走 showToast 警告
+    useToastStore.setState({ active: null });
+    installBridge(async () => null);
+    useChatStore.getState().requestChangePreview('s-side', 'missing.ts', 12);
+    await vi.waitFor(() => {
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+      expect(useToastStore.getState().active?.message).toContain('missing.ts');
+    });
+
+    // resolve 抛错 → 走 showToast 警告
+    useToastStore.setState({ active: null });
+    installBridge(async () => {
+      throw new Error('ipc down');
+    });
+    useChatStore.getState().requestChangePreview('s-side', 'broken.ts', 5);
+    await vi.waitFor(() => {
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+      expect(useToastStore.getState().active?.message).toContain('ipc down');
+    });
+  });
+
+  it('同毫秒连点 requestFilePreview：单调 nonce 严格递增，不被 FilePreview 同行去重吞掉', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-03T12:00:00.000Z'));
+    installBridge(async (_sid, raw) => `D:/repo/${raw}`);
+    useChatStore.setState({
+      sessions: [
+        { id: 's-parent', chatMode: 'work', cwd: 'D:/repo' } as never,
+        { id: 's-side', chatMode: 'work', sidechat: true, parentId: 's-parent', cwd: 'D:/repo' } as never,
+      ],
+      pendingFilePreview: {},
+    } as never);
+
+    await useChatStore.getState().requestFilePreview('s-side', 'a.md', 18);
+    const n1 = useChatStore.getState().pendingFilePreview['s-parent']?.nonce;
+    await useChatStore.getState().requestFilePreview('s-side', 'a.md', 18);
+    const n2 = useChatStore.getState().pendingFilePreview['s-parent']?.nonce;
+
+    expect(typeof n1).toBe('number');
+    expect(typeof n2).toBe('number');
+    expect(n2!).toBeGreaterThan(n1!);
+  });
+
+  it('webOpenInPanel：sidechat 内打开网页/HTML 时切开宿主 RightDock；宿主已弹出独立窗时保持原状不拆 dock', async () => {
+    const webOpen = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: AnyBridge }).cyberslots = { webOpen };
+    useChatStore.setState({
+      sessions: [
+        { id: 's-parent', chatMode: 'work', cwd: 'D:/repo' } as never,
+        { id: 's-side', chatMode: 'work', sidechat: true, parentId: 's-parent', cwd: 'D:/repo' } as never,
+      ],
+      rightPanels: {},
+      webViews: {},
+      dockFocus: false,
+    } as never);
+
+    await useChatStore.getState().webOpenInPanel('s-side', 'https://example.com/');
+    expect(useChatStore.getState().rightPanels['s-parent']).toEqual({ open: true, activeTab: 'web' });
+    expect(useChatStore.getState().rightPanels['s-side']).toBeUndefined();
+    expect(webOpen).toHaveBeenCalledWith('s-parent', 'https://example.com/');
+
+    // 宿主已弹出独立窗：保持 rightPanels['s-parent'] 与 dockFocus 不变，仅调 webOpen('s-parent', ...)
+    webOpen.mockClear();
+    useChatStore.setState({
+      rightPanels: { 's-parent': { open: true, activeTab: 'side:s-side' } },
+      webViews: { 's-parent': { popped: true } as never },
+      dockFocus: false,
+    } as never);
+    await useChatStore.getState().webOpenInPanel('s-side', 'https://example.com/pop', true);
+    expect(useChatStore.getState().rightPanels['s-parent']).toEqual({ open: true, activeTab: 'side:s-side' });
+    expect(useChatStore.getState().dockFocus).toBe(false);
+    expect(webOpen).toHaveBeenCalledWith('s-parent', 'https://example.com/pop');
+  });
+
+  it('关闭竞态：Alt+点击解析 / 网页选择框等待 / webOpen 途中关闭 sidechat，绝不生成孤儿 rightPanels 或 webOpen(sideId)', async () => {
+    let resolveHtml!: (v: string | null) => void;
+    const webOpen = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: AnyBridge }).cyberslots = {
+      fsResolve: vi.fn(
+        () =>
+          new Promise<string | null>((resolve) => {
+            resolveHtml = resolve;
+          }),
+      ),
+      webOpen,
+      openIn: vi.fn(async () => undefined),
+    };
+    const parent = { id: 's-parent', chatMode: 'work', cwd: 'D:/repo', workspaceRoots: ['D:/repo'] };
+    const side = {
+      id: 's-side',
+      chatMode: 'work',
+      sidechat: true,
+      parentId: 's-parent',
+      cwd: 'D:/repo',
+      workspaceRoots: ['D:/repo'],
+    };
+
+    // 1) Alt+点击 HTML 解析途中关闭 sidechat
+    useChatStore.setState({
+      sessions: [parent as never, side as never],
+      rightPanels: {},
+      webViews: {},
+      settings: { browser: { urlOpenPreference: 'ask' } } as never,
+    } as never);
+    activateLocalFileLink(
+      's-side',
+      { path: 'preview.html', rawReference: 'preview.html' },
+      { altKey: true, ctrlKey: false, metaKey: false },
+    );
+    useChatStore.setState({ sessions: [parent as never] } as never);
+    resolveHtml('D:/repo/preview.html');
+    await tick();
+    expect(webOpen).not.toHaveBeenCalled();
+    expect(useChatStore.getState().rightPanels['s-side']).toBeUndefined();
+    expect(useChatStore.getState().rightPanels['s-parent']).toBeUndefined();
+
+    // 2) 网页三态选择框等待途中关闭 sidechat
+    useChatStore.setState({ sessions: [parent as never, side as never] } as never);
+    activateWebLink('s-side', 'https://example.com/ask', { altKey: false, ctrlKey: false, metaKey: false });
+    useChatStore.setState({ sessions: [parent as never] } as never);
+    useConfirmStore.getState().answer('confirm');
+    await tick();
+    expect(webOpen).not.toHaveBeenCalled();
+    expect(useChatStore.getState().rightPanels['s-side']).toBeUndefined();
+
+    // 3) 直接调 webOpenInPanel 对已消失/孤儿 sidechat 不产生写穿
+    await useChatStore.getState().webOpenInPanel('s-side', 'https://example.com/gone');
+    expect(webOpen).not.toHaveBeenCalled();
+    expect(useChatStore.getState().rightPanels['s-side']).toBeUndefined();
+
+    // 4) webOpen 执行途中 sidechat 被删（且打开分支独占 worktree 的 file://）：完成后不切宿主面板并仅关闭新开的分支 file:// tab
+    const webTabClose = vi.fn(async () => undefined);
+    const wtSide = {
+      id: 's-side-wt',
+      chatMode: 'work',
+      sidechat: true,
+      parentId: 's-parent',
+      cwd: 'D:/worktrees/wt-1',
+      workspaceRoots: ['D:/worktrees/wt-1'],
+    };
+    (window as unknown as { cyberslots: AnyBridge }).cyberslots = {
+      webOpen: vi.fn(async () => {
+        useChatStore.setState({
+          sessions: [parent as never],
+          webViews: {
+            's-parent': {
+              tabs: [
+                { id: 'tab-wt', url: 'file:///D:/worktrees/wt-1/preview.html' },
+                { id: 'tab-claude', url: 'file:///home/u/.claude/brain/task/keep.html' },
+              ],
+            } as never,
+          },
+        } as never);
+      }),
+      webTabClose,
+    };
+    useChatStore.setState({
+      sessions: [parent as never, wtSide as never],
+      rightPanels: { 's-parent': { open: true, activeTab: 'files' } },
+      webViews: { 's-parent': { popped: true, tabs: [] } as never },
+    } as never);
+    await useChatStore.getState().webOpenInPanel('s-side-wt', 'file:///D:/worktrees/wt-1/preview.html');
+    expect(useChatStore.getState().rightPanels['s-parent']).toEqual({ open: true, activeTab: 'files' });
+    expect(webTabClose).toHaveBeenCalledTimes(1);
+    expect(webTabClose).toHaveBeenCalledWith('s-parent', 'tab-wt');
+
+    // 5) 解析途中仅 parent 被删（sidechat 尚在会话表）：放弃写 pendingFilePreview[sideId]，失败也不弹孤儿 Toast
+    let resolveParentGone!: (v: string | null) => void;
+    installBridge(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveParentGone = resolve;
+        }),
+    );
+    useChatStore.setState({
+      sessions: [parent as never, side as never],
+      pendingFilePreview: {},
+    } as never);
+    const parentGonePromise = useChatStore.getState().requestFilePreview('s-side', 'a.md');
+    useChatStore.setState({ sessions: [side as never] } as never);
+    resolveParentGone('D:/repo/a.md');
+    await parentGonePromise;
+    expect(useChatStore.getState().pendingFilePreview['s-side']).toBeUndefined();
+    expect(useChatStore.getState().pendingFilePreview['s-parent']).toBeUndefined();
+
+    useToastStore.setState({ active: null });
+    installBridge(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveParentGone = resolve;
+        }),
+    );
+    useChatStore.setState({ sessions: [parent as never, side as never] } as never);
+    useChatStore.getState().requestChangePreview('s-side', 'missing.ts', 9);
+    useChatStore.setState({ sessions: [side as never] } as never);
+    resolveParentGone(null);
+    await tick();
+    expect(useToastStore.getState().active).toBeNull();
+  });
+
+  it('删除带独立 worktree 的 sidechat：严格根匹配关闭分支页签并清 filePreviewViews，绝不误伤无关 .claude/scratch/嵌套存活根', async () => {
+    const webTabClose = vi.fn(async () => undefined);
+    const sessionDelete = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: AnyBridge }).cyberslots = {
+      sessionDelete,
+      webTabClose,
+    };
+    const parent = {
+      id: 's-parent',
+      chatMode: 'work',
+      cwd: 'D:/repo/main',
+      workspaceRoots: ['D:/repo/main'],
+    };
+    const nestedAlive = {
+      id: 's-nested-alive',
+      chatMode: 'work',
+      cwd: 'D:/userData/worktrees/side-branch/nested',
+      workspaceRoots: ['D:/userData/worktrees/side-branch/nested'],
+    };
+    const wtSide = {
+      id: 's-side-wt',
+      chatMode: 'work',
+      sidechat: true,
+      parentId: 's-parent',
+      cwd: 'D:/userData/worktrees/side-branch',
+      workspaceRoots: ['D:/userData/worktrees/side-branch'],
+      worktree: {
+        branch: 'side',
+        entries: [
+          {
+            sourceRepo: 'D:/repo/main',
+            repoRoot: 'D:/repo/main',
+            branch: 'side',
+            path: 'D:/userData/worktrees/side-branch',
+            managed: true,
+            baseCommit: 'abc',
+          },
+        ],
+      },
+    };
+
+    const claudePlanPath = '/home/u/.claude/brain/task/plan.md';
+    const scratchHtmlPath = '/home/u/scratch/s-other/report.html';
+    const branchMdPath = 'D:/userData/worktrees/side-branch/a.md';
+    const nestedMdPath = 'D:/userData/worktrees/side-branch/nested/keep.md';
+    const hostTsPath = 'D:/repo/main/src/app.ts';
+
+    useChatStore.setState({
+      sessions: [parent as never, nestedAlive as never, wtSide as never],
+      pendingFilePreview: {
+        // 即使由被删 sidechat 发起，只要路径是受管产物（.claude）就不在已删除 worktree 内，绝不能被误清
+        's-parent': { path: claudePlanPath, nonce: 1, sourceSessionId: 's-side-wt' },
+      },
+      workspaceViews: {
+        's-parent': {
+          file: { path: branchMdPath, sourceSessionId: 's-side-wt' },
+        },
+      },
+      filePreviewViews: {
+        's-parent': {
+          [branchMdPath]: { mode: 'preview' },
+          [nestedMdPath]: { mode: 'preview' },
+          [hostTsPath]: { mode: 'source' },
+          [claudePlanPath]: { mode: 'preview' },
+        },
+        's-side-wt': {
+          [branchMdPath]: { mode: 'preview' },
+        },
+      },
+      webViews: {
+        's-parent': {
+          tabs: [
+            { id: 't-branch-html', url: 'file:///D:/userData/worktrees/side-branch/preview.html' },
+            { id: 't-nested-alive', url: 'file:///D:/userData/worktrees/side-branch/nested/index.html' },
+            { id: 't-claude', url: 'file:///home/u/.claude/brain/task/view.html' },
+            { id: 't-scratch', url: `file://${scratchHtmlPath}` },
+            { id: 't-parent-html', url: 'file:///D:/repo/main/index.html' },
+            { id: 't-https', url: 'https://example.com/' },
+          ],
+        } as never,
+      },
+      terminals: {},
+      draftAttachments: {},
+      rightPanels: {},
+      fsEvents: {},
+      goals: {},
+      efforts: {},
+      queues: {},
+      lastActivity: {},
+      turnRetry: {},
+      undoing: {},
+      ui: {},
+      pendingMessages: {},
+      planDismissed: {},
+      dismissedChanges: {},
+      dismissedShadowRefusal: {},
+      dismissedContextOverflow: {},
+      dismissedTower: {},
+      dismissedSwarm: {},
+      workflowDismissed: {},
+      modelPickerRequests: {},
+      changesRefreshTick: {},
+      diffComments: {},
+      sidechats: { 's-parent': ['s-side-wt'] },
+      draftSegments: {},
+      draftXAgent: {},
+      composerDrafts: {},
+      webAnnotations: {},
+    } as never);
+
+    await useChatStore.getState().deleteSession('s-side-wt', { worktreeForce: true });
+    expect(sessionDelete).toHaveBeenCalledWith('s-side-wt', { worktreeForce: true });
+    expect(webTabClose).toHaveBeenCalledTimes(1);
+    expect(webTabClose).toHaveBeenCalledWith('s-parent', 't-branch-html');
+    expect(useChatStore.getState().pendingFilePreview['s-parent']?.path).toBe(claudePlanPath);
+    expect(useChatStore.getState().workspaceViews['s-parent']?.file).toBeNull();
+    expect(useChatStore.getState().filePreviewViews['s-parent']).toEqual({
+      [nestedMdPath]: { mode: 'preview' },
+      [hostTsPath]: { mode: 'source' },
+      [claudePlanPath]: { mode: 'preview' },
+    });
+    expect(useChatStore.getState().filePreviewViews['s-side-wt']).toBeUndefined();
+
+    // 远端推送路径（onSessionMetasChanged 复用 cleanupDeletedSidechatHostArtifacts）同构校验
+    webTabClose.mockClear();
+    const res = cleanupDeletedSidechatHostArtifacts(
+      {
+        pendingFilePreview: {
+          's-parent': { path: 'D:/userData/worktrees/side-branch/b.md', nonce: 2, sourceSessionId: 's-side-wt' },
+        },
+        workspaceViews: {
+          's-parent': { file: { path: 'D:/userData/worktrees/side-branch/b.md', sourceSessionId: 's-side-wt' } },
+        },
+        filePreviewViews: {
+          's-parent': {
+            'D:/userData/worktrees/side-branch/b.md': { mode: 'preview' },
+            [hostTsPath]: { mode: 'edit', draft: 'x', baseline: 'y' },
+          },
+        },
+        webViews: {
+          's-parent': {
+            tabs: [
+              { id: 't-remote', url: 'file:///D:/userData/worktrees/side-branch/img.png' },
+              { id: 't-remote-claude', url: 'file:///home/u/.claude/brain/task/keep.html' },
+            ],
+          } as never,
+        },
+      },
+      wtSide as never,
+      [parent as never],
+    );
+    expect(webTabClose).toHaveBeenCalledTimes(1);
+    expect(webTabClose).toHaveBeenCalledWith('s-parent', 't-remote');
+    expect(res.pendingFilePreview?.['s-parent']).toBeUndefined();
+    expect(res.workspaceViews?.['s-parent']?.file).toBeNull();
+    expect(res.filePreviewViews?.['s-parent']).toEqual({
+      [hostTsPath]: { mode: 'edit', draft: 'x', baseline: 'y' },
+    });
+
+    // 反例补齐：sourceSessionId 指向已删除分支，但路径位于存活嵌套根或 scratch 产物时，pending/workspaceViews 均必须保留
+    webTabClose.mockClear();
+    const keepNestedRes = cleanupDeletedSidechatHostArtifacts(
+      {
+        pendingFilePreview: {
+          's-parent': { path: nestedMdPath, nonce: 3, sourceSessionId: 's-side-wt' },
+        },
+        workspaceViews: {
+          's-parent': { file: { path: nestedMdPath, sourceSessionId: 's-side-wt' } },
+        },
+        filePreviewViews: {},
+        webViews: {},
+      },
+      wtSide as never,
+      [parent as never, nestedAlive as never],
+    );
+    expect(keepNestedRes.pendingFilePreview).toBeUndefined();
+    expect(keepNestedRes.workspaceViews).toBeUndefined();
+
+    const keepScratchRes = cleanupDeletedSidechatHostArtifacts(
+      {
+        pendingFilePreview: {
+          's-parent': { path: scratchHtmlPath, nonce: 4, sourceSessionId: 's-side-wt' },
+        },
+        workspaceViews: {
+          's-parent': { file: { path: scratchHtmlPath, sourceSessionId: 's-side-wt' } },
+        },
+        filePreviewViews: {},
+        webViews: {},
+      },
+      wtSide as never,
+      [parent as never],
+    );
+    expect(keepScratchRes.pendingFilePreview).toBeUndefined();
+    expect(keepScratchRes.workspaceViews).toBeUndefined();
+  });
+
+  it('普通 fork（非 sidechat）与孤儿 sidechat 不误路由到 parentId；解析期间分支被删则放弃写信号', async () => {
+    let resolveFn!: (value: string | null) => void;
+    installBridge(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveFn = resolve;
+        }),
+    );
+    const parent = { id: 's-parent', chatMode: 'work', cwd: 'D:/repo' };
+    const normalFork = { id: 's-fork', chatMode: 'work', parentId: 's-parent', cwd: 'D:/repo' };
+    const orphanSide = { id: 's-orphan', chatMode: 'work', sidechat: true, parentId: 'missing', cwd: 'D:/repo' };
+    const closingSide = { id: 's-closing', chatMode: 'work', sidechat: true, parentId: 's-parent', cwd: 'D:/repo' };
+
+    useChatStore.setState({
+      sessions: [parent as never, normalFork as never, orphanSide as never, closingSide as never],
+      pendingFilePreview: {},
+    } as never);
+
+    const closingPromise = useChatStore.getState().requestFilePreview('s-closing', 'a.md');
+    useChatStore.setState({
+      sessions: [parent as never, normalFork as never, orphanSide as never],
+    } as never);
+    resolveFn('D:/repo/a.md');
+    await closingPromise;
+    expect(useChatStore.getState().pendingFilePreview['s-parent']).toBeUndefined();
+
+    installBridge(async (_sid, raw) => `D:/repo/${raw}`);
+    await useChatStore.getState().requestFilePreview('s-fork', 'fork.md');
+    expect(useChatStore.getState().pendingFilePreview['s-fork']?.path).toBe('D:/repo/fork.md');
+    expect(useChatStore.getState().pendingFilePreview['s-parent']).toBeUndefined();
+
+    await useChatStore.getState().requestFilePreview('s-orphan', 'orphan.md');
+    expect(useChatStore.getState().pendingFilePreview['s-orphan']?.path).toBe('D:/repo/orphan.md');
   });
 });

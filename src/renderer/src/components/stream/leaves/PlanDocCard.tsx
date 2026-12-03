@@ -57,6 +57,9 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   const isRaceRole = useRaceStore((s) =>
     Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
   );
+  const isSidechat = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.sidechat === true);
+  // 赛马角色会话与 sidechat 分支都没有宿主专属 plan tab（分支消息不在父消息数组内），改开弹窗预览。
+  const noRightPlanDock = isRaceRole || isSidechat;
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
   const [modalOpen, setModalOpen] = useState(false);
@@ -67,7 +70,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   const { isCopied, copy: copyText } = useCopyFeedback();
   const planWt = usePlanWorktreeIsolate({
     sessionId,
-    enabled: !msg.streaming && !isRaceRole && !archived && !hasWorktree && !msg.planImplemented && !previewing,
+    enabled: !msg.streaming && !noRightPlanDock && !archived && !hasWorktree && !msg.planImplemented && !previewing,
     messageId: msg.id,
     planRequestId: msg.planExitRequestId,
   });
@@ -140,7 +143,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
 
   // 预览中 → 收起成单行小条（图二），右侧收缩图标关闭预览。
   // 赛马角色会话无右侧预览面板，不走收条态 —— 始终限高展开，预览用弹窗。
-  if (previewing && !msg.streaming && !isRaceRole) {
+  if (previewing && !msg.streaming && !noRightPlanDock) {
     return (
       <div>
         <div className="flex items-center gap-2.5 rounded-2xl border border-line bg-bg-panel px-3.5 py-2 shadow-sm">
@@ -170,7 +173,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   return (
     <div>
       <div
-        onClick={() => !msg.streaming && (isRaceRole ? setModalOpen(true) : setPlanPreview(sessionId, msg.id))}
+        onClick={() => !msg.streaming && (noRightPlanDock ? setModalOpen(true) : setPlanPreview(sessionId, msg.id))}
         className={`overflow-hidden rounded-[22px] border border-line/70 bg-bg-panel shadow-sm transition ${msg.streaming ? '' : 'cursor-pointer hover:shadow-md'
           }`}
       >
@@ -204,7 +207,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
               </Tip>
               <Tip content={t('planOpen')}>
               <button
-                onClick={() => (isRaceRole ? setModalOpen(true) : setPlanPreview(sessionId, msg.id))}
+                onClick={() => (noRightPlanDock ? setModalOpen(true) : setPlanPreview(sessionId, msg.id))}
                 className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <Maximize2 size={13} />

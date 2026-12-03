@@ -125,6 +125,8 @@ interface Props {
   showRootName?: boolean;
   /** 所属会话 —— 「添加到对话」把选区卡片投递到该会话的输入框。 */
   sessionId: string;
+  /** 可选链接解析会话（如从带独立 worktree 的 sidechat 打开时传分支 id，二级相对链接/Alt 打开沿用分支根）。 */
+  linkSessionId?: string;
   /** 变化时重新读盘刷新（AI 编辑/回退后实时同步）。 */
   reloadKey?: string;
   /** 打开时滚动到的行号（AI 文件链接 path:line）；1-based，未提供不跳转。 */
@@ -144,7 +146,8 @@ interface Props {
 
 type Mode = 'preview' | 'source' | 'edit';
 
-export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, showListToggle = false, onShowList, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, linkSessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, showListToggle = false, onShowList, onClose }: Props): JSX.Element {
+  const effectiveLinkSessionId = linkSessionId ?? sessionId;
   const t = useT();
   const { ref: headerRef, compact } = useCompactHeader<HTMLDivElement>();
   const [text, setText] = useState<string | null>(null);
@@ -1141,7 +1144,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           <>
             <FilePreviewMoreMenu
               path={path}
-              sessionId={sessionId}
+              sessionId={effectiveLinkSessionId}
               mode={mode}
               canPreview={canPreview}
               imageUrl={imageUrl}
@@ -1217,7 +1220,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             >
               <MessageSquarePlus size={13} />
             </IconBtn>
-            <OpenInMenu path={path} sessionId={sessionId} />
+            <OpenInMenu path={path} sessionId={effectiveLinkSessionId} />
             <IconBtn data-action="close" title={t('close')} onClick={closePreview}>
               <X size={13} />
             </IconBtn>
@@ -1411,6 +1414,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               fileName={fileName}
               ext={ext}
               sessionId={sessionId}
+              linkSessionId={effectiveLinkSessionId}
               readOnly={readOnly}
               addSelection={addSelection}
               t={t}

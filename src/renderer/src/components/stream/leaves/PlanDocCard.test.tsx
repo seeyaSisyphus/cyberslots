@@ -789,4 +789,51 @@ describe('PlanDocCard 1A 并排按钮', () => {
       vi.useRealTimers();
     }
   });
+
+  it('sidechat 分支内的 PlanDocCard：点击直接弹窗预览，不向宿主或自身写无效 planPreview', async () => {
+    const sid = 's-side-plan';
+    const setPlanPreviewSpy = vi.fn();
+    const origSetPlanPreview = useChatStore.getState().setPlanPreview;
+    useChatStore.setState({
+      sessions: [
+        { id: 's-parent-plan', chatMode: 'work', cwd: '/tmp', engine: 'codex', status: 'idle' } as never,
+        { id: sid, chatMode: 'work', sidechat: true, parentId: 's-parent-plan', cwd: '/tmp', engine: 'codex', status: 'idle' } as never,
+      ],
+      ui: { [sid]: { messages: [], models: { current: '', available: [] }, modes: { current: 'default', available: [], planMode: false }, commands: [] } },
+      planPreview: {},
+      setPlanPreview: setPlanPreviewSpy,
+    } as never);
+    const msg = makePlanMsg({
+      id: 'm-side-plan',
+      turnId: 1,
+      text: '# Side Plan\n\n- step 1',
+      planDoc: true,
+      streaming: false,
+      createdAt: 1,
+    });
+    try {
+      const host = await mountNode(<PlanDocCard msg={msg} sessionId={sid} />);
+      expect(document.querySelector('.modal-scale-in')).toBeNull();
+      const card = host.querySelector('.cursor-pointer') as HTMLElement | null;
+      expect(card).toBeTruthy();
+      await act(async () => {
+        card!.click();
+      });
+      expect(setPlanPreviewSpy).not.toHaveBeenCalled();
+      const modal = document.querySelector('.modal-scale-in');
+      expect(modal).not.toBeNull();
+      expect(modal!.textContent).toContain('Side Plan');
+      expect(modal!.textContent).toContain('step 1');
+      // 关闭弹窗后模态卸载而原卡片保留
+      const closeBtn = modal!.querySelectorAll('button');
+      const dismissBtn = closeBtn[closeBtn.length - 1];
+      expect(dismissBtn).toBeTruthy();
+      await act(async () => {
+        dismissBtn!.click();
+      });
+      expect(document.querySelector('.modal-scale-in')).toBeNull();
+    } finally {
+      useChatStore.setState({ setPlanPreview: origSetPlanPreview });
+    }
+  });
 });

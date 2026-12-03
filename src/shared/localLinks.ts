@@ -413,3 +413,22 @@ export function fileUrlFromPath(path: string, suffix?: string): string {
   return encodeURI(url).replace(/#/g, '%23').replace(/\?/g, '%3F') + (suffix ?? '');
 }
 
+/**
+ * 把 `file://` URL 还原为本地文件系统路径（`fileUrlFromPath` 的逆向辅助）。
+ * 剥离 query / hash 并解百分比编码；非 `file:` 协议返回 null。
+ */
+export function filePathFromFileUrl(url: string): string | null {
+  try {
+    const u = new URL(url.trim());
+    if (u.protocol !== 'file:') return null;
+    const path = safeDecode(u.pathname);
+    const full =
+      u.hostname && !/^localhost$/i.test(u.hostname)
+        ? `//${safeDecode(u.hostname)}${path}`
+        : path;
+    return normalizeWindowsLeadingSlash(full);
+  } catch {
+    return null;
+  }
+}
+

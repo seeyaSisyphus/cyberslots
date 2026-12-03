@@ -20,8 +20,11 @@ import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
-import { useStickToBottom } from '../hooks/useStickToBottom';
+import { createScrollPositionCache, useStickToBottom } from '../hooks/useStickToBottom';
 import { ModelPicker, PermissionPicker } from './Composer';
+
+// 切到右侧 files/web 等其它 tab 后再切回 SideChat 时恢复离底滚动位置（同 ChatView 口径）。
+const sidechatScrollCache = createScrollPositionCache(50);
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
   const t = useT();
@@ -80,8 +83,12 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   // 贴底跟随下沉到共享件（桌面唯一真源，含「输入层立即打断 + 位置归属校验 +
   // 粘性打断复挂门禁」三道闸）：本面板此前那份私有实现正是「流式输出时上滑又被
   // 自动贴底」的复发点（ResizeObserver 抢在滚轮 scroll 事件之前钉底）。
-  // resetKey 用分支会话 id：分支面板实例跨分支复用，切分支时复位跟随态。
-  const stick = useStickToBottom(visible, sessionId);
+  // resetKey 用分支会话 id：分支面板实例跨分支复用，切分支时复位跟随态；
+  // 切到 files/web tab 卸载再切回时保留离底滚动位置。
+  const stick = useStickToBottom(visible, sessionId, {
+    restoreRatio: () => sidechatScrollCache.restoreRatio(sessionId),
+    onPersist: (el, atBottom) => sidechatScrollCache.save(sessionId, el, atBottom),
+  });
   const { scrollRef, contentRef } = stick;
 
   const send = (): void => {

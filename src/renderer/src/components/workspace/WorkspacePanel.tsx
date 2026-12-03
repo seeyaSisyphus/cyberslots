@@ -92,6 +92,11 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   // 已归档会话只读：变更面板仍可查看 diff，但不允许回退文件或撤销回退。
   const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
   const openFile = workspaceView?.file ?? null;
+  const liveSourceSessionId = useChatStore((s) =>
+    openFile?.sourceSessionId && s.sessions.some((m) => m.id === openFile.sourceSessionId)
+      ? openFile.sourceSessionId
+      : undefined,
+  );
   // external = 编辑工具卡点击打开的 diff：文件可能尚未进变更清单（拉取延迟），
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
   const openDiff = workspaceView?.diff ?? null;
@@ -164,7 +169,13 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const pendingPreview = useChatStore((s) => s.pendingFilePreview[sessionId]);
   useEffect(() => {
     if (!pendingPreview) return;
-    setWorkspaceView(sessionId, { file: { path: pendingPreview.path, ...(pendingPreview.line ? { line: pendingPreview.line, lineNonce: pendingPreview.nonce } : {}) } });
+    setWorkspaceView(sessionId, {
+      file: {
+        path: pendingPreview.path,
+        ...(pendingPreview.line ? { line: pendingPreview.line, lineNonce: pendingPreview.nonce } : {}),
+        ...(pendingPreview.sourceSessionId ? { sourceSessionId: pendingPreview.sourceSessionId } : {}),
+      },
+    });
     useChatStore.setState((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: undefined } }));
   }, [pendingPreview, sessionId, setWorkspaceView]);
 
@@ -179,7 +190,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     if (matched?.tracked === false) {
       externalDiffGateRef.current = null;
       setWorkspaceView(sessionId, { diff: null });
-      void requestFilePreviewWithFeedback(sessionId, pendingChange.path);
+      void requestFilePreviewWithFeedback(sessionId, pendingChange.path, pendingChange.line);
     } else {
       externalDiffGateRef.current = matched
         ? null
@@ -190,7 +201,13 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             baselineChanges: changes,
             sawLoading: changesLoading,
           };
-      setWorkspaceView(sessionId, { diff: { path: pendingChange.path, external: true } });
+      setWorkspaceView(sessionId, {
+        diff: {
+          path: pendingChange.path,
+          external: true,
+          ...(pendingChange.line ? { line: pendingChange.line } : {}),
+        },
+      });
     }
     onRefreshChanges();
   }, [pendingChange, changes, changesLoading, changesSettledSeq, sessionId, setWorkspaceView, onRefreshChanges]);
@@ -225,7 +242,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     if (!settled) return;
     externalDiffGateRef.current = null;
     setWorkspaceView(sessionId, { diff: null });
-    void requestFilePreviewWithFeedback(sessionId, openDiff.path);
+    void requestFilePreviewWithFeedback(sessionId, openDiff.path, openDiff.line);
   }, [openDiff, openDiffEntry, changesSettledSeq, changesLoading, changes, sessionId, setWorkspaceView]);
 
   // FileTree 应用内删改信号：命中已打开的预览/diff 时——
@@ -265,7 +282,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   useEffect(() => {
     if (!openDiff || !openDiffUntracked) return;
     setWorkspaceView(sessionId, { diff: null });
-    void requestFilePreviewWithFeedback(sessionId, openDiff.path);
+    void requestFilePreviewWithFeedback(sessionId, openDiff.path, openDiff.line);
   }, [openDiff, openDiffUntracked, sessionId, setWorkspaceView]);
 
   // 文件被回退/接受后从清单消失 → 关掉其 diff 视图（仅清单内打开的）。
@@ -330,6 +347,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             root={ownerRoot(openFile.path, roots)}
             showRootName={roots.length > 1}
             sessionId={sessionId}
+            linkSessionId={liveSourceSessionId}
             reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`}
             initialLine={openFile.line}
             initialLineNonce={openFile.lineNonce}

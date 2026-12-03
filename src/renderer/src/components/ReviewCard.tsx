@@ -64,7 +64,7 @@ export function ReviewCard({ msg, sessionId }: { msg: ToolMsg; sessionId: string
 
   const openFile = (f: ReviewFinding): void => {
     if (!isWork || msg.status !== 'completed' || isVirtualPath(f.file)) return;
-    useChatStore.getState().requestChangePreview(sessionId, f.file);
+    useChatStore.getState().requestChangePreview(sessionId, f.file, f.line);
   };
 
   const visible = showAll ? items : items.slice(0, VISIBLE_LIMIT);

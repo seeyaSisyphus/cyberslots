@@ -1,3 +1,4 @@
+import { sessionRootsOf } from '@shared/sessionRoots';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
 import type { AnnotationSelection } from '@shared/types';
 import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload, WebRecordingEvidence } from '@shared/webBrowser';
@@ -6,6 +7,9 @@ import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import {
   buildWebErrorReportMessage,
+  closeBranchFileWebTabs,
+  isSidechatRouteAlive,
+  resolveRightDockHostSessionId,
 } from './chatStoreHelpers';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { deliverOrQueuePromptImpl } from './promptDelivery';
@@ -92,16 +96,32 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
   const deliveringRecordings = new Set<string>();
   return {
     async webOpenInPanel(sessionId, url, expand) {
+      const startSessions = get().sessions;
+      const startMeta = startSessions.find((m) => m.id === sessionId);
+      // 会话台账已就绪但目标会话已不存在（如关闭 sidechat 后的延迟调用），直接放弃。
+      if (startSessions.length > 0 && !startMeta) return;
+      const targetSessionId = resolveRightDockHostSessionId(startSessions, sessionId);
+      // 孤儿或已消失的 sidechat 绝不创建挂靠在分支名下的孤儿浏览器面板。
+      if (startMeta?.sidechat && targetSessionId === sessionId) return;
       // 已弹出为独立窗口时不再展开主窗「已弹出」占位面板或折叠侧栏；若主进程
       // 因弹窗意外失效已回嵌，则兜底展开面板以承接回嵌视图。
       const openPanel = (): void => {
-        get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
+        if (startMeta?.sidechat && !isSidechatRouteAlive(get().sessions, sessionId, startMeta.parentId)) return;
+        get().setRightPanel(targetSessionId, { open: true, activeTab: 'web' });
         if (expand && !get().dockFocus) get().toggleDockFocus();
       };
-      const wasPopped = !!get().webViews[sessionId]?.popped;
+      const wasPopped = !!get().webViews[targetSessionId]?.popped;
       if (!wasPopped) openPanel();
-      await window.cyberslots.webOpen(sessionId, url);
-      if (wasPopped && !get().webViews[sessionId]?.popped) openPanel();
+      await window.cyberslots.webOpen(targetSessionId, url);
+      if (startMeta?.sidechat && !isSidechatRouteAlive(get().sessions, sessionId, startMeta.parentId)) {
+        const deletedRoots = sessionRootsOf(startMeta);
+        const keptRoots = get().sessions.flatMap((m) => sessionRootsOf(m));
+        if (deletedRoots.length > 0) {
+          closeBranchFileWebTabs(targetSessionId, get().webViews[targetSessionId]?.tabs, deletedRoots, keptRoots);
+        }
+        return;
+      }
+      if (wasPopped && !get().webViews[targetSessionId]?.popped) openPanel();
     },
 
     consumeWebDebugDrawerRequest(sessionId) {

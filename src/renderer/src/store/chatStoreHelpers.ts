@@ -1,4 +1,4 @@
-import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
+import { ABS_PATH_RE, filePathFromFileUrl, isPathInsideAnyRoot } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -6,9 +6,11 @@ import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } fro
 import type { WebErrorReport } from '@shared/webBrowser';
 
 import { translate } from '../i18n';
+import { rlog } from '../log/logger';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { persistDismissMap } from './dismissMap';
 import { findPendingRequest, planProgress } from './sessionCardSummary';
+import { showToast } from './toastStore';
 import type {
   ChatGetFn,
   ChatSetFn,
@@ -530,6 +532,171 @@ export function seedEffortsFromMetas(
  *  重试被禁用）与 exhausted 都照常点亮，与主进程 turnRetries.has 口径一致。 */
 export function turnErrorRetryInFlight(stopReason: string, retry: TurnRetryViewState | undefined): boolean {
   return stopReason === 'error' && !!retry && retry.phase !== 'exhausted';
+}
+
+/** 解析 RightDock 面板信号应落到的宿主会话 id：sidechat 分支活在父会话的
+ *  RightDock tab 里，自身没有独立的 files / changes / web 面板；若父会话仍在
+ *  台账内则返回 parentId，否则回退原 sessionId。 */
+export function resolveRightDockHostSessionId(
+  sessions: readonly SessionMeta[] | undefined,
+  sessionId: string,
+): string {
+  const meta = sessions?.find((m) => m.id === sessionId);
+  if (meta?.sidechat && meta.parentId && sessions?.some((m) => m.id === meta.parentId)) {
+    return meta.parentId;
+  }
+  return sessionId;
+}
+
+/** 校验 sidechat 分支及其宿主会话是否均仍在台账中（异步等待后用于防关闭竞态）。 */
+export function isSidechatRouteAlive(
+  sessions: readonly SessionMeta[] | undefined,
+  sideSessionId: string,
+  expectedParentId?: string,
+): boolean {
+  const meta = sessions?.find((m) => m.id === sideSessionId);
+  if (!meta?.sidechat) return false;
+  const parentId = expectedParentId ?? meta.parentId;
+  return Boolean(parentId && sessions?.some((m) => m.id === parentId));
+}
+
+/** 收集会话台账中除指定会话外其余存活会话的工作区根集合。 */
+function collectRemainingRoots(remainingSessions: readonly SessionMeta[]): string[] {
+  const keptRoots: string[] = [];
+  for (const s of remainingSessions) {
+    for (const r of sessionRootsOf(s)) keptRoots.push(r);
+  }
+  return keptRoots;
+}
+
+/** 严格判断路径是否仅归属已删除会话（在删除根内，且不在任何存活会话根内；绝不启用引擎产物放行）。 */
+function isPathOwnedOnlyByDeleted(
+  path: string,
+  deletedRoots: readonly string[],
+  keptRoots: readonly string[],
+): boolean {
+  return (
+    deletedRoots.length > 0 &&
+    isPathInsideAnyRoot(path, deletedRoots) &&
+    !isPathInsideAnyRoot(path, keptRoots)
+  );
+}
+
+/**
+ * 收集已删除 sidechat 分支「独占」的工作区根（排除被存活根包含或反向包含存活根的路径）。
+ * 用于判断分支独占 worktree 在销毁后哪些路径不再受任何存活会话引用。
+ */
+export function collectDeletedSidechatUniqueRoots(
+  deletedMeta: SessionMeta,
+  remainingSessions: readonly SessionMeta[],
+): string[] {
+  if (!deletedMeta.sidechat) return [];
+  const deletedRoots = sessionRootsOf(deletedMeta);
+  if (deletedRoots.length === 0) return [];
+  const keptRoots = collectRemainingRoots(remainingSessions);
+  return deletedRoots.filter(
+    (r) => !isPathInsideAnyRoot(r, keptRoots) && !keptRoots.some((kr) => isPathInsideAnyRoot(kr, [r])),
+  );
+}
+
+/** 关闭宿主 webViews 中仅归属已删除分支的本地 `file://` 页签（严格根匹配，保留其它网页与受管产物）。 */
+export function closeBranchFileWebTabs(
+  hostSessionId: string,
+  tabs: readonly { id: string; url: string }[] | undefined,
+  deletedRoots: readonly string[],
+  keptRoots: readonly string[] = [],
+): void {
+  if (!tabs?.length || deletedRoots.length === 0) return;
+  const webTabClose = typeof window !== 'undefined' ? window.cyberslots?.webTabClose : undefined;
+  if (typeof webTabClose !== 'function') return;
+  for (const tab of tabs) {
+    const localPath = filePathFromFileUrl(tab.url);
+    if (localPath && isPathOwnedOnlyByDeleted(localPath, deletedRoots, keptRoots)) {
+      void webTabClose(hostSessionId, tab.id);
+    }
+  }
+}
+
+/**
+ * 清理已删除 sidechat 分支在宿主 RightDock 留下的悬空信号/预览/查看快照/网页页签。
+ * 统一服务本地 deleteSession 与远端/主进程广播的 onSessionMetasChanged 两条删除路径。
+ */
+export function cleanupDeletedSidechatHostArtifacts(
+  state: Pick<ChatState, 'pendingFilePreview' | 'workspaceViews' | 'filePreviewViews' | 'webViews'>,
+  deletedMeta: SessionMeta,
+  remainingSessions: readonly SessionMeta[],
+): {
+  pendingFilePreview?: ChatState['pendingFilePreview'];
+  workspaceViews?: ChatState['workspaceViews'];
+  filePreviewViews?: ChatState['filePreviewViews'];
+} {
+  if (!deletedMeta.sidechat || !deletedMeta.parentId) return {};
+  const parentId = deletedMeta.parentId;
+  const deletedRoots = sessionRootsOf(deletedMeta);
+  const keptRoots = collectRemainingRoots(remainingSessions);
+  const out: {
+    pendingFilePreview?: ChatState['pendingFilePreview'];
+    workspaceViews?: ChatState['workspaceViews'];
+    filePreviewViews?: ChatState['filePreviewViews'];
+  } = {};
+
+  const pending = state.pendingFilePreview[parentId];
+  if (pending && isPathOwnedOnlyByDeleted(pending.path, deletedRoots, keptRoots)) {
+    out.pendingFilePreview = { ...state.pendingFilePreview, [parentId]: undefined };
+  }
+
+  const openFile = state.workspaceViews[parentId]?.file;
+  if (
+    openFile &&
+    openFile.sourceSessionId === deletedMeta.id &&
+    isPathOwnedOnlyByDeleted(openFile.path, deletedRoots, keptRoots)
+  ) {
+    out.workspaceViews = {
+      ...state.workspaceViews,
+      [parentId]: { ...state.workspaceViews[parentId], file: null },
+    };
+  }
+
+  const parentSnapshots = state.filePreviewViews[parentId];
+  if (parentSnapshots && deletedRoots.length > 0) {
+    let changed = false;
+    const keptSnapshots: Record<string, (typeof parentSnapshots)[string]> = {};
+    for (const [filePath, snap] of Object.entries(parentSnapshots)) {
+      if (isPathOwnedOnlyByDeleted(filePath, deletedRoots, keptRoots)) {
+        changed = true;
+      } else if (snap !== undefined) {
+        keptSnapshots[filePath] = snap;
+      }
+    }
+    if (changed) {
+      out.filePreviewViews = {
+        ...state.filePreviewViews,
+        [parentId]: Object.keys(keptSnapshots).length > 0 ? keptSnapshots : undefined,
+      };
+    }
+  }
+
+  if (deletedRoots.length > 0) {
+    closeBranchFileWebTabs(parentId, state.webViews[parentId]?.tabs, deletedRoots, keptRoots);
+  }
+  return out;
+}
+
+/** 统一文件链接/路径解析失败的瞬态 Toast 提示（放入 helpers 避免 store ↔ linkActions 循环依赖）。 */
+export function reportFileResolutionFailure(sessionId: string | undefined, result: SessionFileResolution): void {
+  if (result.ok) return;
+  const text =
+    result.reason === 'not-work'
+      ? translate('fileLinkNotWorkMode')
+      : result.reason === 'outside-workspace'
+        ? translate('fileLinkOutsideWorkspace', { path: result.rawPath })
+        : result.reason === 'not-found'
+          ? translate('fileLinkNotFound', { path: result.rawPath })
+          : result.reason === 'no-session'
+            ? translate('fileLinkNoSession')
+            : translate('fileLinkResolveFailed', { msg: result.detail ?? result.rawPath });
+  rlog.warn('file-link', text, { sessionId, reason: result.reason });
+  showToast({ message: text, kind: 'warn' });
 }
 
 /** 文件链接动作共用的工作区文件解析：校验会话 / work 模式 / 工作区边界，

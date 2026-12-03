@@ -24,7 +24,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { useStickToBottom } from './useStickToBottom';
+import { createScrollPositionCache, useStickToBottom } from './useStickToBottom';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -570,6 +570,133 @@ describe('useStickToBottom · initialPosition（初始置顶档）', () => {
     probeItems = [1, 2, 3, 4, 5];
     await act(async () => { root.render(<ProbeInitial />); });
     expect(el.scrollTop).toBe(1600); // 1800 - 200
+  });
+});
+
+describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCache', () => {
+  it('layout 同拍首次恢复；若 500ms 窗口内用户用滚动条/键盘移动，立即取消恢复且不被拽回', async () => {
+    let restore: number | null = 0.3;
+    const persisted: Array<{ top: number; atBottom: boolean }> = [];
+    let currentItems = [1, 2, 3];
+    let currentKey = 'a';
+
+    function ProbeRestore(): JSX.Element {
+      api = useStickToBottom(currentItems, currentKey, {
+        restoreRatio: () => restore,
+        onPersist: (el, atBottom) => persisted.push({ top: el.scrollTop, atBottom }),
+      });
+      return (
+        <div ref={api.scrollRef} onScroll={api.onScroll}>
+          <div ref={api.contentRef} />
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root.render(<ProbeRestore />);
+    });
+    const el = scroller();
+    geo(el, 1200, 400, 0);
+
+    // 切会话并已具备真实布局高度：useLayoutEffect 同步首拍落到 0.3 * 800 = 240（不等 500ms）
+    currentKey = 'b';
+    await act(async () => {
+      root.render(<ProbeRestore />);
+    });
+    expect(el.scrollTop).toBe(240);
+    expect(api!.atBottom).toBe(false);
+
+    // 500ms 窗口内用户通过滚动条/键盘向上翻到 80（未经过 wheel/touch）
+    await scrollTo(el, 80);
+    expect(persisted[persisted.length - 1]).toEqual({ top: 80, atBottom: false });
+
+    // Observer（布局变动）与 500ms 兜底定时器到期后均不得拉回 240
+    geo(el, 1400, 400, 80);
+    await fireResize();
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(el.scrollTop).toBe(80);
+  });
+
+  it('首帧高度为 0（待布局）→ ResizeObserver 撑高立即恢复；流式新消息到达后不再按比例下拉', async () => {
+    let currentItems = [1, 2, 3];
+    let currentKey = 'side-init';
+    let currentRestore: number | null = null;
+    function ProbeHydrate(): JSX.Element {
+      api = useStickToBottom(currentItems, currentKey, {
+        restoreRatio: () => currentRestore,
+      });
+      return (
+        <div ref={api.scrollRef} onScroll={api.onScroll}>
+          <div ref={api.contentRef} />
+        </div>
+      );
+    }
+
+    await act(async () => {
+      root.render(<ProbeHydrate />);
+    });
+    const el = scroller();
+    // 显式置零高度（真实测量尚不可用），再切到目标 resetKey 触发首帧 maxScroll <= 0 分支
+    geo(el, 0, 0, 0);
+    currentKey = 'side-1';
+    currentRestore = 0.25;
+    await act(async () => {
+      root.render(<ProbeHydrate />);
+    });
+    expect(el.scrollTop).toBe(0);
+    expect(api!.atBottom).toBe(false);
+
+    geo(el, 1200, 400, 0); // 挂载后高度才撑开（maxScroll=800）
+    await fireResize();
+    expect(el.scrollTop).toBe(200); // 0.25 * 800，无需等 500ms
+
+    // 恢复落位后 AI 继续流式追加消息（items 引用变 + 高度增加）：不得再按 0.25 往下拽
+    currentItems = [1, 2, 3, 4];
+    geo(el, 2000, 400, 200);
+    await act(async () => {
+      root.render(<ProbeHydrate />);
+    });
+    await fireResize();
+    expect(el.scrollTop).toBe(200);
+  });
+
+  it('stick-to-bottom 模式下 500ms 窗口内用户拖拽滚动条上移，到期不得强拉回底', async () => {
+    probeItems = [1, 2, 3];
+    probeKey = 'k-stick-1';
+    probeInitial = 'bottom';
+    await act(async () => { root.render(<ProbeInitial />); });
+    const el = scroller();
+    geo(el, 1200, 400, 800);
+    probeKey = 'k-stick-2';
+    await act(async () => { root.render(<ProbeInitial />); });
+    expect(el.scrollTop).toBe(800);
+
+    // 500ms 内用户用滚动条拖到 150
+    await scrollTo(el, 150);
+    expect(api!.atBottom).toBe(false);
+
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(el.scrollTop).toBe(150);
+  });
+
+  it('createScrollPositionCache：第 51 项淘汰最旧条目，同 id 重写刷新 LRU 次序', () => {
+    const cache = createScrollPositionCache(50);
+    const makeEl = (scrollTop: number): HTMLElement =>
+      ({ scrollHeight: 1000, clientHeight: 200, scrollTop }) as unknown as HTMLElement;
+
+    for (let i = 1; i <= 50; i++) {
+      cache.save(`s-${i}`, makeEl(200), false);
+    }
+    // 刷新 s-1 为最近使用，于是最旧条目变成 s-2
+    cache.save('s-1', makeEl(400), false);
+    cache.save('s-51', makeEl(200), false);
+
+    expect(cache.restoreRatio('s-2')).toBeNull();
+    expect(cache.restoreRatio('s-1')).toBeCloseTo(0.5, 5);
+    expect(cache.restoreRatio('s-3')).toBeCloseTo(0.25, 5);
+    expect(cache.restoreRatio('s-51')).toBeCloseTo(0.25, 5);
   });
 });
 

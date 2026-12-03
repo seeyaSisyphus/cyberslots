@@ -27,6 +27,9 @@ import { translate, type MsgKey, type TParams } from './i18n';
 import { chooseAction } from './store/confirmStore';
 import { showToast } from './store/toastStore';
 import { resolveSessionFile, useChatStore, type SessionFileResolution } from './store/chatStore';
+import { isSidechatRouteAlive, reportFileResolutionFailure } from './store/chatStoreHelpers';
+
+export { reportFileResolutionFailure };
 export interface LinkModifiers {
   altKey: boolean;
   ctrlKey: boolean;
@@ -42,14 +45,6 @@ function report(_sessionId: string | undefined, key: MsgKey, params?: TParams): 
   if (typeof console !== 'undefined') console.warn('[file-link]', text);
   // 瞬态 UI 交互反馈：通过全局轻量 Toast / Message 呈现，严禁写入会话历史消息流持久化落盘。
   showToast({ message: text, kind: 'warn' });
-}
-export function reportFileResolutionFailure(sessionId: string | undefined, result: SessionFileResolution): void {
-  if (result.ok) return;
-  if (result.reason === 'not-work') report(sessionId, 'fileLinkNotWorkMode');
-  else if (result.reason === 'outside-workspace') report(sessionId, 'fileLinkOutsideWorkspace', { path: result.rawPath });
-  else if (result.reason === 'not-found') report(sessionId, 'fileLinkNotFound', { path: result.rawPath });
-  else if (result.reason === 'no-session') report(sessionId, 'fileLinkNoSession');
-  else report(sessionId, 'fileLinkResolveFailed', { msg: result.detail ?? result.rawPath });
 }
 function openExternal(sessionId: string | undefined, target: string): void {
   const bridge = window.cyberslots;
@@ -96,22 +91,38 @@ export function activateWebLink(sessionId: string | undefined, href: string, mod
   }
   // 打开方式 = 「两条正当出路」而非确认/取消：用三态选择框（内置 / 系统 / 放弃），
   // 不再借 window.confirm 的布尔语义把系统浏览器伪装成「取消」。
+  const startMeta = targetSessionId
+    ? useChatStore.getState().sessions.find((m) => m.id === targetSessionId)
+    : undefined;
   void chooseAction({
     title: translate('webLinkOpenAskTitle'),
     message: translate('webLinkOpenAskPrompt'),
     confirmLabel: translate('webSetUrlInternal'),
     secondaryLabel: translate('webSetUrlExternal'),
   }).then((choice) => {
+    if (
+      startMeta?.sidechat &&
+      targetSessionId &&
+      !isSidechatRouteAlive(useChatStore.getState().sessions, targetSessionId, startMeta.parentId)
+    ) {
+      return;
+    }
     if (choice === 'confirm') openInternal();
     else if (choice === 'secondary') openExternal(targetSessionId, href);
   });
 }
 export async function requestFilePreviewWithFeedback(sessionId: string | undefined, rawPath: string, line?: number): Promise<SessionFileResolution> {
+  const startMeta = sessionId ? useChatStore.getState().sessions.find((m) => m.id === sessionId) : undefined;
   const result = await useChatStore.getState().requestFilePreview(sessionId ?? '', rawPath, line);
   if (!result || typeof result !== 'object' || !('ok' in result)) {
     return { ok: false, reason: 'resolve-failed', sessionId, rawPath, detail: 'invalid result' };
   }
-  if (!result.ok) reportFileResolutionFailure(sessionId, result);
+  if (!result.ok) {
+    if (startMeta?.sidechat && sessionId && !isSidechatRouteAlive(useChatStore.getState().sessions, sessionId, startMeta.parentId)) {
+      return result;
+    }
+    reportFileResolutionFailure(sessionId, result);
+  }
   return result;
 }
 export function activateLocalFileLink(sessionId: string | undefined, input: LocalLinkTarget, mods: LinkModifiers): void {
@@ -141,6 +152,9 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
       return;
     }
     const result = await resolveSessionFile(targetSessionId, target.path);
+    if (meta?.sidechat && !isSidechatRouteAlive(useChatStore.getState().sessions, targetSessionId, meta.parentId)) {
+      return;
+    }
     if (!result.ok) {
       reportFileResolutionFailure(targetSessionId, result);
       return;

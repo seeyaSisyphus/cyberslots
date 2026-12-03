@@ -113,12 +113,12 @@ describe('桌面端代码评审卡', () => {
     expect(host.textContent).toContain('src/f5.ts:6');
   });
 
-  it('work 会话点 file:line 打开变更面板', () => {
+  it('work 会话点 file:line 打开变更面板并透传行号', () => {
     const host = render(toolMsg());
     const fileBtn = [...host.querySelectorAll('button')].find((b) => b.textContent === 'src/main/foo.ts:42');
     expect(fileBtn).toBeTruthy();
     act(() => fileBtn!.click());
-    expect(useChatStore.getState().requestChangePreview).toHaveBeenCalledWith('s-work', 'src/main/foo.ts');
+    expect(useChatStore.getState().requestChangePreview).toHaveBeenCalledWith('s-work', 'src/main/foo.ts', 42);
   });
 
   it('空清单如实显示「未发现问题」', () => {

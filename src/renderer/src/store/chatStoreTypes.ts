@@ -362,11 +362,12 @@ export interface ChatState {
   /** 会话 → diff 行批注（评审意见 + 是否已发回 agent）。localStorage 持久。 */
   diffComments: Record<string, DiffComment[]>;
   /** 会话 → 待右侧打开的文件预览（AI 正文文件 chip 点击；nonce 驱动重复点击）。
-   *  ChatView 只负责开 files tab（不清除），WorkspacePanel 消费后清除。 */
-  pendingFilePreview: Record<string, { path: string; nonce: number; line?: number } | undefined>;
+   *  ChatView 只负责开 files tab（不清除），WorkspacePanel 消费后清除。
+   *  sourceSessionId 为触发打开的源会话（如带独立 worktree 的 sidechat），供预览内二级链接沿用分支根解析。 */
+  pendingFilePreview: Record<string, { path: string; nonce: number; line?: number; sourceSessionId?: string } | undefined>;
   /** 会话 → 待右侧变更面板打开的 diff（编辑工具卡点击；nonce 驱动重复点击）。
    *  ChatView 只负责开 changes tab（不清除），WorkspacePanel 消费后清除。 */
-  pendingChangePreview: Record<string, { path: string; nonce: number } | undefined>;
+  pendingChangePreview: Record<string, { path: string; nonce: number; line?: number } | undefined>;
   /** 会话 → 待 Composer 插入的文件引用（FileTree 右键「添加到对话」触发；Composer 消费后清除）。 */
   pendingComposerFiles: Record<string, Array<{ name: string; path: string; dir?: boolean }>>;
   /** 全局搜索命中后的高亮标记：sessionId + messageId + 搜索关键词。
@@ -632,7 +633,7 @@ export interface ChatState {
   /** AI 正文文件 chip 点击 → 右侧 files tab 打开该文件预览（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
-  requestChangePreview(sessionId: string, rawPath: string): void;
+  requestChangePreview(sessionId: string, rawPath: string, line?: number): void;
   /** 登记一次工作区文件变更（FileTree 删除/改名/移动成功后调用）。
    *  WorkspacePanel 消费：命中已打开文件时关预览 / 迁移路径 / 触发失效探针。 */
   pushFsEvent(sessionId: string, ev: Omit<FsPathEvent, 'nonce'>): void;
@@ -844,11 +845,13 @@ export interface RightPanelState {
 }
 
 /** 文件预览面板打开的文件（切会话恢复用；line 为 AI 链接带入的行号）。
- *  lineNonce = 行定位信号序号：同 path:line 重复点击也借此驱动 FilePreview 再跳。 */
+ *  lineNonce = 行定位信号序号：同 path:line 重复点击也借此驱动 FilePreview 再跳。
+ *  sourceSessionId = 解析上下文会话 id（如带独立 worktree 的 sidechat），用于预览内相对链接继续按分支根解析。 */
 export interface WorkspaceFileView {
   path: string;
   line?: number;
   lineNonce?: number;
+  sourceSessionId?: string;
 }
 
 /** 变更明细面板打开的 diff（external = 编辑工具卡点击打开，不受清单消失自动关闭）。 */
@@ -856,6 +859,7 @@ export interface WorkspaceDiffView {
   path: string;
   external: boolean;
   accepted?: boolean;
+  line?: number;
 }
 
 /** WorkspacePanel 的会话级视图状态：文件预览与变更 diff 分别保留，

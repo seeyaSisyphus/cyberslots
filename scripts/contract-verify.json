@@ -4385,6 +4385,20 @@
         "src/renderer/src/components/sidebar/SessionRow.tsx",
         "src/renderer/src/components/sidebar/SidebarGroups.tsx"
       ]
+    },
+    "762": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/chatStore.changePreview.test.ts",
+        "src/renderer/src/components/SideChatPanel.filePreview.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/store/chatStoreHelpers.ts",
+        "src/renderer/src/store/chatStoreManageActions.ts",
+        "src/renderer/src/store/chatStoreWebActions.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.tsx",
+        "src/renderer/src/components/workspace/FilePreview.tsx"
+      ]
     }
   }
 }

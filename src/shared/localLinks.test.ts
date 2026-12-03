@@ -13,6 +13,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   extractEngineArtifactRoot,
+  filePathFromFileUrl,
   fileUrlFromPath,
   isBrowserDocumentPath,
   isBuiltinBrowserDocumentPath,
@@ -311,6 +312,13 @@ describe('markdownUrlTransform / fileUrlFromPath — 本地链接的协议与 UR
     expect(fileUrlFromPath('a/b.html')).toBe('file:///a/b.html');
     expect(fileUrlFromPath('/a/note#1.md')).toBe('file:///a/note%231.md');
     expect(fileUrlFromPath('/a/b.pdf', '?page=2')).toBe('file:///a/b.pdf?page=2');
+  });
+
+  it('filePathFromFileUrl：把 file:// URL 还原为本地路径并剥离 query/hash', () => {
+    expect(filePathFromFileUrl('file:///a/b%20c.html?x=1#top')).toBe('/a/b c.html');
+    expect(filePathFromFileUrl('file:///D:/a/note%231.md#L3')).toBe('D:/a/note#1.md');
+    expect(filePathFromFileUrl('file://srv/share/a.html')).toBe('//srv/share/a.html');
+    expect(filePathFromFileUrl('https://example.com/a.html')).toBeNull();
   });
 });
 

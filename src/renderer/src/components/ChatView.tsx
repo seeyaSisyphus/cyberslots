@@ -71,7 +71,7 @@ import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 import LayerRoot from '../layers/LayerRoot';
 import { LayerScopeProvider } from '../layers/LayerScope';
-import { useStickToBottom } from '../hooks/useStickToBottom';
+import { createScrollPositionCache, useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
 import PopoverSurface from './PopoverSurface';
 import { CHAT_CONTENT_COLUMN, CHAT_SCROLLER_GUTTER } from './chatColumnLayout';
@@ -106,27 +106,8 @@ export function hasLoadedWebPage(state: WebViewState | undefined): boolean {
 }
 
 // ── 切会话滚动位置记忆 ──────────────────────────────────────
-// 模块级 LRU Map：记住每个会话离开时的滚动位置，切回时恢复。
-// 只保留最近 50 个会话的位置，防止内存无限增长。
-const SCROLL_CACHE_MAX = 50;
-interface ScrollSnapshot { ratio: number; wasAtBottom: boolean }
-const scrollCache = new Map<string, ScrollSnapshot>();
-function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
-  const maxScroll = el.scrollHeight - el.clientHeight;
-  const ratio = maxScroll > 0 ? el.scrollTop / maxScroll : 1;
-  scrollCache.delete(id); // 重新插入以刷新 insertion order（LRU）
-  scrollCache.set(id, { ratio, wasAtBottom: atBottom });
-  // 淘汰最旧条目
-  if (scrollCache.size > SCROLL_CACHE_MAX) {
-    const oldest = scrollCache.keys().next().value!;
-    scrollCache.delete(oldest);
-  }
-}
-/** 恢复快照：离开时在底部（或无快照）→ null（走贴底）；否则给比例位置。 */
-function restoreScrollRatio(id: string): number | null {
-  const cached = scrollCache.get(id);
-  return cached && !cached.wasAtBottom ? cached.ratio : null;
-}
+// 模块级 LRU Map：记住每个会话离开时的滚动位置，切回时恢复（最多保留最近 50 个会话）。
+const scrollCache = createScrollPositionCache(50);
 
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -314,8 +295,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 滚动位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
   // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
   const stick = useStickToBottom(messages, sessionId, {
-    restoreRatio: () => restoreScrollRatio(sessionId),
-    onPersist: (el, atBottom) => saveScrollPos(sessionId, el, atBottom),
+    restoreRatio: () => scrollCache.restoreRatio(sessionId),
+    onPersist: (el, atBottom) => scrollCache.save(sessionId, el, atBottom),
   });
   const { scrollRef, contentRef, atBottom } = stick;
 

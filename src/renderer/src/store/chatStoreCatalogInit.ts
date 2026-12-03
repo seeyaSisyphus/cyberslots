@@ -10,6 +10,7 @@ import { loadAntigravityCatalogAction } from './antigravityCatalogLoader';
 import {
   applyRaceResultPatched,
   applySessionMessagesTruncated,
+  cleanupDeletedSidechatHostArtifacts,
   mutateUi,
   seedEffortsFromMetas,
   sessionMetasEqual,
@@ -334,11 +335,25 @@ export function createChatCatalogInitActions(
               copied = true;
             }
           };
+          let pendingFilePreview = s.pendingFilePreview;
+          let workspaceViews = s.workspaceViews;
+          let filePreviewViews = s.filePreviewViews;
           if (removedIds.length > 0) {
             for (const id of removedIds) {
               if (id in ui) {
                 ensureUiCopy();
                 delete ui[id];
+              }
+              const deletedMeta = prevSessions.find((m) => m.id === id);
+              if (deletedMeta?.sidechat) {
+                const cleanup = cleanupDeletedSidechatHostArtifacts(
+                  { pendingFilePreview, workspaceViews, filePreviewViews, webViews: s.webViews },
+                  deletedMeta,
+                  next,
+                );
+                if (cleanup.pendingFilePreview) pendingFilePreview = cleanup.pendingFilePreview;
+                if (cleanup.workspaceViews) workspaceViews = cleanup.workspaceViews;
+                if (cleanup.filePreviewViews) filePreviewViews = cleanup.filePreviewViews;
               }
             }
           }
@@ -355,6 +370,9 @@ export function createChatCatalogInitActions(
             sessions: next,
             efforts: seedEffortsFromMetas(s.efforts, next),
             ...(ui !== s.ui ? { ui } : {}),
+            ...(pendingFilePreview !== s.pendingFilePreview ? { pendingFilePreview } : {}),
+            ...(workspaceViews !== s.workspaceViews ? { workspaceViews } : {}),
+            ...(filePreviewViews !== s.filePreviewViews ? { filePreviewViews } : {}),
           };
         });
         flushDeferredEvictSessionHistories(set, get);

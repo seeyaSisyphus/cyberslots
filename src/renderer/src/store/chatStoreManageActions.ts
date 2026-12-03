@@ -12,8 +12,12 @@ import {
   SWARM_DISMISS_KEY,
   TOWER_DISMISS_KEY,
   WORKFLOW_DISMISS_KEY,
+  cleanupDeletedSidechatHostArtifacts,
+  isSidechatRouteAlive,
   persistDiffComments,
+  reportFileResolutionFailure,
   resolvePanelPath,
+  resolveRightDockHostSessionId,
   resolveSessionFileFromSessions,
   seedEffortsFromMetas,
 } from './chatStoreHelpers';
@@ -27,6 +31,10 @@ import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 import { useRaceStore } from './raceStore';
 import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { clearXAgentAskReturn } from './xagentStore';
+
+/** 单调递增的预览请求序号：避免同毫秒连点同一文件:行号时被 FilePreview 的 path:line:nonce 去重吞掉。 */
+let previewNonceSeq = 0;
+const nextPreviewNonce = (): number => ++previewNonceSeq;
 
 export type ChatManageActions = Pick<
   ChatState,
@@ -111,16 +119,49 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
     },
 
     async requestFilePreview(sessionId, rawPath, line) {
-      const result = await resolveSessionFileFromSessions(get().sessions, sessionId, rawPath);
+      const startSessions = get().sessions;
+      const startMeta = startSessions.find((m) => m.id === sessionId);
+      const startedWithHost = Boolean(
+        startMeta?.sidechat && isSidechatRouteAlive(startSessions, sessionId, startMeta.parentId),
+      );
+      const result = await resolveSessionFileFromSessions(startSessions, sessionId, rawPath);
       if (!result.ok) return result;
-      set((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: { path: result.path, nonce: Date.now(), ...(line ? { line } : {}) } } }));
+      const sessions = get().sessions;
+      // 解析期间若分支或（原本存活的）宿主任一被删，不再写出悬空/孤儿预览信号。
+      if (result.meta.sidechat && !sessions.some((m) => m.id === sessionId)) return result;
+      if (startedWithHost && !isSidechatRouteAlive(sessions, sessionId, result.meta.parentId)) return result;
+      const targetSessionId = resolveRightDockHostSessionId(sessions, sessionId);
+      const sourceSessionId = targetSessionId !== sessionId ? sessionId : undefined;
+      set((s) => ({
+        pendingFilePreview: {
+          ...s.pendingFilePreview,
+          [targetSessionId]: {
+            path: result.path,
+            nonce: nextPreviewNonce(),
+            ...(line ? { line } : {}),
+            ...(sourceSessionId ? { sourceSessionId } : {}),
+          },
+        },
+      }));
       return result;
     },
 
-    requestChangePreview(sessionId, rawPath) {
-      const meta = get().sessions.find((m) => m.id === sessionId);
+    requestChangePreview(sessionId, rawPath, line) {
+      const sessions = get().sessions;
+      const meta = sessions.find((m) => m.id === sessionId);
       // 非 work 会话没有变更面板 — 点击回退为卡内展开（EditCard 自行判断）。
       if (!meta || meta.chatMode !== 'work') return;
+      const hostSessionId = resolveRightDockHostSessionId(sessions, sessionId);
+      if (hostSessionId !== sessionId) {
+        // sidechat 分支的变更未进宿主 ChangeTracker，且分支可能带独立 worktree；
+        // 用分支自身工作区根解析后落到宿主文件预览，透传 line 并在失败时走统一 Toast 反馈。
+        void get().requestFilePreview(sessionId, rawPath, line).then((result) => {
+          if (!result.ok && isSidechatRouteAlive(get().sessions, sessionId, meta.parentId)) {
+            reportFileResolutionFailure(sessionId, result);
+          }
+        });
+        return;
+      }
       const roots = sessionRootsOf(meta);
       if (roots.length === 0) return;
       const seq = (changePreviewSeq.get(sessionId) ?? 0) + 1;
@@ -137,7 +178,12 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         ) {
           return;
         }
-        set((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: { path, nonce: Date.now() } } }));
+        set((s) => ({
+          pendingChangePreview: {
+            ...s.pendingChangePreview,
+            [sessionId]: { path, nonce: nextPreviewNonce(), ...(line ? { line } : {}) },
+          },
+        }));
       };
       if (ABS_PATH_RE.test(rawPath)) {
         open(fallback);
@@ -228,14 +274,19 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       for (const a of get().draftAttachments?.[id] ?? []) if (a.preview) URL.revokeObjectURL(a.preview);
       useRaceStore.getState().setRaceView(id, undefined);
       clearXAgentAskReturn(id);
-      set((s) => ({
-        sessions: s.sessions.filter((m) => m.id !== id),
-        activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
-        worktreeMergeSessionId: s.worktreeMergeSessionId === id ? null : s.worktreeMergeSessionId,
-        terminals: { ...s.terminals, [id]: undefined },
-        rightPanels: { ...s.rightPanels, [id]: undefined },
-        workspaceViews: Object.fromEntries(Object.entries(s.workspaceViews).filter(([k]) => k !== id)),
-        filePreviewViews: Object.fromEntries(Object.entries(s.filePreviewViews).filter(([k]) => k !== id)),
+      set((s) => {
+        const deletedMeta = s.sessions.find((m) => m.id === id);
+        const nextSessions = s.sessions.filter((m) => m.id !== id);
+        const hostCleanup = deletedMeta ? cleanupDeletedSidechatHostArtifacts(s, deletedMeta, nextSessions) : {};
+        return {
+          sessions: nextSessions,
+          activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
+          worktreeMergeSessionId: s.worktreeMergeSessionId === id ? null : s.worktreeMergeSessionId,
+          terminals: { ...s.terminals, [id]: undefined },
+          rightPanels: { ...s.rightPanels, [id]: undefined },
+          workspaceViews: Object.fromEntries(Object.entries(hostCleanup.workspaceViews ?? s.workspaceViews).filter(([k]) => k !== id)),
+          ...(hostCleanup.pendingFilePreview ? { pendingFilePreview: hostCleanup.pendingFilePreview } : {}),
+          filePreviewViews: Object.fromEntries(Object.entries(hostCleanup.filePreviewViews ?? s.filePreviewViews).filter(([k]) => k !== id)),
         fsEvents: Object.fromEntries(Object.entries(s.fsEvents).filter(([k]) => k !== id)),
         goals: { ...s.goals, [id]: undefined },
         efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
@@ -266,7 +317,8 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         draftXAgent: Object.fromEntries(Object.entries(s.draftXAgent).filter(([k]) => k !== id)),
         composerDrafts: Object.fromEntries(Object.entries(s.composerDrafts).filter(([k]) => k !== id)),
         webAnnotations: Object.fromEntries(Object.entries(s.webAnnotations).filter(([k]) => k !== id)),
-      }));
+        };
+      });
       persistDismissMap(PLAN_DISMISS_KEY, get().planDismissed);
       persistDismissMap(CHANGES_DISMISS_KEY, get().dismissedChanges);
       persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
