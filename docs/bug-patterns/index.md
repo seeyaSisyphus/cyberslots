@@ -9,7 +9,7 @@
 |---|---|---|---|---|
 | BP-ENG-004 | 工作流卡聚合用量把累计快照逐拍累加，卡头按结算顺序膨胀 | 15 | engine | 聚合行取成员累计快照只增不减（`Math.max`），时长才增量 |
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 6 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 |
-| BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 |
+| BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 8 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 4 | process | run-gates 派生式可达性判据 + 摘除反例 |
 | BP-ENG-014 | 适配器瘦身拆叶子时搬移代码改了语义（正则/清理序/发帧入口/状态快照） | 7 | engine | 拆分只搬不改：正则/清理序/状态实时 getter 逐字保留，工具卡统一入口，对照基线补回归锚点 |
 
@@ -30,7 +30,7 @@
 | BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 2 | engine | 回合态与用量按 localTurn/engineTurnId 分槽（K2 `spontaneousTurns` / K3 `turnSlots`）；settled 槽不再认领；后到样本进 background 池 | ✅ 单测锚点 | 2026-11-18 |
 | BP-ENG-021 | 同代迟到回执/同回合 `error` 被自己的退役门控吞掉，或反被形态巡检误报（`turnId` 哨兵 / 契约 504 迟到确认） | 6 | engine | 同回合 `error` 必须早于 `turn.ended`；非中止迟到达标放行（`turnId: 0` 哨兵回填）；合成/回合外事件禁借已退休 `turnId` | ✅ 单测锚点（`kapTurnErrorOrder` / `kapEventStream`） | 2026-11-28 |
 | BP-ENG-022 | 确认/回显路径先消费后登记，因果绑定永久失效且平回滚制造幽灵条目 | 3 | engine | 先预登记/绑号再消费（先 `onSteerConfirmed` 再 `flush`）；派生条件（`outbox` 项）不早删，失败路径配平回滚 | ✅ 单测锚点 | 2026-11-25 |
-| BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-10 |
+| BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 8 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点（`opencode.replay` 冻住 `Date.now()`） | 2026-12-03 |
 | BP-BROWSER-006 | 截断 JSON/正文进 URLSearchParams 编码或缺右引号绕过行内脱敏 | 1 | browser | 先全量脱敏再裁尾；`{`/`[` 或无 `=` 禁转 URLSearchParams；行内正则兜底未闭合尾部引号 | ✅ 单测锚点 | 2026-11-17 |
 | BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 3 | browser | 文档双阶段+请求时归属；截图 surface 语义必须真机像素验证；回执只报 provenance；hold 独立取消 | ✅ 契约 595/596/605 + 单测锚点 | 2026-11-23 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 4 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-11-10 |
@@ -47,7 +47,7 @@
 | BP-ENG-018 | 解码器硬编码 20K 静默截断工具结果正文，超长输出无提示丢失且可劈断代理对 | 1 | engine | 数据层禁截断（契约 225）：删硬编码 slice，实时与回放双路径补全文保真用例 | ✅ 单测锚点 | 2026-11-16 |
 | BP-REMOTE-002 | partial 清账帧用 `undefined` 表达清零，JSON 序列化丢键致手机端旧值永不消失 | 1 | remote | 清零一律用 JSON 安全值（`null` + 消费端归一化删除），单测必须做 `JSON.parse(JSON.stringify())` 往返 | ✅ 单测锚点 | 2026-11-16 |
 | BP-PROC-006 | 门禁按 `git ls-files` 扫工作区，已删未提交文件报「无法读取」假红并阻断打包 | 1 | process | 叠加 `git ls-files --deleted` 剔除工作区已删项；非删除不可读仍红，补两组 selftest 反例 | ✅ selftest | 2026-11-16 |
-| BP-PROC-007 | 晋级门禁无条件拒结构变化，自检喂 CLEAN 假行使该闸假绿 | 2 | process | 接受标记三处同源放行（只降级 REVIEW，INCONCLUSIVE 不可接受）；自检必须喂真实评估的行级 BLOCKING | ✅ 单测锚点（`scripts/engine-candidate-eval.test.ts` + doctor selftest） | 2026-11-16 |
+| BP-PROC-007 | 晋级门禁对结构变化/新增无基线场景无放行口，自检喂 CLEAN 假行使闸假绿 | 3 | process | 三处同源放行（structural-change/new-baseline 只降 REVIEW）；自检喂真实行级 BLOCKING | ✅ 单测锚点（`scripts/engine-candidate-eval.test.ts` + doctor selftest） | 2026-12-03 |
 | BP-ENG-019 | 回放断言钉了非语义不变量（录制值/版本/事件顺序），重录重放必假红 | 3 | engine | 断言只钉语义不变量：用量/版本从录制或认证清单取，notice 位置比对前归一；禁字面录制值 | ✅ 单测锚点（codex replay） | 2026-11-17 |
 | BP-PROC-008 | 重试函数写着「带退避」实现零等待，连续撞同一限流窗口全败 | 2 | process | 退避 5/10/20/40s（上限 60s）+ 可注入 sleep；selftest 钉退避序列与快慢路径 | ✅ selftest + 单测锚点 | 2026-11-17 |
 | BP-ENG-021 | 适配器启动期间服务端默认模型广播覆盖用户请求模型，setModel 失败后 failover 用错 modelId | 1 | engine | `adapter.start()` 期间缓冲 `models.update`/`thinking.update`，成功后刷新，失败后丢弃；`config_option_update` 检测 `droppedModelExpected` 跳过广播 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动 / 运行中掉级） | 2026-11-18 |

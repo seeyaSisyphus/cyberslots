@@ -2,7 +2,7 @@
   {
     "status": "in_progress",
     "title": "shell",
-    "toolCallId": "call_00_ET_VMmqBzRpjb58EhsQS9KE2089",
+    "toolCallId": "chatcmpl-tool-8113eed44f928340",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -14,7 +14,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=18>",
-    "toolCallId": "call_00_ET_VMmqBzRpjb58EhsQS9KE2089",
+    "toolCallId": "chatcmpl-tool-8113eed44f928340",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -26,7 +26,7 @@
     },
     "status": "completed",
     "title": "<text:length=18>",
-    "toolCallId": "call_00_ET_VMmqBzRpjb58EhsQS9KE2089",
+    "toolCallId": "chatcmpl-tool-8113eed44f928340",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -35,23 +35,17 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14181
+    "used": 13217
   },
   {
-    "text": "<text:length=46>",
+    "text": "<text:length=31>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14215
-  },
-  {
-    "costUsd": 0.003962992,
-    "size": 0,
-    "type": "usage.update",
-    "used": 14215
+    "used": 13248
   },
   {
     "backgroundPending": false,
@@ -60,12 +54,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 23296,
-      "contextUsed": 14215,
-      "inputTokens": 28332,
-      "outputTokens": 64,
-      "totalTokens": 28396,
-      "untimedOutputTokens": 64
+      "cachedInputTokens": 16000,
+      "contextUsed": 13248,
+      "inputTokens": 26408,
+      "outputTokens": 57,
+      "totalTokens": 26465,
+      "untimedOutputTokens": 57
     }
   }
 ]

@@ -219,7 +219,7 @@ export const REQUIRED_CHANNEL_DIRECTIONS = REQUIRED_CHANNELS;
 
 /** 协议层不把「命令非零退出」映射到状态机的引擎。 */
 export const STATUSLESS_FAILURE_ENGINES = Object.freeze(
-  new Set(['antigravity', 'dsh', 'opencode', 'pi']),
+  new Set(['antigravity', 'dsh', 'pi']),
 );
 
 /** 各引擎 cancel 场景可接受的终态。claude/codex 的适配器发 `interrupted`。 */

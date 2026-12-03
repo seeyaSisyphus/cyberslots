@@ -1,18 +1,118 @@
 [
   {
-    "text": "<text:length=8>",
+    "text": "<text:length=3>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=59>",
+    "text": "<text:length=23>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=53>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=70>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=11>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=27>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=80>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=123>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=28>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=10>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=12>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=10>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=10>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=20>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=35>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=33>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=149>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=18>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=16>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
     "status": "in_progress",
     "title": "shell",
-    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
+    "toolCallId": "chatcmpl-tool-8d4394eabfae35e0",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -24,7 +124,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=21>",
-    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
+    "toolCallId": "chatcmpl-tool-8d4394eabfae35e0",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -50,7 +150,7 @@
         "optionId": "reject"
       }
     ],
-    "requestId": "per_20b27ef7f001fC0n4fU1R4FGTY",
+    "requestId": "per_23ae821b8001gq60GznBH6HrGI",
     "title": "shell",
     "turnId": 1,
     "type": "permission.request"
@@ -65,7 +165,7 @@
     },
     "status": "completed",
     "title": "<text:length=21>",
-    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
+    "toolCallId": "chatcmpl-tool-8d4394eabfae35e0",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -74,23 +174,17 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14208
+    "used": 13386
   },
   {
-    "text": "<text:length=26>",
+    "text": "<text:length=63>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14240
-  },
-  {
-    "costUsd": 0.009817896,
-    "size": 0,
-    "type": "usage.update",
-    "used": 14240
+    "used": 13424
   },
   {
     "backgroundPending": false,
@@ -99,12 +193,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 14208,
-      "contextUsed": 14240,
-      "inputTokens": 28367,
-      "outputTokens": 81,
-      "totalTokens": 28448,
-      "untimedOutputTokens": 81
+      "cachedInputTokens": 5632,
+      "contextUsed": 13424,
+      "inputTokens": 26586,
+      "outputTokens": 224,
+      "totalTokens": 26810,
+      "untimedOutputTokens": 224
     }
   }
 ]

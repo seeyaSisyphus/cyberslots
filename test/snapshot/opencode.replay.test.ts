@@ -171,8 +171,10 @@ function parseOpencodeWire(frames: unknown[], fallbackCwd: string): ParsedOpenco
   for (let i = 0; i < sseEvents.length; i += 1) {
     const evt = sseEvents[i];
     if (evt.type === 'permission.asked') hasPermissionAsked = true;
+    const evtSid = isRecord(evt.data) ? asString(evt.data.sessionID) : undefined;
     if (
       turn1EndIndex < 0 &&
+      (evtSid === undefined || evtSid === sessionId) &&
       (evt.type === 'session.execution.succeeded' ||
         evt.type === 'session.execution.failed' ||
         evt.type === 'session.execution.interrupted')
@@ -308,156 +310,163 @@ interface ReplayResult {
 }
 
 async function runOpencodeScenario(scenario: string, cwd: string): Promise<ReplayResult> {
-  const frames = readWireFrames({ engine: 'opencode', scenario });
-  const parsed = parseOpencodeWire(frames, cwd);
-  const httpCalls: HttpCall[] = [];
-  let resolvePromptHttp: (() => void) | undefined;
-  const promptHttpPromise = new Promise<void>((resolve) => {
-    resolvePromptHttp = resolve;
-  });
+  // 冻结回放期间的 Date.now()，消除同步 dispatch SSE 时 CPU 偶发 ≥1ms 抖动导致
+  // addChildStepUsage() 随机触发/省略 usage.subagent-duration 与 subagentGenMs 的非确定性。
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_796_285_800_000);
+  try {
+    const frames = readWireFrames({ engine: 'opencode', scenario });
+    const parsed = parseOpencodeWire(frames, cwd);
+    const httpCalls: HttpCall[] = [];
+    let resolvePromptHttp: (() => void) | undefined;
+    const promptHttpPromise = new Promise<void>((resolve) => {
+      resolvePromptHttp = resolve;
+    });
 
-  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    const pathname = new URL(urlStr).pathname;
-    const method = (init?.method ?? 'GET').toUpperCase();
-    httpCalls.push({ method, path: pathname });
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const pathname = new URL(urlStr).pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      httpCalls.push({ method, path: pathname });
 
-    if (pathname === '/api/session' && method === 'POST') {
-      return jsonResponse({ data: { id: parsed.sessionId, location: { directory: cwd } } });
-    }
-    if (pathname === '/api/command') {
-      return jsonResponse(parsed.commandBody ?? { data: [] });
-    }
-    if (/^\/api\/session\/[^/]+\/prompt$/.test(pathname) && method === 'POST') {
-      resolvePromptHttp?.();
-      resolvePromptHttp = undefined;
-      return jsonResponse({ data: { id: 'msg_replay_prompt' } });
-    }
-    if (/^\/api\/session\/[^/]+\/interrupt$/.test(pathname) && method === 'POST') {
-      return jsonResponse({ interrupted: true });
-    }
-    if (/^\/api\/session\/[^/]+\/compact$/.test(pathname) && method === 'POST') {
-      return jsonResponse({ data: { id: 'msg_replay_compact' } });
-    }
-    if (/^\/api\/session\/[^/]+\/permission\/[^/]+\/reply$/.test(pathname) && method === 'POST') {
-      return jsonResponse(null, 204);
-    }
-    if (/^\/api\/session\/[^/]+\/form\/[^/]+\/reply$/.test(pathname) && method === 'POST') {
-      return jsonResponse(null, 204);
-    }
-    if (/^\/api\/session\/[^/]+$/.test(pathname) && method === 'PATCH') {
+      if (pathname === '/api/session' && method === 'POST') {
+        return jsonResponse({ data: { id: parsed.sessionId, location: { directory: cwd } } });
+      }
+      if (pathname === '/api/command') {
+        return jsonResponse(parsed.commandBody ?? { data: [] });
+      }
+      if (/^\/api\/session\/[^/]+\/prompt$/.test(pathname) && method === 'POST') {
+        resolvePromptHttp?.();
+        resolvePromptHttp = undefined;
+        return jsonResponse({ data: { id: 'msg_replay_prompt' } });
+      }
+      if (/^\/api\/session\/[^/]+\/interrupt$/.test(pathname) && method === 'POST') {
+        return jsonResponse({ interrupted: true });
+      }
+      if (/^\/api\/session\/[^/]+\/compact$/.test(pathname) && method === 'POST') {
+        return jsonResponse({ data: { id: 'msg_replay_compact' } });
+      }
+      if (/^\/api\/session\/[^/]+\/permission\/[^/]+\/reply$/.test(pathname) && method === 'POST') {
+        return jsonResponse(null, 204);
+      }
+      if (/^\/api\/session\/[^/]+\/form\/[^/]+\/reply$/.test(pathname) && method === 'POST') {
+        return jsonResponse(null, 204);
+      }
+      if (/^\/api\/session\/[^/]+$/.test(pathname) && method === 'PATCH') {
+        return jsonResponse({ data: {} });
+      }
+      if (/^\/api\/session\/[^/]+$/.test(pathname) && method === 'DELETE') {
+        return jsonResponse(null, 204);
+      }
+      if (/^\/api\/session\/[^/]+$/.test(pathname) && method === 'GET') {
+        return jsonResponse(parsed.sessionGetBody ?? { data: { id: parsed.sessionId, location: { directory: cwd } } });
+      }
+      if (/^\/api\/session\/[^/]+\/message$/.test(pathname) && method === 'GET') {
+        return jsonResponse({ data: [] });
+      }
       return jsonResponse({ data: {} });
-    }
-    if (/^\/api\/session\/[^/]+$/.test(pathname) && method === 'DELETE') {
-      return jsonResponse(null, 204);
-    }
-    if (/^\/api\/session\/[^/]+$/.test(pathname) && method === 'GET') {
-      return jsonResponse(parsed.sessionGetBody ?? { data: { id: parsed.sessionId, location: { directory: cwd } } });
-    }
-    if (/^\/api\/session\/[^/]+\/message$/.test(pathname) && method === 'GET') {
-      return jsonResponse({ data: [] });
-    }
-    return jsonResponse({ data: {} });
-  });
+    });
 
-  const eventSource = createEngineEventSource();
-  const captured: EngineEvent[] = [];
-  const hubRef = new FakeOpencodeEventHub();
-  const adapter = new OpencodeAdapter(
-    { cwd, permissionMode: 'default', turnTimeoutMin: 0 },
-    new FakeOpencodeServerHost(parsed.baseUrl),
-    hubRef,
-    (evt) => {
-      captured.push(evt);
-      eventSource.emit(evt);
-    },
-  );
+    const eventSource = createEngineEventSource();
+    const captured: EngineEvent[] = [];
+    const hubRef = new FakeOpencodeEventHub();
+    const adapter = new OpencodeAdapter(
+      { cwd, permissionMode: 'default', turnTimeoutMin: 0 },
+      new FakeOpencodeServerHost(parsed.baseUrl),
+      hubRef,
+      (evt) => {
+        captured.push(evt);
+        eventSource.emit(evt);
+      },
+    );
 
-  const driver = new EngineTestDriver({
-    adapter,
-    engine: 'opencode',
-    sessionId: parsed.sessionId,
-    cwd,
-    eventSource,
-  });
+    const driver = new EngineTestDriver({
+      adapter,
+      engine: 'opencode',
+      sessionId: parsed.sessionId,
+      cwd,
+      eventSource,
+    });
 
-  await driver.start();
-  await flushMicrotasks();
+    await driver.start();
+    await flushMicrotasks();
 
-  const localPermissionAckIndices = new Set<number>();
-  const turn1Promise = driver.prompt('replay scenario');
-  await promptHttpPromise;
-  await flushMicrotasks();
+    const localPermissionAckIndices = new Set<number>();
+    const turn1Promise = driver.prompt('replay scenario');
+    await promptHttpPromise;
+    await flushMicrotasks();
 
-  const turn1EndIdx = parsed.turn1EndIndex >= 0 ? parsed.turn1EndIndex : parsed.sseEvents.length - 1;
-  const turn1BodyStart = captured.length;
-  let cancelCalled = false;
+    const turn1EndIdx = parsed.turn1EndIndex >= 0 ? parsed.turn1EndIndex : parsed.sseEvents.length - 1;
+    const turn1BodyStart = captured.length;
+    let cancelCalled = false;
 
-  for (let i = 0; i <= turn1EndIdx; i += 1) {
-    const sse = parsed.sseEvents[i];
-    const beforeLen = captured.length;
-    hubRef.dispatch(sse, parsed.sessionId);
+    for (let i = 0; i <= turn1EndIdx; i += 1) {
+      const sse = parsed.sseEvents[i];
+      const beforeLen = captured.length;
+      hubRef.dispatch(sse, parsed.sessionId);
 
-    if (scenario === 'cancel' && !cancelCalled && sse.type === 'session.step.streamed') {
-      cancelCalled = true;
-      await driver.cancel();
-    }
+      if (scenario === 'cancel' && !cancelCalled && sse.type === 'session.step.streamed') {
+        cancelCalled = true;
+        await driver.cancel();
+      }
 
-    if (scenario === 'approval' && sse.type === 'permission.asked') {
-      const reqEvt = captured
-        .slice(beforeLen)
-        .find((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
-      if (reqEvt) {
-        const ackStart = captured.length;
-        driver.answerPermission(reqEvt.requestId, 'once');
-        for (let k = ackStart; k < captured.length; k += 1) {
-          localPermissionAckIndices.add(k);
+      if (scenario === 'approval' && sse.type === 'permission.asked') {
+        const reqEvt = captured
+          .slice(beforeLen)
+          .find((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+        if (reqEvt) {
+          const ackStart = captured.length;
+          driver.answerPermission(reqEvt.requestId, 'once');
+          for (let k = ackStart; k < captured.length; k += 1) {
+            localPermissionAckIndices.add(k);
+          }
         }
       }
     }
+
+    await turn1Promise;
+    await flushMicrotasks();
+
+    // runTurn 的 finally 会在 turn1Promise 结束后发 session.status=idle（位于 Turn1 末尾）
+    const turn1ExclusiveEnd =
+      captured[captured.length - 1]?.type === 'session.status' &&
+          (captured[captured.length - 1] as Extract<EngineEvent, { type: 'session.status' }>).status === 'idle'
+        ? captured.length - 1
+        : captured.length;
+
+    const turn2Start = captured.length;
+    for (let i = turn1EndIdx + 1; i < parsed.sseEvents.length; i += 1) {
+      hubRef.dispatch(parsed.sseEvents[i], parsed.sessionId);
+    }
+    await flushMicrotasks();
+
+    const projectedForExpected: EngineEvent[] = [];
+    for (let i = turn1BodyStart; i < turn1ExclusiveEnd; i += 1) {
+      if (localPermissionAckIndices.has(i)) continue;
+      projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
+    }
+    for (let i = turn2Start; i < captured.length; i += 1) {
+      projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
+    }
+
+    const preDisposeEvents = [...driver.events];
+    await driver.dispose({ waitForSettle: true });
+    await driver.settleChanges();
+    const report = driver.finalize();
+
+    return {
+      projectedForExpected,
+      allEvents: [...driver.events],
+      preDisposeEvents,
+      httpCalls,
+      violations: report.violations,
+      messageCount: driver.messages.length,
+      remoteMessageCount: driver.remoteMessages.length,
+      messages: [...driver.messages],
+      remoteMessages: [...driver.remoteMessages],
+    };
+  } finally {
+    nowSpy.mockRestore();
   }
-
-  await turn1Promise;
-  await flushMicrotasks();
-
-  // runTurn 的 finally 会在 turn1Promise 结束后发 session.status=idle（位于 Turn1 末尾）
-  const turn1ExclusiveEnd =
-    captured[captured.length - 1]?.type === 'session.status' &&
-        (captured[captured.length - 1] as Extract<EngineEvent, { type: 'session.status' }>).status === 'idle'
-      ? captured.length - 1
-      : captured.length;
-
-  const turn2Start = captured.length;
-  for (let i = turn1EndIdx + 1; i < parsed.sseEvents.length; i += 1) {
-    hubRef.dispatch(parsed.sseEvents[i], parsed.sessionId);
-  }
-  await flushMicrotasks();
-
-  const projectedForExpected: EngineEvent[] = [];
-  for (let i = turn1BodyStart; i < turn1ExclusiveEnd; i += 1) {
-    if (localPermissionAckIndices.has(i)) continue;
-    projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
-  }
-  for (let i = turn2Start; i < captured.length; i += 1) {
-    projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
-  }
-
-  const preDisposeEvents = [...driver.events];
-  await driver.dispose({ waitForSettle: true });
-  await driver.settleChanges();
-  const report = driver.finalize();
-
-  return {
-    projectedForExpected,
-    allEvents: [...driver.events],
-    preDisposeEvents,
-    httpCalls,
-    violations: report.violations,
-    messageCount: driver.messages.length,
-    remoteMessageCount: driver.remoteMessages.length,
-    messages: [...driver.messages],
-    remoteMessages: [...driver.remoteMessages],
-  };
 }
 
 describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
@@ -510,6 +519,13 @@ describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
       if (scenario === 'cancel') {
         expect(
           result.httpCalls.some((c) => c.method === 'POST' && /^\/api\/session\/[^/]+\/interrupt$/.test(c.path)),
+        ).toBe(true);
+      }
+      if (scenario === 'shell-error') {
+        expect(
+          result.allEvents.some(
+            (e) => e.type === 'tool.upsert' && e.toolKind === 'execute' && (e.status === 'failed' || e.status === 'canceled'),
+          ),
         ).toBe(true);
       }
 

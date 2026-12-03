@@ -1,104 +1,48 @@
 [
   {
-    "text": "<text:length=8>",
+    "text": "<text:length=3>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=81>",
+    "text": "<text:length=112>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=18>",
+    "text": "<text:length=109>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=46>",
+    "text": "<text:length=575>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=31>",
+    "text": "<text:length=227>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=40>",
+    "text": "<text:length=106>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=25>",
+    "text": "<text:length=150>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=50>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=39>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=44>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=65>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=33>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=51>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=27>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=38>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=60>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=48>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=12>",
+    "text": "<text:length=97>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14423
-  },
-  {
-    "costUsd": 0.003862452,
-    "size": 0,
-    "type": "usage.update",
-    "used": 14423
+    "used": 13623
   },
   {
     "backgroundPending": false,
@@ -107,12 +51,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 9216,
-      "contextUsed": 14423,
-      "inputTokens": 14254,
-      "outputTokens": 169,
-      "totalTokens": 14423,
-      "untimedOutputTokens": 169
+      "cachedInputTokens": 8192,
+      "contextUsed": 13623,
+      "inputTokens": 13305,
+      "outputTokens": 318,
+      "totalTokens": 13623,
+      "untimedOutputTokens": 318
     }
   }
 ]

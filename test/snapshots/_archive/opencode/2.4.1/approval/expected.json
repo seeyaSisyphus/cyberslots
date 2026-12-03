@@ -1,0 +1,110 @@
+[
+  {
+    "text": "<text:length=8>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=59>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "shell",
+    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
+    "toolKind": "execute",
+    "toolName": "shell",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=21>"
+    },
+    "status": "in_progress",
+    "title": "<text:length=21>",
+    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
+    "toolKind": "execute",
+    "toolName": "shell",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "body": "<text:length=21>",
+    "isQuestion": false,
+    "options": [
+      {
+        "kind": "allow_once",
+        "name": "允许一次",
+        "optionId": "once"
+      },
+      {
+        "kind": "allow_always",
+        "name": "本会话总是允许",
+        "optionId": "always"
+      },
+      {
+        "kind": "reject_once",
+        "name": "拒绝",
+        "optionId": "reject"
+      }
+    ],
+    "requestId": "per_20b27ef7f001fC0n4fU1R4FGTY",
+    "title": "shell",
+    "turnId": 1,
+    "type": "permission.request"
+  },
+  {
+    "status": "awaiting",
+    "type": "session.status"
+  },
+  {
+    "content": {
+      "text": "<text:length=17>"
+    },
+    "status": "completed",
+    "title": "<text:length=21>",
+    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
+    "toolKind": "execute",
+    "toolName": "shell",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 14208
+  },
+  {
+    "text": "<text:length=26>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 14240
+  },
+  {
+    "costUsd": 0.009817896,
+    "size": 0,
+    "type": "usage.update",
+    "used": 14240
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 14208,
+      "contextUsed": 14240,
+      "inputTokens": 28367,
+      "outputTokens": 81,
+      "totalTokens": 28448,
+      "untimedOutputTokens": 81
+    }
+  }
+]

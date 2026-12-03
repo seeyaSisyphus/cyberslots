@@ -363,6 +363,7 @@ export function parseArgs(argv) {
     status: false,
     capabilityAudit: false,
     acceptStructuralChange: undefined,
+    acceptNewBaseline: undefined,
     acceptReview: undefined,
     acceptCapabilityAudit: undefined,
     incident: undefined,
@@ -434,6 +435,12 @@ export function parseArgs(argv) {
         throw new Error('--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受');
       }
       args.acceptStructuralChange = value.trim();
+    } else if (flag === '--accept-new-baseline') {
+      const value = argv[++i];
+      if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+        throw new Error('--accept-new-baseline 缺少理由：接受新增无基线场景时必须点名场景及验证依据');
+      }
+      args.acceptNewBaseline = value.trim();
     } else if (flag === '--accept-review') {
       const value = argv[++i];
       if (value === undefined || value.trim() === '' || value.startsWith('--')) {
@@ -525,6 +532,9 @@ export function parseArgs(argv) {
   if (args.acceptStructuralChange !== undefined && !args.promote) {
     throw new Error('--accept-structural-change 只能与 --promote 一起使用（它记录晋级时对结构变化的审阅理由）');
   }
+  if (args.acceptNewBaseline !== undefined && !args.promote) {
+    throw new Error('--accept-new-baseline 只能与 --promote 一起使用（它记录晋级时对新增无基线场景的审阅依据）');
+  }
   if (args.acceptReview !== undefined && !args.promote) {
     throw new Error('--accept-review 只能与 --promote 一起使用（它记录晋级时对 REVIEW 评估的审阅理由）');
   }
@@ -534,8 +544,14 @@ export function parseArgs(argv) {
   if (args.strictAuto === true && args.acceptCapabilityAudit !== undefined) {
     throw new Error('--strict-auto 严控低阶自动模式禁止 --accept-capability-audit（S1b 必须交高阶模型人工复查）');
   }
+  if (args.strictAuto === true && args.acceptNewBaseline !== undefined) {
+    throw new Error('--strict-auto 严控低阶自动模式禁止 --accept-new-baseline（新增无基线场景必须停手并转交高阶模型审阅）');
+  }
   if (args.acceptStructuralChange !== undefined) {
     args.acceptStructuralChange = validateAcceptReason('structural-change', args.acceptStructuralChange);
+  }
+  if (args.acceptNewBaseline !== undefined) {
+    args.acceptNewBaseline = validateAcceptReason('new-baseline', args.acceptNewBaseline);
   }
   if (args.acceptReview !== undefined) {
     args.acceptReview = validateAcceptReason('review', args.acceptReview);
@@ -909,10 +925,13 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
         json: false,
         dryRun: isDryRun,
         ...(wantStageExpectedDiff ? { stageExpectedDiff: true } : {}),
-        // 只有晋级通道才携带「已审阅接受」的理由：`--evaluate` 单独跑时结构差异仍是阻断事实。
+        // 只有晋级通道才携带「已审阅接受」的理由：`--evaluate` 单独跑时结构差异/缺基线仍是阻断事实。
         ...(args.acceptStructuralChange === undefined
           ? {}
           : { acceptStructuralChange: args.acceptStructuralChange }),
+        ...(args.acceptNewBaseline === undefined
+          ? {}
+          : { acceptNewBaseline: args.acceptNewBaseline }),
       },
       {
         baselineRoot: io.snapshotsRoot,
@@ -1119,7 +1138,9 @@ function assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, 
     }
     if (args.acceptReview !== undefined) {
       const reviewRows = (Array.isArray(evaluation.scenarios) ? evaluation.scenarios : []).filter(
-        (row) => row?.structural?.verdict === 'REVIEW',
+        (row) =>
+          row?.structural?.verdict === 'REVIEW' ||
+          (row?.structural?.skipped === true && row?.structural?.accepted?.kind === 'new-baseline'),
       );
       const reviewDiffRows = (evaluation.expectedDiff?.scenarios ?? []).filter(
         (row) => row.verdict !== 'CLEAN',
@@ -1169,13 +1190,20 @@ function assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, 
     }
     const sv = row.structural?.verdict;
     // 结构 BLOCKING 只有在「已人工审阅接受」（structural.accepted）且晋级命令确实带了理由时才降级为
-    // REVIEW；INCONCLUSIVE（方差吃掉信号）/ 基线缺失 / 解析失败无论带什么理由都仍阻断。
+    // REVIEW；基线缺失（skipped: true）只有在「已人工审阅新基线」（kind === 'new-baseline'）且带
+    // --accept-new-baseline 理由时才放行；INCONCLUSIVE（方差吃掉信号）/ 解析失败无论带什么理由都仍阻断。
     const acceptedStructural =
       sv === 'BLOCKING' &&
       row.structural?.accepted !== undefined &&
+      row.structural?.accepted?.kind !== 'new-baseline' &&
       (args.acceptStructuralChange ?? '').trim() !== '';
+    const acceptedNewBaseline =
+      row.structural?.skipped === true &&
+      row.structural?.error === undefined &&
+      row.structural?.accepted?.kind === 'new-baseline' &&
+      (args.acceptNewBaseline ?? '').trim() !== '';
     if (
-      row.structural?.skipped === true ||
+      (row.structural?.skipped === true && !acceptedNewBaseline) ||
       row.structural?.error !== undefined ||
       sv === 'INCONCLUSIVE' ||
       (sv === 'BLOCKING' && !acceptedStructural)
@@ -1280,10 +1308,15 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
   const names = recorded.map((item) => item.scenario).sort();
   const structural = [];
   const parseErrors = [];
+  const missingBaselineScenarios = [];
   for (const item of recorded) {
     const liveWire = join(snapshotsRoot, engine, item.scenario, 'wire.jsonl');
     const candidateWire = join(item.output, 'wire.jsonl');
-    if (!existsSync(liveWire) || !existsSync(candidateWire)) continue;
+    if (!existsSync(liveWire)) {
+      missingBaselineScenarios.push(item.scenario);
+      continue;
+    }
+    if (!existsSync(candidateWire)) continue;
     let diffReport;
     try {
       diffReport = buildReport(liveWire, candidateWire, diffOptionsFor(engine));
@@ -1325,11 +1358,18 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       });
     }
   }
+  missingBaselineScenarios.sort();
   const acceptReason = args.acceptStructuralChange;
   const nonErrorStructural = structural.filter((item) => item.error === undefined);
   if (acceptReason !== undefined && nonErrorStructural.length > 0) {
     validateAcceptReason('structural-change', acceptReason, {
       byScenario: nonErrorStructural,
+    });
+  }
+  const acceptNewBaselineReason = args.acceptNewBaseline;
+  if (acceptNewBaselineReason !== undefined && missingBaselineScenarios.length > 0) {
+    validateAcceptReason('new-baseline', acceptNewBaselineReason, {
+      byScenario: missingBaselineScenarios.map((scenario) => ({ scenario })),
     });
   }
   const diffBlocking =
@@ -1339,14 +1379,21 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
               `${item.scenario}：${item.structural} 处 wire 结构变化（${item.frames.join(' / ')}）`,
           )
       : [];
+  const newBaselineBlocking =
+    acceptNewBaselineReason === undefined
+      ? missingBaselineScenarios.map(
+          (scenario) =>
+            `${scenario}：基线 wire.jsonl 缺失（新增场景无基线，需人工核验后附 --accept-new-baseline "<理由>"）`,
+        )
+      : [];
   // 解析失败（wire 损坏/非法 JSON）永不接受跳过，强制 fail-closed。
   const censusUnclassified = report.censusDiff?.unclassifiedFrames ?? [];
   const censusBlocking =
     censusUnclassified.length > 0
       ? [`存在未分类入站帧，必须先在 dialect 目录分类审阅才能晋级：${censusUnclassified.join(', ')}`]
       : [];
-   // 解析失败（wire 损坏/非法 JSON）永不接受跳过，强制 fail-closed。
-  const blocking = [...parseErrors, ...diffBlocking, ...censusBlocking];
+  // 解析失败（wire 损坏/非法 JSON）永不接受跳过，强制 fail-closed。
+  const blocking = [...parseErrors, ...diffBlocking, ...newBaselineBlocking, ...censusBlocking];
 
   const viewRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-promote-'));
   try {
@@ -1427,6 +1474,9 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         formalScenarios,
         manifestLine,
         structural,
+        missingBaselineScenarios,
+        acceptedStructuralChange: acceptReason ?? null,
+        acceptedNewBaseline: acceptNewBaselineReason ?? null,
         parseErrors,
         censusDiff: report.censusDiff ?? null,
         nativeCapabilityGaps: report.nativeCapabilityGaps ?? null,
@@ -1447,12 +1497,20 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
                 'S1b 未支持/降级能力复查为 required：先运行能力对账确认 S1b-Delta 与 S1b-Reality 后，附 --accept-capability-audit "<点名具体能力项与结论>" 并加 --write 执行。',
               ]
             : []),
+          ...(newBaselineBlocking.length > 0
+            ? [
+                `存在 ${newBaselineBlocking.length} 个新增无基线场景（${missingBaselineScenarios.join(', ')}）：核验候选 wire 与 replay 输出后，` +
+                  '带 --accept-new-baseline "<点名场景及验证依据>" 与 --accept-review "<审阅依据>" 并加 --write 重新执行。',
+              ]
+            : []),
           ...(diffBlocking.length > 0
             ? [
                 `候选相对基线有 ${diffBlocking.length} 个场景的结构变化：逐条看 wire diff，确认是上游有意变更后，` +
                   '带 --accept-structural-change "<看了什么、为什么可接受>" 并加 --write 重新执行（将自动在隔离 staging 根重算 expected.json 并事务晋级）。',
               ]
-            : ['加 --write 即可在隔离 staging 根重算 expected.json 并原子晋级（无需手改 test/snapshots）。']),
+            : newBaselineBlocking.length > 0
+              ? []
+              : ['加 --write 即可在隔离 staging 根重算 expected.json 并原子晋级（无需手改 test/snapshots）。']),
         ],
       };
     }
@@ -1472,9 +1530,9 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
     }
     if (blocking.length > 0) {
       throw new Error(
-        `--promote --write 拒绝：候选相对基线存在结构变化但未审阅 ——\n  ${blocking.join('\n  ')}\n` +
-          '先跑 node scripts/engine-wire-diff.mjs --old <基线> --new <候选> 逐条确认；' +
-          '确实可接受时加 --accept-structural-change "<理由>"（理由会写进台账 anomalies）。',
+        `--promote --write 拒绝：存在未审阅的晋级阻断（${diffBlocking.length > 0 ? '结构变化' : '新增无基线场景'}）——\n  ${blocking.join('\n  ')}\n` +
+          '先跑 node scripts/engine-wire-diff.mjs --old <基线> --new <候选> 逐条确认（或核验新增场景 wire/expected）；' +
+          '确实可接受时加 --accept-structural-change / --accept-new-baseline "<理由>"（理由会写进台账 anomalies）。',
       );
     }
     if (report.unsupportedCapabilityRecheck?.level === 'required') {
@@ -1494,12 +1552,21 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
     // 并重复消耗候选；因此这里不预重算、不预传 verdict.evidenceSha256，让 promote 现场
     // 算出的 sha 成为唯一口径。promote 成功返回即证明 staging 重算与校验已完成。
     const stagedExpected = true;
-    const anomalyEntry =
-      acceptReason === undefined
-        ? undefined
-        : structural.length > 0
+    const anomalies = [];
+    if (acceptReason !== undefined) {
+      anomalies.push(
+        structural.length > 0
           ? `accepted-structural-change: ${acceptReason} (${structural.map((item) => `${item.scenario}:${item.structural}`).join(', ')})`
-          : `accepted-structural-change: ${acceptReason}`;
+          : `accepted-structural-change: ${acceptReason}`,
+      );
+    }
+    if (acceptNewBaselineReason !== undefined) {
+      anomalies.push(
+        missingBaselineScenarios.length > 0
+          ? `accepted-new-baseline: ${acceptNewBaselineReason} (${missingBaselineScenarios.join(', ')})`
+          : `accepted-new-baseline: ${acceptNewBaselineReason}`,
+      );
+    }
     const reviewReason = args.acceptReview;
     const capabilityAuditEntry =
       args.acceptCapabilityAudit !== undefined
@@ -1524,7 +1591,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           : {}),
         ...(reviewReason === undefined ? {} : { reviewReason }),
         ...(capabilityAuditEntry === undefined ? {} : { capabilityAudit: capabilityAuditEntry }),
-        ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
+        ...(anomalies.length === 0 ? {} : { anomalies }),
       },
       probation: args.graduate !== true,
       preserveScenarios,
@@ -1560,7 +1627,9 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       manifestLine: result?.manifestLine ?? manifestLine,
       ledgerEntries: result?.ledger?.entries?.length,
       structural,
+      missingBaselineScenarios,
       acceptedStructuralChange: acceptReason ?? null,
+      acceptedNewBaseline: acceptNewBaselineReason ?? null,
       acceptedCapabilityAudit: args.acceptCapabilityAudit ?? null,
       evaluationVerdict: report.evaluation?.verdict ?? null,
       nextSteps: result?.nextSteps ?? [],
@@ -1649,6 +1718,12 @@ export function evaluateStrictAuto({ report, scenarios = report?.scenarios ?? []
     issues.push(
       `语义评估结论为 ${String(report.evaluation.verdict)}（非 PASS），--strict-auto 必须停手并转交高阶（Class-C）人工审阅`,
     );
+  }
+  const skippedEvalScenarios = (report.evaluation?.scenarios ?? [])
+    .filter((row) => row?.structural?.skipped === true)
+    .map((row) => row.scenario);
+  if (skippedEvalScenarios.length > 0) {
+    issues.push(`存在缺少 live 基线的新增场景（${skippedEvalScenarios.join(', ')}），--strict-auto 禁止无基线自动晋级`);
   }
   if (report.unsupportedCapabilityRecheck?.level === 'required') {
     issues.push(
@@ -2531,11 +2606,18 @@ export function formatDoctorMarkdown(report) {
     }
     if ((promotion.blocking ?? []).length > 0) {
       lines.push('- **晋级被结构变化阻断**（未审阅）：', ...promotion.blocking.map((item) => `  - ${item}`));
-    } else if ((promotion.structural ?? []).length > 0) {
-      lines.push(
-        `- 结构变化已显式接受（${promotion.acceptedStructuralChange ?? '理由缺失'}）：` +
-          promotion.structural.map((item) => `${item.scenario} ${item.structural} 处`).join('，'),
-      );
+    } else {
+      if ((promotion.structural ?? []).length > 0) {
+        lines.push(
+          `- 结构变化已显式接受（${promotion.acceptedStructuralChange ?? '理由缺失'}）：` +
+            promotion.structural.map((item) => `${item.scenario} ${item.structural} 处`).join('，'),
+        );
+      }
+      if ((promotion.missingBaselineScenarios ?? []).length > 0) {
+        lines.push(
+          `- 新增无基线场景已显式接受（${promotion.acceptedNewBaseline ?? '理由缺失'}）：${promotion.missingBaselineScenarios.join(', ')}`,
+        );
+      }
     }
     lines.push('', '| 场景 | 归档版本 | 归档路径 |', '| --- | --- | --- |');
     for (const row of promotion.archived ?? []) {
@@ -5510,8 +5592,8 @@ function selftest() {
       standalone: true,
     }).join('\n');
     assert(
-      agyAuditMd.includes('https://antigravity.google/docs/changelog'),
-      'antigravity --capability-audit 必须包含官方 changelog 链接',
+      agyAuditMd.includes('https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md'),
+      'antigravity --capability-audit 必须包含官方 GitHub CHANGELOG 链接',
     );
     const claudeAuditMd = formatCapabilityAuditMarkdown(buildUnsupportedCapabilityAudit('claude'), {
       standalone: true,
@@ -6216,6 +6298,186 @@ function selftest() {
     rmSync(capAuditRoot, { recursive: true, force: true });
   }
 
+  // 15) --accept-new-baseline 完整闭环：parseArgs / --strict-auto / dry-run / 审阅缺项阻断 / 真实 promote 写活并记 anomalies
+  for (const [label, argv, pattern] of [
+    ['离开 --promote 传 --accept-new-baseline', ['--engine', 'kimi', '--accept-new-baseline', 'shell-error 新增场景 wire 已核验'], /只能与 --promote 一起使用/],
+    ['空 --accept-new-baseline', ['--engine', 'kimi', '--promote', '--accept-new-baseline', '--json'], /缺少理由/],
+    ['空洞 --accept-new-baseline', ['--engine', 'kimi', '--promote', '--accept-new-baseline', '已审阅'], /过短或为空洞套话/],
+    [
+      '--strict-auto 禁 --accept-new-baseline',
+      ['--engine', 'kimi', '--strict-auto', '--promote', '--accept-new-baseline', '已核对 shell-error 新增场景 wire 帧'],
+      /禁止 --accept-new-baseline/,
+    ],
+  ]) {
+    let denied = false;
+    try {
+      parseArgs(argv);
+    } catch (err) {
+      denied = pattern.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(denied, `${label} 必须在 parseArgs 拒绝`);
+  }
+  const nbRoot = mkdtempSync(join(tmpdir(), 'doctor-new-baseline-st-'));
+  try {
+    const nbLive = join(nbRoot, 'live');
+    const nbCand = join(nbRoot, 'from');
+    const nbLedger = join(nbRoot, 'ledger.json');
+    const nbCert = join(nbRoot, 'cert.ts');
+    const nbVitest = join(nbRoot, 'fake-vitest.mjs');
+    const nbTest = join(nbRoot, 'fake-kimi.replay.test.ts');
+    writeFileSync(nbVitest, '// fake\n');
+    writeFileSync(nbTest, '// fake\n');
+    writeFileSync(nbLedger, JSON.stringify({ version: 1, entries: [] }, null, 2));
+    writeFileSync(nbCert, "export const ENGINE_CERTIFIED_VERSIONS = {\n  kimi: ['1.0.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS = {};\n");
+    const wireLine = `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.started' } })}\n`;
+    mkdirSync(join(nbLive, 'kimi', 'basic-turn'), { recursive: true });
+    writeFileSync(join(nbLive, 'kimi', 'basic-turn', 'wire.jsonl'), wireLine);
+    writeFileSync(
+      join(nbLive, 'kimi', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'probe-default' }),
+    );
+    writeFileSync(join(nbLive, 'kimi', 'basic-turn', 'expected.json'), '{"eventTypes":["turn.started"]}\n');
+    for (const sc of ['basic-turn', 'shell-error']) {
+      mkdirSync(join(nbCand, sc), { recursive: true });
+      writeFileSync(join(nbCand, sc, 'wire.jsonl'), wireLine);
+      writeFileSync(
+        join(nbCand, sc, 'snapshot.json'),
+        JSON.stringify({ engineVersion: '1.0.1', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'probe-default', recordedAt: '2026-11-28T00:00:00.000Z' }),
+      );
+    }
+    const nbEvalSpawn = (_cmd, argv, opts) => {
+      const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+      if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+      if (opts?.env?.CS_SNAPSHOT_STAGE === '1') {
+        for (const sc of ['basic-turn', 'shell-error']) {
+          const dst = join(opts.env.CS_SNAPSHOT_STAGE_ROOT, 'kimi', sc);
+          mkdirSync(dst, { recursive: true });
+          writeFileSync(join(dst, 'expected.json'), '{"eventTypes":["turn.started"]}\n');
+        }
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const nbNoSpawn = () => {
+      throw new Error('--from 模式不得调用 CLI 录制');
+    };
+    let unacceptedNbBlocked = false;
+    try {
+      runDoctor(
+        parseArgs(['--engine', 'kimi', '--scenarios', 'basic-turn,shell-error', '--from', nbCand, '--out', join(nbRoot, 'out-blocked'), '--promote']),
+        { snapshotsRoot: nbLive, spawnSync: nbNoSpawn, evalSpawnSync: nbEvalSpawn, testFiles: { kimi: nbTest }, vitestEntry: nbVitest, log: () => {} },
+      );
+    } catch (err) {
+      unacceptedNbBlocked = /BLOCKED/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(unacceptedNbBlocked, '新增无基线场景未带 --accept-new-baseline 时 --promote 必须被评估阻断');
+
+    const stubCleanPassEval = (evalArgs) => {
+      const scens = ['basic-turn', 'shell-error'];
+      return {
+        overall: { verdict: 'PASS' },
+        candidateMeta: {
+          engineVersions: ['1.0.1'],
+          engineVersionSources: ['probe'],
+          modelIds: ['kimi-k2'],
+          configProfiles: ['probe-default'],
+          scenarios: scens,
+          wireSha256: candidateInputSha256(evalArgs.engine, scens, evalArgs.from),
+        },
+        scenarios: scens.map((s) => ({ scenario: s, drive: 'ok', structural: { skipped: false, verdict: 'CLEAN' } })),
+      };
+    };
+    const dryMissingPromo = runDoctor(
+      parseArgs(['--engine', 'kimi', '--scenarios', 'basic-turn,shell-error', '--from', nbCand, '--out', join(nbRoot, 'out-dry-promo'), '--promote']),
+      { snapshotsRoot: nbLive, spawnSync: nbNoSpawn, evaluate: stubCleanPassEval, log: () => {} },
+    );
+    assert(
+      dryMissingPromo.promotion?.missingBaselineScenarios?.includes('shell-error') &&
+        dryMissingPromo.promotion?.blocking?.some((b) => b.includes('shell-error') && b.includes('--accept-new-baseline')),
+      `buildPromotion dry-run 必须独立检查并阻断缺失基线场景 shell-error，实际 ${JSON.stringify(dryMissingPromo.promotion)}`,
+    );
+
+    let strictNbBlocked = false;
+    try {
+      runDoctor(
+        parseArgs(['--engine', 'kimi', '--scenarios', 'basic-turn,shell-error', '--from', nbCand, '--out', join(nbRoot, 'out-strict'), '--promote', '--write', '--strict-auto']),
+        { snapshotsRoot: nbLive, spawnSync: nbNoSpawn, evalSpawnSync: nbEvalSpawn, testFiles: { kimi: nbTest }, vitestEntry: nbVitest, ledgerPath: nbLedger, certificationPath: nbCert, verifyRollback: 'skip', log: () => {} },
+      );
+    } catch (err) {
+      strictNbBlocked = /--strict-auto/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(strictNbBlocked, '--strict-auto 必须拒绝无基线自动晋级');
+
+    let reviewMissingNbBlocked = false;
+    try {
+      runDoctor(
+        parseArgs([
+          '--engine',
+          'kimi',
+          '--scenarios',
+          'basic-turn,shell-error',
+          '--from',
+          nbCand,
+          '--out',
+          join(nbRoot, 'out-review-miss'),
+          '--promote',
+          '--write',
+          '--accept-new-baseline',
+          '已核对 shell-error 新增场景 wire 与 replay 输出符合预期',
+          '--accept-review',
+          '已核对 basic-turn 的 expected 无语义漂移',
+        ]),
+        { snapshotsRoot: nbLive, spawnSync: nbNoSpawn, evalSpawnSync: nbEvalSpawn, testFiles: { kimi: nbTest }, vitestEntry: nbVitest, ledgerPath: nbLedger, certificationPath: nbCert, verifyRollback: 'skip', log: () => {} },
+      );
+    } catch (err) {
+      reviewMissingNbBlocked = /缺失：shell-error/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(reviewMissingNbBlocked, '--accept-review 漏点名已接受的 new-baseline 场景 shell-error 时必须拒绝');
+
+    const nbSuccessOut = join(nbRoot, 'out-ok');
+    const nbSuccess = runDoctor(
+      parseArgs([
+        '--engine',
+        'kimi',
+        '--scenarios',
+        'basic-turn,shell-error',
+        '--from',
+        nbCand,
+        '--out',
+        nbSuccessOut,
+        '--promote',
+        '--write',
+        '--accept-new-baseline',
+        '已核对 shell-error 新增场景的 wire 与 replay expected 输出符合非零退出失败映射',
+        '--accept-review',
+        '已核对 basic-turn 仅无变更，且新增 shell-error 的 replay events 与 status=failed 预期一致',
+      ]),
+      {
+        snapshotsRoot: nbLive,
+        spawnSync: nbNoSpawn,
+        evalSpawnSync: nbEvalSpawn,
+        testFiles: { kimi: nbTest },
+        vitestEntry: nbVitest,
+        ledgerPath: nbLedger,
+        certificationPath: nbCert,
+        verifyRollback: 'skip',
+        log: () => {},
+      },
+    );
+    const nbLedgerData = JSON.parse(readFileSync(nbLedger, 'utf8'));
+    const nbLiveEntry = nbLedgerData.entries.find((e) => e.version === '1.0.1' && e.evidenceStatus === 'live');
+    assert(
+      nbSuccess.promotion?.written === true &&
+        nbSuccess.promotion?.missingBaselineScenarios?.includes('shell-error') &&
+        existsSync(join(nbLive, 'kimi', 'shell-error', 'expected.json')) &&
+        nbLiveEntry?.anomalies?.some((a) => a.startsWith('accepted-new-baseline:')) &&
+        readFileSync(nbCert, 'utf8').includes("kimi: ['1.0.1']") &&
+        readFileSync(join(nbSuccessOut, 'report.md'), 'utf8').includes('新增无基线场景已显式接受'),
+      '合法 --accept-new-baseline 必须放行晋级、写活 shell-error 并记录台账 anomalies',
+    );
+  } finally {
+    rmSync(nbRoot, { recursive: true, force: true });
+  }
+
   console.log('engine-doctor selftest：全部通过');
 }
 
@@ -6312,7 +6574,7 @@ function main() {
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录> | --from <已录制目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--retry 0-${MAX_RETRY}] [--evaluate] [--stage-expected-diff] [--strict-auto] [--promote [--write]] ` +
-        `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-review <理由>] [--accept-capability-audit <理由>] [--json] [--fail-on-verdict]\n` +
+        `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-new-baseline <理由>] [--accept-review <理由>] [--accept-capability-audit <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
         `      node scripts/engine-doctor.mjs --capability-audit --engine <engine> [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
@@ -6333,6 +6595,9 @@ function main() {
         `  --accept-structural-change <理由>\n` +
         `                候选 wire 相对基线有结构变化时，显式确认「已逐条审阅且可接受」（必须点名受影响场景/帧或字段）；\n` +
         `                理由写进认证台账 anomalies。不带它则 --promote --write 直接拒绝。\n` +
+        `  --accept-new-baseline <理由>\n` +
+        `                首次录得且尚无 live 基线的场景，显式确认「已人工核验候选 wire/expected」（必须点名场景及依据）；\n` +
+        `                理由写进认证台账 anomalies。--strict-auto 严控模式严格禁止该选项。\n` +
         `  --accept-review <理由>\n` +
         `                语义评估为 REVIEW 时，显式写明具体审阅依据（点名场景/帧或字段）后才允许 --promote --write。\n` +
         `  --accept-capability-audit <理由>\n` +
@@ -6354,6 +6619,6 @@ function main() {
   process.exit(computeDoctorExitCode(report, args));
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   main();
 }

@@ -56,11 +56,11 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
 
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
 export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
-  antigravity: ['1.5.20'],
-  opencode: ['2.4.1'],
+  antigravity: ['1.5.23'],
+  opencode: ['2.4.4'],
   pi: ['1.7.0'],
-  codex: ['0.172.0'],
-  omp: ['19.3.0'],
+  codex: ['0.173.0'],
+  omp: ['19.4.0'],
 };
 
 let probationEnabledOverride: boolean | undefined;

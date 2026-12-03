@@ -124,4 +124,43 @@ describe('OpencodeToolEvents', () => {
       metadata: { todos: [{ content: 'Step 1', status: 'pending' }] },
     });
   });
+
+  it('marks shell/tool success with non-zero metadata.exit, timeout, killed, or signal as failed', () => {
+    const h = createHarness();
+    feedTool(h.toolEvents, 'session.tool.input.started', { id: 'call_ok', name: 'shell' });
+    feedTool(h.toolEvents, 'session.tool.success', {
+      id: 'call_ok',
+      content: [{ type: 'text', text: 'ok' }],
+      metadata: { status: 'completed', exit: 0 },
+    });
+    expect(h.events.at(-1)).toMatchObject({ toolCallId: 'call_ok', status: 'completed' });
+
+    for (const [id, metadata] of [
+      ['call_exit', { status: 'completed', exit: 1 }],
+      ['call_timeout', { status: 'completed', timeout: true }],
+      ['call_killed', { status: 'completed', killed: true }],
+      ['call_signal', { status: 'completed', signal: 'SIGTERM' }],
+    ] as const) {
+      feedTool(h.toolEvents, 'session.tool.input.started', { id, name: 'shell' });
+      feedTool(h.toolEvents, 'session.tool.success', {
+        id,
+        content: [{ type: 'text', text: 'stderr output' }],
+        metadata,
+      });
+      expect(h.events.at(-1)).toMatchObject({
+        toolCallId: id,
+        status: 'failed',
+        content: { text: 'stderr output' },
+      });
+    }
+
+    // subagent carry-on status does not get misclassified by non-zero metadata
+    feedTool(h.toolEvents, 'session.tool.success', {
+      id: 'call_sub_ok',
+      name: SUBAGENT_TOOL,
+      content: [{ type: 'text', text: 'ok' }],
+      metadata: { sessionID: 'child_ok', status: 'completed', exit: 1 },
+    });
+    expect(h.subSettled.at(-1)).toMatchObject({ callId: 'call_sub_ok', failed: false });
+  });
 });

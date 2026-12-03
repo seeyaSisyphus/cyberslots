@@ -1338,4 +1338,17 @@
 
 > 行为口诀：**「探测失败也要有保质期；回滚把文件换回去还不够，得把读数也重新建立起来；没有新进展就别继续报旧速率 —— 停滞要说成停滞」**。
 
+## 晋级工具链「已审阅新增无基线场景」放行口：`--accept-new-baseline` 三处同源 · 与 `--strict-auto` 互斥 · 理由入台账（2026-12-03，功能设计遗漏补齐，三层 `--selftest` 守门）
+
+**背景与判据**：opencode 2.4.4 把「命令非零退出」写进 `session.tool.success` 的结构化 `metadata.exit`，长期登记为「不可录」的 `shell-error` 第一次可录（见 [04-14-opencode.md](04-14-opencode.md) 末节）。但晋级事务对这种**新增场景**根本没有放行口：`engine-candidate-eval.mjs` 的 `aggregateVerdict` 把 `structural.skipped === true` 一律判 `BLOCKED`，`engine-evidence.mjs` 的 `validateEvaluationForPromote` 同样拒绝，`engine-doctor.mjs` 的晋级 gate 只认 `--accept-structural-change`（结构变化的语义）。于是即使 wire 与回放都核验通过、任意理由都无法写盘，只能手改 live 目录绕过事务 —— 属功能设计遗漏：**「结构变了但仍可接受」有审阅通道，「基线不存在但证据充分」没有对应通道**（与 `BP-PROC-007` 同根因）。
+
+- **① 评估层（`scripts/engine-candidate-eval.mjs`）** —— 新增 `--accept-new-baseline "<理由>"` 与纯函数 `acceptMissingBaselines(rows, reason)`：只对 `drive === 'ok' && structural.skipped === true && structural.error === undefined` 的行把 `accepted.kind` 置 `new-baseline`，`aggregateVerdict` 随即把该行降级为 `REVIEW`（**不得直接 PASS**）；未接受、错用 `structural-change`、解析失败、`INCONCLUSIVE`（方差吃掉信号）、结构 `BLOCKING` 一律保持 fail-closed。理由由 `validateAcceptReason` 校验并必须点名每个缺失场景（技术锚点词表同步扩容），参数非法（缺理由 / 场景对不上）在 parse 阶段即拒绝。
+- **② 晋级事务（`scripts/engine-evidence.mjs`）** —— `validateEvaluationForPromote` 对 `skipped` 行按三态判定：带 `accepted.kind === 'new-baseline'` 且台账 `anomalies` 含 `accepted-review` / `accepted-new-baseline` 类理由 ⇒ 放行；未接受 / 错 kind / `structural.error` ⇒ 仍抛「结构判定阻断」；并校验 `anomalies` 与接受理由同源，防止「理由写在别处、台账看不出为什么放行」。
+- **③ 调度与记账（`scripts/engine-doctor.mjs`）** —— 新增 `--accept-new-baseline`：**必须与 `--promote` 同用**（它记录晋级时对新增无基线场景的审阅依据），与 `--strict-auto` 互斥（严控自动档必须停手转交高阶审阅）；报告新增 `missingBaselineScenarios` 与 `acceptedNewBaseline`，未接受时在 `nextSteps` 里点名场景并给出可复制命令；接受后写台账 `anomalies` 前缀 `accepted-new-baseline: <理由> (<场景列表>)`，与 `accepted-structural-change` / `accepted-review` 并列可追溯。
+- **④ 自检反例（三层各一组）** —— `engine-candidate-eval.mjs` 第 11 节：未接受的 `skipped` 判 `BLOCKED`、已接受降级 `REVIEW` 且不得 `PASS`、`new-baseline` 不得放行结构 `BLOCKING`、非法参数被 parse 阶段拒绝、场景对不上被拒；`engine-evidence.mjs` selftest：三种坏形态（无接受 / 错 kind / 带 `error`）必须阻断且不写台账，合法接受才写活并落 `accepted-new-baseline:` 账；`engine-doctor.mjs` selftest：`--accept-new-baseline` 与 `--promote` / `--strict-auto` 的组合矩阵。
+
+**验证** —— `engine-candidate-eval.mjs --selftest`、`engine-evidence.mjs --selftest`、`engine-doctor.mjs --selftest` 全通过；`scripts/engine-candidate-eval.test.ts` 27 例 / `scripts/engine-evidence.test.ts` 15 例 / `test/engineDoctorStatus.test.ts` 7 例全绿；opencode 2.4.4 的 `shell-error` 即本通道的首个真实用例（`missingBaselineScenarios: ['shell-error']` → 审阅签字 → 写盘）。按契约 417 **未跑全量**。
+
+> 行为口诀：**「新解锁的场景缺基线不是缺陷，但没有点名场景的签字就不许晋级 —— 放行口要和结构变化一样，三处同源、理由进台账、自检喂真实反例」**。
+
 > [← 返回总览](../index.md)

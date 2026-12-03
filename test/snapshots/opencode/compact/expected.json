@@ -1,20 +1,5 @@
 [
   {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=37>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=39>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
     "text": "<text:length=14>",
     "turnId": 1,
     "type": "text.delta"
@@ -22,13 +7,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14142
-  },
-  {
-    "costUsd": 0.003489552,
-    "size": 0,
-    "type": "usage.update",
-    "used": 14142
+    "used": 13163
   },
   {
     "backgroundPending": false,
@@ -37,12 +16,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 9216,
-      "contextUsed": 14142,
-      "inputTokens": 14115,
-      "outputTokens": 27,
-      "totalTokens": 14142,
-      "untimedOutputTokens": 27
+      "cachedInputTokens": 8192,
+      "contextUsed": 13163,
+      "inputTokens": 13157,
+      "outputTokens": 6,
+      "totalTokens": 13163,
+      "untimedOutputTokens": 6
     }
   },
   {
@@ -63,7 +42,7 @@
   },
   {
     "content": {
-      "text": "已压缩上下文：14142 → ?"
+      "text": "已压缩上下文：13163 → ?"
     },
     "status": "completed",
     "title": "已压缩上下文",
@@ -80,12 +59,12 @@
     "turnId": 2,
     "type": "turn.ended",
     "usage": {
-      "cachedInputTokens": 14592,
-      "contextUsed": 15515,
-      "inputTokens": 15244,
-      "outputTokens": 271,
-      "totalTokens": 15515,
-      "untimedOutputTokens": 271
+      "cachedInputTokens": 13440,
+      "contextUsed": 14444,
+      "inputTokens": 14212,
+      "outputTokens": 232,
+      "totalTokens": 14444,
+      "untimedOutputTokens": 232
     }
   },
   {

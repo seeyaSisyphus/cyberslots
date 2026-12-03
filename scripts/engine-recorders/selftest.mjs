@@ -233,7 +233,7 @@ export async function runSelftest(options = {}) {
         text: 'SECRET body',
         name: 'Bash',
         command: 'SECRET rm -rf /tmp/x',
-        path: join(homedir(), 'private', 'file.txt'),
+        path: `${homedir().replace(/\\/g, '/')}/private/file.txt`,
         tools: ['Bash', 'Read'],
         capabilities: ['interrupt'],
         nested: [{ kind: 'allow', value: 'model-1', currentValue: 'model-1' }],
@@ -1650,8 +1650,8 @@ export async function runSelftest(options = {}) {
         onlyOpenFailed = /未体现失败/.test(err?.message ?? '');
       }
       assert(onlyOpenFailed, '只有开卡（in_progress）时 shell-error 必须拒绝');
-      // 协议不把非零退出映射到状态机的引擎（agy/opencode/pi/dsh）：终态 completed 放行。
-      for (const statuslessEngine of ['antigravity', 'dsh', 'opencode', 'pi']) {
+      // 协议不把非零退出映射到状态机的引擎（antigravity/dsh/pi）：终态 completed 放行。
+      for (const statuslessEngine of ['antigravity', 'dsh', 'pi']) {
         assertScenarioOutcome(
           'shell-error',
           { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'completed' }] },
@@ -1659,18 +1659,20 @@ export async function runSelftest(options = {}) {
           statuslessEngine,
         );
       }
-      let shellErrorGreen = false;
-      try {
-        assertScenarioOutcome(
-          'shell-error',
-          { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'completed' }] },
-          dir,
-          'claude',
-        );
-      } catch (err) {
-        shellErrorGreen = /未体现失败/.test(err?.message ?? '');
+      for (const failMappedEngine of ['claude', 'opencode']) {
+        let shellErrorGreen = false;
+        try {
+          assertScenarioOutcome(
+            'shell-error',
+            { ...base, toolCards: [{ toolName: 'Bash', toolKind: 'execute', status: 'completed' }] },
+            dir,
+            failMappedEngine,
+          );
+        } catch (err) {
+          shellErrorGreen = /未体现失败/.test(err?.message ?? '');
+        }
+        assert(shellErrorGreen, `shell-error 在 ${failMappedEngine} 命令卡 completed 时必须拒绝`);
       }
-      assert(shellErrorGreen, 'shell-error 在命令卡 completed 时必须拒绝');
       // plan：模式与真实计划输出缺一不可（正文、plan.update、计划产物均可）。
       assertScenarioOutcome('plan', { ...base, planModeAcks: 1, planOutput: true }, dir);
       let planNotApplied = false;

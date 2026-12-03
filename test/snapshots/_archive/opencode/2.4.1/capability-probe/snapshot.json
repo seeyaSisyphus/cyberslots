@@ -1,0 +1,37 @@
+{
+  "description": "opencode capability-probe: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.4.1",
+  "protocolGen": "opencode.sse.v2",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-24T01:27:24.347Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "opencode.onSse",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "capabilityProbe": {
+    "contextWindow": false,
+    "goal": false,
+    "swarm": false,
+    "tower": false,
+    "thinking": false,
+    "errors": [],
+    "modelDocument": true,
+    "modelDocumentResult": [],
+    "nativeInject": true,
+    "nativeDocument": true,
+    "nativeDocumentExtensions": [
+      ".pdf"
+    ],
+    "slashCommand": true,
+    "forked": true,
+    "inFlightUsage": false
+  },
+  "modelId": "deepseek/deepseek-v4-pro"
+}

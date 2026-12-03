@@ -304,6 +304,7 @@ export function parseArgs(argv) {
     json: false,
     timeoutSec: DEFAULT_TIMEOUT_SEC,
     acceptStructuralChange: undefined,
+    acceptNewBaseline: undefined,
     stageExpectedDiff: false,
     selftest: false,
     dryRun: false,
@@ -321,6 +322,8 @@ export function parseArgs(argv) {
       args.timeoutSec = value;
     } else if (flag === '--accept-structural-change') {
       args.acceptStructuralChange = validateAcceptReason('structural-change', argv[++i]);
+    } else if (flag === '--accept-new-baseline') {
+      args.acceptNewBaseline = validateAcceptReason('new-baseline', argv[++i]);
     } else if (flag === '--stage-expected-diff') args.stageExpectedDiff = true;
     else if (flag === '--selftest') args.selftest = true;
     // 仅供自检/装配验证：跳过 vitest，不伪装成真实驱动结果（报告里标 dryRun）。
@@ -371,7 +374,7 @@ const HOLLOW_REASON_RE =
   /^(?:ok|okay|yes|yep|y|lgtm|pass|passed|approved?|reviewed?|confirm(?:ed)?|ignore[d]?|skip(?:ped)?|harmless|safe|fine|good|minor|trivial|normal|expected|looks\s*good|no\s*(?:issue|problem|impact|change)s?|tbd|todo|n\/a|na|done|test|x+|1+|已审阅|审阅通过|已确认|确认通过|确认|通过|没问题|没有问题|无问题|无影响|无害|可接受|接受|可以|同意|忽略|跳过|正常|合理|已知|小改动|轻微变化|预期内|常规变化|已核对|已核对全部场景|全[部面]?(?:确认|通过|审阅))[\s.,!?;:()（）【】[\]「」`'"。，！？；：、-]*$/iu;
 
 const TECHNICAL_ANCHOR_RE =
-  /(?:\$\.[A-Za-z0-9_.[\]-]+|(?:in|out):[a-z]+:[^\s，。；（）()]+|[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*\/[a-zA-Z0-9_.-]+|\b(?:basic-turn|edit|question-multi|question|shell-error|shell|subagent|abort|compact|resume|error|usage|wire|events|messages|remoteMessages|remote|stopReason|toolKind|modelId|engineVersion|residualChars|expected|snapshot|reasoning|summary|status|kind|count|available)\b)/i;
+  /(?:\$\.[A-Za-z0-9_.[\]-]+|(?:in|out):[a-z]+:[^\s，。；（）()]+|[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*\/[a-zA-Z0-9_.-]+|\b(?:approval|background|basic-turn|cancel|capability-probe|compact|edit|plan|question-free-text|question-multi|question|resume|shell-error|shell|steer-ack|steer-cancel|steer|subagent|todowrite|abort|error|usage|wire|events|messages|remoteMessages|remote|stopReason|toolKind|modelId|engineVersion|residualChars|expected|snapshot|reasoning|summary|status|kind|count|available)\b)/i;
 
 const GENERIC_PATH_LEAVES = new Set([
   'type',
@@ -426,7 +429,7 @@ const CAPABILITY_AUDIT_ANCHOR_RE =
   /(?:\b(?:S1b-Delta|S1b-Reality|subagent\.stats|totalTokens|totalDurationMs|totalToolUseCount|steerCancel|goalLiveEdit|contextWindowPush|askUserForm|thinkingTier|nativeInject|inFlightUsage|commandCatalog|subagentCardFields|protocol-absent|client-not-connected|sideChannelSchema|sideChannelDiff|sessionStats|tokenUsage|subagentTiming|tool_use_result|subagent_progress|tool_calls)\b|(?:[a-z0-9_-]+\.(?:totalTokens|totalDurationMs|totalToolUseCount|subagentCard|steer|goal|plan|fork|compact|askUser|thinking|usage))|(?:(?:frameTypesAdded|unclassifiedFrames|addedObservedUnsupported|sideChannelDiff):[^\s]+))/i;
 
 /**
- * 严格校验 `--accept-structural-change`、`--accept-review` 与 `--accept-capability-audit` 的审阅理由：
+ * 严格校验 `--accept-structural-change`、`--accept-new-baseline`、`--accept-review` 与 `--accept-capability-audit` 的审阅理由：
  * 拒绝空串、空洞套话、过短字符以及未点名实际受影响场景/帧/字段路径/能力项的盖章。
  */
 export function validateAcceptReason(kind, rawReason, context = undefined) {
@@ -435,13 +438,18 @@ export function validateAcceptReason(kind, rawReason, context = undefined) {
       ? '--accept-review'
       : kind === 'capability-audit'
         ? '--accept-capability-audit'
-        : '--accept-structural-change';
+        : kind === 'new-baseline'
+          ? '--accept-new-baseline'
+          : '--accept-structural-change';
   if (typeof rawReason !== 'string' || rawReason.trim() === '' || rawReason.trim().startsWith('--')) {
     if (kind === 'review') {
       throw new Error('--accept-review 缺少理由：接受 REVIEW 评估时必须写明审阅依据');
     }
     if (kind === 'capability-audit') {
       throw new Error('--accept-capability-audit 缺少理由：S1b 必须写明 S1b-Delta/S1b-Reality 核查的具体能力面或子键结论');
+    }
+    if (kind === 'new-baseline') {
+      throw new Error('--accept-new-baseline 缺少理由：接受新增无基线场景时必须点名场景及验证依据');
     }
     throw new Error(
       '--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受',
@@ -1351,9 +1359,45 @@ export function acceptStructuralChanges(rows, reason) {
 }
 
 /**
+ * 把「已人工审阅并接受的新增无基线场景」记到对应场景的结构判定上（纯函数，selftest 直接钉）。
+ *
+ * 语义边界：
+ *  · 只对 `drive === 'ok' && structural.skipped === true && structural.error === undefined` 生效，
+ *    且理由必填并必须点名全部新增无基线场景；
+ *  · 解析失败（`error`）、驱动失败（`drive !== 'ok'`）或已有基线时的 `BLOCKING` / `INCONCLUSIVE`
+ *    **一律不可**借此接受；
+ *  · 接受只把该场景从 `BLOCKED` 降级为 `REVIEW`（后续晋级仍必须带 `--accept-review` 审阅 expected）。
+ */
+export function acceptMissingBaselines(rows, reason) {
+  if (reason === undefined || reason === null || String(reason).trim() === '') return [];
+  const missingRows = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const structural = row?.structural;
+    if (structural === undefined || structural === null) continue;
+    if (structural.skipped !== true || structural.error !== undefined) continue;
+    if (row.drive !== 'ok') continue;
+    missingRows.push(row);
+  }
+  if (missingRows.length === 0) {
+    validateAcceptReason('new-baseline', reason);
+    return [];
+  }
+  const text = validateAcceptReason('new-baseline', reason, {
+    byScenario: missingRows.map((row) => ({ scenario: row.scenario })),
+  });
+  const accepted = [];
+  for (const row of missingRows) {
+    row.structural.accepted = { kind: 'new-baseline', reason: text };
+    accepted.push(row.scenario);
+  }
+  return accepted;
+}
+
+/**
  * 总判定：驱动失败/结构破坏/基线缺失（证据不完整）→ BLOCKED；仅值差异 → REVIEW；否则 PASS。
  *
- * 结构 `BLOCKING` 只有在**已带显式审阅接受**（`structural.accepted`）时才降级为 REVIEW；
+ * 结构 `BLOCKING` 只有在**已带显式审阅接受**（`structural.accepted?.kind === 'structural-change'`）时才降级为 REVIEW；
+ * 基线缺失（`skipped: true`）只有在**已带显式新基线接受**（`structural.accepted?.kind === 'new-baseline'`）时才降级为 REVIEW；
  * `INCONCLUSIVE`（方差 ≥ 差异）即便带接受理由也仍然 BLOCKED —— 方差没有被消除，归因不成立。
  */
 export function aggregateVerdict(rows) {
@@ -1373,14 +1417,30 @@ export function aggregateVerdict(rows) {
   if (rows.some((row) => row.drive !== 'ok')) return 'BLOCKED';
   const structures = rows.map((row) => row.structural).filter(Boolean);
   if (structures.length !== rows.length) return 'BLOCKED';
-  if (structures.some((item) => item.error !== undefined || item.skipped === true)) return 'BLOCKED';
-  if (structures.some((item) => item.verdict === 'INCONCLUSIVE')) return 'BLOCKED';
   if (
-    structures.some((item) => item.verdict === 'BLOCKING' && item.accepted === undefined)
+    structures.some(
+      (item) =>
+        item.error !== undefined ||
+        (item.skipped === true && item.accepted?.kind !== 'new-baseline'),
+    )
   ) {
     return 'BLOCKED';
   }
-  if (structures.some((item) => item.verdict === 'BLOCKING' || item.verdict === 'REVIEW')) {
+  if (structures.some((item) => item.verdict === 'INCONCLUSIVE')) return 'BLOCKED';
+  if (
+    structures.some(
+      (item) =>
+        item.verdict === 'BLOCKING' &&
+        (item.accepted === undefined || item.accepted?.kind === 'new-baseline'),
+    )
+  ) {
+    return 'BLOCKED';
+  }
+  if (
+    structures.some(
+      (item) => item.skipped === true || item.verdict === 'BLOCKING' || item.verdict === 'REVIEW',
+    )
+  ) {
     return 'REVIEW';
   }
   return 'PASS';
@@ -1561,6 +1621,7 @@ export function evaluateCandidate(args, io = {}) {
   })();
 
   const acceptedScenarios = acceptStructuralChanges(rows, args.acceptStructuralChange);
+  const acceptedNewBaselineScenarios = acceptMissingBaselines(rows, args.acceptNewBaseline);
   const verdict = capabilityEvidence?.hardBlocking ? 'BLOCKED' : aggregateVerdict(rows);
   const report = {
     engine,
@@ -1596,6 +1657,8 @@ export function evaluateCandidate(args, io = {}) {
       // 事实口径不变（结构差异确实存在）；另记「谁被人工审阅接受」，供晋级闸判定与台账留痕。
       structuralAccepted: acceptedScenarios.length > 0,
       acceptedScenarios,
+      newBaselineAccepted: acceptedNewBaselineScenarios.length > 0,
+      acceptedNewBaselineScenarios,
     },
     ...(capabilityEvidence === undefined ? {} : { capabilityEvidence }),
     ...(acceptedScenarios.length === 0
@@ -1604,6 +1667,14 @@ export function evaluateCandidate(args, io = {}) {
           acceptStructuralChange: {
             reason: String(args.acceptStructuralChange).trim(),
             scenarios: acceptedScenarios,
+          },
+        }),
+    ...(acceptedNewBaselineScenarios.length === 0
+      ? {}
+      : {
+          acceptNewBaseline: {
+            reason: String(args.acceptNewBaseline).trim(),
+            scenarios: acceptedNewBaselineScenarios,
           },
         }),
     ...(expectedDiff === undefined ? {} : { expectedDiff }),
@@ -1652,6 +1723,12 @@ export function formatMarkdown(report) {
           `- 结构变化已按人工审阅接受（\`--accept-structural-change\`）：${report.acceptStructuralChange.reason}`,
           `  · 接受场景：${report.acceptStructuralChange.scenarios.join(', ')}（结构差异计数不变，仅降级为 REVIEW）`,
         ]),
+    ...(report.acceptNewBaseline === undefined
+      ? []
+      : [
+          `- 新增无基线场景已按人工审阅接受（\`--accept-new-baseline\`）：${report.acceptNewBaseline.reason}`,
+          `  · 接受场景：${report.acceptNewBaseline.scenarios.join(', ')}（基线缺失，仅降级为 REVIEW）`,
+        ]),
     '',
     '| 场景 | drive | 结构 | 新增 | 删除 | 类型变化 | 疑似搬家 | label 变化 | 结构判定 | runtimeInvariantViolations | runtimeBlocking |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
@@ -1667,7 +1744,7 @@ export function formatMarkdown(report) {
       } | ${
         row.structural?.accepted === undefined
           ? (row.structural?.verdict ?? (row.structural?.skipped === true ? 'skipped' : 'error'))
-          : `${String(row.structural?.verdict)}（已人工审阅接受）`
+          : `${String(row.structural?.verdict ?? (row.structural?.skipped === true ? 'skipped' : 'error'))}（已人工审阅接受）`
       } | ${row.runtimeInvariantViolations?.length ? row.runtimeInvariantViolations.join(', ') : '（无）'} | ${
         row.runtimeBlocking === true ? 'true' : 'false'
       } |`,
@@ -1681,7 +1758,11 @@ export function formatMarkdown(report) {
       lines.push('', `## ${row.scenario} 结构对比失败`, '', '```', row.structural.error, '```');
     }
     if (row.structural?.skipped === true) {
-      lines.push('', `> ${row.scenario}：${row.structural.reason}（基线缺失，证据不完整，总判定阻断为 BLOCKED）`);
+      const suffix =
+        row.structural?.accepted?.kind === 'new-baseline'
+          ? '（基线缺失，已按 --accept-new-baseline 人工审阅接受并降级为 REVIEW）'
+          : '（基线缺失，证据不完整，总判定阻断为 BLOCKED）';
+      lines.push('', `> ${row.scenario}：${row.structural.reason}${suffix}`);
     }
   }
   const invariantRows = report.scenarios.filter(
@@ -2394,6 +2475,95 @@ export function runSelftest() {
       '必须从 vitest 失败正文里提取运行期码',
     );
     assert(failedRun.runtimeBlocking === true, '失败正文里的运行期码必须标 runtimeBlocking');
+
+    // 11) --accept-new-baseline：放行已审阅的新增无基线场景为 REVIEW，未接受/空洞/错场景/BLOCKING 混淆均保持 fail-closed。
+    assert(
+      aggregateVerdict([{ drive: 'ok', structural: { skipped: true, reason: 'missing baseline' } }]) === 'BLOCKED',
+      '未接受的基线缺失场景必须维持 BLOCKED',
+    );
+    assert(
+      aggregateVerdict([
+        {
+          drive: 'ok',
+          structural: {
+            skipped: true,
+            reason: 'missing baseline',
+            accepted: { kind: 'new-baseline', reason: 'shell-error 新增场景 wire 核验通过' },
+          },
+        },
+      ]) === 'REVIEW',
+      '已带 new-baseline 接受的 skipped 场景应降级为 REVIEW（不得直接 PASS）',
+    );
+    assert(
+      aggregateVerdict([
+        {
+          drive: 'ok',
+          structural: {
+            skipped: false,
+            verdict: 'BLOCKING',
+            accepted: { kind: 'new-baseline', reason: 'wrong kind for blocking' },
+          },
+        },
+      ]) === 'BLOCKED',
+      'new-baseline 不得放行结构 BLOCKING',
+    );
+    for (const badNewBase of [[], ['--json'], ['已审阅'], ['已核对全部场景确认没问题']]) {
+      let failed = false;
+      try {
+        parseArgs(['--engine', 'kimi', '--from', good, '--accept-new-baseline', ...badNewBase]);
+      } catch {
+        failed = true;
+      }
+      assert(failed, `非法 --accept-new-baseline 参数必须被拒绝：${JSON.stringify(badNewBase)}`);
+    }
+    const wrongMissingRows = [
+      { scenario: 'shell-error', drive: 'ok', structural: { skipped: true, reason: 'no baseline' } },
+      { scenario: 'abort', drive: 'failed', structural: { skipped: true, reason: 'no baseline' } },
+    ];
+    let wrongNewBaseRejected = false;
+    try {
+      acceptMissingBaselines(wrongMissingRows, '已核对 basic-turn 新增场景 wire 正常');
+    } catch {
+      wrongNewBaseRejected = true;
+    }
+    assert(wrongNewBaseRejected, '未点名新增无基线场景 shell-error 的理由必须被拒绝');
+    const acceptedMissingList = acceptMissingBaselines(
+      wrongMissingRows,
+      '已核对 shell-error 新增场景的 wire 与 expected 输出符合失败退出映射',
+    );
+    assert(
+      acceptedMissingList.length === 1 &&
+        acceptedMissingList[0] === 'shell-error' &&
+        wrongMissingRows[0].structural.accepted?.kind === 'new-baseline' &&
+        wrongMissingRows[1].structural.accepted === undefined,
+      'acceptMissingBaselines 只应接受 drive=ok 的 skipped 场景',
+    );
+    const acceptedMissingReport = evaluateCandidate(
+      {
+        engine: 'kimi',
+        from: good,
+        out: join(temp, 'out-nobase-accepted'),
+        dryRun: true,
+        timeoutSec: 1,
+        acceptNewBaseline: '已核对 basic-turn 与 edit 两个新增无基线场景的 wire 帧与预期事件输出',
+      },
+      { baselineRoot: join(temp, 'empty-baseline'), log: () => {} },
+    );
+    assert(
+      acceptedMissingReport.verdict === 'REVIEW' &&
+        acceptedMissingReport.overall.newBaselineAccepted === true &&
+        acceptedMissingReport.overall.acceptedNewBaselineScenarios.length === 2 &&
+        acceptedMissingReport.overall.missingBaseline === true &&
+        acceptedMissingReport.acceptNewBaseline?.scenarios.length === 2,
+      '接受新增无基线场景后 evaluateCandidate 必须降级为 REVIEW 且记录 acceptNewBaseline',
+    );
+    const acceptedMissingMd = readFileSync(join(temp, 'out-nobase-accepted', 'report.md'), 'utf8');
+    assert(
+      acceptedMissingMd.includes('--accept-new-baseline') &&
+        acceptedMissingMd.includes('skipped（已人工审阅接受）') &&
+        !acceptedMissingMd.includes('总判定阻断为 BLOCKED'),
+      'accepted-new-baseline 的 report.md 应渲染降级 REVIEW 提示而非误标 BLOCKED',
+    );
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -2414,6 +2584,9 @@ function usage() {
     '  --accept-structural-change <理由>\n' +
     '                         结构增删经人工逐条审阅后接受（必须点名受影响场景/帧或字段，禁止套话；\n' +
     '                         只降级为 REVIEW，INCONCLUSIVE / 基线缺失 / 解析失败严格不可接受）\n' +
+    '  --accept-new-baseline <理由>\n' +
+    '                         首次录得且尚无 live 基线的场景，经人工核验其 wire/expected 后接受\n' +
+    '                         （必须点名场景及验证依据；只降级为 REVIEW，不可放行已有基线 BLOCKING 或解析失败）\n' +
     '  --selftest             反例自检（合成夹具，不依赖真实引擎）'
   );
 }
@@ -2457,6 +2630,6 @@ function main() {
   process.exit(report.overall.verdict === 'BLOCKED' ? 1 : 0);
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   main();
 }

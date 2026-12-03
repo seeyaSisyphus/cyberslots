@@ -254,8 +254,17 @@ function decodeToolSse(type: OpencodeDecodedToolEvent['kind'], d: Json): Opencod
     }
     case 'session.tool.success':
     case 'session.tool.failed': {
-      const failed = type === 'session.tool.failed';
       const meta = asRecord(d.metadata) ?? {};
+      const childSessionId = firstString(meta.sessionID, meta.sessionId);
+      // opencode shell/execute 把非零退出/超时/信号终态仍记在 session.tool.success，失败标志落在结构化 metadata
+      const failedByMeta =
+        type === 'session.tool.success' &&
+        childSessionId === undefined &&
+        ((typeof meta.exit === 'number' && Number.isFinite(meta.exit) && meta.exit !== 0) ||
+          meta.timeout === true ||
+          meta.killed === true ||
+          (typeof meta.signal === 'string' && meta.signal.trim().length > 0));
+      const failed = type === 'session.tool.failed' || failedByMeta;
       const errObj = asRecord(d.error);
       const rawStatus = String(meta.status ?? (failed ? 'failed' : 'completed'));
       const subagentStatus: ToolCallStatus =
@@ -276,7 +285,7 @@ function decodeToolSse(type: OpencodeDecodedToolEvent['kind'], d: Json): Opencod
         errorMessage: errObj?.message == null ? undefined : String(errObj.message),
         todoSnap: !failed && (rawName === TODO_TOOL || !rawName) ? todoSnapshot(meta.todos) : undefined,
         subagentStatus,
-        childSessionId: firstString(meta.sessionID, meta.sessionId),
+        childSessionId,
       };
     }
   }

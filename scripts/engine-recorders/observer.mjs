@@ -1763,7 +1763,7 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     if (terminalFailure) return;
     if (card.status === 'completed' && STATUSLESS_FAILURE_ENGINES.has(engine)) {
       // 这几家的协议**不把非零退出映射到状态机**：ACP 的 `tool_call.status` 只有
-      // pending/in_progress/completed/failed，而实测 agy/qoder/opencode 对失败命令
+      // pending/in_progress/completed/failed，而实测 antigravity/dsh/pi 对失败命令
       // 一律回 `completed`（错误只出现在正文，脱敏后不可判）。硬要红只会逼着人去
       // 伪造状态；这里放行，但由回放断言把「终态 completed + 卡存在」钉成事实。
       return;

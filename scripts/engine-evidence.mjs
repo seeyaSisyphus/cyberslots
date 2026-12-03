@@ -624,7 +624,9 @@ function validateEvaluationForPromote(verdict, scenarios, version, candidateMeta
   const hasReviewAnomaly =
     Array.isArray(verdict.anomalies) &&
     verdict.anomalies.some(
-      (item) => typeof item === 'string' && /^(?:accepted-review|accepted-structural-change):/.test(item.trim()),
+      (item) =>
+        typeof item === 'string' &&
+        /^(?:accepted-review|accepted-structural-change|accepted-new-baseline):/.test(item.trim()),
     );
   if (evaluation.verdict === 'REVIEW' && reviewReason.length === 0 && !hasReviewAnomaly) {
     throw new Error('verdict.evaluation.verdict=REVIEW 需要显式审阅理由（verdict.reviewReason 或 accepted-review 异常说明）');
@@ -647,11 +649,20 @@ function validateEvaluationForPromote(verdict, scenarios, version, candidateMeta
     }
     const sv = row.structural?.verdict;
     // 结构 BLOCKING 只有「已人工审阅接受」（structural.accepted）且本次晋级带了审阅理由时才放行；
-    // INCONCLUSIVE（方差吃掉信号）/ 基线缺失 / 解析失败属于证据不足，任何理由都不放行。
+    // 基线缺失（skipped: true）只有「已人工审阅新增基线」（kind === 'new-baseline'）且带审阅理由时才放行；
+    // INCONCLUSIVE（方差吃掉信号）/ 解析失败属于证据不足，任何理由都不放行。
     const acceptedStructural =
-      sv === 'BLOCKING' && row.structural?.accepted !== undefined && (reviewReason.length > 0 || hasReviewAnomaly);
+      sv === 'BLOCKING' &&
+      row.structural?.accepted !== undefined &&
+      row.structural?.accepted?.kind !== 'new-baseline' &&
+      (reviewReason.length > 0 || hasReviewAnomaly);
+    const acceptedNewBaseline =
+      row.structural?.skipped === true &&
+      row.structural?.error === undefined &&
+      row.structural?.accepted?.kind === 'new-baseline' &&
+      (reviewReason.length > 0 || hasReviewAnomaly);
     if (
-      row.structural?.skipped === true ||
+      (row.structural?.skipped === true && !acceptedNewBaseline) ||
       sv === 'INCONCLUSIVE' ||
       row.structural?.error !== undefined ||
       (sv === 'BLOCKING' && !acceptedStructural)
@@ -2850,6 +2861,102 @@ export function runSelftest() {
     assert(t1ExemptBlocked, `基线仍豁免 kimi.totalToolUseCount 时 Step D 仍必须阻断 SOURCE_DROPPED_REGRESSION（实际：${t1ExemptMsg}）`);
     assert(!existsSync(t1LedgerFail), 'Step D 阻断后绝不能写台账');
     assert(!existsSync(join(t1ArchFail, 'kimi', '1.0.0')), 'Step D 阻断后绝不能归档 live');
+
+    // 新增无基线场景（structural.skipped=true）：未带 new-baseline 接受（含错用 structural-change）必须阻断，
+    // 带 accepted.kind==='new-baseline' 且带审阅理由时放行并把 accepted-new-baseline 记入台账 anomalies。
+    const nbLive = join(temp, 'nb-live');
+    const nbCand = join(temp, 'nb-cand');
+    const nbArch = join(temp, 'nb-arch');
+    const nbLedger = join(temp, 'nb-ledger.json');
+    mkdirSync(join(nbLive, 'kimi', 'basic-turn'), { recursive: true });
+    writeFileSync(join(nbLive, 'kimi', 'basic-turn', 'wire.jsonl'), '{"channel":"ws","direction":"in","payload":{"type":"turn.started"}}\n');
+    writeFileSync(
+      join(nbLive, 'kimi', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T00:00:00Z' }),
+    );
+    writeFileSync(join(nbLive, 'kimi', 'basic-turn', 'expected.json'), '{"events":[]}\n');
+    for (const sc of ['basic-turn', 'shell-error']) {
+      mkdirSync(join(nbCand, 'kimi', sc), { recursive: true });
+      writeFileSync(join(nbCand, 'kimi', sc, 'wire.jsonl'), '{"channel":"ws","direction":"in","payload":{"type":"turn.started"}}\n');
+      writeFileSync(
+        join(nbCand, 'kimi', sc, 'snapshot.json'),
+        JSON.stringify({ engineVersion: '1.0.1', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T01:00:00Z' }),
+      );
+    }
+    const makeNbEval = (shellErrorStructural) => {
+      const ev = makeEvalForSelftest(nbCand, 'kimi', ['basic-turn', 'shell-error']);
+      ev.verdict = 'REVIEW';
+      ev.scenarios = ev.scenarios.map((row) =>
+        row.scenario === 'shell-error' ? { ...row, structural: shellErrorStructural } : row,
+      );
+      return ev;
+    };
+    for (const badStructural of [
+      { skipped: true, reason: 'missing baseline' },
+      { skipped: true, reason: 'missing baseline', accepted: { kind: 'structural-change', reason: 'wrong kind' } },
+      { skipped: true, error: 'parse error', accepted: { kind: 'new-baseline', reason: 'should fail on error' } },
+    ]) {
+      let nbBlocked = false;
+      try {
+        promote({
+          candidateRoot: nbCand,
+          liveRoot: nbLive,
+          archiveRoot: nbArch,
+          engine: 'kimi',
+          verdict: {
+            blocking: [],
+            engineVersionSource: 'probe',
+            reviewReason: '已审阅 shell-error',
+            anomalies: ['accepted-new-baseline: shell-error verified'],
+            evaluation: makeNbEval(badStructural),
+          },
+          stageExpected: ({ stagedRoot: sRoot }) => {
+            for (const sc of ['basic-turn', 'shell-error']) {
+              writeFileSync(join(sRoot, 'kimi', sc, 'expected.json'), '{"events":[]}\n');
+            }
+          },
+          ledgerPath: nbLedger,
+          minSupported: {},
+          verifyRollback: 'skip',
+        });
+      } catch (err) {
+        nbBlocked = /结构判定阻断/.test(err instanceof Error ? err.message : String(err));
+      }
+      assert(nbBlocked, `未合法接受的 skipped 场景必须阻断 promote：${JSON.stringify(badStructural)}`);
+      assert(!existsSync(nbLedger), 'skipped 阻断后绝不能写台账');
+    }
+    writeLedger({ version: 1, entries: [] }, nbLedger);
+    const nbPromoted = promote({
+      candidateRoot: nbCand,
+      liveRoot: nbLive,
+      archiveRoot: nbArch,
+      engine: 'kimi',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        reviewReason: '已核对 basic-turn 与新增 shell-error 的 wire/expected 输出',
+        anomalies: ['accepted-new-baseline: shell-error 新增场景经人工核验通过 (shell-error)'],
+        evaluation: makeNbEval({
+          skipped: true,
+          reason: 'missing baseline',
+          accepted: { kind: 'new-baseline', reason: 'shell-error 新增场景经人工核验通过' },
+        }),
+      },
+      stageExpected: ({ stagedRoot: sRoot }) => {
+        for (const sc of ['basic-turn', 'shell-error']) {
+          writeFileSync(join(sRoot, 'kimi', sc, 'expected.json'), '{"events":[]}\n');
+        }
+      },
+      ledgerPath: nbLedger,
+      minSupported: {},
+      verifyRollback: 'skip',
+    });
+    assert(
+      nbPromoted.entry?.version === '1.0.1' &&
+        nbPromoted.entry?.anomalies?.some((a) => a.startsWith('accepted-new-baseline:')) &&
+        existsSync(join(nbLive, 'kimi', 'shell-error', 'expected.json')),
+      '合法 accept-new-baseline 后 promote 应写活 shell-error 并记录 anomalies',
+    );
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -2892,6 +2999,6 @@ function main() {
   process.exit(2);
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   main();
 }

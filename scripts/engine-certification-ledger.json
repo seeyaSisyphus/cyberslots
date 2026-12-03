@@ -1199,7 +1199,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1269,7 +1269,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1527,7 +1527,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1594,6 +1594,228 @@
         "gitHead": "e63891e9339c0244c694073372cbf12821aaea33",
         "dirty": true,
         "filesSha256": "89ba8c28611b7793f5ad25775352aaf672faef752595eecc65288a1c1d1851cc"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.23",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "de43908af8bd4726ccf345073795aea3dd978da3c2464d68c2b676ab45898868",
+      "recordedAt": "2026-12-03T08:04:50.517Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: basic-turn, edit, question, question-multi, cancel, approval, shell, shell-error, subagent, plan, resume, background: in:proc:? adds $.result.agentCapabilities.sessionCapabilities.fork and $.result.agentCapabilities.session_capabilities.fork (native session/fork unlocked in agy 1.5.23); edit adds $.params.update.rawOutput:object|string and $.params.update.content[].content.text from view_file check (basic-turn:2, edit:6, question:2, question-multi:2, cancel:2, approval:2, shell:2, shell-error:2, subagent:2, plan:2, resume:2, background:2)",
+        "accepted-review: Reviewed all 12 formal scenarios (basic-turn, edit, question, question-multi, cancel, approval, shell, shell-error, subagent, plan, resume, background): modelId switched from retired gemini-3.8-flash to gemini-4-hydrogen on agy 1.5.23 with repeat-2 zero structural variance and expected.json staging recompute verified"
+      ],
+      "revision": {
+        "gitHead": "e368aeb2014e69f0d367d0fbc665e1694b9883d3",
+        "dirty": true,
+        "filesSha256": "c3d1309a08868f8a867271446c6d4c250f29cffcf86cc2872f72a45856b2f084"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-03T08:24:57.709Z",
+        "reason": "S1b-Delta & S1b-Reality audited for agy 1.5.23: sessionCapabilities.fork onboarded as antigravity.fork native; sideChannelDiff antigravity.subagent.brain:thinking absent is optional planner thinking field; unsupported items (goal, goalLiveEdit, steer, steerCancel, compact, swarm, tower, inFlightUsage) and emulated commandCatalog remain unchanged",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 21,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 9,
+          "unrecordableScenarios": 1,
+          "total": 33
+        }
+      }
+    },
+    {
+      "engine": "codex",
+      "version": "0.173.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "191a504b1a0e5ec682eb2222156a21dd528c51114deabbc3db2697471a8f43e8",
+      "recordedAt": "2026-12-03T08:41:34.995Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已核对 codex 0.172.0→0.173.0 schema 与实录 wire 差异：subagent 新增 $.result.data[].status.activeFlags 且 v2 录制未显式调用 wait 工具使 item/started 与 item/completed 的 collabAgentToolCall 字段（tool/status/senderThreadId/receiverThreadIds/prompt/agentsStates）未出现；plan 与 resume 仅因技能扫描未触发而缺少非消费通知 in:proc:skills/changed；compact 缺少 skills/changed 且 in:proc:warning 的 $.params.threadId 从 string 变为 null|string，四场景适配器均正常消费。 (subagent:13, plan:4, resume:4, compact:5)",
+        "accepted-review: 已审阅 13 场景 staging expected diff 与真实 CodexAdapter 回放（全部 drive=ok、0 违例）：cancel 为 CLEAN（0 变更）；approval、basic-turn、compact、shell、shell-error 仅因 startup warning（system.notice）相对 thread/start 落点位移及 compact 多 1 条 threadId:null warning；edit、plan、question、question-multi、resume、steer 仅为单次模型用词/used/随机 id 与 answers 键名波动；subagent 经子线程 turn.started 补拉 thread/list 修复后已完整保留 subagent.model/modelSource/stats 与 turn_end.usage.byModel。"
+      ],
+      "revision": {
+        "gitHead": "e368aeb2014e69f0d367d0fbc665e1694b9883d3",
+        "dirty": true,
+        "filesSha256": "495c24b73a8a3a0ecdb3e3f115b21488feacbc95357ab2ab4489b23cae010477"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-03T08:48:09.505Z",
+        "reason": "已核查 codex 0.172.0→0.173.0 S1b-Delta 与 S1b-Reality（27 项）：protocol:diff 唯一结构变更 ConfiguredHookHandler.onFailure 为 hook 配置可选字段，app-server 协议未新增可接入能力；steerCancel/swarm/tower/builtinAgentSwitches/builtinAgentTakeovers/nativeSlashCommand/commandCatalog/nativeDocumentAttach/contextWindowPush/swarmState/towerState/thinkingTier/contextLostSignal/fork 及 subagentCardFields(bgTracking/name) 维持原判；0.173.0 新增 subagent_tool_call_count 仅属内部 analytics 遥测，subagent.stats 维持 totalTokens=proven、totalDurationMs/totalToolUseCount=deferred(client-not-connected)，nativeInject 另注记既有 codexNativeCodec 本地 rollout 现状。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 2,
+          "deferredSubagentStats": 2,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 0,
+          "total": 27
+        }
+      }
+    },
+    {
+      "engine": "omp",
+      "version": "19.4.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "f6f081a4d814ba1f832843e1b885cf65613e880b0dfd994af658ab9d2c4404a3",
+      "recordedAt": "2026-12-03T08:43:15.700Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Reviewed all 5 BLOCKING scenarios in omp 19.4.0 (variance=0 on approval/shell/shell-error/background, variance=4<30 on subagent, replay & capabilityEvidence proven=3 pass): approval, shell, shell-error (in:rpc:agent_end, in:rpc:message_end, in:rpc:message_update, in:rpc:turn_end arguments.pty/arguments.async boolean->null; in:rpc:tool_execution_start, in:rpc:tool_execution_update removed $.args.pty, $.args.async) and background ($.*arguments.pty boolean->null, removed $.args.pty) occur only because the model omitted optional bash boolean flags defaulting to false in omp 19.4.0; subagent (in:rpc:agent_end, in:rpc:message_end, in:rpc:message_update, in:rpc:turn_end removed $.arguments.tasks[].agent as default task agent applied; in:rpc:message_start removed $.message.content[].id/name/arguments/partialArgs/streamIndex because turn-2 started with thinking before toolCall; in:rpc:tool_execution_update removed $.partialResult.details.op and $.partialResult.details.jobs on wait because the child completed before wait polling while subagent_lifecycle/subagent_progress remain intact). (approval:12, shell:12, shell-error:12, subagent:30, background:6)",
+        "accepted-review: Reviewed staged expectedDiff across all 14 omp 19.4.0 scenarios (8 VALUE_ONLY: cancel/edit/question/question-choice-free-text/question-multi/resume/shell/steer; 6 SEMANTIC_CHANGED: approval/background/basic-turn/compact/shell-error/subagent) plus upstream ask html-form booldeck/mermaid UI checks: approval (events.counts.tool.upsert 5->6) only emits one extra bash card progress update with identical approval dialog UI; background (messages length 7->8, messages[5].kind text->thinking) prepends a reasoning block before final text with unchanged background bash status UI; basic-turn (events.counts.thinking.delta 0->29, messages length 2->3) renders collapsible thinking above the plain reply; compact (events.counts.thinking.delta 0->129, messages length 3->4, messages[3] tool_call toolKind=compact) preserves reasoning, text reply, and completed compaction card UI; shell-error (messages length 6->5, messages[3].kind thinking->text) omits an optional thinking block while keeping the failed bash card and error summary; subagent (events.counts.tool.upsert 22->21, messages length 6->7, thinking inserted before wait tool_call, subagent.stats totalTokens/totalDurationMs/transcriptIds updated with proven=3) renders full subagent card stats and final report cleanly."
+      ],
+      "revision": {
+        "gitHead": "e368aeb2014e69f0d367d0fbc665e1694b9883d3",
+        "dirty": true,
+        "filesSha256": "03dc14673f49a2a22257d6b2b487832798455a4d260173fbc468af5fc72d3d48"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.4.4",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "57b6a014b8163e1e80782ac80966bfc9e89bd60ff17a77677272f26b5b57de98",
+      "recordedAt": "2026-12-03T08:40:56.766Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: opencode 2.4.1->2.4.4 结构变更已逐条核对（3 场景 BLOCKING，其余 15 场景 structural=0，shell-error 新增无基线）：background（structural=20，repeat-2 方差=1<20）在 in:ws:session.tool.called 新增 $.data.input.code 与 $.data.input.command，in:ws:session.tool.progress 新增 $.data.metadata.toolCalls 与 $.data.metadata.shellID，in:ws:session.tool.success 新增 $.data.metadata.toolCalls（含 toolCalls[].input.namespace）与 $.data.metadata.exit 并有 steerTrace 2->3（steer-confirmed）；plan（structural=2，方差=0）在 in:ws:session.instructions.updated 新增 $.data.delta.core/agent 并有 steerTrace 2->1；subagent（structural=1，方差=0）仅来自子会话 session.inbox.delivered 内部 steer-confirmed（steerTrace 2->3），OpencodeAdapter 与 opencode.replay.test.ts 全量回放 drive=ok，不影响工具卡、plan.update 或子代理统计语义。 (background:20, plan:2, subagent:1)",
+        "accepted-new-baseline: opencode/shell-error 新增无基线场景已在 opencode 2.4.4 实录并核验：wire.jsonl 与 snapshot.json 完整捕获顶层 bash 命令非零退出触发 in:ws:session.tool.success（$.data.metadata.exit=1），经 dialectInbound.ts 映射为 tool.upsert status=failed，opencode.replay.test.ts 已验证 failed 状态及输出终态，drive=ok。 (shell-error)",
+        "accepted-review: 已审阅 opencode 2.4.4 全 19 场景（approval, background, basic-turn, cancel, capability-probe, compact, edit, plan, question, question-free-text, question-multi, resume, shell, shell-error, steer, steer-ack, steer-cancel, subagent, todowrite）staging expected 与真实回放：全部 drive=ok 且 runtimeInvariantViolations=0；cancel 为 VALUE_ONLY（仅 _mergedLength 波动）；shell-error 为 NO_BASELINE 新 unlock 场景（assert status=failed）；其余 17 场景的 SEMANTIC_CHANGED 均源于 2.4.4 仅在回合末尾 usage.update 后收尾 turn.ended（减少中途冗余 usage.update）、opencode/deepseek-v4.1-flash-free 模型 thinking/text delta 块出现次序及 toolCallId/requestId/usage.used 字面值变化（question 选项按模型本次精简为 3 项，background 增用 toolCalls bash/progress 更新，edit/compact/plan/resume/steer/steer-ack/steer-cancel/subagent/todowrite 核心 tool.upsert、permission.request/resolved、plan.update、background.status、turn.started/ended 不变量完整保持，subagent.stats.totalTokens 实证 proven=1）。"
+      ],
+      "revision": {
+        "gitHead": "e368aeb2014e69f0d367d0fbc665e1694b9883d3",
+        "dirty": true,
+        "filesSha256": "87d7a0980aef6eec2b1fd68655de9f69c3597247718ffa2b30604d6d9e84d427"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.4.4",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "4d2cacf1360330ba0b3e5f57eb4d2484ecfbcfe9806ff20b5cdbeed696d5fdda",
+      "recordedAt": "2026-12-03T08:40:56.766Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: opencode 2.4.1->2.4.4 结构变更已逐条核对（3 场景 BLOCKING，其余 15 场景 structural=0，shell-error 新增无基线）：background（structural=20，repeat-2 方差=1<20）在 in:ws:session.tool.called 新增 $.data.input.code 与 $.data.input.command，in:ws:session.tool.progress 新增 $.data.metadata.toolCalls 与 $.data.metadata.shellID，in:ws:session.tool.success 新增 $.data.metadata.toolCalls（含 toolCalls[].input.namespace）与 $.data.metadata.exit 并有 steerTrace 2->3（steer-confirmed）；plan（structural=2，方差=0）在 in:ws:session.instructions.updated 新增 $.data.delta.core/agent 并有 steerTrace 2->1；subagent（structural=1，方差=0）仅来自子会话 session.inbox.delivered 内部 steer-confirmed（steerTrace 2->3），OpencodeAdapter 与 opencode.replay.test.ts 全量回放 drive=ok，不影响工具卡、plan.update 或子代理统计语义。 (background:20, plan:2, subagent:1)",
+        "accepted-new-baseline: opencode/shell-error 新增无基线场景已在 opencode 2.4.4 实录并核验：wire.jsonl 与 snapshot.json 完整捕获顶层 bash 命令非零退出触发 in:ws:session.tool.success（$.data.metadata.exit=1），经 dialectInbound.ts 映射为 tool.upsert status=failed，opencode.replay.test.ts 已验证 failed 状态及输出终态，drive=ok。 (shell-error)",
+        "accepted-review: 已审阅 opencode 2.4.4 全 19 场景（approval, background, basic-turn, cancel, capability-probe, compact, edit, plan, question, question-free-text, question-multi, resume, shell, shell-error, steer, steer-ack, steer-cancel, subagent, todowrite）staging expected 与真实回放：全部 drive=ok 且 runtimeInvariantViolations=0；cancel 为 VALUE_ONLY（仅 _mergedLength 波动）；shell-error 为 NO_BASELINE 新 unlock 场景（assert status=failed）；其余 17 场景的 SEMANTIC_CHANGED 均源于 2.4.4 仅在回合末尾 usage.update 后收尾 turn.ended（减少中途冗余 usage.update）、opencode/deepseek-v4.1-flash-free 模型 thinking/text delta 块出现次序及 toolCallId/requestId/usage.used 字面值变化（question 选项按模型本次精简为 3 项，background 增用 toolCalls bash/progress 更新，edit/compact/plan/resume/steer/steer-ack/steer-cancel/subagent/todowrite 核心 tool.upsert、permission.request/resolved、plan.update、background.status、turn.started/ended 不变量完整保持，subagent.stats.totalTokens 实证 proven=1）。"
+      ],
+      "revision": {
+        "gitHead": "e368aeb2014e69f0d367d0fbc665e1694b9883d3",
+        "dirty": true,
+        "filesSha256": "796ccbf42a9104ec7e4deea7cf88e493806af1359741dc246d470c948512b875"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

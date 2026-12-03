@@ -207,11 +207,6 @@
       "reason": "pi 在录制模式（permissionMode=default 的非交互会话）不发出 permission 请求：实测 shell/编辑回合都没有可审批的 permission.request，走不到审批路径。"
     },
     {
-      "engine": "opencode",
-      "scenario": "shell-error",
-      "reason": "opencode 把「命令非零退出」记为 `session.tool.success`（终态卡 status=completed），错误只出现在正文而正文一律脱敏成占位串 —— 失败分支在状态机层不可判，硬录只能产出弱证据。"
-    },
-    {
       "engine": "pi",
       "scenario": "shell-error",
       "reason": "pi 的 `tool_execution_end` 对非零退出回 `isError:false`（退出码只在 structuredContent 正文里，脱敏后不可判），状态机无法区分成功与失败；与 dsh/agy 同型，录只能产出弱证据。"
