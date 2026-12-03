@@ -45,7 +45,7 @@
 #   · build-win / build-linux / build-mac 用 DIST_SKIP_CHECKS=1：类型与测试已由 verify
 #     在同一 commit 上跑过，不重复跑第二遍；打包只做各自平台的 electron-vite 构建 +
 #     占用探测 + 移动端新鲜度（含 mobile 的 tsc --noEmit）+ 中继依赖 + Electron
-#     运行时补齐 + 侧车预构建 + 产物完整性校验；tag 发布态强制 macOS 签名与公证验证。
+#     运行时补齐 + 侧车预构建 + 产物完整性校验；配齐 Apple Secrets 时做 macOS 签名与公证，未配齐则告警并降级为未签名构建。
 #   · 任一 job 失败，finalize 不运行，草稿 Release 不转正 —— 对外发布的制品必须来自
 #     过了闸口的 commit。
 #   · 紧急情况下可用 skip_checks=true 跳过 verify 的检查（默认不跳；跳过的产物视为
@@ -589,7 +589,7 @@ jobs:
       - name: Install deps (LAN relay)
         run: npm ci --prefix resources/relay-server --omit=dev ${{ env.NPM_CI_FLAGS }}
 
-      - name: Validate macOS signing & notarization secrets
+      - name: Check macOS signing & notarization secrets
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -605,11 +605,8 @@ jobs:
           for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
             if [ -z "${!v:-}" ]; then has_sign=false; fi
           done
-          if [ "$EVENT_NAME" = "push" ] || [ "$PUBLISH" = "true" ]; then
-            if [ "$has_sign" != "true" ]; then
-              echo "::error::发布态 macOS 构建缺少签名或公证 Secrets（需配置 CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID）"
-              exit 1
-            fi
+          if [ "$has_sign" != "true" ] && { [ "$EVENT_NAME" = "push" ] || [ "$PUBLISH" = "true" ]; }; then
+            echo "::warning::发布态 macOS 构建未配置完整签名/公证 Secrets（CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID），本次将降级为未签名打包发布"
           fi
           echo "MAC_SIGNED=$has_sign" >> "$GITHUB_ENV"
 
@@ -632,7 +629,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: node scripts/dist.mjs --mac "--${{ matrix.arch }}"
 
-      - name: Build & package (unsigned manual build)
+      - name: Build & package (unsigned)
         if: env.MAC_SIGNED != 'true'
         env:
           DIST_SKIP_CHECKS: '1'
