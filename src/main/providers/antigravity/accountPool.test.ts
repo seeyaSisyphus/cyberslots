@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -781,9 +781,10 @@ describe('accountPool · 登录态失效不得变成周期性弹窗', () => {
     const root = makeRoot();
     let calls = 0;
     seedCredentials(root, 2);
-    // 真实时钟：凭据 mtime 与标记时间必须同源，否则比大小没意义。
-    // 先落凭据再取时钟，让「标记晚于文件」成立。
-    const clock = { now: Date.now() };
+    const token = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    // 真实时钟：凭据 mtime 与标记时间必须同源；Windows 上 Date.now() 与 NTFS mtime 存在 ~15ms 抖动，
+    // 取两者较大值确保「标记晚于初始文件」。
+    const clock = { now: Math.max(Date.now(), Math.ceil(statSync(token).mtimeMs)) };
     const pool = makePool(root, async () => {
       calls += 1;
       throw new AntigravityUsageError('auth-required', 'authentication required');
@@ -794,7 +795,6 @@ describe('accountPool · 登录态失效不得变成周期性弹窗', () => {
     expect((await pool.queryAccount(2)).status).toBe('auth-required');
     expect(calls).toBe(1);
     // 模拟用户在终端里重新登录：token 文件 mtime 比标记新。
-    const token = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
     const later = new Date(clock.now + 5_000);
     utimesSync(token, later, later);
     await pool.queryAccount(2);

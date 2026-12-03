@@ -8,6 +8,8 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createConnection, createServer } from 'node:net';
 import { request } from 'node:http';
 import { join } from 'node:path';
@@ -64,8 +66,11 @@ function connectAndAwaitCloseOrStable(url: string, headers?: Record<string, stri
 
 let child: ChildProcess | undefined;
 let wsBase = '';
+let staticDir = '';
 
 beforeAll(async () => {
+  staticDir = mkdtempSync(join(tmpdir(), 'cs-relay-loopback-'));
+  writeFileSync(join(staticDir, 'index.html'), '<!doctype html><html></html>', 'utf8');
   const port = await freePort();
   wsBase = `ws://127.0.0.1:${port}`;
   child = spawn(process.execPath, [RELAY_JS], {
@@ -75,6 +80,7 @@ beforeAll(async () => {
       RELAY_PORT: String(port),
       RELAY_TRUST_PROXY_IP: '1',
       RELAY_HOST_SECRET: SECRET,
+      RELAY_STATIC_DIR: staticDir,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -100,6 +106,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   if (child && !child.killed) child.kill();
+  if (staticDir) rmSync(staticDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe('relay.js 回环绑定与 X-Forwarded-For 分桶', () => {

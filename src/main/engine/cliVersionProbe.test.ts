@@ -315,7 +315,7 @@ describe('cliVersionProbe 状态机', () => {
       const binProbe = createCliVersionProbe<void>({
         resolve: () => {
           binResolveCalls += 1;
-          return { command: binPath, args: [] };
+          return { command: binPath, args: [], ...(process.platform === 'win32' ? { shell: true } : {}) };
         },
         timeoutMs: 10_000,
         parse: (out) => out.trim() || undefined,
@@ -335,7 +335,7 @@ describe('cliVersionProbe 状态机', () => {
       await expect(binProbe.versionAsync(undefined)).resolves.toBe('3.4.5');
       expect(binResolveCalls).toBe(2);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

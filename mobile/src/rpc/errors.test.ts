@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { RpcError } from './client';
 import { rpcErrorMessage } from './errors';
 import { useI18nStore } from '../i18n';
 
 describe('rpcErrorMessage', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+  });
   it('method_not_found 给出版本过旧提示', () => {
     expect(rpcErrorMessage(new RpcError(-32601, 'method_not_found'), '读取失败')).toContain('桌面端版本过旧');
   });

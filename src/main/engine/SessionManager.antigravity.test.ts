@@ -67,7 +67,7 @@ afterEach(async () => {
   if (oldGeminiHome === undefined) delete process.env.GEMINI_HOME;
   else process.env.GEMINI_HOME = oldGeminiHome;
   vi.restoreAllMocks();
-  rmSync(state.dir, { recursive: true, force: true });
+  rmSync(state.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function meta(id = 's1'): SessionMeta {
@@ -305,6 +305,11 @@ describe('SessionManager · Antigravity 账号交接', () => {
   });
 
   it('handover 期间 close 不触发 onSessionClosed、保留宿主任务，并允许在 closed 交接窗口 injectHostEvent', async () => {
+    antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
     manager = managerWithSettings();
     const id = 's-handover-host';
     const closedEvents: string[] = [];
@@ -580,6 +585,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const pool = antigravityAccountPool({
       rootDir: join(state.dir, 'antigravity'),
       cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
     });
     expect(pool.activeSlot).toBe(1);
 

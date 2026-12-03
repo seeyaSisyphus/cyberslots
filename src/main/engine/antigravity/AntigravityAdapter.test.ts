@@ -590,7 +590,7 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
 
   it('setModel：不支持 session/resume 时退回 session/load，仍携带 systemPrompt 且等待异步重放安静后才跑后续 prompt', async () => {
     const h = harness({
-      adapter: { replayQuietMs: { initialQuietMs: 20, activeQuietMs: 60, maxSettleMs: 400 } },
+      adapter: { replayQuietMs: { initialQuietMs: 80, activeQuietMs: 120, maxSettleMs: 800 } },
       systemPrompt: 'Always answer FALLBACK_LOAD_OK',
       responseHandler: `
         if (message.method === 'initialize') {

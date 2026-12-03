@@ -73,7 +73,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const harness of harnesses.splice(0)) await harness.cleanup();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe('antigravity 公开管线', () => {

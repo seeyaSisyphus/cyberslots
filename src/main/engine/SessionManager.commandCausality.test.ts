@@ -31,7 +31,7 @@ afterEach(async () => {
     await sm.flushMessageWrites().catch(() => undefined);
     await sm.disposeAll().catch(() => undefined);
   }
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe('SessionManager.commandIdForTurn epoch 归属与本地订阅时序', () => {

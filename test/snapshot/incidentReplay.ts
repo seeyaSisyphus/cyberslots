@@ -701,6 +701,6 @@ export async function replayIncidentDir(
     setProtocolIssueObserver(undefined);
     globalThis.fetch = prevFetch;
     await kapServer?.close().catch(() => undefined);
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }

@@ -48,7 +48,7 @@ afterEach(async () => {
   for (const session of fakeSessions.splice(0)) await session.dispose();
   for (const adapter of adapters.splice(0)) await adapter.dispose();
   for (const manager of managers.splice(0)) await manager.disposeAll();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;

@@ -650,8 +650,10 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     mkdirSync(logsDir, { recursive: true });
     const childFile = join(logsDir, 'transcript_full.jsonl');
     const prevHome = process.env.HOME;
-    // 子进程之外、主进程尾随读盘默认按 HOME 解析 slot-1 的 .gemini 目录。
+    const prevUserProfile = process.env.USERPROFILE;
+    // 子进程之外、主进程尾随读盘默认按 HOME/USERPROFILE 解析 slot-1 的 .gemini 目录。
     process.env.HOME = h.dir;
+    process.env.USERPROFILE = h.dir;
     writeFileSync(
       childFile,
       [
@@ -709,6 +711,8 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
       await h.cleanup();
     }
   });
@@ -1054,7 +1058,9 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
       ].join('\n') + '\n',
     );
     const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
     process.env.HOME = h.dir;
+    process.env.USERPROFILE = h.dir;
     try {
       await h.adapter.start();
       await h.adapter.prompt('go');
@@ -1088,6 +1094,8 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
       await h.cleanup();
     }
   });
@@ -1332,7 +1340,9 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     mkdirSync(logsDir, { recursive: true });
     const childFile = join(logsDir, 'transcript_full.jsonl');
     const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
     process.env.HOME = h.dir;
+    process.env.USERPROFILE = h.dir;
     try {
       await h.adapter.start();
       await h.adapter.prompt('go');
@@ -1378,6 +1388,8 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
       await h.cleanup();
     }
   });

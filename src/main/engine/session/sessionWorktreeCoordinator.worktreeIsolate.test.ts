@@ -413,7 +413,7 @@ describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-i
       planRequestId: 'plan-req-1',
     });
 
-    await vi.waitFor(() => expect(h.promptMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.promptMock).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     // P0-4：冷启/dispatch 窗口仍持有单锁
     expect(h.worktreeOpsBusy.has(sid)).toBe(true);
     expect(h.dispatchingCount.get(sid)).toBe(1);

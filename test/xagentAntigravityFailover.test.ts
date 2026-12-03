@@ -88,7 +88,7 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     if (oldGeminiHome === undefined) delete process.env.GEMINI_HOME;
     else process.env.GEMINI_HOME = oldGeminiHome;
     vi.restoreAllMocks();
-    rmSync(state.dir, { recursive: true, force: true });
+    rmSync(state.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   function setupHarness(opts?: { autoSwitch?: boolean; cliPath?: string }) {
@@ -110,6 +110,12 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     };
     const settingsReader = { get: () => settingsObj, onChanged: () => () => undefined };
 
+    const effectiveCliPath = opts?.cliPath ?? usageCliPath;
+    antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: effectiveCliPath,
+      isolatedCredentialsSupported: true,
+    });
     sm = new SessionManager(
       settingsReader as never,
       {} as never,

@@ -1188,13 +1188,31 @@ function canonicalizeNoticeOrder(value: unknown): Json {
     ...items.filter(isNotice),
     ...items.filter((item) => !isNotice(item)),
   ];
+  // `thread/list` 子代理模型回填与主线程 inbound 通知是两条并发异步通道：
+  // Windows 与 POSIX 管道调度时序不同时，纯 `subagent` 元数据补丁 `tool.upsert`
+  // 可能落在 usage/thinking 之前或之后。位置不是语义不变量 → 统一挪至 notice 之后比对。
+  const isAsyncSubagentModelBackfill = (event: unknown): boolean => {
+    if (typeof event !== 'object' || event === null) return false;
+    const e = event as Record<string, unknown>;
+    return (
+      e.type === 'tool.upsert' &&
+      typeof e.turnId === 'number' &&
+      e.subagent !== undefined &&
+      e.status === undefined &&
+      e.text === undefined &&
+      e.transcript === undefined &&
+      e.toolKind === undefined &&
+      e.toolName === undefined &&
+      e.background === undefined
+    );
+  };
   const events = Array.isArray(record.events) ? (record.events as Json[]) : undefined;
   const eventTypes = Array.isArray(record.eventTypes) ? (record.eventTypes as unknown[]) : undefined;
   if (events === undefined && eventTypes === undefined) return record;
   const canonical: Json = { ...record };
   if (events !== undefined) {
     canonical.events = noticeFirst(
-      events,
+      noticeFirst(events, isAsyncSubagentModelBackfill),
       (event) =>
         typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice',
     );

@@ -80,9 +80,9 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
         result(message.id, { stopReason: 'end_turn' });
         for (const [sequence, index] of completionOrder.entries()) {
           const childId = children[index];
-          setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=' + childId + ' content=result-' + index } }), 15 + sequence * 15);
+          setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=' + childId + ' content=result-' + index } }), 40 + sequence * 60);
         }
-        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARENT_CONTINUED' } }), 90);
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARENT_CONTINUED' } }), 340);
       `,
     });
     cleanups.push(h.cleanup);

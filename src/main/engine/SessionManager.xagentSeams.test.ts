@@ -28,18 +28,24 @@ import { createXAgentSessionPort } from '../xagent/sessionPortImpl';
 
 describe('SessionManager S2/S3/S4/S5 seams', () => {
   const dirs: string[] = [];
+  const managers: SessionManager[] = [];
 
   beforeEach(() => {
     state.dir = mkdtempSync(join(tmpdir(), 'sm-xagent-seams-'));
     dirs.push(state.dir);
   });
 
-  afterEach(() => {
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  afterEach(async () => {
+    for (const sm of managers.splice(0)) {
+      await sm.flushMessageWrites().catch(() => undefined);
+      await sm.disposeAll().catch(() => undefined);
+    }
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   function makeSM(): SessionManager {
     const { sm } = createTestSessionManager(state.dir, { engineDefaults: {}, mcpManager: false });
+    managers.push(sm);
     return sm;
   }
 

@@ -571,10 +571,11 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     // 未提取的文档必须点名路径（摘要消费方没有 attachments 可回查）。
     expect(summary).toContain('long-resume-20.pdf');
     expect(summary).not.toContain('END_MARKER');
-    // 摘要总预算仍留给对话正文：8k 文档 + 说明远小于 40k，正常装得下。
+    // 摘要总预算仍留给对话正文：8k 文档 + 引导文案 + 未提取文件路径清单（路径长度随平台 tmpdir 变化）远小于 40k。
     expect(summary).toContain('总结这批规格书');
     expect(summary.length).toBeGreaterThan(DIGEST_DOCUMENT_MAX_CHARS);
-    expect(summary.length).toBeLessThan(DIGEST_DOCUMENTS_TOTAL_CHARS + 2_000);
+    const omittedPathsChars = pdfs.reduce((sum, p) => sum + p.length + 4, 0);
+    expect(summary.length).toBeLessThan(DIGEST_DOCUMENTS_TOTAL_CHARS + omittedPathsChars + 1_500);
   });
 
   it('★ planSwitchMeasurement 保持同步测量（文档提取不阻塞预检，量的是下界）', () => {
