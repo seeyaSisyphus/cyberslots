@@ -130,8 +130,9 @@ describe('engine-compatibility-guard', () => {
       engineTestFiles: string[];
       snapshotFiles: string[];
     };
-    expect(targets.stockFiles.some((file) => file.includes('/src/main/engine/kimi/'))).toBe(true);
-    expect(targets.stockFiles.some((file) => file.includes('/test/conformance/'))).toBe(true);
+    const posix = (p: string): string => p.replace(/\\/g, '/');
+    expect(targets.stockFiles.some((file) => posix(file).includes('/src/main/engine/kimi/'))).toBe(true);
+    expect(targets.stockFiles.some((file) => posix(file).includes('/test/conformance/'))).toBe(true);
     // 扩容面必须真的在 scanTargets 里：只断言「目录存在」是恒真摆设。
     expect(
       targets.engineTestFiles.length,
@@ -139,20 +140,20 @@ describe('engine-compatibility-guard', () => {
     ).toBeGreaterThan(0);
     expect(
       targets.engineTestFiles.some(
-        (file) => file.includes('/src/main/engine/') && file.endsWith('.test.ts'),
+        (file) => posix(file).includes('/src/main/engine/') && file.endsWith('.test.ts'),
       ),
     ).toBe(true);
     // 递归扫描的实证：嵌套引擎目录里的单测也在面内。
     expect(
       targets.engineTestFiles.some((file) =>
-        file.endsWith('/src/main/engine/kimi/KimiKapAdapter.test.ts'),
+        posix(file).endsWith('/src/main/engine/kimi/KimiKapAdapter.test.ts'),
       ),
     ).toBe(true);
     expect(
-      targets.snapshotFiles.some((file) => file.endsWith('/test/piSnapshot.replay.test.ts')),
+      targets.snapshotFiles.some((file) => posix(file).endsWith('/test/piSnapshot.replay.test.ts')),
       'test/piSnapshot.replay.test.ts 未进入 replay 扫描面',
     ).toBe(true);
-    expect(targets.zeroBypassFiles.some((file) => file.includes('/test/helpers/engineCompatibility/'))).toBe(true);
+    expect(targets.zeroBypassFiles.some((file) => posix(file).includes('/test/helpers/engineCompatibility/'))).toBe(true);
     expect(targets.zeroBypassFiles.some((file) => /publicPipeline\..*\.test\.ts$/u.test(file))).toBe(true);
 
     const scan = scanRepository();

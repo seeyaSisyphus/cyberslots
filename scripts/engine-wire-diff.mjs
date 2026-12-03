@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const SCRIPT = basename(new URL(import.meta.url).pathname);
+const SCRIPT = basename(fileURLToPath(import.meta.url));
 
 function resolveWire(input) {
   const path = resolve(input);
@@ -1906,6 +1906,6 @@ function main() {
   process.exit(fail ? 1 : 0);
 }
 
-if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   main();
 }
