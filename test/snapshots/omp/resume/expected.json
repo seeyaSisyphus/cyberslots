@@ -2,8 +2,8 @@
   "events": {
     "counts": {
       "error": 0,
-      "text.delta": 7,
-      "thinking.delta": 48,
+      "text.delta": 6,
+      "thinking.delta": 31,
       "turn.ended": 1,
       "turn.started": 1
     },
@@ -13,12 +13,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 1,
-          "cachedInputTokens": 14976,
+          "cachedInputTokens": 15488,
           "contextMax": 1048576,
-          "contextUsed": 15010,
-          "inputTokens": 15074,
-          "outputTokens": 56,
-          "totalTokens": 15130
+          "contextUsed": 15568,
+          "inputTokens": 15646,
+          "outputTokens": 38,
+          "totalTokens": 15684
         }
       }
     ]
@@ -42,43 +42,26 @@
           1,
           5,
           4,
-          4,
-          1,
-          2,
           5,
+          3,
+          3,
+          6,
           5,
           8,
           2,
+          1,
           3,
           4,
           3,
           2,
+          1,
           9,
           3,
           4,
           7,
-          1,
-          3,
-          4,
-          5,
-          4,
-          6,
-          4,
-          2,
-          2,
-          7,
-          6,
-          2,
-          1,
-          3,
-          4,
-          3,
-          2,
-          1,
-          2,
-          2
+          1
         ],
-        "placeholders": 48,
+        "placeholders": 31,
         "residualChars": 0
       },
       "turnId": 1
@@ -93,10 +76,9 @@
           4,
           3,
           2,
-          1,
           2
         ],
-        "placeholders": 7,
+        "placeholders": 6,
         "residualChars": 0
       },
       "turnId": 1
@@ -108,12 +90,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 14976,
+        "cachedInputTokens": 15488,
         "contextMax": 1048576,
-        "contextUsed": 15010,
-        "inputTokens": 15074,
-        "outputTokens": 56,
-        "totalTokens": 15130
+        "contextUsed": 15568,
+        "inputTokens": 15646,
+        "outputTokens": 38,
+        "totalTokens": 15684
       }
     }
   ],
@@ -136,43 +118,26 @@
           1,
           5,
           4,
-          4,
-          1,
-          2,
           5,
+          3,
+          3,
+          6,
           5,
           8,
           2,
+          1,
           3,
           4,
           3,
           2,
+          1,
           9,
           3,
           4,
           7,
-          1,
-          3,
-          4,
-          5,
-          4,
-          6,
-          4,
-          2,
-          2,
-          7,
-          6,
-          2,
-          1,
-          3,
-          4,
-          3,
-          2,
-          1,
-          2,
-          2
+          1
         ],
-        "placeholders": 48,
+        "placeholders": 31,
         "residualChars": 0
       },
       "turnId": 1
@@ -187,10 +152,9 @@
           4,
           3,
           2,
-          1,
           2
         ],
-        "placeholders": 7,
+        "placeholders": 6,
         "residualChars": 0
       },
       "turnId": 1

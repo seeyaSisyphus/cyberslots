@@ -825,6 +825,46 @@ describe('OmpAdapter HTML form（19.1.0 起 ask 工具）', () => {
     expect(card.body).toContain('before');
     expect(card.body).toMatch(/图片|image/i);
   });
+
+  it('<booldeck>（omp 19.4.0）经适配器端到端提交布尔值，且无人值守省略卡片', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'form-deck',
+      method: 'form',
+      html: `<form><booldeck yes="Ship" no="Hold">
+        <card name="deploy"><pre class="mermaid">graph LR; A-->B;</pre><p>Deploy now?</p></card>
+        <card name="notify"><p>Notify team?</p></card>
+      </booldeck></form>`,
+    });
+    const first = uiRequests(events)[0]!;
+    expect(first.title).toContain('Deploy now?');
+    expect(first.body).toContain('graph LR; A-->B;');
+    adapter.answerPermission('form-deck#0', 'false');
+    adapter.answerPermission('form-deck#1', 'true');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'form-deck',
+        data: { deploy: false, notify: true },
+      },
+    ]);
+
+    const auto = await makeAdapter({ unattended: true });
+    auto.as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'form-deck-auto',
+      method: 'form',
+      html: `<form><input type="hidden" name="env" value="prod"><booldeck><card name="deploy"><p>Deploy?</p></card></booldeck></form>`,
+    });
+    expect(uiResponses(auto.transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'form-deck-auto',
+        data: { env: 'prod' },
+      },
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------- 宿主工具

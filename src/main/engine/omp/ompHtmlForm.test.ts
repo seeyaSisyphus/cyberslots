@@ -323,3 +323,96 @@ describe('ompFormDefaultData：无人值守取引擎预选值', () => {
     expect(ompFormDefaultData(parseOmpFormHtml(html))).toEqual({ name: '' });
   });
 });
+
+describe('parseOmpFormHtml：<booldeck> 卡片组（omp 19.4.0）', () => {
+  it('解析 <booldeck>/<card> 继承与覆写 yes/no，并忽略内嵌控件与嵌套卡片', () => {
+    const html = `<form>
+      <p>Review before deploy</p>
+      <input type="hidden" name="rev" value="42">
+      <booldeck yes="Ship" no="Hold">
+        <card name="run_migrations">
+          <p>Run DB migrations now?</p>
+          <p>Applies 2 pending scripts.</p>
+          <input type="text" name="sneaky" value="x">
+          <select><option>ignored</option></select>
+          <textarea>ignored text</textarea>
+          <card name="nested"><p>nested text</p></card>
+        </card>
+        <card name="keep_cache" yes="Keep" no="Purge">
+          <h3>Keep Redis warm?</h3>
+        </card>
+        <card><p>Unnamed card should be skipped</p></card>
+      </booldeck>
+    </form>`;
+    const parsed = parseOmpFormHtml(html);
+    expect(parsed.fields).toEqual([]);
+    expect(parsed.hidden).toEqual([['rev', '42']]);
+    expect(parsed.droppedControls).toBe(1);
+    expect(parsed.cards).toEqual([
+      {
+        kind: 'card',
+        name: 'run_migrations',
+        question: 'Run DB migrations now?',
+        context: ['Review before deploy', 'Applies 2 pending scripts.'],
+        required: false,
+        yes: 'Ship',
+        no: 'Hold',
+      },
+      {
+        kind: 'card',
+        name: 'keep_cache',
+        question: 'Keep Redis warm?',
+        context: [],
+        required: false,
+        yes: 'Keep',
+        no: 'Purge',
+      },
+    ]);
+  });
+
+  it('<card> 内 <pre class="mermaid"> 与列表/表格不抢题干，并保留换行上下文', () => {
+    const html = `<form><booldeck>
+      <card name="auth_flow">
+        <pre class="mermaid">graph TD
+  A --> B</pre>
+        <ul><li>Step one</li><li>Step two</li></ul>
+        <p>Approve this auth flow?</p>
+      </card>
+      <card name="img_only">
+        <img src="https://example.test/arch.png" alt="Architecture diagram">
+      </card>
+      <card name="empty_card"></card>
+    </booldeck></form>`;
+    const parsed = parseOmpFormHtml(html);
+    expect(parsed.droppedBlocks).toBe(1);
+    expect(parsed.cards.map((card) => ({ name: card.name, question: card.question, context: card.context }))).toEqual([
+      {
+        name: 'auth_flow',
+        question: 'Approve this auth flow?',
+        context: ['graph TD\n  A --> B', 'Step one', 'Step two'],
+      },
+      {
+        name: 'img_only',
+        question: 'Architecture diagram',
+        context: [],
+      },
+      {
+        name: 'empty_card',
+        question: 'empty card',
+        context: [],
+      },
+    ]);
+  });
+
+  it('ompFormFieldValue 与 ompFormDefaultData 对 card 按布尔值 / 跳过处理', () => {
+    const parsed = parseOmpFormHtml(
+      `<form><input type="hidden" name="h" value="1"><booldeck><card name="ok"><p>Proceed?</p></card></booldeck></form>`,
+    );
+    const card = parsed.cards[0]!;
+    expect(ompFormFieldValue(card, { options: ['true'] })).toBe(true);
+    expect(ompFormFieldValue(card, { options: ['false'] })).toBe(false);
+    expect(ompFormFieldValue(card, { options: ['skip'] })).toBeUndefined();
+    expect(ompFormFieldValue(card, {})).toBeUndefined();
+    expect(ompFormDefaultData(parsed)).toEqual({ h: '1' });
+  });
+});

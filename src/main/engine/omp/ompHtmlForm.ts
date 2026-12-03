@@ -36,6 +36,9 @@ export interface OmpFormOption {
   disabled: boolean;
 }
 
+/** 表单提交值：`text`/`choice` 为字符串、数字或数组；`<booldeck>` 卡片为布尔值。 */
+export type OmpFormValue = string | number | boolean | string[];
+
 interface OmpFormFieldBase {
   /** 控件 `name`（提交 `data` 的键）。 */
   name: string;
@@ -44,6 +47,15 @@ interface OmpFormFieldBase {
   /** 同章节里字段之前的上下文块（`<p>` / `<ul>` / `<pre>` / `<table>` 文本）。 */
   context: string[];
   required: boolean;
+}
+
+/** `<booldeck>` 的单张二元判断卡：选是（`true`）、选否（`false`）或跳过（省略该键）。 */
+export interface OmpFormCardField extends OmpFormFieldBase {
+  kind: 'card';
+  /** 右滑/确认侧文案（`<card yes>` → `<booldeck yes>` → `"Yes"`）。 */
+  yes: string;
+  /** 左滑/否定侧文案（`<card no>` → `<booldeck no>` → `"No"`）。 */
+  no: string;
 }
 
 /** 选择类字段：单选/复选组，或 `<select>`（含 `multiple`）。 */
@@ -74,11 +86,13 @@ export interface OmpFormTextField extends OmpFormFieldBase {
   rows: number;
 }
 
-export type OmpFormField = OmpFormChoiceField | OmpFormTextField;
+export type OmpFormField = OmpFormChoiceField | OmpFormTextField | OmpFormCardField;
 
-/** 一次解析的结果：可作答字段 + 隐藏项 + 未渲染块计数。 */
+/** 一次解析的结果：可作答字段 + `<booldeck>` 卡片 + 隐藏项 + 未渲染块计数。 */
 export interface ParsedOmpForm {
   fields: OmpFormField[];
+  /** `<booldeck>` 里的 `<card>`，按文档顺序展开（无名卡片只计 `droppedControls`）。 */
+  cards: OmpFormCardField[];
   /** `<input type=hidden>`：引擎自己会把它并进 `data`，本端只需原样保留以便诊断。 */
   hidden: Array<[string, string]>;
   /** `<img>` / `<svg>` 等无法在卡面渲染的块数（>0 时调用方**必须**记账并提示用户）。 */
@@ -291,6 +305,34 @@ interface TextareaState {
   field?: OmpFormTextField;
 }
 
+const MERMAID_CLASS_RE = /(?:^|\s)(?:language-)?mermaid(?:\s|$)/i;
+/** `<card>` 内归为非题干上下文的容器（与上游 `cardTitle` 一致：跳过 list/table/pre/mermaid，只拿文本块当题干）。 */
+const CARD_NON_TEXT_TAGS = new Set(['ul', 'ol', 'table']);
+
+interface DeckState {
+  yes: string;
+  no: string;
+}
+
+interface CardBlock {
+  kind: 'text' | 'context' | 'alt';
+  text: string;
+}
+
+interface CardPreState {
+  text: string;
+  mermaid: boolean;
+}
+
+interface CardState {
+  name: string;
+  yes: string;
+  no: string;
+  blocks: CardBlock[];
+  nonTextStack: string[];
+  pre?: CardPreState;
+}
+
 /**
  * 解析引擎下发的 HTML `<form>`。
  *
@@ -299,6 +341,7 @@ interface TextareaState {
  */
 export function parseOmpFormHtml(html: string): ParsedOmpForm {
   const fields: OmpFormField[] = [];
+  const cards: OmpFormCardField[] = [];
   const hidden: Array<[string, string]> = [];
   const groupIndex = new Map<string, number>();
   let droppedBlocks = 0;
@@ -306,6 +349,8 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
   const rootSection: SectionState = { title: '', context: [] };
   const sections: SectionState[] = [rootSection];
   const currentSection = (): SectionState => sections[sections.length - 1] ?? rootSection;
+  /** 未被字段消费的表单上下文/章节标题，在首张命名 `<card>` 上带出（与上游 `askFieldByField` 的 `intro` 同口径）。 */
+  let pendingDeckIntro: string[] = [];
 
   const labels: LabelFrame[] = [];
   let legendDepth = 0;
@@ -317,11 +362,70 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
   let skipDepth = 0;
   let skipTag = '';
   let blockBuffer = '';
+  const deckStack: DeckState[] = [];
+  let activeCard: CardState | undefined;
+
+  const currentDeck = (): DeckState | undefined => deckStack[deckStack.length - 1];
+
+  const pushCardBlock = (kind: CardBlock['kind'], text: string) => {
+    if (!activeCard || !text) return;
+    activeCard.blocks.push({ kind, text });
+  };
 
   const flushBlockBuffer = () => {
-    const clean = collapseSpaces(blockBuffer);
+    const raw = blockBuffer;
     blockBuffer = '';
-    if (clean) currentSection().context.push(clean);
+    const clean = collapseSpaces(raw);
+    if (!clean) return;
+    if (activeCard) {
+      pushCardBlock(activeCard.nonTextStack.length > 0 ? 'context' : 'text', clean);
+      return;
+    }
+    // `<booldeck>` 内、`<card>` 之外的内容，上游只取 `querySelectorAll('card')`，其余静默丢弃。
+    if (deckStack.length > 0) return;
+    currentSection().context.push(clean);
+    pendingDeckIntro.push(clean);
+  };
+
+  const finishCardPre = () => {
+    if (!activeCard?.pre) return;
+    const { text, mermaid } = activeCard.pre;
+    activeCard.pre = undefined;
+    const cleaned = mermaid ? text.trim() : text.replace(/^\r?\n/, '').trimEnd();
+    if (cleaned) pushCardBlock('context', cleaned);
+  };
+
+  const finishCard = () => {
+    if (!activeCard) return;
+    finishCardPre();
+    flushBlockBuffer();
+    const card = activeCard;
+    activeCard = undefined;
+    labels.length = 0;
+    if (!card.name) {
+      droppedControls += 1;
+      return;
+    }
+    let questionIndex = card.blocks.findIndex((block) => block.kind === 'text');
+    if (questionIndex < 0) {
+      questionIndex = card.blocks.findIndex((block) => block.kind === 'alt');
+    }
+    const question =
+      (questionIndex >= 0 ? card.blocks[questionIndex]?.text : undefined) || nameLabel(card.name) || card.name;
+    const intro = pendingDeckIntro.splice(0);
+    const context = [
+      ...intro,
+      ...card.blocks.flatMap((block, index) => (index === questionIndex ? [] : [block.text])),
+    ];
+    cards.push({
+      kind: 'card',
+      name: card.name,
+      question,
+      context,
+      required: false,
+      yes: card.yes,
+      no: card.no,
+    });
   };
 
   const currentLabelText = (): string => collapseSpaces(labels.map((frame) => frame.text).join(' '));
@@ -393,6 +497,7 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
       ...(input.maxLength === undefined ? {} : { maxLength: input.maxLength }),
       ...(input.pattern === undefined ? {} : { pattern: input.pattern }),
     };
+    pendingDeckIntro = [];
     fields.push(field);
     return field;
   };
@@ -433,6 +538,7 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
       question: currentSection().title,
     });
     groupIndex.set(key, fields.length);
+    pendingDeckIntro = [];
     fields.push(field);
   };
 
@@ -461,6 +567,7 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
       question: currentSection().title || currentLabelText(),
     });
     state.field = field;
+    pendingDeckIntro = [];
     fields.push(field);
     rememberLabelField(field, true);
   };
@@ -550,6 +657,10 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
     if (!frame) return;
     const text = collapseSpaces(frame.text);
     if (!text) return;
+    if (activeCard) {
+      pushCardBlock(activeCard.nonTextStack.length > 0 ? 'context' : 'text', text);
+      return;
+    }
     for (const option of frame.optionPatches) {
       if (!option.label) option.label = text;
     }
@@ -565,6 +676,10 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
   for (const token of tokenizeOmpForm(html)) {
     if (token.kind === 'text') {
       if (skipDepth > 0) continue;
+      if (activeCard?.pre) {
+        activeCard.pre.text += token.text;
+        continue;
+      }
       if (legendDepth > 0) {
         legendText += token.text;
         continue;
@@ -586,19 +701,49 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
       continue;
     }
 
-    const { name: tag, attrs } = token.tag;
+    const { name: tag, attrs, selfClosing } = token.tag;
 
     if (token.close) {
       if (skipDepth > 0) {
         if (tag === skipTag) skipDepth -= 1;
         continue;
       }
+      if (activeCard) {
+        if (tag === 'card') {
+          finishCard();
+          continue;
+        }
+        if (activeCard.pre) {
+          if (tag === 'pre') finishCardPre();
+          continue;
+        }
+        if (tag === 'label') {
+          closeLabel();
+          continue;
+        }
+        if (CARD_NON_TEXT_TAGS.has(tag)) {
+          flushBlockBuffer();
+          const top = activeCard.nonTextStack[activeCard.nonTextStack.length - 1];
+          if (top === tag) activeCard.nonTextStack.pop();
+          continue;
+        }
+        if (BLOCK_TAGS.has(tag) || tag === 'fieldset' || tag === 'legend') {
+          flushBlockBuffer();
+        }
+        continue;
+      }
       switch (tag) {
+        case 'booldeck':
+          if (deckStack.length > 0) deckStack.pop();
+          break;
         case 'legend':
           if (legendDepth > 0) {
             legendDepth -= 1;
             const title = collapseSpaces(legendText);
-            if (title && !currentSection().title) currentSection().title = title;
+            if (title) {
+              if (!currentSection().title) currentSection().title = title;
+              pendingDeckIntro.push(title);
+            }
             legendText = '';
           }
           break;
@@ -629,26 +774,141 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
       continue;
     }
 
-    if (skipDepth > 0) continue;
+    if (skipDepth > 0) {
+      if (!selfClosing && tag === skipTag) skipDepth += 1;
+      continue;
+    }
     if (SKIPPED_CONTENT_TAGS.has(tag)) {
-      skipDepth += 1;
-      skipTag = tag;
+      if (!selfClosing) {
+        skipDepth += 1;
+        skipTag = tag;
+      }
+      continue;
+    }
+
+    if (activeCard) {
+      if (activeCard.pre) {
+        if (tag === 'code' && !activeCard.pre.text.trim() && MERMAID_CLASS_RE.test(attrs.class ?? '')) {
+          activeCard.pre.mermaid = true;
+        } else if (tag === 'br') {
+          activeCard.pre.text += '\n';
+        }
+        continue;
+      }
+      switch (tag) {
+        case 'card':
+        case 'booldeck':
+        case 'select':
+        case 'textarea':
+          // `<card>` 内不许嵌套 `<card>`/`<booldeck>` 或出现控件（上游 `#inCard` 语义）。
+          flushBlockBuffer();
+          if (!selfClosing) {
+            skipDepth += 1;
+            skipTag = tag;
+          }
+          break;
+        case 'input':
+          flushBlockBuffer();
+          break;
+        case 'pre':
+          flushBlockBuffer();
+          if (!selfClosing) {
+            activeCard.pre = {
+              text: '',
+              mermaid: MERMAID_CLASS_RE.test(attrs.class ?? ''),
+            };
+          }
+          break;
+        case 'label':
+          flushBlockBuffer();
+          labels.push({ text: '', optionPatches: [], fieldPatches: [] });
+          break;
+        case 'img': {
+          flushBlockBuffer();
+          const alt = collapseSpaces(attrs.alt ?? '');
+          const frame = labels[labels.length - 1];
+          if (frame) {
+            frame.text += alt;
+          } else {
+            droppedBlocks += 1;
+            if (alt) pushCardBlock('alt', alt);
+          }
+          break;
+        }
+        case 'svg': {
+          flushBlockBuffer();
+          droppedBlocks += 1;
+          const alt = collapseSpaces(attrs['aria-label'] ?? attrs.alt ?? '');
+          if (alt) pushCardBlock('alt', alt);
+          if (!selfClosing) {
+            skipDepth += 1;
+            skipTag = tag;
+          }
+          break;
+        }
+        case 'br': {
+          const frame = labels[labels.length - 1];
+          if (frame) frame.text += ' ';
+          else blockBuffer += ' ';
+          break;
+        }
+        default:
+          if (CARD_NON_TEXT_TAGS.has(tag)) {
+            flushBlockBuffer();
+            if (!selfClosing) activeCard.nonTextStack.push(tag);
+          } else if (BLOCK_TAGS.has(tag) || tag === 'fieldset' || tag === 'legend') {
+            flushBlockBuffer();
+          }
+          break;
+      }
       continue;
     }
 
     switch (tag) {
+      case 'booldeck':
+        flushBlockBuffer();
+        if (!selfClosing) {
+          deckStack.push({
+            yes: collapseSpaces(attrs.yes ?? '') || 'Yes',
+            no: collapseSpaces(attrs.no ?? '') || 'No',
+          });
+        }
+        break;
+      case 'card':
+        if (deckStack.length === 0) break;
+        flushBlockBuffer();
+        labels.length = 0;
+        activeCard = {
+          name: (attrs.name ?? '').trim(),
+          yes: collapseSpaces(attrs.yes ?? '') || currentDeck()?.yes || 'Yes',
+          no: collapseSpaces(attrs.no ?? '') || currentDeck()?.no || 'No',
+          blocks: [],
+          nonTextStack: [],
+        };
+        if (selfClosing) finishCard();
+        break;
       case 'fieldset':
+        if (deckStack.length > 0) break;
         openFieldset();
         break;
       case 'legend':
+        if (deckStack.length > 0) break;
         legendDepth += 1;
         legendText = '';
         break;
       case 'label':
+        if (deckStack.length > 0) break;
         flushBlockBuffer();
         labels.push({ text: '', optionPatches: [], fieldPatches: [] });
         break;
       case 'select':
+        if (deckStack.length > 0) {
+          if (!selfClosing) {
+            skipDepth += 1;
+            skipTag = tag;
+          }
+          break;
+        }
         flushBlockBuffer();
         select = {
           name: (attrs.name ?? '').trim(),
@@ -668,16 +928,25 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
         }
         break;
       case 'textarea':
+        if (deckStack.length > 0) {
+          if (!selfClosing) {
+            skipDepth += 1;
+            skipTag = tag;
+          }
+          break;
+        }
         flushBlockBuffer();
         textarea = { attrs, label: currentLabelText() };
         textareaText = '';
         break;
       case 'input':
+        if (deckStack.length > 0) break;
         flushBlockBuffer();
         if (select) break;
         openInput(attrs);
         break;
       case 'img': {
+        if (deckStack.length > 0) break;
         flushBlockBuffer();
         // `<label>` 内的图片按 alt 当文本；独立图片无法在卡面渲染 → 记账 + 保留 alt 提示。
         const alt = collapseSpaces(attrs.alt ?? '');
@@ -686,15 +955,20 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
           frame.text += alt;
         } else {
           droppedBlocks += 1;
-          if (alt) currentSection().context.push(alt);
+          if (alt) {
+            currentSection().context.push(alt);
+            pendingDeckIntro.push(alt);
+          }
         }
         break;
       }
       case 'svg':
+        if (deckStack.length > 0) break;
         flushBlockBuffer();
         droppedBlocks += 1;
         break;
       case 'br': {
+        if (deckStack.length > 0) break;
         const frame = labels[labels.length - 1];
         if (frame) frame.text += ' ';
         else blockBuffer += ' ';
@@ -706,7 +980,8 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
     }
   }
 
-  // 收尾：未闭合的 select/textarea 也要落字段（浏览器/DOM 解析同样会补全）。
+  // 收尾：未闭合的 select/textarea/card 也要落字段（浏览器/DOM 解析同样会补全）。
+  finishCard();
   finishSelect();
   finishTextarea();
   flushBlockBuffer();
@@ -727,7 +1002,7 @@ export function parseOmpFormHtml(html: string): ParsedOmpForm {
       field.options.length >= 2 && !field.options.some((option) => /^other\b/i.test(option.label));
   }
 
-  return { fields, hidden, droppedBlocks, droppedControls };
+  return { fields, cards, hidden, droppedBlocks, droppedControls };
 }
 
 /** 复选组 / 多选下拉 → 提交数组（与上游 `isArrayChoice` 同口径）。 */
@@ -742,7 +1017,14 @@ export function isOmpFormArrayChoice(field: OmpFormChoiceField): boolean {
 export function ompFormFieldValue(
   field: OmpFormField,
   selection: OmpFormSelection,
-): string | number | string[] | undefined {
+): OmpFormValue | undefined {
+  if (field.kind === 'card') {
+    for (const picked of selection.options ?? []) {
+      if (picked === 'true') return true;
+      if (picked === 'false') return false;
+    }
+    return undefined;
+  }
   if (field.kind === 'text') {
     const note = selection.note ?? '';
     if ((field.type === 'number' || field.type === 'range') && note.trim() !== '') {
@@ -764,12 +1046,10 @@ export function ompFormFieldValue(
 
 /**
  * 无人值守（赛马角色会话）自动作答：回引擎**预选值**（与上游 `defaultFormData` 同口径），
- * 让表单按它自己的默认答案收口。
+ * 让表单按它自己的默认答案收口；`<booldeck>` 卡片没有默认选边，按跳过省略。
  */
-export function ompFormDefaultData(
-  form: ParsedOmpForm,
-): Record<string, string | number | string[]> {
-  const data: Record<string, string | number | string[]> = {};
+export function ompFormDefaultData(form: ParsedOmpForm): Record<string, OmpFormValue> {
+  const data: Record<string, OmpFormValue> = {};
   for (const [name, value] of form.hidden) data[name] = value;
   for (const field of form.fields) {
     if (!field.name) continue;
@@ -778,6 +1058,7 @@ export function ompFormDefaultData(
       if (value !== undefined) data[field.name] = value;
       continue;
     }
+    if (field.kind !== 'choice') continue;
     const checked = field.options.filter((option) => option.checked).map((option) => option.value);
     const value = ompFormFieldValue(field, { options: checked });
     if (value !== undefined) data[field.name] = value;

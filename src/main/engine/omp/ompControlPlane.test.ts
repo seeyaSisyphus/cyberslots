@@ -256,4 +256,54 @@ describe('OmpControlPlane', () => {
     expect(resolvedIds(events)).toContain('sel-withdraw');
     expect(sent).toContainEqual({ type: 'extension_ui_response', id: 'sel-withdraw', cancelled: true });
   });
+
+  it('<booldeck> 表单：按卡出卡（是/否/跳过、支持回退），提交布尔 data 并省略跳过项', () => {
+    const { cp, events, sent, pipeline } = setup();
+    cp.onExtensionUiRequest({
+      type: 'extension_ui_request',
+      id: 'deck-1',
+      method: 'form',
+      html: `<form>
+        <input type="hidden" name="trace" value="t1">
+        <booldeck yes="Approve step" no="Reject step">
+          <card name="first"><p>Keep change A?</p></card>
+          <card name="second" yes="Yes" no="No"><p>Keep change B?</p></card>
+        </booldeck>
+      </form>`,
+    });
+
+    expect(cards(events)).toHaveLength(1);
+    const firstCard = cards(events)[0]!;
+    expect(firstCard.requestId).toBe('deck-1#0');
+    expect(firstCard.allowFreeText).toBe(false);
+    expect(firstCard.options.map((o) => o.optionId)).toEqual(['true', 'false', 'skip']);
+    expect(firstCard.options[0]!.name).toBe('Approve step');
+    expect(firstCard.options[1]!.name).toBe('Reject step');
+
+    cp.answerPermission('deck-1#0', 'true');
+    const secondCard = cards(events)[1]!;
+    expect(secondCard.requestId).toBe('deck-1#1');
+    expect(secondCard.canBack).toBe(true);
+
+    // 跳过第二张卡 → omitted from data；第一张卡按布尔 true 提交
+    cp.answerPermission('deck-1#1', 'skip');
+    expect(pipeline.question.pendingCount()).toBe(0);
+    expect(sent).toContainEqual({
+      type: 'extension_ui_response',
+      id: 'deck-1',
+      data: { trace: 't1', first: true },
+    });
+  });
+
+  it('<booldeck> 卡片取消整单 → 回 { cancelled: true }', () => {
+    const { cp, sent } = setup();
+    cp.onExtensionUiRequest({
+      type: 'extension_ui_request',
+      id: 'deck-cancel',
+      method: 'form',
+      html: `<form><booldeck><card name="a"><p>Proceed?</p></card></booldeck></form>`,
+    });
+    cp.answerPermission('deck-cancel#0', undefined);
+    expect(sent).toContainEqual({ type: 'extension_ui_response', id: 'deck-cancel', cancelled: true });
+  });
 });

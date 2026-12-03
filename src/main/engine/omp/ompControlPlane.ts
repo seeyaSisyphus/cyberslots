@@ -49,6 +49,7 @@ import { extractOmpControlPlaneArgs } from './dialect/wireParse';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { ompAudit } from './identity';
 import {
+  type OmpFormValue,
   isOmpFormArrayChoice,
   ompFormDefaultData,
   ompFormFieldValue,
@@ -746,8 +747,9 @@ export class OmpControlPlane {
       return;
     }
     const parsed = parseOmpFormHtml(html);
-    if (parsed.fields.length === 0) {
-      // 一个可作答字段都没有（模型写了非法表单）：退出提问，由引擎把取消交回模型。
+    const steps = [...parsed.fields, ...parsed.cards];
+    if (steps.length === 0) {
+      // 一个可作答字段/卡片都没有（模型写了非法表单）：退出提问，由引擎把取消交回模型。
       ompAudit('parse-error', 'form-without-fields', frame);
       this.respondUi(id, { cancelled: true });
       return;
@@ -768,7 +770,7 @@ export class OmpControlPlane {
     if (this.host.getUnattended()) {
       log.info('engine.omp', 'unattended: auto-answering HTML form with its defaults', {
         requestId: id,
-        fields: parsed.fields.length,
+        fields: steps.length,
       });
       this.respondUi(id, { data: ompFormDefaultData(parsed) });
       return;
@@ -776,7 +778,7 @@ export class OmpControlPlane {
     const flow: OmpFormFlow = {
       kind: 'form',
       uiId: id,
-      questions: parsed.fields,
+      questions: steps,
       step: 0,
       droppedBlocks: parsed.droppedBlocks,
       droppedControls: parsed.droppedControls,
@@ -791,16 +793,31 @@ export class OmpControlPlane {
     if (!field) return;
     flow.step = idx;
     const requestId = `${flow.uiId}#${idx}`;
-    const fieldOptions = field.kind === 'choice' ? field.options : [];
-    const options: PermissionOptionView[] = fieldOptions.map((option) => ({
-      optionId: option.value,
-      name: option.label,
-      kind: 'allow_once',
-    }));
+    const options: PermissionOptionView[] =
+      field.kind === 'choice'
+        ? field.options.map((option) => ({
+            optionId: option.value,
+            name: option.label,
+            kind: 'allow_once',
+          }))
+        : field.kind === 'card'
+          ? [
+              {
+                optionId: 'true',
+                name: field.yes === 'Yes' ? L('是', 'Yes') : field.yes,
+                kind: 'allow_once',
+              },
+              {
+                optionId: 'false',
+                name: field.no === 'No' ? L('否', 'No') : field.no,
+                kind: 'allow_once',
+              },
+            ]
+          : [];
     // 必填项不给「跳过」：引擎对 required 是硬校验（`fieldError` 抛错），
     // 递上空值会让整张提问卡失败；用户仍可用卡面关闭（= 取消整表单）。
     // 选项值恰好等于 `skip` 哨兵时不加跳过项（否则真实选项会被当哨兵过滤掉）。
-    if (!field.required && !fieldOptions.some((option) => option.value === SKIP_OPTION_ID)) {
+    if (!field.required && !options.some((option) => option.optionId === SKIP_OPTION_ID)) {
       options.push({ optionId: SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
     }
     const opened = this.questions.openStep(requestId, flow.uiId, flow, idx, {
@@ -845,7 +862,7 @@ export class OmpControlPlane {
       requestId,
       ...(field.kind === 'choice' && isOmpFormArrayChoice(field) ? { multiSelect: true } : {}),
       ...(idx > 0 ? { canBack: true } : {}),
-      allowFreeText: field.kind === 'text' || field.other,
+      allowFreeText: field.kind === 'text' || (field.kind === 'choice' && field.other),
       // 合法「返回上一题」= true；普通 requested 省略该键。
       ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${field.question}`,
@@ -928,7 +945,7 @@ export class OmpControlPlane {
   private finishFormFlow(flow: OmpFormFlow): void {
     // 与引擎同口径（上游 `requestRpcFormDialog` → `data`）：hidden 先铺底，
     // **无名控件不产生键**，字段值覆盖同名 hidden。
-    const data: Record<string, string | number | string[]> = {};
+    const data: Record<string, OmpFormValue> = {};
     for (const [name, value] of flow.hidden) data[name] = value;
     for (const [idx, field] of flow.questions.entries()) {
       if (!field.name) continue;
@@ -1153,7 +1170,7 @@ export class OmpControlPlane {
       | { value?: string; cancelled?: boolean }
       | { confirmed?: boolean; cancelled?: boolean }
       | { answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }> }
-      | { data: Record<string, string | number | string[]> },
+      | { data: Record<string, OmpFormValue> },
   ): void {
     this.respondUiLike({ type: 'extension_ui_response', id, ...response });
   }
