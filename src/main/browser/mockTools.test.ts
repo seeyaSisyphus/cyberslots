@@ -29,7 +29,9 @@ import {
 } from "./mockTools";
 import {
   MOCK_ROUTE_LIMITS,
+  mockRouteGateReason,
   parseMockRouteArgs,
+  summarizeMockRouteArgs,
   validateMockRouteArgs,
   type MockRouteBucket,
 } from "./mockRouteSpec";
@@ -1096,5 +1098,109 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
       rmSync(ws, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it("Windows 反馈 #3：同 URL 下带 requestBodyContains 的具体规则恒优先于通用规则（含 batch 顺序与覆盖重注册），且 batch 中 times 生效并回显", async () => {
+    const { fake, page, ref } = harness("specificity-and-batch-times");
+
+    // 1) batch 中先放具体规则（times:1 + requestBodyContains），后放同 URL 通用规则：
+    //    具体规则必须优先命中 1 次并扣减 remainingTimes→0，第二次同请求再落回通用规则！
+    const batchRes = await register(page, ref, {
+      batch: [
+        {
+          ruleId: "detail-once",
+          urlPattern: "/api/schedule/rpc",
+          requestBodyContains: '"action":"getDetail"',
+          times: 1,
+          body: '{"kind":"detail-once"}',
+        },
+        {
+          ruleId: "calendar-generic",
+          urlPattern: "/api/schedule/rpc",
+          body: '{"kind":"calendar-stats"}',
+        },
+      ],
+    });
+    expect(batchRes.isError).toBeUndefined();
+    const batchJson = JSON.parse(textOf(batchRes)) as {
+      completed: number;
+      results: Array<{ ruleId: string; times?: number; remainingTimes?: number; specificity: number }>;
+    };
+    expect(batchJson.completed).toBe(2);
+    expect(batchJson.results[0]).toMatchObject({ ruleId: "detail-once", times: 1, remainingTimes: 1 });
+    expect(batchJson.results[0]!.specificity).toBeGreaterThan(batchJson.results[1]!.specificity);
+
+    // 首次详情请求：命中更具体的 detail-once（而非后注册的 calendar-generic）
+    const firstDetail = await dispatch(fake, {
+      url: "https://example.com/api/schedule/rpc",
+      method: "POST",
+      postData: '{"action":"getDetail","id":42}',
+    });
+    expect(firstDetail.calls.fulfill[0]?.body).toBe('{"kind":"detail-once"}');
+    expect(ref.mockHits?.at(-1)?.ruleId).toBe("detail-once");
+
+    // 统计请求：不满足 detail-once 的 bodyContains → 命中 calendar-generic
+    const stats = await dispatch(fake, {
+      url: "https://example.com/api/schedule/rpc",
+      method: "POST",
+      postData: '{"action":"getStats"}',
+    });
+    expect(stats.calls.fulfill[0]?.body).toBe('{"kind":"calendar-stats"}');
+    expect(ref.mockHits?.at(-1)?.ruleId).toBe("calendar-generic");
+
+    // 第二次详情请求：detail-once 的 times:1 已用尽并自动禁用 → 落回 calendar-generic
+    const secondDetail = await dispatch(fake, {
+      url: "https://example.com/api/schedule/rpc",
+      method: "POST",
+      postData: '{"action":"getDetail","id":42}',
+    });
+    expect(secondDetail.calls.fulfill[0]?.body).toBe('{"kind":"calendar-stats"}');
+    expect(ref.mockHits?.at(-1)?.ruleId).toBe("calendar-generic");
+
+    // 2) 先注册具体规则再覆盖重注册通用规则（或单独后注册通用规则）：具体规则依然胜出
+    await register(page, ref, {
+      ruleId: "detail-always",
+      urlPattern: "/api/schedule/rpc",
+      requestBodyContains: '"action":"getDetail"',
+      body: '{"kind":"detail-always"}',
+    });
+    await register(page, ref, {
+      ruleId: "calendar-generic",
+      urlPattern: "/api/schedule/rpc",
+      body: '{"kind":"calendar-stats-v2"}',
+    });
+    const detailAgain = await dispatch(fake, {
+      url: "https://example.com/api/schedule/rpc",
+      method: "POST",
+      postData: '{"action":"getDetail","id":99}',
+    });
+    expect(detailAgain.calls.fulfill[0]?.body).toBe('{"kind":"detail-always"}');
+
+    // list_mocks 回显 specificity
+    const listed = JSON.parse(textOf(await runMockTool("s1", ref, page, "list_mocks", {}, () => true))) as {
+      mocks: Array<{ ruleId: string; specificity: number }>;
+    };
+    const detailEntry = listed.mocks.find((m) => m.ruleId === "detail-always")!;
+    const genericEntry = listed.mocks.find((m) => m.ruleId === "calendar-generic")!;
+    expect(detailEntry.specificity).toBeGreaterThan(genericEntry.specificity);
+
+    // Review 回归：batch > 5 摘要与门禁不再截断第 6 条起的 pattern / fetchReal / Set-Cookie 披露
+    const sixBatch = {
+      batch: [
+        { urlPattern: "/r1", method: "GET", fetchReal: true, body: "1" },
+        { urlPattern: "/r2", body: "2" },
+        { urlPattern: "/r3", body: "3" },
+        { urlPattern: "/r4", body: "4" },
+        { urlPattern: "/r5", body: "5" },
+        { urlPattern: "/r6", method: "POST", fetchReal: true, headers: { "Set-Cookie": "sid=abc" }, body: "6" },
+      ],
+    };
+    const sum = summarizeMockRouteArgs(sixBatch);
+    expect(sum).toContain("/r1");
+    expect(sum).toContain("/r6");
+    const reason = mockRouteGateReason(sixBatch);
+    expect(reason).toContain("第 1 条");
+    expect(reason).toContain("第 6 条");
+    expect(reason).toContain("Set-Cookie");
   });
 });

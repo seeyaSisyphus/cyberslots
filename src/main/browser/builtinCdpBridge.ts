@@ -40,7 +40,8 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
-import { CdpSessionLedger } from './cdpSessionLedger';
+import { SAFE_CAPTURE_ERROR_CODES, STRUCTURED_CAPTURE_ERROR_RE } from '../util/captureSurfacePolicy';
+import { CdpSessionLedger, rollbackCommandsForSingle } from './cdpSessionLedger';
 
 /** 桥暴露的单个 CDP 目标 = 某会话内置浏览器的活动 tab（targetId 稳定绑定当前主 frame）。 */
 export interface BuiltinBridgeTarget {
@@ -94,8 +95,8 @@ export interface BuiltinBridgeBackend {
   sendCdp(webContentsId: number, method: string, params: Record<string, unknown>, targetSessionId?: string): Promise<unknown>;
   /** 订阅目标 tab 的 CDP 事件流；返回摘订阅函数。 */
   onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void;
-  /** 查询宿主已缓存的页面级 Runtime 执行上下文；非空时跳过破坏性的 Runtime.disable。 */
-  getExecutionContexts?(webContentsId: number): BuiltinExecutionContext[];
+  /** 查询宿主已缓存的页面级/OOPIF Runtime 执行上下文；非空时跳过破坏性的 Runtime.disable。 */
+  getExecutionContexts?(webContentsId: number, targetSessionId?: string): BuiltinExecutionContext[];
   /** 列出当前已附着的 OOPIF iframe 子目标（严格不含 worker / service_worker，契约 209③）。 */
   listOopifTargets?(webContentsId: number): BuiltinOopifTargetInfo[];
   /** 订阅 OOPIF iframe 子目标生命周期与子目标 CDP 事件。 */
@@ -212,10 +213,14 @@ interface BridgeSession {
   oopifTargetId?: string;
   oopifUrl?: string;
   oopifTitle?: string;
+  /** 本虚拟会话已下发过的 executionContextId 集合（用于 Runtime.enable 缓存重放去重）。 */
+  emittedCtxIds?: Set<number>;
 }
 
 /** 单条 playwright WS 连接的完整协议状态。 */
 class BridgeConn {
+  private static nextConnId = 0;
+  private readonly connId = ++BridgeConn.nextConnId;
   private readonly sessions = new Map<string, BridgeSession>();
   /** 在途 RPC（id → 记录）：保证每个 id 恰好一个终态帧，且超时/关停有出口。 */
   private readonly pending = new Map<number, PendingRpc>();
@@ -270,7 +275,11 @@ class BridgeConn {
   /** 目标集变化（bridge.notifyTargetsChanged 扇出）：新目标 auto-attach、消失目标 detach。 */
   onTargets(added: BuiltinBridgeTarget[], removed: BuiltinBridgeTarget[], infoChanged: BuiltinBridgeTarget[]): void {
     if (!this.accepting) return;
+    const liveWcs = new Set(this.bridge.currentTargets().map((t) => t.webContentsId));
     for (const t of removed) {
+      if (!liveWcs.has(t.webContentsId)) {
+        this.bridge.clearScreencastsForWc(t.webContentsId);
+      }
       // auto-attach 的页面会话：先结算在途命令（Target closed），再发 detachedFromTarget
       // （playwright 据此关闭 Page 对象；不结算会让该页的在途 evaluate 挂到超时）。
       const autoSesId = this.autoAttached.get(t.targetId);
@@ -354,13 +363,7 @@ class BridgeConn {
     const targets = this.bridge.currentTargets();
     for (const ses of this.sessions.values()) {
       const target = ses.targetId ? targets.find((t) => t.targetId === ses.targetId) : undefined;
-      if (target) {
-        void this.stateLedger.rollbackSession(ses.id, (m, p) =>
-          this.bridge.forward(target.webContentsId, m, p, ses.oopifTargetSessionId),
-        );
-      } else {
-        this.stateLedger.takeRollbackCommands(ses.id);
-      }
+      this.rollbackBridgeSession(ses, target, true);
       ses.unsub?.();
       ses.unsubOopif?.();
     }
@@ -469,6 +472,9 @@ class BridgeConn {
       );
       return;
     }
+    if (method === 'Runtime.enable') {
+      return this.forwardRuntimeEnable(ses, target, id, params, ses.oopifTargetSessionId);
+    }
     if (method === 'Target.closeTarget') {
       this.respond(id, { success: false }, undefined, ses.id);
       return;
@@ -478,14 +484,7 @@ class BridgeConn {
       return;
     }
     try {
-      const result = await this.bridge.forward(
-        target.webContentsId,
-        method,
-        params,
-        ses.oopifTargetSessionId,
-      );
-      this.stateLedger.recordCommand(ses.id, method, params);
-      this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+      await this.forwardTrackedCommand(ses, target, id, method, params, ses.oopifTargetSessionId);
     } catch {
       log.warn('browser.host', 'cdp oopif command failed', { method });
       this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
@@ -529,32 +528,7 @@ class BridgeConn {
       return;
     }
     if (method === 'Runtime.enable') {
-      // 若宿主 ExecutionContextCache 已缓存现存执行上下文，则只发 Runtime.enable 并将缓存的
-      // executionContextCreated 合成重放给本会话，避免 Runtime.disable 破坏正在进行的异步上下文；
-      // 仅当缓存为空时回落旧的 disable/enable 弹跳以保证无缓存场景下首次评估仍不挂起。
-      try {
-        const cached = this.bridge.executionContexts(target.webContentsId);
-        if (cached.length > 0) {
-          const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
-          for (const ctx of cached) {
-            if (this.sendable) {
-              this.send({
-                method: 'Runtime.executionContextCreated',
-                params: { context: ctx },
-                sessionId: ses.id,
-              });
-            }
-          }
-          this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-        } else {
-          await this.bridge.forward(target.webContentsId, 'Runtime.disable', {});
-          const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
-          this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-        }
-      } catch (err) {
-        this.respondForwardError(id, ses.id, 'Runtime.enable', err);
-      }
-      return;
+      return this.forwardRuntimeEnable(ses, target, id, params);
     }
     if (method === 'Page.captureScreenshot') {
       // 截图统一由宿主按 target 采集；禁止回退到无法证明内容归属的宿主桌面截屏。
@@ -563,13 +537,15 @@ class BridgeConn {
         const quality = typeof params.quality === 'number' ? params.quality : (format === 'webp' ? 80 : 50);
         const clip = params.clip !== undefined ? parseCaptureClip(params.clip) : undefined;
         const captureBeyondViewport = params.captureBeyondViewport === true;
+        const fullPage = params.__csFullPage === true;
         const fromSurface = typeof params.fromSurface === 'boolean' ? params.fromSurface : undefined;
-        const data = format || clip || captureBeyondViewport || fromSurface !== undefined
+        const data = format || clip || captureBeyondViewport || fullPage || fromSurface !== undefined
           ? await this.bridge.capture(target.webContentsId, {
               ...(format !== 'png' ? { quality } : {}),
               ...(format ? { format } : {}),
               ...(clip ? { clip } : {}),
               ...(captureBeyondViewport ? { captureBeyondViewport: true } : {}),
+              ...(fullPage ? { fullPage: true } : {}),
               ...(fromSurface !== undefined ? { fromSurface } : {}),
             })
           : await this.bridge.capture(target.webContentsId, quality);
@@ -582,11 +558,143 @@ class BridgeConn {
       return;
     }
     try {
-      const result = await this.bridge.forward(target.webContentsId, method, params);
-      this.stateLedger.recordCommand(ses.id, method, params);
-      this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+      await this.forwardTrackedCommand(ses, target, id, method, params);
     } catch (err) {
       this.respondForwardError(id, ses.id, method, err);
+    }
+  }
+
+  private screencastKey(sessionId: string): string {
+    return `${this.connId}:${sessionId}`;
+  }
+
+  private async forwardTrackedCommand(
+    ses: BridgeSession,
+    target: BuiltinBridgeTarget,
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<void> {
+    const key = this.screencastKey(ses.id);
+    if (!targetSessionId && method === 'Page.stopScreencast') {
+      const stillHeld = this.bridge.releaseScreencastAndCheckHeld(target.webContentsId, key);
+      if (stillHeld) {
+        this.stateLedger.recordCommand(ses.id, method, params);
+        this.respond(id, {}, undefined, ses.id);
+        return;
+      }
+    }
+    const result = await this.bridge.forward(target.webContentsId, method, params, targetSessionId);
+    if (!this.accepting || !this.sessions.has(ses.id)) {
+      const lateCmds = rollbackCommandsForSingle(method, params);
+      for (const cmd of lateCmds) {
+        if (
+          cmd.method === 'Page.stopScreencast' &&
+          !targetSessionId &&
+          this.bridge.hasActiveScreencast(target.webContentsId)
+        ) {
+          continue;
+        }
+        void withTimeout(
+          this.bridge.forward(target.webContentsId, cmd.method, cmd.params, targetSessionId),
+          1_500,
+          `${cmd.method} late rollback timeout`,
+        ).catch(() => undefined);
+      }
+      return;
+    }
+    if (!targetSessionId && method === 'Page.startScreencast') {
+      this.bridge.markScreencastActive(target.webContentsId, key);
+    }
+    if (method === 'Runtime.disable') {
+      ses.emittedCtxIds?.clear();
+    }
+    this.stateLedger.recordCommand(ses.id, method, params);
+    this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+  }
+
+  private rollbackBridgeSession(
+    ses: BridgeSession,
+    target: BuiltinBridgeTarget | undefined,
+    forwardRollback: boolean,
+  ): void {
+    const key = this.screencastKey(ses.id);
+    if (!forwardRollback || !target) {
+      this.stateLedger.takeRollbackCommands(ses.id);
+      if (!ses.oopifTargetSessionId) {
+        if (target) this.bridge.releaseScreencastAndCheckHeld(target.webContentsId, key);
+        else this.bridge.clearScreencastKey(key);
+      }
+      return;
+    }
+    void this.stateLedger.rollbackSession(ses.id, (m, p) => {
+      if (m === 'Page.stopScreencast' && !ses.oopifTargetSessionId) {
+        if (this.bridge.releaseScreencastAndCheckHeld(target.webContentsId, key)) {
+          return Promise.resolve({});
+        }
+      }
+      return this.bridge.forward(target.webContentsId, m, p, ses.oopifTargetSessionId);
+    });
+  }
+
+  private emitSessionEvent(ses: BridgeSession, method: string, params: unknown): void {
+    if (!this.sendable || !this.sessions.has(ses.id)) return;
+    if (method === 'Runtime.executionContextCreated') {
+      const ctxId = (params as { context?: { id?: unknown } } | undefined)?.context?.id;
+      if (typeof ctxId === 'number') {
+        if (ses.emittedCtxIds?.has(ctxId)) return;
+        (ses.emittedCtxIds ??= new Set()).add(ctxId);
+      }
+    } else if (method === 'Runtime.executionContextDestroyed') {
+      const ctxId = (params as { executionContextId?: unknown } | undefined)?.executionContextId;
+      if (typeof ctxId === 'number') ses.emittedCtxIds?.delete(ctxId);
+    } else if (method === 'Runtime.executionContextsCleared') {
+      ses.emittedCtxIds?.clear();
+    }
+    this.send({ method, params, sessionId: ses.id });
+  }
+
+  private async forwardRuntimeEnable(
+    ses: BridgeSession,
+    target: BuiltinBridgeTarget,
+    id: number,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<void> {
+    // 若宿主 ExecutionContextCache 已缓存现存执行上下文，只发 Runtime.enable 并合成重放 executionContextCreated，
+    // 避免 Runtime.disable 破坏页面或 OOPIF 在途异步上下文；OOPIF 空缓存时也不下发破坏性 disable。
+    try {
+      const cached = this.bridge.executionContexts(target.webContentsId, targetSessionId);
+      if (cached.length > 0) {
+        const result = await this.bridge.forward(
+          target.webContentsId,
+          'Runtime.enable',
+          params,
+          targetSessionId,
+        );
+        if (!this.accepting || !this.sessions.has(ses.id)) return;
+        const latest = this.bridge.executionContexts(target.webContentsId, targetSessionId);
+        for (const ctx of latest) {
+          this.emitSessionEvent(ses, 'Runtime.executionContextCreated', { context: ctx });
+        }
+        this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+      } else {
+        if (!targetSessionId) {
+          await this.bridge.forward(target.webContentsId, 'Runtime.disable', {});
+          if (!this.accepting || !this.sessions.has(ses.id)) return;
+        }
+        const result = await this.bridge.forward(
+          target.webContentsId,
+          'Runtime.enable',
+          params,
+          targetSessionId,
+        );
+        if (!this.accepting || !this.sessions.has(ses.id)) return;
+        this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+      }
+    } catch (err) {
+      this.respondForwardError(id, ses.id, 'Runtime.enable', err);
     }
   }
 
@@ -611,11 +719,16 @@ class BridgeConn {
     return ses;
   }
 
-  /** 挂接目标：建 page 会话 + 订阅事件扇出；announce=true 时向 root 发 attachedToTarget。 */
+  /** 挂接目标：建 page 会话 + 订阅事件扇出；announce=true 时向 root 发 attachedToTarget（幂等去重，防重复广播拖垮 Playwright）。 */
   private attachTarget(target: BuiltinBridgeTarget, parentId: string | undefined, announce = true): BridgeSession {
+    if (announce) {
+      const existingId = this.autoAttached.get(target.targetId);
+      const existing = existingId ? this.sessions.get(existingId) : undefined;
+      if (existing) return existing;
+    }
     const ses = this.newSession('page', target.targetId, parentId);
     ses.unsub = this.bridge.subscribe(target.webContentsId, (method, params) => {
-      if (this.sendable) this.send({ method, params, sessionId: ses.id });
+      this.emitSessionEvent(ses, method, params);
     });
     if (announce) {
       this.autoAttached.set(target.targetId, ses.id);
@@ -683,7 +796,7 @@ class BridgeConn {
         child.parentId === parent.id &&
         child.oopifTargetSessionId === ev.targetSessionId
       ) {
-        this.send({ method: ev.method, params: ev.params, sessionId: child.id });
+        this.emitSessionEvent(child, ev.method, ev.params);
         break;
       }
     }
@@ -701,15 +814,10 @@ class BridgeConn {
     ses.unsubOopif?.();
     if (reason !== ERR_TARGET_CLOSED && ses.targetId) {
       const target = this.bridge.currentTargets().find((t) => t.targetId === ses.targetId);
-      if (target) {
-        void this.stateLedger.rollbackSession(sessionId, (m, p) =>
-          this.bridge.forward(target.webContentsId, m, p, ses.oopifTargetSessionId),
-        );
-      } else {
-        this.stateLedger.takeRollbackCommands(sessionId);
-      }
+      this.rollbackBridgeSession(ses, target, true);
     } else {
-      this.stateLedger.takeRollbackCommands(sessionId);
+      const target = ses.targetId ? this.bridge.currentTargets().find((t) => t.targetId === ses.targetId) : undefined;
+      this.rollbackBridgeSession(ses, target, false);
     }
     this.sessions.delete(sessionId);
     if (ses.targetId && this.autoAttached.get(ses.targetId) === sessionId) this.autoAttached.delete(ses.targetId);
@@ -787,8 +895,46 @@ export class BuiltinCdpBridge {
   /** 监听套接字的全部 TCP 连接（含尚未完成升级的裸 socket）：stop 收尾兜底销毁，
    *  保证「stop 返回即无活动残留」不依赖 wss 是否认得这条连接。 */
   private readonly sockets = new Set<Socket>();
+  /** 共享 tab（webContentsId）当前正在推流的虚拟会话 key 集合（多会话共用时不误停）。 */
+  private readonly activeScreencasts = new Map<number, Set<string>>();
 
   constructor(private readonly backend: BuiltinBridgeBackend) {}
+
+  markScreencastActive(webContentsId: number, sessionKey: string): void {
+    let set = this.activeScreencasts.get(webContentsId);
+    if (!set) {
+      set = new Set();
+      this.activeScreencasts.set(webContentsId, set);
+    }
+    set.add(sessionKey);
+  }
+
+  releaseScreencastAndCheckHeld(webContentsId: number, sessionKey: string): boolean {
+    const set = this.activeScreencasts.get(webContentsId);
+    if (!set) return false;
+    set.delete(sessionKey);
+    if (set.size === 0) {
+      this.activeScreencasts.delete(webContentsId);
+      return false;
+    }
+    return true;
+  }
+
+  hasActiveScreencast(webContentsId: number): boolean {
+    return (this.activeScreencasts.get(webContentsId)?.size ?? 0) > 0;
+  }
+
+  clearScreencastsForWc(webContentsId: number): void {
+    this.activeScreencasts.delete(webContentsId);
+  }
+
+  clearScreencastKey(sessionKey: string): void {
+    for (const [wcId, set] of this.activeScreencasts) {
+      if (set.delete(sessionKey) && set.size === 0) {
+        this.activeScreencasts.delete(wcId);
+      }
+    }
+  }
 
   /** 浏览器对外 UA（转发 backend）—— 供 Browser.getVersion 应答与页面侧同一身份。 */
   userAgent(): string {
@@ -819,8 +965,8 @@ export class BuiltinCdpBridge {
     return this.backend.onCdpEvent(webContentsId, cb);
   }
 
-  executionContexts(webContentsId: number): BuiltinExecutionContext[] {
-    return this.backend.getExecutionContexts?.(webContentsId) ?? [];
+  executionContexts(webContentsId: number, targetSessionId?: string): BuiltinExecutionContext[] {
+    return this.backend.getExecutionContexts?.(webContentsId, targetSessionId) ?? [];
   }
 
   listOopifTargets(webContentsId: number): BuiltinOopifTargetInfo[] {
@@ -1072,18 +1218,10 @@ function versionPayload(userAgent: string): Record<string, unknown> {
   };
 }
 
-const SAFE_CAPTURE_ERROR_CODES = new Set([
-  'NO_SURFACE',
-  'ZERO_VIEWPORT',
-  'CAPTURE_TIMEOUT',
-  'CAPTURE_EMPTY',
-  'INVALID_CLIP',
-]);
-
 function captureErrorCode(err: unknown): string | undefined {
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  const code = msg.split(':', 1)[0]?.trim() ?? '';
-  return SAFE_CAPTURE_ERROR_CODES.has(code) ? code : undefined;
+  const m = STRUCTURED_CAPTURE_ERROR_RE.exec(msg);
+  return m && SAFE_CAPTURE_ERROR_CODES.has(m[0]) ? m[0] : undefined;
 }
 
 function parseCaptureClip(raw: unknown): { x: number; y: number; width: number; height: number; scale?: number } {

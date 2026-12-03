@@ -39,6 +39,7 @@ const closeAgentTabs = vi.fn();
 const agentMountZeroBounds = vi.fn();
 const agentSetBackgroundViewport = vi.fn();
 const agentActivateTab = vi.fn();
+const agentTabQuota = vi.fn();
 
 vi.mock("./hostFactory", () => ({
   createBrowserHost: vi.fn(() => ({
@@ -57,6 +58,7 @@ vi.mock("./hostFactory", () => ({
     agentMountZeroBounds,
     agentSetBackgroundViewport,
     agentActivateTab,
+    agentTabQuota,
   })),
 }));
 
@@ -84,7 +86,10 @@ function textOf(res: { content: Array<{ type: string; text?: string }> }): strin
   return first?.type === "text" ? (first.text ?? "") : "";
 }
 
-function createBuiltinService(wsRoot = "") {
+function createBuiltinService(
+  wsRoot = "",
+  cdpOverride?: (method: string, params?: unknown) => Promise<unknown> | undefined,
+) {
   const store = {
     get: () => ({
       browserUse: {
@@ -112,6 +117,8 @@ function createBuiltinService(wsRoot = "") {
       return {
         send: async (method: string, params?: unknown) => {
           cdpSent.push({ tag: p.tag, method, params });
+          const custom = cdpOverride?.(method, params);
+          if (custom !== undefined) return custom;
           if (method === "Page.addScriptToEvaluateOnNewDocument") {
             return { identifier: "init-bvt-1" };
           }
@@ -501,5 +508,330 @@ describe("BVT 实测问题单端到端回归（#3 / #4 / #5 / #6 / #7 / #9 / #10
     expect(netDenied.isError).toBe(true);
     expect(textOf(netDenied)).toContain("includeBody=false");
     expect(textOf(netDenied)).toContain("devtoolsWhitelist");
+  });
+
+  it("Windows 反馈 #4 端到端：snapshot 超过 40KB 截断后，find 仍通过 lastSnapshotFullText 命中截断区域之后的节点", async () => {
+    const checkboxes = Array.from({ length: 650 }, (_, i) => ({
+      nodeId: String(i + 2),
+      role: { value: "checkbox" },
+      name: { value: `日程人员-${String(i).padStart(3, "0")}-${"z".repeat(45)}` },
+      backendDOMNodeId: 200 + i,
+    }));
+    const { svc, addPage } = createBuiltinService("", (method) => {
+      if (method === "Page.getFrameTree") {
+        return Promise.resolve({ frameTree: { frame: { id: "F1", loaderId: "L1" }, childFrames: [] } });
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return Promise.resolve({
+          nodes: [
+            {
+              nodeId: "1",
+              role: { value: "RootWebArea" },
+              name: { value: "新增日程弹窗" },
+              childIds: checkboxes.map((c) => c.nodeId),
+              backendDOMNodeId: 1,
+            },
+            ...checkboxes,
+          ],
+        });
+      }
+      return undefined;
+    });
+    const p1 = addPage(
+      new FakePage("target-big-snap", {
+        url: "http://localhost:5173/schedule",
+        goto: "navigate",
+        evaluate: () => true,
+      }),
+    );
+    agentListTabs.mockReturnValue([
+      {
+        targetId: "target-big-snap",
+        tabId: "tab-big-snap",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 52,
+        url: p1.currentUrl,
+        title: "Schedule",
+        owner: "agent",
+        active: true,
+        visible: false,
+      },
+    ]);
+
+    const snap = await svc.execute("s1", "snapshot", {});
+    expect(snap.isError).toBeUndefined();
+    const snapText = textOf(snap);
+    expect(snapText).toContain("nextOffset=");
+    expect(snapText).not.toContain("日程人员-649");
+
+    const found = await svc.execute("s1", "find", { query: "日程人员-649" });
+    expect(found.isError).toBeUndefined();
+    expect(textOf(found)).toContain("日程人员-649");
+    expect(textOf(found)).toContain('RootWebArea "新增日程弹窗"');
+  });
+
+  it("S-4/S-5/S-7/S-10 端到端：stale target 不覆盖前次快照、scroll_page({ selector, trusted:true }) 走真实滚轮、list_pages/select_page/new_page/navigate_page/set_viewport 增强", async () => {
+    const { svc, addPage } = createBuiltinService("", (method) => {
+      if (method === "Page.getFrameTree") {
+        return Promise.resolve({ frameTree: { frame: { id: "F1", loaderId: "L1" }, childFrames: [] } });
+      }
+      if (method === "Accessibility.getFullAXTree") {
+        return Promise.resolve({
+          nodes: [
+            { nodeId: "1", role: { value: "RootWebArea" }, name: { value: "Orders" }, childIds: ["2"], backendDOMNodeId: 1 },
+            { nodeId: "2", role: { value: "button" }, name: { value: "SubmitOrder" }, backendDOMNodeId: 201 },
+          ],
+        });
+      }
+      return undefined;
+    });
+    const moveSpy = vi.fn(async () => undefined);
+    const wheelSpy = vi.fn(async () => undefined);
+    let reloadCount = 0;
+    let initMarkerSet = false;
+    const pAgent = addPage(
+      new FakePage("target-s1", {
+        url: "http://localhost:5173/orders",
+        evaluate: async (fn) => {
+          const src = String(fn);
+          if (src.includes("__csInit_")) return initMarkerSet;
+          if (src.includes("getBoundingClientRect") && src.includes(".drawer-body")) {
+            return {
+              ok: true,
+              inViewport: true,
+              cx: 400,
+              cy: 300,
+              before: { left: 0, top: 0 },
+              clientWidth: 600,
+              clientHeight: 400,
+              scrollWidth: 600,
+              scrollHeight: 1600,
+            };
+          }
+          if (src.includes("requestAnimationFrame") && src.includes(".drawer-body")) {
+            return {
+              after: { left: 0, top: 300 },
+              clientWidth: 600,
+              clientHeight: 400,
+              scrollWidth: 600,
+              scrollHeight: 1600,
+            };
+          }
+          if (src.includes("getElementsByTagName")) {
+            return {
+              pageVisible: false,
+              documentVisible: false,
+              innerWidth: 1280,
+              innerHeight: 720,
+              devicePixelRatio: 1,
+              readyState: "complete",
+              url: pAgent.currentUrl,
+              domNodeCount: 10,
+              bodyTextLength: 50,
+              domSignature: "10:50:Orders",
+            };
+          }
+          return true;
+        },
+      }),
+    );
+    pAgent.mouse.move = moveSpy;
+    pAgent.mouse.wheel = wheelSpy;
+    (pAgent as unknown as { reload: () => Promise<null> }).reload = async () => {
+      reloadCount++;
+      initMarkerSet = true;
+      return null;
+    };
+    addPage(
+      new FakePage("target-user", {
+        url: "chrome-error://chromewebdata/",
+        evaluate: () => true,
+      }),
+    );
+    agentListTabs.mockReturnValue([
+      {
+        targetId: "target-s1",
+        tabId: "tab-agent",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 61,
+        url: pAgent.currentUrl,
+        title: "Orders",
+        owner: "agent",
+        active: false,
+        visible: false,
+      },
+      {
+        targetId: "target-user",
+        tabId: "tab-user",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 62,
+        url: "chrome-error://chromewebdata/",
+        lastValidUrl: "http://localhost:5173/prev-valid",
+        title: "Err",
+        owner: "user",
+        active: true,
+        visible: true,
+      },
+    ]);
+    agentNewTab.mockResolvedValue({ targetId: "target-s1", tabId: "tab-agent" });
+
+    // 1) snapshot 成功后，以过期 target uid 再拍必须报 isError:true 且保留上次 SubmitOrder 快照供 find
+    const snap1 = await svc.execute("s1", "snapshot", {});
+    expect(snap1.isError).toBeUndefined();
+    const staleRes = await svc.execute("s1", "snapshot", { target: 9999 });
+    expect(staleRes.isError).toBe(true);
+    expect(JSON.parse(textOf(staleRes))).toMatchObject({ stale: true, requestedUid: 9999 });
+    const afterStaleFind = await svc.execute("s1", "find", { query: "SubmitOrder" });
+    expect(afterStaleFind.isError).toBeUndefined();
+    expect(textOf(afterStaleFind)).toContain("SubmitOrder");
+
+    // 2) scroll_page({ selector, trusted: true }) 走 mouse.move + mouse.wheel，method="wheel"
+    const wheelScroll = await svc.execute("s1", "scroll_page", {
+      selector: ".drawer-body",
+      direction: "down",
+      amount: 300,
+      trusted: true,
+    });
+    expect(wheelScroll.isError).toBeUndefined();
+    expect(moveSpy).toHaveBeenCalledWith(400, 300);
+    expect(wheelSpy).toHaveBeenCalledWith(0, 300);
+    expect(JSON.parse(textOf(wheelScroll))).toMatchObject({
+      target: "inner-container",
+      method: "wheel",
+      moved: true,
+      after: { left: 0, top: 300 },
+    });
+
+    // 3) navigate_page 同 URL + initScript 触发 reload 并回报 initScriptExecuted=true；set_viewport 附 pageId + scope
+    const navSame = await svc.execute("s1", "navigate_page", {
+      url: "http://localhost:5173/orders",
+      initScript: "window.__x = 1;",
+    });
+    expect(navSame.isError).toBeUndefined();
+    expect(reloadCount).toBe(1);
+    expect(textOf(navSame)).toContain("initScriptExecuted=true");
+
+    const vpRes = JSON.parse(textOf(await svc.execute("s1", "set_viewport", { width: 1280, height: 720 }))) as {
+      pageId?: string;
+      scope?: string;
+    };
+    expect(vpRes.pageId).toBeTruthy();
+    expect(vpRes.scope).toBe("current-page");
+
+    // 4) list_pages({ owner: "user" }) 过滤并标 degraded + lastValidUrl；select_page 选中 user tab 给提示；new_page 达上限给配额错误
+    const listUser = JSON.parse(textOf(await svc.execute("s1", "list_pages", { owner: "user" }))) as Array<{
+      tabId: string;
+      owner: string;
+      degraded?: boolean;
+      lastValidUrl?: string;
+    }>;
+    expect(listUser).toHaveLength(1);
+    expect(listUser[0]).toMatchObject({
+      tabId: "tab-user",
+      owner: "user",
+      degraded: true,
+      lastValidUrl: "http://localhost:5173/prev-valid",
+    });
+
+    // 先把 agentNewTab 设为返回 null + TAB_LIMIT_REACHED 验证配额错误
+    agentNewTab.mockResolvedValueOnce(null);
+    agentTabQuota.mockReturnValueOnce({
+      current: 8,
+      limit: 8,
+      remaining: 0,
+      agentCount: 6,
+      userCount: 2,
+      lastFailure: { reason: "tab-limit", current: 8, limit: 8, agentCount: 6, userCount: 2 },
+    });
+    const limitErr = await svc.execute("s1", "new_page", { url: "http://localhost:5173/x" });
+    expect(limitErr.isError).toBe(true);
+    expect(textOf(limitErr)).toContain("TAB_LIMIT_REACHED");
+
+    // 5) pageViewports 逐页隔离：Page A set_viewport 不串台到 Page B，切回 Page A 自动恢复
+    const pSecond = addPage(
+      new FakePage("target-agent-2", {
+        url: "http://localhost:5173/second",
+        evaluate: (fn) => {
+          if (String(fn).includes("getElementsByTagName")) {
+            return {
+              pageVisible: false,
+              documentVisible: false,
+              innerWidth: 1920,
+              innerHeight: 1080,
+              devicePixelRatio: 1,
+              readyState: "complete",
+              domNodeCount: 5,
+              bodyTextLength: 20,
+            };
+          }
+          return true;
+        },
+      }),
+    );
+    agentListTabs.mockReturnValue([
+      {
+        targetId: "target-s1",
+        tabId: "tab-agent",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 61,
+        url: pAgent.currentUrl,
+        title: "Orders",
+        owner: "agent",
+        active: false,
+        visible: false,
+      },
+      {
+        targetId: "target-agent-2",
+        tabId: "tab-agent-2",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 63,
+        url: pSecond.currentUrl,
+        title: "Second",
+        owner: "agent",
+        active: false,
+        visible: false,
+      },
+    ]);
+    agentNewTab.mockResolvedValueOnce({ targetId: "target-agent-2", tabId: "tab-agent-2" });
+    const createdSecond = await svc.execute("s1", "new_page", { url: "http://localhost:5173/second" });
+    expect(createdSecond.isError).toBeUndefined();
+    const refS1 = (svc as unknown as { pages: Map<string, { emulation?: { viewport?: unknown } }> }).pages.get("s1")!;
+    const tabsListed = JSON.parse(textOf(await svc.execute("s1", "list_pages", {}))) as Array<{ pageId?: string; tabId: string }>;
+    const pAgentId = tabsListed.find((t) => t.tabId === "tab-agent")!.pageId!;
+    const pSecondId = tabsListed.find((t) => t.tabId === "tab-agent-2")!.pageId!;
+    const sel1 = await svc.execute("s1", "select_page", { pageId: pAgentId });
+    expect(sel1.isError).toBeUndefined();
+    await svc.execute("s1", "set_viewport", { width: 390, height: 844 });
+    expect(refS1.emulation?.viewport).toEqual({ width: 390, height: 844 });
+    const sel2 = await svc.execute("s1", "select_page", { pageId: pSecondId });
+    expect(sel2.isError).toBeUndefined();
+    expect(refS1.emulation?.viewport).toBeUndefined();
+    const selBack = await svc.execute("s1", "select_page", { pageId: pAgentId });
+    expect(selBack.isError).toBeUndefined();
+    expect(refS1.emulation?.viewport).toEqual({ width: 390, height: 844 });
+
+    // 6) navigate_page goto 因 did-fail-load 落入 chrome-error:// 时转报结构化 DEGRADED_PAGE；initScript 未置标报 initScriptExecuted=false
+    initMarkerSet = false;
+    const navFailInit = await svc.execute("s1", "navigate_page", {
+      url: "http://localhost:5173/bad-init",
+      initScript: "throw new Error('boom')",
+    });
+    expect(textOf(navFailInit)).toContain("initScriptExecuted=false");
+
+    (pAgent as unknown as { goto: (u: string) => Promise<null> }).goto = async () => {
+      pAgent.currentUrl = "chrome-error://chromewebdata/";
+      throw new Error("net::ERR_NAME_NOT_RESOLVED");
+    };
+    const degradedNav = await svc.execute("s1", "navigate_page", { url: "https://nxdomain.invalid/" });
+    expect(degradedNav.isError).toBe(true);
+    expect(JSON.parse(textOf(degradedNav))).toMatchObject({
+      errorCode: "DEGRADED_PAGE",
+      url: "chrome-error://chromewebdata/",
+    });
   });
 });

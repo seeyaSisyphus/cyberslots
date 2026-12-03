@@ -57,41 +57,6 @@ const MOCK_SEQUENCE_STEP_PROPERTIES = {
   fail: { type: "string", enum: [...MOCK_ABORT_REASONS] },
 } as const;
 
-const MOCK_RESPONSE_STEP_PROPERTIES = {
-  statusCode: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.statusCode,
-    description: "Status (200).",
-  },
-  headers: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.headers,
-    description: "Headers.",
-  },
-  body: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.body,
-    description: "Text body.",
-  },
-  bodyBase64: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.bodyBase64,
-    description: "Base64 body.",
-  },
-  bodyPath: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.bodyPath,
-    description: "Fixture path (workspace/downloads/browser-payloads).",
-  },
-  delayMs: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.delayMs,
-    description: "Delay ms.",
-  },
-  hold: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.hold,
-    description: "Hold until releasePending.",
-  },
-  fail: {
-    ...MOCK_SEQUENCE_STEP_PROPERTIES.fail,
-    description: "Abort.",
-  },
-} as const;
-
 export const DIALOG_ACTION_PROPS = {
   dialogAction: {
     type: "string",
@@ -126,14 +91,16 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "snapshot",
     tier: "read",
     description:
-      'Accessibility snapshot (`uid=N role "name"`), max 40000 chars. Use find/target(uid) on large pages; boxes adds layout rects.',
+      'AX snapshot (`uid=N role "name"`), 40k chars (max 120k); supports offset/maxChars/target/boxes; find searches full tree.',
     inputSchema: {
       type: "object",
       properties: {
         depth: { type: "number" },
         target: { type: "number" },
+        offset: { type: "integer", minimum: 0, description: "Line offset." },
+        maxChars: { type: "integer", minimum: 1000, maximum: 120000, description: "Max chars (1000-120000)." },
         interestingOnly: { type: "boolean", description: "Omit empty containers (default true)." },
-        boxes: { type: "boolean", description: "Per-uid CSS-px boxes [box=x,y,w,h] + [offscreen] (default false)." },
+        boxes: { type: "boolean", description: "Per-uid [box=x,y,w,h] + [offscreen]." },
       },
     },
   },
@@ -229,6 +196,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
         amount: { type: "number" },
         selector: { type: "string" },
+        trusted: { type: "boolean", description: "Use trusted mouse wheel on selector." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["direction"],
@@ -298,7 +266,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "set_viewport",
     tier: "read",
-    description: "Set layout viewport (width, height, deviceScaleFactor, mobile), including 0x0 background builtin tabs.",
+    description: "Set layout viewport (width, height, deviceScaleFactor, mobile), incl. 0x0 builtin tabs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -313,7 +281,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "close_page",
     tier: "write",
-    description: "Close agent/owned page by pageId (user tabs in everyday/builtin and app-takeover windows are protected).",
+    description: "Close agent/owned page by pageId (user tabs protected).",
     inputSchema: {
       type: "object",
       properties: {
@@ -513,13 +481,14 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         mode: {
           type: "string",
           enum: ["dom-probe"],
-          description: "DOM/layout JSON diagnostic (mutually exclusive with script/args).",
+          description: "DOM/layout diagnostic (no script/args).",
         },
         selector: { type: "string", description: "dom-probe: CSS selector." },
-        maxElements: { type: "integer", minimum: 1, maximum: 200, description: "dom-probe max elements (default 20)." },
-        maxTextChars: { type: "integer", minimum: 40, maximum: 2000, description: "dom-probe max text/el (default 160)." },
+        maxElements: { type: "integer", minimum: 1, maximum: 200, description: "dom-probe max els (20)." },
+        maxTextChars: { type: "integer", minimum: 40, maximum: 2000, description: "dom-probe max text/el (160)." },
         script: { type: "string" },
-        allowNavigation: { type: "boolean", description: "Return {navigated:true,url,title} on nav (default false)." },
+        allowNavigation: { type: "boolean", description: "Return {navigated:true} on nav." },
+        timeoutMs: { type: "integer", minimum: 1000, maximum: 120000, description: "Timeout ms (30000)." },
         args: {
           type: "array",
           description: "Function args; pass { uid } for snapshot DOM element.",
@@ -547,7 +516,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "get_console_errors",
     tier: "read",
-    description: "Read console error summary (strips query/hash; safe summary, no approval).",
+    description: "Read console error summary (no approval).",
     inputSchema: {
       type: "object",
       properties: {
@@ -560,7 +529,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "get_network_errors",
     tier: "read",
-    description: "Read 4xx/5xx/network failure summary (strips query/hash; no approval).",
+    description: "Read 4xx/5xx/network error summary (no approval).",
     inputSchema: {
       type: "object",
       properties: {
@@ -637,7 +606,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         storeName: { type: "string", description: "IndexedDB object store." },
         keys: { type: "array", items: { type: "string" }, description: "Explicit key names." },
         prefix: { type: "string", description: "Key prefix filter." },
-        values: { type: "boolean", description: "Return values (default false; per-call approval unless whitelisted)." },
+        values: { type: "boolean", description: "Return values (approval unless whitelisted)." },
       },
     },
   },
@@ -645,7 +614,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "list_pages",
     tier: "read",
     description: "List session pages by pageId (url, title, active, owned, origin, owner). No global index.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string", enum: ["agent", "user", "all"] },
+      },
+    },
   },
   {
     name: "select_page",
@@ -663,7 +637,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "mock_route",
     tier: "write",
     description:
-      "Intercept HTTP (static/sequence/delay/hold/fetchReal; <=1MiB/step, 8MiB/session; default scope:'page').",
+      "Intercept HTTP (priority/specificity/LIFO; static/seq/hold/fetchReal; <=1MiB/step, 8MiB/session).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -672,38 +646,50 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         urlPattern: {
           type: "string",
           maxLength: MOCK_ROUTE_LIMITS.urlPatternMaxChars,
-          description:
-            "URL, /path, or wildcard starting with * (regex /.../ no longer supported; invalid patterns rejected).",
+          description: "URL, /path, or wildcard starting with * (regex no longer supported; invalid rejected).",
         },
         method: { type: "string", enum: [...MOCK_METHODS] },
         requestHeaders: HEADER_MAP_SCHEMA,
         requestBody: { type: "string", maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars },
         requestBodyContains: { type: "string", maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars },
         resourceType: { type: "string", maxLength: 32 },
-        ...MOCK_RESPONSE_STEP_PROPERTIES,
-        fetchReal: { type: "boolean", description: "Fetch real response with cookies (<=8MB, no SSE) and patch." },
+        statusCode: MOCK_SEQUENCE_STEP_PROPERTIES.statusCode,
+        headers: { ...MOCK_SEQUENCE_STEP_PROPERTIES.headers, description: "Headers." },
+        body: MOCK_SEQUENCE_STEP_PROPERTIES.body,
+        bodyBase64: MOCK_SEQUENCE_STEP_PROPERTIES.bodyBase64,
+        bodyPath: { type: "string", description: "Local fixture path." },
+        delayMs: MOCK_SEQUENCE_STEP_PROPERTIES.delayMs,
+        hold: MOCK_SEQUENCE_STEP_PROPERTIES.hold,
+        fail: MOCK_SEQUENCE_STEP_PROPERTIES.fail,
+        fetchReal: { type: "boolean", description: "Replay real request + cookies (<=8MB)." },
         times: { type: "integer", minimum: 1, maximum: MOCK_ROUTE_LIMITS.timesMax },
+        priority: { type: "integer", minimum: -100, maximum: 100 },
         sequence: {
           type: "array",
           minItems: 1,
           maxItems: MOCK_ROUTE_LIMITS.sequenceMaxLength,
-          description: "Step list (last repeats; omit single-step response fields).",
+          description: "Steps (last repeats).",
           items: { type: "object", additionalProperties: false, properties: MOCK_SEQUENCE_STEP_PROPERTIES },
         },
         batch: {
           type: "array",
           minItems: 1,
           maxItems: MOCK_ROUTE_LIMITS.batchMaxLength,
-          description: "Multiple rules (no nested batch/waitForHit; omit top-level rule fields).",
+          description: "Rules list (no batch/waitForHit/top fields).",
           items: {
             oneOf: [{ type: "object", properties: { urlPattern: { type: "string" } }, required: ["urlPattern"] }],
           },
         },
         scope: { type: "string", enum: ["page", "session"] },
-        waitForHit: { type: "boolean", description: "Wait for first hit (holds session lock)." },
-        timeoutMs: { type: "integer", minimum: 1, maximum: 60000, description: "waitForHit timeout ms (default 10000)." },
+        unmatchedPolicy: {
+          type: "string",
+          enum: ["passthrough", "block-writes", "block-api"],
+          description: "Unmatched guard.",
+        },
+        waitForHit: { type: "boolean", description: "Wait 1st hit." },
+        timeoutMs: { type: "integer", minimum: 1, maximum: 60000, description: "waitForHit ms (10000)." },
       },
-      anyOf: [{ required: ["urlPattern"] }, { required: ["batch"] }],
+      anyOf: [{ required: ["urlPattern"] }, { required: ["batch"] }, { required: ["unmatchedPolicy"] }],
     },
   },
   {
@@ -760,6 +746,10 @@ export function summarizeCoreToolArgs(
       if (typeof args.depth === "number") bits.push(`depth=${args.depth}`);
       if (typeof args.target === "number")
         bits.push(`target=uid${args.target}`);
+      if (typeof args.offset === "number" && args.offset > 0)
+        bits.push(`offset=${args.offset}`);
+      if (typeof args.maxChars === "number")
+        bits.push(`maxChars=${args.maxChars}`);
       if (args.interestingOnly === false) bits.push(L("全量", "full"));
       if (args.boxes === true) bits.push("boxes");
       const joined = bits.join(" ");

@@ -225,6 +225,7 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(fg.tab.agentViewport).toEqual({ width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
     expect(fg.disableDeviceEmulation).toHaveBeenCalledTimes(1);
     expect(fg.sent).toContain("Emulation.clearDeviceMetricsOverride");
+    expect(fg.sent).toContain("Emulation.setFocusEmulationEnabled");
   });
 
   it("agentClearBackgroundViewport: 清除 user tab 覆盖并重置后台 agent tab 为默认 1920x1080", () => {
@@ -373,6 +374,84 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(h.tab.consoleErrorEntries?.some((e) => e.text.includes("[SW]") && e.text.includes("Uncaught Boom"))).toBe(true);
   });
 
+  it("Windows 反馈 #2/#5：后台页首次 CAPTURE_TIMEOUT 后按 Page.getLayoutMetrics 滚动偏移构造 viewport clip 自动重试并记录结构化诊断", async () => {
+    const h = harness("agent");
+    const invalidateSpy = vi.fn();
+    (h.wc as unknown as { invalidate?: () => void }).invalidate = invalidateSpy;
+    const dbg = await (
+      h.host as unknown as {
+        env: { ensureDebugger: () => Promise<{ sendCommand: ReturnType<typeof vi.fn> }> };
+      }
+    ).env.ensureDebugger();
+    const captureParams: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    dbg.sendCommand.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Page.getLayoutMetrics") {
+        return { cssVisualViewport: { pageX: 12, pageY: 1200 } };
+      }
+      if (method === "Page.captureScreenshot") {
+        attempt++;
+        captureParams.push(params ?? {});
+        if (attempt === 1) throw new Error("CAPTURE_TIMEOUT");
+        return { data: Buffer.from("retry-scrolled-frame").toString("base64") };
+      }
+      return {};
+    });
+
+    const b64 = await h.host.agentCaptureJpeg(7, { format: "jpeg", quality: 60 });
+    expect(Buffer.from(b64, "base64").toString("utf8")).toBe("retry-scrolled-frame");
+    expect(captureParams).toHaveLength(2);
+    expect(captureParams[0]?.fromSurface).toBe(true);
+    expect(captureParams[0]?.clip).toBeUndefined();
+    expect(captureParams[1]?.fromSurface).toBe(true);
+    expect(captureParams[1]?.clip).toEqual({ x: 12, y: 1200, width: 1920, height: 1080, scale: 1 });
+    expect(invalidateSpy).toHaveBeenCalled();
+
+    const diag = h.host.agentCaptureDiagnostics("s1", h.tab.id);
+    expect(diag).toMatchObject({
+      tabId: h.tab.id,
+      tabOwner: "agent",
+      tabVisible: false,
+      attempts: 2,
+      fallbackClipTried: true,
+      fallbackClipUsed: true,
+      ok: true,
+    });
+  });
+
+  it("Windows 反馈 #1：agent tab 遭遇瞬态 debugger detach 时通知目标变化并自动补挂（canceled_by_user/target closed 不自旋）", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness("agent");
+      const targetsNotify = vi.fn();
+      h.host.setAgentTargetsListener(targetsNotify);
+      const ensureSpy = vi.fn(async () => ({ sendCommand: vi.fn(async () => ({})) }));
+      (h.host as unknown as { env: { ensureDebugger: typeof ensureSpy; captureFlags: () => unknown } }).env.ensureDebugger = ensureSpy;
+      (h.host as unknown as { env: { captureFlags: () => unknown } }).env.captureFlags = () => ({
+        captureReady: false,
+        frameReady: false,
+        layerReady: false,
+        hasDebugger: false,
+        mainFrameId: null,
+      });
+
+      // 1) 瞬态 detach → 通知目标变动，100ms 后自动重挂
+      h.host.onDebuggerDetach(h.g, h.tab, "replaced_with_devtools");
+      expect(targetsNotify).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(ensureSpy).toHaveBeenCalledTimes(1);
+
+      // 2) target closed / canceled_by_user → 仅通知，不自动重挂
+      ensureSpy.mockClear();
+      h.host.onDebuggerDetach(h.g, h.tab, "target closed");
+      h.host.onDebuggerDetach(h.g, h.tab, "canceled_by_user");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ensureSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe("WebAgentBridgeHost (English localization)", () => {
     afterEach(() => {
       setMainLang("zh");
@@ -396,6 +475,308 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
       await expect(failHost.host.agentCaptureJpeg(7, { quality: 60 })).rejects.toThrow(
         "CAPTURE_EMPTY: Screenshot capture failed or returned an empty frame",
       );
+    });
+  });
+
+  describe("S-5/S-6/S-8-C2 回归：主帧/OOPIF Console 补录去重、僵尸 tab 回收与后台剪贴板拒权", () => {
+    it("主帧 Runtime.exceptionThrown 与 OOPIF 异常进入 consoleErrorEntries，且 wc 与 cdp 跨通道 1500ms 内不重复计数", async () => {
+      const { handleConsoleMessage } = await import("./webSessionPartition");
+      const h = harness("agent");
+
+      // 先由 WebContents console-message 记录一条主帧错误
+      handleConsoleMessage({
+        g: h.g,
+        tab: h.tab,
+        level: "error",
+        message: "Uncaught TypeError: Illegal invocation",
+        sourceId: "https://a.example/tinymce.js",
+        lineNumber: 42,
+        channel: "wc",
+        debugPush: vi.fn(),
+        pushState: vi.fn(),
+      });
+      expect(h.tab.consoleErrorEntries).toHaveLength(1);
+
+      // 紧接着同一错误经主帧 CDP Runtime.exceptionThrown 上报 → 应去重不增数
+      h.host.onDebuggerMessage(h.g, h.tab, "Runtime.exceptionThrown", {
+        exceptionDetails: {
+          text: "Uncaught",
+          url: "https://a.example/tinymce.js",
+          lineNumber: 42,
+          exception: { description: "TypeError: Illegal invocation\n at onWindowEvent" },
+        },
+      });
+      expect(h.tab.consoleErrorEntries).toHaveLength(1);
+
+      // 另一条全新主帧 Log.entryAdded error → 正常补录
+      h.host.onDebuggerMessage(h.g, h.tab, "Log.entryAdded", {
+        entry: {
+          level: "error",
+          text: "Failed to load resource: net::ERR_BLOCKED_BY_CLIENT",
+          url: "https://a.example/api",
+          lineNumber: 0,
+        },
+      });
+      expect(h.tab.consoleErrorEntries).toHaveLength(2);
+      expect(h.tab.consoleErrorEntries?.[1]?.text).toContain("ERR_BLOCKED_BY_CLIENT");
+
+      // OOPIF 子会话异常进入 consoleErrorEntries 且带 [oopif] 前缀
+      (h.host as unknown as { oopifs: { onAttached: (id: number, p: Record<string, unknown>) => unknown } }).oopifs.onAttached(7, {
+        sessionId: "oopif-s1",
+        targetInfo: { targetId: "frame-2", type: "iframe", url: "https://sub.example/" },
+      });
+      h.host.onDebuggerMessage(
+        h.g,
+        h.tab,
+        "Runtime.exceptionThrown",
+        { exceptionDetails: { text: "RangeError: iframe boom", url: "https://sub.example/a.js", lineNumber: 7 } },
+        "oopif-s1",
+      );
+      expect(h.tab.consoleErrorEntries).toHaveLength(3);
+      expect(h.tab.consoleErrorEntries?.[2]?.text).toContain("[oopif]");
+    });
+
+    it("agentNewTab 在 mainFrameId 未暴露时自动调用 tabClose 回收僵尸 tab，并更新 agentTabQuota", async () => {
+      const tabClose = vi.fn((sid: string, tid: string) => {
+        const grp = groups.get(sid);
+        if (grp) grp.tabs = grp.tabs.filter((t) => t.id !== tid);
+      });
+      const existingTab = { id: "tab-user-1", owner: "user" } as unknown as WebTab;
+      const g = {
+        sessionId: "s1",
+        epoch: 1,
+        tabSeq: 1,
+        tabs: [existingTab],
+        activeTabId: "tab-user-1",
+      } as unknown as WebGroup;
+      const groups = new Map([["s1", g]]);
+      const env = {
+        groups,
+        getWin: () => null,
+        tabLimit: () => 8,
+        activeTab: () => existingTab,
+        createGroup: () => g,
+        activateTab: vi.fn(),
+        tabClose,
+        recreateTab: vi.fn(),
+        buildView: (_grp: WebGroup, _t: WebTab) => ({
+          webContents: { id: 88, isDestroyed: () => false, loadURL: async () => undefined, setBackgroundThrottling: vi.fn(), enableDeviceEmulation: vi.fn() },
+          getBounds: () => ({ x: 0, y: 0, width: 0, height: 0 }),
+          setBounds: vi.fn(),
+        }),
+        ensureDebugger: vi.fn(async () => ({})),
+        captureFlags: () => ({ dbgAttached: true, captureReady: true, frameReady: false, layerReady: false, mainFrameId: null }),
+        markAgentInput: vi.fn(),
+        onLayerMessage: vi.fn(),
+        onNotifyMessage: vi.fn(),
+        pushState: vi.fn(),
+        send: vi.fn(),
+      } as unknown as WebAgentBridgeEnv;
+      const host = new WebAgentBridgeHost(env);
+
+      const created = await host.agentNewTab("s1", "");
+      expect(created).toBeNull();
+      expect(tabClose).toHaveBeenCalledWith("s1", "tab-2");
+      expect(g.tabs).toHaveLength(1);
+      expect(host.agentTabQuota("s1")).toMatchObject({
+        current: 1,
+        limit: 8,
+        remaining: 7,
+        lastFailure: { reason: "init-failed", limit: 8, current: 2 },
+      });
+    });
+
+    it("后台/不可见 agent 页请求的 clipboard-read 立即拒绝（绝不挂起 permPending）", async () => {
+      const svc = new WebBrowserService({
+        get: () => ({
+          language: "zh",
+          themeMode: "dark",
+          browser: { viewportDefault: "adaptive", tabLimit: 8, viewLruLimit: 3, partitionScope: "project", passwordManager: false, devtoolsMode: "right", permissions: {} },
+        }),
+      } as never);
+      const bgWc = { id: 301, isDestroyed: () => false, getURL: () => "https://bg.example/" } as unknown as Electron.WebContents;
+      const bgTab = { id: "tab-bg", owner: "agent", view: { webContents: bgWc } } as unknown as WebTab;
+      const g = {
+        sessionId: "s1",
+        tabs: [bgTab],
+        activeTabId: "tab-user",
+        visible: false,
+        popped: false,
+        popup: null,
+        popupGuests: new Set(),
+        permDecisions: new Map(),
+      } as unknown as WebGroup;
+      (svc as unknown as { groups: Map<string, WebGroup> }).groups.set("s1", g);
+
+      const cb = vi.fn();
+      await (svc as unknown as {
+        gatePermission: (wc: Electron.WebContents, perm: string, c: (ok: boolean) => void, d: unknown) => Promise<void>;
+      }).gatePermission(bgWc, "clipboard-read", cb, {});
+      expect(cb).toHaveBeenCalledWith(false);
+      expect((svc as unknown as { permPending: unknown }).permPending ?? null).toBeNull();
+
+      // popped 可见 user tab 允许进入 permPending 交互窗；最小化时立即拒绝
+      const userWc = {
+        id: 302,
+        isDestroyed: () => false,
+        getURL: () => "https://user.example/",
+        setBackgroundThrottling: vi.fn(),
+        enableDeviceEmulation: vi.fn(),
+        disableDeviceEmulation: vi.fn(),
+      } as unknown as Electron.WebContents;
+      const userTab = {
+        id: "tab-user-pop",
+        owner: "user",
+        view: {
+          webContents: userWc,
+          getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+          setBounds: vi.fn(),
+        },
+      } as unknown as WebTab;
+      let popMinimized = false;
+      const popWin = {
+        isDestroyed: () => false,
+        isMinimized: () => popMinimized,
+        isVisible: () => true,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1200, height: 840 }),
+        webContents: { getZoomFactor: () => 1, send: vi.fn() },
+      } as unknown as Electron.BrowserWindow;
+      const gPop = {
+        sessionId: "s-pop",
+        tabs: [userTab],
+        activeTabId: "tab-user-pop",
+        visible: false,
+        popped: true,
+        popup: popWin,
+        popupOverlayOpen: false,
+        popupGuests: new Set(),
+        permDecisions: new Map(),
+      } as unknown as WebGroup;
+      (svc as unknown as { groups: Map<string, WebGroup> }).groups.set("s-pop", gPop);
+
+      const userCb = vi.fn();
+      await (svc as unknown as {
+        gatePermission: (wc: Electron.WebContents, perm: string, c: (ok: boolean) => void, d: unknown) => Promise<void>;
+      }).gatePermission(userWc, "clipboard-read", userCb, {});
+      expect(userCb).not.toHaveBeenCalled();
+      expect((svc as unknown as { permPending: { requestId?: string } | null }).permPending).not.toBeNull();
+      (svc as unknown as { settlePermPending: (id: string | null, d: "allow" | "deny") => void }).settlePermPending(null, "deny");
+
+      popMinimized = true;
+      const minCb = vi.fn();
+      await (svc as unknown as {
+        gatePermission: (wc: Electron.WebContents, perm: string, c: (ok: boolean) => void, d: unknown) => Promise<void>;
+      }).gatePermission(userWc, "clipboard-read", minCb, {});
+      expect(minCb).toHaveBeenCalledWith(false);
+      expect((svc as unknown as { permPending: unknown }).permPending ?? null).toBeNull();
+    });
+
+    it("sole-tab 僵尸建页失败走 closeTransientGroup、控制台 1500ms 合法重复不误吞且 sourceId 脱敏", async () => {
+      const closeTransientGroup = vi.fn((grp: WebGroup) => {
+        groups.delete(grp.sessionId);
+      });
+      const groups = new Map<string, WebGroup>();
+      const deadWc = { id: 91, isDestroyed: () => true } as unknown as Electron.WebContents;
+      const env = {
+        groups,
+        getWin: () => null,
+        tabLimit: () => 8,
+        activeTab: (grp: WebGroup) => grp.tabs[0]!,
+        createGroup: (sid: string) => {
+          const createdGroup = {
+            sessionId: sid,
+            root: "",
+            partition: "persist:test",
+            epoch: 1,
+            tabs: [],
+            activeTabId: "",
+            tabSeq: 0,
+            dockRect: null,
+            dockCssRect: null,
+            visible: false,
+            narrowViewport: false,
+            viewportPreset: "adaptive",
+            debugWatchWanted: false,
+            popped: false,
+            popup: null,
+            popupOverlayOpen: false,
+            popupGuests: new Set(),
+            permDecisions: new Map(),
+          } as unknown as WebGroup;
+          groups.set(sid, createdGroup);
+          return createdGroup;
+        },
+        activateTab: vi.fn(),
+        tabClose: vi.fn(),
+        closeTransientGroup,
+        recreateTab: vi.fn(),
+        buildView: (grp: WebGroup, tab: WebTab) => {
+          grp.activeTabId = tab.id;
+          return { webContents: deadWc, setBounds: vi.fn(), getBounds: () => ({ x: 0, y: 0, width: 0, height: 0 }) } as never;
+        },
+        ensureDebugger: vi.fn(async () => undefined),
+        captureFlags: () => ({ captureReady: false, frameReady: false, layerReady: false }),
+        markAgentInput: vi.fn(),
+        onLayerMessage: vi.fn(async () => undefined),
+        onNotifyMessage: vi.fn(),
+        pushState: vi.fn(),
+        send: vi.fn(),
+      } as unknown as WebAgentBridgeEnv;
+      const host = new WebAgentBridgeHost(env);
+
+      const res = await host.agentNewTab("s-sole", "");
+      expect(res).toBeNull();
+      expect(closeTransientGroup).toHaveBeenCalledTimes(1);
+      expect(groups.has("s-sole")).toBe(false);
+
+      // 控制台去重与 sourceId 脱敏
+      const { handleConsoleMessage } = await import("./webSessionPartition");
+      const mockTab = {
+        id: "t1",
+        consoleSeq: 0,
+        consoleLog: [] as Array<{ text: string; source?: string }>,
+        consoleErrors: [] as string[],
+        consoleErrorEntries: [] as Array<{ text: string; ts: number }>,
+        debugDocumentSeq: 1,
+      } as unknown as WebTab;
+      const mockGroup = { sessionId: "s-c" } as unknown as WebGroup;
+      handleConsoleMessage({
+        g: mockGroup,
+        tab: mockTab,
+        level: "error",
+        message: "Boom",
+        sourceId: "https://a.example/app.js?token=SECRET#frag",
+        lineNumber: 12,
+        channel: "wc",
+        debugPush: () => undefined,
+        pushState: () => undefined,
+      });
+      handleConsoleMessage({
+        g: mockGroup,
+        tab: mockTab,
+        level: "error",
+        message: "Boom",
+        sourceId: "https://a.example/app.js?token=SECRET#frag",
+        lineNumber: 12,
+        channel: "wc",
+        debugPush: () => undefined,
+        pushState: () => undefined,
+      });
+      handleConsoleMessage({
+        g: mockGroup,
+        tab: mockTab,
+        level: "error",
+        message: "Uncaught (in promise) Boom",
+        sourceId: "https://a.example/app.js",
+        lineNumber: 12,
+        channel: "cdp",
+        debugPush: () => undefined,
+        pushState: () => undefined,
+      });
+      expect(mockTab.consoleLog).toHaveLength(2);
+      expect(mockTab.consoleLog[0]?.source).not.toContain("SECRET");
+      expect(mockTab.consoleLog[0]?.source).not.toContain("#frag");
+      expect(mockTab.consoleLog[0]?.source).toContain(":12");
     });
   });
 });

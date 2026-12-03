@@ -566,9 +566,16 @@ export async function executeBrowserToolImpl(
     error = receipt.error;
     if (receipt.ok) ok = true;
     const failedScope = err && typeof err === "object" ? h.failedScopes.get(err as object) : undefined;
+    const skipEnvProbe =
+      abortCtl.signal.aborted ||
+      h.sessionGate.epochOf(sessionId) !== sessionEpoch ||
+      Boolean(failedScope?.outcome.pageClosed) ||
+      Boolean(failedScope?.outcome.dialogOpen) ||
+      Boolean(failedScope?.outcome.abortSource);
     return appendEnvironmentToErrorResult(
       textResult(receipt.text, receipt.isError),
       failedScope?.activePage ?? h.pages.get(sessionId)?.page,
+      { skip: skipEnvProbe },
     );
   } finally {
     h.sessionGate.finishPhase(execution);

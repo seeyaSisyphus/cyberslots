@@ -926,4 +926,17 @@ describe('collectNetworkBodies · 缓冲优先与失败分类', () => {
     expect(t.netLog.some((e) => e.id === 'cutoff-id')).toBe(false);
     expect(t.netLog.some((e) => e.id === 'keep-id')).toBe(true);
   });
+
+  it('iframe OOPIF attach 同步启用 Network / Runtime / Log 并放行等待中的执行器', async () => {
+    const t = tab();
+    const d = fakeDbg(() => undefined);
+    attach(t, d);
+    await onAttachedToTarget(t, { sessionId: 'sub-iframe-1', targetInfo: { type: 'iframe' } });
+    expect(t.netSessions.get('sub-iframe-1')).toBe('iframe');
+    expect(t.netDisabledSessions.has('sub-iframe-1')).toBe(false);
+    expect(d.sendCommand).toHaveBeenCalledWith('Network.enable', {}, 'sub-iframe-1');
+    expect(d.sendCommand).toHaveBeenCalledWith('Runtime.enable', {}, 'sub-iframe-1');
+    expect(d.sendCommand).toHaveBeenCalledWith('Log.enable', {}, 'sub-iframe-1');
+    expect(d.sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'sub-iframe-1');
+  });
 });

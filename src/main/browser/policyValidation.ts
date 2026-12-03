@@ -14,6 +14,7 @@ import {
   optionalNonEmptyStringArg,
 } from "./argValidation";
 import { validateAuditArgs } from "./auditTool";
+import { BUDGET } from "./budget";
 import { validateCoverageArgs } from "./coverageTool";
 import { validateCssStylesArgs } from "./cssStylesTool";
 import { validateGetIssuesArgs, validateMemorySnapshotArgs } from "./diagnosticsTool";
@@ -98,6 +99,8 @@ export function validateArgs(
       if (!fields.length) return L("fill_form 需要非空 fields 数组", "fill_form requires a non-empty fields array");
       return undefined;
     }
+    case "list_pages":
+      return optionalEnumArg("list_pages", "owner", args.owner, ["agent", "user", "all"]);
     case "select_page":
     case "show_page":
     case "close_page": {
@@ -141,6 +144,14 @@ export function validateArgs(
         optionalBooleanArg("snapshot", "boxes", args.boxes),
         optionalBooleanArg("snapshot", "interestingOnly", args.interestingOnly),
         optionalIntRangeArg("snapshot", "depth", args.depth, 0),
+        optionalIntRangeArg("snapshot", "offset", args.offset, 0),
+        optionalIntRangeArg(
+          "snapshot",
+          "maxChars",
+          args.maxChars,
+          BUDGET.snapshotMaxCharsMin,
+          BUDGET.snapshotMaxCharsCeiling,
+        ),
         args.target !== undefined && (typeof args.target !== "number" || !Number.isInteger(args.target) || args.target < 1)
           ? L("snapshot 的 target 需要正整数 uid", "snapshot target must be a positive integer uid")
           : undefined,
@@ -175,21 +186,51 @@ export function validateArgs(
       if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
         return L("hover 的 offsetX/offsetY 需要配合 selector 使用", "hover offsetX/offsetY requires selector");
       }
+      const numErr = firstValidationError(
+        optionalFiniteNumberArg("hover", "offsetX", args.offsetX),
+        optionalFiniteNumberArg("hover", "offsetY", args.offsetY),
+      );
+      if (numErr) return numErr;
       if (!hasUid && !hasSelector && !hasCoord)
         return L("hover 需要 uid、selector 或 x/y 之一", "hover requires uid, selector, or x/y");
       return undefined;
     }
     case "get_console_errors":
     case "get_network_errors": {
-      return optionalBooleanArg(def.name, "includePreviousDocument", args.includePreviousDocument);
+      const err = firstValidationError(
+        optionalFiniteNumberArg(def.name, "since", args.since),
+        optionalBooleanArg(def.name, "clear", args.clear),
+        optionalBooleanArg(def.name, "includePreviousDocument", args.includePreviousDocument),
+        def.name === "get_network_errors"
+          ? optionalNonEmptyStringArg(def.name, "urlPattern", args.urlPattern)
+          : undefined,
+      );
+      if (err) return err;
+      if (def.name === "get_network_errors" && args.methodExclude !== undefined) {
+        if (
+          !Array.isArray(args.methodExclude) ||
+          args.methodExclude.some((m) => typeof m !== "string" || !m.trim())
+        ) {
+          return L(
+            "get_network_errors 的 methodExclude 需要非空字符串数组",
+            "get_network_errors methodExclude must be an array of non-empty strings",
+          );
+        }
+      }
+      return undefined;
     }
     case "get_console":
     case "get_network": {
       const baseErr = firstValidationError(
         optionalIntRangeArg(def.name, "limit", args.limit, 1),
+        optionalFiniteNumberArg(def.name, "since", args.since),
+        optionalBooleanArg(def.name, "clear", args.clear),
+        def.name === "get_console"
+          ? optionalEnumArg("get_console", "level", args.level, ["log", "info", "warn", "error", "debug"])
+          : optionalBooleanArg("get_network", "includeBody", args.includeBody),
         def.name === "get_console"
           ? optionalBooleanArg("get_console", "resolveSourceMaps", args.resolveSourceMaps)
-          : optionalBooleanArg("get_network", "includeBody", args.includeBody),
+          : optionalNonEmptyStringArg("get_network", "urlPattern", args.urlPattern),
         optionalBooleanArg(def.name, "includePreviousDocument", args.includePreviousDocument),
       );
       if (baseErr) return baseErr;
@@ -209,8 +250,11 @@ export function validateArgs(
       if (args.mode === undefined && (typeof args.script !== "string" || !args.script.trim())) return L("evaluate_script 需要 script，或 mode='dom-probe'", "evaluate_script requires script or mode='dom-probe'");
       if (args.mode === "dom-probe" && typeof args.script === "string" && args.script.trim()) return L("mode='dom-probe' 不能与自定义 script 同时提供", "mode='dom-probe' cannot be combined with a custom script");
       if (args.mode === "dom-probe" && args.args !== undefined) return L("mode='dom-probe' 不支持 args 参数", "mode='dom-probe' does not support args");
-      const navErr = optionalBooleanArg("evaluate_script", "allowNavigation", args.allowNavigation);
-      if (navErr) return navErr;
+      const evalOptErr = firstValidationError(
+        optionalBooleanArg("evaluate_script", "allowNavigation", args.allowNavigation),
+        optionalIntRangeArg("evaluate_script", "timeoutMs", args.timeoutMs, 1000, 120_000),
+      );
+      if (evalOptErr) return evalOptErr;
       if (args.args !== undefined) {
         if (!Array.isArray(args.args)) {
           return L("evaluate_script 的 args 需要数组", "evaluate_script args must be an array");
@@ -253,6 +297,8 @@ export function validateArgs(
       if (args.amount !== undefined && (typeof args.amount !== "number" || !Number.isFinite(args.amount) || args.amount <= 0 || args.amount > 100_000)) {
         return L("scroll_page 的 amount 需为 0-100000 之间的正数", "scroll_page amount must be positive and at most 100000");
       }
+      const trustedErr = optionalBooleanArg("scroll_page", "trusted", args.trusted);
+      if (trustedErr) return trustedErr;
       return optionalNonEmptyStringArg("scroll_page", "selector", args.selector);
     }
     case "press_key":

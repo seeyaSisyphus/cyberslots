@@ -292,4 +292,50 @@ describe("builtinTargetPlan", () => {
       }),
     ).toEqual({ kind: "legacyVisible" });
   });
+
+  it("reload / go_back / go_forward 无活动页时绝不静默新建 about:blank（返回 none），有活页时照常复用", () => {
+    const activeUser = makeTarget({ tabId: "user-1", targetId: "tgt-user", owner: "user", active: true, url: "https://user.example.com/app" });
+    const blankUser = makeTarget({ tabId: "user-blank", targetId: "tgt-blank", owner: "user", active: true, url: "about:blank" });
+    const agentTab = makeTarget({ tabId: "agent-1", targetId: "tgt-agent", owner: "agent", active: false, url: "https://agent.example.com/list" });
+
+    for (const toolName of ["reload", "go_back", "go_forward"] as const) {
+      expect(
+        planBuiltinTarget({
+          agentTabs: true,
+          viewReady: false,
+          toolName,
+          targets: [],
+        }),
+      ).toEqual({ kind: "none" });
+
+      expect(
+        planBuiltinTarget({
+          agentTabs: true,
+          viewReady: true,
+          toolName,
+          targets: [blankUser],
+        }),
+      ).toEqual({ kind: "none" });
+
+      expect(
+        planBuiltinTarget({
+          agentTabs: true,
+          viewReady: true,
+          toolName,
+          targets: [activeUser],
+          agentTabClosed: true,
+        }),
+      ).toEqual({ kind: "none" });
+
+      expect(
+        planBuiltinTarget({
+          agentTabs: true,
+          viewReady: false,
+          toolName,
+          targets: [agentTab],
+          boundMeta: makeMeta({ tabId: "agent-1", targetId: "tgt-agent", owner: "agent", active: false, url: "https://agent.example.com/list" }),
+        }),
+      ).toMatchObject({ kind: "existing", reuseBound: true, target: { tabId: "agent-1" } });
+    }
+  });
 });

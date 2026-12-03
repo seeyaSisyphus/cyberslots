@@ -12,7 +12,7 @@
  * IPC 注册在文件底部 registerWebBrowserIpc（由 main/ipc.ts 调用）。
  */
 import {
-  app, BrowserWindow, clipboard, Menu, net, shell, WebContentsView,
+  app, BrowserWindow, clipboard, Menu, net, powerMonitor, shell, WebContentsView,
 } from 'electron';
 import type { ContextMenuParams, WebContents } from 'electron';
 import { join } from 'node:path';
@@ -21,10 +21,10 @@ import type {
   WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
   WebChromeImportResult, WebChromeProfile, WebDebugSnapshot, WebDownloadCmd, WebDownloadItem,
   WebErrorReport, WebPermission, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest,
-  WebRecaptureResult, WebSessionInfo, WebViewState, WebViewportPreset, WebRecordingAttachResult,
+  WebRecaptureResult, WebSessionInfo, WebTabOpenResult, WebViewState, WebViewportPreset, WebRecordingAttachResult,
   WebRecordingSnapshot,
 } from '../../shared/webBrowser';
-import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
+import { WEB_NARROW_VIEWPORT_PX, WEB_TAB_LIMIT_DEFAULT, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
 import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
@@ -44,6 +44,14 @@ import { cssPxToDip } from '../windowPlacement';
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
 import { redactUrlForTool } from '../util/urlRedact';
 import { freezeEvidenceOnCrash } from './recordEvidence';
+
+function safePowerMonitor(): Electron.PowerMonitor | undefined {
+  try {
+    return powerMonitor;
+  } catch {
+    return undefined;
+  }
+}
 
 const popupCssZoom = new WeakMap<BrowserWindow, number>();
 
@@ -78,7 +86,7 @@ import {
   applyLocalFileScrollbar, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
   dispatchWindowOpen, displaySnapshot, ensurePartitionSession, executeWindowOpen, existingPopupRects,
   handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidFailNavigation, handleDidNavigate, handleDidStartNavigation,
-  partitionFor, projectPartition, syncTabNavigation, trackGuestPopup,
+  isClipboardPermission, partitionFor, projectPartition, syncTabNavigation, trackGuestPopup,
 } from './webSessionPartition';
 import {
   activateTabImpl,
@@ -95,6 +103,7 @@ import {
   type WebTabLifecycleHost,
 } from './webTabLifecycle';
 import { buildRestoredGroup, WebTabRestoreStore } from './webTabRestoreStore';
+import { planWebOpen } from './webTabOpenPolicy';
 
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
@@ -118,14 +127,16 @@ export class WebBrowserService {
     getWin: () => this.win,
     tabLimit: () => this.tabLimit(),
     activeTab: (g) => this.activeTab(g),
-    createGroup: (sessionId, url, root) => this.createGroup(sessionId, url, root),
+    createGroup: (sessionId, url, root, opts) => this.createGroup(sessionId, url, root, false, opts?.skipInitialTab === true),
     activateTab: (sessionId, tabId) => this.activateTab(sessionId, tabId),
     tabClose: (sessionId, tabId) => this.tabClose(sessionId, tabId),
+    closeTransientGroup: (g, opts) => this.closeTransientGroup(g, opts),
     recreateTab: (g, tab) => this.recreateTab(g, tab),
     buildView: (g, tab, deferred) => this.buildView(g, tab, deferred),
     ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
     captureFlags: (tab) => this.captureFlags(tab),
     markAgentInput: (tab, method) => this.annotator.markAgentInput(tab, method),
+    isHostLocked: () => this.isHostScreenLocked(),
     onLayerMessage: (g, tab, payload, executionContextId) => this.annotator.onLayerMessage(g, tab, payload, executionContextId),
     onNotifyMessage: (g, tab, payload) => this.annotator.onNotifyMessage(g, tab, payload),
     pushState: (g) => this.pushState(g),
@@ -157,6 +168,8 @@ export class WebBrowserService {
   private restoringGroups = false;
   private rendererNeedsSync = false;
   private settingsUnsub?: () => void;
+  private screenLocked = false;
+  private screenLockUnsub?: () => void;
 
   constructor(private settings: SettingsStore, tabRestoreDir?: string | null) {
     this.tabRestore = new WebTabRestoreStore(tabRestoreDir);
@@ -165,7 +178,55 @@ export class WebBrowserService {
       const nextOn = next.browser?.restoreTabs !== false;
       if (prevOn && !nextOn) this.tabRestore.clearAll();
       else if (!prevOn && nextOn) this.tabRestore.flush(this.groups.values(), true);
+      if (next.browser?.tabLimit !== before.browser?.tabLimit) {
+        for (const g of this.groups.values()) this.pushState(g);
+      }
     });
+    const pm = safePowerMonitor();
+    if (typeof pm?.on === 'function') {
+      const onLock = (): void => { this.screenLocked = true; };
+      const onUnlock = (): void => { this.screenLocked = false; };
+      const onResume = (): void => {
+        try {
+          if (pm.getSystemIdleState?.(1) !== 'locked') this.screenLocked = false;
+        } catch {
+          this.screenLocked = false;
+        }
+      };
+      const detach = (): void => {
+        const pmAny = pm as unknown as {
+          off?: (ev: string, fn: () => void) => void;
+          removeListener?: (ev: string, fn: () => void) => void;
+        };
+        const unsub = pmAny.off ?? pmAny.removeListener;
+        try { unsub?.call(pm, 'lock-screen', onLock); } catch { /* noop */ }
+        try { unsub?.call(pm, 'unlock-screen', onUnlock); } catch { /* noop */ }
+        try { unsub?.call(pm, 'resume', onResume); } catch { /* noop */ }
+      };
+      try {
+        pm.on('lock-screen', onLock);
+        pm.on('unlock-screen', onUnlock);
+        pm.on('resume', onResume);
+        this.screenLockUnsub = detach;
+      } catch (err) {
+        detach();
+        log.warn('web.view', 'powerMonitor listener attach failed', undefined, err);
+      }
+    }
+  }
+
+  isHostScreenLocked(): boolean {
+    try {
+      const idle = safePowerMonitor()?.getSystemIdleState?.(1);
+      if (idle === 'locked') return true;
+      if (idle === 'active' || idle === 'idle') {
+        this.screenLocked = false;
+        return false;
+      }
+    } catch {
+      /* fallback to cached event state */
+    }
+    return this.screenLocked;
   }
 
   attach(win: BrowserWindow): void {
@@ -221,7 +282,21 @@ export class WebBrowserService {
       gatePermission: (wc, perm, cb, details) => this.gatePermission(wc, perm, cb, details),
       trackDownload: (item, wc) => this.downloadHost.trackDownload(item, wc),
       pushState: (g) => this.pushState(g),
+      isWebContentsVisible: (wc) => this.isHitVisibleForPermission(this.groupForWebContents(wc)),
+      lookupPermissionDecision: (wc, perm) => {
+        const hit = this.groupForWebContents(wc);
+        if (!hit || perm === 'openExternal') return undefined;
+        return hit.g.permDecisions.get(`perm:${perm}`);
+      },
     });
+  }
+
+  private isHitVisibleForPermission(hit: { g: WebGroup; guest: boolean; tab?: WebTab; guestWin?: BrowserWindow } | null): boolean {
+    if (!hit) return false;
+    if (hit.guest) {
+      return Boolean(hit.guestWin && !hit.guestWin.isDestroyed() && !hit.guestWin.isMinimized() && hit.guestWin.isVisible());
+    }
+    return Boolean(hit.tab && this.bridge.isTabVisible(hit.g, hit.tab));
   }
 
   /** 组外窗口（罕见竞态）的原生确认框兜底：权限请求找不到所属 WebGroup 时只能
@@ -243,27 +318,36 @@ export class WebBrowserService {
   } | null = null;
 
   /** 发起 webContents → 组路由：tab view 命中 = 普通页；popupGuests 命中 = SSO 客窗。 */
-  private groupForWebContents(wc: Electron.WebContents): { g: WebGroup; guest: boolean } | null {
+  private groupForWebContents(wc: Electron.WebContents): { g: WebGroup; guest: boolean; tab?: WebTab; guestWin?: BrowserWindow } | null {
     for (const g of this.groups.values()) {
       for (const t of g.tabs) {
-        if (t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === wc.id) return { g, guest: false };
+        if (t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === wc.id) return { g, guest: false, tab: t };
       }
       for (const win of g.popupGuests) {
-        if (!win.isDestroyed() && win.webContents.id === wc.id) return { g, guest: true };
+        if (!win.isDestroyed() && win.webContents.id === wc.id) return { g, guest: true, guestWin: win };
       }
     }
     return null;
   }
 
-  /** 统一权限闸口（全权限类型）：全局策略 allow/deny 先行；组记忆（本对话×权限类型，
-   *  openExternal 为本对话×协议）命中秒回；否则推送自绘确认（主窗 React / 弹出窗原生 TS，
-   *  按 popped 路由；SSO 客窗同样路由到所属组的窗口）。组外窗口（罕见竞态）回退原生框。
-   *  红线：openExternal 的完整 externalURL 可能携带 SSO token，只进界面展示，绝不进日志。 */
+  /** 统一权限闸口（全权限类型）：全局策略 allow/deny 先行；后台剪贴板先于组记忆立即拦截；
+   *  组记忆（本对话×权限类型，openExternal 为本对话×协议）命中秒回；否则推送自绘确认。 */
   private async gatePermission(wc: Electron.WebContents, perm: string, cb: (ok: boolean) => void, details: unknown): Promise<void> {
     const policy = this.cfg().permissions[perm as WebPermission] ?? 'ask';
     if (policy === 'allow') { cb(true); return; }
     if (policy === 'deny') { cb(false); return; }
     const hit = this.groupForWebContents(wc);
+    if (isClipboardPermission(perm) && !this.isHitVisibleForPermission(hit)) {
+      log.info('web.perm', 'background clipboard permission denied immediately', {
+        sessionId: hit?.g.sessionId,
+        perm,
+        tabId: hit?.tab?.id,
+        owner: hit?.tab?.owner,
+        guest: hit?.guest ?? false,
+      });
+      cb(false);
+      return;
+    }
     if (!hit) {
       this.confirmPermission(wc, perm as WebPermission, cb);
       return;
@@ -380,7 +464,7 @@ export class WebBrowserService {
       annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
       tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, keepAlive: t.keepAlive, owner: t.owner, sessionId: t.sessionId })),
       activeTabId: g.activeTabId,
-      tabLimit: this.cfg().tabLimit || 8,
+      tabLimit: this.tabLimit(),
       devtoolsOpen: tab.devtoolsOpen,
       devtoolsMode: this.cfg().devtoolsMode,
     };
@@ -446,7 +530,13 @@ export class WebBrowserService {
 
   // ---------- group / tab 生命周期 ----------
 
-  private createGroup(sessionId: string, url: string, root: string, manualInput = false): WebGroup {
+  private createGroup(
+    sessionId: string,
+    url: string,
+    root: string,
+    manualInput = false,
+    skipInitialTab = false,
+  ): WebGroup {
     const partition = this.partitionFor(sessionId, root);
     const g: WebGroup = {
       sessionId, root, partition, epoch: ++this.groupSeq,
@@ -460,8 +550,10 @@ export class WebBrowserService {
       annotations: [],
     };
     this.groups.set(sessionId, g);
-    this.newTab(g, url, manualInput);
-    log.info('web.view', 'group created', { sessionId, partition, url: redactUrlForTool(url) });
+    if (!skipInitialTab) {
+      this.newTab(g, url, manualInput);
+    }
+    log.info('web.view', 'group created', { sessionId, partition, url: redactUrlForTool(url), skipInitialTab });
     return g;
   }
 
@@ -552,6 +644,7 @@ export class WebBrowserService {
       clearDownloadCountsCache: (sessionId) => this.downloadHost.clearCountsCache(sessionId),
       maybeEmitAgentViewReady: (g) => this.maybeEmitAgentViewReady(g),
       closeSession: (sessionId) => this.close(sessionId),
+      destroyGroup: (g) => this.destroyGroup(g),
       settlePermPendingIfGroup: (g) => {
         if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
       },
@@ -578,6 +671,7 @@ export class WebBrowserService {
     // 地址栏主动输入 / tab 首载 / 冻结重建同一条闸门：不可渲染的本地文件不导航。
     if (this.blockFileNavigation(g, target, tab)) return;
     tab.status = 'loading';
+    tab.pendingUrl = target;
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
     this.pushState(g);
     log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target: redactUrlForTool(target) });
@@ -606,10 +700,10 @@ export class WebBrowserService {
     })();
   }
 
-  /** 组内页签上限（tabLimit 未配置时默认 8）：newTab / agent tab / window.open
-   *  策略 / 右键菜单置灰共用同一口径 —— 各写一份 `|| 8` 会在改默认值时漂移。 */
+  /** 组内页签上限（tabLimit 未配置时默认 20）：newTab / agent tab / window.open
+   *  策略 / 右键菜单置灰共用同一口径 —— 各写一份默认常量会在调整时漂移。 */
   private tabLimit(): number {
-    return this.cfg().tabLimit || 8;
+    return this.cfg().tabLimit || WEB_TAB_LIMIT_DEFAULT;
   }
 
   /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
@@ -647,10 +741,13 @@ export class WebBrowserService {
   }
 
   /** 新建 tab（webTabNew；url 缺省 = 空白 tab 等地址栏输入）。 */
-  tabNew(sessionId: string, url?: string): void {
+  tabNew(sessionId: string, url?: string): WebTabOpenResult {
     const g = this.groups.get(sessionId);
-    if (!g) return;
-    this.newTab(g, url ?? '');
+    if (!g) return { ok: false };
+    const limit = this.tabLimit();
+    const created = this.newTab(g, url ?? '');
+    if (!created) return { ok: false, reason: 'tab-limit', limit };
+    return { ok: true };
   }
 
   /** 关闭 tab（webTabClose）：关活动 tab 先切相邻；最后一个 = 视图回 off。 */
@@ -675,7 +772,7 @@ export class WebBrowserService {
 
   /** 崩溃/unresponsive 后原地重建：销毁 view 重开，保留 URL（活动 tab 重挂载）。 */
   private recreateTab(g: WebGroup, tab: WebTab): void {
-    const url = tab.url;
+    const url = tab.url || tab.pendingUrl || '';
     const wasActive = tab.id === g.activeTabId;
     this.destroyView(g, tab);
     tab.status = 'ready';
@@ -730,6 +827,7 @@ export class WebBrowserService {
       handleDidNavigate(id, tab, true, (ch, payload) => this.send(ch, payload));
       syncNav();
       this.bridge.reapplyTabAgentViewport(g, tab);
+      this.bridge.maybeReensureAgentDebugger(g, tab);
     });
     wc.on('did-navigate-in-page', syncNav);
     wc.on('page-title-updated', (_e, title) => {
@@ -749,6 +847,7 @@ export class WebBrowserService {
     wc.on('dom-ready', () => {
       void this.applyLocalFileScrollbar(g, tab, wc);
       void this.annotator.ensureNotifyInjected(g, tab).catch(() => undefined);
+      this.bridge.maybeReensureAgentDebugger(g, tab);
     });
 
     wc.on('render-process-gone', (_e, details) => {
@@ -780,6 +879,7 @@ export class WebBrowserService {
       handleConsoleMessage({
         g, tab, level: details.level, message: details.message,
         sourceId: details.sourceId, lineNumber: details.lineNumber,
+        channel: 'wc',
         debugPush: (grp, t, kind, entry) => this.bridge.debugPush(grp, t, kind, entry),
         pushState: (grp) => this.pushState(grp),
       });
@@ -872,24 +972,69 @@ export class WebBrowserService {
 
   noteUrl(root: string, url: string, sessionId?: string): void { poolNoteUrl(root, url, sessionId); }
 
-  async open(sessionId: string, url: string, root: string): Promise<void> {
+  async open(sessionId: string, url: string, root: string): Promise<WebTabOpenResult> {
     const existing = this.groups.get(sessionId);
     if (existing) {
       // 程序化打开（聊天链接 / 终端 URL / 通知）：严格归一化，不享受地址栏的裸路径放宽。
-      if (url) this.navigateExisting(existing, url);
-      else if (this.activeTab(existing).frozen) this.activateTab(sessionId, this.activeTab(existing).id);
+      if (!url) {
+        if (this.activeTab(existing).frozen) {
+          this.activateTab(sessionId, this.activeTab(existing).id);
+          this.evictLru(sessionId);
+        }
+        this.touch(sessionId);
+        this.revealPoppedWindow(existing);
+        this.pushState(existing);
+        return { ok: true };
+      }
+      const target = normalizeNavUrl(url);
+      if (!target) {
+        this.revealPoppedWindow(existing);
+        this.pushState(existing);
+        return { ok: false, reason: 'invalid-url', limit: this.tabLimit() };
+      }
+      const plan = planWebOpen(existing.tabs, existing.activeTabId, target, this.tabLimit());
+      if (plan.kind === 'limit-reached') {
+        log.warn('web.tab', 'tab limit reached on open', { sessionId, limit: plan.limit });
+        return { ok: false, reason: 'tab-limit', limit: plan.limit };
+      }
+      if (plan.kind === 'activate') {
+        const targetTab = existing.tabs.find((t) => t.id === plan.tabId);
+        if (targetTab) {
+          const wasFrozen = targetTab.frozen;
+          this.activateTab(sessionId, targetTab.id);
+          if (targetTab.dead) {
+            this.recreateTab(existing, targetTab);
+            if (targetTab.url !== target) this.loadTabUrl(existing, targetTab, target);
+          } else if (!wasFrozen && plan.reload) {
+            this.loadTabUrl(existing, targetTab, target);
+          }
+        }
+      } else if (plan.kind === 'reuse-blank') {
+        const blankTab = existing.tabs.find((t) => t.id === plan.tabId);
+        if (blankTab && !blankTab.dead) {
+          if (blankTab.frozen) thawTabForNavigationImpl(this.tabLifecycleHost(), existing, blankTab);
+          if (existing.activeTabId !== blankTab.id) this.activateTab(sessionId, blankTab.id);
+          this.loadTabUrl(existing, blankTab, target);
+        }
+      } else {
+        const created = this.newTab(existing, target);
+        if (!created) return { ok: false, reason: 'tab-limit', limit: this.tabLimit() };
+      }
+      this.touch(sessionId);
+      this.evictLru(sessionId);
       this.revealPoppedWindow(existing);
       this.pushState(existing);
-      return;
+      return { ok: true };
     }
     this.createGroup(sessionId, url, root);
     this.evictLru(sessionId);
+    return { ok: true };
   }
 
   /**
    * 地址栏导航（手动输入）= 活动 tab 导航；组尚未建立时按地址栏语义就地建组。
    * **唯一**允许裸本地路径（`/…`、`C:\…`、`\\host\share\…`）的入口，见
-   * `normalizeAddressBarInput`。程序化打开走 `navigateExisting` / `loadTabUrl` 默认严格档。
+   * `normalizeAddressBarInput`。程序化打开走 `open` → `loadTabUrl` 默认严格档。
    */
   navigate(sessionId: string, url: string, root = ''): void {
     const g = this.groups.get(sessionId);
@@ -908,22 +1053,26 @@ export class WebBrowserService {
     }
   }
 
-  /** 程序化 URL 导航（非地址栏）：严格只认显式协议。 */
-  private navigateExisting(g: WebGroup, url: string): void {
-    const tab = this.activeTab(g);
-    if (tab.dead) return;
-    if (tab.frozen) thawTabForNavigationImpl(this.tabLifecycleHost(), g, tab);
-    this.loadTabUrl(g, tab, url);
-  }
-
   goBack(sessionId: string): void {
     const g = this.groups.get(sessionId);
-    if (g) this.activeTab(g).view?.webContents.navigationHistory.goBack();
+    if (!g) return;
+    const tab = this.activeTab(g);
+    const nav = tab.view?.webContents.navigationHistory;
+    if (nav?.canGoBack()) {
+      tab.pendingUrl = undefined;
+      nav.goBack();
+    }
   }
 
   goForward(sessionId: string): void {
     const g = this.groups.get(sessionId);
-    if (g) this.activeTab(g).view?.webContents.navigationHistory.goForward();
+    if (!g) return;
+    const tab = this.activeTab(g);
+    const nav = tab.view?.webContents.navigationHistory;
+    if (nav?.canGoForward()) {
+      tab.pendingUrl = undefined;
+      nav.goForward();
+    }
   }
 
   reload(sessionId: string, hard: boolean): void {
@@ -946,8 +1095,15 @@ export class WebBrowserService {
     this.pushOff(sessionId);
   }
 
-  private destroyGroup(g: WebGroup): void {
+  private destroyGroup(g: WebGroup, opts?: { preserveLastFailure?: boolean }): void {
+    this.bridge.clearSessionState(g.sessionId, opts);
     destroyGroupImpl(this.tabLifecycleHost(), g);
+  }
+
+  private closeTransientGroup(g: WebGroup, opts?: { preserveLastFailure?: boolean }): void {
+    if (this.groups.get(g.sessionId) !== g) return;
+    this.destroyGroup(g, opts);
+    this.pushOff(g.sessionId);
   }
 
   /** LRU：常驻组数超限销毁最久未用的：实现在 webTabLifecycle.ts。 */
@@ -1362,7 +1518,7 @@ export class WebBrowserService {
     popup.on('maximize', scheduleFit);
     popup.on('unmaximize', scheduleFit);
     popup.on('minimize', () => { clearFitTimer(); this.applyViewport(g); this.agentTargetsNotify?.(); });
-    popup.on('restore', () => { scheduleFit(); this.agentTargetsNotify?.(); });
+    popup.on('restore', () => { scheduleFit(); this.applyViewport(g); this.agentTargetsNotify?.(); });
     popup.on('move', () => this.savePopupBounds(popup));
     // 用户点 X 关 popup = 回嵌 dock（不销毁页面）；destroy() 不触发 close（destroyGroup 路径）
     popup.on('close', () => { clearFitTimer(); this.popIn(g, true); });
@@ -1802,9 +1958,11 @@ export class WebBrowserService {
     DEBUGGER_BOUND.add(dbg);
     dbg.on('message', (_e, method, params, sessionId) =>
       this.bridge.onDebuggerMessage(g, tab, method, params as Record<string, unknown>, sessionId));
-    dbg.on('detach', () => {
+    dbg.on('detach', (_e, reason) => {
       // 四标志 + mainFrameId 同清：只清 captureReady 会让 frameReady 残留为真。
       tab.dbg = null;
+      tab.screencastActive = false;
+      tab.screencastFallbackInFlight = false;
       tab.captureEpoch++;
       Object.assign(tab, clearedCaptureState());
       tab.captureWarmup = null;
@@ -1812,7 +1970,7 @@ export class WebBrowserService {
       tab.netDisabledSessions.clear();
       tab.isoContextId = null;
       tab.layerContexts.clear();
-      this.bridge.onDebuggerDetach(tab);
+      this.bridge.onDebuggerDetach(g, tab, reason);
     });
   }
 
@@ -1826,14 +1984,16 @@ export class WebBrowserService {
   onAgentViewReady(sessionId: string, cb: () => void): () => void { return this.bridge.onAgentViewReady(sessionId, cb); }
   agentListTargets(): ReturnType<WebAgentBridgeHost['agentListTargets']> { return this.bridge.agentListTargets(); }
   agentListTabs(sessionId: string, opts?: { includeFrozen?: boolean }): ReturnType<WebAgentBridgeHost['agentListTabs']> { return this.bridge.agentListTabs(sessionId, opts); }
+  agentTabQuota(sessionId: string): ReturnType<WebAgentBridgeHost['agentTabQuota']> { return this.bridge.agentTabQuota(sessionId); }
   agentLastKnownViewport(sessionId: string): ReturnType<WebAgentBridgeHost['agentLastKnownViewport']> { return this.bridge.agentLastKnownViewport(sessionId); }
   agentEnsureActiveTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentEnsureActiveTab']> { return this.bridge.agentEnsureActiveTab(sessionId, root); }
   agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>, targetSessionId?: string): Promise<unknown> { return this.bridge.agentCdpSend(webContentsId, method, params, targetSessionId); }
   agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void { return this.bridge.agentCdpOn(webContentsId, cb); }
-  agentGetExecutionContexts(webContentsId: number): ReturnType<WebAgentBridgeHost['agentGetExecutionContexts']> { return this.bridge.agentGetExecutionContexts(webContentsId); }
+  agentGetExecutionContexts(webContentsId: number, targetSessionId?: string): ReturnType<WebAgentBridgeHost['agentGetExecutionContexts']> { return this.bridge.agentGetExecutionContexts(webContentsId, targetSessionId); }
   agentListOopifTargets(webContentsId: number): ReturnType<WebAgentBridgeHost['agentListOopifTargets']> { return this.bridge.agentListOopifTargets(webContentsId); }
   agentOopifOn(webContentsId: number, cb: Parameters<WebAgentBridgeHost['agentOopifOn']>[1]): () => void { return this.bridge.agentOopifOn(webContentsId, cb); }
   agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> { return this.bridge.agentCaptureJpeg(webContentsId, qualityOrOpts); }
+  agentCaptureDiagnostics(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentCaptureDiagnostics']> { return this.bridge.agentCaptureDiagnostics(sessionId, tabId); }
   agentNewTab(
     sessionId: string,
     root: string,
@@ -1911,6 +2071,8 @@ export class WebBrowserService {
     this.tabRestore.flush(this.groups.values(), this.cfg().restoreTabs !== false);
     this.settingsUnsub?.();
     this.settingsUnsub = undefined;
+    try { this.screenLockUnsub?.(); } catch { /* noop */ }
+    this.screenLockUnsub = undefined;
     this.passwords.dispose();
     this.bridge.clearAll();
     this.downloadHost.clearAll();

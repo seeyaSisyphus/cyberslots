@@ -46,6 +46,7 @@ export interface WebTabLifecycleHost {
   clearDownloadCountsCache: (sessionId: string) => void;
   maybeEmitAgentViewReady: (g: WebGroup) => void;
   closeSession: (sessionId: string) => void;
+  destroyGroup?: (g: WebGroup) => void;
   settlePermPendingIfGroup: (g: WebGroup) => void;
 }
 
@@ -288,10 +289,13 @@ export function destroyViewImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab
   const wcId = tab.view?.webContents.id;
   try { if (tab.dbg?.isAttached()) tab.dbg.detach(); } catch { /* noop */ }
   tab.dbg = null; tab.isoContextId = null;
+  tab.screencastActive = false;
+  tab.screencastFallbackInFlight = false;
   tab.captureEpoch++;
   Object.assign(tab, clearedCaptureState());
   tab.captureWarmup = null;
   tab.initPromise = null;
+  tab.pendingUrl = undefined;
   if (wcId !== undefined) h.clearCdpSub(wcId);
   if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
   tab.debugPending = { console: [], network: [] };
@@ -343,7 +347,8 @@ export function evictLruImpl(h: WebTabLifecycleHost, keepSessionId: string): voi
   }
   for (const g of candidates) {
     if (liveCount <= limit) break;
-    destroyGroupImpl(h, g);
+    if (h.destroyGroup) h.destroyGroup(g);
+    else destroyGroupImpl(h, g);
     h.pushOff(g.sessionId);
     liveCount--;
   }

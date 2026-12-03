@@ -15,7 +15,9 @@ import { sleep, withTimeout } from "../util/async";
 import { BUILTIN_CDP_PROBE_TIMEOUT_MS } from "./browserDomTools";
 import {
   clearAgentTabClosed,
+  formatBuiltinNewPageError,
   isAgentTabClosed,
+  isHistoryNavTool,
   planBuiltinTarget,
 } from "./builtinTargetPlan";
 import {
@@ -26,6 +28,11 @@ import {
 import { rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
 import type { PageLedger, PageTargetCache } from "./pageIdentity";
 import type { BuiltinPageMeta, PageRef } from "./pageRef";
+import {
+  getPinnedPageViewport,
+  setPinnedPageViewport,
+  syncEmulationViewportForPage,
+} from "./pageRuntime";
 import type { SessionGate } from "./sessionGate";
 
 const APP_ATTACH_WAIT_MS = 5_000;
@@ -109,6 +116,14 @@ export function builtinSessionPageImpl(
       });
 
       if (plan.kind === "none") {
+        if (isHistoryNavTool(intent?.toolName)) {
+          throw new Error(
+            L(
+              "PAGE_RESET: 当前会话没有可刷新或导航的活动标签页（原页面可能已关闭、断连或因回合结束被回收）；请先调用 list_pages / select_page，或使用 navigate_page / new_page 打开页面",
+              "PAGE_RESET: No active tab is available for reload/history navigation (the previous page may have been closed, disconnected, or recycled after a turn reset); call list_pages / select_page or open a page with navigate_page / new_page first",
+            ),
+          );
+        }
         throw new Error(
           L(
             "内置浏览器面板未展开，且该会话没有后台页面可观测",
@@ -126,7 +141,7 @@ export function builtinSessionPageImpl(
 
       if (plan.kind === "existing") {
         if (plan.reuseBound && live) {
-          if (!viewReady && boundMeta?.owner === "user" && ref.userTabExplicit) {
+          if (!viewReady && boundMeta?.owner === "user" && ref.userTabExplicit && !getPinnedPageViewport(ref, live)) {
             const lastVp = host.agentLastKnownViewport?.(sessionId);
             applyBuiltinBackgroundViewportImpl(h, sessionId, ref, live, {
               width: lastVp?.width ?? WEB_AGENT_DEFAULT_VIEWPORT.width,
@@ -153,9 +168,17 @@ export function builtinSessionPageImpl(
             }
           } else {
             if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+            await syncSessionMockRoutesToPage(ref, page);
             const meta = ref.builtinPageMeta.get(page);
             if (meta?.owner === "agent") {
-              applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
+              const pinnedVp = getPinnedPageViewport(ref, page);
+              applyBuiltinBackgroundViewportImpl(
+                h,
+                sessionId,
+                ref,
+                page,
+                pinnedVp ? { ...pinnedVp, pinned: true } : undefined,
+              );
               await carryBuiltinBackgroundUrlImpl(h, sessionId, ref, page, carryUrl);
             }
           }
@@ -163,6 +186,7 @@ export function builtinSessionPageImpl(
       } else if (plan.kind === "legacyVisible") {
         page = await ensureBuiltinVisiblePageImpl(h, sessionId, ref, root);
         if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+        await syncSessionMockRoutesToPage(ref, page);
       }
 
       if (!page) {
@@ -177,12 +201,7 @@ export function builtinSessionPageImpl(
           ),
         );
         if (!created) {
-          throw new Error(
-            L(
-              "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
-              "Failed to create built-in browser background tab (tab limit reached or page initialization failed)",
-            ),
-          );
+          throw new Error(formatBuiltinNewPageError(host.agentTabQuota?.(sessionId)));
         }
         createdTabId = created.tabId;
         page = await h.syncBuiltinPage(sessionId, ref, created.targetId);
@@ -196,6 +215,7 @@ export function builtinSessionPageImpl(
           );
         }
         if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+        await syncSessionMockRoutesToPage(ref, page);
         applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
         await carryBuiltinBackgroundUrlImpl(h, sessionId, ref, page, carryUrl);
         log.info("browser", "builtin background page ready", { sessionId, reused: false });
@@ -317,6 +337,7 @@ export async function setPageViewportImpl(
   // 视口/DPR 改变使既有截图像素→CSS 缩放基准失效；清空以防后续 space:"shot" 错算。
   ref.shotScale = undefined;
   ref.shotClipMap = undefined;
+  ref.lastScreenshotProvenanceRecord = undefined;
   ref.screenshot = undefined;
   ref.screenshotUrl = undefined;
   ref.screenshotAt = 0;
@@ -402,6 +423,7 @@ export async function syncBuiltinPageImpl(
   if (existing && !existing.isClosed()) {
     if (!ref.page || ref.page.isClosed())
       h.setBuiltinActionPage(sessionId, ref, existing);
+    await syncSessionMockRoutesToPage(ref, existing);
     return existing;
   }
   const deadline = Date.now() + APP_ATTACH_WAIT_MS;
@@ -421,6 +443,7 @@ export async function syncBuiltinPageImpl(
       adoptBuiltinPageImpl(h, sessionId, ref, page, targetId);
       if (!ref.page || ref.page.isClosed())
         h.setBuiltinActionPage(sessionId, ref, page);
+      await syncSessionMockRoutesToPage(ref, page);
       return page;
     }
     if (Date.now() > deadline) return undefined;
@@ -476,11 +499,19 @@ function adoptBuiltinPageImpl(
   if (rec.owner === undefined) h.ledger.claim(rec.id, sessionId);
   if (ref.appPages.has(page)) {
     ref.builtinPageMeta.set(page, { ...meta });
+    const persistedVp = ref.builtinTabViewports?.get(`${meta.epoch}:${meta.tabId}`);
+    if (persistedVp && !ref.pageViewports?.has(page)) {
+      setPinnedPageViewport(ref, page, persistedVp);
+    }
     void syncSessionMockRoutesToPage(ref, page);
     return;
   }
   ref.appPages.add(page);
   ref.builtinPageMeta.set(page, { ...meta });
+  const persistedVp = ref.builtinTabViewports?.get(`${meta.epoch}:${meta.tabId}`);
+  if (persistedVp && !ref.pageViewports?.has(page)) {
+    setPinnedPageViewport(ref, page, persistedVp);
+  }
   if (!ref.origin || ref.origin !== "builtin") ref.origin = "builtin";
   void syncSessionMockRoutesToPage(ref, page);
   page.on("close", () => h.onPageGone(sessionId, ref, page));
@@ -514,6 +545,7 @@ export function builtinMetaForTargetImpl(
 export function clearBuiltinActionBindingImpl(
   h: BrowserBuiltinPagesHost,
   ref: PageRef,
+  opts?: { preserveUserTabExplicit?: boolean },
 ): void {
   void h.dropPageCdp(ref);
   ref.page = undefined;
@@ -524,19 +556,25 @@ export function clearBuiltinActionBindingImpl(
   ref.screenshotAt = 0;
   ref.shotScale = undefined;
   ref.shotClipMap = undefined;
+  ref.lastScreenshotProvenanceRecord = undefined;
   ref.uidRegistry.clear();
   ref.snapPage = undefined;
   ref.lastSnapshotText = undefined;
+  ref.lastSnapshotFullText = undefined;
+  ref.lastSnapshotFullTruncated = undefined;
   ref.lastSnapshotBoxes = undefined;
-  ref.userTabExplicit = undefined;
+  if (!opts?.preserveUserTabExplicit) {
+    ref.userTabExplicit = undefined;
+  }
   ref.domInfo = undefined;
   ref.domInfoLoaders = undefined;
   ref.sensitiveUids.clear();
+  if (ref.emulation?.viewport) delete ref.emulation.viewport;
   ref.pageUrl = undefined;
   ref.pageTitle = undefined;
 }
 
-/** 切换 builtin 动作目标页：只换 ref.page + 清 uid/domInfo/快照缓存，绝不切用户可视 tab。 */
+/** 切换 builtin 动作目标页：只换 ref.page + 清 uid/domInfo/快照缓存，并同步该页自身固定视口，绝不切用户可视 tab。 */
 export function setBuiltinActionPageImpl(
   h: BrowserBuiltinPagesHost,
   ref: PageRef,
@@ -548,6 +586,7 @@ export function setBuiltinActionPageImpl(
   clearBuiltinActionBindingImpl(h, ref);
   clearAgentTabClosed(ref);
   ref.page = page;
+  syncEmulationViewportForPage(ref, page);
   ref.pageUrl = page.url();
   void h.refreshPageInfo(ref, page);
 }

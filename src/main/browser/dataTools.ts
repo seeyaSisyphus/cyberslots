@@ -131,12 +131,14 @@ export interface ErrorEntriesFilter {
   methodExclude?: readonly string[];
   urlPattern?: string;
   includePreviousDocument?: boolean;
+  pageId?: string;
 }
 
 export interface ConsoleFilter {
   since?: number;
   level?: string;
   includePreviousDocument?: boolean;
+  pageId?: string;
 }
 
 export interface NetworkFilter {
@@ -216,7 +218,7 @@ export function formatErrorEntriesResult(
       if (m && excludeSet.has(m)) return false;
     }
     if (filter?.urlPattern) {
-      const target = item.url ?? item.text;
+      const target = item.url ? stripUrlSensitive(item.url) : redactErrorEntry(item.text);
       if (!matchSimplePattern(target, filter.urlPattern)) return false;
     }
     if (filter?.includePreviousDocument === false && isPreviousDocument(item, snap.navigationId)) {
@@ -238,8 +240,9 @@ export function formatErrorEntriesResult(
     count: redacted.length,
     text: JSON.stringify(
       {
+        ...(filter?.pageId ? { pageId: filter.pageId } : {}),
         url: stripUrlSensitive(snap.url),
-        title: snap.title,
+        title: maskSensitiveInlineText(redactTextUrls(snap.title, "error")),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0
           ? {
@@ -318,8 +321,9 @@ export function formatConsoleResult(
     count: entries.length,
     text: JSON.stringify(
       {
+        ...(filter?.pageId ? { pageId: filter.pageId } : {}),
         url: redactUrlForTool(snap.url),
-        title: snap.title,
+        title: maskSensitiveInlineText(redactTextUrls(snap.title, "full")),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0
           ? {
@@ -389,9 +393,14 @@ export function filterNetworkEntries(
 }
 
 export interface NetworkResultMeta {
+  pageId?: string;
   crossOriginFilteredCount?: number;
   crossOriginFilteredHosts?: string[];
   inactivePageMockCount?: number;
+  mockMethodMismatches?: ReadonlyArray<{ ruleId: string; expectedMethod: string; actualMethod: string; url: string; ts: number }>;
+  mockBlockedCount?: number;
+  mocksLost?: readonly string[];
+  mockUnmatchedPolicy?: string;
 }
 
 export function formatNetworkResult(
@@ -507,15 +516,36 @@ export function formatNetworkResult(
       ),
     );
   }
+  if (meta?.mockMethodMismatches?.length) {
+    const latest = meta.mockMethodMismatches[meta.mockMethodMismatches.length - 1]!;
+    evidenceWarnings.push(
+      L(
+        `检测到 ${meta.mockMethodMismatches.length} 次 Mock method 不符（最近：${latest.ruleId} 期望 ${latest.expectedMethod}，页面实发 ${latest.actualMethod}）；请检查 mock_route.method。`,
+        `Detected ${meta.mockMethodMismatches.length} mock method mismatch(es) (latest: ${latest.ruleId} expected ${latest.expectedMethod}, saw ${latest.actualMethod}); check mock_route.method.`,
+      ),
+    );
+  }
+  if (meta?.mockBlockedCount) {
+    evidenceWarnings.push(
+      L(
+        `已有 ${meta.mockBlockedCount} 条未命中请求被 unmatchedPolicy (${meta.mockUnmatchedPolicy ?? "block-writes"}) 阻断，未发往真实后端。`,
+        `${meta.mockBlockedCount} unmatched request(s) blocked locally by unmatchedPolicy (${meta.mockUnmatchedPolicy ?? "block-writes"}).`,
+      ),
+    );
+  }
   return {
     count: entries.length,
     text: JSON.stringify(
       {
+        ...(meta?.pageId ? { pageId: meta.pageId } : {}),
         url: redactUrlForTool(snap.url),
-        title: snap.title,
+        title: maskSensitiveInlineText(redactTextUrls(snap.title, "full")),
         ...(evidenceWarnings.length > 0 ? { evidenceWarnings } : {}),
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0 ? { previousDocumentOmittedCount } : {}),
+        ...(meta?.mocksLost?.length ? { mocksLost: meta.mocksLost } : {}),
+        ...(meta?.mockBlockedCount ? { mockBlockedCount: meta.mockBlockedCount } : {}),
+        ...(meta?.mockMethodMismatches?.length ? { mockMethodMismatches: meta.mockMethodMismatches.slice(-10) } : {}),
         count: entries.length,
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         ...(meta?.crossOriginFilteredCount
@@ -538,6 +568,7 @@ export function formatNetworkResult(
 export function formatStorageResult(
   snap: StorageBufferSnapshot,
   values: boolean,
+  pageId?: string,
 ): DataToolOutput {
   const entries = snap.entries.map(([key, value, chars]) => ({
     key,
@@ -548,6 +579,7 @@ export function formatStorageResult(
     count: entries.length,
     text: JSON.stringify(
       {
+        ...(pageId ? { pageId } : {}),
         origin: snap.origin,
         ...(snap.storageType ? { storageType: snap.storageType } : {}),
         ...(snap.databases ? { databases: snap.databases } : {}),

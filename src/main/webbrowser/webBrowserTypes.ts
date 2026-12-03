@@ -31,6 +31,10 @@ export interface WebTab {
   zeroMounted: boolean;
   status: WebViewState['status'];
   url: string;
+  /** 最近一次主动发起的待落定目标 URL（加载中/失败回退用，避免快速连击时误判为空白页）。 */
+  pendingUrl?: string;
+  /** 最近一次有效的 http(s) 页面 URL（标签页退化为 chrome-error:// 时保留溯源）。 */
+  lastValidUrl?: string;
   title: string;
   errorCode?: number;
   errorText?: string;
@@ -157,6 +161,12 @@ export interface WebTab {
   navSeq: number;
   dead: boolean;
   devtoolsOpen: boolean;
+  /** 该标签页当前是否处于主动 Page.startScreencast 会话（避免截图兜底启停冲突）。 */
+  screencastActive?: boolean;
+  /** 该标签页当前是否正有一次性 screencast 单帧兜底截图中。 */
+  screencastFallbackInFlight?: boolean;
+  /** Console 错误 1500ms 去重窗口指纹表（按通道存储时间戳数组，防同条连发与跨通道误吞）。 */
+  recentConsoleFingerprints?: Map<string, number[]>;
   /** 最近激活时刻（组内 LRU 自动冻结的受害序；永不冻活动 tab） */
   lastActiveAt: number;
   /* CDP 批注管线 */

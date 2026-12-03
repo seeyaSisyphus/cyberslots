@@ -37,7 +37,7 @@ const agentCloseTab = vi.fn<(sessionId: string, tabId: string) => Promise<boolea
 const closeAgentTabs = vi.fn<(sessionId: string) => void>();
 const agentMountZeroBounds = vi.fn<(sessionId: string, tabId: string) => void>();
 const agentSetBackgroundViewport = vi.fn<(sessionId: string, tabId: string, width: number, height: number, opts?: Record<string, unknown>) => void>();
-const agentClearBackgroundViewport = vi.fn<(sessionId: string, tabId: string) => void>();
+const agentClearBackgroundViewport = vi.fn<(sessionId: string, tabId: string) => boolean | void>();
 const agentLastKnownViewport = vi.fn<(sessionId: string) => { width: number; height: number } | null>();
 const agentActivateTab = vi.fn<(sessionId: string, tabId: string) => { ok: boolean; visible: boolean; popped: boolean }>();
 const hostStop = vi.fn();
@@ -69,7 +69,7 @@ vi.mock('../log/logger', () => ({
 
 import { BrowserService } from './BrowserService';
 import { createBrowserHost } from './hostFactory';
-import { probeNavigatedDocument } from './navProbe';
+import { probeNavigatedDocument, reloadResolvingLostLifecycle } from './navProbe';
 import { FakePage, fakeCdpSession } from './__fixtures__/fakePage';
 
 type Send = ReturnType<typeof vi.fn>;
@@ -1323,6 +1323,98 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     expect(refAfter?.page).toBe(agent3);
   });
 
+  it('Windows 反馈 #1：close_page/单页 close 保留 scope:"session" Mock；休眠 pageId 经 turnEnded 报明确 stale 原因（跨会话仍不可用）；无活动页 reload 不再静默开 about:blank', async () => {
+    const { svc, pages } = harness();
+    const agent1 = builtinPage('builtin-a1', 'https://app.example/calendar');
+    const agent2 = builtinPage('builtin-a2', 'https://app.example/detail');
+    pages.push(agent1, agent2);
+    const tabs: Array<{
+      targetId: string;
+      tabId: string;
+      epoch: number;
+      sessionId: string;
+      webContentsId: number;
+      url: string;
+      title: string;
+      owner: 'user' | 'agent';
+      active: boolean;
+    }> = [
+      { targetId: agent1.targetId, tabId: 'tab-a1', epoch: 1, sessionId: 's1', webContentsId: 10, url: agent1.currentUrl, title: 'Cal', owner: 'agent', active: false },
+    ];
+    agentListTabs.mockImplementation(() => tabs);
+    agentCloseTab.mockImplementation(async (_sid, tabId) => {
+      const idx = tabs.findIndex((t) => t.tabId === tabId);
+      if (idx >= 0) tabs.splice(idx, 1);
+      return true;
+    });
+    closeAgentTabs.mockImplementation(() => {
+      tabs.length = 0;
+    });
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://app.example/calendar' });
+    const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ pageId: string; owner: string }>;
+    const pid1 = listed.find((e) => e.owner === 'agent')!.pageId;
+
+    // 1) 注册 scope:"session" 与 scope:"page" Mock，然后关闭唯一 agent tab
+    const regSess = await svc.execute('s1', 'mock_route', {
+      ruleId: 'sess-keep',
+      urlPattern: '/api/calendar',
+      scope: 'session',
+      body: '{"ok":true}',
+    });
+    expect(regSess.isError).toBeUndefined();
+    const regPage = await svc.execute('s1', 'mock_route', {
+      ruleId: 'page-drop',
+      urlPattern: '/api/page-only',
+      scope: 'page',
+      body: '{"ok":true}',
+    });
+    expect(regPage.isError).toBeUndefined();
+
+    const closed = await svc.execute('s1', 'close_page', { pageId: pid1 });
+    expect(closed.isError).toBeUndefined();
+    const mocksAfterClose = JSON.parse(textOf(await svc.execute('s1', 'list_mocks', {}))) as {
+      mocks: Array<{ ruleId: string }>;
+    };
+    expect(mocksAfterClose.mocks.map((m) => m.ruleId)).toEqual(['sess-keep']);
+
+    // 2) 无活动页时调用 reload：必须报 PAGE_RESET 错误，绝不自动新建 about:blank 标签页
+    agentNewTab.mockClear();
+    const reloadEmpty = await svc.execute('s1', 'reload', {});
+    expect(reloadEmpty.isError).toBe(true);
+    expect(textOf(reloadEmpty)).toContain('PAGE_RESET');
+    expect(agentNewTab).not.toHaveBeenCalled();
+
+    // 3) 跨进程导航旧 Page 销毁（id 进入休眠）后遭遇 turnEnded：
+    //    原会话 select_page(旧 pageId) 拿到明确 stale 原因，其他会话仍返回 unavailable（I7）
+    tabs.push({
+      targetId: agent2.targetId,
+      tabId: 'tab-a2',
+      epoch: 1,
+      sessionId: 's1',
+      webContentsId: 11,
+      url: agent2.currentUrl,
+      title: 'Detail',
+      owner: 'agent',
+      active: false,
+    });
+    await svc.execute('s1', 'navigate_page', { url: 'https://app.example/detail' });
+    const list2 = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ pageId: string; owner: string }>;
+    const pid2 = list2.find((e) => e.owner === 'agent')!.pageId;
+    // 模拟跨进程换代：Page 触发 close（ledger.release → dormant），随后回合结束回收 agent tabs
+    await agent2.close();
+    svc.turnEnded('s1');
+
+    const ownSelect = await svc.execute('s1', 'select_page', { pageId: pid2 });
+    expect(ownSelect.isError).toBe(true);
+    expect(textOf(ownSelect)).toContain('回合结束');
+    expect(textOf(ownSelect)).not.toContain('不存在或不属于本会话');
+
+    const otherSelect = await svc.execute('s2', 'select_page', { pageId: pid2 });
+    expect(otherSelect.isError).toBe(true);
+    expect(textOf(otherSelect)).toContain('不存在或不属于本会话');
+  });
+
   it('managed 模式保留 BUDGET.viewport（1280x800），不受 builtin 1080p 影响', async () => {
     vi.mocked(createBrowserHost).mockReturnValueOnce({
       mode: 'managed',
@@ -1347,5 +1439,126 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
 
     await svc.execute('s1', 'snapshot', {});
     expect(setViewportSize).toHaveBeenCalledWith({ width: 1280, height: 800 });
+  });
+
+  it('Review 回归：单页跨进程换代保留 builtinTabViewports 与 userTabExplicit；turnEnded 清空末页桶状态；可见 tab 清除视口不重复发 clearDeviceMetricsOverride；chrome-error reload 不提前返回', async () => {
+    const { svc, pages, ctx } = harness();
+    const cdpSent: Array<{ page: FakePage; method: string; idx: number }> = [];
+    let seq = 0;
+    ctx.newCDPSession = async (p: FakePage) => {
+      const base = fakeCdpSession(p);
+      const origSend = base.send.bind(base);
+      base.send = (async (method: string, params?: Record<string, unknown>) => {
+        cdpSent.push({ page: p, method, idx: ++seq });
+        return origSend(method, params);
+      }) as never;
+      return base;
+    };
+
+    const agent1 = builtinPage('nav-a1', 'https://app.example/one');
+    const agent2 = builtinPage('nav-a2', 'https://other.example/two');
+    const user1 = builtinPage('nav-u1', 'https://user.example/one');
+    const user2 = builtinPage('nav-u2', 'https://user.example/two');
+    for (const p of [agent1, agent2, user1, user2]) {
+      p.context = () => ctx as never;
+    }
+    pages.push(agent1, agent2, user1, user2);
+    const tabs: Array<{
+      targetId: string;
+      tabId: string;
+      epoch: number;
+      sessionId: string;
+      webContentsId: number;
+      url: string;
+      title: string;
+      owner: 'user' | 'agent';
+      active: boolean;
+    }> = [
+      { targetId: agent1.targetId, tabId: 'tab-a1', epoch: 1, sessionId: 's1', webContentsId: 10, url: agent1.currentUrl, title: 'One', owner: 'agent', active: true },
+      { targetId: user1.targetId, tabId: 'tab-u1', epoch: 1, sessionId: 's1', webContentsId: 11, url: user1.currentUrl, title: 'User', owner: 'user', active: false },
+    ];
+    agentListTabs.mockImplementation(() => tabs);
+
+    // 1) 为单一 agent tab 设置钉住视口，然后模拟跨进程导航旧 Page close（tab 仍存活）
+    await svc.execute('s1', 'navigate_page', { url: 'https://app.example/one' });
+    await svc.execute('s1', 'set_viewport', { width: 390, height: 844 });
+    const ref = (svc as unknown as { refFor: (id: string) => {
+      page?: FakePage;
+      builtinTabViewports?: Map<string, unknown>;
+      userTabExplicit?: boolean;
+      emulation?: unknown;
+      pageTitle?: string;
+    } }).refFor('s1');
+    expect(ref.builtinTabViewports?.has('1:tab-a1')).toBe(true);
+
+    // 单 tab 仅关掉 agent1 的 Page（tab-a1 仍在 tabs 中 → stillLiveTab=true）
+    agent1.closeCalls = 0;
+    agent1.emitClose();
+    expect(ref.builtinTabViewports?.has('1:tab-a1')).toBe(true);
+
+    // 新 Page agent2 接替同一 tab-a1 → 必须重放保留的 390x844 钉住视口
+    tabs[0] = { ...tabs[0]!, targetId: agent2.targetId, url: agent2.currentUrl };
+    await svc.execute('s1', 'snapshot', {});
+    expect(ref.page).toBe(agent2);
+    expect(agentSetBackgroundViewport).toHaveBeenCalledWith(
+      's1',
+      'tab-a1',
+      390,
+      844,
+      expect.objectContaining({ pinned: true }),
+    );
+
+    // 2) visible builtin tab 重置 viewport 时：clearViewportOverride 在 agentClearBackgroundViewport 返回 true 时不追加尾部 Emulation.clearDeviceMetricsOverride
+    cdpSent.length = 0;
+    agentClearBackgroundViewport.mockReturnValue(true);
+    const clrIdxStart = seq;
+    await svc.execute('s1', 'emulate', { reset: ['viewport'] });
+    const clrMetricCalls = cdpSent.filter((c) => c.idx > clrIdxStart && c.method === 'Emulation.clearDeviceMetricsOverride');
+    expect(clrMetricCalls).toHaveLength(1);
+    agentClearBackgroundViewport.mockReset();
+
+    // 3) turnEnded 清 ref.page 后 closeAgentTabs 关闭唯一 agent tab：onPageGone 必须清理 builtinTabViewports 桶与 emulation 状态
+    await svc.execute('s1', 'set_viewport', { width: 412, height: 915 });
+    await svc.execute('s1', 'emulate', { colorScheme: 'dark' });
+    expect(ref.emulation).toBeDefined();
+    tabs.splice(0, 1); // 移除 tab-a1
+    closeAgentTabs.mockImplementationOnce(() => {
+      void agent2.close();
+    });
+    svc.turnEnded('s1');
+    await Promise.resolve();
+    expect(ref.builtinTabViewports?.has('1:tab-a1')).toBe(false);
+    expect(ref.emulation).toBeUndefined();
+
+    // 4) 显式 select_page 选中 user tab 后跨进程换代：userTabExplicit 保持 true
+    const listedUser = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ pageId: string; owner: string }>;
+    const userPid = listedUser.find((e) => e.owner === 'user')!.pageId;
+    await svc.execute('s1', 'select_page', { pageId: userPid });
+    expect(ref.userTabExplicit).toBe(true);
+    user1.emitClose();
+    expect(ref.userTabExplicit).toBe(true);
+
+    // 5) chrome-error:// 页面 reload 时 reloadResolvingLostLifecycle 不得凭旧 chrome-error 文档提前返回
+    let reloadResolved = false;
+    let resolveReload!: () => void;
+    const errPage = new FakePage('chrome-err', {
+      url: 'chrome-error://chromewebdata/',
+      evaluate: () => ({ href: 'chrome-error://chromewebdata/', rs: 'complete', ageMs: 5_000 }),
+    });
+    errPage.reload = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          resolveReload = () => {
+            reloadResolved = true;
+            r();
+          };
+        }),
+    );
+    const reloading = reloadResolvingLostLifecycle(errPage as never, 5_000, 'commit');
+    await new Promise((r) => setTimeout(r, 150));
+    expect(reloadResolved).toBe(false);
+    resolveReload();
+    await reloading;
+    expect(reloadResolved).toBe(true);
   });
 });

@@ -1018,4 +1018,86 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       await bridge.stop();
     }
   });
+
+  it('重复调用 setAutoAttach / notifyTargetsChanged 时对已挂接 targetId 绝不重复广播 Target.attachedToTarget', async () => {
+    const { backend } = fakeBackend([target(77)]);
+    const bridge = new BuiltinCdpBridge(backend);
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      bridge.notifyTargetsChanged();
+      bridge.notifyTargetsChanged();
+      await new Promise((r) => setTimeout(r, 30));
+      const attached = client.events.filter(
+        (e) =>
+          e.method === 'Target.attachedToTarget' &&
+          (e.params.targetInfo as { targetId?: string } | undefined)?.targetId === tid(77),
+      );
+      expect(attached).toHaveLength(1);
+    } finally {
+      await client.close().catch(() => undefined);
+      await bridge.stop();
+    }
+  });
+
+  it('HOST_LOCKED 透传 CDP 错误码且 OOPIF Runtime.enable 命中缓存时不发 Runtime.disable', async () => {
+    const sent: Array<{ method: string; targetSessionId?: string }> = [];
+    let oopifCb: ((ev: BuiltinOopifBridgeEvent) => void) | undefined;
+    const bridge = new BuiltinCdpBridge({
+      listTargets: () => [target(42)],
+      sendCdp: vi.fn(async (_wc, method, _params, targetSessionId) => {
+        sent.push({ method, ...(targetSessionId ? { targetSessionId } : {}) });
+        return {};
+      }),
+      onCdpEvent: () => () => undefined,
+      getExecutionContexts: (_wc, targetSessionId) =>
+        targetSessionId === 'el-sub-2'
+          ? [{ id: 19, origin: 'https://iframe.example', name: '', uniqueId: 'sub-u1', auxData: { isDefault: true } }]
+          : [],
+      listOopifTargets: () => [
+        { sessionId: 'el-sub-2', targetId: 'oopif-t2', type: 'iframe', url: 'https://iframe.example/', title: '' },
+      ],
+      onOopifEvent: (_wc, cb) => {
+        oopifCb = cb;
+        return () => {
+          oopifCb = undefined;
+        };
+      },
+      captureJpeg: vi.fn(async () => {
+        throw new Error('HOST_LOCKED: host OS screen locked');
+      }),
+      userAgent: () => 'UA',
+    });
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const pageSes = client.events.find((e) => e.method === 'Target.attachedToTarget')!.params.sessionId as string;
+
+      await expect(client.send('Page.captureScreenshot', {}, pageSes)).rejects.toMatchObject({
+        message: 'HOST_LOCKED',
+      });
+
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true }, pageSes);
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes);
+      const oopifSes = client.events.find(
+        (e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes,
+      )!.params.sessionId as string;
+
+      await client.send('Runtime.enable', {}, oopifSes);
+      expect(sent.some((m) => m.method === 'Runtime.disable' && m.targetSessionId === 'el-sub-2')).toBe(false);
+      expect(sent.some((m) => m.method === 'Runtime.enable' && m.targetSessionId === 'el-sub-2')).toBe(true);
+      await client.waitEvent(
+        (e) => e.method === 'Runtime.executionContextCreated' && e.sessionId === oopifSes,
+      );
+      expect(oopifCb).toBeDefined();
+    } finally {
+      await client.close().catch(() => undefined);
+      await bridge.stop();
+    }
+  });
 });

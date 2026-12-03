@@ -8,7 +8,8 @@
  *  - `browserBuiltinPages.ts`（builtinSessionPageImpl 实际绑定/建页）
  */
 
-import type { BuiltinAgentTabTarget } from "./hostTypes";
+import type { BuiltinAgentTabTarget, BuiltinAgentTabQuota } from "./hostTypes";
+import { L } from "../i18n";
 import type { BuiltinPageMeta } from "./pageRef";
 import { originKeyOfUrl } from "./snapshotWire";
 
@@ -78,6 +79,11 @@ export function isBlankBuiltinUrl(rawUrl?: string): boolean {
     u.startsWith("chrome://newtab") ||
     u.startsWith("edge://newtab")
   );
+}
+
+/** 刷新/前进/后退依赖既有页面历史，绝不静默创建空白 about:blank 标签页充数。 */
+export function isHistoryNavTool(toolName?: string): boolean {
+  return toolName === "reload" || toolName === "go_back" || toolName === "go_forward";
 }
 
 /** 无绑定时首次意图是否偏好进入独立 1080p agent tab（避免挤占可见用户窄侧栏）。 */
@@ -168,7 +174,8 @@ function findBoundLive(
 }
 
 function planLegacySinglePage(input: BuiltinTargetPlanInput): BuiltinTargetPlan {
-  const mode = input.backgroundMode ?? "create";
+  const historyNav = isHistoryNavTool(input.toolName);
+  const mode = historyNav ? "reuse" : (input.backgroundMode ?? "create");
   const targets = input.targets;
   const existingAgent = pickAgentTarget(targets);
   if (input.boundMeta) {
@@ -202,9 +209,10 @@ function planLegacySinglePage(input: BuiltinTargetPlanInput): BuiltinTargetPlan 
   }
   if (input.viewReady) {
     const activeTarget = pickActiveTarget(targets);
-    if (activeTarget) {
+    if (activeTarget && (!historyNav || activeTarget.owner === "agent" || !isBlankBuiltinUrl(activeTarget.url))) {
       return { kind: "existing", reuseBound: false, target: identityFromTarget(activeTarget) };
     }
+    if (mode === "reuse") return existingAgent ? { kind: "existing", reuseBound: false, target: identityFromTarget(existingAgent) } : { kind: "none" };
     return { kind: "legacyVisible" };
   }
   if (existingAgent) {
@@ -217,7 +225,8 @@ function planLegacySinglePage(input: BuiltinTargetPlanInput): BuiltinTargetPlan 
 export function planBuiltinTarget(input: BuiltinTargetPlanInput): BuiltinTargetPlan {
   if (!input.agentTabs) return planLegacySinglePage(input);
 
-  const mode = input.backgroundMode ?? "create";
+  const historyNav = isHistoryNavTool(input.toolName);
+  const mode = historyNav ? "reuse" : (input.backgroundMode ?? "create");
   const targets = input.targets;
   const existingAgent = pickAgentTarget(targets);
   const wasAgentBound =
@@ -261,9 +270,14 @@ export function planBuiltinTarget(input: BuiltinTargetPlanInput): BuiltinTargetP
 
   const activeTarget = pickActiveTarget(targets);
 
-  // 2) 只读复用旁路（远程推流/抓帧/触控）：绝不建新页；已进入 agent 轨道后绝不回落旁观 user tab。
+  // 2) 只读复用旁路（远程推流/抓帧/触控，以及 reload/go_back/go_forward）：绝不建新页；已进入 agent 轨道后绝不回落旁观 user tab。
   if (mode === "reuse") {
-    if (input.viewReady && activeTarget && (!wasAgentBound || activeTarget.owner === "agent")) {
+    if (
+      input.viewReady &&
+      activeTarget &&
+      (!wasAgentBound || activeTarget.owner === "agent") &&
+      (!historyNav || activeTarget.owner === "agent" || !isBlankBuiltinUrl(activeTarget.url))
+    ) {
       return { kind: "existing", reuseBound: false, target: identityFromTarget(activeTarget) };
     }
     if (existingAgent) {
@@ -297,4 +311,73 @@ export function planBuiltinTarget(input: BuiltinTargetPlanInput): BuiltinTargetP
     return { kind: "existing", reuseBound: false, target: identityFromTarget(existingAgent) };
   }
   return { kind: "createAgent" };
+}
+
+export function parseListOwnerFilter(args?: Record<string, unknown>): "agent" | "user" | "all" {
+  return args?.owner === "agent" || args?.owner === "user" ? args.owner : "all";
+}
+
+export function matchesBuiltinOwnerFilter(
+  tabOwner: "agent" | "user",
+  filter: "agent" | "user" | "all",
+): boolean {
+  return filter === "all" || tabOwner === filter;
+}
+
+export function builtinUrlHealthFields(
+  rawUrl: string,
+  lastValidUrl: string | undefined,
+  redact: (u: string) => string,
+): Record<string, unknown> {
+  const degraded = rawUrl.trim().toLowerCase().startsWith("chrome-error://");
+  return {
+    ...(degraded ? { degraded: true } : {}),
+    ...(lastValidUrl && lastValidUrl !== rawUrl ? { lastValidUrl: redact(lastValidUrl) } : {}),
+  };
+}
+
+export function formatBuiltinNewPageError(quota?: BuiltinAgentTabQuota): string {
+  const reason = quota?.lastFailure?.reason;
+  if (reason === "tab-limit" || (quota && quota.remaining <= 0)) {
+    const cur = quota?.current ?? quota?.lastFailure?.current ?? 0;
+    const lim = quota?.limit ?? quota?.lastFailure?.limit ?? 0;
+    const ag = quota?.agentCount ?? quota?.lastFailure?.agentCount ?? 0;
+    const us = quota?.userCount ?? quota?.lastFailure?.userCount ?? 0;
+    return L(
+      `TAB_LIMIT_REACHED: 已达标签页上限（当前 ${cur}/${lim}：agent=${ag}, user=${us}）；请先 close_page 释放不再使用的 agent 标签页`,
+      `TAB_LIMIT_REACHED: Tab limit reached (${cur}/${lim}: agent=${ag}, user=${us}); call close_page to release unused agent tabs`,
+    );
+  }
+  if (reason === "view-unavailable") {
+    return L(
+      "VIEW_UNAVAILABLE: 内置浏览器宿主视图已销毁或不可用，无法创建后台 agent 标签页",
+      "VIEW_UNAVAILABLE: Built-in browser host view is destroyed or unavailable; cannot create background agent tab",
+    );
+  }
+  if (reason === "init-failed") {
+    return L(
+      "TAB_INIT_FAILED: 后台 agent 标签页创建后渲染进程/CDP 初始化未就绪（已自动回收，未残留僵尸页签）",
+      "TAB_INIT_FAILED: Background agent tab renderer/CDP initialization failed (zombie tab automatically cleaned up)",
+    );
+  }
+  return L(
+    "内置浏览器 agent tab 创建失败（tab 上限或视图不可用）",
+    "Failed to create built-in browser agent tab (tab limit reached or view unavailable)",
+  );
+}
+
+export function formatCloseQuotaSuffix(quota?: BuiltinAgentTabQuota): string {
+  if (!quota) return "";
+  return L(
+    `（剩余标签配额 ${quota.remaining}/${quota.limit}）`,
+    ` (remaining tab quota ${quota.remaining}/${quota.limit})`,
+  );
+}
+
+export function userTabSelectWarning(owner?: "agent" | "user"): string {
+  if (owner !== "user") return "";
+  return L(
+    " [提示：当前选中为用户标签页，与用户右侧可视面板共享同一页面，且受保护不可被 close_page 关闭]",
+    " [Note: selected tab is user-owned, shares the live browser pane, and cannot be closed via close_page]",
+  );
 }

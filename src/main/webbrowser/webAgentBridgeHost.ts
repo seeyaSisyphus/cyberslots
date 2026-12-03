@@ -4,15 +4,15 @@
  *  - agent* CDP 桥原语（目标枚举 / 就位 / 转发 / 截图 / 后台 tab / 正文取体 / localStorage）
  *  - 调试事件增量缓冲与清空（debugPush / flushDebug / debugClear / debugDrawerToggle）
  */
-import { nativeImage } from 'electron';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import { IPC } from '../../shared/ipc';
 import { cutText } from '../../shared/text';
 import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebTabOwner } from '../../shared/webBrowser';
 import { log } from '../log/logger';
-import { withTimeout } from '../util/async';
-import { isStructuredCaptureError, planBuiltinWcvCapture } from '../util/captureSurfacePolicy';
+import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
 import { L } from '../i18n';
+import { captureAgentTabImpl, noteAgentScreencastCommand, type AgentCaptureOptions } from './webAgentCapture';
+export type { AgentCaptureOptions } from './webAgentCapture';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
 import { netEntryId } from './netEntryId';
 import type { NetBodyFetchOptions } from './netBodyFetch';
@@ -26,33 +26,34 @@ import { noteRecordSignal } from './recordEvidence';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
 import { ExecutionContextCache } from './executionContextCache';
 import { OopifTargetTracker, type OopifBridgeEvent } from './oopifTargetTracker';
-import { handleConsoleMessage } from './webSessionPartition';
+import {
+  computeAgentTabQuota,
+  handleConsoleMessage,
+  noteAgentTabFailure,
+  recordFrameCdpConsole,
+  type AgentNewTabFailure,
+  type AgentTabQuotaInfo,
+} from './webSessionPartition';
 
 export interface WebAgentBridgeEnv {
   groups: Map<string, WebGroup>;
   getWin: () => BrowserWindow | null;
   tabLimit: () => number;
   activeTab: (g: WebGroup) => WebTab;
-  createGroup: (sessionId: string, url: string, root: string) => WebGroup;
+  createGroup: (sessionId: string, url: string, root: string, opts?: { skipInitialTab?: boolean }) => WebGroup;
   activateTab: (sessionId: string, tabId: string) => void;
   tabClose: (sessionId: string, tabId: string) => void;
+  closeTransientGroup?: (g: WebGroup, opts?: { preserveLastFailure?: boolean }) => void;
   recreateTab: (g: WebGroup, tab: WebTab) => void;
   buildView: (g: WebGroup, tab: WebTab, deferred: boolean) => WebContentsView;
   ensureDebugger: (g: WebGroup, tab: WebTab) => Promise<Electron.Debugger>;
   captureFlags: (tab: WebTab) => CaptureFlags;
   markAgentInput: (tab: WebTab, method: string) => void;
+  isHostLocked?: () => boolean;
   onLayerMessage: (g: WebGroup, tab: WebTab, payload: string, executionContextId?: number) => Promise<void>;
   onNotifyMessage: (g: WebGroup, tab: WebTab, payload: string) => void;
   pushState: (g: WebGroup) => void;
   send: (channel: string, payload: unknown) => void;
-}
-
-export interface AgentCaptureOptions {
-  format?: 'png' | 'jpeg' | 'webp';
-  quality?: number;
-  clip?: { x: number; y: number; width: number; height: number; scale?: number };
-  captureBeyondViewport?: boolean;
-  fromSurface?: boolean;
 }
 
 export interface AgentViewportOptions {
@@ -62,46 +63,6 @@ export interface AgentViewportOptions {
 }
 
 const DEFAULT_AGENT_VIEWPORT = WEB_AGENT_DEFAULT_VIEWPORT;
-const MAX_CAPTURE_PIXELS = 16_777_216;
-
-function encodeCaptureWithClip(
-  data: string,
-  format: 'png' | 'jpeg' | 'webp',
-  quality: number,
-  clip: AgentCaptureOptions['clip'],
-): string {
-  if (!clip) return data;
-  const scale = clip.scale ?? 1;
-  const expectedWidth = Math.max(1, Math.round(clip.width * scale));
-  const expectedHeight = Math.max(1, Math.round(clip.height * scale));
-  const image = nativeImage.createFromBuffer(Buffer.from(data, 'base64'));
-  const size = image.getSize();
-  if (Math.abs(size.width - expectedWidth) <= 1 && Math.abs(size.height - expectedHeight) <= 1) return data;
-  if (format === 'webp') {
-    throw new Error(
-      L(
-        'INVALID_CLIP: 当前宿主未按 clip 返回图像，WebP 不支持本地裁剪回退',
-        'INVALID_CLIP: Host did not return a clipped image, and WebP local crop fallback is unsupported',
-      ),
-    );
-  }
-  const rect = {
-    x: Math.round(clip.x * scale),
-    y: Math.round(clip.y * scale),
-    width: expectedWidth,
-    height: expectedHeight,
-  };
-  if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > size.width || rect.y + rect.height > size.height) {
-    throw new Error(
-      L(
-        `INVALID_CLIP: 返回帧 ${size.width}×${size.height} 无法覆盖请求裁剪区域`,
-        `INVALID_CLIP: Captured frame (${size.width}x${size.height}) does not cover requested clip rect`,
-      ),
-    );
-  }
-  const cropped = image.crop(rect);
-  return (format === 'png' ? cropped.toPNG() : cropped.toJPEG(quality)).toString('base64');
-}
 
 export class WebAgentBridgeHost {
   private agentTargetsNotify: (() => void) | null = null;
@@ -110,7 +71,14 @@ export class WebAgentBridgeHost {
   private readonly agentViewReadySubs = new Map<string, Set<() => void>>();
   private readonly execCtxCache = new ExecutionContextCache();
   private readonly oopifs = new OopifTargetTracker();
+  private readonly reattachTimers = new Map<WebTab, ReturnType<typeof setTimeout>>();
+  private readonly reattachAttempts = new WeakMap<WebTab, number>();
+  private readonly captureDiag = new Map<string, BuiltinCaptureDiagnostics>();
+  private readonly lastNewTabFailure = new Map<string, AgentNewTabFailure>();
+  private readonly newTabSeqBySession = new Map<string, number>();
+  private newTabSeq = 0;
   private isoSeq = 0;
+  private readonly pendingScreencastStarts = new WeakMap<WebTab, number>();
 
   constructor(private readonly env: WebAgentBridgeEnv) {}
 
@@ -129,11 +97,98 @@ export class WebAgentBridgeHost {
     this.oopifs.clear(wcId);
   }
 
-  onDebuggerDetach(tab: WebTab): void {
+  onDebuggerDetach(g: WebGroup, tab: WebTab, reason?: string): void {
+    tab.screencastActive = false;
+    tab.screencastFallbackInFlight = false;
     const wcId = tab.view?.webContents.id;
-    if (wcId === undefined) return;
-    this.execCtxCache.clear(wcId);
-    this.oopifs.clear(wcId);
+    if (wcId !== undefined) {
+      this.execCtxCache.clear(wcId);
+      this.oopifs.clear(wcId);
+    }
+    log.warn('web.debug', 'debugger detached', {
+      sessionId: g.sessionId,
+      tabId: tab.id,
+      owner: tab.owner,
+      reason: reason || 'unknown',
+    });
+    this.agentTargetsNotify?.();
+    if (
+      tab.owner !== 'agent' ||
+      tab.dead ||
+      tab.frozen ||
+      !tab.view ||
+      tab.view.webContents.isDestroyed() ||
+      reason === 'canceled_by_user' ||
+      reason === 'target closed'
+    ) {
+      return;
+    }
+    const attempts = this.reattachAttempts.get(tab) ?? 0;
+    if (attempts >= 3 || this.reattachTimers.has(tab)) return;
+    this.reattachAttempts.set(tab, attempts + 1);
+    const timer = setTimeout(() => {
+      this.reattachTimers.delete(tab);
+      if (
+        this.env.groups.get(g.sessionId) !== g ||
+        !g.tabs.includes(tab) ||
+        tab.dead ||
+        tab.frozen ||
+        !tab.view ||
+        tab.view.webContents.isDestroyed() ||
+        isTargetExposed(this.env.captureFlags(tab))
+      ) {
+        return;
+      }
+      tab.debuggerDeferred = false;
+      void this.env
+        .ensureDebugger(g, tab)
+        .then(() => {
+          this.reattachAttempts.delete(tab);
+          this.reapplyTabAgentViewport(g, tab);
+          this.agentTargetsNotify?.();
+        })
+        .catch((err) => {
+          log.warn('web.debug', 'agent debugger auto-reattach failed', {
+            sessionId: g.sessionId,
+            tabId: tab.id,
+          }, err);
+        });
+    }, 100);
+    timer.unref?.();
+    this.reattachTimers.set(tab, timer);
+  }
+
+  /** 导航/DOM 就绪后兜底：若存活 agent tab 因瞬态 detach 丢失桥暴露，重新补挂 debugger。 */
+  maybeReensureAgentDebugger(g: WebGroup, tab: WebTab): void {
+    if (
+      tab.owner !== 'agent' ||
+      tab.dead ||
+      tab.frozen ||
+      tab.initPromise ||
+      !tab.view ||
+      tab.view.webContents.isDestroyed() ||
+      isTargetExposed(this.env.captureFlags(tab))
+    ) {
+      return;
+    }
+    tab.debuggerDeferred = false;
+    void this.env
+      .ensureDebugger(g, tab)
+      .then(() => {
+        this.reattachAttempts.delete(tab);
+        this.reapplyTabAgentViewport(g, tab);
+        this.agentTargetsNotify?.();
+      })
+      .catch(() => undefined);
+  }
+
+  clearSessionState(sessionId: string, opts?: { preserveLastFailure?: boolean }): void {
+    if (!opts?.preserveLastFailure) this.lastNewTabFailure.delete(sessionId);
+    this.newTabSeqBySession.delete(sessionId);
+    const prefix = `${sessionId}:`;
+    for (const key of [...this.captureDiag.keys()]) {
+      if (key.startsWith(prefix)) this.captureDiag.delete(key);
+    }
   }
 
   clearAll(): void {
@@ -141,6 +196,29 @@ export class WebAgentBridgeHost {
     this.agentCdpSubs.clear();
     this.oopifSubs.clear();
     this.agentViewReadySubs.clear();
+    this.captureDiag.clear();
+    this.lastNewTabFailure.clear();
+    this.newTabSeqBySession.clear();
+    for (const timer of this.reattachTimers.values()) clearTimeout(timer);
+    this.reattachTimers.clear();
+  }
+
+  agentCaptureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined {
+    const g = this.env.groups.get(sessionId);
+    if (!g) return undefined;
+    return this.captureDiag.get(`${sessionId}:${g.epoch}:${tabId}`);
+  }
+
+  private recordCaptureDiagnostics(sessionId: string, diag: BuiltinCaptureDiagnostics): void {
+    const g = this.env.groups.get(sessionId);
+    if (!g) return;
+    const key = `${sessionId}:${g.epoch}:${diag.tabId}`;
+    this.captureDiag.delete(key);
+    this.captureDiag.set(key, diag);
+    if (this.captureDiag.size > 64) {
+      const oldest = this.captureDiag.keys().next().value as string | undefined;
+      if (oldest) this.captureDiag.delete(oldest);
+    }
   }
 
   private emitOopif(wcId: number | undefined, ev: OopifBridgeEvent): void {
@@ -194,6 +272,7 @@ export class WebAgentBridgeHost {
       message,
       sourceId,
       lineNumber,
+      channel: 'cdp',
       debugPush: (grp, t, kind, entry) => this.debugPush(grp, t, kind, entry),
       pushState: this.env.pushState,
     });
@@ -210,19 +289,32 @@ export class WebAgentBridgeHost {
         this.recordWorkerConsole(g, tab, stype, method, params);
       }
     }
+    if (!sessionId || (wcId !== undefined && this.oopifs.hasSession(wcId, sessionId))) {
+      recordFrameCdpConsole({
+        g,
+        tab,
+        method,
+        cdpParams: params,
+        isOopif: Boolean(sessionId),
+        debugPush: (grp, t, kind, entry) => this.debugPush(grp, t, kind, entry),
+        pushState: this.env.pushState,
+      });
+    }
     if (wcId !== undefined && !sessionId && !method.startsWith('Target.')) {
       const subs = this.agentCdpSubs.get(wcId);
       if (subs) for (const cb of subs) cb(method, params);
     }
-    if (wcId !== undefined && !sessionId) {
-      this.execCtxCache.onDebuggerMessage(wcId, method, params);
+    if (wcId !== undefined && (!sessionId || this.oopifs.hasSession(wcId, sessionId))) {
+      this.execCtxCache.onDebuggerMessage(wcId, method, params, sessionId);
     }
     if (method === 'Page.javascriptDialogOpening') {
+      if (sessionId) return;
       const d = params as { type?: string; message?: string };
       noteRecordSignal(tab, 'dialog', String(d.type || 'dialog') + (d.message ? ' "' + String(d.message).slice(0, 60) + '"' : ''));
       return;
     }
     if (method === 'Runtime.executionContextCreated') {
+      if (sessionId) return;
       const ctx = params.context as { id: number; name?: string; auxData?: { frameId?: string } };
       if (ctx.name === 'cyber-annotate' && ctx.auxData?.frameId) {
         tab.layerContexts.set(ctx.auxData.frameId, ctx.id);
@@ -231,11 +323,13 @@ export class WebAgentBridgeHost {
       return;
     }
     if (method === 'Runtime.executionContextsCleared') {
+      if (sessionId) return;
       tab.isoContextId = null;
       tab.layerContexts.clear();
       return;
     }
     if (method === 'Page.frameNavigated') {
+      if (sessionId) return;
       const frame = (params as { frame?: { id?: string; parentId?: string } }).frame;
       if (frame) tab.layerContexts.delete(frame.id ?? '');
       if (frame && !frame.parentId) {
@@ -247,6 +341,7 @@ export class WebAgentBridgeHost {
       return;
     }
     if (method === 'Runtime.bindingCalled') {
+      if (sessionId) return;
       const p = params as { name?: string; payload?: string; executionContextId?: number };
       if (p.name === '__cyberAnnotateSend' && typeof p.payload === 'string') {
         void this.env.onLayerMessage(g, tab, p.payload, p.executionContextId);
@@ -264,12 +359,15 @@ export class WebAgentBridgeHost {
       return;
     }
     if (method === 'Target.detachedFromTarget') {
-      const sid = (params as { sessionId?: string }).sessionId ?? '';
-      tab.netSessions.delete(sid);
-      tab.netDisabledSessions.delete(sid);
-      if (wcId !== undefined) {
-        const removed = this.oopifs.onDetached(wcId, params);
-        if (removed) this.emitOopif(wcId, { kind: 'detached', target: removed });
+      const removed = wcId !== undefined ? this.oopifs.onDetached(wcId, params) : undefined;
+      const sid = (params as { sessionId?: string }).sessionId ?? removed?.sessionId ?? '';
+      if (sid) {
+        tab.netSessions.delete(sid);
+        tab.netDisabledSessions.delete(sid);
+        if (wcId !== undefined) this.execCtxCache.clear(wcId, sid);
+      }
+      if (wcId !== undefined && removed) {
+        this.emitOopif(wcId, { kind: 'detached', target: removed });
       }
       return;
     }
@@ -314,7 +412,7 @@ export class WebAgentBridgeHost {
       if (typeof hostWin.isMinimized === 'function' && hostWin.isMinimized()) return false;
       if (typeof hostWin.isVisible === 'function' && !hostWin.isVisible()) return false;
     }
-    const b = tab.view?.getBounds();
+    const b = typeof tab.view?.getBounds === 'function' ? tab.view.getBounds() : undefined;
     return !!b && b.width > 0 && b.height > 0;
   }
 
@@ -347,8 +445,8 @@ export class WebAgentBridgeHost {
   }
 
   /** 当前暴露给 agent 的 CDP 目标集。 */
-  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> {
-    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> = [];
+  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> {
+    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> = [];
     for (const g of this.env.groups.values()) {
       for (const tab of g.tabs) {
         if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
@@ -359,6 +457,7 @@ export class WebAgentBridgeHost {
           sessionId: g.sessionId,
           webContentsId: wc.id,
           url: tab.url,
+          lastValidUrl: tab.lastValidUrl,
           title: tab.title,
           tabId: tab.id,
           epoch: g.epoch,
@@ -379,6 +478,7 @@ export class WebAgentBridgeHost {
     sessionId: string;
     webContentsId: number;
     url: string;
+    lastValidUrl?: string;
     title: string;
     tabId: string;
     epoch: number;
@@ -400,6 +500,7 @@ export class WebAgentBridgeHost {
         sessionId: g.sessionId,
         webContentsId: 0,
         url: tab.url,
+        lastValidUrl: tab.lastValidUrl,
         title: tab.title,
         tabId: tab.id,
         epoch: g.epoch,
@@ -410,6 +511,15 @@ export class WebAgentBridgeHost {
         ready: false,
       }));
     return [...live, ...frozenTabs];
+  }
+
+  agentTabQuota(sessionId: string): AgentTabQuotaInfo {
+    return computeAgentTabQuota(
+      this.env.groups.get(sessionId),
+      this.lastNewTabFailure,
+      this.env.tabLimit(),
+      sessionId,
+    );
   }
 
   agentLastKnownViewport(sessionId: string): { width: number; height: number } | null {
@@ -471,24 +581,39 @@ export class WebAgentBridgeHost {
         ),
       );
     }
-    const dbg = await this.env.ensureDebugger(hit.g, hit.tab);
-    this.env.markAgentInput(hit.tab, method);
-    const res = await (targetSessionId
-      ? dbg.sendCommand(method, params, targetSessionId)
-      : dbg.sendCommand(method, params));
-    // 静止后台 0×0 WCV 启用 screencast 时触发一次非侵入式合成器失效，避免迟迟不出首帧而跌落 poll 档
-    if (method === 'Page.startScreencast' && !targetSessionId && !this.isTabVisible(hit.g, hit.tab)) {
-      try {
-        hit.tab.view?.webContents.invalidate?.();
-      } catch {
-        /* ignore */
+    const isStartCast = !targetSessionId && method === 'Page.startScreencast';
+    if (isStartCast) {
+      this.pendingScreencastStarts.set(hit.tab, (this.pendingScreencastStarts.get(hit.tab) ?? 0) + 1);
+    }
+    try {
+      const dbg = await this.env.ensureDebugger(hit.g, hit.tab);
+      this.env.markAgentInput(hit.tab, method);
+      const res = await (targetSessionId
+        ? dbg.sendCommand(method, params, targetSessionId)
+        : dbg.sendCommand(method, params));
+      if (!targetSessionId) {
+        noteAgentScreencastCommand(hit.tab, method);
+      }
+      // 静止后台 0×0 WCV 启用 screencast 时触发一次非侵入式合成器失效，避免迟迟不出首帧而跌落 poll 档
+      if (isStartCast && !this.isTabVisible(hit.g, hit.tab)) {
+        try {
+          hit.tab.view?.webContents.invalidate?.();
+        } catch {
+          /* ignore */
+        }
+      }
+      return res;
+    } finally {
+      if (isStartCast) {
+        const cur = this.pendingScreencastStarts.get(hit.tab) ?? 0;
+        if (cur <= 1) this.pendingScreencastStarts.delete(hit.tab);
+        else this.pendingScreencastStarts.set(hit.tab, cur - 1);
       }
     }
-    return res;
   }
 
-  agentGetExecutionContexts(webContentsId: number) {
-    return this.execCtxCache.list(webContentsId);
+  agentGetExecutionContexts(webContentsId: number, targetSessionId?: string) {
+    return this.execCtxCache.list(webContentsId, targetSessionId);
   }
 
   agentListOopifTargets(webContentsId: number) {
@@ -521,126 +646,24 @@ export class WebAgentBridgeHost {
     };
   }
 
-  async agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> {
-    const hit = this.findTabByWc(webContentsId);
-    const view = hit?.tab.view;
-    if (!hit || !view || view.webContents.isDestroyed()) {
-      throw new Error(
-        L(
-          'NO_SURFACE: 目标标签页不存在或已销毁',
-          'NO_SURFACE: Target tab does not exist or has been destroyed',
-        ),
-      );
-    }
-    const opts: AgentCaptureOptions = typeof qualityOrOpts === 'number' ? { quality: qualityOrOpts } : qualityOrOpts;
-    const format = opts.format === 'png' || opts.format === 'webp' ? opts.format : 'jpeg';
-    const q = Math.max(0, Math.min(100, Math.round(opts.quality ?? (format === 'webp' ? 80 : 50))));
-    const clip = opts.clip;
-    if (
-      clip &&
-      (!Number.isFinite(clip.x) ||
-        !Number.isFinite(clip.y) ||
-        !Number.isFinite(clip.width) ||
-        !Number.isFinite(clip.height) ||
-        clip.width <= 0 ||
-        clip.height <= 0 ||
-        (clip.scale !== undefined && (!Number.isFinite(clip.scale) || clip.scale <= 0)))
-    ) {
-      throw new Error(
-        L(
-          'INVALID_CLIP: clip 坐标与缩放必须合法且宽高大于 0',
-          'INVALID_CLIP: clip coordinates and scale must be valid with width and height > 0',
-        ),
-      );
-    }
-    if (clip && clip.width * clip.height * (clip.scale ?? 1) ** 2 > MAX_CAPTURE_PIXELS) {
-      throw new Error(
-        L(
-          `INVALID_CLIP: clip 像素超过 ${MAX_CAPTURE_PIXELS} 上限`,
-          `INVALID_CLIP: clip pixels exceed ${MAX_CAPTURE_PIXELS} limit`,
-        ),
-      );
-    }
-    let lastCdpError: unknown;
-    const b = view.getBounds();
-    const tabVisible = this.isTabVisible(hit.g, hit.tab);
-    const plan = planBuiltinWcvCapture({ tabVisible, requestedFromSurface: opts.fromSurface });
-    if (!plan.ok) {
-      throw new Error(plan.message);
-    }
-    if (!tabVisible) {
-      this.ensureTabMountedForOffscreen(hit.g, hit.tab);
-    }
-    // 后台 0×0 / clip+scale / captureBeyondViewport / webp：仅对 agent tab 或显式 pinned tab 补设虚拟视口，绝不静默改写普通 user tab。
-    const canVirtualize = hit.tab.owner === 'agent' || !!hit.tab.agentViewport;
-    const needsEmulation = (!tabVisible && canVirtualize) || (tabVisible && !!hit.tab.agentViewport?.pinned);
-    if (!tabVisible && canVirtualize) {
-      if (!hit.tab.agentViewport) {
-        hit.tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
-      }
-      this.applyTabAgentViewport(hit.g, hit.tab, { skipCdp: true });
-    } else if (tabVisible && hit.tab.agentViewport?.pinned) {
-      this.reapplyTabAgentViewport(hit.g, hit.tab, { skipCdp: true });
-    }
-    const dbg = await this.env.ensureDebugger(hit.g, hit.tab).catch(() => null);
-    if (dbg) {
-      if (needsEmulation) {
-        const vp = hit.tab.agentViewport ?? DEFAULT_AGENT_VIEWPORT;
-        await dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
-          width: vp.width, height: vp.height, deviceScaleFactor: vp.deviceScaleFactor,
-          mobile: vp.mobile, screenWidth: vp.width, screenHeight: vp.height,
-        }).catch(() => undefined);
-        if (hit.tab.owner === 'agent') {
-          await dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => undefined);
-        }
-      }
-      const cdpParams: Record<string, unknown> = {
-        format,
-        ...(format !== 'png' ? { quality: q } : {}),
-        ...(clip ? { clip: { ...clip, scale: clip.scale ?? 1 } } : {}),
-        ...(opts.captureBeyondViewport ? { captureBeyondViewport: true } : {}),
-      };
-      for (const { fromSurface, timeoutMs } of plan.attempts) {
-        let settled = false;
-        const nudgeTimer = !tabVisible && fromSurface
-          ? setTimeout(() => {
-              if (!settled && !view.webContents.isDestroyed()) {
-                try {
-                  view.webContents.invalidate?.();
-                } catch {
-                  /* ignore */
-                }
-              }
-            }, 20)
-          : undefined;
-        try {
-          const res = await withTimeout(
-            dbg.sendCommand('Page.captureScreenshot', { ...cdpParams, fromSurface }) as Promise<{ data?: string }>,
-            timeoutMs,
-            'CAPTURE_TIMEOUT',
-          );
-          if (res?.data) return encodeCaptureWithClip(res.data, format, q, clip);
-        } catch (err) {
-          lastCdpError = err;
-        } finally {
-          settled = true;
-          if (nudgeTimer !== undefined) clearTimeout(nudgeTimer);
-        }
-      }
-    }
-    if (isStructuredCaptureError(lastCdpError)) {
-      throw lastCdpError;
-    }
-    if (!tabVisible || b.width <= 0 || b.height <= 0) {
-      const code = !hit.tab.agentViewport ? 'ZERO_VIEWPORT' : 'NO_SURFACE';
-      throw new Error(
-        L(
-          `${code}: 内置浏览器后台页暂不可捕获（面板未展开/窗口最小化/锁屏）；可展开面板、解锁桌面或调用 show_page / set_viewport 后重试`,
-          `${code}: Built-in browser background tab cannot be captured right now (panel collapsed/window minimized/screen locked); open the panel, unlock the screen, or call show_page / set_viewport and retry`,
-        ),
-      );
-    }
-    throw new Error(L('CAPTURE_EMPTY: 截图失败或返回空帧', 'CAPTURE_EMPTY: Screenshot capture failed or returned an empty frame'));
+  agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> {
+    return captureAgentTabImpl(
+      {
+        findTabByWc: (id) => this.findTabByWc(id),
+        getWin: () => this.env.getWin(),
+        isTabVisible: (g, tab) => this.isTabVisible(g, tab),
+        ensureTabMountedForOffscreen: (g, tab) => this.ensureTabMountedForOffscreen(g, tab),
+        applyTabAgentViewport: (g, tab, opts) => this.applyTabAgentViewport(g, tab, opts),
+        reapplyTabAgentViewport: (g, tab, opts) => this.reapplyTabAgentViewport(g, tab, opts),
+        ensureDebugger: (g, tab) => this.env.ensureDebugger(g, tab),
+        recordDiagnostics: (sid, diag) => this.recordCaptureDiagnostics(sid, diag),
+        isHostLocked: () => this.env.isHostLocked?.() ?? false,
+        isScreencastActive: (tab) =>
+          Boolean(tab.screencastActive || (this.pendingScreencastStarts.get(tab) ?? 0) > 0),
+      },
+      webContentsId,
+      qualityOrOpts,
+    );
   }
 
   async agentNewTab(
@@ -648,8 +671,12 @@ export class WebAgentBridgeHost {
     root: string,
     opts?: { isolatedContext?: boolean | string },
   ): Promise<{ targetId: string; tabId: string } | null> {
+    const seq = ++this.newTabSeq;
+    this.newTabSeqBySession.set(sessionId, seq);
+    this.lastNewTabFailure.delete(sessionId);
     let g = this.env.groups.get(sessionId);
-    if (!g) g = this.env.createGroup(sessionId, '', root);
+    const createdNewGroup = !g;
+    if (!g) g = this.env.createGroup(sessionId, '', root, { skipInitialTab: true });
     let partitionOverride: string | undefined;
     let ephemeralPartition = false;
     if (typeof opts?.isolatedContext === 'string' && opts.isolatedContext.trim()) {
@@ -659,7 +686,12 @@ export class WebAgentBridgeHost {
       ephemeralPartition = true;
     }
     const tab = this.createAgentTab(g, partitionOverride, ephemeralPartition);
-    if (!tab) return null;
+    if (!tab) {
+      if (createdNewGroup && g.tabs.length === 0 && this.env.closeTransientGroup) {
+        this.env.closeTransientGroup(g, { preserveLastFailure: true });
+      }
+      return null;
+    }
     try {
       const view = tab.view;
       if (view) await view.webContents.loadURL('about:blank');
@@ -670,10 +702,24 @@ export class WebAgentBridgeHost {
     } catch (err) {
       log.warn('web.view', 'agentNewTab: background tab renderer/debugger init failed', { sessionId, tabId: tab.id }, err);
     }
+    const groupAlive = this.env.groups.get(sessionId) === g && g.tabs.includes(tab);
+    if (!groupAlive) return null;
     const wc = tab.view?.webContents;
     if (!wc || wc.isDestroyed() || !isTargetExposed(this.env.captureFlags(tab))) {
-      log.warn('web.view', 'agentNewTab: main frame id unavailable', { sessionId, tabId: tab.id });
+      const reason = !wc || wc.isDestroyed() ? 'view-unavailable' : 'init-failed';
+      if (this.newTabSeqBySession.get(sessionId) === seq) {
+        noteAgentTabFailure(this.lastNewTabFailure, sessionId, g, this.env.tabLimit(), reason);
+      }
+      log.warn('web.view', 'agentNewTab: main frame id unavailable, closing zombie tab', { sessionId, tabId: tab.id, reason });
+      if (g.tabs.length <= 1 && this.env.closeTransientGroup) {
+        this.env.closeTransientGroup(g, { preserveLastFailure: true });
+      } else {
+        this.env.tabClose(sessionId, tab.id);
+      }
       return null;
+    }
+    if (this.newTabSeqBySession.get(sessionId) === seq) {
+      this.lastNewTabFailure.delete(sessionId);
     }
     this.env.pushState(g);
     return { targetId: tab.mainFrameId!, tabId: tab.id };
@@ -685,6 +731,7 @@ export class WebAgentBridgeHost {
     ephemeralPartition = false,
   ): WebTab | null {
     if (g.tabs.length >= this.env.tabLimit()) {
+      noteAgentTabFailure(this.lastNewTabFailure, g.sessionId, g, this.env.tabLimit(), 'tab-limit');
       log.warn('web.tab', 'tab limit reached (agent tab)', { sessionId: g.sessionId, limit: this.env.tabLimit() });
       return null;
     }
@@ -719,6 +766,7 @@ export class WebAgentBridgeHost {
     const g = this.env.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab || tab.owner !== 'agent') return false;
+    this.lastNewTabFailure.delete(sessionId);
     this.env.tabClose(sessionId, tabId);
     return true;
   }
@@ -726,6 +774,7 @@ export class WebAgentBridgeHost {
   closeAgentTabs(sessionId: string): void {
     const g = this.env.groups.get(sessionId);
     if (!g) return;
+    this.lastNewTabFailure.delete(sessionId);
     const agentTabs = g.tabs.filter((t) => t.owner === 'agent');
     let closed = 0;
     for (const tab of agentTabs) {
@@ -849,6 +898,7 @@ export class WebAgentBridgeHost {
     }
     if (tab.owner === 'agent' && tab.dbg?.isAttached()) {
       void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+      void tab.dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => undefined);
     }
   }
 
@@ -922,6 +972,7 @@ export class WebAgentBridgeHost {
         tab.consoleErrorEntries = [];
         tab.consoleLog = [];
       }
+      tab.recentConsoleFingerprints?.clear();
       tab.debugPending.console = [];
     }
     if (target === 'network' || target === 'all') {
@@ -1149,6 +1200,7 @@ export class WebAgentBridgeHost {
     if (!g) return;
     const tab = this.env.activeTab(g);
     tab.consoleLog = [];
+    tab.recentConsoleFingerprints?.clear();
     clearNetBuffers(tab);
     tab.debugPending = { console: [], network: [] };
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }

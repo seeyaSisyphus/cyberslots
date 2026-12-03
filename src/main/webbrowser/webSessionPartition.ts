@@ -15,7 +15,7 @@ import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
+import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
 import { classifyWebUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import type { PopupDisplay } from './popupPlacement';
@@ -37,6 +37,16 @@ export interface PartitionSessionEnv {
   ) => Promise<void>;
   trackDownload: (item: Electron.DownloadItem, wc: Electron.WebContents | undefined) => void;
   pushState: (g: WebGroup) => void;
+  isWebContentsVisible?: (wc: Electron.WebContents) => boolean;
+  lookupPermissionDecision?: (wc: Electron.WebContents, perm: string) => 'allow' | 'deny' | undefined;
+}
+
+export function isClipboardPermission(perm: string): boolean {
+  return (
+    perm === 'clipboard-read' ||
+    perm === 'clipboard-sanitized-write' ||
+    perm === 'deprecated-sync-clipboard-read'
+  );
 }
 
 export function safeHost(url: string): string {
@@ -67,7 +77,19 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
     ses.setPermissionRequestHandler((wc, perm, cb, details) => {
       void env.gatePermission(wc, perm, cb, details);
     });
-    ses.setPermissionCheckHandler((_wc, perm) => policyOf(perm) !== 'deny');
+    ses.setPermissionCheckHandler((wc, perm) => {
+      const policy = policyOf(perm);
+      if (policy === 'deny') return false;
+      if (wc && env.lookupPermissionDecision?.(wc, perm) === 'deny') return false;
+      if (
+        policy !== 'allow' &&
+        isClipboardPermission(perm) &&
+        (!wc || !env.isWebContentsVisible || !env.isWebContentsVisible(wc))
+      ) {
+        return false;
+      }
+      return true;
+    });
     ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
   }
   if (!anyS.__csDownloadBound) {
@@ -134,7 +156,9 @@ export function confirmFallbackPermission(
     : perm === 'media' ? L('此网页想要使用摄像头/麦克风', 'This page wants to use camera/microphone')
     : perm === 'pointerLock' ? L('此网页想要锁定鼠标指针', 'This page wants to lock the pointer')
     : perm === 'fullscreen' ? L('此网页想要进入全屏', 'This page wants to enter fullscreen')
-    : L('此网页想要打开外部应用', 'This page wants to open an external application');
+    : isClipboardPermission(perm) ? L('此网页想要访问剪贴板', 'This page wants to access the clipboard')
+    : perm === 'openExternal' ? L('此网页想要打开外部应用', 'This page wants to open an external application')
+    : L(`此网页请求权限：${perm}`, `This page requests permission: ${perm}`);
   const opts = {
     type: 'question' as const,
     title: 'CyberSlots',
@@ -378,6 +402,12 @@ export function syncTabNavigation(
 ): void {
   const prevUrl = tab.url;
   tab.url = wc.getURL();
+  if (/^https?:\/\//i.test(tab.url) && !tab.url.toLowerCase().startsWith('chrome-error://')) {
+    tab.lastValidUrl = tab.url;
+  }
+  if (tab.url && !tab.url.toLowerCase().startsWith('chrome-error://')) {
+    tab.pendingUrl = undefined;
+  }
   tab.title = wc.getTitle();
   const prevOwnership = tab.ownership;
   tab.ownership = classifyWebUrl(tab.url, g.root, rules);
@@ -429,6 +459,7 @@ export function handleDidNavigate(
   const current = tab.debugPendingDocumentSeq;
   tab.debugDocumentSeq = current;
   tab.debugPendingDocumentSeq = undefined;
+  tab.recentConsoleFingerprints?.clear();
   if (tab.debugPreserve || tab.owner === 'agent') return;
   tab.consoleLog = tab.consoleLog.filter((entry) => entry.navigationId === current);
   tab.consoleErrorEntries = (tab.consoleErrorEntries ?? []).filter((entry) => entry.navigationId === current);
@@ -473,6 +504,107 @@ export function handleCertificateError(params: {
   params.pushState(params.g);
 }
 
+const CONSOLE_CROSS_CHANNEL_DEDUP_MS = 1_500;
+const CONSOLE_FINGERPRINT_CAP = 50;
+
+export interface AgentNewTabFailure {
+  readonly reason: 'tab-limit' | 'view-unavailable' | 'init-failed';
+  readonly limit: number;
+  readonly current: number;
+  readonly agentCount: number;
+  readonly userCount: number;
+}
+
+export interface AgentTabQuotaInfo {
+  readonly current: number;
+  readonly limit: number;
+  readonly remaining: number;
+  readonly agentCount: number;
+  readonly userCount: number;
+  readonly lastFailure?: AgentNewTabFailure;
+}
+
+export function noteAgentTabFailure(
+  failures: Map<string, AgentNewTabFailure>,
+  sessionId: string,
+  g: WebGroup | undefined,
+  limit: number,
+  reason: AgentNewTabFailure['reason'],
+): void {
+  const tabs = g?.tabs ?? [];
+  const agentCount = tabs.filter((t) => t.owner === 'agent').length;
+  failures.set(sessionId, {
+    reason,
+    limit,
+    current: tabs.length,
+    agentCount,
+    userCount: tabs.length - agentCount,
+  });
+}
+
+export function computeAgentTabQuota(
+  g: WebGroup | undefined,
+  failures: Map<string, AgentNewTabFailure>,
+  limit: number,
+  sessionId: string,
+): AgentTabQuotaInfo {
+  const tabs = g?.tabs ?? [];
+  const agentCount = tabs.filter((t) => t.owner === 'agent').length;
+  const lastFailure = failures.get(sessionId);
+  return {
+    current: tabs.length,
+    limit,
+    remaining: Math.max(0, limit - tabs.length),
+    agentCount,
+    userCount: tabs.length - agentCount,
+    ...(lastFailure ? { lastFailure } : {}),
+  };
+}
+
+function isCrossChannelDuplicateConsole(
+  tab: WebTab,
+  level: string,
+  rawMsg: string,
+  channel: 'wc' | 'cdp',
+  now: number,
+): boolean {
+  const norm = rawMsg
+    .split(/\r?\n/, 1)[0]!
+    .replace(/^(\[(?:oopif|worker|sw)\]\s*)?(Uncaught(?:\s+\(in promise\))?\s+)?/i, '')
+    .trim()
+    .toLowerCase()
+    .slice(0, 160);
+  if (!norm) return false;
+  const map = (tab.recentConsoleFingerprints ??= new Map());
+  const oppositeKey = `${channel === 'wc' ? 'cdp' : 'wc'}:${level}:${norm}`;
+  const oppositeTimes = map.get(oppositeKey);
+  if (oppositeTimes) {
+    while (oppositeTimes.length > 0 && now - oppositeTimes[0]! > CONSOLE_CROSS_CHANNEL_DEDUP_MS) {
+      oppositeTimes.shift();
+    }
+    if (oppositeTimes.length > 0) {
+      oppositeTimes.shift();
+      if (oppositeTimes.length === 0) map.delete(oppositeKey);
+      return true;
+    }
+    map.delete(oppositeKey);
+  }
+  const selfKey = `${channel}:${level}:${norm}`;
+  const selfTimes = map.get(selfKey) ?? [];
+  while (selfTimes.length > 0 && now - selfTimes[0]! > CONSOLE_CROSS_CHANNEL_DEDUP_MS) {
+    selfTimes.shift();
+  }
+  selfTimes.push(now);
+  if (selfTimes.length > 16) selfTimes.shift();
+  map.delete(selfKey);
+  map.set(selfKey, selfTimes);
+  if (map.size > CONSOLE_FINGERPRINT_CAP) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  return false;
+}
+
 export function handleConsoleMessage(params: {
   g: WebGroup;
   tab: WebTab;
@@ -480,26 +612,36 @@ export function handleConsoleMessage(params: {
   message: string;
   sourceId: string;
   lineNumber: number;
+  channel?: 'wc' | 'cdp';
   debugPush: (g: WebGroup, tab: WebTab, kind: 'console', entry: WebConsoleEntry) => void;
   pushState: (g: WebGroup) => void;
 }): void {
   const level = params.level === 'warning' ? 'warn' : params.level;
   const rawMsg = String(params.message);
+  const now = Date.now();
+  if (params.channel && isCrossChannelDuplicateConsole(params.tab, level, rawMsg, params.channel, now)) {
+    return;
+  }
   // 先脱敏后截断：避免超长日志截掉闭合引号导致敏感值正则失效（B2）。
   const maskedMsg = maskSensitiveInlineText(redactTextUrls(rawMsg, 'full'));
+  const redactedSourceId = params.sourceId ? redactUrlForTool(params.sourceId) : '';
   const entry: WebConsoleEntry & { navigationId?: number } = {
     id: ++params.tab.consoleSeq,
     level,
     text: cutText(maskedMsg, 1024),
-    source: params.sourceId ? `${params.sourceId}:${params.lineNumber}` : undefined,
-    ts: Date.now(),
+    source: redactedSourceId ? `${redactedSourceId}:${params.lineNumber}` : undefined,
+    ts: now,
     navigationId: eventNavigationId(params.tab),
   };
   params.tab.consoleLog.push(entry);
   if (params.tab.consoleLog.length > 300) params.tab.consoleLog.shift();
   params.debugPush(params.g, params.tab, 'console', entry);
   if (level !== 'error') return;
-  const maskedErr = maskSensitiveInlineText(redactTextUrls(`${rawMsg} (${params.sourceId}:${params.lineNumber})`, 'error'));
+  const errMsgMasked = maskSensitiveInlineText(redactTextUrls(rawMsg, 'error'));
+  const errSourceMasked = params.sourceId
+    ? `${stripUrlSensitive(params.sourceId)}:${params.lineNumber}`
+    : '';
+  const maskedErr = errSourceMasked ? `${errMsgMasked} (${errSourceMasked})` : errMsgMasked;
   const errText = cutText(maskedErr, 500);
   params.tab.consoleErrors.push(errText);
   if (params.tab.consoleErrors.length > 20) params.tab.consoleErrors.shift();
@@ -507,6 +649,64 @@ export function handleConsoleMessage(params: {
   tsList.push({ text: errText, ts: entry.ts, navigationId: entry.navigationId });
   if (tsList.length > 100) tsList.shift();
   params.pushState(params.g);
+}
+
+/** 补录主帧/OOPIF 经 CDP Runtime.exceptionThrown 与 Log.entryAdded 上报的 console 事件。 */
+export function recordFrameCdpConsole(params: {
+  g: WebGroup;
+  tab: WebTab;
+  method: string;
+  cdpParams: Record<string, unknown>;
+  isOopif?: boolean;
+  debugPush: (g: WebGroup, tab: WebTab, kind: 'console', entry: WebConsoleEntry) => void;
+  pushState: (g: WebGroup) => void;
+}): void {
+  const { method, cdpParams, isOopif } = params;
+  if (method !== 'Runtime.exceptionThrown' && method !== 'Log.entryAdded') return;
+  const prefix = isOopif ? '[oopif] ' : '';
+  let level: Electron.WebContentsConsoleMessageEventParams['level'] | null = null;
+  let message = '';
+  let sourceId = '';
+  let lineNumber = 0;
+  if (method === 'Runtime.exceptionThrown') {
+    const det = cdpParams.exceptionDetails as {
+      text?: string;
+      url?: string;
+      lineNumber?: number;
+      exception?: { description?: string; value?: unknown };
+    } | undefined;
+    level = 'error';
+    const excDesc =
+      det?.exception?.description ||
+      (det?.exception?.value !== undefined ? String(det.exception.value) : undefined) ||
+      det?.text ||
+      'Uncaught exception';
+    message = `${prefix}${excDesc}`;
+    sourceId = String(det?.url ?? '');
+    lineNumber = typeof det?.lineNumber === 'number' ? det.lineNumber : 0;
+  } else {
+    const entry = cdpParams.entry as { level?: string; text?: string; url?: string; lineNumber?: number } | undefined;
+    if (!entry) return;
+    if (entry.level === 'error') level = 'error';
+    else if (entry.level === 'warning') level = 'warning';
+    else if (entry.level === 'info') level = 'info';
+    else return;
+    message = `${prefix}${String(entry.text ?? '')}`;
+    sourceId = String(entry.url ?? '');
+    lineNumber = typeof entry.lineNumber === 'number' ? entry.lineNumber : 0;
+  }
+  if (!message.trim()) return;
+  handleConsoleMessage({
+    g: params.g,
+    tab: params.tab,
+    level,
+    message,
+    sourceId,
+    lineNumber,
+    channel: 'cdp',
+    debugPush: params.debugPush,
+    pushState: params.pushState,
+  });
 }
 
 export function handleBeforeInputEvent(params: {

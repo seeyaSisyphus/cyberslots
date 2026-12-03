@@ -6,6 +6,7 @@
 import type { BrowserUseMode } from '@shared/types';
 
 import { withTimeout } from '../util/async';
+import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
 
 import type { BuiltinTraceOutput, ContentTracingDriver } from './builtinTracing';
 
@@ -46,6 +47,22 @@ export interface BuiltinAgentTabTarget {
   /** 标签页是否被冻结（view 已回收，仅保留元信息）。 */
   frozen?: boolean;
   ready?: boolean;
+  lastValidUrl?: string;
+}
+
+export interface BuiltinAgentTabQuota {
+  readonly current: number;
+  readonly limit: number;
+  readonly remaining: number;
+  readonly agentCount: number;
+  readonly userCount: number;
+  readonly lastFailure?: {
+    readonly reason: 'tab-limit' | 'view-unavailable' | 'init-failed';
+    readonly limit: number;
+    readonly current: number;
+    readonly agentCount: number;
+    readonly userCount: number;
+  };
 }
 
 export interface BuiltinBrowserHostLike extends BrowserHostLike {
@@ -79,6 +96,10 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   agentLastKnownViewport?(sessionId: string): { width: number; height: number } | null;
   /** 激活并切至指定 tab（builtin 前台切页）。 */
   agentActivateTab?(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean };
+  /** 读取该标签页最近一次内置浏览器截图的结构化诊断摘要（无 URL/DOM/密文）。 */
+  agentCaptureDiagnostics?(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined;
+  /** 读取当前会话标签页配额及最近一次新建失败原因（tab-limit / view-unavailable / init-failed）。 */
+  agentTabQuota?(sessionId: string): BuiltinAgentTabQuota | undefined;
   /** 该会话活动 tab 的物理 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
    *  宿主 surface 可能不可用：会话页解析据此选可见页或带虚拟视口的后台 agent 页。 */
   agentViewReady(sessionId: string): boolean;

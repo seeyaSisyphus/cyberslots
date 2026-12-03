@@ -138,6 +138,10 @@ export interface RenderOptions {
   maxChars: number;
   /** 单属性值字符上限。 */
   valueMaxChars: number;
+  /** 0-based 起始行偏移（分页读取大型页面快照用，默认 0）。 */
+  offset?: number;
+  /** 内部完整检索底稿字符上限（供 find 命中截断区域之后的节点）。 */
+  fullMaxChars?: number;
 }
 
 const TEXT_PRUNABLE_PARENT_ROLES = new Set([
@@ -175,7 +179,16 @@ export interface RenderResult {
   text: string;
   truncated: boolean;
   renderedNodes: number;
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  nextOffset?: number;
+  fullText?: string;
+  fullTruncated?: boolean;
+  staleTargetUid?: number;
 }
+
+const SNAPSHOT_MAX_COLLECTED_LINES = 25_000;
 
 export const SNAPSHOT_TRUNCATED_HINT =
   'page_info: snapshot hit the character budget and was truncated; scroll_page then re-snapshot, use find on the latest snapshot, or pass target (uid) to snapshot a subtree only.';
@@ -207,32 +220,32 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
     if (!sub) {
       return {
         text: `page_info: target uid=${opts.targetUid} is stale (page changed); take a fresh snapshot.`,
+        staleTargetUid: opts.targetUid,
         truncated: false,
         renderedNodes: 0,
+        totalLines: 0,
+        startLine: 0,
+        endLine: 0,
       };
     }
     renderRoots = [sub];
   }
 
-  const lines: string[] = [];
-  let total = 0;
-  let rendered = 0;
-  let truncated = false;
+  const allLines: string[] = [];
+  let lineCapHit = false;
 
   const visit = (node: SnapNode, level: number): void => {
-    if (truncated) return;
+    if (lineCapHit) return;
     if (opts.depth !== undefined && level > opts.depth) return;
     const keep = !interestingOnly || isInteresting(node);
     let nextLevel = level;
     if (keep) {
-      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars, opts.showBoxes === true)}`;
-      if (total + line.length + 1 > opts.maxChars) {
-        truncated = true;
+      if (allLines.length >= SNAPSHOT_MAX_COLLECTED_LINES) {
+        lineCapHit = true;
         return;
       }
-      lines.push(line);
-      total += line.length + 1;
-      rendered++;
+      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars, opts.showBoxes === true)}`;
+      allLines.push(line);
       nextLevel = level + 1;
     }
     if (keep && interestingOnly && hasRedundantStaticTextChildren(node)) return;
@@ -240,9 +253,75 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
   };
   for (const root of renderRoots) visit(root, 0);
 
+  const totalLines = allLines.length;
+  const startLine = Math.max(0, Math.floor(opts.offset ?? 0));
+  let fullText: string | undefined;
+  let fullTruncated = false;
+  if (opts.fullMaxChars && opts.fullMaxChars > 0) {
+    const fullLines: string[] = [];
+    let fullChars = 0;
+    for (const line of allLines) {
+      if (fullChars + line.length + 1 > opts.fullMaxChars) {
+        fullTruncated = true;
+        break;
+      }
+      fullLines.push(line);
+      fullChars += line.length + 1;
+    }
+    if (lineCapHit) fullTruncated = true;
+    fullText = fullLines.join('\n');
+  }
+
+  if (startLine > 0 && startLine >= totalLines) {
+    return {
+      text: `page_info: snapshot offset=${startLine} is past the end (${totalLines} lines total).`,
+      truncated: false,
+      renderedNodes: 0,
+      totalLines,
+      startLine,
+      endLine: totalLines,
+      ...(fullText !== undefined ? { fullText } : {}),
+      ...(fullTruncated ? { fullTruncated: true } : {}),
+    };
+  }
+
+  const lines: string[] = [];
+  let total = 0;
+  let truncated = false;
+  for (let i = startLine; i < totalLines; i++) {
+    let line = allLines[i]!;
+    if (lines.length === 0 && line.length + 1 > opts.maxChars) {
+      // 保证单行超限时至少前进一步，避免 offset 分页卡死在原地
+      line = opts.maxChars > 0 ? cutText(line, opts.maxChars) : "";
+      lines.push(line);
+      total += line.length + 1;
+      truncated = true;
+      break;
+    }
+    if (total + line.length + 1 > opts.maxChars) {
+      truncated = true;
+      break;
+    }
+    lines.push(line);
+    total += line.length + 1;
+  }
+  const endLine = startLine + lines.length;
+  if (endLine < totalLines || lineCapHit) truncated = true;
+  const nextOffset = endLine < totalLines && lines.length > 0 ? endLine : undefined;
+
   let text = lines.join('\n');
   if (truncated) text += `\n${SNAPSHOT_TRUNCATED_HINT}`;
-  return { text, truncated, renderedNodes: rendered };
+  return {
+    text,
+    truncated,
+    renderedNodes: lines.length,
+    totalLines,
+    startLine,
+    endLine,
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(fullText !== undefined ? { fullText } : {}),
+    ...(fullTruncated ? { fullTruncated: true } : {}),
+  };
 }
 
 /** 单行格式：`uid=N role "name" value="..." attr=...`（属性白名单 + 单值截断）。 */

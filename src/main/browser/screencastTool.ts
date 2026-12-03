@@ -44,6 +44,11 @@ export interface AgentRecordingFrame {
   source?: "cast" | "poll" | "fallback";
 }
 
+export interface ScreencastVisualCodec {
+  decodeImage: (buffer: Buffer) => { width: number; height: number; bitmap?: Uint8Array; data?: Uint8Array };
+  encodePng: (image: { width: number; height: number; bitmap: Buffer }) => Buffer;
+}
+
 export interface AgentRecordingSession {
   cast: BrowserScreencast;
   page: Page;
@@ -56,6 +61,7 @@ export interface AgentRecordingSession {
   defaultFormat: RecordingFormat;
   explicitStartFormat?: boolean;
   captureImage?: ScreencastToolHost["captureImage"];
+  visualCodec?: ScreencastVisualCodec;
   activeChild?: ChildProcess;
   disposed?: boolean;
   stopping?: boolean;
@@ -81,6 +87,7 @@ export interface ScreencastToolHost {
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ) => Promise<CapturedImageResult>;
+  visualCodec?: ScreencastVisualCodec;
 }
 
 export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
@@ -576,6 +583,7 @@ export async function runScreencastStart(
     defaultFormat: format,
     explicitStartFormat,
     captureImage: host.captureImage,
+    visualCodec: host.visualCodec,
     stop: async () => undefined,
   };
 
@@ -814,18 +822,50 @@ export async function runScreencastStop(
       if (!isPngBuffer(pngBuf) && !session.page.isClosed()) {
         try {
           if (session.captureImage) {
-            pngBuf = (await session.captureImage(ref, session.page, { format: "png" })).buffer;
-          } else {
+            const cap = await session.captureImage(ref, session.page, { format: "png" });
+            if (cap?.buffer && cap.buffer.byteLength > 0) pngBuf = cap.buffer;
+          } else if (ref.origin !== "builtin") {
             const shot = await (
               session.page as unknown as { screenshot?: (opts: { type: "png" }) => Promise<Buffer> }
             ).screenshot?.({ type: "png" });
             if (shot && shot.byteLength > 0) pngBuf = shot;
           }
         } catch {
-          /* 若实时 PNG 补抓失败，保留已有末帧字节 */
+          /* 若实时 PNG 补抓失败，尝试本地解码转码 */
         }
       }
       if (session.disposed) return abortedScreencastResult();
+      if (!isPngBuffer(pngBuf) && session.visualCodec) {
+        try {
+          const decoded = session.visualCodec.decodeImage(pngBuf);
+          const rawPixels = decoded.bitmap ?? decoded.data;
+          if (decoded.width > 0 && decoded.height > 0 && rawPixels) {
+            const bitmapBuf = Buffer.isBuffer(rawPixels)
+              ? rawPixels
+              : Buffer.from(rawPixels.buffer, rawPixels.byteOffset, rawPixels.byteLength);
+            const encodedPng = session.visualCodec.encodePng({
+              width: decoded.width,
+              height: decoded.height,
+              bitmap: bitmapBuf,
+            });
+            if (isPngBuffer(encodedPng)) pngBuf = encodedPng;
+          }
+        } catch {
+          /* 转码失败时由下方严格格式守卫拒绝写入错位文件 */
+        }
+      }
+      if (!isPngBuffer(pngBuf)) {
+        return textResult(
+          JSON.stringify({
+            errorCode: "SCREENSHOT_FAILED",
+            error: L(
+              "screencast_stop format='png' 无法生成有效 PNG 帧（末帧非 PNG 且补抓/转码失败），已拒绝写入错位文件",
+              "screencast_stop format='png' could not produce a valid PNG frame (live capture and transcode failed); refused to write mismatched file",
+            ),
+          }),
+          true,
+        );
+      }
       pngSizeOverride = pngOrJpegSize(pngBuf);
       writeAtomicBinary(outPath, pngBuf);
     } else if (format === "frames") {

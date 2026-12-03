@@ -126,6 +126,7 @@ import {
   getPageCdp as getRuntimePageCdp,
   refreshPageInfo as refreshRuntimePageInfo,
   refreshPageInfoAsync as refreshRuntimePageInfoAsync,
+  syncEmulationViewportForPage,
   type PageRuntimeHost,
 } from "./pageRuntime";
 import {
@@ -324,6 +325,15 @@ export class BrowserService {
         [...this.pages.values()].includes(ref) &&
         ref.page === page &&
         !page.isClosed(),
+      captureDiagnostics: (ref, page) => {
+        if (!isBuiltinHost(this.host)) return undefined;
+        const tabId = ref.builtinPageMeta.get(page)?.tabId;
+        if (!tabId) return undefined;
+        for (const [sid, r] of this.pages.entries()) {
+          if (r === ref) return this.host.agentCaptureDiagnostics?.(sid, tabId);
+        }
+        return undefined;
+      },
     },
     BUILTIN_CDP_PROBE_TIMEOUT_MS,
   );
@@ -473,6 +483,10 @@ export class BrowserService {
       const hadBoundAgent = !!ref?.page && ref.builtinPageMeta.get(ref.page)?.owner === "agent";
       if (hadBoundAgent && ref) {
         this.clearBuiltinActionBinding(ref);
+        if (!ref.page) {
+          ref.emulation = undefined;
+          void rebindMockStateOnPageChange(ref, undefined);
+        }
         markAgentTabClosed(ref);
       }
       // 先捕获 pageId 快照并标 stale，再关 tab：账本 markStale 已摘活页，close
@@ -481,9 +495,11 @@ export class BrowserService {
         .liveRecords()
         .filter((r) => r.origin === "builtin" && r.ownsPage && r.owner === sessionId);
       if (agents.length > 0 && ref) markAgentTabClosed(ref);
+      const turnEndReason = L("回合结束，agent 标签页已回收", "Turn ended; agent tab recycled");
       for (const rec of agents) {
-        this.ledger.markStale(rec.id, L("回合结束，agent 标签页已回收", "Turn ended; agent tab recycled"));
+        this.ledger.markStale(rec.id, turnEndReason);
       }
+      this.ledger.clearDormantBuiltin(sessionId, turnEndReason, { onlyOwned: true });
       this.host.closeAgentTabs(sessionId);
     }
     // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
@@ -758,7 +774,7 @@ export class BrowserService {
       this.pages.delete(sid);
     }
     this.ledger.clearWhere((r) => r.origin !== "app", reason);
-    this.ledger.clearDormantBuiltin();
+    this.ledger.clearDormantBuiltin(undefined, reason);
     if (this.focusSessionId !== undefined && !this.pages.has(this.focusSessionId))
       this.focusSessionId = undefined;
     this.status = "off";
@@ -810,7 +826,7 @@ export class BrowserService {
     await Promise.all([...this.pages.values()].map((ref) => this.dropPageCdp(ref)));
     this.pages.clear();
     this.ledger.clearWhere(() => true, L("服务已停止", "Service stopped"));
-    this.ledger.clearDormantBuiltin();
+    this.ledger.clearDormantBuiltin(undefined, L("服务已停止", "Service stopped"));
     this.focusSessionId = undefined;
     // 在途执行段随浏览器关闭自然失败收尾；未终态写屏障仍由 SessionGate 保留。
     this.sessionGate.clearAll();
@@ -886,7 +902,7 @@ export class BrowserService {
         this.ledger.markStale(rec.id, L("会话已回收", "Session recycled"));
       this.ledger.release(rec.page);
     }
-    this.ledger.clearDormantBuiltin(sessionId);
+    this.ledger.clearDormantBuiltin(sessionId, L("会话已回收", "Session recycled"));
     // 3b) 该会话的 CDP 接管连接随会话回收：断开连接但不杀目标应用进程
     //     （context 'page' 监听随摘；桶内全部 app 页句柄随上面 pages.delete 失效）。
     for (const [port, appRef] of this.cdpApps) {
@@ -994,13 +1010,19 @@ export class BrowserService {
   }
 
   /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。
-   *  preserveAlive=true（仅单活动页关闭时）保留仍存活且归属本会话的后台托管页监听。 */
+   *  preserveAlive=true（仅单活动页关闭时）保留仍存活且归属本会话的后台托管页监听；
+   *  preserveSessionMocks=true（builtin 单页关闭/跨进程换页时）保留 scope:'session' 的 Mock 规则。 */
   private resetRef(
     ref: PageRef,
     reason = L("页面已关闭或连接已换代", "Page closed or connection replaced"),
     preserveAlive = false,
+    preserveSessionMocks = false,
   ): void {
-    resetMockState(ref);
+    if (preserveSessionMocks) {
+      void rebindMockStateOnPageChange(ref, undefined);
+    } else {
+      resetMockState(ref);
+    }
     clearAgentTabClosed(ref);
     void dismissPendingDialog(ref);
     ref.emulation = undefined;
@@ -1017,6 +1039,7 @@ export class BrowserService {
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
     ref.shotClipMap = undefined;
+    ref.lastScreenshotProvenanceRecord = undefined;
     ref.origin = undefined;
     ref.ownsPage = false;
     ref.offPage = undefined;
@@ -1029,9 +1052,12 @@ export class BrowserService {
     }
     ref.appPages.clear();
     ref.builtinPageMeta.clear();
+    ref.builtinTabViewports?.clear();
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
+    ref.lastSnapshotFullText = undefined;
+    ref.lastSnapshotFullTruncated = undefined;
     ref.lastSnapshotBoxes = undefined;
     ref.userTabExplicit = undefined;
     ref.domInfo = undefined;
@@ -1380,22 +1406,22 @@ export class BrowserService {
     );
   }
 
-  /** emulate 的视口重置入口：先清截图缓存（与 setPageViewport 同口径），后台页再清 CDP 覆写，
-   *  最后交宿主解除 pinned 并恢复默认/组预设视口。 */
-  private async clearViewportOverride(sessionId: string, ref: PageRef, page: Page): Promise<void> {
+  /** emulate 的视口重置入口：先清截图缓存（与 setPageViewport 同口径），builtin 先清 CDP 覆写再
+   *  交宿主解除 pinned 并恢复默认/组预设视口（返回 true 表示已由内置宿主接管，调用方勿再补发 CDP 清除）。 */
+  private async clearViewportOverride(sessionId: string, ref: PageRef, page: Page): Promise<boolean> {
     ref.shotScale = undefined;
     ref.shotClipMap = undefined;
+    ref.lastScreenshotProvenanceRecord = undefined;
     ref.screenshot = undefined;
     ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
-    if (!isBuiltinHost(this.host)) return;
-    if (this.isBackgroundAgentPage(sessionId, ref, page)) {
-      const cdp = await this.getPageCdp(ref, page).catch(() => undefined);
-      if (cdp) {
-        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
-      }
+    if (!isBuiltinHost(this.host)) return false;
+    const cdp = await this.getPageCdp(ref, page).catch(() => undefined);
+    if (cdp) {
+      await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
     }
     this.clearBuiltinViewportOverride(sessionId, ref, page);
+    return true;
   }
 
   /** 同步桥目标到 builtin 多页桶：实现在 browserBuiltinPages.ts。 */
@@ -1474,8 +1500,20 @@ export class BrowserService {
       const inAppPages = ref.appPages.delete(page);
       ref.builtinPageMeta.delete(page);
       if (!inAppPages && !wasActive) return;
+      const stillLiveTab =
+        closedMeta && isBuiltinHost(this.host)
+          ? this.host
+              .agentListTabs(sessionId)
+              .some((t) => t.epoch === closedMeta.epoch && t.tabId === closedMeta.tabId)
+          : false;
+      if (!stillLiveTab && closedMeta) {
+        ref.builtinTabViewports?.delete(`${closedMeta.epoch}:${closedMeta.tabId}`);
+      }
+      ref.pageViewports?.delete(page);
       if (wasActive) {
-        this.clearBuiltinActionBinding(ref);
+        clearBuiltinActionBindingImpl(this.builtinPagesHost(), ref, {
+          preserveUserTabExplicit: stillLiveTab,
+        });
         const nextAgent =
           closedMeta?.owner === "agent"
             ? [...ref.appPages].find(
@@ -1484,10 +1522,14 @@ export class BrowserService {
             : undefined;
         if (nextAgent) {
           this.setBuiltinActionPage(sessionId, ref, nextAgent);
+        } else if (stillLiveTab) {
+          void rebindMockStateOnPageChange(ref, undefined);
         } else {
-          if (ref.appPages.size === 0) this.resetRef(ref);
+          if (ref.appPages.size === 0) this.resetRef(ref, undefined, false, true);
           if (closedMeta?.owner === "agent") markAgentTabClosed(ref);
         }
+      } else if (!stillLiveTab && ref.appPages.size === 0 && !ref.page) {
+        this.resetRef(ref, undefined, false, true);
       }
       log.info(
         "browser",
@@ -1525,7 +1567,7 @@ export class BrowserService {
         return;
       }
     }
-    this.resetRef(ref, undefined, true);
+    this.resetRef(ref, undefined, true, true);
     log.info("browser", "session tab closed/crashed, bucket reset", {
       sessionId,
     });
@@ -1600,7 +1642,7 @@ export class BrowserService {
       this.pages.delete(sid);
     }
     this.ledger.clearWhere((r) => r.origin !== "app", reason);
-    this.ledger.clearDormantBuiltin();
+    this.ledger.clearDormantBuiltin(undefined, reason);
     if (
       this.focusSessionId !== undefined &&
       !this.pages.has(this.focusSessionId)
@@ -1801,7 +1843,7 @@ export class BrowserService {
       refFor: (sessionId) => this.refFor(sessionId),
       pageGuard: (sessionId, epoch, signal, execution) =>
         this.pageGuard(sessionId, epoch, signal, execution),
-      runListPages: (sessionId) => this.runListPages(sessionId),
+      runListPages: (sessionId, args) => this.runListPages(sessionId, args),
       runSelectPage: (sessionId, args, guard) =>
         this.runSelectPage(sessionId, args, guard),
       runShowPage: (sessionId, args, guard) =>
@@ -1888,6 +1930,7 @@ export class BrowserService {
           ref,
           page,
           args,
+          { pageId: this.ledger.idOf(page) },
         ),
       runNetworkErrors: (sessionId, ref, page, args) =>
         runNetworkErrorsTool(
@@ -1896,6 +1939,7 @@ export class BrowserService {
           ref,
           page,
           args,
+          { pageId: this.ledger.idOf(page) },
         ),
       runClearConsole: (sessionId, ref, page, args) =>
         runClearConsoleTool(
@@ -1916,7 +1960,7 @@ export class BrowserService {
           ref,
           page,
           args,
-          opts,
+          { ...opts, pageId: this.ledger.idOf(page) },
         ),
       runAuditPage: (sessionId, ref, page, args) =>
         runAuditPageTool(
@@ -1935,7 +1979,7 @@ export class BrowserService {
             builtinTabIdForPage: (sid, r, p) => this.builtinTabIdForPage(sid, r, p),
             pwDebug: this.pwDebug,
             setPageViewport: (sid, r, p, opts) => this.setPageViewport(sid, r, p, opts),
-            clearViewportOverride: (sid, r, p) => this.clearBuiltinViewportOverride(sid, r, p),
+            clearViewportOverride: (sid, r, p) => this.clearViewportOverride(sid, r, p),
             isBackgroundAgentPage: (sid, r, p) => this.isBackgroundAgentPage(sid, r, p),
             applyBuiltinBackgroundViewport: (sid, r, p) =>
               this.applyBuiltinBackgroundViewport(sid, r, p),
@@ -2002,8 +2046,8 @@ export class BrowserService {
   }
 
   /** 页面工具编排已下沉 pageTools.ts（热文件零增长，契约 452）；这里只保留结构注入包装。 */
-  private runListPages(sessionId: string): Promise<ToolResult> {
-    return runListPages(this as unknown as PageToolHost, sessionId);
+  private runListPages(sessionId: string, args?: Record<string, unknown>): Promise<ToolResult> {
+    return runListPages(this as unknown as PageToolHost, sessionId, args);
   }
 
   private runSelectPage(
@@ -2201,7 +2245,10 @@ export class BrowserService {
     args: Record<string, unknown>,
     opts?: Parameters<typeof runConsoleTool>[5],
   ): Promise<ToolResult> {
-    return runConsoleTool(this as unknown as ConsoleToolHost, sessionId, ref, page, args, opts);
+    return runConsoleTool(this as unknown as ConsoleToolHost, sessionId, ref, page, args, {
+      ...opts,
+      pageId: this.ledger.idOf(page),
+    });
   }
 
   private async runGetNetwork(
@@ -2211,7 +2258,10 @@ export class BrowserService {
     args: Record<string, unknown>,
     opts?: Parameters<typeof runNetworkTool>[5],
   ): Promise<ToolResult> {
-    return runNetworkTool(this as unknown as NetworkToolHost, sessionId, ref, page, args, opts);
+    return runNetworkTool(this as unknown as NetworkToolHost, sessionId, ref, page, args, {
+      ...opts,
+      pageId: this.ledger.idOf(page),
+    });
   }
 
   // ------------------------------------------------------------ 大载荷落盘
@@ -2267,14 +2317,18 @@ export class BrowserService {
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
     ref.shotClipMap = undefined;
+    ref.lastScreenshotProvenanceRecord = undefined;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
+    ref.lastSnapshotFullText = undefined;
+    ref.lastSnapshotFullTruncated = undefined;
     ref.lastSnapshotBoxes = undefined;
     ref.userTabExplicit = undefined;
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
+    syncEmulationViewportForPage(ref, page);
     void this.castRegistry.retarget(sessionId, page, ref.origin);
     return rec;
   }

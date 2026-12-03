@@ -66,12 +66,12 @@ export class PageLedger {
   private readonly byId = new Map<string, PageRecord>();
   /** `${epoch}:${tabId}` → id（builtin；release 后保留 = id 休眠）。 */
   private readonly byBuiltin = new Map<string, string>();
-  /** 休眠 builtin id → 键/原 owner：Page 换代后 select 旧 pageId 可重解析。 */
+  /** 休眠 builtin id → 键/原 owner/ownsPage：Page 换代后 select 旧 pageId 可重解析。 */
   private readonly dormantBuiltin = new Map<
     string,
-    { key: PageBuiltinKey; owner?: string }
+    { key: PageBuiltinKey; owner?: string; ownsPage: boolean }
   >();
-  private readonly stale = new Map<string, string>();
+  private readonly stale = new Map<string, { reason: string; owner?: string }>();
 
   /** boot 仅供测试注入；生产走 newPageLedger() 的随机 128-bit（32 hex）。 */
   constructor(boot?: string) {
@@ -198,10 +198,11 @@ export class PageLedger {
     this.byPage.delete(page);
     if (!this.stale.has(rec.id)) {
       if (rec.builtin) {
-        // id 休眠：Page 换代后同一 (epoch,tabId) 可复用；owner 一并留存防跨会话转让。
+        // id 休眠：Page 换代后同一 (epoch,tabId) 可复用；owner/ownsPage 一并留存防跨会话转让与遗漏回收。
         this.dormantBuiltin.set(rec.id, {
           key: rec.builtin,
           owner: rec.owner,
+          ownsPage: rec.ownsPage,
         });
         while (this.dormantBuiltin.size > STALE_CAP) {
           const oldest = this.dormantBuiltin.keys().next().value as string | undefined;
@@ -218,6 +219,17 @@ export class PageLedger {
     }
   }
 
+  private recordStale(id: string, reason: string, owner?: string): void {
+    this.stale.set(id, { reason, ...(owner !== undefined ? { owner } : {}) });
+    while (this.stale.size > STALE_CAP) {
+      const oldest = this.stale.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.stale.delete(oldest);
+      const old = this.byId.get(oldest);
+      if (old && !this.byPage.has(old.page)) this.byId.delete(oldest);
+    }
+  }
+
   /** 标记失效：保留 byId（归属文案用），摘活页，删 builtin 键（tab 消失后不可再出现）。
    *  dormant 记录也要能最终退休：Page 已销毁时 byId 可能已不存在，不能因此漏清。 */
   markStale(id: string, reason: string): void {
@@ -231,18 +243,16 @@ export class PageLedger {
       const key = PageLedger.builtinKey(builtin);
       if (this.byBuiltin.get(key) === id) this.byBuiltin.delete(key);
     }
-    this.stale.set(id, reason);
-    while (this.stale.size > STALE_CAP) {
-      const oldest = this.stale.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.stale.delete(oldest);
-      const old = this.byId.get(oldest);
-      if (old && !this.byPage.has(old.page)) this.byId.delete(oldest);
-    }
+    this.recordStale(id, reason, rec?.owner ?? dormant?.owner);
   }
 
   staleReason(id: string): string | undefined {
-    return this.stale.get(id);
+    return this.stale.get(id)?.reason;
+  }
+
+  /** 失效记录的原归属（含曾休眠 builtin id：只向原会话展示 stale 原因，跨会话仍返 unavailable）。 */
+  staleOwner(id: string): string | undefined {
+    return this.stale.get(id)?.owner;
   }
 
   /** 休眠 builtin id 的身份键（Page 换代后 select/close 旧 pageId 的解析入口）。 */
@@ -255,13 +265,21 @@ export class PageLedger {
     return this.byId.get(id)?.owner ?? this.dormantBuiltin.get(id)?.owner;
   }
 
-  /** 断连/换代/会话回收：丢弃休眠 builtin id（旧宿主/旧组的 tab 不可能再回来）。 */
-  clearDormantBuiltin(owner?: string): void {
+  /** 断连/换代/会话回收：丢弃休眠 builtin id（传 reason 时记入 stale 供原会话得到明确失效原因）。 */
+  clearDormantBuiltin(
+    owner?: string,
+    reason?: string,
+    opts?: { onlyOwned?: boolean },
+  ): void {
     for (const [id, dormant] of [...this.dormantBuiltin]) {
       if (owner !== undefined && dormant.owner !== owner) continue;
+      if (opts?.onlyOwned && !dormant.ownsPage) continue;
       this.dormantBuiltin.delete(id);
       const key = PageLedger.builtinKey(dormant.key);
       if (this.byBuiltin.get(key) === id) this.byBuiltin.delete(key);
+      if (reason && !this.stale.has(id)) {
+        this.recordStale(id, reason, dormant.owner);
+      }
     }
   }
 

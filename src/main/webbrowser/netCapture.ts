@@ -522,6 +522,7 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
   }
   const isWorker =
     targetType === 'worker' || targetType === 'service_worker' || targetType === 'shared_worker';
+  const enableConsoleDomains = isWorker || targetType === 'iframe';
   const safeEnable = (method: string): Promise<unknown> =>
     withDeadline(
       Promise.resolve().then(() => dbg.sendCommand(method, {}, sid)),
@@ -529,7 +530,7 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
       () => new Error(L(`${method} 超时`, `${method} timed out`)),
     );
   try {
-    if (isWorker) {
+    if (enableConsoleDomains) {
       const [netRes] = await Promise.allSettled([
         safeEnable('Network.enable'),
         safeEnable('Runtime.enable').catch(() => undefined),

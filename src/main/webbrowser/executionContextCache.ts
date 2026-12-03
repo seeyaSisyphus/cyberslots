@@ -17,16 +17,26 @@ export interface CachedExecutionContext {
 const MAX_CONTEXTS_PER_WC = 128;
 
 export class ExecutionContextCache {
-  private readonly byWc = new Map<number, Map<number, CachedExecutionContext>>();
+  private readonly byWc = new Map<string, Map<number, CachedExecutionContext>>();
 
-  onDebuggerMessage(wcId: number, method: string, params: Record<string, unknown>): void {
+  private bucketKey(wcId: number, targetSessionId?: string): string {
+    return targetSessionId ? `${wcId}:${targetSessionId}` : `${wcId}`;
+  }
+
+  onDebuggerMessage(
+    wcId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): void {
+    const key = this.bucketKey(wcId, targetSessionId);
     if (method === "Runtime.executionContextCreated") {
       const raw = params.context as Record<string, unknown> | undefined;
       if (!raw || typeof raw.id !== "number" || !Number.isFinite(raw.id)) return;
-      let map = this.byWc.get(wcId);
+      let map = this.byWc.get(key);
       if (!map) {
         map = new Map();
-        this.byWc.set(wcId, map);
+        this.byWc.set(key, map);
       }
       const entry: CachedExecutionContext = {
         id: raw.id,
@@ -47,7 +57,7 @@ export class ExecutionContextCache {
     }
 
     if (method === "Runtime.executionContextDestroyed") {
-      const map = this.byWc.get(wcId);
+      const map = this.byWc.get(key);
       if (!map) return;
       const id = params.executionContextId;
       if (typeof id === "number") {
@@ -59,17 +69,17 @@ export class ExecutionContextCache {
           if (ctx.uniqueId === uid) map.delete(k);
         }
       }
-      if (map.size === 0) this.byWc.delete(wcId);
+      if (map.size === 0) this.byWc.delete(key);
       return;
     }
 
     if (method === "Runtime.executionContextsCleared") {
-      this.byWc.delete(wcId);
+      this.byWc.delete(key);
     }
   }
 
-  list(wcId: number): CachedExecutionContext[] {
-    const map = this.byWc.get(wcId);
+  list(wcId: number, targetSessionId?: string): CachedExecutionContext[] {
+    const map = this.byWc.get(this.bucketKey(wcId, targetSessionId));
     if (!map || map.size === 0) return [];
     return [...map.values()]
       .sort((a, b) => a.id - b.id)
@@ -79,7 +89,15 @@ export class ExecutionContextCache {
       }));
   }
 
-  clear(wcId: number): void {
-    this.byWc.delete(wcId);
+  clear(wcId: number, targetSessionId?: string): void {
+    if (targetSessionId) {
+      this.byWc.delete(this.bucketKey(wcId, targetSessionId));
+      return;
+    }
+    this.byWc.delete(`${wcId}`);
+    const prefix = `${wcId}:`;
+    for (const key of [...this.byWc.keys()]) {
+      if (key.startsWith(prefix)) this.byWc.delete(key);
+    }
   }
 }

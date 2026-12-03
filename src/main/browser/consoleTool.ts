@@ -6,6 +6,7 @@ import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { inspectOriginChangedText } from "./approvalText";
 import { formatConsoleResult, formatErrorEntriesResult } from "./dataTools";
 import { resolveConsoleSourceMaps } from "./diagnosticsTool";
+import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
@@ -24,6 +25,7 @@ export interface ConsoleToolOptions {
   assertContext?: () => string | undefined;
   expectedOrigin?: string;
   signal?: AbortSignal;
+  pageId?: string;
 }
 
 export async function runConsoleTool(
@@ -39,13 +41,13 @@ export async function runConsoleTool(
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
-  if (preErr) return textResult(preErr, true);
+  if (preErr) return markSkipErrorEnvProbe(textResult(preErr, true));
   const pageOriginBefore = safePageUrl(page) ? originKeyOfUrl(safePageUrl(page)) : "";
 
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   const tabErr = ctxErr();
-  if (tabErr) return textResult(tabErr, true);
+  if (tabErr) return markSkipErrorEnvProbe(textResult(tabErr, true));
   const pwDebug = !wb ? host.pwDebug : undefined;
   if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const limit = clampInt(args.limit, BUDGET.devtoolsMaxLimit, BUDGET.devtoolsDefaultLimit);
@@ -55,10 +57,10 @@ export async function runConsoleTool(
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.consoleSnapshot(page).catch(() => null);
   const snapErr = ctxErr();
-  if (snapErr) return textResult(snapErr, true);
+  if (snapErr) return markSkipErrorEnvProbe(textResult(snapErr, true));
   if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(inspectOriginChangedText(), true);
+    return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
   let targetSnap = snap;
   if (args.resolveSourceMaps === true) {
@@ -74,17 +76,17 @@ export async function runConsoleTool(
       .slice(-limit);
     const resolved = await resolveConsoleSourceMaps(page, candidates, opts?.signal);
     const postErr = ctxErr();
-    if (postErr) return textResult(postErr, true);
+    if (postErr) return markSkipErrorEnvProbe(textResult(postErr, true));
     if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-      return textResult(inspectOriginChangedText(), true);
+      return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
     }
     targetSnap = { ...snap, console: resolved };
   }
   const out = formatConsoleResult(
     targetSnap,
     limit,
-    since !== undefined || level !== undefined || args.includePreviousDocument !== true
-      ? { since, level, includePreviousDocument: args.includePreviousDocument === true }
+    since !== undefined || level !== undefined || args.includePreviousDocument !== true || opts?.pageId
+      ? { since, level, includePreviousDocument: args.includePreviousDocument === true, ...(opts?.pageId ? { pageId: opts.pageId } : {}) }
       : undefined,
   );
   if (args.clear === true) {
@@ -117,31 +119,31 @@ export async function runConsoleErrorsTool(
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
-  if (preErr) return textResult(preErr, true);
+  if (preErr) return markSkipErrorEnvProbe(textResult(preErr, true));
   const pageOriginBefore = safePageUrl(page) ? originKeyOfUrl(safePageUrl(page)) : "";
 
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   const tabErr = ctxErr();
-  if (tabErr) return textResult(tabErr, true);
+  if (tabErr) return markSkipErrorEnvProbe(textResult(tabErr, true));
   const pwDebug = !wb ? host.pwDebug : undefined;
   if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const snap = wb && tabId
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.consoleSnapshot(page).catch(() => null);
   const snapErr = ctxErr();
-  if (snapErr) return textResult(snapErr, true);
+  if (snapErr) return markSkipErrorEnvProbe(textResult(snapErr, true));
   if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(inspectOriginChangedText(), true);
+    return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const source = snap.consoleErrorEntries?.length ? snap.consoleErrorEntries : snap.consoleErrors;
   const out = formatErrorEntriesResult(
     snap,
     source,
-    since !== undefined || args.includePreviousDocument !== true
-      ? { since, includePreviousDocument: args.includePreviousDocument === true }
+    since !== undefined || args.includePreviousDocument !== true || opts?.pageId
+      ? { since, includePreviousDocument: args.includePreviousDocument === true, ...(opts?.pageId ? { pageId: opts.pageId } : {}) }
       : undefined,
   );
   if (args.clear === true) {
@@ -170,6 +172,10 @@ export async function runClearConsoleTool(
     ? (wb.agentClearDebug?.(sessionId, tabId, target) ?? false)
     : (pwDebug?.clear(page, target) ?? false);
   if (!ok) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
-  if (target === "network" || target === "all") ref.mockHits = undefined;
+  if (target === "network" || target === "all") {
+    ref.mockHits = undefined;
+    ref.mockMethodMismatches = undefined;
+    ref.mockBlockedRequests = undefined;
+  }
   return textResult(JSON.stringify({ cleared: true, target, ts: Date.now() }));
 }

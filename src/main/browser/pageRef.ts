@@ -16,6 +16,7 @@ import type { PendingDialogEntry } from "./inputTools";
 import type { AgentRecordingSession } from "./screencastTool";
 import type { ActivePerfTrace, PerfTraceReport } from "./performanceTool";
 import type { ScreenshotSurface } from "./screenshot";
+import type { ScreenshotProvenanceRecord } from "./screenshotProvenance";
 import type { CaptureProvenance } from "../util/captureSurfacePolicy";
 import type { CdpIssueCollectorState } from "./diagnosticsTool";
 import type { CodeCoverageSession } from "./coverageTool";
@@ -69,6 +70,8 @@ export interface PageRef extends MockRouteBucket {
   shotClipMap?: ShotClipMap;
   lastScreenshotSurface?: ScreenshotSurface;
   lastScreenshotProvenance?: CaptureProvenance;
+  /** 最近一次截图的 md5 / DOM 签名记录（供同 target 下陈旧帧探测）。 */
+  lastScreenshotProvenanceRecord?: ScreenshotProvenanceRecord;
   /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
   cdp?: CDPSession;
   /** 缓存 CDP 会话绑定的页面（防换页后误用旧会话）。 */
@@ -106,8 +109,12 @@ export interface PageRef extends MockRouteBucket {
   readonly uidRegistry: UidRegistry;
   /** 最近一次快照的页面（换页即重置桶内注册表与快照文本）。 */
   snapPage: Page | undefined;
-  /** 最近一次 snapshot 文本（find 的搜索底稿，按会话存）。 */
+  /** 最近一次 snapshot 文本（降级回退与 diff 基准，按会话存）。 */
   lastSnapshotText: string | undefined;
+  /** 最近一次 snapshot 完整索引文本（上限 snapshotFullIndexMaxChars，供 find 检索截断后节点）。 */
+  lastSnapshotFullText?: string;
+  /** 最近一次 snapshot 全量索引本身是否达到上限截断（供 find 未命中时提示）。 */
+  lastSnapshotFullTruncated?: boolean;
   /** 最近一次 snapshot({ boxes: true }) 的 uid → 视口矩形（供 visual_compare 差异区归因）。 */
   lastSnapshotBoxes?: Map<number, { x: number; y: number; width: number; height: number; role?: string; name?: string }>;
   /** agent 是否显式通过 select_page 选中了 user tab（收起面板时保留该 user tab 状态并切虚拟视口）。 */
@@ -116,6 +123,10 @@ export interface PageRef extends MockRouteBucket {
   pendingDialog?: PendingDialogEntry;
   /** 本桶增量仿真状态（emulate 工具跨调用合并 CSS 媒体特性/网络/视口用）。 */
   emulation?: EmulationState;
+  /** 逐页逻辑视口覆写映射（WeakMap 随页回收；切页时同步至 `ref.emulation.viewport`，防多页串台）。 */
+  pageViewports?: WeakMap<Page, NonNullable<EmulationState["viewport"]>>;
+  /** builtin 标签页按 `${epoch}:${tabId}` 保持的固定视口，供跨进程导航重建 Page 后无损继承。 */
+  builtinTabViewports?: Map<string, NonNullable<EmulationState["viewport"]>>;
   /** 本会话创建的隔离 BrowserContext（key = 'name:<str>' 或 'ephemeral:<n>'）。 */
   isolatedContexts?: Map<string, BrowserContext>;
   /** 属于隔离 BrowserContext 的页面映射（close/切换时保留其余隔离上下文，关闭一次性空上下文）。 */

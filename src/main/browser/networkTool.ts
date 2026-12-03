@@ -11,6 +11,8 @@ import {
   formatNetworkResult,
   type NetworkFilter,
 } from "./dataTools";
+import { filterActiveMethodMismatches } from "./mockSafety";
+import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
@@ -35,6 +37,7 @@ export interface NetworkToolOptions {
   expectedOrigin?: string;
   originFilter?: NetworkOriginFilter;
   signal?: AbortSignal;
+  pageId?: string;
 }
 
 function isNetworkEntryAllowedByOrigin(rawUrl: string, filter: NetworkOriginFilter): boolean {
@@ -67,13 +70,13 @@ export async function runNetworkTool(
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
-  if (preErr) return textResult(preErr, true);
+  if (preErr) return markSkipErrorEnvProbe(textResult(preErr, true));
   const pageOriginBefore = safePageUrl(page) ? originKeyOfUrl(safePageUrl(page)) : "";
 
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   const tabErr = ctxErr();
-  if (tabErr) return textResult(tabErr, true);
+  if (tabErr) return markSkipErrorEnvProbe(textResult(tabErr, true));
   const pwDebug = !wb ? host.pwDebug : undefined;
   if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const limit = clampInt(args.limit, 1000, BUDGET.devtoolsDefaultLimit);
@@ -99,11 +102,11 @@ export async function runNetworkTool(
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.networkSnapshot(page).catch(() => null);
   const snapErr = ctxErr();
-  if (snapErr) return textResult(snapErr, true);
+  if (snapErr) return markSkipErrorEnvProbe(textResult(snapErr, true));
   if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (filter) filter.currentNavigationId = snap.navigationId;
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(inspectOriginChangedText(), true);
+    return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
   let maxSnapTs = 0;
   for (const entry of snap.network) if (entry.ts > maxSnapTs) maxSnapTs = entry.ts;
@@ -134,9 +137,9 @@ export async function runNetworkTool(
         : await pwDebug!.networkBodies(page, targetIds))
     : undefined;
   const postErr = ctxErr();
-  if (postErr) return textResult(postErr, true);
+  if (postErr) return markSkipErrorEnvProbe(textResult(postErr, true));
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(inspectOriginChangedText(), true);
+    return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
   const activeOnCurrent = (ref.mockRoutes ?? []).some(
     (m) => m.active !== false && m.enabled && (m.scope === "session" || m.page === page),
@@ -147,6 +150,13 @@ export async function runNetworkTool(
   const inactivePageMockCount = activeOnCurrent
     ? 0
     : Math.max(inactiveFromEntries, ref.droppedPageMockCount ?? 0);
+  const liveRoutes = (ref.mockRoutes ?? []).filter((m) => m.scope === "session" || !m.page.isClosed());
+  const methodMismatches = filterActiveMethodMismatches(ref.mockMethodMismatches, liveRoutes);
+  const blockedCount = ref.mockBlockedRequests?.length ?? 0;
+  const blockedPolicy = ref.mockUnmatchedPolicy ?? ref.mockBlockedRequests?.at(-1)?.policy;
+  const mocksLost = ref.droppedPageMockIds;
+  const hasMockDiagnostics =
+    methodMismatches.length > 0 || blockedCount > 0 || Boolean(mocksLost?.length);
   const out = formatNetworkResult(
     scopedSnap,
     limit,
@@ -154,10 +164,14 @@ export async function runNetworkTool(
     bodies,
     ref.mockHits,
     filter,
-    crossOriginFilteredCount > 0 || inactivePageMockCount > 0
+    crossOriginFilteredCount > 0 || inactivePageMockCount > 0 || hasMockDiagnostics || opts?.pageId
       ? {
+          ...(opts?.pageId ? { pageId: opts.pageId } : {}),
           ...(crossOriginFilteredCount > 0 ? { crossOriginFilteredCount, crossOriginFilteredHosts } : {}),
           ...(inactivePageMockCount > 0 ? { inactivePageMockCount } : {}),
+          ...(methodMismatches.length > 0 ? { mockMethodMismatches: methodMismatches } : {}),
+          ...(blockedCount > 0 ? { mockBlockedCount: blockedCount, mockUnmatchedPolicy: blockedPolicy } : {}),
+          ...(mocksLost?.length ? { mocksLost } : {}),
         }
       : undefined,
   );
@@ -166,6 +180,8 @@ export async function runNetworkTool(
     if (wb && tabId) wb.agentClearDebug?.(sessionId, tabId, "network", upToTs);
     else pwDebug?.clear(page, "network", upToTs);
     ref.mockHits = undefined;
+    ref.mockMethodMismatches = undefined;
+    ref.mockBlockedRequests = undefined;
   }
   log.info("browser", "network buffer exported", {
     sessionId,
@@ -187,6 +203,7 @@ export async function runNetworkErrorsTool(
   ref: PageRef,
   page: Page,
   args: Record<string, unknown> = {},
+  opts?: { pageId?: string },
 ): Promise<PageToolResult> {
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
@@ -201,8 +218,14 @@ export async function runNetworkErrorsTool(
     ? (args.methodExclude as unknown[]).filter((m): m is string => typeof m === "string" && !!m.trim())
     : undefined;
   const urlPattern = typeof args.urlPattern === "string" && args.urlPattern.trim() ? args.urlPattern.trim() : undefined;
-  const filter = since !== undefined || methodExclude?.length || urlPattern !== undefined || args.includePreviousDocument !== true
-    ? { since, methodExclude, urlPattern, includePreviousDocument: args.includePreviousDocument === true }
+  const filter = since !== undefined || methodExclude?.length || urlPattern !== undefined || args.includePreviousDocument !== true || opts?.pageId
+    ? {
+        since,
+        methodExclude,
+        urlPattern,
+        includePreviousDocument: args.includePreviousDocument === true,
+        ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+      }
     : undefined;
   const source = snap.netErrorEntries?.length ? snap.netErrorEntries : snap.netErrors;
   const out = formatErrorEntriesResult(snap, source, filter);
@@ -210,6 +233,8 @@ export async function runNetworkErrorsTool(
     if (wb && tabId) wb.agentClearDebug?.(sessionId, tabId, "network");
     else pwDebug?.clear(page, "network");
     ref.mockHits = undefined;
+    ref.mockMethodMismatches = undefined;
+    ref.mockBlockedRequests = undefined;
   }
   return textResult(out.text);
 }

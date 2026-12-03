@@ -12,9 +12,10 @@ import type { ApprovalBroker } from "../infra/approvalBroker";
 import { log } from "../log/logger";
 import { sleep } from "../util/async";
 import type { ActionScopeRegistry } from "./actionScopeRegistry";
-import { resetMockState } from "./mockTools";
+import { rebindMockStateOnPageChange } from "./mockTools";
 import type { PageLedger } from "./pageIdentity";
 import type { AttachCdpRequest, AttachCdpResult, CdpAppRef, PageRef } from "./pageRef";
+import { clearSnapshotCaches, syncEmulationViewportForPage } from "./pageRuntime";
 import type { SessionGate } from "./sessionGate";
 
 const APP_ATTACH_POLL_MS = 250;
@@ -286,7 +287,7 @@ export function repointAppPageImpl(
   const next = [...ref.appPages].find((p) => !p.isClosed());
   if (!next) return undefined;
   if (ref.page !== next) {
-    resetMockState(ref);
+    void rebindMockStateOnPageChange(ref, next);
   }
   void h.dropPageCdp(ref);
   ref.page = next;
@@ -294,12 +295,10 @@ export function repointAppPageImpl(
   ref.screenshotUrl = undefined;
   ref.screenshotAt = 0;
   ref.shotScale = undefined;
-  ref.uidRegistry.clear();
-  ref.snapPage = undefined;
-  ref.lastSnapshotText = undefined;
-  ref.domInfo = undefined;
-  ref.domInfoLoaders = undefined;
-  ref.sensitiveUids.clear();
+  ref.shotClipMap = undefined;
+  ref.lastScreenshotProvenanceRecord = undefined;
+  clearSnapshotCaches(ref);
+  syncEmulationViewportForPage(ref, next);
   ref.pageUrl = next.url();
   ref.pageTitle = undefined;
   void h.refreshPageInfo(ref, next).then(() => {

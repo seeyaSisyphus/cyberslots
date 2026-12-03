@@ -8,6 +8,7 @@ import type { CDPSession, Page } from "playwright-core";
 import { L } from "../i18n";
 import { withTimeout } from "../util/async";
 import type { PageLedger } from "./pageIdentity";
+import type { EmulationState } from "./emulateTool";
 import type { PageRef } from "./pageRef";
 import type { SessionGate } from "./sessionGate";
 
@@ -73,6 +74,19 @@ function staleError(): Error {
   return new Error(L("页面已切换、关闭或会话已回收，CDP 结果已丢弃", "Page switched, closed, or session recycled; CDP result discarded"));
 }
 
+/** 清理会话桶中与快照/UID/DOM 绑定的缓存（切页、重置、清桶共用单一真源）。 */
+export function clearSnapshotCaches(ref: PageRef): void {
+  ref.uidRegistry.clear();
+  ref.snapPage = undefined;
+  ref.lastSnapshotText = undefined;
+  ref.lastSnapshotFullText = undefined;
+  ref.lastSnapshotFullTruncated = undefined;
+  ref.lastSnapshotBoxes = undefined;
+  ref.domInfo = undefined;
+  ref.domInfoLoaders = undefined;
+  ref.sensitiveUids.clear();
+}
+
 /** 清理页面级快照 / UID / DOM / 截图缓存（主文档导航、reload 或换页时共用）。 */
 export function invalidatePageCaches(ref: PageRef): void {
   ref.screenshot = undefined;
@@ -80,13 +94,62 @@ export function invalidatePageCaches(ref: PageRef): void {
   ref.screenshotAt = 0;
   ref.shotScale = undefined;
   ref.shotClipMap = undefined;
-  ref.uidRegistry.clear();
-  ref.snapPage = undefined;
-  ref.lastSnapshotText = undefined;
-  ref.lastSnapshotBoxes = undefined;
-  ref.domInfo = undefined;
-  ref.domInfoLoaders = undefined;
-  ref.sensitiveUids.clear();
+  clearSnapshotCaches(ref);
+}
+
+export type PinnedPageViewport = NonNullable<EmulationState["viewport"]>;
+
+function builtinTabViewportKey(ref: PageRef, page: Page): string | undefined {
+  const meta = ref.builtinPageMeta.get(page);
+  return meta ? `${meta.epoch}:${meta.tabId}` : undefined;
+}
+
+/** 读取指定 Page 独立记录的自定义视口（支持 builtin 跨进程导航重建 Page 后按 `(epoch, tabId)` 续接）。 */
+export function getPinnedPageViewport(ref: PageRef, page: Page): PinnedPageViewport | undefined {
+  const direct = ref.pageViewports?.get(page);
+  if (direct) return direct;
+  const tabKey = builtinTabViewportKey(ref, page);
+  const byTab = tabKey ? ref.builtinTabViewports?.get(tabKey) : undefined;
+  if (byTab) {
+    (ref.pageViewports ??= new WeakMap()).set(page, byTab);
+    return byTab;
+  }
+  return ref.page === page ? ref.emulation?.viewport : undefined;
+}
+
+/** 写入或清除指定 Page 的自定义视口，并在该页为当前页（或尚未指定他页）时同步 ref.emulation.viewport。 */
+export function setPinnedPageViewport(
+  ref: PageRef,
+  page: Page,
+  vp: PinnedPageViewport | undefined,
+): void {
+  const tabKey = builtinTabViewportKey(ref, page);
+  if (vp) {
+    (ref.pageViewports ??= new WeakMap()).set(page, vp);
+    if (tabKey) (ref.builtinTabViewports ??= new Map()).set(tabKey, vp);
+    if (!ref.page || ref.page === page) {
+      (ref.emulation ??= {}).viewport = vp;
+    }
+    return;
+  }
+  ref.pageViewports?.delete(page);
+  if (tabKey) ref.builtinTabViewports?.delete(tabKey);
+  if ((!ref.page || ref.page === page) && ref.emulation?.viewport) {
+    delete ref.emulation.viewport;
+  }
+}
+
+/** 切页后按目标 Page 自身的 pageViewports 同步 ref.emulation.viewport（绝不把旧页视口带到新页）。 */
+export function syncEmulationViewportForPage(ref: PageRef, page: Page): void {
+  const direct = ref.pageViewports?.get(page);
+  const tabKey = builtinTabViewportKey(ref, page);
+  const vp = direct ?? (tabKey ? ref.builtinTabViewports?.get(tabKey) : undefined);
+  if (vp) {
+    if (!direct) (ref.pageViewports ??= new WeakMap()).set(page, vp);
+    (ref.emulation ??= {}).viewport = vp;
+  } else if (ref.emulation?.viewport) {
+    delete ref.emulation.viewport;
+  }
 }
 
 /** 页面级 CDP 清理串行登记（按桶隔离，记捕获的旧页以防跨页清理误伤新页 CDP 或阻断新页建连）。 */

@@ -87,7 +87,17 @@ function harness(): Harness {
   const ctx = {
     pages: () => pages.filter((p) => !p.closed),
     newPage,
-    newCDPSession: (page: FakePage) => fakeCdpSession(page),
+    newCDPSession: (page: FakePage) => {
+      const cdp = fakeCdpSession(page);
+      const origSend = cdp.send.bind(cdp);
+      cdp.send = async (method: string, params?: unknown) => {
+        if (method === 'Runtime.callFunctionOn') {
+          return { result: { value: { ok: true, mode: 'mouse', x: 10, y: 10 } } };
+        }
+        return origSend(method, params);
+      };
+      return cdp;
+    },
   };
   (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
     isConnected: () => true,

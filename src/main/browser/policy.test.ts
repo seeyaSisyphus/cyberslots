@@ -1005,6 +1005,10 @@ describe('browser policy & approvalGate (English localization)', () => {
 
       expect(validateArgs(toolDef('snapshot')!, { target: 0 })).toBe('snapshot target must be a positive integer uid');
       expect(validateArgs(toolDef('snapshot')!, { depth: -1 })).toContain('non-negative integer');
+      expect(validateArgs(toolDef('snapshot')!, { offset: 0, maxChars: 80_000 })).toBeUndefined();
+      expect(validateArgs(toolDef('snapshot')!, { offset: -1 })).toContain('non-negative integer');
+      expect(validateArgs(toolDef('snapshot')!, { maxChars: 500 })).toContain('maxChars');
+      expect(validateArgs(toolDef('snapshot')!, { maxChars: 150_000 })).toContain('maxChars');
       expect(validateArgs(toolDef('snapshot')!, { boxes: 'yes' })).toBe('snapshot boxes must be a boolean');
       expect(validateArgs(toolDef('evaluate_script')!, { mode: 'dom-probe', allowNavigation: 'yes' })).toBe(
         'evaluate_script allowNavigation must be a boolean',

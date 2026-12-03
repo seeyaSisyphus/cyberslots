@@ -94,7 +94,22 @@ describe('shouldEvictGroup', () => {
     expect(shouldEvictGroup([])).toBe(true);
   });
 
-  it('仅含 agent tab 的组 → 可回收（agent tab 的 keepAlive 恒 false，不保护组）', () => {
-    expect(shouldEvictGroup([tab({ id: 'ag', owner: 'agent', keepAlive: false })])).toBe(true);
+  it('含存活（非冻结）agent tab 的组 → 受保护，不可被跨会话 LRU 连组销毁（含重启恢复的冻结用户页场景）', () => {
+    expect(shouldEvictGroup([tab({ id: 'ag', owner: 'agent', keepAlive: false })])).toBe(false);
+    expect(
+      shouldEvictGroup([
+        tab({ id: 'restored-user', owner: 'user', frozen: true, keepAlive: false }),
+        tab({ id: 'ag', owner: 'agent', frozen: false, keepAlive: false }),
+      ]),
+    ).toBe(false);
+  });
+
+  it('agent tab 已冻结或已回收（仅剩非保活/冻结用户页）→ 失去保护可回收', () => {
+    expect(
+      shouldEvictGroup([tab({ id: 'ag-frozen', owner: 'agent', frozen: true, keepAlive: false })]),
+    ).toBe(true);
+    expect(
+      shouldEvictGroup([tab({ id: 'restored-user', owner: 'user', frozen: true, keepAlive: false })]),
+    ).toBe(true);
   });
 });

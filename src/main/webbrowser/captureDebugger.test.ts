@@ -151,6 +151,7 @@ describe('runCaptureInit · 全序列', () => {
       'Runtime.enable',
       'DOM.enable',
       'Network.enable',
+      'Log.enable',
       'Target.setAutoAttach',
       'Page.getFrameTree',
       'Runtime.addBinding',
@@ -640,12 +641,12 @@ function makeSlot(): { captureEpoch: number; initPromise: Promise<void> | null }
 describe('capture init 总预算口径', () => {
   it('CAPTURE_INIT_TOTAL_MS ≥ 串行阶段预算和（旧 12s 会让慢成功整代失败）', () => {
     // 变异点：把总预算改回 12_000（或删掉阶段预算和的下限）→ 本条红。
-    // 10 = net 5 条 + frame 1 条 + layer 4 条（runCaptureInit 的最坏串行命令数）。
-    expect(CAPTURE_INIT_STAGE_BUDGET_MS).toBe(CAPTURE_STAGE_TIMEOUT_MS * 10);
+    // 11 = net 6 条 + frame 1 条 + layer 4 条（runCaptureInit 的最坏串行命令数）。
+    expect(CAPTURE_INIT_STAGE_BUDGET_MS).toBe(CAPTURE_STAGE_TIMEOUT_MS * 11);
     expect(CAPTURE_INIT_TOTAL_MS).toBeGreaterThanOrEqual(CAPTURE_INIT_STAGE_BUDGET_MS);
   });
 
-  it('慢成功：10 条命令各 2.5s（都在阶段上限内）整代成功，不被总预算判死', async () => {
+  it('慢成功：11 条命令各 2.5s（都在阶段上限内）整代成功，不被总预算判死', async () => {
     vi.useFakeTimers();
     const dbg = new TimedDebugger({}, 2_500);
     const flags = emptyFlags();
@@ -655,8 +656,8 @@ describe('capture init 总预算口径', () => {
     await vi.advanceTimersByTimeAsync(CAPTURE_INIT_STAGE_BUDGET_MS);
     await expect(pending).resolves.toBeUndefined();
 
-    // attach 也记在 calls 里：10 条 CDP 命令 + 1 次 attach。
-    expect(dbg.calls.filter((c) => c !== 'attach')).toHaveLength(10);
+    // attach 也记在 calls 里：11 条 CDP 命令 + 1 次 attach。
+    expect(dbg.calls.filter((c) => c !== 'attach')).toHaveLength(11);
     expect(isCaptureReady(flags)).toBe(true);
     expect(errors).toEqual([]);
   });
@@ -677,7 +678,7 @@ describe('capture init 总预算口径', () => {
 
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/total budget/);
-    expect(dbg.calls.length).toBeLessThan(10);
+    expect(dbg.calls.length).toBeLessThan(11);
     expect(flags.frameReady).toBe(false);
   });
 });
@@ -711,7 +712,7 @@ describe('ensureCaptureInit · 多等待者单飞', () => {
     expect(invalidate).not.toHaveBeenCalled();
     expect(ready).toBe(true);
     expect(slot.captureEpoch).toBe(1);
-    expect(dbg!.calls.filter((c) => c !== 'attach')).toHaveLength(10);
+    expect(dbg!.calls.filter((c) => c !== 'attach')).toHaveLength(11);
   });
 
   it('共享一代确定性拒绝：三等待者拿同一个错误对象，不各自起新代', async () => {

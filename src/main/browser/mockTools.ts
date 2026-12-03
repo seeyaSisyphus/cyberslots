@@ -5,14 +5,23 @@ import type { Page, Route } from "playwright-core";
 import { log } from "../log/logger";
 import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
+import { redactUrlForTool } from "../util/urlRedact";
 import { hostOf } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
+import {
+  detectShadowedMockRules,
+  filterActiveMethodMismatches,
+  findMethodMismatchRules,
+  recordBoundedRing,
+  shouldBlockUnmatchedRequest,
+} from "./mockSafety";
 import {
   formatMockPattern,
   isMockToolName,
   matchesMockRequest,
   MOCK_ROUTE_LIMITS,
   mockResponseBodyBytes,
+  mockRuleSpecificity,
   parseMockRouteArgs,
   validateMockRouteArgs,
   type MockAbortReason,
@@ -52,12 +61,23 @@ export function earlyMockToolResult(
         true,
       );
     }
-    if (!args.ruleId && known.length === 0) {
+    if (
+      !args.ruleId &&
+      known.length === 0 &&
+      !ref?.mockUnmatchedPolicy &&
+      !ref?.mockRuntimes?.size &&
+      !(ref?.droppedPageMockIds?.length) &&
+      !(ref?.mockBlockedRequests?.length) &&
+      !(ref?.mockMethodMismatches?.length)
+    ) {
       return textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules"));
     }
     return undefined;
   }
-  if (tool === "set_mock_enabled" && !known.some((entry) => entry.id === args.ruleId)) {
+  if (
+    tool === "set_mock_enabled" &&
+    !known.some((entry) => entry.id === args.ruleId && (entry.scope === "session" || !entry.page.isClosed()))
+  ) {
     return textResult(
       L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
       true,
@@ -74,6 +94,18 @@ export function earlyMockToolResult(
  * 因此不存在「看不见却还在拦」的幽灵规则，也**绝不把失败项写回**（历史实现
  * 回写 active=true 会造出「列表可见、实际不拦」的幽灵条目）。
  */
+const runtimeCloseCleanup = new WeakMap<MockPageRuntime, () => void>();
+const holdOwnerPage = new WeakMap<(deliverMock: boolean) => void, Page>();
+
+function detachRuntimeClose(runtime: MockPageRuntime | undefined): void {
+  if (!runtime) return;
+  const off = runtimeCloseCleanup.get(runtime);
+  if (off) {
+    runtimeCloseCleanup.delete(runtime);
+    off();
+  }
+}
+
 function releasePendingHolds(entry: MockRouteEntry, deliverMock = false): number {
   const holds = entry.pendingHolds;
   if (!holds?.size) return 0;
@@ -93,7 +125,32 @@ function wakeHitWaiters(
   entry.hitWaiters.clear();
 }
 
+function appendDroppedPageMocks(ref: MockRouteBucket, entries: readonly MockRouteEntry[]): void {
+  if (entries.length === 0) return;
+  const prevIds = ref.droppedPageMockIds ?? [];
+  const newIds: string[] = [];
+  for (const e of entries) {
+    if (!prevIds.includes(e.id) && !newIds.includes(e.id)) {
+      newIds.push(e.id);
+    }
+  }
+  if (newIds.length === 0) return;
+  ref.droppedPageMockCount = (ref.droppedPageMockCount ?? 0) + newIds.length;
+  ref.droppedPageMockIds = [...prevIds, ...newIds];
+}
+
+function releaseSessionHoldsForPage(ref: MockRouteBucket, page: Page): void {
+  for (const entry of ref.mockRoutes ?? []) {
+    if (entry.scope === "session" && entry.pendingHolds?.size) {
+      for (const release of [...entry.pendingHolds]) {
+        if (holdOwnerPage.get(release) === page) release(false);
+      }
+    }
+  }
+}
+
 export function resetMockState(ref: MockRouteBucket): void {
+  ref.mockResetEpoch = (ref.mockResetEpoch ?? 0) + 1;
   for (const entry of ref.mockRoutes ?? []) {
     entry.active = false;
     wakeHitWaiters(entry, "closed");
@@ -101,22 +158,36 @@ export function resetMockState(ref: MockRouteBucket): void {
   ref.mockRoutes = undefined;
   ref.mockHits = undefined;
   ref.droppedPageMockCount = undefined;
+  ref.droppedPageMockIds = undefined;
+  ref.mockUnmatchedPolicy = undefined;
+  ref.mockMethodMismatches = undefined;
+  ref.mockBlockedRequests = undefined;
   const runtimes = ref.mockRuntimes;
   ref.mockRuntimes = undefined;
-  if (runtimes) void unrouteRuntimes(runtimes);
+  if (runtimes) {
+    for (const runtime of runtimes.values()) detachRuntimeClose(runtime);
+    void unrouteRuntimes(runtimes);
+  }
 }
 
-/** 切页/建页时的 Mock 同步：page 作用域规则按既有语义清掉，session 作用域规则保留并安装到新页。 */
+/** 切页/建页时的 Mock 同步：page 作用域规则按既有语义清掉，session 作用域规则与会话级未命中防护保留并安装到新页。 */
 export async function rebindMockStateOnPageChange(
   ref: MockRouteBucket,
   nextPage: Page | undefined,
 ): Promise<void> {
   const entries = ref.mockRoutes ?? [];
-  const dropped = entries.filter((e) => e.scope !== "session" && e.active !== false && e.enabled).length;
+  const droppedEntries = entries.filter((e) => e.scope !== "session" && e.active !== false && e.enabled);
+  appendDroppedPageMocks(ref, droppedEntries);
+  const savedDroppedCount = ref.droppedPageMockCount ?? 0;
+  const savedDroppedIds = ref.droppedPageMockIds ? [...ref.droppedPageMockIds] : [];
   const sessionEntries = entries.filter((e) => e.scope === "session" && e.active);
-  if (sessionEntries.length === 0) {
+  const keepGuard = Boolean(ref.mockUnmatchedPolicy && ref.mockUnmatchedPolicy !== "passthrough");
+  if (sessionEntries.length === 0 && !keepGuard) {
     resetMockState(ref);
-    if (dropped > 0) ref.droppedPageMockCount = dropped;
+    if (savedDroppedCount > 0) {
+      ref.droppedPageMockCount = savedDroppedCount;
+      if (savedDroppedIds.length > 0) ref.droppedPageMockIds = savedDroppedIds;
+    }
     return;
   }
   for (const entry of entries) {
@@ -125,34 +196,45 @@ export async function rebindMockStateOnPageChange(
       wakeHitWaiters(entry, "closed");
     }
   }
-  ref.mockRoutes = sessionEntries;
-  ref.droppedPageMockCount = dropped > 0 ? dropped : undefined;
+  ref.mockRoutes = sessionEntries.length > 0 ? sessionEntries : undefined;
+  ref.mockHits = undefined;
+  ref.mockBlockedRequests = undefined;
+  ref.mockMethodMismatches = undefined;
+  if (savedDroppedCount > 0) {
+    ref.droppedPageMockCount = savedDroppedCount;
+    if (savedDroppedIds.length > 0) ref.droppedPageMockIds = savedDroppedIds;
+  }
   const runtimes = ref.mockRuntimes;
   if (runtimes) {
     for (const [page, runtime] of [...runtimes]) {
       if (page === nextPage || !page.isClosed()) continue;
+      detachRuntimeClose(runtime);
       runtimes.delete(page);
+      releaseSessionHoldsForPage(ref, page);
       void drainRuntime(runtime);
     }
+    if (runtimes.size === 0) ref.mockRuntimes = undefined;
   }
   if (nextPage && !nextPage.isClosed()) {
     await installRuntime(ref, nextPage);
   }
 }
 
-/** 新页/popup 出现时确保 session 作用域 Mock 立即挂上拦截器。 */
+/** 新页/popup 出现时确保 session 作用域 Mock 与未命中防护立即挂上拦截器。 */
 export async function syncSessionMockRoutesToPage(
   ref: MockRouteBucket,
   page: Page | undefined,
 ): Promise<void> {
   if (!page || page.isClosed()) return;
   const hasSessionRule = (ref.mockRoutes ?? []).some((e) => e.scope === "session" && e.active);
-  if (hasSessionRule) await installRuntime(ref, page);
+  const hasGuard = Boolean(ref.mockUnmatchedPolicy && ref.mockUnmatchedPolicy !== "passthrough");
+  if (hasSessionRule || hasGuard) await installRuntime(ref, page);
 }
 
 async function unrouteRuntimes(runtimes: Map<Page, MockPageRuntime>): Promise<void> {
   await Promise.all(
     [...runtimes].map(async ([page, runtime]) => {
+      detachRuntimeClose(runtime);
       if (page.isClosed()) return;
       try {
         // 必须先等在途 handler 收尾：Playwright 移除当前 interceptor 会把在途
@@ -191,7 +273,13 @@ function pruneClosedRoutes(ref: MockRouteBucket): MockRouteEntry[] {
   if (live.length !== current.length) ref.mockRoutes = live.length > 0 ? live : undefined;
   const runtimes = ref.mockRuntimes;
   if (runtimes) {
-    for (const page of [...runtimes.keys()]) if (page.isClosed()) runtimes.delete(page);
+    for (const [page, runtime] of [...runtimes]) {
+      if (page.isClosed()) {
+        detachRuntimeClose(runtime);
+        runtimes.delete(page);
+        releaseSessionHoldsForPage(ref, page);
+      }
+    }
     if (runtimes.size === 0) ref.mockRuntimes = undefined;
   }
   return live;
@@ -202,9 +290,24 @@ export async function clearMockRoutes(
   options: { ruleId?: string } = {},
 ): Promise<{ cleared: number; failed: number; skippedClosed: number; releasedPendingToNetwork?: number }> {
   if (!ref) return { cleared: 0, failed: 0, skippedClosed: 0 };
+  const hadPolicy = Boolean(ref.mockUnmatchedPolicy);
+  if (!options.ruleId) {
+    ref.mockResetEpoch = (ref.mockResetEpoch ?? 0) + 1;
+    ref.mockUnmatchedPolicy = undefined;
+    ref.mockMethodMismatches = undefined;
+    ref.mockBlockedRequests = undefined;
+    ref.droppedPageMockIds = undefined;
+    ref.droppedPageMockCount = undefined;
+    const inFlight = inFlightRuntimeInstalls.get(ref);
+    if (inFlight?.size) {
+      await Promise.all([...inFlight.values()].map((item) => item.promise.catch(() => undefined)));
+    }
+  }
   const entries = ref.mockRoutes ?? [];
   const targets = options.ruleId ? entries.filter((entry) => entry.id === options.ruleId) : entries;
-  if (targets.length === 0) return { cleared: 0, failed: 0, skippedClosed: 0 };
+  if (targets.length === 0 && (options.ruleId || (!hadPolicy && !ref.mockRuntimes?.size))) {
+    return { cleared: 0, failed: 0, skippedClosed: 0 };
+  }
   const removed = new Set(targets);
   let releasedPendingToNetwork = 0;
   for (const entry of targets) {
@@ -214,12 +317,18 @@ export async function clearMockRoutes(
   }
   const kept = entries.filter((entry) => !removed.has(entry));
   ref.mockRoutes = kept.length > 0 ? kept : undefined;
+  if (options.ruleId && ref.mockMethodMismatches?.length) {
+    const rest = ref.mockMethodMismatches.filter((m) => m.ruleId !== options.ruleId);
+    ref.mockMethodMismatches = rest.length > 0 ? rest : undefined;
+  }
+  const keepGuard = Boolean(ref.mockUnmatchedPolicy && ref.mockUnmatchedPolicy !== "passthrough");
   const runtimes = ref.mockRuntimes;
   let failed = 0;
   let skippedClosed = 0;
   for (const [page, runtime] of [...(runtimes ?? [])]) {
-    if (kept.some((entry) => entry.scope === "session" || entry.page === page)) continue;
+    if (keepGuard || kept.some((entry) => entry.scope === "session" || entry.page === page)) continue;
     if (page.isClosed()) {
+      detachRuntimeClose(runtime);
       runtimes?.delete(page);
       skippedClosed++;
       continue;
@@ -232,6 +341,7 @@ export async function clearMockRoutes(
         "mock route unroute timed out",
       );
       // 只有真正摘掉才从表里删；失败保留 runtime，后续 reset/再清理还能重试。
+      detachRuntimeClose(runtime);
       runtimes?.delete(page);
     } catch (error) {
       failed++;
@@ -249,37 +359,63 @@ export async function clearMockRoutes(
 
 export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult {
   const entries = (ref?.mockRoutes ?? []).filter((entry) => entry.scope === "session" || !entry.page.isClosed());
-  const mocks = entries.map((entry) => ({
-    ruleId: entry.id,
-    scope: entry.scope ?? "page",
-    urlPattern: formatMockPattern(entry.urlPattern),
-    method: entry.config.match.method,
-    requestHeaderNames: Object.keys(entry.config.match.headers),
-    requestBodyChars: entry.config.match.body?.length,
-    requestBodyContainsChars: entry.config.match.bodyContains?.length,
-    resourceType: entry.config.match.resourceType,
-    steps: entry.config.steps.map((step) => ({
-      // fail 步骤没有响应体/状态码：以前这里固定显示 200，读起来像成功响应。
-      statusCode: step.fail ? undefined : step.statusCode ?? (entry.config.fetchReal ? undefined : 200),
-      fail: step.fail,
-      headerNames: Object.keys(step.headers),
-      bodyBytes: mockResponseBodyBytes(step),
-      delayMs: step.delayMs,
-      hold: step.hold === true,
-    })),
-    sequenceIndex: entry.sequenceIndex,
-    times: entry.config.times,
-    remainingTimes: entry.remainingTimes,
-    fetchReal: entry.config.fetchReal,
-    enabled: entry.enabled,
-    active: entry.active,
-    currentPage: entry.scope === "session" ? true : ref?.page === entry.page,
-    hitCount: entry.hitCount,
-    lastHitAt: entry.lastHitAt,
-    pendingHoldCount: entry.pendingHolds?.size ?? 0,
-  }));
+  const shadows = detectShadowedMockRules(entries, mockRuleSpecificity);
+  const mismatches = filterActiveMethodMismatches(ref?.mockMethodMismatches, entries);
+  const mocks = entries.map((entry) => {
+    const shadow = shadows.get(entry.id);
+    const mismatchSamples =
+      entry.hitCount === 0 ? mismatches.filter((m) => m.ruleId === entry.id).slice(-5) : [];
+    return {
+      ruleId: entry.id,
+      scope: entry.scope ?? "page",
+      scopeExpiresOn: entry.scope === "session" ? "session" : "page-navigation",
+      priority: entry.config.priority ?? 0,
+      urlPattern: formatMockPattern(entry.urlPattern),
+      method: entry.config.match.method,
+      requestHeaderNames: Object.keys(entry.config.match.headers),
+      requestBodyChars: entry.config.match.body?.length,
+      requestBodyContainsChars: entry.config.match.bodyContains?.length,
+      resourceType: entry.config.match.resourceType,
+      steps: entry.config.steps.map((step) => ({
+        statusCode: step.fail ? undefined : step.statusCode ?? (entry.config.fetchReal ? undefined : 200),
+        fail: step.fail,
+        headerNames: Object.keys(step.headers),
+        bodyBytes: mockResponseBodyBytes(step),
+        delayMs: step.delayMs,
+        hold: step.hold === true,
+      })),
+      sequenceIndex: entry.sequenceIndex,
+      times: entry.config.times,
+      remainingTimes: entry.remainingTimes,
+      specificity: mockRuleSpecificity(entry),
+      fetchReal: entry.config.fetchReal,
+      enabled: entry.enabled,
+      active: entry.active,
+      currentPage: entry.scope === "session" ? true : ref?.page === entry.page,
+      hitCount: entry.hitCount,
+      lastHitAt: entry.lastHitAt,
+      pendingHoldCount: entry.pendingHolds?.size ?? 0,
+      ...(shadow
+        ? { shadowedBy: shadow.shadowedBy, likelyShadowed: true, shadowReason: shadow.reason }
+        : {}),
+      ...(mismatchSamples.length > 0
+        ? { likelyMethodMismatch: true, unmatchedMethodSamples: mismatchSamples }
+        : {}),
+    };
+  });
+  const policy = ref?.mockUnmatchedPolicy ?? "passthrough";
+  const blocked = ref?.mockBlockedRequests ?? [];
   // 紧凑 JSON（无缩进）：最坏 50 规则 × 10 步 ≈ 25KB，不值得为只读列举走落盘。
-  return textResult(JSON.stringify({ mocks, count: mocks.length }));
+  return textResult(
+    JSON.stringify({
+      mocks,
+      count: mocks.length,
+      unmatchedPolicy: policy,
+      ...(blocked.length > 0 ? { blockedCount: blocked.length, blockedRequests: blocked.slice(-20) } : {}),
+      ...(mismatches.length > 0 ? { unmatchedMethodWarnings: mismatches.slice(-20) } : {}),
+      ...(ref?.droppedPageMockIds?.length ? { mocksLost: ref.droppedPageMockIds } : {}),
+    }),
+  );
 }
 
 function responseBody(step: MockResponseStep): string | Buffer | undefined {
@@ -336,6 +472,7 @@ async function deliverMockStep(
   route: Route,
   entry: MockRouteEntry,
   step: MockResponseStep,
+  page: Page,
 ): Promise<MockDelivery> {
   if (step.hold) {
     if ((entry.pendingHolds?.size ?? 0) >= MOCK_ROUTE_LIMITS.holdMaxPending) {
@@ -348,8 +485,10 @@ async function deliverMockStep(
       const release = (deliverMock: boolean): void => {
         if (timer !== undefined) clearTimeout(timer);
         holds.delete(release);
+        holdOwnerPage.delete(release);
         resolve(deliverMock);
       };
+      holdOwnerPage.set(release, page);
       holds.add(release);
       timer = setTimeout(() => release(false), MOCK_ROUTE_LIMITS.holdTimeoutMs);
     });
@@ -453,14 +592,33 @@ async function matchEntry(entry: MockRouteEntry, route: Route): Promise<boolean>
   }
 }
 
-/** dispatcher 主循环：后注册的规则优先（等价于旧的 route fallback 链），无关请求 fallback 到网络。 */
+/**
+ * dispatcher 主循环：按匹配具体度（specificity 降序，同分按后注册优先 LIFO）排序匹配；
+ * 具体条件（requestBody/requestBodyContains/requestHeaders/method/resourceType/精确 URL）
+ * 恒优先于同 URL 通用规则，无关请求 fallback 到网络。
+ */
 async function dispatchRoute(ref: MockRouteBucket, page: Page, route: Route): Promise<void> {
   const entries = ref.mockRoutes ?? [];
+  const candidates: Array<{ entry: MockRouteEntry; specificity: number; order: number }> = [];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
     if (!entry || !entry.active) continue;
     if (entry.scope !== "session" && entry.page !== page) continue;
     if (!entry.enabled || entry.remainingTimes === 0) continue;
+    candidates.push({
+      entry,
+      specificity: mockRuleSpecificity(entry),
+      order: index,
+    });
+  }
+  candidates.sort(
+    (a, b) =>
+      (b.entry.config.priority ?? 0) - (a.entry.config.priority ?? 0) ||
+      b.specificity - a.specificity ||
+      b.order - a.order,
+  );
+  for (const { entry } of candidates) {
+    if (!entry.active || !entry.enabled || entry.remainingTimes === 0) continue;
     const startedAt = Date.now();
     if (!(await matchEntry(entry, route))) continue;
     // matchEntry 可能 await request.allHeaders()：预算判定与扣减必须回到同一同步块，
@@ -475,15 +633,12 @@ async function dispatchRoute(ref: MockRouteBucket, page: Page, route: Route): Pr
     entry.sequenceIndex = Math.min(stepIndex + 1, entry.config.steps.length - 1);
     let outcome: MockDelivery;
     try {
-      outcome = await deliverMockStep(route, entry, step);
+      outcome = await deliverMockStep(route, entry, step, page);
     } catch (error) {
       log.warn("browser", "mock route handler failed", { ruleId: entry.id, reason: errorText(error) });
       await abortQuietly(route, "failed");
       outcome = "failed";
     }
-    // 只有真的交付/按规则中止才记账：被清理打断而 fallback 的请求走了真实网络，
-    // handler 自身抛错（如 fetch 失败）也没兑现任何 mock —— 记一条「已 mock 命中」
-    // 会让命中计数与 get_network 的 mocked 投影双双说谎。
     if (outcome === "skipped" || outcome === "failed") return;
     entry.hitCount++;
     entry.lastHitAt = startedAt;
@@ -491,51 +646,164 @@ async function dispatchRoute(ref: MockRouteBucket, page: Page, route: Route): Pr
     wakeHitWaiters(entry, "hit");
     return;
   }
+  await handleUnmatchedRoute(ref, candidates.map((c) => c.entry), route);
+}
+
+async function handleUnmatchedRoute(
+  ref: MockRouteBucket,
+  candidates: readonly MockRouteEntry[],
+  route: Route,
+): Promise<void> {
+  const req = route.request();
+  const method = req.method().toUpperCase();
+  const resourceType = req.resourceType();
+  const rawUrl = req.url();
+  let parsedUrl: URL | undefined;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    parsedUrl = undefined;
+  }
+  if (parsedUrl) {
+    const mismatches = findMethodMismatchRules(candidates, parsedUrl, method, resourceType);
+    for (const m of mismatches) {
+      ref.mockMethodMismatches = recordBoundedRing(ref.mockMethodMismatches, m, 50);
+      log.warn("browser", "mock unmatched method mismatch", {
+        ruleId: m.ruleId,
+        expectedMethod: m.expectedMethod,
+        actualMethod: m.actualMethod,
+      });
+    }
+  }
+  if (shouldBlockUnmatchedRequest(ref.mockUnmatchedPolicy, method, resourceType)) {
+    const cleanUrl = redactUrlForTool(rawUrl);
+    ref.mockBlockedRequests = recordBoundedRing(
+      ref.mockBlockedRequests,
+      { method, url: cleanUrl, resourceType, policy: ref.mockUnmatchedPolicy!, ts: Date.now() },
+      50,
+    );
+    log.warn("browser", "mock unmatched request blocked", {
+      method,
+      resourceType,
+      policy: ref.mockUnmatchedPolicy,
+    });
+    await route
+      .fulfill({
+        status: 499,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          error: "MOCK_UNMATCHED_BLOCKED",
+          policy: ref.mockUnmatchedPolicy,
+          method,
+          resourceType,
+          url: cleanUrl,
+          hint: L(
+            "未命中 Mock 规则的请求已被 unmatchedPolicy 本地拦截，未发往真实后端。",
+            "Unmatched request was blocked locally by unmatchedPolicy and did not reach the backend.",
+          ),
+        }),
+      })
+      .catch(() => undefined);
+    return;
+  }
   await route.fallback().catch((error: unknown) => {
     log.warn("browser", "mock dispatcher fallback failed", { reason: errorText(error) });
   });
 }
 
-/** 页面惰性安装 dispatcher：一条 route + 活规则数组（spec §2）。 */
+const inFlightRuntimeInstalls = new WeakMap<
+  MockRouteBucket,
+  Map<Page, { epoch: number; promise: Promise<MockPageRuntime | undefined> }>
+>();
+
+/** 页面惰性安装 dispatcher：单飞去重 + reset 代次校对 + 单页唯一可解绑 close 监听，杜绝重复 page.route()/close 泄漏。 */
 async function installRuntime(ref: MockRouteBucket, page: Page): Promise<MockPageRuntime | undefined> {
-  const runtimes = ref.mockRuntimes ?? new Map<Page, MockPageRuntime>();
-  const existing = runtimes.get(page);
+  const existing = ref.mockRuntimes?.get(page);
   if (existing) return existing;
-  const runtime: MockPageRuntime = {
-    target: () => true,
-    inFlight: 0,
-    handler: async (route) => {
-      runtime.inFlight++;
-      try {
-        await dispatchRoute(ref, page, route);
-      } finally {
-        runtime.inFlight--;
-      }
-    },
-  };
-  try {
-    await withTimeout(
-      page.route(runtime.target, runtime.handler),
-      MOCK_ROUTE_LIMITS.routeInstallTimeoutMs,
-      "mock route install timed out",
-    );
-  } catch (error) {
-    log.warn("browser", "mock dispatcher install failed", { reason: errorText(error) });
-    // Playwright 先入表再 await 通道：超时也可能已挂上 handler，补偿反注册。
-    await page.unroute(runtime.target, runtime.handler).catch(() => undefined);
-    return undefined;
+  let perPage = inFlightRuntimeInstalls.get(ref);
+  if (!perPage) {
+    perPage = new Map();
+    inFlightRuntimeInstalls.set(ref, perPage);
   }
-  ref.mockRuntimes = runtimes;
-  runtimes.set(page, runtime);
-  return runtime;
+  while (true) {
+    const currentEpoch = ref.mockResetEpoch ?? 0;
+    const pending = perPage.get(page);
+    if (!pending) break;
+    if (pending.epoch === currentEpoch) return pending.promise;
+    await pending.promise.catch(() => undefined);
+    if ((ref.mockResetEpoch ?? 0) !== currentEpoch || page.isClosed()) return undefined;
+    const afterWait = ref.mockRuntimes?.get(page);
+    if (afterWait) return afterWait;
+  }
+
+  const epochBefore = ref.mockResetEpoch ?? 0;
+  const task = (async (): Promise<MockPageRuntime | undefined> => {
+    const runtime: MockPageRuntime = {
+      target: () => true,
+      inFlight: 0,
+      handler: async (route) => {
+        runtime.inFlight++;
+        try {
+          await dispatchRoute(ref, page, route);
+        } finally {
+          runtime.inFlight--;
+        }
+      },
+    };
+    try {
+      await withTimeout(
+        page.route(runtime.target, runtime.handler),
+        MOCK_ROUTE_LIMITS.routeInstallTimeoutMs,
+        "mock route install timed out",
+      );
+    } catch (error) {
+      log.warn("browser", "mock dispatcher install failed", { reason: errorText(error) });
+      // Playwright 先入表再 await 通道：超时也可能已挂上 handler，补偿反注册。
+      await page.unroute(runtime.target, runtime.handler).catch(() => undefined);
+      return undefined;
+    }
+    if ((ref.mockResetEpoch ?? 0) !== epochBefore || page.isClosed()) {
+      await page.unroute(runtime.target, runtime.handler).catch(() => undefined);
+      return undefined;
+    }
+    const onPageClose = (): void => {
+      detachRuntimeClose(runtime);
+      if (ref.mockRuntimes?.get(page) === runtime) {
+        ref.mockRuntimes.delete(page);
+        if (ref.mockRuntimes.size === 0) ref.mockRuntimes = undefined;
+      }
+      const closedDropped: MockRouteEntry[] = [];
+      for (const entry of ref.mockRoutes ?? []) {
+        if (entry.scope !== "session" && entry.page === page) {
+          if (entry.active !== false && entry.enabled) closedDropped.push(entry);
+          entry.active = false;
+          wakeHitWaiters(entry, "closed");
+        }
+      }
+      appendDroppedPageMocks(ref, closedDropped);
+      releaseSessionHoldsForPage(ref, page);
+    };
+    page.on?.("close", onPageClose);
+    runtimeCloseCleanup.set(runtime, () => page.off?.("close", onPageClose));
+    const runtimes = ref.mockRuntimes ?? new Map<Page, MockPageRuntime>();
+    ref.mockRuntimes = runtimes;
+    runtimes.set(page, runtime);
+    return runtime;
+  })().finally(() => {
+    if (perPage.get(page)?.promise === task) perPage.delete(page);
+  });
+  perPage.set(page, { epoch: epochBefore, promise: task });
+  return task;
 }
 
 async function dropRuntimeIfUnused(ref: MockRouteBucket, page: Page): Promise<void> {
-  if ((ref.mockRoutes ?? []).some((entry) => entry.scope === "session" || entry.page === page)) return;
+  const keepGuard = Boolean(ref.mockUnmatchedPolicy && ref.mockUnmatchedPolicy !== "passthrough");
+  if (keepGuard || (ref.mockRoutes ?? []).some((entry) => entry.scope === "session" || entry.page === page)) return;
   const runtimes = ref.mockRuntimes;
   const runtime = runtimes?.get(page);
   if (!runtimes || !runtime) return;
   if (page.isClosed()) {
+    detachRuntimeClose(runtime);
     runtimes.delete(page);
     if (runtimes.size === 0) ref.mockRuntimes = undefined;
     return;
@@ -547,6 +815,7 @@ async function dropRuntimeIfUnused(ref: MockRouteBucket, page: Page): Promise<vo
       UNROUTE_TIMEOUT_MS,
       "mock route unroute timed out",
     );
+    detachRuntimeClose(runtime);
     runtimes.delete(page);
     if (runtimes.size === 0) ref.mockRuntimes = undefined;
   } catch (error) {
@@ -649,12 +918,31 @@ export async function runMockTool(
     );
   }
   if (tool === "clear_mocks") {
+    const hadPolicy = Boolean(ref.mockUnmatchedPolicy);
+    const hadDiagnostics = Boolean(
+      ref.droppedPageMockIds?.length ||
+      ref.mockBlockedRequests?.length ||
+      ref.mockMethodMismatches?.length,
+    );
     ref.droppedPageMockCount = undefined;
+    ref.droppedPageMockIds = undefined;
     const result = await clearMockRoutes(ref, {
       ...(typeof args.ruleId === "string" ? { ruleId: args.ruleId } : {}),
     });
     log.info("browser", "mock routes cleared", { sessionId, ...result });
     if (result.cleared === 0) {
+      if (!args.ruleId && hadPolicy) {
+        return textResult(
+          JSON.stringify({
+            cleared: 0,
+            unmatchedPolicy: "passthrough",
+            message: L("已重置 Mock 未命中防护策略（0 条规则）", "Reset mock unmatched guard (0 rules)"),
+          }),
+        );
+      }
+      if (!args.ruleId && hadDiagnostics) {
+        return textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules"));
+      }
       return textResult(
         L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
         true,
@@ -689,6 +977,47 @@ export async function runMockTool(
   const parsed = parseMockRouteArgs(args);
   if (!parsed.ok) return textResult(parsed.error, true);
   if (!page) return textResult(L("mock_route 需要活动页面", "mock_route requires an active page"), true);
+  const prevPolicy = ref.mockUnmatchedPolicy;
+  if (parsed.value.policyOnly && parsed.value.unmatchedPolicy !== undefined) {
+    const nextPolicy = parsed.value.unmatchedPolicy;
+    if (nextPolicy !== "passthrough") {
+      const epochBefore = ref.mockResetEpoch ?? 0;
+      const rt = await installRuntime(ref, page);
+      if (
+        !rt ||
+        (ref.mockResetEpoch ?? 0) !== epochBefore ||
+        ref.mockRuntimes?.get(page) !== rt ||
+        ref.page !== page ||
+        page.isClosed() ||
+        !isCurrent()
+      ) {
+        if ((ref.mockResetEpoch ?? 0) === epochBefore) {
+          ref.mockUnmatchedPolicy = prevPolicy;
+        }
+        await dropRuntimeIfUnused(ref, page);
+        return textResult(
+          L("设置 Mock 未命中防护失败：页面已关闭、已切换或路由注册被拒绝", "Failed to enable unmatched mock guard: page closed, switched, or route install rejected"),
+          true,
+        );
+      }
+      ref.mockUnmatchedPolicy = nextPolicy;
+    } else {
+      ref.mockUnmatchedPolicy = undefined;
+      for (const [p] of [...(ref.mockRuntimes ?? [])]) {
+        await dropRuntimeIfUnused(ref, p);
+      }
+    }
+    return textResult(
+      JSON.stringify({
+        ok: true,
+        unmatchedPolicy: nextPolicy,
+        message: L(
+          `已更新 Mock 未命中防护策略：${nextPolicy}`,
+          `Updated mock unmatched guard: ${nextPolicy}`,
+        ),
+      }),
+    );
+  }
   const { urlPattern, matcher, config, scope, waitForHit, timeoutMs } = parsed.value;
   for (const step of config.steps) {
     if (!step.bodyPath) continue;
@@ -714,7 +1043,6 @@ export async function runMockTool(
   }
   const bucket = pruneClosedRoutes(ref);
   ref.mockRoutes = bucket;
-  ref.droppedPageMockCount = undefined;
   const previousIndex = parsed.value.ruleId ? bucket.findIndex((entry) => entry.id === parsed.value.ruleId) : -1;
   const previous = previousIndex >= 0 ? bucket[previousIndex] : undefined;
   if (!previous && bucket.length >= MOCK_ROUTE_LIMITS.maxPerSession) {
@@ -738,13 +1066,7 @@ export async function runMockTool(
       true,
     );
   }
-  let id = parsed.value.ruleId ?? "";
-  if (!id) {
-    do {
-      id = `mock-${(ref.nextMockRouteId = (ref.nextMockRouteId ?? 0) + 1)}`;
-    } while (bucket.some((entry) => entry.id === id));
-  }
-
+  const epochBefore = ref.mockResetEpoch ?? 0;
   const runtime = await installRuntime(ref, page);
   if (!runtime) {
     if (bucket.length === 0 && ref.mockRoutes === bucket) ref.mockRoutes = undefined;
@@ -756,7 +1078,13 @@ export async function runMockTool(
       true,
     );
   }
-  if (ref.page !== page || page.isClosed() || !isCurrent()) {
+  if (
+    (ref.mockResetEpoch ?? 0) !== epochBefore ||
+    ref.mockRuntimes?.get(page) !== runtime ||
+    ref.page !== page ||
+    page.isClosed() ||
+    !isCurrent()
+  ) {
     await dropRuntimeIfUnused(ref, page);
     if (bucket.length === 0 && ref.mockRoutes === bucket) ref.mockRoutes = undefined;
     return textResult(
@@ -765,16 +1093,50 @@ export async function runMockTool(
     );
   }
 
-  // installRuntime 最多等 5s：期间 resetMockState/clearMockRoutes 可能已把桶清空或替换。
-  // 绝不能把 await 前的快照写回（否则被清掉的规则会以 active=false 的幽灵条目复活）。
-  const live = ref.mockRoutes ?? [];
-  const stalePrevious = previous
-    ? live.findIndex((item) => item.id === previous.id)
+  // installRuntime 最多等 5s：期间 resetMockState/clearMockRoutes/并发注册可能已变更桶。
+  // 绝不能把 await 前的快照写回，并按 live 状态复核容量与正文总额上限。
+  const live = pruneClosedRoutes(ref);
+  const stalePrevious = parsed.value.ruleId
+    ? live.findIndex((item) => item.id === parsed.value.ruleId)
     : -1;
+  const livePrevious = stalePrevious >= 0 ? live[stalePrevious] : undefined;
+  if (!livePrevious && live.length >= MOCK_ROUTE_LIMITS.maxPerSession) {
+    if (live.length === 0) ref.mockRoutes = undefined;
+    await dropRuntimeIfUnused(ref, page);
+    return textResult(
+      L(
+        `每个会话最多注册 ${MOCK_ROUTE_LIMITS.maxPerSession} 个 Mock 路由`,
+        `At most ${MOCK_ROUTE_LIMITS.maxPerSession} mock routes per session`,
+      ),
+      true,
+    );
+  }
+  const liveRetainedBytes = mockEntriesBodyBytes(live.filter((entry) => entry !== livePrevious));
+  if (liveRetainedBytes + bodyBytes > MOCK_ROUTE_LIMITS.sessionBodyMaxBytes) {
+    if (live.length === 0) ref.mockRoutes = undefined;
+    await dropRuntimeIfUnused(ref, page);
+    return textResult(
+      L(
+        `Mock 正文总量超过 ${MOCK_ROUTE_LIMITS.sessionBodyMaxBytes} 字节：当前 ${liveRetainedBytes}，新增 ${bodyBytes}；请先 clear_mocks 或减小响应体`,
+        `Total mock body bytes exceed ${MOCK_ROUTE_LIMITS.sessionBodyMaxBytes}: current ${liveRetainedBytes}, added ${bodyBytes}; run clear_mocks or reduce response size`,
+      ),
+      true,
+    );
+  }
+  let id = parsed.value.ruleId ?? "";
+  if (!id) {
+    do {
+      id = `mock-${(ref.nextMockRouteId = (ref.nextMockRouteId ?? 0) + 1)}`;
+    } while (live.some((entry) => entry.id === id));
+  }
   if (stalePrevious >= 0) {
     live[stalePrevious]!.active = false;
     wakeHitWaiters(live[stalePrevious]!, "replaced");
     live.splice(stalePrevious, 1);
+    if (ref.mockMethodMismatches?.length) {
+      const rest = ref.mockMethodMismatches.filter((m) => m.ruleId !== id);
+      ref.mockMethodMismatches = rest.length > 0 ? rest : undefined;
+    }
   }
   const entry: MockRouteEntry = {
     id,
@@ -790,12 +1152,18 @@ export async function runMockTool(
     bodyBytes,
     ...(config.times !== undefined ? { remainingTimes: config.times } : {}),
   };
-  page.once("close", () => {
-    if (scope === "page") entry.active = false;
-    wakeHitWaiters(entry, "closed");
-  });
   live.push(entry);
   ref.mockRoutes = live;
+  ref.droppedPageMockCount = undefined;
+  ref.droppedPageMockIds = undefined;
+  if (parsed.value.unmatchedPolicy !== undefined) {
+    ref.mockUnmatchedPolicy = parsed.value.unmatchedPolicy === "passthrough" ? undefined : parsed.value.unmatchedPolicy;
+    if (ref.mockUnmatchedPolicy === undefined) {
+      for (const [p] of [...(ref.mockRuntimes ?? [])]) {
+        await dropRuntimeIfUnused(ref, p);
+      }
+    }
+  }
   log.info("browser", "mock route registered", {
     sessionId,
     ruleId: entry.id,
@@ -828,15 +1196,25 @@ export async function runMockTool(
       });
     }
   }
+  const shadows = detectShadowedMockRules(live, mockRuleSpecificity);
+  const selfShadow = shadows.get(entry.id);
+  const shadowedOthers = [...shadows.values()].filter((w) => w.shadowedBy === entry.id);
+  const warnings = [...(selfShadow ? [selfShadow] : []), ...shadowedOthers];
   return textResult(
     JSON.stringify({
       ruleId: entry.id,
       urlPattern: formatMockPattern(urlPattern),
       scope,
+      scopeExpiresOn: scope === "session" ? "session" : "page-navigation",
+      priority: config.priority ?? 0,
+      ...(ref.mockUnmatchedPolicy ? { unmatchedPolicy: ref.mockUnmatchedPolicy } : {}),
       steps: config.steps.length,
+      specificity: mockRuleSpecificity(entry),
+      ...(config.times !== undefined ? { times: config.times, remainingTimes: entry.remainingTimes } : {}),
       hitCount: entry.hitCount,
       ...(waitForHit ? { matched: entry.hitCount > 0, timedOut } : {}),
       ...(cancelledReason ? { cancelledReason } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       ...(scope === "page"
         ? {
             scopeNote: L(

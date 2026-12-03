@@ -10,6 +10,8 @@ import {
   normalizeSourcePath,
 } from "@shared/domSourceAttribution";
 import type { BrowserActionRecord } from "@shared/types";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
+import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
 import type { VerifySourceAttribution } from "./verifyTool";
 
@@ -21,14 +23,17 @@ function normalizeAttributionResult(
   const rec = raw as { componentName?: unknown; sourceFile?: unknown };
   const componentName =
     typeof rec.componentName === "string" && rec.componentName.trim()
-      ? rec.componentName.trim()
+      ? maskSensitiveInlineText(redactTextUrls(rec.componentName.trim(), "full"))
       : undefined;
   const rawSource =
     typeof rec.sourceFile === "string" && rec.sourceFile.trim()
       ? rec.sourceFile.trim()
       : undefined;
-  const sourceFile = rawSource
+  const normalizedSource = rawSource
     ? normalizeSourcePath(rawSource, root ?? "") || rawSource
+    : undefined;
+  const sourceFile = normalizedSource
+    ? maskSensitiveInlineText(redactTextUrls(normalizedSource, "full"))
     : undefined;
   if (!componentName && !sourceFile) return undefined;
   return {
@@ -50,7 +55,7 @@ export async function resolveDomSourceAttribution(opts: {
 
   if (typeof selector === "string" && selector.trim()) {
     try {
-      const raw = await page.evaluate(SOURCE_ATTR_BY_SELECTOR_SCRIPT, selector);
+      const raw = await invokePageFn(page, SOURCE_ATTR_BY_SELECTOR_SCRIPT, selector);
       const hit = normalizeAttributionResult(raw, root);
       if (hit) return hit;
     } catch {

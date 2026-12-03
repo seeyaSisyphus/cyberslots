@@ -17,7 +17,7 @@ import type { Dialog, Frame, Page } from "playwright-core";
 
 import { cutText, truncate } from "@shared/text";
 import { L, mainLang } from "../i18n";
-import { redactUrlForTool } from "../util/urlRedact";
+import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import { actionAbortedError } from "./toolResult";
 
 export type ActionKind =
@@ -642,6 +642,7 @@ export function actionFailureReceipt(input: {
       ok: false,
     };
   }
+  const safeError = maskSensitiveInlineText(redactTextUrls(error, "full"));
   // 页面关闭/崩溃不等于动作成功：动作可能未派发、只执行了一半，或只是用户
   // 手关/渲染进程崩溃。保留「结果未知」错误，要求调用方重新核对，绝不宣称已重建。
   if (scope?.outcome.pageClosed) {
@@ -649,8 +650,8 @@ export function actionFailureReceipt(input: {
       ? L("内置浏览器页面已关闭/崩溃", "Built-in browser page closed/crashed")
       : L("页面已关闭/崩溃", "Page closed/crashed");
     const text = L(
-      `动作结果未知：${reason}，请重新核对页面状态后再试${suffix(scope)}（原始错误：${error}）`,
-      `Action outcome unknown: ${reason}; re-check page state and retry${suffix(scope)} (original error: ${error})`,
+      `动作结果未知：${reason}，请重新核对页面状态后再试${suffix(scope)}（原始错误：${safeError}）`,
+      `Action outcome unknown: ${reason}; re-check page state and retry${suffix(scope)} (original error: ${safeError})`,
     );
     return {
       text,
@@ -661,10 +662,10 @@ export function actionFailureReceipt(input: {
   }
   return {
     text: L(
-      `执行失败：${error}${scope ? suffix(scope) : ""}`,
-      `Execution failed: ${error}${scope ? suffix(scope) : ""}`,
+      `执行失败：${safeError}${scope ? suffix(scope) : ""}`,
+      `Execution failed: ${safeError}${scope ? suffix(scope) : ""}`,
     ),
-    error,
+    error: safeError,
     isError: true,
     ok: false,
   };

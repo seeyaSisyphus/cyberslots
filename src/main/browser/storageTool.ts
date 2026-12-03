@@ -4,11 +4,14 @@ import { cutText } from "@shared/text";
 import { L } from "../i18n";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { inspectOriginChangedText } from "./approvalText";
 import { formatStorageResult, type StorageBufferSnapshot } from "./dataTools";
 import type { PayloadSpiller } from "./payloadSpill";
 import { BUDGET } from "./budget";
+import { markSkipErrorEnvProbe } from "./pageEnvironment";
+import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
 import { originKeyOfUrl } from "./snapshotWire";
 import { staleSessionResult, textResult, type PageToolResult } from "./toolResult";
@@ -574,7 +577,8 @@ async function readIndexedDbViaCdp(
           databaseName: dbName,
         });
       } catch (err) {
-        errors.push(`${dbName}: ${err instanceof Error ? err.message : String(err)}`);
+        const rawErr = err instanceof Error ? err.message : String(err);
+        errors.push(`${dbName}: ${maskSensitiveInlineText(redactTextUrls(rawErr, "full"))}`);
         continue;
       }
       const meta = dbRes?.databaseWithObjectStores;
@@ -666,22 +670,21 @@ async function readPlaywrightStorage(
       }
       if (!rawEntries) {
         if (stale()) return null;
-        const evalEntries = await page
-          .evaluate(
-            `((kind) => {
-              const store = kind === 'session' ? window.sessionStorage : window.localStorage;
-              const out = [];
-              for (let i = 0; i < store.length; i++) {
-                const k = store.key(i);
-                if (k !== null) out.push([k, store.getItem(k) ?? '']);
-              }
-              return out;
-            })`,
-            storageType,
-          )
-          .catch(() => null);
+        const evalEntries = await invokePageFn<Array<[string, string]>>(
+          page,
+          `(kind) => {
+            const store = kind === 'session' ? window.sessionStorage : window.localStorage;
+            const out = [];
+            for (let i = 0; i < store.length; i++) {
+              const k = store.key(i);
+              if (k !== null) out.push([k, store.getItem(k) ?? '']);
+            }
+            return out;
+          }`,
+          storageType,
+        ).catch(() => null);
         if (stale() || !Array.isArray(evalEntries)) return null;
-        rawEntries = evalEntries as Array<[string, string]>;
+        rawEntries = evalEntries;
       }
     }
     return {
@@ -699,26 +702,28 @@ export async function runStorageTool(
   ref: PageRef,
   page: Page,
   args: Record<string, unknown>,
-  opts?: { expectedOrigin?: string; signal?: AbortSignal },
+  opts?: { expectedOrigin?: string; signal?: AbortSignal; pageId?: string },
 ): Promise<PageToolResult> {
   const storageType = parseStorageType(args.storageType);
   const label = storageLabel(storageType);
   const initialOrigin = originKeyOfUrl(page.url());
   if (opts?.expectedOrigin !== undefined && initialOrigin !== opts.expectedOrigin) {
-    return textResult(inspectOriginChangedText(), true);
+    return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   if (opts?.signal?.aborted) {
-    return staleSessionResult();
+    return markSkipErrorEnvProbe(staleSessionResult());
   }
   if (originKeyOfUrl(page.url()) !== initialOrigin) {
-    return textResult(
-      L(
-        "页面源站在读取期间已变化，已中止读取；请重新核对后再试",
-        "Page origin changed while reading; aborted. Please re-verify and try again",
+    return markSkipErrorEnvProbe(
+      textResult(
+        L(
+          "页面源站在读取期间已变化，已中止读取；请重新核对后再试",
+          "Page origin changed while reading; aborted. Please re-verify and try again",
+        ),
+        true,
       ),
-      true,
     );
   }
   const hasPwCdp = typeof host.getPageCdp === "function";
@@ -770,15 +775,17 @@ export async function runStorageTool(
         : await readPlaywrightStorage(host, ref, page, storageType, values, keys, prefix, opts?.signal);
 
   if (opts?.signal?.aborted) {
-    return staleSessionResult();
+    return markSkipErrorEnvProbe(staleSessionResult());
   }
   if (originKeyOfUrl(page.url()) !== initialOrigin) {
-    return textResult(
-      L(
-        "页面源站在读取期间已变化，未回传数据；请重新核对后再试",
-        "Page origin changed while reading; data not returned. Please re-verify and try again",
+    return markSkipErrorEnvProbe(
+      textResult(
+        L(
+          "页面源站在读取期间已变化，未回传数据；请重新核对后再试",
+          "Page origin changed while reading; data not returned. Please re-verify and try again",
+        ),
+        true,
       ),
-      true,
     );
   }
   if (
@@ -788,12 +795,14 @@ export async function runStorageTool(
     /^https?:/.test(page.url()) &&
     originKeyOfUrl(snap.origin) !== initialOrigin
   ) {
-    return textResult(
-      L(
-        "目标标签页源站与当前页面不一致，未回传数据；请重新核对后再试",
-        "Target tab origin differs from current page; data not returned. Please re-verify and try again",
+    return markSkipErrorEnvProbe(
+      textResult(
+        L(
+          "目标标签页源站与当前页面不一致，未回传数据；请重新核对后再试",
+          "Target tab origin differs from current page; data not returned. Please re-verify and try again",
+        ),
+        true,
       ),
-      true,
     );
   }
   if (!snap) {
@@ -810,7 +819,7 @@ export async function runStorageTool(
       true,
     );
   }
-  const out = formatStorageResult(snap, values);
+  const out = formatStorageResult(snap, values, opts?.pageId);
   log.info("browser", `${label} exported`, {
     sessionId,
     origin: snap.origin,

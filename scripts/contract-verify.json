@@ -4431,6 +4431,40 @@
         "src/main/webbrowser/webTabOpenPolicy.ts",
         "src/main/webbrowser/WebBrowserService.ts"
       ]
+    },
+    "766": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/pageEval.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/pageEval.ts",
+        "src/main/browser/browserToolRunner.ts",
+        "src/main/browser/frameTools.ts"
+      ]
+    },
+    "767": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/mockSafety.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/mockSafety.ts",
+        "src/main/browser/mockTools.ts"
+      ]
+    },
+    "768": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/screenshotProvenance.test.ts",
+        "src/main/util/captureSurfacePolicy.test.ts"
+      ],
+      "owner": [
+        "src/main/util/captureSurfacePolicy.ts",
+        "src/main/webbrowser/webAgentCapture.ts",
+        "src/main/browser/screenshotProvenance.ts",
+        "src/main/browser/screenshotTool.ts"
+      ]
     }
   }
 }

@@ -212,4 +212,81 @@ describe("Snapshot v2 & includeSnapshot='diff'", () => {
     expect(appended).toContain("[diff]");
     expect(appended).toContain("Saved!");
   });
+
+  it("Windows 反馈 #4：大型 650 复选项弹窗 snapshot 支持 offset 分页与可调 maxChars，且 ref.lastSnapshotFullText 保留完整搜索索引", async () => {
+    const checkboxes = Array.from({ length: 650 }, (_, i) => ({
+      nodeId: String(i + 2),
+      role: { value: "checkbox" },
+      name: { value: `参会人-${String(i).padStart(3, "0")}-${"x".repeat(45)}` },
+      backendDOMNodeId: 100 + i,
+    }));
+    const fakeCdp = {
+      send: async (method: string) => {
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "F1", loaderId: "L1" }, childFrames: [] } };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                nodeId: "1",
+                role: { value: "RootWebArea" },
+                name: { value: "新增日程" },
+                childIds: checkboxes.map((c) => c.nodeId),
+                backendDOMNodeId: 1,
+              },
+              ...checkboxes,
+            ],
+          };
+        }
+        return {};
+      },
+    };
+    const host: BrowserDomHost = {
+      getPageCdp: async () => fakeCdp as never,
+      refreshPageInfo: async (r, p) => {
+        r.pageUrl = p.url();
+        r.pageTitle = "新增日程";
+      },
+    };
+    const ref: PageRef = {
+      page: undefined,
+      creating: undefined,
+      pageUrl: undefined,
+      pageTitle: undefined,
+      screenshot: undefined,
+      screenshotAt: 0,
+      origin: "browser",
+      ownsPage: true,
+      appLabel: undefined,
+      appConnId: undefined,
+      appPages: new Set(),
+      builtinPageMeta: new Map(),
+      uidRegistry: new UidRegistry(),
+      snapPage: undefined,
+      lastSnapshotText: undefined,
+      sensitiveUids: new Set(),
+    };
+    const page = { url: () => "https://cal.example/new" } as unknown as Page;
+
+    // 1) 默认 40KB 预算截断：输出带 # lines: 0-N/651 (nextOffset=N)，且 lastSnapshotFullText 包含第 649 项
+    const defaultSnap = await buildBrowserSnapshot(host, ref, page, {});
+    expect(defaultSnap).toContain("# lines: 0-");
+    expect(defaultSnap).toContain("nextOffset=");
+    expect(defaultSnap).not.toContain("参会人-649");
+    expect(ref.lastSnapshotFullText).toContain("参会人-649");
+
+    // 2) 使用 nextOffset 分页续读可拿到剩余复选项
+    const nextMatch = /nextOffset=(\d+)/.exec(defaultSnap);
+    expect(nextMatch).not.toBeNull();
+    const page2 = await buildBrowserSnapshot(host, ref, page, { offset: Number(nextMatch![1]) });
+    expect(page2).toContain(`# lines: ${nextMatch![1]}-651/651`);
+    expect(page2).toContain("参会人-649");
+
+    // 3) 调大 maxChars（上限 120000）可一次拿全 651 行
+    const fullSnap = await buildBrowserSnapshot(host, ref, page, { maxChars: 100_000 });
+    expect(fullSnap).not.toContain("nextOffset=");
+    expect(fullSnap).toContain("参会人-000");
+    expect(fullSnap).toContain("参会人-649");
+  });
 });

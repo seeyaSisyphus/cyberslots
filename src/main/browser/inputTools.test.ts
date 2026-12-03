@@ -384,18 +384,24 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     const ref = makeRef();
     const uid = ref.uidRegistry.getOrAssign("f1_88");
     const cdp = {
-      send: vi.fn(async (method: string) => {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
-        if (method === "Runtime.callFunctionOn") return { result: { value: { ok: true } } };
+        if (method === "Runtime.callFunctionOn") {
+          expect(params?.returnByValue).toBe(true);
+          return { result: { value: { ok: true } } };
+        }
         return {};
       }),
     } as unknown as CDPSession;
     expect(await fillBrowserUid({ getPageCdp: async () => cdp }, ref, page as unknown as Page, uid, "China")).toBeUndefined();
 
     const failCdp = {
-      send: vi.fn(async (method: string) => {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
-        if (method === "Runtime.callFunctionOn") return { result: { value: { ok: false, reason: "no-matching-option" } } };
+        if (method === "Runtime.callFunctionOn") {
+          expect(params?.returnByValue).toBe(true);
+          return { result: { value: { ok: false, reason: "no-matching-option" } } };
+        }
         return {};
       }),
     } as unknown as CDPSession;
@@ -407,6 +413,51 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     expect(await fillBrowserUid({ getPageCdp: async () => failCdp }, ref, page as unknown as Page, uid, "bad")).toBe(
       `Failed to fill uid=${uid}: no matching option value or text`,
     );
+
+    // 缺失 value 或含 exceptionDetails 时绝不能静默报成功，且必须释放 objectId
+    const releasedOnErr: string[] = [];
+    const exceptionCdp = {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
+        if (method === "Runtime.callFunctionOn") return { exceptionDetails: { text: "Uncaught" }, result: { subtype: "error" } };
+        if (method === "Runtime.releaseObject") releasedOnErr.push(String(params?.objectId));
+        return {};
+      }),
+    } as unknown as CDPSession;
+    expect(await fillBrowserUid({ getPageCdp: async () => exceptionCdp }, ref, page as unknown as Page, uid, "x")).toContain(`uid=${uid}`);
+    expect(await clickBrowserUid({ getPageCdp: async () => exceptionCdp }, ref, page as unknown as Page, uid)).toContain(`uid=${uid}`);
+    expect(releasedOnErr).toEqual(["obj-88", "obj-88"]);
+
+    const releasedOnEmpty: string[] = [];
+    const emptyResCdp = {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
+        if (method === "Runtime.callFunctionOn") return { result: { type: "object", objectId: "leaked" } };
+        if (method === "Runtime.releaseObject") releasedOnEmpty.push(String(params?.objectId));
+        return {};
+      }),
+    } as unknown as CDPSession;
+    expect(await fillBrowserUid({ getPageCdp: async () => emptyResCdp }, ref, page as unknown as Page, uid, "x")).toContain(`uid=${uid}`);
+    expect(await clickBrowserUid({ getPageCdp: async () => emptyResCdp }, ref, page as unknown as Page, uid)).toContain(`uid=${uid}`);
+    expect(releasedOnEmpty).toEqual(["obj-88", "obj-88"]);
+
+    // truthy 但缺 ok:true 或缺坐标的 CDP 返回也必须 fail-closed
+    const releasedOnMalformed: string[] = [];
+    let callIdx = 0;
+    const malformedCdp = {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-89" } };
+        if (method === "Runtime.callFunctionOn") {
+          callIdx++;
+          return { result: { value: callIdx === 2 ? { ok: true, mode: "mouse" } : {} } };
+        }
+        if (method === "Runtime.releaseObject") releasedOnMalformed.push(String(params?.objectId));
+        return {};
+      }),
+    } as unknown as CDPSession;
+    expect(await fillBrowserUid({ getPageCdp: async () => malformedCdp }, ref, page as unknown as Page, uid, "x")).toContain(`uid=${uid}`);
+    expect(await clickBrowserUid({ getPageCdp: async () => malformedCdp }, ref, page as unknown as Page, uid)).toContain(`uid=${uid}`);
+    expect(releasedOnMalformed).toEqual(["obj-89", "obj-89"]);
   });
 
   afterEach(() => {

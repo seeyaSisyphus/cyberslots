@@ -270,6 +270,33 @@ describe("builtin 稳定身份（B8）", () => {
     });
     expect(reborn.id).not.toBe(rec.id);
   });
+
+  it("clearDormantBuiltin 传 reason/onlyOwned 时为休眠 agent id 保留 staleReason+staleOwner，且不误伤 user 休眠 id", () => {
+    const ledger = newPageLedger("a1b2");
+    const agentP = page("ag");
+    const userP = page("usr");
+    const agentRec = ledger.bind(agentP, {
+      origin: "builtin",
+      ownsPage: true,
+      owner: "s1",
+      builtin: { epoch: 1, tabId: "tab-agent" },
+    });
+    const userRec = ledger.bind(userP, {
+      origin: "builtin",
+      ownsPage: false,
+      owner: "s1",
+      builtin: { epoch: 1, tabId: "tab-user" },
+    });
+    ledger.release(agentP);
+    ledger.release(userP);
+
+    ledger.clearDormantBuiltin("s1", "回合结束，agent 标签页已回收", { onlyOwned: true });
+    expect(ledger.builtinKeyOf(agentRec.id)).toBeUndefined();
+    expect(ledger.staleReason(agentRec.id)).toBe("回合结束，agent 标签页已回收");
+    expect(ledger.staleOwner(agentRec.id)).toBe("s1");
+    expect(ledger.builtinKeyOf(userRec.id)).toEqual({ epoch: 1, tabId: "tab-user" });
+    expect(ledger.staleReason(userRec.id)).toBeUndefined();
+  });
 });
 
 describe("批量失效（I9/C7）", () => {

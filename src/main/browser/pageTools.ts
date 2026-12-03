@@ -10,8 +10,10 @@
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
 import { BUDGET, redactUrlForTool, truncate } from "./policy";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import {
   applyStaticHtmlHarness,
+  degradedNavErrorResult,
   isAllowedNavUrl,
   parseNavWaitUntil,
   type NavWaitUntil,
@@ -22,12 +24,29 @@ import {
   type PageLedger,
   type PageRecord,
 } from "./pageIdentity";
-import { markAgentTabClosed } from "./builtinTargetPlan";
+import {
+  builtinUrlHealthFields,
+  formatBuiltinNewPageError,
+  formatCloseQuotaSuffix,
+  markAgentTabClosed,
+  matchesBuiltinOwnerFilter,
+  parseListOwnerFilter,
+  userTabSelectWarning,
+} from "./builtinTargetPlan";
 import { agentNewTabWithCleanup, isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import { dismissPendingDialog } from "./inputTools";
+import { clearSnapshotCaches, setPinnedPageViewport } from "./pageRuntime";
 import type { PageRef } from "./pageRef";
 import { staleSessionResult as staleResult, textResult, type PageToolResult } from "./toolResult";
 import { L, mainLang } from "../i18n";
+
+function safePageTitle(title: string | undefined): string {
+  return title ? maskSensitiveInlineText(redactTextUrls(title, "full")) : "";
+}
+
+function safePageTitleOrUrl(title: string | undefined, url: string): string {
+  return safePageTitle(title) || redactUrlForTool(url);
+}
 
 /**
  * 可选执行守卫（BrowserService 注入会话代次 + 桶身份 + abort 判据；缺省 =
@@ -68,7 +87,12 @@ export interface PageToolHost {
     page: Page,
     ownsPage: boolean,
   ): PageRecord;
-  resetRef(ref: PageRef): void;
+  resetRef(
+    ref: PageRef,
+    reason?: string,
+    preserveAlive?: boolean,
+    preserveSessionMocks?: boolean,
+  ): void;
   repointAppPage(sessionId: string, ref: PageRef): Page | undefined;
   clearBuiltinActionBinding(ref: PageRef): void;
   setBuiltinActionPage(sessionId: string, ref: PageRef, page: Page): void;
@@ -192,17 +216,19 @@ function pageBusyText(pageId: string): string {
 export async function runListPages(
   host: PageToolHost,
   sessionId: string,
+  args?: Record<string, unknown>,
 ): Promise<PageToolResult> {
   const ref = host.pages.get(sessionId);
+  const ownerFilter = parseListOwnerFilter(args);
   if (isBuiltinHost(host.host)) {
     // 单页模式（agentTabs=false）：恢复旧语义 —— 只列本会话活动 tab 一行，
     // 不 mount/不建页/不列出其他 tab（spec §5.3 list 纯读）。
     if (!host.settings.get().browserUse.agentTabs)
-      return runBuiltinSinglePage(host, sessionId, ref);
-    return runBuiltinListPages(host, sessionId);
+      return runBuiltinSinglePage(host, sessionId, ref, ownerFilter);
+    return runBuiltinListPages(host, sessionId, ownerFilter);
   }
-  if (ref?.origin === "app") return listAppPages(host, sessionId, ref);
-  return listBrowserPages(host, sessionId, ref);
+  if (ref?.origin === "app") return listAppPages(host, sessionId, ref, ownerFilter);
+  return listBrowserPages(host, sessionId, ref, ownerFilter);
 }
 
 /** builtin 单页模式：本会话活动 tab 一行（已绑定才发 pageId/ready:true）。 */
@@ -210,6 +236,7 @@ async function runBuiltinSinglePage(
   host: PageToolHost,
   sessionId: string,
   ref: PageRef | undefined,
+  ownerFilter: "agent" | "user" | "all",
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host))
     return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
@@ -220,22 +247,29 @@ async function runBuiltinSinglePage(
       ? ref.page
       : undefined;
   const raw = host.host.agentListTabs(sessionId);
-  const tab = raw.find((t) => t.active) ?? raw[0];
-  if (!bound && !tab) return textResult("[]");
   const rec = bound ? host.ledger.recordOf(bound) : undefined;
+  const tab =
+    (rec?.builtin ? raw.find((t) => t.tabId === rec.builtin!.tabId) : undefined) ??
+    raw.find((t) => t.active) ??
+    raw[0];
+  if (!bound && !tab) return textResult("[]");
+  const owner = tab?.owner ?? (bound ? ref?.builtinPageMeta.get(bound)?.owner ?? (ref?.ownsPage ? "agent" : "user") : "user");
+  if (!matchesBuiltinOwnerFilter(owner, ownerFilter)) return textResult("[]");
+  const rawUrl = bound ? bound.url() : tab!.url;
   const list = [
     {
       ...(rec ? { pageId: rec.id } : {}),
       ...(tab ? { tabId: tab.tabId } : {}),
-      url: bound ? bound.url() : tab!.url,
-      title: bound
-        ? (await bound.title().catch(() => "")) || tab?.title || ""
-        : tab!.title,
+      url: redactUrlForTool(rawUrl),
+      title: safePageTitle(
+        bound ? (await bound.title().catch(() => "")) || tab?.title || "" : tab!.title,
+      ),
       active: true,
       visible: tab?.visible ?? host.host.agentViewReady(sessionId),
-      owner: tab?.owner ?? "user",
+      owner,
       origin: "builtin",
       ready: bound !== undefined,
+      ...builtinUrlHealthFields(rawUrl, tab?.lastValidUrl, redactUrlForTool),
     },
   ];
   return textResult(JSON.stringify(list, null, 2));
@@ -246,6 +280,7 @@ async function listBrowserPages(
   host: PageToolHost,
   sessionId: string,
   ref: PageRef | undefined,
+  ownerFilter: "agent" | "user" | "all",
 ): Promise<PageToolResult> {
   host.ledger.sweepClosed((p) => (p as Page).isClosed());
   const self: PageRecord[] = [];
@@ -262,15 +297,21 @@ async function listBrowserPages(
     pageIdSeq(a.id) - pageIdSeq(b.id);
   self.sort(bySeq);
   unclaimed.sort(bySeq);
+  const selected =
+    ownerFilter === "agent"
+      ? self.filter((rec) => rec.ownsPage)
+      : ownerFilter === "user"
+        ? [...self.filter((rec) => !rec.ownsPage), ...unclaimed]
+        : [...self, ...unclaimed];
   const active = ref?.page;
   const list = await Promise.all(
-    [...self, ...unclaimed].map(async (rec) => {
+    selected.map(async (rec) => {
       const p = rec.page as Page;
       const isoMeta = ref?.isolatedContextOfPage?.get(p);
       return {
         pageId: rec.id,
         url: redactUrlForTool(p.url()),
-        title: await p.title().catch(() => ""),
+        title: safePageTitle(await p.title().catch(() => "")),
         active: p === active,
         owned: rec.ownsPage,
         origin: "browser",
@@ -291,14 +332,16 @@ async function listAppPages(
   host: PageToolHost,
   sessionId: string,
   ref: PageRef,
+  ownerFilter: "agent" | "user" | "all",
 ): Promise<PageToolResult> {
+  if (ownerFilter === "agent") return textResult("[]");
   const list: Array<Record<string, unknown>> = [];
   for (const p of ref.appPages) {
     if (p.isClosed() || host.pageActionPending(p, sessionId)) continue;
     list.push({
       pageId: host.ledger.idOf(p) ?? "",
       url: redactUrlForTool(p.url()),
-      title: await p.title().catch(() => ""),
+      title: safePageTitle(await p.title().catch(() => "")),
       active: p === ref.page,
       origin: "app",
       label: ref.appLabel ?? "",
@@ -311,6 +354,7 @@ async function listAppPages(
 async function runBuiltinListPages(
   host: PageToolHost,
   sessionId: string,
+  ownerFilter: "agent" | "user" | "all",
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host))
     return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
@@ -336,7 +380,7 @@ async function runBuiltinListPages(
   const ordered = [
     ...raw.filter((t) => t.owner === "agent"),
     ...raw.filter((t) => t.owner === "user"),
-  ];
+  ].filter((t) => matchesBuiltinOwnerFilter(t.owner, ownerFilter));
   const builtinHost = host.host;
   const list = await Promise.all(
     ordered.map(async (t) => {
@@ -348,13 +392,15 @@ async function runBuiltinListPages(
           : undefined;
       const isVisible =
         t.visible ?? (t.active && builtinHost.agentViewReady(sessionId));
+      const rawUrl = live ? live.url() : t.url;
       return {
         ...(rec ? { pageId: rec.id } : {}),
         tabId: t.tabId,
-        url: redactUrlForTool(live ? live.url() : t.url),
-        title: live
-          ? (await live.title().catch(() => "")) || t.title
-          : t.title,
+        url: redactUrlForTool(rawUrl),
+        ...builtinUrlHealthFields(rawUrl, t.lastValidUrl, redactUrlForTool),
+        title: safePageTitle(
+          live ? (await live.title().catch(() => "")) || t.title : t.title,
+        ),
         active: live !== undefined && live === current,
         visible: isVisible,
         owner: t.owner,
@@ -364,15 +410,25 @@ async function runBuiltinListPages(
         evidenceScope: isVisible ? "visible-page" : "agent-virtual-viewport",
           ...(!isVisible
           ? {
-              interactionNote: t.active
+              interactionNote: t.frozen
                 ? L(
-                    "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），无需展开面板即可捕获真实页面图像。",
-                    "Current active tab (built-in browser panel collapsed or window minimized): visible=false; layout and screenshots automatically use the background virtual viewport (fromSurface=true, surface=page) without needing to open the panel.",
+                    "已冻结标签页（view 已回收，visible=false）；调用 select_page 或导航动作将自动解冻恢复页面。",
+                    "Frozen tab (view reclaimed, visible=false); calling select_page or a navigation action will automatically thaw and restore it.",
                   )
-                : L(
-                    "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），document.visibilityState 需以 env 实测为准。",
-                    "Background agent tab: visible=false (not the user's active tab); layout and screenshots automatically use the background virtual viewport (fromSurface=true, surface=page). Check document.visibilityState via env evaluation if needed.",
-                  ),
+                : t.active
+                  ? L(
+                      "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），无需展开面板即可捕获真实页面图像。",
+                      "Current active tab (built-in browser panel collapsed or window minimized): visible=false; layout and screenshots automatically use the background virtual viewport (fromSurface=true, surface=page) without needing to open the panel.",
+                    )
+                  : t.owner === "user"
+                    ? L(
+                        "后台用户标签页（非当前激活标签，visible=false，owner=user）；归属用户资产，agent 无法关闭，调用 select_page 前请确认不打断用户。",
+                        "Background user tab (inactive, visible=false, owner=user); owned by the user and protected from close_page.",
+                      )
+                    : L(
+                        "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），document.visibilityState 需以 env 实测为准。",
+                        "Background agent tab: visible=false (not the user's active tab); layout and screenshots automatically use the background virtual viewport (fromSurface=true, surface=page). Check document.visibilityState via env evaluation if needed.",
+                      ),
             }
           : {}),
       };
@@ -412,12 +468,14 @@ export async function runSelectPage(
   if (rec.origin === "builtin") {
     // 只切 CDP 动作目标页；用户可视活动 tab 不变（明确选择 user tab 时记标以备折叠保留）。
     host.setBuiltinActionPage(sessionId, ref, page);
-    if (ref.builtinPageMeta.get(page)?.owner === "user") {
+    await host.syncSessionMocksToPage?.(ref, page);
+    const selectedOwner = ref.builtinPageMeta.get(page)?.owner;
+    if (selectedOwner === "user") {
       ref.userTabExplicit = true;
     }
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
-    const title = (await page.title().catch(() => "")) || page.url();
+    const title = safePageTitleOrUrl(await page.title().catch(() => ""), page.url());
     if (!guard.alive(ref)) return staleResult();
     return textResult(
       truncate(
@@ -427,18 +485,15 @@ export async function runSelectPage(
         ),
         BUDGET.confirmMaxChars,
         mainLang(),
-      ) + mockNote,
+      ) +
+        mockNote +
+        userTabSelectWarning(selectedOwner),
     );
   }
   if (ref.page === page) {
     // select 当前页：只清 uid/快照/DOM 缓存，不关页、不重挂监听（修 C14）。
     void host.dropPageCdp(ref);
-    ref.uidRegistry.clear();
-    ref.snapPage = undefined;
-    ref.lastSnapshotText = undefined;
-    ref.domInfo = undefined;
-    ref.domInfoLoaders = undefined;
-    ref.sensitiveUids.clear();
+    clearSnapshotCaches(ref);
   } else {
     if (ref.creating) await ref.creating.catch(() => undefined);
     // 绑定/关旧页都是副作用：等待期间会话可能已回收，先复核再动手。
@@ -452,6 +507,7 @@ export async function runSelectPage(
       (Boolean(ref.isolatedContextOfPage?.has(oldPage)) ||
         Boolean(ref.isolatedContextOfPage?.has(page)));
     host.bindRefPage(sessionId, ref, page, rec.ownsPage);
+    await host.syncSessionMocksToPage?.(ref, page);
     if (oldPage && !oldPage.isClosed() && oldOwns && !keepOldForIso) {
       if (!guard.alive(ref)) return staleResult();
       await oldPage.close().catch(() => undefined);
@@ -464,7 +520,7 @@ export async function runSelectPage(
   if (drift) return textResult(drift, true);
   await host.refreshPageInfo(ref, page);
   if (!guard.alive(ref)) return staleResult();
-  const title = (await page.title().catch(() => "")) || page.url();
+  const title = safePageTitleOrUrl(await page.title().catch(() => ""), page.url());
   if (!guard.alive(ref)) return staleResult();
   const drift2 = revalidateOwnedPage(host, sessionId, rec.id, page);
   if (drift2) return textResult(drift2, true);
@@ -602,13 +658,13 @@ export async function runNewPage(
       await np.setViewportSize(customVp).catch(() => undefined);
     }
     if (hasCustomVp) {
-      (ref.emulation ??= {}).viewport = {
+      setPinnedPageViewport(ref, np, {
         ...customVp,
         ...(dsf !== undefined ? { deviceScaleFactor: dsf } : {}),
         ...(mobile !== undefined ? { mobile } : {}),
-      };
-    } else if (ref.emulation?.viewport) {
-      delete ref.emulation.viewport;
+      });
+    } else {
+      setPinnedPageViewport(ref, np, undefined);
     }
   }
   if (!guard.alive(ref)) {
@@ -633,21 +689,69 @@ export async function runNewPage(
       await guard.discard(np);
       return staleResult();
     }
-    await np.goto(url, { waitUntil, timeout });
+    try {
+      await np.goto(url, { waitUntil, timeout });
+    } catch (navErr) {
+      const curUrl = typeof np.url === "function" ? np.url() : "";
+      if (
+        !(navErr instanceof Error && navErr.name === "AbortError") &&
+        curUrl.toLowerCase().startsWith("chrome-error://")
+      ) {
+        await host.refreshPageInfo(ref, np).catch(() => undefined);
+        return degradedNavErrorResult(rec.id, redactUrlForTool(curUrl), url);
+      }
+      throw navErr;
+    }
     if (!skipSettle) await host.settleDomQuiet(np);
     if (!guard.alive(ref)) return staleResult();
+    if (np.url().toLowerCase().startsWith("chrome-error://")) {
+      await host.refreshPageInfo(ref, np).catch(() => undefined);
+      return degradedNavErrorResult(rec.id, redactUrlForTool(np.url()), url);
+    }
   }
   await host.refreshPageInfo(ref, np);
   if (!guard.alive(ref)) return staleResult();
+  const safeNewUrl = redactUrlForTool(np.url());
   return textResult(
     truncate(
       L(
-        `已新建标签页 pageId=${rec.id}（${np.url()}）`,
-        `Created tab pageId=${rec.id} (${np.url()})`,
+        `已新建标签页 pageId=${rec.id}（${safeNewUrl}）`,
+        `Created tab pageId=${rec.id} (${safeNewUrl})`,
       ),
       BUDGET.confirmMaxChars,
       mainLang(),
     ) + mockNote,
+  );
+}
+
+/** syncBuiltinPageViewport：为新建内置页签应用后台虚拟视口并同步写入逐页固定映射。 */
+function syncBuiltinPageViewport(
+  host: PageToolHost,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+  vpOpts:
+    | {
+        width: number;
+        height: number;
+        deviceScaleFactor?: number;
+        mobile?: boolean;
+        pinned: boolean;
+      }
+    | undefined,
+): void {
+  host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
+  setPinnedPageViewport(
+    ref,
+    page,
+    vpOpts
+      ? {
+          width: vpOpts.width,
+          height: vpOpts.height,
+          ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
+          ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
+        }
+      : undefined,
   );
 }
 
@@ -680,13 +784,7 @@ async function runBuiltinNewPage(
     isolatedSpec !== undefined ? { isolatedContext: isolatedSpec } : undefined,
   );
   if (!created)
-    return textResult(
-      L(
-        "内置浏览器 agent tab 创建失败（tab 上限或视图不可用）",
-        "Failed to create built-in browser agent tab (tab limit reached or view unavailable)",
-      ),
-      true,
-    );
+    return textResult(formatBuiltinNewPageError(host.host.agentTabQuota?.(sessionId)), true);
   const closeCreated = async (): Promise<void> => {
     if (isBuiltinHost(host.host))
       await host.host.agentCloseTab(sessionId, created.tabId).catch(() => false);
@@ -722,17 +820,7 @@ async function runBuiltinNewPage(
           pinned: true,
         }
       : undefined;
-  host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
-  if (vpOpts) {
-    (ref.emulation ??= {}).viewport = {
-      width: vpOpts.width,
-      height: vpOpts.height,
-      ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
-      ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
-    };
-  } else if (ref.emulation?.viewport) {
-    delete ref.emulation.viewport;
-  }
+  syncBuiltinPageViewport(host, sessionId, ref, page, vpOpts);
   let fgActivated = false;
   let fgVisible = false;
   if (args.foreground === true) {
@@ -751,17 +839,7 @@ async function runBuiltinNewPage(
       await closeCreated();
       return staleResult();
     }
-    host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
-  if (vpOpts) {
-    (ref.emulation ??= {}).viewport = {
-      width: vpOpts.width,
-      height: vpOpts.height,
-      ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
-      ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
-    };
-  } else if (ref.emulation?.viewport) {
-    delete ref.emulation.viewport;
-  }
+    syncBuiltinPageViewport(host, sessionId, ref, page, vpOpts);
   } else if (url) {
     // 导航是副作用：先复核再 goto。
     if (!guard.alive(ref)) {
@@ -770,24 +848,32 @@ async function runBuiltinNewPage(
     }
     // 与 navigate_page 同用「导航就绪探针」：内置桥在跨域重定向链上会丢
     // Page.lifecycleEvent，raw page.goto 的 domcontentloaded 档位可能永远不满足。
-    await host.gotoResolvingLostLifecycle(page, url, timeout, waitUntil);
+    try {
+      await host.gotoResolvingLostLifecycle(page, url, timeout, waitUntil);
+    } catch (navErr) {
+      const curUrl = typeof page.url === "function" ? page.url() : "";
+      if (
+        !(navErr instanceof Error && navErr.name === "AbortError") &&
+        curUrl.toLowerCase().startsWith("chrome-error://")
+      ) {
+        await host.refreshPageInfo(ref, page).catch(() => undefined);
+        const failPageId = host.ledger.idOf(page) ?? "";
+        return degradedNavErrorResult(failPageId || undefined, redactUrlForTool(curUrl), url);
+      }
+      throw navErr;
+    }
     if (!skipSettle) await host.settleDomQuiet(page);
     if (!guard.alive(ref)) {
       await closeCreated();
       return staleResult();
     }
     // 导航后再次补设视口（防止跨域/跨进程导航重建 RenderFrameHost 后视口丢失）
-    host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
-  if (vpOpts) {
-    (ref.emulation ??= {}).viewport = {
-      width: vpOpts.width,
-      height: vpOpts.height,
-      ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
-      ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
-    };
-  } else if (ref.emulation?.viewport) {
-    delete ref.emulation.viewport;
-  }
+    syncBuiltinPageViewport(host, sessionId, ref, page, vpOpts);
+    if (page.url().toLowerCase().startsWith("chrome-error://")) {
+      await host.refreshPageInfo(ref, page).catch(() => undefined);
+      const failPageId = host.ledger.idOf(page) ?? "";
+      return degradedNavErrorResult(failPageId || undefined, redactUrlForTool(page.url()), url);
+    }
   }
   await host.refreshPageInfo(ref, page);
   if (!guard.alive(ref)) {
@@ -802,11 +888,12 @@ async function runBuiltinNewPage(
           " (Switched to active tab, but built-in browser panel is collapsed so visible=false; screenshots will use the background virtual viewport)",
         )
       : "";
+  const safePageUrl = redactUrlForTool(page.url());
   return textResult(
     truncate(
       L(
-        `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${page.url()}）`,
-        `Created ${args.foreground === true && fgActivated ? "foreground" : "background"} agent tab pageId=${pageId} (${page.url()})`,
+        `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${safePageUrl}）`,
+        `Created ${args.foreground === true && fgActivated ? "foreground" : "background"} agent tab pageId=${pageId} (${safePageUrl})`,
       ),
       BUDGET.confirmMaxChars,
       mainLang(),
@@ -845,7 +932,7 @@ export async function runShowPage(
       : undefined;
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
-    const title = (await page.title().catch(() => "")) || page.url();
+    const title = safePageTitleOrUrl(await page.title().catch(() => ""), page.url());
     const isVisible = activated?.visible ?? false;
     const payload = {
       pageId: rec.id,
@@ -854,7 +941,7 @@ export async function runShowPage(
       visible: isVisible,
       popped: activated?.popped ?? false,
       title,
-      url: page.url(),
+      url: redactUrlForTool(page.url()),
       ...(activated?.ok && !isVisible
         ? {
             note: L(
@@ -874,14 +961,14 @@ export async function runShowPage(
   } catch {
     brought = false;
   }
-  const title = (await page.title().catch(() => "")) || page.url();
+  const title = safePageTitleOrUrl(await page.title().catch(() => ""), page.url());
   return textResult(
     JSON.stringify({
       pageId: rec.id,
       activated: brought,
       visible: brought,
       title,
-      url: page.url(),
+      url: redactUrlForTool(page.url()),
     }),
     !brought,
   );
@@ -913,7 +1000,8 @@ export async function runClosePage(
   if (
     (staleReason === "回合结束，agent 标签页已回收" || staleReason === "Turn ended; agent tab recycled") &&
     (knownRec?.owner === sessionId ||
-      (!knownRec && host.ledger.ownerOfId(pageId) === sessionId))
+      host.ledger.ownerOfId(pageId) === sessionId ||
+      host.ledger.staleOwner(pageId) === sessionId)
   ) {
     return textResult(
       JSON.stringify({
@@ -949,7 +1037,7 @@ export async function runClosePage(
       true,
     );
   }
-  const title = (await page.title().catch(() => "")) || page.url();
+  const title = safePageTitleOrUrl(await page.title().catch(() => ""), page.url());
   // title() 是 await：期间可能被 releaseSession/其他会话改变归属或页数；副作用前复核。
   if (!guard.alive(ref)) return staleResult();
   const drift = revalidateOwnedPage(host, sessionId, rec.id, page);
@@ -1003,7 +1091,7 @@ export async function runClosePage(
       host.bindRefPage(sessionId, ref, next, nextRec?.ownsPage ?? true);
       await host.settleDomQuiet(next);
     } else {
-      host.resetRef(ref);
+      host.resetRef(ref, undefined, false, true);
     }
   } else if (ref.page && !ref.page.isClosed()) {
     await host.settleDomQuiet(ref.page);
@@ -1058,6 +1146,8 @@ async function closeBuiltinPage(
   }
   ref.appPages.delete(page);
   ref.builtinPageMeta.delete(page);
+  ref.pageViewports?.delete(page);
+  ref.builtinTabViewports?.delete(`${rec.builtin.epoch}:${rec.builtin.tabId}`);
   if (ref.page === page) {
     host.clearBuiltinActionBinding(ref);
     const nextAgent = [...ref.appPages].find(
@@ -1067,7 +1157,7 @@ async function closeBuiltinPage(
       host.setBuiltinActionPage(sessionId, ref, nextAgent);
     } else {
       if (ref.appPages.size === 0) {
-        host.resetRef(ref);
+        host.resetRef(ref, undefined, false, true);
       }
       markAgentTabClosed(ref);
     }
@@ -1077,15 +1167,17 @@ async function closeBuiltinPage(
   }
   host.ledger.markStale(rec.id, L("标签页已关闭", "Tab closed"));
   host.ledger.release(page);
+  const quotaSuffix = formatCloseQuotaSuffix(host.host.agentTabQuota?.(sessionId));
+  const closedLabel = safePageTitleOrUrl(target.title, target.url);
   return textResult(
     truncate(
       L(
-        `已关闭 agent 标签页 pageId=${rec.id}（${target.title || target.url}）`,
-        `Closed agent tab pageId=${rec.id} (${target.title || target.url})`,
+        `已关闭 agent 标签页 pageId=${rec.id}（${closedLabel}）`,
+        `Closed agent tab pageId=${rec.id} (${closedLabel})`,
       ),
       BUDGET.confirmMaxChars,
       mainLang(),
-    ),
+    ) + quotaSuffix,
   );
 }
 
@@ -1153,13 +1245,11 @@ export async function resolvePage(
               t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId,
           )
       : undefined;
-    if (!target)
-      return {
-        error: pageStaleText(
-          pageId,
-          L("标签页已关闭或用户已切换", "Tab closed or user switched"),
-        ),
-      };
+    if (!target) {
+      const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
+      host.ledger.markStale(pageId, reason);
+      return { error: pageStaleText(pageId, reason) };
+    }
     if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
       host.host.agentActivateTab?.(sessionId, target.tabId);
       target =
@@ -1183,7 +1273,17 @@ export async function resolvePage(
     if (!rec || rec.owner !== sessionId)
       return { error: pageUnavailableText(pageId) };
   }
-  if (!rec || (rec.owner !== undefined && rec.owner !== sessionId))
+  if (!rec) {
+    const stale = host.ledger.staleReason(pageId);
+    if (stale) {
+      const staleOwner = host.ledger.staleOwner(pageId);
+      if (staleOwner === undefined || staleOwner === sessionId) {
+        return { error: pageStaleText(pageId, stale) };
+      }
+    }
+    return { error: pageUnavailableText(pageId) };
+  }
+  if (rec.owner !== undefined && rec.owner !== sessionId)
     return { error: pageUnavailableText(pageId) };
   const stale = host.ledger.staleReason(pageId);
   if (stale) return { error: pageStaleText(pageId, stale) };

@@ -19,6 +19,7 @@ export interface SessionStateEntry {
   heapSampling?: boolean;
   cpuThrottlingRate?: number;
   focusEmulation?: boolean;
+  screencast?: boolean;
 }
 
 export interface RollbackCommand {
@@ -122,6 +123,12 @@ export class CdpSessionLedger {
         }
         if (entry && params.enabled === false) delete entry.focusEmulation;
         break;
+      case "Page.startScreencast":
+        ensure().screencast = true;
+        return;
+      case "Page.stopScreencast":
+        if (entry) delete entry.screencast;
+        break;
       default:
         return;
     }
@@ -153,6 +160,9 @@ export class CdpSessionLedger {
     if (entry.focusEmulation) {
       cmds.push({ method: "Emulation.setFocusEmulationEnabled", params: { enabled: false } });
     }
+    if (entry.screencast) {
+      cmds.push({ method: "Page.stopScreencast", params: {} });
+    }
     return cmds;
   }
 
@@ -179,4 +189,14 @@ export class CdpSessionLedger {
   clearAll(): void {
     this.entries.clear();
   }
+}
+
+/** 计算单条在途命令晚于会话关闭才落定时的即时回滚命令集。 */
+export function rollbackCommandsForSingle(
+  method: string,
+  params: Record<string, unknown> = {},
+): RollbackCommand[] {
+  const temp = new CdpSessionLedger();
+  temp.recordCommand("single", method, params);
+  return temp.takeRollbackCommands("single");
 }

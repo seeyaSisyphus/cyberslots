@@ -23,7 +23,9 @@ import {
 } from "./argValidation";
 import { BUDGET } from "./budget";
 import { probePageEnvironment } from "./pageEnvironment";
+import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
+import { getPinnedPageViewport } from "./pageRuntime";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { BrowserToolDef } from "./policy";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
@@ -97,7 +99,7 @@ export interface VerifyToolHost {
     page: Page,
     opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
   ): Promise<void>;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => boolean | void | Promise<boolean | void>;
   isBackgroundAgentPage?: (sessionId: string, ref: PageRef, page: Page) => boolean;
   applyBuiltinBackgroundViewport?: (sessionId: string, ref: PageRef, page: Page) => void;
   isUserTab?: (ref: PageRef, page: Page) => boolean;
@@ -541,8 +543,9 @@ async function evaluateSelectorCheckBatch(
     unknownKind: L("未知断言类型：", "Unknown assertion kind: "),
   };
   try {
-    const raw = (await page.evaluate(
-      `(({ batch, msgs }) => {
+    const raw = (await invokePageFn<Array<DomCheckEvalResult & { index: number }>>(
+      page,
+      `({ batch, msgs }) => {
       msgs = msgs || {};
       const findAllDeep = (root, query, limit = 200) => {
         const hits = [];
@@ -676,7 +679,7 @@ async function evaluateSelectorCheckBatch(
           return { index, passed: false, reason: err instanceof Error ? err.message : String(err) };
         }
       });
-    })`,
+    }`,
       { batch: items, msgs: batchMsgs },
     )) as Array<DomCheckEvalResult & { index: number }>;
 
@@ -864,13 +867,14 @@ async function readVerifyViewportEvidence(
 ): Promise<{ width: number; height: number; deviceScaleFactor?: number; mobile?: boolean } | undefined> {
   const env = await probePageEnvironment(page);
   const vp = page.viewportSize?.();
-  const width = env?.innerWidth ?? vp?.width ?? ref.emulation?.viewport?.width;
-  const height = env?.innerHeight ?? vp?.height ?? ref.emulation?.viewport?.height;
+  const pinnedVp = getPinnedPageViewport(ref, page);
+  const width = env?.innerWidth ?? vp?.width ?? pinnedVp?.width;
+  const height = env?.innerHeight ?? vp?.height ?? pinnedVp?.height;
   if (typeof width !== "number" || typeof height !== "number" || width <= 0 || height <= 0) {
     return undefined;
   }
-  const dsf = env?.devicePixelRatio ?? ref.emulation?.viewport?.deviceScaleFactor;
-  const mobile = ref.emulation?.viewport?.mobile;
+  const dsf = env?.devicePixelRatio ?? pinnedVp?.deviceScaleFactor;
+  const mobile = pinnedVp?.mobile;
   return {
     width,
     height,
@@ -928,7 +932,8 @@ export async function runVerifyPageTool(
     );
   }
 
-  const prevEmulationViewport = ref.emulation?.viewport ? { ...ref.emulation.viewport } : undefined;
+  const rawPrevVp = getPinnedPageViewport(ref, page);
+  const prevEmulationViewport = rawPrevVp ? { ...rawPrevVp } : undefined;
   const prevPageSize = page.viewportSize?.();
   const matrixResults: Array<{
     viewport: { width: number; height: number; name?: string; mobile?: boolean; deviceScaleFactor?: number };
@@ -973,17 +978,21 @@ export async function runVerifyPageTool(
       if (prevEmulationViewport) {
         await host.setPageViewport(sessionId, ref, page, prevEmulationViewport);
       } else if (ref.origin === "builtin") {
-        host.clearViewportOverride?.(sessionId, ref, page);
+        const handled = await host.clearViewportOverride?.(sessionId, ref, page);
         if (host.isBackgroundAgentPage?.(sessionId, ref, page)) {
           host.applyBuiltinBackgroundViewport?.(sessionId, ref, page);
-        } else {
+        } else if (handled !== true) {
           const cdp = await host.cdpSession(ref, page).catch(() => undefined);
           await cdp?.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
         }
       } else if (prevPageSize && prevPageSize.width > 0 && prevPageSize.height > 0) {
         await host.setPageViewport(sessionId, ref, page, prevPageSize);
       } else {
-        host.clearViewportOverride?.(sessionId, ref, page);
+        const handled = await host.clearViewportOverride?.(sessionId, ref, page);
+        if (handled !== true) {
+          const cdp = await host.cdpSession(ref, page).catch(() => undefined);
+          await cdp?.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+        }
       }
     } catch {
       // 恢复原始视口尽力而为。

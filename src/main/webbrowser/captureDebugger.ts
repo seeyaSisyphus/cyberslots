@@ -66,9 +66,9 @@ export interface CaptureStageHooks {
 /** frame 阶段默认上限（空 view 上 Page.getFrameTree 会永久挂起，契约 209① 实测 3s 超时）。 */
 export const CAPTURE_STAGE_TIMEOUT_MS = 3_000;
 
-/** 一次 init 最坏情况要**串行**发出的 CDP 命令数：net 5（Page/Runtime/DOM/Network/Target）
+/** 一次 init 最坏情况要**串行**发出的 CDP 命令数：net 6（Page/Runtime/DOM/Network/Log/Target）
  *  + frame 1（getFrameTree）+ layer 4（批注 binding/脚本 + 通知层 binding/脚本）。 */
-const CAPTURE_INIT_SERIAL_COMMANDS = 10;
+const CAPTURE_INIT_SERIAL_COMMANDS = 11;
 
 /** 串行阶段预算之和 = 每条命令都恰好用到自己的阶段上限的最坏总耗时。 */
 export const CAPTURE_INIT_STAGE_BUDGET_MS = CAPTURE_STAGE_TIMEOUT_MS * CAPTURE_INIT_SERIAL_COMMANDS;
@@ -482,8 +482,9 @@ export async function runCaptureInit(
       await send('Runtime.enable');
       // iframe 深度穿透需要 DOM.getFrameOwner/getBoxModel/describeNode。
       await send('DOM.enable');
-      // Network 捕获（调试抽屉）：与批注共用同一 debugger；失败静默，不影响批注链路。
+      // Network / Log 捕获（调试抽屉与 Console 完整兜底）：与批注共用同一 debugger；失败静默，不影响批注链路。
       try { await send('Network.enable'); } catch (err) { if (!degradable(err)) throw err; }
+      try { await send('Log.enable'); } catch (err) { if (!degradable(err)) throw err; }
       // 子 target 自动挂载（OOPIF / Worker）：它们各自是独立 target，不挂进来就采不到其内部请求。
       // `waitForDebuggerOnStart: true` 让子 target 在跑第一个脚本前暂停，先把它的 Network 域
       // enable 再放行（放行在 onAttachedToTarget 的 finally，不可省）。

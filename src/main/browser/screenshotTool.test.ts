@@ -313,6 +313,48 @@ describe("screenshotTool — execution", () => {
     const oversize = await runTakeScreenshotTool(oversizeHost, ref, page, {});
     expect(oversize.isError).toBe(true);
     expect(oversize.content[0]?.type === "text" ? oversize.content[0].text : "").toContain("SCREENSHOT_TOO_LARGE");
+
+    // Windows 反馈 #2/#5：CAPTURE_TIMEOUT 附带结构化 diagnostics 与可操作 hint（不只有裸 CAPTURE_TIMEOUT）
+    const timeoutHost: TakeScreenshotHost = {
+      ...host,
+      captureJpeg: vi.fn(async () => {
+        throw new Error("cdpSession.send: Protocol error (Page.captureScreenshot): CAPTURE_TIMEOUT");
+      }),
+      captureDiagnostics: () => ({
+        tabId: "tab-2",
+        tabOwner: "agent",
+        tabVisible: false,
+        zeroMounted: true,
+        bounds: { width: 0, height: 0 },
+        virtualViewport: { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false },
+        hostWindow: { exists: true, visible: true, minimized: false, popped: false },
+        usedClip: false,
+        captureBeyondViewport: false,
+        attempts: 2,
+        nudges: 5,
+        fallbackClipTried: true,
+        fallbackClipUsed: false,
+        elapsedMs: 13100,
+        ok: false,
+        errorCode: "CAPTURE_TIMEOUT",
+        recordedAt: Date.now(),
+      }),
+    };
+    const timedOut = await runTakeScreenshotTool(timeoutHost, ref, page, {});
+    expect(timedOut.isError).toBe(true);
+    const timeoutJson = JSON.parse(timedOut.content[0]?.type === "text" ? timedOut.content[0].text : "{}") as {
+      errorCode: string;
+      hint?: string;
+      diagnostics?: { attempts: number; fallbackClipTried: boolean; tabVisible: boolean };
+    };
+    expect(timeoutJson.errorCode).toBe("CAPTURE_TIMEOUT");
+    expect(timeoutJson.hint).toContain("show_page");
+    expect(timeoutJson.hint).toContain("clip");
+    expect(timeoutJson.diagnostics).toMatchObject({
+      attempts: 2,
+      fallbackClipTried: true,
+      tabVisible: false,
+    });
   });
 
   it("mainLang=en 时 NO_SURFACE 与 SCREENSHOT_TOO_LARGE 返回英文提示（含超预算与空白 capture 两分支）", async () => {
@@ -367,5 +409,57 @@ describe("screenshotTool — execution", () => {
     } finally {
       setMainLang("zh");
     }
+  });
+
+  it("Review 回归：JPEG 转存 .png 时保留原始采集帧 provenance，同帧+DOM变化二次保存仍命中 stale=true", async () => {
+    const dir = makeTmp();
+    const outPng = join(dir, "cap.png");
+    const ref = makeRef();
+    const jpegBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+    let domVer = 1;
+    const page = {
+      url: () => "https://example.com/app",
+      evaluate: async () => ({
+        pageVisible: true,
+        innerWidth: 1280,
+        innerHeight: 800,
+        devicePixelRatio: 1,
+        readyState: "complete",
+        url: "https://example.com/app",
+        domNodeCount: 10 + domVer,
+        bodyTextLength: 50,
+        domSignature: `sig-${domVer}`,
+      }),
+    } as unknown as Page;
+    let shotCount = 0;
+    const host: TakeScreenshotHost = {
+      cdpSession: async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession),
+      captureJpeg: vi.fn(async () => jpegBuf.toString("base64")),
+      captureImage: vi.fn(async () => {
+        shotCount++;
+        return {
+          buffer: jpegBuf,
+          base64: jpegBuf.toString("base64"),
+          format: "jpeg" as const,
+          mimeType: "image/jpeg",
+          surface: "page" as const,
+          provenance: "cdp-surface" as const,
+        };
+      }),
+      decodeImage: () => ({ width: 2, height: 2, bitmap: new Uint8Array([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]) }),
+      encodePng: () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 99]),
+      isCurrent: () => true,
+      maxInlineChars: 10_000,
+    };
+
+    const first = await runTakeScreenshotTool(host, ref, page, { format: "png", filePath: outPng }, outPng);
+    expect(first.isError).toBeUndefined();
+    expect(ref.lastScreenshotProvenanceRecord?.format).toBe("jpeg");
+
+    domVer = 2;
+    const second = await runTakeScreenshotTool(host, ref, page, { format: "png", filePath: outPng }, outPng);
+    expect(second.isError).toBeUndefined();
+    expect(second.content[0]?.type === "text" ? second.content[0].text : "").toContain("stale=true");
+    expect(shotCount).toBe(3); // 首轮 1 次 + 次轮命中 stale 重拍 1 次
   });
 });

@@ -58,15 +58,15 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     const page = new FakePage("host", { url: "https://shop.example/" });
     const childClick = vi.fn(async () => {});
     const childHover = vi.fn(async () => {});
-    const childEval = vi.fn(async (_fn: unknown, arg?: unknown) => {
-      if (Array.isArray(arg)) {
-        const s = String(arg[0] ?? "");
-        if (s === ".inside-btn" || s === "#inside-anchor") {
-          return { localX: 15, localY: 25, relX: 5, relY: 5, width: 20, height: 10 };
-        }
+    const childEval = vi.fn(async (fnOrExpr: unknown) => {
+      const expr = String(fnOrExpr);
+      if (expr.includes("#inside-anchor") || expr.includes("\".inside-btn\"") && expr.includes("ox, oy")) {
+        return { localX: 15, localY: 25, relX: 5, relY: 5, width: 20, height: 10, matched: 1 };
+      }
+      if (expr.includes("\".receipt\"") && expr.includes("cloneNode")) {
         return "frame receipt text";
       }
-      return String(arg) === ".inside-btn";
+      return expr.includes("\".inside-btn\"");
     });
     const childWait = vi.fn(async () => null);
     const childEval$ = vi.fn(async (_sel: string, _fn: unknown, _val: string) => ({ ok: true }));
@@ -284,5 +284,58 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
       ["Page.removeScriptToEvaluateOnNewDocument", { identifier: "scr-99" }],
       ["Network.setCacheDisabled", { cacheDisabled: false }],
     ]);
+  });
+
+  it("Review 回归：多帧 waitForSelectorInFrames 对尚未挂载的 Playwright 选择器不误判 invalidCss，evaluateWithArgs 安全序列化函数/undefined", async () => {
+    const mainPage = new FakePage("wait-main", {
+      evaluate: () => ({ syntaxError: true }),
+    });
+    (mainPage as unknown as { $: (sel: string) => Promise<unknown> }).$ = vi.fn(async () => null);
+    let childTicks = 0;
+    const dispose = vi.fn(async () => undefined);
+    const childFrame = {
+      url: () => "https://child.example/panel",
+      evaluate: vi.fn(async () => ({ syntaxError: true })),
+      $: vi.fn(async () => {
+        childTicks++;
+        return childTicks >= 2 ? { dispose } : null;
+      }),
+      waitForSelector: vi.fn(async () => ({ dispose })),
+    } as unknown as Frame;
+    mainPage.frames = () => [mainPage as unknown as Frame, childFrame];
+    const ref = makeRef(mainPage as unknown as Page);
+    const matched = await waitForSelectorInFrames(
+      mainPage as unknown as Page,
+      "text=Submit",
+      "attached",
+      1_500,
+      () => undefined,
+    );
+    expect(matched).toEqual({ ok: true });
+    expect(childTicks).toBeGreaterThanOrEqual(2);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect((childFrame.waitForSelector as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+
+    // serializePageFnArgs 复用：传不可 JSON 化函数值不抛 TypeError，安全落回 undefined
+    const argCdp = fakeCdpSession(mainPage);
+    let expr = "";
+    argCdp.send = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Runtime.evaluate") {
+        expr = String(params?.expression ?? "");
+        return { result: { value: "ok" } };
+      }
+      return {};
+    }) as never;
+    const evalOut = await evaluateWithArgs(
+      async () => argCdp as unknown as CDPSession,
+      ref,
+      mainPage as unknown as Page,
+      "(a, b) => [typeof a, typeof b]",
+      [() => 1, undefined],
+      2_000,
+      "timeout",
+    );
+    expect(evalOut).toBe("ok");
+    expect(expr).toContain("(undefined,undefined)");
   });
 });

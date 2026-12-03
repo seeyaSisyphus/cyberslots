@@ -3,10 +3,20 @@ import { resolve } from "node:path";
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { freshCaptureDiag, type BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { redactUrlForTool } from "../util/urlRedact";
-import { probePageEnvironment } from "./pageEnvironment";
+import { markSkipErrorEnvProbe, probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
-import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
+import {
+  classifyScreenshotError,
+  type CapturedImageResult,
+  type ScreenshotCaptureOptions,
+} from "./screenshot";
+import {
+  buildScreenshotErrorPayload,
+  classifyScreenshotMode,
+  computeBufferMd5,
+} from "./screenshotProvenance";
 import {
   resolveSelectorElementClip,
   resolveUidElementClip,
@@ -169,6 +179,8 @@ export interface VisualCompareHost {
   admitReadPath(sessionId: string, candidate: string): { ok: true; realPath: string } | { ok: false; reason: string };
   cdpSession?: (ref: PageRef, page: Page) => Promise<CDPSession>;
   maxInlineChars: number;
+  pageIdOf?: (page: Page) => string | undefined;
+  captureDiagnostics?: (ref: PageRef, page: Page) => BuiltinCaptureDiagnostics | undefined;
 }
 
 function validateBitmapBuffer(buffer: Buffer, label: string): void {
@@ -204,6 +216,7 @@ async function applyStabilizeStyle(page: Page): Promise<boolean> {
       }))()`,
     )) as boolean;
   } catch {
+    await removeStabilizeStyle(page);
     return false;
   }
 }
@@ -450,28 +463,107 @@ export async function runVisualCompareTool(
     ...(typeof args.fromSurface === "boolean" ? { fromSurface: args.fromSurface } : {}),
   };
 
-  let current: CapturedImageResult;
+  const pageId = h.pageIdOf?.(page);
+  const builtinTargetId = ref.builtinPageMeta?.get(page)?.targetId;
   let baseline: BitmapImage;
-  let currentImage: BitmapImage;
+  try {
+    baseline = h.decodeImage(baselineBuffer);
+  } catch (err) {
+    return textResult(
+      L(
+        `基准图解码失败：${err instanceof Error ? err.message : String(err)}`,
+        `Baseline image decode failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      true,
+    );
+  }
+  let current!: CapturedImageResult;
+  let currentImage!: BitmapImage;
+  let diag: BuiltinCaptureDiagnostics | undefined;
+  let downgradeDetected = false;
+  let captureErr: unknown;
+  let hasCaptureErr = false;
+  const attemptStartedAt = Date.now();
   try {
     if (stabilize) {
       stabilizedApplied = await applyStabilizeStyle(page);
     }
-    [baseline, current] = await Promise.all([
-      Promise.resolve().then(() => h.decodeImage(baselineBuffer)),
-      h.captureImage(ref, page, captureOpts),
-    ]);
-    validateBitmapBuffer(current.buffer, "CURRENT_IMAGE");
-    currentImage = h.decodeImage(current.buffer);
+    current = await h.captureImage(ref, page, captureOpts);
+    diag = freshCaptureDiag(h.captureDiagnostics?.(ref, page), attemptStartedAt);
+    downgradeDetected =
+      Boolean(fullPage || targetClip || captureBeyondViewport) &&
+      Boolean(
+        diag?.fallbackToViewportClip ||
+          diag?.fullPageCompositeFailed ||
+          (fullPage && diag?.fallbackMethod === "screencast"),
+      );
+    if (!downgradeDetected) {
+      validateBitmapBuffer(current.buffer, "CURRENT_IMAGE");
+      currentImage = h.decodeImage(current.buffer);
+    }
   } catch (err) {
-    return textResult(err instanceof Error ? err.message : String(err), true);
+    captureErr = err;
+    hasCaptureErr = true;
   } finally {
     if (stabilizedApplied) {
       await removeStabilizeStyle(page);
     }
   }
+  if (hasCaptureErr) {
+    const { code, message } = classifyScreenshotError(captureErr);
+    const errDiag = freshCaptureDiag(h.captureDiagnostics?.(ref, page), attemptStartedAt);
+    const env = await probePageEnvironment(page, { pageId, tabVisible: errDiag?.tabVisible });
+    return markSkipErrorEnvProbe(
+      textResult(
+        JSON.stringify(
+          buildScreenshotErrorPayload({
+            code,
+            message,
+            pageId,
+            targetId: builtinTargetId,
+            url: typeof page.url === "function" ? page.url() : "",
+            screenshotMode: classifyScreenshotMode(args, errDiag),
+            env,
+            diag: errDiag,
+            captureFailed: true,
+          }),
+          null,
+          2,
+        ),
+        true,
+      ),
+    );
+  }
+  if (downgradeDetected) {
+    const envEarly = await probePageEnvironment(page, { pageId, tabVisible: diag?.tabVisible });
+    return markSkipErrorEnvProbe(
+      textResult(
+        JSON.stringify(
+          buildScreenshotErrorPayload({
+            code: "CAPTURE_TIMEOUT",
+            message: L(
+              "CAPTURE_TIMEOUT: 整页或区域截图降级为视口裁剪，无法可靠作为 visual_compare 对照图",
+              "CAPTURE_TIMEOUT: Full-page or clipped capture degraded to viewport clip; cannot reliably compare visually",
+            ),
+            pageId,
+            targetId: builtinTargetId,
+            url: current.pageUrl ?? (typeof page.url === "function" ? page.url() : ""),
+            screenshotMode: classifyScreenshotMode(args, diag),
+            env: envEarly,
+            diag,
+            captureFailed: true,
+          }),
+          null,
+          2,
+        ),
+        true,
+      ),
+    );
+  }
 
-  const env = await probePageEnvironment(page);
+  const md5 = computeBufferMd5(current.buffer);
+  const screenshotMode = classifyScreenshotMode(args, diag);
+  const env = await probePageEnvironment(page, { pageId, tabVisible: diag?.tabVisible });
   const scaleX = targetClip
     ? currentImage.width / targetClip.clip.width
     : !fullPage && env?.innerWidth && env.innerWidth > 0
@@ -531,6 +623,10 @@ export async function runVisualCompareTool(
     }
   }
 
+  const provenance =
+    diag?.fallbackMethod === "screencast"
+      ? "cdp-screencast"
+      : (current.provenance ?? ref.lastScreenshotProvenance);
   const payload = {
     ...comparison,
     diff: undefined,
@@ -543,12 +639,22 @@ export async function runVisualCompareTool(
     ...(targetClip && (typeof args.uid === "number" || typeof args.selector === "string")
       ? { elementClip: targetClip.clip }
       : {}),
+    ...(pageId ? { pageId } : {}),
+    ...(builtinTargetId ? { targetId: builtinTargetId } : {}),
+    md5,
+    screenshotMode,
+    ...(diag?.fallbackFormatUsed
+      ? { fallbackFrom: diag.fallbackFormatFrom ?? "png", fallbackFormat: diag.fallbackFormatUsed }
+      : {}),
+    ...(diag?.fallbackToViewportClip
+      ? { fallbackToViewportClip: true, fullPageCompositeFailed: true }
+      : {}),
+    ...(diag?.fallbackMethod ? { fallbackMethod: diag.fallbackMethod } : {}),
+    ...(diag?.hostLocked ? { hostLocked: true } : {}),
     url: redactUrlForTool(current.pageUrl ?? page.url()),
     ...(current.capturedAt !== undefined ? { capturedAt: current.capturedAt } : {}),
     surface: current.surface ?? ref.lastScreenshotSurface ?? "unknown",
-    ...((current.provenance ?? ref.lastScreenshotProvenance)
-      ? { provenance: current.provenance ?? ref.lastScreenshotProvenance }
-      : {}),
+    ...(provenance ? { provenance } : {}),
     envProbeTiming: "after",
     ...(env ? { env } : {}),
     ...(env?.zeroViewport || (env?.readyState && env.readyState !== "complete")

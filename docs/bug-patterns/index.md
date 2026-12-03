@@ -32,7 +32,7 @@
 | BP-ENG-022 | 确认/回显路径先消费后登记，因果绑定永久失效且平回滚制造幽灵条目 | 3 | engine | 先预登记/绑号再消费（先 `onSteerConfirmed` 再 `flush`）；派生条件（`outbox` 项）不早删，失败路径配平回滚 | ✅ 单测锚点 | 2026-11-25 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 8 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点（`opencode.replay` 冻住 `Date.now()`） | 2026-12-03 |
 | BP-BROWSER-006 | 截断 JSON/正文进 URLSearchParams 编码或缺右引号绕过行内脱敏 | 1 | browser | 先全量脱敏再裁尾；`{`/`[` 或无 `=` 禁转 URLSearchParams；行内正则兜底未闭合尾部引号 | ✅ 单测锚点 | 2026-11-17 |
-| BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 3 | browser | 文档双阶段+请求时归属；截图 surface 语义必须真机像素验证；回执只报 provenance；hold 独立取消 | ✅ 契约 595/596/605 + 单测锚点 | 2026-11-23 |
+| BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 4 | browser | 文档双阶段+请求时归属；截图 surface 语义必须真机像素验证；回执只报 provenance；hold 独立取消 | ✅ 契约 595/596/605 + 单测锚点 | 2026-12-03 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 4 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-11-10 |
 | BP-PROC-005 | 指定跑的单测文件不存在时 vitest 静默跳过，验收命令整体 exit 0 假绿 | 1 | process | 验收命令逐个文件跑或先断言文件存在；新判定层必须有消费方与 CLI 退出码用例 | ✅ 单测锚点 | 2026-11-11 |
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 6 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 | ✅ 静态守卫 | 2026-10-29 |
@@ -61,6 +61,10 @@
 | BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-003 | JXA 侧车把桥接语义当 ObjC：连发命令崩、窗口枚举空、授权后控件树仍空 | 1 | computer | C 函数先 `ObjC.bindFunction`、可空参数传 `$()`、`NSNotFound`/`NSRange` 数值化、容器元素 `ObjC.unwrap` | ✅ 契约 759 + 单测锚点（`DesktopSidecar.test.ts`） | 2026-12-02 |
 | BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
+| BP-BROWSER-009 | 新增证据与错误回执出口未过统一脱敏，页面 URL 凭据原样外泄 | 6 | browser | 证据/回执/日志新增出口一律先过 `redactUrlForTool`，非 URL 形态再走 `maskSensitiveInlineText` | ✅ 单测锚点 | 2026-12-03 |
+| BP-BROWSER-010 | Playwright evaluate 收到字符串函数只求值不调用，脚本静默不执行 | 16 | browser | 统一 `invokePageFn` 编译自调用 IIFE + AST 静态守卫钉住字符串函数直传 | ✅ 单测锚点（pageEval + AST） | 2026-12-03 |
+| BP-BROWSER-011 | 在途安装/清理交错无代次校验：幽灵拦截器、复活已清策略、跨代误删 | 7 | browser | 在途表带代次且返回后复核 epoch/身份，清理等在途收口，回收按组身份 | ✅ 单测锚点 | 2026-12-03 |
+| BP-BROWSER-012 | 多路使用方共享单布尔与单账本，互相掐断且标志粘滞为真 | 3 | browser | 引用计数 + 每次调用独立 in-flight 令牌，detach/销毁统一归零并补回滚 | ✅ 单测锚点 | 2026-12-03 |
 | BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 2 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者；`CS_USER_DATA_DIR` 恒最高优先 | ✅ selftest（三个 `scan.mjs --selftest`）+ 影子 git 两脚本定向用例 | 2026-11-18 |
 | BP-UI-015 | 主包占位符/附属面各自取 ink-soft 与旧墨色，主包收敛后注入层与浮窗残留旧值 | 2 | ui | 占位符一律 ink-faint 且覆盖面含注入层/独立弹窗；主题同源断言按各文件 dark 块分块比对，禁全文 toContain | ✅ 契约 162/611 + `test/typography.test.ts` 锚点 | 2026-11-18 |
 | BP-ENG-028 | 启动 TodoList 快照伪造 turnId=0 污染回合锚点，首回合拆号出空统计 | 3 | engine | 无真实所属回合的合成事件省略 turnId；空 active 统计按精确同形收敛 | ✅ 单测锚点（KimiKapAdapter / messageFold / legacyNotes） | 2026-11-19 |

@@ -8,11 +8,15 @@ import type { CDPSession, Frame, Page } from "playwright-core";
 import { L, truncateMain } from "../i18n";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
+import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import { computeSnapshotDiff, isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import { BUDGET } from "./budget";
+import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
+import { clearSnapshotCaches } from "./pageRuntime";
 import {
   ATTR_WHITELIST,
+  findSubtreeByUid,
   isPasswordField,
   renderSnapshot,
   type SnapNode,
@@ -31,6 +35,16 @@ import {
   type DomNodeWire,
   type FrameTreeWire,
 } from "./snapshotWire";
+
+export class SnapshotTargetStaleError extends Error {
+  constructor(
+    readonly requestedUid: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SnapshotTargetStaleError";
+  }
+}
 
 /** snapshot 单次 CDP 采集（AX 树 / FrameTree / DOM.getDocument）的硬预算。 */
 export const SNAPSHOT_COLLECT_TIMEOUT_MS = 10_000;
@@ -147,12 +161,7 @@ export async function buildBrowserSnapshot(
   args: Record<string, unknown>,
 ): Promise<string> {
   if (ref.snapPage !== page) {
-    ref.uidRegistry.clear();
-    ref.lastSnapshotText = undefined;
-    ref.lastSnapshotBoxes = undefined;
-    ref.domInfo = undefined;
-    ref.domInfoLoaders = undefined;
-    ref.sensitiveUids.clear();
+    clearSnapshotCaches(ref);
   }
   ref.snapPage = page;
   const cdp = await host.getPageCdp(ref, page);
@@ -259,6 +268,14 @@ export async function buildBrowserSnapshot(
     .filter((n) => !isChild.has(n.nodeId))
     .flatMap((n) => axToSnapNodes(n, byId, domInfo, mainFrameId, markers));
 
+  const targetUid = typeof args.target === "number" ? args.target : undefined;
+  if (targetUid !== undefined && !findSubtreeByUid(roots, ref.uidRegistry, targetUid)) {
+    throw new SnapshotTargetStaleError(
+      targetUid,
+      `page_info: target uid=${targetUid} is stale (page changed); take a fresh snapshot.`,
+    );
+  }
+
   const seen = new Set<string>();
   ref.sensitiveUids.clear();
   const nodesByUid = new Map<number, SnapNode>();
@@ -276,6 +293,19 @@ export async function buildBrowserSnapshot(
   assignAll(roots);
   ref.uidRegistry.prune(seen);
 
+  let targetSubtreeUids: Set<number> | undefined;
+  if (targetUid !== undefined) {
+    const sub = findSubtreeByUid(roots, ref.uidRegistry, targetUid);
+    if (sub) {
+      targetSubtreeUids = new Set<number>();
+      const collectSubtree = (node: SnapNode): void => {
+        if (node.key) targetSubtreeUids!.add(ref.uidRegistry.getOrAssign(node.key));
+        for (const child of node.children) collectSubtree(child);
+      };
+      collectSubtree(sub);
+    }
+  }
+
   const showBoxes = args.boxes === true;
   if (showBoxes) {
     const vp = (await page
@@ -288,7 +318,9 @@ export async function buildBrowserSnapshot(
       { x: number; y: number; width: number; height: number; role?: string; name?: string }
     >();
     const offsetCache = new Map<string, { ox: number; oy: number }>();
-    const candidates = [...nodesByUid.entries()].filter(([, n]) => !n.role || n.role !== "RootWebArea").slice(0, 250);
+    const candidates = [...nodesByUid.entries()]
+      .filter(([uid, n]) => (!n.role || n.role !== "RootWebArea") && (!targetSubtreeUids || targetSubtreeUids.has(uid)))
+      .slice(0, 250);
     const BATCH = 16;
     for (let i = 0; i < candidates.length; i += BATCH) {
       const slice = candidates.slice(i, i + BATCH);
@@ -338,20 +370,50 @@ export async function buildBrowserSnapshot(
     ref.lastSnapshotBoxes = undefined;
   }
 
+  const offset =
+    typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset >= 0
+      ? Math.floor(args.offset)
+      : 0;
+  const maxChars =
+    typeof args.maxChars === "number" && Number.isFinite(args.maxChars)
+      ? Math.max(
+          BUDGET.snapshotMaxCharsMin,
+          Math.min(BUDGET.snapshotMaxCharsCeiling, Math.floor(args.maxChars)),
+        )
+      : BUDGET.snapshotMaxChars;
   const rendered = renderSnapshot(roots, ref.uidRegistry, {
     depth: typeof args.depth === "number" ? args.depth : undefined,
     targetUid: typeof args.target === "number" ? args.target : undefined,
     interestingOnly: args.interestingOnly !== false,
     showBoxes,
-    maxChars: BUDGET.snapshotMaxChars,
+    maxChars,
     valueMaxChars: BUDGET.snapshotValueMaxChars,
+    offset,
+    fullMaxChars: BUDGET.snapshotFullIndexMaxChars,
   });
+  if (rendered.staleTargetUid !== undefined) {
+    throw new SnapshotTargetStaleError(rendered.staleTargetUid, rendered.text);
+  }
   await host.refreshPageInfo(ref, page);
-  const header = `# url: ${ref.pageUrl ?? page.url()}\n# title: ${ref.pageTitle ?? ""}`;
-  const text = `${header}\n${rendered.text}`;
+  const safeSnapUrl = redactUrlForTool(ref.pageUrl ?? page.url());
+  const safeSnapTitle = maskSensitiveInlineText(redactTextUrls(ref.pageTitle ?? "", "full"));
+  const baseHeader = `# url: ${safeSnapUrl}\n# title: ${safeSnapTitle}`;
+  const pageMeta =
+    rendered.truncated || offset > 0
+      ? `\n# lines: ${rendered.startLine}-${rendered.endLine}/${rendered.totalLines}` +
+        (rendered.nextOffset !== undefined
+          ? ` (nextOffset=${rendered.nextOffset}; pass offset=${rendered.nextOffset} or maxChars up to ${BUDGET.snapshotMaxCharsCeiling})`
+          : "")
+      : "";
+  const text = `${baseHeader}${pageMeta}\n${rendered.text}`;
+  lastSnapshotOffsetByRef.set(ref, offset);
   ref.lastSnapshotText = text;
+  ref.lastSnapshotFullText = rendered.fullText ? `${baseHeader}\n${rendered.fullText}` : text;
+  ref.lastSnapshotFullTruncated = rendered.fullTruncated === true;
   return text;
 }
+
+const lastSnapshotOffsetByRef = new WeakMap<PageRef, number>();
 
 /**
  * snapshot 降级链：CDP 采集失败或超时时依次回退到最近一次成功快照或轻量页面探针。
@@ -366,7 +428,9 @@ export async function snapshotResilientImpl(
   try {
     return await buildSnap(ref, page, args);
   } catch (err) {
-    const msg = truncateMain(err instanceof Error ? err.message : String(err), 120);
+    if (err instanceof SnapshotTargetStaleError) throw err;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = truncateMain(maskSensitiveInlineText(redactTextUrls(rawMsg, "full")), 120);
     log.warn("browser", "snapshot 采集失败，走降级链", {
       sessionId,
       stale: ref.lastSnapshotText !== undefined,
@@ -387,8 +451,10 @@ export async function snapshotResilientImpl(
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
         L("降级探针超时", "Fallback page probe timed out"),
       )) as { url?: unknown; title?: unknown; readyState?: unknown };
-      const u = typeof st?.url === "string" ? st.url : page.url();
-      const t = typeof st?.title === "string" ? st.title : "";
+      const u = redactUrlForTool(typeof st?.url === "string" ? st.url : page.url());
+      const t = maskSensitiveInlineText(
+        redactTextUrls(typeof st?.title === "string" ? st.title : "", "full"),
+      );
       const rs = typeof st?.readyState === "string" ? st.readyState : "unknown";
       return (
         L(
@@ -521,14 +587,83 @@ export function pointerCoordsImpl(
   return { x, y };
 }
 
-/** 通过 selector 滚动到视口并计算点击/悬停坐标（拒收 display:none / 0×0 / 越界偏移）。 */
-export async function resolveSelectorPoint(
-  page: Page,
-  selector: string,
-  offsetX?: number,
-  offsetY?: number,
-): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
-  const errMsgs = {
+/** 主文档与子 iframe 共用的选择器→几何中心探测函数（单一真源，区分 matched:0 / hidden / zeroSize + 候选摘要）。 */
+export const SELECTOR_POINT_PROBE_FN = `(sel, ox, oy, msgs, localOnly) => {
+  let nodes = [];
+  try {
+    nodes = Array.from(document.querySelectorAll(sel));
+  } catch {
+    return { error: msgs.notFound + ' (invalid selector)', matched: 0 };
+  }
+  const matched = nodes.length;
+  if (matched === 0) return { error: msgs.notFound + ' (matched=0)', matched: 0 };
+  const summarize = (el) => {
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    const tag = el.tagName ? el.tagName.toLowerCase() : 'el';
+    const cls = typeof el.className === 'string' && el.className.trim()
+      ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+      : '';
+    return tag + cls + '(' + Math.round(r ? r.width : 0) + 'x' + Math.round(r ? r.height : 0) + ',' + (cs ? cs.display : '?') + ')';
+  };
+  let chosen = null;
+  let chosenIndex = 0;
+  let firstHidden = false;
+  let firstZero = false;
+  for (let i = 0; i < nodes.length; i++) {
+    const candidate = nodes[i];
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(candidate) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+      firstHidden = true;
+      continue;
+    }
+    const preRect = candidate.getBoundingClientRect ? candidate.getBoundingClientRect() : null;
+    if (preRect && (preRect.width <= 0 || preRect.height <= 0)) {
+      firstZero = true;
+      continue;
+    }
+    chosen = candidate;
+    chosenIndex = i;
+    break;
+  }
+  if (!chosen) {
+    const preview = nodes.slice(0, 3).map(summarize).join('; ');
+    const base = firstHidden && !firstZero ? msgs.hidden : firstZero ? msgs.zeroSize : msgs.hidden;
+    return { error: base + ' (matched=' + matched + (preview ? '; candidates=' + preview : '') + ')', matched };
+  }
+  try {
+    chosen.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+  } catch {
+    if (typeof chosen.scrollIntoView === 'function') chosen.scrollIntoView(false);
+  }
+  const r = chosen.getBoundingClientRect();
+  if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+    return { error: msgs.zeroSize + ' (matched=' + matched + ')', matched };
+  }
+  if (typeof ox === 'number' && (!Number.isFinite(ox) || ox < 0 || ox > r.width)) {
+    return { error: msgs.oxOutOfRange };
+  }
+  if (typeof oy === 'number' && (!Number.isFinite(oy) || oy < 0 || oy > r.height)) {
+    return { error: msgs.oyOutOfRange };
+  }
+  if (localOnly) {
+    const relX = typeof ox === 'number' ? ox : r.width / 2;
+    const relY = typeof oy === 'number' ? oy : r.height / 2;
+    return { localX: r.left + relX, localY: r.top + relY, relX, relY, chosenIndex, width: r.width, height: r.height, matched };
+  }
+  const x = typeof ox === 'number' ? r.left + ox : r.left + r.width / 2;
+  const y = typeof oy === 'number' ? r.top + oy : r.top + r.height / 2;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return { error: msgs.nonFinite };
+  }
+  if (window.innerWidth > 0 && window.innerHeight > 0 && (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight)) {
+    return { error: msgs.outsideViewport };
+  }
+  return { x, y, width: r.width, height: r.height, matched };
+}`;
+
+export function selectorPointMessages(): Record<string, string> {
+  return {
     notFound: L("未找到选择器元素", "Element not found for selector"),
     hidden: L("目标元素不可见（display:none / visibility:hidden）", "Target element is hidden (display:none / visibility:hidden)"),
     zeroSize: L("目标元素几何尺寸为 0（未渲染或已被折叠）", "Target element has zero size (not rendered or collapsed)"),
@@ -537,40 +672,24 @@ export async function resolveSelectorPoint(
     nonFinite: L("目标坐标非有限数值", "Target coordinates are non-finite numbers"),
     outsideViewport: L("目标点击坐标超出当前视口边界", "Target click coordinates are outside the current viewport"),
   };
-  const res = (await page.evaluate(
-    `(([sel, ox, oy, msgs]) => {
-      const el = document.querySelector(sel);
-      if (!el) return { error: msgs.notFound };
-      const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') {
-        return { error: msgs.hidden };
-      }
-      try {
-        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-      } catch {
-        el.scrollIntoView(false);
-      }
-      const r = el.getBoundingClientRect();
-      if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
-        return { error: msgs.zeroSize };
-      }
-      if (typeof ox === 'number' && (!Number.isFinite(ox) || ox < 0 || ox > r.width)) {
-        return { error: msgs.oxOutOfRange };
-      }
-      if (typeof oy === 'number' && (!Number.isFinite(oy) || oy < 0 || oy > r.height)) {
-        return { error: msgs.oyOutOfRange };
-      }
-      const x = typeof ox === 'number' ? r.left + ox : r.left + r.width / 2;
-      const y = typeof oy === 'number' ? r.top + oy : r.top + r.height / 2;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return { error: msgs.nonFinite };
-      }
-      if (window.innerWidth > 0 && window.innerHeight > 0 && (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight)) {
-        return { error: msgs.outsideViewport };
-      }
-      return { x, y, width: r.width, height: r.height };
-    })`,
-    [selector, offsetX ?? null, offsetY ?? null, errMsgs],
+}
+
+/** 通过 selector 滚动到视口并计算点击/悬停坐标（拒收 display:none / 0×0 / 越界偏移）。 */
+export async function resolveSelectorPoint(
+  page: Page,
+  selector: string,
+  offsetX?: number,
+  offsetY?: number,
+): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
+  const errMsgs = selectorPointMessages();
+  const res = (await invokePageFn<{ x?: number; y?: number; width?: number; height?: number; error?: string } | null>(
+    page,
+    SELECTOR_POINT_PROBE_FN,
+    selector,
+    offsetX ?? null,
+    offsetY ?? null,
+    errMsgs,
+    false,
   )) as { x?: number; y?: number; width?: number; height?: number; error?: string } | null;
   if (!res) return undefined;
   if (typeof res.error === "string") return { error: res.error };
@@ -580,7 +699,7 @@ export async function resolveSelectorPoint(
 
 /** 同源/跨源 iframe 祖先视口累加：同源 via frameElement；跨源停在无 frameElement 时标注 needsCdpFrameOffset 交 CDP getFrameOwner 补累加。 */
 const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
-  let ox = 0, oy = 0, needsCdp = false;
+  let ox = 0, oy = 0, needsCdp = false, sameOriginHops = 0;
   try {
     const ancestors = [];
     let win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -591,6 +710,7 @@ const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
       ancestors.push({ fe, pwin: win.parent });
       win = win.parent;
     }
+    sameOriginHops = ancestors.length;
     for (let i = ancestors.length - 1; i >= 0; i--) {
       try { ancestors[i].fe.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {}
     }
@@ -605,7 +725,7 @@ const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
       oy += fr.top + (fs ? (parseFloat(fs.borderTopWidth) || 0) + (parseFloat(fs.paddingTop) || 0) : 0);
     }
   } catch {}
-  return { ox, oy, needsCdp };
+  return needsCdp ? { ox, oy, needsCdp, sameOriginHops } : { ox, oy, needsCdp };
 }`;
 
 async function addCrossOriginFrameOffsetIfNeeded(
@@ -615,6 +735,7 @@ async function addCrossOriginFrameOffsetIfNeeded(
   x: number,
   y: number,
   needsCdp?: boolean,
+  sameOriginHops = 0,
 ): Promise<{ x: number; y: number }> {
   if (!needsCdp) return { x, y };
   const key = ref.uidRegistry.resolve(uid);
@@ -623,7 +744,12 @@ async function addCrossOriginFrameOffsetIfNeeded(
   try {
     const ft = (await cdp.send("Page.getFrameTree")) as { frameTree?: FrameTreeWire };
     if (!ft?.frameTree) return { x, y };
-    const off = await resolveFrameChainOffset(cdp, collectFrameParents(ft.frameTree), frameId);
+    const frameParents = collectFrameParents(ft.frameTree);
+    let startFrameId: string | undefined = frameId;
+    for (let i = 0; i < sameOriginHops && startFrameId; i++) {
+      startFrameId = frameParents.get(startFrameId);
+    }
+    const off = await resolveFrameChainOffset(cdp, frameParents, startFrameId);
     return { x: x + off.ox, y: y + off.oy };
   } catch {
     return { x, y };
@@ -646,18 +772,18 @@ export async function rectBrowserByUid(
       returnByValue: true,
       functionDeclaration: `function(){
           ${SAME_ORIGIN_FRAME_OFFSET_FN}
-          const { ox, oy, needsCdp } = scrollAndFrameOffset(this);
+          const { ox, oy, needsCdp, sameOriginHops } = scrollAndFrameOffset(this);
           const r = this.getBoundingClientRect();
-          return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, needsCdp };
+          return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, needsCdp, sameOriginHops };
         }`,
     })) as {
       result?: {
-        value?: { x?: number; y?: number; width?: number; height?: number; needsCdp?: boolean };
+        value?: { x?: number; y?: number; width?: number; height?: number; needsCdp?: boolean; sameOriginHops?: number };
       };
     };
     const v = res.result?.value;
     if (v && typeof v.x === "number" && typeof v.y === "number") {
-      const adj = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, v.x, v.y, v.needsCdp);
+      const adj = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, v.x, v.y, v.needsCdp, v.sameOriginHops);
       return { x: adj.x, y: adj.y, width: v.width ?? 0, height: v.height ?? 0 };
     }
     return undefined;
@@ -697,6 +823,7 @@ export async function clickBrowserUid(
         x?: number;
         y?: number;
         needsCdp?: boolean;
+        sameOriginHops?: number;
       }
     | undefined;
   try {
@@ -718,7 +845,7 @@ export async function clickBrowserUid(
           return { ok: true, mode: 'option' };
         }
         ${SAME_ORIGIN_FRAME_OFFSET_FN}
-        const { ox, oy, needsCdp } = scrollAndFrameOffset(el);
+        const { ox, oy, needsCdp, sameOriginHops } = scrollAndFrameOffset(el);
         const doc = el.ownerDocument || document;
         const win = doc.defaultView || window;
         const st = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
@@ -754,11 +881,11 @@ export async function clickBrowserUid(
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
         if (forceClick) {
-          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy, needsCdp };
+          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy, needsCdp, sameOriginHops };
         }
         const primary = hitAt(cx, cy);
         if (primary.ok) {
-          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy, needsCdp };
+          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy, needsCdp, sameOriginHops };
         }
         const rects = typeof el.getClientRects === 'function' ? el.getClientRects() : [];
         for (let i = 0; i < rects.length; i++) {
@@ -767,7 +894,7 @@ export async function clickBrowserUid(
             const rx = cr.left + cr.width / 2;
             const ry = cr.top + cr.height / 2;
             if (hitAt(rx, ry).ok) {
-              return { ok: true, mode: 'mouse', x: rx + ox, y: ry + oy, needsCdp };
+              return { ok: true, mode: 'mouse', x: rx + ox, y: ry + oy, needsCdp, sameOriginHops };
             }
           }
         }
@@ -776,7 +903,13 @@ export async function clickBrowserUid(
         return { ok: false, reason: primary.hit ? 'occluded' : 'outside-viewport', blocker };
       }`,
       returnByValue: true,
-    })) as { result?: { value?: typeof probe } };
+    })) as { result?: { value?: typeof probe }; exceptionDetails?: unknown } | undefined;
+    if (res?.exceptionDetails) {
+      return L(
+        `uid=${uid} 元素点击探测异常（节点可能已失效），请重新调用 snapshot 获取最新 uid`,
+        `Click probe failed for uid=${uid} (element may be stale); call snapshot again for updated uids`,
+      );
+    }
     probe = res?.result?.value;
   } catch {
     return L(
@@ -790,7 +923,12 @@ export async function clickBrowserUid(
         .catch(() => undefined);
   }
 
-  if (!probe) return undefined;
+  if (!probe) {
+    return L(
+      `uid=${uid} 点击探测未返回有效结果（节点可能已失效），请重新调用 snapshot 获取最新 uid`,
+      `Click hit-test for uid=${uid} returned no result (element may be stale); call snapshot again for updated uids`,
+    );
+  }
   if (probe.ok === false) {
     if (probe.reason === "occluded") {
       return L(
@@ -821,8 +959,26 @@ export async function clickBrowserUid(
       `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
     );
   }
+  const isValidMode =
+    probe.mode === "option" ||
+    probe.mode === "dom-click" ||
+    (probe.mode === "mouse" && Number.isFinite(probe.x) && Number.isFinite(probe.y));
+  if (probe.ok !== true || !isValidMode) {
+    return L(
+      `uid=${uid} 点击探测返回无效结果（节点状态异常），请重新调用 snapshot 获取最新 uid`,
+      `Click hit-test for uid=${uid} returned an invalid result; call snapshot again for updated uids`,
+    );
+  }
   if (probe.mode === "mouse" && typeof probe.x === "number" && typeof probe.y === "number") {
-    const pt = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, probe.x, probe.y, probe.needsCdp);
+    const pt = await addCrossOriginFrameOffsetIfNeeded(
+      cdp,
+      ref,
+      uid,
+      probe.x,
+      probe.y,
+      probe.needsCdp,
+      probe.sameOriginHops,
+    );
     if (dblClick) await page.mouse.dblclick(pt.x, pt.y);
     else await page.mouse.click(pt.x, pt.y);
   }
@@ -856,10 +1012,11 @@ export async function fillBrowserUid(
     objectId = await resolveUidObjectId(ref, cdp, uid);
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
+      returnByValue: true,
       arguments: [{ value }],
       functionDeclaration: `function(v){
           const el = this;
-          el.scrollIntoView({block:'center',inline:'center'});
+          if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block:'center',inline:'center'});
           const tag = el.tagName ? el.tagName.toLowerCase() : '';
           const type = el.getAttribute ? (el.getAttribute('type') || '').toLowerCase() : '';
           const setTextLike = () => {
@@ -918,9 +1075,19 @@ export async function fillBrowserUid(
           setTextLike();
           return { ok: true };
         }`,
-    })) as { result?: { value?: { ok?: boolean; reason?: string } } };
-    if (res.result?.value?.ok === false) {
-      const reasonText = fillFailureReasonText(res.result.value.reason);
+    })) as { result?: { value?: { ok?: boolean; reason?: string } }; exceptionDetails?: unknown } | undefined;
+    if (res?.exceptionDetails) {
+      return L(
+        `uid=${uid} 填值失败：页面脚本异常（节点可能已失效，请重新调用 snapshot）`,
+        `Failed to fill uid=${uid}: page exception (element may be stale; re-run snapshot)`,
+      );
+    }
+    const fillOut = res?.result?.value;
+    if (!fillOut || fillOut.ok !== true) {
+      const reasonText =
+        fillOut?.ok === false
+          ? fillFailureReasonText(fillOut.reason)
+          : L("页面未返回有效结果", "no valid result returned");
       return L(
         `uid=${uid} 填值失败：${reasonText}`,
         `Failed to fill uid=${uid}: ${reasonText}`,
@@ -1052,7 +1219,10 @@ export async function maybeAppendBrowserSnapshot(
   if (ref.pendingDialog?.page === page) {
     return `${base}\n\n${L("（页面正等待对话框处理，跳过快照）", "(Page is awaiting dialog handling; snapshot skipped)")}`;
   }
-  const prev = ref.snapPage === page ? ref.lastSnapshotText : undefined;
+  const prev =
+    ref.snapPage === page && (lastSnapshotOffsetByRef.get(ref) ?? 0) === 0
+      ? ref.lastSnapshotText
+      : undefined;
   try {
     const next = await buildSnap(ref, page, {});
     if (args.includeSnapshot === "diff") {

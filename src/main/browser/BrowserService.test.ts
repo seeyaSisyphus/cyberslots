@@ -632,9 +632,10 @@ describe('免审批档直通（auto/yolo）', () => {
     const fakeClone: Record<string, unknown> = { querySelectorAll: () => [], innerText: '标题\n\n\n\n正文\r\n末行', textContent: '' };
     fakeClone.cloneNode = () => fakeClone;
     const page = {
-      evaluate: vi.fn((src: string, [selector]: [string]) => {
-        const factory = new Function('document', `return (${src})`) as (d: unknown) => (s: string) => unknown;
-        return factory({ querySelector: () => fakeClone, body: fakeClone })(selector);
+      evaluate: vi.fn((src: string) => {
+        const factory = new Function('document', `return (${src})`) as (d: unknown) => unknown;
+        const val = factory({ querySelector: () => fakeClone, body: fakeClone });
+        return typeof val === 'function' ? undefined : val;
       }),
       url: () => 'https://a.example/',
     };
@@ -1892,6 +1893,55 @@ describe('Agent 网络 Mock 生产路径', () => {
     expect(ref.mockRuntimes).toBeUndefined();
     expect(page.listenerCount('close')).toBe(0);
     await expectOldHandlerFallsBack(runtime);
+  });
+
+  it("Review 回归：managed 模式 onPageGone 与 close_page 保留 scope:session Mock 与 unmatchedPolicy，仅清理 scope:page 规则", async () => {
+    const { svc, send, page } = mockHarness();
+    const ref = refOf(svc);
+    await svc.execute("s1", "mock_route", { unmatchedPolicy: "block-writes" });
+    await registerMock(svc, send, { ruleId: "sess-keep", urlPattern: "https://a.example/sess", scope: "session" });
+    await registerMock(svc, send, { ruleId: "page-drop", urlPattern: "https://a.example/page", scope: "page" });
+
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage("s1", ref, page, true);
+
+    // 1) page 关闭（模拟 new_page 前关闭旧页或页崩溃）→ session 规则与 block-writes 必须保留
+    page.emitClose();
+    const refView = ref as unknown as {
+      page?: unknown;
+      mockUnmatchedPolicy?: string;
+      mockRoutes?: Array<{ id?: string }>;
+      droppedPageMockIds?: string[];
+    };
+    expect(refView.page).toBeUndefined();
+    expect(refView.mockUnmatchedPolicy).toBe("block-writes");
+    expect(refView.mockRoutes?.map((r) => r.id)).toEqual(["sess-keep"]);
+    expect(refView.droppedPageMockIds).toEqual(["page-drop"]);
+
+    // 2) 新页关闭通过 close_page（至少保留 1 个其他页时允许关闭）也保留 scope:session 与 mockUnmatchedPolicy
+    const nextPage = new FakePage("managed-next", { url: "https://a.example/" });
+    const otherPage = new FakePage("managed-other", { url: "https://a.example/other" });
+    (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+      isConnected: () => true,
+      contexts: () => [{ pages: () => [otherPage, ...(nextPage.closed ? [] : [nextPage])] }],
+    };
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage("s1", ref, otherPage, true);
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage("s1", ref, nextPage, true);
+    await registerMock(svc, send, { ruleId: "page-drop-2", urlPattern: "https://a.example/p2", scope: "page" });
+    const nextId = JSON.parse(toolText(await svc.execute("s1", "list_pages", {}))).find(
+      (e: { active?: boolean }) => e.active,
+    )?.pageId as string;
+    expect(nextId).toBeTruthy();
+
+    const closeRes = await svc.execute("s1", "close_page", { pageId: nextId });
+    expect(closeRes.isError).toBeUndefined();
+    expect(refView.mockUnmatchedPolicy).toBe("block-writes");
+    expect(refView.mockRoutes?.map((r) => r.id)).toEqual(["sess-keep"]);
   });
 
   it('默认档审批等待期间活动页变化：批准后仍拒绝在新旧页面注册', async () => {

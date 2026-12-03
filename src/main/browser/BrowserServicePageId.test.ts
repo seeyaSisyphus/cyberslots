@@ -477,8 +477,13 @@ describe("页面归属 TOCTOU（I6）", () => {
     expect(textOf(blocked)).toContain("仍在收口");
     expect(created.closed).toBe(false);
 
+    const gate = (svc as unknown as {
+      sessionGate: { locks: Map<string, Promise<void>> };
+    }).sessionGate;
+    const lockTail = gate.locks.get("s1");
     releaseViewport();
     expect((await first).isError).toBe(true);
+    await lockTail;
     const after = await svc.execute("s1", "snapshot", {});
     expect(after.isError).toBeUndefined();
     expect(created.closed).toBe(false);

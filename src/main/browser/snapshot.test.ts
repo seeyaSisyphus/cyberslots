@@ -321,4 +321,83 @@ describe('Snapshot v2 — 冗余 StaticText 剪枝 / boxes / picked / annotated'
     expect(out.text).toContain('[box=10,1200,80,20] [offscreen]');
     expect(out.text).toContain('StaticText "Different child"');
   });
+
+  it('Windows 反馈 #4：支持 offset 分页、nextOffset 续读与 fullMaxChars 完整检索索引', () => {
+    const r = new UidRegistry();
+    const many: SnapNode[] = [
+      node({
+        role: 'RootWebArea',
+        name: 'Schedule Dialog',
+        key: 'L1_1',
+        children: Array.from({ length: 650 }, (_, i) =>
+          node({ role: 'checkbox', name: `成员复选项-${String(i).padStart(3, '0')}-${'a'.repeat(40)}`, key: `L1_${10 + i}` }),
+        ),
+      }),
+    ];
+
+    const page1 = renderSnapshot(many, r, {
+      maxChars: 5_000,
+      valueMaxChars: 100,
+      offset: 0,
+      fullMaxChars: 400_000,
+    });
+    expect(page1.truncated).toBe(true);
+    expect(page1.totalLines).toBe(651);
+    expect(page1.startLine).toBe(0);
+    expect(page1.endLine).toBeGreaterThan(10);
+    expect(page1.nextOffset).toBe(page1.endLine);
+    expect(page1.text).not.toContain('成员复选项-649');
+    expect(page1.fullText).toContain('成员复选项-649');
+
+    // 从 fullText 检索被截断的末项，精确命中并带完整祖先路径
+    const hit = searchSnapshot(page1.fullText!, '成员复选项-649', { maxChars: 4_000 });
+    expect(hit.matches).toBe(1);
+    expect(hit.text).toContain('RootWebArea "Schedule Dialog"');
+
+    // 分页续读直到末尾，所有行不丢不重且 UID 稳定
+    const page2 = renderSnapshot(many, r, {
+      maxChars: 5_000,
+      valueMaxChars: 100,
+      offset: page1.nextOffset,
+    });
+    expect(page2.startLine).toBe(page1.endLine);
+    expect(page2.endLine).toBeGreaterThan(page2.startLine);
+
+    const lastPage = renderSnapshot(many, r, {
+      maxChars: 20_000,
+      valueMaxChars: 100,
+      offset: 640,
+    });
+    expect(lastPage.truncated).toBe(false);
+    expect(lastPage.nextOffset).toBeUndefined();
+    expect(lastPage.text).toContain('成员复选项-649');
+
+    // offset 越界时给清晰 page_info 提示
+    const pastEnd = renderSnapshot(many, r, {
+      maxChars: 5_000,
+      valueMaxChars: 100,
+      offset: 999,
+    });
+    expect(pastEnd.truncated).toBe(false);
+    expect(pastEnd.renderedNodes).toBe(0);
+    expect(pastEnd.text).toContain('past the end');
+  });
+
+  it('单行超出 maxChars 时仍前进一步并返回 nextOffset（不卡死分页）', () => {
+    const r = new UidRegistry();
+    const nodes: SnapNode[] = [
+      node({ role: 'button', name: 'x'.repeat(120), key: 'L1_1' }),
+      node({ role: 'button', name: 'next-line', key: 'L1_2' }),
+    ];
+    const page1 = renderSnapshot(nodes, r, { maxChars: 40, valueMaxChars: 200, offset: 0 });
+    expect(page1.renderedNodes).toBe(1);
+    expect(page1.endLine).toBe(1);
+    expect(page1.truncated).toBe(true);
+    expect(page1.nextOffset).toBe(1);
+
+    const page2 = renderSnapshot(nodes, r, { maxChars: 40, valueMaxChars: 200, offset: page1.nextOffset });
+    expect(page2.startLine).toBe(1);
+    expect(page2.text).toContain('next-line');
+    expect(page2.nextOffset).toBeUndefined();
+  });
 });

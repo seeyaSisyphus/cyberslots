@@ -9,6 +9,7 @@ import { isPlainRecord } from "@shared/jsonNarrow";
 import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
 import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
+import { getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { BrowserToolDef } from "./policy";
 import { textResult, type PageToolResult } from "./toolResult";
 
@@ -435,7 +436,7 @@ export interface EmulateToolHost {
   ) => Promise<void>;
   isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
   applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void | Promise<void>;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => boolean | void | Promise<boolean | void>;
 }
 
 function buildMediaFeatures(state: EmulationState): Array<{ name: string; value: string }> {
@@ -604,13 +605,13 @@ export async function runEmulateTool(
         : undefined;
 
   if (vpRaw === null || (vpRaw === undefined && (resetAll || resetSet.has("viewport")))) {
-    delete state.viewport;
+    setPinnedPageViewport(ref, page, undefined);
     delete state.isLandscape;
-    await h.clearViewportOverride?.(sessionId, ref, page);
+    const handled = await h.clearViewportOverride?.(sessionId, ref, page);
     if (h.isBackgroundAgentPage(sessionId, ref, page)) {
       // 内置后台 0×0 标签页清除手动视口后必须恢复后台虚拟视口，避免回退成 0×0 假黑屏。
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-    } else {
+    } else if (handled !== true) {
       await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
     }
     applied.push("viewport=cleared");
@@ -625,7 +626,7 @@ export async function runEmulateTool(
     };
     delete state.isLandscape;
     await h.setPageViewport(sessionId, ref, page, vpOpts);
-    state.viewport = vpOpts;
+    setPinnedPageViewport(ref, page, vpOpts);
     applied.push(`viewport=${vpOpts.width}x${vpOpts.height}`);
   }
 
@@ -647,17 +648,18 @@ export async function runEmulateTool(
       ? ({ type: "landscapePrimary", angle: 90 } as const)
       : ({ type: "portraitPrimary", angle: 0 } as const);
     const vpSize = page.viewportSize?.();
+    const pinnedVp = getPinnedPageViewport(ref, page);
     const size =
       (vpSize && vpSize.width > 0 && vpSize.height > 0 ? vpSize : undefined) ??
-      state.viewport ??
+      pinnedVp ??
       (h.isBackgroundAgentPage(sessionId, ref, page) ? WEB_AGENT_DEFAULT_VIEWPORT : undefined);
     if (size && size.width > 0 && size.height > 0) {
       const ok = await cdp
         .send("Emulation.setDeviceMetricsOverride", {
           width: size.width,
           height: size.height,
-          deviceScaleFactor: state.viewport?.deviceScaleFactor ?? 1,
-          mobile: state.viewport?.mobile ?? false,
+          deviceScaleFactor: pinnedVp?.deviceScaleFactor ?? 1,
+          mobile: pinnedVp?.mobile ?? false,
           screenOrientation: orientation,
         })
         .then(() => true)

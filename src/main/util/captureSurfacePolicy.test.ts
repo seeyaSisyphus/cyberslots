@@ -2,12 +2,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BUILTIN_WCV_CAPTURE_RETRY_TIMEOUT_MS,
   BUILTIN_WCV_CAPTURE_TIMEOUT_MS,
   BUILTIN_WCV_OFFSCREEN_TIMEOUT_MS,
   describeCaptureSurface,
+  isCaptureTimeoutError,
   isStructuredCaptureError,
   planBrowserCdpCapture,
   planBuiltinWcvCapture,
+  planBuiltinWcvTimeoutRetry,
   pollScreenshotParams,
 } from "./captureSurfacePolicy";
 
@@ -101,6 +104,7 @@ describe("captureSurfacePolicy", () => {
 
   it("isStructuredCaptureError: 仅识别结构化错误码，放过泛型协议错", () => {
     for (const msg of [
+      "HOST_LOCKED: screen locked",
       "CAPTURE_TIMEOUT: timed out",
       "INVALID_CLIP: bad rect",
       "ZERO_VIEWPORT: 0x0",
@@ -113,5 +117,73 @@ describe("captureSurfacePolicy", () => {
     expect(isStructuredCaptureError(new Error("Protocol error: Command failed"))).toBe(false);
     expect(isStructuredCaptureError("CAPTURE_TIMEOUT")).toBe(true);
     expect(isStructuredCaptureError("other error")).toBe(false);
+  });
+
+  it("planBuiltinWcvTimeoutRetry 与 isCaptureTimeoutError：仅在 fromSurface:true 超时时规划二次重试，隐藏裸整页启用 viewport clip 回退", () => {
+    expect(isCaptureTimeoutError(new Error("CAPTURE_TIMEOUT"))).toBe(true);
+    expect(isCaptureTimeoutError(new Error("offscreen screenshot timed out"))).toBe(true);
+    expect(isCaptureTimeoutError(new Error("INVALID_CLIP: bad rect"))).toBe(false);
+
+    expect(
+      planBuiltinWcvTimeoutRetry({
+        tabVisible: false,
+        fromSurface: true,
+        hasExplicitClip: false,
+        captureBeyondViewport: false,
+        hasVirtualViewport: true,
+      }),
+    ).toEqual({
+      retry: true,
+      timeoutMs: BUILTIN_WCV_CAPTURE_RETRY_TIMEOUT_MS,
+      useViewportClip: true,
+      tryScreencastFallback: true,
+    });
+
+    expect(
+      planBuiltinWcvTimeoutRetry({
+        tabVisible: false,
+        fromSurface: true,
+        hasExplicitClip: true,
+        captureBeyondViewport: false,
+        hasVirtualViewport: true,
+      }),
+    ).toEqual({
+      retry: true,
+      timeoutMs: BUILTIN_WCV_CAPTURE_RETRY_TIMEOUT_MS,
+      useViewportClip: false,
+      tryScreencastFallback: true,
+    });
+
+    expect(
+      planBuiltinWcvTimeoutRetry({
+        tabVisible: false,
+        fromSurface: true,
+        hasExplicitClip: false,
+        captureBeyondViewport: true,
+        hasVirtualViewport: true,
+        format: "png",
+      }),
+    ).toEqual({
+      retry: true,
+      timeoutMs: BUILTIN_WCV_CAPTURE_RETRY_TIMEOUT_MS,
+      useViewportClip: true,
+      fallbackFormat: "jpeg",
+      fallbackToViewportClip: true,
+      tryScreencastFallback: true,
+    });
+
+    expect(
+      planBuiltinWcvTimeoutRetry({
+        tabVisible: true,
+        fromSurface: false,
+        hasExplicitClip: false,
+        captureBeyondViewport: false,
+        hasVirtualViewport: false,
+      }),
+    ).toEqual({
+      retry: false,
+      timeoutMs: 0,
+      useViewportClip: false,
+    });
   });
 });

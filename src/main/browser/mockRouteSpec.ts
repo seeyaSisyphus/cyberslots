@@ -11,6 +11,12 @@ import {
   optionalFiniteRangeArg,
   optionalIntRangeArg,
 } from "./argValidation";
+import {
+  MOCK_UNMATCHED_POLICIES,
+  type MockBlockedRequestRecord,
+  type MockMethodMismatchRecord,
+  type MockUnmatchedPolicy,
+} from "./mockSafety";
 
 export const MOCK_ROUTE_LIMITS = {
   bodyMaxBytes: 1024 * 1024,
@@ -88,6 +94,7 @@ export interface MockRouteConfig {
   steps: MockResponseStep[];
   times?: number;
   fetchReal: boolean;
+  priority?: number;
 }
 
 export interface MockRouteEntry {
@@ -131,7 +138,12 @@ export interface MockRouteBucket {
   mockHits?: MockRequestHit[];
   nextMockRouteId?: number;
   mockRuntimes?: Map<Page, MockPageRuntime>;
+  mockResetEpoch?: number;
   droppedPageMockCount?: number;
+  droppedPageMockIds?: string[];
+  mockUnmatchedPolicy?: MockUnmatchedPolicy;
+  mockMethodMismatches?: MockMethodMismatchRecord[];
+  mockBlockedRequests?: MockBlockedRequestRecord[];
 }
 
 export interface ParsedMockRoute {
@@ -139,6 +151,8 @@ export interface ParsedMockRoute {
   scope: "page" | "session";
   waitForHit: boolean;
   timeoutMs?: number;
+  unmatchedPolicy?: MockUnmatchedPolicy;
+  policyOnly?: boolean;
   urlPattern: string;
   matcher: (url: URL) => boolean;
   config: MockRouteConfig;
@@ -159,8 +173,54 @@ export function isMockToolName(name: string): name is MockToolName {
   return name === "mock_route" || name === "list_mocks" || name === "clear_mocks" || name === "set_mock_enabled";
 }
 
+function redactMockQueryKeySensitive(key: string): boolean {
+  try {
+    const decoded = decodeURIComponent(key);
+    return redactUrlForTool(`http://pattern.invalid/?${encodeURIComponent(decoded)}=PROBE`).includes("=***");
+  } catch {
+    return redactUrlForTool(`http://pattern.invalid/?${encodeURIComponent(key)}=PROBE`).includes("=***");
+  }
+}
+
 export function formatMockPattern(pattern: string, maxChars = 160): string {
-  const text = redactTextUrls(maskSensitiveInlineText(redactUrlForTool(pattern)), "full");
+  const trimmed = pattern.trim();
+  let redacted: string | undefined;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      // eslint-disable-next-line no-new
+      new URL(trimmed);
+      redacted = redactUrlForTool(pattern);
+    } catch {
+      redacted = undefined;
+    }
+  }
+  if (redacted === undefined) {
+    const clean = pattern.replace(/[\u0000-\u001f\u007f]/g, "");
+    const hashIdx = clean.indexOf("#");
+    const noHash = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
+    const qIdx = noHash.indexOf("?");
+    const rawPath = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+    const safePath = rawPath.replace(/^((?:https?:)?\/\/|\*:\/\/)[^/@]+@/, "$1");
+    if (qIdx >= 0) {
+      const qs = noHash.slice(qIdx + 1);
+      const maskedQs = qs
+        .split("&")
+        .map((part) => {
+          if (!part) return part;
+          const eq = part.indexOf("=");
+          const k = eq >= 0 ? part.slice(0, eq) : part;
+          if (k && redactMockQueryKeySensitive(k)) {
+            return `${k}=***`;
+          }
+          return part;
+        })
+        .join("&");
+      redacted = `${safePath}?${maskedQs}`;
+    } else {
+      redacted = safePath;
+    }
+  }
+  const text = redactTextUrls(maskSensitiveInlineText(redacted), "full");
   // 截断必须留痕：上限 2048 的 pattern 只露前 160 字符却无省略号时，审批面与
   // list_mocks 都会让调用方以为这就是完整规则（静默失真）。
   return text.length > maxChars ? `${cutText(text, maxChars)}…` : text;
@@ -356,7 +416,7 @@ const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyB
 const MOCK_ROUTE_ARG_KEYS = new Set([
   "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
   "statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail", "fetchReal", "times", "sequence",
-  "scope", "waitForHit", "timeoutMs", "batch",
+  "scope", "waitForHit", "timeoutMs", "batch", "priority", "unmatchedPolicy",
 ]);
 
 function unknownKey(args: Record<string, unknown>, allowed: ReadonlySet<string>): string | undefined {
@@ -462,8 +522,43 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   const unknown = unknownKey(args, MOCK_ROUTE_ARG_KEYS);
   if (unknown) return { ok: false, error: L(`未知 mock_route 参数：${unknown}`, `Unknown mock_route parameter: ${unknown}`) };
   if (args.batch !== undefined) return { ok: false, error: L("batch 必须由 mock_route 批量入口解析", "batch must be parsed via mock_route batch entry") };
+  let unmatchedPolicy: MockUnmatchedPolicy | undefined;
+  if (args.unmatchedPolicy !== undefined) {
+    if (
+      typeof args.unmatchedPolicy !== "string" ||
+      !(MOCK_UNMATCHED_POLICIES as readonly string[]).includes(args.unmatchedPolicy)
+    ) {
+      return {
+        ok: false,
+        error: L(
+          `unmatchedPolicy 必须是 ${MOCK_UNMATCHED_POLICIES.join("/")} 之一`,
+          `unmatchedPolicy must be one of: ${MOCK_UNMATCHED_POLICIES.join("/")}`,
+        ),
+      };
+    }
+    unmatchedPolicy = args.unmatchedPolicy as MockUnmatchedPolicy;
+  }
   const urlPattern = typeof args.urlPattern === "string" ? args.urlPattern.trim() : "";
-  if (!urlPattern) return { ok: false, error: L("mock_route 需要非空 urlPattern 参数", "mock_route requires a non-empty urlPattern") };
+  if (!urlPattern) {
+    if (
+      unmatchedPolicy !== undefined &&
+      Object.entries(args).every(([k, v]) => k === "unmatchedPolicy" || v === undefined)
+    ) {
+      return {
+        ok: true,
+        value: {
+          scope: "session",
+          waitForHit: false,
+          unmatchedPolicy,
+          policyOnly: true,
+          urlPattern: "",
+          matcher: () => false,
+          config: { match: { headers: {} }, steps: [], fetchReal: false },
+        },
+      };
+    }
+    return { ok: false, error: L("mock_route 需要非空 urlPattern 参数", "mock_route requires a non-empty urlPattern") };
+  }
   if (urlPattern.length > MOCK_ROUTE_LIMITS.urlPatternMaxChars) {
     return { ok: false, error: L(`urlPattern 不得超过 ${MOCK_ROUTE_LIMITS.urlPatternMaxChars} 字符`, `urlPattern must not exceed ${MOCK_ROUTE_LIMITS.urlPatternMaxChars} chars`) };
   }
@@ -508,6 +603,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   }
   const optErr = firstValidationError(
     optionalIntRangeArg("mock_route", "times", args.times, 1, MOCK_ROUTE_LIMITS.timesMax),
+    optionalIntRangeArg("mock_route", "priority", args.priority, -100, 100),
     optionalBooleanArg("mock_route", "fetchReal", args.fetchReal),
     optionalBooleanArg("mock_route", "waitForHit", args.waitForHit),
     optionalFiniteRangeArg("mock_route", "timeoutMs", args.timeoutMs, 1, 60_000),
@@ -549,6 +645,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
       scope,
       waitForHit: args.waitForHit === true,
       ...(typeof args.timeoutMs === "number" ? { timeoutMs: Math.round(args.timeoutMs) } : {}),
+      ...(unmatchedPolicy ? { unmatchedPolicy } : {}),
       urlPattern,
       matcher: patternMatcher(compiled),
       config: {
@@ -561,6 +658,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
         },
         steps,
         ...(typeof args.times === "number" ? { times: args.times } : {}),
+        ...(typeof args.priority === "number" ? { priority: args.priority } : {}),
         fetchReal,
       },
     },
@@ -569,8 +667,13 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
 
 export function validateMockRouteArgs(args: Record<string, unknown>): string | undefined {
   if (args.batch !== undefined) {
-    const topLevelRuleField = Object.keys(args).find((key) => key !== "batch");
-    if (topLevelRuleField) return L(`batch 不能与顶层规则字段同时提供：${topLevelRuleField}`, `batch cannot be combined with top-level rule field: ${topLevelRuleField}`);
+    const topLevelRuleField = Object.entries(args).find(([key, v]) => key !== "batch" && v !== undefined)?.[0];
+    if (topLevelRuleField) {
+      return L(
+        `batch 不能与顶层规则字段同时提供：${topLevelRuleField}（请将 scope / times / priority 等字段写入 batch 数组的每条规则对象内）`,
+        `batch cannot be combined with top-level rule field: ${topLevelRuleField} (move scope/times/priority inside each batch rule item)`,
+      );
+    }
     if (!Array.isArray(args.batch) || args.batch.length === 0 || args.batch.length > MOCK_ROUTE_LIMITS.batchMaxLength) {
       return L(`batch 必须是 1-${MOCK_ROUTE_LIMITS.batchMaxLength} 个 Mock 配置`, `batch must contain 1-${MOCK_ROUTE_LIMITS.batchMaxLength} mock configs`);
     }
@@ -588,6 +691,12 @@ export function validateMockRouteArgs(args: Record<string, unknown>): string | u
       }
       const parsed = parseMockRouteArgs(raw);
       if (!parsed.ok) return L(`batch[${i}]：${parsed.error}`, `batch[${i}]: ${parsed.error}`);
+      if (parsed.value.policyOnly) {
+        return L(
+          `batch[${i}] 需要 urlPattern（仅设 unmatchedPolicy 请直接顶层传入，勿放进 batch）`,
+          `batch[${i}] requires urlPattern (pass unmatchedPolicy at top level instead of inside batch)`,
+        );
+      }
       const id = parsed.value.ruleId;
       if (id && ids.has(id)) return L(`batch 中 ruleId 重复：${id}`, `Duplicate ruleId in batch: ${id}`);
       if (id) ids.add(id);
@@ -626,6 +735,36 @@ export function validateMockClearArgs(args: Record<string, unknown>): string | u
   return id.ok ? undefined : id.error;
 }
 
+/**
+ * Mock 规则匹配具体度分值（纯函数）：
+ * 请求体 > 请求头 > HTTP 方法 > resourceType > 精确 URL/查询串 > 通配符。
+ * dispatchRoute 按 (specificity DESC, 注册序 DESC) 排序，确保具体条件恒优先于同 URL 通用规则，
+ * 同等具体度保持后注册优先（LIFO）。
+ */
+export function mockRuleSpecificity(
+  spec: { urlPattern: string; config?: { match: MockRequestMatch }; match?: MockRequestMatch },
+): number {
+  const match = spec.config?.match ?? spec.match;
+  let score = 0;
+  if (match) {
+    if (match.body !== undefined) score += 400;
+    if (match.bodyContains !== undefined) score += 300;
+    const headerCount = Object.keys(match.headers).length;
+    if (headerCount > 0) score += headerCount * 100;
+    if (match.method !== undefined) score += 50;
+    if (match.resourceType !== undefined) score += 40;
+  }
+  const pattern = spec.urlPattern.trim();
+  if (/^\*+$/.test(pattern)) {
+    score -= 10;
+  } else {
+    if (!pattern.includes("*")) score += 20;
+    if (pattern.includes("?")) score += 10;
+    if (/^https?:\/\//i.test(pattern)) score += 5;
+  }
+  return score;
+}
+
 export function matchesMockRequest(match: MockRequestMatch, request: MockRequestLike): boolean {
   if (match.method && request.method.toUpperCase() !== match.method) return false;
   if (match.resourceType && request.resourceType.toLowerCase() !== match.resourceType) return false;
@@ -646,20 +785,31 @@ export function mockResponseBodyBytes(step: MockResponseStep): number {
 
 export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
   if (Array.isArray(args.batch)) {
-    const details = args.batch.slice(0, 5).map((raw, index) => {
+    const perPatternMax = args.batch.length > 5 ? 40 : 80;
+    const details = args.batch.map((raw, index) => {
       const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      if (typeof entry.unmatchedPolicy === "string" && typeof entry.urlPattern !== "string") {
+        return `#${index + 1} unmatchedPolicy=${entry.unmatchedPolicy}`;
+      }
       const method = typeof entry.method === "string" ? `${entry.method.toUpperCase()} ` : "";
-      const pattern = formatMockPattern(typeof entry.urlPattern === "string" ? entry.urlPattern : L("(无效规则)", "(invalid rule)"), 80);
+      const pattern = formatMockPattern(typeof entry.urlPattern === "string" ? entry.urlPattern : L("(无效规则)", "(invalid rule)"), perPatternMax);
+      const hasSeqHold = Array.isArray(entry.sequence) && entry.sequence.some((s) => !!s && typeof s === "object" && (s as Record<string, unknown>).hold === true);
       const flags = [
         entry.fetchReal === true ? "fetchReal" : "",
         mockRouteSetsCookieHeader(entry) ? "Set-Cookie" : "",
-        entry.hold === true ? "hold" : "",
+        entry.hold === true || hasSeqHold ? "hold" : "",
       ].filter(Boolean).join("/");
       return `#${index + 1} ${method}${pattern}${flags ? L(`（${flags}）`, ` (${flags})`) : ""}`;
     }).join(L("；", "; "));
     return L(
-      `批量注册 ${args.batch.length} 个 Mock 规则（一次审批）：${details}${args.batch.length > 5 ? "；…" : ""}`,
-      `Batch register ${args.batch.length} mock rules (single approval): ${details}${args.batch.length > 5 ? "; ..." : ""}`,
+      `批量注册 ${args.batch.length} 个 Mock 规则（一次审批）：${details}`,
+      `Batch register ${args.batch.length} mock rules (single approval): ${details}`,
+    );
+  }
+  if (typeof args.unmatchedPolicy === "string" && typeof args.urlPattern !== "string") {
+    return L(
+      `设置 Mock 未命中防护策略：unmatchedPolicy=${args.unmatchedPolicy}`,
+      `Set mock unmatched guard: unmatchedPolicy=${args.unmatchedPolicy}`,
     );
   }
   const raw = typeof args.urlPattern === "string" ? args.urlPattern : L("(无效规则)", "(invalid rule)");
@@ -717,21 +867,39 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
 export function mockRouteGateReason(args: Record<string, unknown>): string {
   if (Array.isArray(args.batch)) {
     const entries = args.batch.filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry));
-    const realIndex = entries.findIndex((entry) => entry.fetchReal === true);
-    if (realIndex >= 0) {
-      const real = entries[realIndex]!;
-      const method = typeof real.method === "string" ? real.method.toUpperCase() : L("(页面的任意方法)", "(any page method)");
-      const times = typeof real.times === "number" ? L(`${real.times} 次`, `${real.times} time(s)`) : L("不限次数", "unlimited");
-      return L(
-        `批量 Mock 第 ${realIndex + 1} 条将携带浏览器 Cookie 向真实服务器重发 ${method} 请求（${times}）并回传真实正文；必须逐次审批`,
-        `Batch mock #${realIndex + 1} uses fetchReal to replay ${method} requests (${times}) with browser cookies and return the real response; requires per-call approval`,
+    const realItems: string[] = [];
+    const cookieNums: string[] = [];
+    entries.forEach((entry, idx) => {
+      if (entry.fetchReal === true) {
+        const method = typeof entry.method === "string" ? entry.method.toUpperCase() : L("(任意方法)", "(any method)");
+        const times = typeof entry.times === "number" ? L(`共 ${entry.times} 次`, `${entry.times}x`) : L("不限次", "unlimited");
+        realItems.push(L(`第 ${idx + 1} 条(${method}/${times})`, `#${idx + 1}(${method}/${times})`));
+      }
+      if (mockRouteSetsCookieHeader(entry)) {
+        cookieNums.push(L(`第 ${idx + 1} 条`, `#${idx + 1}`));
+      }
+    });
+    const clauses: string[] = [];
+    if (realItems.length > 0) {
+      clauses.push(
+        L(
+          `${realItems.join("、")} 使用 fetchReal 携带浏览器 Cookie 向真实服务器重发请求并回传真实正文`,
+          `${realItems.join(", ")} use fetchReal to replay requests with browser cookies and return the real response`,
+        ),
       );
     }
-    const cookieIndex = entries.findIndex((entry) => mockRouteSetsCookieHeader(entry));
-    if (cookieIndex >= 0) {
+    if (cookieNums.length > 0) {
+      clauses.push(
+        L(
+          `${cookieNums.join("、")} 会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）`,
+          `${cookieNums.join(", ")} set Set-Cookie (can overwrite real site cookies including HttpOnly)`,
+        ),
+      );
+    }
+    if (clauses.length > 0) {
       return L(
-        `批量 Mock 第 ${cookieIndex + 1} 条会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）；必须逐次审批`,
-        `Batch mock #${cookieIndex + 1} sets Set-Cookie (can overwrite real site cookies including HttpOnly); requires per-call approval`,
+        `批量 Mock 中 ${clauses.join("；")}；必须逐次审批`,
+        `In batch mock: ${clauses.join("; ")}; requires per-call approval`,
       );
     }
     return L(

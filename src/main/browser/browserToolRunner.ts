@@ -16,7 +16,7 @@ import {
 } from "./actionScope";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
-import type { ClickUidOptions } from "./browserDomTools";
+import { SnapshotTargetStaleError, type ClickUidOptions } from "./browserDomTools";
 import { sameBuiltinTargetIdentity } from "./builtinTargetPlan";
 import { runGetCssStylesTool } from "./cssStylesTool";
 import { buildDomProbeScript, redactDomProbeResult } from "./domProbe";
@@ -42,15 +42,16 @@ import {
 } from "./inputTools";
 import { createMockBodyPathReader, runMockTool } from "./mockTools";
 import {
-  applyStaticHtmlHarness,
-  gotoResolvingLostLifecycle,
-  isAllowedNavUrl,
+  degradedNavErrorResult,
+  historyNavResolvingLostLifecycle,
   parseNavWaitUntil,
-  reloadResolvingLostLifecycle,
+  runNavOrReloadAction,
 } from "./navProbe";
+import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import type { PageLedger } from "./pageIdentity";
-import { appendEnvironmentToErrorResult } from "./pageEnvironment";
+import { appendEnvironmentToErrorResult, probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
+import { getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { PageExecutionGuard } from "./pageTools";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
 import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
@@ -74,9 +75,20 @@ import { runVisualCompareTool, type VisualCompareHost } from "./visualCompareToo
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { searchSnapshot } from "./snapshot";
 import { clampChars, clampWaitMs, originKeyOfUrl } from "./snapshotWire";
+import {
+  buildEvalTimeoutResult,
+  buildUserEvalExpression,
+  classifyStructuredEvalError,
+  unwrapUnserializableEvalResult,
+  waitForPagePredicate,
+} from "./pageEval";
 import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
 
 export const TOOL_TIMEOUT_MS = 30_000;
+
+function safeErrMsg(err: unknown): string {
+  return maskSensitiveInlineText(redactTextUrls(err instanceof Error ? err.message : String(err), "full"));
+}
 
 /** 审批后页面身份失配的统一文案。 */
 export function approvalPageChangedText(tool: string): string {
@@ -114,7 +126,7 @@ export interface BrowserToolRunHost {
     signal?: AbortSignal,
     execution?: ExecutionContext,
   ) => PageExecutionGuard;
-  runListPages: (sessionId: string) => Promise<PageToolResult>;
+  runListPages: (sessionId: string, args?: Record<string, unknown>) => Promise<PageToolResult>;
   runSelectPage: (
     sessionId: string,
     args: Record<string, unknown>,
@@ -190,7 +202,7 @@ export interface BrowserToolRunHost {
     page: Page,
     opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
   ) => Promise<void>;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => void | Promise<void>;
+  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => boolean | void | Promise<boolean | void>;
   maybeAppendSnapshot: (
     ref: PageRef,
     page: Page,
@@ -351,7 +363,7 @@ async function runBrowserToolBodyDispatch(
   h.sessionGate.assertWriteAllowed(sessionId);
 
   const guard = h.pageGuard(sessionId, sessionEpoch, signal, execution);
-  if (def.name === "list_pages") return h.runListPages(sessionId);
+  if (def.name === "list_pages") return h.runListPages(sessionId, args);
   if (def.name === "select_page")
     return h.runSelectPage(sessionId, args, guard);
   if (def.name === "show_page")
@@ -528,76 +540,83 @@ async function runBrowserToolBodyDispatch(
       : undefined;
 
   switch (def.name) {
-    case "navigate_page": {
-      const url = String(args.url ?? "");
-      const html = typeof args.html === "string" && args.html.trim() ? args.html : undefined;
-      if ((!html && !isAllowedNavUrl(url)) || (url && !isAllowedNavUrl(url)))
-        return textResult(
-          L(
-            "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）",
-            "Only http(s), about:blank, or data:text/html URLs are allowed (file:/javascript: etc. are blocked)",
-          ),
-          true,
-        );
+    case "navigate_page":
+    case "reload": {
+      const isReload = def.name === "reload";
       const waitUntil = parseNavWaitUntil(args.waitUntil);
-      const scope = h.beginActionScope(
-        sessionId,
-        ref,
-        page,
-        "navigate",
-        false,
-        false,
-        true,
-        dialogOpts,
-      );
       const ignoreCache = args.ignoreCache === true;
       const initScript =
         typeof args.initScript === "string" && args.initScript.trim()
           ? args.initScript
           : undefined;
-      await h.scoped(
+      const pageId = h.ledger.idOf(page);
+      const pinnedVp = getPinnedPageViewport(ref, page);
+      const scope = h.beginActionScope(
         sessionId,
         ref,
-        scope,
-        execution,
-        () =>
-          withNavEnhancements(
-            (r, p) => h.cdpSession(r, p),
-            ref,
-            page,
-            { ignoreCache, initScript },
-            async () => {
-              if (html) {
-                if (url && !/^about:blank$/i.test(url)) {
-                  await gotoResolvingLostLifecycle(page, url, timeout, waitUntil ?? "domcontentloaded");
-                }
-                await applyStaticHtmlHarness((p) => h.cdpSession(ref, p), page, html, timeout);
-                return;
-              }
-              await gotoResolvingLostLifecycle(page, url, timeout, waitUntil ?? "domcontentloaded");
-            },
-          ),
-        { skipWait: () => true },
+        page,
+        isReload ? "reload" : "navigate",
+        false,
+        false,
+        true,
+        dialogOpts,
       );
-      if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
-        await settleDomQuiet(page);
-      }
-      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      if (waitUntil === "commit") {
-        await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh title").catch(() => undefined);
-      } else {
-        await h.refreshPageInfo(ref, page);
-      }
-      return textResult(
-        actionConfirmationText(
-          L(`已导航到 ${page.url()}（${ref.pageTitle ?? ""}）`, `Navigated to ${page.url()} (${ref.pageTitle ?? ""})`),
-          outcomeSuffix(scope, { skipNav: true }),
-          BUDGET.confirmMaxChars,
-        ),
+      return runNavOrReloadAction(
+        {
+          pageId,
+          scopedRun: (fn) => h.scoped(sessionId, ref, scope, execution, fn, { skipWait: () => true }),
+          withEnhancements: (marker, action) =>
+            withNavEnhancements(
+              (r, p) => h.cdpSession(r, p),
+              ref,
+              page,
+              {
+                ignoreCache,
+                initScript,
+                ...(marker ? { initMarkerKey: marker.key, initMarkerValue: marker.value } : {}),
+              },
+              action,
+            ),
+          settleDomQuiet,
+          applyBuiltinBackgroundViewport: () => h.applyBuiltinBackgroundViewport(sessionId, ref, page),
+          pinnedViewport: pinnedVp,
+          setPageViewport: (vp) => h.setPageViewport(sessionId, ref, page, vp),
+          refreshPageInfo: () => h.refreshPageInfo(ref, page),
+          getPageTitle: () => ref.pageTitle,
+          outcomeSuffix: () => outcomeSuffix(scope, { skipNav: true }),
+          getCdp: (p) => h.cdpSession(ref, p),
+        },
+        page,
+        {
+          kind: isReload ? "reload" : "navigate",
+          url: isReload ? undefined : String(args.url ?? ""),
+          html: !isReload && typeof args.html === "string" && args.html.trim() ? args.html : undefined,
+          ignoreCache,
+          initScript,
+          waitUntil,
+          timeoutMs: timeout,
+        },
       );
     }
     case "snapshot": {
-      return textResult(await h.snapshotResilient(sessionId, ref, page, args));
+      try {
+        return textResult(await h.snapshotResilient(sessionId, ref, page, args));
+      } catch (err) {
+        if (err instanceof SnapshotTargetStaleError) {
+          const pageId = h.ledger.idOf(page);
+          return textResult(
+            JSON.stringify({
+              stale: true,
+              requestedUid: err.requestedUid,
+              ...(pageId ? { pageId } : {}),
+              url: redactUrlForTool(typeof page.url === "function" ? page.url() : ""),
+              message: err.message,
+            }),
+            true,
+          );
+        }
+        throw err;
+      }
     }
     case "extract_content": {
       const selector =
@@ -621,8 +640,8 @@ async function runBrowserToolBodyDispatch(
       } catch (err) {
         return textResult(
           L(
-            `extract_content 失败：${err instanceof Error ? err.message : String(err)}`,
-            `extract_content failed: ${err instanceof Error ? err.message : String(err)}`,
+            `extract_content 失败：${safeErrMsg(err)}`,
+            `extract_content failed: ${safeErrMsg(err)}`,
           ),
           true,
         );
@@ -631,11 +650,12 @@ async function runBrowserToolBodyDispatch(
     case "find": {
       const query = String(args.query ?? "");
       if (!query) return textResult(L("find 需要 query 参数", "find requires query parameter"), true);
-      if (!ref.lastSnapshotText)
+      const searchable = ref.lastSnapshotFullText ?? ref.lastSnapshotText;
+      if (!searchable)
         return textResult(L("尚无快照可搜索：请先调用 snapshot", "No snapshot available to search; call snapshot first"), true);
       let found;
       try {
-        found = searchSnapshot(ref.lastSnapshotText, query, {
+        found = searchSnapshot(searchable, query, {
           regex: args.regex === true,
           maxChars: BUDGET.findResultMaxChars,
         });
@@ -648,8 +668,18 @@ async function runBrowserToolBodyDispatch(
           true,
         );
       }
-      if (!found.matches)
-        return textResult(L("最近快照中无匹配行（可先重新 snapshot 再试）", "No matching lines in the latest snapshot (try taking a fresh snapshot)"));
+      if (!found.matches) {
+        const ceilingHint = ref.lastSnapshotFullTruncated
+          ? L(
+              "（注意：上次 snapshot 全量索引已达上限截断，目标节点可能超出索引范围；请先收窄范围 snapshot({ target }) 或用 evaluate_script 查询）",
+              " (note: the full snapshot index reached its truncation ceiling; matching nodes may exist beyond the index cap — try snapshot({ target }) or evaluate_script)",
+            )
+          : "";
+        return textResult(
+          L("最近快照中无匹配行（可先重新 snapshot 再试）", "No matching lines in the latest snapshot (try taking a fresh snapshot)") +
+            ceilingHint,
+        );
+      }
       return textResult(found.text);
     }
     case "click": {
@@ -787,6 +817,8 @@ async function runBrowserToolBodyDispatch(
     case "go_forward": {
       const isBack = def.name === "go_back";
       const label = isBack ? L("后退", "Back") : L("前进", "Forward");
+      const pageId = h.ledger.idOf(page);
+      const pinnedVp = getPinnedPageViewport(ref, page);
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -803,83 +835,52 @@ async function runBrowserToolBodyDispatch(
           ref,
           scope,
           execution,
-          () => (isBack ? page.goBack({ waitUntil: "domcontentloaded", timeout }) : page.goForward({ waitUntil: "domcontentloaded", timeout })),
+          () => historyNavResolvingLostLifecycle(page, isBack ? "back" : "forward", timeout),
           { skipWait: () => true },
         );
       } catch (err) {
+        const isAbort = err instanceof Error && err.name === "AbortError";
+        const curUrl = typeof page.url === "function" ? page.url() : "";
+        if (!isAbort && curUrl.toLowerCase().startsWith("chrome-error://")) {
+          await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh degraded").catch(() => undefined);
+          return degradedNavErrorResult(pageId, redactUrlForTool(curUrl));
+        }
+        const safeErr = safeErrMsg(err);
         return textResult(
           L(
-            `${label}失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}${outcomeSuffix(scope)}`,
-            `${label} failed (history may be empty): ${err instanceof Error ? err.message : String(err)}${outcomeSuffix(scope)}`,
+            `${label}失败（可能没有历史）：${safeErr}${outcomeSuffix(scope)}`,
+            `${label} failed (history may be empty): ${safeErr}${outcomeSuffix(scope)}`,
           ),
           true,
         );
       }
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
+      if (pinnedVp) {
+        await h.setPageViewport(sessionId, ref, page, pinnedVp).catch(() => undefined);
+      }
       await h.refreshPageInfo(ref, page);
+      const curUrl = typeof page.url === "function" ? page.url() : "";
+      if (curUrl.toLowerCase().startsWith("chrome-error://")) {
+        return degradedNavErrorResult(pageId, redactUrlForTool(curUrl));
+      }
+      const pageIdNote = pageId ? ` pageId=${pageId}` : "";
+      const safeUrl = redactUrlForTool(curUrl);
+      const safeTitle = maskSensitiveInlineText(redactTextUrls(ref.pageTitle ?? "", "full"));
       return textResult(
         actionConfirmationText(
           L(
-            `已${label}到 ${page.url()}（${ref.pageTitle ?? ""}）`,
-            `Navigated ${isBack ? "back" : "forward"} to ${page.url()} (${ref.pageTitle ?? ""})`,
+            `已${label}到 ${safeUrl}（${safeTitle}）${pageIdNote}`,
+            `Navigated ${isBack ? "back" : "forward"} to ${safeUrl} (${safeTitle})${pageIdNote}`,
           ),
-          outcomeSuffix(scope, { skipNav: true }),
-          BUDGET.confirmMaxChars,
-        ),
-      );
-    }
-    case "reload": {
-      const waitUntil = parseNavWaitUntil(args.waitUntil);
-      const scope = h.beginActionScope(
-        sessionId,
-        ref,
-        page,
-        "reload",
-        false,
-        false,
-        true,
-        dialogOpts,
-      );
-      const ignoreCache = args.ignoreCache === true;
-      const initScript =
-        typeof args.initScript === "string" && args.initScript.trim()
-          ? args.initScript
-          : undefined;
-      await h.scoped(
-        sessionId,
-        ref,
-        scope,
-        execution,
-        () =>
-          withNavEnhancements(
-            (r, p) => h.cdpSession(r, p),
-            ref,
-            page,
-            { ignoreCache, ...(initScript ? { initScript } : {}) },
-            () => reloadResolvingLostLifecycle(page, timeout, waitUntil ?? "domcontentloaded"),
-          ),
-        { skipWait: () => true },
-      );
-      if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
-        await settleDomQuiet(page);
-      }
-      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      if (waitUntil === "commit") {
-        await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh title").catch(() => undefined);
-      } else {
-        await h.refreshPageInfo(ref, page);
-      }
-      return textResult(
-        actionConfirmationText(
-          L(`已刷新 ${page.url()}（${ref.pageTitle ?? ""}）`, `Reloaded ${page.url()} (${ref.pageTitle ?? ""})`),
           outcomeSuffix(scope, { skipNav: true }),
           BUDGET.confirmMaxChars,
         ),
       );
     }
     case "set_viewport": {
+      const pageId = h.ledger.idOf(page);
       const builtinMeta = isBuiltinHost(h.host) ? ref.builtinPageMeta.get(page) : undefined;
-      const appliedTo = builtinMeta ? (builtinMeta.owner === "agent" ? "agent" : "pinned") : isBuiltinHost(h.host) ? "none" : "browser";
+      const appliedTo = builtinMeta ? (builtinMeta.owner === "agent" ? "agent" : "pinned") : "browser";
       const width = Math.max(1, Math.min(4096, Math.round(Number(args.width))));
       const height = Math.max(1, Math.min(4096, Math.round(Number(args.height))));
       const deviceScaleFactor =
@@ -887,48 +888,60 @@ async function runBrowserToolBodyDispatch(
           ? Math.max(0.25, Math.min(4, args.deviceScaleFactor))
           : undefined;
       const mobile = typeof args.mobile === "boolean" ? args.mobile : undefined;
+      const prevVp = getPinnedPageViewport(ref, page);
+      const nextVp = {
+        width,
+        height,
+        ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
+        ...(mobile !== undefined ? { mobile } : {}),
+      };
       try {
-        await h.setPageViewport(sessionId, ref, page, {
-          width,
-          height,
-          ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
-          ...(mobile !== undefined ? { mobile } : {}),
-        });
-        (ref.emulation ??= {}).viewport = {
-          width,
-          height,
-          ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
-          ...(mobile !== undefined ? { mobile } : {}),
-        };
+        await h.setPageViewport(sessionId, ref, page, nextVp);
+        setPinnedPageViewport(ref, page, nextVp);
       } catch (err) {
+        setPinnedPageViewport(ref, page, prevVp);
         return textResult(
           JSON.stringify({
             errorCode: "ZERO_VIEWPORT",
+            ...(pageId ? { pageId } : {}),
+            scope: "current-page",
             appliedTo: "none",
-            error: err instanceof Error ? err.message : String(err),
+            error: safeErrMsg(err),
           }),
           true,
         );
       }
       await settleDomQuiet(page);
-      const probed = (await page
-        .evaluate(
-          "(() => ({ pageVisible: document.visibilityState !== 'hidden', readyState: document.readyState, innerWidth: window.innerWidth, innerHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio }))()",
-        )
-        .catch(() => null)) as { pageVisible?: boolean; readyState?: string; innerWidth?: number; innerHeight?: number; devicePixelRatio?: number } | null;
-      const hasProbe = Boolean(probed && typeof probed === "object" && typeof probed.innerWidth === "number");
-      if (hasProbe && probed!.innerWidth === 0) {
+      const probed = await probePageEnvironment(page, { pageId });
+      const hasProbe = Boolean(
+        probed && typeof probed.innerWidth === "number" && typeof probed.innerHeight === "number",
+      );
+      if (hasProbe && (probed!.innerWidth === 0 || probed!.innerHeight === 0)) {
+        setPinnedPageViewport(ref, page, prevVp);
+        if (prevVp) {
+          await h.setPageViewport(sessionId, ref, page, prevVp).catch(() => undefined);
+        } else {
+          const clearedOverride = await h.clearViewportOverride?.(sessionId, ref, page);
+          if (h.isBackgroundAgentPage(sessionId, ref, page)) {
+            h.applyBuiltinBackgroundViewport(sessionId, ref, page);
+          } else if (clearedOverride !== true) {
+            const cdp = await h.cdpSession(ref, page).catch(() => undefined);
+            await cdp?.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+          }
+        }
         return textResult(
           JSON.stringify({
             errorCode: "ZERO_VIEWPORT",
+            ...(pageId ? { pageId } : {}),
+            scope: "current-page",
             appliedTo: "none",
             width,
             height,
             innerWidth: probed!.innerWidth,
             innerHeight: probed!.innerHeight ?? 0,
             error: L(
-              "set_viewport 下发后页面 innerWidth 仍为 0（可能正在跨进程导航或宿主未挂载）",
-              "Page innerWidth remained 0 after set_viewport (may be mid cross-process navigation or host unmounted)",
+              "set_viewport 下发后页面 innerWidth/innerHeight 仍为 0（可能正在跨进程导航或宿主未挂载）",
+              "Page innerWidth/innerHeight remained 0 after set_viewport (may be mid cross-process navigation or host unmounted)",
             ),
           }),
           true,
@@ -936,6 +949,8 @@ async function runBrowserToolBodyDispatch(
       }
       return textResult(
         JSON.stringify({
+          ...(pageId ? { pageId } : {}),
+          scope: "current-page",
           width,
           height,
           appliedTo,
@@ -1048,11 +1063,12 @@ async function runBrowserToolBodyDispatch(
         }
         const text = String(args.text ?? "");
         const expectAbsent = state === "hidden" || state === "detached";
-        await page.waitForFunction(
+        await waitForPagePredicate(
+          page,
           expectAbsent
             ? "(t) => !document.body || !document.body.innerText.includes(t)"
-            : "(t) => document.body && document.body.innerText.includes(t)",
-          text,
+            : "(t) => Boolean(document.body && document.body.innerText.includes(t))",
+          [text],
           { timeout: timeoutMs },
         );
         return textResult(
@@ -1063,8 +1079,8 @@ async function runBrowserToolBodyDispatch(
       } catch (err) {
         return textResult(
           L(
-            `等待超时/失败：${err instanceof Error ? err.message : String(err)}`,
-            `Wait timed out or failed: ${err instanceof Error ? err.message : String(err)}`,
+            `等待超时/失败：${safeErrMsg(err)}`,
+            `Wait timed out or failed: ${safeErrMsg(err)}`,
           ),
           true,
         );
@@ -1197,8 +1213,8 @@ async function runBrowserToolBodyDispatch(
       } catch (err) {
         return textResult(
           L(
-            `未找到文本：${err instanceof Error ? err.message : String(err)}`,
-            `Text not found: ${err instanceof Error ? err.message : String(err)}`,
+            `未找到文本：${safeErrMsg(err)}`,
+            `Text not found: ${safeErrMsg(err)}`,
           ),
           true,
         );
@@ -1226,6 +1242,12 @@ async function runBrowserToolBodyDispatch(
           admitReadPath: (sid, candidate) => h.admitSavePath!(sid, candidate),
           cdpSession: (r, p) => h.cdpSession(r, p),
           maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
+          pageIdOf: (p) => h.ledger.idOf(p),
+          captureDiagnostics: (r, p) => {
+            if (!isBuiltinHost(h.host)) return undefined;
+            const tabId = r.builtinPageMeta.get(p)?.tabId;
+            return tabId ? h.host.agentCaptureDiagnostics?.(sessionId, tabId) : undefined;
+          },
         },
         sessionId,
         ref,
@@ -1243,6 +1265,14 @@ async function runBrowserToolBodyDispatch(
           captureImage: (r, p, opts) => h.captureImage(r, p, opts),
           isCurrent: (r, p) => h.isCurrentPage(r, p),
           maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
+          pageIdOf: (p) => h.ledger.idOf(p),
+          decodeImage: h.visualCodec?.decodeImage,
+          encodePng: h.visualCodec?.encodePng,
+          captureDiagnostics: (r, p) => {
+            if (!isBuiltinHost(h.host)) return undefined;
+            const tabId = r.builtinPageMeta.get(p)?.tabId;
+            return tabId ? h.host.agentCaptureDiagnostics?.(sessionId, tabId) : undefined;
+          },
         },
         ref,
         page,
@@ -1252,9 +1282,14 @@ async function runBrowserToolBodyDispatch(
     }
     case "evaluate_script": {
       const script = args.mode === "dom-probe" ? buildDomProbeScript(args) : String(args.script ?? "");
+      const evalTimeoutMs =
+        typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+          ? Math.max(1_000, Math.min(120_000, Math.round(args.timeoutMs)))
+          : TOOL_TIMEOUT_MS;
+      const timeoutSeconds = Math.round(evalTimeoutMs / 100) / 10;
       const timeoutText = L(
-        `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`,
-        `Script evaluation timed out (did not settle within ${TOOL_TIMEOUT_MS / 1000}s; there may be a pending await/timer)`,
+        `脚本执行超时（${timeoutSeconds}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`,
+        `Script evaluation timed out (did not settle within ${timeoutSeconds}s; there may be a pending await/timer)`,
       );
       const scope = h.beginActionScope(
         sessionId,
@@ -1270,6 +1305,7 @@ async function runBrowserToolBodyDispatch(
       let actionTimedOut = false;
       let destroyedErr: unknown;
       const evalArgs = Array.isArray(args.args) ? (args.args as unknown[]) : undefined;
+      const pageId = h.ledger.idOf(page);
       const runEval = (): Promise<unknown> =>
         evalArgs && evalArgs.length > 0
           ? evaluateWithArgs(
@@ -1278,31 +1314,61 @@ async function runBrowserToolBodyDispatch(
               page,
               script,
               evalArgs,
-              TOOL_TIMEOUT_MS,
+              evalTimeoutMs,
               timeoutText,
             )
-          : withTimeout(page.evaluate(script), TOOL_TIMEOUT_MS, timeoutText);
-      const value = await h.scoped(
-        sessionId,
-        ref,
-        scope,
-        execution,
-        () =>
-          runEval().catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            actionTimedOut = msg === timeoutText;
-            if (
-              !page.isClosed() &&
-              !scope.outcome.pageClosed &&
-              /Execution context was destroyed|Cannot find context with specified id/i.test(msg)
-            ) {
-              destroyedErr = err;
-              return undefined;
-            }
-            throw err;
-          }),
-        { skipWait: () => actionTimedOut },
-      );
+          : withTimeout(page.evaluate(buildUserEvalExpression(script)), evalTimeoutMs, timeoutText);
+      let value: unknown;
+      try {
+        value = await h.scoped(
+          sessionId,
+          ref,
+          scope,
+          execution,
+          () =>
+            runEval().catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              actionTimedOut = msg === timeoutText;
+              if (
+                !page.isClosed() &&
+                !scope.outcome.pageClosed &&
+                /Execution context was destroyed|Cannot find context with specified id/i.test(msg)
+              ) {
+                destroyedErr = err;
+                return undefined;
+              }
+              throw err;
+            }),
+          { skipWait: () => actionTimedOut },
+        );
+      } catch (err) {
+        if (actionTimedOut) {
+          const builtinMeta = isBuiltinHost(h.host) ? ref.builtinPageMeta.get(scope.activePage) : undefined;
+          const tabVisible =
+            builtinMeta && isBuiltinHost(h.host)
+              ? (h.host.agentListTabs?.(sessionId)?.find((t) => t.tabId === builtinMeta.tabId)?.visible ?? builtinMeta.visible)
+              : builtinMeta?.visible;
+          return textResult(
+            await buildEvalTimeoutResult({
+              timeoutText,
+              timeoutMs: evalTimeoutMs,
+              script,
+              page: scope.activePage,
+              pageId: h.ledger.idOf(scope.activePage) ?? pageId,
+              tabVisible,
+            }),
+            true,
+          );
+        }
+        const structured = classifyStructuredEvalError(err, {
+          pageId: h.ledger.idOf(scope.activePage) ?? pageId,
+          pageUrl: (() => {
+            try { return scope.activePage.url(); } catch { return undefined; }
+          })(),
+        });
+        if (structured) return textResult(structured, true);
+        throw err;
+      }
       let navTriggered =
         scope.outcome.navigated || scope.activePage.url() !== beforeUrl;
       if (
@@ -1318,7 +1384,12 @@ async function runBrowserToolBodyDispatch(
       if (destroyedErr !== undefined && !navTriggered) {
         throw destroyedErr;
       }
-      if (navTriggered && (destroyedErr !== undefined || value === undefined)) {
+      // S-3 修复：仅当文档上下文确实因跨文档导航被销毁（destroyedErr !== undefined）或显式 allowNavigation=true 且无返回值同步导航时才截断为 navigated；
+      // SPA history.pushState / router.push 软导航不销毁上下文，绝不劫持脚本返回值。
+      if (
+        (navTriggered && destroyedErr !== undefined) ||
+        (args.allowNavigation === true && navTriggered && value === undefined)
+      ) {
         if (scope.outcome.pageClosed || scope.activePage.isClosed()) {
           return textResult(
             L(
@@ -1330,17 +1401,22 @@ async function runBrowserToolBodyDispatch(
         }
         await h.refreshPageInfo(ref, scope.activePage);
         const title = await scope.activePage.title().catch(() => "");
+        const navPageId = h.ledger.idOf(scope.activePage) ?? pageId;
+        const cleanNavUrl = redactUrlForTool(scope.activePage.url());
         return textResult(
           await h.maybeAppendSnapshot(
             ref,
             scope.activePage,
             JSON.stringify({
               navigated: true,
-              url: scope.activePage.url(),
+              truncated: true,
+              reason: "navigation",
+              ...(navPageId ? { pageId: navPageId } : {}),
+              url: cleanNavUrl,
               title,
               message: L(
-                `脚本触发页面导航到 ${scope.activePage.url()}`,
-                `Script navigated page to ${scope.activePage.url()}`,
+                `脚本触发页面导航到 ${cleanNavUrl}`,
+                `Script navigated page to ${cleanNavUrl}`,
               ),
             }),
             args,
@@ -1350,6 +1426,9 @@ async function runBrowserToolBodyDispatch(
       if (scope.outcome.dialogOpen && value === undefined && !navTriggered && !destroyedErr) {
         return textResult(L("已执行脚本", "Executed script") + outcomeSuffix(scope));
       }
+      const activePageId = h.ledger.idOf(scope.activePage) ?? pageId;
+      const unserializable = unwrapUnserializableEvalResult(value, activePageId);
+      if (unserializable) return textResult(unserializable.json, true);
       const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
       const text = typeof normalized === "string" ? normalized : JSON.stringify(normalized ?? null);
       const formatted = formatEvalResultText(
@@ -1357,6 +1436,8 @@ async function runBrowserToolBodyDispatch(
         text,
         args.mode === "dom-probe",
         outcomeSuffix(scope),
+        undefined,
+        activePageId,
       );
       return textResult(
         await h.maybeAppendSnapshot(
@@ -1505,5 +1586,12 @@ export async function runBrowserToolBody(
     execution,
     expectedPage,
   );
-  return appendEnvironmentToErrorResult(result, actionPage);
+  const staleAfter =
+    signal?.aborted === true ||
+    (sessionEpoch !== undefined && h.sessionGate.epochOf(sessionId) !== sessionEpoch);
+  const currentPage = h.pages.get(sessionId)?.page;
+  const targetChanged = Boolean(actionPage && currentPage && currentPage !== actionPage);
+  return appendEnvironmentToErrorResult(result, actionPage, {
+    skip: staleAfter || targetChanged,
+  });
 }

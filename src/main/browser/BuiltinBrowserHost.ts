@@ -194,6 +194,15 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
     return this.webBrowser?.agentActivateTab(sessionId, tabId) ?? { ok: false, visible: false, popped: false };
   }
+
+  /** 读取该标签页最近一次截图的结构化诊断摘要。 */
+  agentCaptureDiagnostics(sessionId: string, tabId: string) {
+    return this.webBrowser?.agentCaptureDiagnostics(sessionId, tabId);
+  }
+  /** 读取当前会话标签页配额及最近一次新建失败诊断。 */
+  agentTabQuota(sessionId: string) {
+    return this.webBrowser?.agentTabQuota(sessionId);
+  }
   /** 活动 tab view bounds 非零判定（面板未展开 = renderer 惰性 = CDP 挂死，见
    *  WebBrowserService.agentViewReady）。 */
   agentViewReady(sessionId: string): boolean {
@@ -264,8 +273,8 @@ class WebBridgeBackend implements BuiltinBridgeBackend {
     return this.webBrowser.agentCdpOn(webContentsId, cb);
   }
 
-  getExecutionContexts(webContentsId: number) {
-    return this.webBrowser.agentGetExecutionContexts(webContentsId);
+  getExecutionContexts(webContentsId: number, targetSessionId?: string) {
+    return this.webBrowser.agentGetExecutionContexts(webContentsId, targetSessionId);
   }
 
   listOopifTargets(webContentsId: number) {

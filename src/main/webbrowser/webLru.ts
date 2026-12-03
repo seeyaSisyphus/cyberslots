@@ -40,12 +40,13 @@ export function pickLruVictim<T extends LruTab>(tabs: readonly T[], limit: numbe
 }
 
 /**
- * 组级 LRU 是否可销毁该组：**含任一 keepAlive tab 即受保护**（返回 false）。
+ * 组级 LRU 是否可销毁该组：**含任一 keepAlive tab 或存活（非冻结）agent tab 即受保护**（返回 false）。
  *
- * 语义：keepAlive 表达「用户要这个页面一直活着」，跨会话切换也不该连组销毁 ——
- * 否则「挂着 IM 收消息、切去写代码」正好把 IM 杀掉。用户想释放时手动休眠该 tab
- * （keepAlive → false），组失去保护后自然可被回收。
+ * 语义：
+ * - keepAlive 表达「用户要这个页面一直活着」，跨会话切换不连组销毁；
+ * - 存活 agent tab 表达「当前会话正处于自动化测试回合中」，跨会话切换绝不能连组销毁导致
+ *   agent 标签页与测试态中途丢失（agent tab 生命周期归会话回合，turnEnded/releaseSession 会主动回收）。
  */
 export function shouldEvictGroup(tabs: readonly LruTab[]): boolean {
-  return !tabs.some((t) => t.keepAlive);
+  return !tabs.some((t) => t.keepAlive || (!t.frozen && t.owner === 'agent'));
 }

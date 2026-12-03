@@ -20,8 +20,15 @@ import type { CDPSession, ElementHandle, Frame, Page } from "playwright-core";
 
 import { L, truncateMain } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
-import { fillBrowserSelector, resolveSelectorPoint, resolveUidObjectId } from "./browserDomTools";
+import {
+  SELECTOR_POINT_PROBE_FN,
+  fillBrowserSelector,
+  resolveSelectorPoint,
+  resolveUidObjectId,
+  selectorPointMessages,
+} from "./browserDomTools";
 import { BUDGET } from "./budget";
+import { invokePageFn, serializePageFnArgs, stripTrailingTriviaAndSemis, wrapUnserializableReturnJs } from "./pageEval";
 import type { PageRef } from "./pageRef";
 
 export type WaitState = "attached" | "visible" | "hidden" | "detached" | "stable";
@@ -132,21 +139,51 @@ async function findMatchingFrame(
   frames: readonly Frame[],
   main: Frame,
   selector: string,
-): Promise<{ found: boolean; frame?: Frame }> {
+): Promise<{ found: boolean; frame?: Frame; invalidCss?: boolean }> {
+  const probeFrame = async (f: Frame): Promise<{ hit: boolean; invalidCss?: boolean }> => {
+    try {
+      const res = await invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
+        f,
+        "(s) => { try { return { hit: !!document.querySelector(s) }; } catch (e) { return { hit: false, syntaxError: e?.name === 'SyntaxError' }; } }",
+        selector,
+      );
+      if (res === true || (typeof res === "object" && res !== null && res.hit === true)) {
+        return { hit: true };
+      }
+      if (typeof res === "object" && res !== null && res.syntaxError) {
+        if (typeof f.$ === "function") {
+          try {
+            const h = await f.$(selector);
+            if (h) {
+              await h.dispose?.().catch(() => undefined);
+              return { hit: true };
+            }
+            // f.$(selector) 返回 null 说明选择器语法合法但目标尚未挂载，不可误标 invalidCss 中断轮询
+            return { hit: false };
+          } catch {
+            return { hit: false, invalidCss: true };
+          }
+        }
+        return { hit: false, invalidCss: true };
+      }
+      return { hit: false };
+    } catch {
+      return { hit: false };
+    }
+  };
+  let sawInvalidCss = false;
   if (typeof main.evaluate === "function") {
-    const inMain = await main
-      .evaluate("(s) => !!document.querySelector(s)", selector)
-      .catch(() => false);
-    if (inMain) return { found: true, frame: undefined };
+    const r = await probeFrame(main);
+    if (r.hit) return { found: true, frame: undefined };
+    if (r.invalidCss) sawInvalidCss = true;
   }
   for (const f of frames) {
     if (f === main || typeof f.evaluate !== "function") continue;
-    const hit = await f
-      .evaluate("(s) => !!document.querySelector(s)", selector)
-      .catch(() => false);
-    if (hit) return { found: true, frame: f };
+    const r = await probeFrame(f);
+    if (r.hit) return { found: true, frame: f };
+    if (r.invalidCss) sawInvalidCss = true;
   }
-  return { found: false };
+  return { found: false, ...(sawInvalidCss ? { invalidCss: true } : {}) };
 }
 
 /** 根据选择器（显式 `>>` 链或多帧兜底）定位目标 Frame（主帧且无需切帧时返回 undefined）。 */
@@ -302,19 +339,20 @@ async function extractContentInFramesMulti(page: Page, selector: string): Promis
 }
 
 function evalExtractContent(target: Page | Frame, sel: string): Promise<unknown> {
-  return target.evaluate(
-    `([sel]) => {
+  return invokePageFn(
+    target,
+    `(sel) => {
       const root = sel ? document.querySelector(sel) : document.body;
       if (!root) return null;
       const clone = root.cloneNode(true);
       for (const el of clone.querySelectorAll('script,style,noscript,svg,path')) el.remove();
       return (clone.innerText || clone.textContent || '').replace(/\\r/g, '').replace(/\\n{3,}/g, '\\n\\n').trim();
     }`,
-    [sel],
+    sel,
   );
 }
 
-async function computeFrameViewportOffset(
+export async function computeFrameViewportOffset(
   page: Page,
   frame: Frame,
 ): Promise<{ x: number; y: number } | null> {
@@ -346,47 +384,31 @@ export async function resolveSelectorPointInFrames(
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
   if (!frame) return resolveSelectorPoint(page, leafSelector, offsetX, offsetY);
 
-  const errMsgs = {
-    notFound: L("未找到选择器元素", "Element not found for selector"),
-    hidden: L("目标元素不可见（display:none / visibility:hidden）", "Target element is hidden (display:none / visibility:hidden)"),
-    zeroSize: L("目标元素几何尺寸为 0（未渲染或已被折叠）", "Target element has zero size (not rendered or collapsed)"),
-    oxOutOfRange: L("offsetX 超出元素宽度范围", "offsetX is outside element width bounds"),
-    oyOutOfRange: L("offsetY 超出元素高度范围", "offsetY is outside element height bounds"),
-  };
+  const errMsgs = selectorPointMessages();
   // 先在子帧内执行相同的可见性、scrollIntoView 与 offset 边界校验
-  const local = (await frame.evaluate(
-    `(([sel, ox, oy, msgs]) => {
-      const el = document.querySelector(sel);
-      if (!el) return { error: msgs.notFound };
-      const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') {
-        return { error: msgs.hidden };
-      }
-      try {
-        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-      } catch {
-        el.scrollIntoView(false);
-      }
-      const r = el.getBoundingClientRect();
-      if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
-        return { error: msgs.zeroSize };
-      }
-      if (typeof ox === 'number' && (!Number.isFinite(ox) || ox < 0 || ox > r.width)) {
-        return { error: msgs.oxOutOfRange };
-      }
-      if (typeof oy === 'number' && (!Number.isFinite(oy) || oy < 0 || oy > r.height)) {
-        return { error: msgs.oyOutOfRange };
-      }
-      const relX = typeof ox === 'number' ? ox : r.width / 2;
-      const relY = typeof oy === 'number' ? oy : r.height / 2;
-      return { localX: r.left + relX, localY: r.top + relY, relX, relY, width: r.width, height: r.height };
-    })`,
-    [leafSelector, offsetX ?? null, offsetY ?? null, errMsgs],
+  const local = (await invokePageFn<{
+    localX?: number;
+    localY?: number;
+    relX?: number;
+    relY?: number;
+    chosenIndex?: number;
+    width?: number;
+    height?: number;
+    error?: string;
+  } | null>(
+    frame,
+    SELECTOR_POINT_PROBE_FN,
+    leafSelector,
+    offsetX ?? null,
+    offsetY ?? null,
+    errMsgs,
+    true,
   )) as {
     localX?: number;
     localY?: number;
     relX?: number;
     relY?: number;
+    chosenIndex?: number;
     width?: number;
     height?: number;
     error?: string;
@@ -396,10 +418,25 @@ export async function resolveSelectorPointInFrames(
   if (typeof local.error === "string") return { error: local.error };
   if (typeof local.localX !== "number" || typeof local.localY !== "number") return undefined;
 
-  let handle: ElementHandle | null = null;
+  const handles: ElementHandle[] = [];
   let absX: number | undefined;
   let absY: number | undefined;
-  if (typeof frame.$ === "function") {
+  if (typeof frame.$$ === "function" && typeof local.chosenIndex === "number") {
+    try {
+      handles.push(...(await frame.$$(leafSelector)));
+      const picked = handles[local.chosenIndex];
+      const box = picked ? await picked.boundingBox() : null;
+      if (box && box.width > 0 && box.height > 0) {
+        absX = box.x + (local.relX ?? box.width / 2);
+        absY = box.y + (local.relY ?? box.height / 2);
+      }
+    } catch {
+      /* 使用祖先 frame 坐标回退 */
+    } finally {
+      await Promise.all(handles.map((h) => h.dispose?.().catch(() => undefined)));
+    }
+  } else if (typeof frame.$ === "function") {
+    let handle: ElementHandle | null = null;
     try {
       handle = await frame.$(leafSelector);
       const box = handle ? await handle.boundingBox() : null;
@@ -460,37 +497,38 @@ async function runStableCheck(
     zeroSize: L("目标元素在稳定检查期间尺寸变为 0", "Target element became zero-sized during stability check"),
     unstable: L("元素位置/尺寸在预算时间内持续变化，未稳定", "Element position/size kept changing until timeout"),
   };
-  const settled = (await target
-    .evaluate(
-      `async ([sel, ms, m]) => {
-        const deadline = Date.now() + Math.min(ms, 2000);
-        let prev = '';
-        let streak = 0;
-        while (Date.now() < deadline) {
-          const el = document.querySelector(sel);
-          if (!el) return { stable: false, reason: m.detached };
-          const r = el.getBoundingClientRect();
-          if (!r || r.width <= 0 || r.height <= 0) {
-            return { stable: false, reason: m.zeroSize };
-          }
-          const cur = [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 10) / 10).join(',');
-          if (prev && cur === prev) {
-            streak++;
-            if (streak >= 2) return { stable: true };
-          } else {
-            streak = 0;
-            prev = cur;
-          }
-          await new Promise((r) => setTimeout(r, 50));
+  const settled = (await invokePageFn<{ stable?: boolean; reason?: string } | null>(
+    target,
+    `async (sel, ms, m) => {
+      const deadline = Date.now() + Math.min(ms, 2000);
+      let prev = '';
+      let streak = 0;
+      while (Date.now() < deadline) {
+        const el = document.querySelector(sel);
+        if (!el) return { stable: false, reason: m.detached };
+        const r = el.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0) {
+          return { stable: false, reason: m.zeroSize };
         }
-        return { stable: false, reason: m.unstable };
-      }`,
-      [leafSelector, timeoutMs, msgs],
-    )
-    .catch(() => ({
-      stable: false,
-      reason: L("元素稳定性检查脚本执行失败", "Element stability check script failed"),
-    }))) as
+        const cur = [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 10) / 10).join(',');
+        if (prev && cur === prev) {
+          streak++;
+          if (streak >= 2) return { stable: true };
+        } else {
+          streak = 0;
+          prev = cur;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return { stable: false, reason: m.unstable };
+    }`,
+    leafSelector,
+    timeoutMs,
+    msgs,
+  ).catch(() => ({
+    stable: false,
+    reason: L("元素稳定性检查脚本执行失败", "Element stability check script failed"),
+  }))) as
     | { stable?: boolean; reason?: string }
     | null
     | undefined;
@@ -540,7 +578,7 @@ async function resolveTargetFrameDuringWait(
   while (true) {
     const match = await findMatchingFrame(pageFrames(page), main, selector);
     if (match.found) return { frame: match.frame, leafSelector: selector };
-    if (Date.now() >= deadline) {
+    if (match.invalidCss || Date.now() >= deadline) {
       return { frame: undefined, leafSelector: selector };
     }
     await sleep(50);
@@ -560,21 +598,21 @@ export async function waitForSelectorInFrames(
 
   if (state === "visible" || state === "stable") {
     const probeSel = parts.length === 1 ? selector : "";
-    let probe = (await page
-      .evaluate(
-        "(sel) => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, attached: sel ? !!document.querySelector(sel) : false })",
-        probeSel,
-      )
-      .catch(() => null)) as { innerWidth?: number; innerHeight?: number; attached?: boolean } | null;
+    const vpProbeFn =
+      "(sel) => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, attached: sel ? !!document.querySelector(sel) : false })";
+    let probe = (await invokePageFn<{ innerWidth?: number; innerHeight?: number; attached?: boolean } | null>(
+      page,
+      vpProbeFn,
+      probeSel,
+    ).catch(() => null)) as { innerWidth?: number; innerHeight?: number; attached?: boolean } | null;
     if (probe && typeof probe === "object" && probe.innerWidth === 0) {
       healZeroViewport();
       await sleep(100);
-      probe = (await page
-        .evaluate(
-          "(sel) => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, attached: sel ? !!document.querySelector(sel) : false })",
-          probeSel,
-        )
-        .catch(() => probe)) as { innerWidth?: number; innerHeight?: number; attached?: boolean } | null;
+      probe = (await invokePageFn<{ innerWidth?: number; innerHeight?: number; attached?: boolean } | null>(
+        page,
+        vpProbeFn,
+        probeSel,
+      ).catch(() => probe)) as { innerWidth?: number; innerHeight?: number; attached?: boolean } | null;
     }
     if (probe && typeof probe === "object" && probe.innerWidth === 0) {
       return {
@@ -610,7 +648,7 @@ export async function waitForSelectorInFrames(
   const target = frame ?? page;
   await target.waitForSelector(leafSelector, { state: waitState, timeout: remaining });
   if (state === "stable") {
-    const s = await runStableCheck(target, leafSelector, Math.max(100, timeoutMs - (Date.now() - start)));
+    const s = await runStableCheck(target, leafSelector, Math.max(250, timeoutMs - (Date.now() - start)));
     if (!s.stable) {
       return {
         ok: false,
@@ -626,7 +664,7 @@ export async function waitForSelectorInFrames(
 }
 
 function cleanScriptSource(script: string): string {
-  return script.trim().replace(/;+\s*$/, "");
+  return stripTrailingTriviaAndSemis(script);
 }
 
 function formatCdpException(exceptionDetails: unknown): string {
@@ -686,14 +724,16 @@ export async function evaluateWithArgs(
     }
 
     const cleaned = cleanScriptSource(script);
+    const guardBody = wrapUnserializableReturnJs("__csVal");
     if (resolvedObjectIds.length > 0) {
       const res = (await withTimeout(
         cdp.send("Runtime.callFunctionOn", {
           objectId: resolvedObjectIds[0]!,
           arguments: callArgs,
           functionDeclaration: `async function(...__args) {
-            const __fn = (${cleaned});
-            return typeof __fn === "function" ? await __fn(...__args) : __fn;
+            const __fn = (${cleaned}\n);
+            const __csVal = typeof __fn === "function" ? await __fn(...__args) : await __fn;
+            ${guardBody}
           }`,
           awaitPromise: true,
           returnByValue: true,
@@ -707,12 +747,13 @@ export async function evaluateWithArgs(
       return res?.result?.value;
     }
 
-    const serialized = args.map((v) => JSON.stringify(v)).join(", ");
+    const serialized = serializePageFnArgs(args);
     const res = (await withTimeout(
       cdp.send("Runtime.evaluate", {
         expression: `(async (...__args) => {
-          const __fn = (${cleaned});
-          return typeof __fn === "function" ? await __fn(...__args) : __fn;
+          const __fn = (${cleaned}\n);
+          const __csVal = typeof __fn === "function" ? await __fn(...__args) : await __fn;
+          ${guardBody}
         })(${serialized})`,
         awaitPromise: true,
         returnByValue: true,
@@ -728,12 +769,15 @@ export async function evaluateWithArgs(
     }
     // 兼容未罐装 Runtime.evaluate 的轻量测试桩
     return withTimeout(
-      page.evaluate(
-        `(([fnSrc, fnArgs]) => {
-          const fn = (0, eval)(\`(\${fnSrc})\`);
-          return typeof fn === 'function' ? fn(...fnArgs) : fn;
-        })`,
-        [cleaned, [...args]],
+      invokePageFn(
+        page,
+        `async (fnSrc, fnArgs) => {
+          const fn = (0, eval)(\`(\${fnSrc}\\n)\`);
+          const __csVal = typeof fn === 'function' ? await fn(...fnArgs) : await fn;
+          ${guardBody}
+        }`,
+        cleaned,
+        [...args],
       ),
       timeoutMs,
       timeoutText,
@@ -747,17 +791,30 @@ export async function evaluateWithArgs(
   }
 }
 
+export const INIT_SCRIPT_MAX_BYTES = 65_536;
+
 /** `navigate_page` / `reload` 缓存绕过与一次性 initScript 作用域包裹（finally 全量还原）。 */
 export async function withNavEnhancements<T>(
   getCdp: (ref: PageRef, page: Page) => Promise<CDPSession>,
   ref: PageRef,
   page: Page,
-  opts: { ignoreCache?: boolean; initScript?: string },
+  opts: { ignoreCache?: boolean; initScript?: string; initMarkerKey?: string; initMarkerValue?: string },
   runNav: () => Promise<T>,
 ): Promise<T> {
   const wantIgnoreCache = opts.ignoreCache === true;
   const initScript =
     typeof opts.initScript === "string" && opts.initScript.trim() ? opts.initScript : undefined;
+  if (initScript) {
+    const byteLen = Buffer.byteLength(initScript, "utf8");
+    if (byteLen > INIT_SCRIPT_MAX_BYTES) {
+      throw new Error(
+        L(
+          `INIT_SCRIPT_TOO_LARGE: initScript 体积为 ${byteLen} 字节，超过上限 ${INIT_SCRIPT_MAX_BYTES} 字节（过大脚本会导致 CDP/data URL Base64 解码失败）；请精简或拆分为按需页面注入`,
+          `INIT_SCRIPT_TOO_LARGE: initScript size is ${byteLen} bytes, exceeding the ${INIT_SCRIPT_MAX_BYTES}-byte limit (oversized scripts trigger CDP data-URL Base64 errors); shrink or inject via evaluate_script instead`,
+        ),
+      );
+    }
+  }
   if (!wantIgnoreCache && !initScript) return runNav();
 
   const cdp = await getCdp(ref, page);
@@ -771,8 +828,11 @@ export async function withNavEnhancements<T>(
     }
     if (initScript) {
       await cdp.send("Page.enable").catch(() => undefined);
+      const source = opts.initMarkerKey
+        ? `${initScript}\n;try { globalThis[${JSON.stringify(opts.initMarkerKey)}] = ${JSON.stringify(opts.initMarkerValue ?? "1")}; } catch {}`
+        : initScript;
       const reg = (await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: initScript,
+        source,
       })) as { identifier?: string } | undefined;
       scriptId = typeof reg?.identifier === "string" ? reg.identifier : undefined;
     }
