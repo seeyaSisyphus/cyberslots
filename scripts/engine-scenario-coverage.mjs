@@ -802,8 +802,9 @@ export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
   }),
   antigravity: Object.freeze({
     kind: 'closed-source',
-    changelogUrl: 'https://antigravity.google/docs/changelog',
-    changelogNote: '重点查阅 Antigravity CLI / ACP 相关版本更新条目',
+    changelogUrl: 'https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md',
+    changelogNote:
+      '以 Google Antigravity 官方 GitHub 仓库 CHANGELOG.md（及 https://github.com/google-antigravity/antigravity-cli/releases ）为准，重点查阅 Antigravity CLI / ACP 相关版本更新条目；本地 agy 交互界面亦可输 /changelog',
     cliProbes: Object.freeze([
       'agy --help / agy acp --help',
       'ACP initialize 握手（agentCapabilities / promptCapabilities / configOptions / availableModels）',

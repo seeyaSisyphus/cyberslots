@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-12-03 追加（引擎升级 `S1b` 上游核查来源改判 —— antigravity 从官网文档页切到官方 GitHub 仓库 `CHANGELOG.md` / Releases，详见 [index.md](index.md) 同日条目与 [04-features/04-346-engine-upgrade-loop-evidence-and-certification.md](04-features/04-346-engine-upgrade-loop-evidence-and-certification.md) §九）**：用户诉求「engine-upgrade skill 的 antigravity changelog 改成从 github 获取」。
+> - **① 判据：功能设计遗漏** —— `S1b` 要求「截取 `<oldVer>` 与 `<newVer>` 之间的全部变更条目」，但 `UPSTREAM_AUDIT_SOURCES.antigravity.changelogUrl` 指向的是官网文档页（非逐版本发布流水），`changelogNote` 也只有「重点查阅 Antigravity CLI / ACP 条目」一句 —— Class-A 按表抓取会落到没有逐版本条目的页面上，增量核查没有可读输入。
+> - **② 改法（三处同步）** —— `scripts/engine-scenario-coverage.mjs` 的 `UPSTREAM_AUDIT_SOURCES.antigravity`：`changelogUrl` → 官方仓库 `google-antigravity/antigravity-cli` 的 `CHANGELOG.md`，`changelogNote` 补明「官方 GitHub `CHANGELOG.md`（及 Releases）为准 …；本地 `agy` 亦可输 `/changelog`」；`.agents/skills/engine-upgrade/references/promotion-internals.md` §1.5 来源总表同行同步；`scripts/engine-doctor.mjs --selftest` 的 `antigravity --capability-audit` 断言改指 GitHub 链接。`claude` 与六条开源引擎条目未动。
+> - **③ 验证** —— `npm run engine:doctor -- --capability-audit --engine antigravity` 实跑已输出新地址与说明；`engine-scenario-coverage --selftest`（8 引擎覆盖 / HTTPS / 无绝对路径）与 `engine-doctor --selftest` 全绿；`npm run typecheck` 四段 exit 0、`verify:artifacts` 通过。无 UI 面，无需真机实测；按契约 417 **未跑全量**。
+> - **④ 行为口诀** —— **「核查渠道要指到逐版本的发布流水，不是指到官网首页 —— 闭源引擎的 changelog 真源错了，S1b 就等于没有增量输入」**。
+>
+> 最后更新：2026-12-03（**引擎升级 `S1b` 上游核查来源改判** —— 判据属功能设计遗漏（核查渠道只按「官网文档页」规划）。`UPSTREAM_AUDIT_SOURCES.antigravity` 的 `changelogUrl` / `changelogNote` 改指官方 GitHub 仓库 `CHANGELOG.md` + Releases，skill §1.5 表与 `engine-doctor --selftest` 断言同步；实跑输出新地址、`--selftest` 全绿、`typecheck` 四段 exit 0、`verify:artifacts` 通过，按契约 417 未跑全量）
+
 > 🆕 **2026-12-03 追加（引擎升级进度行的速率不再吐浮点长尾 —— 共享真源 `fmtBytes` 的 <1KB 档补小数精度上限，最多两位，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 末节）**：用户附设置 › 引擎更新截图报「网速没必要这么多小数点位吧，最多两位」—— npm 通道行挂着 `14.010507880910684 B/s`。
 > - **① 判据：功能设计遗漏补齐** —— `@shared/format` 的 `fmtBytes` 自建立起只有一条口径：KB/MB/GB 一位小数、**<1KB 原值直出**。这条口径是按「字节计数天然是整数」规划的（文件大小 / 存储占用 / 预览体积 / WebSocket 帧大小），从未规划**速率**这类 `bytes / elapsed` 除值的小数位数上限，于是同一行「npm 活动 7.2 KB」旁边被挂出 15 位小数的 `/s`。属「格式化真源只规划了整数字节、漏了小数输入」的功能设计遗漏（与 2026-11-13 `fmtSeconds` 亚秒精度补齐同源、同文件）。
 > - **② 改法（`src/shared/format.ts` 唯一一处）** —— `<1KB` 档拆两路：**整数原值直出**（`512 B` / `999 B` 逐字节不变，文件体积与存储读数零漂移）；**小数四舍五入到两位并去尾零**（`14.010507880910684` → `14.01`、`7.2` → `7.2`），正值下限 `0.01` 不归零（与 `fmtSeconds` 的正下限同口径）。因为改在共享真源，设置页速率、直连下载「已下 / 总量」、文件预览、存储占用、浏览器帧大小等全部消费点自动继承同一精度。

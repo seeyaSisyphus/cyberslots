@@ -105,7 +105,7 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 
 ## 七、2026-11-25 追加：`S1b` 未支持 / 降级能力复查与上游变更核查双通道（与 §4.5 / §4.12 的 steer 重构同批）
 
-**用户诉求**：「engine upgrade、engine onboard 两个 skill 需要更新吗？upgrade 的 skill 里希望增加引擎大版本更新时检查之前未支持的功能有无变化」，并进一步给定核查渠道口径：「开源引擎可以搜索本机已经 clone 的仓库源码，pull 源码看变更；非开源的可以去找官方 changelog（agy 是 `antigravity.google/docs/changelog`，claude code 是 `anthropics/claude-code` 的 `CHANGELOG.md`）」。
+**用户诉求**：「engine upgrade、engine onboard 两个 skill 需要更新吗？upgrade 的 skill 里希望增加引擎大版本更新时检查之前未支持的功能有无变化」，并进一步给定核查渠道口径：「开源引擎可以搜索本机已经 clone 的仓库源码，pull 源码看变更；非开源的可以去找官方 changelog（agy 是 `antigravity.google/docs/changelog`，claude code 是 `anthropics/claude-code` 的 `CHANGELOG.md`）」。**注**：`agy` 这条渠道口径已于 2026-12-03 改判为官方 GitHub 仓库的 `CHANGELOG.md`（详见 §九，下表已按最新代码更新）。
 
 **判据：功能设计遗漏（工序缺了一整个环节）**。升级闭环此前只对**已支持面**做回归 —— `engine-doctor` 只重录既有场景、`engine-scenario-coverage` 只追踪 `native` 面缺口；而此前标成 `unsupported` / `emulated` / `waived` / `unrecordable` 的能力在上游解锁后**没有任何回头检查入口**。于是「上游早就给了、理由却还写着『上游协议无此能力』」这类失真会永久残留（Kimi 2.7.2 的 `background` 提问、Kimi 2.7.3 的 Goal 原地改写都是这么被漏掉的）。两个 skill 也同步滞后于代码：仍写 `K1–K7` / 「九项旁路守卫」、共享件表缺 `@shared/interactionPolicy` 与 `@shared/steerPolicy`。
 
@@ -146,7 +146,7 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 | 开源 | `opencode` | `../engines/opencode-v2`，tag `v<ver>` | `packages/{protocol,session,schema}` |
 | 开源 | `pi` | `../engines/pi`，tag `v<ver>` | `packages/coding-agent/{src,schemas}` |
 | 开源 | `dsh` | `../deepseek-harness`，tag `dsh-v<ver>` | `packages/{web,api,acp,session,interaction,subagent,plan,mcp}` |
-| 闭源 | `antigravity` | 官方 changelog：`antigravity.google/docs/changelog` | Antigravity CLI / ACP 条目 + `agy --help` 与 `initialize` 握手（`agentCapabilities` / `promptCapabilities` / `configOptions`） |
+| 闭源 | `antigravity` | 官方仓库 `CHANGELOG.md`（`google-antigravity/antigravity-cli`，辅以同仓 Releases 与本地 `agy` 的 `/changelog`） | Antigravity CLI / ACP 条目 + `agy --help` 与 `initialize` 握手（`agentCapabilities` / `promptCapabilities` / `configOptions`） |
 | 闭源 | `claude` | 官方 `CHANGELOG.md`（`anthropics/claude-code`） | `claude --help` 与 `system/init` 握手（`capabilities` / `tools` / `slash_commands` / `skills`）；**严禁**把第三方非官方镜像仓当官方真值 |
 
 **开源安全拉取纪律**：先 `git status` 确认干净 → `git -C <repo> fetch --tags --prune`（干净时才 `pull --ff-only`）→ `git log --oneline <oldTag>..<newTag>` + `git diff --stat <oldTag>..<newTag> -- <focusPaths>` → 按 S1b 缺口关键词在 diff 里检索。**只读**，绝不在上游仓改写 / reset / commit。
@@ -179,4 +179,31 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 - **为什么不每版都适配**：认证是精确版本白名单，上游 patch 频率远高于本程序的录制与发版频率；把认证当用户闸门必然制造「点确认 → 被拦 → 再点仍要升级」的告警疲劳。回归基线仍在升级前后按需重录，只是不再阻塞日常升级。
 - **兜底链路**：高于实测基线运行自动开 `FlightRecorder` 内存环形缓冲；真出现协议漂移由 `compatAudit`（侧栏黄点 / 诊断卡 / 去重 Toast）暴露；用户可一键回退到「上次升级前版本」或「最近实测基线」（npm 精确装旧版，原生走同目录 `.bak` 独立副本恢复），目标一律由主进程重算，不接受渲染层传入的命令或路径。
 - **仍生效的硬约束**：晋级唯一写口仍是 `engine-evidence` 的 `promote`（先归档旧 live 再写新 live、重算 sha、追加台账）；装后闸 `uncertified-after-install` / `version-unreadable` 仍保留给显式 enforce 调用方；`engineCertification.snapshots` 与 `engineMinSupported.guard` 不动。
+
+## 九、2026-12-03 追加：`S1b` 上游核查来源改判 —— antigravity 的 changelog 真源迁到官方 GitHub 仓库
+
+**用户诉求**：「engine-upgrade skill 的 antigravity changelog 改成从 github 获取」。
+
+**判据：功能设计遗漏（核查渠道只按「官网文档页」规划，漏了「逐版本发布事实源」这条口径）**。`S1b` 的工序要求是「截取 `<oldVer>` 与 `<newVer>` 之间的全部变更条目」（见 §七 ④ 与 `promotion-internals.md` §1.5），但 `UPSTREAM_AUDIT_SOURCES.antigravity.changelogUrl` 自建立起指向的是官网文档页，`changelogNote` 也只有「重点查阅 Antigravity CLI / ACP 相关版本更新条目」一句。于是 Class-A 阶段按这张表抓取，落在一个**没有逐版本条目的页面**上 —— 所谓「按版本增量核查」实际没有可读的增量输入。属「核查渠道只规划了『有个官网页面』，未规划『能逐版本对齐的事实源』」。
+
+**改法（单一真源 → skill 表格 → 自检断言，三处同步）**：
+
+| 位置 | 改动 |
+| --- | --- |
+| `scripts/engine-scenario-coverage.mjs` 的 `UPSTREAM_AUDIT_SOURCES.antigravity`（单一真源） | `changelogUrl` 改为 `https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md`；`changelogNote` 补明「以 Google Antigravity 官方 GitHub 仓库 `CHANGELOG.md`（及 Releases）为准，重点查阅 Antigravity CLI / ACP 相关版本更新条目；本地 `agy` 交互界面亦可输 `/changelog`」 |
+| `.agents/skills/engine-upgrade/references/promotion-internals.md` §1.5 上游来源总表 | `antigravity` 同一行同步为官方仓库 `CHANGELOG.md`（辅以同仓 Releases 与本地 `/changelog`）；`claude` 行（Anthropic 官方 `CHANGELOG.md`）与六条开源引擎条目不涉及、未动 |
+| `scripts/engine-doctor.mjs --selftest` | `antigravity --capability-audit` 的断言从旧官网地址改指 GitHub 链接，防止真源被静默退回旧地址 |
+
+**未变的口径**：仍只认**官方**发布物（官方仓库的 `CHANGELOG.md` / Releases、本地 `agy` 交互界面的 `/changelog`），第三方非官方镜像仓照旧禁止当作官方真值；`cliProbes`（`agy --help` / `agy acp --help` / `initialize` 握手）与 `sideChannels`（`antigravity.subagent.brain` brain 旁路）不受影响。
+
+**验证**：
+
+- `npm run engine:doctor -- --capability-audit --engine antigravity` 实跑输出 `官方 Changelog：https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md` 与新的核查说明（`--capability-audit` 与 `report.md` 的 `## 未支持/降级能力复查清单（S1b）` 走同一渲染函数，自动继承）。
+- `node scripts/engine-scenario-coverage.mjs --selftest`（8 引擎来源覆盖、闭源 `changelogUrl` 必须 HTTPS、无本机绝对路径）与 `node scripts/engine-doctor.mjs --selftest` 全绿。
+- `npm run typecheck`（node / web 含全链静态守卫 / mobile / tests 四段）exit 0、`npm run verify:artifacts` 通过。按契约 417 **未跑全量**。改动只影响 `--capability-audit` 与 `report.md` 的 URL / 说明文字，无 UI 交互面，无需真机实测。
+
+**关键文件**：`scripts/engine-scenario-coverage.mjs`、`scripts/engine-doctor.mjs`、`.agents/skills/engine-upgrade/references/promotion-internals.md`。
+
+**行为口诀**：**「核查渠道要指到逐版本的发布流水，不是指到官网首页 —— 闭源引擎的 changelog 真源错了，S1b 就等于没有增量输入」**。
+
 

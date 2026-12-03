@@ -44,7 +44,7 @@
 | `opencode` | 开源 | `../engines/opencode-v2`（`anomalyco/opencode`） | `v<ver>` | `packages/protocol`、`packages/server`、`packages/sdk`、`packages/schema`、`CHANGELOG.md` |
 | `pi` | 开源 | `../engines/pi`（`earendil-works/pi`） | `v<ver>` | `packages/coding-agent/src/modes`、`packages/coding-agent/src/extensions`、`packages/coding-agent/schemas`、`packages/agent` |
 | `dsh` | 开源 | `../deepseek-harness`（`deepseek-ai/deepseek-harness`） | `dsh-v<ver>` | `packages/web`、`packages/api`、`packages/acp`、`packages/session`、`packages/interaction`、`packages/subagent`、`packages/plan`、`packages/mcp` |
-| `antigravity` | 非开源 | `https://antigravity.google/docs/changelog`（关注 **Antigravity CLI** / ACP 条目） | — | `agy --help`、`agy acp --help`、ACP `initialize` 握手返回（`agentCapabilities` / `promptCapabilities` / `configOptions` / `availableModels`） |
+| `antigravity` | 非开源 | `https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md`（辅以 `https://github.com/google-antigravity/antigravity-cli/releases`，关注 **Antigravity CLI** / ACP 条目；本地 `agy` 交互界面亦可输 `/changelog`） | — | `agy --help`、`agy acp --help`、ACP `initialize` 握手返回（`agentCapabilities` / `promptCapabilities` / `configOptions` / `availableModels`） |
 | `claude` | 非开源 | `https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md` | — | `claude --help`、stream-json `system/init` 握手帧（`capabilities` / `tools` / `slash_commands` / `skills` / `permissionMode`）；**禁采信本机第三方非官方镜像仓** |
 
 ### 开源引擎安全拉取与检索纪律（`[Class-A]` 只读执行）
