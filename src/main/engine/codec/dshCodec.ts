@@ -143,7 +143,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
@@ -705,6 +705,23 @@ export interface DshCardImageRef {
  * 失败一律返回 reason（**不抛**）：工具结果里的一张坏图不该打死整个回合 —— 调用方
  * 如实降级（卡照常出文字）并记账。
  */
+function classifyDshImageErrno(err: unknown, targetPath: string): 'missing' | 'read-failed' {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code !== 'ENOENT') return 'read-failed';
+  if (process.platform === 'win32') {
+    let dir = dirname(targetPath);
+    while (dir && dir !== dirname(dir)) {
+      try {
+        return statSync(dir).isDirectory() ? 'missing' : 'read-failed';
+      } catch (dirErr) {
+        if ((dirErr as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return 'read-failed';
+        dir = dirname(dir);
+      }
+    }
+  }
+  return 'missing';
+}
+
 export function dshImageRefToDataUrl(
   home: string,
   ref: DshCardImageRef,
@@ -720,8 +737,7 @@ export function dshImageRefToDataUrl(
     // 没有这个实体」，`EACCES`/`ELOOP`/`ENOTDIR` 等属**读失败** —— 两者都如实降级并
     // 记账，但审计口径不许混（另两处二分：命令目录 `parseCommandList`、插件清单
     // `parseBundleList`）。
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    return { ok: false, reason: code === 'ENOENT' ? 'missing' : 'read-failed' };
+    return { ok: false, reason: classifyDshImageErrno(err, path) };
   }
   if (size > DSH_CARD_IMAGE_MAX_BYTES) return { ok: false, reason: 'too-large' };
   let bytes: Buffer;
@@ -730,8 +746,7 @@ export function dshImageRefToDataUrl(
   } catch (err) {
     // 与 `statSync` 同源分流（对抗审核 nit 收口）：`stat` 之后实体被删 → `ENOENT`，
     // 语义同样是「确实没有」；其余 errno 才是读失败。两者都不入台账缓存。
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    return { ok: false, reason: code === 'ENOENT' ? 'missing' : 'read-failed' };
+    return { ok: false, reason: classifyDshImageErrno(err, path) };
   }
   // `stat` 与 `read` 之间实体仍可能被替换/增长（TOCTOU，对抗审核 nit）：按**真实读到的
   // 字节数**再判一次闸门，否则「先 stat 判大小」只挡住了 stat 那一刻的小实体。
