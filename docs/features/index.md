@@ -1,3 +1,5 @@
+# CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
+
 > 🆕 **2026-12-03 追加（SideChat 文件魔法贴 / 链接 / 编辑卡 / 网页点击打开宿主面板 + 切 tab 滚动保活，详见 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 末节、[04-features/04-07-dock-panels.md](04-features/04-07-dock-panels.md) 末条与 [00-changelog.md](00-changelog.md) 同日条目 · 新增契约 762）**：用户附 Sidechat 面板截图（箭头指向 AI 回复里的 `liulanqi.md` 魔法贴）报「sidechat 里的文件魔法贴说着点击可以打开，实际是不能打开的」，并选定 **A1**：打通到宿主 RightDock 预览面板，而不是把 Tip 删掉。
 > - **① 判据：功能设计遗漏（补齐入口消费方，非纯代码 bug）** —— 右侧面板信号（`pendingFilePreview` / `pendingChangePreview` / `webOpenInPanel`）自建立起只按「主会话自己发、自己消费」规划：`SideChatPanel` 把**分支自己的 `sessionId`** 传给 `MessageList`，点击后信号写进 `pendingFilePreview[sideId]`，而全桌面只有主会话 `ChatView` / `WorkspacePanel` 消费 `pendingFilePreview[parentId]`（`RightDock` 里 SideChat 面板与 files / web tab 同级，分支本身没有独立面板）⇒ 分支侧没有任何消费者，点击静默无反应，`EditCard` / `ReviewCard` / `webOpenInPanel` 三条同源链路同样失效。同轮一并收口两处同族遗漏：`ReviewCard` 的 `file:line` 转文件预览丢行号；分支 worktree 文件在宿主预览里点**二级相对链接**按父会话根判归属（丢分支解析上下文）。
 > - **② 宿主路由单一判据（`src/renderer/src/store/chatStoreHelpers.ts`）** —— 新增 `resolveRightDockHostSessionId(sessions, sessionId)`（仅 `sidechat && parentId` 且父会话在台账内才路由宿主，普通 fork / 孤儿分支不误路由）与 `isSidechatRouteAlive()`（异步落地前复核分支与宿主都还在）。
@@ -12,8 +14,6 @@
 > - **⑪ 行为口诀** —— **「分支没有自己的面板 —— 点出来的东西一律送到宿主那张 tab 上；送过去的信号必须带着『我是从哪个分支来的』，否则文档里的二级链接就断了源头；删分支只回收它独占的路径，别人的预览一根手指都别碰」**。
 >
 > 最后更新：2026-12-03（**SideChat → 宿主 RightDock 面板路由打通与切 tab 滚动保活** —— 判据属功能设计遗漏（面板信号只按主会话自发自消规划，分支侧无消费者）。新增 `resolveRightDockHostSessionId` / `isSidechatRouteAlive` / `cleanupDeletedSidechatHostArtifacts` / 共享 `createScrollPositionCache`；`requestFilePreview` 用分支解析、落宿主并带 `sourceSessionId`，`requestChangePreview` 增 `line` 并转文件预览 + 失败 Toast，`webOpenInPanel` 路由宿主并收敛关闭竞态；`FilePreview.linkSessionId` 贯到 `MdSelectionArea` 让 worktree 二级链接与 `Alt+` 打开沿用分支根；删除分支按严格根匹配回收 pending / 视图 / 快照 / `file://` 页签；`useStickToBottom` 恢复改 layout 首写 + 值对账（契约 220）；`PlanDocCard` 在侧分支改弹窗预览；定向 26 文件 246 例全绿、`typecheck` web / mobile / tests exit 0、`oxlint` 0/0，按契约 417 未跑全量，真机**待用户实测**；新增契约 762）
-
-# CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
 > 🆕 **2026-12-03 追加（双端未读金点判定单一真源 + 折叠尾段未读透出 —— 手机端折叠位置组不再误亮金点 · 「展开更多（剩余）」按钮就地报隐藏未读 · 桌面侧栏同步收口，详见 [04-features/04-369-dual-end-unread-dot-single-source-and-collapsed-tail-indicator.md](04-features/04-369-dual-end-unread-dot-single-source-and-collapsed-tail-indicator.md) 与 [00-changelog.md](00-changelog.md) 同日条目 · 新增契约 761）**：用户附手机端首页截图提问「CyberSlots 也没有未读，为何折叠后右侧有小黄点」——`cyberslots` 组折叠态亮着品牌金未读点，展开后组内卡片一个未读点都没有；随后要求「处理好」。
 > - **① 判据：功能设计遗漏（同一交互多入口只规划了一条 + 折叠尾段未规划可见性），不是纯代码 bug** —— 同一枚未读金点被四处各写一份判据：手机端卡片（`SessionCard`）压了「非忙 / 非 `awaiting` / 非后台挂起 / 非赛马等待决策」四道；手机端折叠组头（`PositionGroupHeader`）只判 `s.unread && s.updatedAt > locallyRead`；桌面侧栏行（`RowIndicator`）与折叠摘要（`CollapsedSummary`）只判裸 `meta.unread`。主进程开始新一轮回合时不清 `meta.unread`（重启恢复还按 `meta.unread || wasActive` 置真），于是运行中残留未读在卡片侧被压住、在组头侧照常点亮 —— 「展开没有、折叠有」。另：组内超出 `GROUP_VISIBLE_DEFAULT = 7` 棵后，第 8 条起的未读既不参与任何可见信号，也未透出到分页按钮。
