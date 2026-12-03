@@ -4486,6 +4486,17 @@
         "src/renderer/src/components/workspace/FilePreviewPanels.tsx",
         "mobile/src/components/workspace/FilePreviewView.tsx"
       ]
+    },
+    "770": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/xagentCardEngine.test.ts",
+        "mobile/src/components/TurnParts.taskCard.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/xagentCardEngine.ts",
+        "mobile/src/components/TurnParts.tsx"
+      ]
     }
   }
 }

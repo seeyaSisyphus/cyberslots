@@ -57,6 +57,8 @@ import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
 import { useMessageBody } from './useToolBody';
 import { AgentOrbitRing } from './AgentOrbitRing';
+import { EngineIcon } from './EngineIcon';
+import { resolveXAgentCardEngine } from './xagentCardEngine';
 import { RowIconSlot } from './RowIconSlot';
 import { Collapsible, Ic, type ToolCallMsg } from './activityLeaves';
 import { WorkflowAgentRow } from './WorkflowAgentRow';
@@ -765,9 +767,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   });
   const resultLabel = t(resultLabelKey);
   const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : legacyMembers[0];
+  // 跨引擎子代理卡（toolName === 'xagent'）：宿主把目标引擎短名写进 `subagent.agentType`
+  // （契约 580「引擎徽标」）。卡头图标换成该引擎的品牌字形，同一身份的引擎名文字徽标
+  // 不再占第二行 —— 那条窄行只留实例名 / 模型 / 执行态（用户 2026-12-03 裁决）。
+  // 还原不出引擎 id（未知引擎 / 短名不唯一）时 `xagentEngine` 为 undefined，行为与改前完全一致。
+  const xagentEngine = resolveXAgentCardEngine(msg.toolName, sub?.agentType);
   const badges = legacyBadgeVisibility({
     legacyBatch,
-    role: roleBadge,
+    role: xagentEngine ? undefined : roleBadge,
     model: modelBadge,
     retry: retryBadge,
     name: sub?.name?.trim() || undefined,
@@ -872,7 +879,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           hasDetail ? '' : 'cursor-default'
         }`}
       >
-        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转；
+        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转（跨引擎子代理卡换成目标引擎字形）；
             等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
         <span
           className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
@@ -886,8 +893,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               卡头点按也会触发取数，中继链路下没有它就表现为「点了没反应→突然展开」。 */}
           {bodyLoading ? (
             <BrandSpinner size={12} color="var(--accent)" />
+          ) : wait ? (
+            <Ic name="hourglass" size={12} className={active ? 'hourglass-flip' : undefined} />
+          ) : xagentEngine ? (
+            <EngineIcon engine={xagentEngine} size={12} />
           ) : (
-            <Ic name={wait ? 'hourglass' : 'bot'} size={12} className={wait && active ? 'hourglass-flip' : undefined} />
+            <Ic name="bot" size={12} />
           )}
           {active && !wait && <AgentOrbitRing />}
         </span>

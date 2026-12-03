@@ -13,6 +13,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { ENGINE_GLYPH_PATHS } from '@shared/engineGlyphs';
+
 import { ToolStandalone } from './TurnParts';
 import { buildMobileTranscriptItems } from './SubagentTranscript';
 import type { RemoteMessage } from '../rpc/protocol';
@@ -219,6 +221,77 @@ describe('子代理类别徽标', () => {
     expect(el.textContent).not.toContain('🔍');
     // 类别去重后，徽标位留给模型（运行中已可点亮，见适配器的转发帧捕获）。
     expect(el.textContent).toContain('union-alpha[262k]');
+  });
+});
+
+describe('跨引擎子代理卡（xagent）：卡头图标换引擎字形，引擎名徽标不再占第二行', () => {
+  /** 宿主投影口径：`subagent.agentType` = 目标引擎短名（契约 580），name = 角色，模型为推断值。 */
+  const XAGENT: ToolCallMsg = {
+    ...BASE,
+    id: 'm-xagent',
+    toolName: 'xagent',
+    status: 'in_progress',
+    task: {
+      background: true,
+      subagent: {
+        agentType: 'Claude Code',
+        name: 'Adversarial Code Reviewer',
+        model: 'fable',
+        modelSource: 'inherited',
+      },
+    },
+  };
+  /** 卡头左侧图标圆片（24px，`aria-hidden`）。 */
+  const avatarOf = (el: HTMLElement): HTMLElement => el.querySelector('span[aria-hidden].rounded-full') as HTMLElement;
+  /** Bot / 沙漏图标是描边线性图标（内含 <rect>），引擎字形是纯填充 <path>。 */
+  const isBotIcon = (el: HTMLElement): boolean => avatarOf(el).querySelector('rect') !== null;
+
+  it('卡头圆片画的是目标引擎字形（真源 @shared/engineGlyphs），不再是 Bot', async () => {
+    const el = await render(XAGENT);
+    expect(isBotIcon(el), 'Bot 图标的 rect 仍在 = 没换').toBe(false);
+    expect(avatarOf(el).querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
+  });
+
+  it('第二行不再渲染引擎名文字徽标（◇ Claude Code），实例名 / 模型 / 后台微标照旧', async () => {
+    const el = await render(XAGENT);
+    const text = el.textContent ?? '';
+    expect(text).not.toContain('Claude Code');
+    expect(text).not.toContain('◇');
+    expect(text).toContain('Adversarial Code Reviewer');
+    expect(text).toContain('≈ fable');
+    expect(text).toMatch(/Background|后台/);
+  });
+
+  it('终态卡同样换字形，「已完成」绿标照旧', async () => {
+    const el = await render({ ...XAGENT, id: 'm-xagent-done', status: 'completed' });
+    expect(isBotIcon(el)).toBe(false);
+    expect(avatarOf(el).querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
+    expect(el.textContent).toMatch(/Done|已完成/);
+    expect(el.textContent).not.toContain('Claude Code');
+  });
+
+  it('原生子代理卡（toolName=task）即使 agentType 同为引擎短名也零变化：Bot + 文字徽标', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { subagent: { agentType: 'Claude Code' } } });
+    expect(isBotIcon(el)).toBe(true);
+    expect(el.textContent).toContain('◇ Claude Code');
+  });
+
+  it('xagent 卡但引擎短名认不出 → 回落 Bot + 文字徽标，绝不画错引擎', async () => {
+    const el = await render({
+      ...BASE,
+      id: 'm-xagent-unknown',
+      toolName: 'xagent',
+      status: 'in_progress',
+      task: { subagent: { agentType: 'Some New Engine' } },
+    });
+    expect(isBotIcon(el)).toBe(true);
+    expect(el.textContent).toContain('◇ Some New Engine');
+  });
+
+  it('xagent 卡无 agentType（旧数据）→ 回落 Bot，不渲染空徽标', async () => {
+    const el = await render({ ...BASE, id: 'm-xagent-bare', toolName: 'xagent', status: 'in_progress' });
+    expect(isBotIcon(el)).toBe(true);
+    expect(el.textContent).not.toContain('◇');
   });
 });
 

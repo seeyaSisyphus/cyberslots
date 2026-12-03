@@ -598,4 +598,37 @@
 - **契约 584 不变**：`formatXAgentDispatchEnvelope` 对未指定的 `model` / `effort` / `agent` 仍一律 `OMIT` —— 面板只改「显示什么、什么时候写覆盖」，信封协议零变动。
 - **验证与待实测** —— `XAgentUi.test.tsx`（摘要直显 / 档位 `aria-pressed` / 点回默认清覆盖 / 模型目录无哨兵 / 模式下拉无哨兵）与 `XAgentMobileUi.test.tsx`（三个 `SelectSheet` 无哨兵 / 选回默认清覆盖 / 空 `engineDefaults` 回落目录默认）、`xagentResolve.test.ts`、`sessionPortImpl.test.ts` 均在 37 文件 / 446 例终态套件内全绿，`npm run typecheck` 四段 exit 0，按契约 417 未跑全量。**待用户实测**：在设置→引擎给 Codex/DSH 配默认模型与档位 → 桌面、手机 XAgent 面板打开即显示该值且无「跟随引擎默认」；点选非默认值 → 输入框上方胶囊出现模型名；点回默认值 → 胶囊只剩引擎名。
 
+## 22. 2026-12-03 收口：跨引擎子代理卡卡头改画目标引擎字形（引擎名文字徽标不再占第二行 · 契约 770）
+
+用户附手机端会话截图问「xagent子代理卡，引擎名不如只显示个图标？」，随后追问「或者subagent图标换成引擎图标？」。
+
+**判据：功能设计遗漏（收口）** —— 跨引擎子代理卡自建立起整体复用原生子代理卡的形态：卡头固定 Bot 头像，宿主 `buildXAgentSubagentMeta`（`src/main/xagent/projections.ts`）把目标引擎**短名**写进 `subagent.agentType`（契约 580 的「引擎徽标」），卡面按**角色类别徽标**口径（`@shared/subagentPresets.subagentRoleBadge`）把它渲染成 `◇ Claude Code` 挂在第二行。引擎身份是跨引擎卡最强的身份信号，却只规划了「借角色徽标位写文字」一条通道，从未规划「图标槽承载品牌字形」；而第二行是手机端最窄的一条（实例名 / 模型 / 执行态微标同排），引擎名恒占一段宽度，模型名因此被挤成 `≈ f…`（用户截图现场）。属「引擎身份呈现只按文字徽标规划、未按图标槽规划」的功能设计遗漏收口，不是纯代码 bug。
+
+### 22.1 改法（仅移动端）
+
+- **引擎身份还原纯函数（新增 `mobile/src/components/xagentCardEngine.ts`）** —— `resolveXAgentCardEngine(toolName, agentType)` 只认 `toolName === 'xagent'`（原生子代理的 `agentType` 是角色 slug，绝不能被当引擎名），按 `ENGINE_SHORT_LABELS`（`@shared/types` ← 引擎 manifest 派生，不手抄清单）反查，**唯一命中**才返回 `EngineId`；命中 0（未知引擎 / 短名改名 / 大小写不同）或多个（两引擎短名撞车）返回 `undefined`。两侧空白按 `trim` 归一。
+- **卡头图标槽四态优先级（`mobile/src/components/TurnParts.tsx` 的 `TaskCard`）** —— `bodyLoading` spinner → 等待卡（`bgWait`）沙漏（在途翻转）→ `xagentEngine` 存在则 `<EngineIcon engine={xagentEngine} size={12} />` → 其余 Bot。圆片几何（24px 圆 / `ring` / `subagent-done-avatar` 柔绿）、`AgentOrbitRing` 星环公转与点击取回中的 spinner 替换全部沿用原判据，xagent 卡不特殊化。
+- **第二行徽标联动撤除** —— `legacyBadgeVisibility({ role: xagentEngine ? undefined : roleBadge, … })`：只有真正换到引擎字形时才撤掉引擎名文字徽标；认不出引擎时保持原样（Bot + `◇ Claude Code`），不出现「没图标也没文字」的身份真空。实例名 / 模型（含 `≈` 推断与漂移对账）/ 重试 / 执行态微标与 `metadataRow` 判据均不变。
+- **范围** —— 桌面端 `src/renderer/src/components/TaskCard.tsx` 仍是 Bot + 文字徽标，本次只动移动端；输入框上方后台任务行条（`BackgroundRailPill`）的标题文字（「Claude Code · reviewer · model」）属另一条呈现面，未动。
+
+### 22.2 关键文件
+
+- 代码：`mobile/src/components/xagentCardEngine.ts`（新）、`mobile/src/components/TurnParts.tsx`
+- 回归：`mobile/src/components/xagentCardEngine.test.ts`（新）、`mobile/src/components/TurnParts.taskCard.test.tsx`
+- 规范：`docs/agents/mobile.md` 契约 770（移动端跨引擎子代理卡卡头引擎字形与去文字复读）
+
+### 22.3 验证与待实测
+
+- 定向 `npx vitest run mobile/src/components/xagentCardEngine.test.ts mobile/src/components/TurnParts.taskCard.test.tsx` **2 文件 / 88 例全绿**；另跑 6 个相关文件（`TurnParts.taskProgress` / `TurnParts.taskCancel` / `TurnParts.workflowCard` / `XAgentMobileUi` / `BackgroundRailPill` 等）**169 例全绿**。
+- 用例覆盖：目标引擎字形替换 Bot（断言 `path` 的 `d` 即 `@shared/engineGlyphs` 的 `claude` 字形）、第二行无 `◇ Claude Code` 且实例名 / `≈ fable` / 后台微标照旧、终态卡换字形且「已完成」绿标保留、原生子代理卡零变化、短名认不出与无 `agentType` 均回落 Bot、每个在册引擎短名都能唯一还原、短名撞车与大小写不同不还原。
+- 可失败性自检（契约 203）：「换图标」「去徽标」「只认 `xagent`」「短名唯一」四处逐项改坏，对应用例转红；复原后全绿。
+- 末笔 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；`node scripts/arch-budget-guard.mjs` 0 违规；改动 4 文件 `oxlint` 0 warning / 0 error。另用 Electron 离屏渲染真实组件 + 真实 Tailwind 产物出图，核对 8 个在册引擎字形在 12px 圆片里的辨识度与第二行留白（浅 / 深两套肤色）。按契约 417 **未跑全量**。
+- **待用户实测**：手机端打开含跨引擎子代理卡的会话 → ① 卡头圆片是目标引擎图标（不再是机器人），运行中星环照转；② 第二行没有 `◇ Claude Code`，模型名比改前完整；③ 子代理完成后圆片仍是引擎图标、「✓ 已完成」绿标照旧；④ 原生子代理卡（如 Claude 的 `Explore`）仍为 Bot + `🔍 Explore`。
+
+### 22.4 行为口诀
+
+**「引擎身份归图标槽，同一身份不在窄行复读；短名认不出或撞车就回落 —— 宁可少画一个图标，绝不画错引擎。」**
+
+---
+
 > [← 返回总览](../index.md)
