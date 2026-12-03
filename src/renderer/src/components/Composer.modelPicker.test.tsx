@@ -493,13 +493,13 @@ describe('ModelPicker Pi 无活会话冷目录（真实消费端）', () => {
   });
 });
 
-describe('ModelPicker opencode 默认模型解析与切换入口可发现性（C1 / C3）', () => {
+describe('ModelPicker opencode 默认模型解析与目录入口（C1）', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     useChatStore.setState({ sessions: [], ui: {}, opencodeCatalog: null, efforts: {}, activeSessionId: null });
   });
 
-  it('C1 + C3：opencode 冷会话优先展示 opencodeCatalog.defaultModel（非 models[0]），且 Dashboard 显式标出「切换模型」入口', async () => {
+  it('C1：opencode 冷会话优先展示 opencodeCatalog.defaultModel（非 models[0]），且点击顶部模型行可进入模型目录', async () => {
     useChatStore.setState({
       sessions: [{ ...meta(), engine: 'opencode', modelId: '' }],
       ui: { [SID]: emptyUi() },
@@ -541,14 +541,14 @@ describe('ModelPicker opencode 默认模型解析与切换入口可发现性（C
     expect(trigger.textContent).toContain('DeepSeek Flash');
     expect(trigger.textContent).not.toContain('Step 5');
 
-    // 点开 Dashboard：顶部模型行带 ✦ 与显式「切换模型」动作提示
+    // 点开 Dashboard：顶部模型行带 ✦ 与当前默认模型名
     await act(async () => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
     expect(mainRow).toBeDefined();
     expect(mainRow.textContent).toContain('DeepSeek Flash');
-    expect(mainRow.textContent).toContain('切换模型');
+    expect(mainRow.textContent).not.toContain('切换模型');
 
     // 点击该行可正常进入模型目录
     await act(async () => {

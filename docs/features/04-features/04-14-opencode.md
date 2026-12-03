@@ -197,7 +197,7 @@
 - **待用户实测** —— 设置 › 引擎：opencode 显示 `2.4.1`（观察期，「未认证」徽标属预期，见 ⑥）；新建 opencode 会话发普通消息、触发一次 shell 审批、弹一次提问卡（选项与自由文本各一次）、派一个后台子代理并在完成后收卡、手动压缩（压缩卡成对）、重启应用后 resume 续接上下文；全程不应出现未知协议告警或整段正文丢失。
 - **行为口诀** —— **「没有生成式协议产物的引擎，版本因果只能靠真机 wire + 适配器回放；上游 401 是窗口不是回归，方差跑够再签字」**。
 
-## 2026-12-02 收口（默认模型真源接入与切换入口可发现性 —— `GET /api/model/default` 白名单解码 · 冷会话不再落到目录首条 · Dashboard 显式「切换模型」）
+## 2026-12-02 收口（默认模型真源接入与切换入口可发现性 —— `GET /api/model/default` 白名单解码 · 冷会话不再落到目录首条 · Dashboard 顶部模型行点击即进目录）
 
 **现场（macOS 打包版 VM 实测）**：opencode 会话一发消息即 `API key expired`（`upstream provider.auth HTTP 401`）。逐层核实得到三个事实：ⓐ VM 里 `opencode models` 共 **379** 条（models.dev 全量 + 配置 provider 合并）；ⓑ `~/.config/opencode/opencode.json` 的 `model` 写的是 `deepseek/deepseek-flash`，界面底部却显示 `openrouter/stepfun/step-5`，`sessions.json` 里 3 个会话的 `modelId` 全钉在 `openrouter/stepfun/step-5`；ⓒ 该 openrouter key 真的过期（`GET /api/v1/models` 返 200 是公开端点的假绿，`chat/completions` 才回 `invalid_token`）—— **属环境数据**，本次不动。另两处是产品面缺口：**默认模型解析**把 `opencode.json` 的 `model` 整条丢了；**切换入口**过深（底部胶囊点开只有「思考深度 / 子代理模型」，还要再点 Dashboard 顶部的 `✦ {模型名} ›` 才进目录），且把 `sessions.json` 的 `modelId` 改成 deepseek 重启后仍显示 Step 5。
 
@@ -216,16 +216,16 @@
 - `modelPickerFallback` 新增 `active` 返回值（`current || 目录默认 || available[0]`），`useModelPicker` / `composerBarLayout`（底栏标签）/ `Ctrl+M` 循环共用同一份 ⇒ 「改 `sessions.json` 重启仍显示旧值」这条兜底链（原先取 `available[0]`）也随之收口。
 - `chatStore.sendPromptTo`：`ui.models.current` 与 `meta.modelId` 都为空时用同一 resolver 求生效模型，保证「界面显示的档」与「下发的档」同源（不把空 `modelId` 发下去让引擎自己挑）。
 
-### ③ 入口可发现性（`composer/ModelPickerViews.tsx` / i18n `composer.ts`）
+### ③ 入口可发现性（`composer/ModelPickerViews.tsx`）
 
-- `ModelPickerDashboard` 顶部主模型行从「居中一行模型名」改为**左名右动作**的卡片行：左 `✦ + 模型名`（`min-w-0` + `truncate`）、右 `切换模型 ›`（hover 随 accent 提亮），`type="button"`、hover 走 `border-accent/40` —— 一眼看出这里可点且点进去是模型目录。
-- 新增 i18n 键 `switchModel`（zh「切换模型」/ en「Switch model」），双端词表一致性由 `test/i18nParity.test.ts` 守。
+- `ModelPickerDashboard` 顶部主模型行维持**居中一行**：`✦ + 模型名`（`text-[13.5px]`）+ 右侧 `›` 箭头，`type="button"`，hover 走 `bg-bg-hover` —— 整行点击即进模型目录（`onOpenModels`）。
+- **2026-12-03 按用户要求回退**：期间一度改成「左名右『切换模型 ›』」的带边框卡片行并新增 i18n 键 `switchModel`（zh「切换模型」/ en「Switch model」），用户实测后判定「模型之前是居中的，模型行无边框、无右侧切换模型文字」并要求改回 —— 该样式与 `switchModel` 键均已撤销，回归居中无边框一行；可点性由 hover 底色与 `›` 箭头承载，不再加动作文案。`Composer.modelPicker.test.tsx` 的 C1 用例同步改为断言顶部行**不含**「切换模型」。
 
 ### ④ 验证与待实测
 
-- 定向 `npx vitest run` 13 文件 **494 passed / 1 skipped**（含 `OpencodeServerHost.test.ts` 45 例、`OpencodeAdapter.test.ts` 166 例、`engineModelCatalog.test.ts` 22 例、`Composer.modelPicker.test.tsx` 10 例、`Composer.hiddenModels.test.tsx`、`Composer.barAdaptive.test.tsx`、i18n parity / purity 等）。新增用例：`/api/model/default` 填充 `defaultModel` + `defaults`，且 `JSON.stringify(catalog)` 不含 `SECRET`（`settings` / `headers` 不外洩）；冷会话 `modelId: ''` 采纳 `defaultModel`（先于 free 与 `models[0]`）；`settled:false` 且默认模型尚未进残缺目录时仍保留 `defaultModel`；`engineModelDefault` 在默认模型被隐藏时回落第二项；Dashboard 显示默认模型并含「切换模型」，点进去得到 2 条模型项。
+- 定向 `npx vitest run` 13 文件 **494 passed / 1 skipped**（含 `OpencodeServerHost.test.ts` 45 例、`OpencodeAdapter.test.ts` 166 例、`engineModelCatalog.test.ts` 22 例、`Composer.modelPicker.test.tsx` 10 例、`Composer.hiddenModels.test.tsx`、`Composer.barAdaptive.test.tsx`、i18n parity / purity 等）。新增用例：`/api/model/default` 填充 `defaultModel` + `defaults`，且 `JSON.stringify(catalog)` 不含 `SECRET`（`settings` / `headers` 不外洩）；冷会话 `modelId: ''` 采纳 `defaultModel`（先于 free 与 `models[0]`）；`settled:false` 且默认模型尚未进残缺目录时仍保留 `defaultModel`；`engineModelDefault` 在默认模型被隐藏时回落第二项；Dashboard 顶部行显示默认模型（不含「切换模型」动作文案），点进去得到 2 条模型项。
 - `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；涉改文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
-- **待用户实测（真机）**：在 `~/.config/opencode/opencode.json` 写一个**凭据可用**的 `model`（改完重启已常驻的 `opencode serve`），新建 opencode 会话 —— ① 底部胶囊直接显示该模型（不是目录首条、也不是内置免费模型）；② 点开卡片顶部一行是 `✦ <模型名> | 切换模型 ›`，点它进完整模型目录并切换成功；③ 把 `sessions.json` 的 `modelId` 改成另一个模型后重启，界面与下发都以新值为准。
+- **待用户实测（真机）**：在 `~/.config/opencode/opencode.json` 写一个**凭据可用**的 `model`（改完重启已常驻的 `opencode serve`），新建 opencode 会话 —— ① 底部胶囊直接显示该模型（不是目录首条、也不是内置免费模型）；② 点开卡片顶部一行是居中的 `✦ <模型名> ›`（无边框、无动作文案），点它进完整模型目录并切换成功；③ 把 `sessions.json` 的 `modelId` 改成另一个模型后重启，界面与下发都以新值为准。
 - **注**：`openrouter` key 过期属环境数据，换 key 或摧掉该 provider 即可，不在本对话改动面。
 
 > 行为口诀：**「`opencode.json` 说用哪个模型，就得用哪个 —— 默认值只认 `/api/model/default`，别拿『目录第一条』当默认；选择器要让人一眼看出能改」**。
