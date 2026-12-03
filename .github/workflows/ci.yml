@@ -72,10 +72,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
 
       - name: Install deps
         run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
       # 聚合 ci-static：typecheck(3) + lint + 各门禁自检 + 仓库卫生 + 决策记录。
       # 调度器按 DAG 分层并发，并在门禁失败时跳过其下游（不再跑无意义的检查）。
@@ -99,10 +104,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
 
       - name: Install deps
         run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
       - name: Behavior gates (ci-behavior)
         run: npm run check:ci:behavior
@@ -126,10 +136,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
 
       - name: Install deps
         run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
       # 聚合 ci-coverage：test:coverage 与 coverage:selftest 同层并发，
       # coverage:guard 依赖前者（needs），前驱失败则自动跳过而不误报。
@@ -159,10 +174,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
 
       - name: Install deps
         run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
       # 与本地 `npm run test:platform` 读同一份清单（聚合 platform → 门禁 platform）。
       - name: Platform gates (platform)
