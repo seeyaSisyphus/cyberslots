@@ -33,75 +33,76 @@
 
 ### 桌面端（浅色 & 深色主题）
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-race-plans.png" alt="深色主题多模型赛马" /><br />
-      <sub><strong>多模型赛马（深色）</strong> — 三大引擎同台盲跑规划与交叉反驳</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-browser-annotate.png" alt="内置浏览器网页批注与抓包" /><br />
-      <sub><strong>研发内置浏览器（深色）</strong> — 网页框选批注 &amp; Network 抓包直送对话</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-mission-control.png" alt="总控台" /><br />
-      <sub><strong>总控台（One-Man Army）</strong> — 跨引擎并行任务一屏统管</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-workspace.png" alt="主对话与分支侧聊" /><br />
-      <sub><strong>工作区 &amp; Sidechat</strong> — 实时过程流、模型提问与分支侧聊</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-editor.png" alt="内置代码编辑器" /><br />
-      <sub><strong>代码编辑器</strong> — 品牌图标文件树 + CodeMirror 6（Git Gutter）</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/desktop-changes.png" alt="会话文件变更" /><br />
-      <sub><strong>影子 Git 变更清单</strong> — 未提交 / 已提交分流与一键回退</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/images/desktop-race-plans.png" alt="深色主题多模型赛马" /><br />
+  <sub><strong>多模型赛马（深色）</strong> — 三大引擎同台盲跑规划与交叉反驳</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-browser-annotate.png" alt="内置浏览器网页批注与抓包" /><br />
+  <sub><strong>研发内置浏览器（深色）</strong> — 网页框选批注 &amp; Network 抓包直送对话</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-mission-control.png" alt="总控台" /><br />
+  <sub><strong>总控台（One-Man Army）</strong> — 跨引擎并行任务一屏统管</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-workspace.png" alt="主对话与分支侧聊" /><br />
+  <sub><strong>工作区 &amp; Sidechat</strong> — 实时过程流、模型提问与分支侧聊</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-editor.png" alt="内置代码编辑器" /><br />
+  <sub><strong>代码编辑器</strong> — 品牌图标文件树 + CodeMirror 6（Git Gutter）</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-changes.png" alt="会话文件变更" /><br />
+  <sub><strong>影子 Git 变更清单</strong> — 未提交 / 已提交分流与一键回退</sub>
+</p>
 
 ### 手机端 PWA
 
 <table>
   <tr>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-home.png" alt="移动端首页" /><br />
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-home.png" alt="移动端首页" width="360" /><br />
       <sub><strong>多引擎实时会话</strong></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-xagent.png" alt="跨引擎子代理" /><br />
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-xagent.png" alt="跨引擎子代理" width="360" /><br />
       <sub><strong>跨引擎子代理（XAgent）</strong></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-race-launch.png" alt="手机发起多模型赛马" /><br />
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-race-launch.png" alt="手机发起多模型赛马" width="360" /><br />
       <sub><strong>发起多模型赛马</strong></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-race-rebuttal.png" alt="手机端赛马交叉反驳" /><br />
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-race-rebuttal.png" alt="手机端赛马交叉反驳" width="360" /><br />
       <sub><strong>赛马实时交叉反驳</strong></sub>
     </td>
   </tr>
   <tr>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-live-steer.png" alt="运行中实时插话纠偏" /><br />
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-live-steer.png" alt="运行中实时插话纠偏" width="360" /><br />
       <sub><strong>运行中实时插话</strong></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-diff.png" alt="手机端 Diff 对比" /><br />
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-diff.png" alt="手机端 Diff 对比" width="360" /><br />
       <sub><strong>手机端 Diff 对比</strong></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-worktree.png" alt="Worktree 隔离区合流" /><br />
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-worktree.png" alt="Worktree 隔离区合流" width="360" /><br />
       <sub><strong>Worktree 隔离区合流</strong></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/images/mobile-usage.png" alt="用量与费用统计" /><br />
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-usage.png" alt="用量与费用统计" width="360" /><br />
       <sub><strong>用量与费用统计</strong></sub>
     </td>
   </tr>
@@ -110,66 +111,64 @@
 <details>
   <summary><strong>展开更多截图</strong>（赛马审计与费用拆解、中断一键继续、浏览器操作录制、自动任务、Swarm、手机端编辑器与电脑监控）</summary>
   <br />
-  <table>
-    <tr>
-      <td align="center" width="50%">
-        <img src="docs/images/desktop-race-audit.png" alt="深色赛马审计通过与统计" /><br />
-        <sub><strong>独立审计与开销拆解（深色）</strong> — 审计通过交付 &amp; 分阶段 Token/费用统计</sub>
-      </td>
-      <td align="center" width="50%">
-        <img src="docs/images/desktop-dark-resume.png" alt="深色总控台中断任务一键继续" /><br />
-        <sub><strong>中断任务一键恢复（深色）</strong> — 一键续跑未完成的赛马与任务</sub>
-      </td>
-    </tr>
-    <tr>
-      <td align="center" width="50%">
-        <img src="docs/images/desktop-browser-recording.png" alt="内置浏览器操作录制" /><br />
-        <sub><strong>浏览器操作录制回放</strong> — 多步骤带图自动打包发给 Agent</sub>
-      </td>
-      <td align="center" width="50%">
-        <img src="docs/images/desktop-automations.png" alt="可视化自动任务" /><br />
-        <sub><strong>可视化自动任务</strong> — 绑定多会话、切引擎与定时/手动触发</sub>
-      </td>
-    </tr>
-  </table>
+  <p align="center">
+    <img src="docs/images/desktop-race-audit.png" alt="深色赛马审计通过与统计" /><br />
+    <sub><strong>独立审计与开销拆解（深色）</strong> — 审计通过交付 &amp; 分阶段 Token/费用统计</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-dark-resume.png" alt="深色总控台中断任务一键继续" /><br />
+    <sub><strong>中断任务一键恢复（深色）</strong> — 一键续跑未完成的赛马与任务</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-browser-recording.png" alt="内置浏览器操作录制" /><br />
+    <sub><strong>浏览器操作录制回放</strong> — 多步骤带图自动打包发给 Agent</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-automations.png" alt="可视化自动任务" /><br />
+    <sub><strong>可视化自动任务</strong> — 绑定多会话、切引擎与定时/手动触发</sub>
+  </p>
   <p align="center">
     <img src="docs/images/desktop-slotbot.png" alt="SlotBot 桌面萌宠与任务完成提示" width="420" /><br />
     <sub><strong>SlotBot 桌面萌宠</strong> — 主窗最小化时悬浮桌面并推送任务完成提醒</sub>
   </p>
   <table>
     <tr>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-swarm.png" alt="Swarm 实时看板" /><br />
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-swarm.png" alt="Swarm 实时看板" width="360" /><br />
         <sub><strong>Swarm 实时看板</strong></sub>
       </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-race-audit.png" alt="手机端赛马审计交付" /><br />
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-race-audit.png" alt="手机端赛马审计交付" width="360" /><br />
         <sub><strong>赛马审计交付与产物</strong></sub>
       </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-race-roles.png" alt="中途调整赛马角色" /><br />
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-race-roles.png" alt="中途调整赛马角色" width="360" /><br />
         <sub><strong>中途热切换赛马角色</strong></sub>
       </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-thinking.png" alt="模型与思考深度" /><br />
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-thinking.png" alt="模型与思考深度" width="360" /><br />
         <sub><strong>模型与思考深度滑杆</strong></sub>
       </td>
     </tr>
     <tr>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-editor.png" alt="手机端代码编辑器" /><br />
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-editor.png" alt="手机端代码编辑器" width="360" /><br />
         <sub><strong>手机端代码编辑器</strong></sub>
       </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-changes.png" alt="手机端会话变更" /><br />
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-changes.png" alt="手机端会话变更" width="360" /><br />
         <sub><strong>会话变更清单</strong></sub>
       </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-pc-monitor.png" alt="手机监控电脑性能" /><br />
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-pc-monitor.png" alt="手机监控电脑性能" width="360" /><br />
         <sub><strong>远程电脑负载监控</strong></sub>
       </td>
-      <td align="center" width="25%">
-        <img src="docs/images/mobile-race.png" alt="赛马默认配置" /><br />
+      <td align="center" width="50%">
+        <img src="docs/images/mobile-race.png" alt="赛马默认配置" width="360" /><br />
         <sub><strong>赛马默认配置</strong></sub>
       </td>
     </tr>
