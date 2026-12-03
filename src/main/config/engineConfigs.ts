@@ -176,6 +176,127 @@ export { codexHomeDir };
 
 // ------------------------------------------------------------- snapshots
 
+/** provider type → `[providers.<id>.env]` 子表里的惯用凭据键名。用 `Map` 而非对象字面量：`type` 是用户
+ *  手敲的自由字符串，原型链属性名（`constructor` / `toString` / `__proto__` …）在对象字面量上会取到继承值，
+ *  `?? []` 救不回来、`.some` 直接抛。
+ *  对齐 kimi-code 上游 endpoint 声明（`packages/core/src/llm/builtin/provider/endpoints.ts` +
+ *  `llm-adapter/provider/provider-definition.ts` 的注册表，核对版本 2.6.3 / 2.8.1；上游
+ *  `resolveEndpointDeclaration` 按声明顺序取第一个非空值）。未登记的 type 上游没有 endpoint 声明 → 无惯用键。
+ *  只判「键存在且非空白」，绝不外传键名或值。 */
+const KIMI_PROVIDER_ENV_TABLE_KEYS = new Map<string, readonly string[]>([
+  ['kimi', ['KIMI_API_KEY']],
+  ['anthropic', ['ANTHROPIC_API_KEY']],
+  ['openai', ['OPENAI_API_KEY']],
+  ['openai_responses', ['OPENAI_API_KEY']],
+  ['google-genai', ['VERTEXAI_API_KEY', 'GOOGLE_API_KEY']],
+  ['bedrock', ['AWS_BEARER_TOKEN_BEDROCK']],
+]);
+
+/** 上游 `ProtocolSchema` 的四个协议（`llm-adapter/protocol/protocol.ts`）。 */
+const KIMI_PROTOCOLS: ReadonlySet<string> = new Set(['anthropic', 'openai', 'openai_responses', 'google-genai']);
+
+/** 上游注册了 provider definition 的 type（`provider-definition.ts` 的 registerProviderDefinition）。 */
+const KIMI_REGISTERED_PROVIDER_TYPES: ReadonlySet<string> = new Set([
+  'kimi',
+  'anthropic',
+  'openai',
+  'openai_responses',
+  'google-genai',
+  'bedrock',
+]);
+
+/** 非空白字符串（上游 nonEmptyString / nonEmpty 同口径：trim 后判空）。 */
+function nonEmptyStr(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isJsonRecord(v: unknown): v is Json {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** OAuth 引用形状（上游 OAuthRefSchema：storage ∈ {file,keyring} + 非空 key）。只判形状，绝不读令牌。 */
+function isOauthRef(v: unknown): boolean {
+  if (!isJsonRecord(v)) return false;
+  return (v.storage === 'file' || v.storage === 'keyring') && nonEmptyStr(v.key) !== undefined;
+}
+
+/** 进程环境变量有非空白值。`process.env` 的原型链属性（toString / constructor / __proto__ …）不是字符串，
+ *  必须先判类型再 trim —— 否则一个 `api_key_env = "toString"` 会把整份快照抛进 catch、降级成「配置解析失败」。 */
+function envHasValue(name: string): boolean {
+  const value = process.env[name];
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+const VERTEX_HOST_SUFFIX = '-aiplatform.googleapis.com';
+
+/** Vertex AI 走 ADC（配置面无密钥字段）：上游要求 provider.env 同时给出 project 与 location
+ *  （location 可由 base URL 的 aiplatform 主机名反推；base URL 取 `model.baseUrl ?? provider.baseUrl ??
+ *  子表 GOOGLE_VERTEX_BASE_URL / GOOGLE_GEMINI_BASE_URL`），两者齐备才置 vertexai 并交给 SDK 的 ADC 凭证链。 */
+function isVertexAmbient(envTable: Json, baseUrls: readonly (string | undefined)[]): boolean {
+  if (nonEmptyStr(envTable.GOOGLE_CLOUD_PROJECT) === undefined) return false;
+  if (nonEmptyStr(envTable.GOOGLE_CLOUD_LOCATION) !== undefined) return true;
+  return baseUrls.some((url) => {
+    if (url === undefined) return false;
+    try {
+      const host = new URL(url).hostname;
+      // 上游取主机名里 suffix 之前那段作 location，空串不算（nonEmpty）。
+      return host.endsWith(VERTEX_HOST_SUFFIX) && host.length > VERTEX_HOST_SUFFIX.length;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** bedrock 走 AWS 凭证链（配置面无密钥字段），但上游 `resolveEndpointBaseUrl` 解析不出 base URL
+ *  （既无 model / provider / 子表 `AWS_BEDROCK_BASE_URL`，又无 region）时会在**解析模型阶段**直接抛
+ *  CONFIG_INVALID —— 与凭据无关，故缺 region 且无 base URL 的 bedrock 不算就绪。
+ *  region 取 `provider.env` 优先、进程环境兜底（上游 `{ ...process.env, ...provider.env }`）。 */
+function isBedrockAmbient(envTable: Json, baseUrls: readonly (string | undefined)[]): boolean {
+  if (baseUrls.some((url) => url !== undefined)) return true;
+  return (
+    nonEmptyStr(envTable.AWS_REGION) !== undefined ||
+    nonEmptyStr(envTable.AWS_DEFAULT_REGION) !== undefined ||
+    envHasValue('AWS_REGION') ||
+    envHasValue('AWS_DEFAULT_REGION')
+  );
+}
+
+/** 上游归属：`model.providerId ?? model.provider ?? default_provider`（resolveProviderContext / resolveModelForReady）。
+ *  `provider_id` / `provider` 按上游用裸 `??`（空串也是有效 id ⇒ 必然 provider-missing）；`default_provider` 先 trim 判空。 */
+function modelProviderId(m: Json, defaultProvider: string | undefined): string | undefined {
+  const own = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  const fallback = defaultProvider !== undefined && defaultProvider.trim().length > 0 ? defaultProvider : undefined;
+  return own(m.provider_id) ?? own(m.provider) ?? fallback;
+}
+
+/** 模型条目在上游是否结构可用（对齐 `resolveProviderContext` + `resolveModelForReady` 的硬条件）：
+ *  归属的 provider 必须存在（否则扁平模型须自带 base_url）、`name` / `model` 非空、`max_context_size` 为正整数、
+ *  协议可解（模型 `protocol` 合法，或其 provider 的 type 已注册）。
+ *  `overrides` 里唯一可覆盖的结构字段是 `max_context_size`（上游 `ModelOverrideSchema` 把 providerId /
+ *  baseUrl / apiKey / oauth / protocol / name / aliases / provider / model / betaApi / upgrade 一并 omit，
+ *  `effectiveModelConfig` 合并后这些键只可能来自 base）。只用于「模型级凭据算不算数」，不复刻其余校验。 */
+function isModelStructurallyUsable(m: Json, providers: Json, defaultProvider: string | undefined): boolean {
+  const providerId = modelProviderId(m, defaultProvider);
+  let providerType: string | undefined;
+  if (providerId !== undefined) {
+    if (!Object.hasOwn(providers, providerId)) return false;
+    const provider = providers[providerId];
+    providerType = isJsonRecord(provider) ? str(provider.type) : undefined;
+  } else if (nonEmptyStr(m.base_url) === undefined) {
+    return false;
+  }
+  const overrides = isJsonRecord(m.overrides) ? m.overrides : undefined;
+  const wireName = nonEmptyStr(m.name) ?? nonEmptyStr(m.model);
+  if (wireName === undefined) return false;
+  const context = num(overrides?.max_context_size) ?? num(m.max_context_size);
+  if (context === undefined || !Number.isInteger(context) || context <= 0) return false;
+  const protocol = str(m.protocol);
+  if (protocol !== undefined) return KIMI_PROTOCOLS.has(protocol);
+  return providerType !== undefined && KIMI_REGISTERED_PROVIDER_TYPES.has(providerType);
+}
+
 function readKimiConfigCore(version: string | undefined): KimiConfigSnapshot {
   const home = kimiHomeDir();
   const configPath = join(home, 'config.toml');
@@ -187,17 +308,78 @@ function readKimiConfigCore(version: string | undefined): KimiConfigSnapshot {
   try {
     const doc = parseTomlFile(configPath);
     snap.defaultModel = str(doc.default_model);
-    const providers = (doc.providers ?? {}) as Record<string, Json>;
-    const models = (doc.models ?? {}) as Record<string, Json>;
-    for (const [id, p] of Object.entries(providers)) {
+    const providers = (doc.providers ?? {}) as Json;
+    const models = (doc.models ?? {}) as Json;
+    const defaultProvider = typeof doc.default_provider === 'string' ? doc.default_provider : undefined;
+    const modelEntries = Object.entries(models).filter((entry): entry is [string, Json] => isJsonRecord(entry[1]));
+    // 模型级凭据（上游 resolveModelAuthMaterial 最先读模型自身的 api_key / oauth）：恰好带其一才算有效，
+    // 两者同设是冲突；且模型本身须结构可用。形状不合法（oauth 缺 storage / protocol 非法等）时上游
+    // `buildValidated` 会丢弃**整个** `models` / `providers` 段（configService.ts），本端不复制 schema 校验，
+    // 故对「整段已失效」的配置仍可能报 ready —— 已知取舍，坏配置由引擎自己报 CONFIG_INVALID。
+    snap.hasModelAuth = modelEntries.some(([, m]) => {
+      if (!isModelStructurallyUsable(m, providers, defaultProvider)) return false;
+      const key = nonEmptyStr(m.api_key) !== undefined;
+      return key ? m.oauth === undefined : isOauthRef(m.oauth);
+    });
+    for (const [id, rawProvider] of Object.entries(providers)) {
+      const p = isJsonRecord(rawProvider) ? rawProvider : {};
+      const envTable = isJsonRecord(p.env) ? p.env : {};
+      const ownModels = modelEntries.filter(([, m]) => modelProviderId(m, defaultProvider) === id).map(([, m]) => m);
+      // provider 未写 type 时，上游按「被解析的那个模型的 protocol」逐个解析 endpoint（model-auth.ts:50-58）。
+      const declaredType = str(p.type);
+      const typeCandidates =
+        declaredType !== undefined
+          ? [declaredType]
+          : [
+              ...new Set(
+                ownModels
+                  .map((m) => str(m.protocol))
+                  .filter((protocol): protocol is string => protocol !== undefined && KIMI_PROTOCOLS.has(protocol)),
+              ),
+            ];
+      const tableKey = typeCandidates.some((type) =>
+        (KIMI_PROVIDER_ENV_TABLE_KEYS.get(type) ?? []).some((key) => nonEmptyStr(envTable[key]) !== undefined),
+      );
+      // 上游 base URL 链：model.baseUrl ?? provider.baseUrl ?? 子表 endpoint 键（resolveEndpointBaseUrl）。
+      // 子表键必须**按 type 各取各的** —— bedrock 只认 `AWS_BEDROCK_BASE_URL`，google-genai 只认
+      // `GOOGLE_VERTEX_BASE_URL` / `GOOGLE_GEMINI_BASE_URL`，混用会让一方把另一方的键当成自己的 base URL。
+      const providerBaseUrl = nonEmptyStr(p.base_url);
+      const modelBaseUrls = ownModels.map((m) => nonEmptyStr(m.base_url));
+      const baseUrlsFor = (type: string): (string | undefined)[] =>
+        type === 'bedrock'
+          ? [providerBaseUrl, ...modelBaseUrls, nonEmptyStr(envTable.AWS_BEDROCK_BASE_URL)]
+          : [
+              providerBaseUrl,
+              ...modelBaseUrls,
+              nonEmptyStr(envTable.GOOGLE_VERTEX_BASE_URL),
+              nonEmptyStr(envTable.GOOGLE_GEMINI_BASE_URL),
+            ];
+      const ambient = typeCandidates.some((type) =>
+        type === 'bedrock'
+          ? isBedrockAmbient(envTable, baseUrlsFor(type))
+          : type === 'google-genai' && isVertexAmbient(envTable, baseUrlsFor(type)),
+      );
+      const inlineKey = nonEmptyStr(p.api_key) !== undefined;
+      const envKeyName = nonEmptyStr(p.api_key_env);
+      // 「声明了」与「形状合法」分开：上游判冲突只看 oauth 键是否在场；形状不合法时上游丢弃整个 providers 段。
+      const oauthDeclared = p.oauth !== undefined;
+      const oauth = isOauthRef(p.oauth);
+      // 上游 declaredProviderCredential：api_key / api_key_env / oauth 三者互斥；env 子表键与 oauth 同设也判冲突。
+      const declared = (inlineKey ? 1 : 0) + (envKeyName !== undefined ? 1 : 0) + (oauthDeclared ? 1 : 0);
       const entry: KimiConfigProvider = {
         id,
         type: str(p.type) ?? 'kimi',
         baseUrl: str(p.base_url) ?? '',
-        hasKey: !!str(p.api_key),
+        hasKey: inlineKey,
+        // 生效顺序（上游 resolveModelAuthMaterial）：api_key > api_key_env > env 子表键 > oauth > 云厂商环境凭据。
+        hasEnvKey: envKeyName !== undefined && envHasValue(envKeyName),
+        hasEnvTableKey: tableKey && !inlineKey && envKeyName === undefined,
+        hasOAuth: oauth,
+        hasAmbientAuth: ambient && !inlineKey && envKeyName === undefined && !tableKey,
+        conflict: declared > 1 || (tableKey && oauthDeclared),
         models: [],
       };
-      for (const [alias, m] of Object.entries(models)) {
+      for (const [alias, m] of modelEntries) {
         if (str(m.provider) === id) {
           entry.models.push({
             alias,

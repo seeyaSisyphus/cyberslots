@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import type { EngineConfigsSnapshot, EngineId, EngineMap } from './types';
+import type { EngineConfigsSnapshot, EngineId, EngineMap, KimiConfigSnapshot } from './types';
+import { engineAvailabilityFromSnapshot } from './engineAvailability';
 import { ENGINE_IDS, engineManifest } from './engines';
 import {
   resolveOnboardingEngineState,
@@ -138,5 +139,120 @@ describe('onboarding shared state & manifests', () => {
     const avail = allFalseAvailability({ codex: true });
     expect(resolveOnboardingEngineState('codex' as EngineId, avail, null)).toEqual({ status: 'ready' });
     expect(resolveOnboardingEngineState('kimi' as EngineId, avail, null)).toEqual({ status: 'missing' });
+  });
+
+  it('Kimi 内联 Key、api_key_env 与 OAuth 任一有效凭据都进入 ready，唯一引擎也可直接用', () => {
+    const authShapes = [
+      { hasKey: true },
+      { hasKey: false, hasEnvKey: true },
+      { hasKey: false, hasOAuth: true },
+    ];
+    for (const auth of authShapes) {
+      const snap = emptySnap({
+        kimi: {
+          home: '/home/.kimi-code',
+          configPath: '/home/.kimi-code/config.toml',
+          exists: true,
+          version: '2.8.1',
+          providers: [{ id: 'managed:kimi-code', type: 'kimi', baseUrl: '', models: [], ...auth }],
+          kap: { installed: true, running: false },
+        },
+      });
+      const avail = allFalseAvailability({ kimi: true });
+      expect(resolveOnboardingEngineState('kimi', avail, snap)).toEqual({ status: 'ready', version: '2.8.1' });
+      const summary = summarizeOnboardingEngines(ENGINE_IDS, avail, snap);
+      expect(summary.ready).toContain('kimi');
+      expect(summary.anyUsable).toBe(true);
+    }
+  });
+
+  it('Kimi config 存在但没有任何有效凭据仍为 needs-auth', () => {
+    const snap = emptySnap({
+      kimi: {
+        home: '/home/.kimi-code',
+        configPath: '/home/.kimi-code/config.toml',
+        exists: true,
+        version: '2.8.1',
+        providers: [
+          { id: 'managed:kimi-code', type: 'kimi', baseUrl: '', hasKey: false, hasEnvKey: false, hasOAuth: false, models: [] },
+        ],
+        kap: { installed: true, running: false },
+      },
+    });
+    const avail = allFalseAvailability({ kimi: true });
+    expect(resolveOnboardingEngineState('kimi', avail, snap)).toEqual({ status: 'needs-auth', version: '2.8.1' });
+    expect(summarizeOnboardingEngines(ENGINE_IDS, avail, snap).anyUsable).toBe(false);
+  });
+
+  it('Kimi 冲突配置不算就绪；子表键 / 云厂商环境凭据 / 模型级凭据直接就绪', () => {
+    const avail = allFalseAvailability({ kimi: true });
+    const kimi = (over: Partial<KimiConfigSnapshot>): EngineConfigsSnapshot =>
+      emptySnap({
+        kimi: {
+          home: '/home/.kimi-code',
+          configPath: '/home/.kimi-code/config.toml',
+          exists: true,
+          version: '2.8.1',
+          providers: [],
+          kap: { installed: true, running: false },
+          ...over,
+        },
+      });
+    const base = { id: 'p', type: 'kimi', baseUrl: '', hasKey: false, models: [] };
+
+    // 上游判为配置冲突（api_key + oauth 同设）→ 引擎解析模型时即报错，不算就绪
+    const conflict = kimi({ providers: [{ ...base, hasKey: true, hasOAuth: true, conflict: true }] });
+    expect(resolveOnboardingEngineState('kimi', avail, conflict)).toEqual({ status: 'needs-auth', version: '2.8.1' });
+    expect(summarizeOnboardingEngines(ENGINE_IDS, avail, conflict).anyUsable).toBe(false);
+
+    for (const auth of [{ hasEnvTableKey: true }, { hasAmbientAuth: true }]) {
+      const snap = kimi({ providers: [{ ...base, ...auth }] });
+      expect(resolveOnboardingEngineState('kimi', avail, snap)).toEqual({ status: 'ready', version: '2.8.1' });
+      expect(summarizeOnboardingEngines(ENGINE_IDS, avail, snap).anyUsable).toBe(true);
+    }
+
+    // 模型级凭据
+    expect(resolveOnboardingEngineState('kimi', avail, kimi({ hasModelAuth: true }))).toEqual({
+      status: 'ready',
+      version: '2.8.1',
+    });
+
+    // 可用性与就绪同源：就绪的快照引擎一定可选
+    const keyed = kimi({ providers: [{ ...base, hasKey: true }] });
+    expect(engineAvailabilityFromSnapshot(keyed).kimi).toBe(true);
+  });
+
+  it('Kimi 无 config.toml → 不可用且不算就绪（KIMI_MODEL_* 零配置环境模型刻意不在本判断里半支持）', () => {
+    const noConfig = emptySnap({
+      kimi: {
+        home: '/home/.kimi-code',
+        configPath: '/home/.kimi-code/config.toml',
+        exists: false,
+        version: '2.8.1',
+        providers: [],
+        kap: { installed: true, running: false },
+      },
+    });
+    expect(resolveOnboardingEngineState('kimi', allFalseAvailability(), noConfig)).toEqual({
+      status: 'needs-auth',
+      version: '2.8.1',
+    });
+    expect(engineAvailabilityFromSnapshot(noConfig).kimi).toBe(false);
+  });
+
+  it('Kimi 未安装、无 config.toml → missing 出口', () => {
+    const snap = emptySnap({
+      kimi: {
+        home: '/home/.kimi-code',
+        configPath: '/home/.kimi-code/config.toml',
+        exists: false,
+        providers: [],
+        kap: { installed: false, running: false },
+      },
+    });
+    expect(resolveOnboardingEngineState('kimi', allFalseAvailability(), snap)).toEqual({
+      status: 'missing',
+      version: undefined,
+    });
   });
 });

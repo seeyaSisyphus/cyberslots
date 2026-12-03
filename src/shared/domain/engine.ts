@@ -377,7 +377,21 @@ export interface KimiConfigProvider {
   /** kosong provider type：kimi / openai / openai_responses / anthropic … */
   type: string;
   baseUrl: string;
+  /** 内联 api_key 已配置（非空白）；不传输密钥本体。 */
   hasKey: boolean;
+  /** api_key_env 已声明且对应环境变量有非空白值；不传输变量名或密钥本体。 */
+  hasEnvKey?: boolean;
+  /** `[providers.<id>.env]` 子表里有该 provider type 的惯用凭据键且非空白，并且它确实是生效来源
+   *  （未同时声明 api_key / api_key_env）；不传输键名或密钥本体。 */
+  hasEnvTableKey?: boolean;
+  /** 已声明 OAuth 引用（storage ∈ {file,keyring} + 非空 key）；只表示配置就绪，不传输引用或令牌本体。 */
+  hasOAuth?: boolean;
+  /** 走云厂商环境凭据链（bedrock 的 AWS 凭证链 / google-genai 的 Vertex ADC）且无其它声明来源；
+   *  这类 provider 的配置面本就没有密钥字段。 */
+  hasAmbientAuth?: boolean;
+  /** 上游判为配置冲突（api_key / api_key_env / oauth 互斥，或 env 子表键与 oauth 同设）：
+   *  引擎解析模型时即抛 CONFIG_INVALID，不算就绪。 */
+  conflict?: boolean;
   models: KimiConfigModel[];
 }
 
@@ -418,6 +432,8 @@ export interface KimiConfigSnapshot {
   version?: string;
   defaultModel?: string;
   providers: KimiConfigProvider[];
+  /** 某个 `models.<alias>` 自带 api_key 或 oauth（上游模型级凭据优先于 provider）。 */
+  hasModelAuth?: boolean;
   error?: string;
   /** KAP 通道（kimi web server）可用性探测：启动/设置页展示用。 */
   kap?: KapDetection;

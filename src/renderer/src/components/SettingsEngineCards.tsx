@@ -3,7 +3,8 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Eye, EyeOff, RotateCcw, Search } from 'lucide-react';
-import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, PartialEngineMap } from '@shared/types';
+import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigProvider, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, PartialEngineMap } from '@shared/types';
+import { kimiProviderAuthKind } from '@shared/engines';
 import { isVersionAboveTestedBaseline, latestTestedVersion } from '@shared/engineCertification';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { ClaudeSkillProposalsProbeResult } from '@shared/ipc';
@@ -88,14 +89,13 @@ export function KimiConfigCard({ snap }: { snap: KimiConfigSnapshot }): JSX.Elem
       ) : (
         <div className="space-y-1.5 text-[12px]">
           <ReadonlyRow label={t('cfgActiveModel')} value={snap.defaultModel ?? '—'} />
+          {snap.hasModelAuth === true && <div className="text-[11px] text-ok">{t('cfgModelAuth')}</div>}
           {snap.providers.map((p) => (
             <div key={p.id} className="rounded-lg border border-line bg-bg-input px-3 py-2">
               <div className="flex items-center gap-2">
                 <span className="font-medium">{p.id}</span>
                 <span className="rounded-md bg-bg-panel px-1.5 text-[10px] text-ink-faint">{p.type}</span>
-                <span className={`rounded-md px-1.5 text-[10px] ${p.hasKey ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
-                  {p.hasKey ? t('cfgKeySet') : t('cfgKeyMissing')}
-                </span>
+                <KimiAuthBadge provider={p} />
               </div>
               <div className="mt-0.5 truncate font-mono text-[11px] text-ink-faint">{p.baseUrl}</div>
               {p.models.length > 0 && (
@@ -113,6 +113,19 @@ export function KimiConfigCard({ snap }: { snap: KimiConfigSnapshot }): JSX.Elem
         </div>
       )}
     </CardShell>
+  );
+}
+
+/** Kimi provider 的认证徽章 —— 判据是 `@shared/engines` 的单一真源谓词（与首启引导同源），
+ *  严禁在这里再手写一份「有没有凭据」的判断（OAuth / api_key_env / 子表键 / 云厂商环境凭据都算已认证）。 */
+function KimiAuthBadge({ provider }: { provider: KimiConfigProvider }): JSX.Element {
+  const t = useT();
+  const kind = kimiProviderAuthKind(provider);
+  const ok = kind === 'key' || kind === 'auth';
+  return (
+    <span className={`rounded-md px-1.5 text-[10px] ${ok ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
+      {kind === 'key' ? t('cfgKeySet') : kind === 'auth' ? t('cfgAuthReady') : kind === 'conflict' ? t('cfgAuthConflict') : t('cfgKeyMissing')}
+    </span>
   );
 }
 

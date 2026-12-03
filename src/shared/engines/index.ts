@@ -8,6 +8,13 @@ import { CLAUDE_MANIFEST } from './claude.manifest';
 import { CODEX_MANIFEST } from './codex.manifest';
 import { DSH_MANIFEST } from './dsh.manifest';
 import { KIMI_MANIFEST } from './kimi.manifest';
+
+export {
+  kimiProviderAuthed,
+  kimiProviderAuthKind,
+  kimiSnapshotAuthed,
+  type KimiProviderAuthKind,
+} from './kimi.manifest';
 import type {
   EffortControlVariant,
   EffortSelectionStrategy,
