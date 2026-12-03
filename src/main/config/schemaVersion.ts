@@ -29,9 +29,13 @@
  */
 
 import { migrateLegacyComposerLayout } from '@shared/composerLayout';
+import { WEB_TAB_LIMIT_DEFAULT } from '@shared/webBrowser';
+
+/** 旧版内置浏览器默认页签上限（v2 → v3 仅将仍停留在旧默认 8 的配置升级为 20）。 */
+const LEGACY_WEB_TAB_LIMIT = 8;
 
 /** 当前持久化代次。**改这个数字必须同时新增一个迁移函数**（见 MIGRATIONS）。 */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** 未标版本的旧数据 = v0（历史数据全部由此起步）。 */
 export const LEGACY_VERSION = 0;
@@ -74,6 +78,20 @@ export const MIGRATIONS: readonly Migration[] = [
       const migratedLayout = migrateLegacyComposerLayout(obj.composerLayout, obj.engineOrder);
       const { composerLayout: _legacy, ...rest } = obj;
       return migratedLayout ? { ...rest, composerLayout: migratedLayout } : rest;
+    },
+  },
+  // v2 → v3：将内置浏览器旧默认标签页上限 8 迁移为新默认值 20（保留用户自定义的非 8 值）。
+  {
+    from: 2,
+    description: '将内置浏览器旧默认标签页上限 8 迁移为 20',
+    migrate: (data) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+      const obj = data as Record<string, unknown>;
+      const browser = obj.browser;
+      if (!browser || typeof browser !== 'object' || Array.isArray(browser)) return data;
+      const b = browser as Record<string, unknown>;
+      if (b.tabLimit !== LEGACY_WEB_TAB_LIMIT) return data;
+      return { ...obj, browser: { ...b, tabLimit: WEB_TAB_LIMIT_DEFAULT } };
     },
   },
 ];

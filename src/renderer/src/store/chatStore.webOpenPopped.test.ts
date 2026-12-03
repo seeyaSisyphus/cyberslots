@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebViewState } from '@shared/webBrowser';
 
 import { useChatStore } from './chatStore';
+import { useToastStore } from './toastStore';
 
 function makeView(popped: boolean): WebViewState {
   return {
@@ -51,6 +52,7 @@ describe('webOpenInPanel · 弹出态与内嵌态分流', () => {
       dockFocusSidebar: null,
       sidebarCollapsed: false,
     });
+    useToastStore.getState().dismiss();
   });
 
   it('内嵌态（未弹出）：展开右侧网页面板、按需开启 dockFocus，并调用 webOpen', async () => {
@@ -94,5 +96,20 @@ describe('webOpenInPanel · 弹出态与内嵌态分流', () => {
     await useChatStore.getState().webOpenInPanel('s1', 'https://example.com/c');
 
     expect(useChatStore.getState().rightPanels.s1).toEqual({ open: true, activeTab: 'web' });
+  });
+
+  it('达到页签上限时：webOpen 返回 tab-limit 后弹出 warn Toast 提示', async () => {
+    webOpenMock.mockResolvedValueOnce({ ok: false, reason: 'tab-limit', limit: 20 });
+    useChatStore.setState({
+      settings: { language: 'zh', browser: { tabLimit: 20 } } as never,
+      webViews: { s1: makeView(false) },
+      rightPanels: { s1: { open: false, activeTab: 'files' } },
+    });
+
+    await useChatStore.getState().webOpenInPanel('s1', 'https://example.com/21');
+
+    const toast = useToastStore.getState().active;
+    expect(toast?.kind).toBe('warn');
+    expect(toast?.message).toContain('20');
   });
 });

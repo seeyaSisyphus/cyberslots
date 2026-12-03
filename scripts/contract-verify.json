@@ -4421,6 +4421,16 @@
       "owner": [
         "src/renderer/src/components/EngineCliVersionSection.tsx"
       ]
+    },
+    "765": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webTabOpenPolicy.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webTabOpenPolicy.ts",
+        "src/main/webbrowser/WebBrowserService.ts"
+      ]
     }
   }
 }

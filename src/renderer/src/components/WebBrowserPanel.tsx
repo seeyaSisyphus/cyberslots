@@ -24,8 +24,10 @@ import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
 import type { SessionMeta } from '@shared/types';
 import {
   WEB_AGENT_WIDE_VIEWPORT_PX,
+  WEB_TAB_LIMIT_DEFAULT,
   type WebBookmark,
   type WebChromeHistoryEntry,
+  type WebTabOpenResult,
   type WebUrlPoolEntry,
   type WebViewportPreset,
 } from '@shared/webBrowser';
@@ -37,6 +39,7 @@ import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
 import OnboardingTipBanner from './onboarding/OnboardingTipBanner';
 import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useAirspaceHidden, useAirspaceLayer, useAirspaceStore } from '../store/airspaceStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
@@ -203,7 +206,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   /** 复核层是否真的可见：渲染门与 airspace 隐藏必须同源 —— 否则 unsynced 那一拍
    *  只剩「页面被藏起来、弹层还没渲染」的空白面板。 */
   const reviewVisible = reviewOpen && recSynced && recSteps.length > 0;
-  const tabLimit = useChatStore((s) => s.settings?.browser.tabLimit ?? 8);
+  const tabLimit = useChatStore((s) => s.settings?.browser.tabLimit) ?? view?.tabLimit ?? WEB_TAB_LIMIT_DEFAULT;
   // 抽屉关闭时也把 preserve-log 偏好同步给主进程（主帧导航按它决定是否清缓冲）。
   useEffect(() => {
     if (drawerOpen || !hasView) return;
@@ -626,7 +629,12 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                 className="shrink-0 rounded-lg p-1 text-ink-faint transition-colors hover:bg-bg/40 hover:text-ink disabled:opacity-30"
                 disabled={tabs.length >= tabLimit}
                 onClick={() => {
-                  void window.cyberslots.webTabNew(sessionId);
+                  void Promise.resolve(window.cyberslots.webTabNew(sessionId)).then((res) => {
+                    const r = res as WebTabOpenResult | undefined;
+                    if (r && !r.ok && r.reason === 'tab-limit') {
+                      showToast({ message: t('webTabLimitToast', { n: r.limit ?? tabLimit }), kind: 'warn' });
+                    }
+                  });
                   addrRef.current?.focus();
                 }}
               >

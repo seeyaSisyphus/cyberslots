@@ -22,6 +22,7 @@ import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
 import { mergeComposerLayout, sanitizeComposerLayout } from '@shared/composerLayout';
 import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
+import { WEB_TAB_LIMIT_DEFAULT, WEB_VIEW_LRU_LIMIT_DEFAULT } from '@shared/webBrowser';
 import type { SettingsWritePatch } from '@shared/remote';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
@@ -118,8 +119,8 @@ const DEFAULTS: AppSettings = {
     partitionScope: 'project',
     ownershipRules: [],
     trustedCerts: [],
-    tabLimit: 8,
-    viewLruLimit: 3,
+    tabLimit: WEB_TAB_LIMIT_DEFAULT,
+    viewLruLimit: WEB_VIEW_LRU_LIMIT_DEFAULT,
     viewportDefault: 'adaptive',
     devtoolsMode: 'detach',
     annotateDefaultAction: 'send',

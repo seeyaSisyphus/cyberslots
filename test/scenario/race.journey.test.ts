@@ -22,6 +22,7 @@ import type { RaceGroup, RaceRoleConfigs } from '@shared/race';
 import { raceMemberStatus } from '@shared/raceMemberStatus';
 import { raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { toRemoteRaceGroup } from '../../src/main/remote/raceProjection';
+import { SCHEMA_VERSION } from '../../src/main/config/schemaVersion';
 import { HANG, createUserDataDir, createWorld, removeUserDataDir, until } from './harness';
 import type { EngineScript, World } from './harness';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -225,7 +226,7 @@ describe('赛马全链旅程（场景）', () => {
     expect(g2.stage).toBe('judging');
     expect(bothEnds(world, g2).remote.awaitingDecision).toBe(true);
     const upgraded = JSON.parse(readFileSync(file, 'utf8')) as { schemaVersion: number; races: RaceGroup[] };
-    expect(upgraded.schemaVersion).toBe(2);
+    expect(upgraded.schemaVersion).toBe(SCHEMA_VERSION);
     expect(upgraded.races.map((r) => r.id)).toEqual([g.id]);
   }, 90_000);
 

@@ -17,6 +17,8 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  WEB_TAB_LIMIT_DEFAULT,
+  WEB_TAB_LIMIT_MAX,
   WEB_VIEWPORT_PRESETS,
   type WebOwnershipRule,
   type WebSessionInfo,
@@ -31,8 +33,8 @@ import type { WebGroup, WebTab } from './webBrowserTypes';
 
 /** 持久化组上限（按最近更新时间降序保留，防历史孤儿无限膨胀）。 */
 const MAX_PERSISTED_GROUPS = 100;
-/** 单组落盘页签硬上限（即使设置下调，落盘不超常规容积）。 */
-const MAX_PERSISTED_TABS = 20;
+/** 单组落盘页签硬上限（与设置页上限对齐，即使设置下调，落盘不超常规容积）。 */
+const MAX_PERSISTED_TABS = WEB_TAB_LIMIT_MAX;
 /** 导航/切页高频变更的防抖落盘间隔（ms）。 */
 const PERSIST_DEBOUNCE_MS = 800;
 
@@ -440,7 +442,7 @@ export class WebTabRestoreStore {
       return [];
     }
     const metaById = new Map(alive.map((s) => [s.id, s]));
-    const cap = Math.max(1, Math.min(MAX_PERSISTED_TABS, Math.round(tabLimit || 8)));
+    const cap = Math.max(1, Math.min(MAX_PERSISTED_TABS, Math.round(tabLimit || WEB_TAB_LIMIT_DEFAULT)));
     const out: RestorableWebGroup[] = [];
     let pruned = false;
 

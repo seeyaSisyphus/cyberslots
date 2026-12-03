@@ -94,7 +94,7 @@ import type {
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebTabOpenResult, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
 export const IPC = {
   // renderer → main (invoke/handle)
   sessionCreate: 'session:create',
@@ -2310,13 +2310,13 @@ export interface CyberSlotsApi {
   /** 订阅受管桌面状态全量推送（main → renderer）。 */
   onComputerEvent(listener: (state: ComputerPanelState) => void): () => void;
   // --- 内置浏览器（WebContentsView dock + 页面批注；按 sessionId 分桶） ---
-  /** 确保会话视图存在并（可选）导航；视图惰性创建，LRU 上限内常驻。 */
-  webOpen(sessionId: string, url?: string): Promise<void>;
+  /** 确保会话视图存在并（可选）导航；已有组时开新页签（不覆盖已有页签），超限返回 tab-limit。 */
+  webOpen(sessionId: string, url?: string): Promise<WebTabOpenResult | void>;
   /** 销毁会话视图（render 进程立即释放）。 */
   webClose(sessionId: string): Promise<void>;
   webNavigate(sessionId: string, url: string): Promise<void>;
   /** 新建 tab 并激活（url 缺省 = 空白 tab 等地址栏输入；受 tabLimit 上限约束）。 */
-  webTabNew(sessionId: string, url?: string): Promise<void>;
+  webTabNew(sessionId: string, url?: string): Promise<WebTabOpenResult | void>;
   /** 关闭指定 tab（关活动 tab 先切相邻；最后一个 = 视图回 off）。 */
   webTabClose(sessionId: string, tabId: string): Promise<void>;
   /** 激活 tab（冻结 tab 惰性重建 view 并加载记录 URL）。 */

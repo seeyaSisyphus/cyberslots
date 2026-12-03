@@ -22,6 +22,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { RaceManager } from './RaceManager';
+import { SCHEMA_VERSION } from '../config/schemaVersion';
 
 const dirs: string[] = [];
 beforeEach(() => {
@@ -122,7 +123,7 @@ describe('RaceManager 存量角色引擎迁移', () => {
     );
     makeManager();
     const disk = JSON.parse(readFileSync(join(state.dir, 'races.json'), 'utf8')) as { schemaVersion: number; races: RaceGroup[] };
-    expect(disk.schemaVersion).toBe(2);
+    expect(disk.schemaVersion).toBe(SCHEMA_VERSION);
     expect(disk.races[0]!.roles.racerA.engine).toBe('omp');
   });
 });

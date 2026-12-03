@@ -13,7 +13,13 @@ import { Plus, Trash2 } from 'lucide-react';
 
 import type { AppSettings } from '@shared/types';
 import type { WebBrowserSettings, WebChromeProfile, WebOwnershipRule, WebPasswordSnapshot, WebPermission, WebPermissionPolicy, WebViewportPreset } from '@shared/webBrowser';
-import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
+import {
+  WEB_TAB_LIMIT_MAX,
+  WEB_TAB_LIMIT_MIN,
+  WEB_VIEWPORT_PRESETS,
+  WEB_VIEW_LRU_LIMIT_MAX,
+  WEB_VIEW_LRU_LIMIT_MIN,
+} from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { confirmAction } from '../store/confirmStore';
 import { useChatStore } from '../store/chatStore';
@@ -45,14 +51,26 @@ const PERMISSION_ROWS: { id: WebPermission; labelKey: 'webPermGeolocation' | 'we
   { id: 'openExternal', labelKey: 'webPermOpenExternal' },
 ];
 
-/** 1–20 数字输入：草稿态 blur/Enter 提交，非法输入回退当前值（同 engineTurnTimeout 模式）。 */
-function LimitField({ label, value, onCommit }: { label: string; value: number; onCommit: (n: number) => void }): JSX.Element {
+/** 范围受限数字输入：草稿态 blur/Enter 提交，非法输入回退当前值（同 engineTurnTimeout 模式）。 */
+function LimitField({
+  label,
+  value,
+  min,
+  max,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  onCommit: (n: number) => void;
+}): JSX.Element {
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
   const save = (): void => {
     const raw = draft.trim();
     const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : value;
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : value;
     setDraft(String(next));
     if (next !== value) onCommit(next);
   };
@@ -510,8 +528,20 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
       <Section title={t('webSecAdvanced')}>
         <SettingGroup>
           <div data-settings-row data-settings-hint={t('webSetLimitHint')} className="group/row flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2.5">
-            <LimitField label={t('webSetTabLimit')} value={browser.tabLimit} onCommit={(n) => patch({ tabLimit: n })} />
-            <LimitField label={t('webSetViewLru')} value={browser.viewLruLimit} onCommit={(n) => patch({ viewLruLimit: n })} />
+            <LimitField
+              label={t('webSetTabLimit')}
+              value={browser.tabLimit}
+              min={WEB_TAB_LIMIT_MIN}
+              max={WEB_TAB_LIMIT_MAX}
+              onCommit={(n) => patch({ tabLimit: n })}
+            />
+            <LimitField
+              label={t('webSetViewLru')}
+              value={browser.viewLruLimit}
+              min={WEB_VIEW_LRU_LIMIT_MIN}
+              max={WEB_VIEW_LRU_LIMIT_MAX}
+              onCommit={(n) => patch({ viewLruLimit: n })}
+            />
             <SettingInfoTip content={t('webSetLimitHint')} />
           </div>
 

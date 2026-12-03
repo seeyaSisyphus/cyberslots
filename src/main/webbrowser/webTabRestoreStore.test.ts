@@ -295,4 +295,22 @@ describe('WebTabRestoreStore', () => {
     expect(list[0]?.tabs).toHaveLength(2);
     expect(list[0]?.activeIndex).toBe(1);
   });
+
+  it('支持超过 20 个页签（上限随 WEB_TAB_LIMIT_MAX=50 放宽）', () => {
+    const dir = makeDir();
+    const tabs = Array.from({ length: 30 }, (_, i) =>
+      makeTab({ id: `t${i + 1}`, url: `https://example.com/${i + 1}`, title: `T${i + 1}` }),
+    );
+    const g = makeGroup('s1', 'D:/a', tabs, 't30');
+    new WebTabRestoreStore(dir).flush([g], true);
+
+    const list = new WebTabRestoreStore(dir).pendingForSync(
+      [{ id: 's1', root: 'D:/a', archived: false }],
+      true,
+      30,
+      new Set(),
+    );
+    expect(list[0]?.tabs).toHaveLength(30);
+    expect(list[0]?.activeIndex).toBe(29);
+  });
 });

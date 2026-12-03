@@ -385,4 +385,40 @@ describe('★ 数组文件：代次记在 sidecar，不再每次启动被重写'
     expect(second.migrated).toEqual([]);
     expect(second.failed).toEqual([]);
   });
+
+  it('v2 → v3 settings.json：旧默认 tabLimit=8 升至 20 并留 .v2.bak；用户自定义非 8 值原样保留', () => {
+    const v2DefaultRaw = JSON.stringify({ schemaVersion: 2, browser: { tabLimit: 8, viewLruLimit: 3 } }, null, 2);
+    writeFileSync(join(dir, 'settings.json'), v2DefaultRaw, 'utf8');
+
+    const r1 = migrateDataDirSchemas(dir, dirIo());
+    expect(r1.failed).toEqual([]);
+    expect(r1.migrated.map((m) => m.file)).toEqual(['settings.json']);
+    expect(readFileSync(join(dir, 'settings.json.v2.bak'), 'utf8')).toBe(v2DefaultRaw);
+    const upgraded = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as {
+      schemaVersion: number;
+      browser: { tabLimit: number; viewLruLimit: number };
+    };
+    expect(upgraded.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(upgraded.browser).toEqual({ tabLimit: 20, viewLruLimit: 3 });
+
+    // 用户自定义非 8 值（如 12）不被覆盖
+    const customDir = mkdtempSync(join(tmpdir(), 'cs-schema-custom-'));
+    try {
+      writeFileSync(
+        join(customDir, 'settings.json'),
+        JSON.stringify({ schemaVersion: 2, browser: { tabLimit: 12 } }),
+        'utf8',
+      );
+      const r2 = migrateDataDirSchemas(customDir, dirIo());
+      expect(r2.failed).toEqual([]);
+      const customMigrated = JSON.parse(readFileSync(join(customDir, 'settings.json'), 'utf8')) as {
+        schemaVersion: number;
+        browser: { tabLimit: number };
+      };
+      expect(customMigrated.schemaVersion).toBe(SCHEMA_VERSION);
+      expect(customMigrated.browser.tabLimit).toBe(12);
+    } finally {
+      rmSync(customDir, { recursive: true, force: true });
+    }
+  });
 });

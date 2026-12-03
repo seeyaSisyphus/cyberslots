@@ -3,7 +3,14 @@
  * 参数经 query string 下发：sessionId / lang（zh|en）/ theme（dark|light|white）。
  * 通信全部走 preload 暴露的 window.cyberslots.* API（仅置顶 pin 新增 webPopupPin IPC）。
  */
-import type { WebDownloadItem, WebPermissionAsk, WebPermissionDecision, WebViewState } from '@shared/webBrowser';
+import {
+  WEB_TAB_LIMIT_DEFAULT,
+  type WebDownloadItem,
+  type WebPermissionAsk,
+  type WebPermissionDecision,
+  type WebTabOpenResult,
+  type WebViewState,
+} from '@shared/webBrowser';
 import { escapeHtml } from '@shared/text';
 import { popupTipLines, setPopupTip, unmountPopupTips } from './popupTip';
 
@@ -356,12 +363,12 @@ const TAB_CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor
 const TAB_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>';
 const SESSION_ICON_SVG = '<svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>';
 
-/** 页签条渲染：全量重建（页签数受 tabLimit 约束，量级 ≤8，重建成本可忽略）。 */
+/** 页签条渲染：全量重建（页签数受 tabLimit 约束，量级 ≤50，重建成本可忽略）。 */
 let lastTabSig = '';
 
 function applyTabs(s: WebViewState): void {
   const tabs = s.tabs ?? [];
-  const limit = s.tabLimit || 8;
+  const limit = s.tabLimit || WEB_TAB_LIMIT_DEFAULT;
   const sig = `${lang}|${sessionTitle}|${limit}|${s.activeTabId}|` +
     tabs.map((tab) => `${tab.id}\0${tab.title}\0${tab.url}\0${tab.frozen ? 1 : 0}\0${tab.owner}`).join('\x01');
   if (sig === lastTabSig) return;
@@ -430,7 +437,14 @@ function applyTabs(s: WebViewState): void {
   const full = tabs.length >= limit;
   plus.disabled = full;
   setPopupTip(plus, full ? t.tabLimit.replace('{n}', String(limit)) : t.tabNew);
-  plus.addEventListener('click', () => void window.cyberslots.webTabNew(sessionId));
+  plus.addEventListener('click', () => {
+    void Promise.resolve(window.cyberslots.webTabNew(sessionId)).then((res) => {
+      const r = res as WebTabOpenResult | undefined;
+      if (r && !r.ok && r.reason === 'tab-limit') {
+        showHint(t.tabLimit.replace('{n}', String(r.limit ?? limit)), plus);
+      }
+    });
+  });
   frag.appendChild(plus);
   // 右侧留白吃掉剩余宽度（拖拽移动窗口）
   const spacer = document.createElement('div');

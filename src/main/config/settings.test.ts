@@ -159,6 +159,16 @@ describe('browser.restoreTabs 消毒', () => {
   });
 });
 
+describe('browser.tabLimit 默认值与范围消毒', () => {
+  it('新装与缺字段默认 20；允许 1..50，越界钳制', () => {
+    expect(storeWith(undefined).get().browser.tabLimit).toBe(20);
+    expect(storeWith({ browser: {} }).get().browser.tabLimit).toBe(20);
+    expect(storeWith({ browser: { tabLimit: 35 } }).get().browser.tabLimit).toBe(35);
+    expect(storeWith({ browser: { tabLimit: 0 } }).get().browser.tabLimit).toBe(1);
+    expect(storeWith({ browser: { tabLimit: 99 } }).get().browser.tabLimit).toBe(50);
+  });
+});
+
 describe('subagentRoles 消毒与默认', () => {
   it('新装默认空表（零配置零入口）', () => {
     expect(storeWith(undefined).get().subagentRoles).toEqual({});

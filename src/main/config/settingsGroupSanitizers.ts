@@ -9,7 +9,14 @@ import type {
 } from '@shared/types';
 import { sanitizeDeviceTrustHours, sanitizeRemoteProvidersMap, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
-import { WEB_VIEWPORT_PRESETS, type WebBrowserSettings } from '@shared/webBrowser';
+import {
+  WEB_TAB_LIMIT_MAX,
+  WEB_TAB_LIMIT_MIN,
+  WEB_VIEW_LRU_LIMIT_MAX,
+  WEB_VIEW_LRU_LIMIT_MIN,
+  WEB_VIEWPORT_PRESETS,
+  type WebBrowserSettings,
+} from '@shared/webBrowser';
 
 import { log } from '../log/logger';
 
@@ -147,8 +154,8 @@ export function sanitizeBrowserSettings(raw: unknown, defaults: WebBrowserSettin
           (c): c is WebBrowserSettings['trustedCerts'][number] => !!c && typeof c.host === 'string' && !!c.host && typeof c.fingerprint === 'string' && !!c.fingerprint,
         )
       : defaults.trustedCerts,
-    tabLimit: clampInt(s.tabLimit, 1, 20, defaults.tabLimit),
-    viewLruLimit: clampInt(s.viewLruLimit, 1, 20, defaults.viewLruLimit),
+    tabLimit: clampInt(s.tabLimit, WEB_TAB_LIMIT_MIN, WEB_TAB_LIMIT_MAX, defaults.tabLimit),
+    viewLruLimit: clampInt(s.viewLruLimit, WEB_VIEW_LRU_LIMIT_MIN, WEB_VIEW_LRU_LIMIT_MAX, defaults.viewLruLimit),
     viewportDefault:
       s.viewportDefault === 'adaptive' || WEB_VIEWPORT_PRESETS.some((p) => p.id === s.viewportDefault)
         ? (s.viewportDefault as WebBrowserSettings['viewportDefault'])

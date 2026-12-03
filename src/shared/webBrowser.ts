@@ -7,6 +7,17 @@
  * 功能性落盘（URL 池 / partition）允许，但 URL 一律剥离 query/hash。
  */
 
+/** 内置浏览器默认页签上限（新建/链接打开/Agent 页签共用）。 */
+export const WEB_TAB_LIMIT_DEFAULT = 20;
+/** 内置浏览器页签上限允许区间。 */
+export const WEB_TAB_LIMIT_MIN = 1;
+export const WEB_TAB_LIMIT_MAX = 50;
+/** 内置浏览器默认常驻视图 LRU 上限。 */
+export const WEB_VIEW_LRU_LIMIT_DEFAULT = 3;
+/** 内置浏览器常驻视图 LRU 上限允许区间。 */
+export const WEB_VIEW_LRU_LIMIT_MIN = 1;
+export const WEB_VIEW_LRU_LIMIT_MAX = 20;
+
 /** 视口预设档位。adaptive = 跟随 dock 容器宽度（默认，不做设备模拟）。 */
 export type WebViewportPreset = 'adaptive' | '1280' | '1440' | 'iphone14' | 'ipad';
 
@@ -69,7 +80,7 @@ export interface WebBrowserSettings {
   ownershipRules: WebOwnershipRule[];
   /** 证书白名单（host + fingerprint；入口 = 证书错误页「信任此站点」按钮）。 */
   trustedCerts: WebTrustedCert[];
-  /** tab 上限（默认 8；每组 tab 数上限，超限禁用新建）。 */
+  /** tab 上限（默认 20；每组 tab 数上限，超限提示并禁新建）。 */
   tabLimit: number;
   /** 常驻视图 LRU 上限（默认 3 = 当前 + 最近 2）；同时约束每组存活（非冻结）view 数，超出自动冻结最久未活动的后台 tab。 */
   viewLruLimit: number;
@@ -100,6 +111,13 @@ export interface WebBrowserSettings {
 }
 
 export type WebTabOwner = 'user' | 'agent';
+
+/** 内置浏览器新建/打开页签结果（webOpen / webTabNew 共用）。 */
+export interface WebTabOpenResult {
+  ok: boolean;
+  reason?: 'tab-limit' | 'invalid-url';
+  limit?: number;
+}
 
 /** tab rail 展示用的单 tab 摘要（WebViewState.tabs 元素；§4 多 tab）。 */
 export interface WebTabInfo {
@@ -237,7 +255,7 @@ export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
   devtoolsMode: 'detach',
   tabs: [],
   activeTabId: '',
-  tabLimit: 8,
+  tabLimit: WEB_TAB_LIMIT_DEFAULT,
 };
 
 /** 单条页面批注（点选元素 + 用户指令 + 裁剪图附件）。 */

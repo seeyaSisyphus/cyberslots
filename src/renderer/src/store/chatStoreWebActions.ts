@@ -1,7 +1,8 @@
 import { sessionRootsOf } from '@shared/sessionRoots';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
 import type { AnnotationSelection } from '@shared/types';
-import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload, WebRecordingEvidence } from '@shared/webBrowser';
+import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload, WebRecordingEvidence, WebTabOpenResult } from '@shared/webBrowser';
+import { WEB_TAB_LIMIT_DEFAULT } from '@shared/webBrowser';
 
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
@@ -112,7 +113,7 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
       };
       const wasPopped = !!get().webViews[targetSessionId]?.popped;
       if (!wasPopped) openPanel();
-      await window.cyberslots.webOpen(targetSessionId, url);
+      const res = (await window.cyberslots.webOpen(targetSessionId, url)) as WebTabOpenResult | undefined;
       if (startMeta?.sidechat && !isSidechatRouteAlive(get().sessions, sessionId, startMeta.parentId)) {
         const deletedRoots = sessionRootsOf(startMeta);
         const keptRoots = get().sessions.flatMap((m) => sessionRootsOf(m));
@@ -122,6 +123,10 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
         return;
       }
       if (wasPopped && !get().webViews[targetSessionId]?.popped) openPanel();
+      if (res && !res.ok && res.reason === 'tab-limit') {
+        const limit = res.limit ?? get().settings?.browser.tabLimit ?? WEB_TAB_LIMIT_DEFAULT;
+        showToast({ message: translate('webTabLimitToast', { n: limit }), kind: 'warn' });
+      }
     },
 
     consumeWebDebugDrawerRequest(sessionId) {
