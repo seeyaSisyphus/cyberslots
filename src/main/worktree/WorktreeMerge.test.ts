@@ -1121,8 +1121,12 @@ describe('共享依赖软链不算未提交产出（node_modules symlink 合流�
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
     expect(lstatSync(join(e.path, 'node_modules')).isSymbolicLink()).toBe(true);
-    // git 裸口径下软链确为未跟踪条目（仓库 node_modules/ 尾斜杠 ignore 不覆盖 symlink；Windows junction 带尾斜杠）
-    expect(git(e.path, ['status', '--porcelain'])).toMatch(/^\?\? node_modules\/?$/);
+    // git 裸口径下：POSIX 软链不会被 `node_modules/`（尾斜杠）忽略；Windows junction 被 git 当作目录忽略
+    if (process.platform === 'win32') {
+      expect(git(e.path, ['status', '--porcelain'])).toMatch(/^(?:\?\? node_modules\/)?$/);
+    } else {
+      expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    }
     // 但合流链路全程不得把它当未提交产出
     writeFileSync(join(e.path, 'task.txt'), 'work');
     git(e.path, ['add', 'task.txt']); // 定点 add：AI/用户 `git add .` 误收软链属另一层危害，由类型对撞闸兜底
@@ -1149,8 +1153,12 @@ describe('共享依赖软链不算未提交产出（node_modules symlink 合流�
     // 软链入树 = 合流把 node_modules symlink 写进基线的灾难口子，必须封死
     expect(git(e.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).not.toContain('node_modules');
     expect(git(e.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).toContain('real.txt');
-    // 软链仍是未跟踪条目，但不再被当作脏阻断收尾（Windows junction 带尾斜杠）
-    expect(git(e.path, ['status', '--porcelain'])).toMatch(/^\?\? node_modules\/?$/);
+    // 软链保持未入库且不阻断收尾（Windows junction 命中 node_modules/ 时 porcelain 为空）
+    if (process.platform === 'win32') {
+      expect(git(e.path, ['status', '--porcelain'])).toMatch(/^(?:\?\? node_modules\/)?$/);
+    } else {
+      expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    }
     const { tip } = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
     expect(readFileSync(join(repo, 'real.txt'), 'utf8')).toBe('real work');

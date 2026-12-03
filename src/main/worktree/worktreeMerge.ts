@@ -429,7 +429,17 @@ export async function runQuickCommit(
         const links = await listSharedDepLinks(e.path);
         const dirty = filterDepLinks(await gitRead(e.path, ['status', '--porcelain'], 30000), links);
         if (dirty.length === 0) return;
-        const add = await gitRaw(e.path, ['add', '-A', '--', '.', ...links.map((l) => `:(exclude,literal)${l}`)], 30000);
+        // 已被 .gitignore 忽略的软链/junction（如 Windows 下 junction 命中 `node_modules/`）
+        // 若再带 `:(exclude,literal)` 传给 `git add -A -- .`，git 会报「ignored by .gitignore」非零退出；
+        // 仅对未被忽略（会出现在 porcelain 中的 symlink）加排除 pathspec。
+        const excludeLinks: string[] = [];
+        for (const l of links) {
+          if (!(await gitOk(e.path, ['check-ignore', '-q', '--', l]))) excludeLinks.push(l);
+        }
+        const addArgs = excludeLinks.length
+          ? ['add', '-A', '--', '.', ...excludeLinks.map((l) => `:(exclude,literal)${l}`)]
+          : ['add', '-A'];
+        const add = await gitRaw(e.path, addArgs, 30000);
         if (add.code !== 0) {
           Object.assign(row, { status: 'error', error: (add.stderr || 'git add failed').slice(0, 300) });
           return;
