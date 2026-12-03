@@ -429,3 +429,30 @@ export function resolveSessionActivity(input: SessionActivityInput): SessionActi
     archiveBlocked,
   };
 }
+
+export interface UnreadDisplayInput {
+  status: SessionStatus;
+  unread?: boolean;
+  updatedAt?: number;
+  interrupted?: unknown;
+  locked?: boolean;
+}
+
+/**
+ * 会话是否应亮「已完成未查看」未读金点（双端列表行 / 折叠组头 / 手机卡片唯一真源，契约 202）：
+ *  - 本体 `unread === true`，且未被本机已读账（`locallyReadAt >= updatedAt`）压制；
+ *  - 本体处于可收口空闲态（`idle` / `closed`、未被打断）且综合展示相位为 `'idle'`
+ *    （进行中 / 后台在跑 / 投递在途 / 赛马在跑或待决 / 待处理 / 报错 / 启动中一律不亮）。
+ */
+export function isSessionUnreadVisible(
+  session: UnreadDisplayInput,
+  activity?: Pick<SessionActivitySnapshot, 'displayPhase'>,
+  locallyReadAt?: number,
+): boolean {
+  if (!session.unread) return false;
+  if (locallyReadAt !== undefined && locallyReadAt >= (session.updatedAt ?? 0)) return false;
+  if ((session.status !== 'idle' && session.status !== 'closed') || Boolean(session.interrupted)) {
+    return false;
+  }
+  return activity ? activity.displayPhase === 'idle' : true;
+}

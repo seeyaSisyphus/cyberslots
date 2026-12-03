@@ -4367,6 +4367,24 @@
         "mobile/src/App.tsx",
         "mobile/src/components/TurnStats.tsx"
       ]
+    },
+    "761": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionActivity.test.ts",
+        "mobile/src/pages/HomePage.positionGroup.test.tsx",
+        "mobile/src/pages/HomePage.groupExpansion.test.tsx",
+        "src/renderer/src/components/Sidebar.collapse.test.tsx",
+        "scripts/check-reuse.mjs"
+      ],
+      "owner": [
+        "src/shared/sessionActivity.ts",
+        "mobile/src/components/PositionGroupHeader.tsx",
+        "mobile/src/components/SessionCard.tsx",
+        "mobile/src/components/SessionListRows.tsx",
+        "src/renderer/src/components/sidebar/SessionRow.tsx",
+        "src/renderer/src/components/sidebar/SidebarGroups.tsx"
+      ]
     }
   }
 }

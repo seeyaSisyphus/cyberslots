@@ -7,6 +7,7 @@ import {
   isConversationBusy,
   isSessionArchiveBlocked,
   isSessionTurnActive,
+  isSessionUnreadVisible,
   mobileRaceHintForSession,
   NO_HOST_RACE,
   parseHostRaceStatusSignature,
@@ -981,5 +982,75 @@ describe('mobile race projections', () => {
 describe('host race view-model compatibility', () => {
   it('keeps RaceGroup out of the view-model input type', () => {
     expectTypeOf<RaceGroup>().not.toMatchTypeOf<HostRaceViewModel>();
+  });
+});
+
+describe('isSessionUnreadVisible', () => {
+  it('only returns true when unread is set, not locally read, and displayPhase is idle', () => {
+    expect(isSessionUnreadVisible({ status: 'idle', unread: true, updatedAt: 100 })).toBe(true);
+    expect(isSessionUnreadVisible({ status: 'closed', unread: true, updatedAt: 100 })).toBe(true);
+    expect(isSessionUnreadVisible({ status: 'idle', unread: false, updatedAt: 100 })).toBe(false);
+    expect(isSessionUnreadVisible({ status: 'idle', updatedAt: 100 })).toBe(false);
+  });
+
+  it('suppresses unread when locallyReadAt covers updatedAt', () => {
+    expect(isSessionUnreadVisible({ status: 'idle', unread: true, updatedAt: 100 }, undefined, 100)).toBe(false);
+    expect(isSessionUnreadVisible({ status: 'idle', unread: true, updatedAt: 100 }, undefined, 150)).toBe(false);
+    expect(isSessionUnreadVisible({ status: 'idle', unread: true, updatedAt: 200 }, undefined, 100)).toBe(true);
+  });
+
+  it('suppresses unread across non-idle own statuses and interrupted state even without activity snapshot', () => {
+    for (const status of ['running', 'awaiting', 'error', 'starting'] as const) {
+      expect(isSessionUnreadVisible({ status, unread: true, updatedAt: 100 })).toBe(false);
+      expect(isSessionUnreadVisible({ status, unread: true, updatedAt: 100 }, activity(status))).toBe(false);
+    }
+    expect(
+      isSessionUnreadVisible({ status: 'idle', unread: true, updatedAt: 100, interrupted: { at: 50 } }),
+    ).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100, interrupted: { at: 50 } },
+        activity('idle', { interrupted: true }),
+      ),
+    ).toBe(false);
+  });
+
+  it('suppresses unread when external activity (background / dispatching / host race) makes displayPhase non-idle', () => {
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100 },
+        activity('idle', { bgActive: true }),
+      ),
+    ).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100 },
+        activity('idle', { dispatching: true }),
+      ),
+    ).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100 },
+        activity('idle', { sending: true }),
+      ),
+    ).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100 },
+        activity('idle', { hostRace: raceRunning }),
+      ),
+    ).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100 },
+        activity('idle', { hostRace: raceAwaitingDecision }),
+      ),
+    ).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: true, updatedAt: 100 },
+        activity('idle', { hostRace: raceInterrupted }),
+      ),
+    ).toBe(false);
   });
 });

@@ -17,6 +17,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { starPath } from '@shared/starGlyphs';
+import { isSessionUnreadVisible } from '@shared/sessionActivity';
 import { useSessionActivityMap } from '../hooks/useSessionActivity';
 import { PlanetOrbit } from './PlanetOrbit';
 import { Ic } from './TurnParts';
@@ -112,11 +113,14 @@ export function PositionGroupHeader({
     let hasUnread = false;
     for (const s of group.sessions) {
       const activity = activities.get(s.id);
-      if (activity?.isAwaiting || activity?.isError || activity?.isInterrupted) {
+      const isAttention = activity
+        ? activity.isAwaiting || activity.isError || activity.isInterrupted
+        : s.status === 'awaiting' || s.status === 'error' || Boolean(s.interrupted);
+      if (isAttention) {
         hasAttention = true;
         break;
       }
-      if (s.unread && s.updatedAt > (locallyRead[s.id] ?? 0)) {
+      if (isSessionUnreadVisible(s, activity, locallyRead[s.id])) {
         hasUnread = true;
       }
     }

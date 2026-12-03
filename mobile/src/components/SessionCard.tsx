@@ -11,7 +11,7 @@ import { AgentOrbitRing } from './AgentOrbitRing';
 import { Ic } from './TurnParts';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
-import { isSessionArchiveBlocked, isSessionTurnActive } from '@shared/sessionActivity';
+import { isSessionArchiveBlocked, isSessionTurnActive, isSessionUnreadVisible } from '@shared/sessionActivity';
 import { useHostRaceSummary, useSessionActivity } from '../hooks/useSessionActivity';
 import { useI18nStore, useT } from '../i18n';
 
@@ -115,7 +115,6 @@ export function SessionCard({
   const hasRace = hostRace.hasRace;
   const raceActive = hostRace.latestActive;
   const conversationBusy = activity.conversationRunning;
-  const awaitingInput = session.status === 'awaiting';
   const engineStarting = activity.displayPhase === 'starting';
   const busy = activity.isRunning;
   const raceAwaiting = activity.displayPhase === 'awaiting' && activity.source === 'race';
@@ -127,15 +126,8 @@ export function SessionCard({
     raceActive: activity.raceActive,
   });
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
-  // 未读是会话自身状态（语义「已完成未查看」）：只有本体 unread、未被本地已读压制，
-  // 且当前未处于进行中/等待用户确认(awaiting)/后台任务挂起/赛马等待决策时才亮黄点。
-  const showUnread =
-    !!session.unread &&
-    locallyReadAt !== session.updatedAt &&
-    !busy &&
-    !awaitingInput &&
-    !bgRunning &&
-    !raceAwaiting;
+  // 未读是会话自身状态（语义「已完成未查看」）：与折叠组头及桌面侧栏共用唯一真源。
+  const showUnread = isSessionUnreadVisible(session, activity, locallyReadAt);
   // 隔离 worktree 待合流状态（分支图标默认高亮）：冲突中琥珀、待合流提交/
   // 未提交改动金色、干净/无数据中性灰。dirty===true 判等（旧桌面不返回该
   // 字段，undefined 按 false 处理）。快照更新时仅本会话条目引用变化的卡重渲染。

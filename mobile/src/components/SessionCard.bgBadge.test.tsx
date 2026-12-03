@@ -52,7 +52,7 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     host = document.createElement('div');
     document.body.appendChild(host);
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ activeSwipeId: null, sessions: [], toast: null, dispatching: {}, raceViewModels: {} });
+    useRemoteStore.setState({ activeSwipeId: null, sessions: [], toast: null, dispatching: {}, raceViewModels: {}, locallyRead: {} });
     root = createRoot(host);
   });
 
@@ -235,8 +235,24 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     await render({ ...sessionOf('awaiting'), unread: true });
     expect(unreadDot()).toBeNull();
 
+    // starting / error / interrupted 即使残留 unread 也不亮未读金点
+    await render({ ...sessionOf('starting'), unread: true });
+    expect(unreadDot()).toBeNull();
+
+    await render({ ...sessionOf('error'), unread: true });
+    expect(unreadDot()).toBeNull();
+
+    await render({ ...sessionOf('idle', true), unread: true });
+    expect(unreadDot()).toBeNull();
+
     await render({ ...sessionOf('idle'), unread: true }, { alive: 0, pending: 0 });
     expect(orbit(host)).toBeNull();
     expect(unreadDot()).not.toBeNull();
+
+    // 本机已读覆盖 updatedAt 时压制未读金点
+    const readSession = { ...sessionOf('idle'), unread: true };
+    useRemoteStore.setState({ locallyRead: { [SID]: readSession.updatedAt } });
+    await render(readSession, { alive: 0, pending: 0 });
+    expect(unreadDot()).toBeNull();
   });
 });

@@ -27,6 +27,7 @@ import { timeAgo } from '@shared/format';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import {
   NO_HOST_RACE as NO_HOST_RACE_SUMMARY,
+  isSessionUnreadVisible,
   resolveSessionActivity,
   type HostRaceSummary,
   type SessionActivitySnapshot,
@@ -843,7 +844,7 @@ export function RowIndicatorPresenter({
       // 引擎预热本身不算对话在途（后台/赛马会把相位抬到 running），仅显示相对时间。
       return time();
     default:
-      if (meta.unread) {
+      if (isSessionUnreadVisible(meta, activity)) {
         return (
           <Tip content={t('unreadDoneTitle')}>
             {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}

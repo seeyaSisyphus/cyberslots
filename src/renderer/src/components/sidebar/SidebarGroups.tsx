@@ -30,7 +30,10 @@ import {
   getSessionActivitySnapshot,
   useSessionActivityMap,
 } from '../../hooks/useSessionActivity';
-import type { SessionActivitySnapshot } from '@shared/sessionActivity';
+import {
+  isSessionUnreadVisible,
+  type SessionActivitySnapshot,
+} from '@shared/sessionActivity';
 import { useBatchSessionMutation } from '../../hooks/useBatchSessionMutation';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import DotMenu from '../DotMenu';
@@ -241,9 +244,11 @@ function CollapsedSummary({
   if (sessions.length === 0) return null;
   const attention = sessions.some((m) => {
     const activity = activities.get(m.id);
-    return Boolean(activity?.isAwaiting || activity?.isError || activity?.isInterrupted);
+    return activity
+      ? Boolean(activity.isAwaiting || activity.isError || activity.isInterrupted)
+      : m.status === 'awaiting' || m.status === 'error' || Boolean(m.interrupted);
   });
-  const unread = sessions.some((m) => m.unread);
+  const unread = sessions.some((m) => isSessionUnreadVisible(m, activities.get(m.id)));
   return (
     <span className="flex shrink-0 items-center gap-1 self-center">
       {attention && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warn" />}
@@ -340,11 +345,13 @@ function useGroupRunning(
 function ShowMoreToggle({
   total,
   visibleCount,
+  hasUnread = false,
   onMore,
   onLess,
 }: {
   total: number;
   visibleCount: number;
+  hasUnread?: boolean;
   onMore: () => void;
   onLess: () => void;
 }): JSX.Element | null {
@@ -362,6 +369,7 @@ function ShowMoreToggle({
         className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
         style={{ paddingLeft: 32 }}
       >
+        {hasUnread && <span aria-hidden="true" className="mr-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />}
         {kind === 'all' || !plannedInc
           ? t('sidebarShowMoreRest', { n: hiddenCount })
           : t('sidebarShowMoreSteps', { n: plannedInc, m: hiddenCount })}
@@ -376,6 +384,47 @@ function ShowMoreToggle({
     >
       {t('sidebarShowLess')}
     </button>
+  );
+}
+
+/** 组内可见行与分页尾部按钮（Workspace / Project 共用）。 */
+function GroupRowsWithMore({
+  sessions,
+  allSessions,
+  visibleCount,
+  limitKey,
+  activeSessionId,
+  activities,
+  onSelect,
+  setGroupVisibleLimit,
+  reveal,
+}: {
+  sessions: SessionMeta[];
+  allSessions: SessionMeta[];
+  visibleCount: number;
+  limitKey: string;
+  activeSessionId: string | null;
+  activities: ReadonlyMap<string, SessionActivitySnapshot>;
+  onSelect: (id: string) => void;
+  setGroupVisibleLimit: (key: string, limit: number) => void;
+  reveal: { sessionId: string; nonce: number } | null;
+}): JSX.Element {
+  const rows = arrange(sessions, allSessions);
+  const hasMore = rows.length > visibleCount;
+  const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
+  const hiddenHasUnread =
+    hasMore && rows.slice(visibleCount).some((r) => isSessionUnreadVisible(r.meta, activities.get(r.meta.id)));
+  return (
+    <>
+      <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={0} reveal={reveal} />
+      <ShowMoreToggle
+        total={rows.length}
+        visibleCount={visibleRows.length}
+        hasUnread={hiddenHasUnread}
+        onMore={() => setGroupVisibleLimit(limitKey, nextGroupVisibleLimit(visibleCount))}
+        onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_DEFAULT)}
+      />
+    </>
   );
 }
 
@@ -515,22 +564,17 @@ export function WorkspaceGroup({
         />
       </div>
       <CollapsibleGroup expanded={expanded}>
-        {(() => {
-          const rows = arrange(sessions, allSessions);
-          const hasMore = rows.length > visibleCount;
-          const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
-          return (
-            <>
-              <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={0} reveal={reveal} />
-              <ShowMoreToggle
-                total={rows.length}
-                visibleCount={visibleRows.length}
-                onMore={() => setGroupVisibleLimit(limitKey, nextGroupVisibleLimit(visibleCount))}
-                onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_DEFAULT)}
-              />
-            </>
-          );
-        })()}
+        <GroupRowsWithMore
+          sessions={sessions}
+          allSessions={allSessions}
+          visibleCount={visibleCount}
+          limitKey={limitKey}
+          activeSessionId={activeSessionId}
+          activities={activities}
+          onSelect={onSelect}
+          setGroupVisibleLimit={setGroupVisibleLimit}
+          reveal={reveal}
+        />
       </CollapsibleGroup>
     </div>
   );
@@ -694,22 +738,17 @@ export function ProjectGroup({
         />
       </div>
       <CollapsibleGroup expanded={expanded}>
-        {(() => {
-          const rows = arrange(sessions, allSessions);
-          const hasMore = rows.length > visibleCount;
-          const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
-          return (
-            <>
-              <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={0} reveal={reveal} />
-              <ShowMoreToggle
-                total={rows.length}
-                visibleCount={visibleRows.length}
-                onMore={() => setGroupVisibleLimit(limitKey, nextGroupVisibleLimit(visibleCount))}
-                onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_DEFAULT)}
-              />
-            </>
-          );
-        })()}
+        <GroupRowsWithMore
+          sessions={sessions}
+          allSessions={allSessions}
+          visibleCount={visibleCount}
+          limitKey={limitKey}
+          activeSessionId={activeSessionId}
+          activities={activities}
+          onSelect={onSelect}
+          setGroupVisibleLimit={setGroupVisibleLimit}
+          reveal={reveal}
+        />
       </CollapsibleGroup>
     </div>
   );

@@ -10,7 +10,10 @@
  */
 
 import { useMemo } from 'react';
+import { isSessionUnreadVisible } from '@shared/sessionActivity';
 import type { SessionSummary } from '../rpc/protocol';
+import { useSessionActivityMap } from '../hooks/useSessionActivity';
+import { useRemoteStore } from '../store/remoteStore';
 import {
   arrangeSessions,
   computeMobileRailProps,
@@ -129,6 +132,24 @@ export function SessionListRows({
     return { ...current, nextHiddenCount: next.hiddenCount };
   }, [visibleRows, effectiveLimit, isSessionActive, step]);
 
+  const activities = useSessionActivityMap();
+  const locallyRead = useRemoteStore((s) => s.locallyRead);
+  const hiddenHasUnread = useMemo(() => {
+    if (hiddenCount <= 0) return false;
+    const displayedRootIds = new Set<string>();
+    for (const row of displayedRows) {
+      if (row.depth === 0) displayedRootIds.add(row.session.id);
+    }
+    let currentTreeHidden = false;
+    for (const row of arranged) {
+      if (row.depth === 0) currentTreeHidden = !displayedRootIds.has(row.session.id);
+      if (currentTreeHidden && isSessionUnreadVisible(row.session, activities.get(row.session.id), locallyRead[row.session.id])) {
+        return true;
+      }
+    }
+    return false;
+  }, [hiddenCount, displayedRows, arranged, activities, locallyRead]);
+
   const railProps = useMemo(() => computeMobileRailProps(displayedRows), [displayedRows]);
 
   return (
@@ -173,6 +194,9 @@ export function SessionListRows({
             className="flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-medium text-ink-faint hover:text-ink active:scale-95 transition"
             style={{ background: 'color-mix(in srgb, var(--bg-panel) 60%, transparent)' }}
           >
+            {hiddenHasUnread && (
+              <span aria-hidden="true" className="mr-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+            )}
             <span>
               {nextHiddenCount === 0 || !groupStepIncrement(step ?? 0)
                 ? (isZh ? `展开剩余 ${hiddenCount} 条` : `Show remaining ${hiddenCount}`)
@@ -196,6 +220,9 @@ export function SessionListRows({
             className="flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-medium text-ink-faint hover:text-ink active:scale-95 transition"
             style={{ background: 'color-mix(in srgb, var(--bg-panel) 60%, transparent)' }}
           >
+            {hiddenHasUnread && (
+              <span aria-hidden="true" className="mr-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+            )}
             <span>{isZh ? `收起至前 ${DEFAULT_TREE_LIMIT} 条` : `Show less`}</span>
             <span className="inline-flex rotate-180">
               <Ic name="chevD" size={11} className="opacity-75" />

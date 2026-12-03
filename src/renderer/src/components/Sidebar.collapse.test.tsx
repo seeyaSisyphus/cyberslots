@@ -633,3 +633,95 @@ describe('目标集合与项目分组成员口径同源（race/sidechat/pinned �
     expect(container.querySelector('[aria-label="全部展开"]')).not.toBeNull();
   });
 });
+
+describe('折叠摘要未读口径与展开更多未读透出（契约 202）', () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    useSidebarLayoutStore.setState({
+      pinnedCollapsed: false,
+      chatsCollapsed: false,
+      collapsedBranches: new Set(),
+      groupVisibleLimits: {},
+    });
+    return () => {
+      if (root) {
+        act(() => {
+          root?.unmount();
+        });
+        root = null;
+      }
+      container.remove();
+      document.body.innerHTML = '';
+    };
+  });
+
+  it('running / starting / awaiting 即使残留 unread=true，折叠组头也不亮未读金点', async () => {
+    useChatStore.setState({
+      sessions: [
+        baseSession({ id: 'r1', workspaceId: 'ws-1', chatMode: 'work', status: 'running', unread: true }),
+        baseSession({ id: 'st1', workspaceId: 'ws-1', chatMode: 'work', status: 'starting', unread: true }),
+        baseSession({ id: 'aw1', workspaceId: 'ws-1', chatMode: 'work', status: 'awaiting', unread: true }),
+      ],
+      activeSessionId: null,
+      archivedOpen: false,
+      filter: DEFAULT_FILTER,
+      collapsedWorkspaces: { 'ws-1': true },
+      wsCollapsed: false,
+      projCollapsed: false,
+      settings: { ...useChatStore.getState().settings!, language: 'zh', workspaces: [workspace] },
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<Sidebar />);
+    });
+
+    const headerBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('workspace'));
+    expect(headerBtn).toBeTruthy();
+    expect(headerBtn!.querySelector('span.bg-warn')).not.toBeNull();
+    expect(headerBtn!.querySelector('span.bg-accent')).toBeNull();
+  });
+
+  it('第 8 条及之后隐藏会话含真实未读时，「展开更多」按钮同步显示未读金点', async () => {
+    const now = Date.now();
+    useChatStore.setState({
+      sessions: Array.from({ length: 9 }, (_, i) =>
+        baseSession({
+          id: `s-${i}`,
+          workspaceId: 'ws-1',
+          chatMode: 'work',
+          status: 'idle',
+          unread: i === 8,
+          updatedAt: now - i * 1000,
+        }),
+      ),
+      activeSessionId: null,
+      archivedOpen: false,
+      filter: DEFAULT_FILTER,
+      collapsedWorkspaces: {},
+      wsCollapsed: false,
+      projCollapsed: false,
+      settings: { ...useChatStore.getState().settings!, language: 'zh', workspaces: [workspace] },
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(<Sidebar />);
+    });
+
+    const showMoreBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('展开剩余 2 条'));
+    expect(showMoreBtn).toBeTruthy();
+    expect(showMoreBtn!.querySelector('span.bg-accent')).not.toBeNull();
+
+    await act(async () => {
+      showMoreBtn!.click();
+    });
+    const showLessBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '收起');
+    expect(showLessBtn).toBeTruthy();
+    expect(showLessBtn!.querySelector('span.bg-accent')).toBeNull();
+  });
+});

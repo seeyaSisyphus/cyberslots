@@ -82,6 +82,7 @@ const REPEAT_DENYLIST = [
   // 会话活跃态 / 宿主赛马聚合 / 家族排序的唯一真源（契约 202：双端与主进程共用，
   // 端内只许做订阅与渲染适配，不得再造相位、签名或排序判据）。
   'resolveSessionActivity',
+  'isSessionUnreadVisible',
   'summarizeHostRaces',
   'indexRacesByHost',
   'encodeHostRaceStatusSignature',

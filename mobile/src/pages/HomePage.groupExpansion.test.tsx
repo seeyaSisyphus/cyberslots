@@ -138,4 +138,63 @@ describe('HomePage 大组展开阶段与生命周期记忆', () => {
       root2.unmount();
     });
   });
+
+  it('第 8 条及之后隐藏段含真实未读时，「展开剩余」胶囊同步亮起未读金点，展开可见后消退；非空闲残留 unread 不误报', async () => {
+    useRemoteStore.setState({
+      connState: 'ready',
+      sessionsLoaded: true,
+      approvals: [],
+      notifications: [],
+      crons: [],
+      races: [],
+      raceViewModels: {},
+      dispatching: {},
+      digests: {},
+      locallyRead: {},
+      sessions: Array.from({ length: 10 }, (_, i) => ({
+        id: `s-${i}`,
+        title: `会话-${i}`,
+        engine: 'codex',
+        status: i === 8 ? 'starting' : 'idle',
+        unread: i === 8,
+        cwd: '/proj',
+        chatMode: 'work',
+        createdAt: now,
+        updatedAt: now - i * 1000,
+      })) as never,
+      refreshSessions: vi.fn().mockResolvedValue(undefined),
+      refreshRaces: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+    await settle();
+
+    // starting 态残留 unread 不算真实未读：展开按钮不得亮金点
+    const moreWhenStarting = findButton('展开剩余 3 条');
+    expect(moreWhenStarting).not.toBeNull();
+    expect(moreWhenStarting!.querySelector('span.bg-accent')).toBeNull();
+
+    // 第 9 条（索引 8）切回 idle 且未读：折叠尾段提示立即亮出未读金点
+    await act(async () => {
+      useRemoteStore.setState((s) => ({
+        sessions: s.sessions.map((x) => (x.id === 's-8' ? { ...x, status: 'idle' } : x)),
+      }));
+    });
+    const moreWhenUnread = findButton('展开剩余 3 条');
+    expect(moreWhenUnread!.querySelector('span.bg-accent')).not.toBeNull();
+
+    // 展开全量后：隐藏段清零，卡片自身展示未读金点
+    await act(async () => {
+      moreWhenUnread!.click();
+    });
+    expect(visibleCount()).toBe(10);
+    expect(findButton('收起至前 7 条')?.querySelector('span.bg-accent')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

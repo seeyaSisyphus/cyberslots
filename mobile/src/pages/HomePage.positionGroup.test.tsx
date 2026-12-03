@@ -93,6 +93,8 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
       connState: 'ready',
       pendingMerge: {},
       activeSwipeId: null,
+      locallyRead: {},
+      digests: {},
     });
     vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
       if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
@@ -306,5 +308,122 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
 
     // 星轨应自动消失
     expect(header!.querySelector('.engine-orbit-ring')).toBeNull();
+  });
+});
+
+describe('HomePage 折叠组右侧未读金点与卡片口径一致', () => {
+  let host: HTMLDivElement;
+  let root: Root | null;
+
+  const headerByLabel = (label: string): HTMLButtonElement | null =>
+    host.querySelector<HTMLButtonElement>(`button[title="${label}"]`);
+
+  const click = async (el: Element | null | undefined): Promise<void> => {
+    expect(el, '待点击元素应存在').toBeTruthy();
+    await act(async () => {
+      (el as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = null;
+    useI18nStore.setState({ locale: 'zh' });
+    clearCreateCacheForTest();
+    useRemoteStore.setState({
+      sessions: [],
+      archivedSessions: [],
+      approvals: [],
+      crons: [],
+      races: [],
+      raceViewModels: {},
+      dispatching: {},
+      digests: {},
+      locallyRead: {},
+      settings: makeSettings(),
+      sessionsLoaded: true,
+      connState: 'ready',
+      pendingMerge: {},
+      activeSwipeId: null,
+    });
+    vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
+      if (method === 'project.list') return [];
+      if (method === 'workspace.list') return [WS];
+      if (method === 'worktree.pendingSummary') return {};
+      if (method === 'race.list') return [];
+      return {};
+    });
+  });
+
+  afterEach(() => {
+    act(() => root?.unmount());
+    root = null;
+    host.remove();
+    vi.restoreAllMocks();
+  });
+
+  const render = async (): Promise<void> => {
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<HomePage />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+
+  it('在跑/后台/投递/赛马/starting 会话即使残留 unread=true，折叠后组头也不亮未读金点', async () => {
+    useRemoteStore.setState({
+      sessions: [
+        makeSession('s-run', '运行中带残留未读', 'D:\\projects\\alpha', { status: 'running', unread: true }),
+        makeSession('s-bg', '后台带残留未读', 'D:\\projects\\alpha', { status: 'idle', unread: true }),
+        makeSession('s-start', '启动中带残留未读', 'D:\\projects\\alpha', { status: 'starting', unread: true }),
+      ],
+      digests: { 's-bg': { id: 's-bg', bg: { alive: 1, pending: 0 } } },
+    });
+    await render();
+
+    const header = headerByLabel('alpha');
+    await click(header);
+    expect(header!.getAttribute('aria-label')).toBe('展开');
+    // 运行星轨照常点亮，但右侧不得出现未读金点或警示点
+    expect(header!.querySelector('.engine-orbit-ring')).not.toBeNull();
+    expect(header!.querySelector('span.bg-accent')).toBeNull();
+    expect(header!.querySelector('span.bg-warn')).toBeNull();
+  });
+
+  it('awaiting / error / interrupted 即使携带 unread=true，折叠后只亮警示点而不亮未读金点', async () => {
+    useRemoteStore.setState({
+      sessions: [
+        makeSession('s-err', '错误带未读', 'D:\\projects\\alpha', { status: 'error', unread: true }),
+      ],
+    });
+    await render();
+
+    const header = headerByLabel('alpha');
+    await click(header);
+    expect(header!.querySelector('span.bg-warn')).not.toBeNull();
+    expect(header!.querySelector('span.bg-accent')).toBeNull();
+  });
+
+  it('仅空闲且未被 locallyRead 覆盖的 unread=true 会话，折叠后亮未读金点；本地已读后消退', async () => {
+    const ts = 5000;
+    useRemoteStore.setState({
+      sessions: [makeSession('s-idle', '空闲未读', 'D:\\projects\\alpha', { status: 'idle', unread: true, updatedAt: ts })],
+    });
+    await render();
+
+    const header = headerByLabel('alpha');
+    await click(header);
+    expect(header!.querySelector('span.bg-accent')).not.toBeNull();
+
+    await act(async () => {
+      useRemoteStore.setState({ locallyRead: { 's-idle': ts } });
+    });
+    expect(header!.querySelector('span.bg-accent')).toBeNull();
   });
 });
