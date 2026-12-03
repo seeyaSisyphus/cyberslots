@@ -322,17 +322,25 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       // B-M6a: start -> dispose during stop ffmpeg encoding
       const binDir = join(dir, "bin");
       mkdirSync(binDir, { recursive: true });
-      const slowFfmpeg = join(binDir, "ffmpeg");
-      writeFileSync(slowFfmpeg, "#!/bin/sh\nsleep 30\nexit 0\n", "utf8");
-      chmodSync(slowFfmpeg, 0o755);
+      const slowFfmpeg = join(binDir, process.platform === "win32" ? "ffmpeg.cmd" : "ffmpeg");
+      writeFileSync(
+        slowFfmpeg,
+        process.platform === "win32"
+          ? `@echo off\r\n"${process.execPath}" -e "setTimeout(() => process.exit(0), 30000)"\r\n`
+          : "#!/bin/sh\nsleep 30\nexit 0\n",
+        "utf8",
+      );
+      if (process.platform !== "win32") chmodSync(slowFfmpeg, 0o755);
       const mp4Out = join(dir, "aborted.mp4");
       const prevPath = process.env.PATH;
-      process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
+      const prevPathKey = process.env.Path;
+      process.env.PATH = `${binDir}${delimiter}${prevPath ?? prevPathKey ?? ""}`;
+      if (prevPathKey !== undefined) process.env.Path = process.env.PATH;
       try {
         await runScreencastStart(makeHost(), "s1", ref, page, { format: "mp4" }, mp4Out);
         ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
         const stopPromise = runScreencastStop("s1", ref, { format: "mp4" }, mp4Out, dir);
-        await vi.waitFor(() => expect(ref.recording?.activeChild).toBeDefined());
+        await vi.waitFor(() => expect(ref.recording?.activeChild).toBeDefined(), { timeout: 5000 });
         await disposeAgentRecording(ref);
         const abortedRes = await stopPromise;
         expect(abortedRes.isError).toBe(true);
@@ -340,7 +348,10 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
         expect(existsSync(mp4Out)).toBe(false);
         expect(existsSync(join(dir, "aborted.html"))).toBe(false);
       } finally {
-        process.env.PATH = prevPath;
+        if (prevPath === undefined) delete process.env.PATH;
+        else process.env.PATH = prevPath;
+        if (prevPathKey === undefined) delete process.env.Path;
+        else process.env.Path = prevPathKey;
       }
 
       // B-M6b: start 正在 awaiting cast.start (newCDPSession) 期间被 dispose
@@ -363,7 +374,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       expect(startRes.isError).toBe(true);
       expect(ref.recording).toBeUndefined();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 

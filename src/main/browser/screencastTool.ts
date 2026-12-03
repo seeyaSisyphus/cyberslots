@@ -16,7 +16,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, delimiter, dirname, extname, join } from "node:path";
 
 import type { Page } from "playwright-core";
 
@@ -27,6 +27,7 @@ import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
 import type { PageRef } from "./pageRef";
 import { L } from "../i18n";
+import { killProcessTree } from "../platform/processTree";
 
 export type RecordingFormat = "html" | "mjpeg" | "mp4" | "webm" | "frames" | "png";
 
@@ -378,6 +379,23 @@ async function writeFfmpegFrames(
   if (!isSettled()) stdin.end();
 }
 
+function resolveFfmpegSpawn(): { command: string; shell: boolean } {
+  if (process.platform === "win32") {
+    const pathVar = process.env.PATH ?? process.env.Path ?? "";
+    for (const dir of pathVar.split(delimiter).filter(Boolean)) {
+      for (const ext of [".exe", ".com"]) {
+        const exe = join(dir, `ffmpeg${ext}`);
+        if (existsSync(exe)) return { command: exe, shell: false };
+      }
+      for (const ext of [".cmd", ".bat"]) {
+        const cmd = join(dir, `ffmpeg${ext}`);
+        if (existsSync(cmd)) return { command: `"${cmd}"`, shell: true };
+      }
+    }
+  }
+  return { command: "ffmpeg", shell: false };
+}
+
 function encodeWithFfmpeg(
   session: AgentRecordingSession,
   frames: readonly AgentRecordingFrame[],
@@ -414,8 +432,16 @@ function encodeWithFfmpeg(
       ...codecArgs,
       tmpOut,
     ];
+    const spawnSpec = resolveFfmpegSpawn();
+    const spawnArgs = spawnSpec.shell
+      ? args.map((a) => (/[\s"&|<>^()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a))
+      : args;
     let settled = false;
-    const child = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+    const child = spawn(spawnSpec.command, spawnArgs, {
+      shell: spawnSpec.shell,
+      windowsHide: true,
+      stdio: ["pipe", "ignore", "pipe"],
+    });
     session.activeChild = child;
     child.stdin?.on("error", () => undefined);
     let stderr = "";
@@ -426,7 +452,7 @@ function encodeWithFfmpeg(
       session.activeChild = undefined;
       session.abortEncode = undefined;
       try {
-        child.kill("SIGKILL");
+        killProcessTree(child);
       } catch {
         /* ignore */
       }
@@ -439,7 +465,7 @@ function encodeWithFfmpeg(
       settled = true;
       session.activeChild = undefined;
       session.abortEncode = undefined;
-      child.kill("SIGKILL");
+      killProcessTree(child);
       cleanupTmp();
       reject(new Error("ffmpeg encoding timed out"));
     }, FFMPEG_TIMEOUT_MS);
