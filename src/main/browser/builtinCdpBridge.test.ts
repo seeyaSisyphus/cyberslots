@@ -1100,4 +1100,50 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       await bridge.stop();
     }
   });
+
+  it('Page.bringToFront 在页面会话与 OOPIF 子会话均直接 ack 不转发宿主，而其他 Page.* 命令仍正常转发（契约 203）', async () => {
+    const sent: Array<{ method: string; targetSessionId?: string }> = [];
+    const bridge = new BuiltinCdpBridge({
+      listTargets: () => [target(42)],
+      sendCdp: vi.fn(async (_wc, method, _params, targetSessionId) => {
+        sent.push({ method, ...(targetSessionId ? { targetSessionId } : {}) });
+        return {};
+      }),
+      onCdpEvent: () => () => undefined,
+      getExecutionContexts: () => [
+        { id: 19, origin: 'https://iframe.example', name: '', uniqueId: 'sub-u1', auxData: { isDefault: true } },
+      ],
+      listOopifTargets: () => [
+        { sessionId: 'el-sub-2', targetId: 'oopif-t2', type: 'iframe', url: 'https://iframe.example/', title: '' },
+      ],
+      onOopifEvent: () => () => undefined,
+      captureJpeg: vi.fn(async () => 'fake-b64'),
+      userAgent: () => 'UA',
+    });
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const pageSes = client.events.find((e) => e.method === 'Target.attachedToTarget')!.params.sessionId as string;
+
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true }, pageSes);
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes);
+      const oopifSes = client.events.find(
+        (e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes,
+      )!.params.sessionId as string;
+
+      sent.length = 0;
+      await expect(client.send('Page.bringToFront', {}, pageSes)).resolves.toEqual({});
+      await expect(client.send('Page.bringToFront', {}, oopifSes)).resolves.toEqual({});
+      expect(sent.some((m) => m.method === 'Page.bringToFront')).toBe(false);
+
+      // 反向对照组：只拦 Page.bringToFront，同域其他命令如 Page.reload 必须继续透传给宿主
+      await client.send('Page.reload', {}, pageSes);
+      expect(sent.some((m) => m.method === 'Page.reload' && !m.targetSessionId)).toBe(true);
+    } finally {
+      await client.close().catch(() => undefined);
+      await bridge.stop();
+    }
+  });
 });

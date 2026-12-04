@@ -256,6 +256,7 @@ export function popupWindowOptions(
   _g: WebGroup,
   d: Extract<WindowOpenDecision, { kind: 'allow-popup' }>,
   ses: Electron.Session,
+  optsOverride?: { show?: boolean },
 ): Electron.BrowserWindowConstructorOptions {
   const wa = screen.getDisplayNearestPoint({ x: d.x ?? 0, y: d.y ?? 0 }).workArea;
   const width = Math.min(d.width, wa.width);
@@ -264,10 +265,12 @@ export function popupWindowOptions(
     width,
     height,
     autoHideMenuBar: true,
+    ...(optsOverride?.show === false ? { show: false } : {}),
     webPreferences: {
       session: ses,
       sandbox: true,
       contextIsolation: true,
+      focusOnNavigation: false,
       preload: join(import.meta.dirname, '../preload/webview.cjs'),
     },
   };
@@ -285,25 +288,43 @@ export function executeWindowOpen(params: {
   guestWin?: BrowserWindow;
   loadTabUrl: (g: WebGroup, tab: WebTab, target: string) => void;
   newTab: (g: WebGroup, target: string) => WebTab | null;
+  focusOpenedTab?: (g: WebGroup, tab: WebTab) => void;
   sessionFor: (partition: string) => Electron.Session;
 }): Electron.WindowOpenHandlerResponse {
   const { g, d, tab, guestWin } = params;
+  const openerWc = tab?.view?.webContents;
+  const openerActive = tab
+    ? Boolean(openerWc && !openerWc.isDestroyed() && typeof openerWc.isFocused === 'function' && openerWc.isFocused())
+    : Boolean(guestWin && !guestWin.isDestroyed() && guestWin.isFocused());
   const navCurrent = (target: string): void => {
     if (tab) params.loadTabUrl(g, tab, target);
     else if (guestWin && !guestWin.isDestroyed()) void guestWin.webContents.loadURL(target).catch(() => undefined);
   };
   switch (d.kind) {
-    case 'allow-popup':
-      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height });
+    case 'allow-popup': {
+      const backgroundPopup = !openerActive;
+      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height, background: backgroundPopup });
       return {
         action: 'allow',
         outlivesOpener: true,
-        overrideBrowserWindowOptions: popupWindowOptions(g, d, params.sessionFor(g.partition)),
+        overrideBrowserWindowOptions: popupWindowOptions(
+          g,
+          d,
+          params.sessionFor(g.partition),
+          backgroundPopup ? { show: false } : undefined,
+        ),
       };
-    case 'new-tab':
+    }
+    case 'new-tab': {
       log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
-      if (!params.newTab(g, d.target)) navCurrent(d.target);
+      const opened = params.newTab(g, d.target);
+      if (!opened) navCurrent(d.target);
+      else if (openerActive) {
+        if (params.focusOpenedTab) params.focusOpenedTab(g, opened);
+        else if (opened.view && !opened.view.webContents.isDestroyed()) opened.view.webContents.focus();
+      }
       return { action: 'deny' };
+    }
     case 'navigate-current':
       log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
       navCurrent(d.target);
@@ -362,6 +383,15 @@ export function trackGuestPopup(params: {
   const { g, win } = params;
   noteRecordSignal(params.activeTab(g), 'popup', 'window.open');
   if (win.isDestroyed()) return;
+  // 后台弹窗为防抢焦以 show:false 建窗；纳入管理后改用 showInactive() 显窗且不夺焦，
+  // 确保用户可见且可自行关闭（避免黑洞窗长期占用并泄漏 POPUP_LIMIT 配额）。
+  if (!win.isVisible() && typeof win.showInactive === 'function') {
+    try {
+      win.showInactive();
+    } catch {
+      /* best-effort non-focusing show */
+    }
+  }
   g.popupGuests.add(win);
   const gwc = win.webContents;
   log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size });

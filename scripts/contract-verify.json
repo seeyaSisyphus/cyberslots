@@ -4509,6 +4509,20 @@
         "src/main/webbrowser/WebBrowserService.ts",
         "src/main/webbrowser/webBrowserIpc.ts"
       ]
+    },
+    "772": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webPopupBringToFront.test.ts",
+        "src/main/browser/builtinCdpBridge.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/webbrowser/webSessionPartition.ts",
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/browser/builtinCdpBridge.ts",
+        "src/main/browser/pageTools.ts"
+      ]
     }
   }
 }

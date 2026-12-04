@@ -940,16 +940,27 @@ export class WebAgentBridgeHost {
     }
   }
 
-  agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
+  agentActivateTab(
+    sessionId: string,
+    tabId: string,
+    opts?: { focus?: boolean },
+  ): { ok: boolean; visible: boolean; popped: boolean } {
     const g = this.env.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab) return { ok: false, visible: false, popped: false };
     this.env.activateTab(sessionId, tabId);
+    // Agent 工具触发的切页/解冻（focus=false）只切换目标 tab，不唤起或聚焦独立弹出窗，避免打断用户输入；
+    // 用户在面板点击查看（默认 focus=true）仍恢复/置前/聚焦弹出窗。
     if (g.popped && g.popup && !g.popup.isDestroyed()) {
       try {
-        if (g.popup.isMinimized()) g.popup.restore();
-        g.popup.show();
-        g.popup.focus();
+        if (opts?.focus !== false) {
+          if (g.popup.isMinimized()) g.popup.restore();
+          g.popup.show();
+          g.popup.focus();
+        } else if (!g.popup.isMinimized() && !g.popup.isVisible() && typeof g.popup.showInactive === 'function') {
+          // 实测最小化态 restore() 在 X11 会同步抢占 OS 焦点，因此仅对非最小化隐藏窗用 showInactive() 显窗。
+          g.popup.showInactive();
+        }
       } catch {
         /* best-effort focus */
       }

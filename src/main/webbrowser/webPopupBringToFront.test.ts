@@ -76,7 +76,13 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
     getZoomFactor(): number { return this.zoomFactor; }
     getURL(): string { return this.currentUrl; }
     getTitle(): string { return ''; }
-    setWindowOpenHandler(): void {}
+    focused = false;
+    isFocused(): boolean { return this.focused; }
+    focus = vi.fn(() => { this.focused = true; });
+    windowOpenHandler: ((details: { url: string; features: string; disposition: string; postBody?: unknown }) => Electron.WindowOpenHandlerResponse) | null = null;
+    setWindowOpenHandler(fn: (details: { url: string; features: string; disposition: string; postBody?: unknown }) => Electron.WindowOpenHandlerResponse): void {
+      this.windowOpenHandler = fn;
+    }
     setBackgroundThrottling(): void {}
     isDevToolsOpened(): boolean { return false; }
     enableDeviceEmulation = vi.fn();
@@ -164,6 +170,11 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
       this.visible = true;
       this.focused = true;
     }
+    showInactive(): void {
+      this.calls.push('showInactive');
+      this.hidden = false;
+      this.visible = true;
+    }
     hide(): void {
       this.calls.push('hide');
       this.hidden = true;
@@ -221,10 +232,12 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
 
   class HoistedView {
     readonly webContents = new HoistedWebContents();
+    readonly constructorOptions: Electron.WebContentsViewConstructorOptions | undefined;
     boundsHistory: Electron.Rectangle[] = [];
     currentBounds: Electron.Rectangle = { x: 0, y: 0, width: 0, height: 0 };
 
-    constructor() {
+    constructor(opts?: Electron.WebContentsViewConstructorOptions) {
+      this.constructorOptions = opts;
       views.push(this);
     }
 
@@ -707,5 +720,142 @@ describe('WebBrowserService · 对话链接开新页签与上限提示', () => {
     state = service.getState('s1');
     expect(state.activeTabId).toBe(firstTabId);
     expect(state.tabs[0]!.frozen).toBe(false);
+  });
+
+  it('focusOnNavigation:false + 按 openerActive 分流 popup showInactive/聚焦与 new-tab 焦点接力及客窗闭窗回收', async () => {
+    const { service, mainWin } = createService();
+
+    // 1. 用户页签 WebContentsView 默认禁 focusOnNavigation；仅当 opener 持焦时才出聚焦弹窗 & new-tab 接力焦点
+    await service.open('s1', 'https://a.example/1', '/proj');
+    const userView = fakeViews.at(-1)!;
+    expect(userView.constructorOptions?.webPreferences?.focusOnNavigation).toBe(false);
+
+    mainWin.focused = true;
+    userView.webContents.focused = true;
+    const focusedPopupRes = userView.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/oauth',
+      features: 'popup,width=500,height=600',
+      disposition: 'new-window',
+    });
+    expect(focusedPopupRes).toMatchObject({
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        webPreferences: { focusOnNavigation: false },
+      },
+    });
+    expect((focusedPopupRes as { overrideBrowserWindowOptions?: { show?: boolean } }).overrideBrowserWindowOptions?.show).toBeUndefined();
+
+    // 1b. 用户自己持焦时点 <a target="_blank"> / 同源 new-tab → 新建 tab 同步+首帧提交后接力 focus()；
+    //     若等待首帧期间主窗已失焦，did-finish-load 不得跨窗补焦点
+    userView.webContents.windowOpenHandler?.({
+      url: 'https://a.example/tab-from-user',
+      features: '',
+      disposition: 'foreground-tab',
+    });
+    const newTabByUser = fakeViews.at(-1)!;
+    expect(newTabByUser).not.toBe(userView);
+    expect(newTabByUser.webContents.focus).toHaveBeenCalledTimes(1);
+    newTabByUser.webContents.focused = false;
+    newTabByUser.webContents.focus.mockClear();
+    newTabByUser.webContents.emit('did-finish-load');
+    expect(newTabByUser.webContents.focus).toHaveBeenCalledTimes(1);
+
+    userView.webContents.focused = true;
+    userView.webContents.windowOpenHandler?.({
+      url: 'https://a.example/tab-main-blurred',
+      features: '',
+      disposition: 'foreground-tab',
+    });
+    const blurredBeforeCommitTab = fakeViews.at(-1)!;
+    blurredBeforeCommitTab.webContents.focused = false;
+    blurredBeforeCommitTab.webContents.focus.mockClear();
+    mainWin.focused = false;
+    blurredBeforeCommitTab.webContents.emit('did-finish-load');
+    expect(blurredBeforeCommitTab.webContents.focus).not.toHaveBeenCalled();
+
+    // 2. 用户页签失焦（例如用户在 Composer 打字，agent 自动化点击该 user 页）→ 必须 show:false 且 new-tab 不抢焦
+    userView.webContents.focused = false;
+    const unfocusedUserPopupRes = userView.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/oauth',
+      features: 'popup,width=500,height=600',
+      disposition: 'new-window',
+    });
+    expect(unfocusedUserPopupRes).toMatchObject({
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        show: false,
+        webPreferences: { focusOnNavigation: false },
+      },
+    });
+    userView.webContents.windowOpenHandler?.({
+      url: 'https://a.example/tab-by-agent',
+      features: '',
+      disposition: 'foreground-tab',
+    });
+    const newTabWithoutOpenerFocus = fakeViews.at(-1)!;
+    expect(newTabWithoutOpenerFocus.webContents.focus).not.toHaveBeenCalled();
+
+    // 3. did-create-window 接入 show:false 客窗 → 调 showInactive() 显窗但不抢焦；已可见客窗（show:true）绝不多调 showInactive()
+    const visibleGuest = new FakeWindow({ show: true });
+    userView.webContents.emit('did-create-window', visibleGuest);
+    expect(visibleGuest.calls).not.toContain('showInactive');
+
+    const guest1 = new FakeWindow({ show: false });
+    userView.webContents.emit('did-create-window', guest1);
+    expect(guest1.calls).toEqual(['showInactive']);
+    expect(guest1.isVisible()).toBe(true);
+
+    // 可见但失焦的 guest 客窗再开子弹窗 → 同样 show:false；聚焦态 guest 则正常聚焦
+    const nestedUnfocusedRes = guest1.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/child',
+      features: 'popup,width=420,height=520',
+      disposition: 'new-window',
+    });
+    expect(nestedUnfocusedRes).toMatchObject({
+      action: 'allow',
+      overrideBrowserWindowOptions: { show: false },
+    });
+    guest1.focused = true;
+    const nestedFocusedRes = guest1.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/child2',
+      features: 'popup,width=420,height=520',
+      disposition: 'new-window',
+    });
+    expect((nestedFocusedRes as { overrideBrowserWindowOptions?: { show?: boolean } }).overrideBrowserWindowOptions?.show).toBeUndefined();
+
+    // 配额占用与关闭回收验证（POPUP_LIMIT = 4：visibleGuest + guest1 + 2 个 extraGuests = 4）
+    const extraGuests = [new FakeWindow({ show: false }), new FakeWindow({ show: false })];
+    for (const gw of extraGuests) userView.webContents.emit('did-create-window', gw);
+    const blockedWhenFull = userView.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/5th',
+      features: 'popup,width=400,height=400',
+      disposition: 'new-window',
+    });
+    expect(blockedWhenFull).toEqual({ action: 'deny' });
+    guest1.destroy(); // closed 从 popupGuests 摘除后名额恢复
+    const allowedAfterClose = userView.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/reopen',
+      features: 'popup,width=400,height=400',
+      disposition: 'new-window',
+    });
+    expect(allowedAfterClose).toMatchObject({ action: 'allow' });
+
+    // 4. 后台 agent 页签同样禁用 focusOnNavigation 且未聚焦触发 popup 强制 show: false
+    await service.agentNewTab('s1', '/proj');
+    const agentView = fakeViews.at(-1)!;
+    expect(agentView.constructorOptions?.webPreferences?.focusOnNavigation).toBe(false);
+    agentView.webContents.focused = false;
+    const agentPopupRes = agentView.webContents.windowOpenHandler?.({
+      url: 'https://accounts.example/oauth',
+      features: 'popup,width=500,height=600',
+      disposition: 'new-window',
+    });
+    expect(agentPopupRes).toMatchObject({
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        show: false,
+        webPreferences: { focusOnNavigation: false },
+      },
+    });
   });
 });

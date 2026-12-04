@@ -584,6 +584,9 @@ export class WebBrowserService {
         nodeIntegration: false,
         spellcheck: false,
         backgroundThrottling: true,
+        // 禁止导航/重定向/预热 loadURL 自动把 OS/输入框焦点抢进子视图（打断用户打字）；
+        // 已获焦页签自身（含跨域）导航仍保留焦点与 autofocus，window.open('new-tab') 由 openerActive 显式接力。
+        focusOnNavigation: false,
         // 密码管理器（V2）独立 preload 通道：只做表单字段捕获/填充，不读页面内容。
         // external 站点同样生效（企业 SSO 多在 external）——与批注的「external
         // 收紧」（仅框选截图）不冲突：那是内容采集，本通道只碰 input 值。
@@ -956,11 +959,28 @@ export class WebBrowserService {
     return existingPopupRects(this.groups.values());
   }
 
+  /** 用户在已持焦视图触发 target="_blank" 开新 tab 时接力焦点；新视图尚无已提交页面时延至首帧 did-finish-load，并复核宿主窗仍持焦且未切回主窗输入框，防跨窗或异步夺焦。 */
+  private focusNewTabWhenCommitted(g: WebGroup, tab: WebTab): void {
+    const wc = tab.view?.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    wc.focus();
+    if (wc.getURL()) return;
+    wc.once('did-finish-load', () => {
+      if (this.groups.get(g.sessionId) !== g || tab.dead || g.activeTabId !== tab.id) return;
+      if (tab.view?.webContents !== wc || wc.isDestroyed() || wc.isFocused()) return;
+      const hostWin = g.popped ? g.popup : this.win;
+      if (hostWin && (hostWin.isDestroyed() || !hostWin.isFocused())) return;
+      if (!g.popped && this.win && !this.win.isDestroyed() && this.win.webContents.isFocused()) return;
+      wc.focus();
+    });
+  }
+
   private executeWindowOpen(g: WebGroup, d: WindowOpenDecision, tab?: WebTab, guestWin?: BrowserWindow): Electron.WindowOpenHandlerResponse {
     return executeWindowOpen({
       g, d, tab, guestWin,
       loadTabUrl: (grp, t, target) => this.loadTabUrl(grp, t, target),
       newTab: (grp, target) => this.newTab(grp, target),
+      focusOpenedTab: (grp, t) => this.focusNewTabWhenCommitted(grp, t),
       sessionFor: (partition) => this.sessionFor(partition),
     });
   }
@@ -2039,7 +2059,9 @@ export class WebBrowserService {
       if (g) this.applyViewport(g);
     }
   }
-  agentActivateTab(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentActivateTab']> { return this.bridge.agentActivateTab(sessionId, tabId); }
+  agentActivateTab(sessionId: string, tabId: string, opts?: { focus?: boolean }): ReturnType<WebAgentBridgeHost['agentActivateTab']> {
+    return this.bridge.agentActivateTab(sessionId, tabId, opts);
+  }
   agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }
   agentNetworkBodies(sessionId: string, tabId: string, ids: string[], opts?: NetBodyFetchOptions): ReturnType<WebAgentBridgeHost['agentNetworkBodies']> { return this.bridge.agentNetworkBodies(sessionId, tabId, ids, opts); }

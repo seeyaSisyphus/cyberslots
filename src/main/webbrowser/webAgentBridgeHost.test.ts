@@ -779,4 +779,91 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
       expect(mockTab.consoleLog[0]?.source).toContain(":12");
     });
   });
+
+  it("agentActivateTab：focus:false 仅切换活动页签而不唤起/聚焦独立弹出窗，非最小化隐藏窗仅 showInactive，默认仍唤回前台", () => {
+    let minimized = true;
+    let visible = true;
+    const restore = vi.fn(() => {
+      minimized = false;
+    });
+    const show = vi.fn(() => {
+      visible = true;
+    });
+    const showInactive = vi.fn(() => {
+      visible = true;
+    });
+    const focus = vi.fn();
+    const activateTab = vi.fn();
+    const tab = {
+      id: "tab-agent-1",
+      owner: "agent",
+      view: {
+        webContents: { id: 401, isDestroyed: () => false },
+        getBounds: () => ({ x: 0, y: 0, width: 1200, height: 800 }),
+      },
+    } as unknown as WebTab;
+    const popup = {
+      isDestroyed: () => false,
+      isMinimized: () => minimized,
+      isVisible: () => visible,
+      restore,
+      show,
+      showInactive,
+      focus,
+    } as unknown as Electron.BrowserWindow;
+    const g = {
+      sessionId: "s-pop-focus",
+      tabs: [tab],
+      activeTabId: "tab-agent-1",
+      popped: true,
+      popup,
+      popupOverlayOpen: false,
+    } as unknown as WebGroup;
+    const host = new WebAgentBridgeHost({
+      groups: new Map([["s-pop-focus", g]]),
+      getWin: () => null,
+      tabLimit: () => 20,
+      activeTab: () => tab,
+      createGroup: vi.fn(),
+      activateTab,
+      tabClose: vi.fn(),
+      recreateTab: vi.fn(),
+      buildView: vi.fn(),
+      ensureDebugger: vi.fn(),
+      captureFlags: vi.fn(),
+      markAgentInput: vi.fn(),
+      onLayerMessage: vi.fn(),
+      onNotifyMessage: vi.fn(),
+      pushState: vi.fn(),
+      send: vi.fn(),
+    } as unknown as WebAgentBridgeEnv);
+
+    // 1. 弹出窗最小化 + focus:false：绝不 restore/show/showInactive/focus（实测 X11 restore 会夺焦）
+    const silentRes = host.agentActivateTab("s-pop-focus", "tab-agent-1", { focus: false });
+    expect(silentRes).toEqual({ ok: true, visible: false, popped: true });
+    expect(activateTab).toHaveBeenCalledWith("s-pop-focus", "tab-agent-1");
+    expect(restore).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+    expect(showInactive).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+
+    // 2. 非最小化但不可见 + focus:false：仅调 showInactive() 显窗且不夺焦
+    minimized = false;
+    visible = false;
+    const hiddenSilentRes = host.agentActivateTab("s-pop-focus", "tab-agent-1", { focus: false });
+    expect(hiddenSilentRes).toEqual({ ok: true, visible: true, popped: true });
+    expect(showInactive).toHaveBeenCalledTimes(1);
+    expect(restore).not.toHaveBeenCalled();
+    expect(show).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+
+    // 3. 默认（用户点击活动条等）仍 restore + show + focus 唤回前台
+    minimized = true;
+    visible = false;
+    const revealRes = host.agentActivateTab("s-pop-focus", "tab-agent-1");
+    expect(revealRes).toEqual({ ok: true, visible: true, popped: true });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledTimes(1);
+  });
 });

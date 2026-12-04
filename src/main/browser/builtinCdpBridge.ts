@@ -448,6 +448,13 @@ class BridgeConn {
 
   // ------------------------------------------------------------ 页面级命令
 
+  /** 内置浏览器视图寄宿于用户窗口内，Page.bringToFront 会强行抢占 OS/输入框焦点，页签与 OOPIF 共用同一拦截。 */
+  private ackIfFocusOnlyCommand(ses: BridgeSession, id: number, method: string): boolean {
+    if (method !== 'Page.bringToFront') return false;
+    this.respond(id, {}, undefined, ses.id);
+    return true;
+  }
+
   private async handleOopifSession(
     ses: BridgeSession,
     target: BuiltinBridgeTarget,
@@ -483,6 +490,7 @@ class BridgeConn {
       this.respond(id, {}, undefined, ses.id);
       return;
     }
+    if (this.ackIfFocusOnlyCommand(ses, id, method)) return;
     try {
       await this.forwardTrackedCommand(ses, target, id, method, params, ses.oopifTargetSessionId);
     } catch {
@@ -527,6 +535,7 @@ class BridgeConn {
       this.respond(id, {}, undefined, ses.id);
       return;
     }
+    if (this.ackIfFocusOnlyCommand(ses, id, method)) return;
     if (method === 'Runtime.enable') {
       return this.forwardRuntimeEnable(ses, target, id, params);
     }

@@ -39,7 +39,7 @@ const agentMountZeroBounds = vi.fn<(sessionId: string, tabId: string) => void>()
 const agentSetBackgroundViewport = vi.fn<(sessionId: string, tabId: string, width: number, height: number, opts?: Record<string, unknown>) => void>();
 const agentClearBackgroundViewport = vi.fn<(sessionId: string, tabId: string) => boolean | void>();
 const agentLastKnownViewport = vi.fn<(sessionId: string) => { width: number; height: number } | null>();
-const agentActivateTab = vi.fn<(sessionId: string, tabId: string) => { ok: boolean; visible: boolean; popped: boolean }>();
+const agentActivateTab = vi.fn<(sessionId: string, tabId: string, opts?: { focus?: boolean }) => { ok: boolean; visible: boolean; popped: boolean }>();
 const hostStop = vi.fn();
 vi.mock('./hostFactory', () => ({
   createBrowserHost: vi.fn(() => ({
@@ -900,7 +900,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     });
     expect(newRes.isError).toBeUndefined();
     expect(textOf(newRes)).toContain('前台 agent 标签页');
-    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-vp');
+    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-vp', { focus: false });
     expect(agentSetBackgroundViewport).toHaveBeenCalledTimes(2);
     expect(agentSetBackgroundViewport).toHaveBeenLastCalledWith('s1', 'tab-vp', 390, 844, {
       deviceScaleFactor: 2,
@@ -915,9 +915,34 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     agentActivateTab.mockClear();
     const showRes = await svc.execute('s1', 'show_page', { pageId });
     expect(showRes.isError).toBeUndefined();
-    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-vp');
-    const showParsed = JSON.parse(textOf(showRes)) as { activated: boolean; tabId: string; url: string };
+    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-vp', { focus: false });
+    const showParsed = JSON.parse(textOf(showRes)) as { activated: boolean; tabId: string; url: string; note?: string };
     expect(showParsed).toMatchObject({ activated: true, tabId: 'tab-vp', url: 'https://vp.example/' });
+
+    // popped 且最小化/不可见时，note 必须准确反映独立弹出窗未强制恢复以防抢焦（而非误报面板未展开）
+    agentActivateTab.mockReturnValueOnce({ ok: true, visible: false, popped: true });
+    const showPoppedHidden = await svc.execute('s1', 'show_page', { pageId });
+    expect(showPoppedHidden.isError).toBeUndefined();
+    const showPoppedParsed = JSON.parse(textOf(showPoppedHidden)) as { visible: boolean; popped: boolean; note?: string };
+    expect(showPoppedParsed).toMatchObject({ visible: false, popped: true });
+    expect(showPoppedParsed.note).toMatch(/独立弹出窗口|popped-out browser window/);
+
+    // new_page({ foreground: true }) 当 visible:false 时同步按 popped 区分 fgNote（F4）
+    const pCollapsed = builtinPage('builtin-wc-fg-collapsed', 'https://collapsed.example/');
+    pages.push(pCollapsed);
+    agentNewTab.mockImplementationOnce(async () => ({ targetId: pCollapsed.targetId, tabId: 'tab-fg-collapsed' }));
+    agentActivateTab.mockReturnValueOnce({ ok: true, visible: false, popped: false });
+    const fgCollapsedRes = await svc.execute('s1', 'new_page', { url: 'https://collapsed.example/', foreground: true });
+    expect(fgCollapsedRes.isError).toBeUndefined();
+    expect(textOf(fgCollapsedRes)).toMatch(/内置浏览器面板当前未展开|built-in browser panel is collapsed/);
+
+    const pPopped = builtinPage('builtin-wc-fg-popped', 'https://popped.example/');
+    pages.push(pPopped);
+    agentNewTab.mockImplementationOnce(async () => ({ targetId: pPopped.targetId, tabId: 'tab-fg-popped' }));
+    agentActivateTab.mockReturnValueOnce({ ok: true, visible: false, popped: true });
+    const fgPoppedRes = await svc.execute('s1', 'new_page', { url: 'https://popped.example/', foreground: true });
+    expect(fgPoppedRes.isError).toBeUndefined();
+    expect(textOf(fgPoppedRes)).toMatch(/独立弹出窗口|popped-out browser window/);
 
     const vpRes = await svc.execute('s1', 'set_viewport', {
       width: 1024,
@@ -1560,5 +1585,141 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     resolveReload();
     await reloading;
     expect(reloadResolved).toBe(true);
+  });
+
+  it('select_page 解冻冻结 builtin 页签时传 { focus: false }，绝不抢占独立窗焦点', async () => {
+    const { svc, pages } = harness();
+    const user = builtinPage('builtin-u-live', 'https://u.example/');
+    const frozenBefore = builtinPage('builtin-frozen-1', 'https://frozen.example/');
+    const frozenThawed = builtinPage('builtin-frozen-2', 'https://frozen.example/');
+    pages.push(user, frozenBefore);
+    let frozen = false;
+    let thawed = false;
+    agentListTabs.mockImplementation((_sid?: string, opts?: { includeFrozen?: boolean }) => [
+      {
+        targetId: user.targetId,
+        tabId: 'tab-u',
+        epoch: 1,
+        sessionId: 's1',
+        webContentsId: 1,
+        url: 'https://u.example/',
+        title: 'User',
+        owner: 'user' as const,
+        active: true,
+      },
+      ...(!frozen
+        ? [
+            {
+              targetId: thawed ? frozenThawed.targetId : frozenBefore.targetId,
+              tabId: 'tab-frozen',
+              epoch: 1,
+              sessionId: 's1',
+              webContentsId: 9,
+              url: 'https://frozen.example/',
+              title: 'Frozen',
+              owner: 'user' as const,
+              active: false,
+            },
+          ]
+        : opts?.includeFrozen
+          ? [
+              {
+                targetId: 'frozen:tab-frozen',
+                tabId: 'tab-frozen',
+                epoch: 1,
+                sessionId: 's1',
+                webContentsId: 0,
+                url: 'https://frozen.example/',
+                title: 'Frozen',
+                owner: 'user' as const,
+                active: false,
+                frozen: true,
+                ready: false,
+              },
+            ]
+          : []),
+    ]);
+
+    await svc.execute('s1', 'snapshot', {});
+    const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ tabId?: string; pageId?: string }>;
+    const frozenPageId = listed.find((t) => t.tabId === 'tab-frozen')?.pageId;
+    expect(frozenPageId).toBeTruthy();
+
+    // 模拟用户页签冻结：旧 view 销毁，但 (epoch=1, tabId='tab-frozen') 休眠 pageId 仍归本会话
+    frozen = true;
+    frozenBefore.emitClose();
+    agentActivateTab.mockImplementationOnce(() => {
+      frozen = false;
+      thawed = true;
+      pages.push(frozenThawed);
+      return { ok: true, visible: false, popped: true };
+    });
+
+    agentActivateTab.mockClear();
+    const res = await svc.execute('s1', 'select_page', { pageId: frozenPageId });
+    expect(res.isError).toBeUndefined();
+    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-frozen', { focus: false });
+  });
+
+  it('select_page 对仍在台账中但刚标记 frozen 的 builtin 页签解冻时同样传 { focus: false }', async () => {
+    const { svc, pages } = harness();
+    const live = builtinPage('builtin-live-freeze', 'https://live.example/');
+    const thawed = builtinPage('builtin-live-thawed', 'https://live.example/');
+    pages.push(live);
+    let frozen = false;
+    let swapped = false;
+    agentListTabs.mockImplementation((_sid?: string, opts?: { includeFrozen?: boolean }) =>
+      !frozen
+        ? [
+            {
+              targetId: swapped ? thawed.targetId : live.targetId,
+              tabId: 'tab-live-fr',
+              epoch: 2,
+              sessionId: 's1',
+              webContentsId: 12,
+              url: 'https://live.example/',
+              title: 'Live',
+              owner: 'user' as const,
+              active: true,
+            },
+          ]
+        : opts?.includeFrozen
+          ? [
+              {
+                targetId: 'frozen:tab-live-fr',
+                tabId: 'tab-live-fr',
+                epoch: 2,
+                sessionId: 's1',
+                webContentsId: 0,
+                url: 'https://live.example/',
+                title: 'Live',
+                owner: 'user' as const,
+                active: false,
+                frozen: true,
+                ready: false,
+              },
+            ]
+          : [],
+    );
+
+    await svc.execute('s1', 'snapshot', {});
+    const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ tabId?: string; pageId?: string }>;
+    const pid = listed.find((t) => t.tabId === 'tab-live-fr')?.pageId;
+    expect(pid).toBeTruthy();
+
+    // 不触发 emitClose，直接标 frozen=true：命中 resolvePage 活跃台账解冻分支
+    frozen = true;
+    agentActivateTab.mockImplementationOnce(() => {
+      frozen = false;
+      swapped = true;
+      pages.push(thawed);
+      live.emitClose();
+      return { ok: true, visible: true, popped: false };
+    });
+
+    agentActivateTab.mockClear();
+    const res = await svc.execute('s1', 'select_page', { pageId: pid });
+    expect(res.isError).toBeUndefined();
+    expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-live-fr', { focus: false });
   });
 });

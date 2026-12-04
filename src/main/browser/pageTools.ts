@@ -823,10 +823,12 @@ async function runBuiltinNewPage(
   syncBuiltinPageViewport(host, sessionId, ref, page, vpOpts);
   let fgActivated = false;
   let fgVisible = false;
+  let fgPopped = false;
   if (args.foreground === true) {
-    const fgRes = host.host.agentActivateTab?.(sessionId, created.tabId);
+    const fgRes = host.host.agentActivateTab?.(sessionId, created.tabId, { focus: false });
     fgActivated = fgRes?.ok === true;
     fgVisible = fgRes?.visible === true;
+    fgPopped = fgRes?.popped === true;
   }
   if (html && host.getPageCdp) {
     if (!guard.alive(ref)) {
@@ -884,8 +886,8 @@ async function runBuiltinNewPage(
   const fgNote =
     args.foreground === true && fgActivated && !fgVisible
       ? L(
-          "（已切换为活动标签页，但内置浏览器面板未展开，当前 visible=false，截图将走后台虚拟视口）",
-          " (Switched to active tab, but built-in browser panel is collapsed so visible=false; screenshots will use the background virtual viewport)",
+          `（${builtinInactiveVisibilityNote(fgPopped)}）`,
+          ` (${builtinInactiveVisibilityNote(fgPopped)})`,
         )
       : "";
   const safePageUrl = redactUrlForTool(page.url());
@@ -901,6 +903,19 @@ async function runBuiltinNewPage(
       fgNote +
       mockNote,
   );
+}
+
+/** 内置页签切至前台后物理仍不可见（collapsed / popped minimized）时的统一提示（契约 605）。 */
+function builtinInactiveVisibilityNote(popped: boolean): string {
+  return popped
+    ? L(
+        "已切换为当前活动页签，但独立弹出窗口当前处于最小化或不可见状态（visible=false，未强制唤起以避免抢占输入焦点）；take_screenshot 将自动走后台虚拟视口（fromSurface=true，surface=page）采集目标页面图像。",
+        "Switched to the active tab, but the popped-out browser window is currently minimized or hidden (visible=false; not forcefully restored to avoid stealing focus); take_screenshot will automatically use the background virtual viewport (fromSurface=true, surface=page).",
+      )
+    : L(
+        "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走后台虚拟视口（fromSurface=true，surface=page）采集目标页面图像。",
+        "Switched to the active tab, but the built-in browser panel is collapsed (visible=false); take_screenshot will automatically use the background virtual viewport (fromSurface=true, surface=page).",
+      );
 }
 
 /** show_page：将指定 pageId 切为当前动作页并置前台/激活页签。 */
@@ -928,7 +943,7 @@ export async function runShowPage(
   if (rec.origin === "builtin" && rec.builtin) {
     host.setBuiltinActionPage(sessionId, ref, page);
     const activated = isBuiltinHost(host.host)
-      ? host.host.agentActivateTab?.(sessionId, rec.builtin.tabId)
+      ? host.host.agentActivateTab?.(sessionId, rec.builtin.tabId, { focus: false })
       : undefined;
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
@@ -944,10 +959,7 @@ export async function runShowPage(
       url: redactUrlForTool(page.url()),
       ...(activated?.ok && !isVisible
         ? {
-            note: L(
-              "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走后台虚拟视口（fromSurface=true，surface=page）采集目标页面图像。",
-              "Switched to the active tab, but the built-in browser panel is collapsed (visible=false); take_screenshot will automatically use the background virtual viewport (fromSurface=true, surface=page).",
-            ),
+            note: builtinInactiveVisibilityNote(activated.popped),
           }
         : {}),
     };
@@ -1251,7 +1263,7 @@ export async function resolvePage(
       return { error: pageStaleText(pageId, reason) };
     }
     if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
-      host.host.agentActivateTab?.(sessionId, target.tabId);
+      host.host.agentActivateTab?.(sessionId, target.tabId, { focus: false });
       target =
         host.host
           .agentListTabs(sessionId)
@@ -1319,7 +1331,7 @@ export async function resolvePage(
       return { error: pageStaleText(pageId, reason) };
     }
     if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
-      host.host.agentActivateTab?.(sessionId, target.tabId);
+      host.host.agentActivateTab?.(sessionId, target.tabId, { focus: false });
       target =
         host.host
           .agentListTabs(sessionId)

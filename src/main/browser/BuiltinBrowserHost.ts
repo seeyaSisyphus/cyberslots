@@ -191,8 +191,8 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   }
 
   /** 激活内置浏览器中的指定标签页。 */
-  agentActivateTab(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean } {
-    return this.webBrowser?.agentActivateTab(sessionId, tabId) ?? { ok: false, visible: false, popped: false };
+  agentActivateTab(sessionId: string, tabId: string, opts?: { focus?: boolean }): { ok: boolean; visible: boolean; popped: boolean } {
+    return this.webBrowser?.agentActivateTab(sessionId, tabId, opts) ?? { ok: false, visible: false, popped: false };
   }
 
   /** 读取该标签页最近一次截图的结构化诊断摘要。 */
