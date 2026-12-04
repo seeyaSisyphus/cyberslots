@@ -125,7 +125,12 @@ function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | nu
   // 授权永远无响应（e2e 实测死锁根因）。
   const answer = (requestId: string, optionId?: string | string[], note?: string): void => {
     if (isPlanWorktreeIsolateBusy(sessionId)) return;
-    void window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
+    void window.cyberslots
+      .sessionAnswerPermission({ sessionId, requestId, optionId, note })
+      ?.catch?.((err) => {
+        const detail = stripIpcError(err);
+        showToast({ message: detail || t('askAnswerFailed'), kind: 'warn' });
+      });
   };
   // 「稍后决定」收起的卡不进弹层（不答复引擎，回合保持等待）；
   // 全部收起时留一条待批复条，点击恢复。
@@ -287,6 +292,40 @@ function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | nu
 export default memo(PermissionSheet);
 
 // ------------------------------------------------------------- ask_user
+
+/** 将 body 中的 http/https 链接渲染为可点击按钮（经系统浏览器打开，拦截非法协议）。 */
+function renderBodyWithLinks(body: string): ReactNode {
+  const parts = body.split(/(https?:\/\/[^\s<>"')\]}]+)/gi);
+  if (parts.length === 1) return body;
+  return parts.map((part, idx) => {
+    if (!/^https?:\/\//i.test(part)) return part;
+    const match = /^(.*?)([.,;:!?]+)$/.exec(part);
+    const candidate = match ? match[1]! : part;
+    const trailing = match ? match[2]! : '';
+    let safe = false;
+    try {
+      const parsed = new URL(candidate);
+      safe = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      safe = false;
+    }
+    if (!safe) return part;
+    return (
+      <span key={`${idx}-${candidate}`}>
+        <button
+          type="button"
+          onClick={() => {
+            void window.cyberslots?.openIn?.('browser', candidate)?.catch?.(() => undefined);
+          }}
+          className="inline break-all text-left text-accent underline underline-offset-2 transition hover:opacity-80"
+        >
+          {candidate}
+        </button>
+        {trailing}
+      </span>
+    );
+  });
+}
 
 /** ChatGPT "Asking questions" 风格的提问卡片。 */
 function QuestionCard({
@@ -517,7 +556,7 @@ function QuestionCard({
         )}
         {msg.body && !isPlanReview && (
           <pre className="mx-4 mb-1.5 max-h-44 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-bg px-3 py-2 text-[12px] leading-5 text-ink-soft">
-            {msg.body}
+            {renderBodyWithLinks(msg.body)}
           </pre>
         )}
 

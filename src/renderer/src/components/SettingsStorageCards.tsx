@@ -109,7 +109,11 @@ export { stripIpcError };
 export function DataDirCard(): JSX.Element {
   const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
+  const [defaultDir, setDefaultDir] = useState('');
   const [pending, setPending] = useState('');
+  const [isCustom, setIsCustom] = useState(false);
+  const [needsRestart, setNeedsRestart] = useState(false);
+  const [switchErr, setSwitchErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // 迁移确认弹窗：migPath = 用户选择的原始入参（'' = 恢复默认），info = 主进程预览。
   const [migPath, setMigPath] = useState<string | null>(null);
@@ -141,16 +145,45 @@ export function DataDirCard(): JSX.Element {
     if (!migrating && !migDone) closeModal();
   });
   useEffect(() => {
-    void window.cyberslots.dataDirGet().then(setCurrent).catch(() => undefined);
+    let cancelled = false;
+    const load = async (): Promise<void> => {
+      try {
+        const status = await window.cyberslots.dataDirStatus?.();
+        if (cancelled) return;
+        if (status && typeof status.current === 'string') {
+          setCurrent(status.current);
+          setDefaultDir(status.defaultDir ?? '');
+          setPending(status.needsRestart ? status.pointer : '');
+          setIsCustom(status.isCustom);
+          setNeedsRestart(status.needsRestart);
+          return;
+        }
+      } catch {
+        /* fallback to legacy dataDirGet */
+      }
+      try {
+        const dir = await window.cyberslots.dataDirGet();
+        if (!cancelled && typeof dir === 'string') setCurrent(dir);
+      } catch {
+        /* ignore */
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
   }, []);
   const apply = async (path: string): Promise<void> => {
     setBusy(true);
+    setSwitchErr(null);
     try {
       const res = await window.cyberslots.dataDirSet(path);
       setCurrent(res.current);
-      setPending(res.pending);
-    } catch {
-      /* 主进程已记日志；保持原状即可 */
+      setPending(res.applied ? '' : res.pending);
+      setNeedsRestart(!res.applied);
+      setIsCustom(Boolean(res.pending) || !res.applied);
+    } catch (err) {
+      setSwitchErr(stripIpcError(err));
     } finally {
       setBusy(false);
     }
@@ -165,6 +198,7 @@ export function DataDirCard(): JSX.Element {
     setMigErrorMsg(null);
     setMigPreflightErr(null);
     setBusyMsg(null);
+    setSwitchErr(null);
     try {
       const info = await window.cyberslots.dataDirInspect(path);
       if (seq !== migSeq.current) return;
@@ -210,7 +244,14 @@ export function DataDirCard(): JSX.Element {
     try {
       const res = await window.cyberslots.dataDirMigrate(path);
       offProgress();
-      // 复制完成、指针已写：切换到 done 态（删除/保留原目录二选一后重启）。
+      // 复制完成、指针已写：同步外层卡状态（即使重启失败退回卡片也立即呈现「重启生效」），再切 done 态。
+      const nextPointer = path.trim();
+      setPending(nextPointer);
+      if (!nextPointer && res.target) setDefaultDir(res.target);
+      setNeedsRestart(true);
+      setIsCustom(true);
+      setMigPath(null);
+      setMigInfo(null);
       setMigDone({ target: res.target, sourceDir: res.sourceDir, beaconAtSource: res.beaconAtSource });
       return;
     } catch (err) {
@@ -241,7 +282,8 @@ export function DataDirCard(): JSX.Element {
       await window.cyberslots.appRelaunch();
     } catch {
       /* relaunch 失败：关弹窗退回手动重启提示（迁移本身已成功，指针已写，
-         pending 变更在外层卡上以 dataDirRestart 呈现）。 */
+         pending/needsRestart 变更在外层卡上以 dataDirRestart 呈现）。 */
+      closeModal();
       setMigDone(null);
       setRemoving(false);
     }
@@ -252,7 +294,9 @@ export function DataDirCard(): JSX.Element {
     closeModal();
     void apply(path);
   };
-  const changed = !!pending && pending !== current;
+  const changed = needsRestart || (!!pending && pending !== current);
+  const canReset = isCustom || !!pending;
+  const displayPath = needsRestart ? (pending || defaultDir || current || '') : (current || '');
   return (
     <div data-settings-row data-settings-hint={t('dataDirHint')} className="group/row rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
       <div className="mb-2 flex items-center gap-1">
@@ -260,8 +304,8 @@ export function DataDirCard(): JSX.Element {
         <SettingInfoTip content={t('dataDirHint')} />
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={pending || current || ''}>
-          {pending || current || t('dataDirCurrent')}
+        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={displayPath}>
+          {displayPath || t('dataDirCurrent')}
         </span>
         <button
           onClick={() => {
@@ -276,14 +320,15 @@ export function DataDirCard(): JSX.Element {
         </button>
         <button
           onClick={() => void beginSwitch('')}
-          disabled={busy || !pending}
+          disabled={busy || !canReset}
           className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
         >
           {t('dataDirReset')}
         </button>
       </div>
       {changed && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirRestart')}</div>}
-      {mounted && (migInfo || migDone) && (
+      {switchErr && <div className="mt-2 text-[11px] leading-5 text-err">{switchErr}</div>}
+      {mounted && (migPath !== null || migInfo !== null || migDone !== null || migPreflightErr !== null) && (
         <div data-airspace-safe="settings-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
           <div
             className={`w-[440px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
@@ -442,7 +487,7 @@ export function DataDirCard(): JSX.Element {
                     </button>
                     <button
                       onClick={switchOnly}
-                      disabled={migrating}
+                      disabled={migrating || migInfo === null || migInfo.writable === false}
                       className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
                     >
                       <ChevronRight size={13} className="shrink-0 self-center text-ink-soft" />

@@ -512,3 +512,45 @@ describe('PermissionSheet 计划评审卡隔离实施按钮', () => {
     });
   });
 });
+
+describe('PermissionSheet 外部链接渲染', () => {
+  it('非 planReview 卡片将 http/https 链接（含大写与尾标点剥离）渲染为可点击浏览器按钮，并忽略 javascript: 协议', async () => {
+    const openInSpy = vi.fn(async () => undefined);
+    window.cyberslots = {
+      ...window.cyberslots,
+      openIn: openInSpy,
+    };
+
+    const askMsg: UnifiedMessage = {
+      id: 'ask-ext-link',
+      kind: 'ask_user',
+      createdAt: 1,
+      turnId: 1,
+      requestId: 'req-ext-link',
+      question: 'Authorize MCP server',
+      body: 'Open https://auth.example.com/oauth?x=1. Or HTTPS://EXAMPLE.COM/A, ignore javascript:alert(1)',
+      options: [
+        { optionId: '__external_ack__', name: 'Done — continue', kind: 'allow_once' },
+        { optionId: 'skip', name: 'Cancel', kind: 'reject_once' },
+      ],
+    };
+    seedSheet('s-ask-ext-link', askMsg, { engine: 'opencode' });
+
+    const el = await mountSheet('s-ask-ext-link');
+    const buttons = [...el.querySelectorAll('button')];
+    const httpsBtn = buttons.find((b) => b.textContent === 'https://auth.example.com/oauth?x=1');
+    const upperBtn = buttons.find((b) => b.textContent === 'HTTPS://EXAMPLE.COM/A');
+    const jsBtn = buttons.find((b) => b.textContent?.includes('javascript:alert(1)'));
+
+    expect(httpsBtn).toBeDefined();
+    expect(upperBtn).toBeDefined();
+    expect(jsBtn).toBeUndefined();
+
+    await act(async () => {
+      httpsBtn!.click();
+      upperBtn!.click();
+    });
+    expect(openInSpy).toHaveBeenCalledWith('browser', 'https://auth.example.com/oauth?x=1');
+    expect(openInSpy).toHaveBeenCalledWith('browser', 'HTTPS://EXAMPLE.COM/A');
+  });
+});

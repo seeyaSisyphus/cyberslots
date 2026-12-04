@@ -141,6 +141,107 @@ describe('onboarding shared state & manifests', () => {
     expect(resolveOnboardingEngineState('kimi' as EngineId, avail, null)).toEqual({ status: 'missing' });
   });
 
+  it('官方 Codex 订阅无 config.toml（exists=false）但已装 CLI 且已登录 → ready 且 availableInSnapshot=true', () => {
+    const snap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: false,
+        version: '0.118.0',
+        authMode: 'chatgpt',
+        providers: [],
+      },
+    });
+    const manifest = engineManifest('codex')!;
+    expect(manifest.availableInSnapshot(snap)).toBe(true);
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: true }), snap)).toEqual({
+      status: 'ready',
+      version: '0.118.0',
+    });
+
+    const unauthedSnap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: false,
+        version: '0.118.0',
+        authMode: 'none',
+        providers: [],
+      },
+    });
+    expect(manifest.availableInSnapshot(unauthedSnap)).toBe(true);
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: true }), unauthedSnap)).toEqual({
+      status: 'needs-auth',
+      version: '0.118.0',
+    });
+
+    const noOpenaiAuthSnap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: true,
+        version: '0.118.0',
+        authMode: 'none',
+        requiresOpenaiAuth: false,
+        providers: [],
+      },
+    });
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: true }), noOpenaiAuthSnap)).toEqual({
+      status: 'ready',
+      version: '0.118.0',
+    });
+
+    // 仅存在未激活的备用 provider、实际走内置 openai 且未登录 → 必须为 needs-auth（不得误报 ready）
+    const inactiveBackupSnap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: true,
+        version: '0.118.0',
+        authMode: 'none',
+        providers: [{ id: 'backup', baseUrl: 'https://backup.example/v1', wireApi: 'responses', hasKey: true }],
+      },
+    });
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: true }), inactiveBackupSnap)).toEqual({
+      status: 'needs-auth',
+      version: '0.118.0',
+    });
+
+    // 激活自定义 provider 但缺密钥（即便上游回报 requiresOpenaiAuth=false）→ 必须为 needs-auth；配齐密钥才 ready
+    const missingKeyCustomSnap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: true,
+        version: '0.118.0',
+        authMode: 'none',
+        requiresOpenaiAuth: false,
+        activeProvider: 'proxy',
+        providers: [{ id: 'proxy', baseUrl: 'https://proxy.example/v1', wireApi: 'responses', envKey: 'PROXY_KEY', hasKey: false }],
+      },
+    });
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: true }), missingKeyCustomSnap)).toEqual({
+      status: 'needs-auth',
+      version: '0.118.0',
+    });
+
+    const authedCustomSnap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: true,
+        version: '0.118.0',
+        authMode: 'none',
+        activeProvider: 'proxy',
+        providers: [{ id: 'proxy', baseUrl: 'https://proxy.example/v1', wireApi: 'responses', envKey: 'PROXY_KEY', hasKey: true }],
+      },
+    });
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: true }), authedCustomSnap)).toEqual({
+      status: 'ready',
+      version: '0.118.0',
+    });
+  });
+
   it('Kimi 内联 Key、api_key_env 与 OAuth 任一有效凭据都进入 ready，唯一引擎也可直接用', () => {
     const authShapes = [
       { hasKey: true },

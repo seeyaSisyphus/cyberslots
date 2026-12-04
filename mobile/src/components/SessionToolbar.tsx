@@ -163,9 +163,25 @@ export function ContextRing({
   );
 }
 
-function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
+function EffortSlider({
+  index,
+  count,
+  followDefault = false,
+  ariaLabel,
+  valueText,
+  onSelect,
+}: {
+  index: number;
+  count: number;
+  followDefault?: boolean;
+  ariaLabel?: string;
+  valueText?: string;
+  onSelect: (i: number) => void;
+}): JSX.Element {
   const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
+  const lastPickedRef = useRef<number | null>(null);
+  const draggingRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
 
   // 单档位：不渲染滑轨，显示灰色提示文字
@@ -180,22 +196,30 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;
-  const maxed = index >= steps;
+  const maxed = !followDefault && index >= steps;
 
-  const pick = (clientX: number): void => {
-    const el = trackRef.current;
-    if (!el || count < 2) return;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const target = Math.round(ratio * steps);
-    if (target !== index) {
-      if (target === count - 1 || target === 0) {
+  const commit = (target: number, allowCurrent = false): void => {
+    const clamped = Math.max(0, Math.min(steps, target));
+    if (clamped === lastPickedRef.current) return;
+    if (clamped !== index || allowCurrent) {
+      lastPickedRef.current = clamped;
+      if (clamped === count - 1 || clamped === 0) {
         haptics.impact('heavy');
       } else {
         haptics.selection();
       }
-      onSelect(target);
+      onSelect(clamped);
     }
+  };
+
+  const pick = (clientX: number, allowCurrent = false): void => {
+    const el = trackRef.current;
+    if (!el || count < 2) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const target = Math.round(ratio * steps);
+    commit(target, allowCurrent);
   };
 
   const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
@@ -203,14 +227,50 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
   return (
     <div
       ref={trackRef}
+      role="slider"
+      tabIndex={0}
+      aria-label={ariaLabel ?? t('thinking')}
+      aria-valuemin={0}
+      aria-valuemax={steps}
+      aria-valuenow={followDefault ? undefined : safeIndex}
+      aria-valuetext={valueText}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          lastPickedRef.current = null;
+          commit(followDefault ? 0 : Math.max(0, safeIndex - 1), followDefault);
+        } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          lastPickedRef.current = null;
+          commit(Math.min(steps, safeIndex + 1), followDefault);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          lastPickedRef.current = null;
+          commit(0, followDefault);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          lastPickedRef.current = null;
+          commit(steps, followDefault);
+        }
+      }}
       onPointerDown={(e) => {
+        lastPickedRef.current = null;
+        draggingRef.current = true;
         setIsDragging(true);
         e.currentTarget.setPointerCapture?.(e.pointerId);
-        pick(e.clientX);
+        pick(e.clientX, followDefault);
       }}
-      onPointerMove={(e) => isDragging && pick(e.clientX)}
-      onPointerUp={() => setIsDragging(false)}
-      onPointerCancel={() => setIsDragging(false)}
+      onPointerMove={(e) => draggingRef.current && pick(e.clientX, followDefault)}
+      onPointerUp={() => {
+        lastPickedRef.current = null;
+        draggingRef.current = false;
+        setIsDragging(false);
+      }}
+      onPointerCancel={() => {
+        lastPickedRef.current = null;
+        draggingRef.current = false;
+        setIsDragging(false);
+      }}
       className="relative h-8 cursor-pointer touch-none select-none"
     >
       <div className="effort-track-base absolute left-0 right-0 top-1/2 h-6 -translate-y-1/2 rounded-full" />
@@ -272,7 +332,7 @@ export function EffortPicker({
   const current = runtime.thinking.current;
   const followDefault = !current || !available.includes(current);
   const index = followDefault ? 0 : available.indexOf(current);
-  const label = followDefault ? t('langAuto') : effortLabel(current);
+  const label = followDefault ? t('engineDefaultFollow') : effortLabel(current);
   const buttonClass = compact
     ? 'h-full shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5'
     : 'shrink-0 whitespace-nowrap rounded-md px-1.5 py-1';
@@ -350,7 +410,13 @@ export function EffortPicker({
             <div className="mb-3 flex items-center">
               <span className="text-[12px] font-medium text-ink">{label}</span>
             </div>
-            <EffortSlider index={index} count={available.length} onSelect={select} />
+            <EffortSlider
+              index={index}
+              count={available.length}
+              followDefault={followDefault}
+              valueText={label}
+              onSelect={select}
+            />
             {available.length > 1 && (
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                 {allLabels ? (
@@ -464,7 +530,7 @@ export function ModelEffortPicker({
   const currentEffort = runtime.thinking?.current ?? '';
   const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
   const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
-  const effortName = followDefaultEffort ? t('langAuto') : effortLabel(currentEffort);
+  const effortName = followDefaultEffort ? t('engineDefaultFollow') : effortLabel(currentEffort);
 
   // 子代理：行来自 runtime 投影（服务端已折叠 inherit），全局作用域只能读。
   const subagentRows = runtime.subagents?.rows ?? [];
@@ -697,6 +763,8 @@ export function ModelEffortPicker({
                     <EffortSlider
                       index={effortIndex}
                       count={effortAvailable.length}
+                      followDefault={followDefaultEffort}
+                      valueText={effortName}
                       onSelect={handleSelectEffort}
                     />
                   </div>

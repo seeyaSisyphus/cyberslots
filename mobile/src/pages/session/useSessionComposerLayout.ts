@@ -136,7 +136,7 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
   const effortFollowDefault = !currentEffort || !effortAvailable.includes(currentEffort);
   const effortName = hasEffort
     ? effortFollowDefault
-      ? t('langAuto')
+      ? t('engineDefaultFollow')
       : effortLabel(currentEffort)
     : '';
 

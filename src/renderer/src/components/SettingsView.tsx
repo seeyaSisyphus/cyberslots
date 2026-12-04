@@ -182,7 +182,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'browserUseToolProfileLabel', 'browserUseToolProfileHint',
     'browserNavWhitelist', 'browserDevtoolsWhitelist', 'computerUseLabel', 'computerUseModeLabel',
     'controlGlowLabel', 'controlGlowHint',
-    'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeEveryday', 'browserUseModeBuiltin',
+    'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeManagedHint', 'browserUseModeEveryday', 'browserUseModeBuiltin',
   ],
   'tool-webbrowser': [
     'webSetUrlOpen', 'webSetRules', 'webSetPwManager', 'webSecPermissions', 'webChromeImportSection',
@@ -1299,6 +1299,8 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             extra={
               bu.mode === 'everyday' ? (
                 <p className="text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
+              ) : bu.mode !== 'builtin' ? (
+                <p className="text-[11px] leading-5 text-ink-faint">{t('browserUseModeManagedHint')}</p>
               ) : undefined
             }
           >
@@ -1649,12 +1651,11 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const [reloadBusy, setReloadBusy] = useState(false);
 
   // ↻ 一次点击同时刷新本页快照与全局 codex 目录/默认档（同一次读取，天然一致）；
-  // 显式点击时连当前引擎的模型目录一并强制重拉（否则目录走进程级缓存，
-  // 改完 models.yml 点 ↻ 看不到新模型）；切页自动刷新不强拉，避免每次白跑 CLI。
+  // 显式点击时传 force 跳过短 TTL 与 5min 运行时探针缓存（确保 Keyring 登出/改配置立即可见）并强拉当前引擎目录；
+  // 切页自动刷新不强拉，复用缓存避免每次切任意引擎 Tab 都白跑 CLI。
   const reload = (forceCatalog?: boolean): void => {
     setReloadBusy(true);
-    // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
-    const jobs: Promise<unknown>[] = [refreshEngineConfigsTracked(true)];
+    const jobs: Promise<unknown>[] = [refreshEngineConfigsTracked(!!forceCatalog)];
     if (forceCatalog) jobs.push(reloadCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
   };
