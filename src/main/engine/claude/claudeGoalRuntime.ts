@@ -190,6 +190,27 @@ export class ClaudeGoalRuntime {
     return !!(effort && CLAUDE_EFFORTS.includes(effort) && effort !== this.appliedEffort);
   }
 
+  /** 用户清除显式档位切回「跟随默认」时清空本地缓存档位，防止后续重拉进程在
+   *  `buildSpawnArgs` 中继续拼旧 `--effort`（不发会改写用户 settings.json 的 `/effort auto`）。 */
+  clearEffortOverride(): void {
+    this.effort = undefined;
+    this.appliedEffort = undefined;
+  }
+
+  /** 同步会话级思考档位覆盖（来自 `SessionManager.setEffort` 或无子进程时的首轮下发）：
+   *  - 传 `undefined`/空白时清空覆盖；
+   *  - 传合法档位时仅更新目标 `effort`（保留 `appliedEffort`，活跃进程下回合按需热切 `/effort`，重拉进程直带 `--effort`）。 */
+  setEffortOverride(effort: string | undefined): void {
+    const clean = effort?.trim();
+    if (!clean) {
+      this.clearEffortOverride();
+      return;
+    }
+    if (CLAUDE_EFFORTS.includes(clean)) {
+      this.effort = clean;
+    }
+  }
+
   async syncEffortBeforePrompt(effort: string | undefined): Promise<void> {
     if (this.needsEffortSync(effort)) {
       await this.applyEffort(effort!);

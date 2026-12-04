@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { log } from '../../log/logger';
 import { EngineSessionPipeline } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from './OpencodeAdapter';
 import {
+  FORM_EXTERNAL_CONFIRM_OPTION_ID,
   FORM_SKIP_OPTION_ID,
   OpencodeFormFlow,
   type PendingFormFlow,
@@ -354,5 +356,181 @@ describe('OpencodeFormFlow', () => {
     // 改答后向前重出被 back 收掉的卡，同属本次合法导航。
     h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
     expect(h.questionRequests[3]).toMatchObject({ requestId: 'frm_back#1', reopen: true });
+  });
+
+  it('supports type="external" with sessionID="global", safe URL surfacing, reply boolean, cancel on skip, and server form.replied', async () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'global', 'form.created', {
+      form: {
+        id: 'frm_ext',
+        sessionID: 'global',
+        title: 'Authorize MCP',
+        metadata: { message: 'Sign in in browser' },
+        fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/auth' }],
+      },
+    });
+
+    expect(h.questionRequests).toHaveLength(1);
+    const req = h.questionRequests[0]!;
+    expect(req.allowFreeText).toBe(false);
+    expect(req.title).toBe('Authorize MCP');
+    expect(req.body).toContain('Sign in in browser');
+    expect(req.body).toContain('https://mcp.example.com/auth');
+    expect(req.options.map((o) => o.optionId)).toEqual([FORM_EXTERNAL_CONFIRM_OPTION_ID, FORM_SKIP_OPTION_ID]);
+
+    const step = h.questions.getStep('frm_ext#0')!;
+    h.forms.answerStep(step, FORM_EXTERNAL_CONFIRM_OPTION_ID);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(h.apiCalls).toHaveLength(1);
+    expect(h.apiCalls[0]?.path).toBe('/api/session/global/form/frm_ext/reply');
+    expect(JSON.parse(h.apiCalls[0]?.init?.body ?? '{}')).toEqual({ answer: { oauth: true } });
+
+    // Skip on external (required=true) degrades to DELETE /cancel and logs unsafe scheme without raw URL
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    const hSkip = makeHarness();
+    feedForm(hSkip.forms, 'global', 'form.created', {
+      form: {
+        id: 'frm_ext_skip',
+        sessionID: 'global',
+        fields: [{ key: 'oauth', type: 'external', url: 'javascript:alert(1)' }],
+      },
+    });
+    expect(hSkip.questionRequests[0]?.body ?? '').not.toContain('javascript:');
+    expect(warnSpy).toHaveBeenCalledWith(
+      'engine.opencode',
+      'external form URL rejected (unsafe scheme)',
+      expect.objectContaining({ formId: 'frm_ext_skip', key: 'oauth', scheme: 'javascript:' }),
+    );
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('alert(1)');
+    warnSpy.mockRestore();
+    hSkip.forms.answerStep(hSkip.questions.getStep('frm_ext_skip#0')!, FORM_SKIP_OPTION_ID);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hSkip.apiCalls[0]?.path).toMatch(/^\/api\/session\/global\/form\/frm_ext_skip\?message=/);
+    expect(hSkip.apiCalls[0]?.init?.method).toBe('DELETE');
+
+    // Mixed form (string + external): cancelling external step immediately DELETEs instead of invalid POST /reply
+    const hMixed = makeHarness();
+    feedForm(hMixed.forms, 'global', 'form.created', {
+      form: {
+        id: 'frm_ext_mixed',
+        sessionID: 'global',
+        fields: [
+          { key: 'env', type: 'string', options: [{ value: 'prod', label: 'Prod' }] },
+          { key: 'oauth', type: 'external', url: 'https://mcp.example.com/auth' },
+        ],
+      },
+    });
+    hMixed.forms.answerStep(hMixed.questions.getStep('frm_ext_mixed#0')!, 'prod');
+    hMixed.forms.answerStep(hMixed.questions.getStep('frm_ext_mixed#1')!, FORM_SKIP_OPTION_ID);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hMixed.apiCalls).toHaveLength(1);
+    expect(hMixed.apiCalls[0]?.init?.method).toBe('DELETE');
+    expect(hMixed.apiCalls[0]?.path).toMatch(/^\/api\/session\/global\/form\/frm_ext_mixed\?message=/);
+
+    // Server-pushed form.replied with { answer: { oauth: true } } settles pending card
+    const hSrv = makeHarness();
+    feedForm(hSrv.forms, 'global', 'form.created', {
+      form: {
+        id: 'frm_ext_srv',
+        sessionID: 'global',
+        fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/auth' }],
+      },
+    });
+    feedForm(hSrv.forms, 'global', 'form.replied', {
+      id: 'frm_ext_srv',
+      answer: { oauth: true },
+    });
+    expect(
+      hSrv.events.find((e) => e.type === 'permission.resolved' && e.requestId === 'frm_ext_srv#0'),
+    ).toMatchObject({ optionId: FORM_EXTERNAL_CONFIRM_OPTION_ID });
+  });
+
+  it('validates number/integer/constraints locally without posting invalid strings, and handles hidden/when/default', async () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_typed',
+        sessionID: 'sess_parent',
+        metadata: { message: 'Configure options' },
+        fields: [
+          { key: 'secretToken', type: 'string', hidden: true, default: 'tok_hidden' },
+          { key: 'enabled', type: 'boolean', description: 'Enable plugin?' },
+          {
+            key: 'conditionalSkipped',
+            type: 'string',
+            required: true,
+            when: [{ key: 'enabled', op: 'eq', value: false }],
+          },
+          { key: 'ratio', type: 'number', description: 'Ratio', default: 1.5, minimum: 0, maximum: 10 },
+          { key: 'retries', type: 'integer', description: 'Retries', minimum: 1, maximum: 50 },
+        ],
+      },
+    });
+
+    // hidden 字段不出卡；可见首问为 boolean (#0)，带 formMessage 且禁用自由文本
+    expect(h.questionRequests[0]?.allowFreeText).toBe(false);
+    expect(h.questionRequests[0]?.body).toContain('Configure options');
+    expect(h.questionRequests[0]?.options.map((o) => o.optionId)).toEqual(['true', 'false', FORM_SKIP_OPTION_ID]);
+
+    h.forms.answerStep(h.questions.getStep('frm_typed#0')!, 'true');
+    // conditionalSkipped (when enabled === false) 被跳过，直接弹出 ratio (#2) 并带 prefill；formMessage 不重复出现
+    expect(h.questionRequests[1]).toMatchObject({
+      requestId: 'frm_typed#2',
+      prefill: '1.5',
+      canBack: false,
+    });
+    expect(h.questionRequests[1]?.body ?? '').not.toContain('Configure options');
+
+    // number 非法/空白/超界本地拦截并抛错，绝不发 POST
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_typed#2')!, '   ')).toThrow();
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_typed#2')!, undefined, 'abc')).toThrow();
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_typed#2')!, undefined, '12')).toThrow();
+    expect(h.apiCalls).toHaveLength(0);
+
+    h.forms.answerStep(h.questions.getStep('frm_typed#2')!, undefined, '3.5');
+
+    // integer 接收 '3.5'（非整数）必须在本地拦截，绝不把 raw string 发给服务端
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_typed#3')!, undefined, '3.5')).toThrow();
+    expect(h.apiCalls).toHaveLength(0);
+    expect(h.questions.getQuestion('frm_typed#3')?.status).toBe('pending');
+
+    h.forms.answerStep(h.questions.getStep('frm_typed#3')!, undefined, '42');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(h.apiCalls).toHaveLength(1);
+    expect(JSON.parse(h.apiCalls[0]?.init?.body ?? '{}')).toEqual({
+      answer: {
+        secretToken: 'tok_hidden',
+        enabled: true,
+        ratio: 3.5,
+        retries: 42,
+      },
+    });
+  });
+
+  it('settleFlowFromEngine records numeric/custom answers in note instead of missing optionId', () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_num_srv',
+        sessionID: 'sess_parent',
+        fields: [{ key: 'count', type: 'integer', description: 'Count' }],
+      },
+    });
+    feedForm(h.forms, 'sess_parent', 'form.replied', {
+      id: 'frm_num_srv',
+      answer: { count: 42 },
+    });
+    const resolved = h.events.find(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> =>
+        e.type === 'permission.resolved' && e.requestId === 'frm_num_srv#0',
+    );
+    expect(resolved).toMatchObject({ note: '42' });
+    expect(resolved?.optionId).toBeUndefined();
   });
 });

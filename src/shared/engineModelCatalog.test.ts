@@ -202,6 +202,33 @@ describe('engineModelDefault · 默认模型', () => {
     expect(engineModelDefault('claude', source())).toBe('default');
   });
 
+  it('codex 无 config.toml model 时优先目录 isDefault 条目，有显式 model 时以配置为准', () => {
+    const officialSrc = source({
+      snap: {
+        codex: {
+          catalogModels: [
+            { slug: 'gpt-5.3-codex' },
+            { slug: 'gpt-5.4', isDefault: true },
+          ],
+        },
+      } as unknown as EngineConfigsSnapshot,
+    });
+    expect(engineModelDefault('codex', officialSrc)).toBe('gpt-5.4');
+
+    const pinnedSrc = source({
+      snap: {
+        codex: {
+          model: 'gpt-5.3-codex',
+          catalogModels: [
+            { slug: 'gpt-5.3-codex' },
+            { slug: 'gpt-5.4', isDefault: true },
+          ],
+        },
+      } as unknown as EngineConfigsSnapshot,
+    });
+    expect(engineModelDefault('codex', pinnedSrc)).toBe('gpt-5.3-codex');
+  });
+
   it('未知引擎不落 opencode 目录（defaultModel 与 modelOptions 同口径返回空）', () => {
     const src = source({
       ocCatalog: {
@@ -287,7 +314,7 @@ describe('engineModelDefaultEffort · 默认思考档位', () => {
     expect(engineModelDefaultEffort('codex', 'gpt-5.4', src)).toBe('xhigh');
     // codex reasoningEffort ('xhigh') 不在 o3 支持集内 → 回落 entry.defaultEffort ('high')
     expect(engineModelDefaultEffort('codex', 'o3', src)).toBe('high');
-    expect(engineModelDefaultEffort('claude', 'default', src)).toBe('max');
+    expect(engineModelDefaultEffort('claude', 'default', src)).toBe('high');
     expect(engineModelDefaultEffort('omp', 'p/nr', src)).toBeUndefined();
     expect(engineModelDefaultEffort('omp', 'p/r', src)).toBe('high');
     expect(engineModelDefaultEffort('opencode', 'prov/x', src)).toBe('high');

@@ -284,7 +284,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         }
         return { efforts, defaultEffort, catalog };
       },
-      'claude-aliases': async () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
+      'claude-aliases': async () => ({ efforts: CLAUDE_EFFORTS }),
       'omp-catalog': async () => hydrateFromRuntimeCatalog(() => fetchOmpCatalogCached()),
       'pi-probe': async () => {
         const settled = snap.pi?.installed

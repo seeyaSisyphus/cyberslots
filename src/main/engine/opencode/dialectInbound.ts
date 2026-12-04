@@ -32,20 +32,43 @@ export interface OpencodeTokenBucket {
   cacheWrite: number;
 }
 
+export type OpencodeFormFieldType = 'string' | 'multiselect' | 'boolean' | 'number' | 'integer' | 'external';
+
+export interface OpencodeFormFieldCondition {
+  key: string;
+  op: 'eq' | 'neq';
+  value: string | number | boolean;
+}
+
 export interface OpencodeDecodedFormField {
   key: string;
+  fieldType?: OpencodeFormFieldType;
+  url?: string;
   title?: string;
   description?: string;
   multiSelect: boolean;
   options: Array<{ value: string; label: string; description?: string }>;
   required: boolean;
   custom?: boolean;
+  hidden?: boolean;
+  defaultValue?: string | number | boolean | string[];
+  when?: OpencodeFormFieldCondition[];
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  format?: 'email' | 'uri' | 'date' | 'date-time';
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  maxItems?: number;
 }
 
 export type OpencodeDecodedFormEvent =
   | {
       readonly kind: 'form.created';
       readonly formId: string;
+      readonly formTitle?: string;
+      readonly formMessage?: string;
       readonly questions: OpencodeDecodedFormField[];
       readonly rawForAudit?: unknown;
     }
@@ -170,6 +193,42 @@ export interface OpencodeInboundDecodeOutcome {
   readonly event: OpencodeDecodedSseEvent;
 }
 
+function parseWhenConditions(raw: unknown): OpencodeFormFieldCondition[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: OpencodeFormFieldCondition[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const key = firstString(rec.key);
+    const op = rec.op === 'eq' || rec.op === 'neq' ? rec.op : undefined;
+    const v = rec.value;
+    if (!key || !op) continue;
+    if (typeof v !== 'string' && typeof v !== 'boolean' && !(typeof v === 'number' && Number.isFinite(v))) continue;
+    out.push({ key, op, value: v });
+  }
+  return out.length ? out : undefined;
+}
+
+function finiteNumberOr(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function nonNegIntOr(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined;
+}
+
+function parseFieldDefault(rawType: string | undefined, v: unknown): string | number | boolean | string[] | undefined {
+  if (rawType === 'boolean') return typeof v === 'boolean' ? v : undefined;
+  if (rawType === 'number' || rawType === 'integer') {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+    return rawType === 'integer' && !Number.isInteger(v) ? undefined : v;
+  }
+  if (rawType === 'multiselect') {
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+  }
+  return typeof v === 'string' ? v : undefined;
+}
+
 /** 解析 `Form.Info.fields[]` 为强类型字段列表（SSE 与 `/api/form/:id` HTTP 回查共用）。 */
 export function parseOpencodeFormFields(rawFields: unknown): OpencodeDecodedFormField[] {
   const raw = Array.isArray(rawFields) ? rawFields : [];
@@ -179,12 +238,65 @@ export function parseOpencodeFormFields(rawFields: unknown): OpencodeDecodedForm
     if (!f) continue;
     const key = firstString(f.key);
     if (!key) continue;
+    const rawType = firstString(f.type);
+    if (rawType === 'external') {
+      questions.push({
+        key,
+        fieldType: 'external',
+        url: firstString(f.url),
+        title: firstString(f.title),
+        description: firstString(f.description),
+        multiSelect: false,
+        options: [],
+        required: true,
+        custom: false,
+      });
+      continue;
+    }
+    const when = parseWhenConditions(f.when);
+    const hidden = f.hidden === true;
+    const defaultValue = parseFieldDefault(rawType, f.default);
+    if (rawType === 'boolean') {
+      questions.push({
+        key,
+        fieldType: 'boolean',
+        title: firstString(f.title),
+        description: firstString(f.description),
+        multiSelect: false,
+        options: [
+          { value: 'true', label: L('是', 'Yes') },
+          { value: 'false', label: L('否', 'No') },
+        ],
+        required: f.required === true,
+        custom: false,
+        ...(hidden ? { hidden: true } : {}),
+        ...(defaultValue !== undefined ? { defaultValue } : {}),
+        ...(when ? { when } : {}),
+      });
+      continue;
+    }
+    const fieldType: OpencodeFormFieldType | undefined =
+      rawType === 'multiselect' || rawType === 'string' || rawType === 'number' || rawType === 'integer'
+        ? rawType
+        : undefined;
+    const fmt =
+      f.format === 'email' || f.format === 'uri' || f.format === 'date' || f.format === 'date-time'
+        ? f.format
+        : undefined;
+    const minLength = nonNegIntOr(f.minLength);
+    const maxLength = nonNegIntOr(f.maxLength);
+    const pattern = firstString(f.pattern);
+    const minimum = finiteNumberOr(f.minimum);
+    const maximum = finiteNumberOr(f.maximum);
+    const minItems = nonNegIntOr(f.minItems);
+    const maxItems = nonNegIntOr(f.maxItems);
     const opts = Array.isArray(f.options) ? f.options : [];
     questions.push({
       key,
+      ...(fieldType ? { fieldType } : {}),
       title: firstString(f.title),
       description: firstString(f.description),
-      multiSelect: f.type === 'multiselect',
+      multiSelect: rawType === 'multiselect',
       options: opts
         .map(asRecord)
         .filter((o): o is Json => o !== undefined)
@@ -195,9 +307,35 @@ export function parseOpencodeFormFields(rawFields: unknown): OpencodeDecodedForm
         .filter((o): o is { value: string; label: string; description: string | undefined } => !!o),
       required: f.required === true,
       ...(typeof f.custom === 'boolean' ? { custom: f.custom } : {}),
+      ...(hidden ? { hidden: true } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(when ? { when } : {}),
+      ...(minLength !== undefined ? { minLength } : {}),
+      ...(maxLength !== undefined ? { maxLength } : {}),
+      ...(pattern !== undefined ? { pattern } : {}),
+      ...(fmt !== undefined ? { format: fmt } : {}),
+      ...(minimum !== undefined ? { minimum } : {}),
+      ...(maximum !== undefined ? { maximum } : {}),
+      ...(minItems !== undefined ? { minItems } : {}),
+      ...(maxItems !== undefined ? { maxItems } : {}),
     });
   }
   return questions;
+}
+
+/** 解码 `Form.Info`（标题 / metadata.message / 字段列表）供 SSE 与 HTTP 回查共用。 */
+export function parseOpencodeFormInfo(raw: unknown): {
+  formTitle?: string;
+  formMessage?: string;
+  questions: OpencodeDecodedFormField[];
+} {
+  const form = asRecord(raw);
+  const meta = asRecord(form?.metadata);
+  return {
+    formTitle: firstString(form?.title),
+    formMessage: firstString(meta?.message),
+    questions: parseOpencodeFormFields(form?.fields),
+  };
 }
 
 function decodeSyntheticPayload(d: Json): OpencodeDecodedSyntheticPayload {
@@ -415,12 +553,15 @@ export function decodeOpencodeInboundSse(
     }
     case 'form.created': {
       const form = asRecord(d.form) ?? d;
+      const info = parseOpencodeFormInfo(form);
       event = {
         kind: 'form',
         event: {
           kind: 'form.created',
           formId: String(form.id ?? ''),
-          questions: parseOpencodeFormFields(form.fields),
+          ...(info.formTitle ? { formTitle: info.formTitle } : {}),
+          ...(info.formMessage ? { formMessage: info.formMessage } : {}),
+          questions: info.questions,
           rawForAudit: form,
         },
       };

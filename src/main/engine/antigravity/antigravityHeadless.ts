@@ -3,6 +3,11 @@ import { spawn } from 'node:child_process';
 import type { UsageInfo } from '@shared/types';
 
 import { log } from '../../log/logger';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { createStdioLineReader } from '../stdioLines';
 import { bucketsToBreakdown, usageFromBreakdown } from '../turnUsage';
@@ -100,6 +105,14 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
+  const childPid = child.pid;
+  if (childPid && process.platform === 'darwin') {
+    registerDarwinManagedChild({
+      pid: childPid,
+      pathHint: managedChildPathHint(spec.command, spec.args, 'agy'),
+      kind: 'antigravity-headless',
+    });
+  }
   const stderrTail: string[] = [];
   let resultFrame: AntigravityHeadlessResult | undefined;
   let settled = false;
@@ -191,11 +204,16 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
     }
   });
   child.on('error', (error) => {
+    if (childPid) unregisterDarwinManagedChild(childPid);
     if (settled) return;
     settled = true;
     rejectResult(new Error(`Antigravity headless spawn failed: ${error.message}`));
   });
+  child.on('exit', () => {
+    if (childPid) unregisterDarwinManagedChild(childPid);
+  });
   child.on('close', (code) => {
+    if (childPid) unregisterDarwinManagedChild(childPid);
     if (settled) return;
     settled = true;
     if (resultFrame) {

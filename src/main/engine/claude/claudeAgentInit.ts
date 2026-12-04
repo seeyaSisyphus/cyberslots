@@ -25,7 +25,9 @@ import {
 } from './claudeWire';
 import {
   claudeModelBaseId,
+  claudeOfficialModelFamily,
   claudeSubagentModelOverridesAll,
+  isOfficialClaudeModelId,
   readClaudeEnv,
   resolveClaudeActualModelId,
   resolveClaudeCustomModelId,
@@ -42,6 +44,8 @@ export interface ClaudeAgentInitHost {
   getPlan: () => boolean;
   getPendingModePushCount: () => number;
   getTurnId: () => number;
+  getModelId?: () => string | undefined;
+  getResolvedModel?: () => string | undefined;
   emitSubagentsUpdate: (patch: { applied: boolean; key: string; degraded?: boolean }) => void;
 }
 
@@ -159,7 +163,7 @@ export class ClaudeAgentInit {
     card.configured = intent;
     const expected = claudeModelBaseId(resolveClaudeActualModelId(intent));
     const actual = claudeModelBaseId(card.model);
-    if (!expected || !actual || expected === actual) return;
+    if (!expected || !actual || this.subagentModelMatchesIntent(expected, actual)) return;
     card.drift = true;
     const detail = `${card.agentType}: 配置 ${intent} → ${expected}，引擎回报 ${card.model}`;
     log.warn('engine.claude', 'subagent model drift', { slug: card.agentType, intent, expected, actual: card.model });
@@ -172,6 +176,41 @@ export class ClaudeAgentInit {
       mode: 'patch',
       content: buildToolContent({ subagent: meta }),
     });
+  }
+
+  /** 判断引擎回报的实际模型是否与本应用配置意图一致：
+   *  - 精确一致（含网关经 ANTHROPIC_DEFAULT_*_MODEL 重定向后的映射值）→ 匹配；
+   *  - 期望基名为官方裸别名（haiku/sonnet/opus/fable/opusplan/best，涵盖 `sonnet[1m]`、`ANTHROPIC_MODEL=sonnet`
+   *    等合法形态）→ 与对应官方完整模型 ID 视为一致；网关重定向为第三方模型时 expected 为第三方名，不走此分支；
+   *  - 期望为 `default` 时：若主会话同处 `default` 槽且已观测到主会话解析模型，则按同家族严格对账防跨家族劫持，
+   *    否则校验官方 `claude-*` 模型 ID（第三方改写仍判漂移）。 */
+  private subagentModelMatchesIntent(expected: string, actual: string): boolean {
+    const expectedLower = expected.toLowerCase();
+    const actualLower = actual.toLowerCase();
+    if (expectedLower === actualLower) return true;
+    if (expectedLower === 'sonnet' || expectedLower === 'opus' || expectedLower === 'haiku' || expectedLower === 'fable') {
+      return claudeOfficialModelFamily(actual) === expectedLower;
+    }
+    if (expectedLower === 'opusplan') {
+      const fam = claudeOfficialModelFamily(actual);
+      return fam === 'opus' || fam === 'sonnet';
+    }
+    if (expectedLower === 'best') {
+      return isOfficialClaudeModelId(actual);
+    }
+    if (expectedLower === 'default') {
+      const resolved = this.host.getResolvedModel?.();
+      const resolvedBase = resolved ? claudeModelBaseId(resolved).toLowerCase() : '';
+      const hostModel = this.host.getModelId?.()?.trim().toLowerCase();
+      if (resolvedBase && (!hostModel || hostModel === 'default')) {
+        if (actualLower === resolvedBase) return true;
+        const resolvedFam = claudeOfficialModelFamily(resolvedBase);
+        const actualFam = claudeOfficialModelFamily(actual);
+        return !!(resolvedFam && actualFam && resolvedFam === actualFam);
+      }
+      return isOfficialClaudeModelId(actual);
+    }
+    return false;
   }
 
   /** 该 agentType 对应的本应用配置模型（先按角色 slug 直查，再按同名接管反查来源角色）。 */

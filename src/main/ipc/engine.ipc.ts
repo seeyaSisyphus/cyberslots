@@ -108,7 +108,7 @@ function readEngineConfigsCached(
     return engineConfigsLoading;
   }
   const gen = engineConfigsGen;
-  const loaded = readEngineConfigs(opts).then((snap) => {
+  const loaded = readEngineConfigs({ ...opts, force }).then((snap) => {
     // 读取期间被作废（升级收尾）→ 结果只回给调用方，不得写回缓存。
     if (gen === engineConfigsGen) engineConfigsCache = { at: Date.now(), key, snap };
     return snap;
@@ -318,6 +318,9 @@ export function registerEngineIpc({
   // opencode 模型目录 — 主进程代理 /config/providers（renderer 不直连
   // serve 端口，server 密码不出主进程）；按需启动 server。
   handle(IPC.opencodeCatalogGet, (_e, force?: boolean) => opencodeHost.getCatalog(force));
+  handle(IPC.opencodeIntegrationsGet, (_e, refresh?: boolean) =>
+    opencodeHost.getIntegrationsSnapshot?.(refresh) ?? Promise.resolve({ integrations: [] }),
+  );
   // dsh 模型目录 — 主进程代理 session/modelCatalog（renderer 不直连 server 端口）；
   // 按 server 代次缓存（force = 重拉），按需启动 server。
   handle(IPC.dshCatalogGet, (_e, force?: boolean) => dshCatalog.get(force));

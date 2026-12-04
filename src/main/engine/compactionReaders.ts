@@ -12,6 +12,7 @@ import { claudeProjectSlug } from './codec/claudeCodec';
 import { decodeDshFrames, dshSessionDir } from './codec/dshCodec';
 import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
 import { zstdBackend } from './codec/zstdFrames';
+import { claudeConfigDir } from './claude/claudeHome';
 import { codexHomeDir } from './codex/codexHome';
 import { dshHome } from './dsh/resolveDsh';
 import { resolveOmpResumeTarget } from './omp/resumeTarget';
@@ -46,11 +47,11 @@ export function extractEmbeddedCompactionSummary(text: string): string | undefin
   return body || undefined;
 }
 
-/** 在 `~/.claude/projects/<slug>/` 下定位 claude 会话的 transcript 文件路径。 */
+/** 在 `$CLAUDE_CONFIG_DIR/projects/<slug>/`（缺省 `~/.claude/projects/<slug>/`）下定位 claude 会话的 transcript 文件路径。 */
 export function findClaudeTranscript(sessionId: string, cwd?: string): string | undefined {
   if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return undefined;
   try {
-    const root = join(homedir(), '.claude', 'projects');
+    const root = join(claudeConfigDir(), 'projects');
     if (cwd) {
       const direct = join(root, claudeProjectSlug(cwd), `${sessionId}.jsonl`);
       if (existsSync(direct)) return direct;
@@ -74,7 +75,7 @@ export function forkClaudeTranscript(parentEngineSessionId: string, targetCwd?: 
     if (lines.length === 0) return undefined;
     const newId = randomUUID();
     const outDir = targetCwd
-      ? join(homedir(), '.claude', 'projects', claudeProjectSlug(targetCwd))
+      ? join(claudeConfigDir(), 'projects', claudeProjectSlug(targetCwd))
       : dirname(src);
     mkdirSync(outDir, { recursive: true });
     const rewritten = targetCwd

@@ -126,8 +126,12 @@ const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveConte
     return finalize(ctx.override, options, options[options.length - 1]!);
   },
   'claude-static': (ctx) =>
-    // 固定五档；未显选时展示默认 max —— 下发即 /effort 显式设置。
-    finalize(ctx.override, CLAUDE_EFFORTS, 'max'),
+    // 固定五档；未显选时跟随 Claude Code CLI 自身默认（explicit=false，预览展示 high），
+    // 避免官方 Pro/Max 订阅开局强拉 max 烧额度或在非 Opus 模型上触发 /effort 降级提示；
+    // 用户显式点选档位或设置 engineDefaults.claude.effort 后（ctx.override 非空）则精确下发。
+    ctx.override && CLAUDE_EFFORTS.includes(ctx.override)
+      ? finalize(ctx.override, CLAUDE_EFFORTS, ctx.override, true)
+      : finalize(undefined, CLAUDE_EFFORTS, 'high', false),
   'opencode-catalog': (ctx) =>
     // 目录没有默认档字段：未显选时展示首个 variant 仅作预览，explicit=false。
     resolveCatalogVariantEffort(ctx.opencodeCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override),
@@ -258,7 +262,7 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
   },
   'claude-static': () => ({
     newOptions: [...CLAUDE_EFFORTS],
-    defaultEffort: 'max',
+    defaultEffort: 'high',
     domainKnown: true,
   }),
   'codex-config': (ctx) => {

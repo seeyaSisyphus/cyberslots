@@ -53,6 +53,8 @@ let webNotifyUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let webPermissionAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
+let opencodeCatalogUnsubscribe: (() => void) | undefined;
+let opencodeIntegrationsUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let loginEnvUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
@@ -67,6 +69,7 @@ let raceResultPatchedUnsubscribe: (() => void) | undefined;
 export type ChatCatalogInitActions = Pick<
   ChatState,
   | 'loadOpencodeCatalog'
+  | 'loadOpencodeIntegrations'
   | 'loadOmpCatalog'
   | 'loadDshCatalog'
   | 'loadPiCatalog'
@@ -100,10 +103,30 @@ export function createChatCatalogInitActions(
       try {
         const catalog = await window.cyberslots.opencodeCatalogGet(force);
         set({ opencodeCatalog: catalog });
+        if (!catalog.error && typeof get().loadOpencodeIntegrations === 'function') {
+          void get().loadOpencodeIntegrations(Boolean(force));
+        }
       } catch (err) {
         set({ opencodeCatalog: { models: [], defaults: {}, error: err instanceof Error ? err.message : String(err) } });
       } finally {
         chatRuntimeFlags.opencodeCatalogLoading = false;
+      }
+    },
+
+    async loadOpencodeIntegrations(refresh) {
+      if (typeof window.cyberslots?.opencodeIntegrationsGet !== 'function') return;
+      try {
+        const snap = await window.cyberslots.opencodeIntegrationsGet(refresh);
+        set({ opencodeIntegrations: snap });
+      } catch (err) {
+        if (!get().opencodeIntegrations) {
+          set({
+            opencodeIntegrations: {
+              integrations: [],
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
       }
     },
 
@@ -200,7 +223,8 @@ export function createChatCatalogInitActions(
           set({
             codexCatalog: snap.codex.catalogModels ?? [],
             codexDefaultEffort: snap.codex.reasoningEffort,
-            codexDefaultModel: snap.codex.model,
+            codexDefaultModel:
+              snap.codex.model || snap.codex.catalogModels?.find((m) => m.isDefault)?.slug,
             codexMultiAgentV2: snap.codex.multiAgentV2,
             codexMultiAgentCollab: snap.codex.multiAgent,
             codexAgentsEnabled: snap.codex.agentsEnabled,
@@ -444,6 +468,17 @@ export function createChatCatalogInitActions(
       raceResultPatchedUnsubscribe = window.cyberslots.onSessionRaceResultPatched((payload) =>
         applyRaceResultPatched(set, get, payload),
       );
+      // opencode 目录与集成状态推送（异步 provider 发现 / 外部凭据同步重启后同步更新内存快照）。
+      opencodeCatalogUnsubscribe?.();
+      opencodeCatalogUnsubscribe =
+        typeof window.cyberslots.onOpencodeCatalogUpdated === 'function'
+          ? window.cyberslots.onOpencodeCatalogUpdated((catalog) => set({ opencodeCatalog: catalog }))
+          : undefined;
+      opencodeIntegrationsUnsubscribe?.();
+      opencodeIntegrationsUnsubscribe =
+        typeof window.cyberslots.onOpencodeIntegrationsUpdated === 'function'
+          ? window.cyberslots.onOpencodeIntegrationsUpdated((snap) => set({ opencodeIntegrations: snap }))
+          : undefined;
       // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
       // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
       dshCatalogUnsubscribe?.();

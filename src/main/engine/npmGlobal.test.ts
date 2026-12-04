@@ -124,5 +124,16 @@ describe('npmNodeModulesRoots 平台/env 注入', () => {
     expect(keys).toContain(pathKeyOf('/Users/alice/.npm-custom/lib/node_modules'));
     expect(keys).toContain(pathKeyOf('/Users/alice/.bun/install/global/node_modules'));
     expect(keys).toContain(pathKeyOf('/Users/alice/.npm-global/lib/node_modules'));
+    expect(keys).toContain(pathKeyOf('/Users/alice/.local/node/lib/node_modules'));
+
+    const lowerRoots = npmNodeModulesRoots({
+      platform: 'darwin',
+      env: {
+        PATH: '/usr/bin',
+        HOME: '/Users/alice',
+        npm_config_prefix: '/Users/alice/.lower-prefix',
+      },
+    });
+    expect(lowerRoots.map(pathKeyOf)).toContain(pathKeyOf('/Users/alice/.lower-prefix/lib/node_modules'));
   });
 });

@@ -29,6 +29,7 @@ import type {
   Compactable,
   ContextWindowAware,
   DialectCensusAware,
+  EffortSyncable,
   EngineAdapter,
   Goalable,
   InFlightUsageSnapshot,
@@ -41,6 +42,11 @@ import type {
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   DialectCensusTracker,
@@ -70,6 +76,7 @@ import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
 import { decodeClaudeInboundObject, type ClaudeDecodedEvent } from './claudeWireDecoder';
 import { ClaudeWorkflows } from './claudeWorkflows';
+import { claudeModelWindows } from './modelWindows';
 import {
   type ClaudeAdapterOptions,
   type ClaudeMonitorCard,
@@ -128,7 +135,8 @@ export class ClaudeAdapter
     Partial<Goalable>,
     TelemetryReadable,
     ContextWindowAware,
-    DialectCensusAware
+    DialectCensusAware,
+    EffortSyncable
 {
   private child: ChildProcessWithoutNullStreams | undefined;
   private sessionId = '';
@@ -247,6 +255,8 @@ export class ClaudeAdapter
         getPlan: () => this.goalRuntime.plan,
         getPendingModePushCount: () => this.goalRuntime.pendingModePushes.size,
         getTurnId: () => this.turnId,
+        getModelId: () => this.modelId,
+        getResolvedModel: () => this.resolvedModel,
         emitSubagentsUpdate: (patch) => this.kernel.applyIntent({ kind: 'subagents.update', ...patch }),
       },
       {
@@ -376,6 +386,7 @@ export class ClaudeAdapter
       },
       setResolvedModel: (m) => {
         this.resolvedModel = m;
+        if (this.modelId) claudeModelWindows().recordAlias(this.modelId, m);
       },
       beginInjectedTurn: (userMessageUuids?: readonly string[]) => this.beginInjectedTurn(userMessageUuids),
       getTurnId: () => this.turnId,
@@ -597,6 +608,13 @@ export class ClaudeAdapter
           windowsHide: true,
         }) as ChildProcessWithoutNullStreams);
     this.child = child;
+    if (child.pid && !this.opts.createProcess && process.platform === 'darwin') {
+      registerDarwinManagedChild({
+        pid: child.pid,
+        pathHint: managedChildPathHint(spec.command, spec.args, 'claude'),
+        kind: 'claude',
+      });
+    }
     this.goalRuntime.resetOnSpawn();
     this.subagents.resetBackgroundLedger();
     this.controlPlane.resetGenerationSteers();
@@ -638,12 +656,14 @@ export class ClaudeAdapter
       }
     });
     child.on('error', (err) => {
+      if (child.pid && !this.opts.createProcess) unregisterDarwinManagedChild(child.pid);
       if (this.disposed || this.child !== child) return;
       log.error('engine.claude', 'engine spawn failed', { command: spec.command }, err);
       this.kernel.applyIntent({ kind: 'error', source: 'client', message: `${L('无法启动 claude CLI', 'Failed to launch the claude CLI')}: ${err.message}` });
       this.kernel.setStatus('error', 'spawn-failed');
     });
     child.on('exit', (code, signal) => {
+      if (child.pid && !this.opts.createProcess) unregisterDarwinManagedChild(child.pid);
       if (this.disposed || this.child !== child) return;
       this.handleProcessExit(code, signal);
     });
@@ -718,6 +738,7 @@ export class ClaudeAdapter
     if (child) {
       killEngineTree(child);
       await awaitEngineTreeExit(child);
+      if (child.pid && !this.opts.createProcess) unregisterDarwinManagedChild(child.pid);
     }
   }
 
@@ -741,6 +762,11 @@ export class ClaudeAdapter
     });
   }
 
+  /** 同步会话级思考档位覆盖（由 SessionManager.setEffort 调用，避免与自动重试/队列/压缩的无参 prompt 混淆）。 */
+  setEffort(effort: string | undefined): void {
+    this.goalRuntime.setEffortOverride(effort);
+  }
+
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     if (this.disposed) throw new Error('claude session disposed');
     if (this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
@@ -748,9 +774,12 @@ export class ClaudeAdapter
     this.restartForPendingAgents();
     let turnPromise: Promise<void> | undefined;
     try {
-      if (!this.child) this.spawnProcess();
       const isManualCompact =
         this.systemRouter.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
+      if (!this.child) {
+        if (effort) this.goalRuntime.setEffortOverride(effort);
+        this.spawnProcess();
+      }
       if (this.goalRuntime.needsEffortSync(effort)) {
         this.promptPreSyncContext = { isManualCompact };
         try {
@@ -873,6 +902,7 @@ export class ClaudeAdapter
 
   async setModel(modelId: string): Promise<void> {
     this.modelId = modelId;
+    this.resolvedModel = undefined;
     this.goalRuntime.onModelChanged();
     this.kernel.applyIntent({ kind: 'models.update', current: modelId, available: readClaudeModelSlugs() });
     if (this.child) {

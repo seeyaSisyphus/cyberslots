@@ -26,6 +26,7 @@ import type {
 } from '@shared/types';
 import { clearObservedEngineVersion, recordObservedEngineVersion } from '../engine/cliUpdateState';
 import { normalizeCodexMultiAgentVersion } from '@shared/codexMultiAgent';
+import { codexActiveCustomProvider } from '@shared/engines/codex.manifest';
 import { readOpencodeSnapshotAsync } from '../engine/opencode/resolveOpencode';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -35,7 +36,16 @@ import { readDshSnapshotAsync } from '../engine/dsh/resolveDsh';
 import { readPiSnapshotAsync } from '../engine/pi/resolvePi';
 import { readAntigravityCliSnapshotAsync } from '../engine/antigravity/resolveAntigravity';
 import { detectKap } from '../engine/kimi/KapServerHost';
+import { claudeConfigDir, claudeStateFile } from '../engine/claude/claudeHome';
 import { codexHomeDir } from '../engine/codex/codexHome';
+import {
+  getCachedCodexRuntime,
+  invalidateCodexRuntimeProbe,
+  normalizeCodexAuthMode,
+  probeCodexRuntimeAsync,
+  type CodexRuntimeProbeOptions,
+  type CodexRuntimeProbeResult,
+} from '../engine/codex/codexCatalogProbe';
 import { codexSpawnEnv, resolveCodexCli } from '../engine/codex/resolveCodex';
 import { kimiSpawnEnv, resolveKimiCli } from '../engine/kimi/resolveKimi';
 import { newestNpmPackage } from '../engine/npmGlobal';
@@ -61,6 +71,7 @@ export function invalidateEngineConfigVersionCache(): void {
   versionGeneration++;
   versionCache.clear();
   versionProbes.clear();
+  invalidateCodexRuntimeProbe();
 }
 
 function npmPkgHit(...segments: string[]) {
@@ -172,7 +183,7 @@ export function kimiHomeDir(): string {
 
 /** codex 的 home 目录：**单一实现**已下沉到 `engine/codex/codexHome`（零依赖，
  *  codec 层也要用；此处转出以保持既有导入面不变）。 */
-export { codexHomeDir };
+export { claudeConfigDir, claudeStateFile, codexHomeDir };
 
 // ------------------------------------------------------------- snapshots
 
@@ -422,7 +433,7 @@ function kimiModelEfforts(m: Json): Pick<KimiConfigModel, 'efforts' | 'defaultEf
   return domain ?? {};
 }
 
-function readCodexConfigCore(version: string | undefined): CodexConfigSnapshot {
+function readCodexConfigCore(version: string | undefined, useRuntimeCache = true): CodexConfigSnapshot {
   const home = codexHomeDir();
   const configPath = join(home, 'config.toml');
   const snap: CodexConfigSnapshot = {
@@ -433,21 +444,56 @@ function readCodexConfigCore(version: string | undefined): CodexConfigSnapshot {
     providers: [],
   };
   snap.version = version;
-  // auth.json（ChatGPT 登录 / API key）与 config.toml 相互独立。
+  // auth.json（ChatGPT 登录 / API key / 企业凭据）与 config.toml 相互独立。
+  // 上游 `codex-rs/protocol/src/auth.rs` 的 `auth_mode` 序列化为 camelCase（如 chatgptAuthTokens /
+  // personalAccessToken / agentIdentity / bedrockApiKey / bedrockAccessKeys / headers），统一经
+  // normalizeCodexAuthMode 兼容 camelCase 与历史 snake_case。
+  const hasAuthPayload = (v: unknown): boolean =>
+    typeof v === 'string' ? v.trim().length > 0 : Boolean(v && typeof v === 'object');
   try {
     const authPath = join(home, 'auth.json');
     if (existsSync(authPath)) {
       const auth = JSON.parse(readFileSync(authPath, 'utf8')) as Json;
-      const declared = str(auth.auth_mode);
-      if (declared === 'chatgpt') snap.authMode = 'chatgpt';
-      else if (declared === 'apikey') snap.authMode = 'apikey';
-      else if (auth.tokens || auth.token) snap.authMode = 'chatgpt';
-      else if (auth.OPENAI_API_KEY) snap.authMode = 'apikey';
+      const declaredMode = normalizeCodexAuthMode(auth.auth_mode);
+      if (declaredMode !== 'none') {
+        snap.authMode = declaredMode;
+      } else if (hasAuthPayload(auth.tokens) || hasAuthPayload(auth.token)) {
+        snap.authMode = 'chatgpt';
+      } else if (
+        hasAuthPayload(auth.OPENAI_API_KEY) ||
+        hasAuthPayload(auth.personal_access_token) ||
+        hasAuthPayload(auth.agent_identity) ||
+        hasAuthPayload(auth.bedrock_api_key) ||
+        hasAuthPayload(auth.bedrock_access_keys)
+      ) {
+        snap.authMode = 'apikey';
+      }
     }
   } catch {
     /* auth.json unreadable — leave 'none' */
   }
-  if (!snap.exists) return snap;
+  // `codex app-server` 硬编码禁用 CODEX_API_KEY（enable_codex_api_key_env=false），仅接受 CODEX_ACCESS_TOKEN。
+  if (snap.authMode === 'none' && process.env.CODEX_ACCESS_TOKEN?.trim()) {
+    snap.authMode = 'apikey';
+  }
+  const applyRuntimeFallback = (runtime: CodexRuntimeProbeResult | undefined): void => {
+    if (!runtime || runtime.error) return;
+    if (snap.authMode === 'none' && runtime.authMode !== 'none') {
+      snap.authMode = runtime.authMode;
+    }
+    if (runtime.requiresOpenaiAuth !== undefined) {
+      snap.requiresOpenaiAuth = runtime.requiresOpenaiAuth;
+    }
+    if (!snap.catalogModels?.length && runtime.models.length > 0) {
+      snap.catalogModels = runtime.models;
+    }
+  };
+  if (!snap.exists) {
+    if (useRuntimeCache && version !== undefined) {
+      applyRuntimeFallback(getCachedCodexRuntime(home, version));
+    }
+    return snap;
+  }
   try {
     const doc = parseTomlFile(configPath);
     snap.model = str(doc.model);
@@ -470,7 +516,7 @@ function readCodexConfigCore(version: string | undefined): CodexConfigSnapshot {
         baseUrl: str(p.base_url) ?? '',
         wireApi: str(p.wire_api) ?? 'responses',
         envKey,
-        hasKey: envKey ? !!process.env[envKey] : true, // 无 env_key = 端点不要求 key
+        hasKey: envKey ? envHasValue(envKey) : true, // 无 env_key = 端点不要求 key
       };
       snap.providers.push(entry);
     }
@@ -478,16 +524,46 @@ function readCodexConfigCore(version: string | undefined): CodexConfigSnapshot {
     log.warn('settings', 'engine config parse failed', { configPath: snap.configPath }, err);
     snap.error = L('配置解析失败', 'Config parse failed') + `: ${err instanceof Error ? err.message : String(err)}`;
   }
+  if (useRuntimeCache && version !== undefined) {
+    applyRuntimeFallback(getCachedCodexRuntime(home, version));
+  }
   return snap;
 }
 
 export function readCodexConfig(): CodexConfigSnapshot {
-  return readCodexConfigCore(probeCliVersion('codex'));
+  return readCodexConfigCore(probeCliVersion('codex'), true);
 }
 
-/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程。 */
-export function readCodexConfigAsync(): Promise<CodexConfigSnapshot> {
-  return probeCliVersionAsync('codex').then(readCodexConfigCore);
+/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程；
+ *  官方订阅用户无 `model_catalog_json` 或凭据在系统 Keyring 时，
+ *  经只读 `codex app-server` 探针补齐模型目录与登录态（按指纹缓存、8s 硬超时）。 */
+export async function readCodexConfigAsync(opts?: {
+  force?: boolean;
+  probeRuntime?: (probeOpts: CodexRuntimeProbeOptions) => Promise<CodexRuntimeProbeResult>;
+}): Promise<CodexConfigSnapshot> {
+  const version = await probeCliVersionAsync('codex');
+  const snap = readCodexConfigCore(version, false);
+  const needsCatalog = !snap.catalogModels?.length;
+  // 仅当当前激活的 provider（缺省为 openai）显式命中一个已配密钥的自定义 provider 时才免除登录态探测；
+  // 含未激活备用 [model_providers.xxx] 且实际走内置 openai + Keyring 的场景仍须触发探针。
+  const activeCustomHasKey = codexActiveCustomProvider(snap)?.hasKey === true;
+  const needsAuth = snap.authMode === 'none' && snap.requiresOpenaiAuth !== false && !activeCustomHasKey;
+  if (version !== undefined && (needsCatalog || needsAuth)) {
+    const probe = opts?.probeRuntime ?? probeCodexRuntimeAsync;
+    const runtime = await probe({ home: snap.home, version, force: opts?.force });
+    if (!runtime.error) {
+      if (snap.authMode === 'none' && runtime.authMode !== 'none') {
+        snap.authMode = runtime.authMode;
+      }
+      if (runtime.requiresOpenaiAuth !== undefined) {
+        snap.requiresOpenaiAuth = runtime.requiresOpenaiAuth;
+      }
+      if (!snap.catalogModels?.length && runtime.models.length > 0) {
+        snap.catalogModels = runtime.models;
+      }
+    }
+  }
+  return snap;
 }
 
 /** 读取 [features].<key>：兼容布尔（features.key=true）与表形态
@@ -565,10 +641,17 @@ function observeEngineSnapshot<T extends object>(engine: EngineId, promise: Prom
 
 /** 读全部引擎的只读快照。所有 CLI 版本/auth 探测均走异步 spawn，绝不
  *  在 Electron 主进程事件循环里 spawnSync；设置页打开/选择器展开走此路径。 */
-export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; antigravityCliPath?: string }): Promise<EngineConfigsSnapshot> {
+export async function readEngineConfigs(opts?: {
+  claudeCliPath?: string;
+  dshCliPath?: string;
+  dshSourceDir?: string;
+  piCliPath?: string;
+  antigravityCliPath?: string;
+  force?: boolean;
+}): Promise<EngineConfigsSnapshot> {
   const [kimi, codex, opencode, omp, antigravity, claude, dsh, pi] = await Promise.all([
     observeEngineSnapshot('kimi', readKimiConfigAsync()),
-    observeEngineSnapshot('codex', readCodexConfigAsync()),
+    observeEngineSnapshot('codex', readCodexConfigAsync({ force: opts?.force })),
     observeEngineSnapshot('opencode', readOpencodeSnapshotAsync()),
     observeEngineSnapshot('omp', readOmpSnapshotAsync()),
     observeEngineSnapshot('antigravity', readAntigravityCliSnapshotAsync(opts?.antigravityCliPath)),

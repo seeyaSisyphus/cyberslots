@@ -28,6 +28,11 @@ import { basename } from 'node:path';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { createStdioLineReader } from '../stdioLines';
 import { isPiResponse, parsePiFrame, type PiExtensionUIResponse, type PiFrame, type PiResponseFrame } from './piProtocol';
 
@@ -188,11 +193,19 @@ export class PiProcessTransport implements PiChannel {
       shell: false,
     });
     this.child = child;
+    const childPid = child.pid;
+    if (childPid && process.platform === 'darwin') {
+      registerDarwinManagedChild({
+        pid: childPid,
+        pathHint: managedChildPathHint(command, args, 'pi'),
+        kind: 'pi',
+      });
+    }
     log.info('engine.pi', 'engine spawned', {
       // 只记摘要：命令基名 + 参数名/计数 + 正文长度 + 会话文件基名（不含正文与完整路径）。
       command: basename(command),
       cwd,
-      pid: child.pid,
+      pid: childPid,
       ...summarizeSpawnArgs(args),
     });
 
@@ -200,8 +213,8 @@ export class PiProcessTransport implements PiChannel {
     child.stdout.on('data', (chunk: string) => this.reader.push(chunk));
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => this.handleStderr(chunk));
-    child.on('error', (err: Error) => this.handleExit(null, null, err));
-    child.on('exit', (code, signal) => this.handleExit(code, signal, undefined));
+    child.on('error', (err: Error) => this.handleExit(null, null, err, childPid));
+    child.on('exit', (code, signal) => this.handleExit(code, signal, undefined, childPid));
     child.stdin.on('error', (err: Error) => {
       // EPIPE 是「进程已死」的常见伴随信号：终态由 exit 统一结算，这里只留痕。
       log.warn('engine.pi', 'stdin error', { message: err.message });
@@ -283,6 +296,7 @@ export class PiProcessTransport implements PiChannel {
       killEngineTree(child);
     }
     await awaitEngineTreeExit(child, SIGTERM_GRACE_MS + 1_000);
+    if (child.pid) unregisterDarwinManagedChild(child.pid);
   }
 
   // -------------------------------------------------------------- 内部
@@ -316,9 +330,11 @@ export class PiProcessTransport implements PiChannel {
     }
   }
 
-  private handleExit(code: number | null, signal: NodeJS.Signals | null, error?: Error): void {
+  private handleExit(code: number | null, signal: NodeJS.Signals | null, error?: Error, pid?: number): void {
     if (this.exitedFlag) return;
     this.exitedFlag = true;
+    const targetPid = pid ?? this.child?.pid;
+    if (targetPid) unregisterDarwinManagedChild(targetPid);
     const exit: PiExit = { code, signal, error: error ?? this.exitError(code, signal) };
     this.failPending(exit.error);
     this.options.onExit(exit);

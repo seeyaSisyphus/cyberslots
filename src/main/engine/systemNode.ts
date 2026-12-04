@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { accessSync, constants, readdirSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
-import { darwinManagedNodeBinDirs } from '../platform/loginShellPath';
+import { darwinManagedNodeBinDirs, resolveNpmConfigPrefix } from '../platform/loginShellPath';
 import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf } from '../util/pathFlavor';
 
@@ -162,14 +162,17 @@ export function findSystemNode(options: SystemNodeLookupOptions = {}): string | 
           return [];
         }
       });
+    const npmPrefix = resolveNpmConfigPrefix(home, env);
     const darwinCandidates = [
       '/opt/homebrew/bin/node',
       '/opt/homebrew/opt/node@22/bin/node',
       '/opt/homebrew/opt/node@20/bin/node',
       '/usr/local/bin/node',
       '/opt/local/bin/node',
+      ...(npmPrefix ? [ops.join(npmPrefix, 'bin', 'node')] : []),
       ...(home
         ? [
+            ops.join(home, '.local', 'node', 'bin', 'node'),
             ops.join(home, '.volta', 'bin', 'node'),
             ops.join(home, '.local', 'share', 'mise', 'shims', 'node'),
             ops.join(home, '.asdf', 'shims', 'node'),

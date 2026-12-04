@@ -24,6 +24,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
 
+import { resolveNpmConfigPrefix } from '../platform/loginShellPath';
 import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf, pathNameKey } from '../util/pathFlavor';
 import { compareSemver } from './semver';
@@ -129,7 +130,8 @@ export function npmNodeModulesRoots(options: NpmGlobalRootsOptions = {}): string
     }
     push('/usr/local/lib/node_modules');
     push('/usr/lib/node_modules');
-    push(env.NPM_CONFIG_PREFIX ? ops.join(env.NPM_CONFIG_PREFIX, 'lib', 'node_modules') : undefined);
+    const npmPrefix = resolveNpmConfigPrefix(env.HOME, env);
+    push(npmPrefix ? ops.join(npmPrefix, 'lib', 'node_modules') : undefined);
     const bunRoot = env.BUN_INSTALL || (env.HOME ? ops.join(env.HOME, '.bun') : undefined);
     push(bunRoot ? ops.join(bunRoot, 'install', 'global', 'node_modules') : undefined);
     if (env.PNPM_HOME) {
@@ -143,6 +145,7 @@ export function npmNodeModulesRoots(options: NpmGlobalRootsOptions = {}): string
       }
     }
     push(env.HOME ? ops.join(env.HOME, '.npm-global', 'lib', 'node_modules') : undefined);
+    push(env.HOME ? ops.join(env.HOME, '.local', 'node', 'lib', 'node_modules') : undefined);
     // PATH entries like <prefix>/bin → common npm layout <prefix>/lib/node_modules.
     for (const entry of entries) {
       if (pathNameKey(entry) === 'bin') {

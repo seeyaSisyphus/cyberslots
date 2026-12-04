@@ -16,7 +16,7 @@ import type { EngineEvent, OpencodeCatalog, UnifiedMessage } from '@shared/types
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { foldMessages } from '@shared/messageFold';
 import { resolveVisiblePlan } from '@shared/planVisibility';
-import { OpencodeAdapter } from './OpencodeAdapter';
+import { OpencodeAdapter, type OpencodeEventHubLike } from './OpencodeAdapter';
 import { resolveNativeDocumentExtensions } from '../documentPolicy';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 import {
@@ -3808,6 +3808,306 @@ describe('OpencodeAdapter 多回合收尾 / 累计基线 / 跨回合子代理归
     expect(ends[1]!.backgroundPending).not.toBe(true);
     expect(of(a.events, 'session.status').at(-1)?.status).toBe('idle');
     await a.adapter.dispose();
+  });
+});
+
+describe('OpencodeAdapter OAuth 兼容（免费模型兜底 / 目录传递 / global 表单路由）', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('无默认模型时优先选用 opencode 免费模型（costInput:0，其次双未定价 costInput/costOutput=undefined）', async () => {
+    const a1 = await makeAdapter({
+      deferredStart: true,
+      modelId: '',
+      catalog: {
+        models: [
+          { slug: 'openai/gpt-5', providerID: 'openai', providerName: 'OpenAI', modelID: 'gpt-5', costInput: 1.25, costOutput: 10 },
+          { slug: 'opencode/free-zero', providerID: 'opencode', providerName: 'OpenCode', modelID: 'free-zero', costInput: 0, costOutput: 0 },
+        ],
+        defaults: {},
+        settled: true,
+      },
+    });
+    await a1.session.start();
+    expect(of(a1.events, 'models.update').at(-1)?.current).toBe('opencode/free-zero');
+    await a1.adapter.dispose();
+
+    const a2 = await makeAdapter({
+      deferredStart: true,
+      modelId: '',
+      catalog: {
+        models: [
+          { slug: 'openai/gpt-5', providerID: 'openai', providerName: 'OpenAI', modelID: 'gpt-5', costInput: 1.25, costOutput: 10 },
+          { slug: 'opencode/unpriced-free', providerID: 'opencode', providerName: 'OpenCode', modelID: 'unpriced-free' },
+        ],
+        defaults: {},
+        settled: true,
+      },
+    });
+    await a2.session.start();
+    expect(of(a2.events, 'models.update').at(-1)?.current).toBe('opencode/unpriced-free');
+    await a2.adapter.dispose();
+  });
+
+  it('启动期与 model.updated 异步刷新均向 host.getCatalog 传入 this.currentDirectory', async () => {
+    const a = await makeAdapter({
+      deferredStart: true,
+      cwd: '/workspace/proj-a',
+      modelId: 'openai/gpt-5',
+      catalog: {
+        models: [{ slug: 'openai/gpt-5', providerID: 'openai', providerName: 'OpenAI', modelID: 'gpt-5' }],
+        defaults: {},
+        settled: true,
+      },
+    });
+    const spy = vi.spyOn(a.session.host, 'getCatalog');
+
+    await a.session.start();
+    expect(spy).toHaveBeenCalledWith(false, false, '/workspace/proj-a');
+
+    spy.mockClear();
+    a.onDirEvent(sse('model.updated', {}));
+    await flushMicrotasks();
+    expect(spy).toHaveBeenCalledWith(false, true, '/workspace/proj-a');
+
+    await a.adapter.dispose();
+  });
+
+  it('onDirEvent 仅向正在运行且目录匹配的适配器路由 sessionID="global" 表单，匹配后响应 form.replied 收卡', async () => {
+    const base = await makeAdapter({
+      deferredStart: true,
+      cwd: '/workspace/proj-a',
+      modelId: 'openai/gpt-5',
+      catalog: {
+        models: [{ slug: 'openai/gpt-5', providerID: 'openai', providerName: 'OpenAI', modelID: 'gpt-5' }],
+        defaults: {},
+        settled: true,
+      },
+    });
+    const events: EngineEvent[] = [];
+    let dirListener: ((evt: OpencodeSseEvent) => void) | undefined;
+    const wrappedHub: OpencodeEventHubLike = {
+      subscribe: (dir, sid, fn) => base.session.hub.subscribe(dir, sid, fn),
+      subscribeDirectory: (dir, fn) => {
+        dirListener = fn;
+        return base.session.hub.subscribeDirectory(dir, fn);
+      },
+    };
+    const adapter = new OpencodeAdapter(
+      { cwd: '/workspace/proj-a', modelId: 'openai/gpt-5', turnTimeoutMin: 0 },
+      base.session.host,
+      wrappedHub,
+      (e) => events.push(e),
+    );
+    await adapter.start();
+    events.length = 0;
+    expect(dirListener).toBeDefined();
+
+    // 1. 空闲态不得误收全局 MCP 表单
+    dirListener!({
+      id: 'evt_g_idle',
+      created: Date.now(),
+      type: 'form.created',
+      location: { directory: '/workspace/proj-a' },
+      data: {
+        form: {
+          id: 'frm_g_idle',
+          sessionID: 'global',
+          fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/auth' }],
+        },
+      },
+    });
+    expect(perms(events)).toHaveLength(0);
+
+    // 2. 启动回合
+    const turnDone = adapter.prompt('connect mcp');
+    for (let i = 0; i < 40; i++) {
+      if (of(events, 'turn.started').length > 0) break;
+      await Promise.resolve();
+    }
+    expect(of(events, 'turn.started').length).toBeGreaterThan(0);
+
+    // 3. 目录不匹配的 global 表单不得路由到本适配器
+    dirListener!({
+      id: 'evt_g_other',
+      created: Date.now(),
+      type: 'form.created',
+      location: { directory: '/other/dir' },
+      data: {
+        form: {
+          id: 'frm_g_other',
+          sessionID: 'global',
+          fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/other' }],
+        },
+      },
+    });
+    expect(perms(events)).toHaveLength(0);
+
+    // 4. 目录匹配且在途的 global 表单正常出卡，并在 form.replied 后收卡
+    dirListener!({
+      id: 'evt_g_match',
+      created: Date.now(),
+      type: 'form.created',
+      location: { directory: '/workspace/proj-a' },
+      data: {
+        form: {
+          id: 'frm_g_match',
+          sessionID: 'global',
+          title: 'MCP Login',
+          fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/auth' }],
+        },
+      },
+    });
+    expect(perms(events)).toHaveLength(1);
+    expect(perms(events)[0]).toMatchObject({ requestId: 'frm_g_match#0' });
+
+    dirListener!({
+      id: 'evt_g_replied',
+      created: Date.now(),
+      type: 'form.replied',
+      location: { directory: '/workspace/proj-a' },
+      data: { id: 'frm_g_match', sessionID: 'global', answer: { oauth: true } },
+    });
+    expect(of(events, 'permission.resolved').find((e) => e.requestId === 'frm_g_match#0')).toMatchObject({
+      optionId: '__external_ack__',
+    });
+
+    // 5. form.cancelled on global form settles pending card
+    dirListener!({
+      id: 'evt_g_cancel_2',
+      created: Date.now(),
+      type: 'form.created',
+      location: { directory: '/workspace/proj-a' },
+      data: {
+        form: {
+          id: 'frm_g_cancel',
+          sessionID: 'global',
+          fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/auth2' }],
+        },
+      },
+    });
+    expect(perms(events).some((e) => e.requestId === 'frm_g_cancel#0')).toBe(true);
+    dirListener!({
+      id: 'evt_g_cancelled_evt',
+      created: Date.now(),
+      type: 'form.cancelled',
+      location: { directory: '/workspace/proj-a' },
+      data: { id: 'frm_g_cancel', sessionID: 'global' },
+    });
+    expect(of(events, 'permission.resolved').some((e) => e.requestId === 'frm_g_cancel#0')).toBe(true);
+
+    base.session.pushSse('session.execution.succeeded', {}, S);
+    await turnDone;
+    await adapter.dispose();
+  });
+
+  it('同目录多适配器对 sessionID="global" 表单仲裁：无人值守先监听不误删交互式会话、非属主取消不跨会话 DELETE', async () => {
+    const base = await makeAdapter({
+      deferredStart: true,
+      cwd: '/workspace/shared-dir',
+      modelId: 'openai/gpt-5',
+      catalog: {
+        models: [{ slug: 'openai/gpt-5', providerID: 'openai', providerName: 'OpenAI', modelID: 'gpt-5' }],
+        defaults: {},
+        settled: true,
+      },
+    });
+    const dirListeners: Array<(evt: OpencodeSseEvent) => void> = [];
+    const sharedHub: OpencodeEventHubLike = {
+      subscribe: (dir, sid, fn) => base.session.hub.subscribe(dir, sid, fn),
+      subscribeDirectory: (dir, fn) => {
+        dirListeners.push(fn);
+        return base.session.hub.subscribeDirectory(dir, fn);
+      },
+    };
+    const eventsB: EngineEvent[] = [];
+    const eventsA: EngineEvent[] = [];
+    const eventsC: EngineEvent[] = [];
+
+    // 故意先建 unattended B（先挂 dirListener），再建交互式 A、交互式 C
+    const unattendedB = new OpencodeAdapter(
+      { cwd: '/workspace/shared-dir', modelId: 'openai/gpt-5', unattended: true, turnTimeoutMin: 0 },
+      base.session.host,
+      sharedHub,
+      (e) => eventsB.push(e),
+    );
+    const interactiveA = new OpencodeAdapter(
+      { cwd: '/workspace/shared-dir', modelId: 'openai/gpt-5', turnTimeoutMin: 0 },
+      base.session.host,
+      sharedHub,
+      (e) => eventsA.push(e),
+    );
+    const interactiveC = new OpencodeAdapter(
+      { cwd: '/workspace/shared-dir', modelId: 'openai/gpt-5', turnTimeoutMin: 0 },
+      base.session.host,
+      sharedHub,
+      (e) => eventsC.push(e),
+    );
+
+    await unattendedB.start();
+    await interactiveA.start();
+    await interactiveC.start();
+
+    const pB = unattendedB.prompt('bg job');
+    const pA = interactiveA.prompt('mcp call');
+    const pC = interactiveC.prompt('other task');
+    await flushMicrotasks(40);
+    base.session.calls.length = 0;
+
+    const globalCreated: OpencodeSseEvent = {
+      id: 'evt_shared_global',
+      created: Date.now(),
+      type: 'form.created',
+      location: { directory: '/workspace/shared-dir' },
+      data: {
+        form: {
+          id: 'frm_shared_1',
+          sessionID: 'global',
+          fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/shared' }],
+        },
+      },
+    };
+    for (const fn of dirListeners) fn(globalCreated);
+    await flushMicrotasks(10);
+
+    // 交互式 A 先抢到所有权；B 不得 DELETE，C 不得重复出卡
+    expect(perms(eventsA).map((e) => e.requestId)).toEqual(['frm_shared_1#0']);
+    expect(perms(eventsC)).toHaveLength(0);
+    expect(base.session.calls.some((c) => c.method === 'DELETE' && c.path.includes('frm_shared_1'))).toBe(false);
+
+    // 非属主 C 点取消不得误删 A 的 global 表单
+    await interactiveC.cancel();
+    await flushMicrotasks(10);
+    expect(base.session.calls.some((c) => c.method === 'DELETE' && c.path.includes('frm_shared_1'))).toBe(false);
+
+    // 属主 A 点取消才执行 DELETE
+    await interactiveA.cancel();
+    await flushMicrotasks(10);
+    expect(base.session.calls.some((c) => c.method === 'DELETE' && c.path.includes('frm_shared_1'))).toBe(true);
+
+    // 仅无人值守 B 独自在跑时（交互式 A/C 已结束/释放），无人值守兜底微任务认领并自动 DELETE
+    await interactiveA.dispose();
+    await interactiveC.dispose();
+    base.session.calls.length = 0;
+    const soleGlobal: OpencodeSseEvent = {
+      id: 'evt_sole_unattended',
+      created: Date.now(),
+      type: 'form.created',
+      location: { directory: '/workspace/shared-dir' },
+      data: {
+        form: {
+          id: 'frm_sole_unattended',
+          sessionID: 'global',
+          fields: [{ key: 'oauth', type: 'external', url: 'https://mcp.example.com/sole' }],
+        },
+      },
+    };
+    for (const fn of dirListeners) fn(soleGlobal);
+    await flushMicrotasks(10);
+    expect(base.session.calls.some((c) => c.method === 'DELETE' && c.path.includes('frm_sole_unattended'))).toBe(true);
+
+    base.session.pushSse('session.execution.succeeded', {}, S);
+    await Promise.all([pB, pA, pC]);
+    await unattendedB.dispose();
   });
 });
 

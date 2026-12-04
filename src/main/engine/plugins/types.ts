@@ -19,6 +19,7 @@ import type {
   McpServerEntry,
   OmpCatalog,
   OpencodeCatalog,
+  OpencodeIntegrationsSnapshot,
   ResolvedSubagentDef,
   SessionMeta,
   UnifiedMessage,
@@ -146,7 +147,8 @@ export type FileForkHandler = (
 ) => FileLevelForkResult | undefined;
 
 export interface OpencodeCatalogHostPort {
-  getCatalog(force?: boolean, refresh?: boolean): Promise<OpencodeCatalog>;
+  getCatalog(force?: boolean, refresh?: boolean, directory?: string): Promise<OpencodeCatalog>;
+  getIntegrationsSnapshot?(refresh?: boolean): Promise<OpencodeIntegrationsSnapshot>;
 }
 
 export interface DshCatalogHostPort {

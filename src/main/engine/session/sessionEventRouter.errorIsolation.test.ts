@@ -58,6 +58,9 @@ function makeRouterHarness(opts: {
   notify?: EventRouterHost['notify'];
   getMessages?: EventRouterHost['getMessages'];
   questionNotify?: boolean;
+  notifyBuiltinMcpTurnEnded?: EventRouterHost['notifyBuiltinMcpTurnEnded'];
+  hasPendingAccountRecovery?: EventRouterHost['hasPendingAccountRecovery'];
+  retryChains?: Map<string, unknown>;
 }) {
   let batchQueue: EngineEventEnvelope[] = [];
   let batchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -103,7 +106,8 @@ function makeRouterHarness(opts: {
       completeTurnStart: () => ({ source: 'self-resumed' }),
     },
     turnError: new Map(),
-    retryChains: new Map(),
+    retryChains: (opts.retryChains as EventRouterHost['retryChains']) ?? new Map(),
+    hasPendingAccountRecovery: opts.hasPendingAccountRecovery,
     userStopPending: new Set(),
     retryPromptMarkers: new Map(),
     foldPrevPlanMode: new Map(),
@@ -171,7 +175,7 @@ function makeRouterHarness(opts: {
     announceGoalDone: () => undefined,
     flushPendingSteerEcho: () => undefined,
     cancelPendingSteerEcho: () => undefined,
-    notifyBuiltinMcpTurnEnded: () => undefined,
+    notifyBuiltinMcpTurnEnded: opts.notifyBuiltinMcpTurnEnded ?? (() => undefined),
     replaySeedBudgetForSync: () => 0,
     queueSeedDocumentUpgrade: () => undefined,
     refreshTowerSnapshot: async () => emptyTower(),
@@ -468,5 +472,57 @@ describe('SessionEventRouter error isolation', () => {
     expect(missingEnv.ops).toBeUndefined();
     expect(missingEnv.runtimePatch).toBeUndefined();
     expect(rawSent).toHaveLength(6);
+  });
+
+  it('自动重试、账号故障恢复或 backgroundPending 延迟完成期间不提前调用 notifyBuiltinMcpTurnEnded（防止中途销毁内置浏览器 agent 标签页）', () => {
+    const mcpTurnEnded = vi.fn();
+    let recovering = false;
+    const retryChains = new Map<string, unknown>();
+    const { router } = makeRouterHarness({
+      notifyBuiltinMcpTurnEnded: mcpTurnEnded,
+      hasPendingAccountRecovery: () => recovering,
+      retryChains,
+    });
+
+    const fakeActiveRetry = {
+      get: () => ({ attempt: 1, timer: {} }),
+      isActive: () => true,
+      schedule: () => undefined,
+      cancel: () => undefined,
+      onTurnStarted: () => undefined,
+      onTurnEnded: () => undefined,
+      clear: () => undefined,
+    };
+
+    // 1) 自动重试进行中 → 不回收
+    retryChains.set('s1', fakeActiveRetry);
+    router.onEngineEvent('s1', { type: 'turn.started', turnId: 1 });
+    router.onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(mcpTurnEnded).not.toHaveBeenCalled();
+    retryChains.clear();
+
+    // 2) 账号故障切换恢复中 → 不回收
+    recovering = true;
+    router.onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
+    router.onEngineEvent('s1', { type: 'turn.ended', turnId: 2, stopReason: 'error' });
+    expect(mcpTurnEnded).not.toHaveBeenCalled();
+    recovering = false;
+
+    // 3) backgroundPending 延迟完成 → 不回收（留给 onDeferredRealized 真正静默后回收）
+    router.onEngineEvent('s1', { type: 'turn.started', turnId: 3 });
+    router.onEngineEvent('s1', { type: 'turn.ended', turnId: 3, stopReason: 'end_turn', backgroundPending: true });
+    expect(mcpTurnEnded).not.toHaveBeenCalled();
+
+    // 4) 正常回合终态 → 回收
+    router.onEngineEvent('s1', { type: 'turn.started', turnId: 4 });
+    router.onEngineEvent('s1', { type: 'turn.ended', turnId: 4, stopReason: 'end_turn' });
+    expect(mcpTurnEnded).toHaveBeenCalledTimes(1);
+    expect(mcpTurnEnded).toHaveBeenLastCalledWith('s1');
+
+    // 5) 即使在重试中，用户主动停止（userStopped=true）仍立即回收
+    retryChains.set('s1', fakeActiveRetry);
+    router.onEngineEvent('s1', { type: 'turn.started', turnId: 5 });
+    router.onEngineEvent('s1', { type: 'turn.ended', turnId: 5, stopReason: 'cancelled', userStopped: true });
+    expect(mcpTurnEnded).toHaveBeenCalledTimes(2);
   });
 });

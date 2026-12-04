@@ -105,6 +105,9 @@ export interface EngineCatalogDeps {
 
 let enginesCache: { at: number; snap: EngineConfigsSnapshot } | null = null;
 let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
+let enginesLoadingForce = false;
+let enginesLoadingGen = -1;
+let enginesSnapGen = 0;
 
 let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog; hasAgy: boolean } | null = null;
 let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
@@ -113,10 +116,15 @@ let engineCatalogLoadingGen = -1;
 let engineCatalogLoadingHasAgy = false;
 let engineCatalogLoadSeq = 0;
 
-/** 作废聚合目录缓存并推进世代号：确保未落地的在途构建不再写回过期目录。 */
+/** 作废聚合目录与引擎快照缓存并推进世代号：确保未落地的在途构建不再写回过期结果，也不再被后续请求合流复用。 */
 export function invalidateEngineSettingsCatalog(): void {
   engineCatalogGeneration += 1;
   engineCatalogCache = null;
+  enginesSnapGen += 1;
+  enginesCache = null;
+  enginesLoading = null;
+  enginesLoadingForce = false;
+  enginesLoadingGen = -1;
 }
 
 export function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promise<T | null> {
@@ -124,8 +132,14 @@ export function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string)
   return settled.catch(() => null);
 }
 
-function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnapshot> {
-  if (enginesLoading) return enginesLoading;
+function startEngineSnapLoad(settings: SettingsStore, force = false): Promise<EngineConfigsSnapshot> {
+  // 仅允许合流同一世代的在途读取；且 force 不得 join 在途非 force 读取，否则手机端/远控显式刷新或作废后的重拉会被旧读取吞掉。
+  if (enginesLoading && enginesLoadingGen === enginesSnapGen && (!force || enginesLoadingForce)) return enginesLoading;
+  if (force) {
+    enginesSnapGen += 1;
+    enginesCache = null;
+  }
+  const gen = enginesSnapGen;
   const s = settings.get();
   const p = readEngineConfigs({
     claudeCliPath: s.claudeCliPath,
@@ -133,14 +147,21 @@ function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnap
     dshSourceDir: s.dshSourceDir,
     piCliPath: s.piCliPath,
     antigravityCliPath: s.antigravityCliPath,
+    ...(force ? { force: true } : {}),
   }).then((snap) => {
-    enginesCache = { at: Date.now(), snap };
+    if (gen === enginesSnapGen) enginesCache = { at: Date.now(), snap };
     return snap;
   });
   const chained = p.finally(() => {
-    enginesLoading = null;
+    if (enginesLoading === chained) {
+      enginesLoading = null;
+      enginesLoadingForce = false;
+      enginesLoadingGen = -1;
+    }
   });
   enginesLoading = chained;
+  enginesLoadingForce = force;
+  enginesLoadingGen = gen;
   return chained;
 }
 
@@ -149,7 +170,7 @@ export async function loadEngineConfigsSnap(
   force: boolean,
   settings: SettingsStore,
 ): Promise<EngineConfigsSnapshot> {
-  if (force || !enginesCache) return startEngineSnapLoad(settings);
+  if (force || !enginesCache) return startEngineSnapLoad(settings, force);
   if (Date.now() - enginesCache.at < ENGINES_SNAP_FRESH_MS) return enginesCache.snap;
   void startEngineSnapLoad(settings).catch(() => undefined);
   return enginesCache.snap;
@@ -317,12 +338,12 @@ async function buildCatalog(
   force: boolean,
   refresh: boolean,
 ): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
-  const snap = await loadEngineConfigsSnap(force, deps.settings);
+  const probeForce = force || refresh;
+  const snap = await loadEngineConfigsSnap(probeForce, deps.settings);
   const settings = deps.settings.get();
   const ocRaw = deps.opencodeHost ? deps.opencodeHost.getCatalog(force, refresh) : null;
   const ompRaw = fetchOmpCatalogCached(force);
   const dshRaw = deps.dshCatalog ? deps.dshCatalog.get(force) : null;
-  const probeForce = force || refresh;
   const agy = deps.warmAntigravity
     ? deps.warmAntigravity(settings.antigravityCliPath, probeForce, settleSegment)
     : { raw: null, settled: Promise.resolve(null) };

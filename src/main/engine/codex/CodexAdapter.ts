@@ -454,9 +454,24 @@ export class CodexAdapter
     return ['-c', `sandbox_workspace_write.writable_roots=[${roots.map((r) => tomlScalar(r)).join(',')}]`];
   }
 
+  private captureThreadModel(res: Json): void {
+    if (this.modelId) return;
+    const raw = res.model;
+    if (typeof raw === 'string' && raw.trim()) {
+      this.modelId = raw.trim();
+    }
+  }
+
   private async openFork(sourceThreadId: string, lastTurnId: string | undefined, threadParams: Json): Promise<string> {
     try {
-      return await forkThreadWithRecovery(this.requireRpc(), sourceThreadId, lastTurnId, threadParams, INIT_TIMEOUT_MS);
+      return await forkThreadWithRecovery(
+        this.requireRpc(),
+        sourceThreadId,
+        lastTurnId,
+        threadParams,
+        INIT_TIMEOUT_MS,
+        (res) => this.captureThreadModel(res),
+      );
     } catch (err) {
       const reason = errorMessage(err);
       log.warn('engine.codex', 'lazy fork failed — falling back to a fresh thread with seeded history', {
@@ -505,6 +520,7 @@ export class CodexAdapter
       if (capture) capture.thread = thread;
       const id = String(thread?.id ?? '');
       if (!id) throw new Error(L(`${method} 未返回 thread id`, `${method} returned no thread id`));
+      this.captureThreadModel(res);
       return id;
     } catch (err) {
       if (method === 'thread/resume') {
@@ -903,10 +919,12 @@ export class CodexAdapter
   }
 
   private emitModels(): void {
+    const base = this.opts.availableModels ?? [];
+    const available = this.modelId && !base.includes(this.modelId) ? [this.modelId, ...base] : base;
     this.kernel.applyIntent({
       kind: 'models.update',
       current: this.modelId,
-      available: this.opts.availableModels ?? [],
+      available,
     });
   }
 

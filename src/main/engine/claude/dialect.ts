@@ -22,6 +22,15 @@ export const CLAUDE_TOP_LEVEL_CATALOG = defineDialectCatalog({
     control_response: 'reconciles steer cancel, mode change, interrupt, and init RPC responses',
     result: 'settles turn lifecycle, usage ledger, and cost totals',
   },
+  // 官方 Claude Code stream-json 顶层遥测/心跳帧（核验自 claude-code/src/entrypoints/sdk/coreSchemas.ts 与 controlSchemas.ts）。
+  ignored: {
+    rate_limit_event: 'first-party subscription rate-limit status telemetry has no session card surface',
+    auth_status: 'CLI authentication progress telemetry has no session card surface',
+    keep_alive: 'transport keep-alive heartbeat frame',
+    prompt_suggestion: 'predicted next user prompt telemetry has no card surface',
+    streamlined_text: 'streamlined output mode text frame not used in standard stream-json',
+    streamlined_tool_use_summary: 'streamlined output mode summary frame not used in standard stream-json',
+  },
 });
 
 /**
@@ -54,6 +63,10 @@ export const CLAUDE_SYSTEM_SUBTYPE_CATALOG = defineDialectCatalog({
     hook_response: 'internal hook completion telemetry',
     files_persisted: 'checkpoint file persistence telemetry has no card surface',
     session_state_changed: 'redundant session state telemetry',
+    post_turn_summary: 'background post-turn summary metadata has no card surface',
+    local_command_output: 'local slash-command output echo handled by result frame',
+    elicitation_complete: 'MCP elicitation completion telemetry has no card surface',
+    bridge_state: 'remote bridge state telemetry has no card surface',
   },
 });
 
@@ -127,6 +140,8 @@ export const CLAUDE_TOOL_CATALOG = defineDialectCatalog({
     'NotebookRead', 'ListPeers', 'SendMessage', 'Skill', 'WaitForMcpServers',
     'BashOutput', 'PowerShell', 'REPL', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
     'ReadMcpResourceDirTool', 'WebBrowser',
+    // 官方 Claude Code 内置工具（核验自 claude-code/src/tools/*/constants.ts）。
+    'Config', 'LSP', 'Sleep', 'TaskOutput', 'StructuredOutput',
   ],
 });
 

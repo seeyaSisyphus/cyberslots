@@ -20,7 +20,7 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { AskFreeTextUnsupportedError } from '../askFreeTextError';
-import { asSessionLifecycleFacet, asSubagentConfigurable, type FacetedEngineAdapter } from '../EngineAdapter';
+import { asEffortSyncable, asSessionLifecycleFacet, asSubagentConfigurable, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { EngineCliUpdateBlocker } from '../engineCliUpdate';
 import { cliUpdateBlockersOf, type CliUpdateBusyFacts } from '../cliUpdateBusyGate';
 import type { MessageStore } from '../messageStore';
@@ -469,6 +469,7 @@ export class SessionSubagentCoordinator {
     const next = effort?.trim() ? effort : undefined;
     if (s.meta.effort === next) return;
     s.meta.effort = next;
+    asEffortSyncable(s.adapter)?.setEffort(next);
     this.host.forward(sessionId, { type: 'session.meta', patch: { effort: next } });
     this.host.persistMetas();
     log.info('session', 'session effort set', { sessionId, effort: next });

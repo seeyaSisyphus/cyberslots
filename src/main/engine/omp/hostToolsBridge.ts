@@ -38,6 +38,11 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { createHash, randomUUID } from 'node:crypto';
 
 import type { CompatAuditKind } from '@shared/types';
@@ -217,9 +222,14 @@ class McpStdioClient implements McpClient {
       // 只留尾沿（诊断用；正文不进日志/证据）。
       this.stderrTail = (this.stderrTail + chunk).slice(-2_000);
     });
-    child.on('error', (err: Error) => this.failAll(new Error(`MCP server ${serverName} spawn failed: ${err.message}`)));
+    const childPid = child.pid;
+    child.on('error', (err: Error) => {
+      if (childPid) unregisterDarwinManagedChild(childPid);
+      this.failAll(new Error(`MCP server ${serverName} spawn failed: ${err.message}`));
+    });
     child.on('exit', (code, signal) => {
       this.exited = true;
+      if (childPid) unregisterDarwinManagedChild(childPid);
       this.failAll(
         new Error(`MCP server ${serverName} exited (code=${code ?? 'null'} signal=${signal ?? 'none'})`),
       );
@@ -238,6 +248,13 @@ class McpStdioClient implements McpClient {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    if (child.pid && process.platform === 'darwin') {
+      registerDarwinManagedChild({
+        pid: child.pid,
+        pathHint: managedChildPathHint(spec.command, spec.args, spec.name),
+        kind: 'omp-mcp',
+      });
+    }
     const client = new McpStdioClient(spec.name, child, options.audit);
     try {
       await new Promise<void>((resolve, reject) => {
@@ -308,6 +325,7 @@ class McpStdioClient implements McpClient {
       if (!exited) killEngineTree(this.child);
     }
     await awaitEngineTreeExit(this.child, DEFAULT_CLOSE_TIMEOUT_MS + 1_000);
+    if (this.child.pid) unregisterDarwinManagedChild(this.child.pid);
   }
 
   private notify(method: string, params?: Record<string, unknown>): void {

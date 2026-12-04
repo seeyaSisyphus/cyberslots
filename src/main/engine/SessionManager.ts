@@ -241,6 +241,7 @@ export class SessionManager implements SessionPort {
   private readonly worktreeCoordinator: SessionWorktreeCoordinator;
   private readonly lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
   private readonly derivedRegistry = new SessionDerivedRegistry();
+  private readonly engineIdleListeners = new Map<EngineId, Set<() => void>>();
   private readonly towerOps: SessionTowerOps;
   private readonly swarmCoordinator: SessionSwarmCoordinator;
   private get hostsForRegistry(): EngineHostRefs {
@@ -1376,10 +1377,38 @@ export class SessionManager implements SessionPort {
     this.subagentCoordinator.pushSubagentApplyStatus();
   }
 
+  /** 注册引擎空闲监听（引擎全部会话进入可安全停机态时触发），返回退订函数。 */
+  addEngineIdleListener(engine: EngineId, fn: () => void): () => void {
+    let set = this.engineIdleListeners.get(engine);
+    if (!set) {
+      set = new Set();
+      this.engineIdleListeners.set(engine, set);
+    }
+    set.add(fn);
+    return () => {
+      set!.delete(fn);
+      if (set!.size === 0) this.engineIdleListeners.delete(engine);
+    };
+  }
+
   /** 引擎回到空闲 / 回合收尾时的统一收口：会话级挂起 + 共享 server 重启
-   *  + 排队中的引擎 CLI 升级（用户点了升级但当时有对话在跑）。 */
+   *  + 排队中的引擎 CLI 升级（用户点了升级但当时有对话在跑） + 外部空闲回调。 */
   private flushEngineSubagentApply(engine: EngineId): void {
     this.subagentCoordinator.flushEngineSubagentApply(engine);
+    // 用在途忙闸（engineCliUpdateBlockers === 0）而非 engineFullyIdle：后者会因
+    // 陈旧工具卡/paused goal/常驻消息库永久为假，导致外部凭据延迟同步死锁。
+    if (this.engineCliUpdateBlockers(engine) === 0) {
+      const listeners = this.engineIdleListeners.get(engine);
+      if (listeners) {
+        for (const fn of [...listeners]) {
+          try {
+            fn();
+          } catch (err) {
+            log.warn('session', 'engine idle listener error', { engine }, err);
+          }
+        }
+      }
+    }
   }
 
   /** 引擎 CLI 升级的排队收口钩子（组合根接线：flushQueuedEngineCliUpdate）。

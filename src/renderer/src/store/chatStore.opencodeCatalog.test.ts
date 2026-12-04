@@ -20,7 +20,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { OpencodeCatalog } from '@shared/types';
+import type { OpencodeCatalog, OpencodeIntegrationsSnapshot } from '@shared/types';
 
 import { useChatStore } from './chatStore';
 
@@ -56,10 +56,11 @@ function stubIpc(result: OpencodeCatalog | (() => OpencodeCatalog)): void {
 }
 
 beforeEach(() => {
-  useChatStore.setState({ opencodeCatalog: null });
+  useChatStore.setState({ opencodeCatalog: null, opencodeIntegrations: null });
 });
 
 afterEach(() => {
+  useChatStore.setState({ opencodeCatalog: null, opencodeIntegrations: null });
   vi.restoreAllMocks();
 });
 
@@ -123,5 +124,80 @@ describe('loadOpencodeCatalog 就绪判据（契约 173）', () => {
     await useChatStore.getState().loadOpencodeCatalog(true);
     expect(getCalls).toHaveLength(2);
     expect(getCalls[1]).toBe(true);
+  });
+
+  it('onOpencodeCatalogUpdated 推送可覆写既有 settled:true 目录，onOpencodeIntegrationsUpdated 同步集成快照', async () => {
+    let onCatalogCb: ((c: OpencodeCatalog) => void) | undefined;
+    let onIntegrationsCb: ((s: OpencodeIntegrationsSnapshot) => void) | undefined;
+    const unsubSpy = vi.fn();
+    const integrationsCalls: Array<boolean | undefined> = [];
+
+    const explicit: Record<string, unknown> = {
+      opencodeCatalogGet: async () => COMPLETE,
+      opencodeIntegrationsGet: async (refresh?: boolean) => {
+        integrationsCalls.push(refresh);
+        return { integrations: [] };
+      },
+      onOpencodeCatalogUpdated: (cb: (c: OpencodeCatalog) => void) => {
+        onCatalogCb = cb;
+        return unsubSpy;
+      },
+      onOpencodeIntegrationsUpdated: (cb: (s: OpencodeIntegrationsSnapshot) => void) => {
+        onIntegrationsCb = cb;
+        return unsubSpy;
+      },
+      sessionList: async () => [],
+      settingsGet: async () => ({ browserUse: { enabled: false }, computerUse: false }),
+      outboxLoad: async () => ({}),
+      worktreePendingList: async () => [],
+      engineConfigsGet: async () => ({}),
+      ompCatalogGet: async () => ({ models: [], defaults: {} }),
+      dshCatalogGet: async () => ({ models: [], defaults: {} }),
+      openersDetect: async () => [],
+    };
+    const proxy = new Proxy(explicit, {
+      get(target, prop: string | symbol) {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        if (typeof prop === 'string' && prop.startsWith('on')) return () => () => undefined;
+        return async () => undefined;
+      },
+    });
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = proxy;
+
+    await useChatStore.getState().init();
+    await useChatStore.getState().loadOpencodeCatalog();
+    expect(useChatStore.getState().opencodeCatalog).toEqual(COMPLETE);
+    expect(integrationsCalls).toEqual([false]);
+
+    const updated: OpencodeCatalog = {
+      models: [
+        ...COMPLETE.models,
+        { slug: 'openai/gpt-5.4', providerID: 'openai', providerName: 'ChatGPT', modelID: 'gpt-5.4' },
+      ],
+      defaults: { openai: 'gpt-5.4' },
+      settled: true,
+    };
+    onCatalogCb?.(updated);
+    expect(useChatStore.getState().opencodeCatalog).toEqual(updated);
+
+    const snap: OpencodeIntegrationsSnapshot = {
+      integrations: [
+        {
+          id: 'openai',
+          name: 'ChatGPT',
+          supportsOAuth: true,
+          connections: [{ type: 'credential', id: 'c1', label: 'u@example.com', method: 'oauth' }],
+        },
+      ],
+    };
+    onIntegrationsCb?.(snap);
+    expect(useChatStore.getState().opencodeIntegrations).toEqual(snap);
+
+    await useChatStore.getState().loadOpencodeCatalog(true);
+    expect(integrationsCalls).toEqual([false, true]);
+
+    // 再次 init() 会先调用上一批退订函数
+    await useChatStore.getState().init();
+    expect(unsubSpy).toHaveBeenCalledTimes(2);
   });
 });

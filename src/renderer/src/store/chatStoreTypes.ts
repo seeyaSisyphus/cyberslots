@@ -37,6 +37,7 @@ import type {
   KimiConfigModel,
   OmpCatalog,
   OpencodeCatalog,
+  OpencodeIntegrationsSnapshot,
   PermissionMode,
   PiConfigModelView,
   PromptOrigin,
@@ -444,6 +445,9 @@ export interface ChatState {
    *  来自 /config/providers；拉取会按需启动 opencode server）。 */
   opencodeCatalog: OpencodeCatalog | null;
   loadOpencodeCatalog(force?: boolean): Promise<void>;
+  /** opencode 已连接凭据与 OAuth 状态快照（只读，不含密钥）。 */
+  opencodeIntegrations: OpencodeIntegrationsSnapshot | null;
+  loadOpencodeIntegrations(refresh?: boolean): Promise<void>;
   /** omp 模型目录（懒加载 — 共享 oh-my-pi 的 `omp models --json`，无凭据时为空目录）。 */
   ompCatalog: OmpCatalog | null;
   loadOmpCatalog(force?: boolean): Promise<void>;

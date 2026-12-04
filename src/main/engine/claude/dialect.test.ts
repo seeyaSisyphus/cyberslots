@@ -52,4 +52,34 @@ describe('claude dialect catalogs and wire classification', () => {
       { kind: 'parse-fail', engine: 'claude', detail: 'invalid-claude-wire-record' },
     ]);
   });
+
+  it('recognizes official Claude Code telemetry frames, system subtypes, and built-in tools without unknown drift', () => {
+    for (const frameType of [
+      'rate_limit_event',
+      'auth_status',
+      'keep_alive',
+      'prompt_suggestion',
+      'streamlined_text',
+      'streamlined_tool_use_summary',
+    ] as const) {
+      expect(CLAUDE_TOP_LEVEL_CATALOG.isIgnored(frameType), frameType).toBe(true);
+      const res = decodeClaudeWireResult({ type: frameType }, { turnId: 1 });
+      expect(res.intents).toEqual([]);
+      expect(res.issues).toMatchObject([
+        { kind: 'safe-ignore', engine: 'claude', detail: `type:${frameType}`, severity: 'info' },
+      ]);
+    }
+
+    for (const subtype of ['post_turn_summary', 'local_command_output', 'elicitation_complete', 'bridge_state'] as const) {
+      expect(CLAUDE_SYSTEM_SUBTYPE_CATALOG.isIgnored(subtype), subtype).toBe(true);
+      const res = decodeClaudeWireResult({ type: 'system', subtype }, { turnId: 1 });
+      expect(res.issues).toMatchObject([
+        { kind: 'safe-ignore', engine: 'claude', detail: `system:${subtype}`, severity: 'info' },
+      ]);
+    }
+
+    for (const tool of ['Config', 'LSP', 'Sleep', 'TaskOutput', 'StructuredOutput'] as const) {
+      expect(KNOWN_CLAUDE_TOOLS.has(tool), tool).toBe(true);
+    }
+  });
 });

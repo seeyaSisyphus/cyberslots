@@ -202,6 +202,35 @@ describe('findSystemNode 平台候选（可注入，不改 process.platform）',
         fileExists: (p) => p === '/Users/alice/.nvm/versions/node/v22.14.0/bin/node',
       }),
     ).toBe('/Users/alice/.nvm/versions/node/v22.14.0/bin/node');
+    expect(
+      findSystemNode({
+        platform: 'darwin',
+        env: { PATH: '', HOME: '/Users/alice' },
+        execPath: '/Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+        readDir: () => [],
+        fileExists: (p) => p === '/Users/alice/.local/node/bin/node',
+      }),
+    ).toBe('/Users/alice/.local/node/bin/node');
+
+    expect(
+      findSystemNode({
+        platform: 'darwin',
+        env: { PATH: '', HOME: '/Users/alice', NPM_CONFIG_PREFIX: '/Users/alice/.custom-node' },
+        execPath: '/Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+        readDir: () => [],
+        fileExists: (p) => p === '/Users/alice/.custom-node/bin/node',
+      }),
+    ).toBe('/Users/alice/.custom-node/bin/node');
+
+    expect(
+      findSystemNode({
+        platform: 'darwin',
+        env: { PATH: '', HOME: '/Users/alice', npm_config_prefix: '/Users/alice/.lower-node' },
+        execPath: '/Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+        readDir: () => [],
+        fileExists: (p) => p === '/Users/alice/.lower-node/bin/node',
+      }),
+    ).toBe('/Users/alice/.lower-node/bin/node');
   });
 
   it('空 PATH / 全部候选不存在 → null', () => {

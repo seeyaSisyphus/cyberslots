@@ -18,7 +18,7 @@ export interface RetryDecision {
 /** Errors that should never be retried blindly. These generally require a
  *  user/config change and retrying only spends tokens or duplicates work. */
 const NEVER_RETRY_RE =
-  /auth|login|api[ _-]?key|invalid[ _-]?(request|api|model)|model not found|not found|spawn|enoent|eacces|permission denied|forbidden|policy|sandbox|\b40[0-4]\b|\b422\b|quota|usage limit|usage_limit|free tier|credit|billing|context (window|overflow|length)|input length|max_tokens|too long|cancel|abort|interrupted|superseded|额度|用量|上下文|权限|拒绝|未找到|认证|登录|密钥|取消|中止|中断/i;
+  /auth|login|api[ _-]?key|invalid[ _-]?(request|api|model)|model not found|not found|spawn|enoent|eacces|permission denied|forbidden|policy|sandbox|\b40[0-4]\b|\b422\b|quota|usage limit|usage_limit|free tier|credit|billing|context (window|overflow|length)|input length|max_tokens|too long|cancel|abort|interrupted|superseded|model unavailable:|spend limit|token sharing doesn't support|token sharing isn't available|chatgpt connection is no longer valid|额度|用量|上下文|权限|拒绝|未找到|认证|登录|密钥|取消|中止|中断/i;
 
 /** Transient signatures copied from the retry policies found in the engine
  *  sources under D:\ai-agent (opencode session/retry.ts, kimi retry.ts,
@@ -62,6 +62,20 @@ const TERMINAL_ERROR_CODES = new Set([
   'contextwindowexceeded',
   'toomanydenials',
   'inferencehookdenied',
+  // OpenCode v2 terminal SessionError types (packages/core/src/session/to-session-error.ts)
+  'provider.auth',
+  'provider.no-route',
+  'provider.unknown',
+  'provider.unsupported-operation',
+  'provider.invalid-request',
+  'provider.chatgpt-limit',
+  'provider.go-limit',
+  'provider.free-limit',
+  'provider.budget-limit',
+  'provider.model-budget-limit',
+  'provider.quota',
+  'provider.content-filter',
+  'permission.rejected',
 ]);
 
 export interface TurnErrorHints {

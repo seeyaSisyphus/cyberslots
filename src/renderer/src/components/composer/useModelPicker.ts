@@ -86,6 +86,7 @@ export function useModelPickerState(sessionId: string) {
   // 思考深度（Effort）状态与数据源
   const override = useChatStore((s) => s.efforts[sessionId]);
   const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
+  const codexDefaultModel = useChatStore((s) => s.codexDefaultModel);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const antigravityModels = useChatStore((s) => s.antigravityModels);
 
@@ -95,6 +96,7 @@ export function useModelPickerState(sessionId: string) {
     current: uiModels?.current || meta?.modelId || '',
     runtimeAvailable: uiModels?.available ?? [],
     codexSlugs: catalogSlugs,
+    codexDefaultModel: codexDefaultModel || catalog.find((c) => c.isDefault)?.slug,
     ompCatalog,
     opencodeCatalog: ocCatalog,
     piModels,

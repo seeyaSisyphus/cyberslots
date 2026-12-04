@@ -14,7 +14,7 @@ import { L } from '../../i18n';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, posix, win32 } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 
 import type { OpencodeConfigSnapshot } from '@shared/types';
 import {
@@ -259,6 +259,32 @@ function opencodeCliPathFromSpec(spec: OpencodeSpawnSpec): string | undefined {
   return spec.command;
 }
 
+/**
+ * 解析全局 opencode 配置文件路径（只读展示用，优先级对齐 opencode-v2）：
+ * `OPENCODE_CONFIG` → `OPENCODE_CONFIG_DIR` → `XDG_CONFIG_HOME/opencode` → `~/.config/opencode`。
+ */
+export function resolveOpencodeConfigPath(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+  exists: (p: string) => boolean = existsSync,
+): { configPath: string; configExists: boolean } {
+  const explicitFile = pickEnv(env, 'OPENCODE_CONFIG')?.trim();
+  if (explicitFile) {
+    const configPath = resolve(explicitFile);
+    return { configPath, configExists: exists(configPath) };
+  }
+  const explicitDir = pickEnv(env, 'OPENCODE_CONFIG_DIR')?.trim();
+  const xdgConfig = pickEnv(env, 'XDG_CONFIG_HOME')?.trim();
+  const cfgDir = explicitDir || (xdgConfig ? join(xdgConfig, 'opencode') : join(home, '.config', 'opencode'));
+  // 上游 ConfigDiscovery 按 ['opencode.json', 'opencode.jsonc'] 加载、后者覆盖前者且写入目标为 .jsonc，
+  // 因此两者并存时优先展示生效与可写的 opencode.jsonc。
+  for (const name of ['opencode.jsonc', 'opencode.json']) {
+    const p = join(cfgDir, name);
+    if (exists(p)) return { configPath: p, configExists: true };
+  }
+  return { configPath: join(cfgDir, 'opencode.json'), configExists: false };
+}
+
 /** 静态只读快照（不启动 server）：CLI 安装状态/版本/全局配置文件存在性。 */
 function buildOpencodeSnapshot(version: string | undefined): OpencodeConfigSnapshot {
   const snap: OpencodeConfigSnapshot = { installed: false };
@@ -275,22 +301,10 @@ function buildOpencodeSnapshot(version: string | undefined): OpencodeConfigSnaps
       nativeExeCandidates().some((p) => existsSync(p));
     snap.version = version;
     snap.cliPath = opencodeCliPathFromSpec(spec);
-    // 全局 opencode.json（~/.config/opencode）— 仅展示，永不写入。
-    // v2 仍是同一位置（`global-roots.ts`：XDG_CONFIG_HOME || ~/.config，app="opencode"），
-    // 另支持 OPENCODE_CONFIG_DIR 覆盖（此处按默认路径展示，与 v1 展示口径一致）。
-    const cfgDir = join(homedir(), '.config', 'opencode');
-    for (const name of ['opencode.json', 'opencode.jsonc']) {
-      const p = join(cfgDir, name);
-      if (existsSync(p)) {
-        snap.configPath = p;
-        snap.configExists = true;
-        break;
-      }
-    }
-    if (!snap.configPath) {
-      snap.configPath = join(cfgDir, 'opencode.json');
-      snap.configExists = false;
-    }
+    // 全局 opencode.json（~/.config/opencode 或 env 覆盖）— 仅展示，永不写入。
+    const resolvedCfg = resolveOpencodeConfigPath();
+    snap.configPath = resolvedCfg.configPath;
+    snap.configExists = resolvedCfg.configExists;
   } catch (err) {
     snap.error = err instanceof Error ? err.message : String(err);
   }

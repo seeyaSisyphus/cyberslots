@@ -24,7 +24,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { app } from 'electron';
 
-import type { OpencodeCatalog, OpencodeModelEntry } from '@shared/types';
+import type { OpencodeCatalog, OpencodeIntegrationsSnapshot, OpencodeModelEntry } from '@shared/types';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
@@ -34,10 +34,12 @@ import { identity } from '../../platform/processIdentity';
 import {
   getManagedChildrenRegistryPath,
   initManagedChildrenRegistry,
+  managedChildPathHint,
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
 import { findFreePort } from '../../util/net';
+import { pathKeyOf } from '../../util/pathFlavor';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
 import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { OC_V2_ROUTES, isOpencodeTodoCapableVersion, looksLikeHtml } from './opencodeProtocol';
@@ -45,6 +47,7 @@ import {
   parseOpencodeCatalogJson,
   parseOpencodeConfigPayload,
   parseOpencodeDefaultModel,
+  parseOpencodeIntegrationsJson,
   parseOpencodePluginRegistryRows,
 } from './dialect/wireParse';
 import { decideOpencodeExperimental, mergeOpencodeContent } from './subagentConfig';
@@ -62,8 +65,9 @@ const CONFIG_READ_TIMEOUT_MS = 8_000;
  * 这里取 8s，给其后的目录重试环留头寸。
  *
  * 实测（真机、真实配置）：正常冷启动 1.6~2.1s 即满足就绪判据（见 `catalogSettled`）。
+ * 这里取 12s，给随后的 `/api/model/default`（2s）留足余量并低于 15s 聚合 RPC 预算。
  */
-const CATALOG_SETTLE_DEADLINE_MS = 8_000;
+const CATALOG_SETTLE_DEADLINE_MS = 12_000;
 /** 就绪轮询间隔。实测 stale→full 跃迁是瞬时的，150ms 足以在 ~150ms 内捕获。 */
 const CATALOG_SETTLE_POLL_MS = 150;
 
@@ -72,9 +76,18 @@ const CATALOG_SETTLE_POLL_MS = 150;
  *
  * 为什么必须节流：未就绪目录不缓存（见 `getCatalog`）后，每次调用都会重跑就绪轮询；
  * 而 Composer / 赛马 / 设置页 / 手机端聚合段会**并发**调用 —— 不节流会形成
- * 「每次都付 8s 预算」的停顿风暴，把聚合段的 15s 预算吃穿。
+ * 「每次都付完整目录轮询预算」的停顿风暴，把聚合段的 15s 预算吃穿。
  */
 const CATALOG_SETTLE_RETRY_MS = 10_000;
+/** 看门狗异常退出后的退避重建档位（最多 3 次；健康运行 ≥30s 后计数归零）。 */
+const WATCHDOG_RESPAWN_BACKOFF_MS = [1_000, 3_000, 10_000] as const;
+const WATCHDOG_HEALTHY_UPTIME_MS = 30_000;
+const GLOBAL_FORM_OWNER_CAP = 256;
+
+function catalogDirCacheKey(directory?: string): string {
+  const trimmed = directory?.trim();
+  return trimmed ? pathKeyOf(trimmed) : '';
+}
 
 type Json = Record<string, unknown>;
 
@@ -82,16 +95,21 @@ export class OpencodeServerHost {
   private child: ChildProcess | undefined;
   /** 父死看门狗（应用硬死时由它收掉 serve，契约 133）。 */
   private watchdog: ChildProcess | undefined;
+  private watchdogRespawnTimer: NodeJS.Timeout | undefined;
   private baseUrl = '';
   private password = '';
   /** server 代次 — 每次进程更替 +1；catalog 缓存与 SSE 订阅据此失效。 */
   private generation = 0;
   private starting: Promise<string> | undefined;
   private lifecycleGen = 0;
-  private catalogCache: { gen: number; catalog: OpencodeCatalog } | undefined;
-  /** `settled:false` 的上次尝试时刻（gen + 时刻）——重拉节流用。 */
-  private catalogRetry: { gen: number; at: number } | undefined;
+  private readonly catalogCacheByDir = new Map<string, { gen: number; catalog: OpencodeCatalog }>();
+  /** `settled:false` 的上次尝试时刻（按目录 + gen 记账）——重拉节流用。 */
+  private readonly catalogRetryByDir = new Map<string, { gen: number; at: number }>();
   private readonly exitListeners = new Set<() => void>();
+  private readonly readyListeners = new Set<() => void>();
+  private readonly globalFormOwners = new Map<string, string>();
+  private defaultDirectoryProvider: (() => string | undefined) | undefined;
+  private integrationsProvider: ((refresh?: boolean) => Promise<OpencodeIntegrationsSnapshot>) | undefined;
   private readonly stderrTail: string[] = [];
   /** 当前/期望的 OPENCODE_CONFIG_CONTENT（全局作用域；key=JSON 指纹）。 */
   private subagentConfig: { content: string; key: string } | undefined;
@@ -128,6 +146,65 @@ export class OpencodeServerHost {
     this.subagentConfigProvider = fn;
   }
 
+  /** 注册默认工作目录提供者（用于无显式会话目录时路由 `/api/model` 与 `/api/integration`）。 */
+  setDefaultDirectoryProvider(fn: (() => string | undefined) | undefined): void {
+    this.defaultDirectoryProvider = fn;
+  }
+
+  /** 注册集成状态快照提供者（通常由 `OpencodeCatalogWatcher` 接管以附带漂移检测）。 */
+  setIntegrationsProvider(fn: ((refresh?: boolean) => Promise<OpencodeIntegrationsSnapshot>) | undefined): void {
+    this.integrationsProvider = fn;
+  }
+
+  /** 解析用于目录/集成查询的 `x-opencode-directory`（绝不写入 `bootstrapDirectory`，保留预载 defer 语义）。 */
+  catalogDirectory(explicit?: string): string | undefined {
+    const e = explicit?.trim();
+    if (e) return e;
+    if (this.bootstrapDirectory) return this.bootstrapDirectory;
+    const d = this.defaultDirectoryProvider?.()?.trim();
+    return d || undefined;
+  }
+
+  /** 清除目录缓存（指定目录或全部）。 */
+  invalidateCatalogCache(directory?: string): void {
+    if (directory !== undefined) {
+      const key = catalogDirCacheKey(directory);
+      this.catalogCacheByDir.delete(key);
+      this.catalogRetryByDir.delete(key);
+      return;
+    }
+    this.catalogCacheByDir.clear();
+    this.catalogRetryByDir.clear();
+  }
+
+  /** 读取 `/api/integration` 连接快照（优先委托注册的 watcher 提供者）。 */
+  getIntegrationsSnapshot(refresh?: boolean): Promise<OpencodeIntegrationsSnapshot> {
+    if (this.integrationsProvider) return this.integrationsProvider(refresh);
+    if (!this.running) return Promise.resolve({ integrations: [], serverStopped: true });
+    return this.fetchIntegrations({ startIfStopped: false });
+  }
+
+  /** 抢占 `sessionID === 'global'` 表单的所有权（先到先得；防多适配器同目录串台或误取消）。 */
+  claimGlobalForm(formId: string, ownerId: string): boolean {
+    if (!formId || !ownerId) return false;
+    const existing = this.globalFormOwners.get(formId);
+    if (existing !== undefined) return existing === ownerId;
+    if (this.globalFormOwners.size >= GLOBAL_FORM_OWNER_CAP) {
+      const oldest = this.globalFormOwners.keys().next().value;
+      if (oldest !== undefined) this.globalFormOwners.delete(oldest);
+    }
+    this.globalFormOwners.set(formId, ownerId);
+    return true;
+  }
+
+  isGlobalFormOwner(formId: string, ownerId: string): boolean {
+    return this.globalFormOwners.get(formId) === ownerId;
+  }
+
+  isGlobalFormClaimed(formId: string): boolean {
+    return this.globalFormOwners.has(formId);
+  }
+
   get running(): boolean {
     return !!this.child && !!this.baseUrl;
   }
@@ -140,12 +217,12 @@ export class OpencodeServerHost {
     return this.baseUrl;
   }
 
-  /** 请求头：Basic auth + directory 路由（v2 同名头，实测有效）。 */
+  /** 请求头：Basic auth + directory 路由（按上游 client 统一做 percent-encoding，兼容非 ASCII / `%` 路径）。 */
   headers(directory?: string): Record<string, string> {
     const h: Record<string, string> = {
       Authorization: `Basic ${Buffer.from(`opencode:${this.password}`).toString('base64')}`,
     };
-    if (directory) h['x-opencode-directory'] = directory;
+    if (directory) h['x-opencode-directory'] = encodeURIComponent(directory);
     return h;
   }
 
@@ -153,6 +230,12 @@ export class OpencodeServerHost {
   onExit(fn: () => void): () => void {
     this.exitListeners.add(fn);
     return () => this.exitListeners.delete(fn);
+  }
+
+  /** server 启动并健康检查通过（含至多一次 todo 重启完成）时的通知。 */
+  onReady(fn: () => void): () => void {
+    this.readyListeners.add(fn);
+    return () => this.readyListeners.delete(fn);
   }
 
   /** 确保 server 在跑，返回 baseUrl（幂等；并发调用汇合到同一次启动）。
@@ -301,7 +384,11 @@ export class OpencodeServerHost {
     this.stderrTail.length = 0;
     if (child.pid && process.platform === 'darwin') {
       if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
-      registerDarwinManagedChild({ pid: child.pid, pathHint: 'opencode', kind: 'opencode-serve' });
+      registerDarwinManagedChild({
+        pid: child.pid,
+        pathHint: managedChildPathHint(spec.command, spec.args, 'opencode'),
+        kind: 'opencode-serve',
+      });
     }
     log.info('host.opencode', 'serve spawned', { command: spec.command, port, pid: child.pid });
     this.attachWatchdog(child);
@@ -321,6 +408,7 @@ export class OpencodeServerHost {
         this.child = undefined;
         this.baseUrl = '';
         this.generation++;
+        this.globalFormOwners.clear();
         for (const fn of [...this.exitListeners]) fn();
         // 目标已死：放走看门狗（否则它要等 5s 轮询才发现，白占一个进程）。
         this.endWatchdog('exit');
@@ -393,6 +481,13 @@ export class OpencodeServerHost {
     } catch (err) {
       this.disposeChild(child, 'start-cancelled');
       throw err;
+    }
+    for (const fn of [...this.readyListeners]) {
+      try {
+        fn();
+      } catch (err) {
+        log.error('host.opencode', 'ready listener error', undefined, err);
+      }
     }
     return url;
   }
@@ -558,21 +653,28 @@ export class OpencodeServerHost {
    * @param force   用户显式点 ↻：**重启 serve** 再拉（应对引擎握着旧快照且无 watcher）。
    * @param refresh 目录变更事件触发的**就地重拉**：跳过缓存但**不重启**进程。
    */
-  async getCatalog(force = false, refresh = false): Promise<OpencodeCatalog> {
+  async getCatalog(force = false, refresh = false, directory?: string): Promise<OpencodeCatalog> {
     if (force && this.child) this.stop();
     await this.ensure();
     // 代次锚点：循环期间 server 可能崩溃/被 stop（generation++）。缓存/节流必须按
     // **启动本次拉取的代次**记账，否则会把旧代次的空结果写进新代次缓存（毒化新 server）。
     const gen = this.generation;
+    const requestedDir = this.catalogDirectory(directory);
+    const cacheKey = catalogDirCacheKey(requestedDir);
+    let activeDir = requestedDir;
+    let dirFallbackTried = false;
     // 缓存短路**仅对已就绪目录生效**：未就绪（settled:false）的目录必须能被重拉，
     // 否则整个 server 代次锁死在残缺态（这正是本 bug 的原始形态）。
-    if (!force && !refresh && this.catalogCache && this.catalogCache.gen === gen) {
-      const cached = this.catalogCache.catalog;
-      if (cached.settled !== false) return cached;
-      // 未就绪：按节流窗重拉（含失败也记账）——既自愈又不形成停顿风暴。
-      const retry = this.catalogRetry;
-      if (retry && retry.gen === gen && Date.now() - retry.at < this.settleRetryMs) {
-        return cached;
+    if (!force && !refresh) {
+      const cachedEntry = this.catalogCacheByDir.get(cacheKey);
+      if (cachedEntry && cachedEntry.gen === gen) {
+        const cached = cachedEntry.catalog;
+        if (cached.settled !== false) return cached;
+        // 未就绪：按节流窗重拉（含失败也记账）——既自愈又不形成停顿风暴。
+        const retry = this.catalogRetryByDir.get(cacheKey);
+        if (retry && retry.gen === gen && Date.now() - retry.at < this.settleRetryMs) {
+          return cached;
+        }
       }
     }
 
@@ -597,7 +699,7 @@ export class OpencodeServerHost {
         // 超时按剩余预算裁剪，且覆盖到 body 读完（防「发头后挂起 body」拖穿 deadline）。
         fetched = await opencodeFetchWithTimeoutBody(
           `${this.baseUrl}${OC_V2_ROUTES.models}`,
-          { headers: this.headers() },
+          { headers: this.headers(activeDir) },
           Math.min(12_000, Math.max(250, remaining())),
         );
       } catch (err) {
@@ -609,6 +711,13 @@ export class OpencodeServerHost {
       const { res, text: raw } = fetched;
 
       if (!res.ok) {
+        if (res.status === 404 && activeDir !== undefined && !dirFallbackTried) {
+          // 失效的历史项目目录 → 回退一次到 server 默认目录重试，绝不让目录加载整段挂掉。
+          dirFallbackTried = true;
+          activeDir = undefined;
+          lastError = undefined;
+          continue;
+        }
         // **v2.0.27+ 的 `model.list` 先 `awaitPlugins`（最多 5s）**：插件尚未激活完
         // 时回 503。这是瞬态，不能当硬失败 —— 否则冷启动首次调用直接拿到空目录，
         // 用户看到「模型选择器空 / 思考深度消失」（2026-10 回归）。
@@ -658,7 +767,7 @@ export class OpencodeServerHost {
           lastCatalog = catalog;
           break;
         }
-        const settled = await this.catalogSettled(providers, prevProviders, remaining());
+        const settled = await this.catalogSettled(providers, prevProviders, remaining(), activeDir);
         prevProviders = providers;
         catalog.settled = settled;
         lastCatalog = catalog;
@@ -668,15 +777,17 @@ export class OpencodeServerHost {
             lastCatalog = catalog;
             break;
           }
-          const def = await this.fetchDefaultModel(Math.min(2_000, Math.max(250, remaining())));
+          const def = await this.fetchDefaultModel(Math.min(2_000, Math.max(250, remaining())), activeDir);
           if (this.generation !== gen) {
             catalog.settled = false;
             lastCatalog = catalog;
             break;
           }
           catalog = this.applyDefaultModel(catalog, def);
-          this.catalogCache = { gen, catalog };
-          this.catalogRetry = undefined;
+          // 404 回退结果不得写入失效请求目录的缓存键，避免目录重建后继续命中旧的默认目录。
+          const storeKey = dirFallbackTried ? '' : cacheKey;
+          this.writeCatalogCache(storeKey, gen, catalog);
+          this.catalogRetryByDir.delete(storeKey);
           return catalog;
         }
       }
@@ -687,14 +798,16 @@ export class OpencodeServerHost {
     let best: OpencodeCatalog = lastCatalog ?? { models: [], defaults: {} };
     best.settled = false;
     if (best.models.length > 0 && remaining() > 0 && this.generation === gen) {
-      const def = await this.fetchDefaultModel(Math.min(1_000, Math.max(250, remaining())));
+      const def = await this.fetchDefaultModel(Math.min(1_000, Math.max(250, remaining())), activeDir);
       if (this.generation === gen) best = this.applyDefaultModel(best, def);
     }
     // 有残缺目录时不贴 error（UI 仍可展示已有模型）；空目录才把最后一次失败原因透出。
     if (!best.models.length && lastError) best.error = lastError;
     // **不降级**：已就绪的旧缓存不能被本次 503/网络失败的空结果覆盖 —— 否则目录事件
     // 触发的 refresh 会把 442 条打成空目录，并让后续 10s 全吃这份空错误。
-    const prev = this.catalogCache?.gen === gen ? this.catalogCache.catalog : undefined;
+    const storeKey = dirFallbackTried ? '' : cacheKey;
+    const prevEntry = this.catalogCacheByDir.get(storeKey);
+    const prev = prevEntry?.gen === gen ? prevEntry.catalog : undefined;
     // 代次已变（server 崩溃/重启）：本次结果不属于新代次，不写缓存/节流；有旧目录则
     // 返回旧目录（调用方仍可用），否则返回本次结果。
     if (this.generation !== gen) return prev ?? best;
@@ -706,8 +819,8 @@ export class OpencodeServerHost {
       });
       return prev;
     }
-    this.catalogCache = { gen, catalog: best };
-    this.catalogRetry = { gen, at: Date.now() };
+    this.writeCatalogCache(storeKey, gen, best);
+    this.catalogRetryByDir.set(storeKey, { gen, at: Date.now() });
     log.warn('host.opencode', 'model catalog not settled within budget — serving partial catalog', {
       url: this.baseUrl,
       models: best.models.length,
@@ -717,13 +830,70 @@ export class OpencodeServerHost {
     return best;
   }
 
+  private writeCatalogCache(cacheKey: string, gen: number, catalog: OpencodeCatalog): void {
+    for (const [k, v] of this.catalogCacheByDir) {
+      if (v.gen !== gen) this.catalogCacheByDir.delete(k);
+    }
+    if (this.catalogCacheByDir.size >= 16 && !this.catalogCacheByDir.has(cacheKey)) {
+      const oldest = this.catalogCacheByDir.keys().next().value;
+      if (oldest !== undefined) this.catalogCacheByDir.delete(oldest);
+    }
+    this.catalogCacheByDir.set(cacheKey, { gen, catalog });
+  }
+
+  /**
+   * 拉取 `/api/integration` 只读连接快照（严格白名单投影，不含任何密钥值）。
+   * 默认不单独冷启动 server；仅当服务已运行（或调用方显式 `startIfStopped`）时查询。
+   */
+  async fetchIntegrations(opts?: {
+    directory?: string;
+    startIfStopped?: boolean;
+    timeoutMs?: number;
+  }): Promise<OpencodeIntegrationsSnapshot> {
+    if (!this.running) {
+      if (opts?.startIfStopped) await this.ensure();
+      else return { integrations: [] };
+    }
+    const timeoutMs = opts?.timeoutMs ?? 4_000;
+    const runFetch = (dir: string | undefined) =>
+      opencodeFetchWithTimeoutBody(
+        `${this.baseUrl}${OC_V2_ROUTES.integrations}`,
+        { headers: this.headers(dir) },
+        timeoutMs,
+      );
+    const activeDir = this.catalogDirectory(opts?.directory);
+    let fetched: { res: Response; text: string };
+    try {
+      fetched = await runFetch(activeDir);
+      if (fetched.res.status === 404 && activeDir !== undefined) {
+        fetched = await runFetch(undefined);
+      }
+    } catch (err) {
+      return { integrations: [], error: err instanceof Error ? err.message : String(err) };
+    }
+    const { res, text: raw } = fetched;
+    if (!res.ok) return { integrations: [], error: `GET ${OC_V2_ROUTES.integrations} → ${res.status}` };
+    if (looksLikeHtml(raw)) {
+      return {
+        integrations: [],
+        error: `GET ${OC_V2_ROUTES.integrations} 返回 HTML（协议不符：需要 opencode v2 的 /api 面）`,
+      };
+    }
+    const integrations = parseOpencodeIntegrationsJson(raw);
+    if (!integrations) {
+      return { integrations: [], error: `GET ${OC_V2_ROUTES.integrations} parse error` };
+    }
+    return { integrations };
+  }
+
   private async fetchDefaultModel(
     timeoutMs: number,
+    directory?: string,
   ): Promise<{ providerID: string; modelID: string; slug: string } | undefined> {
     try {
       const { res, text: raw } = await opencodeFetchWithTimeoutBody(
         `${this.baseUrl}${OC_V2_ROUTES.modelDefault}`,
-        { headers: this.headers() },
+        { headers: this.headers(directory) },
         timeoutMs,
       );
       if (!res.ok || looksLikeHtml(raw)) return undefined;
@@ -757,11 +927,12 @@ export class OpencodeServerHost {
     providers: string,
     prevProviders: string | undefined,
     remainingMs: number,
+    directory?: string,
   ): Promise<boolean> {
     // 首次采样（无前值）稳定性必然不通过；此时不必花预算探测插件表（插件端点
     // 最坏 5s，叠在 503 重试上会把聚合 RPC 预算吃穿）。
     if (prevProviders === undefined) return false;
-    const plugins = await this.pluginRegistryNonEmpty(Math.min(5_000, Math.max(250, remainingMs)));
+    const plugins = await this.pluginRegistryNonEmpty(Math.min(5_000, Math.max(250, remainingMs)), directory);
     if (plugins === false) return false; // 明确未激活
     // plugins === true（已激活）或 undefined（端点不可得，降级）→ 再看稳定性。
     // 稳定性兜底覆盖「插件表因别的原因非空、但目录仍在长」的残余窗口。
@@ -772,11 +943,11 @@ export class OpencodeServerHost {
    * `GET /api/plugin` 是否返回非空登记表。
    *   true = 非空；false = 明确为空；undefined = 不可得（端点缺失/请求失败/非 JSON）。
    */
-  private async pluginRegistryNonEmpty(timeoutMs = 5_000): Promise<boolean | undefined> {
+  private async pluginRegistryNonEmpty(timeoutMs = 5_000, directory?: string): Promise<boolean | undefined> {
     try {
       const { res, text: raw } = await opencodeFetchWithTimeoutBody(
         `${this.baseUrl}${OC_V2_ROUTES.plugins}`,
-        { headers: this.headers() },
+        { headers: this.headers(directory) },
         timeoutMs,
       );
       if (!res.ok) return undefined;
@@ -791,11 +962,15 @@ export class OpencodeServerHost {
 
   /**
    * 起父死看门狗（崩溃保护）。**fail-open**：身份读不到 / spawn 抛错 / 看门狗
-   * 自己挂掉，一律只降级日志，绝不影响 serve（R-07）。
+   * 自己挂掉，一律只降级日志，绝不影响 serve（R-07）；异常退出时按有界退避重建。
    */
-  private attachWatchdog(child: ChildProcess): void {
+  private attachWatchdog(child: ChildProcess, retryCount = 0): void {
     const serverPid = child.pid;
     if (!serverPid) return;
+    if (this.watchdogRespawnTimer) {
+      clearTimeout(this.watchdogRespawnTimer);
+      this.watchdogRespawnTimer = undefined;
+    }
     const resolveWatchdogIdentity = async (): Promise<string | undefined> => {
       const first = await identity(serverPid);
       if (first) return first;
@@ -820,15 +995,36 @@ export class OpencodeServerHost {
           return;
         }
         this.watchdog = wd;
+        const startedAt = Date.now();
+        let stderrTail = '';
+        wd.stderr?.on?.('data', (chunk: Buffer | string) => {
+          stderrTail = (stderrTail + String(chunk)).slice(-512);
+        });
         wd.once('error', () => {
           if (this.watchdog !== wd) return; // 已主动收尾/换代：不是「保护失效」
           this.watchdog = undefined;
           log.error('host.opencode', 'parent watchdog unavailable; crash protection degraded');
         });
-        wd.once('exit', () => {
+        wd.once('exit', (code, signal) => {
           if (this.watchdog !== wd) return; // 正常 EOF 收尾（endWatchdog 主动放行）
           this.watchdog = undefined;
-          if (this.child) log.warn('host.opencode', 'parent watchdog exited; crash protection lost');
+          if (this.child !== child || !child.pid) return;
+          const nextAttempt = Date.now() - startedAt >= WATCHDOG_HEALTHY_UPTIME_MS ? 0 : retryCount;
+          const delayMs = WATCHDOG_RESPAWN_BACKOFF_MS[nextAttempt];
+          log.warn('host.opencode', 'parent watchdog exited; crash protection lost', {
+            code: code ?? undefined,
+            signal: signal ?? undefined,
+            stderr: stderrTail.trim() || undefined,
+            attempt: nextAttempt + 1,
+            willRetry: delayMs !== undefined,
+          });
+          if (delayMs === undefined) return;
+          this.watchdogRespawnTimer = setTimeout(() => {
+            this.watchdogRespawnTimer = undefined;
+            if (this.child !== child || !child.pid || this.watchdog) return;
+            this.attachWatchdog(child, nextAttempt + 1);
+          }, delayMs);
+          this.watchdogRespawnTimer.unref?.();
         });
       })
       .catch(() => {
@@ -841,6 +1037,10 @@ export class OpencodeServerHost {
    * 绝不主动 SIGTERM/SIGKILL 看门狗 —— 那会在 serve 之后立刻新造孤儿（R-06）。
    */
   private endWatchdog(reason: string): void {
+    if (this.watchdogRespawnTimer) {
+      clearTimeout(this.watchdogRespawnTimer);
+      this.watchdogRespawnTimer = undefined;
+    }
     const wd = this.watchdog;
     this.watchdog = undefined;
     if (!wd) return;
@@ -883,6 +1083,9 @@ export class OpencodeServerHost {
     this.child = undefined;
     this.baseUrl = '';
     this.generation++;
+    this.catalogCacheByDir.clear();
+    this.catalogRetryByDir.clear();
+    this.globalFormOwners.clear();
 
     if (child) {
       // 主动停机也通知监听者（后续 child exit 事件因 child 已换不会重复
@@ -957,12 +1160,13 @@ function normalizeCatalog(body: Json): OpencodeCatalog {
     const efforts = variants.map((v) => String(v.id ?? '')).filter(Boolean);
 
     // 定价：v2 是分档数组，取**首档**（无 tier 的基础档）作展示价；
-    // 全 0 且 provider 为本地自定义时按「未定价」抹成 undefined（同 v1 口径）。
+    // 非内置 opencode 的本地/自定义 provider 全 0 时按「未定价」抹成 undefined，
+    // 内置 `opencode` 保留 0/0 让免费 zen 模型兜底判据可识别。
     const cost = Array.isArray(m.cost) ? (m.cost as Json[]) : [];
     const base = (cost.find((c) => !c.tier) ?? cost[0] ?? {}) as Json;
     const costInput = numOr(base.input);
     const costOutput = numOr(base.output);
-    const unpriced = costInput === 0 && costOutput === 0;
+    const unpriced = providerID !== 'opencode' && costInput === 0 && costOutput === 0;
 
     models.push({
       slug: `${providerID}/${modelID}`,

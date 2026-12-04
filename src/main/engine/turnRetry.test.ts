@@ -209,6 +209,61 @@ describe('turnRetry 显式瞬时声明（⑤.2）', () => {
     expect(classifyTurnError('provider', 'unexpected upstream state').retryable).toBe(true);
     expect(classifyTurnError('client', 'unexpected local state').retryable).toBe(false);
   });
+
+  it('OpenCode v2 认证/订阅/预算/路由终态错误码不触发盲重试，瞬时错误码与常规上游波动保持可重试', () => {
+    const terminalCodes = [
+      'provider.auth',
+      'provider.no-route',
+      'provider.unknown',
+      'provider.unsupported-operation',
+      'provider.invalid-request',
+      'provider.chatgpt-limit',
+      'provider.go-limit',
+      'provider.free-limit',
+      'provider.budget-limit',
+      'provider.model-budget-limit',
+      'provider.quota',
+      'provider.content-filter',
+      'permission.rejected',
+    ];
+    for (const code of terminalCodes) {
+      expect(classifyTurnError('provider', '上游返回错误，请稍后再试', { code })).toEqual({
+        retryable: false,
+        reason: 'not-retryable',
+      });
+    }
+
+    expect(classifyTurnError('provider', 'Rate limit exceeded', { code: 'provider.rate-limit' })).toEqual({
+      retryable: true,
+      reason: 'provider-transient',
+    });
+    expect(
+      classifyTurnError('provider', 'Model unavailable, please retry', { code: 'provider.transport' }),
+    ).toEqual({
+      retryable: true,
+      reason: 'provider-transient',
+    });
+    expect(classifyTurnError('provider', 'ChatGPT service unavailable, try again')).toEqual({
+      retryable: true,
+      reason: 'provider-transient',
+    });
+  });
+
+  it('OpenCode v2 OAuth/订阅终态英文兜底短语即使无结构化 code 也不触发盲重试', () => {
+    const fatalMessages = [
+      'Organization spend limit exceeded for this period',
+      "Token sharing doesn't support requested endpoint",
+      "Token sharing isn't available for this account",
+      'This ChatGPT connection is no longer valid. Reconnect to ChatGPT.',
+      'Model unavailable: openai/gpt-5',
+    ];
+    for (const msg of fatalMessages) {
+      expect(classifyTurnError('provider', msg)).toEqual({
+        retryable: false,
+        reason: 'not-retryable',
+      });
+    }
+  });
 });
 
 

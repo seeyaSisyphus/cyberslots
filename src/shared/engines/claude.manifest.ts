@@ -20,7 +20,7 @@ export const CLAUDE_MANIFEST = {
   modelSwitchEffect: 'hot',
   modelCatalogSource: 'claude-aliases',
   effortStrategy: 'claude-static',
-  effortControl: 'pill-direct',
+  effortControl: 'pill-follow-default',
   defaultEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   usesClaudeModelLabels: true,
   stripsModelPrefix: true,

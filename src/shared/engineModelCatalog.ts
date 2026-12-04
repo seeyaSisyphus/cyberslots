@@ -175,7 +175,11 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
   const source = engineManifest(engine)?.modelCatalogSource;
   if (!source) return '';
   const defaults: Record<EngineModelCatalogSource, () => string> = {
-    'codex-config': () => snap?.codex.model ?? snap?.codex.catalogModels?.[0]?.slug ?? '',
+    'codex-config': () =>
+      snap?.codex.model ||
+      snap?.codex.catalogModels?.find((m) => m.isDefault)?.slug ||
+      snap?.codex.catalogModels?.[0]?.slug ||
+      '',
     'kimi-catalog': () => snap?.kimi.defaultModel ?? enumerateEngineModelOptions(engine, src)[0]?.value ?? '',
     'omp-catalog': () => {
       const hidden = new Set(hiddenModelSlugs(src.settings, engine));
@@ -258,7 +262,7 @@ export function engineModelDefaultEffort(engine: EngineId, modelId: string, src:
         (e): e is string => !!e && efforts.includes(e),
       ) ?? efforts[efforts.length - 1];
     },
-    'claude-aliases': () => 'max',
+    'claude-aliases': () => 'high',
     'kimi-catalog': () => {
       const entry = (snap?.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === modelId);
       const efforts = entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : [];
@@ -404,7 +408,7 @@ const THINKING_FALLBACK_BY_SOURCE: Record<
   'opencode-catalog': catalogThinkingRule(1, false),
   'dsh-catalog': catalogThinkingRule(1, false),
   'antigravity-probe': catalogThinkingRule(1, false),
-  'claude-aliases': () => ({ efforts: CLAUDE_EFFORTS, defaultEffort: 'max' }),
+  'claude-aliases': () => ({ efforts: CLAUDE_EFFORTS }),
   'omp-catalog': (fb) => {
     const efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;
     return { efforts, defaultEffort: fb?.defaultEffort ?? efforts[efforts.length - 1] };

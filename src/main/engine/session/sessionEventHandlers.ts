@@ -405,13 +405,19 @@ function applyTurnEndedEvent(
       .then(() => host.changes.scanTurnEnd(s.meta.id, s.meta.cwd))
       .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
   );
-  host.notifyBuiltinMcpTurnEnded(s.meta.id);
   host.observeAgyRecovery(sessionId, nextEvent);
   const retrying = deps.hasActiveRetry(sessionId);
   const accountRecovering =
     nextEvent.stopReason === 'error' &&
     nextEvent.userStopped !== true &&
     host.hasPendingAccountRecovery?.(sessionId) === true;
+  // 自动重试、账号故障切换、或后台任务延后收口（deferCompletion）时，当前任务并未真正结束：
+  // 不得提前触发 notifyBuiltinMcpTurnEnded 回收内置浏览器 agent 标签页；待终态或 onDeferredRealized 再收口。
+  const keepMcpTurnAlive =
+    nextEvent.userStopped !== true && (retrying || accountRecovering || deferCompletion);
+  if (!keepMcpTurnAlive) {
+    host.notifyBuiltinMcpTurnEnded(s.meta.id);
+  }
   const epoch = eventEpoch;
   let settledPrimaryCommandId: string | undefined;
   if ((retrying || accountRecovering) && nextEvent.userStopped !== true) {

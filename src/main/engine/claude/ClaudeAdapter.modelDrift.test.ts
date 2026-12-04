@@ -25,8 +25,16 @@ import { createFakeClaudeSession } from '../../../../test/helpers/engineCompatib
 
 type Priv = { handleLine(line: string): void };
 
-function make(defs: ResolvedSubagentDef[], takeovers?: string[]): { adapter: ClaudeAdapter; events: EngineEvent[]; priv: Priv } {
-  const session = createFakeClaudeSession({ subagentRoles: defs, builtinAgentTakeovers: takeovers });
+function make(
+  defs: ResolvedSubagentDef[],
+  takeovers?: string[],
+  modelId?: string,
+): { adapter: ClaudeAdapter; events: EngineEvent[]; priv: Priv } {
+  const session = createFakeClaudeSession({
+    subagentRoles: defs,
+    builtinAgentTakeovers: takeovers,
+    ...(modelId ? { modelId } : {}),
+  });
   return {
     adapter: session.adapter,
     events: session.events,
@@ -134,5 +142,90 @@ describe('ClaudeAdapter 子代理模型漂移审计', () => {
       expect.objectContaining({ actual: 'third-model' }),
     );
     void adapter.dispose();
+  });
+
+  it('官方订阅无重定向 env：裸家族别名（sonnet/opus）匹配官方完整模型 ID 不误报，跨家族或第三方改写仍报漂移', () => {
+    // 桩中仅 haiku 映射为 mapped-haiku；sonnet/opus/default 无重定向 env（expected === intent）
+    const okSonnet = make([role('sonnet')]);
+    openCard(okSonnet.priv, 'explorer');
+    forwardedModel(okSonnet.priv, 'claude-sonnet-4-6');
+    expect(audit.record).not.toHaveBeenCalled();
+    void okSonnet.adapter.dispose();
+
+    const okBedrock = make([role('opus')]);
+    openCard(okBedrock.priv, 'explorer');
+    forwardedModel(okBedrock.priv, 'anthropic.claude-opus-4-6-v1:0');
+    expect(audit.record).not.toHaveBeenCalled();
+    void okBedrock.adapter.dispose();
+
+    // 跨家族仍报漂移（配 sonnet，引擎回报 haiku）
+    const crossFamily = make([role('sonnet')]);
+    openCard(crossFamily.priv, 'explorer');
+    forwardedModel(crossFamily.priv, 'claude-haiku-4-5-20251001');
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    expect(audit.record).toHaveBeenLastCalledWith(
+      'claude',
+      'model-drift',
+      expect.stringContaining('claude-haiku-4-5-20251001'),
+      expect.objectContaining({ intent: 'sonnet', actual: 'claude-haiku-4-5-20251001' }),
+    );
+    void crossFamily.adapter.dispose();
+
+    // 第三方改写仍报漂移（配 sonnet，回报非官方模型）
+    audit.record.mockClear();
+    const thirdParty = make([role('sonnet')]);
+    openCard(thirdParty.priv, 'explorer');
+    forwardedModel(thirdParty.priv, 'deepseek-v4-pro');
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    void thirdParty.adapter.dispose();
+
+    // default 槽位匹配官方 claude-* 模型不误报，改写为第三方模型仍报漂移
+    audit.record.mockClear();
+    const okDefault = make([role('default')]);
+    openCard(okDefault.priv, 'explorer');
+    forwardedModel(okDefault.priv, 'claude-opus-4-6');
+    expect(audit.record).not.toHaveBeenCalled();
+    lateReport(okDefault.priv, 'gpt-4o');
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    void okDefault.adapter.dispose();
+
+    // 带 [1m] 窗口后缀、opusplan、best 等官方别名均不误报；opusplan 回报 haiku 仍报漂移
+    audit.record.mockClear();
+    const ok1m = make([role('sonnet[1m]')]);
+    openCard(ok1m.priv, 'explorer');
+    forwardedModel(ok1m.priv, 'claude-sonnet-4-6');
+    expect(audit.record).not.toHaveBeenCalled();
+    void ok1m.adapter.dispose();
+
+    const okOpusPlan = make([role('opusplan')]);
+    openCard(okOpusPlan.priv, 'explorer');
+    forwardedModel(okOpusPlan.priv, 'claude-sonnet-4-6');
+    expect(audit.record).not.toHaveBeenCalled();
+    lateReport(okOpusPlan.priv, 'claude-haiku-4-5-20251001');
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    void okOpusPlan.adapter.dispose();
+
+    // 主会话同处 default 槽位且已观测到 claude-opus-4-6：子代理配 default 却被劫持为 haiku → 报漂移
+    audit.record.mockClear();
+    const hijackedDefault = make([role('default')]);
+    hijackedDefault.priv.handleLine(
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1', model: 'claude-opus-4-6', tools: [] }),
+    );
+    openCard(hijackedDefault.priv, 'explorer');
+    forwardedModel(hijackedDefault.priv, 'claude-haiku-4-5-20251001');
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    void hijackedDefault.adapter.dispose();
+
+    // 主会话处于非 default 槽（例如 sonnet 网关映射为第三方 deepseek-v3）：
+    // 子代理配 default 却回报 deepseek-v3 时不得误放行，仍须报漂移
+    audit.record.mockClear();
+    const hostNonDefault = make([role('default')], undefined, 'sonnet');
+    hostNonDefault.priv.handleLine(
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 's2', model: 'deepseek-v3', tools: [] }),
+    );
+    openCard(hostNonDefault.priv, 'explorer');
+    forwardedModel(hostNonDefault.priv, 'deepseek-v3');
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    void hostNonDefault.adapter.dispose();
   });
 });

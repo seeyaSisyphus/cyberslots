@@ -1,4 +1,30 @@
+import type { CodexConfigProvider, CodexConfigSnapshot } from '../domain/engine';
 import type { EngineManifest } from './manifest';
+
+/** 返回 Codex 当前生效（`activeProvider ?? 'openai'`）的自定义 provider 条目（未定义自定义项时为 undefined）。 */
+export function codexActiveCustomProvider(
+  c: Pick<CodexConfigSnapshot, 'activeProvider' | 'providers'> | undefined,
+): CodexConfigProvider | undefined {
+  if (!c) return undefined;
+  const effectiveId = c.activeProvider ?? 'openai';
+  return c.providers.find((p) => p.id === effectiveId);
+}
+
+/** Codex 当前生效 provider 是否满足认证就绪条件（单源，供 onboarding / engineConfigs / 设置卡共用）：
+ *  - 命中自定义 provider：须该 provider `hasKey === true`（或上游明确要求 OpenAI 鉴权且已有 `authMode`），
+ *    避免激活缺密钥自定义 provider 被上游 `requiresOpenaiAuth === false` 误放行；
+ *  - 走内置 provider（`openai` / `ollama` 等）：有 `authMode !== 'none'` 或 `requiresOpenaiAuth === false` 即就绪；
+ *  - 未激活的备用 `[model_providers.*]` 不计入已认证。 */
+export function codexSnapshotAuthed(
+  c: Pick<CodexConfigSnapshot, 'activeProvider' | 'providers' | 'authMode' | 'requiresOpenaiAuth'> | undefined,
+): boolean {
+  if (!c) return false;
+  const activeCustom = codexActiveCustomProvider(c);
+  if (activeCustom) {
+    return activeCustom.hasKey || (c.requiresOpenaiAuth !== false && c.authMode !== 'none');
+  }
+  return c.authMode !== 'none' || c.requiresOpenaiAuth === false;
+}
 
 export const CODEX_MANIFEST = {
   id: 'codex',
@@ -54,7 +80,7 @@ export const CODEX_MANIFEST = {
     version: snap.codex.version,
     installed: snap.codex.version !== undefined ? true : undefined,
   }),
-  availableInSnapshot: (snap) => snap.codex?.exists ?? false,
+  availableInSnapshot: (snap) => Boolean(snap.codex?.exists || snap.codex?.version !== undefined),
   onboarding: {
     installCmd: 'npm i -g @openai/codex',
     loginCmd: 'codex login',
@@ -62,9 +88,11 @@ export const CODEX_MANIFEST = {
     readStatus: (snap) => {
       const c = snap.codex;
       const version = c?.version;
-      const hasAuth = !!c && (c.authMode !== 'none' || c.providers.length > 0);
-      if (c?.exists && hasAuth) return { status: 'ready', version };
-      if (c?.exists || version !== undefined || (!!c && c.authMode !== 'none')) {
+      const hasAuth = codexSnapshotAuthed(c);
+      // 官方订阅用户运行 `codex login` 后往往只落盘 auth.json 或写入系统 Keyring，
+      // 并不一定生成 config.toml；只要 CLI 已安装（或 config.toml 存在）且具备认证即可用。
+      if ((c?.exists || version !== undefined) && hasAuth) return { status: 'ready', version };
+      if (c?.exists || version !== undefined || hasAuth) {
         return { status: 'needs-auth', version };
       }
       return { status: 'missing', version };

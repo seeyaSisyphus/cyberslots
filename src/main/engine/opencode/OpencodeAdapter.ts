@@ -86,6 +86,7 @@ import type {
 } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
+import { canonicalPathOf } from '../../util/pathIdentity';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import { ThinkSplitter } from '../thinkSplitter';
 import { compatAudit } from '../compatAudit';
@@ -93,7 +94,7 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { buildSkillExpansionText, readCommandBody, substituteArgs } from '../../slash/slashService';
-import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
+import { sessionIdOf, type OpencodeEventHub, type OpencodeSseEvent } from './OpencodeEventHub';
 import { OC_V2_ROUTES, looksLikeHtml, ocV2SessionRoute } from './opencodeProtocol';
 import { decodeOpencodeInboundSse, type OpencodeDecodedPermissionAsked } from './opencodeWireDecoder';
 import {
@@ -116,8 +117,25 @@ import type { OpencodeV2InjectTransport } from '../codec/opencodeCodec';
 export type OpencodeServerHostLike = Pick<
   OpencodeServerHost,
   'url' | 'gen' | 'headers' | 'onExit' | 'ensure' | 'getCatalog' | 'stop'
->;
+> &
+  Partial<Pick<OpencodeServerHost, 'claimGlobalForm' | 'isGlobalFormOwner' | 'isGlobalFormClaimed'>>;
 export type OpencodeEventHubLike = Pick<OpencodeEventHub, 'subscribe' | 'subscribeDirectory'>;
+
+const fallbackGlobalFormOwners = new WeakMap<OpencodeServerHostLike, Map<string, string>>();
+const loggedDroppedGlobalForms = new Set<string>();
+
+function fallbackOwnersOf(host: OpencodeServerHostLike): Map<string, string> {
+  let map = fallbackGlobalFormOwners.get(host);
+  if (!map) {
+    map = new Map();
+    fallbackGlobalFormOwners.set(host, map);
+  }
+  return map;
+}
+
+function sameOpencodeDir(a: string, b: string): boolean {
+  return isSameWorkspacePath(a, b) || isSameWorkspacePath(canonicalPathOf(a), canonicalPathOf(b));
+}
 
 type Json = Record<string, unknown>;
 
@@ -344,6 +362,30 @@ export class OpencodeAdapter
   }
 
   private static nextKernelSeq = 0;
+  private readonly adapterInstanceId = `opencode-adapter-${++OpencodeAdapter.nextKernelSeq}`;
+
+  private claimGlobalForm(formId: string): boolean {
+    if (this.host.claimGlobalForm) return this.host.claimGlobalForm(formId, this.adapterInstanceId);
+    const map = fallbackOwnersOf(this.host);
+    const existing = map.get(formId);
+    if (existing !== undefined) return existing === this.adapterInstanceId;
+    if (map.size >= 256) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(formId, this.adapterInstanceId);
+    return true;
+  }
+
+  private isGlobalFormOwner(formId: string): boolean {
+    if (this.host.isGlobalFormOwner) return this.host.isGlobalFormOwner(formId, this.adapterInstanceId);
+    return fallbackOwnersOf(this.host).get(formId) === this.adapterInstanceId;
+  }
+
+  private isGlobalFormClaimed(formId: string): boolean {
+    if (this.host.isGlobalFormClaimed) return this.host.isGlobalFormClaimed(formId);
+    return fallbackOwnersOf(this.host).has(formId);
+  }
 
   constructor(
     private readonly opts: OpencodeAdapterOptions,
@@ -518,7 +560,7 @@ export class OpencodeAdapter
     await this.host.ensure(this.opts.subagentConfig, this.currentDirectory);
     this.hostExitUnsub = this.host.onExit(() => this.handleHostExit());
 
-    this.catalog = await this.host.getCatalog();
+    this.catalog = await this.host.getCatalog(false, false, this.currentDirectory);
 
     // 恢复：opencode 会话服务端持久化，GET 验证存在即可续接。
     let sid = '';
@@ -564,7 +606,12 @@ export class OpencodeAdapter
           ? this.entryOf(this.catalog.defaultModel) ?? (!catalogSettled ? { slug: this.catalog.defaultModel } : undefined)
           : undefined) ??
         this.catalog.models.find((m) => this.catalog.defaults?.[m.providerID] === m.modelID);
-      const free = this.catalog.models.find((m) => m.providerID === 'opencode' && (m.costInput ?? 1) === 0);
+      const free =
+        this.catalog.models.find((m) => m.providerID === 'opencode' && m.costInput === 0) ??
+        // 仅用于配置自定义的 `opencode` provider 模型（`Info.default` → `cost: []`）
+        this.catalog.models.find(
+          (m) => m.providerID === 'opencode' && m.costInput === undefined && m.costOutput === undefined,
+        );
       this.modelId = (configuredDefault ?? free ?? this.catalog.models[0])?.slug ?? '';
     } else if (!known && this.modelId && !catalogSettled) {
       // 如实留痕（不阻断启动）：模型未命中且目录残缺 —— 下次 prompt 会重拉目录复核。
@@ -919,6 +966,7 @@ export class OpencodeAdapter
       emitResolved: (state) => this.kernel.applyIntent(questionResolvedEventFromState(state)),
       clearFlows: true,
       onFlowCleared: (_flowId, flow) => {
+        if (flow.sessionId === 'global' && !this.isGlobalFormOwner(flow.formId)) return;
         // 带 message 的 DELETE：question 工具据此返回 ToolFailure（模型可见反馈、继续），
         // 无 message 会让它 `Effect.die(CancelledError)` 直接终结整个步骤。
         // `quiet=true`：这是「用户主动停止」路径，DELETE 失败只留痕（log + 兼容审计），
@@ -995,7 +1043,13 @@ export class OpencodeAdapter
       // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
       // surface → 再次 pause，净效果仍是暂停；terminal 分支则正常恢复）。
       this.turnWatchdog.resume();
-      this.forms.answerStep(step, optionId, noteText);
+      try {
+        this.forms.answerStep(step, optionId, noteText);
+      } catch (err) {
+        // 本地校验拒收时卡片仍在等待用户修正，保持看门狗暂停。
+        this.turnWatchdog.pause();
+        throw err;
+      }
       return;
     }
     // 台账里没有、但形如表单卡：本端没有该表单的字段清单（会话恢复/进程重启后
@@ -1126,7 +1180,7 @@ export class OpencodeAdapter
    *（`OpencodeServerHost.getCatalog` 当前按 server 默认 location），不在本方法的覆盖面。
    */
   private applyDirectoryMove(next: string): void {
-    if (!next || isSameWorkspacePath(next, this.currentDirectory)) return;
+    if (!next || sameOpencodeDir(next, this.currentDirectory)) return;
     const prev = this.currentDirectory;
     this.currentDirectory = next;
     // SessionManager 据此更新 meta.cwd/engineSessionCwd，并重置跨根的变更台账。
@@ -1175,10 +1229,50 @@ export class OpencodeAdapter
       if (String(d.parentID ?? '') === this.sessionID) this.onSse(evt);
       return;
     }
+    if (
+      (evt.type === 'form.created' || evt.type === 'form.replied' || evt.type === 'form.cancelled') &&
+      sessionIdOf(evt) === 'global'
+    ) {
+      if (evt.location?.directory && !sameOpencodeDir(evt.location.directory, this.currentDirectory)) return;
+      const decoded = decodeOpencodeInboundSse(evt, { census: this.dialectCensus });
+      if (decoded.event.kind !== 'form') return;
+      const formEvent = decoded.event.event;
+      if (evt.type === 'form.created') {
+        const formId = formEvent.formId;
+        if (!formId) return;
+        if (!this.turnActive) {
+          queueMicrotask(() => {
+            if (this.isGlobalFormClaimed(formId) || loggedDroppedGlobalForms.has(formId)) return;
+            if (loggedDroppedGlobalForms.size >= 128) loggedDroppedGlobalForms.clear();
+            loggedDroppedGlobalForms.add(formId);
+            log.warn('engine.opencode', 'global form.created dropped (no active turn claimed it)', {
+              formId,
+              sessionId: this.sessionID,
+            });
+          });
+          return;
+        }
+        if (this.opts.unattended) {
+          // 让同目录交互式会话在同步派发内先抢占所有权，无人值守会话仅在无人认领时兜底取消。
+          queueMicrotask(() => {
+            if (this.disposed || !this.turnActive) return;
+            if (!this.claimGlobalForm(formId)) return;
+            this.forms.handleDecodedSse('global', formEvent);
+          });
+          return;
+        }
+        if (!this.claimGlobalForm(formId)) return;
+        this.forms.handleDecodedSse('global', formEvent);
+        return;
+      }
+      if (!this.questions.getFlow(formEvent.formId)) return;
+      this.forms.handleDecodedSse('global', formEvent);
+      return;
+    }
     if (evt.type === 'command.updated') void this.refreshCommands().catch(() => undefined);
     else if (evt.type === 'model.updated' || evt.type === 'provider.updated') {
       void this.host
-        .getCatalog(false, true)
+        .getCatalog(false, true, this.currentDirectory)
         .then((c) => {
           if (this.disposed) return;
           // 只在新目录非空时覆盖：空目录是「location 还没热」的瞬态（见 host.getCatalog），
@@ -1208,7 +1302,7 @@ export class OpencodeAdapter
       return;
     }
     if (this.boundGen !== -1) this.kernel.advanceEpoch();
-    this.catalog = await this.host.getCatalog();
+    this.catalog = await this.host.getCatalog(false, false, this.currentDirectory);
     const res = await this.api(ocV2SessionRoute(this.sessionID));
     if (!res.ok) {
       this.sessionID = await this.createSession();
@@ -1225,7 +1319,7 @@ export class OpencodeAdapter
   /** 重拉目录；**只在结果确有改善时**覆盖并广播（避免用残缺集顶掉已有值）。 */
   private async refreshCatalogIfSettled(): Promise<void> {
     try {
-      const next = await this.host.getCatalog();
+      const next = await this.host.getCatalog(false, false, this.currentDirectory);
       if (this.disposed) return;
       const improved = next.models.length > this.catalog.models.length || next.settled !== false;
       if (!improved || next.models.length === 0) return;

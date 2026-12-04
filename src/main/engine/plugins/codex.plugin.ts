@@ -79,7 +79,7 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
     } = ctx;
     const [
       { spawn },
-      { readCodexConfig },
+      { readCodexConfigAsync },
       { mcpInjectedToolHint },
       { codexDeveloperInstructionsArgs },
       { createRuntimeRecordingProcess },
@@ -98,12 +98,13 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
     ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     let availableModels: string[] = [];
-    const codexCfg = readCodexConfig();
+    const codexCfg = await readCodexConfigAsync();
     const catalog = codexCfg.catalogModels ?? [];
     if (catalog.length) availableModels = catalog.map((m) => m.slug);
     else if (codexCfg.model) availableModels = [codexCfg.model];
     if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
-    const configuredModelId = meta.modelId || codexCfg.model || '';
+    const catalogDefaultModel = catalog.find((m) => m.isDefault)?.slug;
+    const configuredModelId = meta.modelId || codexCfg.model || catalogDefaultModel || '';
     const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
     const toolHint = mcpInjectedToolHint(builtinMcp.hintFlags);
     const mcpOverrideArgs = [

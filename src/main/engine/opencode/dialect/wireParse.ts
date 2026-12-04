@@ -5,6 +5,7 @@
  * 确保主适配层与 host 传输层零 raw wire 直接解构，满足 `raw-wire-outside-dialect` 门禁。
  */
 
+import type { OpencodeIntegrationConnectionView, OpencodeIntegrationEntry } from '@shared/types';
 import { tokensOf } from '../opencodeFrames';
 import type { OpencodeSseEvent } from '../OpencodeEventHub';
 
@@ -69,6 +70,90 @@ export function parseOpencodeDefaultModel(
 export function parseOpencodePluginRegistryRows(raw: string): unknown[] | undefined {
   const body = JSON.parse(raw) as Json;
   return Array.isArray(body.data) ? (body.data as unknown[]) : undefined;
+}
+
+export function parseSafeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseNeedsAuthStatus(raw: unknown): { message: string; url?: string } | undefined {
+  if (!isRecord(raw) || raw.status !== 'needs_auth') return undefined;
+  const message = typeof raw.message === 'string' ? raw.message : '';
+  const url = parseSafeHttpUrl(raw.url);
+  return { message, ...(url ? { url } : {}) };
+}
+
+/**
+ * 白名单解码 `/api/integration`：只保留只读连接元数据（id/label/method/needsAuth），
+ * 严禁复制 metadata、form 或任何潜在凭据字段。
+ */
+export function parseOpencodeIntegrationsJson(raw: string): OpencodeIntegrationEntry[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : isRecord(parsed) && Array.isArray(parsed.data)
+      ? parsed.data
+      : undefined;
+  if (!rows) return undefined;
+
+  const out: OpencodeIntegrationEntry[] = [];
+  for (const item of rows) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) continue;
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+    const methods = Array.isArray(item.methods) ? item.methods : [];
+    const supportsOAuth = methods.some((m) => isRecord(m) && m.type === 'oauth');
+    const rawConns = Array.isArray(item.connections) ? item.connections : [];
+    const connections: OpencodeIntegrationConnectionView[] = [];
+    for (const conn of rawConns) {
+      if (!isRecord(conn)) continue;
+      const needsAuth = parseNeedsAuthStatus(conn.status);
+      if (conn.type === 'credential') {
+        const cid = typeof conn.id === 'string' ? conn.id.trim() : '';
+        if (!cid) continue;
+        const method: 'key' | 'oauth' | 'external' =
+          conn.method === 'oauth' || conn.method === 'external' || conn.method === 'key' ? conn.method : 'key';
+        const label = typeof conn.label === 'string' && conn.label.trim() ? conn.label.trim() : cid;
+        connections.push({ type: 'credential', id: cid, label, method, ...(needsAuth ? { needsAuth } : {}) });
+      } else if (conn.type === 'env') {
+        const envName = typeof conn.name === 'string' ? conn.name.trim() : '';
+        if (!envName) continue;
+        connections.push({ type: 'env', id: envName, label: envName, method: 'env', ...(needsAuth ? { needsAuth } : {}) });
+      }
+    }
+    out.push({ id, name, ...(supportsOAuth ? { supportsOAuth: true } : {}), connections });
+  }
+  return out;
+}
+
+/**
+ * 仅对持久化凭据连接（`type === 'credential'`）生成保序指纹（index 0 为激活凭据）。
+ * 忽略 `env` 与 `needsAuth` 状态，避免瞬态网络/重认证状态触发无限重启。
+ */
+export function opencodeCredentialFingerprint(entries: readonly OpencodeIntegrationEntry[]): string {
+  return entries
+    .map((entry) => ({
+      id: entry.id,
+      creds: entry.connections.filter((c) => c.type === 'credential'),
+    }))
+    .filter((item) => item.creds.length > 0)
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((item) => `${item.id}=${item.creds.map((c) => `${c.id}:${c.method}`).join(',')}`)
+    .join('|');
 }
 
 export function parseOpencodeSsePayload(data: string): OpencodeSseEvent | undefined {

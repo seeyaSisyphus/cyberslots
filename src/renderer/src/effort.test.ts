@@ -231,5 +231,23 @@ describe('resolveEffectiveEffort — ACP 引擎档位', () => {
     expect(r?.value).toBe('low');
     expect(resolveEffectiveEffort(ompCtx({ engine: 'antigravity', activeModel: 'unknown', antigravityModels: [] }))).toBeUndefined();
   });
+});
 
+describe('resolveEffectiveEffort — claude-static 官方订阅默认档位', () => {
+  it('未显选时跟随 CLI 默认（explicit=false，预览展示 high），避免官方订阅默认强拉 max', () => {
+    const r = resolveEffectiveEffort(ompCtx({ engine: 'claude', activeModel: 'default' }));
+    expect(r).toMatchObject({
+      value: 'high',
+      options: ['low', 'medium', 'high', 'xhigh', 'max'],
+      explicit: false,
+    });
+  });
+
+  it('用户显式选档（如 max / low）时精确生效（explicit=true）；非法值回退跟随默认', () => {
+    const pinned = resolveEffectiveEffort(ompCtx({ engine: 'claude', activeModel: 'opus', override: 'max' }));
+    expect(pinned).toMatchObject({ value: 'max', explicit: true });
+
+    const invalid = resolveEffectiveEffort(ompCtx({ engine: 'claude', activeModel: 'sonnet', override: 'bogus' }));
+    expect(invalid).toMatchObject({ value: 'high', explicit: false });
+  });
 });

@@ -2,20 +2,41 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { EngineStartError } from '../engineError';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
 import { codexSpawnEnv, type CodexSpawnSpec } from './resolveCodex';
 
 /** 同步 spawn 失败也走同一归因；异步 ChildProcess 'error' 由适配器调用下方工厂。 */
-export function spawnCodexProcess(spec: CodexSpawnSpec, cwd: string): ChildProcessWithoutNullStreams {
+export function spawnCodexProcess(
+  spec: CodexSpawnSpec,
+  cwd: string,
+  extraEnv?: NodeJS.ProcessEnv,
+): ChildProcessWithoutNullStreams {
   try {
-    return spawn(spec.command, spec.args, {
+    const baseEnv = codexSpawnEnv(spec.managedRoot, spec.command);
+    const child = spawn(spec.command, spec.args, {
       cwd,
       shell: spec.shell ?? false,
-      env: codexSpawnEnv(spec.managedRoot, spec.command),
+      env: extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     });
+    if (child.pid && process.platform === 'darwin') {
+      registerDarwinManagedChild({
+        pid: child.pid,
+        pathHint: managedChildPathHint(spec.command, spec.args, 'codex'),
+        kind: 'codex-app-server',
+      });
+      const pid = child.pid;
+      child.once('exit', () => unregisterDarwinManagedChild(pid));
+      child.once('error', () => unregisterDarwinManagedChild(pid));
+    }
+    return child;
   } catch (err) {
     throw codexSpawnError(err, spec.command, spec.args);
   }

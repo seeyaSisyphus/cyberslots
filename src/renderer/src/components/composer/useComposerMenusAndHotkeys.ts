@@ -80,6 +80,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
         current: uiModels?.current || m.modelId || '',
         runtimeAvailable: uiModels?.available ?? [],
         codexSlugs: s.codexCatalog.map((c) => c.slug),
+        codexDefaultModel: s.codexDefaultModel || s.codexCatalog.find((c) => c.isDefault)?.slug,
         ompCatalog: s.ompCatalog,
         opencodeCatalog: s.opencodeCatalog,
         piModels: s.piModels,

@@ -106,8 +106,8 @@ describe('engine.settingsCatalog — claude 别名映射投影', () => {
     const catalog = (await makeRpc().handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
 
     expect(catalog.claude?.defaultModelId).toBe('default');
-    expect(catalog.claude?.defaultEffort).toBe('max');
-    expect(catalog.claude?.models.find((m) => m.value === 'opus')?.defaultEffort).toBe('max');
+    expect(catalog.claude?.defaultEffort).toBe('high');
+    expect(catalog.claude?.models.find((m) => m.value === 'opus')?.defaultEffort).toBe('high');
 
     expect(catalog.opencode?.defaultModelId).toBe('prov/y');
     expect(catalog.opencode?.defaultEffort).toBe('high');

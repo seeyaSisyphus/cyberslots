@@ -69,6 +69,8 @@ export const OC_V2_ROUTES = {
    * 该端点**不** await activation（否则读不到空表），故可安全轮询、无挂起风险。
    */
   plugins: `${OC_V2_API}/plugin`,
+  /** 集成与连接状态（不含密钥；用于只读展示 OAuth/Key 连接与检测外部凭据变更）。 */
+  integrations: `${OC_V2_API}/integration`,
   /** 命令清单。 */
   commands: `${OC_V2_API}/command`,
   /** 技能清单。 */

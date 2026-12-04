@@ -10,6 +10,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import { log } from '../../log/logger';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 
 export interface AcpProcessExitInfo {
@@ -65,6 +70,13 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
+  if (child.pid && process.platform === 'darwin') {
+    registerDarwinManagedChild({
+      pid: child.pid,
+      pathHint: managedChildPathHint(options.command, options.args, 'acp'),
+      kind: 'acp',
+    });
+  }
   const stderrTail: string[] = [];
   const maxStderrLines = options.stderrTailLines ?? DEFAULT_STDERR_TAIL_LINES;
   let disposed = false;
@@ -95,6 +107,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
   const notifyExit = (info: AcpProcessExitInfo): void => {
     if (exited) return;
     exited = true;
+    if (child.pid) unregisterDarwinManagedChild(child.pid);
     options.onExit?.(info);
   };
 

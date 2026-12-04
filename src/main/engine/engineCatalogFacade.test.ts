@@ -85,29 +85,49 @@ describe('engineCatalogFacade', () => {
     vi.useRealTimers();
   });
 
-  it('caches engine config snapshot for 60s, coalesces concurrent reads, and respects force', async () => {
-    const { loadEngineConfigsSnap, listAvailableEngines } = await import('./engineCatalogFacade');
+  it('caches engine config snapshot for 60s, coalesces non-force reads, lets force bypass in-flight non-force without stale overwrite, and forwards refresh', async () => {
+    const { loadEngineConfigsSnap, listAvailableEngines, getEngineSettingsCatalog, invalidateEngineSettingsCatalog } =
+      await import('./engineCatalogFacade');
     const settings = makeSettingsStore();
 
-    let resolveFirst!: (v: EngineConfigsSnapshot) => void;
-    mockReadEngineConfigs.mockImplementationOnce(
-      () =>
-        new Promise<EngineConfigsSnapshot>((r) => {
-          resolveFirst = r;
-        }),
-    );
+    // 1) 同阶并发 non-force 读取单飞合流
+    const firstDeferred = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs.mockImplementationOnce(() => firstDeferred.promise);
 
-    const p1 = loadEngineConfigsSnap(false, settings);
-    const p2 = loadEngineConfigsSnap(true, settings);
-    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
-    resolveFirst(makeSnapshot());
-    await Promise.all([p1, p2]);
-
-    await loadEngineConfigsSnap(false, settings);
+    const p1a = loadEngineConfigsSnap(false, settings);
+    const p1b = loadEngineConfigsSnap(false, settings);
     expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
 
-    await loadEngineConfigsSnap(true, settings);
+    // 2) 在途 non-force 时到来 force=true 不得被旧读取吞掉，且先落地后旧请求迟到不得倒灌缓存
+    const forcedSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: {
+        ...makeSnapshot().codex,
+        authMode: 'chatgpt',
+        catalogModels: [{ slug: 'gpt-5.5', displayName: 'GPT-5.5', efforts: ['high'], isDefault: true }],
+      },
+    });
+    mockReadEngineConfigs.mockResolvedValueOnce(forcedSnap);
+    const pForce = loadEngineConfigsSnap(true, settings);
     expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2);
+    expect(mockReadEngineConfigs).toHaveBeenLastCalledWith(expect.objectContaining({ force: true }));
+    expect(await pForce).toBe(forcedSnap);
+
+    // 旧 non-force 迟到落地，不得覆盖刚刚写入的 forcedSnap
+    firstDeferred.resolve(makeSnapshot());
+    await Promise.all([p1a, p1b]);
+    expect(await loadEngineConfigsSnap(false, settings)).toBe(forcedSnap);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2);
+
+    // 3) 手机端显式 { refresh: true } 必须透传 force: true 刷新 Codex 快照
+    await getEngineSettingsCatalog({ settings }, { refresh: true });
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(3);
+    expect(mockReadEngineConfigs).toHaveBeenLastCalledWith(expect.objectContaining({ force: true }));
+
+    // 4) invalidateEngineSettingsCatalog 同时作废 enginesCache
+    invalidateEngineSettingsCatalog();
+    await loadEngineConfigsSnap(false, settings);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(4);
 
     const avail = await listAvailableEngines(false, settings);
     expect(avail.map((a) => a.id)).toEqual(settings.get().engineOrder);
@@ -341,5 +361,36 @@ describe('engineCatalogFacade', () => {
         label: 'DeepSeek Chat',
       },
     ]);
+  });
+
+  it('isolates in-flight engine snapshot loads across invalidateEngineSettingsCatalog so post-invalidation reads never join stale snaps', async () => {
+    const { invalidateEngineSettingsCatalog, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+
+    const staleSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, authMode: 'none' },
+    });
+    const freshSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, authMode: 'chatgpt' },
+    });
+    const staleDeferred = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs.mockImplementationOnce(() => staleDeferred.promise);
+    mockReadEngineConfigs.mockResolvedValueOnce(freshSnap);
+
+    // 即使在途请求本身是 force=true，作废后也必须被隔离，不得被新请求合流
+    const oldLoad = loadEngineConfigsSnap(true, settings);
+    invalidateEngineSettingsCatalog();
+
+    const freshLoad = await loadEngineConfigsSnap(false, settings);
+    expect(freshLoad.codex.authMode).toBe('chatgpt');
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2);
+
+    // 旧在途迟到落地不得覆写新缓存
+    staleDeferred.resolve(staleSnap);
+    await oldLoad;
+    const cachedAfter = await loadEngineConfigsSnap(false, settings);
+    expect(cachedAfter.codex.authMode).toBe('chatgpt');
   });
 });

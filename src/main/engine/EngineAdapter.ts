@@ -335,6 +335,12 @@ export interface SteerBoundaryNotifying {
 export interface DialectCensusAware {
   getDialectCensus(): DialectCensusSnapshot;
 }
+
+/** 会话级思考档位覆盖同步 facet（契约 486）：用户在会话层面变更或清回「跟随默认」时
+ *  即时通知常驻适配器同步其本地档位缓存，使「清除覆盖」与内部无参 prompt（重试/压缩/队列）解耦。 */
+export interface EffortSyncable {
+  setEffort(effort: string | undefined): void;
+}
 export type EngineAdapterFacets = Partial<
   CancelableEngineRetry &
     SubagentConfigurable &
@@ -357,7 +363,8 @@ export type EngineAdapterFacets = Partial<
     Continuable &
     PromptPreparable &
     SteerBoundaryNotifying &
-    DialectCensusAware
+    DialectCensusAware &
+    EffortSyncable
 >;
 /** 宿主持有的适配器完整句柄（核心必选面 + 可选能力 facets）。 */
 export type FacetedEngineAdapter = EngineAdapter & EngineAdapterFacets;
@@ -471,4 +478,8 @@ export function asSteerBoundaryNotifying(adapter: FacetedEngineAdapter | undefin
 
 export function asDialectCensusAware(adapter: FacetedEngineAdapter | undefined): DialectCensusAware | undefined {
   return hasMethod(adapter, 'getDialectCensus') ? adapter : undefined;
+}
+
+export function asEffortSyncable(adapter: FacetedEngineAdapter | undefined): EffortSyncable | undefined {
+  return hasMethod(adapter, 'setEffort') ? adapter : undefined;
 }

@@ -357,6 +357,7 @@ export function useComposerBarLayout(
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const overrideEffort = useChatStore((s) => s.efforts[sessionId]);
   const cfgDefaultEffort = useChatStore((s) => s.codexDefaultEffort);
+  const codexDefaultModel = useChatStore((s) => s.codexDefaultModel);
 
   const perm = usePermissionModes(sessionId);
   const races = useRaceStore((s) => s.races);
@@ -367,6 +368,7 @@ export function useComposerBarLayout(
     current: uiModels?.current || meta?.modelId || '',
     runtimeAvailable: uiModels?.available ?? [],
     codexSlugs: catalog.map((c) => c.slug),
+    codexDefaultModel: codexDefaultModel || catalog.find((c) => c.isDefault)?.slug,
     ompCatalog,
     opencodeCatalog: ocCatalog,
     piModels,

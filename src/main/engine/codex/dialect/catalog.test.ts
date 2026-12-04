@@ -104,4 +104,30 @@ describe('codex dialect catalog and unified inbound decoder', () => {
     expect(delta.intents).toEqual([{ kind: 'text.delta', turnId: 2, text: 'ok' }]);
     expect(delta.issues).toEqual([]);
   });
+
+  it('safe-ignores official ChatGPT / OpenAI app-server v2 telemetry notifications without unknown drift', () => {
+    const officialMethods = [
+      'account/updated',
+      'account/login/completed',
+      'thread/name/updated',
+      'thread/compacted',
+      'item/fileChange/patchUpdated',
+      'item/mcpToolCall/progress',
+      'item/autoApprovalReview/started',
+      'item/autoApprovalReview/completed',
+      'model/rerouted',
+      'turn/moderationMetadata',
+      'guardianWarning',
+      'hook/started',
+      'hook/completed',
+    ] as const;
+    for (const method of officialMethods) {
+      expect(CODEX_NOTIFICATION_CATALOG.isIgnored(method), method).toBe(true);
+      const out = decodeCodexInboundNotification(method, {}, { turnId: 1 });
+      expect(out.notification).toMatchObject({ kind: 'ignored', method });
+      expect(out.result.issues).toMatchObject([
+        { kind: 'safe-ignore', engine: 'codex', detail: `notification:${method}`, severity: 'info' },
+      ]);
+    }
+  });
 });

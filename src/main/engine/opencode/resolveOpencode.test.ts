@@ -14,7 +14,7 @@
 
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, win32 } from 'node:path';
+import { delimiter, dirname, join, resolve, win32 } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -27,6 +27,7 @@ import {
   readOpencodeSnapshot,
   rejectNonV2,
   resolveOpencodeCli,
+  resolveOpencodeConfigPath,
 } from './resolveOpencode';
 
 // 安装形态测试要隔离开发机真实的 npm 全局根；版本解析测试不受影响。
@@ -262,5 +263,58 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
       const snap = readOpencodeSnapshot();
       expect(snap.cliPath).toBe(shimTarget);
     }
+  });
+});
+
+describe('resolveOpencodeConfigPath', () => {
+  it('follows OPENCODE_CONFIG > OPENCODE_CONFIG_DIR > XDG_CONFIG_HOME > ~/.config/opencode precedence and jsonc fallback', () => {
+    const homeDir = join('/tmp', 'oc-home');
+    const customFile = join('/tmp', 'custom-oc', 'my.jsonc');
+    const customDir = join('/tmp', 'oc-dir');
+    const xdgDir = join('/tmp', 'xdg-cfg');
+
+    const explicitFile = resolveOpencodeConfigPath(
+      {
+        OPENCODE_CONFIG: customFile,
+        OPENCODE_CONFIG_DIR: customDir,
+        XDG_CONFIG_HOME: xdgDir,
+      },
+      homeDir,
+      (p) => p === resolve(customFile),
+    );
+    expect(explicitFile).toEqual({ configPath: resolve(customFile), configExists: true });
+
+    const dirJsonc = join(customDir, 'opencode.jsonc');
+    const dirJson = join(customDir, 'opencode.json');
+    const explicitDir = resolveOpencodeConfigPath(
+      {
+        OPENCODE_CONFIG_DIR: customDir,
+        XDG_CONFIG_HOME: xdgDir,
+      },
+      homeDir,
+      (p) => p === dirJsonc,
+    );
+    expect(explicitDir).toEqual({ configPath: dirJsonc, configExists: true });
+
+    const bothExist = resolveOpencodeConfigPath(
+      { OPENCODE_CONFIG_DIR: customDir },
+      homeDir,
+      (p) => p === dirJson || p === dirJsonc,
+    );
+    expect(bothExist).toEqual({ configPath: dirJsonc, configExists: true });
+
+    const xdgJson = join(xdgDir, 'opencode', 'opencode.json');
+    const viaXdg = resolveOpencodeConfigPath(
+      { XDG_CONFIG_HOME: xdgDir },
+      homeDir,
+      (p) => p === xdgJson,
+    );
+    expect(viaXdg).toEqual({ configPath: xdgJson, configExists: true });
+
+    const fallback = resolveOpencodeConfigPath({}, homeDir, () => false);
+    expect(fallback).toEqual({
+      configPath: join(homeDir, '.config', 'opencode', 'opencode.json'),
+      configExists: false,
+    });
   });
 });

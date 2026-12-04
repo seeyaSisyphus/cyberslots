@@ -139,6 +139,7 @@ export class ClaudeResultRouter {
 
     const modelId = this.host.getModelId();
     const resolvedModel = this.host.getResolvedModel();
+    if (modelId && resolvedModel) claudeModelWindows().recordAlias(modelId, resolvedModel);
     const mainBases = new Set(
       [
         modelId === 'custom' ? resolveClaudeCustomModelId() : resolveClaudeActualModelId(modelId),

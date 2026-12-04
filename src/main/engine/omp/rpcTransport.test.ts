@@ -17,8 +17,20 @@ import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ spawn: vi.fn() }));
+const ownership = vi.hoisted(() => ({
+  register: vi.fn(),
+  unregister: vi.fn(),
+}));
 vi.mock('node:child_process', () => ({ spawn: state.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn(), awaitEngineTreeExit: vi.fn(async () => true) }));
+vi.mock('../../platform/processOwnership', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../platform/processOwnership')>();
+  return {
+    ...actual,
+    registerDarwinManagedChild: ownership.register,
+    unregisterDarwinManagedChild: ownership.unregister,
+  };
+});
 
 /** 传输层降级记账户（`ompAudit` 是 rpcTransport 的**唯一**依赖自 resolveOmp 的出口）。 */
 const audit = vi.hoisted(() => ({ calls: [] as Array<{ kind: string; detail: string }> }));
@@ -257,5 +269,23 @@ describe('OmpTransport v2 rpc_chunk 重组', () => {
     expect(h.onFrame).not.toHaveBeenCalled();
     expect(audit.calls.map((c) => c.detail)).toContain('invalid-rpc-chunk-payload');
     await h.transport.dispose();
+  });
+
+  it('darwin：dispose() 正常关闭时必须按捕获的 pid 注销受管子进程台账，不因提前清空 this.child 漏注销', async () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    ownership.register.mockClear();
+    ownership.unregister.mockClear();
+    try {
+      const h = makeHarness();
+      await handshake(h);
+      expect(ownership.register).toHaveBeenCalledWith(
+        expect.objectContaining({ pid: 4242, kind: 'omp' }),
+      );
+      await h.transport.dispose();
+      expect(ownership.unregister).toHaveBeenCalledWith(4242);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 });

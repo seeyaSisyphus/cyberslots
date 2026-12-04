@@ -25,6 +25,7 @@ export interface ModelPickerFallbackInput {
   current: string;
   runtimeAvailable: readonly string[];
   codexSlugs: readonly string[];
+  codexDefaultModel?: string;
   ompCatalog: OmpCatalog | null | undefined;
   opencodeCatalog: OpencodeCatalog | null | undefined;
   piModels: readonly PiConfigModelView[];
@@ -65,6 +66,13 @@ const FALLBACKS: Partial<Record<EngineModelCatalogSource, FallbackFn>> = {
     s.piSlugs.length ? [...s.piSlugs] : s.current ? [s.current] : [],
   'antigravity-probe': (_input, s) =>
     s.antigravitySlugs.length ? [...s.antigravitySlugs] : s.current ? [s.current] : [],
+};
+
+/** 仅当 `engineModelDefault` 在 `snap: null` 下取不到默认模型时由各数据源补齐（如 Codex 官方 `isDefault`）。 */
+const DEFAULT_FALLBACKS: Partial<
+  Record<EngineModelCatalogSource, (input: ModelPickerFallbackInput) => string>
+> = {
+  'codex-config': (input) => input.codexDefaultModel ?? '',
 };
 
 export function modelPickerFallback(input: ModelPickerFallbackInput): {
@@ -116,18 +124,20 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     raw = [...new Set(raw.map((id) => antigravityCanonicalModelId(id, agySlugs)))];
   }
   const available = filterHiddenSlugs(raw, input.hidden, current);
-  const catalogDefault = input.engine
-    ? engineModelDefault(input.engine, {
-        snap: null,
-        settings: input.settings ?? undefined,
-        ompCatalog: input.ompCatalog ?? null,
-        ocCatalog: input.opencodeCatalog ?? null,
-        dshCatalog: input.dshCatalog ?? null,
-        piModels: input.piModels,
-        antigravityModels: input.antigravityModels,
-        lang: input.settings?.language ?? 'zh',
-      })
-    : '';
+  const catalogDefault =
+    (input.engine
+      ? engineModelDefault(input.engine, {
+          snap: null,
+          settings: input.settings ?? undefined,
+          ompCatalog: input.ompCatalog ?? null,
+          ocCatalog: input.opencodeCatalog ?? null,
+          dshCatalog: input.dshCatalog ?? null,
+          piModels: input.piModels,
+          antigravityModels: input.antigravityModels,
+          lang: input.settings?.language ?? 'zh',
+        })
+      : '') ||
+    (manifest ? (DEFAULT_FALLBACKS[manifest.modelCatalogSource]?.(input) ?? '') : '');
   const active =
     current ||
     (catalogDefault && available.includes(catalogDefault) ? catalogDefault : '') ||

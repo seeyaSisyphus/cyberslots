@@ -471,6 +471,8 @@ export interface CodexConfigSnapshot {
   /** 配置里的 model_provider（未设 = 内置 openai）。 */
   activeProvider?: string;
   authMode: 'chatgpt' | 'apikey' | 'none';
+  /** 运行时探针回报的 `requiresOpenaiAuth`（false 表示当前内置 provider 如 ollama 无需 OpenAI 鉴权）。 */
+  requiresOpenaiAuth?: boolean;
   providers: CodexConfigProvider[];
   /** model_catalog_json 里声明的模型目录（存在且可解析时）。 */
   catalogModels?: CodexCatalogModel[];
@@ -500,6 +502,8 @@ export interface CodexCatalogModel {
   /** 模型目录声明的新会话 multi-agent 版本：v2/v1/off（catalog 原值
    *  v1/v2/disabled 归一化后存储）。 */
   multiAgentVersion?: CodexMultiAgentVersion;
+  /** 是否为引擎目录声明的默认模型（`codex app-server` `model/list` 的 `isDefault`）。 */
+  isDefault?: boolean;
 }
 
 /** opencode `GET /config/providers` 归一化后的单个模型条目。
@@ -555,6 +559,35 @@ export interface OpencodeConfigSnapshot {
   /** 全局 opencode.json（~/.config/opencode）存在性 — 仅展示，永不写入。 */
   configPath?: string;
   configExists?: boolean;
+  error?: string;
+}
+
+export interface OpencodeIntegrationConnectionView {
+  type: 'credential' | 'env';
+  /** Credential ID（type='credential'）或环境变量名（type='env'）；绝不含密钥值。 */
+  id: string;
+  label: string;
+  method: 'key' | 'oauth' | 'external' | 'env';
+  needsAuth?: {
+    message: string;
+    url?: string;
+  };
+}
+
+export interface OpencodeIntegrationEntry {
+  id: string;
+  name: string;
+  supportsOAuth?: boolean;
+  /** 当前连接列表（index 0 为激活项，按 opencode v2 约定）。 */
+  connections: OpencodeIntegrationConnectionView[];
+}
+
+export interface OpencodeIntegrationsSnapshot {
+  integrations: OpencodeIntegrationEntry[];
+  /** 检测到外部 CLI 改动过凭据但受管 serve 因有活跃会话尚未重启。 */
+  credentialsStale?: boolean;
+  /** 受管 opencode serve 尚未启动，暂未拉取集成列表（与「已启动但确实为空」区分）。 */
+  serverStopped?: boolean;
   error?: string;
 }
 

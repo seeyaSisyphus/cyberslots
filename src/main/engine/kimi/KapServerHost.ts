@@ -24,13 +24,23 @@ import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
 import { spawnParentWatchdog } from '../../platform/parentWatchdog';
 import { alive, identity } from '../../platform/processIdentity';
-import { registerDarwinManagedChild, unregisterDarwinManagedChild } from '../../platform/processOwnership';
+import { app } from 'electron';
+import {
+  getManagedChildrenRegistryPath,
+  initManagedChildrenRegistry,
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
 import { kapRecord, parseKapJsonRecord } from './dialect/wireParse';
 
 const READY_TIMEOUT_MS = 30_000;
+/** 看门狗异常退出后的退避重建档位（最多 3 次；健康运行 ≥30s 后计数归零）。 */
+const WATCHDOG_RESPAWN_BACKOFF_MS = [1_000, 3_000, 10_000] as const;
+const WATCHDOG_HEALTHY_UPTIME_MS = 30_000;
 
 /** `GET /models` 目录缓存保鲜期。目录只随 CLI 升级/供应商切换而变，
  *  一次会话内不必反复拉；换代（reset）时另行作废。 */
@@ -143,6 +153,7 @@ export class KapServerHost {
   private externalPid: number | undefined;
   /** 父死看门狗（自有 server 才有）：应用硬死时由它收掉 server（契约 133）。 */
   private watchdog: ChildProcess | undefined;
+  private watchdogRespawnTimer: NodeJS.Timeout | undefined;
   private generation = 0;
   private starting: Promise<KapServerInfo> | undefined;
   private lifecycleGen = 0;
@@ -498,7 +509,12 @@ export class KapServerHost {
     this.externalPid = undefined;
     this.stderrTail.length = 0;
     if (child.pid && process.platform === 'darwin') {
-      registerDarwinManagedChild({ pid: child.pid, pathHint: 'kimi', kind: 'kap-server' });
+      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+      registerDarwinManagedChild({
+        pid: child.pid,
+        pathHint: managedChildPathHint(spec.command, spec.args, 'kimi'),
+        kind: 'kap-server',
+      });
     }
     log.info('host.kap', 'kimi web spawned', { command: spec.command, home, pid: child.pid });
     this.attachWatchdog(child);
@@ -770,11 +786,16 @@ export class KapServerHost {
    * 起父死看门狗（崩溃保护）：应用硬死 → stdin 断链立即触发，5s 轮询兜底。
    *
    * **fail-open**：身份读不到 / spawn 抛错 / 看门狗自己挂掉，一律只降级日志，
-   * 绝不影响 server（照抄 dsh 的「看门狗失败即 stop」会让引擎整体不可用，R-07）。
+   * 绝不影响 server（照抄 dsh 的「看门狗失败即 stop」会让引擎整体不可用，R-07）；
+   * 异常退出时按有界退避重建。
    */
-  private attachWatchdog(child: ChildProcess): void {
+  private attachWatchdog(child: ChildProcess, retryCount = 0): void {
     const serverPid = child.pid;
     if (!serverPid) return;
+    if (this.watchdogRespawnTimer) {
+      clearTimeout(this.watchdogRespawnTimer);
+      this.watchdogRespawnTimer = undefined;
+    }
     const resolveWatchdogIdentity = async (): Promise<string | undefined> => {
       const first = await identity(serverPid);
       if (first) return first;
@@ -801,15 +822,36 @@ export class KapServerHost {
           return;
         }
         this.watchdog = wd;
+        const startedAt = Date.now();
+        let stderrTail = '';
+        wd.stderr?.on?.('data', (chunk: Buffer | string) => {
+          stderrTail = (stderrTail + String(chunk)).slice(-512);
+        });
         wd.once('error', () => {
           if (this.watchdog !== wd) return; // 已主动收尾/换代：不是「保护失效」
           this.watchdog = undefined;
           log.error('host.kap', 'parent watchdog unavailable; crash protection degraded');
         });
-        wd.once('exit', () => {
+        wd.once('exit', (code, signal) => {
           if (this.watchdog !== wd) return; // 正常 EOF 收尾（endWatchdog 主动放行）
           this.watchdog = undefined;
-          if (this.child) log.warn('host.kap', 'parent watchdog exited; crash protection lost');
+          if (this.child !== child || !child.pid) return;
+          const nextAttempt = Date.now() - startedAt >= WATCHDOG_HEALTHY_UPTIME_MS ? 0 : retryCount;
+          const delayMs = WATCHDOG_RESPAWN_BACKOFF_MS[nextAttempt];
+          log.warn('host.kap', 'parent watchdog exited; crash protection lost', {
+            code: code ?? undefined,
+            signal: signal ?? undefined,
+            stderr: stderrTail.trim() || undefined,
+            attempt: nextAttempt + 1,
+            willRetry: delayMs !== undefined,
+          });
+          if (delayMs === undefined) return;
+          this.watchdogRespawnTimer = setTimeout(() => {
+            this.watchdogRespawnTimer = undefined;
+            if (this.child !== child || !child.pid || this.watchdog) return;
+            this.attachWatchdog(child, nextAttempt + 1);
+          }, delayMs);
+          this.watchdogRespawnTimer.unref?.();
         });
       })
       .catch(() => {
@@ -824,6 +866,10 @@ export class KapServerHost {
    * 幂等：重复调用无副作用。
    */
   private endWatchdog(reason: string): void {
+    if (this.watchdogRespawnTimer) {
+      clearTimeout(this.watchdogRespawnTimer);
+      this.watchdogRespawnTimer = undefined;
+    }
     const wd = this.watchdog;
     this.watchdog = undefined;
     if (!wd) return;

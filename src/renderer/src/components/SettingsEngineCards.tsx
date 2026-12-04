@@ -3,12 +3,14 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Eye, EyeOff, RotateCcw, Search } from 'lucide-react';
-import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigProvider, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, PartialEngineMap } from '@shared/types';
-import { kimiProviderAuthKind } from '@shared/engines';
+import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigProvider, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OpencodeIntegrationEntry, PartialEngineMap } from '@shared/types';
+import { engineUsesOpencodeCatalog, kimiProviderAuthKind } from '@shared/engines';
+import { codexActiveCustomProvider, codexSnapshotAuthed } from '@shared/engines/codex.manifest';
 import { isVersionAboveTestedBaseline, latestTestedVersion } from '@shared/engineCertification';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { ClaudeSkillProposalsProbeResult } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
+import { confirmAction } from '../store/confirmStore';
 import { useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
@@ -43,18 +45,31 @@ export function CardShell({
 
 export function CodexConfigCard({ snap }: { snap: CodexConfigSnapshot }): JSX.Element {
   const t = useT();
+  const activeCustomHasKey = codexActiveCustomProvider(snap)?.hasKey === true;
   const authLabel =
-    snap.authMode === 'chatgpt' ? t('cfgAuthChatGPT') : snap.authMode === 'apikey' ? t('cfgAuthApiKey') : t('cfgAuthNone');
+    snap.authMode === 'chatgpt'
+      ? t('cfgAuthChatGPT')
+      : snap.authMode === 'apikey'
+        ? t('cfgAuthApiKey')
+        : snap.requiresOpenaiAuth === false || activeCustomHasKey
+          ? undefined
+          : t('cfgAuthNone');
+  const hasCliOrAuth = snap.exists || snap.version !== undefined || codexSnapshotAuthed(snap);
+  const activeModel =
+    snap.model ??
+    snap.catalogModels?.find((m) => m.isDefault)?.slug ??
+    snap.catalogModels?.[0]?.slug;
   return (
     <CardShell title="Codex" configPath={snap.configPath}>
-      {!snap.exists ? (
+      {!hasCliOrAuth ? (
         <div className="text-ui text-ink-faint">{t('cfgNotFound')}</div>
       ) : snap.error ? (
         <div className="text-ui text-err">{snap.error}</div>
       ) : (
         <div className="space-y-1.5 text-[12px]">
-          <ReadonlyRow label={t('cfgActiveModel')} value={`${snap.model ?? '—'}${snap.reasoningEffort ? ` · ${snap.reasoningEffort}` : ''}`} />
-          <ReadonlyRow label={t('cfgAuth')} value={authLabel} />
+          {!snap.exists && <ReadonlyRow label="config.toml" value={t('setNotCreatedOptional')} />}
+          <ReadonlyRow label={t('cfgActiveModel')} value={`${activeModel ?? '—'}${snap.reasoningEffort ? ` · ${snap.reasoningEffort}` : ''}`} />
+          {authLabel && <ReadonlyRow label={t('cfgAuth')} value={authLabel} />}
           <ReadonlyRow label={t('cfgActiveProvider')} value={snap.activeProvider ?? t('setBuiltinOpenai')} />
           {snap.providers.length > 0 ? (
             snap.providers.map((p) => (
@@ -138,6 +153,73 @@ export function ReadonlyRow({ label, value }: { label: string; value: string }):
   );
 }
 
+const OC_METHOD_LABEL: Record<'oauth' | 'key' | 'external' | 'env', MsgKey> = {
+  oauth: 'ocAuthMethodOAuth',
+  key: 'ocAuthMethodKey',
+  external: 'ocAuthMethodExternal',
+  env: 'ocAuthMethodEnv',
+};
+
+function safeHttpUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function OpencodeConnectionsBlock({ items }: { items: OpencodeIntegrationEntry[] }): JSX.Element {
+  const t = useT();
+  return (
+    <div className="space-y-1 pt-0.5">
+      <div className="text-[11px] text-ink-faint">{t('ocConnectionsLabel')}</div>
+      {items.map((item) => (
+        <div key={item.id} className="rounded-lg border border-line bg-bg-input px-3 py-2">
+          {item.connections.map((conn, idx) => {
+            const safeAuthUrl = safeHttpUrl(conn.needsAuth?.url);
+            return (
+              <div key={`${conn.type}-${conn.id}`} className={idx > 0 ? 'mt-1.5 border-t border-line/60 pt-1.5' : ''}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{item.name}</span>
+                  <span className="rounded-md bg-bg-panel px-1.5 text-[10px] text-ink-faint">
+                    {t(OC_METHOD_LABEL[conn.method])}
+                  </span>
+                  {conn.label && conn.label !== item.name && (
+                    <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-faint">{conn.label}</span>
+                  )}
+                  {conn.needsAuth && (
+                    <span className="rounded-md bg-warn/10 px-1.5 text-[10px] text-warn">
+                      {t('ocAuthNeedsReauth')}
+                    </span>
+                  )}
+                </div>
+                {conn.needsAuth && (
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-warn">
+                    {conn.needsAuth.message && <span className="min-w-0 break-words">{conn.needsAuth.message}</span>}
+                    {safeAuthUrl && (
+                      <button
+                        type="button"
+                        onClick={() => void window.cyberslots?.openIn?.('browser', safeAuthUrl)?.catch?.(() => undefined)}
+                        className="shrink-0 rounded-md border border-warn/40 px-1.5 py-0.5 text-[10.5px] text-warn transition hover:bg-warn/10"
+                      >
+                        {t('ocAuthOpenLink')}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** opencode 区块 — 无 provider
  *  管理（凭据/模型完全委托 opencode 自身：zen 免费模型免登录可用）。
  *  catalog 加载后展示「模型展示」管理区 — openchamber 同款黑名单机制，
@@ -146,9 +228,31 @@ export function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): 
   const t = useT();
   const catalog = useChatStore((s) => s.opencodeCatalog);
   const loadCatalog = useChatStore((s) => s.loadOpencodeCatalog);
+  const integrations = useChatStore((s) => s.opencodeIntegrations ?? null);
+  const loadIntegrations = useChatStore((s) => s.loadOpencodeIntegrations);
+  const hasActiveSession = useChatStore((s) =>
+    (s.sessions ?? []).some(
+      (m) => engineUsesOpencodeCatalog(m.engine) && (m.status === 'running' || m.status === 'starting' || m.status === 'awaiting'),
+    ),
+  );
   // 目录拉取进行中（本地态 — store 的 in-flight 标记非响应式，不驱动重绘）
   const [catalogBusy, setCatalogBusy] = useState(false);
+  useEffect(() => {
+    if (snap.installed && typeof loadIntegrations === 'function') void loadIntegrations();
+  }, [snap.installed, loadIntegrations]);
+  const connectedIntegrations = useMemo(
+    () => (integrations?.integrations ?? []).filter((item) => item.connections.length > 0),
+    [integrations],
+  );
+  const providerCount = useMemo(
+    () => new Set((catalog?.models ?? []).map((m) => m.providerID)).size,
+    [catalog],
+  );
   const runLoadCatalog = async (force?: boolean): Promise<void> => {
+    if (catalogBusy) return;
+    if (force && (integrations?.credentialsStale || hasActiveSession)) {
+      if (!(await confirmAction({ message: t('ocRestartActiveConfirm'), danger: true }))) return;
+    }
     setCatalogBusy(true);
     try {
       await loadCatalog(force);
@@ -176,14 +280,57 @@ export function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): 
         <div className="space-y-1.5 text-[12px]">
           {snap.cliPath && <ReadonlyRow label="CLI" value={snap.cliPath} />}
           <ReadonlyRow label="opencode.json" value={snap.configExists ? t('setExists') : t('setNotCreatedOptional')} />
+          {integrations?.credentialsStale && (
+            <div className="rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
+              {t('ocCredentialsStale')}
+            </div>
+          )}
+          {integrations?.error ? (
+            <div className="text-[11px] text-warn">{t('ocIntegrationsFailed', { err: integrations.error })}</div>
+          ) : connectedIntegrations.length > 0 ? (
+            <OpencodeConnectionsBlock items={connectedIntegrations} />
+          ) : integrations?.serverStopped ? (
+            <div className="text-[11px] text-ink-faint">{t('ocConnectionsStopped')}</div>
+          ) : integrations ? (
+            <div className="text-[11px] text-ink-faint">{t('ocConnectionsEmpty')}</div>
+          ) : null}
           {catalog ? (
             catalog.error ? (
-              <div className="text-[11.5px] text-err">{t('ocProvidersFailed', { err: catalog.error })}</div>
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] text-err">{t('ocProvidersFailed', { err: catalog.error })}</div>
+                <button
+                  type="button"
+                  onClick={() => void runLoadCatalog(true)}
+                  disabled={catalogBusy}
+                  className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
+                >
+                  {catalogBusy && <BrandSpinner size={11} color="var(--accent)" />}
+                  {t('ocRestartReload')}
+                </button>
+              </div>
             ) : (
-              <OpencodeModelVisibility catalog={catalog} />
+              <>
+                <div className="flex items-center gap-2 text-[11.5px] text-ink-faint">
+                  <span>{t('ocCatalogCount', { n: catalog.models.length, p: providerCount })}</span>
+                  <button
+                    type="button"
+                    onClick={() => void runLoadCatalog(true)}
+                    disabled={catalogBusy}
+                    className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
+                  >
+                    {catalogBusy && <BrandSpinner size={11} color="var(--accent)" />}
+                    {t('ocRestartReload')}
+                  </button>
+                </div>
+                {catalog.settled === false && (
+                  <div className="text-[11px] text-ink-faint">{t('ocCatalogPartial')}</div>
+                )}
+                <OpencodeModelVisibility catalog={catalog} />
+              </>
             )
           ) : (
             <button
+              type="button"
               onClick={() => void runLoadCatalog()}
               disabled={catalogBusy}
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"

@@ -32,6 +32,12 @@ import { parseDshJsonUnknown } from './dialect/wireParse';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { spawnParentWatchdog as spawnDshParentWatchdog } from '../../platform/parentWatchdog';
+import { identity as readProcessIdentity } from '../../platform/processIdentity';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
 import { reportProtocolIssue } from '../ir';
@@ -157,6 +163,7 @@ export class DshServerHost {
   private generation = 0;
   private starting: Promise<DshServerInfo> | undefined;
   private watchdog: ChildProcess | undefined;
+  private watchdogRespawnTimer: NodeJS.Timeout | undefined;
   private retiring: ChildProcess | undefined;
   private registryChild: ChildProcess | undefined;
   private unregisterRegistry: (() => void) | undefined;
@@ -280,16 +287,19 @@ export class DshServerHost {
       env: spec.env ?? process.env,
     });
     this.child = child;
-    if (child.pid) {
-      const watchdog = spawnDshParentWatchdog(child.pid);
-      this.watchdog = watchdog;
-      watchdog.once('error', (err) => {
-        log.error('dsh.host', 'dsh parent watchdog failed', { pid: child.pid }, err);
-        if (this.watchdog === watchdog) this.stop();
+    const childPid = child.pid;
+    if (childPid && process.platform === 'darwin') {
+      registerDarwinManagedChild({
+        pid: childPid,
+        pathHint: managedChildPathHint(spec.command, spec.args, 'dsh'),
+        kind: 'dsh-server',
       });
     }
+    if (childPid) {
+      this.attachWatchdog(child);
+    }
     this.stderrTail.length = 0;
-    log.info('dsh.host', 'dsh web spawned', { command: spec.label, port, pid: child.pid });
+    log.info('dsh.host', 'dsh web spawned', { command: spec.label, port, pid: childPid });
 
     child.stderr!.setEncoding('utf8');
     child.stderr!.on('data', (d: string) => {
@@ -299,7 +309,11 @@ export class DshServerHost {
         if (this.stderrTail.length > 40) this.stderrTail.shift();
       }
     });
+    child.once('error', () => {
+      if (childPid) unregisterDarwinManagedChild(childPid);
+    });
     child.once('exit', (code) => {
+      if (childPid) unregisterDarwinManagedChild(childPid);
       if (this.registryChild === child) {
         this.unregisterRegistry?.();
         this.unregisterRegistry = undefined;
@@ -861,7 +875,82 @@ export class DshServerHost {
     for (const fn of [...this.exitListeners]) fn();
   }
 
+  private attachWatchdog(child: ChildProcess, retryCount = 0): void {
+    const serverPid = child.pid;
+    if (!serverPid) return;
+    if (this.watchdogRespawnTimer) {
+      clearTimeout(this.watchdogRespawnTimer);
+      this.watchdogRespawnTimer = undefined;
+    }
+    const resolveWatchdogIdentity = async (): Promise<string | undefined> => {
+      const first = await readProcessIdentity(serverPid);
+      if (first) return first;
+      if (process.platform === 'darwin') {
+        await new Promise((r) => setTimeout(r, 40));
+        return readProcessIdentity(serverPid);
+      }
+      return undefined;
+    };
+    const backoffMs = [1_000, 3_000, 10_000] as const;
+    const healthyUptimeMs = 30_000;
+    void resolveWatchdogIdentity()
+      .then((id) => {
+        if (this.child !== child || !child.pid) return;
+        if (!id && process.platform === 'darwin') {
+          log.warn('dsh.host', 'dsh parent watchdog skipped on darwin: server identity unavailable', { pid: serverPid });
+          return;
+        }
+        let watchdog: ChildProcess;
+        try {
+          watchdog = spawnDshParentWatchdog(child.pid, process.pid, id ? { serverIdentity: id } : undefined);
+        } catch (err) {
+          log.error('dsh.host', 'dsh parent watchdog failed to spawn', { pid: child.pid }, err);
+          return;
+        }
+        this.watchdog = watchdog;
+        const startedAt = Date.now();
+        let stderrTail = '';
+        watchdog.stderr?.on?.('data', (chunk: Buffer | string) => {
+          stderrTail = (stderrTail + String(chunk)).slice(-512);
+        });
+        watchdog.once('error', (err) => {
+          if (this.watchdog !== watchdog) return;
+          this.watchdog = undefined;
+          log.error('dsh.host', 'dsh parent watchdog failed', { pid: child.pid }, err);
+        });
+        watchdog.once('exit', (code, signal) => {
+          if (this.watchdog !== watchdog) return;
+          this.watchdog = undefined;
+          if (this.child !== child || !child.pid) return;
+          const nextAttempt = Date.now() - startedAt >= healthyUptimeMs ? 0 : retryCount;
+          const delayMs = backoffMs[nextAttempt];
+          log.warn('dsh.host', 'dsh parent watchdog exited; crash protection lost', {
+            pid: child.pid,
+            code: code ?? undefined,
+            signal: signal ?? undefined,
+            stderr: stderrTail.trim() || undefined,
+            attempt: nextAttempt + 1,
+            willRetry: delayMs !== undefined,
+          });
+          if (delayMs === undefined) return;
+          this.watchdogRespawnTimer = setTimeout(() => {
+            this.watchdogRespawnTimer = undefined;
+            if (this.child !== child || !child.pid || this.watchdog) return;
+            this.attachWatchdog(child, nextAttempt + 1);
+          }, delayMs);
+          this.watchdogRespawnTimer.unref?.();
+        });
+      })
+      .catch((err) => {
+        log.error('dsh.host', 'dsh parent watchdog identity probe failed', { pid: serverPid }, err);
+      });
+  }
+
   private stopWatchdog(): void {
+    if (this.watchdogRespawnTimer) {
+      clearTimeout(this.watchdogRespawnTimer);
+      this.watchdogRespawnTimer = undefined;
+    }
     const watchdog = this.watchdog;
     this.watchdog = undefined;
     if (watchdog) killEngineTree(watchdog, { group: process.platform !== 'win32' });

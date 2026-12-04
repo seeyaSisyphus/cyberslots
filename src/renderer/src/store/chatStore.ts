@@ -283,6 +283,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   kimiModels: [],
   claudeModelLabels: null,
   opencodeCatalog: null,
+  opencodeIntegrations: null,
   ompCatalog: null,
   piModels: [],
   antigravityModels: [],

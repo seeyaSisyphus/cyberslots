@@ -531,6 +531,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     hasPendingDerivedContinuation: deps.hasPendingDerivedContinuation,
     isDispatching: deps.isDispatching,
     onDeferredRealized: (sessionId) => {
+      notifyBuiltinMcpTurnEnded(deps.builtinMcpProviders.values(), sessionId);
       deps.commandCausality.flushDeferredSettlement(sessionId);
       queueCoordinator.onBackgroundIdleTimeout(sessionId);
     },

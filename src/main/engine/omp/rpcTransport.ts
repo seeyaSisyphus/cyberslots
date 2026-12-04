@@ -31,6 +31,11 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { isPlainRecord as isRecord, optStr as readStr } from '@shared/jsonNarrow';
 import { log } from '../../log/logger';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { createStdioLineReader } from '../stdioLines';
 import { ompAudit } from './identity';
 
@@ -211,11 +216,19 @@ export class OmpTransport {
       windowsHide: true,
     });
     this.child = child;
+    const childPid = child.pid;
+    if (childPid && process.platform === 'darwin') {
+      registerDarwinManagedChild({
+        pid: childPid,
+        pathHint: managedChildPathHint(command, args, 'omp'),
+        kind: 'omp',
+      });
+    }
     log.info('engine.omp', 'engine spawned', {
       command,
       args: args.join(' '),
       cwd,
-      pid: child.pid,
+      pid: childPid,
     });
 
     child.stdout.setEncoding('utf8');
@@ -224,8 +237,8 @@ export class OmpTransport {
     child.stdout.on('data', (data: string) => this.handleStdoutChunk(data));
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (data: string) => this.handleStderrChunk(data));
-    child.on('error', (err: Error) => this.handleProcessError(err));
-    child.on('exit', (code, signal) => this.handleProcessExit(code, signal));
+    child.on('error', (err: Error) => this.handleProcessError(err, childPid));
+    child.on('exit', (code, signal) => this.handleProcessExit(code, signal, childPid));
 
     await this.waitReady(readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
 
@@ -345,6 +358,7 @@ export class OmpTransport {
       killEngineTree(child);
     }
     await awaitEngineTreeExit(child, SIGTERM_GRACE_MS + 1_000);
+    if (child.pid) unregisterDarwinManagedChild(child.pid);
   }
 
   // -------------------------------------------------------------- 内部实现
@@ -551,22 +565,26 @@ export class OmpTransport {
     }
   }
 
-  private handleProcessError(err: Error): void {
+  private handleProcessError(err: Error, pid?: number): void {
+    const targetPid = pid ?? this.child?.pid;
+    if (targetPid) unregisterDarwinManagedChild(targetPid);
     if (this.disposed) return;
     log.error('engine.omp', 'engine spawn failed', { command: this.options.command }, err);
     this.failReady(err);
     this.failPending(err);
   }
 
-  private handleProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
+  private handleProcessExit(code: number | null, signal: NodeJS.Signals | null, pid?: number): void {
     this.exited = true;
+    const targetPid = pid ?? this.child?.pid;
+    if (targetPid) unregisterDarwinManagedChild(targetPid);
     const error = new Error(
       `omp: 进程已退出（code=${code ?? 'null'} signal=${signal ?? 'null'}）\n${this.stderrTail}`.trim(),
     );
     this.failReady(error);
     this.failPending(error);
     if (!this.disposed) {
-      log.warn('engine.omp', 'engine exited', { code, signal: signal ?? 'none', pid: this.child?.pid });
+      log.warn('engine.omp', 'engine exited', { code, signal: signal ?? 'none', pid: targetPid });
     }
     try {
       this.options.onExit({ code, signal, error });

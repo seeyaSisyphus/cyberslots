@@ -23,11 +23,21 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { OC_V2_ROUTES, ocV2SessionRoute } from './opencodeProtocol';
 import { errMsg, firstString, formErrorText, rawOf } from './opencodeFrames';
-import { parseOpencodeFormFields, type OpencodeDecodedFormEvent, type OpencodeDecodedFormField } from './opencodeWireDecoder';
+import { parseSafeHttpUrl } from './dialect/wireParse';
+import { parseOpencodeFormInfo, type OpencodeFormFieldCondition, type OpencodeFormFieldType } from './dialectInbound';
+import type { OpencodeDecodedFormEvent, OpencodeDecodedFormField } from './opencodeWireDecoder';
 
 type Json = Record<string, unknown>;
+type FormAnswerValue = string | string[] | boolean | number;
 /** 表单跳过项的保留 optionId（与 Codex/Omp 同值 `'skip'`；`reject_once` 为渲染层分流判据）。 */
 export const FORM_SKIP_OPTION_ID = 'skip';
+/** 外部链接授权确认项 optionId（reply 时折算为 `answer[key] = true`）。 */
+export const FORM_EXTERNAL_CONFIRM_OPTION_ID = '__external_ack__';
+
+/** 仅保留 http/https 外部链接，拦截 javascript:/data:/file: 等非网页协议（复用 wireParse 单一实现）。 */
+export function safeExternalHttpUrl(raw?: string): string | undefined {
+  return parseSafeHttpUrl(raw);
+}
 
 /** 子问题卡 requestId：`${formId}#${idx}`。 */
 export function formStepId(formId: string, idx: number): string {
@@ -50,23 +60,146 @@ export function formStepIndexOf(requestId: string): number {
 /** v2 `Form.Info.fields[]` 的归一视图。 */
 export interface FormFieldView {
   key: string;
+  fieldType?: OpencodeFormFieldType;
+  url?: string;
   title?: string;
   description?: string;
   multiSelect: boolean;
   options: Array<{ value: string; label: string; description?: string }>;
   required: boolean;
   custom?: boolean;
+  hidden?: boolean;
+  defaultValue?: FormAnswerValue;
+  when?: OpencodeFormFieldCondition[];
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  format?: 'email' | 'uri' | 'date' | 'date-time';
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  maxItems?: number;
 }
 
 export function opencodeFieldAllowsFreeText(field: Pick<FormFieldView, 'custom'>): boolean {
   return field.custom !== false;
 }
 
+function isWhenMatched(when: OpencodeFormFieldCondition, value: FormAnswerValue | undefined): boolean {
+  if (value === undefined) return false;
+  const hit = Array.isArray(value) ? value.some((item) => item === when.value) : value === when.value;
+  return when.op === 'eq' ? hit : !hit;
+}
+
+function isFormFieldActive(field: FormFieldView, answer: Readonly<Record<string, FormAnswerValue>>): boolean {
+  if (!field.when || field.when.length === 0) return true;
+  return field.when.every((w) => isWhenMatched(w, answer[w.key]));
+}
+
+function isIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function validateFormFieldInput(
+  q: FormFieldView,
+  optionId?: string | string[],
+  noteText?: string,
+): string | undefined {
+  if (q.fieldType === 'number' || q.fieldType === 'integer') {
+    const raw = noteText ?? (typeof optionId === 'string' ? optionId : optionId?.[0]);
+    const trimmed = raw?.trim() ?? '';
+    if (!trimmed) {
+      return L(`字段「${q.key}」需要有效数字`, `Expected a number for "${q.key}"`);
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      return L(`字段「${q.key}」请输入有效数字`, `Expected a number for "${q.key}"`);
+    }
+    if (q.fieldType === 'integer' && !Number.isInteger(n)) {
+      return L(`字段「${q.key}」请输入整数`, `Expected an integer for "${q.key}"`);
+    }
+    if (q.minimum !== undefined && n < q.minimum) {
+      return L(`字段「${q.key}」不能小于 ${q.minimum}`, `"${q.key}" must be at least ${q.minimum}`);
+    }
+    if (q.maximum !== undefined && n > q.maximum) {
+      return L(`字段「${q.key}」不能大于 ${q.maximum}`, `"${q.key}" must be at most ${q.maximum}`);
+    }
+    return undefined;
+  }
+  if (q.fieldType === 'multiselect') {
+    const vals = noteText
+      ? [noteText]
+      : Array.isArray(optionId)
+        ? optionId
+        : optionId !== undefined
+          ? [optionId]
+          : [];
+    if (q.required && vals.length === 0) {
+      return L(`字段「${q.key}」至少选择一项`, `Please select at least one option for "${q.key}"`);
+    }
+    if (q.minItems !== undefined && vals.length < q.minItems) {
+      return L(`字段「${q.key}」至少选择 ${q.minItems} 项`, `Select at least ${q.minItems} items for "${q.key}"`);
+    }
+    if (q.maxItems !== undefined && vals.length > q.maxItems) {
+      return L(`字段「${q.key}」最多选择 ${q.maxItems} 项`, `Select at most ${q.maxItems} items for "${q.key}"`);
+    }
+    if (q.custom === false && vals.some((v) => !q.options.some((o) => o.value === v))) {
+      return L(`字段「${q.key}」包含无效选项`, `Invalid option selected for "${q.key}"`);
+    }
+    return undefined;
+  }
+  if (q.fieldType === 'string') {
+    const v = noteText ?? (typeof optionId === 'string' ? optionId : optionId?.[0]);
+    if (v === undefined) return undefined;
+    if (q.required && v.length === 0) {
+      return L(`字段「${q.key}」不能为空`, `"${q.key}" cannot be empty`);
+    }
+    if (q.minLength !== undefined && v.length < q.minLength) {
+      return L(`字段「${q.key}」至少需要 ${q.minLength} 个字符`, `"${q.key}" must be at least ${q.minLength} characters`);
+    }
+    if (q.maxLength !== undefined && v.length > q.maxLength) {
+      return L(`字段「${q.key}」不能超过 ${q.maxLength} 个字符`, `"${q.key}" must be at most ${q.maxLength} characters`);
+    }
+    if (q.pattern !== undefined) {
+      try {
+        if (!new RegExp(q.pattern).test(v)) {
+          return L(`字段「${q.key}」格式不匹配`, `"${q.key}" does not match the required pattern`);
+        }
+      } catch {
+        return L(`字段「${q.key}」正则校验失败`, `"${q.key}" has an invalid pattern`);
+      }
+    }
+    if (q.format === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+      return L(`字段「${q.key}」需要有效邮箱地址`, `Expected an email address for "${q.key}"`);
+    }
+    if (q.format === 'uri' && !URL.canParse(v)) {
+      return L(`字段「${q.key}」需要有效 URI`, `Expected a valid URI for "${q.key}"`);
+    }
+    if (q.format === 'date' && !isIsoDate(v)) {
+      return L(`字段「${q.key}」需要 YYYY-MM-DD 日期`, `Expected a YYYY-MM-DD date for "${q.key}"`);
+    }
+    if (q.format === 'date-time' && Number.isNaN(new Date(v).getTime())) {
+      return L(`字段「${q.key}」需要有效日期时间`, `Expected a valid date-time for "${q.key}"`);
+    }
+    if (q.options.length > 0 && q.custom === false && !q.options.some((o) => o.value === v)) {
+      return L(`字段「${q.key}」选项无效`, `Invalid option for "${q.key}"`);
+    }
+  }
+  return undefined;
+}
+
 /** 一条 v2 Form 提问流（逐问出卡、收齐后一次性 reply）。 */
 export interface PendingFormFlow {
   formId: string;
   sessionId: string;
+  formTitle?: string;
+  formMessage?: string;
+  allFields: FormFieldView[];
   questions: FormFieldView[];
+  prevShownIdx: Map<number, number>;
+  firstVisibleStepIdx?: number;
   submitting: boolean;
   engineSettled: boolean;
 }
@@ -77,6 +210,7 @@ export interface QuestionRequestPayload {
   multiSelect?: boolean;
   canBack: boolean;
   allowFreeText?: boolean;
+  prefill?: string;
   /** 仅合法「返回上一题」置 true；普通 requested / 服务端重放省略。 */
   reopen?: boolean;
   title: string;
@@ -118,10 +252,15 @@ export class OpencodeFormFlow {
           );
           return;
         }
-        const flow = this.adoptDecodedForm(id, event.questions, explicitSid, event.rawForAudit);
+        const flow = this.adoptDecodedForm(id, event.questions, explicitSid, event.rawForAudit, {
+          formTitle: event.formTitle,
+          formMessage: event.formMessage,
+        });
         if (!flow) return;
         this.host.questions.beginFlow(id, flow);
-        this.surfaceFormStep(flow, 0);
+        const firstIdx = this.findNextActiveVisibleIdx(flow, 0);
+        if (firstIdx !== undefined) this.surfaceFormStep(flow, firstIdx);
+        else void this.submitForm(flow, { requestId: '' });
         return;
       }
       case 'form.replied': {
@@ -158,6 +297,7 @@ export class OpencodeFormFlow {
     questions: OpencodeDecodedFormField[],
     sessionId: string = this.host.getSessionId(),
     rawForAudit?: unknown,
+    meta?: { formTitle?: string; formMessage?: string },
   ): PendingFormFlow | undefined {
     if (!questions.length) {
       compatAudit.record('opencode', 'parse-error', 'form:fields-missing', rawForAudit);
@@ -167,7 +307,18 @@ export class OpencodeFormFlow {
       });
       return undefined;
     }
-    return { formId, sessionId, questions, submitting: false, engineSettled: false };
+    const visibleQuestions = questions.filter((q) => !q.hidden);
+    return {
+      formId,
+      sessionId,
+      ...(meta?.formTitle ? { formTitle: meta.formTitle } : {}),
+      ...(meta?.formMessage ? { formMessage: meta.formMessage } : {}),
+      allFields: questions,
+      questions: visibleQuestions,
+      prevShownIdx: new Map(),
+      submitting: false,
+      engineSettled: false,
+    };
   }
   /** 由服务端 `Form.Info` 解析出提问流（`/api/form/:id` HTTP 回查兜底用）。 */
   adoptForm(
@@ -175,7 +326,11 @@ export class OpencodeFormFlow {
     form: Json,
     sessionId: string = this.host.getSessionId(),
   ): PendingFormFlow | undefined {
-    return this.adoptDecodedForm(formId, parseOpencodeFormFields(form.fields), sessionId, form);
+    const info = parseOpencodeFormInfo(form);
+    return this.adoptDecodedForm(formId, info.questions, sessionId, form, {
+      formTitle: info.formTitle,
+      formMessage: info.formMessage,
+    });
   }
   /** 逐问出卡：登记进 `QuestionFlowController` 并发出 ask_user 卡，暂停看门狗。 */
   surfaceFormStep(flow: PendingFormFlow, idx: number): void {
@@ -187,20 +342,51 @@ export class OpencodeFormFlow {
     // 已答 / 已取消卡的服务端重放：K6 保留原结论（duplicateIgnored），绝不再出卡，
     // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
     if (opened.status !== 'pending') return;
+    if (flow.firstVisibleStepIdx === undefined) flow.firstVisibleStepIdx = idx;
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     const header = q.title && q.title !== q.description ? q.title : '';
-    const detail = [header, ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+    const safeUrl = q.fieldType === 'external' ? safeExternalHttpUrl(q.url) : undefined;
+    if (q.fieldType === 'external' && q.url && !safeUrl) {
+      let scheme = 'invalid';
+      try {
+        scheme = new URL(q.url.trim()).protocol;
+      } catch {
+        /* malformed URL */
+      }
+      log.warn('engine.opencode', 'external form URL rejected (unsafe scheme)', {
+        formId: flow.formId,
+        key: q.key,
+        scheme,
+      });
+    }
+    const formMsg =
+      idx === flow.firstVisibleStepIdx && flow.formMessage && flow.formMessage !== q.description
+        ? flow.formMessage
+        : '';
+    const detail = [
+      formMsg,
+      header,
+      safeUrl,
+      ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`),
+    ]
       .filter(Boolean)
       .join('\n');
+    const prefill =
+      opencodeFieldAllowsFreeText(q) &&
+      q.defaultValue !== undefined &&
+      (typeof q.defaultValue === 'string' || typeof q.defaultValue === 'number')
+        ? String(q.defaultValue)
+        : undefined;
     this.host.emitQuestionRequest({
       turnId: this.host.getTurnId(),
       requestId,
       multiSelect: q.multiSelect || undefined,
-      canBack: idx > 0,
+      canBack: idx > 0 && flow.prevShownIdx.get(idx) === idx - 1,
       allowFreeText: opencodeFieldAllowsFreeText(q),
+      ...(prefill !== undefined ? { prefill } : {}),
       // 普通 requested / 服务端重放省略；只有合法「返回上一题」才带 true。
       ...(opened.reopened === true ? { reopen: true } : {}),
-      title: `${prefix}${q.description ?? q.title ?? q.key}`,
+      title: `${prefix}${q.description ?? q.title ?? flow.formTitle ?? q.key}`,
       body: detail || undefined,
       options,
     });
@@ -238,6 +424,10 @@ export class OpencodeFormFlow {
       void this.cancelFormFlow(flow, requestId, L('用户关闭了提问，未作答', 'User dismissed the question without answering'));
       return;
     }
+    if (q.fieldType === 'external' && optionId === FORM_SKIP_OPTION_ID) {
+      void this.cancelFormFlow(flow, requestId, L('用户取消了外部授权', 'User cancelled external authorization'));
+      return;
+    }
     if (noteText && !opencodeFieldAllowsFreeText(q)) {
       compatAudit.record('opencode', 'protocol-mismatch', 'form-note-rejected', {
         formId: flow.formId,
@@ -245,6 +435,10 @@ export class OpencodeFormFlow {
         key: q.key,
       });
       throw new AskFreeTextUnsupportedError();
+    }
+    if (optionId !== FORM_SKIP_OPTION_ID) {
+      const validationErr = validateFormFieldInput(q, optionId, noteText);
+      if (validationErr) throw new Error(validationErr);
     }
     if (noteText) {
       this.host.questions.answerPending(requestId, { selected: [], custom: noteText });
@@ -254,10 +448,12 @@ export class OpencodeFormFlow {
       const normalized = questionAnswerInputFrom(optionId, note, { skipOptionId: FORM_SKIP_OPTION_ID });
       this.host.questions.answerPending(requestId, normalized.input);
     }
-    if (idx + 1 < flow.questions.length) {
+    const nextIdx = this.findNextActiveVisibleIdx(flow, idx + 1);
+    if (nextIdx !== undefined) {
+      flow.prevShownIdx.set(nextIdx, idx);
       this.host.questions.settle(requestId, 'answered');
       this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, optionId, note: noteText });
-      this.surfaceFormStep(flow, idx + 1);
+      this.surfaceFormStep(flow, nextIdx);
       return;
     }
     void this.submitForm(flow, { requestId, optionId, note: noteText });
@@ -349,12 +545,20 @@ export class OpencodeFormFlow {
     const q = flow.questions[idx];
     if (!q) return undefined;
     const requestId = formStepId(flow.formId, idx);
-    const options: PermissionOptionView[] = q.options.map((o) => ({
-      optionId: o.value,
-      name: o.label,
-      kind: 'allow_once',
-    }));
-    options.push({ optionId: FORM_SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const options: PermissionOptionView[] =
+      q.fieldType === 'external'
+        ? [
+            { optionId: FORM_EXTERNAL_CONFIRM_OPTION_ID, name: L('我已完成授权，继续', 'Done — continue'), kind: 'allow_once' },
+            { optionId: FORM_SKIP_OPTION_ID, name: L('取消', 'Cancel'), kind: 'reject_once' },
+          ]
+        : [
+            ...q.options.map((o) => ({
+              optionId: o.value,
+              name: o.label,
+              kind: 'allow_once' as const,
+            })),
+            { optionId: FORM_SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' as const },
+          ];
     const opened = this.host.questions.openStep(requestId, flow.formId, flow, idx, {
       options,
       multi: q.multiSelect,
@@ -363,19 +567,90 @@ export class OpencodeFormFlow {
     return { requestId, options, opened };
   }
 
-  private buildFormAnswer(flow: PendingFormFlow): Record<string, string | string[]> {
-    const answer: Record<string, string | string[]> = {};
-    flow.questions.forEach((q, idx) => {
-      const picked = this.host.questions.getQuestion(formStepId(flow.formId, idx))?.answer;
-      if (picked === undefined) return;
-      if (picked.custom !== undefined) {
-        answer[q.key] = q.multiSelect ? [picked.custom] : picked.custom;
-        return;
+  private findNextActiveVisibleIdx(flow: PendingFormFlow, minVisibleIdx: number): number | undefined {
+    const answer: Record<string, FormAnswerValue> = {};
+    let visIdx = -1;
+    for (const f of flow.allFields) {
+      if (!f.hidden) visIdx += 1;
+      if (!isFormFieldActive(f, answer)) continue;
+      if (!f.hidden && visIdx >= minVisibleIdx) return visIdx;
+      if (f.hidden) {
+        if (f.defaultValue !== undefined) answer[f.key] = f.defaultValue;
+        continue;
       }
-      if (picked.selected.length === 0) return;
-      answer[q.key] = q.multiSelect ? [...picked.selected] : picked.selected[0]!;
-    });
+      this.applyPickedAnswer(flow, f, visIdx, answer);
+    }
+    return undefined;
+  }
+
+  private applyPickedAnswer(
+    flow: PendingFormFlow,
+    q: FormFieldView,
+    visIdx: number,
+    answer: Record<string, FormAnswerValue>,
+  ): void {
+    const picked = this.host.questions.getQuestion(formStepId(flow.formId, visIdx))?.answer;
+    if (picked === undefined) return;
+    if (q.fieldType === 'external') {
+      if (picked.selected.includes(FORM_EXTERNAL_CONFIRM_OPTION_ID)) answer[q.key] = true;
+      return;
+    }
+    if (q.fieldType === 'boolean') {
+      const chosen = picked.selected[0];
+      if (chosen === 'true') answer[q.key] = true;
+      else if (chosen === 'false') answer[q.key] = false;
+      return;
+    }
+    if (q.fieldType === 'number' || q.fieldType === 'integer') {
+      const raw = picked.custom ?? picked.selected[0];
+      if (raw === undefined) return;
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && (q.fieldType !== 'integer' || Number.isInteger(n))) answer[q.key] = n;
+      return;
+    }
+    if (picked.custom !== undefined) {
+      answer[q.key] = q.multiSelect ? [picked.custom] : picked.custom;
+      return;
+    }
+    if (picked.selected.length === 0) return;
+    answer[q.key] = q.multiSelect ? [...picked.selected] : picked.selected[0]!;
+  }
+
+  private buildFormAnswer(flow: PendingFormFlow): Record<string, FormAnswerValue> {
+    const answer: Record<string, FormAnswerValue> = {};
+    let visIdx = -1;
+    for (const f of flow.allFields) {
+      if (!f.hidden) visIdx += 1;
+      if (!isFormFieldActive(f, answer)) continue;
+      if (f.hidden) {
+        if (f.defaultValue !== undefined) answer[f.key] = f.defaultValue;
+        continue;
+      }
+      this.applyPickedAnswer(flow, f, visIdx, answer);
+    }
     return answer;
+  }
+
+  private missingRequiredOrExternalFields(
+    flow: PendingFormFlow,
+    answer: Readonly<Record<string, FormAnswerValue>>,
+  ): string[] {
+    const missing: string[] = [];
+    for (const f of flow.allFields) {
+      if (!isFormFieldActive(f, answer)) continue;
+      const v = answer[f.key];
+      if (f.fieldType === 'external' && v !== true) {
+        missing.push(f.key);
+        continue;
+      }
+      if (!f.required) continue;
+      if (v === undefined || (f.fieldType === 'string' && v === '') || (f.fieldType === 'multiselect' && Array.isArray(v) && v.length === 0)) {
+        missing.push(f.key);
+      }
+    }
+    return missing;
   }
 
   private async submitForm(
@@ -395,13 +670,14 @@ export class OpencodeFormFlow {
       this.emitFormSettled();
       return;
     }
-    if (Object.keys(answer).length === 0 && flow.questions.some((q) => q.required)) {
-      log.info('engine.opencode', 'form skip degraded to cancel (required fields present)', {
+    const missingRequired = this.missingRequiredOrExternalFields(flow, answer);
+    if (missingRequired.length > 0) {
+      log.info('engine.opencode', 'form skip degraded to cancel (required or external fields unanswered)', {
         sessionId: this.host.getSessionId(),
         formId: flow.formId,
-        required: flow.questions.filter((q) => q.required).map((q) => q.key),
+        required: missingRequired,
       });
-      await this.cancelFormFlow(flow, settled.requestId, L('用户跳过了这次提问', 'User skipped the question'));
+      await this.cancelFormFlow(flow, settled.requestId || undefined, L('用户跳过了这次提问', 'User skipped the question'));
       return;
     }
     flow.submitting = true;
@@ -490,12 +766,35 @@ export class OpencodeFormFlow {
       .filter((entry): entry is readonly [string, QuestionFlowStep<PendingFormFlow>] => entry[1] !== undefined);
     if (this.host.questions.getFlow(flow.formId) === flow) this.host.questions.finishFlow(flow.formId);
     for (const [id, s] of steps) {
-      const v = answer?.[flow.questions[s.idx]?.key ?? ''];
-      const optionId =
-        typeof v === 'string' ? v : Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
-      if (optionId) this.host.questions.answerPending(id, { selected: Array.isArray(optionId) ? optionId : [optionId] });
-      this.host.questions.settle(id, optionId ? 'answered' : 'cancelled');
-      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: id, optionId });
+      const q = flow.questions[s.idx];
+      const v = answer?.[q?.key ?? ''];
+      let optionId: string | string[] | undefined;
+      let note: string | undefined;
+      if (q?.fieldType === 'external') {
+        optionId = v === true ? FORM_EXTERNAL_CONFIRM_OPTION_ID : undefined;
+      } else if (typeof v === 'string') {
+        if (!q || q.options.some((o) => o.value === v)) optionId = v;
+        else note = v;
+      } else if (typeof v === 'boolean') {
+        optionId = String(v);
+      } else if (typeof v === 'number') {
+        note = String(v);
+      } else if (Array.isArray(v)) {
+        optionId = v.filter((x): x is string => typeof x === 'string');
+      }
+      if (optionId !== undefined || note !== undefined) {
+        this.host.questions.answerPending(id, {
+          selected: optionId === undefined ? [] : Array.isArray(optionId) ? optionId : [optionId],
+          ...(note !== undefined ? { custom: note } : {}),
+        });
+      }
+      this.host.questions.settle(id, optionId !== undefined || note !== undefined ? 'answered' : 'cancelled');
+      this.host.kernel.applyIntent({
+        kind: 'permission.resolved',
+        requestId: id,
+        ...(optionId !== undefined ? { optionId } : {}),
+        ...(note !== undefined ? { note } : {}),
+      });
     }
     this.emitFormSettled();
   }
@@ -526,7 +825,7 @@ export class OpencodeFormFlow {
         (f): f is Json => typeof f === 'object' && f !== null && !Array.isArray(f) && String((f as Json).id ?? '') === formId,
       );
       const sid = firstString(hit?.sessionID);
-      return sid && sid !== 'global' ? sid : undefined;
+      return sid || undefined;
     } catch {
       return undefined;
     }

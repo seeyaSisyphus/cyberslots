@@ -367,7 +367,7 @@ describe('OpencodeServerHost todo 配置注入（B 案）', () => {
       String(call[0]).includes('/api/config'),
     )!;
     const init = cfgCall[1] as { headers: Record<string, string> };
-    expect(init.headers['x-opencode-directory']).toBe('/proj');
+    expect(init.headers['x-opencode-directory']).toBe(encodeURIComponent('/proj'));
     // 启动序列时序证据：第一个 spawn → 读 /api/config → 第二个 spawn（重启）。
     const cfgIndex = state.fetchWithTimeout.mock.calls.findIndex((call) =>
       String(call[0]).includes('/api/config'),
@@ -1160,6 +1160,363 @@ describe('OpencodeServerHost 父死看门狗', () => {
     await expect(starting).rejects.toThrow(/start cancelled/);
     expect(host.running).toBe(false);
     expect(host.url).toBe('');
+  });
+
+  it('T7 看门狗在 serve 存活期间意外退出 → 记录退出信息并按退避重建，stop() 取消待重拉计时器', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41296, 4242));
+    const host = new OpencodeServerHost();
+    await host.ensure();
+    const wd1 = await nextWatchdog();
+    expect(wdState.spawn).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    try {
+      wd1.emit('exit', 1, 'SIGKILL');
+      expect(
+        state.logs.some(
+          (args) =>
+            args[0] === 'host.opencode' &&
+            String(args[1]).includes('parent watchdog exited') &&
+            (args[2] as { code?: number; signal?: string; willRetry?: boolean } | undefined)?.willRetry === true,
+        ),
+      ).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(2);
+
+      // 二次退出后在退避窗口内 stop()，不得再重建第 3 个看门狗。
+      const wd2 = wdState.created.at(-1)!;
+      wd2.emit('exit', 1, null);
+      host.stop();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      host.stop();
+    }
+  });
+
+  it('T7b 看门狗退避上限耗尽后停止重拉（willRetry:false），健康运行 ≥30s 后计数归零', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41297, 4243));
+    const host = new OpencodeServerHost();
+    await host.ensure();
+    const wd1 = await nextWatchdog();
+
+    vi.useFakeTimers();
+    try {
+      // 健康运行 31s 后意外退出 → 重置为 attempt 1，按 1s 重拉。
+      await vi.advanceTimersByTimeAsync(31_000);
+      wd1.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(2);
+
+      // 连续秒退走完 3s、10s 两档，第 4 次退出后耗尽上限（willRetry: false）。
+      wdState.created.at(-1)!.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(3);
+
+      wdState.created.at(-1)!.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(4);
+
+      wdState.created.at(-1)!.emit('exit', 1, null);
+      expect(
+        state.logs.some(
+          (args) =>
+            args[0] === 'host.opencode' &&
+            String(args[1]).includes('parent watchdog exited') &&
+            (args[2] as { willRetry?: boolean } | undefined)?.willRetry === false,
+        ),
+      ).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      host.stop();
+    }
+  });
+});
+
+describe('OpencodeServerHost OAuth 兼容（定价 / 项目目录路由 / 集成 / onReady）', () => {
+  const FAST = [600, 0] as const;
+  const PLUGINS_ON = [{ id: 'opencode.config.provider' }];
+
+  it('仅保留内置 opencode provider 的 0/0 免费定价，本地 ollama/自定义 provider 0/0 仍归一为 undefined', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41410));
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      if (u.includes('/api/model')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              data: [
+                { id: 'free-zen', modelID: 'free-zen', providerID: 'opencode', cost: [{ input: 0, output: 0 }] },
+                { id: 'qwen', modelID: 'qwen', providerID: 'ollama', cost: [{ input: 0, output: 0 }] },
+              ],
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+
+    const host = new OpencodeServerHost(...FAST);
+    try {
+      const cat = await host.getCatalog();
+      const ocFree = cat.models.find((m) => m.slug === 'opencode/free-zen');
+      const ollama = cat.models.find((m) => m.slug === 'ollama/qwen');
+      expect(ocFree).toMatchObject({ costInput: 0, costOutput: 0 });
+      expect(ollama?.costInput).toBeUndefined();
+      expect(ollama?.costOutput).toBeUndefined();
+    } finally {
+      host.stop();
+    }
+  });
+
+  it('x-opencode-directory 经过 percent-encoding 传给各端点；404 回退不污染请求目录缓存；预载不污染 bootstrapDirectory', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41411));
+    const seenHeaders: Array<{ url: string; dir?: string }> = [];
+    let force404ForBadDir = false;
+    let modelCalls = 0;
+
+    state.fetchWithTimeout.mockImplementation(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+      const u = String(url);
+      const rawDir = init?.headers?.['x-opencode-directory'];
+      const dir = rawDir ? decodeURIComponent(rawDir) : undefined;
+      seenHeaders.push({ url: u, dir: rawDir });
+
+      if (u.includes('/api/model') && !u.includes('/default')) {
+        modelCalls += 1;
+        if (force404ForBadDir && dir === '/proj/stale') {
+          return { ok: false, status: 404, text: async () => '{"error":"dir not found"}' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              data: [{ id: dir === undefined ? 'default-m' : 'm1', modelID: dir === undefined ? 'default-m' : 'm1', providerID: 'openai' }],
+            }),
+        };
+      }
+      if (u.includes('/api/plugin')) return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      if (u.includes('/api/model/default')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: { providerID: 'openai', modelID: 'm1' } }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+
+    const host = new OpencodeServerHost(...FAST);
+    host.setDefaultDirectoryProvider(() => '/proj/default');
+    try {
+      await host.getCatalog();
+
+      const encDefault = encodeURIComponent('/proj/default');
+      expect(seenHeaders.filter((h) => h.url.includes('/api/model') && !h.url.includes('/default')).every((h) => h.dir === encDefault)).toBe(true);
+      expect(seenHeaders.filter((h) => h.url.includes('/api/plugin')).every((h) => h.dir === encDefault)).toBe(true);
+      expect(seenHeaders.filter((h) => h.url.includes('/api/model/default')).every((h) => h.dir === encDefault)).toBe(true);
+      // 预载不得触发 todo /api/config 探测，也不得把默认项目写进 bootstrapDirectory
+      expect(seenHeaders.some((h) => h.url.includes('/api/config'))).toBe(false);
+
+      // 非 ASCII 与含 %XX 字面路径均合法编码且能区分
+      seenHeaders.length = 0;
+      await host.getCatalog(false, false, '/tmp/中文项目/app');
+      expect(seenHeaders.some((h) => h.url.includes('/api/model') && h.dir === encodeURIComponent('/tmp/中文项目/app'))).toBe(true);
+
+      seenHeaders.length = 0;
+      await host.getCatalog(false, false, '/tmp/a%41b');
+      expect(seenHeaders.some((h) => h.url.includes('/api/model') && h.dir === encodeURIComponent('/tmp/a%41b'))).toBe(true);
+
+      // 目录缓存命中 & 归一化失效（带尾分隔符可命中同一键）
+      const callsBefore = modelCalls;
+      await host.getCatalog(false, false, '/tmp/a%41b/');
+      expect(modelCalls).toBe(callsBefore);
+      host.invalidateCatalogCache('/tmp/a%41b/');
+      await host.getCatalog(false, false, '/tmp/a%41b');
+      expect(modelCalls).toBeGreaterThan(callsBefore);
+
+      // 404 回退结果只写默认缓存，不得毒化 '/proj/stale' 请求键
+      seenHeaders.length = 0;
+      force404ForBadDir = true;
+      const fallbackCat = await host.getCatalog(false, true, '/proj/stale');
+      expect(fallbackCat.models.map((m) => m.slug)).toEqual(['openai/default-m']);
+      expect(seenHeaders.some((h) => h.url.includes('/api/model') && h.dir === encodeURIComponent('/proj/stale'))).toBe(true);
+      expect(seenHeaders.some((h) => h.url.includes('/api/model') && h.dir === undefined)).toBe(true);
+
+      force404ForBadDir = false;
+      const recovered = await host.getCatalog(false, false, '/proj/stale');
+      expect(recovered.models.map((m) => m.slug)).toEqual(['openai/m1']);
+    } finally {
+      host.stop();
+    }
+  });
+
+  it('目录缓存按 16 上限 LRU/FIFO 逐出，且 global 表单抢占按先到先得互斥', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41419));
+    let modelFetches = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      if (u.includes('/api/model') && !u.includes('/default')) {
+        modelFetches += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ id: 'm1', modelID: 'm1', providerID: 'openai' }] }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+
+    const host = new OpencodeServerHost(...FAST);
+    try {
+      for (let i = 0; i < 17; i += 1) {
+        await host.getCatalog(false, false, `/proj/dir-${i}`);
+      }
+      const beforeRecheck = modelFetches;
+      // 第 16 个仍在缓存，第 0 个已被逐出需重新拉取
+      await host.getCatalog(false, false, '/proj/dir-16');
+      expect(modelFetches).toBe(beforeRecheck);
+      await host.getCatalog(false, false, '/proj/dir-0');
+      expect(modelFetches).toBeGreaterThan(beforeRecheck);
+
+      expect(host.claimGlobalForm('frm_1', 'adapter-a')).toBe(true);
+      expect(host.claimGlobalForm('frm_1', 'adapter-b')).toBe(false);
+      expect(host.claimGlobalForm('frm_1', 'adapter-a')).toBe(true);
+      expect(host.isGlobalFormOwner('frm_1', 'adapter-a')).toBe(true);
+      expect(host.isGlobalFormOwner('frm_1', 'adapter-b')).toBe(false);
+    } finally {
+      host.stop();
+    }
+    expect(host.isGlobalFormClaimed('frm_1')).toBe(false);
+  });
+
+  it('fetchIntegrations 停止态不拉起服务、严格剥离密钥并校验 needsAuth URL、支持 404 回退', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41412));
+    const host = new OpencodeServerHost(...FAST);
+    try {
+      const stopped = await host.fetchIntegrations({ startIfStopped: false });
+      expect(stopped).toEqual({ integrations: [] });
+      expect(await host.getIntegrationsSnapshot()).toEqual({ integrations: [], serverStopped: true });
+      expect(state.spawn).not.toHaveBeenCalled();
+
+      await host.ensure();
+      const integrationDirs: Array<string | undefined> = [];
+      state.fetchWithTimeout.mockImplementation(async (url: unknown, init?: { headers?: Record<string, string> }) => {
+        const u = String(url);
+        if (u.includes('/api/integration')) {
+          const rawDir = init?.headers?.['x-opencode-directory'];
+          const dir = rawDir ? decodeURIComponent(rawDir) : undefined;
+          integrationDirs.push(rawDir);
+          if (dir === '/proj/missing') return { ok: false, status: 404, text: async () => '{}' };
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                data: [
+                  {
+                    id: 'openai',
+                    name: 'ChatGPT',
+                    methods: [{ type: 'oauth', label: 'OAuth' }],
+                    connections: [
+                      {
+                        type: 'credential',
+                        id: 'cred-oauth',
+                        method: 'oauth',
+                        label: 'user@example.com',
+                        access: 's3cr3t-access',
+                        refresh: 's3cr3t-refresh',
+                        token: 's3cr3t-token',
+                        key: 's3cr3t-key',
+                        metadata: { secret: 's3cr3t' },
+                        form: { secret: 'hide' },
+                        status: { status: 'needs_auth', message: 'Re-login', url: 'https://auth.example.com/ok' },
+                      },
+                      {
+                        type: 'credential',
+                        id: 'cred-bad-url',
+                        method: 'key',
+                        status: { status: 'needs_auth', message: 'Bad link', url: 'javascript:alert(1)' },
+                      },
+                      {
+                        type: 'env',
+                        name: 'OPENAI_API_KEY',
+                      },
+                    ],
+                  },
+                ],
+              }),
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      });
+
+      const snap = await host.fetchIntegrations({ directory: '/proj/missing' });
+      expect(integrationDirs).toEqual([encodeURIComponent('/proj/missing'), undefined]);
+      const serialized = JSON.stringify(snap);
+      expect(serialized).not.toContain('s3cr3t');
+      expect(serialized).not.toContain('hide');
+      expect(serialized).not.toContain('javascript:');
+      expect(snap).toEqual({
+        integrations: [
+          {
+            id: 'openai',
+            name: 'ChatGPT',
+            supportsOAuth: true,
+            connections: [
+              {
+                type: 'credential',
+                id: 'cred-oauth',
+                label: 'user@example.com',
+                method: 'oauth',
+                needsAuth: { message: 'Re-login', url: 'https://auth.example.com/ok' },
+              },
+              {
+                type: 'credential',
+                id: 'cred-bad-url',
+                label: 'cred-bad-url',
+                method: 'key',
+                needsAuth: { message: 'Bad link' },
+              },
+              {
+                type: 'env',
+                id: 'OPENAI_API_KEY',
+                label: 'OPENAI_API_KEY',
+                method: 'env',
+              },
+            ],
+          },
+        ],
+      });
+    } finally {
+      host.stop();
+    }
+  });
+
+  it('onReady 在 bootstrapTodo 触发一次重启后仍只触发一次（不在首次旧代次提前发射）', async () => {
+    state.version = '2.1.0';
+    state.spawn.mockImplementation(() => fakeChild(41420 + state.spawn.mock.calls.length));
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      if (String(url).includes('/api/config')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify([{ type: 'document', path: '/proj/todo/opencode.json', info: {} }]),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+
+    const host = new OpencodeServerHost(...FAST);
+    const onReady = vi.fn();
+    host.onReady(onReady);
+    try {
+      await host.ensure(undefined, '/proj/todo');
+      expect(state.spawn).toHaveBeenCalledTimes(2);
+      expect(onReady).toHaveBeenCalledTimes(1);
+    } finally {
+      host.stop();
+    }
   });
 });
 

@@ -944,4 +944,75 @@ describe('KapServerHost 父死看门狗与自采纳守卫', () => {
     await expect(starting).rejects.toThrow(/start cancelled/);
     expect(host.running).toBe(false);
   });
+
+  it('T8 看门狗在 server 存活期间意外退出 → 记录退出信息并按退避重建，stop() 取消待重拉计时器', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58670, 'tok-wd-respawn', 5151));
+    const host = new KapServerHost();
+    await host.ensure();
+    const wd1 = await nextWatchdog();
+    expect(wdState.spawn).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+    try {
+      wd1.emit('exit', 1, null);
+      expect(
+        logState.warn.mock.calls.some(
+          (c) =>
+            c[0] === 'host.kap' &&
+            String(c[1]).includes('parent watchdog exited') &&
+            (c[2] as { willRetry?: boolean } | undefined)?.willRetry === true,
+        ),
+      ).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(2);
+
+      const wd2 = wdState.created.at(-1)!;
+      wd2.emit('exit', 1, null);
+      host.stop();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      host.stop();
+    }
+  });
+
+  it('T8b 看门狗退避上限耗尽后停止重拉（willRetry:false），健康运行 ≥30s 后计数归零', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58671, 'tok-wd-cap', 5152));
+    const host = new KapServerHost();
+    await host.ensure();
+    const wd1 = await nextWatchdog();
+
+    vi.useFakeTimers();
+    try {
+      await vi.advanceTimersByTimeAsync(31_000);
+      wd1.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(2);
+
+      wdState.created.at(-1)!.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(3);
+
+      wdState.created.at(-1)!.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(4);
+
+      wdState.created.at(-1)!.emit('exit', 1, null);
+      expect(
+        logState.warn.mock.calls.some(
+          (c) =>
+            c[0] === 'host.kap' &&
+            String(c[1]).includes('parent watchdog exited') &&
+            (c[2] as { willRetry?: boolean } | undefined)?.willRetry === false,
+        ),
+      ).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(wdState.spawn).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      host.stop();
+    }
+  });
 });

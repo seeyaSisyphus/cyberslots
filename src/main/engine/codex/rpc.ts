@@ -43,6 +43,11 @@ interface Pending {
   method: string;
 }
 
+export interface NdjsonRpcOptions {
+  /** 预期探测性方法名：收到 JSON-RPC -32601（Method not found）时不计入 `compatAudit`，避免降级路径误点亮告警。 */
+  skipRejectedMethodAudit?: ReadonlySet<string>;
+}
+
 export class NdjsonRpc {
   private nextId = 1;
   private readonly reader = createStdioLineReader({
@@ -58,6 +63,7 @@ export class NdjsonRpc {
     stdout: Readable,
     private readonly onNotification: NotificationHandler,
     private readonly onServerRequest: ServerRequestHandler,
+    private readonly opts?: NdjsonRpcOptions,
   ) {
     stdout.setEncoding('utf8');
     stdout.on('data', (chunk: string) => this.feed(chunk));
@@ -141,8 +147,11 @@ export class NdjsonRpc {
       this.pending.delete(Number(id));
       if (msg.error) {
         const e = msg.error as { code?: number; message?: string };
-        // Method not found 集中入账：引擎升级砍方法时各 catch 降级点无需各自重复记录。
-        if (e.code === -32601) compatAudit.record('codex', 'rejected-method', p.method, e.message);
+        // Method not found 集中入账：引擎升级砍方法时各 catch 降级点无需各自重复记录；
+        // 预期探测性方法（如 codexCatalogProbe 的 DEPRECATED `getAuthStatus`）允许按需豁免。
+        if (e.code === -32601 && !this.opts?.skipRejectedMethodAudit?.has(p.method)) {
+          compatAudit.record('codex', 'rejected-method', p.method, e.message);
+        }
         p.reject(new RpcError(e.message ?? `rpc error ${e.code}`, e.code));
       } else {
         p.resolve(msg.result);
@@ -177,6 +186,7 @@ export async function forkThreadWithRecovery(
   lastTurnId: string | undefined,
   threadParams: Json,
   timeoutMs: number,
+  onResult?: (res: Json) => void,
 ): Promise<string> {
   const requestFork = async (rolloutPath?: string): Promise<string> => {
     const res = await withTimeout(
@@ -192,6 +202,7 @@ export async function forkThreadWithRecovery(
     );
     const id = String((res.thread as Json | undefined)?.id ?? '');
     if (!id) throw new Error(L('thread/fork 未返回 thread id', 'thread/fork returned no thread id'));
+    onResult?.(res);
     return id;
   };
   try {

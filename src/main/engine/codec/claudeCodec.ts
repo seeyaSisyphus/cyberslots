@@ -44,10 +44,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
+import { claudeConfigDir } from '../claude/claudeHome';
 
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
 import {
@@ -451,11 +451,10 @@ export function encodeClaudeTranscript(
 
 // ─────────────────────────── 通用接口实现（v2 薄包装） ───────────────────────────
 
-/** 目标 project 目录：`homedir()/.claude/projects/<slug(cwd)>`。与同引擎 fork
- *  （`SessionManager.forkClaudeTranscript`）**同源** —— 两处若分叉，resume 会
- *  找不到文件而静默开新会话，历史看着像凭空丢了。**单一实现**：只在这里算。 */
+/** 目标 project 目录：`$CLAUDE_CONFIG_DIR/projects/<slug(cwd)>`（缺省 `~/.claude/projects/<slug(cwd)>`）。
+ *  与同引擎 fork（`compactionReaders.forkClaudeTranscript`）同源。 */
 function claudeProjectRoot(cwd: string): string {
-  return join(homedir(), '.claude', 'projects', claudeProjectSlug(cwd));
+  return join(claudeConfigDir(), 'projects', claudeProjectSlug(cwd));
 }
 
 /**

@@ -261,7 +261,7 @@ export class SessionRetryRouter {
         sessionId,
         retryText,
         undefined,
-        undefined,
+        s.meta.effort,
         undefined,
         retry.unattendedAuto ? 'cron' : 'auto',
         retry.retryDisplayText ? { displayText: retry.retryDisplayText } : undefined,

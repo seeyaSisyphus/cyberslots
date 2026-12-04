@@ -95,4 +95,74 @@ describe('ClaudeModelWindows', () => {
     expect(mw.lookup('ok')).toBe(128_000);
     await flush(); // 收掉防抖落盘计时器，防 afterEach 删目录后迟到写入报 ENOENT
   });
+
+  it('习得官方裸别名 → 完整模型 id 映射并持久化，未记录别名时按同家族官方模型回落', async () => {
+    const mw = track(new ClaudeModelWindows(file));
+    mw.record({
+      'claude-sonnet-4-6': { contextWindow: 1_000_000 },
+      'claude-opus-4-5-20251101': { contextWindow: 200_000 },
+      'claude-opus-4-6': { contextWindow: 1_000_000 },
+      'deepseek-v4': { contextWindow: 128_000 },
+    });
+    mw.recordAlias('sonnet', 'claude-sonnet-4-6');
+    mw.recordAlias('default', 'claude-opus-4-6');
+    // 非法或自指别名被忽略
+    mw.recordAlias('sonnet', 'sonnet');
+    mw.recordAlias('unknown-slot', 'claude-sonnet-4-6');
+
+    expect(mw.lookup('sonnet')).toBe(1_000_000);
+    expect(mw.lookup('default')).toBe(1_000_000);
+    // opus 未显式 recordAlias，但按同家族最新登记的官方模型 claude-opus-4-6 回落
+    expect(mw.lookup('opus')).toBe(1_000_000);
+    // haiku 既无别名映射也无同家族官方模型 → undefined（绝不串读 deepseek-v4）
+    expect(mw.lookup('haiku')).toBeUndefined();
+
+    await flush();
+    const reloaded = track(new ClaudeModelWindows(file));
+    expect(reloaded.lookup('sonnet')).toBe(1_000_000);
+    expect(reloaded.lookup('default')).toBe(1_000_000);
+  });
+
+  it('网关第三方模型与跨家族热切不得污染裸别名；落盘脏别名自动过滤；同家族与剥后缀按最近观测优先', async () => {
+    // 预埋一份旧版本可能遗留的脏盘别名（sonnet → deepseek-v4）
+    writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        windows: {
+          'deepseek-v4': 128_000,
+          'claude-sonnet-4-6': 200_000,
+        },
+        aliases: {
+          sonnet: 'deepseek-v4',
+          opus: 'claude-sonnet-4-6',
+          default: 'deepseek-v4',
+        },
+      }),
+      'utf8',
+    );
+    const mw = track(new ClaudeModelWindows(file));
+    // 脏盘里的 sonnet→deepseek-v4 被忽略，直接按同家族官方模型命中 200_000
+    expect(mw.lookup('sonnet')).toBe(200_000);
+    expect(mw.lookup('default')).toBeUndefined();
+
+    // 运行时网关模型或热切错绑（opus → sonnet）均被护栏拦截
+    mw.recordAlias('sonnet', 'deepseek-v4');
+    mw.recordAlias('opus', 'claude-sonnet-4-6');
+    expect(mw.lookup('sonnet')).toBe(200_000);
+    expect(mw.lookup('opus')).toBeUndefined();
+
+    // 同家族重新观测已有键应将其推到最新：先 4-6(1M)，后子代理 4-5(200k)，再观测 4-6(1M) → 仍返回 1M
+    mw.record({ 'claude-opus-4-6': { contextWindow: 1_000_000 } });
+    mw.record({ 'claude-opus-4-5-20251101': { contextWindow: 200_000 } });
+    expect(mw.lookup('opus')).toBe(200_000);
+    mw.record({ 'claude-opus-4-6': { contextWindow: 1_000_000 } });
+    expect(mw.lookup('opus')).toBe(1_000_000);
+
+    // 剥后缀回落取最近观测：新记的 claude-sonnet-4-6[1m](1M) 覆盖老的 claude-sonnet-4-6(200k)
+    mw.record({ 'claude-sonnet-4-6[1m]': { contextWindow: 1_000_000 } });
+    expect(mw.lookup('claude-sonnet-4-6[1m]')).toBe(1_000_000);
+    expect(mw.lookup('claude-sonnet-4-6[200k]')).toBe(1_000_000);
+    await flush();
+  });
 });

@@ -42,6 +42,7 @@ import { newestNpmPackage } from '../npmGlobal';
 import { compareSemverTriplet, parseSemverTriplet } from '../semver';
 import { spawnProbe } from '../spawnProbe';
 import { parseClaudeAuthJsonTail, parseClaudeBomJson } from './dialect/wireParse';
+import { claudeConfigDir } from './claudeHome';
 
 export { resolveCommandOnPath } from '../../platform/cliExecutable';
 export type { CliResolveFileSystem as ClaudeResolveFileSystem };
@@ -195,6 +196,8 @@ function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {
  */
 function throwClaudeEnvType(key: string, value: unknown): never {
   const type = errorActualTypeOf(value);
+  const customConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim();
+  const displayPath = customConfigDir ? join(customConfigDir, 'settings.json') : '~/.claude/settings.json';
   throw new EngineStartError(
     {
       source: 'client',
@@ -206,7 +209,7 @@ function throwClaudeEnvType(key: string, value: unknown): never {
       evidence: {
         sourceId: 'claude.settings',
         locator: 'file',
-        displayPath: '~/.claude/settings.json',
+        displayPath,
         keyPath: `env.${key}`,
         actualType: type,
       },
@@ -368,12 +371,25 @@ function parseAuthStatus(out: string, status: number | null): ClaudeAuthStatus {
   const text = out.trim();
   // 尽力从输出里抠出 JSON 段（老版本可能夹带其它行）。
   const parsed = parseClaudeAuthJsonTail(text);
-  if (parsed?.loggedIn) {
-    const oauth = String(parsed.authMethod ?? '').toLowerCase().includes('oauth');
+  if (parsed && typeof parsed.loggedIn === 'boolean') {
+    if (!parsed.loggedIn) return { loggedIn: false, authMethod: 'none' };
+    // 官方 `claude auth status`（claude-code/src/cli/handlers/auth.ts）对 claude.ai 订阅返回
+    // `"claude.ai"`，对 OAuth token 返回 `"oauth_token"`（旧版含 `"oauth"`），API key / 3P
+    // 返回 `"api_key"` / `"api_key_helper"` / `"third_party"`。
+    const method = String(parsed.authMethod ?? '').trim().toLowerCase();
+    const oauth = method.includes('oauth') || method === 'claude.ai' || method === 'claudeai';
     return { loggedIn: true, authMethod: oauth ? 'oauth' : 'apikey' };
   }
-  // 无 JSON 但退出码 0 且输出含 logged in 字样 → 视为已登录（oauth）。
-  if (status === 0 && /logged\s*in|authenticated/i.test(text)) return { loggedIn: true, authMethod: 'oauth' };
+  // 无 JSON 但退出码 0 且输出含肯定 logged in 字样 → 视为已登录（oauth）；
+  // 排除 "not logged in" / "Logged in: false" / "Authenticated: no" 等否定形态。
+  if (
+    status === 0 &&
+    !/\bnot\s+(?:logged\s+in|authenticated)\b/i.test(text) &&
+    !/\b(?:logged\s+in|authenticated)\s*[:=]\s*(?:false|no|0)\b/i.test(text) &&
+    /\b(?:logged\s+in|authenticated)\b/i.test(text)
+  ) {
+    return { loggedIn: true, authMethod: 'oauth' };
+  }
   return { loggedIn: false, authMethod: 'none' };
 }
 
@@ -438,22 +454,30 @@ function asString(value: unknown): string | undefined {
 /** readClaudeEnv 的 settings.env mtime 缓存：settings.json 未变时复用上次解析，
  *  避免用量聚合/视觉匹配等路径逐行重复读盘（resolveClaudeActualModelId 在
  *  usageRows 里按行调用）。进程环境每次现读，保证运行期 env 变化即时生效。 */
-let claudeEnvCache: { mtimeMs: number; env: Record<string, string | undefined> } | undefined;
+let claudeEnvCache: { file: string; mtimeMs: number; size: number; env: Record<string, string | undefined> } | undefined;
 
-/** 只读 ~/.claude/settings.json 的 env 段（不合并进程 env；探针按来源分流用）。 */
+/** 只读 `$CLAUDE_CONFIG_DIR/settings.json`（缺省 `~/.claude/settings.json`）的 env 段（不合并进程 env；探针按来源分流用）。 */
 export function readClaudeSettingsEnv(): Record<string, string | undefined> {
   try {
-    const file = join(homedir(), '.claude', 'settings.json');
+    const file = join(claudeConfigDir(), 'settings.json');
     const stat = statSync(file);
-    if (claudeEnvCache && claudeEnvCache.mtimeMs === stat.mtimeMs) return claudeEnvCache.env;
+    if (
+      claudeEnvCache &&
+      claudeEnvCache.file === file &&
+      claudeEnvCache.mtimeMs === stat.mtimeMs &&
+      claudeEnvCache.size === stat.size
+    ) {
+      return claudeEnvCache.env;
+    }
     const raw = readFileSync(file, 'utf8');
     // PowerShell 写的 settings.json 常带 UTF-8 BOM — JSON.parse 会直接报错，先剥掉。
     const parsed = parseClaudeBomJson<{ env?: Record<string, string | undefined> }>(raw);
     const env = parsed.env ?? {};
-    claudeEnvCache = { mtimeMs: stat.mtimeMs, env };
+    claudeEnvCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, env };
     return env;
   } catch {
-    /* 无 settings.json / 解析失败 → 空 settings env */
+    /* 无 settings.json / 解析失败 → 清空陈旧缓存并回落空 settings env */
+    claudeEnvCache = undefined;
     return {};
   }
 }
@@ -548,6 +572,25 @@ export function claudeModelBaseId(id: string): string {
   return stripModelVariantSuffix(id);
 }
 
+export type ClaudeOfficialModelFamily = 'sonnet' | 'opus' | 'haiku' | 'fable';
+
+const OFFICIAL_CLAUDE_MODEL_RE = /(?:^|[.:/])claude-(?:[\d.-]+-)?(sonnet|opus|haiku|fable)(?:[-@.\d]|$)/i;
+
+/** 从官方 Claude 完整模型 ID（含直连 / Bedrock `anthropic.claude-*` / Vertex `claude-*@...` 与 3.x/4.x 命名）
+ *  提取家族别名；非官方模型或裸别名返回 undefined。 */
+export function claudeOfficialModelFamily(modelId: string): ClaudeOfficialModelFamily | undefined {
+  const base = claudeModelBaseId(modelId).trim();
+  if (!base) return undefined;
+  const m = OFFICIAL_CLAUDE_MODEL_RE.exec(base);
+  return m?.[1]?.toLowerCase() as ClaudeOfficialModelFamily | undefined;
+}
+
+/** 是否为官方 Claude 模型 ID（用于 `default` 槽位在无网关重定向时的真/假漂移区分）。 */
+export function isOfficialClaudeModelId(modelId: string): boolean {
+  const base = claudeModelBaseId(modelId).trim();
+  return /(?:^|[.:/])claude-/i.test(base);
+}
+
 /** Claude 模型下拉可用槽位：内置别名（含 fable）+ 配置了自定义模型时追加 custom。 */
 export function readClaudeModelSlugs(): string[] {
   return resolveClaudeCustomModelId()
@@ -610,7 +653,8 @@ export async function readClaudeSnapshotAsync(explicitEntry?: string): Promise<C
   return buildClaudeSnapshot(explicitEntry, version, auth);
 }
 
-/** 测试/重探用：清版本缓存（转调共享探测的 reset —— 缓存态不再由本文件持有）。 */
+/** 测试/重探用：清版本缓存与 settings env 缓存。 */
 export function resetClaudeProbeCache(): void {
+  claudeEnvCache = undefined;
   cliProbe.reset();
 }

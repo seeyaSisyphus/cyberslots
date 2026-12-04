@@ -350,7 +350,7 @@ export class SessionQueueCoordinator {
             sessionId,
             engineText,
             item.attachments,
-            item.effort,
+            item.effort ?? s.meta.effort,
             item.id,
             origin,
             {
@@ -966,7 +966,7 @@ export class SessionQueueCoordinator {
         sessionId,
         engineText,
         item.attachments,
-        item.effort,
+        item.effort ?? this.host.sessions.get(sessionId)?.meta.effort,
         item.id,
         origin,
         {
