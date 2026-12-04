@@ -14,7 +14,7 @@
 
 34. **跨端设置重写白名单透传守卫（强制）**：桌面端处理移动端心跳、设备注册或局部配置更新（如 `touchLastSeen` 重写 `settings.remote`）时，严禁使用排他性白名单重建配置对象，所有非受管扩展字段（如 `lanRelayEnabled`、`relayExtraUrls`、主题/语言偏好）必须全量透传保活，防止心跳节流回写时静默抹掉用户在桌面配置的独立开关与地址列表。
 
-40. **供应商凭据链探测与用量配额跨端同构（强制）**：供应商套餐余量与余额探测（`providerQuota`）由主进程作为 SSOT 统筹拉取，密钥只读探测必须覆盖全量受支持引擎配置链（含 DSH `.credentials.yaml`），严禁向渲染层或移动端泄露密钥明文；远程 RPC（`usage.providerQuota`）必须与桌面 IPC 保持同构参数透传（如 `dshEnabled`），确保双端配额展示数据源与生命周期绝对一致。
+40. **供应商凭据链探测与用量配额跨端同构（强制）**：供应商套餐余量与余额探测（`providerQuota`）由主进程作为 SSOT 统筹拉取，密钥只读探测必须覆盖全量受支持引擎配置链 —— kimi `config.toml` `providers.*.api_key` / codex `config.toml` `env_key` 环境变量 / omp `agent/models.yml|yaml` `providers.*.{baseUrl,apiKey}`（apiKey 先按环境变量名解析、为空回退字面值）/ opencode `opencode.json|jsonc` `provider.*.options.{baseURL|baseUrl,apiKey}`（`{env:NAME}` 展开）/ DSH `.credentials.yaml`；接入新引擎必须同批接上它的凭据链（漏接不会报错，只会静默整块缺失）；**命令型（`!cmd`）与文件型（`{file:…}`）间接凭据一律跳过** —— 严禁为查余额执行命令、拉起 CLI 或展开任意路径文件；严禁向渲染层或移动端泄露密钥明文；远程 RPC（`usage.providerQuota`）必须与桌面 IPC 保持同构参数透传（如 `dshEnabled`），确保双端配额展示数据源与生命周期绝对一致。
 
 41. **已归档会话远程搜索白名单放行与归档专属作用域（强制）**：移动端检索已归档会话时严禁破坏 `isRemoteVisible` 普通活跃会话安全白名单；必须通过 `SearchSheet` 的 `archivedOnly` 模式携带归档 `sessionIds` 作用域向服务端发起 `session.search`，RPC 服务端定向放行该作用域内的已归档普通会话（仍排除 sidechat 与 race 角色会话）；正文命中跳转至 `#session/:id?archive=1` 携带 `searchHighlight` 实现只读消息平滑滚动与高亮引导。
 

@@ -4,10 +4,10 @@
  * - MiniMax Coding Plan：GET api.minimax{i.com,io}/v1/api/openplatform/coding_plan/remains
  * - DeepSeek：GET api.deepseek.com/user/balance（无 token plan，查余额）
  *
- * apiKey 从两个引擎的本地配置探测（kimi config.toml / codex env_key 环境
- * 变量）；再从 dsh 凭据链只读探测 DeepSeek key（dsh 引擎默认启用；
- * dshCredential.ts，环境 > .credentials.yaml > 主目录 .env，对齐
- * dsh-credentials-local 优先级）。全程只在主进程使用，从不跨进 renderer。
+ * apiKey 从 kimi config.toml、codex env_key 环境变量、omp models.yml、
+ * opencode json/jsonc 本地配置只读探测；再从 dsh 凭据链补充 DeepSeek key
+ * （环境 > .credentials.yaml > 主目录 .env）。命令型/文件型间接凭据不展开，
+ * 全程只在主进程使用，从不跨进 renderer。
  * 结果带 5 分钟 TTL 缓存 + in-flight 去重（force 跳过缓存）。
  */
 
@@ -18,9 +18,12 @@ import { parse as tomlParse } from 'smol-toml';
 import type { ProviderQuotaInfo, QuotaProviderId, QuotaTierInfo } from '@shared/types';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { dshHome } from '../engine/dsh/resolveDsh';
+import { ompSessionStorage } from '../engine/ompShared/ompHome';
+import { resolveOpencodeConfigPath } from '../engine/opencode/resolveOpencode';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { detectDshDeepseekKey } from './dshCredential';
+import { detectOmpCredentials, detectOpencodeCredentials } from './engineConfigCredentials';
 
 type Json = Record<string, unknown>;
 
@@ -127,6 +130,28 @@ function detectKeys(): Map<QuotaProviderId, DetectedKey> {
     }
   } catch {
     /* ignore */
+  }
+
+  // omp：agent/models.yml（或 .yaml）providers.*.{baseUrl,apiKey}。
+  // apiKey 沿用 omp 语义：先当环境变量名，未设/为空再回退字面值。
+  try {
+    for (const credential of detectOmpCredentials(ompSessionStorage().agentDir)) {
+      const hit = classifyUrl(credential.baseUrl);
+      offer(hit?.p, credential.apiKey, hit?.intl);
+    }
+  } catch {
+    /* 配置损坏不阻断其他引擎 */
+  }
+
+  // opencode：全局 opencode.json/jsonc provider.*.options.{baseURL|baseUrl,apiKey}。
+  try {
+    const config = resolveOpencodeConfigPath();
+    for (const credential of detectOpencodeCredentials(config.configPath, config.configExists)) {
+      const hit = classifyUrl(credential.baseUrl);
+      offer(hit?.p, credential.apiKey, hit?.intl);
+    }
+  } catch {
+    /* 配置损坏不阻断其他引擎 */
   }
 
   // dsh 引擎默认启用：dsh 凭据链只读探测 DeepSeek key（环境 > .credentials.yaml
