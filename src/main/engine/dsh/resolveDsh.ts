@@ -410,6 +410,23 @@ export function dshInstalledStatic(input: DshResolveInput): boolean {
 }
 
 /**
+ * 托管启动前探测 `dsh` CLI 是否真实存在，避免未安装时分配端口并通过 `shell: true`
+ * 拉起 `dsh web`（秒退 code 127 + 触发 Darwin 台账采集失败与看门狗噪音）。
+ */
+export async function isDshLaunchAvailable(input: DshResolveInput, opts?: CliResolveOptions): Promise<boolean> {
+  const explicitTarget = resolveExplicitCliTarget(input.cliPath, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return true;
+    if (!explicitTarget.bare) return false;
+    return (await probeVersionAsync(input)) !== undefined;
+  }
+  const src = input.sourceDir?.trim();
+  if (src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))) return true;
+  if (resolveCommandOnPath('dsh', opts)) return true;
+  return (await probeVersionAsync(input)) !== undefined;
+}
+
+/**
  * 最近一次解析输入（由 `probeVersionAsync` 统一发布，见那里的注释）。
  *
  * 为什么要有这个槽位：原生交接的可用性闸门（`dshNativeHandoverAvailable`）必须是

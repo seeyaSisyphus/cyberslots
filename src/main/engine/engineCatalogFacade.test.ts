@@ -393,4 +393,38 @@ describe('engineCatalogFacade', () => {
     const cachedAfter = await loadEngineConfigsSnap(false, settings);
     expect(cachedAfter.codex.authMode).toBe('chatgpt');
   });
+
+  it('skips dsh, omp, and opencode catalog probes when snapshot marks them uninstalled', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const dshCatalog = createFakeDshCatalogService();
+    const dshGetSpy = vi.spyOn(dshCatalog, 'get');
+    const opencodeGetSpy = vi.fn();
+
+    mockReadEngineConfigs.mockResolvedValueOnce(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        dsh: { installed: false },
+        omp: { installed: false },
+        opencode: { installed: false },
+        pi: { installed: false },
+      }),
+    );
+
+    const catalog = await getEngineSettingsCatalog(
+      {
+        settings,
+        dshCatalog,
+        opencodeHost: { getCatalog: opencodeGetSpy } as never,
+      },
+      { force: true },
+    );
+
+    expect(dshGetSpy).not.toHaveBeenCalled();
+    expect(mockFetchOmpCatalogCached).not.toHaveBeenCalled();
+    expect(opencodeGetSpy).not.toHaveBeenCalled();
+    expect(catalog.dsh).toBeUndefined();
+    expect(catalog.omp).toBeUndefined();
+    expect(catalog.opencode).toBeUndefined();
+  });
 });

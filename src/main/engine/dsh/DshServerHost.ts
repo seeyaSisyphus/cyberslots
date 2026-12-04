@@ -69,6 +69,7 @@ import {
 } from './protocol';
 import {
   assertDshProtocolVersion,
+  isDshLaunchAvailable,
   resolveDshLaunch,
   assertDshNodeRuntime,
   warmDshProbe,
@@ -268,6 +269,25 @@ export class DshServerHost {
 
   private async start(): Promise<DshServerInfo> {
     await this.reclaimOrphanedServers(true);
+    if (!(await isDshLaunchAvailable(this.input))) {
+      log.debug('dsh.host', 'dsh CLI not found; skipping server spawn', {
+        cliPath: this.input.cliPath || undefined,
+        sourceDir: this.input.sourceDir || undefined,
+      });
+      throw new EngineStartError(
+        {
+          source: 'client',
+          cause: 'environment',
+          impact: 'blocking',
+          phase: 'spawn',
+          code: 'cli.not-found',
+        },
+        L(
+          '未找到 dsh CLI。请安装 dsh，或在设置中配置 CLI 路径 / 源码目录。',
+          'dsh CLI not found. Install dsh or configure the CLI path / source dir in Settings.',
+        ),
+      );
+    }
     // 协议版本闸口：0.1.3-alpha.1 起会话流换面（assistant-stream 实时帧、
     // assistant/message settlement、斜杠错误码、submittedAttachments）——
     // 更旧的 server 会在 follow 与 commands 上直接失败，提前给可读错误。

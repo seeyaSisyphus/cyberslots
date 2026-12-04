@@ -6,6 +6,7 @@ import WebSocket from 'ws';
 
 import { MemoryChildProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { EngineStartError, attributeStartupError } from '../engineError';
+import { DshCatalogService } from './DshCatalog';
 import { DshServerHost, formatDshStderrTail, type DshServerInfo } from './DshServerHost';
 
 describe('DSH stderr 首尾保留', () => {
@@ -192,5 +193,31 @@ describe('DSH 跨重启回收生命周期', () => {
     expect(() => closeWs.call(host)).not.toThrow();
     expect(fakeWs.terminated).toBe(true);
     expect(fakeWs.closed).toBe(false);
+  });
+
+  it('未安装 dsh CLI 时 ensure 直接报 cli.not-found 不 spawn 子进程，DshCatalogService 返回降级目录不抛错', async () => {
+    const missingCli = `/nonexistent-cyberslots-dsh-${Date.now()}/bin/dsh`;
+    const host = new DshServerHost({ cliPath: missingCli }, undefined, { warmProbe: false });
+
+    const error = await host.ensure().then(
+      () => { throw new Error('未安装 dsh 不应就绪'); },
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(EngineStartError);
+    if (error instanceof EngineStartError) {
+      expect(error.detail).toMatchObject({
+        source: 'client',
+        cause: 'environment',
+        phase: 'spawn',
+        code: 'cli.not-found',
+      });
+    }
+    expect(Reflect.get(host, 'child')).toBeUndefined();
+
+    const catalogService = new DshCatalogService(host, () => ({ cliPath: missingCli }));
+    const catalog = await catalogService.get();
+    expect(catalog.models).toEqual([]);
+    expect(catalog.presets.length).toBeGreaterThan(0);
+    expect(catalog.error).toBeTruthy();
   });
 });

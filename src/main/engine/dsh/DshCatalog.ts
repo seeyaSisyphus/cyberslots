@@ -23,6 +23,7 @@
 import type { DshAgentPresetEntry, DshCatalog, DshModelEntry } from '@shared/types';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
+import { EngineStartError } from '../engineError';
 import { agentPresetFallbackReason, dshRpc, parseAgentPresets, parseModelCatalog } from './protocol';
 import type { DshServerHost } from './DshServerHost';
 import type { DshResolveInput } from './resolveDsh';
@@ -74,7 +75,14 @@ export class DshCatalogService {
 
   /** 拉目录（按 server 代次缓存；force 绕过缓存重新拉取）。 */
   async get(force = false): Promise<DshCatalog> {
-    await this.host.ensure(this.input?.());
+    try {
+      await this.host.ensure(this.input?.());
+    } catch (err) {
+      if (err instanceof EngineStartError && err.detail.code === 'cli.not-found') {
+        return { models: [], presets: STATIC_PRESET_FALLBACK, error: err.message };
+      }
+      throw err;
+    }
     const gen = this.host.gen;
     if (!force && this.cache && this.cache.gen === gen) return this.cache.catalog;
     if (this.inflight && this.inflight.gen === gen) return this.inflight.p;

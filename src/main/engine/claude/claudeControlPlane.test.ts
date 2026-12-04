@@ -256,4 +256,76 @@ describe('ClaudeControlPlane', () => {
       response: { subtype: 'success', request_id: 'cli-dlg-1', response: { approved: true } },
     });
   });
+
+  it('cancelOpenPermissions 拒绝并收口权限卡，迟到 control_cancel_request 不误报 untracked', () => {
+    const { control, events, sent, counts } = setup();
+    const reqEv = decodeClaudeInboundObject({
+      type: 'control_request',
+      request_id: 'cli-perm-1',
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf tmp' } },
+    }).event;
+    if (reqEv.kind === 'control_request') control.handleControlRequest(reqEv);
+    const req = events.find((e) => e.type === 'permission.request') as Extract<EngineEvent, { type: 'permission.request' }>;
+    expect(control.pendingPermissions.size).toBe(1);
+
+    control.cancelOpenPermissions();
+
+    expect(control.pendingPermissions.size).toBe(0);
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === req.requestId && e.optionId === undefined)).toBe(true);
+    expect(sent.at(-1)).toMatchObject({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: 'cli-perm-1', response: { behavior: 'deny' } },
+    });
+    expect(counts().resumed).toBe(1);
+
+    // CLI 随后发来同一 request_id 的 control_cancel_request：命中去重集合，不再重复发帧或报错
+    const countBefore = events.length;
+    control.handleControlCancelRequest('cli-perm-1');
+    expect(events.length).toBe(countBefore);
+  });
+
+  it('settlePermissionsForTurn / abandonOpenPermissions 发裸 resolved 且不向 CLI 伪造应答', () => {
+    const { control, events, sent } = setup();
+    const req1 = decodeClaudeInboundObject({
+      type: 'control_request',
+      request_id: 'cli-perm-settle',
+      request: { subtype: 'can_use_tool', tool_name: 'Edit', input: {} },
+    }).event;
+    if (req1.kind === 'control_request') control.handleControlRequest(req1);
+    control.settlePermissionsForTurn('interrupted');
+    expect(control.pendingPermissions.size).toBe(0);
+    expect(sent).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(1);
+
+    const req2 = decodeClaudeInboundObject({
+      type: 'control_request',
+      request_id: 'cli-perm-abandon',
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} },
+    }).event;
+    if (req2.kind === 'control_request') control.handleControlRequest(req2);
+    control.abandonOpenPermissions();
+    expect(control.pendingPermissions.size).toBe(0);
+    expect(sent).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(2);
+  });
+
+  it('dispose 会拒绝并收口仍挂起的普通权限卡（发 deny + 裸 permission.resolved）', () => {
+    const { control, events, sent } = setup();
+    const reqEv = decodeClaudeInboundObject({
+      type: 'control_request',
+      request_id: 'cli-perm-dispose',
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: {} },
+    }).event;
+    if (reqEv.kind === 'control_request') control.handleControlRequest(reqEv);
+    const req = events.find((e) => e.type === 'permission.request') as Extract<EngineEvent, { type: 'permission.request' }>;
+
+    control.dispose();
+
+    expect(control.pendingPermissions.size).toBe(0);
+    expect(sent.at(-1)).toMatchObject({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: 'cli-perm-dispose', response: { behavior: 'deny', message: 'session disposed' } },
+    });
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === req.requestId)).toBe(true);
+  });
 });

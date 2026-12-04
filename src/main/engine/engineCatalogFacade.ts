@@ -341,9 +341,9 @@ async function buildCatalog(
   const probeForce = force || refresh;
   const snap = await loadEngineConfigsSnap(probeForce, deps.settings);
   const settings = deps.settings.get();
-  const ocRaw = deps.opencodeHost ? deps.opencodeHost.getCatalog(force, refresh) : null;
-  const ompRaw = fetchOmpCatalogCached(force);
-  const dshRaw = deps.dshCatalog ? deps.dshCatalog.get(force) : null;
+  const ocRaw = deps.opencodeHost && snap.opencode?.installed !== false ? deps.opencodeHost.getCatalog(force, refresh) : null;
+  const ompRaw = snap.omp?.installed !== false ? fetchOmpCatalogCached(force) : null;
+  const dshRaw = deps.dshCatalog && snap.dsh?.installed !== false ? deps.dshCatalog.get(force) : null;
   const agy = deps.warmAntigravity
     ? deps.warmAntigravity(settings.antigravityCliPath, probeForce, settleSegment)
     : { raw: null, settled: Promise.resolve(null) };
@@ -355,7 +355,7 @@ async function buildCatalog(
 
   const [ocCatalog, ompCatalog, dshCatalog, agyCatalog, piCatalog] = await Promise.all([
     ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
-    settleSegment(ompRaw, 0, 'omp'),
+    ompRaw ? settleSegment(ompRaw, 0, 'omp') : Promise.resolve(null),
     dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
     agy.settled as Promise<AgyCatalogData | null>,
     piRaw ? settleSegment(piRaw, PI_CATALOG_BUDGET_MS, 'pi') : Promise.resolve(null),

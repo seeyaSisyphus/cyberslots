@@ -36,6 +36,7 @@ import { KapServerHost } from './engine/kimi/KapServerHost';
 import { DshServerHost } from './engine/dsh/DshServerHost';
 import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
 import { DshCatalogService } from './engine/dsh/DshCatalog';
+import { isDshLaunchAvailable } from './engine/dsh/resolveDsh';
 import { TerminalService } from './terminal/TerminalService';
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
@@ -47,6 +48,7 @@ import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter, syncNotificationPopupTheme } from './notify/NotificationCenter';
 import { ensureContextMenuRegistration } from './platform/contextMenu';
 import {
+  beginDarwinRegistryWatchdogShutdown,
   flushManagedChildRegistry,
   initManagedChildrenRegistry,
   stopDarwinRegistryWatchdog,
@@ -116,6 +118,7 @@ import {
 import { installAppMenu, routeSelectAll } from './appMenu';
 import { clearSystemNodeCache } from './engine/systemNode';
 import { invalidateAllCliVersionProbes } from './engine/cliVersionProbe';
+import { invalidateOmpCatalogFailureCache } from './engine/ompShared/resolveOmp';
 import { invalidateAntigravityCliPresence } from './engine/antigravity/resolveAntigravity';
 import { applyDarwinStaticPathFallback, hydrateDarwinLoginShellEnv, setDarwinLoginShellEnvReady } from './platform/loginShellPath';
 import {
@@ -913,6 +916,7 @@ function startApp(): void {
           invalidateAntigravityCliPresence();
           invalidateEngineConfigVersionCache();
           invalidateAllCliVersionProbes();
+          invalidateOmpCatalogFailureCache();
           invalidateEngineConfigsSnapshot();
           log.info('app.startup', 'darwin login shell PATH hydrated', { keys: loginEnv.extractedKeys });
         }
@@ -1025,7 +1029,10 @@ function startApp(): void {
     void loginEnvReady.then((loginEnv) => {
       void kapHost?.detectAtStartup().catch(() => undefined);
       if (loginEnv.applied) {
-        void dshCatalog.get(true).catch(() => undefined);
+        const dshInput = { cliPath: settings.get().dshCliPath, sourceDir: settings.get().dshSourceDir };
+        void isDshLaunchAvailable(dshInput)
+          .then((available) => (available ? dshCatalog.get(true) : undefined))
+          .catch(() => undefined);
       }
     });
     terminal = new TerminalService();
@@ -1584,6 +1591,7 @@ function startApp(): void {
     disposeConfirmation: () => quitConfirmation?.dispose(),
     setQuitting: () => {
       quitting = true;
+      beginDarwinRegistryWatchdogShutdown();
     },
     cleanup: () => {
       log.info('app.shutdown', 'before-quit: disposing services', { isDev });
@@ -1658,6 +1666,7 @@ function startApp(): void {
     process.once('SIGTERM', () => {
       log.info('app.shutdown', 'external SIGTERM received; bypassing quit confirmation', {});
       osSessionEnding = true;
+      beginDarwinRegistryWatchdogShutdown();
       app.quit();
     });
   }

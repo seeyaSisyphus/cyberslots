@@ -101,3 +101,18 @@
 - **待用户实测（真机）** —— 授予辅助功能 + 屏幕录制后：① 连续发 5 条以上命令（含 `get_screen_size` ×3）进程不崩、逐条返回；② `list_windows` 有真实窗口、`tree` 有控件树、`click(id)` 生效；③ `launch({ name: 'Safari' })` 等按名称能起应用；④ `capture_screen` 有内容（`capture_window` 在 VM 的窗口服务器下受限，属环境限制，非代码缺陷）。
 
 > 行为口诀：**「JXA 不是 ObjC 运行时 —— C 函数要先 `bindFunction`，空指针要传 `$()`，`NSNotFound` 是 `undefined` 不是常量，容器里的元素还是包装对象」**。
+
+## 十二、2026-12-04 追加：退出期台账看门狗的关机语义（纯实现缺陷，非功能设计遗漏）
+
+> 现场来自 macOS 复测日志：`{"scope":"platform.ownership","msg":"darwin registry watchdog exited unexpectedly","data":{"signal":"SIGTERM","attempt":1,"willRetry":true}}`。用户初判为「主动换代后重试却用 unexpectedly 表达」，复核后**纠正**：本模块没有「主动换代」通道，正常退役走 stdin 写 `retire-clean`（见 §六）。真实根因是**退出期竞态**。
+
+- **① 根因** —— `registryWatchdog` 与主进程同为 `process.execPath`（`ELECTRON_RUN_AS_NODE=1`），外部 `pkill` / 同一批 `SIGTERM` 会同时打中主进程与看门狗；而 `stopDarwinRegistryWatchdogAsync()` 要等到 `before-quit` 的异步清理（`sessions.disposeAll()`）**收尾后**才调用并把 `registryWatchdogStopped` 置真。看门狗在这个清理窗口先被 `SIGTERM` 打死时，`wd.once('exit')` 看到的仍是「运行期异常退出」：既打出误导性的 `warn(… unexpectedly, willRetry: true)`，又在退出途中排程 1s 后的**重建定时器**。属纯实现/时序缺陷（缺一个「已进入不可逆退出流」的状态位），不是功能设计遗漏。
+- **② 改法（`src/main/platform/processOwnership.ts`）** —— 新增 `registryWatchdogShuttingDown` 与导出 `beginDarwinRegistryWatchdogShutdown()`：只置关机标志并清掉重连定时器，**不发 `retire-clean`**（清理期若主进程遭 `SIGKILL`，看门狗仍需承担孤儿清扫保护，退役仍由清理收尾的 `stopDarwinRegistryWatchdogAsync` / 同步兜底负责）。`ensureDarwinRegistryWatchdog` 与重建定时器回调都加该标志；退出期的 `exit` 事件降为 `log.debug('darwin registry watchdog exited during shutdown')` 且**不排程重建**。`stopDarwinRegistryWatchdog(Async)` 同样置位（幂等）；另加 `resetDarwinRegistryWatchdogForTest()` 供单测隔离。
+- **③ 接线（`src/main/index.ts`）** —— 在两处不可逆退出入口立即标记：`QuitFlow` 的 `setQuitting`（用户取消退出确认时**不**触发，此时清理未开始）与 `process.once('SIGTERM')` 处理器（抢在同批 `SIGTERM` 打死看门狗之后、`before-quit` 之前）。
+- **④ 刻意保留的行为** —— **运行期**看门狗真被外部信号杀掉时，仍是 `warn` + 1s/3s/10s 退避自愈（那是真的「崩溃保护丢失」），绝不把所有 `SIGTERM` 一律降级成 debug。
+- **⑤ 回归锚点（`src/main/platform/processOwnership.test.ts`）** —— 新增用例：调 `beginDarwinRegistryWatchdogShutdown()` 后看门狗因 `SIGTERM` 退出 → 只打 debug、不打 warn、不排程重建、也不提前向 stdin 写 `retire-clean`；未标记的运行期同类退出仍打 warn 并走退避重试。`afterEach` 调用 `resetDarwinRegistryWatchdogForTest()` 防跨用例污染。
+- **验证与待实测** —— 定向 16 文件 315 例全绿；按契约 417 **未跑全量**。**待用户实测**：macOS 上先让一个受管子进程（opencode / kimi / dsh server）就位使看门狗在位，再 `Cmd+Q` 或 `pkill` 退出 —— 日志应为 `debug` 级 `darwin registry watchdog exited during shutdown`，不再出现 `exited unexpectedly (SIGTERM, willRetry: true)`。
+
+> 行为口诀：**「退出期看门狗只许安静离场，不许重建；运行期意外死亡仍要 warn + 退避 —— 两件事不能混用一句话」**。
+
+> [← 返回总览](../index.md)

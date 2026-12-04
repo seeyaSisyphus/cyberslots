@@ -474,6 +474,7 @@ export class ClaudeAdapter
   private handleProcessExit(code: number | null, signal: string | null): void {
     if (this.disposed) return;
     this.controlPlane.abandonOpenQuestions('cancel');
+    this.controlPlane.abandonOpenPermissions();
     this.subagents.stopAllOutputPollers();
     this.subagents.cancelOpenSubagentCards();
     this.workflows.cancelOpenWorkflowCards();
@@ -852,6 +853,7 @@ export class ClaudeAdapter
 
   async cancel(): Promise<void> {
     this.controlPlane.cancelOpenQuestions();
+    this.controlPlane.cancelOpenPermissions();
     if (!this.promptActive) {
       if (this.goalRuntime.injectedTurnActive) {
         this.sendInterrupt('user');

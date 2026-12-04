@@ -87,6 +87,7 @@ export class ClaudeControlPlane {
   readonly pendingSteerCancels = new Map<string, PendingClaudeSteerCancel>();
   private readonly completedSteerTurns = new Set<number>();
   private readonly pendingInterTurnSteerUuids = new Set<string>();
+  private readonly recentlyCancelledCliRequestIds = new Set<string>();
 
   constructor(private readonly host: ClaudeControlPlaneHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
@@ -112,29 +113,54 @@ export class ClaudeControlPlane {
     return this.host.steerKernel.pendingCount();
   }
 
+  private rememberCancelledCliRequestId(id: string): void {
+    if (!id) return;
+    if (this.recentlyCancelledCliRequestIds.has(id)) this.recentlyCancelledCliRequestIds.delete(id);
+    this.recentlyCancelledCliRequestIds.add(id);
+    while (this.recentlyCancelledCliRequestIds.size > 32) {
+      const oldest = this.recentlyCancelledCliRequestIds.values().next().value;
+      if (oldest === undefined) break;
+      this.recentlyCancelledCliRequestIds.delete(oldest);
+    }
+  }
+
+  private closeOpenPermissions(opts: { denyReason?: string }): number {
+    if (this.pendingPermissions.size === 0) return 0;
+    let count = 0;
+    for (const [uiId, pending] of [...this.pendingPermissions]) {
+      this.pendingPermissions.delete(uiId);
+      this.rememberCancelledCliRequestId(pending.cliRequestId);
+      if (opts.denyReason !== undefined) {
+        pending.resolve({ behavior: 'deny', message: opts.denyReason });
+      }
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: uiId });
+      count += 1;
+    }
+    return count;
+  }
+
   /** 进程重开或会话重置时作废在途撤回与 steer 台账（旧进程不会再发回执/命运帧）。 */
   resetGenerationSteers(): void {
     this.clearPendingSteerCancels();
     this.completedSteerTurns.clear();
     this.pendingInterTurnSteerUuids.clear();
+    this.recentlyCancelledCliRequestIds.clear();
     this.host.steerKernel.reset('session');
   }
 
   /** `conversation_reset`：关闭仍挂起的权限卡并作废整代提问卡。 */
   clearPromptsOnReset(): void {
-    for (const uiId of this.pendingPermissions.keys()) {
-      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: uiId });
+    this.closeOpenPermissions({});
+    for (const flow of this.questions.flowValues()) {
+      this.rememberCancelledCliRequestId(flow.cliRequestId);
     }
-    this.pendingPermissions.clear();
     this.abandonOpenQuestions('cancel');
   }
 
   /** 会话销毁：拒绝所有未结权限/提问流、作废 steer 账本与撤回等待器。 */
   dispose(): void {
-    for (const [id, pending] of this.pendingPermissions) {
-      pending.resolve({ behavior: 'deny', message: 'session disposed' });
-      this.pendingPermissions.delete(id);
-    }
+    this.closeOpenPermissions({ denyReason: 'session disposed' });
+    this.recentlyCancelledCliRequestIds.clear();
     for (const flow of this.questions.flowValues()) {
       this.respondPermission(flow.cliRequestId, { behavior: 'deny', message: 'session disposed' });
     }
@@ -181,6 +207,8 @@ export class ClaudeControlPlane {
       }
       this.emitStatusAfterAnswer();
       log.info('engine.claude', 'control request cancelled by engine', { requestId });
+    } else if (this.recentlyCancelledCliRequestIds.delete(requestId)) {
+      log.debug('engine.claude', 'control cancel matched already-cancelled request', { requestId });
     } else {
       reportProtocolIssue({
         kind: 'unknown',
@@ -468,6 +496,7 @@ export class ClaudeControlPlane {
       emitResolved: true,
     });
     for (const flow of this.questions.flowValues()) {
+      this.rememberCancelledCliRequestId(flow.cliRequestId);
       this.respondPermission(flow.cliRequestId, {
         behavior: 'deny',
         message: L('用户取消', 'User cancelled'),
@@ -477,8 +506,35 @@ export class ClaudeControlPlane {
       this.questions.deleteFlow(uiId);
     }
     log.debug('engine.claude', 'cancelled open questions', { count: settled.length });
-    if (this.pendingPermissions.size === 0) this.host.resumeTurnWatchdog();
-    this.emitStatusAfterAnswer();
+    if (this.pendingPermissions.size === 0) {
+      this.host.resumeTurnWatchdog();
+      this.emitStatusAfterAnswer();
+    }
+  }
+
+  /** 取消出口：拒绝并收口仍在挂起的普通权限/目标审批卡，解除 CLI control_request 阻塞。 */
+  cancelOpenPermissions(): void {
+    const count = this.closeOpenPermissions({ denyReason: L('用户取消', 'User cancelled') });
+    if (count === 0) return;
+    log.debug('engine.claude', 'cancelled open permissions', { count });
+    if (this.questions.flowCount === 0) {
+      this.host.resumeTurnWatchdog();
+      this.emitStatusAfterAnswer();
+    }
+  }
+
+  /** 回合终态：收口仍挂起的普通权限/目标审批卡（发裸 resolved，不向 CLI 伪造应答）。 */
+  settlePermissionsForTurn(stopReason: string): void {
+    const count = this.closeOpenPermissions({});
+    if (count === 0) return;
+    log.debug('engine.claude', 'settled open permissions on turn end', { stopReason, count });
+    if (this.questions.flowCount === 0) this.host.resumeTurnWatchdog();
+  }
+
+  /** 进程退出/换代终结：逐张补发裸 resolved 并清空挂起权限账本。 */
+  abandonOpenPermissions(): void {
+    const count = this.closeOpenPermissions({});
+    if (count > 0) log.debug('engine.claude', 'abandoned open permissions', { count });
   }
 
   /** 引擎换代 / 进程代际终结：逐张按答案回带 resolved 后清理流索引。 */

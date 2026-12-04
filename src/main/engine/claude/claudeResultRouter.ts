@@ -283,9 +283,10 @@ export class ClaudeResultRouter {
     this.apiCallsReportedByModel.clear();
     this.host.subagents.heldDurationMs = 0;
     this.host.subagents.turnHeld = false;
-    // 回合终态：开放提问统一交给 pipeline/K6 按 stopReason 结清（正常回合末只收口前台卡，
-    // 取消 / 错误 / interrupted 全清）；turnHeld 挂起路径在 result 到达时已提前 return，不在此结清。
+    // 回合终态：开放提问与普通权限统一在 turn.ended 前结清（正常回合末只收口提问前台卡，
+    // 挂起权限卡发裸 resolved 避免 idle-with-blocking）；turnHeld 挂起路径在 result 到达时已提前 return。
     this.host.controlPlane.settleQuestionsForTurn(stopReason);
+    this.host.controlPlane.settlePermissionsForTurn(stopReason);
     if (!this.host.isPromptActive() && !this.host.hasTurnDone() && !this.host.goalRuntime.injectedTurnActive) {
       const postSettle =
         (usage && (usage.inputTokens || usage.outputTokens || usage.cachedInputTokens) ? usage : undefined) ??
@@ -314,6 +315,31 @@ export class ClaudeResultRouter {
 
     if (compacting) {
       this.host.systemRouter.finishManualCompactTurn(stopReason, this.host.getTurnId());
+    }
+    // 冲刷去抖中的同步子代理收卡，并清扫本回合仍处于 in_progress 的前台工具卡（跳过后台任务/监控卡，防提前收敛）。
+    this.host.subagents.flushPendingCloses();
+    const turnId = this.host.getTurnId();
+    const settleStatus: 'failed' | 'canceled' = stopReason === 'error' ? 'failed' : 'canceled';
+    for (const card of this.host.toolCards.snapshot()) {
+      if (card.terminal || card.turnId !== turnId) continue;
+      if (
+        card.content?.background === true ||
+        this.host.subagents.bgTaskToolUses.has(card.toolCallId) ||
+        this.host.subagents.bgSniffedToolUses.has(card.toolCallId) ||
+        this.host.subagents.asyncTaskIds.has(card.toolCallId) ||
+        this.host.workflows.monitorCards.has(card.toolCallId)
+      ) {
+        continue;
+      }
+      if (this.host.subagents.settleOpenForegroundSubagentCard(card.toolCallId, turnId, settleStatus)) {
+        continue;
+      }
+      this.host.toolCards.emitSettle({
+        turnId,
+        toolCallId: card.toolCallId,
+        mode: 'patch',
+        status: settleStatus,
+      });
     }
     const usageHasData = (x: UsageInfo | undefined): x is UsageInfo =>
       x != null && (x.inputTokens ?? 0) + (x.outputTokens ?? 0) + (x.cachedInputTokens ?? 0) > 0;

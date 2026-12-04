@@ -359,6 +359,46 @@ export class ClaudeSubagents {
     this.closedSubagentToolUses.clear();
   }
 
+  /** 冲刷处于 500ms 去抖窗的同步子代理收卡，确保回合收尾前完成终态落盘。 */
+  flushPendingCloses(): void {
+    if (this.pendingClose.size === 0) return;
+    for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
+    this.pendingClose.clear();
+    this.cardKernel.submit({
+      kind: 'subagent.control',
+      op: 'flush-due',
+      atMs: Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  /** 回合收尾时同步结算尚未收到 tool_result 的前台子代理卡，保持 K7 与工具卡一致。 */
+  settleOpenForegroundSubagentCard(toolCallId: string, turnId: number, status: 'canceled' | 'failed'): boolean {
+    const card = this.subagentCards.get(toolCallId);
+    if (!card) return false;
+    const pc = this.pendingClose.get(toolCallId);
+    if (pc) {
+      clearTimeout(pc.timer);
+      this.pendingClose.delete(toolCallId);
+    }
+    card.stream.close();
+    this.subagentCards.delete(toolCallId);
+    const meta = toSubagentMeta(card);
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId,
+      turnId,
+      status,
+      isBackground: false,
+      immediate: true,
+      ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) } : {}),
+      ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
+      ...(meta?.stats ? { stats: meta.stats } : {}),
+    });
+    return true;
+  }
+
   // ------------------------------------------------------- subagent cards/io
 
   /** 同步子代理收卡去抖。 */

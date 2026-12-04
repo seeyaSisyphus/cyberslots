@@ -418,14 +418,30 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 
 
 /** 进程级目录缓存 —— IPC（桌面设置页）与远程 RPC（手机端设置页）共用同一份：
- *  避免每次请求都 spawn omp models --json。失败/空结果不缓存（下次调用可重探）；
- *  并发调用单飞；force = 显式重拉；TTL 过期自动失效（默认 60s）。 */
+ *  避免每次请求都 spawn omp models --json。成功与失败结果分开记账：成功缓存 60s，
+ *  失败/空目录短期冷却 60s（对齐 piCatalogProbe，避免无凭据时反复 spawn + warn）；
+ *  并发调用单飞；force = 显式重拉并绕过冷却；代数隔离防迟到旧请求倒灌。 */
 let ompCatalogCache: { at: number; data: OmpCatalog } | undefined;
+let ompCatalogFailCache: { at: number; data: OmpCatalog } | undefined;
 let ompCatalogInflight: Promise<OmpCatalog> | undefined;
+let ompCatalogGen = 0;
 const OMP_CATALOG_TTL_MS = 60_000; // 60 秒新鲜窗口，运行期间新增模型可见
+export const OMP_CATALOG_FAIL_TTL_MS = 60_000; // 失败/空结果短期冷却，防止无凭据反复重探
+
+/** 作废 omp 模型目录失败冷却（如 login shell PATH 水合应用后触发重探）。 */
+export function invalidateOmpCatalogFailureCache(): void {
+  ompCatalogFailCache = undefined;
+}
+
+/** 仅单测：重置进程级 omp 模型目录缓存与冷却状态。 */
+export function resetOmpCatalogCacheForTest(): void {
+  ompCatalogCache = undefined;
+  ompCatalogFailCache = undefined;
+  ompCatalogInflight = undefined;
+  ompCatalogGen += 1;
+}
 
 export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
-  // 失败/空结果不命中：允许后续重试（引擎刚启动/登录中/首次配置）。
   if (!force && ompCatalogCache && !ompCatalogCache.data.error && ompCatalogCache.data.models.length > 0) {
     const age = Date.now() - ompCatalogCache.at;
     if (age < OMP_CATALOG_TTL_MS) {
@@ -433,10 +449,18 @@ export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
     }
   }
   if (!force && ompCatalogInflight) return ompCatalogInflight;
+  if (!force && ompCatalogFailCache && Date.now() - ompCatalogFailCache.at < OMP_CATALOG_FAIL_TTL_MS) {
+    return Promise.resolve(ompCatalogFailCache.data);
+  }
+  const gen = ++ompCatalogGen;
   const load = fetchOmpCatalog().then((catalog) => {
-    // 成功且有数据才缓存
-    if (!catalog.error && catalog.models.length > 0) {
-      ompCatalogCache = { at: Date.now(), data: catalog };
+    if (gen === ompCatalogGen) {
+      if (!catalog.error && catalog.models.length > 0) {
+        ompCatalogCache = { at: Date.now(), data: catalog };
+        ompCatalogFailCache = undefined;
+      } else {
+        ompCatalogFailCache = { at: Date.now(), data: catalog };
+      }
     }
     return catalog;
   });

@@ -146,6 +146,7 @@ export function createChatCatalogInitActions(
         // 自愈（codebuddy 等）对它同样适用，故一并触发。
         if (
           !force
+          && !catalog.error
           && engineSharesOmpRuntimeCatalog(activeEngine)
           && !catalog.models.some((m) => (m.provider || '').toLowerCase() === 'codebuddy')
         ) {
@@ -297,15 +298,14 @@ export function createChatCatalogInitActions(
       // 合流面板动作/筛选开关事件驱动增量刷新，无轮询）。
       void get().refreshWorktreePending();
       rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
-      // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
-      // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
-      // 进程，仅检测到已安装时才预加载，避免为从不使用的引擎白起进程。
-      // claude 是静态模型列表，无需目录。预加载后进入任何
-      // 引擎的对话，模型选择器都无需再等首拉。
-      void get().loadOmpCatalog();
+      // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp / opencode /
+      // dsh 仅在检测到已安装时预加载，避免为从不使用或未安装的引擎白起进程/重复探测。
+      // claude 是静态模型列表，无需目录。预加载后进入任何已装引擎的对话，
+      // 模型选择器都无需再等首拉。
       void get()
         .refreshEngineConfigs()
         .then(() => {
+          if (get().engineAvailability?.omp) void get().loadOmpCatalog();
           if (get().engineAvailability?.opencode) void get().loadOpencodeCatalog();
           // dsh 目录走主进程 server 代理（懒启动；预热后设置页/选择器免等首拉），
           // 装好才预热，避免为未安装引擎白起 server。
@@ -513,6 +513,7 @@ export function createChatCatalogInitActions(
         loginEnvUnsubscribe = window.cyberslots.onDarwinLoginEnvReady((result) => {
           if (!result.applied) return;
           void get().refreshEngineConfigs(true).then(() => {
+            if (get().engineAvailability?.omp) void get().loadOmpCatalog();
             if (get().engineAvailability?.opencode) void get().loadOpencodeCatalog();
             if (get().engineAvailability?.dsh) void get().loadDshCatalog();
           }).catch(() => undefined);

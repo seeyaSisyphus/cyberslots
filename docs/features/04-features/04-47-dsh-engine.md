@@ -292,4 +292,17 @@
 - **⑥ 边界** —— 本程序的报错呈现改在源码里，**随下次构建生效**；用户端「原 DSH 对话重新发送能正常跑」**待用户实测**（该锁的再次产生属引擎侧磁盘写失败，本程序不预置清理动作，避免误删活跃写者持有中的锁）。
 - **行为口诀**：**「引擎在就绪前死掉算引擎的账，别记到 app 头上；诊断根因先剥缩进再匹配，末 N 行顶不了真因」**。
 
+## 未安装 CLI 的启动门控与目录兜底（2026-12-04，功能设计遗漏补齐）
+
+**背景与判据**：macOS 复测日志里 `dsh web exited (code=127, /bin/sh: dsh: command not found)` 与 `managed child registration failed: identity unavailable after retry` 各出现数十次 —— 这台机器**根本没装 dsh**，但每次启动都在尝试拉起共享宿主。回查发现三层都缺安装态门控：① `src/main/index.ts` 在 macOS 登录 shell PATH 水合后无条件 `dshCatalog.get(true)`；② 聚合目录 `engineCatalogFacade` 已拿到快照，却只给 `pi` 判了 `installed`，dsh / omp / opencode 三段一律照拉；③ 宿主 `start()` 里能拦的只有版本闸口，而 `assertDshProtocolVersion` 对「版本未知」是**刻意放行**（宁可尝试也不误拒），`resolveDshLaunch` 于是回落到 `{ command: 'dsh', shell: true }` —— 每轮都白分配一个空闲端口、`/bin/sh` 拿到 PID 后被登记进 Darwin 台账与父看门狗，随后秒退 127，把「未安装」写成「台账身份采集失败」的假故障。属「启动预热与宿主 spawn 只规划了『装了就拉』、未规划『没装先问』」的功能设计遗漏。
+
+- **① 可定位性探测（`src/main/engine/dsh/resolveDsh.ts`）** —— 新增 `isDshLaunchAvailable(input, opts?)`：显式路径存在（含 Windows 无扩展名补全、`~` 展开、bare 命令走 PATH 解析）→ 源码树 `apps/cli/src/bin.ts` 存在 → `resolveCommandOnPath('dsh')` 命中 → 最后才 `probeVersionAsync`（失败 TTL 由共享 `cliVersionProbe` 记账，不会每次调用各 spawn 一次）。**显式路径写了但不存在**直接判不可用（不静默回落到源码树或 PATH），保留既有「显式缺失不得降级」语义。
+- **② 宿主 spawn 前置闸（`src/main/engine/dsh/DshServerHost.ts`）** —— `start()` 在孤儿回收之后、版本闸口 / `findFreePort()` / `spawn` **之前**判 `isDshLaunchAvailable`：未命中即 `log.debug('dsh.host', 'dsh CLI not found; skipping server spawn')` 并抛 `EngineStartError`（`source: 'client'`、`cause: 'environment'`、`impact: 'blocking'`、`phase: 'spawn'`、`code: 'cli.not-found'`，正文为「未找到 dsh CLI。请安装 dsh，或在设置中配置 CLI 路径 / 源码目录」）。不分配端口、不经 shell、不登记台账、不挂看门狗，也就不再产生 127 与身份采集噪音。
+- **③ 目录兜底（`src/main/engine/dsh/DshCatalog.ts`）** —— `get()` 接住 `cli.not-found` 这一种 `EngineStartError`，就地返回 `{ models: [], presets: STATIC_PRESET_FALLBACK, error }`，让设置页 / 新建页下拉拿到「空目录 + 可读原因」而不是一个 IPC 级 error（也不触发 `ipc.ts` 统一 `handle()` 的 error 记账）；其余启动错误原样上抛。
+- **④ 预热门控（`src/main/index.ts` / `src/main/engine/engineCatalogFacade.ts` / `src/renderer/src/store/chatStoreCatalogInit.ts`）** —— 启动侧先 `isDshLaunchAvailable` 再决定 `dshCatalog.get(true)`；聚合目录三段改判 `snap.<engine>?.installed !== false`（`undefined` 视为未知照拉，兼容只读 mock 与旧快照）；渲染层启动预热与 `onDarwinLoginEnvReady` 重拉都收进 `engineAvailability` 判据（见 §4.17 同批 omp 条目）。
+- **⑤ 回归锚点（`DshServerHost.error.test.ts`）** —— 新增 2 例：显式路径指向不存在目录时 `ensure()` 直接抛 `cli.not-found`（`phase: 'spawn'`）且**零 spawn**；`DshCatalogService.get()` 对同一错误优雅降级为静态 preset 兜底、不抛异常。改前实测转红、改后该文件 10 例全绿。
+- **验证与待实测** —— 定向 16 文件 315 例全绿（含 `resolveDsh.node.test.ts` 10 例、`resolveDsh.sourceFingerprint.test.ts`）；静态守卫链（`shell-spawn-guard` 的 `resolveDsh.ts 3/3` 未新增 shell 调用、`arch-budget`、`contract-verify` 等）全通过；按契约 417 **未跑全量**。**待用户实测**：未装 dsh 的 macOS 机器启动应用并反复开关设置页，`main-*.jsonl` 不应再出现 `dsh web exited (code=127)` / `managed child registration failed`，只有一条 `dsh CLI not found; skipping server spawn`（debug）。
+
+> 行为口诀：**「没装就别拉 —— 先证可定位，再谈版本闸；靠子进程 127 事后报错等于把『未安装』写成台账故障」**。
+
 > [← 返回总览](../index.md)

@@ -1391,4 +1391,20 @@
 
 > 行为口诀：**「字节计数原值直出，速率最多两位 —— 共享格式化真源不许把浮点尾巴漏到界面上」**。
 
+## 回合终态的阻塞交互与前台工具卡收口（2026-12-04，功能设计遗漏补齐）
+
+**背景与判据**：macOS 复测日志出现两条 `turn invariant violated` —— `permission.blocking-mismatch`（`reason: idle-with-blocking`，status=idle 却仍挂 1 张阻塞审批）与 `tool.in-progress-at-turn-end`（回合已结束仍有工具卡 `in_progress`）。用户初判「只在强杀/停应用时出现」，复核后**纠正为正常点「停止」按钮同样触发**：Claude 的回合终态收口自建立起只规划了**提问流**一条通道（`settleQuestionsForTurn` → K6 内核 `question.control: turn-ended`），而普通审批（`can_use_tool` / `request_user_dialog`）与前台工具卡从未进入同一条收口路径。属「回合终态只按提问一种交互形态规划，未按『全部阻塞交互 + 全部在途工具卡』规划」的功能设计遗漏。
+
+- **① 审批账本补齐三出口（`src/main/engine/claude/claudeControlPlane.ts`）** —— 抽出 `closeOpenPermissions({ denyReason? })` 单一实现，遍历 `pendingPermissions` 逐条删台账、记入「已本地取消的 CLI requestId」有界集合（32，防本地先取消后引擎迟到的 `control_cancel_request` 被误记 `untracked`）、发裸 `permission.resolved`；`denyReason` 传入时才给 CLI 回 `deny` 解除阻塞。三个语义出口：
+  - `cancelOpenPermissions()`：用户点停止（`ClaudeAdapter.cancel()`）→ 回 `deny('用户取消')` + 裸 resolved，并 `resumeTurnWatchdog`/`emitStatusAfterAnswer`；
+  - `settlePermissionsForTurn(stopReason)`：回合终态（`finishTurn()`）→ **不伪造 `control_response`**（引擎端 `control_request` 已随回合失效），只发裸 resolved；
+  - `abandonOpenPermissions()`：进程退出（`handleProcessExit()`）→ 同口径裸 resolved（引擎已死，写 stdin 无意义）；
+  - `dispose()` 复用同一实现（`denyReason: 'session disposed'`），并清空去重集合；`clearPromptsOnReset()` 一并登记被撤的 `cliRequestId`。
+- **② 前台工具卡在 `turn.ended` 前收口（`src/main/engine/claude/claudeResultRouter.ts` / `claudeSubagents.ts`）** —— `finishTurn()` 在 `finishManualCompactTurn` 之后、发 `turn.ended` 之前：先 `subagents.flushPendingCloses()` 把处于 500ms 去抖窗的同步子代理收卡按真实终态当场兑现（`flush-due` + `Number.MAX_SAFE_INTEGER`），再遍历 `toolCards.snapshot()` 把**本回合仍 `in_progress`** 的卡收为 `canceled`（`stopReason === 'error'` 收 `failed`）；`settleOpenForegroundSubagentCard()` 同步收掉仍有 K7 记录的原子代理卡（关流 + 摘账 + `subagent.signal settled`），保证内核与工具卡一致。**跳过所有后台卡**：`content.background === true`、`bgTaskToolUses`、`bgSniffedToolUses`、`asyncTaskIds`、`monitorCards` 一律不动（契约 27：后台任务不得因回合结束被提前收敛）。
+- **③ 接线（`ClaudeAdapter.ts`）** —— `cancel()` 增 `cancelOpenPermissions()`；`handleProcessExit()` 增 `abandonOpenPermissions()`；`finishTurn()` 增 `settlePermissionsForTurn(stopReason)`。
+- **④ 回归锚点（新增 `ClaudeAdapter.interruptInvariants.test.ts`，4 例）** —— 用真实 `TurnInvariantMonitor` 观测适配器全部事件，覆盖四条路径并断言**零 runtime 违例**：① 工具在跑 + 挂起审批 → 用户停止 → CLI 回 `result(terminal_reason: 'aborted_tools')`；② 同上但不点停止，CLI 直接回 `aborted_tools`；③ 同上但子进程 `SIGTERM` 退出（强杀/停应用）；④ 正常 `end_turn` 下 `run_in_background: true` 的后台卡不被误扫。另 `claudeControlPlane.test.ts` 补 2 例（`cancelOpenPermissions` 的 deny + 裸 resolved + 迟到 cancel 不误报；`settlePermissionsForTurn` / `abandonOpenPermissions` 不伪造 `control_response`）。
+- **验证与待实测** —— 定向 16 文件 315 例全绿；`arch-budget` 0 违规、`engine-lifecycle-bypass-guard` 通过；按契约 417 **未跑全量**。**待用户实测**（macOS 更贴近真实时序）：Claude 会话在 `default` 权限档触发一次需审批的 `Bash`/`Edit`，审批卡弹出时点「停止」→ 审批卡与工具卡当场收口、可继续下一步输入，`main-*.jsonl` 无 `turn invariant violated`；再复测一次 `pkill` 强杀，回落同样干净。
+
+> 行为口诀：**「回合终态要收的是『所有阻塞交互 + 所有在途前台工具卡』，不是只收提问 ── 后台卡一张都不许碰」**；**「取消要回 deny 解阻塞，回合末与引擎已死不伪造应答」**。
+
 > [← 返回总览](../index.md)

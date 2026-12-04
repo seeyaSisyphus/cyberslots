@@ -19,13 +19,16 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { log } from '../log/logger';
 import {
+  beginDarwinRegistryWatchdogShutdown,
   flushManagedChildRegistryForTest,
   initManagedChildrenRegistry,
   managedChildPathHint,
   readDarwinProcessIdentitySync,
   readManagedChildRecords,
   registerDarwinManagedChild,
+  resetDarwinRegistryWatchdogForTest,
   stopDarwinRegistryWatchdog,
   stopDarwinRegistryWatchdogAsync,
   updateManagedChildRecordsSync,
@@ -42,6 +45,7 @@ afterEach(() => {
   identityMock.mockReset();
   spawnRegistryWatchdogMock.mockReset();
   initManagedChildrenRegistry(undefined);
+  resetDarwinRegistryWatchdogForTest();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -208,6 +212,87 @@ describe('processOwnership registry locking and identity retry', () => {
       await stopPromise;
       // 同步兜底 stopDarwinRegistryWatchdog 幂等无报错。
       expect(() => stopDarwinRegistryWatchdog()).not.toThrow();
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
+  it('macOS 应用级看门狗：退出流标记后 SIGTERM 退出只记 debug 不排程重建，运行期 SIGTERM 仍 warn 并退避重试', async () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    vi.useFakeTimers();
+    try {
+      const dir = tempDir();
+      initManagedChildrenRegistry(dir);
+      const created: Array<
+        EventEmitter & {
+          exitCode: number | null;
+          signalCode: NodeJS.Signals | null;
+          stderr: EventEmitter;
+          stdin: EventEmitter & { destroyed: boolean; writes: string[]; write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+        }
+      > = [];
+      spawnRegistryWatchdogMock.mockImplementation(() => {
+        const writes: string[] = [];
+        const stdin = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          writes,
+          write: vi.fn((chunk: string) => {
+            writes.push(chunk);
+            return true;
+          }),
+          end: vi.fn(),
+        });
+        const wd = Object.assign(new EventEmitter(), {
+          exitCode: null as number | null,
+          signalCode: null as NodeJS.Signals | null,
+          stderr: new EventEmitter(),
+          stdin,
+        });
+        created.push(wd);
+        return wd;
+      });
+      identityMock.mockResolvedValue('ps:child-1');
+      vi.mocked(log.debug).mockClear();
+      vi.mocked(log.warn).mockClear();
+
+      // 1) 运行期收到 SIGTERM：必须保留 warn 并按 1s 退避自愈重建
+      registerDarwinManagedChild({
+        pid: 6101,
+        ppid: process.pid,
+        parentIdentity: 'ps:owner-1',
+        childIdentity: 'ps:child-1',
+        pathHint: 'opencode',
+        kind: 'opencode-serve',
+      });
+      await flushManagedChildRegistryForTest();
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(1);
+
+      created[0]!.emit('exit', null, 'SIGTERM');
+      expect(log.warn).toHaveBeenCalledWith(
+        'platform.ownership',
+        'darwin registry watchdog exited unexpectedly',
+        expect.objectContaining({ signal: 'SIGTERM', attempt: 1, willRetry: true }),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(2);
+
+      // 2) 进入不可逆退出流后收到 SIGTERM：只记 debug、不打 warn、不提前写 retire-clean、不排程重建
+      vi.mocked(log.debug).mockClear();
+      vi.mocked(log.warn).mockClear();
+      beginDarwinRegistryWatchdogShutdown();
+      expect(created[1]!.stdin.writes).toEqual([]);
+
+      created[1]!.emit('exit', null, 'SIGTERM');
+      expect(log.warn).not.toHaveBeenCalled();
+      expect(log.debug).toHaveBeenCalledWith(
+        'platform.ownership',
+        'darwin registry watchdog exited during shutdown',
+        expect.objectContaining({ signal: 'SIGTERM' }),
+      );
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });

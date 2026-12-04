@@ -68,6 +68,7 @@ let registryWatchdog: ChildProcess | undefined;
 let registryWatchdogRespawnTimer: NodeJS.Timeout | undefined;
 let registryWatchdogRetryCount = 0;
 let registryWatchdogStopped = false;
+let registryWatchdogShuttingDown = false;
 let registryWatchdogFile: string | undefined;
 
 /** 从真实 spawn 命令与参数推导诊断用 pathHint（解释器运行脚本时取入口文件基名，其余取可执行基名）。 */
@@ -91,7 +92,7 @@ export function managedChildPathHint(command: string, args: readonly string[] = 
 }
 
 function ensureDarwinRegistryWatchdog(filePath: string, ownerIdentity: string, fromTimer = false): void {
-  if (process.platform !== 'darwin' || registryWatchdogStopped) return;
+  if (process.platform !== 'darwin' || registryWatchdogStopped || registryWatchdogShuttingDown) return;
   if (registryWatchdog) return;
   if (!fromTimer && (registryWatchdogRespawnTimer || registryWatchdogRetryCount >= REGISTRY_WATCHDOG_BACKOFF_MS.length)) {
     return;
@@ -129,6 +130,13 @@ function ensureDarwinRegistryWatchdog(filePath: string, ownerIdentity: string, f
     if (registryWatchdog !== wd) return;
     registryWatchdog = undefined;
     if (registryWatchdogStopped) return;
+    if (registryWatchdogShuttingDown) {
+      log.debug('platform.ownership', 'darwin registry watchdog exited during shutdown', {
+        code: code ?? undefined,
+        signal: signal ?? undefined,
+      });
+      return;
+    }
     const nextAttempt = Date.now() - startedAt >= REGISTRY_WATCHDOG_HEALTHY_MS ? 0 : registryWatchdogRetryCount;
     const delayMs = REGISTRY_WATCHDOG_BACKOFF_MS[nextAttempt];
     registryWatchdogRetryCount = nextAttempt + 1;
@@ -142,11 +150,20 @@ function ensureDarwinRegistryWatchdog(filePath: string, ownerIdentity: string, f
     if (delayMs === undefined) return;
     registryWatchdogRespawnTimer = setTimeout(() => {
       registryWatchdogRespawnTimer = undefined;
-      if (registryWatchdogStopped || registryWatchdog || !registryWatchdogFile) return;
+      if (registryWatchdogStopped || registryWatchdogShuttingDown || registryWatchdog || !registryWatchdogFile) return;
       ensureDarwinRegistryWatchdog(registryWatchdogFile, ownerIdentity, true);
     }, delayMs);
     registryWatchdogRespawnTimer.unref?.();
   });
+}
+
+/** 标记应用进入不可逆退出流：禁止继续重建看门狗，退出期先遭 SIGTERM 死亡只记 debug，但仍暂不发 retire-clean（保留清理期遭 SIGKILL 时的孤儿保护）。 */
+export function beginDarwinRegistryWatchdogShutdown(): void {
+  registryWatchdogShuttingDown = true;
+  if (registryWatchdogRespawnTimer) {
+    clearTimeout(registryWatchdogRespawnTimer);
+    registryWatchdogRespawnTimer = undefined;
+  }
 }
 
 /** 等待已排队的台账写入落盘（退出收尾用，避免注销写入未落盘进程即退出）。 */
@@ -156,6 +173,7 @@ export function flushManagedChildRegistry(): Promise<void> {
 
 /** 正常退出时异步放行 macOS 应用级台账看门狗并短暂等待 `retire-clean` 刷新/离场，避免 will-quit 管道未刷出。 */
 export function stopDarwinRegistryWatchdogAsync(timeoutMs = 150): Promise<void> {
+  registryWatchdogShuttingDown = true;
   registryWatchdogStopped = true;
   registryWatchdogRetryCount = 0;
   if (registryWatchdogRespawnTimer) {
@@ -199,6 +217,7 @@ export function stopDarwinRegistryWatchdogAsync(timeoutMs = 150): Promise<void> 
 
 /** 正常退出时放行 macOS 应用级台账看门狗（发 `retire-clean` 后关 stdin，不杀任何进程；will-quit 同步兜底）。 */
 export function stopDarwinRegistryWatchdog(): void {
+  registryWatchdogShuttingDown = true;
   registryWatchdogStopped = true;
   registryWatchdogRetryCount = 0;
   if (registryWatchdogRespawnTimer) {
@@ -500,4 +519,17 @@ export function unregisterDarwinManagedChild(pid: number, filePath?: string): vo
 /** 仅单测：等待队列中的异步登记/摘除落盘完成。 */
 export function flushManagedChildRegistryForTest(): Promise<void> {
   return writeQueue;
+}
+
+/** 仅单测：重置 macOS 台账看门狗模块状态，避免跨用例污染。 */
+export function resetDarwinRegistryWatchdogForTest(): void {
+  registryWatchdogStopped = false;
+  registryWatchdogShuttingDown = false;
+  registryWatchdogRetryCount = 0;
+  registryWatchdog = undefined;
+  registryWatchdogFile = undefined;
+  if (registryWatchdogRespawnTimer) {
+    clearTimeout(registryWatchdogRespawnTimer);
+    registryWatchdogRespawnTimer = undefined;
+  }
 }
