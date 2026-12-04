@@ -581,7 +581,16 @@ jobs:
           set -euo pipefail
           PTY_VER=$(node -e "console.log(require('./package-lock.json').packages['node_modules/@lydell/node-pty-darwin-x64'].version)")
           rm -rf node_modules/@lydell/node-pty-darwin-arm64 node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-arm64
-          npm install --no-save --no-package-lock --ignore-scripts --force "@lydell/node-pty-darwin-x64@$PTY_VER" ${{ env.NPM_CI_FLAGS }}
+          # 绝不在根仓库跑 `npm install --no-package-lock`：它会忽略 lockfile 重算整棵依赖树
+          # （实测会把根 node_modules/csstype 升到 3.2.4，与 mobile/node_modules/csstype 3.2.3
+          # 冲突导致 @shared-ui/* 报 CSSProperties 类型不兼容）。只下载并解压目标原生单包。
+          tmp_pty=$(mktemp -d)
+          trap 'rm -rf "$tmp_pty"' EXIT
+          npm pack "@lydell/node-pty-darwin-x64@$PTY_VER" ${{ env.NPM_CI_FLAGS }} --pack-destination "$tmp_pty" >/dev/null
+          mkdir -p node_modules/@lydell/node-pty-darwin-x64
+          tar -xzf "$tmp_pty"/*.tgz -C node_modules/@lydell/node-pty-darwin-x64 --strip-components=1
+          test -f node_modules/@lydell/node-pty-darwin-x64/pty.node
+          test -f node_modules/@lydell/node-pty-darwin-x64/spawn-helper
 
       - name: Install deps (mobile PWA)
         run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
