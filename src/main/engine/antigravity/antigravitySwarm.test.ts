@@ -564,7 +564,7 @@ describe('Antigravity native Swarm adapter integration', () => {
     const WORKER_E2E = 'e2e00000-0000-4000-8000-000000000001';
     const h = createAntigravityHarness({
       adapter: {
-        selfResumedQuietMs: 40,
+        selfResumedQuietMs: 120,
         acpArgs: ['acp', '--gemini-dir', geminiDir],
         env: { HOME: root },
       },
@@ -572,6 +572,7 @@ describe('Antigravity native Swarm adapter integration', () => {
         const fs = require('node:fs');
         const path = require('node:path');
         const swDir = ${JSON.stringify(swDir)};
+        const goDonePath = path.join(swDir, 'go-done');
         fs.mkdirSync(swDir, { recursive: true });
         fs.writeFileSync(path.join(swDir, 'swarm.json'), JSON.stringify({ version: 1, backend: 'local', swarm_id: ${JSON.stringify(FAKE_AGENT_SESSION_ID)} }));
         fs.writeFileSync(path.join(swDir, 'members.json'), JSON.stringify({
@@ -597,7 +598,10 @@ describe('Antigravity native Swarm adapter integration', () => {
           content: [{ type: 'content', content: { type: 'text', text: '{"conversation_id":"${WORKER_E2E}"}' } }],
         });
         result(message.id, { stopReason: 'end_turn' });
-        setTimeout(() => {
+        // 等父进程确认首轮 turn.ended(backgroundPending=true) 后再写结项态，消除 15ms 竞态导致 backgroundPending 丢失。
+        const poll = setInterval(() => {
+          if (!fs.existsSync(goDonePath)) return;
+          clearInterval(poll);
           fs.writeFileSync(path.join(swDir, 'members.json'), JSON.stringify({
             title: 'E2E Swarm',
             members: {
@@ -613,8 +617,9 @@ describe('Antigravity native Swarm adapter integration', () => {
               text: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-18T00:00:00Z sender=${WORKER_E2E} priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #2\\n</SYSTEM_MESSAGE>',
             },
           });
-        }, 15);
-        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'SWARM_DONE_SUMMARY' } }), 35);
+          setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'SWARM_DONE_SUMMARY' } }), 20);
+        }, 10);
+        poll.unref();
       `,
     });
     harnessCleanups.push(h.cleanup);
@@ -630,6 +635,7 @@ describe('Antigravity native Swarm adapter integration', () => {
     const ended1 = h.events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended')[0];
     expect(ended1?.backgroundPending).toBe(true);
 
+    writeFileSync(join(swDir, 'go-done'), '');
     await waitFor(() => h.events.filter((e) => e.type === 'turn.ended').length === 2);
     const settledCard = h.events
       .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolCallId === 'sw-add-1')
