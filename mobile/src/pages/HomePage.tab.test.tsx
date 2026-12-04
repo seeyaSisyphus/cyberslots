@@ -27,6 +27,7 @@ describe('HomePage 顶部 Tab 切换测试', () => {
       notifications: [],
       crons: [],
       sessionsLoaded: true,
+      refreshAll: vi.fn().mockResolvedValue(true),
       refreshSessions: vi.fn().mockResolvedValue(undefined),
       refreshRaces: vi.fn().mockResolvedValue(undefined),
     });

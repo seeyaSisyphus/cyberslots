@@ -39,10 +39,10 @@ describe('引擎版本认证清单', () => {
     // opencode 已建体系：晋级后进入观察期（certified 为空数组、probation 持有当前观察期版本），
     // 空数组 ≠ 无体系；未登记版本一律 false（与「无体系」的 undefined 区分）。
     expect(certifiedVersionList('opencode')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.opencode).toEqual(['2.4.1']);
+    expect(ENGINE_PROBATION_VERSIONS.opencode).toEqual(['2.4.4']);
     // 观察期版本仍有两个「有证据但未转正」的语义，必须与 certified 分开断言。
-    expect(isVersionCertified('opencode', '2.4.1')).toBe(false);
-    expect(certificationStatusFor('opencode', '2.4.1')).toBe('probation');
+    expect(isVersionCertified('opencode', '2.4.4')).toBe(false);
+    expect(certificationStatusFor('opencode', '2.4.4')).toBe('probation');
     expect(isVersionCertified('opencode', '9.9.9')).toBe(false);
   });
 });
@@ -52,11 +52,11 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     // 现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('dsh', '0.2.2-rc.5')).toBe('certified');
     expect(certifiedState('claude', '2.1.331')).toBe('certified');
-    // omp 19.3.0 已晋级观察期（certified=[]、probation=['19.3.0']），与 opencode/antigravity 口径一致。
+    // omp 19.4.0 已晋级观察期（certified=[]、probation=['19.4.0']），与 opencode/antigravity 口径一致。
     expect(certifiedVersionList('omp')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.3.0']);
-    expect(certificationStatusFor('omp', '19.3.0')).toBe('probation');
-    expect(certifiedState('omp', '19.3.0')).toBe('uncertified');
+    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.4.0']);
+    expect(certificationStatusFor('omp', '19.4.0')).toBe('probation');
+    expect(certifiedState('omp', '19.4.0')).toBe('uncertified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');
   });

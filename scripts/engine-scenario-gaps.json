@@ -233,6 +233,10 @@
     {
       "engine": "kimi",
       "reason": "14 个正式场景已在 kimi 2.8.1 真机录制并晋级（2.8.0→2.8.1 协议产物 diff 为 0，上游仅动态工具卸载与 Gemini 取消/用量三处模型侧修复）；能力探针场景（capability-probe / question-free-text / steer-ack）保留 2.8.0 录制（属 extra 辅助证据，不进认证场景集）。回放按各夹具 engineVersion 切片。"
+    },
+    {
+      "engine": "codex",
+      "reason": "13 个认证基线场景已在 codex 0.173.0 真机重录并晋级观察期；能力探针等辅助场景（capability-probe / question-free-text / skill-prompt / steer-ack）保留 0.172.0 录制（属 extra 辅助证据，不进认证场景集）。回放按各夹具 engineVersion 切片。"
     }
   ],
   "notRecordable": [

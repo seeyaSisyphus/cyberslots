@@ -79,7 +79,7 @@
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
     "driftEngines": 5,
-    "unregisteredDrift": 1
+    "unregisteredDrift": 0
   },
   "versionDrift": [
     {
@@ -118,7 +118,7 @@
     },
     {
       "engine": "codex",
-      "registered": false,
+      "registered": true,
       "versions": [
         {
           "engineVersion": "0.172.0",

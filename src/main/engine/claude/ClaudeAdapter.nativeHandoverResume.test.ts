@@ -410,6 +410,7 @@ describe('resume session_id 错配兜底', () => {
       effort: 'low',
     });
     fakeSessions.push(session);
+    await session.start();
     const turn = session.adapter.prompt('绝不能发往空会话', undefined, 'high');
     await waitFor(() => session.process()?.stdinJson<Json>().some((request) => textOfUserRequest(request).includes('/effort high')) ?? false, 'effort pre-sync');
     const stale = session.process()!;
