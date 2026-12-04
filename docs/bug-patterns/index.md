@@ -102,6 +102,7 @@
 | BP-ENG-038 | WebSocket 在 `CONNECTING` 阶段被 `close()`，异步 error 落成主进程 `uncaughtException` | 1 | engine | 关闭前先挂空 `error` 监听，`CONNECTING` 走 `terminate()`、其余 `close()`；关闭期预期错误不外溢 | ✅ 单测锚点（`DshServerHost.error.test.ts`） | 2026-12-02 |
 | BP-REMOTE-007 | 多域刷新共用一个拉取代次，并发刷新抢先即整轮丢弃其余域快照 | 1 | remote | 代次按域拆（`refreshAll` / `sessionList` / `archived`），只让位被抢先的那一域，其余按各自同步车道落地；单路失败不连坐、被取代轮次不刷新鲜度 | ✅ 单测锚点（`remoteStore.approvalsReconcile` / `archiveEcho` / `navigateRefresh`） | 2026-12-03 |
 | BP-ENG-039 | 旁路列表/落盘取证只在事件到达瞬间查一次，异步落盘未就绪被当作不存在 | 2 | engine | 未命中不判无：后续生命周期信号补拉 + 事件自报字段兜底；RPC 明确 `-32600`/`-32601` 才短路 | ✅ 单测锚点（`CodexAdapter.subagentMetaFetch`） | 2026-12-03 |
+| BP-PROC-014 | BSD `ps` 多列写成一个 `-o pid=,ppid=`，后续列被吞成首列表头而只输出一列 | 6 | process | 每列单独一个 `-o`（`-o pid= -o ppid= …`，长命令加 `-ww`）；解析前先核列数，少列即当枚举失败 | ✅ 单测锚点（`parentWatchdog` / `processTree` / `orphanSweep` / `hostOrphanSweep`） | 2026-12-04 |
 
 ## 归档
 

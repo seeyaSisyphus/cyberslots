@@ -51,5 +51,11 @@
   - **③ 守卫** —— `src/renderer/src/styles/themeTokens.test.ts` 新增静态用例：白色肤 `.settings-search-hit` 必须命中 `var(--info)` 且不得出现 `var(--accent`，`.search-flash` 必须指向白色档关键帧，标题命中必须 `box-shadow: none`，分组行圆角选择器必须在位；`src/renderer/src/components/SettingRow.test.tsx` 同批钉住「命中不冒泡整节」。
   - **验证** —— 定向 `npx vitest run src/renderer/src/styles/themeTokens.test.ts src/renderer/src/components/SettingRow.test.tsx` 全绿（本会话总计 11 文件 / 64 例）；`npm run build`（含 `typecheck` 四段 + 全链静态守卫）exit 0。按契约 417 **未跑全量**，白色主题观感**待用户实测**。
   - **行为口诀**：**「白底不叠品牌金：高亮走冷色 `--info`，金色只留主操作；标题命中给呼吸，不给紧绑条」**。
+- **跟随系统双向同步：深色 → 浅色回切也必须跟随（2026-12-04 追加，功能设计遗漏收口）**：macOS 实测「切深色应用跟随（窗口采样 ≈ 27,27,27），切回浅色系统已回浅色、应用仍是 30,30,30」。根因是 `src/main/windowTheme.ts` 只有 `resolveMode()` 一次性读取，**全仓无 `nativeTheme.on('updated')`**：建窗时读一次、之后系统外观再变没人处理；且渲染层只靠 `matchMedia`，同一次切换里「主进程原生窗口 / 通知弹窗 / 桌宠气泡」与「渲染层」各自走不同链路，一側没收到就永远停在旧肤。
+  - **① 主进程单一权威** —— `windowTheme.ts` 新增 `syncNativeThemeSource(mode)`（把用户档同步给 `nativeTheme.themeSource`）与 `watchSystemTheme(cb)`（`nativeTheme.on('updated')`，返回退订）；`index.ts` 启动期接上，回调里只在 `themeMode === 'system'` 时动作（用户显式选浅/深时不被打断），并带 `syncingThemeSource` 重入哨兵：主窗 `applyWindowTheme` + `IPC.systemThemeChanged` 推送、`webBrowser.syncTheme(mode)`、`pet.setTheme(mode)`、`syncNotificationPopupTheme(mode)` 四处同批更新。
+  - **② 渲染层不再单靠 `matchMedia`** —— 新增 `IPC.systemThemeGet`（拉初值）与 `IPC.systemThemeChanged`（推送）；`App.tsx` 的 `useResolvedMode` 在桌面端以主进程 `nativeTheme` 为**唯一权威**（拉初值 + 订阅推送），只在无 preload / 单测环境回落 `matchMedia`；新增 `themeReady` 门控防止异步初值未到就先用猜测值渲一帧。
+  - **③ 崩溃重载不回写陈旧值** —— `IPC.themeSync` 在主进程统一收口：`themeMode === 'system'` 时**丢弃渲染层传来的 `mode`**，改用 `resolveMode('system')`（崩溃重载后渲染层可能带着旧 `matchMedia` 结果，否则会把原生窗口/气泡/通知反向覆盖回旧肤）；主窗 `did-finish-load` 时再同步一次首帧外观，避免重载窗口停在旧肤。
+  - **④ 守卫与验证** —— `src/main/windowTheme.test.ts` 新增用例钉住 `syncNativeThemeSource` 三映射、`watchSystemTheme` 退订、`resolveMode` 读取权威；定向 `npx vitest run src/main/windowTheme.test.ts` 全绿，`npm run typecheck` 四段 exit 0。按契约 417 **未跑全量**。**待用户实测（macOS）**：外观设为「跟随系统」→ 系统设置里「浅色 → 深色 → 浅色」往返，主界面 / 标题栏三键 / 内置浏览器弹窗 / 通知弹窗 / 桌宠气泡应双向即时跟随；`Cmd+R` 重载后仍与当前系统外观一致。
+  - **行为口诀**：**「跟随系统是订阅，不是快照 —— 一次读取只能盖住建窗那一刻」**；**「外观的权威在主进程 `nativeTheme`，渲染层的 `matchMedia` 只当无 preload 时的兵底」**。
 
 > [← 返回总览](../index.md)

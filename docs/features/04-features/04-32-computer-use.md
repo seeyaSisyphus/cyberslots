@@ -59,6 +59,7 @@
 - **截图坐标自动映射**：`captureScreenJpeg` 记录 `主屏尺寸 ↔ 压缩图尺寸`（`lastShotScale`）；`click/double_click/right_click/type/scroll` 的 x/y 默认按「最近截图坐标」自动换算回真实桌面像素，`space:"screen"` 表示模型给的就是桌面物理坐标（原 `vision.measure` 的屏幕坐标联动已随视觉子系统移除）。
 - `screenshot` 工具返回图片 + 尺寸说明文本：「主屏 WxH → 已缩放为 w×h；后续坐标默认按本图坐标自动换算，桌面物理坐标请传 space:"screen"」。
 - `vision.measure` 的 `origin:"screen"` 屏幕坐标输出同步提示「computer click 请传 space:"screen"」，与 computer 侧 space 契约对齐。
+- **写动作工具描述补「首帧只记基线」说明（2026-12-04 追加，文档表述纠正，非行为变更）**：macOS 实测里模型调 `click({id:4})` 后返回 `confirm id=4`，随后追问「工具说明提到 `[verify]` 像素差异，这次怎么没有」。代码行为一直是“首次写动作只存基准帧、第二次起才追加 `[verify] 屏幕像素变化 N%`”（`ComputerService` 的 `lastVerifySample` 语义），歧义出在 `tool schema` 描述只写了「Appends [verify] pixel-diff」却没交代首帧例外。改法（`src/main/computer/policy.ts`，仅描述文本）：`click` / `double_click` / `right_click` / `type` 四条统一改为 “Appends [verify] pixel-diff from 2nd write (1st records baseline).”，`screenshot` 里的相关引用同源；不改任何采样/比对逻辑。验证：`npx vitest run src/main/computer/policy.test.ts src/main/computer/ComputerService.test.ts` 全绿（含 schema 文本断言）；`npm run typecheck` 四段 exit 0。**待用户实测**：让模型连续做两次写动作，第一次回执只有 `confirm …`（无 `[verify]`）、第二次起才带像素百分比 —— 不应再追问说明不一致。
 
 > [← 返回总览](../index.md)
 
