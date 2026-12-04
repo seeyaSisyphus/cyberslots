@@ -188,6 +188,12 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const [findText, setFindText] = useState('');
   const findRef = useRef<HTMLInputElement>(null);
   const addrRef = useRef<HTMLInputElement>(null);
+  const addrBlurTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const clearAddrBlurTimer = useCallback(() => {
+    clearTimeout(addrBlurTimerRef.current);
+    addrBlurTimerRef.current = undefined;
+  }, []);
+  useEffect(() => clearAddrBlurTimer, [clearAddrBlurTimer]);
   /** 地址栏下拉面板（absolute 定位，非 fixed portal）：airspace 相交判据用。 */
   const addrDropRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -428,12 +434,13 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const openUrl = useCallback((raw: string): void => {
     const url = raw.trim();
     if (!url) return;
+    clearAddrBlurTimer();
     setAddrFocused(false);
     addrRef.current?.blur();
     // 地址栏是唯一的「手动输入」通道：webNavigate 允许裸本地路径，并在组不存在时就地建组
     // （不再分流到程序化 webOpen —— 那条通道保持严格 URL 归一化）。
     void window.cyberslots.webNavigate(sessionId, url).catch(() => undefined);
-  }, [sessionId]);
+  }, [sessionId, clearAddrBlurTimer]);
 
   const loadPool = useCallback((): void => {
     if (!meta.cwd) return;
@@ -683,11 +690,17 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                 spellCheck={false}
                 className="w-full bg-transparent text-[12px] text-ink placeholder:text-ink-faint outline-none"
                 onChange={(e) => setAddress(e.target.value)}
-                onFocus={() => { setAddrFocused(true); loadPool(); loadChromeHistory(); }}
-                onBlur={() => setTimeout(() => setAddrFocused(false), 150)}
+                onFocus={() => { clearAddrBlurTimer(); setAddrFocused(true); loadPool(); loadChromeHistory(); }}
+                onBlur={() => {
+                  clearAddrBlurTimer();
+                  addrBlurTimerRef.current = setTimeout(() => {
+                    addrBlurTimerRef.current = undefined;
+                    setAddrFocused(false);
+                  }, 150);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') openUrl(address);
-                  if (e.key === 'Escape') { setAddrFocused(false); addrRef.current?.blur(); }
+                  if (e.key === 'Escape') { clearAddrBlurTimer(); setAddrFocused(false); addrRef.current?.blur(); }
                 }}
               />
             </div>

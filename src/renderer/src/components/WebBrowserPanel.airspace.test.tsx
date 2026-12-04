@@ -291,4 +291,28 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: false }, 1360);
     expect(document.querySelector('[data-agent-narrow-hint]')).toBeNull();
   });
+
+  it('地址栏 blur 后立即卸载必须清理 150ms 定时器，避免卸载后触发 setAddrFocused', async () => {
+    await mount();
+    const input = document.querySelector<HTMLInputElement>(
+      `input[placeholder="${translate('webAddressPlaceholder')}"]`,
+    )!;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      await act(async () => {
+        input.focus();
+        input.blur();
+      });
+      const blurCall = setTimeoutSpy.mock.calls.find((call) => call[1] === 150);
+      expect(blurCall).toBeTruthy();
+      await act(async () => {
+        for (const r of roots.splice(0)) r.unmount();
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+  });
 });
