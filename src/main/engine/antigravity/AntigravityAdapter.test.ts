@@ -863,7 +863,8 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     await h.adapter.prompt('first');
     expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-transient', transient: true });
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
-    expect(h.requests().some((message) => message.method === 'session/cancel')).toBe(true);
+    // session/cancel 为单向通知：turn 已由错误响应结束，需等子进程将入站通知落盘到 requests.jsonl。
+    await waitFor(() => h.requests().some((message) => message.method === 'session/cancel'));
   });
 
   it('官方额度通知即使分块且以 end_turn 返回，也转为 quota error 触发恢复链', async () => {

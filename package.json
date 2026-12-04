@@ -1,7 +1,7 @@
 {
   "name": "cyberslots",
   "productName": "CyberSlots",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "赛博老虎机 (CyberSlots) — 多引擎桌面 AI Agent 客户端 (Codex / Claude Code / Kimi Code / opencode / Oh My Pi / Pi / DSH / Antigravity)",
   "main": "./out/main/index.js",
   "type": "module",
