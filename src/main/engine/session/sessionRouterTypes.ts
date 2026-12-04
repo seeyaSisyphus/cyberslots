@@ -110,6 +110,7 @@ export interface EventRouterHost {
   persistMetas: () => void;
   sweepIdleAdapters: () => void;
   flushEngineSubagentApply: (engine: EngineId) => void;
+  notifyEngineIdleListeners?: (engine: EngineId) => void;
   deliverSessionSystemNote: (sessionId: string, note: import('@shared/types').UnifiedMessage) => void;
   getMessages: (sessionId: string) => import('@shared/types').UnifiedMessage[];
   seedHistoryFor: (sessionId: string) => Promise<unknown>;

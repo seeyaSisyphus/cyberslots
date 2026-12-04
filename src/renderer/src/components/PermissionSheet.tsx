@@ -403,7 +403,7 @@ function QuestionCard({
   };
   // 多选题（模型声明）：选项变复选，确认后按数组作答；单选维持点选即答。
   const multi = msg.multiSelect === true;
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(msg.defaultSelected ?? []));
   const toggle = (id: string): void =>
     setSelected((prev) => {
       const next = new Set(prev);
@@ -564,16 +564,21 @@ function QuestionCard({
         <div className="space-y-1 px-2.5">
           {choices.map((o, i) => {
             const checked = multi && selected.has(o.optionId);
+            const isDefault = !multi && msg.defaultSelected?.includes(o.optionId) === true;
             return (
               <button
                 key={o.optionId}
                 disabled={planWt.busy}
                 onClick={() => (multi ? toggle(o.optionId) : onAnswer(o.optionId))}
-                className={`group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40 ${checked ? 'bg-bg-hover' : ''}`}
+                className={`group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40 ${checked ? 'bg-bg-hover' : isDefault ? 'bg-accent/10 ring-1 ring-accent/30' : ''}`}
               >
                 <span
                   className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border text-[11px] transition ${
-                    checked ? 'border-accent bg-accent text-white' : 'border-line text-ink-faint group-hover:border-ink-faint group-hover:text-ink-soft'
+                    checked
+                      ? 'border-accent bg-accent text-white'
+                      : isDefault
+                        ? 'border-accent text-accent'
+                        : 'border-line text-ink-faint group-hover:border-ink-faint group-hover:text-ink-soft'
                   }`}
                 >
                   {checked ? <Check size={12} /> : i + 1}

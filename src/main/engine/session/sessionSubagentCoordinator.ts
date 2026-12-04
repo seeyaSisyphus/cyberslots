@@ -20,7 +20,13 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { AskFreeTextUnsupportedError } from '../askFreeTextError';
-import { asEffortSyncable, asSessionLifecycleFacet, asSubagentConfigurable, type FacetedEngineAdapter } from '../EngineAdapter';
+import {
+  asEffortSyncable,
+  asSessionLifecycleFacet,
+  asSubagentConfigurable,
+  type FacetedEngineAdapter,
+  type PermissionAnswerOutcome,
+} from '../EngineAdapter';
 import type { EngineCliUpdateBlocker } from '../engineCliUpdate';
 import { cliUpdateBlockersOf, type CliUpdateBusyFacts } from '../cliUpdateBusyGate';
 import type { MessageStore } from '../messageStore';
@@ -508,7 +514,7 @@ export class SessionSubagentCoordinator {
     requestId: string,
     optionId?: string | string[],
     note?: string,
-  ): void {
+  ): void | Promise<void> {
     const cleanNote = note?.trim();
     const messages = this.host.getMessages(sessionId);
     if (cleanNote) {
@@ -525,15 +531,35 @@ export class SessionSubagentCoordinator {
     const handledByRoute =
       Boolean(this.host.dispatchPermissionRoute?.(requestId, routedOption, note)) ||
       Boolean(this.host.getPermissionInterceptor()?.(requestId, singleOption));
-    if (!handledByRoute) {
-      this.host.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
+    const adapterRes = handledByRoute
+      ? undefined
+      : this.host.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
+    const persist = (): void => {
+      persistAskUserAnswer(
+        this.host.getMessages(sessionId),
+        (id, updater) => this.host.messageStore.patch(sessionId, id, updater),
+        requestId,
+        optionId,
+        note,
+      );
+    };
+    const applyOutcome = (res: PermissionAnswerOutcome | boolean | void): void => {
+      if (res === false) return;
+      if (typeof res === 'object' && res !== null && !res.ok) {
+        if (res.ignored) return;
+        throw res.error instanceof Error ? res.error : new Error(String(res.error ?? 'Failed to answer permission'));
+      }
+      persist();
+    };
+    const isThenable = (
+      v: unknown,
+    ): v is PromiseLike<PermissionAnswerOutcome | boolean | void> =>
+      (typeof v === 'object' || typeof v === 'function') &&
+      v !== null &&
+      typeof (v as { then?: unknown }).then === 'function';
+    if (isThenable(adapterRes)) {
+      return Promise.resolve(adapterRes).then(applyOutcome);
     }
-    persistAskUserAnswer(
-      this.host.getMessages(sessionId),
-      (id, updater) => this.host.messageStore.patch(sessionId, id, updater),
-      requestId,
-      optionId,
-      note,
-    );
+    applyOutcome(adapterRes);
   }
 }

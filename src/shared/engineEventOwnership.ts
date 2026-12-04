@@ -114,6 +114,8 @@ export type EngineStreamEvent =
       /** 引擎扩展 UI `editor` 的预填正文（Pi `extension_ui_request.prefill`）——
        *  提问卡自定义回答行的初始值；缺省 = 空。 */
       prefill?: string;
+      /** 预选选项 id 集（OpenCode Form `default`：多选初始勾选、单选默认推荐高亮）。 */
+      defaultSelected?: string[];
       /** plan_review（退出计划模式评审）标记 — 渲染层据此把 body 落成
        *  planDoc 正文卡（审批卡作答后会被过滤，计划需另有留痕）。 */
       planReview?: boolean;

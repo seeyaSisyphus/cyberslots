@@ -594,7 +594,7 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
   }
   // 审片栏/会话内审批完成与通知置已读统经 SessionDispatchAppService 收口。
   try {
-    host.apps.sessionDispatch.answerPermission({
+    await host.apps.sessionDispatch.answerPermission({
       sessionId,
       requestId,
       optionId: optionId ?? undefined,

@@ -929,4 +929,25 @@ describe('SessionQueueCoordinator / Router / Causality 对抗审计修复回归'
       { text: 'steer-manual', origin: 'auto' },
     ]);
   });
+
+  it('engine-maintenance 门禁：opencode 凭据待同步重启期间阻塞出队，维护完成后立即恢复派发', async () => {
+    let maintenancePending = true;
+    const h = makeCoordinatorHarness({
+      dispatchDelayMs: 0,
+      sessionPatch: { meta: { engine: 'opencode', status: 'idle' } },
+      hostPatch: {
+        isEngineMaintenancePending: (engine) => engine === 'opencode' && maintenancePending,
+      },
+    });
+
+    h.coordinator.enqueue({ sessionId: 's1', text: 'queued-during-maintenance' });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(h.promptCalls).toHaveLength(0);
+
+    // 维护完成并触发清除通知 → 立刻出队，无需等到下一轮轮询定时器
+    maintenancePending = false;
+    h.coordinator.onEngineMaintenanceCleared('opencode');
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(1));
+    expect(h.promptCalls[0]?.text).toBe('queued-during-maintenance');
+  });
 });

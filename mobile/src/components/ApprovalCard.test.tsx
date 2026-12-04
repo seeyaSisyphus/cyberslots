@@ -1447,3 +1447,68 @@ describe('QuestionRecordCard 全卡点击热区与已作答禁点守卫', () => 
     }
   });
 });
+
+describe('ApprovalCard defaultSelected 预选', () => {
+  it('多选 defaultSelected 预勾选项直接确认；单选 defaultSelected 带强调高亮', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      const multiCard: PendingApproval = {
+        sessionId: 'ses-def',
+        requestId: 'req-def-m',
+        isQuestion: true,
+        multiSelect: true,
+        defaultSelected: ['b'],
+        dangerous: false,
+        title: 'Multi default',
+        createdAt: 1000,
+        options: [
+          { optionId: 'a', name: 'Alpha', kind: 'allow_once' },
+          { optionId: 'b', name: 'Beta', kind: 'allow_once' },
+        ],
+      };
+      await act(async () => {
+        root.render(<ApprovalCard key={multiCard.requestId} card={multiCard} onDone={() => undefined} showSession={false} />);
+      });
+      const confirmBtn = Array.from(host.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('确定') || b.textContent?.includes('确认') || b.textContent?.includes('Confirm'),
+      );
+      expect(confirmBtn).toBeDefined();
+      expect(confirmBtn!.disabled).toBe(false);
+      await act(async () => {
+        confirmBtn!.click();
+        await delay(10);
+      });
+      expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+        sessionId: 'ses-def',
+        requestId: 'req-def-m',
+        optionId: ['b'],
+      });
+
+      const singleCard: PendingApproval = {
+        sessionId: 'ses-def',
+        requestId: 'req-def-s',
+        isQuestion: true,
+        defaultSelected: ['safe'],
+        dangerous: false,
+        title: 'Single default',
+        createdAt: 1000,
+        options: [
+          { optionId: 'fast', name: 'Fast', kind: 'allow_once' },
+          { optionId: 'safe', name: 'Safe', kind: 'allow_once' },
+        ],
+      };
+      await act(async () => {
+        root.render(<ApprovalCard key={singleCard.requestId} card={singleCard} onDone={() => undefined} showSession={false} />);
+      });
+      const safeBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('Safe'));
+      expect(safeBtn?.className).toContain('border-accent/60');
+    } finally {
+      callSpy.mockRestore();
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
+});

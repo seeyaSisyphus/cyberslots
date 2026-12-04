@@ -120,7 +120,7 @@ export interface SessionDispatchPort {
     requestId: string,
     optionId?: string | string[],
     note?: string,
-  ): void;
+  ): void | Promise<void>;
   outboxSnapshot?(): Record<string, QueuedMessage[]>;
   outboxReplaceAll?(outbox: Record<string, QueuedMessage[]>): void;
   outboxEnqueue?(req: OutboxEnqueueRequest): OutboxMutationResult;
@@ -603,9 +603,17 @@ export class SessionDispatchAppService {
     requestId: string;
     optionId?: string | string[];
     note?: string;
-  }): void {
-    this.deps.sessions.answerPermission?.(req.sessionId, req.requestId, req.optionId, req.note);
-    this.deps.notifications?.markReadForRequest?.(req.sessionId, req.requestId);
+  }): void | Promise<void> {
+    const res = this.deps.sessions.answerPermission?.(req.sessionId, req.requestId, req.optionId, req.note);
+    const markRead = (): void => {
+      this.deps.notifications?.markReadForRequest?.(req.sessionId, req.requestId);
+    };
+    if (res && typeof (res as Promise<void>).then === 'function') {
+      return Promise.resolve(res).then(() => {
+        markRead();
+      });
+    }
+    markRead();
   }
 
   outboxSnapshot(): Record<string, QueuedMessage[]> {

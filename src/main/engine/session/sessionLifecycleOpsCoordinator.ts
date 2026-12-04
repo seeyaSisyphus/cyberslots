@@ -162,6 +162,7 @@ export interface LifecycleOpsHost {
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   onSessionClosed: (sessionId: string) => void;
   onSessionArchived?: (sessionId: string) => void;
+  onUndoBlockerCleared?: (sessionId: string) => void;
   pruneSubagentApplyPending: (sessionId: string) => void;
   onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
   usageRows: (
@@ -864,6 +865,7 @@ export class SessionLifecycleOpsCoordinator {
       if (completed) this.host.queueCoordinator?.onUndoSettled?.(sessionId);
       const latest = this.host.sessions.get(sessionId);
       if (latest) this.host.queueCoordinator?.onSessionStatus?.(sessionId, latest.meta.status);
+      this.host.onUndoBlockerCleared?.(sessionId);
     }
   }
 

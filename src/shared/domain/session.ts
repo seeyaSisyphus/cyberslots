@@ -926,6 +926,8 @@ export type UnifiedMessage =
       placeholder?: string;
       /** 扩展 UI `editor` 的预填正文（Pi）；缺省 = 空。 */
       prefill?: string;
+      /** 预选选项 id 集（OpenCode Form `default`）。 */
+      defaultSelected?: string[];
       options: PermissionOptionView[];
       answeredOptionId?: string;
       /** 多选题（模型经 multiSelect/multiple/multi_select 声明）：

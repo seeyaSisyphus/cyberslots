@@ -25,6 +25,13 @@ export type { SteerCancelResult } from '@shared/types';
 /** 在途回合用量快照的返回形状（唯一真源在 `ir/usageKernel.ts` 的 `UsageInFlightSnapshot`）。 */
 export type InFlightUsageSnapshot = UsageInFlightSnapshot;
 
+/** 权限/提问应答的结构化回执（用于 opencode 表单异步 HTTP 提交等需要按结果门控落库的引擎）。 */
+export interface PermissionAnswerOutcome {
+  ok: boolean;
+  ignored?: boolean;
+  error?: unknown;
+}
+
 /** 适配器核心必选面（8 个成员）：生命周期、投递、模型/模式切换、审批回执。 */
 export interface EngineAdapter {
   /** Spawn/connect and create the underlying engine session. */
@@ -43,7 +50,11 @@ export interface EngineAdapter {
    *  文本回答。哪些引擎消费 note = 能力面 `askUserFreeText`（单一真源
    *  `@shared/engineCapabilities`；桌面 PermissionSheet 据此决定出不出自定义
    *  回答输入行）。optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */
-  answerPermission(requestId: string, optionId?: string | string[], note?: string): void;
+  answerPermission(
+    requestId: string,
+    optionId?: string | string[],
+    note?: string,
+  ): void | boolean | PermissionAnswerOutcome | Promise<PermissionAnswerOutcome | boolean | void>;
   /** Kill the engine process and release resources.
    *
    *  **dispose 仍会做内部结算**（结清挂起 UI、给未完成回合补终态），逐引擎实际

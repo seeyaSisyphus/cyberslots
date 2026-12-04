@@ -42,6 +42,9 @@ const RETRYABLE_RE =
 const TRANSIENT_ERROR_CODES = new Set([
   // 路由策略受限的容量瞬时不足（带 retry_after）—— 不是内容安全策略拒绝。
   'policycapacityunavailable',
+  // OpenCode v2 UnknownProvider explicitly sets isRetryable=true (packages/ai/src/schema/errors.ts);
+  // short-circuit before NEVER_RETRY_RE so localized/English "not found" phrasing won't veto retry.
+  'provider.unknown',
 ]);
 const TERMINAL_ERROR_CODES = new Set([
   'antigravity-account-restricted',
@@ -62,10 +65,10 @@ const TERMINAL_ERROR_CODES = new Set([
   'contextwindowexceeded',
   'toomanydenials',
   'inferencehookdenied',
-  // OpenCode v2 terminal SessionError types (packages/core/src/session/to-session-error.ts)
+  // OpenCode v2 terminal SessionError types (packages/core/src/session/to-session-error.ts).
+  // Note: provider.unknown (UnknownProvider) explicitly sets isRetryable=true upstream (packages/ai/src/schema/errors.ts).
   'provider.auth',
   'provider.no-route',
-  'provider.unknown',
   'provider.unsupported-operation',
   'provider.invalid-request',
   'provider.chatgpt-limit',

@@ -172,6 +172,7 @@ export interface PromptHost {
   onUserTurnDispatched?: (sessionId: string) => void;
   onUserCancel?: (sessionId: string) => void;
   onDispatchingEnded?: (sessionId: string) => void;
+  onDispatchAbortCleared?: (sessionId: string) => void;
   isCancelling?: (sessionId: string) => boolean;
   isHandovering?: (sessionId: string) => boolean;
 }
@@ -330,7 +331,10 @@ export class SessionPromptCoordinator {
     const set = this.host.pendingDispatchAborts.get(sessionId);
     if (!set) return;
     set.delete(ctrl);
-    if (set.size === 0) this.host.pendingDispatchAborts.delete(sessionId);
+    if (set.size === 0) {
+      this.host.pendingDispatchAborts.delete(sessionId);
+      this.host.onDispatchAbortCleared?.(sessionId);
+    }
   }
 
   abortPendingDispatches(sessionId: string): boolean {

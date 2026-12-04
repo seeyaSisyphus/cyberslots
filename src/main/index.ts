@@ -1055,8 +1055,12 @@ function startApp(): void {
           mainWindow.webContents.send(IPC.opencodeIntegrationsUpdated, snap);
         }
       },
+      onMaintenanceCleared: () => {
+        sessions?.notifyEngineMaintenanceCleared('opencode');
+      },
     });
     opencodeHost.setIntegrationsProvider((refresh) => opencodeWatcher!.getIntegrationsSnapshot(refresh));
+    sessions.registerEngineMaintenanceGate('opencode', () => opencodeWatcher?.hasPendingCredentialSync() === true);
     sessions.addEngineIdleListener('opencode', () => {
       void opencodeWatcher?.onEngineIdle().catch(() => undefined);
     });

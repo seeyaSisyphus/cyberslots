@@ -274,4 +274,82 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
       expect(card.answeredNote).toBeUndefined();
     }
   });
+
+  it('★ 异步表单提交失败时不落库、不掩盖错误；在途重复点击 ignored 时不覆写原答案', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's8', 'opencode');
+    const live = sessionManagerSeam(sm).sessions.get('s8')!;
+    let resolveFirst!: (v: { ok: boolean }) => void;
+    let callIdx = 0;
+    live.adapter!.answerPermission = (_req, optId) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return Promise.resolve({ ok: false, error: new Error('HTTP 500 boom') });
+      }
+      if (callIdx === 2) {
+        return new Promise((res) => {
+          resolveFirst = res;
+        });
+      }
+      // 并发第三次（模拟提交在途时重复点击 B）直接 ignored
+      void optId;
+      return { ok: false, ignored: true };
+    };
+    await sm.saveMessages('s8', [
+      {
+        kind: 'ask_user',
+        id: 'ask-8',
+        turnId: 1,
+        requestId: 'frm_gate#0',
+        question: '确认提交？',
+        options: [
+          { optionId: 'a', name: 'A', kind: 'allow_once' },
+          { optionId: 'b', name: 'B', kind: 'allow_once' },
+        ],
+        createdAt: 1000,
+      },
+    ]);
+
+    // 1) 异步失败 → Promise reject，卡片保持未答（重载/水合亦不残留 answeredOptionId）
+    await expect(sm.answerPermission('s8', 'frm_gate#0', 'a')).rejects.toThrow('HTTP 500 boom');
+    await sm.flushMessageWrites('s8');
+    const afterFail = sm.getMessages('s8').find((m) => m.kind === 'ask_user' && m.requestId === 'frm_gate#0');
+    if (afterFail && afterFail.kind === 'ask_user') {
+      expect(afterFail.answeredOptionId).toBeUndefined();
+      expect(afterFail.resolvedAt).toBeUndefined();
+    }
+
+    // 2) 重试 A 在途 + 重复点 B 被 ignored → A 成功后只落库 'a'，绝不被 'b' 覆盖
+    const pFirst = sm.answerPermission('s8', 'frm_gate#0', 'a');
+    await Promise.resolve();
+    const pDup = sm.answerPermission('s8', 'frm_gate#0', 'b');
+    await expect(Promise.resolve(pDup)).resolves.toBeUndefined();
+    // 尚未落库
+    const mid = sm.getMessages('s8').find((m) => m.kind === 'ask_user' && m.requestId === 'frm_gate#0');
+    if (mid && mid.kind === 'ask_user') {
+      expect(mid.answeredOptionId).toBeUndefined();
+    }
+    resolveFirst({ ok: true });
+    await pFirst;
+    await sm.flushMessageWrites('s8');
+    const done = sm.getMessages('s8').find((m) => m.kind === 'ask_user' && m.requestId === 'frm_gate#0');
+    expect(done).toMatchObject({ kind: 'ask_user', answeredOptionId: 'a' });
+  });
+
+  it('★ 会话经 error 状态、turnOpen 收尾与 pendingDispatchAbort 清零后必唤醒 addEngineIdleListener', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's9', 'opencode');
+    const idleFired = vi.fn();
+    sm.addEngineIdleListener('opencode', idleFired);
+
+    // 进入运行态后经 error 终结
+    sessionManagerSeam(sm).onEngineEvent('s9', { type: 'session.status', status: 'running' });
+    sessionManagerSeam(sm).onEngineEvent('s9', { type: 'turn.started', turnId: 1 });
+    expect(idleFired).not.toHaveBeenCalled();
+
+    // session.status='error' 与 turn.ended 依次收口，turnOpen 清零后才算无 blocker → 触发空闲监听
+    sessionManagerSeam(sm).onEngineEvent('s9', { type: 'session.status', status: 'error' });
+    sessionManagerSeam(sm).onEngineEvent('s9', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(idleFired).toHaveBeenCalledTimes(1);
+  });
 });

@@ -224,6 +224,15 @@ describe('QuestionFlowController', () => {
     ctrl.handleBack('f1#q1#g3', { emitResolved: customSpy });
     expect(customSpy).toHaveBeenCalledTimes(1);
     expect(customSpy).toHaveBeenCalledWith('f1#q1#g3', expect.objectContaining({ outcome: 'cancelled' }));
+
+    // 条件跳过中间步时（idx=2 → targetIdx=0），可跨越 idx=1 直接回跳到 0 并允许合法 reopen
+    ctrl.openStep('f1#q0#skip', 'flow-1', flow, 0, { options: sampleOptions });
+    ctrl.recordAnswer('f1#q0#skip', { selected: ['opt-a'] });
+    ctrl.openStep('f1#q2#skip', 'flow-1', flow, 2, { options: sampleOptions });
+    const skipBack = ctrl.handleBack('f1#q2#skip', { targetIdx: 0 });
+    expect(skipBack?.prevIdx).toBe(0);
+    const reopened = ctrl.openStep('f1#q0#skip', 'flow-1', flow, 0, { options: sampleOptions });
+    expect(reopened.reopened).toBe(true);
   });
 
   it('carries back pending answer only when strictly one pending card matches flow', () => {

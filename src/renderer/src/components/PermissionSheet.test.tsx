@@ -554,3 +554,83 @@ describe('PermissionSheet 外部链接渲染', () => {
     expect(openInSpy).toHaveBeenCalledWith('browser', 'HTTPS://EXAMPLE.COM/A');
   });
 });
+
+describe('PermissionSheet defaultSelected 预选与提交失败反馈', () => {
+  it('多选 defaultSelected 初始勾选直接可确认；单选 defaultSelected 高亮推荐项', async () => {
+    const answerSpy = vi.fn(async () => undefined);
+    window.cyberslots = { ...window.cyberslots, sessionAnswerPermission: answerSpy };
+
+    const multiMsg: UnifiedMessage = {
+      id: 'ask-def-multi',
+      kind: 'ask_user',
+      createdAt: 1,
+      turnId: 1,
+      requestId: 'req-def-multi',
+      question: 'Select modules',
+      multiSelect: true,
+      defaultSelected: ['b'],
+      options: [
+        { optionId: 'a', name: 'Alpha', kind: 'allow_once' },
+        { optionId: 'b', name: 'Beta', kind: 'allow_once' },
+      ],
+    };
+    seedSheet('s-def-multi', multiMsg, { engine: 'opencode' });
+    const elMulti = await mountSheet('s-def-multi');
+    const confirmBtn = findButton(elMulti, '确认');
+    expect(confirmBtn).toBeDefined();
+    expect(confirmBtn!.disabled).toBe(false);
+    await act(async () => {
+      confirmBtn!.click();
+      await Promise.resolve();
+    });
+    expect(answerSpy).toHaveBeenCalledWith({ sessionId: 's-def-multi', requestId: 'req-def-multi', optionId: ['b'], note: undefined });
+
+    const singleMsg: UnifiedMessage = {
+      id: 'ask-def-single',
+      kind: 'ask_user',
+      createdAt: 1,
+      turnId: 1,
+      requestId: 'req-def-single',
+      question: 'Choose mode',
+      defaultSelected: ['safe'],
+      options: [
+        { optionId: 'fast', name: 'Fast', kind: 'allow_once' },
+        { optionId: 'safe', name: 'Safe', kind: 'allow_once' },
+      ],
+    };
+    seedSheet('s-def-single', singleMsg, { engine: 'opencode' });
+    const elSingle = await mountSheet('s-def-single');
+    const safeBtn = findButton(elSingle, 'Safe');
+    expect(safeBtn?.className).toContain('bg-accent/10');
+  });
+
+  it('点击选项后端拒绝时弹出 warn toast 且卡片保持未答状态', async () => {
+    const answerSpy = vi.fn(async () => {
+      throw new Error('Error invoking remote method: HTTP 500');
+    });
+    window.cyberslots = { ...window.cyberslots, sessionAnswerPermission: answerSpy };
+
+    const msg: UnifiedMessage = {
+      id: 'ask-err-1',
+      kind: 'ask_user',
+      createdAt: 1,
+      turnId: 1,
+      requestId: 'req-err-1',
+      question: 'Proceed?',
+      options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }],
+    };
+    seedSheet('s-err-1', msg, { engine: 'opencode' });
+    const el = await mountSheet('s-err-1');
+    const yesBtn = findButton(el, 'Yes')!;
+    await act(async () => {
+      yesBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(useToastStore.getState().active?.kind).toBe('warn');
+    expect(useToastStore.getState().active?.message).toContain('HTTP 500');
+    // 卡片仍可再次交互（未被本地错误定格）
+    expect(findButton(el, 'Yes')).toBeDefined();
+  });
+});

@@ -116,6 +116,7 @@ export class ApprovalTracker {
       // PermissionSheet 已消费同两字段）。条件展开与适配器出口同形：缺省不带键。
       ...(ev.placeholder ? { placeholder: ev.placeholder } : {}),
       ...(ev.prefill ? { prefill: ev.prefill } : {}),
+      ...(ev.defaultSelected?.length ? { defaultSelected: ev.defaultSelected } : {}),
       toolCallId: ev.toolCallId,
       options: ev.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind, description: o.description })),
       origin: ev.origin ?? 'engine',

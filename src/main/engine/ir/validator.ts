@@ -126,6 +126,12 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
       if (f.allowFreeText !== undefined && typeof f.allowFreeText !== 'boolean') {
         errors.push('permission.request.allowFreeText 必须是布尔值');
       }
+      if (
+        f.defaultSelected !== undefined &&
+        (!Array.isArray(f.defaultSelected) || f.defaultSelected.some((x) => typeof x !== 'string'))
+      ) {
+        errors.push('permission.request.defaultSelected 必须是字符串数组');
+      }
       if (f.background !== undefined && typeof f.background !== 'boolean') {
         errors.push('permission.request.background 必须是布尔值');
       }

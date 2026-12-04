@@ -217,4 +217,25 @@ describe('OpencodeConfigCard — OAuth 集成与重启重载', () => {
     });
     expect(loadCatalogSpy).toHaveBeenCalledWith(true);
   });
+
+  it('integrations 既含既有已连接凭据又带刷新 error 时，同时保留连接展示与错误提示', async () => {
+    const text = await renderOpencodeCard({
+      catalog: null,
+      integrations: {
+        integrations: [
+          {
+            id: 'openai',
+            name: 'ChatGPT',
+            supportsOAuth: true,
+            connections: [{ type: 'credential', id: 'cred-1', label: 'a@example.com', method: 'oauth' }],
+          },
+        ],
+        error: 'HTTP 502',
+      },
+    });
+
+    expect(text).toContain('连接状态读取失败：HTTP 502');
+    expect(text).toContain('a@example.com');
+    expect(text).not.toContain('暂未检测到已连接凭据');
+  });
 });

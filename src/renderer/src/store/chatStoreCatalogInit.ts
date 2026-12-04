@@ -55,6 +55,7 @@ let webPermissionAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let opencodeCatalogUnsubscribe: (() => void) | undefined;
 let opencodeIntegrationsUnsubscribe: (() => void) | undefined;
+let opencodeIntegrationsSeq = 0;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let loginEnvUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
@@ -115,18 +116,22 @@ export function createChatCatalogInitActions(
 
     async loadOpencodeIntegrations(refresh) {
       if (typeof window.cyberslots?.opencodeIntegrationsGet !== 'function') return;
+      const seq = ++opencodeIntegrationsSeq;
       try {
         const snap = await window.cyberslots.opencodeIntegrationsGet(refresh);
+        if (seq !== opencodeIntegrationsSeq) return;
         set({ opencodeIntegrations: snap });
       } catch (err) {
-        if (!get().opencodeIntegrations) {
-          set({
-            opencodeIntegrations: {
-              integrations: [],
-              error: err instanceof Error ? err.message : String(err),
-            },
-          });
-        }
+        if (seq !== opencodeIntegrationsSeq) return;
+        const prev = get().opencodeIntegrations;
+        set({
+          opencodeIntegrations: {
+            integrations: prev?.integrations ?? [],
+            ...(prev?.credentialsStale ? { credentialsStale: true } : {}),
+            ...(prev?.serverStopped ? { serverStopped: true } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          },
+        });
       }
     },
 
@@ -477,7 +482,10 @@ export function createChatCatalogInitActions(
       opencodeIntegrationsUnsubscribe?.();
       opencodeIntegrationsUnsubscribe =
         typeof window.cyberslots.onOpencodeIntegrationsUpdated === 'function'
-          ? window.cyberslots.onOpencodeIntegrationsUpdated((snap) => set({ opencodeIntegrations: snap }))
+          ? window.cyberslots.onOpencodeIntegrationsUpdated((snap) => {
+              opencodeIntegrationsSeq += 1;
+              set({ opencodeIntegrations: snap });
+            })
           : undefined;
       // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
       // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。

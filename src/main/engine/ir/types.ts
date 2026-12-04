@@ -84,6 +84,7 @@ export type CanonicalFrame =
       body?: string;
       placeholder?: string;
       prefill?: string;
+      defaultSelected?: string[];
       planReview?: boolean;
       planReviewIntent?: boolean;
       allowFreeText?: boolean;

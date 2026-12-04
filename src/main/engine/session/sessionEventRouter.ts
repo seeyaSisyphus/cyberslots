@@ -229,7 +229,10 @@ export class SessionEventRouter {
       if (s.adapter) this.host.noteAdapterUse(s);
       if (isEngineStreamEvent(event)) {
         const res = this.handleEngineStreamEvent(sessionId, s, event, eventEpoch);
-        if (res.stop) return;
+        if (res.stop) {
+          if (event.type === 'steer.confirmed') this.host.notifyEngineIdleListeners?.(s.meta.engine);
+          return;
+        }
         event = res.event;
       } else if (isProductFeatureEvent(event)) {
         const res = this.handleProductFeatureEvent(sessionId, s, event);
@@ -265,6 +268,17 @@ export class SessionEventRouter {
         }
       }
       this.host.turnOrdering.retireTurn(sessionId, event.turnId);
+    }
+    // turn.ended 在本函数末段才经 trackTurnText 清空 turnOpen；steer.cancelled 与
+    // 非运行态 session.status 亦在此统一复检忙闸，防止因早于清理前触发而漏唤醒空闲监听。
+    if (
+      s &&
+      (event.type === 'turn.ended' ||
+        event.type === 'steer.cancelled' ||
+        (event.type === 'session.status' &&
+          (event.status === 'idle' || event.status === 'closed' || event.status === 'error')))
+    ) {
+      this.host.notifyEngineIdleListeners?.(s.meta.engine);
     }
   }
 

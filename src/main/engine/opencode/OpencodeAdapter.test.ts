@@ -4109,5 +4109,65 @@ describe('OpencodeAdapter OAuth 兼容（免费模型兜底 / 目录传递 / glo
     await Promise.all([pB, pA, pC]);
     await unattendedB.dispose();
   });
+
+  it('★ 无台账恢复路径（frm_orphan#0）：异步拉取后校验失败与 GET 500 均不抛未捕获 rejection，且看门狗回到暂停态', async () => {
+    vi.useFakeTimers();
+    try {
+      let mode: 'invalid-int' | 'get-500' = 'invalid-int';
+      const a = await makeAdapter({
+        turnTimeoutMin: 0.001,
+        respond: (path) => {
+          if (path.includes('/form/frm_orphan')) {
+            if (mode === 'get-500') {
+              return { ok: false, status: 500, body: JSON.stringify({ message: 'db down' }) };
+            }
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                id: 'frm_orphan',
+                sessionID: S,
+                state: { status: 'pending' },
+                fields: [{ key: 'count', type: 'integer', description: 'Count' }],
+              }),
+            };
+          }
+          return {};
+        },
+      });
+      const { done } = await startTurn(a);
+
+      // 1) 无台账卡片提交非整数 '3.5'：GET 后本地校验拒收，resolve { ok: false } 且看门狗必须保持暂停
+      const resValidation = await a.adapter.answerPermission('frm_orphan#0', undefined, '3.5');
+      expect(resValidation).toMatchObject({ ok: false });
+      await vi.advanceTimersByTimeAsync(120);
+      expect(of(a.events, 'error').some((e) => e.code === 'watchdog-idle-timeout')).toBe(false);
+
+      // 2) GET /form 返回 HTTP 500：上报 form-channel-failed、不抛未捕获 rejection 且看门狗保持暂停
+      mode = 'get-500';
+      const resHttpErr = await a.adapter.answerPermission('frm_orphan#0', undefined, '42');
+      expect(resHttpErr).toMatchObject({ ok: false });
+      await vi.advanceTimersByTimeAsync(120);
+      expect(of(a.events, 'error').some((e) => e.code === 'watchdog-idle-timeout')).toBe(false);
+      expect(of(a.events, 'error').some((e) => e.code === 'form-channel-failed')).toBe(true);
+
+      a.onSse(sse('session.execution.succeeded', withSid()));
+      await done;
+      await a.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('execution.failed 带 provider.unknown 错误码时如实透传（供 turnRetry 识别为可重试）', async () => {
+    const a = await makeAdapter();
+    const { done } = await startTurn(a);
+    a.onSse(sse('session.execution.failed', withSid({ error: { type: 'provider.unknown', message: 'Unknown provider' } })));
+    await done;
+    const errs = of(a.events, 'error');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ source: 'provider', code: 'provider.unknown', message: 'Unknown provider' });
+    await a.adapter.dispose();
+  });
 });
 

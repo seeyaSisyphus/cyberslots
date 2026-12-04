@@ -156,6 +156,7 @@ function applySessionStatusEvent(
     host.queueCoordinator?.onSessionStatus?.(sessionId, event.status);
   }
   if (event.status === 'idle' || event.status === 'closed') host.flushEngineSubagentApply(s.meta.engine);
+  else if (event.status === 'error') host.notifyEngineIdleListeners?.(s.meta.engine);
 }
 
 function applySessionMetaEvent(
@@ -576,6 +577,9 @@ function applyGoalUpdateEvent(
   }
   if (event.goal?.status === 'complete' || event.goal?.status === 'blocked') {
     host.queueCoordinator?.onGoalSettled?.(sessionId);
+  }
+  if (wasActive && event.goal?.status !== 'active') {
+    host.notifyEngineIdleListeners?.(s.meta.engine);
   }
 }
 

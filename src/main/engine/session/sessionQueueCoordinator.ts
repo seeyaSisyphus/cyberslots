@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
-import { promptOriginForQueuedMessage, type ChatSelection, type PromptDeliveryResult, type QueuedMessage, type SessionStatus, type WebDebugCard } from '@shared/types';
+import { promptOriginForQueuedMessage, type ChatSelection, type EngineId, type PromptDeliveryResult, type QueuedMessage, type SessionStatus, type WebDebugCard } from '@shared/types';
 import { shouldHoldAutoDispatchOnTurnEnd, type SteerPolicy } from '@shared/steerPolicy';
 import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE, XAgentDispatchUnavailableError, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
@@ -96,6 +96,7 @@ export interface QueueCoordinatorHost {
   onUserSteerAccepted?(sessionId: string): void;
   onQueueDispatchError?(sessionId: string, item: QueuedMessage, error: unknown): void;
   canDispatchXAgent?(sessionId: string): boolean;
+  isEngineMaintenancePending?(engine: EngineId): boolean;
   newId(): string;
   dispatchDelayMs?: number;
 }
@@ -661,6 +662,12 @@ export class SessionQueueCoordinator {
     this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
+  onEngineMaintenanceCleared(engine: EngineId): void {
+    for (const [sessionId, s] of this.host.sessions) {
+      if (s.meta.engine === engine) this.tryDispatchNext(sessionId);
+    }
+  }
+
   private isAwaitingSplitTurnHandoff(sessionId: string): boolean {
     const awaiting = this.host.isAwaitingSplitTurnHandoff?.(sessionId) === true;
     if (!awaiting) return false;
@@ -1054,6 +1061,7 @@ export class SessionQueueCoordinator {
         tasks: s.bgTasks?.snapshot().tasks,
       }).blocksTurnCompletion
     ) return 'background';
+    if (this.host.isEngineMaintenancePending?.(s.meta.engine)) return 'engine-maintenance';
     return null;
   }
 

@@ -112,6 +112,7 @@ describe('OpencodeFormFlow', () => {
             title: 'Notes',
             description: 'Add tags',
             type: 'multiselect',
+            custom: true,
             options: [{ value: 'x', label: 'Extra' }],
           },
         ],
@@ -478,10 +479,11 @@ describe('OpencodeFormFlow', () => {
 
     h.forms.answerStep(h.questions.getStep('frm_typed#0')!, 'true');
     // conditionalSkipped (when enabled === false) 被跳过，直接弹出 ratio (#2) 并带 prefill；formMessage 不重复出现
+    // 因前导问题 #0 已显式作答，#2 的 canBack 必须为 true（能跨过被跳过项返回 #0）。
     expect(h.questionRequests[1]).toMatchObject({
       requestId: 'frm_typed#2',
       prefill: '1.5',
-      canBack: false,
+      canBack: true,
     });
     expect(h.questionRequests[1]?.body ?? '').not.toContain('Configure options');
 
@@ -532,5 +534,162 @@ describe('OpencodeFormFlow', () => {
     );
     expect(resolved).toMatchObject({ note: '42' });
     expect(resolved?.optionId).toBeUndefined();
+  });
+
+  it('★ custom 默认闭/开口径对齐上游：typed string(options) 与 multiselect 默认禁自由文本，无选项 string 忽略 custom:false', () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_custom',
+        fields: [
+          { key: 'closedStr', type: 'string', description: 'Closed str', options: [{ value: 'fast', label: 'Fast' }] },
+          { key: 'closedMulti', type: 'multiselect', description: 'Closed multi', options: [{ value: 'x', label: 'X' }] },
+          { key: 'freeStr', type: 'string', description: 'Free str', custom: false },
+        ],
+      },
+    });
+
+    // 0) type:'string' + options（未设 custom）：禁自由文本且拦截选项外输入
+    expect(h.questionRequests[0]?.allowFreeText).toBe(false);
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#0')!, 'custom-val')).toThrow();
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#0')!, undefined, 'custom note')).toThrow();
+    h.forms.answerStep(h.questions.getStep('frm_custom#0')!, 'fast');
+
+    // 1) type:'multiselect'（未设 custom）：禁自由文本且拦截选项外数组项
+    expect(h.questionRequests[1]?.allowFreeText).toBe(false);
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#1')!, ['not-an-option'])).toThrow();
+    expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#1')!, undefined, 'custom note')).toThrow();
+    h.forms.answerStep(h.questions.getStep('frm_custom#1')!, ['x']);
+
+    // 2) 无 options 的 type:'string' 即使传 custom:false 也允许自由文本
+    expect(h.questionRequests[2]?.allowFreeText).toBe(true);
+    h.forms.answerStep(h.questions.getStep('frm_custom#2')!, undefined, 'hello free text');
+    expect(h.apiCalls).toHaveLength(1);
+    expect(JSON.parse(h.apiCalls[0]?.init?.body ?? '{}')).toEqual({
+      answer: { closedStr: 'fast', closedMulti: ['x'], freeStr: 'hello free text' },
+    });
+  });
+
+  it('★ defaultSelected 映射 boolean / multiselect / 闭集枚举，不再错误混入自由文本 prefill', () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_def',
+        fields: [
+          { key: 'ok', type: 'boolean', description: 'Agree?', default: false },
+          {
+            key: 'tags',
+            type: 'multiselect',
+            description: 'Tags',
+            default: ['a', 'c'],
+            options: [
+              { value: 'a', label: 'A' },
+              { value: 'b', label: 'B' },
+              { value: 'c', label: 'C' },
+            ],
+          },
+          {
+            key: 'mode',
+            type: 'string',
+            description: 'Mode',
+            default: 'safe',
+            options: [
+              { value: 'fast', label: 'Fast' },
+              { value: 'safe', label: 'Safe' },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(h.questionRequests[0]?.defaultSelected).toEqual(['false']);
+    expect(h.questionRequests[0]?.prefill).toBeUndefined();
+    h.forms.answerStep(h.questions.getStep('frm_def#0')!, 'false');
+
+    expect(h.questionRequests[1]?.defaultSelected).toEqual(['a', 'c']);
+    expect(h.questionRequests[1]?.prefill).toBeUndefined();
+    h.forms.answerStep(h.questions.getStep('frm_def#1')!, ['a', 'c']);
+
+    expect(h.questionRequests[2]?.defaultSelected).toEqual(['safe']);
+    expect(h.questionRequests[2]?.prefill).toBeUndefined();
+  });
+
+  it('★ 条件跳过后触发 __back__ 可正确回跳到实际前一可见题并支持重选分支', async () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_skip_back',
+        fields: [
+          {
+            key: 'gate',
+            type: 'boolean',
+            description: 'Enable branch A?',
+          },
+          {
+            key: 'branchB',
+            type: 'string',
+            description: 'Reason for B',
+            when: [{ key: 'gate', op: 'eq', value: false }],
+          },
+          {
+            key: 'confirm',
+            type: 'string',
+            description: 'Confirm',
+            options: [{ value: 'go', label: 'Go' }],
+          },
+        ],
+      },
+    });
+
+    // 选 true：跳过 visible #1 (branchB)，弹出 visible #2 (confirm)，且 canBack 为 true
+    h.forms.answerStep(h.questions.getStep('frm_skip_back#0')!, 'true');
+    expect(h.questionRequests[1]).toMatchObject({ requestId: 'frm_skip_back#2', canBack: true });
+
+    // 在 #2 点上一题：跨过被跳过的 #1 回到 #0 并带 reopen: true
+    h.forms.answerStep(h.questions.getStep('frm_skip_back#2')!, '__back__');
+    expect(h.questionRequests[2]).toMatchObject({ requestId: 'frm_skip_back#0', reopen: true, canBack: false });
+
+    // 改选 false：条件变为激活 #1 (branchB)
+    h.forms.answerStep(h.questions.getStep('frm_skip_back#0')!, 'false');
+    expect(h.questionRequests[3]).toMatchObject({ requestId: 'frm_skip_back#1', canBack: true });
+    h.forms.answerStep(h.questions.getStep('frm_skip_back#1')!, undefined, 'need B');
+    h.forms.answerStep(h.questions.getStep('frm_skip_back#2')!, 'go');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(JSON.parse(h.apiCalls[0]?.init?.body ?? '{}')).toEqual({
+      answer: { gate: false, branchB: 'need B', confirm: 'go' },
+    });
+  });
+
+  it('★ 全隐藏表单 POST /reply 失败（500 与网络异常）均清理流、恢复看门狗并尽最大努力 DELETE 释放服务端表单', async () => {
+    for (const mode of ['http-500', 'throw'] as const) {
+      const h = makeHarness({
+        api: async (path, init) => {
+          if (init?.method === 'POST' && path.includes('/reply')) {
+            if (mode === 'throw') throw new Error('network lost');
+            return { ok: false, status: 500, json: { message: 'boom' } };
+          }
+          return { ok: true, status: 200, json: {} };
+        },
+      });
+      feedForm(h.forms, 'sess_parent', 'form.created', {
+        form: {
+          id: `frm_hidden_${mode}`,
+          fields: [{ key: 'tok', type: 'string', hidden: true, default: 'secret' }],
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(h.questionRequests).toHaveLength(0);
+      expect(h.questions.hasFlow(`frm_hidden_${mode}`)).toBe(false);
+      expect(h.questions.pendingCount()).toBe(0);
+      expect(h.getResumed()).toBeGreaterThanOrEqual(1);
+      expect(h.events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
+      expect(h.events.some((e) => e.type === 'error' && e.code === 'form-channel-failed')).toBe(true);
+      expect(h.apiCalls.some((c) => c.init?.method === 'DELETE' && c.path.includes(`frm_hidden_${mode}`))).toBe(true);
+    }
   });
 });

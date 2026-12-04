@@ -616,6 +616,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           options: raw.options,
           multiSelect: raw.multiSelect,
           canBack: raw.canBack,
+          ...(raw.defaultSelected?.length ? { defaultSelected: raw.defaultSelected } : {}),
           ...(raw.background ? { background: true } : {}),
           ...(raw.blocking !== undefined ? { blocking: raw.blocking } : {}),
           ...(raw.persistence !== undefined ? { persistence: raw.persistence } : {}),

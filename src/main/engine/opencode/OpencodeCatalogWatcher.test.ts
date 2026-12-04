@@ -631,4 +631,172 @@ describe('OpencodeCatalogWatcher', () => {
 
     watcher.dispose();
   });
+
+  it('★ integration.updated 与切号后的 credential.updated 不得先于漂移检查覆盖全局基线', async () => {
+    const env = makeEnv();
+    const onIntegrationsUpdated = vi.fn();
+    const watcher = new OpencodeCatalogWatcher(env.host, env.hub, {
+      isEngineIdle: () => true,
+      onCatalogUpdated: vi.fn(),
+      onIntegrationsUpdated,
+      signalDebounceMs: 100,
+      driftThrottleMs: 1_000,
+    });
+    await flushMicrotasks();
+
+    // 外部 CLI 切号（cred-1 → cred-2），随后触发 integration.updated（非切号事件）与
+    // 含新激活凭据的 credential.updated；全局基线必须仍保留 cred-1 直到重启 sync 完成。
+    env.setIntegrationsResult({
+      integrations: [
+        {
+          id: 'openai',
+          name: 'ChatGPT',
+          supportsOAuth: true,
+          connections: [{ type: 'credential', id: 'cred-2', label: 'b@example.com', method: 'oauth' }],
+        },
+      ],
+    });
+    env.emitDirEvent({ type: 'integration.updated' });
+    await vi.advanceTimersByTimeAsync(100);
+    await flushMicrotasks();
+    // integration.updated 不得先于 drift check 覆盖 openai 的既有基线 cred-1 → drift check 命中重绑定
+    await watcher.checkExternalCredentialDrift({ force: true });
+    expect(env.getCatalogSpy).toHaveBeenCalledWith(true);
+
+    // 另一场景：credential.updated 携带新激活凭据（index 0 变更），基线仍保留 cred-2 → 触发第二次重绑定
+    env.setIntegrationsResult({
+      integrations: [
+        {
+          id: 'openai',
+          name: 'ChatGPT',
+          supportsOAuth: true,
+          connections: [{ type: 'credential', id: 'cred-3', label: 'c@example.com', method: 'oauth' }],
+        },
+      ],
+    });
+    env.emitDirEvent({ type: 'credential.updated', data: { integrationID: 'openai' } });
+    await vi.advanceTimersByTimeAsync(100);
+    await flushMicrotasks();
+    await watcher.checkExternalCredentialDrift({ force: true });
+    expect(env.getCatalogSpy.mock.calls.filter((c) => c[0] === true)).toHaveLength(2);
+
+    watcher.dispose();
+  });
+
+  it('★ 跨工作目录（A 忙时切号 → B 触发漂移检查）仍保留全局凭据基线并在空闲维护完成后通知队列', async () => {
+    const env = makeEnv();
+    let idle = false;
+    const onIntegrationsUpdated = vi.fn();
+    const onMaintenanceCleared = vi.fn();
+    const watcher = new OpencodeCatalogWatcher(env.host, env.hub, {
+      isEngineIdle: () => idle,
+      onCatalogUpdated: vi.fn(),
+      onIntegrationsUpdated,
+      onMaintenanceCleared,
+      signalDebounceMs: 100,
+      driftThrottleMs: 1_000,
+    });
+    await flushMicrotasks();
+    expect(watcher.hasPendingCredentialSync()).toBe(false);
+
+    // 忙时外部发生切号 cred-1 → cred-2（未发内置 credential.switched，由 drift check 标为 stale）
+    env.setIntegrationsResult({
+      integrations: [
+        {
+          id: 'openai',
+          name: 'ChatGPT',
+          supportsOAuth: true,
+          connections: [{ type: 'credential', id: 'cred-2', label: 'b@example.com', method: 'oauth' }],
+        },
+      ],
+    });
+    await watcher.checkExternalCredentialDrift({ force: true });
+    expect(watcher.hasPendingCredentialSync()).toBe(true);
+    expect(onIntegrationsUpdated).toHaveBeenLastCalledWith(
+      expect.objectContaining({ credentialsStale: true }),
+    );
+
+    // 切到全新工作目录 /proj/b 执行漂移检查（仍在忙）：全局 baselineByIntegration 仍记着
+    // openai=cred-1，不得把 /proj/b 的首次读取误当成干净基线而冲掉 credentialsStale！
+    env.setDirectory('/proj/b');
+    const snapInB = await watcher.checkExternalCredentialDrift({ force: true });
+    expect(snapInB.credentialsStale).toBe(true);
+    expect(watcher.hasPendingCredentialSync()).toBe(true);
+
+    // 对话空闲后 onEngineIdle 执行重启并更新基线、清标志并唤醒队列维护完成回调
+    idle = true;
+    await watcher.onEngineIdle();
+    expect(env.getCatalogSpy).toHaveBeenCalledWith(true);
+    expect(watcher.hasPendingCredentialSync()).toBe(false);
+    expect(onMaintenanceCleared).toHaveBeenCalledTimes(1);
+
+    watcher.dispose();
+  });
+
+  it('★ driftInFlight 按目录隔离：并发检查不同目录时后发者等待前一在途后重新按自身目录拉取', async () => {
+    const env = makeEnv();
+    let resolveA!: (v: OpencodeIntegrationsSnapshot) => void;
+    let calls = 0;
+    env.fetchIntegrationsSpy.mockImplementation(async (opts?: { directory?: string }) => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          integrations: [
+            {
+              id: 'openai',
+              name: 'ChatGPT',
+              supportsOAuth: true,
+              connections: [{ type: 'credential', id: 'cred-1', label: 'a@example.com', method: 'oauth' }],
+            },
+          ],
+        };
+      }
+      if (opts?.directory === '/proj/a') {
+        return new Promise<OpencodeIntegrationsSnapshot>((res) => {
+          resolveA = res;
+        });
+      }
+      return {
+        integrations: [
+          {
+            id: 'openai',
+            name: 'ChatGPT',
+            supportsOAuth: true,
+            connections: [{ type: 'credential', id: 'cred-b', label: 'b@example.com', method: 'oauth' }],
+          },
+        ],
+      };
+    });
+
+    const watcher = new OpencodeCatalogWatcher(env.host, env.hub, {
+      isEngineIdle: () => true,
+      onCatalogUpdated: vi.fn(),
+      onIntegrationsUpdated: vi.fn(),
+      signalDebounceMs: 100,
+      driftThrottleMs: 1_000,
+    });
+    await flushMicrotasks();
+
+    const pA = watcher.checkExternalCredentialDrift({ force: true });
+    env.setDirectory('/proj/b');
+    const pB = watcher.checkExternalCredentialDrift({ force: true });
+    await flushMicrotasks();
+
+    resolveA({
+      integrations: [
+        {
+          id: 'openai',
+          name: 'ChatGPT',
+          supportsOAuth: true,
+          connections: [{ type: 'credential', id: 'cred-1', label: 'a@example.com', method: 'oauth' }],
+        },
+      ],
+    });
+    await pA;
+    const snapB = await pB;
+    expect(snapB.integrations[0]?.connections[0]?.id).toBe('cred-b');
+    expect(env.fetchIntegrationsSpy.mock.calls.some((c) => c[0]?.directory === '/proj/b')).toBe(true);
+
+    watcher.dispose();
+  });
 });

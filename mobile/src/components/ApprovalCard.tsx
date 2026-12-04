@@ -59,7 +59,7 @@ export function ApprovalCard({
 }): JSX.Element {
   const t = useT();
   const [busy, setBusy] = useState(false);
-  const [checked, setChecked] = useState<string[]>([]);
+  const [checked, setChecked] = useState<string[]>(() => card.defaultSelected ?? []);
   // 引擎扩展 UI 的原生形态：`editor` 的 prefill 作为初始值、`input` 的 placeholder
   // 作为占位提示（Pi `extension_ui_request`）；缺省 = 空 / 客户端默认文案。
   // 与桌面 PermissionSheet.QuestionCard 同口径（旧卡缺字段 → 行为不变）。
@@ -656,6 +656,8 @@ export function ApprovalCard({
           <div className="scroll-quiet mt-2.5 min-h-0 flex-1 max-h-[48vh] space-y-1.5 overflow-y-auto pr-0.5">
             {choices.map((o, i) => {
               const isChecked = Boolean(card.multiSelect && checked.includes(o.optionId));
+              const isDefault = Boolean(!card.multiSelect && card.defaultSelected?.includes(o.optionId));
+              const highlighted = isChecked || isDefault;
               return (
                 <button
                   key={o.optionId}
@@ -673,7 +675,7 @@ export function ApprovalCard({
                     }
                   }}
                   className={`flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition active:scale-[0.99] ${
-                    isChecked
+                    highlighted
                       ? 'border-accent/60 bg-accent/10 text-ink shadow-sm'
                       : 'border-line/70 bg-bg-panel/60 text-ink hover:bg-bg-hover active:bg-bg-hover'
                   }`}
@@ -690,7 +692,11 @@ export function ApprovalCard({
                     </span>
                   ) : (
                     <span
-                      className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-line text-ink-soft bg-bg text-[11.5px] font-medium"
+                      className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border text-[11.5px] font-medium ${
+                        isDefault
+                          ? 'border-accent bg-accent/10 text-accent'
+                          : 'border-line bg-bg text-ink-soft'
+                      }`}
                     >
                       {i + 1}
                     </span>

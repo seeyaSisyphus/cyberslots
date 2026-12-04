@@ -70,6 +70,7 @@ export interface OpencodeCatalogWatcherOptions {
   isEngineIdle: () => boolean;
   onCatalogUpdated: (catalog: OpencodeCatalog) => void;
   onIntegrationsUpdated: (snapshot: OpencodeIntegrationsSnapshot) => void;
+  onMaintenanceCleared?: () => void;
   signalDebounceMs?: number;
   driftThrottleMs?: number;
 }
@@ -77,6 +78,18 @@ export interface OpencodeCatalogWatcherOptions {
 function normalizeDirKey(dir?: string): string {
   const trimmed = dir?.trim();
   return trimmed ? pathKeyOf(trimmed) : '';
+}
+
+function integrationCredsKey(entry: OpencodeIntegrationsSnapshot['integrations'][number]): string {
+  return entry.connections
+    .filter((c) => c.type === 'credential')
+    .map((c) => `${c.id}:${c.method}`)
+    .join(',');
+}
+
+function activeCredOfKey(key: string): string {
+  const comma = key.indexOf(',');
+  return comma >= 0 ? key.slice(0, comma) : key;
 }
 
 function catalogSignature(catalog: OpencodeCatalog): string {
@@ -120,11 +133,18 @@ export class OpencodeCatalogWatcher {
   private catalogTimer: NodeJS.Timeout | undefined;
   private integrationTimer: NodeJS.Timeout | undefined;
   private pendingIntegrationSwitch = false;
-  private readonly baselineByDir = new Map<string, string>();
+  private pendingFullSwitch = false;
+  private readonly pendingSwitchedIds = new Set<string>();
+  private readonly pendingCredentialUpdatedIds = new Set<string>();
+  /** Global SQLite credential selection baseline keyed by integration ID (never overwritten by unrelated integration.updated). */
+  private readonly baselineByIntegration = new Map<string, string>();
+  /** Known integration IDs seen per workspace directory (separates same-dir external logout/login from cross-dir MCP differences). */
+  private readonly baselineIdsByDir = new Map<string, Set<string>>();
   private lastCatalogSig: string | undefined;
   private lastIntegrations: OpencodeIntegrationsSnapshot | undefined;
   private lastDriftCheckAt = 0;
-  private driftInFlight: Promise<OpencodeIntegrationsSnapshot> | undefined;
+  private driftInFlight: { gen: number; dirKey: string; promise: Promise<OpencodeIntegrationsSnapshot> } | undefined;
+  private idleSyncInFlight = false;
   private credentialsStale = false;
   private disposed = false;
 
@@ -156,8 +176,13 @@ export class OpencodeCatalogWatcher {
     this.dirUnsub?.();
     this.dirUnsub = undefined;
     this.clearTimers();
-    this.baselineByDir.clear();
+    this.baselineByIntegration.clear();
+    this.baselineIdsByDir.clear();
     this.lastCatalogSig = undefined;
+    if (!this.idleSyncInFlight && this.credentialsStale) {
+      this.credentialsStale = false;
+      this.opts.onMaintenanceCleared?.();
+    }
   }
 
   private clearTimers(): void {
@@ -170,20 +195,66 @@ export class OpencodeCatalogWatcher {
       this.integrationTimer = undefined;
     }
     this.pendingIntegrationSwitch = false;
+    this.pendingFullSwitch = false;
+    this.pendingSwitchedIds.clear();
+    this.pendingCredentialUpdatedIds.clear();
+  }
+
+  private hasBaselineDrift(snap: OpencodeIntegrationsSnapshot, dirKey: string): boolean {
+    const nextById = new Map<string, string>();
+    for (const entry of snap.integrations) {
+      nextById.set(entry.id, integrationCredsKey(entry));
+      const prev = this.baselineByIntegration.get(entry.id);
+      if (prev !== undefined && prev !== nextById.get(entry.id)) {
+        return true;
+      }
+    }
+    const dirIds = this.baselineIdsByDir.get(dirKey);
+    if (dirIds && dirIds.size > 0) {
+      for (const id of dirIds) {
+        if (!nextById.has(id)) return true;
+      }
+      for (const id of nextById.keys()) {
+        if (!dirIds.has(id)) return true;
+      }
+    }
+    return false;
+  }
+
+  private seedMissingIntegrations(snap: OpencodeIntegrationsSnapshot, dirKey: string): void {
+    let dirIds = this.baselineIdsByDir.get(dirKey);
+    if (!dirIds && snap.integrations.length > 0) {
+      dirIds = new Set<string>();
+      this.baselineIdsByDir.set(dirKey, dirIds);
+    }
+    for (const entry of snap.integrations) {
+      if (!this.baselineByIntegration.has(entry.id)) {
+        this.baselineByIntegration.set(entry.id, integrationCredsKey(entry));
+      }
+      dirIds?.add(entry.id);
+    }
   }
 
   private async seedBaseline(gen: number): Promise<void> {
     const activeDir = this.host.catalogDirectory() ?? '';
+    const dirKey = normalizeDirKey(activeDir);
     const snap = await this.host.fetchIntegrations({
       ...(activeDir ? { directory: activeDir } : {}),
       startIfStopped: false,
     });
     if (this.disposed || this.host.gen !== gen || snap.error) return;
+    const wasStale = this.credentialsStale;
     this.credentialsStale = false;
     this.emitIntegrationsIfChanged(snap);
+    if (wasStale && !this.idleSyncInFlight) this.opts.onMaintenanceCleared?.();
     // 插件尚未完成激活时列表为空：不记基线，避免丢失 integration.updated 后下次聚焦误判漂移重启。
     if (snap.integrations.length === 0) return;
-    this.baselineByDir.set(normalizeDirKey(activeDir), opencodeCredentialFingerprint(snap.integrations));
+    const dirIds = new Set<string>();
+    for (const entry of snap.integrations) {
+      this.baselineByIntegration.set(entry.id, integrationCredsKey(entry));
+      dirIds.add(entry.id);
+    }
+    this.baselineIdsByDir.set(dirKey, dirIds);
   }
 
   private emitIntegrationsIfChanged(snapshot: OpencodeIntegrationsSnapshot): void {
@@ -205,6 +276,13 @@ export class OpencodeCatalogWatcher {
       return;
     }
     if (evt.type === 'integration.updated' || evt.type === 'credential.updated' || evt.type === 'credential.switched') {
+      const iid = typeof evt.data?.integrationID === 'string' && evt.data.integrationID ? evt.data.integrationID : undefined;
+      if (evt.type === 'credential.switched') {
+        if (iid) this.pendingSwitchedIds.add(iid);
+        else this.pendingFullSwitch = true;
+      } else if (evt.type === 'credential.updated' && iid) {
+        this.pendingCredentialUpdatedIds.add(iid);
+      }
       this.scheduleIntegrationsRefresh(evt.type === 'credential.switched');
     }
   }
@@ -240,28 +318,60 @@ export class OpencodeCatalogWatcher {
     this.integrationTimer = setTimeout(() => {
       this.integrationTimer = undefined;
       const shouldRefreshCatalog = this.pendingIntegrationSwitch;
+      const fullSwitch = this.pendingFullSwitch;
+      const switchedIds = new Set(this.pendingSwitchedIds);
+      const credUpdatedIds = new Set(this.pendingCredentialUpdatedIds);
       this.pendingIntegrationSwitch = false;
-      void this.refreshIntegrationsFromSse(gen, shouldRefreshCatalog);
+      this.pendingFullSwitch = false;
+      this.pendingSwitchedIds.clear();
+      this.pendingCredentialUpdatedIds.clear();
+      void this.refreshIntegrationsFromSse(gen, shouldRefreshCatalog, fullSwitch, switchedIds, credUpdatedIds);
     }, this.signalDebounceMs);
     this.integrationTimer.unref?.();
   }
 
-  private async refreshIntegrationsFromSse(gen: number, refreshCatalogAfter: boolean): Promise<void> {
+  private async refreshIntegrationsFromSse(
+    gen: number,
+    refreshCatalogAfter: boolean,
+    fullSwitch: boolean,
+    switchedIds: ReadonlySet<string>,
+    credUpdatedIds: ReadonlySet<string>,
+  ): Promise<void> {
     if (this.disposed || !this.host.running || this.host.gen !== gen) return;
     const activeDir = this.host.catalogDirectory() ?? '';
+    const dirKey = normalizeDirKey(activeDir);
     const snap = await this.host.fetchIntegrations({
       ...(activeDir ? { directory: activeDir } : {}),
       startIfStopped: false,
     });
     if (this.disposed || this.host.gen !== gen || snap.error) return;
-    const dirKey = normalizeDirKey(activeDir);
-    const fp = opencodeCredentialFingerprint(snap.integrations);
     if (refreshCatalogAfter) {
-      // 仅 credential.switched（进程内激活凭据切换）清掉延迟重启并全量重建基线。
-      this.baselineByDir.clear();
-      if (snap.integrations.length > 0) this.baselineByDir.set(dirKey, fp);
-      this.credentialsStale = false;
-      this.emitIntegrationsIfChanged(snap);
+      // 仅 credential.switched（进程内激活凭据切换）更新对应集成基线；
+      // 仅当其余已记录集成不再存在漂移时才清 credentialsStale。
+      if (fullSwitch || switchedIds.size === 0) {
+        this.baselineByIntegration.clear();
+        this.baselineIdsByDir.clear();
+        const dirIds = new Set<string>();
+        for (const entry of snap.integrations) {
+          this.baselineByIntegration.set(entry.id, integrationCredsKey(entry));
+          dirIds.add(entry.id);
+        }
+        if (dirIds.size > 0) this.baselineIdsByDir.set(dirKey, dirIds);
+      } else {
+        const dirIds = this.baselineIdsByDir.get(dirKey) ?? new Set<string>();
+        for (const entry of snap.integrations) {
+          if (switchedIds.has(entry.id) || !this.baselineByIntegration.has(entry.id)) {
+            this.baselineByIntegration.set(entry.id, integrationCredsKey(entry));
+            dirIds.add(entry.id);
+          }
+        }
+        if (dirIds.size > 0) this.baselineIdsByDir.set(dirKey, dirIds);
+      }
+      const stillDrifted = this.hasBaselineDrift(snap, dirKey);
+      const cleared = this.credentialsStale && !stillDrifted;
+      this.credentialsStale = stillDrifted;
+      this.emitIntegrationsIfChanged(stillDrifted ? { ...snap, credentialsStale: true } : snap);
+      if (cleared && !this.idleSyncInFlight) this.opts.onMaintenanceCleared?.();
       this.scheduleCatalogRefresh();
       return;
     }
@@ -271,12 +381,27 @@ export class OpencodeCatalogWatcher {
       this.emitIntegrationsIfChanged({ ...snap, credentialsStale: true });
       return;
     }
-    const prevFp = this.baselineByDir.get(dirKey);
-    if (snap.integrations.length > 0 && prevFp !== fp) {
-      this.baselineByDir.clear();
-      this.baselineByDir.set(dirKey, fp);
+    // integration.updated 绝不覆盖已有集成的凭据基线，仅补充首次出现的集成；
+    // credential.updated 仅当事件指名集成且激活凭据（index 0）未变时才更新次级凭据清单。
+    if (snap.integrations.length > 0) {
+      const dirIds = this.baselineIdsByDir.get(dirKey) ?? new Set<string>();
+      for (const entry of snap.integrations) {
+        const nextKey = integrationCredsKey(entry);
+        const prevKey = this.baselineByIntegration.get(entry.id);
+        if (prevKey === undefined) {
+          this.baselineByIntegration.set(entry.id, nextKey);
+        } else if (credUpdatedIds.has(entry.id) && activeCredOfKey(prevKey) === activeCredOfKey(nextKey)) {
+          this.baselineByIntegration.set(entry.id, nextKey);
+        }
+        dirIds.add(entry.id);
+      }
+      this.baselineIdsByDir.set(dirKey, dirIds);
     }
     this.emitIntegrationsIfChanged(snap);
+  }
+
+  hasPendingCredentialSync(): boolean {
+    return !this.disposed && (this.idleSyncInFlight || (this.host.running && this.credentialsStale));
   }
 
   /**
@@ -284,26 +409,40 @@ export class OpencodeCatalogWatcher {
    * 空闲时温和重启 serve 使其重新绑定，忙时延迟到引擎空闲后执行。
    */
   async checkExternalCredentialDrift(opts?: { force?: boolean }): Promise<OpencodeIntegrationsSnapshot> {
-    if (this.disposed || !this.host.running) {
-      return { integrations: [], serverStopped: true };
-    }
-    if (this.driftInFlight) return this.driftInFlight;
-    if (!opts?.force && Date.now() - this.lastDriftCheckAt < this.driftThrottleMs) {
-      const base = this.lastIntegrations ?? { integrations: [] };
-      return this.credentialsStale ? { ...base, credentialsStale: true } : base;
-    }
+    while (true) {
+      if (this.disposed || !this.host.running) {
+        return { integrations: [], serverStopped: true };
+      }
+      const gen = this.host.gen;
+      const dirKey = normalizeDirKey(this.host.catalogDirectory());
+      if (this.driftInFlight) {
+        if (this.driftInFlight.gen === gen && this.driftInFlight.dirKey === dirKey) {
+          return this.driftInFlight.promise;
+        }
+        await this.driftInFlight.promise.catch(() => undefined);
+        continue;
+      }
+      if (!opts?.force && Date.now() - this.lastDriftCheckAt < this.driftThrottleMs) {
+        const base = this.lastIntegrations ?? { integrations: [] };
+        return this.credentialsStale ? { ...base, credentialsStale: true } : base;
+      }
 
-    const run = this.runDriftCheck().finally(() => {
-      if (this.driftInFlight === run) this.driftInFlight = undefined;
-    });
-    this.driftInFlight = run;
-    return run;
+      const promise = this.runDriftCheck();
+      const entry = { gen, dirKey, promise };
+      this.driftInFlight = entry;
+      try {
+        return await promise;
+      } finally {
+        if (this.driftInFlight === entry) this.driftInFlight = undefined;
+      }
+    }
   }
 
   private async runDriftCheck(): Promise<OpencodeIntegrationsSnapshot> {
     this.lastDriftCheckAt = Date.now();
     const gen = this.host.gen;
     const activeDir = this.host.catalogDirectory() ?? '';
+    const dirKey = normalizeDirKey(activeDir);
     const snap = await this.host.fetchIntegrations({
       ...(activeDir ? { directory: activeDir } : {}),
       startIfStopped: false,
@@ -318,16 +457,9 @@ export class OpencodeCatalogWatcher {
       return snap;
     }
 
-    const dirKey = normalizeDirKey(activeDir);
-    const fp = opencodeCredentialFingerprint(snap.integrations);
-    const prevFp = this.baselineByDir.get(dirKey);
-    if (prevFp === undefined && !this.credentialsStale) {
-      if (snap.integrations.length > 0) this.baselineByDir.set(dirKey, fp);
-      this.emitIntegrationsIfChanged(snap);
-      return snap;
-    }
-
-    if (!this.credentialsStale && fp === prevFp) {
+    const drifted = this.hasBaselineDrift(snap, dirKey);
+    if (!this.credentialsStale && !drifted) {
+      if (snap.integrations.length > 0) this.seedMissingIntegrations(snap, dirKey);
       this.emitIntegrationsIfChanged(snap);
       return snap;
     }
@@ -335,7 +467,8 @@ export class OpencodeCatalogWatcher {
     if (this.opts.isEngineIdle()) {
       log.info('host.opencode', 'external credential change detected — restarting serve to reload credentials');
       this.credentialsStale = false;
-      this.baselineByDir.clear();
+      this.baselineByIntegration.clear();
+      this.baselineIdsByDir.clear();
       const catalog = await this.host.getCatalog(true);
       if (this.disposed) return this.lastIntegrations ?? { integrations: [] };
       if (catalog.models.length > 0 && !catalog.error) {
@@ -343,20 +476,21 @@ export class OpencodeCatalogWatcher {
         this.opts.onCatalogUpdated(catalog);
       }
       const freshDir = this.host.catalogDirectory() ?? '';
+      const freshDirKey = normalizeDirKey(freshDir);
       const fresh = await this.host.fetchIntegrations({
         ...(freshDir ? { directory: freshDir } : {}),
         startIfStopped: false,
       });
       if (this.disposed) return this.lastIntegrations ?? { integrations: [] };
       if (!fresh.error) {
-        if (fresh.integrations.length > 0) {
-          this.baselineByDir.set(normalizeDirKey(freshDir), opencodeCredentialFingerprint(fresh.integrations));
-        }
+        if (fresh.integrations.length > 0) this.seedMissingIntegrations(fresh, freshDirKey);
         this.emitIntegrationsIfChanged(fresh);
+        if (!this.idleSyncInFlight) this.opts.onMaintenanceCleared?.();
         return fresh;
       }
       const cleanSnap: OpencodeIntegrationsSnapshot = { ...snap, credentialsStale: false };
       this.emitIntegrationsIfChanged(cleanSnap);
+      if (!this.idleSyncInFlight) this.opts.onMaintenanceCleared?.();
       return cleanSnap;
     }
 
@@ -370,7 +504,16 @@ export class OpencodeCatalogWatcher {
   /** 回合空闲后若存在延迟中的外部凭据同步，立即触发温和重启。 */
   async onEngineIdle(): Promise<void> {
     if (this.disposed || !this.credentialsStale || !this.host.running || !this.opts.isEngineIdle()) return;
-    await this.checkExternalCredentialDrift({ force: true });
+    if (this.idleSyncInFlight) return;
+    this.idleSyncInFlight = true;
+    try {
+      await this.checkExternalCredentialDrift({ force: true });
+    } finally {
+      this.idleSyncInFlight = false;
+      if (!this.hasPendingCredentialSync()) {
+        this.opts.onMaintenanceCleared?.();
+      }
+    }
   }
 
   /** 读取当前集成连接快照，并在服务运行中强制执行一次轻量凭据漂移探测。 */

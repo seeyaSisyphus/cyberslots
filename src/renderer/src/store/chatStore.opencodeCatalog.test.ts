@@ -200,4 +200,50 @@ describe('loadOpencodeCatalog 就绪判据（契约 173）', () => {
     await useChatStore.getState().init();
     expect(unsubSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('★ loadOpencodeIntegrations 刷新失败时保留既有已连接快照并写出 error，乱序旧失败不得覆写新快照', async () => {
+    const initialSnap: OpencodeIntegrationsSnapshot = {
+      integrations: [
+        {
+          id: 'openai',
+          name: 'ChatGPT',
+          supportsOAuth: true,
+          connections: [{ type: 'credential', id: 'c1', label: 'u@example.com', method: 'oauth' }],
+        },
+      ],
+    };
+    let rejectStale!: (e: Error) => void;
+    let call = 0;
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      opencodeIntegrationsGet: async () => {
+        call += 1;
+        if (call === 1) return initialSnap;
+        if (call === 2) throw new Error('refresh timeout');
+        return new Promise<OpencodeIntegrationsSnapshot>((_res, rej) => {
+          rejectStale = rej;
+        });
+      },
+    };
+
+    await useChatStore.getState().loadOpencodeIntegrations(false);
+    expect(useChatStore.getState().opencodeIntegrations).toEqual(initialSnap);
+
+    // 1) 刷新失败：必须保留原 integrations 列表并同时写入 error
+    await useChatStore.getState().loadOpencodeIntegrations(true);
+    expect(useChatStore.getState().opencodeIntegrations).toEqual({
+      integrations: initialSnap.integrations,
+      error: 'refresh timeout',
+    });
+
+    // 2) 乱序竞态：先发出的失败晚于后发的成功（或 SSE），不得覆盖后者
+    const pStale = useChatStore.getState().loadOpencodeIntegrations(true);
+    call = 0;
+    const pFresh = useChatStore.getState().loadOpencodeIntegrations(false);
+    await pFresh;
+    expect(useChatStore.getState().opencodeIntegrations).toEqual(initialSnap);
+
+    rejectStale(new Error('late stale failure'));
+    await pStale;
+    expect(useChatStore.getState().opencodeIntegrations).toEqual(initialSnap);
+  });
 });

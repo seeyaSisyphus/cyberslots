@@ -285,13 +285,14 @@ export function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): 
               {t('ocCredentialsStale')}
             </div>
           )}
-          {integrations?.error ? (
+          {integrations?.error && (
             <div className="text-[11px] text-warn">{t('ocIntegrationsFailed', { err: integrations.error })}</div>
-          ) : connectedIntegrations.length > 0 ? (
+          )}
+          {connectedIntegrations.length > 0 ? (
             <OpencodeConnectionsBlock items={connectedIntegrations} />
           ) : integrations?.serverStopped ? (
             <div className="text-[11px] text-ink-faint">{t('ocConnectionsStopped')}</div>
-          ) : integrations ? (
+          ) : integrations && !integrations.error ? (
             <div className="text-[11px] text-ink-faint">{t('ocConnectionsEmpty')}</div>
           ) : null}
           {catalog ? (

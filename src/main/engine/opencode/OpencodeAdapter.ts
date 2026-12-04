@@ -80,6 +80,7 @@ import type {
   Forkable,
   InFlightUsageSnapshot,
   NativeInjectable,
+  PermissionAnswerOutcome,
   SteerCancellable,
   Steerable,
   TelemetryReadable,
@@ -1029,7 +1030,11 @@ export class OpencodeAdapter
    * 表单（v2 的 ask 面）走**逐问台账**：卡 requestId = `${formId}#${idx}`，
    * 收齐后一次性 `POST …/form/{formID}/reply` body `{answer: {<fields[].key>: value}}`。
    */
-  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+  answerPermission(
+    requestId: string,
+    optionId?: string | string[],
+    note?: string,
+  ): boolean | PermissionAnswerOutcome | Promise<PermissionAnswerOutcome> | void {
     const noteText = note?.trim();
     // **必须先查逐问台账**：卡 requestId 是 `frm_x#0`，按前缀判会把整个
     // `frm_x#0` 当表单 id 拼进 URL（`/form/frm_x%230/reply` → 404）。
@@ -1039,18 +1044,17 @@ export class OpencodeAdapter
     if (step) {
       // 已结清旧题的迟到/重复作答：幂等丢弃（不覆盖已定格答案、不重开下一问，
       // 也不 resume 看门狗 —— 此刻仍有别的卡在等待用户思考）。
-      if (!known || known.status !== 'pending') return;
+      if (!known || known.status !== 'pending') return false;
       // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
       // surface → 再次 pause，净效果仍是暂停；terminal 分支则正常恢复）。
       this.turnWatchdog.resume();
       try {
-        this.forms.answerStep(step, optionId, noteText);
+        return this.forms.answerStep(step, optionId, noteText);
       } catch (err) {
         // 本地校验拒收时卡片仍在等待用户修正，保持看门狗暂停。
         this.turnWatchdog.pause();
         throw err;
       }
-      return;
     }
     // 台账里没有、但形如表单卡：本端没有该表单的字段清单（会话恢复/进程重启后
     // 引擎侧表单仍 pending —— 服务端 pending 态 Cache 的 TTL 是 infinity；或旧版本
@@ -1059,10 +1063,9 @@ export class OpencodeAdapter
     if (requestId.startsWith('frm_')) {
       // 但**已结清的旧题**（`formSteps` 收卡时已删、registry 仍记得结论）不能再走
       // 兜底复活：那会把旧卡的迟到点击当成有效作答覆盖已定格答案并重开下一问。
-      if (known && known.status !== 'pending') return;
+      if (known && known.status !== 'pending') return false;
       this.turnWatchdog.resume();
-      void this.forms.answerWithoutLedger(requestId, optionId, noteText);
-      return;
+      return this.forms.answerWithoutLedger(requestId, optionId, noteText);
     }
     this.turnWatchdog.resume();
     const decision: OcPermissionReply =

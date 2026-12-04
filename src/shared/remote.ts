@@ -1405,6 +1405,7 @@ export type RemoteMessage =
       options: PermissionOptionViewLite[];
       multiSelect?: boolean;
       canBack?: boolean;
+      defaultSelected?: string[];
       background?: boolean;
       /** 是否阻塞前台回合 / 存活维度（缺省：前台 turn 级）。 */
       blocking?: boolean;
@@ -1920,6 +1921,8 @@ export interface PendingApproval {
   /** 引擎扩展 UI `editor` 的预填正文（Pi `extension_ui_request.prefill`）——
    *  提问卡自由输入行的初始值；缺省 = 空（旧卡/其它引擎不带）。 */
   prefill?: string;
+  /** 预选选项 id 集（OpenCode Form `default`：多选初始勾选、单选默认高亮）。 */
+  defaultSelected?: string[];
   toolCallId?: string;
   options: { optionId: string; name: string; kind: string; description?: string }[];
   origin?: 'engine' | 'browser' | 'computer';

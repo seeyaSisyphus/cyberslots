@@ -163,6 +163,7 @@ export interface RuntimeLifecycleHost {
   hasActiveSwarm?: (sessionId: string) => boolean;
   refreshSwarmSnapshot?: (sessionId: string) => Promise<unknown>;
   onRuntimeIdle?: (sessionId: string) => void;
+  onStartingSettled?: (sessionId: string) => void;
   onBackgroundCleared?: (sessionId: string) => void;
   readonly worktree: {
     ensureAlive: (wt: SessionWorktree) => Promise<void>;
@@ -220,6 +221,7 @@ export class SessionRuntimeLifecycle {
         if (s.meta.status === 'idle') {
           this.host.onRuntimeIdle?.(s.meta.id);
         }
+        this.host.onStartingSettled?.(s.meta.id);
       }
     });
     s.starting = tracked;

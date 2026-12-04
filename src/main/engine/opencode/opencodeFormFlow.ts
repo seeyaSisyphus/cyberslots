@@ -9,6 +9,7 @@
 
 import type { PermissionOptionView } from '@shared/types';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
+import type { PermissionAnswerOutcome } from '../EngineAdapter';
 import type { TurnLifecycleKernel } from '../ir';
 import {
   type QuestionFlowController,
@@ -81,7 +82,15 @@ export interface FormFieldView {
   maxItems?: number;
 }
 
-export function opencodeFieldAllowsFreeText(field: Pick<FormFieldView, 'custom'>): boolean {
+export function opencodeFieldAllowsFreeText(
+  field: Pick<FormFieldView, 'custom'> & Partial<Pick<FormFieldView, 'fieldType' | 'options'>>,
+): boolean {
+  if (field.fieldType === 'external' || field.fieldType === 'boolean') return false;
+  if (field.fieldType === 'number' || field.fieldType === 'integer') return true;
+  if (field.fieldType === 'multiselect') return field.custom === true;
+  if (field.fieldType === 'string') {
+    return (field.options?.length ?? 0) > 0 ? field.custom === true : true;
+  }
   return field.custom !== false;
 }
 
@@ -145,7 +154,7 @@ function validateFormFieldInput(
     if (q.maxItems !== undefined && vals.length > q.maxItems) {
       return L(`字段「${q.key}」最多选择 ${q.maxItems} 项`, `Select at most ${q.maxItems} items for "${q.key}"`);
     }
-    if (q.custom === false && vals.some((v) => !q.options.some((o) => o.value === v))) {
+    if (q.custom !== true && vals.some((v) => !q.options.some((o) => o.value === v))) {
       return L(`字段「${q.key}」包含无效选项`, `Invalid option selected for "${q.key}"`);
     }
     return undefined;
@@ -183,7 +192,7 @@ function validateFormFieldInput(
     if (q.format === 'date-time' && Number.isNaN(new Date(v).getTime())) {
       return L(`字段「${q.key}」需要有效日期时间`, `Expected a valid date-time for "${q.key}"`);
     }
-    if (q.options.length > 0 && q.custom === false && !q.options.some((o) => o.value === v)) {
+    if (q.options.length > 0 && q.custom !== true && !q.options.some((o) => o.value === v)) {
       return L(`字段「${q.key}」选项无效`, `Invalid option for "${q.key}"`);
     }
   }
@@ -211,6 +220,7 @@ export interface QuestionRequestPayload {
   canBack: boolean;
   allowFreeText?: boolean;
   prefill?: string;
+  defaultSelected?: string[];
   /** 仅合法「返回上一题」置 true；普通 requested / 服务端重放省略。 */
   reopen?: boolean;
   title: string;
@@ -371,19 +381,38 @@ export class OpencodeFormFlow {
     ]
       .filter(Boolean)
       .join('\n');
-    const prefill =
-      opencodeFieldAllowsFreeText(q) &&
-      q.defaultValue !== undefined &&
-      (typeof q.defaultValue === 'string' || typeof q.defaultValue === 'number')
-        ? String(q.defaultValue)
-        : undefined;
+    const allowFreeText = opencodeFieldAllowsFreeText(q);
+    const optionValues = new Set(q.options.map((o) => o.value));
+    let defaultSelected: string[] | undefined;
+    let prefill: string | undefined;
+    if (q.fieldType === 'boolean') {
+      if (typeof q.defaultValue === 'boolean') defaultSelected = [String(q.defaultValue)];
+    } else if (q.fieldType === 'multiselect') {
+      if (Array.isArray(q.defaultValue)) {
+        const matched = [...new Set(q.defaultValue.filter((v): v is string => typeof v === 'string' && optionValues.has(v)))];
+        if (matched.length > 0) defaultSelected = matched;
+        if (allowFreeText) {
+          const customDefault = q.defaultValue.find((v): v is string => typeof v === 'string' && !optionValues.has(v));
+          if (customDefault !== undefined) prefill = customDefault;
+        }
+      }
+    } else if (typeof q.defaultValue === 'string') {
+      if (optionValues.has(q.defaultValue)) {
+        defaultSelected = [q.defaultValue];
+      } else if (allowFreeText) {
+        prefill = q.defaultValue;
+      }
+    } else if (typeof q.defaultValue === 'number' && allowFreeText) {
+      prefill = String(q.defaultValue);
+    }
     this.host.emitQuestionRequest({
       turnId: this.host.getTurnId(),
       requestId,
       multiSelect: q.multiSelect || undefined,
-      canBack: idx > 0 && flow.prevShownIdx.get(idx) === idx - 1,
-      allowFreeText: opencodeFieldAllowsFreeText(q),
+      canBack: flow.prevShownIdx.has(idx),
+      allowFreeText,
       ...(prefill !== undefined ? { prefill } : {}),
+      ...(defaultSelected ? { defaultSelected } : {}),
       // 普通 requested / 服务端重放省略；只有合法「返回上一题」才带 true。
       ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${q.description ?? q.title ?? flow.formTitle ?? q.key}`,
@@ -395,7 +424,11 @@ export class OpencodeFormFlow {
   }
 
   /** 单问作答：处理 `__back__` / 取消 / 自由文本 / skip / 单多选，收齐后一次性提交。 */
-  answerStep(step: QuestionFlowStep<PendingFormFlow>, optionId?: string | string[], note?: string): void {
+  answerStep(
+    step: QuestionFlowStep<PendingFormFlow>,
+    optionId?: string | string[],
+    note?: string,
+  ): boolean | PermissionAnswerOutcome | Promise<PermissionAnswerOutcome> {
     const { flow, idx } = step;
     const requestId = formStepId(flow.formId, idx);
     const noteText = note?.trim();
@@ -405,28 +438,32 @@ export class OpencodeFormFlow {
         formId: flow.formId,
         requestId,
       });
-      return;
+      return { ok: false, ignored: true };
     }
     if (this.host.questions.isBack(optionId, note)) {
-      const back = this.host.questions.handleBack(requestId);
+      const prevIdx = flow.prevShownIdx.get(idx);
+      const back =
+        prevIdx !== undefined ? this.host.questions.handleBack(requestId, { targetIdx: prevIdx }) : undefined;
       if (back !== undefined) {
         this.surfaceFormStep(flow, back.prevIdx);
-        return;
+        return true;
       }
       optionId = undefined;
     }
     const q = flow.questions[idx];
     if (!q) {
       this.host.questions.dropStep(requestId);
-      return;
+      return false;
     }
     if (!noteText && optionId === undefined) {
-      void this.cancelFormFlow(flow, requestId, L('用户关闭了提问，未作答', 'User dismissed the question without answering'));
-      return;
+      return this.cancelFormFlow(
+        flow,
+        requestId,
+        L('用户关闭了提问，未作答', 'User dismissed the question without answering'),
+      );
     }
     if (q.fieldType === 'external' && optionId === FORM_SKIP_OPTION_ID) {
-      void this.cancelFormFlow(flow, requestId, L('用户取消了外部授权', 'User cancelled external authorization'));
-      return;
+      return this.cancelFormFlow(flow, requestId, L('用户取消了外部授权', 'User cancelled external authorization'));
     }
     if (noteText && !opencodeFieldAllowsFreeText(q)) {
       compatAudit.record('opencode', 'protocol-mismatch', 'form-note-rejected', {
@@ -448,74 +485,102 @@ export class OpencodeFormFlow {
       const normalized = questionAnswerInputFrom(optionId, note, { skipOptionId: FORM_SKIP_OPTION_ID });
       this.host.questions.answerPending(requestId, normalized.input);
     }
+    for (const k of [...flow.prevShownIdx.keys()]) {
+      if (k > idx) flow.prevShownIdx.delete(k);
+    }
     const nextIdx = this.findNextActiveVisibleIdx(flow, idx + 1);
     if (nextIdx !== undefined) {
       flow.prevShownIdx.set(nextIdx, idx);
       this.host.questions.settle(requestId, 'answered');
       this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, optionId, note: noteText });
       this.surfaceFormStep(flow, nextIdx);
-      return;
+      return true;
     }
-    void this.submitForm(flow, { requestId, optionId, note: noteText });
+    return this.submitForm(flow, { requestId, optionId, note: noteText });
   }
 
   /** 台账无此表单卡时的兜底（会话恢复/重启后持久化卡片）：反查归属会话 + 拉详情再作答或取消。 */
-  async answerWithoutLedger(requestId: string, optionId?: string | string[], note?: string): Promise<void> {
-    const formId = formIdOf(requestId);
-    const idx = formStepIndexOf(requestId);
-    const sessionId =
-      this.host.questions.getFlow(formId)?.sessionId ?? (await this.resolveFormSession(formId)) ?? this.host.getSessionId();
-    const noteText = note?.trim();
-    if (!noteText && optionId === undefined) {
-      const settled = await this.deleteForm(
-        formId,
-        L('用户关闭了提问，未作答', 'User dismissed the question without answering'),
-        false,
-        sessionId,
-      );
-      if (!settled) return;
-      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
-      this.emitFormSettled();
-      return;
-    }
-    let res: { ok: boolean; status: number; json: unknown };
+  async answerWithoutLedger(
+    requestId: string,
+    optionId?: string | string[],
+    note?: string,
+  ): Promise<PermissionAnswerOutcome> {
     try {
-      res = await this.host.api(ocV2SessionRoute(sessionId, `form/${encodeURIComponent(formId)}`));
+      const formId = formIdOf(requestId);
+      const idx = formStepIndexOf(requestId);
+      const sessionId =
+        this.host.questions.getFlow(formId)?.sessionId ?? (await this.resolveFormSession(formId)) ?? this.host.getSessionId();
+      const noteText = note?.trim();
+      if (!noteText && optionId === undefined) {
+        const settled = await this.deleteForm(
+          formId,
+          L('用户关闭了提问，未作答', 'User dismissed the question without answering'),
+          false,
+          sessionId,
+        );
+        if (!settled) {
+          this.host.pauseWatchdog();
+          return { ok: false, error: new Error(L('关闭提问未能送达引擎', 'Failed to dismiss form on engine')) };
+        }
+        this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
+        this.emitFormSettled();
+        return { ok: true };
+      }
+      let res: { ok: boolean; status: number; json: unknown };
+      try {
+        res = await this.host.api(ocV2SessionRoute(sessionId, `form/${encodeURIComponent(formId)}`));
+      } catch (err) {
+        const message = errMsg(err);
+        this.reportFormFailure('GET', formId, { message });
+        this.host.pauseWatchdog();
+        return { ok: false, error: err instanceof Error ? err : new Error(message) };
+      }
+      if (!res.ok) {
+        const message = formErrorText(res);
+        this.reportFormFailure('GET', formId, { status: res.status, raw: rawOf(res), message });
+        this.host.pauseWatchdog();
+        return { ok: false, error: new Error(message) };
+      }
+      const form = ((res.json as Json | undefined)?.data ?? res.json) as Json | undefined;
+      if (!form || typeof form !== 'object') {
+        const message = L('表单详情形状不可识别', 'Unrecognized form payload');
+        this.reportFormFailure('GET', formId, { status: res.status, message });
+        this.host.pauseWatchdog();
+        return { ok: false, error: new Error(message) };
+      }
+      if (String(((form.state ?? {}) as Json).status ?? '') !== 'pending') {
+        this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
+        this.emitFormSettled();
+        return { ok: true };
+      }
+      const flow = this.host.questions.getFlow(formId) ?? this.adoptForm(formId, form, sessionId);
+      if (!flow) {
+        this.host.pauseWatchdog();
+        return { ok: false, error: new Error(L('表单缺少可用字段', 'Form payload has no usable fields')) };
+      }
+      if (!this.host.questions.hasFlow(formId)) this.host.questions.beginFlow(formId, flow);
+      if (!flow.questions[idx]) {
+        const message = L(`表单没有第 ${idx + 1} 问`, `Form has no question #${idx + 1}`);
+        this.reportFormFailure('answer', formId, { message });
+        this.host.pauseWatchdog();
+        return { ok: false, error: new Error(message) };
+      }
+      const openedStep = this.openFormStep(flow, idx);
+      if (!openedStep || openedStep.opened.status !== 'pending') return { ok: false, ignored: true };
+      const step = this.host.questions.getStep(requestId);
+      if (!step) return { ok: false, ignored: true };
+      const outcome = await this.answerStep(step, optionId, note);
+      if (typeof outcome === 'boolean') {
+        return outcome ? { ok: true } : { ok: false, ignored: true };
+      }
+      if (!outcome.ok && !outcome.ignored) this.host.pauseWatchdog();
+      return outcome;
     } catch (err) {
-      this.reportFormFailure('GET', formId, { message: errMsg(err) });
-      return;
+      // 同步校验（如 AskFreeTextUnsupportedError / 非法数字）拒收时卡片仍在等待用户修正，
+      // 必须恢复看门狗挂起并返回失败回执，绝不产生未捕获 rejection。
+      this.host.pauseWatchdog();
+      return { ok: false, error: err };
     }
-    if (!res.ok) {
-      this.reportFormFailure('GET', formId, { status: res.status, raw: rawOf(res), message: formErrorText(res) });
-      return;
-    }
-    const form = ((res.json as Json | undefined)?.data ?? res.json) as Json | undefined;
-    if (!form || typeof form !== 'object') {
-      this.reportFormFailure('GET', formId, {
-        status: res.status,
-        message: L('表单详情形状不可识别', 'Unrecognized form payload'),
-      });
-      return;
-    }
-    if (String(((form.state ?? {}) as Json).status ?? '') !== 'pending') {
-      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
-      this.emitFormSettled();
-      return;
-    }
-    const flow = this.host.questions.getFlow(formId) ?? this.adoptForm(formId, form, sessionId);
-    if (!flow) return;
-    if (!this.host.questions.hasFlow(formId)) this.host.questions.beginFlow(formId, flow);
-    if (!flow.questions[idx]) {
-      this.reportFormFailure('answer', formId, {
-        message: L(`表单没有第 ${idx + 1} 问`, `Form has no question #${idx + 1}`),
-      });
-      return;
-    }
-    const openedStep = this.openFormStep(flow, idx);
-    if (!openedStep || openedStep.opened.status !== 'pending') return;
-    const step = this.host.questions.getStep(requestId);
-    if (!step) return;
-    this.answerStep(step, optionId, note);
   }
 
   /** 裸取消：`DELETE …/form/{id}?message=…`。返回服务端是否已结算（2xx 或 409）。 */
@@ -656,19 +721,19 @@ export class OpencodeFormFlow {
   private async submitForm(
     flow: PendingFormFlow,
     settled: { requestId: string; optionId?: string | string[]; note?: string },
-  ): Promise<void> {
+  ): Promise<PermissionAnswerOutcome> {
     if (flow.submitting) {
       log.debug('engine.opencode', 'form submit ignored (another request in flight)', {
         sessionId: this.host.getSessionId(),
         formId: flow.formId,
       });
-      return;
+      return { ok: false, ignored: true };
     }
     const answer = this.buildFormAnswer(flow);
     if (flow.engineSettled) {
       this.settleFlowLocally(flow, settled);
       this.emitFormSettled();
-      return;
+      return { ok: true };
     }
     const missingRequired = this.missingRequiredOrExternalFields(flow, answer);
     if (missingRequired.length > 0) {
@@ -677,9 +742,10 @@ export class OpencodeFormFlow {
         formId: flow.formId,
         required: missingRequired,
       });
-      await this.cancelFormFlow(flow, settled.requestId || undefined, L('用户跳过了这次提问', 'User skipped the question'));
-      return;
+      return this.cancelFormFlow(flow, settled.requestId || undefined, L('用户跳过了这次提问', 'User skipped the question'));
     }
+    const hasVisibleSteps =
+      flow.firstVisibleStepIdx !== undefined || this.host.questions.getStepIdsForFlow(flow.formId).length > 0;
     flow.submitting = true;
     let res: { ok: boolean; status: number; json: unknown };
     try {
@@ -688,57 +754,79 @@ export class OpencodeFormFlow {
         body: JSON.stringify({ answer }),
       });
     } catch (err) {
-      flow.submitting = false;
-      if (flow.engineSettled) {
-        this.settleFlowLocally(flow, settled);
-        this.emitFormSettled();
-      } else {
-        this.reportFormFailure('POST reply', flow.formId, { message: errMsg(err) });
-        this.host.pauseWatchdog();
-      }
-      return;
+      return this.handleSubmitFailure(flow, settled, hasVisibleSteps, { message: errMsg(err) });
     }
     if (res.ok || res.status === 409) {
       this.settleFlowLocally(flow, settled);
       this.emitFormSettled();
-      return;
+      return { ok: true };
     }
-    if (flow.engineSettled) {
-      this.settleFlowLocally(flow, settled);
-      this.emitFormSettled();
-      return;
-    }
-    flow.submitting = false;
-    this.reportFormFailure('POST reply', flow.formId, {
+    return this.handleSubmitFailure(flow, settled, hasVisibleSteps, {
       status: res.status,
       raw: rawOf(res),
       message: formErrorText(res),
     });
-    this.host.pauseWatchdog();
   }
 
-  private async cancelFormFlow(flow: PendingFormFlow, requestId: string | undefined, message: string): Promise<void> {
+  private handleSubmitFailure(
+    flow: PendingFormFlow,
+    settled: { requestId: string; optionId?: string | string[]; note?: string },
+    hasVisibleSteps: boolean,
+    detail: { status?: number; raw?: string; message: string },
+  ): PermissionAnswerOutcome {
+    flow.submitting = false;
+    if (flow.engineSettled) {
+      this.settleFlowLocally(flow, settled);
+      this.emitFormSettled();
+      return { ok: true };
+    }
+    this.reportFormFailure('POST reply', flow.formId, detail);
+    if (!hasVisibleSteps) {
+      // 全隐藏表单没有可见卡片保留给用户重试：直接结算本地流并恢复运行/看门狗，
+      // 再尽力 DELETE 清理服务端残留表单，防止会话永久卡死在等待态。
+      if (this.host.questions.getFlow(flow.formId) === flow) {
+        this.host.questions.finishFlow(flow.formId);
+      }
+      this.emitFormSettled();
+      void this.deleteForm(
+        flow.formId,
+        L('全隐藏表单提交失败', 'Hidden form submission failed'),
+        true,
+        flow.sessionId,
+      ).catch(() => undefined);
+    } else {
+      this.host.pauseWatchdog();
+    }
+    return { ok: false, error: new Error(detail.message) };
+  }
+
+  private async cancelFormFlow(
+    flow: PendingFormFlow,
+    requestId: string | undefined,
+    message: string,
+  ): Promise<PermissionAnswerOutcome> {
     if (flow.submitting) {
       log.debug('engine.opencode', 'form cancel ignored (another request in flight)', {
         sessionId: this.host.getSessionId(),
         formId: flow.formId,
       });
-      return;
+      return { ok: false, ignored: true };
     }
     if (flow.engineSettled) {
       this.settleFlowLocally(flow, requestId ? { requestId } : undefined);
       this.emitFormSettled();
-      return;
+      return { ok: true };
     }
     flow.submitting = true;
     const settled = await this.deleteForm(flow.formId, message, false, flow.sessionId);
     if (!settled && !flow.engineSettled) {
       flow.submitting = false;
       this.host.pauseWatchdog();
-      return;
+      return { ok: false, error: new Error(L('取消提问未能送达引擎', 'Failed to cancel question on engine')) };
     }
     this.settleFlowLocally(flow, requestId ? { requestId } : undefined);
     this.emitFormSettled();
+    return { ok: true };
   }
 
   private settleFlowLocally(

@@ -214,7 +214,6 @@ describe('turnRetry 显式瞬时声明（⑤.2）', () => {
     const terminalCodes = [
       'provider.auth',
       'provider.no-route',
-      'provider.unknown',
       'provider.unsupported-operation',
       'provider.invalid-request',
       'provider.chatgpt-limit',
@@ -263,6 +262,15 @@ describe('turnRetry 显式瞬时声明（⑤.2）', () => {
         reason: 'not-retryable',
       });
     }
+  });
+
+  it('provider.unknown 按可重试处理（与上游 opencode v2 UnknownProvider.isRetryable === true 对齐）', () => {
+    expect(
+      classifyTurnError('provider', 'Provider not found in registry', { code: 'provider.unknown' }),
+    ).toEqual({
+      retryable: true,
+      reason: 'provider-transient',
+    });
   });
 });
 

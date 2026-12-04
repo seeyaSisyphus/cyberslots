@@ -242,6 +242,7 @@ export class SessionManager implements SessionPort {
   private readonly lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
   private readonly derivedRegistry = new SessionDerivedRegistry();
   private readonly engineIdleListeners = new Map<EngineId, Set<() => void>>();
+  private readonly engineMaintenanceGates = new Map<EngineId, Set<() => boolean>>();
   private readonly towerOps: SessionTowerOps;
   private readonly swarmCoordinator: SessionSwarmCoordinator;
   private get hostsForRegistry(): EngineHostRefs {
@@ -744,6 +745,8 @@ export class SessionManager implements SessionPort {
       adapterEpochFor: (s) => this.adapterEpochFor(s),
       sweepIdleAdapters: () => this.sweepIdleAdapters(),
       flushEngineSubagentApply: (engine) => this.flushEngineSubagentApply(engine),
+      notifyEngineIdleListeners: (engine) => this.notifyEngineIdleListeners(engine),
+      isEngineMaintenancePending: (engine) => this.isEngineMaintenancePending(engine),
       deliverSessionSystemNote: (sessionId, note) => this.deliverSessionSystemNote(sessionId, note),
       appendSystemNote: (sessionId, note) => this.appendSystemNote(sessionId, note),
       appendSystemText: (sessionId, text) => this.appendSystemText(sessionId, text),
@@ -1391,10 +1394,48 @@ export class SessionManager implements SessionPort {
     };
   }
 
+  /** 注册引擎维护门禁（如 opencode 凭据待重启同步）：返回 true 时暂停该引擎排队出队。 */
+  registerEngineMaintenanceGate(engine: EngineId, isPending: () => boolean): () => void {
+    let set = this.engineMaintenanceGates.get(engine);
+    if (!set) {
+      set = new Set();
+      this.engineMaintenanceGates.set(engine, set);
+    }
+    set.add(isPending);
+    return () => {
+      set!.delete(isPending);
+      if (set!.size === 0) this.engineMaintenanceGates.delete(engine);
+    };
+  }
+
+  /** 该引擎当前是否处于「待停机维护 / 重启同步」阶段。 */
+  isEngineMaintenancePending(engine: EngineId): boolean {
+    const set = this.engineMaintenanceGates.get(engine);
+    if (!set || set.size === 0) return false;
+    for (const fn of set) {
+      try {
+        if (fn()) return true;
+      } catch (err) {
+        log.warn('session', 'engine maintenance gate check failed', { engine }, err);
+      }
+    }
+    return false;
+  }
+
+  /** 通知排队协调器：引擎维护完成，立即恢复同引擎排队派发。 */
+  notifyEngineMaintenanceCleared(engine: EngineId): void {
+    this.queueCoordinator.onEngineMaintenanceCleared(engine);
+  }
+
   /** 引擎回到空闲 / 回合收尾时的统一收口：会话级挂起 + 共享 server 重启
    *  + 排队中的引擎 CLI 升级（用户点了升级但当时有对话在跑） + 外部空闲回调。 */
   private flushEngineSubagentApply(engine: EngineId): void {
     this.subagentCoordinator.flushEngineSubagentApply(engine);
+    this.notifyEngineIdleListeners(engine);
+  }
+
+  /** 在途忙闸归零时通知全部引擎空闲监听（回合结束/出错、撤回、dispatch 结束等共用）。 */
+  private notifyEngineIdleListeners(engine: EngineId): void {
     // 用在途忙闸（engineCliUpdateBlockers === 0）而非 engineFullyIdle：后者会因
     // 陈旧工具卡/paused goal/常驻消息库永久为假，导致外部凭据延迟同步死锁。
     if (this.engineCliUpdateBlockers(engine) === 0) {
@@ -2073,8 +2114,13 @@ export class SessionManager implements SessionPort {
     return this.subagentCoordinator.setPlanMode(sessionId, active);
   }
 
-  answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void {
-    this.subagentCoordinator.answerPermission(sessionId, requestId, optionId, note);
+  answerPermission(
+    sessionId: string,
+    requestId: string,
+    optionId?: string | string[],
+    note?: string,
+  ): void | Promise<void> {
+    return this.subagentCoordinator.answerPermission(sessionId, requestId, optionId, note);
   }
 
   /** Push a user-message echo to the renderer for prompts sent from main (cron/race/remote).

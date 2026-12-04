@@ -98,6 +98,11 @@ export interface HandleBackOptions {
    * - function: custom callback invoked after settling `'cancelled'` and dropping the step.
    */
   emitResolved?: boolean | ((requestId: string, state: QuestionState) => void);
+  /**
+   * Optional explicit target step index to reopen on back navigation.
+   * Defaults to `step.idx - 1`; multi-question flows with conditional skips pass the actual previous shown step.
+   */
+  targetIdx?: number;
 }
 
 export interface HandleBackResult<TFlow> {
@@ -521,7 +526,9 @@ export class QuestionFlowController<TFlow = unknown> {
     opts?: HandleBackOptions,
   ): HandleBackResult<TFlow> | undefined {
     const step = this.pendingStep(requestId);
-    if (step === undefined || step.idx <= 0) return undefined;
+    if (step === undefined) return undefined;
+    const targetIdx = opts?.targetIdx ?? step.idx - 1;
+    if (targetIdx < 0 || targetIdx >= step.idx) return undefined;
 
     this.questionKernel.submit({ kind: 'question.signal', phase: 'step-back', requestId, emitResolved: false });
     const settled = this.getQuestion(requestId);
@@ -531,7 +538,7 @@ export class QuestionFlowController<TFlow = unknown> {
     // 显式「返回上一题」：下一次匹配 flowId+idx 的 openStep 才是合法 reopen，
     // 普通服务端重放永远不会命中该标记；同时记住被回切收掉的这张卡，向前重出
     // 同 idx 时同样属于本次合法导航（多问流改答后继续下一题）。
-    this.nextReopen = { flowId: step.flowId, idx: step.idx - 1 };
+    this.nextReopen = { flowId: step.flowId, idx: targetIdx };
     this.backSettled.add(`${step.flowId}#${step.idx}`);
 
     if (typeof opts?.emitResolved === 'function') {
@@ -545,7 +552,7 @@ export class QuestionFlowController<TFlow = unknown> {
     return {
       flowId: step.flowId,
       flow: step.flow,
-      prevIdx: step.idx - 1,
+      prevIdx: targetIdx,
       settled,
     };
   }

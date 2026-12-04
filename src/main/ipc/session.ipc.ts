@@ -72,9 +72,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionRaceResultPatch, (_e, req: SessionRaceResultPatchRequest) =>
     sessions.patchRaceResultCard(req),
   );
-  handle(IPC.sessionSetSubagentModel, async (_e, sessionId: string, engine: EngineId, slug: string, model: string) => {
-    await apps.subagentRole.setSessionModel({ sessionId, engine, slug, model });
-  });
+  handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
+    apps.subagentRole.setSessionModel({ sessionId, engine, slug, model }),
+  );
 
   handle(IPC.sessionSetEffort, (_e, sessionId: string, effort: string | null) =>
     sessions.setEffort(sessionId, effort),
@@ -85,9 +85,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionSetPlanMode, (_e, sessionId: string, active: boolean) =>
     sessions.setPlanMode(sessionId, active),
   );
-  handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) => {
-    apps.sessionDispatch.answerPermission(req);
-  });
+  handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) =>
+    apps.sessionDispatch.answerPermission(req),
+  );
   handle(IPC.sessionClose, (_e, sessionId: string) => sessions.close(sessionId));
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
     sessions.rename(sessionId, title),

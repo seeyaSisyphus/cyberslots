@@ -250,6 +250,8 @@ export interface SessionCoordinatorAssemblyDeps {
   replaySeedBudgetFor: (sessionId: string) => Promise<number>;
   queueSeedDocumentUpgrade: (sessionId: string, expectedSeed: string) => void;
   notifySubagentApply: (engine: EngineId) => void;
+  notifyEngineIdleListeners: (engine: EngineId) => void;
+  isEngineMaintenancePending: (engine: EngineId) => boolean;
   refreshTowerSnapshot: (sessionId: string) => Promise<TowerSnapshot | null>;
   dropTowerSnapshot: (sessionId: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
@@ -430,6 +432,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       const meta = state.sessions.get(sessionId)?.meta;
       return !!meta && canSessionTriggerXAgent({ ...meta, xagentEnabled: deps.settings.get().xagent?.enabled });
     },
+    isEngineMaintenancePending: (engine) => deps.isEngineMaintenancePending(engine),
     newId: () => nextId(),
   });
   // 单测常以 `{ get: () => ... } as never` 最小替身构造 SessionManager（未实现 onChanged），按能力探测后订阅。
@@ -534,8 +537,14 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       notifyBuiltinMcpTurnEnded(deps.builtinMcpProviders.values(), sessionId);
       deps.commandCausality.flushDeferredSettlement(sessionId);
       queueCoordinator.onBackgroundIdleTimeout(sessionId);
+      const engine = state.sessions.get(sessionId)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
     },
-    onBackgroundTasksDrained: (sid) => queueCoordinator.onBackgroundIdleTimeout(sid),
+    onBackgroundTasksDrained: (sid) => {
+      queueCoordinator.onBackgroundIdleTimeout(sid);
+      const engine = state.sessions.get(sid)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
+    },
   });
 
   const clearDeferredCompletion = (sessionId: string): boolean => {
@@ -613,6 +622,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     persistMetas: deps.persistMetas,
     sweepIdleAdapters: deps.sweepIdleAdapters,
     flushEngineSubagentApply: deps.flushEngineSubagentApply,
+    notifyEngineIdleListeners: deps.notifyEngineIdleListeners,
     deliverSessionSystemNote: deps.deliverSessionSystemNote,
     getMessages: deps.getMessages,
     seedHistoryFor: deps.seedHistoryFor,
@@ -781,7 +791,15 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     onUserPromptDispatched: (sessionId) => queueCoordinator.onUserPromptDispatched(sessionId),
     onUserTurnDispatched: (sessionId) => eventRouter.domainEvents.emitUserTurnDispatched(sessionId),
     onUserCancel: (sessionId) => queueCoordinator.onUserCancel(sessionId),
-    onDispatchingEnded: (sessionId) => queueCoordinator.onDispatchingEnded(sessionId),
+    onDispatchingEnded: (sessionId) => {
+      queueCoordinator.onDispatchingEnded(sessionId);
+      const engine = state.sessions.get(sessionId)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
+    },
+    onDispatchAbortCleared: (sessionId) => {
+      const engine = state.sessions.get(sessionId)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
+    },
   });
 
   runtimeLifecycle = new SessionRuntimeLifecycle({
@@ -866,11 +884,17 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       state.runtimeSnaps.set(sessionId, next);
     },
     onRuntimeIdle: (sessionId) => queueCoordinator.onSessionStatus(sessionId, 'idle'),
+    onStartingSettled: (sessionId) => {
+      const engine = state.sessions.get(sessionId)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
+    },
     onBackgroundCleared: (sessionId) => {
       if (state.deferredCompletion.has(sessionId) && !state.turnOpen.has(sessionId)) {
         deps.scheduleDeferredRealize(sessionId);
       }
       queueCoordinator.onBackgroundIdleTimeout(sessionId);
+      const engine = state.sessions.get(sessionId)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
     },
     bumpOrderingEpoch: (sessionId) => deps.turnOrdering.bumpEpoch(sessionId),
     hasPendingSteer: (sessionId) => deps.turnOrdering.hasPendingSteer(sessionId),
@@ -1047,6 +1071,10 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     },
     onSessionArchived: (sessionId) => {
       eventRouter.domainEvents.emitSessionArchived(sessionId);
+    },
+    onUndoBlockerCleared: (sessionId) => {
+      const engine = state.sessions.get(sessionId)?.meta.engine;
+      if (engine) deps.notifyEngineIdleListeners(engine);
     },
     pruneSubagentApplyPending: deps.pruneSubagentApplyPending,
     onSessionDeletedState: deps.onSessionDeletedState,

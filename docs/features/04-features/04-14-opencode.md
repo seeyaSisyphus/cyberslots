@@ -246,3 +246,59 @@
 - **待用户实测** —— ① 新建 opencode 会话发普通消息，流式与回合末用量正常；② **让助手跑一条会非零退出的命令**（如 `cat <不存在的路径>`）→ 命令卡必须是失败态（旧版会显示成功）；③ 派一个子代理 → 卡内过程流正常、结束后带 token 统计；④ 后台命令与 Plan 模式徽标 / 计划列表正常，全程无未知协议告警。
 
 > 行为口诀：**「上游把失败塞进 metadata，就别再拿帧名当唯一真值；新解锁的场景缺基线不是缺陷，但放行必须点名场景并写进台账；回放里存在墙钟，就必须把时钟冻住」**。
+
+## 2026-12-04 收口（v2 OAuth 全链兼容 —— 外部凭据漂移同步 · 异步 provider 目录推送 · 终态错误码 · 目录路由与定价 · 全局表单与外部授权链）
+
+> 用户诉求：「我没有走 opencode 的 oauth 登陆，而是自己配置的 apiKey，我这程序开源后其他人用 oauth 登陆的 opencode 会有问题吗？」本机备有 opencode v2 与 openchamber 源码可对照，要求排查 → 全部处理 → 再经 Claude Code（`opus`）双路只读对抗复审两轮逐条核实。
+> **判据：功能设计遗漏为主（凭据面只按「配一次、永久有效」规划）**，另有一处与上游语义对齐。本轮**无纯代码 bug 入避坑库**。
+
+### ① 外部凭据漂移与延迟同步（新增 `src/main/engine/opencode/OpencodeCatalogWatcher.ts`）
+
+- **根因**：OpenCode v2 把 API Key 与 OAuth Token 统一存进全局 SQLite（老 `auth.json` 自动迁入），刷新带跨进程 `flock` 由 `opencode serve` 自己完成；但**终端** `opencode auth login|switch|logout` 写库后只在它自己进程的 `Bus` 上发 `Credential.Event.Switched`，本程序常驻的私有 `serve` 收不到 —— 各 OAuth provider 插件把连接态缓存在内存闭包、仅监听进程内 `onSwitch` 才重载，于是模型列表停在登录前，更隐蔽的是 `ModelResolver` 从 SQLite 读到**新** Token 却按**旧**插件形态发请求（ChatGPT 未改写端点、缺 `chatgpt-account-id` / `originator` 等）→ 必 401/403。
+- **投影（`dialect/wireParse.ts` → `parseOpencodeIntegrationsJson`）**：`GET /api/integration` 严格白名单重建，只出 `id` / `name` / `supportsOAuth`（仅认 `methods[].type === 'oauth'`）/ `connections.{type,id,label,method,needsAuth}`，`needsAuth.url` 只收 `http(s)`；密钥、`metadata`、`form`、连接值一律不带出（与 `normalizeCatalog` 同一条凭据红线）。
+- **漂移判据（全局基线）**：`integrationCredsKey` 取「集成 → 有序凭据（`id:method`，index 0 = 激活项）」，基线放 `baselineByIntegration` —— **按 `integrationID` 全局维护，不按工作目录分桶**（凭据选择本身是全局 SQLite 状态；按目录分桶会在两个已 boot 项目的 MCP 配置不同时长出假漂移、每次聚焦都重启）。`integration.updated` 只补首次出现的集成、绝不覆盖已有基线（上游该事件也会因运行期 `needs_auth` 变化而发）；`credential.updated` 仅当事件指名集成且激活凭据未变时更新次级清单；只有 `credential.switched`（进程内切换、上游会据此重快照）才改写对应基线并复核其余集成。
+- **两条时间轴**：空闲 → `getCatalog(true)` 温和重启宿主并推新目录 + 新集成快照；忙 → 只置 `credentialsStale`（`onIntegrationsUpdated` 带标记），并由 `SessionManager.registerEngineMaintenanceGate('opencode', …)` + `sessionQueueCoordinator` 的 `engine-maintenance` 阻塞位**挡住该引擎排队派发**（否则队列 500ms 后就把队首消息发去旧凭据的旧 server），同步完成再 `onEngineMaintenanceCleared` 放行。忙闸归零的每个出口（`turn.ended` 清空 `turnOpen` 之后 / `session.status: error` / `steer.confirmed|cancelled` / goal 收尾 / `onDispatchingEnded` / `onDispatchAbortCleared` / `onStartingSettled` / `onBackgroundCleared` / undo 清账）统一走 `notifyEngineIdleListeners`，避免「不可挂起空闲会话把延迟同步永久压住」。
+- **防假阳性**：`driftInFlight` 带 `(gen, dirKey)` 身份，跨代次 / 跨目录并发时先等前一次在途再按自身目录重查；`seedBaseline` 遇空集成列表（插件尚未激活）不立基线；`stop()` / 服务器退出时清基线并复位 `credentialsStale`。
+
+### ② 异步 provider 目录推送（`OpencodeCatalogWatcher` + `IPC.opencodeCatalogUpdated`）
+
+- **根因**：`settled: true` 判据是「非空模型 + `/api/plugin` 非空 + 两次 `providersSignature` 相同」，对同步注册的 API Key provider 成立；但 GitHub Copilot（先给 models.dev 兜底再按账号权限过滤，`auto` 模型后到）、Claude Code（冷启要跑 `claude` CLI 探测，最长 30s）、GitLab Duo / DigitalOcean 都是后台 `Effect.forkScoped` 拉模型，150ms 内稳定即被锁死 → 模型缺失或能力 / 思考档位错位；后台完成时若没有会话在跑，`/api/event` 根本没人听。
+- **改法**：watcher 在 `host.onReady()` 后即挂**常驻**目录 SSE（`subscribeDirectory`），`model.updated` / `provider.updated` / `models-dev.refreshed` 300ms 去抖 → `getCatalog(false, true)`（**绝不 `force`**，force 会杀进程）→ 紧凑签名（`slug|efforts|contextWindow|costInput|costOutput|defaultModel|defaults|settled`）变化才经 `IPC.opencodeCatalogUpdated` 推渲染层并 `invalidateEngineSettingsCatalog()`。`CATALOG_SETTLE_DEADLINE_MS` 8s → 12s（仍在 `OPENCODE_CATALOG_BUDGET_MS` 15s 内），给 Console OAuth 的远程 `load()` 叠加 5s `awaitPlugins` 留余量。
+
+### ③ 目录路由与定价（`OpencodeServerHost.ts` / `OpencodeAdapter.ts` / `resolveOpencode.ts`）
+
+- `headers(directory)` 统一 `encodeURIComponent`（上游所有客户端都编码、服务端无条件 `decodeURIComponent`；不编码时非 ASCII 路径直接抛 `Cannot convert argument to a ByteString`，`EventHub` 会 4Hz 无日志空转）。
+- 目录缓存按归一化 key（`catalogDirCacheKey`，去尾分隔符 + Windows 大小写折叠）分桶、上限 16 逐出；`/api/model` 遇 404（目录已删）回退默认目录且**只写默认 key**，不毒化失效请求目录；`invalidateCatalogCache(dir)` 与事件里的 `location.directory` 同源比对。
+- 默认目录 `pickRecentProjectDirectory`：只取未归档 `chatMode: 'work'` 会话、opencode 优先再按 `updatedAt` 倒序、目录必须真实存在（`catalogDirectory()` 读它但**不写入** `bootstrapDirectory`，保住预载「无目录不读 `/api/config`」语义）。
+- `normalizeCatalog` 保留 `providerID === 'opencode'` 的 `0/0` 为真免费，其余 provider 全 0 仍抹成 `undefined`（挂「未定价」）；适配器免费兜底先 `costInput === 0`、再 `costInput`/`costOutput` 双 `undefined`（`cost: []` 订阅模型）。
+- `resolveOpencodeConfigPath`（新增导出）：`OPENCODE_CONFIG` → `OPENCODE_CONFIG_DIR` → `XDG_CONFIG_HOME/opencode` → `~/.config/opencode`，存在性检查 `.jsonc` 优先（上游 `Config.update` 写的就是 `.jsonc`）。
+
+### ④ 终态错误码与文案（`src/main/engine/turnRetry.ts`）
+
+- `TERMINAL_ERROR_CODES` 补入 opencode v2 全部终态 `SessionError.type`：`provider.auth` / `provider.no-route` / `provider.unsupported-operation` / `provider.invalid-request` / `provider.chatgpt-limit` / `provider.go-limit` / `provider.free-limit` / `provider.budget-limit` / `provider.model-budget-limit` / `provider.quota` / `provider.content-filter` / `permission.rejected`（此前这些会落到 `source === 'provider' → 可重试`，失效凭据也会反复自动发「继续」）。
+- `provider.unknown` 移入 `TRANSIENT_ERROR_CODES`：上游 `UnknownProvider.isRetryable === true`（「证据不足的未识别故障」），终态化会让上游重试预算耗尽后的可恢复故障被客户端截断。
+- 兜底文案收紧：`model not found` → 保留，新增 `model unavailable:`（带冒号，避免误杀「Model unavailable, please retry」这类可重试抖动）、`spend limit`、`token sharing doesn't support|isn't available`、`chatgpt connection is no longer valid`。
+
+### ⑤ 表单面（`dialectInbound.ts` / `opencodeFormFlow.ts` / `OpencodeAdapter.ts` / 双端卡片）
+
+- **字段类型**：`external`（浏览器授权，出「我已完成授权 / 取消」，回布尔 `true`；非 `http(s)` 链接从正文剔除并只记协议摘要）、`boolean`（是 / 否 → 布尔）、`number` / `integer`（本地校验有限性与整数性后回数字，空白不再被折成 `0`）、`hidden`（不出卡，按 `default` 参与作答）、`when`（按前置答案动态显隐，未激活字段不提交、不校验）、`default` → **`defaultSelected`**（布尔 / 多选 / 闭集枚举统一预选：多选预勾、单选高亮；不再错误混入自由文本 `prefill`）。
+- **`custom` 口径对齐上游**：带 `options` 的 `string` 与 `multiselect` 仅 `custom === true` 放开自由文本（否则提交必 400 `Invalid option`），无 `options` 的 `string` 始终可输。
+- **本地校验前置**：`validateFormFieldInput` 在提交前拦 `number` / `integer` / `minimum` / `maximum` / 字符串长度 / `pattern` / `format` / 闭集选项 / `minItems` / `maxItems`，不合格就地抛错（卡片保留、看门狗保持暂停），不再花一次 400 往返。
+- **`__back__` 语义**：`canBack` 与回退目标都基于 `prevShownIdx`（上一张**实际展示**的题），条件跳过不再让「上一题」失效。
+- **答不全降级取消**：存在未确认的 `external` 或未答的 `required` 字段时走 `DELETE …/form/{id}`，不再硬发 `POST …/reply`（服务端对 `external` 要求 `value === true`，硬发必 400）。全隐藏表单提交失败（非 2xx / 网络异常）时本地收束该流、恢复看门狗并尽力 `DELETE`，不再「无卡可重试却永久挂起」。
+- **`sessionID: 'global'` 归属仲裁**：location 级 MCP elicitation 无法归属到具体会话（上游明写），故在 `OpencodeServerHost` 上做先到先得认领（`claimGlobalForm` / `isGlobalFormOwner` / `isGlobalFormClaimed`，上限 256，进程退出 / `stop()` 清空；mock host 回落 `WeakMap`）：交互式会话同步认领，无人值守会话延后一个 microtask 认领（绝不抢先 `DELETE` 同目录交互式会话的表单）；`cancel()` 的 `onFlowCleared` 仅属主才发 `DELETE`；目录比对同时用词法归一与 `canonicalPathOf`（符号链接等价）；无人认领的丢弃记一条去重 `log.warn`。
+- **异步作答落库门控（跨引擎）**：`EngineAdapter.answerPermission` 返回 `PermissionAnswerOutcome`（`{ ok: true }` / `{ ok: false, error }` / 异步提交受理），`SessionManager` / `sessionSubagentCoordinator` / `sessionDispatch` / `session.ipc` / `rpcSessionControlHandlers` 只在「HTTP 2xx / 409 已结算 / 权威 `permission.resolved` 回填」后才 `persistAskUserAnswer`；被 `flow.submitting` 互斥吞掉的二次点击不覆写答案；提交失败与无台账回查后本地校验抛错都保持看门狗暂停、返回失败（前端弹 `askAnswerFailed` Toast，卡片不关闭）。
+
+### ⑥ 设置页可见性与 i18n（`SettingsEngineCards.tsx` / `chatStoreCatalogInit.ts` / `settings.ts`）
+
+- 已连接凭据分组（`OAuth` / `API Key` / `外部凭据` / `环境变量`）、`needs_auth` 徽标 + 文案 + 「去认证」外链（主进程已做过 `http(s)` 白名单，渲染层再过一道 `safeHttpUrl`）、`credentialsStale` 警告横幅、「模型数 · provider 数」摘要与「部分 provider 仍在异步加载」提示。
+- 「重启服务并重载」唯一入口 `loadOpencodeCatalog(true)`：**有活跃 opencode 会话或 `credentialsStale` 时先 `confirmAction` 明确告知会中断在途回合**，`catalog.error` 态也保留该按钮。
+- 三态区分：服务未启动（`serverStopped`）/ 暂无连接 / 拉取失败（`error` 与旧连接列表**并列**展示）；`chatStoreCatalogInit` 用单调序号 `opencodeIntegrationsSeq` 防旧响应覆盖新状态，推送到达时先递增序号。
+
+### ⑦ 验证与待实测
+
+- `npm run typecheck` 四段（node / web 含 `hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` 等全链静态守卫 / mobile / tests）exit 0；定向 `npx vitest run` **19 文件 / 504 例全绿**。按契约 417 **未跑全量**。
+- 关键锚点：`OpencodeCatalogWatcher.test.ts`（全局基线 / 目录并发 / `needsAuth` 不改基线 / SSE 只补推 / `dispose` 退订 共 14 例）、`OpencodeServerHost.test.ts`（目录头编码与 404 回退、集成白名单投影、`onReady` 单次、免费定价、`global` 表单抢占）、`opencodeFormFlow.test.ts`（`external` / `boolean` / `number` / `integer` / `hidden` / `when` / `defaultSelected` / 混合表单取消 / 全隐藏失败）、`OpencodeAdapter.test.ts`（免费兜底 / 目录传递 / `global` 表单归属与无人值守让位 / 双击互斥）、`turnRetry.test.ts`、`SessionManager.askUser.test.ts` + `PermissionSheet.test.tsx` + `ApprovalCard.test.tsx`（落库门控与预选）、`sessionQueueCoordinator.auditFixes.test.ts`（维护门禁挡派发）。
+- **待用户实测**：① 终端 `opencode auth login` / `switch` / `logout` 后切回应用 —— 空闲时应自动温和重启并刷新模型与凭据列表，回合进行中时应先显示「凭据已变更，空闲后同步」且队首消息**不抢跑**；② GitHub Copilot / Claude Code 等异步 provider 模型数秒内自动出现（不必重开设置页）；③ 失效凭据 / 额度耗尽的报错直接停住，不再自动发「继续」；④ 含中文或 `%` 字符的项目目录下模型列表正常；⑤ MCP OAuth 表单弹出授权链、点「我已完成授权」推进、点「取消」整单取消。
+
+> 行为口诀：**「凭据是外部真值、不是启动参数 —— 漂移按集成粒度认，空闲才重启，忙时先挡队列」**；**「目录就绪不等于模型到齐 —— 异步 provider 要靠常驻 SSE 补推」**；**「上游说可重试就别当终态，结构化码压过文案嗅探」**；**「表单的键与类型由服务端定 —— 该发布尔就发布尔，答不全就取消别硬发」**；**「作答落库要等水落石出，乐观落库只会留下假答案」**。
