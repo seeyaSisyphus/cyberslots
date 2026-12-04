@@ -7,7 +7,7 @@
  *   5. P2-6：`created:true` 回执路径或 `toolCallId` 不匹配不得授予新建豁免；多工具共编 `confirmedCreatedOwners` 正反向失败回收
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,14 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
     resolve = r;
   });
   return { promise, resolve };
+}
+
+/** 模拟同字节 ABA 外部删建：显式把 mtime 推进 5s，避免 Linux tmpfs/overlayfs 同滴答复用 inode 致 matchesFileIdentity 误判为同一实例。 */
+function replaceSameBytesAba(filePath: string, content = 'A\n'): void {
+  const prev = statSync(filePath);
+  rmSync(filePath, { force: true });
+  writeFileSync(filePath, content);
+  utimesSync(filePath, prev.atime, new Date(prev.mtimeMs + 5000));
 }
 
 describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
@@ -2653,8 +2661,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
 
       writeFileSync(target, 'B\n');
       writeFileSync(target, 'A\n');
-      rmSync(target, { force: true });
-      writeFileSync(target, 'A\n');
+      replaceSameBytesAba(target, 'A\n');
 
       tracker.noteToolTerminal(sid, toolId, 'completed');
       expect(s.confirmedCreated.has(target)).toBe(false);
@@ -2676,8 +2683,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     tracker.noteEdit(sid, seqAnonymous, root, { status: 'in_progress' });
     expect(pending.concurrentEditPaths?.has('ns-seq-anonymous.txt')).toBeFalsy();
     writeFileSync(seqAnonymous, 'B\n');
-    rmSync(seqAnonymous, { force: true });
-    writeFileSync(seqAnonymous, 'A\n');
+    replaceSameBytesAba(seqAnonymous, 'A\n');
     tracker.noteToolTerminal(sid, undefined, 'completed');
     expect(pending.concurrentEditPaths?.has('ns-seq-anonymous.txt')).toBeFalsy();
     expect(s.confirmedCreated.has(seqAnonymous)).toBe(false);
@@ -2745,8 +2751,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
       status: 'completed',
       receipt: { path: createdOoo, toolCallId: 'oc-2', kind: 'full', newText: 'B\n' },
     });
-    rmSync(createdOoo, { force: true });
-    writeFileSync(createdOoo, 'A\n');
+    replaceSameBytesAba(createdOoo, 'A\n');
     tracker.noteEdit(sid, createdOoo, root, {
       toolCallId: 'oc-1',
       status: 'completed',
@@ -2773,8 +2778,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
 
     tracker.noteEdit(sid, partialCov, root, { toolCallId: 'pc-2', status: 'in_progress' });
     writeFileSync(partialCov, 'B\n');
-    rmSync(partialCov, { force: true });
-    writeFileSync(partialCov, 'A\n');
+    replaceSameBytesAba(partialCov, 'A\n');
     tracker.noteEdit(sid, partialCov, root, { toolCallId: 'pc-2', status: 'completed' });
 
     expect(pending.concurrentEditPaths?.has('seq-partial-cov.txt')).toBeFalsy();
@@ -2839,8 +2843,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
       expect(internal.scanningPendings.get(sidScan)?.length).toBe(1);
 
       tracker.noteOpaqueWrite(sidScan);
-      rmSync(scanTarget, { force: true });
-      writeFileSync(scanTarget, 'A\n');
+      replaceSameBytesAba(scanTarget, 'A\n');
 
       release.resolve();
       await scanP;
@@ -2867,8 +2870,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     });
     writeFileSync(statTarget, 'A\n');
     tracker.noteEdit(sidLateStat, statTarget, root, { toolCallId: 'op-stat-1', status: 'completed' });
-    rmSync(statTarget, { force: true });
-    writeFileSync(statTarget, 'A\n');
+    replaceSameBytesAba(statTarget, 'A\n');
     tracker.noteTurnEnded(sidLateStat);
 
     const origStat = internal.shadow.diffStatChecked.bind(internal.shadow);
@@ -2912,8 +2914,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     tracker.noteEdit(sidClosed, closedTarget, root, { toolCallId: 'op-cl-1', status: 'completed' });
     tracker.noteTurnEnded(sidClosed);
     tracker.noteOpaqueWrite(sidClosed);
-    rmSync(closedTarget, { force: true });
-    writeFileSync(closedTarget, 'A\n');
+    replaceSameBytesAba(closedTarget, 'A\n');
     await tracker.scanTurnEnd(sidClosed, root);
 
     const sClosed = internal.sessions.get(sidClosed)!;
@@ -2941,8 +2942,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
       tracker.noteEdit(sidEarly, earlyTarget, root, { toolCallId: 'op-er-1', status: 'completed' });
       tracker.noteTurnEnded(sidEarly);
       tracker.noteOpaqueWrite(sidEarly);
-      rmSync(earlyTarget, { force: true });
-      writeFileSync(earlyTarget, 'A\n');
+      replaceSameBytesAba(earlyTarget, 'A\n');
       gateEarly.resolve();
       await startEarlyP;
       await tracker.scanTurnEnd(sidEarly, root);
@@ -3167,8 +3167,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const sidOverlap = 'r13-p1-1-overlap';
     const overlapTarget = join(root, 'overlap-aba.txt');
     await seedVerifiedCreate(sidOverlap, overlapTarget, 'op-overlap');
-    rmSync(overlapTarget, { force: true });
-    writeFileSync(overlapTarget, 'A\n');
+    replaceSameBytesAba(overlapTarget, 'A\n');
     tracker.noteTurnEnded(sidOverlap);
     const origStat = internal.shadow.diffStatChecked.bind(internal.shadow);
     const statEntered = deferred();
@@ -3204,8 +3203,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const sidClosedOverlap = 'r13-p1-1-closed-overlap';
     const closedOverlapTarget = join(root, 'closed-overlap-aba.txt');
     await seedVerifiedCreate(sidClosedOverlap, closedOverlapTarget, 'op-closed-overlap');
-    rmSync(closedOverlapTarget, { force: true });
-    writeFileSync(closedOverlapTarget, 'A\n');
+    replaceSameBytesAba(closedOverlapTarget, 'A\n');
     tracker.noteTurnEnded(sidClosedOverlap);
     const closedEntered = deferred();
     const closedRelease = deferred();
@@ -3239,8 +3237,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const sidSettled = 'r13-p1-1-settled';
     const settledTarget = join(root, 'settled-aba.txt');
     await seedVerifiedCreate(sidSettled, settledTarget, 'op-settled');
-    rmSync(settledTarget, { force: true });
-    writeFileSync(settledTarget, 'A\n');
+    replaceSameBytesAba(settledTarget, 'A\n');
     tracker.noteTurnEnded(sidSettled);
     await tracker.scanTurnEnd(sidSettled, root);
     expect(internal.sessions.get(sidSettled)!.turns[0]?.stats?.['settled-aba.txt']?.verified).toBe(true);
@@ -3255,8 +3252,7 @@ describe('ChangeTracker R4 attribution races & confirmedCreated ABA', () => {
     const sidIdle = 'r13-p1-1-settled-idle';
     const idleTarget = join(root, 'settled-idle-aba.txt');
     await seedVerifiedCreate(sidIdle, idleTarget, 'op-settled-idle');
-    rmSync(idleTarget, { force: true });
-    writeFileSync(idleTarget, 'A\n');
+    replaceSameBytesAba(idleTarget, 'A\n');
     tracker.noteTurnEnded(sidIdle);
     await tracker.scanTurnEnd(sidIdle, root);
     tracker.noteOpaqueWrite(sidIdle, 'op-settled-idle');
