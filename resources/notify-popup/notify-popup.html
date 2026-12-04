@@ -203,6 +203,11 @@
   });
 
   if (window.notifyPopupAPI) {
+    if (window.notifyPopupAPI.onTheme) {
+      window.notifyPopupAPI.onTheme(function (theme) {
+        document.documentElement.dataset.mode = theme || 'light';
+      });
+    }
     window.notifyPopupAPI.onShow(function (data) {
       // 主题
       document.documentElement.dataset.mode = data.theme || 'light';

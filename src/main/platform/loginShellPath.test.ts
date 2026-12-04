@@ -12,7 +12,9 @@ import {
   hydrateDarwinLoginShellEnv,
   mergeDarwinPath,
   parseLoginShellEnvMarker,
+  readUserNpmrcPrefix,
   resolveLoginShellCommand,
+  resolveNpmConfigPrefix,
 } from './loginShellPath';
 
 describe('loginShellPath', () => {
@@ -46,24 +48,34 @@ describe('loginShellPath', () => {
     ).toBe('/opt/homebrew/bin:/usr/bin:/usr/local/bin:/Users/u/.bun/bin');
   });
 
-  it('enumerates existing macOS toolchain dirs including newest nvm node first', () => {
+  it('enumerates existing macOS toolchain dirs including ~/.local/node/bin, NPM_CONFIG_PREFIX, and newest nvm node first', () => {
     const existing = new Set([
       '/opt/homebrew/bin',
       '/Users/alice/.local/bin',
+      '/Users/alice/.local/node/bin',
+      '/Users/alice/.local/node/lib/node_modules/.bin',
+      '/Users/alice/custom-npm/bin',
       '/Users/alice/.nvm/versions/node/v20.11.0/bin',
       '/Users/alice/.nvm/versions/node/v22.14.0/bin',
       '/usr/bin',
       '/bin',
     ]);
-    const dirs = darwinStaticBinDirs('/Users/alice', {}, {
-      dirExists: (p) => existing.has(p),
-      readDir: (p) =>
-        p === '/Users/alice/.nvm/versions/node' ? ['v20.11.0', 'v22.14.0', 'README'] : [],
-    });
+    const dirs = darwinStaticBinDirs(
+      '/Users/alice',
+      { NPM_CONFIG_PREFIX: '/Users/alice/custom-npm' },
+      {
+        dirExists: (p) => existing.has(p),
+        readDir: (p) =>
+          p === '/Users/alice/.nvm/versions/node' ? ['v20.11.0', 'v22.14.0', 'README'] : [],
+      },
+    );
 
     expect(dirs).toEqual([
       '/opt/homebrew/bin',
       '/Users/alice/.local/bin',
+      '/Users/alice/.local/node/bin',
+      '/Users/alice/.local/node/lib/node_modules/.bin',
+      '/Users/alice/custom-npm/bin',
       '/Users/alice/.nvm/versions/node/v22.14.0/bin',
       '/Users/alice/.nvm/versions/node/v20.11.0/bin',
       '/usr/bin',
@@ -158,6 +170,45 @@ describe('loginShellPath', () => {
     expect(cmd).not.toBeNull();
     expect(cmd!.args[1]).toContain('${HOMEBREW_PREFIX-}');
     expect(cmd!.args[1]).toContain('${NVM_DIR-}');
+    expect(cmd!.args[1]).toContain('${npm_config_prefix-}');
     expect(cmd!.args[1]).not.toMatch(/[^$]"\$HOMEBREW_PREFIX"/);
+  });
+
+  it('supports lowercase npm_config_prefix, ~/.npmrc prefix= fallback, and refreshes staticDirs after shell extraction', async () => {
+    expect(
+      readUserNpmrcPrefix('/Users/alice', (p) =>
+        p === '/Users/alice/.npmrc' ? '# comment\nprefix = "~/.custom-npm"\n' : undefined,
+      ),
+    ).toBe('/Users/alice/.custom-npm');
+
+    expect(
+      resolveNpmConfigPrefix('/Users/alice', { npm_config_prefix: '/Users/alice/.lower-npm' }, () => undefined),
+    ).toBe('/Users/alice/.lower-npm');
+
+    const staticFromNpmrc = darwinStaticBinDirs('/Users/alice', {}, {
+      dirExists: (p) => p === '/Users/alice/.custom-npm/bin' || p === '/Users/alice/.custom-npm/lib/node_modules/.bin',
+      readDir: () => [],
+      readFile: (p) => (p === '/Users/alice/.npmrc' ? 'prefix=~/.custom-npm\n' : undefined),
+    });
+    expect(staticFromNpmrc).toContain('/Users/alice/.custom-npm/bin');
+    expect(staticFromNpmrc).toContain('/Users/alice/.custom-npm/lib/node_modules/.bin');
+
+    const env: NodeJS.ProcessEnv = { SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' };
+    const res = await hydrateDarwinLoginShellEnv({
+      platform: 'darwin',
+      env,
+      homeDir: '/Users/alice',
+      fileExists: (p) => p === '/bin/zsh',
+      dirExists: (p) => p === '/Users/alice/.extracted-npm/bin',
+      readDir: () => [],
+      readFile: () => undefined,
+      execFile: async () => ({
+        stdout: `${LOGIN_SHELL_ENV_START}\nPATH=/usr/bin:/bin\nnpm_config_prefix=/Users/alice/.extracted-npm\n${LOGIN_SHELL_ENV_END}\n`,
+        stderr: '',
+      }),
+    });
+    expect(res.applied).toBe(true);
+    expect(env.npm_config_prefix).toBe('/Users/alice/.extracted-npm');
+    expect(env.PATH).toContain('/Users/alice/.extracted-npm/bin');
   });
 });

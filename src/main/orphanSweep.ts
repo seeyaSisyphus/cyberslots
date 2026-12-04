@@ -98,9 +98,9 @@ export function parseSweepOutcome(res: SweepSpawnOutcome): OrphanSweepResult {
 
 /**
  * darwin 孤儿命令行模式表：仅用于统计未在归属台账登记的可疑残留摘要（`unverifiedCount`）。
- * 当前已接入 `darwin-managed-children.json` 归属登记的长期子进程为：
- * `opencode-serve`（OpencodeServerHost）、`kap-server`（KapServerHost）、`computer-sidecar`（ComputerHost）；
- * 其余模式进程未登记前按 fail-closed 仅记计数、绝不凭正则盲杀。
+ * 当前已接入 `darwin-managed-children.json` 归属登记的受管子进程包含共享宿主与引擎/工具子进程
+ * （`opencode-serve` / `kap-server` / `dsh-server` / `computer-sidecar` / `browser-chrome` /
+ * `claude` / `codex-app-server` / `pi` / `omp` / `acp`）；未登记进程按 fail-closed 仅记计数、绝不凭正则盲杀。
  */
 export const DARWIN_ORPHAN_PATTERNS = [
   /kimi-code.*main\.mjs.*\bacp\b/,
@@ -121,7 +121,7 @@ export interface DarwinPsRow {
   cmd: string;
 }
 
-/** Parse `ps -axo pid=,ppid=,uid=,command=` output for macOS orphan detection. */
+/** Parse `ps -ax -ww -o pid= -o ppid= -o uid= -o command=` output for macOS orphan detection. */
 export function parseDarwinPsOrphanRows(stdout: string): DarwinPsRow[] {
   const rows: DarwinPsRow[] = [];
   for (const rawLine of stdout.split(/\r?\n/)) {
@@ -156,7 +156,7 @@ export interface SelectDarwinOrphanResult {
 /**
  * macOS 孤儿筛选（R1-H2）：
  * 仅对已持久化在 CyberSlots 归属台账（`darwin-managed-children.json`）中的进程、且通过
- * 子进程 `lstart` 身份一致 + `pathHint` 命中 + 原父进程确认已死或 PID 已复用的条目判定为孤儿；
+ * 子进程 `lstart` 身份一致 + 同 uid + 原父进程确认已死或 PID 已复用的条目判定为孤儿；
  * 仅命中正则但不在归属台账中的进程一律 fail-closed（仅统计摘要计数，绝不发送信号）。
  */
 export function selectDarwinOrphanRows(input: SelectDarwinOrphanInput): SelectDarwinOrphanResult {
@@ -194,9 +194,8 @@ export function selectDarwinOrphanRows(input: SelectDarwinOrphanInput): SelectDa
       // 子进程 PID 已被系统复用，摘除陈旧记录，绝不误杀
       continue;
     }
-    if (rec.pathHint && !row.cmd.includes(rec.pathHint)) {
-      continue;
-    }
+    // childIdentity（lstart）+ uid 已完成正向身份证明；不再用脆弱的 pathHint 子串门禁跳过并误删活记录
+    // （omp 经 realpath 跑 @oh-my-pi/pi-coding-agent/dist/cli.js、dsh 源码态跑 bin.ts、自定义 cliPath 均不含引擎名）。
 
     const parentRowAlive = rec.ppid > 1 && byPid.has(rec.ppid);
     if (parentRowAlive) {
@@ -253,6 +252,30 @@ export interface DarwinSweepDeps {
   sleepFn?: (ms: number) => void;
   budgetMs?: number;
   collectGroupPids?: (pid: number, timeoutMs: number) => number[];
+  collectDescendantPids?: (pid: number) => number[];
+}
+
+function collectRowDescendantPids(rootPid: number, rows: readonly DarwinPsRow[], selfPid: number): number[] {
+  const byParent = new Map<number, number[]>();
+  for (const row of rows) {
+    if (row.pid === selfPid || row.ppid === selfPid) continue;
+    const list = byParent.get(row.ppid) ?? [];
+    list.push(row.pid);
+    byParent.set(row.ppid, list);
+  }
+  const descendants: number[] = [];
+  const seen = new Set<number>([rootPid, selfPid]);
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const childPid of byParent.get(cur) ?? []) {
+      if (seen.has(childPid)) continue;
+      seen.add(childPid);
+      descendants.push(childPid);
+      queue.push(childPid);
+    }
+  }
+  return descendants;
 }
 
 function pruneRegistryRecords(
@@ -277,7 +300,9 @@ export function sweepDarwinOrphans(deps: DarwinSweepDeps = {}): OrphanSweepResul
   let stdout = deps.psStdout;
   if (stdout === undefined) {
     try {
-      stdout = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,uid=,command='], {
+      // macOS BSD ps: `-o a=,b=` treats `,b=` as column `a`'s header and drops remaining columns;
+      // separate `-o` flags + `-ww` are required to emit full untruncated columns with no header.
+      stdout = execFileSync('/bin/ps', ['-ax', '-ww', '-o', 'pid=', '-o', 'ppid=', '-o', 'uid=', '-o', 'command='], {
         encoding: 'utf8',
         timeout: Math.max(1, Math.min(5_000, deps.budgetMs ?? 4_000)),
         maxBuffer: 8 * 1024 * 1024,
@@ -324,27 +349,43 @@ export function sweepDarwinOrphans(deps: DarwinSweepDeps = {}): OrphanSweepResul
     if (staleRecords.length > 0 && registryFile) {
       pruneRegistryRecords(registryFile, staleRecords);
     }
-    // Keep ran: false when nothing matched so lock failure retains its single relaunch fallback
-    // if an unmatched zombie Chromium instance or stale lock holds SingletonLock.
-    return { ran: false, killed: 0 };
+    log.info('app.startup', 'darwin orphan sweep done', {
+      scanned: rows.length,
+      records: records.length,
+      victims: 0,
+      stalePruned: staleRecords.length,
+      unverifiedCount,
+    });
+    // ps 与台账核验均已完整执行且确认无孤儿 → ran: true（避免正常启动误打 pre-sweep did not run 及第二实例重复 relaunch）。
+    return { ran: true, killed: 0 };
   }
 
   const recordIdentityByPid = new Map<number, string>(remainingRecords.map((r) => [r.pid, r.childIdentity]));
   const victimsToSignal = [...victims];
   for (const root of victims) {
-    let members: number[] = [];
+    let groupMembers: number[] = [];
     try {
-      members = (deps.collectGroupPids
+      groupMembers = (deps.collectGroupPids
         ? deps.collectGroupPids(root.pid, deadline - Date.now())
         : collectDarwinProcessGroupPids(root.pid, undefined, deadline - Date.now())
-      ).filter((pid) => pid !== root.pid);
+      ).filter((pid) => pid !== root.pid && pid !== selfPid);
     } catch {
-      continue;
+      groupMembers = [];
     }
-    for (const pid of members) {
+    let descendantMembers: number[] = [];
+    try {
+      descendantMembers = (deps.collectDescendantPids
+        ? deps.collectDescendantPids(root.pid)
+        : collectRowDescendantPids(root.pid, rows, selfPid)
+      ).filter((pid) => pid !== root.pid && pid !== selfPid);
+    } catch {
+      descendantMembers = [];
+    }
+    for (const pid of new Set([...groupMembers, ...descendantMembers])) {
       const current = readId(pid);
       if (!current || current.startsWith('zombie:')) continue;
       const prior = rows.find((row) => row.pid === pid);
+      if (prior && (prior.ppid === selfPid || (selfUid !== undefined && prior.uid !== selfUid))) continue;
       victimsToSignal.push(prior ?? { pid, ppid: root.pid, uid: root.uid, cmd: `managed child of ${root.pid}` });
       recordIdentityByPid.set(pid, current);
     }
@@ -418,7 +459,8 @@ export function sweepDarwinOrphans(deps: DarwinSweepDeps = {}): OrphanSweepResul
       pruneRegistryRecords(registryFile, staleRecords, killedKeys);
     }
   }
-  return { ran: killed > 0, killed };
+  const incomplete = expired() || unreadableBeforeKillPids.size > 0;
+  return { ran: !incomplete || killed > 0, killed };
 }
 
 /** 清孤儿引擎进程（详见文件头）。被杀进程信息（PID + 命令行摘要）记 app.startup 日志。 */

@@ -121,26 +121,29 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
   {
     name: 'click',
     tier: 'write',
-    description: 'Left-click element by id (preferred, Invoke/AXPress) or coords after activate. Returns [verify] pixel-diff.',
+    description:
+      'Left-click element by id (preferred, Invoke/AXPress) or coords after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'double_click',
     tier: 'write',
-    description: 'Double-click element by id or coords after activate. Returns [verify] pixel-diff.',
+    description:
+      'Double-click element by id or coords after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'right_click',
     tier: 'write',
-    description: 'Right-click element by id or coords after activate. Returns [verify] pixel-diff.',
+    description:
+      'Right-click element by id or coords after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'type',
     tier: 'write',
     description:
-      'Type text into element by id (preferred), at coords, or current focus after activate. Returns [verify] pixel-diff.',
+      'Type text into element by id (preferred), at coords, or current focus after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
     inputSchema: {
       type: 'object',
       properties: {

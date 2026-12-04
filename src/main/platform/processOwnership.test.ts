@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,9 +6,14 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const identityMock = vi.hoisted(() => vi.fn<() => Promise<string | undefined>>());
+const spawnRegistryWatchdogMock = vi.hoisted(() => vi.fn());
 vi.mock('./processIdentity', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./processIdentity')>();
   return { ...actual, identity: identityMock };
+});
+vi.mock('./parentWatchdog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./parentWatchdog')>();
+  return { ...actual, spawnDarwinRegistryWatchdog: spawnRegistryWatchdogMock };
 });
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -15,9 +21,13 @@ vi.mock('../log/logger', () => ({
 
 import {
   flushManagedChildRegistryForTest,
+  initManagedChildrenRegistry,
+  managedChildPathHint,
   readDarwinProcessIdentitySync,
   readManagedChildRecords,
   registerDarwinManagedChild,
+  stopDarwinRegistryWatchdog,
+  stopDarwinRegistryWatchdogAsync,
   updateManagedChildRecordsSync,
 } from './processOwnership';
 
@@ -30,6 +40,8 @@ function tempDir(): string {
 
 afterEach(() => {
   identityMock.mockReset();
+  spawnRegistryWatchdogMock.mockReset();
+  initManagedChildrenRegistry(undefined);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -105,5 +117,100 @@ describe('processOwnership registry locking and identity retry', () => {
     await flushManagedChildRegistryForTest();
     expect(identityMock).toHaveBeenCalledTimes(2);
     expect(readManagedChildRecords(file)[0]?.childIdentity).toBe('ps:child-after-retry');
+  });
+
+  it('managedChildPathHint 对解释器+脚本取入口文件基名，对直启二进制取自身基名', () => {
+    expect(
+      managedChildPathHint('/Users/u/.bun/bin/bun', ['/Users/u/.local/node/lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js', '--mode', 'rpc'], 'omp'),
+    ).toBe('cli.js');
+    expect(
+      managedChildPathHint('/usr/local/bin/node', ['--import', 'tsx/esm', '/work/dsh/apps/cli/src/bin.ts', 'web'], 'dsh'),
+    ).toBe('bin.ts');
+    expect(managedChildPathHint('/custom/bin/my-claude-wrapper', ['-p'], 'claude')).toBe('my-claude-wrapper');
+  });
+
+  it('macOS 应用级看门狗：退避窗口内新增子进程登记不绕过退避与重试上限，正常退出发 retire-clean 并等待退出', async () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    vi.useFakeTimers();
+    try {
+      const dir = tempDir();
+      initManagedChildrenRegistry(dir);
+      const created: Array<
+        EventEmitter & {
+          exitCode: number | null;
+          signalCode: NodeJS.Signals | null;
+          stderr: EventEmitter;
+          stdin: EventEmitter & { destroyed: boolean; writes: string[]; write: ReturnType<typeof vi.fn>; end: ReturnType<typeof vi.fn> };
+        }
+      > = [];
+      spawnRegistryWatchdogMock.mockImplementation(() => {
+        const writes: string[] = [];
+        const stdin = Object.assign(new EventEmitter(), {
+          destroyed: false,
+          writes,
+          write: vi.fn((chunk: string) => {
+            writes.push(chunk);
+            return true;
+          }),
+          end: vi.fn(),
+        });
+        const wd = Object.assign(new EventEmitter(), {
+          exitCode: null as number | null,
+          signalCode: null as NodeJS.Signals | null,
+          stderr: new EventEmitter(),
+          stdin,
+        });
+        created.push(wd);
+        return wd;
+      });
+      identityMock.mockResolvedValue('ps:child-1');
+
+      registerDarwinManagedChild({
+        pid: 5101,
+        ppid: process.pid,
+        parentIdentity: 'ps:owner-1',
+        childIdentity: 'ps:child-1',
+        pathHint: 'claude',
+        kind: 'claude',
+      });
+      await flushManagedChildRegistryForTest();
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(1);
+
+      // 首次退出进入 1s 退避窗口：窗口内再登记新子进程不得清掉退避或重置计数。
+      created[0]!.emit('exit', 1, null);
+      registerDarwinManagedChild({
+        pid: 5102,
+        ppid: process.pid,
+        parentIdentity: 'ps:owner-1',
+        childIdentity: 'ps:child-2',
+        pathHint: 'omp',
+        kind: 'omp',
+      });
+      await flushManagedChildRegistryForTest();
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(1);
+
+      // 走完 1s / 3s / 10s 三档退避：共 4 次 spawn（初启 + 3 次重试），再退出不再重建。
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(2);
+      created[1]!.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(3);
+      created[2]!.emit('exit', 1, null);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(spawnRegistryWatchdogMock).toHaveBeenCalledTimes(4);
+
+      const stopPromise = stopDarwinRegistryWatchdogAsync(150);
+      expect(created[3]!.stdin.writes).toEqual(['retire-clean\n']);
+      expect(created[3]!.stdin.end).toHaveBeenCalledTimes(1);
+      // 模拟看门狗管道触发异步 EPIPE：必须被捕获且立即完成 promise，不抛出未捕获异常。
+      expect(() => created[3]!.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))).not.toThrow();
+      await stopPromise;
+      // 同步兜底 stopDarwinRegistryWatchdog 幂等无报错。
+      expect(() => stopDarwinRegistryWatchdog()).not.toThrow();
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 });

@@ -53,7 +53,7 @@ import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
 import { ENGINE_IDS, ENGINE_MANIFESTS, engineManifest, type EngineManifest, type SlashEnginePolicy } from '@shared/engines';
 import { capabilityOf } from '@shared/engineCapabilities';
-import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
+import { claudeConfigDir, codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { isSamePath } from '../util/pathFlavor';
 import { isPathWithinIdentity } from '../util/pathIdentity';
@@ -183,7 +183,7 @@ function scanRoots(
   const ocHome = join(homedir(), '.config', 'opencode');
   // opencode home 级配置目录（源码 config/paths.ts 的 ~/.opencode 上溯项）。
   const ocHomeAlt = join(homedir(), '.opencode');
-  const claudeHome = join(homedir(), '.claude');
+  const claudeHome = claudeConfigDir();
   const skills: Root[] = [
     { dir: join(codexHome, 'skills'), engine: 'codex', scope: 'global' },
     { dir: join(kimiHome, 'skills'), engine: 'kimi', scope: 'global' },

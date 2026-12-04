@@ -376,4 +376,124 @@ describe('darwin orphan 归属核验与挑选（R1-H2）', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('非 detached 子进程（如 claude）孤儿清扫同时递归收集并清理其后代子进程（如 MCP）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-orphan-desc-'));
+    const registryFile = join(dir, DARWIN_MANAGED_CHILDREN_FILE);
+    try {
+      writeManagedChildRecordsSync([{
+        pid: 6409,
+        ppid: 4529,
+        parentIdentity: 'ps:dead-4529',
+        childIdentity: 'ps:claude-6409',
+        pathHint: 'claude',
+        kind: 'claude',
+        createdAt: 1,
+      }], registryFile);
+      const alive = new Set([6409, 6434, 6435]);
+      const signals: Array<{ pid: number; sig: string }> = [];
+      const outcome = sweepDarwinOrphans({
+        registryFile,
+        selfPid: 100,
+        selfUid: 501,
+        psStdout: [
+          '  100    1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+          ' 6409    1 501 /Users/u/.local/node/bin/claude -p --input-format stream-json',
+          ' 6434 6409 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots computer-mcp/server.mjs',
+          ' 6435 6434 501 /usr/bin/osascript -l JavaScript DesktopSidecar.js',
+        ].join('\n'),
+        collectGroupPids: () => [],
+        readIdentity: (pid) => (alive.has(pid) ? `ps:claude-${pid}` : undefined),
+        isAliveFn: (pid) => alive.has(pid),
+        killFn: (pid, sig) => {
+          signals.push({ pid, sig });
+          if (sig === 'SIGKILL') alive.delete(pid);
+        },
+        sleepFn: () => {},
+      });
+      expect(outcome).toEqual({ ran: true, killed: 3 });
+      expect(signals).toEqual([
+        { pid: 6409, sig: 'SIGTERM' },
+        { pid: 6434, sig: 'SIGTERM' },
+        { pid: 6435, sig: 'SIGTERM' },
+        { pid: 6409, sig: 'SIGKILL' },
+        { pid: 6434, sig: 'SIGKILL' },
+        { pid: 6435, sig: 'SIGKILL' },
+      ]);
+      expect(readManagedChildRecords(registryFile)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('macOS 正常空扫返回 ran:true（不误打 pre-sweep did not run），且 pathHint 与 realpath 命令不同时仍按 lstart 清扫不丢台账', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-orphan-hint-'));
+    const registryFile = join(dir, DARWIN_MANAGED_CHILDREN_FILE);
+    try {
+      // 0 孤儿且 ps 正常完成 → ran: true, killed: 0
+      const cleanOutcome = sweepDarwinOrphans({
+        registryFile,
+        selfPid: 100,
+        selfUid: 501,
+        psStdout: '  100   1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots\n',
+        readIdentity: () => 'ps:self',
+        isAliveFn: () => false,
+        killFn: vi.fn(),
+        sleepFn: () => {},
+      });
+      expect(cleanOutcome).toEqual({ ran: true, killed: 0 });
+
+      // omp realpath 命令行含 @oh-my-pi/pi-coding-agent 而无 'omp'、dsh 源码态含 bin.ts 而无 'dsh'
+      writeManagedChildRecordsSync(
+        [
+          {
+            pid: 7001,
+            ppid: 90,
+            parentIdentity: 'ps:dead-90',
+            childIdentity: 'ps:omp-7001',
+            pathHint: 'omp',
+            kind: 'omp',
+            createdAt: 1,
+          },
+          {
+            pid: 7002,
+            ppid: 90,
+            parentIdentity: 'ps:dead-90',
+            childIdentity: 'ps:dsh-7002',
+            pathHint: 'dsh',
+            kind: 'dsh-server',
+            createdAt: 2,
+          },
+        ],
+        registryFile,
+      );
+      const alive = new Set([7001, 7002]);
+      const killedPids: number[] = [];
+      const outcome = sweepDarwinOrphans({
+        registryFile,
+        selfPid: 100,
+        selfUid: 501,
+        psStdout: [
+          '  100   1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+          ' 7001   1 501 /Users/u/.bun/bin/bun /Users/u/.local/node/lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js --mode rpc',
+          ' 7002   1 501 /Users/u/.local/node/bin/node --import tsx/esm /Users/u/repo/apps/cli/src/bin.ts web --port 3123',
+        ].join('\n'),
+        collectGroupPids: () => [],
+        readIdentity: (pid) => (pid === 7001 ? 'ps:omp-7001' : pid === 7002 ? 'ps:dsh-7002' : undefined),
+        isAliveFn: (pid) => alive.has(pid),
+        killFn: (pid, sig) => {
+          if (sig === 'SIGTERM') {
+            killedPids.push(pid);
+            alive.delete(pid);
+          }
+        },
+        sleepFn: () => {},
+      });
+      expect(outcome).toEqual({ ran: true, killed: 2 });
+      expect(killedPids.sort()).toEqual([7001, 7002]);
+      expect(readManagedChildRecords(registryFile)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

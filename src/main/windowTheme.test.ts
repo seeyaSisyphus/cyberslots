@@ -14,13 +14,32 @@ import type { BrowserWindow } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
 
 import { IPC } from '@shared/ipc';
-import { applyWindowTheme, attachWindowChromeState, usesNativeWindowControls, usesWcoOverlay } from './windowTheme';
+import {
+  applyWindowTheme,
+  attachWindowChromeState,
+  syncNativeThemeSource,
+  usesNativeWindowControls,
+  usesWcoOverlay,
+  watchSystemTheme,
+} from './windowTheme';
+
+const nativeThemeListeners = vi.hoisted(() => new Set<() => void>());
+const nativeThemeStub = vi.hoisted(() => ({
+  shouldUseDarkColors: false,
+  themeSource: 'system' as 'system' | 'light' | 'dark',
+  on: vi.fn((event: string, cb: () => void) => {
+    if (event === 'updated') nativeThemeListeners.add(cb);
+  }),
+  off: vi.fn((event: string, cb: () => void) => {
+    if (event === 'updated') nativeThemeListeners.delete(cb);
+  }),
+}));
 
 // windowTheme 顶层 import { app, nativeTheme } from 'electron'；本用例只用纯函数，
 // 给最小替身满足模块加载（不在模块级调用它们）。
 vi.mock('electron', () => ({
   app: { isPackaged: false, getAppPath: () => '/tmp', getPath: () => '/tmp', on: () => undefined },
-  nativeTheme: { shouldUseDarkColors: false },
+  nativeTheme: nativeThemeStub,
 }));
 
 interface FakeWin {
@@ -92,5 +111,33 @@ describe('窗口控制平台分流（契约 144）', () => {
     applyWindowTheme(win32Win as unknown as BrowserWindow, { mode: 'dark' }, 36, 'win32');
     expect(win32Win.setBackgroundColor).toHaveBeenCalledTimes(1);
     expect(win32Win.setTitleBarOverlay).toHaveBeenCalledWith(expect.objectContaining({ height: 36 }));
+  });
+
+  it('syncNativeThemeSource 映射 system/dark/light/white 到 nativeTheme.themeSource', () => {
+    syncNativeThemeSource('dark');
+    expect(nativeThemeStub.themeSource).toBe('dark');
+    syncNativeThemeSource('light');
+    expect(nativeThemeStub.themeSource).toBe('light');
+    syncNativeThemeSource('white');
+    expect(nativeThemeStub.themeSource).toBe('light');
+    syncNativeThemeSource('system');
+    expect(nativeThemeStub.themeSource).toBe('system');
+  });
+
+  it('watchSystemTheme 监听 nativeTheme updated，深色↔浅色双向切回均回调并支持退订', () => {
+    const received: boolean[] = [];
+    const unsub = watchSystemTheme((dark) => received.push(dark));
+
+    nativeThemeStub.shouldUseDarkColors = true;
+    for (const cb of nativeThemeListeners) cb();
+    nativeThemeStub.shouldUseDarkColors = false;
+    for (const cb of nativeThemeListeners) cb();
+
+    expect(received).toEqual([true, false]);
+
+    unsub();
+    nativeThemeStub.shouldUseDarkColors = true;
+    for (const cb of nativeThemeListeners) cb();
+    expect(received).toEqual([true, false]);
   });
 });

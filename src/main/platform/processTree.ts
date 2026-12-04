@@ -56,12 +56,12 @@ export interface KillTreeOptions {
   group?: boolean;
 }
 
-/** Collect descendant PIDs on macOS using `ps -axo pid=,ppid=`; throws when `ps` fails so callers never equate scan error with empty tree. */
+/** Collect descendant PIDs on macOS using `ps -ax -o pid= -o ppid=`; throws when `ps` fails so callers never equate scan error with empty tree. */
 export function collectDarwinDescendantPids(rootPid: number, psOutput?: string): number[] {
   let stdout = psOutput;
   if (stdout === undefined) {
     const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
-    stdout = execFileSync(psBin, ['-axo', 'pid=,ppid='], {
+    stdout = execFileSync(psBin, ['-ax', '-o', 'pid=', '-o', 'ppid='], {
       encoding: 'utf8',
       timeout: 1_000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -96,7 +96,7 @@ export function collectDarwinDescendantPids(rootPid: number, psOutput?: string):
 export function collectDarwinProcessGroupPids(rootPid: number, psOutput?: string, timeoutMs = 1_000): number[] {
   let stdout = psOutput;
   if (stdout === undefined) {
-    stdout = execFileSync(process.platform === 'darwin' ? '/bin/ps' : 'ps', ['-axo', 'pid=,pgid='], {
+    stdout = execFileSync(process.platform === 'darwin' ? '/bin/ps' : 'ps', ['-ax', '-o', 'pid=', '-o', 'pgid='], {
       encoding: 'utf8',
       timeout: Math.max(1, Math.min(1_000, timeoutMs)),
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -199,8 +199,9 @@ export function killProcessTree(
 
   if (options.group && pid && ports.platform === 'darwin') {
     const readId = ports.readIdentity;
-    const scanned = ports.groupPids ? safeCollectDarwinDescendants(ports.groupPids, pid) : [pid];
-    const members = [...new Set([pid, ...(scanned ?? [])])];
+    const scannedGroup = ports.groupPids ? safeCollectDarwinDescendants(ports.groupPids, pid) ?? [] : [];
+    const scannedDesc = safeCollectDarwinDescendants(ports.descendantPids, pid) ?? [];
+    const members = [...new Set([pid, ...scannedGroup, ...scannedDesc])];
     const identities = new Map<number, string>();
     if (readId) {
       for (const member of members) {
@@ -215,20 +216,24 @@ export function killProcessTree(
       }
     }
     scheduleEscalation(() => {
-      if (target.exitCode === null) target.kill('SIGKILL');
-      if (!readId) return;
-      for (const [member, expected] of identities) {
-        if (readId(member) !== expected) continue;
-        if (member === pid && target.exitCode === null) target.kill('SIGKILL');
-        else if (member !== pid) {
-          try { ports.signal(member, 'SIGKILL'); } catch { /* already exited */ }
-        }
+      if (!readId) {
+        if (target.exitCode === null) target.kill('SIGKILL');
+        return;
       }
-      const rootIdentity = identities.get(pid);
-      if (!rootIdentity || readId(pid) !== rootIdentity) return;
-      const rescanned = ports.groupPids ? safeCollectDarwinDescendants(ports.groupPids, pid) ?? [] : [];
-      for (const member of rescanned) {
-        if (identities.has(member)) continue;
+      const rootExpected = identities.get(pid);
+      if (target.exitCode === null && (!rootExpected || readId(pid) === rootExpected)) {
+        target.kill('SIGKILL');
+      }
+      for (const [member, expected] of identities) {
+        if (member === pid) continue;
+        if (readId(member) !== expected) continue;
+        try { ports.signal(member, 'SIGKILL'); } catch { /* already exited */ }
+      }
+      if (!rootExpected || readId(pid) !== rootExpected) return;
+      const rescannedGroup = ports.groupPids ? safeCollectDarwinDescendants(ports.groupPids, pid) ?? [] : [];
+      const rescannedDesc = safeCollectDarwinDescendants(ports.descendantPids, pid) ?? [];
+      for (const member of new Set([...rescannedGroup, ...rescannedDesc])) {
+        if (member === pid || identities.has(member)) continue;
         const current = readId(member);
         if (!current || current.startsWith('zombie:')) continue;
         try { ports.signal(member, 'SIGKILL'); } catch { /* already exited */ }

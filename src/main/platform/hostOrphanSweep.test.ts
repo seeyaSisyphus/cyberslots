@@ -16,6 +16,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   defaultHostOrphanSweepPorts,
+  parseDarwinHostPsRows,
+  parseLsofCwdOutput,
   planHostOrphanSweep,
   runStartupHostOrphanSweep,
   sweepHostOrphans,
@@ -266,8 +268,8 @@ function sweep(
 }
 
 describe('孤儿宿主清扫执行', () => {
-  it('非 Linux → ran:false / unsupported，且一个信号都不发', async () => {
-    const h = harness({ processes: [proc({ pid: 200, pgid: 700 })], platform: 'darwin' });
+  it('非 Linux/macOS（如 win32）→ ran:false / unsupported，且一个信号都不发', async () => {
+    const h = harness({ processes: [proc({ pid: 200, pgid: 700 })], platform: 'win32' });
     await expect(sweep(h)).resolves.toEqual({
       ran: false,
       reason: 'unsupported',
@@ -279,6 +281,130 @@ describe('孤儿宿主清扫执行', () => {
     });
     expect(h.listPids).not.toHaveBeenCalled();
     expect(h.terminate).not.toHaveBeenCalled();
+  });
+
+  it('macOS：清扫台账内孤儿 + userData cwd 正向证明的未登记 opencode，绝不误杀外部/终端/未登记 kimi', async () => {
+    const { kimiHome, userData } = tempPaths();
+    const alivePids = new Set([201, 202, 203, 204, 205, 206, 300]);
+    const terminate = vi.fn(async (pid: number) => {
+      alivePids.delete(pid);
+    });
+    const pruned: string[] = [];
+    const logs: Array<{ scope: string; msg: string; data?: Record<string, unknown> }> = [];
+    const psOut = [
+      '  201    1  201  501 ?? S  /Users/u/.local/node/lib/node_modules/@opencode/cli/bin/opencode.exe serve --hostname 127.0.0.1 --port 4001',
+      '  202    1  202  501 ?? S  /Users/u/.local/node/bin/kimi web --no-open --log-level error',
+      '  203    1  203  501 ?? S  /Users/u/.local/node/lib/node_modules/@opencode/cli/bin/opencode.exe serve --hostname 127.0.0.1 --port 4002',
+      '  204    1  204  501 ?? S  /Users/u/.local/node/lib/node_modules/@opencode/cli/bin/opencode.exe serve --hostname 127.0.0.1 --port 4003',
+      '  205    1  205  501 ttys001 S /Users/u/.local/node/lib/node_modules/@opencode/cli/bin/opencode.exe serve --hostname 127.0.0.1 --port 4004',
+      '  206    1  206  501 ?? S  /Users/u/.local/node/bin/kimi web --no-open --log-level error',
+      '  300    1  300  501 ?? S  /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+    ].join('\n');
+
+    expect(parseDarwinHostPsRows(psOut)).toHaveLength(7);
+    expect(parseLsofCwdOutput('p203\nfcwd\nn/Users/u/Library/Application Support/CyberSlots\n')).toBe(
+      '/Users/u/Library/Application Support/CyberSlots',
+    );
+
+    const ids = new Map<number, string>([
+      [201, 'ps:Thu Dec 3 20:00:00 2026'],
+      [202, 'ps:Thu Dec 3 20:01:00 2026'],
+      [203, 'ps:Thu Dec 3 20:02:00 2026'],
+      [204, 'ps:Thu Dec 3 20:03:00 2026'],
+      [205, 'ps:Thu Dec 3 20:04:00 2026'],
+      [206, 'ps:Thu Dec 3 20:05:00 2026'],
+      [300, 'ps:Thu Dec 3 21:00:00 2026'],
+    ]);
+
+    const result = await sweepHostOrphans({
+      kimiHomes: [kimiHome],
+      opencodeCwd: userData,
+      ports: {
+        platform: 'darwin',
+        selfUid: 501,
+        readDarwinPs: async () => psOut,
+        readDarwinCwd: async (pid) => (pid === 203 ? userData : '/Users/u/other-project'),
+        readManagedRecords: () => [
+          {
+            pid: 201,
+            ppid: 90,
+            parentIdentity: 'ps:dead-90',
+            childIdentity: 'ps:Thu Dec 3 20:00:00 2026',
+            pathHint: 'opencode',
+            kind: 'opencode-serve',
+            createdAt: 1,
+          },
+          {
+            pid: 202,
+            ppid: 300,
+            parentIdentity: 'ps:Thu Dec 3 21:00:00 2026',
+            childIdentity: 'ps:Thu Dec 3 20:01:00 2026',
+            pathHint: 'kimi',
+            kind: 'kap-server',
+            createdAt: 2,
+          },
+        ],
+        pruneManagedRecords: (keys) => {
+          for (const k of keys) pruned.push(k);
+        },
+        identity: async (pid) => ids.get(pid),
+        alive: (pid) => alivePids.has(pid),
+        terminate,
+        sleep: async () => {},
+      },
+      log: {
+        info: (scope, msg, data) => logs.push({ scope, msg, data }),
+        warn: (scope, msg, data) => logs.push({ scope, msg, data }),
+      },
+    });
+
+    expect(result).toMatchObject({ ran: true, scanned: 7, candidates: 2, killed: 2, blocked: 0 });
+    expect(terminate.mock.calls.map((c) => c[0]).sort()).toEqual([201, 203]);
+    expect(pruned).toEqual(['201:ps:Thu Dec 3 20:00:00 2026']);
+    expect(alivePids.has(202)).toBe(true);
+    expect(alivePids.has(204)).toBe(true);
+    expect(alivePids.has(205)).toBe(true);
+    expect(alivePids.has(206)).toBe(true);
+  });
+
+  it('macOS：台账内自定义 cliPath 孤儿即使命令不含 pathHint 子串，凭 lstart 正向匹配仍照常清扫', async () => {
+    const { kimiHome, userData } = tempPaths();
+    const alivePids = new Set([211]);
+    const terminate = vi.fn(async (pid: number) => {
+      alivePids.delete(pid);
+    });
+    const pruned: string[] = [];
+    const result = await sweepHostOrphans({
+      kimiHomes: [kimiHome],
+      opencodeCwd: userData,
+      ports: {
+        platform: 'darwin',
+        selfUid: 501,
+        readDarwinPs: async () => '  211    1  211  501 ?? S  /Users/u/bin/custom-oc-wrapper serve --port 4010\n',
+        readDarwinCwd: async () => undefined,
+        readManagedRecords: () => [
+          {
+            pid: 211,
+            ppid: 90,
+            parentIdentity: 'ps:dead-90',
+            childIdentity: 'ps:Thu Dec 3 20:10:00 2026',
+            pathHint: 'opencode',
+            kind: 'opencode-serve',
+            createdAt: 1,
+          },
+        ],
+        pruneManagedRecords: (keys) => {
+          for (const k of keys) pruned.push(k);
+        },
+        identity: async (pid) => (pid === 211 ? 'ps:Thu Dec 3 20:10:00 2026' : undefined),
+        alive: (pid) => alivePids.has(pid),
+        terminate,
+        sleep: async () => {},
+      },
+      log: { info: () => {}, warn: () => {} },
+    });
+    expect(result).toMatchObject({ ran: true, candidates: 1, killed: 1, blocked: 0 });
+    expect(pruned).toEqual(['211:ps:Thu Dec 3 20:10:00 2026']);
   });
 
   it('真实形态 → 单杀成功，日志只带白名单字段', async () => {

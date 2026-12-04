@@ -20,6 +20,12 @@ import type { BrowserUseMode } from '@shared/types';
 import { L } from '../i18n';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
+import {
+  getManagedChildrenRegistryPath,
+  initManagedChildrenRegistry,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../platform/processOwnership';
 import { findFreePort, waitForDevtools } from './browserHostUtils';
 import { resolveChromePath } from './chromePaths';
 import type { BrowserHostLike } from './hostTypes';
@@ -106,6 +112,10 @@ export class BrowserHost implements BrowserHostLike {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     this.child = child;
+    if (child.pid && process.platform === 'darwin') {
+      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+      registerDarwinManagedChild({ pid: child.pid, pathHint: 'browser-profile', kind: 'browser-chrome' });
+    }
     log.info('browser.host', 'chrome spawned', { exe, port, pid: child.pid, profileDir });
 
     let stderrTail = '';
@@ -114,6 +124,7 @@ export class BrowserHost implements BrowserHostLike {
       stderrTail = (stderrTail + d).slice(-2000);
     });
     child.once('exit', (code) => {
+      if (child.pid) unregisterDarwinManagedChild(child.pid);
       log.warn('browser.host', 'chrome exited', { code, port: this.debugPort });
       // exitHook 必须在身份判断**内**：旧子进程迟到的 exit 事件不得清掉新一代宿主
       // 的连接/会话桶（syncHost 换宿主后旧进程才死是常态，红队 B2/A7）。
@@ -124,6 +135,7 @@ export class BrowserHost implements BrowserHostLike {
       }
     });
     child.once('error', (err) => {
+      if (child.pid) unregisterDarwinManagedChild(child.pid);
       log.error('browser.host', 'chrome spawn failed', { exe }, err);
     });
 

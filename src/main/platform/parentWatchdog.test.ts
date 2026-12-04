@@ -12,7 +12,11 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
 
-import { spawnParentWatchdog } from './parentWatchdog';
+import {
+  DARWIN_REGISTRY_WATCHDOG_SCRIPT,
+  PARENT_WATCHDOG_SCRIPT,
+  spawnParentWatchdog,
+} from './parentWatchdog';
 import { alive, identity } from './processIdentity';
 
 /** 真进程用例预算；满载下 spawn + 信号往返可能顶到十几秒（契约 417）。 */
@@ -197,6 +201,54 @@ describe('父进程看门狗', () => {
           try { process.kill(-server.pid!, 'SIGKILL'); } catch { server.kill('SIGKILL'); }
           await once(server, 'exit');
         }
+      }
+    },
+    PROCESS_TIMEOUT_MS,
+  );
+
+  it('macOS BSD ps 必须拆成多个 -o 参数（禁止逗号拼接 = 导致后续列被吞作表头），且支持 EPERM、僵尸根后代清理与 retire-clean', () => {
+    for (const script of [PARENT_WATCHDOG_SCRIPT, DARWIN_REGISTRY_WATCHDOG_SCRIPT]) {
+      expect(script).not.toMatch(/-o['"],\s*['"][^'"]*=,[^'"]*=/);
+      expect(script).not.toContain('lstart=,stat=');
+      expect(script).toContain("'-o', 'lstart=', '-o', 'stat='");
+      expect(script).toContain("code === 'EPERM'");
+    }
+    expect(PARENT_WATCHDOG_SCRIPT).toContain("!cur.startsWith('zombie:')");
+    // refreshDarwinGroup 也必须允许僵尸 serverPid 刷新组内成员，不能再用 !identityMatches() 提前返回。
+    const refreshBlock = PARENT_WATCHDOG_SCRIPT.slice(
+      PARENT_WATCHDOG_SCRIPT.indexOf('const refreshDarwinGroup'),
+      PARENT_WATCHDOG_SCRIPT.indexOf('if (serverIdentity) darwinGroupIdentities.set'),
+    );
+    expect(refreshBlock).not.toContain('identityMatches()');
+    expect(refreshBlock).toContain("!cur.startsWith('zombie:')");
+    expect(DARWIN_REGISTRY_WATCHDOG_SCRIPT).toContain('retire-clean');
+  });
+
+  it(
+    'DARWIN_REGISTRY_WATCHDOG_SCRIPT 可被真实 Node 执行，收到 retire-clean 后零信号干净退出',
+    async () => {
+      const wd = spawn(
+        process.execPath,
+        ['-e', DARWIN_REGISTRY_WATCHDOG_SCRIPT, String(process.pid), 'ps:test-owner', '/nonexistent/reg.json'],
+        {
+          stdio: ['pipe', 'ignore', 'pipe'],
+          windowsHide: true,
+        },
+      );
+      let stderr = '';
+      wd.stderr?.on('data', (c) => {
+        stderr += String(c);
+      });
+      const exited = once(wd, 'exit');
+      try {
+        wd.stdin!.write('retire-clean\n');
+        wd.stdin!.end();
+        const [code, signal] = (await exited) as [number | null, NodeJS.Signals | null];
+        expect(stderr).toBe('');
+        expect(code).toBe(0);
+        expect(signal).toBeNull();
+      } finally {
+        if (wd.exitCode === null && wd.signalCode === null) wd.kill('SIGKILL');
       }
     },
     PROCESS_TIMEOUT_MS,

@@ -8,14 +8,13 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse as tomlParse } from 'smol-toml';
 
 import type { McpImportResult } from '@shared/ipc';
 import type { McpServerEntry, McpTransport } from '@shared/types';
 import { validateMcpEntry } from '@shared/extensionRegistry';
-import { codexHomeDir } from '../config/engineConfigs';
+import { claudeStateFile, codexHomeDir } from '../config/engineConfigs';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 
@@ -56,7 +55,7 @@ const MCP_IMPORT_SPECS: Record<ImportSourceEngine, { file: () => string; extract
     extractTable: (raw) => (tomlParse(raw) as Record<string, unknown>).mcp_servers,
   },
   claude: {
-    file: () => join(homedir(), '.claude.json'),
+    file: () => claudeStateFile(),
     extractTable: (raw) => (JSON.parse(raw) as Record<string, unknown>).mcpServers,
   },
 };

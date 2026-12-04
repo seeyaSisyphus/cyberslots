@@ -4,13 +4,12 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 import { parse as tomlParse } from 'smol-toml';
 
-import { codexHomeDir } from '../config/engineConfigs';
+import { claudeStateFile, codexHomeDir } from '../config/engineConfigs';
 import { writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
 import { pathKeyOf } from '../util/pathFlavor';
 
@@ -44,10 +43,7 @@ function parseCodexProjectHeader(line: string): string | undefined {
 }
 
 function claudeConfigFile(): string {
-  const dir = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude');
-  const legacy = join(dir, '.config.json');
-  if (existsSync(legacy)) return legacy;
-  return process.env.CLAUDE_CONFIG_DIR ? join(dir, '.claude.json') : join(homedir(), '.claude.json');
+  return claudeStateFile();
 }
 
 export async function codexTrusted(cwd: string): Promise<boolean | undefined> {

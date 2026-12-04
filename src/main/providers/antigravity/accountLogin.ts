@@ -16,6 +16,11 @@ import {
 } from '../../engine/antigravity/resolveAntigravity';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import {
+  managedChildPathHint,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 
 export function authorizationCodeFromInput(input: unknown): string {
   if (typeof input !== 'string') {
@@ -136,6 +141,14 @@ export function startAntigravityLogin(options: {
     loginEnv.cleanup();
     throw error;
   }
+  const childPid = child.pid;
+  if (childPid && process.platform === 'darwin') {
+    registerDarwinManagedChild({
+      pid: childPid,
+      pathHint: managedChildPathHint(spec.command, spec.args, 'agy'),
+      kind: 'antigravity-login',
+    });
+  }
   const state: AntigravityLoginView = { status: 'starting' };
   log.info('engine.antigravity', 'login process spawned', { slot: options.account.slot, pid: child.pid });
   let output = '';
@@ -175,6 +188,7 @@ export function startAntigravityLogin(options: {
     onOutput(chunk);
   });
   const finish = (error?: Error): void => {
+    if (childPid) unregisterDarwinManagedChild(childPid);
     if (finished) return;
     finished = true;
     clearTimeout(readyTimer);
@@ -199,6 +213,9 @@ export function startAntigravityLogin(options: {
     });
   };
   child.once('error', (error) => finish(error));
+  child.once('exit', () => {
+    if (childPid) unregisterDarwinManagedChild(childPid);
+  });
   child.once('close', (code) => {
     if (code === 0) finish();
     else {

@@ -64,13 +64,16 @@ afterEach(() => {
 });
 
 describe('defaultSkillTargetDir', () => {
-  it('五个目标严格按目录表解析', () => {
+  it('五个目标严格按目录表解析，并支持自定义 claudeHome（CLAUDE_CONFIG_DIR）', () => {
     const r = defaultSkillTargetDir('/home/u', '/home/u/.codex', '/home/u/.kimi-code');
     expect(r('codex')).toBe(join('/home/u/.codex', 'skills'));
     expect(r('kimi')).toBe(join('/home/u/.kimi-code', 'skills'));
     expect(r('claude')).toBe(join('/home/u', '.claude', 'skills'));
     expect(r('opencode')).toBe(join('/home/u', '.config', 'opencode', 'skills'));
     expect(r('generic')).toBe(join('/home/u', '.agents', 'skills'));
+
+    const custom = defaultSkillTargetDir('/home/u', '/home/u/.codex', '/home/u/.kimi-code', '/custom/claude-dir');
+    expect(custom('claude')).toBe(join('/custom/claude-dir', 'skills'));
   });
 });
 

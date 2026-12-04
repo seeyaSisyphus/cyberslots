@@ -101,6 +101,9 @@ export class PetBubbleWindow {
   /** 同步主窗口主题到气泡页面（若气泡窗已预热或打开，实时下发）。 */
   setTheme(mode: ResolvedMode): void {
     this.currentTheme = mode;
+    if (this.currentPayload) {
+      this.currentPayload = { ...this.currentPayload, theme: mode };
+    }
     if (this.win && !this.win.isDestroyed()) {
       this.win.webContents.send('pet:bubble-theme', mode);
     }
@@ -377,7 +380,7 @@ export class PetBubbleWindow {
           const { arrow, arrowOffset } = this.calculatePosition(petBounds, targetH);
           this.win.webContents.send(IPC.petBubbleShow, {
             ...this.currentPayload,
-            theme: this.currentPayload.theme ?? this.resolvedTheme(),
+            theme: this.resolvedTheme(),
             arrow,
             arrowOffset,
           });

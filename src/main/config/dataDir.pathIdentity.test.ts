@@ -31,10 +31,13 @@ vi.mock('../log/logger', () => ({
 
 import {
   defaultDataDir,
+  getDataDirStatus,
   inspectDataDir,
+  logDataDirResolution,
   migrateDataDir,
   processPendingOldDataDir,
   readPointerWithSource,
+  resolveUserDataDir,
   scheduleOldDataDirRemoval,
   setDataDir,
 } from './dataDir';
@@ -110,14 +113,39 @@ describe('dataDir 临时目录判定', () => {
     }
   });
 
-  it('darwin 打包态拒绝把主指针设为 tmpdir 或其子目录，避免污染全局锚点', () => {
+  it('darwin 打包态拒绝把主指针设为 tmpdir 或 /tmp 及其子目录，避免跨 $TMPDIR 环境首次生效重启回落', () => {
     const savedPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
     process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
     try {
       expect(() => setDataDir(tmpdir())).toThrow(/临时目录/u);
       expect(() => setDataDir(join(tmpdir(), 'cs-mac-sub'))).toThrow(/临时目录/u);
+      expect(() => setDataDir('/tmp/cs-mac-tmp')).toThrow(/临时目录/u);
+      expect(() => setDataDir('/private/tmp/cs-mac-tmp')).toThrow(/临时目录/u);
+      expect(() => setDataDir('/var/tmp/cs-mac-vartmp')).toThrow(/临时目录/u);
+      expect(() => setDataDir('/private/var/tmp/cs-mac-vartmp')).toThrow(/临时目录/u);
+      expect(() => setDataDir('/var/folders/ab/cdef1234/T/cs-mac-tmp')).toThrow(/临时目录/u);
+      expect(() => setDataDir('/private/var/folders/ab/cdef1234/T/cs-mac-tmp')).toThrow(/临时目录/u);
       expect(fallbackDataDir()).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
+  it('darwin 打包态 inspectDataDir 与 migrateDataDir 在复制/修改仓库前先拒绝临时目录', async () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    try {
+      const tempTarget = join(tmpdir(), `cs-mac-preflight-${Date.now()}`);
+      const inspected = await inspectDataDir(tempTarget);
+      expect(inspected.writable).toBe(false);
+      expect(inspected.writeError).toMatch(/临时目录/u);
+      expect(existsSync(tempTarget)).toBe(false);
+
+      writeFileSync(join(state.userData, 'settings.json'), '{"themeMode":"dark"}', 'utf8');
+      await expect(migrateDataDir(tempTarget)).rejects.toThrow(/临时目录/u);
+      expect(existsSync(tempTarget)).toBe(false);
     } finally {
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
     }
@@ -136,7 +164,7 @@ describe('dataDir 临时目录判定', () => {
     }
   });
 
-  it('darwin 启动时忽略旧版本遗留的临时目录指针及其符号链接别名', () => {
+  it('darwin 启动时忽略旧版本遗留的临时目录指针及其符号链接别名', async () => {
     const savedPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
     process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
@@ -148,6 +176,22 @@ describe('dataDir 临时目录判定', () => {
       symlinkSync(tmpdir(), alias, 'dir');
       writeFileSync(fallbackFile(), JSON.stringify({ dataDir: join(alias, 'stale-data') }), 'utf8');
       expect(readPointerWithSource()).toEqual({ source: 'default' });
+      // resolveUserDataDir 在 initLogger 前不直打 warn，记账后由 logDataDirResolution 统一吐出 ignoredTempDir。
+      resolveUserDataDir();
+      const { log } = await import('../log/logger');
+      vi.mocked(log.warn).mockClear();
+      vi.mocked(log.info).mockClear();
+      logDataDirResolution();
+      expect(log.warn).toHaveBeenCalledWith(
+        'app.startup',
+        'temp dir pointer ignored as stale global anchor',
+        expect.objectContaining({ dir: join(alias, 'stale-data') }),
+      );
+      expect(log.info).toHaveBeenCalledWith(
+        'app.startup',
+        'data dir resolved',
+        expect.objectContaining({ source: 'default', ignoredTempDir: join(alias, 'stale-data') }),
+      );
     } finally {
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
     }
@@ -183,6 +227,8 @@ describe('dataDir 临时目录判定', () => {
       const { shell } = await import('electron');
       vi.mocked(shell.trashItem).mockRejectedValueOnce(new Error('EACCES mock trash failure'));
       scheduleOldDataDirRemoval(defDir);
+      // 模拟重启后从新目录 target 启动。
+      state.userData = target;
       await processPendingOldDataDir();
       expect(existsSync(join(target, 'pending-remove.json'))).toBe(true);
       expect(fallbackDataDir()).toBe(target);
@@ -196,6 +242,77 @@ describe('dataDir 临时目录判定', () => {
     } finally {
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
     }
+  });
+
+  it('损坏或纯文本 data-path.json：记录诊断告警、Win/Linux 穿透兜底，显式置空不穿透；getDataDirStatus 正确识别自定义目录', async () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      const fallbackTarget = join(state.base, 'fallback-data');
+      mkdirSync(fallbackTarget, { recursive: true });
+      mkdirSync(dirname(fallbackFile()), { recursive: true });
+      writeFileSync(fallbackFile(), JSON.stringify({ dataDir: fallbackTarget }), 'utf8');
+
+      const besideFile = join(state.execDir, 'data-path.json');
+      // 损坏/纯文本 exe 旁指针应穿透读兜底并记录 pointerError
+      writeFileSync(besideFile, '/plain/text/not-json', 'utf8');
+      expect(readPointerWithSource()).toEqual({ dir: fallbackTarget, source: 'fallback' });
+      resolveUserDataDir();
+      const { log } = await import('../log/logger');
+      vi.mocked(log.warn).mockClear();
+      logDataDirResolution();
+      expect(log.warn).toHaveBeenCalledWith(
+        'app.startup',
+        'invalid data path pointer ignored',
+        expect.objectContaining({ error: expect.stringContaining('invalid JSON') }),
+      );
+
+      // 显式置空 {"dataDir": ""} 视为用户恢复默认，不穿透兜底
+      writeFileSync(besideFile, JSON.stringify({ dataDir: '' }), 'utf8');
+      expect(readPointerWithSource()).toEqual({ source: 'default' });
+
+      // 重启进入自定义目录后，getDataDirStatus 必须报告 isCustom=true（不锁死「恢复默认」按钮）
+      state.userData = fallbackTarget;
+      writeFileSync(besideFile, JSON.stringify({ dataDir: fallbackTarget }), 'utf8');
+      expect(getDataDirStatus()).toMatchObject({
+        current: fallbackTarget,
+        pointer: fallbackTarget,
+        isCustom: true,
+        needsRestart: false,
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
+  it('processPendingOldDataDir：隔离模式直接跳过，且绝不删除当前运行中的 userData', async () => {
+    const defDir = defaultDataDir();
+    mkdirSync(defDir, { recursive: true });
+    writeFileSync(join(defDir, 'settings.json'), '{}', 'utf8');
+    const customDir = join(state.base, 'custom-active');
+    mkdirSync(customDir, { recursive: true });
+    setDataDir(customDir);
+    scheduleOldDataDirRemoval(defDir);
+    state.userData = customDir;
+
+    // 1) CS_USER_DATA_DIR 隔离运行必须跳过清理
+    const prevEnv = process.env.CS_USER_DATA_DIR;
+    process.env.CS_USER_DATA_DIR = join(state.base, 'isolated-smoke');
+    try {
+      await processPendingOldDataDir();
+      expect(existsSync(join(defDir, 'settings.json'))).toBe(true);
+      expect(existsSync(join(customDir, 'pending-remove.json'))).toBe(true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.CS_USER_DATA_DIR;
+      else process.env.CS_USER_DATA_DIR = prevEnv;
+    }
+
+    // 2) 若当前活跃 userData 恰好等于待删路径（如回落默认目录），必须拒绝删除并清掉陈旧标记
+    state.userData = defDir;
+    writeFileSync(join(defDir, 'pending-remove.json'), JSON.stringify({ removeOld: defDir }), 'utf8');
+    await processPendingOldDataDir();
+    expect(existsSync(join(defDir, 'settings.json'))).toBe(true);
+    expect(existsSync(join(defDir, 'pending-remove.json'))).toBe(false);
   });
 
   it('符号链接别名与其尚未落盘的子目录会被识别为当前/嵌套目录并被迁移拒绝', async () => {

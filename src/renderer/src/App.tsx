@@ -48,16 +48,59 @@ import ConfirmActionDialog from './components/ConfirmActionDialog';
 import LayerRoot from './layers/LayerRoot';
 import { anyOverlayOpen } from './layers/layerStore';
 
-/** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
-function useResolvedMode(mode: ThemeMode): ResolvedMode {
-  const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
+/**
+ * system 模式按 OS 明暗实时解析。
+ * 在 Electron 桌面环境中以主进程 nativeTheme（systemThemeGet + onSystemThemeChanged）为唯一权威，
+ * 避免 macOS Chromium 的 matchMedia 卡滞或异步 MediaQueryListEvent 与主进程推送竞态；
+ * 仅在非桌面单测/无 preload 环境回退到 matchMedia。
+ */
+function useResolvedMode(mode: ThemeMode | undefined): { mode: ResolvedMode; ready: boolean } {
+  const hasNativeTheme = typeof window.cyberslots?.onSystemThemeChanged === 'function';
+  const hasNativePull = typeof window.cyberslots?.systemThemeGet === 'function';
+  const [systemDark, setSystemDark] = useState<boolean | null>(() => {
+    if (hasNativeTheme && hasNativePull) return null;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+
   useEffect(() => {
+    if (hasNativeTheme) {
+      return window.cyberslots.onSystemThemeChanged((dark) => setSystemDark(dark));
+    }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = (e: MediaQueryListEvent): void => setSystemDark(e.matches);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, []);
-  return mode === 'system' ? (systemDark ? 'dark' : 'light') : mode;
+  }, [hasNativeTheme]);
+
+  useEffect(() => {
+    if (mode !== 'system' || !hasNativePull) return;
+    let cancelled = false;
+    void window.cyberslots
+      .systemThemeGet()
+      .then((dark) => {
+        if (!cancelled && typeof dark === 'boolean') setSystemDark(dark);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSystemDark((cur) => cur ?? window.matchMedia('(prefers-color-scheme: dark)').matches);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, hasNativePull]);
+
+  if (!mode) return { mode: 'light', ready: false };
+  if (mode !== 'system') return { mode, ready: true };
+  if (systemDark !== null) return { mode: systemDark ? 'dark' : 'light', ready: true };
+  const initialDom = document.documentElement.dataset.mode;
+  const fallback: ResolvedMode =
+    initialDom === 'dark' || initialDom === 'light' || initialDom === 'white'
+      ? initialDom
+      : window.matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+  return { mode: fallback, ready: !hasNativePull };
 }
 
 /** 任务栏角标：待处理数（awaiting/error 会话 + 等人工处理的赛马宿主）画成红圈白字 overlay。 */
@@ -120,7 +163,7 @@ export default function App(): JSX.Element {
     return !!id && !!s.webViews[id]?.popped;
   });
   const themeMode = useChatStore((s) => s.settings?.themeMode);
-  const mode = useResolvedMode(themeMode ?? 'light');
+  const { mode, ready: themeReady } = useResolvedMode(themeMode);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useChatStore((s) => s.toggleSidebar);
   // 侧栏可拖拽调宽：宽度真源在 sidebarLayoutStore（localStorage cs.sidebarWidth 持久化），
@@ -258,18 +301,18 @@ export default function App(): JSX.Element {
   // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层
   // （WorkspaceDialog 等）也能继承 CSS 变量；未加载完成前走 CSS :root 回退。
   useEffect(() => {
-    if (!themeMode) return;
+    if (!themeMode || !themeReady) return;
     document.documentElement.dataset.mode = mode;
-  }, [themeMode, mode]);
+  }, [themeMode, themeReady, mode]);
 
   // 已解析外观推送主进程 → 原生标题栏/窗口底色同步（含 OS 明暗切换）；
-  // 设置未加载完成前不推，避免默认值盖掉建窗时从配置文件读到的正确配色。
+  // 设置或 system 模式的权威主进程主题尚未对账前不推，避免陈旧 matchMedia 反向覆盖。
   useEffect(() => {
-    if (!themeMode) return;
+    if (!themeMode || !themeReady) return;
     void window.cyberslots.themeSync({ mode });
     // 内置浏览器 view 背景等主题联动（当前为预留契约，附录 E/P2）。
     void window.cyberslots.webThemeSync(mode).catch(() => undefined);
-  }, [themeMode, mode]);
+  }, [themeMode, themeReady, mode]);
 
   // 内置浏览器会话对账：删除/归档/root 变更的会话 → 主进程销毁对应 view（§5.4）。
   const sessions = useChatStore((s) => s.sessions);

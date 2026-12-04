@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, ExternalFolderDelivery, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, OpencodeCatalog, OpencodeIntegrationsSnapshot, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotation, WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
@@ -203,6 +203,7 @@ const api: CyberSlotsApi = {
   settingsGet: () => ipcRenderer.invoke(IPC.settingsGet),
   settingsSet: (patch) => ipcRenderer.invoke(IPC.settingsSet, patch),
   dataDirGet: () => ipcRenderer.invoke(IPC.dataDirGet),
+  dataDirStatus: () => ipcRenderer.invoke(IPC.dataDirStatus),
   dataDirSet: (path) => ipcRenderer.invoke(IPC.dataDirSet, path),
   dataDirInspect: (path) => ipcRenderer.invoke(IPC.dataDirInspect, path),
   dataDirMigrateCheck: () => ipcRenderer.invoke(IPC.dataDirMigrateCheck),
@@ -297,6 +298,17 @@ const api: CyberSlotsApi = {
     return () => ipcRenderer.removeListener(IPC.engineCliUpdateProgress, wrapped);
   },
   opencodeCatalogGet: (force) => ipcRenderer.invoke(IPC.opencodeCatalogGet, force),
+  onOpencodeCatalogUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, catalog: OpencodeCatalog): void => listener(catalog);
+    ipcRenderer.on(IPC.opencodeCatalogUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.opencodeCatalogUpdated, wrapped);
+  },
+  opencodeIntegrationsGet: (refresh) => ipcRenderer.invoke(IPC.opencodeIntegrationsGet, refresh),
+  onOpencodeIntegrationsUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, snapshot: OpencodeIntegrationsSnapshot): void => listener(snapshot);
+    ipcRenderer.on(IPC.opencodeIntegrationsUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.opencodeIntegrationsUpdated, wrapped);
+  },
   ompCatalogGet: (force) => ipcRenderer.invoke(IPC.ompCatalogGet, force),
   dshCatalogGet: (force) => ipcRenderer.invoke(IPC.dshCatalogGet, force),
   piCatalogGet: (force) => ipcRenderer.invoke(IPC.piCatalogGet, force),
@@ -329,6 +341,12 @@ const api: CyberSlotsApi = {
   },
   ompQuota: (force) => ipcRenderer.invoke(IPC.ompQuota, force),
   themeSync: (appearance) => ipcRenderer.invoke(IPC.themeSync, appearance),
+  systemThemeGet: () => ipcRenderer.invoke(IPC.systemThemeGet),
+  onSystemThemeChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, dark: boolean): void => listener(dark);
+    ipcRenderer.on(IPC.systemThemeChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.systemThemeChanged, wrapped);
+  },
   badgeSet: (dataUrl, description) => ipcRenderer.invoke(IPC.badgeSet, dataUrl, description),
   cronList: () => ipcRenderer.invoke(IPC.cronList),
   cronSave: (task) => ipcRenderer.invoke(IPC.cronSave, task),

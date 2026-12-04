@@ -7,10 +7,10 @@ import { IPC } from '@shared/ipc';
 import { isRaceActive } from '@shared/race';
 import type { SettingsWritePatch } from '@shared/remote';
 import type { WindowAppearance } from '@shared/types';
-import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from '../config/dataDir';
+import { getDataDirStatus, inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from '../config/dataDir';
 import { L } from '../i18n';
 import { log, logDir, setLogRetentionDays, sweepOldShards, writeRendererLogs } from '../log/logger';
-import { notificationCenter } from '../notify/NotificationCenter';
+import { notificationCenter, syncNotificationPopupTheme } from '../notify/NotificationCenter';
 import { loginItemStatus, setLoginItemEnabled } from '../platform/autostart';
 import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenuStatus } from '../platform/contextMenu';
 import { explainScript } from '../scriptExplain';
@@ -19,7 +19,7 @@ import { generateTitle } from '../titleGen';
 import { setPricingExcluded, setUserPricing } from '../usage/pricing';
 import { handleIpc as handle } from '../util/ipcHandle';
 import { clampZoom, setZoomFactor } from '../windowState';
-import { applyWindowTheme } from '../windowTheme';
+import { applyWindowTheme, resolveMode } from '../windowTheme';
 import type { IpcRegisterContext } from './types';
 
 export function registerSystemIpc({
@@ -67,9 +67,10 @@ export function registerSystemIpc({
     broadcastSettings?.(next, before);
     return next;
   });
-  // 数据目录：get 返回本次启动生效目录；set 写指针文件（'' = 恢复默认），
+  // 数据目录：get 返回本次启动生效目录；status 返回含默认/指针/重启态的完整状态；set 写指针文件（'' = 恢复默认），
   // 目录不存在由主进程在下次启动时自动创建。
   handle(IPC.dataDirGet, () => app.getPath('userData'));
+  handle(IPC.dataDirStatus, () => getDataDirStatus());
   handle(IPC.dataDirSet, (_e, path: string) => setDataDir(path));
   // 迁移：inspect 预览目标（路径/非空警告）；migrate-check 前置闸口
   //（运行中会话/赛马/定时任务 → 渲染层提示先停止再迁移，主进程 migrate 同样拒绝）；
@@ -171,10 +172,18 @@ export function registerSystemIpc({
     explainScript(settings.get().titleGen, params, directUsage),
   );
 
+  handle(IPC.systemThemeGet, () => resolveMode(settings.get().themeMode) === 'dark');
+
   handle(IPC.themeSync, (e, appearance: WindowAppearance) => {
+    // system 模式下以主进程 nativeTheme 为唯一权威，防止崩溃重载时陈旧 matchMedia 反向覆盖原生窗口/气泡/通知。
+    const effective: WindowAppearance =
+      settings.get().themeMode === 'system'
+        ? { ...appearance, mode: resolveMode('system') }
+        : appearance;
     const win = BrowserWindow.fromWebContents(e.sender);
-    if (win) applyWindowTheme(win, appearance);
-    pet?.setTheme(appearance.mode);
+    if (win) applyWindowTheme(win, effective);
+    pet?.setTheme(effective.mode);
+    syncNotificationPopupTheme(effective.mode);
   });
 
   // 任务栏/Dock 角标：Windows 用 overlay icon，macOS 用 app.dock.setBadge，null = 清除。

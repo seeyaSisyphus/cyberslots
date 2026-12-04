@@ -41,10 +41,15 @@ export type SkillProjectionOutcome =
 /** 默认目标目录表（方案硬性规定；omp 聚合引擎无本引擎目录，不开放）：
  *  codex → codexHome/skills（~/.codex/skills）
  *  kimi → kimiHome/skills（~/.kimi-code/skills）
- *  claude → ~/.claude/skills
+ *  claude → claudeHome/skills（$CLAUDE_CONFIG_DIR/skills，缺省 ~/.claude/skills）
  *  opencode → ~/.config/opencode/skills
  *  generic → ~/.agents/skills */
-export function defaultSkillTargetDir(homeDir: string, codexHome: string, kimiHome: string): SkillTargetDirResolver {
+export function defaultSkillTargetDir(
+  homeDir: string,
+  codexHome: string,
+  kimiHome: string,
+  claudeHome = join(homeDir, '.claude'),
+): SkillTargetDirResolver {
   return (target) => {
     switch (target) {
       case 'codex':
@@ -52,7 +57,7 @@ export function defaultSkillTargetDir(homeDir: string, codexHome: string, kimiHo
       case 'kimi':
         return join(kimiHome, 'skills');
       case 'claude':
-        return join(homeDir, '.claude', 'skills');
+        return join(claudeHome, 'skills');
       case 'opencode':
         return join(homeDir, '.config', 'opencode', 'skills');
       case 'generic':

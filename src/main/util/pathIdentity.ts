@@ -13,8 +13,7 @@
  * 失败策略：realpath 失败（路径不存在 / 权限 / 跨平台路径）时回落到词法
  * `resolve`，与既有调用点一致 —— 身份比较不能在悬空路径上抛错。
  */
-import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import {
@@ -60,15 +59,21 @@ export interface PhysicalPathOptions {
   caseInsensitive?: boolean;
 }
 
-export function canonicalPathOrAncestorOf(rawPath: string): string {
+function splitCanonicalPath(rawPath: string): {
+  existing?: string;
+  trailing: string[];
+  ops: ReturnType<typeof pathOps>;
+  fallback: string;
+} {
   const stripped = stripExtendedPathPrefix(rawPath);
   const ops = pathOps(stripped);
-  let cur = ops.resolve(stripped);
+  const fallback = ops.resolve(stripped);
+  let cur = fallback;
   const trailing: string[] = [];
   while (true) {
     try {
-      const real = stripExtendedPathPrefix(realpathSync.native(cur));
-      return trailing.length > 0 ? ops.join(real, ...trailing.reverse()) : real;
+      const existing = stripExtendedPathPrefix(realpathSync.native(cur));
+      return { existing, trailing: trailing.reverse(), ops, fallback };
     } catch {
       const parent = ops.dirname(cur);
       if (parent === cur) break;
@@ -76,7 +81,13 @@ export function canonicalPathOrAncestorOf(rawPath: string): string {
       cur = parent;
     }
   }
-  return ops.resolve(stripped);
+  return { trailing: [], ops, fallback };
+}
+
+export function canonicalPathOrAncestorOf(rawPath: string): string {
+  const { existing, trailing, ops, fallback } = splitCanonicalPath(rawPath);
+  if (!existing) return fallback;
+  return trailing.length > 0 ? ops.join(existing, ...trailing) : existing;
 }
 
 function sameInode(a: string, b: string): boolean {
@@ -97,59 +108,113 @@ function swappedCasePath(p: string): string | undefined {
 
 const darwinCaseCache = new Map<number, boolean>();
 
-function nearestExistingDirectory(p: string): { path: string; dev: number } {
-  let cur = canonicalPathOrAncestorOf(p);
+function nearestExistingDirectory(p: string): { path: string; dev: number } | undefined {
+  const { existing, ops } = splitCanonicalPath(p);
+  if (!existing) return undefined;
+  let cur = existing;
   while (true) {
     try {
-      if (statSync(cur).isDirectory()) {
-        const real = realpathSync.native(cur);
-        return { path: real, dev: statSync(real).dev };
+      const st = statSync(cur);
+      if (st.isDirectory()) {
+        try {
+          const real = realpathSync.native(cur);
+          return { path: real, dev: statSync(real).dev };
+        } catch {
+          return { path: cur, dev: st.dev };
+        }
       }
     } catch { /* walk to the parent */ }
-    const parent = dirname(cur);
-    if (parent === cur) return { path: cur, dev: statSync(cur).dev };
+    const parent = ops.dirname(cur);
+    if (parent === cur) return undefined;
     cur = parent;
+  }
+}
+
+function probeCaseInsensitiveWithinSameDev(entryPath: string): boolean | undefined {
+  const variant = swappedCasePath(entryPath);
+  if (!variant) return undefined;
+  let orig: ReturnType<typeof lstatSync>;
+  try {
+    orig = lstatSync(entryPath);
+  } catch {
+    return undefined;
+  }
+  try {
+    const alt = lstatSync(variant);
+    return orig.dev === alt.dev && orig.ino === alt.ino;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    return undefined;
   }
 }
 
 function darwinVolumeCaseInsensitive(canonicalPath: string): boolean {
   const existing = nearestExistingDirectory(canonicalPath);
+  if (!existing) return false;
   const cached = darwinCaseCache.get(existing.dev);
   if (cached !== undefined) return cached;
-  const variant = swappedCasePath(existing.path);
-  if (variant && existsSync(variant)) {
-    const insensitive = sameInode(existing.path, variant);
-    darwinCaseCache.set(existing.dev, insensitive);
-    return insensitive;
-  }
-  try {
-    const flags = execFileSync('/usr/bin/stat', ['-f', '%Sf', existing.path], {
-      encoding: 'utf8',
-      timeout: 1_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    if (/case-insensitive/i.test(flags)) {
-      darwinCaseCache.set(existing.dev, true);
-      return true;
+
+  // 1) 沿同卷祖先链向上探活：必须先确认 parent 与 cur 位于同一 dev，才在 parent 目录内探测
+  //    swappedCasePath(cur)，严禁在挂载点/firmlink（如大小写敏感卷 /Volumes/Work 挂在大小写
+  //    不敏感的 /Volumes 下）误测父卷并污染本卷缓存。
+  let cur = existing.path;
+  while (true) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    let parentDev: number;
+    try {
+      parentDev = statSync(parent).dev;
+    } catch {
+      break;
     }
-    if (/case-sensitive/i.test(flags)) {
-      darwinCaseCache.set(existing.dev, false);
-      return false;
+    if (parentDev !== existing.dev) break;
+    const probed = probeCaseInsensitiveWithinSameDev(cur);
+    if (probed !== undefined) {
+      darwinCaseCache.set(existing.dev, probed);
+      return probed;
+    }
+    cur = parent;
+  }
+
+  // 2) 抵达本卷挂载根仍无含 ASCII 字母的同卷祖先时，只读列举挂载根内直接子项并在本卷内做
+  //    lstat 大小写对换探活（零写盘、零子进程、不跟符号链接跨卷）；空卷不写负缓存以便后续重试。
+  try {
+    for (const name of readdirSync(cur)) {
+      const probed = probeCaseInsensitiveWithinSameDev(join(cur, name));
+      if (probed !== undefined) {
+        darwinCaseCache.set(existing.dev, probed);
+        return probed;
+      }
     }
   } catch {
-    // 无法读取卷属性时不固化负缓存，允许下一次调用重试。
+    /* 无目录列举权限时不固化负缓存，允许后续路径重试 */
   }
   return false;
 }
 
 export function pathVolumeCaseInsensitive(p: string, platform = process.platform): boolean {
-  return platform === 'darwin' && darwinVolumeCaseInsensitive(canonicalPathOrAncestorOf(p));
+  return platform === 'darwin' && darwinVolumeCaseInsensitive(p);
 }
 
 export function physicalPathKey(p: string, options: PhysicalPathOptions = {}): string {
-  const canonical = canonicalPathOrAncestorOf(p).normalize('NFC');
-  const insensitive = options.caseInsensitive ?? ((options.platform ?? process.platform) === 'darwin' && darwinVolumeCaseInsensitive(canonical));
-  return pathIdentityKey(insensitive ? canonical.toLowerCase() : canonical);
+  if (options.caseInsensitive !== undefined) {
+    const canonical = canonicalPathOrAncestorOf(p).normalize('NFC');
+    return pathIdentityKey(options.caseInsensitive ? canonical.toLowerCase() : canonical);
+  }
+  if ((options.platform ?? process.platform) !== 'darwin') {
+    return pathIdentityKey(canonicalPathOrAncestorOf(p).normalize('NFC'));
+  }
+  // macOS 跨卷场景（如大小写敏感卷挂在大小写不敏感的 /Volumes 下）：realpathSync.native 已返回
+  // 全部既有祖先段的磁盘规范大小写，保留 existing 原貌、仅对目标卷上尚未落盘的 trailing 段按目标卷
+  // 大小写策略归一，避免父子卷策略不同导致 isPathWithinPhysical 假阴性。
+  const { existing, trailing, ops, fallback } = splitCanonicalPath(p);
+  if (!existing) return pathIdentityKey(fallback.normalize('NFC'));
+  const realNfc = existing.normalize('NFC');
+  if (trailing.length === 0) return pathIdentityKey(realNfc);
+  const insensitive = darwinVolumeCaseInsensitive(realNfc);
+  const tail = trailing.map((seg) => (insensitive ? seg.normalize('NFC').toLowerCase() : seg.normalize('NFC')));
+  return pathIdentityKey(ops.join(realNfc, ...tail));
 }
 
 export function samePhysicalPath(a: string, b: string, options: PhysicalPathOptions = {}): boolean {
@@ -161,5 +226,5 @@ export function isPathWithinPhysical(child: string, root: string, options: Physi
   const childKey = physicalPathKey(child, options);
   const rootKey = physicalPathKey(root, options);
   if (childKey === rootKey) return true;
-  return rootKey === '/' ? childKey.startsWith('/') : childKey.startsWith(`${rootKey}/`);
+  return rootKey.endsWith('/') ? childKey.startsWith(rootKey) : childKey.startsWith(`${rootKey}/`);
 }

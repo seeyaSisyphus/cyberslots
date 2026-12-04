@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, posix } from 'node:path';
 
@@ -17,6 +17,8 @@ const ALLOWED_LOGIN_ENV_KEYS = new Set([
   'PNPM_HOME',
   'BUN_INSTALL',
   'CARGO_HOME',
+  'NPM_CONFIG_PREFIX',
+  'npm_config_prefix',
   'LANG',
 ]);
 
@@ -30,11 +32,63 @@ export interface DarwinPathPorts {
   dirExists: (path: string) => boolean;
   fileExists: (path: string) => boolean;
   readDir: (path: string) => string[];
+  readFile?: (path: string) => string | undefined;
   execFile: (
     file: string,
     args: string[],
     options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; shell: false },
   ) => Promise<{ stdout: string; stderr: string }>;
+}
+
+function defaultReadFile(path: string): string | undefined {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** 轻量同步读取 `~/.npmrc` 中的 `prefix=` 配置（零子进程，支持引号与 `~/` 展开）。 */
+export function readUserNpmrcPrefix(
+  homeDir: string | undefined,
+  readFile: (path: string) => string | undefined = defaultReadFile,
+): string | undefined {
+  const home = homeDir?.trim();
+  if (!home) return undefined;
+  const content = readFile(posix.join(home, '.npmrc'));
+  if (!content) return undefined;
+  let found: string | undefined;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const match = /^prefix\s*=\s*(.+?)\s*$/.exec(line);
+    if (!match?.[1]) continue;
+    let value = match[1].trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1).trim();
+    }
+    if (!value) continue;
+    if (value === '~') value = home;
+    else if (value.startsWith('~/')) value = posix.join(home, value.slice(2));
+    if (value.startsWith('/')) found = value;
+  }
+  return found;
+}
+
+/** 解析用户自定义 npm 全局 prefix（大小写环境变量 + `~/.npmrc` 兜底，零子进程）。 */
+export function resolveNpmConfigPrefix(
+  homeDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  readFile: (path: string) => string | undefined = defaultReadFile,
+): string | undefined {
+  const raw = env.NPM_CONFIG_PREFIX?.trim() || env.npm_config_prefix?.trim();
+  if (raw) {
+    const home = homeDir?.trim();
+    if (home && raw === '~') return home;
+    if (home && raw.startsWith('~/')) return posix.join(home, raw.slice(2));
+    return raw;
+  }
+  return readUserNpmrcPrefix(homeDir, readFile);
 }
 
 function defaultDirExists(path: string): boolean {
@@ -202,9 +256,10 @@ export function darwinManagedNodeBinDirs(
 export function darwinStaticBinDirs(
   homeDir: string,
   env: NodeJS.ProcessEnv = process.env,
-  ports: Pick<DarwinPathPorts, 'dirExists' | 'readDir'> = {
+  ports: Pick<DarwinPathPorts, 'dirExists' | 'readDir' | 'readFile'> = {
     dirExists: defaultDirExists,
     readDir: defaultReadDir,
+    readFile: defaultReadFile,
   },
 ): string[] {
   const candidates: string[] = [
@@ -221,14 +276,23 @@ export function darwinStaticBinDirs(
     const cargoHome = env.CARGO_HOME?.trim() || posix.join(homeDir, '.cargo');
     const voltaHome = env.VOLTA_HOME?.trim() || posix.join(homeDir, '.volta');
     const pnpmHome = env.PNPM_HOME?.trim();
+    const npmPrefix = resolveNpmConfigPrefix(homeDir, env, ports.readFile);
 
     candidates.push(
       posix.join(homeDir, '.local', 'bin'),
+      posix.join(homeDir, '.local', 'node', 'bin'),
+      posix.join(homeDir, '.local', 'node', 'lib', 'node_modules', '.bin'),
       posix.join(homeDir, '.opencode', 'bin'),
       posix.join(bunInstall, 'bin'),
       posix.join(cargoHome, 'bin'),
       posix.join(voltaHome, 'bin'),
     );
+    if (npmPrefix) {
+      candidates.push(
+        posix.join(npmPrefix, 'bin'),
+        posix.join(npmPrefix, 'lib', 'node_modules', '.bin'),
+      );
+    }
     if (pnpmHome) candidates.push(pnpmHome);
     candidates.push(
       posix.join(homeDir, 'Library', 'pnpm'),
@@ -309,9 +373,9 @@ export function resolveLoginShellCommand(
   // Parameter expansion `${VAR-}` prevents `set -u` / `setopt nounset` from aborting printf on unset vars.
   const printfCmd =
     `printf '${LOGIN_SHELL_ENV_START}\\n` +
-    'PATH=%s\\nHOMEBREW_PREFIX=%s\\nNVM_DIR=%s\\nFNM_DIR=%s\\nVOLTA_HOME=%s\\nPNPM_HOME=%s\\nBUN_INSTALL=%s\\nCARGO_HOME=%s\\nLANG=%s\\n' +
+    'PATH=%s\\nHOMEBREW_PREFIX=%s\\nNVM_DIR=%s\\nFNM_DIR=%s\\nVOLTA_HOME=%s\\nPNPM_HOME=%s\\nBUN_INSTALL=%s\\nCARGO_HOME=%s\\nNPM_CONFIG_PREFIX=%s\\nnpm_config_prefix=%s\\nLANG=%s\\n' +
     `${LOGIN_SHELL_ENV_END}\\n' ` +
-    '"${PATH-}" "${HOMEBREW_PREFIX-}" "${NVM_DIR-}" "${FNM_DIR-}" "${VOLTA_HOME-}" "${PNPM_HOME-}" "${BUN_INSTALL-}" "${CARGO_HOME-}" "${LANG-}"';
+    '"${PATH-}" "${HOMEBREW_PREFIX-}" "${NVM_DIR-}" "${FNM_DIR-}" "${VOLTA_HOME-}" "${PNPM_HOME-}" "${BUN_INSTALL-}" "${CARGO_HOME-}" "${NPM_CONFIG_PREFIX-}" "${npm_config_prefix-}" "${LANG-}"';
 
   const configured = ports.env.SHELL?.trim();
   if (configured && ports.fileExists(configured)) {
@@ -356,7 +420,6 @@ export async function hydrateDarwinLoginShellEnv(
     return { applied: false, path: ports.env.PATH ?? '', extractedKeys: [] };
   }
 
-  const staticDirs = darwinStaticBinDirs(ports.homeDir, ports.env, ports);
   const cmd = resolveLoginShellCommand(ports);
   if (!cmd) {
     const path = applyDarwinStaticPathFallback(ports);
@@ -387,6 +450,8 @@ export async function hydrateDarwinLoginShellEnv(
       }
     }
 
+    // 在应用登录 shell 导出的环境变量（NPM_CONFIG_PREFIX / NVM_DIR / VOLTA_HOME 等）之后再计算静态目录。
+    const staticDirs = darwinStaticBinDirs(ports.homeDir, ports.env, ports);
     const mergedPath = mergeDarwinPath(extracted.PATH, [ports.env.PATH, ...staticDirs]);
     if (mergedPath) ports.env.PATH = mergedPath;
     return { applied: true, path: mergedPath, extractedKeys };

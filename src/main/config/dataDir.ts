@@ -3,9 +3,12 @@
  *
  * userData 必须在 app ready 之前决定，因此「自定义数据路径」不能存在
  * userData/settings.json 里（鸡生蛋）。这里用独立的指针文件：
- *   - 打包版：exe 同级 data-path.json（权威，读写都走它）
+ *   - Windows/Linux 打包版：exe 同级 data-path.json（权威，读写都走它），
+ *     默认目录（%APPDATA%\CyberSlots 或 ~/.config/CyberSlots）内保留兜底指引
+ *   - macOS 打包版：单指针落位 ~/Library/Application Support/CyberSlots/data-path.json
+ *     （绝不写入已签名的 .app 包内部）
  *   - dev：项目根 .data-path.json
- * 指针文件只放一个字段 `dataDir`（'' 或缺失 = 默认目录）。
+ * 指针文件为 JSON，只放一个字段 `dataDir`（'' 或缺失 = 默认目录）。
  *
  * 优先级：exe 旁指针 → 默认目录里的兜底指引（仅打包版）→ 默认目录
  * （%APPDATA%\CyberSlots）。兜底指引解决免安装版换文件夹更新后新 exe
@@ -19,7 +22,7 @@ import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile 
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } from '@shared/ipc';
+import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult, DataDirStatus } from '@shared/ipc';
 import { dirSize } from '../fs/dirSize';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -28,7 +31,6 @@ import { isPathWithin } from '../util/pathFlavor';
 import {
   canonicalPathOrAncestorOf,
   isPathWithinPhysical,
-  pathIdentityKey,
   pathVolumeCaseInsensitive,
   samePhysicalPath,
 } from '../util/pathIdentity';
@@ -42,7 +44,7 @@ function isSamePathIdentity(a: string, b: string): boolean {
 function assertMigrationTargetsDistinct(target: string, current: string): void {
   const canonTarget = canonicalPathOrAncestorOf(target);
   const canonCurrent = canonicalPathOrAncestorOf(current);
-  if (pathIdentityKey(canonTarget) === pathIdentityKey(canonCurrent)) {
+  if (samePhysicalPath(canonTarget, canonCurrent)) {
     throw new Error(L(`迁移目标就是当前数据目录: ${target}`, `Migration target is the current data directory: ${target}`));
   }
   // 嵌套拒绝：current↔target 互为祖先或物理别名会让 cp 自我递归/覆盖源。
@@ -72,22 +74,55 @@ export function defaultDataDir(): string {
   return join(app.getPath('appData'), 'CyberSlots');
 }
 
+type PointerReadStatus =
+  | { status: 'missing' }
+  | { status: 'empty' }
+  | { status: 'ok'; dir: string }
+  | { status: 'invalid'; error: string };
+
+/** 解析单个指针文件（BOM 容忍；区分缺失 / 显式置空 / 合法绝对路径 / 损坏或纯文本）。 */
+function readPointerFileStatus(f: string): PointerReadStatus {
+  if (!existsSync(f)) return { status: 'missing' };
+  let raw: string;
+  try {
+    // BOM 容忍：外部工具（如 PowerShell）重写过的文件可能带 UTF-8 BOM。
+    raw = readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
+  } catch (err) {
+    return { status: 'invalid', error: err instanceof Error ? err.message : String(err) };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return { status: 'invalid', error: `invalid JSON: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: 'invalid', error: 'expected JSON object {"dataDir": "/abs/path"}' };
+  }
+  const value = (parsed as { dataDir?: unknown }).dataDir;
+  if (value === undefined || value === null) return { status: 'empty' };
+  if (typeof value !== 'string') {
+    return { status: 'invalid', error: 'dataDir field must be a string' };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return { status: 'empty' };
+  if (!isAbsolute(trimmed)) {
+    return { status: 'invalid', error: `dataDir must be an absolute path: ${trimmed}` };
+  }
+  return { status: 'ok', dir: normalize(trimmed) };
+}
+
 /** 解析单个指针文件（BOM 容忍；'' / 非字符串 / 非绝对路径 → undefined）。 */
 function readPointerFile(f: string): string | undefined {
-  try {
-    if (!existsSync(f)) return undefined;
-    // BOM 容忍：外部工具（如 PowerShell）重写过的文件可能带 UTF-8 BOM。
-    const raw = readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw) as { dataDir?: unknown };
-    const p = typeof parsed.dataDir === 'string' ? parsed.dataDir.trim() : '';
-    return p && isAbsolute(p) ? normalize(p) : undefined;
-  } catch {
-    return undefined;
-  }
+  const res = readPointerFileStatus(f);
+  return res.status === 'ok' ? res.dir : undefined;
 }
 
 /** 数据目录来源：exe 旁权威指针 / 默认目录兜底指引 / 默认目录本身。 */
 export type DataDirSource = 'beside' | 'fallback' | 'default';
+
+/** macOS 每用户临时目录（`$TMPDIR` 典型形态 `/var/folders/<2>/<id>/T` 与 `/private/var/folders/.../T`）。 */
+const DARWIN_USER_TMPDIR_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/i;
 
 /** 兜底指引是否被指向了临时目录。隔离跑打包版（冒烟/探针）曾把临时 userData
  *  经 syncFallbackPointer 写进全局兜底，此后「重建删掉 exe 旁指针 → 穿透读
@@ -96,7 +131,34 @@ export type DataDirSource = 'beside' | 'fallback' | 'default';
  *  判定走 `util/pathFlavor.isPathWithin`（child, root）：tmpdir 自身与其子目录
  *  都算临时；Windows 形态大小写不敏感，POSIX 保留大小写。 */
 function isTempDir(p: string): boolean {
-  return process.platform === 'darwin' ? isPathWithinPhysical(p, tmpdir()) : isPathWithin(p, tmpdir());
+  if (process.platform === 'darwin') {
+    // macOS 启动环境（Terminal / SSH / launchd / Finder）间 $TMPDIR 可能在 /var/folders/.../T
+    // 与未设置（回落 /tmp）间切换：双向对称识别 tmpdir()、/tmp、/private/tmp、/var/tmp、
+    // /private/var/tmp 及 /var/folders/.../T，杜绝「首次生效、换环境重启静默回落默认目录」。
+    const canonical = canonicalPathOrAncestorOf(p).normalize('NFC');
+    return (
+      isPathWithinPhysical(p, tmpdir()) ||
+      isPathWithinPhysical(p, '/tmp') ||
+      isPathWithinPhysical(p, '/private/tmp') ||
+      isPathWithinPhysical(p, '/var/tmp') ||
+      isPathWithinPhysical(p, '/private/var/tmp') ||
+      DARWIN_USER_TMPDIR_RE.test(canonical)
+    );
+  }
+  return isPathWithin(p, tmpdir());
+}
+
+/** 校验目标路径是否允许作为数据目录指针（setDataDir / inspectDataDir / migrateDataDir 统一前置闸口）。 */
+function dataDirPointerRejection(path: string): string | undefined {
+  const pending = path.trim();
+  if (!pending) return undefined;
+  if (!isAbsolute(pending)) {
+    return L(`数据目录必须是绝对路径: ${pending}`, `Data dir must be an absolute path: ${pending}`);
+  }
+  if (isSamePathIdentity(pointerFile(), fallbackPointerFile()) && isTempDir(pending)) {
+    return L('数据目录指针不能指向系统临时目录', 'Data directory pointer cannot target the system temp directory');
+  }
+  return undefined;
 }
 
 /** 显式隔离运行的目标目录（优先级最高，绕过全部指针）：
@@ -118,25 +180,61 @@ function isolationOverride(): { dir: string; source: 'env' | 'cli' } | undefined
   return undefined;
 }
 
+function readPointerDetailed(): {
+  dir?: string;
+  source: DataDirSource;
+  ignoredTempDir?: string;
+  pointerError?: string;
+} {
+  const pf = pointerFile();
+  const fb = fallbackPointerFile();
+  const singlePointer = isSamePathIdentity(pf, fb);
+  const beside = readPointerFileStatus(pf);
+  let pointerError: string | undefined;
+
+  if (beside.status === 'ok') {
+    if (!singlePointer || !isTempDir(beside.dir)) {
+      return { dir: beside.dir, source: 'beside' };
+    }
+    return { source: 'default', ignoredTempDir: beside.dir };
+  }
+  if (beside.status === 'empty') {
+    // 存在且显式置空（{"dataDir": ""}）= 用户显式恢复默认，不穿透兜底。
+    return { source: 'default' };
+  }
+  if (beside.status === 'invalid') {
+    pointerError = `${pf}: ${beside.error}`;
+  }
+  if (!app.isPackaged || singlePointer) {
+    return pointerError ? { source: 'default', pointerError } : { source: 'default' };
+  }
+  const fallback = readPointerFileStatus(fb);
+  if (fallback.status === 'ok') {
+    if (isTempDir(fallback.dir)) {
+      return {
+        source: 'default',
+        ignoredTempDir: fallback.dir,
+        ...(pointerError ? { pointerError } : {}),
+      };
+    }
+    return {
+      dir: fallback.dir,
+      source: 'fallback',
+      ...(pointerError ? { pointerError } : {}),
+    };
+  }
+  if (fallback.status === 'invalid') {
+    const fbErr = `${fb}: ${fallback.error}`;
+    pointerError = pointerError ? `${pointerError}; ${fbErr}` : fbErr;
+  }
+  return pointerError ? { source: 'default', pointerError } : { source: 'default' };
+}
+
 /** 读用户配置的数据目录及其来源：exe 旁指针优先；打包版且其缺失/非法/置空时
  *  穿透读默认目录里的兜底指引；再无 → 默认目录。 */
 export function readPointerWithSource(): { dir?: string; source: DataDirSource } {
-  const beside = readPointerFile(pointerFile());
-  if (beside !== undefined && (!isSamePathIdentity(pointerFile(), fallbackPointerFile()) || !isTempDir(beside))) {
-    return { dir: beside, source: 'beside' };
-  }
-  if (beside !== undefined) log.warn('app.startup', 'temp dir pointer ignored as stale global anchor', { dir: beside });
-  // exe 旁文件不存在才查兜底；存在但值为空串 = 用户显式置空（非缺失），
-  // 视为「无指针」但不穿透兜底（防止老迁移残留的兜底劫持显式默认配置）。
-  if (existsSync(pointerFile())) return { source: 'default' };
-  if (!app.isPackaged) return { source: 'default' };
-  const fb = readPointerFile(fallbackPointerFile());
-  if (fb === undefined) return { source: 'default' };
-  if (isTempDir(fb)) {
-    log.warn('app.startup', 'temp dir fallback pointer ignored as stale global anchor', { dir: fb });
-    return { source: 'default' };
-  }
-  return { dir: fb, source: 'fallback' };
+  const { dir, source } = readPointerDetailed();
+  return dir !== undefined ? { dir, source } : { source };
 }
 
 /** 读用户配置的数据目录（无 → undefined = 用默认目录）。 */
@@ -191,33 +289,43 @@ function syncFallbackPointer(): void {
 export function resolveUserDataDir(): string {
   const fallback = defaultDataDir();
   const forced = isolationOverride();
-  const { dir: override, source } = forced ?? readPointerWithSource();
+  const pointer = forced ? undefined : readPointerDetailed();
+  const override = forced?.dir ?? pointer?.dir;
+  let effectiveSource: DataDirSource | 'env' | 'cli' = forced?.source ?? pointer?.source ?? 'default';
+  let fallbackError = '';
+  let requestedDir = '';
 
   const target = override ?? fallback;
   try {
     mkdirSync(target, { recursive: true });
     app.setPath('userData', target);
   } catch (err) {
-    log.error('app.startup', 'data dir unavailable, falling back to default userData', { target, fallback }, err);
+    requestedDir = target;
+    fallbackError = err instanceof Error ? err.message : String(err);
+    effectiveSource = 'default';
     try {
       mkdirSync(fallback, { recursive: true });
       app.setPath('userData', fallback);
     } catch (err2) {
-      log.error('app.startup', 'default data dir unavailable', { fallback }, err2);
+      fallbackError = `${fallbackError}; default: ${err2 instanceof Error ? err2.message : String(err2)}`;
     }
   }
-  // 本函数跑在 app ready 之前，此刻 logger 尚未就绪（写路径不可用），
-  // 故只记账，由 initLogger() 之后的 logDataDirResolution() 统一输出。
+  // 本函数跑在 app ready 之前，此刻 logger 尚未就绪（写路径不可用，且在 setPath 前调用 log 会把
+  // dirReady 锁在错误目录），故只记账，由 initLogger() 之后的 logDataDirResolution() 统一输出。
   resolution = {
     dir: app.getPath('userData'),
-    source,
+    source: effectiveSource,
     beside: app.isPackaged ? pointerFile() : '',
     fallbackFile: app.isPackaged ? fallbackPointerFile() : '',
     fallbackDir: app.isPackaged ? (readPointerFile(fallbackPointerFile()) ?? '') : '',
     isolationOverride: forced?.dir ?? '',
+    ignoredTempDir: pointer?.ignoredTempDir ?? '',
+    pointerError: pointer?.pointerError ?? '',
+    requestedDir,
+    fallbackError,
   };
-  // 隔离运行不碰全局兜底指引（另有临时目录闸门兜底非常规路径）。
-  if (!forced) syncFallbackPointer();
+  // 隔离运行或目标目录不可用已回落默认时，不把失效路径同步进全局兜底指引。
+  if (!forced && !fallbackError) syncFallbackPointer();
   return app.getPath('userData');
 }
 
@@ -230,15 +338,47 @@ let resolution:
       fallbackFile: string;
       fallbackDir: string;
       isolationOverride: string;
+      ignoredTempDir: string;
+      pointerError: string;
+      requestedDir: string;
+      fallbackError: string;
     }
   | undefined;
 
 /** 输出数据目录来源诊断行（须在 initLogger() 之后调用一次）。
- *  三个来源谁赢了、兜底指引当前指向哪，一行可见——「重建后跑到别处」
- *  类问题无需再靠翻文件系统猜。 */
+ *  三个来源谁赢了、兜底指引当前指向哪、以及为何忽略指针/回落默认，一行可见——
+ *  「重建或重启后跑到别处」类问题无需再靠翻文件系统猜。 */
 export function logDataDirResolution(): void {
   if (!resolution) return;
+  if (resolution.pointerError) {
+    log.warn('app.startup', 'invalid data path pointer ignored', { error: resolution.pointerError });
+  }
+  if (resolution.ignoredTempDir) {
+    log.warn('app.startup', 'temp dir pointer ignored as stale global anchor', { dir: resolution.ignoredTempDir });
+  }
+  if (resolution.fallbackError) {
+    log.error('app.startup', 'data dir unavailable, falling back to default userData', {
+      target: resolution.requestedDir,
+      fallback: resolution.dir,
+      error: resolution.fallbackError,
+    });
+  }
   log.info('app.startup', 'data dir resolved', { ...resolution });
+}
+
+/** 返回当前生效目录、默认目录、指针状态与是否偏离默认（供设置页正确控制「恢复默认」与重启提示）。 */
+export function getDataDirStatus(): DataDirStatus {
+  const current = app.getPath('userData');
+  const def = defaultDataDir();
+  const pointer = readPointer() ?? '';
+  const effectiveNext = pointer || def;
+  return {
+    current,
+    defaultDir: def,
+    pointer,
+    isCustom: !isSamePathIdentity(current, def) || (!!pointer && !isSamePathIdentity(pointer, def)),
+    needsRestart: !isSamePathIdentity(effectiveNext, current),
+  };
 }
 
 export interface DataDirResult {
@@ -255,16 +395,14 @@ export interface DataDirResult {
 export function setDataDir(path: string): DataDirResult {
   const pending = path.trim();
   const f = pointerFile();
-  if (pending && !isAbsolute(pending)) {
-    const err = new Error(`data dir must be an absolute path: ${pending}`);
-    log.error('settings', 'data dir rejected', { path: pending }, err);
-    throw err;
-  }
-  if (pending && isSamePathIdentity(f, fallbackPointerFile()) && isTempDir(pending)) {
-    const err = new Error(
-      L('数据目录指针不能指向系统临时目录', 'Data directory pointer cannot target the system temp directory'),
-    );
-    log.warn('app.startup', 'temp dir refused as global macOS data pointer', { dir: pending, file: f });
+  const rejection = dataDirPointerRejection(pending);
+  if (rejection) {
+    const err = new Error(rejection);
+    if (pending && isAbsolute(pending)) {
+      log.warn('app.startup', 'temp dir refused as global macOS data pointer', { dir: pending, file: f });
+    } else {
+      log.error('settings', 'data dir rejected', { path: pending }, err);
+    }
     throw err;
   }
   try {
@@ -336,6 +474,19 @@ async function checkDiskSpace(target: string): Promise<{ freeBytes: number | nul
 export async function inspectDataDir(path: string): Promise<DataDirInspect> {
   const target = normalize(path.trim() || defaultDataDir());
   const current = app.getPath('userData');
+  const rejection = dataDirPointerRejection(path);
+  if (rejection) {
+    return {
+      target,
+      isCurrent: isSamePathIdentity(target, current),
+      nonEmpty: false,
+      writable: false,
+      writeError: rejection,
+      freeBytes: null,
+      requiredBytes: 0,
+      insufficientSpace: false,
+    };
+  }
   let nonEmpty = false;
   try {
     nonEmpty = (await readdir(target)).length > 0;
@@ -408,10 +559,11 @@ export async function migrateDataDir(
   onProgress?: (p: DataDirMigrateProgress) => void,
 ): Promise<DataDirMigrateResult> {
   const started = Date.now();
-  const target = normalize(path.trim() || defaultDataDir());
-  if (path.trim() && !isAbsolute(path.trim())) {
-    throw new Error(L(`数据目录必须是绝对路径: ${path}`, `Data dir must be an absolute path: ${path}`));
+  const rejection = dataDirPointerRejection(path);
+  if (rejection) {
+    throw new Error(rejection);
   }
+  const target = normalize(path.trim() || defaultDataDir());
   const current = app.getPath('userData');
   assertMigrationTargetsDistinct(target, current);
   // 前置检查 1：目标目录写权限
@@ -550,7 +702,7 @@ export async function migrateDataDir(
 /** 对新目录下的持久化数据做路径前缀改写；返回改写文件数。
  *  单文件失败 warn 后继续；无文件/解析失败按 0 跳过。 */
 function rebaseTargetDir(target: string, oldRoot: string): number {
-  const rebaseOptions = { caseInsensitive: pathVolumeCaseInsensitive(oldRoot) };
+  const rebaseOptions = process.platform === 'darwin' ? { caseInsensitive: pathVolumeCaseInsensitive(oldRoot) } : undefined;
   let count = 0;
   // rebase 函数统一返回 { changed, value } —— 调用方写回 value，规避按
   // 字段名猜测取值的脆弱写法。
@@ -675,7 +827,10 @@ export function scheduleOldDataDirRemoval(path: string): void {
  *  删除的是默认目录时重建兜底指引/macOS 主指针（它在默认目录内随目录进了回收站，
  *  先捕获并按 last-launched-wins 语义原位写回）。 */
 export async function processPendingOldDataDir(): Promise<void> {
-  const f = pendingRemoveFile();
+  // 隔离运行（CS_USER_DATA_DIR / --user-data-dir）严禁消费或删除真实用户数据目录的待删标记。
+  if (isolationOverride()) return;
+  const currentUserData = app.getPath('userData');
+  const f = join(currentUserData, 'pending-remove.json');
   let p: string | undefined;
   try {
     if (!existsSync(f)) return;
@@ -694,7 +849,7 @@ export async function processPendingOldDataDir(): Promise<void> {
   }
   const preservedPointer = readPointer();
   const next = preservedPointer ?? defaultDataDir();
-  if (isSamePathIdentity(p, next) || !isKnownDataDir(p)) {
+  if (isSamePathIdentity(p, currentUserData) || isSamePathIdentity(p, next) || !isKnownDataDir(p)) {
     try {
       unlinkSync(f);
     } catch { /* 同上 */ }

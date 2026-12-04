@@ -1254,9 +1254,9 @@ export class RemoteService {
   }
 
   /** 远程发送与桌面 sendPromptTo 同口径的思考档：
-   *  会话显式选档优先；未显选时，有可靠默认档（codex/kimi/claude/omp）下发
-   *  buildRuntimeView 解析出的 current，opencode/dsh 无默认声明时 current=''
-   *  不下发、跟随引擎当前档。 */
+   *  会话显式选档优先；未显选时，有可靠默认档（codex/kimi/omp）下发
+   *  buildRuntimeView 解析出的 current，claude/opencode/dsh 无默认声明时 current=''
+   *  不下发、跟随引擎当前档（避免 Claude 触发 `/effort` 改写用户 settings.json）。 */
   promptEffort(meta: SessionMeta): string | undefined {
     const thinking = this.buildRuntimeView(meta).thinking;
     if (!thinking?.available.length) return undefined;

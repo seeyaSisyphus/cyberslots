@@ -36,10 +36,32 @@ export function appIconPath(): string {
 }
 
 
-/** 'system' 按操作系统当前明暗解析（建窗时主进程侧的一次性解析）。 */
+/** 'system' 按操作系统当前明暗解析（建窗与 nativeTheme updated 时主进程侧解析）。 */
 export function resolveMode(mode: ThemeMode): ResolvedMode {
   if (mode === 'system') return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
   return mode;
+}
+
+/** 同步 Electron nativeTheme.themeSource，确保 macOS 原生菜单/对话框/红绿灯外观与系统跟随状态一致。 */
+export function syncNativeThemeSource(mode: ThemeMode): void {
+  const next: 'system' | 'light' | 'dark' = mode === 'system' ? 'system' : mode === 'dark' ? 'dark' : 'light';
+  try {
+    if (nativeTheme.themeSource !== next) nativeTheme.themeSource = next;
+  } catch {
+    /* ignore in minimal test mocks */
+  }
+}
+
+/** 监听操作系统明暗切换（nativeTheme 'updated'），返回取消监听函数。 */
+export function watchSystemTheme(onUpdated: (dark: boolean) => void): () => void {
+  if (typeof nativeTheme.on !== 'function') return () => undefined;
+  const handler = (): void => {
+    onUpdated(Boolean(nativeTheme.shouldUseDarkColors));
+  };
+  nativeTheme.on('updated', handler);
+  return () => {
+    nativeTheme.off?.('updated', handler);
+  };
 }
 
 export function chromeFor(appearance: WindowAppearance): ChromeColors {

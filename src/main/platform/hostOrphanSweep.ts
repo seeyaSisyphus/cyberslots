@@ -23,11 +23,23 @@
  * 本结果**不接入** `decideLockFailureAction`（与 `orphanSweep.ts` 完全解耦）。
  */
 
+import { execFile } from 'node:child_process';
 import { readdir, readFile, readlink } from 'node:fs/promises';
+import { promisify } from 'node:util';
 
 import { log } from '../log/logger';
 import { canonicalPathKey } from '../util/pathIdentity';
 import { alive, identity, terminate } from './processIdentity';
+import {
+  readManagedChildRecords,
+  updateManagedChildRecordsSync,
+  type ManagedChildRecord,
+} from './processOwnership';
+
+/** 延迟获取 promisify(execFile)，避免单测仅 mock `spawn` 时模块顶层加载即炸。 */
+function getExecFileAsync() {
+  return promisify(execFile);
+}
 
 // ---------------------------------------------------------------- 纯判据
 
@@ -176,6 +188,87 @@ export interface HostOrphanSweepPorts {
   terminate(pid: number, expectedIdentity: string, opts?: { group?: boolean }): Promise<void>;
   /** 硬截止计时器（可注入，单测不必真等 3.5s）。 */
   sleep(ms: number): Promise<void>;
+  /** macOS：一次性 `/bin/ps` 进程表快照（可注入单测）。 */
+  readDarwinPs?: () => Promise<string>;
+  /** macOS：经 `lsof` 查询单进程 cwd（仅对命中的未登记 opencode 候选触发）。 */
+  readDarwinCwd?: (pid: number) => Promise<string | undefined>;
+  /** macOS：读取受管子进程归属台账。 */
+  readManagedRecords?: () => ManagedChildRecord[];
+  /** macOS：清理已终止的台账记录。 */
+  pruneManagedRecords?: (killedKeys: ReadonlySet<string>) => void;
+  /** macOS：测试可注入 uid（默认 `process.getuid?.()`）。 */
+  selfUid?: number;
+}
+
+export interface DarwinHostPsRow {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  uid: number;
+  tty: string;
+  stat: string;
+  command: string;
+}
+
+/** Parse `/bin/ps -ax -ww -o pid= -o ppid= -o pgid= -o uid= -o tty= -o stat= -o command=` output. */
+export function parseDarwinHostPsRows(stdout: string): DarwinHostPsRow[] {
+  const rows: DarwinHostPsRow[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(rawLine);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const pgid = Number(match[3]);
+    const uid = Number(match[4]);
+    const tty = match[5] ?? '';
+    const stat = match[6] ?? '';
+    const command = (match[7] ?? '').trim();
+    if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(uid) || !command) {
+      continue;
+    }
+    rows.push({ pid, ppid, pgid, uid, tty, stat, command });
+  }
+  return rows;
+}
+
+/** Parse `/usr/sbin/lsof -a -p <pid> -d cwd -Fn` output and extract the `n<path>` line. */
+export function parseLsofCwdOutput(stdout: string): string | undefined {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine.startsWith('n') && rawLine.length > 1) {
+      return rawLine.slice(1);
+    }
+  }
+  return undefined;
+}
+
+async function readDarwinPsDefault(): Promise<string> {
+  const { stdout } = await getExecFileAsync()(
+    '/bin/ps',
+    ['-ax', '-ww', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'uid=', '-o', 'tty=', '-o', 'stat=', '-o', 'command='],
+    { encoding: 'utf8', timeout: 3_000, maxBuffer: 8 * 1024 * 1024 },
+  );
+  return stdout;
+}
+
+async function readDarwinCwdDefault(pid: number): Promise<string | undefined> {
+  try {
+    const { stdout } = await getExecFileAsync()(
+      '/usr/sbin/lsof',
+      ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'],
+      { encoding: 'utf8', timeout: 1_500, maxBuffer: 64 * 1024 },
+    );
+    return parseLsofCwdOutput(stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+function pruneDarwinManagedRecordsDefault(killedKeys: ReadonlySet<string>): void {
+  if (killedKeys.size === 0) return;
+  updateManagedChildRecordsSync((cur) => {
+    const next = cur.filter((r) => !killedKeys.has(`${r.pid}:${r.childIdentity}`));
+    return next.length !== cur.length ? next : null;
+  });
 }
 
 async function readStatFromProc(pid: number): Promise<ProcStatInfo | undefined> {
@@ -238,7 +331,7 @@ function sleepRef(ms: number): Promise<void> {
   });
 }
 
-/** 默认端口：读 `/proc` + 平台层 processIdentity。 */
+/** 默认端口：读 `/proc`（Linux）或 `/bin/ps` + `lsof` + 台账（macOS）+ 平台层 processIdentity。 */
 export function defaultHostOrphanSweepPorts(): HostOrphanSweepPorts {
   return {
     platform: process.platform,
@@ -251,6 +344,10 @@ export function defaultHostOrphanSweepPorts(): HostOrphanSweepPorts {
     alive,
     terminate,
     sleep: sleepRef,
+    readDarwinPs: readDarwinPsDefault,
+    readDarwinCwd: readDarwinCwdDefault,
+    readManagedRecords: () => readManagedChildRecords(),
+    pruneManagedRecords: pruneDarwinManagedRecordsDefault,
   };
 }
 
@@ -275,7 +372,7 @@ export interface HostOrphanSweepOptions {
 
 export interface HostOrphanSweepResult {
   ran: boolean;
-  /** `unsupported` = 非 Linux；`failed` = 连 /proc 枚举都失败。 */
+  /** `unsupported` = 非 Linux/macOS；`failed` = 进程枚举失败。 */
   reason?: 'unsupported' | 'failed';
   scanned: number;
   candidates: number;
@@ -289,15 +386,215 @@ function emptyResult(ran: boolean, reason?: 'unsupported' | 'failed'): HostOrpha
   return { ran, ...(reason ? { reason } : {}), scanned: 0, candidates: 0, killed: 0, blocked: 0, elapsedMs: 0 };
 }
 
+async function executeHostOrphanCandidates(params: {
+  candidates: readonly HostOrphanCandidate[];
+  scanned: number;
+  startedAt: number;
+  ports: HostOrphanSweepPorts;
+  now: () => number;
+  logger: HostOrphanSweepLog;
+  onKilled?: (killedPids: ReadonlySet<number>) => void;
+}): Promise<HostOrphanSweepResult> {
+  const { candidates, scanned, startedAt, ports, now, logger, onKilled } = params;
+  if (candidates.length === 0) {
+    logger.info('app.startup', 'orphan host sweep done', {
+      scanned,
+      candidates: 0,
+      killed: 0,
+      blocked: 0,
+    });
+    return { ran: true, scanned, candidates: 0, killed: 0, blocked: 0, elapsedMs: now() - startedAt };
+  }
+
+  const hardDeadline = startedAt + HOST_ORPHAN_SWEEP_BUDGET_MS;
+  const outcome = new Map<number, 'killed' | 'blocked'>();
+
+  const killOne = async (candidate: HostOrphanCandidate): Promise<void> => {
+    // 硬截止后不再发信号。
+    if (now() >= hardDeadline) {
+      outcome.set(candidate.pid, 'blocked');
+      return;
+    }
+    // 杀前复核身份：PID 被复用（身份漂移）或读不到 → 放弃。
+    const current = await ports.identity(candidate.pid);
+    if (current !== candidate.identity) {
+      outcome.set(candidate.pid, 'blocked');
+      return;
+    }
+    if (now() >= hardDeadline) {
+      outcome.set(candidate.pid, 'blocked');
+      return;
+    }
+    try {
+      // 只单杀：组里可能混有用户进程，绝不 kill(-pid)。SIGTERM → 100ms 复核 →
+      // 3s 宽限升级 SIGKILL 由 terminate 内建；硬截止只拦「新发起」的 terminate，
+      // 在途 terminate 的每次信号前仍会复核 alive + identity（不会误杀复用 pid）。
+      await ports.terminate(candidate.pid, candidate.identity, { group: false });
+      // terminate 在身份漂移时会静默返回；按真实存活记账，不谎报 killed。
+      outcome.set(candidate.pid, ports.alive(candidate.pid) ? 'blocked' : 'killed');
+    } catch {
+      outcome.set(candidate.pid, 'blocked');
+    }
+  };
+
+  // 全候选并行发信号、统一等待，外层兜硬截止。
+  const allDone = Promise.allSettled(candidates.map((candidate) => killOne(candidate)));
+  const remaining = Math.max(0, hardDeadline - now());
+  await Promise.race([allDone, ports.sleep(remaining)]);
+
+  let killed = 0;
+  let blocked = 0;
+  const killedPids = new Set<number>();
+  for (const candidate of candidates) {
+    const action = outcome.get(candidate.pid) ?? 'blocked';
+    if (action === 'killed') {
+      killed++;
+      killedPids.add(candidate.pid);
+    } else {
+      blocked++;
+    }
+    // 字段白名单：只记 pid / engine / pgid / action / elapsedMs。
+    // cmdline / cwd / identity / env / token 一律不落日志（I7）。
+    logger.info('app.startup', 'orphan host swept', {
+      pid: candidate.pid,
+      engine: candidate.engine,
+      pgid: candidate.pgid,
+      action,
+      elapsedMs: now() - startedAt,
+    });
+  }
+  if (killedPids.size > 0) onKilled?.(killedPids);
+  logger.info('app.startup', 'orphan host sweep done', {
+    scanned,
+    candidates: candidates.length,
+    killed,
+    blocked,
+  });
+  return { ran: true, scanned, candidates: candidates.length, killed, blocked, elapsedMs: now() - startedAt };
+}
+
 /**
- * 清扫存量孤儿宿主。仅在 Linux 执行；其余平台 `{ ran: false, reason: 'unsupported' }`，
- * 不抛错、不阻塞。任何读失败都只降级为「不杀」。
+ * macOS 孤儿宿主清扫：
+ *  1) 优先消费 `darwin-managed-children.json` 台账中的 `opencode-serve` / `kap-server`
+ *     记录（lstart 身份匹配 + 原父进程已死或 PID 已复用 → 正向证明）；
+ *  2) 对未进台账的 `opencode serve` 孤儿做二次兜底（ppid=1 + 无 tty + 同 uid +
+ *     `lsof` cwd 等于 CyberSlots 自身 userData + lstart 可读；`kimi web` 共享 ~/.kimi-code
+ *     不做无台账盲杀，防误伤外部 IDE）。
+ */
+async function sweepDarwinHostOrphans(
+  options: HostOrphanSweepOptions,
+  ports: HostOrphanSweepPorts,
+  now: () => number,
+  logger: HostOrphanSweepLog,
+  startedAt: number,
+): Promise<HostOrphanSweepResult> {
+  const readPs = ports.readDarwinPs ?? readDarwinPsDefault;
+  const readCwd = ports.readDarwinCwd ?? readDarwinCwdDefault;
+  const readRecords = ports.readManagedRecords ?? (() => readManagedChildRecords());
+  const pruneRecords = ports.pruneManagedRecords ?? pruneDarwinManagedRecordsDefault;
+
+  let psStdout: string;
+  try {
+    psStdout = await readPs();
+  } catch {
+    logger.warn('app.startup', 'orphan host sweep enumeration failed', { elapsedMs: now() - startedAt });
+    return emptyResult(false, 'failed');
+  }
+
+  const rows = parseDarwinHostPsRows(psStdout);
+  const byPid = new Map<number, DarwinHostPsRow>();
+  for (const row of rows) byPid.set(row.pid, row);
+
+  const selfPid = process.pid;
+  const selfUid = ports.selfUid ?? process.getuid?.();
+  const opencodeKey = canonicalPathKey(options.opencodeCwd);
+  const candidates: HostOrphanCandidate[] = [];
+  const candidatePids = new Set<number>();
+  const ledgerKeyByPid = new Map<number, string>();
+
+  const hostRecords = readRecords().filter(
+    (rec) => rec.kind === 'opencode-serve' || rec.kind === 'kap-server',
+  );
+  for (const rec of hostRecords) {
+    const row = byPid.get(rec.pid);
+    if (!row) continue;
+    if (rec.pid === selfPid || row.ppid === selfPid) continue;
+    if (row.stat.startsWith('Z')) continue;
+    if (selfUid !== undefined && row.uid !== selfUid) continue;
+    // childIdentity（lstart）+ uid + kind 已完成正向身份证明，自定义 cliPath 不受 pathHint 子串限制。
+    const currentChildId = await ports.identity(rec.pid);
+    if (!currentChildId || currentChildId !== rec.childIdentity) continue;
+    if (rec.ppid > 1 && byPid.has(rec.ppid)) {
+      const currentParentId = await ports.identity(rec.ppid);
+      if (!currentParentId || currentParentId === rec.parentIdentity) continue;
+    }
+    const engine: HostOrphanEngine = rec.kind === 'kap-server' ? 'kimi' : 'opencode';
+    candidates.push({
+      pid: rec.pid,
+      pgid: row.pgid,
+      engine,
+      identity: rec.childIdentity,
+      cwd: '',
+    });
+    candidatePids.add(rec.pid);
+    ledgerKeyByPid.set(rec.pid, `${rec.pid}:${rec.childIdentity}`);
+  }
+
+  const unregisteredOpencode = rows.filter((row) => {
+    if (candidatePids.has(row.pid)) return false;
+    if (row.pid === selfPid || row.ppid !== 1) return false;
+    if (row.stat.startsWith('Z')) return false;
+    if (row.tty !== '??' && row.tty !== '?') return false;
+    if (selfUid !== undefined && row.uid !== selfUid) return false;
+    return matchesOpencode(row.command.split(/\s+/).filter(Boolean));
+  });
+
+  await Promise.all(
+    unregisteredOpencode.map(async (row) => {
+      const [cwd, currentId] = await Promise.all([readCwd(row.pid), ports.identity(row.pid)]);
+      if (!cwd || !currentId || currentId.startsWith('zombie:')) return;
+      if (canonicalPathKey(cwd) !== opencodeKey) return;
+      candidates.push({
+        pid: row.pid,
+        pgid: row.pgid,
+        engine: 'opencode',
+        identity: currentId,
+        cwd,
+      });
+      candidatePids.add(row.pid);
+    }),
+  );
+
+  return executeHostOrphanCandidates({
+    candidates,
+    scanned: rows.length,
+    startedAt,
+    ports,
+    now,
+    logger,
+    onKilled: (killedPids) => {
+      const killedKeys = new Set<string>();
+      for (const pid of killedPids) {
+        const key = ledgerKeyByPid.get(pid);
+        if (key) killedKeys.add(key);
+      }
+      if (killedKeys.size > 0) pruneRecords(killedKeys);
+    },
+  });
+}
+
+/**
+ * 清扫存量孤儿宿主。支持 Linux（`/proc` 正向证明）与 macOS（受管台账 + opencode userData cwd 正向证明）；
+ * 其余平台返回 `{ ran: false, reason: 'unsupported' }`，不抛错、不阻塞。任何读失败都只降级为「不杀」。
  */
 export async function sweepHostOrphans(options: HostOrphanSweepOptions): Promise<HostOrphanSweepResult> {
   const ports: HostOrphanSweepPorts = { ...defaultHostOrphanSweepPorts(), ...options.ports };
   const now = options.now ?? Date.now;
   const logger = options.log ?? log;
   const startedAt = now();
+  if (ports.platform === 'darwin') {
+    return sweepDarwinHostOrphans(options, ports, now, logger, startedAt);
+  }
   if (ports.platform !== 'linux') return emptyResult(false, 'unsupported');
 
   let pids: number[];
@@ -350,75 +647,14 @@ export async function sweepHostOrphans(options: HostOrphanSweepOptions): Promise
     opencodeCwd: options.opencodeCwd,
   });
 
-  if (candidates.length === 0) {
-    logger.info('app.startup', 'orphan host sweep done', {
-      scanned: pids.length,
-      candidates: 0,
-      killed: 0,
-      blocked: 0,
-    });
-    return { ran: true, scanned: pids.length, candidates: 0, killed: 0, blocked: 0, elapsedMs: now() - startedAt };
-  }
-
-  const hardDeadline = startedAt + HOST_ORPHAN_SWEEP_BUDGET_MS;
-  const outcome = new Map<number, 'killed' | 'blocked'>();
-
-  const killOne = async (candidate: HostOrphanCandidate): Promise<void> => {
-    // 硬截止后不再发信号。
-    if (now() >= hardDeadline) {
-      outcome.set(candidate.pid, 'blocked');
-      return;
-    }
-    // 杀前复核身份：PID 被复用（身份漂移）或读不到 → 放弃。
-    const current = await ports.identity(candidate.pid);
-    if (current !== candidate.identity) {
-      outcome.set(candidate.pid, 'blocked');
-      return;
-    }
-    if (now() >= hardDeadline) {
-      outcome.set(candidate.pid, 'blocked');
-      return;
-    }
-    try {
-      // 只单杀：组里可能混有用户进程，绝不 kill(-pid)。SIGTERM → 100ms 复核 →
-      // 3s 宽限升级 SIGKILL 由 terminate 内建；硬截止只拦「新发起」的 terminate，
-      // 在途 terminate 的每次信号前仍会复核 alive + identity（不会误杀复用 pid）。
-      await ports.terminate(candidate.pid, candidate.identity, { group: false });
-      // terminate 在身份漂移时会静默返回；按真实存活记账，不谎报 killed。
-      outcome.set(candidate.pid, ports.alive(candidate.pid) ? 'blocked' : 'killed');
-    } catch {
-      outcome.set(candidate.pid, 'blocked');
-    }
-  };
-
-  // 全候选并行发信号、统一等待，外层兜硬截止。
-  const allDone = Promise.allSettled(candidates.map((candidate) => killOne(candidate)));
-  const remaining = Math.max(0, hardDeadline - now());
-  await Promise.race([allDone, ports.sleep(remaining)]);
-
-  let killed = 0;
-  let blocked = 0;
-  for (const candidate of candidates) {
-    const action = outcome.get(candidate.pid) ?? 'blocked';
-    if (action === 'killed') killed++;
-    else blocked++;
-    // 字段白名单：只记 pid / engine / pgid / action / elapsedMs。
-    // cmdline / cwd / identity / env / token 一律不落日志（I7）。
-    logger.info('app.startup', 'orphan host swept', {
-      pid: candidate.pid,
-      engine: candidate.engine,
-      pgid: candidate.pgid,
-      action,
-      elapsedMs: now() - startedAt,
-    });
-  }
-  logger.info('app.startup', 'orphan host sweep done', {
+  return executeHostOrphanCandidates({
+    candidates,
     scanned: pids.length,
-    candidates: candidates.length,
-    killed,
-    blocked,
+    startedAt,
+    ports,
+    now,
+    logger,
   });
-  return { ran: true, scanned: pids.length, candidates: candidates.length, killed, blocked, elapsedMs: now() - startedAt };
 }
 
 // ---------------------------------------------------------------- 启动接线

@@ -30,6 +30,8 @@ import { RaceViewPushCoalescer } from './race/raceViewModel';
 import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
+import { OpencodeCatalogWatcher, pickRecentProjectDirectory } from './engine/opencode/OpencodeCatalogWatcher';
+import { invalidateEngineSettingsCatalog } from './engine/engineCatalogFacade';
 import { KapServerHost } from './engine/kimi/KapServerHost';
 import { DshServerHost } from './engine/dsh/DshServerHost';
 import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
@@ -42,9 +44,14 @@ import { refreshModelPricing, setHolidayCalendar } from './usage/pricing';
 import { holidayCalendar, loadHolidayCalendar, refreshHolidayCalendar } from './usage/holidayCalendar';
 import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
-import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
+import { initNotificationCenter, notificationCenter, syncNotificationPopupTheme } from './notify/NotificationCenter';
 import { ensureContextMenuRegistration } from './platform/contextMenu';
-import { initManagedChildrenRegistry } from './platform/processOwnership';
+import {
+  flushManagedChildRegistry,
+  initManagedChildrenRegistry,
+  stopDarwinRegistryWatchdog,
+  stopDarwinRegistryWatchdogAsync,
+} from './platform/processOwnership';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { attachRemoteProjectionSubscriber, initRemoteSafely, registerRemoteIpc, seedRemoteInitialQueues } from './remote';
 import { createApplicationServices } from './composition/application';
@@ -94,7 +101,18 @@ import {
 } from './externalFolderGate';
 import { ExternalFolderDeliveryQueue } from './externalFolderDelivery';
 import { executableDir, pickExternalFolder, resolveSecondInstanceFolder } from './externalFolderTarget';
-import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from './windowTheme';
+import {
+  TITLEBAR_HEIGHT,
+  WCO_OVERLAY_COLOR,
+  appIconPath,
+  applyWindowTheme,
+  attachWindowChromeState,
+  chromeFor,
+  resolveMode,
+  syncNativeThemeSource,
+  usesWcoOverlay,
+  watchSystemTheme,
+} from './windowTheme';
 import { installAppMenu, routeSelectAll } from './appMenu';
 import { clearSystemNodeCache } from './engine/systemNode';
 import { invalidateAllCliVersionProbes } from './engine/cliVersionProbe';
@@ -161,9 +179,6 @@ try {
 } catch (err) {
   log.warn('app.startup', 'persisted schema migration failed', { files: VERSIONED_FILES.join(', ') }, err);
 }
-// 数据目录待删标记执行（迁移后选「删除原目录」的延迟清理：从新目录启动
-// 后旧目录已无 Chromium/LevelDB 句柄，此时进回收站才可靠）。失败留痕不阻断。
-void processPendingOldDataDir().catch((err) => log.warn('app.startup', 'pending old data dir removal failed', undefined, err));
 
 // 内置浏览器 NTLM/Kerberos 静默 SSO 白名单（方案 §6.5）：Chromium 命令行
 // 开关，必须在 app ready 前追加；改动后需重启生效（设置页已注明）。
@@ -179,6 +194,7 @@ let mainWindow: BrowserWindow | undefined;
 let sessions: SessionManager | undefined;
 let cron: CronService | undefined;
 let opencodeHost: OpencodeServerHost | undefined;
+let opencodeWatcher: OpencodeCatalogWatcher | undefined;
 let kapHost: KapServerHost | undefined;
 let dshHost: DshServerHost | undefined;
 let terminal: TerminalService | undefined;
@@ -194,6 +210,7 @@ let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
 let remote: RemoteService | undefined;
 let unsubAgyPool: (() => void) | undefined;
+let unsubNativeTheme: (() => void) | undefined;
 /** 真实退出路径标记：用户确认退出或系统关机后置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
 /** 系统关机/重启路径：不再阻塞操作系统，也不弹任务确认。 */
@@ -301,6 +318,13 @@ function createWindow(appSettings: AppSettings): void {
     win.webContents.on('did-finish-load', () => {
       applyZoom(win, store);
       syncMainZoomCss(win, store);
+      // 冷启/崩溃重载/手动刷新后把主进程权威主题同步到窗口与渲染层（避免 launch-time --cs-theme 或陈旧 matchMedia 滞留）。
+      const currentThemeMode = store.get().themeMode;
+      const resolved = resolveMode(currentThemeMode);
+      applyWindowTheme(win, { mode: resolved });
+      if (currentThemeMode === 'system') {
+        win.webContents.send(IPC.systemThemeChanged, resolved === 'dark');
+      }
       if (externalFolderDelivery.size > 0 || pendingShowExternalFolder) {
         queueMicrotask(() => replayPendingExternalFolders());
       }
@@ -408,6 +432,10 @@ function createWindow(appSettings: AppSettings): void {
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
+  });
+
+  mainWindow.on('focus', () => {
+    void opencodeWatcher?.checkExternalCredentialDrift().catch(() => undefined);
   });
 
   sessions?.attach(mainWindow.webContents);
@@ -900,6 +928,8 @@ function startApp(): void {
     setDarwinLoginShellEnvReady(loginEnvReady);
     // 数据目录来源诊断行（解析发生在 ready 前，此处 logger 已就绪再输出）。
     logDataDirResolution();
+    // 数据目录待删标记执行：仅在持有单例锁且 app ready + logger 就绪后执行，避开第二实例竞态与隔离模式误删。
+    void processPendingOldDataDir().catch((err) => log.warn('app.startup', 'pending old data dir removal failed', undefined, err));
     // 主进程最后一道网：未捕获异常/未处理 rejection 全量落日志（不退出，
     // Electron 默认行为继续；崩溃类异常交给系统 crash reporter）。
     process.on('uncaughtException', (err) => log.error('app.error', 'uncaught exception', undefined, err));
@@ -917,6 +947,21 @@ function startApp(): void {
     healAutostart();
     const settings = new SettingsStore();
     settingsStore = settings;
+    let syncingThemeSource = false;
+    syncNativeThemeSource(settings.get().themeMode);
+    unsubNativeTheme?.();
+    unsubNativeTheme = watchSystemTheme((dark) => {
+      if (syncingThemeSource) return;
+      if (settings.get().themeMode !== 'system') return;
+      const mode = dark ? 'dark' : 'light';
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        applyWindowTheme(mainWindow, { mode });
+        mainWindow.webContents.send(IPC.systemThemeChanged, dark);
+      }
+      webBrowser?.syncTheme(mode);
+      pet?.setTheme(mode);
+      syncNotificationPopupTheme(mode);
+    });
     // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置
     // 再清一轮（用户设 <14 天时把更早的分片一并删掉）。
     setLogRetentionDays(settings.get().logRetentionDays);
@@ -987,6 +1032,27 @@ function startApp(): void {
     // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
+    opencodeHost.setDefaultDirectoryProvider(() =>
+      pickRecentProjectDirectory(sessions?.list() ?? [], 'opencode'),
+    );
+    opencodeWatcher = new OpencodeCatalogWatcher(opencodeHost, opencodeHub, {
+      isEngineIdle: () => (sessions?.engineCliUpdateBlockers('opencode') ?? 0) === 0,
+      onCatalogUpdated: (catalog) => {
+        invalidateEngineSettingsCatalog();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(IPC.opencodeCatalogUpdated, catalog);
+        }
+      },
+      onIntegrationsUpdated: (snap) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(IPC.opencodeIntegrationsUpdated, snap);
+        }
+      },
+    });
+    opencodeHost.setIntegrationsProvider((refresh) => opencodeWatcher!.getIntegrationsSnapshot(refresh));
+    sessions.addEngineIdleListener('opencode', () => {
+      void opencodeWatcher?.onEngineIdle().catch(() => undefined);
+    });
     // 启动影子 git 可观测性：JSONL 日志 + 性能监控（零侵入架构）。
     enableObservability();
     // 共享 server 引擎的全局子代理配置接线（host spawn 期现取，避免旧快照）。
@@ -1293,6 +1359,24 @@ function startApp(): void {
         applyAppMenu(next.language);
         refreshTrayMenu();
       }
+      if (next.themeMode !== before.themeMode) {
+        syncingThemeSource = true;
+        try {
+          syncNativeThemeSource(next.themeMode);
+        } finally {
+          syncingThemeSource = false;
+        }
+        const mode = resolveMode(next.themeMode);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          applyWindowTheme(mainWindow, { mode });
+          if (next.themeMode === 'system') {
+            mainWindow.webContents.send(IPC.systemThemeChanged, mode === 'dark');
+          }
+        }
+        webBrowser?.syncTheme(mode);
+        pet?.setTheme(mode);
+        syncNotificationPopupTheme(mode);
+      }
       if (next.language !== before.language || next.themeMode !== before.themeMode) {
         webBrowser?.syncPopupChromeSettings();
       }
@@ -1519,6 +1603,9 @@ function startApp(): void {
       disposeAntigravityWarmupService();
       unsubAgyPool?.();
       unsubAgyPool = undefined;
+      unsubNativeTheme?.();
+      unsubNativeTheme = undefined;
+      opencodeWatcher?.dispose();
       opencodeHost?.stop();
       kapHost?.stop();
       dshHost?.stop();
@@ -1530,8 +1617,19 @@ function startApp(): void {
       webBrowser?.dispose();
       getDeviceMonitor().dispose();
       return {
-        detached: () => Promise.allSettled([markInterrupted, sessions!.disposeAll()]),
-        awaited: () => Promise.allSettled([markInterrupted, agentsStop, xagentDispose, sessions!.disposeAll(), browser?.stop(), computer?.stop()]),
+        detached: () =>
+          Promise.allSettled([markInterrupted, sessions!.disposeAll()]).then(() =>
+            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]),
+          ),
+        awaited: () =>
+          Promise.allSettled([
+            markInterrupted,
+            agentsStop,
+            xagentDispose,
+            sessions!.disposeAll(),
+            browser?.stop(),
+            computer?.stop(),
+          ]).then(() => Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()])),
       };
     },
     isDev: () => isDev,
@@ -1553,6 +1651,7 @@ function startApp(): void {
   });
   quitFlow = flow;
   app.on('before-quit', (event) => flow.beforeQuit(event));
+  app.on('will-quit', () => stopDarwinRegistryWatchdog());
   // POSIX 外部 SIGTERM（systemd scope stop / 桌面注销 / 系统管理终止）：跳过交互退出确认弹窗，
   // 直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。
   if (process.platform !== 'win32') {

@@ -19,7 +19,10 @@ import { execFile, execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
-const execFileAsync = promisify(execFile);
+/** 延迟获取 promisify(execFile)，避免单测仅 mock `spawn` 时模块顶层加载即炸。 */
+function getExecFileAsync() {
+  return promisify(execFile);
+}
 
 /** SIGTERM 与 SIGKILL 之间的宽限期。 */
 export const TERMINATE_GRACE_MS = 3_000;
@@ -30,7 +33,7 @@ export const TERMINATE_TIMEOUT_MS = 10_000;
 export function readDarwinProcessIdentitySync(pid: number, timeoutMs = 2_000): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
   try {
-    const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=,stat='], {
+    const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'stat='], {
       encoding: 'utf8',
       timeout: Math.max(1, Math.min(2_000, timeoutMs)),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -77,7 +80,7 @@ export async function identity(pid: number): Promise<string | undefined> {
       return startTicks ? `linux:${startTicks}` : undefined;
     }
     if (process.platform === 'win32') {
-      const { stdout } = await execFileAsync('powershell', [
+      const { stdout } = await getExecFileAsync()('powershell', [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
@@ -87,7 +90,7 @@ export async function identity(pid: number): Promise<string | undefined> {
       return created ? `win32:${created}` : undefined;
     }
     const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
-    const { stdout } = await execFileAsync(psBin, ['-p', String(pid), '-o', 'lstart=,stat='], {
+    const { stdout } = await getExecFileAsync()(psBin, ['-p', String(pid), '-o', 'lstart=', '-o', 'stat='], {
       encoding: 'utf8',
       timeout: 5_000,
       env: { ...process.env, LC_ALL: 'C' },
@@ -160,7 +163,7 @@ export async function terminate(
   }
   if (process.platform === 'win32') {
     try {
-      await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
+      await getExecFileAsync()('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
     } catch (err) {
       if (alive(pid)) throw err;
     }

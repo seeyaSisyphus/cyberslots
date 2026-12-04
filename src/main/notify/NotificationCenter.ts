@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { NotificationCenterItem, NotificationKind } from '@shared/types';
+import type { NotificationCenterItem, NotificationKind, ResolvedMode } from '@shared/types';
 import { IPC } from '@shared/ipc';
 import { app } from 'electron';
 import type { SettingsStore } from '../config/settings';
@@ -53,6 +53,11 @@ export class NotificationCenter {
   /** 注册全量变更回调（RemoteService；undefined = 取消）。 */
   setOnChanged(cb: ((items: NotificationCenterItem[]) => void) | undefined): void {
     this.onChanged = cb;
+  }
+
+  /** 实时同步已打开通知弹窗的外观主题。 */
+  setTheme(mode: ResolvedMode): void {
+    this.popup.setTheme(mode);
   }
 
   /** 订阅单条新增通知事件（桌面萌宠等旁路消费）。返回取消订阅函数。 */
@@ -296,4 +301,9 @@ export function initNotificationCenter(
 export function notificationCenter(): NotificationCenter {
   if (!_nc) throw new Error('NotificationCenter not initialized — call initNotificationCenter first');
   return _nc;
+}
+
+/** 安全同步当前已打开的通知悬浮窗主题（通知中心尚未初始化时静默跳过）。 */
+export function syncNotificationPopupTheme(mode: ResolvedMode): void {
+  _nc?.setTheme(mode);
 }

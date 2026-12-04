@@ -10,11 +10,13 @@
  *   启动期孤儿清扫严格以本台账 + `lstart` 身份比对 + 原父进程死亡/复用复核为唯一击杀依据，fail-closed。
  */
 
+import type { ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { log } from '../log/logger';
 import { writeJsonAtomicSync } from '../util/atomicFile';
+import { spawnDarwinRegistryWatchdog } from './parentWatchdog';
 import { identity as readProcessIdentityAsync, readDarwinProcessIdentitySync } from './processIdentity';
 
 export { readDarwinProcessIdentitySync } from './processIdentity';
@@ -46,6 +48,173 @@ let cachedSelfIdentity: { pid: number; value: string } | undefined;
 let writeQueue: Promise<void> = Promise.resolve();
 const activeRegistrations = new Set<number>();
 const pendingUnregisters = new Set<number>();
+
+const REGISTRY_WATCHDOG_BACKOFF_MS = [1_000, 3_000, 10_000] as const;
+const REGISTRY_WATCHDOG_HEALTHY_MS = 30_000;
+const RUNTIME_INTERPRETER_RE = /^(?:node|bun|deno|tsx|python(?:\d+(?:\.\d+)*)?|osascript|electron)(?:\.exe)?$/i;
+const VALUE_TAKING_RUNTIME_FLAGS = new Set([
+  '--import',
+  '-r',
+  '--require',
+  '--loader',
+  '--experimental-loader',
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-l',
+]);
+let registryWatchdog: ChildProcess | undefined;
+let registryWatchdogRespawnTimer: NodeJS.Timeout | undefined;
+let registryWatchdogRetryCount = 0;
+let registryWatchdogStopped = false;
+let registryWatchdogFile: string | undefined;
+
+/** 从真实 spawn 命令与参数推导诊断用 pathHint（解释器运行脚本时取入口文件基名，其余取可执行基名）。 */
+export function managedChildPathHint(command: string, args: readonly string[] = [], fallback = ''): string {
+  const cmdBase = basename(command.trim());
+  if (cmdBase && !RUNTIME_INTERPRETER_RE.test(cmdBase)) return cmdBase;
+  for (let i = 0; i < args.length; i += 1) {
+    const trimmed = args[i]!.trim();
+    if (!trimmed) continue;
+    if (VALUE_TAKING_RUNTIME_FLAGS.has(trimmed)) {
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('-')) continue;
+    if (/^(?:[\\/]|[a-zA-Z]:[\\/])/.test(trimmed) || /\.(?:[cm]?js|[cm]?ts|py|sh)$/i.test(trimmed)) {
+      const argBase = basename(trimmed);
+      if (argBase) return argBase;
+    }
+  }
+  return cmdBase || fallback;
+}
+
+function ensureDarwinRegistryWatchdog(filePath: string, ownerIdentity: string, fromTimer = false): void {
+  if (process.platform !== 'darwin' || registryWatchdogStopped) return;
+  if (registryWatchdog) return;
+  if (!fromTimer && (registryWatchdogRespawnTimer || registryWatchdogRetryCount >= REGISTRY_WATCHDOG_BACKOFF_MS.length)) {
+    return;
+  }
+  registryWatchdogFile = filePath;
+  if (registryWatchdogRespawnTimer) {
+    clearTimeout(registryWatchdogRespawnTimer);
+    registryWatchdogRespawnTimer = undefined;
+  }
+  let wd: ChildProcess | undefined;
+  try {
+    wd = spawnDarwinRegistryWatchdog(filePath, process.pid, { ownerIdentity });
+  } catch (err) {
+    registryWatchdogRetryCount += 1;
+    log.warn('platform.ownership', 'darwin registry watchdog spawn failed', undefined, err);
+    return;
+  }
+  if (!wd) return;
+  registryWatchdog = wd;
+  // 提前挂 stdin error 监听：退出期写 retire-clean 时若看门狗已先被系统 SIGTERM/死亡，
+  // 异步 EPIPE 不会升级为主进程 uncaughtException。
+  wd.stdin?.on?.('error', () => { /* watchdog already exited / EPIPE */ });
+  const startedAt = Date.now();
+  let stderrTail = '';
+  wd.stderr?.on?.('data', (chunk: Buffer | string) => {
+    stderrTail = (stderrTail + String(chunk)).slice(-512);
+  });
+  wd.once('error', (err) => {
+    if (registryWatchdog !== wd) return;
+    registryWatchdog = undefined;
+    registryWatchdogRetryCount += 1;
+    log.warn('platform.ownership', 'darwin registry watchdog error', undefined, err);
+  });
+  wd.once('exit', (code, signal) => {
+    if (registryWatchdog !== wd) return;
+    registryWatchdog = undefined;
+    if (registryWatchdogStopped) return;
+    const nextAttempt = Date.now() - startedAt >= REGISTRY_WATCHDOG_HEALTHY_MS ? 0 : registryWatchdogRetryCount;
+    const delayMs = REGISTRY_WATCHDOG_BACKOFF_MS[nextAttempt];
+    registryWatchdogRetryCount = nextAttempt + 1;
+    log.warn('platform.ownership', 'darwin registry watchdog exited unexpectedly', {
+      code: code ?? undefined,
+      signal: signal ?? undefined,
+      stderr: stderrTail.trim() || undefined,
+      attempt: nextAttempt + 1,
+      willRetry: delayMs !== undefined,
+    });
+    if (delayMs === undefined) return;
+    registryWatchdogRespawnTimer = setTimeout(() => {
+      registryWatchdogRespawnTimer = undefined;
+      if (registryWatchdogStopped || registryWatchdog || !registryWatchdogFile) return;
+      ensureDarwinRegistryWatchdog(registryWatchdogFile, ownerIdentity, true);
+    }, delayMs);
+    registryWatchdogRespawnTimer.unref?.();
+  });
+}
+
+/** 等待已排队的台账写入落盘（退出收尾用，避免注销写入未落盘进程即退出）。 */
+export function flushManagedChildRegistry(): Promise<void> {
+  return writeQueue;
+}
+
+/** 正常退出时异步放行 macOS 应用级台账看门狗并短暂等待 `retire-clean` 刷新/离场，避免 will-quit 管道未刷出。 */
+export function stopDarwinRegistryWatchdogAsync(timeoutMs = 150): Promise<void> {
+  registryWatchdogStopped = true;
+  registryWatchdogRetryCount = 0;
+  if (registryWatchdogRespawnTimer) {
+    clearTimeout(registryWatchdogRespawnTimer);
+    registryWatchdogRespawnTimer = undefined;
+  }
+  const wd = registryWatchdog;
+  registryWatchdog = undefined;
+  if (!wd || wd.exitCode != null || wd.signalCode != null || !wd.stdin || wd.stdin.destroyed) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const stdin = wd.stdin;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      wd.off?.('exit', done);
+      wd.off?.('close', done);
+      stdin?.off?.('error', done);
+      resolve();
+    };
+    const timer = setTimeout(done, Math.max(0, timeoutMs));
+    timer.unref?.();
+    wd.once?.('exit', done);
+    wd.once?.('close', done);
+    stdin?.once?.('error', done);
+    try {
+      if (stdin && !stdin.destroyed) {
+        stdin.write('retire-clean\n');
+        stdin.end();
+      } else {
+        done();
+      }
+    } catch {
+      done();
+    }
+  });
+}
+
+/** 正常退出时放行 macOS 应用级台账看门狗（发 `retire-clean` 后关 stdin，不杀任何进程；will-quit 同步兜底）。 */
+export function stopDarwinRegistryWatchdog(): void {
+  registryWatchdogStopped = true;
+  registryWatchdogRetryCount = 0;
+  if (registryWatchdogRespawnTimer) {
+    clearTimeout(registryWatchdogRespawnTimer);
+    registryWatchdogRespawnTimer = undefined;
+  }
+  const wd = registryWatchdog;
+  registryWatchdog = undefined;
+  if (!wd || wd.exitCode != null || wd.signalCode != null || !wd.stdin || wd.stdin.destroyed) return;
+  try {
+    wd.stdin.write('retire-clean\n');
+    wd.stdin.end();
+  } catch {
+    /* already exited */
+  }
+}
 
 /** 由主进程启动期 `resolveUserDataDir()` 之后立即初始化一次；纯 Node 单测可不设并走显式 `filePath`。 */
 export function initManagedChildrenRegistry(userDataDir: string | undefined): void {
@@ -273,6 +442,9 @@ export function registerDarwinManagedChild(input: RegisterManagedChildInput): vo
       if (pendingUnregisters.has(input.pid)) return;
       const parentIdentity = input.parentIdentity ?? resolveSelfIdentity(ppid);
       if (!parentIdentity) return;
+      if (!input.filePath) {
+        ensureDarwinRegistryWatchdog(targetFile, parentIdentity);
+      }
       let childIdentity = input.childIdentity ?? (await readProcessIdentityAsync(input.pid));
       if (!childIdentity && !input.childIdentity) {
         await new Promise((resolve) => setTimeout(resolve, 40));

@@ -259,7 +259,7 @@ async function queryDarwinPortHolder(port: number): Promise<PortHolder | null> {
 
   const [lsofConfirmOut, holderStdout, holderEnvStdout] = await Promise.all([
     execFileText('/usr/sbin/lsof', ['-nP', '-p', String(firstPid), '-a', `-iTCP:${port}`, '-sTCP:LISTEN'], PROBE_TIMEOUT_MS, 64 * 1024).catch(() => ''),
-    execFileText('/bin/ps', ['-p', String(firstPid), '-o', 'pid=,ppid=,command='], PROBE_TIMEOUT_MS).catch(() => ''),
+    execFileText('/bin/ps', ['-ww', '-p', String(firstPid), '-o', 'pid=', '-o', 'ppid=', '-o', 'command='], PROBE_TIMEOUT_MS).catch(() => ''),
     execFileText('/bin/ps', ['-E', '-ww', '-p', String(firstPid), '-o', 'command='], PROBE_TIMEOUT_MS).catch(() => ''),
   ]);
   const holderMatch = /^\s*\d+\s+(\d+)\s+/.exec(holderStdout.trim());
@@ -268,9 +268,9 @@ async function queryDarwinPortHolder(port: number): Promise<PortHolder | null> {
   const managedVerified = Boolean(lsofConfirmOut.trim()) && verifyDarwinRelayEnv(holderEnvStdout, port);
   const [parentCommStdout, allPsOut, holderIdentity, ppidIdentity] = await Promise.all([
     ppid > 1
-      ? execFileText('/bin/ps', ['-p', String(ppid), '-o', 'comm='], PROBE_TIMEOUT_MS).catch(() => '')
+      ? execFileText('/bin/ps', ['-ww', '-p', String(ppid), '-o', 'comm='], PROBE_TIMEOUT_MS).catch(() => '')
       : Promise.resolve(''),
-    execFileText('/bin/ps', ['-axo', 'pid=,ppid=,command='], PROBE_TIMEOUT_MS, 4 * 1024 * 1024),
+    execFileText('/bin/ps', ['-ax', '-ww', '-o', 'pid=', '-o', 'ppid=', '-o', 'command='], PROBE_TIMEOUT_MS, 4 * 1024 * 1024),
     readProcessIdentity(firstPid).catch(() => undefined),
     ppid > 1 ? readProcessIdentity(ppid).catch(() => undefined) : Promise.resolve(undefined),
   ]);
@@ -340,7 +340,7 @@ export interface PosixKillDeps {
 export async function killPosixTargets(pid: number, tree: boolean, deps: PosixKillDeps = {}): Promise<void> {
   const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
   const listPairs =
-    deps.listProcessPairs ?? (() => execFileText(psBin, ['-axo', 'pid=,ppid='], 5_000));
+    deps.listProcessPairs ?? (() => execFileText(psBin, ['-ax', '-o', 'pid=', '-o', 'ppid='], 5_000));
   const readId = deps.readIdentity ?? readProcessIdentity;
   const sendSig = deps.killSignal ?? ((p: number, sig: NodeJS.Signals) => process.kill(p, sig));
   const checkAlive = deps.isAlive ?? isProcessAlive;

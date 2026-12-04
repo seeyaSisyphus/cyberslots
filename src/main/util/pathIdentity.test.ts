@@ -126,4 +126,26 @@ describe('pathIdentity realpath', () => {
       physicalPathKey('/tmp/café', { caseInsensitive: true }),
     );
   });
+
+  it.skipIf(process.platform === 'win32')('非 ASCII / 纯数字目录名沿同卷祖先链探活大小写策略，不依赖外部 stat 子进程', () => {
+    const base = tempDir('cs-nonascii-case-');
+    const cjkDir = join(base, '数据', '2026');
+    mkdirSync(cjkDir, { recursive: true });
+    // 以 darwin 口径检测当前卷大小写属性（Linux ext4 为 false、macOS 默认 APFS 为 true），且不抛错、不写探针文件。
+    const baseRes = pathVolumeCaseInsensitive(base, 'darwin');
+    const cjkRes = pathVolumeCaseInsensitive(cjkDir, 'darwin');
+    expect(cjkRes).toBe(baseRes);
+    expect(readdirSync(cjkDir)).toEqual([]);
+  });
+
+  it('悬空/跨平台不可解析路径在 darwin 口径下不抛异常，且物理键保留既有祖先大小写', () => {
+    expect(pathVolumeCaseInsensitive('Z:\\No\\Such\\Dir', 'darwin')).toBe(false);
+    expect(() => physicalPathKey('Z:\\No\\Such\\Dir', { platform: 'darwin' })).not.toThrow();
+    if (!winHost) {
+      const base = tempDir('cs-mixed-case-');
+      const upper = join(base, 'MixedParent');
+      mkdirSync(upper, { recursive: true });
+      expect(isPathWithinPhysical(join(upper, 'NewChild'), upper, { platform: 'darwin' })).toBe(true);
+    }
+  });
 });

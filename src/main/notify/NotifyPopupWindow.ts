@@ -68,6 +68,13 @@ export class NotifyPopupWindow {
     this.timer = setTimeout(() => this.close(), FAILSAFE_MS);
   }
 
+  /** 实时同步已打开通知弹窗的外观主题（跟随系统或手动切换主题时生效）。 */
+  setTheme(mode: ResolvedMode): void {
+    if (!this.win || this.win.isDestroyed()) return;
+    this.win.setBackgroundColor(POPUP_BG[mode] ?? POPUP_BG.light);
+    this.win.webContents.send('notify-popup:theme', mode);
+  }
+
   // ------------------------------------------------------------ 内部
 
   private create(): void {

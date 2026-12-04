@@ -223,6 +223,27 @@ describe('killProcessTree', () => {
     expect(treeSignal).toHaveBeenCalledWith(502, 'SIGKILL');
   });
 
+  it('darwin group 模式合并组内与非同组后代，且升级阶段对直接子进程只发一次 SIGKILL', () => {
+    const { ports, signal, timers } = makePorts({
+      platform: 'darwin',
+      groupPids: () => [800, 801],
+      descendantPids: () => [802],
+      readIdentity: (pid) => `ps:${pid}`,
+    });
+    const child = new FakeChild(800);
+    killProcessTree(child, { group: true }, ports);
+    expect(child.kill).toHaveBeenCalledTimes(1);
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(signal).toHaveBeenCalledWith(801, 'SIGTERM');
+    expect(signal).toHaveBeenCalledWith(802, 'SIGTERM');
+
+    timers[0]!.handler();
+    expect(child.kill).toHaveBeenCalledTimes(2);
+    expect(child.kill).toHaveBeenNthCalledWith(2, 'SIGKILL');
+    expect(signal).toHaveBeenCalledWith(801, 'SIGKILL');
+    expect(signal).toHaveBeenCalledWith(802, 'SIGKILL');
+  });
+
   it('darwin 身份不可读的后代首轮与升级都 fail-closed，不用进程组盲杀替代', () => {
     const { ports, signal, timers } = makePorts({
       platform: 'darwin',

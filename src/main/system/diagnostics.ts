@@ -126,7 +126,7 @@ async function snapshotProcesses(): Promise<RawProcRow[] | null> {
     try {
       const { stdout } = await execFileAsync(
         '/bin/ps',
-        ['-axo', 'pid=,ppid=,rss=,time=,comm='],
+        ['-ax', '-ww', '-o', 'pid=', '-o', 'ppid=', '-o', 'rss=', '-o', 'time=', '-o', 'comm='],
         { encoding: 'utf8', timeout: ENUM_TIMEOUT_MS, maxBuffer: MAX_BUFFER },
       );
       const rows = parseDarwinPsRows(stdout);

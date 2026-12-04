@@ -42,7 +42,7 @@ import type { ManagedSkillEntry, EngineId, SkillTargetId } from '@shared/types';
 import { isValidSkillName, SKILL_TARGET_IDS } from '@shared/extensionRegistry';
 import { rebuildSkillMd, validateProposal, type SkillProposalItem } from '@shared/skillProposal';
 
-import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
+import { claudeConfigDir, codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -218,7 +218,7 @@ export class SkillService {
   }
 
   private resolver(): ReturnType<typeof defaultSkillTargetDir> {
-    return defaultSkillTargetDir(homedir(), codexHomeDir(), kimiHomeDir());
+    return defaultSkillTargetDir(homedir(), codexHomeDir(), kimiHomeDir(), claudeConfigDir());
   }
 
   private entries(): ManagedSkillEntry[] {

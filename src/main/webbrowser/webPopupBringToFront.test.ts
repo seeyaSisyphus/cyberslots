@@ -87,6 +87,7 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
       this.loadedUrls.push(url);
     });
     loadFile = vi.fn(async () => undefined);
+    close = vi.fn(() => { this.destroyed = true; });
   }
 
   const wins: HoistedWindow[] = [];
@@ -292,6 +293,7 @@ type TestView = InstanceType<typeof FakeView>;
 
 function createService(
   popupBounds: { x: number; y: number; width: number; height: number } | null = null,
+  tabLimit = 20,
 ): { service: WebBrowserService; mainWin: TestWin; settingsSet: ReturnType<typeof vi.fn> } {
   const settingsSet = vi.fn();
   const settings = {
@@ -303,7 +305,7 @@ function createService(
         partitionScope: 'session',
         ownershipRules: [],
         trustedCerts: [],
-        tabLimit: 8,
+        tabLimit,
         viewLruLimit: 3,
         viewportDefault: 'adaptive',
         devtoolsMode: 'detach',
@@ -364,11 +366,15 @@ describe('WebBrowserService · 弹出窗最小化/遮挡后打开链接唤回最
     expect(popup.isVisible()).toBe(true);
     expect(popup.isFocused()).toBe(true);
     expect(popup.calls).toEqual(['restore', 'moveTop', 'focus']);
-    expect(view.webContents.loadURL).toHaveBeenCalledWith('https://example.org/docs');
+    const newView = fakeViews.at(-1)!;
+    expect(newView).not.toBe(view);
+    expect(newView.webContents.loadURL).toHaveBeenCalledWith('https://example.org/docs');
+    expect(view.webContents.loadURL).not.toHaveBeenCalledWith('https://example.org/docs');
+    expect(service.getState('s1').tabs).toHaveLength(2);
     // restore 事件同步重排了 WebContentsView bounds
-    expect(view.boundsHistory.length).toBeGreaterThanOrEqual(1);
-    expect(view.currentBounds.width).toBeGreaterThan(0);
-    expect(view.currentBounds.height).toBeGreaterThan(0);
+    expect(newView.boundsHistory.length).toBeGreaterThanOrEqual(1);
+    expect(newView.currentBounds.width).toBeGreaterThan(0);
+    expect(newView.currentBounds.height).toBeGreaterThan(0);
   });
 
   it('弹出并最小化且隐藏时，空 URL open()（如通知激活）也先恢复再显示并唤到最前端', async () => {
@@ -608,5 +614,98 @@ describe('WebBrowserService · 弹出独立窗口自动最大化与还原', () =
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('WebBrowserService · 对话链接开新页签与上限提示', () => {
+  beforeEach(() => {
+    fakeWins.length = 0;
+    fakeViews.length = 0;
+  });
+
+  async function settleNav(view: TestView): Promise<void> {
+    await new Promise((r) => setTimeout(r, 0));
+    view.webContents.emit('did-stop-loading');
+  }
+
+  it('连续打开 3 个不同链接时依次新建并激活 3 个页签，绝不覆盖前两个页签', async () => {
+    const { service } = createService();
+
+    expect(await service.open('s1', 'https://a.example/1', '/proj')).toEqual({ ok: true });
+    const v1 = fakeViews.at(-1)!;
+    await settleNav(v1);
+
+    expect(await service.open('s1', 'https://b.example/2', '/proj')).toEqual({ ok: true });
+    const v2 = fakeViews.at(-1)!;
+    await settleNav(v2);
+
+    expect(await service.open('s1', 'https://c.example/3', '/proj')).toEqual({ ok: true });
+    const v3 = fakeViews.at(-1)!;
+    await settleNav(v3);
+
+    const state = service.getState('s1');
+    expect(state.tabs.map((t) => t.url)).toEqual([
+      'https://a.example/1',
+      'https://b.example/2',
+      'https://c.example/3',
+    ]);
+    expect(state.activeTabId).toBe(state.tabs[2]!.id);
+    expect(v1.webContents.loadURL).not.toHaveBeenCalledWith('https://b.example/2');
+    expect(v1.webContents.loadURL).not.toHaveBeenCalledWith('https://c.example/3');
+    expect(v2.webContents.loadURL).not.toHaveBeenCalledWith('https://c.example/3');
+  });
+
+  it('当前活动页签为空白用户页签时直接复用；点击已有同 URL 用户页签时直接切换激活不重复开', async () => {
+    const { service } = createService();
+
+    await service.open('s1', 'https://a.example/1', '/proj');
+    await settleNav(fakeViews.at(-1)!);
+
+    // 点「+」建空白用户页签后再点对话链接 → 原位复用该空白页签
+    expect(service.tabNew('s1')).toEqual({ ok: true });
+    const blankView = fakeViews.at(-1)!;
+    expect(service.getState('s1').tabs).toHaveLength(2);
+
+    await service.open('s1', 'https://b.example/2', '/proj');
+    await settleNav(blankView);
+    let state = service.getState('s1');
+    expect(state.tabs).toHaveLength(2);
+    expect(state.tabs.map((t) => t.url)).toEqual(['https://a.example/1', 'https://b.example/2']);
+
+    // 再次点击第一个链接 → 切回 tab-1 而不开第 3 个页签
+    const callsBefore = fakeViews[0]!.webContents.loadURL.mock.calls.length;
+    expect(await service.open('s1', 'https://a.example/1', '/proj')).toEqual({ ok: true });
+    state = service.getState('s1');
+    expect(state.tabs).toHaveLength(2);
+    expect(state.activeTabId).toBe(state.tabs[0]!.id);
+    expect(fakeViews[0]!.webContents.loadURL.mock.calls.length).toBe(callsBefore);
+  });
+
+  it('达到页签上限时返回 tab-limit 且不覆盖既有与冻结页签；切回已开链接仍放行', async () => {
+    const { service } = createService(null, 2);
+
+    await service.open('s1', 'https://a.example/1', '/proj');
+    await settleNav(fakeViews.at(-1)!);
+    await service.open('s1', 'https://b.example/2', '/proj');
+    await settleNav(fakeViews.at(-1)!);
+    const firstTabId = service.getState('s1').tabs[0]!.id;
+    service.setTabFrozen('s1', firstTabId, true);
+
+    expect(await service.open('s1', 'https://c.example/3', '/proj')).toEqual({
+      ok: false,
+      reason: 'tab-limit',
+      limit: 2,
+    });
+    expect(service.tabNew('s1')).toEqual({ ok: false, reason: 'tab-limit', limit: 2 });
+
+    let state = service.getState('s1');
+    expect(state.tabs.map((t) => t.url)).toEqual(['https://a.example/1', 'https://b.example/2']);
+    expect(state.tabs[0]!.frozen).toBe(true);
+
+    // 满上限时点击已打开的冻结页签仍能切换唤醒
+    expect(await service.open('s1', 'https://a.example/1', '/proj')).toEqual({ ok: true });
+    state = service.getState('s1');
+    expect(state.activeTabId).toBe(firstTabId);
+    expect(state.tabs[0]!.frozen).toBe(false);
   });
 });

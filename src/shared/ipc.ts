@@ -32,6 +32,7 @@ import type {
   GoalControlAction,
   HolidayCalendarStatus,
   OpencodeCatalog,
+  OpencodeIntegrationsSnapshot,
   OmpCatalog,
   OmpQuota,
   PermissionMode,
@@ -203,6 +204,7 @@ export const IPC = {
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
   dataDirGet: 'data-dir:get',
+  dataDirStatus: 'data-dir:status',
   dataDirSet: 'data-dir:set',
   dataDirInspect: 'data-dir:inspect',
   dataDirMigrate: 'data-dir:migrate',
@@ -273,6 +275,9 @@ export const IPC = {
   /** 升级实时进度（主 → 渲染）：阶段 / 字节 / 速度 / ETA（节流推送）。 */
   engineCliUpdateProgress: 'engine-cli:update-progress',
   opencodeCatalogGet: 'opencode:catalog-get',
+  opencodeCatalogUpdated: 'opencode:catalog-updated',
+  opencodeIntegrationsGet: 'opencode:integrations-get',
+  opencodeIntegrationsUpdated: 'opencode:integrations-updated',
   ompCatalogGet: 'omp:catalog-get',
   dshCatalogGet: 'dsh:catalog-get',
   dshCatalogUpdated: 'dsh:catalog-updated',
@@ -294,6 +299,10 @@ export const IPC = {
   antigravityWarmupUpdated: 'antigravity:warmup-updated',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
+  /** 查询主进程当前 nativeTheme 深浅色态（冷启/崩溃重载/切回 system 模式对账用）。 */
+  systemThemeGet: 'window:system-theme-get',
+  /** 操作系统深浅色外观切换推送（主进程 nativeTheme 'updated' → 渲染层 systemDark 同步）。 */
+  systemThemeChanged: 'window:system-theme-changed',
   badgeSet: 'window:badge-set',
   cronList: 'cron:list',
   cronSave: 'cron:save',
@@ -1051,6 +1060,20 @@ export interface DataDirResult {
   pending: string;
   /** pending 与 current 相同（目标即当前目录）。 */
   applied: boolean;
+}
+
+/** 数据目录完整状态（设置页初始化用：区分当前生效目录、默认目录、指针与是否偏离默认）。 */
+export interface DataDirStatus {
+  /** 本次启动实际生效的数据目录。 */
+  current: string;
+  /** 默认数据目录（无指针时的目录）。 */
+  defaultDir: string;
+  /** 当前指针文件指向的目录（'' = 无自定义指针 / 恢复默认）。 */
+  pointer: string;
+  /** 当前目录或指针是否偏离默认目录（用于控制「恢复默认」按钮可用态）。 */
+  isCustom: boolean;
+  /** 指针指向的目标与当前生效目录不一致（需要重启才能生效）。 */
+  needsRestart: boolean;
 }
 
 /** 数据目录迁移目标预览（IPC 返回）。 */
@@ -2030,6 +2053,8 @@ export interface CyberSlotsApi {
   settingsSet(patch: SettingsWritePatch): Promise<AppSettings>;
   /** 当前生效的数据目录（app.getPath('userData')）。 */
   dataDirGet(): Promise<string>;
+  /** 当前数据目录完整状态（含默认目录、指针与是否自定义，供设置页初始化「恢复默认」）。 */
+  dataDirStatus(): Promise<DataDirStatus>;
   /** 设置数据目录指针（'' = 恢复默认）；目录不存在时下次启动自动创建。 */
   dataDirSet(path: string): Promise<DataDirResult>;
   /** 预览迁移目标（'' = 默认目录）：解析后路径 / 是否当前目录 / 是否非空。 */
@@ -2138,6 +2163,12 @@ export interface CyberSlotsApi {
   onEngineCliUpdateProgress(listener: (progress: EngineCliUpdateProgress) => void): () => void;
   /** opencode 模型目录（主进程代理 /config/providers，按需启动 server）。 */
   opencodeCatalogGet(force?: boolean): Promise<OpencodeCatalog>;
+  /** 订阅 opencode 目录更新（异步 provider 发现或外部凭据同步重启后主进程推全量）。 */
+  onOpencodeCatalogUpdated(listener: (catalog: OpencodeCatalog) => void): () => void;
+  /** 读取 opencode `/api/integration` 连接只读快照（不含密钥；不单独起服）。 */
+  opencodeIntegrationsGet(refresh?: boolean): Promise<OpencodeIntegrationsSnapshot>;
+  /** 订阅 opencode 连接快照更新（OAuth 凭据变更 / needs_auth / 待重启提示）。 */
+  onOpencodeIntegrationsUpdated(listener: (snapshot: OpencodeIntegrationsSnapshot) => void): () => void;
   /** omp 模型目录（主进程代理 `omp models --json`，带缓存）。 */
   ompCatalogGet(force?: boolean): Promise<OmpCatalog>;
   /** dsh 模型目录（主进程代理 `session/modelCatalog`，按 server 代次缓存 + 失效信号重拉）。 */
@@ -2166,6 +2197,10 @@ export interface CyberSlotsApi {
   ompQuota(force?: boolean): Promise<OmpQuota>;
   /** Push the resolved appearance to main so the native title bar matches. */
   themeSync(appearance: WindowAppearance): Promise<void>;
+  /** Query authoritative OS dark/light state from main `nativeTheme`. */
+  systemThemeGet(): Promise<boolean>;
+  /** Subscribe to OS dark/light appearance changes pushed from main `nativeTheme`. */
+  onSystemThemeChanged(listener: (dark: boolean) => void): () => void;
   /** 任务栏角标（Windows overlay icon）：dataUrl = renderer 画好的角标图；
    *  null = 清除。「等你处理」数量变化时由 App 侧推送。 */
   badgeSet(dataUrl: string | null, description: string): Promise<void>;
