@@ -606,6 +606,15 @@ function setupAnnotateDom(html = '<!doctype html><html><body><button id="btn">�
   return { dom, w, sent, getShadow: () => capturedShadow };
 }
 
+/** 轮询等待异步 rAF -> setTimeout(0) 链落盘，避免 CI 并发满载下 25ms 固定 sleep 偶发超时。 */
+async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / 提交无残影', () => {
   it('primary=collect 时主钮触发 collect、次钮触发 send、Ctrl+Enter 跟随主钮 collect', async () => {
     const { dom, w, sent, getShadow } = setupAnnotateDom();
@@ -625,7 +634,7 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     ta.value = '改成品牌金';
     primaryBtn.click();
     expect(card.style.display).toBe('none');
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.some((p) => p.type === 'submit'));
     expect(sent.find((p) => p.type === 'submit')?.action).toBe('collect');
 
     // Ctrl+Enter 同样按 primaryAction (collect) 提交
@@ -633,7 +642,7 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
     ta.value = '再测一次';
     card.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.some((p) => p.type === 'submit'));
     expect(sent.find((p) => p.type === 'submit')?.action).toBe('collect');
 
     // 次钮触发 send
@@ -641,7 +650,7 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
     ta.value = '立即发送';
     ghostBtn.click();
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.some((p) => p.type === 'submit'));
     expect(sent.find((p) => p.type === 'submit')?.action).toBe('send');
   });
 
@@ -768,7 +777,7 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     // 默认不勾选 → 不附带 html
     ta.value = '改一下样式';
     card.querySelector('.primary')!.click();
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.length >= 1);
     expect(sent[0]).toMatchObject({ type: 'submit', instruction: '改一下样式' });
     expect('html' in sent[0]!).toBe(false);
 
@@ -778,7 +787,7 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     (card.querySelector('.hi input')! as unknown as { checked: boolean }).checked = true;
     card.querySelector('textarea')!.value = '附带结构';
     card.querySelector('.primary')!.click();
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.length >= 2);
     expect(sent[1]!.html).toBe('<div id="target" class="card-box">hello</div>');
     expect(sent[1]!.htmlTruncated).toBeUndefined();
 
@@ -789,7 +798,7 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     (card.querySelector('.hi input')! as unknown as { checked: boolean }).checked = true;
     card.querySelector('textarea')!.value = '太大了';
     card.querySelector('.primary')!.click();
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.length >= 3);
     const clip = sent[2]!.html as string;
     expect(sent[2]!.htmlTruncated).toBe(true);
     expect(clip.length).toBeLessThanOrEqual(100000);
@@ -801,13 +810,13 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     expect(w.__cyberAnnotate.setActive(true, { lang: 'en', regionOnly: true })).toBe(true);
     dom.window.dispatchEvent(new dom.window.MouseEvent('mousedown', { clientX: 10, clientY: 10, bubbles: true }));
     dom.window.dispatchEvent(new dom.window.MouseEvent('mousemove', { clientX: 120, clientY: 80, buttons: 1, bubbles: true }));
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => (shadow.querySelector('.rg') as { style?: { display?: string } } | null)?.style?.display === 'block');
     dom.window.dispatchEvent(new dom.window.MouseEvent('mouseup', { clientX: 120, clientY: 80, bubbles: true }));
     expect(hiWrap.style.display).toBe('none');
     expect(card.querySelector('.hi span')!.textContent).toBe('Attach element HTML');
     card.querySelector('textarea')!.value = 'region note';
     card.querySelector('.primary')!.click();
-    await new Promise((r) => setTimeout(r, 25));
+    await waitUntil(() => sent.length >= 1);
     expect('html' in sent[0]!).toBe(false);
   });
 });

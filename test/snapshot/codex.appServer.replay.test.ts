@@ -1211,10 +1211,14 @@ function canonicalizeNoticeOrder(value: unknown): Json {
   if (events === undefined && eventTypes === undefined) return record;
   const canonical: Json = { ...record };
   if (events !== undefined) {
-    canonical.events = noticeFirst(
-      noticeFirst(events, isAsyncSubagentModelBackfill),
-      (event) =>
-        typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice',
+    // 异步 notice / 子代理模型回填挪到队首后，原本被它们隔开的相邻同 turn delta 必须再次合并，
+    // 否则 `thread/list` 回包穿插进两帧 `thinking.delta` 之间时会在比对阶段假红。
+    canonical.events = coalesceDeltas(
+      noticeFirst(
+        noticeFirst(events, isAsyncSubagentModelBackfill),
+        (event) =>
+          typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice',
+      ),
     );
   }
   if (eventTypes !== undefined) {
