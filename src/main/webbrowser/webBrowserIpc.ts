@@ -35,7 +35,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   handle(IPC.webGetState, (_e, a: { sessionId: string }) => service.getState(a.sessionId));
   handle(IPC.webSetViewport, (_e, a: { sessionId: string; preset: WebViewportPreset }) =>
     service.setViewport(a.sessionId, a.preset));
-  handle(IPC.webOpenDevtools, (_e, a: { sessionId: string }) => service.toggleDevtools(a.sessionId));
+  handle(IPC.webOpenDevtools, (_e, a: { sessionId: string }) =>
+    service.toggleDevtools(a.sessionId, cwdOf(a.sessionId) ?? ''));
   handle(IPC.webSetDevtoolsMode, (_e, a: { sessionId: string; mode: WebBrowserSettings['devtoolsMode'] }) => service.setDevtoolsMode(a.sessionId, a.mode));
   handle(IPC.webDevtoolsModeMenu, (_e, a: { sessionId: string }) => service.devtoolsModeMenu(a.sessionId));
   handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
@@ -65,7 +66,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
     service.annotateProbe(a.sessionId, a.selector, a.framePath, a.shadowPath));
   handle(IPC.webRecapture, (_e, a: WebRecaptureRequest) => service.recapture(a.sessionId, a));
   handle(IPC.webErrorReport, (_e, a: { sessionId: string }) => service.errorReport(a.sessionId));
-  handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) => service.popToggle(a.sessionId, a.title));
+  handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) =>
+    service.popToggle(a.sessionId, a.title, cwdOf(a.sessionId) ?? ''));
   handle(IPC.webPopupPin, (_e, a: { sessionId: string }) => service.popupPin(a.sessionId));
   handle(IPC.webPopupFocus, (_e, a: { sessionId: string }) => service.popupFocus(a.sessionId));
   handle(IPC.webFocusSession, (_e, a: { sessionId: string }) => service.focusSession(a.sessionId));

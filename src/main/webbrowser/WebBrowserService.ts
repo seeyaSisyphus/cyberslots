@@ -108,6 +108,8 @@ import { planWebOpen } from './webTabOpenPolicy';
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
   private groups = new Map<string, WebGroup>();
+  /** 未建组（尚无 URL）前预先选定的视口档位：建组时消费，off 状态推送同步回显。 */
+  private pendingViewports = new Map<string, WebViewportPreset>();
   /** 组代次自增器（服务级单调）：组重建不复用旧代次，供 agent 桥的 `(epoch, tabId)` 键。 */
   private groupSeq = 0;
   /** 密码管理器（V2）：捕获/填充/确认闸全在里面；send 复用主窗推送，开关跟 settings 走。 */
@@ -523,9 +525,18 @@ export class WebBrowserService {
   }
 
   private pushOff(sessionId: string): void {
-    this.send(IPC.webEvent, { ...WEB_VIEW_OFF, sessionId });
+    const viewportPreset = this.pendingViewports.get(sessionId) ?? this.cfg().viewportDefault;
+    this.send(IPC.webEvent, { ...WEB_VIEW_OFF, sessionId, viewportPreset });
     this.send(IPC.webAnnotationsSync, { sessionId, items: [] });
     this.agentTargetsNotify?.(); // 组销毁 → 桥侧摘目标
+  }
+
+  private ensureGroup(sessionId: string, root = ''): WebGroup {
+    const existing = this.groups.get(sessionId);
+    if (existing) return existing;
+    const g = this.createGroup(sessionId, '', root, false);
+    this.evictLru(sessionId);
+    return g;
   }
 
   // ---------- group / tab 生命周期 ----------
@@ -538,11 +549,13 @@ export class WebBrowserService {
     skipInitialTab = false,
   ): WebGroup {
     const partition = this.partitionFor(sessionId, root);
+    const viewportPreset = this.pendingViewports.get(sessionId) ?? this.cfg().viewportDefault;
+    this.pendingViewports.delete(sessionId);
     const g: WebGroup = {
       sessionId, root, partition, epoch: ++this.groupSeq,
       tabs: [], activeTabId: '', tabSeq: 0,
       dockRect: null, dockCssRect: null, visible: false, narrowViewport: false,
-      viewportPreset: this.cfg().viewportDefault,
+      viewportPreset,
       debugWatchWanted: false, popped: false, popup: null,
       popupOverlayOpen: false,
       popupGuests: new Set(),
@@ -967,7 +980,12 @@ export class WebBrowserService {
 
   getState(sessionId: string): WebViewState {
     const g = this.groups.get(sessionId);
-    return g ? this.buildState(g) : { ...WEB_VIEW_OFF, sessionId };
+    if (g) return this.buildState(g);
+    return {
+      ...WEB_VIEW_OFF,
+      sessionId,
+      viewportPreset: this.pendingViewports.get(sessionId) ?? this.cfg().viewportDefault,
+    };
   }
 
   noteUrl(root: string, url: string, sessionId?: string): void { poolNoteUrl(root, url, sessionId); }
@@ -1089,6 +1107,7 @@ export class WebBrowserService {
 
   close(sessionId: string): void {
     this.tabRestore.removeGroup(sessionId);
+    this.pendingViewports.delete(sessionId);
     const g = this.groups.get(sessionId);
     if (!g) return;
     this.destroyGroup(g);
@@ -1200,9 +1219,8 @@ export class WebBrowserService {
 
   private popupSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
-  popToggle(sessionId: string, title?: string): void {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
+  popToggle(sessionId: string, title?: string, root = ''): void {
+    const g = this.ensureGroup(sessionId, root);
     const tab = this.activeTab(g);
     if (tab.dead) return;
     if (!g.popped && tab.frozen) this.activateTab(sessionId, tab.id);
@@ -1568,7 +1586,11 @@ export class WebBrowserService {
 
   setViewport(sessionId: string, preset: WebViewportPreset): void {
     const g = this.groups.get(sessionId);
-    if (!g) return;
+    if (!g) {
+      this.pendingViewports.set(sessionId, preset);
+      this.pushOff(sessionId);
+      return;
+    }
     g.viewportPreset = preset;
     this.pushState(g);
     this.applyViewport(g);
@@ -1641,9 +1663,8 @@ export class WebBrowserService {
     this.activeTab(g).view?.webContents.stopFindInPage('clearSelection');
   }
 
-  toggleDevtools(sessionId: string): void {
-    const g = this.groups.get(sessionId);
-    if (!g) return;
+  toggleDevtools(sessionId: string, root = ''): void {
+    const g = this.ensureGroup(sessionId, root);
     const tab = this.activeTab(g);
     const wc = tab.view?.webContents;
     if (!wc) return;
@@ -1798,9 +1819,14 @@ export class WebBrowserService {
       const meta = map.get(id);
       if (!meta || meta.archived || meta.root !== g.root) {
         this.tabRestore.removeGroup(id);
+        this.pendingViewports.delete(id);
         this.destroyGroup(g);
         this.pushOff(id);
       }
+    }
+    for (const id of [...this.pendingViewports.keys()]) {
+      const meta = map.get(id);
+      if (!meta || meta.archived) this.pendingViewports.delete(id);
     }
     const existing = new Set(this.groups.keys());
     this.hydrateRestoredGroups(alive, existing);

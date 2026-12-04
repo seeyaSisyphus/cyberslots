@@ -4497,6 +4497,18 @@
         "mobile/src/components/xagentCardEngine.ts",
         "mobile/src/components/TurnParts.tsx"
       ]
+    },
+    "771": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx",
+        "src/main/webbrowser/webEmptyStateActions.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/WebBrowserPanel.tsx",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/webbrowser/webBrowserIpc.ts"
+      ]
     }
   }
 }

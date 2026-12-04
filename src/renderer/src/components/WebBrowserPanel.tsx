@@ -131,13 +131,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   // （附录 E/P1：WCV 恒在 HTML 之上）。判据由 airspaceStore 引用计数统一维护，
   // 本面板只消费 useAirspaceHidden()——新增浮层严禁再改这里的逐信号接线。
   const acceptBatches = useWebAcceptStore((s) => s.batches[sessionId]);
-  const builtinSettingEnabled = useChatStore(
-    (s) => Boolean(s.settings?.browserUse?.enabled) && s.settings?.browserUse?.mode === 'builtin',
-  );
-  const browserSvc = useChatStore((s) => s.browser);
-  const showBuiltinControlStrip =
-    Boolean(browserSvc && browserSvc.status !== 'off') &&
-    (browserSvc?.mode ? browserSvc.mode === 'builtin' : builtinSettingEnabled);
 
   const [address, setAddress] = useState('');
   const [addrFocused, setAddrFocused] = useState(false);
@@ -674,7 +667,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webReload')} side="bottom">
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
-              disabled={!hasView}
               onClick={() => void window.cyberslots.webReload(sessionId, false)}
             >
               {view?.status === 'loading' ? <BrandSpinner size={13} color="var(--accent)" /> : <RotateCw size={13} />}
@@ -799,7 +791,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webDevtools')}>
             <button
               className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${view?.devtoolsOpen ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
-              disabled={!hasView}
               onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
             >
               <DevtoolsIcon size={13} />
@@ -808,7 +799,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webDebug')}>
             <button
               className={`relative rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${drawerOpen ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
-              disabled={!hasView}
               onClick={() => setDrawerOpen((v) => !v)}
             >
               <PanelBottom size={13} />
@@ -867,7 +857,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}>
             <button
               className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${dockFocus ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
-              disabled={!hasView}
               onClick={toggleDockFocus}
             >
               {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
@@ -876,7 +865,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={popped ? t('webPopIn') : t('webPopOut')}>
             <button
               className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${popped ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
-              disabled={!hasView}
               onClick={onPopToggle}
             >
               <ExternalLink size={13} />
@@ -925,7 +913,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                           ? 'bg-accent/15 font-medium text-accent'
                           : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
                       } disabled:opacity-40`}
-                      disabled={!hasView}
                       onClick={() => {
                         setMenuOpen(false);
                         void window.cyberslots.webSetViewport(sessionId, o.id);
@@ -968,7 +955,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               )}
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-                disabled={!hasView}
                 onClick={() => {
                   setMenuOpen(false);
                   void window.cyberslots.webReload(sessionId, true);
@@ -978,7 +964,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               </button>
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-                disabled={!hasView}
                 onClick={() => {
                   setMenuOpen(false);
                   void window.cyberslots.webClearData(sessionId, true);
@@ -988,7 +973,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               </button>
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-                disabled={!hasView}
                 onClick={() => {
                   setMenuOpen(false);
                   void window.cyberslots.webClearData(sessionId, false);
@@ -999,7 +983,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               <div className="my-1 border-t border-line/60" />
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-err transition hover:bg-bg-hover disabled:opacity-40"
-                disabled={!hasView}
                 onClick={() => {
                   setMenuOpen(false);
                   void window.cyberslots.webClose(sessionId);
@@ -1136,51 +1119,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             </div>
           )
         )}
-        {/* builtin 模式控制态势条（替代原独立 browser 右侧面板；以运行时 browserSvc.mode 为准） */}
-        {showBuiltinControlStrip && browserSvc && !blocking && (
-          <div
-            data-builtin-control-strip
-            className="flex shrink-0 items-center justify-between gap-2 border-t border-line/40 bg-bg/50 px-3 py-1 text-[11px]"
-          >
-            <span className="flex min-w-0 items-baseline gap-1.5 text-ink-soft">
-              {browserSvc.status === 'starting' || browserSvc.acting ? (
-                <BrandSpinner size={11} className="shrink-0 self-center" />
-              ) : (
-                <span className={`h-1.5 w-1.5 shrink-0 self-center rounded-full ${browserSvc.status === 'error' ? 'bg-err' : 'bg-ok'}`} />
-              )}
-              {browserSvc.status === 'error' ? (
-                <Tip content={browserSvc.error || t('browserStatusError')} onlyOverflow maxWidth={320}>
-                  <span className="truncate">{browserSvc.error || t('browserStatusError')}</span>
-                </Tip>
-              ) : (
-                <span className="truncate">
-                  {browserSvc.status === 'starting'
-                    ? t('browserStatusStarting')
-                    : browserSvc.acting
-                      ? t('controlBuiltinActing')
-                      : t('controlBuiltinReady')}
-                </span>
-              )}
-            </span>
-            {browserSvc.status === 'running' ? (
-              <button
-                type="button"
-                onClick={() => void window.cyberslots.browserStop().catch(() => undefined)}
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-err transition hover:bg-err/10"
-              >
-                {t('controlStop')}
-              </button>
-            ) : browserSvc.status === 'error' ? (
-              <button
-                type="button"
-                onClick={() => void window.cyberslots.browserEnsure().catch(() => undefined)}
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-accent transition hover:bg-accent-soft"
-              >
-                {t('retry')}
-              </button>
-            ) : null}
-          </div>
-        )}
       </header>
       <OnboardingTipBanner
         storageKey="cyberslots:web-tip-dismissed"
@@ -1284,7 +1222,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       {downloadOpen && <WebDownloadDrawer sessionId={sessionId} onClose={() => setDownloadOpen(false)} />}
 
       {/* 调试抽屉（Console/网络/Storage + DOM 拾取；插入后占位 div 自动收缩，ResizeObserver 重报 bounds） */}
-      {drawerOpen && hasView && <WebDebugDrawer sessionId={sessionId} />}
+      {drawerOpen && <WebDebugDrawer sessionId={sessionId} />}
 
       {/* 待验收区块（V1.5 §5.6 验收闭环：批次卡 + 条目级复验，并排对比浮层挂 App 根部） */}
       {pendingBatches.length > 0 && (

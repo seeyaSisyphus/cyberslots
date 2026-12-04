@@ -911,7 +911,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     expect(chatViewSrc).not.toContain('<Bot');
   });
 
-  it('WebBrowserPanel 以运行时 browserSvc.mode 为准（覆盖 running/acting/starting/error/off 态）', async () => {
+  it('WebBrowserPanel 不再渲染内置浏览器控制运行中态势条（无论 running/acting/starting/error 态）', async () => {
     useChatStore.setState({
       settings: makeSettings({
         browserUse: {
@@ -926,64 +926,24 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       }),
       webViews: { s1: { ...WEB_VIEW_OFF, sessionId: 's1', status: 'ready', url: 'https://example.com' } },
       rightPanels: { s1: { open: true, activeTab: 'web' } },
-      // 设置虽是 builtin，但运行时仍是 managed -> 不应显示 builtin 态势条
-      browser: { status: 'running', mode: 'managed', actions: [], acting: false },
+      browser: { status: 'running', mode: 'builtin', actions: [], acting: false },
     });
     const meta = makeSession('s1', 'Work');
     const { host } = mountEl(<WebBrowserPanel sessionId="s1" meta={meta} width={520} />);
     await flushMicrotasks();
     expect(host.querySelector('[data-builtin-control-strip]')).toBeNull();
+    expect(host.textContent).not.toContain('内置浏览器控制运行中');
 
-    // 设置翻成 managed，但运行时仍是 builtin -> 仍显示 builtin 态势条
-    act(() => {
-      useChatStore.setState({
-        settings: makeSettings({
-          browserUse: {
-            enabled: true,
-            mode: 'managed',
-            warmStart: false,
-            navWhitelist: [],
-            devtoolsWhitelist: [],
-            agentTabs: true,
-            devtoolsReadPolicy: 'ask',
-          },
-        }),
-        browser: { status: 'running', mode: 'builtin', actions: [], acting: false },
+    for (const nextBrowser of [
+      { status: 'starting', mode: 'builtin', actions: [], acting: false },
+      { status: 'running', mode: 'builtin', actions: [], acting: true },
+      { status: 'error', mode: 'builtin', error: 'Builtin CDP error', actions: [] },
+    ] as BrowserPanelState[]) {
+      act(() => {
+        useChatStore.setState({ browser: nextBrowser });
       });
-    });
-    expect(host.querySelector('[data-builtin-control-strip]')?.textContent).toContain('内置浏览器控制运行中');
-
-    act(() => {
-      useChatStore.setState({
-        browser: { status: 'starting', mode: 'builtin', actions: [], acting: false },
-      });
-    });
-    expect(host.querySelector('[data-builtin-control-strip]')?.textContent).toContain('启动中');
-
-    act(() => {
-      useChatStore.setState({
-        browser: { status: 'running', mode: 'builtin', actions: [], acting: true },
-      });
-    });
-    const strip = host.querySelector<HTMLElement>('[data-builtin-control-strip]')!;
-    expect(strip.textContent).toContain('Agent 正在控制内置浏览器');
-    act(() => strip.querySelector('button')!.click());
-    expect(browserStopSpy).toHaveBeenCalledTimes(1);
-
-    const longErr = 'Builtin CDP stream failed due to target tab navigation error beyond normal length';
-    act(() => {
-      useChatStore.setState({
-        browser: { status: 'error', mode: 'builtin', error: longErr, actions: [] },
-      });
-    });
-    expect(host.querySelector('[data-builtin-control-strip]')?.textContent).toContain(longErr);
-
-    act(() => {
-      useChatStore.setState({
-        browser: { status: 'off', mode: 'builtin', actions: [] },
-      });
-    });
-    expect(host.querySelector('[data-builtin-control-strip]')).toBeNull();
+      expect(host.querySelector('[data-builtin-control-strip]')).toBeNull();
+    }
   });
 
   it('真实 AddMenu（AppWindow 图标、kimi 置灰无角标、starting 禁用防误关）与 triggerControlMenuAction 完整闭环', async () => {
