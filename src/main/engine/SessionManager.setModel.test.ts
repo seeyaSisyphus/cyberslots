@@ -175,4 +175,129 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
       events.some((e) => e.sessionId === 's5' && e.event.type === 'session.meta' && e.event.patch.modelId === 'gemini-4-hydrogen'),
     ).toBe(true);
   });
+
+  it('P1-6 串行与回落：m1→m2(adapter 成功但已被 m3 超越)→m3(失败) 回落 m2，list() 返回 m2 并补发 session.meta', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, metaOf('s6', 'codex', { modelId: 'm1', status: 'running' }));
+    const calls: string[] = [];
+    let resolveM2!: () => void;
+    let rejectM3!: (err: Error) => void;
+    let markM2Entered!: () => void;
+    const m2Entered = new Promise<void>((r) => { markM2Entered = r; });
+
+    live.adapter = makeFakeEngineAdapter({
+      setModel: vi.fn(async (modelId: string) => {
+        calls.push(modelId);
+        if (modelId === 'm2') {
+          markM2Entered();
+          await new Promise<void>((r) => { resolveM2 = r; });
+        } else if (modelId === 'm3') {
+          await new Promise<void>((_r, rej) => { rejectM3 = rej; });
+        }
+      }),
+    });
+    sessionManagerSeam(sm).runtimeSnaps.set('s6', { models: { current: 'm1', available: ['m1', 'm2', 'm3'] } });
+    const events: EngineEventEnvelope[] = [];
+    const unsub = sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
+
+    const p2 = sm.setModel('s6', 'm2');
+    await m2Entered;
+    const p3 = sm.setModel('s6', 'm3');
+    // m3 必须排队等待 m2 完成后才调用 adapter.setModel
+    expect(calls).toEqual(['m2']);
+
+    resolveM2();
+    await p2;
+    await vi.waitFor(() => expect(calls).toEqual(['m2', 'm3']));
+
+    // m2 落盘但暂缓广播防 UI 闪烁；待 m3 失败后回落 m2 并补发 session.meta
+    sessionManagerSeam(sm).flushBatchNow();
+    expect(events.some((e) => e.event.type === 'session.meta')).toBe(false);
+
+    rejectM3(new Error('m3 rejected'));
+    await expect(p3).rejects.toThrow('m3 rejected');
+
+    expect(live.meta.modelId).toBe('m2');
+    expect(sm.list().find((m) => m.id === 's6')?.modelId).toBe('m2');
+    expect(sessionManagerSeam(sm).runtimeSnaps.get('s6')?.models?.current).toBe('m2');
+    sessionManagerSeam(sm).flushBatchNow();
+    unsub();
+    expect(
+      events.some((e) => e.sessionId === 's6' && e.event.type === 'session.meta' && e.event.patch.modelId === 'm2'),
+    ).toBe(true);
+  });
+
+  it('P1-6 串行与中间跳过：m1→m2(在途)→m3(排队被 m4 超越跳过)→m4(失败) 最终回落 m2 且不触发 m3', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, metaOf('s7', 'codex', { modelId: 'm1', status: 'running' }));
+    const calls: string[] = [];
+    let resolveM2!: () => void;
+    let rejectM4!: (err: Error) => void;
+    let markM2Entered!: () => void;
+    const m2Entered = new Promise<void>((r) => { markM2Entered = r; });
+
+    live.adapter = makeFakeEngineAdapter({
+      setModel: vi.fn(async (modelId: string) => {
+        calls.push(modelId);
+        if (modelId === 'm2') {
+          markM2Entered();
+          await new Promise<void>((r) => { resolveM2 = r; });
+        } else if (modelId === 'm4') {
+          await new Promise<void>((_r, rej) => { rejectM4 = rej; });
+        }
+      }),
+    });
+
+    const p2 = sm.setModel('s7', 'm2');
+    await m2Entered;
+    const p3 = sm.setModel('s7', 'm3');
+    const p4 = sm.setModel('s7', 'm4');
+
+    resolveM2();
+    await Promise.all([p2, p3]);
+    await vi.waitFor(() => expect(calls).toEqual(['m2', 'm4']));
+
+    rejectM4(new Error('m4 failed'));
+    await expect(p4).rejects.toThrow('m4 failed');
+    expect(live.meta.modelId).toBe('m2');
+    expect(sm.list().find((m) => m.id === 's7')?.modelId).toBe('m2');
+  });
+
+  it('P1-1: setModel 等待 adapter 期间会话被 delete 后，不得回写 meta、重建 runtimeSnaps 或广播 session.meta', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, metaOf('s8', 'codex', { modelId: 'm1', status: 'running' }));
+    let resolveM2!: () => void;
+    let markM2Entered!: () => void;
+    const m2Entered = new Promise<void>((r) => { markM2Entered = r; });
+
+    live.adapter = makeFakeEngineAdapter({
+      setModel: vi.fn(async (modelId: string) => {
+        if (modelId === 'm2') {
+          markM2Entered();
+          await new Promise<void>((r) => { resolveM2 = r; });
+        }
+      }),
+    });
+
+    const events: EngineEventEnvelope[] = [];
+    const unsub = sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
+
+    const p2 = sm.setModel('s8', 'm2');
+    await m2Entered;
+    const p3 = sm.setModel('s8', 'm3');
+
+    // 在 adapter await 期间删掉会话
+    await sm.delete('s8');
+    sessionManagerSeam(sm).runtimeSnaps.delete('s8');
+
+    resolveM2();
+    await Promise.all([p2, p3]);
+    sessionManagerSeam(sm).flushBatchNow();
+    unsub();
+
+    expect(live.meta.modelId).toBe('m1');
+    expect(sm.list().some((m) => m.id === 's8')).toBe(false);
+    expect(sessionManagerSeam(sm).runtimeSnaps.get('s8')).toBeUndefined();
+    expect(events.some((e) => e.sessionId === 's8' && e.event.type === 'session.meta')).toBe(false);
+  });
 });

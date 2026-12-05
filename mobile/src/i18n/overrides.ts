@@ -40,6 +40,18 @@ export const MOBILE_COPY_OVERRIDES: Partial<Record<SharedI18nKey, MobileCopyOver
   cronRailFailed: { reason: 'compact', note: "英文采用 Action failed, please retry", en: 'Action failed, please retry' },
   cronRailDisabled: { reason: 'compact', note: "英文采用紧凑词 Paused", en: 'Paused' },
   cronRailDone: { reason: 'compact', note: "英文采用紧凑词 Done", en: 'Done' },
+  settingEffectModelHot: {
+    reason: 'compact',
+    note: '移动端 Toast 窄屏省略「到引擎会话 / 当前」紧凑措辞',
+    zh: '已热切：下一次模型调用即用新模型（回合不中断）',
+    en: 'Hot-switched: the next model call uses the new model',
+  },
+  settingEffectModelNextTurn: {
+    reason: 'compact',
+    note: '移动端 Toast 窄屏省略「本引擎无会话级热切换」背景句',
+    zh: '下次提问生效：下一条消息起换模型',
+    en: 'Applies on your next message',
+  },
 };
 
 export function extractMobileOverrides(lang: 'zh' | 'en'): Partial<Record<SharedI18nKey, string>> {

@@ -9,6 +9,7 @@ import type {
   WorktreeDeletePrecheck,
   WorktreePendingSummary,
 } from '@shared/ipc';
+import type { StaticSettingEffect } from '@shared/settingSwitchEffect';
 import type { SettingsWritePatch } from '@shared/remote';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { FoldProfile } from '@shared/transcriptFold';
@@ -166,10 +167,15 @@ export interface SessionUiState {
 export type SettingEffectItem = 'model' | 'effort' | 'permission' | 'subagents';
 
 export interface SettingEffectNotice {
-  /** 每次切换自增，驱动 Toast 重置 5s 计时。 */
+  /** 每次切换自增，驱动 Toast 重置计时。 */
   id: number;
+  sessionId?: string;
   engine: EngineId | undefined;
   item: SettingEffectItem;
+  /** 点击时刻冻结的生效判定（防止权限降档丢失目标档 `to`）。 */
+  effect?: StaticSettingEffect;
+  subagentOutcome?: 'pending' | 'applied' | 'degraded' | 'unknown';
+  pending?: number;
 }
 
 export interface ChatState {
@@ -720,8 +726,12 @@ export interface ChatState {
   setMode(mode: PermissionMode, sessionId?: string): Promise<void>;
   /** 计划模式独立开关 — 与权限档正交；生效值由主进程返回后回写 meta/ui。 */
   setPlanMode(active: boolean, sessionId?: string): Promise<void>;
-  /** 弹出「运行中切换设置」生效说明浮窗（非空即渲染，5s 自消 + 可手动关闭）。 */
-  raiseSettingEffectNotice(engine: EngineId | undefined, item: SettingEffectItem): void;
+  /** 弹出「运行中切换设置」生效说明浮窗（非空即渲染，10s 自消 + 可手动关闭）。 */
+  raiseSettingEffectNotice(
+    engine: EngineId | undefined,
+    item: SettingEffectItem,
+    opts?: Pick<SettingEffectNotice, 'sessionId' | 'effect' | 'subagentOutcome' | 'pending'>,
+  ): void;
   dismissSettingEffectNotice(): void;
   answerPermission(requestId: string, optionId?: string): Promise<void>;
   /** 看板卡面直批：对任意会话应答 permission/ask_user，不必先切入会话

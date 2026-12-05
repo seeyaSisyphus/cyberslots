@@ -53,7 +53,7 @@ describe('SettingEffectToast 按引擎文案', () => {
     expect(text).not.toContain(zh.settingEffectPermCodex);
   });
 
-  it('七引擎各显其文案，且互不串台', () => {
+  it('八引擎各显其文案，且互不串台', () => {
     const expected: Array<[EngineId, string]> = [
       ['codex', zh.settingEffectPermCodex],
       ['opencode', zh.settingEffectPermOpencode],
@@ -62,6 +62,7 @@ describe('SettingEffectToast 按引擎文案', () => {
       ['omp', zh.settingEffectPermOmp],
       ['dsh', zh.settingEffectPermDsh],
       ['pi', zh.settingEffectPermPi],
+      ['antigravity', zh.settingEffectPermAntigravity],
     ];
     for (const [engine, copy] of expected) {
       const text = renderPermissionToast(engine);
@@ -73,11 +74,52 @@ describe('SettingEffectToast 按引擎文案', () => {
     }
   });
 
+  it('★ opencode / dsh 降回 default（live-pending）走通用手动确认文案，不再谎报自动放行（契约 489）', () => {
+    for (const engine of ['opencode', 'dsh'] as const) {
+      useChatStore.setState({
+        settingEffectNotice: {
+          id: Date.now(),
+          engine,
+          item: 'permission',
+          effect: { axis: 'permission', timing: 'live-pending' },
+        },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      const text = container.textContent ?? '';
+      expect(text, engine).toContain(zh.settingEffectPermLivePending);
+      expect(text, engine).not.toContain(zh.settingEffectPermOpencode);
+      expect(text, engine).not.toContain(zh.settingEffectPermDsh);
+    }
+  });
+
   it('新引擎接入必须具名：未知引擎落 default（显示 codex 文案）是**已知且被门禁盯着**的兜底', () => {
     // 这条不是在认可兜底 —— 而是把它的存在显式化：门禁的 fallback.settingEffectToast
     // 面要求新引擎在该 switch 里显式具名，落 default 会被判「静默套用别家语义」。
     const text = renderPermissionToast('brand-new-engine' as EngineId);
     expect(text).toContain(zh.settingEffectPermCodex);
+  });
+
+  it('P2-5: permission 六种 timing（live / live-pending / omp-yolo / turn-end / next-turn / none）跨引擎与未知引擎均精确路由', () => {
+    const timingCases = [
+      ['brand-new-engine', 'live', zh.settingEffectPermLive],
+      ['opencode', 'live-pending', zh.settingEffectPermLivePending],
+      ['omp', 'omp-yolo', zh.settingEffectPermOmpYolo],
+      ['brand-new-engine', 'turn-end', zh.settingEffectPermTurnEnd],
+      ['brand-new-engine', 'next-turn', zh.settingEffectPermNextTurn],
+      ['brand-new-engine', 'none', zh.settingEffectPermNone],
+    ] as const;
+    for (const [engine, timing, expectedCopy] of timingCases) {
+      useChatStore.setState({
+        settingEffectNotice: {
+          id: Date.now(),
+          engine: engine as EngineId,
+          item: 'permission',
+          effect: { axis: 'permission', timing },
+        },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      expect(container.textContent ?? '', `${engine}:${timing}`).toContain(expectedCopy);
+    }
   });
 });
 
@@ -99,9 +141,9 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     return container.textContent ?? '';
   }
 
-  it('★ 热切引擎（claude / omp / kimi / pi）显示「已热切」文案', () => {
-    // pi 1.4.0 的 set_model 是会话级热切（不重启、下一回合即生效），与 claude/omp/kimi 同组。
-    for (const engine of ['claude', 'omp', 'kimi', 'pi'] as const) {
+  it('★ 热切引擎（claude / omp / kimi / pi / antigravity）显示「已热切」文案', () => {
+    // pi 1.4.0 的 set_model 是会话级热切（不重启、下一回合即生效），与 claude/omp/kimi/antigravity 同组。
+    for (const engine of ['claude', 'omp', 'kimi', 'pi', 'antigravity'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
     }
@@ -119,11 +161,37 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     expect(text).toContain(zh.settingEffectModelNextTurn);
   });
 
-  it('★ 契约 311：判定走共享表，渲染层不得再出现引擎名比较（改回硬编码即红）', async () => {
+  it('★ 契约 311：判定走共享表 @shared/settingSwitchEffect，渲染层不得再出现引擎名比较', async () => {
     const fs = await import('node:fs');
     const src = fs.readFileSync('src/renderer/src/components/SettingEffectToast.tsx', 'utf8');
-    expect(src).toContain('modelSwitchIsHot');
+    expect(src).toContain('@shared/settingSwitchEffect');
     expect(src).not.toMatch(/engine\s*===\s*'(claude|omp|kimi|pi|codex|opencode|antigravity|dsh)'/);
+  });
+
+  it('★ 思考深度（effort）提示：全八引擎（含 codex/antigravity）统一显示 settingEffectEffortNextTurn', () => {
+    const engines: EngineId[] = ['codex', 'opencode', 'claude', 'kimi', 'omp', 'dsh', 'pi', 'antigravity'];
+    for (const engine of engines) {
+      useChatStore.setState({
+        settingEffectNotice: {
+          id: Date.now(),
+          engine,
+          item: 'effort',
+          effect: { axis: 'effort', timing: 'next-turn' },
+        },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      expect(container.textContent ?? '', `${engine} with effect`).toContain(zh.settingEffectEffortNextTurn);
+
+      useChatStore.setState({
+        settingEffectNotice: {
+          id: Date.now(),
+          engine,
+          item: 'effort',
+        },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      expect(container.textContent ?? '', `${engine} fallback`).toContain(zh.settingEffectEffortNextTurn);
+    }
   });
 });
 

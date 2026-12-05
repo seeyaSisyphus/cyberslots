@@ -43,6 +43,16 @@ export type SubagentModelSyntaxKind = 'kimi-alias' | 'claude-slot-or-slug' | 'de
 
 export type NativeSlashTrailingSeedMode = 'non-control' | 'skill-prefix';
 
+export type PermissionEffectI18nKey =
+  | 'settingEffectPermAntigravity'
+  | 'settingEffectPermClaude'
+  | 'settingEffectPermCodex'
+  | 'settingEffectPermDsh'
+  | 'settingEffectPermKimi'
+  | 'settingEffectPermOmp'
+  | 'settingEffectPermOpencode'
+  | 'settingEffectPermPi';
+
 export interface SlashEnginePolicy {
   readonly hideAllScanned?: boolean;
   readonly hideUnnamedSkills?: boolean;
@@ -97,10 +107,10 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly shortLabel: string;
   readonly tier: EngineTier;
 
-  // i18n keys（字符串字面量，具体类型窄化在渲染层消费端校验）
+  // i18n keys（permissionEffectKey 已收窄为 8 引擎枚举，消费端静态校验与 MsgKey 对齐）
   readonly hintKey: string;
   readonly pseudoWsKey?: string;
-  readonly permissionEffectKey: string;
+  readonly permissionEffectKey: PermissionEffectI18nKey;
   readonly trustConsequenceKey: string;
 
   // 能力 / 开关 / 会话策略

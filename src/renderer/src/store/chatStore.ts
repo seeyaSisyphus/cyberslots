@@ -40,7 +40,7 @@ import { useTrustStore } from './trustStore';
 import { createChatCatalogInitActions } from './chatStoreCatalogInit';
 import { createChatManageActions } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
-import { createChatSessionActions } from './chatStoreSessionActions';
+import { applySessionModeSwitch, createChatSessionActions } from './chatStoreSessionActions';
 import { createChatWebActions } from './chatStoreWebActions';
 import {
   announceSystem,
@@ -553,8 +553,15 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     return next;
   },
 
-  raiseSettingEffectNotice(engine, item) {
-    set((s) => ({ settingEffectNotice: { id: (s.settingEffectNotice?.id ?? 0) + 1, engine, item } }));
+  raiseSettingEffectNotice(engine, item, opts) {
+    set((s) => ({
+      settingEffectNotice: {
+        id: (s.settingEffectNotice?.id ?? 0) + 1,
+        engine,
+        item,
+        ...(opts ?? {}),
+      },
+    }));
   },
   setSubagentApply(status) {
     set((s) => {
@@ -571,8 +578,14 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       const evidence = { ...s.subagentApplyEvidence };
       if (status.evidence) evidence[status.engine] = status.evidence;
       // 排队 → 生效的落地时刻给一次轻反馈（用户此时多半已离开设置页）。
-      // 判定规则与手机端共用 @shared/subagentApply（两处抄同一段最易漂移）。
-      if (shouldAnnounceSubagentApply(s.subagentApply[status.engine] ?? 0, status)) {
+      // 判定规则与手机端共用 @shared/subagentApply（两处抄同一段最易漂移）；
+      // evidence 传入本帧或已落库的最近档位，避免 assumed 误弹「已生效」。
+      if (
+        shouldAnnounceSubagentApply(s.subagentApply[status.engine] ?? 0, {
+          ...status,
+          evidence: status.evidence ?? evidence[status.engine],
+        })
+      ) {
         queueMicrotask(() => get().raiseSettingEffectNotice(status.engine, 'subagents'));
       }
       return { subagentApply: next, subagentApplyDegraded: degraded, subagentApplyEvidence: evidence };
@@ -1500,22 +1513,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   async setMode(mode, sessionId) {
-    const targetSessionId = sessionId ?? get().activeSessionId;
-    if (!targetSessionId) return;
-    try {
-      // Main returns the effective permission mode; sync meta and UI directly.
-      const effective = await window.cyberslots.sessionSetMode(targetSessionId, mode);
-      set((s) => ({
-        sessions: s.sessions.map((m) =>
-          m.id === targetSessionId ? { ...m, permissionMode: effective } : m,
-        ),
-      }));
-      mutateUi(set, targetSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
-    } catch (err) {
-      // Same as setModel: surface failures without optimistic UI updates.
-      showToast({ message: translate('switchModeFailed', { msg: stripIpcError(err) }), kind: 'warn' });
-      return;
-    }
+    await applySessionModeSwitch(set, get, mode, sessionId);
   },
 
   async setPlanMode(active, sessionId) {

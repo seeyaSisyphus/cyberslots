@@ -6,6 +6,7 @@ import { composerSettingsEn, composerSettingsZh, type ComposerSettingsI18nKey } 
 import { railsMiscEn, railsMiscZh, type RailsMiscI18nKey } from './railsMisc';
 import { railsOnboardingEn, railsOnboardingZh, type RailsOnboardingI18nKey } from './railsOnboarding';
 import { railsScheduledEn, railsScheduledZh, type RailsScheduledI18nKey } from './railsScheduled';
+import { settingEffectsEn, settingEffectsZh, type SettingEffectsI18nKey } from './settingEffects';
 import { sharedUiEn, sharedUiZh, type SharedUiI18nKey } from './sharedUi';
 import { swarmEn, swarmZh, type SwarmI18nKey } from './swarm';
 import { worktreeIsolateEn, worktreeIsolateZh, type WorktreeIsolateI18nKey } from './worktreeIsolate';
@@ -23,6 +24,8 @@ export {
   railsOnboardingZh,
   railsScheduledEn,
   railsScheduledZh,
+  settingEffectsEn,
+  settingEffectsZh,
   sharedUiEn,
   sharedUiZh,
   swarmEn,
@@ -40,6 +43,7 @@ export type {
   RailsMiscI18nKey,
   RailsOnboardingI18nKey,
   RailsScheduledI18nKey,
+  SettingEffectsI18nKey,
   SharedUiI18nKey,
   SwarmI18nKey,
   WorktreeIsolateI18nKey,
@@ -54,6 +58,7 @@ export const sharedI18nZh = {
   ...railsMiscZh,
   ...railsOnboardingZh,
   ...railsScheduledZh,
+  ...settingEffectsZh,
   ...sharedUiZh,
   ...worktreeIsolateZh,
   ...worktreeRailZh,
@@ -69,6 +74,7 @@ export const sharedI18nEn: Record<SharedI18nKey, string> = {
   ...railsMiscEn,
   ...railsOnboardingEn,
   ...railsScheduledEn,
+  ...settingEffectsEn,
   ...sharedUiEn,
   ...worktreeIsolateEn,
   ...worktreeRailEn,

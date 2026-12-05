@@ -104,7 +104,7 @@ export type CanonicalFrame =
   | { kind: 'permission.resolved'; requestId: string; optionId?: string | string[]; note?: string }
   | { kind: 'commands.update'; commands: SlashCommandInfo[] }
   | { kind: 'models.update'; current: string; available: string[]; catalog?: KimiCatalogModel[] }
-  | { kind: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean }
+  | { kind: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean; reverted?: boolean }
   | { kind: 'subagents.conflict'; env?: string; active: boolean }
   | { kind: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
   | { kind: 'thinking.update'; current: string; available: string[]; model?: string }

@@ -269,15 +269,18 @@ export function foldSessionRuntime(
     case 'turn.retry.cancelled':
       return withPatch(state, { retry: undefined });
 
-    case 'subagents.update':
+    case 'subagents.update': {
+      const prevKey = state.subagents?.pendingKey;
+      const clearsPending = event.applied && (prevKey === undefined || event.key === undefined || prevKey === event.key);
       return withPatch(state, {
         subagents: {
           ...(state.subagents ?? {}),
-          pendingKey: event.applied ? undefined : (event.key ?? 'pending'),
-          appliedKey: event.applied ? event.key : state.subagents?.appliedKey,
-          degraded: event.degraded || state.subagents?.degraded,
+          pendingKey: event.applied ? (clearsPending ? undefined : prevKey) : (event.key ?? 'pending'),
+          appliedKey: event.applied && !event.reverted && clearsPending ? event.key : state.subagents?.appliedKey,
+          degraded: event.reverted ? state.subagents?.degraded : event.degraded || state.subagents?.degraded,
         },
       });
+    }
 
     case 'subagents.conflict':
       return withPatch(state, {

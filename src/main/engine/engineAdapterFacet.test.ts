@@ -24,13 +24,17 @@ import {
   asCompactable,
   asContextWindowAware,
   asContinuable,
+  asDialectCensusAware,
   asDocumentCapable,
+  asEffortSyncable,
   asForkSourceable,
   asForkable,
   asGoalable,
   asNativeInjectable,
+  asPromptPreparable,
   asSessionLifecycleFacet,
   asSkillPromptable,
+  asSteerBoundaryNotifying,
   asSteerCancellable,
   asSteerable,
   asSubagentConfigurable,
@@ -41,7 +45,14 @@ import {
   type EngineAdapter,
   type FacetedEngineAdapter,
 } from './EngineAdapter';
+import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
+import { CodexAdapter } from './codex/CodexAdapter';
+import { DshAdapter } from './dsh/DshAdapter';
+import { KimiKapAdapter } from './kimi/KimiKapAdapter';
+import { OmpAdapter } from './omp/OmpAdapter';
+import { OpencodeAdapter } from './opencode/OpencodeAdapter';
+import { PiAdapter } from './pi/PiAdapter';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 
 const claudeMocks = vi.hoisted(() => ({ goalSupported: true }));
@@ -127,14 +138,123 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
 
   it('★ 8 个内置适配器显式声明 EngineAdapter + 各自实现的 facet（编译期强制契约，Claude 不得再强转 undefined as unknown）', () => {
     const adapters: Array<{ file: string; cls: string; expectedFacets: string[] }> = [
-      { file: 'src/main/engine/antigravity/AntigravityAdapter.ts', cls: 'AntigravityAdapter', expectedFacets: ['CommandCatalogAware', 'ContextWindowAware'] },
-      { file: 'src/main/engine/claude/ClaudeAdapter.ts', cls: 'ClaudeAdapter', expectedFacets: ['SubagentConfigurable', 'Compactable', 'Steerable', 'SteerCancellable', 'Partial<Goalable>', 'TelemetryReadable', 'ContextWindowAware'] },
-      { file: 'src/main/engine/codex/CodexAdapter.ts', cls: 'CodexAdapter', expectedFacets: ['SubagentConfigurable', 'ForkSourceable', 'Compactable', 'SkillPromptable', 'Steerable', 'DocumentCapable', 'Goalable', 'TelemetryReadable'] },
-      { file: 'src/main/engine/pi/PiAdapter.ts', cls: 'PiAdapter', expectedFacets: ['CancelableEngineRetry', 'Forkable', 'ForkSourceable', 'Compactable', 'CommandCatalogAware', 'SkillPromptable', 'Steerable', 'TelemetryReadable', 'ContextWindowAware'] },
-      { file: 'src/main/engine/omp/OmpAdapter.ts', cls: 'OmpAdapter', expectedFacets: ['CancelableEngineRetry', 'Compactable', 'CommandCatalogAware', 'Steerable', 'Goalable', 'TelemetryReadable', 'ContextWindowAware', 'SubagentInspectable'] },
-      { file: 'src/main/engine/opencode/OpencodeAdapter.ts', cls: 'OpencodeAdapter', expectedFacets: ['Forkable', 'Compactable', 'CommandCatalogAware', 'Steerable', 'SteerCancellable', 'DocumentCapable', 'TelemetryReadable', 'NativeInjectable'] },
-      { file: 'src/main/engine/dsh/DshAdapter.ts', cls: 'DshAdapter', expectedFacets: ['Forkable', 'Compactable', 'CommandCatalogAware', 'Steerable', 'SteerCancellable', 'Goalable', 'TelemetryReadable', 'ContextWindowAware', 'Continuable'] },
-      { file: 'src/main/engine/kimi/KimiKapAdapter.ts', cls: 'KimiKapAdapter', expectedFacets: ['Forkable', 'SessionLifecycleFacet', 'Compactable', 'Steerable', 'DocumentCapable', 'Goalable', 'SubagentInspectable', 'Swarmable', 'Towerable', 'TelemetryReadable'] },
+      {
+        file: 'src/main/engine/antigravity/AntigravityAdapter.ts',
+        cls: 'AntigravityAdapter',
+        expectedFacets: ['Forkable', 'CommandCatalogAware', 'ContextWindowAware', 'PromptPreparable', 'DialectCensusAware'],
+      },
+      {
+        file: 'src/main/engine/claude/ClaudeAdapter.ts',
+        cls: 'ClaudeAdapter',
+        expectedFacets: [
+          'SubagentConfigurable',
+          'Compactable',
+          'Steerable',
+          'SteerCancellable',
+          'Partial<Goalable>',
+          'TelemetryReadable',
+          'ContextWindowAware',
+          'DialectCensusAware',
+          'EffortSyncable',
+        ],
+      },
+      {
+        file: 'src/main/engine/codex/CodexAdapter.ts',
+        cls: 'CodexAdapter',
+        expectedFacets: [
+          'SubagentConfigurable',
+          'ForkSourceable',
+          'Compactable',
+          'SkillPromptable',
+          'Steerable',
+          'DocumentCapable',
+          'Goalable',
+          'TelemetryReadable',
+          'DialectCensusAware',
+        ],
+      },
+      {
+        file: 'src/main/engine/pi/PiAdapter.ts',
+        cls: 'PiAdapter',
+        expectedFacets: [
+          'CancelableEngineRetry',
+          'Forkable',
+          'ForkSourceable',
+          'Compactable',
+          'CommandCatalogAware',
+          'SkillPromptable',
+          'Steerable',
+          'SteerBoundaryNotifying',
+          'TelemetryReadable',
+          'ContextWindowAware',
+          'DialectCensusAware',
+        ],
+      },
+      {
+        file: 'src/main/engine/omp/OmpAdapter.ts',
+        cls: 'OmpAdapter',
+        expectedFacets: [
+          'CancelableEngineRetry',
+          'Compactable',
+          'CommandCatalogAware',
+          'Steerable',
+          'SteerBoundaryNotifying',
+          'Goalable',
+          'TelemetryReadable',
+          'ContextWindowAware',
+          'SubagentInspectable',
+          'DialectCensusAware',
+        ],
+      },
+      {
+        file: 'src/main/engine/opencode/OpencodeAdapter.ts',
+        cls: 'OpencodeAdapter',
+        expectedFacets: [
+          'Forkable',
+          'Compactable',
+          'CommandCatalogAware',
+          'Steerable',
+          'SteerCancellable',
+          'DocumentCapable',
+          'TelemetryReadable',
+          'NativeInjectable',
+          'DialectCensusAware',
+        ],
+      },
+      {
+        file: 'src/main/engine/dsh/DshAdapter.ts',
+        cls: 'DshAdapter',
+        expectedFacets: [
+          'Forkable',
+          'Compactable',
+          'CommandCatalogAware',
+          'Steerable',
+          'SteerCancellable',
+          'Goalable',
+          'TelemetryReadable',
+          'ContextWindowAware',
+          'Continuable',
+          'DialectCensusAware',
+        ],
+      },
+      {
+        file: 'src/main/engine/kimi/KimiKapAdapter.ts',
+        cls: 'KimiKapAdapter',
+        expectedFacets: [
+          'Forkable',
+          'SessionLifecycleFacet',
+          'Compactable',
+          'Steerable',
+          'SteerBoundaryNotifying',
+          'DocumentCapable',
+          'Goalable',
+          'SubagentInspectable',
+          'Swarmable',
+          'Towerable',
+          'TelemetryReadable',
+          'DialectCensusAware',
+        ],
+      },
     ];
     for (const { file, cls, expectedFacets } of adapters) {
       const src = readFileSync(join(ROOT, file), 'utf8');
@@ -147,7 +267,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
     }
   });
 
-  it('★ 19 个 as* 窄化守卫统一判定 facet：最小适配器全返回 undefined，具象实现精准返回对应 facet', () => {
+  it('★ 23 个 as* 窄化守卫统一判定 facet：最小适配器全返回 undefined，具象实现精准返回对应 facet', () => {
     const bare: EngineAdapter = {
       start: async () => ({ engineSessionId: 's1' }),
       prompt: async () => undefined,
@@ -178,6 +298,10 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
       asSubagentInspectable,
       asNativeInjectable,
       asContinuable,
+      asPromptPreparable,
+      asSteerBoundaryNotifying,
+      asDialectCensusAware,
+      asEffortSyncable,
     ] as const;
     for (const guard of guards) {
       expect(guard(undefined)).toBeUndefined();
@@ -205,6 +329,10 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
       listSubagents: async () => [],
       nativeInjectTransport: () => ({}),
       continueTurn: async () => false,
+      preparePrompt: async () => undefined,
+      setSteerBoundaryListener: () => undefined,
+      getDialectCensus: () => ({ engine: 'claude', totalFrames: 0, frames: {} }),
+      setEffort: () => undefined,
     };
     for (const guard of guards) {
       expect(guard(full)).toBe(full);
@@ -233,5 +361,27 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
     expect(findings).toEqual([]);
     expect(recorded).toEqual([]);
     await unsupported.dispose();
+  });
+
+  it('★ EffortSyncable 唯由 ClaudeAdapter 实现，且 setEffort 只更新待下发覆盖、零在途帧', async () => {
+    const claude = new ClaudeAdapter({ cwd: '.' }, () => undefined);
+    expect(asEffortSyncable(claude)).toBe(claude);
+    expect(() => claude.setEffort('high')).not.toThrow();
+    expect(() => claude.setEffort(undefined)).not.toThrow();
+    await claude.dispose();
+
+    const prototypes: Array<[string, object, boolean]> = [
+      ['claude', ClaudeAdapter.prototype, true],
+      ['codex', CodexAdapter.prototype, false],
+      ['kimi', KimiKapAdapter.prototype, false],
+      ['omp', OmpAdapter.prototype, false],
+      ['opencode', OpencodeAdapter.prototype, false],
+      ['dsh', DshAdapter.prototype, false],
+      ['pi', PiAdapter.prototype, false],
+      ['antigravity', AntigravityAdapter.prototype, false],
+    ];
+    for (const [engine, proto, expected] of prototypes) {
+      expect(Object.prototype.hasOwnProperty.call(proto, 'setEffort'), engine).toBe(expected);
+    }
   });
 });

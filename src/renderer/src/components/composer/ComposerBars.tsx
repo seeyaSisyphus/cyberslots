@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useEffortSliderController } from '@shared-ui/hooks/useEffortSliderController';
 import {
   AppWindow,
   ArrowUp,
@@ -153,16 +154,51 @@ export function SwarmToggle({
 export function EffortSlider({
   index,
   count,
+  followDefault = false,
+  disabled = false,
+  ariaLabel,
+  valueText,
   onSelect,
+  onPreviewChange,
 }: {
   index: number;
   count: number;
+  followDefault?: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
+  valueText?: string;
   onSelect: (i: number) => void;
+  onPreviewChange?: (previewIndex: number | null) => void;
   value?: string;
 }): JSX.Element {
   const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
-  const [isDragging, setIsDragging] = useState(false);
+  const {
+    isDragging,
+    steps,
+    displayIndex,
+    ratio,
+    isMaxed,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handlePointerCancel,
+    handleKeyDown,
+  } = useEffortSliderController({
+    index,
+    count,
+    followDefault,
+    disabled,
+    onCommit: onSelect,
+    onPreviewChange,
+  });
+
+  useEffect(() => {
+    if (!isDragging) return;
+    const onBlur = (): void => handlePointerCancel();
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [isDragging, handlePointerCancel]);
 
   if (count <= 1) {
     return (
@@ -172,41 +208,67 @@ export function EffortSlider({
     );
   }
 
-  const steps = Math.max(1, count - 1);
-  const safeIndex = Math.max(0, Math.min(steps, index));
-  const safeRatio = safeIndex / steps;
-  const maxed = index >= steps;
-
-  const pick = (clientX: number): void => {
-    const el = trackRef.current;
-    if (!el || count < 2) return;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSelect(Math.round(ratio * steps));
-  };
-
   const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
 
   return (
     <div
       ref={trackRef}
-      onPointerDown={(e) => {
-        setIsDragging(true);
-        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-        pick(e.clientX);
+      role="slider"
+      tabIndex={disabled ? -1 : 0}
+      aria-label={ariaLabel ?? t('effort')}
+      aria-valuemin={0}
+      aria-valuemax={steps}
+      aria-valuenow={followDefault ? undefined : displayIndex}
+      aria-valuetext={valueText}
+      aria-disabled={disabled || undefined}
+      onKeyDown={(e) => {
+        if (handleKeyDown(e.key)) e.preventDefault();
       }}
-      onPointerMove={(e) => isDragging && pick(e.clientX)}
-      onPointerUp={() => setIsDragging(false)}
-      onPointerCancel={() => setIsDragging(false)}
-      className="relative h-7 cursor-pointer touch-none select-none"
+      onPointerDown={(e) => {
+        if (disabled || (typeof e.button === 'number' && e.button !== 0)) return;
+        if (typeof e.pointerId === 'number') {
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // jsdom synthetic MouseEvent 无有效 pointerId 时忽略捕获失败
+          }
+        }
+        handlePointerDown(e.clientX, trackRef.current?.getBoundingClientRect(), {
+          pointerId: e.pointerId,
+          button: e.button,
+        });
+      }}
+      onPointerMove={(e) => handlePointerMove(e.clientX, trackRef.current?.getBoundingClientRect(), e.pointerId)}
+      onPointerUp={(e) => {
+        if (typeof e.pointerId === 'number') {
+          try {
+            e.currentTarget.releasePointerCapture?.(e.pointerId);
+          } catch {
+            /* ignore */
+          }
+        }
+        handlePointerUp(e.pointerId);
+      }}
+      onPointerCancel={(e) => {
+        if (typeof e.pointerId === 'number') {
+          try {
+            e.currentTarget.releasePointerCapture?.(e.pointerId);
+          } catch {
+            /* ignore */
+          }
+        }
+        handlePointerCancel(e.pointerId);
+      }}
+      onLostPointerCapture={(e) => handlePointerCancel(e.pointerId)}
+      className={`relative h-7 touch-none select-none ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
     >
       <div className="effort-track-base absolute left-0 right-0 top-1/2 h-5 -translate-y-1/2 rounded-full" />
       <div
         className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full ${animCls} ${
-          maxed ? 'effort-max-fill' : 'effort-energy-fill'
+          isMaxed ? 'effort-max-fill' : 'effort-energy-fill'
         }`}
         style={{
-          width: `calc(${safeRatio} * (100% - 20px) + 20px)`,
+          width: `calc(${ratio} * (100% - 20px) + 20px)`,
           minWidth: 20,
         }}
       >
@@ -216,16 +278,16 @@ export function EffortSlider({
         <span
           key={`${count}-${i}`}
           className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
-            i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
+            i <= displayIndex ? (isMaxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
           }`}
           style={{ left: `calc(${(i / steps)} * (100% - 20px) + 10px)` }}
         />
       ))}
       <span
         className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
-          maxed ? 'effort-max-thumb' : ''
+          isMaxed ? 'effort-max-thumb' : ''
         }`}
-        style={{ left: `calc(${safeRatio} * (100% - 20px) + 10px)` }}
+        style={{ left: `calc(${ratio} * (100% - 20px) + 10px)` }}
       />
     </div>
   );

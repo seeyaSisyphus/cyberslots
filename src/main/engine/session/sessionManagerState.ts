@@ -103,6 +103,10 @@ export interface SessionStateBags {
   /** 在途的补种 promise。 */
   readonly seedInflight: Map<string, Promise<unknown>>;
   readonly subagentApplyPending: Map<EngineId, Set<string>>;
+  /** 适配器自管重启的子代理待生效会话（如 Claude `subagents.update(applied:false/true)`，不进挂起队列）。 */
+  readonly adapterSubagentApplyPending: Map<EngineId, Set<string>>;
+  /** 适配器自管子代理挂起键（`${engine}\0${sessionId}` -> 最新 pending key），拦截旧请求 ACK 误清。 */
+  readonly adapterSubagentApplyKeys?: Map<string, string>;
   readonly sharedSubagentApplyPending: Set<EngineId>;
   readonly subagentEvidence: Map<EngineId, 'ack' | 'assumed'>;
   readonly dispatchingCount: Map<string, number>;
@@ -164,6 +168,8 @@ export function createSessionManagerState(
     seedErroredTurns: new Set(),
     seedInflight: new Map(),
     subagentApplyPending: new Map(),
+    adapterSubagentApplyPending: new Map(),
+    adapterSubagentApplyKeys: new Map(),
     sharedSubagentApplyPending: new Set(),
     subagentEvidence: new Map(),
     dispatchingCount: new Map(),

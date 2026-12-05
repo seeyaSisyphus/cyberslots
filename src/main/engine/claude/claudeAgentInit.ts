@@ -46,7 +46,7 @@ export interface ClaudeAgentInitHost {
   getTurnId: () => number;
   getModelId?: () => string | undefined;
   getResolvedModel?: () => string | undefined;
-  emitSubagentsUpdate: (patch: { applied: boolean; key: string; degraded?: boolean }) => void;
+  emitSubagentsUpdate: (patch: { applied: boolean; key: string; degraded?: boolean; reverted?: boolean }) => void;
 }
 
 export class ClaudeAgentInit {
@@ -55,7 +55,9 @@ export class ClaudeAgentInit {
   takeovers: string[] = [];
   pendingAgentsKey: string | undefined;
   appliedAgentsKey: string | undefined;
-  readonly agentInitRequests = new Set<string>();
+  /** 最近一次向协调器报过 `applied: false` 的挂起指纹；用于在未发 prompt 前撤回改动时精准摘除挂起态。 */
+  private stagedPendingKey: string | undefined;
+  readonly agentInitRequests = new Map<string, string>();
   agentInitAckTimer: NodeJS.Timeout | undefined;
   agentInitAckFor: string | undefined;
   private readonly surfaceDriftSeen = new Set<string>();
@@ -73,7 +75,8 @@ export class ClaudeAgentInit {
     this.subagentDefs = initial.subagentRoles ?? [];
     this.builtinSwitches = [...(initial.builtinAgentSwitches ?? [])].sort();
     this.takeovers = [...(initial.builtinAgentTakeovers ?? [])].sort();
-    this.appliedAgentsKey = this.subagentDefs.length || this.builtinSwitches.length ? undefined : '';
+    this.appliedAgentsKey =
+      this.subagentDefs.length || this.builtinSwitches.length || this.takeovers.length ? undefined : '';
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
     if (override && claudeSubagentModelOverridesAll(initial.cliEntry) && this.subagentDefs.some((d) => d.model)) {
       this.host.emitFrame({ kind: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
@@ -86,19 +89,34 @@ export class ClaudeAgentInit {
   }
 
   /** SessionManager 在设置/会话覆盖变更后调用：只记账，真正下发发生在下一个回合边界或下次 spawn。 */
+  private emitPendingOrRevert(nextKey: string): boolean {
+    if (nextKey === this.appliedAgentsKey) {
+      if (this.stagedPendingKey !== undefined) {
+        const cancelledKey = this.stagedPendingKey;
+        this.stagedPendingKey = undefined;
+        this.host.emitSubagentsUpdate({ applied: true, key: cancelledKey, reverted: true });
+      }
+      return false;
+    }
+    this.stagedPendingKey = nextKey;
+    this.host.emitSubagentsUpdate({ applied: false, key: nextKey });
+    return true;
+  }
+
+  /** 热更新子代理定义（含清空全部角色）；实际重拉/下发仍发生在回合边界。 */
   setSubagentModels(defs: ResolvedSubagentDef[]): void {
     const next = this.agentsKey(defs);
     this.subagentDefs = defs;
     this.pendingAgentsKey = next;
-    if (next === this.appliedAgentsKey) return;
+    if (next === this.appliedAgentsKey && this.stagedPendingKey === undefined) return;
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
     this.host.emitFrame({
       kind: 'subagents.conflict',
       env: 'CLAUDE_CODE_SUBAGENT_MODEL',
       active: claudeSubagentModelOverridesAll(this.host.getCliEntry()) && !!override && defs.some((d) => d.model),
     });
-    this.host.emitSubagentsUpdate({ applied: false, key: next });
-    log.info('engine.claude', 'subagent models staged', { roles: defs.length, pending: next !== this.appliedAgentsKey });
+    const pending = this.emitPendingOrRevert(next);
+    log.info('engine.claude', 'subagent models staged', { roles: defs.length, pending });
   }
 
   /** 引擎内置代理开关的 env 指纹（只含台账登记的受控变量；空 = 不注入）。 */
@@ -136,7 +154,7 @@ export class ClaudeAgentInit {
     this.takeovers = next;
     const key = this.agentsKey(this.subagentDefs);
     this.pendingAgentsKey = key;
-    this.host.emitSubagentsUpdate({ applied: false, key });
+    this.emitPendingOrRevert(key);
     log.info('engine.claude', 'builtin agent takeovers staged', { takeovers: this.builtinTakeoverKey() || '(none)' });
   }
 
@@ -147,7 +165,7 @@ export class ClaudeAgentInit {
     this.builtinSwitches = next;
     const key = this.agentsKey(this.subagentDefs);
     this.pendingAgentsKey = key;
-    this.host.emitSubagentsUpdate({ applied: false, key });
+    this.emitPendingOrRevert(key);
     log.info('engine.claude', 'builtin agent switches staged', {
       switches: next.join(',') || '(none)',
       env: this.builtinEnvKey() || '(none)',
@@ -264,28 +282,42 @@ export class ClaudeAgentInit {
     return agents;
   }
 
-  /** spawn 后把当前 defs 下发（空 defs 也把 applied 指纹推进，零配置零帧）。 */
+  /** spawn 后把当前 defs 下发（删光角色重启也清 pending，纯冷启动零配置仍零帧）。 */
   syncAgentsInit(): void {
     if (!this.host.hasChild()) return;
+    clearTimeout(this.agentInitAckTimer);
+    this.agentInitAckTimer = undefined;
+    this.agentInitAckFor = undefined;
+    this.agentInitRequests.clear();
+
     const key = this.agentsKey(this.subagentDefs);
+    const prevStaged = this.stagedPendingKey;
+    const hadDifferentApplied = this.appliedAgentsKey !== undefined && this.appliedAgentsKey !== key;
     this.appliedAgentsKey = key;
-    if (!this.subagentDefs.length) return;
+    this.pendingAgentsKey = key;
+    this.stagedPendingKey = undefined;
+    if (!this.subagentDefs.length) {
+      if (prevStaged !== undefined || hadDifferentApplied) {
+        this.host.emitSubagentsUpdate({ applied: true, key: prevStaged ?? key, degraded: false });
+      }
+      return;
+    }
     const requestId = `agents-init-${randomUUID().slice(0, 8)}`;
-    this.agentInitRequests.add(requestId);
+    this.agentInitRequests.set(requestId, key);
     this.host.send({
       type: 'control_request',
       request_id: requestId,
       request: { subtype: 'initialize', agents: this.buildAgentsPayload() },
     });
     log.info('engine.claude', 'subagent initialize sent', { requestId, roles: this.subagentDefs.length });
-    this.agentInitAckTimer?.unref?.();
-    clearTimeout(this.agentInitAckTimer);
     this.agentInitAckFor = requestId;
     this.agentInitAckTimer = setTimeout(() => {
       this.agentInitAckTimer = undefined;
       this.agentInitAckFor = undefined;
+      const reqKey = this.agentInitRequests.get(requestId) ?? key;
       this.agentInitRequests.delete(requestId);
-      this.host.emitSubagentsUpdate({ applied: true, key, degraded: true });
+      if (this.stagedPendingKey === reqKey) this.stagedPendingKey = undefined;
+      this.host.emitSubagentsUpdate({ applied: true, key: reqKey, degraded: true });
       log.warn('engine.claude', 'subagent initialize ack timeout (treated as delivered)', { requestId });
     }, 5000);
     this.agentInitAckTimer.unref?.();
@@ -294,20 +326,23 @@ export class ClaudeAgentInit {
   /** initialize 的 control_response 处理（返回 true 表示已消费 agents-init-*）。 */
   handleAgentsInitResponse(requestId: string, subtype: string | undefined): boolean {
     if (!requestId.startsWith('agents-init-')) return false;
-    if (!this.agentInitRequests.delete(requestId)) return true;
+    const ackKey = this.agentInitRequests.get(requestId);
+    if (ackKey === undefined) return true;
+    this.agentInitRequests.delete(requestId);
     if (this.agentInitAckFor === requestId) {
       this.agentInitAckTimer?.unref?.();
       clearTimeout(this.agentInitAckTimer);
       this.agentInitAckTimer = undefined;
       this.agentInitAckFor = undefined;
     }
+    if (this.stagedPendingKey === ackKey) this.stagedPendingKey = undefined;
     const ok = subtype === 'success';
     log[ok ? 'info' : 'warn'](
       'engine.claude',
       ok ? 'subagent initialize acknowledged' : 'subagent initialize rejected',
       { requestId, subtype: subtype ?? '' },
     );
-    this.host.emitSubagentsUpdate({ applied: true, key: this.appliedAgentsKey ?? this.agentsKey(this.subagentDefs), degraded: !ok });
+    this.host.emitSubagentsUpdate({ applied: true, key: ackKey, degraded: !ok });
     if (!ok) {
       this.host.emitFrame({
         kind: 'system.notice',
@@ -328,7 +363,10 @@ export class ClaudeAgentInit {
     this.agentInitAckFor = undefined;
     this.agentInitRequests.clear();
     if (options.resetMcpFailureReported) this.mcpFailureReported = false;
-    if (options.resetAppliedKey) this.appliedAgentsKey = undefined;
+    if (options.resetAppliedKey) {
+      this.appliedAgentsKey = undefined;
+      this.stagedPendingKey = undefined;
+    }
   }
 
   /** `system/init` 运行时面审计（契约 282：上游新增能力必须可见）。 */

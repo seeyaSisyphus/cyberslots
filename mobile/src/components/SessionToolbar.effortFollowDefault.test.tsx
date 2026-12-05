@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 
 import { EffortPicker, ModelEffortPicker } from './SessionToolbar';
+import { resetMobileSettingControllerForTest } from '../services/sessionSettingController';
 import { useI18nStore } from '../i18n';
 import type { SessionRuntimeView } from '../rpc/protocol';
 
@@ -34,6 +35,7 @@ let root: Root;
 
 beforeEach(() => {
   setEffort.mockClear();
+  resetMobileSettingControllerForTest();
   useI18nStore.setState({ locale: 'zh' });
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -66,7 +68,7 @@ function mockSliderRect(el: HTMLElement, width: number): void {
 }
 
 describe('SessionToolbar — Claude 跟随默认态思考深度滑轨', () => {
-  it('ModelEffortPicker：followDefault 态显示「跟随引擎默认」、具备 slider 无障碍属性，点第 0 档及拖回第 0 档均正常下发 low', () => {
+  it('ModelEffortPicker：followDefault 态显示「跟随引擎默认」、具备 slider 无障碍属性，点第 0 档及拖回第 0 档均正常下发 low', async () => {
     act(() => {
       root.render(
         React.createElement(ModelEffortPicker, {
@@ -91,21 +93,73 @@ describe('SessionToolbar — Claude 跟随默认态思考深度滑轨', () => {
     mockSliderRect(slider!, 300);
 
     // 1) 直接点击最左侧（target=0，与 followDefault 预览下标 0 重合）→ 必须下发 'low'
-    act(() => {
+    await act(async () => {
       slider!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 5 }));
       slider!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 5 }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(setEffort).toHaveBeenCalledTimes(1);
     expect(setEffort).toHaveBeenLastCalledWith('session.setEffort', { sessionId: 's1', effort: 'low' }, 60_000);
 
-    // 2) 在 RPC 尚未回写 props（仍处于 followDefault=true, index=0）时，按下第 2 档（high）并左滑回第 0 档（low）
+    // 2) 拖拽局部预览、松手单次提交：在 RPC 尚未回写 props（仍处于 followDefault=true, index=0）时，
+    //    按下第 2 档（high）并左滑回第 0 档（low）：pointerdown/pointermove 仅更新预览文案，pointerup 才下发 1 次 'low'
     setEffort.mockClear();
     act(() => {
       slider!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 200 }));
-      slider!.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 5 }));
-      slider!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 5 }));
     });
-    expect(setEffort.mock.calls.map((c) => (c[1] as { effort: string }).effort)).toEqual(['high', 'low']);
+    expect(setEffort).not.toHaveBeenCalled();
+    expect(slider!.getAttribute('aria-valuetext')).toBe('High');
+
+    act(() => {
+      slider!.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 5 }));
+    });
+    expect(setEffort).not.toHaveBeenCalled();
+    expect(slider!.getAttribute('aria-valuetext')).toBe('Low');
+
+    await act(async () => {
+      slider!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 5 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setEffort.mock.calls.map((c) => (c[1] as { effort: string }).effort)).toEqual(['low']);
+
+    // 3) 非 followDefault 态：从 A('medium') 拖到 B('high') 再拖回 A('medium') 后松手 → 零净变化，零写入
+    const mediumRuntime: SessionRuntimeView = {
+      ...followDefaultRuntime,
+      thinking: { current: 'medium', available: ['low', 'medium', 'high', 'max'] },
+    };
+    act(() => {
+      root.render(
+        React.createElement(ModelEffortPicker, {
+          sessionId: 's1',
+          runtime: mediumRuntime,
+          engine: 'claude',
+          onToast: () => undefined,
+        }),
+      );
+    });
+    const sliderMedium = document.querySelector('[role="slider"]') as HTMLDivElement;
+    mockSliderRect(sliderMedium, 300);
+    setEffort.mockClear();
+    act(() => {
+      sliderMedium.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 200 }));
+      sliderMedium.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 100 }));
+      sliderMedium.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 100 }));
+    });
+    expect(setEffort).not.toHaveBeenCalled();
+
+    // 4) pointercancel：清预览且零写入
+    act(() => {
+      sliderMedium.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 200 }));
+    });
+    expect(sliderMedium.getAttribute('aria-valuetext')).toBe('High');
+    act(() => {
+      sliderMedium.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+    });
+    expect(setEffort).not.toHaveBeenCalled();
+    expect(sliderMedium.getAttribute('aria-valuetext')).toBe('Medium');
   });
 
   it('EffortPicker 独立弹出层同样透传 followDefault 且零宽容器不触发误发', () => {

@@ -36,6 +36,8 @@ export function resetQueueDispatchForTest(): void {
   resetOutboxBridgeForTest();
   resetDesktopEnvelopeCursorsForTest();
   modelSwitchTracks.clear();
+  modelSwitchSeqBySession.clear();
+  effortWriteChains.clear();
   if (evictDebounceTimer !== undefined) {
     clearTimeout(evictDebounceTimer);
     evictDebounceTimer = undefined;
@@ -128,6 +130,11 @@ interface ModelSwitchTrack {
   confirmedMetaModel: string | undefined;
 }
 const modelSwitchTracks = new Map<string, ModelSwitchTrack>();
+const modelSwitchSeqBySession = new Map<string, number>();
+
+export function currentModelSwitchSeq(sessionId: string): number {
+  return modelSwitchSeqBySession.get(sessionId) ?? 0;
+}
 
 /** 登记一次切模型请求；同会话已有在途请求时保留并发前最后权威模型，不被前序乐观值覆盖。 */
 export function beginModelSwitch(
@@ -135,13 +142,14 @@ export function beginModelSwitch(
   curUiModel: string,
   curMetaModel: string | undefined,
 ): number {
+  const seq = (modelSwitchSeqBySession.get(sessionId) ?? 0) + 1;
+  modelSwitchSeqBySession.set(sessionId, seq);
   const existing = modelSwitchTracks.get(sessionId);
   if (existing && existing.inFlight > 0) {
-    existing.seq += 1;
+    existing.seq = seq;
     existing.inFlight += 1;
-    return existing.seq;
+    return seq;
   }
-  const seq = (existing?.seq ?? 0) + 1;
   modelSwitchTracks.set(sessionId, {
     seq,
     inFlight: 1,
@@ -344,15 +352,27 @@ export function flushDeferredEvictSessionHistories(set?: ChatSetFn, get?: ChatGe
   scheduleEvictSessionHistories(nextSet, nextGet);
 }
 
-export function persistSessionEffort(sessionId: string, effort: string | undefined): void {
+export async function enqueueEffortWrite(
+  sessionId: string,
+  effort: string | undefined,
+): Promise<{ ok: boolean; error?: unknown }> {
   const prev = effortWriteChains.get(sessionId) ?? Promise.resolve();
+  let result: { ok: boolean; error?: unknown } = { ok: true };
   const next = prev
     .then(() => window.cyberslots.sessionSetEffort(sessionId, effort ?? null))
+    .then(() => undefined)
     .catch((err) => {
-      // 持久化失败不阻断 UI（本次运行内内存态仍生效）；记日志便于排查。
+      // 持久化失败不阻断 UI（交互式入口会额外提示并对账；非交互路径仅记日志）。
       rlog.error('chat', 'sessionSetEffort ipc failed', { sessionId }, err);
+      result = { ok: false, error: err };
     });
   effortWriteChains.set(sessionId, next);
+  await next;
+  return result;
+}
+
+export function persistSessionEffort(sessionId: string, effort: string | undefined): void {
+  void enqueueEffortWrite(sessionId, effort);
 }
 
 /** 清除会话的「正在停止」态并撤掉看门狗（turn.ended / 状态回落 / 超时共用）。 */
@@ -542,6 +562,7 @@ export function cleanupSessionRuntime(sessionId: string): void {
   hydrateSeq.delete(sessionId);
   inFlightHydrate.delete(sessionId);
   modelSwitchTracks.delete(sessionId);
+  modelSwitchSeqBySession.delete(sessionId);
   forgetRightDockSessionWidth(sessionId);
   if (deferredEvict?.blockedBySessionId === sessionId) {
     flushDeferredEvictSessionHistories();

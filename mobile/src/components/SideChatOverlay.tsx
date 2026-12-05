@@ -155,6 +155,82 @@ export default function SideChatOverlay({
   const [running, setRunning] = useState(
     () => branch?.status === 'starting' || branch?.status === 'running' || branch?.status === 'awaiting',
   );
+  const [starting, setStarting] = useState(() => branch?.status === 'starting');
+  const startingRef = useRef(branch?.status === 'starting');
+  const metaReqSeqRef = useRef(0);
+  const metaStateEpochRef = useRef(0);
+  const endedTurnIdsRef = useRef<Set<number>>(new Set());
+  const mountedRef = useRef(true);
+  const notFoundHandledRef = useRef(false);
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      metaReqSeqRef.current += 1;
+      metaStateEpochRef.current += 1;
+    };
+  }, []);
+  const setStartingState = useCallback((v: boolean): void => {
+    startingRef.current = v;
+    setStarting(v);
+  }, []);
+  const applyMetaStatus = useCallback(
+    (status: string | undefined): void => {
+      if (!status) return;
+      setRunning(status === 'starting' || status === 'running' || status === 'awaiting');
+      setStartingState(status === 'starting');
+      if (status === 'starting' || status === 'running' || status === 'awaiting') {
+        endedTurnIdsRef.current.clear();
+      }
+    },
+    [setStartingState],
+  );
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const notifyBranchDeleted = useCallback((): void => {
+    if (notFoundHandledRef.current) return;
+    notFoundHandledRef.current = true;
+    toastRef.current(translate('sidechatDeleted'));
+    requestCloseRef.current();
+  }, []);
+  const pollMetaStatus = useCallback(
+    (
+      targetSessionId: string,
+      opts?: { readonly isStale?: () => boolean; readonly onNotFound?: () => void },
+    ): void => {
+      const reqSeq = ++metaReqSeqRef.current;
+      const epochAtStart = metaStateEpochRef.current;
+      void client
+        .call<{ status?: string }>('session.getMeta', { sessionId: targetSessionId }, 10_000)
+        .then((meta) => {
+          if (
+            opts?.isStale?.() ||
+            reqSeq !== metaReqSeqRef.current ||
+            epochAtStart !== metaStateEpochRef.current
+          ) {
+            return;
+          }
+          applyMetaStatus(meta?.status);
+        })
+        .catch((err: unknown) => {
+          if (
+            opts?.isStale?.() ||
+            reqSeq !== metaReqSeqRef.current ||
+            epochAtStart !== metaStateEpochRef.current
+          ) {
+            return;
+          }
+          if (err instanceof RpcError && err.code === 4004) {
+            (opts?.onNotFound ?? notifyBranchDeleted)();
+          }
+        });
+    },
+    [applyMetaStatus, notifyBranchDeleted],
+  );
   const [stopping, setStopping] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -290,6 +366,10 @@ export default function SideChatOverlay({
     delete th[sessionId];
     useRemoteStore.setState({ dispatching: d, streamBySession: s, thinkingBySession: th });
     let alive = true;
+    notFoundHandledRef.current = false;
+    endedTurnIdsRef.current.clear();
+    metaReqSeqRef.current += 1;
+    metaStateEpochRef.current += 1;
     void loadTailWindow(sessionId, REFRESH_TAIL)
       .then((r) => {
         if (!alive) return;
@@ -306,10 +386,13 @@ export default function SideChatOverlay({
         if (alive) setRuntime(sessionId, v, { expectedPushGen });
       })
       .catch(() => undefined);
+    pollMetaStatus(sessionId, { isStale: () => !alive, onNotFound: notifyBranchDeleted });
     return () => {
       alive = false;
+      metaReqSeqRef.current += 1;
+      metaStateEpochRef.current += 1;
     };
-  }, [sessionId, setRuntime]);
+  }, [sessionId, setRuntime, pollMetaStatus]);
 
   // ── 乐观挂载补判：running 的 useState 兜底只在挂载时跑一次，而乐观流程挂载时
   //    branch 还是 null —— 结果到达（引用变化 null→result）时按 meta 状态补一次
@@ -318,7 +401,8 @@ export default function SideChatOverlay({
   useEffect(() => {
     if (!branch) return;
     setRunning(branch.status === 'starting' || branch.status === 'running' || branch.status === 'awaiting');
-  }, [branch]);
+    setStartingState(branch.status === 'starting');
+  }, [branch, setStartingState]);
 
   /** 尾部刷新（invalidate/发送对账/回前台共用）：合并保留已前插历史，顺带对账乐观气泡。 */
   const refetch = useCallback(
@@ -364,6 +448,8 @@ export default function SideChatOverlay({
     void run();
     return () => {
       alive = false;
+      metaReqSeqRef.current += 1;
+      metaStateEpochRef.current += 1;
     };
   }, [invalidated, refetch]);
 
@@ -371,24 +457,20 @@ export default function SideChatOverlay({
   // 恢复后立即补拉尾窗（snapFloor 越过历史前缀）、runtime 与最新运行态。
   const syncSidechatState = useCallback((): void => {
     if (!sessionId) return;
+    const targetSessionId = sessionId;
+    const isStaleSync = (): boolean => !mountedRef.current || activeSessionRef.current !== targetSessionId;
     void refetch(undefined, { snapFloor: true });
-    const expectedPushGen = getRuntimePushGen(sessionId);
-    void loadRuntime(sessionId)
-      .then((v) => setRuntime(sessionId, v, { expectedPushGen }))
-      .catch(() => undefined);
-    void client
-      .call<{ status?: string }>('session.getMeta', { sessionId }, 10_000)
-      .then((meta) => {
-        if (!meta?.status) return;
-        setRunning(meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting');
+    const expectedPushGen = getRuntimePushGen(targetSessionId);
+    void loadRuntime(targetSessionId)
+      .then((v) => {
+        if (!isStaleSync()) setRuntime(targetSessionId, v, { expectedPushGen });
       })
-      .catch((err: unknown) => {
-        if (err instanceof RpcError && err.code === 4004) {
-          toast(translate('sidechatDeleted'));
-          requestClose();
-        }
-      });
-  }, [sessionId, refetch, setRuntime, toast, requestClose]);
+      .catch(() => undefined);
+    pollMetaStatus(targetSessionId, {
+      isStale: isStaleSync,
+      onNotFound: notifyBranchDeleted,
+    });
+  }, [sessionId, refetch, setRuntime, pollMetaStatus, notifyBranchDeleted]);
 
   useForeground(() => {
     if (useRemoteStore.getState().connState === 'ready') syncSidechatState();
@@ -407,25 +489,69 @@ export default function SideChatOverlay({
   //    时 getMeta 4004 → toast + 关层）。占位态（sessionId 空串）不订阅。 ──
   useEffect(() => {
     if (!sessionId) return;
+    let cancelled = false;
     const off = client.onEvent((method, params) => {
+      const p = (params ?? {}) as { sessionId?: string; ended?: boolean; turnId?: unknown; acting?: unknown };
       if (method === 'session.turnEnded') {
-        const p = (params ?? {}) as { sessionId?: string };
         if (p.sessionId !== sessionId) return;
+        if (typeof p.turnId === 'number' && Number.isFinite(p.turnId)) {
+          endedTurnIdsRef.current.add(p.turnId);
+          if (endedTurnIdsRef.current.size > 32) {
+            const oldest = endedTurnIdsRef.current.values().next().value;
+            if (oldest !== undefined) endedTurnIdsRef.current.delete(oldest);
+          }
+        }
+        metaStateEpochRef.current += 1;
+        metaReqSeqRef.current += 1;
         setRunning(false);
+        setStartingState(false);
         setSending(false);
         return;
       }
+      if (method === 'session.toolActivity' && p.acting !== false) {
+        if (p.sessionId !== sessionId) return;
+        if (typeof p.turnId === 'number' && endedTurnIdsRef.current.has(p.turnId)) {
+          return;
+        }
+        // toolActivity 协议不带 turnId，仅在主动发起（starting）阶段作为首帧信号拉起 running，
+        // 避免 turnEnded 之后迟到的 toolActivity / 残留尾帧在无 turnId 可校验时误重燃进行态。
+        if (!startingRef.current && typeof p.turnId !== 'number') return;
+        metaStateEpochRef.current += 1;
+        metaReqSeqRef.current += 1;
+        setRunning(true);
+        setStartingState(false);
+        return;
+      }
+      if (
+        method === 'session.stream' ||
+        (method === 'session.thinking' && p.ended !== true)
+      ) {
+        if (p.sessionId !== sessionId) return;
+        if (typeof p.turnId === 'number' && endedTurnIdsRef.current.has(p.turnId)) {
+          return;
+        }
+        metaStateEpochRef.current += 1;
+        metaReqSeqRef.current += 1;
+        setRunning(true);
+        setStartingState(false);
+        return;
+      }
+      if (method === 'session.runtime' && p.sessionId === sessionId && startingRef.current) {
+        pollMetaStatus(sessionId, { isStale: () => cancelled, onNotFound: notifyBranchDeleted });
+        return;
+      }
       if (method === 'session.listChanged') {
-        void client.call('session.getMeta', { sessionId }, 10_000).catch((err: unknown) => {
-          if (err instanceof RpcError && err.code === 4004) {
-            toast(t('sidechatDeleted'));
-            requestClose();
-          }
+        pollMetaStatus(sessionId, {
+          isStale: () => cancelled,
+          onNotFound: notifyBranchDeleted,
         });
       }
     });
-    return off;
-  }, [sessionId, toast, t, requestClose]);
+    return () => {
+      cancelled = true;
+      off();
+    };
+  }, [sessionId, setStartingState, pollMetaStatus, notifyBranchDeleted]);
 
   /** 向上翻页：有窗口内部缺口先回填，否则补窗口紧上方一页（不下探种子历史）。 */
   const loadOlder = useCallback(async (opts: { manual?: boolean; trigger?: 'scroll' } = {}): Promise<void> => {
@@ -744,7 +870,11 @@ export default function SideChatOverlay({
           return next;
         });
       }
+      endedTurnIdsRef.current.clear();
+      metaStateEpochRef.current += 1;
+      metaReqSeqRef.current += 1;
       setRunning(true);
+      setStartingState(false);
       void refetchLadder(expectId);
     } catch (err) {
       setPending((p) => p.filter((x) => x.id !== localId)); // 失败撤下气泡
@@ -906,8 +1036,8 @@ export default function SideChatOverlay({
     void loadUserImages(missingUserImageIds);
   }, [missingUserImageIds, loadUserImages]);
   const taskRunSettled = !!branch && !running && !hasActiveBackgroundWork(runtime?.bg, runtime?.backgroundTasks);
-  // 流尾驻留的宿主信号：`running` 含 starting，冷启动不算真实在途（同 SessionPage）。
-  const turnActive = running && branch?.status !== 'starting';
+  // 流尾驻留的宿主信号：`running` 含 starting，冷启动不算真实在途（同 SessionPage）；由状态流实时跟踪。
+  const turnActive = running && !starting;
   // 渲染管线唯一真源：@shared/streamItems.buildRenderItems（分组 → 回合折叠），
   // 与 SessionPage / 赛马泳道 / 子代理转录同一出口（契约 202/315）。
   const items = useMemo(
@@ -1293,7 +1423,7 @@ export default function SideChatOverlay({
                 engine={branch.engine}
                 runtime={runtime}
                 fallbackMode={branch.permissionMode}
-                busy={running}
+                busy={turnActive}
               />
             </div>
             {/* 弹性空位：把模型/思考深度/上下文/语音/发送推到右侧 */}
@@ -1305,7 +1435,7 @@ export default function SideChatOverlay({
                   {/* busy 显式传层内 running（真在跑的回合）：分支会话不在会话列表里，
                       store 查不到它的 status，缺省判定会误判成空闲；口径与桌面
                       effectBusy（running/awaiting）同源。 */}
-                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} busy={running} />
+                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} busy={turnActive} />
                   <ContextRing sessionId={sessionId} runtime={runtime} busy={busy} />
                 </>
               )}

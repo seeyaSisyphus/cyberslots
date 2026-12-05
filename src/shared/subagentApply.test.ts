@@ -138,8 +138,14 @@ describe('hasSubagentApplyNotice / shouldAnnounceSubagentApply — 显示与否�
     expect(shouldAnnounceSubagentApply(2, { engine: 'codex', pending: 0 })).toBe(true);
     // 空闲时直接生效（没见过排队）不弹：用户改完就知道成了，弹窗只是噪音。
     expect(shouldAnnounceSubagentApply(0, { engine: 'codex', pending: 0 })).toBe(false);
-    // 还在排队 / 降级（外部实例接管，根本没应用）都不算落地。
+    // 还在排队 / 降级（外部实例接管，根本没应用） / assumed（未回执）都不算落地。
     expect(shouldAnnounceSubagentApply(2, { engine: 'codex', pending: 1 })).toBe(false);
     expect(shouldAnnounceSubagentApply(2, { engine: 'kimi', pending: 0, degraded: true })).toBe(false);
+    expect(shouldAnnounceSubagentApply(2, { engine: 'claude', pending: 0, evidence: 'assumed' })).toBe(false);
+    expect(shouldAnnounceSubagentApply(2, { engine: 'claude', pending: 0, evidence: 'ack' })).toBe(true);
+    // P2-2: 回合前撤回回退（reverted）归零也不得误报「已生效」
+    expect(shouldAnnounceSubagentApply(2, { engine: 'claude', pending: 0, evidence: 'ack', reverted: true })).toBe(false);
+    expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, reverted: true })?.reverted).toBe(true);
+    expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, reverted: 'bad' })?.reverted).toBeUndefined();
   });
 });

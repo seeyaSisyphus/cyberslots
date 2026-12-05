@@ -72,6 +72,9 @@ export interface SubagentApplyStatus {
   /** 最近一次下发的证据档（ack = 引擎回执 / assumed = 未回执或被拒，只算已投递）：
    *  两端据此区分「确认生效」与「按投递处理」，绝不把投递当生效。 */
   evidence?: 'ack' | 'assumed';
+  /** 最近一次在途变更因回合前恢复为原值而撤回（引擎未发生重启切换）：
+   *  pending 归零时不得误播「已应用/已重启」，但保留既有 evidence 语义。 */
+  reverted?: boolean;
 }
 
 /** 子代理过程流的一段（子代理自己的「对话」，展开后按主对话同款管线渲染）。

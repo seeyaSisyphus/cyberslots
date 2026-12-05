@@ -289,6 +289,31 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     probe: { kind: 'manifest-field', field: 'trustConsequenceKey' },
     stage: 'P3',
   },
+  {
+    id: 'fallback.settingSwitchEffectModel',
+    kind: 'fallback',
+    consequence: '切模型生效时机缺引擎声明 → 双端弹出错误的即时/下回合提示文案',
+    probe: { kind: 'manifest-field', field: 'modelSwitchEffect' },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.settingSwitchEffectPermission',
+    kind: 'fallback',
+    consequence: '切权限生效时机缺引擎声明 → 双端弹出错误的即时/回滚/延后提示文案',
+    probe: { kind: 'manifest-field', field: 'permissionSwitchEffect' },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.settingSwitchEffectEffort',
+    kind: 'fallback',
+    consequence: '思考深度切换全 8 引擎真适配层一致性契约未逐引擎锁定 → 新引擎漏验 next-turn 行为',
+    probe: {
+      kind: 'binding-object',
+      file: 'test/conformance/engineCompatibilityEffortSwitch.test.ts',
+      binding: 'ALL_ENGINES_NEXT_TURN',
+    },
+    stage: 'P3',
+  },
 
   // ------------------------------------------- 能力面（Phase 3 新增两类 face）
   // ⚠ 这两面**不从声明生成**（期望与探针同源即门禁自证失效）：矩阵只登记
@@ -626,6 +651,12 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   'fallback.planStreamsAsText': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
   'fallback.trustConsequence': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
+  },
+  'fallback.settingSwitchEffectModel': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
+  },
+  'fallback.settingSwitchEffectPermission': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
+  },
+  'fallback.settingSwitchEffectEffort': { kimi: R, codex: R, opencode: R, 'omp': R, claude: R, dsh: R, pi: R, antigravity: R,
   },
 
   // 能力面：**逐引擎都必须表态**（新引擎漏填 = G0 直接红）。

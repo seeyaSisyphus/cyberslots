@@ -14,7 +14,7 @@
       "signature": "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in",
       "file": "src/renderer/src/components/Composer.tsx",
       "rule": "A",
-      "count": 2,
+      "count": 1,
       "snippet": "<div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
       "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface；新增：seed correction: Composer.tsx 的 fixed inset-0 z-30 overlay 透明遮罩实际 5 处（集合式基线漏计 4 处），均为既有债务，非本次新增",
       "reviewBy": "2026-11-20"
@@ -197,6 +197,14 @@
         "src/renderer/src/components/DotMenu.tsx|B|<> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w#2a1723c7d7"
       ],
       "reason": "prune stale baseline entries"
+    },
+    {
+      "date": "2026-12-04",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in"
+      ],
+      "reason": "prune Composer.tsx stale baseline count (2 -> 1) after EffortPicker moved to ModelPicker"
     }
   ]
 }

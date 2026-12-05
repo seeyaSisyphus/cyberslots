@@ -102,6 +102,14 @@ export interface EventRouterHost {
   trackUsageCheckpoint: (sessionId: string, event: EngineEvent) => void;
   noteAdapterUse: (s: LiveSession) => void;
   recordSubagentApplyEvidence: (engine: EngineId, evidence: 'ack' | 'assumed') => void;
+  recordSubagentApplyState?: (
+    engine: EngineId,
+    sessionId: string,
+    applied: boolean,
+    evidence?: 'ack' | 'assumed',
+    key?: string,
+    reverted?: boolean,
+  ) => void;
   stampTurnClock: (sessionId: string) => void;
   clearTurnClock: (sessionId: string) => void;
   flushBackgroundUsage: (sessionId: string, adapter?: LiveSession['adapter']) => void;

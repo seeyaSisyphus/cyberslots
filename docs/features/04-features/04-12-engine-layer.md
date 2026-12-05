@@ -1456,4 +1456,10 @@
 
 > 行为口诀：**「官方订阅与第三方中转是同一引擎的两种发行形态 —— 判据只能取 CLI 自己的只读认证面，不许假设用户有 `config.toml` 或网关重定向」**；**「思考档没选就是没选 —— 跟随 CLI 默认，绝不替用户把 `max` 写进他们的配置文件」**；**「裸别名只对同家族官方模型算一致，网关改写仍要如实报漂移」**。
 
+### 运行期设置切换（2026-12-05，详见 §4.371）
+
+- **思考档属编排层平台不变量**：`@shared/settingSwitchEffect` 统一 `EFFORT_SWITCH_EFFECT = 'next-turn'`（8 份 manifest 不再各写一份无消费者的 `effortSwitchEffect`），`setEffort` 只写 `meta.effort`，普通 `prompt` / 队列出队 / `turnRetry` 才下发，`steer` 不改档；新增 `test/conformance/engineCompatibilityEffortSwitch.test.ts` 以真实 `SessionManager` + 8 个真实适配器钉住该语义。
+- **模型 / 权限写串行化**：`sessionSubagentCoordinator` 按会话一条写链，适配器成功即提交真实结果（即便已被后续请求超越），最新请求失败回滚到任务开始时的真实值（= 上一个已确认成功值）；`await` 后复检会话仍在 `sessions`，已删除会话不再写 `meta` / 补广播 / 重建 runtime 快照。
+- **子代理下发真值**：`subagents.update({ applied, key, degraded, reverted })` 接入独立于编排挂起队列的 `adapterSubagentApplyPending`（只对 `hotApply` 引擎），过期 `key` 不生效，`assumed` / `reverted` 均不播「已生效」；`IPC.sessionSetSubagentModel` 返回 `SessionSubagentModelResult`（`applyStatus` / `sessionPending`），远端 RPC 形状与协议版本不变。
+
 > [← 返回总览](../index.md)

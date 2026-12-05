@@ -1870,6 +1870,11 @@ export interface ExternalFolderDelivery {
   folder: string;
 }
 
+export interface SessionSubagentModelResult {
+  applyStatus?: SubagentApplyStatus;
+  sessionPending?: boolean;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1889,7 +1894,12 @@ export interface CyberSlotsApi {
   sessionRetryCancel(sessionId: string): Promise<void>;
   /** 预热：选中会话时立即唤醒引擎进程（恢复态不再懒启动）。 */
   sessionWarmUp(sessionId: string): Promise<void>;
-  sessionSetSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void>;
+  sessionSetSubagentModel(
+    sessionId: string,
+    engine: EngineId,
+    slug: string,
+    model: string,
+  ): Promise<SessionSubagentModelResult>;
 
   sessionSetModel(sessionId: string, modelId: string): Promise<void>;
   /** KAP 会话锁接管：仅在确认另一个 Kimi Code 进程已退出时调用。 */

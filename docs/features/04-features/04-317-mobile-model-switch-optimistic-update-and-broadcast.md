@@ -169,7 +169,7 @@ export function modelSwitchIsHot(engine: string | undefined): boolean;
 | 执行中（`running` / `awaiting`） | 生效说明（停留 4.5s，与子代理生效提示同口径） | `settingEffectModelHot` / `settingEffectModelNextTurn` |
 | 空闲（含 `starting` / 投递在途） | 保留既有中性反馈 | `success` |
 
-忙碌判定的单一来源：`ModelEffortPicker` 新增可选 `busy` prop —— 主会话由 `SessionPage` 传 `turnBusy`（与同排 `ContextRing` 同源），sidechat 由 `SideChatOverlay` 传层内 `running`（**分支会话不在会话列表里，store 查不到它的 status，缺省判定会误判成空闲**）；未传时按会话列表 `status` 取。与桌面 `effectBusy` 同口径：`starting` / 投递在途不算忙碌（那时切换天然对即将起跑的回合生效，不需要说明）。
+忙碌判定的单一来源：`ModelEffortPicker` 新增可选 `busy` prop —— **2026-12-05 收口**：主会话由 `SessionPage` 传 `sessionRunning`（`running || awaiting`，不再用含 `sending` / `dispatching` 的 `turnBusy`；同排 `ContextRing` 仍用 `turnBusy`），sidechat 由 `SideChatOverlay` 传层内 `turnActive = running && !starting`（**分支会话不在会话列表里，store 查不到它的 status，缺省判定会误判成空闲**；层内实时维护 `starting` 并给 `getMeta` 加请求序号与回合代次，过期成功回包 / 过期 4004 / `turnEnded` 后迟到的无 `turnId` 工具边沿都不算进行中）；未传时按会话列表 `status` 取。与桌面 `effectBusy` 同口径：`starting` / 投递在途不算忙碌（那时切换天然对即将起跑的回合生效，不需要说明）。**同轮收口**：思考档也走同一生效说明（`settingEffectEffortNextTurn`，停留 4.5s），手机端模型 / 思考档 / 权限 / 子代理四条写路径全部收进 `mobile/src/services/sessionSettingController.ts`，`ModeSwitch` 不再直连 `session.setMode`（详见 §4.371）。
 
 i18n 四处齐备（`mobile/src/i18n/` 的 `zh.ts` / `en.ts` / `types.ts`，端间同键同占位符，契约 206）；手机端文案按契约 25 保持紧凑（单行 toast 胶囊，不与桌面卡片逐字相同）。
 

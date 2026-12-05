@@ -4,6 +4,7 @@ import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
 import { type ModelOption } from '@shared/modelCatalog';
+import { isSettingEffectBusy } from '@shared/settingSwitchEffect';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import type { OpencodeModelEntry, SubagentRole } from '@shared/types';
@@ -12,6 +13,11 @@ import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
+import {
+  changeSessionEffort,
+  changeSessionModel,
+  changeSessionSubagentModel,
+} from '../../store/sessionSettingController';
 import { hiddenModelSlugs, modelPickerFallback } from '../modelPickerFallback';
 import { EFFORT_LABEL_KEYS } from './composerHelpers';
 import { buildModelChoices } from './modelPickerHelpers';
@@ -21,13 +27,8 @@ export function useModelPickerState(sessionId: string) {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
-  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
-  const effectBusy = useChatStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  const setModel = useChatStore((s) => s.setModel);
-  const setSubagentModel = useChatStore((s) => s.setSubagentModel);
+  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹（与共享真源同口径）。
+  const effectBusy = useChatStore((s) => isSettingEffectBusy(s.sessions.find((m) => m.id === sessionId)?.status));
   const saveSettings = useChatStore((s) => s.saveSettings);
   const kimiUnified = useChatStore((s) => s.settings?.kimiSubagentModel);
   const subagentEngine = meta?.engine;
@@ -132,11 +133,6 @@ export function useModelPickerState(sessionId: string) {
     }
   }, [open]);
 
-  const effortNotified = useRef(false);
-  useEffect(() => {
-    if (open) effortNotified.current = false;
-  }, [open]);
-
   const activeId = current || fallbackActive || available[0] || '';
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
@@ -164,17 +160,13 @@ export function useModelPickerState(sessionId: string) {
     ompThinking,
   });
 
-  const notifyEffortIfBusy = (changed: boolean): void => {
-    if (!changed || effortNotified.current) return;
-    effortNotified.current = true;
-    if (effectBusy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
-  };
-
   const handleEffortSelect = (i: number): void => {
     if (!resolved) return;
     const value = resolved.options[Math.max(0, Math.min(resolved.options.length - 1, i))]!;
-    notifyEffortIfBusy(value !== resolved.value);
-    useChatStore.getState().setSessionEffort(sessionId, value);
+    void changeSessionEffort(sessionId, value, {
+      currentEffective: resolved.value,
+      followDefault: !resolved.explicit,
+    });
   };
 
   const effortItemLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
@@ -186,11 +178,6 @@ export function useModelPickerState(sessionId: string) {
     : '';
 
   const pick = (id: string): void => {
-    if (effectBusy && id !== activeId) {
-      useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model');
-    }
-    void setModel(id, sessionId);
-
     const { newOptions, defaultEffort, domainKnown } = resolvePickedModelEfforts({
       engine: meta?.engine,
       modelId: id,
@@ -205,18 +192,9 @@ export function useModelPickerState(sessionId: string) {
       kimiModels,
       ompThinking,
     });
-
-    const cur = useChatStore.getState().efforts[sessionId];
-    if (!domainKnown) {
-      // 值域未知：保留现有 override 交给解析期兜底。
-    } else if (newOptions.length < 2) {
-      if (cur) useChatStore.getState().setSessionEffort(sessionId, null);
-    } else if (cur && !newOptions.includes(cur)) {
-      const next = defaultEffort && newOptions.includes(defaultEffort)
-        ? defaultEffort
-        : newOptions[newOptions.length - 1]!;
-      useChatStore.getState().setSessionEffort(sessionId, next);
-    }
+    void changeSessionModel(sessionId, id, {
+      clampEffort: { domainKnown, newOptions, defaultEffort },
+    });
   };
 
   const closeMenu = (): void => {
@@ -294,7 +272,7 @@ export function useModelPickerState(sessionId: string) {
     subagentOptions,
     effectBusy,
     saveSettings,
-    setSubagentModel,
+    setSubagentModel: (sid: string, slug: string, model: string) => changeSessionSubagentModel(sid, slug, model),
     pick,
     closeMenu,
     modelChoices,

@@ -213,7 +213,7 @@ describe('registerIpc × 应用服务运行时委托', () => {
     vi.mocked(application.worktree.mergeDispatch).mockResolvedValue({ accepted: true, messageId: 'm2' });
     vi.mocked(application.workspaceCatalog.workspaceCreate).mockResolvedValue({ workspace: { id: 'w1', name: 'W', folders: ['/a', '/b'] } as never, reused: false, settings: {} as never });
     vi.mocked(application.cron.save).mockReturnValue([{ id: 'c1' }] as never);
-    vi.mocked(application.subagentRole.setSessionModel).mockResolvedValue({});
+    vi.mocked(application.subagentRole.setSessionModel).mockResolvedValue({ sessionPending: true });
     vi.mocked(application.raceControl.create).mockResolvedValue({ group: { id: 'r1' } } as never);
     register({ application });
 
@@ -222,7 +222,7 @@ describe('registerIpc × 应用服务运行时委托', () => {
     await expect(invoke(IPC.worktreeMergeDispatch, { sessionId: 's1', kind: 'commit', title: 't' })).resolves.toEqual({ accepted: true, messageId: 'm2' });
     await expect(invoke(IPC.workspaceCreate, { folders: ['/a', '/b'] })).resolves.toMatchObject({ reused: false });
     await expect(invoke(IPC.cronSave, { id: 'c1' })).resolves.toEqual([{ id: 'c1' }]);
-    await expect(invoke(IPC.sessionSetSubagentModel, 's1', 'codex', 'explorer', 'gpt-5')).resolves.toBeUndefined();
+    await expect(invoke(IPC.sessionSetSubagentModel, 's1', 'codex', 'explorer', 'gpt-5')).resolves.toEqual({ sessionPending: true });
     expect(application.subagentRole.setSessionModel).toHaveBeenCalledWith({ sessionId: 's1', engine: 'codex', slug: 'explorer', model: 'gpt-5' });
     await expect(invoke(IPC.raceCreate, { parentSessionId: 's1', prompt: 'go' })).resolves.toMatchObject({ group: { id: 'r1' } });
     await invoke(IPC.sessionAnswerPermission, { sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });

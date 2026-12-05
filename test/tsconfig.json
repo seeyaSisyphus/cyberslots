@@ -83,6 +83,7 @@
     "conformance/engineCompatibilityWatchdog.test.ts",
     "conformance/engineCompatibilitySteer.test.ts",
     "conformance/engineCompatibilityModelSwitch.test.ts",
+    "conformance/engineCompatibilityEffortSwitch.test.ts",
     "conformance/p3.backgroundDrainSettle.conformance.test.ts",
     "conformance/p3.slotIsolation.conformance.test.ts",
     "conformance/p3.usageRollup.conformance.test.ts",

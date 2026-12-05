@@ -126,6 +126,11 @@
    - 移动端重新打开分支时历史消息中的图片可正常懒加载展示并点击灯箱放大；
    - 删除分支后关闭覆盖层并同步销毁后端会话。
 
+## 运行中切换与进行态判定收口（2026-12-05，详见 §4.371）
+
+- 层内除 `running` 外单独维护实时 `starting`，`turnActive = running && !starting` 同时喂给模型 / 思考档与权限入口 —— `starting` 阶段切设置不弹「执行中等待生效」。
+- `session.getMeta` 加请求序号与回合代次：过期的成功回包、过期的 4004（不再误关浮层）与 `turnEnded` 后迟到的无 `turnId` `toolActivity` 都不改写进行态；`session.runtime` / `session.listChanged` 等轮询统一注入删除处理，切换分支时复位防重入标记。
+
 ---
 
 > [← 返回总览](../index.md)

@@ -35,6 +35,8 @@ export interface SubagentApplyStatusLike<E extends string = string> {
    *  assumed = 回执超时/被拒，只算已投递 —— 面板据此区分「确认生效」与「按投递处理」。
    *  与 pending/degraded 正交：pending=0 也可能带 evidence（下发已完成，仅记证据）。 */
   evidence?: 'ack' | 'assumed';
+  /** 本次变更为回合前恢复原生效配置（引擎未重启切换）：pending 归零时不得误报「已应用/已重启」。 */
+  reverted?: boolean;
 }
 
 /** 跨进程载荷消毒：字段漂移（旧桌面缺 degraded / 新桌面多字段）时不崩，
@@ -55,6 +57,7 @@ export function normalizeSubagentApplyStatus<E extends string = EngineId>(
     if (r.degradedReason === 'external' || r.degradedReason === 'residual') status.degradedReason = r.degradedReason;
   }
   if (r.evidence === 'ack' || r.evidence === 'assumed') status.evidence = r.evidence;
+  if (r.reverted === true) status.reverted = true;
   return status;
 }
 
@@ -86,9 +89,16 @@ export function hasSubagentApplyNotice(status: SubagentApplyStatusLike | undefin
   return !!status && (status.pending > 0 || status.degraded === true);
 }
 
-/** 是否该弹「已生效」轻反馈：只有「此前确实在排队 → 现在归零且非降级」才算落地。
- *  空闲时改动本就立即生效（没见过排队），不弹；降级（外部实例接管、根本写不进去）
- *  绝不能弹 —— 那是最容易出现的误报。 */
+/** 是否该弹「已生效」轻反馈：只有「此前确实在排队 → 现在归零、非降级、非回退且非未回执（assumed）」才算落地。
+ *  空闲时改动本就立即生效（没见过排队），不弹；降级（外部实例接管、根本写不进去）、
+ *  reverted（回合前已恢复原配置，引擎未重启）或 assumed（initialize 回执被拒/超时，无法确认写入）
+ *  绝不能弹 —— 避免误报已生效。 */
 export function shouldAnnounceSubagentApply(prevPending: number, next: SubagentApplyStatusLike): boolean {
-  return prevPending > 0 && next.pending === 0 && next.degraded !== true;
+  return (
+    prevPending > 0 &&
+    next.pending === 0 &&
+    next.degraded !== true &&
+    next.reverted !== true &&
+    next.evidence !== 'assumed'
+  );
 }

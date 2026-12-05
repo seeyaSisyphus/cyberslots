@@ -649,19 +649,6 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   subagentAppliedNow: 'Applied: the next message uses the new subagent model.',
   subagentKimiExternalNotApplied: 'Your self-started kimi web instance has taken over: it is outside this app’s control, so the unified subagent model cannot be written. Stop the external instance and this app will host it and apply your configuration.',
   subagentKimiResidualNotCleared: 'Switched back to “follow the engine default”, but the kimi engine’s [secondary_model] cannot be removed (its config API merges — it only overwrites, never deletes): subagents will still bind the model you set earlier. To truly inherit the main model, edit ~/.kimi-code/config.toml on the desktop and delete the whole [secondary_model] section, then restart the engine.',
-  settingEffectSubagents: 'Applied: the engine restarted with the new configuration — your next message uses the new subagent models.',
-  settingEffectModelHot: 'Hot-switched: the next model call uses the new model',
-  settingEffectModelNextTurn: 'Applies on your next message',
-  settingEffectPermLive:
-    'Applied immediately: later approvals use the new permission mode; pending approval cards are auto-approved.',
-  settingEffectPermLivePending:
-    'Applied immediately: later approvals use the new permission mode; already-open approval cards still need manual confirmation.',
-  settingEffectPermOmpYolo:
-    'Later approvals in this turn are auto-approved now; the engine restarts with YOLO once the turn ends.',
-  settingEffectPermTurnEnd:
-    'This turn keeps the old mode; the engine restarts with the new permission mode after the turn ends.',
-  settingEffectPermNextTurn: 'This turn is unchanged: applies from your next message.',
-  settingEffectPermNone: 'This engine has no switchable permission modes.',
   subagentInheritUsesRole: 'Engine default ({role})',
   subagentFollowMain: 'Engine default',
   subagentEvidenceAck: 'Last push: engine acknowledged (confirmed applied)',

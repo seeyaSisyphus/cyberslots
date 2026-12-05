@@ -5,6 +5,7 @@ import { planModeSupported, type SessionMeta } from '@shared/types';
 import { resolveEffectiveEffort } from '../../effort';
 import { registerComposerHandler } from '../../shortcuts';
 import { useChatStore } from '../../store/chatStore';
+import { changeSessionEffort, changeSessionModel } from '../../store/sessionSettingController';
 import { activeFirstRoots } from '../../workspaceContext';
 import type { ChipInputHandle } from '../ChipInput';
 import { hiddenModelSlugs, modelPickerFallback } from '../modelPickerFallback';
@@ -101,7 +102,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
       const idx = available.indexOf(base);
       const next =
         idx >= 0 ? available[(idx + dir + available.length) % available.length]! : available[dir === 1 ? 0 : available.length - 1]!;
-      if (next !== base) void s.setModel(next, sessionId);
+      if (next !== base) void changeSessionModel(sessionId, next);
     };
 
     const cycleEffort = (dir: 1 | -1): void => {
@@ -128,7 +129,10 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
       });
       if (!resolved || resolved.options.length < 2) return;
       const next = resolved.options[(resolved.index + dir + resolved.options.length) % resolved.options.length]!;
-      useChatStore.getState().setSessionEffort(sessionId, next);
+      void changeSessionEffort(sessionId, next, {
+        currentEffective: resolved.value,
+        followDefault: !resolved.explicit,
+      });
     };
 
     const onKey = (e: KeyboardEvent): void => {

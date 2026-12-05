@@ -40,9 +40,18 @@ export function handleEngineStreamEvent(
   eventEpoch: number = s.adapterEpoch ?? 0,
 ): { stop: true } | { stop: false; event: EngineStreamEvent } {
   const { host } = deps;
-  if (event.type === 'subagents.update' && event.applied) {
-    const evidence = event.degraded === true ? 'assumed' : 'ack';
-    host.recordSubagentApplyEvidence(s.meta.engine, evidence);
+  if (event.type === 'subagents.update') {
+    if (event.applied) {
+      const reverted = event.reverted === true;
+      const evidence = reverted ? undefined : event.degraded === true ? 'assumed' : 'ack';
+      if (host.recordSubagentApplyState) {
+        host.recordSubagentApplyState(s.meta.engine, sessionId, true, evidence, event.key, reverted);
+      } else if (evidence) {
+        host.recordSubagentApplyEvidence(s.meta.engine, evidence);
+      }
+    } else {
+      host.recordSubagentApplyState?.(s.meta.engine, sessionId, false, undefined, event.key);
+    }
     return { stop: false, event };
   }
   if (event.type === 'session.status') {

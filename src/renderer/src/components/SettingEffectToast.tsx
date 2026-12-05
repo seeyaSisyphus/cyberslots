@@ -8,12 +8,17 @@
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
-import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
-import { engineManifest } from '@shared/engines';
-import type { EngineId } from '@shared/types';
+import {
+  EFFORT_SWITCH_EFFECT,
+  resolveStaticSettingEffect,
+  type EffortSwitchEffect,
+  type ModelSwitchEffect,
+  type PermissionSwitchEffect,
+} from '@shared/settingSwitchEffect';
+import { engineManifest, type EngineManifest } from '@shared/engines';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
-import { useChatStore, type SettingEffectItem } from '../store/chatStore';
+import { useChatStore, type SettingEffectItem, type SettingEffectNotice } from '../store/chatStore';
 import { useTopOverlaySlot } from '../store/topOverlayStore';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandMark } from './brand';
@@ -30,16 +35,56 @@ const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
   subagents: 'settingEffectItemSubagents',
 };
 
-/** 设置项 + 引擎 → 生效方式说明的 i18n key（每引擎一套，从 @shared/engines 读取）。 */
-function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): MsgKey {
-  if (item === 'subagents') return 'settingEffectSubagents';
-  if (item === 'effort') return 'settingEffectEffort';
-  if (item === 'model') {
-    // 「哪些引擎会话级热切」的判定在 @shared/modelSwitchEffect 单一真源（契约 311：
-    // 禁止在渲染层就地硬编码引擎名列表）；本处只做「文案键」映射。
-    return modelSwitchIsHot(engine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn';
+const EFFORT_BODY_KEYS: Record<EffortSwitchEffect, MsgKey> = {
+  'next-turn': 'settingEffectEffortNextTurn',
+};
+
+const MODEL_BODY_KEYS: Record<ModelSwitchEffect, MsgKey> = {
+  hot: 'settingEffectModelHot',
+  'next-turn': 'settingEffectModelNextTurn',
+};
+
+const PERM_BODY_KEYS: Record<PermissionSwitchEffect, MsgKey> = {
+  live: 'settingEffectPermLive',
+  'live-pending': 'settingEffectPermLivePending',
+  'omp-yolo': 'settingEffectPermOmpYolo',
+  'turn-end': 'settingEffectPermTurnEnd',
+  'next-turn': 'settingEffectPermNextTurn',
+  none: 'settingEffectPermNone',
+};
+
+// 编译期静态校验：manifest.permissionEffectKey 联合字面量必须全部落入 MsgKey，禁止弱类型为 string。
+type _AssertManifestPermKeysInMsgKey = EngineManifest['permissionEffectKey'] extends MsgKey ? true : never;
+const _assertManifestPermKeys: _AssertManifestPermKeysInMsgKey = true;
+void _assertManifestPermKeys;
+
+/** 设置项 + 生效判定 → 文案键（每项消费 `@shared/settingSwitchEffect` 编译期穷举映射）。 */
+function effectBodyKey(shown: Pick<SettingEffectNotice, 'engine' | 'item' | 'effect'>): MsgKey {
+  if (shown.item === 'subagents') return 'settingEffectSubagents';
+  if (shown.item === 'effort') {
+    const timing = shown.effect?.axis === 'effort' ? shown.effect.timing : EFFORT_SWITCH_EFFECT;
+    return EFFORT_BODY_KEYS[timing];
   }
-  return (engineManifest(engine)?.permissionEffectKey ?? 'settingEffectPermCodex') as MsgKey;
+  if (shown.item === 'model') {
+    const fallback = resolveStaticSettingEffect({ axis: 'model', engine: shown.engine });
+    const timing: ModelSwitchEffect =
+      shown.effect?.axis === 'model'
+        ? shown.effect.timing
+        : fallback.axis === 'model'
+          ? fallback.timing
+          : 'next-turn';
+    return MODEL_BODY_KEYS[timing];
+  }
+  const manifest = engineManifest(shown.engine);
+  if (shown.effect?.axis === 'permission') {
+    // 当次运行时 timing 与该引擎静态默认档一致时，优先展示更丰富的逐引擎专属文案；
+    // 若出现跨档分支（如 opencode/dsh → live-pending、omp yolo → omp-yolo），由 PERM_BODY_KEYS 穷举路由。
+    if (manifest && shown.effect.timing === manifest.permissionSwitchEffect) {
+      return manifest.permissionEffectKey;
+    }
+    return PERM_BODY_KEYS[shown.effect.timing];
+  }
+  return manifest?.permissionEffectKey ?? 'settingEffectPermCodex';
 }
 
 export default function SettingEffectToast(): JSX.Element | null {
@@ -97,7 +142,7 @@ export default function SettingEffectToast(): JSX.Element | null {
           </IconButton>
         </div>
         {/* line-clamp 自带 overflow: hidden → 安全行高 + 底部缓冲（契约 270，见 ui-guard U4）。 */}
-        <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-normal text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
+        <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-normal text-ink-soft">{t(effectBodyKey(shown))}</p>
       </div>
     </div>
   );

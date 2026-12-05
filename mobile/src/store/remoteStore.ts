@@ -1063,6 +1063,7 @@ export const useRemoteStore = create<RemoteStore>()(
 
       setSubagentApplyStatus: (status) => {
         const prev = get().subagentApply[status.engine]?.pending ?? 0;
+        const nextEvidence = status.evidence ?? get().subagentApplyEvidence[status.engine];
         // 快照在途时记名：回包必须为这些引擎让位（见模块头部的乱序说明）。
         subagentApplySnapshotPinned?.add(status.engine);
         set({
@@ -1074,7 +1075,14 @@ export const useRemoteStore = create<RemoteStore>()(
         });
         // 排队 → 归零 = 配置真正落地（引擎已按新配置重启/挂起）。用户此刻多半已离开
         // 设置页，给一次轻反馈；与桌面 SettingEffectToast 同一判定规则（@shared）。
-        if (shouldAnnounceSubagentApply(prev, status)) get().showToast(t('settingEffectSubagents'), { duration: 4500 });
+        if (
+          shouldAnnounceSubagentApply(prev, {
+            ...status,
+            ...(nextEvidence ? { evidence: nextEvidence } : {}),
+          })
+        ) {
+          get().showToast(t('settingEffectSubagents'), { duration: 4500 });
+        }
       },
 
       refreshSubagentApplyStatus: async () => {
@@ -1101,11 +1109,17 @@ export const useRemoteStore = create<RemoteStore>()(
           if (!reconciled.applied) return;
           const cur = get().subagentApply;
           const nextMap = { ...reconciled.record };
+          const nextEvidence = { ...get().subagentApplyEvidence };
+          for (const item of list) {
+            if (item.evidence && !subagentApplySnapshotPinned?.has(item.engine)) {
+              nextEvidence[item.engine] = item.evidence;
+            }
+          }
           for (const engine of subagentApplySnapshotPinned ?? []) {
             if (cur[engine]) nextMap[engine] = cur[engine]!;
             else delete nextMap[engine];
           }
-          set({ subagentApply: nextMap });
+          set({ subagentApply: nextMap, subagentApplyEvidence: nextEvidence });
         } catch (err) {
           remoteSyncGate.abortPull(tok);
           if (seq === subagentApplySnapshotSeq && err instanceof RpcError && err.code === -32601) {

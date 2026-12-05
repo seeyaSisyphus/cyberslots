@@ -38,6 +38,10 @@ export interface SubagentHost {
   readonly settings: { get: () => AppSettings };
   readonly messageStore: Pick<MessageStore, 'patch'>;
   readonly subagentApplyPending: Map<EngineId, Set<string>>;
+  /** 适配器自管重启的待生效会话集（如 Claude `subagents.update(applied:false/true)`），独立于挂起队列。 */
+  readonly adapterSubagentApplyPending?: Map<EngineId, Set<string>>;
+  /** 适配器自管子代理挂起键（`${engine}\0${sessionId}` -> pending key）。 */
+  readonly adapterSubagentApplyKeys?: Map<string, string>;
   readonly sharedSubagentApplyPending: Set<EngineId>;
   readonly subagentEvidence: Map<EngineId, 'ack' | 'assumed'>;
   readonly turnOpen: Set<string>;
@@ -84,8 +88,26 @@ export interface SubagentHost {
 export class SessionSubagentCoordinator {
   private desiredModelSeq = 0;
   private readonly desiredModelTokens = new Map<string, number>();
+  private readonly modelWriteChains = new Map<string, Promise<unknown>>();
+  /** adapter 已切换为 modelId、但后续请求已在途排队时暂缓广播 `session.meta`，待并发收尾后再按落点对齐（防 UI 闪烁）。 */
+  private readonly deferredModelBroadcast = new Map<string, string>();
+  private desiredModeSeq = 0;
+  private readonly desiredModeTokens = new Map<string, number>();
+  private readonly modeWriteChains = new Map<string, Promise<unknown>>();
+  private readonly fallbackAdapterPending = new Map<EngineId, Set<string>>();
+  private readonly fallbackAdapterPendingKeys = new Map<string, string>();
+  /** 最近一次 pending→0 因回合前恢复原配置而触发回退的引擎（阻止误播「已应用/已重启」，待下次变更清除）。 */
+  private readonly revertedEngines = new Set<EngineId>();
 
   constructor(private readonly host: SubagentHost) {}
+
+  private adapterPendingMap(): Map<EngineId, Set<string>> {
+    return this.host.adapterSubagentApplyPending ?? this.fallbackAdapterPending;
+  }
+
+  private adapterPendingKeyMap(): Map<string, string> {
+    return this.host.adapterSubagentApplyKeys ?? this.fallbackAdapterPendingKeys;
+  }
 
   attachHostConfigProviders(): void {
     this.host.attachHostConfigProviders(
@@ -101,9 +123,66 @@ export class SessionSubagentCoordinator {
     }
   }
 
+  /** 记录适配器自报的子代理应用状态（仅 hotApply 引擎；`applied: false` 登记 pending+key，`applied: true` 校验 key 并更新证据）。 */
+  recordSubagentApplyState(
+    engine: EngineId,
+    sessionId: string,
+    applied: boolean,
+    evidence?: 'ack' | 'assumed',
+    key?: string,
+    reverted?: boolean,
+  ): void {
+    // 只有 hotApply 引擎（Claude）由适配器自报生效状态；!hotApply（如 Codex）仅走挂起/重启通道。
+    if (subagentCapability(engine)?.hotApply !== true) return;
+    const adapt = this.adapterPendingMap();
+    const keys = this.adapterPendingKeyMap();
+    const composite = `${engine}\0${sessionId}`;
+    let changed = false;
+    if (!applied) {
+      if (this.revertedEngines.delete(engine)) changed = true;
+      let set = adapt.get(engine);
+      if (!set) {
+        set = new Set();
+        adapt.set(engine, set);
+      }
+      if (!set.has(sessionId)) {
+        set.add(sessionId);
+        changed = true;
+      }
+      if (key !== undefined) keys.set(composite, key);
+      else keys.delete(composite);
+    } else {
+      const pendingKey = keys.get(composite);
+      if (pendingKey !== undefined && key !== undefined && pendingKey !== key) {
+        // 旧配置 ACK（K1）到达时新配置（K2）已在途：忽略旧状态，绝不提前清 pending 或改写证据档。
+        return;
+      }
+      keys.delete(composite);
+      const set = adapt.get(engine);
+      if (set?.delete(sessionId)) {
+        if (set.size === 0) adapt.delete(engine);
+        changed = true;
+      }
+      if (reverted === true) {
+        if (!this.revertedEngines.has(engine)) {
+          this.revertedEngines.add(engine);
+          changed = true;
+        }
+      } else {
+        if (this.revertedEngines.delete(engine)) changed = true;
+        if (evidence && this.host.subagentEvidence.get(engine) !== evidence) {
+          this.host.subagentEvidence.set(engine, evidence);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.notifySubagentApply(engine);
+  }
+
   markSubagentApplyPending(engine: EngineId, onlySessionId?: string): void {
     const cap = subagentCapability(engine);
     if (!cap || cap.hotApply) return;
+    this.revertedEngines.delete(engine);
     if (cap.scope === 'global') {
       this.host.sharedSubagentApplyPending.add(engine);
       this.flushSharedSubagentApply(engine);
@@ -193,16 +272,26 @@ export class SessionSubagentCoordinator {
       pending = 0;
       if (this.host.sharedSubagentApplyPending.has(engine)) pending = this.engineBusySessions(engine);
     } else {
-      pending = this.host.subagentApplyPending.get(engine)?.size ?? 0;
+      const suspendSet = this.host.subagentApplyPending.get(engine);
+      const adapterSet = this.adapterPendingMap().get(engine);
+      if (suspendSet && adapterSet) {
+        const union = new Set(suspendSet);
+        for (const id of adapterSet) union.add(id);
+        pending = union.size;
+      } else {
+        pending = suspendSet?.size ?? adapterSet?.size ?? 0;
+      }
     }
     const evidence = this.host.subagentEvidence.get(engine);
     const degraded = this.subagentApplyDegradedFor(engine);
+    const reverted = this.revertedEngines.has(engine);
     return {
       engine,
       pending,
       degraded: degraded !== undefined,
       ...(degraded ? { degradedReason: degraded } : {}),
       ...(evidence ? { evidence } : {}),
+      ...(reverted ? { reverted: true } : {}),
     };
   }
 
@@ -219,7 +308,10 @@ export class SessionSubagentCoordinator {
   }
 
   subagentApplyPendingFor(engine: EngineId, sessionId: string): boolean {
-    return this.host.subagentApplyPending.get(engine)?.has(sessionId) === true;
+    return (
+      this.host.subagentApplyPending.get(engine)?.has(sessionId) === true ||
+      this.adapterPendingMap().get(engine)?.has(sessionId) === true
+    );
   }
 
   pushSubagentApplyStatus(): void {
@@ -228,6 +320,7 @@ export class SessionSubagentCoordinator {
       .filter((e) => this.subagentApplyDegradedFor(e));
     const engines = new Set<EngineId>([
       ...this.host.subagentApplyPending.keys(),
+      ...this.adapterPendingMap().keys(),
       ...this.host.sharedSubagentApplyPending,
       ...degradedNow,
       ...this.host.subagentEvidence.keys(),
@@ -242,63 +335,132 @@ export class SessionSubagentCoordinator {
   }
 
   pruneSubagentApplyPending(sessionId: string): void {
+    const affected = new Set<EngineId>();
     for (const [engine, set] of this.host.subagentApplyPending) {
       if (!set.delete(sessionId)) continue;
       if (set.size === 0) this.host.subagentApplyPending.delete(engine);
-      this.notifySubagentApply(engine);
+      affected.add(engine);
     }
+    const adapt = this.adapterPendingMap();
+    for (const [engine, set] of adapt) {
+      if (!set.delete(sessionId)) continue;
+      if (set.size === 0) adapt.delete(engine);
+      affected.add(engine);
+    }
+    const keys = this.adapterPendingKeyMap();
+    for (const k of keys.keys()) {
+      if (k.endsWith(`\0${sessionId}`)) keys.delete(k);
+    }
+    for (const engine of affected) this.notifySubagentApply(engine);
+  }
+
+  /**
+   * 串行排队同一会话的异步写入（模型/模式），尾部吸收前序拒收错误以防阻塞后续切换，并在末段完成后清理链条。
+   */
+  private enqueueSessionWrite<T>(
+    chains: Map<string, Promise<unknown>>,
+    sessionId: string,
+    runTask: () => Promise<T>,
+  ): Promise<T> {
+    const prevChain = chains.get(sessionId);
+    const run = prevChain ? prevChain.catch(() => undefined).then(runTask) : runTask();
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    chains.set(sessionId, tail);
+    void tail.finally(() => {
+      if (chains.get(sessionId) === tail) {
+        chains.delete(sessionId);
+      }
+    });
+    return run;
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
     const s = this.host.require(sessionId);
-    const prev = s.meta.modelId;
     const token = ++this.desiredModelSeq;
     this.desiredModelTokens.set(sessionId, token);
     s.desiredModel = modelId;
     s.modelFailureCount?.delete(modelId);
+    const isCurrentSession = (): boolean => this.host.sessions.get(sessionId) === s;
     const superseded = (): boolean =>
       this.desiredModelTokens.get(sessionId) !== token || s.desiredModel !== modelId;
-    try {
-      if (s.starting) {
-        let startErr: unknown;
-        try {
-          await s.starting;
-        } catch (err) {
-          startErr = err;
+
+    return this.enqueueSessionWrite(this.modelWriteChains, sessionId, async () => {
+      if (!isCurrentSession()) {
+        this.deferredModelBroadcast.delete(sessionId);
+        return;
+      }
+      // 在串行写链真正轮到本次执行时再读取 prev，保证 m1→m2(成)→m3(败) 回落到 m2 而非爆发前 m1。
+      const prev = s.meta.modelId;
+      let switched = false;
+      let stillLatest = false;
+      try {
+        if (s.starting) {
+          let startErr: unknown;
+          try {
+            await s.starting;
+          } catch (err) {
+            startErr = err;
+          }
+          if (!isCurrentSession() || superseded()) return;
+          if (startErr !== undefined) {
+            const staleColdFailure = !s.adapter && s.meta.modelId !== modelId;
+            if (!staleColdFailure) throw startErr;
+            log.info('session', 'setModel ignored stale startup failure', {
+              sessionId,
+              from: s.meta.modelId,
+              to: modelId,
+            });
+          }
         }
-        if (superseded()) return;
-        if (startErr !== undefined) {
-          const staleColdFailure = !s.adapter && s.meta.modelId !== modelId;
-          if (!staleColdFailure) throw startErr;
-          log.info('session', 'setModel ignored stale startup failure', {
-            sessionId,
-            from: s.meta.modelId,
-            to: modelId,
-          });
+        if (!isCurrentSession() || superseded()) return;
+        if (s.adapter) {
+          await s.adapter.setModel(modelId);
+        }
+        if (!isCurrentSession()) return;
+        // adapter 已真实切换后，即使后续请求在 await 期间入队（superseded 为真）也必须落账，
+        // 否则下一发失败会把 meta.modelId 错回滚到更早的旧模型。
+        s.meta.modelId = modelId;
+        switched = true;
+        stillLatest = !superseded();
+      } catch (err) {
+        if (!isCurrentSession() || superseded()) return;
+        s.meta.modelId = prev;
+        this.host.persistMetas();
+        if (this.deferredModelBroadcast.get(sessionId) === prev) {
+          this.deferredModelBroadcast.delete(sessionId);
+          this.host.forward(sessionId, { type: 'session.meta', patch: { modelId: prev } });
+        }
+        throw err;
+      } finally {
+        if (this.desiredModelTokens.get(sessionId) === token) {
+          this.desiredModelTokens.delete(sessionId);
+          if (s.desiredModel === modelId) s.desiredModel = undefined;
+        }
+        if (!isCurrentSession()) {
+          this.deferredModelBroadcast.delete(sessionId);
         }
       }
-      if (superseded()) return;
-      await s.adapter?.setModel(modelId);
-      if (superseded()) return;
-      s.meta.modelId = modelId;
-    } catch (err) {
-      if (superseded()) return;
-      s.meta.modelId = prev;
+      if (!switched || !isCurrentSession()) {
+        this.deferredModelBroadcast.delete(sessionId);
+        return;
+      }
+      const knownModels = this.host.knownModelsFor(sessionId);
+      if (!isCurrentSession()) return;
+      this.host.noteRuntimeSnap(sessionId, {
+        models: { current: modelId, available: knownModels?.available ?? [] },
+      });
+      if (!stillLatest) {
+        this.deferredModelBroadcast.set(sessionId, modelId);
+      } else {
+        this.deferredModelBroadcast.delete(sessionId);
+        this.host.forward(sessionId, { type: 'session.meta', patch: { modelId } });
+      }
       this.host.persistMetas();
-      throw err;
-    } finally {
-      if (this.desiredModelTokens.get(sessionId) === token) {
-        this.desiredModelTokens.delete(sessionId);
-        if (s.desiredModel === modelId) s.desiredModel = undefined;
-      }
-    }
-    const knownModels = this.host.knownModelsFor(sessionId);
-    this.host.noteRuntimeSnap(sessionId, {
-      models: { current: modelId, available: knownModels?.available ?? [] },
+      this.host.syncContextWindowForModel(sessionId, modelId);
     });
-    this.host.forward(sessionId, { type: 'session.meta', patch: { modelId } });
-    this.host.persistMetas();
-    this.host.syncContextWindowForModel(sessionId, modelId);
   }
 
   async takeoverSession(sessionId: string): Promise<void> {
@@ -350,6 +512,7 @@ export class SessionSubagentCoordinator {
       patch: { subagentOverrides: s.meta.subagentOverrides },
     });
     this.host.persistMetas();
+    this.revertedEngines.delete(engine);
     const defs = this.host.resolveSubagentDefsForMeta(s.meta, this.host.settings.get());
     await asSubagentConfigurable(s.adapter)?.setSubagentModels?.(defs);
     this.markSubagentApplyPending(engine, sessionId);
@@ -360,6 +523,7 @@ export class SessionSubagentCoordinator {
     const engines = new Set<EngineId>(
       changed ?? [...this.host.sessions.values()].map((s) => s.meta.engine),
     );
+    for (const engine of engines) this.revertedEngines.delete(engine);
     const settings = this.host.settings.get();
     for (const [sessionId, s] of this.host.sessions) {
       if (!engines.has(s.meta.engine)) continue;
@@ -376,6 +540,7 @@ export class SessionSubagentCoordinator {
     const engines = new Set<EngineId>(
       changed ?? [...this.host.sessions.values()].map((s) => s.meta.engine),
     );
+    for (const engine of engines) this.revertedEngines.delete(engine);
     for (const [sessionId, s] of this.host.sessions) {
       if (!engines.has(s.meta.engine)) continue;
       const subConfig = asSubagentConfigurable(s.adapter);
@@ -492,11 +657,35 @@ export class SessionSubagentCoordinator {
         ),
       );
     }
-    if (s.starting) await s.starting;
-    await s.adapter?.setMode(mode);
-    s.meta.permissionMode = mode;
-    this.host.persistMetas();
-    return mode;
+    const token = ++this.desiredModeSeq;
+    this.desiredModeTokens.set(sessionId, token);
+    const isCurrentSession = (): boolean => this.host.sessions.get(sessionId) === s;
+    const superseded = (): boolean => this.desiredModeTokens.get(sessionId) !== token;
+
+    return this.enqueueSessionWrite(this.modeWriteChains, sessionId, async () => {
+      if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
+      const prev = s.meta.permissionMode;
+      try {
+        if (s.starting) await s.starting;
+        if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
+        await s.adapter?.setMode(mode);
+        if (!isCurrentSession()) return s.meta.permissionMode ?? mode;
+        // 与 setModel 一致：adapter.setMode 已成功后即使在途被后续请求取代，也必须提交真实引擎态，
+        // 避免后续切换失败时按过时元数据回落并撕裂双端权限展示。
+        s.meta.permissionMode = mode;
+        this.host.persistMetas();
+        return mode;
+      } catch (err) {
+        if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
+        s.meta.permissionMode = prev;
+        this.host.persistMetas();
+        throw err;
+      } finally {
+        if (this.desiredModeTokens.get(sessionId) === token) {
+          this.desiredModeTokens.delete(sessionId);
+        }
+      }
+    });
   }
 
   async setPlanMode(sessionId: string, active: boolean): Promise<boolean> {

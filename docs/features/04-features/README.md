@@ -1,4 +1,4 @@
-本章 350 个功能模块（编号至 4.370）已按模块拆分为独立文件：
+本章 351 个功能模块（编号至 4.371）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -354,3 +354,4 @@
 | 4.368 用量计时权威化（`GenTiming` 显式「已计时 / 未计时」+ `UsageTimingProfile` 8 引擎能力声明 · K3 `UsageKernel` token 与时长同槽、子代理批量原子入账 · 检查点/回退台账两个具名构造入口与 `genMs` / `untimedOutput` / `wallMs` 落盘 · 面板加性三元组 `(genMs, rateMs, rateOutput)` 同集合速率守卫（覆盖率 <50% 显示 `—`）· `splitTurnDurations` 恒用实测工具并集 + `otherMs` 残差 · XAgent retask/交接跨代计时 · 双端投影补 `toolCallId` / `resolvedAt` / `toolCalls` · G1–G8 门禁 + 契约 215/251/376/391 升强绑定、412 补绑） | [04-368-usage-timing-co-slot-and-rate-scope-closure.md](04-368-usage-timing-co-slot-and-rate-scope-closure.md) |
 | 4.369 双端未读金点判定单一真源与折叠尾段未读透出（`@shared/sessionActivity.isSessionUnreadVisible` 收口手机端卡片 / 折叠位置组 / 桌面侧栏行与折叠摘要四处各写一份的判据，并进 `check-reuse` R1 denylist · 运行中 / 后台 / 投递 / 赛马 / `starting` / 报错 / 打断残留的 `unread` 一律不亮 · 组内超默认 7 棵后隐藏尾段的真实未读在「展开更多（剩余）」按钮上就地补金点 · 桌面抽 `GroupRowsWithMore` 消重复，契约 761） | [04-369-dual-end-unread-dot-single-source-and-collapsed-tail-indicator.md](04-369-dual-end-unread-dot-single-source-and-collapsed-tail-indicator.md) |
 | 4.370 双端 Markdown 文件预览安全 HTML 渲染与工作区相对图片/链接解析（README 顶部 `<div align="center">` / `<table>` / `<details>` 不再显示源码文本 · `buildMdFileSanitizeSchema` 清洗白名单单一真源 · 共享 `MdPreviewImgView` 本地图片内联与有界去重 · `resolveMdLinkHref` / `resolveMdImageSource` 按文档目录解析 · 模型正文默认管线仍不解析原始 HTML，契约 769） | [04-370-markdown-file-preview-safe-html-and-local-assets.md](04-370-markdown-file-preview-safe-html-and-local-assets.md) |
+| 4.371 运行期会话设置切换单一写出口与生效语义真源（8 引擎 × 双端 × 模型 / 思考档 / 权限 / 子代理 · `@shared/settingSwitchEffect` 单一真源 · 端内唯一控制器 · 冻结 effect 提示卡 · 滑块拖动预览松手单次提交 · 主进程串行写与最后已确认值 · 子代理 pending/assumed/reverted 真值 · AST 单写出口守卫） | [04-371-runtime-session-setting-switch-single-write-and-effect-truth.md](04-371-runtime-session-setting-switch-single-write-and-effect-truth.md) |

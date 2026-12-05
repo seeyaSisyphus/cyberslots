@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Search, Users, X } from 'lucide-react';
 import { filterModelOptions, shouldShowModelSearch, withCurrent, type ModelOption } from '@shared/modelCatalog';
 import { isValidSubagentModel, type SubagentCapability } from '@shared/subagentCapabilities';
@@ -74,7 +75,7 @@ export function ModelPickerDashboard({
   onOpenSubagents,
 }: {
   activeLabel: string;
-  resolved: { index: number; options: string[]; value: string } | null;
+  resolved: { index: number; options: string[]; value: string; explicit?: boolean } | null;
   effortDisplay: string;
   effortItemLabel: (e: string) => string;
   onOpenModels: () => void;
@@ -87,6 +88,15 @@ export function ModelPickerDashboard({
   onOpenSubagents: () => void;
 }): JSX.Element {
   const t = useT();
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
+  const shownEffortLabel =
+    resolved && previewIdx !== null && resolved.options[previewIdx]
+      ? effortItemLabel(resolved.options[previewIdx]!)
+      : effortDisplay;
+  const shownEffortValue =
+    resolved && previewIdx !== null && resolved.options[previewIdx]
+      ? resolved.options[previewIdx]
+      : resolved?.value;
   return (
     <div className="space-y-3 p-3">
       <button
@@ -107,14 +117,17 @@ export function ModelPickerDashboard({
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium text-ink-faint">{t('effort')}</span>
               <span className="text-[12px] font-medium text-ink transition-colors duration-200">
-                {effortDisplay}
+                {shownEffortLabel}
               </span>
             </div>
             <div className="py-0.5">
               <EffortSlider
                 index={resolved.index}
                 count={resolved.options.length}
+                followDefault={resolved.explicit === false}
+                valueText={shownEffortLabel}
                 onSelect={onSelectEffort}
+                onPreviewChange={setPreviewIdx}
               />
             </div>
             {resolved.options.length > 1 && (
@@ -122,7 +135,7 @@ export function ModelPickerDashboard({
                 {resolved.options.map((e) => (
                   <span
                     key={e}
-                    className={`transition-colors duration-150 ${e === resolved.value ? 'font-semibold text-ink' : ''}`}
+                    className={`transition-colors duration-150 ${e === shownEffortValue ? 'font-semibold text-ink' : ''}`}
                   >
                     {effortItemLabel(e)}
                   </span>

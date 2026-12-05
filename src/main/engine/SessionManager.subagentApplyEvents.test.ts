@@ -314,4 +314,178 @@ describe('子代理下发证据档（ack / assumed）—— 主进程 SSOT', () 
     emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k3' });
     expect(evidenceOf(sm, 'claude')).toBe('assumed');
   });
+
+  it('★ Claude subagents.update(applied: false → true) 独立跟踪 pending 真值且不挂起适配器（契约 632）', async () => {
+    const { sm } = makeSM();
+    const disposed: string[] = [];
+    const seen: SubagentApplyStatus[] = [];
+    sm.domainEvents.onSubagentApplied((s) => {
+      if (s.engine === 'claude') seen.push(s);
+    });
+    injectAlive(sm, metaOf('a', 'claude', 'running'), disposed);
+
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k-pend' });
+    await flush();
+    expect(disposed).toEqual([]);
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ engine: 'claude', pending: 1 });
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.pending).toBe(1);
+
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k-pend' });
+    await flush();
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(false);
+    expect(seen.at(-1)).toMatchObject({ engine: 'claude', pending: 0 });
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.pending).toBe(0);
+  });
+
+  it('P1-1: codex（!hotApply）emit subagents.update(applied:false) 不得污染 adapterSubagentApplyPending', async () => {
+    const { sm } = makeSM();
+    injectAlive(sm, metaOf('c', 'codex', 'idle'), []);
+    emit(sm, 'c', { type: 'subagents.update', applied: false, key: 'k-codex' });
+    await flush();
+    expect(sm.subagentApplyPendingFor('codex', 'c')).toBe(false);
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'codex')?.pending ?? 0).toBe(0);
+  });
+
+  it('P1-2/P1-3: reverted 清挂起不动证据档；旧配置 K1 ACK 不提前清 K2 pending', async () => {
+    const { sm } = makeSM();
+    injectAlive(sm, metaOf('a', 'claude', 'running'), []);
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k1', degraded: true });
+    expect(evidenceOf(sm, 'claude')).toBe('assumed');
+
+    // k2 挂起后未发 prompt 前撤回 → 清 pending，但保留原 assumed 证据档不误升 ack
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k2' });
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(true);
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k2', reverted: true });
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(false);
+    expect(evidenceOf(sm, 'claude')).toBe('assumed');
+
+    // k3 挂起期间收到迟到的旧配置 k1 ACK → 忽略，保持 k3 pending 且保留原证据档
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k3' });
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k1', degraded: false });
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(true);
+    expect(evidenceOf(sm, 'claude')).toBe('assumed');
+
+    // k3 真正回执到达 → 清 pending 并升为 ack
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k3', degraded: false });
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(false);
+    expect(evidenceOf(sm, 'claude')).toBe('ack');
+  });
+
+  it('P1-5: SessionManager.setMode 按会话串行并防乱序覆盖（A→B 即使 A 较慢也不得回写 A）', async () => {
+    const { sm } = makeSM();
+    const live = injectAlive(sm, metaOf('m1', 'codex', 'idle', { permissionMode: 'default' }), []);
+    const wireLog: string[] = [];
+    let releaseFirst: (() => void) | undefined;
+    live.adapter!.setMode = async (mode) => {
+      wireLog.push(`start:${mode}`);
+      if (mode === 'auto') {
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+      }
+      wireLog.push(`end:${mode}`);
+    };
+
+    const pAuto = sm.setMode('m1', 'auto');
+    const pYolo = sm.setMode('m1', 'yolo');
+    await flush();
+    expect(wireLog).toEqual(['start:auto']); // B 严格串行等待 A
+
+    releaseFirst?.();
+    await Promise.all([pAuto, pYolo]);
+    expect(wireLog).toEqual(['start:auto', 'end:auto', 'start:yolo', 'end:yolo']);
+    expect(sm.list().find((m) => m.id === 'm1')?.permissionMode).toBe('yolo');
+  });
+
+  it('P1-2: SessionManager.setMode 在 default→auto(成功但被 yolo 超越)→yolo(失败) 时提交 auto，不得停在 default', async () => {
+    const { sm } = makeSM();
+    const live = injectAlive(sm, metaOf('m2', 'codex', 'idle', { permissionMode: 'default' }), []);
+    let releaseAuto!: () => void;
+    let markAutoEntered!: () => void;
+    const autoEntered = new Promise<void>((r) => {
+      markAutoEntered = r;
+    });
+    const wireLog: string[] = [];
+    live.adapter!.setMode = async (mode) => {
+      wireLog.push(`start:${mode}`);
+      if (mode === 'auto') {
+        markAutoEntered();
+        await new Promise<void>((r) => {
+          releaseAuto = r;
+        });
+      } else if (mode === 'yolo') {
+        throw new Error('yolo rejected');
+      }
+      wireLog.push(`end:${mode}`);
+    };
+
+    const pAuto = sm.setMode('m2', 'auto');
+    await autoEntered;
+    const pYolo = sm.setMode('m2', 'yolo');
+    expect(wireLog).toEqual(['start:auto']);
+
+    releaseAuto();
+    await expect(pAuto).resolves.toBe('auto');
+    await expect(pYolo).rejects.toThrow('yolo rejected');
+    expect(wireLog).toEqual(['start:auto', 'end:auto', 'start:yolo']);
+    expect(live.meta.permissionMode).toBe('auto');
+    expect(sm.list().find((m) => m.id === 'm2')?.permissionMode).toBe('auto');
+  });
+
+  it('P2-2: subagents.update reverted=true 透传到 SubagentApplyStatus 且保留原 evidence，后续变更与 idle setSubagentModel 清除 reverted', async () => {
+    const { sm, settings } = makeSM();
+    settings.set({
+      subagentRoles: {
+        ...settings.get().subagentRoles,
+        claude: [
+          {
+            slug: 'reviewer',
+            displayName: 'Reviewer',
+            description: 'review code',
+            prompt: 'review',
+            model: 'sonnet',
+            tools: [],
+          },
+        ],
+      },
+    });
+    const live = injectAlive(sm, metaOf('a', 'claude', 'running'), []);
+    live.adapter!.setSubagentModels = async () => undefined;
+
+    const pushed: SubagentApplyStatus[] = [];
+    sm.domainEvents.onSubagentApplied((st) => {
+      if (st.engine === 'claude') pushed.push(st);
+    });
+
+    // 先确立过一次真实 ack 证据，再进入 k1 挂起并回合前恢复原值触发 reverted
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k0' });
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k1' });
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k1', reverted: true });
+
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(false);
+    expect(evidenceOf(sm, 'claude')).toBe('ack');
+    const revertedFrame = pushed.at(-1);
+    expect(revertedFrame).toMatchObject({ engine: 'claude', pending: 0, degraded: false, evidence: 'ack', reverted: true });
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.reverted).toBe(true);
+
+    // 新一轮 k2 挂起清除 reverted；过期 k1 的 reverted 回执不得清除 k2 或重写 reverted
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k2' });
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.reverted).toBeUndefined();
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k1', reverted: true });
+    expect(sm.subagentApplyPendingFor('claude', 'a')).toBe(true);
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.reverted).toBeUndefined();
+
+    // k2 真正生效归零：reverted 保持未置位
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k2' });
+    expect(pushed.at(-1)?.reverted).toBeUndefined();
+
+    // 若再次因 revert 标记了 reverted=true，后续在 idle/cold 会话调用 setSubagentModel 也必须先清除旧 reverted
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k3' });
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k3', reverted: true });
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.reverted).toBe(true);
+
+    await sm.setSubagentModel('a', 'claude', 'reviewer', 'haiku');
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'claude')?.reverted).toBeUndefined();
+  });
 });

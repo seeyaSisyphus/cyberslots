@@ -648,24 +648,6 @@ export interface MobileOnlyTranslations {
   /** 已改回「跟随引擎默认」，但引擎侧残留的 [secondary_model] 删不掉（引擎配置接口
    *  是 merge 语义），子代理仍绑定旧模型 —— 显示≠实际的现场，必须如实说明。 */
   subagentKimiResidualNotCleared: string;
-  /** 排队 → 归零的轻反馈（引擎已按新配置重启）。 */
-  settingEffectSubagents: string;
-  /** 执行中切模型（引擎会话级热切换）：下一次模型调用即用新模型。 */
-  settingEffectModelHot: string;
-  /** 执行中切模型（无热切换的引擎）：当前回合仍用旧模型，下一条消息起换。 */
-  settingEffectModelNextTurn: string;
-  /** 执行中切权限档的「生效时机」（判定唯一真源 @shared/permissionSwitchEffect）。
-   *  live = 宿主侧即时生效且代答挂起卡；live-pending = 新请求即时、已弹出的卡仍要手动。 */
-  settingEffectPermLive: string;
-  settingEffectPermLivePending: string;
-  /** omp：YOLO 由宿主侧即时放行，引擎侧重启固化延到本回合结束。 */
-  settingEffectPermOmpYolo: string;
-  /** omp 其他档：引擎侧档位必须重启，重启延到本回合结束（降档不会立刻收紧）。 */
-  settingEffectPermTurnEnd: string;
-  /** codex：本回合不变，下一条消息起生效。 */
-  settingEffectPermNextTurn: string;
-  /** Pi：无权限面。 */
-  settingEffectPermNone: string;
   subagentInheritUsesRole: string;
   subagentFollowMain: string;
   /** 引擎内置代理的引擎侧开关行（{env} = 台账里的环境变量名，值只做选择）。 */

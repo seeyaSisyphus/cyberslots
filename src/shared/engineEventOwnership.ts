@@ -161,8 +161,8 @@ export type EngineStreamEvent =
        *  来源（config.toml 别名表），故可用性以「条目是否存在」为准，不设版本闸。 */
       catalog?: KimiCatalogModel[];
     }
-  /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize。 */
-  | { type: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean }
+  /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize；reverted = 回合前撤销挂起改动。 */
+  | { type: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean; reverted?: boolean }
   | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
   /** omp ACP 推送的 thinking 配置选项值域（精细档动态扩展）。model = 该值域
    *  所属模型 —— omp 的 thinking[] 随模型变化，且切模型后引擎不保证回推

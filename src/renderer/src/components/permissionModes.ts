@@ -16,6 +16,7 @@ import { permissionModesFor } from '@shared/permissionModes';
 import type { PermissionMode } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
+import { changeSessionPermissionMode } from '../store/sessionSettingController';
 
 export interface PermissionModesView {
   /** 引擎声明的可选档位（未声明 = 全量兜底）。 */
@@ -35,11 +36,6 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
   const modesCurrent = useChatStore((s) => s.ui[sessionId]?.modes.current);
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
   const metaMode = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.permissionMode);
-  const effectBusy = useChatStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  const setMode = useChatStore((s) => s.setMode);
   // runtime 未声明时按引擎能力面兜底（单一真源）：Pi → ['default']，其余三档。
   // engine 缺失（无会话 meta）时给空值域 → 权限入口隐藏，不猜别家语义。
   const fallback = engine ? [...permissionModesFor(engine)] : [];
@@ -50,12 +46,9 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
 
   const select = useCallback(
     (mode: PermissionMode) => {
-      if (effectBusy && mode !== current) {
-        useChatStore.getState().raiseSettingEffectNotice(engine, 'permission');
-      }
-      void setMode(mode, sessionId);
+      void changeSessionPermissionMode(sessionId, mode);
     },
-    [current, effectBusy, engine, sessionId, setMode],
+    [sessionId],
   );
 
   const cycle = useCallback(() => {

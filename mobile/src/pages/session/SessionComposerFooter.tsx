@@ -1050,7 +1050,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     runtime={runtime}
                     engine={session.engine}
                     onToast={showToast}
-                    busy={turnBusy}
+                    busy={sessionRunning}
                     hideEffort={hideEffort}
                   />
                   {!hideContextRing && <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />}

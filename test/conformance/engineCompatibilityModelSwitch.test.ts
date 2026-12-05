@@ -25,8 +25,9 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ENGINE_IDS } from '@shared/engines';
 import { MODEL_SWITCH_EFFECT } from '@shared/modelSwitchEffect';
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, EngineId } from '@shared/types';
 
 const state = vi.hoisted(() => ({ userData: '', failSelectModel: false }));
 
@@ -1100,5 +1101,22 @@ describe('codex 模型/模式热切（真实 app-server 子进程）', () => {
       await rig.driver.dispose().catch(() => undefined);
       await rig.driver.settleChanges().catch(() => undefined);
     }
+  });
+});
+
+describe('MODEL_SWITCH_EFFECT 8 引擎真源全量锁定', () => {
+  it('显式锁定全 8 引擎的 hot / next-turn 口径（与双端 SettingEffectToast / ModelEffortPicker 同源）', () => {
+    const expected: Record<EngineId, 'hot' | 'next-turn'> = {
+      claude: 'hot',
+      omp: 'hot',
+      kimi: 'hot',
+      pi: 'hot',
+      antigravity: 'hot',
+      codex: 'next-turn',
+      opencode: 'next-turn',
+      dsh: 'next-turn',
+    };
+    expect(Object.keys(MODEL_SWITCH_EFFECT).sort()).toEqual([...ENGINE_IDS].sort());
+    expect(MODEL_SWITCH_EFFECT).toEqual(expected);
   });
 });

@@ -1,13 +1,19 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-import type { PermissionMode, SessionRuntimeView, SubagentApplyStatus } from '../rpc/protocol';
-import { client, loadRuntime, useRemoteStore } from '../store/remoteStore';
-import { getRuntimePushGen } from '../store/remoteRuntimePush';
+import type { SessionRuntimeView } from '../rpc/protocol';
+import { useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { translate, useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
+import {
+  changeMobileEffort,
+  changeMobileModel,
+  changeMobileSubagentModel,
+} from '../services/sessionSettingController';
 import { BrandSpinner } from './BrandSpinner';
+import { EffortPicker, EffortSlider, showsAllEffortLabels } from './EffortPicker';
+import { ModeSwitch } from './ModeSwitch';
 import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
 import { ModelList } from './ModelList';
 import { MobileSelect } from './SelectSheet';
@@ -28,20 +34,14 @@ import {
 } from '@shared/modelCatalog';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
-import { hasSubagentApplyNotice, normalizeSubagentApplyStatus } from '@shared/subagentApply';
-import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
+import { hasSubagentApplyNotice } from '@shared/subagentApply';
+import { isSettingEffectBusy } from '@shared/settingSwitchEffect';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
 import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import { engineStripsModelPrefix } from '@shared/engineModelCatalog';
 
-const SHOW_ALL_MOBILE_EFFORT_LABELS: Partial<Record<SharedEngineId, boolean>> = {
-  kimi: true,
-  omp: true,
-  claude: true,
-};
-const showsAllEffortLabels = (engine?: string): boolean =>
-  Boolean(engine && Object.hasOwn(SHOW_ALL_MOBILE_EFFORT_LABELS, engine));
+export { EffortPicker, EffortSlider, ModeSwitch };
 
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
@@ -163,281 +163,6 @@ export function ContextRing({
   );
 }
 
-function EffortSlider({
-  index,
-  count,
-  followDefault = false,
-  ariaLabel,
-  valueText,
-  onSelect,
-}: {
-  index: number;
-  count: number;
-  followDefault?: boolean;
-  ariaLabel?: string;
-  valueText?: string;
-  onSelect: (i: number) => void;
-}): JSX.Element {
-  const t = useT();
-  const trackRef = useRef<HTMLDivElement>(null);
-  const lastPickedRef = useRef<number | null>(null);
-  const draggingRef = useRef(false);
-  const [isDragging, setIsDragging] = useState(false);
-
-  // 单档位：不渲染滑轨，显示灰色提示文字
-  if (count <= 1) {
-    return (
-      <p className="py-1 text-[11px] text-ink-faint">
-        {t('singleEffortLevel')}
-      </p>
-    );
-  }
-
-  const steps = Math.max(1, count - 1);
-  const safeIndex = Math.max(0, Math.min(steps, index));
-  const safeRatio = safeIndex / steps;
-  const maxed = !followDefault && index >= steps;
-
-  const commit = (target: number, allowCurrent = false): void => {
-    const clamped = Math.max(0, Math.min(steps, target));
-    if (clamped === lastPickedRef.current) return;
-    if (clamped !== index || allowCurrent) {
-      lastPickedRef.current = clamped;
-      if (clamped === count - 1 || clamped === 0) {
-        haptics.impact('heavy');
-      } else {
-        haptics.selection();
-      }
-      onSelect(clamped);
-    }
-  };
-
-  const pick = (clientX: number, allowCurrent = false): void => {
-    const el = trackRef.current;
-    if (!el || count < 2) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const target = Math.round(ratio * steps);
-    commit(target, allowCurrent);
-  };
-
-  const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
-
-  return (
-    <div
-      ref={trackRef}
-      role="slider"
-      tabIndex={0}
-      aria-label={ariaLabel ?? t('thinking')}
-      aria-valuemin={0}
-      aria-valuemax={steps}
-      aria-valuenow={followDefault ? undefined : safeIndex}
-      aria-valuetext={valueText}
-      onKeyDown={(e) => {
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-          e.preventDefault();
-          lastPickedRef.current = null;
-          commit(followDefault ? 0 : Math.max(0, safeIndex - 1), followDefault);
-        } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          lastPickedRef.current = null;
-          commit(Math.min(steps, safeIndex + 1), followDefault);
-        } else if (e.key === 'Home') {
-          e.preventDefault();
-          lastPickedRef.current = null;
-          commit(0, followDefault);
-        } else if (e.key === 'End') {
-          e.preventDefault();
-          lastPickedRef.current = null;
-          commit(steps, followDefault);
-        }
-      }}
-      onPointerDown={(e) => {
-        lastPickedRef.current = null;
-        draggingRef.current = true;
-        setIsDragging(true);
-        e.currentTarget.setPointerCapture?.(e.pointerId);
-        pick(e.clientX, followDefault);
-      }}
-      onPointerMove={(e) => draggingRef.current && pick(e.clientX, followDefault)}
-      onPointerUp={() => {
-        lastPickedRef.current = null;
-        draggingRef.current = false;
-        setIsDragging(false);
-      }}
-      onPointerCancel={() => {
-        lastPickedRef.current = null;
-        draggingRef.current = false;
-        setIsDragging(false);
-      }}
-      className="relative h-8 cursor-pointer touch-none select-none"
-    >
-      <div className="effort-track-base absolute left-0 right-0 top-1/2 h-6 -translate-y-1/2 rounded-full" />
-      <div
-        className={`absolute left-0 top-1/2 h-6 -translate-y-1/2 overflow-hidden rounded-full ${animCls} ${
-          maxed ? 'effort-max-fill' : 'effort-energy-fill'
-        }`}
-        style={{
-          width: `calc(${safeRatio} * (100% - 24px) + 24px)`,
-          minWidth: 24,
-        }}
-      >
-        <div className="effort-stardust-particles absolute inset-0 opacity-40" />
-      </div>
-      {Array.from({ length: count }).map((_, i) => (
-        <span
-          key={`${count}-${i}`}
-          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
-            i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
-          }`}
-          style={{ left: `calc(${(i / steps)} * (100% - 24px) + 12px)` }}
-        />
-      ))}
-      <span
-        className={`effort-thumb absolute top-1/2 h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
-          maxed ? 'effort-max-thumb' : ''
-        }`}
-        style={{ left: `calc(${safeRatio} * (100% - 24px) + 12px)` }}
-      />
-    </div>
-  );
-}
-
-export function EffortPicker({
-  sessionId,
-  runtime,
-  engine,
-  onToast,
-  compact = false,
-}: {
-  sessionId: string;
-  runtime: SessionRuntimeView | undefined;
-  engine?: string;
-  onToast: (s: string) => void;
-  compact?: boolean;
-}): JSX.Element | null {
-  const t = useT();
-  const setRuntime = useRemoteStore((s) => s.setRuntime);
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const notifiedRef = useRef(false);
-  useEffect(() => {
-    if (open) notifiedRef.current = false;
-  }, [open]);
-  const popup = useEnterLeave(open, 160);
-  useBackIntercept(open, () => setOpen(false), { modal: 'effort-picker' });
-  if (!runtime?.thinking) return null;
-  const available = runtime.thinking.available.filter(Boolean);
-  const current = runtime.thinking.current;
-  const followDefault = !current || !available.includes(current);
-  const index = followDefault ? 0 : available.indexOf(current);
-  const label = followDefault ? t('engineDefaultFollow') : effortLabel(current);
-  const buttonClass = compact
-    ? 'h-full shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5'
-    : 'shrink-0 whitespace-nowrap rounded-md px-1.5 py-1';
-
-  const popupStyle = (): CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    const width = Math.min(256, window.innerWidth - 16);
-    const right = Math.max(8, window.innerWidth - r.right);
-    const left = window.innerWidth - right - width;
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - r.top + 4,
-      width,
-      left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
-      zIndex: 40,
-    };
-  };
-
-  const select = (i: number): void => {
-    const value = available[Math.max(0, Math.min(available.length - 1, i))]!;
-    if (value === current) return;
-    void client
-      .call<SessionRuntimeView | Record<string, unknown>>('session.setEffort', { sessionId, effort: value }, 60_000)
-      .then((v) => {
-        if (!notifiedRef.current) {
-          notifiedRef.current = true;
-          onToast(t('success'));
-        }
-        if (v && typeof v === 'object' && 'models' in v && (v as SessionRuntimeView).models) {
-          setRuntime(sessionId, v as SessionRuntimeView);
-        } else {
-          const old = useRemoteStore.getState().runtimeBySession[sessionId];
-          if (old) {
-            setRuntime(sessionId, {
-              ...old,
-              thinking: old.thinking ? { ...old.thinking, current: value } : old.thinking,
-            });
-          }
-        }
-      })
-      .catch(() => onToast(t('failed')));
-  };
-
-  // omp：全名展示（不自截断 provider 前缀）。
-  const allLabels = showsAllEffortLabels(engine);
-
-  return (
-    <>
-      <button
-        ref={btnRef}
-        onClick={() => setOpen(!open)}
-        aria-label={`${t('thinking')}: ${label}`}
-        className={`flex items-center gap-1 self-center transition active:scale-95 active:bg-bg-hover text-[10.5px] font-medium text-ink-soft hover:text-ink ${buttonClass}`}
-      >
-        <span className="min-w-0 truncate">{label}</span>
-        {!compact && (
-          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        )}
-      </button>
-      {popup.mounted && (
-        <>
-          <div
-            className={`fixed inset-0 z-30 ${popup.leaving ? 'overlay-out' : 'overlay-in'}`}
-            style={popup.leaving ? { pointerEvents: 'none' } : undefined}
-            onClick={() => setOpen(false)}
-          />
-          <div
-            style={{ ...popupStyle(), pointerEvents: popup.leaving ? 'none' : undefined }}
-            className={`z-40 rounded-sheet border border-line/60 bg-bg p-4 shadow-2xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-3 flex items-center">
-              <span className="text-[12px] font-medium text-ink">{label}</span>
-            </div>
-            <EffortSlider
-              index={index}
-              count={available.length}
-              followDefault={followDefault}
-              valueText={label}
-              onSelect={select}
-            />
-            {available.length > 1 && (
-              <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                {allLabels ? (
-                  available.map((e, i) => (
-                    <span key={`${e}-${i}`}>{effortLabel(e)}</span>
-                  ))
-                ) : (
-                  <>
-                    <span>{effortLabel(available[0]!)}</span>
-                    <span>{effortLabel(available[available.length - 1]!)}</span>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-        </>
-      )}
-    </>
-  );
-}
-
 /** ModelEffortPicker — 移动端复合算力抽屉（单胶囊合并 · 贴底抽屉 · 宽管星尘能量舱） */
 export function ModelEffortPicker({
   sessionId,
@@ -458,14 +183,8 @@ export function ModelEffortPicker({
   hideEffort?: boolean;
 }): JSX.Element | null {
   const t = useT();
-  const setRuntime = useRemoteStore((s) => s.setRuntime);
-  /** 执行中切模型 → 「生效说明」（与桌面 SettingEffectToast 同口径）；空闲时
-   *  保留中性「操作成功」。订阅必须早于下方 early return（React #310 契约）。 */
-  const storeBusy = useRemoteStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  const sessionBusy = busy ?? storeBusy;
+  const sessionStatus = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
+  const sessionBusy = isSettingEffectBusy(sessionStatus, busy);
   /** 本引擎当前是否有待生效/未应用的子代理配置（决定静态机制提示是否让位）。
    *  必须在任何 early return 之前订阅：放到 `if (!runtime) return null` 之后
    *  会变成条件 hook（React #310 黑屏）。 */
@@ -474,6 +193,7 @@ export function ModelEffortPicker({
   const [sheetOpen, setSheetOpen] = useState(false);
   const [view, setView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [query, setQuery] = useState('');
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
 
   // 外部请求展开（超窗行条「换大模型」快捷入口）：nonce 驱动，重复点击重开。
   const pickerRequest = useRemoteStore((s) => s.modelPickerRequests[sessionId]);
@@ -488,6 +208,7 @@ export function ModelEffortPicker({
     if (!sheetOpen) {
       setView('dashboard');
       setQuery('');
+      setPreviewIdx(null);
     }
   }, [sheetOpen]);
 
@@ -531,6 +252,10 @@ export function ModelEffortPicker({
   const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
   const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
   const effortName = followDefaultEffort ? t('engineDefaultFollow') : effortLabel(currentEffort);
+  const previewEffortValue =
+    previewIdx !== null && effortAvailable[previewIdx] ? effortAvailable[previewIdx]! : currentEffort;
+  const previewEffortName =
+    previewIdx !== null && effortAvailable[previewIdx] ? effortLabel(effortAvailable[previewIdx]!) : effortName;
 
   // 子代理：行来自 runtime 投影（服务端已折叠 inherit），全局作用域只能读。
   const subagentRows = runtime.subagents?.rows ?? [];
@@ -597,75 +322,33 @@ export function ModelEffortPicker({
 
   const handleSelectEffort = (i: number): void => {
     const value = effortAvailable[Math.max(0, Math.min(effortAvailable.length - 1, i))]!;
-    if (value === currentEffort) return;
-    void client
-      .call<SessionRuntimeView | Record<string, unknown>>('session.setEffort', { sessionId, effort: value }, 60_000)
-      .then((v) => {
-        onToast(t('success'));
-        if (v && typeof v === 'object' && 'models' in v && (v as SessionRuntimeView).models) {
-          setRuntime(sessionId, v as SessionRuntimeView);
-        } else {
-          const old = useRemoteStore.getState().runtimeBySession[sessionId];
-          if (old) {
-            setRuntime(sessionId, {
-              ...old,
-              thinking: old.thinking ? { ...old.thinking, current: value } : old.thinking,
-            });
-          }
-        }
-      })
-      .catch(() => onToast(t('failed')));
+    void changeMobileEffort({
+      sessionId,
+      engine,
+      effort: value,
+      currentEffective: currentEffort,
+      followDefault: followDefaultEffort,
+      busy: sessionBusy,
+      onToast,
+    });
   };
 
   const handlePickModel = (id: string): void => {
     haptics.impact('light');
     setView('dashboard');
-    // 同 ModelPicker.onPick：乐观更新 + 失败 loadRuntime 对账（不硬回滚）。
-    const prev = useRemoteStore.getState().runtimeBySession[sessionId];
-    if (prev?.models) setRuntime(sessionId, { ...prev, models: { ...prev.models, current: id } });
-    void client
-      .call('session.setModel', { sessionId, modelId: id }, 60_000)
-      // 同 ModelPicker.onPick：执行中改模型给「生效说明」（与桌面 SettingEffectToast
-      // 同一份判定 @shared/modelSwitchEffect），空闲时中性反馈。
-      .then(() =>
-        onToast(
-          sessionBusy ? t(modelSwitchIsHot(engine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn') : t('success'),
-          sessionBusy ? { duration: 4500 } : undefined,
-        ),
-      )
-      .catch(() => {
-        onToast(t('failed'));
-        const expectedPushGen = getRuntimePushGen(sessionId);
-        void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v, { expectedPushGen })).catch(() => undefined);
-      });
+    void changeMobileModel({
+      sessionId,
+      engine,
+      modelId: id,
+      currentModelId: currentModel,
+      busy: sessionBusy,
+      onToast,
+    });
   };
 
-  /** 会话级子代理覆盖：'inherit' 是显式「不覆盖」真值（服务端按此清除该 slug），
-   *  与不配置区分 —— 后者由行/全局表决定。成功反馈按响应里的生效真值细分：
-   *  sessionPending=true → 本对话还在跑、收尾后生效；false → 已生效（明示，不再
-   *  是中性的「操作成功」）；字段缺省 = 旧桌面或 sidechat 分支（sidechat 不挂起、
-   *  生效时机不可承诺）→ 回落中性文案，绝不谎报已生效。 */
   const handlePickSubagent = (slug: string, model: string): void => {
     haptics.impact('light');
-    void client
-      .call<{ applyStatus?: SubagentApplyStatus; sessionPending?: boolean }>(
-        'session.setSubagentModel',
-        { sessionId, slug, model },
-        60_000,
-      )
-      .then((res) => {
-        if (res?.sessionPending === true) {
-          // 计数下限 1：sessionPending=true 蕴含本会话在跑，瞬时竞态（引擎计数恰
-          // 归零）也不能报「0 个对话」。
-          const n = Math.max(1, normalizeSubagentApplyStatus<string>(res.applyStatus)?.pending ?? 1);
-          onToast(t('subagentApplyPending', { n }));
-        } else if (res?.sessionPending === false) {
-          onToast(t('subagentAppliedNow'));
-        } else {
-          onToast(t('success'));
-        }
-      })
-      .catch(() => onToast(t('failed')));
+    void changeMobileSubagentModel({ sessionId, slug, model, onToast });
   };
 
   // omp：全名展示（不自截断 provider 前缀）。
@@ -756,7 +439,7 @@ export function ModelEffortPicker({
                       {t('thinking')}
                     </span>
                     <span className="text-[12.5px] font-medium text-ink">
-                      {effortName}
+                      {previewEffortName}
                     </span>
                   </div>
                   <div className="py-1">
@@ -764,8 +447,9 @@ export function ModelEffortPicker({
                       index={effortIndex}
                       count={effortAvailable.length}
                       followDefault={followDefaultEffort}
-                      valueText={effortName}
+                      valueText={previewEffortName}
                       onSelect={handleSelectEffort}
+                      onPreviewChange={setPreviewIdx}
                     />
                   </div>
                   <div className="flex justify-between px-0.5 text-[10.5px] text-ink-faint">
@@ -773,17 +457,17 @@ export function ModelEffortPicker({
                       effortAvailable.map((e, i) => (
                         <span
                           key={`${e}-${i}`}
-                          className={e === currentEffort ? 'font-semibold text-ink' : ''}
+                          className={e === previewEffortValue ? 'font-semibold text-ink' : ''}
                         >
                           {effortLabel(e)}
                         </span>
                       ))
                     ) : (
                       <>
-                        <span className={effortAvailable[0] === currentEffort ? 'font-semibold text-ink' : ''}>
+                        <span className={effortAvailable[0] === previewEffortValue ? 'font-semibold text-ink' : ''}>
                           {effortLabel(effortAvailable[0]!)}
                         </span>
-                        <span className={effortAvailable[effortAvailable.length - 1] === currentEffort ? 'font-semibold text-ink' : ''}>
+                        <span className={effortAvailable[effortAvailable.length - 1] === previewEffortValue ? 'font-semibold text-ink' : ''}>
                           {effortLabel(effortAvailable[effortAvailable.length - 1]!)}
                         </span>
                       </>
@@ -956,64 +640,6 @@ export function ModelEffortPicker({
         </div>
       </Sheet>
     </>
-  );
-}
-
-/** ModeSwitch — 权限模式 + 计划模式开关 */
-export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string; runtime: SessionRuntimeView | undefined; onToast: (s: string) => void }): JSX.Element | null {
-  const t = useT();
-  if (!runtime) return null;
-  const refresh = (): void => {
-    void client.call('session.getRuntime', { sessionId }, 60_000).catch(() => undefined);
-  };
-  const modeLabel = (m: PermissionMode): string => {
-    if (m === 'default') return t('permAsk');
-    if (m === 'auto') return t('permAuto');
-    return 'YOLO';
-  };
-  const permissionOptions = runtime.modes?.available?.length
-    ? runtime.modes.available
-    : [runtime.modes?.current ?? 'default'];
-  return (
-    <div className="flex items-center gap-1.5">
-      {permissionOptions.length > 1 && (
-        <MobileSelect
-          title={t('permission')}
-          value={runtime.modes?.current ?? 'default'}
-          options={permissionOptions.map((m) => ({
-            value: m,
-            label: modeLabel(m),
-          }))}
-          onChange={(mode) => {
-            void client.call('session.setMode', { sessionId, mode }, 60_000).then(refresh).catch(() => onToast(t('failed')));
-          }}
-          searchable={false}
-          className="px-2 py-1 text-[11.5px]"
-        />
-      )}
-      <button
-        onClick={() => {
-          haptics.impact('light');
-          void client
-            .call('session.setPlanMode', { sessionId, active: !runtime.modes.planMode }, 60_000)
-            .then((r) => {
-              const effective = r && typeof r === 'object' && 'planMode' in r ? Boolean(r.planMode) : !runtime.modes.planMode;
-              if (effective !== runtime.modes.planMode) {
-                onToast(effective ? t('planModeToastOn') : t('planModeToastOff'));
-              }
-              refresh();
-            })
-            .catch(() => onToast(t('planModeNotSupported')));
-        }}
-        className="rounded-full border border-line px-2.5 py-1 text-[11px] font-medium shadow-sm transition active:scale-95"
-        style={{
-          background: runtime.modes.planMode ? 'var(--accent)' : 'var(--bg-panel)',
-          color: runtime.modes.planMode ? '#fff' : 'var(--ink-soft)',
-        }}
-      >
-        {t('permModePlan')}
-      </button>
-    </div>
   );
 }
 

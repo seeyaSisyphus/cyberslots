@@ -50,7 +50,18 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
 /** Level 3（Delete 级）全会话资产清理宿主。 */
 export interface SessionDeleteResetHost
   extends SessionCloseResetHost,
-    Omit<SessionStateBags, 'inFlightTurn' | 'turnTextChunks' | 'turnTextTail' | 'liveSnippetAt' | 'userStopPendingOpenTurn'> {
+    Omit<
+      SessionStateBags,
+      | 'inFlightTurn'
+      | 'turnTextChunks'
+      | 'turnTextTail'
+      | 'liveSnippetAt'
+      | 'userStopPendingOpenTurn'
+      | 'adapterSubagentApplyPending'
+      | 'adapterSubagentApplyKeys'
+    > {
+  readonly adapterSubagentApplyPending?: SessionStateBags['adapterSubagentApplyPending'];
+  readonly adapterSubagentApplyKeys?: SessionStateBags['adapterSubagentApplyKeys'];
   readonly flightRecorder: Pick<FlightRecorder, 'forgetSession'>;
   readonly turnInvariants: TurnTransientResetHost['turnInvariants'] & Pick<TurnInvariantMonitor, 'forget' | 'evaluateSilentFinalize'>;
   readonly changes: Pick<ChangeTracker, 'clear'>;
@@ -220,6 +231,16 @@ export function resetSessionDeleteState(
   host.dropTowerSnapshot(sessionId);
   host.dropSwarmSnapshot?.(sessionId);
   host.runtimeSnaps.delete(sessionId);
+  if (host.adapterSubagentApplyPending) {
+    for (const [eng, set] of host.adapterSubagentApplyPending) {
+      if (set.delete(sessionId) && set.size === 0) host.adapterSubagentApplyPending.delete(eng);
+    }
+  }
+  if (host.adapterSubagentApplyKeys) {
+    for (const k of host.adapterSubagentApplyKeys.keys()) {
+      if (k.endsWith(`\0${sessionId}`)) host.adapterSubagentApplyKeys.delete(k);
+    }
+  }
 }
 
 /** L3（App Quit 级）全管理器状态与协调器清零。 */
@@ -273,6 +294,8 @@ export function disposeAllManagerState(host: ManagerDisposeStateHost): void {
   host.foldPrevPlanMode.clear();
   host.runtimeSnaps.clear();
   host.subagentApplyPending.clear();
+  host.adapterSubagentApplyPending?.clear();
+  host.adapterSubagentApplyKeys?.clear();
   host.sharedSubagentApplyPending.clear();
   host.subagentEvidence.clear();
   host.closingSessions.clear();

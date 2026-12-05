@@ -344,4 +344,28 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
     expect(next.tower).toBe(false);
     expect(next.goal).toBeNull();
   });
+
+  it('guards subagents.update pendingKey against stale ACK and reverted pre-prompt edits', () => {
+    const s1 = foldSessionRuntime({}, { type: 'subagents.update', applied: true, key: 'K1', degraded: false }).state;
+    expect(s1.subagents).toEqual({ pendingKey: undefined, appliedKey: 'K1', degraded: undefined });
+
+    const s2 = foldSessionRuntime(s1, { type: 'subagents.update', applied: false, key: 'K2' }).state;
+    expect(s2.subagents?.pendingKey).toBe('K2');
+
+    // Stale K1 ACK arriving while K2 is pending must preserve pendingKey='K2' and appliedKey='K1'.
+    const staleAck = foldSessionRuntime(s2, { type: 'subagents.update', applied: true, key: 'K1', degraded: false }).state;
+    expect(staleAck.subagents?.pendingKey).toBe('K2');
+    expect(staleAck.subagents?.appliedKey).toBe('K1');
+
+    // Empty string pendingKey ('') must also reject stale K1 ACK (avoid !prevKey falsy bug).
+    const emptyPending = foldSessionRuntime(s1, { type: 'subagents.update', applied: false, key: '' }).state;
+    const staleOverEmpty = foldSessionRuntime(emptyPending, { type: 'subagents.update', applied: true, key: 'K1' }).state;
+    expect(staleOverEmpty.subagents?.pendingKey).toBe('');
+
+    // Reverting K2 back to K1 before prompt clears pendingKey without overwriting appliedKey/degraded.
+    const reverted = foldSessionRuntime(s2, { type: 'subagents.update', applied: true, key: 'K2', reverted: true }).state;
+    expect(reverted.subagents?.pendingKey).toBeUndefined();
+    expect(reverted.subagents?.appliedKey).toBe('K1');
+    expect(reverted.subagents?.degraded).toBeUndefined();
+  });
 });

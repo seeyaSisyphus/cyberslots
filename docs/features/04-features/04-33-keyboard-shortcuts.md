@@ -6,8 +6,8 @@
 - **设置页「快捷键」说明分类（ShortcutsPane）**：用户问「快捷键说明在哪查看」后发现设置页无任何入口，新增左侧导航「快捷键」分类（`Keyboard` 图标，位于「通知」与「关于」之间）+ `ShortcutsPane` 按 4 组（Composer / 输入 / 全局 / 看板）列出 `kbd` 键位说明，i18n `settingsShortcuts` + `shortcut*` 系列中英双语
 - **行为（Composer 三个循环键）**：
   - `Ctrl+Tab` / `Shift+Tab`：切换 Agent / Plan（精确修饰键判定，两者不互扰）
-  - `Ctrl+M` / `Ctrl+Shift+M`：循环到下一个 / 上一个模型（复用 ModelPicker 的 available 兜底解析 + antigravity/omp 黑名单过滤；就近的 OpencodeModelPicker 同链路）
-  - `Ctrl+E` / `Ctrl+Shift+E`：思考深度升档 / 降档（复用 `resolveEffectiveEffort`）
+  - `Ctrl+M` / `Ctrl+Shift+M`：循环到下一个 / 上一个模型（复用 ModelPicker 的 available 兜底解析 + antigravity/omp 黑名单过滤；就近的 OpencodeModelPicker 同链路）。**2026-12-05 起改走 `sessionSettingController`**：与抽屉同口径弹生效说明，切换后按新模型的受支持档位收敛思考深度（详见 §4.371）。
+  - `Ctrl+E` / `Ctrl+Shift+E`：思考深度升档 / 降档（复用 `resolveEffectiveEffort`）。**2026-12-05 起改走 `sessionSettingController`**：执行中同样弹「当前回合仍用旧档，下一条普通消息与自动重试起用新档」，不再静默写入。
   - 无可用列表（引擎未运行 / 单模型 / 无思考档位面）时按键静默无动作不打扰；ModelPicker / EffortPicker 按钮 title 追加快捷键提示（`modelCycleHint` / `effortCycleHint`）
 - **行为（ChatView `Ctrl+S`）**：新建当前对话的 sidechat 分支 tab——用 `useRef(addSidechatTab)` 保最新闭包，即使 Composer 输入框聚焦也可用；终端聚焦时让位（`Ctrl+S` 是 XOFF 流控），文件编辑 CodeMirror 中 `Ctrl+S` 是保存也让位（sidechat 触发条件优先但隔离冲突）
 - **行为（App `Ctrl` 系，会话/看板/新建会话页均生效）**：

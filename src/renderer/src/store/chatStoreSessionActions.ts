@@ -1,4 +1,5 @@
-import type { EngineSwitchPlan, UnifiedMessage } from '@shared/types';
+import type { EngineSwitchPlan, PermissionMode, UnifiedMessage } from '@shared/types';
+import type { SessionSubagentModelResult } from '@shared/ipc';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
@@ -18,10 +19,12 @@ import {
 import {
   beginHydrateRequest,
   beginModelSwitch,
+  currentModelSwitchSeq,
   evictSessionHistories,
   finishHydrateRequest,
   finishModelSwitchError,
   finishModelSwitchSuccess,
+  hasInFlightModelSwitch,
   isLatestHydrateRequest,
   touchHistory,
 } from './chatStoreRuntime';
@@ -42,6 +45,243 @@ export type ChatSessionActions = Pick<
   | 'setSubagentModel'
   | 'switchAntigravityAccount'
 >;
+
+export interface ModelSwitchOutcome {
+  readonly ok: boolean;
+  /** 当并发/失败回滚经 sessionList 对账收敛到不同于前置权威值的新模型时返回，供调用方联动收拢思考深度。 */
+  readonly reconciledModel?: string;
+}
+
+async function fetchAuthoritativeSessionMeta(
+  sessionId: string,
+  isStillCurrent: () => boolean,
+): Promise<ChatState['sessions'][number] | undefined> {
+  if (!isStillCurrent()) return undefined;
+  try {
+    const list = await window.cyberslots.sessionList?.();
+    if (!Array.isArray(list) || !isStillCurrent()) return undefined;
+    return list.find((m) => m.id === sessionId);
+  } catch {
+    return undefined;
+  }
+}
+
+async function reconcileSettledSessionModel(
+  set: ChatSetFn,
+  get: ChatGetFn,
+  sessionId: string,
+  expectedSeq: number,
+  fallbackUiModel: string,
+): Promise<string | undefined> {
+  const isCurrent = (): boolean =>
+    !hasInFlightModelSwitch(sessionId) && currentModelSwitchSeq(sessionId) === expectedSeq;
+  const auth = await fetchAuthoritativeSessionMeta(sessionId, isCurrent);
+  if (!auth || typeof auth.modelId !== 'string') return undefined;
+  mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: auth.modelId } }));
+  set((s) => ({
+    sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: auth.modelId } : m)),
+  }));
+  syncUsageContextWindow(get, set, sessionId, auth.modelId);
+  return auth.modelId !== fallbackUiModel ? auth.modelId : undefined;
+}
+
+async function reconcileSettledSessionMode(
+  set: ChatSetFn,
+  sessionId: string,
+  isCurrent?: () => boolean,
+): Promise<void> {
+  const auth = await fetchAuthoritativeSessionMeta(sessionId, () => !isCurrent || isCurrent());
+  if (!auth || typeof auth.permissionMode !== 'string') return;
+  const authMode = auth.permissionMode;
+  set((s) => ({
+    sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, permissionMode: authMode } : m)),
+  }));
+  mutateUi(set, sessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: authMode } }));
+}
+
+export async function applySessionModelSwitchDetailed(
+  set: ChatSetFn,
+  get: ChatGetFn,
+  modelId: string,
+  targetSessionId?: string,
+): Promise<ModelSwitchOutcome> {
+  const { activeSessionId } = get();
+  const sessionId = targetSessionId ?? activeSessionId;
+  if (!sessionId) return { ok: false };
+  const curUiModel = get().ui[sessionId]?.models.current ?? '';
+  const curMetaModel = get().sessions.find((m) => m.id === sessionId)?.modelId;
+  const seq = beginModelSwitch(sessionId, curUiModel, curMetaModel);
+  if (modelId !== curUiModel) {
+    mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: modelId } }));
+  }
+  if (modelId !== curMetaModel) {
+    set((s) => ({
+      sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId } : m)),
+    }));
+  }
+  try {
+    await window.cyberslots.sessionSetModel(sessionId, modelId);
+    if (finishModelSwitchSuccess(sessionId, seq, modelId)) {
+      syncUsageContextWindow(get, set, sessionId, modelId);
+      return { ok: true };
+    }
+    // 队列被超越后若此时已无其他在途请求，按 sessionList 对账主进程最终落盘模型。
+    const settledBeforeReconcile = get().ui[sessionId]?.models.current ?? '';
+    const reconciledModel = await reconcileSettledSessionModel(
+      set,
+      get,
+      sessionId,
+      currentModelSwitchSeq(sessionId),
+      settledBeforeReconcile,
+    );
+    return { ok: false, ...(reconciledModel ? { reconciledModel } : {}) };
+  } catch (err) {
+    const res = finishModelSwitchError(sessionId, seq);
+    if (!res.shouldRollback) return { ok: false };
+    const st = get();
+    const uiCur = st.ui[sessionId]?.models.current;
+    const metaCur = st.sessions.find((m) => m.id === sessionId)?.modelId;
+    if (uiCur === modelId) {
+      mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: res.uiModel } }));
+    }
+    if (metaCur === modelId) {
+      set((s) => ({
+        sessions: s.sessions.map((m) =>
+          m.id === sessionId ? { ...m, modelId: res.metaModel ?? '' } : m,
+        ),
+      }));
+    }
+    showToast({ message: translate('switchModelFailed', { model: modelId, msg: stripIpcError(err) }), kind: 'warn' });
+    // 三态竞态 A→B(成)→C(败) 时向主进程拉取权威 modelId 并同步 ui/meta（若 sessionList 未实现则保留 res 回滚）。
+    const reconciledModel = await reconcileSettledSessionModel(
+      set,
+      get,
+      sessionId,
+      currentModelSwitchSeq(sessionId),
+      res.uiModel,
+    );
+    return { ok: false, ...(reconciledModel ? { reconciledModel } : {}) };
+  }
+}
+
+export async function applySessionModelSwitch(
+  set: ChatSetFn,
+  get: ChatGetFn,
+  modelId: string,
+  targetSessionId?: string,
+): Promise<boolean> {
+  const res = await applySessionModelSwitchDetailed(set, get, modelId, targetSessionId);
+  return res.ok;
+}
+
+export async function applySessionModeSwitch(
+  set: ChatSetFn,
+  get: ChatGetFn,
+  mode: PermissionMode,
+  sessionId?: string,
+  opts?: { readonly isCurrent?: () => boolean },
+): Promise<{ ok: true; effective: PermissionMode; stale?: boolean } | { ok: false }> {
+  const targetSessionId = sessionId ?? get().activeSessionId;
+  if (!targetSessionId) return { ok: false };
+  try {
+    // Main returns the effective permission mode; sync meta and UI directly unless superseded.
+    const effective = await window.cyberslots.sessionSetMode(targetSessionId, mode);
+    if (opts?.isCurrent && !opts.isCurrent()) {
+      return { ok: true, effective, stale: true };
+    }
+    set((s) => ({
+      sessions: s.sessions.map((m) =>
+        m.id === targetSessionId ? { ...m, permissionMode: effective } : m,
+      ),
+    }));
+    mutateUi(set, targetSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
+    return { ok: true, effective };
+  } catch (err) {
+    if (opts?.isCurrent && !opts.isCurrent()) return { ok: false };
+    // Same as setModel: surface failures without optimistic UI updates,
+    // and reconcile meta/UI with main-process sessionList if an earlier write settled out-of-band.
+    showToast({ message: translate('switchModeFailed', { msg: stripIpcError(err) }), kind: 'warn' });
+    await reconcileSettledSessionMode(set, targetSessionId, opts?.isCurrent);
+    return { ok: false };
+  }
+}
+
+export async function applySessionSubagentSwitch(
+  set: ChatSetFn,
+  get: ChatGetFn,
+  sessionId: string,
+  slug: string,
+  model: string,
+): Promise<{ ok: boolean; result?: SessionSubagentModelResult; error?: unknown }> {
+  const meta = get().sessions.find((m) => m.id === sessionId);
+  if (!meta) return { ok: false, error: new Error('Session not found') };
+  const engine = meta.engine;
+  if (subagentCapability(engine)?.scope === 'global') {
+    showToast({ message: translate('subagentModelEngineLevel'), kind: 'warn' });
+    return { ok: false, error: new Error('Global subagent scope') };
+  }
+  const prev = meta.subagentOverrides?.[engine]?.[slug];
+  const prevEngineOverrides = meta.subagentOverrides?.[engine] ?? {};
+  set((s) => ({
+    sessions: s.sessions.map((m) =>
+      m.id === sessionId
+        ? {
+            ...m,
+            subagentOverrides: {
+              ...(m.subagentOverrides ?? {}),
+              [engine]: { ...prevEngineOverrides, [slug]: model },
+            },
+          }
+        : m,
+    ),
+    ui: {
+      ...s.ui,
+      [sessionId]: {
+        ...(s.ui[sessionId] ?? emptyUi()),
+        subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: 'pending' },
+      },
+    },
+  }));
+  try {
+    const result = await window.cyberslots.sessionSetSubagentModel(sessionId, engine, slug, model);
+    if (result?.applyStatus) {
+      get().setSubagentApply(result.applyStatus);
+    }
+    if (result?.sessionPending === false) {
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        subagents: { ...(ui.subagents ?? {}), pendingKey: undefined },
+      }));
+    }
+    return { ok: true, result };
+  } catch (err) {
+    const cur = get().sessions.find((m) => m.id === sessionId);
+    if (cur?.subagentOverrides?.[engine]?.[slug] === model) {
+      set((s) => ({
+        sessions: s.sessions.map((m) =>
+          m.id === sessionId
+            ? {
+                ...m,
+                subagentOverrides: {
+                  ...(m.subagentOverrides ?? {}),
+                  [engine]: { ...(m.subagentOverrides?.[engine] ?? {}), [slug]: prev ?? 'inherit' },
+                },
+              }
+            : m,
+        ),
+        ui: {
+          ...s.ui,
+          [sessionId]: {
+            ...(s.ui[sessionId] ?? emptyUi()),
+            subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: undefined },
+          },
+        },
+      }));
+    }
+    showToast({ message: translate('setSubagentModelFailed', { slug, msg: stripIpcError(err) }), kind: 'warn' });
+    return { ok: false, error: err };
+  }
+}
 
 export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSessionActions {
   return {
@@ -245,103 +485,11 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
     },
 
     async setModel(modelId, targetSessionId) {
-      const { activeSessionId } = get();
-      const sessionId = targetSessionId ?? activeSessionId;
-      if (!sessionId) return;
-      const curUiModel = get().ui[sessionId]?.models.current ?? '';
-      const curMetaModel = get().sessions.find((m) => m.id === sessionId)?.modelId;
-      const seq = beginModelSwitch(sessionId, curUiModel, curMetaModel);
-      if (modelId !== curUiModel) {
-        mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: modelId } }));
-      }
-      if (modelId !== curMetaModel) {
-        set((s) => ({
-          sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId } : m)),
-        }));
-      }
-      try {
-        await window.cyberslots.sessionSetModel(sessionId, modelId);
-        if (finishModelSwitchSuccess(sessionId, seq, modelId)) {
-          syncUsageContextWindow(get, set, sessionId, modelId);
-        }
-      } catch (err) {
-        const res = finishModelSwitchError(sessionId, seq);
-        if (!res.shouldRollback) return;
-        const st = get();
-        const uiCur = st.ui[sessionId]?.models.current;
-        const metaCur = st.sessions.find((m) => m.id === sessionId)?.modelId;
-        if (uiCur === modelId) {
-          mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: res.uiModel } }));
-        }
-        if (metaCur === modelId) {
-          set((s) => ({
-            sessions: s.sessions.map((m) =>
-              m.id === sessionId ? { ...m, modelId: res.metaModel ?? '' } : m,
-            ),
-          }));
-        }
-        showToast({ message: translate('switchModelFailed', { model: modelId, msg: stripIpcError(err) }), kind: 'warn' });
-      }
+      await applySessionModelSwitch(set, get, modelId, targetSessionId);
     },
 
     async setSubagentModel(sessionId, slug, model) {
-      const meta = get().sessions.find((m) => m.id === sessionId);
-      if (!meta) return;
-      const engine = meta.engine;
-      if (subagentCapability(engine)?.scope === 'global') {
-        showToast({ message: translate('subagentModelEngineLevel'), kind: 'warn' });
-        return;
-      }
-      const prev = meta.subagentOverrides?.[engine]?.[slug];
-      const prevEngineOverrides = meta.subagentOverrides?.[engine] ?? {};
-      set((s) => ({
-        sessions: s.sessions.map((m) =>
-          m.id === sessionId
-            ? {
-                ...m,
-                subagentOverrides: {
-                  ...(m.subagentOverrides ?? {}),
-                  [engine]: { ...prevEngineOverrides, [slug]: model },
-                },
-              }
-            : m,
-        ),
-        ui: {
-          ...s.ui,
-          [sessionId]: {
-            ...(s.ui[sessionId] ?? emptyUi()),
-            subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: 'pending' },
-          },
-        },
-      }));
-      try {
-        await window.cyberslots.sessionSetSubagentModel(sessionId, engine, slug, model);
-      } catch (err) {
-        const cur = get().sessions.find((m) => m.id === sessionId);
-        if (cur?.subagentOverrides?.[engine]?.[slug] === model) {
-          set((s) => ({
-            sessions: s.sessions.map((m) =>
-              m.id === sessionId
-                ? {
-                    ...m,
-                    subagentOverrides: {
-                      ...(m.subagentOverrides ?? {}),
-                      [engine]: { ...(m.subagentOverrides?.[engine] ?? {}), [slug]: prev ?? 'inherit' },
-                    },
-                  }
-                : m,
-            ),
-            ui: {
-              ...s.ui,
-              [sessionId]: {
-                ...(s.ui[sessionId] ?? emptyUi()),
-                subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: undefined },
-              },
-            },
-          }));
-        }
-        showToast({ message: translate('setSubagentModelFailed', { slug, msg: stripIpcError(err) }), kind: 'warn' });
-      }
+      await applySessionSubagentSwitch(set, get, sessionId, slug, model);
     },
 
     async switchAntigravityAccount(sessionId, slot) {

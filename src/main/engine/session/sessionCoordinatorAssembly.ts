@@ -611,6 +611,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     noteAdapterUse: deps.noteAdapterUse,
     recordSubagentApplyEvidence: (engine, evidence) =>
       subagentCoordinator.recordSubagentApplyEvidence(engine, evidence),
+    recordSubagentApplyState: (engine, sessionId, applied, evidence, key, reverted) =>
+      subagentCoordinator.recordSubagentApplyState(engine, sessionId, applied, evidence, key, reverted),
     stampTurnClock: deps.stampTurnClock,
     clearTurnClock: deps.clearTurnClock,
     flushBackgroundUsage: deps.flushBackgroundUsage,
@@ -912,6 +914,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     settings: deps.settings,
     messageStore: deps.messageStore,
     subagentApplyPending: state.subagentApplyPending,
+    adapterSubagentApplyPending: state.adapterSubagentApplyPending,
+    adapterSubagentApplyKeys: state.adapterSubagentApplyKeys,
     sharedSubagentApplyPending: state.sharedSubagentApplyPending,
     subagentEvidence: state.subagentEvidence,
     listEngineIds: deps.registry.listEngineIds,

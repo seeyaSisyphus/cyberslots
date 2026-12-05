@@ -24,7 +24,6 @@ import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
-import { engineEffortControl, engineUsesOmpCatalog, type EffortControlVariant } from '@shared/engines';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { fmtTokens } from '@shared/format';
 import { requestFilePreviewWithFeedback } from '../linkActions';
@@ -59,8 +58,6 @@ import { resolveAddMenuCollapsedState, useComposerBarLayout } from './composerBa
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { resolveEffectiveEffort } from '../effort';
-import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { activeFirstRoots } from '../workspaceContext';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
@@ -100,7 +97,6 @@ import {
   AnimatedBarItem,
   ComposerSendButton,
   DropdownItem,
-  EffortSlider,
   PlanToggle,
   SwarmToggle,
   TowerBasePickerBody,
@@ -1596,191 +1592,7 @@ export function ModelPicker({
   );
 }
 
-/** 思考深度 — codex 桌面版同款滑条交互：弹层里一列 4 档滑轨，
- *  拖动/点击档位即选，标题行实时显示当前档位名。sidechat 复用（align="left"）。
- *  opencode：档位 = 模型 reasoning variants 键名（none/high 等），无 variants
- *  的模型自动隐藏；未显式选择时不下发 variant（跟随 server 默认）。 */
-export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string; align?: 'left' | 'right' }): JSX.Element | null {
-  const t = useT();
-  const override = useChatStore((s) => s.efforts[sessionId]);
-  const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
-  const maybeRefreshEngineConfigs = useChatStore((s) => s.maybeRefreshEngineConfigs);
-  const models = useChatStore((s) => s.ui[sessionId]?.models);
-  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const catalog = useChatStore((s) => s.codexCatalog);
-  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
-  const ompCatalog = useChatStore((s) => s.ompCatalog);
-  const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
-  const dshCatalog = useChatStore((s) => s.dshCatalog);
-  const piModels = useChatStore((s) => s.piModels);
-  const antigravityModels = useChatStore((s) => s.antigravityModels);
-  const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
-  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
-  const kimiModels = useChatStore((s) => s.kimiModels);
-  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
-  const effectBusy = useChatStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const { menuOpen, leaving: effortLeaving } = useMenuAnimation(open);
-  useEscClose(open, () => setOpen(false));
-  // 每次打开弹层重置：一次拖拽/会话内只弹一次生效说明（防滑块拖动连发）
-  const effortNotified = useRef(false);
-  useEffect(() => {
-    if (open) effortNotified.current = false;
-  }, [open]);
-  // 弹层用 fixed 定位（与 RightDock 的 dropAt 同策略）——absolute 会被
-  // DockReveal 的 overflow 裁剪链切掉，sidechat 面板里弹层右侧被吃。
-  const popupStyle = (): React.CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    const s: React.CSSProperties = { position: 'fixed', bottom: window.innerHeight - r.top + 4, width: 256 };
-    if (align === 'left') s.left = r.left; else s.right = Math.max(8, window.innerWidth - r.right);
-    return s;
-  };
-  const usesOmpCatalog = engineUsesOmpCatalog(meta?.engine);
-  // omp 精细档来自模型目录 thinking[]，目录是懒加载的 → 挂载即拉（in-flight 去重 + 主进程缓存，代价低）。
-  useEffect(() => {
-    if (usesOmpCatalog) void loadOmpCatalog();
-  }, [usesOmpCatalog, loadOmpCatalog]);
-  const effortControl = engineEffortControl(meta?.engine);
-  const needsDshCatalogForEffort = engineUsesDshCatalog(meta?.engine);
-  // dsh：思考档值域 = session/modelCatalog 目录 reasoning.efforts；目录是懒加载的，
-  // 启动预拉未完成的窗口期挂载即补拉（in-flight 去重 + 主进程按代次缓存）。
-  useEffect(() => {
-    if (needsDshCatalogForEffort) void loadDshCatalog();
-  }, [needsDshCatalogForEffort, loadDshCatalog]);
-  // 档位列表优先取 catalog 里当前模型声明的档位。
-  // 引擎未运行时回退到持久化的 meta.modelId。
-  const activeModel = models?.current || models?.available[0] || meta?.modelId;
-  // 生效档解析走共享单一真源（src/renderer/src/effort.ts）——此处的显示值
-  // 与 sendPromptTo 的下发值严格一致（所见即所得）；undefined = 无档位面
-  // （控件隐藏/占位，不下发）。
-  const resolved = resolveEffectiveEffort({
-    engine: meta?.engine,
-    override,
-    activeModel: activeModel ?? '',
-    kimiModels,
-    kimiCatalog: models?.catalog,
-    codexCatalog: catalog,
-    codexDefaultEffort: cfgDefault,
-    opencodeCatalog: ocCatalog,
-    ompCatalog,
-    dshCatalog,
-    piModels,
-    antigravityModels,
-    ompThinking,
-  });
-  // kimi：值域来自 config.toml 声明（off + support_efforts，always_thinking
-  // 模型（off）；无档位声明的模型隐控件。下发路径 = prompt 带
-  // setSessionConfigOption(thinking)（kimi CLI 0.30 新增）。
-  // 运行中切换思考深度 → 弹出生效说明（生效值未变或已在本次弹层内提示过则不重复弹）
-  const notifyEffortIfBusy = (changed: boolean): void => {
-    if (!changed || effortNotified.current) return;
-    effortNotified.current = true;
-    if (effectBusy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
-  };
-  const labelForEffort = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
-  const makeEffortSelect = (list: readonly string[], currentVal: string) => (i: number): void => {
-    const value = list[Math.max(0, Math.min(list.length - 1, i))]!;
-    notifyEffortIfBusy(value !== currentVal);
-    useChatStore.getState().setSessionEffort(sessionId, value);
-  };
-
-  const spec = EFFORT_CONTROL_SPEC[effortControl];
-  // omp 目录未就绪（懒拉取中）且运行时未推送「当前模型」的 thinking 值域 →
-  // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；运行时已推送时跳过等待。
-  const rtForActiveModel =
-    !!ompThinking?.available.length &&
-    (!ompThinking.model || !activeModel || ompThinking.model === activeModel);
-  if (spec.waitForOmpCatalog && !ompCatalog && !rtForActiveModel) {
-    return (
-      <span className="flex items-center px-2 py-1 text-ink-faint">
-        <BrandSpinner size={12} color="var(--accent)" />
-      </span>
-    );
-  }
-  if (!resolved) return null;
-  const { value: effort, options: efforts, index: idx, explicit } = resolved;
-  const showFollowDefault = spec.followDefaultLabel && !explicit;
-  const displayLabel = showFollowDefault ? t('effortFollowDefault') : labelForEffort(effort);
-  const select = makeEffortSelect(efforts, effort);
-
-  return (
-    <div className="relative">
-      <button
-        ref={btnRef}
-        onClick={() => {
-          if (spec.refreshOnOpen && !open) void maybeRefreshEngineConfigs();
-          setOpen(!open);
-        }}
-        className={spec.buttonClass}
-      >
-        <span>{displayLabel}</span>
-      </button>
-      {menuOpen && (
-        <>
-          <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-          <div style={popupStyle()} className={`${spec.popupClass} ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
-            <div className="mb-3 flex items-center">
-              <span className="text-ui font-medium text-ink">{displayLabel}</span>
-            </div>
-            <EffortSlider index={idx} count={efforts.length} onSelect={select} value={effort} />
-            {efforts.length > 1 && (
-              <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                {efforts.map((e) => (
-                  <span key={e}>{labelForEffort(e)}</span>
-                ))}
-              </div>
-            )}
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-const EFFORT_CONTROL_SPEC: Record<
-  EffortControlVariant,
-  {
-    refreshOnOpen: boolean;
-    waitForOmpCatalog: boolean;
-    followDefaultLabel: boolean;
-    buttonClass: string;
-    popupClass: string;
-  }
-> = {
-  'compact-refresh': {
-    refreshOnOpen: true,
-    waitForOmpCatalog: false,
-    followDefaultLabel: false,
-    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
-    popupClass: 'z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg',
-  },
-  'pill-spinner-gated': {
-    refreshOnOpen: false,
-    waitForOmpCatalog: true,
-    followDefaultLabel: false,
-    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
-    popupClass: 'z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl',
-  },
-  'pill-direct': {
-    refreshOnOpen: false,
-    waitForOmpCatalog: false,
-    followDefaultLabel: false,
-    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
-    popupClass: 'z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl',
-  },
-  'pill-follow-default': {
-    refreshOnOpen: true,
-    waitForOmpCatalog: false,
-    followDefaultLabel: true,
-    buttonClass: 'flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover',
-    popupClass: 'z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl',
-  },
-};
+export { EffortPicker } from './composer/EffortPicker';
 
 // ---------------------------------------------------------- context ring
 

@@ -22,6 +22,7 @@ beforeEach(() => {
     subagentApply: {},
     subagentApplyDegraded: {},
     subagentApplyEvidence: {},
+    settingEffectNotice: null,
   });
 });
 
@@ -43,5 +44,37 @@ describe('下发证据档（主进程 SSOT）', () => {
     expect(useChatStore.getState().subagentApplyEvidence.claude).toBeUndefined();
     feedEvent({ type: 'subagents.update', applied: true, key: 'k2', degraded: true });
     expect(useChatStore.getState().subagentApplyEvidence.claude).toBeUndefined();
+  });
+
+  it('P1-4：evidence=assumed 归零时不弹「已生效」；仅 ack 弹出', async () => {
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 1 });
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 0, evidence: 'assumed' });
+    await Promise.resolve();
+    expect(useChatStore.getState().settingEffectNotice).toBeNull();
+
+    // 继承上次 assumed 档位且后续归零帧未带 evidence 时同样不误弹。
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 1 });
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 0 });
+    await Promise.resolve();
+    expect(useChatStore.getState().settingEffectNotice).toBeNull();
+
+    // 后续重新获得 ack 档位归零时，恢复弹出「已生效」。
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 1 });
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 0, evidence: 'ack' });
+    await Promise.resolve();
+    expect(useChatStore.getState().settingEffectNotice?.item).toBe('subagents');
+  });
+
+  it('P2-2：reverted=true 归零时不得误弹「已生效」，且保留原有 evidence；后续正常归零可重新提示', async () => {
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 1, evidence: 'ack' });
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 0, evidence: 'ack', reverted: true });
+    await Promise.resolve();
+    expect(useChatStore.getState().settingEffectNotice).toBeNull();
+    expect(useChatStore.getState().subagentApplyEvidence.claude).toBe('ack');
+
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 1 });
+    useChatStore.getState().setSubagentApply({ engine: 'claude', pending: 0, evidence: 'ack' });
+    await Promise.resolve();
+    expect(useChatStore.getState().settingEffectNotice?.item).toBe('subagents');
   });
 });

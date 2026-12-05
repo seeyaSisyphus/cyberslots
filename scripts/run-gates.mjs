@@ -750,6 +750,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/usage-timing-guard.mjs', '--selftest'],
   },
+  'session-setting-write': {
+    label: '设置切换单写出口与零引擎分支守卫（session-setting-write-guard.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/session-setting-write-guard.mjs'],
+  },
+  'session-setting-write:selftest': {
+    label: '设置切换单写出口守卫自检（session-setting-write-guard.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/session-setting-write-guard.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -834,6 +844,8 @@ const AGGREGATES = {
     'seam:selftest',
     'usage-timing',
     'usage-timing:selftest',
+    'session-setting-write',
+    'session-setting-write:selftest',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
