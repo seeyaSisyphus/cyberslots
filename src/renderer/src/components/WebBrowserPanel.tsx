@@ -37,7 +37,7 @@ import WebPasswordSaveDialog from './WebPasswordSaveDialog';
 import WebErrorReportReview from './WebErrorReportReview';
 import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
-import OnboardingTipBanner from './onboarding/OnboardingTipBanner';
+import OnboardingTipBanner, { useDismissibleFlag } from './onboarding/OnboardingTipBanner';
 import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
@@ -97,6 +97,73 @@ const VIEWPORT_OPTIONS: { id: WebViewportPreset; label: string }[] = [
   { id: 'iphone14', label: 'iPhone 14' },
   { id: 'ipad', label: 'iPad' },
 ];
+
+const WEB_NARROW_HINT_DISMISSED_KEY = 'cyberslots:web-narrow-hint-dismissed';
+const WEB_AGENT_NARROW_HINT_DISMISSED_KEY = 'cyberslots:web-agent-narrow-hint-dismissed';
+
+interface NarrowHintBannerProps {
+  kind: 'agent' | 'user';
+  message: string;
+  dockFocus: boolean;
+  onExpand: () => void;
+  onPopOut: () => void;
+  onDismiss: () => void;
+  expandLabel: string;
+  popOutLabel: string;
+  dismissLabel: string;
+}
+
+/** 窄视口提示条（Agent 页 <1280px / 普通页 <768px 共用外壳，支持放大、弹出与不再提示）。 */
+function NarrowHintBanner({
+  kind,
+  message,
+  dockFocus,
+  onExpand,
+  onPopOut,
+  onDismiss,
+  expandLabel,
+  popOutLabel,
+  dismissLabel,
+}: NarrowHintBannerProps): JSX.Element {
+  return (
+    <div
+      {...(kind === 'agent' ? { 'data-agent-narrow-hint': '' } : { 'data-narrow-hint': '' })}
+      className="flex shrink-0 items-center justify-between gap-2 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn"
+    >
+      <Tip content={message} onlyOverflow>
+        <span className="min-w-0 flex-1 truncate">{message}</span>
+      </Tip>
+      <span className="flex shrink-0 items-center gap-1">
+        {!dockFocus && (
+          <button
+            type="button"
+            onClick={onExpand}
+            className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-bg/70"
+          >
+            {expandLabel}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onPopOut}
+          className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-bg/70"
+        >
+          {popOutLabel}
+        </button>
+        <Tip content={dismissLabel}>
+          <button
+            type="button"
+            aria-label={dismissLabel}
+            onClick={onDismiss}
+            className="flex items-center justify-center rounded p-0.5 text-ink-faint transition hover:bg-bg/70 hover:text-ink"
+          >
+            <X size={12} />
+          </button>
+        </Tip>
+      </span>
+    </div>
+  );
+}
 
 export default function WebBrowserPanel({ sessionId, meta, width, resizing = false }: { sessionId: string; meta: SessionMeta; width: number; resizing?: boolean }): JSX.Element {
   const t = useT();
@@ -160,6 +227,8 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       return next;
     });
   }, []);
+  const [narrowHintDismissed, dismissNarrowHint] = useDismissibleFlag(WEB_NARROW_HINT_DISMISSED_KEY);
+  const [agentNarrowHintDismissed, dismissAgentNarrowHint] = useDismissibleFlag(WEB_AGENT_NARROW_HINT_DISMISSED_KEY);
   const [editingAnn, setEditingAnn] = useState<string | null>(null);
   const [editingAnnDraft, setEditingAnnDraft] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -289,8 +358,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
 
   const hidden = airspaceHidden || blocking;
   const roundedWidth = Math.round(width);
+  const isAgentTab = activeTabInfo?.owner === 'agent';
   const showAgentNarrowHint =
-    hasView && !popped && !blocking && activeTabInfo?.owner === 'agent' && roundedWidth < WEB_AGENT_WIDE_VIEWPORT_PX;
+    hasView && !popped && !blocking && isAgentTab && roundedWidth < WEB_AGENT_WIDE_VIEWPORT_PX && !agentNarrowHintDismissed;
+  const showUserNarrowHint =
+    hasView && !popped && !blocking && !isAgentTab && !!view?.narrowViewport && view.viewportPreset !== 'iphone14' && !narrowHintDismissed;
 
   // 地址栏下拉是面板内 absolute 面板（非 fixed portal）：只有它真实伸进 dock
   // 原生 view 区域时才登记 popover reason；短历史列表够不到时不隐藏网页。
@@ -1086,38 +1158,19 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           </div>
         )}
 
-        {/* 窄视口提示（Agent 标签页 <1280px 提示后台 1080p 与前台自适应 + 放大/弹出入口；普通标签页 §8.4 <768px 防假 bug） */}
-        {showAgentNarrowHint ? (
-          <div
-            data-agent-narrow-hint
-            className="flex shrink-0 items-center justify-between gap-2 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn"
-          >
-            <span className="min-w-0 truncate">{t('webAgentNarrowHint', { w: roundedWidth })}</span>
-            <span className="flex shrink-0 items-center gap-1">
-              {!dockFocus && (
-                <button
-                  type="button"
-                  onClick={toggleDockFocus}
-                  className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-bg/70"
-                >
-                  {t('dockFocusOn')}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onPopToggle}
-                className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-bg/70"
-              >
-                {t('webPopOut')}
-              </button>
-            </span>
-          </div>
-        ) : (
-          view?.narrowViewport && !blocking && (
-            <div className="shrink-0 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn">
-              {t('webNarrowHint')}
-            </div>
-          )
+        {/* 窄视口提示（Agent 标签页 <1280px 提示后台 1080p 与前台自适应；普通标签页 §8.4 <768px 防假 bug；均支持放大/弹出/不再提示） */}
+        {(showAgentNarrowHint || showUserNarrowHint) && (
+          <NarrowHintBanner
+            kind={showAgentNarrowHint ? 'agent' : 'user'}
+            message={showAgentNarrowHint ? t('webAgentNarrowHint', { w: roundedWidth }) : t('webNarrowHint')}
+            dockFocus={dockFocus}
+            onExpand={toggleDockFocus}
+            onPopOut={onPopToggle}
+            onDismiss={showAgentNarrowHint ? dismissAgentNarrowHint : dismissNarrowHint}
+            expandLabel={t('dockFocusOn')}
+            popOutLabel={t('webPopOut')}
+            dismissLabel={t('webNarrowHintDismiss')}
+          />
         )}
       </header>
       <OnboardingTipBanner

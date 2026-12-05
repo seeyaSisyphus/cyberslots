@@ -700,3 +700,18 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：定向 `npx vitest run` **10 文件 / 205 例全绿**（`webPopupBringToFront.test.ts` 覆盖视图 / 客窗 `focusOnNavigation`、`openerActive` 四态（用户持焦 / 失焦、guest 持焦 / 失焦）、new-tab 接力与「首帧前失焦则不补焦」、`did-create-window` 客窗 `showInactive` 与 `POPUP_LIMIT` / `closed` 回收；`builtinCdpBridge.test.ts` 独立用例断言「页面会话与 OOPIF 子会话的 `Page.bringToFront` 都不进 `sent`，而 `Page.reload` 照常转发」；`webAgentBridgeHost.test.ts` 三分支（最小化静默 / 非最小化仅 `showInactive` / 默认唤回）；`BrowserServiceBuiltin.test.ts` 四个 `{ focus: false }` 调用点与两种不可见提示）。终态 `npm run typecheck` 四段 exit 0，11 个改动文件 `oxlint` 0 warning / 0 error（提交时工作树另有并行会话在途的 `chatStore.subagentEvidence.test.ts` 类型缺口，非本对话文件，按契约 359 点名归属），按契约 417 **未跑全量**。真实 Electron 44.5.1 / Chromium 152 端到端探针：主窗 `winFocused / mainWcFocused / activeElement=composer / blur 事件数 0` 贯穿后台与前台 `new_page`、跨域 `navigate_page`（含 `<input autofocus>` 页）、`go_back`、`reload`、`fill`、点击链接导航、离屏截图、弹出态 `show_page`、agent 触发 `window.open`；专项探针另证 `showInactive()` 不改 `_NET_ACTIVE_WINDOW`、失焦后 `webContents.isFocused()` 不残留、`DOM.focus + Input.insertText` 中文输入不激活主窗、用户持焦时 `target="_blank"` 新页签确实接焦。**待用户实测**：桌面端在 Composer 连续打字（含中文输入法）时让 Agent 连续 `new_page` / `navigate_page` / `click`（含弹出客窗）/ `show_page`，期望光标与候选词不中断、后台客窗可见但不抢焦点；用户自己在页面里点表单 / `target="_blank"` / 主动触发登录弹窗时仍能立即键入（Windows / macOS 真机观感待确认）。
 
 **行为口诀**：**「Agent 操作网页只许动页面、不许动焦点 —— 导航不夺焦、切页不唤醒、弹窗不抢焦；只在用户自己持焦时才接力」**。
+
+## 窄视口提示条「可关闭 + 触发条件收口」（功能设计遗漏，2026-12-05）
+
+**背景与判据（功能设计遗漏收口，非纯代码 bug）**：用户附右侧网页面板截图（外部站点 CI 页面）报「这个提示每次都有还不能关闭，怎么设计」。核对后确认不是某处写错 —— 普通页窄视口提示从接入起就是一段**无条件常驻、不可关闭、无动作入口**的静态 `div`：同屏紧邻的 Agent 页提示有「放大 / 弹出」、面板下方微提示有「知道了」，只有它既没有退出也没有出口。根因是设计只规划了「提醒」一层：窄视口提示的本意是「防把窄栏下的响应式布局当成 bug 批注给 Agent」，但没规划「提醒够了怎么关掉」、没规划「不想看移动布局时怎么变宽」、也没规划「用户自己就是要看移动端布局」这一态 —— 于是只要面板宽 `<768px`（默认 800px 面板在窗口 `<1192px` 时即被 `window.innerWidth - 420` 钳到 <768）就永久贴一行黄条，主动选 `iPhone 14` 预设、页面已崩溃 / 加载错误、页面已弹出独立窗口时照样出现。
+
+**落地实现**：
+
+- **共用外壳（`src/renderer/src/components/WebBrowserPanel.tsx`）** —— 抽出 `NarrowHintBanner` 同时承载 `kind='user'`（`data-narrow-hint`，`webNarrowHint`）与 `kind='agent'`（`data-agent-narrow-hint`，`webAgentNarrowHint`），两条提示不再各写一份 DOM 与按钮组：文本区实际截断时经 `<Tip onlyOverflow>` 兜底全文，右侧统一 `{!dockFocus && 放大}` + `弹出到独立窗口` + `× 不再提示`（`aria-label` 与 `Tip` 同文案）。
+- **关闭记忆分键持久化** —— 复用既有 `useDismissibleFlag`：普通页落 `cyberslots:web-narrow-hint-dismissed`、Agent 页落 `cyberslots:web-agent-narrow-hint-dismissed`，互不干扰；关闭后切会话、重开面板、重启均不再弹出。
+- **触发条件收口** —— `showUserNarrowHint = hasView && !popped && !blocking && !isAgentTab && !!view?.narrowViewport && view.viewportPreset !== 'iphone14' && !narrowHintDismissed`；`showAgentNarrowHint` 接 `!agentNarrowHintDismissed`。显式 `!isAgentTab` 保证「Agent 页提示被关掉」不会在 `<768px` 时掉回普通页黄条；`iphone14` 排除后，用户主动模拟移动端不再被劝退。
+- **文案** —— `src/renderer/src/i18n/domains/panels.ts` 新增 `webNarrowHintDismiss`（`不再提示` / `Don't show again`），中英对称。
+
+**验证与待实测**：定向 `npx vitest run` **8 文件 / 69 例全绿** —— `WebBrowserPanel.airspace.test.tsx` 覆盖两条提示的按钮序列（`放大 / 弹出到独立窗口 / 不再提示`）、`dockFocus` 下收起「放大」、点击关闭后立即隐藏 + `localStorage` 落盘 + 重挂不复现、Agent 提示关闭后不回落普通页提示，以及 `popped` / `iphone14` / `crashed` / `off` 四类不展示；连带 `WebBrowserPanel.popupFocus` / `WelcomeOverlay` / `i18nParity` / `i18nEnglishPurity` / `packGate.smoke` / `OverlaySurface` / `RightDock.widthIsolation` 一并跑过。`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0，改动 3 文件 `oxlint` 0 warning / 0 error，按契约 417 **未跑全量**。**待用户实测**：① 面板拖窄到 `<768px` 打开外部网页 → 提示条右侧有「放大 / 弹出到独立窗口 / ×」，悬停 `×` 显示「不再提示」；② 点 `×` 后立即收起，切会话、刷新、重启后均不再出现；③ 切到 `iPhone 14` 预设、弹出独立窗口、页面崩溃占位或未开页面时提示不出现；④ Agent 页 `<1280px` 提示同样可关，关掉后即使宽度 `<768px` 也不会掉回普通页黄条。
+
+**行为口诀**：**「提醒也是界面 —— 只提醒不给出口，等于把一行高度永久抵押给一句用户早就看懂的话」**；**「用户主动选的模拟态不要劝退，两条提示各记各的记忆」**。

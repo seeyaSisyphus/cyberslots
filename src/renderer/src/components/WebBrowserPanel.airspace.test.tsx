@@ -106,6 +106,9 @@ function lastBoundsArg(): unknown {
 }
 
 beforeEach(() => {
+  localStorage.removeItem('cyberslots:web-narrow-hint-dismissed');
+  localStorage.removeItem('cyberslots:web-agent-narrow-hint-dismissed');
+  localStorage.removeItem('cyberslots:web-tip-dismissed');
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   setBounds.mockClear();
   popToggle.mockClear();
@@ -128,6 +131,9 @@ afterEach(async () => {
     });
   }
   document.body.innerHTML = '';
+  localStorage.removeItem('cyberslots:web-narrow-hint-dismissed');
+  localStorage.removeItem('cyberslots:web-agent-narrow-hint-dismissed');
+  localStorage.removeItem('cyberslots:web-tip-dismissed');
   act(() => useAirspaceStore.getState().clear());
   setBounds.mockClear();
   vi.unstubAllGlobals();
@@ -255,7 +261,7 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     expect(src).not.toContain('acceptCompareOpen');
   });
 
-  it('Agent 标签页在 <1280px 侧栏前台围观时提示后台 1080p 与一键放大/弹出，>=1280px 隐藏', async () => {
+  it('Agent 标签页在 <1280px 侧栏前台围观时提示后台 1080p 与一键放大/弹出/不再提示，>=1280px 隐藏且关闭后不回落普通提示', async () => {
     const agentTab = {
       id: 'tab-agent',
       title: 'Agent',
@@ -265,31 +271,127 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
       owner: 'agent' as const,
       sessionId: SID,
     };
-    await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: false }, 800);
+    await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: true }, 600);
     const hint = document.querySelector<HTMLElement>('[data-agent-narrow-hint]');
     expect(hint).toBeTruthy();
-    expect(hint?.textContent).toContain('800px');
+    expect(hint?.textContent).toContain('600px');
 
     const btns = Array.from(hint!.querySelectorAll('button'));
-    expect(btns.map((b) => b.textContent)).toEqual([translate('dockFocusOn'), translate('webPopOut')]);
+    expect(btns.map((b) => b.textContent || b.getAttribute('aria-label'))).toEqual([
+      translate('dockFocusOn'),
+      translate('webPopOut'),
+      translate('webNarrowHintDismiss'),
+    ]);
     await act(async () => {
       btns[0]!.click();
     });
     expect(useChatStore.getState().dockFocus).toBe(true);
-    // 已进入 dockFocus 时隐藏冗余「放大」按钮，保留「弹出到独立窗口」
+    // 已进入 dockFocus 时隐藏冗余「放大」按钮，保留「弹出到独立窗口」与关闭按钮
     const buttonsInFocus = Array.from(document.querySelectorAll('[data-agent-narrow-hint] button'));
-    expect(buttonsInFocus.map((b) => b.textContent)).toEqual([translate('webPopOut')]);
+    expect(buttonsInFocus.map((b) => b.textContent || b.getAttribute('aria-label'))).toEqual([
+      translate('webPopOut'),
+      translate('webNarrowHintDismiss'),
+    ]);
     await act(async () => {
       (buttonsInFocus[0] as HTMLButtonElement).click();
     });
     expect(popToggle).toHaveBeenCalledWith(SID, expect.any(String));
 
-    // >=1280px 时不再显示 Agent 窄侧栏提示
+    // 点关闭按钮：立即隐藏、持久化记忆，且即使 narrowViewport=true 也不回落出普通 <768px 提示
+    await act(async () => {
+      (buttonsInFocus[1] as HTMLButtonElement).click();
+    });
+    expect(document.querySelector('[data-agent-narrow-hint]')).toBeNull();
+    expect(document.querySelector('[data-narrow-hint]')).toBeNull();
+    expect(localStorage.getItem('cyberslots:web-agent-narrow-hint-dismissed')).toBe('true');
+
+    // 重挂仍保持关闭
+    await act(async () => {
+      for (const r of roots.splice(0)) r.unmount();
+    });
+    await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: true }, 600);
+    expect(document.querySelector('[data-agent-narrow-hint]')).toBeNull();
+    expect(document.querySelector('[data-narrow-hint]')).toBeNull();
+
+    // 清掉记忆且 >=1280px 时不再显示 Agent 窄侧栏提示
+    localStorage.removeItem('cyberslots:web-agent-narrow-hint-dismissed');
     await act(async () => {
       for (const r of roots.splice(0)) r.unmount();
     });
     await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: false }, 1360);
     expect(document.querySelector('[data-agent-narrow-hint]')).toBeNull();
+  });
+
+  it('普通标签页 <768px 窄视口提示：排除弹出态与 iphone14 预设，支持一键放大/弹出与独立持久化关闭', async () => {
+    // 弹出态、iphone14 预设、阻塞态、无视图空态均不展示
+    for (const hiddenCase of [
+      { narrowViewport: true, popped: true },
+      { narrowViewport: true, viewportPreset: 'iphone14' as const },
+      { narrowViewport: true, status: 'crashed' as const },
+      { narrowViewport: true, status: 'off' as const },
+    ]) {
+      await mount(hiddenCase, 600);
+      expect(document.querySelector('[data-narrow-hint]')).toBeNull();
+      await act(async () => {
+        for (const r of roots.splice(0)) r.unmount();
+      });
+    }
+
+    // 正常窄视口（adaptive / <768px）显示提示与「放大 / 弹出 / 不再提示」
+    await mount({ narrowViewport: true, viewportPreset: 'adaptive' }, 600);
+    const hint = document.querySelector<HTMLElement>('[data-narrow-hint]');
+    expect(hint).toBeTruthy();
+    expect(hint?.textContent).toContain(translate('webNarrowHint'));
+
+    const btns = Array.from(hint!.querySelectorAll('button'));
+    expect(btns.map((b) => b.textContent || b.getAttribute('aria-label'))).toEqual([
+      translate('dockFocusOn'),
+      translate('webPopOut'),
+      translate('webNarrowHintDismiss'),
+    ]);
+
+    await act(async () => {
+      btns[0]!.click();
+    });
+    expect(useChatStore.getState().dockFocus).toBe(true);
+    const buttonsInFocus = Array.from(document.querySelectorAll('[data-narrow-hint] button'));
+    expect(buttonsInFocus.map((b) => b.textContent || b.getAttribute('aria-label'))).toEqual([
+      translate('webPopOut'),
+      translate('webNarrowHintDismiss'),
+    ]);
+
+    await act(async () => {
+      (buttonsInFocus[0] as HTMLButtonElement).click();
+    });
+    expect(popToggle).toHaveBeenCalledWith(SID, expect.any(String));
+
+    // 点关闭后持久化不再提示，重挂不复现，且不影响 Agent 窄提示独立记忆
+    await act(async () => {
+      (buttonsInFocus[1] as HTMLButtonElement).click();
+    });
+    expect(document.querySelector('[data-narrow-hint]')).toBeNull();
+    expect(localStorage.getItem('cyberslots:web-narrow-hint-dismissed')).toBe('true');
+
+    await act(async () => {
+      for (const r of roots.splice(0)) r.unmount();
+    });
+    await mount({ narrowViewport: true, viewportPreset: 'adaptive' }, 600);
+    expect(document.querySelector('[data-narrow-hint]')).toBeNull();
+
+    await act(async () => {
+      for (const r of roots.splice(0)) r.unmount();
+    });
+    const agentTab = {
+      id: 'tab-agent',
+      title: 'Agent',
+      url: 'http://127.0.0.1:5173/',
+      frozen: false,
+      keepAlive: true,
+      owner: 'agent' as const,
+      sessionId: SID,
+    };
+    await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: true }, 600);
+    expect(document.querySelector('[data-agent-narrow-hint]')).toBeTruthy();
   });
 
   it('地址栏 blur 后立即卸载必须清理 150ms 定时器，避免卸载后触发 setAddrFocused', async () => {
