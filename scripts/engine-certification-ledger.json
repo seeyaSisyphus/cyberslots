@@ -1735,7 +1735,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1821,6 +1821,108 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.4.4",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "f0621d1cd9576955a6076ed95513c4f62bdb864d78aaa03296d9488f72d1df34",
+      "recordedAt": "2026-12-05T12:32:04.980Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Reviewed all 14 omp 19.4.4 scenarios with two recordings: all drive=ok, skipped=0, unclassifiedFrames=none and runtimeInvariantViolations=none. Model catalog optional compat moves and maxTokens mixed->number do not affect consumed thinking.efforts/contextWindow; optional content.duration, thinking.defaultLevel/dialectUnverified, samplingParameters and subagent progress.modelRole are additive. approval/shell/shell-error omit optional bash arguments and deferred trace.argv, not terminal status or result content. subagent optional fallback fields are absent only for this non-fallback run and subagent.stats remains proven=3. question extension_ui_response choice->probe reflects the actual elicitation form. No decoder or versionOverride change is required.",
+        "accepted-review: Reviewed Staging expected.json user-visible diffs for omp 19.4.4: approval/background/basic-turn/compact/edit/resume lose only model-generated thinking messages and retain text plus turn_end; question changes answeredOptionId a->alpha because the generated option id changed and the answer settled correctly; question-choice-free-text changes thinking/text/message shape because the emitted ask_user form and selected options differ while the free-text interaction assertions pass; shell gains the actual edit tool card produced by this run; subagent tool.upsert 21->20 reflects one fewer real tool call and agentType task->sonic, model and stats values reflect the child actually selected, with totalTokens/totalDurationMs/totalToolUseCount proven. cancel/question-multi/shell-error/steer are VALUE_ONLY. No card, approval, subagent or remote projection regression was found."
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "e077b554b024b34469291c873a15dc4e2d3db95668befbfdc21707b5613d4d2f"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T13:19:45.501Z",
+        "reason": "S1b-Delta v19.4.0..v19.4.4 optional sessionId, noop, outputIncomplete, richText and btw.inject additions plus relaxed open_session/switch_session required params do not unlock declared goalLiveEdit, steerCancel, steerAck, nativeInject, nativeSlashCommand, nativeSkillPrompt, nativeDocumentAttach, contextLostSignal, plan, subagentRoles or bgTracking gaps. S1b-Reality and Staging audit report subagent.stats totalTokens/totalDurationMs/totalToolUseCount proven=3, contradiction=0, regressions=0, sideChannelErrors=0. Existing unsupported/emulated declarations remain accurate.",
+        "triggerLevel": "manual",
+        "counts": {
+          "totalMembers": 3,
+          "proven": 0,
+          "unproven": 3,
+          "deferred": 0,
+          "unobserved": 0,
+          "notApplicable": 0,
+          "contradiction": 0
+        }
+      }
+    },
+    {
+      "engine": "omp",
+      "version": "19.4.4",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "f0621d1cd9576955a6076ed95513c4f62bdb864d78aaa03296d9488f72d1df34",
+      "recordedAt": "2026-12-05T12:32:04.980Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Reviewed all 14 omp 19.4.4 scenarios with two recordings: all drive=ok, skipped=0, unclassifiedFrames=none and runtimeInvariantViolations=none. Optional model catalog compat moves, maxTokens normalization, content.duration, thinking.defaultLevel/dialectUnverified, samplingParameters and subagent progress.modelRole do not remove consumed data. Optional bash arguments/trace.argv and non-fallback subagent fields vary by run; subagent.stats remains proven=3. question extension_ui_response choice->probe matches the emitted form. No decoder or versionOverride change is required.",
+        "accepted-review: Reviewed omp 19.4.4 Staging expected diffs: approval/background/basic-turn/compact/edit/resume differ only in model-generated thinking messages; question answeredOptionId a->alpha follows the generated option; question-choice-free-text reflects the actual ask_user form and settled free-text interaction; shell contains the actual edit card; subagent tool.upsert 21->20, agentType task->sonic and model/stats follow the real child, with totalTokens/totalDurationMs/totalToolUseCount proven. cancel/question-multi/shell-error/steer are VALUE_ONLY. No card, approval, subagent or remote projection regression."
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "2901ed5bcbfbd88406115d219c3439fbc0bd65e3159774fb314459fc74865c91"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T13:34:45.090Z",
+        "reason": "S1b-Delta optional sessionId, noop, outputIncomplete, richText and btw.inject plus relaxed open_session/switch_session params do not unlock declared goalLiveEdit, steerCancel, steerAck, nativeInject, nativeSlashCommand, nativeSkillPrompt, nativeDocumentAttach, contextLostSignal, plan, subagentRoles or bgTracking gaps. S1b-Reality and Staging audit report subagent.stats totalTokens/totalDurationMs/totalToolUseCount proven=3, contradiction=0, regressions=0, sideChannelErrors=0. Existing declarations remain accurate.",
+        "triggerLevel": "manual",
+        "counts": {
+          "totalMembers": 3,
+          "proven": 0,
+          "unproven": 3,
+          "deferred": 0,
+          "unobserved": 0,
+          "notApplicable": 0,
+          "contradiction": 0
+        }
+      }
     }
   ]
 }

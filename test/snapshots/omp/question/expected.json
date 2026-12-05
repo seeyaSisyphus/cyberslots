@@ -6,7 +6,7 @@
       "permission.request": 1,
       "permission.resolved": 1,
       "text.delta": 5,
-      "thinking.delta": 44,
+      "thinking.delta": 56,
       "tool.upsert": 2,
       "turn.ended": 1,
       "turn.started": 1
@@ -17,12 +17,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 2,
-          "cachedInputTokens": 30976,
-          "contextMax": 1048576,
-          "contextUsed": 15587,
-          "inputTokens": 31388,
-          "outputTokens": 197,
-          "totalTokens": 31585
+          "cachedInputTokens": 16128,
+          "contextMax": 1000000,
+          "contextUsed": 16137,
+          "inputTokens": 32497,
+          "outputTokens": 205,
+          "totalTokens": 32702
         }
       }
     ]
@@ -35,14 +35,12 @@
         "lengths": [
           3,
           5,
-          6,
+          5,
           3,
           3,
           4,
           4,
-          2,
-          3,
-          1,
+          4,
           5,
           3,
           4,
@@ -58,10 +56,11 @@
           8,
           1,
           5,
-          6,
-          5,
+          4,
+          4,
           7,
           1,
+          5,
           6,
           5,
           2,
@@ -73,18 +72,31 @@
           7,
           1,
           3,
+          4,
+          4,
+          4,
           6,
           6,
+          3,
+          1,
+          3,
+          4,
+          4,
+          9,
+          5,
+          2,
+          7,
+          3,
           8,
           1
         ],
-        "placeholders": 44,
+        "placeholders": 56,
         "residualChars": 0
       },
       "turnId": 1
     },
     {
-      "answeredOptionId": "a",
+      "answeredOptionId": "alpha",
       "answeredOptionIds": null,
       "isQuestion": true,
       "kind": "ask_user",
@@ -103,14 +115,14 @@
       "status": "completed",
       "text": {
         "lengths": [
-          33
+          36
         ],
         "placeholders": 1,
         "residualChars": 0
       },
       "title": {
         "lengths": [
-          33
+          36
         ],
         "placeholders": 1,
         "residualChars": 0
@@ -142,12 +154,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 30976,
-        "contextMax": 1048576,
-        "contextUsed": 15587,
-        "inputTokens": 31388,
-        "outputTokens": 197,
-        "totalTokens": 31585
+        "cachedInputTokens": 16128,
+        "contextMax": 1000000,
+        "contextUsed": 16137,
+        "inputTokens": 32497,
+        "outputTokens": 205,
+        "totalTokens": 32702
       }
     }
   ],
@@ -159,14 +171,12 @@
         "lengths": [
           3,
           5,
-          6,
+          5,
           3,
           3,
           4,
           4,
-          2,
-          3,
-          1,
+          4,
           5,
           3,
           4,
@@ -182,10 +192,11 @@
           8,
           1,
           5,
-          6,
-          5,
+          4,
+          4,
           7,
           1,
+          5,
           6,
           5,
           2,
@@ -197,12 +208,25 @@
           7,
           1,
           3,
+          4,
+          4,
+          4,
           6,
           6,
+          3,
+          1,
+          3,
+          4,
+          4,
+          9,
+          5,
+          2,
+          7,
+          3,
           8,
           1
         ],
-        "placeholders": 44,
+        "placeholders": 56,
         "residualChars": 0
       },
       "turnId": 1
@@ -214,7 +238,7 @@
     {
       "detail": {
         "lengths": [
-          33
+          36
         ],
         "placeholders": 1,
         "residualChars": 0
@@ -224,7 +248,7 @@
       "status": "completed",
       "title": {
         "lengths": [
-          33
+          36
         ],
         "placeholders": 1,
         "residualChars": 0

@@ -60,7 +60,7 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   opencode: ['2.4.4'],
   pi: ['1.7.0'],
   codex: ['0.173.0'],
-  omp: ['19.4.0'],
+  omp: ['19.4.4'],
 };
 
 let probationEnabledOverride: boolean | undefined;

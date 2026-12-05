@@ -1,0 +1,238 @@
+{
+  "events": {
+    "counts": {
+      "background.task.upsert": 1,
+      "error": 0,
+      "text.delta": 2,
+      "thinking.delta": 43,
+      "turn.ended": 2,
+      "turn.started": 2
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 16128,
+          "contextMax": 1000000,
+          "contextUsed": 16197,
+          "inputTokens": 32639,
+          "outputTokens": 221,
+          "totalTokens": 32860
+        }
+      },
+      {
+        "stopReason": "background",
+        "turnId": 2,
+        "usage": {
+          "apiCalls": 1,
+          "cachedInputTokens": 16384,
+          "contextMax": 1000000,
+          "contextUsed": 16197,
+          "inputTokens": 16506,
+          "outputTokens": 7,
+          "totalTokens": 16513
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          13,
+          19,
+          15,
+          21,
+          18,
+          11,
+          22,
+          1,
+          19,
+          18,
+          25,
+          25,
+          17,
+          17,
+          10,
+          3,
+          26,
+          10,
+          7,
+          2,
+          24,
+          9,
+          18,
+          2,
+          13,
+          12,
+          13,
+          2,
+          13,
+          15,
+          10,
+          16,
+          8,
+          23,
+          11,
+          12,
+          18,
+          11,
+          15,
+          30,
+          23,
+          4
+        ],
+        "placeholders": 43,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "turnId": 1
+    },
+    {
+      "kind": "permission",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          10
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 16128,
+        "contextMax": 1000000,
+        "contextUsed": 16197,
+        "inputTokens": 32639,
+        "outputTokens": 221,
+        "totalTokens": 32860
+      }
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          10
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 2
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "background",
+      "turnId": 2,
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 16384,
+        "contextMax": 1000000,
+        "contextUsed": 16197,
+        "inputTokens": 16506,
+        "outputTokens": 7,
+        "totalTokens": 16513
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          13,
+          19,
+          15,
+          21,
+          18,
+          11,
+          22,
+          1,
+          19,
+          18,
+          25,
+          25,
+          17,
+          17,
+          10,
+          3,
+          26,
+          10,
+          7,
+          2,
+          24,
+          9,
+          18,
+          2,
+          13,
+          12,
+          13,
+          2,
+          13,
+          15,
+          10,
+          16,
+          8,
+          23,
+          11,
+          12,
+          18,
+          11,
+          15,
+          30,
+          23,
+          4
+        ],
+        "placeholders": 43,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          10
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          10
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 2
+    }
+  ]
+}

@@ -18,8 +18,8 @@
         "usage": {
           "apiCalls": 1,
           "cachedInputTokens": 0,
-          "contextMax": 1048576,
-          "contextUsed": 14024,
+          "contextMax": 1000000,
+          "contextUsed": 15140,
           "inputTokens": 0,
           "outputTokens": 0,
           "totalTokens": 0
@@ -48,8 +48,8 @@
       "usage": {
         "apiCalls": 1,
         "cachedInputTokens": 0,
-        "contextMax": 1048576,
-        "contextUsed": 14024,
+        "contextMax": 1000000,
+        "contextUsed": 15140,
         "inputTokens": 0,
         "outputTokens": 0,
         "totalTokens": 0

@@ -1,0 +1,18 @@
+{
+  "description": "omp background: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "19.4.4",
+  "protocolGen": "omp.rpc.v2",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-12-05T12:28:00.808Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "omp.rpc.frame",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  }
+}

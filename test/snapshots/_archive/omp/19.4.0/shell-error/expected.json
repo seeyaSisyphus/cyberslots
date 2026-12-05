@@ -1,0 +1,360 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 1,
+      "permission.resolved": 1,
+      "text.delta": 51,
+      "thinking.delta": 47,
+      "tool.upsert": 5,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 30976,
+          "contextMax": 1048576,
+          "contextUsed": 15603,
+          "inputTokens": 31441,
+          "outputTokens": 248,
+          "totalTokens": 31689
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          5,
+          3,
+          3,
+          4,
+          2,
+          3,
+          2,
+          4,
+          1,
+          6,
+          2,
+          3,
+          6,
+          6,
+          7,
+          4,
+          1,
+          6,
+          14,
+          6,
+          1,
+          2,
+          7,
+          4,
+          3,
+          1,
+          8,
+          4,
+          8,
+          1,
+          4,
+          7,
+          4,
+          4,
+          5,
+          5,
+          5,
+          4,
+          6,
+          8,
+          1,
+          3,
+          4,
+          2,
+          1
+        ],
+        "placeholders": 47,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "failed",
+      "text": {
+        "lengths": [
+          88
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          73
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "execute",
+      "toolName": "bash",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "Approve",
+      "answeredOptionIds": null,
+      "isQuestion": false,
+      "kind": "permission",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          1,
+          4,
+          4,
+          4,
+          2,
+          1,
+          8,
+          3,
+          9,
+          3,
+          1,
+          3,
+          4,
+          5,
+          3,
+          1,
+          1,
+          1,
+          1,
+          2,
+          3,
+          5,
+          2,
+          1,
+          3,
+          5,
+          8,
+          3,
+          1,
+          1,
+          3,
+          1,
+          2,
+          4,
+          1,
+          6,
+          2,
+          3,
+          6,
+          6,
+          7,
+          4,
+          1,
+          3,
+          5,
+          5,
+          3,
+          10,
+          1
+        ],
+        "placeholders": 51,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 30976,
+        "contextMax": 1048576,
+        "contextUsed": 15603,
+        "inputTokens": 31441,
+        "outputTokens": 248,
+        "totalTokens": 31689
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          5,
+          3,
+          3,
+          4,
+          2,
+          3,
+          2,
+          4,
+          1,
+          6,
+          2,
+          3,
+          6,
+          6,
+          7,
+          4,
+          1,
+          6,
+          14,
+          6,
+          1,
+          2,
+          7,
+          4,
+          3,
+          1,
+          8,
+          4,
+          8,
+          1,
+          4,
+          7,
+          4,
+          4,
+          5,
+          5,
+          5,
+          4,
+          6,
+          8,
+          1,
+          3,
+          4,
+          2,
+          1
+        ],
+        "placeholders": 47,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "detail": {
+        "lengths": [
+          88
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [],
+      "status": "failed",
+      "title": {
+        "lengths": [
+          73
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "execute",
+      "toolName": "bash",
+      "turnId": 1
+    },
+    {
+      "kind": "permission",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          1,
+          4,
+          4,
+          4,
+          2,
+          1,
+          8,
+          3,
+          9,
+          3,
+          1,
+          3,
+          4,
+          5,
+          3,
+          1,
+          1,
+          1,
+          1,
+          2,
+          3,
+          5,
+          2,
+          1,
+          3,
+          5,
+          8,
+          3,
+          1,
+          1,
+          3,
+          1,
+          2,
+          4,
+          1,
+          6,
+          2,
+          3,
+          6,
+          6,
+          7,
+          4,
+          1,
+          3,
+          5,
+          5,
+          3,
+          10,
+          1
+        ],
+        "placeholders": 51,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    }
+  ],
+  "terminal": {
+    "ends": 1,
+    "openTurns": [],
+    "starts": 1
+  }
+}
