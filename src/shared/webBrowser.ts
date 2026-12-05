@@ -581,6 +581,10 @@ export interface WebNetworkEntry { id: string; method: string; url: string; type
    *  面板据此把跨域 iframe / worker 的请求与页面自身的请求区分开。 */
   sessionId?: string;
   targetKind?: string;
+  /** CDP 发起方类型（parser / script / other 等，B-17）。 */
+  initiatorType?: string;
+  /** CDP 发起方脚本/文档 URL（已脱敏，B-17）。 */
+  initiatorUrl?: string;
   /** 该条目是「一次主帧导航之后的第一条」——面板在其上方画一条导航分隔线
    *  （preserve 开时不清空缓冲，没有这条线两页的请求读不出边界）。 */
   navStart?: boolean }
@@ -783,3 +787,93 @@ export interface WebPermissionAsk {
 
 /** 渲染层答复（webPermissionAnswer）：allow/deny = 仅本次；always-* = 记忆（本对话 × 权限类型；openExternal 为 本对话 × 协议）。 */
 export type WebPermissionDecision = 'allow' | 'deny' | 'always-allow' | 'always-deny';
+
+const NET_SHAPE_KEY_MAX = 24;
+const NET_SHAPE_MAX_KEYS = 8;
+const NET_SHAPE_MAX_LINE = 200;
+
+function netShapeCleanKey(raw: string): string {
+  const k = String(raw ?? '')
+    .replace(/[^\x21-\x7e]/g, '_')
+    .replace(/[{}\[\]"'`:,\\<>#|=&]/g, '_')
+    .trim();
+  if (!k) return '?';
+  return k.length > NET_SHAPE_KEY_MAX ? k.slice(0, NET_SHAPE_KEY_MAX) + '…' : k;
+}
+
+function netShapeDescribe(value: unknown, depth: number, budget: { left: number }): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return `array(${value.length})`;
+  const t = typeof value;
+  if (t === 'string') return 'string';
+  if (t === 'number') return 'number';
+  if (t === 'boolean') return 'boolean';
+  if (t !== 'object') return 'unknown';
+  if (depth >= 1) return 'object';
+  return netShapeObject(value as Record<string, unknown>, depth + 1, budget);
+}
+
+function netShapeObject(obj: Record<string, unknown>, depth: number, budget: { left: number }): string {
+  const entries = Object.entries(obj);
+  const parts: string[] = [];
+  for (const [rawKey, v] of entries) {
+    if (parts.length >= NET_SHAPE_MAX_KEYS || budget.left <= 0) break;
+    const piece = `${netShapeCleanKey(rawKey)}: ${netShapeDescribe(v, depth, budget)}`;
+    budget.left -= piece.length + 2;
+    parts.push(piece);
+  }
+  if (entries.length > parts.length) parts.push('…');
+  return `{${parts.join(', ')}}`;
+}
+
+function netShapeDecodeURIComponentSafe(v: string): string {
+  try {
+    return decodeURIComponent(v.replace(/\+/g, ' '));
+  } catch {
+    return v;
+  }
+}
+
+function netShapeForm(raw: string): string | undefined {
+  if (!/^[^\s{<>]+=[^&]*(&[^\s{<>]+=[^&]*)*$/.test(raw)) return undefined;
+  const parts: string[] = [];
+  for (const pair of raw.split('&')) {
+    if (parts.length >= NET_SHAPE_MAX_KEYS) break;
+    const key = pair.slice(0, pair.indexOf('='));
+    if (!key) continue;
+    parts.push(`${netShapeCleanKey(netShapeDecodeURIComponentSafe(key))}: string`);
+  }
+  if (!parts.length) return undefined;
+  return parts.join(', ');
+}
+
+function netShapeMultipart(raw: string): string {
+  const files = raw.match(/filename=/g)?.length ?? 0;
+  return files > 0 ? `files(${files})` : 'form-data';
+}
+
+/**
+ * 请求/响应体 → 单行结构摘要（只出键名与类型，永不输出值）。`undefined` = 没有可描述的内容。
+ */
+export function shapeOf(raw: string | undefined): string | undefined {
+  const text = (raw ?? '').trim();
+  if (!text) return undefined;
+  if (/^--+[-\w]+/.test(text) && /content-disposition/i.test(text)) return netShapeMultipart(text);
+  const budget = { left: NET_SHAPE_MAX_LINE };
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (Array.isArray(parsed)) return `array(${parsed.length})`;
+      if (parsed && typeof parsed === 'object') {
+        const out = netShapeObject(parsed as Record<string, unknown>, 0, budget);
+        return out.length > NET_SHAPE_MAX_LINE ? out.slice(0, NET_SHAPE_MAX_LINE - 1) + '…' : out;
+      }
+      return 'scalar';
+    } catch {
+      return '(unparsed)';
+    }
+  }
+  const form = netShapeForm(text);
+  if (form) return form;
+  return '(unparsed)';
+}

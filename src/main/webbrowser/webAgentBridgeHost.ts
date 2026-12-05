@@ -9,6 +9,7 @@ import { IPC } from '../../shared/ipc';
 import { cutText } from '../../shared/text';
 import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebTabOwner } from '../../shared/webBrowser';
 import { log } from '../log/logger';
+import { withTimeout } from '../util/async';
 import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
 import { L } from '../i18n';
 import { captureAgentTabImpl, noteAgentScreencastCommand, type AgentCaptureOptions } from './webAgentCapture';
@@ -771,11 +772,11 @@ export class WebAgentBridgeHost {
     return true;
   }
 
-  closeAgentTabs(sessionId: string): void {
+  closeAgentTabs(sessionId: string, opts?: { preserveTabIds?: ReadonlySet<string> }): void {
     const g = this.env.groups.get(sessionId);
     if (!g) return;
     this.lastNewTabFailure.delete(sessionId);
-    const agentTabs = g.tabs.filter((t) => t.owner === 'agent');
+    const agentTabs = g.tabs.filter((t) => t.owner === 'agent' && !opts?.preserveTabIds?.has(t.id));
     let closed = 0;
     for (const tab of agentTabs) {
       if (!g.tabs.includes(tab)) continue;
@@ -876,6 +877,9 @@ export class WebAgentBridgeHost {
         try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
       }
       clearCdp();
+      if (tab.dbg?.isAttached()) {
+        void tab.dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => undefined);
+      }
       return this.isTabVisible(g, tab);
     }
     tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
@@ -934,8 +938,12 @@ export class WebAgentBridgeHost {
         screenWidth: vp.width,
         screenHeight: vp.height,
       }).catch(() => undefined);
-      if (tab.owner === 'agent') {
-        void tab.dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => undefined);
+      if (tab.owner === 'agent' || (vp.pinned && !this.isTabVisible(g, tab))) {
+        void withTimeout(
+          tab.dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }),
+          500,
+          '',
+        ).catch(() => undefined);
       }
     }
   }

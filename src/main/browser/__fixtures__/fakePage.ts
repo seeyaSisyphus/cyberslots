@@ -107,7 +107,7 @@ export class FakeCdpSession implements CdpSessionParity {
 
   constructor(readonly tag: string) {}
 
-  async send(method: string, _params?: unknown): Promise<unknown> {
+  async send(method: string, params?: unknown): Promise<unknown> {
     switch (method) {
       case 'Accessibility.getFullAXTree':
         return {
@@ -149,6 +149,23 @@ export class FakeCdpSession implements CdpSessionParity {
         return { data: Buffer.from('cdp-jpeg-bytes').toString('base64') };
       case 'DOM.resolveNode':
         return { object: { objectId: `obj-${this.tag}` } };
+      case 'Runtime.callFunctionOn': {
+        const decl = String((params as { functionDeclaration?: string } | undefined)?.functionDeclaration ?? '');
+        if (decl.includes('cs-uid-fp')) {
+          return {
+            result: {
+              value: {
+                kind: 'cs-uid-fp',
+                connected: true,
+                tagName: 'button',
+                role: 'button',
+                name: `${this.tag}-btn`,
+              },
+            },
+          };
+        }
+        return {};
+      }
       case 'Target.getTargetInfo':
         return { targetInfo: { targetId: this.tag } };
       default:
@@ -724,6 +741,7 @@ export type CannedCdpMethod =
   | 'Page.getFrameTree'
   | 'Page.captureScreenshot'
   | 'DOM.resolveNode'
+  | 'Runtime.callFunctionOn'
   | 'Target.getTargetInfo';
 
 /** 编译期守卫：罐装方法名拼错 / 上游协议改名 → 本别名报错（typecheck 红）。 */

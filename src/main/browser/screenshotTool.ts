@@ -12,10 +12,21 @@ import type { CDPSession, Page } from "playwright-core";
 import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
 import { freshCaptureDiag, type BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { isPathWithin } from "../util/pathFlavor";
-import { redactUrlForTool } from "../util/urlRedact";
+import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { markSkipErrorEnvProbe, pageEnvironmentNote, probePageEnvironment } from "./pageEnvironment";
 import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
+import {
+  applyStabilizeStyle,
+  computeInlinePreviewSize,
+  INLINE_PREVIEW_MAX_DIM,
+  removeStabilizeStyle,
+  sampleBgraBitmap,
+  waitForFiniteAnimations,
+  type FiniteAnimationWaitResult,
+  type PixelSamplePointResult,
+  type PixelSampleRequest,
+} from "./pixelSample";
 import {
   classifyScreenshotError,
   type CapturedImageResult,
@@ -261,6 +272,37 @@ export function validateTakeScreenshotArgs(args: Record<string, unknown>): strin
   if (args.fromSurface !== undefined && typeof args.fromSurface !== "boolean") {
     return L("fromSurface 需为布尔值", "fromSurface must be a boolean");
   }
+  if (args.scale !== undefined) {
+    if (typeof args.scale !== "number" || !Number.isFinite(args.scale) || args.scale <= 0 || args.scale > 1) {
+      return L("scale 需为 (0, 1] 之间的数字", "scale must be a number in (0, 1]");
+    }
+  }
+  if (args.waitForAnimations !== undefined && typeof args.waitForAnimations !== "boolean") {
+    return L("waitForAnimations 需为布尔值", "waitForAnimations must be a boolean");
+  }
+  if (args.stabilize !== undefined && typeof args.stabilize !== "boolean") {
+    return L("stabilize 需为布尔值", "stabilize must be a boolean");
+  }
+  if (args.samplePoints !== undefined) {
+    if (!Array.isArray(args.samplePoints) || args.samplePoints.length === 0 || args.samplePoints.length > 20) {
+      return L("samplePoints 需为 1-20 个 { x, y } 坐标数组", "samplePoints must be an array of 1-20 { x, y } points");
+    }
+    for (const pt of args.samplePoints) {
+      if (
+        !pt ||
+        typeof pt !== "object" ||
+        Array.isArray(pt) ||
+        typeof (pt as { x?: unknown }).x !== "number" ||
+        !Number.isFinite((pt as { x: number }).x) ||
+        (pt as { x: number }).x < 0 ||
+        typeof (pt as { y?: unknown }).y !== "number" ||
+        !Number.isFinite((pt as { y: number }).y) ||
+        (pt as { y: number }).y < 0
+      ) {
+        return L("samplePoints 每个元素需为非负有限数字 { x, y }", "Each samplePoints entry must have non-negative finite { x, y } numbers");
+      }
+    }
+  }
   return undefined;
 }
 
@@ -269,6 +311,10 @@ export function summarizeTakeScreenshotArgs(args: Record<string, unknown>): stri
   if (typeof args.uid === "number") parts.push(`uid=${args.uid}`);
   if (args.fullPage === true) parts.push("fullPage");
   if (typeof args.format === "string") parts.push(args.format);
+  if (typeof args.scale === "number") parts.push(`scale=${args.scale}`);
+  if (Array.isArray(args.samplePoints) && args.samplePoints.length > 0) {
+    parts.push(`sample=${args.samplePoints.length}`);
+  }
   if (typeof args.filePath === "string" && args.filePath.trim()) {
     parts.push(`file=${pathBaseName(args.filePath.trim())}`);
   }
@@ -292,6 +338,10 @@ export interface TakeScreenshotHost {
   captureDiagnostics?: (ref: PageRef, page: Page) => BuiltinCaptureDiagnostics | undefined;
   decodeImage?: (buf: Buffer) => { width: number; height: number; data?: Uint8Array; bitmap?: Uint8Array };
   encodePng?: (image: { width: number; height: number; bitmap: Buffer }) => Buffer;
+  resizeImage?: (
+    buf: Buffer,
+    opts: { width: number; height: number; format: "png" | "jpeg"; quality?: number },
+  ) => { buffer: Buffer; width: number; height: number; origWidth: number; origHeight: number };
   pageIdOf?: (page: Page) => string | undefined;
 }
 
@@ -705,6 +755,15 @@ export async function runTakeScreenshotTool(
   let captureBeyondViewport =
     typeof args.captureBeyondViewport === "boolean" ? args.captureBeyondViewport : undefined;
   const fromSurface = typeof args.fromSurface === "boolean" ? args.fromSurface : undefined;
+  const requestedScale =
+    typeof args.scale === "number" && Number.isFinite(args.scale) && args.scale > 0 && args.scale <= 1
+      ? args.scale
+      : undefined;
+  const waitAnimations = args.waitForAnimations === true;
+  const stabilize = args.stabilize === true;
+  const samplePoints = Array.isArray(args.samplePoints)
+    ? (args.samplePoints as PixelSampleRequest[])
+    : undefined;
   const beforePageId = h.pageIdOf?.(page);
   const beforeUrl = typeof page.url === "function" ? page.url() : "";
   const builtinTargetId = ref.builtinPageMeta?.get(page)?.targetId;
@@ -729,6 +788,12 @@ export async function runTakeScreenshotTool(
     if (probe.beyondViewport && captureBeyondViewport === undefined) {
       captureBeyondViewport = true;
     }
+  }
+
+  let appliedScaleInCapture = false;
+  if (requestedScale !== undefined && requestedScale < 1 && clip && clip.scale === undefined) {
+    clip = { ...clip, scale: requestedScale };
+    appliedScaleInCapture = true;
   }
 
   let captured: CapturedImageResult | undefined;
@@ -767,6 +832,7 @@ export async function runTakeScreenshotTool(
             targetId: builtinTargetId,
             url: beforeUrl,
             screenshotMode: classifyScreenshotMode(args, diagnostics),
+            fromSurface,
             env: envProbe,
             diag: diagnostics,
           }),
@@ -775,60 +841,185 @@ export async function runTakeScreenshotTool(
       ),
     );
   };
-  try {
-    captured = await captureOnceForTool(h, ref, page, onceOpts);
-  } catch (err) {
-    return buildCaptureFailureResult(err, attemptStartedAt);
+
+  let animWaitResult: FiniteAnimationWaitResult | undefined;
+  if (waitAnimations) {
+    animWaitResult = await waitForFiniteAnimations(page).catch(() => undefined);
   }
-  if (!captured) return screenshotTooLargeResult();
-
-  const targetKey = builtinTargetId ?? beforePageId ?? "page";
+  let stabilizedApplied = false;
+  let diag: BuiltinCaptureDiagnostics | undefined;
+  let screenshotMode!: ReturnType<typeof classifyScreenshotMode>;
+  let env: Awaited<ReturnType<typeof probePageEnvironment>>;
+  let md5 = "";
+  let capturedUrl = "";
+  let isBlankFrame = false;
+  let isStale = false;
   const shouldCheckBlank = !clip && typeof args.uid !== "number";
-  let diag = freshCaptureDiag(h.captureDiagnostics?.(ref, page), attemptStartedAt);
-  let screenshotMode = classifyScreenshotMode(args, diag);
-  let env = await probePageEnvironment(page, { pageId: beforePageId, tabVisible: diag?.tabVisible });
-  let md5 = computeBufferMd5(captured.buffer);
-  let capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : beforeUrl);
-  let isBlankFrame = shouldCheckBlank && isBlankRenderedFrame(h.decodeImage, captured.buffer, env?.bodyTextLength);
-  let isStale = detectStaleScreenshot(ref.lastScreenshotProvenanceRecord, {
-    targetKey,
-    md5,
-    domSignature: env?.domSignature,
-    screenshotMode,
-    format: captured.format,
-  });
+  const targetKey = builtinTargetId ?? beforePageId ?? "page";
 
-  if (isBlankFrame || isStale) {
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    attemptStartedAt = Date.now();
-    let retried: CapturedImageResult | undefined;
+  try {
+    if (stabilize) {
+      stabilizedApplied = await applyStabilizeStyle(page);
+    }
     try {
-      retried = await captureOnceForTool(h, ref, page, onceOpts);
-    } catch (retryErr) {
-      const classified = classifyScreenshotError(retryErr);
-      if (
-        classified.code === "SCREENSHOT_DOCUMENT_CHANGED" ||
-        classified.code === "TARGET_MISMATCH" ||
-        classified.code === "HOST_LOCKED"
-      ) {
-        return buildCaptureFailureResult(retryErr, attemptStartedAt);
+      captured = await captureOnceForTool(h, ref, page, onceOpts);
+    } catch (err) {
+      return buildCaptureFailureResult(err, attemptStartedAt);
+    }
+    if (!captured) return screenshotTooLargeResult();
+
+    diag = freshCaptureDiag(h.captureDiagnostics?.(ref, page), attemptStartedAt);
+    screenshotMode = classifyScreenshotMode(args, diag);
+    env = await probePageEnvironment(page, { pageId: beforePageId, tabVisible: diag?.tabVisible });
+    md5 = computeBufferMd5(captured.buffer);
+    capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : beforeUrl);
+    isBlankFrame = shouldCheckBlank && isBlankRenderedFrame(h.decodeImage, captured.buffer, env?.bodyTextLength);
+    isStale = detectStaleScreenshot(ref.lastScreenshotProvenanceRecord, {
+      targetKey,
+      md5,
+      domSignature: env?.domSignature,
+      screenshotMode,
+      format: captured.format,
+    });
+
+    if (isBlankFrame || isStale) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      attemptStartedAt = Date.now();
+      let retried: CapturedImageResult | undefined;
+      try {
+        retried = await captureOnceForTool(h, ref, page, onceOpts);
+      } catch (retryErr) {
+        const classified = classifyScreenshotError(retryErr);
+        if (
+          classified.code === "SCREENSHOT_DOCUMENT_CHANGED" ||
+          classified.code === "TARGET_MISMATCH" ||
+          classified.code === "HOST_LOCKED"
+        ) {
+          return buildCaptureFailureResult(retryErr, attemptStartedAt);
+        }
+      }
+      if (retried) {
+        captured = retried;
+        diag = freshCaptureDiag(h.captureDiagnostics?.(ref, page), attemptStartedAt);
+        screenshotMode = classifyScreenshotMode(args, diag);
+        env = await probePageEnvironment(page, { pageId: beforePageId, tabVisible: diag?.tabVisible });
+        md5 = computeBufferMd5(captured.buffer);
+        capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : beforeUrl);
+        isBlankFrame = shouldCheckBlank && isBlankRenderedFrame(h.decodeImage, captured.buffer, env?.bodyTextLength);
+        isStale = detectStaleScreenshot(ref.lastScreenshotProvenanceRecord, {
+          targetKey,
+          md5,
+          domSignature: env?.domSignature,
+          screenshotMode,
+          format: captured.format,
+        });
       }
     }
-    if (retried) {
-      captured = retried;
-      diag = freshCaptureDiag(h.captureDiagnostics?.(ref, page), attemptStartedAt);
-      screenshotMode = classifyScreenshotMode(args, diag);
-      env = await probePageEnvironment(page, { pageId: beforePageId, tabVisible: diag?.tabVisible });
-      md5 = computeBufferMd5(captured.buffer);
-      capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : beforeUrl);
-      isBlankFrame = shouldCheckBlank && isBlankRenderedFrame(h.decodeImage, captured.buffer, env?.bodyTextLength);
-      isStale = detectStaleScreenshot(ref.lastScreenshotProvenanceRecord, {
-        targetKey,
-        md5,
-        domSignature: env?.domSignature,
-        screenshotMode,
-        format: captured.format,
-      });
+  } finally {
+    if (stabilizedApplied) {
+      await removeStabilizeStyle(page);
+    }
+  }
+
+  let nativeWidth: number | undefined;
+  let nativeHeight: number | undefined;
+  let pixelSamples: PixelSamplePointResult[] | undefined;
+  if (h.decodeImage && captured.buffer.byteLength > 0) {
+    try {
+      const decodedNative = h.decodeImage(captured.buffer);
+      if (decodedNative.width > 0 && decodedNative.height > 0) {
+        nativeWidth = decodedNative.width;
+        nativeHeight = decodedNative.height;
+      }
+      if (samplePoints?.length) {
+        pixelSamples = sampleBgraBitmap(decodedNative, samplePoints);
+      }
+    } catch (err) {
+      if (samplePoints?.length) {
+        return textResult(
+          JSON.stringify(
+            buildScreenshotErrorPayload({
+              code: "IMAGE_DECODE_FAILED" as never,
+              message: err instanceof Error ? err.message : String(err),
+              pageId: beforePageId,
+              targetId: builtinTargetId,
+              url: capturedUrl,
+              screenshotMode,
+              fromSurface,
+              env,
+              diag,
+            }),
+          ),
+          true,
+        );
+      }
+    }
+  } else if (samplePoints?.length) {
+    return textResult(
+      JSON.stringify({
+        errorCode: "IMAGE_DECODE_FAILED",
+        ...(beforePageId ? { pageId: beforePageId } : {}),
+        error: L("当前环境缺少图像解码器，无法执行 samplePoints 采样", "Image decoder unavailable; cannot evaluate samplePoints"),
+      }),
+      true,
+    );
+  }
+
+  const captureMd5 = md5;
+  const captureFormat = captured.format;
+  const fallbackW = nativeWidth ?? ref.shotClipMap?.shotW ?? ref.shotScale?.shotW;
+  const fallbackH = nativeHeight ?? ref.shotClipMap?.shotH ?? ref.shotScale?.shotH;
+  let finalWidth = fallbackW;
+  let finalHeight = fallbackH;
+  let inlineResized = false;
+
+  if (fallbackW && fallbackH && h.resizeImage) {
+    let targetW = fallbackW;
+    let targetH = fallbackH;
+    if (requestedScale !== undefined && requestedScale < 1 && !appliedScaleInCapture) {
+      targetW = Math.max(1, Math.round(targetW * requestedScale));
+      targetH = Math.max(1, Math.round(targetH * requestedScale));
+    }
+    if (!approvedSavePath) {
+      const capped = computeInlinePreviewSize(targetW, targetH, INLINE_PREVIEW_MAX_DIM);
+      if (capped.resized) {
+        targetW = capped.width;
+        targetH = capped.height;
+      }
+    }
+    if (targetW !== fallbackW || targetH !== fallbackH) {
+      try {
+        const outFormat: "png" | "jpeg" = captured.format === "png" ? "png" : "jpeg";
+        const resized = h.resizeImage(captured.buffer, {
+          width: targetW,
+          height: targetH,
+          format: outFormat,
+          quality,
+        });
+        if (resized.buffer.byteLength > 0 && resized.width > 0 && resized.height > 0) {
+          captured = {
+            ...captured,
+            buffer: resized.buffer,
+            base64: resized.buffer.toString("base64"),
+            format: outFormat,
+            mimeType: outFormat === "png" ? "image/png" : "image/jpeg",
+          };
+          md5 = computeBufferMd5(resized.buffer);
+          nativeWidth = resized.origWidth || fallbackW;
+          nativeHeight = resized.origHeight || fallbackH;
+          finalWidth = resized.width;
+          finalHeight = resized.height;
+          inlineResized = true;
+          if (ref.shotScale) {
+            ref.shotScale = { ...ref.shotScale, shotW: finalWidth, shotH: finalHeight };
+          }
+          if (ref.shotClipMap) {
+            ref.shotClipMap = { ...ref.shotClipMap, shotW: finalWidth, shotH: finalHeight };
+          }
+        }
+      } catch {
+        /* 缩放异常不破坏原截图返回 */
+      }
     }
   }
 
@@ -858,13 +1049,33 @@ export async function runTakeScreenshotTool(
       ...(isBlankFrame ? ["blankFrame=true"] : []),
       ...(blankDocument ? ["blankDocument=true"] : []),
       ...(isStale ? ["stale=true"] : []),
-      `url=${redactUrlForTool(capturedUrl)}`,
+      ...(finalWidth && finalHeight ? [`dimensions=${finalWidth}x${finalHeight}`] : []),
+      ...(inlineResized && nativeWidth && nativeHeight
+        ? [`nativeDimensions=${nativeWidth}x${nativeHeight}`, `inlineScale=${(finalWidth! / nativeWidth).toFixed(4)}`]
+        : []),
+      `url=${sanitizeTargetUrl(capturedUrl)}`,
       `capturedAt=${capturedAt}`,
       "envProbeTiming=after",
       ...(env ? [pageEnvironmentNote(env)] : []),
     ];
     return evidenceParts.join(" ");
   };
+  const extraMetadataLines = [
+    ...(finalWidth && finalHeight
+      ? [
+          inlineResized && nativeWidth && nativeHeight
+            ? `[dimensions] ${finalWidth}x${finalHeight} (native ${nativeWidth}x${nativeHeight})`
+            : `[dimensions] ${finalWidth}x${finalHeight}`,
+        ]
+      : []),
+    ...(animWaitResult
+      ? [
+          `[animations] waitedMs=${animWaitResult.waitedMs} settled=${animWaitResult.settled} remainingFinite=${animWaitResult.remainingFinite} skippedInfinite=${animWaitResult.skippedInfinite}`,
+        ]
+      : []),
+    ...(pixelSamples ? [`[pixelSamples] ${JSON.stringify(pixelSamples)}`] : []),
+  ];
+  const extraBlock = extraMetadataLines.length > 0 ? `\n${extraMetadataLines.join("\n")}` : "";
   const fallbackWarnPrefix = diag?.fallbackToViewportClip
     ? L(
         "[警告：整页合成失败，已返回视口内截图] ",
@@ -947,11 +1158,11 @@ export async function runTakeScreenshotTool(
     writeAtomicBinary(approvedSavePath, writeBuf);
     ref.lastScreenshotProvenanceRecord = {
       targetKey,
-      // 保留原始采集帧的 md5 与 format，避免转存 .png 后下次采得同类 JPEG 帧无法命中 stale 判定
-      md5,
+      // 保留原始采集帧的 md5 与 format，避免缩放或转存 .png/.webp 后下次采得原始帧无法命中 stale 判定
+      md5: captureMd5,
       domSignature: env?.domSignature,
       screenshotMode,
-      format: captured.format,
+      format: captureFormat,
       url: capturedUrl,
       capturedAt,
     };
@@ -996,7 +1207,7 @@ export async function runTakeScreenshotTool(
               `[screenshot] 已保存截图 [${writeFormat}, ${writeBuf.byteLength} bytes] 至 ${approvedSavePath}`,
               `[screenshot] Saved screenshot [${writeFormat}, ${writeBuf.byteLength} bytes] to ${approvedSavePath}`,
             );
-    return textResult(`${fallbackWarnPrefix}${note}\n${buildEvidence(finalMd5)}`);
+    return textResult(`${fallbackWarnPrefix}${note}\n${buildEvidence(finalMd5)}${extraBlock}`);
   }
 
   if (captured.base64.length > h.maxInlineChars) {
@@ -1005,10 +1216,10 @@ export async function runTakeScreenshotTool(
 
   ref.lastScreenshotProvenanceRecord = {
     targetKey,
-    md5,
+    md5: captureMd5,
     domSignature: env?.domSignature,
     screenshotMode,
-    format: captured.format,
+    format: captureFormat,
     url: capturedUrl,
     capturedAt,
   };
@@ -1063,7 +1274,7 @@ export async function runTakeScreenshotTool(
   return {
     content: [
       { type: "image", data: captured.base64, mimeType: captured.mimeType },
-      { type: "text", text: `${fallbackWarnPrefix}${note}\n${buildEvidence(md5)}` },
+      { type: "text", text: `${fallbackWarnPrefix}${note}\n${buildEvidence(md5)}${extraBlock}` },
     ],
   };
 }

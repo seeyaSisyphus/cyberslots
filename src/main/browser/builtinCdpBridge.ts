@@ -151,20 +151,18 @@ function benignNavigationCdpError(err: unknown): string | undefined {
   return undefined;
 }
 
-/** 工具级预算（BrowserService 的 TOOL_TIMEOUT_MS = 30s）：单条 CDP 命令不得比工具本身活得久。 */
-const TOOL_BUDGET_MS = 30_000;
 const RPC_TIMEOUT_DEFAULT_MS = 10_000;
 
 /**
  * 单命令超时表（表驱动，禁止在调用点硬编码 10s）：值 = 该命令允许的在途上限。
- * - Runtime.*：工具预算 + 5s（BrowserService 的 evaluate/uid 动作整段 ≤30s）；
+ * - Runtime.*：125s（覆盖 `evaluate_script` 上限 120s + 5s 余量，B-10）；
  * - 截图：走桥内目标页帧采集，20s（受管模式最小化挂起的历史实测）；
  * - 导航 / 大页文档：15s；
  * - 其余：默认 10s。
  */
 const RPC_TIMEOUT_MS: Record<string, number> = {
-  'Runtime.callFunctionOn': TOOL_BUDGET_MS + 5_000,
-  'Runtime.evaluate': TOOL_BUDGET_MS + 5_000,
+  'Runtime.callFunctionOn': 125_000,
+  'Runtime.evaluate': 125_000,
   'Page.captureScreenshot': 20_000,
   'Page.navigate': 15_000,
   'Page.reload': 15_000,

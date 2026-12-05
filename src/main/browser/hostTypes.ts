@@ -78,8 +78,8 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   ): Promise<{ targetId: string; tabId: string } | null>;
   /** 关闭指定 agent tab（只允许 owner='agent'）。 */
   agentCloseTab(sessionId: string, tabId: string): Promise<boolean>;
-  /** 关闭该会话全部 agent tab（releaseSession / 回合结束调用）。 */
-  closeAgentTabs(sessionId: string): void;
+  /** 关闭该会话全部 agent tab（releaseSession / 回合结束调用；keepAliveTabs 可在 turnEnded 时豁免）。 */
+  closeAgentTabs(sessionId: string, opts?: { preserveTabIds?: ReadonlySet<string> }): void;
   /** 后台 tab 保活降级：把未挂载 WCV 挂到零 bounds 视口区。 */
   agentMountZeroBounds(sessionId: string, tabId: string): void;
   /** 给后台 agent tab 设虚拟布局视口（WCV 仍 0×0 不可见；页面需已有已提交文档）。 */

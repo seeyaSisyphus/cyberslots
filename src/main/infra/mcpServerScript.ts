@@ -21,9 +21,9 @@
 import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
 import { L } from '../i18n';
 
-/** tools/call 转发超时（主进程最坏路径 = 审批 120s + 工具 30s；留 30s 余量，
- *  防引擎侧无限挂起）。 */
-export const MCP_SCRIPT_TIMEOUT_MS = 180_000;
+/** tools/call 转发超时（主进程最坏路径 = 审批 120s + evaluate_script 最长 120s + 30s 余量；
+ *  防引擎侧无限挂起，B-10）。 */
+export const MCP_SCRIPT_TIMEOUT_MS = 270_000;
 /** codex 的完整工具清单文件路径 env 键：生产者与生成脚本共用，禁止两侧各写字面量。 */
 export const MCP_MANIFEST_FILE_ENV = 'CYBERSLOTS_MCP_MANIFEST_FILE';
 
@@ -159,7 +159,7 @@ async function callTool(name, args) {
         'x-cyberslots-client': 'mcp-stdio pid=' + process.pid,
       },
       body: JSON.stringify({ sessionId: SESSION_ID, callId: globalThis.crypto?.randomUUID?.(), name, args: args || {} }),
-      // 主进程最坏路径（如 审批 120s + 工具 30s）；按域配置并留余量，防引擎侧无限挂起。
+      // 主进程最坏路径（审批 120s + evaluate_script 最长 120s + 30s 余量）；按域配置并留余量，防引擎侧无限挂起。
       signal: AbortSignal.timeout(${cfg.callTimeoutMs ?? MCP_SCRIPT_TIMEOUT_MS}),
     });
     text = await res.text();

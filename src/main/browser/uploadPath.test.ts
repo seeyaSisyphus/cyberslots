@@ -21,7 +21,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import type { FsGuardRule } from "@shared/types";
 
-import { admitUploadPath, uploadDeniedText } from "./uploadPath";
+import { admitAuthorizedScriptFile, admitUploadPath, readAuthorizedScriptFile, uploadDeniedText } from "./uploadPath";
 import type { UploadDenyReason } from "./uploadPath";
 
 const created: string[] = [];
@@ -249,5 +249,59 @@ describe("uploadDeniedText（路径无关文案，细分码只进日志）", () 
       expect(text).not.toMatch(/[\\/]/);
     }
     expect(new Set(texts).size).toBe(reasons.length);
+  });
+});
+
+describe("readAuthorizedScriptFile（initScriptPath / scriptPath 安全读取）", () => {
+  it("允许读取授权目录内的脚本并拒绝越界、符号链接与超大脚本", () => {
+    const root = tmpDir("script-ws");
+    const outside = tmpDir("script-out");
+    const okFile = join(root, "helper.js");
+    writeFileSync(okFile, "console.log('ok');", "utf8");
+    const outFile = join(outside, "evil.js");
+    writeFileSync(outFile, "console.log('evil');", "utf8");
+    const symFile = join(root, "link.js");
+    symlinkSync(okFile, symFile);
+    const bigFile = join(root, "huge.js");
+    writeFileSync(bigFile, "x".repeat(256), "utf8");
+
+    expect(
+      readAuthorizedScriptFile(okFile, { roots: [root], maxBytes: 128, label: "scriptPath" }),
+    ).toEqual({
+      ok: true,
+      text: "console.log('ok');",
+      realPath: okFile,
+    });
+
+    const deniedOutside = readAuthorizedScriptFile(outFile, {
+      roots: [root],
+      maxBytes: 128,
+      label: "scriptPath",
+    });
+    expect(deniedOutside.ok).toBe(false);
+    if (!deniedOutside.ok) expect(deniedOutside.error).not.toContain(outside);
+
+    const deniedSym = readAuthorizedScriptFile(symFile, {
+      roots: [root],
+      maxBytes: 128,
+      label: "scriptPath",
+    });
+    expect(deniedSym.ok).toBe(false);
+
+    const deniedBig = readAuthorizedScriptFile(bigFile, {
+      roots: [root],
+      maxBytes: 128,
+      label: "scriptPath",
+    });
+    expect(deniedBig.ok).toBe(false);
+    if (!deniedBig.ok) expect(deniedBig.error).toContain("128");
+
+    // Minor #2: admitAuthorizedScriptFile 只核验路径与大小，不读取正文；越界/过大拒绝
+    expect(admitAuthorizedScriptFile(okFile, { roots: [root], maxBytes: 128, label: "scriptPath" })).toEqual({
+      ok: true,
+      realPath: okFile,
+    });
+    expect(admitAuthorizedScriptFile(outFile, { roots: [root], maxBytes: 128, label: "scriptPath" }).ok).toBe(false);
+    expect(admitAuthorizedScriptFile(bigFile, { roots: [root], maxBytes: 128, label: "scriptPath" }).ok).toBe(false);
   });
 });

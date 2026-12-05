@@ -8,17 +8,21 @@
 
 import type { Page } from "playwright-core";
 
-/** DOM 信息缓存项：backendNodeId → 所属 frameId / loaderId + 是否 password 输入。 */
+/** DOM 信息缓存项：backendNodeId → 所属 frameId / loaderId + 是否 password 输入及控件特征。 */
 export interface DomInfoEntry {
   loaderId?: string;
   frameId?: string;
   password: boolean;
+  tagName?: string;
+  inputType?: string;
+  ariaHidden?: boolean;
 }
 
 /** CDP Accessibility.AXNode 的最小线型（只取用到的字段）。 */
 export interface AxNodeWire {
   nodeId: string;
   ignored?: boolean;
+  ignoredReasons?: Array<{ name: string; value?: { value?: unknown } }>;
   role?: { value?: unknown };
   name?: { value?: unknown };
   value?: { value?: unknown };
@@ -57,8 +61,10 @@ export function collectFrameLoaders(
   tree: FrameTreeWire,
   out = new Map<string, string>(),
 ): Map<string, string> {
-  out.set(tree.frame.id, tree.frame.loaderId);
-  for (const c of tree.childFrames ?? []) collectFrameLoaders(c, out);
+  if (tree?.frame?.id && tree.frame.loaderId) {
+    out.set(tree.frame.id, tree.frame.loaderId);
+  }
+  for (const c of tree?.childFrames ?? []) collectFrameLoaders(c, out);
   return out;
 }
 
@@ -73,19 +79,36 @@ export function collectFrameParents(
   return out;
 }
 
+export function extractDomNodeTraits(
+  node: { nodeName?: string; attributes?: string[] } | undefined,
+): { tagName?: string; inputType?: string; ariaHidden?: boolean; password: boolean } {
+  if (!node) return { password: false };
+  const rawName = (node.nodeName ?? "").toLowerCase();
+  const tagName = rawName && !rawName.startsWith("#") ? rawName : undefined;
+  let inputType: string | undefined;
+  let ariaHidden: boolean | undefined;
+  const attrs = node.attributes;
+  if (attrs) {
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      const k = attrs[i]?.toLowerCase();
+      const v = attrs[i + 1]?.toLowerCase();
+      if (k === "type" && tagName === "input") inputType = v || "text";
+      else if (k === "aria-hidden" && v === "true") ariaHidden = true;
+    }
+  }
+  const password = tagName === "input" && inputType === "password";
+  return {
+    ...(tagName ? { tagName } : {}),
+    ...(inputType ? { inputType } : {}),
+    ...(ariaHidden ? { ariaHidden } : {}),
+    password,
+  };
+}
+
 export function isPasswordDomNode(
   node: { nodeName?: string; attributes?: string[] } | undefined,
 ): boolean {
-  if (!node || (node.nodeName ?? "").toUpperCase() !== "INPUT" || !node.attributes) return false;
-  for (let i = 0; i + 1 < node.attributes.length; i += 2) {
-    if (
-      node.attributes[i]?.toLowerCase() === "type" &&
-      node.attributes[i + 1]?.toLowerCase() === "password"
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return extractDomNodeTraits(node).password;
 }
 
 /** frame 树 loader 签名：frameId+loaderId 全量排序拼串 —— iframe 加载/主帧导航都会变。 */
@@ -116,11 +139,11 @@ export function collectDomInfo(
     loader = loaderByFrame.get(node.frameId);
     frameId = node.frameId;
   }
-  const password = isPasswordDomNode(node);
+  const traits = extractDomNodeTraits(node);
   out.set(node.backendNodeId, {
     loaderId: loader,
     ...(frameId ? { frameId } : {}),
-    password,
+    ...traits,
   });
   for (const c of node.children ?? [])
     collectDomInfo(c, loader, loaderByFrame, out, frameId);
@@ -209,4 +232,24 @@ export function inspectOriginChanged(
     (hasUrl && curPageOrigin !== pageOriginBefore) ||
     (!!pageOriginBefore && pageOriginBefore !== "about:blank" && snapOrigin !== pageOriginBefore)
   );
+}
+
+/** 解析 `${loaderId}_${backendNodeId}` 或跨帧 `${frameId}@${loaderId}_${backendNodeId}`。 */
+export function parseUidKey(key: string): {
+  frameId?: string;
+  loaderId: string;
+  backendNodeId: number;
+} {
+  const sep = key.lastIndexOf("_");
+  const prefix = sep >= 0 ? key.slice(0, sep) : "";
+  const backendNodeId = Number(sep >= 0 ? key.slice(sep + 1) : key);
+  const at = prefix.indexOf("@");
+  if (at >= 0) {
+    return {
+      frameId: prefix.slice(0, at) || undefined,
+      loaderId: prefix.slice(at + 1),
+      backendNodeId,
+    };
+  }
+  return { loaderId: prefix, backendNodeId };
 }

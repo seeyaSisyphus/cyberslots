@@ -19,6 +19,7 @@ import {
   isBlankPage,
   loaderSignature,
   numArg,
+  type DomInfoEntry,
   type DomNodeWire,
 } from './snapshotWire';
 
@@ -46,8 +47,8 @@ describe('snapshotWire · AX/DOM 线型折算', () => {
     expect(loaderSignature(loaders)).toBe('F1:L1|F2:L2|F3:L3');
   });
 
-  it('collectDomInfo：文档节点 frameId 折算 loaderId、子节点继承、password 标记', () => {
-    const out = new Map<number, { loaderId?: string; frameId?: string; password: boolean }>();
+  it('collectDomInfo：文档节点 frameId 折算 loaderId、子节点继承、password 与标签特征标记', () => {
+    const out = new Map<number, DomInfoEntry>();
     const root: DomNodeWire = {
       nodeName: '#document',
       backendNodeId: 1,
@@ -67,9 +68,15 @@ describe('snapshotWire · AX/DOM 线型折算', () => {
     };
     collectDomInfo(root, 'FALLBACK', new Map([['F1', 'L1']]), out);
     expect(out.get(1)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false });
-    expect(out.get(2)).toEqual({ loaderId: 'L1', frameId: 'F1', password: true });
-    expect(out.get(3)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false });
-    expect(out.get(4)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false });
+    expect(out.get(2)).toEqual({
+      loaderId: 'L1',
+      frameId: 'F1',
+      password: true,
+      tagName: 'input',
+      inputType: 'password',
+    });
+    expect(out.get(3)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false, tagName: 'div' });
+    expect(out.get(4)).toEqual({ loaderId: 'L1', frameId: 'F1', password: false, tagName: 'span' });
   });
 
   it('isBlankPage：空白页/newtab 命中，普通 URL 不命中', () => {

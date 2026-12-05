@@ -284,6 +284,19 @@ export function approvalSummary(
   args: Record<string, unknown>,
 ): string {
   if (tool !== "upload_file") return summarizeArgs(tool, args);
+  if (args.clear === true) {
+    return L(
+      `清空上传文件 → ${formatTarget(args)}`,
+      `Clear uploaded files -> ${formatTarget(args)}`,
+    );
+  }
+  if (typeof args.contentBase64 === "string") {
+    const inlineName = typeof args.fileName === "string" && args.fileName ? pathBaseName(args.fileName) : L("(无文件名)", "(no fileName)");
+    return L(
+      `上传内联文件 ${inlineName}（${args.contentBase64.length} base64 字符）→ ${formatTarget(args)}`,
+      `Upload inline file ${inlineName} (${args.contentBase64.length} base64 chars) -> ${formatTarget(args)}`,
+    );
+  }
   const rawPath = typeof args.path === "string" ? args.path : "";
   const name = rawPath ? pathBaseName(rawPath) : L("(无路径)", "(no path)");
   return L(

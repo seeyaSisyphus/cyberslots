@@ -16,6 +16,13 @@ import { cutText } from '@shared/text';
 
 // ---------------------------------------------------------- uid 注册表
 
+export interface UidFingerprint {
+  role: string;
+  tagName?: string;
+  name?: string;
+  inputType?: string;
+}
+
 /**
  * uid ↔ `${loaderId}_${backendNodeId}` 双向注册表：
  * 同一节点跨快照复用同一 uid（getOrAssign）；每轮快照以「本轮全量遍历到的
@@ -24,6 +31,7 @@ import { cutText } from '@shared/text';
 export class UidRegistry {
   private keyToUid = new Map<string, number>();
   private uidToKey = new Map<number, string>();
+  private fingerprints = new Map<number, UidFingerprint>();
   private next = 1;
 
   getOrAssign(key: string): number {
@@ -39,6 +47,14 @@ export class UidRegistry {
     return this.uidToKey.get(uid);
   }
 
+  setFingerprint(uid: number, fp: UidFingerprint): void {
+    this.fingerprints.set(uid, fp);
+  }
+
+  fingerprintOf(uid: number): UidFingerprint | undefined {
+    return this.fingerprints.get(uid);
+  }
+
   /** 清理本轮快照中未出现的节点（每轮快照一次）；返回清理条数。 */
   prune(seen: Set<string>): number {
     let removed = 0;
@@ -46,6 +62,7 @@ export class UidRegistry {
       if (seen.has(key)) continue;
       this.keyToUid.delete(key);
       this.uidToKey.delete(uid);
+      this.fingerprints.delete(uid);
       removed++;
     }
     return removed;
@@ -54,6 +71,7 @@ export class UidRegistry {
   clear(): void {
     this.keyToUid.clear();
     this.uidToKey.clear();
+    this.fingerprints.clear();
   }
 
   get size(): number {
@@ -107,11 +125,20 @@ export const ATTR_WHITELIST = new Set([
   'readonly', 'focused', 'focusable', 'level', 'autocomplete', 'placeholder',
   'valuemin', 'valuemax', 'valuetext', 'orientation', 'modal', 'current',
   'haspopup', 'invalid', 'multiselectable', 'description', 'roledescription',
+  'ariaHidden', 'controls',
 ]);
 
-/** interestingOnly 判定：非容器角色 +（有名 / 交互角色 / 有状态属性）。 */
+const INTERACTIVE_ARIA_ATTRS = ['expanded', 'checked', 'selected', 'pressed', 'haspopup', 'controls'];
+
+/** interestingOnly 判定：非容器角色 +（有名 / 交互角色 / 有状态属性），容器角色带交互 ARIA/value 时也保留。 */
 export function isInteresting(node: SnapNode): boolean {
-  if (IGNORED_ROLES.has(node.role)) return false;
+  if (IGNORED_ROLES.has(node.role)) {
+    if (node.value !== undefined && node.value !== '') return true;
+    return INTERACTIVE_ARIA_ATTRS.some((k) => {
+      const v = node.attrs[k];
+      return v !== undefined && v !== false && v !== '';
+    });
+  }
   if (INTERACTIVE_ROLES.has(node.role)) return true;
   if (node.name.trim().length > 0) return true;
   return Object.values(node.attrs).some((v) => v !== false && v !== '');
@@ -142,6 +169,8 @@ export interface RenderOptions {
   offset?: number;
   /** 内部完整检索底稿字符上限（供 find 命中截断区域之后的节点）。 */
   fullMaxChars?: number;
+  /** 显式附带空输入值（value=""，password 除外）。 */
+  includeValues?: boolean;
 }
 
 const TEXT_PRUNABLE_PARENT_ROLES = new Set([
@@ -244,7 +273,7 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
         lineCapHit = true;
         return;
       }
-      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars, opts.showBoxes === true)}`;
+      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars, opts.showBoxes === true, opts.includeValues === true)}`;
       allLines.push(line);
       nextLevel = level + 1;
     }
@@ -324,19 +353,24 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
   };
 }
 
+const EMPTY_VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
+
 /** 单行格式：`uid=N role "name" value="..." attr=...`（属性白名单 + 单值截断）。 */
 function formatLine(
   node: SnapNode,
   registry: UidRegistry,
   valueMaxChars: number,
   showBoxes = false,
+  includeValues = false,
 ): string {
   const parts: string[] = [];
   if (node.key) parts.push(`uid=${registry.getOrAssign(node.key)}`);
   parts.push(node.role || 'node');
   if (node.name) parts.push(`"${escapeStr(truncateValue(node.name, valueMaxChars * 2))}"`);
-  if (node.value !== undefined && node.value !== '') {
+  if (!node.sensitive && node.value !== undefined && (node.value !== '' || includeValues)) {
     parts.push(`value="${escapeStr(truncateValue(node.value, valueMaxChars))}"`);
+  } else if (includeValues && !node.sensitive && node.value === undefined && EMPTY_VALUE_ROLES.has(node.role)) {
+    parts.push('value=""');
   }
   for (const [k, v] of Object.entries(node.attrs)) {
     if (!ATTR_WHITELIST.has(k)) continue;

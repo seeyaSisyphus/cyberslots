@@ -1,8 +1,10 @@
 /** 核心内置工具的静态 Schema 与审计面摘要（参数校验统一收口在 policyValidation.ts）。 */
 
+import { pathBaseName } from "@shared/remote";
 import type { BrowserToolTier } from "@shared/types";
 import { truncate } from "@shared/text";
 
+import { SOURCE_FILTER_VALUES } from "./consoleSourceKind";
 import { BUDGET } from "./budget";
 import {
   MOCK_ABORT_REASONS,
@@ -28,18 +30,23 @@ export const INCLUDE_SNAPSHOT_PROP = {
     { type: "boolean" },
     { type: "string", enum: ["diff"] },
   ],
-  description: "Snapshot: true | 'diff' | false (default).",
+  description: "Snapshot: true|'diff'|false.",
 } as const;
 
 export const INCLUDE_PREVIOUS_DOCUMENT_PROP = {
   type: "boolean",
-  description: "Include prior-doc history (default false).",
+  description: "Include prior doc.",
+} as const;
+
+/** pageId 守卫可选参数（非切页工具共用：传入则与当前活动页比对，防跨页串台）。 */
+export const PAGE_ID_GUARD_PROP = {
+  type: "string",
 } as const;
 
 /** uid 可选参数（click/fill/fill_form 共用：snapshot 分配的元素编号，优先于 selector）。 */
 export const UID_PROP = {
   type: "number",
-  description: "Snapshot element uid (preferred).",
+  description: "Element uid.",
 } as const;
 
 const HEADER_MAP_SCHEMA = {
@@ -61,27 +68,34 @@ export const DIALOG_ACTION_PROPS = {
   dialogAction: {
     type: "string",
     enum: ["accept", "dismiss"],
-    description: "Inline JS dialog action.",
   },
   dialogPromptText: {
     type: "string",
-    description: "Prompt text if dialogAction='accept'.",
   },
 } as const;
+
+const SOURCE_FILTER_PROP = {
+  type: "string",
+  enum: [...SOURCE_FILTER_VALUES],
+  description: "Source filter.",
+};
 
 export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "navigate_page",
     tier: "navigate",
-    description: "Navigate tab to URL or inject static HTML harness via html.",
+    description: "Navigate CURRENT tab in place (use new_page to keep existing), or inject static HTML.",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "http(s)/about:blank/data:text/html URL (optional with html)." },
+        pageId: PAGE_ID_GUARD_PROP,
+        url: { type: "string", description: "http(s)/about:blank/data:text/html." },
         html: STATIC_HTML_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        ignoreCache: { type: "boolean", description: "Bypass cache." },
-        initScript: { type: "string", description: "One-shot JS before this nav." },
+        ignoreCache: { type: "boolean" },
+        initScript: { type: "string" },
+        initScriptPath: { type: "string" },
+        persistInitScript: { type: "boolean" },
         ...DIALOG_ACTION_PROPS,
       },
       anyOf: [{ required: ["url"] }, { required: ["html"] }],
@@ -91,27 +105,29 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "snapshot",
     tier: "read",
     description:
-      'AX snapshot (`uid=N role "name"`), 40k chars (max 120k); supports offset/maxChars/target/boxes; find searches full tree.',
+      'AX snapshot (`uid=N role "name"`), 40k chars (max 120k); find searches full tree.',
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         depth: { type: "number" },
         target: { type: "number" },
-        offset: { type: "integer", minimum: 0, description: "Line offset." },
-        maxChars: { type: "integer", minimum: 1000, maximum: 120000, description: "Max chars (1000-120000)." },
+        offset: { type: "integer", minimum: 0 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 120000 },
         interestingOnly: { type: "boolean", description: "Omit empty containers (default true)." },
-        boxes: { type: "boolean", description: "Per-uid [box=x,y,w,h] + [offscreen]." },
+        boxes: { type: "boolean", description: "Include [box=x,y,w,h]." },
+        includeValues: { type: "boolean" },
       },
     },
   },
   {
     name: "extract_content",
     tier: "read",
-    description:
-      "Extract visible plain text of page or selector (read-tier; >20000 chars saved to file with head excerpt).",
+    description: "Extract visible plain text (>20k spills to file).",
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         selector: { type: "string" },
         maxChars: { type: "number" },
       },
@@ -138,6 +154,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         uid: UID_PROP,
         selector: { type: "string" },
         dblClick: { type: "boolean" },
@@ -153,9 +170,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         uid: UID_PROP,
         selector: { type: "string" },
         value: { type: "string" },
+        trusted: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["value"],
@@ -168,6 +187,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         fields: {
           type: "array",
           description: "Ordered fields.",
@@ -177,10 +197,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
               uid: UID_PROP,
               selector: { type: "string" },
               value: { type: "string" },
+              trusted: { type: "boolean" },
             },
             required: ["value"],
           },
         },
+        trusted: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["fields"],
@@ -193,6 +215,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
         amount: { type: "number" },
         selector: { type: "string" },
@@ -206,13 +229,13 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "go_back",
     tier: "write",
     description: "Navigate back in page history.",
-    inputSchema: { type: "object", properties: { ...DIALOG_ACTION_PROPS } },
+    inputSchema: { type: "object", properties: { pageId: PAGE_ID_GUARD_PROP, ...DIALOG_ACTION_PROPS } },
   },
   {
     name: "go_forward",
     tier: "write",
     description: "Navigate forward in page history.",
-    inputSchema: { type: "object", properties: { ...DIALOG_ACTION_PROPS } },
+    inputSchema: { type: "object", properties: { pageId: PAGE_ID_GUARD_PROP, ...DIALOG_ACTION_PROPS } },
   },
   {
     name: "reload",
@@ -221,9 +244,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        ignoreCache: { type: "boolean", description: "Bypass cache." },
-        initScript: { type: "string", description: "One-shot JS before reload." },
+        ignoreCache: { type: "boolean" },
+        initScript: { type: "string" },
+        initScriptPath: { type: "string" },
+        persistInitScript: { type: "boolean" },
         ...DIALOG_ACTION_PROPS,
       },
     },
@@ -232,17 +258,21 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "new_page",
     tier: "write",
     description:
-      "Open new tab (builtin creates background agent tab unless foreground=true). Supports url, static html, waitUntil, viewport, and isolatedContext.",
+      "Open new tab (builtin background unless foreground=true). Supports html, waitUntil, viewport, isolatedContext.",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "http(s)/about:blank/data:text/html URL." },
+        url: { type: "string" },
         html: STATIC_HTML_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
         foreground: { type: "boolean" },
+        keepAlive: { type: "boolean", description: "Survive turn end." },
+        initScript: { type: "string" },
+        initScriptPath: { type: "string" },
+        persistInitScript: { type: "boolean" },
         isolatedContext: {
           oneOf: [{ type: "boolean" }, { type: "string" }],
-          description: "Isolated context (true = anonymous, string = named).",
+          description: "Isolated context (true or name).",
         },
         width: { type: "integer", minimum: 1, maximum: 4096 },
         height: { type: "integer", minimum: 1, maximum: 4096 },
@@ -270,6 +300,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         width: { type: "integer", minimum: 1, maximum: 4096, description: "CSS width." },
         height: { type: "integer", minimum: 1, maximum: 4096, description: "CSS height." },
         deviceScaleFactor: { type: "number", minimum: 0.25, maximum: 4 },
@@ -294,34 +325,37 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "wait_for",
     tier: "read",
-    description: "Wait for text or selector to reach state (default timeout 10000ms).",
+    description: "Wait for text or selector state (default 10s).",
     inputSchema: {
       type: "object",
       properties: {
-        text: { type: "string", description: "Case-sensitive substring." },
-        selector: { type: "string", description: "CSS selector." },
+        pageId: PAGE_ID_GUARD_PROP,
+        text: { type: "string" },
+        selector: { type: "string" },
         state: {
           type: "string",
           enum: ["attached", "visible", "hidden", "detached", "stable"],
-          description: "Target state (default 'visible'; 'attached' for 0-viewport pages).",
+          description: "Target state (default 'visible').",
         },
-        timeoutMs: { type: "number", description: "Timeout ms (default 10000)." },
+        timeoutMs: { type: "number" },
       },
     },
   },
   {
     name: "click_at",
     tier: "write",
-    description: "Click at coordinates (x/y) or selector + offsetX/offsetY (prefer uid when available).",
+    description: "Click at coordinates (x/y) or selector + offsetX/offsetY.",
     inputSchema: {
       type: "object",
       properties: {
-        x: { type: "number", description: "X coordinate." },
-        y: { type: "number", description: "Y coordinate." },
-        selector: { type: "string", description: "Optional anchor CSS selector." },
-        offsetX: { type: "number", description: "X offset from selector top-left." },
-        offsetY: { type: "number", description: "Y offset from selector top-left." },
+        pageId: PAGE_ID_GUARD_PROP,
+        x: { type: "number" },
+        y: { type: "number" },
+        selector: { type: "string" },
+        offsetX: { type: "number" },
+        offsetY: { type: "number" },
         space: { type: "string", enum: ["shot", "css"], description: "'shot' (default) or 'css'." },
+        expectSelector: { type: "string" },
         dblClick: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -330,17 +364,20 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "hover",
     tier: "read",
-    description: "Hover element (uid/selector) or coordinates without clicking.",
+    description: "Hover element (uid/selector) or coordinates.",
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         uid: UID_PROP,
         selector: { type: "string" },
-        offsetX: { type: "number", description: "X offset (with selector)." },
-        offsetY: { type: "number", description: "Y offset (with selector)." },
-        x: { type: "number", description: "X coordinate." },
-        y: { type: "number", description: "Y coordinate." },
-        space: { type: "string", enum: ["shot", "css"], description: "'shot' (default) or 'css'." },
+        offsetX: { type: "number" },
+        offsetY: { type: "number" },
+        x: { type: "number" },
+        y: { type: "number" },
+        space: { type: "string", enum: ["shot", "css"] },
+        waitMs: { type: "integer", minimum: 0, maximum: 5000 },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
     },
   },
@@ -348,16 +385,24 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "upload_file",
     tier: "write",
     description:
-      "Upload local regular file (no symbolic links) inside session workspace or app downloads dir by uid or selector.",
+      "Upload local regular file (no symbolic links) inside session workspace or downloads dir, inline base64 (<=5MiB), or clear=true on uid/selector.",
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         uid: UID_PROP,
         selector: { type: "string", description: "File input/button CSS selector." },
         path: { type: "string", description: "Absolute path inside session workspace or downloads." },
+        contentBase64: { type: "string", description: "Inline base64 content (<=5MiB; pair with fileName)." },
+        fileName: { type: "string", description: "Safe basename [A-Za-z0-9._-]+ for contentBase64." },
+        clear: { type: "boolean", description: "Clear selected files on file input." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
-      required: ["path"],
+      anyOf: [
+        { required: ["path"] },
+        { required: ["contentBase64", "fileName"] },
+        { required: ["clear"] },
+      ],
     },
   },
   {
@@ -367,6 +412,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         keys: { type: "string", description: "Key or combo." },
       },
       required: ["keys"],
@@ -379,6 +425,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         text: { type: "string", description: "Text to scroll to." },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -393,6 +440,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Format (default jpeg)." },
         quality: { type: "number", description: "Quality 0-100 (jpeg/webp)." },
         fullPage: { type: "boolean", description: "Full page." },
@@ -412,6 +460,21 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         },
         captureBeyondViewport: { type: "boolean", description: "Capture beyond viewport." },
         fromSurface: { type: "boolean", description: "Default true; hidden tabs forbid false." },
+        scale: { type: "number", description: "Downscale factor in (0,1]." },
+        waitForAnimations: { type: "boolean", description: "Wait finite animations before capture." },
+        stabilize: { type: "boolean", description: "Pause CSS animations/carets during capture." },
+        samplePoints: {
+          type: "array",
+          description: "Sample native pixels at image coords [{x,y}].",
+          items: {
+            type: "object",
+            properties: {
+              x: { type: "number" },
+              y: { type: "number" },
+            },
+            required: ["x", "y"],
+          },
+        },
       },
     },
   },
@@ -422,6 +485,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         baselinePath: { type: "string", description: "Baseline image path." },
         filePath: { type: "string" },
         threshold: { type: "number", minimum: 0, maximum: 1, description: "YIQ 0..1 (default 0.1)." },
@@ -474,24 +538,30 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "evaluate_script",
     tier: "write",
     description:
-      "Evaluate JS, or mode:'dom-probe' for read-only DOM/layout JSON diagnostic. Results >4000 chars save to filePath.",
+      "Evaluate JS, or mode:'dom-probe' for DOM/layout diagnostic (>4k spills to file).",
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         mode: {
           type: "string",
           enum: ["dom-probe"],
-          description: "DOM/layout diagnostic (no script/args).",
+          description: "DOM/layout probe.",
         },
-        selector: { type: "string", description: "dom-probe: CSS selector." },
-        maxElements: { type: "integer", minimum: 1, maximum: 200, description: "dom-probe max els (20)." },
-        maxTextChars: { type: "integer", minimum: 40, maximum: 2000, description: "dom-probe max text/el (160)." },
+        selector: { type: "string" },
+        maxElements: { type: "integer", minimum: 1, maximum: 200 },
+        maxTextChars: { type: "integer", minimum: 40, maximum: 2000 },
         script: { type: "string" },
-        allowNavigation: { type: "boolean", description: "Return {navigated:true} on nav." },
-        timeoutMs: { type: "integer", minimum: 1000, maximum: 120000, description: "Timeout ms (30000)." },
+        scriptPath: { type: "string", description: "Authorized JS file path." },
+        frameSelector: { type: "string", description: "Target iframe selector." },
+        afterNavigate: { type: "string", enum: ["return", "wait"], description: "Post-nav handling." },
+        resultOffset: { type: "integer", minimum: 0, description: "Result char offset." },
+        resultLimit: { type: "integer", minimum: 1, maximum: 16000, description: "Max slice chars." },
+        allowNavigation: { type: "boolean" },
+        timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
         args: {
           type: "array",
-          description: "Function args; pass { uid } for snapshot DOM element.",
+          description: "Args (primitives or { uid }).",
           items: {
             oneOf: [
               { type: "string" },
@@ -510,7 +580,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         ...DIALOG_ACTION_PROPS,
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
-      anyOf: [{ required: ["script"] }, { required: ["mode"] }],
+      anyOf: [{ required: ["script"] }, { required: ["scriptPath"] }, { required: ["mode"] }],
     },
   },
   {
@@ -520,7 +590,9 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         since: { type: "number", description: "Epoch ms filter." },
+        source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         clear: { type: "boolean", description: "Clear buffer after reading (default false)." },
       },
@@ -533,9 +605,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         since: { type: "number", description: "Epoch ms filter." },
         methodExclude: { type: "array", items: { type: "string" }, description: "Methods to exclude." },
         urlPattern: { type: "string", description: "URL substring/*-wildcard." },
+        source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         clear: { type: "boolean", description: "Clear buffer after reading (default false)." },
       },
@@ -555,16 +629,18 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "get_console",
     tier: "inspect",
-    description: "Read console logs (inspect-tier; masks secrets; oversized results save to file).",
+    description: "Read console logs (inspect-tier; masks secrets).",
     inputSchema: {
       type: "object",
       properties: {
-        limit: { type: "number", description: "Max entries (default 100, max 300)." },
-        since: { type: "number", description: "Epoch ms filter." },
+        pageId: PAGE_ID_GUARD_PROP,
+        limit: { type: "number" },
+        since: { type: "number" },
         level: { type: "string", enum: ["log", "info", "warn", "error", "debug"] },
+        source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        clear: { type: "boolean", description: "Clear after reading (default false)." },
-        resolveSourceMaps: { type: "boolean", description: "Resolve SourceMap v3 frames (default false)." },
+        clear: { type: "boolean" },
+        resolveSourceMaps: { type: "boolean" },
       },
     },
   },
@@ -575,17 +651,25 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
-        limit: { type: "number", description: "Max entries (100/1000)." },
-        since: { type: "number", description: "Epoch ms filter." },
-        method: { type: "string", description: "HTTP method filter." },
-        urlPattern: { type: "string", description: "URL substring/*-wildcard." },
-        resourceTypes: { type: "array", items: { type: "string" }, description: "Types (xhr, fetch, ...)." },
+        pageId: PAGE_ID_GUARD_PROP,
+        limit: { type: "number" },
+        since: { type: "number" },
+        method: { type: "string" },
+        urlPattern: { type: "string" },
+        resourceTypes: { type: "array", items: { type: "string" } },
+        source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
         includeBody: {
           type: "boolean",
-          description: "Include bodies (default false; needs approval/whitelist).",
+          description: "Include bodies (approval/whitelist).",
         },
-        clear: { type: "boolean", description: "Clear after read." },
+        includeShape: {
+          type: "boolean",
+          description: "Key/type shapes only (no raw values; inspect-tier).",
+        },
+        requestId: { type: "string", description: "Filter single request id." },
+        responseFilePath: { type: "string", description: "Authorized path to write response body." },
+        clear: { type: "boolean" },
       },
     },
   },
@@ -597,6 +681,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         storageType: {
           type: "string",
           enum: ["local", "session", "cookies", "indexeddb"],
@@ -684,7 +769,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         unmatchedPolicy: {
           type: "string",
           enum: ["passthrough", "block-writes", "block-api"],
-          description: "Unmatched guard.",
+          description: "Unmatched guard (default 'block-writes' with mocks).",
         },
         waitForHit: { type: "boolean", description: "Wait 1st hit." },
         timeoutMs: { type: "integer", minimum: 1, maximum: 60000, description: "waitForHit ms (10000)." },
@@ -841,6 +926,18 @@ export function summarizeCoreToolArgs(
       return L(`按键 ${k}`, `Press key ${k}`);
     }
     case "upload_file": {
+      if (args.clear === true) {
+        return L(
+          `清空上传文件 → ${formatTarget(args)}`,
+          `Clear uploaded files -> ${formatTarget(args)}`,
+        );
+      }
+      if (typeof args.contentBase64 === "string") {
+        return L(
+          `上传内联文件（${args.contentBase64.length} base64 字符）→ ${formatTarget(args)}`,
+          `Upload inline file (${args.contentBase64.length} base64 chars) -> ${formatTarget(args)}`,
+        );
+      }
       const len = typeof args.path === "string" ? args.path.length : 0;
       return L(
         `上传文件（${len} 字符路径）→ ${formatTarget(args)}`,
@@ -852,6 +949,15 @@ export function summarizeCoreToolArgs(
       return L(`滚动到文本（${len} 字符）`, `Scroll to text (${len} chars)`);
     }
     case "evaluate_script": {
+      if (args.mode === "dom-probe") {
+        return L("页面诊断（dom-probe）", "Inspect page (dom-probe)");
+      }
+      if (typeof args.scriptPath === "string" && args.scriptPath.trim()) {
+        return L(
+          `执行脚本文件（${args.scriptPath.length} 字符路径）`,
+          `Evaluate script file (${args.scriptPath.length}-char path)`,
+        );
+      }
       const len = typeof args.script === "string" ? args.script.length : 0;
       return L(`执行脚本（${len} 字符）`, `Evaluate script (${len} chars)`);
     }
@@ -879,9 +985,19 @@ export function summarizeCoreToolArgs(
         typeof args.limit === "number"
           ? args.limit
           : BUDGET.devtoolsDefaultLimit;
+      const flags = [
+        args.includeBody === true ? (mainLang() === "en" ? "with body" : "含 body") : "",
+        args.includeShape === true ? "shape" : "",
+        typeof args.requestId === "string" && args.requestId.trim() ? `id=${args.requestId.trim()}` : "",
+        typeof args.responseFilePath === "string" && args.responseFilePath.trim()
+          ? `save=${pathBaseName(args.responseFilePath.trim())}`
+          : "",
+      ].filter(Boolean);
+      const zhSuffix = flags.length ? `，${flags.join("，")}` : "";
+      const enSuffix = flags.length ? `, ${flags.join(", ")}` : "";
       return L(
-        `读取 network 缓冲（最近 ${limit} 条${args.includeBody === true ? "，含 body" : ""}）`,
-        `Read network buffer (last ${limit}${args.includeBody === true ? ", with body" : ""})`,
+        `读取 network 缓冲（最近 ${limit} 条${zhSuffix}）`,
+        `Read network buffer (last ${limit}${enSuffix})`,
       );
     }
     case "list_mocks":

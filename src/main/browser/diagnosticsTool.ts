@@ -19,6 +19,7 @@ import { redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
 import { sleep, withTimeout } from "../util/async";
 import type { WebConsoleEntry } from "@shared/webBrowser";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { PageRef } from "./pageRef";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 
@@ -76,6 +77,7 @@ export const GET_ISSUES_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       limit: { type: "integer", minimum: 1, maximum: 200, description: "Max issues (default 50)." },
       code: { type: "string", description: "Issue code filter (e.g. Cookie, CORS, CSP)." },
       clear: { type: "boolean", description: "Clear after reading (default false)." },
@@ -91,6 +93,7 @@ export const MEMORY_SNAPSHOT_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       mode: {
         type: "string",
         enum: ["metrics", "gc", "sampling", "heap"],

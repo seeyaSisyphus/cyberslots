@@ -13,6 +13,7 @@ import {
 } from "./argValidation";
 import {
   MOCK_UNMATCHED_POLICIES,
+  type ExpiredPageMockRecord,
   type MockBlockedRequestRecord,
   type MockMethodMismatchRecord,
   type MockUnmatchedPolicy,
@@ -141,9 +142,12 @@ export interface MockRouteBucket {
   mockResetEpoch?: number;
   droppedPageMockCount?: number;
   droppedPageMockIds?: string[];
+  expiredPageMocks?: ExpiredPageMockRecord[];
   mockUnmatchedPolicy?: MockUnmatchedPolicy;
+  mockUnmatchedPolicyExplicit?: boolean;
   mockMethodMismatches?: MockMethodMismatchRecord[];
   mockBlockedRequests?: MockBlockedRequestRecord[];
+  mockUnmatchedPassthroughCount?: number;
 }
 
 export interface ParsedMockRoute {

@@ -23,6 +23,7 @@ import type { Page } from "playwright-core";
 import { pathBaseName } from "@shared/remote";
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
 import type { PageRef } from "./pageRef";
@@ -97,20 +98,18 @@ export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       format: {
         type: "string",
         enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-        description: "'frames' (JPEGs+manifest), 'png', 'html' (default), 'mjpeg', 'mp4', 'webm'.",
+        description: "Default 'html'.",
       },
-      filePath: {
-        type: "string",
-        description: "Output path inside workspace, downloads, or browser payloads dir.",
-      },
-      maxWidth: { type: "integer", minimum: 160, maximum: 3840, description: "Max width (default 1280)." },
-      maxHeight: { type: "integer", minimum: 120, maximum: 2160, description: "Max height (default 800)." },
-      quality: { type: "integer", minimum: 10, maximum: 100, description: "JPEG quality 10-100 (default 70)." },
-      intervalMs: { type: "integer", minimum: 50, maximum: 5000, description: "Min ms/frame (default 200)." },
-      showOverlay: { type: "boolean", description: "Highlight actions (default true)." },
+      filePath: { type: "string" },
+      maxWidth: { type: "integer", minimum: 160, maximum: 3840 },
+      maxHeight: { type: "integer", minimum: 120, maximum: 2160 },
+      quality: { type: "integer", minimum: 10, maximum: 100 },
+      intervalMs: { type: "integer", minimum: 50, maximum: 5000 },
+      showOverlay: { type: "boolean" },
     },
   },
 };
@@ -123,14 +122,10 @@ export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
-      filePath: {
-        type: "string",
-        description: "Output file/dir inside workspace, downloads, or browser payloads dir.",
-      },
+      filePath: { type: "string" },
       format: {
         type: "string",
         enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-        description: "Override export format.",
       },
     },
   },

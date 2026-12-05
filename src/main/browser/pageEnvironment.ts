@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import type { Page } from "playwright-core";
 
 import { withTimeout } from "../util/async";
-import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
+import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { invokePageFn } from "./pageEval";
 import { isDegradedScreenshotUrl } from "./screenshotProvenance";
 import type { PageToolResult } from "./toolResult";
@@ -18,6 +19,7 @@ export interface PageEnvironment {
   readyState?: string;
   zeroViewport?: boolean;
   url?: string;
+  title?: string;
   pageId?: string;
   navigationId?: number;
   degraded?: boolean;
@@ -58,6 +60,7 @@ export async function probePageEnvironment(
             devicePixelRatio: window.devicePixelRatio,
             readyState: document.readyState,
             url: href,
+            title: docTitle,
             domNodeCount,
             bodyTextLength,
             domSignature: domNodeCount + ":" + bodyTextLength + ":" + docTitle,
@@ -76,7 +79,7 @@ export async function probePageEnvironment(
         : typeof page.url === "function"
           ? page.url()
           : "";
-    const redactedUrl = rawUrl ? redactUrlForTool(rawUrl) : "";
+    const redactedUrl = rawUrl ? sanitizeTargetUrl(rawUrl) : "";
     const degraded = rawUrl ? isDegradedScreenshotUrl(rawUrl) : false;
     const rawSig = typeof value.domSignature === "string" ? value.domSignature : "";
     const cleanSigBase = rawSig ? maskSensitiveInlineText(redactTextUrls(rawSig, "full")) : "";
@@ -98,6 +101,9 @@ export async function probePageEnvironment(
       ...(typeof value.readyState === "string" ? { readyState: value.readyState.slice(0, 32) } : {}),
       ...(innerWidth === 0 || innerHeight === 0 ? { zeroViewport: true } : {}),
       ...(redactedUrl ? { url: redactedUrl } : {}),
+      ...(typeof value.title === "string" && value.title.trim()
+        ? { title: maskSensitiveInlineText(redactTextUrls(value.title.trim(), "full")).slice(0, 60) }
+        : {}),
       ...(opts.pageId ? { pageId: opts.pageId } : {}),
       ...(typeof opts.navigationId === "number" ? { navigationId: opts.navigationId } : {}),
       ...(degraded ? { degraded: true } : {}),
@@ -141,6 +147,7 @@ export function markSkipErrorEnvProbe(result: PageToolResult): PageToolResult {
 
 export interface AppendErrorEnvOptions {
   skip?: boolean;
+  pageId?: string;
 }
 
 export async function appendEnvironmentToErrorResult(
@@ -169,7 +176,7 @@ export async function appendEnvironmentToErrorResult(
       }
     }
   }
-  const env = await probePageEnvironment(page);
+  const env = await probePageEnvironment(page, opts?.pageId ? { pageId: opts.pageId } : 350);
   if (!env) return result;
   let attached = false;
   const content = result.content.map((item) => {

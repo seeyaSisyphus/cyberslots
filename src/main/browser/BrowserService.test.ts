@@ -440,7 +440,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     expect((await p4).isError).toBeUndefined();
   });
 
-  it('auto：get_console 直通；get_storage(values+keys) 仍逐次弹卡；get_network(includeBody) 弹卡且带「本会话允许所有 network」', async () => {
+  it('auto：get_console 直通；get_storage(values+keys) 仍逐次弹卡；get_network(includeBody) 弹卡且带「本会话允许该域 network 正文」', async () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'auto' })) as never);
     const anySvc = svc as unknown as Record<string, unknown>;
@@ -459,7 +459,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     const p2 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
     await waitRequests(send, 2);
     expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
-    expect(requests(send)[1]!.options[1]).toMatchObject({ name: '本会话允许所有 network', kind: 'allow_always' });
+    expect(requests(send)[1]!.options[1]).toMatchObject({ name: '本会话允许该域 network 正文', kind: 'allow_always' });
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
   });
@@ -471,7 +471,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     const page = seedPage(svc, new FakePage('a', { url: 'https://a.example/' }));
     anySvc.captureJpeg = vi.fn(async () => undefined);
 
-    // 首次：弹卡 → 选「本会话允许所有 network」
+    // 首次：弹卡 → 选「本会话允许该域 network 正文」
     const p1 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
     await waitRequests(send, 1);
     expect(requests(send)[0]!.options[1]!.optionId).toBe('allow_session');
@@ -2258,6 +2258,7 @@ describe('Batch 2 — managed 数据工具暴露 / 导航增强 / evaluate_scrip
         send: vi.fn(async (method: string, params?: unknown) => {
           sentCdp.push({ method, params: params as Record<string, unknown> | undefined });
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'init-1' };
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'F1', loaderId: 'L1' } } };
           if (method === 'DOM.resolveNode') return { object: { objectId: 'el-1' } };
           if (method === 'Runtime.callFunctionOn') return { result: { value: 'uid-tag:tail' } };
           if (method === 'Network.getCookies') return { cookies: [{ name: 'sid', value: 'v1' }] };
@@ -2271,7 +2272,6 @@ describe('Batch 2 — managed 数据工具暴露 / 导航增强 / evaluate_scrip
       refFor: (id: string) => { uidRegistry: { getOrAssign: (key: string) => number } };
       watchPage: (sid: string, r: unknown, p: FakePage) => void;
     }).refFor('s1');
-    ref.uidRegistry.getOrAssign('L1_101');
     (svc as unknown as { watchPage: (sid: string, r: unknown, p: FakePage) => void }).watchPage('s1', ref, page);
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
 
@@ -2327,9 +2327,10 @@ describe('Batch 2 — managed 数据工具暴露 / 导航增强 / evaluate_scrip
     expect(sentCdp.some((c) => c.method === 'Network.setCacheDisabled' && c.params?.cacheDisabled === false)).toBe(true);
 
     // evaluate_script(args: [{ uid }])
+    const uid = ref.uidRegistry.getOrAssign('L1_101');
     const ev = await svc.execute('s1', 'evaluate_script', {
       script: '(el, suffix) => `${el.tagName}:${suffix}`',
-      args: [{ uid: 1 }, 'tail'],
+      args: [{ uid }, 'tail'],
     });
     expect(ev.isError).toBeUndefined();
     expect(toolText(ev)).toContain('uid-tag:tail');

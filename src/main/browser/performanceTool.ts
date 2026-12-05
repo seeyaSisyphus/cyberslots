@@ -20,6 +20,7 @@ import { pathBaseName } from "@shared/remote";
 import { withTimeout } from "../util/async";
 import { settleDomQuiet } from "./domQuiet";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
@@ -85,6 +86,7 @@ export const PERFORMANCE_START_TRACE_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       reload: { type: "boolean", description: "Reload after start (default false)." },
       autoStop: { type: "boolean", description: "Settle and stop automatically (default false)." },
       ignoreCache: { type: "boolean", description: "Bypass cache on reload (default false)." },

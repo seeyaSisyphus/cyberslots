@@ -50,10 +50,16 @@ import { BUDGET } from "./budget";
 export const PAYLOAD_KEEP_PER_SESSION = 20;
 
 /** 完整载荷写盘：成功返回绝对路径，失败返回 undefined（调用方回落既有出口）。 */
+export interface PayloadWriteOptions {
+  ext?: "txt" | "json";
+  pageId?: string;
+}
+
 export type PayloadWriter = (
   sessionId: string,
   tool: string,
   text: string,
+  opts?: PayloadWriteOptions,
 ) => string | undefined;
 
 /** 落盘目录（`<userData>/browser-payloads/<sanitize(sessionId)>`；与 SessionManager
@@ -66,7 +72,7 @@ export function payloadDirOf(sessionId: string): string {
   );
 }
 
-function ensureSafePayloadDir(dir: string): string {
+export function ensureSafePayloadDir(dir: string): string {
   const parent = dirname(dir);
   const userDataDir = dirname(parent);
   try {
@@ -113,11 +119,17 @@ export function writePayloadFile(
   sessionId: string,
   tool: string,
   text: string,
+  opts?: PayloadWriteOptions,
 ): string | undefined {
   try {
     const dir = payloadDirOf(sessionId);
     const safeDir = ensureSafePayloadDir(dir);
     const safeTool = String(tool).replace(/[^A-Za-z0-9_-]/g, "_") || "tool";
+    const safePageId =
+      typeof opts?.pageId === "string"
+        ? opts.pageId.trim().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16)
+        : "";
+    const ext = opts?.ext === "json" ? "json" : "txt";
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     let file = "";
     const flags =
@@ -128,7 +140,7 @@ export function writePayloadFile(
     for (let attempt = 0; attempt < 3; attempt++) {
       const candidate = resolve(
         safeDir,
-        `${safeTool}-${stamp}-${randomBytes(16).toString("hex")}.txt`,
+        `${safeTool}${safePageId ? `-${safePageId}` : ""}-${stamp}-${randomBytes(16).toString("hex")}.${ext}`,
       );
       if (!isPathWithin(candidate, safeDir)) {
         throw new Error(L("payload 文件路径越界，拒绝写入", "Payload file path escapes allowed directory; write rejected"));
@@ -189,7 +201,7 @@ export function prunePayloadDir(dir: string): void {
   try {
     const files: Array<{ f: string; mtime: number }> = [];
     for (const f of readdirSync(dir)) {
-      if (!f.endsWith(".txt")) continue;
+      if (!f.endsWith(".txt") && !f.endsWith(".json")) continue;
       try {
         const st = lstatSync(join(dir, f));
         if (st.isSymbolicLink() || !st.isFile()) continue;
@@ -220,6 +232,7 @@ export interface PayloadSpiller {
     tool: string,
     text: string,
     headMaxChars: number,
+    opts?: PayloadWriteOptions,
   ): string | undefined;
 }
 
@@ -228,9 +241,10 @@ export function createPayloadSpiller(
 ): PayloadSpiller {
   const write = deps.write ?? writePayloadFile;
   return {
-    spillPayloadResult(sessionId, tool, text, headMaxChars) {
+    spillPayloadResult(sessionId, tool, text, headMaxChars, opts) {
       if (text.length <= BUDGET.payloadSpillMinChars) return undefined;
-      const file = write(sessionId, tool, text);
+      const hasOpts = Boolean(opts && (opts.ext !== undefined || opts.pageId));
+      const file = hasOpts ? write(sessionId, tool, text, opts) : write(sessionId, tool, text);
       if (!file) return undefined;
       const head = cutText(text, headMaxChars);
       return L(

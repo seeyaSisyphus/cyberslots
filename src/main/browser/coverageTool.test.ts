@@ -3,9 +3,15 @@ import type { CDPSession, Page } from "playwright-core";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  harvestCoverageBeforeSwap,
+  resumePendingCoverageIfSameOrigin,
+  withNavCoverageMigration,
+} from "./coverageMigration";
+import {
   computeCssUsedBytes,
   computeJsUsedBytes,
   disposeCodeCoverage,
+  mergeCarryoverResourcesIntoReport,
   runCodeCoverageTool,
   summarizeCoverageArgs,
   validateCoverageArgs,
@@ -385,5 +391,315 @@ describe("runCodeCoverageTool CDP 全链路", () => {
     expect(serialized).not.toContain("Alice");
     expect(serialized).not.toContain("secret.test");
     expect(serialized).not.toContain("secretpass");
+  });
+
+  it("Major #9/#10：同 URL 区间并集不重复计费、不同源版本独立核算、首段超 limit 全量保留，收割失败与 nav 异常不虚接", async () => {
+    // 1) 同 URL + 同源版本重复执行 [0,60) 不从 60 翻倍为 120；补充 [40,85) 正确并集为 85
+    const seg1 = computeJsUsedBytes([{ ranges: [{ startOffset: 0, endOffset: 60, count: 1 }] }], "a".repeat(100));
+    const seg2Same = computeJsUsedBytes([{ ranges: [{ startOffset: 0, endOffset: 60, count: 1 }] }], "a".repeat(100));
+    const seg2Ext = computeJsUsedBytes([{ ranges: [{ startOffset: 40, endOffset: 85, count: 1 }] }], "a".repeat(100));
+
+    const mergedSame = mergeCarryoverResourcesIntoReport(
+      [
+        {
+          url: "https://cov.example/1",
+          durationMs: 10,
+          resourcesCount: 1,
+          resources: [
+            {
+              type: "js",
+              url: "https://cov.example/app.js",
+              totalBytes: 100,
+              usedBytes: seg1.usedBytes,
+              unusedBytes: 40,
+              usedPct: 60,
+              rangesCount: 1,
+              unit: "utf8-bytes",
+              usedIntervals: seg1.usedIntervals,
+              sourceSig: "sha256:v1",
+            },
+          ],
+        },
+      ],
+      [
+        {
+          type: "js",
+          url: "https://cov.example/app.js",
+          totalBytes: 100,
+          usedBytes: seg2Same.usedBytes,
+          unusedBytes: 40,
+          usedPct: 60,
+          rangesCount: 1,
+          unit: "utf8-bytes",
+          usedIntervals: seg2Same.usedIntervals,
+          sourceSig: "sha256:v1",
+        },
+      ],
+      10,
+    );
+    expect(mergedSame.jsTotals.usedBytes).toBe(60);
+    expect(mergedSame.resources[0]).not.toHaveProperty("usedIntervals");
+    expect(mergedSame.resources[0]).not.toHaveProperty("sourceSig");
+
+    const mergedExt = mergeCarryoverResourcesIntoReport(
+      [
+        {
+          url: "https://cov.example/1",
+          durationMs: 10,
+          resourcesCount: 1,
+          resources: [
+            {
+              type: "js",
+              url: "https://cov.example/app.js",
+              totalBytes: 100,
+              usedBytes: seg1.usedBytes,
+              unusedBytes: 40,
+              usedPct: 60,
+              rangesCount: 1,
+              unit: "utf8-bytes",
+              usedIntervals: seg1.usedIntervals,
+              sourceSig: "sha256:v1",
+            },
+          ],
+        },
+      ],
+      [
+        {
+          type: "js",
+          url: "https://cov.example/app.js",
+          totalBytes: 100,
+          usedBytes: seg2Ext.usedBytes,
+          unusedBytes: 15,
+          usedPct: 85,
+          rangesCount: 1,
+          unit: "utf8-bytes",
+          usedIntervals: seg2Ext.usedIntervals,
+          sourceSig: "sha256:v1",
+        },
+      ],
+      10,
+    );
+    expect(mergedExt.jsTotals.usedBytes).toBe(85);
+
+    // 2) 不同源版本不混算区间
+    const mergedDiffVer = mergeCarryoverResourcesIntoReport(
+      [
+        {
+          url: "https://cov.example/1",
+          durationMs: 10,
+          resourcesCount: 1,
+          resources: [
+            {
+              type: "js",
+              url: "https://cov.example/app.js",
+              totalBytes: 100,
+              usedBytes: 60,
+              unusedBytes: 40,
+              usedPct: 60,
+              rangesCount: 1,
+              unit: "utf8-bytes",
+              usedIntervals: [[0, 60]],
+              sourceSig: "sha256:old",
+            },
+          ],
+        },
+      ],
+      [
+        {
+          type: "js",
+          url: "https://cov.example/app.js",
+          totalBytes: 120,
+          usedBytes: 50,
+          unusedBytes: 70,
+          usedPct: 41.7,
+          rangesCount: 1,
+          unit: "utf8-bytes",
+          usedIntervals: [[0, 50]],
+          sourceSig: "sha256:new",
+        },
+      ],
+      10,
+    );
+    expect(mergedDiffVer.totalResources).toBe(2);
+    expect(mergedDiffVer.jsTotals.files).toBe(2);
+    expect(mergedDiffVer.jsTotals.usedBytes).toBe(110);
+
+    // 3) 首段资源数量大于 stop limit 时，不丢弃超 limit 资源
+    let segIdx = 1;
+    const segCdp = new EventEmitter() as EventEmitter & { send: ReturnType<typeof vi.fn> };
+    segCdp.send = vi.fn(async (method: string) => {
+      if (method === "Profiler.takePreciseCoverage") {
+        if (segIdx === 1) {
+          return {
+            result: Array.from({ length: 5 }, (_, i) => ({
+              scriptId: `f-${i}`,
+              url: `https://cov.example/mod-${i}.js`,
+              functions: [{ ranges: [{ startOffset: 0, endOffset: 100 + i * 20, count: i === 0 ? 0 : 1 }] }],
+            })),
+          };
+        }
+        return {
+          result: [
+            {
+              scriptId: "s-next",
+              url: "https://cov.example/next.js",
+              functions: [{ ranges: [{ startOffset: 0, endOffset: 50, count: 1 }] }],
+            },
+          ],
+        };
+      }
+      if (method === "CSS.stopRuleUsageTracking") return { ruleUsage: [] };
+      return {};
+    });
+    const covPage = { url: () => "https://cov.example/a", isClosed: () => false } as unknown as Page;
+    const covHost: CoverageToolHost = {
+      cdpSession: async () => segCdp as unknown as CDPSession,
+      refreshPageInfo: vi.fn(async () => {}),
+    };
+    const carryRef = makeRef();
+    carryRef.page = covPage;
+    await runCodeCoverageTool(covHost, carryRef, covPage, { action: "start", css: false }, 5000);
+    expect(await harvestCoverageBeforeSwap(carryRef)).toBe(true);
+    expect(carryRef.pendingCoverageMigration?.segments[0]?.resources?.length).toBe(5);
+    segIdx = 2;
+    await resumePendingCoverageIfSameOrigin(covHost, carryRef, covPage);
+    const smallLimitStop = JSON.parse(
+      (
+        (await runCodeCoverageTool(covHost, carryRef, covPage, { action: "stop", limit: 2 }, 5000))
+          .content[0] as { text: string }
+      ).text,
+    ) as { totalResources: number; summary: { js: { files: number } } };
+    expect(smallLimitStop.totalResources).toBe(6);
+    expect(smallLimitStop.summary.js.files).toBe(6);
+
+    // 4) 收割失败 fail-closed 记录 COVERAGE_LOST (swap-harvest-failed) 且返回 false
+    const failHarvestCdp = new EventEmitter() as EventEmitter & { send: ReturnType<typeof vi.fn> };
+    failHarvestCdp.send = vi.fn(async (method: string) => {
+      if (method === "Profiler.takePreciseCoverage") throw new Error("target crashed");
+      return {};
+    });
+    const failRef = makeRef();
+    failRef.page = covPage;
+    await runCodeCoverageTool(
+      { cdpSession: async () => failHarvestCdp as unknown as CDPSession, refreshPageInfo: vi.fn(async () => {}) },
+      failRef,
+      covPage,
+      { action: "start", css: false },
+      5000,
+    );
+    expect(await harvestCoverageBeforeSwap(failRef)).toBe(false);
+    expect(failRef.pendingCoverageMigration).toBeUndefined();
+    expect(failRef.lastCoverageLost?.reason).toBe("swap-harvest-failed");
+
+    // 5) withNavCoverageMigration 导航抛错仍在 finally 中收敛 pending 到 COVERAGE_LOST（若跳到跨源/关页）
+    const navFailRef = makeRef();
+    navFailRef.page = covPage;
+    await runCodeCoverageTool(covHost, navFailRef, covPage, { action: "start", css: false }, 5000);
+    const crossPage = { url: () => "https://other.example/err", isClosed: () => false } as unknown as Page;
+    await expect(
+      withNavCoverageMigration(covHost, navFailRef, covPage, () => crossPage, async () => {
+        throw new Error("nav failed");
+      }),
+    ).rejects.toThrow("nav failed");
+    expect(navFailRef.pendingCoverageMigration).toBeUndefined();
+    expect(navFailRef.lastCoverageLost?.reason).toBe("cross-origin-navigation");
+  });
+
+  it("Major #5 (复核)：同 URL、同长度但 getScriptSource 失败时不得按长度合并跨段覆盖率", async () => {
+    let phase = 1;
+    const cdp = new EventEmitter() as EventEmitter & { send: ReturnType<typeof vi.fn> };
+    cdp.send = vi.fn(async (method: string) => {
+      if (method === "Debugger.getScriptSource") {
+        throw new Error("Script source unavailable");
+      }
+      if (method === "Profiler.takePreciseCoverage") {
+        // 两段同 URL、同 totalBytes=100，但分别命中 [0,40) 与 [50,90) 且源码不可得
+        return {
+          result: [
+            {
+              scriptId: `s-unhashed-${phase}`,
+              url: "https://cov.example/same-len.js",
+              functions: [
+                {
+                  ranges: [
+                    phase === 1
+                      ? { startOffset: 0, endOffset: 40, count: 1 }
+                      : { startOffset: 50, endOffset: 90, count: 1 },
+                    { startOffset: 0, endOffset: 100, count: 0 },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === "CSS.stopRuleUsageTracking") return { ruleUsage: [] };
+      return {};
+    });
+    const page = { url: () => "https://cov.example/app", isClosed: () => false } as unknown as Page;
+    const host: CoverageToolHost = {
+      cdpSession: async () => cdp as unknown as CDPSession,
+      refreshPageInfo: vi.fn(async () => {}),
+    };
+    const ref = makeRef();
+    ref.page = page;
+    await runCodeCoverageTool(host, ref, page, { action: "start", css: false }, 5000);
+    expect(await harvestCoverageBeforeSwap(ref)).toBe(true);
+    phase = 2;
+    await resumePendingCoverageIfSameOrigin(host, ref, page);
+    const report = JSON.parse(
+      ((await runCodeCoverageTool(host, ref, page, { action: "stop" }, 5000)).content[0] as { text: string }).text,
+    ) as {
+      totalResources: number;
+      summary: { js: { files: number; usedBytes: number } };
+      resources: Array<{ url: string; totalBytes: number; usedBytes: number }>;
+    };
+    // 缺可靠内容哈希时两段必须独立记账，不能错误把不同版本的区间合并
+    expect(report.totalResources).toBe(2);
+    expect(report.summary.js.files).toBe(2);
+    expect(report.resources).toHaveLength(2);
+    expect(report.resources.map((r) => r.usedBytes)).toEqual([40, 40]);
+
+    // 连同手构造 len:* 旧格式 signature 也不得合并
+    const unhashedManual = mergeCarryoverResourcesIntoReport(
+      [
+        {
+          url: "https://cov.example/1",
+          durationMs: 10,
+          resourcesCount: 1,
+          resources: [
+            {
+              type: "js",
+              url: "https://cov.example/app.js",
+              totalBytes: 100,
+              usedBytes: 40,
+              unusedBytes: 60,
+              usedPct: 40,
+              rangesCount: 1,
+              unit: "utf16-code-units",
+              usedIntervals: [[0, 40]],
+              sourceSig: "len:utf16-code-units:100",
+            },
+          ],
+        },
+      ],
+      [
+        {
+          type: "js",
+          url: "https://cov.example/app.js",
+          totalBytes: 100,
+          usedBytes: 40,
+          unusedBytes: 60,
+          usedPct: 40,
+          rangesCount: 1,
+          unit: "utf16-code-units",
+          usedIntervals: [[50, 90]],
+          sourceSig: "len:utf16-code-units:100",
+        },
+      ],
+      10,
+    );
+    expect(unhashedManual.totalResources).toBe(2);
+    expect(unhashedManual.jsTotals.files).toBe(2);
   });
 });

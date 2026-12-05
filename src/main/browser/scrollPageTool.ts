@@ -8,6 +8,7 @@ import { pathBaseName } from "@shared/remote";
 import { cutText } from "@shared/text";
 
 import { L, truncateMain } from "../i18n";
+import { buildTargetIdentity, formatTargetTag, sanitizeTargetTitle } from "./actionTargetEcho";
 import { BUDGET } from "./budget";
 import { computeFrameViewportOffset, probeFrameForSelector } from "./frameTools";
 import { invokePageFn } from "./pageEval";
@@ -20,6 +21,8 @@ export interface ScrollPageToolHost {
   scoped: <T>(action: () => Promise<T>) => Promise<T>;
   outcomeSuffix: () => string;
   maybeAppendSnapshot: (base: string, args: Record<string, unknown>) => Promise<string>;
+  pageId?: string;
+  pageTitle?: string;
 }
 
 interface ScrollProbeResult {
@@ -419,6 +422,13 @@ export async function runScrollPageTool(
   const dx = args.direction === "left" ? -amount : args.direction === "right" ? amount : 0;
   const dy = args.direction === "up" ? -amount : args.direction === "down" || !args.direction ? amount : 0;
   const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
+  const target = buildTargetIdentity(page, h.pageId, h.pageTitle);
+  const targetTag = formatTargetTag(target);
+  const targetFields = {
+    ...(target.pageId ? { pageId: target.pageId } : {}),
+    ...(target.url ? { url: target.url } : {}),
+    ...(target.title ? { title: target.title } : {}),
+  };
 
   if (selector) {
     const res = await runSelectorScrollScoped(h, page, selector, dx, dy, args.trusted === true);
@@ -427,7 +437,7 @@ export async function runScrollPageTool(
         L(
           `未找到内层滚动容器：${selector}${h.outcomeSuffix()}`,
           `Inner scroll container not found: ${selector}${h.outcomeSuffix()}`,
-        ),
+        ) + targetTag,
         true,
       );
     }
@@ -442,9 +452,9 @@ export async function runScrollPageTool(
               `未找到内层滚动容器：${selector}${h.outcomeSuffix()}`,
               `Inner scroll container not found: ${selector}${h.outcomeSuffix()}`,
             );
-      return textResult(msg, true);
+      return textResult(msg + targetTag, true);
     }
-    const base = JSON.stringify(res) + h.outcomeSuffix();
+    const base = JSON.stringify({ ...res, ...targetFields }) + h.outcomeSuffix();
     return textResult(await h.maybeAppendSnapshot(base, args), !res.ok);
   }
 
@@ -477,35 +487,54 @@ export async function runScrollPageTool(
       L(
         `已滚动 ${String(args.direction ?? "down")} ${amount}px`,
         `Scrolled ${String(args.direction ?? "down")} ${amount}px`,
-      ) + h.outcomeSuffix();
+      ) + h.outcomeSuffix() + targetTag;
     return textResult(await h.maybeAppendSnapshot(base, args));
   }
   const method = result.autoDetected ? "scrollTo" : "wheel";
-  const base = JSON.stringify({ method, ...result }) + h.outcomeSuffix();
+  const safeTitle = sanitizeTargetTitle(h.pageTitle);
+  const base =
+    JSON.stringify({
+      method,
+      ...targetFields,
+      ...(safeTitle && !targetFields.title ? { title: safeTitle } : {}),
+      ...result,
+    }) + h.outcomeSuffix();
   return textResult(await h.maybeAppendSnapshot(base, args));
 }
 
-/** 等待脚本销毁上下文后的迟到主帧导航（覆盖 >100ms 路由跳转，不改变无导航子帧报错语义）。 */
+/** 等待脚本销毁上下文后的迟到主帧导航或重载（覆盖 >100ms 路由跳转与 reload，不改变无导航子帧报错语义）。 */
 export async function waitForLateEvalNavigation(
   page: Page,
   beforeUrl: string,
-  graceMs = 200,
+  graceMs = 500,
 ): Promise<boolean> {
   if (page.isClosed()) return false;
   if (page.url() !== beforeUrl) return true;
-  const mainFrame = page.mainFrame();
+  const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : undefined;
   return new Promise<boolean>((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onNav = (frame: Frame): void => {
-      if (frame !== mainFrame) return;
+      if (mainFrame && frame !== mainFrame) return;
+      cleanup();
+      resolve(true);
+    };
+    const onReloadSignal = (): void => {
       cleanup();
       resolve(true);
     };
     const cleanup = (): void => {
       if (timer !== undefined) clearTimeout(timer);
-      page.off("framenavigated", onNav);
+      if (typeof page.off === "function") {
+        page.off("framenavigated", onNav);
+        page.off("domcontentloaded", onReloadSignal);
+        page.off("load", onReloadSignal);
+      }
     };
-    page.on("framenavigated", onNav);
+    if (typeof page.on === "function") {
+      page.on("framenavigated", onNav);
+      page.on("domcontentloaded", onReloadSignal);
+      page.on("load", onReloadSignal);
+    }
     timer = setTimeout(() => {
       cleanup();
       resolve(!page.isClosed() && page.url() !== beforeUrl);
@@ -576,7 +605,19 @@ function shrinkDomProbeJsonToBudget(
   }
 }
 
-/** `evaluate_script` 大返回值结构化落盘：超出预算时完整写文件并返回合法 JSON `{ truncated: true, filePath, artifactId, preview, pageId }`。 */
+function tryPrettyJson(text: string): string | undefined {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed !== undefined) return JSON.stringify(parsed, null, 2);
+  } catch {
+    /* non-JSON text falls back cleanly */
+  }
+  return undefined;
+}
+
+/** `evaluate_script` 大返回值结构化落盘：支持 resultOffset/resultLimit 分片；超阈值合法 JSON 格式化为 .json 文件。 */
 export function formatEvalResultText(
   sessionId: string,
   text: string,
@@ -584,6 +625,7 @@ export function formatEvalResultText(
   outcomeSuffix = "",
   writer: PayloadWriter = writePayloadFile,
   pageId?: string,
+  sliceOpts?: { resultOffset?: number; resultLimit?: number },
 ): string {
   const cleanNote = outcomeSuffix.replace(/^[；;\s]+/, "");
   if (isDomProbe) {
@@ -592,17 +634,41 @@ export function formatEvalResultText(
     }
     return shrinkDomProbeJsonToBudget(text, BUDGET.evalResultMaxChars, cleanNote || undefined);
   }
+  if (sliceOpts && (sliceOpts.resultOffset !== undefined || sliceOpts.resultLimit !== undefined)) {
+    const source = tryPrettyJson(text) ?? text;
+    const offset = Math.max(0, Math.round(sliceOpts.resultOffset ?? 0));
+    const limit = Math.max(1, Math.min(BUDGET.evalResultMaxChars, Math.round(sliceOpts.resultLimit ?? BUDGET.evalResultMaxChars)));
+    const slice = source.slice(offset, offset + limit);
+    const hasMore = offset + slice.length < source.length;
+    return JSON.stringify({
+      sliced: true,
+      offset,
+      limit,
+      totalChars: source.length,
+      hasMore,
+      ...(hasMore ? { nextOffset: offset + slice.length } : {}),
+      ...(pageId ? { pageId } : {}),
+      ...(cleanNote ? { outcomeNote: cleanNote } : {}),
+      slice,
+    });
+  }
   if (text.length <= BUDGET.evalResultMaxChars) {
     return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
   }
-  const filePath = writer(sessionId, "evaluate_script", text);
+  const prettyJson = tryPrettyJson(text);
+  const spilledText = prettyJson ?? text;
+  const spillOpts =
+    prettyJson !== undefined || pageId
+      ? { ...(prettyJson !== undefined ? { ext: "json" as const } : {}), ...(pageId ? { pageId } : {}) }
+      : undefined;
+  const filePath = writer(sessionId, "evaluate_script", spilledText, spillOpts);
   if (!filePath) {
     return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
   }
-  const preview = cutText(text, Math.min(2_000, BUDGET.evalResultMaxChars - 600));
+  const preview = cutText(spilledText, Math.min(2_000, BUDGET.evalResultMaxChars - 600));
   return JSON.stringify({
     truncated: true,
-    totalChars: text.length,
+    totalChars: spilledText.length,
     previewChars: preview.length,
     filePath,
     artifactId: pathBaseName(filePath),

@@ -483,9 +483,9 @@ function bounded<T>(promise: Promise<T>, fallback: string, ms = 1_000): Promise<
 }
 
 describe('BuiltinCdpBridge · RPC 结算与关停（S3-WC）', () => {
-  it('单命令超时表：Runtime.* 35s / 截图 20s / 导航与大页 15s / 其余 10s', () => {
-    expect(rpcTimeoutMs('Runtime.callFunctionOn')).toBe(35_000);
-    expect(rpcTimeoutMs('Runtime.evaluate')).toBe(35_000);
+  it('单命令超时表：Runtime.* 125s / 截图 20s / 导航与大页 15s / 其余 10s', () => {
+    expect(rpcTimeoutMs('Runtime.callFunctionOn')).toBe(125_000);
+    expect(rpcTimeoutMs('Runtime.evaluate')).toBe(125_000);
     expect(rpcTimeoutMs('Page.captureScreenshot')).toBe(20_000);
     expect(rpcTimeoutMs('Page.navigate')).toBe(15_000);
     expect(rpcTimeoutMs('Page.reload')).toBe(15_000);
@@ -523,6 +523,47 @@ describe('BuiltinCdpBridge · RPC 结算与关停（S3-WC）', () => {
       await yieldIo();
       await yieldIo();
       expect(ctx.client.responses.filter((r) => r.id === id)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      await teardown(ctx);
+    }
+  });
+
+  it('Runtime.evaluate 超越旧 35s 窗口继续挂起直至 125s 才超时，120s 级执行可正常回包', async () => {
+    const ctx = await connectBridge([target(42)]);
+    try {
+      await ctx.client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await ctx.client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = ctx.client.events[0]!.params.sessionId as string;
+      ctx.fb.state.hang.add('Runtime.evaluate');
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const evalOk = ctx.client.send('Runtime.evaluate', { expression: '1+1' }, ses);
+      await sentTo(ctx.fb, 'Runtime.evaluate');
+
+      // 推进超过旧 35s 且达 120s 时仍未超时，放行后应正常返回
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await Promise.race([evalOk, Promise.resolve('pending')])).toBe('pending');
+      ctx.fb.backend.release('Runtime.evaluate', { result: { value: 2 } });
+      await expect(evalOk).resolves.toEqual({ result: { value: 2 } });
+
+      // 再发一条一直不释放：必须等到 125_000ms 才触发超时
+      const targetCount = ctx.fb.state.sent.filter((s) => s.method === 'Runtime.evaluate').length + 1;
+      const reachedSecond = new Promise<void>((resolve) => {
+        ctx.fb.state.onSend = (m) => {
+          if (m === 'Runtime.evaluate' && ctx.fb.state.sent.filter((s) => s.method === 'Runtime.evaluate').length >= targetCount) {
+            resolve();
+          }
+        };
+      });
+      const evalTimeout = ctx.client
+        .send('Runtime.evaluate', { expression: '1+1' }, ses)
+        .then(() => 'resolved', (e: Error) => e.message);
+      await reachedSecond;
+      await vi.advanceTimersByTimeAsync(124_999);
+      expect(await Promise.race([evalTimeout, Promise.resolve('pending')])).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await evalTimeout).toBe('Runtime.evaluate timed out after 125000ms');
     } finally {
       vi.useRealTimers();
       await teardown(ctx);

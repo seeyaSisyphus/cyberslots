@@ -27,7 +27,7 @@ import { L } from '../i18n';
 import type { WebNetworkEntry } from '../../shared/webBrowser';
 import { withDeadline } from '../util/async';
 import { eventNavigationId, type DocumentScoped } from '../util/documentEvidence';
-import { redactTextUrls } from '../util/urlRedact';
+import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
 import {
   NET_LOG_CAP, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, redactAndCapPostData, trimNetBuffer,
 } from './netBuffer';
@@ -355,14 +355,45 @@ function recordCdpTimingFromResponse(
   }
 }
 
+function extractInitiatorFields(
+  initiator: unknown,
+): { initiatorType?: string; initiatorUrl?: string } | undefined {
+  if (!initiator || typeof initiator !== 'object') return undefined;
+  const rec = initiator as {
+    type?: unknown;
+    url?: unknown;
+    stack?: { callFrames?: Array<{ url?: unknown }> };
+  };
+  const initiatorType =
+    typeof rec.type === 'string' && rec.type.trim() ? rec.type.trim() : undefined;
+  let rawUrl =
+    typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined;
+  if (!rawUrl && Array.isArray(rec.stack?.callFrames)) {
+    for (const frame of rec.stack.callFrames) {
+      if (typeof frame?.url === 'string' && frame.url.trim()) {
+        rawUrl = frame.url.trim();
+        break;
+      }
+    }
+  }
+  const initiatorUrl = rawUrl ? redactUrlForTool(rawUrl) : undefined;
+  if (!initiatorType && !initiatorUrl) return undefined;
+  return {
+    ...(initiatorType ? { initiatorType } : {}),
+    ...(initiatorUrl ? { initiatorUrl } : {}),
+  };
+}
+
 export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
   const p = params as {
     requestId?: string;
     type?: string;
+    initiator?: unknown;
     redirectResponse?: { status?: number; headers?: Record<string, string> };
     request?: { method?: string; url?: string; headers?: Record<string, string>; postData?: string };
   };
   if (!p.requestId || !p.request?.url) return;
+  const initFields = extractInitiatorFields(p.initiator);
   const existing = tab.netLog.find((e) => e.id === p.requestId);
   if (existing) {
     const redirect = p.redirectResponse;
@@ -382,6 +413,8 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
       existing.method = p.request.method ?? existing.method;
       existing.url = p.request.url;
       if (p.type) existing.type = p.type;
+      if (initFields?.initiatorType) existing.initiatorType = initFields.initiatorType;
+      if (initFields?.initiatorUrl) existing.initiatorUrl = initFields.initiatorUrl;
       replayPendingReq(tab, existing, sameHop);
       existing.navigationId = eventNavigationId(tab);
       (tab.netRequestDocuments ??= new Map()).set(p.requestId, existing.navigationId);
@@ -411,6 +444,8 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     existing.method = p.request.method ?? existing.method;
     existing.url = p.request.url;
     if (p.type) existing.type = p.type;
+    if (initFields?.initiatorType) existing.initiatorType = initFields.initiatorType;
+    if (initFields?.initiatorUrl) existing.initiatorUrl = initFields.initiatorUrl;
     existing.reqHeaders = p.request.headers ?? {};
     // 旧 hop 的暂存头作废后，把**本跳**早到的 ExtraInfo 重放回来：重定向链第二跳起
     // Cookie / Sec-Fetch-* 概率性丢失，就是它在整幅覆盖 reqHeaders 时被抹掉的。
@@ -436,6 +471,7 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     ts: Date.now(),
     navigationId,
     navStart: takeNavMark(tab),
+    ...(initFields ?? {}),
     ...entryScope(tab.netSessions, p.requestId),
   };
   // ExtraInfo 可能早于本次事件到达：建条目时把暂存的请求头并进来（Cookie/Sec-Fetch-* 在那边）。
@@ -720,9 +756,10 @@ function pushNetEntry(tab: NetCaptureTab, entry: WebNetworkEntry, push: NetEntry
 
 /** WS 建连：创建 type=WebSocket 的条目；后续握手/帧事件按 requestId 更新。 */
 export function onNetWebSocketCreated(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
-  const p = params as { requestId?: string; url?: string };
+  const p = params as { requestId?: string; url?: string; initiator?: unknown };
   if (!p.requestId || !p.url) return;
   const navigationId = eventNavigationId(tab);
+  const initFields = extractInitiatorFields(p.initiator);
   const entry: DocumentScoped<WebNetworkEntry> = {
     id: p.requestId,
     method: 'WS',
@@ -732,6 +769,7 @@ export function onNetWebSocketCreated(tab: NetCaptureTab, params: Record<string,
     ts: Date.now(),
     navigationId,
     navStart: takeNavMark(tab),
+    ...(initFields ?? {}),
     ...entryScope(tab.netSessions, p.requestId),
   };
   (tab.netRequestDocuments ??= new Map()).set(p.requestId, navigationId);

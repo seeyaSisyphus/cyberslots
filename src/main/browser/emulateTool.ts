@@ -8,9 +8,11 @@ import type { CDPSession, Page } from "playwright-core";
 import { isPlainRecord } from "@shared/jsonNarrow";
 import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
 import { L } from "../i18n";
+import { formatPageTargetTag } from "./actionTargetEcho";
 import type { PageRef } from "./pageRef";
 import { getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
 
 export type ColorSchemeMode = "dark" | "light" | "auto";
@@ -115,6 +117,7 @@ export const EMULATE_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       colorScheme: {
         type: "string",
         enum: ["dark", "light", "auto"],
@@ -437,6 +440,8 @@ export interface EmulateToolHost {
   isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
   applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
   clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => boolean | void | Promise<boolean | void>;
+  pageId?: string;
+  pageTitle?: string;
 }
 
 function buildMediaFeatures(state: EmulationState): Array<{ name: string; value: string }> {
@@ -688,7 +693,12 @@ export async function runEmulateTool(
     applied.push("emulateFocus=false");
   }
 
+  const targetTag =
+    h.pageId !== undefined || h.pageTitle !== undefined
+      ? formatPageTargetTag(page, h.pageId, h.pageTitle)
+      : "";
   return textResult(
-    L(`已应用仿真设置：${applied.join("、")}`, `Applied emulation settings: ${applied.join(", ")}`),
+    L(`已应用仿真设置：${applied.join("、")}`, `Applied emulation settings: ${applied.join(", ")}`) +
+      targetTag,
   );
 }

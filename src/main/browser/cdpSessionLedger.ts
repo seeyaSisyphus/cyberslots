@@ -20,6 +20,7 @@ export interface SessionStateEntry {
   cpuThrottlingRate?: number;
   focusEmulation?: boolean;
   screencast?: boolean;
+  interceptDrags?: boolean;
 }
 
 export interface RollbackCommand {
@@ -129,6 +130,13 @@ export class CdpSessionLedger {
       case "Page.stopScreencast":
         if (entry) delete entry.screencast;
         break;
+      case "Input.setInterceptDrags":
+        if (params.enabled === true) {
+          ensure().interceptDrags = true;
+          return;
+        }
+        if (entry && params.enabled === false) delete entry.interceptDrags;
+        break;
       default:
         return;
     }
@@ -162,6 +170,9 @@ export class CdpSessionLedger {
     }
     if (entry.screencast) {
       cmds.push({ method: "Page.stopScreencast", params: {} });
+    }
+    if (entry.interceptDrags) {
+      cmds.push({ method: "Input.setInterceptDrags", params: { enabled: false } });
     }
     return cmds;
   }

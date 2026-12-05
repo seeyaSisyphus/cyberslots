@@ -48,7 +48,9 @@ import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import { inferRecordingFormat } from "./screencastTool";
 import { admitSavePath, saveDeniedText } from "./screenshotTool";
-import { admitUploadPath, uploadDeniedText } from "./uploadPath";
+import { INIT_SCRIPT_MAX_BYTES } from "./frameTools";
+import { cleanupSessionUploads, cleanupStagedUpload, prevalidateInlineUpload, stageInlineUpload } from "./inlineUpload";
+import { admitAuthorizedScriptFile, admitUploadPath, readAuthorizedScriptFile, uploadDeniedText } from "./uploadPath";
 
 export type SessionInfoResolver = (
   sessionId: string,
@@ -116,6 +118,8 @@ export interface BrowserExecuteHost {
     sessionId: string,
     turnStale?: boolean,
   ) => void;
+  trackStagedUpload?: (sessionId: string, stagingDir: string) => void;
+  clearStagedUploads?: (sessionId: string) => void;
   run: (
     sessionId: string,
     def: BrowserToolDef,
@@ -157,21 +161,69 @@ export async function executeBrowserToolImpl(
   if (argError) return textResult(argError, true);
 
   let uploadRealPath: string | undefined;
-  if (def.name === "upload_file") {
-    const verdict = admitUploadPath(String(args.path), {
-      roots: h.uploadRoots(sessionId),
-      guardRules: h.settings.get().fsGuard,
-    });
-    if (!verdict.ok) {
-      log.warn("browser", "upload path denied", {
-        sessionId,
-        reason: verdict.reason,
-        pathChars: String(args.path).length,
-      });
-      h.recordAction(def, L(`上传被拒绝（${verdict.reason}）`, `Upload denied (${verdict.reason})`), 0, false, undefined, sessionId);
-      return textResult(uploadDeniedText(verdict.reason), true);
+  let pendingInlineUpload: { contentBase64: string; fileName: string } | undefined;
+  let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
+  let stagedUploadDir: string | undefined;
+  const cleanupPendingStagedUpload = (): void => {
+    if (stagedUploadDir) {
+      cleanupStagedUpload(sessionId, stagedUploadDir);
+      stagedUploadDir = undefined;
+      uploadRealPath = undefined;
     }
-    uploadRealPath = verdict.realPath;
+  };
+  let scriptOverride: Record<string, unknown> | undefined;
+  if (def.name === "upload_file" && args.clear !== true) {
+    if (typeof args.path === "string" && args.path) {
+      const verdict = admitUploadPath(String(args.path), {
+        roots: h.uploadRoots(sessionId),
+        guardRules: h.settings.get().fsGuard,
+      });
+      if (!verdict.ok) {
+        log.warn("browser", "upload path denied", {
+          sessionId,
+          reason: verdict.reason,
+          pathChars: String(args.path).length,
+        });
+        h.recordAction(def, L(`上传被拒绝（${verdict.reason}）`, `Upload denied (${verdict.reason})`), 0, false, undefined, sessionId);
+        return textResult(uploadDeniedText(verdict.reason), true);
+      }
+      uploadRealPath = verdict.realPath;
+    } else if (typeof args.contentBase64 === "string" && typeof args.fileName === "string") {
+      const pre = prevalidateInlineUpload(args.contentBase64, args.fileName);
+      if (!pre.ok) {
+        log.warn("browser", "inline upload staging denied", {
+          sessionId,
+          base64Chars: args.contentBase64.length,
+        });
+        h.recordAction(def, L("内联上传被拒绝", "Inline upload denied"), 0, false, undefined, sessionId);
+        return textResult(pre.error, true);
+      }
+      pendingInlineUpload = { contentBase64: args.contentBase64, fileName: args.fileName };
+    }
+  }
+  if (
+    (def.name === "navigate_page" || def.name === "reload" || def.name === "new_page") &&
+    typeof args.initScriptPath === "string" &&
+    args.initScriptPath.trim()
+  ) {
+    const pre = admitAuthorizedScriptFile(args.initScriptPath, {
+      roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+      guardRules: h.settings.get().fsGuard,
+      maxBytes: INIT_SCRIPT_MAX_BYTES,
+      label: "initScriptPath",
+    });
+    if (!pre.ok) return textResult(pre.error, true);
+    pendingScriptRead = { kind: "init", rawPath: args.initScriptPath };
+  }
+  if (def.name === "evaluate_script" && typeof args.scriptPath === "string" && args.scriptPath.trim()) {
+    const pre = admitAuthorizedScriptFile(args.scriptPath, {
+      roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+      guardRules: h.settings.get().fsGuard,
+      maxBytes: 256 * 1024,
+      label: "scriptPath",
+    });
+    if (!pre.ok) return textResult(pre.error, true);
+    pendingScriptRead = { kind: "eval", rawPath: args.scriptPath };
   }
   if (SAVE_PATH_TOOLS.has(def.name) && typeof args.filePath === "string") {
     const isFramesDir =
@@ -189,6 +241,22 @@ export async function executeBrowserToolImpl(
         sessionId,
         reason: verdict.reason,
         pathChars: args.filePath.length,
+      });
+      h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId);
+      return textResult(saveDeniedText(verdict.reason), true);
+    }
+    uploadRealPath = verdict.realPath;
+  } else if (def.name === "get_network" && typeof args.responseFilePath === "string" && args.responseFilePath.trim()) {
+    const verdict = admitSavePath(args.responseFilePath, {
+      roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+      guardRules: h.settings.get().fsGuard,
+    });
+    if (!verdict.ok) {
+      log.warn("browser", "save path denied", {
+        tool: def.name,
+        sessionId,
+        reason: verdict.reason,
+        pathChars: args.responseFilePath.length,
       });
       h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId);
       return textResult(saveDeniedText(verdict.reason), true);
@@ -286,7 +354,9 @@ export async function executeBrowserToolImpl(
         sessInfo?.permissionMode,
         sessInfo?.planMode,
       );
-      const networkBody = def.name === "get_network" && args.includeBody === true;
+      const networkBody =
+        def.name === "get_network" &&
+        (args.includeBody === true || typeof args.responseFilePath === "string");
       const sensitive = await h.probeActionSensitive(sessionId, def, args);
       if (
         (devtoolsBypass ||
@@ -475,10 +545,42 @@ export async function executeBrowserToolImpl(
             }
             h.sessionGate.assertWriteAllowed(sessionId);
             if (sessionId) h.setFocusSessionId(sessionId);
+            if (pendingInlineUpload && !uploadRealPath) {
+              const staged = stageInlineUpload(
+                sessionId,
+                pendingInlineUpload.contentBase64,
+                pendingInlineUpload.fileName,
+              );
+              if (!staged.ok) {
+                log.warn("browser", "inline upload staging denied", {
+                  sessionId,
+                  base64Chars: pendingInlineUpload.contentBase64.length,
+                });
+                return textResult(staged.error, true);
+              }
+              uploadRealPath = staged.realPath;
+              stagedUploadDir = staged.stagingDir;
+            }
+            if (pendingScriptRead && !scriptOverride) {
+              const maxBytes = pendingScriptRead.kind === "init" ? INIT_SCRIPT_MAX_BYTES : 256 * 1024;
+              const label = pendingScriptRead.kind === "init" ? "initScriptPath" : "scriptPath";
+              const loaded = readAuthorizedScriptFile(pendingScriptRead.rawPath, {
+                roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+                guardRules: h.settings.get().fsGuard,
+                maxBytes,
+                label,
+              });
+              if (!loaded.ok) return textResult(loaded.error, true);
+              scriptOverride =
+                pendingScriptRead.kind === "init"
+                  ? { initScript: loaded.text }
+                  : { script: loaded.text };
+            }
+            const runArgs = scriptOverride ? { ...args, ...scriptOverride } : args;
             return h.run(
               sessionId,
               def,
-              args,
+              runArgs,
               uploadRealPath,
               sensitiveApproved,
               sessionEpoch,
@@ -492,17 +594,34 @@ export async function executeBrowserToolImpl(
         );
         const actionOutcome = execution.outcome;
         if (!result.isError && actionOutcome?.pageClosed) {
+          cleanupPendingStagedUpload();
           error = L("动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试", "Action outcome unknown: page closed or crashed; re-check page state and retry");
           return textResult(error, true);
         }
         ok = !result.isError;
-        if (!ok)
+        if (!ok) {
+          cleanupPendingStagedUpload();
           error =
             result.content[0]?.type === "text"
               ? result.content[0].text
               : L("执行失败", "Execution failed");
+        } else {
+          if (stagedUploadDir) {
+            if (h.trackStagedUpload) {
+              h.trackStagedUpload(sessionId, stagedUploadDir);
+              stagedUploadDir = undefined;
+            } else {
+              stagedUploadDir = undefined;
+            }
+          }
+          if (def.name === "upload_file" && args.clear === true) {
+            if (h.clearStagedUploads) h.clearStagedUploads(sessionId);
+            else cleanupSessionUploads(sessionId);
+          }
+        }
         return result;
       } catch (err) {
+        cleanupPendingStagedUpload();
         if (
           !(err instanceof SensitiveWriteApprovalRequired) ||
           sensitiveApproved ||
@@ -578,6 +697,7 @@ export async function executeBrowserToolImpl(
       { skip: skipEnvProbe },
     );
   } finally {
+    cleanupPendingStagedUpload();
     h.sessionGate.finishPhase(execution);
     h.sessionGate.untrackAbort(sessionId, abortCtl);
 

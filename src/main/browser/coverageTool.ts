@@ -10,6 +10,7 @@
  * 统一用边界扫描 / 区间归并精确统计已用字节数，绝不重复计费；所有脚本/样式表 URL 均经 `redactUrlForTool` 脱敏。
  */
 
+import { createHash } from "node:crypto";
 import type { CDPSession, Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
@@ -17,10 +18,13 @@ import { maskSensitiveInlineText } from "@shared/sensitiveText";
 import { L } from "../i18n";
 import { withTimeout } from "../util/async";
 import { redactUrlForTool } from "../util/urlRedact";
+import { buildTargetIdentity, sanitizeTargetTitle, sanitizeTargetUrl } from "./actionTargetEcho";
 import { settleDomQuiet } from "./domQuiet";
 import { inspectOriginChangedText } from "./approvalText";
 import { invalidatePageCaches } from "./pageRuntime";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
+import type { CoverageCarryoverSegment } from "./coverageMigration";
 import type { PageRef } from "./pageRef";
 import { originKeyOfUrl } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -54,6 +58,9 @@ export interface CoverageResourceReport {
   rangesCount: number;
   unit?: "utf8-bytes" | "utf16-code-units";
   protocolAnomaly?: boolean;
+  /** 内部字段：已覆盖区间与源版本签名（供跨导航多段归并去重，对外报告剥除）。 */
+  usedIntervals?: Array<[number, number]>;
+  sourceSig?: string;
 }
 
 export interface CodeCoverageSession {
@@ -61,12 +68,16 @@ export interface CodeCoverageSession {
   page: Page;
   js: boolean;
   css: boolean;
+  callCount?: boolean;
   jsStarted?: boolean;
   cssStarted?: boolean;
   metaTruncated?: boolean;
   stopping?: boolean;
   expectedOrigin?: string;
   startedAt: number;
+  originalStartedAt?: number;
+  resumedCount?: number;
+  carriedSegments?: CoverageCarryoverSegment[];
   scripts: Map<string, { url: string; length?: number }>;
   stylesheets: Map<string, { url: string; length?: number }>;
   offListeners: () => void;
@@ -76,6 +87,7 @@ export interface CodeCoverageSession {
 export interface CoverageGuardOptions {
   expectedOrigin?: string;
   assertContext?: () => string | undefined;
+  pageId?: string;
 }
 
 class CoverageGuardError extends Error {
@@ -104,6 +116,7 @@ export const CODE_COVERAGE_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       action: {
         type: "string",
         enum: ["snapshot", "start", "stop"],
@@ -237,6 +250,7 @@ export function computeJsUsedBytes(
   usedBytes: number;
   maxEndOffset: number;
   rangesCount: number;
+  usedIntervals: Array<[number, number]>;
   totalSourceBytes?: number;
   protocolAnomaly?: boolean;
 } {
@@ -269,6 +283,7 @@ export function computeJsUsedBytes(
       usedBytes: 0,
       maxEndOffset: 0,
       rangesCount: 0,
+      usedIntervals: [],
       ...(totalSourceBytes !== undefined ? { totalSourceBytes } : {}),
       ...(protocolAnomaly ? { protocolAnomaly } : {}),
     };
@@ -292,6 +307,7 @@ export function computeJsUsedBytes(
   const heap: HeapItem[] = [];
   let rIdx = 0;
   let usedBytes = 0;
+  const usedIntervals: Array<[number, number]> = [];
   for (let i = 0; i < pts.length - 1; i++) {
     const p = pts[i]!;
     const pNext = pts[i + 1]!;
@@ -301,7 +317,17 @@ export function computeJsUsedBytes(
     }
     while (heap.length > 0 && heap[0]!.end <= p) heapPop(heap);
     if (heap.length > 0 && heap[0]!.count > 0) {
-      usedBytes += Math.max(0, uPos(pNext) - uPos(p));
+      const segS = uPos(p);
+      const segE = uPos(pNext);
+      if (segE > segS) {
+        usedBytes += segE - segS;
+        const last = usedIntervals[usedIntervals.length - 1];
+        if (last && last[1] >= segS) {
+          if (segE > last[1]) last[1] = segE;
+        } else {
+          usedIntervals.push([segS, segE]);
+        }
+      }
     }
   }
 
@@ -309,6 +335,7 @@ export function computeJsUsedBytes(
     usedBytes,
     maxEndOffset: utfMap ? utfMap.totalUtf8 : maxEndOffset,
     rangesCount: allRanges.length,
+    usedIntervals,
     ...(utfMap ? { totalSourceBytes: utfMap.totalUtf8 } : {}),
     ...(protocolAnomaly ? { protocolAnomaly } : {}),
   };
@@ -322,6 +349,7 @@ export function computeCssUsedBytes(
   usedBytes: number;
   maxEndOffset: number;
   rangesCount: number;
+  usedIntervals: Array<[number, number]>;
   totalSourceBytes?: number;
   protocolAnomaly?: boolean;
 } {
@@ -353,6 +381,7 @@ export function computeCssUsedBytes(
       usedBytes: 0,
       maxEndOffset: totalSourceBytes ?? maxEndOffset,
       rangesCount,
+      usedIntervals: [],
       ...(totalSourceBytes !== undefined ? { totalSourceBytes } : {}),
       ...(protocolAnomaly ? { protocolAnomaly } : {}),
     };
@@ -364,22 +393,34 @@ export function computeCssUsedBytes(
   const uPos = (pt: number): number => (utfMap ? utfMap.map.get(pt)! : pt);
 
   let usedBytes = 0;
+  const usedIntervals: Array<[number, number]> = [];
+  const pushInterval = (segS: number, segE: number): void => {
+    if (segE <= segS) return;
+    usedBytes += segE - segS;
+    const last = usedIntervals[usedIntervals.length - 1];
+    if (last && last[1] >= segS) {
+      if (segE > last[1]) last[1] = segE;
+    } else {
+      usedIntervals.push([segS, segE]);
+    }
+  };
   let [curS, curE] = usedSpans[0]!;
   for (let i = 1; i < usedSpans.length; i++) {
     const [s, e] = usedSpans[i]!;
     if (s <= curE) {
       if (e > curE) curE = e;
     } else {
-      usedBytes += Math.max(0, uPos(curE) - uPos(curS));
+      pushInterval(uPos(curS), uPos(curE));
       curS = s;
       curE = e;
     }
   }
-  usedBytes += Math.max(0, uPos(curE) - uPos(curS));
+  pushInterval(uPos(curS), uPos(curE));
   return {
     usedBytes,
     maxEndOffset: utfMap ? utfMap.totalUtf8 : maxEndOffset,
     rangesCount,
+    usedIntervals,
     ...(utfMap ? { totalSourceBytes: utfMap.totalUtf8 } : {}),
     ...(protocolAnomaly ? { protocolAnomaly } : {}),
   };
@@ -486,7 +527,7 @@ function insertTopCoverageResource(
   if (top.length > limit) top.pop();
 }
 
-async function beginCoverageSession(
+export async function beginCoverageSession(
   host: CoverageToolHost,
   ref: PageRef,
   page: Page,
@@ -519,6 +560,7 @@ async function beginCoverageSession(
     page,
     js: opts.js,
     css: opts.css,
+    callCount: opts.callCount,
     expectedOrigin: initialOrigin,
     startedAt: Date.now(),
     scripts,
@@ -628,7 +670,7 @@ async function beginCoverageSession(
 }
 
 /** 仅停止本工具开启的采集追踪；绝不在共享 ref.cdp / webContents.debugger 上调用 DOM/CSS/Debugger/Profiler.disable。 */
-async function stopSessionDomains(session: CodeCoverageSession, cssTrackingAlreadyStopped = false): Promise<void> {
+export async function stopSessionDomains(session: CodeCoverageSession, cssTrackingAlreadyStopped = false): Promise<void> {
   if (session.js && session.jsStarted) {
     session.jsStarted = false;
     await sendCdpBudget(session.cdp, "Profiler.stopPreciseCoverage", undefined, 3_000).catch(() => undefined);
@@ -639,16 +681,121 @@ async function stopSessionDomains(session: CodeCoverageSession, cssTrackingAlrea
   }
 }
 
-async function finalizeCoverageSession(
+function mergeNormalizedIntervals(
+  intervals: ReadonlyArray<readonly [number, number]>,
+): Array<[number, number]> {
+  const sorted = intervals
+    .filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e > s)
+    .map(([s, e]) => [s, e] as [number, number])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (sorted.length === 0) return [];
+  const merged: Array<[number, number]> = [[sorted[0]![0], sorted[0]![1]]];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i]!;
+    const last = merged[merged.length - 1]!;
+    if (s <= last[1]) {
+      if (e > last[1]) last[1] = e;
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  return merged;
+}
+
+function stripInternalCoverageFields(item: CoverageResourceReport): CoverageResourceReport {
+  if (item.usedIntervals === undefined && item.sourceSig === undefined) return item;
+  const { usedIntervals: _ui, sourceSig: _ss, ...clean } = item;
+  return clean;
+}
+
+function sourceSignatureOf(sourceText: string | undefined): string | undefined {
+  if (typeof sourceText === "string") {
+    return `sha256:${createHash("sha256").update(sourceText).digest("hex").slice(0, 16)}`;
+  }
+  return undefined;
+}
+
+export function mergeCarryoverResourcesIntoReport(
+  segments: readonly CoverageCarryoverSegment[],
+  currentResources: readonly CoverageResourceReport[],
+  limit: number,
+): {
+  resources: CoverageResourceReport[];
+  jsTotals: { files: number; totalBytes: number; usedBytes: number };
+  cssTotals: { files: number; totalBytes: number; usedBytes: number };
+  totalResources: number;
+} {
+  let unhashedSeq = 0;
+  const byKey = new Map<string, CoverageResourceReport>();
+  const absorb = (item: CoverageResourceReport): void => {
+    const hasReliableHash =
+      typeof item.sourceSig === "string" && item.sourceSig.startsWith("sha256:");
+    const versionKey = hasReliableHash
+      ? item.sourceSig!
+      : `unhashed:${unhashedSeq++}`;
+    const key = `${item.type}|${item.url}|${versionKey}`;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, { ...item });
+      return;
+    }
+    const totalBytes = Math.max(prev.totalBytes, item.totalBytes);
+    let usedIntervals: Array<[number, number]> | undefined;
+    let usedBytes: number;
+    if (prev.usedIntervals && item.usedIntervals) {
+      usedIntervals = mergeNormalizedIntervals([...prev.usedIntervals, ...item.usedIntervals]);
+      const sum = usedIntervals.reduce((acc, [s, e]) => acc + (e - s), 0);
+      usedBytes = Math.min(totalBytes, sum);
+    } else {
+      usedBytes = Math.min(totalBytes, Math.max(prev.usedBytes, item.usedBytes));
+    }
+    const unusedBytes = Math.max(0, totalBytes - usedBytes);
+    byKey.set(key, {
+      ...prev,
+      totalBytes,
+      usedBytes,
+      unusedBytes,
+      usedPct: totalBytes > 0 ? round1((usedBytes / totalBytes) * 100) : 0,
+      rangesCount: prev.rangesCount + item.rangesCount,
+      ...(usedIntervals ? { usedIntervals } : {}),
+      ...(prev.protocolAnomaly || item.protocolAnomaly ? { protocolAnomaly: true } : {}),
+    });
+  };
+  for (const seg of segments) {
+    for (const r of seg.resources ?? []) absorb(r);
+  }
+  for (const cur of currentResources) absorb(cur);
+  const top: CoverageResourceReport[] = [];
+  const jsTotals = { files: 0, totalBytes: 0, usedBytes: 0 };
+  const cssTotals = { files: 0, totalBytes: 0, usedBytes: 0 };
+  for (const item of byKey.values()) {
+    if (item.type === "js") {
+      jsTotals.files++;
+      jsTotals.totalBytes += item.totalBytes;
+      jsTotals.usedBytes += item.usedBytes;
+    } else {
+      cssTotals.files++;
+      cssTotals.totalBytes += item.totalBytes;
+      cssTotals.usedBytes += item.usedBytes;
+    }
+    insertTopCoverageResource(top, stripInternalCoverageFields(item), limit);
+  }
+  return { resources: top, jsTotals, cssTotals, totalResources: byKey.size };
+}
+
+export async function finalizeCoverageSession(
   ref: PageRef,
   session: CodeCoverageSession,
   limit: number,
   signal?: AbortSignal,
   guardOpts?: CoverageGuardOptions,
+  opts?: { forCarryoverHarvest?: boolean },
 ): Promise<Record<string, unknown>> {
   const { cdp } = session;
   session.stopping = true;
+  const hasCarryoverMeta = Boolean(session.carriedSegments?.length) || (session.resumedCount ?? 0) > 0;
   const topResources: CoverageResourceReport[] = [];
+  const allCurrentResources: CoverageResourceReport[] = [];
   const jsTotals = { files: 0, totalBytes: 0, usedBytes: 0 };
   const cssTotals = { files: 0, totalBytes: 0, usedBytes: 0 };
   let processedResources = 0;
@@ -708,6 +855,8 @@ async function finalizeCoverageSession(
         if (totalBytes <= 0 && !anomaly) continue;
         const clampedUsed = Math.min(totalBytes, computed.usedBytes);
         const unusedBytes = Math.max(0, totalBytes - clampedUsed);
+        const unit: "utf8-bytes" | "utf16-code-units" = sourceText !== undefined ? "utf8-bytes" : "utf16-code-units";
+        const sourceSig = sourceSignatureOf(sourceText);
         const entry: CoverageResourceReport = {
           type: "js",
           url: redactCoverageUrl(rawUrl, "script", sc.scriptId),
@@ -716,14 +865,17 @@ async function finalizeCoverageSession(
           unusedBytes,
           usedPct: totalBytes > 0 ? round1((clampedUsed / totalBytes) * 100) : 0,
           rangesCount: computed.rangesCount,
-          unit: sourceText !== undefined ? "utf8-bytes" : "utf16-code-units",
+          unit,
           ...(anomaly ? { protocolAnomaly: true } : {}),
+          usedIntervals: computed.usedIntervals,
+          ...(sourceSig ? { sourceSig } : {}),
         };
         processedResources++;
         jsTotals.files++;
         jsTotals.totalBytes += totalBytes;
         jsTotals.usedBytes += clampedUsed;
-        insertTopCoverageResource(topResources, entry, limit);
+        insertTopCoverageResource(topResources, stripInternalCoverageFields(entry), limit);
+        allCurrentResources.push(entry);
       }
     }
 
@@ -775,6 +927,8 @@ async function finalizeCoverageSession(
         if (totalBytes <= 0 && !anomaly) continue;
         const clampedUsed = Math.min(totalBytes, computed.usedBytes);
         const unusedBytes = Math.max(0, totalBytes - clampedUsed);
+        const unit: "utf8-bytes" | "utf16-code-units" = sourceText !== undefined ? "utf8-bytes" : "utf16-code-units";
+        const sourceSig = sourceSignatureOf(sourceText);
         const entry: CoverageResourceReport = {
           type: "css",
           url: redactCoverageUrl(rawUrl, "style", sheetId),
@@ -783,14 +937,17 @@ async function finalizeCoverageSession(
           unusedBytes,
           usedPct: totalBytes > 0 ? round1((clampedUsed / totalBytes) * 100) : 0,
           rangesCount: computed.rangesCount,
-          unit: sourceText !== undefined ? "utf8-bytes" : "utf16-code-units",
+          unit,
           ...(anomaly ? { protocolAnomaly: true } : {}),
+          usedIntervals: computed.usedIntervals,
+          ...(sourceSig ? { sourceSig } : {}),
         };
         processedResources++;
         cssTotals.files++;
         cssTotals.totalBytes += totalBytes;
         cssTotals.usedBytes += clampedUsed;
-        insertTopCoverageResource(topResources, entry, limit);
+        insertTopCoverageResource(topResources, stripInternalCoverageFields(entry), limit);
+        allCurrentResources.push(entry);
       }
     }
   } finally {
@@ -807,18 +964,49 @@ async function finalizeCoverageSession(
     usedPct: totals.totalBytes > 0 ? round1((totals.usedBytes / totals.totalBytes) * 100) : 100,
   });
 
+  if (opts?.forCarryoverHarvest) {
+    return {
+      ok: true,
+      url: sanitizeTargetUrl(session.page.url()),
+      durationMs: Math.max(0, Date.now() - session.startedAt),
+      ...(session.metaTruncated ? { metaTruncated: true } : {}),
+      ...(resourcesTruncated || session.metaTruncated ? { resourcesTruncated: true } : {}),
+      summary: {
+        ...(session.js ? { js: buildSummary(jsTotals) } : {}),
+        ...(session.css ? { css: buildSummary(cssTotals) } : {}),
+      },
+      totalResources: allCurrentResources.length,
+      resources: allCurrentResources,
+    };
+  }
+
+  const hasCarryover = hasCarryoverMeta;
+  const merged = hasCarryover && session.carriedSegments?.length
+    ? mergeCarryoverResourcesIntoReport(session.carriedSegments, allCurrentResources, limit)
+    : undefined;
+  const finalJsTotals = merged ? merged.jsTotals : jsTotals;
+  const finalCssTotals = merged ? merged.cssTotals : cssTotals;
+  const finalResources = merged ? merged.resources : topResources;
+  const finalTotalResources = merged ? merged.totalResources : processedResources;
+
   return {
     ok: true,
-    url: redactUrlForTool(session.page.url()),
-    durationMs: Math.max(0, Date.now() - session.startedAt),
+    url: sanitizeTargetUrl(session.page.url()),
+    durationMs: Math.max(0, Date.now() - (session.originalStartedAt ?? session.startedAt)),
+    ...(hasCarryover
+      ? {
+          resumedAfterNavigation: true,
+          navigationSegments: (session.resumedCount ?? 0) + 1,
+        }
+      : {}),
     ...(session.metaTruncated ? { metaTruncated: true } : {}),
     ...(resourcesTruncated || session.metaTruncated ? { resourcesTruncated: true } : {}),
     summary: {
-      ...(session.js ? { js: buildSummary(jsTotals) } : {}),
-      ...(session.css ? { css: buildSummary(cssTotals) } : {}),
+      ...(session.js ? { js: buildSummary(finalJsTotals) } : {}),
+      ...(session.css ? { css: buildSummary(finalCssTotals) } : {}),
     },
-    totalResources: processedResources,
-    resources: topResources,
+    totalResources: finalTotalResources,
+    resources: finalResources,
   };
 }
 
@@ -842,6 +1030,21 @@ export async function runCodeCoverageTool(
     if (action === "stop") {
       const active = ref.coverage;
       if (!active) {
+        if (ref.lastCoverageLost) {
+          const lost = ref.lastCoverageLost;
+          ref.lastCoverageLost = undefined;
+          ref.lastCoverageLostReason = undefined;
+          return textResult(
+            JSON.stringify({
+              ...lost,
+              error: L(
+                `代码覆盖率采集已中断（${lost.reason}）：请从目标源站重新启动 code_coverage`,
+                `Code coverage collection lost (${lost.reason}); restart code_coverage on the target origin`,
+              ),
+            }),
+            true,
+          );
+        }
         return textResult(
           L(
             "当前会话没有进行中的代码覆盖率采集，请先调用 code_coverage({ action: 'start' })",
@@ -866,7 +1069,13 @@ export async function runCodeCoverageTool(
         throw err;
       }
       const report = await finalizeCoverageSession(ref, active, limit, signal, guardOpts);
-      const text = JSON.stringify(report, null, 2);
+      const title = sanitizeTargetTitle(ref.pageTitle);
+      const outReport = {
+        ...(guardOpts?.pageId ? { pageId: guardOpts.pageId } : {}),
+        ...(title ? { title } : {}),
+        ...report,
+      };
+      const text = JSON.stringify(outReport, null, 2);
       return textResult(host.spill ? host.spill("code_coverage", text) : text);
     }
 
@@ -879,13 +1088,20 @@ export async function runCodeCoverageTool(
         true,
       );
     }
+    ref.lastCoverageLost = undefined;
+    ref.lastCoverageLostReason = undefined;
+    ref.pendingCoverageMigration = undefined;
 
     const session = await beginCoverageSession(host, ref, page, { js, css, callCount, reload }, timeout, signal, guardOpts);
     if (action === "start") {
+      const target = buildTargetIdentity(page, guardOpts?.pageId, ref.pageTitle);
       return textResult(
         JSON.stringify({
           capturing: true,
           startedAt: session.startedAt,
+          ...(target.pageId ? { pageId: target.pageId } : {}),
+          ...(target.url ? { url: target.url } : {}),
+          ...(target.title ? { title: target.title } : {}),
           js,
           css,
           reload,
@@ -894,7 +1110,13 @@ export async function runCodeCoverageTool(
     }
 
     const report = await finalizeCoverageSession(ref, session, limit, signal, guardOpts);
-    const text = JSON.stringify(report, null, 2);
+    const title = sanitizeTargetTitle(ref.pageTitle);
+    const outReport = {
+      ...(guardOpts?.pageId ? { pageId: guardOpts.pageId } : {}),
+      ...(title ? { title } : {}),
+      ...report,
+    };
+    const text = JSON.stringify(outReport, null, 2);
     return textResult(host.spill ? host.spill("code_coverage", text) : text);
   } catch (err) {
     if (err instanceof CoverageGuardError) {

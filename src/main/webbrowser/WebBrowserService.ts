@@ -2050,7 +2050,9 @@ export class WebBrowserService {
       : this.bridge.agentNewTab(sessionId, root);
   }
   agentCloseTab(sessionId: string, tabId: string): Promise<boolean> { return this.bridge.agentCloseTab(sessionId, tabId); }
-  closeAgentTabs(sessionId: string): void { this.bridge.closeAgentTabs(sessionId); }
+  closeAgentTabs(sessionId: string, opts?: { preserveTabIds?: ReadonlySet<string> }): void {
+    this.bridge.closeAgentTabs(sessionId, opts);
+  }
   agentMountZeroBounds(sessionId: string, tabId: string): void { this.bridge.agentMountZeroBounds(sessionId, tabId); }
   agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number, opts?: AgentViewportOptions): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height, opts); }
   agentClearBackgroundViewport(sessionId: string, tabId: string): void {

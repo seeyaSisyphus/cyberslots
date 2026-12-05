@@ -95,7 +95,9 @@ function makeCaptureHarness(
     webContents: {
       id: 77,
       isDestroyed: () => false,
+      getURL: () => "https://a.example/",
       invalidate: vi.fn(),
+      disableDeviceEmulation: vi.fn(),
     },
   };
   const tab = {
@@ -605,7 +607,7 @@ describe("screenshotTool 与 visualCompareTool 溯源与白帧自动重拍", () 
   });
 
   it("Review 回归：短 fullPage 不误禁 fallback；空 CDP / ensureDebugger 报错不被 NO_SURFACE 吞掉；non-timeout 重试失败不走 screencast；visualCompare screencast 拒绝并清理 stabilize", async () => {
-    // 1) 短 fullPage (800x400 < 1280x720) 仍进入 viewport-clip 回退并配平 focus emulation 清理
+    // 1) 短 fullPage (800x400 < 1280x720) 仍进入 viewport-clip 回退；后台隐藏 agent 页保留 focus emulation，切到可见时才关闭（B-05）
     const dbgShort = makeFakeDebugger(async (method, params) => {
       if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { pageX: 0, pageY: 0 } };
       if (method === "Page.captureScreenshot") {
@@ -624,7 +626,24 @@ describe("screenshotTool 与 visualCompareTool 溯源与白帧自动重拍", () 
     expect(shortOut).toBe(Buffer.from("short-full-fallback").toString("base64"));
     expect(shortDiags[0]).toMatchObject({ ok: true, fallbackMethod: "viewport-clip" });
     expect(dbgShort.sendCommand).toHaveBeenCalledWith("Emulation.setFocusEmulationEnabled", { enabled: true });
-    expect(dbgShort.sendCommand).toHaveBeenCalledWith("Emulation.setFocusEmulationEnabled", { enabled: false });
+    expect(dbgShort.sendCommand).not.toHaveBeenCalledWith("Emulation.setFocusEmulationEnabled", { enabled: false });
+
+    // 1b) 若截图期间 agent 页切为可见，finally 应关闭临时 focus emulation
+    let flipVis = false;
+    let duringOrAfterCapture = false;
+    const dbgFlip = makeFakeDebugger(async (method) => {
+      if (method === "Page.captureScreenshot") {
+        flipVis = true;
+        duringOrAfterCapture = true;
+        return { data: Buffer.from("vis-after-cap").toString("base64") };
+      }
+      return {};
+    });
+    const { host: flipHost } = makeCaptureHarness(dbgFlip);
+    flipHost.isTabVisible = () => (duringOrAfterCapture ? flipVis : false);
+    await captureAgentTabImpl(flipHost, 77, { format: "jpeg" });
+    expect(dbgFlip.sendCommand).toHaveBeenCalledWith("Emulation.setFocusEmulationEnabled", { enabled: true });
+    expect(dbgFlip.sendCommand).toHaveBeenCalledWith("Emulation.setFocusEmulationEnabled", { enabled: false });
 
     // 2) hidden tab 上 CDP 返回空数据抛 CAPTURE_EMPTY，而非误报 NO_SURFACE
     const dbgEmpty = makeFakeDebugger(async (method) => (method === "Page.captureScreenshot" ? { data: "" } : {}));

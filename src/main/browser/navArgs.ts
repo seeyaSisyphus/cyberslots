@@ -17,13 +17,13 @@ const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "network
 export const NAV_WAIT_UNTIL_PROP = {
   type: "string",
   enum: ["commit", "domcontentloaded", "load", "networkidle"],
-  description: "Wait stage (default 'domcontentloaded'; 'commit' captures initial skeleton).",
+  description: "Wait stage (default 'domcontentloaded').",
 } as const;
 
 export const STATIC_HTML_PROP = {
   type: "string",
   maxLength: MAX_STATIC_HTML_CHARS,
-  description: "Static HTML harness injected via CDP Page.setDocumentContent (url optional).",
+  description: "Static HTML via setDocumentContent.",
 } as const;
 
 export function isAllowedPolicyNavUrl(url: string): boolean {
@@ -63,6 +63,19 @@ function formatNavTargetSummary(url: unknown, html: unknown): string {
   return L("(无效 URL)", "(invalid URL)");
 }
 
+function validateInitScriptCombo(toolName: string, args: Record<string, unknown>): string | undefined {
+  const err = firstValidationError(
+    optionalNonEmptyStringArg(toolName, "initScript", args.initScript),
+    optionalNonEmptyStringArg(toolName, "initScriptPath", args.initScriptPath),
+    optionalBooleanArg(toolName, "persistInitScript", args.persistInitScript),
+  );
+  if (err) return err;
+  if (typeof args.initScript === "string" && args.initScript.trim() && typeof args.initScriptPath === "string" && args.initScriptPath.trim()) {
+    return L(`${toolName} 的 initScript 与 initScriptPath 不能同时提供`, `${toolName} initScript and initScriptPath cannot both be provided`);
+  }
+  return undefined;
+}
+
 export function validateNavigatePageArgs(args: Record<string, unknown>): string | undefined {
   const url = typeof args.url === "string" ? args.url : "";
   const htmlErr = validateStaticHtml("navigate_page", args.html);
@@ -79,14 +92,14 @@ export function validateNavigatePageArgs(args: Record<string, unknown>): string 
   return firstValidationError(
     validateWaitUntil("navigate_page", args.waitUntil),
     optionalBooleanArg("navigate_page", "ignoreCache", args.ignoreCache),
-    optionalNonEmptyStringArg("navigate_page", "initScript", args.initScript),
+    validateInitScriptCombo("navigate_page", args),
   );
 }
 
 export function validateReloadArgs(args: Record<string, unknown>): string | undefined {
   return firstValidationError(
     optionalBooleanArg("reload", "ignoreCache", args.ignoreCache),
-    optionalNonEmptyStringArg("reload", "initScript", args.initScript),
+    validateInitScriptCombo("reload", args),
     validateWaitUntil("reload", args.waitUntil),
   );
 }
@@ -102,6 +115,7 @@ export function validateNewPageArgs(args: Record<string, unknown>): string | und
   const err = firstValidationError(
     validateStaticHtml("new_page", args.html),
     validateWaitUntil("new_page", args.waitUntil),
+    validateInitScriptCombo("new_page", args),
   );
   if (err) return err;
   if (
@@ -123,6 +137,7 @@ export function validateNewPageArgs(args: Record<string, unknown>): string | und
     optionalFiniteRangeArg("new_page", "deviceScaleFactor", args.deviceScaleFactor, 0.25, 4),
     optionalBooleanArg("new_page", "mobile", args.mobile),
     optionalBooleanArg("new_page", "foreground", args.foreground),
+    optionalBooleanArg("new_page", "keepAlive", args.keepAlive),
   );
   if (optErr) return optErr;
   if (

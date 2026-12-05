@@ -77,7 +77,7 @@ s1|inspect:get_network_body:<host>
   提供三项完整选项，其中「本会话允许」居中呈现：
   - `allow`：`L("本次允许", "Allow once")`（`allow_once`）
   - `allow_session`：
-    - `get_network(includeBody)`：`L("本会话允许所有 network", "Allow all network for this session")`（`allow_always`）
+    - `get_network(includeBody)`：`L("本会话允许该域 network 正文", "Allow network bodies for this domain")`（`allow_always`；授权粒度一直是**按域**，旧文案「本会话允许所有 network」与实际授权范围不符，已于 2026-12-05 纠正，见 [4.372](04-372-builtin-browser-feedback-b01-b19-and-review-hardening.md)）
     - 其他动作：`L("本会话允许该域", "Allow this domain for session")`（`allow_always`）
   - `reject`：`L("拒绝", "Reject")`（`reject_once`）
 通过主进程轻量双语助手 `L()` 确保中英文环境下审批按钮文案纯正。
@@ -96,7 +96,7 @@ export interface BrowserActionPreview {
     /** true = get_storage(values=true)，恒审批且不提供「本会话允许」。 */
     values?: boolean;
     /** true = get_network(includeBody=true)：恒审批不吃直通档，但提供
-     *  「本会话允许所有 network」（session 记忆键 inspect:get_network_body:host）。 */
+     *  「本会话允许该域 network 正文」（session 记忆键 inspect:get_network_body:host，按域生效）。 */
     includeBody?: boolean;
   };
 }
@@ -115,7 +115,7 @@ export interface BrowserActionPreview {
 ## 四、验证与自动化测试
 
 1. **审批行为专项单测（`src/main/browser/BrowserService.test.ts`）**：
-   - `auto 模式验证`：断言 `get_console` 直通；`get_storage(values+keys)` 仍逐次弹卡；`get_network(includeBody)` 必须弹卡且携带选项 `allow_session`（文案「本会话允许所有 network」）；
+   - `auto 模式验证`：断言 `get_console` 直通；`get_storage(values+keys)` 仍逐次弹卡；`get_network(includeBody)` 必须弹卡且携带选项 `allow_session`（文案「本会话允许该域 network 正文」，且同域复用、跨域仍弹）；
    - `default 模式验证`：用户选择 `allow_session` 后，同域后续 `get_network(includeBody)` 调用直接放行；不同域名仍弹出审批卡；且该授权不连带摘要档 `get_network`；
    - 包含的 20 个测试全部通过（20/20 PASS）。
 2. **策略与归键逻辑单测（`src/main/browser/policy.test.ts`）**：

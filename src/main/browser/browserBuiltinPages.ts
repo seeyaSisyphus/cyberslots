@@ -25,9 +25,11 @@ import {
   isBuiltinHost,
   type BrowserHostLike,
 } from "./hostTypes";
+import { recordCoverageLost, resumePendingCoverageIfSameOrigin } from "./coverageMigration";
 import { rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
 import type { PageLedger, PageTargetCache } from "./pageIdentity";
 import type { BuiltinPageMeta, PageRef } from "./pageRef";
+import { originKeyOfUrl } from "./snapshotWire";
 import {
   getPinnedPageViewport,
   setPinnedPageViewport,
@@ -117,11 +119,23 @@ export function builtinSessionPageImpl(
 
       if (plan.kind === "none") {
         if (isHistoryNavTool(intent?.toolName)) {
+          const msg = L(
+            "PAGE_RESET: 当前会话没有可刷新或导航的活动标签页（原页面可能已关闭、断连或因回合结束被回收）；请先调用 list_pages / select_page，或使用 navigate_page / new_page 打开页面",
+            "PAGE_RESET: No active tab is available for reload/history navigation (the previous page may have been closed, disconnected, or recycled after a turn reset); call list_pages / select_page or open a page with navigate_page / new_page first",
+          );
           throw new Error(
-            L(
-              "PAGE_RESET: 当前会话没有可刷新或导航的活动标签页（原页面可能已关闭、断连或因回合结束被回收）；请先调用 list_pages / select_page，或使用 navigate_page / new_page 打开页面",
-              "PAGE_RESET: No active tab is available for reload/history navigation (the previous page may have been closed, disconnected, or recycled after a turn reset); call list_pages / select_page or open a page with navigate_page / new_page first",
-            ),
+            JSON.stringify({
+              ok: false,
+              errorCode: "PAGE_RESET",
+              lifecycleState: "recycled-or-closed",
+              statePreserved: false,
+              reason: isAgentTabClosed(ref) ? "turn-ended-or-closed" : "no-active-page",
+              error: msg,
+              hint: L(
+                "如需跨回合保留后台页签与注入状态，请在 new_page 传入 keepAlive:true，或用 navigate_page / new_page 重建后重放 initScript。",
+                "To preserve background agent tabs across turns, pass keepAlive:true to new_page, or rebuild with navigate_page / new_page.",
+              ),
+            }),
           );
         }
         throw new Error(
@@ -282,6 +296,38 @@ export function isBackgroundAgentPageImpl(
   return !isVisible;
 }
 
+function isHiddenBuiltinTab(
+  h: BrowserBuiltinPagesHost,
+  sessionId: string,
+  meta: BuiltinPageMeta,
+): boolean {
+  if (!isBuiltinHost(h.host)) return false;
+  const live = h.host.agentListTabs(sessionId).find((t) => t.targetId === meta.targetId);
+  const isVisible = live ? (live.visible ?? (live.active && h.host.agentViewReady(sessionId))) : false;
+  return !isVisible;
+}
+
+/** 后台隐藏页聚焦仿真确保完成（500ms 有界，绝不调用 Page.bringToFront / focus: true）。 */
+export async function awaitBuiltinFocusEmulationImpl(
+  h: BrowserBuiltinPagesHost,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+): Promise<void> {
+  if (!isBuiltinHost(h.host)) return;
+  const meta = ref.builtinPageMeta.get(page);
+  if (!meta || ref.emulation?.emulateFocus === false) return;
+  if (meta.owner !== "agent" && !ref.userTabExplicit) return;
+  if (!isHiddenBuiltinTab(h, sessionId, meta)) return;
+  await withTimeout(
+    h
+      .getPageCdp(ref, page)
+      .then((cdp) => cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true })),
+    500,
+    "",
+  ).catch(() => undefined);
+}
+
 /** 后台 agent 页虚拟视口：0×0 WCV 下给页面正常布局视口；meta 缺失时静默跳过。 */
 export function applyBuiltinBackgroundViewportImpl(
   h: BrowserBuiltinPagesHost,
@@ -315,9 +361,14 @@ export function applyBuiltinBackgroundViewportImpl(
   } else {
     host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height);
   }
-  if (meta.owner === "agent" && ref.emulation?.emulateFocus !== false) {
+  if (
+    (meta.owner === "agent" || (ref.userTabExplicit && isHiddenBuiltinTab(h, sessionId, meta))) &&
+    ref.emulation?.emulateFocus !== false
+  ) {
     void h.getPageCdp(ref, page)
-      .then((cdp) => cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }))
+      .then((cdp) =>
+        withTimeout(cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }), 500, ""),
+      )
       .catch(() => undefined);
   }
 }
@@ -406,6 +457,31 @@ async function carryBuiltinBackgroundUrlImpl(
   }
 }
 
+const replayedInitScriptPages = new WeakSet<Page>();
+
+/** 若该 builtin 标签页登记了持久化 initScript，则在跨进程重建的全新 Page 上自动重装。 */
+export async function replayPersistedInitScriptForPage(
+  h: Pick<BrowserBuiltinPagesHost, "getPageCdp">,
+  ref: PageRef,
+  page: Page,
+): Promise<boolean> {
+  const meta = ref.builtinPageMeta.get(page);
+  const key = meta ? `${meta.epoch}:${meta.tabId}` : "page";
+  const script = ref.tabInitScripts?.get(key);
+  if (!script || replayedInitScriptPages.has(page)) return false;
+  replayedInitScriptPages.add(page);
+  try {
+    const cdp = await h.getPageCdp(ref, page);
+    await cdp.send("Page.enable").catch(() => undefined);
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `${script}\n//# sourceURL=cyberslots-init.js`,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 同步桥目标到 builtin 多页桶，并返回目标 Page（找不到时可 mount zero-bounds 降级后重试一次）。 */
 export async function syncBuiltinPageImpl(
   h: BrowserBuiltinPagesHost,
@@ -420,10 +496,18 @@ export async function syncBuiltinPageImpl(
     [...ref.builtinPageMeta.entries()].map(([p, m]) => [m.targetId, p]),
   );
   const existing = byId.get(targetId);
-  if (existing && !existing.isClosed()) {
+      if (existing && !existing.isClosed()) {
     if (!ref.page || ref.page.isClosed())
       h.setBuiltinActionPage(sessionId, ref, existing);
     await syncSessionMockRoutesToPage(ref, existing);
+    await replayPersistedInitScriptForPage(h, ref, existing);
+    if (ref.pendingCoverageMigration && ref.page === existing) {
+      await resumePendingCoverageIfSameOrigin(
+        { cdpSession: h.getPageCdp, refreshPageInfo: h.refreshPageInfo },
+        ref,
+        existing,
+      );
+    }
     return existing;
   }
   const deadline = Date.now() + APP_ATTACH_WAIT_MS;
@@ -444,6 +528,14 @@ export async function syncBuiltinPageImpl(
       if (!ref.page || ref.page.isClosed())
         h.setBuiltinActionPage(sessionId, ref, page);
       await syncSessionMockRoutesToPage(ref, page);
+      await replayPersistedInitScriptForPage(h, ref, page);
+      if (ref.pendingCoverageMigration && ref.page === page) {
+        await resumePendingCoverageIfSameOrigin(
+          { cdpSession: h.getPageCdp, refreshPageInfo: h.refreshPageInfo },
+          ref,
+          page,
+        );
+      }
       return page;
     }
     if (Date.now() > deadline) return undefined;
@@ -547,6 +639,13 @@ export function clearBuiltinActionBindingImpl(
   ref: PageRef,
   opts?: { preserveUserTabExplicit?: boolean },
 ): void {
+  if (ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+    recordCoverageLost(
+      ref,
+      "page-switched",
+      ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+    );
+  }
   void h.dropPageCdp(ref);
   ref.page = undefined;
   ref.origin = "builtin";
@@ -581,6 +680,20 @@ export function setBuiltinActionPageImpl(
   page: Page,
 ): void {
   if (ref.page !== page) {
+    if (ref.page && ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+      let toOrigin = "";
+      try {
+        toOrigin = originKeyOfUrl(page.url());
+      } catch {
+        toOrigin = "";
+      }
+      recordCoverageLost(
+        ref,
+        "page-switched",
+        ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+        toOrigin || undefined,
+      );
+    }
     void rebindMockStateOnPageChange(ref, page);
   }
   clearBuiltinActionBindingImpl(h, ref);

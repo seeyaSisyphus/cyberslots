@@ -155,6 +155,17 @@ function eventDocumentSeq(bucket: PageDebugBucket): number {
   return bucket.pendingDocumentSeq ?? bucket.documentSeq;
 }
 
+function safeInitiatorType(req: Request): "navigation" | "other" {
+  try {
+    if (typeof (req as { isNavigationRequest?: unknown }).isNavigationRequest === "function") {
+      return req.isNavigationRequest() ? "navigation" : "other";
+    }
+  } catch {
+    /* noop */
+  }
+  return req.resourceType() === "document" ? "navigation" : "other";
+}
+
 function reclassifyPendingDocument(bucket: PageDebugBucket): void {
   const pending = bucket.pendingDocumentSeq;
   if (pending === undefined) return;
@@ -415,7 +426,16 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         if (level === "error") {
           const errText = cutText(text, ERROR_TEXT_MAX_CHARS);
           pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
-          pushBounded(bucket.consoleErrorEntries, { text: errText, ts, navigationId: eventDocumentSeq(bucket) }, CONSOLE_ERROR_ENTRY_CAP);
+          pushBounded(
+            bucket.consoleErrorEntries,
+            {
+              text: errText,
+              ts,
+              navigationId: eventDocumentSeq(bucket),
+              ...(sourceLoc ? { source: sourceLoc } : {}),
+            },
+            CONSOLE_ERROR_ENTRY_CAP,
+          );
         }
       } catch {
         /* 回调异常绝不阻断页面事件流 */
@@ -435,7 +455,11 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           CONSOLE_LOG_CAP,
         );
         pushBounded(bucket.consoleErrors, errText, CONSOLE_ERROR_SUMMARY_CAP);
-        pushBounded(bucket.consoleErrorEntries, { text: errText, ts, navigationId: eventDocumentSeq(bucket) }, CONSOLE_ERROR_ENTRY_CAP);
+        pushBounded(
+          bucket.consoleErrorEntries,
+          { text: errText, ts, navigationId: eventDocumentSeq(bucket), source: "pageerror" },
+          CONSOLE_ERROR_ENTRY_CAP,
+        );
       } catch {
         /* noop */
       }
@@ -457,6 +481,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           url: req.url(),
           type: req.resourceType() || "other",
           reqHeaders: safeSyncHeaders(() => req.headers()),
+          initiatorType: safeInitiatorType(req),
           ...(postData !== undefined ? { postData } : {}),
           ts: Date.now(),
           navigationId: eventDocumentSeq(bucket),
@@ -486,6 +511,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             status,
             reqHeaders: safeSyncHeaders(() => req.headers()),
             resHeaders,
+            initiatorType: safeInitiatorType(req),
             partial: true,
             ts: now,
             navigationId: 0,
@@ -504,7 +530,16 @@ export class PwDebugCollector implements PwDebugCollectorLike {
           pushBounded(bucket.netErrors, text, NET_ERROR_SUMMARY_CAP);
           pushBounded(
             bucket.netErrorEntries,
-            { text, ts: now, method: entry.method, url: cleanUrl, status, navigationId: entry.navigationId ?? 0 },
+            {
+              text,
+              ts: now,
+              method: entry.method,
+              url: cleanUrl,
+              status,
+              ...(entry.initiatorType ? { initiatorType: entry.initiatorType } : {}),
+              ...(entry.initiatorUrl ? { initiatorUrl: entry.initiatorUrl } : {}),
+              navigationId: entry.navigationId ?? 0,
+            },
             NET_ERROR_ENTRY_CAP,
           );
         }
@@ -533,6 +568,7 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             type: req.resourceType() || "other",
             error: reason,
             reqHeaders: safeSyncHeaders(() => req.headers()),
+            initiatorType: safeInitiatorType(req),
             ts: now,
             navigationId: 0,
           } as DocumentScoped<WebNetworkEntry>;
@@ -546,7 +582,16 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         pushBounded(bucket.netErrors, text, NET_ERROR_SUMMARY_CAP);
         pushBounded(
           bucket.netErrorEntries,
-          { text, ts: now, method: entry.method, url: cleanUrl, status: "FAILED", navigationId: entry.navigationId ?? 0 },
+          {
+            text,
+            ts: now,
+            method: entry.method,
+            url: cleanUrl,
+            status: "FAILED",
+            ...(entry.initiatorType ? { initiatorType: entry.initiatorType } : {}),
+            ...(entry.initiatorUrl ? { initiatorUrl: entry.initiatorUrl } : {}),
+            navigationId: entry.navigationId ?? 0,
+          },
           NET_ERROR_ENTRY_CAP,
         );
       } catch {

@@ -17,7 +17,8 @@ import type { Dialog, Frame, Page } from "playwright-core";
 
 import { cutText, truncate } from "@shared/text";
 import { L, mainLang } from "../i18n";
-import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
+import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionAbortedError } from "./toolResult";
 
 export type ActionKind =
@@ -559,13 +560,13 @@ export function actionOutcomeSuffix(
 ): string {
   let out = "";
   if (!opts?.skipNav && outcome.navigated && outcome.navUrl) {
-    const url = cutText(redactUrlForTool(outcome.navUrl), 200);
+    const url = cutText(sanitizeTargetUrl(outcome.navUrl), 200);
     out += L(`；已导航到 ${url}`, `; navigated to ${url}`);
   }
   if (outcome.popups.length > 0) {
     const first = outcome.popups[0];
     const id = first ? pageIdOf(first) : undefined;
-    const popupUrl = cutText(redactUrlForTool(first?.url() ?? ""), 80);
+    const popupUrl = cutText(sanitizeTargetUrl(first?.url() ?? ""), 80);
     out += L(
       `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${popupUrl}）`,
       `; new tab detected and focused${id ? ` (pageId=${id})` : ""} (${popupUrl})`,

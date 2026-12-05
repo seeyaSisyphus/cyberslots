@@ -718,4 +718,36 @@ describe("导航证据与跨源过滤可信度", () => {
     expect(parsed.entries[0]).toMatchObject({ id: "old", fromPreviousDocument: true });
     expect(out.text.indexOf("evidenceWarnings")).toBeLessThan(out.text.indexOf('"count"'));
   });
+
+  it("Major #6：includeShape && !includeBody 省略原始 postData，非敏感键普通请求值也不泄漏", () => {
+    const out = formatNetworkResult(
+      {
+        url: "https://a.example/app",
+        title: "t",
+        network: [
+          netEntry({
+            id: "req-1",
+            method: "POST",
+            url: "https://a.example/api/order",
+            postData: '{"customer":"VAL_REQ_99","qty":2}',
+          }),
+        ],
+      },
+      10,
+      false,
+      new Map([["req-1", { body: '{"orderId":"RESP_VAL_77"}', base64Encoded: false } satisfies NetworkBodyOutcome]]),
+      undefined,
+      undefined,
+      { includeShape: true },
+    );
+    expect(out.text).not.toContain("VAL_REQ_99");
+    expect(out.text).not.toContain("RESP_VAL_77");
+    const parsed = JSON.parse(out.text) as {
+      entries: Array<{ postData?: string; body?: string; reqShape?: string; resShape?: string }>;
+    };
+    expect(parsed.entries[0]?.postData).toBeUndefined();
+    expect(parsed.entries[0]?.body).toBeUndefined();
+    expect(parsed.entries[0]?.reqShape).toBe("{customer: string, qty: number}");
+    expect(parsed.entries[0]?.resShape).toBe("{orderId: string}");
+  });
 });

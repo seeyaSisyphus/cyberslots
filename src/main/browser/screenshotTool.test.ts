@@ -9,6 +9,7 @@ import type { FsGuardRule } from "@shared/types";
 import { setMainLang } from "../i18n";
 
 import type { PageRef } from "./pageRef";
+import { computeBufferMd5 } from "./screenshotProvenance";
 import {
   admitSavePath,
   resolveScreenshotFormat,
@@ -461,5 +462,80 @@ describe("screenshotTool — execution", () => {
     expect(second.isError).toBeUndefined();
     expect(second.content[0]?.type === "text" ? second.content[0].text : "").toContain("stale=true");
     expect(shotCount).toBe(3); // 首轮 1 次 + 次轮命中 stale 重拍 1 次
+  });
+
+  it("Major #8：内联缩放或按 scale 落盘时证据 md5 匹配交付字节，而 provenance 保留原始帧 md5", async () => {
+    const dir = makeTmp();
+    const outJpg = join(dir, "scaled.jpg");
+    const rawJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 10, 20, 30, 40]);
+    const resizedInlineJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 99, 88]);
+    const resizedScaleJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 77, 66]);
+    const rawMd5 = computeBufferMd5(rawJpeg);
+    const resizedInlineMd5 = computeBufferMd5(resizedInlineJpeg);
+    const resizedScaleMd5 = computeBufferMd5(resizedScaleJpeg);
+
+    const ref = makeRef();
+    const page = {
+      url: () => "https://example.com/shot",
+      evaluate: async () => ({
+        pageVisible: true,
+        innerWidth: 2000,
+        innerHeight: 1200,
+        devicePixelRatio: 1,
+        readyState: "complete",
+        url: "https://example.com/shot",
+        domNodeCount: 5,
+        bodyTextLength: 50,
+        domSignature: "sig-scale",
+      }),
+    } as unknown as Page;
+
+    const host: TakeScreenshotHost = {
+      cdpSession: async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession),
+      captureJpeg: vi.fn(async () => rawJpeg.toString("base64")),
+      captureImage: vi.fn(async () => ({
+        buffer: rawJpeg,
+        base64: rawJpeg.toString("base64"),
+        format: "jpeg" as const,
+        mimeType: "image/jpeg",
+        surface: "page" as const,
+        provenance: "cdp-surface" as const,
+      })),
+      decodeImage: () => ({
+        width: 2400,
+        height: 1400,
+        bitmap: new Uint8Array(2400 * 1400 * 4).fill(120),
+      }),
+      resizeImage: (_buf, opts) => ({
+        buffer: opts.width === 1200 ? resizedScaleJpeg : resizedInlineJpeg,
+        width: opts.width,
+        height: opts.height,
+        origWidth: 2400,
+        origHeight: 1400,
+      }),
+      isCurrent: () => true,
+      maxInlineChars: 100_000,
+    };
+
+    const inlineRes = await runTakeScreenshotTool(host, ref, page, {});
+    const inlineText = inlineRes.content.find((c) => c.type === "text")?.text ?? "";
+    expect(inlineText).toContain(`md5=${resizedInlineMd5}`);
+    expect(inlineText).not.toContain(`md5=${rawMd5}`);
+    expect(ref.lastScreenshotProvenanceRecord?.md5).toBe(rawMd5);
+    expect(ref.lastScreenshotProvenanceRecord?.format).toBe("jpeg");
+
+    const ref2 = makeRef();
+    const saveRes = await runTakeScreenshotTool(
+      host,
+      ref2,
+      page,
+      { filePath: outJpg, scale: 0.5 },
+      outJpg,
+    );
+    const saveText = saveRes.content.find((c) => c.type === "text")?.text ?? "";
+    const diskMd5 = computeBufferMd5(readFileSync(outJpg));
+    expect(diskMd5).toBe(resizedScaleMd5);
+    expect(saveText).toContain(`md5=${diskMd5}`);
+    expect(saveText).not.toContain(`md5=${rawMd5}`);
   });
 });

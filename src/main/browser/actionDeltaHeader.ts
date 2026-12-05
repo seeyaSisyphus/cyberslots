@@ -6,7 +6,7 @@
  */
 
 import { cutText } from "@shared/text";
-import { redactUrlForTool } from "../util/urlRedact";
+import { sanitizeTargetUrl } from "./actionTargetEcho";
 
 export interface ActionDeltaInput {
   prevUrl?: string;
@@ -20,7 +20,7 @@ export interface ActionDeltaInput {
 export function formatActionDeltaHeader(input: ActionDeltaInput): string {
   const parts: string[] = [];
   if (input.curUrl) {
-    const safeUrl = cutText(redactUrlForTool(input.curUrl), 160);
+    const safeUrl = cutText(sanitizeTargetUrl(input.curUrl), 160);
     if (input.prevUrl && input.prevUrl !== input.curUrl) {
       parts.push(`url->${safeUrl}`);
     } else if (input.urlChanged) {

@@ -17,7 +17,7 @@
  * 「工作区内硬链接指向界外内容」不在本闸口能力内。
  */
 
-import { lstatSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
 import type { FsGuardRule } from "@shared/types";
@@ -174,5 +174,129 @@ export function uploadDeniedText(reason: UploadDenyReason): string {
         "上传被拒绝：该路径被用户的受保护目录规则禁止访问。",
         "Upload rejected: path is blocked by user protected-directory rules.",
       );
+  }
+}
+
+export interface AuthorizedScriptReadOpts {
+  roots: readonly string[];
+  guardRules?: FsGuardRule[];
+  maxBytes: number;
+  label: string;
+}
+
+export type AuthorizedScriptReadResult =
+  | { ok: true; text: string; realPath: string }
+  | { ok: false; error: string };
+
+/**
+ * 审批前准入校验：复用 `admitUploadPath` + `O_NOFOLLOW` + `fstat` 核查普通文件与声明体积上限，
+ * 不读取文件内容，避免审批前把脚本正文读入内存。
+ */
+export function admitAuthorizedScriptFile(
+  rawPath: string,
+  opts: AuthorizedScriptReadOpts,
+): { ok: true; realPath: string } | { ok: false; error: string } {
+  const verdict = admitUploadPath(rawPath, {
+    roots: opts.roots,
+    guardRules: opts.guardRules,
+  });
+  if (!verdict.ok) {
+    return { ok: false, error: uploadDeniedText(verdict.reason) };
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(verdict.realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, error: uploadDeniedText("not-file") };
+    }
+    if (st.size > opts.maxBytes) {
+      return {
+        ok: false,
+        error: L(
+          `${opts.label} 文件体积超过上限（${st.size} > ${opts.maxBytes} 字节）`,
+          `${opts.label} exceeds maximum allowed size (${st.size} > ${opts.maxBytes} bytes)`,
+        ),
+      };
+    }
+    return { ok: true, realPath: verdict.realPath };
+  } catch {
+    return { ok: false, error: uploadDeniedText("stat-failed") };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/**
+ * 复用 `admitUploadPath` 安全读取会话工作区/下载/payload 目录内的脚本文件（如 `scriptPath` / `initScriptPath`）：
+ * O_NOFOLLOW 打开 + fd 体积校验 + 有界 `readSync` 循环（防 fstat 后并发追加突破上限）+ 路径无关拒绝文案。
+ */
+export function readAuthorizedScriptFile(
+  rawPath: string,
+  opts: AuthorizedScriptReadOpts,
+): AuthorizedScriptReadResult {
+  const verdict = admitUploadPath(rawPath, {
+    roots: opts.roots,
+    guardRules: opts.guardRules,
+  });
+  if (!verdict.ok) {
+    return { ok: false, error: uploadDeniedText(verdict.reason) };
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(verdict.realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, error: uploadDeniedText("not-file") };
+    }
+    if (st.size > opts.maxBytes) {
+      return {
+        ok: false,
+        error: L(
+          `${opts.label} 文件体积超过上限（${st.size} > ${opts.maxBytes} 字节）`,
+          `${opts.label} exceeds maximum allowed size (${st.size} > ${opts.maxBytes} bytes)`,
+        ),
+      };
+    }
+    const maxTotal = opts.maxBytes + 1;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(65_536, maxTotal));
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    for (;;) {
+      const remaining = maxTotal - totalRead;
+      if (remaining <= 0) break;
+      const toRead = Math.min(chunkBuf.length, remaining);
+      const n = readSync(fd, chunkBuf, 0, toRead, null);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+      totalRead += n;
+      if (totalRead > opts.maxBytes) {
+        return {
+          ok: false,
+          error: L(
+            `${opts.label} 文件体积超过上限（>${opts.maxBytes} 字节）`,
+            `${opts.label} exceeds maximum allowed size (>${opts.maxBytes} bytes)`,
+          ),
+        };
+      }
+    }
+    const text = Buffer.concat(chunks, totalRead).toString("utf8");
+    return { ok: true, text, realPath: verdict.realPath };
+  } catch {
+    return { ok: false, error: uploadDeniedText("stat-failed") };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }

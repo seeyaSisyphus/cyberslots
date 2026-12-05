@@ -6,9 +6,17 @@ import type { CDPSession, Dialog, Page } from "playwright-core";
 
 import { L } from "../i18n";
 import type { ActionKind, ActionScope } from "./actionScope";
+import { buildTargetIdentity, formatTargetTag } from "./actionTargetEcho";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
-import { INCLUDE_SNAPSHOT_PROP } from "./policyCoreSchemas";
+import {
+  diffDragSnapshots,
+  probeDragEndpoints,
+  runHtml5CdpDrag,
+  type DragDiffSummary,
+} from "./dragHtml5";
+import { INCLUDE_SNAPSHOT_PROP, PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
+import { decodeInlineUploadBase64, validateInlineFileName } from "./inlineUpload";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
 import type { ExecutionContext } from "./sessionGate";
@@ -63,6 +71,7 @@ export const DRAG_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       from_uid: { type: "number", description: "Source element uid." },
       from_selector: { type: "string", description: "Source CSS selector." },
       to_uid: { type: "number", description: "Drop target uid." },
@@ -84,6 +93,7 @@ export const HANDLE_DIALOG_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       action: { type: "string", enum: ["accept", "dismiss"], description: "'accept' or 'dismiss'." },
       promptText: { type: "string", description: "Text for prompt dialog when accepting." },
       includeSnapshot: INCLUDE_SNAPSHOT_PROP,
@@ -173,8 +183,36 @@ export function validateUploadFileArgs(args: Record<string, unknown>): string | 
   if (hasUid && (!Number.isInteger(args.uid) || (args.uid as number) < 1)) {
     return L("upload_file 的 uid 需为正整数", "upload_file uid must be a positive integer");
   }
-  if (typeof args.path !== "string" || !args.path) {
-    return L("upload_file 需要 path 参数", "upload_file requires path");
+  if (args.clear !== undefined && typeof args.clear !== "boolean") {
+    return L("upload_file 的 clear 需为布尔值", "upload_file clear must be a boolean");
+  }
+  const hasPath = args.path !== undefined;
+  const hasInline = args.contentBase64 !== undefined || args.fileName !== undefined;
+  const isClear = args.clear === true;
+  const modeCount = Number(hasPath) + Number(hasInline) + Number(isClear);
+  if (modeCount === 0) {
+    return L(
+      "upload_file 需要 path、（contentBase64 与 fileName）或 clear=true",
+      "upload_file requires path, (contentBase64 and fileName), or clear=true",
+    );
+  }
+  if (modeCount > 1) {
+    return L(
+      "upload_file 的 path、contentBase64/fileName 与 clear=true 请只选一种传入",
+      "Specify only one input mode for upload_file: path, contentBase64/fileName, or clear=true",
+    );
+  }
+  if (hasPath) {
+    if (typeof args.path !== "string" || !args.path) {
+      return L("upload_file 的 path 需为非空字符串", "upload_file path must be a non-empty string");
+    }
+    return undefined;
+  }
+  if (hasInline) {
+    const nameVerdict = validateInlineFileName(args.fileName);
+    if (!nameVerdict.ok) return nameVerdict.error;
+    const b64Verdict = decodeInlineUploadBase64(args.contentBase64);
+    if (!b64Verdict.ok) return b64Verdict.error;
   }
   return undefined;
 }
@@ -218,6 +256,8 @@ export interface InputToolsHost {
   uploadExecErrors: WeakSet<object>;
   awaitDialogSettle?: (sessionId: string) => Promise<void>;
   refreshPageInfo?: (ref: PageRef, page: Page) => Promise<void>;
+  pageIdOf?: (page: Page) => string | undefined;
+  getPageTitle?: (ref: PageRef, page: Page) => string | undefined;
 }
 
 async function resolveDragAnchor(
@@ -275,16 +315,18 @@ export async function runDragTool(
   execution: ExecutionContext,
 ): Promise<PageToolResult> {
   const steps = typeof args.steps === "number" ? args.steps : 10;
+  const fromUid = typeof args.from_uid === "number" ? args.from_uid : undefined;
+  const fromSelector = typeof args.from_selector === "string" ? args.from_selector : undefined;
+  const toUid = typeof args.to_uid === "number" ? args.to_uid : undefined;
+  const toSelector = typeof args.to_selector === "string" ? args.to_selector : undefined;
   const scope = h.beginActionScope(sessionId, ref, page, "drag", isIncludeSnapshotRequested(args.includeSnapshot));
+  let dragEcho = "";
   const err = await h.scoped(sessionId, ref, scope, execution, async () => {
-    const src = await resolveDragAnchor(
+    let src = await resolveDragAnchor(
       h,
       ref,
       page,
-      {
-        uid: typeof args.from_uid === "number" ? args.from_uid : undefined,
-        selector: typeof args.from_selector === "string" ? args.from_selector : undefined,
-      },
+      { uid: fromUid, selector: fromSelector },
       L("拖拽起点", "Drag source"),
     );
     if (!src.ok) return src.error;
@@ -294,8 +336,8 @@ export async function runDragTool(
       ref,
       page,
       {
-        uid: typeof args.to_uid === "number" ? args.to_uid : undefined,
-        selector: typeof args.to_selector === "string" ? args.to_selector : undefined,
+        uid: toUid,
+        selector: toSelector,
         x: typeof args.toX === "number" ? args.toX : undefined,
         y: typeof args.toY === "number" ? args.toY : undefined,
         space: args.space,
@@ -304,19 +346,76 @@ export async function runDragTool(
     );
     if (!dst.ok) return dst.error;
 
-    await page.mouse.move(src.x, src.y);
-    await page.mouse.down();
-    try {
-      await page.mouse.move(dst.x, dst.y, { steps });
-    } finally {
-      await page.mouse.up().catch(() => undefined);
+    // 落点 scrollIntoView 可能改变起点视口坐标：无滚动复测起点，避免把刚滚进视口的落点滚走。
+    if ((fromUid !== undefined || fromSelector) && (toUid !== undefined || toSelector)) {
+      if (fromSelector) {
+        const re = await resolveSelectorPointInFrames(page, fromSelector, undefined, undefined, { noScroll: true });
+        if (re && !("error" in re)) src = { ok: true, x: re.x, y: re.y };
+      } else if (fromUid !== undefined) {
+        const reRect = await h.rectByUid(ref, page, fromUid);
+        if (reRect) src = { ok: true, x: reRect.x + reRect.width / 2, y: reRect.y + reRect.height / 2 };
+      }
+    }
+
+    const before = await probeDragEndpoints(page, src, dst);
+    let dragMode: "html5-cdp" | "pointer-fallback" | "pointer" = "pointer";
+    let dragIntercepted = false;
+    if (before?.isDraggable) {
+      const cdp = await h.cdpSession(ref, page);
+      const html5Res = await runHtml5CdpDrag(page, cdp, src, dst, steps);
+      dragMode = html5Res.mode;
+      dragIntercepted = html5Res.dragIntercepted;
+    } else {
+      await page.mouse.move(src.x, src.y);
+      await page.mouse.down();
+      try {
+        await page.mouse.move(dst.x, dst.y, { steps });
+      } finally {
+        await page.mouse.up().catch(() => undefined);
+      }
+    }
+    const after = before ? await probeDragEndpoints(page, src, dst) : undefined;
+    const diff: DragDiffSummary = diffDragSnapshots(before, after);
+    if (before?.isDraggable && !diff.changed) {
+      return JSON.stringify({
+        ok: false,
+        errorCode: "DRAG_NO_EFFECT",
+        srcTag: before.srcTag,
+        dstTag: before.dstTag,
+        isDraggable: true,
+        dragIntercepted: Boolean(dragIntercepted),
+        diff,
+        error: L(
+          "检测到 HTML5 draggable 元素，但拖拽后起止点 DOM 无变化；请确认源/目标元素均在视口内或绑定了有效 drag/drop 监听器。",
+          "Detected HTML5 draggable element, but no DOM change was observed at source/destination after dragging.",
+        ),
+      });
+    }
+    if (before && after) {
+      const dstCountPart =
+        diff.dstChildCountBefore !== undefined
+          ? ` dstChildren:${diff.dstChildCountBefore}->${diff.dstChildCountAfter}`
+          : "";
+      const movedPart = diff.srcMovedPx !== undefined ? ` srcMovedPx=${diff.srcMovedPx}` : "";
+      dragEcho = ` [drag mode=${dragMode} changed=${diff.changed}${dstCountPart}${movedPart}]`;
     }
     return undefined;
   });
   if (err && !scope.interrupted && !scope.outcome.dialogOpen) {
     return textResult(err, true);
   }
-  const base = L(`已拖拽 ${summarizeDragArgs(args)}`, `Dragged ${summarizeDragArgs(args)}`) + h.outcomeSuffix(scope);
+  const targetTag = formatTargetTag(
+    buildTargetIdentity(
+      scope.activePage,
+      h.pageIdOf?.(scope.activePage),
+      h.getPageTitle?.(ref, scope.activePage) ?? ref.pageTitle,
+    ),
+  );
+  const base =
+    L(`已拖拽 ${summarizeDragArgs(args)}`, `Dragged ${summarizeDragArgs(args)}`) +
+    dragEcho +
+    h.outcomeSuffix(scope) +
+    targetTag;
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
 }
 
@@ -364,10 +463,20 @@ export async function runHandleDialogTool(
     action === "accept" && promptText !== undefined
       ? L(`（已输入 ${promptText.length} 字符）`, ` (entered ${promptText.length} chars)`)
       : "";
+  const targetTag =
+    targetPage && !targetPage.isClosed()
+      ? formatTargetTag(
+          buildTargetIdentity(
+            targetPage,
+            h.pageIdOf?.(targetPage),
+            h.getPageTitle?.(ref, targetPage) ?? ref.pageTitle,
+          ),
+        )
+      : "";
   const base = L(
     `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
     `${actionLabel} dialog:${pending.type}${promptNote}`,
-  );
+  ) + targetTag;
   if (targetPage && !targetPage.isClosed()) {
     return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
   }
@@ -388,7 +497,8 @@ export async function runUploadFileTool(
   uploadRealPath: string | undefined,
   execution: ExecutionContext,
 ): Promise<PageToolResult> {
-  if (!uploadRealPath)
+  const isClear = args.clear === true;
+  if (!isClear && !uploadRealPath)
     return textResult(
       L("上传执行缺少准入路径（内部错误）", "Missing admitted upload path (internal error)"),
       true,
@@ -433,11 +543,17 @@ export async function runUploadFileTool(
           isFileInput = check.result?.value === true;
           if (isFileInput) {
             await cdp.send("DOM.enable").catch(() => undefined);
-            await cdp.send("DOM.setFileInputFiles", { files: [file], objectId });
+            await cdp.send("DOM.setFileInputFiles", { files: isClear ? [] : [file!], objectId });
             return undefined;
           }
         } finally {
           await cdp.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
+        }
+        if (isClear) {
+          return L(
+            "clear: true 仅支持 <input type='file'> 元素",
+            "clear: true only works on <input type='file'> elements",
+          );
         }
         // 非 <input type="file"> 触发器：监听 filechooser 后点击 uid
         const chooserPromise = page.waitForEvent("filechooser", { timeout: 3_000 });
@@ -445,12 +561,12 @@ export async function runUploadFileTool(
         const clickErr = await h.clickByUid(ref, page, uid);
         if (clickErr) return clickErr;
         const chooser = await chooserPromise;
-        await chooser.setFiles(file);
+        await chooser.setFiles(file!);
         return undefined;
       }
 
       if (selector) {
-        await uploadInFrames(page, selector, file, isNonFileInputError);
+        await uploadInFrames(page, selector, isClear ? [] : file!, isNonFileInputError);
       }
       return undefined;
     } catch (err) {
@@ -462,10 +578,18 @@ export async function runUploadFileTool(
   if (errMsg && !scope.interrupted && !scope.outcome.dialogOpen) {
     return textResult(errMsg, true);
   }
-  const base =
-    L(
-      `已上传文件（${file.length} 字符路径）到 ${targetDesc}`,
-      `Uploaded file (${file.length}-char path) to ${targetDesc}`,
-    ) + h.outcomeSuffix(scope);
+  const targetTag = formatTargetTag(
+    buildTargetIdentity(
+      scope.activePage,
+      h.pageIdOf?.(scope.activePage),
+      h.getPageTitle?.(ref, scope.activePage) ?? ref.pageTitle,
+    ),
+  );
+  const summary = isClear
+    ? L(`已清空 ${targetDesc} 的已选文件`, `Cleared uploaded files on ${targetDesc}`)
+    : typeof args.path === "string"
+      ? L(`已上传文件（${file!.length} 字符路径）到 ${targetDesc}`, `Uploaded file (${file!.length}-char path) to ${targetDesc}`)
+      : L(`已上传内联文件到 ${targetDesc}`, `Uploaded inline file to ${targetDesc}`);
+  const base = summary + h.outcomeSuffix(scope) + targetTag;
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
 }

@@ -147,7 +147,10 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
 
     if (def.tier === 'inspect') {
       const storageName = def.name === 'get_storage' ? hooks.storageLabel(hooks.parseStorageType(args.storageType)) : '';
-      if (hooks.requiresPerCallApproval(def, args) || (def.name === 'get_network' && args.includeBody === true)) {
+      if (
+        hooks.requiresPerCallApproval(def, args) ||
+        (def.name === 'get_network' && (args.includeBody === true || typeof args.responseFilePath === 'string'))
+      ) {
         return {
           decision: 'approve',
           reason:
@@ -158,7 +161,10 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
                     '完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批',
                     'Full V8 heap snapshot export (.heapsnapshot, containing all objects in page memory) requires per-call user approval',
                   )
-                : L('network 响应正文读取必须经用户逐次审批', 'Reading network response bodies requires per-call user approval'),
+                : L(
+                    '读取该域 network 响应正文需要用户审批（可按本会话该域授权）',
+                    'Reading network response bodies for this domain requires user approval (can be granted per domain for this session)',
+                  ),
         };
       }
       if (autoMode) return { decision: 'allow' };
@@ -247,7 +253,7 @@ export function grantKey(
     if (def.name === 'memory_snapshot' && args.mode === 'heap') return undefined;
     const host = (contextHost ?? '').trim().toLowerCase();
     if (!host) return undefined;
-    if (def.name === 'get_network' && args.includeBody === true) {
+    if (def.name === 'get_network' && (args.includeBody === true || typeof args.responseFilePath === 'string')) {
       return `${sessionId}|inspect:get_network_body:${host}`;
     }
     return `${sessionId}|inspect:${def.name}:${host}`;

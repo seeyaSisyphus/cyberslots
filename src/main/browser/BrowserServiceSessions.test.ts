@@ -92,6 +92,8 @@ function harness(): Harness {
       const origSend = cdp.send.bind(cdp);
       cdp.send = async (method: string, params?: unknown) => {
         if (method === 'Runtime.callFunctionOn') {
+          const decl = String((params as { functionDeclaration?: string } | undefined)?.functionDeclaration ?? '');
+          if (decl.includes('cs-uid-fp')) return origSend(method, params);
           return { result: { value: { ok: true, mode: 'mouse', x: 10, y: 10 } } };
         }
         return origSend(method, params);
@@ -161,12 +163,22 @@ describe('每会话独立标签页（PageRef 分桶）', () => {
     const uidB = Number(/uid=(\d+) button "P2-btn"/.exec(snap2)?.[1]);
     expect(uidB).toBeGreaterThan(0);
 
-    // A 再活动（导航 + 快照）→ 只动 A 的桶；B 的 uid 依旧可点
+    // A 再活动（导航清缓存 + 重快照）→ 只动 A 的桶；B 的 uid 依旧可点
     await svc.execute('s1', 'navigate_page', { url: 'https://a.example/again' });
-    await svc.execute('s1', 'snapshot', {});
+    // B-02/B-07：显式导航清本桶旧 uid，防跨文档误点复用 backendNodeId；不影响 B 桶
     expect((await svc.execute('s2', 'click', { uid: uidB })).isError).toBeUndefined();
-    // A 的 uid 经同桶重快照后仍可解析（loaderId 罐装不变 → prune 保留）
-    expect((await svc.execute('s1', 'click', { uid: uidA })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'click', { uid: uidA })).isError).toBe(true);
+
+    const snap1After = textOf(await svc.execute('s1', 'snapshot', {}));
+    const uidA2 = Number(/uid=(\d+) button "P1-btn"/.exec(snap1After)?.[1]);
+    expect(uidA2).toBeGreaterThan(uidA);
+    // 同文档重快照后（未导航），prune 保留 uidA2 依旧可解析
+    await svc.execute('s1', 'snapshot', {});
+    expect((await svc.execute('s1', 'click', { uid: uidA2 })).isError).toBeUndefined();
+
+    // Minor #3: 同文档 #hash 导航保留既有 uidA2 仍可点（loaderId 未变且仅 hash 变化）
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/again#section-2' });
+    expect((await svc.execute('s1', 'click', { uid: uidA2 })).isError).toBeUndefined();
   });
 
   it('find 读各会话自己的最近快照底稿', async () => {

@@ -11,6 +11,7 @@ import { isPlainRecord } from "@shared/jsonNarrow";
 import { cutText } from "@shared/text";
 import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { redactUrlForTool } from "../util/urlRedact";
+import { sanitizeTargetTitle } from "./actionTargetEcho";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import {
   firstValidationError,
@@ -28,6 +29,7 @@ import type { PageRef } from "./pageRef";
 import { getPinnedPageViewport } from "./pageRuntime";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
@@ -127,7 +129,7 @@ const VALID_KINDS: ReadonlySet<string> = new Set<VerifyCheckKind>([
   "network_clean",
 ]);
 
-const TOP_ARG_KEYS = new Set(["checks", "timeoutMs", "pollMs", "matrix"]);
+const TOP_ARG_KEYS = new Set(["pageId", "checks", "timeoutMs", "pollMs", "matrix"]);
 const CHECK_ITEM_KEYS = new Set([
   "kind",
   "selector",
@@ -159,6 +161,7 @@ export const VERIFY_PAGE_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       checks: {
         type: "array",
         minItems: 1,
@@ -172,19 +175,18 @@ export const VERIFY_PAGE_TOOL_DEF: BrowserToolDef = {
               enum: [...VALID_KINDS],
 
             },
-            selector: { type: "string", description: "CSS selector (pierces open shadow DOM)." },
-            uid: { type: "integer", minimum: 1, description: "Snapshot uid (single-element checks)." },
-            text: { type: "string", description: "Text for text_present/text_absent." },
-            pattern: { type: "string", description: "URL substring or /regex/flags." },
+            selector: { type: "string" },
+            uid: { type: "integer", minimum: 1 },
+            text: { type: "string" },
+            pattern: { type: "string" },
             value: {
-              description: "Expected value.",
               oneOf: [{ type: "string" }, { type: "boolean" }, { type: "null" }],
             },
-            attribute: { type: "string", description: "Attribute name." },
-            count: { type: "integer", minimum: 0, description: "Expected count." },
-            property: { type: "string", description: "CSS property name." },
-            tolerancePx: { type: "number", minimum: 0, description: "Overflow slack px (default 1)." },
-            message: { type: "string", description: "Optional label." },
+            attribute: { type: "string" },
+            count: { type: "integer", minimum: 0 },
+            property: { type: "string" },
+            tolerancePx: { type: "number", minimum: 0 },
+            message: { type: "string" },
           },
           required: ["kind"],
         },
@@ -889,6 +891,7 @@ export async function runVerifyPageTool(
   ref: PageRef,
   page: Page,
   args: Record<string, unknown>,
+  opts?: { pageId?: string },
 ): Promise<PageToolResult> {
   const err = validateVerifyPageArgs(args);
   if (err) return textResult(err, true);
@@ -915,7 +918,10 @@ export async function runVerifyPageTool(
     const passed = results.every((r) => r.passed);
     if (!passed) await enrichFailedAttribution(host, page, checks, results);
     const viewport = await readVerifyViewportEvidence(page, ref);
+    const title = sanitizeTargetTitle(ref.pageTitle);
     const payload = {
+      ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+      ...(title ? { title } : {}),
       passed,
       passedCount: results.filter((r) => r.passed).length,
       failedCount: results.filter((r) => !r.passed).length,
@@ -928,7 +934,9 @@ export async function runVerifyPageTool(
     };
     const text = JSON.stringify(payload, null, 2);
     return textResult(
-      host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars) ?? text,
+      host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars, {
+        pageId: opts?.pageId,
+      }) ?? text,
     );
   }
 
@@ -1000,7 +1008,10 @@ export async function runVerifyPageTool(
   }
 
   const overallPassed = matrixResults.every((m) => m.passed);
+  const title = sanitizeTargetTitle(ref.pageTitle);
   const payload = {
+    ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+    ...(title ? { title } : {}),
     passed: overallPassed,
     viewportsTested: matrixResults.length,
     failedViewports: matrixResults.filter((m) => !m.passed).length,
@@ -1011,6 +1022,8 @@ export async function runVerifyPageTool(
   };
   const text = JSON.stringify(payload, null, 2);
   return textResult(
-    host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars) ?? text,
+    host.payloadSpill?.spillPayloadResult(sessionId, "verify_page", text, BUDGET.evalResultMaxChars, {
+      pageId: opts?.pageId,
+    }) ?? text,
   );
 }

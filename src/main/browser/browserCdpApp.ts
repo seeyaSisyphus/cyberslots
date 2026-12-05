@@ -12,10 +12,12 @@ import type { ApprovalBroker } from "../infra/approvalBroker";
 import { log } from "../log/logger";
 import { sleep } from "../util/async";
 import type { ActionScopeRegistry } from "./actionScopeRegistry";
+import { recordCoverageLost } from "./coverageMigration";
 import { rebindMockStateOnPageChange } from "./mockTools";
 import type { PageLedger } from "./pageIdentity";
 import type { AttachCdpRequest, AttachCdpResult, CdpAppRef, PageRef } from "./pageRef";
 import { clearSnapshotCaches, syncEmulationViewportForPage } from "./pageRuntime";
+import { originKeyOfUrl } from "./snapshotWire";
 import type { SessionGate } from "./sessionGate";
 
 const APP_ATTACH_POLL_MS = 250;
@@ -287,6 +289,20 @@ export function repointAppPageImpl(
   const next = [...ref.appPages].find((p) => !p.isClosed());
   if (!next) return undefined;
   if (ref.page !== next) {
+    if (ref.page && ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+      let toOrigin = "";
+      try {
+        toOrigin = originKeyOfUrl(next.url());
+      } catch {
+        toOrigin = "";
+      }
+      recordCoverageLost(
+        ref,
+        ref.page.isClosed() ? "page-closed" : "page-switched",
+        ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+        toOrigin || undefined,
+      );
+    }
     void rebindMockStateOnPageChange(ref, next);
   }
   void h.dropPageCdp(ref);

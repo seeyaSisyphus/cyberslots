@@ -109,7 +109,15 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
         const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
         if (!tab) continue;
         const tsList = (tab.netErrorEntries ??= []);
-        tsList.push({ text: entry, ts: Date.now(), ...meta, navigationId: requestId ? tab.netRequestDocuments?.get(requestId) ?? 0 : eventNavigationId(tab) });
+        const netEntry = requestId ? tab.netLog.find((n) => n.id === requestId) : undefined;
+        tsList.push({
+          text: entry,
+          ts: Date.now(),
+          ...meta,
+          ...(netEntry?.initiatorType ? { initiatorType: netEntry.initiatorType } : {}),
+          ...(netEntry?.initiatorUrl ? { initiatorUrl: netEntry.initiatorUrl } : {}),
+          navigationId: requestId ? tab.netRequestDocuments?.get(requestId) ?? 0 : eventNavigationId(tab),
+        });
         if (tsList.length > 100) tsList.shift();
         if (tab.netErrors[tab.netErrors.length - 1] !== entry) {
           tab.netErrors.push(entry);
@@ -676,7 +684,12 @@ export function handleConsoleMessage(params: {
   params.tab.consoleErrors.push(errText);
   if (params.tab.consoleErrors.length > 20) params.tab.consoleErrors.shift();
   const tsList = (params.tab.consoleErrorEntries ??= []);
-  tsList.push({ text: errText, ts: entry.ts, navigationId: entry.navigationId });
+  tsList.push({
+    text: errText,
+    ts: entry.ts,
+    navigationId: entry.navigationId,
+    ...(entry.source ? { source: entry.source } : {}),
+  });
   if (tsList.length > 100) tsList.shift();
   params.pushState(params.g);
 }

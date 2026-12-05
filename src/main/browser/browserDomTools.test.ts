@@ -2,18 +2,21 @@
  * @vitest-environment node
  */
 import { JSDOM } from "jsdom";
-import type { Page } from "playwright-core";
-import { afterEach, describe, expect, it } from "vitest";
+import type { CDPSession, Page } from "playwright-core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildBrowserSnapshot,
   fillBrowserSelector,
   maybeAppendBrowserSnapshot,
   parseUidKey,
+  resolveUidObjectId,
+  SnapshotTargetStaleError,
   type BrowserDomHost,
 } from "./browserDomTools";
 import type { PageRef } from "./pageRef";
-import { UidRegistry } from "./snapshot";
+import { UidRegistry, type SnapNode } from "./snapshot";
+import { enrichLiveFormStates, verifyResolvedNodeFingerprint } from "./snapshotStateEnrich";
 
 const STUBBED_GLOBALS = ["HTMLInputElement", "HTMLTextAreaElement", "InputEvent", "Event"] as const;
 const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
@@ -288,5 +291,147 @@ describe("Snapshot v2 & includeSnapshot='diff'", () => {
     expect(fullSnap).not.toContain("nextOffset=");
     expect(fullSnap).toContain("参会人-000");
     expect(fullSnap).toContain("参会人-649");
+  });
+});
+
+describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor #1 / Minor #3)", () => {
+  it("Major #1 + Minor #1：空指纹、错误 kind、缺少 role/tagName/inputType、strict role 前缀换名一律判 stale；缺少 FrameTree loaderId 一律抛 SNAPSHOT_STALE", async () => {
+    const mockFpCdp = (val: unknown) =>
+      ({
+        send: vi.fn(async () => ({ result: { value: val } })),
+      }) as unknown as CDPSession;
+
+    // 1) 空结果 / 错误 kind / disconnected / 缺 tagName / 缺 role / 缺 inputType 全部 fail-closed
+    expect(await verifyResolvedNodeFingerprint(mockFpCdp(undefined), "o1", { role: "button", name: "Save" })).toMatchObject({ ok: false });
+    expect(await verifyResolvedNodeFingerprint(mockFpCdp(null), "o1", { role: "button", name: "Save" })).toMatchObject({ ok: false });
+    expect(await verifyResolvedNodeFingerprint(mockFpCdp({ kind: "wrong-kind", connected: true, tagName: "button", role: "button", name: "Save" }), "o1", { role: "button", name: "Save" })).toMatchObject({ ok: false });
+    expect(await verifyResolvedNodeFingerprint(mockFpCdp({ kind: "cs-uid-fp", connected: true, role: "button", name: "Save" }), "o1", { role: "button", tagName: "button", name: "Save" })).toMatchObject({ ok: false });
+    expect(await verifyResolvedNodeFingerprint(mockFpCdp({ kind: "cs-uid-fp", connected: true, tagName: "div", role: "", name: "Save" }), "o1", { role: "button", name: "Save" })).toMatchObject({ ok: false });
+    expect(await verifyResolvedNodeFingerprint(mockFpCdp({ kind: "cs-uid-fp", connected: true, tagName: "input", role: "textbox", name: "Email" }), "o1", { role: "textbox", tagName: "input", inputType: "email", name: "Email" })).toMatchObject({ ok: false });
+
+    // 2) Minor #1：严格名称角色禁止双向前缀放行（Save -> Save draft / Delete -> Delete all 均拒）
+    expect(
+      await verifyResolvedNodeFingerprint(
+        mockFpCdp({ kind: "cs-uid-fp", connected: true, tagName: "button", role: "button", name: "Save draft" }),
+        "o1",
+        { role: "button", tagName: "button", name: "Save" },
+      ),
+    ).toMatchObject({ ok: false });
+    expect(
+      await verifyResolvedNodeFingerprint(
+        mockFpCdp({ kind: "cs-uid-fp", connected: true, tagName: "button", role: "button", name: "Delete all" }),
+        "o1",
+        { role: "button", tagName: "button", name: "Delete" },
+      ),
+    ).toMatchObject({ ok: false });
+    expect(
+      await verifyResolvedNodeFingerprint(
+        mockFpCdp({ kind: "cs-uid-fp", connected: true, tagName: "button", role: "button", name: "  Save  " }),
+        "o1",
+        { role: "button", tagName: "button", name: "Save" },
+      ),
+    ).toEqual({ ok: true });
+
+    // 3) FrameTree 缺少 loaderId 时，resolveUidObjectId 必须抛 SNAPSHOT_STALE 且不调用 DOM.resolveNode
+    const ref: PageRef = {
+      page: undefined,
+      creating: undefined,
+      pageUrl: undefined,
+      pageTitle: undefined,
+      screenshot: undefined,
+      screenshotAt: 0,
+      origin: "browser",
+      ownsPage: true,
+      appLabel: undefined,
+      appConnId: undefined,
+      appPages: new Set(),
+      builtinPageMeta: new Map(),
+      uidRegistry: new UidRegistry(),
+      snapPage: undefined,
+      lastSnapshotText: undefined,
+      sensitiveUids: new Set(),
+    };
+    const uid = ref.uidRegistry.getOrAssign("L1_99");
+    let resolveCalled = false;
+    const brokenTreeCdp = {
+      send: vi.fn(async (method: string) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1" } } };
+        if (method === "DOM.resolveNode") resolveCalled = true;
+        return {};
+      }),
+    } as unknown as CDPSession;
+    await expect(resolveUidObjectId(ref, brokenTreeCdp, uid)).rejects.toBeInstanceOf(SnapshotTargetStaleError);
+    expect(resolveCalled).toBe(false);
+  });
+
+  it("Minor #3：enrichLiveFormStates 超时后禁止迟到 CDP 回调发起 callFunctionOn 或修改节点值，且仍释放 objectId", async () => {
+    const ref: PageRef = {
+      page: undefined,
+      creating: undefined,
+      pageUrl: undefined,
+      pageTitle: undefined,
+      screenshot: undefined,
+      screenshotAt: 0,
+      origin: "browser",
+      ownsPage: true,
+      appLabel: undefined,
+      appConnId: undefined,
+      appPages: new Set(),
+      builtinPageMeta: new Map(),
+      uidRegistry: new UidRegistry(),
+      snapPage: undefined,
+      lastSnapshotText: undefined,
+      sensitiveUids: new Set(),
+    };
+    const key1 = "L1_10";
+    const key2 = "L1_11";
+    ref.uidRegistry.getOrAssign(key1);
+    ref.uidRegistry.getOrAssign(key2);
+    const node1: SnapNode = { key: key1, role: "textbox", name: "A", attrs: {}, children: [] };
+    const node2: SnapNode = { key: key2, role: "checkbox", name: "B", attrs: {}, children: [] };
+
+    let callFnCalls = 0;
+    const released: string[] = [];
+    let releaseResolveNode!: () => void;
+    let releaseCallFn!: () => void;
+    const cdp = {
+      send: vi.fn((method: string, params?: Record<string, unknown>) => {
+        if (method === "DOM.resolveNode") {
+          const bid = (params as { backendNodeId?: number })?.backendNodeId;
+          if (bid === 10) {
+            return new Promise((resolve) => {
+              releaseResolveNode = () => resolve({ object: { objectId: "late-obj-10" } });
+            });
+          }
+          return Promise.resolve({ object: { objectId: "late-obj-11" } });
+        }
+        if (method === "Runtime.callFunctionOn") {
+          callFnCalls++;
+          return new Promise((resolve) => {
+            releaseCallFn = () => resolve({ result: { value: { kind: "cs-live-form", checked: true } } });
+          });
+        }
+        if (method === "Runtime.releaseObject") {
+          released.push(String(params?.objectId));
+          return Promise.resolve({});
+        }
+        return Promise.resolve({});
+      }),
+    } as unknown as CDPSession;
+
+    await enrichLiveFormStates(cdp, ref, [node1, node2], true, 25);
+    expect(node1.value).toBeUndefined();
+    expect(node2.attrs.checked).toBeUndefined();
+    expect(callFnCalls).toBe(1);
+
+    // 模拟挂起 CDP 在超时之后才返回：不得触发新的 callFunctionOn，不得回写 node，但必须释放 objectId
+    releaseResolveNode();
+    releaseCallFn();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(callFnCalls).toBe(1);
+    expect(node1.value).toBeUndefined();
+    expect(node2.attrs.checked).toBeUndefined();
+    expect(released).toContain("late-obj-10");
+    expect(released).toContain("late-obj-11");
   });
 });

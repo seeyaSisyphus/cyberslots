@@ -538,6 +538,15 @@ export function wrapUnserializableReturnJs(varName: string): string {
   return ${varName};`;
 }
 
+/** `evaluate_script` 注入脚本的 sourceURL 标识（用于堆栈溯源与 console 来源归因，B-10/B-17）。 */
+export const EVAL_SOURCE_URL = "cyberslots-eval.js";
+
+/** 为页面求值表达式/函数附加 `//# sourceURL=cyberslots-eval.js`（不改动 buildUserEvalExpression 纯返回值）。 */
+export function appendEvalSourceUrl(expr: string): string {
+  if (/\/\/[#@]\s*sourceURL=/.test(expr)) return expr;
+  return `${expr}\n//# sourceURL=${EVAL_SOURCE_URL}`;
+}
+
 /**
  * 为 `evaluate_script` 缺省/空 `args` 生成可安全执行的页面表达式：
  * - 普通表达式与既有 IIFE 原样透传（保障现有测试桩零变化）；
@@ -668,6 +677,9 @@ export async function buildEvalTimeoutResult(opts: {
   page: Pick<Page, "evaluate" | "url" | "isClosed">;
   pageId?: string;
   tabVisible?: boolean;
+  elapsedMs?: number;
+  lastAwaitedStep?: string;
+  recentConsole?: ReadonlyArray<{ level: string; text: string; ts: number }>;
 }): Promise<string> {
   let clipboardBlocked = false;
   let hasFocus: boolean | undefined;
@@ -707,6 +719,9 @@ export async function buildEvalTimeoutResult(opts: {
     error: opts.timeoutText,
     timedOut: true,
     timeoutMs: opts.timeoutMs,
+    ...(typeof opts.elapsedMs === "number" ? { elapsedMs: opts.elapsedMs } : {}),
+    ...(opts.lastAwaitedStep ? { lastAwaitedStep: opts.lastAwaitedStep } : {}),
+    ...(opts.recentConsole?.length ? { recentConsole: opts.recentConsole } : {}),
     vmReset: false,
     pageContextAlive: !opts.page.isClosed(),
     ...(opts.pageId ? { pageId: opts.pageId } : {}),

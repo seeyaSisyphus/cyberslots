@@ -47,6 +47,7 @@ import {
 } from "./browserCdpApp";
 import {
   applyBuiltinBackgroundViewportImpl,
+  awaitBuiltinFocusEmulationImpl,
   builtinMetaForTargetImpl,
   builtinSessionPageImpl,
   builtinTabIdForPageImpl,
@@ -73,6 +74,7 @@ import {
   type BrowserDomHost,
   type ClickUidOptions,
 } from "./browserDomTools";
+import type { FillOptions } from "./fillTrusted";
 import { executeBrowserToolImpl, type BrowserExecuteHost, type SessionInfoResolver } from "./browserExecuteGate";
 import {
   TOOL_TIMEOUT_MS,
@@ -140,7 +142,7 @@ import {
   type ProbePageHost,
 } from "./probePage";
 import { UidRegistry } from "./snapshot";
-import { isBlankPage } from "./snapshotWire";
+import { isBlankPage, originKeyOfUrl } from "./snapshotWire";
 import {
   runClosePage,
   runListPages,
@@ -160,6 +162,7 @@ import {
 import { runNetworkErrorsTool, runNetworkTool, type NetworkToolHost } from "./networkTool";
 import { PwDebugCollector } from "./pwDebugCollector";
 import {
+  readRecentConsoleSummary,
   runClearConsoleTool,
   runConsoleErrorsTool,
   runConsoleTool,
@@ -170,9 +173,11 @@ import { runAuditPageTool, type AuditToolHost } from "./auditTool";
 import { runVerifyPageTool } from "./verifyTool";
 import { recentVerifyFailureContext, resolveDomSourceAttribution } from "./sourceAttribution";
 import { disposeIssuesCollector } from "./diagnosticsTool";
+import { recordCoverageLost, stashCoverageMigrationBeforeGone } from "./coverageMigration";
 import { disposeCodeCoverage } from "./coverageTool";
 import { disposePerfTrace } from "./performanceTool";
 import { disposeAgentRecording } from "./screencastTool";
+import { cleanupSessionUploads, cleanupStagedUpload, clearAllInlineUploadTimers } from "./inlineUpload";
 import { admitSavePath } from "./screenshotTool";
 import { createPayloadSpiller, payloadDirOf, writePayloadFile } from "./payloadSpill";
 import {
@@ -477,30 +482,55 @@ export class BrowserService {
     this.activityTracker.clearInFlight(sessionId);
     this.activityTracker.noteTurnEnded(sessionId);
     this.acting.reset(sessionId);
-    // 回合结束回收该会话的 agent tab（用户手动打开的 tab 永不触碰）。
+    // 回合结束回收该会话的 agent tab（用户手动打开的 tab 及 keepAlive:true 保活页不触碰；releaseSession 全量回收）。
     if (isBuiltinHost(this.host)) {
       const ref = this.pages.get(sessionId);
-      const hadBoundAgent = !!ref?.page && ref.builtinPageMeta.get(ref.page)?.owner === "agent";
-      if (hadBoundAgent && ref) {
+      const preserveTabIds = new Set<string>();
+      if (source !== "sessionReleased" && ref?.keepAliveTabs?.size) {
+        const tabs = this.host.agentListTabs(sessionId, { includeFrozen: true });
+        for (const t of tabs) {
+          if (t.owner === "agent" && ref.keepAliveTabs.has(`${t.epoch}:${t.tabId}`)) {
+            preserveTabIds.add(t.tabId);
+          }
+        }
+      }
+      const boundMeta = ref?.page ? ref.builtinPageMeta.get(ref.page) : undefined;
+      const hadBoundNonPreservedAgent =
+        Boolean(boundMeta && boundMeta.owner === "agent" && !preserveTabIds.has(boundMeta.tabId));
+      if (hadBoundNonPreservedAgent && ref) {
         this.clearBuiltinActionBinding(ref);
         if (!ref.page) {
           ref.emulation = undefined;
           void rebindMockStateOnPageChange(ref, undefined);
         }
-        markAgentTabClosed(ref);
+        if (preserveTabIds.size === 0) markAgentTabClosed(ref);
       }
       // 先捕获 pageId 快照并标 stale，再关 tab：账本 markStale 已摘活页，close
       // 事件不会把记录降级成休眠 id（否则旧 id 可能被下一轮 tab 复用）。
       const agents = this.ledger
         .liveRecords()
-        .filter((r) => r.origin === "builtin" && r.ownsPage && r.owner === sessionId);
-      if (agents.length > 0 && ref) markAgentTabClosed(ref);
+        .filter(
+          (r) =>
+            r.origin === "builtin" &&
+            r.ownsPage &&
+            r.owner === sessionId &&
+            (!r.builtin || !preserveTabIds.has(r.builtin.tabId)),
+        );
+      if (agents.length > 0 && ref && preserveTabIds.size === 0) markAgentTabClosed(ref);
       const turnEndReason = L("回合结束，agent 标签页已回收", "Turn ended; agent tab recycled");
       for (const rec of agents) {
         this.ledger.markStale(rec.id, turnEndReason);
       }
-      this.ledger.clearDormantBuiltin(sessionId, turnEndReason, { onlyOwned: true });
-      this.host.closeAgentTabs(sessionId);
+      if (preserveTabIds.size === 0) {
+        this.ledger.clearDormantBuiltin(sessionId, turnEndReason, { onlyOwned: true });
+        this.host.closeAgentTabs(sessionId);
+      } else {
+        this.ledger.clearDormantBuiltin(sessionId, turnEndReason, {
+          onlyOwned: true,
+          preserveTabIds,
+        });
+        this.host.closeAgentTabs(sessionId, { preserveTabIds });
+      }
     }
     // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
     this.pushState();
@@ -809,12 +839,15 @@ export class BrowserService {
       ...[...this.pages.values()].map((ref) => disposeCodeCoverage(ref)),
       ...[...this.pages.values()].map((ref) => this.closeIsolatedContexts(ref)),
     ]).then(() => this.closeQuietly(browser, "stop"));
-    for (const ref of this.pages.values()) {
+    for (const [sid, ref] of this.pages) {
       ref.offPage?.();
       for (const off of [...(ref.appPageOff?.values() ?? [])]) off();
       disposeIssuesCollector(ref);
       ref.lastPerfReport = undefined;
+      this.clearRefStagedUploads(sid, ref);
+      cleanupSessionUploads(sid);
     }
+    clearAllInlineUploadTimers();
     this.pwDebug.detachAll();
     // CDP 接管的 app 连接一并断开（connectOverCDP 的 close 只拆 WebSocket
     // 连接，不杀目标应用进程 —— 见 attachCdpApp 注释）；context 'page' 监听随摘。
@@ -876,7 +909,7 @@ export class BrowserService {
       await disposeCodeCoverage(ref);
       await this.dropPageCdp(ref);
       await this.closeIsolatedContexts(ref);
-      this.resetRef(ref);
+      this.resetRef(ref, undefined, false, false, false, sessionId);
       if (refOwns && page && !page.isClosed())
         await page.close().catch(() => undefined);
     }
@@ -911,8 +944,9 @@ export class BrowserService {
       appRef.offPage();
       await appRef.browser.close().catch(() => undefined);
     }
-    // 3c) claude --mcp-config 按会话物化文件随会话一并清理（重复开合不堆积）。
+    // 3c) claude --mcp-config 按会话物化文件及内联上传暂存随会话一并清理（重复开合不堆积）。
     this.mcp.forgetSession(sessionId);
+    cleanupSessionUploads(sessionId);
     if (this.focusSessionId === sessionId) this.focusSessionId = undefined;
     // 4) 串行锁：不在这里等待在途执行段；清锁登记不等于取消底层动作，
     //    未终态页面屏障仍由 SessionGate 持有到 actionSettled。
@@ -1012,12 +1046,25 @@ export class BrowserService {
   /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。
    *  preserveAlive=true（仅单活动页关闭时）保留仍存活且归属本会话的后台托管页监听；
    *  preserveSessionMocks=true（builtin 单页关闭/跨进程换页时）保留 scope:'session' 的 Mock 规则。 */
+  private clearRefStagedUploads(sessionId: string | undefined, ref: PageRef): void {
+    if (!ref.stagedUploadDirs?.size) return;
+    const dirs = [...ref.stagedUploadDirs];
+    ref.stagedUploadDirs.clear();
+    if (!sessionId) return;
+    for (const dir of dirs) cleanupStagedUpload(sessionId, dir);
+  }
+
   private resetRef(
     ref: PageRef,
     reason = L("页面已关闭或连接已换代", "Page closed or connection replaced"),
     preserveAlive = false,
     preserveSessionMocks = false,
+    preserveCoverageLost = false,
+    sessionId?: string,
   ): void {
+    const ownerSid =
+      sessionId ?? [...this.pages.entries()].find(([, r]) => r === ref)?.[0];
+    this.clearRefStagedUploads(ownerSid, ref);
     if (preserveSessionMocks) {
       void rebindMockStateOnPageChange(ref, undefined);
     } else {
@@ -1053,6 +1100,8 @@ export class BrowserService {
     ref.appPages.clear();
     ref.builtinPageMeta.clear();
     ref.builtinTabViewports?.clear();
+    ref.tabInitScripts?.clear();
+    ref.keepAliveTabs?.clear();
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
@@ -1063,6 +1112,11 @@ export class BrowserService {
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
+    if (!preserveCoverageLost) {
+      ref.pendingCoverageMigration = undefined;
+      ref.lastCoverageLost = undefined;
+      ref.lastCoverageLostReason = undefined;
+    }
   }
 
   /** 页面级 CDP 缓存与 freshness：实现在 pageRuntime.ts 叶子。 */
@@ -1082,6 +1136,13 @@ export class BrowserService {
   }
 
   private dropPageCdp(ref: PageRef): Promise<void> {
+    if (ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+      recordCoverageLost(
+        ref,
+        "page-switched",
+        ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+      );
+    }
     disposeIssuesCollector(ref);
     ref.lastPerfReport = undefined;
     return dropRuntimePageCdp(ref, () => [
@@ -1507,10 +1568,20 @@ export class BrowserService {
               .some((t) => t.epoch === closedMeta.epoch && t.tabId === closedMeta.tabId)
           : false;
       if (!stillLiveTab && closedMeta) {
-        ref.builtinTabViewports?.delete(`${closedMeta.epoch}:${closedMeta.tabId}`);
+        const key = `${closedMeta.epoch}:${closedMeta.tabId}`;
+        ref.builtinTabViewports?.delete(key);
+        ref.tabInitScripts?.delete(key);
+        ref.keepAliveTabs?.delete(key);
       }
       ref.pageViewports?.delete(page);
       if (wasActive) {
+        if (ref.coverage && ref.coverage.page === page) {
+          if (stillLiveTab && closedMeta) {
+            stashCoverageMigrationBeforeGone(ref, page, `${closedMeta.epoch}:${closedMeta.tabId}`);
+          } else {
+            recordCoverageLost(ref, "page-closed", ref.coverage.expectedOrigin ?? "");
+          }
+        }
         clearBuiltinActionBindingImpl(this.builtinPagesHost(), ref, {
           preserveUserTabExplicit: stillLiveTab,
         });
@@ -1525,11 +1596,11 @@ export class BrowserService {
         } else if (stillLiveTab) {
           void rebindMockStateOnPageChange(ref, undefined);
         } else {
-          if (ref.appPages.size === 0) this.resetRef(ref, undefined, false, true);
+          if (ref.appPages.size === 0) this.resetRef(ref, undefined, false, true, true);
           if (closedMeta?.owner === "agent") markAgentTabClosed(ref);
         }
       } else if (!stillLiveTab && ref.appPages.size === 0 && !ref.page) {
-        this.resetRef(ref, undefined, false, true);
+        this.resetRef(ref, undefined, false, true, true);
       }
       log.info(
         "browser",
@@ -1567,7 +1638,10 @@ export class BrowserService {
         return;
       }
     }
-    this.resetRef(ref, undefined, true, true);
+    if (ref.coverage?.page === page) {
+      recordCoverageLost(ref, "page-closed", ref.coverage.expectedOrigin ?? "");
+    }
+    this.resetRef(ref, undefined, true, true, true);
     log.info("browser", "session tab closed/crashed, bucket reset", {
       sessionId,
     });
@@ -1787,6 +1861,16 @@ export class BrowserService {
       deniedByApproval: (summary, hint) => this.deniedByApproval(summary, hint),
       recordAction: (def, summary, ms, ok, error, sessionId, turnStale) =>
         this.recordAction(def, summary, ms, ok, error, sessionId, turnStale),
+      trackStagedUpload: (sessionId, stagingDir) => {
+        const ref = this.refFor(sessionId);
+        if (!ref.stagedUploadDirs) ref.stagedUploadDirs = new Set();
+        ref.stagedUploadDirs.add(stagingDir);
+      },
+      clearStagedUploads: (sessionId) => {
+        const ref = this.pages.get(sessionId);
+        if (ref) this.clearRefStagedUploads(sessionId, ref);
+        cleanupSessionUploads(sessionId);
+      },
       run: (
         sessionId,
         def,
@@ -1879,14 +1963,16 @@ export class BrowserService {
       scoped: (sessionId, ref, scope, execution, action, opts) =>
         this.scoped(sessionId, ref, scope, execution, action, opts),
       clickByUid: (ref, page, uid, opts) => this.clickByUid(ref, page, uid, opts),
-      fillByUid: (ref, page, uid, value) =>
-        this.fillByUid(ref, page, uid, value),
-      fillBySelector: (page, selector, value) =>
-        this.fillBySelector(page, selector, value),
+      fillByUid: (ref, page, uid, value, opts) =>
+        this.fillByUid(ref, page, uid, value, opts),
+      fillBySelector: (page, selector, value, opts) =>
+        this.fillBySelector(page, selector, value, opts),
       isBackgroundAgentPage: (sessionId, ref, page) =>
         this.isBackgroundAgentPage(sessionId, ref, page),
       applyBuiltinBackgroundViewport: (sessionId, ref, page) =>
         this.applyBuiltinBackgroundViewport(sessionId, ref, page),
+      awaitBuiltinFocusEmulation: (sessionId, ref, page) =>
+        awaitBuiltinFocusEmulationImpl(this.builtinPagesHost(), sessionId, ref, page),
       setPageViewport: (sessionId, ref, page, opts) =>
         this.setPageViewport(sessionId, ref, page, opts),
       clearViewportOverride: (sessionId, ref, page) =>
@@ -1918,6 +2004,24 @@ export class BrowserService {
         },
         encodePng: ({ bitmap, width, height }) =>
           nativeImage.createFromBitmap(bitmap, { width, height }).toPNG(),
+        resizeImage: (buffer, opts) => {
+          const image = nativeImage.createFromBuffer(buffer);
+          const { width: origWidth, height: origHeight } = image.getSize();
+          if (origWidth <= 0 || origHeight <= 0) {
+            throw new Error(L("IMAGE_DECODE_FAILED: 无法解码图片", "IMAGE_DECODE_FAILED: Failed to decode image"));
+          }
+          const resized = image.resize({
+            width: Math.max(1, Math.round(opts.width)),
+            height: Math.max(1, Math.round(opts.height)),
+            quality: "good",
+          });
+          const { width, height } = resized.getSize();
+          const outBuf =
+            opts.format === "png"
+              ? resized.toPNG()
+              : resized.toJPEG(Math.max(1, Math.min(100, Math.round(opts.quality ?? 85))));
+          return { buffer: outBuf, width, height, origWidth, origHeight };
+        },
       },
       cdpSession: (ref, page) => this.getPageCdp(ref, page),
       isCurrentPage: (ref, page) =>
@@ -1969,6 +2073,7 @@ export class BrowserService {
           ref,
           page,
           args,
+          { pageId: this.ledger.idOf(page) },
         ),
       runVerifyPage: (sessionId, ref, page, args) =>
         runVerifyPageTool(
@@ -2001,7 +2106,10 @@ export class BrowserService {
           ref,
           page,
           args,
+          { pageId: this.ledger.idOf(page) },
         ),
+      recentConsoleSummary: (sessionId, ref, page, limit) =>
+        readRecentConsoleSummary(this as unknown as ConsoleToolHost, sessionId, ref, page, limit),
       admitSavePath: (sessionId, candidatePath, allowDirectory, requireDirectory) =>
         admitSavePath(candidatePath, {
           roots: [...this.uploadRoots(sessionId), payloadDirOf(sessionId)],
@@ -2305,7 +2413,23 @@ export class BrowserService {
     if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
       throw new Error(L("页面已被其他会话认领，拒绝绑定", "Page already claimed by another session; binding rejected"));
     this.watchPage(sessionId, ref, page);
-    if (ref.page !== page) {
+    if (ref.page && ref.page !== page) {
+      if (ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+        let toOrigin = "";
+        try {
+          toOrigin = originKeyOfUrl(page.url());
+        } catch {
+          toOrigin = "";
+        }
+        recordCoverageLost(
+          ref,
+          "page-switched",
+          ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+          toOrigin || undefined,
+        );
+      }
+      void rebindMockStateOnPageChange(ref, page);
+    } else if (ref.page !== page) {
       void rebindMockStateOnPageChange(ref, page);
     }
     void this.dropPageCdp(ref);
@@ -2554,6 +2678,7 @@ export class BrowserService {
     return {
       getPageCdp: (ref, page) => this.getPageCdp(ref, page),
       refreshPageInfo: (ref, page) => this.refreshPageInfo(ref, page),
+      pageIdOf: (page) => this.ledger.idOf(page),
     };
   }
 
@@ -2596,8 +2721,9 @@ export class BrowserService {
     page: Page,
     uid: number,
     value: string,
+    opts?: FillOptions,
   ): Promise<string | undefined> {
-    return fillBrowserUid(this.domHost(), ref, page, uid, value);
+    return fillBrowserUid(this.domHost(), ref, page, uid, value, opts);
   }
 
   /** selector 填值/勾选/下拉（fill 与 fill_form 共用）：支持 input/textarea/
@@ -2606,8 +2732,9 @@ export class BrowserService {
     page: Page,
     selector: string,
     value: string,
+    opts?: FillOptions,
   ): Promise<string | undefined> {
-    return fillBrowserSelector(page, selector, value);
+    return fillBrowserSelector(page, selector, value, opts);
   }
 
   /** includeSnapshot=true 时在动作回执后附新快照（默认 false，不回灌）。 */
@@ -2678,9 +2805,10 @@ export class BrowserService {
           { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
           {
             optionId: "allow_session",
-            name: def.name === "get_network" && args.includeBody === true
-              ? L("本会话允许所有 network", "Allow all network for this session")
-              : L("本会话允许该域", "Allow this domain for session"),
+            name:
+              def.name === "get_network" && (args.includeBody === true || typeof args.responseFilePath === "string")
+                ? L("本会话允许该域 network 正文", "Allow network bodies for this domain")
+                : L("本会话允许该域", "Allow this domain for session"),
             kind: "allow_always",
           },
           { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },

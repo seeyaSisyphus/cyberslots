@@ -67,8 +67,10 @@ export function earlyMockToolResult(
       !ref?.mockUnmatchedPolicy &&
       !ref?.mockRuntimes?.size &&
       !(ref?.droppedPageMockIds?.length) &&
+      !(ref?.expiredPageMocks?.length) &&
       !(ref?.mockBlockedRequests?.length) &&
-      !(ref?.mockMethodMismatches?.length)
+      !(ref?.mockMethodMismatches?.length) &&
+      !ref?.mockUnmatchedPassthroughCount
     ) {
       return textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules"));
     }
@@ -125,14 +127,30 @@ function wakeHitWaiters(
   entry.hitWaiters.clear();
 }
 
-function appendDroppedPageMocks(ref: MockRouteBucket, entries: readonly MockRouteEntry[]): void {
+function appendDroppedPageMocks(
+  ref: MockRouteBucket,
+  entries: readonly MockRouteEntry[],
+  reason = "page-changed",
+): void {
   if (entries.length === 0) return;
+  const now = Date.now();
   const prevIds = ref.droppedPageMockIds ?? [];
   const newIds: string[] = [];
   for (const e of entries) {
     if (!prevIds.includes(e.id) && !newIds.includes(e.id)) {
       newIds.push(e.id);
     }
+    ref.expiredPageMocks = recordBoundedRing(
+      ref.expiredPageMocks,
+      {
+        ruleId: e.id,
+        urlPattern: formatMockPattern(e.urlPattern),
+        scope: "page",
+        expiredAt: now,
+        reason,
+      },
+      50,
+    );
   }
   if (newIds.length === 0) return;
   ref.droppedPageMockCount = (ref.droppedPageMockCount ?? 0) + newIds.length;
@@ -159,9 +177,12 @@ export function resetMockState(ref: MockRouteBucket): void {
   ref.mockHits = undefined;
   ref.droppedPageMockCount = undefined;
   ref.droppedPageMockIds = undefined;
+  ref.expiredPageMocks = undefined;
   ref.mockUnmatchedPolicy = undefined;
+  ref.mockUnmatchedPolicyExplicit = undefined;
   ref.mockMethodMismatches = undefined;
   ref.mockBlockedRequests = undefined;
+  ref.mockUnmatchedPassthroughCount = undefined;
   const runtimes = ref.mockRuntimes;
   ref.mockRuntimes = undefined;
   if (runtimes) {
@@ -177,17 +198,28 @@ export async function rebindMockStateOnPageChange(
 ): Promise<void> {
   const entries = ref.mockRoutes ?? [];
   const droppedEntries = entries.filter((e) => e.scope !== "session" && e.active !== false && e.enabled);
-  appendDroppedPageMocks(ref, droppedEntries);
+  appendDroppedPageMocks(ref, droppedEntries, "page-changed");
   const savedDroppedCount = ref.droppedPageMockCount ?? 0;
   const savedDroppedIds = ref.droppedPageMockIds ? [...ref.droppedPageMockIds] : [];
+  const savedExpired = ref.expiredPageMocks ? [...ref.expiredPageMocks] : [];
+  const savedPassthroughCount = ref.mockUnmatchedPassthroughCount ?? 0;
   const sessionEntries = entries.filter((e) => e.scope === "session" && e.active);
-  const keepGuard = Boolean(ref.mockUnmatchedPolicy && ref.mockUnmatchedPolicy !== "passthrough");
+  const preserveExplicitPassthrough =
+    ref.mockUnmatchedPolicyExplicit === true && ref.mockUnmatchedPolicy === undefined;
+  const keepGuard =
+    Boolean(ref.mockUnmatchedPolicy && ref.mockUnmatchedPolicy !== "passthrough") &&
+    (sessionEntries.length > 0 || ref.mockUnmatchedPolicyExplicit === true || nextPage === undefined);
   if (sessionEntries.length === 0 && !keepGuard) {
     resetMockState(ref);
+    if (preserveExplicitPassthrough) {
+      ref.mockUnmatchedPolicyExplicit = true;
+    }
     if (savedDroppedCount > 0) {
       ref.droppedPageMockCount = savedDroppedCount;
       if (savedDroppedIds.length > 0) ref.droppedPageMockIds = savedDroppedIds;
     }
+    if (savedExpired.length > 0) ref.expiredPageMocks = savedExpired;
+    if (savedPassthroughCount > 0) ref.mockUnmatchedPassthroughCount = savedPassthroughCount;
     return;
   }
   for (const entry of entries) {
@@ -204,6 +236,8 @@ export async function rebindMockStateOnPageChange(
     ref.droppedPageMockCount = savedDroppedCount;
     if (savedDroppedIds.length > 0) ref.droppedPageMockIds = savedDroppedIds;
   }
+  if (savedExpired.length > 0) ref.expiredPageMocks = savedExpired;
+  if (savedPassthroughCount > 0) ref.mockUnmatchedPassthroughCount = savedPassthroughCount;
   const runtimes = ref.mockRuntimes;
   if (runtimes) {
     for (const [page, runtime] of [...runtimes]) {
@@ -294,10 +328,13 @@ export async function clearMockRoutes(
   if (!options.ruleId) {
     ref.mockResetEpoch = (ref.mockResetEpoch ?? 0) + 1;
     ref.mockUnmatchedPolicy = undefined;
+    ref.mockUnmatchedPolicyExplicit = undefined;
     ref.mockMethodMismatches = undefined;
     ref.mockBlockedRequests = undefined;
     ref.droppedPageMockIds = undefined;
     ref.droppedPageMockCount = undefined;
+    ref.expiredPageMocks = undefined;
+    ref.mockUnmatchedPassthroughCount = undefined;
     const inFlight = inFlightRuntimeInstalls.get(ref);
     if (inFlight?.size) {
       await Promise.all([...inFlight.values()].map((item) => item.promise.catch(() => undefined)));
@@ -365,10 +402,15 @@ export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult
     const shadow = shadows.get(entry.id);
     const mismatchSamples =
       entry.hitCount === 0 ? mismatches.filter((m) => m.ruleId === entry.id).slice(-5) : [];
+    const targetPage = entry.scope === "session" ? ref?.page : entry.page;
+    const runtimeAttached = Boolean(targetPage && !targetPage.isClosed() && ref?.mockRuntimes?.has(targetPage));
+    const currentPage =
+      entry.scope === "session" ? Boolean(ref?.page && !ref.page.isClosed()) : ref?.page === entry.page;
+    const active = Boolean(entry.active && entry.enabled && runtimeAttached && currentPage);
     return {
       ruleId: entry.id,
       scope: entry.scope ?? "page",
-      scopeExpiresOn: entry.scope === "session" ? "session" : "page-navigation",
+      scopeExpiresOn: entry.scope === "session" ? "session" : "tab-switch-or-process-swap",
       priority: entry.config.priority ?? 0,
       urlPattern: formatMockPattern(entry.urlPattern),
       method: entry.config.match.method,
@@ -390,8 +432,10 @@ export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult
       specificity: mockRuleSpecificity(entry),
       fetchReal: entry.config.fetchReal,
       enabled: entry.enabled,
-      active: entry.active,
-      currentPage: entry.scope === "session" ? true : ref?.page === entry.page,
+      active,
+      runtimeAttached,
+      currentPage,
+      status: active ? "active" : !entry.enabled ? "disabled" : !currentPage ? "inactive-page" : "detached",
       hitCount: entry.hitCount,
       lastHitAt: entry.lastHitAt,
       pendingHoldCount: entry.pendingHolds?.size ?? 0,
@@ -405,6 +449,7 @@ export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult
   });
   const policy = ref?.mockUnmatchedPolicy ?? "passthrough";
   const blocked = ref?.mockBlockedRequests ?? [];
+  const expired = ref?.expiredPageMocks ?? [];
   // 紧凑 JSON（无缩进）：最坏 50 规则 × 10 步 ≈ 25KB，不值得为只读列举走落盘。
   return textResult(
     JSON.stringify({
@@ -412,8 +457,10 @@ export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult
       count: mocks.length,
       unmatchedPolicy: policy,
       ...(blocked.length > 0 ? { blockedCount: blocked.length, blockedRequests: blocked.slice(-20) } : {}),
+      ...(ref?.mockUnmatchedPassthroughCount ? { unmatchedPassthroughCount: ref.mockUnmatchedPassthroughCount } : {}),
       ...(mismatches.length > 0 ? { unmatchedMethodWarnings: mismatches.slice(-20) } : {}),
       ...(ref?.droppedPageMockIds?.length ? { mocksLost: ref.droppedPageMockIds } : {}),
+      ...(expired.length > 0 ? { expiredMocks: expired.slice(-20) } : {}),
     }),
   );
 }
@@ -706,6 +753,7 @@ async function handleUnmatchedRoute(
       .catch(() => undefined);
     return;
   }
+  ref.mockUnmatchedPassthroughCount = (ref.mockUnmatchedPassthroughCount ?? 0) + 1;
   await route.fallback().catch((error: unknown) => {
     log.warn("browser", "mock dispatcher fallback failed", { reason: errorText(error) });
   });
@@ -780,7 +828,7 @@ async function installRuntime(ref: MockRouteBucket, page: Page): Promise<MockPag
           wakeHitWaiters(entry, "closed");
         }
       }
-      appendDroppedPageMocks(ref, closedDropped);
+      appendDroppedPageMocks(ref, closedDropped, "page-closed");
       releaseSessionHoldsForPage(ref, page);
     };
     page.on?.("close", onPageClose);
@@ -921,11 +969,17 @@ export async function runMockTool(
     const hadPolicy = Boolean(ref.mockUnmatchedPolicy);
     const hadDiagnostics = Boolean(
       ref.droppedPageMockIds?.length ||
+      ref.expiredPageMocks?.length ||
       ref.mockBlockedRequests?.length ||
-      ref.mockMethodMismatches?.length,
+      ref.mockMethodMismatches?.length ||
+      ref.mockUnmatchedPassthroughCount,
     );
     ref.droppedPageMockCount = undefined;
     ref.droppedPageMockIds = undefined;
+    if (!args.ruleId) {
+      ref.expiredPageMocks = undefined;
+      ref.mockUnmatchedPassthroughCount = undefined;
+    }
     const result = await clearMockRoutes(ref, {
       ...(typeof args.ruleId === "string" ? { ruleId: args.ruleId } : {}),
     });
@@ -1001,8 +1055,10 @@ export async function runMockTool(
         );
       }
       ref.mockUnmatchedPolicy = nextPolicy;
+      ref.mockUnmatchedPolicyExplicit = true;
     } else {
       ref.mockUnmatchedPolicy = undefined;
+      ref.mockUnmatchedPolicyExplicit = true;
       for (const [p] of [...(ref.mockRuntimes ?? [])]) {
         await dropRuntimeIfUnused(ref, p);
       }
@@ -1156,13 +1212,17 @@ export async function runMockTool(
   ref.mockRoutes = live;
   ref.droppedPageMockCount = undefined;
   ref.droppedPageMockIds = undefined;
+  ref.expiredPageMocks = undefined;
   if (parsed.value.unmatchedPolicy !== undefined) {
+    ref.mockUnmatchedPolicyExplicit = true;
     ref.mockUnmatchedPolicy = parsed.value.unmatchedPolicy === "passthrough" ? undefined : parsed.value.unmatchedPolicy;
     if (ref.mockUnmatchedPolicy === undefined) {
       for (const [p] of [...(ref.mockRuntimes ?? [])]) {
         await dropRuntimeIfUnused(ref, p);
       }
     }
+  } else if (ref.mockUnmatchedPolicy === undefined && !ref.mockUnmatchedPolicyExplicit) {
+    ref.mockUnmatchedPolicy = "block-writes";
   }
   log.info("browser", "mock route registered", {
     sessionId,
@@ -1205,9 +1265,9 @@ export async function runMockTool(
       ruleId: entry.id,
       urlPattern: formatMockPattern(urlPattern),
       scope,
-      scopeExpiresOn: scope === "session" ? "session" : "page-navigation",
+      scopeExpiresOn: scope === "session" ? "session" : "tab-switch-or-process-swap",
       priority: config.priority ?? 0,
-      ...(ref.mockUnmatchedPolicy ? { unmatchedPolicy: ref.mockUnmatchedPolicy } : {}),
+      unmatchedPolicy: ref.mockUnmatchedPolicy ?? "passthrough",
       steps: config.steps.length,
       specificity: mockRuleSpecificity(entry),
       ...(config.times !== undefined ? { times: config.times, remainingTimes: entry.remainingTimes } : {}),
@@ -1292,6 +1352,7 @@ async function runMockBatchTool(
     completed,
     failed: 0,
     unattempted: 0,
+    unmatchedPolicy: ref.mockUnmatchedPolicy ?? "passthrough",
     ruleIds: registeredRuleIds,
     results,
     message: L(`已批量注册 ${completed} 个 Mock 规则`, `Batch registered ${completed} mock rule(s)`),

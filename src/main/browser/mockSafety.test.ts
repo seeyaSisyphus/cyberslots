@@ -385,4 +385,36 @@ describe("mockSafety — 未命中写保护 / method 偏差 / priority / 规则�
     expect(sFake.closed).toBe(false);
     expect(JSON.parse(textOf(dotRes)).shadowedBy).toBeUndefined();
   });
+
+  it("Minor #1：显式 unmatchedPolicy='passthrough' 在无 session 规则切页后仍保留，不被下一条规则偷翻回 block-writes", async () => {
+    const { page, ref } = harness("pass-keep");
+    const rPass = await runMockTool(
+      "s1",
+      ref,
+      page,
+      "mock_route",
+      { ruleId: "p-1", urlPattern: "/api/a", unmatchedPolicy: "passthrough", body: "ok" },
+      () => true,
+    );
+    expect(rPass.isError).toBeUndefined();
+    expect(ref.mockUnmatchedPolicyExplicit).toBe(true);
+    expect(ref.mockUnmatchedPolicy).toBeUndefined();
+
+    const nextPage = new FakePage("pass-next") as unknown as Page;
+    await rebindMockStateOnPageChange(ref, nextPage);
+    ref.page = nextPage;
+    expect(ref.mockUnmatchedPolicyExplicit).toBe(true);
+    expect(ref.mockUnmatchedPolicy).toBeUndefined();
+
+    const rNext = await runMockTool(
+      "s1",
+      ref,
+      nextPage,
+      "mock_route",
+      { ruleId: "p-2", urlPattern: "/api/b", body: "ok" },
+      () => true,
+    );
+    expect(rNext.isError).toBeUndefined();
+    expect(ref.mockUnmatchedPolicy).toBeUndefined();
+  });
 });

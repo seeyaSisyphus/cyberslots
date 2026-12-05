@@ -4,6 +4,12 @@ import { L } from "../i18n";
 import { log } from "../log/logger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { inspectOriginChangedText } from "./approvalText";
+import {
+  classifyConsoleEntrySource,
+  matchesSourceFilter,
+  SOURCE_FILTER_VALUES,
+  type SourceFilter,
+} from "./consoleSourceKind";
 import { formatConsoleResult, formatErrorEntriesResult } from "./dataTools";
 import { resolveConsoleSourceMaps } from "./diagnosticsTool";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
@@ -11,7 +17,7 @@ import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
-import { BUDGET } from "./policy";
+import { BUDGET, maskSensitiveInlineText, redactTextUrls, truncate } from "./policy";
 import { clampInt, hostOf, inspectOriginChanged, originKeyOfUrl, safePageUrl } from "./snapshotWire";
 
 export interface ConsoleToolHost {
@@ -26,6 +32,12 @@ export interface ConsoleToolOptions {
   expectedOrigin?: string;
   signal?: AbortSignal;
   pageId?: string;
+}
+
+function parseSourceArg(raw: unknown): SourceFilter | undefined {
+  return typeof raw === "string" && (SOURCE_FILTER_VALUES as readonly string[]).includes(raw)
+    ? (raw as SourceFilter)
+    : undefined;
 }
 
 export async function runConsoleTool(
@@ -53,6 +65,7 @@ export async function runConsoleTool(
   const limit = clampInt(args.limit, BUDGET.devtoolsMaxLimit, BUDGET.devtoolsDefaultLimit);
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const level = typeof args.level === "string" && args.level.trim() ? args.level.trim() : undefined;
+  const source = parseSourceArg(args.source);
   const snap = wb && tabId
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.consoleSnapshot(page).catch(() => null);
@@ -71,6 +84,13 @@ export async function runConsoleTool(
         if (args.includePreviousDocument !== true && navEntry.navigationId !== undefined && snap.navigationId !== undefined && navEntry.navigationId !== snap.navigationId) return false;
         if (since !== undefined && e.ts < since) return false;
         if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
+        if (
+          source &&
+          source !== "all" &&
+          !matchesSourceFilter(classifyConsoleEntrySource({ source: e.source, text: e.text }, snap.url), source)
+        ) {
+          return false;
+        }
         return true;
       })
       .slice(-limit);
@@ -85,8 +105,14 @@ export async function runConsoleTool(
   const out = formatConsoleResult(
     targetSnap,
     limit,
-    since !== undefined || level !== undefined || args.includePreviousDocument !== true || opts?.pageId
-      ? { since, level, includePreviousDocument: args.includePreviousDocument === true, ...(opts?.pageId ? { pageId: opts.pageId } : {}) }
+    since !== undefined || level !== undefined || source !== undefined || args.includePreviousDocument !== true || opts?.pageId
+      ? {
+          since,
+          level,
+          ...(source ? { source } : {}),
+          includePreviousDocument: args.includePreviousDocument === true,
+          ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+        }
       : undefined,
   );
   if (args.clear === true) {
@@ -138,12 +164,18 @@ export async function runConsoleErrorsTool(
     return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
-  const source = snap.consoleErrorEntries?.length ? snap.consoleErrorEntries : snap.consoleErrors;
+  const sourceFilter = parseSourceArg(args.source);
+  const entriesSource = snap.consoleErrorEntries?.length ? snap.consoleErrorEntries : snap.consoleErrors;
   const out = formatErrorEntriesResult(
     snap,
-    source,
-    since !== undefined || args.includePreviousDocument !== true || opts?.pageId
-      ? { since, includePreviousDocument: args.includePreviousDocument === true, ...(opts?.pageId ? { pageId: opts.pageId } : {}) }
+    entriesSource,
+    since !== undefined || sourceFilter !== undefined || args.includePreviousDocument !== true || opts?.pageId
+      ? {
+          since,
+          ...(sourceFilter ? { source: sourceFilter } : {}),
+          includePreviousDocument: args.includePreviousDocument === true,
+          ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+        }
       : undefined,
   );
   if (args.clear === true) {
@@ -178,4 +210,33 @@ export async function runClearConsoleTool(
     ref.mockBlockedRequests = undefined;
   }
   return textResult(JSON.stringify({ cleared: true, target, ts: Date.now() }));
+}
+
+/** 供 evaluate_script 超时诊断读取最近脱敏 console 摘要（best-effort，不抛错）。 */
+export async function readRecentConsoleSummary(
+  host: Pick<ConsoleToolHost, "builtinWebBrowser" | "builtinTabIdForPage" | "pwDebug">,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+  limit = 5,
+): Promise<Array<{ level: string; text: string; ts: number }> | undefined> {
+  try {
+    const wb = host.builtinWebBrowser();
+    const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
+    const pwDebug = !wb ? host.pwDebug : undefined;
+    const snap =
+      wb && tabId
+        ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
+        : pwDebug
+          ? await pwDebug.consoleSnapshot(page).catch(() => null)
+          : null;
+    if (!snap?.console?.length) return undefined;
+    return snap.console.slice(-Math.max(1, limit)).map((entry) => ({
+      level: entry.level,
+      text: truncate(maskSensitiveInlineText(redactTextUrls(entry.text, "full")), 160),
+      ts: entry.ts,
+    }));
+  } catch {
+    return undefined;
+  }
 }

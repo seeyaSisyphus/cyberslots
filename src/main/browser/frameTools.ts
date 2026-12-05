@@ -28,7 +28,14 @@ import {
   selectorPointMessages,
 } from "./browserDomTools";
 import { BUDGET } from "./budget";
-import { invokePageFn, serializePageFnArgs, stripTrailingTriviaAndSemis, wrapUnserializableReturnJs } from "./pageEval";
+import {
+  appendEvalSourceUrl,
+  buildUserEvalExpression,
+  invokePageFn,
+  serializePageFnArgs,
+  stripTrailingTriviaAndSemis,
+  wrapUnserializableReturnJs,
+} from "./pageEval";
 import type { PageRef } from "./pageRef";
 
 export type WaitState = "attached" | "visible" | "hidden" | "detached" | "stable";
@@ -259,31 +266,37 @@ export function fillInFrames(
   page: Page,
   selector: string,
   value: string,
-  mainFill: (page: Page, sel: string, val: string) => Promise<string | undefined> = (p, s, v) =>
-    fillBrowserSelector(p, s, v),
+  mainFill: (page: Page, sel: string, val: string, opts?: { trusted?: boolean }) => Promise<string | undefined> = (
+    p,
+    s,
+    v,
+    o,
+  ) => fillBrowserSelector(p, s, v, o),
+  opts?: { trusted?: boolean },
 ): Promise<string | undefined> {
   const parts = splitFrameSelector(selector);
   if (parts.length === 1 && pageFrames(page).length <= 1) {
-    return mainFill(page, parts[0]!, value);
+    return mainFill(page, parts[0]!, value, opts);
   }
-  return fillInFramesMulti(page, selector, value, mainFill);
+  return fillInFramesMulti(page, selector, value, mainFill, opts);
 }
 
 async function fillInFramesMulti(
   page: Page,
   selector: string,
   value: string,
-  mainFill: (page: Page, sel: string, val: string) => Promise<string | undefined>,
+  mainFill: (page: Page, sel: string, val: string, opts?: { trusted?: boolean }) => Promise<string | undefined>,
+  opts?: { trusted?: boolean },
 ): Promise<string | undefined> {
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
-  if (!frame) return mainFill(page, leafSelector, value);
-  return fillBrowserSelector(frame, leafSelector, value);
+  if (!frame) return mainFill(page, leafSelector, value, opts);
+  return fillBrowserSelector(frame, leafSelector, value, opts);
 }
 
 export function uploadInFrames(
   page: Page,
   selector: string,
-  file: string,
+  file: string | string[],
   isNonFileInputError: (err: unknown) => boolean,
 ): Promise<void> {
   const parts = splitFrameSelector(selector);
@@ -296,7 +309,7 @@ export function uploadInFrames(
 async function uploadInFramesMulti(
   page: Page,
   selector: string,
-  file: string,
+  file: string | string[],
   isNonFileInputError: (err: unknown) => boolean,
 ): Promise<void> {
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
@@ -307,13 +320,21 @@ async function runUploadOnTarget(
   page: Page,
   target: Page | Frame,
   leafSelector: string,
-  file: string,
+  file: string | string[],
   isNonFileInputError: (err: unknown) => boolean,
 ): Promise<void> {
   try {
     await target.setInputFiles(leafSelector, file, { timeout: 10_000 });
   } catch (err) {
     if (!isNonFileInputError(err)) throw err;
+    if (Array.isArray(file)) {
+      throw new Error(
+        L(
+          "clear: true 仅支持 <input type='file'> 元素",
+          "clear: true only works on <input type='file'> elements",
+        ),
+      );
+    }
     const chooserPromise = page.waitForEvent("filechooser", { timeout: 3_000 });
     chooserPromise.catch(() => undefined);
     await target.click(leafSelector, { timeout: 10_000 });
@@ -374,15 +395,26 @@ export async function computeFrameViewportOffset(
   return null;
 }
 
-/** 计算包含子 iframe 内元素在内的主视口点击/悬停坐标（含显式 `>>` 与自动子帧探测）。 */
-export async function resolveSelectorPointInFrames(
+export interface ResolvedSelectorTarget {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  targetFrame?: Frame;
+  frameLocalX?: number;
+  frameLocalY?: number;
+}
+
+/** 计算包含子 iframe 内元素在内的主视口坐标与目标帧信息（供点击、命中测试等复用）。 */
+export async function resolveSelectorTargetInFrames(
   page: Page,
   selector: string,
   offsetX?: number,
   offsetY?: number,
-): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
+  opts?: { noScroll?: boolean },
+): Promise<ResolvedSelectorTarget | { error: string } | undefined> {
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
-  if (!frame) return resolveSelectorPoint(page, leafSelector, offsetX, offsetY);
+  if (!frame) return resolveSelectorPoint(page, leafSelector, offsetX, offsetY, opts);
 
   const errMsgs = selectorPointMessages();
   // 先在子帧内执行相同的可见性、scrollIntoView 与 offset 边界校验
@@ -403,6 +435,7 @@ export async function resolveSelectorPointInFrames(
     offsetY ?? null,
     errMsgs,
     true,
+    opts?.noScroll === true,
   )) as {
     localX?: number;
     localY?: number;
@@ -474,7 +507,28 @@ export async function resolveSelectorPointInFrames(
       ),
     };
   }
-  return { x: absX, y: absY, width: local.width ?? 0, height: local.height ?? 0 };
+  return {
+    x: absX,
+    y: absY,
+    width: local.width ?? 0,
+    height: local.height ?? 0,
+    targetFrame: frame,
+    frameLocalX: local.localX,
+    frameLocalY: local.localY,
+  };
+}
+
+/** 计算包含子 iframe 内元素在内的主视口点击/悬停坐标（含显式 `>>` 与自动子帧探测）。 */
+export async function resolveSelectorPointInFrames(
+  page: Page,
+  selector: string,
+  offsetX?: number,
+  offsetY?: number,
+  opts?: { noScroll?: boolean },
+): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
+  const res = await resolveSelectorTargetInFrames(page, selector, offsetX, offsetY, opts);
+  if (!res || "error" in res) return res;
+  return { x: res.x, y: res.y, width: res.width, height: res.height };
 }
 
 export type WaitForSelectorResult =
@@ -730,11 +784,11 @@ export async function evaluateWithArgs(
         cdp.send("Runtime.callFunctionOn", {
           objectId: resolvedObjectIds[0]!,
           arguments: callArgs,
-          functionDeclaration: `async function(...__args) {
+          functionDeclaration: appendEvalSourceUrl(`async function(...__args) {
             const __fn = (${cleaned}\n);
             const __csVal = typeof __fn === "function" ? await __fn(...__args) : await __fn;
             ${guardBody}
-          }`,
+          }`),
           awaitPromise: true,
           returnByValue: true,
         }),
@@ -750,11 +804,11 @@ export async function evaluateWithArgs(
     const serialized = serializePageFnArgs(args);
     const res = (await withTimeout(
       cdp.send("Runtime.evaluate", {
-        expression: `(async (...__args) => {
+        expression: appendEvalSourceUrl(`(async (...__args) => {
           const __fn = (${cleaned}\n);
           const __csVal = typeof __fn === "function" ? await __fn(...__args) : await __fn;
           ${guardBody}
-        })(${serialized})`,
+        })(${serialized})`),
         awaitPromise: true,
         returnByValue: true,
       }),
@@ -791,6 +845,43 @@ export async function evaluateWithArgs(
   }
 }
 
+/** 根据 frameSelector（支持 `iframe.a >> iframe.b`、`name=`、`url=`）定位目标 Frame，供 evaluate_script 使用。 */
+export async function resolveTargetFrameForEval(page: Page, frameSelector: string): Promise<Frame> {
+  const parts = splitFrameSelector(frameSelector);
+  return resolveChainFrame(page, parts);
+}
+
+/** 在指定 Frame 内执行带/不带原始参数的 `evaluate_script` 脚本。 */
+export async function evaluateInFrame(
+  frame: Frame,
+  script: string,
+  args: readonly unknown[] | undefined,
+  timeoutMs: number,
+  timeoutText: string,
+): Promise<unknown> {
+  if (!args || args.length === 0) {
+    return withTimeout(
+      frame.evaluate(appendEvalSourceUrl(buildUserEvalExpression(script))),
+      timeoutMs,
+      timeoutText,
+    );
+  }
+  const cleaned = cleanScriptSource(script);
+  const guardBody = wrapUnserializableReturnJs("__csVal");
+  const serialized = serializePageFnArgs(args);
+  return withTimeout(
+    frame.evaluate(
+      appendEvalSourceUrl(`(async (...__args) => {
+        const __fn = (${cleaned}\n);
+        const __csVal = typeof __fn === "function" ? await __fn(...__args) : await __fn;
+        ${guardBody}
+      })(${serialized})`),
+    ),
+    timeoutMs,
+    timeoutText,
+  );
+}
+
 export const INIT_SCRIPT_MAX_BYTES = 65_536;
 
 /** `navigate_page` / `reload` 缓存绕过与一次性 initScript 作用域包裹（finally 全量还原）。 */
@@ -798,12 +889,20 @@ export async function withNavEnhancements<T>(
   getCdp: (ref: PageRef, page: Page) => Promise<CDPSession>,
   ref: PageRef,
   page: Page,
-  opts: { ignoreCache?: boolean; initScript?: string; initMarkerKey?: string; initMarkerValue?: string },
+  opts: {
+    ignoreCache?: boolean;
+    initScript?: string;
+    persistInitScript?: boolean;
+    tagSourceUrl?: boolean;
+    initMarkerKey?: string;
+    initMarkerValue?: string;
+  },
   runNav: () => Promise<T>,
 ): Promise<T> {
   const wantIgnoreCache = opts.ignoreCache === true;
   const initScript =
     typeof opts.initScript === "string" && opts.initScript.trim() ? opts.initScript : undefined;
+  const persistInitScript = opts.persistInitScript === true;
   if (initScript) {
     const byteLen = Buffer.byteLength(initScript, "utf8");
     if (byteLen > INIT_SCRIPT_MAX_BYTES) {
@@ -828,17 +927,26 @@ export async function withNavEnhancements<T>(
     }
     if (initScript) {
       await cdp.send("Page.enable").catch(() => undefined);
+      const tagged =
+        opts.tagSourceUrl || persistInitScript || opts.initMarkerKey
+          ? `${initScript}\n//# sourceURL=cyberslots-init.js`
+          : initScript;
       const source = opts.initMarkerKey
-        ? `${initScript}\n;try { globalThis[${JSON.stringify(opts.initMarkerKey)}] = ${JSON.stringify(opts.initMarkerValue ?? "1")}; } catch {}`
-        : initScript;
+        ? `${tagged}\n;try { globalThis[${JSON.stringify(opts.initMarkerKey)}] = ${JSON.stringify(opts.initMarkerValue ?? "1")}; } catch {}`
+        : tagged;
       const reg = (await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
         source,
       })) as { identifier?: string } | undefined;
       scriptId = typeof reg?.identifier === "string" ? reg.identifier : undefined;
+      if (persistInitScript) {
+        const meta = ref.builtinPageMeta?.get(page);
+        const key = meta ? `${meta.epoch}:${meta.tabId}` : "page";
+        (ref.tabInitScripts ??= new Map()).set(key, initScript);
+      }
     }
     return await runNav();
   } finally {
-    if (scriptId) {
+    if (scriptId && !persistInitScript) {
       await cdp
         .send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId })
         .catch(() => undefined);

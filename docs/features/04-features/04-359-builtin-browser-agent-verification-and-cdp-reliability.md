@@ -180,7 +180,7 @@
 
 ### 11.3 Mock 未命中写保护与诊断（功能设计遗漏 · 新增 `src/main/browser/mockSafety.ts`）
 
-- `mock_route({ unmatchedPolicy })`：`passthrough`（默认，行为不变）/ `block-writes`（`POST`·`PUT`·`PATCH`·`DELETE`）/ `block-api`（再加 `xhr`·`fetch`）。未命中任何规则且命中策略时，直接 `499 + { error: "MOCK_UNMATCHED_BLOCKED", policy, method, url(脱敏) }` 就地拒绝并记入 `mockBlockedRequests` —— **绝不 `route.fallback()`** 把写请求透给真实后端。可单独 `mock_route({ unmatchedPolicy })` 只设策略，无需同时给 `urlPattern`。
+- `mock_route({ unmatchedPolicy })`：`passthrough` / `block-writes`（`POST`·`PUT`·`PATCH`·`DELETE`）/ `block-api`（再加 `xhr`·`fetch`）。**2026-12-05 起默认值从 `passthrough` 改为 `block-writes`（注册任意规则且未声明策略时）** —— 未命中即透传会让写请求落到真实后端，详见 [4.372](04-372-builtin-browser-feedback-b01-b19-and-review-hardening.md) §3；显式 `passthrough` 仍可用，且跨切页保留该偏好。未命中任何规则且命中策略时，直接 `499 + { error: "MOCK_UNMATCHED_BLOCKED", policy, method, url(脱敏) }` 就地拒绝并记入 `mockBlockedRequests` —— **绝不 `route.fallback()`** 把写请求透给真实后端。可单独 `mock_route({ unmatchedPolicy })` 只设策略，无需同时给 `urlPattern`。
 - **CORS 预检豁免**：`OPTIONS` 既不被 `block-*` 阻断、也不计入 method 不符告警（跨域带 `Content-Type: application/json` 的写请求会先发预检，把它当写请求会直接把整条链路打死）。
 - 诊断面：`priority`（−100…100）参与 `priority → specificity → LIFO` 排序；`findMethodMismatchRules` 记录「同 URL 但 method 不符」样本；`detectShadowedMockRules` 检出被宽规则遮蔽的规则（`shadowedBy`）；`filterActiveMethodMismatches` 只报仍启用且零命中的规则；切页丢弃页级规则时记 `droppedPageMockIds` 并作为 `mocksLost` 显式回报（不再被下一次绑定覆盖成空）。`list_mocks` 附 `priority` / `scopeExpiresOn` / `shadowedBy` / `likelyMethodMismatch` 与拦截记录，`get_network` 投影告警摘要；`clear_mocks` 全清时一并复位策略与三个诊断环。
 - 生命周期：`installRuntime` 单飞带代次（`mockResetEpoch`），在途安装返回后复核代次与 runtime 身份才写入规则（消「列表说有、页面无 dispatcher」的幽灵规则与「已清策略被回滚复活」）；每条规则的 `page.once("close")` 改为运行时级单监听并在卸载时解绑；`hold` 的挂起请求按所属页释放，关页不再误放行他页 hold。

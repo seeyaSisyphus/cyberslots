@@ -191,6 +191,32 @@ export class PageLedger {
     return true;
   }
 
+  /** 为尚未挂载 Page 的 builtin 标签页（如 frozen 恢复页）分配/复用休眠 pageId，供 list_pages / select_page 使用。 */
+  ensureDormantBuiltin(owner: string, builtin: PageBuiltinKey, ownsPage: boolean): string {
+    const key = PageLedger.builtinKey(builtin);
+    const existingId = this.byBuiltin.get(key);
+    if (existingId !== undefined && !this.stale.has(existingId)) {
+      const rec = this.byId.get(existingId);
+      if (rec && (rec.owner === undefined || rec.owner === owner)) return existingId;
+      const dormant = this.dormantBuiltin.get(existingId);
+      if (dormant && (dormant.owner === undefined || dormant.owner === owner)) return existingId;
+    }
+    const id = this.nextId();
+    this.dormantBuiltin.set(id, { key: { ...builtin }, owner, ownsPage });
+    this.byBuiltin.set(key, id);
+    while (this.dormantBuiltin.size > STALE_CAP) {
+      const oldest = this.dormantBuiltin.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      const old = this.dormantBuiltin.get(oldest);
+      this.dormantBuiltin.delete(oldest);
+      if (old) {
+        const oldKey = PageLedger.builtinKey(old.key);
+        if (this.byBuiltin.get(oldKey) === oldest) this.byBuiltin.delete(oldKey);
+      }
+    }
+    return id;
+  }
+
   /** 关页后摘除活记录；builtin 保留 `(epoch,tabId)→id` 供同一 tab 重建复用。 */
   release(page: object): void {
     const rec = this.byPage.get(page);
@@ -269,11 +295,12 @@ export class PageLedger {
   clearDormantBuiltin(
     owner?: string,
     reason?: string,
-    opts?: { onlyOwned?: boolean },
+    opts?: { onlyOwned?: boolean; preserveTabIds?: ReadonlySet<string> },
   ): void {
     for (const [id, dormant] of [...this.dormantBuiltin]) {
       if (owner !== undefined && dormant.owner !== owner) continue;
       if (opts?.onlyOwned && !dormant.ownsPage) continue;
+      if (opts?.preserveTabIds?.has(dormant.key.tabId)) continue;
       this.dormantBuiltin.delete(id);
       const key = PageLedger.builtinKey(dormant.key);
       if (this.byBuiltin.get(key) === id) this.byBuiltin.delete(key);

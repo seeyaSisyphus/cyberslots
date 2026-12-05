@@ -141,6 +141,7 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     const cdp = fakeCdpSession(page);
     const fnDecls: string[] = [];
     cdp.send = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "L1" } } };
       if (method === "DOM.resolveNode") return { object: { objectId: "obj-42" } };
       if (method === "Runtime.callFunctionOn") {
         fnDecls.push(String(params?.functionDeclaration ?? ""));
@@ -204,6 +205,7 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
     cdp.send = (async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "L1" } } };
       if (method === "DOM.resolveNode") return { object: { objectId: "obj-77" } };
       if (method === "Runtime.callFunctionOn") return { result: { value: "el-prefix:hello" } };
       return {};
@@ -233,6 +235,7 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     const cdpFail = fakeCdpSession(page);
     const released: string[] = [];
     cdpFail.send = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "L1" } } };
       if (method === "DOM.resolveNode") return { object: { objectId: "obj-77" } };
       if (method === "Runtime.callFunctionOn") return { exceptionDetails: { text: "Boom" } };
       if (method === "Runtime.releaseObject") released.push(String(params?.objectId));

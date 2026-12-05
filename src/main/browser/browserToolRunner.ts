@@ -6,7 +6,7 @@
 import type { CDPSession, Page } from "playwright-core";
 
 import { L, mainLang } from "../i18n";
-import { withTimeout } from "../util/async";
+import { sleep, withTimeout } from "../util/async";
 import { inspectOriginChangedText } from "./approvalText";
 import {
   actionConfirmationText,
@@ -14,9 +14,11 @@ import {
   type ActionKind,
   type ActionScope,
 } from "./actionScope";
+import { checkPageIdGuard, formatPageTargetTag } from "./actionTargetEcho";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
 import { SnapshotTargetStaleError, type ClickUidOptions } from "./browserDomTools";
+import type { FillOptions } from "./fillTrusted";
 import { sameBuiltinTargetIdentity } from "./builtinTargetPlan";
 import { runGetCssStylesTool } from "./cssStylesTool";
 import { buildDomProbeScript, redactDomProbeResult } from "./domProbe";
@@ -24,14 +26,17 @@ import { settleDomQuiet } from "./domQuiet";
 import { runEmulateTool } from "./emulateTool";
 import {
   clickInFrames,
+  evaluateInFrame,
   evaluateWithArgs,
   extractContentInFrames,
   fillInFrames,
   hoverInFrames,
   resolveSelectorPointInFrames,
+  resolveTargetFrameForEval,
   waitForSelectorInFrames,
   withNavEnhancements,
 } from "./frameTools";
+import { runClickAtTool } from "./hitTestProbe";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import {
   isDialogBlockedTool,
@@ -44,14 +49,16 @@ import { createMockBodyPathReader, runMockTool } from "./mockTools";
 import {
   degradedNavErrorResult,
   historyNavResolvingLostLifecycle,
+  isAllowedNavUrl,
   parseNavWaitUntil,
   runNavOrReloadAction,
 } from "./navProbe";
+import { withNavCoverageMigration } from "./coverageMigration";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import type { PageLedger } from "./pageIdentity";
 import { appendEnvironmentToErrorResult, probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
-import { getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
+import { clearSnapshotCaches, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { PageExecutionGuard } from "./pageTools";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
 import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
@@ -76,6 +83,7 @@ import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { searchSnapshot } from "./snapshot";
 import { clampChars, clampWaitMs, originKeyOfUrl } from "./snapshotWire";
 import {
+  appendEvalSourceUrl,
   buildEvalTimeoutResult,
   buildUserEvalExpression,
   classifyStructuredEvalError,
@@ -188,14 +196,17 @@ export interface BrowserToolRunHost {
     page: Page,
     uid: number,
     value: string,
+    opts?: FillOptions,
   ) => Promise<string | undefined>;
   fillBySelector: (
     page: Page,
     selector: string,
     value: string,
+    opts?: FillOptions,
   ) => Promise<string | undefined>;
   isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
   applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
+  awaitBuiltinFocusEmulation?: (sessionId: string, ref: PageRef, page: Page) => Promise<void>;
   setPageViewport: (
     sessionId: string,
     ref: PageRef,
@@ -256,6 +267,7 @@ export interface BrowserToolRunHost {
       assertContext?: () => string | undefined;
       expectedOrigin?: string;
       signal?: AbortSignal;
+      approvedResponseFilePath?: string;
     },
   ) => Promise<PageToolResult>;
   runGetNetwork: (
@@ -268,6 +280,7 @@ export interface BrowserToolRunHost {
       expectedOrigin?: string;
       originFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
       signal?: AbortSignal;
+      approvedResponseFilePath?: string;
     },
   ) => Promise<PageToolResult>;
   runGetStorage: (
@@ -289,13 +302,24 @@ export interface BrowserToolRunHost {
     page: Page,
     args: Record<string, unknown>,
   ) => Promise<PageToolResult>;
+  recentConsoleSummary?: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    limit?: number,
+  ) => Promise<ReadonlyArray<{ level: string; text: string; ts: number }> | undefined>;
   admitSavePath?: (
     sessionId: string,
     candidatePath: string,
     allowDirectory?: boolean,
     requireDirectory?: boolean,
   ) => ReturnType<SavePathAdmitter>;
-  visualCodec?: Pick<VisualCompareHost, "decodeImage" | "encodePng">;
+  visualCodec?: Pick<VisualCompareHost, "decodeImage" | "encodePng"> & {
+    resizeImage?: (
+      buffer: Buffer,
+      opts: { width: number; height: number; format: "png" | "jpeg"; quality?: number },
+    ) => { buffer: Buffer; width: number; height: number; origWidth: number; origHeight: number };
+  };
 }
 
 function sessionSpill(
@@ -410,9 +434,19 @@ async function runBrowserToolBodyDispatch(
     uploadExecErrors: h.uploadExecErrors,
     awaitDialogSettle: (sid) => h.awaitDialogSettle?.(sid) ?? Promise.resolve(),
     refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
+    pageIdOf: (p) => h.ledger.idOf(p),
+    getPageTitle: (r) => r.pageTitle,
   };
 
   if (def.name === "handle_dialog") {
+    const dialogTargetPage = ref.pendingDialog?.page ?? ref.page;
+    const dialogMismatch = await checkPageIdGuard(
+      args.pageId,
+      dialogTargetPage,
+      dialogTargetPage ? h.ledger.idOf(dialogTargetPage) : undefined,
+      ref.pageTitle,
+    );
+    if (dialogMismatch) return textResult(dialogMismatch, true);
     return runHandleDialogTool(inputHost, sessionId, ref, args);
   }
   if (def.name === "set_mock_enabled" || def.name === "clear_mocks") {
@@ -448,6 +482,13 @@ async function runBrowserToolBodyDispatch(
   }
   if (def.name === "code_coverage" && args.action === "stop") {
     const covPage = (ref.coverage?.page ?? ref.page) as Page | undefined;
+    const covMismatch = await checkPageIdGuard(
+      args.pageId,
+      covPage,
+      covPage ? h.ledger.idOf(covPage) : undefined,
+      ref.pageTitle,
+    );
+    if (covMismatch) return textResult(covMismatch, true);
     if (
       (expectedPage &&
         (!covPage ||
@@ -477,6 +518,7 @@ async function runBrowserToolBodyDispatch(
       {
         expectedOrigin: execution.expectedInspectOrigin,
         assertContext: () => inspectGuardError(covPage),
+        pageId: covPage ? h.ledger.idOf(covPage) : undefined,
       },
     );
   }
@@ -515,7 +557,13 @@ async function runBrowserToolBodyDispatch(
   if (def.tier === "inspect" && execution.expectedInspectOrigin === undefined) {
     execution.expectedInspectOrigin = originKeyOfUrl(page.url());
   }
+  const pageMismatch = await checkPageIdGuard(args.pageId, page, h.ledger.idOf(page), ref.pageTitle);
+  if (pageMismatch) return textResult(pageMismatch, true);
+  const targetTagOf = (p: Page): string => formatPageTargetTag(p, h.ledger.idOf(p), ref.pageTitle);
   h.applyBuiltinBackgroundViewport(sessionId, ref, page);
+  if (def.tier === "write" || def.name === "hover") {
+    await h.awaitBuiltinFocusEmulation?.(sessionId, ref, page);
+  }
 
   if (ref.pendingDialog && ref.pendingDialog.page === page && isDialogBlockedTool(def.name)) {
     return textResult(
@@ -545,6 +593,7 @@ async function runBrowserToolBodyDispatch(
       const isReload = def.name === "reload";
       const waitUntil = parseNavWaitUntil(args.waitUntil);
       const ignoreCache = args.ignoreCache === true;
+      const persistInitScript = args.persistInitScript === true;
       const initScript =
         typeof args.initScript === "string" && args.initScript.trim()
           ? args.initScript
@@ -561,41 +610,56 @@ async function runBrowserToolBodyDispatch(
         true,
         dialogOpts,
       );
-      return runNavOrReloadAction(
-        {
-          pageId,
-          scopedRun: (fn) => h.scoped(sessionId, ref, scope, execution, fn, { skipWait: () => true }),
-          withEnhancements: (marker, action) =>
-            withNavEnhancements(
-              (r, p) => h.cdpSession(r, p),
-              ref,
-              page,
-              {
-                ignoreCache,
-                initScript,
-                ...(marker ? { initMarkerKey: marker.key, initMarkerValue: marker.value } : {}),
-              },
-              action,
-            ),
-          settleDomQuiet,
-          applyBuiltinBackgroundViewport: () => h.applyBuiltinBackgroundViewport(sessionId, ref, page),
-          pinnedViewport: pinnedVp,
-          setPageViewport: (vp) => h.setPageViewport(sessionId, ref, page, vp),
-          refreshPageInfo: () => h.refreshPageInfo(ref, page),
-          getPageTitle: () => ref.pageTitle,
-          outcomeSuffix: () => outcomeSuffix(scope, { skipNav: true }),
-          getCdp: (p) => h.cdpSession(ref, p),
-        },
+      const shouldMigrateCoverage =
+        isReload ||
+        (typeof args.html === "string" && args.html.trim().length > 0) ||
+        isAllowedNavUrl(String(args.url ?? ""));
+      return withNavCoverageMigration(
+        { cdpSession: (r, p) => h.cdpSession(r, p), refreshPageInfo: (r, p) => h.refreshPageInfo(r, p) },
+        ref,
         page,
-        {
-          kind: isReload ? "reload" : "navigate",
-          url: isReload ? undefined : String(args.url ?? ""),
-          html: !isReload && typeof args.html === "string" && args.html.trim() ? args.html : undefined,
-          ignoreCache,
-          initScript,
-          waitUntil,
-          timeoutMs: timeout,
-        },
+        () => (scope.activePage && !scope.activePage.isClosed() ? scope.activePage : ref.page),
+        () =>
+          runNavOrReloadAction(
+            {
+              pageId,
+              scopedRun: (fn) => h.scoped(sessionId, ref, scope, execution, fn, { skipWait: () => true }),
+              withEnhancements: (marker, action) =>
+                withNavEnhancements(
+                  (r, p) => h.cdpSession(r, p),
+                  ref,
+                  page,
+                  {
+                    ignoreCache,
+                    initScript,
+                    persistInitScript,
+                    ...(marker ? { initMarkerKey: marker.key, initMarkerValue: marker.value } : {}),
+                  },
+                  action,
+                ),
+              settleDomQuiet,
+              applyBuiltinBackgroundViewport: () => h.applyBuiltinBackgroundViewport(sessionId, ref, page),
+              pinnedViewport: pinnedVp,
+              setPageViewport: (vp) => h.setPageViewport(sessionId, ref, page, vp),
+              refreshPageInfo: () => h.refreshPageInfo(ref, page),
+              getPageTitle: () => ref.pageTitle,
+              outcomeSuffix: () => outcomeSuffix(scope, { skipNav: true }),
+              getCdp: (p) => h.cdpSession(ref, p),
+              getDroppedMocks: () => ref.droppedPageMockIds ?? [],
+              clearSnapshotCaches: () => clearSnapshotCaches(ref),
+            },
+            page,
+            {
+              kind: isReload ? "reload" : "navigate",
+              url: isReload ? undefined : String(args.url ?? ""),
+              html: !isReload && typeof args.html === "string" && args.html.trim() ? args.html : undefined,
+              ignoreCache,
+              initScript,
+              waitUntil,
+              timeoutMs: timeout,
+            },
+          ),
+        shouldMigrateCoverage,
       );
     }
     case "snapshot": {
@@ -634,6 +698,7 @@ async function runBrowserToolBodyDispatch(
           "extract_content",
           text,
           Math.min(maxChars, BUDGET.payloadHeadMaxChars),
+          { pageId: h.ledger.idOf(page) },
         );
         if (spilled) return textResult(spilled);
         return textResult(truncate(text, maxChars, mainLang()));
@@ -704,13 +769,17 @@ async function runBrowserToolBodyDispatch(
       }
       if (uidErr && !scope.outcome.dialogOpen) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
       const verb = dblClick ? L("已双击", "Double-clicked") : L("已点击", "Clicked");
-      const base = (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) + outcomeSuffix(scope);
+      const base =
+        (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) +
+        outcomeSuffix(scope) +
+        targetTagOf(scope.activePage);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "fill": {
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = String(args.selector ?? "");
       const value = String(args.value ?? "");
+      const fillOpts: FillOptions | undefined = args.trusted === true ? { trusted: true } : undefined;
       if (uid === undefined && !selector)
         return textResult(L("fill 需要 uid 或 selector 参数", "fill requires uid or selector parameter"), true);
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
@@ -720,9 +789,9 @@ async function runBrowserToolBodyDispatch(
       const scope = h.beginActionScope(sessionId, ref, page, "fill", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
-          ? await h.scoped(sessionId, ref, scope, execution, () => h.fillByUid(ref, page, uid, value))
+          ? await h.scoped(sessionId, ref, scope, execution, () => h.fillByUid(ref, page, uid, value, fillOpts))
           : await h.scoped(sessionId, ref, scope, execution, () =>
-              fillInFrames(page, selector, value, (p, s, v) => h.fillBySelector(p, s, v)),
+              fillInFrames(page, selector, value, (p, s, v, o) => h.fillBySelector(p, s, v, o), fillOpts),
             );
       if (uidErr) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
       const target = uid !== undefined ? `uid=${uid}` : selector;
@@ -731,7 +800,12 @@ async function runBrowserToolBodyDispatch(
         `Filled ${target} (${value.length} chars)`,
       );
       return textResult(
-        await h.maybeAppendSnapshot(ref, scope.activePage, base + outcomeSuffix(scope), args),
+        await h.maybeAppendSnapshot(
+          ref,
+          scope.activePage,
+          base + outcomeSuffix(scope) + targetTagOf(scope.activePage),
+          args,
+        ),
       );
     }
     case "fill_form": {
@@ -751,15 +825,23 @@ async function runBrowserToolBodyDispatch(
           const value = String(field?.value ?? "");
           const uid = typeof field?.uid === "number" ? field.uid : undefined;
           const selector = typeof field?.selector === "string" ? field.selector : "";
+          const fieldTrusted = typeof field?.trusted === "boolean" ? field.trusted : args.trusted === true;
+          const fieldOpts: FillOptions | undefined = fieldTrusted ? { trusted: true } : undefined;
           if (uid !== undefined) {
-            const err = await h.fillByUid(ref, page, uid, value);
+            const err = await h.fillByUid(ref, page, uid, value, fieldOpts);
             if (err) {
               failed.push(err);
               continue;
             }
           } else if (selector) {
             try {
-              const err = await fillInFrames(page, selector, value, (p, s, v) => h.fillBySelector(p, s, v));
+              const err = await fillInFrames(
+                page,
+                selector,
+                value,
+                (p, s, v, o) => h.fillBySelector(p, s, v, o),
+                fieldOpts,
+              );
               if (err) {
                 failed.push(err);
                 continue;
@@ -795,7 +877,8 @@ async function runBrowserToolBodyDispatch(
               `; first failure: ${truncate(failures[0] ?? "", 120, mainLang())}`,
             )
           : "") +
-        outcomeSuffix(scope);
+        outcomeSuffix(scope) +
+        targetTagOf(scope.activePage);
       return textResult(
         await h.maybeAppendSnapshot(ref, scope.activePage, base, args),
         failures.length > 0 || unattempted > 0 || filled === 0,
@@ -808,6 +891,8 @@ async function runBrowserToolBodyDispatch(
           scoped: (act) => h.scoped(sessionId, ref, scope, execution, act),
           outcomeSuffix: () => outcomeSuffix(scope),
           maybeAppendSnapshot: (base, a) => h.maybeAppendSnapshot(ref, scope.activePage, base, a),
+          pageId: h.ledger.idOf(page),
+          pageTitle: ref.pageTitle,
         },
         page,
         args,
@@ -829,52 +914,61 @@ async function runBrowserToolBodyDispatch(
         true,
         dialogOpts,
       );
-      try {
-        await h.scoped(
-          sessionId,
-          ref,
-          scope,
-          execution,
-          () => historyNavResolvingLostLifecycle(page, isBack ? "back" : "forward", timeout),
-          { skipWait: () => true },
-        );
-      } catch (err) {
-        const isAbort = err instanceof Error && err.name === "AbortError";
-        const curUrl = typeof page.url === "function" ? page.url() : "";
-        if (!isAbort && curUrl.toLowerCase().startsWith("chrome-error://")) {
-          await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh degraded").catch(() => undefined);
-          return degradedNavErrorResult(pageId, redactUrlForTool(curUrl));
-        }
-        const safeErr = safeErrMsg(err);
-        return textResult(
-          L(
-            `${label}失败（可能没有历史）：${safeErr}${outcomeSuffix(scope)}`,
-            `${label} failed (history may be empty): ${safeErr}${outcomeSuffix(scope)}`,
-          ),
-          true,
-        );
-      }
-      h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      if (pinnedVp) {
-        await h.setPageViewport(sessionId, ref, page, pinnedVp).catch(() => undefined);
-      }
-      await h.refreshPageInfo(ref, page);
-      const curUrl = typeof page.url === "function" ? page.url() : "";
-      if (curUrl.toLowerCase().startsWith("chrome-error://")) {
-        return degradedNavErrorResult(pageId, redactUrlForTool(curUrl));
-      }
-      const pageIdNote = pageId ? ` pageId=${pageId}` : "";
-      const safeUrl = redactUrlForTool(curUrl);
-      const safeTitle = maskSensitiveInlineText(redactTextUrls(ref.pageTitle ?? "", "full"));
-      return textResult(
-        actionConfirmationText(
-          L(
-            `已${label}到 ${safeUrl}（${safeTitle}）${pageIdNote}`,
-            `Navigated ${isBack ? "back" : "forward"} to ${safeUrl} (${safeTitle})${pageIdNote}`,
-          ),
-          outcomeSuffix(scope, { skipNav: true }),
-          BUDGET.confirmMaxChars,
-        ),
+      return withNavCoverageMigration(
+        { cdpSession: (r, p) => h.cdpSession(r, p), refreshPageInfo: (r, p) => h.refreshPageInfo(r, p) },
+        ref,
+        page,
+        () => (scope.activePage && !scope.activePage.isClosed() ? scope.activePage : ref.page),
+        async () => {
+          try {
+            await h.scoped(
+              sessionId,
+              ref,
+              scope,
+              execution,
+              () => historyNavResolvingLostLifecycle(page, isBack ? "back" : "forward", timeout),
+              { skipWait: () => true },
+            );
+          } catch (err) {
+            const isAbort = err instanceof Error && err.name === "AbortError";
+            const curUrl = typeof page.url === "function" ? page.url() : "";
+            if (!isAbort && curUrl.toLowerCase().startsWith("chrome-error://")) {
+              await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh degraded").catch(() => undefined);
+              return degradedNavErrorResult(pageId, redactUrlForTool(curUrl));
+            }
+            const safeErr = safeErrMsg(err);
+            return textResult(
+              L(
+                `${label}失败（可能没有历史）：${safeErr}${outcomeSuffix(scope)}`,
+                `${label} failed (history may be empty): ${safeErr}${outcomeSuffix(scope)}`,
+              ),
+              true,
+            );
+          }
+          h.applyBuiltinBackgroundViewport(sessionId, ref, page);
+          if (pinnedVp) {
+            await h.setPageViewport(sessionId, ref, page, pinnedVp).catch(() => undefined);
+          }
+          await h.refreshPageInfo(ref, page);
+          clearSnapshotCaches(ref);
+          const curUrl = typeof page.url === "function" ? page.url() : "";
+          if (curUrl.toLowerCase().startsWith("chrome-error://")) {
+            return degradedNavErrorResult(pageId, redactUrlForTool(curUrl));
+          }
+          const pageIdNote = pageId ? ` pageId=${pageId}` : "";
+          const safeUrl = redactUrlForTool(curUrl);
+          const safeTitle = maskSensitiveInlineText(redactTextUrls(ref.pageTitle ?? "", "full"));
+          return textResult(
+            actionConfirmationText(
+              L(
+                `已${label}到 ${safeUrl}（${safeTitle}）${pageIdNote}`,
+                `Navigated ${isBack ? "back" : "forward"} to ${safeUrl} (${safeTitle})${pageIdNote}`,
+              ),
+              outcomeSuffix(scope, { skipNav: true }),
+              BUDGET.confirmMaxChars,
+            ) + targetTagOf(page),
+          );
+        },
       );
     }
     case "set_viewport": {
@@ -1058,7 +1152,7 @@ async function runBrowserToolBodyDispatch(
                     : L("可见", "visible");
           const sel = truncate(args.selector, BUDGET.confirmMaxChars, mainLang());
           return textResult(
-            L(`已等到选择器${label}：${sel}`, `Selector is now ${label}: ${sel}`),
+            L(`已等到选择器${label}：${sel}`, `Selector is now ${label}: ${sel}`) + targetTagOf(page),
           );
         }
         const text = String(args.text ?? "");
@@ -1072,9 +1166,10 @@ async function runBrowserToolBodyDispatch(
           { timeout: timeoutMs },
         );
         return textResult(
-          expectAbsent
+          (expectAbsent
             ? L(`已等到页面文本消失（${text.length} 字符）`, `Text disappeared from page (${text.length} chars)`)
-            : L(`已等到页面出现文本（${text.length} 字符）`, `Text appeared on page (${text.length} chars)`),
+            : L(`已等到页面出现文本（${text.length} 字符）`, `Text appeared on page (${text.length} chars)`)) +
+            targetTagOf(page),
         );
       } catch (err) {
         return textResult(
@@ -1086,50 +1181,38 @@ async function runBrowserToolBodyDispatch(
         );
       }
     }
-    case "click_at": {
-      const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
-      const dblClick = args.dblClick === true;
-      const scope = h.beginActionScope(sessionId, ref, page, "clickAt", isIncludeSnapshotRequested(args.includeSnapshot));
-      const clickPoint = (x: number, y: number): Promise<void> =>
-        dblClick ? page.mouse.dblclick(x, y) : page.mouse.click(x, y);
-      if (selector) {
-        const offsetX = typeof args.offsetX === "number" ? args.offsetX : undefined;
-        const offsetY = typeof args.offsetY === "number" ? args.offsetY : undefined;
-        const err = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
-          const pt = await resolveSelectorPointInFrames(page, selector, offsetX, offsetY);
-          if (!pt)
-            return L(
-              `未找到选择器元素或元素无坐标：${selector}`,
-              `Element not found or has no bounding box: ${selector}`,
-            );
-          if ("error" in pt) return `${selector}: ${pt.error}`;
-          await clickPoint(pt.x, pt.y);
-          return undefined;
-        });
-        if (err && !scope.outcome.dialogOpen) return textResult(err + outcomeSuffix(scope), true);
-        const selShort = truncate(selector, 80, mainLang());
-        const base =
-          L(
-            `${dblClick ? "已双击" : "已点击"}元素 ${selShort} 锚点`,
-            `${dblClick ? "Double-clicked" : "Clicked"} element ${selShort} anchor`,
-          ) + outcomeSuffix(scope);
-        return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
-      }
-      const point = h.pointerCoords(ref, args);
-      await h.scoped(sessionId, ref, scope, execution, () => clickPoint(point.x, point.y));
-      const base =
-        L(
-          `${dblClick ? "已双击" : "已点击"}坐标 (${args.x},${args.y})`,
-          `${dblClick ? "Double-clicked" : "Clicked"} coordinates (${args.x},${args.y})`,
-        ) + outcomeSuffix(scope);
-      return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
-    }
+    case "click_at":
+      return runClickAtTool(
+        {
+          pageIdOf: (p) => h.ledger.idOf(p),
+          pointerCoords: (r, a) => h.pointerCoords(r, a),
+          beginScope: (r, p, inc) => h.beginActionScope(sessionId, r, p, "clickAt", inc),
+          scoped: (r, sc, ex, act) => h.scoped(sessionId, r, sc, ex, act),
+          outcomeSuffix: (sc) => outcomeSuffix(sc),
+          targetTagOf: (p) => targetTagOf(p),
+          maybeAppendSnapshot: (r, p, base, a) => h.maybeAppendSnapshot(r, p, base, a),
+        },
+        ref,
+        page,
+        args,
+        execution,
+      );
     case "hover": {
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
       const offsetX = typeof args.offsetX === "number" ? args.offsetX : undefined;
       const offsetY = typeof args.offsetY === "number" ? args.offsetY : undefined;
-      const scope = h.beginActionScope(sessionId, ref, page, "hover", false);
+      const waitMs =
+        typeof args.waitMs === "number" && Number.isFinite(args.waitMs)
+          ? Math.max(0, Math.min(5000, Math.round(args.waitMs)))
+          : 0;
+      const scope = h.beginActionScope(
+        sessionId,
+        ref,
+        page,
+        "hover",
+        isIncludeSnapshotRequested(args.includeSnapshot),
+      );
       const err = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
         if (uid !== undefined) {
           const rect = await h.rectByUid(ref, page, uid);
@@ -1157,10 +1240,12 @@ async function runBrowserToolBodyDispatch(
           const point = h.pointerCoords(ref, args);
           await page.mouse.move(point.x, point.y);
         }
+        if (waitMs > 0) await sleep(waitMs);
         return undefined;
       });
       if (err) return textResult(err, true);
-      return textResult(L("已悬停", "Hovered") + outcomeSuffix(scope));
+      const base = L("已悬停", "Hovered") + outcomeSuffix(scope) + targetTagOf(scope.activePage);
+      return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "upload_file":
       return runUploadFileTool(inputHost, sessionId, ref, page, args, uploadRealPath, execution);
@@ -1190,6 +1275,8 @@ async function runBrowserToolBodyDispatch(
           isBackgroundAgentPage: (sid, r, p) => h.isBackgroundAgentPage(sid, r, p),
           applyBuiltinBackgroundViewport: (sid, r, p) => h.applyBuiltinBackgroundViewport(sid, r, p),
           clearViewportOverride: (sid, r, p) => h.clearViewportOverride?.(sid, r, p),
+          pageId: h.ledger.idOf(page),
+          pageTitle: ref.pageTitle,
         },
         sessionId,
         ref,
@@ -1201,7 +1288,10 @@ async function runBrowserToolBodyDispatch(
       if (!keys) return textResult(L("press_key 需要 keys 参数", "press_key requires keys parameter"), true);
       const scope = h.beginActionScope(sessionId, ref, page, "pressKey", isIncludeSnapshotRequested(args.includeSnapshot));
       await h.scoped(sessionId, ref, scope, execution, () => page.keyboard.press(keys));
-      return textResult(truncate(L(`已按键 ${keys}`, `Pressed key ${keys}`) + outcomeSuffix(scope), BUDGET.confirmMaxChars, mainLang()));
+      return textResult(
+        truncate(L(`已按键 ${keys}`, `Pressed key ${keys}`) + outcomeSuffix(scope), BUDGET.confirmMaxChars, mainLang()) +
+          targetTagOf(scope.activePage),
+      );
     }
     case "scroll_to_text": {
       const text = String(args.text ?? "");
@@ -1221,7 +1311,8 @@ async function runBrowserToolBodyDispatch(
       }
       const base =
         L(`已滚动到文本（${text.length} 字符）`, `Scrolled to text (${text.length} chars)`) +
-        outcomeSuffix(scope);
+        outcomeSuffix(scope) +
+        targetTagOf(scope.activePage);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "visual_compare": {
@@ -1268,6 +1359,7 @@ async function runBrowserToolBodyDispatch(
           pageIdOf: (p) => h.ledger.idOf(p),
           decodeImage: h.visualCodec?.decodeImage,
           encodePng: h.visualCodec?.encodePng,
+          resizeImage: h.visualCodec?.resizeImage,
           captureDiagnostics: (r, p) => {
             if (!isBuiltinHost(h.host)) return undefined;
             const tabId = r.builtinPageMeta.get(p)?.tabId;
@@ -1305,9 +1397,28 @@ async function runBrowserToolBodyDispatch(
       let actionTimedOut = false;
       let destroyedErr: unknown;
       const evalArgs = Array.isArray(args.args) ? (args.args as unknown[]) : undefined;
+      const frameSelector =
+        typeof args.frameSelector === "string" && args.frameSelector.trim()
+          ? args.frameSelector.trim()
+          : undefined;
+      const afterNavigate =
+        args.afterNavigate === "return" || args.afterNavigate === "wait" ? args.afterNavigate : undefined;
+      const resultOffset =
+        typeof args.resultOffset === "number" && Number.isFinite(args.resultOffset)
+          ? args.resultOffset
+          : undefined;
+      const resultLimit =
+        typeof args.resultLimit === "number" && Number.isFinite(args.resultLimit)
+          ? args.resultLimit
+          : undefined;
       const pageId = h.ledger.idOf(page);
-      const runEval = (): Promise<unknown> =>
-        evalArgs && evalArgs.length > 0
+      const evalStartedAt = Date.now();
+      const runEval = async (): Promise<unknown> => {
+        if (frameSelector) {
+          const targetFrame = await resolveTargetFrameForEval(page, frameSelector);
+          return evaluateInFrame(targetFrame, script, evalArgs, evalTimeoutMs, timeoutText);
+        }
+        return evalArgs && evalArgs.length > 0
           ? evaluateWithArgs(
               (r, p) => h.cdpSession(r, p),
               ref,
@@ -1317,7 +1428,12 @@ async function runBrowserToolBodyDispatch(
               evalTimeoutMs,
               timeoutText,
             )
-          : withTimeout(page.evaluate(buildUserEvalExpression(script)), evalTimeoutMs, timeoutText);
+          : withTimeout(
+              page.evaluate(appendEvalSourceUrl(buildUserEvalExpression(script))),
+              evalTimeoutMs,
+              timeoutText,
+            );
+      };
       let value: unknown;
       try {
         value = await h.scoped(
@@ -1348,6 +1464,7 @@ async function runBrowserToolBodyDispatch(
             builtinMeta && isBuiltinHost(h.host)
               ? (h.host.agentListTabs?.(sessionId)?.find((t) => t.tabId === builtinMeta.tabId)?.visible ?? builtinMeta.visible)
               : builtinMeta?.visible;
+          const recentConsole = await h.recentConsoleSummary?.(sessionId, ref, scope.activePage, 5).catch(() => undefined);
           return textResult(
             await buildEvalTimeoutResult({
               timeoutText,
@@ -1356,6 +1473,8 @@ async function runBrowserToolBodyDispatch(
               page: scope.activePage,
               pageId: h.ledger.idOf(scope.activePage) ?? pageId,
               tabVisible,
+              elapsedMs: Date.now() - evalStartedAt,
+              recentConsole,
             }),
             true,
           );
@@ -1379,16 +1498,17 @@ async function runBrowserToolBodyDispatch(
       ) {
         navTriggered =
           args.allowNavigation === true ||
-          (await waitForLateEvalNavigation(scope.activePage, beforeUrl, 200));
+          afterNavigate !== undefined ||
+          (await waitForLateEvalNavigation(scope.activePage, beforeUrl, 500));
       }
       if (destroyedErr !== undefined && !navTriggered) {
         throw destroyedErr;
       }
-      // S-3 修复：仅当文档上下文确实因跨文档导航被销毁（destroyedErr !== undefined）或显式 allowNavigation=true 且无返回值同步导航时才截断为 navigated；
+      // S-3 修复：仅当文档上下文确实因跨文档导航被销毁（destroyedErr !== undefined）或显式 allowNavigation/afterNavigate 且无返回值同步导航时才截断为 navigated；
       // SPA history.pushState / router.push 软导航不销毁上下文，绝不劫持脚本返回值。
       if (
         (navTriggered && destroyedErr !== undefined) ||
-        (args.allowNavigation === true && navTriggered && value === undefined)
+        ((args.allowNavigation === true || afterNavigate !== undefined) && navTriggered && value === undefined)
       ) {
         if (scope.outcome.pageClosed || scope.activePage.isClosed()) {
           return textResult(
@@ -1398,6 +1518,9 @@ async function runBrowserToolBodyDispatch(
             ),
             true,
           );
+        }
+        if (afterNavigate === "wait" && typeof scope.activePage.waitForLoadState === "function") {
+          await scope.activePage.waitForLoadState("domcontentloaded", { timeout: 5_000 }).catch(() => undefined);
         }
         await h.refreshPageInfo(ref, scope.activePage);
         const title = await scope.activePage.title().catch(() => "");
@@ -1431,6 +1554,10 @@ async function runBrowserToolBodyDispatch(
       if (unserializable) return textResult(unserializable.json, true);
       const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
       const text = typeof normalized === "string" ? normalized : JSON.stringify(normalized ?? null);
+      const sliceOpts =
+        resultOffset !== undefined || resultLimit !== undefined
+          ? { resultOffset, resultLimit }
+          : undefined;
       const formatted = formatEvalResultText(
         sessionId,
         text,
@@ -1438,6 +1565,7 @@ async function runBrowserToolBodyDispatch(
         outcomeSuffix(scope),
         undefined,
         activePageId,
+        sliceOpts,
       );
       return textResult(
         await h.maybeAppendSnapshot(
@@ -1466,6 +1594,7 @@ async function runBrowserToolBodyDispatch(
         expectedOrigin: execution.expectedInspectOrigin,
         originFilter: execution.networkOriginFilter,
         signal,
+        ...(uploadRealPath ? { approvedResponseFilePath: uploadRealPath } : {}),
       });
     case "get_storage":
       return h.runGetStorage(sessionId, ref, page, args, {
@@ -1553,6 +1682,7 @@ async function runBrowserToolBodyDispatch(
         {
           expectedOrigin: execution.expectedInspectOrigin,
           assertContext: () => inspectGuardError(page),
+          pageId: h.ledger.idOf(page),
         },
       );
     default:
@@ -1593,5 +1723,6 @@ export async function runBrowserToolBody(
   const targetChanged = Boolean(actionPage && currentPage && currentPage !== actionPage);
   return appendEnvironmentToErrorResult(result, actionPage, {
     skip: staleAfter || targetChanged,
+    pageId: actionPage ? h.ledger.idOf(actionPage) : undefined,
   });
 }

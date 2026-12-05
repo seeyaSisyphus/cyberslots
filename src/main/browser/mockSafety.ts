@@ -35,6 +35,14 @@ export interface MockShadowWarning {
   reason: string;
 }
 
+export interface ExpiredPageMockRecord {
+  ruleId: string;
+  urlPattern: string;
+  scope: "page";
+  expiredAt: number;
+  reason: string;
+}
+
 /** 判定未命中任何 mock 规则的请求在给定策略下是否应当被本地阻断（fail-closed）而非透传真实后端。 */
 export function shouldBlockUnmatchedRequest(
   policy: MockUnmatchedPolicy | undefined,

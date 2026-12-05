@@ -8,9 +8,11 @@
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { cutText } from "@shared/text";
 import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
-import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
+import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionConfirmationText } from "./actionScope";
 import { invokePageFn } from "./pageEval";
 import { BUDGET } from "./policy";
@@ -447,7 +449,7 @@ export async function verifyPostNavigationState(
     ...(initScriptExecuted !== undefined ? { initScriptExecuted } : {}),
     ...(degradedPage ? { degradedPage: true } : {}),
     currentUrl,
-    redactedUrl: redactUrlForTool(currentUrl),
+    redactedUrl: sanitizeTargetUrl(currentUrl),
   };
 }
 
@@ -473,6 +475,8 @@ export interface NavOrReloadHost {
   getPageTitle: () => string | undefined;
   outcomeSuffix: () => string;
   getCdp: (p: Page) => Promise<CDPSession>;
+  getDroppedMocks?: () => readonly string[];
+  clearSnapshotCaches?: () => void;
 }
 
 export function degradedNavErrorResult(
@@ -485,7 +489,7 @@ export function degradedNavErrorResult(
       errorCode: "DEGRADED_PAGE",
       ...(pageId ? { pageId } : {}),
       url: redactedUrl,
-      ...(requestedUrl ? { requestedUrl: redactUrlForTool(requestedUrl) } : {}),
+      ...(requestedUrl ? { requestedUrl: sanitizeTargetUrl(requestedUrl) } : {}),
       error: L(
         "导航落入浏览器错误页（chrome-error://），目标页面不可用",
         "Navigation landed on a browser error page (chrome-error://); target page is unavailable",
@@ -493,6 +497,22 @@ export function degradedNavErrorResult(
     }),
     true,
   );
+}
+
+async function readMainFrameLoaderId(
+  getCdp: (p: Page) => Promise<CDPSession>,
+  page: Page,
+): Promise<string | undefined> {
+  try {
+    const cdp = await withTimeout(getCdp(page), 120, "loaderId cdp");
+    const tree = (await withTimeout(cdp.send("Page.getFrameTree"), 120, "loaderId tree")) as
+      | { frameTree?: { frame?: { loaderId?: string } } }
+      | undefined;
+    const id = tree?.frameTree?.frame?.loaderId;
+    return typeof id === "string" && id.trim() ? id.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** navigate_page / reload 共用执行路径：URL/html 校验、同页 reload 分流、did-fail-load 降级页检测、initScript 复核与逐页视口重放。 */
@@ -525,6 +545,20 @@ export async function runNavOrReloadAction(
   }
   const waitUntil = params.waitUntil;
   const effectiveWaitUntil = waitUntil ?? "domcontentloaded";
+  const droppedMocksBefore = new Set(h.getDroppedMocks?.() ?? []);
+  let preNavLoaderId: string | undefined;
+  const previousUrlRaw = params.kind === "navigate" && typeof page.url === "function" ? page.url() : "";
+  const previousUrl =
+    previousUrlRaw && !/^about:blank$/i.test(previousUrlRaw) ? sanitizeTargetUrl(previousUrlRaw) : "";
+  const maybeSameDocHash =
+    params.kind === "navigate" &&
+    !html &&
+    !params.ignoreCache &&
+    !params.initScript &&
+    hasSameOriginPathDifferentHash(previousUrlRaw, url);
+  if (maybeSameDocHash) {
+    preNavLoaderId = await readMainFrameLoaderId(h.getCdp, page);
+  }
   const marker = params.initScript ? nextNavInitMarker() : undefined;
   try {
     await h.scopedRun(() =>
@@ -582,7 +616,7 @@ export async function runNavOrReloadAction(
       await withTimeout(h.refreshPageInfo(), 250, "refresh degraded").catch(() => undefined);
       return degradedNavErrorResult(
         h.pageId,
-        redactUrlForTool(curUrl),
+        sanitizeTargetUrl(curUrl),
         params.kind === "navigate" ? url : undefined,
       );
     }
@@ -602,6 +636,20 @@ export async function runNavOrReloadAction(
   } else {
     await h.refreshPageInfo();
   }
+  const postNavUrl = typeof page.url === "function" ? page.url() : "";
+  let clearCaches = true;
+  if (
+    maybeSameDocHash &&
+    hasSameOriginPathDifferentHash(previousUrlRaw, postNavUrl)
+  ) {
+    const postNavLoaderId = preNavLoaderId ? await readMainFrameLoaderId(h.getCdp, page) : undefined;
+    if (preNavLoaderId && postNavLoaderId && preNavLoaderId === postNavLoaderId) {
+      clearCaches = false;
+    }
+  }
+  if (clearCaches) {
+    h.clearSnapshotCaches?.();
+  }
   const postNav = await verifyPostNavigationState(page, marker?.key, marker?.value, {
     waitUntil,
   });
@@ -620,15 +668,27 @@ export async function runNavOrReloadAction(
   const title = titleRefreshed
     ? maskSensitiveInlineText(redactTextUrls(h.getPageTitle() ?? "", "full"))
     : "";
+  const newlyLostMocks = (h.getDroppedMocks?.() ?? []).filter((id) => !droppedMocksBefore.has(id));
+  const mocksLostNote =
+    newlyLostMocks.length > 0
+      ? L(
+          ` [mocksLost=${JSON.stringify(newlyLostMocks)}；原页面 scope="page" Mock 已失效，跨文档/跨页请改用 scope="session"]`,
+          ` [mocksLost=${JSON.stringify(newlyLostMocks)}; page-scoped mocks expired, use scope="session" across navigations/tabs]`,
+        )
+      : "";
+  const replacedNote =
+    params.kind === "navigate" && previousUrl && previousUrl !== postNav.redactedUrl
+      ? L(` [replacedPrevious=${cutText(previousUrl, 80)}]`, ` [replacedPrevious=${cutText(previousUrl, 80)}]`)
+      : "";
   const confirmBody =
     params.kind === "reload"
       ? L(
-          `已刷新 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}`,
-          `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}`,
+          `已刷新 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}`,
+          `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}`,
         )
       : L(
-          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}`,
-          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}`,
+          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}`,
+          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}`,
         );
   return textResult(
     actionConfirmationText(confirmBody, h.outcomeSuffix(), BUDGET.confirmMaxChars),

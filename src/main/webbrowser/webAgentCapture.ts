@@ -667,12 +667,15 @@ export async function captureAgentTabImpl(
         }
       }
     } finally {
-      if (enabledTempFocus) {
+      const nowLive =
+        enabledTempFocus || (appliedTempMetrics && !hit.tab.agentViewport?.pinned)
+          ? host.findTabByWc(webContentsId)
+          : undefined;
+      const nowVisible = nowLive ? host.isTabVisible(nowLive.g, nowLive.tab) : false;
+      if (enabledTempFocus && (hit.tab.owner !== 'agent' || nowVisible)) {
         void dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => undefined);
       }
       if (appliedTempMetrics && !hit.tab.agentViewport?.pinned) {
-        const nowLive = host.findTabByWc(webContentsId);
-        const nowVisible = nowLive ? host.isTabVisible(nowLive.g, nowLive.tab) : false;
         if (nowVisible) {
           if (!view.webContents.isDestroyed() && view.webContents.getURL()) {
             try { view.webContents.disableDeviceEmulation(); } catch { /* ignore */ }

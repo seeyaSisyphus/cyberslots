@@ -306,6 +306,7 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
 
     const cdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "f1" } } };
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-12" } };
         if (method === "Runtime.callFunctionOn") {
           const forceArg = (params?.arguments as Array<{ value: boolean }> | undefined)?.[0]?.value;
@@ -385,6 +386,7 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     const uid = ref.uidRegistry.getOrAssign("f1_88");
     const cdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "f1" } } };
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
         if (method === "Runtime.callFunctionOn") {
           expect(params?.returnByValue).toBe(true);
@@ -397,6 +399,7 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
 
     const failCdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "f1" } } };
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
         if (method === "Runtime.callFunctionOn") {
           expect(params?.returnByValue).toBe(true);
@@ -418,6 +421,7 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     const releasedOnErr: string[] = [];
     const exceptionCdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "f1" } } };
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
         if (method === "Runtime.callFunctionOn") return { exceptionDetails: { text: "Uncaught" }, result: { subtype: "error" } };
         if (method === "Runtime.releaseObject") releasedOnErr.push(String(params?.objectId));
@@ -431,6 +435,7 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     const releasedOnEmpty: string[] = [];
     const emptyResCdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "f1" } } };
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
         if (method === "Runtime.callFunctionOn") return { result: { type: "object", objectId: "leaked" } };
         if (method === "Runtime.releaseObject") releasedOnEmpty.push(String(params?.objectId));
@@ -446,6 +451,7 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     let callIdx = 0;
     const malformedCdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1", loaderId: "f1" } } };
         if (method === "DOM.resolveNode") return { object: { objectId: "obj-89" } };
         if (method === "Runtime.callFunctionOn") {
           callIdx++;

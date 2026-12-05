@@ -17,6 +17,8 @@ import {
   classifyScreenshotMode,
   computeBufferMd5,
 } from "./screenshotProvenance";
+import { applyStabilizeStyle, removeStabilizeStyle } from "./pixelSample";
+export { applyStabilizeStyle, removeStabilizeStyle };
 import {
   resolveSelectorElementClip,
   resolveUidElementClip,
@@ -52,6 +54,7 @@ export {
 const MAX_MASK_ITEMS = 20;
 
 const VISUAL_COMPARE_ARG_KEYS = new Set([
+  "pageId",
   "baselinePath",
   "filePath",
   "threshold",
@@ -195,41 +198,7 @@ function validateBitmapBuffer(buffer: Buffer, label: string): void {
   }
 }
 
-async function applyStabilizeStyle(page: Page): Promise<boolean> {
-  try {
-    return (await page.evaluate(
-      `(() => new Promise((resolveEval) => {
-        const id = "data-cs-visual-stabilize";
-        let style = document.querySelector('style[' + id + '="1"]');
-        if (!style) {
-          style = document.createElement("style");
-          style.setAttribute(id, "1");
-          style.textContent =
-            "*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; } * { caret-color: transparent !important; }";
-          (document.head || document.documentElement)?.appendChild(style);
-        }
-        if (typeof window.requestAnimationFrame === "function") {
-          window.requestAnimationFrame(() => resolveEval(true));
-        } else {
-          resolveEval(true);
-        }
-      }))()`,
-    )) as boolean;
-  } catch {
-    await removeStabilizeStyle(page);
-    return false;
-  }
-}
 
-async function removeStabilizeStyle(page: Page): Promise<void> {
-  try {
-    await page.evaluate(
-      `(() => { document.querySelectorAll('style[data-cs-visual-stabilize="1"]').forEach((el) => el.remove()); })()`,
-    );
-  } catch {
-    // 页面已关闭或切换时不阻断。
-  }
-}
 
 async function readScrollOffset(page: Page): Promise<{ scrollX: number; scrollY: number }> {
   try {
@@ -523,6 +492,7 @@ export async function runVisualCompareTool(
             targetId: builtinTargetId,
             url: typeof page.url === "function" ? page.url() : "",
             screenshotMode: classifyScreenshotMode(args, errDiag),
+            fromSurface: typeof args.fromSurface === "boolean" ? args.fromSurface : undefined,
             env,
             diag: errDiag,
             captureFailed: true,
@@ -549,6 +519,7 @@ export async function runVisualCompareTool(
             targetId: builtinTargetId,
             url: current.pageUrl ?? (typeof page.url === "function" ? page.url() : ""),
             screenshotMode: classifyScreenshotMode(args, diag),
+            fromSurface: typeof args.fromSurface === "boolean" ? args.fromSurface : undefined,
             env: envEarly,
             diag,
             captureFailed: true,

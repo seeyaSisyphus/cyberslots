@@ -12,6 +12,7 @@ import { L } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
 
 export const DEFAULT_CSS_PAGE_SIZE = 150;
@@ -26,6 +27,7 @@ export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       uid: {
         type: "number",
         description: "Snapshot element uid.",

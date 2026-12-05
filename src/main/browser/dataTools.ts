@@ -17,6 +17,15 @@
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
 import { L, truncateMain } from "../i18n";
 import { isPreviousDocument } from "../util/documentEvidence";
+import { shapeOf } from "@shared/webBrowser";
+import {
+  classifyConsoleEntrySource,
+  classifyNetworkInitiator,
+  matchesSourceFilter,
+  summarizeSourceKinds,
+  type SourceFilter,
+  type SourceKind,
+} from "./consoleSourceKind";
 import type { MockRequestHit } from "./mockRouteSpec";
 
 import {
@@ -124,12 +133,16 @@ export interface ErrorEntryInput {
   url?: string;
   status?: number | string;
   navigationId?: number;
+  source?: string;
+  initiatorType?: string;
+  initiatorUrl?: string;
 }
 
 export interface ErrorEntriesFilter {
   since?: number;
   methodExclude?: readonly string[];
   urlPattern?: string;
+  source?: SourceFilter;
   includePreviousDocument?: boolean;
   pageId?: string;
 }
@@ -137,6 +150,7 @@ export interface ErrorEntriesFilter {
 export interface ConsoleFilter {
   since?: number;
   level?: string;
+  source?: SourceFilter;
   includePreviousDocument?: boolean;
   pageId?: string;
 }
@@ -145,6 +159,8 @@ export interface NetworkFilter {
   since?: number;
   method?: string;
   urlPattern?: string;
+  requestId?: string;
+  source?: SourceFilter;
   resourceTypes?: readonly string[];
   includePreviousDocument?: boolean;
   currentNavigationId?: number;
@@ -205,6 +221,12 @@ export function formatErrorEntriesResult(
     : undefined;
   let legacyOmitted = 0;
   let previousDocumentOmittedCount = 0;
+  const classifyErrorKind = (item: ErrorEntryInput): SourceKind => {
+    if (item.initiatorType || item.initiatorUrl) {
+      return classifyNetworkInitiator({ type: item.initiatorType, url: item.initiatorUrl }, snap.url).initiatorSourceKind;
+    }
+    return classifyConsoleEntrySource({ source: item.source, text: item.text }, snap.url);
+  };
   const filtered = normalized.filter((item) => {
     if (typeof filter?.since === "number" && Number.isFinite(filter.since)) {
       if (typeof item.ts !== "number") {
@@ -221,6 +243,9 @@ export function formatErrorEntriesResult(
       const target = item.url ? stripUrlSensitive(item.url) : redactErrorEntry(item.text);
       if (!matchSimplePattern(target, filter.urlPattern)) return false;
     }
+    if (filter?.source && filter.source !== "all" && !matchesSourceFilter(classifyErrorKind(item), filter.source)) {
+      return false;
+    }
     if (filter?.includePreviousDocument === false && isPreviousDocument(item, snap.navigationId)) {
       previousDocumentOmittedCount++;
       return false;
@@ -228,11 +253,19 @@ export function formatErrorEntriesResult(
     return true;
   });
   const sliced = filtered.slice(-20);
+  const kinds = sliced.map(classifyErrorKind);
+  const hasExplicitSource = sliced.some(
+    (e) => e.source !== undefined || e.initiatorType !== undefined || e.initiatorUrl !== undefined,
+  );
+  const sourceSummary = hasExplicitSource ? summarizeSourceKinds(kinds) : undefined;
   const redacted = sliced.map((entry) => redactErrorEntry(entry.text));
   const hasAnyTs = sliced.some((e) => typeof e.ts === "number");
   const items = sliced.map((e, i) => ({
     text: redacted[i]!,
     ...(typeof e.ts === "number" ? { ts: e.ts } : {}),
+    ...(e.source !== undefined || e.initiatorType !== undefined || e.initiatorUrl !== undefined
+      ? { sourceKind: kinds[i] }
+      : {}),
     ...navigationFields(e, snap.navigationId),
   }));
   const maxTs = sliced.reduce((acc, e) => (typeof e.ts === "number" && e.ts > acc ? e.ts : acc), 0);
@@ -256,6 +289,7 @@ export function formatErrorEntriesResult(
             }
           : {}),
         count: redacted.length,
+        ...(sourceSummary && Object.keys(sourceSummary).length > 0 ? { sourceSummary } : {}),
         entries: redacted,
         ...(hasAnyTs ? { items, nextSince: maxTs > 0 ? maxTs : Date.now() } : {}),
         ...(legacyOmitted > 0 ? { legacyOmitted } : {}),
@@ -289,17 +323,30 @@ export function formatConsoleResult(
   const levelFilter = typeof filter?.level === "string" && filter.level.trim() ? filter.level.trim().toLowerCase() : undefined;
   let previousDocumentOmittedCount = 0;
   const filtered = snap.console.filter((e) => {
-    const navEntry = e as typeof e & { navigationId?: number };
+    const navEntry = e as typeof e & { navigationId?: number; mappedSource?: string };
     if (typeof filter?.since === "number" && Number.isFinite(filter.since) && e.ts < filter.since) return false;
     if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
+    if (
+      filter?.source &&
+      filter.source !== "all" &&
+      !matchesSourceFilter(classifyConsoleEntrySource({ source: e.source, mappedSource: navEntry.mappedSource, text: e.text }, snap.url), filter.source)
+    ) {
+      return false;
+    }
     if (filter?.includePreviousDocument === false && isPreviousDocument(navEntry, snap.navigationId)) {
       previousDocumentOmittedCount++;
       return false;
     }
     return true;
   });
+  const kinds: SourceKind[] = [];
   const entries = filtered.slice(-limit).map((e) => {
     const ext = e as typeof e & { mappedSource?: string; mappedStack?: string[]; navigationId?: number };
+    const sourceKind = classifyConsoleEntrySource(
+      { source: e.source, mappedSource: ext.mappedSource, text: e.text },
+      snap.url,
+    );
+    kinds.push(sourceKind);
     return {
       id: e.id,
       ...navigationFields(ext, snap.navigationId),
@@ -307,6 +354,7 @@ export function formatConsoleResult(
       text: maskSensitiveInlineText(redactTextUrls(e.text, "full")),
       source:
         typeof e.source === "string" ? redactConsoleSource(e.source) : undefined,
+      sourceKind,
       ...(ext.mappedSource
         ? { mappedSource: maskSensitiveInlineText(redactTextUrls(ext.mappedSource, "full")) }
         : {}),
@@ -316,6 +364,7 @@ export function formatConsoleResult(
       ts: e.ts,
     };
   });
+  const sourceSummary = summarizeSourceKinds(kinds);
   const maxTs = entries.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
   return {
     count: entries.length,
@@ -337,6 +386,7 @@ export function formatConsoleResult(
             }
           : {}),
         count: entries.length,
+        ...(Object.keys(sourceSummary).length > 0 ? { sourceSummary } : {}),
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         entries,
       },
@@ -383,22 +433,31 @@ export function filterNetworkEntries(
     : undefined;
   return network.filter((e) => {
     const navEntry = e as typeof e & { navigationId?: number };
+    if (filter?.requestId && e.id !== filter.requestId) return false;
     if (filter?.includePreviousDocument === false && isPreviousDocument(navEntry, filter.currentNavigationId)) return false;
     if (typeof filter?.since === "number" && Number.isFinite(filter.since) && e.ts < filter.since) return false;
     if (methodFilter && e.method.toUpperCase() !== methodFilter) return false;
     if (filter?.urlPattern && !matchSimplePattern(e.url, filter.urlPattern)) return false;
     if (typeFilter && !typeFilter.has((e.type || "other").toLowerCase())) return false;
+    if (filter?.source && filter.source !== "all") {
+      const kind = classifyNetworkInitiator({ type: e.initiatorType, url: e.initiatorUrl }).initiatorSourceKind;
+      if (!matchesSourceFilter(kind, filter.source)) return false;
+    }
     return true;
   });
 }
 
 export interface NetworkResultMeta {
   pageId?: string;
+  includeShape?: boolean;
   crossOriginFilteredCount?: number;
   crossOriginFilteredHosts?: string[];
   inactivePageMockCount?: number;
+  hasActiveMocks?: boolean;
   mockMethodMismatches?: ReadonlyArray<{ ruleId: string; expectedMethod: string; actualMethod: string; url: string; ts: number }>;
   mockBlockedCount?: number;
+  mockBlockedRequests?: ReadonlyArray<{ method: string; url: string; ts: number }>;
+  mockUnmatchedPassthroughCount?: number;
   mocksLost?: readonly string[];
   mockUnmatchedPolicy?: string;
 }
@@ -427,8 +486,15 @@ export function formatNetworkResult(
     ? candidates.filter((e) => !isPreviousDocument(e as typeof e & { navigationId?: number }, snap.navigationId))
     : candidates;
   const sliced = filtered.slice(-limit);
+  const netKinds: SourceKind[] = [];
   for (const e of sliced) {
     const timing = snap.timings?.[e.id];
+    const initAttr = classifyNetworkInitiator(
+      { type: e.initiatorType, url: e.initiatorUrl },
+      snap.url,
+    );
+    netKinds.push(initAttr.initiatorSourceKind);
+    const omitRawPayloadForShape = meta?.includeShape === true && !includeBody;
     const entry: Record<string, unknown> = {
       id: e.id,
       ...navigationFields(e as typeof e & { navigationId?: number }, snap.navigationId),
@@ -439,8 +505,11 @@ export function formatNetworkResult(
       error: typeof e.error === "string" ? redactErrorEntry(e.error) : e.error,
       reqHeaders: redactHeaders(e.reqHeaders),
       resHeaders: redactHeaders(e.resHeaders),
-      postData: redactPostDataLike(e.postData),
+      ...(omitRawPayloadForShape ? {} : { postData: redactPostDataLike(e.postData) }),
       bodyTruncated: e.bodyTruncated,
+      initiatorType: initAttr.initiatorType,
+      initiatorSourceKind: initAttr.initiatorSourceKind,
+      ...(e.initiatorUrl ? { initiatorUrl: redactUrlForTool(e.initiatorUrl) } : {}),
       ...(timing ? { timings: timing } : {}),
       ts: e.ts,
     };
@@ -450,6 +519,25 @@ export function formatNetworkResult(
       entry.mockRuleId = mockHit.ruleId;
       entry.mockHitCount = mockHit.hitCount;
       entry.mockSequenceIndex = mockHit.stepIndex;
+    } else if (
+      meta?.hasActiveMocks ||
+      meta?.mockUnmatchedPolicy ||
+      meta?.mockBlockedCount ||
+      meta?.mocksLost?.length ||
+      e.status === 499
+    ) {
+      entry.unmatched = true;
+      const blockedByPolicy =
+        e.status === 499 ||
+        Boolean(
+          meta?.mockBlockedRequests?.some(
+            (b) =>
+              b.method.toUpperCase() === e.method.toUpperCase() &&
+              b.url === entry.url &&
+              Math.abs(b.ts - e.ts) <= 2_000,
+          ),
+        );
+      if (blockedByPolicy) entry.blockedByMockPolicy = true;
     }
     if (includeBody) {
       const outcome = bodies?.get(e.id);
@@ -465,6 +553,12 @@ export function formatNetworkResult(
           text.length > BUDGET.networkBodyMaxChars ||
           e.bodyTruncated === true ||
           outcome.wsTruncated === true;
+        if (meta?.includeShape) {
+          const reqShape = shapeOf(e.postData);
+          if (reqShape) entry.reqShape = reqShape;
+          const resShape = shapeOf(text);
+          if (resShape) entry.resShape = resShape;
+        }
         if (e.type.toLowerCase() === "websocket") {
           if (typeof outcome.wsFrameCount === "number") {
             entry.wsFrameCount = outcome.wsFrameCount;
@@ -486,9 +580,23 @@ export function formatNetworkResult(
           (outcome && "unavailable" in outcome && outcome.unavailable) || networkBodyUnavailableText(),
         );
       }
+    } else if (meta?.includeShape) {
+      const reqShape = shapeOf(e.postData);
+      if (reqShape) entry.reqShape = reqShape;
+      const outcome = bodies?.get(e.id);
+      if (outcome && "body" in outcome) {
+        const text = outcome.base64Encoded
+          ? Buffer.from(outcome.body, "base64").toString("utf8")
+          : outcome.body;
+        const resShape = shapeOf(text);
+        if (resShape) entry.resShape = resShape;
+      } else if (outcome && "unavailable" in outcome) {
+        entry.resShapeUnavailable = redactErrorEntry(outcome.unavailable);
+      }
     }
     entries.push(entry);
   }
+  const netSourceSummary = summarizeSourceKinds(netKinds);
   const maxTs = sliced.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
   const evidenceWarnings: string[] = [];
   if (previousDocumentOmittedCount > 0) {
@@ -544,9 +652,12 @@ export function formatNetworkResult(
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0 ? { previousDocumentOmittedCount } : {}),
         ...(meta?.mocksLost?.length ? { mocksLost: meta.mocksLost } : {}),
+        ...(meta?.mockUnmatchedPolicy ? { unmatchedPolicy: meta.mockUnmatchedPolicy } : {}),
         ...(meta?.mockBlockedCount ? { mockBlockedCount: meta.mockBlockedCount } : {}),
+        ...(meta?.mockUnmatchedPassthroughCount ? { unmatchedPassthroughCount: meta.mockUnmatchedPassthroughCount } : {}),
         ...(meta?.mockMethodMismatches?.length ? { mockMethodMismatches: meta.mockMethodMismatches.slice(-10) } : {}),
         count: entries.length,
+        ...(Object.keys(netSourceSummary).length > 0 ? { sourceSummary: netSourceSummary } : {}),
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         ...(meta?.crossOriginFilteredCount
           ? {

@@ -164,9 +164,9 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     return this.webBrowser?.agentCloseTab(sessionId, tabId) ?? false;
   }
 
-  /** 关闭该会话全部 agent tab（幂等；用户 tab 永不触碰）。 */
-  closeAgentTabs(sessionId: string): void {
-    this.webBrowser?.closeAgentTabs(sessionId);
+  /** 关闭该会话全部 agent tab（幂等；用户 tab 永不触碰；turnEnded 可传入 preserveTabIds 豁免保活页）。 */
+  closeAgentTabs(sessionId: string, opts?: { preserveTabIds?: ReadonlySet<string> }): void {
+    this.webBrowser?.closeAgentTabs(sessionId, opts);
   }
 
   /** 后台 agent tab 保活降级：未挂载 WCV 挂到零 bounds 视口区。 */

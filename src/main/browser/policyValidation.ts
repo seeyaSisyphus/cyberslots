@@ -15,6 +15,7 @@ import {
 } from "./argValidation";
 import { validateAuditArgs } from "./auditTool";
 import { BUDGET } from "./budget";
+import { SOURCE_FILTER_VALUES } from "./consoleSourceKind";
 import { validateCoverageArgs } from "./coverageTool";
 import { validateCssStylesArgs } from "./cssStylesTool";
 import { validateGetIssuesArgs, validateMemorySnapshotArgs } from "./diagnosticsTool";
@@ -74,6 +75,17 @@ export function validateArgs(
       `${def.name} dialogAction must be 'accept' or 'dismiss'`,
     );
   }
+  if (
+    args.pageId !== undefined &&
+    !["select_page", "show_page", "close_page"].includes(def.name)
+  ) {
+    if (typeof args.pageId !== "string" || !args.pageId.trim()) {
+      return L(
+        `${def.name} 的 pageId 需为非空字符串`,
+        `${def.name} pageId must be a non-empty string`,
+      );
+    }
+  }
   const delegated = DELEGATED_VALIDATORS[def.name];
   if (delegated) return delegated(args);
   switch (def.name) {
@@ -92,11 +104,20 @@ export function validateArgs(
       if (!hasUid && !hasSelector) {
         return L(`${def.name} 需要 uid 或 selector 参数`, `${def.name} requires uid or selector`);
       }
+      if (def.name === "fill") return optionalBooleanArg("fill", "trusted", args.trusted);
       return undefined;
     }
     case "fill_form": {
       const fields = Array.isArray(args.fields) ? args.fields : [];
       if (!fields.length) return L("fill_form 需要非空 fields 数组", "fill_form requires a non-empty fields array");
+      const topErr = optionalBooleanArg("fill_form", "trusted", args.trusted);
+      if (topErr) return topErr;
+      for (const f of fields) {
+        if (f && typeof f === "object" && (f as Record<string, unknown>).trusted !== undefined) {
+          const fErr = optionalBooleanArg("fill_form.fields[]", "trusted", (f as Record<string, unknown>).trusted);
+          if (fErr) return fErr;
+        }
+      }
       return undefined;
     }
     case "list_pages":
@@ -143,6 +164,7 @@ export function validateArgs(
       return firstValidationError(
         optionalBooleanArg("snapshot", "boxes", args.boxes),
         optionalBooleanArg("snapshot", "interestingOnly", args.interestingOnly),
+        optionalBooleanArg("snapshot", "includeValues", args.includeValues),
         optionalIntRangeArg("snapshot", "depth", args.depth, 0),
         optionalIntRangeArg("snapshot", "offset", args.offset, 0),
         optionalIntRangeArg(
@@ -168,6 +190,7 @@ export function validateArgs(
       const numErr = firstValidationError(
         optionalFiniteNumberArg("click_at", "offsetX", args.offsetX),
         optionalFiniteNumberArg("click_at", "offsetY", args.offsetY),
+        optionalNonEmptyStringArg("click_at", "expectSelector", args.expectSelector),
       );
       if (numErr) return numErr;
       if (!hasSelector && !hasCoord) {
@@ -189,6 +212,7 @@ export function validateArgs(
       const numErr = firstValidationError(
         optionalFiniteNumberArg("hover", "offsetX", args.offsetX),
         optionalFiniteNumberArg("hover", "offsetY", args.offsetY),
+        optionalIntRangeArg("hover", "waitMs", args.waitMs, 0, 5000),
       );
       if (numErr) return numErr;
       if (!hasUid && !hasSelector && !hasCoord)
@@ -200,6 +224,7 @@ export function validateArgs(
       const err = firstValidationError(
         optionalFiniteNumberArg(def.name, "since", args.since),
         optionalBooleanArg(def.name, "clear", args.clear),
+        optionalEnumArg(def.name, "source", args.source, SOURCE_FILTER_VALUES),
         optionalBooleanArg(def.name, "includePreviousDocument", args.includePreviousDocument),
         def.name === "get_network_errors"
           ? optionalNonEmptyStringArg(def.name, "urlPattern", args.urlPattern)
@@ -231,9 +256,24 @@ export function validateArgs(
         def.name === "get_console"
           ? optionalBooleanArg("get_console", "resolveSourceMaps", args.resolveSourceMaps)
           : optionalNonEmptyStringArg("get_network", "urlPattern", args.urlPattern),
+        def.name === "get_network"
+          ? optionalBooleanArg("get_network", "includeShape", args.includeShape)
+          : undefined,
+        def.name === "get_network"
+          ? optionalNonEmptyStringArg("get_network", "requestId", args.requestId)
+          : undefined,
+        optionalEnumArg(def.name, "source", args.source, SOURCE_FILTER_VALUES),
         optionalBooleanArg(def.name, "includePreviousDocument", args.includePreviousDocument),
       );
       if (baseErr) return baseErr;
+      if (def.name === "get_network" && args.responseFilePath !== undefined) {
+        if (typeof args.responseFilePath !== "string" || !args.responseFilePath.trim() || args.responseFilePath.includes("\0")) {
+          return L("get_network 的 responseFilePath 需为合法非空路径字符串", "get_network responseFilePath must be a valid non-empty string");
+        }
+        if (typeof args.requestId !== "string" || !args.requestId.trim()) {
+          return L("get_network 使用 responseFilePath 时必须同时传 requestId", "get_network responseFilePath requires requestId");
+        }
+      }
       if (def.name === "get_network" && args.resourceTypes !== undefined) {
         if (
           !Array.isArray(args.resourceTypes) ||
@@ -247,18 +287,31 @@ export function validateArgs(
     }
     case "evaluate_script": {
       if (args.mode !== undefined && args.mode !== "dom-probe") return L("evaluate_script 的 mode 仅支持 dom-probe", "evaluate_script mode only supports 'dom-probe'");
-      if (args.mode === undefined && (typeof args.script !== "string" || !args.script.trim())) return L("evaluate_script 需要 script，或 mode='dom-probe'", "evaluate_script requires script or mode='dom-probe'");
-      if (args.mode === "dom-probe" && typeof args.script === "string" && args.script.trim()) return L("mode='dom-probe' 不能与自定义 script 同时提供", "mode='dom-probe' cannot be combined with a custom script");
+      const hasScript = typeof args.script === "string" && args.script.trim().length > 0;
+      const hasScriptPath = typeof args.scriptPath === "string" && args.scriptPath.trim().length > 0;
+      if (args.mode === undefined && !hasScript && !hasScriptPath) {
+        return L("evaluate_script 需要 script、scriptPath，或 mode='dom-probe'", "evaluate_script requires script, scriptPath, or mode='dom-probe'");
+      }
+      if (hasScript && hasScriptPath) {
+        return L("evaluate_script 的 script 与 scriptPath 不能同时提供", "evaluate_script cannot combine script and scriptPath");
+      }
+      if (args.mode === "dom-probe" && (hasScript || hasScriptPath)) return L("mode='dom-probe' 不能与自定义 script 同时提供", "mode='dom-probe' cannot be combined with a custom script");
       if (args.mode === "dom-probe" && args.args !== undefined) return L("mode='dom-probe' 不支持 args 参数", "mode='dom-probe' does not support args");
+      if (args.mode === "dom-probe" && args.frameSelector !== undefined) return L("mode='dom-probe' 暂不支持 frameSelector 参数", "mode='dom-probe' does not support frameSelector");
       const evalOptErr = firstValidationError(
         optionalBooleanArg("evaluate_script", "allowNavigation", args.allowNavigation),
         optionalIntRangeArg("evaluate_script", "timeoutMs", args.timeoutMs, 1000, 120_000),
+        optionalNonEmptyStringArg("evaluate_script", "frameSelector", args.frameSelector),
+        optionalEnumArg("evaluate_script", "afterNavigate", args.afterNavigate, ["return", "wait"]),
+        optionalIntRangeArg("evaluate_script", "resultOffset", args.resultOffset, 0, 10_000_000),
+        optionalIntRangeArg("evaluate_script", "resultLimit", args.resultLimit, 1, 16_000),
       );
       if (evalOptErr) return evalOptErr;
       if (args.args !== undefined) {
         if (!Array.isArray(args.args)) {
           return L("evaluate_script 的 args 需要数组", "evaluate_script args must be an array");
         }
+        const hasFrameSel = typeof args.frameSelector === "string" && args.frameSelector.trim().length > 0;
         for (const item of args.args) {
           const validPrimitive =
             item === null ||
@@ -277,6 +330,12 @@ export function validateArgs(
             return L(
               "evaluate_script 的 args 元素仅允许原始值（string/number/boolean/null）或 { uid: 正整数 }",
               "evaluate_script args items must be primitives (string/number/boolean/null) or { uid: positive integer }",
+            );
+          }
+          if (hasFrameSel && validUidObj) {
+            return L(
+              "evaluate_script 使用 frameSelector 时，args 不能包含跨文档 { uid }",
+              "evaluate_script args cannot contain { uid } when frameSelector is set",
             );
           }
         }

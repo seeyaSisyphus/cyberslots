@@ -15,12 +15,14 @@ import type { Page } from "playwright-core";
 import { cutText } from "@shared/text";
 import { L } from "../i18n";
 import { countCurrentDocumentErrors } from "../util/documentEvidence";
+import { sanitizeTargetTitle } from "./actionTargetEcho";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { firstValidationError, optionalBooleanArg, optionalIntRangeArg } from "./argValidation";
 import type { PageRef } from "./pageRef";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { BrowserToolDef } from "./policy";
+import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { textResult, type PageToolResult } from "./toolResult";
 
@@ -42,6 +44,7 @@ export const AUDIT_PAGE_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       categories: {
         type: "array",
         items: {
@@ -772,6 +775,7 @@ export async function runAuditPageTool(
   ref: PageRef,
   page: Page,
   args: Record<string, unknown>,
+  opts?: { pageId?: string },
 ): Promise<PageToolResult> {
   const categories = Array.isArray(args.categories)
     ? (args.categories as AuditCategory[])
@@ -823,9 +827,17 @@ export async function runAuditPageTool(
     consoleErrors,
     networkErrors,
   });
+  const title = sanitizeTargetTitle(facts.title || ref.pageTitle);
+  const outReport = {
+    ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+    ...(title ? { title } : {}),
+    ...report,
+  };
 
-  const text = JSON.stringify(report, null, 2);
+  const text = JSON.stringify(outReport, null, 2);
   return textResult(
-    host.payloadSpill.spillPayloadResult(sessionId, "audit_page", text, host.headMaxChars ?? 16_000) ?? text,
+    host.payloadSpill.spillPayloadResult(sessionId, "audit_page", text, host.headMaxChars ?? 16_000, {
+      pageId: opts?.pageId,
+    }) ?? text,
   );
 }

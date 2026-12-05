@@ -20,6 +20,10 @@ import type { ScreenshotProvenanceRecord } from "./screenshotProvenance";
 import type { CaptureProvenance } from "../util/captureSurfacePolicy";
 import type { CdpIssueCollectorState } from "./diagnosticsTool";
 import type { CodeCoverageSession } from "./coverageTool";
+import type {
+  CoverageLostRecord,
+  PendingCoverageMigration,
+} from "./coverageMigration";
 
 /** builtin 多页桶里的单页元数据（来自 WebBrowserService.agentListTargets）。 */
 export interface BuiltinPageMeta {
@@ -143,6 +147,18 @@ export interface PageRef extends MockRouteBucket {
   cdpIssues?: CdpIssueCollectorState;
   /** CDP JS/CSS 代码覆盖率采集状态（code_coverage）。 */
   coverage?: CodeCoverageSession;
+  /** 同源导航/builtin 目标重建期间待续接的覆盖率采集快照。 */
+  pendingCoverageMigration?: PendingCoverageMigration;
+  /** 最近一次覆盖率采集被丢弃的结构化凭证（跨源导航 / 关页 / 续接失败）。 */
+  lastCoverageLost?: CoverageLostRecord;
+  /** 最近一次覆盖率采集被丢弃的原因（跨源导航 / turnEnded / 关页 / 切页）。 */
+  lastCoverageLostReason?: string;
+  /** 持久化 initScript（按 `${epoch}:${tabId}` 或 `"page"` 键存储，跨导航/重建/解冻自动重放）。 */
+  tabInitScripts?: Map<string, string>;
+  /** new_page({ keepAlive: true }) 登记的跨回合保活 builtin `${epoch}:${tabId}` 键（releaseSession 仍回收）。 */
+  keepAliveTabs?: Set<string>;
+  /** 内联上传成功后的暂存子目录集合，clear/reset/releaseSession 时统一回收。 */
+  stagedUploadDirs?: Set<string>;
 }
 
 /** CDP 接管的桌面应用连接（port 归一桶）。 */

@@ -8,9 +8,16 @@ import type { CDPSession, Frame, Page } from "playwright-core";
 import { L, truncateMain } from "../i18n";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
-import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
+import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
+import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { computeSnapshotDiff, isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import { BUDGET } from "./budget";
+import {
+  executeSpecialFillOutcome,
+  ownerPageOf,
+  type FillOptions,
+  type SpecialFillProbe,
+} from "./fillTrusted";
 import { invokePageFn } from "./pageEval";
 import type { PageRef } from "./pageRef";
 import { clearSnapshotCaches } from "./pageRuntime";
@@ -27,14 +34,16 @@ import {
   collectDomInfo,
   collectFrameLoaders,
   collectFrameParents,
-  isPasswordDomNode,
+  extractDomNodeTraits,
   loaderSignature,
   numArg,
+  parseUidKey,
   type AxNodeWire,
   type DomInfoEntry,
   type DomNodeWire,
   type FrameTreeWire,
 } from "./snapshotWire";
+import { enrichLiveFormStates, verifyResolvedNodeFingerprint } from "./snapshotStateEnrich";
 
 export class SnapshotTargetStaleError extends Error {
   constructor(
@@ -58,27 +67,10 @@ export interface BrowserDomHost {
     ref: PageRef,
     page: Page,
   ) => Promise<{ pickedKeys?: Set<string>; annotatedKeys?: Set<string> } | undefined>;
+  pageIdOf?: (page: Page) => string | undefined;
 }
 
-/** 解析 `${loaderId}_${backendNodeId}` 或跨帧 `${frameId}@${loaderId}_${backendNodeId}`。 */
-export function parseUidKey(key: string): {
-  frameId?: string;
-  loaderId: string;
-  backendNodeId: number;
-} {
-  const sep = key.lastIndexOf("_");
-  const prefix = sep >= 0 ? key.slice(0, sep) : "";
-  const backendNodeId = Number(sep >= 0 ? key.slice(sep + 1) : key);
-  const at = prefix.indexOf("@");
-  if (at >= 0) {
-    return {
-      frameId: prefix.slice(0, at) || undefined,
-      loaderId: prefix.slice(at + 1),
-      backendNodeId,
-    };
-  }
-  return { loaderId: prefix, backendNodeId };
-}
+export { parseUidKey } from "./snapshotWire";
 
 function quadToRect(quad: number[]): { x: number; y: number; width: number; height: number } | undefined {
   if (!Array.isArray(quad) || quad.length < 8) return undefined;
@@ -148,6 +140,20 @@ interface FillDomElement {
 }
 
 const SINGLE_FRAME_SENSITIVE_ROLES = new Set(["textbox", "searchbox", "combobox"]);
+const HIDDEN_CONTROL_TAGS = new Set(["input", "select", "textarea"]);
+const ARIA_HIDDEN_CANDIDATE_ROLES = new Set([
+  "checkbox", "radio", "switch", "textbox", "searchbox", "combobox", "listbox", "spinbutton",
+]);
+
+function syntheticHiddenControlRole(tagName: string, inputType?: string): string {
+  if (tagName === "select") return "combobox";
+  if (tagName === "textarea") return "textbox";
+  if (inputType === "checkbox") return "checkbox";
+  if (inputType === "radio") return "radio";
+  if (inputType === "number") return "spinbutton";
+  if (inputType === "search") return "searchbox";
+  return "textbox";
+}
 
 /**
  * 采集完整可访问性树并结合 DOM password/loader 元数据渲染 UID 快照。
@@ -205,7 +211,11 @@ export async function buildBrowserSnapshot(
       const isProtected = n.properties?.some(
         (p) => p.name === "protected" && p.value?.value === true,
       );
-      if (SINGLE_FRAME_SENSITIVE_ROLES.has(role) && !isProtected) {
+      const isIgnoredHiddenCandidate =
+        n.ignored === true &&
+        (ARIA_HIDDEN_CANDIDATE_ROLES.has(role) ||
+          Boolean(n.ignoredReasons?.some((r) => /hidden/i.test(r.name))));
+      if ((SINGLE_FRAME_SENSITIVE_ROLES.has(role) && !isProtected) || isIgnoredHiddenCandidate) {
         probeIds.push(bid);
       } else {
         domInfo.set(bid, { loaderId: mainLoaderId, frameId: mainFrameId, password: false });
@@ -220,16 +230,18 @@ export async function buildBrowserSnapshot(
             .send("DOM.describeNode", { backendNodeId })
             .then((res) => ({
               backendNodeId,
-              password: isPasswordDomNode((res as { node?: { nodeName?: string; attributes?: string[] } })?.node),
+              traits: extractDomNodeTraits(
+                (res as { node?: { nodeName?: string; attributes?: string[] } })?.node,
+              ),
             }))
-            .catch(() => ({ backendNodeId, password: false })),
+            .catch(() => ({ backendNodeId, traits: { password: false } })),
         ),
       );
       for (const r of results) {
         domInfo.set(r.backendNodeId, {
           loaderId: mainLoaderId,
           frameId: mainFrameId,
-          password: r.password,
+          ...r.traits,
         });
       }
     }
@@ -285,6 +297,14 @@ export async function buildBrowserSnapshot(
         seen.add(n.key);
         const uid = ref.uidRegistry.getOrAssign(n.key);
         nodesByUid.set(uid, n);
+        const bid = parseUidKey(n.key).backendNodeId;
+        const entryInfo = domInfo.get(bid);
+        ref.uidRegistry.setFingerprint(uid, {
+          role: n.role,
+          ...(entryInfo?.tagName ? { tagName: entryInfo.tagName } : {}),
+          ...(n.name ? { name: n.name } : {}),
+          ...(entryInfo?.inputType ? { inputType: entryInfo.inputType } : {}),
+        });
         if (n.sensitive) ref.sensitiveUids.add(uid);
       }
       assignAll(n.children);
@@ -370,6 +390,9 @@ export async function buildBrowserSnapshot(
     ref.lastSnapshotBoxes = undefined;
   }
 
+  if (args.includeValues === true) {
+    await enrichLiveFormStates(cdp, ref, roots, true);
+  }
   const offset =
     typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset >= 0
       ? Math.floor(args.offset)
@@ -390,14 +413,19 @@ export async function buildBrowserSnapshot(
     valueMaxChars: BUDGET.snapshotValueMaxChars,
     offset,
     fullMaxChars: BUDGET.snapshotFullIndexMaxChars,
+    includeValues: args.includeValues === true,
   });
   if (rendered.staleTargetUid !== undefined) {
     throw new SnapshotTargetStaleError(rendered.staleTargetUid, rendered.text);
   }
   await host.refreshPageInfo(ref, page);
-  const safeSnapUrl = redactUrlForTool(ref.pageUrl ?? page.url());
+  const pageId = host.pageIdOf?.(page);
+  const safeSnapUrl = sanitizeTargetUrl(ref.pageUrl ?? page.url());
   const safeSnapTitle = maskSensitiveInlineText(redactTextUrls(ref.pageTitle ?? "", "full"));
-  const baseHeader = `# url: ${safeSnapUrl}\n# title: ${safeSnapTitle}`;
+  const baseHeader =
+    `# url: ${safeSnapUrl}\n` +
+    `# title: ${safeSnapTitle}` +
+    (pageId ? `\n# pageId: ${pageId}` : "");
   const pageMeta =
     rendered.truncated || offset > 0
       ? `\n# lines: ${rendered.startLine}-${rendered.endLine}/${rendered.totalLines}` +
@@ -405,7 +433,11 @@ export async function buildBrowserSnapshot(
           ? ` (nextOffset=${rendered.nextOffset}; pass offset=${rendered.nextOffset} or maxChars up to ${BUDGET.snapshotMaxCharsCeiling})`
           : "")
       : "";
-  const text = `${baseHeader}${pageMeta}\n${rendered.text}`;
+  const bottomNextLine =
+    rendered.truncated && rendered.nextOffset !== undefined
+      ? `\n# next: snapshot({ offset: ${rendered.nextOffset} })`
+      : "";
+  const text = `${baseHeader}${pageMeta}\n${rendered.text}${bottomNextLine}`;
   lastSnapshotOffsetByRef.set(ref, offset);
   ref.lastSnapshotText = text;
   ref.lastSnapshotFullText = rendered.fullText ? `${baseHeader}\n${rendered.fullText}` : text;
@@ -451,7 +483,7 @@ export async function snapshotResilientImpl(
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
         L("降级探针超时", "Fallback page probe timed out"),
       )) as { url?: unknown; title?: unknown; readyState?: unknown };
-      const u = redactUrlForTool(typeof st?.url === "string" ? st.url : page.url());
+      const u = sanitizeTargetUrl(typeof st?.url === "string" ? st.url : page.url());
       const t = maskSensitiveInlineText(
         redactTextUrls(typeof st?.title === "string" ? st.title : "", "full"),
       );
@@ -484,24 +516,31 @@ export async function snapshotResilientImpl(
   }
 }
 
-/** 将 AX 节点递归映射为 SnapNode（ignored 节点提升子节点、password 字段值剥离、跨帧键含 frameId）。 */
+/** 将 AX 节点递归映射为 SnapNode（ignored 节点提升子节点、保留 aria-hidden 表单控件、password 字段值剥离、跨帧键含 frameId）。 */
 export function axToSnapNodes(
   node: AxNodeWire,
   byId: Map<string, AxNodeWire>,
   domInfo: Map<number, DomInfoEntry>,
   mainFrameId?: string,
   markers?: { pickedKeys?: Set<string>; annotatedKeys?: Set<string> },
+  includeHiddenControls = true,
 ): SnapNode[] {
   const children = (node.childIds ?? [])
     .map((id) => byId.get(id))
     .filter((c): c is AxNodeWire => !!c)
-    .flatMap((c) => axToSnapNodes(c, byId, domInfo, mainFrameId, markers));
-  if (node.ignored) return children;
+    .flatMap((c) => axToSnapNodes(c, byId, domInfo, mainFrameId, markers, includeHiddenControls));
+  const backend = node.backendDOMNodeId;
+  const info = backend !== undefined ? domInfo.get(backend) : undefined;
+  const syntheticHidden =
+    node.ignored === true &&
+    includeHiddenControls &&
+    info?.ariaHidden === true &&
+    info.tagName !== undefined &&
+    HIDDEN_CONTROL_TAGS.has(info.tagName);
+  if (node.ignored && !syntheticHidden) return children;
 
   const props: Record<string, unknown> = {};
   for (const p of node.properties ?? []) props[p.name] = p.value?.value;
-  const backend = node.backendDOMNodeId;
-  const info = backend !== undefined ? domInfo.get(backend) : undefined;
   const attrs: SnapNode["attrs"] = {};
   for (const [k, v] of Object.entries(props)) {
     if (!ATTR_WHITELIST.has(k)) continue;
@@ -512,6 +551,7 @@ export function axToSnapNodes(
     )
       attrs[k] = v;
   }
+  if (syntheticHidden) attrs.ariaHidden = true;
   const rawValue = node.value?.value;
   const sensitive = isPasswordField(
     info?.password ? "password" : undefined,
@@ -528,10 +568,15 @@ export function axToSnapNodes(
         ? `${info.frameId}@${info.loaderId}_${backend}`
         : `${info.loaderId}_${backend}`
       : undefined;
+  const rawRole = axValueText(node.role);
+  const role =
+    syntheticHidden && (!rawRole || rawRole === "none" || rawRole === "generic")
+      ? syntheticHiddenControlRole(info!.tagName!, info?.inputType)
+      : rawRole;
   return [
     {
       key,
-      role: axValueText(node.role),
+      role,
       name: axValueText(node.name),
       value,
       sensitive,
@@ -543,7 +588,7 @@ export function axToSnapNodes(
   ];
 }
 
-/** 将快照 uid 解析为当前 CDP 文档的 Runtime objectId。 */
+/** 将快照 uid 解析为当前 CDP 文档的 Runtime objectId（含 loaderId 与节点指纹防陈旧校验）。 */
 export async function resolveUidObjectId(
   ref: PageRef,
   cdp: CDPSession,
@@ -557,9 +602,64 @@ export async function resolveUidObjectId(
         `uid=${uid} does not exist (not yet snapshotted or already cleared); call snapshot first`,
       ),
     );
-  const { backendNodeId } = parseUidKey(key);
+  const { frameId, loaderId, backendNodeId } = parseUidKey(key);
+  if (!loaderId) {
+    throw new SnapshotTargetStaleError(
+      uid,
+      L(
+        `SNAPSHOT_STALE: uid=${uid} 键缺少有效 loaderId，请重新调用 snapshot`,
+        `SNAPSHOT_STALE: uid=${uid} key lacks a valid loaderId; call snapshot again`,
+      ),
+    );
+  }
+  let ft: { frameTree?: FrameTreeWire } | undefined;
+  try {
+    ft = (await cdp.send("Page.getFrameTree")) as { frameTree?: FrameTreeWire } | undefined;
+  } catch {
+    throw new SnapshotTargetStaleError(
+      uid,
+      L(
+        `SNAPSHOT_STALE: uid=${uid} 文档帧状态不可用（页面可能已跳转或关闭），请重新调用 snapshot`,
+        `SNAPSHOT_STALE: uid=${uid} document frame state unavailable (page may have navigated or closed); call snapshot again`,
+      ),
+    );
+  }
+  if (!ft?.frameTree?.frame?.loaderId) {
+    throw new SnapshotTargetStaleError(
+      uid,
+      L(
+        `SNAPSHOT_STALE: uid=${uid} 文档帧缺少 loaderId（页面可能已跳转或状态异常），请重新调用 snapshot`,
+        `SNAPSHOT_STALE: uid=${uid} document frame tree missing loaderId (page may have navigated or failed); call snapshot again`,
+      ),
+    );
+  }
+  const loaders = collectFrameLoaders(ft.frameTree);
+  const liveLoader = frameId ? loaders.get(frameId) : ft.frameTree.frame.loaderId;
+  if (!liveLoader || liveLoader !== loaderId) {
+    throw new SnapshotTargetStaleError(
+      uid,
+      L(
+        `SNAPSHOT_STALE: uid=${uid} 所属文档已导航切换（loaderId 过期或子帧已移除），请重新调用 snapshot`,
+        `SNAPSHOT_STALE: uid=${uid} belongs to an expired document or removed frame (loaderId mismatch); call snapshot again`,
+      ),
+    );
+  }
   const { object } = await cdp.send("DOM.resolveNode", { backendNodeId });
   if (!object?.objectId) throw new Error("no objectId");
+  const fp = ref.uidRegistry.fingerprintOf(uid);
+  if (fp) {
+    const fpCheck = await verifyResolvedNodeFingerprint(cdp, object.objectId, fp);
+    if (!fpCheck.ok) {
+      await cdp.send("Runtime.releaseObject", { objectId: object.objectId }).catch(() => undefined);
+      throw new SnapshotTargetStaleError(
+        uid,
+        L(
+          `SNAPSHOT_STALE: uid=${uid} 对应 DOM 节点已变化（当前 ${fpCheck.actualTag ?? "unknown"}/${fpCheck.actualRole ?? "unknown"}），请重新调用 snapshot`,
+          `SNAPSHOT_STALE: uid=${uid} resolved node changed (now ${fpCheck.actualTag ?? "unknown"}/${fpCheck.actualRole ?? "unknown"}); call snapshot again`,
+        ),
+      );
+    }
+  }
   return object.objectId;
 }
 
@@ -588,7 +688,7 @@ export function pointerCoordsImpl(
 }
 
 /** 主文档与子 iframe 共用的选择器→几何中心探测函数（单一真源，区分 matched:0 / hidden / zeroSize + 候选摘要）。 */
-export const SELECTOR_POINT_PROBE_FN = `(sel, ox, oy, msgs, localOnly) => {
+export const SELECTOR_POINT_PROBE_FN = `(sel, ox, oy, msgs, localOnly, noScroll) => {
   let nodes = [];
   try {
     nodes = Array.from(document.querySelectorAll(sel));
@@ -631,10 +731,12 @@ export const SELECTOR_POINT_PROBE_FN = `(sel, ox, oy, msgs, localOnly) => {
     const base = firstHidden && !firstZero ? msgs.hidden : firstZero ? msgs.zeroSize : msgs.hidden;
     return { error: base + ' (matched=' + matched + (preview ? '; candidates=' + preview : '') + ')', matched };
   }
-  try {
-    chosen.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-  } catch {
-    if (typeof chosen.scrollIntoView === 'function') chosen.scrollIntoView(false);
+  if (!noScroll) {
+    try {
+      chosen.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+    } catch {
+      if (typeof chosen.scrollIntoView === 'function') chosen.scrollIntoView(false);
+    }
   }
   const r = chosen.getBoundingClientRect();
   if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
@@ -680,6 +782,7 @@ export async function resolveSelectorPoint(
   selector: string,
   offsetX?: number,
   offsetY?: number,
+  opts?: { noScroll?: boolean },
 ): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
   const errMsgs = selectorPointMessages();
   const res = (await invokePageFn<{ x?: number; y?: number; width?: number; height?: number; error?: string } | null>(
@@ -690,6 +793,7 @@ export async function resolveSelectorPoint(
     offsetY ?? null,
     errMsgs,
     false,
+    opts?.noScroll === true,
   )) as { x?: number; y?: number; width?: number; height?: number; error?: string } | null;
   if (!res) return undefined;
   if (typeof res.error === "string") return { error: res.error };
@@ -700,6 +804,16 @@ export async function resolveSelectorPoint(
 /** 同源/跨源 iframe 祖先视口累加：同源 via frameElement；跨源停在无 frameElement 时标注 needsCdpFrameOffset 交 CDP getFrameOwner 补累加。 */
 const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
   let ox = 0, oy = 0, needsCdp = false, sameOriginHops = 0;
+  const inView = (node, w) => {
+    try {
+      if (!node || !node.getBoundingClientRect || !w) return false;
+      const vw = w.innerWidth || 0;
+      const vh = w.innerHeight || 0;
+      if (vw <= 0 || vh <= 0) return false;
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= vh && r.right <= vw;
+    } catch { return false; }
+  };
   try {
     const ancestors = [];
     let win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
@@ -712,10 +826,15 @@ const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
     }
     sameOriginHops = ancestors.length;
     for (let i = ancestors.length - 1; i >= 0; i--) {
-      try { ancestors[i].fe.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {}
+      if (!inView(ancestors[i].fe, ancestors[i].pwin)) {
+        try { ancestors[i].fe.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {}
+      }
     }
-    try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {
-      if (typeof el.scrollIntoView === 'function') el.scrollIntoView();
+    const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (!inView(el, elWin)) {
+      try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch {
+        if (typeof el.scrollIntoView === 'function') el.scrollIntoView();
+      }
     }
     for (let i = 0; i < ancestors.length; i++) {
       const { fe, pwin } = ancestors[i];
@@ -911,7 +1030,8 @@ export async function clickBrowserUid(
       );
     }
     probe = res?.result?.value;
-  } catch {
+  } catch (err) {
+    if (err instanceof SnapshotTargetStaleError) return err.message;
     return L(
       `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
       `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
@@ -979,6 +1099,7 @@ export async function clickBrowserUid(
       probe.needsCdp,
       probe.sameOriginHops,
     );
+    if (typeof page.mouse?.move === "function") await page.mouse.move(pt.x, pt.y);
     if (dblClick) await page.mouse.dblclick(pt.x, pt.y);
     else await page.mouse.click(pt.x, pt.y);
   }
@@ -990,6 +1111,14 @@ const FILL_FAILURE_REASON_TEXT: Record<string, () => string> = {
     L("没有匹配的 option 值或文本", "no matching option value or text"),
   "file-input": () =>
     L("file 类型输入框请改用 upload_file 工具", "file input requires upload_file tool"),
+  disabled: () =>
+    L("目标控件处于 disabled 禁用状态，无法输入", "Target control is disabled and cannot be filled"),
+  readonly: () =>
+    L("目标输入框处于 readonly 只读状态，无法直接输入", "Target input is readonly and cannot be filled"),
+  "not-fillable": () =>
+    L("目标元素不是可填写的表单控件（非 input/textarea/select/contentEditable）", "Target element is not a fillable form control"),
+  "custom-select-no-rect": () =>
+    L("自定义下拉框无有效可见坐标，无法展开选择", "Custom dropdown has no visible bounding box"),
 };
 
 function fillFailureReasonText(reason: string | undefined): string {
@@ -998,27 +1127,55 @@ function fillFailureReasonText(reason: string | undefined): string {
   return reason || L("不支持的控件", "unsupported control");
 }
 
-/** 通过 uid 向控件填值（原生 setter + input/change 事件）；失效或控件不支持时返回引导文案。 */
+/** 通过 uid 向控件填值（原生 setter + input/change 事件；支持 trusted 与自定义下拉框）；失效或控件不支持时返回引导文案。 */
 export async function fillBrowserUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
   ref: PageRef,
   page: Page,
   uid: number,
   value: string,
+  opts?: FillOptions,
 ): Promise<string | undefined> {
   const cdp = await host.getPageCdp(ref, page);
   let objectId: string | undefined;
+  let fillOut:
+    | (SpecialFillProbe & { ok?: boolean; needsCdp?: boolean; sameOriginHops?: number })
+    | undefined;
+  let scriptException = false;
   try {
     objectId = await resolveUidObjectId(ref, cdp, uid);
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
       returnByValue: true,
-      arguments: [{ value }],
-      functionDeclaration: `function(v){
+      arguments: [{ value }, { value: opts?.trusted === true }],
+      functionDeclaration: `function(v, trusted){
           const el = this;
-          if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block:'center',inline:'center'});
+          if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
+          ${SAME_ORIGIN_FRAME_OFFSET_FN}
+          const { ox, oy, needsCdp, sameOriginHops } = scrollAndFrameOffset(el);
           const tag = el.tagName ? el.tagName.toLowerCase() : '';
           const type = el.getAttribute ? (el.getAttribute('type') || '').toLowerCase() : '';
+          const role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase() : '';
+          if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+            return { ok: false, reason: 'disabled' };
+          }
+          const customTrigger = (el.closest && el.closest('.el-select, .el-cascader, .ant-select'))
+            || (role === 'combobox' && (tag !== 'input' || el.readOnly || (el.hasAttribute && el.hasAttribute('readonly'))) ? el : null);
+          if (customTrigger && tag !== 'select') {
+            const tr = customTrigger.getBoundingClientRect ? customTrigger.getBoundingClientRect() : null;
+            if (!tr || tr.width <= 0 || tr.height <= 0) return { ok: false, reason: 'custom-select-no-rect' };
+            return {
+              ok: false,
+              reason: 'custom-select',
+              x: tr.left + tr.width / 2 + ox,
+              y: tr.top + tr.height / 2 + oy,
+              needsCdp,
+              sameOriginHops,
+            };
+          }
+          if ((tag === 'input' || tag === 'textarea') && (el.readOnly || (el.hasAttribute && el.hasAttribute('readonly')))) {
+            return { ok: false, reason: 'readonly' };
+          }
           const setTextLike = () => {
             if (tag === 'input' || tag === 'textarea') {
               el.focus();
@@ -1038,10 +1195,15 @@ export async function fillBrowserUid(
             el.dispatchEvent(ev);
             el.dispatchEvent(new Event('change', {bubbles: true}));
           };
-          const role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase() : '';
           if (tag !== 'input' && (role === 'checkbox' || role === 'switch' || role === 'radio')) {
             const want = v === true || v === 'true' || v === 'checked' || v === '1' || v === 1;
             const cur = el.getAttribute('aria-checked') === 'true';
+            if (trusted) {
+              const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+              if (r && r.width > 0 && r.height > 0) {
+                return { ok: false, reason: 'trusted-toggle', x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, wantChecked: want, currentChecked: cur, needsCdp, sameOriginHops };
+              }
+            }
             if (cur !== want && typeof el.click === 'function') el.click();
             return { ok: true, checked: want };
           }
@@ -1064,6 +1226,12 @@ export async function fillBrowserUid(
           }
           if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
             const checked = v === true || v === 'true' || v === 'checked' || v === '1' || v === 1;
+            if (trusted) {
+              const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+              if (r && r.width > 0 && r.height > 0) {
+                return { ok: false, reason: 'trusted-toggle', x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, wantChecked: !!checked, currentChecked: Boolean(el.checked), needsCdp, sameOriginHops };
+              }
+            }
             el.checked = !!checked;
             el.dispatchEvent(new Event('input', {bubbles: true}));
             el.dispatchEvent(new Event('change', {bubbles: true}));
@@ -1072,29 +1240,24 @@ export async function fillBrowserUid(
           if (tag === 'input' && type === 'file') {
             return { ok: false, reason: 'file-input' };
           }
+          const isFillable = tag === 'input' || tag === 'textarea' || Boolean(el.isContentEditable) || (el.getAttribute && el.getAttribute('contenteditable') === 'true');
+          if (!isFillable) {
+            return { ok: false, reason: 'not-fillable' };
+          }
+          if (trusted) {
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (r && r.width > 0 && r.height > 0) {
+              return { ok: false, reason: 'trusted-text', x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, needsCdp, sameOriginHops };
+            }
+          }
           setTextLike();
           return { ok: true };
         }`,
-    })) as { result?: { value?: { ok?: boolean; reason?: string } }; exceptionDetails?: unknown } | undefined;
-    if (res?.exceptionDetails) {
-      return L(
-        `uid=${uid} 填值失败：页面脚本异常（节点可能已失效，请重新调用 snapshot）`,
-        `Failed to fill uid=${uid}: page exception (element may be stale; re-run snapshot)`,
-      );
-    }
-    const fillOut = res?.result?.value;
-    if (!fillOut || fillOut.ok !== true) {
-      const reasonText =
-        fillOut?.ok === false
-          ? fillFailureReasonText(fillOut.reason)
-          : L("页面未返回有效结果", "no valid result returned");
-      return L(
-        `uid=${uid} 填值失败：${reasonText}`,
-        `Failed to fill uid=${uid}: ${reasonText}`,
-      );
-    }
-    return undefined;
-  } catch {
+    })) as { result?: { value?: typeof fillOut }; exceptionDetails?: unknown } | undefined;
+    scriptException = Boolean(res?.exceptionDetails);
+    fillOut = res?.result?.value;
+  } catch (err) {
+    if (err instanceof SnapshotTargetStaleError) return err.message;
     return L(
       `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
       `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
@@ -1105,6 +1268,28 @@ export async function fillBrowserUid(
         .send("Runtime.releaseObject", { objectId })
         .catch(() => undefined);
   }
+  if (scriptException) {
+    return L(
+      `uid=${uid} 填值失败：页面脚本异常（节点可能已失效，请重新调用 snapshot）`,
+      `Failed to fill uid=${uid}: page exception (element may be stale; re-run snapshot)`,
+    );
+  }
+  if (fillOut && fillOut.ok === false && typeof fillOut.x === "number" && typeof fillOut.y === "number") {
+    const adj = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, fillOut.x, fillOut.y, fillOut.needsCdp, fillOut.sameOriginHops);
+    const special = await executeSpecialFillOutcome(page, value, { ...fillOut, x: adj.x, y: adj.y }, page);
+    if (special.handled) return special.error;
+  }
+  if (!fillOut || fillOut.ok !== true) {
+    const reasonText =
+      fillOut?.ok === false
+        ? fillFailureReasonText(fillOut.reason)
+        : L("页面未返回有效结果", "no valid result returned");
+    return L(
+      `uid=${uid} 填值失败：${reasonText}`,
+      `Failed to fill uid=${uid}: ${reasonText}`,
+    );
+  }
+  return undefined;
 }
 
 /** 通过 CSS selector 向表单控件填值/勾选/选择（同时支持 Page 与 iframe Frame）。 */
@@ -1112,16 +1297,80 @@ export async function fillBrowserSelector(
   page: Page | Frame,
   selector: string,
   value: string,
+  opts?: FillOptions,
 ): Promise<string | undefined> {
   try {
-    const outcome = await page.$eval(
+    const evalArg = opts?.trusted ? { v: value, trusted: true } : value;
+    const outcome = (await page.$eval(
       selector,
-      (rawEl, v: string) => {
-        const el = rawEl as unknown as FillDomElement;
+      (rawEl, arg: string | { v: string; trusted: boolean }) => {
+        type ProbeRect = { left: number; top: number; width: number; height: number };
+        type ProbeWin = {
+          parent: ProbeWin;
+          frameElement: {
+            getBoundingClientRect: () => { left: number; top: number };
+          } | null;
+          getComputedStyle?: (el: unknown) => {
+            borderLeftWidth: string;
+            paddingLeft: string;
+            borderTopWidth: string;
+            paddingTop: string;
+          };
+        };
+        type ProbeEl = FillDomElement & {
+          disabled?: boolean;
+          readOnly?: boolean;
+          closest?: (s: string) => { getBoundingClientRect?: () => ProbeRect } | null;
+          hasAttribute?: (n: string) => boolean;
+          getBoundingClientRect?: () => ProbeRect;
+          ownerDocument?: { defaultView?: ProbeWin | null };
+        };
+        const v = typeof arg === "object" && arg !== null ? arg.v : arg;
+        const trusted = typeof arg === "object" && arg !== null ? Boolean(arg.trusted) : false;
+        const el = rawEl as unknown as ProbeEl;
         const tag = el.tagName ? el.tagName.toLowerCase() : "";
         const type = el.getAttribute
           ? (el.getAttribute("type") || "").toLowerCase()
           : "";
+        const role = el.getAttribute ? (el.getAttribute("role") || "").toLowerCase() : "";
+        if (el.disabled || el.getAttribute?.("aria-disabled") === "true") {
+          return { ok: false, reason: "disabled" };
+        }
+        const frameOffset = (): { ox: number; oy: number } => {
+          let ox = 0;
+          let oy = 0;
+          try {
+            let win: ProbeWin | null = el.ownerDocument?.defaultView ?? null;
+            while (win && win !== win.parent) {
+              const fe = win.frameElement;
+              if (!fe) break;
+              const fr = fe.getBoundingClientRect();
+              const fs = win.parent.getComputedStyle ? win.parent.getComputedStyle(fe) : null;
+              ox += fr.left + (fs ? (parseFloat(fs.borderLeftWidth) || 0) + (parseFloat(fs.paddingLeft) || 0) : 0);
+              oy += fr.top + (fs ? (parseFloat(fs.borderTopWidth) || 0) + (parseFloat(fs.paddingTop) || 0) : 0);
+              win = win.parent;
+            }
+          } catch {
+            /* cross-origin */
+          }
+          return { ox, oy };
+        };
+        const customTrigger =
+          el.closest?.(".el-select, .el-cascader, .ant-select") ??
+          (role === "combobox" && (tag !== "input" || el.readOnly || el.hasAttribute?.("readonly"))
+            ? el
+            : null);
+        if (customTrigger && tag !== "select") {
+          const tr = customTrigger.getBoundingClientRect?.();
+          if (!tr || tr.width <= 0 || tr.height <= 0) {
+            return { ok: false, reason: "custom-select-no-rect" };
+          }
+          const { ox, oy } = frameOffset();
+          return { ok: false, reason: "custom-select", x: tr.left + tr.width / 2 + ox, y: tr.top + tr.height / 2 + oy };
+        }
+        if ((tag === "input" || tag === "textarea") && (el.readOnly || el.hasAttribute?.("readonly"))) {
+          return { ok: false, reason: "readonly" };
+        }
         const setTextLike = () => {
           if (tag === "input" || tag === "textarea") {
             el.focus();
@@ -1145,26 +1394,32 @@ export async function fillBrowserSelector(
           el.dispatchEvent(ev);
           el.dispatchEvent(new Event("change", { bubbles: true }));
         };
-        const role = el.getAttribute ? (el.getAttribute("role") || "").toLowerCase() : "";
         if (tag !== "input" && (role === "checkbox" || role === "switch" || role === "radio")) {
           const want = v === "true" || v === "checked" || v === "1";
           const cur = el.getAttribute?.("aria-checked") === "true";
+          if (trusted) {
+            const r = el.getBoundingClientRect?.();
+            if (r && r.width > 0 && r.height > 0) {
+              const { ox, oy } = frameOffset();
+              return { ok: false, reason: "trusted-toggle", x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, wantChecked: want, currentChecked: cur };
+            }
+          }
           const clickable = rawEl as { click?: () => void };
           if (cur !== want && typeof clickable.click === "function") clickable.click();
           return { ok: true, checked: want };
         }
         if (tag === "select") {
-          const opts = el.options ? Array.from(el.options) : [];
-          if (opts.length > 0) {
+          const optsList = el.options ? Array.from(el.options) : [];
+          if (optsList.length > 0) {
             const matched =
-              opts.find((o) => !o.disabled && o.value === v) ??
-              opts.find(
+              optsList.find((o) => !o.disabled && o.value === v) ??
+              optsList.find(
                 (o) =>
                   !o.disabled &&
                   ((o.label || o.textContent || "") === v ||
                     (o.label || o.textContent || "").trim() === v),
               ) ??
-              opts.find(
+              optsList.find(
                 (o) =>
                   !o.disabled &&
                   (o.label || o.textContent || "").trim() === v.trim(),
@@ -1182,6 +1437,13 @@ export async function fillBrowserSelector(
         }
         if (tag === "input" && (type === "checkbox" || type === "radio")) {
           const checked = v === "true" || v === "checked" || v === "1";
+          if (trusted) {
+            const r = el.getBoundingClientRect?.();
+            if (r && r.width > 0 && r.height > 0) {
+              const { ox, oy } = frameOffset();
+              return { ok: false, reason: "trusted-toggle", x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, wantChecked: checked, currentChecked: Boolean(el.checked) };
+            }
+          }
           el.checked = checked;
           el.dispatchEvent(new Event("input", { bubbles: true }));
           el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1193,12 +1455,30 @@ export async function fillBrowserSelector(
             reason: "file-input",
           };
         }
+        const isFillable =
+          tag === "input" ||
+          tag === "textarea" ||
+          Boolean(el.isContentEditable) ||
+          el.getAttribute?.("contenteditable") === "true";
+        if (!isFillable) {
+          return { ok: false, reason: "not-fillable" };
+        }
+        if (trusted) {
+          const r = el.getBoundingClientRect?.();
+          if (r && r.width > 0 && r.height > 0) {
+            const { ox, oy } = frameOffset();
+            return { ok: false, reason: "trusted-text", x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy };
+          }
+        }
         setTextLike();
         return { ok: true };
       },
-      value,
-    );
+      evalArg as unknown as string,
+    )) as (SpecialFillProbe & { ok?: boolean }) | null;
     if (outcome && outcome.ok === false) {
+      const ownerPage = ownerPageOf(page);
+      const special = await executeSpecialFillOutcome(ownerPage, value, outcome, page);
+      if (special.handled) return special.error ? `${selector}: ${special.error}` : undefined;
       return `${selector}: ${fillFailureReasonText(outcome.reason ? String(outcome.reason) : undefined)}`;
     }
     return undefined;

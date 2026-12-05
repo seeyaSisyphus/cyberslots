@@ -98,7 +98,10 @@ export function detectStaleScreenshot(
   return prev.domSignature !== next.domSignature;
 }
 
-export function buildScreenshotErrorHint(code: ScreenshotErrorCode): string | undefined {
+export function buildScreenshotErrorHint(
+  code: ScreenshotErrorCode,
+  opts?: { fromSurfaceFalse?: boolean; message?: string },
+): string | undefined {
   if (code === "HOST_LOCKED") {
     return L(
       "检测到宿主操作系统当前处于锁屏状态，合成器已暂停渲染；请解锁桌面或切换至非锁屏会话后重试截图。",
@@ -112,6 +115,15 @@ export function buildScreenshotErrorHint(code: ScreenshotErrorCode): string | un
     );
   }
   if (code === "NO_SURFACE" || code === "ZERO_VIEWPORT") {
+    if (
+      code === "NO_SURFACE" &&
+      (opts?.fromSurfaceFalse || /fromSurface=false|HIDDEN_TAB_FROM_SURFACE_FALSE/i.test(opts?.message ?? ""))
+    ) {
+      return L(
+        "HIDDEN_TAB_FROM_SURFACE_FALSE：隐藏后台标签页禁止传 fromSurface=false（请省略 fromSurface 或改传 fromSurface=true 后重试），必要时可先调用 show_page 将标签页切至前台。",
+        "HIDDEN_TAB_FROM_SURFACE_FALSE: fromSurface=false is forbidden on hidden background tabs; omit fromSurface or pass fromSurface=true before retrying, or call show_page to bring the tab to the foreground.",
+      );
+    }
     return L(
       "当前后台页面渲染 surface 不可用或视口为 0（可能由宿主窗口最小化/锁屏或 0×0 视口引起）；可先调用 set_viewport、展开内置浏览器面板或调用 show_page 后重试，请勿在后台页强制传 fromSurface=false。",
       "Background page rendering surface is unavailable or viewport is 0 (possibly minimized window/locked screen or 0x0 viewport); call set_viewport, open the built-in browser panel, or call show_page before retrying. Do not force fromSurface=false on a background tab.",
@@ -134,11 +146,12 @@ export function buildScreenshotErrorPayload(params: {
   targetId?: string;
   url?: string;
   screenshotMode: ScreenshotMode;
+  fromSurface?: boolean;
   env?: PageEnvironment;
   diag?: BuiltinCaptureDiagnostics;
   captureFailed?: boolean;
 }): Record<string, unknown> {
-  const { code, message, pageId, targetId, url, screenshotMode, env, diag, captureFailed } = params;
+  const { code, message, pageId, targetId, url, screenshotMode, fromSurface, env, diag, captureFailed } = params;
   const hostLocked = diag?.hostLocked === true || code === "HOST_LOCKED";
   const fullPageCompositeFailed =
     diag?.fullPageCompositeFailed === true ||
@@ -148,9 +161,13 @@ export function buildScreenshotErrorPayload(params: {
     : env?.innerWidth !== undefined && env?.innerHeight !== undefined
       ? `${env.innerWidth}x${env.innerHeight}`
       : undefined;
-  const hint = buildScreenshotErrorHint(code);
+  const fromSurfaceFalse =
+    code === "NO_SURFACE" &&
+    (fromSurface === false || /fromSurface=false|HIDDEN_TAB_FROM_SURFACE_FALSE/i.test(message));
+  const hint = buildScreenshotErrorHint(code, { fromSurfaceFalse, message });
   return {
     errorCode: code,
+    ...(fromSurfaceFalse ? { reason: "HIDDEN_TAB_FROM_SURFACE_FALSE" } : {}),
     error: message,
     ...(captureFailed ? { captureFailed: true } : {}),
     screenshotMode,
