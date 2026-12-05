@@ -690,20 +690,20 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "8c3d23a1d8ba95b7acfc7bc2653ddabceab3394c2dd80b4e6c18b0ab8d3c7d55",
-      "recordedAt": "2026-11-20T02:05:36.742Z",
+      "evidenceSha256": "ff55e8efc6e4ebff8b1c104e70e055c1b605f8db75996e0db16f2f9c7540df76",
+      "recordedAt": "2026-11-20T02:49:50.328Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [
-        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 随机 id、reasoning 数量及 compact 思考增量属于同版本方差；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证。 (basic-turn:70, edit:50, question:56, question-multi:62, cancel:50, approval:56, shell:50, shell-error:50, subagent:50, plan:23, resume:52, compact:50, steer:53)",
+        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2/3：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 脱敏 q:id、codex reasoning summary 可选帧与字段、审批进程字段时序可空均按窄口径归一或方差审阅；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证；旧 live 全部场景由唯一写口归档以避免混版。 (approval:6)",
         "accepted-review: 13 场景真实适配器 eval 全部 drive ok，钉住模型的 plan 亦通过；卡片、审批、提问、子代理、resume、compact 与 steer 语义保持，差异仅为配置告警、录制输入显式化和模型输出方差；由 Staging 重算 expected 后进入观察期。"
       ],
       "revision": {
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
-        "filesSha256": "b1a1d8efd077fcb5a02e0c53cab9c97fa728b32a46ef6305957623e3eba4d7c6"
+        "filesSha256": "da63a3ccfc97bc26b84f61827d7aa33a884cb25e4aeb6facfabf14e32c3d613b"
       },
-      "rollbackCompatible": true,
+      "rollbackCompatible": false,
       "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
@@ -725,22 +725,22 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "8c3d23a1d8ba95b7acfc7bc2653ddabceab3394c2dd80b4e6c18b0ab8d3c7d55",
-      "recordedAt": "2026-11-20T02:05:36.742Z",
+      "evidenceSha256": "308002335cbfb92464e0a986798c125ff04dd01d69a4df1958d47eadd0a41425",
+      "recordedAt": "2026-11-20T03:32:23.843Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [
-        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 随机 id、reasoning 数量及 compact 思考增量属于同版本方差；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证。 (basic-turn:70, edit:50, question:56, question-multi:62, cancel:50, approval:56, shell:50, shell-error:50, subagent:50, plan:23, resume:52, compact:50, steer:53)",
-        "accepted-review: 13 场景真实适配器 eval 全部 drive ok，钉住模型的 plan 亦通过；卡片、审批、提问、子代理、resume、compact 与 steer 语义保持，差异仅为配置告警、录制输入显式化和模型输出方差；由 Staging 重算 expected 后进入观察期。"
+        "accepted-structural-change: 用户明确裁决 codex 0.171.0 转正；此前已审阅协议 schema 与同版本 repeat-2/3：无新增未分类帧，ServerRequest、传输与认证不变；question 脱敏 q:id、codex reasoning summary 可选形状和审批进程字段时序可空按窄口径归一或方差审阅；显式钉住模型后 plan 方差为 0，回放已验证，旧 live 全量归档，同版本 extra 辅助证据保留。 (subagent:12)",
+        "accepted-review: 用户明确裁决结束观察期；此前 13 场景真实适配器 eval 全部 drive ok，四个 extra 场景已补齐且 native 18/18，正式转正仍由本次 Staging 重算 expected、原子台账同步与回滚自检共同校验。"
       ],
       "revision": {
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
-        "filesSha256": "b1a1d8efd077fcb5a02e0c53cab9c97fa728b32a46ef6305957623e3eba4d7c6"
+        "filesSha256": "87dfa7cfa7d4971ca0153b272765f6a73abe0eac37d466b2868f9e1e48af113d"
       },
-      "rollbackCompatible": true,
+      "rollbackCompatible": false,
       "evidenceStatus": "superseded",
-      "certificationState": "probation"
+      "certificationState": "certified"
     },
     {
       "engine": "omp",
