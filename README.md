@@ -34,33 +34,43 @@
 ### Desktop
 
 <p align="center">
-  <img src="docs/images/desktop-en-race-rebuttal.png" alt="Multi-Model Race Cross-Rebuttal" /><br />
-  <sub><strong>Multi-Model Race</strong> — 3 engines in cross-rebuttal &amp; synthesis</sub>
+  <img src="docs/images/desktop-switch-engine.png" alt="Switch Engines Mid-Chat" width="720" /><br />
+  <sub><strong>Mid-Chat Engine Switching</strong> — Switch or fork across all 8 engines (with DeepSeek Harness presets) while keeping full context</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-xagent.png" alt="Cross-Engine Subagents (XAgent)" width="780" /><br />
+  <sub><strong>Cross-Engine Subagents (XAgent)</strong> — Dispatch other engines in parallel via MCP (e.g. Oh My Pi running DSH &amp; Antigravity background XAgents)</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-en-race-plans.png" alt="Multi-Model Race Parallel Planning" /><br />
+  <sub><strong>Multi-Model Race — Parallel Planning</strong> — Antigravity, opencode &amp; DeepSeek Harness architect plans independently before cross-rebuttal</sub>
 </p>
 
 <p align="center">
   <img src="docs/images/desktop-en-race-complete.png" alt="Race Independent Audit and Cost Stats" /><br />
-  <sub><strong>Audit &amp; Post-Race Stats</strong> — Independent verification &amp; cost breakdown</sub>
+  <sub><strong>Multi-Model Race — Audit &amp; Cost Breakdown</strong> — Independent verification, delivered build &amp; per-stage token ledger</sub>
 </p>
 
 <p align="center">
   <img src="docs/images/desktop-browser-annotate.png" alt="Dev Browser and Inline Annotation" /><br />
-  <sub><strong>Dev Browser</strong> — Region page annotation &amp; Network capture to chat</sub>
+  <sub><strong>Dev Browser — Direct to Agent</strong> — Region page annotation &amp; Network request capture piped straight into chat</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-en-changes.png" alt="Shadow Git and Diff Viewer" /><br />
+  <sub><strong>Shadow Git &amp; Diff Viewer</strong> — Side-by-side diff, multi-session change attribution &amp; one-click revert</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/desktop-en-editor.png" alt="Built-in Code Editor" /><br />
+  <sub><strong>Built-in Code Editor</strong> — Brand-icon file tree &amp; CodeMirror 6 with Git gutter</sub>
 </p>
 
 <p align="center">
   <img src="docs/images/desktop-en-sidechat.png" alt="Workspace and Sidechat" /><br />
   <sub><strong>Workspace &amp; Sidechat</strong> — Main session with isolated branch chat</sub>
-</p>
-
-<p align="center">
-  <img src="docs/images/desktop-en-editor.png" alt="Built-in Code Editor" /><br />
-  <sub><strong>Code Editor</strong> — File tree &amp; CodeMirror 6 with Git gutter</sub>
-</p>
-
-<p align="center">
-  <img src="docs/images/desktop-en-changes.png" alt="Changes and Diff Viewer" /><br />
-  <sub><strong>Changes &amp; Diff Viewer</strong> — 3-mode diff &amp; Shadow Git rollback</sub>
 </p>
 
 ### Mobile PWA
@@ -72,24 +82,34 @@
       <sub><strong>Live Session</strong></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/mobile-en-race-launch.png" alt="Launch Multi-Model Race on Mobile" width="360" /><br />
-      <sub><strong>Launch Race</strong></sub>
+      <img src="docs/images/mobile-xagent.png" alt="Cross-Engine Subagents (XAgent)" width="360" /><br />
+      <sub><strong>Cross-Engine Subagents (XAgent)</strong></sub>
     </td>
   </tr>
   <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-xagent-picker.png" alt="Cross-Engine Subagent Picker" width="360" /><br />
+      <sub><strong>XAgent Engine &amp; Model Picker</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-en-new-chat.png" alt="8-Engine and Worktree Launcher" width="360" /><br />
+      <sub><strong>8-Engine &amp; Worktree Launcher</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/mobile-en-race-launch.png" alt="Launch Multi-Model Race on Mobile" width="360" /><br />
+      <sub><strong>Launch Race</strong></sub>
+    </td>
     <td align="center" width="50%">
       <img src="docs/images/mobile-en-race-rebuttal.png" alt="Race Cross-Rebuttal on Mobile" width="360" /><br />
       <sub><strong>Race Cross-Rebuttal</strong></sub>
     </td>
-    <td align="center" width="50%">
-      <img src="docs/images/mobile-en-race-complete.png" alt="Race Audit Passed on Mobile" width="360" /><br />
-      <sub><strong>Audit &amp; Artifacts</strong></sub>
-    </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/mobile-en-race-stats.png" alt="Post-Race Stats on Mobile" width="360" /><br />
-      <sub><strong>Race Breakdown</strong></sub>
+      <img src="docs/images/mobile-en-race-complete.png" alt="Race Audit Passed on Mobile" width="360" /><br />
+      <sub><strong>Audit &amp; Artifacts</strong></sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/images/mobile-en-worktree.png" alt="Worktree Merge on Mobile" width="360" /><br />
@@ -109,15 +129,27 @@
 </table>
 
 <details>
-  <summary><strong>More screenshots</strong> (SlotBot Companion, Engine Manager, Browser Recording, Automations, Mobile Settings &amp; XAgent)</summary>
+  <summary><strong>More screenshots</strong> (Cross-Rebuttal, Browser Network &amp; Recording, Engine Manager, Subagent Routing, SlotBot, Automations &amp; Mobile)</summary>
   <br />
   <p align="center">
-    <img src="docs/images/desktop-en-engines.png" alt="Engine Manager and Compatibility Diagnostics" /><br />
-    <sub><strong>Engine Manager</strong> — Version updates, ordering &amp; protocol diagnostics</sub>
+    <img src="docs/images/desktop-en-race-rebuttal.png" alt="Multi-Model Race Cross-Rebuttal" /><br />
+    <sub><strong>Multi-Model Race — Cross-Rebuttal</strong> — Racers critique and adopt peers' strongest ideas</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-en-browser-network.png" alt="Browser Network Request Inspector" width="720" /><br />
+    <sub><strong>Browser Network Capture</strong> — Inspect headers/payloads and send selected requests straight to the agent</sub>
   </p>
   <p align="center">
     <img src="docs/images/desktop-browser-recording.png" alt="Browser Action Recording" /><br />
-    <sub><strong>Browser Action Recording</strong> — Multi-step capture sent to agent</sub>
+    <sub><strong>Browser Action Recording</strong> — Multi-step capture with screenshots sent to agent</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-en-engines.png" alt="Engine Manager and Compatibility Diagnostics" /><br />
+    <sub><strong>Engine Manager</strong> — Version updates, ordering &amp; protocol compatibility diagnostics</sub>
+  </p>
+  <p align="center">
+    <img src="docs/images/desktop-en-subagent-models.png" alt="Per-Role Subagent Model Configuration" width="780" /><br />
+    <sub><strong>Subagent Model Routing</strong> — Configure default models &amp; effort per subagent role</sub>
   </p>
   <p align="center">
     <img src="docs/images/desktop-en-automations.png" alt="Visual Automations" /><br />
@@ -127,11 +159,15 @@
     <img src="docs/images/desktop-slotbot.png" alt="SlotBot Desktop Companion" width="420" /><br />
     <sub><strong>SlotBot Companion</strong> — Floating pet &amp; task-done notifications</sub>
   </p>
+  <p align="center">
+    <img src="docs/images/mobile-switch-engine.png" alt="Switch Engine Sheet on Mobile" width="480" /><br />
+    <sub><strong>Mobile Engine Fork Sheet</strong> — Switch across 8 engines mid-chat without losing context</sub>
+  </p>
   <table>
     <tr>
       <td align="center" width="50%">
-        <img src="docs/images/mobile-en-new-chat.png" alt="8-Engine and Worktree Launcher" width="360" /><br />
-        <sub><strong>8-Engine Launcher</strong></sub>
+        <img src="docs/images/mobile-en-race-stats.png" alt="Post-Race Stats on Mobile" width="360" /><br />
+        <sub><strong>Mobile Race Breakdown</strong></sub>
       </td>
       <td align="center" width="50%">
         <img src="docs/images/mobile-en-settings.png" alt="Engine and Subagent Settings" width="360" /><br />
@@ -144,8 +180,8 @@
         <sub><strong>Mobile Automations</strong></sub>
       </td>
       <td align="center" width="50%">
-        <img src="docs/images/mobile-xagent.png" alt="Cross-Engine Subagents" width="360" /><br />
-        <sub><strong>Cross-Engine Subagents</strong></sub>
+        <img src="docs/images/mobile-diff.png" alt="Mobile File Diff" width="360" /><br />
+        <sub><strong>Mobile File Diff</strong></sub>
       </td>
     </tr>
   </table>
