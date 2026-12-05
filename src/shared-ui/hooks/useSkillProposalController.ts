@@ -183,6 +183,7 @@ export function useSkillProposalController<TItem extends SkillProposalBaseItem>(
   const [error, setError] = useState<string | null>(null);
 
   const armTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const recheckTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const statusSeq = useRef(0);
   const mounted = useRef(true);
   const busyRef = useRef<number | null>(null);
@@ -202,8 +203,17 @@ export function useSkillProposalController<TItem extends SkillProposalBaseItem>(
       mounted.current = false;
       statusSeq.current += 1;
       clearTimeout(armTimer.current);
+      clearTimeout(recheckTimer.current);
     };
   }, []);
+
+  const scheduleRecheck = (): void => {
+    if (!mounted.current) return;
+    clearTimeout(recheckTimer.current);
+    recheckTimer.current = setTimeout(() => {
+      if (mounted.current) setRecheckToken((v) => v + 1);
+    }, 300);
+  };
 
   useEffect(() => {
     busyRef.current = busy;
@@ -388,28 +398,20 @@ export function useSkillProposalController<TItem extends SkillProposalBaseItem>(
           }),
         );
         onSaveSuccess?.(labels.saved);
-        if (mounted.current) {
-          setTimeout(() => {
-            if (mounted.current) setRecheckToken((v) => v + 1);
-          }, 300);
-        }
+        scheduleRecheck();
         return;
       }
       const message = formatSkillProposalFailure(labels, res);
       setError(message);
       onSaveError?.(message);
       setStatuses((prev) => new Map(prev).set(index, { kind: 'unknown' }));
-      if (mounted.current) {
-        setTimeout(() => setRecheckToken((v) => v + 1), 300);
-      }
+      scheduleRecheck();
     } catch (e) {
       const message = labels.saveFailed(e instanceof Error ? e.message : String(e));
       setError(message);
       onSaveError?.(message);
       setStatuses((prev) => new Map(prev).set(index, { kind: 'unknown' }));
-      if (mounted.current) {
-        setTimeout(() => setRecheckToken((v) => v + 1), 300);
-      }
+      scheduleRecheck();
     } finally {
       setBusy(null);
     }

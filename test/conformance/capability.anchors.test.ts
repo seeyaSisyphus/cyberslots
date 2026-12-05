@@ -890,14 +890,14 @@ describe('锚点 · claude', () => {
 
   it('claude.builtinAgentSwitches：开关变更记账并广播待生效', async () => {
     const { adapter, events, dispose } = await claude();
-    adapter.setBuiltinAgentSwitches?.(['explore-follows-main']);
+    adapter.setBuiltinAgentSwitches?.(['claude:Explore']);
     expect(of(events, 'subagents.update').length).toBeGreaterThan(0);
     await dispose();
   });
 
   it('claude.builtinAgentTakeovers：同名接管记账并广播待生效', async () => {
     const { adapter, events, dispose } = await claude();
-    adapter.setBuiltinAgentTakeovers?.(['Explore']);
+    adapter.setBuiltinAgentTakeovers?.(['claude:Explore']);
     expect(of(events, 'subagents.update').length).toBeGreaterThan(0);
     await dispose();
   });
@@ -1260,7 +1260,7 @@ describe('锚点 · askUserFreeText（自由文本回答回喂引擎）', () => 
         ],
       },
     });
-    session.adapter.answerPermission('frm_1#0', undefined, '我的自定义回答');
+    void session.adapter.answerPermission('frm_1#0', undefined, '我的自定义回答');
     for (let i = 0; i < 20; i++) await Promise.resolve();
     const reply = session.calls.find((c) => c.path.includes('/form/frm_1/reply'));
     expect(JSON.parse(reply?.body ?? '{}')).toEqual({ answer: { q0: '我的自定义回答' } });
