@@ -13,14 +13,14 @@
     "type": "thinking.delta"
   },
   {
-    "apiDurationMs": 776,
+    "apiDurationMs": 740,
     "durationMs": 0,
     "stopReason": "cancelled",
     "turnId": 1,
     "type": "turn.ended",
     "usage": {
-      "genMs": 776,
-      "mainGenMs": 776
+      "genMs": 740,
+      "mainGenMs": 740
     }
   },
   {

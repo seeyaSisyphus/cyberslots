@@ -1,0 +1,29 @@
+{
+  "description": "pi capability-probe: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "1.8.0",
+  "protocolGen": "pi.rpc.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-12-05T12:30:30.451Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "pi.replayEvents",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "capabilityProbe": {
+    "contextWindow": true,
+    "goal": false,
+    "swarm": false,
+    "tower": false,
+    "thinking": true,
+    "errors": [],
+    "slashCommand": true,
+    "forked": true,
+    "inFlightUsage": true
+  }
+}

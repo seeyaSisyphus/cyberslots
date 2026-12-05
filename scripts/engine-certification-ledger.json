@@ -1490,7 +1490,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": true,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -2005,6 +2005,75 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "pi",
+      "version": "1.8.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "4db31b8d04c679d2987b65cd5a2413516ba6daafe46a47843e59507971d0f36c",
+      "recordedAt": "2026-12-05T12:30:51.451Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: Class-C 终审 pi 1.7.0→1.8.0 的 11 场景 staging expected：compact 判定 CLEAN；其余 10 个场景逐条核对，全部是内容与时序非不变量，卡片、提问、审批与子代理外观零变化。basic-turn 与 capability-probe 的 $[5].usage 新增 cachedInputTokens 源于本轮 in:rpc:message_end 的 $.message.usage.cacheRead 大于 0，适配器只在 cacheRead 大于 0 时投影该可选字段，用户可见后果仅用量卡多一栏缓存命中；cancel 只有 $[3].apiDurationMs 变化，取消终态仍为 turn.ended 且 cancelled；edit 的 96 处与 skill-prompt 的 46 处是事件数组按序比对产生的错位（分别为 length 20→19 与 16→15），两侧 wire 帧型清单逐项相同，edit 的 message_update 由 126 变 150、skill-prompt 由 96 变 44 只是模型 text/thinking delta 块数不同，tool_execution_start/end 与 turn_start/end 计数完全一致；question 与 question-free-text 只有 requestId 随机值与 used/apiDurationMs 变化，permission.request 与 resolved 卡片形态不变；resume 只有 $[4].used 与 $[5].apiDurationMs，两段式续接帧与 resumeSessionId 一致且无 system.notice；shell 只有 toolCallId 随机值与 used/apiDurationMs，bash 卡仍 completed；steer 只有 used 与 apiDurationMs，out:rpc:steer 仍为单帧，关键事件顺序与 turn_id 关联未变且无 steer.confirmed。接受 REVIEW。"
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "8cf0ce17f8a87b7ba4f1a84c2afa2242f82a35cdafbd82136ab3659e5d9d968f"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T12:39:06.389Z",
+        "reason": "S1b-Delta 已按 v1.7.0..v1.8.0 源码 diff 与官方 Changelog 逐项核查：pi 的 19 个 unsupported 面（goal、goalLiveEdit、goalState、steerCancel、swarm、swarmState、tower、towerState、subagentRoles、subagentCards、subagentCardFields、builtinAgentSwitches、builtinAgentTakeovers、nativeInject、nativeDocumentAttach、modelDocDetection、planStream、backgroundLedger、contextLostSignal）与 1 个 emulated 面 steerAck 在 1.8.0 全部无解锁，packages/coding-agent/src/modes/rpc 下 jsonl.ts、rpc-client.ts、rpc-mode.ts、rpc-types.ts 四个文件逐字节相同，新增行里没有任何 plan、subagent 派发、steer 单条撤回或 permission 面；唯一协议相邻改动是 MCP 配置改走 published mcp.schema.json 校验，已用真机探针确认 pi.registerMcpServer 仍接受本程序 exposure 为 direct 加 timeout 的形状并真实完成 initialize 与 tools/list。S1b-Reality 跑 engine-capability-evidence --check：subagent.stats 的 totalTokens、totalDurationMs、totalToolUseCount 仍 not-applicable，contradiction 为 0、regressions 为 0、sideChannelErrors 为 0；thinkingTier 仍由 capability-probe 覆盖且本轮 set_thinking_level 帧与基线一致。结论：全部维持现状，无需转 engine-onboard。",
+        "triggerLevel": "recommended",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 9,
+          "unsupportedSubagentStats": 3,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 4,
+          "total": 44
+        }
+      }
+    },
+    {
+      "engine": "pi",
+      "version": "1.8.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "4db31b8d04c679d2987b65cd5a2413516ba6daafe46a47843e59507971d0f36c",
+      "recordedAt": "2026-12-05T12:30:51.451Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "e7e9f022be2d22d760962c13962917777606f05ef2836a899de76373fcc6377a"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
       "evidenceStatus": "live",
       "certificationState": "certified"
     }

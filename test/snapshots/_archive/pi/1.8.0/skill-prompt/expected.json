@@ -1,0 +1,185 @@
+[
+  {
+    "turnId": 1,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
+    "turnId": 1,
+    "type": "system.notice"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 5943
+  },
+  {
+    "locations": [
+      "<tmp>/cs-wire-skill-zxqVC2/SKILL.md"
+    ],
+    "status": "in_progress",
+    "title": "<tmp>/cs-wire-skill-zxqVC2/SKILL.md",
+    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "locations": [
+      "<tmp>/cs-wire-skill-zxqVC2/SKILL.md"
+    ],
+    "status": "in_progress",
+    "title": "<tmp>/cs-wire-skill-zxqVC2/SKILL.md",
+    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "toolKind": "read",
+    "toolName": "read",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=159>"
+    },
+    "status": "completed",
+    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "toolKind": "read",
+    "toolName": "read",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=159>"
+    },
+    "status": "completed",
+    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "toolKind": "read",
+    "toolName": "read",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 6000
+  },
+  {
+    "apiDurationMs": 1218,
+    "durationMs": 0,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "byModel": [
+        {
+          "cachedInputTokens": 10496,
+          "calls": 2,
+          "inputTokens": 11876,
+          "model": "deepseek/deepseek-flash",
+          "outputTokens": 67
+        }
+      ],
+      "cachedInputTokens": 10496,
+      "contextMax": 200000,
+      "contextUsed": 6000,
+      "genMs": 1218,
+      "inputTokens": 11876,
+      "mainGenMs": 1218,
+      "outputTokens": 67,
+      "totalTokens": 11943
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "detail": "disposed",
+    "status": "closed",
+    "type": "session.status"
+  }
+]

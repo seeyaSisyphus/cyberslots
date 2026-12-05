@@ -1,10 +1,10 @@
 {
   "description": "pi resume: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "1.7.0",
+  "engineVersion": "1.8.0",
   "protocolGen": "pi.rpc.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-29T23:41:48.196Z",
+  "recordedAt": "2026-12-05T12:30:40.689Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "pi.replayEvents",
   "driverType": "adapter",
@@ -18,7 +18,7 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 25
+      "frames": 48
     },
     {
       "phase": 2,

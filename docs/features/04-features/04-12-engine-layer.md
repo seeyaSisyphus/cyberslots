@@ -111,6 +111,26 @@
 
 **行为口诀**：**「升级先看 wire 有没有新通道 —— 只加可选元数据就零适配；复录比对钉住基线模型 id，别把提供商差异当成协议漂移；正常 dispose 的 closed 不是回合失败」**。
 
+## pi `1.7.0` → `1.8.0` 对接与认证转正：RPC wire 逐字节不变 · 11 场景零结构差异 · MCP published schema 真机回归 · 观察期转正（2026-12-05，引擎版本跃迁与认证状态更新）
+
+**背景与判据**：用户先要求「pi 更新了做适配」，1.8.0 进入观察期后又要求「晋级」。`engine:doctor --status --engine pi` 报清单 `1.7.0`（`PROMOTED_PROBATION`），本机 CLI 为 `1.8.0`（minor）。上游 `v1.7.0..v1.8.0` 的 `packages/coding-agent/src/modes/rpc/` 下 `jsonl.ts` / `rpc-client.ts` / `rpc-mode.ts` / `rpc-types.ts` 四个文件逐字节相同；1.8.0 新增面集中在 MCP published schema、模型目录、`pi.appendUsage()` 与 Windows shell 传输，未新增 plan / 后台 / 审批 / 子代理 / 单条 steer 撤回通道。判定 Class-A **零适配**，Pi 适配器、wire 解码器与方言层均未改。
+
+**真机取证与假阳性排除**：11 场景（6 个正式认证场景 + 5 个辅助探针）真机重录全部 `drive=ok`。首次 `--strict-auto` 阻断追到两个录制口径问题而非版本回归：`capability-probe` 缺 `out:rpc:set_thinking_level` 是 doctor 未传 `--effort`、基线按 `low` 录制；`compact` / `resume` 被慢场景默认跳过，导致帧普查误报 `compaction_*` 消失。按基线 `--effort low` 复录两遍后 `capability-probe` 方差 **0**，补录慢场景后 wire 结构差异 **0/0/0/0**，帧普查无新增 / 消失 / 未分类帧，native 能力面 **13/13** 无缺口。
+
+**MCP 兼容回归**：1.8.0 把 `validateMcpServerConfig` 改为基于 published `mcp.schema.json` 校验。录制场景覆盖不到本程序的逐会话 MCP 注入，因此额外用真实 pi + 从 `resolvePi.ts` 原文抽出的 `cyberslots-mcp.mjs` 做真机探针：`exposure:'direct'` + `timeout` 形状仍被接受，无 `extension_error`，stdio server 真实收到 `initialize` 与 `tools/list`。S1b 复查的 19 个 unsupported 面、`steerAck` emulated 面、9 个子代理卡字段与 3 个 `subagent.stats` 子键均无解锁；`engine-capability-evidence --check --engine pi` 的 contradiction / regression / sideChannelError 均为 0。
+
+**单写口晋级与转正**：先以 `engine-doctor --promote --write` 将 `test/snapshots/pi/**` 刷新为 `1.8.0`、旧 `1.7.0` 全量归档，台账 live 条目进入 probation；随后用 `--from` 复用同批候选执行 `--promote --graduate --write`，11 场景语义评估 `PASS`、staging expected **11/11 CLEAN**、帧普查零差异。最终 `--status` 为 **CERTIFIED**，`ENGINE_CERTIFIED_VERSIONS.pi = ['1.8.0']`、`ENGINE_PROBATION_VERSIONS` 无 pi，台账 live 条目 `certified` 且 `anomalies: []`，`evidenceSha256=4db31b8d…`。转正事务同时留档观察期 1.8.0 证据；旧 1.7.0 归档保留。
+
+**认证锚点同步**：`test/engineCertification.snapshots.test.ts` 原先钉死 `pi@1.7.0 = probation`，转正后已失效。更新为 `pi@1.7.0 = uncertified`，观察期三态改为从当前 `ENGINE_PROBATION_VERSIONS` 动态取一个真实版本，避免每代晋级都手改硬编码版本号。
+
+**关键文件**：`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/pi/**`、`test/snapshots/_archive/pi/1.7.0/**`、`test/snapshots/_archive/pi/1.8.0/**`、`test/engineCertification.snapshots.test.ts`、`test/piSnapshot.replay.test.ts`。
+
+**验证**：`engineCertification.snapshots` **25/25**；pi decoder + replay + `publicPipeline.pi` **22/22**；`productionComposition.smoke` pi **3/3**；`npm run typecheck` 四段 exit 0；`verify:artifacts` 通过；`pi@1.8.0` 台账 `evidenceSha256` 独立重算一致。按契约 417 **未跑全量**。
+
+**待用户实测**：① 设置 › 引擎 › Pi 显示 `1.8.0` 且无认证阻断；② 新建 Pi 会话完成普通回复、bash 卡、回合中引导与重启 `resume`；③ 浏览器/电脑控制等 MCP 工具仍可用；④ 诊断无新增 Pi 协议告警。
+
+**行为口诀**：**「先证明协议没变，再刷新认证基线；录制口径差异不等于版本回归；观察期零差异再转正，单写口一次落账」**。
+
 ## Kimi KAP 回合错误透出链路收口：同回合 `error` 先于 `turn.ended` · 配额耗尽按协议类名识别并透传 `quotaExhausted`/`status` · 尾随同形 `notice` 双向去重 · 回合外 `error` 不借退休 `turnId`（2026-11-28，功能设计遗漏补齐 + 纯代码时序缺陷）
 
 **背景与现场**：用户附 XAgent 卡「`Subagent failed`」截图问「查日志，为何 xagent 派发失败」。日志取证（`main-*.jsonl` + `~/.kimi-code` 会话日志 / `wire.jsonl`）显示：Kimi 官方订阅的月度/周期额度已耗尽，上游对每次首请求回 `statusCode 429` / `name=APIProviderQuotaExhaustedError` / `code=provider.api_error`（`0 tokens`），而界面只看到笼统的 `Subagent failed`；每次失败都伴随两条 `retired turn event dropped`（`type: "error"`，`reason: "retired-turn"`）警告。

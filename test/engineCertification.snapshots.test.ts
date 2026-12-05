@@ -519,23 +519,35 @@ describe('引擎版本认证清单与录制证据', () => {
     // 直接钉死关键负例：legacy-unverified / incident 是合法夹具来源，但**永远不得**作认证证据。
     expect(isCertifiableSource('legacy-unverified')).toBe(false);
     expect(isCertifiableSource('incident')).toBe(false);
-    // 认证三态锚点随清单走：pi 1.6.0 在 1.7.0 观察期晋级事务里归档为 superseded，
-    // 认证清单切成 `pi: []` + 观察期 ['1.7.0'] —— 旧版本必须回落 uncertified（不得继续
-    // 冒充活证据），观察期版本也不得被升级闸当成 certified，关闭观察期后才视同 certified。
+    // pi 1.7.0 在 1.8.0 转正事务里归档为 superseded，认证清单切成 `pi: ['1.8.0']`：
+    // 旧版本必须回落 uncertified（不得继续冒充活证据）。
+    expect(certificationStatusFor('pi', '1.7.0')).toBe('uncertified');
+    expect(isVersionCertified('pi', '1.7.0')).toBe(false);
+    // 观察期三态从当前清单动态取一个真实版本，避免每代晋级都手改硬编码版本号；
+    // 观察期版本不得被升级闸当成 certified，关闭观察期后才视同 certified。
+    const probationEngine = (Object.keys(ENGINE_PROBATION_VERSIONS) as Array<
+      keyof typeof ENGINE_PROBATION_VERSIONS
+    >).find((engine) => (ENGINE_PROBATION_VERSIONS[engine]?.length ?? 0) > 0);
+    const probationVersion = probationEngine
+      ? ENGINE_PROBATION_VERSIONS[probationEngine]?.[0]
+      : undefined;
+    expect(probationEngine).toBeDefined();
+    expect(probationVersion).toBeDefined();
+    if (!probationEngine || !probationVersion) {
+      throw new Error('认证清单必须至少保留一个观察期版本锚点');
+    }
     // 观察期开关显式固定（不读进程环境），避免 CS_PROBATION=0 的跑法把这条断言打偏。
-    expect(certificationStatusFor('pi', '1.6.0')).toBe('uncertified');
-    expect(isVersionCertified('pi', '1.6.0')).toBe(false);
     setProbationEnabledForTest(true);
     try {
-      expect(certificationStatusFor('pi', '1.7.0')).toBe('probation');
-      expect(isVersionCertified('pi', '1.7.0')).toBe(false);
+      expect(certificationStatusFor(probationEngine, probationVersion)).toBe('probation');
+      expect(isVersionCertified(probationEngine, probationVersion)).toBe(false);
     } finally {
       setProbationEnabledForTest(undefined);
     }
     setProbationEnabledForTest(false);
     try {
-      expect(certificationStatusFor('pi', '1.7.0', { probationEnabled: false })).toBe('certified');
-      expect(isVersionCertified('pi', '1.7.0')).toBe(true);
+      expect(certificationStatusFor(probationEngine, probationVersion, { probationEnabled: false })).toBe('certified');
+      expect(isVersionCertified(probationEngine, probationVersion)).toBe(true);
     } finally {
       setProbationEnabledForTest(undefined);
     }

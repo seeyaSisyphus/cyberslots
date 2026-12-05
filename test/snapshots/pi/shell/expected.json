@@ -51,12 +51,12 @@
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 5905
+    "used": 5918
   },
   {
     "status": "in_progress",
     "title": "<text:length=18>",
-    "toolCallId": "call_00_ET_tF5VS2q0m7UmCFXdI4cs7442",
+    "toolCallId": "call_00_ET_UEGbEEIJi1e1VXy9zNft1488",
     "toolKind": "other",
     "toolName": "<text:length=4>",
     "turnId": 1,
@@ -68,7 +68,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=18>",
-    "toolCallId": "call_00_ET_tF5VS2q0m7UmCFXdI4cs7442",
+    "toolCallId": "call_00_ET_UEGbEEIJi1e1VXy9zNft1488",
     "toolKind": "execute",
     "toolName": "bash",
     "turnId": 1,
@@ -79,7 +79,7 @@
       "text": "<text:length=14>"
     },
     "status": "completed",
-    "toolCallId": "call_00_ET_tF5VS2q0m7UmCFXdI4cs7442",
+    "toolCallId": "call_00_ET_UEGbEEIJi1e1VXy9zNft1488",
     "toolKind": "execute",
     "toolName": "bash",
     "turnId": 1,
@@ -90,7 +90,7 @@
       "text": "<text:length=14>"
     },
     "status": "completed",
-    "toolCallId": "call_00_ET_tF5VS2q0m7UmCFXdI4cs7442",
+    "toolCallId": "call_00_ET_UEGbEEIJi1e1VXy9zNft1488",
     "toolKind": "execute",
     "toolName": "bash",
     "turnId": 1,
@@ -102,12 +102,62 @@
     "type": "text.delta"
   },
   {
-    "text": "<text:length=7>",
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
     "turnId": 1,
     "type": "text.delta"
   },
@@ -160,10 +210,10 @@
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 5938
+    "used": 5961
   },
   {
-    "apiDurationMs": 2902,
+    "apiDurationMs": 2477,
     "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
@@ -172,21 +222,21 @@
       "apiCalls": 2,
       "byModel": [
         {
-          "cachedInputTokens": 5760,
+          "cachedInputTokens": 6144,
           "calls": 2,
-          "inputTokens": 11781,
+          "inputTokens": 11807,
           "model": "wb/g:deepseek-flash",
-          "outputTokens": 62
+          "outputTokens": 72
         }
       ],
-      "cachedInputTokens": 5760,
+      "cachedInputTokens": 6144,
       "contextMax": 200000,
-      "contextUsed": 5938,
-      "genMs": 2902,
-      "inputTokens": 11781,
-      "mainGenMs": 2902,
-      "outputTokens": 62,
-      "totalTokens": 11843
+      "contextUsed": 5961,
+      "genMs": 2477,
+      "inputTokens": 11807,
+      "mainGenMs": 2477,
+      "outputTokens": 72,
+      "totalTokens": 11879
     }
   },
   {

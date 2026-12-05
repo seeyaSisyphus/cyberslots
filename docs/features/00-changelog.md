@@ -1,5 +1,12 @@
 # 更新记录
 
+> 🆕 **2026-12-05 追加（pi `1.7.0` → `1.8.0` 对接与认证转正 —— RPC wire 逐字节不变 · 11 场景零结构差异 · MCP published schema 真机回归 · 观察期转正，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同名小节）**：用户先要求「pi 更新了做适配」，完成 1.8.0 真机取证后又要求「晋级」。
+> - **判据与改法** —— `packages/coding-agent/src/modes/rpc/` 的 `jsonl.ts` / `rpc-client.ts` / `rpc-mode.ts` / `rpc-types.ts` 在 `v1.7.0..v1.8.0` 逐字节相同，适配器消费的 wire 面未变，故 `PiAdapter` / 解码器 / 方言层零改动。1.8.0 的 MCP 配置改走 published `mcp.schema.json`，用真实 pi + 本程序注入扩展探针确认 `exposure:'direct'` + `timeout` 仍被接受，stdio server 完成 `initialize` / `tools/list`，无 `extension_error`。
+> - **取证与晋级** —— 11 场景真机重录全部 `drive=ok`；`capability-probe` 按基线 `--effort low` 复录两遍方差 0，补录 `compact` / `resume` 后 wire 结构差异 `0/0/0/0`、帧普查零新增/消失/未分类。`--promote --write` 先入观察期，随后 `--from` 零重录执行 `--promote --graduate --write`：11 场景 `PASS`、staging expected 全 `CLEAN`，台账 `pi@1.8.0 certified` 且 `anomalies: []`，认证清单 `pi: ['1.8.0']`、观察期移除，1.7.0 归档；S1b 复查无能力解锁。
+> - **验证与待实测** —— `engineCertification.snapshots` **25/25**、pi decoder + replay + publicPipeline **22/22**、生产装配冒烟 pi **3/3**、`npm run typecheck` 与 `verify:artifacts` 通过，台账 SHA 独立重算一致；按契约 417 **未跑全量**。**待用户实测**：设置 › 引擎显示 `1.8.0` 且无认证阻断；新建会话复核回复、工具卡、引导、`resume` 与 MCP 工具；诊断无新增协议告警。
+>
+> 最后更新：2026-12-05（**pi 1.7.0 → 1.8.0 认证转正** —— RPC wire 零变化，MCP schema 真机回归通过；11 场景零结构差异、方差 0，观察期零异常转正；认证清单 `pi: ['1.8.0']`、台账 `certified`、旧版归档；定向 25/25 + 22/22 + 3/3、`typecheck` 通过，按契约 417 未跑全量，UI **待用户实测**）
+
 > 🆕 **2026-12-05 追加（codex `0.173.0` → `0.174.0` 对接与正式转正 —— 协议方法集与 item 变体零变化 · 13 场景 probe 取证 · 观察期同批零重录转正，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 顶节）**：用户先提出「/engine-upgrade codex更新了做适配」，随后要求「晋级」。现场 CLI 为 `0.174.0`，认证清单与 live 台账原停在 `0.173.0` 观察期。
 > - **① 判定** —— 版本兼容维护与认证转正，不是新增功能设计；本轮无 codex 源码 / 解码器 / `versionOverrides` 改动，交付为 13 场景认证证据、归档、台账与清单更新。
 > - **② 协议与能力** —— `engine:protocol:diff` 报新增 4 / 变化 38 / 相同 1096；客户端仅新增 experimental `account/voiceSettings/read|write`，服务端通知与回调方法集、`ThreadItemPayload` 变体均不变；新增字段均无消费点。真机 wire 唯一结构差异是 `compact` 的 `in:proc:warning.$.params.threadId` 可空性收敛（旧基线多 1 条连接级 null warning，新版本两次录制未复现，适配器不消费该字段），两次录制结构方差为 0。S1b 27 项复查无能力解锁，`subagent.stats` 维持 `totalTokens proven` / 时长与工具数 `deferred`。
