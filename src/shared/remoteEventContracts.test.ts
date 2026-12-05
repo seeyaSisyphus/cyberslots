@@ -53,6 +53,12 @@ const EXPECTED: Record<string, ExpectedContract> = {
     replayKind: 'global-idempotent',
     sync: { lane: 'antigravityWarmup', keyFields: [], authoritative: true },
   },
+  'archive.deleteFlow': {
+    delivery: 'broadcast',
+    payloadKind: 'snapshot',
+    consumer: 'store',
+    replayKind: 'global-idempotent',
+  },
   'approval.new': {
     delivery: 'broadcast',
     payloadKind: 'entity',
@@ -250,10 +256,10 @@ const EXPECTED: Record<string, ExpectedContract> = {
 const ALL_METHODS = Object.keys(EXPECTED);
 
 describe('REMOTE_EVENT_CONTRACTS · 全量契约表', () => {
-  it('恰好 32 条事件，方法与期望表一一对应且列表冻结', () => {
-    expect(REMOTE_EVENT_METHODS).toHaveLength(32);
-    expect(ALL_METHODS).toHaveLength(32);
-    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(32);
+  it('恰好 33 条事件，方法与期望表一一对应且列表冻结', () => {
+    expect(REMOTE_EVENT_METHODS).toHaveLength(33);
+    expect(ALL_METHODS).toHaveLength(33);
+    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(33);
     expect(Object.isFrozen(REMOTE_EVENT_METHODS)).toBe(true);
     expect([...REMOTE_EVENT_METHODS].sort()).toEqual([...ALL_METHODS].sort());
     expect(Object.keys(REMOTE_EVENT_CONTRACTS).sort()).toEqual([...ALL_METHODS].sort());

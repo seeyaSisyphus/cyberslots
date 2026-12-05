@@ -415,7 +415,7 @@ describe('engineCatalogFacade', () => {
       {
         settings,
         dshCatalog,
-        opencodeHost: { getCatalog: opencodeGetSpy } as never,
+        opencodeHost: { getCatalog: opencodeGetSpy },
       },
       { force: true },
     );

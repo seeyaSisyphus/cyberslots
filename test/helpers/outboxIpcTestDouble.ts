@@ -34,6 +34,7 @@ import {
   promptOriginForQueuedMessage,
   type ChatSelection,
   type EngineEvent,
+  type EngineId,
   type PromptDeliveryResult,
   type PromptOrigin,
   type QueuedMessage,
@@ -46,6 +47,7 @@ export type OutboxMoveDirection = 'up' | 'down' | number;
 
 export interface OutboxDoubleGateState {
   exists?: boolean;
+  engine?: EngineId;
   status?: SessionStatus;
   modelId?: string;
   archived?: boolean;
@@ -817,6 +819,15 @@ export class OutboxIpcTestDouble {
     this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
+  onEngineMaintenanceCleared(engine: EngineId): void {
+    for (const sessionId of this.queues.keys()) {
+      const gate = this.resolveGate(sessionId);
+      if (!gate.engine || gate.engine === engine) {
+        this.tryDispatchNext(sessionId);
+      }
+    }
+  }
+
   onSteerConfirmed(sessionId: string, messageId: string): void {
     const item = (this.queues.get(sessionId) ?? []).find((m) => m.id === messageId && m.steering);
     if (!item) return;
@@ -1142,15 +1153,17 @@ export class OutboxIpcTestDouble {
     }
   }
 
-  private resolveGate(sessionId: string): Required<Omit<OutboxDoubleGateState, 'activeRetryId' | 'modelId'>> & {
+  private resolveGate(sessionId: string): Required<Omit<OutboxDoubleGateState, 'activeRetryId' | 'modelId' | 'engine'>> & {
     activeRetryId?: string;
     modelId?: string;
+    engine?: EngineId;
   } {
     const stored = this.gates.get(sessionId);
     const dynamic = this.readSessionGate?.(sessionId);
     const exists = dynamic?.exists ?? stored?.exists ?? this.defaultSessionExists;
     return {
       exists,
+      engine: dynamic?.engine ?? stored?.engine,
       status: dynamic?.status ?? stored?.status ?? 'idle',
       modelId: dynamic?.modelId ?? stored?.modelId,
       archived: dynamic?.archived ?? stored?.archived ?? false,

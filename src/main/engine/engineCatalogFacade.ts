@@ -97,7 +97,7 @@ export type WarmAntigravityFn = (
 
 export interface EngineCatalogDeps {
   settings: SettingsStore;
-  opencodeHost?: OpencodeServerHost;
+  opencodeHost?: Pick<OpencodeServerHost, 'getCatalog'>;
   dshCatalog?: DshCatalogService;
   warmAntigravity?: WarmAntigravityFn;
   onOcProviderNames?: (names: Record<string, string>) => void;

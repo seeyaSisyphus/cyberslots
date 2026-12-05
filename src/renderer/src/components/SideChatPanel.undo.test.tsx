@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetSessionSettingControllerForTest } from '../store/sessionSettingController';
 import SideChatPanel from './SideChatPanel';
 
 const SID = 's-sidechat-undo';
@@ -59,7 +60,10 @@ function textarea(): HTMLTextAreaElement {
 beforeEach(() => {
   document.body.innerHTML = '';
   (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
-    { attachmentDataUrl: vi.fn(async () => 'data:image/png;base64,AAA=') },
+    {
+      attachmentDataUrl: vi.fn(async () => 'data:image/png;base64,AAA='),
+      sessionSetMode: vi.fn(async (_sid: string, mode: string) => mode),
+    },
     {
       get: (target, key) =>
         key in target
@@ -140,7 +144,8 @@ describe('SideChatPanel · 回退提问回填分支输入框', () => {
 
 describe('SideChatPanel · 权限设置入口', () => {
   it('展示分支继承的权限档，切换时显式带分支 sessionId（绝不串主会话）', async () => {
-    const setMode = vi.fn(async () => undefined);
+    resetSessionSettingControllerForTest();
+    const sessionSetMode = vi.spyOn(window.cyberslots, 'sessionSetMode').mockResolvedValue('yolo');
     useChatStore.setState({
       activeSessionId: 's-main-parent',
       sessions: [
@@ -148,7 +153,6 @@ describe('SideChatPanel · 权限设置入口', () => {
         { ...session(SID), engine: 'codex', permissionMode: 'auto', planMode: false },
       ],
       settings: { language: 'zh' } as never,
-      setMode,
     } as never);
     act(() => root.render(<SideChatPanel sessionId={SID} width={360} />));
 
@@ -165,7 +169,9 @@ describe('SideChatPanel · 权限设置入口', () => {
     await act(async () => {
       options[2]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(setMode).toHaveBeenCalledWith('yolo', SID);
+    expect(sessionSetMode).toHaveBeenCalledWith(SID, 'yolo');
+    sessionSetMode.mockRestore();
+    resetSessionSettingControllerForTest();
   });
 
   it('单档引擎（Pi）在 Sidechat 输入框隐藏权限入口', () => {

@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 
 import { useChatStore, type SessionUiState } from '../store/chatStore';
+import { resetSessionSettingControllerForTest } from '../store/sessionSettingController';
 import { PermissionPicker } from './Composer';
 
 const SID = 's1';
@@ -75,6 +76,7 @@ async function mountWithClipWrapper(): Promise<{ container: HTMLDivElement; wrap
 
 describe('PermissionPicker 权限菜单的 portal 契约', () => {
   beforeEach(() => {
+    resetSessionSettingControllerForTest();
     useChatStore.setState({
       sessions: [meta()],
       ui: { [SID]: uiState() },
@@ -83,6 +85,8 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
   });
 
   afterEach(async () => {
+    resetSessionSettingControllerForTest();
+    vi.restoreAllMocks();
     for (const entry of mounted.splice(0)) {
       await act(async () => {
         entry.root.unmount();
@@ -122,9 +126,9 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     container.remove();
   });
 
-  it('portal 后菜单仍可点选：选中档位走 setMode', async () => {
-    const setMode = vi.fn(async () => undefined);
-    useChatStore.setState({ setMode } as never);
+  it('portal 后菜单仍可点选：选中档位走统一权限切换控制器', async () => {
+    const sessionSetMode = vi.fn(async () => 'auto' as const);
+    Object.assign(window, { cyberslots: { sessionSetMode } });
     const { container, wrapper, root } = await mountWithClipWrapper();
     const trigger = wrapper.querySelector('button')!;
     await act(async () => {
@@ -136,7 +140,7 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     await act(async () => {
       options[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(setMode).toHaveBeenCalledWith('auto', SID);
+    expect(sessionSetMode).toHaveBeenCalledWith(SID, 'auto');
 
     await act(async () => {
       root.unmount();
