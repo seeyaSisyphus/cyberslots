@@ -19,6 +19,7 @@ import { minimalPdf } from '../../../test/helpers/minimalPdf';
 
 import {
   enrichTextWithDocuments,
+  ensurePdfjsGlobals,
   extractDocumentText,
   isDocumentPath,
   MAX_DOCUMENT_CHARS,
@@ -148,6 +149,30 @@ describe('documents 文本提取', () => {
     expect(res.text).toContain('Hello PDF 123');
     expect(res.truncated).toBe(false);
   }, 60_000);
+
+  it('无 @napi-rs/canvas 与浏览器 DOMMatrix 时 ensurePdfjsGlobals 兜底占位构造器且不覆盖既有全局', () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = { DOMMatrix: g.DOMMatrix, ImageData: g.ImageData, Path2D: g.Path2D };
+    try {
+      delete g.DOMMatrix;
+      delete g.ImageData;
+      delete g.Path2D;
+      ensurePdfjsGlobals();
+      expect(typeof g.DOMMatrix).toBe('function');
+      expect(typeof g.ImageData).toBe('function');
+      expect(typeof g.Path2D).toBe('function');
+      expect(() => new (g.DOMMatrix as { new (): object })()).not.toThrow();
+
+      const custom = class CustomDOMMatrix {};
+      g.DOMMatrix = custom;
+      ensurePdfjsGlobals();
+      expect(g.DOMMatrix).toBe(custom);
+    } finally {
+      g.DOMMatrix = prev.DOMMatrix;
+      g.ImageData = prev.ImageData;
+      g.Path2D = prev.Path2D;
+    }
+  });
 
   it('提取 Word(.docx) 文本', async () => {
     const p = write('sample.docx', minimalDocx('Hello Word 你好'));

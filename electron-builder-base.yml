@@ -4,11 +4,30 @@
 # 解析逻辑与用法见 electron-builder 的 `extends`（app-builder-lib/out/util/config/config.js: doMergeConfigs）。
 appId: com.cyberslots.desktop
 productName: CyberSlots
+compression: maximum
 directories:
   output: dist
 files:
   - out/**
   - package.json
+  # 裁剪运行时无关文件：source map、TS 源码/类型声明、文档
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/*.{ts,mts,cts}"
+  - "!node_modules/**/*.md"
+  - "!node_modules/**/{README,CHANGELOG,CHANGES,HISTORY,AUTHORS,CONTRIBUTORS,CODE_OF_CONDUCT,SECURITY,CONTRIBUTING}{,.*}"
+  # pdfjs-dist 仅用于 Node 侧文本提取（documents.ts 的 legacy build getTextContent），
+  # 无需 @napi-rs/canvas 原生绘图绑定、非 legacy 构建、浏览器 viewer UI 与压缩副本
+  - "!node_modules/@napi-rs/**"
+  - "!node_modules/pdfjs-dist/build/**"
+  - "!node_modules/pdfjs-dist/web/**"
+  - "!node_modules/pdfjs-dist/types/**"
+  - "!node_modules/pdfjs-dist/legacy/build/*.min.mjs"
+  # sql.js 仅 chromeImport.ts 使用 dist/sql-asm.js；其余 wasm/debug/worker/zip 均不打入
+  - "!node_modules/sql.js/dist/*-debug.*"
+  - "!node_modules/sql.js/dist/worker.*"
+  - "!node_modules/sql.js/dist/sql-wasm*"
+  - "!node_modules/sql.js/dist/sql-asm-memory-growth.js"
+  - "!node_modules/sql.js/dist/sqljs-*.zip"
 # 原生模块（@lydell/node-pty 的 conpty.node / pty.node）必须从 asar 解包，
 # 否则无法 dlopen（面板内嵌终端依赖）。
 asarUnpack:

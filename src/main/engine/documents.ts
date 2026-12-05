@@ -73,9 +73,19 @@ let pdfjsPromise: Promise<PdfjsApi> | undefined;
 let mammothPromise: Promise<MammothApi> | undefined;
 let readExcelPromise: Promise<ReadExcelApi> | undefined;
 
+export function ensurePdfjsGlobals(): void {
+  // pdfjs-dist legacy build 顶层 `new DOMMatrix()` 在缺少 @napi-rs/canvas 时会抛 ReferenceError；
+  // 打包已剔除 @napi-rs/canvas（仅画布渲染需要），纯文本提取仅需占位构造器完成模块初始化。
+  const g = globalThis as Record<string, unknown>;
+  g.DOMMatrix ??= class DOMMatrix {};
+  g.ImageData ??= class ImageData {};
+  g.Path2D ??= class Path2D {};
+}
+
 function loadPdfjs(): Promise<PdfjsApi> {
   // v5 的 Node 入口要求 DOMMatrix，legacy build 才是 Node 环境该用的构建；
   // legacy ESM 把 getDocument 作为顶层具名导出，CJS 互操作形态则包在 default 里。
+  ensurePdfjsGlobals();
   pdfjsPromise ??= import('pdfjs-dist/legacy/build/pdf.mjs').then((mod) => {
     const top = (mod as { getDocument?: unknown }).getDocument;
     const nested = (mod as { default?: { getDocument?: unknown } }).default?.getDocument;

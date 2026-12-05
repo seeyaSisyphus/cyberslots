@@ -328,7 +328,9 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
       expect(config.directories?.output).toBe('dist');
       expect(config.npmRebuild).toBe(false);
       expect(config.asarUnpack).toEqual(['**/@lydell/node-pty*/**']);
-      expect(fileFilters(config)).toEqual(['out/**', 'package.json']);
+      expect(fileFilters(config).slice(0, 2)).toEqual(['out/**', 'package.json']);
+      expect(fileFilters(config)).toContain('!node_modules/@napi-rs/**');
+      expect(fileFilters(config)).toContain('!node_modules/**/*.map');
       expect(extraTargets(config)).toEqual(commonExtraTargets);
     }
 

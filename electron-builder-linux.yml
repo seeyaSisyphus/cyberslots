@@ -21,3 +21,7 @@ linux:
   # 显式写死，不依赖 package.json 的 author 字段形态。
   maintainer: seeyaSisyphus <265195601+seeyaSisyphus@users.noreply.github.com>
   artifactName: ${productName}-${version}-linux-${arch}.${ext}
+deb:
+  packageCategory: utils
+  synopsis: CyberSlots multi-engine desktop AI agent client
+  compression: xz
