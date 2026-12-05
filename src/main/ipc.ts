@@ -103,6 +103,9 @@ export function registerIpc(
     get sessionLifecycle() {
       return fallback().sessionLifecycle;
     },
+    get archiveDeleteFlow() {
+      return fallback().archiveDeleteFlow;
+    },
     get sessionDispatch() {
       return fallback().sessionDispatch;
     },

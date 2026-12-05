@@ -8,11 +8,13 @@
  * 注意 D6 约束：本模块只依赖 `../app/*`，绝不直接 import `../cron/*` 或 `../race/*`。
  */
 
+import { ArchiveDeleteFlowService } from '../app/archiveDeleteFlow';
 import { CronAppService, type CronAppDeps } from '../app/cronApp';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { RaceControlAppService, type RaceControlAppDeps } from '../app/raceControl';
 import { SessionDispatchAppService, type SessionDispatchDeps } from '../app/sessionDispatch';
 import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
+import type { SessionQueryPort } from '../app/sessionPort';
 import { SkillProposalAppService, type SkillProposalDeps } from '../app/skillProposal';
 import { SubagentRoleAppService, type SubagentRoleAppDeps } from '../app/subagentRole';
 import { UpdateSettingsService, type UpdateSettingsDeps } from '../app/updateSettings';
@@ -22,6 +24,7 @@ import { WorktreeAppService, type WorktreeAppDeps } from '../app/worktreeApp';
 export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, Omit<SessionLifecycleDeps, 'sessions' | 'cron'> {
   sessions: UpdateSettingsDeps['sessions'] &
     SessionLifecycleDeps['sessions'] &
+    Pick<SessionQueryPort, 'list'> &
     SessionDispatchDeps['sessions'] &
     SkillProposalDeps['sessions'] &
     WorktreeAppDeps['sessions'] &
@@ -43,6 +46,8 @@ export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, O
 export interface ApplicationServices {
   readonly settings: UpdateSettingsService;
   readonly sessionLifecycle: SessionLifecycleService;
+  /** 归档批量删除的宿主单飞执行器（手机 / 桌面都只发起与投影，契约 188 跨端收口）。 */
+  readonly archiveDeleteFlow: ArchiveDeleteFlowService;
   readonly sessionDispatch: SessionDispatchAppService;
   readonly skillProposal: SkillProposalAppService;
   readonly worktree: WorktreeAppService;
@@ -64,6 +69,10 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     cron: deps.cron as SessionLifecycleDeps['cron'],
     race: deps.race as SessionLifecycleDeps['race'],
     notifications: deps.notifications,
+  });
+  const archiveDeleteFlow = new ArchiveDeleteFlowService({
+    sessions: deps.sessions,
+    lifecycle: sessionLifecycle,
   });
   const sessionDispatch = new SessionDispatchAppService({
     sessions: deps.sessions,
@@ -109,6 +118,7 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
   return {
     settings,
     sessionLifecycle,
+    archiveDeleteFlow,
     sessionDispatch,
     skillProposal,
     worktree,

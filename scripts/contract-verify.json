@@ -217,6 +217,22 @@
         "src/main/engine/opencode/OpencodeServerHost.ts"
       ]
     },
+    "188": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/app/archiveDeleteFlow.test.ts",
+        "src/main/remote/rpcArchiveDeleteFlow.test.ts",
+        "mobile/src/store/remoteStore.archiveBatch.test.ts",
+        "mobile/src/pages/ArchivePage.test.tsx"
+      ],
+      "owner": [
+        "src/shared/archiveDeleteFlow.ts",
+        "src/main/app/archiveDeleteFlow.ts",
+        "src/main/remote/rpcArchiveDeleteFlow.ts",
+        "mobile/src/store/archiveBatchActions.ts",
+        "mobile/src/pages/ArchivePage.tsx"
+      ]
+    },
     "189": {
       "kind": "invariant",
       "verify": [

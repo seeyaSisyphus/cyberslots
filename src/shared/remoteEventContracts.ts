@@ -5,6 +5,7 @@
  * and host sync lane assignments unified across RemoteService, RemoteSessionResume,
  * Mobile RpcClient, and rpc-wire-parity-guard (W5/W6).
  */
+import type { ArchiveDeleteFlowStatus } from './archiveDeleteFlow';
 import type { AntigravityAccountPoolSnapshot } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
@@ -43,6 +44,7 @@ export interface RemoteDispatchAbortedEvent {
 
 export interface RemoteEventMap {
   'antigravity.accountsUpdated': AntigravityAccountPoolSnapshot;
+  'archive.deleteFlow': ArchiveDeleteFlowStatus;
   'antigravity.warmup': AntigravityWarmupStatus;
   'approval.new': PendingApproval;
   'approval.resolved': { sessionId: string; requestId: string; optionId?: string };
@@ -147,6 +149,13 @@ export interface RemoteEventContract<M extends RemoteEventMethod = RemoteEventMe
 export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: RemoteEventContract<M> } = {
   'antigravity.accountsUpdated': {
     method: 'antigravity.accountsUpdated',
+    delivery: 'broadcast',
+    payloadKind: 'snapshot',
+    consumer: 'store',
+    replay: { kind: 'global-idempotent' },
+  },
+  'archive.deleteFlow': {
+    method: 'archive.deleteFlow',
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',

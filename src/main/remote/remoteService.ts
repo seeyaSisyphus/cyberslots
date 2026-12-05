@@ -317,6 +317,8 @@ export class RemoteService {
   private cronRunsChangedUnsubscribe: (() => void) | undefined;
   /** SettingsStore.onChanged 订阅的取消函数（独立构造未挂 DomainEventBus 时使用，dispose 摘除）。 */
   private settingsChangedUnsubscribe: (() => void) | undefined;
+  /** 归档批量删除宿主执行器的投影订阅取消函数（dispose 摘除）。 */
+  private archiveDeleteFlowUnsubscribe: (() => void) | undefined;
 
   /** terminal.attach RPC 登记附着（幂等）。 */
   attachTerminal(sessionId: string, terminalId: string): void {
@@ -410,6 +412,17 @@ export class RemoteService {
       lastOverloadPushed = decision.nextOverloadPushed;
       if (decision.push) this.push('device.metrics', metrics);
     });
+    // 归档批量删除由宿主单飞执行（手机端只发起/中止）：进度、收尾与中止请求一律
+    // 经这条订阅投影给所有已认证连接 —— PWA 被杀掉、换端或重连后，手机端靠推送 +
+    // archive.deleteFlowStatus 拉取恢复进度横幅与停止钮，不再依赖本机循环存活。
+    // 只在真的注入了应用服务层时订阅（测试里的部分 application 桩没有该服务）；
+    // 订阅对象与 `archive.deleteFlow*` RPC 解析到的是同一实例（applications() 同一真源）。
+    const archiveDeleteFlow = deps.application?.archiveDeleteFlow;
+    if (archiveDeleteFlow) {
+      this.archiveDeleteFlowUnsubscribe = archiveDeleteFlow.onChange((status) =>
+        this.push('archive.deleteFlow', status),
+      );
+    }
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
@@ -619,6 +632,8 @@ export class RemoteService {
     this.cronRunsChangedUnsubscribe = undefined;
     this.settingsChangedUnsubscribe?.();
     this.settingsChangedUnsubscribe = undefined;
+    this.archiveDeleteFlowUnsubscribe?.();
+    this.archiveDeleteFlowUnsubscribe = undefined;
     this.offDeviceMetrics?.();
     this.offDeviceMetrics = undefined;
     this.attachedTerminals.clear();

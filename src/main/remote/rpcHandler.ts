@@ -29,6 +29,7 @@ import {
   remoteHydrateEngineCatalog,
   type RpcSessionRouteHost,
 } from './rpcSessionRoutes';
+import { createArchiveDeleteFlowRoutes } from './rpcArchiveDeleteFlow';
 import { createSystemRoutes } from './rpcSystemRoutes';
 import { createWorktreeRoutes } from './rpcWorktreeRoutes';
 import {
@@ -81,6 +82,7 @@ export class RpcHandler {
         updateSettings: (p) => this.updateSettings(p),
       }),
       ...createSessionRoutes(() => this.sessionRouteHost()),
+      ...createArchiveDeleteFlowRoutes(() => ({ apps: this.applications() })),
     };
   }
 
