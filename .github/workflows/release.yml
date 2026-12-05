@@ -736,20 +736,34 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Undraft release (unless draft requested)
+      - name: Checkout (for changelog history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Generate release notes & undraft release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # 没有 checkout，gh 靠 GH_REPO 定位仓库。
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.meta.outputs.tag }}
           # tag 推送时 inputs.draft 为空 → 按「正式发布」处理（草稿只用于手动试跑）。
           DRAFT: ${{ inputs.draft || 'false' }}
         run: |
           set -euo pipefail
+          assets_csv=$(gh release view "$TAG" --json assets -q '[.assets[].name] | join(",")')
+          notes_file=$(mktemp)
+          node scripts/release-notes.mjs --repo "$GH_REPO" --tag "$TAG" --assets "$assets_csv" --out "$notes_file"
           if [ "$DRAFT" = "true" ]; then
-            echo "::notice::draft=true → 保留草稿 Release $TAG（制品已上传，不对外发布）"
+            gh release edit "$TAG" --notes-file "$notes_file"
+            echo "::notice::draft=true → 已更新草稿 Release $TAG 说明，不对外发布"
             exit 0
           fi
-          gh release edit "$TAG" --draft=false
+          gh release edit "$TAG" --notes-file "$notes_file" --draft=false
           echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
