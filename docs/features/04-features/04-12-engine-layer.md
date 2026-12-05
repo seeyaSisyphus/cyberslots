@@ -1,5 +1,18 @@
 # 4.12 引擎层
 
+## codex `0.173.0` → `0.174.0` 对接与正式转正：协议方法集与 item 变体零变化（Class B）· 13 场景 probe 取证 · 观察期零重录晋级 `CERTIFIED`（2026-12-05，引擎版本跃迁与认证状态收口）
+
+**背景与判据**：用户先提出「/engine-upgrade codex更新了做适配」，随后要求「晋级」。现场 `codex-cli 0.174.0` 已装，认证清单与 live 台账原停在 `0.173.0` 观察期。按 engine-upgrade 执行「上游协议产物对比 → 13 场景真机录制与同版本方差 → 真实适配器回放 → staging expected 审阅 → 单写口乐观期晋级 → 复用同一候选零重录转正」。
+
+**判级：Class B（协议面零适配）**。`engine:protocol:diff --engine codex --from rust-v0.173.0 --to rust-v0.174.0` 报新增 4 / 变化 38 / 相同 1096；`ServerNotification` / `ServerRequest` 方法集与 `ThreadItemPayload` 变体零变化，客户端请求只新增 experimental `account/voiceSettings/read|write`。新增字段 `promptWellbeingResults`、`mcpServerStatus.durationMs`、`imageMetadata`、`supportedResultFormat`、`thread/delete.savedSideChatIds`、guardian review `toolCall` / `rootEvidence` 在本端均无消费点；唯一 fail-closed 生命周期证据落在 `ConfiguredHookHandler` 的可选配置面。真机 wire 的唯一结构差异是 `compact` 的 `in:proc:warning.$.params.threadId` 从 `null|string` 收敛为 `string`：旧基线多出 1 条连接级 null warning，新版本两次录制均未复现；上游 warning 发射路径两 tag 间无 diff，`dialect/inbound.ts` 只读 summary / details / path，不消费 threadId，故无需改适配。
+
+- **① S1b 能力复查（required）** —— 0.x 次版本跃迁触发 27 项复查，`steerCancel` / `commandCatalog` / `thinkingTier` / `nativeInject` / `nativeDocumentAttach` / `contextWindowPush` / `contextLostSignal` 等维持 unsupported，`fork` 仍为惰性 emulated；核心侧新增 `stop_agent` 是 multi-agent V3 内部工具，wire `multiAgentVersion` 值域未变；`/compact` 被拒时复用既有 warning / error 通道。最终 `subagent.stats` 对账 `proven=1`（totalTokens）/ `deferred=2`（totalDurationMs、totalToolUseCount = client-not-connected）/ `contradiction=0`。
+- **② 观察期晋级** —— 13 正式场景真机录制 `drive=ok`，`compact` 因结构差异自动复录且结构方差为 0；首轮 `--promote --write` 写入 `0.174.0` 观察期，`0.173.0` 全量归档，台账 `0.173.0 → superseded`、`0.174.0 live(probation)`。
+- **③ 正式转正** —— 用户要求「晋级」后复用同一候选目录执行 `--from --promote --graduate --write`，零额外 CLI 录制；13 场景 staging 复核 12 CLEAN，`subagent` 仅卡面与 transcript 事件到达顺序变化且 completed stats 保留，最终 `CLEAN (eval=PASS)`。`ENGINE_CERTIFIED_VERSIONS.codex = ['0.174.0']`，观察期清单移除 codex；台账 live 条目 `certificationState=certified`、`anomalies=[]`、`evidenceSha256=11c86f1dd55f1b52cd667a49cb790b661100ca06e109e74c0101771bea91ed15`，转正前 0.174.0 观察期证据归档。`rollbackCompatible=true`；`wireCompatible=false` 如实记录部分旧归档不能被当前适配器回放，不代表当前版本不可运行。
+- **④ 验证与待实测** —— `engineCertification.snapshots` **25/25**、codex 回放 + production composition smoke **60/60**、journey + projectionParity **57/57** 全绿；`engine-capability-evidence --check --engine codex`、覆盖表 `--check --fail-on-drift`、`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0、`verify:artifacts` 通过；`engine-upgrade --engine codex --no-fail-fast` **18/19**，唯一红项是历史提交 `ff40290a` 的 G3 夹具缺口（antigravity / dsh / pi），与本次 codex 改动无关。按契约 417 **未跑全量**。**待用户实测**：设置 › 引擎确认 codex 为 `0.174.0` 且已转正；普通回合、命令 / 文件审批、提问卡（含跳过）、Plan、`/compact`、resume、子代理与回合中 steer 行为正常，侧栏齿轮无黄点、设置诊断卡无新增 `ProtocolIssue`。
+
+> 行为口诀：**「协议零变化也要用真机 wire 和真实适配器结账；观察期转正复用同一候选，不重新录制、不手改 live；结构差异先归因到可消费面，再签字。」**
+
 ## codex `0.172.0` → `0.173.0` 对接与观察期晋级：`ServerRequest` / `ClientRequest` 方法集零变化（Class B）· 子代理 `thread/list` 落盘滞后补拉 + `subAgentActivity.model` 兜底 · 13 正式场景 + 4 探针 probe 取证（2026-12-03，引擎版本跃迁 + 一处纯代码时序缺陷修复，BP-ENG-039）
 
 **背景与判据**：用户提出「/engine-upgrade codex 更新了，做好适配」。本机 `codex-cli 0.173.0` 已装，`engine:doctor --status --engine codex` 的清单与 live 台账停在 `0.172.0`（观察期）。codex 有生成式协议产物：先以本机 `codex app-server generate-ts` 现生成的 0.173.0 schema 与上游 `openai/codex` tag `rust-v0.173.0` 的 `app-server-protocol/schema/typescript` 逐文件比对（逐字节一致），再由 `engine:protocol:diff` 做结构性因果，最后由真机 wire + 真实适配器回放复验。

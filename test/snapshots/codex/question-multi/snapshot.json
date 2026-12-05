@@ -1,10 +1,10 @@
 {
   "description": "codex question-multi: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "0.173.0",
+  "engineVersion": "0.174.0",
   "protocolGen": "codex.appserver.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-12-03T08:17:41.427Z",
+  "recordedAt": "2026-12-05T12:26:10.461Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "codex.appServer",
   "driverType": "adapter",

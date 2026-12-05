@@ -690,20 +690,20 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "ff55e8efc6e4ebff8b1c104e70e055c1b605f8db75996e0db16f2f9c7540df76",
-      "recordedAt": "2026-11-20T02:49:50.328Z",
+      "evidenceSha256": "8c3d23a1d8ba95b7acfc7bc2653ddabceab3394c2dd80b4e6c18b0ab8d3c7d55",
+      "recordedAt": "2026-11-20T02:05:36.742Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [
-        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2/3：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 脱敏 q:id、codex reasoning summary 可选帧与字段、审批进程字段时序可空均按窄口径归一或方差审阅；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证；旧 live 全部场景由唯一写口归档以避免混版。 (approval:6)",
+        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 随机 id、reasoning 数量及 compact 思考增量属于同版本方差；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证。 (basic-turn:70, edit:50, question:56, question-multi:62, cancel:50, approval:56, shell:50, shell-error:50, subagent:50, plan:23, resume:52, compact:50, steer:53)",
         "accepted-review: 13 场景真实适配器 eval 全部 drive ok，钉住模型的 plan 亦通过；卡片、审批、提问、子代理、resume、compact 与 steer 语义保持，差异仅为配置告警、录制输入显式化和模型输出方差；由 Staging 重算 expected 后进入观察期。"
       ],
       "revision": {
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
-        "filesSha256": "da63a3ccfc97bc26b84f61827d7aa33a884cb25e4aeb6facfabf14e32c3d613b"
+        "filesSha256": "b1a1d8efd077fcb5a02e0c53cab9c97fa728b32a46ef6305957623e3eba4d7c6"
       },
-      "rollbackCompatible": false,
+      "rollbackCompatible": true,
       "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
@@ -725,22 +725,22 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "308002335cbfb92464e0a986798c125ff04dd01d69a4df1958d47eadd0a41425",
-      "recordedAt": "2026-11-20T03:32:23.843Z",
+      "evidenceSha256": "8c3d23a1d8ba95b7acfc7bc2653ddabceab3394c2dd80b4e6c18b0ab8d3c7d55",
+      "recordedAt": "2026-11-20T02:05:36.742Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [
-        "accepted-structural-change: 用户明确裁决 codex 0.171.0 转正；此前已审阅协议 schema 与同版本 repeat-2/3：无新增未分类帧，ServerRequest、传输与认证不变；question 脱敏 q:id、codex reasoning summary 可选形状和审批进程字段时序可空按窄口径归一或方差审阅；显式钉住模型后 plan 方差为 0，回放已验证，旧 live 全量归档，同版本 extra 辅助证据保留。 (subagent:12)",
-        "accepted-review: 用户明确裁决结束观察期；此前 13 场景真实适配器 eval 全部 drive ok，四个 extra 场景已补齐且 native 18/18，正式转正仍由本次 Staging 重算 expected、原子台账同步与回滚自检共同校验。"
+        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 随机 id、reasoning 数量及 compact 思考增量属于同版本方差；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证。 (basic-turn:70, edit:50, question:56, question-multi:62, cancel:50, approval:56, shell:50, shell-error:50, subagent:50, plan:23, resume:52, compact:50, steer:53)",
+        "accepted-review: 13 场景真实适配器 eval 全部 drive ok，钉住模型的 plan 亦通过；卡片、审批、提问、子代理、resume、compact 与 steer 语义保持，差异仅为配置告警、录制输入显式化和模型输出方差；由 Staging 重算 expected 后进入观察期。"
       ],
       "revision": {
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
-        "filesSha256": "87dfa7cfa7d4971ca0153b272765f6a73abe0eac37d466b2868f9e1e48af113d"
+        "filesSha256": "b1a1d8efd077fcb5a02e0c53cab9c97fa728b32a46ef6305957623e3eba4d7c6"
       },
-      "rollbackCompatible": false,
+      "rollbackCompatible": true,
       "evidenceStatus": "superseded",
-      "certificationState": "certified"
+      "certificationState": "probation"
     },
     {
       "engine": "omp",
@@ -1683,7 +1683,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-03T08:48:09.505Z",
@@ -1923,6 +1923,90 @@
           "contradiction": 0
         }
       }
+    },
+    {
+      "engine": "codex",
+      "version": "0.174.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "afae5259a265a8a4456dbe9dca7d8fee4a237115949f61d3babc45df109be326",
+      "recordedAt": "2026-12-05T12:29:24.517Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐条核对 codex 0.173.0→0.174.0 的 protocol:diff 与 13 场景真机 wire diff（unclassifiedFrames 为空、sideChannelDiff 无变化）：唯一结构差异是 compact 场景 in:proc:warning 的 $.params.threadId 由 null|string 收敛为 string —— 0.173.0 基线在 turn/start 响应后多出 1 条 threadId 为 null 的连接级 warning（脱敏 152 字符），0.174.0 两次录制（run1 与 repeat-2，方差 0）均未复现；上游 app-server 的 warning 发射路径（bespoke_event_handling.rs 的 EventMsg::Warning 到 WarningNotification、extensions.rs 的 send_thread_warning）在 rust-v0.173.0 到 rust-v0.174.0 之间无 diff，判定为录制环境条件性 warning 而非协议变更；本端 dialect/inbound.ts 的 warning 分支只读 summary/details/path，不消费 threadId，行为零变化。 (compact:1)",
+        "accepted-review: 已审阅 13 场景 staging expected diff 与真实 CodexAdapter 回放（全部 drive=ok、0 违例）：cancel 为 CLEAN；approval、basic-turn、compact、edit、plan、question、question-multi、resume、shell、shell-error、steer、subagent 的变更只有两类根因 —— (1) startup warning 落点位移：approval、basic-turn、compact、shell、shell-error、steer、subagent 的 system.notice 由 events[2] 移到 turn.started 之后，因 0.174.0 录制里该 in:proc:warning 帧落在客户端 turn/start 写出之后，属 I/O 时序而非语义变化（compact 同时由 2 条 system.notice 降为 1 条，对应未复现的 threadId 为 null warning）；(2) 模型产出方差：basic-turn、question-multi、shell-error、subagent 的 thinking.delta 条数减少，messages 与 remoteMessages 的脱敏正文长度、usage.used 计数波动，question 的引擎选项由 2 个变 3 个（合成 skip 选项仍在末位且 kind 为 reject_once）、question-multi 第二问选项长度变化。语义不变量全部保持：permission.request 与 permission.resolved 成对、tool.upsert 的 commandExecution/fileChange/compact 状态机、steer.confirmed、goal.update、plan 的 modes.update(planMode)、turn.ended.usage.byModel、subagent 的 model/modelSource/stats.totalTokens、question 的 canBack/multiSelect 均正常。"
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "24331494138defb09a69c36c19af027a2ffa4b58472becb69afe2c562dcdda68"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T12:40:07.573Z",
+        "reason": "已按 S1b-Delta（rust-v0.173.0 到 rust-v0.174.0 源码 diff 与 protocol:diff）与 S1b-Reality（engine-capability-evidence --check 与 --capability-audit 共 27 项）复查：protocol:diff 仅新增 account/voiceSettings/read 与 account/voiceSettings/write 两个 experimental 客户端请求，ServerNotification 与 ServerRequest 方法集、ThreadItemPayload 变体零变化；新增字段 promptWellbeingResults、mcpServerStatus durationMs、imageMetadata、supportedResultFormat、thread/delete savedSideChatIds、guardianReview toolCall 与 rootEvidence 本端均不消费。steerCancel、swarm、tower、builtinAgentSwitches、builtinAgentTakeovers、nativeSlashCommand、commandCatalog、nativeInject、nativeDocumentAttach、contextWindowPush、swarmState、towerState、thinkingTier、contextLostSignal 维持 unsupported，fork 仍为 emulated 惰性分叉；subagent.stats 的 totalTokens 仍 proven，codex.totalDurationMs 与 codex.totalToolUseCount 仍为 client-not-connected deferred；核心侧新增 stop_agent（multi-agent V3 跑在 V2 runtime，wire multiAgentVersion 值域未变）与 /compact 拒绝前置校验（走既有 warning/error 通道）不构成能力解锁，暂不转 engine-onboard。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 2,
+          "deferredSubagentStats": 2,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 0,
+          "total": 27
+        }
+      }
+    },
+    {
+      "engine": "codex",
+      "version": "0.174.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "11c86f1dd55f1b52cd667a49cb790b661100ca06e109e74c0101771bea91ed15",
+      "recordedAt": "2026-12-05T12:29:24.517Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "114506a6ab488a332122666ad463f31585c186dbeccdc58110264178b3a5d22f"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }

@@ -1,0 +1,192 @@
+{
+  "eventTypes": [
+    "session.status",
+    "background.status",
+    "models.update",
+    "modes.update",
+    "turn.started",
+    "system.notice",
+    "thinking.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "type": "background.status"
+    },
+    {
+      "current": "wb/g:deepseek-flash",
+      "type": "models.update"
+    },
+    {
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "text": "<text:length=2>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "interrupted",
+      "turnId": 1,
+      "type": "turn.ended"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=2>",
+      "turnId": 1
+    },
+    {
+      "backgroundPending": false,
+      "engine": "codex",
+      "kind": "turn_end",
+      "stopReason": "interrupted",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=2>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "interrupted",
+      "turnId": 1
+    }
+  ],
+  "scenario": "cancel",
+  "wire": {
+    "outbound": [
+      {
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "capabilities": {
+            "experimentalApi": true
+          },
+          "clientInfo": {
+            "name": "cyberslots",
+            "title": "CyberSlots",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "method": "initialized"
+      },
+      {
+        "id": 2,
+        "method": "thread/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "cwd": "<cwd>",
+          "model": "wb/g:deepseek-flash",
+          "sandbox": "workspace-write"
+        }
+      },
+      {
+        "id": 3,
+        "method": "turn/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "collaborationMode": {
+            "mode": "default",
+            "settings": {
+              "developer_instructions": null,
+              "model": "wb/g:deepseek-flash",
+              "reasoning_effort": null
+            }
+          },
+          "input": [
+            {
+              "text": "<text:length=110>",
+              "type": "text"
+            }
+          ],
+          "model": "wb/g:deepseek-flash",
+          "threadId": "<uuid>"
+        }
+      },
+      {
+        "id": 4,
+        "method": "turn/interrupt",
+        "params": {
+          "threadId": "<uuid>",
+          "turnId": "<uuid>"
+        }
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 18,
+        "proc:out": 5
+      },
+      "in": {
+        "account/rateLimits/updated": 1,
+        "item/completed": 1,
+        "item/reasoning/summaryPartAdded": 1,
+        "item/reasoning/summaryTextDelta": 1,
+        "item/started": 2,
+        "remoteControl/status/changed": 1,
+        "result": 4,
+        "thread/settings/updated": 1,
+        "thread/started": 1,
+        "thread/status/changed": 2,
+        "turn/completed": 1,
+        "turn/started": 1,
+        "warning": 1
+      },
+      "out": {
+        "initialize": 1,
+        "initialized": 1,
+        "thread/start": 1,
+        "turn/interrupt": 1,
+        "turn/start": 1
+      },
+      "total": 23
+    },
+    "replayed": {
+      "frames": 18,
+      "unmatched": []
+    }
+  }
+}
