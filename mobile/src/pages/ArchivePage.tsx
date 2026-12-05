@@ -792,6 +792,7 @@ export default function ArchivePage(): JSX.Element {
   const batchRestoring = useRemoteStore((s) => s.archiveBatchRestoring ?? false);
   const runArchiveDeleteFlow = useRemoteStore((s) => s.runArchiveDeleteFlow);
   const stopArchiveDeleteFlow = useRemoteStore((s) => s.stopArchiveDeleteFlow);
+  const refreshArchiveDeleteFlow = useRemoteStore((s) => s.refreshArchiveDeleteFlow);
   const runArchiveBatchRestore = useRemoteStore((s) => s.runArchiveBatchRestore);
   const connState = useRemoteStore((s) => s.connState);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
@@ -1057,7 +1058,10 @@ export default function ArchivePage(): JSX.Element {
     if (connState === 'ready' && !(st.archivedLoaded && (st.archiveDeleteFlow || st.archiveBatchRestoring))) {
       void refreshArchivedSessions();
     }
-  }, [connState, refreshArchivedSessions]);
+    // 批量删除由宿主执行：进页即拉一次权威投影 —— PWA 被杀掉重进、换端或断线恢复后，
+    // 进度横幅与「停止」钮都能原样回来（不再依赖本机循环存活）。
+    if (connState === 'ready') void refreshArchiveDeleteFlow();
+  }, [connState, refreshArchivedSessions, refreshArchiveDeleteFlow]);
 
   // 与 SessionPage 同款韧性补拉：连接晚于挂载时每 2.5s 重试，直到成功。
   useEffect(() => {

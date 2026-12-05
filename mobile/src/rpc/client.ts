@@ -83,6 +83,11 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.resumeInterrupted': 15_000,
   // 删除会话会级联清理定时任务/赛马/消息文件，给足磁盘与引擎清理时间。
   'session.delete': 120_000,
+  // 归档批量删除走宿主执行：start 只做参数校验与单飞受理（秒回），stop 是标记写入，
+  // status 是纯读 —— 都比单条删除轻得多，不需要 120s 档。
+  'archive.deleteFlowStart': 30_000,
+  'archive.deleteFlowStop': 15_000,
+  'archive.deleteFlowStatus': 15_000,
   // 技能提案保存要写 SKILL.md、登记注册表并逐目标投影（多次磁盘 IO + 目录复制）；
   // 慢链路/机械盘上别让 20s 默认值把已完成写盘误报成超时（幂等，重试安全）。
   'skill.proposalSave': 120_000,

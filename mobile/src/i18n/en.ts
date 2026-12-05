@@ -171,6 +171,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   archivedRestoreFailed: 'Restore failed — try again',
   archivedDeleteToast: 'Archived session deleted',
   archivedDeleteFailed: 'Delete failed — try again',
+  archivedDeleteBusy: 'Another batch delete is running — wait for it or stop it first',
   archivedReadOnly: 'Archived sessions are read-only — restore to continue chatting',
   archivedSearch: 'Search archived sessions',
   lockedSwipe: 'Locked — cannot archive',

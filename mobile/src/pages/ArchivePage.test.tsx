@@ -11,11 +11,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { ArchiveDeleteFlowSnapshot, ArchiveDeleteFlowStatus } from '@shared/archiveDeleteFlow';
 import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
 import ArchivePage, { resetArchiveListMemoryForTest } from './ArchivePage';
 import { resetBackInterceptForTest } from '../hooks/useBackIntercept';
-import { bumpArchiveBatchEpoch } from '../store/archiveBatchActions';
-import { useRemoteStore } from '../store/remoteStore';
+import { bumpArchiveBatchEpoch, resetArchiveDeleteOutcomeToastsForTest } from '../store/archiveBatchActions';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
 const roots: Root[] = [];
@@ -23,6 +24,7 @@ const now = Date.now();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetArchiveDeleteOutcomeToastsForTest();
   vi.spyOn(history, 'back').mockImplementation(() => undefined);
   vi.spyOn(history, 'go').mockImplementation(() => undefined);
   resetArchiveListMemoryForTest();
@@ -72,13 +74,57 @@ async function mount(): Promise<HTMLDivElement> {
   return container;
 }
 
-/** 受控 promise：把「第 1 条删除」挂在飞行中，用于检验进度/互斥/中止。 */
-function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
+function runningFlow(patch: Partial<ArchiveDeleteFlowSnapshot> = {}): ArchiveDeleteFlowSnapshot {
+  return {
+    flowId: 'flow-host',
+    kind: 'manual',
+    phase: 'running',
+    current: 1,
+    total: 2,
+    deleted: 0,
+    failed: 0,
+    skipped: 0,
+    stopRequested: false,
+    aborted: false,
+    startedAt: Date.now(),
+    origin: 'remote',
+    ...patch,
+  };
+}
+
+function doneFlow(patch: Partial<ArchiveDeleteFlowSnapshot> = {}): ArchiveDeleteFlowSnapshot {
+  return runningFlow({ phase: 'done', current: 2, deleted: 2, endedAt: Date.now(), ...patch });
+}
+
+/**
+ * 宿主删除流程夹具：批量删除**只在宿主跑**，手机端只发控制面 RPC 并画投影。
+ * `push()` 模拟宿主 `archive.deleteFlow` 推送 / 状态回包落地。
+ */
+function mockHostDeleteFlow(initial: Partial<ArchiveDeleteFlowStatus> = {}) {
+  const calls: Array<{ method: string; params?: unknown }> = [];
+  let status: ArchiveDeleteFlowStatus = { flow: null, lastOutcome: null, ...initial };
+  vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown) => {
+    calls.push({ method, params });
+    if (method === 'archive.deleteFlowStart') {
+      const p = params as { kind?: ArchiveDeleteFlowSnapshot['kind']; sessionIds?: string[] } | undefined;
+      return runningFlow({
+        kind: p?.kind ?? 'manual',
+        total: p?.sessionIds?.length ?? 2,
+      }) as never;
+    }
+    if (method === 'archive.deleteFlowStop') return { stopped: true } as never;
+    if (method === 'archive.deleteFlowStatus') return status as never;
+    return undefined as never;
   });
-  return { promise, resolve };
+  return {
+    calls,
+    methods: () => calls.map((c) => c.method),
+    /** 落地一帧宿主投影（等价于推送到达）。 */
+    push: (next: ArchiveDeleteFlowStatus) => {
+      status = next;
+      useRemoteStore.getState().applyArchiveDeleteFlowStatus(next);
+    },
+  };
 }
 
 function typeInput(input: HTMLInputElement, value: string): void {
@@ -233,6 +279,7 @@ describe('ArchivePage', () => {
   it('支持开启批量选择模式、按项目全选与批量删除二次确认', async () => {
     const deleteSpy = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+    const host = mockHostDeleteFlow();
 
     const container = await mount();
 
@@ -292,44 +339,44 @@ describe('ArchivePage', () => {
     await act(async () => {
       confirmBtn!.click();
     });
-    expect(deleteSpy).toHaveBeenCalledWith('a-1', { toast: false, refresh: false });
-    expect(deleteSpy).toHaveBeenCalledWith('a-2', { toast: false, refresh: false });
+    // 批量删除只在宿主执行：手机端只发控制面 RPC，本机不再逐条删除
+    const startCall = host.calls.find((c) => c.method === 'archive.deleteFlowStart');
+    expect(startCall?.params).toEqual({ kind: 'manual', sessionIds: ['a-1', 'a-2'] });
+    expect(deleteSpy).not.toHaveBeenCalled();
   });
 
-  it('批量删除在途显示进度，点「停止」后剩余目标不再执行删除', async () => {
-    const first = deferred<boolean>();
-    const deleteSpy = vi.fn().mockImplementationOnce(() => first.promise).mockResolvedValue(true);
+  it('批量删除在途显示宿主投影进度，点「停止」经宿主在循环边界中止', async () => {
+    const deleteSpy = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+    const host = mockHostDeleteFlow();
 
     const container = await mount();
     await startBatchDeleteInFlight(container);
 
-    // 第 1 条在途：进度横幅可见
+    // 宿主受理后回投影：进度横幅可见，本机零删除调用（循环只在宿主跑）
     expect(container.textContent).toContain('正在删除 1/2');
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
-    expect(deleteSpy).toHaveBeenCalledWith('a-1', { toast: false, refresh: false });
+    expect(deleteSpy).not.toHaveBeenCalled();
 
-    // 点「停止」→ 只置中止标记；在途那条自然收尾后中断，剩余目标零删除
+    // 点「停止」→ 乐观置灰 + 中止请求交给宿主
     const stopBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '停止');
     expect(stopBtn).toBeTruthy();
     await act(async () => {
       stopBtn!.click();
     });
-    await act(async () => {
-      first.resolve(true);
-    });
+    expect(host.methods()).toContain('archive.deleteFlowStop');
+    expect(stopBtn!.disabled).toBe(true);
 
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    // 宿主收尾（中止）投影到达：横幅撤掉 + 结算提示 + 互斥锁释放
+    await act(async () => {
+      host.push({ flow: null, lastOutcome: doneFlow({ total: 2, deleted: 1, aborted: true }) });
+    });
     expect(container.textContent).not.toContain('正在删除');
     expect(useRemoteStore.getState().toast?.message).toBe('已中止：已删除 1 条，保留 1 条');
-    // 流程收尾后互斥锁释放
     expect(buttonByLabel(container, '按天清理')?.disabled).toBe(false);
   });
 
   it('删除在途时全局互斥：还原/删除入口与清理、刷新、搜索、返回入口与卡片打开全部禁用', async () => {
-    const first = deferred<boolean>();
-    const deleteSpy = vi.fn().mockImplementationOnce(() => first.promise).mockResolvedValue(true);
-    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+    const host = mockHostDeleteFlow();
 
     const container = await mount();
     await startBatchDeleteInFlight(container);
@@ -371,13 +418,11 @@ describe('ArchivePage', () => {
     expect(location.hash).toBe('#archive');
 
     await act(async () => {
-      first.resolve(true);
+      host.push({ flow: null, lastOutcome: doneFlow({ total: 2, deleted: 2 }) });
     });
   });
 
   it('离开归档页再返回，删除进度行与停止按钮及互斥锁定无损恢复', async () => {
-    const first = deferred<boolean>();
-    const second = deferred<boolean>();
     useRemoteStore.setState({
       archivedSessions: [
         { id: 'a-1', title: '归档会话一', engine: 'codex', status: 'idle', cwd: 'D:/work', chatMode: 'work', updatedAt: now - 1000 } as never,
@@ -385,12 +430,7 @@ describe('ArchivePage', () => {
         { id: 'a-3', title: '归档会话三', engine: 'codex', status: 'idle', cwd: '', chatMode: 'chat', updatedAt: now - 3000 } as never,
       ],
     });
-    const deleteSpy = vi
-      .fn()
-      .mockImplementationOnce(() => first.promise)
-      .mockImplementationOnce(() => second.promise)
-      .mockResolvedValue(true);
-    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+    const host = mockHostDeleteFlow();
 
     const firstMount = await mount();
     await startBatchDeleteInFlight(firstMount, 3);
@@ -402,11 +442,11 @@ describe('ArchivePage', () => {
       unmounted.unmount();
     });
 
-    // 离开期间第 1 条完成，推进到第 2/3 条
+    // 离开期间宿主继续删（循环在主进程，不受页面卸载影响），推进到第 2/3 条
     await act(async () => {
-      first.resolve(true);
+      host.push({ flow: runningFlow({ total: 3, current: 2, deleted: 1 }), lastOutcome: null });
     });
-    expect(useRemoteStore.getState().archiveDeleteFlow).toEqual({
+    expect(useRemoteStore.getState().archiveDeleteFlow).toMatchObject({
       kind: 'manual',
       current: 2,
       total: 3,
@@ -420,18 +460,18 @@ describe('ArchivePage', () => {
     expect(buttonByLabel(remounted, '搜索归档会话')?.disabled).toBe(true);
     expect(buttonByLabel(remounted, '按天清理')?.disabled).toBe(true);
 
-    // 仍可在重挂载后的页面点击「停止」安全中止
+    // 仍可在重挂载后的页面点击「停止」安全中止（中止请求发给宿主）
     const stopBtn = Array.from(remounted.querySelectorAll('button')).find((b) => b.textContent === '停止');
     expect(stopBtn).toBeTruthy();
     await act(async () => {
       stopBtn!.click();
     });
     expect(stopBtn!.disabled).toBe(true);
+    expect(host.methods()).toContain('archive.deleteFlowStop');
 
     await act(async () => {
-      second.resolve(true);
+      host.push({ flow: null, lastOutcome: doneFlow({ total: 3, deleted: 2, aborted: true }) });
     });
-    expect(deleteSpy).toHaveBeenCalledTimes(2);
     expect(remounted.textContent).not.toContain('正在删除');
     expect(useRemoteStore.getState().toast?.message).toBe('已中止：已删除 2 条，保留 1 条');
     expect(buttonByLabel(remounted, '返回')?.disabled).toBe(false);
@@ -439,9 +479,7 @@ describe('ArchivePage', () => {
 
   it('平铺模式下删除在途时点击卡片与连按系统返回键均不会离开归档页', async () => {
     localStorage.setItem('cs.mobile.archive.groupByProject', '0');
-    const first = deferred<boolean>();
-    const deleteSpy = vi.fn().mockImplementationOnce(() => first.promise).mockResolvedValue(true);
-    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+    const host = mockHostDeleteFlow();
 
     const pageBackListener = vi.fn();
     window.addEventListener('cyberslots:page-back', pageBackListener);
@@ -466,6 +504,10 @@ describe('ArchivePage', () => {
       });
 
       expect(container.textContent).toContain('正在删除 1/2');
+      // 清空全部由宿主按 live 台账解析目标（手机端不下发快照 id）
+      const startCall = host.calls.find((c) => c.method === 'archive.deleteFlowStart');
+      expect(startCall?.params).toEqual({ kind: 'clearAll' });
+
       // 点卡片不会跳转
       const cardBtn = container.querySelector<HTMLElement>('[data-session-id="a-1"] [role="button"]')!;
       await act(async () => {
@@ -483,7 +525,7 @@ describe('ArchivePage', () => {
       expect(pageBackListener).not.toHaveBeenCalled();
 
       await act(async () => {
-        first.resolve(true);
+        host.push({ flow: null, lastOutcome: doneFlow({ kind: 'clearAll', total: 2, deleted: 2 }) });
       });
     } finally {
       window.removeEventListener('cyberslots:page-back', pageBackListener);
@@ -491,25 +533,23 @@ describe('ArchivePage', () => {
     }
   });
 
-  it('实时对账：执行中被还原/移除的目标跳过，不再对其调用删除', async () => {
-    const deleteSpy = vi.fn().mockImplementation(async () => {
-      // 模拟第 1 条删除期间，a-2 被还原（或列表已在别处刷新）
-      const prev = useRemoteStore.getState().archivedSessions;
-      useRemoteStore.setState({ archivedSessions: prev.filter((s) => s.id !== 'a-2') });
-      return true;
-    });
-    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+  it('PWA 被杀掉后重进归档页：进度横幅与「停止」由宿主投影原样恢复', async () => {
+    // 模拟杀进程重进：端内内存态全空，只有宿主还在跑（14/509）
+    useRemoteStore.setState({ archiveDeleteFlow: null });
+    const host = mockHostDeleteFlow({ flow: runningFlow({ kind: 'clearAll', current: 14, total: 509, deleted: 13 }) });
 
     const container = await mount();
-    await startBatchDeleteInFlight(container);
     await act(async () => {
       await Promise.resolve();
     });
 
-    expect(deleteSpy).toHaveBeenCalledTimes(1);
-    expect(deleteSpy).toHaveBeenCalledWith('a-1', { toast: false, refresh: false });
-    expect(container.textContent).not.toContain('正在删除');
-    expect(useRemoteStore.getState().toast?.message).toBe('已清理 1 个归档会话');
+    expect(host.methods()).toContain('archive.deleteFlowStatus');
+    expect(container.textContent).toContain('正在删除 14/509');
+    const stopBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '停止');
+    expect(stopBtn).toBeTruthy();
+    // 互斥锁同样来自投影：删除在途期间不得离开或再发起破坏性操作
+    expect(buttonByLabel(container, '按天清理')?.disabled).toBe(true);
+    expect(buttonByLabel(container, '返回')?.disabled).toBe(true);
   });
 
   it('从对话返回归档页时恢复列表滚动位置与分页展开量', async () => {

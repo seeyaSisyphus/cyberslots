@@ -172,6 +172,7 @@ export interface MobileOnlyTranslations {
   archivedRestoreFailed: string;
   archivedDeleteToast: string;
   archivedDeleteFailed: string;
+  archivedDeleteBusy: string;
   archivedReadOnly: string;
   archivedSearch: string;
   lockedSwipe: string;

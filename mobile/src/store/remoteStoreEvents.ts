@@ -399,6 +399,11 @@ export function applyRemoteStoreEvent(
       }
       break;
     }
+    case 'archive.deleteFlow': {
+      // 归档批量删除的宿主投影：在途进度 / 停止态 / 收尾结算的唯一真源。
+      get().applyArchiveDeleteFlowStatus(paramsRaw);
+      break;
+    }
     case 'session.listChanged':
       deps.scheduleListRefresh();
       break;

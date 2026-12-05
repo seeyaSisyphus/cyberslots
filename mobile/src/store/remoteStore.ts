@@ -78,16 +78,18 @@ import {
 } from '../rpc/protocol';
 import { buildSyncEntityKey } from '@shared/remoteEventContracts';
 import {
+  applyArchiveDeleteFlowStatusAction,
   bumpArchiveBatchEpoch,
+  refreshArchiveDeleteFlowAction,
   runArchiveBatchRestoreAction,
   runArchiveDeleteFlowAction,
   stopArchiveDeleteFlowAction,
   type ArchiveBatchDeps,
   type ArchiveDeleteFlowKind,
-  type ArchiveDeleteFlowState,
+  type ArchiveDeleteFlowSnapshot,
   type ArchivedSessionActionOptions,
 } from './archiveBatchActions';
-export type { ArchiveDeleteFlowKind, ArchiveDeleteFlowState, ArchivedSessionActionOptions };
+export type { ArchiveDeleteFlowKind, ArchiveDeleteFlowSnapshot, ArchivedSessionActionOptions };
 import { buildHostProjectionResetPatch } from './remoteHostProjection';
 import {
   reconcileThinkingEndedWithItems,
@@ -303,8 +305,9 @@ export interface RemoteStore extends PersistedState {
   /** 已归档会话投影（session.listArchived；归档页专用，普通首页列表不含）。 */
   archivedLoaded: boolean;
   archivedSessions: SessionSummary[];
-  /** 归档批量删除在途状态（挂在 store 内：跨路由卸载保留进度、互斥与停止能力）。 */
-  archiveDeleteFlow: ArchiveDeleteFlowState | null;
+  /** 归档批量删除在途状态：**宿主投影**（推送 + 状态拉取），非端内循环。
+   *  PWA 被杀掉 / 重连 / 换端后经 refreshArchiveDeleteFlow 恢复，进度与停止钮不丢。 */
+  archiveDeleteFlow: ArchiveDeleteFlowSnapshot | null;
   /** 归档批量还原在途状态（与删除共用互斥锁）。 */
   archiveBatchRestoring: boolean;
   /** 首页卡片摘要（session.digests）：上下文占用/todo 进度/当前执行行。 */
@@ -481,10 +484,14 @@ export interface RemoteStore extends PersistedState {
   restoreArchivedSession: (sessionId: string, opts?: ArchivedSessionActionOptions) => Promise<boolean>;
   /** 彻底删除已归档会话；成功返回 true。 */
   deleteArchivedSession: (sessionId: string, opts?: ArchivedSessionActionOptions) => Promise<boolean>;
-  /** 归档批量删除唯一执行器（清空全部 / 按天清理 / 多选批量删除共用）。 */
+  /** 发起归档批量删除（清空全部 / 按天清理 / 多选批量删除共用）：宿主执行，本端只投影。 */
   runArchiveDeleteFlow: (targets: readonly SessionSummary[], kind: ArchiveDeleteFlowKind) => Promise<void>;
-  /** 请求中止当前归档批量删除（在途条收尾后停止）。 */
+  /** 请求中止当前归档批量删除（宿主在循环边界安全中断）。 */
   stopArchiveDeleteFlow: () => void;
+  /** 拉取宿主权威状态（重连 / 回前台 / 归档页挂载后恢复进度横幅与停止钮）。 */
+  refreshArchiveDeleteFlow: () => Promise<void>;
+  /** 落地宿主投影帧（`archive.deleteFlow` 推送 / 状态回包）。 */
+  applyArchiveDeleteFlowStatus: (raw: unknown) => void;
   /** 归档批量还原执行器（静默逐条执行，收尾统一提示与对账）。 */
   runArchiveBatchRestore: (sessionIds: readonly string[]) => Promise<number>;
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
@@ -694,6 +701,9 @@ function clearCtxOverflowDismissIfResolved(
   set({ ctxOverflowDismissed: next });
 }
 
+/** 归档删除流程状态拉取的单飞：refreshAll 与归档页挂载可能同时触发，避免重复打同一份权威状态。 */
+let archiveFlowPullInFlight: Promise<void> | null = null;
+
 function createArchiveBatchDeps(
   set: (partial: Partial<RemoteStore>) => void,
   get: () => RemoteStore,
@@ -710,6 +720,17 @@ function createArchiveBatchDeps(
     refreshSessions: () => get().refreshSessions(),
     refreshArchivedSessions: () => get().refreshArchivedSessions(),
     showToast: (msg) => get().showToast(msg),
+    startHostDeleteFlow: (input) =>
+      client.call(
+        'archive.deleteFlowStart',
+        {
+          kind: input.kind,
+          ...(input.sessionIds ? { sessionIds: [...input.sessionIds] } : {}),
+        },
+        30_000,
+      ),
+    stopHostDeleteFlow: () => client.call('archive.deleteFlowStop', undefined, 15_000),
+    fetchHostDeleteFlowStatus: () => client.call('archive.deleteFlowStatus', undefined, 15_000),
   };
 }
 
@@ -1013,6 +1034,8 @@ export const useRemoteStore = create<RemoteStore>()(
             get(),
           );
           if (patch) set(patch);
+          // 归档批量删除的宿主投影：连接抖动 / 回前台 / 退出重进都靠这一拉恢复进度与停止钮。
+          void get().refreshArchiveDeleteFlow();
           if (!superseded) {
             reconcileActivePushNotifications(safeNotifications, safeApprovals);
             if (ok) lastRefreshAllOkAt = Date.now();
@@ -1660,11 +1683,18 @@ export const useRemoteStore = create<RemoteStore>()(
       runArchiveDeleteFlow: (targets, kind) =>
         runArchiveDeleteFlowAction(createArchiveBatchDeps(set, get), targets, kind),
 
-      stopArchiveDeleteFlow: () =>
-        stopArchiveDeleteFlowAction(
-          () => get().archiveDeleteFlow,
-          (flow) => set({ archiveDeleteFlow: flow }),
-        ),
+      stopArchiveDeleteFlow: () => stopArchiveDeleteFlowAction(createArchiveBatchDeps(set, get)),
+
+      refreshArchiveDeleteFlow: () => {
+        if (archiveFlowPullInFlight) return archiveFlowPullInFlight;
+        archiveFlowPullInFlight = refreshArchiveDeleteFlowAction(createArchiveBatchDeps(set, get)).finally(() => {
+          archiveFlowPullInFlight = null;
+        });
+        return archiveFlowPullInFlight;
+      },
+
+      applyArchiveDeleteFlowStatus: (raw) =>
+        applyArchiveDeleteFlowStatusAction(createArchiveBatchDeps(set, get), raw),
 
       runArchiveBatchRestore: (sessionIds) =>
         runArchiveBatchRestoreAction(createArchiveBatchDeps(set, get), sessionIds),

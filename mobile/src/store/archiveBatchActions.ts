@@ -1,23 +1,30 @@
 /**
- * archiveBatchActions — 归档会话批量删除/批量还原的 store 级单飞执行器（契约 188）。
+ * archiveBatchActions — 归档会话批量删除（宿主执行 + 投影）/ 批量还原（端内执行）的 store 级动作。
  *
- * 将运行态与循环托管在 useRemoteStore 而非 ArchivePage 组件闭包内：
- * - 页面卸载重挂载（如离开归档页再返回）时进度、停止态与互斥锁无损延续；
- * - 逐条操作静默（toast: false, refresh: false），收尾统一弹一条汇总提示与对账；
- * - 换主机 / 解绑 / 撤销配对时通过 archiveBatchEpoch 使在途旧循环静默失效。
+ * 批量删除（契约 188 跨端收口）：
+ * - **循环只在宿主主进程跑**（`archive.deleteFlowStart` / `Stop` / `Status`）。手机端只发起、
+ *   中止并把宿主投影（`archive.deleteFlow` 推送 + 状态拉取）画出来 —— PWA 被杀掉、页面刷新、
+ *   断线重连后，进度横幅与「停止」能力都能原样恢复，不再出现「退出重进进度就没了」。
+ * - 旧桌面（无 `archive.deleteFlow*` 方法，回 `-32601`）自动回落到端内循环，保证不硬回归。
+ * - 收尾提示按 `flowId` 去重，且只补弹保鲜窗内（60s）的结果，避免旧结果突然冒出来。
+ *
+ * 批量还原仍由端内逐条执行（还原可撤销、不涉及不可逆销毁，暂不收归宿主）。
  */
 
+import {
+  isFreshArchiveDeleteOutcome,
+  normalizeArchiveDeleteFlowSnapshot,
+  normalizeArchiveDeleteFlowStatus,
+  type ArchiveDeleteFlowKind,
+  type ArchiveDeleteFlowSnapshot,
+  type ArchiveDeleteFlowStatus,
+} from '@shared/archiveDeleteFlow';
+
 import { translate } from '../i18n';
+import { RpcError } from '../rpc/client';
 import type { SessionSummary } from '../rpc/protocol';
 
-export type ArchiveDeleteFlowKind = 'clearAll' | 'cleanup' | 'manual';
-
-export interface ArchiveDeleteFlowState {
-  kind: ArchiveDeleteFlowKind;
-  current: number;
-  total: number;
-  stopRequested: boolean;
-}
+export type { ArchiveDeleteFlowKind, ArchiveDeleteFlowSnapshot };
 
 export interface ArchivedSessionActionOptions {
   /** 是否弹出单条操作结果 Toast（默认 true；批量流程传 false，收尾统一汇总）。 */
@@ -28,8 +35,8 @@ export interface ArchivedSessionActionOptions {
 
 export interface ArchiveBatchDeps {
   getArchivedSessions: () => SessionSummary[];
-  getDeleteFlow: () => ArchiveDeleteFlowState | null;
-  setDeleteFlow: (flow: ArchiveDeleteFlowState | null) => void;
+  getDeleteFlow: () => ArchiveDeleteFlowSnapshot | null;
+  setDeleteFlow: (flow: ArchiveDeleteFlowSnapshot | null) => void;
   isBatchRestoring: () => boolean;
   setBatchRestoring: (restoring: boolean) => void;
   clearActiveSwipe: () => void;
@@ -38,31 +45,143 @@ export interface ArchiveBatchDeps {
   refreshSessions: () => Promise<void>;
   refreshArchivedSessions: () => Promise<void>;
   showToast: (message: string) => void;
+  /** 宿主控制面：发起 / 中止 / 拉取权威状态（缺省 = 单测直接注入）。 */
+  startHostDeleteFlow: (input: { kind: ArchiveDeleteFlowKind; sessionIds?: readonly string[] }) => Promise<unknown>;
+  stopHostDeleteFlow: () => Promise<unknown>;
+  fetchHostDeleteFlowStatus: () => Promise<unknown>;
 }
 
 let archiveBatchEpoch = 0;
 
-/** 推进批量任务代次，使任何仍在 await 中的旧主机批量循环安全退出。 */
+/** 推进批量任务代次，使任何仍在 await 中的旧主机端内循环安全退出。 */
 export function bumpArchiveBatchEpoch(): number {
   return ++archiveBatchEpoch;
 }
 
-/** 批量删除唯一执行器（清空全部 / 按天清理 / 多选批量删除共用）。 */
+/** 已弹过收尾提示的 flowId（同一流程只弹一次；仅内存，进程内保留最近若干条）。 */
+const toastedFlowIds = new Set<string>();
+
+function markOutcomeToasted(flowId: string): void {
+  toastedFlowIds.add(flowId);
+  if (toastedFlowIds.size > 64) {
+    const oldest = toastedFlowIds.values().next().value;
+    if (typeof oldest === 'string') toastedFlowIds.delete(oldest);
+  }
+}
+
+/** 测试用：清空收尾提示去重账本。 */
+export function resetArchiveDeleteOutcomeToastsForTest(): void {
+  toastedFlowIds.clear();
+}
+
+/** 收尾结果 → 单条汇总提示（中止 / 部分失败 / 清空全部 / 普通清理）。 */
+export function summarizeArchiveDeleteOutcome(outcome: ArchiveDeleteFlowSnapshot): string | null {
+  const kept = Math.max(0, outcome.total - outcome.deleted);
+  if (outcome.aborted) return translate('archivedDeleteStoppedToast', { deleted: outcome.deleted, kept });
+  if (outcome.failed > 0) return translate('archivedCleanupFailedPartial', { deleted: outcome.deleted, failed: outcome.failed });
+  if (outcome.kind === 'clearAll') return outcome.deleted > 0 ? translate('archivedClearAllDoneToast') : null;
+  return translate('archivedCleanupDoneToast', { n: outcome.deleted });
+}
+
+/**
+ * 落地宿主投影（推送帧或 `archive.deleteFlowStatus` 回包）：进度横幅与停止钮的唯一真源。
+ * 收尾结果按 `flowId` 去重后补弹一次汇总，并触发一次归档列表对账。
+ */
+export function applyArchiveDeleteFlowStatusAction(deps: ArchiveBatchDeps, raw: unknown): void {
+  const status: ArchiveDeleteFlowStatus = normalizeArchiveDeleteFlowStatus(raw);
+  deps.setDeleteFlow(status.flow);
+
+  const outcome = status.lastOutcome;
+  if (!outcome || toastedFlowIds.has(outcome.flowId)) return;
+  markOutcomeToasted(outcome.flowId);
+  if (!isFreshArchiveDeleteOutcome(outcome, Date.now())) return;
+  const message = summarizeArchiveDeleteOutcome(outcome);
+  if (message) deps.showToast(message);
+  void deps.refreshArchivedSessions();
+}
+
+/** 拉取宿主权威状态（重连 / 回前台 / 归档页挂载 / 退出重进后恢复进度与停止钮）。 */
+export async function refreshArchiveDeleteFlowAction(deps: ArchiveBatchDeps): Promise<void> {
+  try {
+    applyArchiveDeleteFlowStatusAction(deps, await deps.fetchHostDeleteFlowStatus());
+  } catch {
+    // 旧桌面无此方法或链路抖动：静默（发起路径自带回落）。
+  }
+}
+
+/** 发起批量删除：优先宿主执行；旧桌面（-32601）回落到端内循环。 */
 export async function runArchiveDeleteFlowAction(
   deps: ArchiveBatchDeps,
   targets: readonly SessionSummary[],
   kind: ArchiveDeleteFlowKind,
 ): Promise<void> {
   if (deps.getDeleteFlow() || deps.isBatchRestoring() || targets.length === 0) return;
+  deps.clearActiveSwipe();
 
+  let accepted: unknown;
+  try {
+    accepted = await deps.startHostDeleteFlow({
+      kind,
+      // clearAll 由宿主按 live 台账解析全部已归档普通会话（手机快照可能已过期）；
+      // 其余类别按用户勾选 / 清理范围显式下发目标。
+      ...(kind === 'clearAll' ? {} : { sessionIds: targets.map((t) => t.id) }),
+    });
+  } catch (err) {
+    if (isMethodNotFound(err)) {
+      await runLegacyLocalDeleteFlow(deps, targets, kind);
+      return;
+    }
+    deps.showToast(err instanceof RpcError && err.code === 4009 ? translate('archivedDeleteBusy') : translate('archivedDeleteFailed'));
+    void deps.refreshArchivedSessions();
+    return;
+  }
+  const snapshot = normalizeArchiveDeleteFlowSnapshot(accepted);
+  if (snapshot && snapshot.phase === 'running') deps.setDeleteFlow(snapshot);
+}
+
+/** 请求中止在途批量删除：乐观置灰防连点，真正的中断由宿主在循环边界执行。 */
+export function stopArchiveDeleteFlowAction(deps: ArchiveBatchDeps): void {
+  const cur = deps.getDeleteFlow();
+  if (!cur || cur.stopRequested) return;
+  deps.setDeleteFlow({ ...cur, stopRequested: true });
+  void Promise.resolve(deps.stopHostDeleteFlow()).catch(() => {
+    // 中止请求失败：宿主仍在跑，下一帧投影会�� stopRequested 纠正回来。
+  });
+}
+
+function isMethodNotFound(err: unknown): boolean {
+  return err instanceof RpcError && (err.code === -32601 || /method_not_found/i.test(err.message));
+}
+
+/**
+ * 旧桌面回落：端内逐条删除循环（宿主无 `archive.deleteFlow*` 时才走）。
+ * 语义与宿主执行器一致 —— 单飞、逐条实时对账、可中止、收尾统一汇总。
+ */
+async function runLegacyLocalDeleteFlow(
+  deps: ArchiveBatchDeps,
+  targets: readonly SessionSummary[],
+  kind: ArchiveDeleteFlowKind,
+): Promise<void> {
   const epoch = ++archiveBatchEpoch;
   const total = targets.length;
-  deps.clearActiveSwipe();
-  deps.setDeleteFlow({ kind, current: 1, total, stopRequested: false });
+  const flowId = `local-${epoch}`;
+  deps.setDeleteFlow({
+    flowId,
+    kind,
+    phase: 'running',
+    current: 1,
+    total,
+    deleted: 0,
+    failed: 0,
+    skipped: 0,
+    stopRequested: false,
+    aborted: false,
+    startedAt: Date.now(),
+    origin: 'remote',
+  });
 
   let deleted = 0;
   let failed = 0;
-  let processed = 0;
   let aborted = false;
 
   try {
@@ -73,61 +192,45 @@ export async function runArchiveDeleteFlowAction(
         aborted = true;
         break;
       }
-
       const live = deps.getArchivedSessions();
       const stillArchived = (Array.isArray(live) ? live : []).some((s) => s.id === target.id);
-      if (!stillArchived) {
-        // 已在别处还原/删除：跳过，绝不误删
-        processed += 1;
-        continue;
-      }
+      if (!stillArchived) continue; // 已在别处还原/删除：跳过，绝不误删
 
-      deps.setDeleteFlow({
-        ...curFlow,
-        current: Math.min(processed + 1, total),
-      });
-
+      deps.setDeleteFlow({ ...curFlow, current: Math.min(deleted + failed + 1, total) });
       let ok = false;
       try {
         ok = await deps.deleteOne(target.id, { toast: false, refresh: false });
       } catch {
         ok = false;
       }
-
       if (epoch !== archiveBatchEpoch || !deps.getDeleteFlow()) return;
       if (ok) deleted += 1;
       else failed += 1;
-      processed += 1;
     }
     aborted = aborted || deps.getDeleteFlow()?.stopRequested === true;
   } finally {
     const curFlow = deps.getDeleteFlow();
     if (epoch === archiveBatchEpoch && curFlow) {
-      const wasAborted = aborted || curFlow.stopRequested;
       deps.setDeleteFlow(null);
-      if (wasAborted) {
-        deps.showToast(translate('archivedDeleteStoppedToast', { deleted, kept: total - deleted }));
-        void deps.refreshArchivedSessions();
-      } else if (failed > 0) {
-        deps.showToast(translate('archivedCleanupFailedPartial', { deleted, failed }));
-        void deps.refreshArchivedSessions();
-      } else if (kind === 'clearAll') {
-        if (deleted > 0) deps.showToast(translate('archivedClearAllDoneToast'));
-      } else {
-        deps.showToast(translate('archivedCleanupDoneToast', { n: deleted }));
-      }
+      const message = summarizeArchiveDeleteOutcome({
+        flowId,
+        kind,
+        phase: 'done',
+        current: total,
+        total,
+        deleted,
+        failed,
+        skipped: 0,
+        stopRequested: false,
+        aborted,
+        startedAt: curFlow.startedAt,
+        endedAt: Date.now(),
+        origin: 'remote',
+      });
+      if (message) deps.showToast(message);
+      void deps.refreshArchivedSessions();
     }
   }
-}
-
-/** 请求中止在途批量删除（当前条自然收尾后在循环边界停止）。 */
-export function stopArchiveDeleteFlowAction(
-  getDeleteFlow: () => ArchiveDeleteFlowState | null,
-  setDeleteFlow: (flow: ArchiveDeleteFlowState | null) => void,
-): void {
-  const cur = getDeleteFlow();
-  if (!cur || cur.stopRequested) return;
-  setDeleteFlow({ ...cur, stopRequested: true });
 }
 
 /** 批量还原归档会话（静默逐条执行，收尾统一提示并刷新一次列表）。 */

@@ -171,6 +171,7 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   archivedRestoreFailed: '还原失败，请重试',
   archivedDeleteToast: '已删除归档会话',
   archivedDeleteFailed: '删除失败，请重试',
+  archivedDeleteBusy: '已有批量删除在进行，请等待其完成或先停止',
   archivedReadOnly: '归档会话为只读，还原后即可继续对话',
   archivedSearch: '搜索归档会话',
   lockedSwipe: '已锁定，无法归档',
