@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ENGINE_SHORT_LABELS } from '@shared/types';
 
-import { resolveXAgentCardEngine } from './xagentCardEngine';
+import { resolveTaskCardAvatarPresentation, resolveXAgentCardEngine } from './xagentCardEngine';
 
 describe('resolveXAgentCardEngine', () => {
   it('xagent 卡 + 唯一命中的引擎短名 → 引擎 id（两侧空白照收）', () => {
@@ -48,5 +48,16 @@ describe('resolveXAgentCardEngine', () => {
     }
     // 还原后行为如初（撞车只是临时的）。
     expect(resolveXAgentCardEngine('xagent', 'Codex')).toBe('codex');
+  });
+
+  it('转发 resolveTaskCardAvatarPresentation 与共享真源一致', () => {
+    expect(
+      resolveTaskCardAvatarPresentation({
+        active: false,
+        terminalBadge: 'done',
+        wait: false,
+        xagentEngine: 'claude',
+      }),
+    ).toEqual({ slotClass: 'xagent-done-avatar' });
   });
 });

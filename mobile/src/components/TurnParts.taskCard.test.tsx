@@ -262,12 +262,44 @@ describe('跨引擎子代理卡（xagent）：卡头图标换引擎字形，引�
     expect(text).toMatch(/Background|后台/);
   });
 
-  it('终态卡同样换字形，「已完成」绿标照旧', async () => {
+  it('终态卡同样换字形（方案 A1 中性圆片 + xagent-done-avatar），「已完成」绿标照旧', async () => {
     const el = await render({ ...XAGENT, id: 'm-xagent-done', status: 'completed' });
     expect(isBotIcon(el)).toBe(false);
     expect(avatarOf(el).querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
+    expect(avatarOf(el).className).toContain('xagent-done-avatar');
+    expect(avatarOf(el).className).not.toContain('subagent-done-avatar');
     expect(el.textContent).toMatch(/Done|已完成/);
     expect(el.textContent).not.toContain('Claude Code');
+  });
+
+  it('xagent 失败态用中性圆片 + 细红环（不染红底），取消态图标去饱和半透，兜底/回执不亮绿环', async () => {
+    const failed = await render({ ...XAGENT, id: 'm-xagent-fail', status: 'failed' });
+    expect(avatarOf(failed).className).toContain('bg-bg-hover');
+    expect(avatarOf(failed).className).toContain('ring-err/45');
+    expect(avatarOf(failed).className).not.toContain('bg-err/10');
+
+    const canceled = await render({ ...XAGENT, id: 'm-xagent-cancel', status: 'canceled' });
+    const svg = avatarOf(canceled).querySelector('svg');
+    expect(avatarOf(canceled).className).toContain('bg-bg-hover');
+    expect(svg?.getAttribute('class') ?? '').toContain('opacity-55');
+    expect(svg?.getAttribute('class') ?? '').toContain('grayscale');
+
+    for (const [taskExtra, status] of [
+      [{ bgFallbackSettled: true }, 'completed'],
+      [{ bgTracking: 'detached' }, 'completed'],
+      [{ receipt: true }, 'completed'],
+      [{}, 'proposed'],
+    ] as const) {
+      const edge = await render({
+        ...XAGENT,
+        id: `m-xagent-edge-${status}`,
+        status,
+        task: { ...XAGENT.task, ...taskExtra },
+      });
+      expect(avatarOf(edge).className).toContain('bg-bg-hover');
+      expect(avatarOf(edge).className).not.toContain('xagent-done-avatar');
+      expect(avatarOf(edge).className).not.toContain('subagent-done-avatar');
+    }
   });
 
   it('原生子代理卡（toolName=task）即使 agentType 同为引擎短名也零变化：Bot + 文字徽标', async () => {

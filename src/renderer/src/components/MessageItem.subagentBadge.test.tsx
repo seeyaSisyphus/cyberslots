@@ -10,6 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { ENGINE_GLYPH_PATHS } from '@shared/engineGlyphs';
 import MessageItem from './MessageItem';
 import type { UnifiedMessage } from '../../../shared/types';
 
@@ -275,5 +276,101 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
       expect(host.textContent).not.toContain('已完成');
       expect(host.textContent).not.toContain('Done');
     }
+  });
+});
+
+describe('桌面端跨引擎子代理卡（xagent · 方案 A1）', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
+  const iconCircle = (host: HTMLElement): HTMLElement | null =>
+    host.querySelector('span[aria-hidden].rounded-full') as HTMLElement | null;
+
+  const xagentMsg = (
+    agentType: string | undefined,
+    status: Extract<UnifiedMessage, { kind: 'tool_call' }>['status'],
+    extra?: Record<string, unknown>,
+    sub?: Record<string, unknown>,
+  ): UnifiedMessage =>
+    taskMsg(
+      agentType,
+      '跨引擎审核',
+      { name: 'Principal Auditor', model: 'minimax/MiniMax-M4', configured: 'fable', drift: true, ...(sub ?? {}) },
+      { background: true, ...(extra ?? {}) },
+      { toolName: 'xagent', status },
+    );
+
+  it('进行中与完成后均画目标引擎字形，且不再渲染冗余 ◇ Claude Code 徽标', async () => {
+    const running = await render(xagentMsg('Claude Code', 'in_progress'));
+    const runCircle = iconCircle(running)!;
+    expect(running.querySelector('.lucide-bot')).toBeNull();
+    expect(runCircle.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
+    expect(runCircle.className).toContain('text-ink');
+    expect(running.querySelector('.engine-orbit-ring')).toBeTruthy();
+    expect(running.textContent).not.toContain('Claude Code');
+    expect(running.textContent).not.toContain('◇');
+    expect(running.textContent).toContain('Principal Auditor');
+    expect(running.textContent).toContain('fable → minimax/MiniMax-M4');
+
+    const done = await render(xagentMsg('Claude Code', 'completed'));
+    const doneCircle = iconCircle(done)!;
+    expect(done.querySelector('.lucide-bot')).toBeNull();
+    expect(doneCircle.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
+    expect(doneCircle.className).toContain('xagent-done-avatar');
+    expect(doneCircle.className).not.toContain('subagent-done-avatar');
+    expect(done.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(done.querySelector('[data-badge="subagent-terminal"]')?.className).toContain('subagent-done-text');
+    expect(done.textContent).toContain('已完成');
+    expect(done.textContent).not.toContain('Claude Code');
+  });
+
+  it('失败态保持中性圆片 + 细红环（不染红底），取消态图标去饱和半透退隐', async () => {
+    const failed = await render(xagentMsg('Claude Code', 'failed'));
+    const failedCircle = iconCircle(failed)!;
+    expect(failedCircle.className).toContain('bg-bg-hover');
+    expect(failedCircle.className).toContain('ring-err/45');
+    expect(failedCircle.className).not.toContain('bg-err/10');
+    expect(failed.querySelector('[data-badge="subagent-terminal"]')?.textContent).toBe('Failed');
+
+    const canceled = await render(xagentMsg('Codex', 'canceled'));
+    const canceledCircle = iconCircle(canceled)!;
+    const svg = canceledCircle.querySelector('svg');
+    expect(canceledCircle.className).toContain('bg-bg-hover');
+    expect(svg?.getAttribute('class') ?? '').toContain('opacity-55');
+    expect(svg?.getAttribute('class') ?? '').toContain('grayscale');
+    expect(canceled.querySelector('[data-badge="subagent-terminal"]')?.textContent).toBe('Canceled');
+  });
+
+  it('诚实性边界：bgFallbackSettled / detached / receipt / proposed 只用纯中性圆片，绝不挂 xagent-done-avatar', async () => {
+    for (const [extra, status] of [
+      [{ bgFallbackSettled: true }, 'completed'],
+      [{ bgTracking: 'detached' }, 'completed'],
+      [{ receipt: true }, 'completed'],
+      [{}, 'proposed'],
+    ] as const) {
+      const host = await render(xagentMsg('Claude Code', status, { ...extra }));
+      const circle = iconCircle(host)!;
+      expect(circle.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
+      expect(circle.className).toContain('bg-bg-hover');
+      expect(circle.className).not.toContain('xagent-done-avatar');
+      expect(circle.className).not.toContain('subagent-done-avatar');
+    }
+  });
+
+  it('未知引擎短名回落 Bot + 文字徽标；bgWait 等待卡保持沙漏；原生 task 即使同短名也不变', async () => {
+    const unknown = await render(xagentMsg('Some New Engine', 'completed'));
+    expect(unknown.querySelector('.lucide-bot')).toBeTruthy();
+    expect(iconCircle(unknown)?.className).toContain('subagent-done-avatar');
+    expect(unknown.textContent).toContain('◇ Some New Engine');
+
+    const waiting = await render(xagentMsg('Claude Code', 'in_progress', { bgWait: true }));
+    expect(waiting.querySelector('.lucide-hourglass')).toBeTruthy();
+
+    const nativeSameLabel = await render(taskMsg('Claude Code', '原生任务', undefined, undefined, { status: 'completed' }));
+    expect(nativeSameLabel.querySelector('.lucide-bot')).toBeTruthy();
+    expect(iconCircle(nativeSameLabel)?.className).toContain('subagent-done-avatar');
+    expect(nativeSameLabel.textContent).toContain('◇ Claude Code');
   });
 });

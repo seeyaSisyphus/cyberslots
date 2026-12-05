@@ -58,7 +58,7 @@ import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 import { useMessageBody } from './useToolBody';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { EngineIcon } from './EngineIcon';
-import { resolveXAgentCardEngine } from './xagentCardEngine';
+import { resolveTaskCardAvatarPresentation, resolveXAgentCardEngine } from './xagentCardEngine';
 import { RowIconSlot } from './RowIconSlot';
 import { Collapsible, Ic, type ToolCallMsg } from './activityLeaves';
 import { WorkflowAgentRow } from './WorkflowAgentRow';
@@ -619,14 +619,6 @@ export const renderToolStandalone = (msg: ToolCallMsg): JSX.Element => <ToolStan
 
 export { SubagentStats };
 
-const TASK_AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
-  done: 'subagent-done-avatar',
-  failed: 'bg-err/10 text-err',
-  canceled: 'bg-bg-hover text-ink-faint',
-  unknown: 'bg-bg-hover text-ink-faint',
-  none: 'bg-bg-hover text-ink-faint',
-};
-
 const TASK_TERMINAL_TEXT_CLASS: Record<Exclude<TaskCardTerminalBadge, 'none'>, string> = {
   done: 'inline-flex shrink-0 items-center gap-1 text-[11px] font-medium subagent-done-text',
   unknown: 'shrink-0 text-[11px] text-ink-faint',
@@ -772,6 +764,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 不再占第二行 —— 那条窄行只留实例名 / 模型 / 执行态（用户 2026-12-03 裁决）。
   // 还原不出引擎 id（未知引擎 / 短名不唯一）时 `xagentEngine` 为 undefined，行为与改前完全一致。
   const xagentEngine = resolveXAgentCardEngine(msg.toolName, sub?.agentType);
+  const avatar = resolveTaskCardAvatarPresentation({
+    active,
+    terminalBadge,
+    wait,
+    xagentEngine,
+  });
   const badges = legacyBadgeVisibility({
     legacyBatch,
     role: xagentEngine ? undefined : roleBadge,
@@ -879,14 +877,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           hasDetail ? '' : 'cursor-default'
         }`}
       >
-        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转（跨引擎子代理卡换成目标引擎字形）；
+        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转（跨引擎子代理卡换成目标引擎字形 + A1 中性圆片分层）；
             等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
         <span
-          className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
-            active
-              ? 'ring-1 ring-accent/35 bg-accent/10'
-              : TASK_AVATAR_SLOT_CLASS[terminalBadge]
-          }`}
+          className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${avatar.slotClass}`}
           aria-hidden
         >
           {/* 取回中把既有 24px 图标圈的内容换成 spinner（几何零变化）——
@@ -896,7 +890,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           ) : wait ? (
             <Ic name="hourglass" size={12} className={active ? 'hourglass-flip' : undefined} />
           ) : xagentEngine ? (
-            <EngineIcon engine={xagentEngine} size={12} />
+            <EngineIcon engine={xagentEngine} size={12} className={avatar.iconClass} />
           ) : (
             <Ic name="bot" size={12} />
           )}

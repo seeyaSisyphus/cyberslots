@@ -2882,6 +2882,13 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--subagent-done);
 }
 
+/* 已完成 xagent 引擎图标圆片（方案 A1）：中性 bg-hover 承托引擎品牌原色，外缘仅加克制柔绿内环（不染绿 Logo） */
+.xagent-done-avatar {
+  background-color: var(--bg-hover);
+  color: var(--ink-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--subagent-done) 35%, transparent);
+}
+
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============
    Tailwind 的 `.truncate` = overflow: hidden + text-overflow: ellipsis + nowrap。
    其中 `overflow: hidden` 会在行盒底边建立贴底裁剪矩形，把西文降部（g/j/p/q/y 的尾巴）

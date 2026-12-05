@@ -14,9 +14,11 @@ import { deriveTaskCardViewModel, type TaskCardTerminalBadge } from '@shared/tas
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
 import type { UnifiedMessage } from '@shared/types';
+import { resolveTaskCardAvatarPresentation, resolveXAgentCardEngine } from '@shared/xagentCardEngine';
 import { useT } from '../i18n';
 import { openExecTranscript } from '../store/execTranscriptStore';
 import { AgentOrbitRing } from './AgentOrbitRing';
+import { EngineIcon } from './EngineIcon';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
 import { SubagentNameBadge } from './SubagentNameBadge';
 import { SubagentSection, SubagentStats, SubagentTranscript } from './SubagentTranscript';
@@ -24,14 +26,6 @@ import { TaskLegacyMembers } from './TaskLegacyMembers';
 import { Tip } from './Tip';
 import { Collapsible } from './stream/leaves/Collapsible';
 import { ToolImages } from './stream/leaves/ToolImages';
-
-const AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
-  done: 'subagent-done-avatar',
-  failed: 'bg-err/10 text-err',
-  canceled: 'bg-bg-hover text-ink-faint',
-  unknown: 'bg-bg-hover text-ink-faint',
-  none: 'bg-bg-hover text-ink-faint',
-};
 
 const TERMINAL_TEXT_CLASS: Record<Exclude<TaskCardTerminalBadge, 'none'>, string> = {
   done: 'inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium subagent-done-text',
@@ -95,24 +89,29 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     subagent: sub,
   });
   const resultLabel = t(resultLabelKey);
+  const xagentEngine = resolveXAgentCardEngine(msg.toolName, sub?.agentType);
+  const avatar = resolveTaskCardAvatarPresentation({
+    active,
+    terminalBadge,
+    wait,
+    xagentEngine,
+  });
   return (
     <div className={`subagent-card-shell overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
         onClick={() => hasDetail && setOpen(!open)}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
-        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转；
+        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转（跨引擎子代理卡换成目标引擎字形 + A1 中性圆片分层）；
             等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
         <span
-          className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-            active
-              ? 'ring-1 ring-accent/35 bg-accent/10'
-              : AVATAR_SLOT_CLASS[terminalBadge]
-          }`}
+          className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${avatar.slotClass}`}
           aria-hidden
         >
           {wait ? (
             <Hourglass size={12} className={active ? 'hourglass-flip text-accent' : undefined} />
+          ) : xagentEngine ? (
+            <EngineIcon engine={xagentEngine} size={12} className={avatar.iconClass} />
           ) : (
             <Bot size={12} className={active ? 'text-accent' : undefined} />
           )}
@@ -121,8 +120,8 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{legacyBatch ? legacyMembers.join(' · ') : msg.title || t('subagentTask')}</span>
         {/* 子代理名（dsh catalog v3）：条件与样式收在叶子件里（arch-budget 棘轮）。 */}
         <SubagentNameBadge name={sub?.name} legacy={legacyBatch} />
-        {/* 类别徽标：子代理类型（Explore/Reviewer/…），无 agentType 的旧卡零变化。 */}
-        {!legacyBatch && roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
+        {/* 类别徽标：子代理类型（Explore/Reviewer/…），已换上引擎图标的 xagent 卡不再复读引擎短名。 */}
+        {!legacyBatch && !xagentEngine && roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
         {!legacyBatch && modelBadge &&
           (modelDrift ? (
             <Tip content={t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })}>

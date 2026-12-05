@@ -4523,6 +4523,22 @@
         "src/main/browser/builtinCdpBridge.ts",
         "src/main/browser/pageTools.ts"
       ]
+    },
+    "774": {
+      "kind": "visual",
+      "verify": [
+        "src/shared/xagentCardEngine.test.ts",
+        "src/renderer/src/components/MessageItem.subagentBadge.test.tsx",
+        "mobile/src/components/TurnParts.taskCard.test.tsx"
+      ],
+      "owner": [
+        "src/shared/xagentCardEngine.ts",
+        "src/renderer/src/components/TaskCard.tsx",
+        "mobile/src/components/TurnParts.tsx",
+        "mobile/src/components/xagentCardEngine.ts",
+        "src/renderer/src/styles/index.css",
+        "mobile/src/styles/index.css"
+      ]
     }
   }
 }

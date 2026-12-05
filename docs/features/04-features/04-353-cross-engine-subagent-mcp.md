@@ -604,12 +604,12 @@
 
 **判据：功能设计遗漏（收口）** —— 跨引擎子代理卡自建立起整体复用原生子代理卡的形态：卡头固定 Bot 头像，宿主 `buildXAgentSubagentMeta`（`src/main/xagent/projections.ts`）把目标引擎**短名**写进 `subagent.agentType`（契约 580 的「引擎徽标」），卡面按**角色类别徽标**口径（`@shared/subagentPresets.subagentRoleBadge`）把它渲染成 `◇ Claude Code` 挂在第二行。引擎身份是跨引擎卡最强的身份信号，却只规划了「借角色徽标位写文字」一条通道，从未规划「图标槽承载品牌字形」；而第二行是手机端最窄的一条（实例名 / 模型 / 执行态微标同排），引擎名恒占一段宽度，模型名因此被挤成 `≈ f…`（用户截图现场）。属「引擎身份呈现只按文字徽标规划、未按图标槽规划」的功能设计遗漏收口，不是纯代码 bug。
 
-### 22.1 改法（仅移动端）
+### 22.1 改法（移动端首发；桌面端与终态圆片分层见 §23）
 
 - **引擎身份还原纯函数（新增 `mobile/src/components/xagentCardEngine.ts`）** —— `resolveXAgentCardEngine(toolName, agentType)` 只认 `toolName === 'xagent'`（原生子代理的 `agentType` 是角色 slug，绝不能被当引擎名），按 `ENGINE_SHORT_LABELS`（`@shared/types` ← 引擎 manifest 派生，不手抄清单）反查，**唯一命中**才返回 `EngineId`；命中 0（未知引擎 / 短名改名 / 大小写不同）或多个（两引擎短名撞车）返回 `undefined`。两侧空白按 `trim` 归一。
 - **卡头图标槽四态优先级（`mobile/src/components/TurnParts.tsx` 的 `TaskCard`）** —— `bodyLoading` spinner → 等待卡（`bgWait`）沙漏（在途翻转）→ `xagentEngine` 存在则 `<EngineIcon engine={xagentEngine} size={12} />` → 其余 Bot。圆片几何（24px 圆 / `ring` / `subagent-done-avatar` 柔绿）、`AgentOrbitRing` 星环公转与点击取回中的 spinner 替换全部沿用原判据，xagent 卡不特殊化。
 - **第二行徽标联动撤除** —— `legacyBadgeVisibility({ role: xagentEngine ? undefined : roleBadge, … })`：只有真正换到引擎字形时才撤掉引擎名文字徽标；认不出引擎时保持原样（Bot + `◇ Claude Code`），不出现「没图标也没文字」的身份真空。实例名 / 模型（含 `≈` 推断与漂移对账）/ 重试 / 执行态微标与 `metadataRow` 判据均不变。
-- **范围** —— 桌面端 `src/renderer/src/components/TaskCard.tsx` 仍是 Bot + 文字徽标，本次只动移动端；输入框上方后台任务行条（`BackgroundRailPill`）的标题文字（「Claude Code · reviewer · model」）属另一条呈现面，未动。
+- **范围（已由 §23 扩展）** —— 本次仅动移动端；桌面端 `src/renderer/src/components/TaskCard.tsx` 随后也在 §23 接上同一判据（真源已上收 `src/shared/xagentCardEngine.ts`），终态圆片改方案 A1 分层。输入框上方后台任务行条（`BackgroundRailPill`）的标题文字（「Claude Code · reviewer · model」）属另一条呈现面，未动。
 
 ### 22.2 关键文件
 
@@ -628,6 +628,40 @@
 ### 22.4 行为口诀
 
 **「引擎身份归图标槽，同一身份不在窄行复读；短名认不出或撞车就回落 —— 宁可少画一个图标，绝不画错引擎。」**
+
+## 23. 2026-12-05 收口：跨引擎子代理卡「引擎身份 + 终态分层」双端统一（方案 A1 · 契约 774）
+
+用户附桌面会话截图追问「xagent完成后，左侧图标也还是引擎图标？设计下？」—— §22 只把引擎字形接到移动端，桌面卡片仍是 Bot + `◇ Claude Code`；且引擎品牌标是多色的，与原生「完成柔绿底 / 失败红底」圆片正面冲突。给出四种方案（A1 无角标极简 / A2 右下微状态点 / B 完成后切回柔绿 Bot / C 沿用染底）对比取舍后，用户选定 **A1**。
+
+**判据：功能设计遗漏（收口）** —— 不是某处写错，而是「跨引擎卡的引擎身份放在哪、状态又怎么表达」从未被规划：身份只规划了「借角色文字徽标位」一条通道（§22 已换图标槽，但只覆盖移动端），状态呈现则整体复用原生子代理卡的「整片染底」口径（`.subagent-done-avatar` 柔绿底 / `bg-err/10` 红底）—— 那条口径只对单色线性 Bot 成立：`codex` / `kimi` / `dsh` 会被 `currentColor` 染成绿 / 红，而 `claude`（`--claude-brand`）、`omp`（粉紫渐变）、`pi`（三色）、`antigravity`（彩弧）、`opencode`（金属渐变）根本不吃 `currentColor`，直接套进染底圆片就是彩色标压绿底 / 红底的撞色，取消态也退不成中性灰。属「状态呈现只按单色 Bot 规划、未按品牌多色标规划」的功能设计遗漏收口，不是纯代码 bug。
+
+### 23.1 改法
+
+- **双端真源上收（新增 `src/shared/xagentCardEngine.ts`）** —— `resolveXAgentCardEngine(toolName, agentType)` 原样上收（判据不变：只认 `toolName === 'xagent'`，按 `ENGINE_SHORT_LABELS` 反查**唯一命中**，命中 0 / 多个返回 `undefined`）；新增 `resolveTaskCardAvatarPresentation({ active, terminalBadge, wait, xagentEngine })` 一次给出 `slotClass`（24px 圆片底色与描边）与 `iconClass`（字形附加类）。`mobile/src/components/xagentCardEngine.ts` 退化为纯转发、公开面一字不变（`XAGENT_TOOL_NAME` / `resolveXAgentCardEngine` / `resolveTaskCardAvatarPresentation` / `TaskCardAvatarPresentation`）。
+- **方案 A1 状态分层（圆片底 = 引擎身份，环 / 去饱和 = 状态）** —— 运行态 `ring-1 ring-accent/35 bg-accent/10 text-ink` + `AgentOrbitRing` 星环（彩色引擎不受 `text-ink` 影响）；`done` → `.xagent-done-avatar`（`var(--bg-hover)` 中性底 + `var(--ink-soft)` 前景 + `inset 0 0 0 1px color-mix(in srgb, var(--subagent-done) 35%, transparent)` 内嵌柔绿细环）；`failed` → `bg-bg-hover text-ink-soft ring-1 ring-inset ring-err/45`；`canceled` → `bg-bg-hover text-ink-faint` + 字形 `opacity-55 grayscale`；`unknown` / `none`（兜底 `bgFallbackSettled`、`detached`、回执、`proposed`）→ 纯中性、绝不亮绿环。右端终态文字（`✓ 已完成` / `Failed` / `Canceled`）与星环收敛判据一字未动。
+- **原生子代理 / 等待卡零变化** —— `wait` 为真或未识别引擎时返回原生表（`subagent-done-avatar` / `bg-err/10 text-err` / `bg-bg-hover text-ink-faint`），沙漏、柔绿底完成态与红底失败态全部保持改前行为。
+- **桌面端接线（`src/renderer/src/components/TaskCard.tsx`）** —— 引入 `EngineIcon` 与共享判据，卡头图标槽 `等待卡沙漏 → EngineIcon(12) → Bot`；可唯一识别引擎时类别徽标条件加 `!xagentEngine`，即 `◇ <引擎短名>` 不再占标题宽度。认不出引擎时回落 Bot + 文字徽标，不出现「没图标也没文字」的身份真空。
+- **双端样式入口** —— `src/renderer/src/styles/index.css` 与 `mobile/src/styles/index.css` 同步新增 `.xagent-done-avatar`（与 `.subagent-done-avatar` 相邻；后者语义不变，继续服务原生子代理完成态）。
+- **范围外未动** —— 输入框上方后台任务行条（`BackgroundRailPill`）的标题文字仍是「引擎短名 · 角色 · 模型」，属另一条呈现面。
+
+### 23.2 关键文件
+
+- 代码：`src/shared/xagentCardEngine.ts`（新）、`src/renderer/src/components/TaskCard.tsx`、`mobile/src/components/xagentCardEngine.ts`（薄转发）、`mobile/src/components/TurnParts.tsx`、`src/renderer/src/styles/index.css`、`mobile/src/styles/index.css`
+- 回归：`src/shared/xagentCardEngine.test.ts`（新）、`src/renderer/src/components/MessageItem.subagentBadge.test.tsx`、`mobile/src/components/TurnParts.taskCard.test.tsx`、`mobile/src/components/xagentCardEngine.test.ts`
+- 规范：`docs/agents/ui.md` 契约 774（跨引擎子代理卡引擎字形与终态圆片分层）；`docs/agents/mobile.md` 契约 770 同步注明判据真源上收
+
+### 23.3 验证与待实测
+
+- 定向 `npx vitest run` **9 文件 / 162 例全绿**：新增 `src/shared/xagentCardEngine.test.ts` 6 例（识别四出口 + A1 三组状态映射），桌面 `MessageItem.subagentBadge.test.tsx` 3 例（运行 / 完成字形与去徽标、失败红环与取消去饱和、诚实性边界），移动 `TurnParts.taskCard.test.tsx` 1 例 A1 状态用例 + `xagentCardEngine.test.ts` 1 例转发一致性；连同 `MessageItem.taskSummary` / `MessageItem.taskStats` / `TurnParts.taskProgress` / `TurnParts.taskCancel` / `taskCardViewModel` 一起跑。
+- 可失败性自检（契约 203）：把 `done` 槽改回 `subagent-done-avatar` → 三端对应用例立即转红；复原后全绿。
+- 末笔 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；改动 8 文件 `oxlint --type-aware` 0 warning / 0 error；按契约 417 **未跑全量**。
+- **待用户实测**：桌面与手机各开一条 Claude Code / Codex 的 XAgent 卡 → ① 运行中左圆片是目标引擎图标 + 星环、无 `◇ Claude Code`；② 完成后仍为引擎原色标 + 柔绿细内环，右端「✓ 已完成」；③ 失败态中性底 + 细红环 + 红字 `Failed`，取消态图标灰阶半透 + `Canceled`；④ 原生子代理（如 `Explore`）仍为 Bot + `🔍 Explore`，完成态仍是整片柔绿底。
+
+### 23.4 行为口诀
+
+**「图标槽只说身份，环与去饱和只说状态 —— 品牌多色标永远压在中性底上。」**
+
+**「身份判据只许一份、双端同源；认得唯一才换图标，认不出就回落 Bot。」**
 
 ---
 
