@@ -188,6 +188,15 @@ export function projectSystemItem(
   proj.compactionActive = false;
   if (proj.compactionCompletedIds.has(item.item_id)) return;
   proj.compactionCompletedIds.add(item.item_id);
+  // kimi-code 2.9.0 起，压缩失败（`full_compaction.cancel` 带 error）会在会话里落一条
+  // `outcome: 'failed'` + `error` 的 compaction item（2.8.1 只清状态、不落 item）。
+  // 失败 item 绝不能投影成 `compaction.completed` —— 那会把失败压缩显示成成功卡。
+  // 引擎自己在同一记录上必发 `compaction.cancelled`（cancelActive 两条都发），
+  // 这里同口径补投一次：已有卡片/合成回合时收成「引擎端取消」，已收过则幂等无副作用。
+  if (item.outcome === 'failed' || item.outcome === 'interrupted' || item.error !== undefined) {
+    ctx.emit('compaction.cancelled', {});
+    return;
+  }
   ctx.emit('compaction.completed', {
     result: {
       tokensBefore: numOf(item.tokens_before) ?? 0,

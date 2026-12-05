@@ -11,9 +11,9 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
+    "thinking.delta",
     "permission.request",
     "permission.resolved",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -39,6 +39,11 @@
       "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=135>",
+      "turnId": 1,
+      "type": "thinking.delta"
     },
     {
       "status": "in_progress",
@@ -94,11 +99,6 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=74>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
       "text": "<text:length=14>",
       "turnId": 1,
       "type": "text.delta"
@@ -110,13 +110,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 21120,
+        "cachedInputTokens": 20608,
         "contextMax": 1048576,
-        "contextUsed": 19989,
-        "inputTokens": 39744,
-        "outputTokens": 175,
-        "totalTokens": 39919,
-        "untimedOutputTokens": 175
+        "contextUsed": 19447,
+        "inputTokens": 38666,
+        "outputTokens": 188,
+        "totalTokens": 38854,
+        "untimedOutputTokens": 188
       }
     },
     {
@@ -178,6 +178,12 @@
       "turnId": 1
     },
     {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=135>",
+      "turnId": 1
+    },
+    {
       "answeredOptionId": "opt_0_0",
       "kind": "ask_user",
       "multiSelect": false,
@@ -197,12 +203,6 @@
         "opt_1_1",
         "skip"
       ],
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=74>",
       "turnId": 1
     },
     {
@@ -255,10 +255,11 @@
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 140,
+        "item.delta": 153,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,
@@ -281,6 +282,7 @@
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 4,
         "goal": 1,
         "interaction": 3,

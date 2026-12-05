@@ -635,6 +635,27 @@ describe('KapTranscriptIngress goal / retry / compaction / notice', () => {
     expect(h.events[1]?.payload.result).toEqual({ tokensBefore: 1000, tokensAfter: 400 });
   });
 
+  it('compaction 失败 item（2.9.0 outcome=failed + error）只补投 cancelled，绝不投影成 completed', () => {
+    const h = makeHarness();
+    h.ingress.onAgentFeedFrame(agentFeed({ compacting: true }));
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_sys', 1, { kind: 'system' })));
+    h.ingress.onConversationFrame(
+      itemFrame('item.ended', 't_sys', {
+        type: 'system',
+        item_id: 'cmp-failed-1',
+        kind: 'compaction',
+        trigger: 'manual',
+        status: 'ended',
+        outcome: 'failed',
+        created_at: NOW,
+        error: { code: 'compaction.failed', message: 'provider rejected the summary request' },
+      }),
+    );
+
+    expect(h.eventTypes()).toEqual(['compaction.started', 'compaction.cancelled']);
+    expect(h.events.some((e) => e.type === 'compaction.completed')).toBe(false);
+  });
+
   it('notice 分级：error 查 KAP_ERROR_META；warning 走 notice；info 忽略；子代理走 subagent.notice', () => {
     const h = makeHarness();
     h.ingress.onConversationFrame({

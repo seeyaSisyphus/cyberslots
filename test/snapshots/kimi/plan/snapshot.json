@@ -1,10 +1,10 @@
 {
   "description": "kimi plan: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.8.1",
+  "engineVersion": "2.9.0",
   "protocolGen": "kimi.kap.conv.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-30T14:49:01.986Z",
+  "recordedAt": "2026-12-05T12:13:33.792Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "kimi.kap.wire",
   "driverType": "adapter",

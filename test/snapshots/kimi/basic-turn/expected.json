@@ -44,10 +44,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 19700,
-        "inputTokens": 19696,
+        "contextUsed": 19147,
+        "inputTokens": 19143,
         "outputTokens": 4,
-        "totalTokens": 19700,
+        "totalTokens": 19147,
         "untimedOutputTokens": 4
       }
     },
@@ -99,6 +99,7 @@
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 3,
         "goal": 1,
         "item.delta": 2,
@@ -121,6 +122,7 @@
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 3,
         "goal": 1,
         "item.ended": 3,

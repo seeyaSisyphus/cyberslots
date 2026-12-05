@@ -52,12 +52,12 @@
       "type": "steer.confirmed"
     },
     {
-      "text": "<text:length=9767>",
+      "text": "<text:length=1111>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=2911>",
+      "text": "<text:length=6905>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -68,13 +68,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 19584,
+        "cachedInputTokens": 18944,
         "contextMax": 1048576,
-        "contextUsed": 22199,
-        "inputTokens": 19718,
-        "outputTokens": 2481,
-        "totalTokens": 22199,
-        "untimedOutputTokens": 2481
+        "contextUsed": 20721,
+        "inputTokens": 19166,
+        "outputTokens": 1555,
+        "totalTokens": 20721,
+        "untimedOutputTokens": 1555
       }
     },
     {
@@ -92,7 +92,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=2911>",
+      "text": "<text:length=6905>",
       "turnId": 2
     },
     {
@@ -111,13 +111,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=9767>",
+      "text": "<text:length=1111>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=2911>",
+      "text": "<text:length=6905>",
       "turnId": 2
     },
     {
@@ -143,9 +143,10 @@
       },
       "wsIn": {
         "agent": 5,
+        "config": 1,
         "context": 4,
         "goal": 1,
-        "item.delta": 2478,
+        "item.delta": 1552,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,
@@ -166,6 +167,7 @@
       },
       "wsIn": {
         "agent": 5,
+        "config": 1,
         "context": 4,
         "goal": 1,
         "item.ended": 4,

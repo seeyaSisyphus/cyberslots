@@ -1563,7 +1563,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -2074,6 +2074,92 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": true,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.9.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "388edd154e7ebb1a065e1a8d90ef98b4c553df1a8f14e076749fc5c1294f7389",
+      "recordedAt": "2026-12-05T12:15:46.407Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: kimi-code 2.8.1→2.9.0 的 wire 结构变化逐帧核对后只有三处、全部纯加性：(1) 全部 14 个场景 approval background basic-turn cancel compact edit plan question question-multi resume shell shell-error steer subagent 新增入站广播帧 in:ws:config（type/config/warnings/event_created_at），来自上游「连接时重放配置警告」；本端 KAP_GLOBAL_EVENT_CATALOG 已把 config 登记为 handled，onGlobalEvent 对带 warnings 且无 changedFields 的帧按 no-op 处理（kapWsClient.test.ts 已锚定不触发目录/skills/status 全量刷新），不产生卡片或用户可见变化。(2) in:ws:agent 新增 $.profile_revision（agentState 画像修订号），agent 帧在本端是 ignored 信封、无消费点。(3) in:ws:session 新增 $.session.environment_cwd，本端不读该字段。censusDiff.unclassifiedFrames 为空。 (basic-turn:209, edit:209, question:209, question-multi:209, cancel:209, approval:209, shell:209, shell-error:209, subagent:209, plan:209, resume:210, compact:209, background:209, steer:209)",
+        "accepted-review: 已逐场景审阅 staging expected diff（14 个场景全部 SEMANTIC_CHANGED）：approval background basic-turn cancel compact edit plan question question-multi resume shell shell-error steer subagent 的 wire.recorded/wire.replayed.wsIn 均只多出 config 键（即 2.9.0 连接期配置警告重放帧，本端 no-op，用户可见面无变化）；其余差异全部是模型侧非确定性：usage token 数与文本长度、item.delta 条数，以及 edit shell-error subagent question-multi resume 因模型多产出一段 reasoning item 造成的 events 序号位移（shell-error 的 repeat-2 复录与基线同形、仅 run1 多一段，证明是同版本内方差而非协议变化）、question 的 optionIds 由 4 变 3（AskUserQuestion 工具 schema 与模型 id deepseek/deepseek-flash 均未变，选项数由模型自选，2–4 个皆合法）。无新增或丢失的工具卡、提问卡、审批卡、子代理卡，无 stopReason 与后台台账语义变化。"
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "85624ecebf68356079ba60f9bd0e3bcf558dc40c8659731063fdc66e161e5a23"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T12:33:37.316Z",
+        "reason": "S1b-Delta（@moonshot-ai/kimi-code@2.8.1..2.9.0 源码与协议产物 diff）+ S1b-Reality（engine-capability-evidence --check 与 doctor --capability-audit）结论：本次新增触发信号仅为新增帧类型 config（连接期配置警告重放），另有 ui_preferences 广播、会话级 worktree 与 /meta 实验特性元数据等纯加性面；既有能力位无一被解锁：steerCancel（仍无按消息 id 撤销端点）、thinkingTier（仍无 thinking.update 发射点）、contextLostSignal、nativeInject、nativeSkillPrompt、builtinAgentSwitches、builtinAgentTakeovers、modelDocDetection、contextWindowPush 的 unsupported 理由经 tag diff 复核仍属实；subagentRoles 与 commandCatalog 仍为 emulated；subagent.stats 的 totalDurationMs 仍是 client-not-connected 延迟债（KAP 子代理 turn.ended.turn.duration_ms 已在 wire，本端未映射），本次不接入、维持 deferred。已解锁但本期暂缓接入并按真实机制留证：config.warnings 用户可见诊断、agentState.missing_model、kimi 会话级 worktree（与本端自有隔离工作区重叠）、WaitFor 工具改为按 surface 的 experimental 门控（本端不依赖回合内等待，background 场景仍为两回合自发续跑）。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 10,
+          "emulatedFaces": 2,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 1,
+          "deferredSubagentStats": 1,
+          "waivedParityFaces": 6,
+          "unrecordableScenarios": 0,
+          "total": 21
+        }
+      }
+    },
+    {
+      "engine": "kimi",
+      "version": "2.9.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "388edd154e7ebb1a065e1a8d90ef98b4c553df1a8f14e076749fc5c1294f7389",
+      "recordedAt": "2026-12-05T12:15:46.407Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "968a3f42d0aba6743fe6ecd40c9dce4baa05b05f4372506fe05f05908092ead3"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
     }

@@ -10,6 +10,7 @@
     "turn.started",
     "usage.update",
     "plan.update",
+    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -31,7 +32,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=16>",
+      "text": "<text:length=506>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=15>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -42,13 +48,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 19584,
+        "cachedInputTokens": 18944,
         "contextMax": 1048576,
-        "contextUsed": 19755,
-        "inputTokens": 19747,
-        "outputTokens": 8,
-        "totalTokens": 19755,
-        "untimedOutputTokens": 8
+        "contextUsed": 19347,
+        "inputTokens": 19194,
+        "outputTokens": 153,
+        "totalTokens": 19347,
+        "untimedOutputTokens": 153
       }
     },
     {
@@ -60,7 +66,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=16>",
+      "text": "<text:length=15>",
       "turnId": 1
     },
     {
@@ -72,9 +78,15 @@
   ],
   "remoteMessages": [
     {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=506>",
+      "turnId": 1
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=16>",
+      "text": "<text:length=15>",
       "turnId": 1
     },
     {
@@ -94,16 +106,17 @@
     "recorded": {
       "items": {
         "assistant_message": 3,
-        "reasoning": 2,
+        "reasoning": 3,
         "user_message": 2
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 3,
         "goal": 1,
-        "item.delta": 6,
+        "item.delta": 150,
         "item.ended": 3,
-        "item.started": 1,
+        "item.started": 2,
         "session": 3,
         "task.list": 1,
         "todo": 1,
@@ -116,15 +129,16 @@
     "replayed": {
       "items": {
         "assistant_message": 3,
-        "reasoning": 2,
+        "reasoning": 3,
         "user_message": 2
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 3,
         "goal": 1,
         "item.ended": 3,
-        "item.started": 1,
+        "item.started": 2,
         "session": 3,
         "task.list": 1,
         "todo": 1,

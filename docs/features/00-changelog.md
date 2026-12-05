@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-12-05 追加（kimi-code `2.9.0` 升级适配与观察期转正 —— 连接期 `config` 告警广播复核 · `ui_preferences` 全局帧登记 · 压缩失败 item 不再误投影为成功；14 场景真机取证后原子晋级并 `--graduate`，详见 [index.md](index.md) 同日条目与 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 末节）**：用户提出「kimi更新了适配」，随后要求「晋级」。现场 CLI 已升至 `2.9.0`，认证清单仍停在 `2.8.1`；按 `engine-upgrade` 完成协议产物对比、14 场景候选录制与真实适配器回放、Staging `expected.json` 语义审阅后，先以 `probation` 写入 2.9.0，再复用已认证 live 证据完成同版本 `--graduate` 转正。
+> - **① 判据：版本兼容维护 + 新协议面补齐** —— 2.9.0 新增连接期 `config` 告警重放、`ui_preferences` 全局广播、`agent.profile_revision`、`session.environment_cwd`、压缩失败 item 的 `outcome/error` 等面；`config` 告警帧在既有 handled 分支已按 no-op 处理，本轮补齐未登记的 `ui_preferences`，并修正失败压缩 item 被误投影为成功压缩的兼容失明。
+> - **② 适配** —— `src/main/engine/kimi/dialect.ts` 在全局事件目录与 WS 信封目录登记 `ui_preferences` 为 ignored；`kapTranscriptItemProjector.ts` 对 `outcome: failed/interrupted` 或带 `error` 的 compaction item 改投 `compaction.cancelled`，`kapTranscriptTypes.ts` 补 `error` 字段，新增方言与 ingress 回归用例。
+> - **③ 晋级** —— 14 个正式场景均为 `2.9.0` / `probe`，真实 `KimiKapAdapter` 回放全部 `drive=ok`、未分类帧为空；先入 `probation` 并归档 2.8.1，再以与 live 逐字节一致的证据 `--graduate`，台账 `2.9.0 live(certified)`、认证清单 `kimi=['2.9.0']`、观察期清单移除 kimi；`evidenceSha256=388edd15…`，同版本归档在 `test/snapshots/_archive/kimi/2.9.0/`。
+> - **④ 验证与待实测** —— `engineCertification.snapshots` **25/25**、kimi replay **50/50**、`typecheck` exit 0、`verify:artifacts` 通过；`engine-upgrade` 聚合 17/19，kimi decoder / replay / smoke / invariants 通过，红项为既有提交 `ff40290a` 的 G3 缺口与一次 antigravity 并发抖动（单跑通过），非本对话改动。`scope:check` kimi 越界 0，按契约 417 **未跑全量**。**待用户实测**：失败压缩应显示取消/未执行卡而非成功卡；`config` / `ui_preferences` 帧不应产生兼容齿轮黄点或一次性 Toast。
+> - **⑤ 行为口诀** —— **「失败压缩不能借成功卡收尾；新广播先登记再做语义判断，未知帧才不会冒充兼容告警」**。
+>
+> 最后更新：2026-12-05（**kimi-code `2.9.0` 升级适配与观察期转正** —— 复核 `config` 告警重放，登记 `ui_preferences`，失败/中断 compaction item 改投 cancelled 并补 `error` 类型；14 场景真机取证、probation 后复用 live 证据 `--graduate`，台账 sha 与认证清单一致；定向 25 + 50 例全绿、`typecheck` 四段 exit 0、`verify:artifacts` 通过；按契约 417 未跑全量，真机**待用户实测**）
+
 > 🆕 **2026-12-05 追加（pi `1.7.0` → `1.8.0` 对接与认证转正 —— RPC wire 逐字节不变 · 11 场景零结构差异 · MCP published schema 真机回归 · 观察期转正，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同名小节）**：用户先要求「pi 更新了做适配」，完成 1.8.0 真机取证后又要求「晋级」。
 > - **判据与改法** —— `packages/coding-agent/src/modes/rpc/` 的 `jsonl.ts` / `rpc-client.ts` / `rpc-mode.ts` / `rpc-types.ts` 在 `v1.7.0..v1.8.0` 逐字节相同，适配器消费的 wire 面未变，故 `PiAdapter` / 解码器 / 方言层零改动。1.8.0 的 MCP 配置改走 published `mcp.schema.json`，用真实 pi + 本程序注入扩展探针确认 `exposure:'direct'` + `timeout` 仍被接受，stdio server 完成 `initialize` / `tools/list`，无 `extension_error`。
 > - **取证与晋级** —— 11 场景真机重录全部 `drive=ok`；`capability-probe` 按基线 `--effort low` 复录两遍方差 0，补录 `compact` / `resume` 后 wire 结构差异 `0/0/0/0`、帧普查零新增/消失/未分类。`--promote --write` 先入观察期，随后 `--from` 零重录执行 `--promote --graduate --write`：11 场景 `PASS`、staging expected 全 `CLEAN`，台账 `pi@1.8.0 certified` 且 `anomalies: []`，认证清单 `pi: ['1.8.0']`、观察期移除，1.7.0 归档；S1b 复查无能力解锁。

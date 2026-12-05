@@ -102,6 +102,7 @@ export const KAP_GLOBAL_EVENT_CATALOG = defineDialectCatalog({
     'event.di.unit_changed': 'internal DI unit lifecycle telemetry',
     workspace: 'KAP 1.0 workspace registry lifecycle telemetry has no session effect',
     'event.host.changed': 'KAP 1.0 remote SSH host registry telemetry has no session effect',
+    ui_preferences: 'KAP 1.0 UI 偏好广播（引擎自家桌面/Web 客户端的界面偏好），本端无对应设置面',
   },
 });
 
@@ -150,5 +151,6 @@ export const KAP_WS_ENVELOPE_CATALOG = defineDialectCatalog({
     config: 'KAP 1.0 config change/warning broadcast envelope',
     'event.capability.changed': 'capability advertisement broadcast envelope',
     'event.host.changed': 'remote SSH host registry broadcast envelope',
+    ui_preferences: 'KAP 1.0 UI 偏好广播信封（引擎桌面/Web 客户端界面偏好），本端无消费点',
   },
 });

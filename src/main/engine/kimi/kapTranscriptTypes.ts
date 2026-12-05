@@ -171,6 +171,8 @@ export interface ConversationCompactionItem extends ConversationItemBase {
   tokens_after?: number;
   compacted_count?: number;
   summary?: string;
+  /** 2.9.0 起压缩失败（`full_compaction.cancel` 带 error）会在 item 上带失败原因。 */
+  error?: ConversationErrorInfo;
 }
 
 export interface ConversationForkBoundaryItem extends ConversationItemBase {

@@ -1,0 +1,119 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "cancelled",
+      "turnId": 1,
+      "type": "turn.ended"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "cancelled",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "turn_end",
+      "stopReason": "cancelled",
+      "turnId": 1
+    }
+  ],
+  "rest": [
+    {
+      "body": {},
+      "method": "POST",
+      "path": "/api/v1/sessions/<sessionId>/prompts/<promptId>:abort"
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts/<promptId>:abort": 1
+    },
+    "recorded": {
+      "items": {
+        "reasoning": 1,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "config": 1,
+        "context": 3,
+        "goal": 1,
+        "item.ended": 1,
+        "item.removed": 1,
+        "item.started": 1,
+        "session": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 1,
+        "turns": 1
+      }
+    },
+    "replayed": {
+      "items": {
+        "reasoning": 1,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "config": 1,
+        "context": 3,
+        "goal": 1,
+        "item.ended": 1,
+        "item.removed": 1,
+        "item.started": 1,
+        "session": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 1,
+        "turns": 1
+      }
+    }
+  }
+}

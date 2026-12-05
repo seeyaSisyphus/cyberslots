@@ -40,6 +40,16 @@ describe('kimi dialect catalogs and wire classification', () => {
     ]);
   });
 
+  it('登记 kimi-code 2.9.0 新增的 ui_preferences 全局广播（未知帧会误报兼容告警）', () => {
+    expect(KAP_GLOBAL_EVENT_CATALOG.isIgnored('ui_preferences')).toBe(true);
+    expect(KAP_WS_ENVELOPE_CATALOG.isIgnored('ui_preferences')).toBe(true);
+    const decoded = decodeKimiWireResult(
+      { type: 'ui_preferences', revision: 3, changed: { theme: 'dark' } },
+      { turnId: 1 },
+    );
+    expect(decoded.issues).toEqual([]);
+  });
+
   it('classifies KAP 1.0 (2.7.0) context, session, invalidated, config, and host telemetry cleanly', () => {
     expect(KAP_GLOBAL_EVENT_CATALOG.isHandled('invalidated')).toBe(true);
     expect(KAP_GLOBAL_EVENT_CATALOG.isHandled('config')).toBe(true);

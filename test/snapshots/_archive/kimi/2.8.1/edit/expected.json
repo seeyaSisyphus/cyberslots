@@ -1,0 +1,196 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "tool.upsert",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "Write",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "in_progress",
+      "toolKind": "edit",
+      "toolName": "Write",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "text": "<text:length=108>",
+      "toolKind": "edit",
+      "toolName": "Write",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=102>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 21120,
+        "contextMax": 1048576,
+        "contextUsed": 19906,
+        "inputTokens": 39603,
+        "outputTokens": 113,
+        "totalTokens": 39716,
+        "untimedOutputTokens": 113
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "text": "<text:length=108>",
+      "toolKind": "edit",
+      "toolName": "Write",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=102>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=108>",
+      "kind": "tool_call",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "toolKind": "edit",
+      "toolName": "Write",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=102>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 2,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 4,
+        "goal": 1,
+        "item.delta": 71,
+        "item.ended": 5,
+        "item.started": 2,
+        "item.updated": 2,
+        "session": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1
+      }
+    },
+    "replayed": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 2,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 4,
+        "goal": 1,
+        "item.ended": 5,
+        "item.started": 2,
+        "item.updated": 2,
+        "session": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1
+      }
+    }
+  }
+}

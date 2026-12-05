@@ -78,6 +78,7 @@
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 3,
         "goal": 1,
         "item.ended": 1,
@@ -99,6 +100,7 @@
       },
       "wsIn": {
         "agent": 3,
+        "config": 1,
         "context": 3,
         "goal": 1,
         "item.ended": 1,
