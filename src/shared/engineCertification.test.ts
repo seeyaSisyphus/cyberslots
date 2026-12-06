@@ -25,7 +25,7 @@ describe('引擎版本认证清单', () => {
     expect(isVersionCertified('claude', undefined)).toBe(false);
     // 有清单（即使为空）≠ 未建立体系：闸门必须仍然生效。
     expect(certifiedVersionList('claude')).toEqual(['2.1.331']);
-    expect(certifiedVersionList('kimi')).toEqual(['2.8.1']);
+    expect(certifiedVersionList('kimi')).toEqual(['2.9.0']);
     expect(certifiedVersionList('omp')).toEqual([]);
     expect(certifiedVersionList('omp')).not.toBeUndefined();
     // 「未建立认证体系」的对照：**8 个引擎现在全部已建体系**（opencode / pi 已建体系），
@@ -52,11 +52,11 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     // 现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('dsh', '0.2.2-rc.5')).toBe('certified');
     expect(certifiedState('claude', '2.1.331')).toBe('certified');
-    // omp 19.4.0 已晋级观察期（certified=[]、probation=['19.4.0']），与 opencode/antigravity 口径一致。
+    // omp 19.4.4 已晋级观察期（certified=[]、probation=['19.4.4']），与 opencode/antigravity 口径一致。
     expect(certifiedVersionList('omp')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.4.0']);
-    expect(certificationStatusFor('omp', '19.4.0')).toBe('probation');
-    expect(certifiedState('omp', '19.4.0')).toBe('uncertified');
+    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.4.4']);
+    expect(certificationStatusFor('omp', '19.4.4')).toBe('probation');
+    expect(certifiedState('omp', '19.4.4')).toBe('uncertified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');
   });

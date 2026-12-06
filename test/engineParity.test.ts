@@ -739,6 +739,10 @@ describe('engineParity 门禁接线（ci-static + npm 入口）', () => {
 describe('engineEffortsFor 门面委托', () => {
   it('SessionManager 统一委托 providers 注册表，不用调用点对象键冒充注册项', () => {
     const src = readFileSync(join(process.cwd(), 'src/main/engine/SessionManager.ts'), 'utf8');
-    expect(src).toMatch(/async engineEffortsFor[\s\S]*?return resolveEngineEffortsFor\(engine, modelId, \{ opencode: this\.opencodeHost, dsh: this\.dshCatalog/);
+    // 委托形状断言：容忍 prettier 折行/缩进（`{\n  opencode: ...` 与单行同义），
+    // 但注册表键与来源必须仍是 opencode / dsh 两个真实 host，不许改成调用点自造对象。
+    expect(src).toMatch(
+      /async engineEffortsFor[\s\S]*?return resolveEngineEffortsFor\(engine, modelId, \{\s*opencode: this\.opencodeHost,\s*dsh: this\.dshCatalog/,
+    );
   });
 });
