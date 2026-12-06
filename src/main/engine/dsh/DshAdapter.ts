@@ -99,6 +99,13 @@ import { DshSubagentBackground } from './DshSubagentBackground';
 import { DshRailTasks } from './dshRailTasks';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { dshHome } from './resolveDsh';
+import {
+  createDshFreshSession,
+  createDshReplacementSession,
+  formatDshCreateSessionError,
+  type DshSessionCreateHost,
+  type DshSessionCreateResult,
+} from './dshSessionCreate';
 import { probeDshSession } from './dshSessionProbe';
 import { parseJsonObject } from './dshFileEdit';
 import {
@@ -151,11 +158,9 @@ import {
   commandsExecuteArgs,
   dshRpc,
   parseCommandExecution,
-  parseSessionCreated,
   parseSessionForked,
   parseSubagentDetail,
   sessionCancelArgs,
-  sessionCreateArgs,
   sessionForkArgs,
   sessionProjectionsArgs,
   sessionPromptArgs,
@@ -548,11 +553,11 @@ export class DshAdapter
     // `session/projections` 是存在性探针；探针失败绝不降级为 create（那会把
     // “读不到状态”误判成“会话不存在”，继而静默丢上下文）。
     const resumeId = this.opts.resumeSessionId;
-    let sid: string;
+    let created: DshSessionCreateResult;
     if (resumeId) {
       if (await this.sessionExists(resumeId)) {
         log.info('dsh', 'resume target exists — reusing without session/create', { sessionId: resumeId });
-        sid = resumeId;
+        created = { sid: resumeId };
       } else {
         // 恢复目标确实不存在（宿主数据目录已换等）：必须换一个**全新 id**。
         // 若仍拿旧 id create，SessionManager 会看到 prior === new 而误以为恢复成功，
@@ -566,16 +571,16 @@ export class DshAdapter
           );
         }
         log.warn('dsh', 'resume target missing — creating a fresh session id', { staleSessionId: resumeId });
-        sid = await this.createReplacementSession(true);
+        created = await this.createReplacementSessionOutcome(true);
       }
     } else {
       // 全新会话（无 resume 目标）：此时才允许 create。注意这里**不能**先探针再复用：
       // SessionManager 在 cwd 绑定的会话目录变化时会主动不传 resumeSessionId，目的正是
       // 要求新开一个引擎会话；若探到旧 id 仍存在就复用，会把会话拉回旧 cwd。
-      sid = await this.createFreshSession(this.opts.sessionId, true);
+      created = await this.createFreshSessionOutcome(this.opts.sessionId, true);
     }
-    if (!sid) throw new Error(L('dsh 建会话失败', 'dsh session creation failed'));
-    this.sessionID = sid;
+    if (!created.sid) throw formatDshCreateSessionError(resumeId ? 'resume' : 'fresh', created);
+    this.sessionID = created.sid;
     this.subscribe();
     // 首订建立即广播归零：清掉 SessionManager 镜像里上一代适配器的残留计数
     //（本实例账本计数为零，但镜像只认事件流、不认实例更替）。同代 follow 重连
@@ -1115,8 +1120,9 @@ export class DshAdapter
     // 确实不存在才换全新 id，并显式告知 SessionManager“引擎侧历史已丢、需补种”。
     const previousSessionId = this.sessionID;
     if (!(await this.sessionExists(previousSessionId))) {
-      const sid = await this.createReplacementSession(true);
-      if (!sid) throw new Error(L('dsh 会话恢复失败且无法新建替代会话', 'dsh session resume failed and no replacement session could be created'));
+      const created = await this.createReplacementSessionOutcome(true);
+      if (!created.sid) throw formatDshCreateSessionError('resume', created);
+      const sid = created.sid;
       this.sessionID = sid;
       log.warn('dsh', 'session disappeared across server generations — created a fresh session with seeded history pending', {
         staleSessionId: previousSessionId,
@@ -1614,17 +1620,17 @@ export class DshAdapter
    * 生成一个新 id，导致引擎侧上下文静默丢失、上层却看不到 id 变化。
    */
   private async sessionExists(sessionId: string): Promise<boolean> {
-    const conn = this.host.conn();
-    if (!conn) {
+    if (!this.host.conn()) {
       throw new Error(L('dsh 未连接，无法确认会话状态；本次未新建会话', 'dsh is not connected, so the session state cannot be verified; no session was created'));
     }
     // 探针 + 存量砖化自愈 + 重试 + 恢复备份是一条完整事务（见 dshSessionProbe）。
     const result = await probeDshSession({
-      conn,
+      conn: () => this.host.conn(),
       sessionId,
       home: this.opts.dshHome ?? dshHome(),
       cwd: this.opts.cwd,
-      timeoutMs: DSH_CONTROL_TIMEOUT_MS,
+      timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+      isDisposed: () => this.disposed,
     });
     if (result.kind === 'exists') return true;
     if (result.kind === 'missing') return false;
@@ -1636,67 +1642,45 @@ export class DshAdapter
     throw new Error(result.message);
   }
 
-  /**
-   * 只用于**全新会话**路径的 create + conflict 兜底。
-   *
-   * 恢复既有会话绝不能走这里：DSH 的 session/create 对已启动会话会 mint 一个新 id，
-   * 既有上下文不会续接。恢复路径必须是 `sessionExists → follow+prompt`。
-   * create 返回不同 id 时如实留痕并采用服务端值：这是全新会话的竞态结果，不是恢复降级。
-   */
+  private sessionCreateHost(): DshSessionCreateHost {
+    return {
+      conn: () => this.host.conn(),
+      isDisposed: () => this.disposed,
+      cwd: this.opts.cwd,
+      timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+      getAgentPreset: () => this.opts.agentPreset,
+      clearAgentPreset: () => {
+        // 就地清当前实例的 preset：否则本实例每次 server 换代（ensureLive）都会
+        // 重发失效值 → 再撞 → 再降级，每代重复双 RPC + 告警，直至会话重开。
+        this.opts.agentPreset = undefined;
+      },
+      applyResolvedPreset: (agentPreset) => {
+        // 用响应里服务端已解析的 preset 回写（agentPreset 投影 init 自会话 header，
+        // 故该值即实跑值；web profile 恒装 roster，正常拓扑下必有值）。
+        if (agentPreset !== this.opts.agentPreset) {
+          this.opts.agentPreset = agentPreset;
+          this.kernel.applyIntent(decodeDshSessionMetaFrame({ agentPreset }));
+        }
+      },
+    };
+  }
+
+  private createFreshSessionOutcome(sessionId: string, withPreset: boolean): Promise<DshSessionCreateResult> {
+    return createDshFreshSession(this.sessionCreateHost(), sessionId, withPreset);
+  }
+
+  private createReplacementSessionOutcome(withPreset: boolean): Promise<DshSessionCreateResult> {
+    return createDshReplacementSession(this.sessionCreateHost(), withPreset);
+  }
+
+  /** 测试 seam 入口：保持返回 string 口径不变，事务细节收口在 dshSessionCreate。 */
   private async createFreshSession(sessionId: string, withPreset: boolean): Promise<string> {
-    const first = await this.createSessionOnce(sessionId, withPreset);
-    if (first.sid) {
-      if (first.sid !== sessionId) {
-        log.warn('dsh', 'session/create returned a different id for a fresh session — adopting server id', { sessionId, createdId: first.sid });
-      }
-      return first.sid;
-    }
-    if (!first.conflict) return '';
-    // 竞态下 id 在 create 前被别处绑定到另一 cwd：与旧行为一致，换新 id 重建。
-    log.warn('dsh', 'session/create id already bound to another cwd — recreating with a fresh id', { sessionId });
-    return (await this.createSessionOnce(randomUUID(), withPreset)).sid;
+    return (await this.createFreshSessionOutcome(sessionId, withPreset)).sid;
   }
 
-  /** 恢复目标确认不存在后，新建一个**不同 id** 的替代会话。
-   *  新 id 是给 SessionManager 的降级信号（prior !== new → 触发本地历史补种）。 */
+  /** 测试 seam 入口：恢复目标确认不存在后新建替代会话。 */
   private async createReplacementSession(withPreset: boolean): Promise<string> {
-    return (await this.createSessionOnce(randomUUID(), withPreset)).sid;
-  }
-
-  private async createSessionOnce(sessionId: string, withPreset: boolean): Promise<{ sid: string; conflict: boolean }> {
-    const conn = this.host.conn();
-    if (!conn) return { sid: '', conflict: false };
-    let call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? this.opts.agentPreset : undefined }), DSH_CONTROL_TIMEOUT_MS);
-    // 两类 preset 拒绝都降级为「不带 preset 重建」：
-    //   · conflict —— 既有会话记着别的 preset，不带即收养（dsh 侧 requested===undefined 恒放行）；
-    //   · not-found —— preset 值失效（settings 手编错值 / 自定义 preset 被删 / dsh 降级）。
-    //     不兜底则所有新 dsh 会话都建不出来（落入下方通用失败分支）。
-    if (!call.ok && 'error' in call && (call.error.code === 'agent-preset/conflict' || call.error.code === 'agent-preset/not-found')) {
-      log.warn('dsh', 'session/create preset rejected — retrying without preset', { sessionId, code: call.error.code });
-      // 就地清当前实例的 preset：否则本实例每次 server 换代（ensureLive）都会
-      // 重发失效值 → 再撞 → 再降级，每代重复双 RPC + 告警，直至会话重开。
-      this.opts.agentPreset = undefined;
-      call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
-    }
-    if (!call.ok) {
-      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      log.warn('dsh', 'session/create failed', { sessionId, message });
-      return { sid: '', conflict: 'error' in call && call.error.code === 'session/conflict' };
-    }
-    const created = parseSessionCreated(call.value);
-    if (!created) {
-      compatAudit.record('dsh', 'parse-error', 'session/create:value', call.value);
-      return { sid: '', conflict: false };
-    }
-    // 用响应里**服务端已解析**的 preset 回写（agentPreset 投影 init 自会话 header，
-    // 故该值即实跑值；web profile 恒装 roster，正常拓扑下必有值）。
-    // 这一步同时自愈三条路径：未配置用户的 fork（header 曾被 codec 的 minimal
-    // 兜底钉住）、上面的降级重建、以及升级前建的 legacy 会话（首次建连即回填）。
-    if (created.agentPreset !== this.opts.agentPreset) {
-      this.opts.agentPreset = created.agentPreset;
-      this.kernel.applyIntent(decodeDshSessionMetaFrame({ agentPreset: created.agentPreset }));
-    }
-    return { sid: created.sessionId, conflict: false };
+    return (await this.createReplacementSessionOutcome(withPreset)).sid;
   }
 
   /** 权限档断言：/permission <preset> 经 Typert commands/execute 下发。 */
@@ -1893,6 +1877,9 @@ export class DshAdapter
 // 冷编译首跑），否则外层先杀导致「刚编译完就被重启」。
 const DSH_START_DEADLINE_MS = 90_000;
 const DSH_CONTROL_TIMEOUT_MS = 15_000;
+// 会话创建与存在性探针会触发 dsh 遍历全工作区会话目录（findLog），在冷唤醒或
+// 重 I/O 期间单次实测可超 15s；放宽至 30s 且允许 1 次幂等超时重试（最多 60s < 90s）。
+const DSH_SESSION_LIFECYCLE_TIMEOUT_MS = 30_000;
 /** 撤回时等待 `agent/inbox/spliced` 回填 engineItemId 的上限：prompt 回执与插入帧
  *  在实测里相邻到达（同一 agent 循环），1.5s 足够覆盖事件流抖动；超时按 unknown
  *  返回（不猜「已消费」）。 */

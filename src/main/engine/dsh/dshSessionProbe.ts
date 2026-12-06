@@ -17,7 +17,8 @@ import { log } from '../../log/logger';
 import { repairDshSessionHead, restoreDshSessionHeadRepair, type DshHeadRepairResult } from './dshRepair';
 import {
   SESSION_PROJECTIONS_ENDPOINT,
-  dshRpc,
+  dshRpcFailureDetail,
+  dshRpcWithTimeoutRetry,
   parseProjectionsResult,
   sessionProjectionsArgs,
   type DshConnection,
@@ -39,7 +40,7 @@ export type DshSessionProbeResult =
 /** 一次探针失败的统一文案（transport / 业务错误同形）。 */
 function rpcDetail(call: DshRpcCall): string {
   if (call.ok) return 'ok';
-  return 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+  return dshRpcFailureDetail(call);
 }
 
 /** session-controller 把 `SESSION_QUERY_CORRUPT_SESSION` 包成 `gateway/internal`；
@@ -58,21 +59,33 @@ function lookupFailed(detail: string): string {
 
 /**
  * 探测一个 dsh 会话是否存在；命中已知的「缺受保护 system 头」砖化时先自愈再重试。
+ * 遇到请求超时且未中止时自动幂等重试一次，避免冷唤醒/重 I/O 瞬时抖动阻塞恢复。
  *
  * @returns `exists` / `missing` / `malformed` / `error` 四态。`error` 的 `message`
  *   已本地化，调用方直接抛；`detail` 供 compatAudit 记账。
  */
 export async function probeDshSession(opts: {
-  conn: DshConnection;
+  conn: DshConnection | (() => DshConnection | undefined);
   sessionId: string;
   home: string;
   cwd: string;
   timeoutMs: number;
+  isDisposed?: () => boolean;
 }): Promise<DshSessionProbeResult> {
-  const { conn, sessionId, home, cwd, timeoutMs } = opts;
+  const { conn, sessionId, home, cwd, timeoutMs, isDisposed } = opts;
+  const resolveConn = typeof conn === 'function' ? conn : () => conn;
   const probe = async (): Promise<DshRpcCall> => {
     try {
-      return await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(sessionId), timeoutMs);
+      const call = await dshRpcWithTimeoutRetry({
+        conn: resolveConn,
+        endpoint: SESSION_PROJECTIONS_ENDPOINT,
+        args: sessionProjectionsArgs(sessionId),
+        timeoutMs,
+        isAborted: isDisposed,
+        onTimeoutRetry: (message) =>
+          log.warn('dsh', 'session/projections timed out — retrying once', { sessionId, timeoutMs, message }),
+      });
+      return call ?? { ok: false, transport: L('dsh 未连接', 'dsh is not connected') };
     } catch (err) {
       return { ok: false, transport: err instanceof Error ? err.message : String(err) };
     }

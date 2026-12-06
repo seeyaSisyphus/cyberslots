@@ -195,4 +195,100 @@ describe('DshAdapter · 恢复已有 DSH 会话', () => {
     expect(internals.routed).toBeUndefined();
     expect(events.filter((e) => e.type === 'models.update' && e.current === target)).toEqual([]);
   });
+
+  it('★ ensureLive 替代会话连续超时时上抛超时原因（同一替代 id 重试一次）', async () => {
+    const existingIds = new Set(['engine-old']);
+    stubFetch({ existingIds });
+    const { adapter, serverGen } = makeAdapter({ resumeSessionId: 'engine-old' });
+    await adapter.start();
+
+    existingIds.delete('engine-old');
+    serverGen.value = 2;
+
+    const createIds: string[] = [];
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as {
+        rpcId: string;
+        method: string;
+        payload: { args: Record<string, unknown> };
+      };
+      if (req.method === 'session/projections') {
+        return ok(req, null);
+      }
+      if (req.method === 'session/create') {
+        const request = req.payload.args.request as { sessionId: string };
+        createIds.push(request.sessionId);
+        throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+      }
+      return ok(req, {});
+    });
+
+    await expect(dshAdapterSeam(adapter).ensureLive()).rejects.toThrow(
+      /(dsh 会话恢复失败且新建替代会话超时（请重试）：|dsh session resume failed and creating a replacement session timed out \(please retry\): )The operation was aborted due to timeout/,
+    );
+    expect(createIds).toHaveLength(2);
+    expect(createIds[1]).toBe(createIds[0]);
+  });
+
+  it('★ ensureLive 替代会话遭遇非超时业务错误时不重试，且错误信息包含底层原因', async () => {
+    const existingIds = new Set(['engine-old']);
+    stubFetch({ existingIds });
+    const { adapter, serverGen } = makeAdapter({ resumeSessionId: 'engine-old' });
+    await adapter.start();
+
+    existingIds.delete('engine-old');
+    serverGen.value = 2;
+
+    let createAttempts = 0;
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as {
+        rpcId: string;
+        method: string;
+      };
+      if (req.method === 'session/projections') {
+        return ok(req, null);
+      }
+      if (req.method === 'session/create') {
+        createAttempts += 1;
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: req.rpcId,
+          result: { ok: false, error: { code: 'io/disk-full', message: 'no space left' } },
+        }), { status: 200 });
+      }
+      return ok(req, {});
+    });
+
+    await expect(dshAdapterSeam(adapter).ensureLive()).rejects.toThrow(
+      /(dsh 会话恢复失败且无法新建替代会话：|dsh session resume failed and no replacement session could be created: ).*io\/disk-full: no space left/,
+    );
+    expect(createAttempts).toBe(1);
+  });
+
+  it('★ start 恢复目标缺失且新建替代会话失败时，抛出恢复失败详情', async () => {
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as {
+        rpcId: string;
+        method: string;
+      };
+      if (req.method === 'session/projections') return ok(req, null);
+      if (req.method === 'session/create') {
+        return new Response(JSON.stringify({
+          type: 'server-response',
+          rpcId: req.rpcId,
+          result: { ok: false, error: { code: 'internal', message: 'create failed' } },
+        }), { status: 200 });
+      }
+      if (req.method === 'session/modelCatalog') return ok(req, { groups: [] });
+      if (req.method === 'agentPresets/list') return ok(req, { presets: [{ id: 'standard' }] });
+      if (req.method === 'commands/list') return ok(req, []);
+      if (req.method === 'pluginManager/listBundles') return ok(req, []);
+      return ok(req, {});
+    });
+    const { adapter } = makeAdapter({ resumeSessionId: 'engine-gone' });
+
+    await expect(adapter.start()).rejects.toThrow(
+      /(dsh 会话恢复失败且无法新建替代会话：|dsh session resume failed and no replacement session could be created: ).*internal: create failed/,
+    );
+  });
 });

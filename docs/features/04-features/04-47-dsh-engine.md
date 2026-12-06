@@ -305,4 +305,16 @@
 
 > 行为口诀：**「没装就别拉 —— 先证可定位，再谈版本闸；靠子进程 127 事后报错等于把『未安装』写成台账故障」**。
 
+## 建会话超时容错与失败详情透传（2026-12-06，功能设计遗漏补齐）
+
+**背景与判据**：用户附错误卡截图问「为何新建对话失败」——错误卡只显示 `dsh 建会话失败` / `engine.startup`。回查主进程日志：从 Antigravity fork 到 dsh 后 `session/create` 在 15s 被 `AbortSignal.timeout` 中止（`The operation was aborted due to timeout`），但 dsh 后台约 7.5s 后才真正落盘建好同名空会话；用户重发 `/doc-and-commit` 时直接复用成功。根因是 DSH 的 `session/create` 与 `session/projections` 会在 `ApiSessionAgentController.claim` / `findLog` 中顺序扫描 `~/.dsh/sessions` 下全部工作区目录（本机 347 个工作区 / 1.3 GiB），冷唤醒 / 重 I/O / Swap 压力下单次可超 15s；而适配器沿用通用控制面 `DSH_CONTROL_TIMEOUT_MS = 15_000`，且无重试、无原因透传。属「长耗时生命周期操作未规划独立超时预算与幂等重试」的功能设计遗漏。
+
+- **① 协议层超时识别（`src/main/engine/dsh/protocol.ts`）** —— `DshRpcCall` transport 分支新增 `timedOut?: true`；`dshRpc` 在捕获 `TimeoutError` / `aborted due to timeout` 文案或收到 HTTP `504` 时打标；新增 `isDshRpcTimeout` / `dshRpcFailureDetail`，并提供 `dshRpcWithTimeoutRetry`：首轮超时且 `isAborted?.()` 未置位时按最新连接重试 1 次，非超时错误与业务错误不重试。
+- **② 建会话事务收口（`src/main/engine/dsh/dshSessionCreate.ts` 新增）** —— `createDshFreshSession` / `createDshReplacementSession` / `formatDshCreateSessionError`：超时重试保持**同一 `sessionId`**（替代会话保持同一新 UUID，防止服务端串行化下分裂孤儿会话）；保留既有 `agent-preset/conflict|not-found` 无 preset 降级、`session/conflict` 换 UUID 重建与响应 preset 实值回写；结果带 `detail` / `timedOut`，按全新 / 恢复两路径输出「dsh 建会话失败（请求超时，请重试）：<详情>」或「dsh 建会话失败：<详情>」。
+- **③ 探针与适配器接线（`src/main/engine/dsh/dshSessionProbe.ts` / `DshAdapter.ts`）** —— `probeDshSession` 支持动态连接与 `isDisposed`，改走 `dshRpcWithTimeoutRetry`（仍坚持「探测失败绝不降级 `session/create`」）；`DshAdapter` 新增 `DSH_SESSION_LIFECYCLE_TIMEOUT_MS = 30_000`（单次 30s、最多重试 1 次共 60s，仍在 `DSH_START_DEADLINE_MS = 90_000` 内），`sessionExists` 与 `sessionCreateHost` 统一使用；`startInner` / `ensureLive` 改抛带详情错误，`createFreshSession` / `createReplacementSession` 测试 seam 签名不变。
+- **④ 回归锚点与验证** —— `DshAdapter.createSession.test.ts` 新增 7 例（30s 预算、TimeoutError / HTTP 504 同 id 重试成功、连续两次超时返回空串并透传、非超时业务错误不重试、未连接详情、dispose 阻断第二次重试、sessionExists 重试与绝不 create）；`DshAdapter.resume.test.ts` 新增 3 例（`ensureLive` 替代会话超时 / 非超时错误 / `start` 恢复失败详情）。定向 `npx vitest run` **7 文件 / 155 例全绿**；`npm run typecheck` 四段 exit 0；改动 6 文件 `oxlint --type-aware` 0 warning / 0 error；按契约 417 **未跑全量**。
+- **⑤ 待用户实测** —— 高负载 / 冷唤醒下从 Antigravity 切引擎到 DSH 或新建 DSH 会话，首条消息不再出现 `dsh 建会话失败` 假失败；连续两次超时或业务错误时错误卡显示具体原因而非笼统文案。
+
+> 行为口诀：**「长耗时生命周期请求要有自己的超时预算 —— 通用控制面 15s 不是建会话的尺子；超时只许幂等重试同 id，失败必须把底层原因说给用户」**。
+
 > [← 返回总览](../index.md)

@@ -754,9 +754,38 @@ export function parseCommandList(value: unknown): DshCommandListParse {
 export type DshRpcCall =
   | { ok: true; value: unknown }
   | { ok: false; error: DshRpcError }
-  | { ok: false; transport: string };
+  | { ok: false; transport: string; timedOut?: true };
 
 export const DSH_API_PREFIX = '/api/';
+
+const DSH_TIMEOUT_MESSAGE_RE = /timed?\s*out|aborted due to timeout/i;
+
+function readErrorSummary(err: unknown): { name?: string; message: string } {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as { name?: unknown; message?: unknown };
+    return {
+      ...(typeof rec.name === 'string' ? { name: rec.name } : {}),
+      message: typeof rec.message === 'string' ? rec.message : String(err),
+    };
+  }
+  return { message: String(err) };
+}
+
+function isTimeoutFailure(err: unknown): boolean {
+  const { name, message } = readErrorSummary(err);
+  return name === 'TimeoutError' || DSH_TIMEOUT_MESSAGE_RE.test(message);
+}
+
+/** 判别 DshRpcCall 是否为超时失败（覆盖 AbortSignal.timeout / HTTP 504 / 测试桩超时文案）。 */
+export function isDshRpcTimeout(call: DshRpcCall): boolean {
+  if (call.ok || !('transport' in call)) return false;
+  return call.timedOut === true || DSH_TIMEOUT_MESSAGE_RE.test(call.transport);
+}
+
+/** 提取 DshRpcCall 失败时的统一诊断文本。 */
+export function dshRpcFailureDetail(call: Exclude<DshRpcCall, { ok: true }>): string {
+  return 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+}
 
 /**
  * 一次 unary RPC：POST <origin>/api/<endpoint>。认证 Cookie 与信任栅栏
@@ -774,14 +803,47 @@ export async function dshRpc(conn: DshConnection, endpoint: string, args: Record
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    return { ok: false, transport: err instanceof Error ? err.message : String(err) };
+    const { message } = readErrorSummary(err);
+    return {
+      ok: false,
+      transport: message,
+      ...(isTimeoutFailure(err) ? { timedOut: true as const } : {}),
+    };
   }
   const text = await res.text().catch(() => '');
-  if (!res.ok) return { ok: false, transport: `HTTP ${res.status}` };
+  if (!res.ok) {
+    return {
+      ok: false,
+      transport: `HTTP ${res.status}`,
+      ...(res.status === 504 ? { timedOut: true as const } : {}),
+    };
+  }
   const parsed = parseServerResponse(text);
   if (!parsed) return { ok: false, transport: 'non-envelope response' };
   if (!parsed.ok) return { ok: false, error: parsed.error ?? { code: 'internal', message: 'unknown' } };
   return { ok: true, value: parsed.value };
+}
+
+/**
+ * 幂等控制面 RPC 的超时重试封装：首轮遇到超时且未中止时，按最新连接重试 1 次。
+ * 用于 `session/create`（同 id 在服务端串行化并复用空白会话）与只读 `session/projections`。
+ */
+export async function dshRpcWithTimeoutRetry(opts: {
+  conn: () => DshConnection | undefined;
+  endpoint: string;
+  args: Record<string, unknown>;
+  timeoutMs: number;
+  isAborted?: () => boolean;
+  onTimeoutRetry?: (detail: string) => void;
+}): Promise<DshRpcCall | undefined> {
+  const firstConn = opts.conn();
+  if (!firstConn) return undefined;
+  const firstCall = await dshRpc(firstConn, opts.endpoint, opts.args, opts.timeoutMs);
+  if (firstCall.ok || !isDshRpcTimeout(firstCall) || opts.isAborted?.()) return firstCall;
+  opts.onTimeoutRetry?.(dshRpcFailureDetail(firstCall));
+  const retryConn = opts.conn();
+  if (!retryConn) return firstCall;
+  return dshRpc(retryConn, opts.endpoint, opts.args, opts.timeoutMs);
 }
 
 /**

@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { DshAdapter } from './DshAdapter';
+import { createDshFreshSession, formatDshCreateSessionError } from './dshSessionCreate';
 import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 interface RpcCall {
   method: string;
@@ -265,5 +266,259 @@ describe('DshAdapter.createFreshSession（响应 preset 回写 meta）', () => {
     const patches = events.filter((e) => e.type === 'session.meta');
     expect(patches).toHaveLength(1);
     expect(patches[0]).toMatchObject({ type: 'session.meta', patch: { agentPreset: 'standard' } });
+  });
+});
+
+describe('DshAdapter 会话创建超时重试与错误详情透传', () => {
+  const okEnv = (rpcId: string, value: unknown) =>
+    new Response(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  const rpcErrEnv = (rpcId: string, code: string, message: string, status = 200) =>
+    new Response(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { code, message } } }), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  interface ParsedRpcReq {
+    rpcId: string;
+    method: string;
+    payload: { args: Record<string, unknown> };
+  }
+
+  async function withFetchStub<T>(
+    onRpc: (
+      req: ParsedRpcReq,
+      request: Record<string, unknown>,
+      init?: RequestInit,
+    ) => Promise<Response> | Response,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as ParsedRpcReq;
+      switch (req.method) {
+        case 'session/modelCatalog':
+          return okEnv(req.rpcId, { groups: [] });
+        case 'agentPresets/list':
+          return okEnv(req.rpcId, { presets: [{ id: 'standard' }] });
+        case 'commands/list':
+          return okEnv(req.rpcId, []);
+        case 'pluginManager/listBundles':
+          return okEnv(req.rpcId, []);
+        case 'commands/execute':
+          return okEnv(req.rpcId, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+        case 'session/close':
+          return okEnv(req.rpcId, {});
+        default: {
+          const request = (req.payload.args.request ?? {}) as Record<string, unknown>;
+          return await onRpc(req, request, init);
+        }
+      }
+    }) as typeof fetch;
+    try {
+      return await run();
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  }
+
+  async function withRecordedTimeouts<T>(run: (timeouts: number[]) => Promise<T>): Promise<T> {
+    const origTimeout = AbortSignal.timeout;
+    const timeouts: number[] = [];
+    AbortSignal.timeout = ((ms: number) => {
+      timeouts.push(ms);
+      return origTimeout(ms);
+    }) as typeof AbortSignal.timeout;
+    try {
+      return await run(timeouts);
+    } finally {
+      AbortSignal.timeout = origTimeout;
+    }
+  }
+
+  it('session/create 首次 TimeoutError 时使用 30_000ms 预算并以同一 sessionId 重试成功', async () => {
+    const createIds: string[] = [];
+    await withRecordedTimeouts((timeouts) =>
+      withFetchStub(
+        (req, request) => {
+          if (req.method === 'session/create') {
+            createIds.push(String(request.sessionId));
+            if (createIds.length === 1) {
+              throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+            }
+            return okEnv(req.rpcId, { sessionId: request.sessionId });
+          }
+          return okEnv(req.rpcId, {});
+        },
+        async () => {
+          const { create } = makeAdapter();
+          await expect(create('app-ses1', false)).resolves.toBe('app-ses1');
+          expect(createIds).toEqual(['app-ses1', 'app-ses1']);
+          expect(timeouts).toEqual([30_000, 30_000]);
+        },
+      ),
+    );
+  });
+
+  it('createReplacementSession 首次 HTTP 504 超时后复用同一 UUID 重试并成功', async () => {
+    const createIds: string[] = [];
+    await withFetchStub(
+      (req, request) => {
+        if (req.method === 'session/create') {
+          createIds.push(String(request.sessionId));
+          if (createIds.length === 1) {
+            return new Response('gateway timeout', { status: 504, statusText: 'Gateway Timeout' });
+          }
+          return okEnv(req.rpcId, { sessionId: request.sessionId });
+        }
+        return okEnv(req.rpcId, {});
+      },
+      async () => {
+        const { replace } = makeAdapter();
+        const sid = await replace(false);
+        expect(createIds).toHaveLength(2);
+        expect(createIds[0]).toMatch(/^[0-9a-f-]{36}$/i);
+        expect(createIds[1]).toBe(createIds[0]);
+        expect(sid).toBe(createIds[0]);
+      },
+    );
+  });
+
+  it('session/create 连续两次超时时 createFreshSession 返回空串，start() 透传超时原因', async () => {
+    let createAttempts = 0;
+    await withFetchStub(
+      (req) => {
+        if (req.method === 'session/create') {
+          createAttempts += 1;
+          throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+        }
+        return okEnv(req.rpcId, {});
+      },
+      async () => {
+        const { create } = makeAdapter();
+        await expect(create('app-ses1', false)).resolves.toBe('');
+        expect(createAttempts).toBe(2);
+
+        createAttempts = 0;
+        const { adapter } = makeAdapter();
+        await expect(adapter.start()).rejects.toThrow(
+          /(dsh 建会话失败（请求超时，请重试）：|dsh session creation failed \(timed out — please retry\): )The operation was aborted due to timeout/,
+        );
+        expect(createAttempts).toBe(2);
+      },
+    );
+  });
+
+  it('session/create 非超时业务错误不重试，且 start() 透传底层错误详情', async () => {
+    let createAttempts = 0;
+    await withFetchStub(
+      (req) => {
+        if (req.method === 'session/create') {
+          createAttempts += 1;
+          return rpcErrEnv(req.rpcId, 'internal', 'boom');
+        }
+        return okEnv(req.rpcId, {});
+      },
+      async () => {
+        const { adapter } = makeAdapter();
+        await expect(adapter.start()).rejects.toThrow(
+          /(dsh 建会话失败：|dsh session creation failed: ).*internal: boom/,
+        );
+        expect(createAttempts).toBe(1);
+      },
+    );
+  });
+
+  it('host.conn() 未连接时返回明确未连接错误详情', async () => {
+    const outcome = await createDshFreshSession(
+      {
+        conn: () => undefined,
+        isDisposed: () => false,
+        cwd: 'D:\\src',
+        timeoutMs: 30_000,
+        getAgentPreset: () => undefined,
+        clearAgentPreset: () => {},
+        applyResolvedPreset: () => {},
+      },
+      'app-ses1',
+      false,
+    );
+    expect(outcome.sid).toBe('');
+    expect(outcome.timedOut).toBe(false);
+    expect(formatDshCreateSessionError('fresh', outcome).message).toMatch(
+      /^(dsh 建会话失败：dsh 未连接|dsh session creation failed: dsh is not connected)$/,
+    );
+  });
+
+  it('第一次 session/create 超时期间 adapter 已 dispose 时不再发起第二次重试', async () => {
+    let createAttempts = 0;
+    const { adapter, create } = makeAdapter();
+    await withFetchStub(
+      (req) => {
+        if (req.method === 'session/create') {
+          createAttempts += 1;
+          void adapter.dispose();
+          throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+        }
+        return okEnv(req.rpcId, {});
+      },
+      async () => {
+        await expect(create('app-ses1', false)).resolves.toBe('');
+        expect(createAttempts).toBe(1);
+      },
+    );
+  });
+
+  it('sessionExists 使用 30_000ms 超时预算重试一次后成功；连续两次超时上抛且绝不调用 session/create', async () => {
+    let projAttempts = 0;
+    let createAttempts = 0;
+    await withRecordedTimeouts((timeouts) =>
+      withFetchStub(
+        (req) => {
+          if (req.method === 'session/projections') {
+            projAttempts += 1;
+            if (projAttempts === 1) {
+              throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+            }
+            return okEnv(req.rpcId, { kind: 'sequenced', asOfSeq: 1, values: {} });
+          }
+          if (req.method === 'session/create') {
+            createAttempts += 1;
+          }
+          return okEnv(req.rpcId, {});
+        },
+        async () => {
+          const { exists } = makeAdapter();
+          await expect(exists('engine-old')).resolves.toBe(true);
+          expect(projAttempts).toBe(2);
+          expect(createAttempts).toBe(0);
+          expect(timeouts).toEqual([30_000, 30_000]);
+        },
+      ),
+    );
+
+    projAttempts = 0;
+    createAttempts = 0;
+    await withFetchStub(
+      (req) => {
+        if (req.method === 'session/projections') {
+          projAttempts += 1;
+          throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+        }
+        if (req.method === 'session/create') {
+          createAttempts += 1;
+        }
+        return okEnv(req.rpcId, {});
+      },
+      async () => {
+        const { exists } = makeAdapter();
+        await expect(exists('engine-old')).rejects.toThrow(/timed?\s*out|aborted due to timeout/i);
+        expect(projAttempts).toBe(2);
+        expect(createAttempts).toBe(0);
+      },
+    );
   });
 });
