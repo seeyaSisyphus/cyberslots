@@ -38,6 +38,28 @@ function resolvePythonBin(): string {
 }
 const PYTHON_BIN = resolvePythonBin();
 
+/**
+ * 跑一次 scripts/shadow_git_diag.py，返回 stdout。
+ *
+ * 显式注入 PYTHONIOENCODING=cp1252：Windows 上 Python 的 stdout 一旦被管道重定向
+ * （CI 捕获输出、`> report.md`）就会退回 ANSI 代码页，报告正文的中文与 emoji 曾直接
+ * 抛 UnicodeEncodeError 让整条用例红（脚本侧已改成自己把 stdio 固定成 UTF-8）。
+ * 这里主动复现该代码页，而不是依赖平台默认：Linux/macOS 默认 UTF-8 会把这条回归
+ * 掩盖到 CI 的 Windows lane 才暴露，钉死 cp1252 才能在本地就把「报告按 UTF-8 输出、
+ * 中文没被替换成 ?」守住（cp1252 既编不出中文也编不出 emoji，是比 cp936 更严的样本）。
+ * 用 spawnSync 而非 execFileSync：失败时能把完整 stderr 带进断言消息，避免 CI 注解
+ * 只剩一行被截断的「Traceback (most recent call last):」。
+ */
+function runDiagPy(userDataDir: string): string {
+  const proc = spawnSync(PYTHON_BIN, [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
+    cwd: ROOT,
+    env: { ...process.env, CS_USER_DATA_DIR: userDataDir, PYTHONIOENCODING: 'cp1252' },
+    encoding: 'utf8',
+  });
+  expect(proc.status, `shadow_git_diag.py 退出码 ${proc.status}\n--- stderr ---\n${proc.stderr}`).toBe(0);
+  return proc.stdout;
+}
+
 function makeTmp(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
@@ -149,11 +171,7 @@ describe('ShadowGit 诊断工具口径校验', () => {
       'utf8',
     );
 
-    const out = execFileSync(PYTHON_BIN, [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
-      cwd: ROOT,
-      env: { ...process.env, CS_USER_DATA_DIR: base },
-      encoding: 'utf8',
-    });
+    const out = runDiagPy(base);
 
     expect(out).toContain('总操作数 | 6');
     expect(out).toContain('检测到悬空自愈**: 1');
@@ -245,11 +263,7 @@ describe('ShadowGit 诊断工具口径校验', () => {
       events.map((e) => JSON.stringify({ ts: Date.now(), traceId: 't-ext', root: 'repo', ...e })).join('\n') + '\n',
       'utf8',
     );
-    const out = execFileSync(PYTHON_BIN, [join(ROOT, 'scripts', 'shadow_git_diag.py'), '--days', '7', '--quiet'], {
-      cwd: ROOT,
-      env: { ...process.env, CS_USER_DATA_DIR: base },
-      encoding: 'utf8',
-    });
+    const out = runDiagPy(base);
 
     expect(out).toContain('全局操作指标分母');
     expect(out).toContain('20');

@@ -27,6 +27,28 @@ from collections import Counter, defaultdict
 from typing import Dict, List, Any
 
 
+def force_utf8_stdio() -> None:
+    """把 stdout/stderr 固定成 UTF-8，避免 Windows 代码页把报告写崩。
+
+    Windows 上 Python 3 只有在**控制台**里才默认 UTF-8；stdout 一旦被重定向成
+    管道或文件（CI 捕获输出、`> report.md`、Electron 子进程读取），就会退回 ANSI
+    代码页（cp1252 / cp936）。报告正文全是中文与 ✅📊 之类的符号，此时 `print`
+    直接抛 UnicodeEncodeError，脚本以 exit 1 结束且 stdout 只剩半截。
+    统一改成 UTF-8 + errors='replace'：读端按 UTF-8 解码即可拿到原文，个别无法
+    编码的字符退化成替代符而不是整篇报告丢失；换行固定 '\n'，让三个平台产出
+    同一份字节。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if reconfigure is None:  # 非 TextIOWrapper（如测试框架替换掉的流）：保持原样
+            continue
+        try:
+            reconfigure(encoding='utf-8', errors='replace', newline='\n')
+        except (ValueError, OSError):
+            # 流已关闭或不支持重配置时不要让诊断工具自己崩掉。
+            pass
+
+
 def get_user_data_dir():
     """跨平台获取 userData 路径（CS_USER_DATA_DIR 优先，自动兼容槽位 HOME 隔离）。"""
     override = os.environ.get('CS_USER_DATA_DIR')
@@ -78,7 +100,10 @@ def load_logs(days: int = 1, quiet: bool = False) -> List[Dict[str, Any]]:
         if log_date >= cutoff_date:
             if not quiet:
                 print(f"📖 Loading {f.name}...")
-            with open(f, encoding='utf-8') as fp:
+            # 显式 encoding + errors='replace'：日志按 UTF-8 落盘，但崩溃可能留下
+            # 半截多字节序列，坏字节退化成替代符后该行按「无效 JSON」跳过，
+            # 而不是整份诊断报告都拿不到。
+            with open(f, encoding='utf-8', errors='replace') as fp:
                 for line_num, line in enumerate(fp, 1):
                     line = line.strip()
                     if not line:
@@ -587,6 +612,7 @@ def generate_markdown_report(logs: List[Dict], days: int) -> str:
 
 
 def main():
+    force_utf8_stdio()
     parser = argparse.ArgumentParser(
         description='ShadowGit Log Analyzer - 自动生成诊断报告',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -624,7 +650,10 @@ def main():
     
     if args.output:
         output_path = Path(args.output)
-        output_path.write_text(report, encoding='utf-8')
+        # 显式 newline='\n'：Windows 的文本模式会把 '\n' 翻译成 '\r\n'，
+        # 让同一份报告在不同平台上字节不一致（也污染 diff / 提交）。
+        with open(output_path, 'w', encoding='utf-8', newline='\n') as fp:
+            fp.write(report)
         print(f"📝 Report written to: {output_path.resolve()}")
     else:
         print("\n" + "="*80)
