@@ -14,7 +14,10 @@
  *  - 摘除订阅后不再推（面板关闭 / 切文件不能留下幽灵推送）；
  *  - 文件不存在时也能挂上（先打开预览再创建的场景）。
  *
- * 去抖窗口 200ms：等待一律留足余量（400ms 判定窗口），避免满载下假红。
+ * 去抖窗口 200ms：macOS 的 FSEvents 是**批量且带延迟**的投递（Linux inotify 近乎
+ * 即时），固定 setTimeout 等待窗口在 macOS 上读不到事件。故正例一律「轮询到首条
+ * 推送 → 再等一段静默期」：静默期内没有第二条才算「恰好一次」，既不放宽断言，
+ * 也不把平台投递延迟误判成不推。
  */
 
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -30,8 +33,28 @@ let dir: string;
 /** 推送收集器：每轮用例前重置。 */
 let pushed: string[][];
 
-/** 等去抖窗口走完 + 文件系统事件送达（真实事件有调度延迟）。 */
-const settle = (): Promise<void> => new Promise((r) => setTimeout(r, WATCH_DEBOUNCE_MS + 400));
+/** macOS FSEvents 批量投递可能滞后：首条推送最多等这么久（Linux 通常 <400ms）。 */
+const FIRST_PUSH_TIMEOUT_MS = 8_000;
+/** 首条到达后的静默观察窗：覆盖去抖窗口 + 平台批量投递的尾随事件。 */
+const QUIET_MS = WATCH_DEBOUNCE_MS + 800;
+
+/** 等一段静默期（负例只能靠「等足够久仍没有」证明；正例用来确认没有第二条）。 */
+const settle = (): Promise<void> => new Promise((r) => setTimeout(r, QUIET_MS));
+
+/** 轮询到至少一条推送（macOS FSEvents 的批量延迟不能靠固定毫秒赌）。 */
+const waitForPush = async (): Promise<void> => {
+  await vi.waitFor(() => expect(pushed.length).toBeGreaterThanOrEqual(1), {
+    timeout: FIRST_PUSH_TIMEOUT_MS,
+    interval: 25,
+  });
+};
+
+/** 正例口径：先等到首条，再用静默窗口钉死「恰好一次」。 */
+const expectSinglePush = async (path: string): Promise<void> => {
+  await waitForPush();
+  await settle();
+  expect(pushed).toEqual([[path]]);
+};
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'cs-fswatch-'));
@@ -52,9 +75,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     pushed = [];
 
     writeFileSync(target, 'two');
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it('一次保存连发多个事件 → 去抖合并成一拍（只推一次）', async () => {
@@ -68,10 +89,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
       writeFileSync(target, `v${i}`);
       await new Promise((r) => setTimeout(r, 20));
     }
-    await settle();
-
-    expect(pushed).toHaveLength(1);
-    expect(pushed[0]).toEqual([target]);
+    await expectSinglePush(target);
   });
 
   it('同目录其它文件变化 → 不推（按事件 filename 定位，不误伤邻居）', async () => {
@@ -99,9 +117,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     // 等长改写：NTFS 上 mtime 可能与上一版完全相同（实测同毫秒内指纹一致），
     // 因此绝不能靠 mtime+size 预筛 —— 漏报会让 gutter 又变回陈旧。
     writeFileSync(target, 'BBBB');
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it('极速连续等长改写（同毫秒内多次）→ 不漏报（去抖后至少推一次）', async () => {
@@ -114,9 +130,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     writeFileSync(target, 'BBB');
     writeFileSync(target, 'CCC');
     writeFileSync(target, 'DDD');
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it('摘除订阅后不再推（面板关闭 / 切文件不留幽灵推送）', async () => {
@@ -143,9 +157,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
 
     writeFileSync(a, 'changed');
     writeFileSync(b, 'changed');
-    await settle();
-
-    expect(pushed).toEqual([[b]]);
+    await expectSinglePush(b);
   });
 
   it('两个窗口订阅同一文件 → 一方摘除后另一方仍收到推送', async () => {
@@ -157,9 +169,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     pushed = [];
 
     writeFileSync(target, 'two');
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it('文件尚不存在也能挂上，之后被创建即推（先开预览再落盘的场景）', async () => {
@@ -168,9 +178,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     pushed = [];
 
     writeFileSync(target, 'born');
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it('重复声明同一路径是幂等的（多次 setWatchedFiles 仍能正常推送）', async () => {
@@ -182,9 +190,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     pushed = [];
 
     writeFileSync(target, 'two');
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it('空数组声明 = 摘除全部订阅', async () => {
@@ -209,9 +215,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     // git checkout / 构建工具回写同一内容时常见：内容逐字节相同但 mtime 前移。
     const future = new Date(Date.now() + 5000);
     utimesSync(target, future, future);
-    await settle();
-
-    expect(pushed).toEqual([[target]]);
+    await expectSinglePush(target);
   });
 
   it.skipIf(process.platform === 'win32' || pathVolumeCaseInsensitive(tmpdir()))('POSIX：同目录仅大小写不同的文件是两份独立订阅', async () => {
@@ -224,13 +228,11 @@ describe('fileWatcher —— 外部改盘推送', () => {
     pushed = [];
 
     writeFileSync(upper, 'two');
-    await settle();
-    expect(pushed).toEqual([[upper]]);
+    await expectSinglePush(upper);
 
     pushed = [];
     writeFileSync(lower, 'two');
-    await settle();
-    expect(pushed).toEqual([[lower]]);
+    await expectSinglePush(lower);
   });
 
   it.skipIf(process.platform === 'win32' || pathVolumeCaseInsensitive(tmpdir()))('POSIX：覆盖式摘除按同一身份键生效（detach 不改大小写）', async () => {
@@ -247,8 +249,7 @@ describe('fileWatcher —— 外部改盘推送', () => {
     expect(pushed).toEqual([]);
 
     writeFileSync(upper, 'two');
-    await settle();
-    expect(pushed).toEqual([[upper]]);
+    await expectSinglePush(upper);
   });
 });
 
@@ -261,7 +262,7 @@ describe('fileWatcher —— 推送出口注入', () => {
     writeFileSync(target, 'one');
     fresh.setWatchedFiles(9, [target]);
     writeFileSync(target, 'two');
-    await new Promise((r) => setTimeout(r, WATCH_DEBOUNCE_MS + 400));
+    await settle();
     // 走到这里没抛异常即通过；同时确认新实例没污染原实例的推送收集。
     expect(pushed).toEqual([]);
     fresh.disposeAll();
