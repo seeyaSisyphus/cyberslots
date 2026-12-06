@@ -516,10 +516,16 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
               .map(userText);
             expect(effortCmds.at(-1)).toBe(`/effort ${expectedEffort}`);
           },
-          assertSteerWirePayload: async (_text, prevCount) => {
+          assertSteerWirePayload: async (text, prevCount) => {
+            // steer 帧是父进程写 stdin、子进程再落盘：两者天然有延迟，直接切片读会
+            // 在满载时读到空窗口（假红）。先轮询到目标 steer 帧再断言窗口内容。
+            const findSteer = () =>
+              fake
+                .readInbound()
+                .slice(prevCount)
+                .find((f) => f.type === 'user' && typeof f.uuid === 'string' && userText(f) === text);
+            await vi.waitFor(() => expect(findSteer(), 'claude: steer 帧应带 uuid 落盘').toBeTruthy(), { timeout: 15_000 });
             const added = fake.readInbound().slice(prevCount);
-            const steerFrame = added.find((f) => f.type === 'user' && typeof f.uuid === 'string');
-            expect(steerFrame).toBeTruthy();
             expect(added.some((f) => f.type === 'user' && userText(f).startsWith('/effort '))).toBe(false);
             expect(added.some((f) => f.type === 'user' && !f.uuid)).toBe(false);
           },
