@@ -101,7 +101,7 @@ G6 单点解析边界：`parsePolledJsonlLine` 只放行 `type === 'assistant'` 
 
 ## 5. 契约与避坑模式沉淀
 
-- **契约 778（`docs/agents/engine.md`）**：子代理过程流缓冲与展示文本的「有界滚动窗口 + 剥离父串拷贝」契约。
+- **契约 778（`docs/agents/process.md`，与契约 456 同域：文本截断与驻留的内存纪律）**：子代理过程流缓冲与展示文本的「有界滚动窗口 + 剥离父串拷贝」契约。
 - **契约 779（`docs/agents/session.md`）**：`progress.tail` 写入语义显式声明与瞬态标记落盘前剥除契约。
 - **契约 780（`docs/agents/remote.md`）**：中继出站分级背压与「只丢可覆盖推送」契约。
 - **避坑模式 `BP-ENG-042`**（`docs/bug-patterns/`）：在无界累积缓冲上 `slice` 出长期驻留字符串，V8 父串把整份历史钉死在堆里；与 `BP-ENG-036`（`ConsString` 反复平坦化 O(L²)）同族不同根因。
