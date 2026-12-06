@@ -17,7 +17,6 @@ import { existsSync, statSync } from 'node:fs';
 import type { OpencodeCatalog, OpencodeIntegrationsSnapshot } from '@shared/types';
 import { log } from '../../log/logger';
 import { pathKeyOf } from '../../util/pathFlavor';
-import { opencodeCredentialFingerprint } from './dialect/wireParse';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 

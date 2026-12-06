@@ -497,7 +497,7 @@ describe('OpencodeAdapter v2 权限面', () => {
   it('★ 应答走 v2 端点与 body：POST …/permission/{id}/reply + {decision}', async () => {
     const a = await makeAdapter();
     a.onSse(sse('permission.asked', withSid({ id: 'per_1', action: 'write', resources: ['a.ts'] })));
-    a.adapter.answerPermission('per_1', 'always');
+    void a.adapter.answerPermission('per_1', 'always');
     const reply = a.calls.find((c) => c.path.includes('/permission/'));
     expect(reply?.path).toBe('/api/session/ses_1/permission/per_1/reply');
     expect(reply?.method).toBe('POST');
@@ -595,7 +595,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
   it('★ 单选作答按服务端字段 key 提交（q0），**绝不用保留键 value**', async () => {
     const a = await makeAdapter();
     a.onSse(created('frm_1', [qField(0, '选哪个？', [{ value: '方案 A', label: '方案 A' }])]));
-    a.adapter.answerPermission('frm_1#0', '方案 A');
+    await a.adapter.answerPermission('frm_1#0', '方案 A');
     await settle();
     const reply = a.calls.find((c) => c.path.includes('/form/frm_1/reply'));
     expect(reply?.path).toBe('/api/session/ses_1/form/frm_1/reply');
@@ -620,7 +620,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     expect(cards[0]!.title).toBe('(1/2) 第一问');
     expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['a', 'skip']);
 
-    a.adapter.answerPermission('frm_m#0', 'a');
+    await a.adapter.answerPermission('frm_m#0', 'a');
     await settle();
     // 第 2 问出卡：**新 requestId**、可回上一题、选项只含本问自己的。
     cards = perms(a.events);
@@ -632,7 +632,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     // 中途不发提交（收齐才提交）。
     expect(a.calls.some((c) => c.path.includes('/reply'))).toBe(false);
 
-    a.adapter.answerPermission('frm_m#1', 'y');
+    await a.adapter.answerPermission('frm_m#1', 'y');
     await settle();
     const reply = a.calls.find((c) => c.path.includes('/form/frm_m/reply'));
     // 一次性提交完整 answer 记录（键 = 各问的服务端字段 key）。
@@ -649,9 +649,9 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
         qField(1, '第二问', [{ value: 'x', label: 'X' }]),
       ]),
     );
-    a.adapter.answerPermission('frm_b#0', 'a');
+    await a.adapter.answerPermission('frm_b#0', 'a');
     await settle();
-    a.adapter.answerPermission('frm_b#1', ASK_BACK_OPTION_ID);
+    await a.adapter.answerPermission('frm_b#1', ASK_BACK_OPTION_ID);
     await settle();
     // 回切：当前卡被收掉（不带 optionId → 前端按取消收卡），前题**同 requestId** 重出。
     const cards = perms(a.events);
@@ -662,9 +662,9 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     // 被当字面答案写进字段）。
     expect(JSON.stringify(a.calls.map((c) => c.body))).not.toContain('__back__');
     // 改答后重新收齐 → 用**改后**的值提交。
-    a.adapter.answerPermission('frm_b#0', 'a2');
+    await a.adapter.answerPermission('frm_b#0', 'a2');
     await settle();
-    a.adapter.answerPermission('frm_b#1', 'x');
+    await a.adapter.answerPermission('frm_b#1', 'x');
     await settle();
     expect(a.calls.find((c) => c.path.includes('/form/frm_b/reply'))?.body).toEqual({ answer: { q0: 'a2', q1: 'x' } });
     await a.adapter.dispose();
@@ -679,7 +679,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     );
     const card = perms(a.events)[0]!;
     expect(card.multiSelect).toBe(true);
-    a.adapter.answerPermission('frm_ms#0', ['X', 'Y']);
+    await a.adapter.answerPermission('frm_ms#0', ['X', 'Y']);
     await settle();
     // 服务端 `validateField` 对 multiselect 要求字符串数组（标量报 `Expected string array`）。
     expect(a.calls.find((c) => c.path.includes('/form/frm_ms/reply'))?.body).toEqual({ answer: { q0: ['X', 'Y'] } });
@@ -689,7 +689,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
   it('★ 纯自由文本作答（只给 note）走 reply 而非 DELETE —— 取消判据只认「两者皆无」', async () => {
     const a = await makeAdapter();
     a.onSse(created('frm_note', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
-    a.adapter.answerPermission('frm_note#0', undefined, '我的自定义回答');
+    await a.adapter.answerPermission('frm_note#0', undefined, '我的自定义回答');
     await settle();
     // 事故形态（2026-10-01）：旧实现按 `optionId === undefined` 判取消 → 这里会发出
     // DELETE，用户敲的自由文本被静默丢弃、引擎收到「用户取消」。
@@ -706,7 +706,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
   it('★ note 独占答案：note 与 optionId 同时非空时以 note 为准（跨引擎统一契约）', async () => {
     const a = await makeAdapter();
     a.onSse(created('frm_both', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
-    a.adapter.answerPermission('frm_both#0', 'a', '我自己写的');
+    await a.adapter.answerPermission('frm_both#0', 'a', '我自己写的');
     await settle();
     expect(a.calls.find((c) => c.path.includes('/form/frm_both/reply'))?.body).toEqual({ answer: { q0: '我自己写的' } });
     await a.adapter.dispose();
@@ -715,7 +715,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
   it('★ 跳过 = 提交空 answer {}（模型侧 Unanswered，步骤不终止），**不编造选项值**', async () => {
     const a = await makeAdapter();
     a.onSse(created('frm_skip', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
-    a.adapter.answerPermission('frm_skip#0', 'skip');
+    await a.adapter.answerPermission('frm_skip#0', 'skip');
     await settle();
     // 服务端 `validateAnswer` 对 undefined 放行 → `{answer:{}}` 合法（question 工具
     // 从不设 required）。绝不把 'skip' 当字面答案提交。
@@ -728,7 +728,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     const a = await makeAdapter();
     // required 由 MCP elicitation / websearch 表单设置（question 工具从不设）。
     a.onSse(created('frm_req', [{ ...qField(0, '必答', [{ value: 'a', label: 'A' }]), required: true }]));
-    a.adapter.answerPermission('frm_req#0', 'skip');
+    await a.adapter.answerPermission('frm_req#0', 'skip');
     await settle();
     expect(a.calls.some((c) => c.path.includes('/form/frm_req/reply'))).toBe(false);
     const del = a.calls.find((c) => c.method === 'DELETE');
@@ -745,7 +745,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     a.onSse(
       created('frm_x', [qField(0, '第一问', [{ value: 'a', label: 'A' }]), qField(1, '第二问', [{ value: 'x', label: 'X' }])]),
     );
-    a.adapter.answerPermission('frm_x#0');
+    await a.adapter.answerPermission('frm_x#0');
     await settle();
     const del = a.calls.find((c) => c.method === 'DELETE');
     expect(del?.path).toContain('/api/session/ses_1/form/frm_x?message=');
@@ -761,7 +761,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     a.onSse(sse('form.cancelled', { id: 'frm_c', sessionID: S }));
     expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_c#0']);
     // 台账已清：再点不会误发（旧实现在这里静默无动作）。
-    a.adapter.answerPermission('frm_c#0', 'a');
+    await a.adapter.answerPermission('frm_c#0', 'a');
     await settle();
     expect(a.calls.some((c) => c.path.includes('/form/frm_c/reply'))).toBe(false);
     await a.adapter.dispose();
@@ -812,7 +812,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
       }),
     });
     a.onSse(created('frm_bad', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
-    a.adapter.answerPermission('frm_bad#0', 'a');
+    await a.adapter.answerPermission('frm_bad#0', 'a');
     await settle();
     const errs = of(a.events, 'error');
     expect(errs).toHaveLength(1);
@@ -828,7 +828,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
       respond: () => ({ ok: false, status: 409, body: JSON.stringify({ _tag: 'FormAlreadySettledError' }) }),
     });
     a.onSse(created('frm_409', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
-    a.adapter.answerPermission('frm_409#0', 'a');
+    await a.adapter.answerPermission('frm_409#0', 'a');
     await settle();
     expect(of(a.events, 'error')).toHaveLength(0);
     expect(of(a.events, 'permission.resolved')).toHaveLength(1);
@@ -867,7 +867,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
             }
           : {},
     });
-    a.adapter.answerPermission('frm_lost#0', 'a');
+    await a.adapter.answerPermission('frm_lost#0', 'a');
     await settle();
     expect(a.calls.some((c) => c.method === 'GET' && c.path.endsWith('/form/frm_lost'))).toBe(true);
     expect(a.calls.find((c) => c.path.includes('/form/frm_lost/reply'))?.body).toEqual({ answer: { q0: 'a' } });
@@ -887,7 +887,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
             }
           : {},
     });
-    a.adapter.answerPermission('frm_done#0', 'a');
+    await a.adapter.answerPermission('frm_done#0', 'a');
     await settle();
     expect(of(a.events, 'error')).toHaveLength(0);
     expect(of(a.events, 'permission.resolved')).toHaveLength(1);
@@ -902,7 +902,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     const a = await makeAdapter();
     a.onSse(created('frm_ms_note', [qField(0, '要多选吗？', [{ value: 'X', label: 'X' }], { multiple: true })]));
     // 用户在 multiSelect 卡上只敲自由文本（不选任何预设项）。
-    a.adapter.answerPermission('frm_ms_note#0', undefined, '我自己写的回答');
+    await a.adapter.answerPermission('frm_ms_note#0', undefined, '我自己写的回答');
     await settle();
     const reply = a.calls.find((c) => c.path.includes('/form/frm_ms_note/reply'));
     // 引擎 `validateField` 对 multiselect 走 `isStringArray`：标量直接 400。
@@ -919,13 +919,13 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
         qField(1, '第二问', [{ value: 'x', label: 'X' }]),
       ]),
     );
-    a.adapter.answerPermission('frm_bs#0', 'a'); // q0 = a
+    await a.adapter.answerPermission('frm_bs#0', 'a'); // q0 = a
     await settle();
-    a.adapter.answerPermission('frm_bs#1', ASK_BACK_OPTION_ID); // 回切到 q0（q0 的旧值仍在）
+    await a.adapter.answerPermission('frm_bs#1', ASK_BACK_OPTION_ID); // 回切到 q0（q0 的旧值仍在）
     await settle();
-    a.adapter.answerPermission('frm_bs#0', 'skip'); // 改主意：跳过 q0
+    await a.adapter.answerPermission('frm_bs#0', 'skip'); // 改主意：跳过 q0
     await settle();
-    a.adapter.answerPermission('frm_bs#1', 'x');
+    await a.adapter.answerPermission('frm_bs#1', 'x');
     await settle();
     const reply = a.calls.find((c) => c.path.includes('/form/frm_bs/reply'));
     // 旧实现 skip 是空操作 → 这里会带 `q0:'a'`（模型看到旧答案而非 Unanswered）。
@@ -963,14 +963,14 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
         qField(1, '第二问', [{ value: 'x', label: 'X' }]),
       ]),
     );
-    a.adapter.answerPermission('frm_late#0', 'a'); // q0 已收卡 → q1 出卡
+    await a.adapter.answerPermission('frm_late#0', 'a'); // q0 已收卡 → q1 出卡
     await settle();
     const cards = perms(a.events).length;
-    a.adapter.answerPermission('frm_late#0', 'b'); // 已收卡旧题的迟到点击
+    await a.adapter.answerPermission('frm_late#0', 'b'); // 已收卡旧题的迟到点击
     await settle();
     expect(perms(a.events)).toHaveLength(cards); // 不重出 q1、不多发 resolved
     expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_late#0']);
-    a.adapter.answerPermission('frm_late#1', 'x');
+    await a.adapter.answerPermission('frm_late#1', 'x');
     await settle();
     expect(a.calls.find((c) => c.path.includes('/form/frm_late/reply'))?.body).toEqual({
       answer: { q0: 'a', q1: 'x' },
@@ -983,8 +983,9 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     a.onSse(created('frm_gate', [qField(0, '选哪个', [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }])]));
     // 第一次点击：submitForm 同步置 `submitting=true` 后才 await；卡片此时仍在待答态
     //（resolved 要等响应回来才发）—— 与真机「RTT 窗口内卡片仍可点」同形。
-    a.adapter.answerPermission('frm_gate#0', 'a');
-    a.adapter.answerPermission('frm_gate#0', 'b'); // 双击第二个选项
+    // 故意不 await：await 会把第一次提交跑完，第二击就落不到「提交在途」窗口，闸门等于没测。
+    void a.adapter.answerPermission('frm_gate#0', 'a');
+    void a.adapter.answerPermission('frm_gate#0', 'b'); // 双击第二个选项
     await settle();
     const replies = a.calls.filter((c) => c.path.includes('/form/frm_gate/reply'));
     // 无互斥闸时这里会是 2 条：服务端只认第一条，第二条拿 409 却按**本地**选项
@@ -997,8 +998,9 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
   it('★ 提交在途时点 X 必须被忽略：不得 reply 与 DELETE 并发', async () => {
     const a = await makeAdapter();
     a.onSse(created('frm_gate2', [qField(0, '选哪个', [{ value: 'a', label: 'A' }])]));
-    a.adapter.answerPermission('frm_gate2#0', 'a'); // 提交在途
-    a.adapter.answerPermission('frm_gate2#0'); // 紧接着点 X
+    // 故意不 await：第二击必须落在第一条 reply 的在途窗口内，否则测不到互斥闸。
+    void a.adapter.answerPermission('frm_gate2#0', 'a'); // 提交在途
+    void a.adapter.answerPermission('frm_gate2#0'); // 紧接着点 X
     await settle();
     expect(a.calls.filter((c) => c.path.includes('/form/frm_gate2/reply'))).toHaveLength(1);
     // 并发 DELETE 会让「引擎记了答案 / 界面显示已取消」两头对不上。
@@ -1041,7 +1043,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
       });
       const { done } = await startTurn(a);
       a.onSse(created('frm_fail', [qField(0, '问', [{ value: 'a', label: 'A' }])]));
-      a.adapter.answerPermission('frm_fail#0', 'a'); // resume → 提交 → 500
+      await a.adapter.answerPermission('frm_fail#0', 'a'); // resume → 提交 → 500
       await settle();
       expect(of(a.events, 'permission.resolved')).toHaveLength(0); // 不定格（卡片保留可重试）
       // 引擎仍在等这次作答 → 看门狗回挂起：越过静默阈值不触发 watchdog timeout。
@@ -1066,7 +1068,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_end#0']);
 
     // 已收口：迟到作答不得再发 reply / DELETE。
-    a.adapter.answerPermission('frm_end#0', 'a');
+    await a.adapter.answerPermission('frm_end#0', 'a');
     await settle();
     expect(a.calls.some((c) => c.path.includes('/form/frm_end'))).toBe(false);
     await a.adapter.dispose();
@@ -1085,7 +1087,7 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     const a = await makeAdapter();
     const form = created('frm_replay', [qField(0, '答过了？', [{ value: 'a', label: 'A' }])]);
     a.onSse(form);
-    a.adapter.answerPermission('frm_replay#0', 'a');
+    await a.adapter.answerPermission('frm_replay#0', 'a');
     await settle();
     const cards = perms(a.events).length;
     const awaiting = of(a.events, 'session.status').filter((e) => e.status === 'awaiting').length;
@@ -2861,13 +2863,13 @@ describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-
     const cards = perms(t.events);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.requestId).toBe('per_kid2');
-    t.adapter.answerPermission('per_kid2', 'once');
+    void t.adapter.answerPermission('per_kid2', 'once');
     await Promise.resolve();
     const replies = t.calls.filter((c) => c.path.includes('/permission/per_kid2/reply'));
     expect(replies).toHaveLength(1);
     expect(replies[0]!.path).toBe(`/api/session/${CHILD}/permission/per_kid2/reply`);
     // 已出账：再次应答不得再路由回子会话（已从 childSessionByPermission 移除）。
-    t.adapter.answerPermission('per_kid2', 'once');
+    void t.adapter.answerPermission('per_kid2', 'once');
     await Promise.resolve();
     expect(t.calls.filter((c) => c.path.includes(`/api/session/${CHILD}/permission/per_kid2/reply`))).toHaveLength(1);
     await t.adapter.dispose();
@@ -2889,7 +2891,7 @@ describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-
     const cards = perms(t.events);
     expect(cards).toHaveLength(1);
     expect(cards[0]!.requestId).toBe('frm_kid#0');
-    t.adapter.answerPermission('frm_kid#0', 'yes');
+    await t.adapter.answerPermission('frm_kid#0', 'yes');
     await flushMicrotasks(60);
     const reply = t.calls.find((c) => c.path.includes('/form/frm_kid/reply'));
     expect(reply?.path).toBe(`/api/session/${CHILD}/form/frm_kid/reply`);
@@ -2957,7 +2959,7 @@ describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-
     });
     openChild(t);
     // 直接走「台账缺失」作答路径（卡 requestId 形如 frm_…）——不先建台账。
-    t.adapter.answerPermission('frm_kid#0', 'yes');
+    await t.adapter.answerPermission('frm_kid#0', 'yes');
     await flushMicrotasks(120);
     const reply = t.calls.find((c) => c.path.includes('/form/frm_kid/reply'));
     expect(reply?.path).toBe(`/api/session/${CHILD}/form/frm_kid/reply`);
@@ -2969,7 +2971,7 @@ describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-
     openChild(t);
     t.child(sse('permission.asked', { sessionID: CHILD, id: 'per_kid9', action: 'external_directory', resources: ['D:\\x\\*'] }));
     await t.adapter.dispose();
-    t.adapter.answerPermission('per_kid9', 'once');
+    void t.adapter.answerPermission('per_kid9', 'once');
     await Promise.resolve();
     expect(t.calls.some((c) => c.path.startsWith(`/api/session/${CHILD}/permission/per_kid9/reply`))).toBe(false);
   });
@@ -3596,7 +3598,7 @@ describe('待办 · todowrite → plan.update', () => {
     a.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
     a.onSse(sse('permission.asked', withSid({ id: 'per_todo1', action: 'todowrite', resources: [] })));
     expect(perms(a.events)).toHaveLength(1);
-    a.adapter.answerPermission('per_todo1', 'once');
+    void a.adapter.answerPermission('per_todo1', 'once');
     a.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
     expect(plans(a.events)).toHaveLength(1);
     expect(upsertsOf(a.events, TODO_CALL)).toHaveLength(0);
@@ -3691,7 +3693,7 @@ describe('OpencodeAdapter 自发接续回合收尾与 turnActive 一致性', () 
     const a = await makeAdapter();
     a.onSse(sse('session.execution.started', withSid()));
     a.onSse(sse('permission.asked', withSid({ id: 'per_spont', action: 'bash', resources: [] })));
-    a.adapter.answerPermission('per_spont', 'once');
+    void a.adapter.answerPermission('per_spont', 'once');
     expect(of(a.events, 'session.status').map((e) => (e as { status: string }).status)).toEqual([
       'running',
       'awaiting',

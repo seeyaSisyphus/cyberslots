@@ -958,7 +958,9 @@ export class OpencodeAdapter
   async cancel(): Promise<void> {
     if (!this.sessionID) return;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
-    for (const requestId of [...this.pendingPermissions]) this.answerPermission(requestId);
+    // pendingPermissions 只含权限请求（表单卡在 questions 台账）；其 reply 由 answerPermission
+    // 内部 fire-and-forget（`void this.api(...).catch`），此处只需同步定格/清账，不阻塞后续 interrupt。
+    for (const requestId of [...this.pendingPermissions]) void this.answerPermission(requestId);
     // 提问卡同理，但**刻意不走 answerPermission**（对齐 omp 的注释）：那条路会
     // surface 下一问，取消途中反而再挂起一轮。这里直接逐卡定格 + 清账。
     // 引擎侧必须一并取消：v2 的 pending 表单 Cache `timeToLive = infinity`
@@ -1007,8 +1009,9 @@ export class OpencodeAdapter
     this.kernel.applyIntent({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 切到 auto/yolo 时自动应答所有挂起的权限请求（纯权限轴行为）。
     if (mode === 'auto' || mode === 'yolo') {
+      // 自动放行只改本地状态；reply 由 answerPermission 内部 fire-and-forget，不等网络回执。
       for (const id of [...this.pendingPermissions]) {
-        this.answerPermission(id, mode === 'yolo' ? 'always' : 'once');
+        void this.answerPermission(id, mode === 'yolo' ? 'always' : 'once');
       }
     }
   }
@@ -1098,7 +1101,8 @@ export class OpencodeAdapter
     if (sessionId !== this.sessionID) this.childSessionByPermission.set(id, sessionId);
     if (this.mode === 'auto' || this.mode === 'yolo' || this.opts.unattended) {
       this.pendingPermissions.add(id);
-      this.answerPermission(id, this.mode === 'yolo' ? 'always' : 'once');
+      // SSE 事件回调不能阻塞后续帧；自动放行的 reply 由 answerPermission 内部 fire-and-forget。
+      void this.answerPermission(id, this.mode === 'yolo' ? 'always' : 'once');
       return;
     }
     this.pendingPermissions.add(id);

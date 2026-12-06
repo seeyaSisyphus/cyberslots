@@ -126,7 +126,7 @@ describe('OpencodeFormFlow', () => {
     });
 
     const step0 = h.questions.getStep('frm_1#0')!;
-    h.forms.answerStep(step0, 'a');
+    await h.forms.answerStep(step0, 'a');
     expect(h.questionRequests).toHaveLength(2);
     expect(h.questionRequests[1]).toMatchObject({
       requestId: 'frm_1#1',
@@ -136,13 +136,13 @@ describe('OpencodeFormFlow', () => {
     });
 
     // Go back from step 1 -> re-opens step 0
-    h.forms.answerStep(h.questions.getStep('frm_1#1')!, '__back__');
+    await h.forms.answerStep(h.questions.getStep('frm_1#1')!, '__back__');
     expect(h.questionRequests).toHaveLength(3);
     expect(h.questionRequests[2]?.requestId).toBe('frm_1#0');
 
     // Change answer on step 0, then answer step 1 with custom free text
-    h.forms.answerStep(h.questions.getStep('frm_1#0')!, 'b');
-    h.forms.answerStep(h.questions.getStep('frm_1#1')!, undefined, '  custom note  ');
+    await h.forms.answerStep(h.questions.getStep('frm_1#0')!, 'b');
+    await h.forms.answerStep(h.questions.getStep('frm_1#1')!, undefined, '  custom note  ');
 
     await Promise.resolve();
     await Promise.resolve();
@@ -173,7 +173,7 @@ describe('OpencodeFormFlow', () => {
         ],
       },
     });
-    h.forms.answerStep(h.questions.getStep('frm_req#0')!, FORM_SKIP_OPTION_ID);
+    await h.forms.answerStep(h.questions.getStep('frm_req#0')!, FORM_SKIP_OPTION_ID);
     await Promise.resolve();
     await Promise.resolve();
 
@@ -280,7 +280,7 @@ describe('OpencodeFormFlow', () => {
     expect(h.events.some((e) => e.type === 'permission.resolved' && e.requestId === 'frm_strict#0')).toBe(false);
 
     // 随后改选合法项 prod 正常提交
-    h.forms.answerStep(h.questions.getStep('frm_strict#0')!, 'prod');
+    await h.forms.answerStep(h.questions.getStep('frm_strict#0')!, 'prod');
     await Promise.resolve();
     await Promise.resolve();
     expect(h.apiCalls).toHaveLength(1);
@@ -314,7 +314,7 @@ describe('OpencodeFormFlow', () => {
       fields: [{ key: 'q0', description: 'Pick?', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
     };
     feedForm(h.forms, 'sess_parent', 'form.created', { form });
-    h.forms.answerStep(h.questions.getStep('frm_dup#0')!, 'ok');
+    await h.forms.answerStep(h.questions.getStep('frm_dup#0')!, 'ok');
     await Promise.resolve();
     await Promise.resolve();
 
@@ -333,7 +333,7 @@ describe('OpencodeFormFlow', () => {
     );
   });
 
-  it('提问出卡：普通 requested 省略 reopen，__back__ 重开才带 true', () => {
+  it('提问出卡：普通 requested 省略 reopen，__back__ 重开才带 true', async () => {
     const h = makeHarness();
     feedForm(h.forms, 'sess_parent', 'form.created', {
       form: {
@@ -347,15 +347,15 @@ describe('OpencodeFormFlow', () => {
     expect(h.questionRequests[0]).toMatchObject({ requestId: 'frm_back#0' });
     expect(h.questionRequests[0]).not.toHaveProperty('reopen');
 
-    h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
+    await h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
     expect(h.questionRequests[1]).toMatchObject({ requestId: 'frm_back#1' });
     expect(h.questionRequests[1]).not.toHaveProperty('reopen');
 
-    h.forms.answerStep(h.questions.getStep('frm_back#1')!, '__back__');
+    await h.forms.answerStep(h.questions.getStep('frm_back#1')!, '__back__');
     expect(h.questionRequests[2]).toMatchObject({ requestId: 'frm_back#0', reopen: true });
 
     // 改答后向前重出被 back 收掉的卡，同属本次合法导航。
-    h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
+    await h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
     expect(h.questionRequests[3]).toMatchObject({ requestId: 'frm_back#1', reopen: true });
   });
 
@@ -380,7 +380,7 @@ describe('OpencodeFormFlow', () => {
     expect(req.options.map((o) => o.optionId)).toEqual([FORM_EXTERNAL_CONFIRM_OPTION_ID, FORM_SKIP_OPTION_ID]);
 
     const step = h.questions.getStep('frm_ext#0')!;
-    h.forms.answerStep(step, FORM_EXTERNAL_CONFIRM_OPTION_ID);
+    await h.forms.answerStep(step, FORM_EXTERNAL_CONFIRM_OPTION_ID);
     await Promise.resolve();
     await Promise.resolve();
 
@@ -406,7 +406,7 @@ describe('OpencodeFormFlow', () => {
     );
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('alert(1)');
     warnSpy.mockRestore();
-    hSkip.forms.answerStep(hSkip.questions.getStep('frm_ext_skip#0')!, FORM_SKIP_OPTION_ID);
+    await hSkip.forms.answerStep(hSkip.questions.getStep('frm_ext_skip#0')!, FORM_SKIP_OPTION_ID);
     await Promise.resolve();
     await Promise.resolve();
     expect(hSkip.apiCalls[0]?.path).toMatch(/^\/api\/session\/global\/form\/frm_ext_skip\?message=/);
@@ -424,8 +424,8 @@ describe('OpencodeFormFlow', () => {
         ],
       },
     });
-    hMixed.forms.answerStep(hMixed.questions.getStep('frm_ext_mixed#0')!, 'prod');
-    hMixed.forms.answerStep(hMixed.questions.getStep('frm_ext_mixed#1')!, FORM_SKIP_OPTION_ID);
+    await hMixed.forms.answerStep(hMixed.questions.getStep('frm_ext_mixed#0')!, 'prod');
+    await hMixed.forms.answerStep(hMixed.questions.getStep('frm_ext_mixed#1')!, FORM_SKIP_OPTION_ID);
     await Promise.resolve();
     await Promise.resolve();
     expect(hMixed.apiCalls).toHaveLength(1);
@@ -477,7 +477,7 @@ describe('OpencodeFormFlow', () => {
     expect(h.questionRequests[0]?.body).toContain('Configure options');
     expect(h.questionRequests[0]?.options.map((o) => o.optionId)).toEqual(['true', 'false', FORM_SKIP_OPTION_ID]);
 
-    h.forms.answerStep(h.questions.getStep('frm_typed#0')!, 'true');
+    await h.forms.answerStep(h.questions.getStep('frm_typed#0')!, 'true');
     // conditionalSkipped (when enabled === false) 被跳过，直接弹出 ratio (#2) 并带 prefill；formMessage 不重复出现
     // 因前导问题 #0 已显式作答，#2 的 canBack 必须为 true（能跨过被跳过项返回 #0）。
     expect(h.questionRequests[1]).toMatchObject({
@@ -493,14 +493,14 @@ describe('OpencodeFormFlow', () => {
     expect(() => h.forms.answerStep(h.questions.getStep('frm_typed#2')!, undefined, '12')).toThrow();
     expect(h.apiCalls).toHaveLength(0);
 
-    h.forms.answerStep(h.questions.getStep('frm_typed#2')!, undefined, '3.5');
+    await h.forms.answerStep(h.questions.getStep('frm_typed#2')!, undefined, '3.5');
 
     // integer 接收 '3.5'（非整数）必须在本地拦截，绝不把 raw string 发给服务端
     expect(() => h.forms.answerStep(h.questions.getStep('frm_typed#3')!, undefined, '3.5')).toThrow();
     expect(h.apiCalls).toHaveLength(0);
     expect(h.questions.getQuestion('frm_typed#3')?.status).toBe('pending');
 
-    h.forms.answerStep(h.questions.getStep('frm_typed#3')!, undefined, '42');
+    await h.forms.answerStep(h.questions.getStep('frm_typed#3')!, undefined, '42');
     await Promise.resolve();
     await Promise.resolve();
 
@@ -536,7 +536,7 @@ describe('OpencodeFormFlow', () => {
     expect(resolved?.optionId).toBeUndefined();
   });
 
-  it('★ custom 默认闭/开口径对齐上游：typed string(options) 与 multiselect 默认禁自由文本，无选项 string 忽略 custom:false', () => {
+  it('★ custom 默认闭/开口径对齐上游：typed string(options) 与 multiselect 默认禁自由文本，无选项 string 忽略 custom:false', async () => {
     const h = makeHarness();
     feedForm(h.forms, 'sess_parent', 'form.created', {
       form: {
@@ -553,24 +553,24 @@ describe('OpencodeFormFlow', () => {
     expect(h.questionRequests[0]?.allowFreeText).toBe(false);
     expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#0')!, 'custom-val')).toThrow();
     expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#0')!, undefined, 'custom note')).toThrow();
-    h.forms.answerStep(h.questions.getStep('frm_custom#0')!, 'fast');
+    await h.forms.answerStep(h.questions.getStep('frm_custom#0')!, 'fast');
 
     // 1) type:'multiselect'（未设 custom）：禁自由文本且拦截选项外数组项
     expect(h.questionRequests[1]?.allowFreeText).toBe(false);
     expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#1')!, ['not-an-option'])).toThrow();
     expect(() => h.forms.answerStep(h.questions.getStep('frm_custom#1')!, undefined, 'custom note')).toThrow();
-    h.forms.answerStep(h.questions.getStep('frm_custom#1')!, ['x']);
+    await h.forms.answerStep(h.questions.getStep('frm_custom#1')!, ['x']);
 
     // 2) 无 options 的 type:'string' 即使传 custom:false 也允许自由文本
     expect(h.questionRequests[2]?.allowFreeText).toBe(true);
-    h.forms.answerStep(h.questions.getStep('frm_custom#2')!, undefined, 'hello free text');
+    await h.forms.answerStep(h.questions.getStep('frm_custom#2')!, undefined, 'hello free text');
     expect(h.apiCalls).toHaveLength(1);
     expect(JSON.parse(h.apiCalls[0]?.init?.body ?? '{}')).toEqual({
       answer: { closedStr: 'fast', closedMulti: ['x'], freeStr: 'hello free text' },
     });
   });
 
-  it('★ defaultSelected 映射 boolean / multiselect / 闭集枚举，不再错误混入自由文本 prefill', () => {
+  it('★ defaultSelected 映射 boolean / multiselect / 闭集枚举，不再错误混入自由文本 prefill', async () => {
     const h = makeHarness();
     feedForm(h.forms, 'sess_parent', 'form.created', {
       form: {
@@ -604,11 +604,11 @@ describe('OpencodeFormFlow', () => {
 
     expect(h.questionRequests[0]?.defaultSelected).toEqual(['false']);
     expect(h.questionRequests[0]?.prefill).toBeUndefined();
-    h.forms.answerStep(h.questions.getStep('frm_def#0')!, 'false');
+    await h.forms.answerStep(h.questions.getStep('frm_def#0')!, 'false');
 
     expect(h.questionRequests[1]?.defaultSelected).toEqual(['a', 'c']);
     expect(h.questionRequests[1]?.prefill).toBeUndefined();
-    h.forms.answerStep(h.questions.getStep('frm_def#1')!, ['a', 'c']);
+    await h.forms.answerStep(h.questions.getStep('frm_def#1')!, ['a', 'c']);
 
     expect(h.questionRequests[2]?.defaultSelected).toEqual(['safe']);
     expect(h.questionRequests[2]?.prefill).toBeUndefined();
@@ -642,18 +642,18 @@ describe('OpencodeFormFlow', () => {
     });
 
     // 选 true：跳过 visible #1 (branchB)，弹出 visible #2 (confirm)，且 canBack 为 true
-    h.forms.answerStep(h.questions.getStep('frm_skip_back#0')!, 'true');
+    await h.forms.answerStep(h.questions.getStep('frm_skip_back#0')!, 'true');
     expect(h.questionRequests[1]).toMatchObject({ requestId: 'frm_skip_back#2', canBack: true });
 
     // 在 #2 点上一题：跨过被跳过的 #1 回到 #0 并带 reopen: true
-    h.forms.answerStep(h.questions.getStep('frm_skip_back#2')!, '__back__');
+    await h.forms.answerStep(h.questions.getStep('frm_skip_back#2')!, '__back__');
     expect(h.questionRequests[2]).toMatchObject({ requestId: 'frm_skip_back#0', reopen: true, canBack: false });
 
     // 改选 false：条件变为激活 #1 (branchB)
-    h.forms.answerStep(h.questions.getStep('frm_skip_back#0')!, 'false');
+    await h.forms.answerStep(h.questions.getStep('frm_skip_back#0')!, 'false');
     expect(h.questionRequests[3]).toMatchObject({ requestId: 'frm_skip_back#1', canBack: true });
-    h.forms.answerStep(h.questions.getStep('frm_skip_back#1')!, undefined, 'need B');
-    h.forms.answerStep(h.questions.getStep('frm_skip_back#2')!, 'go');
+    await h.forms.answerStep(h.questions.getStep('frm_skip_back#1')!, undefined, 'need B');
+    await h.forms.answerStep(h.questions.getStep('frm_skip_back#2')!, 'go');
     await Promise.resolve();
     await Promise.resolve();
 
