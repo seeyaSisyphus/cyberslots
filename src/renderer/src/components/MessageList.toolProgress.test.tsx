@@ -67,6 +67,11 @@ afterEach(async () => {
 beforeEach(() => {
   mockChat.sessions[0]!.status = 'idle';
   vi.useFakeTimers();
+  // 夹具时间戳是固定小整数（1000/2000/3000），若让假时钟从真实 now 起走，
+  // 组头聚合耗时 = now - createdAt 会随墙钟漂成「29942906m 5s」这类天文值，
+  // 其秒位在满载时会偶然等于断言里的 12s / 1s → 假红。把系统时间钉在夹具附近，
+  // 让任何墙钟外推都稳定落在 ~5s。
+  vi.setSystemTime(8000);
   // 回合统计行的费用查询走 preload 桥：jsdom 里给最小替身。
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     turnUsageCosts: async () => [],
