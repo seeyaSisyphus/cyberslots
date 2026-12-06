@@ -124,6 +124,26 @@ export type DataDirSource = 'beside' | 'fallback' | 'default';
 /** macOS 每用户临时目录（`$TMPDIR` 典型形态 `/var/folders/<2>/<id>/T` 与 `/private/var/folders/.../T`）。 */
 const DARWIN_USER_TMPDIR_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/i;
 
+/**
+ * 与宿主平台无关的「临时根」词法判定。
+ *
+ * 为什么需要它：darwin 分支要在**任意宿主**上判定 POSIX 临时根（单测在 Windows 宿主上
+ * 把 platform 模拟成 darwin）。此时 `/tmp`、`/var/folders/...` 在 Windows 上并不存在，
+ * `isPathWithinPhysical` 的 realpath 语义会退化成假阴性；反过来 Windows 的 `%TEMP%`
+ * （`C:\Users\RUNNER~1\...`）在 posix 语义下也切不出父级。故这里先做一次纯字符串归一
+ * （`\`→`/`、折叠重复分隔符、去尾斜杠、忽略大小写），再做根前缀比较 —— 与磁盘无关。
+ */
+function isTempPathLexical(p: string): boolean {
+  const norm = (s: string): string =>
+    s.replace(/\\/gu, '/').replace(/\/{2,}/gu, '/').replace(/\/+$/u, '').toLowerCase();
+  const child = norm(p);
+  if (!child) return false;
+  const roots = [norm(tmpdir()), '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp'].filter((root) => root.length > 0);
+  if (roots.some((root) => child === root || child.startsWith(`${root}/`))) return true;
+  return /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/t(?:\/|$)/u.test(child);
+}
+
+
 /** 兜底指引是否被指向了临时目录。隔离跑打包版（冒烟/探针）曾把临时 userData
  *  经 syncFallbackPointer 写进全局兜底，此后「重建删掉 exe 旁指针 → 穿透读
  *  兜底」就会把正式启动带到临时目录（表现为数据全空、路径莫名改变）。
@@ -137,6 +157,8 @@ function isTempDir(p: string): boolean {
     // /private/var/tmp 及 /var/folders/.../T，杜绝「首次生效、换环境重启静默回落默认目录」。
     const canonical = canonicalPathOrAncestorOf(p).normalize('NFC');
     return (
+      // 词法判定先行：跨宿主（Windows 上跑 darwin 分支）时 realpath 语义会假阴性。
+      isTempPathLexical(p) ||
       isPathWithinPhysical(p, tmpdir()) ||
       isPathWithinPhysical(p, '/tmp') ||
       isPathWithinPhysical(p, '/private/tmp') ||
