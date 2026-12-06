@@ -4,7 +4,7 @@ import {
   createFakeSettingsStore,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import type { AppSettings, EngineConfigsSnapshot, EngineId } from '@shared/types';
+import type { AppSettings, DshCatalog, EngineConfigsSnapshot, EngineId } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 
@@ -474,13 +474,13 @@ describe('engineCatalogFacade', () => {
       }),
     );
     const settings = makeSettingsStore();
-    const slowDsh = Promise.withResolvers<{ models: []; presets: []; error?: string }>();
+    const slowDsh = Promise.withResolvers<DshCatalog>();
     let dshCalls = 0;
     const dshCatalog = createFakeDshCatalogService();
     vi.spyOn(dshCatalog, 'get').mockImplementation(async () => {
       dshCalls += 1;
-      if (dshCalls === 1) return slowDsh.promise as never;
-      return { models: [], presets: [] } as never;
+      if (dshCalls === 1) return slowDsh.promise;
+      return { models: [], presets: [] };
     });
 
     let agyCalls = 0;

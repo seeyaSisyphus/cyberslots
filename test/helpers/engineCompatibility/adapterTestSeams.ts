@@ -84,6 +84,7 @@ import type { TurnOrdering } from '../../../src/main/engine/session/turnOrdering
 import { rowSegments, type UsageRowCacheEntry } from '../../../src/main/engine/session/sessionUsageLedgerCoordinator';
 import type { UsageRuntimeHost } from '../../../src/main/engine/session/sessionUsageRuntimeCoordinator';
 import type { TurnUsageAccumulator } from '../../../src/main/engine/turnUsage';
+import type { RuntimeLifecycleHost } from '../../../src/main/engine/session/sessionRuntimeLifecycle';
 import type { InFlightTurnStore } from '../../../src/main/engine/session/inFlightTurnTracker';
 import type { TurnInvariantMonitor } from '../../../src/main/engine/turnInvariantMonitor';
 import type { AntigravityAcpClientHandlers, AntigravityAcpProcess } from '../../../src/main/engine/antigravity/AntigravityAcpProcess';
@@ -740,6 +741,8 @@ export interface SessionManagerTestSeam {
   readonly runtimeLifecycle: {
     reconcileInvalidatedAntigravitySlot(slot: number, reason: 'removed' | 'logged-out'): Promise<void>;
   };
+  /** `runtimeLifecycle` 的宿主端口（可临时替换 `seedHistoryFor`，在槽位失效迁移途中插入并发方）。 */
+  readonly runtimeLifecycleHost: Pick<RuntimeLifecycleHost, 'seedHistoryFor'>;
 }
 
 export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
@@ -987,6 +990,10 @@ export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
     bumpAdapterEpoch: (s) => call('bumpAdapterEpoch', s),
     get runtimeLifecycle() {
       return Reflect.get(sm, 'runtimeLifecycle') as SessionManagerTestSeam['runtimeLifecycle'];
+    },
+    get runtimeLifecycleHost() {
+      const lifecycle = Reflect.get(sm, 'runtimeLifecycle') as object;
+      return Reflect.get(lifecycle, 'host') as SessionManagerTestSeam['runtimeLifecycleHost'];
     },
   };
 }

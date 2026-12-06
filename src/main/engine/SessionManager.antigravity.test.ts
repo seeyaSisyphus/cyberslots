@@ -2361,12 +2361,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       k2,
     );
 
-    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
-    manager = new SessionManager(
-      { get: offSettings } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
 
     try {
       // 父会话绑在 Free 槽 1
@@ -2443,12 +2441,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       k2,
     );
 
-    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
-    manager = new SessionManager(
-      { get: offSettings } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
 
     try {
       const parentId = 's-parent-restricted';
@@ -2514,12 +2510,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       k2,
     );
 
-    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
-    manager = new SessionManager(
-      { get: offSettings } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
 
     try {
       // 1) 父会话绑在已登出的槽 3 → XAgent 子会话不能继承槽 3，而应落到健康支持槽 2 且将 xhigh 钳制到 high
@@ -2589,12 +2583,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       k2,
     );
 
-    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
-    manager = new SessionManager(
-      { get: offSettings } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
 
     try {
         const sid = 's-rehome-xagent';
@@ -2665,11 +2657,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
       k2,
     );
-    manager = new SessionManager(
-      { get: offSettings } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
     try {
       const sid = 's-rehome-restricted';
       sessionManagerSeam(manager).sessions.set(
@@ -2724,11 +2715,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh' }],
       k2,
     );
-    manager = new SessionManager(
-      { get: () => ({ ...settings(), antigravityCliPath: cliPath, antigravityAutoSwitch: false }) } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
     try {
       const srcId = 's-fork-auth-req';
       sessionManagerSeam(manager).sessions.set(
@@ -2787,11 +2777,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
       k2,
     );
-    manager = new SessionManager(
-      { get: () => ({ ...settings(), antigravityCliPath: cliPath, antigravityAutoSwitch: false }) } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
     try {
       const srcId = 's-fork-cold-keep';
       sessionManagerSeam(manager).sessions.set(
@@ -2835,11 +2824,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       [{ slug: 'model-a', displayName: 'Model A', efforts: ['low', 'high'], defaultEffort: 'high' }],
       k2,
     );
-    manager = new SessionManager(
-      { get: () => ({ ...settings(), antigravityCliPath: cliPath, antigravityAutoSwitch: false }) } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: cliPath,
+    })).sm;
     try {
       // 1) 快速连切 model-a（仅 [low,high]）-> model-b（支持 xhigh）：Call 1 已被取代，不得把 effort 错降到 high
       let releaseFirstSetModel!: () => void;
@@ -2847,20 +2835,14 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
         releaseFirstSetModel = r;
       });
       const adapterSetEffort = vi.fn();
-      const adapter = {
+      const adapter = makeFakeEngineAdapter({
         commandsReady: Promise.resolve(),
-        async start() { return { engineSessionId: 'conv-r3' }; },
-        async prompt() {},
-        async cancel() {},
-        async setModel(m: string) {
-          if (m === 'model-a') await firstSetModelGate;
+        start: async () => ({ engineSessionId: 'conv-r3' }),
+        setModel: async (modelId: string) => {
+          if (modelId === 'model-a') await firstSetModelGate;
         },
         setEffort: adapterSetEffort,
-        async setMode() {},
-        async setPlanMode() {},
-        answerPermission() {},
-        async dispose() {},
-      } as unknown as FacetedEngineAdapter;
+      });
       const sRapid = 's-r3-rapid-model';
       sessionManagerSeam(manager).sessions.set(
         sRapid,
@@ -2884,7 +2866,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       sessionManagerSeam(manager).sessions.set(sSlot1, createTestLiveSession({ ...fakeMeta(sSlot1), antigravityAccountSlot: 1 }));
       sessionManagerSeam(manager).sessions.set(sSlot2, createTestLiveSession({ ...fakeMeta(sSlot2), antigravityAccountSlot: 2 }));
       sessionManagerSeam(manager).sessions.set(sActive, createTestLiveSession({ ...fakeMeta(sActive), antigravityAccountSlot: undefined }));
-      const snaps = (manager as unknown as { smState: { runtimeSnaps: Map<string, Record<string, unknown>> } }).smState.runtimeSnaps;
+      const snaps = sessionManagerSeam(manager).runtimeSnaps;
       for (const sid of [sSlot1, sSlot2, sActive]) {
         snaps.set(sid, {
           models: { current: 'model-b', available: ['model-a', 'model-b'] },
@@ -2911,30 +2893,22 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       });
       sessionManagerSeam(manager).sessions.set(sColdRace, liveRec);
       const orphanDispose = vi.fn(async () => undefined);
-      const injectedAdapter = {
-        commandsReady: Promise.resolve(),
-        async start() { return { engineSessionId: 'conv-orphan' }; },
-        async prompt() {},
-        async cancel() {},
-        async setModel() {},
-        async setMode() {},
-        async setPlanMode() {},
-        answerPermission() {},
+      const injectedAdapter = makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: 'conv-orphan' }),
         dispose: orphanDispose,
-      } as unknown as FacetedEngineAdapter;
-      const runtimeLifecycle = sessionManagerSeam(manager).runtimeLifecycle as unknown as {
-        host: { seedHistoryFor: (id: string, opts: { replayOriginal: boolean }) => Promise<void> };
-        reconcileInvalidatedAntigravitySlot: (slot: number, reason: 'removed' | 'logged-out') => Promise<void>;
-      };
-      const origSeed = runtimeLifecycle.host.seedHistoryFor;
-      runtimeLifecycle.host.seedHistoryFor = vi.fn(async (id, opts) => {
-        await origSeed(id, opts);
+      });
+      const lifecycleSeam = sessionManagerSeam(manager);
+      const lifecycleHost = lifecycleSeam.runtimeLifecycleHost;
+      const origSeed = lifecycleHost.seedHistoryFor;
+      lifecycleHost.seedHistoryFor = vi.fn(async (id: string, opts?: { replayOriginal?: boolean }) => {
+        const seeded = await origSeed(id, opts);
         if (id === sColdRace) liveRec.adapter = injectedAdapter;
+        return seeded;
       });
       try {
-        await runtimeLifecycle.reconcileInvalidatedAntigravitySlot(2, 'logged-out');
+        await lifecycleSeam.runtimeLifecycle.reconcileInvalidatedAntigravitySlot(2, 'logged-out');
       } finally {
-        runtimeLifecycle.host.seedHistoryFor = origSeed;
+        lifecycleHost.seedHistoryFor = origSeed;
       }
       expect(orphanDispose).toHaveBeenCalledTimes(1);
       expect(liveRec.adapter).toBeUndefined();
@@ -2946,11 +2920,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
   }, 60_000);
 
   it('Round 4 回归：clearAntigravityRuntimeModels 同步清 runtimeFolds 防旧 Pro 模型复活，且竞态 buildAdapter 不污染活 meta', async () => {
-    manager = new SessionManager(
-      { get: () => ({ ...settings(), antigravityAutoSwitch: false }) } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    manager = createTestSessionManager(state.dir, () => ({
+      antigravityAutoSwitch: false,
+      antigravityCliPath: join(state.dir, 'usage.cjs'),
+    })).sm;
 
     // 1) P1-1: 同槽降级/重登清运行时模型后，下一次 setModel 发出的 session.meta 不得从 runtimeFolds 复活旧 Pro 列表
     const sFold = 's-r4-fold-clear';
@@ -2960,17 +2933,12 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     );
     sessionManagerSeam(manager).sessions.set(sFold, liveFold);
 
-    const emittedEnvelopes: Array<{ sessionId: string; event: EngineEvent; runtimePatch?: Record<string, unknown> }> = [];
+    const emittedEnvelopes: EngineEventEnvelope[] = [];
     const offBatch = manager.domainEvents.onEnvelopeBatch((batch: readonly EngineEventEnvelope[]) => {
-      for (const env of batch) emittedEnvelopes.push(env as unknown as typeof emittedEnvelopes[number]);
+      for (const env of batch) emittedEnvelopes.push(env);
     });
-    const eventRouter = (manager as unknown as {
-      eventRouter: {
-        onEngineEvent: (sid: string, ev: EngineEvent, epoch: number) => void;
-        flushBatchNow: () => void;
-      };
-    }).eventRouter;
-    eventRouter.onEngineEvent(
+    const routerSeam = sessionManagerSeam(manager);
+    routerSeam.onEngineEvent(
       sFold,
       {
         type: 'models.update',
@@ -2979,17 +2947,17 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       },
       1,
     );
-    eventRouter.onEngineEvent(
+    routerSeam.onEngineEvent(
       sFold,
       { type: 'thinking.update', current: 'xhigh', available: ['low', 'high', 'xhigh'] },
       1,
     );
-    eventRouter.onEngineEvent(
+    routerSeam.onEngineEvent(
       sFold,
       { type: 'modes.update', current: 'default', available: ['default', 'auto'], planMode: false },
       1,
     );
-    eventRouter.flushBatchNow();
+    routerSeam.flushBatchNow();
 
     // 模拟同槽 Pro→Free 降级：清理槽 2 运行时模型与思考档
     manager.clearAntigravityRuntimeModels(2);
@@ -2997,7 +2965,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
 
     // 随后用户切换模型：session.meta 不应携带复活的旧 Pro models.available
     await manager.setModel(sFold, 'gemini-4-hydrogen');
-    eventRouter.flushBatchNow();
+    routerSeam.flushBatchNow();
     offBatch();
     const metaEnv = emittedEnvelopes.find((e) => e.sessionId === sFold && e.event.type === 'session.meta');
     expect(metaEnv).toBeDefined();
@@ -3029,17 +2997,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       // 模拟 antigravity.plugin.createAdapter 在 await 恢复后回写解析到的槽位与收敛后的 effort
       meta.antigravityAccountSlot = 2;
       meta.effort = 'low';
-      return {
-        commandsReady: Promise.resolve(),
-        async start() { return { engineSessionId: 'stale-conv' }; },
-        async prompt() {},
-        async cancel() {},
-        async setModel() {},
-        async setMode() {},
-        async setPlanMode() {},
-        answerPermission() {},
+      return makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: 'stale-conv' }),
         dispose: staleDispose,
-      } as unknown as FacetedEngineAdapter;
+      });
     });
     const startPromise = sessionManagerSeam(manager).startRuntime(liveCloseRace);
     await Promise.race([
