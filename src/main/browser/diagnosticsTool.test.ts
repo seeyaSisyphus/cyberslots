@@ -59,7 +59,7 @@ const tempDirs: string[] = [];
 afterEach(() => {
   while (tempDirs.length) {
     const dir = tempDirs.pop()!;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -448,10 +448,17 @@ describe("SourceMap v3 Base64-VLQ 解码与 Console 堆栈还原", () => {
         { mode: "heap" },
         customTarget,
       );
-      expect(statSync(wsDir).mode & 0o777).toBe(0o755);
-      expect(statSync(customTarget).mode & 0o777).toBe(0o600);
+      // Windows 不支持 POSIX mode：chmod 只切只读位，目录 statSync 恒报 0o666（实测 438），
+      // 权限断言只在 POSIX 有意义（产品侧 chmod 亦已按平台静默跳过，见 diagnosticsTool）。
+      if (process.platform !== "win32") {
+        expect(statSync(wsDir).mode & 0o777).toBe(0o755);
+        expect(statSync(customTarget).mode & 0o777).toBe(0o600);
+      } else {
+        // 无 mode 可验时仍确认自定义目标写成功（证明没有越权改写/跳过落盘）。
+        expect(existsSync(customTarget)).toBe(true);
+      }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 
     // 4) A-M6: SourceMap 拒绝跨域重定向响应 + 流式超限 cancel reader
@@ -539,7 +546,7 @@ describe("SourceMap v3 Base64-VLQ 解码与 Console 堆栈还原", () => {
           "Heap snapshot write backpressure buffer limit exceeded; aborted to prevent memory buildup",
         );
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
     } finally {
       setMainLang("zh");

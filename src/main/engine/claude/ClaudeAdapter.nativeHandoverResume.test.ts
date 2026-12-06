@@ -524,6 +524,13 @@ describe('resume session_id 错配兜底', () => {
       fakeSessions.push(session);
       await session.start();
       await session.push(initFrame('expected-id'));
+      // `vi.getTimerCount()` 是**全进程**的假定时器计数：init 帧会顺带排上两枚与本用例无关的
+      // 进程级单例去抖（compatAudit 推送节流 1.5s、claudeModelWindows 落盘去抖 0.5s）。单跑
+      // 本用例时它们必然在场，串跑时又取决于前序用例是否已预热单例——Windows coverage lane
+      // 因此读到 2（单跑可复现 3）而不是 1。先把这两枚去抖排空，计数才只反映本用例关心的
+      // 8s 内部命令定时器（多一个都说明有重复副作用，少一个说明提前泄漏）。
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(vi.getTimerCount()).toBe(0);
 
       const flushToRequest = async (substr: string): Promise<void> => {
         for (let i = 0; i < 100; i += 1) {
