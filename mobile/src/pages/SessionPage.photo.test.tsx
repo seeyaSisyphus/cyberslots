@@ -144,6 +144,12 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     // 断言必须成功触发 input.click()，且发生在 pop-out 离开动画生效前
     expect(inputClickSpy).toHaveBeenCalledTimes(1);
     expect(clickTriggeredBeforeMenuLeave).toBe(true);
+
+    // triggerPickerInput 用 30ms 微延迟收菜单：必须在本用例内排干，否则回调会在
+    // 用例结束（jsdom 环境已撤除）后才触发 setState，报 window is not defined。
+    await act(async () => {
+      await waitDelay(40);
+    });
   });
 
   it('选图触发 change 后：图片加入草稿并在输入框上方呈现缩略图', async () => {
@@ -303,5 +309,10 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
 
     expect(clickSpy).toHaveBeenCalledTimes(1);
     clickSpy.mockRestore();
+
+    // 同上：排干 30ms 微延迟回调，避免用例结束后再 setState。
+    await act(async () => {
+      await waitDelay(40);
+    });
   });
 });
