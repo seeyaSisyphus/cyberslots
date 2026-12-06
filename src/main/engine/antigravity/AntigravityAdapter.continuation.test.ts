@@ -2686,6 +2686,12 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     const geminiDir = join(tempRoot, '.gemini');
     const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
     const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    // 事件驱动握手：让子进程把「追加 ACP 失败日志」推迟到父进程真正起跑回合之后再写。
+    // 父进程的失败日志游标（turnFailureLogMark）在起跑时刻按文件 size 锚定，只读锚点之后的增量；
+    // 满载（CI windows-latest / 本机 2 核 + 3 个满载忙循环）下父进程起跑可能晚于子进程 15ms 的写入，
+    // 锚点一旦越过这两行就再也读不到 —— 实测 quota 收口永不发生、errors=0 永久超时；
+    // 把同一写入推迟到 300ms（晚于锚定）即稳定恢复。故这里改成信号文件驱动，不再赌毫秒相位。
+    const appendSignalFile = join(tempRoot, 'append-signal');
     mkdirSync(logsDir, { recursive: true });
     writeFileSync(transcriptFile, '', 'utf8');
     const childId = '25000000-0000-4000-8000-000000000001';
@@ -2716,8 +2722,13 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
         result(message.id, { stopReason: 'end_turn' });
         const path = require('node:path');
         const logFile = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log', 'acp-server-test-' + process.pid + '.log');
-        setTimeout(() => fs.appendFileSync(logFile, '${firstLine}'), 15);
-        setTimeout(() => fs.appendFileSync(logFile, '${secondLine}'), 35);
+        const signalFile = ${JSON.stringify(appendSignalFile)};
+        const appendTimer = setInterval(() => {
+          if (!fs.existsSync(signalFile)) return;
+          clearInterval(appendTimer);
+          fs.appendFileSync(logFile, '${firstLine}');
+          setTimeout(() => fs.appendFileSync(logFile, '${secondLine}'), 20);
+        }, 5);
       `,
     });
     cleanups.push(async () => {
@@ -2727,7 +2738,10 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
 
     await h.adapter.start();
     await h.adapter.prompt('测试日志优先级');
-    await waitFor(() => of(h.events, 'error').length === 1, 3_000);
+    // 先等到父进程真正起跑回合（失败日志游标已锚定），再放行子进程追加失败日志。
+    await waitFor(() => of(h.events, 'turn.started').length >= 1, 30_000);
+    writeFileSync(appendSignalFile, 'go');
+    await waitFor(() => of(h.events, 'error').length === 1, 30_000);
     expect(of(h.events, 'error')[0]).toMatchObject({
       code: 'antigravity-quota-exhausted',
       quotaExhausted: true,
@@ -2990,12 +3004,20 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
     mkdirSync(parentLogsDir, { recursive: true });
     const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
     writeFileSync(parentTxFile, '', 'utf8');
+    // 事件驱动握手：下一回合回复必须在父进程「自起回合已起跑」之后落盘 —— 起跑时
+    // markSpontaneousTurnStart 会把首拍转录游标直接锚到当前文件 size，先落盘的内容会被整段
+    // 当作回合前既有步骤跳过。满载（CI windows-latest / 本机 2 核 + 3 个满载忙循环）下 20ms 的
+    // 写入确实会早于锚定：实测 turn.ended 只有 2 条、TURN3_FINAL_SURVIVED 永不出现（condition
+    // timed out，CI 注解落在本用例的 waitFor）。故改成信号文件驱动，不再赌毫秒相位。
+    // 静默窗口同时放宽到 300ms：轮询间隔 10ms（Windows 计时器粒度约 15.6ms）+ 文件读取代价必须
+    // 稳稳落在窗口内，40ms 只剩不到两个轮询拍，满载下会踩线。
+    const transcriptSignalFile = join(tempRoot, 'transcript-signal');
 
     const h = createAntigravityHarness({
       adapter: {
         permissionMode: 'yolo',
         transcriptPollMs: 10,
-        selfResumedQuietMs: 40,
+        selfResumedQuietMs: 300,
         acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
       },
       promptHandler: `
@@ -3007,14 +3029,18 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
         setTimeout(() => {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=${child1} content=q1-done' } });
         }, 10);
-        setTimeout(() => {
+        const signalFile = ${JSON.stringify(transcriptSignalFile)};
+        const writeNextTurn = () => {
+          if (!fs.existsSync(signalFile)) return;
+          clearInterval(writeTimer);
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN2_ACP_DONE' } });
           fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
             JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN2_ACP_DONE', tool_calls: [] }),
             JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${child2} content=q2-done\\n</SYSTEM_MESSAGE>' }),
             JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN3_FINAL_SURVIVED', tool_calls: [] }),
           ].join('\\n') + '\\n');
-        }, 20);
+        };
+        const writeTimer = setInterval(writeNextTurn, 5);
       `,
     });
     cleanups.push(async () => {
@@ -3024,6 +3050,9 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
 
     await h.adapter.start();
     await h.adapter.prompt('测试静默窗口内下轮回复不丢失');
+    // 等自起回合（turnId=2）起跑：此时转录游标已锚定，再放行子进程落盘下一回合回复
+    await waitFor(() => of(h.events, 'turn.started').length >= 2, 30_000);
+    writeFileSync(transcriptSignalFile, 'go');
 
     await waitFor(() =>
       of(h.events, 'turn.ended').length >= 3 &&
@@ -3047,12 +3076,17 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
     mkdirSync(parentLogsDir, { recursive: true });
     const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
     writeFileSync(parentTxFile, '', 'utf8');
+    // 事件驱动握手（同「第 2 个子代理通知」用例）：下一回合回复必须在自起回合起跑、转录游标已锚定
+    // 之后再落盘，否则先落盘的步骤会被 markSpontaneousTurnStart 的首拍锚点整段跳过；满载下 20ms
+    // 的写入会早于锚定 → TURN3_AFTER_UNLINKED 永不出现（CI coverage lane 实测 condition timed out）。
+    // 静默窗口同步放宽到 300ms，给「轮询 + 文件读取」留出远大于 40ms 的余量。
+    const transcriptSignalFile = join(tempRoot, 'transcript-signal');
 
     const h = createAntigravityHarness({
       adapter: {
         permissionMode: 'yolo',
         transcriptPollMs: 10,
-        selfResumedQuietMs: 40,
+        selfResumedQuietMs: 300,
         acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
       },
       promptHandler: `
@@ -3063,14 +3097,18 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
         setTimeout(() => {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=${child1} content=u1-done' } });
         }, 10);
-        setTimeout(() => {
+        const signalFile = ${JSON.stringify(transcriptSignalFile)};
+        const writeNextTurn = () => {
+          if (!fs.existsSync(signalFile)) return;
+          clearInterval(writeTimer);
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN2_ACP_DONE' } });
           fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
             JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN2_ACP_DONE', tool_calls: [] }),
             JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\\nUNLINKED_DONE\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' }),
             JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN3_AFTER_UNLINKED', tool_calls: [] }),
           ].join('\\n') + '\\n');
-        }, 20);
+        };
+        const writeTimer = setInterval(writeNextTurn, 5);
       `,
     });
     cleanups.push(async () => {
@@ -3080,6 +3118,9 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
 
     await h.adapter.start();
     await h.adapter.prompt('测试 unlinked 命令完成后下轮回复保留');
+    // 等自起回合（turnId=2）起跑：此时转录游标已锚定，再放行子进程落盘下一回合回复
+    await waitFor(() => of(h.events, 'turn.started').length >= 2, 30_000);
+    writeFileSync(transcriptSignalFile, 'go');
 
     await waitFor(() =>
       of(h.events, 'turn.ended').length >= 3 &&

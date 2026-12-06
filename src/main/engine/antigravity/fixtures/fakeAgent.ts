@@ -254,8 +254,19 @@ export function createAntigravityHarness(options: AntigravityHarnessOptions): An
   };
 }
 
-/** 轮询等待条件成立（子进程事件没有同步 Promise 可等）。 */
-export async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+/**
+ * 轮询等待条件成立（子进程事件没有同步 Promise 可等）。
+ *
+ * 预算默认 30s（原 2s）。等待面横跨「真子进程 spawn → stdio 管道投递 → 子进程/父进程文件落盘 →
+ * 父进程轮询到」整条链路，CI 的 Windows lane（windows-latest，`test (vitest)` 与 `coverage`）
+ * 实测 2s 会被顶穿：注解直接落在本函数的 `condition timed out` 抛出点。满载依据：8 核开发机用
+ * 2 核 + 3 个满载忙循环复现同一条 `condition timed out` —— 同一批等待的端到端延迟从百毫秒级
+ * 涨到数百毫秒到秒级（isolated ≈0.1s / 满载 ≈0.4–0.6s），且个别用例会因相位翻转永久等不到
+ * （见各调用点的事件驱动握手）。按仓库口径（全局 testTimeout 60s）取 30s：约为满载实测的
+ * 数十倍余量，同时仍低于 60s 上限 —— 真卡死时报的是这里的具体调用点，而不是笼统的
+ * 「Test timed out」。显式传参的调用点不受影响；不要改成无限等待。
+ */
+export async function waitFor(predicate: () => boolean, timeoutMs = 30_000): Promise<void> {
   const start = Date.now();
   while (!predicate()) {
     if (Date.now() - start > timeoutMs) throw new Error('condition timed out');
