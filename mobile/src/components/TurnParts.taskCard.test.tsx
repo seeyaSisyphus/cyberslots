@@ -9,6 +9,8 @@
  *  ③ 展开态：出现过程流（思考/正文），且旧 events 摘要行让位；
  *  ④ 旧数据无转录时回落旧 events 渲染（零回归）。
  */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -268,8 +270,111 @@ describe('跨引擎子代理卡（xagent）：卡头图标换引擎字形，引�
     expect(avatarOf(el).querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.claude);
     expect(avatarOf(el).className).toContain('xagent-done-avatar');
     expect(avatarOf(el).className).not.toContain('subagent-done-avatar');
+    expect(avatarOf(el).className).not.toContain('ring-');
+    expect(avatarOf(el).querySelector('svg')?.style.color).toContain('--claude-brand');
     expect(el.textContent).toMatch(/Done|已完成/);
     expect(el.textContent).not.toContain('Claude Code');
+  });
+
+  it('单色引擎字形（Kimi Code）从进行态到完成态保持 var(--ink) 不变色，且完成圆片无绿环', async () => {
+    const kimiRunning: ToolCallMsg = {
+      ...XAGENT,
+      id: 'm-xagent-kimi-run',
+      status: 'in_progress',
+      task: { ...XAGENT.task, subagent: { ...XAGENT.task?.subagent, agentType: 'Kimi Code' } },
+    };
+    const running = await render(kimiRunning);
+    const runCircle = avatarOf(running);
+    const runSvg = runCircle.querySelector('svg')!;
+    expect(runSvg.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.kimi);
+    expect(runSvg.getAttribute('fill')).toBe('currentColor');
+    expect(runSvg.style.color).toBe('');
+    expect(runCircle.className).toContain('text-ink');
+
+    const done = await render({ ...kimiRunning, id: 'm-xagent-kimi-done', status: 'completed' });
+    const doneCircle = avatarOf(done);
+    const doneSvg = doneCircle.querySelector('svg')!;
+    expect(doneSvg.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.kimi);
+    expect(doneSvg.getAttribute('fill')).toBe('currentColor');
+    expect(doneSvg.style.color).toBe('');
+    expect(doneCircle.className).toContain('xagent-done-avatar');
+    expect(doneCircle.className).not.toContain('subagent-done-avatar');
+    expect(doneCircle.className).not.toContain('ring-');
+
+    // 验证手机端样式表中的 .xagent-done-avatar 位于 @tailwind utilities 之后且不在 @layer/@media 内：
+    // 必须为纯净中性 bg-hover + 主墨色 var(--ink)，禁止套绿环（box-shadow/border）或染绿/降灰。
+    const css = readFileSync(resolve(__dirname, '../styles/index.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const utilMatch = [...css.matchAll(/@tailwind\s+utilities\s*;/g)].at(-1);
+    expect(utilMatch, '缺少 @tailwind utilities;').toBeTruthy();
+    const utilEnd = utilMatch!.index! + utilMatch![0].length;
+    const topLevelBlocks: Array<{ pos: number; selectors: string[]; body: string }> = [];
+    const nestedAtMatches: string[] = [];
+    let i = 0;
+    let segStart = 0;
+    const stack: Array<{ isAt: boolean; start: number }> = [];
+    while (i < css.length) {
+      const ch = css[i];
+      if (ch === '{') {
+        const header = css.slice(segStart, i).trim();
+        stack.push({ isAt: header.startsWith('@'), start: i });
+        if (stack.length === 1 && !header.startsWith('@')) {
+          const close = css.indexOf('}', i);
+          if (close < 0) break;
+          topLevelBlocks.push({
+            pos: segStart,
+            selectors: header.split(',').map((s) => s.trim()).filter(Boolean),
+            body: css.slice(i + 1, close),
+          });
+          stack.pop();
+          i = close + 1;
+          segStart = i;
+          continue;
+        }
+        i += 1;
+        segStart = i;
+        continue;
+      }
+      if (ch === '}') {
+        const frame = stack.pop();
+        if (frame?.isAt && css.slice(frame.start, i).includes('.xagent-done-avatar')) {
+          nestedAtMatches.push(css.slice(frame.start, i));
+        }
+        i += 1;
+        segStart = i;
+        continue;
+      }
+      if (ch === ';' && stack.length === 0) {
+        i += 1;
+        segStart = i;
+        continue;
+      }
+      i += 1;
+    }
+    expect(nestedAtMatches).toEqual([]);
+    const beforeUtilHits = topLevelBlocks.filter(
+      (b) => b.pos < utilEnd && b.selectors.includes('.xagent-done-avatar'),
+    );
+    expect(beforeUtilHits).toEqual([]);
+    const matches = topLevelBlocks.filter(
+      (b) => b.pos >= utilEnd && b.selectors.includes('.xagent-done-avatar'),
+    );
+    expect(matches.length).toBeGreaterThanOrEqual(1);
+    const decls = new Map<string, string>();
+    for (const block of matches) {
+      expect(block.body).not.toMatch(/--subagent-done|--ink-soft/);
+      for (const raw of block.body.split(';')) {
+        const idx = raw.indexOf(':');
+        if (idx < 0) continue;
+        decls.set(raw.slice(0, idx).trim().toLowerCase(), raw.slice(idx + 1).trim());
+      }
+    }
+    expect(decls.get('background-color')).toBe('var(--bg-hover)');
+    expect(decls.has('background')).toBe(false);
+    expect(decls.get('color')).toBe('var(--ink)');
+    expect(decls.has('box-shadow')).toBe(false);
+    expect(decls.has('border')).toBe(false);
+    expect(decls.has('border-color')).toBe(false);
+    expect(decls.has('outline')).toBe(false);
   });
 
   it('xagent 失败态用中性圆片 + 细红环（不染红底），取消态图标去饱和半透，兜底/回执不亮绿环', async () => {

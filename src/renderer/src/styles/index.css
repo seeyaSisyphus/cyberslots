@@ -2882,11 +2882,10 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--subagent-done);
 }
 
-/* 已完成 xagent 引擎图标圆片（方案 A1）：中性 bg-hover 承托引擎品牌原色，外缘仅加克制柔绿内环（不染绿 Logo） */
+/* 已完成 xagent 引擎图标圆片：纯净中性 bg-hover + 主墨色 var(--ink) 原样承托引擎字形，无外缘绿环且不改色 */
 .xagent-done-avatar {
   background-color: var(--bg-hover);
-  color: var(--ink-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--subagent-done) 35%, transparent);
+  color: var(--ink);
 }
 
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============

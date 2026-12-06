@@ -638,7 +638,7 @@
 ### 23.1 改法
 
 - **双端真源上收（新增 `src/shared/xagentCardEngine.ts`）** —— `resolveXAgentCardEngine(toolName, agentType)` 原样上收（判据不变：只认 `toolName === 'xagent'`，按 `ENGINE_SHORT_LABELS` 反查**唯一命中**，命中 0 / 多个返回 `undefined`）；新增 `resolveTaskCardAvatarPresentation({ active, terminalBadge, wait, xagentEngine })` 一次给出 `slotClass`（24px 圆片底色与描边）与 `iconClass`（字形附加类）。`mobile/src/components/xagentCardEngine.ts` 退化为纯转发、公开面一字不变（`XAGENT_TOOL_NAME` / `resolveXAgentCardEngine` / `resolveTaskCardAvatarPresentation` / `TaskCardAvatarPresentation`）。
-- **方案 A1 状态分层（圆片底 = 引擎身份，环 / 去饱和 = 状态）** —— 运行态 `ring-1 ring-accent/35 bg-accent/10 text-ink` + `AgentOrbitRing` 星环（彩色引擎不受 `text-ink` 影响）；`done` → `.xagent-done-avatar`（`var(--bg-hover)` 中性底 + `var(--ink-soft)` 前景 + `inset 0 0 0 1px color-mix(in srgb, var(--subagent-done) 35%, transparent)` 内嵌柔绿细环）；`failed` → `bg-bg-hover text-ink-soft ring-1 ring-inset ring-err/45`；`canceled` → `bg-bg-hover text-ink-faint` + 字形 `opacity-55 grayscale`；`unknown` / `none`（兜底 `bgFallbackSettled`、`detached`、回执、`proposed`）→ 纯中性、绝不亮绿环。右端终态文字（`✓ 已完成` / `Failed` / `Canceled`）与星环收敛判据一字未动。
+- **方案 A1 状态分层（圆片底 = 引擎身份，环 / 去饱和 = 状态）** —— 运行态 `ring-1 ring-accent/35 bg-accent/10 text-ink` + `AgentOrbitRing` 星环（彩色引擎不受 `text-ink` 影响）；`done` → `.xagent-done-avatar`（`var(--bg-hover)` 中性底 + `var(--ink-soft)` 前景 + `inset 0 0 0 1px color-mix(in srgb, var(--subagent-done) 35%, transparent)` 内嵌柔绿细环；**该柔绿内环与 `--ink-soft` 降灰已于 §24 移除**，现为纯净中性底 + `var(--ink)`）；`failed` → `bg-bg-hover text-ink-soft ring-1 ring-inset ring-err/45`；`canceled` → `bg-bg-hover text-ink-faint` + 字形 `opacity-55 grayscale`；`unknown` / `none`（兜底 `bgFallbackSettled`、`detached`、回执、`proposed`）→ 纯中性、绝不亮绿环。右端终态文字（`✓ 已完成` / `Failed` / `Canceled`）与星环收敛判据一字未动。
 - **原生子代理 / 等待卡零变化** —— `wait` 为真或未识别引擎时返回原生表（`subagent-done-avatar` / `bg-err/10 text-err` / `bg-bg-hover text-ink-faint`），沙漏、柔绿底完成态与红底失败态全部保持改前行为。
 - **桌面端接线（`src/renderer/src/components/TaskCard.tsx`）** —— 引入 `EngineIcon` 与共享判据，卡头图标槽 `等待卡沙漏 → EngineIcon(12) → Bot`；可唯一识别引擎时类别徽标条件加 `!xagentEngine`，即 `◇ <引擎短名>` 不再占标题宽度。认不出引擎时回落 Bot + 文字徽标，不出现「没图标也没文字」的身份真空。
 - **双端样式入口** —— `src/renderer/src/styles/index.css` 与 `mobile/src/styles/index.css` 同步新增 `.xagent-done-avatar`（与 `.subagent-done-avatar` 相邻；后者语义不变，继续服务原生子代理完成态）。
@@ -655,13 +655,47 @@
 - 定向 `npx vitest run` **9 文件 / 162 例全绿**：新增 `src/shared/xagentCardEngine.test.ts` 6 例（识别四出口 + A1 三组状态映射），桌面 `MessageItem.subagentBadge.test.tsx` 3 例（运行 / 完成字形与去徽标、失败红环与取消去饱和、诚实性边界），移动 `TurnParts.taskCard.test.tsx` 1 例 A1 状态用例 + `xagentCardEngine.test.ts` 1 例转发一致性；连同 `MessageItem.taskSummary` / `MessageItem.taskStats` / `TurnParts.taskProgress` / `TurnParts.taskCancel` / `taskCardViewModel` 一起跑。
 - 可失败性自检（契约 203）：把 `done` 槽改回 `subagent-done-avatar` → 三端对应用例立即转红；复原后全绿。
 - 末笔 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；改动 8 文件 `oxlint --type-aware` 0 warning / 0 error；按契约 417 **未跑全量**。
-- **待用户实测**：桌面与手机各开一条 Claude Code / Codex 的 XAgent 卡 → ① 运行中左圆片是目标引擎图标 + 星环、无 `◇ Claude Code`；② 完成后仍为引擎原色标 + 柔绿细内环，右端「✓ 已完成」；③ 失败态中性底 + 细红环 + 红字 `Failed`，取消态图标灰阶半透 + `Canceled`；④ 原生子代理（如 `Explore`）仍为 Bot + `🔍 Explore`，完成态仍是整片柔绿底。
+- **待用户实测**：桌面与手机各开一条 Claude Code / Codex 的 XAgent 卡 → ① 运行中左圆片是目标引擎图标 + 星环、无 `◇ Claude Code`；② 完成后仍为引擎原色标 + 柔绿细内环（后者已被 §24 的方案一取消），右端「✓ 已完成」；③ 失败态中性底 + 细红环 + 红字 `Failed`，取消态图标灰阶半透 + `Canceled`；④ 原生子代理（如 `Explore`）仍为 Bot + `🔍 Explore`，完成态仍是整片柔绿底。
 
 ### 23.4 行为口诀
 
 **「图标槽只说身份，环与去饱和只说状态 —— 品牌多色标永远压在中性底上。」**
 
 **「身份判据只许一份、双端同源；认得唯一才换图标，认不出就回落 Bot。」**
+
+---
+
+## 24. 2026-12-06 收口：跨引擎子代理卡完成态圆片去绿环（方案一 · 契约 774 修订）
+
+用户先附手机端会话截图报「手机端 xagent 卡完成后引擎图标不能变色啊」，核对后确认截图属**已部署旧 bundle**（旧 `.subagent-done-avatar` 会把吃 `currentColor` 的 `K` 整颗染绿，产物是改版前的）；随后用户追问「完成后引擎图标外那圈绿色图标不好看呢，设计下」，在「纯净中性圆片 / 右下微勾角标 / 裸图标」三案对比后选定**方案一**，并要求**双端一起改**。
+
+**判据：功能设计遗漏（收口）** —— §23 的方案 A1 把「中性底 + 1px 柔绿内环 + `--ink-soft` 前景」当成完成态默认口径，但从未论证：`24px` 小圆片上 1px 内环在浅灰底显脏、与彩色品牌标（`claude` / `omp` / `pi` / `antigravity` / `opencode`）撞色，且右上角已有绿色 `✓ 已完成 / Done`，左侧再画绿环属同一状态在一张卡上重复表达。属「终态呈现只按『完成必须带绿』的旧口径规划、未按『左圆片只说身份、完成只说一次』规划」的收口，不是纯代码 bug。
+
+### 24.1 改法
+
+- **双端 `.xagent-done-avatar` 去绿环 + 图标不变色** —— `src/renderer/src/styles/index.css` 与 `mobile/src/styles/index.css` 删除 `box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--subagent-done) 35%, transparent)`，前景由 `var(--ink-soft)` 改回 `var(--ink)`，只保留 `background-color: var(--bg-hover)`。单色字形（`codex` / `kimi` / `dsh`）运行态 → 完成态**同色不变**，彩色字形维持品牌原色。
+- **状态表达单一出口** —— 完成语义只由卡头右端 `.subagent-done-text` 的 `✓ 已完成 / Done` 承载；失败态 `ring-err/45` 细红环、取消态 `opacity-55 grayscale`、兜底 / `detached` / 回执 / `proposed` 的纯中性一律不动。
+- **判据与接线零变动** —— `resolveTaskCardAvatarPresentation` 的 `done` → `.xagent-done-avatar` 映射不变，双端卡片（`src/renderer/src/components/TaskCard.tsx` / `mobile/src/components/TurnParts.tsx`）接线一字未改；`src/shared/xagentCardEngine.ts` 只同步文件头口径注释。
+- **范围** —— 原生子代理 / 等待卡的 `.subagent-done-avatar` 柔绿底与 `bg-err/10` 红底不受影响。
+
+### 24.2 关键文件
+
+- 样式：`src/renderer/src/styles/index.css`、`mobile/src/styles/index.css`（`.xagent-done-avatar`）
+- 口径注释：`src/shared/xagentCardEngine.ts`
+- 回归：`src/renderer/src/components/MessageItem.subagentBadge.test.tsx`、`mobile/src/components/TurnParts.taskCard.test.tsx` —— 新增「单色字形进行态 → 完成态保持 `var(--ink)`、完成圆片无绿环」，并静态解析双端样式表断言 `.xagent-done-avatar` 位于 `@tailwind utilities` 之后、不在 `@layer` / `@media` 内，只许 `background-color: var(--bg-hover)` + `color: var(--ink)`，禁 `box-shadow` / `border` / `--subagent-done` / `--ink-soft`
+- 规范：`docs/agents/ui.md` 契约 774（同步去掉「柔绿内环」表述，改为纯净中性底 + 主墨色、禁加环禁降色）
+
+### 24.3 验证与待实测
+
+- 定向 `npx vitest run` **8 文件 / 150 例全绿**（双端 `xagentCardEngine`、`taskCardViewModel`、桌面 `MessageItem.subagentBadge`、手机 `TurnParts.taskCard`、`themeTokens`、`truncateAxisDecoupling`、`packGate.smoke`）；按契约 417 **未跑全量**。
+- 可失败性自检（契约 203）：把双端 `.xagent-done-avatar` 改回 `--ink-soft` + 绿环 → 双端新增用例立即转红（2 failed / 113 passed）；复原后全绿。
+- `typecheck:node` / `typecheck:web` 的 tsc 与各静态守卫、`typecheck:mobile`、`typecheck:tests` 均通过（`ipc-surface-parity-guard` 红项来自并行会话未入库的 `appUpdate.ipc.ts`）；改动 3 个 TS/TSX 文件 `oxlint` 0 warning / 0 error；`scope:check` 全部在声明面内。
+- 产物侧：`vite build`（mobile）与 `electron-vite build` 成功，`mobile/dist/assets/*.css` 与 `out/renderer/assets/*.css` 中 `.xagent-done-avatar` 均为 `background-color:var(--bg-hover);color:var(--ink)`。
+- **待用户实测**：双端各派发一次 `kimi`（单色字形）与 `claude`（彩色字形）的 XAgent 子代理并等完成 → 左圆片为纯净中性灰底、外圈无绿环；`K` 图标与运行态同色不变、Claude 保持珊瑚橙；完成仍由右端绿色 `✓ 已完成 / Done` 标出。（手机端需先部署新产物并强刷 —— 旧 bundle 仍会显示染绿图标。）
+
+### 24.4 行为口诀
+
+**「左圆片只说身份，完成只说一次 —— 状态不再往图标上叠第二层描边。」**
 
 ---
 
