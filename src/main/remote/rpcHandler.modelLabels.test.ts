@@ -238,7 +238,13 @@ describe('session.warmUp — Antigravity 目录身份与档位水合', () => {
     const h = makeHandler([meta]);
     await h.rpc.handle('session.warmUp', { sessionId: meta.id }, ctx);
     expect(h.effortCalls).toEqual([['antigravity', meta.modelId, 'test-agy-account-2']]);
-    expect(h.thinkingCalls).toEqual([['antigravity', meta.modelId, ['low', 'medium'], 'low']]);
+    // 槽位作用域是 thinking 水合的第 5 参（c9f0254c4 池级模型总集 / 单槽隔离）：
+    // 目录逐模型水合一次 + 会话当前模型兜底水合一次（同模型 → 幂等重复），
+    // 两次都必须带**本会话槽位**（= meta.antigravityAccountSlot），不得落最近账号。
+    expect(h.thinkingCalls).toEqual([
+      ['antigravity', meta.modelId, ['low', 'medium'], 'low', 2],
+      ['antigravity', meta.modelId, ['low', 'medium'], 'low', 2],
+    ]);
     expect(h.labelCalls).toEqual([{ engine: 'antigravity', labels: { 'gemini-3.8-flash-low': 'Gemini 3.8 Flash' } }]);
     expect(h.fallbackCalls).toEqual([{ engine: 'antigravity', models: ['gemini-3.8-flash-low'] }]);
   });

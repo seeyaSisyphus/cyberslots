@@ -226,7 +226,10 @@ describe('RemoteService Pi 思考档目录水合', () => {
 describe('RemoteService Antigravity 思考档目录兜底', () => {
   it('使用该会话 catalogKey 水合的目录值域与默认档', () => {
     const h = makeService({ ...piMeta('gemini-3.8-flash-low'), engine: 'antigravity', antigravityAccountSlot: 2 });
-    h.svc.setThinkingFallback('antigravity', 'gemini-3.8-flash-low', ['low', 'medium'], 'low');
+    // Antigravity 思考档按账号槽分桶（`antigravity#<slot>|<modelId>`）：水合侧必须传
+    // 本会话槽位（`hydrateEngineCatalog` 的 `agySlotScope` 同款），否则写进 `#active`
+    // 桶、而 `buildRuntimeView` 按 `meta.antigravityAccountSlot` 读 → 值域静默丢失。
+    h.svc.setThinkingFallback('antigravity', 'gemini-3.8-flash-low', ['low', 'medium'], 'low', 2);
     expect(h.view().thinking).toEqual({ current: 'low', available: ['low', 'medium'] });
     expect(h.effort()).toBe('low');
   });

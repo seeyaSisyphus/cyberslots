@@ -39,7 +39,10 @@ function session(id: string): Record<string, unknown> {
 /** 引擎配置快照：useEngineCatalogs 的目录懒加载会读它，缺字段会在 applySnapshot 崩。 */
 const ENGINE_SNAPSHOT = {
   kimi: { exists: true, providers: [] },
-  codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
+  // codex 可用性只认 CLI 版本（`availableInSnapshot: snap.codex.version !== undefined`，
+  // 607e22668 起不再认 `exists` —— 写目录信任会自造 config.toml，那不算安装）。
+  // 缺 version 会被判「未安装」→ 引擎胶囊 disabled，点击无效、保存留在原引擎。
+  codex: { exists: true, version: '0.104.0', catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
   opencode: { installed: true },
   omp: { installed: true },
   claude: { installed: true },

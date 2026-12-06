@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
@@ -248,8 +252,22 @@ describe('SessionUsageRuntimeCoordinator ownUsageCost caching', () => {
     expect(h.getMessages).toHaveBeenCalledTimes(2);
 
     // Claude alias env change must invalidate cache for alias-backed rows.
+    // 失效信号是**别名解析结果**（`claudeAliasFingerprint()` = `readClaudeAliasModelMap()`），
+    // 而该表的权威来源是 `settings.json` 的 env 段（覆盖进程 env，与 CLI 自身生效顺序一致）。
+    // 真机上 `~/.claude/settings.json` 往往已经把 sonnet 重定向到自定义模型，此时只改
+    // `process.env` 不改变解析结果 —— 故这里把 `CLAUDE_CONFIG_DIR` 指到空目录，
+    // 让进程 env 成为唯一权威来源，再按别名解析结果触发失效。
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
     const prevEnv = process.env.ANTHROPIC_DEFAULT_SONNET_MODEL;
+    const aliasConfigDir = mkdtempSync(join(tmpdir(), 'cs-usage-alias-'));
     try {
+      process.env.CLAUDE_CONFIG_DIR = aliasConfigDir;
+      // 两个别名目标费率必须不同：缓存若未失效，cost 会停在上一次的别名口径。
+      // cacheRead 显式给 0 —— 缺省会让 `cached * undefined` 变 NaN，断言就变成恒真。
+      setUserPricing([
+        { model: 'alias-target-haiku', input: 1, output: 2, cacheRead: 0 },
+        { model: 'alias-target-sonnet', input: 1000, output: 2000, cacheRead: 0 },
+      ]);
       h.setLiveRows([
         {
           ts: 2000,
@@ -263,14 +281,24 @@ describe('SessionUsageRuntimeCoordinator ownUsageCost caching', () => {
           engine: 'claude',
         },
       ]);
-      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-haiku-4.5';
+      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'alias-target-haiku';
       const haikuCost = h.coordinator.ownUsageCost('race-role-1')!.cost.costUsd;
-      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-sonnet-4.5';
-      const sonnetCost = h.coordinator.ownUsageCost('race-role-1')!.cost.costUsd;
-      expect(sonnetCost).not.toBeCloseTo(haikuCost, 6);
+      // 前置锚点：费率必须真的命中（NaN 会让 `not.toBeCloseTo` 恒真，断言白测）。
+      expect(Number.isFinite(haikuCost) && haikuCost > 0).toBe(true);
+      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'alias-target-sonnet';
+      const sonnet = h.coordinator.ownUsageCost('race-role-1')!;
+      expect(sonnet.cost.costUsd).not.toBeCloseTo(haikuCost, 6);
+      // 缓存未失效时 byModel 还会停在上一次的别名解析结果上（比 cost 更直接的失效证据）。
+      expect(sonnet.cost.byModel.map((m) => m.model)).toEqual(['alias-target-sonnet']);
+      // 回程锚点：改回 haiku 必须重新解析回 haiku 口径（不是单向漂移）。
+      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'alias-target-haiku';
+      expect(h.coordinator.ownUsageCost('race-role-1')!.cost.costUsd).toBeCloseTo(haikuCost, 6);
     } finally {
       if (prevEnv === undefined) delete process.env.ANTHROPIC_DEFAULT_SONNET_MODEL;
       else process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = prevEnv;
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+      rmSync(aliasConfigDir, { recursive: true, force: true });
     }
   });
 });
