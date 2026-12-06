@@ -483,7 +483,7 @@
         "subagent",
         "tool-result-v4"
       ],
-      "evidenceSha256": "9eeea91d11aa08d5771cf8a1d5f7a726e5ff7df62a1777bb721e5054094857e9",
+      "evidenceSha256": "4389662709722a0446f4851e2f6235bb01bb6cfb421a848a84524d80836ac2d1",
       "recordedAt": "2026-11-19T05:35:30.488Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",

@@ -2,8 +2,8 @@
   "eventTypes": [
     "session.status",
     "session.meta",
-    "background.status",
     "models.update",
+    "background.status",
     "modes.update",
     "commands.update",
     "turn.started",
@@ -28,12 +28,6 @@
       "type": "session.meta"
     },
     {
-      "alive": 0,
-      "change": "reset",
-      "pending": 0,
-      "type": "background.status"
-    },
-    {
       "available": [
         "deepseek-official/deepseek-flash",
         "deepseek-official/deepseek-v4-pro",
@@ -46,6 +40,12 @@
       ],
       "current": "",
       "type": "models.update"
+    },
+    {
+      "alive": 0,
+      "change": "reset",
+      "pending": 0,
+      "type": "background.status"
     },
     {
       "available": [
