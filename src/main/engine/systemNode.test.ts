@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -8,7 +8,15 @@ import { clearSystemNodeCache, findSystemNode, resolveSystemNode } from './syste
 function writeFakeNodeBinary(filePath: string, exitCode = 0, stdout = '22.14.0'): void {
   if (process.platform === 'win32') {
     if (exitCode === 0) {
-      copyFileSync(process.execPath, filePath);
+      // Windows 上优先**硬链接**宿主 node.exe：复制一份 ~80MB 的二进制在 CI 上会让
+      // 800ms 的版本探针（defaultProbeNodeVersion 的 NODE_PROBE_TIMEOUT_MS）超时，
+      // 候选被误判为坏链 → 断言假红（实测 windows-latest）。硬链接零拷贝、指向同一
+      // 真实 Node；跨卷等不支持硬链接的场景回退复制。
+      try {
+        linkSync(process.execPath, filePath);
+      } catch {
+        copyFileSync(process.execPath, filePath);
+      }
     } else {
       writeFileSync(filePath, '');
     }
