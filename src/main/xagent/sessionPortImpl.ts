@@ -127,7 +127,10 @@ export function createXAgentSessionPort(
       return sessions.pendingAccountRecovery(sessionId);
     },
     answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void {
-      sessions.answerPermission(sessionId, requestId, optionId, note);
+      // 端口契约是同步的（ApprovalRelay 在审批回调里回写子会话，不得阻塞父会话 UI；同步抛错
+      // 由调用方 try/catch 承接）。异步适配器（opencode 表单）的落库由 SessionManager 挂在
+      // promise 链上继续执行，故此处刻意不等待 —— 改成 async 会把同步抛错变成 rejection。
+      void sessions.answerPermission(sessionId, requestId, optionId, note);
     },
     injectHostEvent(sessionId: string, event: EngineEvent): boolean {
       return sessions.injectHostEvent(sessionId, event);

@@ -1402,7 +1402,9 @@ function asEngineAdapterFacade(
       sm.steer(sessionId, text, attachments, messageId),
     cancelSteer: async (messageId: string) => sm.cancelSteer(sessionId, messageId),
     answerPermission: (requestId: string, optionId?: string | string[], note?: string) => {
-      sm.answerPermission(sessionId, requestId, optionId, note);
+      // 与真实适配器同契约：SessionManager 的应答可能是 Promise（opencode 异步表单），
+      // 原样交回给调用方，不在 facade 里丢弃。
+      return sm.answerPermission(sessionId, requestId, optionId, note);
     },
     cancel: async () => {
       await sm.cancel(sessionId);

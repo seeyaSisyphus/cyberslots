@@ -137,7 +137,9 @@ export class EngineTestDriver {
       throw new Error('EngineTestDriver: adapter does not implement answerPermission');
     }
     this.monitor.notePermissionAnswer(requestId, optionId, note);
-    adapter.answerPermission(requestId, optionId, note);
+    // 同步透传：消费用例在调用后立刻断言 permission.resolved / reply POST（异步分支由引擎
+    // 事件驱动）；改成 async 会让数十处消费调用变成新的未处理 Promise，超出驱动职责。
+    void adapter.answerPermission(requestId, optionId, note);
   }
 
   async cancel(): Promise<void> {

@@ -711,7 +711,9 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
       notifications: { markReadForSession: vi.fn(), markReadForRequest },
     });
 
-    svc.answerPermission({ sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
+    // 用例断言的就是「同一 tick 内下发 + 置已读」（同步语义）：刻意不 await，
+    // 否则把「被推迟到微任务」的退化也放行。mock 同步返回 undefined，无 Promise 产生。
+    void svc.answerPermission({ sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
     expect(answerPermission).toHaveBeenCalledWith('s1', 'req-1', 'allow', 'ok');
     expect(markReadForRequest).toHaveBeenCalledWith('s1', 'req-1');
   });

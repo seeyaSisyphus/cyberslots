@@ -66,7 +66,7 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
     await sm.saveMessages('s1', [askMsg]);
 
     // 模拟来自手机端或桌面端的自定义回答
-    sm.answerPermission('s1', 'req-q1', undefined, '我手写的自定义回答');
+    await sm.answerPermission('s1', 'req-q1', undefined, '我手写的自定义回答');
     await sm.flushMessageWrites('s1');
 
     // 验证透传给了 adapter
@@ -105,7 +105,7 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
 
     await sm.saveMessages('s2', [askMsg]);
 
-    sm.answerPermission('s2', 'req-q2', ['opt-b', 'opt-a']);
+    await sm.answerPermission('s2', 'req-q2', ['opt-b', 'opt-a']);
     await sm.flushMessageWrites('s2');
 
     const messages = sm.getMessages('s2');
@@ -131,7 +131,7 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
       },
     ]);
 
-    sm.answerPermission('s3', 'req-q3', undefined, '  Draft answer  ');
+    await sm.answerPermission('s3', 'req-q3', undefined, '  Draft answer  ');
     await sm.flushMessageWrites('s3');
 
     expect(answerCalls).toEqual([{ requestId: 'req-q3', optionId: undefined, note: '  Draft answer  ' }]);
@@ -159,7 +159,7 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
     ]);
 
     const multiline = 'Line 1\n  indented line 2\n\nLine 4\n';
-    sm.answerPermission('s4', 'req-q4', undefined, multiline);
+    await sm.answerPermission('s4', 'req-q4', undefined, multiline);
     await sm.flushMessageWrites('s4');
 
     expect(answerCalls).toEqual([{ requestId: 'req-q4', optionId: undefined, note: multiline }]);
@@ -185,7 +185,7 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
       },
     ]);
 
-    sm.answerPermission('s5', 'req-q5', undefined, '   ');
+    await sm.answerPermission('s5', 'req-q5', undefined, '   ');
     await sm.flushMessageWrites('s5');
 
     // 原文仍透传给适配器（由适配器判定空白 = cancelled）；落库侧不写空白回答。
@@ -230,7 +230,7 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
     }
 
     // 随后改选合法选项 yes 正常透传并落库
-    sm.answerPermission('s6', 'req-q6', 'yes');
+    await sm.answerPermission('s6', 'req-q6', 'yes');
     await sm.flushMessageWrites('s6');
     expect(answerCalls).toEqual([{ requestId: 'req-q6', optionId: 'yes', note: undefined }]);
     const afterValid = sm.getMessages('s6').find((m) => m.kind === 'ask_user' && m.requestId === 'req-q6');

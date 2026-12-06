@@ -57,15 +57,17 @@ describe('SessionManager S2/S3/S4/S5 seams', () => {
     const dispose = sm.registerPermissionHandler('xagent:', xagentHandler);
     sm.setPermissionInterceptor(legacyInterceptor);
 
-    sm.answerPermission('s1', 'xagent:t1:r1', ['allow_once']);
+    // 本用例守的是 PermissionRouter 的**同步**前缀路由：路由命中即返回，不产生 Promise；
+    // 刻意不 await，否则「路由被推迟到微任务」的退化会被放行。
+    void sm.answerPermission('s1', 'xagent:t1:r1', ['allow_once']);
     expect(xagentHandler).toHaveBeenCalledWith('xagent:t1:r1', 'allow_once');
     expect(legacyInterceptor).not.toHaveBeenCalled();
 
-    sm.answerPermission('s1', 'other:r2', 'allow');
+    void sm.answerPermission('s1', 'other:r2', 'allow');
     expect(legacyInterceptor).toHaveBeenCalledWith('other:r2', 'allow');
 
     dispose();
-    sm.answerPermission('s1', 'xagent:t1:r1', 'allow_once');
+    void sm.answerPermission('s1', 'xagent:t1:r1', 'allow_once');
     expect(xagentHandler).toHaveBeenCalledTimes(1);
     expect(legacyInterceptor).toHaveBeenCalledWith('xagent:t1:r1', 'allow_once');
   });
