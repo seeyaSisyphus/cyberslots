@@ -13,7 +13,7 @@
     <img src="https://img.shields.io/badge/Engines-8%20Local%20CLIs-2563eb?style=flat-square" alt="8 Local CLIs" />
     <img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License" />
   </p>
-
+https://github.com/user-attachments/assets/1da7770d-ee1e-4798-b15f-ea16ea6ebe42
   <img src="docs/images/desktop-en-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" />
 </div>
 
