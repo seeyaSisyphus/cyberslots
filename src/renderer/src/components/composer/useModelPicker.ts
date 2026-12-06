@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import { antigravityAccountPoolSupported, mergeAntigravityCatalogModels } from '@shared/antigravity';
 import { modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
 import { type ModelOption } from '@shared/modelCatalog';
@@ -11,6 +11,7 @@ import type { OpencodeModelEntry, SubagentRole } from '@shared/types';
 import { resolveEffectiveEffort, resolvePickedModelEfforts } from '../../effort';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useT } from '../../i18n';
+import { antigravityModelsForSession } from '../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../store/chatStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
 import {
@@ -74,10 +75,10 @@ export function useModelPickerState(sessionId: string) {
   useEffect(() => {
     if (piCatalogEngine) void loadPiCatalog();
   }, [piCatalogEngine, loadPiCatalog]);
-  // Antigravity 目录按会话绑定槽位刷新，切槽或切会话后避免沿用上一账号目录。
+  // Antigravity 对话内模型选择器只拉取当前会话账号的单槽目录（未绑槽时走 'active' 当前活跃单槽），绝不混入池级总集。
   useEffect(() => {
-    if (agyCatalogEngine && agyAccountSlot !== undefined) {
-      void loadAntigravityCatalog(false, agyAccountSlot);
+    if (agyCatalogEngine) {
+      void loadAntigravityCatalog(false, agyAccountSlot ?? 'active');
     }
   }, [agyCatalogEngine, agyAccountSlot, loadAntigravityCatalog]);
   const ompLoading =
@@ -89,7 +90,16 @@ export function useModelPickerState(sessionId: string) {
   const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
   const codexDefaultModel = useChatStore((s) => s.codexDefaultModel);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
-  const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const antigravitySlotModels = useChatStore((s) => antigravityModelsForSession(s, agyAccountSlot));
+  const antigravityPoolModels = useChatStore((s) => s.antigravityModels);
+  // 展示名查询允许逐模型回落池级总集（不影响可选模型列表与思考档严格单槽隔离）。
+  const antigravityLabelModels = useMemo(
+    () =>
+      agyCatalogEngine
+        ? mergeAntigravityCatalogModels(antigravitySlotModels, antigravityPoolModels)
+        : antigravitySlotModels,
+    [agyCatalogEngine, antigravitySlotModels, antigravityPoolModels],
+  );
 
   const catalogSlugs = catalog.map((c) => c.slug);
   const { current, available, active: fallbackActive } = modelPickerFallback({
@@ -101,7 +111,7 @@ export function useModelPickerState(sessionId: string) {
     ompCatalog,
     opencodeCatalog: ocCatalog,
     piModels,
-    antigravityModels,
+    antigravityModels: antigravitySlotModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
     settings,
     dshCatalog,
@@ -123,20 +133,22 @@ export function useModelPickerState(sessionId: string) {
     setOpen(true);
   }, [pickerRequest]);
 
-  // 重置子视图
+  // 重置子视图；展开选择器时若单槽已标脏则立刻补拉（未标脏 O(1) 零 IPC 短路）。
   useEffect(() => {
-    if (!open) {
-      setCardView('dashboard');
-      setExpandedSlug(null);
-      setHoveredSlug(null);
-      setModelQuery('');
+    if (open) {
+      if (agyCatalogEngine) void loadAntigravityCatalog(false, agyAccountSlot ?? 'active');
+      return;
     }
-  }, [open]);
+    setCardView('dashboard');
+    setExpandedSlug(null);
+    setHoveredSlug(null);
+    setModelQuery('');
+  }, [open, agyCatalogEngine, agyAccountSlot, loadAntigravityCatalog]);
 
   const activeId = current || fallbackActive || available[0] || '';
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, antigravityModels: antigravityLabelModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
 
   const subagentCap = subagentCapability(meta?.engine);
   const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
@@ -156,7 +168,7 @@ export function useModelPickerState(sessionId: string) {
     ompCatalog,
     dshCatalog,
     piModels,
-    antigravityModels,
+    antigravityModels: antigravitySlotModels,
     ompThinking,
   });
 
@@ -187,7 +199,7 @@ export function useModelPickerState(sessionId: string) {
       opencodeCatalog: ocCatalog,
       dshCatalog,
       piModels,
-      antigravityModels,
+      antigravityModels: antigravitySlotModels,
       kimiCatalog: uiModels?.catalog,
       kimiModels,
       ompThinking,

@@ -4,6 +4,7 @@ import {
   antigravityAccountAvailableChannels,
   antigravityChannelForModel,
   antigravityRequiredQuotaWindows,
+  clampAntigravityEffort,
   mergeAntigravityCatalogModels,
 } from './antigravity';
 import {
@@ -32,17 +33,34 @@ describe('antigravityWarmup shared helpers', () => {
     expect(antigravityChannelForModel('gemini-4-argon-high')).toBe('gemini');
     expect(antigravityRequiredQuotaWindows('gemini')).toEqual(['5h', 'weekly']);
 
-    const freeCatalog = [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low', 'medium'], defaultEffort: 'low' }];
+    const freeCatalog = [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low', 'high'], defaultEffort: 'low' }];
     const paidCatalog = [
-      { slug: 'gemini-3-flash', efforts: ['low', 'high'] },
+      { slug: 'gemini-3-flash', efforts: ['medium', 'xhigh'] },
       { slug: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'high' },
       { slug: 'gemini-4-argon', displayName: 'Gemini 4 Argon', efforts: ['medium', 'high'] },
     ];
     const merged = mergeAntigravityCatalogModels(freeCatalog, paidCatalog);
     expect(merged.map((m) => m.slug)).toEqual(['gemini-3-flash', 'claude-sonnet-4-6', 'gemini-4-argon']);
-    expect(merged[0]?.efforts).toEqual(['low', 'medium', 'high']);
+    expect(merged[0]?.efforts).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect(antigravityModelsForChannel(merged, 'thirdParty').map((m) => m.slug)).toEqual(['claude-sonnet-4-6']);
     expect(antigravityModelsForChannel(merged, 'gemini').map((m) => m.slug)).toEqual(['gemini-3-flash', 'gemini-4-argon']);
+
+    // 跨槽归一去重：vendor 前缀与 effort-variant 折叠为同一逻辑模型，优先保留 canonical 基名
+    const deduped = mergeAntigravityCatalogModels(
+      [{ slug: 'google/gemini-4-argon-high', efforts: ['high'] }],
+      [{ slug: 'gemini-4-argon', displayName: 'Gemini 4 Argon', efforts: ['low', 'medium'] }],
+    );
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]).toMatchObject({
+      slug: 'gemini-4-argon',
+      displayName: 'Gemini 4 Argon',
+      efforts: ['low', 'medium', 'high'],
+    });
+
+    // 目标槽思考档夹紧
+    expect(clampAntigravityEffort('xhigh', ['low', 'medium', 'high'])).toBe('high');
+    expect(clampAntigravityEffort('low', ['medium', 'high'], 'medium')).toBe('medium');
+    expect(clampAntigravityEffort('high', ['low', 'high'])).toBe('high');
   });
 
   it('账号分级检测：缺省 quota 返回 undefined，有 windows 只暴露真实通道交集', () => {

@@ -427,4 +427,163 @@ describe('engineCatalogFacade', () => {
     expect(catalog.omp).toBeUndefined();
     expect(catalog.opencode).toBeUndefined();
   });
+
+  it('coldAntigravityPopulate 在冷槽探测内部触发时不打断本次构建写缓存，但会作废此前已落地的旧缓存', async () => {
+    const { getEngineSettingsCatalog, invalidateEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    mockReadEngineConfigs.mockResolvedValue(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        antigravity: { installed: true },
+      }),
+    );
+    const settings = makeSettingsStore();
+    let warmCalls = 0;
+    const warmAntigravity = vi.fn((_cliPath: string | undefined, _force: boolean) => {
+      warmCalls += 1;
+      const p = Promise.resolve().then(() => {
+        // 模拟冷槽首次探测完成 → rememberAntigravityCatalog → onAntigravityCatalogChanged({ hadPrevious: false })
+        invalidateEngineSettingsCatalog({ coldAntigravityPopulate: true });
+        return { models: [{ slug: `gemini-cold-${warmCalls}`, displayName: 'Gemini Cold', efforts: ['low', 'high'] }] };
+      });
+      return { raw: p, settled: p };
+    });
+
+    const first = await getEngineSettingsCatalog({ settings, warmAntigravity });
+    expect(first.antigravity?.models.map((m) => m.value)).toEqual(['gemini-cold-1']);
+    expect(warmCalls).toBe(1);
+
+    // 紧接着第二次请求命中缓存（说明冷槽首次回填未把本次构建自杀）
+    const cached = await getEngineSettingsCatalog({ settings, warmAntigravity });
+    expect(cached).toBe(first);
+    expect(warmCalls).toBe(1);
+
+    // 之后另一冷槽首次落盘 → 应清空既有旧缓存，下次请求重新聚合
+    invalidateEngineSettingsCatalog({ coldAntigravityPopulate: true });
+    const rebuilt = await getEngineSettingsCatalog({ settings, warmAntigravity });
+    expect(rebuilt.antigravity?.models.map((m) => m.value)).toEqual(['gemini-cold-2']);
+    expect(warmCalls).toBe(2);
+  });
+
+  it('coldAntigravityPopulate 在 agy.settled 已落定但慢引擎段仍在途时，后续请求不得合流旧在途构建', async () => {
+    const { getEngineSettingsCatalog, invalidateEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    mockReadEngineConfigs.mockResolvedValue(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        antigravity: { installed: true },
+        dsh: { installed: true },
+      }),
+    );
+    const settings = makeSettingsStore();
+    const slowDsh = Promise.withResolvers<{ models: []; presets: []; error?: string }>();
+    let dshCalls = 0;
+    const dshCatalog = createFakeDshCatalogService();
+    vi.spyOn(dshCatalog, 'get').mockImplementation(async () => {
+      dshCalls += 1;
+      if (dshCalls === 1) return slowDsh.promise as never;
+      return { models: [], presets: [] } as never;
+    });
+
+    let agyCalls = 0;
+    const warmAntigravity = vi.fn(() => {
+      agyCalls += 1;
+      const models =
+        agyCalls === 1
+          ? [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }]
+          : [
+              { slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] },
+              { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] },
+            ];
+      const p = Promise.resolve({ models });
+      return { raw: p, settled: p };
+    });
+
+    // Caller A 启动构建：agy.settled 迅速落定（仅 Slot 1），但 dsh 段仍在途挂起
+    const callerA = getEngineSettingsCatalog({ settings, dshCatalog, warmAntigravity });
+    await vi.waitFor(() => expect(agyCalls).toBe(1));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 此时 Slot 2 冷槽探测落地触发 coldAntigravityPopulate
+    invalidateEngineSettingsCatalog({ coldAntigravityPopulate: true });
+
+    // Caller B 在 Caller A 仍在途时发起请求：不得合流 Caller A 的旧 agy 结果，应独立重拉拿到 Pro 模型
+    const callerBRes = await getEngineSettingsCatalog({ settings, dshCatalog, warmAntigravity });
+    expect(agyCalls).toBe(2);
+    expect(callerBRes.antigravity?.models.map((m) => m.value)).toEqual(['gemini-3-flash', 'claude-opus-4-6']);
+
+    // 放行 Caller A 的慢 dsh 段，确保不会覆盖 Caller B 写入的新缓存
+    slowDsh.resolve({ models: [], presets: [] });
+    await callerA;
+    const afterA = await getEngineSettingsCatalog({ settings, dshCatalog, warmAntigravity });
+    expect(afterA.antigravity?.models.map((m) => m.value)).toEqual(['gemini-3-flash', 'claude-opus-4-6']);
+    expect(agyCalls).toBe(2);
+  });
+
+  it('commitBuiltAdapterAntigravityMeta 仅回写合法解析字段并保留用户并发修改的 effort', async () => {
+    const { commitBuiltAdapterAntigravityMeta } = await import('./engineCatalogFacade');
+    const base = {
+      id: 's-commit',
+      engine: 'antigravity',
+      cwd: '/tmp',
+      title: 't',
+      createdAt: 1,
+      updatedAt: 1,
+      modelId: 'gemini-4-neon',
+      effort: 'xhigh',
+      permissionMode: 'default',
+      status: 'starting',
+    } as Parameters<typeof commitBuiltAdapterAntigravityMeta>[0];
+
+    // 1) 正常启动：未发生并发修改时提交解析槽位与插件收敛的 effort
+    const live1 = { ...base };
+    const patch1 = commitBuiltAdapterAntigravityMeta(
+      live1,
+      { antigravityAccountSlot: 2, effort: 'high' },
+      undefined,
+      'xhigh',
+    );
+    expect(patch1).toEqual({ antigravityAccountSlot: 2, effort: 'high' });
+    expect(live1.antigravityAccountSlot).toBe(2);
+    expect(live1.effort).toBe('high');
+
+    // 2) 在途期间用户并发改了 effort：保留用户值并按新槽位目录收敛，不被旧 builtMeta.effort 覆盖
+    const live2 = { ...base, effort: 'max' };
+    const clamp = vi.fn(() => 'high');
+    const patch2 = commitBuiltAdapterAntigravityMeta(
+      live2,
+      { antigravityAccountSlot: 3, effort: 'low' },
+      undefined,
+      'xhigh',
+      clamp,
+    );
+    expect(clamp).toHaveBeenCalledWith(3, 'gemini-4-neon', 'max');
+    expect(patch2).toEqual({ antigravityAccountSlot: 3, effort: 'high' });
+    expect(live2.antigravityAccountSlot).toBe(3);
+    expect(live2.effort).toBe('high');
+
+    // 3) 若活 meta 的槽位已先被别处改写，不得被过时的 builtMeta.antigravityAccountSlot 覆盖
+    const live3 = { ...base, antigravityAccountSlot: 4 };
+    const patch3 = commitBuiltAdapterAntigravityMeta(
+      live3,
+      { antigravityAccountSlot: 2, effort: 'xhigh' },
+      1,
+      'xhigh',
+    );
+    expect(patch3).toEqual({});
+    expect(live3.antigravityAccountSlot).toBe(4);
+
+    // 4) 从 Antigravity 切走的非 Antigravity 会话（保留历史 antigravityAccountSlot）绝不触发 Antigravity 目录收敛
+    const liveClaude = { ...base, engine: 'claude' as const, antigravityAccountSlot: 2, effort: 'max' };
+    const clampNonAgy = vi.fn(() => 'high');
+    const patch4 = commitBuiltAdapterAntigravityMeta(
+      liveClaude,
+      { antigravityAccountSlot: 2, effort: 'xhigh' },
+      2,
+      'xhigh',
+      clampNonAgy,
+    );
+    expect(patch4).toEqual({});
+    expect(clampNonAgy).not.toHaveBeenCalled();
+    expect(liveClaude.effort).toBe('max');
+  });
 });

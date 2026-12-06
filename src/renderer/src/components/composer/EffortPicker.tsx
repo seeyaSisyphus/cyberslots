@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { engineEffortControl, engineUsesOmpCatalog, type EffortControlVariant } from '@shared/engines';
 import { resolveEffectiveEffort } from '../../effort';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useT } from '../../i18n';
+import { antigravityModelsForSession } from '../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../store/chatStore';
 import { changeSessionEffort } from '../../store/sessionSettingController';
 import { BrandSpinner } from '../brand';
@@ -76,9 +78,11 @@ export function EffortPicker({
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
-  const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const agyAccountSlot = meta?.antigravityAccountSlot;
+  const antigravityModels = useChatStore((s) => antigravityModelsForSession(s, agyAccountSlot));
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const btnRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -100,6 +104,11 @@ export function EffortPicker({
   useEffect(() => {
     if (needsDshCatalogForEffort) void loadDshCatalog();
   }, [needsDshCatalogForEffort, loadDshCatalog]);
+
+  const usesAgyCatalog = antigravityAccountPoolSupported(meta?.engine);
+  useEffect(() => {
+    if (usesAgyCatalog) void loadAntigravityCatalog(false, agyAccountSlot ?? 'active');
+  }, [usesAgyCatalog, agyAccountSlot, loadAntigravityCatalog]);
 
   const activeModel = models?.current || models?.available[0] || meta?.modelId;
   const resolved = resolveEffectiveEffort({

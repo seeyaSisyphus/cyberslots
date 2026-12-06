@@ -4,6 +4,7 @@ import type { FsNode, SlashItem } from '@shared/ipc';
 import { planModeSupported, type SessionMeta } from '@shared/types';
 import { resolveEffectiveEffort } from '../../effort';
 import { registerComposerHandler } from '../../shortcuts';
+import { antigravityModelsForSession } from '../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../store/chatStore';
 import { changeSessionEffort, changeSessionModel } from '../../store/sessionSettingController';
 import { activeFirstRoots } from '../../workspaceContext';
@@ -85,7 +86,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
         ompCatalog: s.ompCatalog,
         opencodeCatalog: s.opencodeCatalog,
         piModels: s.piModels,
-        antigravityModels: s.antigravityModels,
+        antigravityModels: antigravityModelsForSession(s, m.antigravityAccountSlot),
         hidden: hiddenModelSlugs(s.settings, m.engine),
         settings: s.settings,
         dshCatalog: s.dshCatalog,
@@ -124,7 +125,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
         ompCatalog: s.ompCatalog,
         dshCatalog: s.dshCatalog,
         piModels: s.piModels,
-        antigravityModels: s.antigravityModels,
+        antigravityModels: antigravityModelsForSession(s, m.antigravityAccountSlot),
         ompThinking: uiState?.thinking,
       });
       if (!resolved || resolved.options.length < 2) return;

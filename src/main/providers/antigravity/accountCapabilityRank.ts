@@ -26,7 +26,34 @@ import {
   type AntigravityTierKind,
 } from '@shared/antigravity';
 
+import { antigravityQuotaStatus } from './antigravityQuota';
+
 export type AntigravitySlotFreeStatus = 'free' | 'paid-or-trial' | 'unknown';
+
+/** 评估目标计费通道（或未知通道下全部现存窗口）的耗尽/疑似受阻状态，供选槽与容灾复用。 */
+export function evaluateAntigravitySlotChannelHealth(
+  knownQuota: AntigravityAccountQuotaView | undefined,
+  channel: AntigravityQuotaModelChannel,
+  isSuspected: (ch: KnownQuotaChannel) => boolean,
+): { exhausted: boolean; suspected: boolean; blocked: boolean } {
+  if (channel !== 'unknown') {
+    const exhausted = antigravityQuotaStatus(knownQuota, channel) === 'exhausted';
+    const suspected = isSuspected(channel);
+    return { exhausted, suspected, blocked: exhausted || suspected };
+  }
+  if (!knownQuota || knownQuota.windows.length === 0) {
+    return { exhausted: false, suspected: false, blocked: false };
+  }
+  const presentChannels = [...new Set(knownQuota.windows.map((w) => w.channel))];
+  if (presentChannels.length === 0) {
+    return { exhausted: false, suspected: false, blocked: false };
+  }
+  const exhausted = presentChannels.every((ch) => antigravityQuotaStatus(knownQuota, ch) === 'exhausted');
+  const blocked = presentChannels.every(
+    (ch) => antigravityQuotaStatus(knownQuota, ch) === 'exhausted' || isSuspected(ch),
+  );
+  return { exhausted, suspected: blocked && !exhausted, blocked };
+}
 
 export interface AntigravitySlotCapabilityInput {
   channel: AntigravityQuotaModelChannel;
@@ -68,15 +95,16 @@ export function quotaProvesFreeTier(quota: AntigravityAccountQuotaView | undefin
   return completeGemini || isAntigravityWeeklyOnlyFreeQuota(quota);
 }
 
-/** 综合官方 ACP `tier` 与 `/usage` 判定槽位是否属 Free 档。 */
+/** 综合实时 `/usage` 与官方 ACP `tier` 判定槽位是否属 Free 档（实时 `thirdParty` Pro 通道与周窗 Free 特征优先于滞后/误标档位名）。 */
 export function classifySlotFreeStatus(
   input: Pick<AntigravitySlotCapabilityInput, 'tier' | 'quota'>,
 ): AntigravitySlotFreeStatus {
+  if (antigravityQuotaHasProChannels(input.quota)) return 'paid-or-trial';
+  if (isAntigravityWeeklyOnlyFreeQuota(input.quota)) return 'free';
   const tierKind = classifyAntigravityTier(input.tier);
   if (tierKind === 'free') return 'free';
   if (tierKind === 'ultra' || tierKind === 'pro' || tierKind === 'enterprise') return 'paid-or-trial';
   if (quotaProvesFreeTier(input.quota)) return 'free';
-  if (antigravityQuotaHasProChannels(input.quota)) return 'paid-or-trial';
   return 'unknown';
 }
 
@@ -87,6 +115,7 @@ export function isSlotProvenFree(
 }
 
 function tierPreferenceRank(tierKind: AntigravityTierKind, freeStatus: AntigravitySlotFreeStatus): number {
+  if (freeStatus === 'paid-or-trial' && tierKind === 'free') return 1;
   switch (tierKind) {
     case 'ultra':
       return 0;

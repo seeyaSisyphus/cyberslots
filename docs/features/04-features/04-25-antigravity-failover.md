@@ -195,3 +195,21 @@
 **待用户实测**：① 普通 Antigravity 父会话（停在即将/已经耗尽的槽）收到 XAgent 自动回传后撞额度耗尽 → 自动切到备用槽并在同一对话续跑，回传不丢；② 同一槽位上定时 Cron 触发（空闲直发与忙碌排队出队各一次）→ 留原槽报额度错误，403/ToS 仍熔断标记受限；③ 同一任务点「立即运行」（空闲与忙碌各一次）→ 按显式用户触发允许切号续跑；④ 定时 Cron 正常结束后切回该会话冷唤醒（适配器已挂起、原槽模型不可用）→ 允许切到支持该模型的槽，不被历史 Cron 标记误拦；⑤ 会话 `running` / `awaiting` 时 XAgent 回传、赛马交付、Cron 直发三条路径仍被 `AUTOMATED_PROMPT_BLOCKED` 拦截或转入队列，不打断当前回合、不替用户点审批。
 
 **行为口诀**：**「『程序代发』不等于『无人值守』—— 只有定时触发才禁跨号；来源要随消息一路带到队列、重试和冷启动，别让下游靠 `raceId` / `derivedKind` 反推」**。
+
+## 2026-12-06：新建会话按模型能力开局选槽，与运行期自动切号解耦（详见 4.375）
+
+**判据：功能设计遗漏（补齐）** —— 自动切号此前是「选槽」的唯一入口：新建会话只按 `activeSlot` 或继承父槽规划，用户从池级总集选了只有备用槽支持的模型时，若关闭 `antigravityAutoSwitch` 就会开局撞墙；运行期切号门槛与「开局选号」被混成一个开关。
+
+**改法**
+
+- **开局选槽**：赛马（`raceId`）、XAgent（`derivedKind === 'xagent'`）、无头定时任务（`scheduleAntigravitySlot: true`）新建 Antigravity 会话时统一走 `pickBalancedAntigravitySlot`，按目标模型 + 思考档能力与负载选槽，**不受 `antigravityAutoSwitch` 限制**；同引擎 XAgent 父槽健康兼容且关闭自动切号时仍严格继承父槽。
+- **能力与熔断**：`pickBalancedAntigravitySlot` 过滤 `isSlotModelUnavailable`（含 Pro 专属 Gemini、`/usage` 缺通道）、冷却 / 耗尽 / 登录中 / 受限槽，思考档按「明确支持 > 需钳制 > 未探测」排序；存在 403/ToS 受限槽时全池熔断，禁止 `pickBalancedSlot` / `pickUsableSlot` 二次兜底跨槽。
+- **未绑槽普通新建**：`resolveSessionAccountSlot` 按三态目录判定（`yes` 留、`no` 重调度、`unknown` 让位给实证 `yes` 槽；实证槽均冷却时保留健康活跃槽），投机选槽不写匿名开局租约。
+- **复用与换模型**：XAgent `agent_retask`、定时任务同引擎换模型、队列延后切模型经 `rehomeAntigravitySlotForModel` 在交接锁内原子换绑，目标槽不支持的思考档自动钳制。
+- **运行期不变**：`antigravityAutoSwitch` 仍只控制已启动对话在硬额度 + `/usage` 双证据后的切号；Cron 无人值守运行期仍禁止自动切号（契约 729）。
+
+**验证**：见 4.375 §9（含 403 熔断、冷 Free 槽不承接 Pro 模型、`rehome` 换绑与思考档钳制回归；按契约 417 未跑全量）。
+
+**待用户实测**：默认槽为 Free、备用槽为 Pro 且关闭 `antigravityAutoSwitch` 时，从 XAgent / 赛马 / 无头定时任务选仅 Pro 槽支持的模型，应开局直接绑定 Pro 槽；已启动对话额度耗尽仍不自动切号。
+
+**行为口诀**：**「开局按能力找号，运行期才谈自动切号 —— 别让一个开关既管新建又管续命」**。

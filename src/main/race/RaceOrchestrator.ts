@@ -114,6 +114,7 @@ export interface RaceSpawnSpec {
   engine: EngineId;
   cwd: string;
   modelId: string;
+  effort?: string;
   permissionMode: PermissionMode;
   /** 计划模式独立开关（与 permissionMode 正交；只读角色 = plan:true+default）。 */
   planMode: boolean;
@@ -1691,6 +1692,7 @@ export class RaceOrchestrator {
       engine: cfg.engine,
       cwd: g.cwd,
       modelId: cfg.modelId,
+      ...(cfg.effort ? { effort: cfg.effort } : {}),
       ...resolveRoleMode(role, cfg),
       title: roleSessionTitle(role, g.prompt),
       raceId: g.id,

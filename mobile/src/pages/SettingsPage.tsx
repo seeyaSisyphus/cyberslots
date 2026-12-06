@@ -41,6 +41,11 @@ import {
   type AntigravityAccountPoolSnapshot,
 } from '@shared/antigravity';
 import { mergeAntigravityWarmupPatch } from '@shared/antigravityWarmup';
+import {
+  antigravityPoolCatalogSignature,
+  readAntigravityPoolCache,
+  subscribeAntigravityPoolCache,
+} from '@shared/antigravityPoolCache';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
@@ -669,7 +674,47 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const [catalogRetry, setCatalogRetry] = useState(0);
   /** 模型展示管理抽屉（opencode / omp 专属）。 */
   const [visibilityOpen, setVisibilityOpen] = useState(false);
-  const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot>();
+  const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() =>
+    readAntigravityPoolCache(client.call),
+  );
+  const catalogLoadedRef = useRef(false);
+  useEffect(() => {
+    if (category !== 'engines' && category !== 'race') return;
+    const cached = readAntigravityPoolCache(client.call);
+    if (cached) setAntigravityPool(cached);
+    return subscribeAntigravityPoolCache(client.call, setAntigravityPool);
+  }, [category]);
+  const agyPoolCatalogSig = antigravityPoolCatalogSignature(antigravityPool);
+  const agyPoolInvalidationRev = antigravityPool?.invalidatedCatalogScopes ? (antigravityPool.revision ?? -1) : 0;
+  const prevAgyPoolCatalogSig = useRef(agyPoolCatalogSig);
+  const prevAgyPoolInvalidationRev = useRef(agyPoolInvalidationRev);
+  useEffect(() => {
+    if (!agyPoolCatalogSig) return;
+    if (!prevAgyPoolCatalogSig.current) {
+      prevAgyPoolCatalogSig.current = agyPoolCatalogSig;
+      if (agyPoolInvalidationRev !== 0) prevAgyPoolInvalidationRev.current = agyPoolInvalidationRev;
+      // 若在 race 页签或非 Antigravity 引擎页签已先拉完 catalog 后才首次收到账号池变更推送，
+      // 或首次推送本身携带主进程权威作废标记（此时首拉可能已在途拿到旧数据），不得吞掉这次变更
+      if (!catalogLoadedRef.current && agyPoolInvalidationRev === 0) return;
+      setCatalogRetry((n) => n + 1);
+      return;
+    }
+    const sigChanged = prevAgyPoolCatalogSig.current !== agyPoolCatalogSig;
+    const invTriggered = agyPoolInvalidationRev !== 0 && prevAgyPoolInvalidationRev.current !== agyPoolInvalidationRev;
+    if (!sigChanged && !invTriggered) return;
+    prevAgyPoolCatalogSig.current = agyPoolCatalogSig;
+    if (agyPoolInvalidationRev !== 0) prevAgyPoolInvalidationRev.current = agyPoolInvalidationRev;
+    // 桌面主进程已同步作废 engineCatalogCache：此处走常规拉取（不传 refresh:true 避免全引擎重探风暴）
+    setCatalogRetry((n) => n + 1);
+  }, [agyPoolCatalogSig, agyPoolInvalidationRev]);
+  const prevConnStateRef = useRef(connState);
+  useEffect(() => {
+    const prev = prevConnStateRef.current;
+    prevConnStateRef.current = connState;
+    if (prev !== 'ready' && connState === 'ready' && (category === 'engines' || category === 'race')) {
+      setCatalogRetry((n) => n + 1);
+    }
+  }, [connState, category]);
   const commit = (patch: PublicSettingsPatch): void => {
     if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
     void updateSettings(patch);
@@ -716,7 +761,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     const catalogRequest = client
       .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', wantRefresh ? { refresh: true } : {}, CATALOG_TIMEOUT_MS)
       .then((c) => {
-        if (!cancelled) setCatalog(c);
+        if (!cancelled) {
+          catalogLoadedRef.current = true;
+          setCatalog(c);
+        }
       });
     const enginesRequest = category === 'race'
       ? client.call<EngineInfo[]>('engine.listAvailable', wantRefresh ? { force: true } : {}, 30_000).then((list) => {

@@ -3,7 +3,8 @@
  * 从 MessageItem.tsx 抽出至 stream/leaves/（设计 §3.5 宿主叶子），核心派生复用 `@shared/turnStatsViewModel`。
  */
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { antigravityAccountPoolSupported, mergeAntigravityCatalogModels } from '@shared/antigravity';
 import { Check, ClipboardCheck, Copy, Info } from 'lucide-react';
 
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
@@ -14,6 +15,7 @@ import type { TurnMetrics } from '@shared/usageSummary';
 import { resolveEffectiveEffort } from '../../../effort';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT } from '../../../i18n';
+import { antigravityModelsForSession } from '../../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../../store/chatStore';
 import { Tip } from '../../Tip';
 
@@ -37,7 +39,9 @@ export function TurnStats({
 }): JSX.Element | null {
   const t = useT();
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
-  const sessionModelId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.modelId);
+  const sessionMeta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const sessionModelId = sessionMeta?.modelId;
+  const sessionAgySlot = sessionMeta?.antigravityAccountSlot;
   const sessionModels = useChatStore((s) => s.ui[sessionId]?.models);
   const sessionEffort = useChatStore((s) => s.efforts[sessionId]);
   const codexCatalog = useChatStore((s) => s.codexCatalog);
@@ -45,6 +49,16 @@ export function TurnStats({
   const opencodeCatalog = useChatStore((s) => s.opencodeCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const piModels = useChatStore((s) => s.piModels);
+  const agySlotModels = useChatStore((s) => antigravityModelsForSession(s, sessionAgySlot));
+  const agyPoolModels = useChatStore((s) => s.antigravityModels);
+  const agyLabelModels = useMemo(
+    () =>
+      antigravityAccountPoolSupported(msg.engine ?? engine)
+        ? mergeAntigravityCatalogModels(agySlotModels, agyPoolModels)
+        : agySlotModels,
+    [msg.engine, engine, agySlotModels, agyPoolModels],
+  );
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
@@ -86,7 +100,10 @@ export function TurnStats({
   const infoModel = modelDisplayLabel(infoEngine, infoModelId, {
     codexCatalog,
     ompCatalog,
+    opencodeCatalog,
     dshCatalog,
+    piModels,
+    antigravityModels: agyLabelModels,
     kimiCatalog: sessionModels?.catalog,
     kimiModels,
     claudeLabels,
@@ -104,6 +121,8 @@ export function TurnStats({
     opencodeCatalog,
     ompCatalog,
     dshCatalog,
+    piModels,
+    antigravityModels: agySlotModels,
     ompThinking,
   });
   // explicit=false（opencode 未显选且目录无默认档）→ 不展示具体档，与发送侧一致。

@@ -4567,6 +4567,33 @@
         ".github/workflows/release.yml",
         "package.json"
       ]
+    },
+    "776": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/plugins/antigravity.plugin.test.ts",
+        "src/renderer/src/store/antigravityCatalogLoader.test.ts",
+        "src/main/remote/rpcHandler.antigravitySwitch.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/plugins/antigravity.plugin.ts",
+        "src/main/engine/antigravity/antigravityCatalog.ts",
+        "src/renderer/src/store/antigravityCatalogLoader.ts",
+        "src/main/remote/remoteCatalogFallbacks.ts"
+      ]
+    },
+    "777": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.antigravity.test.ts",
+        "src/main/providers/antigravity/accountPool.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts",
+        "src/main/providers/antigravity/accountPoolSnapshot.ts",
+        "src/main/providers/antigravity/accountFailover.ts"
+      ]
     }
   }
 }

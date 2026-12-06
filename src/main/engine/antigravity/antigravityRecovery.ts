@@ -1,4 +1,8 @@
-import { formatAntigravityAccountLabel, type AntigravityAccountSlotId } from '@shared/antigravity';
+import {
+  clampAntigravityEffort,
+  formatAntigravityAccountLabel,
+  type AntigravityAccountSlotId,
+} from '@shared/antigravity';
 import type { EngineEvent } from '@shared/types';
 
 import { L } from '../../i18n';
@@ -56,11 +60,23 @@ export interface AntigravityRecoveryHost {
   activeSessions?: () => readonly AntigravityActiveSessionHint[];
   hasSlot?: (slot: AntigravityAccountSlotId) => boolean;
   isLoggedOut?: (slot: AntigravityAccountSlotId) => boolean;
+  isAuthBlocked?: (slot: AntigravityAccountSlotId) => boolean;
   isSlotUsable?: (slot: AntigravityAccountSlotId) => boolean;
-  pickUsableSlot?: (options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string }) => AntigravityAccountSlotId | undefined;
+  hasRestrictedSlot?: () => boolean;
+  pickUsableSlot?: (options?: {
+    excludeSlot?: AntigravityAccountSlotId;
+    modelId?: string;
+    requireCatalogConfirmed?: boolean;
+  }) => AntigravityAccountSlotId | undefined;
   pickBalancedSlot?: (options?: AntigravityBalancedSlotOptions) => AntigravityAccountSlotId | undefined;
   noteModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => void;
   isSlotModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => boolean;
+  catalogSupportForSlot?: (slot: AntigravityAccountSlotId, modelId: string) => 'yes' | 'no' | 'unknown';
+  hasConfirmedModelSlot?: (modelId: string, excludeSlot?: AntigravityAccountSlotId) => boolean;
+  slotEffortsForModel?: (
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+  ) => { efforts: string[]; defaultEffort?: string } | undefined;
   slotEmail?: (slot: AntigravityAccountSlotId) => string | undefined;
   onSlotInvalidated?: (listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void) => () => void;
   cancelProbe(slot: AntigravityAccountSlotId): Promise<void>;
@@ -360,13 +376,88 @@ export class AntigravityRecovery {
     return this.host.isLoggedOut ? this.host.isLoggedOut(slot) : false;
   }
 
+  isAuthBlocked(slot: AntigravityAccountSlotId): boolean {
+    return this.host.isAuthBlocked ? this.host.isAuthBlocked(slot) : false;
+  }
+
   isSlotUsable(slot: AntigravityAccountSlotId): boolean {
     return this.host.isSlotUsable ? this.host.isSlotUsable(slot) : true;
+  }
+
+  hasRestrictedSlot(): boolean {
+    return this.host.hasRestrictedSlot ? this.host.hasRestrictedSlot() : false;
+  }
+
+  slotEffortsForModel(
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+  ): { efforts: string[]; defaultEffort?: string } | undefined {
+    return this.host.slotEffortsForModel?.(slot, modelId);
+  }
+
+  clampEffortForSlot(
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+    effort: string | undefined,
+  ): string | undefined {
+    if (!effort) return effort;
+    const trimmedModel = modelId.trim();
+    if (!trimmedModel) return effort;
+    const slotEfforts = this.slotEffortsForModel(slot, trimmedModel);
+    if (!slotEfforts || slotEfforts.efforts.length === 0) return effort;
+    return clampAntigravityEffort(effort, slotEfforts.efforts, slotEfforts.defaultEffort);
+  }
+
+  catalogSupportForSlot(slot: AntigravityAccountSlotId, modelId: string): 'yes' | 'no' | 'unknown' {
+    return this.host.catalogSupportForSlot?.(slot, modelId) ?? 'unknown';
+  }
+
+  hasConfirmedModelSlot(modelId: string, excludeSlot?: AntigravityAccountSlotId): boolean {
+    return this.host.hasConfirmedModelSlot?.(modelId, excludeSlot) ?? false;
+  }
+
+  /** 为复用会话（XAgent retask / Cron 同引擎切模型）选出需要换绑的目标槽位；当前槽可用或触发 403 熔断则返回 undefined。 */
+  pickRehomeSlotForModel(
+    sessionId: string,
+    currentSlot: AntigravityAccountSlotId,
+    modelId: string,
+    effort?: string,
+  ): AntigravityAccountSlotId | undefined {
+    if (this.disposed || this.hasRestrictedSlot()) return undefined;
+    const unusable = !this.isSlotUsable(currentSlot);
+    const unsupported = this.isSlotModelUnavailable(currentSlot, modelId);
+    const unknownYieldsToConfirmed =
+      !unusable &&
+      !unsupported &&
+      this.catalogSupportForSlot(currentSlot, modelId) === 'unknown' &&
+      this.hasConfirmedModelSlot(modelId, currentSlot);
+    if (!unusable && !unsupported && !unknownYieldsToConfirmed) return undefined;
+    const isAcceptable = (candidate: AntigravityAccountSlotId): boolean =>
+      candidate !== currentSlot &&
+      !this.isSlotModelUnavailable(candidate, modelId) &&
+      (!unknownYieldsToConfirmed || this.catalogSupportForSlot(candidate, modelId) === 'yes');
+    const balanced = this.pickBalancedSlot({
+      sessionId,
+      modelId,
+      excludeSlot: currentSlot,
+      recordLease: false,
+      ...(effort ? { effort } : {}),
+      ...(unknownYieldsToConfirmed ? { requireCatalogConfirmed: true } : {}),
+    });
+    if (balanced !== undefined && isAcceptable(balanced)) return balanced;
+    // 仅因当前槽冷态（unknown）向实证槽让位时，若全部实证槽在冷却/耗尽/登录中，保留当前健康槽
+    if (unknownYieldsToConfirmed) return undefined;
+    const usable = this.pickUsableSlot({
+      excludeSlot: currentSlot,
+      modelId,
+    });
+    return usable !== undefined && isAcceptable(usable) ? usable : undefined;
   }
 
   pickUsableSlot(options?: {
     excludeSlot?: AntigravityAccountSlotId;
     modelId?: string;
+    requireCatalogConfirmed?: boolean;
   }): AntigravityAccountSlotId | undefined {
     return this.host.pickUsableSlot?.(options);
   }
@@ -374,7 +465,11 @@ export class AntigravityRecovery {
   pickBalancedSlot(options?: {
     sessionId?: string;
     modelId?: string;
+    effort?: string;
     preferredSlot?: AntigravityAccountSlotId;
+    excludeSlot?: AntigravityAccountSlotId;
+    requireCatalogConfirmed?: boolean;
+    recordLease?: boolean;
   }): AntigravityAccountSlotId | undefined {
     if (this.disposed || !this.host.pickBalancedSlot) return undefined;
     if (this.host.multiAccountSupported && !this.host.multiAccountSupported()) return undefined;
@@ -517,7 +612,16 @@ export class AntigravityRecovery {
     ) {
       return false;
     }
-    await this.runTrackedHandover(sessionId, () => this.host.handover(sessionId, res.toSlot, false));
+    try {
+      await this.runTrackedHandover(sessionId, () => this.host.handover(sessionId, res.toSlot, false));
+    } catch (err) {
+      log.warn('engine.antigravity', 'pre-turn model-unavailable handover aborted', {
+        sessionId,
+        toSlot: res.toSlot,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
     if (this.disposed || this.cancelled.has(sessionId)) return false;
     const fromLabel = this.accountLabel(res.fromSlot);
     const toLabel = this.accountLabel(res.toSlot);
@@ -668,6 +772,7 @@ export class AntigravityRecovery {
         return;
       }
       resumeStarted = true;
+      const clampedResumeEffort = this.clampEffortForSlot(decision.slot, modelId, attempt.effort);
       if (attempt.goalObjective && !attempt.toolSeen) {
         if (attempt.commandId !== undefined) {
           await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments, attempt.commandId);
@@ -679,7 +784,7 @@ export class AntigravityRecovery {
           sessionId,
           attempt.toolSeen ? turnRetryText() : attempt.text,
           attempt.toolSeen ? undefined : attempt.attachments,
-          attempt.effort,
+          clampedResumeEffort,
           attempt.commandId,
         );
       } else {
@@ -687,7 +792,7 @@ export class AntigravityRecovery {
           sessionId,
           attempt.toolSeen ? turnRetryText() : attempt.text,
           attempt.toolSeen ? undefined : attempt.attachments,
-          attempt.effort,
+          clampedResumeEffort,
         );
       }
       if (this.cancelled.has(sessionId) || this.disposed) {

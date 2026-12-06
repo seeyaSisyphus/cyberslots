@@ -7,8 +7,9 @@
  * 严禁在此另起第二份像素算法或 placement 规则。
  */
 
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 
+import { antigravityAccountPoolSupported, mergeAntigravityCatalogModels } from '@shared/antigravity';
 import {
   COMPOSER_ACTION_PRIORITY,
   composerSwarmKind,
@@ -23,6 +24,7 @@ import type { EngineId } from '@shared/domain/engine';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { resolveEffectiveEffort } from '../effort';
 import { useLang, useT, type MsgKey } from '../i18n';
+import { antigravityModelsForSession } from '../store/antigravityCatalogLoader';
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
@@ -352,7 +354,14 @@ export function useComposerBarLayout(
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
-  const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const agySlot = meta?.antigravityAccountSlot;
+  const agyEngine = antigravityAccountPoolSupported(meta?.engine);
+  const antigravityModels = useChatStore((s) => antigravityModelsForSession(s, agySlot));
+  const antigravityPoolModels = useChatStore((s) => s.antigravityModels);
+  const antigravityLabelModels = useMemo(
+    () => (agyEngine ? mergeAntigravityCatalogModels(antigravityModels, antigravityPoolModels) : antigravityModels),
+    [agyEngine, antigravityModels, antigravityPoolModels],
+  );
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const overrideEffort = useChatStore((s) => s.efforts[sessionId]);
@@ -385,6 +394,7 @@ export function useComposerBarLayout(
         opencodeCatalog: ocCatalog,
         dshCatalog,
         piModels,
+        antigravityModels: antigravityLabelModels,
         kimiCatalog: uiModels?.catalog,
         kimiModels,
         claudeLabels,

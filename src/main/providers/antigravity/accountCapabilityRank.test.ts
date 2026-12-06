@@ -46,6 +46,8 @@ describe('accountCapabilityRank', () => {
     expect(classifyAntigravityTier({ id: 'g1-ultra-tier', name: 'Google AI Ultra' })).toBe('ultra');
     expect(classifyAntigravityTier({ id: 'g1-pro-tier', name: 'Google AI Pro' })).toBe('pro');
     expect(classifyAntigravityTier({ id: 'g1-pro-trial', name: 'Google AI Pro Free Trial' })).toBe('pro');
+    expect(classifyAntigravityTier({ id: 'pro-tier-free-trial' })).toBe('pro');
+    expect(classifyAntigravityTier({ id: 'free-trial-pro' })).toBe('pro');
     expect(classifyAntigravityTier({ id: 'enterprise-tier', name: 'Gemini Enterprise' })).toBe('enterprise');
     expect(classifyAntigravityTier({ id: 'free-tier', name: 'Google AI Free' })).toBe('free');
     expect(classifyAntigravityTier({ id: 'g1-plus-tier', name: 'Google AI Plus' })).toBe('free');
@@ -54,12 +56,25 @@ describe('accountCapabilityRank', () => {
     expect(classifyAntigravityTier({})).toBe('unknown');
   });
 
-  it('Free 判定：官方 tier 为最权威来源，缺省时回落 /usage（完整纯 Gemini 或 weekly-only），瞬时单 5h 残缺不误判', () => {
-    // 即使 Free 账号暂时拥有 thirdParty 桶（例如过渡期 Claude 4.6），官方 free-tier 仍坐实为 Free
-    expect(classifySlotFreeStatus({ tier: { id: 'free-tier' }, quota: PAID_OR_TRIAL_QUOTA })).toBe('free');
-    expect(isSlotProvenFree({ tier: { id: 'free-tier' }, quota: PAID_OR_TRIAL_QUOTA })).toBe(true);
-    // 官方 g1-pro-tier（Paid Pro 与 Trial Pro）均判定为 paid-or-trial
+  it('Free 判定：实时 /usage 含 thirdParty Pro 通道优先于滞后/误标 free-tier；无 Pro 通道时按 tier 与 /usage 坐实 Free', () => {
+    // 实时 /usage 已含 thirdParty Pro 通道时，绝不被滞后/误标的 free-tier 反客为主降成 Free
+    expect(classifySlotFreeStatus({ tier: { id: 'free-tier' }, quota: PAID_OR_TRIAL_QUOTA })).toBe('paid-or-trial');
+    expect(isSlotProvenFree({ tier: { id: 'free-tier' }, quota: PAID_OR_TRIAL_QUOTA })).toBe(false);
+    expect(
+      computeAntigravitySlotRankKey({
+        channel: 'gemini',
+        tier: { id: 'free-tier' },
+        quota: PAID_OR_TRIAL_QUOTA,
+      }),
+    ).toMatchObject({ freeRank: 0, tierRank: 1 });
+    // 无实时 Pro 通道（或纯 Gemini 免费额度）时，官方 free-tier 坐实为 Free
+    expect(classifySlotFreeStatus({ tier: { id: 'free-tier' }, quota: FREE_COMPLETE_GEMINI_QUOTA })).toBe('free');
+    expect(classifySlotFreeStatus({ tier: { id: 'free-tier' }, quota: undefined })).toBe('free');
+    expect(isSlotProvenFree({ tier: { id: 'free-tier' }, quota: FREE_COMPLETE_GEMINI_QUOTA })).toBe(true);
+    // 官方 g1-pro-tier（Paid Pro 与 Trial Pro）在非周窗 Free 额度下判定为 paid-or-trial；
+    // 但若实时 /usage 已退化为纯 Gemini 周窗 Free 特征，实时额度压过滞后 g1-pro-tier
     expect(classifySlotFreeStatus({ tier: { id: 'g1-pro-tier' }, quota: FREE_COMPLETE_GEMINI_QUOTA })).toBe('paid-or-trial');
+    expect(classifySlotFreeStatus({ tier: { id: 'g1-pro-tier' }, quota: FREE_WEEKLY_ONLY_QUOTA })).toBe('free');
     expect(classifySlotFreeStatus({ tier: { id: 'g1-ultra-tier' }, quota: PAID_OR_TRIAL_QUOTA })).toBe('paid-or-trial');
 
     // 无 tier 时回落 /usage

@@ -31,7 +31,7 @@ import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { OpencodeCatalogWatcher, pickRecentProjectDirectory } from './engine/opencode/OpencodeCatalogWatcher';
-import { invalidateEngineSettingsCatalog } from './engine/engineCatalogFacade';
+import { invalidateAntigravityCatalogProbe, invalidateEngineSettingsCatalog } from './engine/engineCatalogFacade';
 import { KapServerHost } from './engine/kimi/KapServerHost';
 import { DshServerHost } from './engine/dsh/DshServerHost';
 import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
@@ -60,7 +60,7 @@ import { createApplicationServices } from './composition/application';
 import { bridgeSessionDomainPort, createDomainEventBus } from './app/domainEventBus';
 import { attachDesktopShellSubscriber } from './app/DesktopShellSubscriber';
 import { isOpenInteraction, type OpenInteraction } from '@shared/interactionPolicy';
-import { warmAntigravityAccountCatalog } from './remote/antigravityAccounts';
+import { diffAntigravityPoolRemoteInvalidations, warmAntigravityAccountCatalog } from './remote/antigravityAccounts';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
@@ -73,11 +73,20 @@ import {
 } from './quitGuard';
 import { QuitFlow, mainWindowCloseAction } from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
-import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import {
+  antigravityAccountPoolSupported,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountSlotId,
+} from '@shared/antigravity';
+import { antigravityPoolCatalogSignature } from '@shared/antigravityPoolCache';
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { isBackgroundRunning } from '@shared/boardSessions';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from './providers/antigravity/antigravityQuota';
+import {
+  onAntigravityCatalogChanged,
+  onAntigravityCatalogForgotten,
+} from './engine/antigravity/antigravityCatalog';
 import { disposeAntigravityWarmupService, initAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
 
 import { getDeviceMonitor } from './system/deviceMonitor';
@@ -213,6 +222,7 @@ let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
 let remote: RemoteService | undefined;
 let unsubAgyPool: (() => void) | undefined;
+let pushAgyPoolGlobalInvalidation: (() => void) | undefined;
 let unsubNativeTheme: (() => void) | undefined;
 /** 真实退出路径标记：用户确认退出或系统关机后置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
@@ -927,10 +937,15 @@ function startApp(): void {
         if (loginEnv.applied) {
           clearSystemNodeCache();
           invalidateAntigravityCliPresence();
+          invalidateAntigravityCatalogProbe();
           invalidateEngineConfigVersionCache();
           invalidateAllCliVersionProbes();
           invalidateOmpCatalogFailureCache();
           invalidateEngineConfigsSnapshot();
+          invalidateEngineSettingsCatalog();
+          sessions?.clearAntigravityRuntimeModels();
+          remote?.clearAntigravityCatalogCache();
+          pushAgyPoolGlobalInvalidation?.();
           log.info('app.startup', 'darwin login shell PATH hydrated', { keys: loginEnv.extractedKeys });
         }
         for (const win of BrowserWindow.getAllWindows()) {
@@ -1122,10 +1137,90 @@ function startApp(): void {
     });
     const agyRoot = join(app.getPath('userData'), 'antigravity');
     const agyPool = antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath });
-    unsubAgyPool = agyPool.onPoolUpdated((snapshot) => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityAccountsUpdated, snapshot);
-      remote?.push('antigravity.accountsUpdated', snapshot);
+    let lastAgyPoolSnap = agyPool.snapshot();
+    let lastAgyPoolCatalogSig = antigravityPoolCatalogSignature(lastAgyPoolSnap);
+    const pendingForgottenAgySlots = new Set<AntigravityAccountSlotId>();
+    type AgyCatalogInvalidation = 'all' | ReadonlyArray<AntigravityAccountSlotId | 'active'>;
+    const pushAgyPoolSnap = (
+      snapshot: AntigravityAccountPoolSnapshot,
+      invalidatedScopes?: AgyCatalogInvalidation,
+    ): void => {
+      lastAgyPoolSnap = snapshot;
+      lastAgyPoolCatalogSig = antigravityPoolCatalogSignature(snapshot);
+      const wireSnap: AntigravityAccountPoolSnapshot = invalidatedScopes
+        ? { ...snapshot, invalidatedCatalogScopes: invalidatedScopes }
+        : snapshot;
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityAccountsUpdated, wireSnap);
+      remote?.push('antigravity.accountsUpdated', wireSnap);
+    };
+    pushAgyPoolGlobalInvalidation = () => {
+      pendingForgottenAgySlots.clear();
+      pushAgyPoolSnap(agyPool.snapshot(), 'all');
+    };
+    const unsubPool = agyPool.onPoolUpdated((snapshot) => {
+      const nextSig = antigravityPoolCatalogSignature(snapshot);
+      const forgotten = pendingForgottenAgySlots.size > 0 ? [...pendingForgottenAgySlots] : [];
+      pendingForgottenAgySlots.clear();
+      let invalidatedScopes: AgyCatalogInvalidation | undefined;
+      if (nextSig !== lastAgyPoolCatalogSig) {
+        const remoteScopes = diffAntigravityPoolRemoteInvalidations(lastAgyPoolSnap, snapshot);
+        if (remoteScopes === 'all') {
+          invalidatedScopes = 'all';
+          invalidateEngineSettingsCatalog();
+          sessions?.clearAntigravityRuntimeModels();
+          remote?.clearAntigravityCatalogCache();
+        } else if (remoteScopes.length > 0) {
+          invalidatedScopes = forgotten.length > 0 ? [...new Set([...remoteScopes, ...forgotten])] : remoteScopes;
+          invalidateEngineSettingsCatalog();
+          for (const scope of remoteScopes) {
+            sessions?.clearAntigravityRuntimeModels(scope);
+            remote?.clearAntigravityCatalogCache(scope);
+          }
+        } else if (forgotten.length > 0) {
+          invalidatedScopes = forgotten;
+          invalidateEngineSettingsCatalog();
+        } else {
+          invalidateEngineSettingsCatalog({ coldAntigravityPopulate: true });
+        }
+      } else if (forgotten.length > 0) {
+        invalidatedScopes = forgotten;
+        invalidateEngineSettingsCatalog();
+      }
+      pushAgyPoolSnap(snapshot, invalidatedScopes);
     });
+    const unsubSlotInvalidated = agyPool.onSlotInvalidated((slot) => {
+      pendingForgottenAgySlots.add(slot);
+      invalidateEngineSettingsCatalog();
+      sessions?.clearAntigravityRuntimeModels(slot);
+      remote?.clearAntigravityCatalogCache(slot);
+    });
+    const unsubAgyForgotten = onAntigravityCatalogForgotten((event) => {
+      if (event.slot === undefined) return;
+      pendingForgottenAgySlots.add(event.slot);
+      sessions?.clearAntigravityRuntimeModels(event.slot);
+      remote?.clearAntigravityCatalogCache(event.slot);
+    });
+    const unsubAgyCatalog = onAntigravityCatalogChanged((event) => {
+      const snap = agyPool.snapshot();
+      if (event.kind === 'updated' && !event.hadPrevious) {
+        invalidateEngineSettingsCatalog({ coldAntigravityPopulate: true });
+        pushAgyPoolSnap(snap);
+        return;
+      }
+      if (event.slot !== undefined) pendingForgottenAgySlots.delete(event.slot);
+      else pendingForgottenAgySlots.clear();
+      invalidateEngineSettingsCatalog();
+      sessions?.clearAntigravityRuntimeModels(event.slot);
+      remote?.clearAntigravityCatalogCache(event.slot);
+      pushAgyPoolSnap(snap, event.slot !== undefined ? [event.slot] : 'all');
+    });
+    unsubAgyPool = () => {
+      pushAgyPoolGlobalInvalidation = undefined;
+      unsubPool();
+      unsubSlotInvalidated();
+      unsubAgyForgotten();
+      unsubAgyCatalog();
+    };
     const antigravityWarmup = initAntigravityWarmupService({
       rootDir: agyRoot,
       getSettings: () => settings.get().antigravityWarmup ?? defaultAntigravityWarmupSettings(),
@@ -1411,6 +1506,16 @@ function startApp(): void {
       ) {
         browser?.clearMissingExecutable();
       }
+      if (next.antigravityCliPath !== before.antigravityCliPath) {
+        invalidateAntigravityCliPresence();
+        invalidateAntigravityCatalogProbe();
+        invalidateEngineConfigsSnapshot();
+        invalidateEngineSettingsCatalog();
+        agyPool.configure({ rootDir: agyRoot, cliPath: next.antigravityCliPath });
+        sessions?.clearAntigravityRuntimeModels();
+        remote?.clearAntigravityCatalogCache();
+        pushAgyPoolGlobalInvalidation?.();
+      }
       domainBus.emit({ type: 'settings.changed', next, before });
     });
     seedRemoteInitialQueues(remote, settings, sessions.outboxSnapshot());
@@ -1497,6 +1602,14 @@ function startApp(): void {
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {
+        invalidateEngineSettingsCatalog();
+        if (antigravityAccountPoolSupported(outcome.engine)) {
+          invalidateAntigravityCliPresence();
+          invalidateAntigravityCatalogProbe();
+          sessions?.clearAntigravityRuntimeModels();
+          remote?.clearAntigravityCatalogCache();
+          pushAgyPoolGlobalInvalidation?.();
+        }
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateDone, outcome);
       },
       // 升级实时进度（阶段 / 字节 / 速度 / ETA）：主进程已节流，这里只负责送到窗口。

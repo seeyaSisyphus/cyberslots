@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
+import {
+  antigravityAccountPoolSupported,
+  clampAntigravityEffort,
+  type AntigravityAccountSlotId,
+} from '@shared/antigravity';
 import type {
   AppSettings,
   ChatSelection,
@@ -192,8 +196,25 @@ export interface LifecycleOpsHost {
   pickBalancedAntigravitySlot?: (options: {
     sessionId: string;
     modelId?: string;
+    effort?: string;
     preferredSlot?: AntigravityAccountSlotId;
+    excludeSlot?: AntigravityAccountSlotId;
+    requireCatalogConfirmed?: boolean;
   }) => AntigravityAccountSlotId | undefined;
+  pickUsableAntigravitySlot?: (options?: {
+    excludeSlot?: AntigravityAccountSlotId;
+    modelId?: string;
+    requireCatalogConfirmed?: boolean;
+  }) => AntigravityAccountSlotId | undefined;
+  isAntigravitySlotUsable?: (slot: AntigravityAccountSlotId) => boolean;
+  hasRestrictedAntigravitySlot?: () => boolean;
+  isAntigravitySlotModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => boolean;
+  antigravityCatalogSupportForSlot?: (slot: AntigravityAccountSlotId, modelId: string) => 'yes' | 'no' | 'unknown';
+  hasConfirmedAntigravityModelSlot?: (modelId: string, excludeSlot?: AntigravityAccountSlotId) => boolean;
+  antigravitySlotEffortsForModel?: (
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+  ) => { efforts: string[]; defaultEffort?: string } | undefined;
 }
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
@@ -326,22 +347,99 @@ export class SessionLifecycleOpsCoordinator {
         )
       : undefined;
     const initialContextSeed = buildInitialContextSeed(settings.engineDefaults, req.engine);
-    const inheritedAgySlot =
-      req.derivedKind === 'xagent' && req.parentSessionId && antigravityAccountPoolSupported(req.engine)
+    const isAgy = antigravityAccountPoolSupported(req.engine);
+    const rawInheritedAgySlot =
+      req.derivedKind === 'xagent' && req.parentSessionId && isAgy
         ? this.host.sessions.get(req.parentSessionId)?.meta.antigravityAccountSlot
         : undefined;
     const balancedModelId = modelId || settings.engineDefaults?.[req.engine]?.modelId || undefined;
-    const balancedAgySlot =
-      antigravityAccountPoolSupported(req.engine) &&
-      (Boolean(req.raceId) || req.derivedKind === 'xagent') &&
-      settings.antigravityAutoSwitch === true
+    const initialEffort =
+      req.effort === null ? undefined : (req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined);
+    const inheritedSlotUsable =
+      rawInheritedAgySlot !== undefined &&
+      (this.host.isAntigravitySlotUsable ? this.host.isAntigravitySlotUsable(rawInheritedAgySlot) : true);
+    const inheritedSlotModelBlocked =
+      inheritedSlotUsable &&
+      Boolean(balancedModelId && this.host.isAntigravitySlotModelUnavailable?.(rawInheritedAgySlot, balancedModelId));
+    const inheritedSlotEfforts =
+      inheritedSlotUsable && !inheritedSlotModelBlocked && balancedModelId && initialEffort
+        ? this.host.antigravitySlotEffortsForModel?.(rawInheritedAgySlot, balancedModelId)
+        : undefined;
+    const inheritedSlotEffortBlocked = Boolean(
+      initialEffort &&
+        inheritedSlotEfforts &&
+        inheritedSlotEfforts.efforts.length > 0 &&
+        !inheritedSlotEfforts.efforts.includes(initialEffort),
+    );
+    const inheritedSlotUnknownYields =
+      inheritedSlotUsable &&
+      !inheritedSlotModelBlocked &&
+      Boolean(balancedModelId) &&
+      this.host.antigravityCatalogSupportForSlot?.(rawInheritedAgySlot, balancedModelId!) === 'unknown' &&
+      this.host.hasConfirmedAntigravityModelSlot?.(balancedModelId!, rawInheritedAgySlot) === true;
+    const inheritedAgySlotUsable =
+      inheritedSlotUsable && !inheritedSlotModelBlocked ? rawInheritedAgySlot : undefined;
+    const inheritedAgySlotCompatible =
+      inheritedAgySlotUsable !== undefined && !inheritedSlotEffortBlocked && !inheritedSlotUnknownYields
+        ? inheritedAgySlotUsable
+        : undefined;
+    // 独立跨引擎渠道（赛马 / XAgent / 无头定时任务）支持从池级模型总集选型：
+    // - 同引擎 XAgent 父槽健康且已兼容目标模型/思考档、且用户关闭 antigravityAutoSwitch 时严格继承父槽，不触发均衡分槽；
+    // - 其余场景（开启 autoSwitch、无继承槽、或父槽不可用/缺模型/缺思考档/冷态让位给目录实证槽）均按模型能力与负载均衡调度；
+    // - 若号池存在 403/ToS 受限槽（全池熔断），严禁跨槽调度或二次兜底绕过熔断。
+    const shouldScheduleAgySlot =
+      isAgy &&
+      (Boolean(req.raceId) || req.derivedKind === 'xagent' || req.scheduleAntigravitySlot === true) &&
+      !(
+        req.derivedKind === 'xagent' &&
+        settings.antigravityAutoSwitch !== true &&
+        inheritedAgySlotCompatible !== undefined
+      );
+    const poolRestricted = shouldScheduleAgySlot && this.host.hasRestrictedAntigravitySlot?.() === true;
+    const requireConfirmedOverride =
+      inheritedSlotUnknownYields && settings.antigravityAutoSwitch !== true && rawInheritedAgySlot !== undefined;
+    const rawBalancedAgySlot =
+      shouldScheduleAgySlot && !poolRestricted
         ? this.host.pickBalancedAntigravitySlot?.({
             sessionId: id,
             modelId: balancedModelId,
-            preferredSlot: inheritedAgySlot,
+            ...(initialEffort ? { effort: initialEffort } : {}),
+            preferredSlot: inheritedAgySlotUsable,
+            ...(requireConfirmedOverride
+              ? { excludeSlot: rawInheritedAgySlot, requireCatalogConfirmed: true }
+              : {}),
           })
         : undefined;
-    const assignedAgySlot = balancedAgySlot ?? inheritedAgySlot;
+    const balancedAgySlot =
+      rawBalancedAgySlot !== undefined &&
+      !(balancedModelId && this.host.isAntigravitySlotModelUnavailable?.(rawBalancedAgySlot, balancedModelId))
+        ? rawBalancedAgySlot
+        : undefined;
+    const fallbackAgySlot =
+      shouldScheduleAgySlot &&
+      !poolRestricted &&
+      balancedAgySlot === undefined &&
+      inheritedAgySlotUsable === undefined &&
+      balancedModelId
+        ? (() => {
+            const picked = this.host.pickUsableAntigravitySlot?.({
+              ...(rawInheritedAgySlot !== undefined ? { excludeSlot: rawInheritedAgySlot } : {}),
+              modelId: balancedModelId,
+            });
+            return picked !== undefined && !this.host.isAntigravitySlotModelUnavailable?.(picked, balancedModelId)
+              ? picked
+              : undefined;
+          })()
+        : undefined;
+    const assignedAgySlot = balancedAgySlot ?? fallbackAgySlot ?? inheritedAgySlotUsable;
+    const slotEfforts =
+      assignedAgySlot !== undefined && balancedModelId && initialEffort
+        ? this.host.antigravitySlotEffortsForModel?.(assignedAgySlot, balancedModelId)
+        : undefined;
+    const effectiveEffort =
+      slotEfforts && slotEfforts.efforts.length > 0
+        ? clampAntigravityEffort(initialEffort, slotEfforts.efforts, slotEfforts.defaultEffort)
+        : initialEffort;
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -361,7 +459,7 @@ export class SessionLifecycleOpsCoordinator {
       ...(assignedAgySlot !== undefined ? { antigravityAccountSlot: assignedAgySlot } : {}),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       modelId,
-      effort: req.effort === null ? undefined : (req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined),
+      effort: effectiveEffort,
       permissionMode: normalizePermissionMode(
         req.engine,
         req.permissionMode ?? settings.defaultPermissionMode,

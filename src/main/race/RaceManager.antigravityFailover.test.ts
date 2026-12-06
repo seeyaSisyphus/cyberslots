@@ -611,7 +611,7 @@ describe('RaceManager + SessionManager Antigravity 自动切号', () => {
     expect(failSettlements[0]).toMatchObject({ ok: false, reason: 'error' });
   }, 60_000);
 
-  it('开启自动切号时，并发创建赛马角色按账号池负载均衡分摊初始槽位；关闭时沿用默认活跃槽位', async () => {
+  it('并发创建赛马角色按账号池负载均衡与模型能力分摊初始槽位，且不受 antigravityAutoSwitch 开关限制', async () => {
     state.pickBalancedSlot
       .mockReturnValueOnce(1)
       .mockReturnValueOnce(2)
@@ -631,19 +631,20 @@ describe('RaceManager + SessionManager Antigravity 自动切号', () => {
       expect.objectContaining({ modelId: 'gemini-4-hydrogen' }),
     );
 
-    // 关闭 antigravityAutoSwitch：不再调用 pickBalancedSlot，沿用当前 activeSlot
+    // 关闭 antigravityAutoSwitch（只控制已启动对话运行期无额度后切号）：
+    // 新建赛马角色仍按总集所选模型走 pickBalancedSlot 开局调度到支持槽位
     state.autoSwitch = false;
-    state.pickBalancedSlot.mockClear();
+    state.pickBalancedSlot.mockClear().mockReturnValueOnce(3);
     const racerOff = await sm.createRaceRole({
       raceId: 'race-bal-off',
       title: 'racerOff',
       engine: 'antigravity',
       cwd: state.dir,
-      modelId: 'gemini-4-hydrogen',
+      modelId: 'claude-opus-4-6',
     });
-    expect(state.pickBalancedSlot).not.toHaveBeenCalled();
-    await vi.waitFor(() => {
-      expect(sm.metaOf(racerOff.id)?.antigravityAccountSlot).toBe(state.activeSlot);
-    });
+    expect(state.pickBalancedSlot).toHaveBeenCalledWith(
+      expect.objectContaining({ modelId: 'claude-opus-4-6' }),
+    );
+    expect(racerOff.antigravityAccountSlot).toBe(3);
   }, 60_000);
 });

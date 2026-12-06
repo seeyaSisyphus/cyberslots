@@ -104,9 +104,15 @@ export function createXAgentSessionPort(
     ): Promise<void> {
       const meta = sessions.metaOf(sessionId);
       if (!meta) throw new Error('Original child session is no longer available');
-      if (config.modelId && meta.modelId !== config.modelId) await sessions.setModel(sessionId, config.modelId);
+      if (config.modelId) {
+        await sessions.rehomeAntigravitySlotForModel?.(sessionId, config.modelId, config.effort);
+        if (meta.modelId !== config.modelId) await sessions.setModel(sessionId, config.modelId);
+      }
       if (meta.permissionMode !== config.permissionMode) await sessions.setMode(sessionId, config.permissionMode);
-      sessions.setEffort(sessionId, config.effort ?? null);
+      const effectiveEffort = config.effort
+        ? (sessions.clampAntigravityEffortForSession?.(sessionId, config.effort, config.modelId) ?? config.effort)
+        : null;
+      sessions.setEffort(sessionId, effectiveEffort);
     },
     subscribe(sessionId: string, listener: (event: EngineEvent) => void): () => void {
       return sessions.subscribe(sessionId, listener);

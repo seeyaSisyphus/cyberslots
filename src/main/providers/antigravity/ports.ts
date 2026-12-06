@@ -62,7 +62,12 @@ export interface AntigravityPreTurnContext {
 
 export interface AntigravityBalancedSlotOptions {
   modelId?: string;
+  effort?: string;
   preferredSlot?: AntigravityAccountSlotId;
+  excludeSlot?: AntigravityAccountSlotId;
+  requireCatalogConfirmed?: boolean;
+  /** 设为 false 时仅作预选查询，不写入 30s 匿名开局租约。 */
+  recordLease?: boolean;
   sessionId?: string;
   activeSessions?: readonly AntigravityActiveSessionHint[];
 }
@@ -83,14 +88,23 @@ export interface AntigravityRecoveryPoolPort {
   noteQuotaSuspect?(slot: AntigravityAccountSlotId, modelId: string): void;
   hasSlot?(slot: AntigravityAccountSlotId): boolean;
   isLoggedOut?(slot: AntigravityAccountSlotId): boolean;
+  isAuthBlocked?(slot: AntigravityAccountSlotId): boolean;
   isSlotUsable?(slot: AntigravityAccountSlotId): boolean;
+  hasRestrictedSlot?(): boolean;
   pickUsableSlot?(options?: {
     excludeSlot?: AntigravityAccountSlotId;
     modelId?: string;
+    requireCatalogConfirmed?: boolean;
   }): AntigravityAccountSlotId | undefined;
   pickBalancedSlot?(options?: AntigravityBalancedSlotOptions): AntigravityAccountSlotId | undefined;
   noteModelUnavailable?(slot: AntigravityAccountSlotId, modelId: string): void;
   isSlotModelUnavailable?(slot: AntigravityAccountSlotId, modelId: string): boolean;
+  catalogSupportForSlot?(slot: AntigravityAccountSlotId, modelId: string): 'yes' | 'no' | 'unknown';
+  hasConfirmedModelSlot?(modelId: string, excludeSlot?: AntigravityAccountSlotId): boolean;
+  slotEffortsForModel?(
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+  ): { efforts: string[]; defaultEffort?: string } | undefined;
   slotEmail?(slot: AntigravityAccountSlotId): string | undefined;
   onSlotInvalidated?(
     listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void,

@@ -71,6 +71,8 @@ export interface QueueCoordinatorHost {
     onAccepted?: () => void,
   ): Promise<PromptDeliveryResult>;
   setModel?(sessionId: string, modelId: string): Promise<void>;
+  rehomeAntigravitySlotForModel?(sessionId: string, modelId: string, effort?: string): Promise<boolean>;
+  clampAntigravityEffortForSession?(sessionId: string, effort: string | undefined, modelIdOverride?: string): string | undefined;
   steer(
     sessionId: string,
     text: string,
@@ -344,14 +346,21 @@ export class SessionQueueCoordinator {
         } else {
           const origin: PromptOrigin = promptOriginForQueuedMessage(item);
           const engineText = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
-          if (item.modelId && this.host.setModel && s.meta.modelId !== item.modelId) {
-            await this.host.setModel(sessionId, item.modelId);
+          if (item.modelId) {
+            await this.host.rehomeAntigravitySlotForModel?.(sessionId, item.modelId, item.effort);
+            if (this.host.setModel && s.meta.modelId !== item.modelId) {
+              await this.host.setModel(sessionId, item.modelId);
+            }
           }
+          const rawEffort = item.effort ?? s.meta.effort;
+          const clampedEffort = this.host.clampAntigravityEffortForSession
+            ? this.host.clampAntigravityEffortForSession(sessionId, rawEffort, item.modelId)
+            : rawEffort;
           const delivery = await this.host.prompt(
             sessionId,
             engineText,
             item.attachments,
-            item.effort ?? s.meta.effort,
+            clampedEffort,
             item.id,
             origin,
             {
@@ -944,36 +953,44 @@ export class SessionQueueCoordinator {
       }
       const origin: PromptOrigin = promptOriginForQueuedMessage(item);
       const engineText = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
-      if (item.modelId && this.host.setModel && this.host.sessions.get(sessionId)?.meta.modelId !== item.modelId) {
-        try {
-          await this.host.setModel(sessionId, item.modelId);
-        } catch (modelErr) {
-          const modelMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
-          const errorText = L(
-            `切换定时任务指定模型失败（${item.modelId}）：${modelMsg}`,
-            `Failed to switch session model to "${item.modelId}": ${modelMsg}`,
-          );
-          log.warn('session', 'queued item setModel failed; dropping item fail-closed', {
-            sessionId,
-            itemId: item.id,
-            modelId: item.modelId,
-            commandId: item.commandId,
-            error: modelMsg,
-          });
-          confirmAccepted();
-          if (item.commandId) {
-            this.host.commandCausality.settleCommand(item.commandId, 'error', errorText);
+      if (item.modelId) {
+        // 换绑槽位放在 fail-closed drop 块外：遇短暂交接锁冲突或应用关闭时保留在 OutboxStore 重试，不永久丢项。
+        await this.host.rehomeAntigravitySlotForModel?.(sessionId, item.modelId, item.effort);
+        if (this.host.setModel && this.host.sessions.get(sessionId)?.meta.modelId !== item.modelId) {
+          try {
+            await this.host.setModel(sessionId, item.modelId);
+          } catch (modelErr) {
+            const modelMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+            const errorText = L(
+              `切换定时任务指定模型失败（${item.modelId}）：${modelMsg}`,
+              `Failed to switch session model to "${item.modelId}": ${modelMsg}`,
+            );
+            log.warn('session', 'queued item setModel failed; dropping item fail-closed', {
+              sessionId,
+              itemId: item.id,
+              modelId: item.modelId,
+              commandId: item.commandId,
+              error: modelMsg,
+            });
+            confirmAccepted();
+            if (item.commandId) {
+              this.host.commandCausality.settleCommand(item.commandId, 'error', errorText);
+            }
+            this.host.onQueueDispatchError?.(sessionId, item, new Error(errorText));
+            advanceQueueAfterDrop = true;
+            return;
           }
-          this.host.onQueueDispatchError?.(sessionId, item, new Error(errorText));
-          advanceQueueAfterDrop = true;
-          return;
         }
       }
+      const rawQueuedEffort = item.effort ?? this.host.sessions.get(sessionId)?.meta.effort;
+      const clampedQueuedEffort = this.host.clampAntigravityEffortForSession
+        ? this.host.clampAntigravityEffortForSession(sessionId, rawQueuedEffort, item.modelId)
+        : rawQueuedEffort;
       const delivery = await this.host.prompt(
         sessionId,
         engineText,
         item.attachments,
-        item.effort ?? this.host.sessions.get(sessionId)?.meta.effort,
+        clampedQueuedEffort,
         item.id,
         origin,
         {

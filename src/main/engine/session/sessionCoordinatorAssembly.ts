@@ -420,6 +420,10 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     steerPolicyOf: (sessionId) => steerLifecycle.policyOf(sessionId),
     prompt: deps.prompt,
     setModel: (sessionId, modelId) => subagentCoordinator.setModel(sessionId, modelId),
+    rehomeAntigravitySlotForModel: (sessionId, modelId, effort) =>
+      runtimeLifecycle.rehomeAntigravitySlotForModel(sessionId, modelId, effort),
+    clampAntigravityEffortForSession: (sessionId, effort, modelIdOverride) =>
+      runtimeLifecycle.clampAntigravityEffortForSession(sessionId, effort, modelIdOverride),
     steer: deps.steer,
     cancelSteer: deps.cancelSteer,
     setGoal: deps.setGoal,
@@ -878,6 +882,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     adapterEpochFor: deps.adapterEpochFor,
     resetModelFailureLimitFor: (s) => { s.modelFailureCount?.clear(); },
     clearSessionRuntimeModels: (sessionId) => {
+      eventRouter.clearRuntimeModelsAndThinking(sessionId);
       const snap = state.runtimeSnaps.get(sessionId);
       if (!snap) return;
       const next = { ...snap };
@@ -945,6 +950,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     knownModelsFor: deps.knownModelsFor,
     noteRuntimeSnap: deps.noteRuntimeSnap,
     syncContextWindowForModel: deps.syncContextWindowForModel,
+    clampAntigravityEffortForSession: (sessionId, effort, modelIdOverride) =>
+      runtimeLifecycle.clampAntigravityEffortForSession(sessionId, effort, modelIdOverride),
     getPermissionInterceptor: deps.getPermissionInterceptor,
     dispatchPermissionRoute: deps.dispatchPermissionRoute,
     resetEngineBgTasks: deps.resetEngineBgTasks,
@@ -1101,6 +1108,14 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     },
     refreshSwarmSnapshot: (id, o) => swarmCoordinator.refresh(id, o),
     pickBalancedAntigravitySlot: (options) => deps.agyRecovery.pickBalancedSlot(options),
+    pickUsableAntigravitySlot: (options) => deps.agyRecovery.pickUsableSlot(options),
+    isAntigravitySlotUsable: (slot) => deps.agyRecovery.isSlotUsable(slot),
+    hasRestrictedAntigravitySlot: () => deps.agyRecovery.hasRestrictedSlot(),
+    isAntigravitySlotModelUnavailable: (slot, modelId) => deps.agyRecovery.isSlotModelUnavailable(slot, modelId),
+    antigravityCatalogSupportForSlot: (slot, modelId) => deps.agyRecovery.catalogSupportForSlot(slot, modelId),
+    hasConfirmedAntigravityModelSlot: (modelId, excludeSlot) =>
+      deps.agyRecovery.hasConfirmedModelSlot(modelId, excludeSlot),
+    antigravitySlotEffortsForModel: (slot, modelId) => deps.agyRecovery.slotEffortsForModel(slot, modelId),
   });
 
   const shadowGuard = new ShadowGitGuard({

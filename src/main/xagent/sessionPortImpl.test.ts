@@ -131,4 +131,45 @@ describe('createXAgentCatalogPort', () => {
     });
     expect(createMock).toHaveBeenCalledWith(expect.objectContaining({ modelId: 'plain', effort: null }));
   });
+
+  it('configureDerivedForReuse rehomes Antigravity slot before setModel and clamps effort to target slot', async () => {
+    const order: string[] = [];
+    const rehome = vi.fn(async () => {
+      order.push('rehome');
+      return true;
+    });
+    const setModel = vi.fn(async () => {
+      order.push('setModel');
+    });
+    const clamp = vi.fn((_sid: string, _effort: string | undefined) => {
+      order.push('clamp');
+      return 'high';
+    });
+    const setEffort = vi.fn((_sid: string, effort: string | null) => {
+      order.push(`setEffort:${effort}`);
+    });
+    const port = createXAgentSessionPort(
+      {
+        metaOf: () => ({ id: 'child-agy', engine: 'antigravity', modelId: 'gemini-3-flash', permissionMode: 'default' }),
+        rehomeAntigravitySlotForModel: rehome,
+        setModel,
+        setMode: vi.fn(),
+        clampAntigravityEffortForSession: clamp,
+        setEffort,
+      } as never,
+      makeSettings({}),
+      (x) => x,
+      () => 0,
+    );
+    await port.configureDerivedForReuse('child-agy', {
+      modelId: 'claude-opus-4-6',
+      effort: 'xhigh',
+      permissionMode: 'default',
+    });
+    expect(rehome).toHaveBeenCalledWith('child-agy', 'claude-opus-4-6', 'xhigh');
+    expect(setModel).toHaveBeenCalledWith('child-agy', 'claude-opus-4-6');
+    expect(clamp).toHaveBeenCalledWith('child-agy', 'xhigh', 'claude-opus-4-6');
+    expect(setEffort).toHaveBeenCalledWith('child-agy', 'high');
+    expect(order).toEqual(['rehome', 'setModel', 'clamp', 'setEffort:high']);
+  });
 });

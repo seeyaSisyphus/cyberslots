@@ -7,6 +7,7 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { ENGINE_MANIFESTS } from '@shared/engines';
 import { isAnnotationSelection } from '@shared/selectionChips';
@@ -353,6 +354,7 @@ export async function sessionMarkPlanImplemented(host: RpcSessionReadHost, param
  *  时补一次水合 —— 手机端不持有目录，缺投影就只能显示原始 slug。 */
 export async function sessionGetRuntime(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<unknown> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
+  host.deps.service.noteRuntimeObserved?.(meta.id);
   let view = host.deps.service.buildRuntimeView(meta);
   if (
     !view.swarmSnapshot &&
@@ -365,7 +367,11 @@ export async function sessionGetRuntime(host: RpcSessionReadHost, params: Record
   const manifest = ENGINE_MANIFESTS[meta.engine];
   const needsThinking = !view.thinking && manifest.hydratesThinkingFallback;
   const needsLabels = !view.models.labels && manifest.hydratesRemoteCatalog;
-  if (needsThinking || needsLabels) {
+  const needsSlotFallback =
+    antigravityAccountPoolSupported(meta.engine) &&
+    typeof host.deps.service.hasCatalogFallback === 'function' &&
+    !host.deps.service.hasCatalogFallback(meta.engine, meta.antigravityAccountSlot);
+  if (needsThinking || needsLabels || needsSlotFallback) {
     await host.hydrateEngineCatalog(meta);
     view = host.deps.service.buildRuntimeView(meta);
   }

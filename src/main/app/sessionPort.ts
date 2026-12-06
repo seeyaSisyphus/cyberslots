@@ -78,6 +78,11 @@ export interface SessionQueryPort {
   messageStampForRemote(sessionId: string): string | undefined;
   sessionUsageCost(sessionId: string): SessionUsageCost;
   sessionTouchedSummary?(sessionIds: readonly string[], cwd: string): RaceBuilderChangeSummary | undefined;
+  clampAntigravityEffortForSession?(
+    sessionId: string,
+    effort: string | undefined,
+    modelIdOverride?: string,
+  ): string | undefined;
 }
 
 /** 会话命令与订阅端口（显式契约，解耦 `SessionManager` 实现）。 */

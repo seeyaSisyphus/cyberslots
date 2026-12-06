@@ -15,8 +15,12 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
-import { getAntigravityCatalog } from './antigravityCatalog';
-import { extractAntigravityCatalogFromSession, warmAntigravityCatalog } from './antigravityCatalogProbe';
+import { forgetAntigravityCatalog, getAntigravityCatalog } from './antigravityCatalog';
+import {
+  extractAntigravityCatalogFromSession,
+  invalidateAntigravityCatalogProbe,
+  warmAntigravityCatalog,
+} from './antigravityCatalogProbe';
 import type { AntigravityAcpProcess } from './AntigravityAcpProcess';
 import type { AntigravityCredentialSpec as AntigravityAccountEnvironment } from '../../providers/antigravity/ports';
 import type { AntigravitySpawnSpec } from './resolveAntigravity';
@@ -553,5 +557,81 @@ describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
     expect(bySlug.get('gemini-pro-orchestrator-neon')?.efforts).toEqual([]);
     expect(bySlug.get('gemini-pro-orchestrator-argon')?.efforts).toEqual([]);
     expect(bySlug.get('gemini-pro-orchestrator')?.displayName).toBe('Orchestrator (Carbon)');
+  });
+
+  it('forgetAntigravityCatalog 立即作废在途探测与 60s 失败冷却，防止跨号回灌与登录后卡冷却', async () => {
+    // 1) 在途探测期间 forgetAntigravityCatalog：旧 Pro 探测迟到返回不得回灌进新号目录，且新 normal 探测不复用旧 in-flight
+    const key = uniqueKey('forget-inflight');
+    const gate = deferred();
+    let created = 0;
+    const createProcess = (): AntigravityAcpProcess => {
+      created += 1;
+      return created === 1
+        ? fakeProcess({ newSessionGate: gate.promise, models: ['claude-opus-4-6'] })
+        : fakeProcess({ models: ['gemini-3-flash'] });
+    };
+    const base = {
+      account: account(2, key),
+      settleMs: 0,
+      timeoutMs: 2_000,
+      resolveSpawn: () => spawn,
+      createProcess,
+    };
+    const oldProbe = warmAntigravityCatalog(base);
+    forgetAntigravityCatalog(key);
+    const freshProbe = warmAntigravityCatalog(base);
+    await expect(freshProbe).resolves.toMatchObject({ ok: true, cliIdentity: key });
+    expect(created).toBe(2);
+    expect(getAntigravityCatalog(key)?.models.map((m) => m.slug)).toEqual(['gemini-3-flash']);
+
+    gate.resolve();
+    await expect(oldProbe).resolves.toMatchObject({ ok: true, cliIdentity: key });
+    // 旧 Pro 探针因代次已被 forget 顶高，不得把 claude-opus-4-6 回灌覆盖掉
+    expect(getAntigravityCatalog(key)?.models.map((m) => m.slug)).toEqual(['gemini-3-flash']);
+    forgetAntigravityCatalog(key);
+
+    // 2) 失败进入 60s 冷却后，forgetAntigravityCatalog 与 invalidateAntigravityCatalogProbe 均可立即清冷却恢复非 force 探测
+    const coolKey = uniqueKey('forget-cooldown');
+    let failOnce = true;
+    const coolOpts = {
+      account: account(2, coolKey),
+      settleMs: 0,
+      timeoutMs: 2_000,
+      resolveSpawn: () => spawn,
+      createProcess: (): AntigravityAcpProcess => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('auth required');
+        }
+        return fakeProcess({ models: ['gemini-3-flash'] });
+      },
+    };
+    await expect(warmAntigravityCatalog(coolOpts)).resolves.toMatchObject({ ok: false });
+    await expect(warmAntigravityCatalog(coolOpts)).resolves.toMatchObject({ ok: false, skipped: 'cooldown' });
+    forgetAntigravityCatalog(coolKey);
+    await expect(warmAntigravityCatalog(coolOpts)).resolves.toMatchObject({ ok: true, models: 1 });
+    forgetAntigravityCatalog(coolKey);
+
+    // 3) 全局 invalidateAntigravityCatalogProbe() 清除任意键冷却（供 CLI 升级/路径变更使用）
+    const cliKey = uniqueKey('global-invalidate');
+    let cliFailOnce = true;
+    const cliOpts = {
+      account: account(1, cliKey),
+      settleMs: 0,
+      timeoutMs: 2_000,
+      resolveSpawn: () => spawn,
+      createProcess: (): AntigravityAcpProcess => {
+        if (cliFailOnce) {
+          cliFailOnce = false;
+          throw new Error('broken cli');
+        }
+        return fakeProcess({ models: ['gemini-4-neon'] });
+      },
+    };
+    await expect(warmAntigravityCatalog(cliOpts)).resolves.toMatchObject({ ok: false });
+    await expect(warmAntigravityCatalog(cliOpts)).resolves.toMatchObject({ ok: false, skipped: 'cooldown' });
+    invalidateAntigravityCatalogProbe();
+    await expect(warmAntigravityCatalog(cliOpts)).resolves.toMatchObject({ ok: true, models: 1 });
+    forgetAntigravityCatalog(cliKey);
   });
 });

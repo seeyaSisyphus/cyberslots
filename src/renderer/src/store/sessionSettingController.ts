@@ -17,6 +17,7 @@ import {
 import type { PermissionMode } from '@shared/types';
 import { resolvePickedModelEfforts } from '../effort';
 import { translate } from '../i18n';
+import { antigravityModelsForSession } from './antigravityCatalogLoader';
 import { useChatStore } from './chatStore';
 import { enqueueEffortWrite } from './chatStoreRuntime';
 import {
@@ -142,7 +143,7 @@ function resolveClampForModel(sessionId: string, modelId: string): ClampEffortOn
     opencodeCatalog: st.opencodeCatalog,
     dshCatalog: st.dshCatalog,
     piModels: st.piModels,
-    antigravityModels: st.antigravityModels,
+    antigravityModels: antigravityModelsForSession(st, meta.antigravityAccountSlot),
     kimiCatalog: ui?.models.catalog,
     kimiModels: st.kimiModels,
     ompThinking: ui?.thinking,

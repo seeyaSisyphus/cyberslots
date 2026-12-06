@@ -22,6 +22,7 @@ import { computeCenteredScrollTop } from '@shared/scrollReveal';
 import type { SessionMeta } from '@shared/types';
 
 import { useT, type MsgKey } from '../../i18n';
+import { findAntigravityModelMetadata } from '../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { QuotaChannelSummary } from '../QuotaChannelSummary';
@@ -222,7 +223,7 @@ export function AntigravityAccountSubmenu({
   const [pendingSlotRefresh, setPendingSlotRefresh] = useState<AntigravityAccountSlotId | undefined>(undefined);
   const currentModelId = useChatStore((s) => s.ui[sessionId]?.models.current) || meta?.modelId;
   const currentModelDisplayName = useChatStore((s) =>
-    currentModelId ? s.antigravityModels.find((m) => m.slug === currentModelId)?.displayName : undefined,
+    findAntigravityModelMetadata(s, meta?.antigravityAccountSlot, currentModelId)?.displayName,
   );
   const busy = useChatStore((s) => {
     const m = s.sessions.find((item) => item.id === sessionId);

@@ -570,6 +570,7 @@ function TaskForm({
   // 统一桌面端目录与默认/覆盖解析门面（与赛马、XAgent 共用）。
   const { catalogs, engineDefaults, resolveTarget } = useEngineTargetResolver(true);
   const kimiModels = useChatStore((s) => s.kimiModels);
+  const antigravityModels = useChatStore((s) => s.antigravityModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
   const dshPresets = useMemo(() => catalogs.dshCatalog?.presets ?? [], [catalogs.dshCatalog]);
@@ -689,13 +690,14 @@ function TaskForm({
           opencodeCatalog: catalogs.ocCatalog,
           dshCatalog: catalogs.dshCatalog,
           piModels,
+          antigravityModels,
           kimiModels,
           claudeLabels,
           lang,
         }),
       }),
     );
-  }, [targetEngine, rawModelOptions, effectiveModelId, catalogs.snap, catalogs.ompCatalog, catalogs.ocCatalog, catalogs.dshCatalog, piModels, kimiModels, claudeLabels, lang]);
+  }, [targetEngine, rawModelOptions, effectiveModelId, catalogs.snap, catalogs.ompCatalog, catalogs.ocCatalog, catalogs.dshCatalog, piModels, antigravityModels, kimiModels, claudeLabels, lang]);
 
   const pickModel = (id: string): void => {
     // 换模型后若已选的思考档不在新模型支持列表，清空以回落引擎/模型默认。

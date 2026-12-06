@@ -4,10 +4,14 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, SessionMeta } from '@shared/types';
+import type { EngineEvent, EngineEventEnvelope, SessionMeta } from '@shared/types';
 
 import { antigravityAccountPool, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
-import { antigravityCatalogKeyForSlot, rememberAntigravityCatalog } from './antigravity/antigravityCatalog';
+import {
+  antigravityCatalogKeyForSlot,
+  forgetAntigravityCatalog,
+  rememberAntigravityCatalog,
+} from './antigravity/antigravityCatalog';
 import {
   antigravityPoolViews,
   createTestLiveSession,
@@ -2328,5 +2332,735 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     await manager.warmUp(sidB);
     expect(manager.metaOf(sidB)?.antigravityAccountSlot).toBe(2);
     expect(startedSlotsB).toEqual([1, 1, 2]);
+  }, 60_000);
+
+  it('关闭 antigravityAutoSwitch 时，XAgent 与无头自动任务从总集选 Pro 模型仍开局路由到支持槽（不受 Free 父槽/默认槽束缚）', async () => {
+    const cliPath = join(state.dir, 'usage.cjs');
+    const slot2TokenDir = join(state.dir, 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(slot2TokenDir, { recursive: true });
+    writeFileSync(join(slot2TokenDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'pro@example.com' }));
+
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [
+        { slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] },
+        { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] },
+      ],
+      k2,
+    );
+
+    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
+    manager = new SessionManager(
+      { get: offSettings } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+
+    try {
+      // 父会话绑在 Free 槽 1
+      const parentId = 's-parent-free';
+      sessionManagerSeam(manager).sessions.set(
+        parentId,
+        createTestLiveSession({ ...fakeMeta(parentId), antigravityAccountSlot: 1, modelId: 'gemini-3-flash' }),
+      );
+
+      // 1) XAgent 从池级总集选了仅槽 2 支持的 claude-opus-4-6 → 开局直接落到槽 2（绝不继承不支持的父槽 1）
+      const xagentChild = await manager.create({
+        engine: 'antigravity',
+        cwd: '',
+        modelId: 'claude-opus-4-6',
+        derivedKind: 'xagent',
+        parentSessionId: parentId,
+        title: 'xagent-pro',
+      });
+      expect(xagentChild.antigravityAccountSlot).toBe(2);
+
+      // 2) 无头自动任务（scheduleAntigravitySlot: true）从池级总集选了 claude-opus-4-6 → 开局直接落到槽 2
+      const cronSession = await manager.create({
+        engine: 'antigravity',
+        cwd: '',
+        modelId: 'claude-opus-4-6',
+        title: '⏰ agy-pro-cron',
+        scheduleAntigravitySlot: true,
+      });
+      expect(cronSession.antigravityAccountSlot).toBe(2);
+
+      // 3) 若 XAgent 选的模型父槽 1 也支持，且槽 1 能力面更窄（1 模型 < 槽 2 的 2 模型），Best-Fit 优先留槽 1
+      const xagentBasic = await manager.create({
+        engine: 'antigravity',
+        cwd: '',
+        modelId: 'gemini-3-flash',
+        derivedKind: 'xagent',
+        parentSessionId: parentId,
+        title: 'xagent-basic',
+      });
+      expect(xagentBasic.antigravityAccountSlot).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+  }, 60_000);
+
+  it('存在 403/ToS 受限槽全池熔断时，XAgent 与无头自动任务建会话禁止经 fallbackAgySlot 跨槽绕过熔断', async () => {
+    const cliPath = join(state.dir, 'usage.cjs');
+    const agyDir = join(state.dir, 'antigravity');
+    mkdirSync(agyDir, { recursive: true });
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeSlot: 1,
+        slots: [1, 2, 3],
+        accounts: { 3: { restrictedAt: Date.now() } },
+      }),
+    );
+    antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+      k2,
+    );
+
+    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
+    manager = new SessionManager(
+      { get: offSettings } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+
+    try {
+      const parentId = 's-parent-restricted';
+      sessionManagerSeam(manager).sessions.set(
+        parentId,
+        createTestLiveSession({ ...fakeMeta(parentId), antigravityAccountSlot: 1, modelId: 'gemini-3-flash' }),
+      );
+
+      const xagentChild = await manager.create({
+        engine: 'antigravity',
+        cwd: '',
+        modelId: 'claude-opus-4-6',
+        derivedKind: 'xagent',
+        parentSessionId: parentId,
+        title: 'xagent-restricted-pool',
+      });
+      // 全池熔断期间既不继承不兼容父槽，也绝不借道 fallbackAgySlot 路由到槽 2
+      expect(xagentChild.antigravityAccountSlot).toBeUndefined();
+
+      const cronChild = await manager.create({
+        engine: 'antigravity',
+        cwd: '',
+        modelId: 'claude-opus-4-6',
+        title: '⏰ cron-restricted-pool',
+        scheduleAntigravitySlot: true,
+      });
+      expect(cronChild.antigravityAccountSlot).toBeUndefined();
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+  }, 60_000);
+
+  it('建会话时对目标槽不支持的 effort 自动钳制，且 XAgent 不继承已登出/不可用的父槽', async () => {
+    const cliPath = join(state.dir, 'usage.cjs');
+    const agyDir = join(state.dir, 'antigravity');
+    // 移除 beforeEach 预置的槽 3 凭据，真实模拟槽 3 已退出登录
+    rmSync(join(agyDir, 'accounts', 'slot-3'), { recursive: true, force: true });
+    mkdirSync(agyDir, { recursive: true });
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeSlot: 1,
+        slots: [1, 2, 3],
+        accounts: { 3: { loggedOutAt: Date.now() } },
+      }),
+    );
+    antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' }],
+      k2,
+    );
+
+    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
+    manager = new SessionManager(
+      { get: offSettings } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+
+    try {
+      // 1) 父会话绑在已登出的槽 3 → XAgent 子会话不能继承槽 3，而应落到健康支持槽 2 且将 xhigh 钳制到 high
+      const parentId = 's-parent-logged-out';
+      sessionManagerSeam(manager).sessions.set(
+        parentId,
+        createTestLiveSession({ ...fakeMeta(parentId), antigravityAccountSlot: 3, modelId: 'claude-opus-4-6' }),
+      );
+      const child = await manager.create({
+        engine: 'antigravity',
+        cwd: '',
+        modelId: 'claude-opus-4-6',
+        effort: 'xhigh',
+        derivedKind: 'xagent',
+        parentSessionId: parentId,
+        title: 'xagent-clamp-effort',
+      });
+      expect(child.antigravityAccountSlot).toBe(2);
+      expect(child.effort).toBe('high');
+
+      // 2) 空会话原地切换目标模型到槽 1 不支持的模型 → 切换绑定槽位并广播 session.meta.antigravityAccountSlot
+      const emptyId = 's-empty-inplace';
+      sessionManagerSeam(manager).sessions.set(
+        emptyId,
+        createTestLiveSession({ ...fakeMeta(emptyId), antigravityAccountSlot: 1, modelId: 'gemini-3-flash', status: 'closed' }),
+      );
+      const emittedPatches: Array<Record<string, unknown>> = [];
+      const unsubscribe = manager.domainEvents.onEnvelopeBatch((batch) => {
+        for (const env of batch) {
+          if (env.sessionId === emptyId && env.event.type === 'session.meta') {
+            emittedPatches.push(env.event.patch as Record<string, unknown>);
+          }
+        }
+      });
+      try {
+        const switched = await manager.forkToEngine(emptyId, 'antigravity', { modelId: 'claude-opus-4-6' });
+        await new Promise((r) => setTimeout(r, 30));
+        expect(switched.antigravityAccountSlot).toBe(2);
+        expect(emittedPatches.some((p) => p.antigravityAccountSlot === 2)).toBe(true);
+      } finally {
+        unsubscribe();
+      }
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+  }, 60_000);
+
+  it('rehomeAntigravitySlotForModel 在关闭 antigravityAutoSwitch 时可为复用会话/定时任务换绑支持槽，且遵守 403 全池熔断', async () => {
+    const cliPath = join(state.dir, 'usage.cjs');
+    const agyDir = join(state.dir, 'antigravity');
+    const pool = antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+      k2,
+    );
+
+    const offSettings = () => ({ ...settings(), antigravityAutoSwitch: false });
+    manager = new SessionManager(
+      { get: offSettings } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+
+    try {
+        const sid = 's-rehome-xagent';
+        sessionManagerSeam(manager).sessions.set(
+          sid,
+          createTestLiveSession({
+            ...fakeMeta(sid),
+            antigravityAccountSlot: 1,
+            modelId: 'gemini-3-flash',
+            effort: 'xhigh',
+            engineSessionId: 'old-conv-slot-1',
+            status: 'idle',
+          }),
+        );
+        const patches: Array<Record<string, unknown>> = [];
+        const off = manager.domainEvents.onEnvelopeBatch((batch) => {
+          for (const env of batch) {
+            if (env.sessionId === sid && env.event.type === 'session.meta') {
+              patches.push(env.event.patch as Record<string, unknown>);
+            }
+          }
+        });
+        try {
+          // antigravityAutoSwitch = false 时仍能为复用会话换绑到支持 claude-opus-4-6 的槽 2，并同步向下钳制越界 effort（xhigh→high）
+          const moved = await manager.rehomeAntigravitySlotForModel(sid, 'claude-opus-4-6', 'xhigh');
+          await new Promise((r) => setTimeout(r, 30));
+          expect(moved).toBe(true);
+          expect(manager.metaOf(sid)?.antigravityAccountSlot).toBe(2);
+          expect(manager.metaOf(sid)?.effort).toBe('high');
+          expect(manager.metaOf(sid)?.engineSessionId).toBeUndefined();
+          expect(patches.some((p) => p.antigravityAccountSlot === 2 && p.effort === 'high')).toBe(true);
+          // setModel + setEffort 同样对目标槽做向下钳制
+          await manager.setModel(sid, 'claude-opus-4-6');
+          manager.setEffort(sid, 'xhigh');
+          expect(manager.metaOf(sid)?.effort).toBe('high');
+        } finally {
+          off();
+        }
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+
+    // 403/ToS 全池熔断场景：rehomeAntigravitySlotForModel 拒绝跨槽换绑
+    await manager.disposeAll();
+    manager = undefined;
+    await disposeAntigravityAccountPool();
+    mkdirSync(agyDir, { recursive: true });
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeSlot: 1,
+        slots: [1, 2, 3],
+        accounts: { 3: { restrictedAt: Date.now() } },
+      }),
+    );
+    antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+      k2,
+    );
+    manager = new SessionManager(
+      { get: offSettings } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    try {
+      const sid = 's-rehome-restricted';
+      sessionManagerSeam(manager).sessions.set(
+        sid,
+        createTestLiveSession({
+          ...fakeMeta(sid),
+          antigravityAccountSlot: 1,
+          modelId: 'gemini-3-flash',
+          status: 'idle',
+        }),
+      );
+      const moved = await manager.rehomeAntigravitySlotForModel(sid, 'claude-opus-4-6');
+      expect(moved).toBe(false);
+      expect(manager.metaOf(sid)?.antigravityAccountSlot).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+  }, 60_000);
+
+  it('Round 2 回归：fork 将 auth-required 不可用槽重路由且不让健康冷槽降级到冷却实证槽；冷关会话按槽失效迁移自动夹紧 effort', async () => {
+    const cliPath = join(state.dir, 'fake-agy-r2.cjs');
+    const agyDir = join(state.dir, 'antigravity');
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    mkdirSync(join(agyDir, 'accounts', 'slot-1', 'home', '.gemini'), { recursive: true });
+    writeFileSync(join(agyDir, 'accounts', 'slot-1', 'home', '.gemini', 'oauth_creds.json'), '{}');
+    mkdirSync(join(agyDir, 'accounts', 'slot-2', 'home', '.gemini'), { recursive: true });
+    writeFileSync(join(agyDir, 'accounts', 'slot-2', 'home', '.gemini', 'oauth_creds.json'), '{}');
+
+    // 1) slot 2 处于 auth-required（hasSlot=true, loggedOut=false, isSlotUsable=false）→ fork 应自动改路由到可用槽 1 并夹紧 effort
+    const now = Date.now();
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeSlot: 1,
+        slots: [1, 2],
+        accounts: { 2: { authRequiredAt: now + 60_000 } },
+      }),
+    );
+    antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low', 'high'], defaultEffort: 'high' }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh' }],
+      k2,
+    );
+    manager = new SessionManager(
+      { get: () => ({ ...settings(), antigravityCliPath: cliPath, antigravityAutoSwitch: false }) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    try {
+      const srcId = 's-fork-auth-req';
+      sessionManagerSeam(manager).sessions.set(
+        srcId,
+        createTestLiveSession({
+          ...fakeMeta(srcId),
+          antigravityAccountSlot: 2,
+          modelId: 'gemini-3-flash',
+          effort: 'xhigh',
+          status: 'closed',
+        }),
+      );
+      const forked = await manager.fork(srcId);
+      expect(forked.antigravityAccountSlot).toBe(1);
+      expect(forked.effort).toBe('high');
+
+      // 2) 冷关会话按槽失效迁移（slot 2 -> slot 1）时，即使目标槽支持同模型也必须夹紧不支持的 effort
+      const coldId = 's-cold-migrate-clamp';
+      sessionManagerSeam(manager).sessions.set(
+        coldId,
+        createTestLiveSession({
+          ...fakeMeta(coldId),
+          antigravityAccountSlot: 2,
+          modelId: 'gemini-3-flash',
+          effort: 'xhigh',
+          status: 'closed',
+        }),
+      );
+      await sessionManagerSeam(manager).runtimeLifecycle.reconcileInvalidatedAntigravitySlot(2, 'logged-out');
+      expect(manager.metaOf(coldId)?.antigravityAccountSlot).toBe(1);
+      expect(manager.metaOf(coldId)?.effort).toBe('high');
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+
+    // 3) slot 1 目录冷态（unknown），唯一目录实证槽 2 处于 429 冷却 → fork 保留健康源槽 1，不降级到冷却槽 2
+    await manager.disposeAll();
+    manager = undefined;
+    await disposeAntigravityAccountPool();
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeSlot: 1,
+        slots: [1, 2],
+        accounts: { 2: { cooldowns: { thirdParty: Date.now() + 60_000 } } },
+      }),
+    );
+    antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath,
+      isolatedCredentialsSupported: true,
+    });
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+      k2,
+    );
+    manager = new SessionManager(
+      { get: () => ({ ...settings(), antigravityCliPath: cliPath, antigravityAutoSwitch: false }) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    try {
+      const srcId = 's-fork-cold-keep';
+      sessionManagerSeam(manager).sessions.set(
+        srcId,
+        createTestLiveSession({
+          ...fakeMeta(srcId),
+          antigravityAccountSlot: 1,
+          modelId: 'claude-opus-4-6',
+          status: 'closed',
+        }),
+      );
+      const forked = await manager.fork(srcId);
+      expect(forked.antigravityAccountSlot).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(k2);
+    }
+  }, 60_000);
+
+  it('Round 3 回归：setModel 快速连切在 modelWriteChains 内按终态夹紧 effort、clearAntigravityRuntimeModels 按槽精准清理，且 coldClosed 迁移并发启动 adapter 不泄漏', async () => {
+    const cliPath = join(state.dir, 'fake-agy-r3.cjs');
+    const agyDir = join(state.dir, 'antigravity');
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    mkdirSync(join(agyDir, 'accounts', 'slot-1', 'home', '.gemini'), { recursive: true });
+    writeFileSync(join(agyDir, 'accounts', 'slot-1', 'home', '.gemini', 'oauth_creds.json'), '{}');
+    mkdirSync(join(agyDir, 'accounts', 'slot-2', 'home', '.gemini'), { recursive: true });
+    writeFileSync(join(agyDir, 'accounts', 'slot-2', 'home', '.gemini', 'oauth_creds.json'), '{}');
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({ version: 1, activeSlot: 1, slots: [1, 2], accounts: {} }),
+    );
+    antigravityAccountPool({ rootDir: agyDir, cliPath, isolatedCredentialsSupported: true });
+    rememberAntigravityCatalog(
+      [
+        { slug: 'model-a', displayName: 'Model A', efforts: ['low', 'high'], defaultEffort: 'high' },
+        { slug: 'model-b', displayName: 'Model B', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh' },
+      ],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'model-a', displayName: 'Model A', efforts: ['low', 'high'], defaultEffort: 'high' }],
+      k2,
+    );
+    manager = new SessionManager(
+      { get: () => ({ ...settings(), antigravityCliPath: cliPath, antigravityAutoSwitch: false }) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    try {
+      // 1) 快速连切 model-a（仅 [low,high]）-> model-b（支持 xhigh）：Call 1 已被取代，不得把 effort 错降到 high
+      let releaseFirstSetModel!: () => void;
+      const firstSetModelGate = new Promise<void>((r) => {
+        releaseFirstSetModel = r;
+      });
+      const adapterSetEffort = vi.fn();
+      const adapter = {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: 'conv-r3' }; },
+        async prompt() {},
+        async cancel() {},
+        async setModel(m: string) {
+          if (m === 'model-a') await firstSetModelGate;
+        },
+        setEffort: adapterSetEffort,
+        async setMode() {},
+        async setPlanMode() {},
+        answerPermission() {},
+        async dispose() {},
+      } as unknown as FacetedEngineAdapter;
+      const sRapid = 's-r3-rapid-model';
+      sessionManagerSeam(manager).sessions.set(
+        sRapid,
+        createTestLiveSession(
+          { ...fakeMeta(sRapid), antigravityAccountSlot: 1, modelId: 'model-b', effort: 'xhigh', status: 'idle' },
+          { adapter },
+        ),
+      );
+      const p1 = manager.setModel(sRapid, 'model-a');
+      const p2 = manager.setModel(sRapid, 'model-b');
+      releaseFirstSetModel();
+      await Promise.all([p1, p2]);
+      expect(manager.metaOf(sRapid)?.modelId).toBe('model-b');
+      expect(manager.metaOf(sRapid)?.effort).toBe('xhigh');
+      expect(adapterSetEffort).not.toHaveBeenCalled();
+
+      // 2) clearAntigravityRuntimeModels(2) 只清槽 2 与未绑槽的 runtimeSnaps.models/thinking，不动槽 1
+      const sSlot1 = 's-r3-snap-1';
+      const sSlot2 = 's-r3-snap-2';
+      const sActive = 's-r3-snap-active';
+      sessionManagerSeam(manager).sessions.set(sSlot1, createTestLiveSession({ ...fakeMeta(sSlot1), antigravityAccountSlot: 1 }));
+      sessionManagerSeam(manager).sessions.set(sSlot2, createTestLiveSession({ ...fakeMeta(sSlot2), antigravityAccountSlot: 2 }));
+      sessionManagerSeam(manager).sessions.set(sActive, createTestLiveSession({ ...fakeMeta(sActive), antigravityAccountSlot: undefined }));
+      const snaps = (manager as unknown as { smState: { runtimeSnaps: Map<string, Record<string, unknown>> } }).smState.runtimeSnaps;
+      for (const sid of [sSlot1, sSlot2, sActive]) {
+        snaps.set(sid, {
+          models: { current: 'model-b', available: ['model-a', 'model-b'] },
+          thinking: { current: 'xhigh', available: ['low', 'high', 'xhigh'] },
+          commands: [{ name: 'help', description: 'help' }],
+        });
+      }
+      manager.clearAntigravityRuntimeModels(2);
+      expect(snaps.get(sSlot1)?.models).toBeDefined();
+      expect(snaps.get(sSlot1)?.thinking).toBeDefined();
+      expect(snaps.get(sSlot2)?.models).toBeUndefined();
+      expect(snaps.get(sSlot2)?.thinking).toBeUndefined();
+      expect(snaps.get(sSlot2)?.commands).toBeDefined();
+      expect(snaps.get(sActive)?.models).toBeUndefined();
+      expect(snaps.get(sActive)?.thinking).toBeUndefined();
+
+      // 3) coldClosed 迁移 await seedHistoryFor 期间若有并发方拉起 live adapter，必须落入 handover 路径释放旧 adapter（不留孤儿进程）
+      const sColdRace = 's-r3-cold-race';
+      const liveRec = createTestLiveSession({
+        ...fakeMeta(sColdRace),
+        antigravityAccountSlot: 2,
+        modelId: 'model-a',
+        status: 'closed',
+      });
+      sessionManagerSeam(manager).sessions.set(sColdRace, liveRec);
+      const orphanDispose = vi.fn(async () => undefined);
+      const injectedAdapter = {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: 'conv-orphan' }; },
+        async prompt() {},
+        async cancel() {},
+        async setModel() {},
+        async setMode() {},
+        async setPlanMode() {},
+        answerPermission() {},
+        dispose: orphanDispose,
+      } as unknown as FacetedEngineAdapter;
+      const runtimeLifecycle = sessionManagerSeam(manager).runtimeLifecycle as unknown as {
+        host: { seedHistoryFor: (id: string, opts: { replayOriginal: boolean }) => Promise<void> };
+        reconcileInvalidatedAntigravitySlot: (slot: number, reason: 'removed' | 'logged-out') => Promise<void>;
+      };
+      const origSeed = runtimeLifecycle.host.seedHistoryFor;
+      runtimeLifecycle.host.seedHistoryFor = vi.fn(async (id, opts) => {
+        await origSeed(id, opts);
+        if (id === sColdRace) liveRec.adapter = injectedAdapter;
+      });
+      try {
+        await runtimeLifecycle.reconcileInvalidatedAntigravitySlot(2, 'logged-out');
+      } finally {
+        runtimeLifecycle.host.seedHistoryFor = origSeed;
+      }
+      expect(orphanDispose).toHaveBeenCalledTimes(1);
+      expect(liveRec.adapter).toBeUndefined();
+      expect(manager.metaOf(sColdRace)?.antigravityAccountSlot).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+    }
+  }, 60_000);
+
+  it('Round 4 回归：clearAntigravityRuntimeModels 同步清 runtimeFolds 防旧 Pro 模型复活，且竞态 buildAdapter 不污染活 meta', async () => {
+    manager = new SessionManager(
+      { get: () => ({ ...settings(), antigravityAutoSwitch: false }) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+
+    // 1) P1-1: 同槽降级/重登清运行时模型后，下一次 setModel 发出的 session.meta 不得从 runtimeFolds 复活旧 Pro 列表
+    const sFold = 's-r4-fold-clear';
+    const liveFold = createTestLiveSession(
+      { ...fakeMeta(sFold), antigravityAccountSlot: 2, modelId: 'claude-opus-4-6', status: 'idle' },
+      { adapterEpoch: 1 },
+    );
+    sessionManagerSeam(manager).sessions.set(sFold, liveFold);
+
+    const emittedEnvelopes: Array<{ sessionId: string; event: EngineEvent; runtimePatch?: Record<string, unknown> }> = [];
+    const offBatch = manager.domainEvents.onEnvelopeBatch((batch: readonly EngineEventEnvelope[]) => {
+      for (const env of batch) emittedEnvelopes.push(env as unknown as typeof emittedEnvelopes[number]);
+    });
+    const eventRouter = (manager as unknown as {
+      eventRouter: {
+        onEngineEvent: (sid: string, ev: EngineEvent, epoch: number) => void;
+        flushBatchNow: () => void;
+      };
+    }).eventRouter;
+    eventRouter.onEngineEvent(
+      sFold,
+      {
+        type: 'models.update',
+        current: 'claude-opus-4-6',
+        available: ['claude-opus-4-6', 'gemini-4-hydrogen'],
+      },
+      1,
+    );
+    eventRouter.onEngineEvent(
+      sFold,
+      { type: 'thinking.update', current: 'xhigh', available: ['low', 'high', 'xhigh'] },
+      1,
+    );
+    eventRouter.onEngineEvent(
+      sFold,
+      { type: 'modes.update', current: 'default', available: ['default', 'auto'], planMode: false },
+      1,
+    );
+    eventRouter.flushBatchNow();
+
+    // 模拟同槽 Pro→Free 降级：清理槽 2 运行时模型与思考档
+    manager.clearAntigravityRuntimeModels(2);
+    emittedEnvelopes.length = 0;
+
+    // 随后用户切换模型：session.meta 不应携带复活的旧 Pro models.available
+    await manager.setModel(sFold, 'gemini-4-hydrogen');
+    eventRouter.flushBatchNow();
+    offBatch();
+    const metaEnv = emittedEnvelopes.find((e) => e.sessionId === sFold && e.event.type === 'session.meta');
+    expect(metaEnv).toBeDefined();
+    expect(metaEnv?.runtimePatch?.models).toBeUndefined();
+    expect(metaEnv?.runtimePatch?.thinking).toBeUndefined();
+
+    // 2) Track 1 P2: buildAdapter 在途时被 close() 或空会话切引擎打断，迟到的 buildAdapter 不得改写活 s.meta
+    const sCloseRace = 's-r4-build-close-race';
+    const liveCloseRace = createTestLiveSession(
+      {
+        ...fakeMeta(sCloseRace),
+        engine: 'antigravity',
+        antigravityAccountSlot: undefined,
+        effort: 'high',
+        status: 'closed',
+      },
+      { adapterLastUsedAt: 0 },
+    );
+    sessionManagerSeam(manager).sessions.set(sCloseRace, liveCloseRace);
+
+    let releaseBuild!: () => void;
+    const buildEntered = Promise.withResolvers<void>();
+    const staleDispose = vi.fn(async () => undefined);
+    sessionManagerSeam(manager).setBuildAdapter(async (meta: SessionMeta) => {
+      buildEntered.resolve();
+      await new Promise<void>((r) => {
+        releaseBuild = r;
+      });
+      // 模拟 antigravity.plugin.createAdapter 在 await 恢复后回写解析到的槽位与收敛后的 effort
+      meta.antigravityAccountSlot = 2;
+      meta.effort = 'low';
+      return {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: 'stale-conv' }; },
+        async prompt() {},
+        async cancel() {},
+        async setModel() {},
+        async setMode() {},
+        async setPlanMode() {},
+        answerPermission() {},
+        dispose: staleDispose,
+      } as unknown as FacetedEngineAdapter;
+    });
+    const startPromise = sessionManagerSeam(manager).startRuntime(liveCloseRace);
+    await Promise.race([
+      buildEntered.promise,
+      startPromise.then(() => {
+        throw new Error('startRuntime resolved before reaching buildAdapter');
+      }),
+    ]);
+
+    // 在 buildAdapter await 期间关闭会话（并模拟切引擎写回 claude + max）
+    await manager.close(sCloseRace);
+    liveCloseRace.meta.engine = 'claude';
+    liveCloseRace.meta.effort = 'max';
+
+    releaseBuild();
+    await startPromise;
+
+    expect(staleDispose).toHaveBeenCalledTimes(1);
+    expect(liveCloseRace.adapter).toBeUndefined();
+    expect(liveCloseRace.meta.engine).toBe('claude');
+    expect(liveCloseRace.meta.antigravityAccountSlot).toBeUndefined();
+    expect(liveCloseRace.meta.effort).toBe('max');
   }, 60_000);
 });

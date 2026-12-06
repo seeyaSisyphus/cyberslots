@@ -20,12 +20,17 @@ import {
   configureAntigravityCatalogCache,
   forgetAntigravityCatalog,
   getAntigravityCatalog,
+  getAntigravityCatalogTier,
+  onAntigravityCatalogChanged,
+  onAntigravityCatalogForgotten,
   pickAntigravityFallbackModel,
   pruneAntigravityCatalogSlots,
   rememberAntigravityCatalog,
+  rememberAntigravityCatalogTier,
   resolveAntigravitySlotModelFallback,
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
+import { antigravityCatalogSnapshotFromProbe } from './antigravityCatalogProbe';
 
 /** 每个用例用独立 identity，避免模块级缓存互相污染（该模块无 reset）。 */
 const identity = (name: string): string => `test-cli-${name}-${process.pid}`;
@@ -328,6 +333,141 @@ describe('antigravityCatalog', () => {
       expect(reloaded.getAntigravityCatalogTier(coldKey)).toEqual({ id: 'free-tier', name: 'Google AI Free' });
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('onAntigravityCatalogChanged 在目录写入/移除/修剪时触发，skipIfUnchanged 无变化时不误触发', () => {
+    const cli = '/fake/agy-change-listener';
+    const k1 = antigravityCatalogKeyForSlot(cli, 1);
+    const k2 = antigravityCatalogKeyForSlot(cli, 2);
+    const listener = vi.fn();
+    const off = onAntigravityCatalogChanged(listener);
+    try {
+      rememberAntigravityCatalog([model('gemini-3-flash', ['low'])], k1);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenLastCalledWith({
+        kind: 'updated',
+        cliIdentity: k1,
+        slot: 1,
+        hadPrevious: false,
+      });
+
+      rememberAntigravityCatalog([model('gemini-3-flash', ['low'])], k1, undefined, undefined, {
+        skipIfUnchanged: true,
+      });
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      rememberAntigravityCatalog([model('gemini-3-flash', ['low', 'high'])], k1, undefined, undefined, {
+        skipIfUnchanged: true,
+      });
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(listener).toHaveBeenLastCalledWith({
+        kind: 'updated',
+        cliIdentity: k1,
+        slot: 1,
+        hadPrevious: true,
+      });
+
+      rememberAntigravityCatalog([model('claude-opus-4-6', ['high'])], k2);
+      expect(listener).toHaveBeenCalledTimes(3);
+      expect(listener).toHaveBeenLastCalledWith({
+        kind: 'updated',
+        cliIdentity: k2,
+        slot: 2,
+        hadPrevious: false,
+      });
+
+      pruneAntigravityCatalogSlots(cli, [1]);
+      expect(listener).toHaveBeenCalledTimes(4);
+      expect(listener).toHaveBeenLastCalledWith({ kind: 'pruned', hadPrevious: true });
+
+      forgetAntigravityCatalog(k1);
+      expect(listener).toHaveBeenCalledTimes(5);
+      expect(listener).toHaveBeenLastCalledWith({
+        kind: 'forgotten',
+        cliIdentity: k1,
+        slot: 1,
+        hadPrevious: true,
+      });
+
+      forgetAntigravityCatalog(k1);
+      expect(listener).toHaveBeenCalledTimes(5);
+    } finally {
+      off();
+    }
+  });
+
+  it('CLI 升级版本失配时不复用旧版 tier 也不把旧版 efforts 回填进新版目录', () => {
+    const id = identity('cli-upgrade-no-backfill');
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-4-neon', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'xhigh', contextWindow: 1_000_000 }],
+      id,
+      '1.5.18',
+      { id: 'free-tier', name: 'Google AI Free' },
+    );
+    expect(getAntigravityCatalogTier(id, '1.5.18')).toEqual({ id: 'free-tier', name: 'Google AI Free' });
+    expect(getAntigravityCatalogTier(id, '2.0.0')).toBeUndefined();
+
+    // 升级到 2.0.0 后新目录若不含旧版 efforts/contextWindow，不得从 1.5.18 旧条目偷偷回填
+    rememberAntigravityCatalog([{ slug: 'gemini-4-neon', efforts: [] }], id, '2.0.0');
+    const upgraded = getAntigravityCatalog(id, '2.0.0');
+    expect(upgraded?.models).toEqual([expect.objectContaining({ slug: 'gemini-4-neon', efforts: [] })]);
+    expect(upgraded?.models[0]?.defaultEffort).toBeUndefined();
+    expect(upgraded?.models[0]?.contextWindow).toBeUndefined();
+    expect(upgraded?.tier).toBeUndefined();
+
+    // 冷槽 standaloneTiers 同样随 CLI 版本失效，升级后既不返回旧 tier 也不被复制到新版目录
+    const coldId = identity('cli-upgrade-cold-tier');
+    rememberAntigravityCatalogTier(coldId, { id: 'free-tier', name: 'Google AI Free' }, '1.5.18');
+    expect(getAntigravityCatalogTier(coldId, '1.5.18')).toEqual({ id: 'free-tier', name: 'Google AI Free' });
+    expect(getAntigravityCatalogTier(coldId, '2.0.0')).toBeUndefined();
+    rememberAntigravityCatalog([{ slug: 'gemini-4-hydrogen', efforts: ['high'] }], coldId, '2.0.0');
+    expect(getAntigravityCatalog(coldId, '2.0.0')?.tier).toBeUndefined();
+
+    // 契约 477：无 cliIdentity 的失败探针绝不回落全局 authority
+    const authId = identity('authority-leak-guard');
+    rememberAntigravityCatalog([{ slug: 'claude-opus-4-6', efforts: ['high'] }], authId, '2.0.0');
+    setAntigravityCatalogAuthority(authId);
+    try {
+      const missingSnap = antigravityCatalogSnapshotFromProbe({ ok: false, models: 0, error: 'agy missing' });
+      expect(missingSnap.models).toEqual([]);
+      expect(missingSnap.error).toBe('agy missing');
+    } finally {
+      setAntigravityCatalogAuthority('');
+    }
+  });
+
+  it('antigravityEffortViewForModel 在厂商前缀与大小写差异下通过 antigravityModelKey 回退匹配', () => {
+    const id = identity('effort-key-fallback');
+    rememberAntigravityCatalog(
+      [{ slug: 'anthropic/Claude-Opus-4-6', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' }],
+      id,
+    );
+    try {
+      expect(antigravityEffortViewForModel('claude-opus-4-6', id)).toEqual({
+        efforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+      });
+      expect(antigravityEffortViewForModel('ANTHROPIC/claude-opus-4-6', id)).toEqual({
+        efforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+      });
+    } finally {
+      forgetAntigravityCatalog(id);
+    }
+  });
+
+  it('onAntigravityCatalogForgotten 即使槽位尚未缓存也附带解析出的 slot 编号', () => {
+    const seen: Array<{ cliIdentity?: string; slot?: number }> = [];
+    const off = onAntigravityCatalogForgotten((ev) => {
+      seen.push({ cliIdentity: ev.cliIdentity, slot: ev.slot });
+    });
+    const coldKey = `${identity('cold-forget')}#account-4`;
+    try {
+      forgetAntigravityCatalog(coldKey);
+      expect(seen).toEqual([{ cliIdentity: coldKey, slot: 4 }]);
+    } finally {
+      off();
     }
   });
 });

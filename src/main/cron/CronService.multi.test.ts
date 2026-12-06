@@ -900,4 +900,55 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() => expect(sessions.prompt).toHaveBeenCalledTimes(1));
     expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
   });
+
+  it('无头自动任务新建 Antigravity 会话时显式开启开局账号调度（scheduleAntigravitySlot: true）', async () => {
+    const agyMeta = { ...meta('s-agy-cron'), engine: 'antigravity' as const, modelId: 'claude-opus-4-6' };
+    const { svc, sessions } = makeService({ metas: [agyMeta] });
+    sessions.create.mockResolvedValueOnce(agyMeta);
+    svc.save(
+      task({
+        id: 't-agy-headless',
+        name: 'Agy 无头任务',
+        engine: 'antigravity',
+        modelId: 'claude-opus-4-6',
+        sessionIds: undefined,
+        sessionId: undefined,
+      }),
+    );
+    svc.runNow('t-agy-headless');
+    await vi.waitFor(() => expect(sessions.create).toHaveBeenCalledTimes(1));
+    expect(sessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: 'antigravity',
+        modelId: 'claude-opus-4-6',
+        scheduleAntigravitySlot: true,
+      }),
+    );
+  });
+
+  it('绑定同引擎定时任务即使 meta.modelId 已等于 task.modelId，也必须调用 rehomeAntigravitySlotForModel 以避开降级槽', async () => {
+    const agyMeta = {
+      ...meta('s-agy-bound'),
+      engine: 'antigravity' as const,
+      modelId: 'claude-opus-4-6',
+      antigravityAccountSlot: 1,
+    };
+    const { svc, sessions } = makeService({ metas: [agyMeta] });
+    const rehomeSpy = vi.fn(async () => true);
+    (sessions as Record<string, unknown>).rehomeAntigravitySlotForModel = rehomeSpy;
+    svc.save(
+      task({
+        id: 't-agy-rehome-same-model',
+        name: '同模型换槽',
+        switchEngine: 'antigravity',
+        modelId: 'claude-opus-4-6',
+        effort: 'xhigh',
+        sessionIds: ['s-agy-bound'],
+      }),
+    );
+    svc.runNow('t-agy-rehome-same-model');
+    await vi.waitFor(() => expect(svc.listRuns('t-agy-rehome-same-model')[0]?.status).toBe('done'));
+    expect(rehomeSpy).toHaveBeenCalledWith('s-agy-bound', 'claude-opus-4-6', 'xhigh');
+    expect(sessions.setModel).not.toHaveBeenCalled();
+  });
 });

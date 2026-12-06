@@ -69,6 +69,7 @@ import {
 import {
   antigravityCatalogKeyForSlot,
   antigravityCatalogSupportsModel,
+  antigravityEffortViewForModel,
   configureAntigravityCatalogCache,
   findAntigravityCatalogDisplayName,
   forgetAntigravityCatalog,
@@ -80,6 +81,7 @@ import { antigravityDiagnostic as diagnostic } from '../../engine/antigravity/an
 import {
   antigravityCliMissing,
   antigravityCliMissingMessage,
+  cachedAntigravityVersion,
   invalidateAntigravityCliPresence,
 } from '../../engine/antigravity/resolveAntigravity';
 import type {
@@ -114,9 +116,14 @@ import {
   type PoolState,
 } from './accountPoolStore';
 import {
+  buildAccountSnapshotCatalogExtras,
+  hasConfirmedAntigravityModelSlot,
+  hasRestrictedAntigravitySlot,
   poolClosedError,
   poolClosedText,
+  resolveSessionAccountSlot,
   sharedCredentialSlotText,
+  shouldInvalidateCatalogOnLiveQuota,
   supersededView,
 } from './accountPoolSnapshot';
 
@@ -231,6 +238,16 @@ export class AntigravityAccountPool {
     return true;
   }
 
+  private clearSlotQuotaEntries(slot: AntigravityAccountSlotId, clearModelAvailability = false): boolean {
+    const hadUsageMeta = this.usageMeta.has(slot);
+    if (clearModelAvailability) this.clearSlotModelAvailability(slot);
+    else this.usageMeta.delete(slot);
+    const hadQuota = this.quotaCache.delete(slot);
+    const hadStale = this.staleQuotaCache.delete(slot);
+    const hadPins = clearSlotCooldownPins(this.disagreedCooldowns, slot);
+    return hadQuota || hadStale || hadPins || hadUsageMeta;
+  }
+
   private pruneUnconfiguredAccounts(): void {
     const candidates = new Set<AntigravityAccountSlotId>([
       ...this.managedSlots,
@@ -242,14 +259,9 @@ export class AntigravityAccountPool {
     for (const slot of candidates) {
       if (this.hasStoredCredentials(slot)) continue;
       this.channelHealth.clearSlot(slot);
-      const hadUsageMeta = this.usageMeta.has(slot);
-      this.clearSlotModelAvailability(slot);
-      const hadQuota = this.quotaCache.delete(slot);
-      this.staleQuotaCache.delete(slot);
-      const hadPins = clearSlotCooldownPins(this.disagreedCooldowns, slot);
+      if (this.clearSlotQuotaEntries(slot, true)) pruned = true;
       this.views.delete(slot);
       this.emailLogCache.delete(slot);
-      if (hadQuota || hadPins || hadUsageMeta) pruned = true;
     }
     if (pruned) this.flushQuotaCache();
     pruneAntigravityCatalogSlots(this.options.cliPath, this.managedSlots);
@@ -383,13 +395,17 @@ export class AntigravityAccountPool {
     persistPoolState(this.options.rootDir, this.state);
   }
 
+  private slotMutable(slot: AntigravityAccountSlotId): boolean {
+    return !this.disposed && this.hasSlot(slot) && !this.retiringSlots.has(slot);
+  }
+
   private setCooldown(
     slot: AntigravityAccountSlotId,
     channel: AntigravityQuotaChannel,
     resetAt: number | undefined,
     pinBaseline?: { minFraction: number; shortestResetAt?: number },
   ): void {
-    if (channel === 'unknown') return;
+    if (!this.slotMutable(slot) || channel === 'unknown') return;
     this.channelHealth.clearChannel(slot, channel, channel);
     const current = this.state.accounts[slot] ?? {};
     const channelUntil = Math.max(current.cooldowns?.[channel] ?? 0, resetAt ?? this.now() + 5 * 60_000);
@@ -473,6 +489,7 @@ export class AntigravityAccountPool {
   }
 
   private markAuthRequired(slot: AntigravityAccountSlotId): void {
+    if (!this.slotMutable(slot)) return;
     this.channelHealth.clearSlot(slot);
     this.state.accounts[slot] = { ...this.state.accounts[slot], authRequiredAt: this.now() };
     this.persist();
@@ -488,6 +505,7 @@ export class AntigravityAccountPool {
   }
 
   noteAuthRequired(slot: AntigravityAccountSlotId): void {
+    if (!this.slotMutable(slot)) return;
     this.markAuthRequired(slot);
     this.dirtySlots.delete(slot);
     this.staleQuotaCache.delete(slot);
@@ -582,17 +600,22 @@ export class AntigravityAccountPool {
     }
   }
 
+  isAuthBlocked(slot: AntigravityAccountSlotId): boolean {
+    return this.authBlocked(slot) && !this.credentialsRefreshedSinceAuthRequired(slot);
+  }
+
   isSlotUsable(slot: AntigravityAccountSlotId): boolean {
-    if (this.disposed || !this.managedSlots.includes(slot) || this.loggedOut.has(slot) || this.retiringSlots.has(slot)) {
+    if (!this.slotMutable(slot) || this.loggedOut.has(slot)) {
       return false;
     }
     if (!this.credentialIsolated(slot) || !this.hasStoredCredentials(slot)) return false;
     if (this.restricted(slot)) return false;
-    if (this.authBlocked(slot) && !this.credentialsRefreshedSinceAuthRequired(slot)) return false;
+    if (this.isAuthBlocked(slot)) return false;
     return true;
   }
 
   noteModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): void {
+    if (!this.slotMutable(slot)) return;
     const key = antigravityModelKey(modelId);
     if (!key) return;
     const channel = antigravityChannelForModel(modelId);
@@ -600,16 +623,22 @@ export class AntigravityAccountPool {
       this.channelHealth.clearChannel(slot, channel, channel);
     }
     const catalogKey = antigravityCatalogKeyForSlot(this.options.cliPath, slot);
+    let changed = false;
     if (antigravityCatalogSupportsModel(catalogKey, modelId) === 'yes') {
       forgetAntigravityCatalog(catalogKey);
+      changed = true;
     }
     let set = this.unavailableModels.get(slot);
     if (!set) {
       set = new Set();
       this.unavailableModels.set(slot, set);
     }
-    set.add(key);
+    if (!set.has(key)) {
+      set.add(key);
+      changed = true;
+    }
     log.warn('engine.antigravity', 'account model marked unavailable', { slot, modelId: key });
+    if (changed) this.emitPoolUpdated();
   }
 
   private clearSlotModelAvailability(slot: AntigravityAccountSlotId): void {
@@ -625,29 +654,37 @@ export class AntigravityAccountPool {
     forgetAntigravityCatalog(antigravityCatalogKeyForSlot(this.options.cliPath, slot));
   }
 
-  private isModelKnownUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean {
+  private currentCliVersion(): string | undefined {
+    // 绝不在高频热路径（snapshot / failover / isSlotModelUnavailable）同步 spawnSync `agy --version`，
+    // 仅读已缓存版本（由 readEngineConfigs / warmAntigravityCatalog 填充）。
+    return cachedAntigravityVersion(this.options.cliPath);
+  }
+
+  private isModelKnownUnavailable(slot: AntigravityAccountSlotId, modelId: string, cliVersion?: string): boolean {
     const key = antigravityModelKey(modelId);
     if (!key) return false;
     if (this.unavailableModels.get(slot)?.has(key)) return true;
     const catalogSupport = antigravityCatalogSupportsModel(
       antigravityCatalogKeyForSlot(this.options.cliPath, slot),
       modelId,
+      cliVersion ?? this.currentCliVersion(),
     );
     if (catalogSupport === 'yes') return false;
     return this.proDowngraded.has(slot) && antigravityChannelForModel(modelId) === 'thirdParty';
   }
 
-  isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean {
+  isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string, cliVersion?: string): boolean {
     if (!modelId) return false;
+    const version = cliVersion ?? this.currentCliVersion();
     const catalogKey = antigravityCatalogKeyForSlot(this.options.cliPath, slot);
-    const catalog = getAntigravityCatalog(catalogKey);
-    const tier = catalog?.tier ?? getAntigravityCatalogTier(catalogKey);
+    const catalog = getAntigravityCatalog(catalogKey, version);
+    const tier = catalog?.tier ?? getAntigravityCatalogTier(catalogKey, version);
     const cached = currentQuota(this.views.get(slot)?.quota ?? this.quotaCache.get(slot), this.now());
     const unavailable = this.unavailableModels.get(slot);
     return (
       antigravityAccountModelBlockReason({
         modelId,
-        modelDisplayName: findAntigravityCatalogDisplayName(this.options.cliPath, modelId),
+        modelDisplayName: findAntigravityCatalogDisplayName(this.options.cliPath, modelId, version),
         quota: cached,
         tier,
         catalogModels: catalog?.models.map((m) => m.slug),
@@ -655,6 +692,46 @@ export class AntigravityAccountPool {
         unavailableModels: unavailable && unavailable.size > 0 ? [...unavailable] : undefined,
         proDowngraded: this.proDowngraded.has(slot),
       }) !== undefined
+    );
+  }
+
+  hasRestrictedSlot(): boolean {
+    return hasRestrictedAntigravitySlot(
+      this.managedSlots,
+      (s) => this.loggedOut.has(s),
+      (s) => this.credentialIsolated(s),
+      (s) => this.restricted(s),
+    );
+  }
+
+  catalogSupportForSlot(slot: AntigravityAccountSlotId, modelId: string, cliVersion?: string): 'yes' | 'no' | 'unknown' {
+    return antigravityCatalogSupportsModel(
+      antigravityCatalogKeyForSlot(this.options.cliPath, slot),
+      modelId,
+      cliVersion ?? this.currentCliVersion(),
+    );
+  }
+
+  hasConfirmedModelSlot(modelId: string, excludeSlot?: AntigravityAccountSlotId): boolean {
+    const version = this.currentCliVersion();
+    return hasConfirmedAntigravityModelSlot(
+      this.managedSlots,
+      excludeSlot,
+      (s) => this.isSlotUsable(s),
+      (s) => this.catalogSupportForSlot(s, modelId, version),
+      (s) => this.isSlotModelUnavailable(s, modelId, version),
+    );
+  }
+
+  slotEffortsForModel(
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+    cliVersion?: string,
+  ): { efforts: string[]; defaultEffort?: string } | undefined {
+    return antigravityEffortViewForModel(
+      modelId,
+      antigravityCatalogKeyForSlot(this.options.cliPath, slot),
+      cliVersion ?? this.currentCliVersion(),
     );
   }
 
@@ -715,6 +792,7 @@ export class AntigravityAccountPool {
   }
 
   private failoverHost(): AccountFailoverHost {
+    const cliVersion = this.currentCliVersion();
     return {
       now: () => this.now(),
       cliPath: () => this.options.cliPath,
@@ -753,7 +831,7 @@ export class AntigravityAccountPool {
       isSlotProDowngraded: (slot) => this.proDowngraded.has(slot),
       usageGroupModelCounts: (slot) => this.usageMeta.get(slot)?.groupModelCounts,
       usageGroupModels: (slot) => this.usageMeta.get(slot)?.groupModels,
-      modelDisplayName: (modelId) => findAntigravityCatalogDisplayName(this.options.cliPath, modelId),
+      modelDisplayName: (modelId) => findAntigravityCatalogDisplayName(this.options.cliPath, modelId, cliVersion),
       isChannelSuspected: (slot, channel) =>
         this.channelHealth.isSuspected(slot, channel, channel, this.now()),
       noteQuotaSuspect: (slot, modelId) => this.noteQuotaSuspect(slot, modelId),
@@ -777,21 +855,26 @@ export class AntigravityAccountPool {
         }),
       channelWindowMetrics: (quota, channel) => channelWindowMetrics(quota, channel),
       queryAccount: (slot, force) => this.queryAccount(slot, force),
+      expectedCliVersion: () => cliVersion,
       noteModelUnavailable: (slot, modelId) => this.noteModelUnavailable(slot, modelId),
-      isModelKnownUnavailable: (slot, modelId) => this.isModelKnownUnavailable(slot, modelId),
+      isModelKnownUnavailable: (slot, modelId) => this.isModelKnownUnavailable(slot, modelId, cliVersion),
+      isSlotModelUnavailable: (slot, modelId) => this.isSlotModelUnavailable(slot, modelId, cliVersion),
+      hasRestrictedSlot: () => this.hasRestrictedSlot(),
+      slotEffortsForModel: (slot, modelId) => this.slotEffortsForModel(slot, modelId, cliVersion),
     };
   }
 
   pickUsableSlot(options?: {
     excludeSlot?: AntigravityAccountSlotId;
     modelId?: string;
+    requireCatalogConfirmed?: boolean;
   }): AntigravityAccountSlotId | undefined {
     return pickUsableAntigravitySlot(this.failoverHost(), options);
   }
 
   pickBalancedSlot(options?: AntigravityBalancedSlotOptions): AntigravityAccountSlotId | undefined {
     const chosen = pickBalancedAntigravitySlot(this.failoverHost(), options);
-    if (chosen !== undefined) {
+    if (chosen !== undefined && options?.recordLease !== false) {
       const channel = options?.modelId ? antigravityChannelForModel(options.modelId) : 'unknown';
       this.channelHealth.noteOpeningLease(chosen, channel, options?.sessionId, this.now());
     }
@@ -833,6 +916,7 @@ export class AntigravityAccountPool {
     // `shouldQuery` 已不再为它发查询，那样会永久 loading。给可读的未安装原因。
     const cliMissing = antigravityCliMissing(this.options.cliPath);
     const cliMissingError = cliMissing ? antigravityCliMissingMessage(this.options.cliPath) : undefined;
+    const cliVersion = cliMissing ? undefined : this.currentCliVersion();
     const activeAndQueued = this.activeAndQueuedProbeSlots();
     const refreshing = activeAndQueued.length > 0;
     const refreshingScope: 'all' | 'single' | undefined = refreshing
@@ -860,7 +944,7 @@ export class AntigravityAccountPool {
           loggedOut: this.loggedOut.has(slot),
           restricted: this.restricted(slot),
           loggingIn: this.logins.has(slot),
-          authBlocked: this.authBlocked(slot) && !this.credentialsRefreshedSinceAuthRequired(slot),
+          authBlocked: this.isAuthBlocked(slot),
         });
         // 有账号但没有可投影的读数、且 CLI 不在：给可读的「未找到 agy」，而不是永久 pending 卡
         // （`shouldQuery` 已不再为它发查询，靠 view.status 永远等不到 ready）。
@@ -870,23 +954,22 @@ export class AntigravityAccountPool {
           !configured ||
           this.loggedOut.has(slot) ||
           this.restricted(slot) ||
-          (this.authBlocked(slot) && !this.credentialsRefreshedSinceAuthRequired(slot));
+          this.isAuthBlocked(slot);
         const catalogKey = antigravityCatalogKeyForSlot(this.options.cliPath, slot);
-        const catalog = !blockedAccount ? getAntigravityCatalog(catalogKey) : undefined;
-        const tier = !blockedAccount ? (catalog?.tier ?? getAntigravityCatalogTier(catalogKey)) : undefined;
-        const catalogModels =
-          catalog && catalog.models.length > 0
-            ? [...new Set(catalog.models.map((m) => antigravityModelKey(m.slug)).filter(Boolean))]
-            : undefined;
-        const rawUsageModels = !blockedAccount && quota ? this.usageMeta.get(slot)?.groupModels : undefined;
-        const usageModels: Partial<Record<KnownQuotaChannel, string[]>> | undefined =
-          rawUsageModels && Object.keys(rawUsageModels).length > 0
-            ? Object.fromEntries(
-                Object.entries(rawUsageModels).map(([ch, list]) => [ch, [...(list ?? [])]]),
-              )
-            : undefined;
-        const rawUnavailable = !blockedAccount ? this.unavailableModels.get(slot) : undefined;
-        const unavailableModels = rawUnavailable && rawUnavailable.size > 0 ? [...rawUnavailable] : undefined;
+        const extras = buildAccountSnapshotCatalogExtras({
+          blockedAccount,
+          catalog: !blockedAccount ? getAntigravityCatalog(catalogKey, cliVersion) : undefined,
+          standaloneTier: !blockedAccount ? getAntigravityCatalogTier(catalogKey, cliVersion) : undefined,
+          quota,
+          rawUsageModels: this.usageMeta.get(slot)?.groupModels,
+          rawUnavailable: this.unavailableModels.get(slot),
+          viewError: view?.error,
+          suppressUnconfiguredError: slot > 1 && !configured && this.loggedOut.has(slot),
+          missingCliError,
+          cooldownUntil: persisted?.cooldownUntil,
+          cooldowns: persisted?.cooldowns,
+          login: this.logins.get(slot)?.state ?? view?.login,
+        });
         return {
           slot,
           isolated: slot !== 1,
@@ -895,18 +978,7 @@ export class AntigravityAccountPool {
           status: this.accountStatus(slot, configured, view, missingCliError),
           ...(quota ? { quota: { ...quota, windows: quota.windows.map((window) => ({ ...window })) } } : {}),
           ...(staleQuota ? { staleQuota: { ...staleQuota, windows: staleQuota.windows.map((window) => ({ ...window })) } } : {}),
-          ...(view?.error && !(slot > 1 && !configured && this.loggedOut.has(slot))
-            ? { error: view.error }
-            : missingCliError
-              ? { error: missingCliError }
-              : {}),
-          ...(persisted?.cooldownUntil ? { cooldownUntil: persisted.cooldownUntil } : {}),
-          ...(persisted?.cooldowns ? { cooldowns: { ...persisted.cooldowns } } : {}),
-          ...((this.logins.get(slot)?.state ?? view?.login) ? { login: { ...(this.logins.get(slot)?.state ?? view?.login)! } } : {}),
-          ...(tier ? { tier } : {}),
-          ...(catalogModels && catalogModels.length > 0 ? { catalogModels } : {}),
-          ...(usageModels && Object.keys(usageModels).length > 0 ? { usageModels } : {}),
-          ...(unavailableModels ? { unavailableModels } : {}),
+          ...extras,
         };
       }),
       queriedAt: this.queriedAt,
@@ -959,6 +1031,7 @@ export class AntigravityAccountPool {
       await this.cancelLogin(slot);
       this.bumpCredVersion(slot);
       await this.cancelSlotUsage(slot);
+      if (this.disposed || !this.hasSlot(slot)) return this.snapshot();
       this.queryVersions.set(slot, (this.queryVersions.get(slot) ?? 0) + 1);
       rmSync(join(this.options.rootDir, 'accounts', `slot-${slot}`), { recursive: true, force: true });
       this.loggedOut.delete(slot);
@@ -967,15 +1040,14 @@ export class AntigravityAccountPool {
       this.allPendingSlots = this.allPendingSlots.filter((s) => s !== slot);
       this.allForcedSlots.delete(slot);
       this.singleQueuedSlots = this.singleQueuedSlots.filter((s) => s !== slot);
-      this.clearSlotModelAvailability(slot);
+      const flushQuota = this.clearSlotQuotaEntries(slot, true);
       this.channelHealth.clearSlot(slot);
       forgetAntigravityCatalog(antigravityCatalogKeyForSlot(this.options.cliPath, slot));
       this.inFlight.delete(slot);
       this.lastAttemptAt.delete(slot);
       this.emailLogCache.delete(slot);
       this.views.delete(slot);
-      this.staleQuotaCache.delete(slot);
-      if (this.quotaCache.delete(slot) || clearSlotCooldownPins(this.disagreedCooldowns, slot)) {
+      if (flushQuota) {
         this.flushQuotaCache();
       }
       delete this.state.accounts[slot];
@@ -992,10 +1064,11 @@ export class AntigravityAccountPool {
   }
 
   setActiveSlot(slot: AntigravityAccountSlotId): AntigravityAccountPoolSnapshot {
+    if (this.disposed) throw poolClosedError();
     if (!this.credentialIsolated(slot)) {
       throw new Error(sharedCredentialSlotText('select'));
     }
-    if (!this.hasStoredCredentials(slot)) {
+    if (this.retiringSlots.has(slot) || this.loggedOut.has(slot) || !this.hasStoredCredentials(slot)) {
       throw new Error(L('该账号槽尚未登录，请先完成登录再选择', 'This account slot is not signed in yet; sign in first'));
     }
     if (this.restricted(slot)) {
@@ -1016,6 +1089,7 @@ export class AntigravityAccountPool {
   }
 
   markRestricted(slot: AntigravityAccountSlotId): void {
+    if (!this.slotMutable(slot)) return;
     this.channelHealth.clearSlot(slot);
     this.state.accounts[slot] = { ...this.state.accounts[slot], restrictedAt: this.now() };
     this.dirtySlots.delete(slot);
@@ -1068,6 +1142,9 @@ export class AntigravityAccountPool {
 
   async queryAccount(slot: AntigravityAccountSlotId, force = false): Promise<AntigravityAccountView> {
     if (this.disposed) return { slot, isolated: slot !== 1, status: 'error', error: poolClosedText() };
+    if (!this.slotMutable(slot)) {
+      return { slot, isolated: slot !== 1, status: 'auth-required' };
+    }
     if (this.loggedOut.has(slot)) return { slot, isolated: true, status: 'auth-required' };
     if (!this.credentialIsolated(slot)) {
       const view: AntigravityAccountView = {
@@ -1141,6 +1218,9 @@ export class AntigravityAccountPool {
       if (this.disposed || generation !== this.generation) {
         return { slot, isolated: slot !== 1, status: 'error', error: poolClosedText() };
       }
+      if (!this.slotMutable(slot)) {
+        return { slot, isolated: slot !== 1, status: 'auth-required' };
+      }
       if ((this.queryVersions.get(slot) ?? 0) !== version) {
         return supersededView(slot);
       }
@@ -1162,7 +1242,10 @@ export class AntigravityAccountPool {
   private async fetchAccount(slot: AntigravityAccountSlotId, version: number): Promise<AntigravityAccountView> {
     const generation = this.generation;
     const startedDirtySeq = this.dirtySeq.get(slot) ?? 0;
-    const current = (): boolean => generation === this.generation && version === this.queryVersions.get(slot);
+    const current = (): boolean =>
+      generation === this.generation &&
+      version === this.queryVersions.get(slot) &&
+      this.slotMutable(slot);
     try {
       const fetched = this.options.queryUsage
         ? { quota: await this.options.queryUsage(this.account(slot), this.options.cliPath) }
@@ -1181,7 +1264,8 @@ export class AntigravityAccountPool {
           this.channelHealth.clearSlot(slot);
         }
       }
-      const previousQuota = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
+      const previousQuota =
+        this.views.get(slot)?.quota ?? this.quotaCache.get(slot) ?? this.staleQuotaCache.get(slot);
       if ((this.dirtySeq.get(slot) ?? 0) === startedDirtySeq) this.dirtySlots.delete(slot);
       const view: AntigravityAccountView = {
         slot,
@@ -1201,9 +1285,16 @@ export class AntigravityAccountPool {
         unavailableModels: this.unavailableModels,
       });
       if (this.reconcileCooldowns(slot, quota)) this.persist();
-      if (!wasProDowngraded && this.proDowngraded.has(slot)) {
+      const catalogKey = antigravityCatalogKeyForSlot(this.options.cliPath, slot);
+      const cliVersion = this.currentCliVersion();
+      const staleProCatalog = shouldInvalidateCatalogOnLiveQuota(
+        getAntigravityCatalog(catalogKey, cliVersion),
+        quota,
+        getAntigravityCatalogTier(catalogKey, cliVersion),
+      );
+      if ((!wasProDowngraded && this.proDowngraded.has(slot)) || staleProCatalog) {
         this.channelHealth.clearSlot(slot);
-        forgetAntigravityCatalog(antigravityCatalogKeyForSlot(this.options.cliPath, slot));
+        forgetAntigravityCatalog(catalogKey);
       } else {
         for (const ch of ANTIGRAVITY_QUOTA_CHANNELS) {
           const m = channelWindowMetrics(quota, ch);
@@ -1586,11 +1677,14 @@ export class AntigravityAccountPool {
           sourceConfirmed = true;
           const plan = pickSwitchSlotForCoalescedWaiter(this.failoverHost(), current, shared.slot, modelId, context);
           if (plan.action === 'return') return plan.result;
-          if (plan.action === 'reprobe' && !reprobedFrom.has(shared.slot)) {
-            reprobedFrom.add(shared.slot);
-            continue;
+          if (plan.action === 'reprobe') {
+            if (!reprobedFrom.has(shared.slot)) {
+              reprobedFrom.add(shared.slot);
+              continue;
+            }
+            if (plan.fallbackSlot === undefined) return { kind: 'unconfirmed' };
           }
-          const targetSlot = plan.action === 'use' ? plan.slot : shared.slot;
+          const targetSlot = plan.action === 'use' ? plan.slot : plan.fallbackSlot!;
           if (channel !== 'unknown') {
             this.channelHealth.noteSwitchTarget(
               targetSlot,
@@ -1648,6 +1742,14 @@ export class AntigravityAccountPool {
     if (!this.credentialIsolated(slot)) {
       throw new Error(sharedCredentialSlotText('login'));
     }
+    if (!this.slotMutable(slot)) {
+      throw new Error(
+        L(
+          '该账号槽不可用或正在移除，请先新增槽位后再登录',
+          'This account slot is unavailable or being removed; add a slot before signing in',
+        ),
+      );
+    }
     const pending = this.loginInFlight.get(slot);
     if (pending) return pending;
     this.channelHealth.clearSlot(slot);
@@ -1669,19 +1771,24 @@ export class AntigravityAccountPool {
       }
       await this.cancelLogin(slot);
     }
+    const token = {};
+    this.loginTokens.set(slot, token);
+    const isCurrent = (): boolean => this.loginTokens.get(slot) === token;
+    const loginAlive = (): boolean => generation === this.generation && isCurrent() && this.slotMutable(slot);
     this.bumpCredVersion(slot);
     await this.cancelSlotUsage(slot);
     this.channelHealth.clearSlot(slot);
     if (this.disposed) throw poolClosedError();
     if (generation !== this.generation) throw new Error(L('账号池已重置，请重新发起登录', 'Account pool was reset; please start login again'));
-    this.ensureSlot(slot);
+    if (!loginAlive()) {
+      if (isCurrent()) this.loginTokens.delete(slot);
+      return this.snapshot();
+    }
     const account = this.account(slot);
     // 换号登录时旧账号的额度缓存必须作废，避免新号首屏闪出上一号的数据；
     // 登录尚未完成前不得把状态置成 unknown（否则 UI 会在旧邮箱仍在时误显「已登录，额度查询中…」）。
     // `quota-cache.json` 中不再残留未绑定槽的旧元数据
-    this.staleQuotaCache.delete(slot);
-    this.usageMeta.delete(slot);
-    if (this.quotaCache.delete(slot) || clearSlotCooldownPins(this.disagreedCooldowns, slot)) this.flushQuotaCache();
+    if (this.clearSlotQuotaEntries(slot, false)) this.flushQuotaCache();
     const prevView = this.views.get(slot);
     const currentStatus = this.accountStatus(slot, this.hasStoredCredentials(slot), prevView, undefined);
     const preLoginStatus: AntigravityAccountView['status'] =
@@ -1693,16 +1800,13 @@ export class AntigravityAccountPool {
       ...(prevView?.error && preLoginStatus === 'error' ? { error: prevView.error } : {}),
       login: { status: 'starting' },
     });
-    const token = {};
-    this.loginTokens.set(slot, token);
-    const isCurrent = (): boolean => this.loginTokens.get(slot) === token;
     let process: AntigravityLoginProcess;
     try {
       process = startAntigravityLogin({
         account,
         cliPath: this.options.cliPath,
         onState: (state: AntigravityLoginView) => {
-          if (generation !== this.generation || !isCurrent()) return;
+          if (!loginAlive()) return;
           if (state.status === 'error') this.logins.delete(slot);
           this.views.set(slot, {
             ...this.views.get(slot),
@@ -1714,7 +1818,7 @@ export class AntigravityAccountPool {
           this.emitPoolUpdated();
         },
         onSuccess: async () => {
-          if (generation !== this.generation || !isCurrent()) return;
+          if (!loginAlive()) return;
           this.logins.delete(slot);
           this.loggedOut.delete(slot);
           this.dirtySlots.delete(slot);
@@ -1775,12 +1879,15 @@ export class AntigravityAccountPool {
   }
 
   async logout(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot> {
+    if (this.disposed) throw poolClosedError();
     if (slot === 1) throw new Error(L('默认配置由 agy 自行管理，不提供应用内退出', 'Default profile is managed by agy directly; in-app logout is not supported'));
     if (!this.credentialIsolated(slot)) throw new Error(L('当前平台未验证独立凭据，不能执行退出', 'Isolated credentials are not verified on this platform; logout is disabled'));
+    if (!this.hasSlot(slot)) return this.snapshot();
     return this.withRetiringSlot(slot, async () => {
       await this.cancelLogin(slot);
       this.bumpCredVersion(slot);
       await this.cancelSlotUsage(slot);
+      if (this.disposed || !this.hasSlot(slot)) return this.snapshot();
       rmSync(slotTokenPath(this.options.rootDir, slot), { force: true });
       this.queryVersions.set(slot, (this.queryVersions.get(slot) ?? 0) + 1);
       this.loggedOut.add(slot);
@@ -1789,13 +1896,12 @@ export class AntigravityAccountPool {
       this.allPendingSlots = this.allPendingSlots.filter((s) => s !== slot);
       this.allForcedSlots.delete(slot);
       this.singleQueuedSlots = this.singleQueuedSlots.filter((s) => s !== slot);
-      this.clearSlotModelAvailability(slot);
+      const flushQuota = this.clearSlotQuotaEntries(slot, true);
       this.channelHealth.clearSlot(slot);
       forgetAntigravityCatalog(antigravityCatalogKeyForSlot(this.options.cliPath, slot));
       this.inFlight.delete(slot);
       this.emailLogCache.delete(slot);
-      this.staleQuotaCache.delete(slot);
-      if (this.quotaCache.delete(slot) || clearSlotCooldownPins(this.disagreedCooldowns, slot)) this.flushQuotaCache();
+      if (flushQuota) this.flushQuotaCache();
       assignAccountState(this.state, slot, { loggedOutAt: this.now() });
       if (this.state.activeSlot === slot) this.state.activeSlot = 1;
       this.views.set(slot, { slot, isolated: true, status: 'auth-required' });
@@ -1892,11 +1998,16 @@ export function createAntigravityRecoveryPoolPort(deps: {
     noteQuotaSuspect: (slot, modelId) => pool().noteQuotaSuspect(slot, modelId),
     hasSlot: (slot) => pool().hasSlot(slot),
     isLoggedOut: (slot) => pool().isLoggedOut(slot),
+    isAuthBlocked: (slot) => pool().isAuthBlocked(slot),
     isSlotUsable: (slot) => pool().isSlotUsable(slot),
+    hasRestrictedSlot: () => pool().hasRestrictedSlot(),
     pickUsableSlot: (options) => pool().pickUsableSlot(options),
     pickBalancedSlot: (options) => pool().pickBalancedSlot(options),
     noteModelUnavailable: (slot, modelId) => pool().noteModelUnavailable(slot, modelId),
     isSlotModelUnavailable: (slot, modelId) => pool().isSlotModelUnavailable(slot, modelId),
+    catalogSupportForSlot: (slot, modelId) => pool().catalogSupportForSlot(slot, modelId),
+    hasConfirmedModelSlot: (modelId, excludeSlot) => pool().hasConfirmedModelSlot(modelId, excludeSlot),
+    slotEffortsForModel: (slot, modelId) => pool().slotEffortsForModel(slot, modelId),
     slotEmail: (slot) => pool().slotEmail(slot),
     onSlotInvalidated: (listener) => pool().onSlotInvalidated(listener),
     cancelUsage: (slot) => pool().cancelUsage(slot),
@@ -1921,24 +2032,7 @@ export function resolveAntigravitySessionAccount(options: {
       ? { isolatedCredentialsSupported: options.isolatedCredentialsSupported }
       : {}),
   });
-  const requested = options.slot;
-  if (requested !== undefined && requested > 1 && !pool.credentialIsolated(requested)) {
-    throw new Error(sharedCredentialSlotText('start'));
-  }
-  let chosen: AntigravityAccountSlotId | undefined;
-  if (requested !== undefined) {
-    if (pool.isSlotUsable(requested)) {
-      chosen = requested;
-    } else {
-      chosen = pool.pickUsableSlot({ excludeSlot: requested, modelId: options.modelId });
-      if (chosen === undefined) {
-        throw new Error(L(`Antigravity 账号槽 ${requested} 不可用或已被移除，且没有其他可用账号`, `Antigravity account slot ${requested} is unavailable or was removed, and no other usable accounts are available`));
-      }
-    }
-  } else {
-    const active = pool.activeSlot;
-    chosen = pool.isSlotUsable(active) ? active : (pool.pickUsableSlot({ modelId: options.modelId }) ?? active);
-  }
+  const chosen = resolveSessionAccountSlot(pool, options.slot, options.modelId);
   const account = pool.account(chosen);
   if (!account.credentialIsolated) {
     throw new Error(sharedCredentialSlotText('start'));

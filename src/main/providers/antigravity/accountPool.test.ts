@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { setMainLang } from '../../i18n';
 
@@ -24,9 +24,13 @@ import {
 } from './accountPool';
 import {
   antigravityCatalogKeyForSlot,
+  forgetAntigravityCatalog,
   getAntigravityCatalog,
+  getAntigravityCatalogTier,
   rememberAntigravityCatalog,
+  rememberAntigravityCatalogTier,
 } from '../../engine/antigravity/antigravityCatalog';
+import { resolveSessionAccountSlot } from './accountPoolSnapshot';
 import { AntigravityUsageError } from './antigravityQuota';
 import { invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
 import { createFakeLoginCli, type FakeLoginCli } from './fixtures/fakeLoginCli';
@@ -4147,5 +4151,529 @@ describe('AntigravityAccountPool (English localization)', () => {
       status: 'error',
       error: 'Account pool is closed',
     });
+  });
+
+  it('resolveAntigravitySessionAccount 在未显式绑槽且默认活跃账号不支持总集所选模型时，按模型能力自动调度到支持槽', async () => {
+    const sessionRoot = makeRoot();
+    const cliPath = '/nonexistent/agy-model-route';
+    seedCredentials(sessionRoot, 2);
+    seedState(sessionRoot, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2],
+      accounts: {},
+    });
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      antigravityCatalogKeyForSlot(cliPath, 1),
+    );
+    rememberAntigravityCatalog(
+      [
+        { slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] },
+        { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] },
+      ],
+      antigravityCatalogKeyForSlot(cliPath, 2),
+    );
+    await disposeAntigravityAccountPool();
+    try {
+      // 1) 默认活跃槽 1 支持 gemini-3-flash → 尊重默认槽 1
+      const sameSlot = resolveAntigravitySessionAccount({
+        rootDir: sessionRoot,
+        cliPath,
+        modelId: 'gemini-3-flash',
+        isolatedCredentialsSupported: true,
+      });
+      expect(sameSlot.account.slot).toBe(1);
+
+      // 2) 总集里选了仅槽 2 支持的 claude-opus-4-6 → 自动调度到槽 2
+      const routed = resolveAntigravitySessionAccount({
+        rootDir: sessionRoot,
+        cliPath,
+        modelId: 'claude-opus-4-6',
+        isolatedCredentialsSupported: true,
+      });
+      expect(routed.account.slot).toBe(2);
+
+      // 3) 全池均明确不支持的模型 → 保底沿用 activeSlot 1，不无谓跳槽
+      const unsupportedEverywhere = resolveAntigravitySessionAccount({
+        rootDir: sessionRoot,
+        cliPath,
+        modelId: 'nonexistent-ultra-model',
+        isolatedCredentialsSupported: true,
+      });
+      expect(unsupportedEverywhere.account.slot).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(antigravityCatalogKeyForSlot(cliPath, 1));
+      forgetAntigravityCatalog(antigravityCatalogKeyForSlot(cliPath, 2));
+      await disposeAntigravityAccountPool();
+    }
+  });
+
+  it('resolveAntigravitySessionAccount 三态活跃槽判定与 403/ToS 全池熔断保护', async () => {
+    const cliPath = '/nonexistent/agy-three-state-route';
+    const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+    const k2 = antigravityCatalogKeyForSlot(cliPath, 2);
+
+    // 场景 A：活跃槽 1 无缓存目录（unknown），备用槽 2 缓存明确支持 claude-opus-4-6（yes）→ 路由到槽 2；
+    // 全池均无缓存（unknown）时保留活跃槽 1，不盲切。
+    const rootA = makeRoot();
+    seedCredentials(rootA, 2);
+    seedState(rootA, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    await disposeAntigravityAccountPool();
+    try {
+      const bothUnknown = resolveAntigravitySessionAccount({
+        rootDir: rootA,
+        cliPath,
+        modelId: 'claude-opus-4-6',
+        isolatedCredentialsSupported: true,
+      });
+      expect(bothUnknown.account.slot).toBe(1);
+
+      rememberAntigravityCatalog(
+        [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+        k2,
+      );
+      const routedToConfirmed = resolveAntigravitySessionAccount({
+        rootDir: rootA,
+        cliPath,
+        modelId: 'claude-opus-4-6',
+        isolatedCredentialsSupported: true,
+      });
+      expect(routedToConfirmed.account.slot).toBe(2);
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+      await disposeAntigravityAccountPool();
+    }
+
+    // 场景 B：池内存在 403/ToS 受限槽（槽 3 restrictedAt）→ 全池熔断，即使槽 1 明确不支持且槽 2 支持也不跨槽路由
+    const rootB = makeRoot();
+    seedCredentials(rootB, 2);
+    seedCredentials(rootB, 3);
+    seedState(rootB, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3],
+      accounts: { 3: { restrictedAt: Date.now() } },
+    });
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low'] }],
+      k1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+      k2,
+    );
+    await disposeAntigravityAccountPool();
+    try {
+      const restrictedPoolRes = resolveAntigravitySessionAccount({
+        rootDir: rootB,
+        cliPath,
+        modelId: 'claude-opus-4-6',
+        isolatedCredentialsSupported: true,
+      });
+      expect(restrictedPoolRes.account.slot).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(k1);
+      forgetAntigravityCatalog(k2);
+      await disposeAntigravityAccountPool();
+    }
+  });
+
+  it('pickBalancedSlot 排除无 ACP 目录的冷 Free 槽承担 Pro-only Gemini 模型，并优先选择支持所请求 effort 的槽位', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const now = 10_000;
+    const pool = makePool(
+      root,
+      async ({ slot }) => {
+        if (slot === 1) {
+          // Pro 槽（有 gemini + thirdParty 通道），但 gemini 通道刚耗尽冷却
+          return quota([
+            ['gemini', '5h', 0, now + 60_000],
+            ['gemini', 'weekly', 0.5, now + 120_000],
+            ['thirdParty', '5h', 1, now + 60_000],
+          ], now);
+        }
+        // 冷 Free 槽：/usage 仅有 gemini 通道、无 thirdParty 通道，且未缓存任何 ACP 目录
+        return quota([
+          ['gemini', '5h', 1, now + 60_000],
+          ['gemini', 'weekly', 1, now + 120_000],
+        ], now);
+      },
+      () => now,
+    );
+    await pool.queryAll(true);
+    // 槽 1 冷却且槽 2 仅 Free 通道 → Pro-only Gemini 模型绝不能误派到冷 Free 槽 2
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-neon')).toBe(true);
+    expect(pool.pickBalancedSlot({ modelId: 'gemini-4-neon' })).toBeUndefined();
+
+    // 同样地，当槽 1 / 槽 2 均支持 claude-opus-4-6，但仅槽 2 声明支持 xhigh effort 时，pickBalancedSlot 优先选槽 2
+    const effortRoot = makeRoot();
+    const effortCli = join(effortRoot, 'fake-agy.cjs');
+    seedCredentials(effortRoot, 2);
+    seedState(effortRoot, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const ek1 = antigravityCatalogKeyForSlot(effortCli, 1);
+    const ek2 = antigravityCatalogKeyForSlot(effortCli, 2);
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'medium'] }],
+      ek1,
+    );
+    rememberAntigravityCatalog(
+      [{ slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+      ek2,
+    );
+    try {
+      const effortPool = makePool(
+        effortRoot,
+        async () => quota([['thirdParty', '5h', 1, now + 60_000], ['gemini', '5h', 1, now + 60_000]], now),
+        () => now,
+      );
+      await effortPool.queryAll(true);
+      expect(effortPool.pickBalancedSlot({ modelId: 'claude-opus-4-6', effort: 'xhigh', preferredSlot: 1 })).toBe(2);
+      expect(effortPool.slotEffortsForModel(1, 'claude-opus-4-6')?.efforts).toEqual(['low', 'medium']);
+      expect(effortPool.slotEffortsForModel(2, 'claude-opus-4-6')?.efforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+    } finally {
+      forgetAntigravityCatalog(ek1);
+      forgetAntigravityCatalog(ek2);
+    }
+  });
+
+  it('403 全池熔断阻断 pickUsableSlot 与 findFailover 源探；failover/pre-turn 排除冷 Free 与缺模型 Trial Pro；跨重启 Pro→Free 降级清旧目录', async () => {
+    // 1) 403 全池熔断：pickUsableSlot 返回 undefined，findFailover 返回 restricted 且绝不探测备槽 2
+    const root1 = makeRoot();
+    seedCredentials(root1, 2);
+    seedCredentials(root1, 3);
+    seedState(root1, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3],
+      accounts: { 3: { restrictedAt: 5_000 } },
+    });
+    const probedSlots: number[] = [];
+    const probeSpy = vi.fn(async (acc: { slot: number }) => {
+      probedSlots.push(acc.slot);
+      return quota(
+        [
+          ['gemini', '5h', 0, 60_000],
+          ['gemini', 'weekly', 0, 60_000],
+        ],
+        10_000,
+      );
+    });
+    const pool1 = makePool(root1, probeSpy, () => 10_000);
+    expect(pool1.pickUsableSlot({ excludeSlot: 1 })).toBeUndefined();
+    await expect(pool1.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'restricted' });
+    expect(probedSlots.includes(2)).toBe(false);
+    expect(probedSlots.includes(3)).toBe(false);
+
+    // 2) Pro-only Gemini (gemini-4-argon) 配额耗尽切号：跳过仅含 gemini 的冷 Free 槽 2
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    seedState(root2, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const now2 = 20_000;
+    const pool2 = makePool(
+      root2,
+      async ({ slot }) => {
+        if (slot === 1) {
+          return quota([
+            ['gemini', '5h', 0, now2 + 60_000],
+            ['gemini', 'weekly', 0, now2 + 120_000],
+            ['thirdParty', '5h', 1, now2 + 60_000],
+          ], now2);
+        }
+        return quota([
+          ['gemini', '5h', 1, now2 + 60_000],
+          ['gemini', 'weekly', 1, now2 + 120_000],
+        ], now2);
+      },
+      () => now2,
+    );
+    await pool2.queryAll(true);
+    expect(pool2.pickPreTurnFailover(1, 'gemini-4-argon')).toEqual({ kind: 'stay' });
+    await expect(pool2.findFailover(1, 'gemini-4-argon')).resolves.toEqual({ kind: 'exhausted' });
+
+    // 3) 跨重启降级 Pro → Free（无活跃 quotaCache，仅磁盘残留 Pro 目录含 thirdParty 模型）：实时 /usage 缺 thirdParty 立即作废旧 Pro 目录
+    const root3 = makeRoot();
+    const cli3 = join(root3, 'fake-downgrade.cjs');
+    seedCredentials(root3, 2);
+    seedState(root3, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const k2 = antigravityCatalogKeyForSlot(cli3, 2);
+    rememberAntigravityCatalog(
+      [
+        { slug: 'gemini-4-argon', efforts: ['high'] },
+        { slug: 'claude-opus-4-6', efforts: ['high'] },
+      ],
+      k2,
+      undefined,
+      { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    );
+    try {
+      const pool3 = new AntigravityAccountPool({
+        rootDir: root3,
+        cliPath: cli3,
+        isolatedCredentialsSupported: true,
+        now: () => 50_000,
+        queryUsage: async () =>
+          quota([['gemini', 'weekly', 0.8, 120_000]], 50_000),
+      });
+      pools.push(pool3);
+      await pool3.queryAccount(2, true);
+      expect(getAntigravityCatalog(k2)).toBeUndefined();
+    } finally {
+      forgetAntigravityCatalog(k2);
+    }
+  });
+
+  it('Round 2 回归：无 tier 周窗 Free 目录不被误删、冷 active 槽不让位给冷却实证槽、已删槽 queryAccount 不复活、noteModelUnavailable 广播更新、未知通道新模型支持按目录容灾', async () => {
+    // 1) 无 tier 的合法周窗 Free 目录在 /usage 刷新时保留；含 Pro-only Gemini（无 thirdParty）时仍清旧目录
+    const root1 = makeRoot();
+    const cli1 = join(root1, 'fake-tierless-free.cjs');
+    seedCredentials(root1, 2);
+    seedCredentials(root1, 3);
+    seedState(root1, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const kFree = antigravityCatalogKeyForSlot(cli1, 2);
+    const kProGemini = antigravityCatalogKeyForSlot(cli1, 3);
+    rememberAntigravityCatalog([{ slug: 'gemini-3-flash', efforts: ['low', 'high'] }], kFree);
+    rememberAntigravityCatalog([{ slug: 'gemini-4-argon', efforts: ['high'] }], kProGemini);
+    try {
+      const pool1 = new AntigravityAccountPool({
+        rootDir: root1,
+        cliPath: cli1,
+        isolatedCredentialsSupported: true,
+        now: () => 10_000,
+        queryUsage: async () => quota([['gemini', 'weekly', 0.9, 120_000]], 10_000),
+      });
+      pools.push(pool1);
+      await pool1.queryAccount(2, true);
+      expect(getAntigravityCatalog(kFree)?.models.map((m) => m.slug)).toEqual(['gemini-3-flash']);
+      await pool1.queryAccount(3, true);
+      expect(getAntigravityCatalog(kProGemini)).toBeUndefined();
+
+      // 2) noteModelUnavailable 变更时触发 onPoolUpdated 广播
+      const updates: number[] = [];
+      const off = pool1.onPoolUpdated((snap) => updates.push(snap.revision ?? 0));
+      try {
+        pool1.noteModelUnavailable(2, 'claude-opus-4-6');
+        expect(updates.length).toBe(1);
+        // 幂等重复标记同一模型不再冗余广播
+        pool1.noteModelUnavailable(2, 'claude-opus-4-6');
+        expect(updates.length).toBe(1);
+      } finally {
+        off();
+      }
+
+      // 3) queryAccount 对已移除槽直接返回 auth-required，不在磁盘复活槽目录也不回写 accounts.json
+      await pool1.removeSlot(3);
+      const removedDir = join(root1, 'accounts', 'slot-3');
+      expect(existsSync(removedDir)).toBe(false);
+      const ghost = await pool1.queryAccount(3, true);
+      expect(ghost.status).toBe('auth-required');
+      expect(existsSync(removedDir)).toBe(false);
+      const persisted = JSON.parse(readFileSync(join(root1, 'accounts.json'), 'utf8')) as {
+        slots: number[];
+        accounts: Record<string, unknown>;
+      };
+      expect(persisted.slots).not.toContain(3);
+      expect(persisted.accounts['3']).toBeUndefined();
+    } finally {
+      forgetAntigravityCatalog(kFree);
+      forgetAntigravityCatalog(kProGemini);
+    }
+
+    // 4) activeSlot 目录冷态（unknown）时，若唯一已实证槽正在 429 冷却，resolveAntigravitySessionAccount 保留健康 active 槽而非落到冷却槽
+    const root2 = makeRoot();
+    const cli2 = join(root2, 'fake-unknown-cooldown.cjs');
+    seedCredentials(root2, 1);
+    seedCredentials(root2, 2);
+    const now2 = 100_000;
+    seedState(root2, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2],
+      accounts: { 2: { cooldowns: { thirdParty: now2 + 60_000 } } },
+    });
+    const kCool2 = antigravityCatalogKeyForSlot(cli2, 2);
+    rememberAntigravityCatalog([{ slug: 'claude-opus-4-6', efforts: ['high'] }], kCool2);
+    try {
+      const pool2 = new AntigravityAccountPool({
+        rootDir: root2,
+        cliPath: cli2,
+        isolatedCredentialsSupported: true,
+        now: () => now2,
+      });
+      pools.push(pool2);
+      const chosen = resolveSessionAccountSlot(pool2, undefined, 'claude-opus-4-6');
+      expect(chosen).toBe(1);
+    } finally {
+      forgetAntigravityCatalog(kCool2);
+    }
+
+    // 5) 未知通道新模型（如 custom-next-model）触发 model-unavailable 时，可按目录实证容灾切换到可用备槽
+    const root3 = makeRoot();
+    const cli3 = join(root3, 'fake-unknown-channel-failover.cjs');
+    seedCredentials(root3, 1);
+    seedCredentials(root3, 2);
+    seedState(root3, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const kNew2 = antigravityCatalogKeyForSlot(cli3, 2);
+    rememberAntigravityCatalog([{ slug: 'custom-next-model', efforts: ['high'] }], kNew2);
+    try {
+      const pool3 = new AntigravityAccountPool({
+        rootDir: root3,
+        cliPath: cli3,
+        isolatedCredentialsSupported: true,
+        now: () => 200_000,
+        queryUsage: async () =>
+          quota([
+            ['gemini', '5h', 0.8, 260_000],
+            ['gemini', 'weekly', 0.8, 320_000],
+            ['thirdParty', '5h', 0.8, 260_000],
+            ['thirdParty', 'weekly', 0.8, 320_000],
+          ], 200_000),
+      });
+      pools.push(pool3);
+      const decision = await pool3.findFailover(1, 'custom-next-model', { reason: 'model-unavailable' });
+      expect(decision).toEqual({ kind: 'switch', slot: 2 });
+    } finally {
+      forgetAntigravityCatalog(kNew2);
+    }
+  });
+
+  it('Round 3 回归：已删槽不可被 markRestricted/noteAuthRequired/logout 复活、standaloneTiers 降级清缓存、freeFallbacks 异步耗尽复检、pickUsableSlot 跳过耗尽/未知通道冷却槽', async () => {
+    // 1) 已删槽对 markRestricted / noteAuthRequired / noteModelUnavailable / logout 一律不复活、不触发全局 403 熔断，且 staleQuotaCache 同步清盘
+    const root1 = makeRoot();
+    const cli1 = join(root1, 'fake-r3-resurrect.cjs');
+    seedCredentials(root1, 1);
+    seedCredentials(root1, 2);
+    seedState(root1, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    writeFileSync(
+      join(root1, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          2: {
+            queriedAt: 1000,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9, resetAt: 50_000 }],
+          },
+        },
+      }),
+    );
+    // now = 1000 + 35m → slot 2 的缓存进入 staleQuotaCache（>30m TTL 且 <24h）
+    const now1 = 1000 + ANTIGRAVITY_QUOTA_CACHE_TTL_MS + 5 * 60_000;
+    const pool1 = new AntigravityAccountPool({
+      rootDir: root1,
+      cliPath: cli1,
+      isolatedCredentialsSupported: true,
+      now: () => now1,
+    });
+    pools.push(pool1);
+    await pool1.removeSlot(2);
+    // quota-cache.json 必须随 removeSlot 清掉 staleQuotaCache 条目
+    const qcAfterRemove = JSON.parse(readFileSync(join(root1, 'quota-cache.json'), 'utf8')) as {
+      accounts?: Record<string, unknown>;
+    };
+    expect(qcAfterRemove.accounts?.['2']).toBeUndefined();
+    // 删后晚到的 403 / auth-required / model-unavailable / logout 绝不回写 accounts.json 复活槽 2，也不拉闸 403
+    pool1.markRestricted(2);
+    pool1.noteAuthRequired(2);
+    pool1.noteModelUnavailable(2, 'claude-opus-4-6');
+    await pool1.logout(2);
+    expect(pool1.hasRestrictedSlot()).toBe(false);
+    expect(pool1.hasSlot(2)).toBe(false);
+    const state1 = JSON.parse(readFileSync(join(root1, 'accounts.json'), 'utf8')) as {
+      slots?: number[];
+      accounts?: Record<string, unknown>;
+    };
+    expect(state1.slots).not.toContain(2);
+    expect(state1.accounts?.['2']).toBeUndefined();
+    await expect(pool1.login(2)).rejects.toThrow(/不可用|unavailable/);
+
+    // 2) 仅存在 standaloneTiers（无完整 catalog）时，周窗 Free 实时 /usage 必须清掉过期的 Pro standaloneTier
+    const root2 = makeRoot();
+    const cli2 = join(root2, 'fake-r3-standalone-tier.cjs');
+    seedCredentials(root2, 1);
+    seedCredentials(root2, 2);
+    seedState(root2, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const kTier2 = antigravityCatalogKeyForSlot(cli2, 2);
+    rememberAntigravityCatalogTier(kTier2, { id: 'g1-pro-tier', name: 'Google AI Pro' });
+    try {
+      expect(getAntigravityCatalog(kTier2)).toBeUndefined();
+      expect(getAntigravityCatalogTier(kTier2)?.id).toBe('g1-pro-tier');
+      const pool2 = new AntigravityAccountPool({
+        rootDir: root2,
+        cliPath: cli2,
+        isolatedCredentialsSupported: true,
+        now: () => 20_000,
+        queryUsage: async () => quota([['gemini', 'weekly', 0.9, 120_000]], 20_000),
+      });
+      pools.push(pool2);
+      await pool2.queryAccount(2, true);
+      expect(getAntigravityCatalogTier(kTier2)).toBeUndefined();
+    } finally {
+      forgetAntigravityCatalog(kTier2);
+    }
+
+    // 3) pickUsableSlot 优先健康槽而非 /usage 耗尽槽，且在未知通道下同样避开冷却中槽位
+    const root3 = makeRoot();
+    const cli3 = join(root3, 'fake-r3-usable.cjs');
+    seedCredentials(root3, 1);
+    seedCredentials(root3, 2);
+    seedCredentials(root3, 3);
+    const now3 = 300_000;
+    seedState(root3, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3],
+      accounts: { 2: { cooldownUntil: now3 + 60_000 } },
+    });
+    const pool3 = new AntigravityAccountPool({
+      rootDir: root3,
+      cliPath: cli3,
+      isolatedCredentialsSupported: true,
+      now: () => now3,
+      queryUsage: async (acc) =>
+        acc.slot === 2
+          ? quota([['gemini', '5h', 0, now3 + 60_000], ['gemini', 'weekly', 0, now3 + 120_000], ['thirdParty', '5h', 0.9, now3 + 60_000]], now3)
+          : quota([['gemini', '5h', 0.9, now3 + 60_000], ['gemini', 'weekly', 0.9, now3 + 120_000], ['thirdParty', '5h', 0.9, now3 + 60_000]], now3),
+    });
+    pools.push(pool3);
+    // 未知通道（modelId 未指定或自定义未知模型）：slot 2 正在冷却，必须优先选健康槽 3
+    expect(pool3.pickUsableSlot({ excludeSlot: 1 })).toBe(3);
+    // 无冷却但 /usage 已知耗尽：刷新槽 2（gemini 0%）与槽 3（gemini 90%）后，选 gemini 模型必须优先健康槽 3
+    await pool3.queryAccount(2, true);
+    await pool3.queryAccount(3, true);
+    expect(pool3.pickUsableSlot({ excludeSlot: 1, modelId: 'gemini-3-flash' })).toBe(3);
+
+    // 4) evaluateAntigravityFailover 的 freeFallbacks 在后续候选异步探测期间变 suspected/exhausted 时必须被复滤掉
+    const root4 = makeRoot();
+    const cli4 = join(root4, 'fake-r3-free-race.cjs');
+    seedCredentials(root4, 1);
+    seedCredentials(root4, 2);
+    seedCredentials(root4, 3);
+    seedState(root4, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const now4 = 400_000;
+    let pool4!: AntigravityAccountPool;
+    pool4 = new AntigravityAccountPool({
+      rootDir: root4,
+      cliPath: cli4,
+      isolatedCredentialsSupported: true,
+      now: () => now4,
+      queryUsage: async (acc) => {
+        if (acc.slot === 1) {
+          return quota([['gemini', '5h', 0, now4 + 60_000], ['gemini', 'weekly', 0, now4 + 120_000]], now4);
+        }
+        if (acc.slot === 2) {
+          // 槽 2 探测发现是周窗 Free 且当前有余量 → 进入 freeFallbacks
+          return quota([['gemini', 'weekly', 0.8, now4 + 120_000]], now4);
+        }
+        // 探测槽 3 期间，并发会话把槽 2 标成 suspected（429），槽 3 本身也耗尽
+        pool4.noteQuotaSuspect(2, 'gemini-3-flash');
+        return quota([['gemini', '5h', 0, now4 + 60_000], ['gemini', 'weekly', 0, now4 + 120_000]], now4);
+      },
+    });
+    pools.push(pool4);
+    const failoverRes = await pool4.findFailover(1, 'gemini-3-flash');
+    expect(failoverRes).toEqual({ kind: 'exhausted' });
   });
 });

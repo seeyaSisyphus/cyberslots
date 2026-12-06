@@ -460,9 +460,13 @@ export interface ChatState {
   /** Pi 模型目录投影（主进程 `getPiCatalog`；无活会话时为空，绝不落别家目录）。 */
   piModels: PiConfigModelView[];
   loadPiCatalog(force?: boolean): Promise<PiCatalogSnapshot | undefined>;
-  /** Antigravity ACP 模型目录（主进程一次性 ACP 探针；无活会话时为空）。 */
+  /** Antigravity ACP 池级模型总集（跨账号并集，供 XAgent / 赛马 / 自动任务 / 设置页选型使用）。 */
   antigravityModels: AntigravityCatalogModelView[];
-  loadAntigravityCatalog(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot | undefined>;
+  /** Antigravity 按账号槽位隔离的单槽模型目录（供已绑定槽位的对话内模型选择器使用）。 */
+  antigravitySlotModels: Partial<Record<number, AntigravityCatalogModelView[]>>;
+  /** Antigravity 当前活跃单槽模型目录（供未绑槽对话内模型选择器使用，不回落总集）。 */
+  antigravityActiveSlotModels: AntigravityCatalogModelView[];
+  loadAntigravityCatalog(force?: boolean, slot?: number | 'active'): Promise<AntigravityCatalogSnapshot | undefined>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
   dshCatalog: DshCatalog | null;
   /** dsh 目录拉取在途标记（源码树形态 dsh web 冷启动可达十几秒 — UI 据此显「读取中」）。 */

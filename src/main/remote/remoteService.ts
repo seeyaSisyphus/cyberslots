@@ -35,8 +35,13 @@ import {
 import {
   projectRemoteBackgroundTasks,
   selectRuntimeView,
-  type EffortFallback,
 } from '@shared/sessionRuntimeSelect';
+import {
+  antigravityAccountPoolSupported,
+  clampAntigravityEffort,
+} from '@shared/antigravity';
+import { clearRemoteAntigravityRuntimeModels, scheduleRemoteAntigravitySlotHydrate } from './antigravityAccounts';
+import { RemoteCatalogFallbacks, type RemoteCatalogSlotScope } from './remoteCatalogFallbacks';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import type { RemoteEventMap, RemoteEventMethod } from '@shared/remoteEventContracts';
@@ -1129,6 +1134,7 @@ export class RemoteService {
         invalidateRuntime: (id) => this.invalidateRuntime(id),
         markUpdated: (id) => this.markUpdated(id),
         pushRuntime: (m) => this.pushRuntime(m),
+        hydrateAntigravitySlotRuntime: (m) => this.hydrateAntigravitySlotRuntime(m),
         push: (method, params) => this.push(method, params),
         pushSessionInvalidate: (id) => this.pushSessionInvalidate(id),
         nextRuntimeSeq: (id) => this.nextRuntimeSeq(id),
@@ -1173,6 +1179,7 @@ export class RemoteService {
     this.runtimeCache.delete(sessionId);
     this.runtimeCacheEngine.delete(sessionId);
     this.runtimePushedJson.delete(sessionId);
+    this.observedRuntimeSessions.delete(sessionId);
   }
 
   private readonly lastRuntimeCursor = new Map<string, { producerEpoch: number; runtimeSeq: number }>();
@@ -1239,15 +1246,14 @@ export class RemoteService {
       meta,
       snap: readRemoteRuntimeSnapshot(this.deps.sessions, meta.id),
       bgTasksSnap: this.deps.sessions.backgroundTasksSnapshot?.(meta.id) ?? undefined,
-      fallbackModels: this.modelFallbacks[meta.engine],
+      fallbackModels: this.catalogFallbacks.getModels(meta.engine, meta.antigravityAccountSlot),
       hiddenSlugs: hiddenModelSlugs(this.deps.settings.get(), meta.engine),
       claudeAliasLabels: usesClaudeModelLabels(meta.engine) ? this.claudeAliasLabels() : undefined,
-      catalogLabels: this.modelLabels[meta.engine],
+      catalogLabels: this.catalogFallbacks.getLabels(meta.engine, meta.antigravityAccountSlot),
       modelProviders: this.modelProviders[meta.engine],
       modelProviderNames: this.modelProviderNames[meta.engine],
       resolveThinkingFallback: (modelId) =>
-        this.thinkingFallbacks.get(`${meta.engine}|${modelId}`) ??
-        this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`),
+        this.catalogFallbacks.getThinking(meta.engine, modelId, meta.modelId, meta.antigravityAccountSlot),
       usageFallback: this.deps.sessions.usageSnapshotFor(meta.id),
       subagents: this.buildRemoteSubagents(meta),
       bgCountsFallback: readRemoteBackgroundCounts(this.deps.sessions, meta.id),
@@ -1277,6 +1283,9 @@ export class RemoteService {
     if (!thinking?.available.length) return undefined;
     const cur = meta.effort;
     if (cur && thinking.available.includes(cur)) return cur;
+    if (cur && antigravityAccountPoolSupported(meta.engine)) {
+      return clampAntigravityEffort(cur, thinking.available, thinking.current);
+    }
     const current = thinking.current;
     return current && thinking.available.includes(current) ? current : undefined;
   }
@@ -1286,24 +1295,13 @@ export class RemoteService {
     return claudeAliasLabelsImpl();
   }
 
-  /** 引擎目录的模型展示名表（`engine → slug → displayName`）。目录型引擎
-   *  （codex/omp/opencode/dsh）的展示名只有目录里有，手机端不持有目录 ——
-   *  没有这份投影它只能显示原始 slug（provider 前缀剥掉后的技术 id）。
-   *  rpcHandler 目录水合结果落位，buildRuntimeView 是唯一读取方。 */
-  private readonly modelLabels: PartialEngineMap<Record<string, string>> = {};
+  /** 引擎目录的模型展示名 / 暂定兜底 / 思考档表（Antigravity 按账号槽分桶隔离，防双槽冷会话互相污染）。 */
+  private readonly catalogFallbacks = new RemoteCatalogFallbacks();
 
-  /** rpcHandler 目录水合结果落位（空表 = 目录确无展示名 → 清掉旧表，
-   *  手机端回落原始 slug；拉取失败**不调本方法**，保留旧表防瞬态抖动）。 */
-  setModelLabels(engine: EngineId, labels: Record<string, string>): void {
-    if (Object.keys(labels).length === 0) delete this.modelLabels[engine];
-    else this.modelLabels[engine] = labels;
+  setModelLabels(engine: EngineId, labels: Record<string, string>, slot?: RemoteCatalogSlotScope): void {
+    this.catalogFallbacks.setLabels(engine, labels, slot);
   }
 
-  /** 引擎目录的模型 provider 表（`engine → 模型 id → provider`）。kimi 的模型 id
-   *  可能是 config.toml 的用户别名键（`GLM 5.3` 无 `/`），手机端按 id 前缀分组会
-   *  把同一 provider 拆成无组头的中间块 —— 本表是分组的权威面（KAP 目录的
-   *  `provider`）。与 labels 同源同生命周期：空表 = 引擎未提供 → 清掉旧表回落
-   *  slug 前缀；拉取失败不调本方法，保留旧表防抖。 */
   private readonly modelProviders: PartialEngineMap<Record<string, string>> = {};
 
   setModelProviders(engine: EngineId, providers: Record<string, string>): void {
@@ -1311,7 +1309,6 @@ export class RemoteService {
     else this.modelProviders[engine] = providers;
   }
 
-  /** `provider id → 友好名` 表（组头文案；opencode 的 providerName 唯一来源）。 */
   private readonly modelProviderNames: PartialEngineMap<Record<string, string>> = {};
 
   setModelProviderNames(engine: EngineId, names: Record<string, string>): void {
@@ -1319,27 +1316,86 @@ export class RemoteService {
     else this.modelProviderNames[engine] = names;
   }
 
-  /** 引擎模型目录的**暂定兜底**（契约 380：主进程投影，消费端不本地判定）。
-   *  只在事件缓存/快照都没有真实 available 列表时启用；空数组 = 清掉旧表。 */
-  private readonly modelFallbacks: PartialEngineMap<string[]> = {};
-
-  setModelFallback(engine: EngineId, models: string[]): void {
-    if (models.length === 0) delete this.modelFallbacks[engine];
-    else this.modelFallbacks[engine] = models;
+  setModelFallback(engine: EngineId, models: string[], slot?: RemoteCatalogSlotScope): void {
+    this.catalogFallbacks.setModels(engine, models, slot);
   }
 
-  /** 引擎目录兜底的思考档位表（`${engine}|${modelId}` → 值域 + 默认档）。 */
-  private readonly thinkingFallbacks = new Map<string, EffortFallback>();
+  hasCatalogFallback(engine: EngineId, slot?: RemoteCatalogSlotScope): boolean {
+    return this.catalogFallbacks.hasCatalog(engine, slot);
+  }
 
-  /** rpcHandler 目录水合结果落位（sync 读取方为 buildRuntimeView）。 */
-  setThinkingFallback(engine: string, modelId: string, efforts: string[], defaultEffort?: string): void {
-    const clean = [...new Set(efforts.filter((e) => e))];
-    if (clean.length > 0) {
-      this.thinkingFallbacks.set(`${engine}|${modelId}`, {
-        efforts: clean,
-        defaultEffort: defaultEffort && clean.includes(defaultEffort) ? defaultEffort : undefined,
-      });
+  setThinkingFallback(
+    engine: string,
+    modelId: string,
+    efforts: string[],
+    defaultEffort?: string,
+    slot?: RemoteCatalogSlotScope,
+  ): void {
+    this.catalogFallbacks.setThinking(engine, modelId, efforts, defaultEffort, slot);
+  }
+
+  private readonly observedRuntimeSessions = new Set<string>();
+
+  antigravityCatalogEpoch(scope?: RemoteCatalogSlotScope): number {
+    return this.catalogFallbacks.antigravityEpoch(scope);
+  }
+
+  noteRuntimeObserved(sessionId: string): void {
+    this.observedRuntimeSessions.add(sessionId);
+  }
+
+  clearAntigravityCatalogCache(slot?: RemoteCatalogSlotScope): void {
+    this.catalogFallbacks.clearAntigravity(slot);
+    this.deps.sessions.clearAntigravityRuntimeModels?.(slot);
+    const sessions = this.deps.sessions.list();
+    clearRemoteAntigravityRuntimeModels(this.runtimeCache, sessions, slot);
+    // 仅对手机端已打开/观测过的受影响 Antigravity 会话重推 runtime（清旧兜底）并按需水合，不唤醒无关历史冷会话
+    const hydratedScopes = new Set<RemoteCatalogSlotScope>();
+    for (const meta of sessions) {
+      if (!antigravityAccountPoolSupported(meta.engine) || !isRemoteEventVisible(meta)) continue;
+      if (!this.observedRuntimeSessions.has(meta.id) && !this.runtimePushedJson.has(meta.id)) continue;
+      const scope: RemoteCatalogSlotScope = meta.antigravityAccountSlot ?? 'active';
+      if (slot === 'active' ? scope !== 'active' : slot !== undefined && scope !== slot && scope !== 'active') {
+        continue;
+      }
+      this.pushRuntime(meta);
+      if (!hydratedScopes.has(scope)) {
+        hydratedScopes.add(scope);
+        this.hydrateAntigravitySlotRuntime(meta);
+      }
     }
+  }
+
+  private readonly hydratingAgySlots = new Set<string>();
+
+  /** 桌面端切槽/容灾换槽或账号池失效后，若新槽冷且已有手机连接，异步水合该单槽目录并补推同作用域全部受观测会话的 runtime。 */
+  private hydrateAntigravitySlotRuntime(meta: SessionMeta): void {
+    scheduleRemoteAntigravitySlotHydrate(
+      {
+        hasAuthedClient: () => [...this.conns.values()].some((c) => c.authed),
+        hasCatalog: (engine, scope) => this.catalogFallbacks.hasCatalog(engine, scope),
+        catalogEpoch: (scope) => this.catalogFallbacks.antigravityEpoch(scope),
+        cliPath: () => this.deps.settings.get().antigravityCliPath,
+        engineEffortsFor: (engine, modelId, catalogKey) =>
+          this.deps.sessions.engineEffortsFor(engine, modelId, catalogKey),
+        metaOf: (id) => this.metaOf(id),
+        setThinkingFallback: (engine, modelId, efforts, defaultEffort, scope) =>
+          this.setThinkingFallback(engine, modelId, efforts, defaultEffort, scope),
+        setModelLabels: (engine, labels, scope) => this.setModelLabels(engine, labels, scope),
+        setModelFallback: (engine, models, scope) => this.setModelFallback(engine, models, scope),
+        pushRuntime: (latest) => this.pushRuntime(latest),
+        pushRuntimeForScope: (engine, scope, fallbackSessionId) => {
+          for (const m of this.deps.sessions.list()) {
+            if (m.engine !== engine || !isRemoteEventVisible(m)) continue;
+            if ((m.antigravityAccountSlot ?? 'active') !== scope) continue;
+            if (!this.observedRuntimeSessions.has(m.id) && !this.runtimePushedJson.has(m.id) && m.id !== fallbackSessionId) continue;
+            this.pushRuntime(m);
+          }
+        },
+        hydrating: this.hydratingAgySlots,
+      },
+      meta,
+    );
   }
 
   private pushRuntime(meta: SessionMeta): void {

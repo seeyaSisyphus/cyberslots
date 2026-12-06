@@ -121,6 +121,7 @@ export interface RemoteEnvelopeHost {
   invalidateRuntime(sessionId: string): void;
   markUpdated(sessionId: string): void;
   pushRuntime(meta: SessionMeta): void;
+  hydrateAntigravitySlotRuntime?(meta: SessionMeta): void;
   push: RemotePushFn;
   pushSessionInvalidate?(sessionId: string): void;
   nextRuntimeSeq(sessionId: string): { producerEpoch: number; runtimeSeq: number };
@@ -233,6 +234,9 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel', 'antigravityAccountSlot'] as const;
       if (engineChanged || keys.some((k) => k in ev.patch)) {
         remote.pushRuntime(meta);
+        if ('antigravityAccountSlot' in ev.patch) {
+          remote.hydrateAntigravitySlotRuntime?.(meta);
+        }
       }
       break;
     }

@@ -638,7 +638,8 @@ export class ChildRunner {
     });
 
     try {
-      const res = await this.sessions.prompt(childMeta.id, executionPrompt, attachments, task.effort, 'auto');
+      const dispatchEffort = task.effort !== undefined ? (childMeta.effort ?? task.effort) : undefined;
+      const res = await this.sessions.prompt(childMeta.id, executionPrompt, attachments, dispatchEffort, 'auto');
       if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && !run.preserveForRestart && res && typeof res === 'object' && res.delivered === false) {
         await this.finishTerminal(run, {
           status: 'failed',
@@ -691,7 +692,9 @@ export class ChildRunner {
 
       const st = this.sessions.statusOf(task.childSessionId);
       if (st === 'idle') {
-        const res = await this.sessions.prompt(task.childSessionId, message, attachments, task.effort, 'auto');
+        const followUpEffort =
+          task.effort !== undefined ? (this.sessions.metaOf(task.childSessionId)?.effort ?? task.effort) : undefined;
+        const res = await this.sessions.prompt(task.childSessionId, message, attachments, followUpEffort, 'auto');
         if (res && typeof res === 'object' && res.delivered === false) {
           return { ok: false, error: res.reason ?? 'Child session declined prompt' };
         }

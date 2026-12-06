@@ -681,11 +681,14 @@ export class CronService {
           // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
           this.autoTitleFirstPrompt(singleBound, task.prompt);
           this.sessions.announceUser(singleBound, task.prompt, task.attachments);
+          const boundEffort = task.effort
+            ? (this.sessions.clampAntigravityEffortForSession?.(singleBound, task.effort) ?? task.effort)
+            : undefined;
           const delivery = await this.sessions.prompt(
             singleBound,
             task.prompt,
             task.attachments,
-            task.effort || undefined,
+            boundEffort,
             undefined,
             opts.manual ? 'auto' : 'cron',
           );
@@ -714,6 +717,7 @@ export class CronService {
         workspaceId: task.workspaceId,
         title: `⏰ ${task.name}`,
         agentPreset: sanitizeCronAgentPreset({ ...task, engine: effectiveEngine, switchEngine: undefined, sessionId: undefined, sessionIds: undefined }),
+        scheduleAntigravitySlot: true,
       });
       this.current(task).lastSessionId = meta.id;
       runSessionId = meta.id;
@@ -724,7 +728,7 @@ export class CronService {
         meta.id,
         task.prompt,
         task.attachments,
-        task.effort || undefined,
+        task.effort ? (meta.effort ?? task.effort) : undefined,
         undefined,
         opts.manual ? 'auto' : 'cron',
       );
@@ -1029,11 +1033,14 @@ export class CronService {
     this.setItem(runRec, item, 'running', { startedAt: Date.now() });
     this.autoTitleFirstPrompt(item.sessionId, task.prompt);
     this.sessions.announceUser(item.sessionId, task.prompt, task.attachments);
+    const itemEffort = task.effort
+      ? (this.sessions.clampAntigravityEffortForSession?.(item.sessionId, task.effort) ?? task.effort)
+      : undefined;
     const delivery = await this.sessions.prompt(
       item.sessionId,
       task.prompt,
       task.attachments,
-      task.effort || undefined,
+      itemEffort,
       undefined,
       runRec.trigger === 'manual' ? 'auto' : 'cron',
     );

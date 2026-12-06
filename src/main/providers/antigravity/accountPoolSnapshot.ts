@@ -2,10 +2,21 @@
  * accountPoolSnapshot —— Antigravity 账号池快照投影、刷新失败/成功视图归一。
  * 从 accountPool.ts 抽出。
  */
-import type {
-  AntigravityAccountPoolSnapshot,
-  AntigravityAccountSlotId,
-  AntigravityAccountView,
+import {
+  antigravityChannelForModel,
+  antigravityModelKey,
+  antigravityModelRequiresPro,
+  antigravityQuotaLacksProChannels,
+  classifyAntigravityTier,
+  isAntigravityWeeklyOnlyFreeQuota,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountQuotaView,
+  type AntigravityAccountSlotId,
+  type AntigravityAccountTierInfo,
+  type AntigravityAccountView,
+  type AntigravityCatalogModelView,
+  type AntigravityLoginView,
+  type AntigravityQuotaChannel as KnownQuotaChannel,
 } from '@shared/antigravity';
 
 import { L } from '../../i18n';
@@ -192,4 +203,180 @@ export function buildFailedAccountView(input: {
   input.views.set(input.slot, view);
   if (kind === 'restricted') input.persist();
   return view;
+}
+
+export interface AntigravitySessionSlotResolverPool {
+  readonly activeSlot: AntigravityAccountSlotId;
+  credentialIsolated(slot: AntigravityAccountSlotId): boolean;
+  isSlotUsable(slot: AntigravityAccountSlotId): boolean;
+  hasRestrictedSlot(): boolean;
+  isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean;
+  catalogSupportForSlot(slot: AntigravityAccountSlotId, modelId: string): 'yes' | 'no' | 'unknown';
+  hasConfirmedModelSlot(modelId: string, excludeSlot?: AntigravityAccountSlotId): boolean;
+  pickBalancedSlot(options?: {
+    modelId?: string;
+    preferredSlot?: AntigravityAccountSlotId;
+    excludeSlot?: AntigravityAccountSlotId;
+    requireCatalogConfirmed?: boolean;
+    recordLease?: boolean;
+  }): AntigravityAccountSlotId | undefined;
+  pickUsableSlot(options?: {
+    excludeSlot?: AntigravityAccountSlotId;
+    modelId?: string;
+    requireCatalogConfirmed?: boolean;
+  }): AntigravityAccountSlotId | undefined;
+}
+
+/**
+ * 为会话启动解析实际绑定的 Antigravity 账号槽位：
+ * - 已显式指定 `slot`：槽可用则沿用；不可用（已删/登出/受限）且未触发 403 全池熔断时按 `modelId` 回退到可用槽；
+ * - 未显式指定 `slot`：
+ *   1. 若存在 403/ToS 受限槽（全池熔断），严禁跨槽自动路由兜底，直接沿用 `activeSlot`；
+ *   2. 活跃槽显式三态：`yes` 保留活跃槽；`no`（或额度/Pro 不足）重调度到支持槽；
+ *      `unknown` 仅在全池无其他明确 `yes` 槽时保留活跃槽，有其他健康隔离槽明确 `yes` 时优先调度过去（纯读缓存不唤醒备用槽）。
+ */
+export function hasRestrictedAntigravitySlot(
+  slots: readonly AntigravityAccountSlotId[],
+  isLoggedOut: (slot: AntigravityAccountSlotId) => boolean,
+  credentialIsolated: (slot: AntigravityAccountSlotId) => boolean,
+  isRestricted: (slot: AntigravityAccountSlotId) => boolean,
+): boolean {
+  return slots.some((s) => !isLoggedOut(s) && credentialIsolated(s) && isRestricted(s));
+}
+
+export function hasConfirmedAntigravityModelSlot(
+  slots: readonly AntigravityAccountSlotId[],
+  excludeSlot: AntigravityAccountSlotId | undefined,
+  isSlotUsable: (slot: AntigravityAccountSlotId) => boolean,
+  catalogSupport: (slot: AntigravityAccountSlotId) => 'yes' | 'no' | 'unknown',
+  isSlotModelUnavailable: (slot: AntigravityAccountSlotId) => boolean,
+): boolean {
+  return slots.some(
+    (s) =>
+      s !== excludeSlot &&
+      isSlotUsable(s) &&
+      catalogSupport(s) === 'yes' &&
+      !isSlotModelUnavailable(s),
+  );
+}
+
+/** 实时 `/usage` 明确不含 Pro 通道时，检测缓存目录是否仍残留 Pro/thirdParty 旧条目（跨重启降级 Pro→Free 时立即清旧缓存）。 */
+export function shouldInvalidateCatalogOnLiveQuota(
+  catalog:
+    | {
+        models: readonly Pick<AntigravityCatalogModelView, 'slug'>[];
+        tier?: AntigravityAccountTierInfo;
+      }
+    | undefined,
+  quota: AntigravityAccountQuotaView,
+  standaloneTier?: AntigravityAccountTierInfo,
+): boolean {
+  if (!antigravityQuotaLacksProChannels(quota)) return false;
+  if (catalog?.models.some((m) => antigravityChannelForModel(m.slug) === 'thirdParty')) return true;
+  if (!isAntigravityWeeklyOnlyFreeQuota(quota)) return false;
+  if (catalog?.models.some((m) => antigravityModelRequiresPro(m.slug))) return true;
+  const tierKind = classifyAntigravityTier(catalog?.tier ?? standaloneTier);
+  return tierKind === 'pro' || tierKind === 'ultra' || tierKind === 'enterprise';
+}
+
+export function resolveSessionAccountSlot(
+  pool: AntigravitySessionSlotResolverPool,
+  requested: AntigravityAccountSlotId | undefined,
+  rawModelId: string | undefined,
+): AntigravityAccountSlotId {
+  if (requested !== undefined && requested > 1 && !pool.credentialIsolated(requested)) {
+    throw new Error(sharedCredentialSlotText('start'));
+  }
+  const modelId = rawModelId?.trim() || undefined;
+  if (requested !== undefined) {
+    if (pool.isSlotUsable(requested)) return requested;
+    // 403/ToS 全池熔断下禁止从不可用已绑槽跨号绕过熔断
+    const fallback = pool.hasRestrictedSlot()
+      ? undefined
+      : pool.pickUsableSlot({ excludeSlot: requested, modelId });
+    if (fallback === undefined) {
+      throw new Error(
+        L(
+          `Antigravity 账号槽 ${requested} 不可用或已被移除，且没有其他可用账号`,
+          `Antigravity account slot ${requested} is unavailable or was removed, and no other usable accounts are available`,
+        ),
+      );
+    }
+    return fallback;
+  }
+  const active = pool.activeSlot;
+  // 403 / ToS 受限全池熔断：禁止在未显式绑槽启动路径借道 pickUsableSlot 跨号绕过熔断。
+  if (pool.hasRestrictedSlot()) return active;
+  const activeUsable = pool.isSlotUsable(active);
+  if (!activeUsable) {
+    return pool.pickUsableSlot({ modelId }) ?? active;
+  }
+  if (!modelId) return active;
+  const activeLacksModel = pool.isSlotModelUnavailable(active, modelId);
+  const activeSupport = pool.catalogSupportForSlot(active, modelId);
+  const activeUnknownYieldsToConfirmed =
+    !activeLacksModel && activeSupport === 'unknown' && pool.hasConfirmedModelSlot(modelId, active);
+  if (!activeLacksModel && !activeUnknownYieldsToConfirmed) return active;
+
+  const isAcceptableTarget = (candidate: AntigravityAccountSlotId): boolean => {
+    if (pool.isSlotModelUnavailable(candidate, modelId)) return false;
+    return !activeUnknownYieldsToConfirmed || pool.catalogSupportForSlot(candidate, modelId) === 'yes';
+  };
+  const balanced = pool.pickBalancedSlot({
+    modelId,
+    preferredSlot: active,
+    ...(activeUnknownYieldsToConfirmed ? { excludeSlot: active, requireCatalogConfirmed: true } : {}),
+    recordLease: false,
+  });
+  if (balanced !== undefined && isAcceptableTarget(balanced)) return balanced;
+  // 仅因当前槽目录冷态（unknown）向已实证槽让位时，若全部实证槽均在冷却/耗尽/登录中，保留健康的 active 槽，不降级路由到冷却/耗尽槽
+  if (activeUnknownYieldsToConfirmed) return active;
+  const usable = pool.pickUsableSlot({
+    excludeSlot: active,
+    modelId,
+  });
+  return usable !== undefined && isAcceptableTarget(usable) ? usable : active;
+}
+
+export function buildAccountSnapshotCatalogExtras(params: {
+  blockedAccount: boolean;
+  catalog: { models: readonly Pick<AntigravityCatalogModelView, 'slug'>[]; tier?: AntigravityAccountTierInfo } | undefined;
+  standaloneTier: AntigravityAccountTierInfo | undefined;
+  quota: AntigravityAccountQuotaView | undefined;
+  rawUsageModels: Partial<Record<KnownQuotaChannel, string[]>> | undefined;
+  rawUnavailable: ReadonlySet<string> | undefined;
+  viewError: string | undefined;
+  suppressUnconfiguredError: boolean;
+  missingCliError: string | undefined;
+  cooldownUntil: number | undefined;
+  cooldowns: Partial<Record<KnownQuotaChannel, number>> | undefined;
+  login: AntigravityLoginView | undefined;
+}): Pick<
+  AntigravityAccountPoolSnapshot['accounts'][number],
+  'error' | 'cooldownUntil' | 'cooldowns' | 'login' | 'tier' | 'catalogModels' | 'usageModels' | 'unavailableModels'
+> {
+  const tier = !params.blockedAccount ? (params.catalog?.tier ?? params.standaloneTier) : undefined;
+  const catalogModels =
+    !params.blockedAccount && params.catalog && params.catalog.models.length > 0
+      ? [...new Set(params.catalog.models.map((m) => antigravityModelKey(m.slug)).filter(Boolean))]
+      : undefined;
+  const rawUsageModels = !params.blockedAccount && params.quota ? params.rawUsageModels : undefined;
+  const usageModels: Partial<Record<KnownQuotaChannel, string[]>> | undefined =
+    rawUsageModels && Object.keys(rawUsageModels).length > 0
+      ? Object.fromEntries(Object.entries(rawUsageModels).map(([ch, list]) => [ch, [...(list ?? [])]]))
+      : undefined;
+  const rawUnavailable = !params.blockedAccount ? params.rawUnavailable : undefined;
+  const unavailableModels = rawUnavailable && rawUnavailable.size > 0 ? [...rawUnavailable] : undefined;
+  const error =
+    params.viewError && !params.suppressUnconfiguredError ? params.viewError : params.missingCliError;
+  return {
+    ...(error ? { error } : {}),
+    ...(params.cooldownUntil ? { cooldownUntil: params.cooldownUntil } : {}),
+    ...(params.cooldowns ? { cooldowns: { ...params.cooldowns } } : {}),
+    ...(params.login ? { login: { ...params.login } } : {}),
+    ...(tier ? { tier } : {}),
+    ...(catalogModels && catalogModels.length > 0 ? { catalogModels } : {}),
+    ...(usageModels && Object.keys(usageModels).length > 0 ? { usageModels } : {}),
+    ...(unavailableModels ? { unavailableModels } : {}),
+  };
 }

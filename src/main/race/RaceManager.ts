@@ -546,6 +546,7 @@ export class RaceManager implements RaceSessionHost {
       engine: spec.engine,
       cwd: spec.cwd,
       modelId: spec.modelId,
+      ...(spec.effort ? { effort: spec.effort } : {}),
       permissionMode: spec.permissionMode,
       planMode: spec.planMode,
       // 逐字段白名单：漏登记则 dsh 选手/执行者的模式静默丢失（跑成 dsh 侧默认）。
@@ -613,7 +614,10 @@ export class RaceManager implements RaceSessionHost {
       // 上面那行标记，复用同一 id 会落成两条同 id 消息。
       isRetry ? undefined : echoMessageId,
     );
-    const delivery = await this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto', undefined, undefined, undefined, commandId);
+    const effectiveEffort = effort
+      ? (this.sessions.clampAntigravityEffortForSession?.(sessionId, effort) ?? effort)
+      : effort;
+    const delivery = await this.sessions.prompt(sessionId, text, attachments, effectiveEffort, undefined, 'auto', undefined, undefined, undefined, commandId);
     // 投递期被中止（用户点停止 / 回退重置引擎 / 会话被关）时引擎**必然没跑**：
     // 必须 reject —— `runTurn` 只靠 `onTurnEnded` 或 `prompt().catch` 收尾，
     // 旧实现静默 resolve 会让两条路都不触发，阶段链永久悬挂、计时窗不关

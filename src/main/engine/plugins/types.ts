@@ -100,7 +100,12 @@ export interface EngineCliSpec {
 }
 
 export type EffortView = { efforts: string[]; defaultEffort?: string };
-export type EffortProviderHosts = { opencode: OpencodeServerHost; dsh: DshCatalogService; antigravityCatalogKey?: string };
+export type EffortProviderHosts = {
+  opencode: OpencodeServerHost;
+  dsh: DshCatalogService;
+  antigravityCatalogKey?: string;
+  antigravityCliPath?: string;
+};
 export type EngineEffortProvider = (
   modelId: string,
   hosts: EffortProviderHosts,
@@ -159,7 +164,7 @@ export interface EngineCatalogFetchContext {
   settings: AppSettings;
   userDataDir: string;
   force?: boolean;
-  slot?: AntigravityAccountSlotId;
+  slot?: AntigravityAccountSlotId | 'active';
 }
 
 export type EngineCatalogSnapshot = OmpCatalog | PiCatalogSnapshot | AntigravityCatalogSnapshot;

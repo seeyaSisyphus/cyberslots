@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
 import { ENGINE_MANIFESTS, type EngineModelCatalogSource } from '@shared/engines';
@@ -238,7 +239,7 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
     type HydratedCatalog = {
       efforts?: string[];
       defaultEffort?: string;
-      catalog?: ReadonlyArray<{ slug: string; displayName?: string }>;
+      catalog?: ReadonlyArray<{ slug: string; displayName?: string; efforts?: readonly string[]; defaultEffort?: string }>;
     };
     const hydrateFromRuntimeCatalog = async (
       fetchCat: (() => Promise<{ error?: string; models: ReadonlyArray<{ slug: string; displayName?: string }> }>) | undefined,
@@ -327,11 +328,50 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       'dsh-catalog': () => hydrateFromRuntimeCatalog(deps.dshCatalog ? () => deps.dshCatalog!.get(false) : undefined),
     };
     const source = ENGINE_MANIFESTS[meta.engine].modelCatalogSource;
+    const agySlotScope = antigravityAccountPoolSupported(meta.engine)
+      ? (meta.antigravityAccountSlot ?? 'active')
+      : undefined;
+    const agyEpochAtStart =
+      agySlotScope !== undefined && typeof deps.service.antigravityCatalogEpoch === 'function'
+        ? deps.service.antigravityCatalogEpoch(agySlotScope)
+        : undefined;
     const { efforts, defaultEffort, catalog } = await hydrators[source]();
-    if (efforts?.length) deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort);
+    // 在途水合期间若账号池已失效或会话已切槽，严禁把旧账号模型/思考档回写进目标桶
+    if (
+      agyEpochAtStart !== undefined &&
+      typeof deps.service.antigravityCatalogEpoch === 'function' &&
+      deps.service.antigravityCatalogEpoch(agySlotScope) !== agyEpochAtStart
+    ) {
+      return;
+    }
+    const latestMeta = deps.sessions.metaOf?.(meta.id);
+    if (
+      agySlotScope !== undefined &&
+      latestMeta &&
+      (latestMeta.engine !== meta.engine || latestMeta.antigravityAccountSlot !== meta.antigravityAccountSlot)
+    ) {
+      return;
+    }
     if (catalog) {
-      deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
-      deps.service.setModelFallback(meta.engine, catalog.map((m) => m.slug));
+      if (agySlotScope !== undefined) {
+        for (const m of catalog) {
+          if (m.efforts?.length) {
+            deps.service.setThinkingFallback(meta.engine, m.slug, [...m.efforts], m.defaultEffort, agySlotScope);
+          }
+        }
+        deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog), agySlotScope);
+        deps.service.setModelFallback(meta.engine, catalog.map((m) => m.slug), agySlotScope);
+      } else {
+        deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
+        deps.service.setModelFallback(meta.engine, catalog.map((m) => m.slug));
+      }
+    }
+    if (efforts?.length) {
+      if (agySlotScope !== undefined) {
+        deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort, agySlotScope);
+      } else {
+        deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort);
+      }
     }
   } catch {
     /* 目录探测失败静默（codex/claude/omp 仍有 buildRuntimeView 静态兜底） */

@@ -3,6 +3,7 @@ import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
 import type { EngineId, KimiCatalogModel } from '@shared/types';
 
 import type { ChatState } from './chatStoreTypes';
+import { antigravityMetadataModelsForSession } from './antigravityCatalogLoader';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
@@ -11,7 +12,8 @@ type GetFn = () => ChatState;
 export type ModelContextWindowSource = Pick<
   ChatState,
   'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels' | 'antigravityModels'
->;
+> &
+  Partial<Pick<ChatState, 'antigravitySlotModels' | 'antigravityActiveSlotModels'>>;
 
 /** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
  *  窗口时返回 undefined（保持原值，等引擎 usage 回推）。 */
@@ -20,17 +22,28 @@ export function contextWindowForModel(
   engine: EngineId | undefined,
   modelId: string,
   kimiCatalog?: ReadonlyArray<KimiCatalogModel>,
+  antigravityAccountSlot?: number,
 ): number | undefined {
   if (!modelId || !engine) return undefined;
   const source = engineManifest(engine)?.modelCatalogSource;
   if (!source) return undefined;
+  const agyModels = antigravityMetadataModelsForSession(
+    {
+      antigravityModels: snap.antigravityModels,
+      antigravitySlotModels: snap.antigravitySlotModels ?? {},
+      antigravityActiveSlotModels: snap.antigravityActiveSlotModels ?? [],
+    },
+    antigravityAccountSlot,
+  );
   const readers: Record<EngineModelCatalogSource, () => number | undefined> = {
     'kimi-catalog': () => kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ?? snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize,
     'omp-catalog': () => snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
     'opencode-catalog': () => snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
     'dsh-catalog': () => snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
     'pi-probe': () => snap.piModels.find((m) => m.slug === modelId)?.contextWindow,
-    'antigravity-probe': () => snap.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
+    'antigravity-probe': () =>
+      agyModels.find((m) => m.slug === modelId)?.contextWindow ??
+      snap.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
     'codex-config': () => snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow,
     'claude-aliases': () => undefined,
   };
@@ -57,7 +70,13 @@ export function syncUsageContextWindow(
   if (!usage || usage.size <= 0) return;
   const meta = s.sessions.find((m) => m.id === sessionId);
   if (!meta) return;
-  const size = contextWindowForModel(s, meta.engine, modelId, s.ui[sessionId]?.models.catalog);
+  const size = contextWindowForModel(
+    s,
+    meta.engine,
+    modelId,
+    s.ui[sessionId]?.models.catalog,
+    meta.antigravityAccountSlot,
+  );
   if (!size || size <= 0 || size === usage.size) return;
   set((state) => ({
     ui: {

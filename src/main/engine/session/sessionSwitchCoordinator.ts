@@ -130,7 +130,21 @@ export interface SwitchHost {
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
   resetSwarmOnSwitch?: (sessionId: string) => void;
   readonly agyRecovery?: Partial<
-    Pick<SessionAccountRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable' | 'slotEmail'>
+    Pick<
+      SessionAccountRecovery,
+      | 'hasSlot'
+      | 'isLoggedOut'
+      | 'isAuthBlocked'
+      | 'isSlotUsable'
+      | 'hasRestrictedSlot'
+      | 'pickBalancedSlot'
+      | 'pickUsableSlot'
+      | 'isSlotModelUnavailable'
+      | 'catalogSupportForSlot'
+      | 'hasConfirmedModelSlot'
+      | 'clampEffortForSlot'
+      | 'slotEmail'
+    >
   >;
 }
 
@@ -158,9 +172,63 @@ export class SessionSwitchCoordinator {
     if (!recovery) return { slot, changed: false };
     const removed = recovery.hasSlot ? !recovery.hasSlot(slot) : false;
     const loggedOut = recovery.isLoggedOut ? recovery.isLoggedOut(slot) : false;
-    if (!removed && !loggedOut) return { slot, changed: false };
-    const fallback = recovery.pickUsableSlot?.({ excludeSlot: slot, modelId: targetModel ?? srcMeta.modelId });
-    return fallback !== undefined ? { slot: fallback, changed: fallback !== slot } : { slot: undefined, changed: true };
+    const authBlocked = recovery.isAuthBlocked ? recovery.isAuthBlocked(slot) : false;
+    const effectiveModel = targetModel ?? srcMeta.modelId;
+    const sourceInvalid = removed || loggedOut || authBlocked;
+    const modelUnsupported =
+      !sourceInvalid &&
+      Boolean(effectiveModel) &&
+      recovery.isSlotModelUnavailable?.(slot, effectiveModel!) === true;
+    const unknownYieldsToConfirmed =
+      !sourceInvalid &&
+      !modelUnsupported &&
+      Boolean(effectiveModel) &&
+      recovery.catalogSupportForSlot?.(slot, effectiveModel!) === 'unknown' &&
+      recovery.hasConfirmedModelSlot?.(effectiveModel!, slot) === true;
+    if (!sourceInvalid && !modelUnsupported && !unknownYieldsToConfirmed) {
+      return { slot, changed: false };
+    }
+    if (modelUnsupported || unknownYieldsToConfirmed) {
+      if (recovery.hasRestrictedSlot?.() === true) return { slot, changed: false };
+      const isAcceptable = (candidate: number): boolean =>
+        candidate !== slot &&
+        recovery.isSlotModelUnavailable?.(candidate, effectiveModel!) !== true &&
+        (!unknownYieldsToConfirmed || recovery.catalogSupportForSlot?.(candidate, effectiveModel!) === 'yes');
+      const balanced = recovery.pickBalancedSlot?.({
+        modelId: effectiveModel,
+        excludeSlot: slot,
+        recordLease: false,
+        ...(unknownYieldsToConfirmed ? { requireCatalogConfirmed: true } : {}),
+      });
+      if (balanced !== undefined && isAcceptable(balanced)) {
+        return { slot: balanced, changed: true };
+      }
+      // 仅因源槽冷态（unknown）让位时，若全部实证槽在冷却/耗尽/登录中，保留源槽不降级
+      if (unknownYieldsToConfirmed) return { slot, changed: false };
+      const fallback = recovery.pickUsableSlot?.({
+        excludeSlot: slot,
+        modelId: effectiveModel,
+      });
+      if (fallback !== undefined && isAcceptable(fallback)) {
+        return { slot: fallback, changed: fallback !== slot };
+      }
+      return { slot, changed: false };
+    }
+    // 403/ToS 全池熔断下禁止已删/登出/登录失效槽跨号绕过熔断：authBlocked 保留原绑槽，已删/登出仅清绑
+    if (recovery.hasRestrictedSlot?.() === true) {
+      return authBlocked && !removed && !loggedOut ? { slot, changed: false } : { slot: undefined, changed: true };
+    }
+    const fallback = recovery.pickUsableSlot?.({ excludeSlot: slot, modelId: effectiveModel });
+    const compatibleFallback =
+      fallback !== undefined &&
+      (!effectiveModel || recovery.isSlotModelUnavailable?.(fallback, effectiveModel) !== true)
+        ? fallback
+        : undefined;
+    return compatibleFallback !== undefined
+      ? { slot: compatibleFallback, changed: compatibleFallback !== slot }
+      : authBlocked && !removed && !loggedOut
+        ? { slot, changed: false }
+        : { slot: undefined, changed: true };
   }
 
   handoverHistorySnapshot(
@@ -251,7 +319,11 @@ export class SessionSwitchCoordinator {
       });
     }
     const branchModel = branchFallback?.toModelId ?? src.meta.modelId;
-    const branchEffort = branchFallback?.toEffort ?? src.meta.effort;
+    const rawBranchEffort = branchFallback?.toEffort ?? src.meta.effort;
+    const branchEffort =
+      antigravityAccountPoolSupported(src.meta.engine) && inheritedSlot.slot !== undefined && rawBranchEffort
+        ? (this.host.agyRecovery?.clampEffortForSlot?.(inheritedSlot.slot, branchModel, rawBranchEffort) ?? rawBranchEffort)
+        : rawBranchEffort;
     const { raw: rawHistory, recovered: history } = this.handoverHistorySnapshot(sessionId, branchModel);
     const historyRecovered = history !== rawHistory;
 
@@ -804,9 +876,13 @@ export class SessionSwitchCoordinator {
     src.meta.engineSessionCwd = undefined;
     src.meta.towerRetainFromEngineSessionId = undefined;
     this.host.resetSwarmOnSwitch?.(src.meta.id);
-    if (target.engineChanged || opts?.modelId || opts?.effort !== undefined) {
+    if (target.engineChanged || opts?.modelId || opts?.effort !== undefined || inheritedSlot.changed) {
       src.meta.modelId = target.targetModel;
-      src.meta.effort = target.targetEffort;
+      const rawEffort = target.engineChanged || opts?.modelId || opts?.effort !== undefined ? target.targetEffort : src.meta.effort;
+      src.meta.effort =
+        antigravityAccountPoolSupported(engine) && src.meta.antigravityAccountSlot !== undefined && rawEffort
+          ? (this.host.agyRecovery?.clampEffortForSlot?.(src.meta.antigravityAccountSlot, src.meta.modelId, rawEffort) ?? rawEffort)
+          : rawEffort;
     }
     if (target.engineChanged || opts?.agentPreset !== undefined) {
       src.meta.agentPreset = target.targetPreset;
@@ -815,7 +891,7 @@ export class SessionSwitchCoordinator {
     src.meta.permissionMode = target.targetPermissionMode;
     if (plan.window && plan.window > 0) src.meta.contextWindow = plan.window;
     else delete src.meta.contextWindow;
-    if (target.engineChanged || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
+    if (target.engineChanged || inheritedSlot.changed || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
       this.host.runtimeSnaps.delete(src.meta.id);
       this.host.persistMetas();
       this.host.forward(src.meta.id, {
@@ -823,6 +899,7 @@ export class SessionSwitchCoordinator {
         patch: {
           engine: src.meta.engine,
           modelId: src.meta.modelId,
+          ...(inheritedSlot.changed ? { antigravityAccountSlot: src.meta.antigravityAccountSlot } : {}),
           effort: src.meta.effort,
           permissionMode: src.meta.permissionMode,
           planMode: src.meta.planMode,
@@ -961,6 +1038,10 @@ export class SessionSwitchCoordinator {
       ? estimateNativeTranscriptTokens(handoverForEncoding, engine)
       : estimateSeedTokens(seedText.length);
     const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, engine, targetModel);
+    const effectiveTargetEffort =
+      antigravityAccountPoolSupported(engine) && inheritedSlot.slot !== undefined && targetEffort
+        ? (this.host.agyRecovery?.clampEffortForSlot?.(inheritedSlot.slot, targetModel, targetEffort) ?? targetEffort)
+        : targetEffort;
     const meta: SessionMeta = {
       id,
       engine,
@@ -979,7 +1060,7 @@ export class SessionSwitchCoordinator {
       ...(pendingInject ? { nativeHandoverPending: pendingInject } : {}),
       modelId: targetModel,
       subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
-      effort: targetEffort,
+      effort: effectiveTargetEffort,
       agentPreset: targetPreset,
       permissionMode: targetPermissionMode,
       planMode: planModeSupported(engine, targetPreset) ? src.meta.planMode : false,

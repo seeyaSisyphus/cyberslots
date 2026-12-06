@@ -37,7 +37,11 @@ import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
 
-import { createChatCatalogInitActions } from './chatStoreCatalogInit';
+import { antigravityModelsForSession } from './antigravityCatalogLoader';
+import {
+  createChatCatalogInitActions,
+  syncAntigravityCliPathChanged,
+} from './chatStoreCatalogInit';
 import { createChatManageActions } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
 import { applySessionModeSwitch, createChatSessionActions } from './chatStoreSessionActions';
@@ -287,6 +291,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   ompCatalog: null,
   piModels: [],
   antigravityModels: [],
+  antigravitySlotModels: {},
+  antigravityActiveSlotModels: [],
   dshCatalog: null,
   dshCatalogLoading: false,
   engineAvailability: null,
@@ -310,6 +316,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const prev = get().settings;
     const settings = await window.cyberslots.settingsSet(patch);
     set({ settings });
+    if (prev && (prev.antigravityCliPath ?? '') !== (settings.antigravityCliPath ?? '')) {
+      syncAntigravityCliPathChanged(settings.antigravityCliPath, get, set);
+    }
     // browserUse 刚由关转开 → 立刻补拉一次受管浏览器快照（面板不必等下一次推送）。
     if (!prev?.browserUse.enabled && settings.browserUse.enabled) {
       void window.cyberslots.browserGetState().then((state) => set({ browser: state })).catch(() => undefined);
@@ -1160,7 +1169,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             ocCatalog: get().opencodeCatalog ?? null,
             dshCatalog: get().dshCatalog ?? null,
             piModels: get().piModels,
-            antigravityModels: get().antigravityModels,
+            antigravityModels: antigravityModelsForSession(get(), effortMeta.antigravityAccountSlot),
             lang: get().settings?.language ?? 'zh',
           })
         : '';
@@ -1176,7 +1185,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ompCatalog: get().ompCatalog,
       dshCatalog: get().dshCatalog,
       piModels: get().piModels,
-      antigravityModels: get().antigravityModels,
+      antigravityModels: antigravityModelsForSession(get(), effortMeta?.antigravityAccountSlot),
       ompThinking: get().ui[sessionId]?.thinking,
     });
     try {

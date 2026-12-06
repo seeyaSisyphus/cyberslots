@@ -18,6 +18,7 @@ import type {
 import {
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
+  clampAntigravityEffort,
   type AntigravityAccountSlotId,
 } from '@shared/antigravity';
 import type {
@@ -204,6 +205,8 @@ export interface AntigravityAdapterOptions {
   cwd: string;
   modelId?: string;
   effort?: string;
+  /** 生产插件路径开启：目标槽不支持请求思考档时沿阶梯向下钳制而非静默跳过。 */
+  clampUnsupportedEffort?: boolean;
   permissionMode?: PermissionMode;
   planMode?: boolean;
   resumeSessionId?: string;
@@ -1002,15 +1005,20 @@ export class AntigravityAdapter
         if (this.opts.accountSlot === undefined || this.opts.accountSlot === 1) {
           setAntigravityCatalogAuthority(this.opts.catalogKey);
         }
+        const catalogVersion = this.detectedCliVersion ?? this.initializeAgentVersion;
         rememberAntigravityCatalog(
           extracted.models,
           this.opts.catalogKey,
-          this.initializeAgentVersion ?? this.detectedCliVersion,
+          catalogVersion,
           extracted.tier,
           { skipIfUnchanged: true },
         );
       } else if (extracted.tier) {
-        rememberAntigravityCatalogTier(this.opts.catalogKey, extracted.tier);
+        rememberAntigravityCatalogTier(
+          this.opts.catalogKey,
+          extracted.tier,
+          this.detectedCliVersion ?? this.initializeAgentVersion,
+        );
       }
     }
     if (!deferModelAnnounce) {
@@ -1382,15 +1390,33 @@ export class AntigravityAdapter
   private async applyEffort(effort: string): Promise<void> {
     const option = this.core.findConfigOption('thought_level');
     const available = configValues(option);
+    const current = typeof option?.currentValue === 'string' ? option.currentValue : undefined;
+    let targetEffort = effort;
     if (!option || !available.includes(effort)) {
-      log.debug('engine.antigravity', 'thought_level unavailable; effort skipped', { effort, available, model: this.model });
-      return;
+      if (option && this.opts.clampUnsupportedEffort && available.length > 0) {
+        const clamped = clampAntigravityEffort(effort, available, current);
+        if (!clamped || !available.includes(clamped)) {
+          log.debug('engine.antigravity', 'thought_level unavailable; effort skipped', { effort, available, model: this.model });
+          return;
+        }
+        log.debug('engine.antigravity', 'thought_level clamped to slot-supported effort', {
+          requested: effort,
+          clamped,
+          available,
+          model: this.model,
+        });
+        targetEffort = clamped;
+        if (current === targetEffort) return;
+      } else {
+        log.debug('engine.antigravity', 'thought_level unavailable; effort skipped', { effort, available, model: this.model });
+        return;
+      }
     }
     try {
       const response = await this.connection().setSessionConfigOption({
         sessionId: this.sessionId,
         configId: 'thought_level',
-        value: effort,
+        value: targetEffort,
       });
       this.core.setConfigOptions(response.configOptions);
       this.announceThinking();

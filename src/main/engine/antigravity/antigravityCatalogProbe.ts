@@ -11,6 +11,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { sleep } from '../../util/async';
 import { withDeadline } from '../../util/async';
+import { parseCliSemverToken } from '../cliVersionProbe';
 import { compatAudit } from '../compatAudit';
 import {
   createAntigravityAcpProcess,
@@ -22,6 +23,7 @@ import { configOption, configValues } from '../acp/acpWire';
 import {
   antigravityCatalogViews,
   getAntigravityCatalog,
+  onAntigravityCatalogForgotten,
   rememberAntigravityCatalog,
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
@@ -68,6 +70,52 @@ const failedAt = new Map<string, number>();
 /** 每个 catalogKey 各自的代数：只有**同一目录**的更新探测才能让旧探测的迟到
  *  结果失效；槽 2 的探测绝不能把槽 1 的并发结果当成过期丢弃。 */
 const generations = new Map<string, number>();
+
+function invalidateProbeKey(cliIdentity: string): void {
+  generations.set(cliIdentity, (generations.get(cliIdentity) ?? 0) + 1);
+  failedAt.delete(cliIdentity);
+  const inflightPrefix = `${cliIdentity}|`;
+  for (const key of [...inflight.keys()]) {
+    if (key.startsWith(inflightPrefix)) inflight.delete(key);
+  }
+}
+
+/** 作废指定目录键（省略则作废全部键）的在途探针与失败冷却，防重登/降级/CLI 升级后旧结果回灌或卡 60s 冷却。 */
+export function invalidateAntigravityCatalogProbe(cliIdentity?: string): void {
+  if (cliIdentity !== undefined) {
+    invalidateProbeKey(cliIdentity);
+    return;
+  }
+  const allKeys = new Set<string>([...generations.keys(), ...failedAt.keys()]);
+  for (const key of inflight.keys()) {
+    const idx = key.indexOf('|');
+    if (idx > 0) allKeys.add(key.slice(0, idx));
+  }
+  for (const key of allKeys) {
+    generations.set(key, (generations.get(key) ?? 0) + 1);
+  }
+  failedAt.clear();
+  inflight.clear();
+}
+
+onAntigravityCatalogForgotten(({ cliIdentity, cliPrefix, validSlots }) => {
+  if (cliIdentity !== undefined) {
+    invalidateProbeKey(cliIdentity);
+    return;
+  }
+  if (cliPrefix && validSlots) {
+    const allKeys = new Set<string>([...generations.keys(), ...failedAt.keys()]);
+    for (const key of inflight.keys()) {
+      const idx = key.indexOf('|');
+      if (idx > 0) allKeys.add(key.slice(0, idx));
+    }
+    for (const key of allKeys) {
+      if (!key.startsWith(cliPrefix)) continue;
+      const slot = Number(key.slice(cliPrefix.length));
+      if (Number.isInteger(slot) && !validSlots.has(slot)) invalidateProbeKey(key);
+    }
+  }
+});
 
 function cached(cliIdentity: string): AntigravityCatalogProbeResult {
   return { ok: true, models: getAntigravityCatalog(cliIdentity)?.models.length ?? 0, skipped: 'cached', cliIdentity };
@@ -244,7 +292,9 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
   if (!options.account || options.account.slot === 1) {
     setAntigravityCatalogAuthority(cliIdentity);
   }
-  if (!options.force && getAntigravityCatalog(cliIdentity, knownVersion)) return Promise.resolve(cached(cliIdentity));
+  if (!options.force && (getAntigravityCatalog(cliIdentity, knownVersion)?.models.length ?? 0) > 0) {
+    return Promise.resolve(cached(cliIdentity));
+  }
   const failed = failedAt.get(cliIdentity);
   if (!options.force && failed && Date.now() - failed < FAIL_TTL_MS) {
     return Promise.resolve({ ok: false, models: 0, error: 'Antigravity catalog probe recently failed', skipped: 'cooldown', cliIdentity });
@@ -278,7 +328,10 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
         clientInfo: { name: 'CyberSlots', version: '0.1.0' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }), 'initialize');
-      const initVersion = str(initResult?.agentInfo?.version) ?? knownVersion;
+      const rawAgentVersion = str(initResult?.agentInfo?.version);
+      const initVersion =
+        knownVersion ??
+        (rawAgentVersion ? parseCliSemverToken(rawAgentVersion) ?? rawAgentVersion : undefined);
       const session = await deadline(acpProcess.connection.newSession({ cwd: options.cwd ?? process.cwd(), mcpServers: [] }), 'session/new');
       // 模型身份取 configOptions.model 的 canonical 基名；availableModels 是
       // 「基名 × 深度」矩阵：一旦矩阵已带 variant 后缀（agy 1.5.x 常态），直接从中提取
@@ -327,7 +380,7 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
       });
       if (generations.get(cliIdentity) === currentGeneration) {
         if (models.length > 0 || !getAntigravityCatalog(cliIdentity)) {
-          rememberAntigravityCatalog(models, cliIdentity, initVersion, tier);
+          rememberAntigravityCatalog(models, cliIdentity, initVersion, tier, { skipIfUnchanged: true });
         }
         failedAt.delete(cliIdentity);
       }
@@ -361,16 +414,20 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
   return promise;
 }
 
-export function antigravityCatalogSnapshotFromProbe(result: AntigravityCatalogProbeResult): {
+export function antigravityCatalogSnapshotFromProbe(
+  result: AntigravityCatalogProbeResult,
+  expectedCliVersion?: string,
+): {
   models: ReturnType<typeof antigravityCatalogViews>;
   cliIdentity?: string;
   revision?: number;
   error?: string;
 } {
   const cliIdentity = result.cliIdentity;
-  const catalog = cliIdentity ? getAntigravityCatalog(cliIdentity) : undefined;
+  const catalog = cliIdentity ? getAntigravityCatalog(cliIdentity, expectedCliVersion) : undefined;
   return {
-    models: antigravityCatalogViews(cliIdentity),
+    // 契约 477：无 cliIdentity 的失败结果严禁回落全局 authority，必须返回空列表。
+    models: catalog ? catalog.models : [],
     ...(cliIdentity ? { cliIdentity } : {}),
     ...(catalog ? { revision: catalog.revision } : {}),
     ...(result.ok ? {} : { error: result.error }),

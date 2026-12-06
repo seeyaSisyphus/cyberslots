@@ -1,3 +1,5 @@
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import { antigravityPoolCatalogSignature } from '@shared/antigravityPoolCache';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
 import { mergeSessionListTitles } from '@shared/remote';
@@ -6,7 +8,11 @@ import type { QueuedMessage } from '@shared/types';
 
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
-import { loadAntigravityCatalogAction } from './antigravityCatalogLoader';
+import {
+  invalidateAntigravityCatalog,
+  listInflightAntigravityCatalogTargets,
+  loadAntigravityCatalogAction,
+} from './antigravityCatalogLoader';
 import {
   applyRaceResultPatched,
   applySessionMessagesTruncated,
@@ -38,6 +44,79 @@ import { pathKey, sessionProjectKey } from '../workspaceContext';
  *  即可看到新模型」，60s 节流足够新，又不至于每次展开都卡主进程。 */
 const ENGINE_CONFIGS_LAZY_TTL = 60_000;
 
+/** 清理受 Antigravity 同槽重登/降级/CLI 变更影响的桌面端会话运行时模型与思考档，防止旧 Pro 列表覆盖新目录。 */
+function clearAntigravitySessionUiRuntime(
+  state: ChatState,
+  opts: { all?: boolean; slots?: ReadonlySet<number>; active?: boolean },
+): ChatState['ui'] | undefined {
+  let nextUi: ChatState['ui'] | undefined;
+  for (const meta of state.sessions) {
+    if (!antigravityAccountPoolSupported(meta.engine)) continue;
+    const bound = meta.antigravityAccountSlot;
+    const match =
+      opts.all === true ||
+      (bound === undefined ? opts.active === true : opts.slots?.has(bound) === true);
+    if (!match) continue;
+    const prevUi = state.ui[meta.id];
+    if (!prevUi || (prevUi.models.available.length === 0 && prevUi.thinking === undefined)) continue;
+    if (!nextUi) nextUi = { ...state.ui };
+    nextUi[meta.id] = {
+      ...prevUi,
+      models: { ...prevUi.models, available: [] },
+      thinking: undefined,
+    };
+  }
+  return nextUi;
+}
+
+/** 全量清理 Antigravity 目录缓存与会话运行时模型，并返回按在途/既有/当前会话重拉的收口函数。 */
+function resetAllAntigravityCatalogs(get: ChatGetFn, set: ChatSetFn): () => void {
+  const inflightBefore = listInflightAntigravityCatalogTargets();
+  const prev = get();
+  const shouldReloadPool = prev.antigravityModels.length > 0 || inflightBefore.pool;
+  const clearedUi = clearAntigravitySessionUiRuntime(prev, { all: true });
+  invalidateAntigravityCatalog({ pool: true, active: true, allSlots: true });
+  set({
+    antigravityModels: [],
+    antigravitySlotModels: {},
+    antigravityActiveSlotModels: [],
+    ...(clearedUi ? { ui: clearedUi } : {}),
+  });
+  return () => {
+    const st = get();
+    if (shouldReloadPool) void st.loadAntigravityCatalog(false);
+    let activeTarget: number | 'active' | undefined;
+    const activeMeta = st.activeSessionId
+      ? st.sessions.find((m) => m.id === st.activeSessionId)
+      : undefined;
+    if (activeMeta && antigravityAccountPoolSupported(activeMeta.engine)) {
+      activeTarget = activeMeta.antigravityAccountSlot ?? 'active';
+      void st.loadAntigravityCatalog(false, activeTarget);
+    }
+    if (inflightBefore.active && activeTarget !== 'active') {
+      void st.loadAntigravityCatalog(false, 'active');
+    }
+    for (const slot of inflightBefore.slots) {
+      if (slot !== activeTarget) void st.loadAntigravityCatalog(false, slot);
+    }
+  };
+}
+
+let lastHandledAgyCliPath: string | undefined;
+
+/** 去重处理 `antigravityCliPath` 变更（`onSettingsChanged` 与 `saveSettings` 谁先到谁执行一次，防止双重作废自取消）。 */
+export function syncAntigravityCliPathChanged(
+  nextCliPath: string | undefined,
+  get: ChatGetFn,
+  set: ChatSetFn,
+): void {
+  const normalized = nextCliPath ?? '';
+  if (lastHandledAgyCliPath !== undefined && lastHandledAgyCliPath === normalized) return;
+  lastHandledAgyCliPath = normalized;
+  const reload = resetAllAntigravityCatalogs(get, set);
+  reload();
+}
+
 let unsubscribe: (() => void) | undefined;
 let unsubscribeCompat: (() => void) | undefined;
 let unsubscribeCliUpdateDoneCompat: (() => void) | undefined;
@@ -66,6 +145,13 @@ let subagentApplyUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
 let raceResultPatchedUnsubscribe: (() => void) | undefined;
+let antigravityAccountsUnsubscribe: (() => void) | undefined;
+let lastAgyPoolSig = '';
+let lastAgyActiveSlot: number | undefined;
+let lastAgySlotSigs = new Map<number, string>();
+let lastAgySlotEmails = new Map<number, string>();
+let lastAgySlotTiers = new Map<number, string>();
+let lastAgySlotModels = new Map<number, readonly string[]>();
 
 export type ChatCatalogInitActions = Pick<
   ChatState,
@@ -430,9 +516,17 @@ export function createChatCatalogInitActions(
       // 应用随事件带来的全量设置。此前渲染层只在初始化 / 自身写入时刷新，桌面拿着
       // 旧快照下次写设置（如引擎默认卡片）会把手机端刚改的 engineDefaults 覆盖回去。
       settingsChangedUnsubscribe?.();
+      lastHandledAgyCliPath = settings.antigravityCliPath ?? '';
       settingsChangedUnsubscribe = window.cyberslots.onSettingsChanged((next) => {
         if (!next) return;
+        const prevCliPath = get().settings?.antigravityCliPath;
+        if (lastHandledAgyCliPath === undefined && prevCliPath !== undefined) {
+          lastHandledAgyCliPath = prevCliPath;
+        }
         set({ settings: next });
+        if (lastHandledAgyCliPath !== undefined && lastHandledAgyCliPath !== (next.antigravityCliPath ?? '')) {
+          syncAntigravityCliPathChanged(next.antigravityCliPath, get, set);
+        }
       });
       // 子代理配置生效进度（主进程：codex 挂起引擎、opencode/kimi 重启 server）。
       subagentApplyUnsubscribe?.();
@@ -520,16 +614,24 @@ export function createChatCatalogInitActions(
         loginEnvUnsubscribe?.();
         loginEnvUnsubscribe = window.cyberslots.onDarwinLoginEnvReady((result) => {
           if (!result.applied) return;
+          const reloadAntigravity = resetAllAntigravityCatalogs(get, set);
           void get().refreshEngineConfigs(true).then(() => {
             if (get().engineAvailability?.omp) void get().loadOmpCatalog();
             if (get().engineAvailability?.opencode) void get().loadOpencodeCatalog();
             if (get().engineAvailability?.dsh) void get().loadDshCatalog();
+            if (get().engineAvailability?.antigravity) reloadAntigravity();
           }).catch(() => undefined);
           refreshVersions(true);
         });
         unsubscribeCliUpdateDoneCompat?.();
         if (typeof window.cyberslots.onEngineCliUpdateDone === 'function') {
-          unsubscribeCliUpdateDoneCompat = window.cyberslots.onEngineCliUpdateDone(() => refreshVersions(true));
+          unsubscribeCliUpdateDoneCompat = window.cyberslots.onEngineCliUpdateDone((result) => {
+            refreshVersions(true);
+            if (!result || antigravityAccountPoolSupported(result.engine)) {
+              const reloadAntigravity = resetAllAntigravityCatalogs(get, set);
+              reloadAntigravity();
+            }
+          });
         }
       }
       // 受管浏览器：订阅主进程全量推送；开关开着时补拉一次初始快照。
@@ -724,6 +826,216 @@ export function createChatCatalogInitActions(
       webPermissionAskUnsubscribe = window.cyberslots.onWebPermissionAsk((ask) => {
         useWebPermissionStore.getState().setPending(ask);
       });
+      // Antigravity 账号池全局更新监听：切默认槽/删槽/登出/重登/权益变化时按代次失效对应单槽与池级总集，
+      // 避免设置页未挂载或手机端改号时桌面端残留陈旧目录。
+      antigravityAccountsUnsubscribe?.();
+      lastAgyPoolSig = '';
+      lastAgyActiveSlot = undefined;
+      lastAgySlotSigs = new Map();
+      lastAgySlotEmails = new Map();
+      lastAgySlotTiers = new Map();
+      lastAgySlotModels = new Map();
+      if (typeof window.cyberslots.onAntigravityAccountsUpdated === 'function') {
+        antigravityAccountsUnsubscribe = window.cyberslots.onAntigravityAccountsUpdated((snapshot) => {
+          const isHealthyAccount = (
+            acc: (typeof snapshot.accounts)[number] | undefined,
+          ): boolean =>
+            Boolean(
+              acc &&
+              acc.configured !== false &&
+              acc.status !== 'auth-required' &&
+              acc.status !== 'restricted' &&
+              acc.status !== 'unverified',
+            );
+          const nextPoolSig = antigravityPoolCatalogSignature(snapshot);
+          const accountBySlot = new Map(snapshot.accounts.map((acc) => [acc.slot, acc]));
+          const nextSlotSigs = new Map<number, string>();
+          const nextSlotEmails = new Map<number, string>();
+          const nextSlotTiers = new Map<number, string>();
+          const nextSlotModels = new Map<number, readonly string[]>();
+          for (const acc of snapshot.accounts) {
+            const health = acc.status === 'unknown' || acc.status === 'ready' ? 'ok' : acc.status;
+            nextSlotSigs.set(
+              acc.slot,
+              `${acc.configured ? 1 : 0}:${health}:${acc.email ?? ''}:${acc.tier?.id ?? ''}:${(acc.catalogModels ?? []).join(',')}`,
+            );
+            if (acc.email) nextSlotEmails.set(acc.slot, acc.email);
+            if (acc.tier?.id) nextSlotTiers.set(acc.slot, acc.tier.id);
+            if (acc.catalogModels?.length) nextSlotModels.set(acc.slot, acc.catalogModels);
+          }
+          const isFirst = lastAgyPoolSig === '';
+          const poolSigChanged = !isFirst && lastAgyPoolSig !== nextPoolSig;
+          const activeChanged = !isFirst && lastAgyActiveSlot !== snapshot.activeSlot;
+          const changedSlots: number[] = [];
+          const staleContentSlots = new Set<number>();
+          const invalidatedAll = snapshot.invalidatedCatalogScopes === 'all';
+          const explicitInvalidatedSlots = new Set<number>();
+          let explicitActiveInvalidated = false;
+          if (Array.isArray(snapshot.invalidatedCatalogScopes)) {
+            for (const scope of snapshot.invalidatedCatalogScopes) {
+              if (scope === 'active') {
+                explicitActiveInvalidated = true;
+              } else {
+                explicitInvalidatedSlots.add(scope);
+                staleContentSlots.add(scope);
+                if (scope === snapshot.activeSlot) explicitActiveInvalidated = true;
+              }
+            }
+          }
+          const hasAuthoritativeInvalidation =
+            invalidatedAll || explicitActiveInvalidated || explicitInvalidatedSlots.size > 0;
+          if (!isFirst) {
+            for (const slot of new Set([...lastAgySlotSigs.keys(), ...nextSlotSigs.keys()])) {
+              if (lastAgySlotSigs.get(slot) !== nextSlotSigs.get(slot)) changedSlots.push(slot);
+            }
+            for (const slot of new Set([...lastAgySlotEmails.keys(), ...nextSlotEmails.keys()])) {
+              const prevEmail = lastAgySlotEmails.get(slot);
+              const nextEmail = nextSlotEmails.get(slot);
+              if (prevEmail && nextEmail !== prevEmail) staleContentSlots.add(slot);
+            }
+            for (const slot of new Set([...lastAgySlotTiers.keys(), ...nextSlotTiers.keys()])) {
+              const prevTier = lastAgySlotTiers.get(slot);
+              const nextTier = nextSlotTiers.get(slot);
+              if (prevTier && nextTier !== prevTier) staleContentSlots.add(slot);
+            }
+            for (const [slot, prevModels] of lastAgySlotModels) {
+              const nextModels = nextSlotModels.get(slot);
+              if (
+                !nextModels ||
+                prevModels.length !== nextModels.length ||
+                prevModels.some((slug, idx) => nextModels[idx] !== slug)
+              ) {
+                staleContentSlots.add(slot);
+              }
+            }
+          }
+          lastAgyPoolSig = nextPoolSig;
+          lastAgyActiveSlot = snapshot.activeSlot;
+          lastAgySlotSigs = nextSlotSigs;
+          lastAgySlotEmails = nextSlotEmails;
+          lastAgySlotTiers = nextSlotTiers;
+          lastAgySlotModels = nextSlotModels;
+
+          const before = get();
+          const cliMissing = snapshot.cliMissing === true;
+          const activeAcc = accountBySlot.get(snapshot.activeSlot);
+          const clearActive =
+            cliMissing ||
+            invalidatedAll ||
+            activeChanged ||
+            explicitActiveInvalidated ||
+            !isHealthyAccount(activeAcc) ||
+            staleContentSlots.has(snapshot.activeSlot);
+          const invalidatedUiSlots = new Set<number>(staleContentSlots);
+          for (const meta of before.sessions) {
+            if (!antigravityAccountPoolSupported(meta.engine) || meta.antigravityAccountSlot === undefined) continue;
+            if (!isHealthyAccount(accountBySlot.get(meta.antigravityAccountSlot))) {
+              invalidatedUiSlots.add(meta.antigravityAccountSlot);
+            }
+          }
+          const clearedUi = clearAntigravitySessionUiRuntime(
+            before,
+            cliMissing || invalidatedAll ? { all: true } : { slots: invalidatedUiSlots, active: clearActive },
+          );
+          const hadCachedCatalog =
+            before.antigravityModels.length > 0 ||
+            before.antigravityActiveSlotModels.length > 0 ||
+            Object.keys(before.antigravitySlotModels).length > 0;
+          if (isFirst && !hadCachedCatalog && !clearedUi && !hasAuthoritativeInvalidation) return;
+          if (!isFirst && !poolSigChanged && !clearedUi && !hasAuthoritativeInvalidation) return;
+
+          const inflightBefore = listInflightAntigravityCatalogTargets();
+          // 立即清理 CLI 缺失 / 全局作废 / 全池无健康槽 / 登出 / 受限 / 换人 / 降级槽在 Zustand 与会话运行时中的残留模型
+          const hasAnyHealthy = !cliMissing && snapshot.accounts.some(isHealthyAccount);
+          const clearPool = (!hasAnyHealthy || invalidatedAll) && before.antigravityModels.length > 0;
+          const prunedSlotModels = { ...before.antigravitySlotModels };
+          let slotModelsChanged = false;
+          for (const rawKey of Object.keys(prunedSlotModels)) {
+            const slotNum = Number(rawKey);
+            const acc = accountBySlot.get(slotNum);
+            if (cliMissing || invalidatedAll || !isHealthyAccount(acc) || staleContentSlots.has(slotNum)) {
+              delete prunedSlotModels[slotNum];
+              slotModelsChanged = true;
+            }
+          }
+          if (
+            clearPool ||
+            slotModelsChanged ||
+            (clearActive && before.antigravityActiveSlotModels.length > 0) ||
+            clearedUi
+          ) {
+            set({
+              ...(clearPool ? { antigravityModels: [] } : {}),
+              ...(slotModelsChanged ? { antigravitySlotModels: prunedSlotModels } : {}),
+              ...(clearActive && before.antigravityActiveSlotModels.length > 0
+                ? { antigravityActiveSlotModels: [] }
+                : {}),
+              ...(clearedUi ? { ui: clearedUi } : {}),
+            });
+          }
+
+          const affectedSlots = new Set<number>([...changedSlots, ...explicitInvalidatedSlots]);
+          const invalidatedActive =
+            isFirst ||
+            cliMissing ||
+            invalidatedAll ||
+            activeChanged ||
+            explicitActiveInvalidated ||
+            affectedSlots.has(snapshot.activeSlot);
+          if (isFirst || cliMissing || invalidatedAll) {
+            invalidateAntigravityCatalog({ pool: true, active: true, allSlots: true });
+          } else {
+            invalidateAntigravityCatalog({
+              pool: true,
+              active: invalidatedActive,
+              slots: [...affectedSlots],
+            });
+          }
+
+          // 若当前活跃会话或此前有在途加载的目标仍健康且刚被失效，立即重拉（冷探测落地会秒命主进程内存缓存，避免自取消卡空）
+          if (cliMissing) return;
+          const st = get();
+          if (
+            hasAnyHealthy &&
+            (inflightBefore.pool ||
+              (before.antigravityModels.length > 0 && (isFirst || poolSigChanged || hasAuthoritativeInvalidation)))
+          ) {
+            void st.loadAntigravityCatalog(false);
+          }
+          let reloadedTarget: number | 'active' | undefined;
+          const activeMeta = st.activeSessionId
+            ? st.sessions.find((m) => m.id === st.activeSessionId)
+            : undefined;
+          if (activeMeta && antigravityAccountPoolSupported(activeMeta.engine)) {
+            const slot = activeMeta.antigravityAccountSlot;
+            const targetAcc = accountBySlot.get(slot ?? snapshot.activeSlot);
+            const shouldRefresh =
+              isHealthyAccount(targetAcc) &&
+              (isFirst ||
+                invalidatedAll ||
+                (slot !== undefined ? affectedSlots.has(slot) : invalidatedActive));
+            if (shouldRefresh) {
+              reloadedTarget = slot ?? 'active';
+              void st.loadAntigravityCatalog(false, reloadedTarget);
+            }
+          }
+          if (
+            inflightBefore.active &&
+            invalidatedActive &&
+            reloadedTarget !== 'active' &&
+            isHealthyAccount(activeAcc)
+          ) {
+            void st.loadAntigravityCatalog(false, 'active');
+          }
+          for (const slot of inflightBefore.slots) {
+            if (slot === reloadedTarget) continue;
+            if (!isFirst && !invalidatedAll && !affectedSlots.has(slot)) continue;
+            if (isHealthyAccount(accountBySlot.get(slot))) {
+              void st.loadAntigravityCatalog(false, slot);
+            }
+          }
+        });
+      }
     },
   };
 }

@@ -6,6 +6,7 @@ import {
   ANTIGRAVITY_QUOTA_TTL_MS,
   antigravityAccountAvailableChannels,
   antigravityAccountChannelBadge,
+  antigravityAccountModelBlockReason,
   antigravityChannelBadgeWindows,
   antigravityAccountPoolToOmpQuota,
   antigravityAccountQuotaSummary,
@@ -36,6 +37,7 @@ import {
   antigravitySessionInspectOptions,
   antigravitySessionSwitchOptions,
   antigravityUsageAccountErrors,
+  antigravityUsageModelsInclude,
   antigravityUsageModuleVisible,
   antigravityVisibleAccounts,
   classifyAntigravityTier,
@@ -2225,6 +2227,8 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
     expect(classifyAntigravityTier({ id: 'g1_pro_tier' })).toBe('pro');
     expect(classifyAntigravityTier({ id: 'standard-tier', name: 'Gemini Code Assist Standard' })).toBe('pro');
     expect(classifyAntigravityTier({ name: 'Google AI Pro Free Trial' })).toBe('pro');
+    expect(classifyAntigravityTier({ id: 'pro-tier-free-trial' })).toBe('pro');
+    expect(classifyAntigravityTier({ id: 'free-trial-pro' })).toBe('pro');
     expect(classifyAntigravityTier({ id: 'free-tier', name: 'Google AI Free' })).toBe('free');
     expect(classifyAntigravityTier({ id: 'free_tier' })).toBe('free');
     // id 优先于展示名，且裸 Free Trial / Plus Free Trial 不得误判为 Pro
@@ -2265,5 +2269,101 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
     expect(formatAntigravityAccountLabel(1)).toBe('#1');
     expect(formatAntigravityAccountLabel(9, '   ')).toBe('#9');
     expect(formatAntigravityAccountLabel(3, ' user@example.com ')).toBe('#3 (user@example.com)');
+  });
+
+  it('实时 /usage Pro 通道压过滞后 free-tier，且 usageModels 兼容括号修饰词（Thinking / Preview）', () => {
+    const proQuota = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+      ],
+    };
+    // 实时 /usage 已含 thirdParty 通道：即使缓存了滞后 free-tier，也不因 tierIsFree 拦截 Pro 模型
+    expect(
+      antigravityAccountModelBlockReason({
+        modelId: 'claude-opus-4-6',
+        tier: { id: 'free-tier' },
+        quota: proQuota,
+      }),
+    ).toBeUndefined();
+    // 实测目录缺少某模型但实时 /usage 坐实有 Pro 时，原因归类为 model-unsupported 而非 pro-missing
+    expect(
+      antigravityAccountModelBlockReason({
+        modelId: 'claude-opus-4-6',
+        tier: { id: 'free-tier' },
+        quota: proQuota,
+        catalogModels: ['gemini-4-hydrogen'],
+      }),
+    ).toBe('model-unsupported');
+    // /usage 描述带括号修饰词 (Thinking)/(Preview) 正常命中
+    expect(
+      antigravityUsageModelsInclude(
+        {
+          thirdParty: ['Claude Opus 4.6 (Thinking)'],
+          gemini: ['Gemini 4 Pro (Preview)'],
+        },
+        'thirdParty',
+        'claude-opus-4-6',
+      ),
+    ).toBe(true);
+    expect(
+      antigravityUsageModelsInclude(
+        { gemini: ['Gemini 4 Pro (Preview)'] },
+        'gemini',
+        'gemini-4-pro',
+      ),
+    ).toBe(true);
+    // 跨变体负例：严禁单向子集误把低配/基础名匹配到高阶变体或不同小版本
+    expect(
+      antigravityUsageModelsInclude(
+        { gemini: ['Gemini Pro Orchestrator'] },
+        'gemini',
+        'gemini-pro-orchestrator-neon',
+      ),
+    ).toBe(false);
+    expect(
+      antigravityUsageModelsInclude(
+        { gemini: ['Gemini 3 Flash'] },
+        'gemini',
+        'gemini-3-flash-lite',
+      ),
+    ).toBe(false);
+    expect(
+      antigravityUsageModelsInclude(
+        { gemini: ['Gemini 3 Flash'] },
+        'gemini',
+        'gemini-3-5-flash',
+      ),
+    ).toBe(false);
+    expect(
+      antigravityUsageModelsInclude(
+        { gemini: ['Gemini 3 Pro'] },
+        'gemini',
+        'gemini-3-1-pro',
+      ),
+    ).toBe(false);
+    expect(
+      antigravityUsageModelsInclude(
+        { thirdParty: ['Claude 4 Sonnet'] },
+        'thirdParty',
+        'claude-4-5-sonnet',
+      ),
+    ).toBe(false);
+    // 合法前缀省略（Orchestrator (Neon) ↔ gemini-pro-orchestrator-neon）与尾置档位（GPT-OSS 120B ↔ gpt-oss-120b-medium）仍命中
+    expect(
+      antigravityUsageModelsInclude(
+        { gemini: ['Orchestrator (Neon)'] },
+        'gemini',
+        'gemini-pro-orchestrator-neon',
+      ),
+    ).toBe(true);
+    expect(
+      antigravityUsageModelsInclude(
+        { thirdParty: ['GPT-OSS 120B'] },
+        'thirdParty',
+        'gpt-oss-120b-medium',
+      ),
+    ).toBe(true);
   });
 });

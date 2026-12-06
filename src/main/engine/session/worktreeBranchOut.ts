@@ -93,7 +93,7 @@ export interface WorktreeBranchOutHost {
     targetModel?: string,
   ) => { slot: SessionMeta['antigravityAccountSlot']; changed: boolean };
   inheritedBranchTitle: (meta: SessionMeta) => string;
-  agyRecovery?: Partial<Pick<SessionAccountRecovery, 'isSlotModelUnavailable'>>;
+  agyRecovery?: Partial<Pick<SessionAccountRecovery, 'isSlotModelUnavailable' | 'clampEffortForSlot'>>;
   resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
   persistMetas: () => void;
   notifyMetasChanged: () => void;
@@ -385,7 +385,11 @@ async function prepareBranchHandover(
     });
   }
   const branchModel = branchFallback?.toModelId ?? src.meta.modelId;
-  const branchEffort = branchFallback?.toEffort ?? src.meta.effort;
+  const rawBranchEffort = branchFallback?.toEffort ?? src.meta.effort;
+  const branchEffort =
+    antigravityAccountPoolSupported(engine) && inheritedSlot.slot !== undefined && rawBranchEffort
+      ? (host.agyRecovery?.clampEffortForSlot?.(inheritedSlot.slot, branchModel, rawBranchEffort) ?? rawBranchEffort)
+      : rawBranchEffort;
 
   const rawHistory = freezeTurnModelSnapshots(host.getMessages(src.meta.id), branchModel);
   const history = recoverInterruptedMessages(rawHistory, { mode: 'handover' });

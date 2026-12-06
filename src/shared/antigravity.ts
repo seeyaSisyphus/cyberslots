@@ -92,17 +92,49 @@ export function antigravityModelKey(modelId: string): string {
   return match?.[1] ?? base;
 }
 
+const ANTIGRAVITY_USAGE_IGNORED_TOKENS = new Set([
+  'thinking',
+  'preview',
+  'experimental',
+  'beta',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+const ANTIGRAVITY_USAGE_OPTIONAL_PREFIX_TOKENS = new Set([
+  'gemini',
+  'pro',
+  'claude',
+  'gpt',
+  'anthropic',
+  'google',
+  'openai',
+]);
+
 function normalizedModelTokens(value: string): string[] {
   return value
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .split(/\s+/)
-    .filter(Boolean);
+    .filter((tok) => tok.length > 0 && !ANTIGRAVITY_USAGE_IGNORED_TOKENS.has(tok));
 }
 
-function usageEntryMatchesTokens(entryTokens: readonly string[], targetSet: ReadonlySet<string>): boolean {
-  return entryTokens.length >= 2 && entryTokens.every((tok) => targetSet.has(tok));
+function usageEntryMatchesTokens(entryTokens: readonly string[], targetTokens: readonly string[]): boolean {
+  if (entryTokens.length < 2) return false;
+  const entrySet = new Set(entryTokens);
+  const targetSet = new Set(targetTokens);
+  const firstMatchIdx = targetTokens.findIndex((tok) => entrySet.has(tok));
+  return (
+    entryTokens.every((tok) => targetSet.has(tok)) &&
+    targetTokens.every(
+      (tok, idx) => entrySet.has(tok) || (idx < firstMatchIdx && ANTIGRAVITY_USAGE_OPTIONAL_PREFIX_TOKENS.has(tok)),
+    )
+  );
 }
 
 /** 零硬编码：用词元比对判断 `/usage` 某通道的模型清单是否已明确列出目标模型（支持传 `modelDisplayName` 兜底如 `Orchestrator (Carbon)` ↔ `gemini-pro-orchestrator`）。 */
@@ -112,22 +144,16 @@ export function antigravityUsageModelsInclude(
   modelId: string | undefined,
   modelDisplayName?: string,
 ): boolean {
-  if (!groupModels || channel === 'unknown' || !modelId) return false;
-  const list = groupModels[channel];
-  if (!list || list.length === 0) return false;
-  const targetSets: Set<string>[] = [];
-  const idTokens = normalizedModelTokens(antigravityModelKey(modelId));
-  if (idTokens.length > 0) targetSets.push(new Set(idTokens));
-  if (modelDisplayName) {
-    const nameTokens = normalizedModelTokens(modelDisplayName);
-    if (nameTokens.length > 0) targetSets.push(new Set(nameTokens));
-  }
-  if (targetSets.length === 0) return false;
-  for (const entry of list) {
+  const list = channel !== 'unknown' && modelId ? groupModels?.[channel] : undefined;
+  if (!list?.length) return false;
+  const targets = [
+    normalizedModelTokens(antigravityModelKey(modelId!)),
+    ...(modelDisplayName ? [normalizedModelTokens(modelDisplayName)] : []),
+  ].filter((tokens) => tokens.length > 0);
+  return list.some((entry) => {
     const entryTokens = normalizedModelTokens(entry);
-    if (targetSets.some((targetSet) => usageEntryMatchesTokens(entryTokens, targetSet))) return true;
-  }
-  return false;
+    return targets.some((targetTokens) => usageEntryMatchesTokens(entryTokens, targetTokens));
+  });
 }
 
 /** 账号已有 `/usage` 额度桶但完全不含目标模型通道（如纯 Gemini 免费号没有 `thirdParty` 桶）。 */
@@ -285,6 +311,8 @@ export interface AntigravityAccountPoolSnapshot {
   refreshingSlots?: AntigravityAccountSlotId[];
   /** true = 本机未检测到 agy 可执行文件（且未显式配置路径）；设置页仍保留提示，用量统计自动隐藏该模块。 */
   cliMissing?: boolean;
+  /** 主进程权威作废提示（仅随变更推送附带，不进签名也不入持久化）：指明本次同步作废的单槽目录与会话运行时模型范围。 */
+  invalidatedCatalogScopes?: 'all' | ReadonlyArray<AntigravityAccountSlotId | 'active'>;
 }
 
 /**
@@ -557,7 +585,7 @@ function classifyTierText(raw: string | undefined): AntigravityTierKind {
   if (!norm) return 'unknown';
   if (/\bultra\b/.test(norm)) return 'ultra';
   if (/\b(?:enterprise|business|workspace)\b/.test(norm)) return 'enterprise';
-  if (/\bpro\s+free\s+trial\b/.test(norm)) return 'pro';
+  if (/\bpro\b.*\btrial\b|\btrial\b.*\bpro\b/.test(norm)) return 'pro';
   if (/\b(?:free|starter|plus|legacy)\b/.test(norm)) return 'free';
   if (/\b(?:pro|standard)\b/.test(norm)) return 'pro';
   return 'unknown';
@@ -1157,36 +1185,76 @@ export function groupOmpQuotaWindows(windows: readonly OmpQuotaWindow[]): OmpAcc
     }));
 }
 
-/** 合并多份 Antigravity 模型目录（跨账号去重、补全展示名与思考档位并集）。 */
+const ANTIGRAVITY_MERGE_EFFORT_ORDER: Record<string, number> = {
+  off: -2,
+  none: -1,
+  minimal: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  xhigh: 4,
+  max: 5,
+  ultra: 6,
+};
+
+function sortMergedAntigravityEfforts(efforts: Iterable<string>): string[] {
+  return [...efforts].sort(
+    (a, b) => (ANTIGRAVITY_MERGE_EFFORT_ORDER[a] ?? 99) - (ANTIGRAVITY_MERGE_EFFORT_ORDER[b] ?? 99),
+  );
+}
+
+/** 将请求思考档夹紧到目标账号槽明确支持的档位（沿档位阶梯取不高于请求的最高档；更低无候选则回落默认档或最低支持档）。 */
+export function clampAntigravityEffort(
+  requested: string | undefined,
+  supported: readonly string[],
+  defaultEffort?: string,
+): string | undefined {
+  if (!requested || supported.length === 0 || supported.includes(requested)) return requested;
+  const sorted = sortMergedAntigravityEfforts(new Set(supported));
+  const reqOrder = ANTIGRAVITY_MERGE_EFFORT_ORDER[requested];
+  const lower =
+    reqOrder === undefined
+      ? undefined
+      : sorted.filter((c) => (ANTIGRAVITY_MERGE_EFFORT_ORDER[c] ?? Infinity) <= reqOrder).at(-1);
+  return lower ?? (defaultEffort && sorted.includes(defaultEffort) ? defaultEffort : sorted[0]);
+}
+
+function fillMissingCatalogField<K extends 'displayName' | 'description' | 'defaultEffort' | 'contextWindow'>(
+  target: AntigravityCatalogModelView,
+  source: AntigravityCatalogModelView,
+  key: K,
+): void {
+  if (!target[key] && source[key]) target[key] = source[key];
+}
+
+/** 合并多份 Antigravity 模型目录（跨账号按归一化模型身份去重、保留 canonical slug、补全展示名与有序思考档位并集）。 */
 export function mergeAntigravityCatalogModels(
   ...lists: ReadonlyArray<readonly AntigravityCatalogModelView[] | undefined>
 ): AntigravityCatalogModelView[] {
-  const bySlug = new Map<string, AntigravityCatalogModelView>();
+  const byKey = new Map<string, AntigravityCatalogModelView>();
   for (const list of lists) {
-    if (!list) continue;
-    for (const model of list) {
-      if (!model.slug) continue;
-      const existing = bySlug.get(model.slug);
+    for (const model of list ?? []) {
+      const key = antigravityModelKey(model.slug);
+      if (!key) continue;
+      const existing = byKey.get(key);
       if (!existing) {
-        bySlug.set(model.slug, {
-          ...model,
-          efforts: [...model.efforts],
-        });
+        byKey.set(key, { ...model, efforts: sortMergedAntigravityEfforts(new Set(model.efforts)) });
         continue;
       }
-      const effortSet = new Set(existing.efforts);
-      for (const effort of model.efforts) effortSet.add(effort);
-      bySlug.set(model.slug, {
+      // 若既有项是带 vendor 前缀或 effort 后缀的旧 slug，而新项更贴近 canonical 基名，保留更规范的 slug
+      const merged: AntigravityCatalogModelView = {
         ...existing,
-        ...(!existing.displayName && model.displayName ? { displayName: model.displayName } : {}),
-        ...(!existing.description && model.description ? { description: model.description } : {}),
-        ...(!existing.defaultEffort && model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
-        ...(!existing.contextWindow && model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-        efforts: [...effortSet],
-      });
+        slug: model.slug.trim().toLowerCase() === key ? model.slug : existing.slug,
+        efforts: sortMergedAntigravityEfforts(new Set([...existing.efforts, ...model.efforts])),
+      };
+      fillMissingCatalogField(merged, model, 'displayName');
+      fillMissingCatalogField(merged, model, 'description');
+      fillMissingCatalogField(merged, model, 'defaultEffort');
+      fillMissingCatalogField(merged, model, 'contextWindow');
+      byKey.set(key, merged);
     }
   }
-  return [...bySlug.values()];
+  return [...byKey.values()];
 }
 
 export type AntigravitySessionSwitchDisabledReason =
@@ -1231,7 +1299,7 @@ export function antigravityAccountModelBlockReason(
   const requiresPro = antigravityModelRequiresPro(modelId);
   const tierIsFree = classifyAntigravityTier(input.tier) === 'free';
   const proDenied = (): AntigravityModelBlockReason =>
-    requiresPro && (hasPro === false || tierIsFree) ? 'pro-missing' : 'model-unsupported';
+    requiresPro && (hasPro === false || (hasPro !== true && tierIsFree)) ? 'pro-missing' : 'model-unsupported';
 
   if (quota && channel !== 'unknown' && antigravityQuotaLacksChannel(quota, channel)) {
     return channel === 'thirdParty' ? 'pro-missing' : 'channel-missing';
@@ -1262,7 +1330,7 @@ export function antigravityAccountModelBlockReason(
     return proDenied();
   }
 
-  if (requiresPro && (hasPro === false || tierIsFree)) {
+  if (requiresPro && (hasPro === false || (hasPro !== true && tierIsFree))) {
     return 'pro-missing';
   }
   return undefined;

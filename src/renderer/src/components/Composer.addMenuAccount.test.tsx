@@ -226,6 +226,12 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
   });
 
   it('多账号 agy：点击 + 展示入口，进入子视图可切到 Pro 账号 3，禁选免费账号 4', async () => {
+    useChatStore.setState({
+      antigravityModels: [
+        { slug: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', efforts: ['high'] },
+        { slug: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] },
+      ],
+    });
     const container = mountMenu();
     expect(container.textContent ?? '').not.toContain('切换账号');
     const plus = container.querySelector('button');
@@ -283,7 +289,9 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     expect(updatedState.sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(3);
     expect(updatedState.ui[SID]?.models.available).toEqual([]);
     expect(updatedState.ui[SID]?.thinking).toBeUndefined();
-    expect(updatedState.antigravityModels.map((m) => m.slug)).toEqual(['gemini-4-hydrogen']);
+    // 单槽切号目录落入对应槽分桶，不得覆写全局池级模型总集
+    expect(updatedState.antigravitySlotModels[3]?.map((m) => m.slug)).toEqual(['gemini-4-hydrogen']);
+    expect(updatedState.antigravityModels.map((m) => m.slug)).toEqual(['gemini-4-hydrogen', 'claude-opus-4-6']);
   });
 
   it('会话运行中（busy）显示提示且禁用切号按钮', async () => {

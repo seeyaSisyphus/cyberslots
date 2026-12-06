@@ -124,9 +124,13 @@ export async function switchCronTargetEngine(
         return false;
       }
     }
-    if (task.modelId && meta.modelId !== task.modelId && !opts?.deferSameEngineModelSwitch) {
+    if (task.modelId && !opts?.deferSameEngineModelSwitch) {
       try {
-        await host.sessions.setModel(item.sessionId, task.modelId);
+        await host.sessions.rehomeAntigravitySlotForModel?.(item.sessionId, task.modelId, task.effort || undefined);
+        const latestMeta = host.sessions.list().find((s) => s.id === item.sessionId) ?? meta;
+        if (latestMeta.modelId !== task.modelId) {
+          await host.sessions.setModel(item.sessionId, task.modelId);
+        }
       } catch (err) {
         const msg = cronErrMsg(err);
         log.warn('cron', 'failed to set model on existing session', { sessionId: item.sessionId, modelId: task.modelId, err });

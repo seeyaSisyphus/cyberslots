@@ -85,6 +85,16 @@ export class SessionEventRouter {
     this.runtimeFolds.delete(sessionId);
   }
 
+  /** 清理会话折叠态中的模型列表与思考档（保留 bg / goal / modes 等字段），避免同槽降级/重登/CLI 变更后下次 session.meta(modelId) 将旧列表复活广播。 */
+  clearRuntimeModelsAndThinking(sessionId: string): void {
+    const prev = this.runtimeFolds.get(sessionId);
+    if (!prev || (prev.models === undefined && prev.thinking === undefined)) return;
+    const next = { ...prev };
+    delete next.models;
+    delete next.thinking;
+    this.runtimeFolds.set(sessionId, next);
+  }
+
   /** 会话删除/清理入口（契约 448）：统一释放该会话的全部监听与世代告警节流状态。 */
   forgetSession(sessionId: string): void {
     this.clearSessionListeners(sessionId);

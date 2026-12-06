@@ -1,6 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-import { antigravityMultiAccountSupported, type AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import {
+  antigravityMultiAccountSupported,
+  type AntigravityAccountPoolSnapshot,
+} from '@shared/antigravity';
+import { antigravityPoolCatalogSignature } from '@shared/antigravityPoolCache';
 import type { EngineConfigsSnapshot } from '@shared/types';
 
 import { useT } from '../i18n';
@@ -28,11 +32,41 @@ export function AntigravityConfigCard({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [pool, setPool] = useState<AntigravityAccountPoolSnapshot>();
   const multiAccount = antigravityMultiAccountSupported(pool);
+  const poolCatalogKey = antigravityPoolCatalogSignature(pool);
+  const poolInvalidationRev = pool?.invalidatedCatalogScopes ? (pool.revision ?? -1) : 0;
+  const prevPoolCatalogKey = useRef('');
+  const prevPoolInvalidationRev = useRef(0);
+  const cliSnapKey = `${snap?.installed ? 1 : 0}:${snap?.version ?? ''}`;
+  const prevCliSnapKey = useRef(cliSnapKey);
   useEffect(() => setCliDraft(cliPath), [cliPath]);
   useEffect(() => {
     setCatalogLoading(true);
     void loadCatalog(false).finally(() => setCatalogLoading(false));
   }, [loadCatalog]);
+  useEffect(() => {
+    if (prevCliSnapKey.current === cliSnapKey) return;
+    prevCliSnapKey.current = cliSnapKey;
+    if (!snap?.installed) return;
+    setCatalogLoading(true);
+    void loadCatalog(false).finally(() => setCatalogLoading(false));
+  }, [cliSnapKey, snap?.installed, loadCatalog]);
+  useEffect(() => {
+    if (!poolCatalogKey) return;
+    if (!prevPoolCatalogKey.current) {
+      prevPoolCatalogKey.current = poolCatalogKey;
+      if (poolInvalidationRev !== 0) prevPoolInvalidationRev.current = poolInvalidationRev;
+      return;
+    }
+    const sigChanged = prevPoolCatalogKey.current !== poolCatalogKey;
+    const invTriggered = poolInvalidationRev !== 0 && prevPoolInvalidationRev.current !== poolInvalidationRev;
+    if (!sigChanged && !invTriggered) return;
+    prevPoolCatalogKey.current = poolCatalogKey;
+    if (poolInvalidationRev !== 0) prevPoolInvalidationRev.current = poolInvalidationRev;
+    // chatStoreCatalogInit.onAntigravityAccountsUpdated 已先一步按代次失效并视需要启动重拉，
+    // 这里不再二次 invalidate（防止取消在途加载），直接调用 loadCatalog(false) 合流即可。
+    setCatalogLoading(true);
+    void loadCatalog(false).finally(() => setCatalogLoading(false));
+  }, [poolCatalogKey, poolInvalidationRev, loadCatalog]);
 
   const saveCliPath = (): void => {
     const next = cliDraft.trim();
@@ -40,9 +74,12 @@ export function AntigravityConfigCard({
     setSaveError(null);
     void saveSettings({ antigravityCliPath: next })
       .then(async () => {
-        useChatStore.setState({ antigravityModels: [] });
+        // 缓存作废与会话运行时清理已由主进程推送 + chatStoreCatalogInit/saveSettings 统一去重完成，
+        // 这里仅同步刷新引擎版本快照并合流加载目录，避免二次作废取消在途请求。
         const nextSnap = await refreshEngineConfigsTracked(true);
         if (!nextSnap.stale) onSnap?.(nextSnap.snap);
+        setCatalogLoading(true);
+        void loadCatalog(false).finally(() => setCatalogLoading(false));
       })
       .catch((error) => setSaveError(error instanceof Error ? error.message : String(error)));
   };

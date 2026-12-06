@@ -8,12 +8,14 @@
  * 依赖方向（D3 守卫）：位于 `src/main/engine`，不反向依赖 `src/main/remote/**`；
  * Antigravity 多槽预热函数由调用方经 {@link EngineCatalogDeps.warmAntigravity} 注入。
  */
+import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { PiCatalogSnapshot } from '@shared/ipc';
 import type {
   AppSettings,
   EngineConfigsSnapshot,
   EngineId,
   KimiCatalogModel,
+  SessionMeta,
 } from '@shared/types';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
@@ -35,7 +37,10 @@ import type {
 
 import { readEngineConfigs } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
+import { L } from '../i18n';
+import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
+import type { SessionAccountRecovery } from './engineAccountRecovery';
 import { enginePlugin, type EffortProviderHosts, type EffortView } from './plugins';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from './pi/piCatalogProbe';
@@ -43,6 +48,7 @@ import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import type { KapServerHost } from './kimi/KapServerHost';
 
+import type { AntigravitySlotModelFallback } from './antigravity/antigravityCatalog';
 export {
   antigravityCatalogKeyForSlot,
   antigravityCatalogViews,
@@ -50,6 +56,163 @@ export {
   resolveAntigravitySlotModelFallback,
   type AntigravitySlotModelFallback,
 } from './antigravity/antigravityCatalog';
+
+export function formatAntigravityInvalidatedMigrationNotice(
+  fromLabel: string,
+  toLabel: string,
+  reason: 'removed' | 'logged-out' | 'unusable',
+  fallback: AntigravitySlotModelFallback | undefined,
+): string {
+  const reasonZh = reason === 'removed' ? '已移除' : reason === 'logged-out' ? '已退出登录' : '已不可用';
+  const reasonEn = reason === 'removed' ? 'was removed' : reason === 'logged-out' ? 'was signed out' : 'became unavailable';
+  return fallback
+    ? L(
+        `⚠ Antigravity ${fromLabel} ${reasonZh}，已自动将该会话迁移到 ${toLabel}；因原模型 ${fallback.fromModelId} 不可用，已自动回退为 ${fallback.toModelId}，并携带本地上下文继续。`,
+        `⚠ Antigravity ${fromLabel} ${reasonEn}. Migrated this session to ${toLabel} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId} with local context.`,
+      )
+    : L(
+        `⚠ Antigravity ${fromLabel} ${reasonZh}，已自动将该会话迁移到 ${toLabel}，并携带本地上下文继续。`,
+        `⚠ Antigravity ${fromLabel} ${reasonEn}. Automatically migrated this session to ${toLabel} with local context.`,
+      );
+}
+
+export function formatAntigravityPreStartMigrationNotice(
+  fromLabel: string,
+  toLabel: string,
+  fallback: AntigravitySlotModelFallback | undefined,
+): string {
+  return fallback
+    ? L(
+        `⚠ Antigravity ${fromLabel} 不可用或已被移除，已自动切换到 ${toLabel}，并因原模型 ${fallback.fromModelId} 在新账号不可用自动回退为 ${fallback.toModelId}。`,
+        `⚠ Antigravity ${fromLabel} is unavailable or removed. Switched to ${toLabel} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId}.`,
+      )
+    : L(
+        `⚠ Antigravity ${fromLabel} 不可用或已被移除，已自动切换到 ${toLabel} 并交接上下文。`,
+        `⚠ Antigravity ${fromLabel} is unavailable or removed. Automatically switched to ${toLabel} and handed over context.`,
+      );
+}
+type AntigravityCommitRecovery = Partial<
+  Pick<SessionAccountRecovery, 'hasRestrictedSlot' | 'isSlotUsable' | 'isSlotModelUnavailable'>
+>;
+
+export function isAntigravitySlotValidForCommit(
+  recovery: AntigravityCommitRecovery | undefined,
+  slot: AntigravityAccountSlotId,
+  modelId?: string,
+): boolean {
+  if (!recovery) return true;
+  if (recovery.hasRestrictedSlot?.()) return false;
+  if (recovery.isSlotUsable && !recovery.isSlotUsable(slot)) return false;
+  if (modelId && recovery.isSlotModelUnavailable?.(slot, modelId)) return false;
+  return true;
+}
+
+export function assertAntigravitySlotValidForHandover(
+  recovery: AntigravityCommitRecovery | undefined,
+  slot: AntigravityAccountSlotId,
+  allowSkip: boolean,
+): boolean {
+  if (isAntigravitySlotValidForCommit(recovery, slot)) return true;
+  if (allowSkip) return false;
+  throw new Error(
+    L(
+      `Antigravity 账号槽 ${slot} 在交接期间已不可用或触发 403 熔断`,
+      `Antigravity account slot ${slot} became unavailable or restricted during handover`,
+    ),
+  );
+}
+
+export function assertAntigravityPreStartSlotValid(
+  recovery: AntigravityCommitRecovery | undefined,
+  nextSlot: AntigravityAccountSlotId,
+  fromLabel: string,
+): boolean {
+  if (recovery?.hasRestrictedSlot?.()) return false;
+  if (isAntigravitySlotValidForCommit(recovery, nextSlot)) return true;
+  throw new Error(
+    L(
+      `Antigravity ${fromLabel} 不可用或已被移除，且没有其他可用账号`,
+      `Antigravity ${fromLabel} is unavailable or removed, and no other usable account is available`,
+    ),
+  );
+}
+
+export function tryActivateAntigravitySlot(
+  activate: (slot: AntigravityAccountSlotId) => void,
+  slot: AntigravityAccountSlotId,
+  sessionId: string,
+): void {
+  try {
+    activate(slot);
+  } catch (error) {
+    log.warn('session', 'antigravity activateSlot skipped after slot commit', {
+      sessionId,
+      slot,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+export function isAntigravitySessionMigrationAborted<T>(params: {
+  sessions: Map<string, T>;
+  sessionId: string;
+  expected: T;
+  isShuttingDown: boolean;
+  closingSessions: ReadonlySet<string>;
+  undoingSessions?: ReadonlySet<string>;
+}): boolean {
+  return (
+    params.sessions.get(params.sessionId) !== params.expected ||
+    params.isShuttingDown ||
+    params.closingSessions.has(params.sessionId) ||
+    params.undoingSessions?.has(params.sessionId) === true
+  );
+}
+
+/**
+ * 将 `buildAdapter` 在隔离浅副本上解析出的 Antigravity 账号槽位与思考深度写回活 `meta`：
+ * 仅在 `runtimeStartStillCurrent` 通过后调用，防止在途启动与 `close()` / 空会话切引擎竞态时污染活 `meta`。
+ * 若在途期间用户并发修改了 `effort`，保留用户最新值并在已解析槽位目录内做合法收敛。
+ */
+export function commitBuiltAdapterAntigravityMeta(
+  liveMeta: SessionMeta,
+  builtMeta: Pick<SessionMeta, 'antigravityAccountSlot' | 'effort'>,
+  prevSlot: SessionMeta['antigravityAccountSlot'],
+  prevEffort: SessionMeta['effort'],
+  clampEffort?: (
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+    effort: string | undefined,
+  ) => string | undefined,
+): Partial<SessionMeta> {
+  if (!antigravityAccountPoolSupported(liveMeta.engine)) return {};
+  const patch: Partial<SessionMeta> = {};
+  if (
+    builtMeta.antigravityAccountSlot !== undefined &&
+    builtMeta.antigravityAccountSlot !== prevSlot &&
+    liveMeta.antigravityAccountSlot === prevSlot
+  ) {
+    liveMeta.antigravityAccountSlot = builtMeta.antigravityAccountSlot;
+    patch.antigravityAccountSlot = builtMeta.antigravityAccountSlot;
+  }
+  const slot = liveMeta.antigravityAccountSlot;
+  if (liveMeta.effort === prevEffort) {
+    if (builtMeta.effort !== prevEffort) {
+      liveMeta.effort = builtMeta.effort;
+      patch.effort = builtMeta.effort;
+    }
+  } else if (slot !== undefined && liveMeta.effort && liveMeta.modelId && clampEffort) {
+    const clamped = clampEffort(slot, liveMeta.modelId, liveMeta.effort);
+    if (clamped && clamped !== liveMeta.effort) {
+      liveMeta.effort = clamped;
+      patch.effort = clamped;
+    }
+  }
+  return patch;
+}
+
+export { invalidateAntigravityCatalogProbe } from './antigravity/antigravityCatalogProbe';
+export { cachedAntigravityVersion, invalidateAntigravityCliPresence } from './antigravity/resolveAntigravity';
 
 export async function fetchKimiCatalog(kapHost: KapServerHost): Promise<KimiCatalogModel[]> {
   return kapHost.fetchModelCatalog();
@@ -112,14 +275,22 @@ let enginesSnapGen = 0;
 let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog; hasAgy: boolean } | null = null;
 let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
 let engineCatalogGeneration = 0;
+let coldAgyCatalogVersion = 0;
 let engineCatalogLoadingGen = -1;
 let engineCatalogLoadingHasAgy = false;
+let engineCatalogLoadingAgySettledVer: number | null = null;
 let engineCatalogLoadSeq = 0;
 
-/** 作废聚合目录与引擎快照缓存并推进世代号：确保未落地的在途构建不再写回过期结果，也不再被后续请求合流复用。 */
-export function invalidateEngineSettingsCatalog(): void {
-  engineCatalogGeneration += 1;
+/** 作废聚合目录与引擎快照缓存并推进世代号：确保未落地的在途构建不再写回过期结果，也不再被后续请求合流复用。
+ *  `coldAntigravityPopulate` 用于冷槽首次探测落地：只清既有缓存并推进冷态版本，不打断正由本次构建自身驱动的 Antigravity 探针。 */
+export function invalidateEngineSettingsCatalog(opts?: { coldAntigravityPopulate?: boolean }): void {
   engineCatalogCache = null;
+  if (opts?.coldAntigravityPopulate) {
+    coldAgyCatalogVersion += 1;
+    return;
+  }
+  engineCatalogGeneration += 1;
+  engineCatalogLoadingAgySettledVer = null;
   enginesSnapGen += 1;
   enginesCache = null;
   enginesLoading = null;
@@ -309,7 +480,7 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
     };
   }],
   ['antigravity', ({ agyCatalog }) => {
-    if (!agyCatalog || agyCatalog.error) return undefined;
+    if (!agyCatalog || (agyCatalog.error && agyCatalog.models.length === 0)) return undefined;
     return {
       models: agyCatalog.models.map((m) => opt(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined)),
       defaultEfforts: engineDefaultEfforts('antigravity'),
@@ -337,29 +508,41 @@ async function buildCatalog(
   deps: EngineCatalogDeps,
   force: boolean,
   refresh: boolean,
-): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
+  onAgySettled?: (ver: number) => void,
+): Promise<{
+  data: RemoteEngineSettingsCatalog;
+  pending: Promise<SegmentCatalog | null>[];
+  agyColdVersionAfter: number;
+}> {
   const probeForce = force || refresh;
   const snap = await loadEngineConfigsSnap(probeForce, deps.settings);
   const settings = deps.settings.get();
   const ocRaw = deps.opencodeHost && snap.opencode?.installed !== false ? deps.opencodeHost.getCatalog(force, refresh) : null;
   const ompRaw = snap.omp?.installed !== false ? fetchOmpCatalogCached(force) : null;
   const dshRaw = deps.dshCatalog && snap.dsh?.installed !== false ? deps.dshCatalog.get(force) : null;
-  const agy = deps.warmAntigravity
-    ? deps.warmAntigravity(settings.antigravityCliPath, probeForce, settleSegment)
-    : { raw: null, settled: Promise.resolve(null) };
+  const agy =
+    deps.warmAntigravity && snap.antigravity?.installed !== false
+      ? deps.warmAntigravity(settings.antigravityCliPath, probeForce, settleSegment)
+      : { raw: null, settled: Promise.resolve(null) };
   // Pi 目录需经一次性只读 RPC 探针（warmPiCatalog）获取，已缓存时零 spawn 直返；
   // 超预算则省略段并在后台完成可用目录后作废聚合缓存（自愈）。
   const piRaw = snap.pi?.installed
     ? warmPiCatalog({ explicitPath: settings.piCliPath, force: probeForce }).then(piCatalogSnapshotFromProbe)
     : null;
 
-  const [ocCatalog, ompCatalog, dshCatalog, agyCatalog, piCatalog] = await Promise.all([
+  const [ocCatalog, ompCatalog, dshCatalog, agySettledWithVersion, piCatalog] = await Promise.all([
     ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
     ompRaw ? settleSegment(ompRaw, 0, 'omp') : Promise.resolve(null),
     dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
-    agy.settled as Promise<AgyCatalogData | null>,
+    (agy.settled as Promise<AgyCatalogData | null>).then((val) => {
+      const ver = coldAgyCatalogVersion;
+      onAgySettled?.(ver);
+      return { val, ver };
+    }),
     piRaw ? settleSegment(piRaw, PI_CATALOG_BUDGET_MS, 'pi') : Promise.resolve(null),
   ]);
+  const agyCatalog = agySettledWithVersion.val;
+  const agyColdVersionAfter = agySettledWithVersion.ver;
 
   const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, agy.raw, piRaw];
   const pending = rawList
@@ -414,7 +597,7 @@ async function buildCatalog(
 
   const ocProviderNames = collectProviderNames(ocCatalog?.models ?? []);
   if (Object.keys(ocProviderNames).length) deps.onOcProviderNames?.(ocProviderNames);
-  return { data: out, pending };
+  return { data: out, pending, agyColdVersionAfter };
 }
 
 /** 获取跨引擎设置目录（带 60s 缓存、单飞合流、世代守卫与超时段自愈作废）。 */
@@ -439,12 +622,17 @@ export async function getEngineSettingsCatalog(
     opts.onDiag?.({ cache: 'hit', ageMs: Date.now() - engineCatalogCache.at });
     return engineCatalogCache.data;
   }
+  const agyInFlightStale =
+    wantAgy &&
+    engineCatalogLoadingAgySettledVer !== null &&
+    engineCatalogLoadingAgySettledVer !== coldAgyCatalogVersion;
   if (
     !force &&
     !refresh &&
     engineCatalogLoading &&
     engineCatalogLoadingGen === engineCatalogGeneration &&
-    (!wantAgy || engineCatalogLoadingHasAgy)
+    (!wantAgy || engineCatalogLoadingHasAgy) &&
+    !agyInFlightStale
   ) {
     opts.onDiag?.({ cache: 'coalesced' });
     return engineCatalogLoading;
@@ -453,8 +641,11 @@ export async function getEngineSettingsCatalog(
   const t0 = Date.now();
   const gen = engineCatalogGeneration;
   const loadSeq = ++engineCatalogLoadSeq;
-  const load = buildCatalog(deps, force, refresh).then(({ data, pending }) => {
-    if (gen !== engineCatalogGeneration) return data;
+  engineCatalogLoadingAgySettledVer = null;
+  const load = buildCatalog(deps, force, refresh, (ver) => {
+    if (loadSeq === engineCatalogLoadSeq) engineCatalogLoadingAgySettledVer = ver;
+  }).then(({ data, pending, agyColdVersionAfter }) => {
+    if (gen !== engineCatalogGeneration || agyColdVersionAfter !== coldAgyCatalogVersion) return data;
     if (loadSeq !== engineCatalogLoadSeq) return data;
     engineCatalogCache = { at: Date.now(), data, hasAgy: wantAgy };
     for (const p of pending) {
@@ -475,6 +666,7 @@ export async function getEngineSettingsCatalog(
       engineCatalogLoading = null;
       engineCatalogLoadingGen = -1;
       engineCatalogLoadingHasAgy = false;
+      engineCatalogLoadingAgySettledVer = null;
     }
     opts.onDiag?.({ cache: 'miss', force, refresh, buildMs: Date.now() - t0 });
   });

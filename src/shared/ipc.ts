@@ -648,6 +648,8 @@ export interface SessionCreateRequest {
    *  混合工作区部分隔离：git 目录建隔离检出，非 git 目录直通源路径。
    *  chat 模式（cwd=''）静默忽略。 */
   worktree?: { mode: 'new' };
+  /** 独立自动化渠道（如无头定时任务）在新建 Antigravity 会话时按号池模型能力与负载均衡调度初始槽位（不受 antigravityAutoSwitch 约束）。 */
+  scheduleAntigravitySlot?: boolean;
 }
 
 
@@ -2215,8 +2217,8 @@ export interface CyberSlotsApi {
   /** Pi 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 RPC 探针
    *  （临时 cwd、no-session/no-extensions/no-mcp/no-tools）。force = 显式刷新。 */
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
-  /** Antigravity ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
-  antigravityCatalogGet(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot>;
+  /** Antigravity ACP 模型目录：不传 slot 返回跨账号池级总集（供跨引擎选型），传数字或 `'active'` 返回对应单槽目录（供对话内模型选择器）。 */
+  antigravityCatalogGet(force?: boolean, slot?: number | 'active'): Promise<AntigravityCatalogSnapshot>;
   antigravityAccountsGet(refresh?: boolean, prioritySlot?: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRefresh(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   onAntigravityAccountsUpdated(listener: (snapshot: AntigravityAccountPoolSnapshot) => void): () => void;

@@ -517,6 +517,8 @@ export async function sessionForkToEngine(host: RpcSessionControlHost, params: R
   const sessions = host.deps.sessions;
   const meta = requireRemoteSession(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
+  const prevEngine = meta.engine;
+  const prevSlot = meta.antigravityAccountSlot;
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
   const engines = await host.engineList(false);
   const info = engines.find((e) => e.id === engineId);
@@ -531,8 +533,9 @@ export async function sessionForkToEngine(host: RpcSessionControlHost, params: R
       : { ...(handover ? { handover } : {}), modelId, effort, agentPreset };
   const created = await wrapAppRpc(() => host.apps.sessionDispatch.forkToEngine(meta.id, engineId, switchOpts));
   const inPlace = created.id === meta.id;
-  const engineChanged = engineId !== meta.engine;
-  if (engineChanged || !inPlace) {
+  const engineChanged = engineId !== prevEngine;
+  const slotChanged = created.antigravityAccountSlot !== prevSlot;
+  if (engineChanged || slotChanged || !inPlace) {
     host.deps.service.invalidateRuntime(created.id);
     await host.hydrateEngineCatalog(created);
     host.pushRuntime(created.id);

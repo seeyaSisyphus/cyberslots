@@ -148,6 +148,13 @@ export function useSessionMessages({
   const refreshArchivedSessions = useRemoteStore((s) => s.refreshArchivedSessions);
   const setRuntime = useRemoteStore((s) => s.setRuntime);
   const hasRuntime = useRemoteStore((s) => !!s.runtimeBySession[sessionId]);
+  const sessionAccountSlot = useRemoteStore(
+    (s) => s.sessions.find((item) => item.id === sessionId)?.antigravityAccountSlot,
+  );
+  const prevSlotSessionRef = useRef<{ sessionId: string; slot: number | undefined }>({
+    sessionId,
+    slot: sessionAccountSlot,
+  });
   const settings = useRemoteStore((s) => s.settings);
   const showToast = useRemoteStore((s) => s.showToast);
   const removeQueued = useRemoteStore((s) => s.removeQueued);
@@ -765,6 +772,24 @@ export function useSessionMessages({
       alive = false;
     };
   }, [effectiveArchivedView, connState, sessionId, sessionsLoaded, applyQueuedSnapshot, setRuntime]);
+
+  // ── 桌面端切槽 / 运行期容灾换槽后，主动重拉新槽 runtime（触发服务端冷槽单槽水合，避免模型选择器塌缩为单模型） ──
+  useEffect(() => {
+    const prev = prevSlotSessionRef.current;
+    prevSlotSessionRef.current = { sessionId, slot: sessionAccountSlot };
+    if (prev.sessionId !== sessionId || prev.slot === sessionAccountSlot) return;
+    if (effectiveArchivedView || connState !== 'ready' || !sessionsLoaded) return;
+    let alive = true;
+    const expectedPushGen = getRuntimePushGen(sessionId);
+    void loadRuntime(sessionId)
+      .then((v) => {
+        if (alive) setRuntime(sessionId, v, { expectedPushGen });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [effectiveArchivedView, connState, sessionId, sessionsLoaded, sessionAccountSlot, setRuntime]);
 
   // ── 通知源头上已读 ──
   // 打开会话 / 会话打开期间新到通知：补发 notification.markReadForSession，

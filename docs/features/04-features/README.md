@@ -1,4 +1,4 @@
-本章 352 个功能模块（编号至 4.372）已按模块拆分为独立文件：
+本章 357 个功能模块（编号至 4.375）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -358,3 +358,4 @@
 | 4.372 内置浏览器反馈 B-01 ~ B-19 全量收口与三轮审核加固（Mock 未命中默认 `block-writes` fail-closed · `list_mocks` runtimeAttached/expiredMocks · 标签页 `lifecycleState`/`statePreserved` 与 `keepAlive`/初始化脚本重放 · `pageId` 防串页与目标回显 · 真实指针填值 / 自定义下拉 owner 令牌 / HTML5 CDP 拖拽 / `click_at` 命中校验 · `uid` loader 指纹与 `includeValues` · 1568 内联缩放坐标同步与 BGRA 像素采样 · 125s/270s 求值预算与分片落盘 · `includeShape` 零值摘要与 `responseFilePath` · 覆盖率跨同源导航区间并集 · `sourceKind` 归因 · 内联上传 30 分钟 TTL） | [04-372-builtin-browser-feedback-b01-b19-and-review-hardening.md](04-372-builtin-browser-feedback-b01-b19-and-review-hardening.md) |
 | 4.373 macOS 1.0.2 实测报告缺陷收口（单架构发布闭环：`buildElectronBuilderArgs` 补齐 dmg+zip 使 builder 架构 == `resolveEffectiveArchs` == 校验架构，`unexpectedNativeUnpackedEntriesIn` 拦异架构 `node-pty`，`release.yml` 按 `matrix.arch` 校验与上传 · `zod` 转运行期依赖 + 传递 peerDependencies / `src/shared` AST 守卫 + 双 zod 入口断言 · Codex 可用性只认 CLI 版本 · 缺 Chrome 降级 warn 与预热去重 · `formatShortcutText` / `isExpandLinkModifiers` 收口 mac 文案与 `⌘⇧+点击` · macOS 帮助菜单 · 退出闸门补在途压缩，契约 775） | [04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md](04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md) |
 | 4.374 桌面端应用更新通知一期（GitHub Release 检测 + ETag / 快照独立落盘 + 302 回退走 `net.request` · 程序内公告卡 / 标题栏徽标 / 关于页 / `DialogFrame` 详情弹窗 · 按平台 + 架构别名推荐下载与 macOS 未签名安装指引 · `will-quit` 清理与 layer 浮层快捷键守卫收口；不接 electron-updater / 通知中心） | [04-374-app-update-notification.md](04-374-app-update-notification.md) |
+| 4.375 Antigravity 池级模型总集唯一真源（跨引擎选型读全池并集 · 对话内模型与思考档严格单槽隔离 · 手机端按槽位分桶与冷槽水合 · 新建会话按模型能力选槽并与运行期 `antigravityAutoSwitch` 解耦 · 403 全池熔断优先 · 档位名弱化为实测能力兜底） | [04-375-antigravity-pool-catalog-ssot-and-capability-scheduling.md](04-375-antigravity-pool-catalog-ssot-and-capability-scheduling.md) |

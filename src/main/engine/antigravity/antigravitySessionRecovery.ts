@@ -60,12 +60,23 @@ export function createAntigravitySessionRecovery(deps: {
     ...(deps.activeSessions ? { activeSessions: deps.activeSessions } : {}),
     ...(deps.accountPool.hasSlot ? { hasSlot: (slot) => deps.accountPool.hasSlot!(slot) } : {}),
     ...(deps.accountPool.isLoggedOut ? { isLoggedOut: (slot) => deps.accountPool.isLoggedOut!(slot) } : {}),
+    ...(deps.accountPool.isAuthBlocked ? { isAuthBlocked: (slot) => deps.accountPool.isAuthBlocked!(slot) } : {}),
     ...(deps.accountPool.isSlotUsable ? { isSlotUsable: (slot) => deps.accountPool.isSlotUsable!(slot) } : {}),
+    ...(deps.accountPool.hasRestrictedSlot ? { hasRestrictedSlot: () => deps.accountPool.hasRestrictedSlot!() } : {}),
     ...(deps.accountPool.pickUsableSlot ? { pickUsableSlot: (options) => deps.accountPool.pickUsableSlot!(options) } : {}),
     ...(deps.accountPool.pickBalancedSlot ? { pickBalancedSlot: (options) => deps.accountPool.pickBalancedSlot!(options) } : {}),
     ...(deps.accountPool.noteModelUnavailable ? { noteModelUnavailable: (slot, modelId) => deps.accountPool.noteModelUnavailable!(slot, modelId) } : {}),
     ...(deps.accountPool.isSlotModelUnavailable
       ? { isSlotModelUnavailable: (slot, modelId) => deps.accountPool.isSlotModelUnavailable!(slot, modelId) }
+      : {}),
+    ...(deps.accountPool.catalogSupportForSlot
+      ? { catalogSupportForSlot: (slot, modelId) => deps.accountPool.catalogSupportForSlot!(slot, modelId) }
+      : {}),
+    ...(deps.accountPool.hasConfirmedModelSlot
+      ? { hasConfirmedModelSlot: (modelId, excludeSlot) => deps.accountPool.hasConfirmedModelSlot!(modelId, excludeSlot) }
+      : {}),
+    ...(deps.accountPool.slotEffortsForModel
+      ? { slotEffortsForModel: (slot, modelId) => deps.accountPool.slotEffortsForModel!(slot, modelId) }
       : {}),
     ...(deps.accountPool.slotEmail ? { slotEmail: (slot) => deps.accountPool.slotEmail!(slot) } : {}),
     ...(deps.accountPool.onSlotInvalidated ? { onSlotInvalidated: (listener) => deps.accountPool.onSlotInvalidated!(listener) } : {}),

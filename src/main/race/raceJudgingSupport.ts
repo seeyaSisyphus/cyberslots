@@ -168,6 +168,7 @@ export async function ensureRacePreJudgeSession(
     engine: cfg.engine,
     cwd: g.cwd,
     modelId: cfg.modelId,
+    ...(cfg.effort ? { effort: cfg.effort } : {}),
     ...resolveRoleMode('preJudge', cfg),
     title: roleSessionTitle('preJudge', g.prompt),
     raceId: g.id,

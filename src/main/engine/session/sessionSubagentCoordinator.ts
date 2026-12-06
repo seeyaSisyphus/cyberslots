@@ -67,6 +67,11 @@ export interface SubagentHost {
     patch: { models?: { current: string; available: string[] } },
   ) => void;
   syncContextWindowForModel: (sessionId: string, modelId: string) => void;
+  clampAntigravityEffortForSession?: (
+    sessionId: string,
+    effort: string | undefined,
+    modelIdOverride?: string,
+  ) => string | undefined;
   getPermissionInterceptor: () => ((requestId: string, optionId?: string) => boolean) | undefined;
   dispatchPermissionRoute?: (requestId: string, optionId?: string | string[], note?: string) => boolean;
   resetEngineBgTasks?: (s: LiveSession) => void;
@@ -428,10 +433,16 @@ export class SessionSubagentCoordinator {
       } catch (err) {
         if (!isCurrentSession() || superseded()) return;
         s.meta.modelId = prev;
-        this.host.persistMetas();
         if (this.deferredModelBroadcast.get(sessionId) === prev) {
           this.deferredModelBroadcast.delete(sessionId);
-          this.host.forward(sessionId, { type: 'session.meta', patch: { modelId: prev } });
+          const clampedPrevEffort = this.clampEffortAfterModelCommit(sessionId, s, prev);
+          this.host.persistMetas();
+          this.host.forward(sessionId, {
+            type: 'session.meta',
+            patch: { modelId: prev, ...(clampedPrevEffort !== undefined ? { effort: clampedPrevEffort } : {}) },
+          });
+        } else {
+          this.host.persistMetas();
         }
         throw err;
       } finally {
@@ -456,11 +467,28 @@ export class SessionSubagentCoordinator {
         this.deferredModelBroadcast.set(sessionId, modelId);
       } else {
         this.deferredModelBroadcast.delete(sessionId);
-        this.host.forward(sessionId, { type: 'session.meta', patch: { modelId } });
+        const clampedEffort = this.clampEffortAfterModelCommit(sessionId, s, modelId);
+        this.host.forward(sessionId, {
+          type: 'session.meta',
+          patch: { modelId, ...(clampedEffort !== undefined ? { effort: clampedEffort } : {}) },
+        });
       }
       this.host.persistMetas();
       this.host.syncContextWindowForModel(sessionId, modelId);
     });
+  }
+
+  private clampEffortAfterModelCommit(
+    sessionId: string,
+    s: LiveSession,
+    modelId: string,
+  ): string | undefined {
+    if (!s.meta.effort || !this.host.clampAntigravityEffortForSession) return undefined;
+    const clamped = this.host.clampAntigravityEffortForSession(sessionId, s.meta.effort, modelId);
+    if (!clamped || clamped === s.meta.effort) return undefined;
+    s.meta.effort = clamped;
+    asEffortSyncable(s.adapter)?.setEffort(clamped);
+    return clamped;
   }
 
   async takeoverSession(sessionId: string): Promise<void> {

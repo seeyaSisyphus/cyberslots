@@ -20,6 +20,7 @@ import {
 import {
   compareAntigravityCapabilityPreference,
   computeAntigravitySlotRankKey,
+  evaluateAntigravitySlotChannelHealth,
   isSlotProvenFree,
   type AntigravitySlotRankKey,
 } from './accountCapabilityRank';
@@ -50,6 +51,7 @@ const FAILOVER_FAST_SWITCH_MIN_FRACTION = 0.05;
 export interface AccountFailoverHost {
   now(): number;
   cliPath(): string | undefined;
+  expectedCliVersion?(): string | undefined;
   isDisposed(): boolean;
   activeSlot(): AntigravityAccountSlotId;
   managedSlots(): readonly AntigravityAccountSlotId[];
@@ -99,6 +101,12 @@ export interface AccountFailoverHost {
   queryAccount(slot: AntigravityAccountSlotId, force: boolean): Promise<AntigravityAccountView>;
   noteModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): void;
   isModelKnownUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean;
+  isSlotModelUnavailable?(slot: AntigravityAccountSlotId, modelId: string): boolean;
+  hasRestrictedSlot?(): boolean;
+  slotEffortsForModel?(
+    slot: AntigravityAccountSlotId,
+    modelId: string,
+  ): { efforts: string[]; defaultEffort?: string } | undefined;
 }
 
 function slotRankKey(
@@ -107,17 +115,24 @@ function slotRankKey(
   channel: AntigravityQuotaModelChannel,
   knownQuota: AntigravityAccountQuotaView | undefined,
   modelId?: string,
+  cliVersion?: string,
 ): AntigravitySlotRankKey {
+  const version = cliVersion ?? host.expectedCliVersion?.();
   const key = antigravityCatalogKeyForSlot(host.cliPath(), slot);
-  const catalog = getAntigravityCatalog(key);
-  const tier = catalog?.tier ?? getAntigravityCatalogTier(key);
+  const catalog = getAntigravityCatalog(key, version);
+  const tier = catalog?.tier ?? getAntigravityCatalogTier(key, version);
   let modelConfirmed: boolean | undefined;
-  if (modelId && channel !== 'unknown') {
-    const modelKey = antigravityModelKey(modelId);
-    modelConfirmed =
-      antigravityCatalogSupportsModel(key, modelId) === 'yes' ||
-      (modelKey !== '' && host.hasRecentHealthyModel(slot, channel, modelKey)) ||
-      antigravityUsageModelsInclude(host.usageGroupModels(slot), channel, modelId, host.modelDisplayName?.(modelId));
+  if (modelId) {
+    const catalogConfirmed = antigravityCatalogSupportsModel(key, modelId, version) === 'yes';
+    if (channel !== 'unknown') {
+      const modelKey = antigravityModelKey(modelId);
+      modelConfirmed =
+        catalogConfirmed ||
+        (modelKey !== '' && host.hasRecentHealthyModel(slot, channel, modelKey)) ||
+        antigravityUsageModelsInclude(host.usageGroupModels(slot), channel, modelId, host.modelDisplayName?.(modelId));
+    } else {
+      modelConfirmed = catalogConfirmed;
+    }
   }
   return computeAntigravitySlotRankKey({
     channel,
@@ -133,17 +148,35 @@ function slotProvenFree(
   host: AccountFailoverHost,
   slot: AntigravityAccountSlotId,
   knownQuota: AntigravityAccountQuotaView | undefined,
+  cliVersion?: string,
 ): boolean {
-  const tier = getAntigravityCatalogTier(antigravityCatalogKeyForSlot(host.cliPath(), slot));
+  const version = cliVersion ?? host.expectedCliVersion?.();
+  const tier = getAntigravityCatalogTier(antigravityCatalogKeyForSlot(host.cliPath(), slot), version);
   return isSlotProvenFree({ tier, quota: knownQuota });
+}
+
+function hasAnyRestrictedSlot(host: AccountFailoverHost): boolean {
+  return host.hasRestrictedSlot
+    ? host.hasRestrictedSlot()
+    : host.managedSlots().some((s) => !host.isLoggedOut(s) && host.credentialIsolated(s) && host.restricted(s));
+}
+
+function isSlotUnavailableForModel(
+  host: AccountFailoverHost,
+  slot: AntigravityAccountSlotId,
+  modelId: string,
+): boolean {
+  return host.isModelKnownUnavailable(slot, modelId) || host.isSlotModelUnavailable?.(slot, modelId) === true;
 }
 
 export function pickUsableAntigravitySlot(
   host: AccountFailoverHost,
-  options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string },
+  options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string; requireCatalogConfirmed?: boolean },
 ): AntigravityAccountSlotId | undefined {
+  if (hasAnyRestrictedSlot(host)) return undefined;
   const now = host.now();
   const modelId = options?.modelId;
+  const cliVersion = host.expectedCliVersion?.();
   const channel = modelId ? antigravityChannelForModel(modelId) : 'unknown';
   const candidates: Array<{
     slot: AntigravityAccountSlotId;
@@ -152,21 +185,32 @@ export function pickUsableAntigravitySlot(
     lacksRank: number;
     rankKey: AntigravitySlotRankKey;
     cooldownRank: number;
+    exhaustedRank: number;
+    suspectedRank: number;
     activeRank: number;
   }> = [];
   for (const slot of host.managedSlots()) {
-    if (slot === options?.excludeSlot || !host.isSlotUsable(slot)) continue;
+    if (slot === options?.excludeSlot || !host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
     const knownQuota = host.knownQuota(slot);
     const catalogSupport = modelId
-      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId)
+      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion)
       : 'unknown';
+    if (options?.requireCatalogConfirmed && modelId && catalogSupport !== 'yes') continue;
+    const channelHealth = evaluateAntigravitySlotChannelHealth(knownQuota, channel, (ch) =>
+      host.isChannelSuspected(slot, ch),
+    );
     candidates.push({
       slot,
-      unavailableRank: modelId && host.isModelKnownUnavailable(slot, modelId) ? 1 : 0,
+      unavailableRank:
+        modelId && (host.isModelKnownUnavailable(slot, modelId) || host.isSlotModelUnavailable?.(slot, modelId) === true)
+          ? 1
+          : 0,
       catalogRank: catalogSupport === 'no' ? 1 : 0,
       lacksRank: channel !== 'unknown' && antigravityQuotaLacksChannel(knownQuota, channel) ? 1 : 0,
-      rankKey: slotRankKey(host, slot, channel, knownQuota, modelId),
-      cooldownRank: channel !== 'unknown' && host.slotCooldownFor(slot, channel) > now ? 1 : 0,
+      rankKey: slotRankKey(host, slot, channel, knownQuota, modelId, cliVersion),
+      cooldownRank: host.slotCooldownFor(slot, channel) > now ? 1 : 0,
+      exhaustedRank: channelHealth.exhausted ? 1 : 0,
+      suspectedRank: channelHealth.suspected ? 1 : 0,
       activeRank: slot === host.activeSlot() ? 0 : 1,
     });
   }
@@ -177,6 +221,8 @@ export function pickUsableAntigravitySlot(
       a.lacksRank - b.lacksRank ||
       a.rankKey.freeRank - b.rankKey.freeRank ||
       a.cooldownRank - b.cooldownRank ||
+      a.exhaustedRank - b.exhaustedRank ||
+      a.suspectedRank - b.suspectedRank ||
       compareAntigravityCapabilityPreference(a.rankKey, b.rankKey) ||
       a.activeRank - b.activeRank ||
       a.slot - b.slot,
@@ -197,11 +243,11 @@ export function pickBalancedAntigravitySlot(
   if (host.isDisposed()) return undefined;
   const slots = host.managedSlots();
   if (!slots.some((s) => s !== 1 && host.credentialIsolated(s))) return undefined;
-  for (const s of slots) {
-    if (!host.isLoggedOut(s) && host.credentialIsolated(s) && host.restricted(s)) return undefined;
-  }
+  if (hasAnyRestrictedSlot(host)) return undefined;
   const now = host.now();
   const modelId = options?.modelId;
+  const cliVersion = host.expectedCliVersion?.();
+  const requestedEffort = options?.effort?.trim() || undefined;
   const channel = modelId ? antigravityChannelForModel(modelId) : 'unknown';
   const activeSlot = host.activeSlot();
   const preferredSlot = options?.preferredSlot ?? activeSlot;
@@ -209,6 +255,9 @@ export function pickBalancedAntigravitySlot(
 
   const candidates: Array<{
     slot: AntigravityAccountSlotId;
+    catalogSupport: 'yes' | 'no' | 'unknown';
+    effortConfirmed: boolean;
+    effortExplicitlyUnsupported: boolean;
     errorRank: number;
     overloadedRank: number;
     lowQuotaRank: number;
@@ -221,26 +270,20 @@ export function pickBalancedAntigravitySlot(
   }> = [];
 
   for (const slot of slots) {
-    if (!host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
-    if (modelId && host.isModelKnownUnavailable(slot, modelId)) continue;
+    if (slot === options?.excludeSlot || !host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
+    if (modelId && (host.isModelKnownUnavailable(slot, modelId) || host.isSlotModelUnavailable?.(slot, modelId) === true)) {
+      continue;
+    }
     const catalogSupport = modelId
-      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId)
+      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion)
       : 'unknown';
     if (catalogSupport === 'no') continue;
+    if (options?.requireCatalogConfirmed && modelId && catalogSupport !== 'yes') continue;
     const knownQuota = host.knownQuota(slot);
     if (channel !== 'unknown' && antigravityQuotaLacksChannel(knownQuota, channel)) continue;
     if (host.slotCooldownFor(slot, channel) > now) continue;
-    if (channel !== 'unknown') {
-      if (antigravityQuotaStatus(knownQuota, channel) === 'exhausted') continue;
-      if (host.isChannelSuspected(slot, channel)) continue;
-    } else if (knownQuota && knownQuota.windows.length > 0) {
-      const presentChannels = [...new Set(knownQuota.windows.map((w) => w.channel))];
-      const allBlocked =
-        presentChannels.length > 0 &&
-        presentChannels.every(
-          (ch) => antigravityQuotaStatus(knownQuota, ch) === 'exhausted' || host.isChannelSuspected(slot, ch),
-        );
-      if (allBlocked) continue;
+    if (evaluateAntigravitySlotChannelHealth(knownQuota, channel, (ch) => host.isChannelSuspected(slot, ch)).blocked) {
+      continue;
     }
 
     const loadContext = {
@@ -258,8 +301,16 @@ export function pickBalancedAntigravitySlot(
     const confirmedHealthy =
       channel !== 'unknown' &&
       (host.candidateCacheFreshAvailable(slot, channel) || host.recentHealthyAt(slot, channel) !== undefined);
+    const slotEfforts = modelId && requestedEffort ? host.slotEffortsForModel?.(slot, modelId) : undefined;
+    const effortConfirmed = Boolean(requestedEffort && slotEfforts && slotEfforts.efforts.includes(requestedEffort));
+    const effortExplicitlyUnsupported = Boolean(
+      requestedEffort && slotEfforts && slotEfforts.efforts.length > 0 && !effortConfirmed,
+    );
     candidates.push({
       slot,
+      catalogSupport,
+      effortConfirmed,
+      effortExplicitlyUnsupported,
       errorRank: viewStatus === 'error' ? 1 : 0,
       overloadedRank: activeLoad >= softCap ? 1 : 0,
       lowQuotaRank: lowQuota ? 1 : 0,
@@ -272,6 +323,7 @@ export function pickBalancedAntigravitySlot(
     });
   }
 
+  const hasConfirmedEffortCandidate = Boolean(requestedEffort) && candidates.some((c) => c.effortConfirmed);
   candidates.sort(
     (a, b) =>
       a.rankKey.freeRank - b.rankKey.freeRank ||
@@ -279,8 +331,13 @@ export function pickBalancedAntigravitySlot(
       a.overloadedRank - b.overloadedRank ||
       a.lowQuotaRank - b.lowQuotaRank ||
       (a.overloadedRank > 0 ? a.activeLoad - b.activeLoad : 0) ||
+      (hasConfirmedEffortCandidate
+        ? (a.effortExplicitlyUnsupported ? 1 : 0) - (b.effortExplicitlyUnsupported ? 1 : 0)
+        : 0) ||
       compareAntigravityCapabilityPreference(a.rankKey, b.rankKey) ||
       a.activeLoad - b.activeLoad ||
+      (hasConfirmedEffortCandidate ? (a.effortConfirmed ? 0 : 1) - (b.effortConfirmed ? 0 : 1) : 0) ||
+      (modelId ? (a.catalogSupport === 'yes' ? 0 : 1) - (b.catalogSupport === 'yes' ? 0 : 1) : 0) ||
       a.confirmedHealthyRank - b.confirmedHealthyRank ||
       b.remainingFraction - a.remainingFraction ||
       a.preferredRank - b.preferredRank ||
@@ -341,6 +398,7 @@ async function verifyFailoverSource(
   const sourceCatalogSupport = antigravityCatalogSupportsModel(
     antigravityCatalogKeyForSlot(host.cliPath(), current),
     modelId,
+    host.expectedCliVersion?.(),
   );
   const sourceUsageModels = host.usageGroupModels(current);
   const sourceHasUsageList = channel !== 'unknown' && Boolean(sourceUsageModels?.[channel]?.length);
@@ -400,6 +458,7 @@ function fastSwitchCandidateReason(
   const knownQuota = host.knownQuota(slot);
   const provenFree = slotProvenFree(host, slot, knownQuota);
   if (host.candidateCacheFreshAvailable(slot, channel)) {
+    if (isSlotUnavailableForModel(host, slot, modelId)) return undefined;
     return 'cached-quota';
   }
   const viewStatus = host.knownView(slot)?.status;
@@ -502,12 +561,13 @@ function slotPassesCandidateFilter(
   if (host.isLoggedOut(slot) || !host.credentialIsolated(slot)) return undefined;
   if (host.restricted(slot) || !host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) return undefined;
   if (host.authBlocked(slot) && !host.credentialsRefreshedSinceAuthRequired(slot)) return undefined;
-  if (host.isModelKnownUnavailable(slot, modelId)) return undefined;
-  const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
+  if (isSlotUnavailableForModel(host, slot, modelId)) return undefined;
+  const cliVersion = host.expectedCliVersion?.();
+  const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion);
   if (catalogSupport === 'no') return undefined;
   const knownQuota = host.knownQuota(slot);
   if (antigravityQuotaLacksChannel(knownQuota, channel)) return undefined;
-  if (skipProvenFree && catalogSupport !== 'yes' && slotProvenFree(host, slot, knownQuota)) return undefined;
+  if (skipProvenFree && catalogSupport !== 'yes' && slotProvenFree(host, slot, knownQuota, cliVersion)) return undefined;
   if (host.slotCooldownFor(slot, channel) > now) return undefined;
   if (antigravityQuotaStatus(knownQuota, channel) === 'exhausted') return undefined;
   return { catalogSupport, knownQuota };
@@ -528,12 +588,13 @@ function hasAnyOtherNonFreeCandidate(
     if (host.isLoggedOut(slot) || !host.credentialIsolated(slot)) continue;
     if (host.restricted(slot) || !host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) continue;
     if (host.authBlocked(slot) && !host.credentialsRefreshedSinceAuthRequired(slot)) continue;
-    if (host.isModelKnownUnavailable(slot, modelId)) continue;
-    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
+    if (isSlotUnavailableForModel(host, slot, modelId)) continue;
+    const cliVersion = host.expectedCliVersion?.();
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion);
     if (catalogSupport === 'no') continue;
     const knownQuota = host.knownQuota(slot);
     if (antigravityQuotaLacksChannel(knownQuota, channel)) continue;
-    if (slotProvenFree(host, slot, knownQuota)) continue;
+    if (slotProvenFree(host, slot, knownQuota, cliVersion)) continue;
     if (host.slotCooldownFor(slot, channel) > now) continue;
     if (antigravityQuotaStatus(knownQuota, channel) === 'exhausted' && knownQuota) {
       const reset = antigravityQuotaResetAt(knownQuota, channel);
@@ -567,7 +628,7 @@ export function hasOtherNonOverloadedCandidate(
 
 export type CoalescedWaiterSwitchPlan =
   | { action: 'use'; slot: AntigravityAccountSlotId }
-  | { action: 'reprobe' }
+  | { action: 'reprobe'; fallbackSlot?: AntigravityAccountSlotId }
   | { action: 'return'; result: AntigravityFailoverResult };
 
 export function pickSwitchSlotForCoalescedWaiter(
@@ -578,7 +639,9 @@ export function pickSwitchSlotForCoalescedWaiter(
   context?: AntigravityFailoverContext,
 ): CoalescedWaiterSwitchPlan {
   if (host.isDisposed()) return { action: 'return', result: { kind: 'unconfirmed' } };
-  if (host.restricted(current)) return { action: 'return', result: { kind: 'restricted' } };
+  if (host.restricted(current) || hasAnyRestrictedSlot(host)) {
+    return { action: 'return', result: { kind: 'restricted' } };
+  }
   const channel = antigravityChannelForModel(modelId);
   const skipProvenFree = (context?.reason ?? 'quota') === 'model-unavailable';
   const now = host.now();
@@ -621,12 +684,12 @@ export function pickSwitchSlotForCoalescedWaiter(
   const exclude = [current, ...ready.map((r) => r.slot)];
   if (best.rankKey.freeRank === 1) {
     if (hasAnyOtherNonFreeCandidate(host, exclude, modelId, channel, now)) {
-      return { action: 'reprobe' };
+      return { action: 'reprobe', fallbackSlot: best.slot };
     }
     return { action: 'use', slot: best.slot };
   }
   if (hasOtherNonOverloadedCandidate(host, exclude, modelId, context, true)) {
-    return { action: 'reprobe' };
+    return { action: 'reprobe', fallbackSlot: best.slot };
   }
   return { action: 'use', slot: best.slot };
 }
@@ -656,8 +719,9 @@ export function pickPreTurnAntigravityFailover(
     if (slot === fromSlot || host.isLoggedOut(slot) || !host.credentialIsolated(slot)) continue;
     if (!host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) continue;
     if (host.authBlocked(slot)) continue;
-    if (host.isModelKnownUnavailable(slot, modelId)) continue;
-    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
+    if (isSlotUnavailableForModel(host, slot, modelId)) continue;
+    const cliVersion = host.expectedCliVersion?.();
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion);
     if (catalogSupport === 'no') continue;
     const knownQuota = host.knownQuota(slot);
     if (antigravityQuotaLacksChannel(knownQuota, channel)) continue;
@@ -669,7 +733,7 @@ export function pickPreTurnAntigravityFailover(
     candidates.push({
       slot,
       reason,
-      rankKey: slotRankKey(host, slot, channel, knownQuota, modelId),
+      rankKey: slotRankKey(host, slot, channel, knownQuota, modelId, cliVersion),
       suspectedRank: 0,
       overloadedRank: softCap.overloadedRank,
       activeLoad: softCap.activeLoad,
@@ -715,13 +779,12 @@ export async function evaluateAntigravityFailover(
   } else if (isModelUnavailable) {
     host.noteModelUnavailable(current, modelId);
   }
+  if (hasAnyRestrictedSlot(host)) return { kind: 'restricted' };
   const skipProvenFree = isModelUnavailable;
 
   const activeSlot = host.activeSlot();
   const preferredSlot = channel !== 'unknown' ? host.preferredSlotFor(channel) : undefined;
-  const candidates: Array<
-    RankedCandidate & { statusBucket: number; catalogSupport: ReturnType<typeof antigravityCatalogSupportsModel> }
-  > = [];
+  const candidates: Array<RankedCandidate & { statusBucket: number }> = [];
   let sawModelCapableExhausted = false;
   for (const slot of host.managedSlots()) {
     if (slot === current || host.isLoggedOut(slot) || !host.credentialIsolated(slot)) continue;
@@ -732,12 +795,13 @@ export async function evaluateAntigravityFailover(
       if (host.credentialsRefreshedSinceAuthRequired(slot)) host.onCredentialsRefreshed(slot);
       else continue;
     }
-    if (host.isModelKnownUnavailable(slot, modelId)) continue;
-    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
+    if (isSlotUnavailableForModel(host, slot, modelId)) continue;
+    const cliVersion = host.expectedCliVersion?.();
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion);
     if (catalogSupport === 'no') continue;
     const knownQuota = host.knownQuota(slot);
     if (antigravityQuotaLacksChannel(knownQuota, channel)) continue;
-    const knownFree = slotProvenFree(host, slot, knownQuota);
+    const knownFree = slotProvenFree(host, slot, knownQuota, cliVersion);
     if (skipProvenFree && catalogSupport !== 'yes' && knownFree) {
       continue;
     }
@@ -759,7 +823,6 @@ export async function evaluateAntigravityFailover(
     const softCap = computeSoftCapMetrics(host, slot, channel, knownQuota, context);
     candidates.push({
       slot,
-      catalogSupport,
       statusBucket: view?.status === 'error' ? 2 : knownStatus === 'exhausted' ? 1 : 0,
       rankKey: slotRankKey(host, slot, channel, knownQuota, modelId),
       suspectedRank: channel !== 'unknown' && host.isChannelSuspected(slot, channel) ? 1 : 0,
@@ -788,39 +851,59 @@ export async function evaluateAntigravityFailover(
       channelPreferredRank: preferredSlot !== undefined && slot === preferredSlot ? 0 : 1,
     });
   };
-  for (const { slot, catalogSupport } of candidates) {
+  for (const { slot } of candidates) {
     if (host.isDisposed()) return { kind: 'unconfirmed' };
-    if (host.restricted(slot)) return { kind: 'restricted' };
+    if (hasAnyRestrictedSlot(host)) return { kind: 'restricted' };
+    if (!host.isSlotUsable(slot) || host.isLoggingIn(slot) || isSlotUnavailableForModel(host, slot, modelId)) {
+      continue;
+    }
+    const catalogKey = antigravityCatalogKeyForSlot(host.cliPath(), slot);
+    const preQuerySupport = antigravityCatalogSupportsModel(catalogKey, modelId, host.expectedCliVersion?.());
+    if (preQuerySupport === 'no') continue;
     const cachedQuota = host.knownQuota(slot);
     const cachedFree = slotProvenFree(host, slot, cachedQuota);
     if (
       channel !== 'unknown' &&
-      fastSwitchCandidateReason(host, slot, modelId, channel, catalogSupport, host.now()) !== undefined
+      fastSwitchCandidateReason(host, slot, modelId, channel, preQuerySupport, host.now()) !== undefined
     ) {
       if (!cachedFree) return { kind: 'switch', slot };
-      if (!skipProvenFree || catalogSupport === 'yes') pushFreeFallback(slot, cachedQuota);
+      if (!skipProvenFree || preQuerySupport === 'yes') pushFreeFallback(slot, cachedQuota);
       continue;
     }
     const candidate = await host.queryAccount(slot, true);
-    if (candidate.status === 'restricted') return { kind: 'restricted' };
+    if (host.isDisposed()) return { kind: 'unconfirmed' };
+    if (candidate.status === 'restricted' || hasAnyRestrictedSlot(host)) return { kind: 'restricted' };
+    if (!host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
     if (candidate.status !== 'ready') {
       if (candidate.status === 'error' || candidate.status === 'unknown') {
         sawCandidateUnconfirmed = true;
       }
       continue;
     }
-    const freshFree = slotProvenFree(host, slot, candidate.quota);
-    if (skipProvenFree && catalogSupport !== 'yes' && freshFree) {
+    const freshSupport = antigravityCatalogSupportsModel(catalogKey, modelId, host.expectedCliVersion?.());
+    if (freshSupport === 'no' || isSlotUnavailableForModel(host, slot, modelId)) {
       continue;
     }
-    const candidateStatus = antigravityQuotaStatus(candidate.quota, channel);
+    const freshFree = slotProvenFree(host, slot, candidate.quota);
+    if (skipProvenFree && freshSupport !== 'yes' && freshFree) {
+      continue;
+    }
+    let candidateStatus = antigravityQuotaStatus(candidate.quota, channel);
+    if (isModelUnavailable && channel === 'unknown' && freshSupport === 'yes') {
+      const windows = candidate.quota?.windows ?? [];
+      const presentChannels = [...new Set(windows.map((w) => w.channel))];
+      const allExhausted =
+        presentChannels.length > 0 &&
+        presentChannels.every((ch) => antigravityQuotaStatus(candidate.quota, ch) === 'exhausted');
+      candidateStatus = allExhausted ? 'exhausted' : 'available';
+    }
     if (candidateStatus === 'available') {
       if (!freshFree) return { kind: 'switch', slot };
       pushFreeFallback(slot, candidate.quota);
       continue;
     }
     if (candidateStatus === 'exhausted') {
-      if (!skipProvenFree || catalogSupport === 'yes' || !freshFree) {
+      if (!skipProvenFree || freshSupport === 'yes' || !freshFree) {
         sawModelCapableExhausted = true;
       }
       if (candidate.quota && channel !== 'unknown') {
@@ -830,9 +913,34 @@ export async function evaluateAntigravityFailover(
       sawCandidateUnconfirmed = true;
     }
   }
-  if (freeFallbacks.length > 0) {
-    freeFallbacks.sort(compareRankedCandidates);
-    return { kind: 'switch', slot: freeFallbacks[0]!.slot };
+  if (hasAnyRestrictedSlot(host)) return { kind: 'restricted' };
+  const afterNow = host.now();
+  const afterCliVersion = host.expectedCliVersion?.();
+  const usableFreeFallbacks = freeFallbacks.filter((f) => {
+    if (!host.isSlotUsable(f.slot) || host.isLoggingIn(f.slot) || isSlotUnavailableForModel(host, f.slot, modelId)) {
+      return false;
+    }
+    if (host.slotCooldownFor(f.slot, channel) > afterNow) return false;
+    if (
+      evaluateAntigravitySlotChannelHealth(host.knownQuota(f.slot), channel, (ch) =>
+        host.isChannelSuspected(f.slot, ch),
+      ).blocked
+    ) {
+      return false;
+    }
+    if (skipProvenFree) {
+      const support = antigravityCatalogSupportsModel(
+        antigravityCatalogKeyForSlot(host.cliPath(), f.slot),
+        modelId,
+        afterCliVersion,
+      );
+      if (support !== 'yes') return false;
+    }
+    return true;
+  });
+  if (usableFreeFallbacks.length > 0) {
+    usableFreeFallbacks.sort(compareRankedCandidates);
+    return { kind: 'switch', slot: usableFreeFallbacks[0]!.slot };
   }
   if (isModelUnavailable && !sawModelCapableExhausted) {
     return sawCandidateUnconfirmed ? { kind: 'candidates-unconfirmed' } : { kind: 'model-unavailable' };

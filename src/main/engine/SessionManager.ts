@@ -45,7 +45,7 @@ import type {
   TowerBranchList,
   TowerInboxView,
 } from '@shared/types';
-import type { AntigravityAccountSlotId } from '@shared/antigravity';
+import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
 import { type RaceBuilderChangeSummary, type RaceBuilderRevertResult, type RaceGroup } from '@shared/race';
@@ -458,6 +458,28 @@ export class SessionManager implements SessionPort {
     patchRuntimeSnapEntry(this.runtimeSnaps, sessionId, patch);
   }
 
+  /** 清理受 Antigravity 同槽重登/降级/登出/CLI 变更影响的会话运行时模型与思考档快照，避免旧 Pro 列表覆盖新目录。 */
+  clearAntigravityRuntimeModels(slot?: AntigravityAccountSlotId | 'active'): void {
+    for (const [id, s] of this.sessions) {
+      if (!antigravityAccountPoolSupported(s.meta.engine)) continue;
+      const bound = s.meta.antigravityAccountSlot;
+      const matches =
+        slot === undefined
+          ? true
+          : slot === 'active'
+            ? bound === undefined
+            : bound === slot || bound === undefined;
+      if (!matches) continue;
+      this.eventRouter.clearRuntimeModelsAndThinking(id);
+      const snap = this.runtimeSnaps.get(id);
+      if (!snap || (snap.models === undefined && snap.thinking === undefined)) continue;
+      const next = { ...snap };
+      delete next.models;
+      delete next.thinking;
+      this.runtimeSnaps.set(id, next);
+    }
+  }
+
   /** kimi KAP 目录（server 级共享缓存，见 `KapServerHost.fetchModelCatalog`）。
    *  目录水合**一次调用**同时取展示名与思考档位（手机端不持引擎目录）；
    *  桌面侧不经过这里 —— 它消费会话事件里的 `models.update.catalog` 载荷。 */
@@ -471,7 +493,12 @@ export class SessionManager implements SessionPort {
    *  （off/auto + 精细档，与桌面 effort.ts 的 omp 值域同口径）。目录拉取失败/模型
    *  无声明/引擎不适用 → undefined（手机端选择器保持隐藏）。 */
   async engineEffortsFor(engine: EngineId, modelId: string, antigravityCatalogKey?: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
-    return resolveEngineEffortsFor(engine, modelId, { opencode: this.opencodeHost, dsh: this.dshCatalog, ...(antigravityCatalogKey ? { antigravityCatalogKey } : {}) });
+    return resolveEngineEffortsFor(engine, modelId, {
+      opencode: this.opencodeHost,
+      dsh: this.dshCatalog,
+      ...(antigravityCatalogKey ? { antigravityCatalogKey } : {}),
+      antigravityCliPath: this.settings.get().antigravityCliPath || undefined,
+    });
   }
 
   /** 逐 token IPC 合批（P0）：每帧（16ms）最多一次 webContents.send，
@@ -1952,6 +1979,18 @@ export class SessionManager implements SessionPort {
     return this.runtimeLifecycle.switchAntigravityAccountManual(sessionId, slot);
   }
 
+  async rehomeAntigravitySlotForModel(sessionId: string, modelId: string, effort?: string): Promise<boolean> {
+    return this.runtimeLifecycle.rehomeAntigravitySlotForModel(sessionId, modelId, effort);
+  }
+
+  clampAntigravityEffortForSession(
+    sessionId: string,
+    effort: string | undefined,
+    modelIdOverride?: string,
+  ): string | undefined {
+    return this.runtimeLifecycle.clampAntigravityEffortForSession(sessionId, effort, modelIdOverride);
+  }
+
   /** 子代理模型会话覆盖：写 meta 并持久化，随后通知活跃 adapter（claude 会在
    *  下一条消息回合边界重启生效）。模型值 'inherit' 会压过全局具体模型。 */
   async setSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void> {
@@ -2100,7 +2139,10 @@ export class SessionManager implements SessionPort {
 
   /** 持久化会话级思考深度（渲染层 picker/新建默认写入；null = 清除， 回落到引擎默认解析链）。 */
   setEffort(sessionId: string, effort: string | null): void {
-    this.subagentCoordinator.setEffort(sessionId, effort);
+    const effective = effort
+      ? (this.clampAntigravityEffortForSession(sessionId, effort) ?? effort)
+      : effort;
+    this.subagentCoordinator.setEffort(sessionId, effective);
   }
 
   /** 权限档写入口。 */

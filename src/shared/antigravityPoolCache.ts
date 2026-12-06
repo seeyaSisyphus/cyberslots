@@ -104,3 +104,17 @@ export function clearAntigravityPoolCache(key: object | undefined | null): void 
   }
   buckets.delete(key);
 }
+
+/** 账号池目录相关变化指纹（主进程 / 桌面 / 手机统一真源）：归一化 unknown/ready 避免 /usage 轮询风暴，完整覆盖 cliMissing / activeSlot / configured / 健康态 / email / tier / catalogModels。 */
+export function antigravityPoolCatalogSignature(
+  snapshot: AntigravityAccountPoolSnapshot | undefined,
+): string {
+  if (!snapshot) return '';
+  const slots = snapshot.accounts
+    .map((acc) => {
+      const health = acc.status === 'unknown' || acc.status === 'ready' ? 'ok' : acc.status;
+      return `${acc.slot}:${acc.configured ? 1 : 0}:${health}:${acc.email ?? ''}:${acc.tier?.id ?? ''}:${(acc.catalogModels ?? []).join(',')}`;
+    })
+    .join(';');
+  return `${snapshot.cliMissing ? 1 : 0}|${snapshot.activeSlot}|${slots}`;
+}
