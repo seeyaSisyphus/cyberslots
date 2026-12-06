@@ -136,4 +136,41 @@ describe('CodexSubagents', () => {
     }
     expect(events.some((e) => e.type === 'tool.upsert' && e.toolCallId === 'subagent:sub-2')).toBe(true);
   });
+
+  it('accumulates streaming text.delta via lazy fallbackChunks and resolves closing summary verbatim', () => {
+    const { host, events } = createHost();
+    const subagents = new CodexSubagents(host, { reviewer: 'gpt-5-mini' });
+    const collab = decodeCodexInboundNotification(
+      'item/completed',
+      {
+        item: {
+          id: 'collab-lazy',
+          type: 'collabToolCall',
+          tool: 'spawn_agent',
+          status: 'inProgress',
+          prompt: 'Check memory safety',
+          receiverThreadIds: ['sub-lazy'],
+          model: 'gpt-5-mini',
+        },
+      },
+      { turnId: 2 },
+    );
+    if (collab.notification.kind === 'item' && collab.notification.item?.kind === 'collabToolCall') {
+      subagents.handleCollabToolCall(collab.notification.item);
+    }
+
+    const body = `HEAD-${'x'.repeat(20_000)}\nTAIL-LINE`;
+    for (const chunk of [body.slice(0, 8_000), body.slice(8_000)]) {
+      subagents.onSubagentEvent('sub-lazy', { kind: 'text.delta', delta: chunk });
+    }
+    subagents.onSubagentEvent('sub-lazy', { kind: 'thinking.delta', delta: 'thinking line\nfinal think' });
+    subagents.onSubagentEvent('sub-lazy', { kind: 'turn.completed', status: 'completed' });
+
+    const closed = events.find(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+        e.type === 'tool.upsert' && e.toolCallId === 'subagent:sub-lazy' && e.status === 'completed',
+    );
+    expect(closed?.content?.text).toBe(body);
+    subagents.dispose();
+  });
 });

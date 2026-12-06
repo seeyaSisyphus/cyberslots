@@ -224,3 +224,13 @@ SessionManager.forward()  ───► 【主进程权威 MessageStore】 (内�
 - 按契约 417 **未跑全量**；Windows 长会话（含两个仍在输出的子代理）的输入流畅度与 `<id>.json` 写频**待用户实测**。
 
 **行为口诀**：**「工具卡只发变的那截，没变就别发；快照阈值跟着历史长，干净了就别写；计划卡要挪就换新 id —— 老 id 的位置一寸都不许动」**。
+
+## 追加：子代理 `progress.tail` 快照语义与瞬态标记剥除（2026-12-06，功能设计遗漏收口，契约 779 · 详见 §4.376）
+
+- **判据（两处行为设计不一致）**：`ToolCardRegistry.mergeContent` 的注释与实现一直是「数组 = 该字段的**完整快照**、整值替换」，而 `messageFoldHelpers.mergeToolContent` 把每帧的「最近 20 行滑窗」当**新增行**追加并封顶 200 —— 同一交互两条入口只规划了其中一条，实测 7 张子代理卡的 `progress.tail` 全部打满 200 行而唯一行只有 30–35 条（约 10 倍重复），直接放大消息快照、journal 与 IPC / RPC 投影（崩前该会话快照约 9–10 MB、journal 约 4–5 MB 级）。
+- **显式写入语义**：`ToolCallContent.progress` 新增两个**瞬态提示**字段 —— `tailMode?: 'append' | 'snapshot'` 与 `tailReset?: boolean`。`mergeSlidingTail(prev, next, maxLen, mode, tailReset)`：`snapshot` 走最长前后缀重叠去重（滑窗不再重复膨胀）、`append` / 缺省走真追加（**不吞掉合法的重复句**）、`tailReset` 先丢旧 tail 并清掉陈旧 `progress.line`；无新增行时返回 `prev` 原引用（零 op / 零 journal）。
+- **落盘前剥除**：新增 `stripProgressTailMode()`，在首次 `tool.upsert` 建卡、终态帧（`!incoming.progress`）、合并结果三处统一剥除 `tailMode` / `tailReset`，持久消息里不留瞬态字段。
+- **生产帧**：`claudeSubagents` 的滑窗快照帧显式携带 `tailMode: 'snapshot'`，回卷后首帧带 `tailReset: true`；其余引擎缺省即旧行为（相邻单行去重），无需逐引擎改造。
+- **验证**：`src/shared/messageFold.test.ts` 新增「20 行滑窗快照增量合并」「`tailMode` 首帧 / 终态 / 空帧全路径剥除」「`append` 不吞重复句」等用例；`src/shared/messageOps.test.ts` 的 `diff → patchTool → applyOps` 对拍逐字一致；按契约 417 未跑全量。
+
+**行为口诀**：**「快照就是快照 —— 滑窗帧必须显式声明 snapshot，否则折叠层只能当它在追加」**。

@@ -285,6 +285,39 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(content.progress?.transcript?.map((e) => e.seq)).toEqual([1, 2]);
   });
 
+  it('tool.upsert：tailReset 且无新进度行时清除陈旧 line/tail/events 并剥除瞬态控制键', () => {
+    let msgs = fold([], {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'tr-1', toolName: 'Agent', toolKind: 'task', status: 'in_progress',
+      content: {
+        subagent: { agentType: 'task' },
+        progress: {
+          line: 'OLD_STALE',
+          tail: ['OLD_STALE'],
+          tailMode: 'snapshot',
+          events: [{ kind: 'text', title: 'OLD_STALE', ts: 1 }],
+        },
+      },
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'tr-1', status: 'in_progress',
+      content: {
+        progress: {
+          tail: [],
+          tailMode: 'snapshot',
+          tailReset: true,
+          events: [],
+        },
+      },
+    }, ctx);
+    const progress = (msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress;
+    expect(progress?.tail).toEqual([]);
+    expect(progress?.events).toEqual([]);
+    expect(progress?.line).toBeUndefined();
+    expect(progress && 'line' in progress).toBe(false);
+    expect(progress && 'tailReset' in progress).toBe(false);
+    expect(progress && 'tailMode' in progress).toBe(false);
+  });
+
   it('tool.upsert：相同内容帧零开销跳过（保持 messages 数组与条目同引用）', () => {
     let msgs = fold([], {
       type: 'tool.upsert',
@@ -326,6 +359,95 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
       },
     }, ctx);
     expect(repeat).toBe(msgs);
+  });
+
+  it('tool.upsert：20 行滑动快照增量合并不产生重复膨胀，相同尾切片保持同引用且剥除 tailMode', () => {
+    let msgs: UnifiedMessage[] = [];
+    for (let i = 1; i <= 25; i++) {
+      const start = Math.max(1, i - 19);
+      const snapshot = Array.from({ length: i - start + 1 }, (_, k) => `L${start + k}`);
+      msgs = fold(msgs, {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sliding-tail-1',
+        toolName: 'Agent',
+        status: 'in_progress',
+        content: { progress: { line: `L${i}`, tail: snapshot, tailMode: 'snapshot' } },
+      }, ctx);
+    }
+    const content = (msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(content.progress?.tail).toEqual(Array.from({ length: 25 }, (_, i) => `L${i + 1}`));
+    expect('tailMode' in (content.progress ?? {})).toBe(false);
+
+    // 重发当前末尾 20 行窗口：最长前后缀重叠命中全部 20 行，零变化同引用跳过
+    const sameTailSnapshot = Array.from({ length: 20 }, (_, i) => `L${i + 6}`);
+    const repeat = fold(msgs, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'sliding-tail-1',
+      status: 'in_progress',
+      content: { progress: { line: 'L25', tail: sameTailSnapshot, tailMode: 'snapshot' } },
+    }, ctx);
+    expect(repeat).toBe(msgs);
+
+    // 非 snapshot 模式（未标明 / explicit append）不得吞掉重复多行增量
+    let appendMsgs = fold([], {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'append-dup-1',
+      toolName: 'Agent',
+      status: 'in_progress',
+      content: { progress: { line: 'B', tail: ['A', 'B'] } },
+    }, ctx);
+    appendMsgs = fold(appendMsgs, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'append-dup-1',
+      status: 'in_progress',
+      content: { progress: { line: 'B', tail: ['A', 'B'] } },
+    }, ctx);
+    expect((appendMsgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.tail).toEqual(['A', 'B', 'A', 'B']);
+
+    // explicit append 对相邻相同单行也不吞重
+    let explicitAppend = fold([], {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'append-dup-2',
+      toolName: 'Agent',
+      status: 'in_progress',
+      content: { progress: { line: 'A', tail: ['A'], tailMode: 'append' } },
+    }, ctx);
+    explicitAppend = fold(explicitAppend, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'append-dup-2',
+      status: 'in_progress',
+      content: { progress: { line: 'A', tail: ['A'], tailMode: 'append' } },
+    }, ctx);
+    expect((explicitAppend[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.tail).toEqual(['A', 'A']);
+
+    // 首帧及无 progress 终态帧也必须确保 tailMode 被彻底剥除
+    const firstSnap = fold([], {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'strip-single-1',
+      toolName: 'Agent',
+      status: 'in_progress',
+      content: { progress: { line: 'L1', tail: ['L1'], tailMode: 'snapshot' } },
+    }, ctx);
+    const firstProgress = (firstSnap[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress;
+    expect(firstProgress).toEqual({ line: 'L1', tail: ['L1'] });
+    expect('tailMode' in (firstProgress ?? {})).toBe(false);
+
+    const terminalNoProgress = fold(firstSnap, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'strip-single-1',
+      status: 'completed',
+      content: { text: 'done' },
+    }, ctx);
+    const termProgress = (terminalNoProgress[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress;
+    expect('tailMode' in (termProgress ?? {})).toBe(false);
   });
 
   it('plan.update：sessionLevel 已在尾原位刷新、非尾挂尾换新 id 不触发重排；同回合就地刷新；否则追加', () => {

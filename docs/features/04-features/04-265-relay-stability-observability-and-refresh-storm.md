@@ -221,4 +221,13 @@ node scripts/probe-relay-health.mjs 2026-09-26 60   # 只看最近 60 分钟
 - **提交与验证**：代码见 `44fbc9bc`（`mobile/src/store/remoteStore.ts` + `mobile/src/store/remoteStore.relayFailover.test.ts`）；i18n 键随共享词典文件并入 `65041298`。定向 6 文件 **118 例全绿**（`remoteStore.relayFailover` 31 / `client.relayFailover` 45 / `client.pingFailover` 18 / `ConnectionRecoveryCard` 11 / `HomePage.relayFailover` 9 / `ServerSelectSheet` 4）；新增判据用例在旧实现上**实际打红**（单次瞬断即换腿等 5 处）；`npm run typecheck:mobile` 通过；按契约 417 **未跑全量**。
 - **待用户真机实测**：① 两条链路都在时反复锁屏 / 回前台，应稳定留在当前腿、**不弹切换提示**；② 只停桌面端局域网接入（保持 Wi-Fi），应在恢复窗口耗尽后才切到备用并出现 5s 提示；③ 当前腿恢复后**不自动切回**。
 
+## 10. 出站分级背压与远程指纹去重（2026-12-06，功能设计遗漏收口，契约 780 · 详见 §4.376）
+
+- **判据**：此前只有画面帧有高水位（`SCREENCAST_WS_HIGH_WATER_BYTES = 256 KiB`），普通文本帧 `sendRaw()` 完全没有上界 —— 慢连接叠加合法大正文（子代理转录整体替换帧）可无界排队，把控制面 RPC 与审批一起拖死。
+- **两级水位（`src/main/remote/relayLeg.ts`）**：`RAW_EVENT_HIGH_WATER_BYTES = 4 MiB` / `RAW_CRITICAL_HIGH_WATER_BYTES = 32 MiB`。4–32 MiB 之间**只丢弃可被下一帧覆盖的无状态推送**（`EPHEMERAL_SHEDDABLE_METHODS` 白名单当前仅 `device.metrics`；且必须是 relay 直发帧、无 `id` 的非 RPC 帧）；`terminal.data`、`session.taskProgress`、`session.turnEnded`、`session.invalidate`、RPC 应答与 relay 控制帧一律照常发送 —— **追加型流丢一帧就是永久缺字**，而 `device.metrics` 下一拍自然覆盖。≥32 MiB 直接 `terminate()` 触发断线重连，由既有 `session.sync` 全量对账恢复。告警 5s 节流，`sendRaw` 返回布尔供上层判定。
+- **远程指纹（`src/main/remote/taskProgressCoalescer.ts`）**：`entrySignature` 的整条 `JSON.stringify` 换成 `entryFingerprint` —— 双 32 位滚动哈希 + 各字段长度，覆盖 `toolCallId` / `ts` / `streaming` / `ok` / `locations` / `diff` / `patch` / `additions` / `deletions` 等全部远端投影字段，**零大串序列化分配、零长正文驻留**（200 张卡不再各存一份全量转录文本）。`pushTaskProgress` / `pushInvalidate` 返回 `false` 时不写 `sentByCard`、保留 pending 待下次重试；`noteActivityInvalidate` 先推进 `activityLastPushAt` 再重试，消除持续失败时的 0ms 定时器自旋。
+- **验证**：`src/main/remote/relayLeg.test.ts`（中水位只丢 `device.metrics`、`terminal.data` / `session.taskProgress` / RPC 照发、≥32 MiB terminate、`RpcRequest` / 非 `OPEN` / 发送抛错出口）、`src/main/remote/taskProgressCoalescer.test.ts`（单字段指纹变化、推送失败保留 pending 后重试一次、invalidate 退避）、`remoteService.taskProgress` / `relayPayloadLimit` 等定向 7 文件全绿；按契约 417 未跑全量。
+
+**行为口诀**：**「背压只许丢可被下一帧覆盖的东西 —— 追加型流丢一帧就是永久缺字」**。
+
 > [← 返回总览](../index.md)

@@ -218,13 +218,22 @@ export interface PendingQuestionFlow {
 /** 子代理（Task 工具）卡状态。 */
 export interface ClaudeSubagentCard {
   turnId?: number;
-  textBuf: string;
+  /** 仅作无结构化终态正文时的回退缓冲，只 push 不在流式期拼接切片。 */
+  fallbackChunks: string[];
+  /** 有界滚动末尾窗口（<= SUBAGENT_PROGRESS_LINE_TAIL），供进度行提取。 */
+  progressLineBuf: string;
   thinkBuf: string;
   tail: string[];
   events: SubagentProgressEvent[];
   stream: SubagentStream;
   sawTextDelta?: boolean;
   sawThinkDelta?: boolean;
+  /** 契约 512：进度行单一写者粘滞锁；原生 forward 出现后轮询只读退场。 */
+  progressLineSource?: 'forward' | 'poll';
+  /** 轮询文件截断回卷后，下一帧向消息折叠层传递 tailReset 清除旧 tail。 */
+  tailResetPending?: boolean;
+  /** 轮询回卷清除了旧行且尚未产出新非空行：取消收卡时走 phase='cancelled'，避免 cancel-all 复写内核缓存的旧 line。 */
+  polledLineCleared?: boolean;
   model?: string;
   driftCheckedFor?: string;
   configured?: string;

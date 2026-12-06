@@ -77,7 +77,10 @@ export interface SubagentCard {
   toolCallId: string;
   localTurnId: number;
   path: string;
-  textBuf: string;
+  /** 仅作无结构化终态正文时的回退缓冲，只 push 不在流式期拼接切片。 */
+  fallbackChunks: string[];
+  /** 有界滚动末尾窗口（<= SUBAGENT_PROGRESS_LINE_TAIL），供进度行提取。 */
+  progressLineBuf: string;
   thinkBuf: string;
   codexTurnId?: string;
   usageBaseline?: UsageBreakdown;

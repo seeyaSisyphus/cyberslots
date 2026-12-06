@@ -8,10 +8,15 @@
  *  ⑤ 收卡前兑现尾沿（终态不丢最后一段正文）。
  * 不落真实子进程：直调私有 handleLine 驱动事件流。
  */
-import { describe, expect, it } from 'vitest';
+import { dirname, join } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { ClaudeAdapter } from './ClaudeAdapter';
+import { ClaudeOutputPoller } from './claudeOutputPoller';
+import { resetClaudeProbeCache } from './resolveClaude';
 
 /**
  * 旧刀口的**字面量**锚点（常量已在 2026-09-23 去截断时删除）：
@@ -26,17 +31,17 @@ type Json = Record<string, unknown>;
 
 type StreamHandle = { handleLine(line: string): void };
 
-function makeAdapter(): { adapter: ClaudeAdapter; as: StreamHandle; events: EngineEvent[] } {
+function makeAdapter(opts?: { cliEntry?: string }): { adapter: ClaudeAdapter; as: StreamHandle; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
-  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+  const adapter = new ClaudeAdapter({ cwd: '.', ...(opts?.cliEntry ? { cliEntry: opts.cliEntry } : {}) }, (e) => events.push(e));
   return { adapter, as: { handleLine: (raw) => adapter.ingestStreamLine(raw) }, events };
 }
 
 type Upsert = Extract<EngineEvent, { type: 'tool.upsert' }>;
 
 const line = (ev: Json) => JSON.stringify(ev);
-const cardUpserts = (events: EngineEvent[]): Upsert[] =>
-  events.filter((e): e is Upsert => e.type === 'tool.upsert' && e.toolCallId === 'task-1');
+const cardUpserts = (events: EngineEvent[], toolCallId = 'task-1'): Upsert[] =>
+  events.filter((e): e is Upsert => e.type === 'tool.upsert' && e.toolCallId === toolCallId);
 /** 带转录增量的 upsert。 */
 const transcriptEmits = (events: EngineEvent[]): Upsert[] =>
   cardUpserts(events).filter((e) => (e.content?.progress?.transcript?.length ?? 0) > 0);
@@ -255,5 +260,77 @@ describe('ClaudeAdapter 子代理结果正文口径（不计大小全文保留�
     expect(text).toBe('审计结论：无重大问题');
     expect(text).not.toContain('结果已截断');
     await adapter.dispose();
+  });
+
+  it('开启 --forward-subagent-text 时后台 async 回执携带 outputFile 也不启动盘轮询；旧版 CLI 走结构化轮询对照', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-no-poll-'));
+    const writeStubCli = (subDir: string, ver: string): string => {
+      const cli = join(dir, subDir, 'cli.js');
+      mkdirSync(dirname(cli), { recursive: true });
+      writeFileSync(
+        cli,
+        `if (process.argv.includes('--version')) { process.stdout.write(${JSON.stringify(ver + ' (Claude Code)\\n')}); process.exit(0); }\n`,
+      );
+      return cli;
+    };
+    const spyStart = vi.spyOn(ClaudeOutputPoller.prototype, 'start');
+    try {
+      const outputFile = join(dir, 'poison.jsonl');
+      writeFileSync(
+        outputFile,
+        [
+          JSON.stringify({ type: 'api-request', payload: 'SECRET_API_BLOB' }),
+          JSON.stringify({ type: 'user', message: { content: [{ type: 'text', text: 'SECRET_USER_PROMPT' }] } }),
+          JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'CLEAN_ASSISTANT_DISK' }] } }),
+        ].join('\n') + '\n',
+      );
+
+      // 1) 现代 CLI (2.1.230 >= 2.1.220)：不触发 ClaudeOutputPoller.start，也不透传磁盘文件任何内容
+      resetClaudeProbeCache();
+      const modernCli = writeStubCli('v230', '2.1.230');
+      const modern = makeAdapter({ cliEntry: modernCli });
+      modern.as.handleLine(JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: 'task-bg', name: 'Agent', input: { description: '后台任务', prompt: 'run' } }] },
+      }));
+      modern.as.handleLine(JSON.stringify({
+        type: 'user',
+        tool_use_result: { isAsync: true, status: 'async_launched', agentId: 'a-bg', outputFile, canReadOutputFile: true },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'task-bg', content: 'Async agent launched successfully. Task ID: t-no-poll' }] },
+      }));
+      await new Promise((r) => setTimeout(r, 40));
+      const modernFrames = cardUpserts(modern.events, 'task-bg');
+      expect(modernFrames.some((e) => e.content?.background === true)).toBe(true);
+      expect(spyStart).not.toHaveBeenCalled();
+      expect(modernFrames.flatMap((e) => e.content?.progress?.tail ?? []).join('\n')).not.toContain('CLEAN_ASSISTANT_DISK');
+      await modern.adapter.dispose();
+
+      // 2) 旧版 CLI (2.1.197 < 2.1.220)：确实启动轮询并在终态 drain，仅放行 CLEAN_ASSISTANT_DISK
+      resetClaudeProbeCache();
+      const legacyCli = writeStubCli('v197', '2.1.197');
+      const legacy = makeAdapter({ cliEntry: legacyCli });
+      legacy.as.handleLine(JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: 'task-legacy', name: 'Agent', input: { description: '旧版后台', prompt: 'run' } }] },
+      }));
+      legacy.as.handleLine(JSON.stringify({
+        type: 'user',
+        tool_use_result: { isAsync: true, status: 'async_launched', agentId: 'a-old', outputFile, canReadOutputFile: true },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'task-legacy', content: 'Async agent launched successfully. Task ID: t-legacy' }] },
+      }));
+      expect(spyStart).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => {
+        const legacyFrames = cardUpserts(legacy.events, 'task-legacy');
+        const allTail = legacyFrames.flatMap((e) => e.content?.progress?.tail ?? []).join('\n');
+        expect(allTail).toContain('CLEAN_ASSISTANT_DISK');
+        expect(allTail).not.toContain('SECRET_API_BLOB');
+        expect(allTail).not.toContain('SECRET_USER_PROMPT');
+      });
+      await legacy.adapter.dispose();
+    } finally {
+      spyStart.mockRestore();
+      resetClaudeProbeCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

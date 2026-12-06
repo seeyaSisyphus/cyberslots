@@ -15,9 +15,12 @@
  *   ⑧ `cancel` 只停表不发、`close` 先 flush 再停。
  */
 
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { SubagentStream, SUBAGENT_TRANSCRIPT_MAX, type SubagentProgressFrame } from './subagentStream';
+import { consumeSubagentFallbackText, SubagentStream, SUBAGENT_TRANSCRIPT_MAX, type SubagentProgressFrame } from './subagentStream';
 
 function makeStream(opts?: ConstructorParameters<typeof SubagentStream>[1]) {
   const frames: SubagentProgressFrame[] = [];
@@ -385,6 +388,32 @@ describe('subagentStream 去截断（2026-09-23）', () => {
     stream.pushText('新段', { line: false });
     expect(stream.line).toBe('');
   });
+
+  it('resetLineState：重置进度行与行源并取消挂起的节流进度帧', () => {
+    vi.useFakeTimers();
+    try {
+      const { stream, frames } = makeStream({ windowMs: 300 });
+      stream.setLine('OLD_A');
+      stream.setLine('OLD_B');
+      expect(frames).toHaveLength(1);
+      stream.resetLineState();
+      expect(stream.line).toBe('');
+      vi.advanceTimersByTime(500);
+      expect(frames).toHaveLength(1);
+      stream.setLine('NEW_AFTER_RESET');
+      expect(frames.filter((f) => f.transcript === undefined).map((f) => f.line)).toEqual([
+        'OLD_A',
+        'NEW_AFTER_RESET',
+      ]);
+      stream.pushText('旧末尾');
+      stream.resetLineState();
+      expect(stream.line).toBe('');
+      stream.pushText('新末尾');
+      expect(stream.line).toBe('新末尾');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 /**
@@ -470,5 +499,46 @@ describe('subagentStream 对抗评审补充', () => {
       locations: ['src/b.ts'],
       patch: '@@ -1 +1 @@\n-x\n+y',
     });
+  });
+});
+
+describe('subagentStream 内存与回退安全', () => {
+  it('setLine 在 160 码元处代理对安全截断', () => {
+    const { stream, frames } = makeStream();
+    stream.setLine(`${'x'.repeat(159)}😀tail`, { force: true });
+    const line = frames.at(-1)!.line;
+    expect(line).toBe('x'.repeat(159));
+    expect(line.includes('\ud83d')).toBe(false);
+  });
+
+  it('consumeSubagentFallbackText 按需物化并在调用后彻底清空缓冲', () => {
+    const cardSkipped = { fallbackChunks: ['a', 'b'], progressLineBuf: 'tail', thinkBuf: 'th' };
+    expect(consumeSubagentFallbackText(cardSkipped, false)).toBeUndefined();
+    expect(cardSkipped).toEqual({ fallbackChunks: [], progressLineBuf: '', thinkBuf: '' });
+
+    const cardNeeded = { fallbackChunks: [' hello ', 'world '], progressLineBuf: 'tail', thinkBuf: 'th' };
+    expect(consumeSubagentFallbackText(cardNeeded, true)).toBe('hello world');
+    expect(cardNeeded).toEqual({ fallbackChunks: [], progressLineBuf: '', thinkBuf: '' });
+  });
+
+  it('detachDisplayText 在真实 --expose-gc V8 堆下释放 SlicedString 父串引用（退化为恒等返回必红）', () => {
+    const textUrl = pathToFileURL(join(process.cwd(), 'src/shared/text.ts')).href;
+    const probe = `
+      const { detachDisplayText } = await import(${JSON.stringify(textUrl)});
+      const kept = [];
+      for (let i = 0; i < 120; i++) {
+        const big = (String(i % 10) + 'X').repeat(500_000);
+        kept.push(detachDisplayText(big.slice(200, 400)));
+      }
+      global.gc();
+      global.gc();
+      process.stdout.write(JSON.stringify({ mb: process.memoryUsage().heapUsed / 1048576, n: kept.length }));
+    `;
+    const raw = execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', probe], {
+      encoding: 'utf8',
+    });
+    const res = JSON.parse(raw) as { mb: number; n: number };
+    expect(res.n).toBe(120);
+    expect(res.mb).toBeLessThan(35);
   });
 });

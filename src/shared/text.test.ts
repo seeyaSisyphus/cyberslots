@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { cutText, cutTail, truncate, truncateOneLine } from './text';
+import { appendBoundedTailWindow, cutDetachedText, cutText, cutTail, detachDisplayText, truncate, truncateOneLine } from './text';
 
 // 😀 = U+1F600，代理对占 2 码元；整串 6 码元。
 const EMOJI = 'ab😀cd';
@@ -69,5 +69,34 @@ describe('cutTail：尾侧安全切片', () => {
 
   it('未超限原样返回', () => {
     expect(cutTail(EMOJI, 6)).toBe(EMOJI);
+  });
+});
+
+describe('detachDisplayText / cutDetachedText：剥离 SlicedString 引用与代理对安全', () => {
+  it('长串与跨 chunk（>2048 码元）逐码元拷贝完全保真（含合法与孤立代理）', () => {
+    const src = `${'x'.repeat(2050)}😀\ud800tail`;
+    const sliced = src.slice(50);
+    const detached = detachDisplayText(sliced);
+    expect(detached).toBe(sliced);
+  });
+
+  it('cutDetachedText 既安全退让代理对，又不超出长度预算', () => {
+    expect(cutDetachedText(EMOJI, 3)).toBe('ab');
+    expect(cutDetachedText(EMOJI, 4)).toBe('ab😀');
+    expect(cutDetachedText(EMOJI, 0)).toBe('');
+  });
+});
+
+describe('appendBoundedTailWindow：有界滚动尾窗', () => {
+  it('按 maxUnits 维持滚动尾段，超长 incoming 不拼接旧前段', () => {
+    let buf = '';
+    buf = appendBoundedTailWindow(buf, 'hello ', 8);
+    expect(buf).toBe('hello ');
+    buf = appendBoundedTailWindow(buf, 'world!', 8);
+    expect(buf).toBe('o world!');
+
+    // 边界落在代理对中间时，cutTail 让掉低代理项，incoming.length >= maxUnits 不得把 prev 前缀混回来
+    const withSurrogate = 'x'.repeat(3) + '😀' + 'y'.repeat(2); // 7 码元，倒数第 3 位落在低代理项
+    expect(appendBoundedTailWindow('PREV', withSurrogate, 3)).toBe('yy');
   });
 });

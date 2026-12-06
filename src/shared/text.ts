@@ -54,6 +54,7 @@ export function truncateOneLine(text: string, max: number): string {
  * 头部摘录、回执里的 URL 短串）使用 —— 加不加省略号由调用点自定。
  */
 export function cutText(text: string, max: number): string {
+  if (max <= 0 || !text) return '';
   if (text.length <= max) return text;
   return text.slice(0, cutEnd(text, max));
 }
@@ -64,8 +65,53 @@ export function cutText(text: string, max: number): string {
  * 供「头 + … + 尾」式中尾段的截取使用。
  */
 export function cutTail(text: string, max: number): string {
+  if (max <= 0 || !text) return '';
   if (text.length <= max) return text;
   const start = text.length - max;
   const unit = text.charCodeAt(start);
   return text.slice(start + (unit >= 0xdc00 && unit <= 0xdfff ? 1 : 0));
+}
+
+const DETACH_CHUNK = 2048;
+
+/**
+ * 剥离 V8 SlicedString / ConsString 父串引用，产出独立驻留字符串。
+ * 长文本切片在 V8 中常返回指向数 MB 原串的 SlicedString；将其直接留存在任务卡
+ * tail / events / lineText 中会把整条原串钉死在老生代或 large_object_space。
+ * 按码元重建，既不劈断代理对，也不会像 UTF-8 编解码那样篡改孤立代理项。
+ */
+export function detachDisplayText(text: string): string {
+  if (text.length < 13) return text;
+  if (text.length <= DETACH_CHUNK) {
+    const codes = new Array<number>(text.length);
+    for (let i = 0; i < text.length; i++) codes[i] = text.charCodeAt(i);
+    return String.fromCharCode(...codes);
+  }
+  let out = '';
+  for (let off = 0; off < text.length; off += DETACH_CHUNK) {
+    const end = Math.min(text.length, off + DETACH_CHUNK);
+    const codes = new Array<number>(end - off);
+    for (let i = off; i < end; i++) codes[i - off] = text.charCodeAt(i);
+    out += String.fromCharCode(...codes);
+  }
+  return out;
+}
+
+/** 代理对安全切片并立即剥离父串引用，供进度行与事件标题长期驻留使用。 */
+export function cutDetachedText(text: string, max: number): string {
+  if (max <= 0 || !text) return '';
+  return detachDisplayText(cutText(text, max));
+}
+
+/**
+ * 维护有界滚动尾窗（至多保留 maxUnits 码元），入参自身先做尾段裁剪并剥离父串引用，
+ * 避免上游长串（如数 MB 工具输出或 JSON 行）通过 ConsString/SlicedString 留在缓冲区内。
+ */
+export function appendBoundedTailWindow(prev: string, incoming: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (!incoming) return prev.length > maxUnits ? detachDisplayText(cutTail(prev, maxUnits)) : prev;
+  const tailIn = detachDisplayText(cutTail(incoming, maxUnits));
+  if (incoming.length >= maxUnits) return tailIn;
+  const combined = prev + tailIn;
+  return combined.length > maxUnits ? cutTail(combined, maxUnits) : combined;
 }

@@ -46,6 +46,7 @@
 
 import type { SubagentTranscriptEntry } from '@shared/types';
 import { createTailCoalescer, type TailCoalescer } from '@shared/subagentTranscript';
+import { appendBoundedTailWindow, cutDetachedText } from '@shared/text';
 
 /** 环形窗口上限（条目数）—— 子代理过程流的 **live scrollback 窗口**。
  *
@@ -113,6 +114,23 @@ export function lastLine(buf: string): string | undefined {
     if (t) return t;
   }
   return undefined;
+}
+
+/**
+ * 在终态按需物化并释放流式回退文本块：若结构化主结果已存在则直接丢弃分块，
+ * 避免无谓拼接数 MB 文本并立刻清空尾部滚动窗口。
+ */
+export function consumeSubagentFallbackText(
+  card: { fallbackChunks: string[]; progressLineBuf: string; thinkBuf: string },
+  needed: boolean,
+): string | undefined {
+  const chunks = card.fallbackChunks;
+  card.fallbackChunks = [];
+  card.progressLineBuf = '';
+  card.thinkBuf = '';
+  if (!needed || chunks.length === 0) return undefined;
+  const text = chunks.join('').trim();
+  return text || undefined;
 }
 
 /**
@@ -205,8 +223,8 @@ export class SubagentStream {
     ts?: number,
   ): void {
     if (!delta) return;
-    // 进度行源：正文尾缓冲的末行（claude/codex/KAP 口径）。
-    this.buf = (this.buf + delta).slice(-SUBAGENT_BUF_TAIL);
+    // 进度行源：有界滚动尾窗（既保住最近尾行，又经剥离拷贝断掉大串 SlicedString 父引用）。
+    this.buf = appendBoundedTailWindow(this.buf, delta, SUBAGENT_BUF_TAIL);
     // **先推行、再落/续条目**：转录帧要带上「当刻」的进度行，次序倒了首帧就会带
     // 空行、后续帧带上一帧的旧行（`ClaudeAdapter.subagentTranscript.test.ts:64`
     // 与 `CodexAdapter...:61` 钉的正是「转录帧带真实进度行」）。四家原实现
@@ -319,6 +337,20 @@ export class SubagentStream {
   }
 
   /**
+   * 重置进度行与行源缓冲（轮询文件截断/inode 替换回卷时调用 ——
+   * 清掉已推送的旧文件最后一行并取消未触发的节流定时器，避免旧行在新文件无新正文时残留在卡片上）。
+   */
+  resetLineState(): void {
+    if (this.linePending) {
+      clearTimeout(this.linePending);
+      this.linePending = undefined;
+    }
+    this.buf = '';
+    this.lineText = '';
+    this.lineAt = 0;
+  }
+
+  /**
    * 就地修补一条**已存在**的工具条目（结果后到、状态翻转等）。
    * 按 `toolCallId` 查找 —— 调用方不持下标，故环形窗口移位不可能让它指错条目
    * （codex/opencode 曾各写一份同款的「下标平移」补丁）。
@@ -389,7 +421,7 @@ export class SubagentStream {
 
   /** 进度行（窗口内只留最新一条，尾沿必发）。 */
   setLine(line: string, opts?: { force?: boolean }): void {
-    this.lineText = line.slice(0, SUBAGENT_LINE_MAX);
+    this.lineText = cutDetachedText(line, SUBAGENT_LINE_MAX);
     const elapsed = Date.now() - this.lineAt;
     if (opts?.force || elapsed >= this.windowMs) this.emitLine();
     else if (!this.linePending) this.linePending = setTimeout(() => this.emitLine(), this.windowMs - elapsed);
@@ -455,6 +487,11 @@ export class SubagentStream {
     this.tailDirty = false;
   }
 
+  /** 若尾沿进度行定时器仍在挂起，立即冲刷当前最新行（排空停表等收敛点用）。 */
+  flushPendingLine(): void {
+    if (this.linePending) this.emitLine();
+  }
+
   /**
    * 终态：**先冲刷尾条再停表**（绝不丢最后一截）。此后调用方**不应**再 push
    *（卡已收；再 push 仍会 append 并重排节流器 —— 本类没有 closed 硬闸，靠调用方
@@ -468,7 +505,8 @@ export class SubagentStream {
     // 进度行同理：窗口内最后一次 `setLine` 若还挂在定时器上，`cancel()` 会把它连同
     // 定时器一起丢掉（`lineText` 已更新但永不出站，与「绝不丢最后一截」矛盾）。
     // 只在**确有挂起**时补一刀，避免把没变过的行重复发一次。
-    if (this.linePending) this.emitLine();
+    this.flushPendingLine();
+    this.buf = '';
     this.cancel();
   }
 

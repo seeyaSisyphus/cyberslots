@@ -4594,6 +4594,41 @@
         "src/main/providers/antigravity/accountPoolSnapshot.ts",
         "src/main/providers/antigravity/accountFailover.ts"
       ]
+    },
+    "778": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/subagentStream.test.ts",
+        "src/main/engine/claude/claudeSubagents.test.ts"
+      ],
+      "owner": [
+        "src/shared/text.ts",
+        "src/main/engine/subagentStream.ts",
+        "src/main/engine/claude/claudeSubagents.ts",
+        "src/main/engine/codex/codexSubagents.ts"
+      ]
+    },
+    "779": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/messageFold.test.ts"
+      ],
+      "owner": [
+        "src/shared/messageFoldHelpers.ts",
+        "src/shared/messageFold.ts",
+        "src/shared/domain/session.ts"
+      ]
+    },
+    "780": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/relayLeg.test.ts",
+        "src/main/remote/taskProgressCoalescer.test.ts"
+      ],
+      "owner": [
+        "src/main/remote/relayLeg.ts",
+        "src/main/remote/taskProgressCoalescer.ts"
+      ]
     }
   }
 }

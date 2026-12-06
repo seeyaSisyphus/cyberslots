@@ -41,6 +41,7 @@ import {
   mergeSubagentTranscript,
   mergeToolContent,
   planStreamsAsText,
+  stripProgressTailMode,
   type FoldCtx,
 } from './messageFoldHelpers';
 
@@ -326,7 +327,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           toolKind: event.toolKind ?? 'other',
           toolName: event.toolName,
           status: event.status ?? 'pending',
-          content: event.content,
+          content: stripProgressTailMode(event.content),
           locations: event.locations,
           durationMs: isTerminalToolStatus(event.status) ? 0 : undefined,
           createdAt: now,

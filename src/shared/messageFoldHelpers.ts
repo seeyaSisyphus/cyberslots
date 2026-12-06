@@ -177,6 +177,71 @@ function sameToolContent(prev: ToolCallContent, merged: ToolCallContent): boolea
   return true;
 }
 
+function longestTailOverlap(base: readonly string[], incoming: readonly string[]): number {
+  const maxK = Math.min(base.length, incoming.length);
+  for (let k = maxK; k >= 1; k--) {
+    const offset = base.length - k;
+    let match = true;
+    for (let i = 0; i < k; i++) {
+      if (base[offset + i] !== incoming[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return k;
+  }
+  return 0;
+}
+
+/**
+ * 合并子代理 progress.tail：
+ *  - `mode === 'snapshot'`：以最长前后缀重叠去重（供 20 行滑动快照窗口使用，避免 10x 重复）；
+ *  - `mode === 'append'`：按真增量逐条追加（不吞掉恰好相同的连续/重复句子）；
+ *  - 缺省（未标明模式的历史调用方）：仅跳过首尾单行重复，既兼容增量片段 overlap=1 去重与单行重复幂等，也保留多行重复增量。
+ * 无新增行时返回 prevTail 原引用以便上游跳过重渲染。
+ */
+export function mergeSlidingTail(
+  prevTail: string[] | undefined,
+  nextTailIn: string[] | undefined,
+  maxLen = 200,
+  mode?: 'append' | 'snapshot',
+  tailReset?: boolean,
+): string[] {
+  const effectivePrev = tailReset ? undefined : prevTail;
+  if (!nextTailIn?.length) {
+    if (!effectivePrev) return [];
+    return effectivePrev.length > maxLen ? effectivePrev.slice(effectivePrev.length - maxLen) : effectivePrev;
+  }
+  const base =
+    effectivePrev && effectivePrev.length > maxLen ? effectivePrev.slice(effectivePrev.length - maxLen) : (effectivePrev ?? []);
+  if (mode === 'append') {
+    const out = [...base, ...nextTailIn];
+    if (out.length > maxLen) out.splice(0, out.length - maxLen);
+    return out;
+  }
+  const overlap = mode === 'snapshot' ? longestTailOverlap(base, nextTailIn) : 0;
+  let copied: string[] | undefined;
+  for (let i = overlap; i < nextTailIn.length; i++) {
+    const line = nextTailIn[i]!;
+    const cur = copied ?? base;
+    if (cur[cur.length - 1] !== line) {
+      if (!copied) copied = [...base];
+      copied.push(line);
+    }
+  }
+  if (copied) {
+    if (copied.length > maxLen) copied.splice(0, copied.length - maxLen);
+    return copied;
+  }
+  return base;
+}
+
+export function stripProgressTailMode(content: ToolCallContent | undefined): ToolCallContent | undefined {
+  if (!content?.progress || (!('tailMode' in content.progress) && !('tailReset' in content.progress))) return content;
+  const { tailMode: _tm, tailReset: _tr, ...restProgress } = content.progress;
+  return { ...content, progress: restProgress };
+}
+
 /** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
  *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 200。
  *  无任何实质字段变更时直接返回 prev 引用，使上游 tool.upsert 可零成本跳过 diff/落盘。 */
@@ -187,7 +252,10 @@ export function mergeToolContent(
   engineTerminal = false,
 ): ToolCallContent | undefined {
   // 只有状态、没有 content 的终态帧同样是引擎证据：兜底收尾标必须作废。
-  if (!next) return engineTerminal && prev?.bgFallbackSettled ? { ...prev, bgFallbackSettled: undefined } : prev;
+  if (!next) {
+    const kept = engineTerminal && prev?.bgFallbackSettled ? { ...prev, bgFallbackSettled: undefined } : prev;
+    return stripProgressTailMode(kept);
+  }
   let incoming = next;
   if (prev?.bgFallbackSettled) incoming = { ...incoming, bgFallbackSettled: undefined };
   if (incoming.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
@@ -248,46 +316,31 @@ export function mergeToolContent(
   if (epochChanged && incoming.progress === undefined) {
     incoming = { ...incoming, progress: {} };
   }
-  const prevProgressBase: ToolCallContent['progress'] =
+  const prevProgressAfterWave: ToolCallContent['progress'] =
     waveChanged && prev?.progress
       ? prev.progress.line !== undefined || prev.progress.activity !== undefined
         ? (({ line: _l, activity: _a, ...rest }: NonNullable<ToolCallContent['progress']>): ToolCallContent['progress'] =>
             rest)(prev.progress)
         : prev.progress
       : prev?.progress;
+  const prevProgressBase: ToolCallContent['progress'] =
+    incoming.progress?.tailReset && prevProgressAfterWave?.line !== undefined
+      ? (({ line: _l, ...rest }: NonNullable<ToolCallContent['progress']>): ToolCallContent['progress'] =>
+          rest)(prevProgressAfterWave)
+      : prevProgressAfterWave;
   if (!taskLike || !incoming.progress) {
-    const out =
+    const out = stripProgressTailMode(
       taskLike && prevProgressBase
         ? { ...prev, ...incoming, progress: prevProgressBase }
-        : { ...prev, ...incoming };
+        : { ...prev, ...incoming },
+    )!;
     if (clearPrevOutcome) delete out.text;
     return prev && sameToolContent(prev, out) ? prev : out;
   }
   const prevProgress = prevProgressBase;
   const prevTail = prevProgress?.tail;
   const nextTailIn = incoming.progress.tail;
-  let tail: string[];
-  if (!nextTailIn?.length && prevTail && prevTail.length <= 200) {
-    tail = prevTail;
-  } else {
-    let copied: string[] | undefined;
-    const baseTail = prevTail ?? [];
-    for (const line of nextTailIn ?? []) {
-      const cur = copied ?? baseTail;
-      if (cur[cur.length - 1] !== line) {
-        if (!copied) copied = [...baseTail];
-        copied.push(line);
-      }
-    }
-    if (copied) {
-      if (copied.length > 200) copied.splice(0, copied.length - 200);
-      tail = copied;
-    } else if (baseTail.length > 200) {
-      tail = baseTail.slice(baseTail.length - 200);
-    } else {
-      tail = prevTail ?? [];
-    }
-  }
+  const tail = mergeSlidingTail(prevTail, nextTailIn, 200, incoming.progress.tailMode, incoming.progress.tailReset);
   const nextEvents =
     incoming.progress.events === undefined
       ? prevProgress?.events
@@ -310,6 +363,8 @@ export function mergeToolContent(
       tail: incoming.progress.tail ?? [],
       transcript: nextTranscript,
     };
+    delete progress.tailMode;
+    delete progress.tailReset;
   } else {
     const candidate: NonNullable<ToolCallContent['progress']> = {
       ...(prevProgress ?? {}),
@@ -319,6 +374,8 @@ export function mergeToolContent(
       transcript: nextTranscript,
       ...(nextActivity !== undefined ? { activity: nextActivity } : {}),
     };
+    delete candidate.tailMode;
+    delete candidate.tailReset;
     const progressSame =
       prevProgress !== undefined &&
       candidate.line === prevProgress.line &&

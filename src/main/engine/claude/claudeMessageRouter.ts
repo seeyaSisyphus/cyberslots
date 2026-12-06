@@ -9,11 +9,13 @@
 import type { PlanEntry, ToolCallContent } from '@shared/types';
 import { shellCommandTitle } from '@shared/shellCommand';
 import type { captureTaskPrompt as CaptureTaskPromptFn } from '@shared/subagentTranscript';
+import { cutDetachedText } from '@shared/text';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { CanonicalFrameSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
+import { consumeSubagentFallbackText } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import { bucketsToBreakdown } from '../turnUsage';
 import { isWorkflowToolName } from '../workflowView';
@@ -263,7 +265,7 @@ export class ClaudeMessageRouter {
         this.host.subagents.markSubagentDelta(subagentId, 'text');
         this.host.subagents.pushSubagentLine(subagentId, text, false, 'text', {
           kind: 'text',
-          title: text.slice(0, 200),
+          title: cutDetachedText(text, 200),
           ts: Date.now(),
         });
         this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
@@ -276,7 +278,7 @@ export class ClaudeMessageRouter {
         this.host.subagents.markSubagentDelta(subagentId, 'think');
         this.host.subagents.pushSubagentLine(subagentId, text, false, 'think', {
           kind: 'think',
-          title: text.slice(0, 200),
+          title: cutDetachedText(text, 200),
           ts: Date.now(),
         });
         this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
@@ -304,7 +306,7 @@ export class ClaudeMessageRouter {
           const text = block.text;
           this.host.subagents.pushSubagentLine(subagentId, text, false, 'text', {
             kind: 'text',
-            title: text.slice(0, 200),
+            title: cutDetachedText(text, 200),
             ts: Date.now(),
           });
           this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
@@ -316,7 +318,7 @@ export class ClaudeMessageRouter {
           if (thinking) {
             this.host.subagents.pushSubagentLine(subagentId, thinking, false, 'think', {
               kind: 'think',
-              title: thinking.slice(0, 200),
+              title: cutDetachedText(thinking, 200),
               ts: Date.now(),
             });
             this.host.subagents.subagentStream(subagentId)?.pushThink(thinking, { line: false });
@@ -403,10 +405,10 @@ export class ClaudeMessageRouter {
     const baseTitle =
       kind === 'execute' && subject ? shellCommandTitle(subject, { cwd: this.host.getCwd() }) || subject : (subject ?? name);
     if (subagentId) {
-      const detail = block.subagentSerializedInput.slice(0, 300);
+      const detail = cutDetachedText(block.subagentSerializedInput, 300);
       this.host.subagents.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool', {
         kind: 'tool_call',
-        title: baseTitle,
+        title: cutDetachedText(baseTitle, 200),
         detail,
         ts: Date.now(),
       });
@@ -536,10 +538,11 @@ export class ClaudeMessageRouter {
     if (this.host.workflows.handleWorkflowToolResult(id, isError, content, block.transcriptDir)) return;
     if (subagentId) {
       if (content) {
-        this.host.subagents.pushSubagentLine(subagentId, `↳ ${content.slice(0, 120)}`, true, 'tool', {
+        const short = cutDetachedText(content, 120);
+        this.host.subagents.pushSubagentLine(subagentId, `↳ ${short}`, true, 'tool', {
           kind: 'tool_result',
-          title: content.slice(0, 120),
-          detail: content.slice(0, 300),
+          title: short,
+          detail: cutDetachedText(content, 300),
           ts: Date.now(),
         });
         this.host.subagents.subagentStream(subagentId)?.pushToolResult({
@@ -646,7 +649,9 @@ export class ClaudeMessageRouter {
         this.host.subagents.bgTaskToolUses.add(id);
         this.host.subagents.recordBgToolTurn(id, turnId);
       }
-      if (meta?.outputFile && meta.canReadOutputFile !== false) this.host.subagents.startOutputPolling(id, meta.outputFile);
+      if (meta?.outputFile && meta.canReadOutputFile !== false && !this.host.subagents.isForwardSubagentTextSupported()) {
+        this.host.subagents.startOutputPolling(id, meta.outputFile);
+      }
       this.host.toolCards.emitOpen({
         turnId,
         toolCallId: id,
@@ -658,13 +663,15 @@ export class ClaudeMessageRouter {
         L('已在后台运行，完成后自动汇报…', 'Running in background — will report back on completion…'),
         true,
         'tool',
+        undefined,
+        'notice',
       );
       return;
     }
     subCard.stream.close();
     this.host.subagents.subagentCards.delete(id);
-    const fallback = subCard.textBuf.trim();
-    const summary = content ? content : fallback ? fallback : undefined;
+    const fallback = consumeSubagentFallbackText(subCard, !content);
+    const summary = content ? content : fallback;
     this.host.subagents.scheduleSubagentClose(id, isError, summary, turnId, toSubagentMeta(subCard));
   }
 }

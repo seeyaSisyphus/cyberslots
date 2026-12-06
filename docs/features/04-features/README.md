@@ -1,4 +1,4 @@
-本章 357 个功能模块（编号至 4.375）已按模块拆分为独立文件：
+本章 358 个功能模块（编号至 4.376）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -359,3 +359,4 @@
 | 4.373 macOS 1.0.2 实测报告缺陷收口（单架构发布闭环：`buildElectronBuilderArgs` 补齐 dmg+zip 使 builder 架构 == `resolveEffectiveArchs` == 校验架构，`unexpectedNativeUnpackedEntriesIn` 拦异架构 `node-pty`，`release.yml` 按 `matrix.arch` 校验与上传 · `zod` 转运行期依赖 + 传递 peerDependencies / `src/shared` AST 守卫 + 双 zod 入口断言 · Codex 可用性只认 CLI 版本 · 缺 Chrome 降级 warn 与预热去重 · `formatShortcutText` / `isExpandLinkModifiers` 收口 mac 文案与 `⌘⇧+点击` · macOS 帮助菜单 · 退出闸门补在途压缩，契约 775） | [04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md](04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md) |
 | 4.374 桌面端应用更新通知一期（GitHub Release 检测 + ETag / 快照独立落盘 + 302 回退走 `net.request` · 程序内公告卡 / 标题栏徽标 / 关于页 / `DialogFrame` 详情弹窗 · 按平台 + 架构别名推荐下载与 macOS 未签名安装指引 · `will-quit` 清理与 layer 浮层快捷键守卫收口；不接 electron-updater / 通知中心） | [04-374-app-update-notification.md](04-374-app-update-notification.md) |
 | 4.375 Antigravity 池级模型总集唯一真源（跨引擎选型读全池并集 · 对话内模型与思考档严格单槽隔离 · 手机端按槽位分桶与冷槽水合 · 新建会话按模型能力选槽并与运行期 `antigravityAutoSwitch` 解耦 · 403 全池熔断优先 · 档位名弱化为实测能力兜底） | [04-375-antigravity-pool-catalog-ssot-and-capability-scheduling.md](04-375-antigravity-pool-catalog-ssot-and-capability-scheduling.md) |
+| 4.376 子代理过程流 V8 堆 OOM 根治与中继出站背压（原生转发期停用私有 `.output` 轮询 · 旧版 CLI 有状态读盘：单飞 / 代际 / `StringDecoder` / 行预算与 `discardUntilNewline` / JSONL 白名单锁定 / `tailAnchor` 回卷 / 排空停表 · 全文回退与有界进度行解耦（`detachDisplayText` 剥离 V8 父串）· `progress.tail` 快照语义与 `tailMode` / `tailReset` 瞬态标记 · 中继 4 MiB / 32 MiB 两级背压只丢可覆盖推送 · 远程指纹去重，契约 778 / 779 / 780） | [04-376-subagent-stream-memory-governance-and-relay-backpressure.md](04-376-subagent-stream-memory-governance-and-relay-backpressure.md) |

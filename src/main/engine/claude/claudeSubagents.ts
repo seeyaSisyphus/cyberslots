@@ -3,16 +3,16 @@
  * 后台任务挂起账本（`BackgroundLedger`）、挂起期用量合账与兜底收回合调度。
  */
 
-import { open } from 'node:fs/promises';
-
 import type { SubagentProgressEvent, ToolCallContent, UsageInfo } from '@shared/types';
+import { appendBoundedTailWindow, cutDetachedText, detachDisplayText } from '@shared/text';
 
 import { log } from '../../log/logger';
 import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { consumeSubagentFallbackText, SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
+import { ClaudeOutputPoller, type PolledOutputRecord } from './claudeOutputPoller';
 import {
   AGENT_SETTLE_FALLBACK_MS,
   BG_PENDING_TIMEOUT_MS,
@@ -54,7 +54,20 @@ export interface ClaudeSubagentsHost {
   backgroundProfile?: BackgroundKernelProfile;
   usageProfile?: UsageKernelProfile;
   subagentCardProfile?: SubagentCardKernelProfile;
+  /** 本次运行是否启用 CLI `--forward-subagent-text`；启用时不启动 `.output` 文件轮询。 */
+  supportsForwardSubagentText?: () => boolean;
   finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number, emitIdle?: boolean) => void;
+}
+
+function subagentMetaSignalFields(meta: ToolCallContent['subagent'] | undefined) {
+  return {
+    ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
+    ...(meta?.model !== undefined
+      ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) }
+      : {}),
+    ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
+    ...(meta?.stats ? { stats: meta.stats } : {}),
+  };
 }
 
 export class ClaudeSubagents {
@@ -78,12 +91,18 @@ export class ClaudeSubagents {
     string,
     { isError: boolean; summary: string | undefined; turnId: number; timer: NodeJS.Timeout; meta?: ToolCallContent['subagent'] }
   >();
-  readonly outputPollers = new Map<string, { path: string; offset: number; timer: NodeJS.Timeout }>();
+  private readonly drainingTaskNotifications = new Map<string, ClaudeSubagentCard>();
+  private readonly poller: ClaudeOutputPoller;
 
   readonly bg: BackgroundLedger;
   readonly cardKernel: SubagentCardKernelController;
 
   constructor(private readonly host: ClaudeSubagentsHost) {
+    this.poller = new ClaudeOutputPoller({
+      isDisposed: () => this.host.isDisposed(),
+      onRecord: (toolUseId, rec) => this.handlePolledRecord(toolUseId, rec),
+      onReset: (toolUseId) => this.handlePolledReset(toolUseId),
+    });
     this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
     this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
     this.bg = new BackgroundLedger(
@@ -218,15 +237,49 @@ export class ClaudeSubagents {
     const taskId = ev.taskId;
     const toolUseId = ev.toolUseId ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
     if (!toolUseId) return;
+    const card = this.subagentCards.get(toolUseId);
+    if (!ev.summary && card && this.poller.has(toolUseId)) {
+      if (this.drainingTaskNotifications.get(toolUseId) === card) return;
+      this.drainingTaskNotifications.set(toolUseId, card);
+      void this.drainAndFinalizeTaskNotification(toolUseId, ev, taskId, card);
+      return;
+    }
+    this.poller.stop(toolUseId, false);
+    this.finalizeTaskNotification(toolUseId, ev, taskId);
+  }
+
+  private async drainAndFinalizeTaskNotification(
+    toolUseId: string,
+    ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_notification' }>,
+    taskId: string | undefined,
+    card: ClaudeSubagentCard,
+  ): Promise<void> {
+    try {
+      await this.poller.stopAndDrain(toolUseId);
+    } finally {
+      if (this.drainingTaskNotifications.get(toolUseId) === card) {
+        this.drainingTaskNotifications.delete(toolUseId);
+      }
+    }
+    if (this.host.isDisposed() || this.subagentCards.get(toolUseId) !== card) return;
+    this.finalizeTaskNotification(toolUseId, ev, taskId);
+  }
+
+  private finalizeTaskNotification(
+    toolUseId: string,
+    ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_notification' }>,
+    taskId: string | undefined,
+  ): void {
     this.asyncTaskIds.delete(toolUseId);
     if (taskId) this.taskIdToToolUse.delete(taskId);
     const wasBackground = this.bgTaskToolUses.delete(toolUseId);
     if (wasBackground) this.onTaskTerminated(toolUseId);
     this.bgTaskTitles.delete(toolUseId);
-    this.stopOutputPolling(toolUseId);
     const card = this.subagentCards.get(toolUseId);
     const ownerTurn = card?.turnId ?? this.ownerTurnOf(toolUseId);
     this.bgToolTurnIds.delete(toolUseId);
+    const engineSummary = ev.summary;
+    const status = ev.status;
     if (card) {
       const pc = this.pendingClose.get(toolUseId);
       if (pc) {
@@ -241,14 +294,12 @@ export class ClaudeSubagents {
         };
       }
       const meta = toSubagentMeta(card);
-      card.stream.close();
+      this.closeCardStream(toolUseId, card);
       boundedMapSet(this.closedSubagentToolUses, toolUseId, meta, 64);
       this.subagentCards.delete(toolUseId);
       if (this.bgSniffedToolUses.delete(toolUseId)) boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
-      const status = ev.status;
-      const engineSummary = ev.summary;
-      const fallback = card.textBuf.trim();
-      const summary = engineSummary ? engineSummary : fallback ? fallback : undefined;
+      const fallback = consumeSubagentFallbackText(card, !engineSummary);
+      const summary = engineSummary ? engineSummary : fallback;
       this.cardKernel.submit({
         kind: 'subagent.signal',
         phase: 'settled',
@@ -266,7 +317,6 @@ export class ClaudeSubagents {
       });
     } else if (this.bgSniffedToolUses.delete(toolUseId)) {
       boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
-      const status = ev.status;
       const summary = ev.summary;
       this.host.toolCards.emitSingle({
         turnId: ownerTurn,
@@ -328,8 +378,25 @@ export class ClaudeSubagents {
   /** 进程退出/reset/dispose 时收掉所有未收尾子代理卡与后台命令卡。 */
   cancelOpenSubagentCards(): void {
     this.host.cancelOpenMonitorCards((id) => this.cleanMonitorIds(id));
-    for (const card of this.subagentCards.values()) {
-      card.stream.close();
+    this.stopAllOutputPollers();
+    this.drainingTaskNotifications.clear();
+    const preCanceled = new Set<string>();
+    for (const [id, card] of this.subagentCards) {
+      consumeSubagentFallbackText(card, false);
+      const meta = toSubagentMeta(card);
+      this.closeCardStream(id, card);
+      if (card.polledLineCleared) {
+        this.cardKernel.submit({
+          kind: 'subagent.signal',
+          phase: 'cancelled',
+          toolCallId: id,
+          turnId: card.turnId ?? this.ownerTurnOf(id),
+          isBackground: false,
+          immediate: true,
+          ...subagentMetaSignalFields(meta),
+        });
+        preCanceled.add(id);
+      }
     }
     this.subagentCards.clear();
     const cancelRes = this.cardKernel.submit({
@@ -339,7 +406,7 @@ export class ClaudeSubagents {
     });
     const canceledByKernel = new Set(cancelRes.settledIds);
     for (const id of this.bgSniffedToolUses) {
-      if (canceledByKernel.has(id)) continue;
+      if (canceledByKernel.has(id) || preCanceled.has(id)) continue;
       this.host.toolCards.emitSingle({
         turnId: this.ownerTurnOf(id),
         toolCallId: id,
@@ -380,7 +447,7 @@ export class ClaudeSubagents {
       clearTimeout(pc.timer);
       this.pendingClose.delete(toolCallId);
     }
-    card.stream.close();
+    this.closeCardStream(toolCallId, card);
     this.subagentCards.delete(toolCallId);
     const meta = toSubagentMeta(card);
     this.cardKernel.submit({
@@ -435,13 +502,19 @@ export class ClaudeSubagents {
     this.pendingClose.set(id, { isError, summary, turnId, timer, meta });
   }
 
+  private closeCardStream(toolUseId: string, card: ClaudeSubagentCard): void {
+    card.stream.close();
+    if (card.tailResetPending) this.emitSubagentFrame(toolUseId, { line: card.stream.line });
+  }
+
   subagentCard(taskToolUseId: string): ClaudeSubagentCard {
     let card = this.subagentCards.get(taskToolUseId);
     if (card) return card;
     const birthTurn = this.bgToolTurnIds.get(taskToolUseId) ?? this.host.getTurnId();
     card = {
       turnId: birthTurn,
-      textBuf: '',
+      fallbackChunks: [],
+      progressLineBuf: '',
       thinkBuf: '',
       tail: [],
       events: [],
@@ -468,28 +541,48 @@ export class ClaudeSubagents {
     force: boolean,
     source: 'text' | 'think' | 'tool',
     event?: SubagentProgressEvent,
+    writer: 'forward' | 'poll' | 'notice' = 'forward',
   ): void {
     const card = this.subagentCards.get(taskToolUseId);
     if (!card) return;
+    if (writer === 'poll') {
+      if (card.progressLineSource === 'forward') return;
+      if (card.progressLineSource === undefined) card.progressLineSource = 'poll';
+    } else if (writer === 'forward' && card.progressLineSource !== 'forward') {
+      card.progressLineSource = 'forward';
+      this.poller.stop(taskToolUseId, false);
+    }
     let line: string;
     if (source === 'tool') {
-      line = text;
+      line = cutDetachedText(text, SUBAGENT_PROGRESS_LINE_TAIL);
+      if (!line) return;
     } else {
       if (source === 'text') {
-        card.textBuf += text;
-        line = lastLine(card.textBuf.slice(-SUBAGENT_PROGRESS_LINE_TAIL));
+        card.fallbackChunks.push(text);
+        card.progressLineBuf = appendBoundedTailWindow(
+          card.progressLineBuf,
+          text,
+          SUBAGENT_PROGRESS_LINE_TAIL,
+        );
+        line = lastLine(card.progressLineBuf);
       } else {
-        card.thinkBuf = (card.thinkBuf + text).slice(-1000);
+        card.thinkBuf = appendBoundedTailWindow(card.thinkBuf, text, 1000);
         line = lastLine(card.thinkBuf);
       }
       if (!line) return;
+      line = detachDisplayText(line);
     }
     if (card.tail[card.tail.length - 1] !== line) {
       card.tail.push(line);
       if (card.tail.length > SUBAGENT_TAIL_MAX) card.tail.shift();
     }
     if (event) {
-      card.events.push(event);
+      const safeEvent: SubagentProgressEvent = {
+        ...event,
+        title: cutDetachedText(event.title, 200),
+        ...(event.detail !== undefined ? { detail: cutDetachedText(event.detail, 300) } : {}),
+      };
+      card.events.push(safeEvent);
       if (card.events.length > SUBAGENT_EVENTS_MAX) card.events.splice(0, card.events.length - SUBAGENT_EVENTS_MAX);
     }
     if (!force) {
@@ -502,6 +595,10 @@ export class ClaudeSubagents {
   markSubagentDelta(taskToolUseId: string, kind: 'text' | 'think'): void {
     const card = this.subagentCards.get(taskToolUseId);
     if (!card) return;
+    if (card.progressLineSource !== 'forward') {
+      card.progressLineSource = 'forward';
+      this.poller.stop(taskToolUseId, false);
+    }
     if (kind === 'text') card.sawTextDelta = true;
     else card.sawThinkDelta = true;
   }
@@ -511,17 +608,15 @@ export class ClaudeSubagents {
     if (!card) return;
     const ownerTurn = card.turnId ?? this.ownerTurnOf(taskToolUseId);
     const meta = frame.transcript ? undefined : toSubagentMeta(card);
+    if (frame.line) card.polledLineCleared = false;
     this.cardKernel.submit({
       kind: 'subagent.signal',
       phase: 'progress',
       toolCallId: taskToolUseId,
       turnId: ownerTurn,
-      ...(frame.line !== undefined ? { line: frame.line } : {}),
+      ...(frame.line ? { line: frame.line } : {}),
       ...(frame.transcript ? { transcript: frame.transcript } : {}),
-      ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
-      ...(meta?.model !== undefined ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) } : {}),
-      ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
-      ...(meta?.stats ? { stats: meta.stats } : {}),
+      ...subagentMetaSignalFields(meta),
       emitFrame: false,
     });
     this.host.toolCards.emitOpen({
@@ -531,63 +626,91 @@ export class ClaudeSubagents {
       content: buildToolContent({
         progress: frame.transcript
           ? frame
-          : { ...frame, tail: card.tail.slice(-SUBAGENT_TAIL_EMIT), events: card.events.slice(-SUBAGENT_EVENTS_EMIT) },
+          : {
+              ...(frame.line ? { line: frame.line } : {}),
+              tail: card.tail.slice(-SUBAGENT_TAIL_EMIT),
+              tailMode: 'snapshot',
+              ...(card.tailResetPending ? { tailReset: true } : {}),
+              events: card.events.slice(-SUBAGENT_EVENTS_EMIT),
+            },
         subagent: meta,
       }),
     });
+    if (!frame.transcript && card.tailResetPending) card.tailResetPending = false;
+  }
+
+  isForwardSubagentTextSupported(): boolean {
+    return this.host.supportsForwardSubagentText?.() === true;
+  }
+
+  isOutputPolling(toolUseId: string): boolean {
+    return this.poller.has(toolUseId);
   }
 
   startOutputPolling(toolUseId: string, path: string): void {
-    this.stopOutputPolling(toolUseId);
-    const poller = { path, offset: 0, timer: setInterval(() => void this.pollOutputFile(toolUseId), 1000) };
-    poller.timer.unref?.();
-    this.outputPollers.set(toolUseId, poller);
-    log.info('engine.claude', 'subagent output polling started', { toolUseId, path });
-    void this.pollOutputFile(toolUseId);
+    if (this.isForwardSubagentTextSupported()) return;
+    this.poller.start(toolUseId, path);
   }
 
-  async pollOutputFile(toolUseId: string): Promise<void> {
-    const poller = this.outputPollers.get(toolUseId);
-    if (!poller || this.host.isDisposed()) return;
-    try {
-      const handle = await open(poller.path, 'r');
-      try {
-        const stat = await handle.stat();
-        if (stat.size <= poller.offset) return;
-        const size = Math.min(stat.size - poller.offset, 256 * 1024);
-        const buf = Buffer.alloc(size);
-        const { bytesRead } = await handle.read(buf, 0, size, poller.offset);
-        if (bytesRead <= 0) return;
-        poller.offset += bytesRead;
-        const text = buf.toString('utf8', 0, bytesRead);
-        const lines = text.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
-        for (const line of lines) {
-          this.pushSubagentLine(toolUseId, line, false, 'text', { kind: 'text', title: line.slice(0, 200), ts: Date.now() });
-        }
-      } finally {
-        await handle.close();
-      }
-    } catch {
-      /* 文件尚未出现/已删除：下一拍继续；终态或 dispose 会清掉 poller */
-    }
+  pollOutputFile(toolUseId: string): Promise<void> {
+    return this.poller.pollOnce(toolUseId);
   }
 
-  stopOutputPolling(toolUseId: string): void {
-    const poller = this.outputPollers.get(toolUseId);
-    if (!poller) return;
-    clearInterval(poller.timer);
-    this.outputPollers.delete(toolUseId);
-    log.info('engine.claude', 'subagent output polling stopped', { toolUseId });
+  stopOutputPolling(toolUseId: string, flushBuffered = false): void {
+    this.poller.stop(toolUseId, flushBuffered);
+  }
+
+  async stopAndDrainOutputPolling(toolUseId: string): Promise<void> {
+    await this.poller.stopAndDrain(toolUseId);
+    const card = this.subagentCards.get(toolUseId);
+    if (!card) return;
+    card.stream.flushPendingLine();
+    if (card.tailResetPending) this.emitSubagentFrame(toolUseId, { line: card.stream.line });
   }
 
   stopAllOutputPollers(): void {
-    for (const id of [...this.outputPollers.keys()]) this.stopOutputPolling(id);
+    this.poller.stopAll(false);
+  }
+
+  private handlePolledReset(toolUseId: string): void {
+    const card = this.subagentCards.get(toolUseId);
+    if (!card || card.progressLineSource === 'forward') return;
+    card.fallbackChunks = [];
+    card.progressLineBuf = '';
+    card.tail = [];
+    card.events = [];
+    card.tailResetPending = true;
+    card.polledLineCleared = true;
+    card.stream.resetLineState();
+  }
+
+  private handlePolledRecord(toolUseId: string, rec: PolledOutputRecord): void {
+    if (rec.kind === 'tool') {
+      this.pushSubagentLine(
+        toolUseId,
+        rec.text,
+        false,
+        'tool',
+        { kind: 'tool_call', title: rec.text, ts: Date.now() },
+        'poll',
+      );
+      return;
+    }
+    this.pushSubagentLine(
+      toolUseId,
+      `${rec.text}\n`,
+      false,
+      'text',
+      { kind: 'text', title: rec.text, ts: Date.now() },
+      'poll',
+    );
   }
 
   /** 会话销毁静默清账（不广播取消卡与 reset）。 */
   disposeOnSessionEnd(): void {
     this.clearAgentSettleTimer();
     this.stopAllOutputPollers();
+    this.drainingTaskNotifications.clear();
     for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
     this.pendingClose.clear();
     for (const card of this.subagentCards.values()) card.stream.cancel();

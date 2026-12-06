@@ -12,6 +12,7 @@ import type {
 } from '@shared/types';
 import { shellCommandLabel } from '@shared/shellCommand';
 import type { CapturedTaskPrompt } from '@shared/subagentTranscript';
+import { appendBoundedTailWindow } from '@shared/text';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
@@ -25,7 +26,7 @@ import {
   type UsageKernelProfile,
 } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { consumeSubagentFallbackText, SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import {
   TurnUsageAccumulator,
@@ -302,8 +303,13 @@ export class CodexSubagents {
       case 'text.delta': {
         this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
-        card.textBuf += event.delta;
-        const line = lastLine(card.textBuf.slice(-SUBAGENT_PROGRESS_LINE_TAIL));
+        card.fallbackChunks.push(event.delta);
+        card.progressLineBuf = appendBoundedTailWindow(
+          card.progressLineBuf,
+          event.delta,
+          SUBAGENT_PROGRESS_LINE_TAIL,
+        );
+        const line = lastLine(card.progressLineBuf);
         if (line) card.stream.setLine(line);
         card.stream.pushText(event.delta, { line: false });
         return;
@@ -311,7 +317,7 @@ export class CodexSubagents {
       case 'thinking.delta': {
         this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
-        card.thinkBuf = (card.thinkBuf + event.delta).slice(-1000);
+        card.thinkBuf = appendBoundedTailWindow(card.thinkBuf, event.delta, 1000);
         const line = lastLine(card.thinkBuf);
         if (line) card.stream.setLine(line);
         card.stream.pushThink(event.delta, { line: false });
@@ -478,7 +484,8 @@ export class CodexSubagents {
       toolCallId: `subagent:${thread}`,
       localTurnId: turnId,
       path: '',
-      textBuf: '',
+      fallbackChunks: [],
+      progressLineBuf: '',
       thinkBuf: '',
       apiCalls: 0,
       taskPromptSent: taskPrompt != null,
@@ -786,7 +793,7 @@ export class CodexSubagents {
     this.closedWavesByThread.set(thread, closedWave);
     this.subagentCards.delete(thread);
     log.debug('engine.codex', 'subagent card closed', { threadId: thread, status });
-    const summary = card.textBuf.trim();
+    const summary = consumeSubagentFallbackText(card, true);
     if (!card.taskPromptSent) {
       this.pendingMissingTaskPromptIds.add(card.toolCallId);
     }

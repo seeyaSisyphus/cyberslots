@@ -1158,4 +1158,10 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - **测试锚点** —— `MessageItem.subagentBadge`（桌面）、`TurnParts.taskCard` / `TurnParts.taskProgress`（手机）的完成态断言由 `bg-ok/10` / `text-ok` 改为 `subagent-done-avatar` / `subagent-done-text`；诚实性边界用例（兜底 / `detached` / 回执 / `proposed` 不亮标）原样保留并同步改判据，防「换色顺手放宽判据」。
 - **验证与待实测** —— 终稿后 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；定向 `npx vitest run` **6 文件 / 125 例全绿**（+`themeTokens` / `truncateAxisDecoupling` / `streamKernel.imports`）；涉改 6 个 TS/TSX `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。**待用户实测**：双端浅色 / 暗色各打开一屏含多张已完成子代理卡的对话，圆片底、图标与 `✓ 已完成` / `Done` 应为柔和鼠尾草绿、不再扎眼，失败红与取消灰的区分不受影响。
 
+## 32. 过程流缓冲内存治理：全文回退与进度行来源彻底解耦（2026-12-06，纯代码 bug + 功能设计遗漏收口，详见 §4.376 / 契约 778）
+
+子代理过程流的「终态兜底全文」与「进度行来源」自本节起是两条独立缓冲：`fallbackChunks: string[]`（只 push、不切、不扁平化，仅在无引擎 `summary` 时按需 `join('')` 一次并立即清空）+ `progressLineBuf`（有界滚动窗口，`appendBoundedTailWindow` 维护）。`tail` / `events.title` / `events.detail` / `lineText` 一律经 `@shared/text` 的 `cutDetachedText` / `detachDisplayText` 剥离 V8 `SlicedString` / `ConsString` 父串 —— 旧写法 `lastLine(card.textBuf.slice(-8192))` 会让每条只显示几十字节的尾行各自钉住一整份当时体量的扁平化全文（40 条 tail = 40 代父串），实测把 35 MB 输入放大成 1.7 GB 不可回收堆并导致主进程 V8 OOM（`BP-ENG-042`）。
+
+同时 `SubagentStream` 新增 `resetLineState()`（清当前行、节流基准与挂起定时器）与 `flushPendingLine()`（`close()` 与排空停表共用）；旧版 Claude CLI 的 `.output` 轮询重写为有状态机（单飞 / 代际 / `StringDecoder` / 行预算 / JSONL 白名单锁定 / `tailAnchor` 回卷 / 排空停表）。实现与验证详见 [04-376-subagent-stream-memory-governance-and-relay-backpressure.md](04-376-subagent-stream-memory-governance-and-relay-backpressure.md)。
+
 > [← 返回功能索引](../index.md)

@@ -400,6 +400,10 @@ export interface ToolCallContent {
      *  「本帧没有行」只能以**不建键**表达（消费端一律 `progress?.line` 可选链）。 */
     line?: string;
     tail?: string[];
+    /** `tail` 写入语义提示：`snapshot` 表示滑窗后缀快照，折叠时走最长重叠去重并在落盘前剥除；省略或 `append` 走追加。 */
+    tailMode?: 'append' | 'snapshot';
+    /** 轮询文件截断回卷后首帧携带，折叠时先清空旧 `tail` 再落盘前剥除。 */
+    tailReset?: boolean;
     events?: SubagentProgressEvent[];
     /** 子代理自己的过程流（展开后按主对话同款渲染管线还原）。适配层只传**发生
      *  变化的条目**（其内容是这一刻的完整正文，非增量 delta），渲染层 foldMessage

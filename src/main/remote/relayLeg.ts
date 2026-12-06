@@ -37,6 +37,12 @@ const KEEPALIVE_DEAD_MS = 90_000;
 const KEEPALIVE_STALL_TOLERANCE_MS = KEEPALIVE_INTERVAL_MS * 2;
 /** 二进制画面帧出站高水位：超过此积压即丢弃画面帧，保护控制面 RPC（点击/审批/心跳）免受队头阻塞。 */
 const SCREENCAST_WS_HIGH_WATER_BYTES = 256 * 1024;
+/** 出站可替代高频流/遥测推送高水位（4MiB）：仅丢弃可由下一帧直接覆盖的无状态推送，绝不静音丢弃增量状态与生命周期通知。 */
+export const RAW_EVENT_HIGH_WATER_BYTES = 4 * 1024 * 1024;
+/** 出站硬断线水位（32MiB）：积压到 32MiB 说明链路彻底阻塞，主动 terminate 触发断线重连与 session.sync 全量对账。 */
+export const RAW_CRITICAL_HIGH_WATER_BYTES = 32 * 1024 * 1024;
+const BACKPRESSURE_WARN_INTERVAL_MS = 5_000;
+const EPHEMERAL_SHEDDABLE_METHODS = new Set(['device.metrics']);
 
 /** 单次重连延时（不含 jitter）：正常走指数曲线，「被顶替 / 密钥错」走固定慢档 ——
  *  后者是 relay 明确拒绝，快重试只会更吵（双实例抢位还会互相踢）。
@@ -78,6 +84,7 @@ export class RelayLeg {
   private keepaliveTimer?: NodeJS.Timeout;
   /** 当前连接的建立时刻（onOpen）；用于 onClose 判定会话是否健康存活过。 */
   private connectedAt = 0;
+  private lastBackpressureWarnAt = 0;
 
   constructor(
     readonly url: string,
@@ -147,13 +154,43 @@ export class RelayLeg {
     this.lastRelayPong = Date.now();
   }
 
-  /** 发送一帧；连接不在 OPEN 时静默丢弃（与单腿时代 sendRaw 语义一致）。 */
-  sendRaw(frame: RelayEnvelope): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  /** 发送一帧；连接不在 OPEN 或出站积压触发高水位保护时丢弃并返回 false（硬上限时主动 terminate 重连）。 */
+  sendRaw(frame: RelayEnvelope): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const buffered = this.ws.bufferedAmount;
+    if (buffered > RAW_CRITICAL_HIGH_WATER_BYTES) {
+      log.warn(SCOPE, 'relay outbound critical backpressure, terminating leg', {
+        leg: this.tag,
+        bufferedAmount: buffered,
+      });
+      try {
+        this.ws.terminate();
+      } catch {
+        /* onClose 兜底 */
+      }
+      return false;
+    }
+    const method = 'method' in frame.rpc && typeof frame.rpc.method === 'string' ? frame.rpc.method : undefined;
+    const isSheddableTap =
+      !frame.relay && !('id' in frame.rpc) && method !== undefined && EPHEMERAL_SHEDDABLE_METHODS.has(method);
+    if (isSheddableTap && buffered > RAW_EVENT_HIGH_WATER_BYTES) {
+      const now = Date.now();
+      if (now - this.lastBackpressureWarnAt >= BACKPRESSURE_WARN_INTERVAL_MS) {
+        this.lastBackpressureWarnAt = now;
+        log.warn(SCOPE, 'relay outbound backpressure dropping ephemeral stream event', {
+          leg: this.tag,
+          bufferedAmount: buffered,
+          method,
+        });
+      }
+      return false;
+    }
     try {
       this.ws.send(JSON.stringify(frame));
+      return true;
     } catch (err) {
       log.warn(SCOPE, 'send failed', { leg: this.tag }, err instanceof Error ? err : undefined);
+      return false;
     }
   }
 
@@ -291,6 +328,7 @@ export class RelayLeg {
     // 密钥错误会退化成 ~2s 一次的紧循环（实测 6 分钟锤出 201 次）。
     // 清零时机移到 onClose：连接存活超过 HEALTHY_SESSION_MS 才视为真正健康。
     this.lastError = undefined;
+    this.lastBackpressureWarnAt = 0;
     this.startKeepalive();
     // 重连后该腿所有旧 conn 状态失效；手机收到 relay.peerConnected 会重新 auth。
     this.cb.onOpen(this);

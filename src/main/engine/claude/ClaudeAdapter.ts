@@ -195,6 +195,7 @@ export class ClaudeAdapter
   private readonly turnSettlement: TurnSettlementController;
   readonly dialectCensus = new DialectCensusTracker('claude');
   private hasSpawnedOnce = false;
+  private forwardSubagentText?: boolean;
   private readonly toolCards: ToolCardController;
   private readonly agentInit: ClaudeAgentInit;
   private readonly subagents: ClaudeSubagents;
@@ -285,6 +286,8 @@ export class ClaudeAdapter
       backgroundProfile: this.pipeline.profile.background,
       usageProfile: this.pipeline.profile.usage,
       subagentCardProfile: this.pipeline.profile.subagentCard,
+      supportsForwardSubagentText: () =>
+        (this.forwardSubagentText ??= claudeSupportsForwardSubagentText(this.opts.cliEntry)),
       finishTurn: (stopReason, startedAt, usage, durationMs, emitIdle) =>
         this.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle),
     });
@@ -685,7 +688,9 @@ export class ClaudeAdapter
       '--verbose',
       '--permission-prompt-tool', 'stdio',
     ];
-    if (claudeSupportsForwardSubagentText(this.opts.cliEntry)) args.push('--forward-subagent-text');
+    const forwardSubagentText = claudeSupportsForwardSubagentText(this.opts.cliEntry);
+    this.forwardSubagentText = forwardSubagentText;
+    if (forwardSubagentText) args.push('--forward-subagent-text');
     const model = this.resolveModelId();
     if (model) args.push('--model', model);
     args.push('--permission-mode', effectiveClaudeMode(this.goalRuntime.mode, this.goalRuntime.plan));

@@ -7,7 +7,7 @@
  *     增量推送（终态立即冲刷），手机端内联过程流与抽屉唤醒不再每批卡 3–10s 后跳步。
  */
 
-import type { EngineEventEnvelope, ToolCallStatus, UnifiedMessage, WorkflowRunView } from '@shared/types';
+import type { EngineEventEnvelope, SubagentTranscriptEntry, ToolCallStatus, UnifiedMessage, WorkflowRunView } from '@shared/types';
 import type { RemoteTaskProgressEvent, RemoteTranscriptEntry } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
@@ -23,8 +23,9 @@ export const TASK_PROGRESS_FLUSH_MS = 200;
 const MAX_SENT_CARDS = 200;
 
 export interface TaskProgressCoalescerDeps {
-  pushInvalidate: (sessionId: string) => void;
-  pushTaskProgress: (payload: RemoteTaskProgressEvent) => void;
+  /** 返回 `false` 时视为背压拒发，调用方保留 dirty/定时器重试；其余返回值（含 `void`）按已发出处理。 */
+  pushInvalidate: (sessionId: string) => unknown;
+  pushTaskProgress: (payload: RemoteTaskProgressEvent) => unknown;
   getSessionMessages?: (sessionId: string) => UnifiedMessage[] | undefined;
 }
 
@@ -56,24 +57,72 @@ function cardKey(sessionId: string, messageId: string): string {
   return `${sessionId}\0${messageId}`;
 }
 
-function entrySignature(e: RemoteTranscriptEntry): string {
-  return JSON.stringify([
-    e.kind,
-    e.text ?? null,
-    e.input ?? null,
-    e.output ?? null,
-    e.streaming ?? null,
-    e.ok ?? null,
-    e.toolName ?? null,
-    e.toolKind ?? null,
-    e.noticeLevel ?? null,
-    e.locations ?? null,
-    e.diff ?? null,
-    e.patch ?? null,
-    e.changeKind ?? null,
-    e.additions ?? null,
-    e.deletions ?? null,
-  ]);
+function mixStrHash(h1In: number, h2In: number, s: string | null | undefined): [number, number] {
+  let h1 = h1In;
+  let h2 = h2In;
+  if (s == null) {
+    h1 = Math.imul(h1 ^ 0x9e3779b9, 0x01000193);
+    h2 = Math.imul(h2 ^ 0x7f4a7c15, 0x85ebca6b);
+    return [h1, h2];
+  }
+  h1 = Math.imul(h1 ^ (s.length + 1), 0x01000193);
+  h2 = Math.imul(h2 ^ (s.length + 7), 0x85ebca6b);
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+  }
+  h1 = Math.imul(h1 ^ 0xa5a5a5a5, 0x01000193);
+  h2 = Math.imul(h2 ^ 0x5a5a5a5a, 0x85ebca6b);
+  return [h1, h2];
+}
+
+function mixBoolHash(h1: number, h2: number, b: boolean | undefined): [number, number] {
+  const tag = b === undefined ? 0 : b ? 2 : 1;
+  return [Math.imul(h1 ^ tag, 0x01000193), Math.imul(h2 ^ (tag + 11), 0x85ebca6b)];
+}
+
+function mixNumHash(h1: number, h2: number, n: number | undefined): [number, number] {
+  if (n == null) return mixStrHash(h1, h2, null);
+  return mixStrHash(h1, h2, String(n));
+}
+
+/**
+ * 固定大小紧凑指纹：零大串 `JSON.stringify` 分配、零长正文字符串驻留，
+ * 使 `sentByCard` 即使追踪 200 张长子代理卡也不在堆中再复制一份全量转录文本。
+ */
+export function entryFingerprint(e: SubagentTranscriptEntry): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  [h1, h2] = mixStrHash(h1, h2, e.kind);
+  [h1, h2] = mixStrHash(h1, h2, e.text);
+  [h1, h2] = mixStrHash(h1, h2, e.input);
+  [h1, h2] = mixStrHash(h1, h2, e.output);
+  [h1, h2] = mixBoolHash(h1, h2, e.streaming);
+  [h1, h2] = mixBoolHash(h1, h2, e.ok);
+  [h1, h2] = mixStrHash(h1, h2, e.toolName);
+  [h1, h2] = mixStrHash(h1, h2, e.toolKind);
+  [h1, h2] = mixStrHash(h1, h2, e.toolCallId);
+  [h1, h2] = mixStrHash(h1, h2, e.noticeLevel);
+  [h1, h2] = mixNumHash(h1, h2, e.ts);
+  if (e.locations == null) {
+    [h1, h2] = mixStrHash(h1, h2, null);
+  } else {
+    [h1, h2] = mixNumHash(h1, h2, e.locations.length);
+    for (const loc of e.locations) [h1, h2] = mixStrHash(h1, h2, loc);
+  }
+  if (e.diff == null) {
+    [h1, h2] = mixStrHash(h1, h2, null);
+  } else {
+    [h1, h2] = mixStrHash(h1, h2, e.diff.path);
+    [h1, h2] = mixStrHash(h1, h2, e.diff.oldText);
+    [h1, h2] = mixStrHash(h1, h2, e.diff.newText);
+  }
+  [h1, h2] = mixStrHash(h1, h2, e.patch);
+  [h1, h2] = mixStrHash(h1, h2, e.changeKind);
+  [h1, h2] = mixNumHash(h1, h2, e.additions);
+  [h1, h2] = mixNumHash(h1, h2, e.deletions);
+  return `${e.kind}|${e.text?.length ?? -1}|${e.input?.length ?? -1}|${e.output?.length ?? -1}|${e.patch?.length ?? -1}|${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
 }
 
 function transcriptCharLength(entries: readonly RemoteTranscriptEntry[]): number {
@@ -113,8 +162,11 @@ export class TaskProgressCoalescer {
     const wait = Math.max(0, ACTIVITY_MIN_INTERVAL_MS - (Date.now() - last));
     const timer = setTimeout(() => {
       this.activityTimers.delete(sessionId);
+      const ok = this.deps.pushInvalidate(sessionId);
       this.activityLastPushAt.set(sessionId, Date.now());
-      this.deps.pushInvalidate(sessionId);
+      if (ok === false) {
+        this.noteActivityInvalidate(sessionId);
+      }
     }, wait);
     if (timer.unref) timer.unref();
     this.activityTimers.set(sessionId, timer);
@@ -277,11 +329,10 @@ export class TaskProgressCoalescer {
       const freshEntries = new Map<number, string>();
       const delta: RemoteTranscriptEntry[] = [];
       for (const rawEntry of rawTx) {
-        const wire = toRemoteTranscriptEntry(rawEntry);
-        const sig = entrySignature(wire);
-        freshEntries.set(wire.seq, sig);
-        if (reset || !prev || prev.entries.get(wire.seq) !== sig) {
-          delta.push(wire);
+        const sig = entryFingerprint(rawEntry);
+        freshEntries.set(rawEntry.seq, sig);
+        if (reset || !prev || prev.entries.get(rawEntry.seq) !== sig) {
+          delta.push(toRemoteTranscriptEntry(rawEntry));
         }
       }
       if (reset) {
@@ -345,6 +396,19 @@ export class TaskProgressCoalescer {
 
     if (!changed) return;
 
+    if (this.deps.pushTaskProgress(payload) === false) {
+      if (!this.pendingProgress.has(key)) this.pendingProgress.set(key, pending);
+      if (!this.progressTimers.has(key)) {
+        const timer = setTimeout(() => {
+          this.progressTimers.delete(key);
+          this.flushKey(key);
+        }, TASK_PROGRESS_FLUSH_MS);
+        if (timer.unref) timer.unref();
+        this.progressTimers.set(key, timer);
+      }
+      return;
+    }
+
     this.recordSent(key, {
       sessionId,
       status: msg.status,
@@ -359,7 +423,6 @@ export class TaskProgressCoalescer {
       receipt: nextReceipt,
       bgFallbackSettled: nextBgFallbackSettled,
     });
-    this.deps.pushTaskProgress(payload);
   }
 
   private recordSent(key: string, next: SentCardState): void {
