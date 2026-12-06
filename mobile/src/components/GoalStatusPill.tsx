@@ -41,6 +41,10 @@ const STATUS_KEY: Record<string, MobileMsgKey> = {
   budgetLimited: 'goalPillBudgetLimited',
 };
 
+export function goalStatusLabelKey(status: string): MobileMsgKey {
+  return STATUS_KEY[status] ?? 'goalPillActive';
+}
+
 type GoalAction = 'pause' | 'resume' | 'clear';
 
 export default function GoalStatusPill({

@@ -1,5 +1,6 @@
-import { lazy, Suspense, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { lazy, Suspense, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { ClipboardList, RefreshCw, Target, Zap } from 'lucide-react';
+import { cleanGoalObjective } from '@shared/goal';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { collectTurnOutline, MIN_TURNS } from '@shared/turnOutline';
 import { useT } from '../../i18n';
@@ -9,6 +10,7 @@ import type {
   PendingApproval,
   RemoteEngineSwitchHandover,
   RemoteEngineSwitchPlan,
+  RemoteGoalView,
   RemoteMessage,
   RemoteSessionChangeEntry,
   RemoteUndoPreview,
@@ -27,6 +29,7 @@ import { HostSessionDeleteConfirm } from '../../components/HostSessionDeleteConf
 import CronSheet from '../../components/CronSheet';
 import { EngineSwitchPicker, hasAvailableKnownEngines } from '../../components/EnginePicker';
 import { ExportSheet } from '../../components/ExportSheet';
+import { goalStatusLabelKey } from '../../components/GoalStatusPill';
 import { LiveScreenOverlay } from '../../components/LiveScreenOverlay';
 import RaceFireSheet from '../../components/RaceFireSheet';
 import { SelectionViewSheet, type SelectionViewTarget } from '../../components/SelectionViewSheet';
@@ -68,6 +71,8 @@ export interface SessionOverlaysProps {
   goalPopupRef: (el: HTMLElement | null) => void;
   setShowGoalTip: (open: boolean) => void;
   setGoalMode: (active: boolean) => void;
+  goalMode?: boolean;
+  activeGoal?: RemoteGoalView | null;
   swarmTipMenu?: EnterLeaveState;
   swarmPopupRef?: (el: HTMLElement | null) => void;
   setShowSwarmTip?: (open: boolean) => void;
@@ -208,6 +213,8 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     goalPopupRef,
     setShowGoalTip,
     setGoalMode,
+    goalMode = false,
+    activeGoal = null,
     swarmTipMenu,
     swarmPopupRef,
     setShowSwarmTip,
@@ -324,6 +331,20 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
 
   const swPlan = engineSwitchOver?.plan;
   const swKeep = swPlan?.keepProseFit;
+  const goalTipSnapshotRef = useRef<{ fromRuntime: boolean; goal: { status: string; objective: string } | null } | null>(null);
+  if (!goalTipMenu.mounted) {
+    goalTipSnapshotRef.current = null;
+  } else if (!goalTipMenu.leaving && (goalMode || activeGoal)) {
+    goalTipSnapshotRef.current = goalMode
+      ? { fromRuntime: false, goal: null }
+      : { fromRuntime: true, goal: { status: activeGoal!.status, objective: activeGoal!.objective } };
+  }
+  const tipRuntimeGoal = goalMode
+    ? null
+    : (activeGoal && goalTipSnapshotRef.current?.fromRuntime !== false
+        ? activeGoal
+        : goalTipSnapshotRef.current?.goal ?? null);
+  const goalTipFromRuntime = !!tipRuntimeGoal;
 
   return (
     <>
@@ -344,11 +365,11 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
         menu={goalTipMenu}
         popupRef={goalPopupRef}
         icon={<Target size={13} />}
-        title={t('goalModeTipTitle')}
-        desc={t('goalModeTipDesc')}
-        exitLabel={t('exitPlanModeShort')}
+        title={goalTipFromRuntime ? t(goalStatusLabelKey(tipRuntimeGoal.status)) : t('goalModeTipTitle')}
+        desc={goalTipFromRuntime ? (cleanGoalObjective(tipRuntimeGoal.objective) || t('goalModeTipDesc')) : t('goalModeTipDesc')}
+        exitLabel={goalTipFromRuntime ? undefined : t('exitPlanModeShort')}
         onClose={() => setShowGoalTip(false)}
-        onExit={() => {
+        onExit={goalTipFromRuntime ? undefined : () => {
           setShowGoalTip(false);
           setGoalMode(false);
         }}
@@ -757,9 +778,9 @@ function ComposerModeTip({
   icon: ReactNode;
   title: string;
   desc: string;
-  exitLabel: string;
+  exitLabel?: string;
   onClose: () => void;
-  onExit: () => void;
+  onExit?: () => void;
 }): JSX.Element | null {
   if (!menu.mounted) return null;
   return (
@@ -791,17 +812,19 @@ function ComposerModeTip({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              haptics.impact('light');
-              onExit();
-            }}
-            className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
-            style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
-          >
-            {exitLabel}
-          </button>
+          {exitLabel && onExit && (
+            <button
+              type="button"
+              onClick={() => {
+                haptics.impact('light');
+                onExit();
+              }}
+              className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
+              style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
+            >
+              {exitLabel}
+            </button>
+          )}
         </div>
       </div>
     </div>

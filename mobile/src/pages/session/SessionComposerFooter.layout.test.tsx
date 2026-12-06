@@ -337,6 +337,42 @@ describe('inline / menu 归属', () => {
     expect(setShowSwarmTip).toHaveBeenCalledWith(false);
   });
 
+  it('runtime.goal 存在而 goalMode=false 时：+ 菜单目标模式图标与胶囊同为已开启态（对齐 goalOn = goalMode || goalActive）', async () => {
+    const onToggleGoalMode = vi.fn();
+    const goalBtnPill = (host: HTMLElement): HTMLButtonElement => {
+      const span = Array.from(host.querySelectorAll('span')).find((s) => s.textContent === '目标模式');
+      const row = span?.parentElement;
+      expect(row).toBeTruthy();
+      return row!.querySelector('button') as HTMLButtonElement;
+    };
+
+    const idle = renderFooter({
+      goalMode: false,
+      runtime: { ...runtime(), goal: null },
+      onToggleGoalMode,
+    });
+    const idlePill = goalBtnPill(idle);
+    expect(idlePill.textContent).toBe('已关闭');
+    expect(idlePill.parentElement?.querySelector('svg')?.getAttribute('class')).toContain('text-ink-soft');
+
+    const activeRuntime = renderFooter({
+      goalMode: false,
+      runtime: {
+        ...runtime(),
+        goal: { objective: 'release v1.0.3', status: 'active', tokensUsed: 0, timeUsedSeconds: 12 },
+      },
+      onToggleGoalMode,
+    });
+    const activePill = goalBtnPill(activeRuntime);
+    expect(activePill.textContent).toBe('已开启');
+    expect(activePill.style.background).toBe('var(--accent)');
+    expect(activePill.parentElement?.querySelector('svg')?.getAttribute('class')).toContain('text-accent');
+    expect(label(activeRuntime, '目标模式')?.style.color).toContain('var(--accent)');
+
+    await click(activePill);
+    expect(onToggleGoalMode).toHaveBeenCalledWith(true);
+  });
+
   it('菜单按 menuActions 渲染固定动作（含 Swarm）且文字保持不换行；不支持项不出现', async () => {
     const onToggleSwarmMode = vi.fn();
     const container = renderFooter({

@@ -528,6 +528,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
   } = composerLayout;
   const permissionCapable = supported.permission === true;
   const goalActive = !!runtime?.goal;
+  const goalOn = goalMode || goalActive;
 
   useEffect(() => {
     if (placements.plan === 'inline' || hide.plan) setShowPlanTip(false);
@@ -877,7 +878,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                 className={`flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] ${goalCapable ? 'cursor-pointer transition active:bg-bg-hover active:scale-[0.98]' : ''}`}
                               >
                                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                                  <Target size={14} className={goalMode || goalActive ? 'text-accent' : 'text-ink-soft'} />
+                                  <Target size={14} className={goalOn ? 'text-accent' : 'text-ink-soft'} />
                                 </span>
                                 <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">{t('goalMode')}</span>
                                 {goalCapable ? (
@@ -889,12 +890,12 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                     }}
                                     className="shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
                                     style={{
-                                      borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                                      background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
-                                      color: goalMode ? '#fff' : 'var(--ink-faint)',
+                                      borderColor: goalOn ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                      background: goalOn ? 'var(--accent)' : 'var(--bg-panel)',
+                                      color: goalOn ? '#fff' : 'var(--ink-faint)',
                                     }}
                                   >
-                                    {goalMode ? t('composerSwitchOn') : t('composerSwitchOff')}
+                                    {goalOn ? t('composerSwitchOn') : t('composerSwitchOff')}
                                   </button>
                                 ) : (
                                   <span className="shrink-0 whitespace-nowrap rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
@@ -969,7 +970,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     <MobileInlineModeButton
                       icon={<Target size={14.5} />}
                       label={t('goalMode')}
-                      active={goalMode || goalActive}
+                      active={goalOn}
                       direct={placements.goal === 'inline'}
                       onDirect={() => onToggleGoalMode(!goalMode)}
                       onTip={() => setShowGoalTip((v) => !v)}

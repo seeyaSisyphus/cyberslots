@@ -334,14 +334,15 @@ export function useSessionActions({
   const swarmKind = composerSwarmKind(engine, runtime?.capabilities);
   const nativeSwarmOn = !!runtime?.swarm;
   const swarmActive = swarmKind === 'session-toggle' ? nativeSwarmOn : swarmKind === 'slash-prefix' ? swarmMode : false;
+  const goalOn = goalMode || !!runtime?.goal;
 
   useEffect(() => {
     setGoalMode(false);
     setSwarmMode?.(false);
   }, [sessionId, setGoalMode, setSwarmMode]);
   useEffect(() => {
-    if (!goalMode) setShowGoalTip(false);
-  }, [goalMode, setShowGoalTip]);
+    if (!goalOn) setShowGoalTip(false);
+  }, [goalOn, setShowGoalTip]);
   useEffect(() => {
     if (!isPlan) setShowPlanTip(false);
   }, [isPlan, sessionId, setShowPlanTip]);

@@ -4629,6 +4629,18 @@
         "src/main/remote/relayLeg.ts",
         "src/main/remote/taskProgressCoalescer.ts"
       ]
+    },
+    "781": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/session/SessionComposerFooter.layout.test.tsx",
+        "mobile/src/pages/session/SessionOverlays.goalTip.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/session/SessionComposerFooter.tsx",
+        "mobile/src/pages/session/SessionOverlays.tsx",
+        "mobile/src/pages/session/useSessionActions.ts"
+      ]
     }
   }
 }
