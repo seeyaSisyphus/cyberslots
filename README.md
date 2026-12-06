@@ -15,7 +15,7 @@
   </p>
 
   </div>
-  https://github.com/user-attachments/assets/1da7770d-ee1e-4798-b15f-ea16ea6ebe42
+  https://github.com/user-attachments/assets/ceb1bbb5-46e9-4f6d-9744-40a37160272f
   
   <div align="center">
     <img src="docs/images/desktop-en-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" />
@@ -211,3 +211,7 @@ node scripts/dist.mjs --linux   # Linux (AppImage + deb + tar.gz)
 ## License
 
 [MIT](LICENSE)
+
+
+
+
