@@ -5,6 +5,7 @@ import { useChatStore } from './store/chatStore';
 import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
+import { useAppUpdateStore } from './store/appUpdateStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
 import { useLang, useT } from './i18n';
 import Sidebar from './components/Sidebar';
@@ -36,6 +37,9 @@ import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
 import WebNotifyStack from './components/WebNotifyStack';
 import Toast from './components/Toast';
+import AppUpdateBanner from './components/AppUpdateBanner';
+import { AppUpdateBadge } from './components/AppUpdateBadge';
+import AppUpdateDialog from './components/AppUpdateDialog';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
@@ -296,6 +300,8 @@ export default function App(): JSX.Element {
   useEffect(() => {
     void useRaceStore.getState().init();
     void useNotificationStore.getState().init();
+    // 应用更新：拉首帧状态（主进程据此启动自动检查计时）并订阅后续推送。
+    void useAppUpdateStore.getState().init();
   }, []);
 
   // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层
@@ -413,6 +419,8 @@ export default function App(): JSX.Element {
             win32/darwin 保持 gap-2 + WCO 安全区让位不变。 */}
         <span className={`ml-auto flex items-center ${isLinux ? '' : 'gap-2'}`}>
           <span className={`flex items-center ${isLinux ? 'mr-3 gap-1.5' : 'gap-2'}`}>
+            {/* 有新版本时常驻的徽标（无更新零占位）；button 在 .drag 内自动 no-drag。 */}
+            <AppUpdateBadge />
             <ControlStatusBadges />
             <DeviceOverloadBadge />
           </span>
@@ -512,6 +520,9 @@ export default function App(): JSX.Element {
       <SettingEffectToast />
       <WebNotifyStack />
       <Toast />
+      {/* 应用更新公告卡：启动蒙层期间不弹（suppressed），蒙层淡出后才允许上屏。 */}
+      <AppUpdateBanner suppressed={bootPhase !== 'done'} />
+      <AppUpdateDialog />
       <WelcomeOverlay />
 
       {/* 启动蒙层：全屏品牌拉霸仪式，盖住首帧未就绪的主界面；主题由 preload

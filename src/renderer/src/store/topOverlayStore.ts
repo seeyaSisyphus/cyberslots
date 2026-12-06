@@ -11,7 +11,8 @@
  * 只有优先级最高的**活跃**者拿到槽位（返回 true）才渲染。
  *
  * 优先级：Toast（用户操作反馈，最短最急）> undo（进行中/失败）> settingEffect
- * （配置生效）> banner（新通知）> webNotify（网页通知）。
+ * （配置生效）> banner（新通知）> webNotify（网页通知）> appUpdate（应用新版本公告卡，
+ * 最低：它最不紧急，任何用户正在看的通知都先出）。
  * 低优先级者**排队等待**（不丢弃）：高优先级者退场后它自然拿到槽位。
  *
  * 注：失焦时那个**屏幕右下角**的品牌化小窗是主进程独立窗口（NotifyPopupWindow），
@@ -21,7 +22,7 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
 
-export type TopOverlayId = 'toast' | 'undo' | 'settingEffect' | 'banner' | 'webNotify';
+export type TopOverlayId = 'toast' | 'undo' | 'settingEffect' | 'banner' | 'webNotify' | 'appUpdate';
 
 /** 数值越小优先级越高（同刻只有最小的那个活跃者拿到槽位）。 */
 export const TOP_OVERLAY_PRIORITY: Record<TopOverlayId, number> = {
@@ -30,6 +31,7 @@ export const TOP_OVERLAY_PRIORITY: Record<TopOverlayId, number> = {
   settingEffect: 2,
   banner: 3,
   webNotify: 4,
+  appUpdate: 5,
 };
 
 interface TopOverlayState {
@@ -39,7 +41,7 @@ interface TopOverlayState {
 }
 
 export const useTopOverlayStore = create<TopOverlayState>((set) => ({
-  active: { toast: false, undo: false, settingEffect: false, banner: false, webNotify: false },
+  active: { toast: false, undo: false, settingEffect: false, banner: false, webNotify: false, appUpdate: false },
   setActive(id, on) {
     set((s) => (s.active[id] === on ? s : { active: { ...s.active, [id]: on } }));
   },

@@ -31,7 +31,11 @@ const POLL_MS = 250;
 /** 与 WebBrowserPanel 上报原生 view 的左缘内缩保持一致。 */
 const DOCK_LEFT_INSET = 4;
 
-function dockRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } | null {
+/**
+ * dock 网页占位的当前矩形（左缘含 4px 内缩，与原生 view 几何同口径）；无 dock / 不可见为 null。
+ * 导出供「不想隐藏网页、只想避开 dock」的浮层（如应用更新公告卡）自行让位。
+ */
+export function dockRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } | null {
   const dock = document.querySelector<HTMLElement>('[data-web-dock-placeholder]');
   if (!dock) return null;
   const r = dock.getBoundingClientRect();

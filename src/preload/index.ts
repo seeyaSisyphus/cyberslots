@@ -11,6 +11,7 @@ import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, Cron
 import type { WebAnnotation, WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import type { AppUpdateState } from '@shared/appUpdate';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
@@ -211,6 +212,19 @@ const api: CyberSlotsApi = {
   dataDirRemoveOld: (path) => ipcRenderer.invoke(IPC.dataDirRemoveOld, path),
   appRelaunch: () => ipcRenderer.invoke(IPC.appRelaunch),
   appInfoGet: () => ipcRenderer.invoke(IPC.appInfoGet),
+  appUpdateGet: () => ipcRenderer.invoke(IPC.appUpdateGet) as Promise<AppUpdateState>,
+  appUpdateCheck: () => ipcRenderer.invoke(IPC.appUpdateCheck) as Promise<AppUpdateState>,
+  appUpdateSnooze: () => ipcRenderer.invoke(IPC.appUpdateSnooze) as Promise<AppUpdateState>,
+  appUpdateHideCard: () => ipcRenderer.invoke(IPC.appUpdateHideCard) as Promise<AppUpdateState>,
+  appUpdateSkip: (version) => ipcRenderer.invoke(IPC.appUpdateSkip, version) as Promise<AppUpdateState>,
+  appUpdateSetAutoCheck: (enabled) => ipcRenderer.invoke(IPC.appUpdateSetAutoCheck, enabled) as Promise<AppUpdateState>,
+  appUpdateOpenDownload: (url) => ipcRenderer.invoke(IPC.appUpdateOpenDownload, url) as Promise<boolean>,
+  appUpdateOpenRelease: () => ipcRenderer.invoke(IPC.appUpdateOpenRelease) as Promise<boolean>,
+  onAppUpdateState: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, state: AppUpdateState): void => listener(state);
+    ipcRenderer.on(IPC.appUpdateState, wrapped);
+    return () => ipcRenderer.removeListener(IPC.appUpdateState, wrapped);
+  },
   onAppNewChat: (listener) => {
     const wrapped = (): void => listener();
     ipcRenderer.on(IPC.appNewChat, wrapped);

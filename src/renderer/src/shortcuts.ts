@@ -20,6 +20,7 @@ import { useWebSendGateStore } from './store/webSendGateStore';
 import { useXAgentStore } from './store/xagentStore';
 import { isPlanWorktreeIsolateBusy } from './hooks/usePlanWorktreeIsolate';
 import { getSessionActivityMap } from './hooks/useSessionActivity';
+import { anyOverlayOpen as anyLayerOverlayOpen } from './layers/layerStore';
 import {
   applyFilter,
   filterEmptyGroups,
@@ -177,9 +178,12 @@ const dismissPending = (): boolean => {
 
 // ------------------------------------------------------------ 覆盖层
 
-/** store 级覆盖层任一开 = 裸键静默（弹层自身的 Esc 关闭优先，不双重触发）。
- *  文件预览的 Ctrl+A 等局部快捷键也复用本守卫，避免在覆盖层之上抢键。 */
+/** store 级或 layer 体系覆盖层任一开 = 裸键静默（弹层自身的 Esc 关闭优先，不双重触发）。
+ *  文件预览的 Ctrl+A 等局部快捷键也复用本守卫，避免在覆盖层之上抢键。
+ *  DialogFrame / OverlaySurface 走 layerStore，必须一并识别，否则 Esc 会误收后台审批、
+ *  数字键会误应答、可打印字符会穿透进后台输入框。 */
 export const anyOverlayOpen = (): boolean => {
+  if (anyLayerOverlayOpen()) return true;
   const c = useChatStore.getState();
   const r = useRaceStore.getState();
   return (

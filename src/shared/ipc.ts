@@ -6,6 +6,7 @@
 
 import type { DerivedSessionKind } from './sessionPolicy';
 import type { ChangeGitState } from './changesVisibility';
+import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
@@ -219,6 +220,16 @@ export const IPC = {
   appRelaunch: 'app:relaunch',
   /** 应用版本与运行时环境元信息（设置「关于」页展示）。 */
   appInfoGet: 'app:info-get',
+  /** 应用自身新版本：状态拉取 / 手动检查 / 用户决策 / 外链打开；`appUpdateState` 为状态变更推送（主 → 渲染）。 */
+  appUpdateGet: 'app-update:get',
+  appUpdateCheck: 'app-update:check',
+  appUpdateSnooze: 'app-update:snooze',
+  appUpdateHideCard: 'app-update:hide-card',
+  appUpdateSkip: 'app-update:skip',
+  appUpdateSetAutoCheck: 'app-update:set-auto-check',
+  appUpdateOpenDownload: 'app-update:open-download',
+  appUpdateOpenRelease: 'app-update:open-release',
+  appUpdateState: 'app-update:state',
   /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
   appNewChat: 'app:new-chat',
   /** 开机自启状态（打包版 Windows/macOS/Linux 才支持）。 */
@@ -2081,6 +2092,24 @@ export interface CyberSlotsApi {
   appRelaunch(): Promise<void>;
   /** 查询主进程版本与 Electron/Chromium/Node 运行环境信息。 */
   appInfoGet(): Promise<AppRuntimeInfo>;
+  /** 应用更新状态快照（首帧拉取；之后由 `onAppUpdateState` 推送）。 */
+  appUpdateGet(): Promise<AppUpdateState>;
+  /** 手动检查更新（不受自动节流限制；失败原因经 `state.error` 结构化回传）。 */
+  appUpdateCheck(): Promise<AppUpdateState>;
+  /** 稍后提醒：24 小时内不再弹公告卡（标题栏徽标保留）。 */
+  appUpdateSnooze(): Promise<AppUpdateState>;
+  /** 收起公告卡（30 秒自动收起 / 手动关闭）：本版本不再弹，徽标保留。 */
+  appUpdateHideCard(): Promise<AppUpdateState>;
+  /** 跳过指定版本（传 null 恢复提醒）。 */
+  appUpdateSkip(version: string | null): Promise<AppUpdateState>;
+  /** 自动检查更新开关（仅打包版生效）。 */
+  appUpdateSetAutoCheck(enabled: boolean): Promise<AppUpdateState>;
+  /** 用系统浏览器打开下载链接（主进程校验 https + GitHub 域；不可信回 false）。 */
+  appUpdateOpenDownload(url: string): Promise<boolean>;
+  /** 用系统浏览器打开发布页。 */
+  appUpdateOpenRelease(): Promise<boolean>;
+  /** 订阅应用更新状态变更（主进程 → 渲染层单向推送）。 */
+  onAppUpdateState(listener: (state: AppUpdateState) => void): () => void;
   /** 订阅托盘「新建会话」动作。 */
   onAppNewChat(listener: () => void): () => void;
   /** 开机自启状态查询（打包版 Windows/macOS/Linux 才支持）。 */

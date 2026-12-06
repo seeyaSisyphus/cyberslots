@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { slotHolder, TOP_OVERLAY_PRIORITY, useTopOverlayStore, type TopOverlayId } from './topOverlayStore';
 
 const none: Record<TopOverlayId, boolean> = {
-  toast: false, undo: false, settingEffect: false, banner: false, webNotify: false,
+  toast: false, undo: false, settingEffect: false, banner: false, webNotify: false, appUpdate: false,
 };
 
 describe('slotHolder', () => {
@@ -26,11 +26,18 @@ describe('slotHolder', () => {
     expect(slotHolder({ ...none, banner: true, settingEffect: true })).toBe('settingEffect');
   });
 
+  it('应用更新公告卡优先级最低：任何其它顶部通知活跃时它都排队', () => {
+    expect(slotHolder({ ...none, appUpdate: true })).toBe('appUpdate');
+    expect(slotHolder({ ...none, appUpdate: true, webNotify: true })).toBe('webNotify');
+    expect(slotHolder({ ...none, appUpdate: true, banner: true })).toBe('banner');
+    expect(slotHolder({ ...none, appUpdate: true, toast: true })).toBe('toast');
+  });
+
   it('优先级表覆盖全部 id 且两两不同（防新增 id 漏登记导致并列）', () => {
     const ids = Object.keys(TOP_OVERLAY_PRIORITY) as TopOverlayId[];
     const vals = ids.map((id) => TOP_OVERLAY_PRIORITY[id]);
     expect(new Set(vals).size).toBe(ids.length);
-    expect(new Set(ids)).toEqual(new Set(['toast', 'undo', 'settingEffect', 'banner', 'webNotify']));
+    expect(new Set(ids)).toEqual(new Set(['toast', 'undo', 'settingEffect', 'banner', 'webNotify', 'appUpdate']));
   });
 });
 

@@ -12,10 +12,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { AppUpdateState } from '@shared/appUpdate';
 import { formatBuildTime } from '@shared/dates';
 import { ENGINE_IDS } from '@shared/engines';
 import { ENGINE_LABELS } from '@shared/types';
 import { setI18nLang } from '../i18nLang';
+import { useAppUpdateStore } from '../store/appUpdateStore';
 import { useChatStore } from '../store/chatStore';
 import { AboutPane } from './SettingsAboutPane';
 
@@ -56,6 +58,7 @@ beforeEach(() => {
     },
     refreshEngineConfigs: vi.fn(async () => undefined) as never,
   });
+  useAppUpdateStore.setState({ state: null, dialogOpen: false });
 });
 
 afterEach(() => {
@@ -196,5 +199,163 @@ describe('SettingsAboutPane — 「关于」页', () => {
     expect(text).toContain(`Supported Engines (${ENGINE_IDS.length})`);
     expect(text).toContain('macOS (arm64)');
     expect(text).not.toMatch(/[\u4e00-\u9fff]/);
+  });
+});
+
+function makeUpdateState(over: Partial<AppUpdateState> = {}): AppUpdateState {
+  return {
+    status: 'idle',
+    currentVersion: '1.0.2',
+    release: null,
+    degraded: false,
+    cardVisible: false,
+    autoCheck: true,
+    lastCheckedAt: null,
+    manual: false,
+    error: null,
+    skippedVersion: null,
+    snoozedUntil: null,
+    host: { platform: 'linux', arch: 'x64', translated: false },
+    ...over,
+  };
+}
+
+describe('SettingsAboutPane \u2014 \u5e94\u7528\u66f4\u65b0\u533a\u5757', () => {
+  let api: Record<string, ReturnType<typeof vi.fn>>;
+
+  beforeEach(() => {
+    api = {
+      appInfoGet: vi.fn(async () => ({ version: '1.0.2', electron: '44.5.1', chrome: '152', node: '24', platform: 'linux', arch: 'x64' })),
+      appUpdateCheck: vi.fn(async () => makeUpdateState({ status: 'upToDate', lastCheckedAt: Date.now() })),
+      appUpdateSkip: vi.fn(async () => makeUpdateState()),
+      appUpdateSetAutoCheck: vi.fn(async () => makeUpdateState({ autoCheck: false })),
+    };
+    window.cyberslots = api as unknown as typeof window.cyberslots;
+  });
+
+  it('\u672a\u68c0\u67e5\u65f6\u5982\u5b9e\u663e\u793a\u300c\u5c1a\u672a\u68c0\u67e5\u300d\uff1b\u70b9\u300c\u68c0\u67e5\u66f4\u65b0\u300d\u8c03 appUpdateCheck', async () => {
+    renderAbout();
+    await flushEffects();
+    expect(container.querySelector('[data-about-update-status]')?.textContent).toContain('\u5c1a\u672a\u68c0\u67e5');
+    const btn = container.querySelector('[data-about-check-update]') as HTMLButtonElement;
+    expect(btn.textContent).toContain('\u68c0\u67e5\u66f4\u65b0');
+    await act(async () => {
+      btn.click();
+      await Promise.resolve();
+    });
+    expect(api.appUpdateCheck).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-about-update-status]')?.textContent).toContain('\u5df2\u662f\u6700\u65b0\u7248\u672c');
+  });
+
+  it('\u68c0\u67e5\u4e2d\uff1a\u6309\u94ae\u7981\u7528\u5e76\u663e\u793a\u300c\u68c0\u67e5\u4e2d\u300d', async () => {
+    useAppUpdateStore.setState({ state: makeUpdateState({ status: 'checking', manual: true }) });
+    renderAbout();
+    await flushEffects();
+    const btn = container.querySelector('[data-about-check-update]') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(btn.textContent).toContain('\u68c0\u67e5\u4e2d');
+  });
+
+  it('\u6709\u65b0\u7248\uff1a\u72b6\u6001\u80f6\u56ca\u5e26\u7248\u672c\u53f7\uff0c\u300c\u67e5\u770b\u66f4\u65b0\u300d\u6253\u5f00\u8be6\u60c5\u5f39\u7a97', async () => {
+    useAppUpdateStore.setState({
+      state: makeUpdateState({
+        status: 'available',
+        lastCheckedAt: Date.now(),
+        release: { version: '1.0.3', tag: 'v1.0.3', htmlUrl: 'https://github.com/a/b/releases/tag/v1.0.3', publishedAt: null, body: '', assets: [] },
+      }),
+    });
+    renderAbout();
+    await flushEffects();
+    expect(container.querySelector('[data-about-update-status]')?.textContent).toContain('\u53d1\u73b0\u65b0\u7248\u672c v1.0.3');
+    act(() => {
+      (container.querySelector('[data-about-view-update]') as HTMLButtonElement).click();
+    });
+    expect(useAppUpdateStore.getState().dialogOpen).toBe(true);
+    expect(container.querySelector('[data-about-unskip]')).toBeNull();
+  });
+
+  it('\u624b\u52a8\u68c0\u67e5\u5931\u8d25\uff1a\u663e\u793a\u539f\u56e0\u5e76\u53ef\u91cd\u8bd5\uff08\u4e0d\u4f2a\u9020\u6210\u529f\uff09', async () => {
+    useAppUpdateStore.setState({ state: makeUpdateState({ status: 'error', manual: true, error: 'rateLimited' }) });
+    renderAbout();
+    await flushEffects();
+    const status = container.querySelector('[data-about-update-status]')?.textContent ?? '';
+    expect(status).toContain('\u68c0\u67e5\u66f4\u65b0\u5931\u8d25');
+    expect(status).toContain('GitHub \u63a5\u53e3\u9650\u6d41');
+    expect(status).not.toContain('\u5df2\u662f\u6700\u65b0');
+    await act(async () => {
+      (container.querySelector('[data-about-retry]') as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+    expect(api.appUpdateCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('\u5df2\u8df3\u8fc7\u7248\u672c\uff1a\u663e\u793a\u300c\u5df2\u8df3\u8fc7\u300d\u5e76\u53ef\u300c\u6062\u590d\u63d0\u9192\u300d', async () => {
+    useAppUpdateStore.setState({
+      state: makeUpdateState({
+        status: 'upToDate',
+        lastCheckedAt: Date.now(),
+        skippedVersion: '1.0.3',
+        release: { version: '1.0.3', tag: 'v1.0.3', htmlUrl: 'https://github.com/a/b/releases/tag/v1.0.3', publishedAt: null, body: '', assets: [] },
+      }),
+    });
+    renderAbout();
+    await flushEffects();
+    expect(container.querySelector('[data-about-update-status]')?.textContent).toContain('\u5df2\u8df3\u8fc7 v1.0.3');
+    expect(container.querySelector('[data-about-view-update]')).toBeNull();
+    await act(async () => {
+      (container.querySelector('[data-about-unskip]') as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+    expect(api.appUpdateSkip).toHaveBeenCalledWith(null);
+  });
+
+  it('\u5df2\u6709\u65b0\u7248\u65f6\u624b\u52a8\u68c0\u67e5\u5931\u8d25\uff1a\u65b0\u7248\u4e0e\u5931\u8d25\u539f\u56e0\u540c\u65f6\u663e\u793a\uff0c\u5e76\u4fdd\u7559\u91cd\u8bd5\u5165\u53e3', async () => {
+    useAppUpdateStore.setState({
+      state: makeUpdateState({
+        status: 'available',
+        manual: true,
+        error: 'offline',
+        lastCheckedAt: Date.now(),
+        release: { version: '1.0.3', tag: 'v1.0.3', htmlUrl: 'https://github.com/a/b/releases/tag/v1.0.3', publishedAt: null, body: '', assets: [] },
+      }),
+    });
+    renderAbout();
+    await flushEffects();
+    const status = container.querySelector('[data-about-update-status]')?.textContent ?? '';
+    expect(status).toContain('\u53d1\u73b0\u65b0\u7248\u672c v1.0.3');
+    expect(status).toContain('\u68c0\u67e5\u66f4\u65b0\u5931\u8d25');
+    expect(status).toContain('\u7f51\u7edc\u4e0d\u53ef\u7528');
+    expect(container.querySelector('[data-about-view-update]')).not.toBeNull();
+    expect(container.querySelector('[data-about-retry]')).not.toBeNull();
+  });
+
+  it('\u5347\u7ea7\u5230\u5df2\u8df3\u8fc7\u7684\u7248\u672c\u540e\uff1a\u4e0d\u518d\u6b8b\u7559\u300c\u5df2\u8df3\u8fc7\u300d\u4e0e\u6062\u590d\u63d0\u9192', async () => {
+    useAppUpdateStore.setState({
+      state: makeUpdateState({
+        status: 'upToDate',
+        currentVersion: '1.0.3',
+        lastCheckedAt: Date.now(),
+        skippedVersion: '1.0.3',
+        release: { version: '1.0.3', tag: 'v1.0.3', htmlUrl: 'https://github.com/a/b/releases/tag/v1.0.3', publishedAt: null, body: '', assets: [] },
+      }),
+    });
+    renderAbout();
+    await flushEffects();
+    const status = container.querySelector('[data-about-update-status]')?.textContent ?? '';
+    expect(status).not.toContain('\u5df2\u8df3\u8fc7');
+    expect(status).toContain('\u5df2\u662f\u6700\u65b0\u7248\u672c');
+    expect(container.querySelector('[data-about-unskip]')).toBeNull();
+  });
+
+  it('\u81ea\u52a8\u68c0\u67e5\u5f00\u5173\uff1a\u5207\u6362\u8c03 appUpdateSetAutoCheck', async () => {
+    renderAbout();
+    await flushEffects();
+    const toggle = Array.from(container.querySelectorAll('button[aria-label="\u81ea\u52a8\u68c0\u67e5\u66f4\u65b0"]'))[0] as HTMLButtonElement;
+    expect(toggle).toBeDefined();
+    await act(async () => {
+      toggle.click();
+      await Promise.resolve();
+    });
+    expect(api.appUpdateSetAutoCheck).toHaveBeenCalledWith(false);
   });
 });

@@ -174,6 +174,8 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'aboutCapWorkspaceToolsTitle', 'aboutCapWorkspaceToolsDesc',
     'aboutInfoTitle', 'aboutVersion', 'aboutBuildTime', 'aboutRuntime',
     'aboutPlatform', 'aboutLicense', 'aboutAuthor', 'aboutRepository', 'aboutCopyInfo',
+    'appUpdateRowLabel', 'appUpdateTitle', 'appUpdateCheckNow', 'appUpdateAutoCheck',
+    'appUpdateUpToDate', 'appUpdateLastChecked', 'appUpdateNeverChecked', 'appUpdateSkipped',
   ],
   engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliCheckAndUpdate', 'cliStateOutdated', 'cliStateDelegated', 'cliDialogUpdater', 'cliDialogSelfUpdater', 'cliDialogLatestByUpdater', 'cliDialogRegistry', 'cliRegistryBtn', 'cliRegistryDialogTitle', 'cliUpdateRegistryLabel', 'cliUpdateRegistryHint', 'cliUpdateRegistryPlaceholder', 'cliRegistryPresetOfficial', 'cliSwitchRegistryLink', 'cliSectionHint'],
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],

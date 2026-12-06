@@ -15,6 +15,7 @@ import { actCronRail, attachCronRail } from './cron/rail';
 import type { DshCatalogHostPort, OpencodeCatalogHostPort } from './engine/plugins';
 import type { SessionManager } from './engine/SessionManager';
 import type { SkillService } from './extension/skillService';
+import { registerAppUpdateIpc } from './ipc/appUpdate.ipc';
 import { registerCronIpc } from './ipc/cron.ipc';
 import { registerEngineIpc } from './ipc/engine.ipc';
 import { registerExtensionIpc } from './ipc/extension.ipc';
@@ -39,6 +40,7 @@ export { invalidateEngineConfigsSnapshot } from './ipc/engine.ipc';
 const DOMAIN_IPC_REGISTRARS: readonly IpcRegistrar[] = [
   registerSessionIpc,
   registerEngineIpc,
+  registerAppUpdateIpc,
   registerRaceIpc,
   registerCronIpc,
   registerWorktreeIpc,

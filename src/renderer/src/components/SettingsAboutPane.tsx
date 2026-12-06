@@ -12,20 +12,33 @@ import {
   GitBranch,
   Globe,
   MessagesSquare,
+  RefreshCw,
   RotateCcw,
   Smartphone,
   Sparkles,
 } from 'lucide-react';
 
+import { compareVersions, isAppUpdateAvailable, type AppUpdateErrorCode } from '@shared/appUpdate';
 import { formatBuildTime } from '@shared/dates';
+import { timeAgoHuman } from '@shared/format';
 import type { AppRuntimeInfo } from '@shared/ipc';
 import { useT, type MsgKey } from '../i18n';
+import { useAppUpdateStore } from '../store/appUpdateStore';
 import { useChatStore } from '../store/chatStore';
-import { BrandHero, BrandMark } from './brand';
+import { BrandHero, BrandMark, BrandSpinner } from './brand';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
-import { SettingGroup, SettingRow } from './SettingRow';
+import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Section } from './SettingsPrimitives';
 import { Tip } from './Tip';
+
+/** 手动检查失败的结构化原因 → 文案键（主进程只回码，不回用户可见字符串）。 */
+const UPDATE_ERROR_KEY: Record<AppUpdateErrorCode, MsgKey> = {
+  offline: 'appUpdateErrorOffline',
+  rateLimited: 'appUpdateErrorRateLimited',
+  http: 'appUpdateErrorHttp',
+  invalidResponse: 'appUpdateErrorInvalidResponse',
+  unknown: 'appUpdateErrorUnknown',
+};
 
 const ABOUT_CAPABILITIES: ReadonlyArray<{ icon: typeof Flag; titleKey: MsgKey; descKey: MsgKey }> = [
   { icon: MessagesSquare, titleKey: 'aboutCapMultiEngineTitle', descKey: 'aboutCapMultiEngineDesc' },
@@ -65,6 +78,20 @@ export function AboutPane(): JSX.Element {
   const [appInfo, setAppInfo] = useState<AppRuntimeInfo | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  // 应用更新：主进程权威状态（App 根 init 已订阅）；本组件只读 + 转发动作。
+  const updateState = useAppUpdateStore((s) => s.state);
+  const checkForUpdate = useAppUpdateStore((s) => s.check);
+  const setAutoCheck = useAppUpdateStore((s) => s.setAutoCheck);
+  const skipVersion = useAppUpdateStore((s) => s.skip);
+  const openUpdateDialog = useAppUpdateStore((s) => s.openDialog);
+  const updateAvailable = updateState ? isAppUpdateAvailable(updateState) : false;
+  const updateChecking = updateState?.status === 'checking';
+  const updateErrorKey = updateState?.error ? UPDATE_ERROR_KEY[updateState.error] : null;
+  // 跳过态只对「仍高于当前版本」的跳过项展示；用户升级后不再长期残留。
+  const showSkipped =
+    !updateAvailable &&
+    !!updateState?.skippedVersion &&
+    compareVersions(updateState.skippedVersion, updateState.currentVersion) === 1;
 
   useEffect(() => {
     let alive = true;
@@ -169,6 +196,16 @@ export function AboutPane(): JSX.Element {
               {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
               {copied ? t('aboutCopied') : t('aboutCopyInfo')}
             </button>
+            <button
+              type="button"
+              data-about-check-update
+              disabled={updateChecking}
+              onClick={() => void checkForUpdate()}
+              className="flex items-center gap-1.5 rounded-lg border border-line bg-bg px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {updateChecking ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+              {updateChecking ? t('appUpdateChecking') : t('appUpdateCheckNow')}
+            </button>
             <a
               href={appRepoUrl}
               target="_blank"
@@ -243,6 +280,88 @@ export function AboutPane(): JSX.Element {
         <SettingGroup>
           <SettingRow label={t('aboutVersion')}>
             <span className="font-mono text-[12px] text-ink">v{version}</span>
+          </SettingRow>
+          {/* 应用更新状态如实呈现（契约 132）：未检查 / 检查中 / 有新版 / 失败 / 已跳过，不伪造成功。 */}
+          <SettingRow
+            label={t('appUpdateRowLabel')}
+            status={
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-soft" data-about-update-status>
+                {updateChecking ? (
+                  <>
+                    <BrandSpinner size={12} />
+                    {t('appUpdateChecking')}
+                  </>
+                ) : updateAvailable ? (
+                  <>
+                    <span className="shrink-0 rounded-md bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                      {t('appUpdateTitle')} v{updateState?.release?.version}
+                    </span>
+                    {/* 已知新版时手动检查失败也要如实报出，不能被新版胶囊吞掉。 */}
+                    {updateErrorKey && <span>{t('appUpdateCheckFailedReason', { reason: t(updateErrorKey) })}</span>}
+                  </>
+                ) : updateState?.status === 'error' ? (
+                  <span>
+                    {t('appUpdateCheckFailedReason', { reason: t(UPDATE_ERROR_KEY[updateState.error ?? 'unknown']) })}
+                  </span>
+                ) : showSkipped ? (
+                  <span>{t('appUpdateSkipped', { version: updateState?.skippedVersion ?? '' })}</span>
+                ) : updateState?.lastCheckedAt ? (
+                  <span>
+                    {t('appUpdateUpToDate')} · {t('appUpdateLastChecked', { time: timeAgoHuman(updateState.lastCheckedAt, t) })}
+                  </span>
+                ) : (
+                  <span className="text-ink-faint">{t('appUpdateNeverChecked')}</span>
+                )}
+              </div>
+            }
+          >
+            {updateAvailable ? (
+              <>
+                <button
+                  type="button"
+                  data-about-view-update
+                  onClick={openUpdateDialog}
+                  className="rounded-lg bg-accent px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90 active:scale-[0.98]"
+                >
+                  {t('appUpdateViewUpdate')}
+                </button>
+                {updateErrorKey && (
+                  <button
+                    type="button"
+                    data-about-retry
+                    onClick={() => void checkForUpdate()}
+                    className="rounded-lg border border-line px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.98]"
+                  >
+                    {t('appUpdateRetry')}
+                  </button>
+                )}
+              </>
+            ) : showSkipped ? (
+              <button
+                type="button"
+                data-about-unskip
+                onClick={() => void skipVersion(null)}
+                className="rounded-lg border border-line px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.98]"
+              >
+                {t('appUpdateUnskip')}
+              </button>
+            ) : updateState?.status === 'error' ? (
+              <button
+                type="button"
+                data-about-retry
+                onClick={() => void checkForUpdate()}
+                className="rounded-lg border border-line px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.98]"
+              >
+                {t('appUpdateRetry')}
+              </button>
+            ) : null}
+          </SettingRow>
+          <SettingRow label={t('appUpdateAutoCheck')} hint={t('appUpdateAutoCheckHint')}>
+            <Toggle
+              checked={updateState?.autoCheck ?? true}
+              onChange={(v) => void setAutoCheck(v)}
+              ariaLabel={t('appUpdateAutoCheck')}
+            />
           </SettingRow>
           {buildTime && (
             <SettingRow label={t('aboutBuildTime')}>

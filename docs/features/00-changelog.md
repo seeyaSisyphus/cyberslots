@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-12-06 追加（桌面端应用更新通知一期 —— GitHub Release 检测（ETag + 快照独立落盘，304 不丢版本）· 程序内公告卡 / 标题栏徽标 / 关于页 · 详情弹窗按平台推荐下载与 macOS 未签名安装指引；不接 electron-updater / 通知中心，详见 [index.md](index.md) 同日条目与 [04-features/04-374-app-update-notification.md](04-features/04-374-app-update-notification.md)）**：用户先问「我在 GitHub 发布了新版 Release，用户可以弹出更新通知吗」，核实桌面端没有任何应用自身更新检查；随后要求「设计交互与界面」、说明没有 Apple 开发者许可证，最终拍板「不需要通知中心，程序内即可」。
+> - **① 判据：功能新增（缺口补齐）** —— 应用自身更新从未被规划（无更新器依赖、无 GitHub Release 检查、无 IPC 通道、关于页无入口）。一期补齐「检测 → 程序内告知 → 系统浏览器下载」；应用内下载 / 安装重启留二期。
+> - **② 检测与落盘** —— 主进程 `releases/latest` 带 ETag / `cache:'no-store'` / 10 秒超时，ETag 与裁剪快照同落 `userData/app-update.json`，无快照不发条件请求（304 空体不丢版本）；403/429/5xx 回退 `github.com/.../releases/latest`，用 `net.request` 的 `redirectUrl` 取 tag（Electron 官方声明 `net.fetch` 的 `Response.url` 不正确）；8 秒首查 / 6 小时 / 主窗失焦 ≥30 分钟回焦补查，仅打包版自动检查，后台失败静默、手动失败回结构化错误码。
+> - **③ 程序内触点** —— 公告卡（顶部与 Toast 同槽，最低优先级 `appUpdate`，30 秒 / 悬停暂停 / 内置浏览器 Dock 让位）、标题栏徽标、关于页状态行与自动检查开关、`DialogFrame` 详情弹窗（说明清洗后交默认 `MdRender`，按平台 + 架构别名推荐安装包，macOS 未签名 Gatekeeper 放行与权限重授指引）。按用户决定不接通知中心与失焦浮窗，手机端零改动。
+> - **④ 状态与验证** —— store 先订阅再拉取并按代次防旧响应覆盖，`available` 翻 false 同步关弹窗，公告卡复位悬停态；`will-quit` 才清理定时器（`before-quit` 在取消退出时也会触发）；`shortcuts.anyOverlayOpen()` 纳入 layer 浮层防 Esc / 数字 / 字符穿透。定向 `npx vitest run` **15 文件 / 180 例全绿**、可失败性自检 24+11+4 组变异全可转红、真实 GitHub API 探针通过、`typecheck` 四段与静态守卫通过、`scope:check` 27 文件在声明面内；按契约 417 **未跑全量**，真机**待用户实测**。
+>
+> 最后更新：2026-12-06（**桌面端应用更新通知一期** —— 判据属功能新增。GitHub Release 检测 + ETag / 快照独立落盘 + `net.request` 302 回退 + 打包态 / 节流 / 手动失败结构化回码；公告卡（最低优先级槽 / 30 秒 / Dock 让位 / 悬停暂停）+ 标题栏徽标 + 关于页状态与开关 + `DialogFrame` 详情按平台推荐下载与 macOS 未签名指引；`anyOverlayOpen` 纳入 layer 浮层、`will-quit` 清理。定向 15 文件 180 例全绿、变异自检 24+11+4 组全可转红、真实 API 探针通过、`typecheck` 四段与静态守卫通过，按契约 417 未跑全量；不接通知中心，真机**待用户实测**）
+
 > 🆕 **2026-12-06 追加（跨引擎子代理卡完成态圆片去绿环 —— 双端 `.xagent-done-avatar` 收为纯净中性底 + `var(--ink)`，单色引擎字形运行态→完成态同色不变；完成语义只由右端 `✓ 已完成 / Done` 承载，详见 [index.md](index.md) 同日条目与 [04-features/04-353-cross-engine-subagent-mcp.md](04-features/04-353-cross-engine-subagent-mcp.md) §24）**：用户先报「xagent 卡完成后引擎图标不能变色啊」，核对后确认截图属**已部署旧 bundle**（旧 `.subagent-done-avatar` 会把吃 `currentColor` 的 `K` 染绿）；随后追问「完成后引擎图标外那圈绿色图标不好看呢，设计下」，三案对比后选定**方案一**并要求双端同步。
 > - **判据：功能设计遗漏（收口）** —— 方案 A1 把「中性底 + 1px 柔绿内环 + `--ink-soft` 前景」当成完成态默认口径，未论证 `24px` 小圆片上 1px 内环在浅灰底显脏、与彩色品牌标撞色，且与右上角 `✓ Done` 重复表达同一状态。
 > - **改法** —— `src/renderer/src/styles/index.css` 与 `mobile/src/styles/index.css` 的 `.xagent-done-avatar` 删除柔绿 `box-shadow` 内环、前景由 `var(--ink-soft)` 改回 `var(--ink)`，仅保留 `background-color: var(--bg-hover)`；`resolveTaskCardAvatarPresentation` 映射与双端卡片接线零变动，失败细红环 / 取消去饱和 / 兜底纯中性 / 原生子代理柔绿底全部不变。
