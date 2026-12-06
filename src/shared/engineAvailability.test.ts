@@ -28,6 +28,11 @@ describe('engineAvailabilityFromSnapshot', () => {
     expect(engineAvailabilityFromSnapshot(withoutAntigravity as EngineConfigsSnapshot).antigravity).toBe(false);
     const { pi: _pi, ...withoutPi } = snap;
     expect(engineAvailabilityFromSnapshot(withoutPi as EngineConfigsSnapshot).pi).toBe(false);
+    // 仅有 ~/.codex/config.toml（exists=true）但无 CLI version（未安装）→ 必须判为不可用
+    const configOnlyCodex = { ...snap, codex: { exists: true } } as unknown as EngineConfigsSnapshot;
+    expect(engineAvailabilityFromSnapshot(configOnlyCodex).codex).toBe(false);
+    const installedCodex = { ...snap, codex: { exists: false, version: '0.174.0' } } as unknown as EngineConfigsSnapshot;
+    expect(engineAvailabilityFromSnapshot(installedCodex).codex).toBe(true);
     expect(Object.values(engineAvailabilityFromSnapshot({} as EngineConfigsSnapshot)).every((available) => !available)).toBe(true);
   });
 });

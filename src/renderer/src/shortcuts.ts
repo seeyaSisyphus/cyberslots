@@ -196,8 +196,30 @@ export const anyOverlayOpen = (): boolean => {
 
 // ------------------------------------------------------------ 主安装
 
-const isMacPlatform = (): boolean =>
+export const isMacPlatform = (): boolean =>
   typeof window !== 'undefined' && window.cyberslots?.platform === 'darwin';
+
+/** Replace Windows modifier labels (`Ctrl+Shift+` / `Ctrl+` / `Alt+`) with macOS glyphs (`⌘` / `⌥` / `⇧`). */
+export function formatShortcutText(text: string, isMac = isMacPlatform()): string {
+  if (!isMac) return text;
+  return text
+    .replace(/Ctrl\+Shift\+(?=[A-Za-z0-9](?![A-Za-z0-9]))/g, '⌘⇧')
+    .replace(/Ctrl\+Shift\+/g, '⌘⇧+')
+    .replace(/Alt\+(?=[A-Za-z0-9](?![A-Za-z0-9]))/g, '⌥')
+    .replace(/Alt\+/g, '⌥+')
+    .replace(/Ctrl\+(?=[A-Za-z0-9](?![A-Za-z0-9]))/g, '⌘')
+    .replace(/Ctrl\+/g, '⌘+');
+}
+
+/** Built-in browser expanded-open modifier: Ctrl+Shift on all platforms, plus Cmd+Shift on macOS. */
+export function isExpandLinkModifiers(
+  mods: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey?: boolean },
+  isMac = isMacPlatform(),
+): boolean {
+  if (!mods.shiftKey || mods.altKey) return false;
+  if (mods.ctrlKey && !mods.metaKey) return true;
+  return isMac && mods.metaKey && !mods.ctrlKey;
+}
 
 const isPrimaryMod = (e: KeyboardEvent): boolean =>
   isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;

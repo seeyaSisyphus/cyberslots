@@ -80,7 +80,7 @@ export const CODEX_MANIFEST = {
     version: snap.codex.version,
     installed: snap.codex.version !== undefined ? true : undefined,
   }),
-  availableInSnapshot: (snap) => Boolean(snap.codex?.exists || snap.codex?.version !== undefined),
+  availableInSnapshot: (snap) => snap.codex?.version !== undefined,
   onboarding: {
     installCmd: 'npm i -g @openai/codex',
     loginCmd: 'codex login',
@@ -88,14 +88,10 @@ export const CODEX_MANIFEST = {
     readStatus: (snap) => {
       const c = snap.codex;
       const version = c?.version;
-      const hasAuth = codexSnapshotAuthed(c);
-      // 官方订阅用户运行 `codex login` 后往往只落盘 auth.json 或写入系统 Keyring，
-      // 并不一定生成 config.toml；只要 CLI 已安装（或 config.toml 存在）且具备认证即可用。
-      if ((c?.exists || version !== undefined) && hasAuth) return { status: 'ready', version };
-      if (c?.exists || version !== undefined || hasAuth) {
-        return { status: 'needs-auth', version };
-      }
-      return { status: 'missing', version };
+      // codexTrustWrite 会在未装 Codex CLI 时也创建 ~/.codex/config.toml，因此不能再用 exists
+      // 作为安装判据；只要未探测到 CLI 版本（version === undefined），一律判 missing。
+      if (version === undefined) return { status: 'missing', version };
+      return { status: codexSnapshotAuthed(c) ? 'ready' : 'needs-auth', version };
     },
   },
 } as const satisfies EngineManifest<'codex'>;

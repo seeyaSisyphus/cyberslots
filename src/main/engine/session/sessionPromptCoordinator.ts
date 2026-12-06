@@ -222,6 +222,7 @@ export class SessionPromptCoordinator {
       this.host.steerEcho.hasPending(sessionId) ||
       this.host.turnOrdering.hasPendingSteer(sessionId) ||
       this.host.undoingSessions.has(sessionId) ||
+      this.host.compactingSessions?.has(sessionId) === true ||
       this.host.turnOpen.has(sessionId) ||
       this.host.worktreeOpsBusy.has(sessionId) ||
       this.host.seedInflight.has(sessionId) ||

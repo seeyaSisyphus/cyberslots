@@ -39,6 +39,7 @@ vi.mock('../log/logger', () => ({
 import { log } from '../log/logger';
 import { bodyFailureText } from '../webbrowser/netBodyFetch';
 import { BrowserService } from './BrowserService';
+import { BrowserExecutableNotFoundError } from './chromePaths';
 import { networkBodyUnavailableText } from './dataTools';
 // 共享 Page 替身（契约 204）：原手抄 fakeStatePage/fakeWritePage 与内联写动作页已收敛。
 import { FakePage } from './__fixtures__/fakePage';
@@ -3045,5 +3046,71 @@ describe("公司真机可视化测试反馈回归", () => {
     expect(result.isError).toBe(true);
     const parsed = JSON.parse(toolText(result)) as { env: { zeroViewport: boolean; pageVisible: boolean; innerWidth: number; innerHeight: number } };
     expect(parsed.env).toMatchObject({ zeroViewport: true, pageVisible: false, innerWidth: 0, innerHeight: 0 });
+  });
+
+  it("未安装系统 Chrome/Edge 时启动与 prewarm 降级为 warn 且保留引导文案，不重复打 error 刷屏", async () => {
+    vi.mocked(log.error).mockClear();
+    vi.mocked(log.warn).mockClear();
+    let enabled = true;
+    const store = {
+      get: () => ({
+        browserUse: { enabled, mode: "managed", warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: "ask" },
+        claudeMcpConfig: "",
+      }),
+    };
+    const svc = new BrowserService(store as never);
+    svc.attach({ send: vi.fn(), isDestroyed: () => false } as never);
+    const ensureSpy = vi.fn(async () => {
+      throw new BrowserExecutableNotFoundError("未找到系统 Chrome/Edge。请安装 Chrome");
+    });
+    (svc as unknown as { host: unknown }).host = {
+      mode: "managed",
+      running: false,
+      setExitHook: vi.fn(),
+      ensure: ensureSpy,
+      stop: vi.fn(),
+    };
+
+    svc.prewarm();
+    await vi.waitFor(() => expect(svc.getState().status).toBe("error"));
+    expect(ensureSpy).toHaveBeenCalledTimes(1);
+    expect(svc.getState().error).toContain("未找到系统 Chrome/Edge");
+    expect(vi.mocked(log.error)).not.toHaveBeenCalled();
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(
+      "browser",
+      "chrome executable unavailable",
+      { mode: "managed" },
+      expect.any(BrowserExecutableNotFoundError),
+    );
+
+    // 后续切会话再触发 prewarm 不再重复打日志，用户显式调用 ensure 仍会重试
+    svc.prewarm();
+    await Promise.resolve();
+    expect(ensureSpy).toHaveBeenCalledTimes(1);
+
+    await svc.ensure();
+    expect(ensureSpy).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(log.error)).not.toHaveBeenCalled();
+
+    // 设置页关闭→重新开启 browserUse（通过 clearMissingExecutable 或关闭期 prewarm）后恢复探测
+    enabled = false;
+    svc.prewarm();
+    enabled = true;
+    svc.prewarm();
+    await vi.waitFor(() => expect(ensureSpy).toHaveBeenCalledTimes(3));
+    svc.clearMissingExecutable();
+    svc.prewarm();
+    await vi.waitFor(() => expect(ensureSpy).toHaveBeenCalledTimes(4));
+
+    // 停用/重启服务后清空缺失缓存，重新触发 prewarm 可恢复探测
+    await svc.stop();
+    svc.prewarm();
+    await vi.waitFor(() => expect(ensureSpy).toHaveBeenCalledTimes(5));
+
+    // 非缺失可执行文件错误（普通启动失败）仍必须记 log.error
+    const fatal = new Error("cdp handshake failed");
+    ensureSpy.mockRejectedValueOnce(fatal);
+    await svc.ensure();
+    expect(vi.mocked(log.error)).toHaveBeenCalledWith("browser", "service start failed", {}, fatal);
   });
 });

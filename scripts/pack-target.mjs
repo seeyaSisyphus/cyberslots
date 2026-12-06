@@ -159,6 +159,27 @@ export function nativeUnpackedEntriesFor(target, arch) {
 }
 
 /**
+ * 返回 macOS 单架构产物中混入的异架构原生模块路径清单（如 x64 包里误打进 node-pty-darwin-arm64）。
+ * 检查目标架构之外所有已登记 Darwin 架构的专属二进制候选路径（含 hoisted / nested）。
+ */
+export function unexpectedNativeUnpackedEntriesIn(outDir, target, arch) {
+  if (target?.platform !== 'darwin' || !target.nativeUnpackedEntriesByArch) return [];
+  const effectiveArch = arch ?? (process.platform === 'darwin' ? process.arch : 'arm64');
+  const expected = new Set(nativeUnpackedEntriesFor(target, effectiveArch));
+  const hits = [];
+  for (const [otherArch, entries] of Object.entries(target.nativeUnpackedEntriesByArch)) {
+    if (otherArch === effectiveArch) continue;
+    for (const entry of entries) {
+      if (expected.has(entry)) continue;
+      for (const candidate of unpackedEntryCandidates(entry)) {
+        if (existsSync(join(outDir, candidate))) hits.push(candidate);
+      }
+    }
+  }
+  return [...new Set(hits)];
+}
+
+/**
  * 打包所需检查的 Electron 框架核心资源文件清单（唯一真源，ensure-electron 与 dist 共用）。
  *
  * macOS 的 V8 上下文快照按架构命名（`v8_context_snapshot.arm64.bin` / `v8_context_snapshot.x86_64.bin`），
@@ -190,7 +211,7 @@ export function requiredDarwinFrameworkBinariesFor(appName = 'CyberSlots', platf
   ];
 }
 
-/** 解析本次命令实际覆盖到的目标架构列表（非 darwin 固定 `[undefined]`；darwin `--dir` 默认宿主架构，发布态默认 `['arm64', 'x64']`）。 */
+/** 解析本次命令实际覆盖到的目标架构列表（非 darwin 固定 `[undefined]`；darwin `--dir` 或显式单目标无架构旗标默认宿主架构，完整发布态默认 `['arm64', 'x64']`）。 */
 export function resolveEffectiveArchs(target, argv = [], hostArch = process.arch) {
   const hasX64 = argv.includes('--x64');
   const hasArm64 = argv.includes('--arm64');
@@ -205,7 +226,11 @@ export function resolveEffectiveArchs(target, argv = [], hostArch = process.arch
   }
   if (hasX64) return ['x64'];
   if (hasArm64) return ['arm64'];
-  if (argv.includes('--dir')) return [hostArch === 'x64' ? 'x64' : 'arm64'];
+  // electron-builder 在显式指定产物目标（--dir / --target=zip / --target=dmg）且未带 --x64/--arm64 时，
+  // 仅构建宿主架构而非 mac.target 里的全架构列表；校验架构必须与之一致。
+  if (argv.includes('--dir') || argv.includes('--target=zip') || argv.includes('--target=dmg')) {
+    return [hostArch === 'x64' ? 'x64' : 'arm64'];
+  }
   return ['arm64', 'x64'];
 }
 

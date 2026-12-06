@@ -20,6 +20,8 @@ describe('appMenu', () => {
     const onNewChat = vi.fn();
     const onRestart = vi.fn();
     const onSelectAll = vi.fn();
+    const onOpenLogs = vi.fn();
+    const onOpenRepo = vi.fn();
 
     const prod = buildAppMenuTemplate({
       platform: 'darwin',
@@ -29,8 +31,10 @@ describe('appMenu', () => {
       onNewChat,
       onRestart,
       onSelectAll,
+      onOpenLogs,
+      onOpenRepo,
     })!;
-    expect(prod.map((m) => m.label)).toEqual(['CyberSlots', 'File', 'Edit', 'View', 'Window']);
+    expect(prod.map((m) => m.label)).toEqual(['CyberSlots', 'File', 'Edit', 'View', 'Window', 'Help']);
 
     const appSubmenu = prod[0]!.submenu as Electron.MenuItemConstructorOptions[];
     const settingsItem = appSubmenu.find((i) => i.accelerator === 'CommandOrControl+,');
@@ -68,10 +72,20 @@ describe('appMenu', () => {
       onNewChat,
       onRestart,
       onSelectAll,
+      onOpenLogs,
+      onOpenRepo,
     })!;
     const devView = dev[3]!.submenu as Electron.MenuItemConstructorOptions[];
     expect(devView.some((i) => i.role === 'toggleDevTools')).toBe(true);
     expect(prod[4]).toMatchObject({ label: 'Window', role: 'windowMenu' });
+    expect(prod[5]).toMatchObject({ label: 'Help', role: 'help' });
+    const helpSubmenu = prod[5]!.submenu as Electron.MenuItemConstructorOptions[];
+    expect(helpSubmenu.map((i) => i.label)).toEqual(['Open Logs Folder', 'CyberSlots on GitHub']);
+    (helpSubmenu[0]?.click as (() => void) | undefined)?.();
+    (helpSubmenu[1]?.click as (() => void) | undefined)?.();
+    expect(onOpenLogs).toHaveBeenCalledTimes(1);
+    expect(onOpenRepo).toHaveBeenCalledTimes(1);
+    expect(dev[5]).toMatchObject({ label: '帮助', role: 'help' });
   });
 
   it('installAppMenu clears menu on win32 and builds/installs native menu on darwin', () => {

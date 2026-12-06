@@ -105,6 +105,19 @@
 
 **行为口诀**：**「打包入口的每个开关都得登记 —— 只想探测就 `--check`，打错参数直接退出码 2，绝不闷头开打包」**。
 
+## macOS 单架构发布闭环与运行期依赖守卫（2026-12-06 · 契约 775）
+
+**背景（功能设计遗漏）**：macOS 1.0.2 的 x64 `.dmg` 里打进了 **arm64** 的 `@lydell/node-pty-darwin-arm64`、没有 `darwin-x64`（x64 Electron `dlopen` 报 `incompatible architecture`），且 ACP SDK 的非可选 peer 依赖 `zod` 留在 `devDependencies`（`app.asar` 里 0 个 zod 文件）。根因是「一次构建 = 一个架构 × 一份运行期依赖」从未闭环：**架构选择**由 electron-builder 在「有架构旗标但无目标类型」时回落 yml 的 `arch: [arm64, x64]`，**校验架构**由 `resolveEffectiveArchs` 另行推断，**上传产物**又 `--clobber` 整个 `dist/*.dmg|zip` —— 三处各自算，后完赛的 arm64 job 覆盖了官方 x64 资产。
+
+- **打包参数**：`buildElectronBuilderArgs`（导出供单测）在 darwin 非 `--dir`、未给目标且带架构旗标时补齐 `dmg zip`，builder 只打目标架构；`resolveEffectiveArchs` 与之同源（`--dir` / `--target=zip|dmg` 无架构旗标 = 宿主单架构，完整发布态仍双架构）。
+- **产物校验**：`unexpectedNativeUnpackedEntriesIn` 按 `nativeUnpackedEntriesByArch` 的**非目标架构**候选（hoisted / nested 两种落位）扫产物，命中即「混入异架构原生包」阻断。
+- **发布闸口**：`release.yml` 禁止产出异架构 `.dmg`/`.zip`；ZIP（`ditto -xk`）与 DMG（挂载）内主程序、`pty.node`、`spawn-helper` 逐个 `lipo -archs` 断言；`Stage assets` 只上传 `CyberSlots-*-mac-${ARCH}.{dmg,zip}`；asar 检查改**逐入口**断言 `/node_modules/zod/index.js` 与 `/node_modules/zod/v4/index.js`。
+- **依赖守卫（`test/packTarget.test.ts`）**：`dependencies` 递归校验**非可选 peerDependencies**（依赖包 `package.json` 解析不到也记失败，node_modules 不完整不再静默通过）；AST 扫描根从 `src/main` / `src/preload` 扩到 `src/shared` 的运行期 value import。
+
+**验证**：`npx vitest run test/packTarget.test.ts` 覆盖真实 electron-builder 参数归一化矩阵（`--mac`、`--x64` / `--arm64`、`--target=zip|dmg`、`--dir`）、异架构 pty 阻断、传递 peer 与 AST 依赖守卫；详见 [4.373](04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md)。
+
+**行为口诀**：**「一次构建只能说一个架构 —— builder 参数、产物校验、发布上传必须同源」**；**「运行期依赖不是 import 清单 —— 传递 peerDependencies 与共享模块消费面同样是产物的一部分」**。
+
 ## Vite 构建工具链演进路线与升级补丁
 
 有关 Vite 5 EOL 评估、Vite 7 升级全链路验证、Vitest 4 仿真时钟守卫与 A/B 性能基准，详见专篇 [4.318 Vite 工具链演进评估与升级路线](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md)。

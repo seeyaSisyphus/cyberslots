@@ -36,10 +36,14 @@ vi.mock('./browserHostUtils', () => ({
   isCdpReady: h.isCdpReady,
   parseDevToolsActivePort: h.parseDevToolsActivePort,
 }));
-vi.mock('./chromePaths', () => ({
-  everydayBrowserTargets: () => h.targets,
-  profileMtimeMs: () => 0,
-}));
+vi.mock('./chromePaths', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./chromePaths')>();
+  return {
+    ...actual,
+    everydayBrowserTargets: () => h.targets,
+    profileMtimeMs: () => 0,
+  };
+});
 vi.mock('node:fs', () => ({
   existsSync: () => h.hasActivePort,
   readFileSync: () => h.activePortContent,
@@ -48,6 +52,7 @@ vi.mock('node:child_process', () => ({ spawn: h.spawn }));
 vi.mock('../engine/killTree', () => ({ killEngineTree: h.killEngineTree }));
 vi.mock('../util/async', () => ({ sleep: h.sleep }));
 
+import { BrowserExecutableNotFoundError } from './chromePaths';
 import { EverydayBrowserHost } from './EverydayBrowserHost';
 
 function deferred<T>() {
@@ -179,5 +184,21 @@ describe('EverydayBrowserHost · ensure/stop 代次', () => {
 
     await assertion;
     expect(host.port).toBe(47011);
+  });
+
+  it('无可用日常浏览器时抛出 BrowserExecutableNotFoundError 与引导文案', async () => {
+    const prevTargets = h.targets;
+    h.targets = [];
+    try {
+      const host = new EverydayBrowserHost();
+      const pending = host.ensure();
+      await expect(pending).rejects.toBeInstanceOf(BrowserExecutableNotFoundError);
+      await expect(pending).rejects.toMatchObject({
+        name: 'BrowserExecutableNotFoundError',
+        message: expect.stringMatching(/日常浏览器|everyday browser/iu),
+      });
+    } finally {
+      h.targets = prevTargets;
+    }
   });
 });

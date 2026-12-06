@@ -630,3 +630,32 @@ describe('快捷键 Ctrl/Cmd+O · 详细过程（CLI 风格）临时切换', () 
     }
   });
 });
+
+describe('macOS 修饰键文案与链接放大语义', () => {
+  it('formatShortcutText 在 darwin 下把 Alt/Ctrl+Shift/Ctrl 转为 ⌥/⌘⇧/⌘，非 darwin 保持原样', async () => {
+    const { formatShortcutText, isExpandLinkModifiers } = await import('./shortcuts');
+    const hintZh = '输入 URL 开始预览；终端链接 Alt+点击 在此打开，Ctrl+Shift+点击 打开并放大';
+    const hintEn = 'Enter a URL to preview; Alt+click a terminal link to open here, Ctrl+Shift+click to open expanded';
+    expect(formatShortcutText(hintZh, false)).toBe(hintZh);
+    expect(formatShortcutText(hintZh, true)).toBe(
+      '输入 URL 开始预览；终端链接 ⌥+点击 在此打开，⌘⇧+点击 打开并放大',
+    );
+    expect(formatShortcutText(hintEn, true)).toBe(
+      'Enter a URL to preview; ⌥+click a terminal link to open here, ⌘⇧+click to open expanded',
+    );
+    expect(formatShortcutText('搜索 (Ctrl+Shift+F)', true)).toBe('搜索 (⌘⇧F)');
+    expect(formatShortcutText('自动换行 (Alt+Z)', true)).toBe('自动换行 (⌥Z)');
+    expect(formatShortcutText('Alt+点击 / Ctrl+点击：用系统默认浏览器打开', true)).toBe(
+      '⌥+点击 / ⌘+点击：用系统默认浏览器打开',
+    );
+    expect(formatShortcutText('发送 (Ctrl+Enter)', true)).toBe('发送 (⌘+Enter)');
+    expect(formatShortcutText('Ctrl/Cmd+O 切换', true)).toBe('Ctrl/Cmd+O 切换');
+
+    // darwin 下支持 Cmd+Shift+Click 与 Ctrl+Shift+Click，普通 Cmd+Click 仍走系统浏览器
+    expect(isExpandLinkModifiers({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: true }, true)).toBe(true);
+    expect(isExpandLinkModifiers({ altKey: false, ctrlKey: true, metaKey: false, shiftKey: true }, true)).toBe(true);
+    expect(isExpandLinkModifiers({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: false }, true)).toBe(false);
+    expect(isExpandLinkModifiers({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: true }, false)).toBe(false);
+    expect(isExpandLinkModifiers({ altKey: false, ctrlKey: true, metaKey: false, shiftKey: true }, false)).toBe(true);
+  });
+});

@@ -108,6 +108,7 @@ import { BrowserScreenshot, type CapturedImageResult, type ScreenshotCaptureOpti
 import { VISUAL_COMPARE_MAX_PIXELS } from "./visualCompareTool";
 import { dismissPendingDialog } from "./inputTools";
 import { approvalDenial } from "./approvalText";
+import { isBrowserExecutableNotFoundError } from "./chromePaths";
 import { createBrowserHost } from "./hostFactory";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import {
@@ -290,6 +291,8 @@ export class BrowserService {
   /** 多会话活动投影跟踪（首次入桶序 / 在途动作摘要 / 页面标题缓存）。 */
   private readonly activityTracker = new BrowserActivityTracker();
   private lastPushedSessionSig = "";
+  /** 某模式下确认本机未装 Chrome/Edge（prewarm 不再反复探测刷屏；显式 ensure 仍重试）。 */
+  private missingExecutableMode: string | undefined;
 
   /** MCP loopback 出口与注册面（token/端口/endpoint.json/脚本物化状态唯一持有者）。 */
   private readonly mcp = new McpLoopback({
@@ -631,6 +634,11 @@ export class BrowserService {
 
   // ------------------------------------------------------------ 生命周期
 
+  /** 清空「未装系统 Chrome/Edge」缓存（设置关闭再启用 browserUse 等路径调用，让后续 prewarm 恢复探测）。 */
+  clearMissingExecutable(): void {
+    this.missingExecutableMode = undefined;
+  }
+
   /** 宿主换血（spec §5.4）：清场复用 scheduleTeardown，换实现后重装 exitHook。 */
   private async syncHost(): Promise<void> {
     return this.sessionGate.withLock("$host", async () => {
@@ -640,6 +648,7 @@ export class BrowserService {
       this.host.setTargetsChangedHook?.(null);
       this.host.stop();
       this.host = createBrowserHost(this.settings, this.webBrowser);
+      this.missingExecutableMode = undefined;
       this.installExitHook(this.host);
       log.info("browser", "host mode switched", { mode });
       this.pushState();
@@ -659,13 +668,15 @@ export class BrowserService {
     if (stale()) return this.getState();
     if (this.teardownPromise) await this.teardownPromise; // 先清场再建连
     if (stale()) return this.getState();
-    if (!this.settings.get().browserUse.enabled)
+    if (!this.settings.get().browserUse.enabled) {
+      this.missingExecutableMode = undefined;
       throw new Error(
         L(
           "browser use 未开启（settings.browserUse=false）。请在设置中打开后重试。",
           "browser use is disabled (settings.browserUse=false). Enable it in Settings and retry.",
         ),
       );
+    }
     if (this.status === "running" && this.host.running && this.pwBrowser?.isConnected())
       return this.getState();
     if (this.ensurePromise && this.ensurePromiseEpoch === this.connEpoch)
@@ -701,12 +712,19 @@ export class BrowserService {
       await this.mcp.ensure();
       this.assertCurrent(epoch, host, life);
       this.status = "running";
+      this.missingExecutableMode = undefined;
       log.info("browser", "service ready", { debugPort: port, httpPort: this.mcp.port });
     } catch (err) {
       if (epoch === this.connEpoch && host === this.host && life === this.lifecycle) {
         this.status = "error";
         this.error = err instanceof Error ? err.message : String(err);
-        log.error("browser", "service start failed", {}, err);
+        if (isBrowserExecutableNotFoundError(err)) {
+          const mode = host.mode ?? "managed";
+          this.missingExecutableMode = mode;
+          log.warn("browser", "chrome executable unavailable", { mode }, err);
+        } else {
+          log.error("browser", "service start failed", {}, err);
+        }
       }
     }
     this.pushState();
@@ -870,6 +888,7 @@ export class BrowserService {
     this.acting.clear();
     this.status = "off";
     this.error = undefined;
+    this.missingExecutableMode = undefined;
     log.info("browser", "service stopped");
     this.pushState();
   }
@@ -1795,14 +1814,18 @@ export class BrowserService {
   /** 会话创建时预热（managed + browserUseWarmStart 才生效）：在引擎
    *  spawn/握手的同时后台拉起受管 Chrome，首个浏览器工具免等 Chrome 启动。 */
   prewarm(): void {
-    if (
-      !this.settings.get().browserUse.enabled ||
-      !this.settings.get().browserUse.warmStart
-    )
+    const bu = this.settings.get().browserUse;
+    if (!bu.enabled) {
+      this.missingExecutableMode = undefined;
       return;
-    if ((this.settings.get().browserUse.mode ?? "managed") !== "managed")
+    }
+    if (!bu.warmStart)
+      return;
+    const mode = bu.mode ?? "managed";
+    if (mode !== "managed")
       return;
     if (this.status === "running" || this.status === "starting") return;
+    if (this.missingExecutableMode === mode) return;
     void this.ensure().catch((err) =>
       log.warn("browser", "prewarm chrome failed", {}, err),
     );

@@ -90,7 +90,7 @@ import { XAgentService } from './xagent/XAgentService';
 import { AgentsMcpProvider } from './xagent/agentsMcpProvider';
 import { createXAgentCatalogPort, createXAgentSessionPort, createXAgentSettingsPort } from './xagent/sessionPortImpl';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
+import { initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
   decideLockFailureAction,
@@ -622,6 +622,19 @@ function applyAppMenu(lang: string): void {
       onRestart: relaunchApp,
       onSelectAll: () => {
         routeSelectAll(webContents.getFocusedWebContents(), mainWindow?.webContents);
+      },
+      onOpenLogs: () => {
+        void shell.openPath(logDir()).then(
+          (err) => {
+            if (err) log.warn('app.menu', 'open log dir failed', { err });
+          },
+          (err) => log.warn('app.menu', 'open log dir failed', undefined, err),
+        );
+      },
+      onOpenRepo: () => {
+        void shell.openExternal('https://github.com/seeyaSisyphus/cyberslots').catch((err) => {
+          log.warn('app.menu', 'open repo url failed', undefined, err);
+        });
       },
     });
   } catch (err) {
@@ -1390,6 +1403,13 @@ function startApp(): void {
       }
       if (next.language !== before.language || next.themeMode !== before.themeMode) {
         webBrowser?.syncPopupChromeSettings();
+      }
+      if (
+        next.browserUse.enabled !== before.browserUse.enabled ||
+        next.browserUse.mode !== before.browserUse.mode ||
+        next.browserUse.warmStart !== before.browserUse.warmStart
+      ) {
+        browser?.clearMissingExecutable();
       }
       domainBus.emit({ type: 'settings.changed', next, before });
     });

@@ -28,6 +28,7 @@ import { chooseAction } from './store/confirmStore';
 import { showToast } from './store/toastStore';
 import { resolveSessionFile, useChatStore, type SessionFileResolution } from './store/chatStore';
 import { isSidechatRouteAlive, reportFileResolutionFailure } from './store/chatStoreHelpers';
+import { isExpandLinkModifiers } from './shortcuts';
 
 export { reportFileResolutionFailure };
 export interface LinkModifiers {
@@ -67,7 +68,7 @@ export function activateWebLink(sessionId: string | undefined, href: string, mod
     if (targetSessionId) openBuiltIn(targetSessionId, href);
     else openExternal(targetSessionId, href);
   };
-  if (mods.ctrlKey && mods.shiftKey && !mods.altKey && !mods.metaKey) {
+  if (isExpandLinkModifiers(mods)) {
     if (targetSessionId) openBuiltIn(targetSessionId, href, true);
     else openExternal(targetSessionId, href);
     return;

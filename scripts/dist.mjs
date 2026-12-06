@@ -71,6 +71,7 @@ import {
   resolveEffectiveArchs,
   resolvePackTarget,
   resolveProfile,
+  unexpectedNativeUnpackedEntriesIn,
   validateBinaryFile,
 } from './pack-target.mjs';
 
@@ -539,9 +540,8 @@ function configArgs() {
   return TARGET.configFile === DEFAULT_PACK_TARGET.configFile ? [] : ['--config', TARGET.configFile];
 }
 
-function builderArgs() {
-  const argv = process.argv.slice(2);
-  const platformFlag = TARGET.builderFlag;
+export function buildElectronBuilderArgs(target, argv = []) {
+  const platformFlag = target.builderFlag;
   const archFlags = argv.filter((arg) => ARCH_FLAGS.has(arg));
   if (argv.includes('--dir')) {
     return [platformFlag, '--dir', ...archFlags];
@@ -556,6 +556,12 @@ function builderArgs() {
   if (argv.includes('--target=dmg')) {
     targets.push('dmg');
   }
+  // electron-builder's computeArchToTargetNamesMap falls back to mac.target
+  // (arch: [arm64, x64]) whenever `--x64`/`--arm64` is passed with empty target
+  // types, causing a single-arch macOS job to silently build BOTH architectures!
+  if (targets.length === 0 && target.platform === 'darwin' && archFlags.length > 0) {
+    targets.push('dmg', 'zip');
+  }
   // 指定了单/双目标就按指定目标打；不带目标参数时走该平台配置里的 target
   // （Windows：nsis + zip；Linux：AppImage + deb + tar.gz；macOS：dmg + zip）。
   //
@@ -566,6 +572,10 @@ function builderArgs() {
   return targets.length > 0
     ? [platformFlag, ...targets, ...archFlags, '--publish', 'never']
     : [platformFlag, ...archFlags, '--publish', 'never'];
+}
+
+function builderArgs() {
+  return buildElectronBuilderArgs(TARGET, process.argv.slice(2));
 }
 
 /**
@@ -705,6 +715,7 @@ export function verifyArtifactAt(outDir, target, arch) {
       missing.push(f);
     }
   }
+  const unexpectedNative = unexpectedNativeUnpackedEntriesIn(outDir, target, arch);
   // locales 非空：Windows/Linux 是 locales/*.pak，macOS 是 Electron Framework Resources/*.lproj。
   const localesDir = join(outDir, target.localesRelative ?? 'locales');
   const localeSuffix = target.localeEntrySuffix ?? '.pak';
@@ -714,13 +725,14 @@ export function verifyArtifactAt(outDir, target, arch) {
   } catch {
     /* 目录不存在按 0 处理 */
   }
-  if (missing.length === 0 && localeCount > 0) {
+  if (missing.length === 0 && unexpectedNative.length === 0 && localeCount > 0) {
     const archNote = arch ? `/${arch}` : '';
     console.log(`[dist] 产物完整性校验通过（${target.label}${archNote}：locales ${localeCount} 项）`);
     return;
   }
   const detail = [
     missing.length ? `缺 ${missing.join(', ')}` : '',
+    unexpectedNative.length ? `混入异架构原生包 ${unexpectedNative.join(', ')}` : '',
     localeCount === 0 ? `${target.localesRelative ?? 'locales'}/ 无 ${localeSuffix}` : '',
   ]
     .filter(Boolean)

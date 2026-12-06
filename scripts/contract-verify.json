@@ -4555,6 +4555,18 @@
         "src/renderer/src/styles/index.css",
         "mobile/src/styles/index.css"
       ]
+    },
+    "775": {
+      "kind": "invariant",
+      "verify": [
+        "test/packTarget.test.ts"
+      ],
+      "owner": [
+        "scripts/dist.mjs",
+        "scripts/pack-target.mjs",
+        ".github/workflows/release.yml",
+        "package.json"
+      ]
     }
   }
 }

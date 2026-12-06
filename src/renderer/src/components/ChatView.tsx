@@ -48,7 +48,7 @@ import type { WebViewState } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { activeFirstRoots, sessionWorkspaceRoots, worktreeDisplayRoot } from '../workspaceContext';
-import { inCodeMirror } from '../shortcuts';
+import { formatShortcutText, inCodeMirror } from '../shortcuts';
 import MessageList from './MessageList';
 import { BackToBottom } from './BackToBottom';
 import Composer from './Composer';
@@ -624,7 +624,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             <FileDiff size={16} />
           </RailButton>
           <RailButton
-            title={t('railSearch')}
+            title={formatShortcutText(t('railSearch'))}
             active={panelOpen && activeTab === 'search'}
             onClick={() => {
               openTab('search');

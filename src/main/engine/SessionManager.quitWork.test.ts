@@ -92,6 +92,24 @@ describe('SessionManager.hasPendingWork', () => {
     expect(manager.hasPendingWork('dispatch', true)).toBe(false);
   });
 
+  it('detects in-flight compaction even when idle adapters are ignored', async () => {
+    const { manager, internals } = makeManager();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    inject(internals, 'compacting', {
+      adapter: makeFakeEngineAdapter({ compact: async () => gate }),
+    });
+    expect(manager.hasPendingWork('compacting', true)).toBe(false);
+    const pending = manager.compact('compacting');
+    await Promise.resolve();
+    expect(manager.hasPendingWork('compacting', true)).toBe(true);
+    release();
+    await pending;
+    expect(manager.hasPendingWork('compacting', true)).toBe(false);
+  });
+
   it.each(['waiting', 'running'] as const)('detects an automatic retry in %s phase', (phase) => {
     const { manager, internals } = makeManager();
     inject(internals, 'retry');

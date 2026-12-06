@@ -19,12 +19,27 @@ function candidates(): string[] {
   return browserSpecs().map((s) => s.exe);
 }
 
+/** 宿主未安装可用 Chrome/Edge 时抛出的可识别错误（预期环境缺失，无需记 error 级故障）。 */
+export class BrowserExecutableNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BrowserExecutableNotFoundError';
+  }
+}
+
+export function isBrowserExecutableNotFoundError(err: unknown): err is BrowserExecutableNotFoundError {
+  return (
+    err instanceof BrowserExecutableNotFoundError ||
+    (err instanceof Error && err.name === 'BrowserExecutableNotFoundError')
+  );
+}
+
 /** 解析系统 Chrome/Edge 可执行文件路径；找不到抛错引导配置 CS_CHROME_PATH。 */
 export function resolveChromePath(): string {
   for (const p of candidates()) {
     if (existsSync(p)) return p;
   }
-  throw new Error(
+  throw new BrowserExecutableNotFoundError(
     L(
       '未找到系统 Chrome/Edge。请安装 Chrome，或设置环境变量 CS_CHROME_PATH 指向浏览器可执行文件后重启应用。',
       'System Chrome/Edge not found. Install Chrome or set CS_CHROME_PATH to the browser executable and restart the app.',

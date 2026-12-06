@@ -5,6 +5,7 @@ import type { MsgKey } from '../../i18n';
 import type { DraftAttachment } from '../../store/chatStore';
 import { IMAGE_RE } from '../attachments';
 import { isAnnotationSelection } from '../../selections';
+import { formatShortcutText } from '../../shortcuts';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 export const NO_SELECTIONS: ChatSelection[] = [];
@@ -108,7 +109,7 @@ export function composerPlaceholderText(
   if (state.starting && !state.inFlight) return t('inputStarting');
   if (state.inFlight) return t('inputBusy');
   if (state.bgRunning) return t('inputBgRunning');
-  return state.sendKey === 'ctrl-enter' ? t('inputPlaceholderCtrl') : t('inputPlaceholder');
+  return state.sendKey === 'ctrl-enter' ? formatShortcutText(t('inputPlaceholderCtrl')) : t('inputPlaceholder');
 }
 
 /** Goal 状态栏计时器台账（模块级）：目标变化重置、快照回推同步单调前进，

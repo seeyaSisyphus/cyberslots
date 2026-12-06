@@ -31,6 +31,8 @@ export interface AppMenuOptions {
   onNewChat: () => void;
   onRestart: () => void;
   onSelectAll: () => void;
+  onOpenLogs?: () => void;
+  onOpenRepo?: () => void;
 }
 
 /** Build the Electron application menu template (`null` on non-darwin desktop platforms). */
@@ -117,6 +119,28 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemConstruct
         { role: 'zoom', label: en ? 'Zoom' : '缩放' },
         { type: 'separator' },
         { role: 'front', label: en ? 'Bring All to Front' : '前置全部窗口' },
+      ],
+    },
+    {
+      label: en ? 'Help' : '帮助',
+      role: 'help',
+      submenu: [
+        ...(options.onOpenLogs
+          ? ([
+              {
+                label: en ? 'Open Logs Folder' : '打开日志目录',
+                click: () => options.onOpenLogs?.(),
+              },
+            ] satisfies MenuItemConstructorOptions[])
+          : []),
+        ...(options.onOpenRepo
+          ? ([
+              {
+                label: en ? 'CyberSlots on GitHub' : 'GitHub 仓库',
+                click: () => options.onOpenRepo?.(),
+              },
+            ] satisfies MenuItemConstructorOptions[])
+          : []),
       ],
     },
   ];

@@ -1,13 +1,20 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import * as ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
-import { DistUsageError, formatDoneLine, parseDistArgs, verifyArtifactAt } from '../scripts/dist.mjs';
+import {
+  DistUsageError,
+  buildElectronBuilderArgs,
+  formatDoneLine,
+  parseDistArgs,
+  verifyArtifactAt,
+} from '../scripts/dist.mjs';
 import {
   DEFAULT_PACK_TARGET,
   PACK_TARGETS,
@@ -117,6 +124,10 @@ describe('pack-target：打包目标单一真源', () => {
   it('resolveEffectiveArchs 与 requiredElectronRuntimeFilesFor 按平台与架构分流', () => {
     expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--dir'], 'arm64')).toEqual(['arm64']);
     expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--dir'], 'x64')).toEqual(['x64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--target=zip'], 'arm64')).toEqual(['arm64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--target=dmg'], 'x64')).toEqual(['x64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--target=zip', '--x64'], 'arm64')).toEqual(['x64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--target=dmg', '--arm64'], 'x64')).toEqual(['arm64']);
     expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac'])).toEqual(['arm64', 'x64']);
     expect(resolveEffectiveArchs(PACK_TARGETS.linux, ['--linux'])).toEqual([undefined]);
 
@@ -587,5 +598,246 @@ describe('dist.mjs：未知参数 fail-closed、--check 探测模式与告警 do
       '\n[dist] done（注意：1 项告警档未通过）',
     );
     expect(formatDoneLine(['a', 'b'])).toBe('\n[dist] done（注意：2 项告警档未通过）');
+  });
+});
+
+describe('macOS 1.0.2 打包缺陷回归守卫（跨架构 pty 与运行期 peerDependencies）', () => {
+  const req = createRequire(import.meta.url);
+
+  it('★ macOS 单架构/显式目标与全量发布参数必须与 electron-builder-mac.yml 实际解析架构一致（P0-1 防回归）', async () => {
+    const builder = req('electron-builder/out/builder') as {
+      createYargs: () => { command?: unknown };
+      configureBuildCommand: (y: unknown) => { parseSync: (argv: string[]) => Record<string, unknown> };
+      normalizeOptions: (args: Record<string, unknown>) => { targets: Map<unknown, Map<number, string[]>> };
+    };
+    const { getConfig } = req('app-builder-lib/out/util/config/config.js') as {
+      getConfig: (
+        projectDir: string,
+        configPath: string | null,
+        configFromOptions: null,
+      ) => Promise<{ mac?: unknown }>;
+    };
+    const { Platform } = req('app-builder-lib') as { Platform: { MAC: unknown } };
+    const { Arch } = req('builder-util') as { Arch: Record<number, string> };
+    const { computeArchToTargetNamesMap } = req('app-builder-lib/out/targets/targetFactory') as {
+      computeArchToTargetNamesMap: (
+        archToType: Map<number, string[]> | undefined,
+        packager: { getPrimaryPackageInfo: () => Promise<unknown>; platformSpecificBuildOptions: unknown },
+        platform: unknown,
+      ) => Map<number, string[]>;
+    };
+    const macCfg = await getConfig(ROOT, 'electron-builder-mac.yml', null);
+    const macPackager = {
+      getPrimaryPackageInfo: async () => ({}),
+      platformSpecificBuildOptions: macCfg.mac,
+    };
+    const resolveForArgs = (ebArgs: string[]) => {
+      const parsed = builder.configureBuildCommand(builder.createYargs()).parseSync(ebArgs);
+      const normalized = builder.normalizeOptions(parsed);
+      return computeArchToTargetNamesMap(normalized.targets.get(Platform.MAC), macPackager, Platform.MAC);
+    };
+
+    const x64Args = buildElectronBuilderArgs(PACK_TARGETS.darwin, ['--mac', '--x64']);
+    expect(x64Args).toEqual(['--mac', 'dmg', 'zip', '--x64', '--publish', 'never']);
+    expect([...resolveForArgs(x64Args).entries()]).toEqual([[1, ['dmg', 'zip']]]);
+
+    const arm64Args = buildElectronBuilderArgs(PACK_TARGETS.darwin, ['--mac', '--arm64']);
+    expect(arm64Args).toEqual(['--mac', 'dmg', 'zip', '--arm64', '--publish', 'never']);
+    expect([...resolveForArgs(arm64Args).entries()]).toEqual([[3, ['dmg', 'zip']]]);
+
+    // 显式单目标不带架构时 electron-builder 仅打宿主架构，resolveEffectiveArchs 必须同口径（防止校验/提示错判另一架构）
+    const hostMacArch = process.arch === 'x64' ? 'x64' : 'arm64';
+    for (const cliArgv of [
+      ['--mac'],
+      ['--mac', '--x64'],
+      ['--mac', '--arm64'],
+      ['--mac', '--target=zip'],
+      ['--mac', '--target=dmg'],
+      ['--mac', '--target=zip', '--x64'],
+      ['--mac', '--target=dmg', '--arm64'],
+      ['--mac', '--dir'],
+    ]) {
+      const ebArgs = buildElectronBuilderArgs(PACK_TARGETS.darwin, cliArgv);
+      const resolvedMap = resolveForArgs(ebArgs);
+      const builderArchs = [...resolvedMap.keys()].map((id) => Arch[id]).sort();
+      const expectedArchs = [...resolveEffectiveArchs(PACK_TARGETS.darwin, cliArgv, hostMacArch)].sort();
+      expect(builderArchs, cliArgv.join(' ')).toEqual(expectedArchs);
+    }
+
+    // --dir 模式不附带 dmg/zip，仍保持单架构 dir
+    expect(buildElectronBuilderArgs(PACK_TARGETS.darwin, ['--mac', '--dir', '--x64'])).toEqual([
+      '--mac',
+      '--dir',
+      '--x64',
+    ]);
+  });
+
+  it('★ verifyArtifactAt 在单架构 macOS 包混入异架构 node-pty 时必须报错（P0-1 防回归）', () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'cs-pty-cross-arch-'));
+    try {
+      const makeMachO = (arch: 'arm64' | 'x64'): Buffer => {
+        const buf = Buffer.alloc(64);
+        buf.writeUInt32LE(0xfeedfacf, 0);
+        buf.writeUInt32LE(arch === 'arm64' ? 0x0100000c : 0x01000007, 4);
+        buf.writeUInt32LE(0, 16);
+        buf.writeUInt32LE(0, 20);
+        return buf;
+      };
+      for (const rel of [
+        'CyberSlots.app/Contents/MacOS/CyberSlots',
+        ...requiredDarwinFrameworkBinariesFor('CyberSlots', 'darwin'),
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-x64/pty.node',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-x64/spawn-helper',
+      ]) {
+        mkdirSync(dirname(join(outDir, rel)), { recursive: true });
+        writeFileSync(join(outDir, rel), makeMachO('x64'));
+      }
+      for (const rel of [
+        'CyberSlots.app/Contents/Info.plist',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/icudtl.dat',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/resources.pak',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/chrome_100_percent.pak',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/v8_context_snapshot.x86_64.bin',
+        'CyberSlots.app/Contents/Resources/app.asar',
+        'CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js',
+        'CyberSlots.app/Contents/Resources/relay-server/relay.js',
+        'CyberSlots.app/Contents/Resources/icon.png',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
+      ]) {
+        mkdirSync(dirname(join(outDir, rel)), { recursive: true });
+        writeFileSync(join(outDir, rel), 'x');
+      }
+      mkdirSync(
+        join(outDir, 'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj'),
+        { recursive: true },
+      );
+
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'x64')).not.toThrow();
+
+      // 注入异架构 arm64 pty.node（模拟 arm64 包覆盖或污染 x64 产物）→ 必须拦截
+      const arm64Pty = join(
+        outDir,
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
+      );
+      mkdirSync(dirname(arm64Pty), { recursive: true });
+      writeFileSync(arm64Pty, makeMachO('arm64'));
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'x64')).toThrow(/混入异架构原生包/u);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it('★ package.json dependencies 必须覆盖所有运行期非可选 peerDependencies 与主/预加载源码外部依赖（P0-2 防回归）', () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+    };
+    const prodDeps = pkg.dependencies ?? {};
+    expect(prodDeps.zod).toBeTruthy();
+
+    // 1) 传递检查 dependencies -> non-optional peerDependencies 是否都能在运行期 node_modules 中解析
+    const resolvePkgJson = (pkgName: string, fromDir: string): string | null => {
+      let dir = fromDir;
+      while (true) {
+        const cand = join(dir, 'node_modules', pkgName, 'package.json');
+        if (existsSync(cand)) return cand;
+        const parent = dirname(dir);
+        if (parent === dir) return null;
+        dir = parent;
+      }
+    };
+    const visited = new Set<string>();
+    const missingPeers: string[] = [];
+    const walk = (pkgName: string, fromDir: string): void => {
+      const pjPath = resolvePkgJson(pkgName, fromDir);
+      if (!pjPath) {
+        missingPeers.push(`${pkgName} (from ${fromDir}) package.json missing in node_modules`);
+        return;
+      }
+      if (visited.has(pjPath)) return;
+      visited.add(pjPath);
+      const pjDir = dirname(pjPath);
+      const manifest = JSON.parse(readFileSync(pjPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        peerDependencies?: Record<string, string>;
+        peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+      };
+      for (const peer of Object.keys(manifest.peerDependencies ?? {})) {
+        if (manifest.peerDependenciesMeta?.[peer]?.optional === true) continue;
+        if (prodDeps[peer] || manifest.dependencies?.[peer]) continue;
+        missingPeers.push(`${pkgName} -> peerDependency "${peer}" missing from package.json dependencies`);
+      }
+      for (const dep of Object.keys(manifest.dependencies ?? {})) {
+        walk(dep, pjDir);
+      }
+    };
+    for (const dep of Object.keys(prodDeps)) {
+      walk(dep, ROOT);
+    }
+    expect(missingPeers).toEqual([]);
+
+    // 2) AST 扫描 src/main 与 src/preload 运行期 value import（跳过类型导入/测试文件/fixtures），防止漏进 devDependencies
+    const builtins = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`)]);
+    const pkgNameOf = (spec: string): string | null => {
+      if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@shared') || spec.startsWith('@main') || spec.startsWith('@preload') || spec.startsWith('virtual:')) {
+        return null;
+      }
+      if (builtins.has(spec) || spec === 'electron') return null;
+      if (spec.startsWith('@')) {
+        const [scope, name] = spec.split('/');
+        return scope && name ? `${scope}/${name}` : spec;
+      }
+      return spec.split('/')[0] ?? null;
+    };
+    const collectFiles = (dir: string, acc: string[] = []): string[] => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (ent.name === 'fixtures' || ent.name === '__tests__') continue;
+          collectFiles(full, acc);
+        } else if (/\.(?:ts|tsx|mts|mjs)$/u.test(ent.name) && !/\.test\./u.test(ent.name) && !ent.name.endsWith('.d.ts')) {
+          acc.push(full);
+        }
+      }
+      return acc;
+    };
+    const missingRuntimeImports: string[] = [];
+    for (const rootDir of [join(ROOT, 'src/main'), join(ROOT, 'src/preload'), join(ROOT, 'src/shared')]) {
+      for (const file of collectFiles(rootDir)) {
+        const code = readFileSync(file, 'utf8');
+        const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true);
+        const checkSpec = (spec: string): void => {
+          const pkgName = pkgNameOf(spec);
+          if (pkgName && !prodDeps[pkgName]) {
+            missingRuntimeImports.push(`${file.slice(ROOT.length + 1)}: ${pkgName} (from "${spec}")`);
+          }
+        };
+        const visit = (node: ts.Node): void => {
+          if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) {
+            checkSpec(node.moduleSpecifier.text);
+          } else if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+            checkSpec(node.moduleSpecifier.text);
+          } else if (
+            ts.isCallExpression(node) &&
+            node.arguments.length >= 1 &&
+            ts.isStringLiteral(node.arguments[0]!) &&
+            ((ts.isIdentifier(node.expression) && node.expression.text === 'require') ||
+              node.expression.kind === ts.SyntaxKind.ImportKeyword)
+          ) {
+            checkSpec(node.arguments[0].text);
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sf);
+      }
+    }
+    expect(missingRuntimeImports).toEqual([]);
+  });
+
+  it('★ release.yml macOS 校验与发布只认当前 matrix.arch 产物且核查 app.asar 含 zod', () => {
+    const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+    expect(workflow).toContain('dist/CyberSlots-*-mac-"${ARCH}".dmg dist/CyberSlots-*-mac-"${ARCH}".zip');
+    expect(workflow).toContain('node-pty-darwin-${other_arch}');
+    expect(workflow).toContain('/node_modules/zod/index.js');
+    expect(workflow).toContain('/node_modules/zod/v4/index.js');
   });
 });

@@ -45,6 +45,7 @@ import { useAirspaceHidden, useAirspaceLayer, useAirspaceStore } from '../store/
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
 import { useT } from '../i18n';
+import { formatShortcutText } from '../shortcuts';
 import { rlog } from '../log/logger';
 
 /** 视口档位选择器展示项（id 对齐 shared WEB_VIEWPORT_PRESETS）。 */
@@ -810,7 +811,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           </div>
           {/* 右侧操作按钮组（幽灵图标按钮，圆角微交互） */}
           {canAnnotate && (
-            <Tip content={anns.length > 0 ? `${annotating ? t('webAnnotateOff') : t('webAnnotate')} · ${t('webAnnCount', { n: anns.length })}` : annotating ? t('webAnnotateOff') : t('webAnnotate')}>
+            <Tip content={formatShortcutText(anns.length > 0 ? `${annotating ? t('webAnnotateOff') : t('webAnnotate')} · ${t('webAnnCount', { n: anns.length })}` : annotating ? t('webAnnotateOff') : t('webAnnotate'))}>
               <button
                 className={`relative rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${annotating ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
                 disabled={!view?.annotateSupported}
@@ -835,7 +836,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               （同 AGENTS.md「纯存在状态」例外：interrupted 琥珀点 / awaiting 黄问号）。
               刻意不做 1Hz 计时：为持续态数字付整段工具栏重渲染不值，计时在页内条给。 */}
           {canAnnotate && (
-            <Tip content={recording ? t('webRecordStop') : recSteps.length > 0 ? t('webRecordReview') : t('webRecord')}>
+            <Tip content={formatShortcutText(recording ? t('webRecordStop') : recSteps.length > 0 ? t('webRecordReview') : t('webRecord'))}>
               <button
                 className={`relative rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${recording ? 'bg-err/15 text-err ring-1 ring-err/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
                 disabled={!view?.annotateSupported}
@@ -860,7 +861,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               </button>
             </Tip>
           )}
-          <Tip content={t('webDevtools')}>
+          <Tip content={formatShortcutText(t('webDevtools'))}>
             <button
               className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${view?.devtoolsOpen ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
               onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
@@ -1216,7 +1217,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       ) : !hasView ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-ink-faint">
           <Globe size={28} />
-          <div className="text-[12.5px]">{t('webEmptyHint')}</div>
+          <div className="text-[12.5px]">{formatShortcutText(t('webEmptyHint'))}</div>
           {pool.length > 0 && (
             <div className="mt-1 flex w-full max-w-[640px] flex-col gap-1">
               {pool.slice(0, 5).map((p) => (

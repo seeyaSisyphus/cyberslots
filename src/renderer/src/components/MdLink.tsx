@@ -5,6 +5,7 @@ import { FileLinkTip } from './FileLinkTip';
 import { Tip } from './Tip';
 import { useT } from '../i18n';
 import { activateLocalFileLink, activateWebLink } from '../linkActions';
+import { formatShortcutText } from '../shortcuts';
 
 export { looksLikeFilePath } from '@shared/fileChips';
 export { markdownUrlTransform, parseLocalFileHref } from '@shared/localLinks';
@@ -16,8 +17,8 @@ function WebLinkTip({ href, t }: { href: string; t: T }): JSX.Element {
     <div className="space-y-0.5">
       <div className="break-all font-mono text-[11px]">{href}</div>
       <div>{t('webLinkOpenDefault')}</div>
-      <div>{t('fileLinkOpenInternal')}</div>
-      <div>{t('fileLinkOpenExternal')}</div>
+      <div>{formatShortcutText(t('fileLinkOpenInternal'))}</div>
+      <div>{formatShortcutText(t('fileLinkOpenExternal'))}</div>
     </div>
   );
 }

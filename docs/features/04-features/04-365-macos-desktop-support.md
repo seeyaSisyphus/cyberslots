@@ -133,4 +133,14 @@
 
 > 行为口诀：**「宿主进程清理不能只给 Linux 写一套 —— darwin 的孤儿是 ppid 变 1，不是 /proc 消失」**；**「BSD `ps` 一列一个 `-o`，逗号拼出来的只有表头」**；**「看门狗自己也会死：死了要退避重建，正常退出要零信号离场」**。
 
+## 十四、2026-12-06 追加：1.0.2 实测报告的桌面体验缺口（功能设计遗漏 + 实现漏点）
+
+macOS 1.0.2 可视化测试报告交回后核实：桌面壳层有三处「只按 Windows 语汇 / 只按旧入口规划」的缺口，打包与引擎面另见 [4.373](04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md)。
+
+- **帮助菜单（功能规划遗漏）** —— darwin 菜单栏此前只有应用 / 文件 / 编辑 / 显示 / 窗口五组，缺 macOS HIG 要求的 Help。`appMenu.ts` 补 `role: 'help'`（原生搜索框）与「打开日志目录」（`shell.openPath(logDir())`，返回错误串与 reject 都记 warn）、「GitHub 仓库」（`shell.openExternal` + `.catch`），语言切换随菜单重建；非 darwin 仍清空应用菜单。回归锚点 `src/main/appMenu.test.ts`。
+- **快捷键文案与 `⌘⇧+点击`（功能设计遗漏）** —— 实现早已按平台区分主修饰键（全局键 `Cmd+`、`shouldTriggerSendKey` 接受 Meta、CodeMirror `Mod-s`），文案却仍是 `Ctrl+N` / `Ctrl+F` / `Ctrl+Enter` / `Alt+Z` 的 Windows 写法。`shortcuts.ts` 新增 `formatShortcutText`（`Ctrl+Shift+X` ⇒ `⌘⇧X`、`Alt+X` ⇒ `⌥X`、`Ctrl+Enter` ⇒ `⌘+Enter`，已带斜杠的 `Ctrl/Cmd+O` 不动）与 `isExpandLinkModifiers`（`Ctrl+Shift` 全平台，macOS 追加 `⌘⇧`；`⌘+点击` 仍走系统浏览器），接线终端链接、Markdown / 文件链接 tooltip、侧栏三钮、内置浏览器空态与工具条、录制复核、报错复核、输入框提示、文件预览工具栏。
+- **退出确认补在途压缩** —— `hasPendingWork()` 漏了 `compactingSessions`，`/compact` 在途按 `⌘Q` 不弹二次确认。判据补齐后与 `isSessionBusy()` 对齐，回归锚点 `src/main/engine/SessionManager.quitWork.test.ts`。
+
+**待用户实测（macOS）**：顶部出现「帮助」菜单且「打开日志目录」能打开 Finder；侧栏 tooltip 显示 `⌘N` / `⌘D` / `⌘F`、文件预览 `⌥Z` / `⌘S`、输入框 `⌘+Enter 发送`；`⌘⇧+点击` 终端链接在内置浏览器放大打开；`/compact` 期间 `⌘Q` 弹二次确认。
+
 > [← 返回总览](../index.md)

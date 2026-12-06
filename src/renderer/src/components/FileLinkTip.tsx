@@ -12,6 +12,7 @@
 import { isBrowserDocumentPath, isBuiltinBrowserDocumentPath, type LocalLinkTarget } from '@shared/localLinks';
 
 import { useT } from '../i18n';
+import { formatShortcutText } from '../shortcuts';
 
 export function FileLinkTip({ target }: { target: LocalLinkTarget }): JSX.Element {
   const t = useT();
@@ -21,8 +22,8 @@ export function FileLinkTip({ target }: { target: LocalLinkTarget }): JSX.Elemen
     <div className="space-y-0.5">
       <div className="font-mono text-[11px]">{target.rawReference}</div>
       <div>{t('fileLinkOpenPreview')}</div>
-      {builtin && <div>{t('fileLinkOpenInternal')}</div>}
-      {external && <div>{builtin ? t('fileLinkOpenExternal') : t('fileLinkOpenExternalOnly')}</div>}
+      {builtin && <div>{formatShortcutText(t('fileLinkOpenInternal'))}</div>}
+      {external && <div>{formatShortcutText(builtin ? t('fileLinkOpenExternal') : t('fileLinkOpenExternalOnly'))}</div>}
     </div>
   );
 }

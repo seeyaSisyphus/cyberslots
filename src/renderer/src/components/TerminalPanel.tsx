@@ -15,6 +15,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { copyText, readClipboardText } from '../lib/clipboard';
+import { isExpandLinkModifiers } from '../shortcuts';
 import { TerminalLinkProvider } from './terminalLinks';
 
 /** 选区浮动按钮的定位快照（相对根容器）。 */
@@ -201,7 +202,7 @@ export default function TerminalPanel({
     term.registerLinkProvider(
       new TerminalLinkProvider(term, (e, uri) => {
         if (!/^https?:\/\//i.test(uri)) return;
-        if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+        if (isExpandLinkModifiers(e)) {
           void useChatStore.getState().webOpenInPanel(sessionId, uri, true).catch(() => undefined);
           return;
         }

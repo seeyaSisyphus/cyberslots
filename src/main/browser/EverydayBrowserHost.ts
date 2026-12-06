@@ -20,7 +20,7 @@ import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
 import { findFreePort, isCdpReady, parseDevToolsActivePort } from './browserHostUtils';
-import { everydayBrowserTargets, profileMtimeMs, type BrowserSpec } from './chromePaths';
+import { BrowserExecutableNotFoundError, everydayBrowserTargets, profileMtimeMs, type BrowserSpec } from './chromePaths';
 import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
@@ -117,7 +117,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
   private pickLaunchTarget(): BrowserSpec {
     const targets = everydayBrowserTargets();
     if (!targets.length) {
-      throw new Error(
+      throw new BrowserExecutableNotFoundError(
         L(
           '未找到可用的日常浏览器。请安装 Chrome/Edge 后重试，或改用「受管浏览器」模式（独立 profile）。',
           'No supported everyday browser found. Install Chrome/Edge and retry, or switch to Managed Browser mode (isolated profile).',

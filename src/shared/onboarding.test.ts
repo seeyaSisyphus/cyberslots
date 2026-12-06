@@ -240,6 +240,23 @@ describe('onboarding shared state & manifests', () => {
       status: 'ready',
       version: '0.118.0',
     });
+
+    // 仅 ~/.codex/config.toml 存在（例如信任目录写入自污染）但 CLI 未安装 → availableInSnapshot=false 且 status=missing
+    const configOnlySnap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: true,
+        version: undefined,
+        authMode: 'chatgpt',
+        providers: [],
+      },
+    });
+    expect(manifest.availableInSnapshot(configOnlySnap)).toBe(false);
+    expect(resolveOnboardingEngineState('codex', allFalseAvailability({ codex: false }), configOnlySnap)).toEqual({
+      status: 'missing',
+      version: undefined,
+    });
   });
 
   it('Kimi 内联 Key、api_key_env 与 OAuth 任一有效凭据都进入 ready，唯一引擎也可直接用', () => {

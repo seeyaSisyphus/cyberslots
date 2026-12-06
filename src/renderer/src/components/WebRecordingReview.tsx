@@ -21,6 +21,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { usePasteImages } from '../hooks/usePasteImages';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useChatStore } from '../store/chatStore';
+import { formatShortcutText } from '../shortcuts';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 
@@ -220,7 +221,7 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
               {busy === 'tochat' && <BrandSpinner size={11} />}
               {t('webRecordToChat')}
             </button>
-            <Tip content={`${t('webRecordSend')} (Ctrl+Enter)`} side="top">
+            <Tip content={formatShortcutText(`${t('webRecordSend')} (Ctrl+Enter)`)} side="top">
               <button
                 className="flex shrink-0 items-center gap-1 rounded-lg bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
                 disabled={busy !== null || archived}

@@ -14,6 +14,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { usePasteImages } from '../hooks/usePasteImages';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useT } from '../i18n';
+import { formatShortcutText } from '../shortcuts';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { PastedImageTray } from './PastedImageTray';
@@ -85,7 +86,7 @@ export default function WebErrorReportReview({ sessionId, onClose }: {
           <TriangleAlert size={15} className="shrink-0 text-err" />
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-semibold text-ink">{t('webErrReviewTitle')}</div>
-            <div className="truncate text-[10.5px] text-ink-faint">{t('webErrReviewHint')}</div>
+            <div className="truncate text-[10.5px] text-ink-faint">{formatShortcutText(t('webErrReviewHint'))}</div>
           </div>
           <button
             type="button"

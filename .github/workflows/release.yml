@@ -656,6 +656,20 @@ jobs:
           set -euo pipefail
           dmg="dist/CyberSlots-${VERSION}-mac-${ARCH}.dmg"
           zip="dist/CyberSlots-${VERSION}-mac-${ARCH}.zip"
+          other_arch="arm64"
+          mac_arch="arm64"
+          if [ "$ARCH" = "arm64" ]; then
+            other_arch="x64"
+          else
+            mac_arch="x86_64"
+          fi
+          for unexpected in "dist/CyberSlots-${VERSION}-mac-${other_arch}.dmg" "dist/CyberSlots-${VERSION}-mac-${other_arch}.zip"; do
+            if [ -e "$unexpected" ]; then
+              echo "::error::单架构包 (${ARCH}) 意外产出了异架构产物：$unexpected"
+              ls -la dist || true
+              exit 1
+            fi
+          done
           for f in "$dmg" "$zip"; do
             if [ ! -s "$f" ]; then
               echo "::error::缺少预期产物或为空：$f"
@@ -681,6 +695,30 @@ jobs:
               echo "::error::归档内缺少 CyberSlots.app：$app_dir"
               exit 1
             fi
+            # 确认实际分发的 zip/dmg 内 Electron 与 node-pty 均为目标架构、未混入异架构、且 zod 已进 asar
+            lipo -archs "$app_dir/Contents/MacOS/CyberSlots" | tr ' ' '\n' | grep -qx "$mac_arch"
+            unpacked="$app_dir/Contents/Resources/app.asar.unpacked"
+            if find "$unpacked" -path "*node-pty-darwin-${other_arch}*" -print -quit | grep -q .; then
+              echo "::error::归档内混入异架构 node-pty (${other_arch})：$app_dir"
+              exit 1
+            fi
+            for bin in pty.node spawn-helper; do
+              pty_bin=$(find "$unpacked" -path "*node-pty-darwin-${ARCH}/${bin}" -print -quit)
+              if [ -z "$pty_bin" ] || [ ! -s "$pty_bin" ]; then
+                echo "::error::归档内缺少 ${ARCH} node-pty 二进制 ${bin}：$app_dir"
+                exit 1
+              fi
+              lipo -archs "$pty_bin" | tr ' ' '\n' | grep -qx "$mac_arch"
+            done
+            node -e "
+              const { listPackage } = require('@electron/asar');
+              const files = new Set(listPackage(process.argv[1]));
+              for (const entry of ['/node_modules/zod/index.js', '/node_modules/zod/v4/index.js']) {
+                if (!files.has(entry)) {
+                  throw new Error('app.asar 缺少运行期依赖入口: ' + entry);
+                }
+              }
+            " "$app_dir/Contents/Resources/app.asar"
             if [ "${MAC_SIGNED:-false}" = "true" ]; then
               codesign --verify --deep --strict --verbose=2 "$app_dir"
               xcrun stapler validate "$app_dir"
@@ -705,20 +743,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           assets=()
-          for f in dist/*; do
+          for f in dist/CyberSlots-*-mac-"${ARCH}".dmg dist/CyberSlots-*-mac-"${ARCH}".zip; do
             [ -f "$f" ] || continue
-            base=$(basename "$f")
-            case "$base" in builder-*) continue ;; esac
-            case "$base" in
-              *.dmg|*.zip) assets+=("$f") ;;
-            esac
+            assets+=("$f")
           done
           if [ "${#assets[@]}" -eq 0 ]; then
-            echo "::error::dist/ 里没有可发布的产物"
+            echo "::error::dist/ 里没有可发布的 ${ARCH} 产物"
             exit 1
           fi
           ls -lh "${assets[@]}"

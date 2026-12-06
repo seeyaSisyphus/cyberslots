@@ -24,7 +24,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { copyText } from '../../lib/clipboard';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
-import { anyOverlayOpen } from '../../shortcuts';
+import { anyOverlayOpen, formatShortcutText } from '../../shortcuts';
 import { computeLineDiff, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
 import {
   fileUrlFromPath,
@@ -1196,11 +1196,11 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
                 </IconBtn>
               ) : (
                 <>
-                  <IconBtn title={t('fpWordWrap')} onClick={toggleWrap} accent={wrap}>
+                  <IconBtn title={formatShortcutText(t('fpWordWrap'))} onClick={toggleWrap} accent={wrap}>
                     <WrapText size={13} />
                   </IconBtn>
                   <IconBtn
-                    title={saving ? t('fpSaving') : dirty ? t('fpSave') : t('fpNoChanges')}
+                    title={saving ? t('fpSaving') : dirty ? formatShortcutText(t('fpSave')) : t('fpNoChanges')}
                     onClick={() => void save()}
                     disabled={saving || !dirty}
                     accent={dirty && !saving}
@@ -1619,10 +1619,10 @@ function FilePreviewMoreMenu({
           )}
           {!readOnly && !imageUrl && !binary && mode === 'edit' && (
             <>
-              {item('more-word-wrap', t('fpWordWrap'), <WrapText size={13} />, run(onToggleWrap), false, wrap ? 'Alt+Z' : undefined)}
+              {item('more-word-wrap', formatShortcutText(t('fpWordWrap')), <WrapText size={13} />, run(onToggleWrap), false, wrap ? formatShortcutText('Alt+Z') : undefined)}
               {item(
                 'more-save',
-                saving ? t('fpSaving') : dirty ? t('fpSave') : t('fpNoChanges'),
+                saving ? t('fpSaving') : dirty ? formatShortcutText(t('fpSave')) : t('fpNoChanges'),
                 saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />,
                 run(onSave),
                 saving || !dirty,

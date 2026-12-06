@@ -18,6 +18,7 @@ import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useXAgentStore } from '../store/xagentStore';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useT } from '../i18n';
+import { formatShortcutText } from '../shortcuts';
 import { liveProjectKeys } from '../workspaceContext';
 import WorkspaceDialog from './WorkspaceDialog';
 import { FolderBrowserModal } from './FolderBrowserModal';
@@ -193,7 +194,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             pt-[5px] 使按钮中线落 y=64（40 标题条 + 5 + 38/2），与 h-12 头部（总控台/会话）中线对齐。
             契约 314：本行纵向高度与节奏严禁调整（全屏水平贯通线）。 */}
         <div className="flex items-center gap-[5px] pl-2 pr-[7px] pb-1 pt-[5px]">
-          <Tip content={`${t('newSession')} (Ctrl+N)`}>
+          <Tip content={formatShortcutText(`${t('newSession')} (Ctrl+N)`)}>
             <button
               onClick={() => {
                 // 新建对话落地页也是导航 —— 统一出口：退出赛马全屏视图（赛马后台继续）
@@ -207,7 +208,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           </Tip>
           {/* 总控制台入口 — p-1 小钮，图标 18px 与总控台头部同尺寸；图标右缘与 SESSIONS 行过滤按钮纵向对齐（同 pr-2）。
               -ml-[4px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘（8+22+4=34）。 */}
-          <Tip content={`${t('mcTitle')} (Ctrl+D)`}>
+          <Tip content={formatShortcutText(`${t('mcTitle')} (Ctrl+D)`)}>
             <button
               onClick={() => useChatStore.getState().openDashboard()}
               className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
@@ -240,7 +241,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             )}
           </span>
           <div className="flex items-center gap-1">
-            <Tip content={`${t('search')} (Ctrl+F)`}>
+            <Tip content={formatShortcutText(`${t('search')} (Ctrl+F)`)}>
               <button
                 onClick={() => setSearchOpen(!searchOpen)}
                 className={`rounded-md p-1 transition hover:bg-bg-hover ${searchOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
