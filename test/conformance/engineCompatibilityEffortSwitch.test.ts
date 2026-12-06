@@ -39,7 +39,21 @@ vi.mock('electron', () => ({
 
 vi.mock('../../src/main/engine/dsh/protocol', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/engine/dsh/protocol')>();
-  return { ...actual, dshRpc: vi.fn() };
+  const dshRpcMock = vi.fn<typeof actual.dshRpc>();
+  const mod = { ...actual, dshRpc: dshRpcMock };
+  // 幂等控制面 RPC（session/create 等）走 protocol 内的超时重试封装；
+  // 测试只桩传输层，封装必须同样落到桩上，否则会真发 fetch。
+  mod.dshRpcWithTimeoutRetry = async (opts) => {
+    const firstConn = opts.conn();
+    if (!firstConn) return undefined;
+    const firstCall = await dshRpcMock(firstConn, opts.endpoint, opts.args, opts.timeoutMs);
+    if (firstCall.ok || !actual.isDshRpcTimeout(firstCall) || opts.isAborted?.()) return firstCall;
+    opts.onTimeoutRetry?.(actual.dshRpcFailureDetail(firstCall));
+    const retryConn = opts.conn();
+    if (!retryConn) return firstCall;
+    return dshRpcMock(retryConn, opts.endpoint, opts.args, opts.timeoutMs);
+  };
+  return mod;
 });
 
 vi.mock('../../src/main/engine/dsh/resolveDsh', async (importOriginal) => {
@@ -494,9 +508,11 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             const turns = inbound.filter((f) => f.type === 'user' && !f.uuid && !userText(f).startsWith('/effort '));
             const targetUser = turns[turnIndex - 1];
             const targetAt = targetUser ? inbound.indexOf(targetUser) : inbound.length;
+            // 内部 `/effort` 命令自「内部命令按身份认领」起会带 uuid（供 command_lifecycle
+            // 回执认领），故此处只能按正文前缀识别，不能再按「无 uuid」过滤。
             const effortCmds = inbound
               .slice(0, targetAt + 1)
-              .filter((f) => f.type === 'user' && !f.uuid && userText(f).startsWith('/effort '))
+              .filter((f) => f.type === 'user' && userText(f).startsWith('/effort '))
               .map(userText);
             expect(effortCmds.at(-1)).toBe(`/effort ${expectedEffort}`);
           },

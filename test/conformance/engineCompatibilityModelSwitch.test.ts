@@ -41,7 +41,21 @@ vi.mock('electron', () => ({
 
 vi.mock('../../src/main/engine/dsh/protocol', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/engine/dsh/protocol')>();
-  return { ...actual, dshRpc: vi.fn() };
+  const dshRpcMock = vi.fn<typeof actual.dshRpc>();
+  const mod = { ...actual, dshRpc: dshRpcMock };
+  // 幂等控制面 RPC（session/create 等）走 protocol 内的超时重试封装；
+  // 测试只桩传输层，封装必须同样落到桩上，否则会真发 fetch。
+  mod.dshRpcWithTimeoutRetry = async (opts) => {
+    const firstConn = opts.conn();
+    if (!firstConn) return undefined;
+    const firstCall = await dshRpcMock(firstConn, opts.endpoint, opts.args, opts.timeoutMs);
+    if (firstCall.ok || !actual.isDshRpcTimeout(firstCall) || opts.isAborted?.()) return firstCall;
+    opts.onTimeoutRetry?.(actual.dshRpcFailureDetail(firstCall));
+    const retryConn = opts.conn();
+    if (!retryConn) return firstCall;
+    return dshRpcMock(retryConn, opts.endpoint, opts.args, opts.timeoutMs);
+  };
+  return mod;
 });
 
 vi.mock('../../src/main/engine/dsh/resolveDsh', async (importOriginal) => {
