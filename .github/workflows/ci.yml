@@ -85,7 +85,20 @@ jobs:
       # 聚合 ci-static：typecheck(3) + lint + 各门禁自检 + 仓库卫生 + 决策记录。
       # 调度器按 DAG 分层并发，并在门禁失败时跳过其下游（不再跑无意义的检查）。
       - name: Static gates (ci-static)
-        run: npm run check:ci:static
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ci-static.log'
+          npm run check:ci:static 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # job 原始日志需登录才能读（Actions logs API 对匿名请求返回 403），
+            # 把失败门禁名与末行错误抬成注解，Annotations API 可匿名读取。
+            Get-Content $log |
+              Select-String -Pattern '\[gates\] ✗|✗|FAIL|Error:|失败' |
+              Select-Object -Last 12 |
+              ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
+            exit $code
+          }
 
   # ---------------------------------------------------------------- Lane 2
   # 行为面：全量单测。与其它 lane 相互独立（无 needs），并发跑，
