@@ -75,6 +75,42 @@ async function advance(ms: number): Promise<void> {
   }
 }
 
+/** 假时钟下推进到条件成立：固定毫秒等待在 v8 覆盖率 / 满载 lane 下会提前断言，
+ *  或空转整段窗口；这里按虚拟时间片轮询，条件一成立即停（断言口径不变）。 */
+async function advanceUntil(
+  check: () => boolean,
+  opts: { budgetMs?: number; stepMs?: number } = {},
+): Promise<void> {
+  const budgetMs = opts.budgetMs ?? 10_000;
+  const stepMs = opts.stepMs ?? 20;
+  for (let elapsed = 0; elapsed < budgetMs; elapsed += stepMs) {
+    if (check()) return;
+    await advance(stepMs);
+  }
+}
+
+/** 推进到「渲染条数与请求数在 quietMs 内都不再变化」：暖加载 / 尾窗刷新是链式定时
+ *  任务，固定等待可能停在两页之间；以静默窗口判定终态，避免把中间态当封顶。 */
+async function advanceUntilSettled(
+  probe: () => { count: number; calls: number },
+  opts: { quietMs?: number; budgetMs?: number; minElapsedMs?: number } = {},
+): Promise<void> {
+  const quietMs = opts.quietMs ?? 600;
+  const budgetMs = opts.budgetMs ?? 12_000;
+  // 暖加载起步定时器在 900ms：静默窗口不能从 0 起算，否则会在定时器触发前误判封顶。
+  const minElapsedMs = opts.minElapsedMs ?? 1_500;
+  let last = probe();
+  let quiet = 0;
+  for (let elapsed = 0; elapsed < budgetMs; elapsed += 20) {
+    if (elapsed >= minElapsedMs && quiet >= quietMs) return;
+    await advance(20);
+    const next = probe();
+    if (next.count === last.count && next.calls === last.calls) quiet += 20;
+    else quiet = 0;
+    last = next;
+  }
+}
+
 async function mount(sessionId: string): Promise<{ root: Root; host: HTMLDivElement }> {
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -353,15 +389,65 @@ function installGeometry(): void {
     ro: globalThis.ResizeObserver,
   };
   const isScroller = (el: Element): boolean => el.classList.contains('session-scroll');
-  const ids = (): string[] => Array.from(document.querySelectorAll('.session-scroll [data-msg-id]')).map((n) => n.getAttribute('data-msg-id')!);
-  const height = (): number => ids().reduce((sum, id) => sum + (heights.get(id) ?? 0), 0);
-  const top = (id: string): number => {
-    let y = 0;
-    for (const current of ids()) {
-      if (current === id) return y;
-      y += heights.get(current) ?? 0;
+  // 几何缓存：旧实现每个 rect 都重新 querySelectorAll 再从头累加，前插 N 条后的
+  // 锚点采集会退化成 O(N²)（v8 覆盖率 lane 实测整例 70s 超时 → 14s）。缓存用
+  // MutationObserver + takeRecords 同步失效，几何口径与逐次扫描完全一致。
+  let scrollerEl: Element | null = null;
+  let observed: Element | null = null;
+  let dirty = true;
+  let cachedSignature = '';
+  let cachedIds: string[] = [];
+  let cachedTops = new Map<string, number>();
+  let cachedHeight = 0;
+  const observer = new MutationObserver(() => { dirty = true; });
+  const contentOf = (): Element | null => {
+    if (!scrollerEl || !scrollerEl.isConnected) scrollerEl = document.querySelector('.session-scroll');
+    const content = scrollerEl?.firstElementChild ?? null;
+    if (content !== observed) {
+      observer.disconnect();
+      if (content) observer.observe(content, { childList: true, subtree: true });
+      observed = content;
+      dirty = true;
     }
-    return -1;
+    return content;
+  };
+  const signatureOf = (content: Element | null): string => {
+    if (!content) return '';
+    const first = content.firstElementChild as HTMLElement | null;
+    const last = content.lastElementChild as HTMLElement | null;
+    return `${content.childElementCount}:${first?.dataset.itemKey ?? ''}:${last?.dataset.itemKey ?? ''}`;
+  };
+  const refresh = (): void => {
+    const content = contentOf();
+    // React 的 DOM 变更发生在 layout effect 之前，MutationObserver 回调要等微任务；
+    // takeRecords 同步取走未派发记录，保证同一次 commit 里的 rect 读到的就是新布局。
+    if (observer.takeRecords().length > 0) dirty = true;
+    const signature = signatureOf(content);
+    if (!dirty && signature === cachedSignature) return;
+    dirty = false;
+    cachedSignature = signature;
+    cachedIds = content
+      ? Array.from(content.querySelectorAll('[data-msg-id]')).map((n) => n.getAttribute('data-msg-id')!)
+      : [];
+    cachedTops = new Map();
+    let y = 0;
+    for (const id of cachedIds) {
+      cachedTops.set(id, y);
+      y += heights.get(id) ?? 0;
+    }
+    cachedHeight = y;
+  };
+  const height = (): number => {
+    refresh();
+    return cachedHeight;
+  };
+  const top = (id: string): number => {
+    refresh();
+    if (!cachedTops.has(id)) {
+      dirty = true;
+      refresh();
+    }
+    return cachedTops.get(id) ?? -1;
   };
   const rect = (y: number, h: number): DOMRect => ({ top: y, bottom: y + h, height: h, left: 0, right: 0, width: 0, x: 0, y, toJSON: () => ({}) }) as DOMRect;
   Object.defineProperty(Element.prototype, 'scrollTop', {
@@ -395,6 +481,7 @@ function installGeometry(): void {
   }
   globalThis.ResizeObserver = MockRO as unknown as typeof ResizeObserver;
   restoreGeometry = () => {
+    observer.disconnect();
     HTMLElement.prototype.getBoundingClientRect = orig.rect;
     if (orig.scrollTop) Object.defineProperty(Element.prototype, 'scrollTop', orig.scrollTop);
     if (orig.scrollHeight) Object.defineProperty(Element.prototype, 'scrollHeight', orig.scrollHeight);
@@ -537,8 +624,11 @@ describe('分页回包与用户滑动竞态', () => {
 
     const { root, host } = await mount(SID);
     try {
-      // 等暖加载封顶到 >= 240 条后停手，露出现场的「↑ 上滑或点击加载更早消息」按钮
-      await advance(2_600);
+      // 等暖加载真正封顶（条数与请求数静默）后停手，露出现场的「↑ 上滑或点击加载更早消息」按钮
+      await advanceUntilSettled(() => ({
+        count: host.querySelectorAll('[data-msg-id]').length,
+        calls: requestsOf('session.getMessages').length,
+      }));
       const countBeforeClick = host.querySelectorAll('[data-msg-id]').length;
       expect(countBeforeClick).toBeGreaterThanOrEqual(240);
       const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
@@ -547,6 +637,7 @@ describe('分页回包与用户滑动竞态', () => {
       // 点击触发手动翻页（开启门控让请求停在半途），同时活跃会话收到 invalidate + refetch 推进 total
       holdOlder = [];
       await act(async () => { btn.click(); });
+      await advanceUntil(() => holdOlder !== null && holdOlder.length === 1, { budgetMs: 2_000 });
       expect(btn.textContent).toContain('正在加载历史消息');
       expect(holdOlder.length).toBe(1);
 
@@ -556,21 +647,25 @@ describe('分页回包与用户滑动竞态', () => {
       act(() => {
         useRemoteStore.setState((s) => ({ messagesInvalidated: { ...s.messagesInvalidated, [SID]: (s.messagesInvalidated[SID] ?? 0) + 1 } }));
       });
-      await advance(400); // 触发 refetch(300ms)，total 涨到 801
-      expect(host.querySelector(`[data-msg-id="${newMsg.id}"]`)).not.toBeNull();
+      // 触发 refetch(300ms)，total 涨到 801：轮询到新尾部消息真正上屏，而不是等固定 400ms
+      await advanceUntil(() => host.querySelector(`[data-msg-id="${newMsg.id}"]`) !== null, { budgetMs: 3_000 });
 
       // 放行在途历史请求：旧实现因 sameWindowShape 判 total 不一致直接弃置回退；新实现应成功合入且不重挂按钮 DOM
       const pending = holdOlder;
       holdOlder = null;
       await act(async () => { for (const resolve of pending) resolve(); });
-      await advance(80);
+      // 回包要等前插避让（最多 720ms）+ 提交渲染：轮询到条数真正增长后再断言
+      await advanceUntil(
+        () => host.querySelectorAll('[data-msg-id]').length > countBeforeClick + 1,
+        { budgetMs: 8_000 },
+      );
       expect(host.querySelectorAll('[data-msg-id]').length).toBeGreaterThan(countBeforeClick + 1);
       const btnAfter = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement | undefined;
       expect(btnAfter).toBe(btn);
     } finally {
       await unmount(root, host);
     }
-  });
+  }, 120_000);
 
   it('在顶部连续失败时退避停手，不因微颤滚动陷入来回闪烁，手动点击立即绕过冷却重试', async () => {
     const SID = 's-fail-no-flicker';
@@ -597,23 +692,30 @@ describe('分页回包与用户滑动竞态', () => {
 
     const { root, host } = await mount(SID);
     try {
-      await advance(2_600); // 先暖到 >= 240 条
+      // 先等暖加载停手（正常封顶 >= 240 条；不把固定 2600ms 当终态）
+      await advanceUntilSettled(() => ({
+        count: host.querySelectorAll('[data-msg-id]').length,
+        calls: requestsOf('session.getMessages').length,
+      }));
       const countWarm = host.querySelectorAll('[data-msg-id]').length;
       const scroller = host.querySelector('.session-scroll') as HTMLElement;
       const callsBeforeFail = requestsOf('session.getMessages').length;
 
       failGetMessages = true;
       act(() => { scroller.scrollTop = 10; }); // 触发第 1 次滚动加载（失败）
-      await advance(80);
+      await advanceUntil(
+        () => requestsOf('session.getMessages').length - callsBeforeFail >= 1,
+        { budgetMs: 2_000 },
+      );
       expect(requestsOf('session.getMessages').length - callsBeforeFail).toBe(1);
 
       // 冷却期内即使顶部发生轻微 scroll 抖动，也不得反复拉起加载
       act(() => { scroller.scrollTop = 12; });
-      await advance(80);
+      await advance(80); // 负例：只能等过这段窗口确认「没有新请求」
       expect(requestsOf('session.getMessages').length - callsBeforeFail).toBe(1);
 
       // 900ms 仅允许有界补救重试 1 次（共 2 次），再失败后必须安静回落按钮态、不再每 900ms 闪烁
-      await advance(4_000);
+      await advance(4_000); // 这 4s 是被观察的退避窗口本身（不是等条件），固定推进覆盖后续潜在重试点
       const callsAfterBackoff = requestsOf('session.getMessages').length - callsBeforeFail;
       expect(callsAfterBackoff).toBe(2);
 
@@ -622,12 +724,16 @@ describe('分页回包与用户滑动竞态', () => {
       const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
       expect(btn).toBeTruthy();
       await act(async () => { btn.click(); });
-      await advance(80);
+      // 手动点击要绕过冷却并完成前插：轮询到条数真正超过暖窗基线后再断言
+      await advanceUntil(
+        () => host.querySelectorAll('[data-msg-id]').length > countWarm,
+        { budgetMs: 8_000 },
+      );
       expect(host.querySelectorAll('[data-msg-id]').length).toBeGreaterThan(countWarm);
     } finally {
       await unmount(root, host);
     }
-  });
+  }, 120_000);
 });
 
 describe('前插锚点与惯性等待纯函数', () => {
