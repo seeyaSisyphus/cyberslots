@@ -175,7 +175,8 @@ export class ClaudeAdapter
   private expectedResumeSessionId: string | undefined;
   private resumeMismatchAborted = false;
   private quietResumeFallback: boolean;
-  private promptPreSyncContext: { isManualCompact: boolean } | undefined;
+  private promptPreSyncContext: { isManualCompact: boolean; slashCommand?: string } | undefined;
+  private activePromptSlashCommand: string | undefined;
   private resetPendingOldSessionId: string | undefined;
   private readonly pendingInterruptIds = new Set<string>();
   private readonly stderrTail: string[] = [];
@@ -321,6 +322,7 @@ export class ClaudeAdapter
       pauseTurnWatchdog: () => this.pauseTurnWatchdog(),
       resumeTurnWatchdog: () => this.resumeTurnWatchdog(),
       onGoalProposalApproved: () => this.goalRuntime.onGoalProposalApproved(),
+      onVisibleOutput: () => this.messageRouter.markVisibleOutput(),
     });
 
     this.goalRuntime = new ClaudeGoalRuntime(
@@ -423,6 +425,7 @@ export class ClaudeAdapter
         hasTurnDone: () => !!this.turnDone,
         completeTurnDone: () => {
           this.promptActive = false;
+          this.activePromptSlashCommand = undefined;
           this.turnInterruptOrigin = undefined;
           this.turnDone?.();
           this.turnDone = undefined;
@@ -432,6 +435,7 @@ export class ClaudeAdapter
         clearTurnInterruptOrigin: () => {
           this.turnInterruptOrigin = undefined;
         },
+        getActivePromptSlashCommand: () => this.activePromptSlashCommand,
         emitUsageUpdate: (used, size, costUsd) =>
           this.kernel.applyIntent({ kind: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
       },
@@ -745,10 +749,11 @@ export class ClaudeAdapter
 
   // ------------------------------------------------------------- actions
 
-  private openPromptTurnSlot(isManualCompact: boolean): void {
+  private openPromptTurnSlot(isManualCompact: boolean, slashCommand?: string): void {
     const turnId = this.turnSettlement.turnId + 1;
     this.systemRouter.startManualCompactPrompt(isManualCompact, turnId);
     this.promptActive = true;
+    this.activePromptSlashCommand = slashCommand;
     this.turnInterruptOrigin = undefined;
     this.systemRouter.resetOnTurnStart();
     this.goalRuntime.clearGoalCompletionTimer();
@@ -775,14 +780,18 @@ export class ClaudeAdapter
     this.restartForPendingAgents();
     let turnPromise: Promise<void> | undefined;
     try {
+      const trimmedPrompt = text.trim();
+      const promptSlashCommand = trimmedPrompt.startsWith('/')
+        ? trimmedPrompt.slice(1).split(/\s+/)[0]?.toLowerCase() || undefined
+        : undefined;
       const isManualCompact =
-        this.systemRouter.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
+        this.systemRouter.compactTurnActive || promptSlashCommand === 'compact';
       if (!this.child) {
         if (effort) this.goalRuntime.setEffortOverride(effort);
         this.spawnProcess();
       }
       if (this.goalRuntime.needsEffortSync(effort)) {
-        this.promptPreSyncContext = { isManualCompact };
+        this.promptPreSyncContext = { isManualCompact, slashCommand: promptSlashCommand };
         try {
           await this.goalRuntime.applyEffort(effort!);
         } finally {
@@ -792,7 +801,7 @@ export class ClaudeAdapter
       }
       const pendingCancel = this.cancelRequested;
       const content = this.buildUserContent(text, attachments);
-      this.openPromptTurnSlot(isManualCompact);
+      this.openPromptTurnSlot(isManualCompact, promptSlashCommand);
       turnPromise = new Promise<void>((resolve) => {
         this.turnDone = () => {
           this.turnDone = undefined;
@@ -905,6 +914,7 @@ export class ClaudeAdapter
   async setModel(modelId: string): Promise<void> {
     this.modelId = modelId;
     this.resolvedModel = undefined;
+    this.activePromptSlashCommand = undefined;
     this.goalRuntime.onModelChanged();
     this.kernel.applyIntent({ kind: 'models.update', current: modelId, available: readClaudeModelSlugs() });
     if (this.child) {
@@ -1025,6 +1035,7 @@ export class ClaudeAdapter
         this.systemRouter.handleSystem(e.system, e.sessionId);
         return;
       case 'command_lifecycle':
+        if (this.goalRuntime.handleInternalCommandLifecycle(e)) return;
         this.controlPlane.handleCommandLifecycle(e);
         return;
       case 'active_goal':
@@ -1116,6 +1127,7 @@ export class ClaudeAdapter
     this.expectedResumeSessionId = undefined;
     this.resetPendingOldSessionId = oldId || undefined;
     this.resolvedModel = undefined;
+    this.activePromptSlashCommand = undefined;
     const activeTurn = this.promptActive || this.goalRuntime.injectedTurnActive;
     if (!this.promptActive && this.turnSettlement.isTurnActive()) {
       this.turnSettlement.submit({
@@ -1167,8 +1179,10 @@ export class ClaudeAdapter
 
   private beginInjectedTurn(userMessageUuids?: readonly string[]): void {
     this.goalRuntime.injectedTurnActive = true;
+    this.activePromptSlashCommand = undefined;
     this.turnInterruptOrigin = undefined;
     this.systemRouter.resetOnInjectedTurnStart();
+    this.messageRouter.resetOnInjectedTurnStart();
     this.subagents.settleBackgroundOnContinuation();
     const pendingCancel = this.cancelRequested;
     const steerContinuation = this.controlPlane.consumeInterTurnConfirmedSteer(userMessageUuids);
@@ -1306,11 +1320,7 @@ export class ClaudeAdapter
     this.goalRuntime.clearResumeUsageRequest();
     this.agentInit.resetGenerationState({ resetMcpFailureReported: false, resetAppliedKey: false });
     this.goalRuntime.rollbackPendingGoalOnMismatch();
-    if (this.goalRuntime.internalCommandDone) {
-      const done = this.goalRuntime.internalCommandDone;
-      this.goalRuntime.internalCommandDone = undefined;
-      done('');
-    }
+    this.goalRuntime.abortPendingInternalCommand();
     const nextSessionId = randomUUID();
     this.sessionId = nextSessionId;
     this.ownSessionId = true;
@@ -1318,7 +1328,7 @@ export class ClaudeAdapter
     const preSync = this.promptPreSyncContext;
     this.promptPreSyncContext = undefined;
     if (!this.promptActive && preSync) {
-      this.openPromptTurnSlot(preSync.isManualCompact);
+      this.openPromptTurnSlot(preSync.isManualCompact, preSync.slashCommand);
     }
     this.kernel.applyIntent({
       kind: 'session.meta',

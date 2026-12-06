@@ -194,6 +194,7 @@ export class ClaudeSystemRouter {
     if (this.host.captureSession(sessionId) === false) return;
     switch (ev.subtype) {
       case 'command_lifecycle':
+        if (this.host.goalRuntime.handleInternalCommandLifecycle(ev.payload)) return;
         this.host.controlPlane.handleCommandLifecycle(ev.payload);
         return;
       case 'active_goal':

@@ -53,6 +53,7 @@ export interface ClaudeResultRouterHost {
   clearTurnTimersOnFinish: () => void;
   wasTurnInterrupted?: () => boolean;
   clearTurnInterruptOrigin?: () => void;
+  getActivePromptSlashCommand?: () => string | undefined;
   emitUsageUpdate: (used: number, size: number, costUsd?: number) => void;
 }
 
@@ -100,15 +101,25 @@ export class ClaudeResultRouter {
     if (this.host.goalRuntime.internalCommandDone) {
       absorbResultDelta(ev.hasUsageDelta ? ev.usageDelta : undefined, this.host.subagents.backgroundUsage);
       this.seedModelUsageBaseline(ev.modelUsage);
-      this.host.goalRuntime.internalCommandDone(ev.resultText ?? '');
+      if (this.host.goalRuntime.matchesPendingInternalCommandResult(ev)) {
+        this.host.goalRuntime.consumePendingInternalCommandResult(ev);
+      } else {
+        log.info('engine.claude', 'ignoring intervening result while internal command pending', {
+          turnId: this.host.getTurnId(),
+          localCommand: ev.localCommand ?? '',
+          numTurns: ev.numTurns,
+          hasUsage: ev.hasUsage,
+        });
+      }
       return;
     }
-    if (this.host.goalRuntime.isStaleInternalCommandResult(ev)) {
-      this.host.goalRuntime.consumeStaleInternalResult(Date.now());
+    if (this.host.goalRuntime.isStaleInternalCommandResult(ev, this.host.getActivePromptSlashCommand?.())) {
+      this.host.goalRuntime.consumeStaleInternalResult(Date.now(), ev.localCommand);
       absorbResultDelta(ev.hasUsageDelta ? ev.usageDelta : undefined, this.host.subagents.backgroundUsage);
       this.seedModelUsageBaseline(ev.modelUsage);
       log.info('engine.claude', 'swallowed late internal-command result (not a real turn end)', {
         turnId: this.host.getTurnId(),
+        localCommand: ev.localCommand ?? '',
         result: (ev.resultText ?? '').slice(0, 120),
       });
       return;
@@ -306,6 +317,7 @@ export class ClaudeResultRouter {
           );
         }
       }
+      this.host.messageRouter.clearTurnOutputCountersOnFinish();
       return;
     }
 
@@ -348,11 +360,14 @@ export class ClaudeResultRouter {
     }
     this.host.clearTurnInterruptOrigin?.();
     const allowApprox = this.host.usageProfile?.allowApproxFallback !== false;
+    const hasVisibleOutput = this.host.messageRouter.turnHasVisibleOutput;
+    const turnOutputChars = this.host.messageRouter.turnOutputChars;
+    this.host.messageRouter.clearTurnOutputCountersOnFinish();
     const finalUsage =
       (usageHasData(usage) ? usage : undefined) ??
       inFlightAtFinish ??
       (usageHasData(this.host.subagents.lastUsage) ? this.host.subagents.lastUsage : undefined) ??
-      (allowApprox && this.host.messageRouter.turnOutputChars ? approxUsage(this.host.messageRouter.turnOutputChars) : undefined);
+      (allowApprox && turnOutputChars ? approxUsage(turnOutputChars) : undefined);
     const goal = this.host.goalRuntime.goal;
     const backgroundKind = compacting
       ? ('compact' as const)
@@ -363,6 +378,9 @@ export class ClaudeResultRouter {
             ? ('goal-idle' as const)
             : ('task' as const)
         : undefined;
+    // 契约 575：注入/错误回合仅在本回合确有用户可见产出时才发 showStats=true，
+    // 杜绝多条 task-notification 合并排空或空错误注入回合冒出 0.01s 孤立幽灵统计行。
+    const showStats = injected && !compacting && hasVisibleOutput;
     const resolvedDuration = durationMs ?? (startedAt ? Date.now() - startedAt : undefined);
     if (this.host.turnSettlement?.isTurnActive()) {
       this.host.turnSettlement.submit({
@@ -372,7 +390,7 @@ export class ClaudeResultRouter {
         stopReason,
         ...(backgroundKind !== undefined ? { backgroundKind } : {}),
         ...(injected && !compacting && goal?.status === 'active' ? { activeGoal: true } : {}),
-        showStats: injected ? true : false,
+        showStats,
         backgroundPending: this.host.subagents.hasBackgroundPending(),
         ...(finalUsage !== undefined ? { usage: finalUsage } : {}),
         ...(resolvedDuration !== undefined ? { durationMs: resolvedDuration } : {}),
@@ -384,7 +402,7 @@ export class ClaudeResultRouter {
         turnId: this.host.getTurnId(),
         stopReason,
         backgroundKind,
-        showStats: injected ? true : undefined,
+        showStats: showStats ? true : undefined,
         backgroundPending: this.host.subagents.hasBackgroundPending(),
         usage: finalUsage,
         durationMs: resolvedDuration,

@@ -24,7 +24,23 @@ import {
   parseEffortOptions,
   RESUME_USAGE_TIMEOUT_MS,
 } from './claudeWire';
-import type { ClaudeDecodedActiveGoal, ClaudeDecodedResult } from './claudeWireDecoder';
+import type {
+  ClaudeDecodedActiveGoal,
+  ClaudeDecodedCommandLifecycle,
+  ClaudeDecodedResult,
+} from './claudeWireDecoder';
+
+function parseInternalCommandName(cmd: string): string {
+  const trimmed = cmd.trim();
+  if (!trimmed.startsWith('/')) return '';
+  return trimmed.slice(1).split(/\s+/)[0]?.toLowerCase() ?? '';
+}
+
+export interface PendingInternalCommandMeta {
+  readonly command: string;
+  readonly uuid: string;
+  state: 'sent' | 'queued' | 'started';
+}
 
 export interface ClaudeGoalRuntimeHost {
   readonly emitFrame: CanonicalFrameSink;
@@ -60,7 +76,9 @@ export class ClaudeGoalRuntime {
   injectedTurnActive = false;
 
   internalCommandDone: ((resultText?: string) => void) | undefined;
+  internalCommandMeta: PendingInternalCommandMeta | undefined;
   staleInternalResults: number[] = [];
+  private unconfirmedInternalCommands: Array<{ command: string; at: number }> = [];
 
   compactCardId: { turnId: number; id: string } | undefined;
   autoCompactCardId: { turnId: number; id: string } | undefined;
@@ -88,8 +106,9 @@ export class ClaudeGoalRuntime {
     private readonly host: ClaudeGoalRuntimeHost,
     initial: { effort?: string; mode: PermissionMode; plan: boolean },
   ) {
-    this.effort = initial.effort;
-    this.appliedEffort = claudeSpawnEffortLevel(initial.effort);
+    const cleanEffort = initial.effort?.trim();
+    this.effort = cleanEffort && CLAUDE_EFFORTS.includes(cleanEffort) ? cleanEffort : undefined;
+    this.appliedEffort = claudeSpawnEffortLevel(this.effort);
     this.mode = initial.mode;
     this.plan = initial.plan;
     this.appliedMode = { mode: initial.mode, plan: initial.plan };
@@ -99,9 +118,20 @@ export class ClaudeGoalRuntime {
 
   resetOnSpawn(): void {
     this.appliedEffort = claudeSpawnEffortLevel(this.effort);
+    this.internalCommandMeta = undefined;
     this.staleInternalResults.length = 0;
+    this.unconfirmedInternalCommands.length = 0;
     this.goalAuthority = false;
     this.clearedGoalObjective = undefined;
+  }
+
+  abortPendingInternalCommand(): void {
+    this.internalCommandMeta = undefined;
+    if (this.internalCommandDone) {
+      const done = this.internalCommandDone;
+      this.internalCommandDone = undefined;
+      done('');
+    }
   }
 
   resetOnConversationReset(): void {
@@ -109,11 +139,8 @@ export class ClaudeGoalRuntime {
     this.lastApiInputTokens = 0;
     this.clearResumeUsageRequest();
     this.staleInternalResults.length = 0;
-    if (this.internalCommandDone) {
-      const done = this.internalCommandDone;
-      this.internalCommandDone = undefined;
-      done('');
-    }
+    this.unconfirmedInternalCommands.length = 0;
+    this.abortPendingInternalCommand();
     this.settleGoalCommand(false);
     clearTimeout(this.goalCompletionTimer);
     this.goalCompletionTimer = undefined;
@@ -133,13 +160,10 @@ export class ClaudeGoalRuntime {
 
   dispose(): void {
     this.clearResumeUsageRequest();
-    if (this.internalCommandDone) {
-      const done = this.internalCommandDone;
-      this.internalCommandDone = undefined;
-      done('');
-    }
+    this.abortPendingInternalCommand();
     this.settleGoalCommand(false);
     this.staleInternalResults.length = 0;
+    this.unconfirmedInternalCommands.length = 0;
     clearTimeout(this.goalCompletionTimer);
     this.goalCompletionTimer = undefined;
     this.goal = null;
@@ -217,12 +241,23 @@ export class ClaudeGoalRuntime {
     }
   }
 
-  /** 发一条内部静默 `/effort <level>` 回合热切思考档。 */
+  /** 发一条内部静默 `/effort <level>` 回合热切思考档；若被引擎拒绝并需回落，串行等待回落完成再放行正文。 */
   async applyEffort(effort: string): Promise<void> {
     if (!this.host.hasChild() || this.host.isDisposed()) return;
+    const resultText = await this.dispatchEffortLevel(effort);
+    const fallback = resultText ? this.reconcileEffort(effort, resultText) : undefined;
+    if (fallback && fallback !== effort && this.host.hasChild() && !this.host.isDisposed()) {
+      await this.dispatchEffortLevel(fallback);
+    }
+  }
+
+  private dispatchEffortLevel(effort: string): Promise<string> {
+    if (!this.host.hasChild() || this.host.isDisposed()) return Promise.resolve('');
     this.appliedEffort = effort;
     this.effort = effort;
-    await new Promise<void>((resolve) => {
+    const uuid = randomUUID();
+    this.noteUnconfirmedInternalCommand('effort');
+    return new Promise<string>((resolve) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
       const done = (resultText?: string): void => {
@@ -230,19 +265,73 @@ export class ClaudeGoalRuntime {
         settled = true;
         clearTimeout(timer);
         timer = undefined;
-        this.internalCommandDone = undefined;
-        resolve();
+        if (this.internalCommandDone === done) {
+          this.internalCommandDone = undefined;
+          this.internalCommandMeta = undefined;
+        }
+        resolve(resultText ?? '');
         this.settleEngineIdleWaiters();
-        if (resultText) this.reconcileEffort(effort, resultText);
       };
       this.internalCommandDone = done;
+      this.internalCommandMeta = { command: 'effort', uuid, state: 'sent' };
       timer = setTimeout(() => {
         this.expireInternalCommand();
-        done();
+        done('');
       }, INTERNAL_COMMAND_TIMEOUT_MS);
       timer.unref?.();
-      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
+      this.host.send({
+        type: 'user',
+        uuid,
+        message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] },
+      });
     });
+  }
+
+  /** 消费属于在途内部命令的 `command_lifecycle` 帧，防止排在后台通知之后时被前序 `result` 抢先兑现。 */
+  handleInternalCommandLifecycle(ev: Pick<ClaudeDecodedCommandLifecycle, 'commandUuid' | 'state'>): boolean {
+    const meta = this.internalCommandMeta;
+    if (!meta || !ev.commandUuid || ev.commandUuid !== meta.uuid) return false;
+    if (ev.state === 'queued') {
+      meta.state = 'queued';
+      return true;
+    }
+    if (ev.state === 'started') {
+      meta.state = 'started';
+      return true;
+    }
+    if (ev.state === 'cancelled' || ev.state === 'discarded' || ev.state === 'refused') {
+      this.consumeUnconfirmedInternalCommand(meta.command);
+      this.abortPendingInternalCommand();
+      return true;
+    }
+    return true;
+  }
+
+  /** 判断当前到达的 `result` 是否真的属于在途内部静默命令（防止前序 task-notification 抢槽）。 */
+  matchesPendingInternalCommandResult(
+    ev: Pick<ClaudeDecodedResult, 'isError' | 'hasUsage' | 'numTurns' | 'localCommand' | 'resultText'>,
+  ): boolean {
+    if (!this.internalCommandDone) return false;
+    const meta = this.internalCommandMeta;
+    if (!meta) return true;
+    const localCmd = ev.localCommand?.trim().toLowerCase();
+    if (localCmd) return localCmd === meta.command;
+    if (meta.state === 'queued') return false;
+    if ((ev.resultText ?? '').trim() === 'No response requested.') return false;
+    return true;
+  }
+
+  consumePendingInternalCommandResult(
+    ev: Pick<ClaudeDecodedResult, 'localCommand' | 'resultText'>,
+  ): void {
+    const done = this.internalCommandDone;
+    if (!done) return;
+    const meta = this.internalCommandMeta;
+    const localCmd = ev.localCommand?.trim().toLowerCase();
+    if (meta && localCmd && localCmd === meta.command) {
+      this.consumeUnconfirmedInternalCommand(meta.command);
+    }
+    done(ev.resultText ?? '');
   }
 
   expireInternalCommand(): void {
@@ -256,29 +345,72 @@ export class ClaudeGoalRuntime {
   }
 
   private pruneStaleInternalResults(now: number): void {
-    if (this.staleInternalResults.length === 0) return;
-    this.staleInternalResults = this.staleInternalResults.filter(
-      (at) => now - at <= INTERNAL_COMMAND_STALE_GRACE_MS,
-    );
+    if (this.staleInternalResults.length > 0) {
+      this.staleInternalResults = this.staleInternalResults.filter(
+        (at) => now - at <= INTERNAL_COMMAND_STALE_GRACE_MS,
+      );
+    }
+    if (this.unconfirmedInternalCommands.length > 0) {
+      this.unconfirmedInternalCommands = this.unconfirmedInternalCommands.filter(
+        (entry) => now - entry.at <= INTERNAL_COMMAND_STALE_GRACE_MS,
+      );
+    }
   }
 
-  isStaleInternalCommandResult(ev: Pick<ClaudeDecodedResult, 'isError' | 'hasUsage' | 'numTurns'>): boolean {
-    this.pruneStaleInternalResults(Date.now());
-    if (this.staleInternalResults.length === 0) return false;
+  private noteUnconfirmedInternalCommand(command: string): void {
+    if (!command) return;
+    const now = Date.now();
+    this.pruneStaleInternalResults(now);
+    this.unconfirmedInternalCommands.push({ command, at: now });
+    while (this.unconfirmedInternalCommands.length > MAX_STALE_INTERNAL_RESULTS) {
+      this.unconfirmedInternalCommands.shift();
+    }
+  }
+
+  private hasUnconfirmedInternalCommand(command: string, now = Date.now()): boolean {
+    this.pruneStaleInternalResults(now);
+    return this.unconfirmedInternalCommands.some((entry) => entry.command === command);
+  }
+
+  private consumeUnconfirmedInternalCommand(command: string, now = Date.now()): void {
+    this.pruneStaleInternalResults(now);
+    const idx = this.unconfirmedInternalCommands.findIndex((entry) => entry.command === command);
+    if (idx >= 0) this.unconfirmedInternalCommands.splice(idx, 1);
+  }
+
+  isStaleInternalCommandResult(
+    ev: Pick<ClaudeDecodedResult, 'isError' | 'hasUsage' | 'numTurns' | 'localCommand'>,
+    activePromptSlashCommand?: string,
+  ): boolean {
+    const now = Date.now();
+    this.pruneStaleInternalResults(now);
     if (ev.isError) return false;
     if (this.host.hasCurrentTurnActivity()) return false;
     if (ev.hasUsage) return false;
-    return ev.numTurns === 0;
-  }
-  consumeStaleInternalResult(now: number): void {
-    this.pruneStaleInternalResults(now);
-    this.staleInternalResults.shift();
+    if (ev.numTurns !== 0) return false;
+    if (this.staleInternalResults.length > 0) return true;
+    const localCmd = ev.localCommand?.trim().toLowerCase();
+    if (
+      localCmd &&
+      localCmd !== activePromptSlashCommand &&
+      this.hasUnconfirmedInternalCommand(localCmd, now)
+    ) {
+      return true;
+    }
+    return false;
   }
 
-  private reconcileEffort(requested: string, resultText: string): void {
-    if (this.effortFallbacks.has(requested)) return;
+  consumeStaleInternalResult(now: number, localCommand?: string): void {
+    this.pruneStaleInternalResults(now);
+    if (this.staleInternalResults.length > 0) this.staleInternalResults.shift();
+    const localCmd = localCommand?.trim().toLowerCase();
+    if (localCmd) this.consumeUnconfirmedInternalCommand(localCmd, now);
+  }
+
+  private reconcileEffort(requested: string, resultText: string): string | undefined {
+    if (this.effortFallbacks.has(requested)) return undefined;
     const listed = parseEffortOptions(resultText);
-    if (!listed.length || listed.includes(requested)) return;
+    if (!listed.length || listed.includes(requested)) return undefined;
     const fallback = clampEffortToListed(requested, listed);
     this.effortFallbacks.add(requested);
     compatAudit.record('claude', 'rejected-method', `effort:${requested}`, { requested, listed, fallback });
@@ -296,9 +428,7 @@ export class ClaudeGoalRuntime {
             `This Claude Code version does not support effort "${requested}"; using the engine default`,
           ),
     });
-    if (fallback && fallback !== requested && this.host.hasChild() && !this.host.isDisposed()) {
-      void this.applyEffort(fallback);
-    }
+    return fallback && fallback !== requested ? fallback : undefined;
   }
 
   // ------------------------------------------------ mode / plan / context
@@ -713,6 +843,9 @@ export class ClaudeGoalRuntime {
 
   sendInternalCommand(cmd: string): Promise<void> {
     if (!this.host.hasChild() || this.host.isDisposed()) return Promise.resolve();
+    const command = parseInternalCommandName(cmd);
+    const uuid = randomUUID();
+    this.noteUnconfirmedInternalCommand(command);
     return new Promise<void>((resolve) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
@@ -723,17 +856,25 @@ export class ClaudeGoalRuntime {
           clearTimeout(timer);
           timer = undefined;
         }
-        if (this.internalCommandDone === done) this.internalCommandDone = undefined;
+        if (this.internalCommandDone === done) {
+          this.internalCommandDone = undefined;
+          this.internalCommandMeta = undefined;
+        }
         resolve();
         this.settleEngineIdleWaiters();
       };
       this.internalCommandDone = done;
+      this.internalCommandMeta = command ? { command, uuid, state: 'sent' } : undefined;
       timer = setTimeout(() => {
         this.expireInternalCommand();
         done();
       }, INTERNAL_COMMAND_TIMEOUT_MS);
       timer.unref?.();
-      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: cmd }] } });
+      this.host.send({
+        type: 'user',
+        uuid,
+        message: { role: 'user', content: [{ type: 'text', text: cmd }] },
+      });
     });
   }
 

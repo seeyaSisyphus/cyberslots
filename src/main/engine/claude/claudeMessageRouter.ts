@@ -60,10 +60,17 @@ export class ClaudeMessageRouter {
   readonly pendingTaskCreates = new Map<string, { subject: string; description?: string }>();
   readonly taskToolCalls = new Set<string>();
   turnOutputChars = 0;
+  turnHasVisibleOutput = false;
 
   constructor(private readonly host: ClaudeMessageRouterHost) {}
 
+  markVisibleOutput(): void {
+    this.turnHasVisibleOutput = true;
+  }
+
   resetOnSpawn(): void {
+    this.turnOutputChars = 0;
+    this.turnHasVisibleOutput = false;
     this.emittedToolIds.clear();
     this.subagentToolUseIds.clear();
     this.toolProgressSeen.clear();
@@ -73,8 +80,17 @@ export class ClaudeMessageRouter {
 
   resetOnTurnStart(): void {
     this.turnOutputChars = 0;
+    this.turnHasVisibleOutput = false;
     this.toolCallSeen.clear();
     this.host.toolCards.clear();
+    this.retryToolUses.clear();
+  }
+
+  /** 注入回合开始时清零本回合可见产出与输出字符计数，严禁跨回合沿用上一轮计数（保留跨回合在途工具卡登记）。 */
+  resetOnInjectedTurnStart(): void {
+    this.turnOutputChars = 0;
+    this.turnHasVisibleOutput = false;
+    this.toolCallSeen.clear();
     this.retryToolUses.clear();
   }
 
@@ -84,12 +100,20 @@ export class ClaudeMessageRouter {
     this.toolProgressSeen.clear();
   }
 
+  /** 回合终态消费完 `turnOutputChars` / `turnHasVisibleOutput` 后归零，杜绝泄漏到后续注入回合。 */
+  clearTurnOutputCountersOnFinish(): void {
+    this.turnOutputChars = 0;
+    this.turnHasVisibleOutput = false;
+  }
+
   /** `conversation_reset` 时清掉工具与任务台账；返回 reset 前是否有非空任务清单。 */
   resetOnConversationReset(clearInFlightUsage: boolean): boolean {
     if (clearInFlightUsage) {
       this.apiCallIdsByModel.clear();
       this.inFlightFrameIds.clear();
     }
+    this.turnOutputChars = 0;
+    this.turnHasVisibleOutput = false;
     this.toolCallSeen.clear();
     this.host.toolCards.clear();
     this.emittedToolIds.clear();
@@ -105,6 +129,8 @@ export class ClaudeMessageRouter {
   }
 
   dispose(): void {
+    this.turnOutputChars = 0;
+    this.turnHasVisibleOutput = false;
     this.toolCallSeen.clear();
     this.emittedToolIds.clear();
     this.subagentToolUseIds.clear();
@@ -117,7 +143,12 @@ export class ClaudeMessageRouter {
   }
 
   hasTurnActivity(): boolean {
-    return this.turnOutputChars > 0 || this.toolCallSeen.size > 0 || this.apiCallIdsByModel.size > 0;
+    return (
+      this.turnHasVisibleOutput ||
+      this.turnOutputChars > 0 ||
+      this.toolCallSeen.size > 0 ||
+      this.apiCallIdsByModel.size > 0
+    );
   }
 
   // ------------------------------------------------ tool_progress & summary
@@ -237,6 +268,7 @@ export class ClaudeMessageRouter {
         });
         this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
       } else {
+        this.turnHasVisibleOutput = true;
         this.host.emitFrame({ kind: 'text.delta', turnId, text });
       }
     } else if (ev.deltaKind === 'thinking') {
@@ -249,6 +281,7 @@ export class ClaudeMessageRouter {
         });
         this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
       } else {
+        this.turnHasVisibleOutput = true;
         this.host.emitFrame({ kind: 'thinking.delta', turnId, text });
       }
     }
@@ -349,9 +382,11 @@ export class ClaudeMessageRouter {
     if (subagentId && id) boundedSetAdd(this.subagentToolUseIds, id, MAX_SUBAGENT_TOOL_IDS);
     if (!subagentId) {
       if (block.exitPlanText) {
+        this.turnHasVisibleOutput = true;
         this.host.emitFrame({ kind: 'plan.document', turnId, text: block.exitPlanText });
       }
       if (block.todoEntries?.length) {
+        this.turnHasVisibleOutput = true;
         this.host.emitPlanUpdate(turnId, [...block.todoEntries]);
       }
     }
@@ -360,6 +395,7 @@ export class ClaudeMessageRouter {
       return;
     }
     if (!subagentId && isWorkflowToolName(name) && block.workflowInput) {
+      this.turnHasVisibleOutput = true;
       this.host.workflows.ensureWorkflowView(id, block.workflowInput.name, block.workflowInput.description);
       this.host.workflows.emitWorkflow(id);
       return;
@@ -409,6 +445,7 @@ export class ClaudeMessageRouter {
       const subCard = this.host.subagents.subagentCard(id);
       if (block.subagentType && !subCard.agentType) subCard.agentType = block.subagentType;
     }
+    this.turnHasVisibleOutput = true;
     this.host.toolCards.emitOpen({
       turnId,
       toolCallId: id,
@@ -475,6 +512,7 @@ export class ClaudeMessageRouter {
     const entries = [...this.taskEntries.entries()]
       .sort((a, b) => Number(a[0]) - Number(b[0]))
       .map(([, e]) => e);
+    if (entries.length > 0) this.turnHasVisibleOutput = true;
     this.host.emitPlanUpdate(turnId, entries);
   }
 

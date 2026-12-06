@@ -95,6 +95,7 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
       ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
       cwd: meta.cwd,
       modelId: meta.modelId,
+      effort: meta.effort,
       permissionMode: meta.permissionMode,
       planMode: meta.planMode,
       resumeSessionId,

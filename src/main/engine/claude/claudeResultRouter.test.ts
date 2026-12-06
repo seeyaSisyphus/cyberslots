@@ -193,7 +193,18 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     !(overrides?.hasResumeId ?? false),
   );
   finishTurnFn = (sr, sa, u, d) => resultRouter.finishTurn(sr, sa, u, d);
-  return { resultRouter, systemRouter, goalRuntime, subagents, events, getTurnDoneCount: () => turnDoneCount };
+  return {
+    resultRouter,
+    systemRouter,
+    messageRouter,
+    goalRuntime,
+    subagents,
+    events,
+    nextTurn: () => {
+      turnId += 1;
+    },
+    getTurnDoneCount: () => turnDoneCount,
+  };
 }
 
 describe('ClaudeResultRouter', () => {
@@ -247,5 +258,46 @@ describe('ClaudeResultRouter', () => {
     );
     expect(subagents.turnHeld).toBe(true);
     expect(getTurnDoneCount()).toBe(0);
+  });
+
+  it('emits showStats on injected turns only when the turn produced visible output and clears turnOutputChars on finish', () => {
+    const { resultRouter, messageRouter, goalRuntime, events, nextTurn } = setup({ promptActive: false, hasTurnDone: false });
+
+    // Empty injected turn (e.g. coalesced task-notification): no showStats, no fabricated usage.
+    goalRuntime.injectedTurnActive = true;
+    resultRouter.handleResult(
+      decodeResult({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 0,
+        duration_ms: 12,
+        usage: {},
+      }),
+    );
+    const emptyEnd = events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(emptyEnd?.stopReason).toBe('background');
+    expect(emptyEnd?.showStats).toBeUndefined();
+    expect(emptyEnd?.usage).toBeUndefined();
+
+    // Visible injected turn: showStats=true, and turnOutputChars resets after finish.
+    nextTurn();
+    goalRuntime.injectedTurnActive = true;
+    messageRouter.turnOutputChars = 120;
+    messageRouter.markVisibleOutput();
+    resultRouter.handleResult(
+      decodeResult({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 1,
+        duration_ms: 900,
+        usage: { input_tokens: 300, output_tokens: 30 },
+      }),
+    );
+    const endedList = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(endedList[1]?.showStats).toBe(true);
+    expect(messageRouter.turnOutputChars).toBe(0);
+    expect(messageRouter.turnHasVisibleOutput).toBe(false);
   });
 });

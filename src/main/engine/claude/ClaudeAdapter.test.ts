@@ -552,6 +552,10 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     // 空闲期 init = 注入回合开始（task_notification 驱动的引擎自发迷你回合）。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'm' }));
     expect(events.some((e) => e.type === 'turn.started' && e.turnId === 2)).toBe(true);
+    // 契约 575：注入回合须有本回合可见产出（正文/思考/新工具卡/计划/交互卡）才发 showStats=true。
+    as.handleLine(
+      line({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '后台任务已完成' } } }),
+    );
     // 注入回合期间发 prompt 会等待注入回合结束；下面也直接测 result 收尾。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
     const ended = turnEnded(events);
@@ -560,6 +564,74 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     expect(ended[1]!.stopReason).toBe('background');
     expect(ended[1]!.backgroundKind).toBe('task');
     expect(ended[1]!.showStats).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('★ 契约 575：连续排空的无可见产出注入回合不发 showStats 且不泄漏上轮 turnOutputChars（防 0.03s/0.01s/0.008s 幽灵行）', async () => {
+    const h = makeTurnHarness();
+    const { adapter, as, events } = h;
+    // 第 1 轮：有正文输出（累加 turnOutputChars），最后 502 报错结束。
+    const turn = await h.startTurn('继续任务');
+    as.handleLine(
+      line({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'A'.repeat(204) } },
+      }),
+    );
+    as.handleLine(line({ type: 'result', subtype: 'error_max_turns', is_error: true, result: 'API Error: 502', duration_ms: 5_000 }));
+    await turn.promise;
+
+    // Claude 排空 4 条队列中的 task-notification（每条只发 init + 空 result，无正文/思考/工具）：
+    for (const ms of [26, 12, 10, 8]) {
+      as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'minimax/MiniMax-M4[1M]' }));
+      as.handleLine(
+        line({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          num_turns: 0,
+          duration_ms: ms,
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        }),
+      );
+    }
+
+    // 第 5 条注入回合报错但无任何可见产出：同样不得发 showStats，也不得凭残留 turnOutputChars 伪造 approx usage。
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'minimax/MiniMax-M4[1M]' }));
+    as.handleLine(line({ type: 'result', subtype: 'error', is_error: true, result: 'API Error: 502', duration_ms: 383_972 }));
+
+    // 第 6 条注入回合真正产生思考+正文：必须正常带 showStats=true 呈现统计行。
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1', model: 'minimax/MiniMax-M4[1M]' }));
+    as.handleLine(
+      line({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '已汇总 5 个后台任务结果' } } }),
+    );
+    as.handleLine(
+      line({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 1,
+        duration_ms: 4_200,
+        usage: { input_tokens: 1_200, output_tokens: 80 },
+      }),
+    );
+
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(7);
+    // 4 个空合并注入回合（turn 2..5）：不得带 showStats，且不得伪造 approx usage。
+    for (const ev of ended.slice(1, 5)) {
+      expect(ev.stopReason).toBe('background');
+      expect(ev.showStats).toBeUndefined();
+      expect(ev.usage).toBeUndefined();
+    }
+    // 空报错注入回合（turn 6）：不得带 showStats，也不得伪造 approx usage。
+    expect(ended[5]!.stopReason).toBe('error');
+    expect(ended[5]!.showStats).toBeUndefined();
+    expect(ended[5]!.usage).toBeUndefined();
+    // 真正产出正文的注入回合（turn 7）：必须带 showStats=true。
+    expect(ended[6]!.stopReason).toBe('background');
+    expect(ended[6]!.showStats).toBe(true);
+    expect(ended[6]!.usage?.outputTokens).toBe(80);
     await adapter.dispose();
   });
 
@@ -4042,6 +4114,173 @@ describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点�
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('★ 内部 /effort 排在 resume 残留 task-notification 之后（queued）：前序 result 不得抢兑现，杜绝 0.02s 假回合', async () => {
+    const h = makeTurnHarness({ effort: 'high', resumeSessionId: 'resume-old' });
+    await h.session.start();
+    const p = h.adapter.prompt('继续处理中断的任务，从上次中断处接着完成。', undefined, 'max');
+    await Promise.resolve();
+    const effortReq = h.written.find((w) => w.type === 'user');
+    const effortUuid = String(effortReq?.uuid ?? '');
+    expect(effortUuid).toBeTruthy();
+
+    // CLI 正在排空 resume 残留的 task-notification，先回告 /effort 处于 queued。
+    h.as.handleLine(line({ type: 'command_lifecycle', command_uuid: effortUuid, state: 'queued', session_id: 'resume-old' }));
+    // 前序 task-notification 结束发出 result（无 local_command）：不得抢先兑现 /effort。
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 0,
+      duration_ms: 12,
+      result: 'No response requested.',
+      usage: {},
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+    // 用户正文此时尚未写出到 stdin，也未产出任何幽灵 turn.ended。
+    expect(h.rawWrites.some((w) => w.includes('继续处理中断的任务'))).toBe(false);
+    expect(turnEnded(h.events)).toHaveLength(0);
+
+    // 接着 CLI 开始并完成真正的 /effort max。
+    h.as.handleLine(line({ type: 'command_lifecycle', command_uuid: effortUuid, state: 'started', session_id: 'resume-old' }));
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      local_command: 'effort',
+      num_turns: 0,
+      duration_ms: 15,
+      result: 'Set effort level to max (this session only)',
+      usage: {},
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 此时用户正文才真正写出，且无 15ms 幽灵 turn.ended。
+    expect(h.rawWrites.some((w) => w.includes('继续处理中断的任务'))).toBe(true);
+    expect(turnEnded(h.events)).toHaveLength(0);
+
+    // 用户真实回合完成。
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '继续执行中' } } }));
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 62_000,
+      usage: { input_tokens: 1_000, output_tokens: 120 },
+    }));
+    await p;
+    const ended = turnEnded(h.events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.durationMs).toBe(62_000);
+    await h.adapter.dispose();
+  });
+
+  it('★ 无 command_lifecycle 时：前序非 local_command 抢先放行后，迟到的 local_command:"effort" 仍被精准吞掉（用户手输 /effort 不受影响）', async () => {
+    const h = makeTurnHarness({ effort: 'high' });
+    await h.session.start();
+    const p = h.adapter.prompt('普通提问正文', undefined, 'max');
+    await Promise.resolve();
+
+    // 模拟旧通道/竞态下某条不带 local_command 的空 result 抢先兑现了 /effort（不触发超时）。
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 0, usage: {} }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.rawWrites.some((w) => w.includes('普通提问正文'))).toBe(true);
+
+    // 真正的 /effort result（带 local_command:'effort', 15ms）在普通提问零活动期到达 → 必须被吞掉！
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      local_command: 'effort',
+      num_turns: 0,
+      duration_ms: 15,
+      result: 'Set effort level to max',
+      usage: {},
+    }));
+    expect(turnEnded(h.events)).toHaveLength(0);
+
+    // 普通提问真实完成。
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 3_200,
+      usage: { input_tokens: 500, output_tokens: 40 },
+    }));
+    await p;
+    expect(turnEnded(h.events)).toHaveLength(1);
+    expect(turnEnded(h.events)[0]!.durationMs).toBe(3_200);
+
+    // 用户显式手输 /effort low：activePromptSlashCommand === 'effort'，不得被误吞。
+    const manual = h.adapter.prompt('/effort low');
+    await Promise.resolve();
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      local_command: 'effort',
+      num_turns: 0,
+      duration_ms: 9,
+      result: 'Set effort level to low',
+      usage: {},
+    }));
+    await manual;
+    expect(turnEnded(h.events)).toHaveLength(2);
+    await h.adapter.dispose();
+  });
+
+  it('★ reconcileEffort 回落档串行等待完成，不与后续用户正文竞态', async () => {
+    const h = makeTurnHarness({ effort: 'high' });
+    await h.session.start();
+    const p = h.adapter.prompt('用户正文', undefined, 'xhigh');
+    await Promise.resolve();
+    expect(h.rawWrites.some((w) => w.includes('/effort xhigh'))).toBe(true);
+
+    // 引擎拒绝 xhigh，要求回落到 high。
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      local_command: 'effort',
+      num_turns: 0,
+      duration_ms: 10,
+      result: 'Invalid argument: xhigh. Valid options are: low|medium|high|max',
+      usage: {},
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 必须先发回落 /effort high，且此时用户正文尚未抢跑写出。
+    expect(h.rawWrites.some((w) => w.includes('/effort high'))).toBe(true);
+    expect(h.rawWrites.some((w) => w.includes('用户正文'))).toBe(false);
+
+    // 回落 /effort high 完成后，才写出用户正文。
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      local_command: 'effort',
+      num_turns: 0,
+      duration_ms: 8,
+      result: 'Set effort level to high',
+      usage: {},
+    }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.rawWrites.some((w) => w.includes('用户正文'))).toBe(true);
+    expect(turnEnded(h.events)).toHaveLength(0);
+
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, duration_ms: 1_500, usage: { input_tokens: 100, output_tokens: 20 } }));
+    await p;
+    expect(turnEnded(h.events)).toHaveLength(1);
+    expect(turnEnded(h.events)[0]!.durationMs).toBe(1_500);
+    await h.adapter.dispose();
   });
 });
 

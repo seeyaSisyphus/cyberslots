@@ -62,6 +62,7 @@ export interface ClaudeControlPlaneHost {
   pauseTurnWatchdog: () => void;
   resumeTurnWatchdog: () => void;
   onGoalProposalApproved: () => void;
+  onVisibleOutput?: () => void;
   /** K6 单一权威账（`pipeline.question`）：提问流只做映射，不再持有第二份账。 */
   questionKernel: QuestionKernelController;
   /** K8 唯一权威账（`pipeline.steer`）：在途 steer、确认幂等与撤回竞态归口。 */
@@ -372,6 +373,7 @@ export class ClaudeControlPlane {
       { optionId: 'allow_once', name: L('允许', 'Allow'), kind: 'allow_once' },
       { optionId: 'reject_once', name: L('拒绝', 'Reject'), kind: 'reject_once' },
     ];
+    this.host.onVisibleOutput?.();
     this.host.kernel.applyIntent({
       kind: 'permission.request',
       turnId: this.host.getTurnId(),
@@ -444,6 +446,7 @@ export class ClaudeControlPlane {
     const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
       .filter(Boolean)
       .join('\n');
+    this.host.onVisibleOutput?.();
     this.host.emitQuestionCard({
       turnId,
       requestId,

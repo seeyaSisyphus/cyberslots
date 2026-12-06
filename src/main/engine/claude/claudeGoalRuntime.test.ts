@@ -106,4 +106,91 @@ describe('ClaudeGoalRuntime', () => {
     expect(runtime.isStaleInternalCommandResult({ isError: false, numTurns: 0, hasUsage: false })).toBe(true);
     expect(runtime.isStaleInternalCommandResult({ isError: false, numTurns: 1, hasUsage: true })).toBe(false);
   });
+
+  it('correlates internal /effort via uuid + command_lifecycle and rejects intervening results', async () => {
+    const { runtime, sent } = setup();
+    const effortP = runtime.applyEffort('max');
+    const req = sent.at(-1);
+    const uuid = String(req?.uuid ?? '');
+    expect(uuid).toBeTruthy();
+    expect(runtime.internalCommandMeta).toEqual({ command: 'effort', uuid, state: 'sent' });
+
+    // Intervening "No response requested." is rejected even before queued lifecycle arrives.
+    expect(
+      runtime.matchesPendingInternalCommandResult({
+        isError: false,
+        hasUsage: false,
+        numTurns: 0,
+        resultText: 'No response requested.',
+      }),
+    ).toBe(false);
+
+    // Queued lifecycle blocks any non-matching result until started.
+    expect(runtime.handleInternalCommandLifecycle({ commandUuid: uuid, state: 'queued' })).toBe(true);
+    expect(
+      runtime.matchesPendingInternalCommandResult({
+        isError: false,
+        hasUsage: false,
+        numTurns: 0,
+        resultText: '',
+      }),
+    ).toBe(false);
+    // Different local_command is rejected.
+    expect(
+      runtime.matchesPendingInternalCommandResult({
+        isError: false,
+        hasUsage: false,
+        numTurns: 0,
+        localCommand: 'compact',
+        resultText: '',
+      }),
+    ).toBe(false);
+
+    // Matching local_command:'effort' after started resolves cleanly.
+    expect(runtime.handleInternalCommandLifecycle({ commandUuid: uuid, state: 'started' })).toBe(true);
+    const effortEv = {
+      isError: false,
+      hasUsage: false,
+      numTurns: 0,
+      localCommand: 'effort',
+      resultText: 'Set effort level to max',
+    };
+    expect(runtime.matchesPendingInternalCommandResult(effortEv)).toBe(true);
+    runtime.consumePendingInternalCommandResult(effortEv);
+    await effortP;
+    expect(runtime.internalCommandDone).toBeUndefined();
+    expect(runtime.internalCommandMeta).toBeUndefined();
+  });
+
+  it('sanitizes initial effort so invalid values never enter spawn args', () => {
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'sess-2',
+      engine: 'claude',
+      emit: () => {},
+      toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
+    });
+    const host = {
+      emitFrame: (f: Parameters<typeof kernel.applyIntent>[0]) => kernel.applyIntent(f),
+      emitGoalUpdate: () => {},
+      emitUsageUpdate: () => {},
+      hasChild: () => false,
+      send: () => true,
+      sendInterrupt: () => {},
+      captureSession: () => {},
+      getTurnId: () => 0,
+      isDisposed: () => false,
+      isPromptActive: () => false,
+      getResetPendingOldSessionId: () => undefined,
+      isResumingSpawn: () => false,
+      hasCurrentTurnActivity: () => false,
+      clearCancelRequested: () => {},
+    };
+    const invalid = new ClaudeGoalRuntime(host, { effort: 'ultra', mode: 'default', plan: false });
+    expect(invalid.effort).toBeUndefined();
+    expect(invalid.appliedEffort).toBeUndefined();
+
+    const valid = new ClaudeGoalRuntime(host, { effort: ' max ', mode: 'default', plan: false });
+    expect(valid.effort).toBe('max');
+    expect(valid.appliedEffort).toBe('max');
+  });
 });

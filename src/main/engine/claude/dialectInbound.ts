@@ -258,6 +258,7 @@ export interface ClaudeDecodedResult {
   readonly sessionId?: string;
   readonly isError: boolean;
   readonly subtype: string;
+  readonly localCommand?: string;
   readonly resultText?: string;
   readonly errorText?: string;
   readonly terminalReason?: string;
@@ -981,6 +982,7 @@ export function decodeClaudeInboundObject(
         sessionId,
         isError: ev.is_error === true,
         subtype: String(ev.subtype ?? ''),
+        localCommand: str(ev.local_command),
         resultText: ev.result == null ? undefined : String(ev.result),
         errorText: ev.error == null ? undefined : String(ev.error),
         terminalReason,
