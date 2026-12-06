@@ -1823,6 +1823,152 @@
       "certificationState": "probation"
     },
     {
+      "engine": "pi",
+      "version": "1.8.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "4db31b8d04c679d2987b65cd5a2413516ba6daafe46a47843e59507971d0f36c",
+      "recordedAt": "2026-12-05T12:30:51.451Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: Class-C 终审 pi 1.7.0→1.8.0 的 11 场景 staging expected：compact 判定 CLEAN；其余 10 个场景逐条核对，全部是内容与时序非不变量，卡片、提问、审批与子代理外观零变化。basic-turn 与 capability-probe 的 $[5].usage 新增 cachedInputTokens 源于本轮 in:rpc:message_end 的 $.message.usage.cacheRead 大于 0，适配器只在 cacheRead 大于 0 时投影该可选字段，用户可见后果仅用量卡多一栏缓存命中；cancel 只有 $[3].apiDurationMs 变化，取消终态仍为 turn.ended 且 cancelled；edit 的 96 处与 skill-prompt 的 46 处是事件数组按序比对产生的错位（分别为 length 20→19 与 16→15），两侧 wire 帧型清单逐项相同，edit 的 message_update 由 126 变 150、skill-prompt 由 96 变 44 只是模型 text/thinking delta 块数不同，tool_execution_start/end 与 turn_start/end 计数完全一致；question 与 question-free-text 只有 requestId 随机值与 used/apiDurationMs 变化，permission.request 与 resolved 卡片形态不变；resume 只有 $[4].used 与 $[5].apiDurationMs，两段式续接帧与 resumeSessionId 一致且无 system.notice；shell 只有 toolCallId 随机值与 used/apiDurationMs，bash 卡仍 completed；steer 只有 used 与 apiDurationMs，out:rpc:steer 仍为单帧，关键事件顺序与 turn_id 关联未变且无 steer.confirmed。接受 REVIEW。"
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "8cf0ce17f8a87b7ba4f1a84c2afa2242f82a35cdafbd82136ab3659e5d9d968f"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T12:39:06.389Z",
+        "reason": "S1b-Delta 已按 v1.7.0..v1.8.0 源码 diff 与官方 Changelog 逐项核查：pi 的 19 个 unsupported 面（goal、goalLiveEdit、goalState、steerCancel、swarm、swarmState、tower、towerState、subagentRoles、subagentCards、subagentCardFields、builtinAgentSwitches、builtinAgentTakeovers、nativeInject、nativeDocumentAttach、modelDocDetection、planStream、backgroundLedger、contextLostSignal）与 1 个 emulated 面 steerAck 在 1.8.0 全部无解锁，packages/coding-agent/src/modes/rpc 下 jsonl.ts、rpc-client.ts、rpc-mode.ts、rpc-types.ts 四个文件逐字节相同，新增行里没有任何 plan、subagent 派发、steer 单条撤回或 permission 面；唯一协议相邻改动是 MCP 配置改走 published mcp.schema.json 校验，已用真机探针确认 pi.registerMcpServer 仍接受本程序 exposure 为 direct 加 timeout 的形状并真实完成 initialize 与 tools/list。S1b-Reality 跑 engine-capability-evidence --check：subagent.stats 的 totalTokens、totalDurationMs、totalToolUseCount 仍 not-applicable，contradiction 为 0、regressions 为 0、sideChannelErrors 为 0；thinkingTier 仍由 capability-probe 覆盖且本轮 set_thinking_level 帧与基线一致。结论：全部维持现状，无需转 engine-onboard。",
+        "triggerLevel": "recommended",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 9,
+          "unsupportedSubagentStats": 3,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 4,
+          "total": 44
+        }
+      }
+    },
+    {
+      "engine": "codex",
+      "version": "0.174.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "afae5259a265a8a4456dbe9dca7d8fee4a237115949f61d3babc45df109be326",
+      "recordedAt": "2026-12-05T12:29:24.517Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐条核对 codex 0.173.0→0.174.0 的 protocol:diff 与 13 场景真机 wire diff（unclassifiedFrames 为空、sideChannelDiff 无变化）：唯一结构差异是 compact 场景 in:proc:warning 的 $.params.threadId 由 null|string 收敛为 string —— 0.173.0 基线在 turn/start 响应后多出 1 条 threadId 为 null 的连接级 warning（脱敏 152 字符），0.174.0 两次录制（run1 与 repeat-2，方差 0）均未复现；上游 app-server 的 warning 发射路径（bespoke_event_handling.rs 的 EventMsg::Warning 到 WarningNotification、extensions.rs 的 send_thread_warning）在 rust-v0.173.0 到 rust-v0.174.0 之间无 diff，判定为录制环境条件性 warning 而非协议变更；本端 dialect/inbound.ts 的 warning 分支只读 summary/details/path，不消费 threadId，行为零变化。 (compact:1)",
+        "accepted-review: 已审阅 13 场景 staging expected diff 与真实 CodexAdapter 回放（全部 drive=ok、0 违例）：cancel 为 CLEAN；approval、basic-turn、compact、edit、plan、question、question-multi、resume、shell、shell-error、steer、subagent 的变更只有两类根因 —— (1) startup warning 落点位移：approval、basic-turn、compact、shell、shell-error、steer、subagent 的 system.notice 由 events[2] 移到 turn.started 之后，因 0.174.0 录制里该 in:proc:warning 帧落在客户端 turn/start 写出之后，属 I/O 时序而非语义变化（compact 同时由 2 条 system.notice 降为 1 条，对应未复现的 threadId 为 null warning）；(2) 模型产出方差：basic-turn、question-multi、shell-error、subagent 的 thinking.delta 条数减少，messages 与 remoteMessages 的脱敏正文长度、usage.used 计数波动，question 的引擎选项由 2 个变 3 个（合成 skip 选项仍在末位且 kind 为 reject_once）、question-multi 第二问选项长度变化。语义不变量全部保持：permission.request 与 permission.resolved 成对、tool.upsert 的 commandExecution/fileChange/compact 状态机、steer.confirmed、goal.update、plan 的 modes.update(planMode)、turn.ended.usage.byModel、subagent 的 model/modelSource/stats.totalTokens、question 的 canBack/multiSelect 均正常。"
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "24331494138defb09a69c36c19af027a2ffa4b58472becb69afe2c562dcdda68"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T12:40:07.573Z",
+        "reason": "已按 S1b-Delta（rust-v0.173.0 到 rust-v0.174.0 源码 diff 与 protocol:diff）与 S1b-Reality（engine-capability-evidence --check 与 --capability-audit 共 27 项）复查：protocol:diff 仅新增 account/voiceSettings/read 与 account/voiceSettings/write 两个 experimental 客户端请求，ServerNotification 与 ServerRequest 方法集、ThreadItemPayload 变体零变化；新增字段 promptWellbeingResults、mcpServerStatus durationMs、imageMetadata、supportedResultFormat、thread/delete savedSideChatIds、guardianReview toolCall 与 rootEvidence 本端均不消费。steerCancel、swarm、tower、builtinAgentSwitches、builtinAgentTakeovers、nativeSlashCommand、commandCatalog、nativeInject、nativeDocumentAttach、contextWindowPush、swarmState、towerState、thinkingTier、contextLostSignal 维持 unsupported，fork 仍为 emulated 惰性分叉；subagent.stats 的 totalTokens 仍 proven，codex.totalDurationMs 与 codex.totalToolUseCount 仍为 client-not-connected deferred；核心侧新增 stop_agent（multi-agent V3 跑在 V2 runtime，wire multiAgentVersion 值域未变）与 /compact 拒绝前置校验（走既有 warning/error 通道）不构成能力解锁，暂不转 engine-onboard。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 2,
+          "deferredSubagentStats": 2,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 0,
+          "total": 27
+        }
+      }
+    },
+    {
+      "engine": "kimi",
+      "version": "2.9.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "388edd154e7ebb1a065e1a8d90ef98b4c553df1a8f14e076749fc5c1294f7389",
+      "recordedAt": "2026-12-05T12:15:46.407Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: kimi-code 2.8.1→2.9.0 的 wire 结构变化逐帧核对后只有三处、全部纯加性：(1) 全部 14 个场景 approval background basic-turn cancel compact edit plan question question-multi resume shell shell-error steer subagent 新增入站广播帧 in:ws:config（type/config/warnings/event_created_at），来自上游「连接时重放配置警告」；本端 KAP_GLOBAL_EVENT_CATALOG 已把 config 登记为 handled，onGlobalEvent 对带 warnings 且无 changedFields 的帧按 no-op 处理（kapWsClient.test.ts 已锚定不触发目录/skills/status 全量刷新），不产生卡片或用户可见变化。(2) in:ws:agent 新增 $.profile_revision（agentState 画像修订号），agent 帧在本端是 ignored 信封、无消费点。(3) in:ws:session 新增 $.session.environment_cwd，本端不读该字段。censusDiff.unclassifiedFrames 为空。 (basic-turn:209, edit:209, question:209, question-multi:209, cancel:209, approval:209, shell:209, shell-error:209, subagent:209, plan:209, resume:210, compact:209, background:209, steer:209)",
+        "accepted-review: 已逐场景审阅 staging expected diff（14 个场景全部 SEMANTIC_CHANGED）：approval background basic-turn cancel compact edit plan question question-multi resume shell shell-error steer subagent 的 wire.recorded/wire.replayed.wsIn 均只多出 config 键（即 2.9.0 连接期配置警告重放帧，本端 no-op，用户可见面无变化）；其余差异全部是模型侧非确定性：usage token 数与文本长度、item.delta 条数，以及 edit shell-error subagent question-multi resume 因模型多产出一段 reasoning item 造成的 events 序号位移（shell-error 的 repeat-2 复录与基线同形、仅 run1 多一段，证明是同版本内方差而非协议变化）、question 的 optionIds 由 4 变 3（AskUserQuestion 工具 schema 与模型 id deepseek/deepseek-flash 均未变，选项数由模型自选，2–4 个皆合法）。无新增或丢失的工具卡、提问卡、审批卡、子代理卡，无 stopReason 与后台台账语义变化。"
+      ],
+      "revision": {
+        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
+        "dirty": true,
+        "filesSha256": "85624ecebf68356079ba60f9bd0e3bcf558dc40c8659731063fdc66e161e5a23"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-05T12:33:37.316Z",
+        "reason": "S1b-Delta（@moonshot-ai/kimi-code@2.8.1..2.9.0 源码与协议产物 diff）+ S1b-Reality（engine-capability-evidence --check 与 doctor --capability-audit）结论：本次新增触发信号仅为新增帧类型 config（连接期配置警告重放），另有 ui_preferences 广播、会话级 worktree 与 /meta 实验特性元数据等纯加性面；既有能力位无一被解锁：steerCancel（仍无按消息 id 撤销端点）、thinkingTier（仍无 thinking.update 发射点）、contextLostSignal、nativeInject、nativeSkillPrompt、builtinAgentSwitches、builtinAgentTakeovers、modelDocDetection、contextWindowPush 的 unsupported 理由经 tag diff 复核仍属实；subagentRoles 与 commandCatalog 仍为 emulated；subagent.stats 的 totalDurationMs 仍是 client-not-connected 延迟债（KAP 子代理 turn.ended.turn.duration_ms 已在 wire，本端未映射），本次不接入、维持 deferred。已解锁但本期暂缓接入并按真实机制留证：config.warnings 用户可见诊断、agentState.missing_model、kimi 会话级 worktree（与本端自有隔离工作区重叠）、WaitFor 工具改为按 surface 的 experimental 门控（本端不依赖回合内等待，background 场景仍为两回合自发续跑）。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 10,
+          "emulatedFaces": 2,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 1,
+          "deferredSubagentStats": 1,
+          "waivedParityFaces": 6,
+          "unrecordableScenarios": 0,
+          "total": 21
+        }
+      }
+    },
+    {
       "engine": "omp",
       "version": "19.4.4",
       "scenarios": [
@@ -1925,55 +2071,30 @@
       }
     },
     {
-      "engine": "codex",
-      "version": "0.174.0",
+      "engine": "pi",
+      "version": "1.8.0",
       "scenarios": [
-        "approval",
         "basic-turn",
         "cancel",
-        "compact",
         "edit",
-        "plan",
-        "question",
-        "question-multi",
         "resume",
         "shell",
-        "shell-error",
-        "steer",
-        "subagent"
+        "steer"
       ],
-      "evidenceSha256": "afae5259a265a8a4456dbe9dca7d8fee4a237115949f61d3babc45df109be326",
-      "recordedAt": "2026-12-05T12:29:24.517Z",
+      "evidenceSha256": "4db31b8d04c679d2987b65cd5a2413516ba6daafe46a47843e59507971d0f36c",
+      "recordedAt": "2026-12-05T12:30:51.451Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
-      "anomalies": [
-        "accepted-structural-change: 已逐条核对 codex 0.173.0→0.174.0 的 protocol:diff 与 13 场景真机 wire diff（unclassifiedFrames 为空、sideChannelDiff 无变化）：唯一结构差异是 compact 场景 in:proc:warning 的 $.params.threadId 由 null|string 收敛为 string —— 0.173.0 基线在 turn/start 响应后多出 1 条 threadId 为 null 的连接级 warning（脱敏 152 字符），0.174.0 两次录制（run1 与 repeat-2，方差 0）均未复现；上游 app-server 的 warning 发射路径（bespoke_event_handling.rs 的 EventMsg::Warning 到 WarningNotification、extensions.rs 的 send_thread_warning）在 rust-v0.173.0 到 rust-v0.174.0 之间无 diff，判定为录制环境条件性 warning 而非协议变更；本端 dialect/inbound.ts 的 warning 分支只读 summary/details/path，不消费 threadId，行为零变化。 (compact:1)",
-        "accepted-review: 已审阅 13 场景 staging expected diff 与真实 CodexAdapter 回放（全部 drive=ok、0 违例）：cancel 为 CLEAN；approval、basic-turn、compact、edit、plan、question、question-multi、resume、shell、shell-error、steer、subagent 的变更只有两类根因 —— (1) startup warning 落点位移：approval、basic-turn、compact、shell、shell-error、steer、subagent 的 system.notice 由 events[2] 移到 turn.started 之后，因 0.174.0 录制里该 in:proc:warning 帧落在客户端 turn/start 写出之后，属 I/O 时序而非语义变化（compact 同时由 2 条 system.notice 降为 1 条，对应未复现的 threadId 为 null warning）；(2) 模型产出方差：basic-turn、question-multi、shell-error、subagent 的 thinking.delta 条数减少，messages 与 remoteMessages 的脱敏正文长度、usage.used 计数波动，question 的引擎选项由 2 个变 3 个（合成 skip 选项仍在末位且 kind 为 reject_once）、question-multi 第二问选项长度变化。语义不变量全部保持：permission.request 与 permission.resolved 成对、tool.upsert 的 commandExecution/fileChange/compact 状态机、steer.confirmed、goal.update、plan 的 modes.update(planMode)、turn.ended.usage.byModel、subagent 的 model/modelSource/stats.totalTokens、question 的 canBack/multiSelect 均正常。"
-      ],
+      "anomalies": [],
       "revision": {
         "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
         "dirty": true,
-        "filesSha256": "24331494138defb09a69c36c19af027a2ffa4b58472becb69afe2c562dcdda68"
+        "filesSha256": "e7e9f022be2d22d760962c13962917777606f05ef2836a899de76373fcc6377a"
       },
-      "rollbackCompatible": true,
-      "wireCompatible": false,
-      "evidenceStatus": "superseded",
-      "certificationState": "probation",
-      "capabilityAudit": {
-        "auditedAt": "2026-12-05T12:40:07.573Z",
-        "reason": "已按 S1b-Delta（rust-v0.173.0 到 rust-v0.174.0 源码 diff 与 protocol:diff）与 S1b-Reality（engine-capability-evidence --check 与 --capability-audit 共 27 项）复查：protocol:diff 仅新增 account/voiceSettings/read 与 account/voiceSettings/write 两个 experimental 客户端请求，ServerNotification 与 ServerRequest 方法集、ThreadItemPayload 变体零变化；新增字段 promptWellbeingResults、mcpServerStatus durationMs、imageMetadata、supportedResultFormat、thread/delete savedSideChatIds、guardianReview toolCall 与 rootEvidence 本端均不消费。steerCancel、swarm、tower、builtinAgentSwitches、builtinAgentTakeovers、nativeSlashCommand、commandCatalog、nativeInject、nativeDocumentAttach、contextWindowPush、swarmState、towerState、thinkingTier、contextLostSignal 维持 unsupported，fork 仍为 emulated 惰性分叉；subagent.stats 的 totalTokens 仍 proven，codex.totalDurationMs 与 codex.totalToolUseCount 仍为 client-not-connected deferred；核心侧新增 stop_agent（multi-agent V3 跑在 V2 runtime，wire multiAgentVersion 值域未变）与 /compact 拒绝前置校验（走既有 warning/error 通道）不构成能力解锁，暂不转 engine-onboard。",
-        "triggerLevel": "required",
-        "counts": {
-          "unsupportedFaces": 14,
-          "emulatedFaces": 1,
-          "unsupportedSubagentFields": 2,
-          "unsupportedSubagentStats": 2,
-          "deferredSubagentStats": 2,
-          "waivedParityFaces": 8,
-          "unrecordableScenarios": 0,
-          "total": 27
-        }
-      }
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     },
     {
       "engine": "codex",
@@ -2007,127 +2128,6 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
-    },
-    {
-      "engine": "pi",
-      "version": "1.8.0",
-      "scenarios": [
-        "basic-turn",
-        "cancel",
-        "edit",
-        "resume",
-        "shell",
-        "steer"
-      ],
-      "evidenceSha256": "4db31b8d04c679d2987b65cd5a2413516ba6daafe46a47843e59507971d0f36c",
-      "recordedAt": "2026-12-05T12:30:51.451Z",
-      "engineVersionSource": "probe",
-      "sanitizerPolicy": "wire-sanitize-v2",
-      "anomalies": [
-        "accepted-review: Class-C 终审 pi 1.7.0→1.8.0 的 11 场景 staging expected：compact 判定 CLEAN；其余 10 个场景逐条核对，全部是内容与时序非不变量，卡片、提问、审批与子代理外观零变化。basic-turn 与 capability-probe 的 $[5].usage 新增 cachedInputTokens 源于本轮 in:rpc:message_end 的 $.message.usage.cacheRead 大于 0，适配器只在 cacheRead 大于 0 时投影该可选字段，用户可见后果仅用量卡多一栏缓存命中；cancel 只有 $[3].apiDurationMs 变化，取消终态仍为 turn.ended 且 cancelled；edit 的 96 处与 skill-prompt 的 46 处是事件数组按序比对产生的错位（分别为 length 20→19 与 16→15），两侧 wire 帧型清单逐项相同，edit 的 message_update 由 126 变 150、skill-prompt 由 96 变 44 只是模型 text/thinking delta 块数不同，tool_execution_start/end 与 turn_start/end 计数完全一致；question 与 question-free-text 只有 requestId 随机值与 used/apiDurationMs 变化，permission.request 与 resolved 卡片形态不变；resume 只有 $[4].used 与 $[5].apiDurationMs，两段式续接帧与 resumeSessionId 一致且无 system.notice；shell 只有 toolCallId 随机值与 used/apiDurationMs，bash 卡仍 completed；steer 只有 used 与 apiDurationMs，out:rpc:steer 仍为单帧，关键事件顺序与 turn_id 关联未变且无 steer.confirmed。接受 REVIEW。"
-      ],
-      "revision": {
-        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
-        "dirty": true,
-        "filesSha256": "8cf0ce17f8a87b7ba4f1a84c2afa2242f82a35cdafbd82136ab3659e5d9d968f"
-      },
-      "rollbackCompatible": false,
-      "wireCompatible": true,
-      "evidenceStatus": "superseded",
-      "certificationState": "probation",
-      "capabilityAudit": {
-        "auditedAt": "2026-12-05T12:39:06.389Z",
-        "reason": "S1b-Delta 已按 v1.7.0..v1.8.0 源码 diff 与官方 Changelog 逐项核查：pi 的 19 个 unsupported 面（goal、goalLiveEdit、goalState、steerCancel、swarm、swarmState、tower、towerState、subagentRoles、subagentCards、subagentCardFields、builtinAgentSwitches、builtinAgentTakeovers、nativeInject、nativeDocumentAttach、modelDocDetection、planStream、backgroundLedger、contextLostSignal）与 1 个 emulated 面 steerAck 在 1.8.0 全部无解锁，packages/coding-agent/src/modes/rpc 下 jsonl.ts、rpc-client.ts、rpc-mode.ts、rpc-types.ts 四个文件逐字节相同，新增行里没有任何 plan、subagent 派发、steer 单条撤回或 permission 面；唯一协议相邻改动是 MCP 配置改走 published mcp.schema.json 校验，已用真机探针确认 pi.registerMcpServer 仍接受本程序 exposure 为 direct 加 timeout 的形状并真实完成 initialize 与 tools/list。S1b-Reality 跑 engine-capability-evidence --check：subagent.stats 的 totalTokens、totalDurationMs、totalToolUseCount 仍 not-applicable，contradiction 为 0、regressions 为 0、sideChannelErrors 为 0；thinkingTier 仍由 capability-probe 覆盖且本轮 set_thinking_level 帧与基线一致。结论：全部维持现状，无需转 engine-onboard。",
-        "triggerLevel": "recommended",
-        "counts": {
-          "unsupportedFaces": 19,
-          "emulatedFaces": 1,
-          "unsupportedSubagentFields": 9,
-          "unsupportedSubagentStats": 3,
-          "deferredSubagentStats": 0,
-          "waivedParityFaces": 8,
-          "unrecordableScenarios": 4,
-          "total": 44
-        }
-      }
-    },
-    {
-      "engine": "pi",
-      "version": "1.8.0",
-      "scenarios": [
-        "basic-turn",
-        "cancel",
-        "edit",
-        "resume",
-        "shell",
-        "steer"
-      ],
-      "evidenceSha256": "4db31b8d04c679d2987b65cd5a2413516ba6daafe46a47843e59507971d0f36c",
-      "recordedAt": "2026-12-05T12:30:51.451Z",
-      "engineVersionSource": "probe",
-      "sanitizerPolicy": "wire-sanitize-v2",
-      "anomalies": [],
-      "revision": {
-        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
-        "dirty": true,
-        "filesSha256": "e7e9f022be2d22d760962c13962917777606f05ef2836a899de76373fcc6377a"
-      },
-      "rollbackCompatible": false,
-      "wireCompatible": true,
-      "evidenceStatus": "live",
-      "certificationState": "certified"
-    },
-    {
-      "engine": "kimi",
-      "version": "2.9.0",
-      "scenarios": [
-        "approval",
-        "background",
-        "basic-turn",
-        "cancel",
-        "compact",
-        "edit",
-        "plan",
-        "question",
-        "question-multi",
-        "resume",
-        "shell",
-        "shell-error",
-        "steer",
-        "subagent"
-      ],
-      "evidenceSha256": "388edd154e7ebb1a065e1a8d90ef98b4c553df1a8f14e076749fc5c1294f7389",
-      "recordedAt": "2026-12-05T12:15:46.407Z",
-      "engineVersionSource": "probe",
-      "sanitizerPolicy": "wire-sanitize-v2",
-      "anomalies": [
-        "accepted-structural-change: kimi-code 2.8.1→2.9.0 的 wire 结构变化逐帧核对后只有三处、全部纯加性：(1) 全部 14 个场景 approval background basic-turn cancel compact edit plan question question-multi resume shell shell-error steer subagent 新增入站广播帧 in:ws:config（type/config/warnings/event_created_at），来自上游「连接时重放配置警告」；本端 KAP_GLOBAL_EVENT_CATALOG 已把 config 登记为 handled，onGlobalEvent 对带 warnings 且无 changedFields 的帧按 no-op 处理（kapWsClient.test.ts 已锚定不触发目录/skills/status 全量刷新），不产生卡片或用户可见变化。(2) in:ws:agent 新增 $.profile_revision（agentState 画像修订号），agent 帧在本端是 ignored 信封、无消费点。(3) in:ws:session 新增 $.session.environment_cwd，本端不读该字段。censusDiff.unclassifiedFrames 为空。 (basic-turn:209, edit:209, question:209, question-multi:209, cancel:209, approval:209, shell:209, shell-error:209, subagent:209, plan:209, resume:210, compact:209, background:209, steer:209)",
-        "accepted-review: 已逐场景审阅 staging expected diff（14 个场景全部 SEMANTIC_CHANGED）：approval background basic-turn cancel compact edit plan question question-multi resume shell shell-error steer subagent 的 wire.recorded/wire.replayed.wsIn 均只多出 config 键（即 2.9.0 连接期配置警告重放帧，本端 no-op，用户可见面无变化）；其余差异全部是模型侧非确定性：usage token 数与文本长度、item.delta 条数，以及 edit shell-error subagent question-multi resume 因模型多产出一段 reasoning item 造成的 events 序号位移（shell-error 的 repeat-2 复录与基线同形、仅 run1 多一段，证明是同版本内方差而非协议变化）、question 的 optionIds 由 4 变 3（AskUserQuestion 工具 schema 与模型 id deepseek/deepseek-flash 均未变，选项数由模型自选，2–4 个皆合法）。无新增或丢失的工具卡、提问卡、审批卡、子代理卡，无 stopReason 与后台台账语义变化。"
-      ],
-      "revision": {
-        "gitHead": "ac9a8e99028293e69dcf52c4725e56670e04e2d6",
-        "dirty": true,
-        "filesSha256": "85624ecebf68356079ba60f9bd0e3bcf558dc40c8659731063fdc66e161e5a23"
-      },
-      "rollbackCompatible": false,
-      "wireCompatible": false,
-      "evidenceStatus": "superseded",
-      "certificationState": "probation",
-      "capabilityAudit": {
-        "auditedAt": "2026-12-05T12:33:37.316Z",
-        "reason": "S1b-Delta（@moonshot-ai/kimi-code@2.8.1..2.9.0 源码与协议产物 diff）+ S1b-Reality（engine-capability-evidence --check 与 doctor --capability-audit）结论：本次新增触发信号仅为新增帧类型 config（连接期配置警告重放），另有 ui_preferences 广播、会话级 worktree 与 /meta 实验特性元数据等纯加性面；既有能力位无一被解锁：steerCancel（仍无按消息 id 撤销端点）、thinkingTier（仍无 thinking.update 发射点）、contextLostSignal、nativeInject、nativeSkillPrompt、builtinAgentSwitches、builtinAgentTakeovers、modelDocDetection、contextWindowPush 的 unsupported 理由经 tag diff 复核仍属实；subagentRoles 与 commandCatalog 仍为 emulated；subagent.stats 的 totalDurationMs 仍是 client-not-connected 延迟债（KAP 子代理 turn.ended.turn.duration_ms 已在 wire，本端未映射），本次不接入、维持 deferred。已解锁但本期暂缓接入并按真实机制留证：config.warnings 用户可见诊断、agentState.missing_model、kimi 会话级 worktree（与本端自有隔离工作区重叠）、WaitFor 工具改为按 surface 的 experimental 门控（本端不依赖回合内等待，background 场景仍为两回合自发续跑）。",
-        "triggerLevel": "required",
-        "counts": {
-          "unsupportedFaces": 10,
-          "emulatedFaces": 2,
-          "unsupportedSubagentFields": 2,
-          "unsupportedSubagentStats": 1,
-          "deferredSubagentStats": 1,
-          "waivedParityFaces": 6,
-          "unrecordableScenarios": 0,
-          "total": 21
-        }
-      }
     },
     {
       "engine": "kimi",
