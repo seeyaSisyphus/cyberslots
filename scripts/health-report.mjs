@@ -263,6 +263,17 @@ export function generateHealthReport(cwd = ROOT) {
   };
 }
 
+/** 是否为浅克隆：CI 默认 fetch-depth=1，历史窗口类断言在该形态下不成立。 */
+function isShallowRepo(root) {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--is-shallow-repository'], { cwd: root, encoding: 'utf8' }).trim();
+    return out === 'true';
+  } catch {
+    // git 不可用时不静默放行：按非浅克隆处理，让断言照常执行并暴露环境问题。
+    return false;
+  }
+}
+
 function selftest() {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'cs-health-'));
   const fails = [];
@@ -306,13 +317,20 @@ function selftest() {
     assert(real.engineArchitecture.protocolProfileFields > 0, 'ProtocolProfile 字段数应大于 0');
     assert(real.engineArchitecture.capabilityScenarioGaps.totalNative > 0, '原生能力场景总数应大于 0');
     assert(real.engineArchitecture.compatEngineTestBypasses >= 0, '引擎测试旁路计数应非负');
-    assert(real.windows.commits112d >= 2000, `真实仓库 112 天提交数预期 >= 2000，实际 ${real.windows.commits112d}`);
-    assert(real.windows.engineDirFixes120d >= 150, `真实仓库 120 天引擎目录修复数预期 >= 150，实际 ${real.windows.engineDirFixes120d}`);
-    const w41to45 = real.windows.weeklyRows.filter((w) => /^2026-W4[1-5]$/.test(w.week));
-    assert(w41to45.length === 5 && w41to45.every((w) => w.fix >= w.feat), `应复现 2026-W41..W45 连续 fix >= feat，实际 ${JSON.stringify(w41to45)}`);
-    const smHotspot = real.hotspots90.find((h) => h.file === 'src/main/engine/SessionManager.ts');
-    assert(Boolean(smHotspot && smHotspot.scopes >= 25), `真实仓库热点应包含 SessionManager.ts（scopes>=25），实际 ${JSON.stringify(smHotspot)}`);
-    assert(real.hotspots90.length > 0, '真实仓库热点表不能为空');
+    // 历史窗口类断言只在完整克隆上成立：CI 的 actions/checkout 默认 fetch-depth=1，
+    // git log --since 只能看到 1 条提交，这些阈值必然假红（Windows static lane 实测 0.5s 失败）。
+    // 浅克隆时跳过「真实仓库历史规模」断言，仍保留上面四条与文件系统无关的结构断言。
+    if (isShallowRepo(ROOT)) {
+      console.log('[health-report selftest] 检测到浅克隆：跳过真实仓库历史规模断言（CI 默认 fetch-depth=1）');
+    } else {
+      assert(real.windows.commits112d >= 2000, `真实仓库 112 天提交数预期 >= 2000，实际 ${real.windows.commits112d}`);
+      assert(real.windows.engineDirFixes120d >= 150, `真实仓库 120 天引擎目录修复数预期 >= 150，实际 ${real.windows.engineDirFixes120d}`);
+      const w41to45 = real.windows.weeklyRows.filter((w) => /^2026-W4[1-5]$/.test(w.week));
+      assert(w41to45.length === 5 && w41to45.every((w) => w.fix >= w.feat), `应复现 2026-W41..W45 连续 fix >= feat，实际 ${JSON.stringify(w41to45)}`);
+      const smHotspot = real.hotspots90.find((h) => h.file === 'src/main/engine/SessionManager.ts');
+      assert(Boolean(smHotspot && smHotspot.scopes >= 25), `真实仓库热点应包含 SessionManager.ts（scopes>=25），实际 ${JSON.stringify(smHotspot)}`);
+      assert(real.hotspots90.length > 0, '真实仓库热点表不能为空');
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
