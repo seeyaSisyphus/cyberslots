@@ -4641,6 +4641,20 @@
         "mobile/src/pages/session/SessionOverlays.tsx",
         "mobile/src/pages/session/useSessionActions.ts"
       ]
+    },
+    "782": {
+      "kind": "process",
+      "verify": [
+        "scripts/run-gates.mjs",
+        "scripts/health-report.mjs",
+        "scripts/coverage-guard.mjs"
+      ],
+      "owner": [
+        "scripts/run-gates.mjs",
+        "scripts/health-report.mjs",
+        "scripts/coverage-guard.mjs",
+        ".github/workflows/ci.yml"
+      ]
     }
   }
 }
