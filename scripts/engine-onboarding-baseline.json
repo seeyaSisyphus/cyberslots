@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-25T23:55:14.857Z",
+  "generatedAt": "2026-12-07T01:10:11.329Z",
   "recordEngineIdFiles": [
     "src/main/engine/cliUpdateHistory.ts",
     "src/main/engine/ir/backgroundShadowParity.test.ts",
@@ -10,6 +10,8 @@
     "src/shared/engineCertification.ts",
     "src/shared/engineTiers.ts",
     "src/shared/engines/index.ts",
+    "test/conformance/engineCompatibilityEffortSwitch.test.ts",
+    "test/conformance/engineCompatibilityModelSwitch.test.ts",
     "test/engineCapability.rules.ts",
     "test/engineMinSupported.guard.test.ts",
     "test/engineParity.matrix.ts",

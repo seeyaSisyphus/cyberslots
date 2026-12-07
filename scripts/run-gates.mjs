@@ -1345,9 +1345,11 @@ async function cmdSelftest() {
     // 两种调用形态都要认：三条 Windows lane 走 `npm run check:ci:*`，platform 走
     // `node scripts/run-gates.mjs platform`（矩阵 job 直接调聚合）。只认前者会让
     // 新增 lane 静默漏出并集 —— 正是本判据要防的口径漂移。
+    // static lane 用 `run: |` 包了 tee + 失败注解，命令不再紧跟 `run:`；故这里只要求
+    // 「注释剥离后的 YAML 里出现该调用」——仍然是机器化判据（漏写命令就检测不到 lane）。
     const invoked = [
-      ...[...ciYml.matchAll(/run:\s*npm run check:ci:([a-z-]+)/g)].map((m) => `ci-${m[1]}`),
-      ...[...ciYml.matchAll(/run:\s*node scripts\/run-gates\.mjs ([a-z-]+)/g)].map((m) => m[1]),
+      ...[...ciYml.matchAll(/npm run check:ci:([a-z-]+)/g)].map((m) => `ci-${m[1]}`),
+      ...[...ciYml.matchAll(/node scripts\/run-gates\.mjs ([a-z-]+)/g)].map((m) => m[1]),
     ];
     const uniq = [...new Set(invoked)].sort();
     const expected = ['ci-behavior', 'ci-coverage', 'ci-static', 'platform'];
