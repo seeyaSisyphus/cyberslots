@@ -2122,7 +2122,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     await changes.scanTurnEnd(sid, root);
     writeFileSync(good, 'good1\n');
     writeFileSync(bad, 'bad1\n');
-    const history = vi.spyOn(sm, 'getMessages').mockReturnValue([{
+    const history = vi.spyOn(sessionManagerSeam(sm).messageStore, 'getHydratedAsync').mockResolvedValue([{
       kind: 'tool_call', id: 'tc-h1', turnId: 1, toolCallId: 'history-parent', toolKind: 'task', title: 'task', status: 'completed', createdAt: 1,
       content: {
         progress: {
@@ -2164,7 +2164,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     writeFileSync(path, 'accepted1\n');
     changes.noteEdit(sid, path, root);
     await changes.accept(sid, root, path);
-    vi.spyOn(sm, 'getMessages').mockReturnValue([{
+    vi.spyOn(sessionManagerSeam(sm).messageStore, 'getHydratedAsync').mockResolvedValue([{
       kind: 'tool_call', id: 'tc-h2', turnId: 1, toolCallId: 'accepted-parent', toolKind: 'task', title: 'task', status: 'completed', createdAt: 1,
       content: {
         progress: {
@@ -2221,7 +2221,7 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
     rmSync(deleted);
     writeFileSync(modified, 'after\n');
     const command = `python3 - <<'PY'\np='history-shell-modified.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('before','after'))\nPY\nrm -f history-shell-deleted.ts`;
-    vi.spyOn(sm, 'getMessages').mockReturnValue([{
+    vi.spyOn(sessionManagerSeam(sm).messageStore, 'getHydratedAsync').mockResolvedValue([{
       kind: 'tool_call', id: 'tc-h3', turnId: 1, toolCallId: 'history-shell', toolKind: 'execute', title: 'shell', status: 'completed', createdAt: 1,
       content: { command: JSON.stringify({ command }) },
     }]);
