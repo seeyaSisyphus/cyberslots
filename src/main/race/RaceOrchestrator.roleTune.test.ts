@@ -1260,6 +1260,11 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
       const busy = new Set<string>();
       const prompts: Array<{ sessionId: string; text: string; effort?: string }> = [];
       let seq = 0;
+      // 裁判回合闸门：CI 满载时固定 40ms 等待会被拉长，赛程一路推进到 rebuttal，
+      // `stage === 'judging'` 变成负载假红（macos/windows 实测）。首个非选手 prompt
+      // （= 裁判）挂住不返回，赛程就停在 judging，本块断言不再与推进速度赛跑。
+      let raceRef: RaceGroup | undefined;
+      const { promise: judgeGate } = Promise.withResolvers<void>(); // 永不 resolve：闸门常闭
       const host: RaceSessionHost = {
         spawn: async (spec) => {
           seq += 1;
@@ -1275,6 +1280,8 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
           if (busy.has(sessionId)) throw new Error(AUTOMATED_PROMPT_BLOCKED);
           busy.add(sessionId);
           prompts.push({ sessionId, text, effort });
+          const isRacer = sessionId === raceRef?.sessions.racerA || sessionId === raceRef?.sessions.racerB;
+          if (raceRef && !isRacer) await judgeGate; // 裁判回合常闭：赛程停在 judging，不随负载往后跑
           await new Promise<void>((r) => setTimeout(r, 5));
           transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
           busy.delete(sessionId);
@@ -1292,12 +1299,17 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
       };
       const orch = new RaceOrchestrator(host, []);
       const g = orch.create({ prompt: 'spawn改effort', cwd: '/tmp/repo', roles: ROLES, preJudgeMode: 'off' });
+      raceRef = g;
       await new Promise<void>((r) => setTimeout(r, 10));
       expect(releaseA).toBeDefined();
 
       orch.updateRole(g.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'max' });
       releaseA!();
-      await new Promise<void>((r) => setTimeout(r, 40));
+      // 条件轮询取代固定 40ms 等待：等到赛程进 judging（裁判回合被闸门挂住，不会再往后跑），
+      // 这样既不会因负载过慢停在 planning，也不会因负载过快冲进 rebuttal。
+      for (let i = 0; i < 200 && g.stage !== 'judging'; i += 1) {
+        await new Promise<void>((r) => setTimeout(r, 5));
+      }
       await flush();
 
       const planPromptsA = prompts.filter((p) => p.sessionId === g.sessions.racerA && p.text.includes('独立产出'));
