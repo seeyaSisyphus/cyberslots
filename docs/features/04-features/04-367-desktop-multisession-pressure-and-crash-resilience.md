@@ -1,4 +1,4 @@
-# 4.367 桌面端多会话并发压力收口与进程级健壮性（渲染层按会话合批 + 总控台轻量投影 · 侧栏选择器引用缓存 · 主进程流式尾段 O(1) 追加 · OMP 内置 MCP 进程内直调 · 主窗崩溃自愈与外部 SIGTERM 优雅退出）
+# 4.367 桌面端多会话并发压力收口与进程级健壮性（渲染层按会话合批 + 总控台轻量投影 · 侧栏选择器引用缓存 · 主进程流式尾段 O(1) 追加 · OMP 内置 MCP 进程内直调 · 主窗崩溃自愈与外部 SIGTERM 优雅退出 · Linux systemd OOM 连坐防护与 POSIX 信号重绑）
 
 > 2026-12-02 落地：用户报「Windows 机器上恢复多路 OMP 会话后停在总控台，界面卡死、程序内一整块黑色，随后直接退出」，并附现场进程/线程采样、主进程日志与消息库体量证据；随后在本机（Linux）复现同一形态——渲染进程单核打满 → 整机内存 + Swap 打穿触发 OOM → systemd 连坐 → 黑屏 → 90 秒 `SIGKILL`。同批修完渲染层投影、侧栏选择器、主进程折叠、内置 MCP 传输与主窗生命周期五处。
 
@@ -42,7 +42,7 @@
 ## 五、进程级健壮性：主窗崩溃自愈 + 外部 SIGTERM 优雅退出 + DSH 连接关闭竞态
 
 - **主窗渲染进程观测与有界自愈（`src/main/index.ts`）** —— 主窗挂 `render-process-gone`：记 `error` 级日志（`reason` / `exitCode` / 是否正在退出或系统注销）；非退出态、非 `clean-exit` 且窗口未毁时，**60 秒窗口内最多 3 次**在 500ms 后 `reload()` 自愈（超出上限只记日志，不无限重载）。同时补 `unresponsive` / `responsive` 观测日志——黑屏不再是无记录的静默态。
-- **外部 POSIX `SIGTERM` 跳过交互确认（`src/main/index.ts`）** —— `process.once('SIGTERM')` 置 `osSessionEnding = true` 并 `app.quit()`，直接走既有 `QuitFlow` 的「中断标记 → 服务清理 → 最终退出」链路，不再被「有活跃任务」确认框钉住直到 systemd 90s `SIGKILL`。Windows 分支不变（`session-end` / `query-session-end` 语义独立）。
+- **外部 POSIX `SIGTERM` 跳过交互确认（`src/main/index.ts`，2026-12-07 重绑修复，见 §八）** —— 初版用 `process.once('SIGTERM')` 置 `osSessionEnding = true` 并 `app.quit()`；实测该处理器注册早于 `app.whenReady()`，会被 Chromium `ShutdownDetector` 的 C++ `sigaction` 覆盖而不触发，外部终止仍落进交互确认并在 90s 后被 systemd `SIGKILL`。现行实现改为 `installPosixTerminationSignals`（持久 `on` + `rebindAfterReady`，覆盖 `SIGTERM` / `SIGINT`）。Windows 分支不变（`session-end` / `query-session-end` 语义独立）。
 - **DSH 复用连接关闭竞态（`src/main/engine/dsh/DshServerHost.ts`，纯代码 bug）** —— `closeWs()` 先挂空 `error` 监听吞掉关闭期预期错误，再按 `readyState`：`CONNECTING` 走 `terminate()`，其余走 `close()`；`WebSocket was closed before the connection was established` 不再落成主进程 `uncaughtException`。
 
 ## 六、验证与待实测
@@ -51,7 +51,17 @@
 - **`npm run typecheck:web`（tsc + 全链静态守卫）/ `typecheck:tests`**：**exit 0**。`typecheck:node` 对本批改动文件 0 报错（工作区另有 3 个并发会话在途测试文件的既有 TS 错，未触碰）。涉改 27 个代码/测试文件 `oxlint` **0 error**（1 条既有无关 warning）。
 - **待用户实测（Windows 多路并发）**：启动打包版 → 总控台批量恢复 10–16 路 OMP → 停留 1–2 分钟：界面可点击可滚动、不白屏不卡死；任务管理器中 `CyberSlots.exe` 数量不再随 OMP 会话数线性增长（不再每会话 × 每内置 MCP 派生一个）；运行卡活动行、TODO 进度条与完成卡成果摘要仍正常刷新，点击进入会话能完整拉回历史；单个 OMP 会话调用内置浏览器 / 电脑 / xagent 工具可正常返回。
 - **待用户实测（Linux 生命周期）**：外部 `SIGTERM`（如 `systemctl --user stop`）关闭程序 → 不弹退出确认、落盘中断标记后优雅退出，不再 90 秒后被整组 `SIGKILL`；若渲染进程被杀，主窗在 3 次以内自动重载恢复且日志留下 `main renderer process gone` / `reloading main window after renderer crash`。
+- **Linux systemd OOM 防护与信号重绑（2026-12-07）**：`npm run typecheck` 四段 exit 0；定向 `npx vitest run src/main/quitFlow.test.ts src/main/quitGuard.test.ts src/main/platform/linuxSystemdOomPolicy.test.ts` → **3 文件 / 85 例全绿**；5 个改动文件 `oxlint` 0 warning / 0 error；真实 Electron 44.5.1 探针（同时向渲染进程与主进程发 `SIGTERM` + 120ms 后补发重复信号）→ `confirmCalled=false` / `duplicateSeen=true` / `cleanupFinished=true` / exit 0，修复前同一路径卡在确认弹窗直至 `SIGKILL`（exit 137）；真实 systemd 255 探针（前缀 drop-in + `daemon-reload`）→ 新建 `app-*cyberslots*` scope 的 `OOMPolicy=continue`；按契约 417 **未跑全量**。**待用户实测**：重新打包安装后从桌面菜单启动，日志出现 `linux systemd OOMPolicy=continue drop-in installed`，再次启动后 `systemctl --user show app-cyberslots-<pid>.scope -p OOMPolicy` 为 `continue`；对主进程 `kill -TERM <pid>` 不弹退出确认并在数秒内优雅退出。
 
 ## 七、行为口诀
 
 **「多路流不是多份 UI —— 一批事件只许喊一次 `set()`；卡片要的是摘要不是历史，运行卡更不许为看进度去拉整份消息；选择器必须按引用缓存，别让每次推送都全表点一遍名；内置 MCP 就在本进程里，别为每个会话再造一个自己；窗口崩了要留痕也要能自己回来，外部叫停就别再等人点确认。」**
+
+## 八、Linux systemd OOM 连坐防护与 POSIX 外部终止信号重绑（2026-12-07 追加）
+
+- **背景**：用户问「程序刚才怎么退出了」——主日志与内核日志确认 `2026-12-07 21:11:46` 某会话的 Python 混音脚本（`python3`，anon-rss 约 3.07 GiB）触发内核 OOM Killer；`app-cyberslots-<pid>.scope` 因 systemd 默认 `OOMPolicy=stop` + `KillMode=control-group` 被整组停止，主进程又在退出确认上被钉住 90 秒，最终整组 `SIGKILL`（`Failed with result 'oom-kill'`）。
+- **判据：功能设计遗漏 1 处 + 纯代码 bug 1 处** —— ① 功能设计遗漏：Linux 桌面接入只规划了「从桌面菜单启动」，未规划 systemd 用户态 scope 的 OOM 连坐防护；② 纯代码 bug：2026-12-02 规划的外部 `SIGTERM` 跳过确认，`process.once('SIGTERM')` 被 Chromium 的 C++ `sigaction` 覆盖，JS 回调从未触发（`BP-PROC-015`）。
+- **systemd OOM 连坐防护（新增 `src/main/platform/linuxSystemdOomPolicy.ts`）** —— 仅 Linux 打包态运行；解析 `/proc/self/cgroup`，严格白名单只认当前进程所属的 `app-*cyberslots*.scope` / `app-*cyberslots*@*.service` 用户态 unit（不碰通用 `app-.scope.d`、终端或其它应用）；在 `$XDG_CONFIG_HOME/systemd/user/<前缀>.scope.d/90-cyberslots-oom-policy.conf` 幂等写入 `[Scope]` / `[Service]` 段的 `OOMPolicy=continue` 并执行 `systemctl --user daemon-reload`（`OOMPolicy` 只在 unit 创建期读取，无法运行时 `set-property`，drop-in 自下次桌面启动起对所有新建 CyberSlots scope 持久生效）；已落盘同内容零子进程短路、当前 unit 已为 `continue` 时跳过、缺托管标记的用户手写文件绝不覆盖、`systemctl` 不可用 / 写入失败只记日志不阻断启动。`src/main/index.ts` 在 `healAutostart()` 后 `void ensureLinuxSystemdOomPolicy().catch(...)` 异步非阻塞调用。
+- **POSIX 外部终止信号重绑（`src/main/quitFlow.ts` / `src/main/index.ts`）** —— 新增 `installPosixTerminationSignals`：`SIGTERM` / `SIGINT` 用持久 `on` + `triggered` 幂等守卫替代 `once`（异步退出清理在途时再次收到信号只记 duplicate，不退回 `SIG_DFL` 打断清理）；`rebindAfterReady()` 在 `app.whenReady()` 回调入口对每个信号先 `removeListener`（触发 libuv `uv_signal_stop`）再 `on`（`uv_signal_start` 重写 `sigaction`），夺回被 Chromium `BrowserMainPartsPosix::PostMainMessageLoopStart()` 覆盖的信号控制权；收到信号置 `osSessionEnding = true`、`beginDarwinRegistryWatchdogShutdown()` 并 `app.quit()`，走既有 `QuitFlow`「中断标记 → 服务清理 → 最终退出」；Windows 分支返回 no-op。
+- **测试**：`src/main/quitFlow.test.ts` 24 例（含「确认弹窗已弹出时外部终止」「重复信号吸收」「`rebindAfterReady` 先删到 0 再重挂」「`win32` 无副作用」「`dispose`」）、`src/main/platform/linuxSystemdOomPolicy.test.ts` 29 例（cgroup 解析正反例、非 Linux / 未打包 / 用户手写文件 / 已生效 / 写失败等全部出口）、`src/main/quitGuard.test.ts` 32 例。
+- **行为口诀** —— **「子进程的 OOM 不是整机的 OOM —— 别让 systemd 默认策略把整个应用连坐清杀」**；**「Electron 的 SIGTERM 处理器会被 Chromium 覆盖 —— 必须在 whenReady 之后重绑，而且要用持久监听吸收重复信号」**。

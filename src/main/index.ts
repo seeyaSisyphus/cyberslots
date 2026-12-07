@@ -71,7 +71,12 @@ import {
   inspectQuitWork,
   prepareQuitDialogParent,
 } from './quitGuard';
-import { QuitFlow, mainWindowCloseAction } from './quitFlow';
+import {
+  QuitFlow,
+  installPosixTerminationSignals,
+  mainWindowCloseAction,
+  type PosixTerminationSignalsHandle,
+} from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
 import {
   antigravityAccountPoolSupported,
@@ -140,6 +145,7 @@ import {
   setZoomAppliedHook,
 } from './windowState';
 import { healAutostart } from './platform/autostart';
+import { ensureLinuxSystemdOomPolicy } from './platform/linuxSystemdOomPolicy';
 import { runStartupHostOrphanSweep } from './platform/hostOrphanSweep';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
@@ -230,6 +236,7 @@ let quitting = false;
 let osSessionEnding = false;
 let quitConfirmation: QuitConfirmation | undefined;
 let quitFlow: QuitFlow | undefined;
+let posixSignals: PosixTerminationSignalsHandle | undefined;
 let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
 function buildQuitDialogCopy() {
@@ -931,6 +938,9 @@ function startApp(): void {
 
   void app.whenReady().then(async () => {
     initLogger();
+    // Chromium 的 ShutdownDetector 会在 ready 期间以 C++ sigaction 覆盖早期注册的 SIGTERM/SIGINT；
+    // 在此重绑以夺回控制权，保证外部终止信号能进入 JS 回调置位 osSessionEnding 绕过退出确认。
+    posixSignals?.rebindAfterReady();
     // 异步水合登录 shell PATH（不阻塞 createWindow 首屏渲染；静态目录已在 ready 前同步注入）。
     const loginEnvReady = hydrateDarwinLoginShellEnv()
       .then((loginEnv) => {
@@ -977,6 +987,10 @@ function startApp(): void {
     //  - Linux：AppImage 升级后文件名变化 / 被挪目录时把 Exec 重写为当前路径；
     //  - 条目不存或已被用户在系统面板停用则一概不触碰；失败只记日志，不阻塞启动。
     healAutostart();
+    // Linux systemd 用户态 CyberSlots scope/service 防子进程 OOM 连坐自愈（异步非阻塞）。
+    void ensureLinuxSystemdOomPolicy().catch((err) =>
+      log.warn('app.startup', 'linux systemd OOMPolicy ensure failed', undefined, err),
+    );
     const settings = new SettingsStore();
     settingsStore = settings;
     let syncingThemeSource = false;
@@ -1797,14 +1811,18 @@ function startApp(): void {
   quitFlow = flow;
   app.on('before-quit', (event) => flow.beforeQuit(event));
   app.on('will-quit', () => stopDarwinRegistryWatchdog());
-  // POSIX 外部 SIGTERM（systemd scope stop / 桌面注销 / 系统管理终止）：跳过交互退出确认弹窗，
-  // 直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。
-  if (process.platform !== 'win32') {
-    process.once('SIGTERM', () => {
-      log.info('app.shutdown', 'external SIGTERM received; bypassing quit confirmation', {});
+  // POSIX 外部 SIGTERM/SIGINT（systemd scope stop / 桌面注销 / Ctrl+C / 系统管理终止）：
+  // 跳过交互退出确认弹窗，直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。
+  // 启动前先挂一次覆盖早期信号，并在 app.whenReady() 后由 rebindAfterReady() 夺回被 Chromium 覆盖的 sigaction。
+  posixSignals = installPosixTerminationSignals({
+    onSignal: (signal) => {
+      log.info('app.shutdown', 'external signal received; bypassing quit confirmation', { signal });
       osSessionEnding = true;
       beginDarwinRegistryWatchdogShutdown();
       app.quit();
-    });
-  }
+    },
+    onDuplicate: (signal) => {
+      log.info('app.shutdown', 'duplicate external signal ignored while shutting down', { signal });
+    },
+  });
 }

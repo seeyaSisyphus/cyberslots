@@ -127,3 +127,83 @@ export class QuitFlow {
       });
   }
 }
+
+export type PosixTerminationSignal = 'SIGTERM' | 'SIGINT';
+
+export const POSIX_TERMINATION_SIGNALS: readonly PosixTerminationSignal[] = ['SIGTERM', 'SIGINT'];
+
+export interface PosixSignalTarget {
+  on(signal: PosixTerminationSignal, listener: () => void): unknown;
+  removeListener(signal: PosixTerminationSignal, listener: () => void): unknown;
+}
+
+export interface PosixTerminationSignalsOptions {
+  platform?: NodeJS.Platform;
+  target?: PosixSignalTarget;
+  onSignal: (signal: PosixTerminationSignal) => void;
+  onDuplicate?: (signal: PosixTerminationSignal) => void;
+}
+
+export interface PosixTerminationSignalsHandle {
+  /**
+   * 在 Electron `app.whenReady()` 之后重绑信号处理器：
+   * Chromium 的 `BrowserMainPartsPosix::PostMainMessageLoopStart()` 会以 C++ `sigaction`
+   * 覆盖 `whenReady` 之前通过 Node/libuv 注册的 SIGTERM/SIGINT，导致外部终止信号直接触发
+   * `app.quit()` 而绕过 JS 回调（`osSessionEnding` 仍为 false，卡在退出确认弹窗直至
+   * systemd 90s SIGKILL）。先 `removeListener` 触发 `uv_signal_stop` 再 `on` 触发
+   * `uv_signal_start`，即可在 Chromium 初始化后夺回信号控制权。
+   */
+  rebindAfterReady(): void;
+  dispose(): void;
+}
+
+/**
+ * 安装 POSIX 外部终止信号处理器（SIGTERM / SIGINT）。
+ *
+ * 使用持久 `on` + 幂等守卫而非 `once`：异步退出清理（`markInterruptedOnQuit` / `disposeAll`）
+ * 在途期间若再次收到 SIGTERM/SIGINT，`once` 已解绑会退回 SIG_DFL 直接打断清理；持久监听可
+ * 吸收重复信号并让受限时限保护的清理顺利收口。
+ */
+export function installPosixTerminationSignals(
+  options: PosixTerminationSignalsOptions,
+): PosixTerminationSignalsHandle {
+  if ((options.platform ?? process.platform) === 'win32') {
+    return {
+      rebindAfterReady() { /* Windows 不使用 POSIX 信号 */ },
+      dispose() { /* no-op */ },
+    };
+  }
+  const target: PosixSignalTarget = options.target ?? process;
+  let triggered = false;
+  let disposed = false;
+  const listeners = new Map<PosixTerminationSignal, () => void>();
+  for (const signal of POSIX_TERMINATION_SIGNALS) {
+    const listener = (): void => {
+      if (disposed) return;
+      if (triggered) {
+        options.onDuplicate?.(signal);
+        return;
+      }
+      triggered = true;
+      options.onSignal(signal);
+    };
+    listeners.set(signal, listener);
+    target.on(signal, listener);
+  }
+  return {
+    rebindAfterReady(): void {
+      if (disposed) return;
+      for (const [signal, listener] of listeners) {
+        target.removeListener(signal, listener);
+        target.on(signal, listener);
+      }
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      for (const [signal, listener] of listeners) {
+        target.removeListener(signal, listener);
+      }
+    },
+  };
+}

@@ -4668,6 +4668,18 @@
         "src/main/ipc/session.ipc.ts",
         "src/main/remote/rpcShared.ts"
       ]
+    },
+    "784": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/quitFlow.test.ts",
+        "src/main/platform/linuxSystemdOomPolicy.test.ts"
+      ],
+      "owner": [
+        "src/main/quitFlow.ts",
+        "src/main/index.ts",
+        "src/main/platform/linuxSystemdOomPolicy.ts"
+      ]
     }
   }
 }

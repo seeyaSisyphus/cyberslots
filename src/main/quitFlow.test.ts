@@ -1,5 +1,16 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { QuitFlow, mainWindowCloseAction, type BeforeQuitEvent, type MainWindowCloseFacts, type QuitFlowHooks } from './quitFlow';
+import {
+  POSIX_TERMINATION_SIGNALS,
+  QuitFlow,
+  installPosixTerminationSignals,
+  mainWindowCloseAction,
+  type BeforeQuitEvent,
+  type MainWindowCloseFacts,
+  type PosixSignalTarget,
+  type PosixTerminationSignal,
+  type QuitFlowHooks,
+} from './quitFlow';
 
 function quitEvent(): BeforeQuitEvent & { prevented: number } {
   return {
@@ -240,5 +251,175 @@ describe('QuitFlow', () => {
     expect(f.restoreWindow).toHaveBeenCalledOnce();
     expect(f.cleanup).not.toHaveBeenCalled();
     expect(f.requestQuit).not.toHaveBeenCalled();
+  });
+
+  it('bypasses an already-pending interactive confirmation when OS shutdown arrives mid-dialog', async () => {
+    let resolveDialog!: (approved: boolean) => void;
+    const dialogPending = new Promise<boolean>((resolve) => {
+      resolveDialog = resolve;
+    });
+    let ending = false;
+    const confirm = vi.fn(() => dialogPending);
+    const cleanup = vi.fn();
+    const awaited = vi.fn(() => Promise.resolve());
+    const setQuitting = vi.fn();
+    const disposeConfirmation = vi.fn();
+    const requestQuit = vi.fn();
+    const restoreWindow = vi.fn();
+    const flow = new QuitFlow({
+      hasSessions: () => true,
+      confirm,
+      disposeConfirmation,
+      setQuitting,
+      cleanup: () => {
+        cleanup();
+        return { detached: vi.fn(() => Promise.resolve()), awaited };
+      },
+      isDev: () => false,
+      osSessionEnding: () => ending,
+      requestQuit,
+      restoreWindow,
+      warn: vi.fn(),
+      error: vi.fn(),
+    });
+
+    const interactiveEvent = quitEvent();
+    flow.beforeQuit(interactiveEvent);
+    expect(interactiveEvent.prevented).toBe(1);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(cleanup).not.toHaveBeenCalled();
+
+    // 确认弹窗尚在等待时外部 SIGTERM 到达：置 osSessionEnding=true 后再次 beforeQuit，必须直接清理退出。
+    ending = true;
+    const termEvent = quitEvent();
+    flow.beforeQuit(termEvent);
+    expect(termEvent.prevented).toBe(1);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(disposeConfirmation).toHaveBeenCalledOnce();
+    expect(setQuitting).toHaveBeenCalledOnce();
+    expect(cleanup).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(requestQuit).toHaveBeenCalledTimes(1));
+
+    // 迟到的弹窗取消回调绝不能把窗口拉回或触发二次清理。
+    resolveDialog(false);
+    await Promise.resolve();
+    expect(restoreWindow).not.toHaveBeenCalled();
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(requestQuit).toHaveBeenCalledTimes(1);
+
+    const finalEvent = quitEvent();
+    flow.beforeQuit(finalEvent);
+    expect(finalEvent.prevented).toBe(0);
+  });
+});
+
+describe('installPosixTerminationSignals', () => {
+  it('is a no-op on win32 without registering process signal listeners', () => {
+    const emitter = new EventEmitter();
+    const onSpy = vi.spyOn(emitter, 'on');
+    const onSignal = vi.fn();
+    const handle = installPosixTerminationSignals({
+      platform: 'win32',
+      target: emitter as unknown as PosixSignalTarget,
+      onSignal,
+    });
+    handle.rebindAfterReady();
+    handle.dispose();
+    expect(onSpy).not.toHaveBeenCalled();
+    expect(onSignal).not.toHaveBeenCalled();
+  });
+
+  it('registers SIGTERM/SIGINT, keeps listeners attached to absorb duplicate signals during cleanup', () => {
+    const emitter = new EventEmitter();
+    const onSignal = vi.fn();
+    const onDuplicate = vi.fn();
+    const handle = installPosixTerminationSignals({
+      platform: 'linux',
+      target: emitter as unknown as PosixSignalTarget,
+      onSignal,
+      onDuplicate,
+    });
+
+    for (const sig of POSIX_TERMINATION_SIGNALS) {
+      expect(emitter.listenerCount(sig)).toBe(1);
+    }
+
+    emitter.emit('SIGTERM');
+    expect(onSignal).toHaveBeenCalledTimes(1);
+    expect(onSignal).toHaveBeenCalledWith('SIGTERM');
+    expect(onDuplicate).not.toHaveBeenCalled();
+    // 持久监听未解绑：防止二次 SIGTERM 退回 SIG_DFL 强杀在途清理。
+    expect(emitter.listenerCount('SIGTERM')).toBe(1);
+
+    emitter.emit('SIGTERM');
+    emitter.emit('SIGINT');
+    expect(onSignal).toHaveBeenCalledTimes(1);
+    expect(onDuplicate).toHaveBeenNthCalledWith(1, 'SIGTERM');
+    expect(onDuplicate).toHaveBeenNthCalledWith(2, 'SIGINT');
+
+    handle.dispose();
+    for (const sig of POSIX_TERMINATION_SIGNALS) {
+      expect(emitter.listenerCount(sig)).toBe(0);
+    }
+  });
+
+  it('rebindAfterReady removes then re-adds each signal so libuv re-installs sigaction after Chromium', () => {
+    const emitter = new EventEmitter();
+    const ops: Array<{ op: 'on' | 'remove'; signal: PosixTerminationSignal; countAfter: number }> = [];
+    const target: PosixSignalTarget = {
+      on(signal, listener) {
+        emitter.on(signal, listener);
+        ops.push({ op: 'on', signal, countAfter: emitter.listenerCount(signal) });
+      },
+      removeListener(signal, listener) {
+        emitter.removeListener(signal, listener);
+        ops.push({ op: 'remove', signal, countAfter: emitter.listenerCount(signal) });
+      },
+    };
+    const onSignal = vi.fn();
+    const handle = installPosixTerminationSignals({
+      platform: 'linux',
+      target,
+      onSignal,
+    });
+
+    ops.length = 0;
+    handle.rebindAfterReady();
+
+    // 关键不变式：每个信号必须先 remove 到 0（触发 uv_signal_stop）再 on 到 1（触发 uv_signal_start 重写 sigaction）。
+    expect(ops).toEqual([
+      { op: 'remove', signal: 'SIGTERM', countAfter: 0 },
+      { op: 'on', signal: 'SIGTERM', countAfter: 1 },
+      { op: 'remove', signal: 'SIGINT', countAfter: 0 },
+      { op: 'on', signal: 'SIGINT', countAfter: 1 },
+    ]);
+
+    emitter.emit('SIGINT');
+    expect(onSignal).toHaveBeenCalledTimes(1);
+    expect(onSignal).toHaveBeenCalledWith('SIGINT');
+    handle.dispose();
+  });
+
+  it('preserves triggered guard across rebindAfterReady and ignores events after dispose', () => {
+    const emitter = new EventEmitter();
+    const onSignal = vi.fn();
+    const onDuplicate = vi.fn();
+    const handle = installPosixTerminationSignals({
+      platform: 'darwin',
+      target: emitter as unknown as PosixSignalTarget,
+      onSignal,
+      onDuplicate,
+    });
+
+    emitter.emit('SIGTERM');
+    handle.rebindAfterReady();
+    emitter.emit('SIGTERM');
+    expect(onSignal).toHaveBeenCalledTimes(1);
+    expect(onDuplicate).toHaveBeenCalledTimes(1);
+
+    handle.dispose();
+    handle.rebindAfterReady();
+    expect(emitter.listenerCount('SIGTERM')).toBe(0);
+    expect(emitter.listenerCount('SIGINT')).toBe(0);
   });
 });
