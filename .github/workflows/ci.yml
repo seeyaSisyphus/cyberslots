@@ -95,7 +95,7 @@ jobs:
             # 把失败门禁名与末 30 行上下文抬成一条注解，Annotations API 可匿名读取。
             # 工作流命令按单行解析：必须把 % / CR 转义并用 %0A 连接，否则只有第 1 行进注解。
             # 用 .NET String.Replace（不碰正则），转义在 join 之前 —— 否则 %0A 自身会被转义成 %250A。
-            $tail = ((Get-Content $log -Tail 30) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
             Write-Host "::error::$tail"
             exit $code
           }
@@ -128,7 +128,20 @@ jobs:
         run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
       - name: Behavior gates (ci-behavior)
-        run: npm run check:ci:behavior
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ci-behavior.log'
+          npm run check:ci:behavior 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # job 原始日志需登录才能读（Actions logs API 对匿名请求返回 403），
+            # 把失败门禁名与末 60 行上下文抬成一条注解，Annotations API 可匿名读取。
+            # 工作流命令按单行解析：必须把 % / CR 转义并用 %0A 连接，否则只有第 1 行进注解。
+            # 用 .NET String.Replace（不碰正则），转义在 join 之前 —— 否则 %0A 自身会被转义成 %250A。
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::error::$tail"
+            exit $code
+          }
 
   # ---------------------------------------------------------------- Lane 3
   # 覆盖率棘轮：与 Lane 2 分开跑而不是合并 —— v8 插桩会加重本仓那批
@@ -162,7 +175,20 @@ jobs:
       # 聚合 ci-coverage：test:coverage 与 coverage:selftest 同层并发，
       # coverage:guard 依赖前者（needs），前驱失败则自动跳过而不误报。
       - name: Coverage gates (ci-coverage)
-        run: npm run check:ci:coverage
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ci-coverage.log'
+          npm run check:ci:coverage 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # job 原始日志需登录才能读（Actions logs API 对匿名请求返回 403），
+            # 把失败门禁名与末 60 行上下文抬成一条注解，Annotations API 可匿名读取。
+            # 工作流命令按单行解析：必须把 % / CR 转义并用 %0A 连接，否则只有第 1 行进注解。
+            # 用 .NET String.Replace（不碰正则），转义在 join 之前 —— 否则 %0A 自身会被转义成 %250A。
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::error::$tail"
+            exit $code
+          }
 
   # ---------------------------------------------------------------- Lane 4
   # 跨平台定向：三个 runner 跑同一份 platform 清单（同一 SHA、同一 Node/npm 参数）。
@@ -199,7 +225,20 @@ jobs:
 
       # 与本地 `npm run test:platform` 读同一份清单（聚合 platform → 门禁 platform）。
       - name: Platform gates (platform)
-        run: node scripts/run-gates.mjs platform
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ci-platform.log'
+          node scripts/run-gates.mjs platform 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # job 原始日志需登录才能读（Actions logs API 对匿名请求返回 403），
+            # 把失败门禁名与末 60 行上下文抬成一条注解，Annotations API 可匿名读取。
+            # 工作流命令按单行解析：必须把 % / CR 转义并用 %0A 连接，否则只有第 1 行进注解。
+            # 用 .NET String.Replace（不碰正则），转义在 join 之前 —— 否则 %0A 自身会被转义成 %250A。
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::error::$tail"
+            exit $code
+          }
 
   # ------------------------------------------------------------- 聚合判定
   # 分支保护只挂这一个 required check：lane 增删时不用改保护规则，
