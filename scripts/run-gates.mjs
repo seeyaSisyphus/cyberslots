@@ -1350,17 +1350,80 @@ async function cmdSelftest() {
     // 两种调用形态都要认：三条 Windows lane 走 `npm run check:ci:*`，platform 走
     // `node scripts/run-gates.mjs platform`（矩阵 job 直接调聚合）。只认前者会让
     // 新增 lane 静默漏出并集 —— 正是本判据要防的口径漂移。
-    // static lane 用 `run: |` 包了 tee + 失败注解，命令不再紧跟 `run:`；故这里只要求
-    // 「注释剥离后的 YAML 里出现该调用」——仍然是机器化判据（漏写命令就检测不到 lane）。
-    const invoked = [
-      ...[...ciYml.matchAll(/npm run check:ci:([a-z-]+)/g)].map((m) => `ci-${m[1]}`),
-      ...[...ciYml.matchAll(/node scripts\/run-gates\.mjs ([a-z-]+)/g)].map((m) => m[1]),
-    ];
+    // static lane 用 `run: |` 包了 tee + 失败注解，命令不再紧跟 `run:`；故改为提取 **run 正文**
+    // （单行 `run:` + `run: |` 缩进块，剥掉行尾注释）再按命令起始边界匹配。
+    // 不能退化成全文匹配：`- name: Run npm run check:ci:static` 配 `run: echo skip`、
+    // `run: echo ok # npm run check:ci:static`、`Write-Host "skip npm run check:ci:static"`
+    // 都会让漏跑门禁的 lane 蒙混过关。
+    const stripYamlComment = (s) => {
+      const idx = s.search(/\s#/u);
+      return idx < 0 ? s : s.slice(0, idx);
+    };
+    const extractRunBodies = (yml) => {
+      const lines = yml.split('\n');
+      const out = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        const m = /^(\s*)(?:-\s+)?run:\s*(.*)$/u.exec(lines[i]);
+        if (!m) continue;
+        const indent = m[1].length;
+        const inline = m[2];
+        if (inline && !/^[|>]/u.test(inline)) {
+          out.push(stripYamlComment(inline));
+          continue;
+        }
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const line = lines[j];
+          if (!line.trim()) continue;
+          if (line.length - line.trimStart().length <= indent) break;
+          out.push(stripYamlComment(line.trim()));
+        }
+      }
+      return out.join('\n');
+    };
+    // 命令起始边界：行首 / `;` / `&` / `|` / `(` / `$(` 之后才算真的调用
+    const LANE_CALL_RE =
+      /(?:^|[;&|(]\s*|\$\(\s*)(?:npm run check:ci:([a-z-]+)|node scripts\/run-gates\.mjs ([a-z-]+))/gmu;
+    const laneCallsOf = (yml) =>
+      [...extractRunBodies(yml).matchAll(LANE_CALL_RE)].map((m) => (m[1] ? `ci-${m[1]}` : m[2]));
+    const invoked = laneCallsOf(ciYml);
     const uniq = [...new Set(invoked)].sort();
     const expected = ['ci-behavior', 'ci-coverage', 'ci-static', 'platform'];
     if (JSON.stringify(uniq) !== JSON.stringify(expected)) {
       problems.push(
         `[selftest] CI lane 聚合与预期不符：CI 调用 [${uniq.join(', ')}]，预期 [${expected.join(', ')}]`,
+      );
+    }
+    // 反例自检（可失败性）：步骤名 / 行尾注释 / 被 echo 的字符串里出现 lane 命令，都不算
+    // 「CI 真的调了这条 lane」——放宽成全文匹配时这三种形态会让漏跑的 lane 静默放行。
+    const mentionOnly = [
+      'jobs:',
+      '  static:',
+      '    steps:',
+      '      - name: Run npm run check:ci:static',
+      '        run: echo skip',
+      '      - name: Trailing comment',
+      '        run: echo ok # npm run check:ci:behavior',
+      '      - name: Echoed string',
+      '        run: |',
+      '          Write-Host "skip npm run check:ci:coverage"',
+    ].join('\n');
+    const mentionCalls = laneCallsOf(mentionOnly);
+    if (mentionCalls.length !== 0) {
+      problems.push(
+        `[selftest] 反例未被检出：步骤名/注释/echo 里的 lane 命令不得算调用，实际识别出 ${mentionCalls.join(', ')}`,
+      );
+    }
+    // 正例自检：`run: |` 块正文里的真调用必须被识别（否则 static lane 会被判成漏调）。
+    const blockCall = [
+      '      - name: Static gates (ci-static)',
+      '        run: |',
+      '          $log = Join-Path $env:RUNNER_TEMP "ci-static.log"',
+      '          npm run check:ci:static 2>&1 | Tee-Object -FilePath $log',
+    ].join('\n');
+    const blockCalls = laneCallsOf(blockCall);
+    if (blockCalls.join() !== 'ci-static') {
+      problems.push(
+        `[selftest] 正例未被检出：run: | 块正文里的 check:ci:static 应被识别，实际 ${blockCalls.join(', ') || '未识别'}`,
       );
     }
     // CI 的 platform 矩阵必须同时包含两个 runner：少一个 OS，platform 门禁就退化成

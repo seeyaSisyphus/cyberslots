@@ -322,6 +322,11 @@ function selftest() {
     // 浅克隆时跳过「真实仓库历史规模」断言，仍保留上面四条与文件系统无关的结构断言。
     if (isShallowRepo(ROOT)) {
       console.log('[health-report selftest] 检测到浅克隆：跳过真实仓库历史规模断言（CI 默认 fetch-depth=1）');
+      // 窗口阈值在浅克隆下必然假红，但 readGitWindow 的 `git log --format` 模板必须仍端到端
+      // 可用：用一个必然覆盖 HEAD 的宽窗口取真实记录，模板被改坏（解析出 0 条）时照样判红。
+      // 窗口取 10 年：git approxidate 对更大的天数会溢出（实测 `--since=36500 days ago` 返回 0 条）。
+      const headRecords = readGitWindow(ROOT, 3650);
+      assert(headRecords.length >= 1, `浅克隆下 readGitWindow 仍应解析出 HEAD 提交，实际 ${headRecords.length} 条`);
     } else {
       assert(real.windows.commits112d >= 2000, `真实仓库 112 天提交数预期 >= 2000，实际 ${real.windows.commits112d}`);
       assert(real.windows.engineDirFixes120d >= 150, `真实仓库 120 天引擎目录修复数预期 >= 150，实际 ${real.windows.engineDirFixes120d}`);
