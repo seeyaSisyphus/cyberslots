@@ -3144,6 +3144,10 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
     mkdirSync(parentLogsDir, { recursive: true });
     const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
     writeFileSync(parentTxFile, '', 'utf8');
+    // 事件驱动握手：第 5 步（TURN2_LATE_TASK_SURVIVED）必须在自起回合起跑、转录游标已锚定
+    // 之后再落盘。原先一次性写 5 步 + 25ms 固定延迟，满载（CI coverage lane / 2 核满载）下
+    // 游标消费顺序翻转，第 5 步被当作「回合前既有步骤」整段跳过 → 永不出现（condition timed out）。
+    const lateSignalFile = join(tempRoot, 'late-step-signal');
 
     const h = createAntigravityHarness({
       adapter: {
@@ -3158,8 +3162,12 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
         update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-late', status: 'completed' });
         update({ sessionUpdate: 'tool_call', toolCallId: 'shell-late', kind: 'execute', title: 'sleep 1', status: 'in_progress', rawInput: { CommandLine: 'sleep 1' } });
         result(message.id, { stopReason: 'end_turn' });
-        setTimeout(() => {
-          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+        const lateTx = ${JSON.stringify(parentTxFile)};
+        const lateSignal = ${JSON.stringify(lateSignalFile)};
+        const writeLateTranscript = () => {
+          if (!fs.existsSync(lateSignal)) return;
+          clearInterval(lateTimer);
+          fs.writeFileSync(lateTx, [
             JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
               { name: 'invoke_subagent', args: { Prompt: 'late-sub', Role: 'Late', TypeName: 'research' } },
               { name: 'run_command', args: { CommandLine: 'sleep 1' } },
@@ -3169,7 +3177,8 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
             JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\\nLATE_SHELL_OK\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' }),
             JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN2_LATE_TASK_SURVIVED', tool_calls: [] }),
           ].join('\\n') + '\\n');
-        }, 25);
+        };
+        const lateTimer = setInterval(writeLateTranscript, 5);
       `,
     });
     cleanups.push(async () => {
@@ -3179,6 +3188,10 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
 
     await h.adapter.start();
     await h.adapter.prompt('测试迟到绑定与未链接命令同步');
+    // 等首轮回合彻底结束（游标已收口）再放行子进程落盘迟到转录：先落盘会被当作回合 1
+    // 的既有步骤消费掉，自起回合从 EOF 起读 → TURN2_LATE_TASK_SURVIVED 永不出现。
+    await waitFor(() => of(h.events, 'turn.ended').length >= 1, 30_000);
+    writeFileSync(lateSignalFile, 'go');
 
     await waitFor(() =>
       of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'sub-late' && e.content?.subagent?.transcriptIds?.[0] === childLate) &&
