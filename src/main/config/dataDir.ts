@@ -19,7 +19,7 @@
 import { app, shell } from 'electron';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, posix, win32 } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult, DataDirStatus } from '@shared/ipc';
@@ -130,19 +130,40 @@ const DARWIN_USER_TMPDIR_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:
  * 为什么需要它：darwin 分支要在**任意宿主**上判定 POSIX 临时根（单测在 Windows 宿主上
  * 把 platform 模拟成 darwin）。此时 `/tmp`、`/var/folders/...` 在 Windows 上并不存在，
  * `isPathWithinPhysical` 的 realpath 语义会退化成假阴性；反过来 Windows 的 `%TEMP%`
- * （`C:\Users\RUNNER~1\...`）在 posix 语义下也切不出父级。故这里先做一次纯字符串归一
- * （`\`→`/`、折叠重复分隔符、去尾斜杠、忽略大小写），再做根前缀比较 —— 与磁盘无关。
+ * （`C:\Users\RUNNER~1\...`）在 posix 语义下也切不出父级。
+ *
+ * 两种形态**分开**归一，互不折叠 —— 早先版本统一 `\`→`/` + 无条件小写，在真实 macOS 上
+ * 会误拒三类合法目录：`/tmp/../Users/me/Data`（未折叠 `..`）、`/TMP/data`（POSIX 区分
+ * 大小写）、`/tmp\mydata`（POSIX 下 `\` 是普通文件名字符，见 `util/pathFlavor`）：
+ *  - POSIX 形态（前导 `/`）：`posix.normalize` 折叠 `.`/`..` 与重复分隔符，**保留大小写**，
+ *    反斜杠按普通字符处理；根集合 = 固定 POSIX 临时根 + 宿主 tmpdir（若为 POSIX 形态）；
+ *  - Windows 形态（盘符 / 反斜杠）：`win32.normalize` + 忽略大小写（Windows 文件系统
+ *    大小写不敏感），只用于比对宿主自身的 `%TEMP%`。
  */
 function isTempPathLexical(p: string): boolean {
-  const norm = (s: string): string =>
-    s.replace(/\\/gu, '/').replace(/\/{2,}/gu, '/').replace(/\/+$/u, '').toLowerCase();
-  const child = norm(p);
-  if (!child) return false;
-  const roots = [norm(tmpdir()), '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp'].filter((root) => root.length > 0);
-  if (roots.some((root) => child === root || child.startsWith(`${root}/`))) return true;
-  return /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/t(?:\/|$)/u.test(child);
+  const raw = p.trim();
+  if (!raw) return false;
+  const stripTrailing = (s: string): string => s.replace(/[\\/]+$/u, '');
+  const hostTmp = tmpdir();
+  if (raw.startsWith('/')) {
+    const child = stripTrailing(posix.normalize(raw)) || '/';
+    const roots = ['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp'];
+    if (hostTmp.startsWith('/')) {
+      const hostRoot = stripTrailing(posix.normalize(hostTmp));
+      // 宿主 tmpdir 归一到 `/` 时不作为根（否则任何绝对路径都会被判成临时目录）
+      if (hostRoot.length > 1) roots.push(hostRoot);
+    }
+    if (roots.some((root) => child === root || child.startsWith(`${root}/`))) return true;
+    // `/var/folders/<2>/<id>/T` 形态复用既有常量（不再手写第二份正则）
+    return DARWIN_USER_TMPDIR_RE.test(child);
+  }
+  // 宿主是 POSIX 时，Windows 形态路径不可能落在其临时根下
+  if (hostTmp.startsWith('/')) return false;
+  const child = stripTrailing(win32.normalize(raw)).toLowerCase();
+  const root = stripTrailing(win32.normalize(hostTmp)).toLowerCase();
+  if (root.length < 2) return false;
+  return child === root || child.startsWith(`${root}\\`);
 }
-
 
 /** 兜底指引是否被指向了临时目录。隔离跑打包版（冒烟/探针）曾把临时 userData
  *  经 syncFallbackPointer 写进全局兜底，此后「重建删掉 exe 旁指针 → 穿透读

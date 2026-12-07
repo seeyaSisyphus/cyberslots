@@ -164,6 +164,34 @@ describe('dataDir 临时目录判定', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('darwin 词法兜底不误拒合法目录（.. 折叠 / 区分大小写 / 反斜杠是普通字符）', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    // 目标不可写时 setDataDir 可能因别的原因失败；这里只断言「不得被判成临时目录」
+    const rejectionOf = (target: string): string => {
+      try {
+        setDataDir(target);
+        return '';
+      } catch (err) {
+        return String((err as Error | undefined)?.message ?? err);
+      }
+    };
+    try {
+      // ① 词法上落在 tmpdir 下、归一后回到沙箱内：必须放行（否则用户数据目录被误拒）
+      const escape = `${tmpdir()}/../${state.base.replace(/^\/+/u, '')}/lexical-escape`;
+      setDataDir(escape);
+      expect(fallbackDataDir()).toBe(escape);
+
+      // ② POSIX 区分大小写：`/TMP/...` 不是 `/tmp`
+      expect(rejectionOf('/TMP/cs-lexical-case')).not.toMatch(/临时目录/u);
+      // ③ POSIX 下反斜杠是普通文件名字符：`/tmp\cs-x` 不在 `/tmp` 下
+      expect(rejectionOf('/tmp\\cs-lexical-backslash')).not.toMatch(/临时目录/u);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
   it('darwin 启动时忽略旧版本遗留的临时目录指针及其符号链接别名', async () => {
     const savedPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
