@@ -1105,6 +1105,11 @@ async function runAggregates(
             `[gates] ${r.ok ? '✓' : soft ? '⚠' : '✗'} ${g}` +
               `（${(r.ms / 1000).toFixed(1)}s，exit ${r.code}${soft ? '，允许失败' : ''}）`,
           );
+          // GitHub Actions 里 job 原始日志需登录才能读，只有注解可匿名取；把失败门禁名
+          // 直接抬成注解，避免「只知道 static 红了、不知道红在哪条门禁」。
+          if (!r.ok && !soft && process.env.GITHUB_ACTIONS === 'true') {
+            log(`::error::[gates] ✗ ${g}（exit ${r.code}，${(r.ms / 1000).toFixed(1)}s）`);
+          }
           return r;
         }),
       );
