@@ -11,7 +11,7 @@
  * `--version` 报的是 Electron 自身版本（44.5.1 / 旧版 33.x），绝不能当 Node 版本。
  */
 
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -137,7 +137,13 @@ describe('resolveDshCliForUpdate · 升级锚定的形态判定', () => {
     mkdirSync(binDir, { recursive: true });
     const fakeNode = join(root, process.platform === 'win32' ? 'node.exe' : 'node');
     if (process.platform === 'win32') {
-      copyFileSync(process.execPath, fakeNode);
+      // 硬链接优先：复制 ~80MB 的宿主 node.exe 在 coverage lane 上会让 800ms 版本探针超时，
+      // 候选被误判坏链而回落到 Program Files 的 node（CI windows-latest 实测）。
+      try {
+        linkSync(process.execPath, fakeNode);
+      } catch {
+        copyFileSync(process.execPath, fakeNode);
+      }
     } else {
       writeFileSync(fakeNode, "#!/bin/sh\nprintf '%s\\n' '22.14.0'\nexit 0\n", 'utf8');
       chmodSync(fakeNode, 0o755);

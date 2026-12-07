@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 
@@ -91,7 +91,13 @@ describe('resolveAntigravity', () => {
       dirs.push(dir);
       const nodeBin = join(dir, process.platform === 'win32' ? 'node.exe' : 'node');
       if (process.platform === 'win32') {
-        copyFileSync(process.execPath, nodeBin);
+        // 硬链接优先：复制 ~80MB 的宿主 node.exe 在 coverage lane 上会让 800ms 版本探针超时，
+        // 候选被误判坏链而回落到 Program Files 的 node（CI windows-latest 实测）。
+        try {
+          linkSync(process.execPath, nodeBin);
+        } catch {
+          copyFileSync(process.execPath, nodeBin);
+        }
       } else {
         writeFileSync(nodeBin, "#!/bin/sh\nprintf '%s\\n' '22.14.0'\nexit 0\n", 'utf8');
         chmodSync(nodeBin, 0o755);
