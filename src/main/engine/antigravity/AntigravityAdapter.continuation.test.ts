@@ -41,7 +41,13 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
       await h.adapter.start();
       await h.adapter.prompt('派一个子代理');
       expect(of(h.events, 'turn.ended')[0]).toMatchObject({ backgroundPending: true });
-      expect(of(h.events, 'tool.upsert').at(-1)).toMatchObject({
+      // 取「最后一条 in_progress」而不是「最后一条」：完成通知（fake agent 15ms 后）会把同一张卡
+      // 改成 completed，coverage 满载下它可能在断言前就到 —— 事件历史里那张运行中的后台卡仍在。
+      expect(
+        of(h.events, 'tool.upsert')
+          .filter((event) => event.toolCallId === 'task-async' && event.status === 'in_progress')
+          .at(-1),
+      ).toMatchObject({
         status: 'in_progress',
         content: { background: true, bgTracking: 'live', subagent: { transcriptIds: [childId] } },
       });
@@ -89,8 +95,12 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     await h.adapter.start();
     await h.adapter.prompt('并发派五个子代理');
     const latestCard = (id: string) => of(h.events, 'tool.upsert').filter((event) => event.toolCallId === id).at(-1);
+    // 初始态按「最后一条 in_progress」断言：完成通知（fake agent 40ms 起）会把卡片改成 completed，
+    // 满载下可能早于本循环到达；断言的是「曾以运行中的后台子代理形态落账」，与到达顺序无关。
+    const liveCard = (id: string) =>
+      of(h.events, 'tool.upsert').filter((event) => event.toolCallId === id && event.status === 'in_progress').at(-1);
     for (let index = 0; index < children.length; index += 1) {
-      expect(latestCard(`task-${index}`)).toMatchObject({
+      expect(liveCard(`task-${index}`)).toMatchObject({
         title: `Auditor ${index}`,
         status: 'in_progress',
         content: { background: true, subagent: { transcriptIds: [children[index]] } },
