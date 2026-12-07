@@ -34,7 +34,7 @@ let dir: string;
 let pushed: string[][];
 
 /** macOS FSEvents 批量投递可能滞后：首条推送最多等这么久（Linux 通常 <400ms）。 */
-const FIRST_PUSH_TIMEOUT_MS = 8_000;
+const FIRST_PUSH_TIMEOUT_MS = 15_000;
 /** 首条到达后的静默观察窗：覆盖去抖窗口 + 平台批量投递的尾随事件。 */
 const QUIET_MS = WATCH_DEBOUNCE_MS + 800;
 
@@ -56,10 +56,14 @@ const expectSinglePush = async (path: string): Promise<void> => {
   expect(pushed).toEqual([[path]]);
 };
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'cs-fswatch-'));
   pushed = [];
   initFileWatcher((paths) => pushed.push(paths));
+  // macOS 的 FSEvents 流是异步武装的：initFileWatcher 返回时内核侧监听可能尚未就绪，
+  // 紧接着写盘会整条事件丢失（CI macos-latest 实测：等满 8s 也收不到任何推送）。
+  // 给一个短武装窗，再让用例写盘。
+  await new Promise((resolve) => setTimeout(resolve, 150));
 });
 
 afterEach(() => {
