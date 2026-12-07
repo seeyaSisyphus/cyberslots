@@ -2,7 +2,7 @@
  * Kimi 认证配置只读快照 —— 覆盖上游全部合法凭据形态的布尔投影、生效顺序、冲突、健壮性与
  * 「不泄露」不变量。
  *
- * 事实来源（kimi-code 2.6.3 / 2.8.1 源码，路径相对 `/home/mytit/ai-agent/engines/kimi-code`）：
+ * 事实来源（kimi-code 2.6.3 / 2.8.1 源码，路径相对 `<engines>/kimi-code`）：
  *  · `packages/agent-core-v2/src/llm-adapter/model/model-auth.ts` resolveModelAuthMaterial ——
  *    模型级 api_key / oauth 最优先，其次 provider 的 api_key / api_key_env / env 子表惯用键 /
  *    oauth / 云厂商环境凭据；`resolveEndpointBaseUrl` —— bedrock 解析不出 region 直接抛。
