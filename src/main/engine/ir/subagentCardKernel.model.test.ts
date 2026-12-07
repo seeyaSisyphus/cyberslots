@@ -74,6 +74,13 @@ describe('SubagentCardKernel (K7) model property tests', () => {
             const res = reduceSubagentCardKernel(state, sig, profile, clock);
             state = res.state;
 
+            // `opened` 对同一 toolCallId 是**重开**（新一次尝试）：卡片行内容按新卡从空开始，
+            // 不应把上一张卡的非空行当成「必须保留」。故重开时清掉该 id 的记忆，
+            // 让下面的不变量只在同一张卡的生命周期内成立。
+            if (sig.kind === 'subagent.signal' && sig.phase === 'opened') {
+              nonEmptyLines.delete(sig.toolCallId);
+            }
+
             if (profile.supportsCards === false) {
               expect(res.frames).toEqual([]);
               continue;
