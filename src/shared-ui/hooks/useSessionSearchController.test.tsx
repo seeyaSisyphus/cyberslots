@@ -375,4 +375,34 @@ describe('useSessionSearchController', () => {
     expect(plain.visibleMatchesCount).toBe(2);
     expect(plain.groups.length).toBe(1);
   });
+
+  it('挂载期已提交词仅 trim 后等价时保留折叠态；空白输入复位才清空', () => {
+    act(() =>
+      root.render(
+        <Probe
+          executeSearch={vi.fn(async () => [])}
+          initialQuery="alpha"
+          initialCommittedQuery="  alpha  "
+          initialCollapsedGroups={['s1']}
+        />,
+      ),
+    );
+
+    // effect 只比较 trim 后的已提交词：初始值前后空白不触发清空
+    expect(latest!.committedQuery).toBe('  alpha  ');
+    expect(latest!.collapsedGroups.has('s1')).toBe(true);
+
+    // 仅编辑输入现值（未提交）不清折叠态
+    act(() => {
+      latest!.handleInputChange('alpha2');
+    });
+    expect(latest!.collapsedGroups.has('s1')).toBe(true);
+
+    // 空白输入走清空复位：已提交词归一为 ''，折叠态清空
+    act(() => {
+      latest!.handleInputChange('   ');
+    });
+    expect(latest!.committedQuery).toBe('');
+    expect(latest!.collapsedGroups.size).toBe(0);
+  });
 });

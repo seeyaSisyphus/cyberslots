@@ -209,4 +209,80 @@ describe('useEffortSliderController', () => {
     expect(latest.handleKeyDown('ArrowLeft')).toBe(true);
     expect(onCommit).toHaveBeenLastCalledWith(0);
   });
+
+  it('P2-6 补充：未拖拽时 cancel/move 为空操作，重复 down 与非活动指针被忽略，同档 move 去抖', () => {
+    const onCommit = vi.fn();
+    const onStepChange = vi.fn();
+    const onPreviewChange = vi.fn();
+    act(() => {
+      root.render(
+        React.createElement(Harness, { index: 0, count: 4, onCommit, onStepChange, onPreviewChange }),
+      );
+    });
+
+    // 未拖拽时 pointercancel 直接返回：不改预览也不回调
+    act(() => latest.handlePointerCancel(5));
+    expect(latest.isDragging).toBe(false);
+    expect(onPreviewChange).not.toHaveBeenCalled();
+
+    // 未拖拽时 pointermove 直接返回（无预览可更新）
+    act(() => latest.handlePointerMove(100, RECT, 5));
+    expect(onStepChange).not.toHaveBeenCalled();
+    expect(latest.displayIndex).toBe(0);
+
+    // 主指针起拖到第 1 档
+    act(() => latest.handlePointerDown(100, RECT, { pointerId: 10, button: 0 }));
+    expect(latest.isDragging).toBe(true);
+    expect(latest.displayIndex).toBe(1);
+    expect(onStepChange).toHaveBeenCalledTimes(1);
+
+    // 拖拽中重复 pointerdown 被忽略：不得重置拖拽起点/预览
+    act(() => latest.handlePointerDown(300, RECT, { pointerId: 11, button: 0 }));
+    expect(latest.displayIndex).toBe(1);
+    expect(onStepChange).toHaveBeenCalledTimes(1);
+
+    // 非活动指针的 pointercancel 被忽略，拖拽继续
+    act(() => latest.handlePointerCancel(99));
+    expect(latest.isDragging).toBe(true);
+    expect(latest.displayIndex).toBe(1);
+
+    // 移到与上次预览相同的档位：不重复回调
+    act(() => latest.handlePointerMove(100, RECT, 10));
+    expect(latest.displayIndex).toBe(1);
+    expect(onStepChange).toHaveBeenCalledTimes(1);
+    expect(onPreviewChange).toHaveBeenCalledTimes(1);
+
+    // 真正移动才更新预览，松手按最终档位提交
+    act(() => latest.handlePointerMove(200, RECT, 10));
+    expect(latest.displayIndex).toBe(2);
+    expect(onStepChange).toHaveBeenCalledTimes(2);
+    act(() => latest.handlePointerUp(10));
+    expect(onCommit).toHaveBeenCalledWith(2);
+  });
+
+  it('P2-6 补充：disabled 渲染已提交后，切 disabled 前入队的 pointerdown 起拖，pointerup 守卫拒绝提交', () => {
+    const onCommit = vi.fn();
+    const onPreviewChange = vi.fn();
+    act(() => {
+      root.render(React.createElement(Harness, { index: 0, count: 4, onCommit, onPreviewChange }));
+    });
+    const enabledApi = latest;
+
+    // 拖拽途中切 disabled：effect 正常路径已取消预览
+    act(() => {
+      root.render(React.createElement(Harness, { index: 0, count: 4, disabled: true, onCommit, onPreviewChange }));
+    });
+    expect(latest.isDragging).toBe(false);
+
+    // 竞态：disabled 已提交，但 pointerdown 是切 disabled 之前入队的陈旧回调，
+    // 它仍会写入共享 refs 让拖拽处于进行中；disabled 渲染出的 pointerup 必须拦下。
+    act(() => enabledApi.handlePointerDown(100, RECT, { pointerId: 31, button: 0 }));
+    expect(latest.isDragging).toBe(true);
+    act(() => latest.handlePointerUp(31));
+
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(latest.isDragging).toBe(false);
+    expect(latest.displayIndex).toBe(0);
+    expect(onPreviewChange).toHaveBeenLastCalledWith(null);
+  });
 });

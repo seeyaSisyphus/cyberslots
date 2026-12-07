@@ -432,4 +432,54 @@ describe('useSkillProposalController', () => {
     await act(async () => { api.recheck(); });
     await flush();
   });
+
+  it('保存未决时组件卸载：迟到的完成不再排重查定时器', async () => {
+    vi.useFakeTimers();
+    let resolveSave: (value: SkillProposalSaveResult) => void = () => {};
+    const saveProposal = vi.fn(
+      () =>
+        new Promise<SkillProposalSaveResult>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onSaveSuccess = vi.fn();
+
+    let api!: Api;
+    await act(async () => {
+      root.render(
+        <Harness
+          items={[{ name: 'n1', kind: 'new' }]}
+          sessionId="s-unmount"
+          messageId="m-unmount"
+          msgStatus="completed"
+          readOnly={false}
+          fetchStatus={async () => ({
+            ok: true,
+            items: [{ index: 0, state: 'ready', target: { kind: 'managed', name: 'n1' }, currentHash: 'h' }],
+          })}
+          saveProposal={saveProposal}
+          onSaveSuccess={onSaveSuccess}
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    await flush();
+
+    await act(async () => { api.onSaveClick(0); });
+    expect(saveProposal).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 卸载触发 effect 清理：mounted=false，已有定时器全部清掉
+    await act(async () => { root.render(null); });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 迟到的保存完成仍会回调 onSaveSuccess，但 scheduleRecheck 必须被 mounted 守卫拦下，
+    // 不能再武装 300ms 重查定时器（否则会对已卸载组件排一次无意义的重查）
+    await act(async () => {
+      resolveSave({ ok: true, targets: [], alreadySaved: false });
+      await Promise.resolve();
+    });
+    expect(onSaveSuccess).toHaveBeenCalledWith('saved');
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

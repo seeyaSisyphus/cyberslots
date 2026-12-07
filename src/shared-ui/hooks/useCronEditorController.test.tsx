@@ -448,4 +448,52 @@ describe('useCronEditorController', () => {
     await act(async () => { apiManual.switchKind('repeat'); });
     expect(apiManual.repeatInvalid).toBe(false);
   });
+
+  it('setBindMode 同模式 no-op；headless→bound 在 switch 模式下物化 switchEngine 快照；snapshotFor(undefined) 返回空快照', async () => {
+    let api!: Api;
+    let getTask!: () => CronTaskLike;
+    await act(async () => {
+      root.render(
+        <Harness
+          initialTask={{
+            id: 'bm1',
+            name: 'BindMode',
+            prompt: 'go',
+            cron: '0 9 * * *',
+            crons: ['0 9 * * *'],
+            engine: 'codex',
+            switchEngine: 'kimi',
+          }}
+          engineDefaults={{ kimi: { modelId: 'kimi-k2', effort: 'high' } }}
+          onReady={(a, gt) => {
+            api = a;
+            getTask = gt;
+          }}
+        />,
+      );
+    });
+
+    // 无 sessionId → headless；已有 switchEngine → engineMode 初始为 switch
+    expect(api.bindMode).toBe('headless');
+    expect(api.engineMode).toBe('switch');
+
+    // 目标引擎缺失（无头任务未选引擎）时快照必须是全空，不得抛错
+    expect(api.snapshotFor(undefined)).toEqual({
+      modelId: undefined,
+      effort: undefined,
+      agentPreset: undefined,
+    });
+
+    // 同模式切换是 no-op：不得重写 task 引用
+    const before = getTask();
+    await act(async () => { api.setBindMode('headless'); });
+    expect(getTask()).toBe(before);
+
+    // headless → bound 且已处于 switch 模式：物化 switchEngine 的模型/档位快照
+    await act(async () => { api.setBindMode('bound'); });
+    expect(api.bound).toBe(true);
+    expect(getTask().switchEngine).toBe('kimi');
+    expect(getTask().modelId).toBe('kimi-k2');
+    expect(getTask().effort).toBe('high');
+  });
 });

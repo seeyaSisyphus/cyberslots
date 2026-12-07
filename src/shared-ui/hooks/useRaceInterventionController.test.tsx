@@ -364,7 +364,7 @@ describe('useRaceInterventionController', () => {
     expect(api.sending).toBe(false);
   });
 
-  it('受控 open / onOpenChange 与 closeOnSuccess=false 协同工作', async () => {
+  it('受控 open / onOpenChange 与 closeOnSuccess（false 保留、默认关闭）协同工作', async () => {
     const onOpenChange = vi.fn();
     const onSubmit = vi.fn().mockResolvedValue(true);
     let api!: UseRaceInterventionControllerResult;
@@ -398,5 +398,106 @@ describe('useRaceInterventionController', () => {
       api.toggleOpen();
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    // closeOnSuccess 默认 true：受控态提交成功后必须回调关闭
+    onOpenChange.mockClear();
+    await act(async () => {
+      root.render(
+        <Harness
+          options={{ steerNative: true, open: true, onOpenChange, onSubmit }}
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    await act(async () => {
+      api.setText('提交后收起');
+    });
+    await act(async () => {
+      await expect(api.submit()).resolves.toBe(true);
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    // reset()：受控态同样回调关闭并清空草稿
+    await act(async () => {
+      api.setText('待清空');
+    });
+    onOpenChange.mockClear();
+    await act(async () => {
+      api.reset();
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(api.text).toBe('');
+
+    // 受控态切到不可介入：steerable 变化时主动回调关闭
+    onOpenChange.mockClear();
+    await act(async () => {
+      root.render(
+        <Harness
+          options={{ steerNative: true, open: true, onOpenChange, onSubmit, steerable: false }}
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('setReplacingSteerId / clearDraft 清空草稿与保留附件；steerable=false 时 setOpen/beginEdit 被拒绝', async () => {
+    let api!: UseRaceInterventionControllerResult;
+    await act(async () => {
+      root.render(<Harness options={{ steerNative: true }} onReady={(a) => (api = a)} />);
+    });
+
+    // 再编辑一条带 3 个附件的已退回指令：锚点与保留附件计数同时生效
+    await act(async () => {
+      api.beginEdit({ id: 's-1', text: '原指令', mode: 'steer', attachmentCount: 3 });
+    });
+    expect(api.text).toBe('原指令');
+    expect(api.replacingSteerId).toBe('s-1');
+    expect(api.attachmentSummary.keptCount).toBe(3);
+    expect(api.open).toBe(true);
+
+    // 放弃替换：清空锚点同时清空保留附件计数
+    await act(async () => {
+      api.setReplacingSteerId(null);
+    });
+    expect(api.replacingSteerId).toBeNull();
+    expect(api.attachmentSummary.keptCount).toBe(0);
+
+    // 重新编辑后 clearDraft：文本 / 锚点 / 保留附件全部清空
+    await act(async () => {
+      api.beginEdit({ id: 's-2', text: '第二条', mode: 'interrupt', attachmentCount: 1 });
+    });
+    expect(api.attachmentSummary.keptCount).toBe(1);
+    await act(async () => {
+      api.clearDraft();
+    });
+    expect(api.text).toBe('');
+    expect(api.replacingSteerId).toBeNull();
+    expect(api.attachmentSummary.keptCount).toBe(0);
+
+    await act(async () => {
+      api.setOpen(false);
+    });
+    expect(api.open).toBe(false);
+
+    // steerable=false：展开与再编辑都必须被拒绝
+    await act(async () => {
+      root.render(<Harness options={{ steerNative: true, steerable: false }} onReady={(a) => (api = a)} />);
+    });
+    await act(async () => {
+      api.setOpen(true);
+    });
+    expect(api.open).toBe(false);
+    await act(async () => {
+      api.beginEdit({ id: 's-3', text: '不该生效', mode: 'steer', attachmentCount: 1 });
+    });
+    expect(api.text).toBe('');
+    expect(api.replacingSteerId).toBeNull();
+
+    // 恢复可介入后，此前被拒绝的 setOpen 不得在内部留下「已展开」状态
+    await act(async () => {
+      root.render(<Harness options={{ steerNative: true }} onReady={(a) => (api = a)} />);
+    });
+    expect(api.open).toBe(false);
   });
 });

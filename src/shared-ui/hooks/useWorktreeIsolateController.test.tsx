@@ -440,4 +440,143 @@ describe('useWorktreeIsolateController', () => {
     expect(api.precheck?.baseBranches).toEqual(['recovered-sync']);
     expect(api.canSubmit).toBe(true);
   });
+
+  it('open 但缺 sessionId 时清空 precheck/分支/错误且不拉取；关闭态 reloadPrecheck 与 submit 为空操作', async () => {
+    const loadPrecheck = vi.fn(async () => makePrecheck());
+    const submitBranch = vi.fn(async () => ({ id: 'new-1' }));
+    let api!: Api;
+
+    await act(async () => {
+      root.render(
+        <Harness open={true} sessionId="s1" loadPrecheck={loadPrecheck} submitBranch={submitBranch} onReady={(a) => (api = a)} />,
+      );
+    });
+    await flush();
+    expect(api.canSubmit).toBe(true);
+
+    // 先造出分支草稿与服务端错误，验证缺 sessionId 时一并清空
+    act(() => {
+      api.setBranchName('feat/x');
+    });
+    await act(async () => {
+      submitBranch.mockRejectedValueOnce(new Error('disk full'));
+      expect(await api.submit()).toBeNull();
+    });
+    expect(api.submitError).toBe('disk full');
+    expect(api.branchName).toBe('feat/x');
+
+    await act(async () => {
+      root.render(
+        <Harness open={true} sessionId={null} loadPrecheck={loadPrecheck} submitBranch={submitBranch} onReady={(a) => (api = a)} />,
+      );
+    });
+    expect(loadPrecheck).toHaveBeenCalledTimes(1);
+    expect(api.precheck).toBeNull();
+    expect(api.precheckError).toBeNull();
+    expect(api.branchName).toBe('');
+    expect(api.branchFieldError).toBeNull();
+    expect(api.submitError).toBeNull();
+    expect(api.canSubmit).toBe(false);
+
+    // 关闭态：reloadPrecheck / submit 都不得发起请求
+    await act(async () => {
+      root.render(
+        <Harness open={false} sessionId="s1" loadPrecheck={loadPrecheck} submitBranch={submitBranch} onReady={(a) => (api = a)} />,
+      );
+    });
+    act(() => {
+      api.reloadPrecheck();
+    });
+    expect(loadPrecheck).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      expect(await api.submit()).toBeNull();
+    });
+    expect(submitBranch).toHaveBeenCalledTimes(1);
+  });
+
+  it('precheck 不合格时 submit 直接拒绝；关闭后迟到的 precheck 失败与提交成功回包都被丢弃', async () => {
+    // 1) precheck 不合格：submit 直接返回 null，不调用 submitBranch
+    const ineligible = vi.fn(async () =>
+      makePrecheck({ eligible: false, reason: 'has-changes', changedCount: 2 }),
+    );
+    const submitBranch = vi.fn(async () => ({ id: 'should-not-happen' }));
+    let api!: Api;
+    await act(async () => {
+      root.render(
+        <Harness open={true} sessionId="s1" loadPrecheck={ineligible} submitBranch={submitBranch} onReady={(a) => (api = a)} />,
+      );
+    });
+    await flush();
+    expect(api.precheck?.eligible).toBe(false);
+    act(() => {
+      api.setBranchName('feat/x');
+    });
+    await act(async () => {
+      expect(await api.submit()).toBeNull();
+    });
+    expect(submitBranch).not.toHaveBeenCalled();
+
+    // 2) precheck 迟到失败但对话框已关闭：错误回包被 nonce 守卫丢弃
+    const failDef = deferred<WorktreeIsolatePrecheck>();
+    const lateFail = vi.fn(() => failDef.promise);
+    await act(async () => {
+      root.render(
+        <Harness open={true} sessionId="s2" loadPrecheck={lateFail} submitBranch={submitBranch} onReady={(a) => (api = a)} />,
+      );
+    });
+    expect(api.loadingPrecheck).toBe(true);
+    await act(async () => {
+      root.render(
+        <Harness open={false} sessionId="s2" loadPrecheck={lateFail} submitBranch={submitBranch} onReady={(a) => (api = a)} />,
+      );
+    });
+    await act(async () => {
+      failDef.reject(new Error('late precheck failure'));
+      await Promise.resolve();
+    });
+    expect(api.precheckError).toBeNull();
+    expect(api.loadingPrecheck).toBe(false);
+
+    // 3) 提交成功但回包到达前已关闭：不得触发 onSuccess
+    const okDef = deferred<{ id: string }>();
+    const lateSubmit = vi.fn(() => okDef.promise);
+    const onSuccess = vi.fn();
+    await act(async () => {
+      root.render(
+        <Harness
+          open={true}
+          sessionId="s3"
+          loadPrecheck={async () => makePrecheck()}
+          submitBranch={lateSubmit}
+          onSuccess={onSuccess}
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    await flush();
+    expect(api.canSubmit).toBe(true);
+    let pending!: Promise<{ id: string } | null>;
+    await act(async () => {
+      pending = api.submit();
+    });
+    expect(api.submitting).toBe(true);
+    await act(async () => {
+      root.render(
+        <Harness
+          open={false}
+          sessionId="s3"
+          loadPrecheck={async () => makePrecheck()}
+          submitBranch={lateSubmit}
+          onSuccess={onSuccess}
+          onReady={(a) => (api = a)}
+        />,
+      );
+    });
+    await act(async () => {
+      okDef.resolve({ id: 'late-ok' });
+      expect(await pending).toBeNull();
+    });
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(api.submitting).toBe(false);
+  });
 });
