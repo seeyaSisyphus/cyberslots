@@ -180,7 +180,6 @@ export function useSessionSearchController<THit extends SessionSearchHitLike>({
 
   const reqSeqRef = useRef(0);
   const aliveRef = useRef(true);
-  const prevCommittedTrimmedRef = useRef(initialCommittedQuery.trim());
   const executeSearchRef = useRef(executeSearch);
   executeSearchRef.current = executeSearch;
   const onQueryChangeRef = useRef(onQueryChange);
@@ -197,15 +196,6 @@ export function useSessionSearchController<THit extends SessionSearchHitLike>({
       reqSeqRef.current += 1;
     };
   }, []);
-
-  // 已提交搜索词变化时清空折叠态（仅对比 trim 后词，保留挂载期 initialCollapsedGroups）
-  useEffect(() => {
-    const trimmed = committedQuery.trim();
-    if (trimmed !== prevCommittedTrimmedRef.current) {
-      prevCommittedTrimmedRef.current = trimmed;
-      setCollapsedGroups(new Set());
-    }
-  }, [committedQuery]);
 
   const invalidate = useCallback((): void => {
     reqSeqRef.current += 1;
@@ -262,7 +252,6 @@ export function useSessionSearchController<THit extends SessionSearchHitLike>({
     onQueryChangeRef.current?.(val);
     if (!val.trim()) {
       reqSeqRef.current += 1;
-      prevCommittedTrimmedRef.current = '';
       setCommittedQuery('');
       setRawHits([]);
       setSearching(false);
@@ -275,7 +264,6 @@ export function useSessionSearchController<THit extends SessionSearchHitLike>({
   const submitSearch = useCallback((): boolean => {
     if (searchEnterIntent(query, committedQuery) !== 'run') return false;
     const trimmed = query.trim();
-    prevCommittedTrimmedRef.current = trimmed;
     setCommittedQuery(trimmed);
     setCollapsedGroups(new Set());
     onCommitSubmitRef.current?.();
@@ -285,7 +273,6 @@ export function useSessionSearchController<THit extends SessionSearchHitLike>({
 
   const clearSearch = useCallback((options?: { readonly resetFilterMode?: boolean }): void => {
     reqSeqRef.current += 1;
-    prevCommittedTrimmedRef.current = '';
     setQuery('');
     setCommittedQuery('');
     setRawHits([]);
