@@ -93,7 +93,9 @@ jobs:
           if ($code -ne 0) {
             # job 原始日志需登录才能读（Actions logs API 对匿名请求返回 403），
             # 把失败门禁名与末 30 行上下文抬成一条注解，Annotations API 可匿名读取。
-            $tail = (Get-Content $log -Tail 30) -join "`n"
+            # 工作流命令按单行解析：必须把 % / CR 转义并用 %0A 连接，否则只有第 1 行进注解。
+            # 用 .NET String.Replace（不碰正则），转义在 join 之前 —— 否则 %0A 自身会被转义成 %250A。
+            $tail = ((Get-Content $log -Tail 30) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
             Write-Host "::error::$tail"
             exit $code
           }

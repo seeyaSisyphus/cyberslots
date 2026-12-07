@@ -190,7 +190,9 @@ function cmdCheck() {
           r.status === 'regressed'
             ? `${r.current}% < 基线 ${r.baseline}%（退步 ${(r.baseline - r.current).toFixed(2)} 个百分点）`
             : `${r.current}% 是新分区，尚未登记基线`;
-        console.error(`::error::[coverage] ${r.key} ${detail}`);
+        // 工作流命令只在 stdout 解析（stderr 上的 `::error::` 只会变成普通错误文本，
+        // 注解不会生成），故这里必须走 console.log。
+        console.log(`::error::[coverage] ${r.key} ${detail}`);
       }
     }
     console.error(
