@@ -50,10 +50,20 @@ function fallbackFile(): string {
 
 function fallbackDataDir(): string | undefined {
   try {
-    const raw = JSON.parse(readFileSync(fallbackFile(), 'utf8')) as { dataDir?: unknown };
+    const raw = JSON.parse(readFileSync(fallbackFile(), 'utf8')) as { dataDir?: string };
     return typeof raw.dataDir === 'string' ? raw.dataDir : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** 目标可能因别的原因失败（不可写 / 父目录不存在）；这里只取「拒绝原因」用于断言不是临时目录。 */
+function tempRejectionOf(target: string): string {
+  try {
+    setDataDir(target);
+    return '';
+  } catch (err) {
+    return String((err as Error | undefined)?.message ?? err);
   }
 }
 
@@ -164,29 +174,29 @@ describe('dataDir 临时目录判定', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('darwin 词法兜底不误拒合法目录（.. 折叠 / 区分大小写 / 反斜杠是普通字符）', () => {
+  it.skipIf(process.platform === 'win32')('darwin 词法兜底不误拒合法目录（.. 折叠 / 反斜杠是普通字符）', () => {
     const savedPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
     process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
-    // 目标不可写时 setDataDir 可能因别的原因失败；这里只断言「不得被判成临时目录」
-    const rejectionOf = (target: string): string => {
-      try {
-        setDataDir(target);
-        return '';
-      } catch (err) {
-        return String((err as Error | undefined)?.message ?? err);
-      }
-    };
     try {
-      // ① 词法上落在 tmpdir 下、归一后回到沙箱内：必须放行（否则用户数据目录被误拒）
+      // ① 词法上落在 tmpdir 下、归一后离开临时根：不得判成临时目录（旧实现未折叠 .. 会误拒）
       const escape = `${tmpdir()}/../${state.base.replace(/^\/+/u, '')}/lexical-escape`;
-      setDataDir(escape);
-      expect(fallbackDataDir()).toBe(escape);
+      expect(tempRejectionOf(escape)).not.toMatch(/临时目录/u);
+      // ② POSIX 下反斜杠是普通文件名字符：`/tmp\cs-x` 不在 `/tmp` 下（旧实现 `\`→`/` 会误拒）
+      expect(tempRejectionOf('/tmp\\cs-lexical-backslash')).not.toMatch(/临时目录/u);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
 
-      // ② POSIX 区分大小写：`/TMP/...` 不是 `/tmp`
-      expect(rejectionOf('/TMP/cs-lexical-case')).not.toMatch(/临时目录/u);
-      // ③ POSIX 下反斜杠是普通文件名字符：`/tmp\cs-x` 不在 `/tmp` 下
-      expect(rejectionOf('/tmp\\cs-lexical-backslash')).not.toMatch(/临时目录/u);
+  it.skipIf(process.platform !== 'linux')('darwin 词法兜底保留大小写：大小写不同的临时根不是临时目录', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    try {
+      // 只能在大写敏感宿主上断言：macOS 默认 APFS 大小写不敏感，`/TMP` 物理上就是 `/tmp`，
+      // 由物理分支正确判为临时目录（这是对的，不是词法误拒）。
+      expect(tempRejectionOf('/TMP/cs-lexical-case')).not.toMatch(/临时目录/u);
     } finally {
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
     }
