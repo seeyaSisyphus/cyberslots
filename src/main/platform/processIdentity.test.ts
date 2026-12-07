@@ -16,10 +16,23 @@ import { alive, identity, terminate, waitExit } from './processIdentity';
 /** 真进程用例预算；满载下 spawn + 3s 宽限可能顶到十几秒（契约 417）。 */
 const PROCESS_TIMEOUT_MS = 60_000;
 
+/**
+ * Windows 上 `identity` 走 PowerShell + WMI（内部 5s 预算），满载 runner 偶发超时 → undefined，
+ * 把「WMI 慢」误判成「身份读不到」（platform lane windows 实测红）。轮询重试到读出身份或预算用尽。
+ */
+async function identityEventually(pid: number, budgetMs = 15_000): Promise<string | undefined> {
+  const deadline = Date.now() + budgetMs;
+  for (;;) {
+    const id = await identity(pid);
+    if (id !== undefined || Date.now() >= deadline) return id;
+    await new Promise<void>((r) => setTimeout(r, 250));
+  }
+}
+
 describe('进程身份', () => {
   it('自身进程存活、身份可读', async () => {
     expect(alive(process.pid)).toBe(true);
-    await expect(identity(process.pid)).resolves.toBeTruthy();
+    await expect(identityEventually(process.pid)).resolves.toBeTruthy();
   });
 
   it('已退出的进程判死且身份不可读', async () => {
@@ -40,7 +53,7 @@ describe('进程身份', () => {
     });
     await once(child, 'spawn');
     const pid = child.pid!;
-    const childIdentity = await identity(pid);
+    const childIdentity = await identityEventually(pid);
     expect(childIdentity).toBeTruthy();
     const exited = once(child, 'exit');
     try {
@@ -60,7 +73,7 @@ describe('进程身份', () => {
     });
     await once(child, 'spawn');
     const pid = child.pid!;
-    const childIdentity = await identity(pid);
+    const childIdentity = await identityEventually(pid);
     expect(childIdentity).toBeTruthy();
     try {
       await terminate(pid, `${childIdentity}-drifted`, { group: false });
