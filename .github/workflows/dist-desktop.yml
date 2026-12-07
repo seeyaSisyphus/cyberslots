@@ -1,5 +1,18 @@
 name: Desktop Build
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      upload_artifact:
+        description: Upload unpacked dist/ as a 1-day Actions artifact (default false to save Actions storage)
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: dist-desktop-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-desktop:
@@ -38,12 +51,14 @@ jobs:
           # Assert no remote chunks in output
           find out/main -name "*.js" -exec grep -l "remoteService\|RemoteHost" {} \; | grep -q "." && exit 1 || true
       
+      # Default off on push/PR: uploading ~150MB dist/ on every commit exhausts the 0.5 GB Actions storage quota.
       - name: Upload Desktop Artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_artifact == true }}
         uses: actions/upload-artifact@v4
         with:
           name: cyberslots-desktop
           path: dist/
-          retention-days: 7
+          retention-days: 1
       
       - name: Measure Package Size
         run: |
