@@ -1181,6 +1181,11 @@ describe('ChangeTracker 精度优先归因（E2/E3/E4）', () => {
     tracker.noteFileCapable('failwin-b', 'b1', 'in_progress', 'shell');
     tracker.noteShellPaths('failwin-b', [path], root);
     writeFileSync(path, 'a writes then exits non-zero\n');
+    // 写与「失败终态」之间留一个调度拍：Windows 的 Date.now() 粒度约 15.6ms，而 NTFS mtime
+    // 带亚毫秒精度 —— 同一拍内先写后失败时 mtime 会落在失败时刻之后，跨会话否决窗口
+    // [start, failure+PAD] 覆盖不到，B 会误认领（CI windows-latest 实测）。真实命令从写完到
+    // 退出本来就有延迟，这里显式化该延迟而不是放宽断言。
+    await new Promise((resolve) => setTimeout(resolve, 25));
     tracker.noteFileCapable('failwin-a', 'a1', 'failed', 'shell');
 
     await tracker.scanTurnEnd('failwin-b', root);
