@@ -543,9 +543,16 @@ describe('resume session_id 错配兜底', () => {
         throw new Error(`request not sent: ${substr}`);
       };
 
+      // 与用例无关的进程级单例去抖（compatAudit 1.5s / claudeModelWindows 0.5s）随时可能在场，
+      // 使 getTimerCount() 的绝对值在 CI 上不可判定。它们都 ≤1.5s，推进 1.6s 即可排空；
+      // 8s 的内部命令定时器仍在，故「完成态计数归零」的泄漏判据不受影响。
+      const flushShortDebounces = async (): Promise<void> => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      };
+
       const g1 = session.adapter.setGoal!('第一目标');
       await flushToRequest('/goal 第一目标');
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
       await session.push({
         type: 'active_goal',
         session_id: 'expected-id',
@@ -553,16 +560,17 @@ describe('resume session_id 错配兜底', () => {
       });
       await session.push(resultFrame('expected-id'));
       await g1;
+      await flushShortDebounces();
       expect(vi.getTimerCount()).toBe(0);
 
       await vi.advanceTimersByTimeAsync(3_000);
 
       const g2 = session.adapter.setGoal!('第二目标');
       await flushToRequest('/goal clear');
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
       await session.push(resultFrame('expected-id'));
       await flushToRequest('/goal 第二目标');
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
       await vi.advanceTimersByTimeAsync(6_000);
       await session.push({
         type: 'active_goal',
@@ -571,16 +579,19 @@ describe('resume session_id 错配兜底', () => {
       });
       await session.push(resultFrame('expected-id'));
       await g2;
+      await flushShortDebounces();
       expect(vi.getTimerCount()).toBe(0);
 
       const p1 = session.adapter.prompt('首轮文本', undefined, 'high');
       await flushToRequest('/effort high');
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
       await session.push(resultFrame('expected-id'));
       await flushToRequest('首轮文本');
+      await flushShortDebounces();
       expect(vi.getTimerCount()).toBe(0);
       await session.push(resultFrame('expected-id'));
       await p1;
+      await flushShortDebounces();
       expect(vi.getTimerCount()).toBe(0);
 
       await vi.advanceTimersByTimeAsync(9_000);

@@ -98,8 +98,8 @@ describe('resolveSystemNode', () => {
     } finally {
       if (savedPath === undefined) delete process.env.PATH;
       else process.env.PATH = savedPath;
-      rmSync(dirA, { recursive: true, force: true });
-      rmSync(dirB, { recursive: true, force: true });
+      rmSync(dirA, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      rmSync(dirB, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });
@@ -307,7 +307,7 @@ describe('findSystemNode 平台候选（可注入，不改 process.platform）',
       ).toBeNull();
       expect(calls).toBeLessThanOrEqual(4);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -330,7 +330,7 @@ describe('findSystemNode 平台候选（可注入，不改 process.platform）',
         probeVersion: () => true,
       })).toBe(linked);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });
