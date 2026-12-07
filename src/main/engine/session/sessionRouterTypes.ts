@@ -37,7 +37,8 @@ export interface RuntimeSnap {
 export interface EventRouterHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => Pick<AppSettings, 'errorRetry' | 'notifications' | 'language'> };
-  readonly messageStore: Pick<MessageStore, 'fold' | 'append' | 'flush' | 'snapshot' | 'digestOf'>;
+  readonly messageStore: Pick<MessageStore, 'fold' | 'append' | 'flush' | 'snapshot' | 'digestOf'> &
+    Partial<Pick<MessageStore, 'getHydratedSync' | 'hydrateMessagesSync'>>;
   readonly changes: Pick<
     ChangeTracker,
     | 'noteTurnEnded'

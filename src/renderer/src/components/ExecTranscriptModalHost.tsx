@@ -30,6 +30,7 @@ import { useChatStore } from '../store/chatStore';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
+import { MOTION_MODAL, resolveMotionMs } from '../lib/motionTokens';
 import { SubagentTranscriptModal } from './SubagentTranscript';
 
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
@@ -148,6 +149,76 @@ export default function ExecTranscriptModalHost({
 
   const lastTargetKeyRef = useRef('');
   const transcriptTargetKey = msgId && transcriptAgentId ? `${sessionId}|${msgId}|${transcriptAgentId}` : '';
+  const dataFor =
+    data && transcriptAgentId !== undefined && data.forId === transcriptAgentId ? data.data : undefined;
+  const legacyBatch = (msg?.content?.subagent?.transcriptIds?.length ?? 0) > 1;
+  const hasInlineTranscript = Boolean(msg?.content?.progress?.transcript?.length);
+  const taskDeferredRef =
+    kind === 'task' && !legacyBatch && !hasInlineTranscript
+      ? msg?.content?.progress?.transcriptRef
+      : undefined;
+  const taskDeferredIdentity =
+    msgId && taskDeferredRef
+      ? `${sessionId}|${msgId}|e${msg?.content?.subagent?.runEpoch ?? 1}|w${msg?.content?.subagent?.wave ?? 1}|n${msg?.content?.progress?.transcriptCount ?? 0}`
+      : '';
+  // 若卡同时带 transcriptAgentId（优先走完整历史通道 sessionWorkflowTranscript），仅在完整历史通道
+  // 明确落定且未产出 entries（如 live-only / missing / unavailable）时再回退读取侧车，避免并发双拉与滚动复位。
+  const shouldFetchDeferred = Boolean(
+    taskDeferredIdentity &&
+      msgId &&
+      (transcriptAgentId === undefined || (dataFor !== undefined && dataFor.entries.length === 0)),
+  );
+  const [deferredLive, setDeferredLive] = useState<{
+    identity: string;
+    ref: string;
+    status: 'loading' | 'loaded' | 'error';
+    entries: readonly SubagentTranscriptEntry[];
+  } | null>(null);
+  const deferredLoadedRef = useRef<{ identity: string; ref: string } | null>(null);
+
+  // task 卡外置转录按需读取：仅在打开 ⤢ 大窗且需要回退读取侧车时拉取，关窗立即释放。
+  useEffect(() => {
+    if (!shouldFetchDeferred || !taskDeferredRef || !msgId) {
+      deferredLoadedRef.current = null;
+      setDeferredLive(null);
+      return;
+    }
+    const prevLoaded = deferredLoadedRef.current;
+    if (
+      prevLoaded &&
+      prevLoaded.identity === taskDeferredIdentity &&
+      (prevLoaded.ref === taskDeferredRef || prevLoaded.ref === '__inline__')
+    ) {
+      return;
+    }
+    const fetchFn = window.cyberslots?.sessionMessageTranscript;
+    if (!fetchFn) {
+      deferredLoadedRef.current = null;
+      setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'error', entries: [] });
+      return;
+    }
+    let cancelled = false;
+    setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'loading', entries: [] });
+    void fetchFn(sessionId, msgId)
+      .then((entries) => {
+        if (cancelled) return;
+        if (entries && entries.length > 0) {
+          deferredLoadedRef.current = { identity: taskDeferredIdentity, ref: taskDeferredRef };
+          setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'loaded', entries });
+        } else {
+          deferredLoadedRef.current = null;
+          setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'error', entries: [] });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        deferredLoadedRef.current = null;
+        setDeferredLive({ identity: taskDeferredIdentity, ref: taskDeferredRef, status: 'error', entries: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldFetchDeferred, taskDeferredIdentity, taskDeferredRef, sessionId, msgId]);
 
   // workflow/task/swarm 卡：按需读盘转录（运行中轮询刷新，支持 waiting→working 复醒续拉；终态/缺失停表）。
   useEffect(() => {
@@ -204,11 +275,10 @@ export default function ExecTranscriptModalHost({
   }, [sessionId, msgId, transcriptAgentId, transcriptTargetKey, live]);
 
   // 关窗动画（modal-scale-out）需要组件在 open=false 后仍挂一拍：目标一清就 return null
-  // 会硬切。故渲染入参留一份「最后一次展示」的快照，离场期间照旧显示原内容。
+  // 会硬切。故渲染入参留一份「最后一次展示」的快照，离场期间照旧显示原内容；
+  // 动画结束后定时清空 lastShown.current，避免大转录 entries 在关窗后常驻堆内存。
   const shown = useMemo(() => {
     if (!mine) return null;
-    const dataFor =
-      data && transcriptAgentId !== undefined && data.forId === transcriptAgentId ? data.data : undefined;
     if (kind === 'swarm') {
       return {
         title: label,
@@ -218,7 +288,9 @@ export default function ExecTranscriptModalHost({
         entries: dataFor?.entries ?? [],
         taskPrompt: dataFor?.taskPrompt,
         summary: undefined,
+        showSummary: false,
         receipt: undefined,
+        statsPresent: false,
         notice: dataFor?.missing
           ? t('workflowProcessMissing')
           : dataFor?.unavailable
@@ -231,33 +303,75 @@ export default function ExecTranscriptModalHost({
     if (!msg) return null;
     const summary = msg.content?.text;
     if (kind === 'task') {
-      const legacyBatch = (msg.content?.subagent?.transcriptIds?.length ?? 0) > 1;
+      const deferredMatches = Boolean(
+        deferredLive &&
+          taskDeferredRef &&
+          deferredLive.identity === taskDeferredIdentity &&
+          (deferredLive.ref === taskDeferredRef || deferredLive.ref === '__inline__'),
+      );
+      const deferredEntries =
+        deferredMatches && deferredLive?.status === 'loaded' ? deferredLive.entries : undefined;
+      const deferredWaiting = Boolean(
+        shouldFetchDeferred && (!deferredMatches || deferredLive?.status === 'loading'),
+      );
+      const deferredFailed = Boolean(
+        shouldFetchDeferred && deferredMatches && deferredLive?.status === 'error',
+      );
+      const awaitingPrimary = Boolean(
+        transcriptAgentId !== undefined && dataFor === undefined && taskDeferredRef,
+      );
       // legacy 批量卡的 live transcript 是**多成员合并流**，不能当成某个成员的实时窗口；
       // 只认按 agentId 拉到的完整历史（未到前显示空/加载态，绝不串台）。
       const liveEntries = legacyBatch
         ? []
-        : ((msg.content?.progress?.transcript ?? []) as readonly SubagentTranscriptEntry[]);
+        : hasInlineTranscript
+          ? (msg.content!.progress!.transcript as readonly SubagentTranscriptEntry[])
+          : (deferredEntries ?? []);
       // 完整历史非空才覆盖 live；拉取失败时不能把仍在更新的 live 窗口换成空白。
       // 没有 transcriptAgentId 时 `data` 可能是上一个目标的残留，必须忽略。
       const full = transcriptAgentId !== undefined && dataFor?.entries?.length ? dataFor.entries : undefined;
-      const notice =
-        transcriptAgentId !== undefined
-          ? full
-            ? dataFor?.missing
-              ? t('workflowProcessMissing')
-              : dataFor?.unavailable
-                ? t('workflowProcessUnavailable')
-                : dataFor?.tooLarge
-                  ? t('workflowProcessTooLarge')
-                  : undefined
-            : (dataFor?.unavailable || dataFor?.missing) && (legacyBatch || liveEntries.length > 0)
-              ? legacyBatch
-                ? dataFor?.missing
-                  ? t('workflowProcessMissing')
-                  : t('workflowProcessUnavailable')
-                : t('subagentFullHistoryUnavailableLive')
-              : undefined
-          : undefined;
+      let notice: string | undefined;
+      if (transcriptAgentId !== undefined) {
+        if (full) {
+          notice = dataFor?.missing
+            ? t('workflowProcessMissing')
+            : dataFor?.unavailable
+              ? t('workflowProcessUnavailable')
+              : dataFor?.tooLarge
+                ? t('workflowProcessTooLarge')
+                : undefined;
+        } else if (deferredWaiting) {
+          notice = t('loading');
+        } else if (dataFor?.unavailable || dataFor?.missing) {
+          notice =
+            legacyBatch || liveEntries.length === 0
+              ? dataFor.missing
+                ? t('workflowProcessMissing')
+                : t('workflowProcessUnavailable')
+              : t('subagentFullHistoryUnavailableLive');
+        } else if (deferredFailed) {
+          notice = t('workflowProcessUnavailable');
+        }
+      } else if (deferredWaiting) {
+        notice = t('loading');
+      } else if (deferredFailed) {
+        notice = t('workflowProcessUnavailable');
+      }
+      const entries = full ?? liveEntries;
+      const taskPrompt = dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt);
+      const receipt = legacyBatch ? false : msg.content?.receipt;
+      const statsPresent = legacyBatch ? false : Boolean(normalizeSubagentStats(msg.content?.subagent?.stats));
+      const effectiveSummary = legacyBatch ? undefined : summary;
+      const showSummary =
+        !deferredWaiting &&
+        !awaitingPrimary &&
+        shouldRenderSubagentResult({
+          summary: effectiveSummary,
+          taskPrompt,
+          entries,
+          receipt,
+          statsPresent,
+        });
       return {
         title: label,
         // 引擎侧同级唯一子代理名（dsh catalog v3）：卡面与放大 header 的身份徽标。
@@ -265,11 +379,12 @@ export default function ExecTranscriptModalHost({
         // task 卡没有逐成员快照，但卡自身状态就是它的执行状态（同一套词汇）。
         status: fallbackSettled ? undefined : agentStateOfToolStatus(msg.status),
         closed: !live,
-        entries: full ?? liveEntries,
-        taskPrompt: dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt),
-        summary: legacyBatch ? undefined : summary,
-        receipt: legacyBatch ? false : msg.content?.receipt,
-        statsPresent: legacyBatch ? false : Boolean(normalizeSubagentStats(msg.content?.subagent?.stats)),
+        entries,
+        taskPrompt,
+        summary: effectiveSummary,
+        showSummary,
+        receipt,
+        statsPresent,
         notice,
       };
     }
@@ -281,6 +396,7 @@ export default function ExecTranscriptModalHost({
       entries: dataFor?.entries ?? [],
       taskPrompt: dataFor?.taskPrompt,
       summary: undefined,
+      showSummary: false,
       receipt: undefined,
       statsPresent: false,
       notice: dataFor?.missing
@@ -291,9 +407,39 @@ export default function ExecTranscriptModalHost({
             ? t('workflowProcessTooLarge')
             : undefined,
     };
-  }, [msg, mine, kind, label, state, live, data, transcriptAgentId, swarmMember, t]);
+  }, [
+    msg,
+    mine,
+    kind,
+    label,
+    state,
+    live,
+    dataFor,
+    transcriptAgentId,
+    fallbackSettled,
+    legacyBatch,
+    hasInlineTranscript,
+    swarmMember,
+    deferredLive,
+    taskDeferredRef,
+    taskDeferredIdentity,
+    shouldFetchDeferred,
+    t,
+  ]);
   const lastShown = useRef<typeof shown>(null);
   if (shown) lastShown.current = shown;
+  const [, setReleasedTick] = useState(0);
+  useEffect(() => {
+    if (shown != null || lastShown.current === null) return;
+    const timer = setTimeout(() => {
+      if (typeof window === 'undefined') return;
+      if (lastShown.current !== null) {
+        lastShown.current = null;
+        setReleasedTick((n) => n + 1);
+      }
+    }, resolveMotionMs(MOTION_MODAL, 200) + 60);
+    return () => clearTimeout(timer);
+  }, [shown]);
   const view = shown ?? lastShown.current;
   if (!view) return null;
   // task 卡：结果摘要与转录正文同源时不重复渲染（与卡内 `!receipt` 同款判据）。
@@ -322,15 +468,6 @@ export default function ExecTranscriptModalHost({
     }
   };
 
-  // task 卡：结果摘要与转录正文同源时不重复渲染（卡内 / 大窗 / 宿主三处同一判据）。
-  const showSummary = shouldRenderSubagentResult({
-    summary: view.summary,
-    taskPrompt: view.taskPrompt,
-    entries: view.entries,
-    receipt: view.receipt,
-    statsPresent: view.statsPresent,
-  });
-
   return (
     <SubagentTranscriptModal
       open={shown != null}
@@ -341,7 +478,7 @@ export default function ExecTranscriptModalHost({
       entries={view.entries}
       closed={view.closed}
       taskPrompt={view.taskPrompt}
-      summary={showSummary ? view.summary : undefined}
+      summary={view.showSummary ? view.summary : undefined}
       receipt={view.receipt}
       statsPresent={view.statsPresent}
       sessionId={sessionId}

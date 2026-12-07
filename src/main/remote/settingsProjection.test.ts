@@ -1025,6 +1025,27 @@ describe('toRemoteMessages 大正文按需下发（defer）', () => {
     expect(out.task?.progress?.transcript).toHaveLength(200);
     expect(out.task?.transcriptDeferred).toBeUndefined();
   });
+
+  it('已侧车外置的终态 task 卡（仅有 transcriptRef）：投影层直接标 transcriptDeferred=true', () => {
+    const out = toRemoteMessages([
+      toolMsg({
+        status: 'completed',
+        toolKind: 'task',
+        toolName: 'task',
+        content: {
+          progress: {
+            line: 'done',
+            transcriptRef: '0123456789abcdef0123456789abcdef.json',
+            transcriptCount: 42,
+          },
+        },
+      }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.task?.transcriptDeferred).toBe(true);
+    expect(out.task?.progress?.transcript).toBeUndefined();
+    expect(out.task?.progress?.line).toBe('done');
+  });
 });
 
 describe('toRemoteMessageBody — 按需正文全文（defer 时代的「不截断」承载者）', () => {
@@ -1700,5 +1721,35 @@ describe('toRemoteMessages — 交互策略字段逐字段透传', () => {
     expect(r2?.kind).toBe('text');
     if (r1?.kind === 'text') expect(r1.continuedAfterStop).toBe('todo_reminder');
     if (r2?.kind === 'text') expect('continuedAfterStop' in r2).toBe(false);
+  });
+
+  it('外置侧车转录卡（无 progress.line 或仍处 in_progress）仍正确投影 task.transcriptDeferred=true', () => {
+    const noLineDone: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'tc-offload-noline',
+      turnId: 1,
+      toolCallId: 'call-noline',
+      title: 'Subagent',
+      toolKind: 'task',
+      toolName: 'task',
+      status: 'completed',
+      content: {
+        progress: {
+          transcriptRef: '0123456789abcdef0123456789abcdef.json',
+          transcriptCount: 120,
+        },
+      },
+      createdAt: 1,
+    };
+    const activeWithRef: UnifiedMessage = {
+      ...noLineDone,
+      id: 'tc-offload-active',
+      toolCallId: 'call-active',
+      status: 'in_progress',
+    };
+    const [r1, r2] = toRemoteMessages([noLineDone, activeWithRef], 'zh');
+    expect(r1?.kind === 'tool_call' && r1.task?.transcriptDeferred).toBe(true);
+    expect(r1?.kind === 'tool_call' && r1.task?.progress?.transcript).toBeUndefined();
+    expect(r2?.kind === 'tool_call' && r2.task?.transcriptDeferred).toBe(true);
   });
 });

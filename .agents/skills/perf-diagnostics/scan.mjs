@@ -567,6 +567,7 @@ async function bundleLiveEntry() {
     format: 'esm',
     platform: 'node',
     target: 'node20',
+    tsconfig: join(ROOT, 'tsconfig.node.json'),
     outfile,
     external: ['node:*'],
     logLevel: 'warning',

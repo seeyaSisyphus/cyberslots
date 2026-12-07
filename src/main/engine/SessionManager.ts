@@ -31,6 +31,7 @@ import type {
   SessionUsageCost,
   ShadowRefusal,
   SubagentApplyStatus,
+  SubagentTranscriptEntry,
   TurnUsageCost,
   TurnUsageCostRequest,
   UnifiedMessage,
@@ -539,6 +540,10 @@ export class SessionManager implements SessionPort {
   private usageCheckpointSweep: ReturnType<typeof setInterval> | null = null;
 
   /** 消息文件异步写串行链（sessionId → promise）：保顺序、防并发覆盖。 */
+  /** 桌面当前正在浏览的焦点会话：纳入主进程常驻淘汰保护（仅 1 条），
+   *  避免定时 sweep 或后台读路径把当前会话从内存驱逐引发切回重读抖动。 */
+  private desktopActiveSessionId: string | undefined;
+
   /** 会话消息的主进程权威存储（内存 + journal + 快照）：引擎事件在 forward() 里
    *  折叠落库，渲染层只是同一份折叠的展示侧、永不落盘——渲染层卡顿/崩溃不再
    *  影响数据安全（2026-09-20 渲染层冻结 33 分钟致磁盘停更事故的根治）。 */
@@ -561,9 +566,9 @@ export class SessionManager implements SessionPort {
         createMessageReconcileHooks(),
       ),
     // 常驻预算淘汰的忙碌保护：在跑回合 / 在途投递 / 隔离区写操作 / 后台任务账本
-    // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）。
-    // 宁可暂时超预算，也不许淘汰在跑会话。
-    (sessionId) => this.hasPendingWork(sessionId),
+    // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）；
+    // 同时保护当前桌面焦点会话（最多 1 条），避免后台扫描或定时 sweep 误驱逐。
+    (sessionId) => sessionId === this.desktopActiveSessionId || this.hasPendingWork(sessionId),
   );
 
   /** 会话在途工作判据（消息常驻淘汰 + 退出闸门共用）；已删会话不算，
@@ -747,7 +752,7 @@ export class SessionManager implements SessionPort {
       authoritativeRowsFor: (sessionId) => this.authoritativeRowsFor(sessionId),
       messageRevisionStamp: (sessionId) => this.messageRevisionStamp(sessionId),
       getMessages: (sessionId) => this.getMessages(sessionId),
-      saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
+      saveMessages: (sessionId, messages, opts) => this.saveMessages(sessionId, messages, opts),
       knownContextWindowFor: (engine, modelId, excludeSessionId) => this.knownContextWindowFor(engine, modelId, excludeSessionId),
       persistMetas: () => this.persistMetas(),
       persistMetasNow: () => this.persistMetasNow(),
@@ -875,7 +880,7 @@ export class SessionManager implements SessionPort {
     this.idleAdapterSweep = setInterval(() => {
       this.sweepIdleAdapters();
       this.evaluateLongSilenceInvariants();
-      void this.messageStore.enforceResidentCapFully().catch(() => undefined);
+      void this.messageStore.enforceResidentCapFully(this.desktopActiveSessionId).catch(() => undefined);
     }, this.ADAPTER_SWEEP_INTERVAL_MS);
     this.idleAdapterSweep.unref?.();
     this.usageCheckpointSweep = setInterval(() => this.sweepUsageCheckpoints(), this.USAGE_CHECKPOINT_SWEEP_MS);
@@ -2271,6 +2276,9 @@ export class SessionManager implements SessionPort {
   /** 归档/还原 — 只改展示态，不碰引擎进程与消息数据（区别于删除）。 */
   setArchived(sessionId: string, archived: boolean): void {
     this.lifecycleOpsCoordinator.setArchived(sessionId, archived);
+    if (archived && this.desktopActiveSessionId === sessionId) {
+      this.desktopActiveSessionId = undefined;
+    }
   }
 
   /** 置顶/取消置顶 — 只改展示态（侧栏「置顶对话」分组），不碰引擎进程。 */
@@ -2545,11 +2553,53 @@ export class SessionManager implements SessionPort {
     return this.worktreeCoordinator.extraRootsOf(sessionId);
   }
 
+  /** 登记桌面当前正在查看的焦点会话（仅用于常驻预算保护，不产生落盘或广播；已归档/不存在自动清零）。 */
+  noteDesktopActiveSession(sessionId: string | undefined): void {
+    const s = sessionId ? this.sessions.get(sessionId) : undefined;
+    this.desktopActiveSessionId = s && !s.meta.archived ? sessionId : undefined;
+  }
+
   /** 会话消息读取统一走 messageStore（内存权威；懒加载磁盘快照+journal）。
    *  孤儿态收敛在 store 加载期完成（读路径不再回写磁盘）：执行中/后台未结
    *  会话始终驻留内存，天然跳过收敛——与旧「busy 时不收敛」同语义。 */
   getMessages(sessionId: string): UnifiedMessage[] {
     return this.messageStore.get(sessionId);
+  }
+
+  /** 全量还原外置侧车转录的同步读取（供手机 JSON 导出等同步完整导出路径）。 */
+  getHydratedMessagesSync(sessionId: string): UnifiedMessage[] {
+    if (!this.sessions.has(sessionId)) return [];
+    return this.messageStore.getHydratedSync(sessionId);
+  }
+
+  /** 全量还原外置侧车转录的异步读取（供诊断日志包导出等异步完整导出路径）。 */
+  async getHydratedMessagesAsync(sessionId: string): Promise<UnifiedMessage[]> {
+    if (!this.sessions.has(sessionId)) return [];
+    return this.messageStore.getHydratedAsync(sessionId);
+  }
+
+  /** 桌面渲染层水合专用读取：异步冷加载 + 剥离终态大子代理转录（展开时按需取回）。 */
+  getMessagesForDesktop(sessionId: string): Promise<UnifiedMessage[]> {
+    if (!this.sessions.has(sessionId)) return Promise.resolve([]);
+    return this.messageStore.getForDesktopAsync(sessionId);
+  }
+
+  /** 按需异步读取单张子代理卡的完整转录（支持内联与侧车外置，零截断）。 */
+  async readMessageTranscript(
+    sessionId: string,
+    messageId: string,
+  ): Promise<SubagentTranscriptEntry[] | null> {
+    if (!this.sessions.has(sessionId)) return null;
+    return (await this.messageStore.readTranscriptAsync(sessionId, messageId)) ?? null;
+  }
+
+  /** 按需同步读取单张子代理卡的完整转录（供手机端 `session.messageBody` / `race.messageBody` 复用）。 */
+  readMessageTranscriptSync(
+    sessionId: string,
+    messageId: string,
+  ): SubagentTranscriptEntry[] | undefined {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.messageStore.readTranscriptSync(sessionId, messageId);
   }
 
   /** Workflow 子代理执行过程：按 (messageId, agentId) 读该 agent 的逐字转录。 */
@@ -2581,8 +2631,12 @@ export class SessionManager implements SessionPort {
   }
 
   /** 整包替换（fork/切引擎历史复制、undo 截断后的整体写）。 */
-  saveMessages(sessionId: string, messages: UnifiedMessage[]): Promise<void> {
-    return this.persistenceCoordinator.saveMessages(sessionId, messages);
+  saveMessages(
+    sessionId: string,
+    messages: UnifiedMessage[],
+    opts?: { copyTranscriptsFrom?: string },
+  ): Promise<void> {
+    return this.persistenceCoordinator.saveMessages(sessionId, messages, opts);
   }
 
   async flushMessageWrites(sessionId?: string): Promise<void> {
@@ -2847,7 +2901,12 @@ export class SessionManager implements SessionPort {
       'hydrateSubagents' in adapter &&
       typeof adapter.hydrateSubagents === 'function'
     ) {
-      adapter.hydrateSubagents(this.messageStore.get(meta.id));
+      adapter.hydrateSubagents(
+        await this.messageStore.getHydratedAsync(
+          meta.id,
+          (m) => Boolean(m.content?.subagent?.transcriptIds?.length),
+        ),
+      );
     }
     return adapter;
   }
@@ -3142,6 +3201,7 @@ export class SessionManager implements SessionPort {
   }
 
   private onSessionDeletedState(sessionId: string, deletedMeta: SessionMeta): void {
+    if (this.desktopActiveSessionId === sessionId) this.desktopActiveSessionId = undefined;
     resetSessionDeleteState(this.lifecycleResetHost, sessionId, deletedMeta);
     this.runtimeWireRecorders.delete(sessionId);
   }

@@ -291,6 +291,19 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
     .getMessages(sessionId)
     .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
   if (!msg) throw new RemoteError(4000, 'message_not_found');
+  const progress = msg.content?.progress;
+  if (progress?.transcriptRef && !progress.transcript?.length) {
+    const hydrated = deps.sessions.readMessageTranscriptSync?.(sessionId, messageId);
+    if (hydrated && hydrated.length > 0) {
+      return toRemoteMessageBody({
+        ...msg,
+        content: {
+          ...msg.content,
+          progress: { ...progress, transcript: hydrated },
+        },
+      });
+    }
+  }
   return toRemoteMessageBody(msg);
 }
 

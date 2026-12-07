@@ -4655,6 +4655,19 @@
         "scripts/coverage-guard.mjs",
         ".github/workflows/ci.yml"
       ]
+    },
+    "783": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/transcriptSidecar.test.ts",
+        "src/main/engine/messageStore.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/transcriptSidecar.ts",
+        "src/main/engine/messageStore.ts",
+        "src/main/ipc/session.ipc.ts",
+        "src/main/remote/rpcShared.ts"
+      ]
     }
   }
 }

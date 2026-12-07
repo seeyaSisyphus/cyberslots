@@ -65,6 +65,7 @@ import { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
 import type { TurnOrdering } from './turnOrdering';
 import type { LiveSession, RenderTarget } from './sessionTypes';
 import type { SeedStats } from '../historySeed';
+import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 
 export interface SessionRegistryHooks {
   readHostSubagentTranscript: (
@@ -198,7 +199,7 @@ export interface SessionCoordinatorAssemblyDeps {
   authoritativeRowsFor: (sessionId: string) => ReturnType<SessionUsageLedgerCoordinator['authoritativeRowsFor']>;
   messageRevisionStamp: (sessionId: string) => string | undefined;
   getMessages: (sessionId: string) => UnifiedMessage[];
-  saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
   knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string) => number | undefined;
   persistMetas: () => void;
   persistMetasNow: () => Promise<void>;
@@ -1002,6 +1003,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     appendSystemNote: deps.appendSystemNote,
     branchOut: {
       nextId,
+      hydrateUnfinishedSubagents: (sessionId, messages) =>
+        deps.messageStore.hydrateMessagesSync(sessionId, messages, (m) => isUnfinishedSubagentCard(m)),
       saveMessages: deps.saveMessages,
       deleteMessages: (sessionId) => deps.messageStore.delete(sessionId),
       usageSnapshotFor: deps.usageSnapshotFor,

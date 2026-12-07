@@ -45,7 +45,7 @@ import {
   serializeHandoverHistory,
 } from '../compactionHistory';
 import { prepareHandoverDocuments } from '../handoverDocuments';
-import { enrichAntigravityUnfinishedSubagentProgress } from '../subagentHandoverProgress';
+import { enrichAntigravityUnfinishedSubagentProgress, isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import {
   estimateNativeTranscriptTokens,
@@ -120,7 +120,7 @@ export interface SwitchHost {
   usageSnapshotFor: (sessionId: string) => { used: number; size: number } | undefined;
   persistMetas: () => void;
   getMessages: (sessionId: string) => UnifiedMessage[];
-  saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
   deliverSessionSystemNote: (sessionId: string, note: UnifiedMessage) => void;
   appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
   applySidechatDefaults: (meta: SessionMeta) => Promise<SessionMeta>;
@@ -229,6 +229,12 @@ export class SessionSwitchCoordinator {
       : authBlocked && !removed && !loggedOut
         ? { slot, changed: false }
         : { slot: undefined, changed: true };
+  }
+
+  private hydrateUnfinishedSubagents(sessionId: string, messages: UnifiedMessage[]): UnifiedMessage[] {
+    return typeof this.host.messageStore?.hydrateMessagesSync === 'function'
+      ? this.host.messageStore.hydrateMessagesSync(sessionId, messages, (m) => isUnfinishedSubagentCard(m))
+      : messages;
   }
 
   handoverHistorySnapshot(
@@ -365,9 +371,10 @@ export class SessionSwitchCoordinator {
       : history;
     const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow) : undefined;
     const forkBudget = useSeed ? handoverSeedBudget(forkWindow, src.meta.engine) : 0;
+    const forkSeedSource = useSeed ? this.hydrateUnfinishedSubagents(sessionId, effectiveHistory) : effectiveHistory;
     const forkSeedHistory = useSeed
-      ? (await prepareHandoverDocuments(effectiveHistory, new Set())).messages
-      : effectiveHistory;
+      ? (await prepareHandoverDocuments(forkSeedSource, new Set())).messages
+      : forkSeedSource;
     const forkSeed = useSeed ? serializeHandoverHistory(forkSeedHistory, forkBudget) : undefined;
     const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
       | { id: string; text: string }
@@ -420,7 +427,7 @@ export class SessionSwitchCoordinator {
     });
     const result = opts?.sidechat ? await this.host.applySidechatDefaults(meta) : meta;
     this.host.persistMetas();
-    await this.host.saveMessages(id, history);
+    await this.host.saveMessages(id, history, { copyTranscriptsFrom: sessionId });
     // sidechat 依附源会话且隐藏 forkSeedCount 之前历史，只以「快照点」继续问答；
     // 忙源切换公告仅用于普通 fork 对话与切引擎。
     if (sourceBusy && !opts?.sidechat) await this.appendBusyHandoverNote(id, !!forkedWorktree);
@@ -533,9 +540,10 @@ export class SessionSwitchCoordinator {
     const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel);
     const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
     const targetModelIssue = targetModel ? await this.targetModelIssueFor(engine, targetModel) : undefined;
+    const measurementHistory = this.hydrateUnfinishedSubagents(sessionId, history);
     const { plan, effectiveHistory } = planSwitchMeasurement({
       srcMeta: src.meta,
-      history,
+      history: measurementHistory,
       engine,
       targetModel,
       window,
@@ -745,7 +753,7 @@ export class SessionSwitchCoordinator {
   async upgradeSeedWithDocuments(sessionId: string, expectedSeed: string): Promise<void> {
     const s = this.host.sessions.get(sessionId);
     if (!s || s.meta.contextSeed !== expectedSeed) return;
-    const history = this.host.getMessages(sessionId);
+    const history = this.hydrateUnfinishedSubagents(sessionId, this.host.getMessages(sessionId));
     const prepared = await prepareHandoverDocuments(history, new Set());
     if (prepared.messages === history) return;
     if (s.meta.contextSeed !== expectedSeed) return;
@@ -787,9 +795,13 @@ export class SessionSwitchCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s) return { wrote: false };
     const budget = await this.replaySeedBudgetFor(sessionId);
+    const sourceMessages =
+      typeof this.host.messageStore?.getHydratedSync === 'function'
+        ? this.host.messageStore.getHydratedSync(sessionId, (m) => isUnfinishedSubagentCard(m))
+        : this.host.getMessages(sessionId);
     const effective = s.meta.raceHandoverReceipt
-      ? this.host.getMessages(sessionId)
-      : (await resolveCompactedHistory(s.meta, this.host.getMessages(sessionId), (sid) => this.host.sessions.get(sid)?.meta)).messages;
+      ? sourceMessages
+      : (await resolveCompactedHistory(s.meta, sourceMessages, (sid) => this.host.sessions.get(sid)?.meta)).messages;
     const scoped = opts?.replayOriginal ? dropTailUser(effective) : effective;
     if (scoped.length === 0) return { wrote: false, budget };
     const seedHistory = (await prepareHandoverDocuments(scoped, new Set())).messages;
@@ -990,10 +1002,13 @@ export class SessionSwitchCoordinator {
       workspaceRoots = workspaceRoots?.map(translate);
     }
     const targetModelId = targetModel;
+    const handoverWithProgress = pendingInject
+      ? handoverHistory
+      : this.hydrateUnfinishedSubagents(sessionId, handoverHistory);
     const preparedHandover = pendingInject
       ? undefined
-      : await prepareHandoverDocuments(handoverHistory, new Set());
-    const handoverForEncoding = preparedHandover?.messages ?? handoverHistory;
+      : await prepareHandoverDocuments(handoverWithProgress, new Set());
+    const handoverForEncoding = preparedHandover?.messages ?? handoverWithProgress;
     const native =
       nativeCodec?.encode
         ? this.nativeHandover(nativeCodec, cwd, targetModelId, handoverForEncoding, targetPreset)
@@ -1137,7 +1152,7 @@ export class SessionSwitchCoordinator {
       }),
       createdAt: Date.now(),
     };
-    await this.host.saveMessages(id, [...history, divider]);
+    await this.host.saveMessages(id, [...history, divider], { copyTranscriptsFrom: sessionId });
     if (sourceBusyAtEntry || this.handoverSourceBusy(sessionId)) {
       await this.appendBusyHandoverNote(id, !!forkedWorktree);
     }

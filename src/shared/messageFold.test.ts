@@ -1732,4 +1732,45 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     expect(afterPlan).toBe(msgs);
     expect(afterPlan[1]).toMatchObject({ continuedAfterStop: 'todo_reminder' });
   });
+
+  it('mergeToolContent：隐式 runEpoch（未标 = 1）切到显式 runEpoch=2 时清除旧代次 transcriptRef/transcriptCount', () => {
+    const prev: UnifiedMessage[] = [
+      {
+        kind: 'tool_call',
+        id: 'tc-epoch',
+        turnId: 1,
+        toolCallId: 'call-epoch',
+        title: 'subagent',
+        toolKind: 'task',
+        status: 'completed',
+        content: {
+          subagent: { name: 'worker' },
+          progress: {
+            line: 'done',
+            transcriptRef: '0123456789abcdef0123456789abcdef.json',
+            transcriptCount: 42,
+          },
+        },
+        createdAt: NOW,
+      },
+    ];
+    const next = fold(
+      prev,
+      {
+        type: 'tool.upsert',
+        turnId: 2,
+        toolCallId: 'call-epoch',
+        status: 'in_progress',
+        content: {
+          subagent: { name: 'worker', runEpoch: 2 },
+          progress: { line: 'epoch 2 running' },
+        },
+      },
+      ctx,
+    );
+    const card = next[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.content?.subagent?.runEpoch).toBe(2);
+    expect(card.content?.progress?.transcriptRef).toBeUndefined();
+    expect(card.content?.progress?.transcriptCount).toBeUndefined();
+  });
 });

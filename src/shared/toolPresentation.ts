@@ -87,9 +87,18 @@ const itemsLength = (v: { items?: readonly unknown[] } | undefined): number => v
  *  Bash 卡全中招）。空数组同样不算（真实落库存在 `{line:'', tail:[]}`）。 */
 function hasStructuredProgress(p: unknown): boolean {
   if (!p || typeof p !== 'object') return false;
-  const v = p as { transcript?: unknown; events?: unknown; tail?: unknown; activity?: unknown };
+  const v = p as {
+    transcript?: unknown;
+    transcriptRef?: unknown;
+    transcriptCount?: unknown;
+    events?: unknown;
+    tail?: unknown;
+    activity?: unknown;
+  };
   return (
     (Array.isArray(v.transcript) && v.transcript.length > 0) ||
+    (typeof v.transcriptRef === 'string' && v.transcriptRef.length > 0) ||
+    (typeof v.transcriptCount === 'number' && v.transcriptCount > 0) ||
     (Array.isArray(v.events) && v.events.length > 0) ||
     (Array.isArray(v.tail) && v.tail.length > 0) ||
     v.activity != null

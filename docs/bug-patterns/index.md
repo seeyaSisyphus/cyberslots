@@ -111,6 +111,7 @@
 | BP-ENG-042 | 无界累积缓冲 `slice` 出尾行长期驻留，V8 父串钉住整份历史致主进程堆 OOM | 1 | engine | 展示文本先 `detachDisplayText` 剥离父串再驻留；全文回退只按需 `join` 一次，进度行只读有界窗口 | ✅ 契约 778 + 单测锚点（`subagentStream` 堆探针） | 2026-12-06 |
 | BP-PROC-012 | 门禁失败注解多行未转义 / 写 stderr，匿名日志读不到失败门禁与上下文 | 2 | process | 注解一律走 stdout + `%25`/`%0D`/`%0A` 转义；四条 lane 统一 tee + 末 60 行上下文 | ✅ ci.yml + `coverage-guard`（契约 782） | 2026-12-07 |
 | BP-PROC-013 | 门禁自检判据放宽成全文匹配、跳过分支零断言，门禁静默变瞎 | 2 | process | 只认 run 正文并按命令起始边界匹配 + 合成反例；跳过分支保留端到端断言 | ✅ selftest（`run-gates` / `health-report`，相关 BP-PROC-001） | 2026-12-07 |
+| BP-ENG-043 | 加载期整理无幂等标记，每次冷加载再裁一次并永久标脏 | 1 | engine | 一次性整理必须写幂等自证字段并在重载时短路；整理后标脏必须可收敛 | ✅ 契约 783 + 单测锚点（`transcriptSidecar.test.ts` / `SessionManager.messageStore.test.ts`） | 2026-12-07 |
 
 ## 归档
 

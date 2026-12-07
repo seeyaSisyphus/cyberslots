@@ -135,6 +135,7 @@ export interface WorktreeHost {
   readonly branchOut?: Pick<
     WorktreeBranchOutHost,
     | 'nextId'
+    | 'hydrateUnfinishedSubagents'
     | 'saveMessages'
     | 'deleteMessages'
     | 'usageSnapshotFor'

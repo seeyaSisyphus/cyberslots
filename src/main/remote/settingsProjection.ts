@@ -379,7 +379,9 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   const deferred = !isToolCallActive(raw);
   const eventsDeferred = deferred && eventsLength(c?.progress?.events) > REMOTE_BODY_INLINE_MAX;
   const tailDeferred = deferred && tailLength(c?.progress?.tail) > REMOTE_BODY_INLINE_MAX;
-  const transcriptDeferred = deferred && transcriptLength(c?.progress?.transcript) > REMOTE_BODY_INLINE_MAX;
+  const transcriptDeferred =
+    Boolean(c?.progress?.transcriptRef && !c.progress.transcript?.length) ||
+    (deferred && transcriptLength(c?.progress?.transcript) > REMOTE_BODY_INLINE_MAX);
   // 事件全量下发（2026-09-23 去截断）：旧口径 `slice(-50)` 是按**条数**砍内容，
   // 且手机端**没有向前翻页能力**（只有 `session.getMessagesTail` 尾部窗口）——
   // 被砍掉的 50 条之前的事件在手机上永远拿不回来。条数不再是投影的刀口。

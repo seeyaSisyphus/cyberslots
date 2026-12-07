@@ -78,45 +78,53 @@ function fmtSecondsCompact(ms: number): string {
   return `${Number.isInteger(v) ? String(v) : v.toFixed(1)}s`;
 }
 
-/** 按 sessionId 缓存结构稳定的消息数组引用：纯 text.delta/thinking.delta（不改 id/kind/turnId/createdAt）
- *  不换数组引用，避免 SessionUsageChip 在流式期以 60Hz 重扫 summarizeMessages。 */
-const usageMsgStableCache = new Map<string, readonly UnifiedMessage[]>();
+/** 按组件实例缓存结构稳定的消息数组引用：纯 text.delta/thinking.delta（不改 id/kind/turnId/createdAt）
+ *  不换数组引用，避免 SessionUsageChip 在流式期以 60Hz 重扫 summarizeMessages；
+ *  使用实例 ref 而非模块级 Map，切换会话/卸载即自动释放，杜绝已淘汰历史长期滞留渲染进程堆。 */
+interface UsageMsgStableEntry {
+  sessionId: string;
+  lastInput: readonly UnifiedMessage[];
+  stable: readonly UnifiedMessage[];
+}
 
 function selectUsageStableMessages(
   messages: readonly UnifiedMessage[] | undefined,
+  cacheRef: { current: UsageMsgStableEntry | undefined },
   sessionId: string,
 ): readonly UnifiedMessage[] | undefined {
   if (!messages) {
-    usageMsgStableCache.delete(sessionId);
+    cacheRef.current = undefined;
     return undefined;
   }
-  const prev = usageMsgStableCache.get(sessionId);
-  if (prev === messages) return prev;
-  if (prev && prev.length === messages.length) {
-    let same = true;
-    for (let i = 0; i < messages.length; i += 1) {
-      const a = prev[i]!;
-      const b = messages[i]!;
-      if (a === b) continue;
-      if (
-        (a.kind === 'text' || a.kind === 'thinking') &&
-        a.kind === b.kind &&
-        a.id === b.id &&
-        a.turnId === b.turnId &&
-        a.createdAt === b.createdAt
-      ) {
-        continue;
+  const hit = cacheRef.current;
+  if (hit && hit.sessionId === sessionId) {
+    if (hit.lastInput === messages || hit.stable === messages) return hit.stable;
+    const prev = hit.stable;
+    if (prev.length === messages.length) {
+      let same = true;
+      for (let i = 0; i < messages.length; i += 1) {
+        const a = prev[i]!;
+        const b = messages[i]!;
+        if (a === b) continue;
+        if (
+          (a.kind === 'text' || a.kind === 'thinking') &&
+          a.kind === b.kind &&
+          a.id === b.id &&
+          a.turnId === b.turnId &&
+          a.createdAt === b.createdAt
+        ) {
+          continue;
+        }
+        same = false;
+        break;
       }
-      same = false;
-      break;
+      if (same) {
+        cacheRef.current = { sessionId, lastInput: messages, stable: prev };
+        return prev;
+      }
     }
-    if (same) return prev;
   }
-  if (usageMsgStableCache.size >= 64 && !usageMsgStableCache.has(sessionId)) {
-    const oldest = usageMsgStableCache.keys().next().value;
-    if (oldest !== undefined) usageMsgStableCache.delete(oldest);
-  }
-  usageMsgStableCache.set(sessionId, messages);
+  cacheRef.current = { sessionId, lastInput: messages, stable: messages };
   return messages;
 }
 
@@ -125,7 +133,8 @@ const SessionUsageChipInner = function SessionUsageChip({ sessionId }: { session
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
-  const messages = useChatStore((s) => selectUsageStableMessages(s.ui[sessionId]?.messages, sessionId));
+  const stableMsgsRef = useRef<UsageMsgStableEntry | undefined>(undefined);
+  const messages = useChatStore((s) => selectUsageStableMessages(s.ui[sessionId]?.messages, stableMsgsRef, sessionId));
   const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated);
   // 继承行（fork/换引擎复制来的历史 turn_end）不计入：它们的消耗归属原会话，
   // 本会话再计一次即重复（用户裁决 2026-09-24）。

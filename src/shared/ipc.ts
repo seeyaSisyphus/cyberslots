@@ -53,6 +53,7 @@ import type {
   TurnUsageCost,
   TurnUsageCostRequest,
   UnifiedMessage,
+  SubagentTranscriptEntry,
   WebDebugCard,
   ManagedSkillEntry,
   McpServerEntry,
@@ -132,6 +133,10 @@ export const IPC = {
   sessionRename: 'session:rename',
   sessionDelete: 'session:delete',
   sessionMessagesGet: 'session:messages-get',
+  /** 按需读取单张子代理卡的完整转录（侧车外置或桌面 IPC 延迟下发时回取全文）。 */
+  sessionMessageTranscript: 'session:message-transcript',
+  /** 同步桌面当前浏览焦点会话（仅用于主进程消息常驻预算保护，与已读状态解耦）。 */
+  sessionSetActive: 'session:set-active',
   sessionSearch: 'session:search',
   sessionExport: 'session:export',
   sessionExportLogs: 'session:export-logs',
@@ -1966,6 +1971,13 @@ export interface CyberSlotsApi {
   /** 管理界面删除遗留任务分支（CONFIRM_REQUIRED = 有未合入提交，force 重试）。 */
   worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
+  /** 按需读取单张子代理工具卡的完整转录（零截断；无转录/未命中返回 null）。 */
+  sessionMessageTranscript(
+    sessionId: string,
+    messageId: string,
+  ): Promise<SubagentTranscriptEntry[] | null>;
+  /** 同步桌面当前浏览焦点会话（null 表示切回总览/新建页或无选中，仅作常驻淘汰保护）。 */
+  sessionSetActive(sessionId: string | null): Promise<void>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
   sessionMarkPlanImplemented(sessionId: string, messageId: string): Promise<boolean>;
   /** Workflow 子代理执行过程：按需读取该 agent 的逐字转录（读盘、尾部窗口）。 */

@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
 import { MessageStore } from './messageStore';
+import * as transcriptSidecar from './transcriptSidecar';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -1058,4 +1059,429 @@ describe('messageStore', () => {
     const onDisk = JSON.parse(readFileSync(snapFile(dir, 's1'), 'utf8')) as UnifiedMessage[];
     expect(onDisk.map(textOfMessage)).toEqual(['FIRST', 'LATE_OP']);
   }, 30000);
+
+  it('终态大子代理转录：快照自动外置侧车大幅瘦身 .json 与常驻估算，读回零截断且波次复醒无缝续接', async () => {
+    const { store, dir } = mkStore();
+    const bigTx = Array.from({ length: 12 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'think' as const,
+      text: `T-${i}-` + 'z'.repeat(2500),
+      ts: 100 + i,
+    }));
+    const card: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'task-1',
+      turnId: 1,
+      toolCallId: 'tc-1',
+      title: 'researcher',
+      toolKind: 'task',
+      toolName: 'task',
+      status: 'completed',
+      content: {
+        text: 'done summary',
+        progress: { line: 'finished', transcript: bigTx },
+      },
+      createdAt: 1,
+    };
+    store.append('s1', card);
+    const digestBefore = store.digestOf('s1');
+    await store.snapshot('s1', { awaitFresh: true });
+
+    // 主快照已被瘦身到数 KB 以内（不再内联 30KB+ 转录），但 digest 不变
+    const snapText = readFileSync(snapFile(dir, 's1'), 'utf8');
+    expect(snapText.length).toBeLessThan(2048);
+    expect(store.digestOf('s1')).toBe(digestBefore);
+    expect(store.residentStats().bytes).toBeLessThan(4096);
+
+    // 驻留内存里该卡也已瘦身并带 transcriptRef；按需异步/同步读取均返回完整 12 条（零截断）
+    const residentCard = store.get('s1')[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(residentCard.content?.progress?.transcript).toBeUndefined();
+    expect(residentCard.content?.progress?.transcriptRef).toMatch(/^[0-9a-f]{32}\.json$/);
+    expect(residentCard.content?.progress?.transcriptCount).toBe(12);
+    expect(await store.readTranscriptAsync('s1', 'task-1')).toEqual(bigTx);
+    expect(store.readTranscriptSync('s1', 'task-1')).toEqual(bigTx);
+
+    // 波次复醒（wave 2）：fold 自动从侧车还原 wave 1 并拼接 wave 2
+    const ops = store.fold('s1', {
+      type: 'tool.upsert',
+      turnId: 2,
+      toolCallId: 'tc-1',
+      status: 'in_progress',
+      content: {
+        subagent: { wave: 2 },
+        progress: {
+          line: 'wave 2',
+          transcript: [{ seq: 13, kind: 'text', text: 'wave-2-body', ts: 200 }],
+        },
+      },
+    });
+    expect(ops.length).toBeGreaterThan(0);
+    const revived = store.get('s1')[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(revived.content?.progress?.transcriptRef).toBeUndefined();
+    expect(revived.content?.progress?.transcript).toHaveLength(13);
+    expect(revived.content?.progress?.transcript?.[0]?.text).toBe(bigTx[0]!.text);
+    expect(revived.content?.progress?.transcript?.[12]?.text).toBe('wave-2-body');
+
+    // 复制到子会话（copyTranscriptsFrom）并删除源会话：子会话侧车独立存活，源侧车目录彻底清空
+    store.fold('s1', { type: 'tool.upsert', turnId: 2, toolCallId: 'tc-1', status: 'completed' });
+    await store.snapshot('s1', { awaitFresh: true });
+    const srcMsgs = store.get('s1');
+    store.replaceAll('s2', srcMsgs, { copyTranscriptsFrom: 's1' });
+    await store.whenIdle('s2');
+    await store.delete('s1');
+    expect(existsSync(join(dir, 's1.transcripts'))).toBe(false);
+    expect(await store.readTranscriptAsync('s2', 'task-1')).toHaveLength(13);
+  }, 60000);
+
+  it('getForDesktopAsync 异步冷加载不走 readFileSync，并即时剥离旧快照未瘦身的大转录', async () => {
+    const { store, dir } = mkStore();
+    const bigTx = Array.from({ length: 10 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'think' as const,
+      text: `LEGACY-${i}-` + 'q'.repeat(2500),
+      ts: i + 1,
+    }));
+    // 模拟 1.0.3 遗留磁盘快照：大转录直接内联在 <id>.json 中
+    const legacy: UnifiedMessage[] = [
+      {
+        kind: 'tool_call',
+        id: 'legacy-task',
+        turnId: 1,
+        toolCallId: 'tc-legacy',
+        title: 'legacy subagent',
+        toolKind: 'task',
+        status: 'completed',
+        content: { progress: { line: 'done', transcript: bigTx } },
+        createdAt: 1,
+      },
+    ];
+    writeFileSync(snapFile(dir, 'legacy'), JSON.stringify(legacy), 'utf8');
+
+    const readSyncMock = vi.mocked(readFileSync);
+    readSyncMock.mockClear();
+
+    const desktopView = await store.getForDesktopAsync('legacy');
+    // 异步冷加载不触发主线程同步 readFileSync 读快照
+    const snapSyncCalls = readSyncMock.mock.calls.filter(([p]) => String(p).endsWith('legacy.json'));
+    expect(snapSyncCalls).toHaveLength(0);
+
+    // 桌面投影立刻剥离大转录（即使后台瘦身尚未完成），且按需读取仍能拿回全文
+    const card = desktopView[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.content?.progress?.transcript).toBeUndefined();
+    expect(card.content?.progress?.transcriptRef).toBeTruthy();
+    expect(card.content?.progress?.transcriptCount).toBe(10);
+    expect(await store.readTranscriptAsync('legacy', 'legacy-task')).toEqual(bigTx);
+
+    // 等待一次性后台瘦身落盘（100ms 延迟），磁盘旧快照自动压缩并外置侧车
+    await vi.waitFor(
+      async () => {
+        await store.whenIdle('legacy');
+        const compactedDisk = readFileSync(snapFile(dir, 'legacy'), 'utf8');
+        expect(compactedDisk.length).toBeLessThan(2048);
+      },
+      { timeout: 5000, interval: 20 },
+    );
+    expect(await store.readTranscriptAsync('legacy', 'legacy-task')).toEqual(bigTx);
+  }, 60000);
+
+  it('P0-1a: 侧车异步外置窗口内并发更新同卡后继续增量写入，strict journal 重放零失配且零丢数据', async () => {
+    const { store, dir } = mkStore();
+    const bigTx = Array.from({ length: 12 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'text' as const,
+      text: `W1-${i}-` + 'a'.repeat(2000),
+      ts: i + 1,
+    }));
+    store.append('s1', {
+      kind: 'tool_call',
+      id: 'task-race',
+      turnId: 1,
+      toolCallId: 'tc-race',
+      title: 'subagent',
+      toolKind: 'task',
+      status: 'completed',
+      content: { progress: { line: 'done', transcript: bigTx } },
+      createdAt: 1,
+    });
+
+    // 拦截 offloadTerminalTranscripts 制造异步窗口，在侧车写盘期间复醒并追加 seq=13
+    const realOffload = transcriptSidecar.offloadTerminalTranscripts;
+    let releaseOffload!: () => void;
+    let enteredOffload!: () => void;
+    const offloadEntered = new Promise<void>((r) => {
+      enteredOffload = r;
+    });
+    const offloadGate = new Promise<void>((r) => {
+      releaseOffload = r;
+    });
+    const spy = vi
+      .spyOn(transcriptSidecar, 'offloadTerminalTranscripts')
+      .mockImplementationOnce(async (...args) => {
+        const res = await realOffload(...args);
+        enteredOffload();
+        await offloadGate;
+        return res;
+      });
+    try {
+      const snapPromise = store.snapshot('s1', { awaitFresh: true });
+      await offloadEntered;
+
+      // 窗口内同一卡片被复醒并增量追加 seq=13（对象引用已变）
+      store.fold('s1', {
+        type: 'tool.upsert',
+        turnId: 2,
+        toolCallId: 'tc-race',
+        status: 'in_progress',
+        content: {
+          subagent: { wave: 2 },
+          progress: {
+            line: 'wave 2',
+            transcript: [{ seq: 13, kind: 'text', text: 'WAVE2_HEAD', ts: 99 }],
+          },
+        },
+      });
+      releaseOffload();
+      await snapPromise;
+
+      // 快照后继续给 seq=13 追加流式文本（生成 transcriptAppend 增量 op 落 journal）
+      store.fold('s1', {
+        type: 'tool.upsert',
+        turnId: 2,
+        toolCallId: 'tc-race',
+        status: 'in_progress',
+        content: {
+          subagent: { wave: 2 },
+          progress: {
+            transcript: [{ seq: 13, kind: 'text', text: 'WAVE2_HEAD_TAIL', ts: 100 }],
+          },
+        },
+      });
+      store.flush('s1');
+      await store.whenIdle('s1');
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 用全新 MessageStore 冷加载（走 strict applyOps 重放 journal）：绝不抛错且保留全部 13 条 + 尾部拼接
+    const cold = new MessageStore(() => dir);
+    stores.push(cold);
+    const reloaded = cold.get('s1');
+    const card = reloaded[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.content?.progress?.transcript).toHaveLength(13);
+    expect(card.content?.progress?.transcript?.[12]?.text).toBe('WAVE2_HEAD_TAIL');
+    expect(existsSync(join(dir, 's1.journal.jsonl.corrupt'))).toBe(false);
+  }, 60000);
+
+  it('P0-1b: evict 写盘期间被复活并追加新 op 时，重置旧 journal 且只补写快照之后增量（重放不翻倍）', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', delta(1, 'AAA'));
+    let releaseWrite!: () => void;
+    let enteredWrite!: () => void;
+    const writeEntered = new Promise<void>((r) => {
+      enteredWrite = r;
+    });
+    const writeGate = new Promise<void>((r) => {
+      releaseWrite = r;
+    });
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
+      enteredWrite();
+      await writeGate;
+      await real(id, msgs);
+    });
+
+    const evictP = store.evict('s1');
+    await writeEntered;
+    // 淘汰写盘窗口内复活并追加 BBB（appendText 非幂等）
+    store.fold('s1', delta(1, 'BBB'));
+    releaseWrite();
+    await evictP;
+    await store.flushAll();
+
+    const cold = new MessageStore(() => dir);
+    stores.push(cold);
+    expect(cold.get('s1').map(textOfMessage)).toEqual(['AAABBB']);
+  }, 60000);
+
+  it('P0-2: 干净态但 snapInFlight 时，pickVictim(cleanOnly) 跳过、evict 进 pendingEvict、delete 等完不复活文件', async () => {
+    const { store, dir } = mkStore();
+    store.append('s1', textMsg('m1', 'hello'));
+    await store.snapshot('s1', { awaitFresh: true });
+    // 此时 s1 干净；手动拉起一次带门的 snapshot 使 s1 处于 !dirty && snapInFlight
+    let releaseSnap!: () => void;
+    let enteredSnap!: () => void;
+    const snapEntered = new Promise<void>((r) => {
+      enteredSnap = r;
+    });
+    const snapGate = new Promise<void>((r) => {
+      releaseSnap = r;
+    });
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
+      enteredSnap();
+      await snapGate;
+      await real(id, msgs);
+    });
+
+    const snapP = store.snapshot('s1', { awaitFresh: true });
+    await snapEntered;
+
+    // cleanOnly 挑选必须跳过正在拍快照的 s1
+    const pickVictim = Reflect.get(store, 'pickVictim') as (
+      protectId?: string,
+      opts?: { cleanOnly?: boolean },
+    ) => string | undefined;
+    expect(pickVictim.call(store, undefined, { cleanOnly: true })).toBeUndefined();
+
+    // evict 必须将 s1 纳入 pendingEvict，且 delete 会等其落完再删盘，不留幽灵文件
+    const evictP = store.evict('s1');
+    expect(store.residentStats().pendingEvict).toBe(1);
+    const delP = store.delete('s1');
+    releaseSnap();
+    await Promise.all([snapP, evictP, delP]);
+    expect(existsSync(snapFile(dir, 's1'))).toBe(false);
+    expect(store.residentStats().pendingEvict).toBe(0);
+  }, 60000);
+
+  it('P0-3: evict 后立刻 await whenIdle 再调用 get，绝不复活已被清空的 messages: []', async () => {
+    const { store } = mkStore();
+    store.append('s1', textMsg('m1', 'persist-me'));
+    const evictP = store.evict('s1');
+    // whenIdle 仅 1 跳微任务；若 pendingEvict.delete 延迟在下游 .then，get('s1') 会复活空数组
+    await store.whenIdle('s1');
+    const msgs = store.get('s1');
+    expect(msgs.map(textOfMessage)).toEqual(['persist-me']);
+    await evictP;
+  }, 60000);
+
+  it('P0-4: stateAsync 读盘窗口内发生同步写入与淘汰，绝不把陈旧快照灌回内存', async () => {
+    const { store, dir } = mkStore();
+    writeFileSync(snapFile(dir, 's1'), JSON.stringify([textMsg('m1', 'stale-v1')]), 'utf8');
+
+    const origRead = Reflect.get(store, 'readRawFilesAsync') as (id: string) => Promise<unknown>;
+    let releaseRead!: () => void;
+    let enteredRead!: () => void;
+    const readEntered = new Promise<void>((r) => {
+      enteredRead = r;
+    });
+    const readGate = new Promise<void>((r) => {
+      releaseRead = r;
+    });
+    Reflect.set(store, 'readRawFilesAsync', async (id: string) => {
+      const res = await origRead.call(store, id);
+      if (id === 's1') {
+        enteredRead();
+        await readGate;
+      }
+      Reflect.set(store, 'readRawFilesAsync', origRead);
+      return res;
+    });
+
+    const asyncReadP = store.getAsync('s1');
+    await readEntered;
+    // 在 stateAsync 挂起期间：同步追加 m2 并淘汰落盘（states 与 pendingEvict 均重新归空）
+    store.append('s1', textMsg('m2', 'fresh-v2'));
+    await store.evict('s1');
+    expect(store.isResident('s1')).toBe(false);
+
+    releaseRead();
+    const result = await asyncReadP;
+    expect(result.map(textOfMessage)).toEqual(['stale-v1', 'fresh-v2']);
+    expect(store.get('s1').map(textOfMessage)).toEqual(['stale-v1', 'fresh-v2']);
+  }, 60000);
+
+  it('P1-1: 已外置卡片收到无实质变更的 tool.upsert（含同波次重复帧）返回空 ops，不产生多 MB patchTool', async () => {
+    const { store } = mkStore();
+    const bigTx = Array.from({ length: 12 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'text' as const,
+      text: `TX-${i}-` + 'z'.repeat(2000),
+      ts: i + 1,
+    }));
+    store.append('s1', {
+      kind: 'tool_call',
+      id: 'task-noop',
+      turnId: 1,
+      toolCallId: 'tc-noop',
+      title: 'subagent',
+      toolKind: 'task',
+      status: 'completed',
+      durationMs: 100,
+      content: {
+        subagent: { wave: 2 },
+        progress: { line: 'done', tail: [], transcript: bigTx },
+      },
+      createdAt: 1,
+    });
+    await store.snapshot('s1', { awaitFresh: true });
+
+    // 同 wave=2 终态重复帧：不重水合、返回 []
+    const ops1 = store.fold('s1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-noop',
+      status: 'completed',
+      content: { subagent: { wave: 2 }, progress: { line: 'done' } },
+    });
+    expect(ops1).toEqual([]);
+    // 仍保持瘦身外置态
+    const card = store.get('s1')[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.content?.progress?.transcript).toBeUndefined();
+    expect(card.content?.progress?.transcriptRef).toBeTruthy();
+
+    // 即使携带已有完全相同的转录条目触发重水合，若 foldMessages 无实质变化也必须返回 []
+    const ops2 = store.fold('s1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-noop',
+      status: 'completed',
+      content: { progress: { line: 'done', transcript: [bigTx[0]!] } },
+    });
+    expect(ops2).toEqual([]);
+  }, 60000);
+
+  it('P1-2: delete 并发 stateAsync 既不把已删会话灌回 states 也不复活磁盘文件', async () => {
+    const { store, dir } = mkStore();
+    writeFileSync(snapFile(dir, 's-del'), JSON.stringify([textMsg('m1', 'bye')]), 'utf8');
+
+    const delP = store.delete('s-del');
+    const raced = await store.getAsync('s-del');
+    await delP;
+
+    expect(raced).toEqual([]);
+    expect(store.isResident('s-del')).toBe(false);
+    expect(existsSync(snapFile(dir, 's-del'))).toBe(false);
+  }, 60000);
+
+  it('readTranscriptAsync/Sync 在 progress.transcript 为空数组时回落读取 transcriptRef 侧车', async () => {
+    const { store, dir } = mkStore();
+    const bigTx = Array.from({ length: 10 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'text' as const,
+      text: `FALLBACK-${i}-` + 'm'.repeat(2000),
+      ts: i + 1,
+    }));
+    const offloaded = await transcriptSidecar.offloadTerminalTranscripts(dir, 's-empty-arr', [
+      {
+        kind: 'tool_call',
+        id: 't-empty',
+        turnId: 1,
+        toolCallId: 'tc-empty',
+        title: 'sub',
+        toolKind: 'task',
+        status: 'completed',
+        content: { progress: { line: 'done', transcript: bigTx } },
+        createdAt: 1,
+      },
+    ]);
+    const slim = offloaded.messages[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    const ref = slim.content!.progress!.transcriptRef!;
+    store.append('s-empty-arr', {
+      ...slim,
+      content: {
+        ...slim.content,
+        progress: { ...slim.content!.progress, transcript: [], transcriptRef: ref },
+      },
+    });
+    expect(await store.readTranscriptAsync('s-empty-arr', 't-empty')).toEqual(bigTx);
+    expect(store.readTranscriptSync('s-empty-arr', 't-empty')).toEqual(bigTx);
+  }, 60000);
 });

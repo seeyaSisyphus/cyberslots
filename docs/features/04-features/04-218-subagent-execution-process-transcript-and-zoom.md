@@ -1164,4 +1164,14 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 
 同时 `SubagentStream` 新增 `resetLineState()`（清当前行、节流基准与挂起定时器）与 `flushPendingLine()`（`close()` 与排空停表共用）；旧版 Claude CLI 的 `.output` 轮询重写为有状态机（单飞 / 代际 / `StringDecoder` / 行预算 / JSONL 白名单锁定 / `tailAnchor` 回卷 / 排空停表）。实现与验证详见 [04-376-subagent-stream-memory-governance-and-relay-backpressure.md](04-376-subagent-stream-memory-governance-and-relay-backpressure.md)。
 
+## 33. 终态大转录侧车化后的桌面按需取回（2026-12-07，功能设计遗漏收口，详见 §4.292 · 契约 783）
+
+主进程把终态且 ≥16 KiB 的 `progress.transcript` 外置为内容寻址侧车后，消息里只剩 `transcriptRef` + `transcriptCount`。桌面两张消费面（卡内展开与 `⤢` 全屏大窗）因此必须自己把全文取回来 —— 旧实现只规划了「转录随消息帧到达、直接取用」，属功能设计遗漏收口。
+
+- **新 IPC `session:message-transcript`**（`src/shared/ipc.ts` / `src/preload/index.ts` / `src/main/ipc/session.ipc.ts` → `SessionManager.readMessageTranscript` → `MessageStore.readTranscriptAsync`）：按 `(sessionId, messageId)` 返回完整条目数组或 `null`；内联与外置两态同源，会话不存在返回 `null` 而不建驻留态。
+- **`TaskCard.tsx`** —— 折叠态**零拉取**（但保留展开箭头与 `⤢` 入口），展开才发一次 IPC；`deferredIdentity` 由 `(sessionId, msg.id, runEpoch, wave, transcriptCount)` 组成，`'__inline__' → <hash>.json` 的过渡按同一身份承接，**不卸载已展开的转录**；`wave 2` 复醒（内联转录重新到达、ref 被清）立即清掉旧 `deferredState`；`legacyBatch`（`transcriptIds.length > 1`）不拉（它渲染的是多成员合并流）；`[]` 判失败而非成功（避免把卡「合上」）；加载/失败态仍展示已在内存里的 `taskPrompt`，只有失败时才回退展示 `summary`；收起后按 `resolveMotionMs(MOTION_PANE, 200) + 60` 释放引用（与 `Collapsible` 同拍）。
+- **`ExecTranscriptModalHost.tsx`** —— `deferredLive` 改显式 `loading / loaded / error` 状态机，失败/空返回给「执行过程暂不可用」提示而非静默空白；卡同时带 `transcriptIds` 时**先等 `sessionWorkflowTranscript` 主通道落定**，只有它没给到 `full` 才回退侧车（避免双拉多 MB 与 `liveEntries → full` 双渲染重置滚动）；`showSummary` 移入 `shown` 的 `useMemo`（闭窗后不再每帧重扫全部条目），关窗动画结束后清空 `lastShown.current`，让多 MB 数组真正可回收。
+- **手机端同源** —— `settingsProjection` 只要存在 `transcriptRef` 且无内联转录即标 `transcriptDeferred`；`rpcShared.messageBodyOf` 命中 ref 时经 `readMessageTranscriptSync` 回读全文再投影（`session.messageBody` 与 `race.messageBody` 共用）。
+- **验证** —— 新增 `src/renderer/src/components/TaskCard.deferredTranscript.test.tsx`（折叠零拉取 / 失败重试 / 大窗按需全文 / `transcriptIds` 主通道优先 / 双通道失败提示）；`src/main/remote/rpcHandler.messageBody.test.ts` 与 `settingsProjection.test.ts` 补外置卡回读与 `transcriptDeferred` 用例。按契约 417 未跑全量，**待用户实测**。
+
 > [← 返回功能索引](../index.md)

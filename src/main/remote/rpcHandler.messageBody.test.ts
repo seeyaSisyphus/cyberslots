@@ -98,6 +98,84 @@ describe('session.messageBody · 按需正文全文', () => {
     expect(body.progress?.transcript).toHaveLength(300);
   });
 
+  it('侧车外置的终态大转录（仅有 transcriptRef）：messageBody 按需从宿主回读完整条目', () => {
+    const tx = Array.from({ length: 50 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'text' as const,
+      text: `sidecar-${i}`,
+      ts: i + 1,
+    }));
+    const offloadedCard = toolMsg({
+      toolKind: 'task',
+      toolName: 'task',
+      content: {
+        progress: {
+          line: 'done',
+          transcriptRef: '0123456789abcdef0123456789abcdef.json',
+          transcriptCount: 50,
+        },
+      },
+    });
+    const deps = {
+      sessions: {
+        list: () => [{ id: 's-1', archived: false }],
+        getMessages: () => [offloadedCard],
+        readMessageTranscriptSync: (sid: string, mid: string) =>
+          sid === 's-1' && mid === 'm-1' ? tx : undefined,
+      },
+      settings: { get: () => ({}) },
+    } as unknown as ConstructorParameters<typeof RpcHandler>[0];
+    const handler = new RpcHandler(deps) as unknown as {
+      sessionMessageBody(p: Record<string, unknown>): unknown;
+    };
+    const body = handler.sessionMessageBody({ sessionId: 's-1', messageId: 'm-1' }) as {
+      progress?: { transcript?: Array<{ text?: string }> };
+    };
+    expect(body.progress?.transcript).toHaveLength(50);
+    expect(body.progress?.transcript?.[0]?.text).toBe('sidecar-0');
+    expect(body.progress?.transcript?.[49]?.text).toBe('sidecar-49');
+
+    // 侧车缺失（返回 undefined）时不抛错，体中省略 transcript
+    const missingDeps = {
+      sessions: {
+        list: () => [{ id: 's-1', archived: false }],
+        getMessages: () => [offloadedCard],
+        readMessageTranscriptSync: () => undefined,
+      },
+      settings: { get: () => ({}) },
+    } as unknown as ConstructorParameters<typeof RpcHandler>[0];
+    const missingHandler = new RpcHandler(missingDeps) as unknown as {
+      sessionMessageBody(p: Record<string, unknown>): unknown;
+    };
+    const missingBody = missingHandler.sessionMessageBody({ sessionId: 's-1', messageId: 'm-1' }) as {
+      progress?: { transcript?: unknown };
+    };
+    expect(missingBody.progress?.transcript).toBeUndefined();
+
+    // race.messageBody 泳道外置侧车同样经 readMessageTranscriptSync 完整回取
+    const raceDeps = {
+      race: { get: (id: string) => (id === 'race-1' ? { id: 'race-1', sessions: { racerA: 's-lane' } } : null) },
+      sessions: {
+        list: () => [{ id: 's-lane', archived: false, raceId: 'race-1' }],
+        metaOf: () => ({ id: 's-lane', archived: false, raceId: 'race-1' }),
+        getMessages: () => [offloadedCard],
+        readMessageTranscriptSync: (sid: string, mid: string) =>
+          sid === 's-lane' && mid === 'm-1' ? tx : undefined,
+      },
+      settings: { get: () => ({}) },
+    } as unknown as ConstructorParameters<typeof RpcHandler>[0];
+    const raceHandler = new RpcHandler(raceDeps) as unknown as {
+      raceMessageBody(p: Record<string, unknown>): unknown;
+    };
+    const raceBody = raceHandler.raceMessageBody({
+      raceId: 'race-1',
+      role: 'racerA',
+      messageId: 'm-1',
+    }) as { progress?: { transcript?: Array<{ text?: string }> } };
+    expect(raceBody.progress?.transcript).toHaveLength(50);
+    expect(raceBody.progress?.transcript?.[0]?.text).toBe('sidecar-0');
+  });
+
   it('消息不存在 → message_not_found（4000）', () => {
     expect(() => callBody([toolMsg({})], { sessionId: 's-1', messageId: 'nope' })).toThrow(/message_not_found/);
   });

@@ -264,9 +264,8 @@ export function mergeToolContent(
     incoming = { ...incoming, taskPromptTruncated: incoming.taskPromptTruncated ?? false };
   }
   const epochChanged =
-    prev?.subagent?.runEpoch !== undefined &&
     incoming.subagent?.runEpoch !== undefined &&
-    prev.subagent.runEpoch !== incoming.subagent.runEpoch;
+    incoming.subagent.runEpoch !== (prev?.subagent?.runEpoch ?? 1);
   const prevWave = prev?.subagent?.wave ?? 1;
   const nextWave = incoming.subagent?.wave ?? 1;
   const waveChanged = !epochChanged && nextWave > prevWave;
@@ -365,6 +364,8 @@ export function mergeToolContent(
     };
     delete progress.tailMode;
     delete progress.tailReset;
+    delete progress.transcriptRef;
+    delete progress.transcriptCount;
   } else {
     const candidate: NonNullable<ToolCallContent['progress']> = {
       ...(prevProgress ?? {}),
@@ -376,12 +377,18 @@ export function mergeToolContent(
     };
     delete candidate.tailMode;
     delete candidate.tailReset;
+    if (nextTranscript && nextTranscript.length > 0) {
+      delete candidate.transcriptRef;
+      delete candidate.transcriptCount;
+    }
     const progressSame =
       prevProgress !== undefined &&
       candidate.line === prevProgress.line &&
       candidate.tail === prevProgress.tail &&
       candidate.events === prevProgress.events &&
       candidate.transcript === prevProgress.transcript &&
+      candidate.transcriptRef === prevProgress.transcriptRef &&
+      candidate.transcriptCount === prevProgress.transcriptCount &&
       candidate.activity === prevProgress.activity;
     progress = progressSame ? prevProgress : candidate;
   }

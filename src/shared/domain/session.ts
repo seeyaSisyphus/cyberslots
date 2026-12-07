@@ -381,6 +381,8 @@ export interface ToolCallContent {
    *  份原文 —— 包装层被剥掉不等于信息丢失，需要看「到底怎么执行的」时以它为准。
    *  仅命令类卡（toolKind execute）产出。 */
   command?: string;
+  /** 命令回显已由加载期整理剥离过一次（幂等自证，防止输出首行与命令同名时重复裁剪）。 */
+  commandEchoHealed?: true;
   /** 该工具**当前已执行**的时长（引擎自报，claude `tool_progress.elapsed_time_seconds`
    *  的毫秒形态）。只在进行中有意义：终态不保留 —— 最后一帧的秒值可能早于真实结束，
    *  当作精确耗时会造假精度（终态耗时另有 `UnifiedMessage.durationMs`）。 */
@@ -409,6 +411,11 @@ export interface ToolCallContent {
      *  变化的条目**（其内容是这一刻的完整正文，非增量 delta），渲染层 foldMessage
      *  按 seq 定位并整体替换 —— 只发变化项 + 幂等替换，天然抗丢帧。 */
     transcript?: SubagentTranscriptEntry[];
+    /** 终态大转录外置到独立 sidecar 文件时的内容寻址引用（或桌面 IPC 延迟下发哨兵）。
+     *  数据层零截断：展开卡片 / 打开大窗 / 手机 messageBody 按需读回完整转录数组。 */
+    transcriptRef?: string;
+    /** 外置或延迟转录的条目总数（不读正文即可判定存在过程流）。 */
+    transcriptCount?: number;
     /** 子代理**存活信号**（omp：主进程采集器 tail 子代理转写文件的真实写入得出）。
      *  整对象随帧覆盖（每帧给最新快照）；判据与文案见 `@shared/subagentLiveness`。 */
     activity?: SubagentActivity;

@@ -1182,6 +1182,91 @@ describe('SessionManager × messageStore 接线', () => {
     await sm.close('s1');
     expect(cardOf(sm, 's1', 'tc-self')?.content?.text).toBe(cmd);
   });
+
+  it('真实输出首行重复等于命令：只剥一次并标 commandEchoHealed，二次重载零二次裁剪且不反复标脏', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    attachTarget(sm);
+    const cmd = 'echo 0123456789012345678901234';
+    const realOut = `${cmd}\n${cmd}\nfinal-line`;
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-repeat',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      title: cmd,
+      content: { command: cmd, text: `${cmd}\n${realOut}` },
+    });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    await sm.close('s1');
+    // 第一次重载：剥掉命令回显并打 commandEchoHealed 标
+    expect(cardOf(sm, 's1', 'tc-repeat')?.content?.text).toBe(realOut);
+    expect(cardOf(sm, 's1', 'tc-repeat')?.content?.commandEchoHealed).toBe(true);
+
+    const store = sessionManagerSeam(sm).messageStore;
+    await store.evict('s1');
+    const snapsAfterFirstEvict = store.snapshotStats().count;
+    // 第二次重载：不再继续吞掉真实输出中的同行，且保持干净（evict 不再重写快照）
+    expect(cardOf(sm, 's1', 'tc-repeat')?.content?.text).toBe(realOut);
+    await store.evict('s1');
+    expect(store.snapshotStats().count).toBe(snapsAfterFirstEvict);
+  });
+});
+
+describe('桌面当前焦点会话常驻淘汰保护（noteDesktopActiveSession）', () => {
+  it('常驻超预算（evictCleanForBudget + enforceResidentCapFully）优先淘汰非焦点会话，保留桌面当前选中会话', async () => {
+    const sm = makeSM();
+    const store = sessionManagerSeam(sm).messageStore;
+    injectSession(sm, 's-0', 'claude');
+    store.append('s-0', {
+      kind: 'text',
+      id: 'm-0',
+      turnId: 1,
+      text: 'body-0',
+      streaming: false,
+      createdAt: 1,
+    });
+    await store.snapshot('s-0', { awaitFresh: true });
+    // 用户把焦点停在最早打开的 s-0 上
+    sm.noteDesktopActiveSession('s-0');
+
+    // 随后再载入 17 个其他空闲会话（总数 18 > 上限 16），触发读路径预算与 sweep 全量收敛
+    for (let i = 1; i < 18; i++) {
+      const id = `s-${i}`;
+      injectSession(sm, id, 'claude');
+      store.append(id, {
+        kind: 'text',
+        id: `m-${i}`,
+        turnId: 1,
+        text: `body-${i}`,
+        streaming: false,
+        createdAt: 1,
+      });
+      await store.snapshot(id, { awaitFresh: true });
+    }
+    await store.enforceResidentCapFully();
+    expect(store.isResident('s-0')).toBe(true);
+    expect(store.residentStats().sessions).toBeLessThanOrEqual(16);
+
+    // 焦点保护生效期间，evictIfIdle 必须跳过 s-0；归档后立即解除保护，evictIfIdle 立即释放
+    store.evictIfIdle('s-0');
+    expect(store.isResident('s-0')).toBe(true);
+    sm.setArchived('s-0', true);
+    store.evictIfIdle('s-0');
+    expect(store.isResident('s-0')).toBe(false);
+  });
+
+  it('未登记/已删会话调用 getMessagesForDesktop 与 readMessageTranscript 直接返回空，不建驻留态', async () => {
+    const sm = makeSM();
+    const store = sessionManagerSeam(sm).messageStore;
+    expect(await sm.getMessagesForDesktop('ghost-session')).toEqual([]);
+    expect(await sm.readMessageTranscript('ghost-session', 'm-1')).toBeNull();
+    expect(sm.readMessageTranscriptSync('ghost-session', 'm-1')).toBeUndefined();
+    expect(store.isResident('ghost-session')).toBe(false);
+  });
 });
 
 /**

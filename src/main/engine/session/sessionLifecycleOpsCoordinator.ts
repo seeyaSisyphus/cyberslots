@@ -43,6 +43,7 @@ import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { recoverHistoricalChangeEvidence } from '../fileMutationRisk';
 import type { MessageStore } from '../messageStore';
+import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
@@ -66,7 +67,8 @@ export interface LifecycleOpsHost {
   sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
   supportsAgentPreset: (engine: EngineId) => boolean;
   retainTowerSessionHint: (meta: SessionMeta) => void;
-  readonly messageStore: Pick<MessageStore, 'evict' | 'delete'>;
+  readonly messageStore: Pick<MessageStore, 'evict' | 'delete'> &
+    Partial<Pick<MessageStore, 'getHydratedSync' | 'getHydratedAsync' | 'hydrateMessagesSync'>>;
   readonly changes: Pick<
     ChangeTracker,
     | 'listMerged'
@@ -142,7 +144,7 @@ export interface LifecycleOpsHost {
   startRuntime: (s: LiveSession) => Promise<void>;
   ensureRuntime?: (s: LiveSession) => Promise<void>;
   trackStarting: (s: LiveSession, p: Promise<void>) => Promise<void>;
-  saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
   appendSystemNote?: (sessionId: string, note: UnifiedMessage) => Promise<void>;
   getMessages: (sessionId: string) => UnifiedMessage[];
   messagesFile: (sessionId: string) => string;
@@ -518,7 +520,13 @@ export class SessionLifecycleOpsCoordinator {
       }
     }
     const live = this.host.sessions.get(id)!;
-    if (handover) await this.host.saveMessages(id, handover.messages);
+    if (handover) {
+      await this.host.saveMessages(
+        id,
+        handover.messages,
+        req.parentSessionId ? { copyTranscriptsFrom: req.parentSessionId } : undefined,
+      );
+    }
     void this.host.trackStarting(live, this.host.startRuntime(live)).catch(() => undefined);
     return meta;
   }
@@ -531,11 +539,17 @@ export class SessionLifecycleOpsCoordinator {
 
   private async recoverHistoricalChanges(sessionId: string, root: string): Promise<void> {
     if (this.host.recoveredChangeSessions.has(sessionId)) return;
+    const msgs =
+      typeof this.host.messageStore?.getHydratedAsync === 'function'
+        ? await this.host.messageStore.getHydratedAsync(sessionId)
+        : typeof this.host.messageStore?.getHydratedSync === 'function'
+          ? this.host.messageStore.getHydratedSync(sessionId)
+          : this.host.getMessages(sessionId);
     await recoverHistoricalChangeEvidence(
       this.host.changes,
       sessionId,
       root,
-      this.host.getMessages(sessionId),
+      msgs,
     );
     this.host.recoveredChangeSessions.add(sessionId);
   }
@@ -934,9 +948,13 @@ export class SessionLifecycleOpsCoordinator {
       s.meta.engineSessionId = undefined;
       s.meta.engineSessionCwd = undefined;
       this.host.resetSessionMetaOnUndo(sessionId);
+      const replaySource =
+        truncated.length > 0 && typeof this.host.messageStore?.hydrateMessagesSync === 'function'
+          ? this.host.messageStore.hydrateMessagesSync(sessionId, truncated, (m) => isUnfinishedSubagentCard(m))
+          : truncated;
       const replaySeed =
-        truncated.length > 0
-          ? serializeHandoverHistory(truncated, this.host.replaySeedBudgetForSync(sessionId)).text
+        replaySource.length > 0
+          ? serializeHandoverHistory(replaySource, this.host.replaySeedBudgetForSync(sessionId)).text
           : undefined;
       s.meta.contextSeed = replaySeed;
       if (replaySeed) this.host.queueSeedDocumentUpgrade(sessionId, replaySeed);

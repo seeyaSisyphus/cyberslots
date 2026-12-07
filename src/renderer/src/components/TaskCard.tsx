@@ -7,15 +7,16 @@
  * 列为 `stream/leaves/` 的禁止壳依赖（避免与 TranscriptItem 成环）。
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Bot, ChevronDown, ChevronRight, CircleCheck, Hourglass, Maximize2 } from 'lucide-react';
 
 import { deriveTaskCardViewModel, type TaskCardTerminalBadge } from '@shared/taskCardViewModel';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
-import type { UnifiedMessage } from '@shared/types';
+import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { resolveTaskCardAvatarPresentation, resolveXAgentCardEngine } from '@shared/xagentCardEngine';
 import { useT } from '../i18n';
+import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { openExecTranscript } from '../store/execTranscriptStore';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { EngineIcon } from './EngineIcon';
@@ -41,7 +42,90 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
   const active = isToolCallActive(msg);
   const tail = c?.progress?.tail;
   const events = c?.progress?.events ?? [];
-  const transcript = c?.progress?.transcript ?? [];
+  const inlineTranscript = c?.progress?.transcript;
+  const transcriptRef = c?.progress?.transcriptRef;
+  const isLegacyBatch = (c?.subagent?.transcriptIds?.length ?? 0) > 1;
+  const needsDeferredFetch = Boolean(!isLegacyBatch && transcriptRef && (!inlineTranscript || inlineTranscript.length === 0));
+  const deferredIdentity = `${sessionId}|${msg.id}|e${c?.subagent?.runEpoch ?? 1}|w${c?.subagent?.wave ?? 1}|n${c?.progress?.transcriptCount ?? 0}`;
+  const [deferredState, setDeferredState] = useState<{
+    identity: string;
+    ref: string;
+    status: 'loading' | 'loaded' | 'error';
+    entries: readonly SubagentTranscriptEntry[];
+  } | null>(null);
+  const loadedMetaRef = useRef<{ identity: string; ref: string; retryNonce: number } | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  // 展开终态外置转录卡时按需经 IPC 取回全文（零截断）；收起完成动画后释放引用避免常驻堆膨胀。
+  // 后台一次性瘦身把哨兵 '__inline__' 换成真实侧车 hash 时（同 identity），承接已加载结果，避免闪烁重拉。
+  useEffect(() => {
+    if (!needsDeferredFetch || !transcriptRef) {
+      loadedMetaRef.current = null;
+      setDeferredState(null);
+      return;
+    }
+    if (!open) return;
+    const prevMeta = loadedMetaRef.current;
+    if (
+      prevMeta &&
+      prevMeta.retryNonce === retryNonce &&
+      prevMeta.identity === deferredIdentity &&
+      (prevMeta.ref === transcriptRef || prevMeta.ref === '__inline__')
+    ) {
+      return;
+    }
+    const fetchFn = window.cyberslots?.sessionMessageTranscript;
+    if (!fetchFn) {
+      loadedMetaRef.current = null;
+      setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'error', entries: [] });
+      return;
+    }
+    let cancelled = false;
+    setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'loading', entries: [] });
+    void fetchFn(sessionId, msg.id)
+      .then((entries) => {
+        if (cancelled) return;
+        if (entries && entries.length > 0) {
+          loadedMetaRef.current = { identity: deferredIdentity, ref: transcriptRef, retryNonce };
+          setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'loaded', entries });
+        } else {
+          loadedMetaRef.current = null;
+          setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'error', entries: [] });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        loadedMetaRef.current = null;
+        setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'error', entries: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, needsDeferredFetch, deferredIdentity, transcriptRef, sessionId, msg.id, retryNonce]);
+
+  useEffect(() => {
+    if (open || !deferredState) return;
+    const timer = setTimeout(() => {
+      if (typeof window === 'undefined') return;
+      loadedMetaRef.current = null;
+      setDeferredState(null);
+    }, resolveMotionMs(MOTION_PANE, 200) + 60);
+    return () => clearTimeout(timer);
+  }, [open, deferredState]);
+
+  const deferredMatches = Boolean(
+    deferredState &&
+      transcriptRef &&
+      deferredState.identity === deferredIdentity &&
+      (deferredState.ref === transcriptRef || deferredState.ref === '__inline__'),
+  );
+  const loadedDeferred =
+    deferredMatches && deferredState?.status === 'loaded' ? deferredState.entries : undefined;
+  const deferredLoading =
+    needsDeferredFetch && (!deferredMatches || deferredState?.status === 'loading');
+  const deferredError =
+    needsDeferredFetch && deferredMatches && deferredState?.status === 'error';
+  const transcript = inlineTranscript?.length ? inlineTranscript : (loadedDeferred ?? []);
   const summary = c?.text;
   const wait = c?.bgWait === true;
   const sub = c?.subagent;
@@ -86,6 +170,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     eventsCount: events.length,
     tailLength: tail?.length ?? 0,
     transcript,
+    transcriptDeferred: needsDeferredFetch && loadedDeferred === undefined,
     subagent: sub,
   });
   const resultLabel = t(resultLabelKey);
@@ -277,7 +362,44 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
             有转录时以它为主视图 —— 旧的 events 摘要行随之让位（同一份数据的高保真版）。
             与下方旧卡分支**互斥**（那里是 `transcript.length === 0`）：只有 stats 而无
             转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。 */}
-        {(transcript.length > 0 || !!c?.taskPrompt) ? (
+        {needsDeferredFetch && loadedDeferred === undefined ? (
+          <>
+            {c?.taskPrompt ? (
+              <SubagentTranscript
+                entries={[]}
+                closed={!active}
+                taskPrompt={c.taskPrompt}
+                taskPromptTruncated={c.taskPromptTruncated}
+                stats={expandedStats}
+                sessionId={sessionId}
+              />
+            ) : null}
+            <div className="border-t border-line bg-bg-panel px-3 py-2">
+              {!c?.taskPrompt && expandedStats && (
+                <div className="mb-2">
+                  <SubagentStats stats={expandedStats} />
+                </div>
+              )}
+              {deferredLoading ? (
+                <p className="text-[11.5px] text-ink-faint">{t('loading')}</p>
+              ) : deferredError ? (
+                <div className="flex items-center gap-2 text-[11.5px] text-ink-faint">
+                  <span>{t('workflowProcessUnavailable')}</span>
+                  <button
+                    type="button"
+                    onClick={() => setRetryNonce((n) => n + 1)}
+                    className="rounded px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    {t('retry')}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+            {deferredError && showResult && summary && !briefOnly && (
+              <SubagentSection label={resultLabel} text={summary} sessionId={sessionId} />
+            )}
+          </>
+        ) : (transcript.length > 0 || !!c?.taskPrompt) ? (
           <>
             <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={expandedStats} sessionId={sessionId} />
             {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——

@@ -49,6 +49,10 @@ export interface ToolProgressPatch {
   transcriptDrop?: number;
   transcriptUpsert?: SubagentTranscriptEntry[];
   transcriptAppend?: ToolTranscriptAppend[];
+  transcriptRef?: string;
+  unsetTranscriptRef?: true;
+  transcriptCount?: number;
+  unsetTranscriptCount?: true;
 }
 
 export type ToolCallUnsetField = 'toolName' | 'locations' | 'durationMs';
@@ -83,7 +87,15 @@ const KNOWN_TOOL_KEYS = new Set([
   'content',
 ]);
 
-const KNOWN_PROGRESS_KEYS = new Set(['line', 'tail', 'events', 'transcript', 'activity']);
+const KNOWN_PROGRESS_KEYS = new Set([
+  'line',
+  'tail',
+  'events',
+  'transcript',
+  'transcriptRef',
+  'transcriptCount',
+  'activity',
+]);
 
 /** 有界深相等（JSON 值安全口径：同 key 下 undefined 与缺键视作等价，与 JSON.stringify 对齐）。 */
 export function valuesEqual(a: unknown, b: unknown, depth = 0): boolean {
@@ -368,6 +380,18 @@ function diffToolProgress(
     if (trDiff.append.length > 0) patch.transcriptAppend = trDiff.append;
   }
 
+  if (oldP.transcriptRef !== nextP.transcriptRef) {
+    hasChange = true;
+    if (nextP.transcriptRef === undefined) patch.unsetTranscriptRef = true;
+    else patch.transcriptRef = nextP.transcriptRef;
+  }
+
+  if (oldP.transcriptCount !== nextP.transcriptCount) {
+    hasChange = true;
+    if (nextP.transcriptCount === undefined) patch.unsetTranscriptCount = true;
+    else patch.transcriptCount = nextP.transcriptCount;
+  }
+
   return { ok: true, patch: hasChange ? patch : undefined };
 }
 
@@ -582,6 +606,12 @@ function applyProgressPatch(
     }
     out.transcript = arr;
   }
+
+  if (patch.unsetTranscriptRef) delete out.transcriptRef;
+  else if (patch.transcriptRef !== undefined) out.transcriptRef = patch.transcriptRef;
+
+  if (patch.unsetTranscriptCount) delete out.transcriptCount;
+  else if (patch.transcriptCount !== undefined) out.transcriptCount = patch.transcriptCount;
 
   return out;
 }

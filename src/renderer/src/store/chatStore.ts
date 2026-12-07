@@ -1756,6 +1756,12 @@ useChatStore.subscribe((s, prev) => {
   if (s.settings?.language !== prev.settings?.language) {
     setI18nLang(s.settings?.language);
   }
+  const nextActive = s.dashboardOpen ? null : s.activeSessionId;
+  const prevActive = prev.dashboardOpen ? null : prev.activeSessionId;
+  if (nextActive !== prevActive && typeof window !== 'undefined') {
+    const fn = window.cyberslots?.sessionSetActive;
+    if (fn) void Promise.resolve(fn(nextActive)).catch(() => undefined);
+  }
 });
 
 // 注册 chatRaceBridge，彻底切断 raceStore.ts -> chatStore.ts 的模块级依赖环（契约：DAG 零环）。

@@ -226,10 +226,13 @@ export function sessionExportData(host: RpcSessionReadHost, params: Record<strin
   totalTurns: number;
 } {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
-  const messages = host.deps.sessions.getMessages(meta.id);
   const formatRaw = typeof params.format === 'string' ? params.format : 'markdown';
   const format: 'markdown' | 'json' | 'text' =
     formatRaw === 'json' ? 'json' : formatRaw === 'text' ? 'text' : 'markdown';
+  const messages =
+    format === 'json' && typeof host.deps.sessions.getHydratedMessagesSync === 'function'
+      ? host.deps.sessions.getHydratedMessagesSync(meta.id)
+      : host.deps.sessions.getMessages(meta.id);
   const includeThinking = params.includeThinking !== false;
   const includeTools = params.includeTools !== false;
 

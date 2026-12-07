@@ -78,7 +78,8 @@ export interface WorktreeBranchOutHost {
   createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
   nextId: () => string;
   getMessages: (sessionId: string) => UnifiedMessage[];
-  saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
+  hydrateUnfinishedSubagents?: (sessionId: string, messages: readonly UnifiedMessage[]) => UnifiedMessage[];
+  saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
   deleteMessages?: (sessionId: string) => Promise<void>;
   appendSystemNote: (sessionId: string, note: UnifiedMessage) => Promise<void>;
   currentModelFor: (sessionId: string) => string;
@@ -325,7 +326,10 @@ export async function evaluateWorktreeIsolateEligibility(
       await resolveCompactedHistory(s.meta, recovered, (sid) => host.sessions.get(sid)?.meta)
     ).messages;
     const budget = await host.replaySeedBudgetFor(s.meta.id);
-    const stats = serializeHandoverHistory(effective, budget);
+    const seedEffective = host.hydrateUnfinishedSubagents
+      ? host.hydrateUnfinishedSubagents(s.meta.id, effective)
+      : effective;
+    const stats = serializeHandoverHistory(seedEffective, budget);
     rehomeTrimsContext = stats.truncated || stats.droppedTurns > 0 || stats.droppedToolOutputs > 0;
   }
 
@@ -447,7 +451,10 @@ async function prepareBranchHandover(
     ).messages;
     forkWindow = await host.forkWindowFor(engine, branchModel, src.meta.contextWindow);
     const forkBudget = handoverSeedBudget(forkWindow, engine);
-    const preparedDocs = (await prepareHandoverDocuments(effectiveHistory, new Set())).messages;
+    const seedSource = host.hydrateUnfinishedSubagents
+      ? host.hydrateUnfinishedSubagents(src.meta.id, effectiveHistory)
+      : effectiveHistory;
+    const preparedDocs = (await prepareHandoverDocuments(seedSource, new Set())).messages;
     const stats = serializeHandoverHistory(preparedDocs, forkBudget);
     if (stats.text) seedText = stats.text;
   }
@@ -584,7 +591,7 @@ async function branchSessionToWorktreeLocked(
     });
     childAdded = true;
     host.persistMetas();
-    await host.saveMessages(childId, handover.history);
+    await host.saveMessages(childId, handover.history, { copyTranscriptsFrom: src.meta.id });
 
     const noteLines = [
       L(

@@ -82,6 +82,10 @@ describe('toolPresentationOf：固定分派顺序（顺序即优先级）', () =
     expect(toolPresentationOf(tool({ toolKind: 'task' }))).toBe('task');
     expect(toolPresentationOf(tool({ toolKind: 'other', toolName: 'Task' }))).toBe('task');
     expect(toolPresentationOf(tool({ content: { progress: { transcript: [{}] } } }))).toBe('task');
+    // 外置侧车 / 桌面按需延迟下发标记同样必须保持 task 形态
+    expect(
+      toolPresentationOf(tool({ toolKind: 'other', content: { progress: { transcriptRef: '0123456789abcdef0123456789abcdef.json', transcriptCount: 12 } } })),
+    ).toBe('task');
     // 双载体之一：手机投影若把 progress 平铺在顶层（与 monitor/task 同款）。
     expect(toolPresentationOf(tool({ toolKind: 'other', progress: { tail: ['x'] } }))).toBe('task');
     expect(toolPresentationOf(tool({ toolKind: 'other', task: {} }))).toBe('task');

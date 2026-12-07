@@ -49,6 +49,7 @@ import { estimateSeedTokens } from '../historySeed';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
+import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { requestNativeContinue } from '../nativeContinue';
 import { withWorkspaceFacts, workspaceFactsText } from '../workspaceFacts';
 import type { RuntimeSnap } from './sessionEventRouter';
@@ -68,7 +69,8 @@ export interface PromptHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => Pick<AppSettings, 'documentAttachments' | 'xagent'> };
   readonly newId?: () => string;
-  readonly messageStore: Pick<MessageStore, 'remove'>;
+  readonly messageStore: Pick<MessageStore, 'remove'> &
+    Partial<Pick<MessageStore, 'getHydratedSync' | 'hydrateMessagesSync'>>;
   readonly changes: Pick<ChangeTracker, 'dropMark' | 'markPrompt'>;
   readonly agyRecovery: Pick<SessionAccountRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
     Partial<Pick<SessionAccountRecovery, 'recoverModelUnavailableBeforeTurn' | 'recoverCooledSlotBeforeTurn'>>;
@@ -852,7 +854,11 @@ export class SessionPromptCoordinator {
       if (!this.host.handoverReceipts.has(s.meta.id) && s.meta.contextSeedIsHandover !== true) {
         const budgetNow = this.host.replaySeedBudgetForSync(s.meta.id);
         if (s.meta.contextSeed.length > budgetNow) {
-          const shrunkHistory = (await prepareHandoverDocuments(this.host.getMessages(s.meta.id), new Set())).messages;
+          const shrinkSource =
+            typeof this.host.messageStore?.getHydratedSync === 'function'
+              ? this.host.messageStore.getHydratedSync(s.meta.id, (m) => isUnfinishedSubagentCard(m))
+              : this.host.getMessages(s.meta.id);
+          const shrunkHistory = (await prepareHandoverDocuments(shrinkSource, new Set())).messages;
           const shrunk = serializeHandoverHistory(shrunkHistory, budgetNow);
           log.warn('session', 'contextSeed exceeds current window budget — regenerating narrower', {
             sessionId: s.meta.id,

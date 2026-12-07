@@ -598,8 +598,12 @@ export class SessionPersistenceCoordinator {
     return true;
   }
 
-  saveMessages(sessionId: string, messages: UnifiedMessage[]): Promise<void> {
-    this.host.messageStore.replaceAll(sessionId, messages);
+  saveMessages(
+    sessionId: string,
+    messages: UnifiedMessage[],
+    opts?: { copyTranscriptsFrom?: string },
+  ): Promise<void> {
+    this.host.messageStore.replaceAll(sessionId, messages, opts);
     this.host.onMessagesReplaced(sessionId, messages);
     this.dropSearchIndex(sessionId);
     return this.host.messageStore.whenIdle(sessionId);
@@ -1067,13 +1071,18 @@ function stripUserDisplayPrefix(text: string, selections?: ChatSelection[]): str
 }
 
 function healLegacyCommandEcho(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): UnifiedMessage | undefined {
+  // 幂等自证：一旦剥过一次命令回显就带标记跳过，避免输出正文首行恰好与命令同名时
+  // 每次冷加载继续吃掉一行（静默丢数据 + 永久标脏触发百 MB 快照反复淘汰重写）。
+  if (m.content?.commandEchoHealed) return undefined;
   const text = m.content?.text;
   if (!text) return undefined;
   const candidates = [m.content?.command, m.title].filter((c): c is string => !!c);
   if (candidates.length === 0) return undefined;
   for (const command of candidates) {
     const stripped = stripEchoedCommand(text, command);
-    if (stripped !== text) return { ...m, content: { ...m.content, text: stripped } };
+    if (stripped !== text) {
+      return { ...m, content: { ...m.content, text: stripped, commandEchoHealed: true as const } };
+    }
   }
   return undefined;
 }

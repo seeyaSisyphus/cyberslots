@@ -96,7 +96,13 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     // 级联（通知→定时任务→赛马标记→会话本体）收口在应用服务层，与手机 RPC 同一实现。
     apps.sessionLifecycle.delete(sessionId, opts),
   );
-  handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
+  handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessagesForDesktop(sessionId));
+  handle(IPC.sessionMessageTranscript, (_e, sessionId: string, messageId: string) =>
+    sessions.readMessageTranscript(sessionId, messageId),
+  );
+  handle(IPC.sessionSetActive, (_e, sessionId: string | null) => {
+    sessions.noteDesktopActiveSession(sessionId ?? undefined);
+  });
   // 跨引擎后台任务台账补拉（`background.tasks` 事件只在变化时下发，切会话/
   // 重连窗口必须能取权威快照）。会话不存在返回 null，与事件投影同形。
   handle(IPC.sessionBackgroundTasks, (_e, sessionId: string) => sessions.backgroundTasksSnapshot(sessionId) ?? null);
@@ -113,7 +119,7 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     return exportSessionLogBundle(
       BrowserWindow.fromWebContents(e.sender) ?? undefined,
       meta,
-      sessions.getMessages(sessionId),
+      await sessions.getHydratedMessagesAsync(sessionId),
       settings.get(),
       // 运行期 wire 采集（默认关）：开启过才有；一并带走，省一次「请再导出引擎帧」往返。
       sessions.exportRuntimeWireCapture(sessionId, 'session-log-export'),
@@ -195,7 +201,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   // 当前对话实例的塔收件箱（只读投影）。同样刻意**不** ensureRuntime：
   // 纯读盘，用户点开收件箱时引擎可能还没起。**绝不标已读**（见 shared/types 的红线）。
   handle(IPC.sessionTowerInbox, (_e, sessionId: string) => sessions.towerInboxFor(sessionId));
-  handle(IPC.sessionMarkRead, (_e, sessionId: string) => apps.sessionDispatch.markRead(sessionId));
+  handle(IPC.sessionMarkRead, (_e, sessionId: string) =>
+    apps.sessionDispatch.markRead(sessionId),
+  );
   handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
     // 归档不删任务：级联顺序（会话→定时任务→归档时通知置已读）收口在应用服务层。
     apps.sessionLifecycle.archive(sessionId, archived),

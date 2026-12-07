@@ -17,6 +17,7 @@ import { serializeHandoverHistory } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
 import { trackToolUpsertAttribution } from '../fileMutationRisk';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
+import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { reconcileEngineExited } from './backgroundLivenessReconciler';
 import { formatLiveTextSnippet, formatToolUpsert, materializeTurnText } from './sessionPersistenceHelpers';
 import type { EventRouterHost } from './sessionRouterTypes';
@@ -600,8 +601,12 @@ function applyContextLostEvent(
 ): void {
   const { host } = deps;
   if (!s.meta.contextSeed && host.getMessages(s.meta.id).length > 0) {
+    const seedMessages =
+      typeof host.messageStore?.getHydratedSync === 'function'
+        ? host.messageStore.getHydratedSync(s.meta.id, (m) => isUnfinishedSubagentCard(m))
+        : host.getMessages(s.meta.id);
     const seed = serializeHandoverHistory(
-      host.getMessages(s.meta.id),
+      seedMessages,
       host.replaySeedBudgetForSync(s.meta.id),
     ).text;
     s.meta.contextSeed = seed;

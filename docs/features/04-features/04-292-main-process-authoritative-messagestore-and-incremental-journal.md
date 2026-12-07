@@ -234,3 +234,64 @@ SessionManager.forward()  ───► 【主进程权威 MessageStore】 (内�
 - **验证**：`src/shared/messageFold.test.ts` 新增「20 行滑窗快照增量合并」「`tailMode` 首帧 / 终态 / 空帧全路径剥除」「`append` 不吞重复句」等用例；`src/shared/messageOps.test.ts` 的 `diff → patchTool → applyOps` 对拍逐字一致；按契约 417 未跑全量。
 
 **行为口诀**：**「快照就是快照 —— 滑窗帧必须显式声明 snapshot，否则折叠层只能当它在追加」**。
+
+## 追加：终态大转录侧车外置与异步冷加载（2026-12-07，功能设计遗漏 3 处 + 纯代码 bug 3 处，契约 783 · 避坑模式 `BP-ENG-043`）
+
+### ① 判据
+
+Windows 10 用户交回 1.0.3 现场诊断（只读日志 + 进程采样 + 消息字段字节统计）：三个大会话的磁盘 JSON 为 38–109 MB，其中 `content.progress.transcript` 占 95–98%（最大会话 106.58 MB / 20,117 条），A→B→A 往返切换与提问气泡点击出现数秒卡顿。逐项核对后确认三处**功能设计遗漏**：
+
+1. **存储层只规划了「整包内联快照」** —— 手机端早已有 `transcriptDeferred` + `session.messageBody` 按需取回，主进程存储与桌面 `sessionMessagesGet` 却从未规划「终态大转录外置 + 按需取回」，于是每次切回都全量读盘、`JSON.parse`、IPC 传输、渲染层整棵重挂载，双层缓存（主进程 160 MiB 堆预算 / 渲染层 24 MiB 闲置预算）在百 MB 会话下必然来回失效。
+2. **常驻预算只按「业务忙碌」保护** —— 没规划「桌面当前焦点会话」保护，后台 sweep 与读路径预算淘汰会把刚看过的会话驱逐；首版又把焦点信号挂在 `sessionMarkRead` 上，导致总览点「标已读」会劫持保护、归档与回总览不释放。
+3. **交接与导出只规划了「整包历史直读」** —— fork / 切引擎 / 派生 worktree / undo / `session.contextLost` / 溢出收缩与 JSON·日志导出都直接读未水合的消息，失败/中断子代理的过程进度会静默丢失，JSON 导出还会写出裸 `transcriptRef`。
+
+另有三处**纯代码 bug**（见 ⑥）。
+
+### ② 侧车外置（新增 `src/main/engine/transcriptSidecar.ts`）
+
+- 仅**终态且估算 ≥ 16 KiB**（`OFFLOAD_TRANSCRIPT_MIN_BYTES`）的转录外置为 `<messages>/<sessionId>.transcripts/<sha256-32>.json`：内容寻址、不可变、`writeFileAtomic` 原子写；消息本体只留 `transcriptRef` + `transcriptCount`，`progress` 其余字段原样保留。进行中子代理与小块转录恒内联（直播零额外文件开销）。
+- **数据零截断**：外置只转移存储介质与传输时机，回读逐字节等于原文（`readTranscriptSidecarAsync` / `Sync`）。
+- **崩溃安全写入序**：永远先原子写侧车、再原子写瘦身主快照；单卡 `JSON.stringify` 或写盘失败时保留该卡内联，绝不丢数据。
+- **路径安全**：`isSafeSidecarRef`（`/^[0-9a-f]{32}\.json$/`）与 `isSafeSessionId` 双闸拦路径穿越；`copyTranscriptSidecars` 复制历史时改「临时文件 + `renameWithRetry`」，避免崩溃留下半截侧车被 `existsSync` 短路永久复用。
+- **协议对称**：`@shared/domain/session` 增 `transcriptRef` / `transcriptCount`；`messageToolPatch` 的 `diffToolProgress` / `applyProgressPatch` 增 `transcriptRef` / `unsetTranscriptRef` / `transcriptCount` / `unsetTranscriptCount` 对称编解码；`toolPresentation.hasStructuredProgress` 把 ref / count 也算结构化进度，外置卡仍判 `'task'`。
+
+### ③ 两阶段快照（`snapshot` / `replaceAll` / `evict` 收口 `runSnapshotPass`）
+
+旧写法在 `writeSnapshot` 里先 `await offloadTerminalTranscripts(...)` 再 `JSON.stringify`，异步窗口内若有 `tool.upsert` 改写同一张卡，会出现「内存内联、磁盘已外置」的分裂形态，后续 delta op 落到已外置快照上会让 strict `applyOps` 重放失败（保快照、丢 journal 尾部）。现收口为：
+
+1. **Phase 1（异步、零状态改写）**：只写不可变侧车文件，返回 `replacements`（原消息引用 → 瘦身引用）。
+2. **Phase 2（首个 `await` 前严格同步）**：`applyOffloadReplacements` 按引用回填驻留数组（引用已变则跳过，不覆盖并发复醒）→ 捕获 `epoch` / `pendingLines` 水位 → `JSON.stringify` → 再异步落盘。
+
+`evict()` 在 `st.rev !== epoch` 分支同口径重置陈旧 journal 并按水位补写快照后 ops（原先直接返回会把已进快照的 ops 重复写在瘦身快照上）。
+
+### ④ 异步冷加载与并发代次（`src/main/engine/messageStore.ts`）
+
+- `getAsync` / `getForDesktopAsync`：`fs/promises` 单飞异步读盘（`readRawFilesAsync` 只返回原始串），**不再在主线程 `readFileSync`**；`getForDesktopAsync` 返回前经 `projectMessagesForDesktop` 即时剥离大转录，未落盘外置的旧快照用哨兵 `__inline__` 标记（哨兵绝不写盘）。
+- 存量旧快照（1.0.3 遗留内联百 MB）冷加载后延迟 100 ms 触发一次性后台瘦身，队列并发恒为 1（`MAX_CONCURRENT_LEGACY_OFFLOADS = 1`），淘汰 / 删除 / 退出前清理定时器。
+- 代次收口：`stateGen`（读盘期间发生同步写 / 淘汰 / 替换则重读，绝不把陈旧快照灌回 `states`）、`deleting` + `deleteGen`（删除期间拒绝安装驻留态与调度瘦身，`finally` 再推一次代次）、`pendingEvict` 的清理移入写链 `finally`（不再留「淘汰后空数组被复活」的微任务窗）。
+- `pickVictim(cleanOnly)` 跳过 `snapInFlight`；`evict()` 仅在「不脏且无在飞快照」时走同步快路径，其余一律进 `pendingEvict` 串行收口。
+- `fold()` 空 op 判据改为 `next === baseMessages`（重水合返回新数组时不再误判「有变更」而吐出多 MB `patchTool`），且只在波次严格前进或携带来转录时才回读侧车。
+
+### ⑤ 焦点会话常驻保护与按需取回
+
+- `SessionManager.noteDesktopActiveSession` + `enforceResidentCapFully(protectId)`：定时 sweep 与读路径预算淘汰共用同一 protectId（最多 1 条），归档 / 删除自动清焦点；焦点信号走**独立** IPC `session:set-active`（`chatStore` 订阅 `dashboardOpen ? null : activeSessionId`），与「标已读」彻底解绑。
+- 桌面：`TaskCard` / `ExecTranscriptModalHost` 经新 IPC `session:message-transcript` 按需取回（详见 [04-218](04-218-subagent-execution-process-transcript-and-zoom.md) §33）；`SessionManager.getMessagesForDesktop` / `readMessageTranscript*` / `getHydratedMessages*` 入口校验会话存在，已删会话返回空而不建驻留态。
+- 手机：`settingsProjection` 只要存在 `transcriptRef` 且无内联转录即标 `transcriptDeferred`（原先仅非 active 才标，进行中带 ref 的卡会不可达）；`rpcShared.messageBodyOf` 按需回读后返回全文；`session.exportData(format:'json')` 走全量还原。
+- 交接：`sessionSwitchCoordinator`（fork / `planEngineSwitch` / `forkToEngine` / `upgradeSeedWithDocuments`）、`worktreeBranchOut`、`sessionLifecycleOpsCoordinator.undoToMessage`、`sessionEventHandlers.applyContextLostEvent`、`sessionPromptCoordinator` 溢出收缩统一只对**未完成子代理卡**（`isUnfinishedSubagentCard`）按需水合，历史本体保持瘦身；`saveMessages(..., { copyTranscriptsFrom })` 在 `replaceAll` 内把引用侧车物理复制到目标会话，删源会话不破坏子会话。
+
+### ⑥ 顺带修净的三处纯代码 bug
+
+1. **`healLegacyCommandEcho` 非幂等（`sessionPersistenceHelpers.ts`，`BP-ENG-043`）** —— 日志实证：同一份 102,969,118 字节快照在 `journalOps: 0` 的情况下每 30 秒缩水 31 字节并整份重写。根因是加载期整理没有幂等标记：输出正文开头连续多行与命令同名时，每次冷加载都再剥一行（静默丢数据）并 `dirty = true`（`journalOps: 0`）。修法：剥离一次即写 `content.commandEchoHealed: true`（新增类型字段），二次重载直接短路返回原引用。
+2. **`fold()` 空 op 比错基准** —— 见 ④ 末条。
+3. **`SessionUsageChip` 模块级缓存强引用已淘汰历史** —— 原模块级 `Map`（上限 64 会话）持有 `UnifiedMessage[]`，`evictSessionHistories` 清空 `ui[id].messages` 后旧数组仍被钉住（实测渲染进程 Working Set 639.5 MB）。改为组件实例 `useRef`（切会话卸载即释放），并以 `lastInput` 做 O(1) 快路径，避免流式期无关 store 更新触发全量重扫。
+
+另修 `messageFoldHelpers.mergeToolContent`：`epochChanged` 对齐隐式 epoch 1（`incoming.runEpoch !== (prev?.runEpoch ?? 1)`），并在换代与内联转录到达时清掉陈旧 `transcriptRef` / `transcriptCount`，避免旧代次 ref 粘在新卡上。
+
+### ⑦ 验证与待实测
+
+- `npm run typecheck` 四段 exit 0（含 `hooks-guard` / `ipc-parity` / `arch-budget` / `check-reuse` / `contract-verify` 等 20+ 静态门禁）；`npm run lint` 违规 91 / 基线 105 零新增；`node .agents/skills/perf-diagnostics/scan.mjs --selftest` 23/23（顺带修掉 `esbuild.build` 缺 `tsconfig` 导致 `@shared/text` 解析失败）。
+- 定向 `npx vitest run` **25 文件 / 489 例全绿**：新增 `transcriptSidecar.test.ts`（外置零截断 / 桌面投影 / 侧车复制 / 波次复水合 / 幂等整理）、`TaskCard.deferredTranscript.test.tsx`、`SessionUsageChip.cacheRelease.test.tsx`；`messageStore.test.ts` 补 10 组并发/竞态锚点（两阶段写入、`snapInFlight` 淘汰、`pendingEvict` 复活、异步读盘竞态、删除复活、空 op 等），`SessionManager.messageStore.test.ts` 补焦点保护与幂等整理用例。
+- 两路独立只读对抗审核（Storage & Main Process / Renderer, Remote & Tests）查出 4 P0 / 10 P1 / 关键 P2，已逐项修复并补锚点。
+- 按契约 417 **未跑全量**。**待用户实测**：Windows 打开原三个大会话往返切换，`<id>.json` 自动瘦身到数 MB 并生成 `.transcripts/*.json`，`main-*.jsonl` 不再反复出现 60–103 MB `evict` 慢写与 `resident stats elevated` 刷屏。
+
+**行为口诀**：**「过程流是过程，不是会话正文 —— 终态就搬出快照，用的时候按 ref 取回」**；**「淘汰前先快照，快照前先把侧车落定 —— 内存与磁盘的形态必须在同一刻切换」**；**「整理必须幂等 —— 每次加载都改一刀，就是每次加载丢一行、每次都重写整份快照」**。

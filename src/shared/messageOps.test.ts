@@ -471,6 +471,43 @@ describe('patchTool 增量 op（500KB+ 子代理工具卡防写放大）', () =>
     expect((replayed[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.transcript).toHaveLength(3);
   });
 
+  it('外置转录卡波次复醒（清 transcriptRef/transcriptCount 并回填 transcript）：patchTool 往返恒等', () => {
+    const offloaded = bigTaskCard({
+      status: 'completed',
+      content: {
+        subagent: { agentType: 'explore' },
+        progress: {
+          line: 'done',
+          transcriptRef: '0123456789abcdef0123456789abcdef.json',
+          transcriptCount: 1,
+        },
+      },
+    });
+    const revived: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...offloaded,
+      status: 'in_progress',
+      content: {
+        ...offloaded.content!,
+        progress: {
+          line: 'wave 2',
+          transcript: [
+            { seq: 1, kind: 'text', text: 'wave1', ts: 1 },
+            { seq: 2, kind: 'text', text: 'wave2', ts: 2 },
+          ],
+        },
+      },
+    };
+    const ops = diffMessages([offloaded], [revived]);
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.op).toBe('patchTool');
+    const replayed = applyOps([offloaded], JSON.parse(JSON.stringify(ops)) as MessageOp[]);
+    expect(replayed).toEqual([revived]);
+    const card = replayed[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.content?.progress?.transcriptRef).toBeUndefined();
+    expect(card.content?.progress?.transcriptCount).toBeUndefined();
+    expect(card.content?.progress?.transcript).toHaveLength(2);
+  });
+
   it('text.continued + plan.update 增量往返恒等且不重排：长正文仅单次 put，planEntriesEqual 零额外 op', () => {
     let seq = 0;
     const ctx = { now: () => 1000 + seq, uuid: () => `id-${seq++}` };
@@ -521,5 +558,45 @@ describe('patchTool 增量 op（500KB+ 子代理工具卡防写放大）', () =>
     expect(tryFoldTailAppend(thinkBase, { type: 'thinking.delta', turnId: 1, text: '...', durationMs: 25 })).toBeUndefined();
     const thinkFast = tryFoldTailAppend(thinkBase, { type: 'thinking.delta', turnId: 1, text: '...' });
     expect(thinkFast?.ops).toEqual([{ op: 'appendText', id: 't1', text: '...' }]);
+  });
+
+  it('tool_call 内联转录 ↔ 侧车外置（transcriptRef/transcriptCount）双向 diffMessages/applyOps 精确往返', () => {
+    const inlineMsg: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'tx-bidir',
+      turnId: 1,
+      toolCallId: 'tc-bidir',
+      title: 'subagent',
+      toolKind: 'task',
+      status: 'completed',
+      content: {
+        progress: {
+          line: 'done',
+          transcript: [
+            { seq: 1, kind: 'text', text: 'step 1', ts: 1 },
+            { seq: 2, kind: 'text', text: 'step 2', ts: 2 },
+          ],
+        },
+      },
+      createdAt: 1,
+    };
+    const offloadedMsg: UnifiedMessage = {
+      ...inlineMsg,
+      content: {
+        progress: {
+          line: 'done',
+          transcriptRef: '0123456789abcdef0123456789abcdef.json',
+          transcriptCount: 2,
+        },
+      },
+    };
+    // 正向：inline → offloaded（patchTool 构造新对象，按深等断言往返恒等）
+    const forwardOps = diffMessages([inlineMsg], [offloadedMsg]);
+    expect(forwardOps.length).toBe(1);
+    expect(applyOps([inlineMsg], forwardOps)).toEqual([offloadedMsg]);
+    // 反向：offloaded → inline
+    const backwardOps = diffMessages([offloadedMsg], [inlineMsg]);
+    expect(backwardOps.length).toBe(1);
+    expect(applyOps([offloadedMsg], backwardOps)).toEqual([inlineMsg]);
   });
 });
