@@ -195,7 +195,10 @@ function createHarness(settleMsOverride = 600) {
   });
 
   async function waitForRoleTurn(raceId: string, role: RaceRole, minTurn = 1): Promise<string> {
-    for (let i = 0; i < 100; i++) {
+    // 预算 600 轮（每轮推进 20ms 虚拟时间并让出一次真实宏任务）：fake timers 下真正慢的是
+    // 真实 fs / 子进程异步，满载 CI 上 100 轮真实耗时可能不够等它们落账 —— 实测在等 builder
+    // 回合时超时（run 47789658943）。条件一满足就立刻返回，通过路径的行为与原来完全一致。
+    for (let i = 0; i < 600; i++) {
       const g = raceManager.get(raceId);
       if (g?.error) throw new Error(`Race entered error while waiting for ${role}: ${g.error}`);
       const sid = g?.sessions[role];
