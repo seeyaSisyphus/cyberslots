@@ -183,6 +183,16 @@ function cmdCheck() {
         console.error(`  ✗ ${r.key}  ${r.current}% 是新分区，尚未登记基线`);
       }
     }
+    // GitHub Actions 原始日志需登录才能读；把退步分区抬成注解，CI 上可直接定位。
+    if (process.env.GITHUB_ACTIONS === 'true') {
+      for (const r of bad) {
+        const detail =
+          r.status === 'regressed'
+            ? `${r.current}% < 基线 ${r.baseline}%（退步 ${(r.baseline - r.current).toFixed(2)} 个百分点）`
+            : `${r.current}% 是新分区，尚未登记基线`;
+        console.error(`::error::[coverage] ${r.key} ${detail}`);
+      }
+    }
     console.error(
       '  处理：补测试把覆盖率提回基线；确属「删掉死代码」导致的合理下降，' +
         '用 `--update-baseline` 下调并在 PR 里说明。',

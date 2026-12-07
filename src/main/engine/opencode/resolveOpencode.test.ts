@@ -121,7 +121,7 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
     if (originalRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
     else process.env.ELECTRON_RUN_AS_NODE = originalRunAsNode;
     clearSystemNodeCache();
-    if (home) rmSync(home, { recursive: true, force: true });
+    if (home) rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     npmStub.roots = [];
     npmStub.newest = undefined;
   });
