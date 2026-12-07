@@ -815,3 +815,35 @@ describe('selectionChips (English localization)', () => {
     expect(stripSelectionEnvelope(legacyEnBody, [recSel])).toBe('Next step');
   });
 });
+
+describe('录制步骤元数据与 CSS hints 超预算折叠', () => {
+  it('敏感哨兵 / 组件与帧/影子链 / 来源 / AI 标注 / 归属标签 全部落到产物里', () => {
+    const out = buildRecordingSelectionText([
+      recStep({
+        id: 'meta-1',
+        role: undefined,
+        accessibleName: undefined,
+        elementText: undefined,
+        selector: '#auto-id-1',
+        ownership: 'local',
+        redacted: true,
+        error: 'boom',
+        componentPath: 'App > FilterBar',
+        componentSource: 'src/App.tsx:12',
+        framePath: ['iframe#f1', 'div > span'],
+        shadowPath: ['#host', 'button'],
+        byAgent: true,
+      }),
+      recStep({ id: 'meta-2', ownership: 'env', selector: '#auto-id-2', role: undefined, accessibleName: undefined, elementText: undefined }),
+    ], true);
+    expect(out).toContain('value: <redacted — sensitive field>');
+    expect(out).toContain('Component: App > FilterBar');
+    expect(out).toContain('Frame:');
+    expect(out).toContain('Shadow:');
+    expect(out).toContain('Source: src/App.tsx:12');
+    expect(out).toContain('该步由 AI 操作产生');
+    expect(out).toContain('（工程本地）');
+    expect(out).toContain('（工程环境）');
+  });
+
+});

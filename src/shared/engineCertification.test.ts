@@ -4,7 +4,12 @@ import type { EngineId } from './types';
 import {
   ENGINE_PROBATION_VERSIONS,
   assessUpgradeCompatibility,
+  hasEngineProbation,
+  isProbationEnabled,
+  isVersionInProbation,
+  probationVersions,
   certifiedState,
+  certifiedVersions,
   certifiedVersionList,
   certificationStatusFor,
   isVersionAboveTestedBaseline,
@@ -197,5 +202,102 @@ describe('方案 A：实测基线比较与升级兼容评估', () => {
     // 0.x 版本下 minor 跃迁按 major-jump 提醒
     const codexLatest = latestTestedVersion('codex')!;
     expect(assessUpgradeCompatibility('codex', codexLatest, '0.999.0').tier).toBe('major-jump');
+  });
+});
+
+describe('观察期开关与 semver 比较边界', () => {
+  it('关闭观察期：probationVersions 归空、观察期版本视同 certified', () => {
+    setProbationEnabledForTest(false);
+    try {
+      expect(isProbationEnabled()).toBe(false);
+      expect(probationVersions('opencode')).toEqual([]);
+      expect(hasEngineProbation('opencode')).toBe(false);
+      expect(isVersionInProbation('opencode', '2.4.4')).toBe(false);
+      expect(certificationStatusFor('opencode', '2.4.4')).toBe('certified');
+      // 未登记观察期清单的引擎同样走「无观察期」分支
+      expect(isVersionInProbation('kimi', '2.9.0')).toBe(false);
+    } finally {
+      setProbationEnabledForTest(undefined);
+    }
+    // 复位后回到默认开启
+    expect(isProbationEnabled()).toBe(true);
+  });
+
+  it('CS_PROBATION=0 环境开关同样关闭观察期', () => {
+    const prev = process.env.CS_PROBATION;
+    process.env.CS_PROBATION = '0';
+    try {
+      expect(isProbationEnabled()).toBe(false);
+      expect(probationVersions('antigravity')).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.CS_PROBATION;
+      else process.env.CS_PROBATION = prev;
+    }
+  });
+
+  it('观察期命中与缺省版本：undefined 版本视为在观察期', () => {
+    setProbationEnabledForTest(true);
+    try {
+      expect(probationVersions('kimi')).toEqual([]);
+      expect(isVersionInProbation('antigravity', '1.5.23')).toBe(true);
+      expect(isVersionInProbation('antigravity', undefined)).toBe(true);
+      expect(isVersionInProbation('kimi', '2.9.0')).toBe(false);
+    } finally {
+      setProbationEnabledForTest(undefined);
+    }
+  });
+
+  it('certificationStatusFor：无体系 / 无版本 / 未登记 三态', () => {
+    const unregistered = 'unregistered-engine' as EngineId;
+    expect(certificationStatusFor(unregistered, '1.0.0')).toBe('no-system');
+    expect(certificationStatusFor('claude', undefined)).toBe('uncertified');
+    expect(certificationStatusFor('claude', ' 2.1.331 ')).toBe('certified');
+    expect(certificationStatusFor('claude', '2.0.0')).toBe('uncertified');
+  });
+
+  it('testedRange / latestTestedVersion：无体系 undefined，有体系取 semver 最大', () => {
+    const unregistered = 'unregistered-engine' as EngineId;
+    expect(testedRange(unregistered)).toBeUndefined();
+    expect(latestTestedVersion(unregistered)).toBeUndefined();
+    expect(latestTestedVersion('dsh')).toBe('0.2.2-rc.5');
+    expect(latestTestedVersion('opencode')).toBe('2.4.4');
+    // 预发布 + build 元数据 / 前导 v 均按同版本命中
+    expect(isVersionTested('dsh', '0.2.2-rc.5+build.7')).toBe(true);
+    expect(isVersionTested('dsh', 'v0.2.2-rc.5')).toBe(true);
+    expect(isVersionTested('dsh', 'not-a-version')).toBe(false);
+    expect(isVersionTested('claude', undefined)).toBe(false);
+    expect(isVersionTested(unregistered, '1.0.0')).toBe(false);
+    // 未建立体系的引擎其认证列表退化为空数组（不是 undefined）
+    expect(certifiedVersions(unregistered)).toEqual([]);
+  });
+
+  it('isVersionAboveTestedBaseline：稳定版高于预发布、预发布段按 SemVer 规则比较', () => {
+    // 稳定版 > 预发布（§11.3）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2')).toBe(true);
+    // 数字段按数值比较
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc.6')).toBe(true);
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc.4')).toBe(false);
+    // 命中实测集合本身不算「高于」
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc.5')).toBe(false);
+    // 非数字段按 ASCII 字典序（beta < rc）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-beta')).toBe(false);
+    // 段数更多时较长者更大（rc.5.1 > rc.5）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc.5.1')).toBe(true);
+    // 数字段 vs 非数字段：数字段更小（5 < rc）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-5')).toBe(false);
+    expect(isVersionAboveTestedBaseline('claude', undefined)).toBe(false);
+    // 前缀相同、段数更少 ⇒ 更小（rc < rc.5）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc')).toBe(false);
+    // 非数字段 vs 数字段：数字段更小（rc.x > rc.5）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc.x')).toBe(true);
+    // 两段都是非数字且不同：ASCII 序（zeta > rc）
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-zeta')).toBe(true);
+    // 目标带预发布而基线是稳定版 ⇒ 目标更小（b === undefined 分支）
+    expect(isVersionAboveTestedBaseline('opencode', '2.4.4-rc.1')).toBe(false);
+    // 非数字段按 ASCII 序：zzz > rc
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-zzz')).toBe(true);
+    // 目标不可解析 ⇒ 无法比较，一律 false
+    expect(isVersionAboveTestedBaseline('claude', 'nightly')).toBe(false);
+    expect(isVersionAboveTestedBaseline('unregistered-engine' as EngineId, '1.0.0')).toBe(false);
   });
 });

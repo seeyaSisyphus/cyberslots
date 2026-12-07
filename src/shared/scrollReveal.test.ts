@@ -65,3 +65,29 @@ describe('computeCenteredScrollTop', () => {
     ).toBe(0);
   });
 });
+
+describe('computeCenteredScrollTop 边界', () => {
+  it('容器高度为 0（未布局 / 隐藏）时保留当前 scrollTop，不强行居中', () => {
+    expect(
+      computeCenteredScrollTop({
+        scrollTop: 320,
+        containerTop: 0,
+        containerHeight: 0,
+        scrollHeight: 2000,
+        targetTop: 900,
+        targetHeight: 40,
+      }),
+    ).toBe(320);
+    // 负的 scrollTop 仍钳到 0
+    expect(
+      computeCenteredScrollTop({
+        scrollTop: -20,
+        containerTop: 0,
+        containerHeight: 0,
+        scrollHeight: 2000,
+        targetTop: 900,
+        targetHeight: 40,
+      }),
+    ).toBe(0);
+  });
+});
