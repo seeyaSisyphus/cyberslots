@@ -512,7 +512,22 @@ function readJsonLines<T = Json>(path: string): T[] {
 
 function readReceipt(path: string): { frames: number } | undefined {
   if (!existsSync(path)) return undefined;
-  const parsed = asRecord(JSON.parse(readFileSync(path, 'utf8')));
+  // 回执由子进程 writeFileSync 落盘，父进程轮询读时可能撞上「文件已创建、内容还没写完」
+  // 的半截 JSON（coverage lane 满载下实测 Unexpected end of JSON input）。这里把解析失败
+  // 当作「尚未写好」返回 undefined，交给 waitForReceipt 继续轮询；只有真正写出非法 JSON
+  // 才会一直被当成未就绪，不会掩盖协议错误（那条路径由 expected.json 比对兜住）。
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch {
+    return undefined;
+  }
+  let parsed: ReturnType<typeof asRecord>;
+  try {
+    parsed = asRecord(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
   const frames = parsed?.frames;
   return typeof frames === 'number' ? { frames } : undefined;
 }
