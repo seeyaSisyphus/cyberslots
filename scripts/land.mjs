@@ -394,6 +394,16 @@ export function executeLand(options = {}) {
 
 function selftest() {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'cs-land-selftest-'));
+  // 隔离宿主 git 配置：CI（windows-latest）全局 `core.autocrlf=true` 会让夹具里刚 add/commit
+  // 的文件在 status 里仍显示为「已修改」，land 于是报「worktree 存在未提交改动」——夹具把自己
+  // 弄脏了，主树拒绝用例因此拿到错误的拒绝原因。一并隔离 commit.gpgsign / core.hooksPath /
+  // init.defaultBranch 等宿主设置，让自检只验证 land 自身逻辑。
+  const savedGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL;
+  const savedGitConfigNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+  const emptyGitConfig = path.join(tmp, 'empty.gitconfig');
+  writeFileSync(emptyGitConfig, '');
+  process.env.GIT_CONFIG_GLOBAL = emptyGitConfig;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
   const fails = [];
   const mainDir = path.join(tmp, 'repo');
   const wtDir = path.join(tmp, 'wt');
@@ -551,6 +561,10 @@ function selftest() {
     const baselineOk = executeLand({ cwd: wtDir, skipMerge: true });
     assert(baselineOk.receipt.passed === true, '带有效 Baseline-Regression 的基线膨胀提交应通过 land');
   } finally {
+    if (savedGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = savedGitConfigGlobal;
+    if (savedGitConfigNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+    else process.env.GIT_CONFIG_NOSYSTEM = savedGitConfigNoSystem;
     rmSync(tmp, { recursive: true, force: true });
   }
   if (fails.length) {
