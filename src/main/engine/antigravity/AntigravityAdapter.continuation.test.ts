@@ -2636,7 +2636,9 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
         env: { ...process.env, GEMINI_HOME: geminiDir },
         selfResumedQuietMs: 30,
         transcriptPollMs: 10,
-        executorFailureAttributionWaitMs: 50,
+        // 归因等待窗放宽到 300ms：日志由子进程在「游标锚定」之后追加，CI 满载时
+        // turn.started → 锚定 → 子进程落盘 的相位可能跨过 50ms 窗口（实测 condition timed out）。
+        executorFailureAttributionWaitMs: 300,
       },
       responseHandler: `
         if (message.method === 'initialize') {
@@ -2738,8 +2740,10 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
 
     await h.adapter.start();
     await h.adapter.prompt('测试日志优先级');
-    // 先等到父进程真正起跑回合（失败日志游标已锚定），再放行子进程追加失败日志。
+    // 先等到父进程真正起跑回合，再多给一个调度拍：turn.started 事件先于游标锚定发出，
+    // 满载时子进程若在锚定前落盘，这两行会被当作「回合前既有内容」整段跳过（实测超时）。
     await waitFor(() => of(h.events, 'turn.started').length >= 1, 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 60));
     writeFileSync(appendSignalFile, 'go');
     await waitFor(() => of(h.events, 'error').length === 1, 30_000);
     expect(of(h.events, 'error')[0]).toMatchObject({
