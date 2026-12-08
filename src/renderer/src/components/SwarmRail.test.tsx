@@ -154,6 +154,14 @@ describe('SwarmRail (Desktop)', () => {
     expect(titleEl?.textContent).toBe('Swarm');
     expect(container.querySelector('[data-rail-header]')?.textContent).not.toContain('协作');
     expect(container.textContent).toContain('移动端魔法贴效果统一');
+    // 标题徽标只留内容：不得再套四周边框 / 圆角 / 底色（用户 2026-12-08 裁决）
+    const titleBadge = [...container.querySelectorAll('span')]
+      .filter((el) => el.textContent === '移动端魔法贴效果统一')
+      .pop();
+    expect(titleBadge).toBeTruthy();
+    expect(titleBadge?.className).not.toContain('border');
+    expect(titleBadge?.className).not.toContain('rounded');
+    expect(titleBadge?.className).not.toContain('bg-');
     const summaryEl = container.querySelector('[data-swarm-rail-summary="1"]');
     expect(summaryEl?.textContent).toContain('1 在跑');
     expect(summaryEl?.textContent).toContain('1/2 完成');

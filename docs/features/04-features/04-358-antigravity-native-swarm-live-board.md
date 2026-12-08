@@ -101,6 +101,13 @@
 - **回归锚点**：`src/renderer/src/components/SwarmRail.test.tsx` / `mobile/src/components/SwarmPill.test.tsx` 断言标题恰为 `Swarm`（且不含「协作」）、`[data-swarm-rail-summary="1"]` 不含「条消息」、零业务成员但消息板有记录时恰为「待命」、手机徽标类名含 `min-w-0` + `truncate` 且不含 `max-w-[38%]`；契约 701。
 - **验证**：定向 `npx vitest run` **8 文件 / 101 例全绿**（`swarmRail` 纯逻辑 / `SwarmRail` / `SwarmPill` / `i18nParity` / `i18nEnglishPurity` / `rails.conformance` / `RailAlignment` / `mobileGuard`）；契约 203 可失败性自检：临时回退标题文案、「待命」回落、徽标宽度上限三处实现 → 3 个测试文件共 **8 例精准转红**，恢复即绿；改动文件 `oxlint` 0 警告 0 错误；`npm run typecheck:node|web|tests` 通过（web 含全链静态守卫），`typecheck:mobile` 仅被并行会话在途的 Race 测试 `aborted` 类型报错阻断、本改动文件零错误。按契约 417 **未跑全量**；双端观感**待用户实测**。
 
+### 5.4 标题徽标去盒：主行标题只留文字（2026-12-08）
+
+- **现场与判据**：用户附双端行条截图问「swarm rail，任务标题不要加四周边框啊」，并在澄清里选定范围「双端」、残留口径「底色也去掉，只留内容（靠间距分组）」。属**呈现层 Box-in-Box 规范缺失**（设计遗漏收口，非纯代码 bug）：行条主行本身已是行壳（桌面 `RAIL_HEADER_ROW` / 手机 `RailHeaderRow` 都自带左右 12px 对称内边距与槽间 gap），标题徽标却又在行内套了一层「1px 描边 + `rounded-md` + 输入框底色 + `px-1.5`」的小方框 —— 既读成「可点的独立控件」，框内留白又从窄屏可用宽度里再切掉一截（长标题只能更早被截断）。
+- **改法（双端同构）**：`mobile/src/components/SwarmPill.tsx` 徽标 span 只留 `min-w-0 truncate text-[10.5px] leading-[16px]` + `style={{ color: 'var(--ink-soft)' }}`（撤掉 `rounded-md` / `px-1.5` 与内联 `border: 1px solid var(--line)`）；`src/renderer/src/components/SwarmRail.tsx` 只留 `min-w-0 max-w-[220px] truncate self-center text-[10.5px] leading-[16px] text-ink-soft`（撤掉 `rounded-md border border-line bg-bg-input px-1.5`），`<Tip content={view.title} onlyOverflow>` 原样保留（截断后仍可悬停看全文）。间距改由行壳既有 gap 承担（手机 6px / 桌面 8px），不再靠徽标自身的 `px-1.5` 造间隔。
+- **回归锚点**：`mobile/src/components/SwarmPill.test.tsx` / `src/renderer/src/components/SwarmRail.test.tsx` 在既有「标题恰为 `Swarm`」用例上补断言 —— 徽标 `className` 不含 `rounded` / `bg-`（桌面另断言不含 `border`）、手机端 `getAttribute('style')` 不含 `border`；契约 789。
+- **验证**：定向 `npx vitest run mobile/src/components/SwarmPill.test.tsx src/renderer/src/components/SwarmRail.test.tsx` **2 文件 / 13 例全绿**；`tsc -p mobile/tsconfig.json` 与 `tsc -p tsconfig.web.json` exit 0。按契约 417 **未跑全量**；双端观感**待用户实测**。
+
 ## 6. 行为口诀
 
 **「磁盘只读投影、宿主发事件；一个真源两端口径，专属成员去重但仍保活；结项看板不看单帖，多波次必须复位」**。
@@ -143,3 +150,5 @@
    - 期望：第一波结项态被复位，进度回到进行中；第二波全员结束才出现绿色「已完成」。
 6. **协作计划标题与说明分块**：打开含 `plan.json`（`goal.title` + `goal.line`）的会话 → 展开行条看「协作计划」顶部。
    - 期望：标题加粗独立成行，说明文字从其下一行起排布，同一行内不再出现 ` · ` 分隔符。
+7. **行条标题徽标（去盒）**：打开跑过 `/swarm` 且含 `plan.json` 的会话，看输入框上方行条主行。
+   - 期望：「Swarm」右侧的标题只剩文字（次级墨色、长标题末尾省略），四周没有描边 / 圆角 / 底色；桌面悬停仍可看全文，与行尾态势之间的间距自然（不靠徽标自身内边距造空隙）。

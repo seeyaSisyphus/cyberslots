@@ -4773,6 +4773,17 @@
         "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
         "src/main/app/sessionLifecycle.ts"
       ]
+    },
+    "789": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SwarmRail.test.tsx",
+        "mobile/src/components/SwarmPill.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SwarmRail.tsx",
+        "mobile/src/components/SwarmPill.tsx"
+      ]
     }
   }
 }

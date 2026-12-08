@@ -313,8 +313,8 @@ export function SwarmPill({
             badge={
               view.title && (
                 <span
-                  className="min-w-0 truncate rounded-md px-1.5 text-[10.5px] leading-[16px]"
-                  style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+                  className="min-w-0 truncate text-[10.5px] leading-[16px]"
+                  style={{ color: 'var(--ink-soft)' }}
                 >
                   {view.title}
                 </span>
