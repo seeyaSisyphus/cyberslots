@@ -52,6 +52,7 @@ export default function DialogFrame({
   className = '',
   backdropClassName = 'modal-backdrop',
   closeOnBackdrop = false,
+  source = 'dialog.frame',
   onEnter,
   ariaLabel,
   ariaLabelledBy,
@@ -64,6 +65,7 @@ export default function DialogFrame({
   backdropClassName?: string;
   /** 点击遮罩关闭。编辑/输入类弹窗保持 false（项目红线）。 */
   closeOnBackdrop?: boolean;
+  source?: string;
   onEnter?: () => void;
   ariaLabel?: string;
   ariaLabelledBy?: string;
@@ -112,13 +114,20 @@ export default function DialogFrame({
   // 它），刻意不在此处 blur。
   useEffect(() => {
     if (!open) return;
-    const previous =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
-    const target = dialog?.querySelector<HTMLElement>(
-      '[data-autofocus], [autofocus], button, input, select, textarea',
-    );
-    (target ?? dialog)?.focus({ preventScroll: true });
+    const activeEl = document.activeElement;
+    // 子组件（如 Quick Zoom 内接续聚焦的 Composer）若已在挂载期把焦点与光标落入弹窗内，
+    // 父级 DialogFrame 不得再抢走焦点覆盖原光标落点。
+    const alreadyFocusedInside =
+      !!dialog && activeEl instanceof HTMLElement && dialog.contains(activeEl);
+    const previous =
+      !alreadyFocusedInside && activeEl instanceof HTMLElement ? activeEl : null;
+    if (!alreadyFocusedInside) {
+      const target = dialog?.querySelector<HTMLElement>(
+        '[data-autofocus], [autofocus], button, input, select, textarea',
+      );
+      (target ?? dialog)?.focus({ preventScroll: true });
+    }
     return () => {
       if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
@@ -166,7 +175,7 @@ export default function DialogFrame({
       active={open}
       mounted={mounted}
       leaving={stage === 'leaving'}
-      source="dialog.frame"
+      source={source}
       onEscape={() => onCloseRef.current()}
       className={`flex items-center justify-center ${columnMode && backdropClassName === 'modal-backdrop' ? 'bg-transparent' : backdropClassName} ${
         leaving ? 'overlay-fade-out' : 'overlay-fade-in'

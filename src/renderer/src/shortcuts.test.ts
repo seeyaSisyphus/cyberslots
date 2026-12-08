@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // 需要 jsdom：shortcuts 的依赖链（chatStore → logger.ts 等）模块级访问 window。
 
-import { act, createElement, useEffect } from 'react';
+import { act, createElement, Fragment, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +18,11 @@ import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import type { RaceGroup } from '@shared/race';
 import { makeTestRaceViewModel } from '../../../test/raceViewModelFixture';
 import { installGlobalShortcuts, orderedSessionIds, registerComposerHandler } from './shortcuts';
+import { useEscClose } from './hooks/useEscClose';
+import PopoverSurface from './components/PopoverSurface';
+import DialogFrame from './components/DialogFrame';
+import LayerRoot from './layers/LayerRoot';
+import { reset as resetLayerStore } from './layers/layerStore';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   id,
@@ -657,5 +662,177 @@ describe('macOS 修饰键文案与链接放大语义', () => {
     expect(isExpandLinkModifiers({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: false }, true)).toBe(false);
     expect(isExpandLinkModifiers({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: true }, false)).toBe(false);
     expect(isExpandLinkModifiers({ altKey: false, ctrlKey: true, metaKey: false, shiftKey: true }, false)).toBe(true);
+  });
+});
+
+describe('快捷键与 legacy 菜单 / Popover 隔离（K2）', () => {
+  it('Quick Zoom / 会话内打开 useEscClose 菜单或 PopoverSurface 时屏蔽 Ctrl+K / Ctrl+O', async () => {
+    const prev = useChatStore.getState();
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const toggleSpy = vi.fn(() => 'verbose' as const);
+    resetLayerStore();
+    useRaceStore.setState({ activeRaceId: null, setupOpen: false, tuneOpen: false });
+    useChatStore.setState({
+      sessions: [meta('s-zoom-k2', { status: 'running' })],
+      activeSessionId: null,
+      dashboardOpen: true,
+      missionZoomSessionId: 's-zoom-k2',
+      settingsOpen: false,
+      usageOpen: false,
+      cronOpen: false,
+      archivedOpen: false,
+      sidebarSearchOpen: false,
+      cancelling: {},
+      sending: {},
+      cancelSession: cancelSpy,
+      toggleFoldProfile: toggleSpy as never,
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const focusSpy = vi.fn();
+    const unregisterComposer = registerComposerHandler({ focus: focusSpy, insertText: vi.fn() });
+    const uninstall = installGlobalShortcuts();
+
+    function Harness({
+      menu,
+      pop,
+      leaving = false,
+      zoomOpen = true,
+    }: {
+      menu: boolean;
+      pop: boolean;
+      leaving?: boolean;
+      zoomOpen?: boolean;
+    }): JSX.Element {
+      const btnRef = { current: host };
+      useEscClose(menu, () => {});
+      const popover = createElement(PopoverSurface, {
+        open: pop,
+        leaving,
+        anchorRef: btnRef,
+        source: 'test.k2',
+        children: createElement('div', null, 'menu'),
+      });
+      return createElement(
+        Fragment,
+        null,
+        createElement(LayerRoot, { scope: 'window' }),
+        zoomOpen
+          ? createElement(DialogFrame, {
+              open: true,
+              onClose: () => {},
+              source: 'mission.quickZoom',
+              ariaLabel: 'zoom',
+              children: popover,
+            })
+          : popover,
+      );
+    }
+
+    try {
+      // 1. 仅 Quick Zoom 打开，无菜单/Popover：Ctrl+L / Ctrl+O / Ctrl+K 生效
+      await act(async () => {
+        root.render(createElement(Harness, { menu: false, pop: false }));
+      });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true }));
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(toggleSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Quick Zoom 内打开 useEscClose 菜单：屏蔽 Ctrl+L / Ctrl+K / Ctrl+O
+      await act(async () => {
+        root.render(createElement(Harness, { menu: true, pop: false }));
+      });
+      const evL1 = new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true });
+      const evK1 = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+      const evO1 = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(evL1);
+      window.dispatchEvent(evK1);
+      window.dispatchEvent(evO1);
+      expect(evL1.defaultPrevented).toBe(false);
+      expect(evK1.defaultPrevented).toBe(false);
+      expect(evO1.defaultPrevented).toBe(false);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(toggleSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Quick Zoom 内打开 PopoverSurface：屏蔽 Ctrl+L / Ctrl+K / Ctrl+O
+      await act(async () => {
+        root.render(createElement(Harness, { menu: false, pop: true }));
+      });
+      const evL2 = new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true });
+      const evK2 = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+      const evO2 = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(evL2);
+      window.dispatchEvent(evK2);
+      window.dispatchEvent(evO2);
+      expect(evL2.defaultPrevented).toBe(false);
+      expect(evK2.defaultPrevented).toBe(false);
+      expect(evO2.defaultPrevented).toBe(false);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(toggleSpy).toHaveBeenCalledTimes(1);
+
+      // 4. ChatView 场景（activeSessionId 非空，无 Quick Zoom）打开 useEscClose 菜单 / PopoverSurface 时同样屏蔽 Ctrl+L / Ctrl+O / Ctrl+K
+      const cancelActiveSpy = vi.fn().mockResolvedValue(undefined);
+      useChatStore.setState({
+        sessions: [meta('s-chat-k2', { status: 'running' })],
+        activeSessionId: 's-chat-k2',
+        dashboardOpen: false,
+        missionZoomSessionId: null,
+        cancel: cancelActiveSpy,
+      });
+
+      await act(async () => {
+        root.render(createElement(Harness, { menu: true, pop: false, zoomOpen: false }));
+      });
+      const chatMenuL = new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true });
+      const chatMenuO = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
+      const chatMenuK = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(chatMenuL);
+      window.dispatchEvent(chatMenuO);
+      window.dispatchEvent(chatMenuK);
+      expect(chatMenuL.defaultPrevented).toBe(false);
+      expect(chatMenuO.defaultPrevented).toBe(false);
+      expect(chatMenuK.defaultPrevented).toBe(false);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+      expect(toggleSpy).toHaveBeenCalledTimes(1);
+      expect(cancelActiveSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        root.render(createElement(Harness, { menu: false, pop: true, zoomOpen: false }));
+      });
+      const chatPopL = new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(chatPopL);
+      expect(chatPopL.defaultPrevented).toBe(false);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+
+      // 离场/关闭后恢复 Ctrl+L / Ctrl+O / Ctrl+K
+      await act(async () => {
+        root.render(createElement(Harness, { menu: false, pop: true, leaving: true, zoomOpen: false }));
+      });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true }));
+      expect(focusSpy).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        root.render(createElement(Harness, { menu: false, pop: false, zoomOpen: false }));
+      });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+      expect(focusSpy).toHaveBeenCalledTimes(3);
+      expect(toggleSpy).toHaveBeenCalledTimes(2);
+      expect(cancelActiveSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      unregisterComposer();
+      uninstall();
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      resetLayerStore();
+      useChatStore.setState(prev);
+    }
   });
 });

@@ -38,6 +38,7 @@ import {
   type SwarmRailView,
 } from '@shared/swarmRail';
 import { useT } from '../i18n';
+import { MOTION_MODAL, resolveMotionMs } from '../lib/motionTokens';
 import { useChatStore } from '../store/chatStore';
 import { openExecTranscript } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
@@ -93,15 +94,33 @@ function registerSwarmBoardHost(): () => void {
 }
 
 /** `Composer` 根部常驻挂载：把消息板大窗从可收起行条 `SwarmRail` 提至上层，防行条收起/dismiss 时硬切卸载弹窗。 */
-export function SwarmBoardModalHost({ sessionId }: { sessionId: string }): JSX.Element {
+export function SwarmBoardModalHost({ sessionId }: { sessionId?: string }): JSX.Element | null {
   useEffect(() => registerSwarmBoardHost(), []);
   useEffect(
     () => () => {
-      if (swarmBoardModalState.sessionId === sessionId) setOpenSwarmBoardSession(null);
+      if (sessionId && swarmBoardModalState.sessionId === sessionId) setOpenSwarmBoardSession(null);
     },
     [sessionId],
   );
-  return <SwarmBoardDialog sessionId={sessionId} />;
+  const modalState = useSyncExternalStore(subscribeSwarmBoardModal, getSwarmBoardModalSnapshot);
+  const targetSessionId = sessionId ?? modalState.sessionId;
+  const [retainedSessionId, setRetainedSessionId] = useState<string | null>(targetSessionId);
+
+  useEffect(() => {
+    if (targetSessionId) {
+      setRetainedSessionId(targetSessionId);
+      return;
+    }
+    if (!retainedSessionId) return;
+    const timer = setTimeout(() => {
+      setRetainedSessionId(null);
+    }, resolveMotionMs(MOTION_MODAL, 200) + 60);
+    return () => clearTimeout(timer);
+  }, [targetSessionId, retainedSessionId]);
+
+  const shownSessionId = targetSessionId ?? retainedSessionId;
+  if (!shownSessionId) return null;
+  return <SwarmBoardDialog sessionId={shownSessionId} />;
 }
 
 const SUMMARY_TONE_CLASS: Record<SwarmRailSummaryTone, string> = {

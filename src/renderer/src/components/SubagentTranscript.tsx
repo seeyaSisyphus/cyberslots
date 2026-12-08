@@ -30,6 +30,7 @@ import {
 } from '@shared/subagentTranscript';
 import { STANDARD_FOLD_DEFAULTS_DESKTOP } from '@shared/transcriptFold';
 import { BrandSpinner } from './brand';
+import type { LayerScope } from '../layers/layerStore';
 import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
@@ -221,6 +222,8 @@ export function SubagentTranscriptModal({
   canCancel,
   cancelBusy,
   onCancel,
+  fallbackScope,
+  source = 'subagent.transcript',
   onClose,
 }: {
   open: boolean;
@@ -248,6 +251,8 @@ export function SubagentTranscriptModal({
   canCancel?: boolean;
   cancelBusy?: boolean;
   onCancel?: () => void;
+  fallbackScope?: LayerScope;
+  source?: string;
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
@@ -262,6 +267,8 @@ export function SubagentTranscriptModal({
       mounted={mounted}
       leaving={stage === 'leaving'}
       onEscape={onClose}
+      fallbackScope={fallbackScope}
+      source={source}
       className={`flex items-center justify-center bg-transparent p-4 ${backdropCls}`}
       onClick={onClose}
     >

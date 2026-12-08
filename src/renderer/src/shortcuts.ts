@@ -20,7 +20,9 @@ import { useWebSendGateStore } from './store/webSendGateStore';
 import { useXAgentStore } from './store/xagentStore';
 import { isPlanWorktreeIsolateBusy } from './hooks/usePlanWorktreeIsolate';
 import { getSessionActivityMap } from './hooks/useSessionActivity';
-import { anyOverlayOpen as anyLayerOverlayOpen } from './layers/layerStore';
+import { anyOverlayOpen as anyLayerOverlayOpen, getSurfaces } from './layers/layerStore';
+import { latestLegacyEscapeOrder } from './layers/escapeOrder';
+import { anyPopoverSurfaceOpen } from './components/PopoverSurface';
 import {
   applyFilter,
   filterEmptyGroups,
@@ -178,12 +180,15 @@ const dismissPending = (): boolean => {
 
 // ------------------------------------------------------------ 覆盖层
 
+const anyMenuOrLegacyOverlayOpen = (): boolean =>
+  latestLegacyEscapeOrder() !== null || anyPopoverSurfaceOpen();
+
 /** store 级或 layer 体系覆盖层任一开 = 裸键静默（弹层自身的 Esc 关闭优先，不双重触发）。
  *  文件预览的 Ctrl+A 等局部快捷键也复用本守卫，避免在覆盖层之上抢键。
  *  DialogFrame / OverlaySurface 走 layerStore，必须一并识别，否则 Esc 会误收后台审批、
  *  数字键会误应答、可打印字符会穿透进后台输入框。 */
 export const anyOverlayOpen = (): boolean => {
-  if (anyLayerOverlayOpen()) return true;
+  if (anyLayerOverlayOpen() || anyMenuOrLegacyOverlayOpen()) return true;
   const c = useChatStore.getState();
   const r = useRaceStore.getState();
   return (
@@ -196,6 +201,37 @@ export const anyOverlayOpen = (): boolean => {
     r.setupOpen ||
     r.tuneOpen
   );
+};
+
+/** 判定是否存在除总控台 Quick Zoom（`mission.quickZoom`）之外的活动覆盖层。 */
+export const anyNonZoomOverlayOpen = (): boolean => {
+  if (
+    getSurfaces().some((surface) => surface.active && surface.source !== 'mission.quickZoom') ||
+    anyMenuOrLegacyOverlayOpen()
+  ) {
+    return true;
+  }
+  const c = useChatStore.getState();
+  const r = useRaceStore.getState();
+  return (
+    c.settingsOpen ||
+    c.usageOpen ||
+    c.cronOpen ||
+    c.archivedOpen ||
+    c.sidebarSearchOpen ||
+    !!useWebSendGateStore.getState().pending ||
+    r.setupOpen ||
+    r.tuneOpen
+  );
+};
+
+const resolveShortcutSessionId = (): string | null => {
+  const s = useChatStore.getState();
+  if (s.activeSessionId) return s.activeSessionId;
+  if (s.dashboardOpen && s.missionZoomSessionId && !anyNonZoomOverlayOpen()) {
+    return s.missionZoomSessionId;
+  }
+  return null;
 };
 
 // ------------------------------------------------------------ 主安装
@@ -260,7 +296,9 @@ export function installGlobalShortcuts(): () => void {
     // Ctrl/Cmd+L：显式聚焦输入框（浏览器地址栏惯例）。
     if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
       if (inTerminal(target) || inCodeMirror(target)) return;
-      if (!useChatStore.getState().activeSessionId) return;
+      const targetId = resolveShortcutSessionId();
+      if (!targetId) return;
+      if (useChatStore.getState().activeSessionId ? anyOverlayOpen() : anyNonZoomOverlayOpen()) return;
       e.preventDefault();
       focusComposer();
       return;
@@ -273,26 +311,30 @@ export function installGlobalShortcuts(): () => void {
     // store 级覆盖层（设置/赛马配置等弹窗）打开时不生效，沿用既有 predicate。
     if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
       if (inTerminal(target) || inCodeMirror(target)) return;
-      if (anyOverlayOpen()) return;
-      const sid = useChatStore.getState().activeSessionId;
+      const s = useChatStore.getState();
+      const sid = resolveShortcutSessionId();
       if (!sid) return;
+      if (s.activeSessionId ? anyOverlayOpen() : anyNonZoomOverlayOpen()) return;
       e.preventDefault();
-      useChatStore.getState().toggleFoldProfile(sid);
+      s.toggleFoldProfile(sid);
       return;
     }
 
     // Ctrl/Cmd+K：中止当前回答（仅运行/等待中生效；终端里让位给 shell/终端）。
     if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
       if (inTerminal(target)) return;
-      if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
+      if (useRaceStore.getState().activeRaceId) return;
       const s = useChatStore.getState();
-      const id = s.activeSessionId;
-      if (!id || s.cancelling[id] || isPlanWorktreeIsolateBusy(id)) return;
+      const id = resolveShortcutSessionId();
+      if (!id) return;
+      if (s.activeSessionId ? anyOverlayOpen() : anyNonZoomOverlayOpen()) return;
+      if (s.cancelling[id] || isPlanWorktreeIsolateBusy(id)) return;
       const meta = s.sessions.find((m) => m.id === id);
       const busy = meta?.status === 'running' || meta?.status === 'awaiting' || !!s.sending[id];
       if (!busy) return;
       e.preventDefault();
-      void s.cancel();
+      if (id === s.activeSessionId) void s.cancel();
+      else void s.cancelSession(id);
       return;
     }
 

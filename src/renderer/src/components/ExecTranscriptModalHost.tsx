@@ -31,6 +31,7 @@ import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { MOTION_MODAL, resolveMotionMs } from '../lib/motionTokens';
+import type { LayerScope } from '../layers/layerStore';
 import { SubagentTranscriptModal } from './SubagentTranscript';
 
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
@@ -43,9 +44,11 @@ function isLive(state: WorkflowAgentState | undefined): boolean {
 export default function ExecTranscriptModalHost({
   sessionId,
   messages,
+  fallbackScope,
 }: {
   sessionId: string;
   messages: UnifiedMessage[];
+  fallbackScope?: LayerScope;
 }): JSX.Element | null {
   const t = useT();
   const target = useExecTranscriptStore((s) => s.target);
@@ -486,6 +489,7 @@ export default function ExecTranscriptModalHost({
       canCancel={canCancel}
       cancelBusy={cancelBusy || cancelRequested}
       onCancel={() => void handleCancel()}
+      fallbackScope={fallbackScope}
       onClose={() => useExecTranscriptStore.getState().close()}
     />
   );

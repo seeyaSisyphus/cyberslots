@@ -21,6 +21,15 @@ import { createPortal } from 'react-dom';
 
 import { useAirspaceIntersection, useLayoutWake } from '../hooks/useAirspaceIntersection';
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
+import { useLayerParentScope, useLayerRoots } from '../layers/LayerScope';
+import { nextLayerSeq, zPriorityOf } from '../layers/layerStore';
+
+const activePopoverKeys = new Set<object>();
+
+/** 是否有任一非离场态的 PopoverSurface 正在显示（供快捷键隔离守卫复用）。 */
+export function anyPopoverSurfaceOpen(): boolean {
+  return activePopoverKeys.size > 0;
+}
 
 export type PopoverAlign =
   | 'bottom-start'
@@ -33,6 +42,13 @@ export type PopoverAlign =
 
 const POSITION_POLL_MS = 250;
 const EDGE_GAP = 8;
+/**
+ * LayerRoot(scope="window") 占据 document.body zIndex=60（WINDOW_ROOT_Z）。
+ * 当 PopoverSurface 在 window scope（如 Quick Zoom / window DialogFrame）内打开时，
+ * 仍 portal 到 document.body，必须把遮罩与面板层叠抬升到 60 之上，避免被父弹窗盖住。
+ */
+const WINDOW_POPOVER_BACKDROP_Z = 65;
+const WINDOW_POPOVER_Z = 70;
 
 type AnchorRect = { left: number; top: number; right: number; bottom: number };
 type PopoverStyle = CSSProperties & { '--popover-avail-h'?: string };
@@ -124,6 +140,7 @@ export default function PopoverSurface({
   children: ReactNode;
 }): JSX.Element | null {
   const popRef = useRef<HTMLDivElement>(null);
+  const parentScope = useLayerParentScope();
   const wake = useLayoutWake();
   const [position, setPosition] = useState<PopoverStyle>({ top: EDGE_GAP, right: EDGE_GAP });
 
@@ -198,10 +215,65 @@ export default function PopoverSurface({
   // 有遮罩时才监听祖先滚动；hook 本身无条件调用（React Hook 规则）。
   useDismissOnAncestorScroll(open && !!onDismiss, anchorRef, popRef, onDismiss ?? noop);
 
+  const roots = useLayerRoots();
+  const inWindowScope = parentScope === 'window';
+  const windowRoot = inWindowScope ? roots.window : null;
+
+  const activeKeyRef = useRef({});
+  useLayoutEffect(() => {
+    const key = activeKeyRef.current;
+    if (!open || leaving) {
+      activePopoverKeys.delete(key);
+      return;
+    }
+    activePopoverKeys.add(key);
+    return () => {
+      activePopoverKeys.delete(key);
+    };
+  }, [open, leaving]);
+
+  const windowSeqRef = useRef<{ backdrop: number; panel: number }>({ backdrop: 0, panel: 0 });
+  if (inWindowScope && windowRoot && open && windowSeqRef.current.panel === 0) {
+    windowSeqRef.current = {
+      backdrop: nextLayerSeq('window'),
+      panel: nextLayerSeq('window'),
+    };
+  }
+  useLayoutEffect(() => {
+    if (!open || !inWindowScope || !windowRoot) {
+      windowSeqRef.current = { backdrop: 0, panel: 0 };
+    }
+  }, [open, inWindowScope, windowRoot]);
+
   if (!open) return null;
 
   const backdropMotion = animated ? (leaving ? 'overlay-out' : 'overlay-in') : '';
   const panelMotion = animated ? (leaving ? 'pop-out pointer-events-none' : 'pop-in') : '';
+  const priority = zPriorityOf(z);
+  const windowSeqs = windowRoot
+    ? windowSeqRef.current.panel
+      ? windowSeqRef.current
+      : { backdrop: nextLayerSeq('window'), panel: nextLayerSeq('window') }
+    : null;
+  const panelZ = windowRoot
+    ? priority * 100000 + windowSeqs!.panel
+    : inWindowScope
+      ? Math.max(WINDOW_POPOVER_Z, priority)
+      : undefined;
+  const backdropZIndex = windowRoot
+    ? priority * 100000 + windowSeqs!.backdrop
+    : inWindowScope
+      ? Math.min(panelZ! - 1, Math.max(WINDOW_POPOVER_BACKDROP_Z, zPriorityOf(backdropZ)))
+      : undefined;
+  const pointerRule: CSSProperties | undefined = windowRoot
+    ? { pointerEvents: leaving ? 'none' : 'auto' }
+    : undefined;
+  const panelStyle: PopoverStyle =
+    panelZ !== undefined ? { ...position, zIndex: panelZ, ...pointerRule } : position;
+  const backdropStyle: CSSProperties | undefined =
+    backdropZIndex !== undefined ? { zIndex: backdropZIndex, ...pointerRule } : undefined;
+  const portalTarget = windowRoot ?? (typeof document !== 'undefined' ? document.body : null);
+  if (!portalTarget) return null;
 
   // 原语自身就是合规路径：遮罩/面板的 airspace 由 useAirspaceIntersection 按真实
   // 相交自动登记；声明 safe 让 DEV 现场审计只盯运行期拼出来的裸 fixed 层。
@@ -210,20 +282,29 @@ export default function PopoverSurface({
       {onDismiss ? (
         <div
           data-airspace-safe="popover-surface"
+          style={backdropStyle}
           className={`fixed inset-0 ${backdropZ} ${backdropMotion} ${backdropClassName}`}
-          onClick={onDismiss}
+          onClick={
+            inWindowScope
+              ? (e) => {
+                  e.stopPropagation();
+                  onDismiss();
+                }
+              : onDismiss
+          }
         />
       ) : null}
       <div
         ref={popRef}
         data-airspace-popover
         data-airspace-safe="popover-surface"
-        style={position}
+        style={panelStyle}
+        onClick={inWindowScope ? (e) => e.stopPropagation() : undefined}
         className={`fixed ${z} ${panelMotion} ${className}`}
       >
         {children}
       </div>
     </>,
-    document.body,
+    portalTarget,
   );
 }

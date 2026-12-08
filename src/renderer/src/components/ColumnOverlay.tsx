@@ -16,6 +16,7 @@
 import type { MouseEventHandler, ReactNode } from 'react';
 
 import type { AirspaceKind } from '../store/airspaceStore';
+import type { LayerScope } from '../layers/layerStore';
 import OverlaySurface from './OverlaySurface';
 
 export default function ColumnOverlay({
@@ -28,6 +29,8 @@ export default function ColumnOverlay({
   leaving,
   airspaceKind,
   onEscape,
+  fallbackScope,
+  source = 'column.overlay',
   children,
 }: {
   z?: string;
@@ -40,6 +43,8 @@ export default function ColumnOverlay({
   leaving?: boolean;
   airspaceKind?: AirspaceKind | 'none';
   onEscape?: () => void;
+  fallbackScope?: LayerScope;
+  source?: string;
   children: ReactNode;
 }): JSX.Element {
   return (
@@ -54,7 +59,8 @@ export default function ColumnOverlay({
       leaving={leaving}
       airspaceKind={airspaceKind}
       onEscape={onEscape}
-      source="column.overlay"
+      fallbackScope={fallbackScope}
+      source={source}
     >
       {children}
     </OverlaySurface>

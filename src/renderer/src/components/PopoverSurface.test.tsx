@@ -10,9 +10,15 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import DialogFrame from './DialogFrame';
+import OverlaySurface from './OverlaySurface';
 import PopoverSurface, { type PopoverAlign } from './PopoverSurface';
+import LayerRoot from '../layers/LayerRoot';
+import { LayerScopeProvider } from '../layers/LayerScope';
+import { reset as resetLayerStore } from '../layers/layerStore';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
+import { useOverlayHostStore } from '../store/overlayHostStore';
 
 const DOCK = { left: 800, top: 100, width: 200, height: 600 };
 /** dock 有效左缘 = 800 + 4 = 804，右缘 1000。 */
@@ -45,6 +51,8 @@ function Harness({
   fitViewport,
   onDismiss,
   withAnchor = true,
+  z,
+  backdropZ = 'z-40',
 }: {
   open: boolean;
   leaving?: boolean;
@@ -53,6 +61,8 @@ function Harness({
   fitViewport?: boolean;
   onDismiss?: () => void;
   withAnchor?: boolean;
+  z?: string;
+  backdropZ?: string;
 }): JSX.Element {
   const anchorRef = useRef<HTMLButtonElement>(null);
   return (
@@ -71,7 +81,8 @@ function Harness({
         onDismiss={onDismiss}
         anchorRef={anchorRef}
         source="test.popover"
-        backdropZ="z-40"
+        z={z}
+        backdropZ={backdropZ}
       >
         <div>menu</div>
       </PopoverSurface>
@@ -124,7 +135,10 @@ function panel(): HTMLElement {
 }
 
 function backdrop(): HTMLElement | null {
-  return document.querySelector('body > div.fixed.inset-0') as HTMLElement | null;
+  return (
+    (document.querySelector('[data-layer-root="window"] > div.fixed.inset-0') as HTMLElement | null) ??
+    (document.querySelector('body > div.fixed.inset-0') as HTMLElement | null)
+  );
 }
 
 beforeEach(() => {
@@ -138,6 +152,8 @@ beforeEach(() => {
   document.body.appendChild(dock);
   rects.set(dock, makeRect(DOCK));
   act(() => {
+    resetLayerStore();
+    useOverlayHostStore.setState({ el: null, activeCount: 0 });
     useAirspaceStore.getState().clear();
     useChatStore.setState({ sidebarCollapsed: false, dockFocus: false });
   });
@@ -152,7 +168,11 @@ afterEach(async () => {
   document.body.innerHTML = '';
   Element.prototype.getBoundingClientRect = originalRect;
   vi.useRealTimers();
-  act(() => useAirspaceStore.getState().clear());
+  act(() => {
+    resetLayerStore();
+    useOverlayHostStore.setState({ el: null, activeCount: 0 });
+    useAirspaceStore.getState().clear();
+  });
 });
 
 describe('PopoverSurface 定位', () => {
@@ -286,5 +306,164 @@ describe('PopoverSurface 动效 / 层叠 / 遮罩', () => {
     await mount(<Harness open onDismiss={onDismiss} />);
     act(() => backdrop()!.click());
     expect(onDismiss).toHaveBeenCalledOnce();
+  });
+});
+
+describe('PopoverSurface window scope 层叠抬升（P0-2）', () => {
+  it('在 LayerScopeProvider scope="window" 内将遮罩与面板抬升到 WINDOW_ROOT_Z(60) 之上（>=65 / >=70）', async () => {
+    await mount(
+      <LayerScopeProvider scope="window">
+        <Harness open z="z-40" backdropZ="z-30" onDismiss={() => {}} />
+      </LayerScopeProvider>,
+    );
+    expect(Number(backdrop()?.style.zIndex)).toBeGreaterThanOrEqual(65);
+    expect(Number(backdrop()?.style.zIndex)).toBeGreaterThan(60);
+    expect(Number(panel().style.zIndex)).toBeGreaterThanOrEqual(70);
+    expect(Number(panel().style.zIndex)).toBeGreaterThan(Number(backdrop()?.style.zIndex));
+    expect(backdrop()?.className).toContain('z-30');
+    expect(panel().className).toContain('z-40');
+    expect(backdrop()?.getAttribute('data-airspace-safe')).toBe('popover-surface');
+    expect(panel().getAttribute('data-airspace-safe')).toBe('popover-surface');
+
+    // 相交判据仍正常生效
+    setPopRect(INTERSECTING_POP);
+    resize();
+    expect(reasonCount()).toBe(1);
+  });
+
+  it('在 window scope 内未传 z / backdropZ 时使用默认 z-50 / z-10 并抬升至 70 / 65', async () => {
+    const DefaultHarness = (): JSX.Element => {
+      const anchorRef = useRef<HTMLButtonElement>(null);
+      return (
+        <LayerScopeProvider scope="window">
+          <button ref={anchorRef}>anchor</button>
+          <PopoverSurface open anchorRef={anchorRef} onDismiss={() => {}} source="test.defaultWindow">
+            <div>menu</div>
+          </PopoverSurface>
+        </LayerScopeProvider>
+      );
+    };
+    await mount(<DefaultHarness />);
+    expect(backdrop()?.style.zIndex).toBe('65');
+    expect(panel().style.zIndex).toBe('70');
+  });
+
+  it('在 window scope 内传入更高数值 z-[80]/z-[75] 时按最大值保留', async () => {
+    await mount(
+      <LayerScopeProvider scope="window">
+        <Harness open z="z-[80]" backdropZ="z-[75]" onDismiss={() => {}} />
+      </LayerScopeProvider>,
+    );
+    expect(backdrop()?.style.zIndex).toBe('75');
+    expect(panel().style.zIndex).toBe('80');
+  });
+
+  it('在 window scope 之外（无 scope 或 column scope）保持原有行为，不注入内联 zIndex', async () => {
+    await mount(<Harness open z="z-40" backdropZ="z-30" onDismiss={() => {}} />);
+    expect(backdrop()?.style.zIndex).toBe('');
+    expect(panel().style.zIndex).toBe('');
+    expect(backdrop()?.className).toContain('z-30');
+    expect(panel().className).toContain('z-40');
+
+    await mount(
+      <LayerScopeProvider scope="column">
+        <Harness open z="z-40" backdropZ="z-30" onDismiss={() => {}} />
+      </LayerScopeProvider>,
+    );
+    const panels = document.body.querySelectorAll<HTMLElement>('[data-airspace-popover]');
+    const backdrops = document.body.querySelectorAll<HTMLElement>('body > div.fixed.inset-0');
+    expect(backdrops[1]?.style.zIndex).toBe('');
+    expect(panels[1]?.style.zIndex).toBe('');
+  });
+
+  it('window DialogFrame（LayerRoot zIndex=60）内打开 PopoverSurface 时高于弹窗且点击不穿透关闭父弹窗', async () => {
+    const onDialogClose = vi.fn();
+    const onPopDismiss = vi.fn();
+    const { root } = await mount(<LayerRoot scope="window" />);
+    await act(async () => {
+      root.render(
+        <>
+          <LayerRoot scope="window" />
+          <DialogFrame open onClose={onDialogClose} closeOnBackdrop ariaLabel="quick-zoom">
+            <Harness open z="z-40" backdropZ="z-30" onDismiss={onPopDismiss} />
+          </DialogFrame>
+        </>,
+      );
+    });
+
+    const windowRoot = document.body.querySelector<HTMLElement>('[data-layer-root="window"]')!;
+    expect(windowRoot.style.zIndex).toBe('60');
+    expect(backdrop()?.parentElement).toBe(windowRoot);
+    expect(panel().parentElement).toBe(windowRoot);
+    expect(Number(backdrop()?.style.zIndex)).toBeGreaterThanOrEqual(65);
+    expect(Number(panel().style.zIndex)).toBeGreaterThanOrEqual(70);
+
+    act(() => panel().click());
+    expect(onPopDismiss).not.toHaveBeenCalled();
+    expect(onDialogClose).not.toHaveBeenCalled();
+
+    act(() => backdrop()!.click());
+    expect(onPopDismiss).toHaveBeenCalledOnce();
+    expect(onDialogClose).not.toHaveBeenCalled();
+  });
+
+  it('window root 内先开 PopoverSurface 后再开 z-50 模态，新模态按 seq 叠在旧 Popover 之上（K1）', async () => {
+    const onDialogClose = vi.fn();
+    const { root } = await mount(<LayerRoot scope="window" />);
+    await act(async () => {
+      root.render(
+        <>
+          <LayerRoot scope="window" />
+          <DialogFrame open onClose={onDialogClose} closeOnBackdrop={false} ariaLabel="quick-zoom">
+            <Harness open z="z-40" backdropZ="z-30" onDismiss={() => {}} />
+            <OverlaySurface mode="window" z="z-50" active mounted source="test.modal">
+              <div>modal</div>
+            </OverlaySurface>
+          </DialogFrame>
+        </>,
+      );
+    });
+
+    const windowRoot = document.body.querySelector<HTMLElement>('[data-layer-root="window"]')!;
+    const modal = windowRoot.querySelector<HTMLElement>('[data-layer-source="test.modal"]')!;
+    expect(modal).not.toBeNull();
+    expect(Number(modal.style.zIndex)).toBeGreaterThan(Number(panel().style.zIndex));
+  });
+
+  it('window root 内先开 z-40 PopoverSurface 后再开 z-40 DialogFrame，新弹窗按 seq 叠在旧 Popover 之上', async () => {
+    const { root } = await mount(<LayerRoot scope="window" />);
+    await act(async () => {
+      root.render(
+        <>
+          <LayerRoot scope="window" />
+          <DialogFrame open onClose={() => {}} closeOnBackdrop={false} source="test.parent.z40" ariaLabel="quick-zoom">
+            <Harness open z="z-40" backdropZ="z-30" onDismiss={() => {}} />
+          </DialogFrame>
+        </>,
+      );
+    });
+
+    const windowRoot = document.body.querySelector<HTMLElement>('[data-layer-root="window"]')!;
+    const parentDialog = windowRoot.querySelector<HTMLElement>('[data-layer-source="test.parent.z40"]')!;
+    expect(Number(backdrop()!.style.zIndex)).toBeGreaterThan(Number(parentDialog.style.zIndex));
+    expect(Number(panel().style.zIndex)).toBeGreaterThan(Number(backdrop()!.style.zIndex));
+
+    await act(async () => {
+      root.render(
+        <>
+          <LayerRoot scope="window" />
+          <DialogFrame open onClose={() => {}} closeOnBackdrop={false} source="test.parent.z40" ariaLabel="quick-zoom">
+            <Harness open z="z-40" backdropZ="z-30" onDismiss={() => {}} />
+          </DialogFrame>
+          <DialogFrame open onClose={() => {}} closeOnBackdrop source="test.newer.z40" ariaLabel="swarm-board">
+            <div>newer z-40 dialog</div>
+          </DialogFrame>
+        </>,
+      );
+    });
+
+    const newerDialog = windowRoot.querySelector<HTMLElement>('[data-layer-source="test.newer.z40"]')!;
+    expect(newerDialog).not.toBeNull();
+    expect(Number(newerDialog.style.zIndex)).toBeGreaterThan(Number(panel().style.zIndex));
   });
 });

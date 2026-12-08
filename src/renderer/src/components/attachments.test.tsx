@@ -4,8 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { translate } from '../i18n';
+import { resetEscapeOrder } from '../layers/escapeOrder';
 import { reset } from '../layers/layerStore';
 import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
+import DialogFrame from './DialogFrame';
 import { LIGHTBOX_FAILED, Lightbox } from './attachments';
 
 /** 挂载 Lightbox 到独立宿主，返回**本次**浮层 portal 根与 root。
@@ -35,6 +37,7 @@ describe('Lightbox 画廊切换', () => {
   const hosts: Array<{ host: HTMLDivElement; root: Root }> = [];
   beforeEach(() => {
     reset();
+    resetEscapeOrder();
   });
   afterEach(() => {
     while (hosts.length) {
@@ -277,6 +280,63 @@ describe('Lightbox 画廊切换', () => {
       String(50 * 100000 + Number(surface.dataset.layerSeq)),
     );
     expect(surface.dataset.layerLegacy).toBeUndefined();
+    await h.unmount();
+  });
+
+  it('window DialogFrame 内：Lightbox 继承 window scope 叠在弹窗之上，点击遮罩/× 与 Esc 不穿透父弹窗', async () => {
+    const onDialogClose = vi.fn();
+    const onLightboxClose = vi.fn();
+    const renderTree = (lbIndex: number | null): JSX.Element => (
+      <DialogFrame open onClose={onDialogClose} closeOnBackdrop ariaLabel="quick-zoom">
+        <Lightbox
+          srcs={['data:image/png;base64,AAA']}
+          index={lbIndex}
+          onIndexChange={() => {}}
+          onClose={onLightboxClose}
+        />
+      </DialogFrame>
+    );
+    const h = await mountWithLayerRoot('window', renderTree(0));
+
+    const dialogSurface = document.body.querySelector<HTMLElement>('[data-layer-source="dialog.frame"]')!;
+    const lightboxSurface = document.body.querySelector<HTMLElement>('[data-layer-source="column.overlay"]')!;
+    expectRootPath(dialogSurface, h.rootEl);
+    expectRootPath(lightboxSurface, h.rootEl);
+    expect(lightboxSurface.dataset.layerScope).toBe('window');
+    expect(lightboxSurface.dataset.layerPriority).toBe('50');
+    expect(Number(lightboxSurface.style.zIndex)).toBeGreaterThan(Number(dialogSurface.style.zIndex));
+
+    // 点击灯箱内容区：既不关灯箱也不关父弹窗
+    const img = lightboxSurface.querySelector('img')!;
+    act(() => img.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onLightboxClose).not.toHaveBeenCalled();
+    expect(onDialogClose).not.toHaveBeenCalled();
+
+    // 点击右上角 × 关闭按钮：只关灯箱，不穿透父弹窗
+    const closeBtn = lightboxSurface.querySelector<HTMLButtonElement>(`button[aria-label="${translate('close')}"]`)!;
+    act(() => closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onLightboxClose).toHaveBeenCalledTimes(1);
+    expect(onDialogClose).not.toHaveBeenCalled();
+
+    // 点击灯箱遮罩：只关灯箱，不穿透到 DialogFrame closeOnBackdrop
+    act(() => lightboxSurface.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onLightboxClose).toHaveBeenCalledTimes(2);
+    expect(onDialogClose).not.toHaveBeenCalled();
+
+    // 按 Esc：只关顶层灯箱，父弹窗保持打开
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onLightboxClose).toHaveBeenCalledTimes(3);
+    expect(onDialogClose).not.toHaveBeenCalled();
+
+    // 灯箱关闭后，再次按 Esc 正常回到父弹窗
+    await h.rerender(renderTree(null));
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onDialogClose).toHaveBeenCalledTimes(1);
+
     await h.unmount();
   });
 });
