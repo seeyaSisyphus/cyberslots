@@ -115,6 +115,22 @@
         "resources/relay-server/relay.js"
       ]
     },
+    "135": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/mission/SessionCard.steer.test.tsx",
+        "src/renderer/src/components/mission/SessionCard.status.test.tsx",
+        "src/renderer/src/components/mission/MissionControl.layout.test.tsx",
+        "src/renderer/src/components/mission/MissionControl.live.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/mission/SessionCard.tsx",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx",
+        "src/renderer/src/components/mission/useSessionCardModel.ts",
+        "src/renderer/src/components/mission/MissionControl.tsx",
+        "src/renderer/src/components/mission/MissionControlQuickZoom.tsx"
+      ]
+    },
     "141": {
       "kind": "invariant",
       "verify": [
@@ -580,6 +596,22 @@
       ],
       "owner": [
         "src/main/engine/omp/OmpAdapter.ts"
+      ]
+    },
+    "292": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/mission/MissionControl.layout.test.tsx",
+        "src/renderer/src/components/mission/MissionControl.live.test.tsx",
+        "src/shared/boardTransitions.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/mission/MissionControl.tsx",
+        "src/renderer/src/components/mission/SessionCard.tsx",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx",
+        "src/renderer/src/components/mission/useBoardLaneTransitions.ts",
+        "src/shared/boardTransitions.ts",
+        "src/renderer/src/styles/index.css"
       ]
     },
     "295": {
@@ -4341,6 +4373,9 @@
         "src/renderer/src/store/sessionCardSummary.ts",
         "src/renderer/src/store/chatStoreHelpers.ts",
         "src/renderer/src/components/mission/SessionCard.tsx",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx",
+        "src/renderer/src/components/mission/useSessionCardModel.ts",
+        "src/renderer/src/components/mission/useViewportHydration.ts",
         "src/renderer/src/components/mission/MissionControl.tsx",
         "src/renderer/src/components/sidebar/sidebarModel.ts",
         "src/renderer/src/hooks/useBackgroundRunningIds.ts"
@@ -4391,6 +4426,7 @@
         "mobile/src/pages/HomePage.positionGroup.test.tsx",
         "mobile/src/pages/HomePage.groupExpansion.test.tsx",
         "src/renderer/src/components/Sidebar.collapse.test.tsx",
+        "src/renderer/src/components/mission/MissionControl.layout.test.tsx",
         "scripts/check-reuse.mjs"
       ],
       "owner": [
@@ -4399,7 +4435,12 @@
         "mobile/src/components/SessionCard.tsx",
         "mobile/src/components/SessionListRows.tsx",
         "src/renderer/src/components/sidebar/SessionRow.tsx",
-        "src/renderer/src/components/sidebar/SidebarGroups.tsx"
+        "src/renderer/src/components/sidebar/SidebarGroups.tsx",
+        "src/renderer/src/components/mission/SessionCard.tsx",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx",
+        "src/renderer/src/components/mission/useSessionCardModel.ts",
+        "src/renderer/src/components/mission/MissionControl.tsx",
+        "src/renderer/src/components/mission/MissionControlQuickZoom.tsx"
       ]
     },
     "762": {
@@ -4679,6 +4720,31 @@
         "src/main/quitFlow.ts",
         "src/main/index.ts",
         "src/main/platform/linuxSystemdOomPolicy.ts"
+      ]
+    },
+    "785": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/turnSlice.test.ts",
+        "src/shared/boardTransitions.test.ts",
+        "src/renderer/src/store/chatStore.missionRuntime.test.ts",
+        "src/renderer/src/components/mission/MissionControl.layout.test.tsx",
+        "src/renderer/src/components/mission/MissionControl.live.test.tsx",
+        "src/renderer/src/components/Composer.embedded.test.tsx"
+      ],
+      "owner": [
+        "src/shared/turnSlice.ts",
+        "src/shared/boardTransitions.ts",
+        "src/renderer/src/components/Composer.tsx",
+        "src/renderer/src/components/composer/composerHostPolicy.ts",
+        "src/renderer/src/components/composer/ComposerEmbeddedShell.tsx",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx",
+        "src/renderer/src/components/mission/MissionControlQuickZoom.tsx",
+        "src/renderer/src/components/mission/SessionStreamBody.tsx",
+        "src/renderer/src/components/mission/useViewportHydration.ts",
+        "src/renderer/src/components/mission/useBoardLaneTransitions.ts",
+        "src/renderer/src/components/mission/MissionControl.tsx",
+        "src/renderer/src/shortcuts.ts"
       ]
     }
   }
