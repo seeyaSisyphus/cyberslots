@@ -159,4 +159,19 @@
 
 **行为口诀**：**「分支不上侧栏，状态回宿主 —— 行尾说一次、微标指一条路；只有真盯着那条分支看才算已读」**。
 
+## 面板横向列壳与主对话同源：输入框 / 消息流边距收口（2026-12-08 追加，功能设计遗漏补齐，契约 790）
+
+**用户诉求与判据**：用户附 SideChat 面板截图问「sidechat 区域，输入框和左右区域边缘的距离，应该和主对话区里输入框和主对话边缘的边距做成一致的？不然打开 sidechat，分隔的位置两边边距不一样，看着别扭」。判据为**功能设计遗漏** —— 2026-11-02 主对话横向几何已收敛到 `chatColumnLayout.ts` 单一真源（契约 111），但「主对话列」的消费面只列了 `ChatView` / `Composer` / `QuestionPin` / `PermissionSheet`，SideChat 面板自建立起自带一套 `px-3`（12px）私有边距：打开分支后竖直分隔线左侧 24px、右侧 12px，面板内输入框与已消费 `CHAT_OUTER_GUTTER` 的 `PermissionSheet` 也不在同一列轴上。
+
+**实现**：
+- **① 消息流（`SideChatPanel.tsx`）** —— 滚动容器改 `min-h-0 flex-1 overflow-x-hidden overflow-y-auto ${CHAT_SCROLLER_GUTTER}`（左 24px、右 20px + 4px 恒定滚动条槽 = 24px），内容列改 `isolate ${CHAT_CONTENT_COLUMN} flex min-w-0 flex-col gap-3 py-3`（`mx-auto w-full max-w-3xl px-4`），`ForkSeam` / `MessageList` 随列壳居中封顶。
+- **② 迷你输入框（`SideChatPanel.tsx`）** —— 外层由 `px-3 pb-5 pt-1` 改为 `shrink-0 ${CHAT_OUTER_GUTTER} pb-5 pt-1`（`px-6`），新增 `CHAT_CARD_FRAME`（`mx-auto max-w-3xl`）包裹卡片；textarea 水平内边距由 `px-4` 字面量改为 `COMPOSER_INPUT_PX`（同为 16px，与主 `ChipInput` 同源）；`pb-5 pt-1`、`rounded-modal`、底栏 `px-2 pb-2` 等纵向与同心圆角几何不变。
+- **③ 同面板 `PermissionSheet`** —— 已消费 `CHAT_OUTER_GUTTER` + `CHAT_CONTENT_COLUMN`，本次无需改动即与输入框 / 消息流 16px 切点对齐。
+
+**关键文件**：`src/renderer/src/components/SideChatPanel.tsx`、`src/renderer/src/components/chatColumnLayout.ts`（只消费不改）、新增 `src/renderer/src/components/SideChatPanel.layout.test.tsx`。
+
+**验证**：新增 `SideChatPanel.layout.test.tsx`（3 例）：在 400px（窄面板）/ 800px（默认宽，有滚动条）/ 1000px（触发 `max-w-3xl` 封顶）三档下，按真实祖先链解算 border-box，断言 ① SideChat 输入框卡片左右外边距与主对话 `Composer` 完全一致（≤816px 恒 24px、>816px 居中封顶）且 `pb-5` 同构；② 消息流内容列、`PermissionSheet` 与输入框上部 16px 视觉切点（`cardLeft+16 ~ cardRight-16`）0px 对齐（含 4px 滚动条槽）；③ textarea 内边距为 `COMPOSER_INPUT_PX`。定向 `npx vitest run` 覆盖 9 文件 / 29 例全绿（含 `ChatColumnAlign` / `PermissionSheet.layout` / `SideChatPanel.filePreview` / `.undo` / `Composer.sendTip` / `RightDock` 宽度与状态 / `packGate.smoke`）；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；改动文件 `oxlint` 0 warning / 0 error；按契约 417 **未跑全量**。**待用户实测**：打开 SideChat，分隔线两侧输入框到边缘的距离应同为 24px；面板内消息文字、`PermissionSheet` 与输入框上部直边垂直对齐；窄面板拖宽超过 816px 后输入框居中封顶、两侧留白对称。
+
+**行为口诀**：**「同一列里的边距只有一个真源 —— 分支面板不许自带一套 px，分隔线两侧必须对称」**。
+
 > [← 返回总览](../index.md)

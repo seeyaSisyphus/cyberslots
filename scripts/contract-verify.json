@@ -4784,6 +4784,16 @@
         "src/renderer/src/components/SwarmRail.tsx",
         "mobile/src/components/SwarmPill.tsx"
       ]
+    },
+    "790": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SideChatPanel.layout.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SideChatPanel.tsx",
+        "src/renderer/src/components/chatColumnLayout.ts"
+      ]
     }
   }
 }
