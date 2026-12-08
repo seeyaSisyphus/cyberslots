@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -38,6 +39,7 @@ import { isCompactionFailureText } from '@shared/compaction';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { BoundedLruCache } from '@shared/boundedCache';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -110,23 +112,33 @@ export interface PersistenceHost {
   readonly domainEvents?: Pick<SessionDomainEventPort, 'emitPlanImplemented'>;
 }
 
+export interface PersistenceSearchIo {
+  stat: (path: Parameters<typeof stat>[0]) => Promise<{ mtimeMs: number }>;
+  readFile: (path: Parameters<typeof readFile>[0], encoding: 'utf8') => Promise<string>;
+}
+
 /** 持久化、历史整理、全文检索、子代理转录与计划/赛马卡落盘协调器。 */
 export class SessionPersistenceCoordinator {
   private readonly subagentTranscriptCache = new Map<string, SubagentTranscriptCacheEntry>();
   private readonly subagentTranscriptChain = new Map<string, Promise<unknown>>();
-  private readonly searchIndexCache = new Map<string, SearchIndexEntry>();
-  private _searchIndexBytesTotal = 0;
+  private readonly searchIndexCache = new BoundedLruCache<string, SearchIndexEntry>({
+    maxEntries: SEARCH_INDEX_MAX_SESSIONS,
+    maxBytes: SEARCH_INDEX_MAX_BYTES,
+    sizeOf: (_key, entry) => entry.bytes,
+  });
   private readonly liveActivityListeners = new Set<(sessionId: string, snippet: string) => void>();
   private lastLiveSnippetEmit = 0;
 
-  constructor(private readonly host: PersistenceHost) {}
+  constructor(
+    private readonly host: PersistenceHost,
+    private readonly searchIo: PersistenceSearchIo = { stat, readFile },
+  ) {}
 
   /** 应用退出（disposeAll，契约 448）：清空子代理转录缓存、串行链、搜索索引及活跃片段订阅。 */
   clearAll(): void {
     this.subagentTranscriptCache.clear();
     this.subagentTranscriptChain.clear();
     this.searchIndexCache.clear();
-    this._searchIndexBytesTotal = 0;
     this.liveActivityListeners.clear();
     this.lastLiveSnippetEmit = 0;
   }
@@ -619,25 +631,7 @@ export class SessionPersistenceCoordinator {
   }
 
   dropSearchIndex(sessionId: string): void {
-    const v = this.searchIndexCache.get(sessionId);
-    if (v) {
-      this._searchIndexBytesTotal -= v.bytes;
-      this.searchIndexCache.delete(sessionId);
-    }
-  }
-
-  private pruneSearchIndex(): void {
-    while (
-      this.searchIndexCache.size > SEARCH_INDEX_MAX_SESSIONS ||
-      this._searchIndexBytesTotal > SEARCH_INDEX_MAX_BYTES
-    ) {
-      if (this.searchIndexCache.size === 0) break;
-      const oldest = this.searchIndexCache.keys().next().value;
-      if (!oldest) break;
-      const oldEntry = this.searchIndexCache.get(oldest)!;
-      this._searchIndexBytesTotal -= oldEntry.bytes;
-      this.searchIndexCache.delete(oldest);
-    }
+    this.searchIndexCache.delete(sessionId);
   }
 
   async search(req: SessionSearchRequest): Promise<SearchHit[]> {
@@ -663,19 +657,20 @@ export class SessionPersistenceCoordinator {
     for (const meta of sorted) {
       if (hits.length >= limit) break;
       const resident = this.host.messageStore.isResident(meta.id);
+      const file = this.host.messagesFile(meta.id);
       let stamp = 0;
       let source: UnifiedMessage[] | undefined;
       if (resident) {
         stamp = this.host.messageStore.revOf(meta.id);
         source = this.host.messageStore.get(meta.id);
       } else {
-        const f = this.host.messagesFile(meta.id);
         try {
-          stamp = statSync(f).mtimeMs;
+          stamp = (await this.searchIo.stat(file)).mtimeMs;
         } catch {
           continue;
         }
       }
+      const operationAt = Date.now();
       let entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
       const cached = this.searchIndexCache.get(meta.id);
       if (cached && cached.mtimeMs === stamp) {
@@ -685,24 +680,27 @@ export class SessionPersistenceCoordinator {
         this.searchIndexCache.set(meta.id, cached);
       } else {
         try {
-          const disk = source ?? (JSON.parse(readFileSync(this.host.messagesFile(meta.id), 'utf8')) as UnifiedMessage[]);
-          const unscoped = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
-          const messages = meta.raceId ? sliceInheritedHistory(unscoped, meta.forkSeedCount) : unscoped;
-          entries = [];
-          let bytes = 0;
-          for (const msg of messages) {
-            const text = extractSearchText(msg);
-            if (!text) continue;
-            const lowerText = text.toLowerCase();
-            bytes += (text.length + lowerText.length) * 2;
-            entries.push({ messageId: msg.id, kind: msg.kind, text, lowerText });
+          const disk = source ?? (JSON.parse(await this.searchIo.readFile(file, 'utf8')) as UnifiedMessage[]);
+          if (!source && !this.host.sessions.has(meta.id)) continue;
+          const concurrent = this.searchIndexCache.get(meta.id);
+          if (concurrent && (concurrent !== cached || concurrent.at > operationAt)) {
+            entries = concurrent.entries;
+          } else {
+            if (!source && (await this.searchIo.stat(file)).mtimeMs !== stamp) continue;
+            const unscoped = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
+            const messages = meta.raceId ? sliceInheritedHistory(unscoped, meta.forkSeedCount) : unscoped;
+            entries = [];
+            let bytes = 0;
+            for (const msg of messages) {
+              const text = extractSearchText(msg);
+              if (!text) continue;
+              const lowerText = text.toLowerCase();
+              bytes += (text.length + lowerText.length) * 2;
+              entries.push({ messageId: msg.id, kind: msg.kind, text, lowerText });
+            }
+            this.searchIndexCache.delete(meta.id);
+            this.searchIndexCache.set(meta.id, { mtimeMs: stamp, at: Date.now(), bytes, entries });
           }
-          const prev = this.searchIndexCache.get(meta.id);
-          if (prev) this._searchIndexBytesTotal -= prev.bytes;
-          this._searchIndexBytesTotal += bytes;
-          this.searchIndexCache.delete(meta.id);
-          this.searchIndexCache.set(meta.id, { mtimeMs: stamp, at: Date.now(), bytes, entries });
-          this.pruneSearchIndex();
           parsedSinceYield += 1;
           if (parsedSinceYield >= SEARCH_YIELD_EVERY) {
             parsedSinceYield = 0;
@@ -806,6 +804,7 @@ export class SessionPersistenceCoordinator {
 
   loadPersistedMetas(metaFile: string): void {
     try {
+      // perf-hygiene-allow[P1]: startup-only one-time session metadata read
       if (!existsSync(metaFile)) return;
       const metas = JSON.parse(readFileSync(metaFile, 'utf8')) as SessionMeta[];
       let engineMigrated = false;
@@ -858,12 +857,14 @@ export class SessionPersistenceCoordinator {
           meta: {
             ...meta,
             status: 'closed',
-            unread: meta.unread || wasActive,
-            interrupted: wasActive
-              ? { at: meta.updatedAt || Date.now() }
-              : alreadyRead
-                ? undefined
-                : meta.interrupted,
+            unread: meta.sidechat ? false : meta.unread || wasActive,
+            interrupted: meta.sidechat
+              ? undefined
+              : wasActive
+                ? { at: meta.updatedAt || Date.now() }
+                : alreadyRead
+                  ? undefined
+                  : meta.interrupted,
           },
           adapter: undefined,
           adapterEpoch: 0,

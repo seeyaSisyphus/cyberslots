@@ -97,7 +97,6 @@ export default function RaceLaneSheet({
   readOnly = false,
   reviewStage,
   anchorMessageId,
-  autoOpenIntervention = false,
   onClose,
   onTune,
 }: {
@@ -111,8 +110,6 @@ export default function RaceLaneSheet({
   reviewStage?: RaceStage;
   /** 修复回环轮次锚点消息 id：仅展示从该锚点到下一轮前的消息片段。 */
   anchorMessageId?: string;
-  /** §4.3A 从宿主锁定条跳转时自动展开底部补充指令输入框。 */
-  autoOpenIntervention?: boolean;
   onClose: () => void;
   /** 调整当前角色（引擎/模型/思考档）：打开 RaceTuneSheet 并预聚焦该角色。 */
   onTune?: (role: RaceRole) => void;
@@ -800,13 +797,6 @@ export default function RaceLaneSheet({
   useBackIntercept(!!role, onClose, { modal: 'race-lane' });
   useBackIntercept(approvalOpen, () => setApprovalOpen(false), { modal: 'race-lane-approval' });
   useBackIntercept(intervention.open, () => intervention.setOpen(false), { modal: 'race-lane-steer' });
-  useEffect(() => {
-    if (role && autoOpenIntervention && canSteer) {
-      intervention.setOpen(true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [role, autoOpenIntervention, canSteer]);
-
   const awaiting = laneApprovals.length > 0;
   // 身份必须稳定：每次渲染新建 ctx 会让 RenderItemNode 的 memo 全部失效（契约 315）。
   const ctx = useMemo<StreamRenderContext>(

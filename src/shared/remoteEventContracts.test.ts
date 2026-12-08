@@ -287,6 +287,24 @@ describe('REMOTE_EVENT_CONTRACTS · 全量契约表', () => {
     }
   });
 
+  it('每条推送显式声明背压与载荷档位，既有丢弃语义仅覆盖遥测和画面帧', () => {
+    for (const method of REMOTE_EVENT_METHODS) {
+      const contract = getRemoteEventContract(method)!;
+      const expectedBackpressure = method === 'device.metrics'
+        ? 'shed-ephemeral'
+        : method === 'screencast.frame'
+          ? 'drop-frame'
+          : 'reliable-ordered';
+      expect(contract.backpressure, method).toBe(expectedBackpressure);
+      expect(['tiny', 'standard', 'large-stream']).toContain(contract.maxPayloadTier);
+    }
+    expect(getRemoteEventContract('session.stream')!.maxPayloadTier).toBe('large-stream');
+    expect(getRemoteEventContract('terminal.data')!.maxPayloadTier).toBe('large-stream');
+    expect(getRemoteEventContract('terminal.data')!.rateLimit).toBe('exempt');
+    expect(getRemoteEventContract('screencast.frame')!.rateLimit).toBe('exempt');
+    expect(getRemoteEventContract('device.metrics')!.rateLimit).toBeUndefined();
+  });
+
   it('keyFields / sessionField 等元数据形状有效（可供 dedupe 与恢复折叠消费）', () => {
     for (const method of REMOTE_EVENT_METHODS) {
       const replay = getRemoteEventContract(method)!.replay;

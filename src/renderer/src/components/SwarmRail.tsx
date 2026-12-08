@@ -243,7 +243,7 @@ export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Ele
         badge={
           view.title ? (
             <Tip content={view.title} onlyOverflow>
-              <span className="min-w-0 max-w-[220px] truncate self-center rounded-md border border-line bg-bg-input px-1.5 text-[10.5px] leading-[16px] text-ink-soft">
+              <span className="min-w-0 max-w-[220px] truncate self-center text-[10.5px] leading-[16px] text-ink-soft">
                 {view.title}
               </span>
             </Tip>

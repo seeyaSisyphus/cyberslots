@@ -2056,6 +2056,8 @@ export type {
 } from './ipc';
 
 export interface PublicSettings {
+  /** 宿主性能日志环境开关的运行时只读投影；缺省 = 旧宿主未关闭。 */
+  perfLogEnabled?: boolean;
   /** 宿主支持的结构化 XAgent UI 委派协议版本；缺省 = 旧宿主不支持。 */
   xagentDispatchVersion?: number;
   themeMode: string;
@@ -2689,6 +2691,7 @@ export interface PublicRaceSettingsPatch {
 export type PublicSettingsPatch = Partial<
   Omit<
     PublicSettings,
+    | 'perfLogEnabled'
     | 'engineOrder'
     | 'notifications'
     | 'vision'

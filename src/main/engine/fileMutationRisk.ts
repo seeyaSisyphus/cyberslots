@@ -2,10 +2,9 @@ import { statSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { SessionChangeEntry } from '@shared/ipc';
-import type { EngineEvent, UnifiedMessage } from '@shared/types';
+import type { EngineEvent } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
-import { isAbsolutePath, pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
-import { dshExecuteCommand } from './dsh/dshFileEdit';
+import { pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
 
 /** tool.upsert 事件的窄类型 — 只读取判断「工具是否可能改动工作区文件」所需字段。 */
 export type ToolUpsertEvent = Extract<EngineEvent, { type: 'tool.upsert' }>;
@@ -823,12 +822,17 @@ const FLAVOR_SEP_NORMALIZER: Record<string, (p: string) => string> = {
   '/': (p) => p,
 };
 
-/** 具名文件、目录后代及受限 glob 的统一匹配；`.` 代表整棵工作树。仅在 Windows 路径语义下折叠反斜杠。 */
+const FLAVOR_MATCH_NORMALIZER: Record<string, (p: string) => string> = {
+  '\\': (p) => p.replace(/\\/g, '/').toLowerCase(),
+  '/': (p) => p,
+};
+
+/** 具名文件、目录后代及受限 glob 的统一匹配；`.` 代表整棵工作树。Windows 路径语义下同时折叠分隔符与大小写。 */
 export function shellPathMatches(named: ReadonlySet<string>, rel: string, root = ''): boolean {
-  const foldSep = FLAVOR_SEP_NORMALIZER[pathOpsForPaths(root).sep]!;
-  const normalizedRel = foldSep(rel).replace(/^\.\//, '');
+  const foldMatch = FLAVOR_MATCH_NORMALIZER[pathOpsForPaths(root).sep]!;
+  const normalizedRel = foldMatch(rel).replace(/^\.\//, '');
   for (const raw of named) {
-    const pattern = foldSep(raw).replace(/^\.\//, '').replace(/\/+$/, '');
+    const pattern = foldMatch(raw).replace(/^\.\//, '').replace(/\/+$/, '');
     if (!pattern || pattern === '.') return true;
     if (pattern.includes('*')) {
       if (globRegExp(pattern).test(normalizedRel)) return true;
@@ -1001,37 +1005,90 @@ export function successfulSubagentEdits(parentEvent: ToolUpsertEvent): ToolUpser
   return [...merged.values()].filter((event) => event.status === 'completed' && (mutationPathsForEvent(event)?.length ?? 0) > 0);
 }
 
-function shellEvidencePaths(root: string, rawPath: string, candidates?: readonly string[]): string[] {
+function shellEvidenceMatches(
+  root: string,
+  rawPath: string,
+  candidates?: readonly string[],
+): Array<{ rel: string; abs: string }> {
   const ops = pathOpsForPaths(root, rawPath);
   const abs = ops.resolve(root, rawPath);
   const scope = FLAVOR_SEP_NORMALIZER[ops.sep]!(relativePathOr(root, abs));
   const named = new Set([scope]);
   return (candidates ?? [scope])
     .filter((rel) => shellPathMatches(named, rel, root))
-    .map((rel) => ops.join(root, rel));
+    .map((rel) => ({ rel: FLAVOR_SEP_NORMALIZER[ops.sep]!(rel), abs: ops.join(root, rel) }));
+}
+
+function indexKeysByPathKey(keys: Iterable<string> | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!keys) return out;
+  for (const k of keys) out.set(pathKeyOf(k), k);
+  return out;
+}
+
+export interface ApplyEvidenceOptions {
+  shouldSkip?: (rel: string, abs: string) => boolean | string | undefined;
+}
+
+export interface ApplyEvidenceResult {
+  matched: string[];
+  added: string[];
+  skipped: Array<{ rel: string; abs: string; reason: string }>;
+  alreadyPresent: string[];
+  dirty: boolean;
 }
 
 export function applyEvidence(
   state: {
-    touched: { has(path: string): boolean; set(path: string, ts: number): void };
+    touched: { has(path: string): boolean; set(path: string, ts: number): void; keys?(): Iterable<string> };
     evidence: { get(path: string): string | undefined; set(path: string, tier: 'E3'): void };
+    accepted?: { has(path: string): boolean; keys?(): Iterable<string> };
   },
   root: string,
   rawPath: string,
   candidates?: readonly string[],
-): { matched: string[]; dirty: boolean } {
-  if (!rawPath || isVirtualPath(rawPath)) return { matched: [], dirty: false };
-  const matched = shellEvidencePaths(root, rawPath, candidates);
-  let dirty = false;
-  for (const abs of matched) {
-    if (state.touched.has(abs) && state.evidence.get(abs) === 'E2') continue;
-    const isNew = !state.touched.has(abs);
-    const upgraded = state.evidence.get(abs) !== 'E3';
-    state.touched.set(abs, Date.now());
-    state.evidence.set(abs, 'E3');
-    dirty ||= isNew || upgraded;
+  opts?: ApplyEvidenceOptions,
+): ApplyEvidenceResult {
+  if (!rawPath || isVirtualPath(rawPath)) {
+    return { matched: [], added: [], skipped: [], alreadyPresent: [], dirty: false };
   }
-  return { matched, dirty };
+  const entries = shellEvidenceMatches(root, rawPath, candidates);
+  const touchedKeys = entries.length > 0 ? indexKeysByPathKey(state.touched.keys?.()) : new Map<string, string>();
+  const acceptedKeys = entries.length > 0 ? indexKeysByPathKey(state.accepted?.keys?.()) : new Map<string, string>();
+  const matched: string[] = [];
+  const added: string[] = [];
+  const skipped: Array<{ rel: string; abs: string; reason: string }> = [];
+  const alreadyPresent: string[] = [];
+  let dirty = false;
+  for (const { rel, abs } of entries) {
+    const absKey = pathKeyOf(abs);
+    const targetAbs = state.touched.has(abs) ? abs : (touchedKeys.get(absKey) ?? abs);
+    const inTouched = state.touched.has(targetAbs);
+    const prevEvidence = state.evidence.get(targetAbs);
+    if (inTouched && (prevEvidence === 'E1' || prevEvidence === 'E2' || prevEvidence === 'E3')) {
+      alreadyPresent.push(targetAbs);
+      matched.push(targetAbs);
+      continue;
+    }
+    if (!inTouched && (state.accepted?.has(targetAbs) || acceptedKeys.has(absKey))) {
+      alreadyPresent.push(targetAbs);
+      continue;
+    }
+    const skip = opts?.shouldSkip?.(rel, targetAbs);
+    if (skip) {
+      skipped.push({ rel, abs: targetAbs, reason: typeof skip === 'string' ? skip : 'skipped' });
+      continue;
+    }
+    if (!inTouched) {
+      state.touched.set(targetAbs, Date.now());
+      touchedKeys.set(absKey, targetAbs);
+    }
+    state.evidence.set(targetAbs, 'E3');
+    added.push(targetAbs);
+    matched.push(targetAbs);
+    dirty = true;
+  }
+  return { matched, added, skipped, alreadyPresent, dirty };
 }
 
 export function statForAttribution(root: string, rel: string): Stats | null {
@@ -1059,57 +1116,6 @@ export async function pathsFor(
   diff: (root: string, hash: string) => Promise<ReadonlyMap<string, unknown>>,
 ): Promise<string[]> {
   return baseline ? [...(await diff(root, baseline)).keys()] : [];
-}
-
-export interface HistoricalChangeSink {
-  listMerged(sessionId: string, root: string): Promise<SessionChangeEntry[]>;
-  baselineChangedPaths(sessionId: string, root: string): Promise<string[]>;
-  noteEdit(sessionId: string, path: string, root: string, opts: { toolCallId: string; status: 'completed' }): void;
-  noteShellEvidence(sessionId: string, path: string, root: string, candidates?: readonly string[]): string[];
-}
-
-export async function recoverHistoricalChangeEvidence(
-  sink: HistoricalChangeSink,
-  sessionId: string,
-  root: string,
-  messages: readonly UnifiedMessage[],
-): Promise<void> {
-  const existing = new Set((await sink.listMerged(sessionId, root)).map((entry) => pathKeyOf(entry.path)));
-  const candidates = await sink.baselineChangedPaths(sessionId, root);
-  for (const message of messages) {
-    if (message.kind !== 'tool_call') continue;
-    if (message.content?.progress?.transcript) {
-      const edits = successfulSubagentEdits({
-        type: 'tool.upsert',
-        turnId: message.turnId,
-        toolCallId: message.toolCallId,
-        content: message.content,
-      });
-      for (const edit of edits) {
-        const paths = new Set<string>(edit.locations ?? []);
-        if (edit.content?.diff?.path) paths.add(edit.content.diff.path);
-        for (const path of paths) {
-          const abs = isAbsolutePath(path) ? path : join(root, path);
-          const key = pathKeyOf(abs);
-          if (isVirtualPath(path) || existing.has(key)) continue;
-          sink.noteEdit(sessionId, path, root, { toolCallId: edit.toolCallId, status: 'completed' });
-          existing.add(key);
-        }
-      }
-    }
-    if (message.toolKind === 'execute' && message.status !== 'failed' && message.status !== 'canceled') {
-      const command = dshExecuteCommand(message.content?.command ?? '');
-      if (!commandMayWrite(command)) continue;
-      for (const path of shellNamedPaths(command)) {
-        const abs = isAbsolutePath(path) ? path : join(root, path);
-        const key = pathKeyOf(abs);
-        if (isVirtualPath(path) || existing.has(key)) continue;
-        for (const recovered of sink.noteShellEvidence(sessionId, path, root, candidates)) {
-          existing.add(pathKeyOf(recovered));
-        }
-      }
-    }
-  }
 }
 
 export async function mergeChanges(args: {

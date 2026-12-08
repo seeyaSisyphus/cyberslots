@@ -367,9 +367,10 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
 
   // 地址栏下拉是面板内 absolute 面板（非 fixed portal）：只有它真实伸进 dock
   // 原生 view 区域时才登记 popover reason；短历史列表够不到时不隐藏网页。
+  // 弹出态地址栏不渲染（导航改在独立窗口的 Omnibox 里做），下拉随之不激活。
   useAirspaceIntersection(
     addrDropRef,
-    addrFocused && groupedPool.total.length > 0,
+    !popped && addrFocused && groupedPool.total.length > 0,
     'popover',
     'web.addressDropdown',
   );
@@ -435,6 +436,8 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
     if (!webShortcut || webShortcut.sessionId !== sessionId) return;
     if (webShortcut.nonce === seenShortcut.current) return;
     seenShortcut.current = webShortcut.nonce;
+    // 弹出态面板不渲染地址栏（addrRef 为 null，focus 静默 no-op）：
+    // Ctrl+L 由独立窗口自己的 Omnibox 承接，主窗面板不做第二次入口。
     if (webShortcut.key === 'addressbar') addrRef.current?.focus();
     else if (webShortcut.key === 'settings') useChatStore.getState().openSettings();
     else if (webShortcut.key === 'debugdrawer') {
@@ -745,7 +748,12 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               {view?.status === 'loading' ? <BrandSpinner size={13} color="var(--accent)" /> : <RotateCw size={13} />}
             </button>
           </Tip>
-          {/* 苹果风格内嵌胶囊地址栏（无生硬灰色外边框，柔和微凹底槽） */}
+          {/* 苹果风格内嵌胶囊地址栏（无生硬灰色外边框，柔和微凹底槽）。
+              弹出态（popped）不渲染：页面与它的 Omnibox 都在独立窗口里，主窗面板只剩
+              占位，留一条地址栏只会让人以为在这里输入能导航（导航入口单一真源在弹出窗）。
+              弹出态改用等宽占位，让右侧操作按钮组仍贴右缘（与内嵌态同版式）。 */}
+          {popped && <div className="min-w-0 flex-1" />}
+          {!popped && (
           <div className="relative min-w-0 flex-1">
             <div className="group/addr flex w-full items-center rounded-lg bg-bg/50 px-2.5 py-1 text-[12px] text-ink transition-all duration-150 hover:bg-bg/80 focus-within:bg-bg focus-within:shadow-[0_1px_2px_rgba(0,0,0,0.05)] focus-within:ring-1 focus-within:ring-accent/40">
               <input
@@ -809,6 +817,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               </div>
             )}
           </div>
+          )}
           {/* 右侧操作按钮组（幽灵图标按钮，圆角微交互） */}
           {canAnnotate && (
             <Tip content={formatShortcutText(anns.length > 0 ? `${annotating ? t('webAnnotateOff') : t('webAnnotate')} · ${t('webAnnCount', { n: anns.length })}` : annotating ? t('webAnnotateOff') : t('webAnnotate'))}>

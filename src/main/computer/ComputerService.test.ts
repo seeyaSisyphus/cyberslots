@@ -888,11 +888,9 @@ describe('后台模式路由（computerUseMode=background）', () => {
     Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
   });
 
-  /** bg 模式 harness：固定非 darwin 平台覆盖 Win/Linux handle 路由；macOS 限制在 darwin describe 单独钉死。 */
-  function bgHarness(): { svc: ComputerService; hostCall: ReturnType<typeof vi.fn> } {
-    if (process.platform === 'darwin') {
-      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-    }
+  /** bg 模式 harness：默认固定 win32 覆盖 Windows handle 路由；macOS / Linux 各自在专测中显式指定平台。 */
+  function bgHarness(platform: NodeJS.Platform = 'win32'): { svc: ComputerService; hostCall: ReturnType<typeof vi.fn> } {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
     const { svc } = harness({ computerUseMode: 'background' });
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
     // harness 桩掉了 run —— 恢复真实实现，打桩侧车出口 host.call。
@@ -991,6 +989,115 @@ describe('后台模式路由（computerUseMode=background）', () => {
     const r = await svc.execute('s1', 'click', { handle: 5, x: 399, y: 299 });
     expect(r.isError).toBeUndefined();
     expect(hostCall).toHaveBeenCalledWith('click', { bg: true, handle: 5, wx: 798, wy: 598 });
+  });
+
+  it('launch 在后台模式透传 bg:true，在前台模式不带 bg', async () => {
+    const { svc: bgSvc, hostCall: bgHost } = bgHarness('win32');
+    bgHost.mockResolvedValueOnce({ ok: true, resolvedPath: 'C:\\Windows\\notepad.exe', pid: 1234 });
+    const rBg = await bgSvc.execute('s1', 'launch', { name: 'notepad' });
+    expect(rBg.isError).toBeUndefined();
+    expect(bgHost).toHaveBeenCalledWith('launch', { name: 'notepad', args: [], bg: true });
+
+    const { svc: fgSvc } = harness({ computerUseMode: 'foreground' });
+    fgSvc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (fgSvc as unknown as { run: unknown }).run = proto.run.bind(fgSvc);
+    const fgHost = vi.fn(async () => ({ ok: true, resolvedPath: 'C:\\Windows\\notepad.exe', pid: 1234 }));
+    (fgSvc as unknown as { host: { call: unknown } }).host.call = fgHost;
+    const rFg = await fgSvc.execute('s1', 'launch', { name: 'notepad' });
+    expect(rFg.isError).toBeUndefined();
+    expect(fgHost).toHaveBeenCalledWith('launch', { name: 'notepad', args: [] });
+  });
+
+  it('verifyScreenChange 跨窗口切换目标时不把旧窗口样本与新窗口混比', async () => {
+    const { svc, hostCall } = bgHarness('win32');
+    // 准备两张纯色/高对比差异样本：用 captureWindowSample 桩直接返回不同亮度样本
+    const samples = [
+      new Uint8Array(64).fill(10),
+      new Uint8Array(64).fill(240),
+      new Uint8Array(64).fill(20),
+    ];
+    let sampleIdx = 0;
+    (svc as unknown as { captureWindowSample: (h: number) => Promise<Uint8Array> }).captureWindowSample = vi.fn(
+      async () => samples[sampleIdx++]!,
+    );
+
+    // 窗口 10 首写：只记录基准，无 [verify]
+    hostCall.mockResolvedValueOnce({ image: 'aGk=', handle: 10, w: 400, h: 300, imgW: 400, imgH: 300 });
+    await svc.execute('s1', 'screenshot', { handle: 10 });
+    const w1 = await svc.execute('s1', 'click', { handle: 10, x: 10, y: 10 });
+    expect((w1.content[0] as { text: string }).text).not.toContain('[verify]');
+
+    // 切到窗口 20 首写：目标变了，绝不能拿窗口 10 的样本比对出虚假差异
+    hostCall.mockResolvedValueOnce({ image: 'aGk=', handle: 20, w: 400, h: 300, imgW: 400, imgH: 300 });
+    await svc.execute('s1', 'screenshot', { handle: 20 });
+    const w2 = await svc.execute('s1', 'click', { handle: 20, x: 10, y: 10 });
+    expect((w2.content[0] as { text: string }).text).not.toContain('[verify]');
+
+    // 窗口 20 第二写：同目标比对生效，产出 [verify] 窗口像素变化
+    const w3 = await svc.execute('s1', 'click', { handle: 20, x: 20, y: 20 });
+    expect((w3.content[0] as { text: string }).text).toContain('[verify] 窗口像素变化');
+  });
+
+  it('审批预览在后台 handle 动作下优先复用匹配的窗口截图，不回退抓用户前台桌面', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const { svc, send } = harness({ computerUseMode: 'background' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
+    const hostCall = vi.fn(async (method: string) => {
+      if (method === 'capture_window') return { image: 'V0lOX1NIT1Q=', handle: 5, w: 400, h: 300, imgW: 400, imgH: 300 };
+      return 'ok';
+    });
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    const captureScreenSpy = vi.fn(async () => 'U0NSRUVOX1NIT1Q=');
+    (svc as unknown as { captureScreenJpeg: unknown }).captureScreenJpeg = captureScreenSpy;
+
+    await svc.execute('s1', 'screenshot', { handle: 5 });
+    const pending = svc.execute('s1', 'click', { handle: 5, x: 20, y: 30 });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
+    const req = requests(send)[0] as unknown as { requestId: string; computerAction?: { previewImage?: string } };
+    expect(req.computerAction?.previewImage).toBe('data:image/jpeg;base64,V0lOX1NIT1Q=');
+    expect(captureScreenSpy).not.toHaveBeenCalled();
+    svc.answerPermission(req.requestId, 'allow');
+    await pending;
+    await svc.stop();
+  });
+
+  it('Linux X11 后台模式不支持的动作（scroll / hotkey / handle 坐标 click·type / double_click / right_click）审批前直接拒绝，不弹卡', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    const { svc, send } = harness({ computerUseMode: 'background' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
+    const hostCall = vi.fn(async () => 'ok');
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    (svc as unknown as { captureWindowSample: unknown }).captureWindowSample = vi.fn(async () => new Uint8Array(64).fill(100));
+    try {
+      await svc.ensure();
+      const sRes = await svc.execute('s1', 'scroll', { handle: 5, x: 10, y: 10, delta: -120 });
+      const hRes = await svc.execute('s1', 'hotkey', { handle: 5, keys: 'ctrl+a' });
+      const cRes = await svc.execute('s1', 'click', { handle: 5, x: 10, y: 10 });
+      const tRes = await svc.execute('s1', 'type', { handle: 5, x: 10, y: 10, text: 'hi' });
+      const dRes = await svc.execute('s1', 'double_click', { id: 7 });
+      const rRes = await svc.execute('s1', 'right_click', { id: 7 });
+      for (const res of [sRes, hRes, cRes, tRes, dRes, rRes]) {
+        expect(res.isError).toBe(true);
+        expect((res.content[0] as { text: string }).text).toContain('Linux X11');
+      }
+      expect(requests(send)).toEqual([]);
+      expect(hostCall).not.toHaveBeenCalled();
+
+      // click(id) 在 Linux 后台走 AT-SPI 合法路径，进入审批而非被前置拒绝
+      const okPending = svc.execute('s1', 'click', { id: 7 });
+      await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
+      svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+      const okRes = await okPending;
+      expect(okRes.isError).toBeUndefined();
+      expect(hostCall).toHaveBeenCalledWith('click', { id: 7, bg: true });
+    } finally {
+      await svc.stop();
+    }
   });
 });
 
@@ -1463,6 +1570,7 @@ describe('darwin TCC 权限预检与降级', () => {
     (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
     const hostCall = vi.fn(async () => ({ image: 'fakeWallpaper', blank: false }));
     (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    (svc as unknown as { captureWindowSample: unknown }).captureWindowSample = vi.fn(async () => new Uint8Array(64).fill(100));
     try {
       const primaryShot = await svc.execute('s1', 'screenshot', {});
       expect(primaryShot.isError).toBe(true);
@@ -1490,30 +1598,43 @@ describe('darwin TCC 权限预检与降级', () => {
     }
   });
 
-  it('macOS 后台模式不支持的动作（scroll / hotkey / handle坐标 click）在审批前直接拒绝，不弹卡', async () => {
+  it('macOS 后台模式全动作（handle 坐标 click/double_click/right_click/type/scroll、hotkey、launch）经 CGEventPostToPid 链路透传 bg:true', async () => {
     const origPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
     screenMockState.axTrusted = true;
+    screenMockState.screenPermission = 'granted';
     screenMockState.enabled = true;
-    const { svc, send } = harness({ computerUseMode: 'background' });
-    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const { svc } = harness({ computerUseMode: 'background' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
     const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
     (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
-    const hostCall = vi.fn(async () => 'ok');
+    const hostCall = vi.fn(async (method: string) => {
+      if (method === 'capture_window') return { image: 'aGk=', handle: 5, w: 800, h: 600, imgW: 400, imgH: 300 };
+      if (method === 'launch') return { ok: true, resolvedPath: '/Applications/TextEdit.app' };
+      return 'ok';
+    });
     (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    (svc as unknown as { captureWindowSample: unknown }).captureWindowSample = vi.fn(async () => new Uint8Array(64).fill(100));
     try {
       await svc.ensure();
-      const sRes = await svc.execute('s1', 'scroll', { handle: 5, x: 10, y: 10, delta: -120 });
-      const hRes = await svc.execute('s1', 'hotkey', { handle: 5, keys: 'cmd+a' });
-      const cRes = await svc.execute('s1', 'click', { handle: 5, x: 10, y: 10 });
+      await svc.execute('s1', 'screenshot', { handle: 5 });
+      const cRes = await svc.execute('s1', 'click', { handle: 5, x: 100, y: 75 });
       const dRes = await svc.execute('s1', 'double_click', { id: 7 });
-      const rRes = await svc.execute('s1', 'right_click', { id: 7 });
-      for (const res of [sRes, hRes, cRes, dRes, rRes]) {
-        expect(res.isError).toBe(true);
-        expect((res.content[0] as { text: string }).text).toContain('后台模式');
+      const rRes = await svc.execute('s1', 'right_click', { handle: 5, x: 50, y: 50 });
+      const tRes = await svc.execute('s1', 'type', { handle: 5, x: 50, y: 50, text: 'hi' });
+      const sRes = await svc.execute('s1', 'scroll', { handle: 5, x: 100, y: 150, delta: -120 });
+      const hRes = await svc.execute('s1', 'hotkey', { handle: 5, keys: 'cmd+a' });
+      const lRes = await svc.execute('s1', 'launch', { name: 'TextEdit' });
+      for (const res of [cRes, dRes, rRes, tRes, sRes, hRes, lRes]) {
+        expect(res.isError).toBeUndefined();
       }
-      expect(requests(send)).toEqual([]);
-      expect(hostCall).not.toHaveBeenCalled();
+      expect(hostCall).toHaveBeenCalledWith('click', { bg: true, handle: 5, wx: 200, wy: 150 });
+      expect(hostCall).toHaveBeenCalledWith('double_click', { id: 7, bg: true });
+      expect(hostCall).toHaveBeenCalledWith('right_click', { bg: true, handle: 5, wx: 100, wy: 100 });
+      expect(hostCall).toHaveBeenCalledWith('type', { bg: true, handle: 5, wx: 100, wy: 100, text: 'hi' });
+      expect(hostCall).toHaveBeenCalledWith('scroll', { bg: true, handle: 5, wx: 200, wy: 300, delta: -120 });
+      expect(hostCall).toHaveBeenCalledWith('hotkey', { keys: 'cmd+a', bg: true, handle: 5 });
+      expect(hostCall).toHaveBeenCalledWith('launch', { name: 'TextEdit', args: [], bg: true });
     } finally {
       Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
       screenMockState.enabled = false;
@@ -1529,6 +1650,7 @@ describe('darwin TCC 权限预检与降级', () => {
       return 'ok';
     });
     (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    (svc as unknown as { captureWindowSample: unknown }).captureWindowSample = vi.fn(async () => new Uint8Array(64).fill(100));
     try {
       await svc.execute('owner-sess', 'click', { x: 10, y: 10 });
       hostCall.mockClear();

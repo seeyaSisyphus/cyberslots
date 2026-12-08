@@ -21,7 +21,7 @@ import { translate } from '../i18n';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { AUTOMATED_PROMPT_BLOCKED, isAutomatedPromptOrigin, planModeSupported } from '@shared/types';
 import type { UnifiedMessage } from '@shared/types';
-import { MAX_MARK_READ_BATCH, type SessionWorkspaceUpdateRequest } from '@shared/ipc';
+import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { stripIpcError } from '@shared/ipcError';
@@ -35,6 +35,7 @@ import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './d
 import { appendPendingMessage } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
+import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perfMonitor';
 import { useTrustStore } from './trustStore';
 
 import { antigravityModelsForSession } from './antigravityCatalogLoader';
@@ -42,7 +43,7 @@ import {
   createChatCatalogInitActions,
   syncAntigravityCliPathChanged,
 } from './chatStoreCatalogInit';
-import { createChatManageActions } from './chatStoreManageActions';
+import { createChatManageActions, syncVisibleSidechatRead } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
 import { applySessionModeSwitch, createChatSessionActions } from './chatStoreSessionActions';
 import { createChatWebActions } from './chatStoreWebActions';
@@ -94,13 +95,11 @@ import {
   cancelWatchdogs,
   chatRuntimeFlags,
   clearCancelling,
-  clearMissionWarmUpTimer,
   getResidentHistoryStats,
   isHistoryPinned,
   persistSessionEffort,
   pinHistoryRef,
   resetQueueDispatchForTest,
-  scheduleEvictSessionHistories,
   touchHistory,
   unpinHistoryRef,
   WARM_UP_DELAY,
@@ -457,10 +456,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       raceStore.setRaceView(id, undefined);
     }
     if (prevSessionId && prevSessionId !== id) touchHistory(prevSessionId); // 刚切走的会话仍视为最近使用
+    if (prevSessionId !== id) markSessionSwitchStart(id);
     set({ activeSessionId: id, missionZoomSessionId: null });
     touchHistory(id); // 已水合历史切回也算最近使用，LRU 不误杀刚切走的会话
     void get().markSessionRead(id);
+    const wasHydrated = get().ui[id]?.hydrated === true;
     get().hydrateSession(id);
+    if (wasHydrated) markSessionSwitchIpcSettled(id);
     get().cancelWarmUpSessionDebounced();
     // 预热引擎：恢复态会话不再等首条消息才懒启动，选中即唤醒，
     // 模型/思考深度选择器、命令等立即就绪，首次发送也无启动延迟。
@@ -476,6 +478,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       const savedRaceId = after.raceViews[id];
       if (savedRaceId && after.races[savedRaceId]) after.openRace(savedRaceId);
     }
+    syncVisibleSidechatRead(set, get);
   },
 
   async activateSessionFromNotification(sessionId) {
@@ -616,34 +619,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   /** Lazy-hydrate persisted history the first time a session is rendered.
    *  force = digest 对账不一致时的自愈重水合（视图与主进程库已分叉，强拉对齐）。 */
   ...createChatSessionActions(set, get),
-
-  warmUpSessionDebounced(sessionId) {
-    if (!sessionId) return;
-    get().cancelWarmUpSessionDebounced();
-    chatRuntimeFlags.missionWarmUpSessionId = sessionId;
-    chatRuntimeFlags.missionWarmUpTimer = setTimeout(() => {
-      chatRuntimeFlags.missionWarmUpTimer = undefined;
-      if (chatRuntimeFlags.missionWarmUpSessionId !== sessionId) return;
-      chatRuntimeFlags.missionWarmUpSessionId = null;
-      const meta = get().sessions.find((m) => m.id === sessionId);
-      if (!meta || meta.archived) return;
-      void window.cyberslots?.sessionWarmUp?.(sessionId);
-    }, WARM_UP_DELAY);
-  },
-
-  cancelWarmUpSessionDebounced(sessionId) {
-    clearMissionWarmUpTimer(sessionId);
-  },
-
-  /** 组件持有消息引用期间 pin 住历史，防止 LRU 淘汰后被组件重新水合。 */
-  pinHistory(id) {
-    pinHistoryRef(id);
-  },
-  unpinHistory(id) {
-    if (!unpinHistoryRef(id)) return;
-    // 面板卸载后防抖收口：把多出来的历史交还给 LRU，避免卡片批量卸载时同步扫描阻塞主线程。
-    scheduleEvictSessionHistories(set, get);
-  },
 
   /** Sidechat: branch off the given session and jump into the branch. */
   async forkSession(id) {
@@ -839,9 +814,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     rlog.info('ui.search', 'search panel toggled', { open, cause });
     set({ sidebarSearchOpen: open });
   },
-  setMissionZoomSessionId(id) {
-    set({ missionZoomSessionId: id });
-  },
   closeNavigationOverlays() {
     get().cancelWarmUpSessionDebounced();
     // 搜索面板也走单一写入者（带 navigate 归因）；其余覆盖层仍是纯布尔位。
@@ -905,15 +877,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (matched) {
       get().requestSidebarReveal(matched.id);
     }
-  },
-
-  setRightPanel(sessionId, patch) {
-    set((s) => ({
-      rightPanels: {
-        ...s.rightPanels,
-        [sessionId]: { open: false, activeTab: 'files', ...s.rightPanels[sessionId], ...patch },
-      },
-    }));
   },
 
   requestSearchFocus() {
@@ -1642,72 +1605,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
     }));
     void window.cyberslots.sessionMarkPlanImplemented(sessionId, messageId).catch(() => undefined);
-  },
-
-  openDashboard() {
-    const raceStore = useRaceStore.getState();
-    const prevSessionId = get().activeSessionId;
-    if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
-    raceStore.closeRace();
-    // 与新建会话页同款覆盖层清理：Ctrl+D 是全局快捷键，设置页等覆盖层若还盖着，
-    // 看板切了也看不见。
-    get().closeNavigationOverlays();
-    set({ activeSessionId: null, dashboardOpen: true });
-  },
-
-  async markSessionRead(id, opts) {
-    const fn = window.cyberslots?.sessionMarkRead as
-      | ((id: string, opts?: { keepInterrupted?: boolean }) => Promise<void>)
-      | undefined;
-    if (typeof fn !== 'function') return;
-    try {
-      await (opts ? fn(id, opts) : fn(id));
-    } catch (err) {
-      rlog.error('chat', 'markSessionRead failed', { sessionId: id }, err);
-      return;
-    }
-    set((s) => ({
-      sessions: s.sessions.map((m) =>
-        m.id === id
-          ? opts?.keepInterrupted
-            ? { ...m, unread: false }
-            : { ...m, unread: false, interrupted: undefined }
-          : m,
-      ),
-    }));
-  },
-
-  async markSessionsRead(ids) {
-    const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)));
-    if (uniqueIds.length === 0) return;
-    const opts = { keepInterrupted: true } as const;
-    const appliedIds: string[] = [];
-    try {
-      if (typeof window.cyberslots?.sessionMarkReadBatch === 'function') {
-        for (let i = 0; i < uniqueIds.length; i += MAX_MARK_READ_BATCH) {
-          const chunk = uniqueIds.slice(i, i + MAX_MARK_READ_BATCH);
-          const res = await window.cyberslots.sessionMarkReadBatch(chunk, opts);
-          if (Array.isArray(res)) appliedIds.push(...res);
-          else appliedIds.push(...chunk);
-        }
-      } else if (typeof window.cyberslots?.sessionMarkRead === 'function') {
-        await Promise.all(uniqueIds.map((id) => window.cyberslots.sessionMarkRead(id, opts)));
-        appliedIds.push(...uniqueIds);
-      }
-    } catch (err) {
-      rlog.error('chat', 'markSessionsRead failed', { count: uniqueIds.length }, err);
-    }
-    if (appliedIds.length === 0) return;
-    const idSet = new Set(appliedIds);
-    set((s) => {
-      let changed = false;
-      const sessions = s.sessions.map((m) => {
-        if (!idSet.has(m.id) || !m.unread) return m;
-        changed = true;
-        return { ...m, unread: false };
-      });
-      return changed ? { sessions } : s;
-    });
   },
 
   async retryLast(sessionId) {

@@ -51,3 +51,24 @@ export class SessionLifecycleService {
     await sessions.delete(sessionId, opts);
   }
 }
+
+/**
+ * 启动期清理上次退出遗留的一次性 sidechat 分支：逐项独立容错，不因单条失败阻断后续清理或 orphan sweep。
+ * 所有 sidechat 分支均为短暂子对话，冷启后不再保留；通过 SessionLifecycleService 删除以保证通知、定时任务、
+ * 赛马标记与末引用 worktree 一致收敛。
+ */
+export async function cleanupStaleSidechats(deps: {
+  listSessions: () => readonly { id: string; sidechat?: boolean }[];
+  deleteSession: (id: string, opts: { worktreeForce: true }) => Promise<void>;
+  onError?: (id: string, err: unknown) => void;
+}): Promise<void> {
+  const staleIds = deps.listSessions().filter((m) => m.sidechat).map((m) => m.id);
+  if (staleIds.length === 0) return;
+  await Promise.allSettled(
+    staleIds.map((id) =>
+      deps.deleteSession(id, { worktreeForce: true }).catch((err) => {
+        deps.onError?.(id, err);
+      }),
+    ),
+  );
+}

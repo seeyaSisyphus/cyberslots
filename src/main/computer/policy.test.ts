@@ -121,12 +121,25 @@ describe('后台模式工具变体（toolsForMode）', () => {
     }
   });
 
-  it('background hotkey 带 id（投递目标）；activate 描述声明不抢焦点', () => {
+  it('background hotkey/scroll 带 id（投递目标）；scroll 仅要求 delta；launch/activate 描述声明不抢焦点', () => {
     const bg = toolsForMode('background');
     const hotkeyProps = (bg.find((t) => t.name === 'hotkey')!.inputSchema.properties ?? {}) as Record<string, unknown>;
     expect(hotkeyProps.id).toMatchObject({ type: 'number' });
+    const scrollTool = bg.find((t) => t.name === 'scroll')!;
+    const scrollProps = (scrollTool.inputSchema.properties ?? {}) as Record<string, unknown>;
+    expect(scrollProps.id).toMatchObject({ type: 'number' });
+    expect(scrollProps.handle).toMatchObject({ type: 'number' });
+    expect(scrollTool.inputSchema.required).toEqual(['delta']);
+    expect(bg.find((t) => t.name === 'hotkey')!.description).toContain('Win/macOS');
+    expect(bg.find((t) => t.name === 'launch')!.description).toContain('open -g');
     expect(bg.find((t) => t.name === 'activate')!.description).toContain('never steals focus');
     expect(bg.find((t) => t.name === 'click')!.description).toContain('handle');
+  });
+
+  it('foreground 默认描述引导 tree 元素 id 免激活直调，不强制每次写前 activate', () => {
+    expect(toolDef('activate')!.description).toContain('skip when tree id works');
+    expect(toolDef('click')!.description).toContain('non-focus');
+    expect(toolDef('type')!.description).toContain('non-focus');
   });
 });
 

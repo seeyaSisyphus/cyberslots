@@ -1,7 +1,11 @@
+import { samplePayloadBytes, type PayloadSizeSample } from '@shared/channelPerfPolicy';
+import { SessionScopedRegistry } from '@shared/sessionScopedRegistry';
+import { UNIFIED_MESSAGE_KNOWN_FIELDS } from '@shared/types';
 import type { EngineEvent, EngineEventEnvelope, UnifiedMessage } from '@shared/types';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 
 import { rlog } from '../log/logger';
+import { residentThrashTracker } from '../log/perfMonitor';
 import {
   applyDesktopEnvelope,
   applyDesktopEnvelopeBatch,
@@ -25,7 +29,9 @@ import {
   TOWER_DISMISS_KEY,
   turnErrorRetryInFlight,
 } from './chatStoreHelpers';
-import type { ChatGetFn, ChatSetFn } from './chatStoreTypes';
+import type { ChatGetFn, ChatSetFn, ResidentHistoryStats } from './chatStoreTypes';
+
+const sessionRuntimeResources = new SessionScopedRegistry({ evictionPolicy: { kind: 'session-bound' } });
 
 /** 停止后引擎长时间不确认收尾的看门狗（sessionId → timer）：超时恢复按钮并提示，
  *  防止 notify 型 cancel 返回后用户连点，也防止引擎彻底卡死时按钮永久锁死。 */
@@ -67,7 +73,7 @@ const activityThrottleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 type PendingActivityEntry =
   | { kind: 'label'; label: string }
   | { kind: 'text'; fallback?: string };
-const activityPendingLabels = new Map<string, PendingActivityEntry>();
+const activityPendingLabels = sessionRuntimeResources.createMap<string, PendingActivityEntry>();
 
 /** 已进入终态、尚未起新回合的会话：丢弃迟到事件，防止旧活动行回填
  *  并遮住被打断列从消息尾扫出的新鲜 step。 */
@@ -78,20 +84,33 @@ const ACTIVITY_THROTTLE_MS = 200;
 /** 渲染层常驻的完整历史条数上限与近似字节预算（UTF-16 估算）。
  *  超出任一阈值后按 LRU 卸下最久未触碰的闲置会话消息（保留轻量 UI 态），
  *  防止长对话/已结束赛马/后台未水合流把渲染进程堆推向近 GB。 */
-const MAX_RESIDENT_HISTORIES = 8;
-const MAX_RESIDENT_HISTORY_BYTES = 24 * 1024 * 1024;
+export const MAX_RESIDENT_HISTORIES = 8;
+export const MAX_RESIDENT_HISTORY_BYTES = 24 * 1024 * 1024;
 const EVICT_DEBOUNCE_MS = 2_000;
 let evictDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let deferredEvict: { set: ChatSetFn; get: ChatGetFn; blockedBySessionId: string } | undefined;
 
 const messagesBytesCache = new WeakMap<readonly UnifiedMessage[], number>();
 
+export const MESSAGE_UNKNOWN_FIELD_MAX_DEPTH = 4;
+export const MESSAGE_UNKNOWN_FIELD_MAX_NODES = 128;
+
+export function sampleUnknownMessageFieldBytes(message: UnifiedMessage): PayloadSizeSample {
+  return samplePayloadBytes(
+    message,
+    MESSAGE_UNKNOWN_FIELD_MAX_DEPTH,
+    MESSAGE_UNKNOWN_FIELD_MAX_NODES,
+    UNIFIED_MESSAGE_KNOWN_FIELDS,
+    -1,
+  );
+}
+
 export function estimateMessagesBytes(messages: readonly UnifiedMessage[]): number {
   const cached = messagesBytesCache.get(messages);
   if (cached !== undefined) return cached;
   let bytes = 0;
   for (const m of messages) {
-    bytes += 128;
+    bytes += 128 + sampleUnknownMessageFieldBytes(m).bytes;
     if ('text' in m && typeof m.text === 'string') bytes += m.text.length * 2;
     if (m.kind === 'tool_call') {
       bytes += (m.title?.length ?? 0) * 2;
@@ -182,7 +201,7 @@ interface ModelSwitchTrack {
   confirmedMetaModel: string | undefined;
 }
 const modelSwitchTracks = new Map<string, ModelSwitchTrack>();
-const modelSwitchSeqBySession = new Map<string, number>();
+const modelSwitchSeqBySession = sessionRuntimeResources.createMap<string, number>();
 
 export function currentModelSwitchSeq(sessionId: string): number {
   return modelSwitchSeqBySession.get(sessionId) ?? 0;
@@ -256,6 +275,7 @@ const inFlightHydrate = new Map<string, { seq: number; bridgeFn: unknown }>();
 export function beginHydrateRequest(sessionId: string, bridgeFn: unknown, force: boolean): number | null {
   const inflight = inFlightHydrate.get(sessionId);
   if (!force && inflight && inflight.bridgeFn === bridgeFn) return null;
+  residentThrashTracker.noteReload(sessionId);
   const seq = (hydrateSeq.get(sessionId) ?? 0) + 1;
   hydrateSeq.set(sessionId, seq);
   inFlightHydrate.set(sessionId, { seq, bridgeFn });
@@ -340,14 +360,7 @@ function canEvictHistory(get: ChatGetFn, sessionId: string): boolean {
   return true;
 }
 
-export interface ResidentHistoryStats {
-  totalCount: number;
-  evictableCount: number;
-  pinnedCount: number;
-  totalBytes: number;
-  evictableBytes: number;
-  pinnedBytes: number;
-}
+export type { ResidentHistoryStats };
 
 /** 统计当前渲染层常驻历史（ui.messages 非空）的条数与估算字节占用，供视口 pin 上限与预算裁剪决策。 */
 export function getResidentHistoryStats(get: ChatGetFn): ResidentHistoryStats {
@@ -403,6 +416,7 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
     historyTouchedAt.delete(item.id);
   }
   if (evictIds.length === 0) return;
+  residentThrashTracker.noteEvictions(evictIds);
   set((s) => {
     let ui = s.ui;
     for (const id of evictIds) {
@@ -630,6 +644,7 @@ export const PROJECTOR_HOST: DesktopProjectorHost = {
   activityTerminalSessions,
   activityLatestTurn,
   turnErrorRetryInFlight,
+  isRaceViewOpen: () => Boolean(useRaceStore.getState().activeRaceId),
   scheduleEvictHistories: scheduleEvictSessionHistories,
   flushDeferredEvictHistories: flushDeferredEvictSessionHistories,
 };
@@ -653,15 +668,41 @@ export function cleanupSessionRuntime(sessionId: string): void {
   if (cancelTimer) clearTimeout(cancelTimer);
   cancelWatchdogs.delete(sessionId);
   clearActivityThrottle(sessionId);
+  sessionRuntimeResources.disposeSession(sessionId);
   activityTerminalSessions.delete(sessionId);
   activityLatestTurn.delete(sessionId);
   clearSwarmRefreshSeq(sessionId);
   hydrateSeq.delete(sessionId);
   inFlightHydrate.delete(sessionId);
   modelSwitchTracks.delete(sessionId);
-  modelSwitchSeqBySession.delete(sessionId);
+  effortWriteChains.delete(sessionId);
+  changePreviewSeq.delete(sessionId);
   forgetRightDockSessionWidth(sessionId);
   if (deferredEvict?.blockedBySessionId === sessionId) {
     flushDeferredEvictSessionHistories();
   }
+}
+
+export function chatRuntimeSessionStats(sessionId: string): {
+  effortWriteChains: number;
+  changePreviewSeq: number;
+  modelSwitchSeq: number;
+  inFlightHydrate: number;
+  activityPendingLabels: number;
+  activityThrottleTimers: number;
+  cancelWatchdogs: number;
+  modelSwitchTracks: number;
+  hydrateSeq: number;
+} {
+  return {
+    effortWriteChains: effortWriteChains.has(sessionId) ? 1 : 0,
+    changePreviewSeq: changePreviewSeq.has(sessionId) ? 1 : 0,
+    modelSwitchSeq: modelSwitchSeqBySession.has(sessionId) ? 1 : 0,
+    inFlightHydrate: inFlightHydrate.has(sessionId) ? 1 : 0,
+    activityPendingLabels: activityPendingLabels.has(sessionId) ? 1 : 0,
+    activityThrottleTimers: activityThrottleTimers.has(sessionId) ? 1 : 0,
+    cancelWatchdogs: cancelWatchdogs.has(sessionId) ? 1 : 0,
+    modelSwitchTracks: modelSwitchTracks.has(sessionId) ? 1 : 0,
+    hydrateSeq: hydrateSeq.has(sessionId) ? 1 : 0,
+  };
 }

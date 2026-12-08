@@ -4723,6 +4723,120 @@
       ]
     },
     "785": {
+      "kind": "process",
+      "verify": [
+        "test/perf/perfBudget.test.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/health-report.mjs"
+      ],
+      "owner": [
+        "src/shared/perfBudgets.ts",
+        "src/shared/perfWindow.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/perf-hygiene-baseline.json",
+        "test/perf/perfBudget.test.ts",
+        "scripts/lib/gitTrailers.mjs",
+        "scripts/health-report.mjs"
+      ]
+    },
+    "786": {
+      "kind": "process",
+      "verify": [
+        "src/shared/engineEventPerfPolicy.test.ts",
+        "src/shared/channelPerfPolicy.test.ts",
+        "src/shared/sessionScopedRegistry.test.ts",
+        "src/main/system/managedRuntime.test.ts",
+        "src/main/util/ipcSend.test.ts",
+        "src/main/remote/remoteService.perfGuard.test.ts",
+        "src/main/system/perfLogAnalysis.test.ts",
+        "mobile/src/store/remoteStore.volatileLru.test.ts",
+        "test/perf/perfArchitectureInvariants.test.ts",
+        "test/perf/envelope.test.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/arch-hub-guard.mjs",
+        "scripts/check-deps.mjs",
+        "scripts/health-report.mjs"
+      ],
+      "owner": [
+        "src/shared/engineEventPerfPolicy.ts",
+        "src/shared/remoteEventContracts.ts",
+        "src/shared/channelPerfPolicy.ts",
+        "src/shared/sessionScopedRegistry.ts",
+        "src/shared/domain/session.ts",
+        "src/main/system/managedRuntime.ts",
+        "src/main/util/ipcSend.ts",
+        "src/main/remote/remotePerfGuard.ts",
+        "src/main/system/perfLogAnalysis.ts",
+        "mobile/src/store/volatileSessionLru.ts",
+        "src/renderer/src/store/chatStoreTypes.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/perf-hygiene-baseline.json",
+        "scripts/perf-hygiene-exemptions.json",
+        "scripts/perf-envelope-baseline.json",
+        "test/perf/perfArchitectureInvariants.test.ts",
+        "test/perf/envelope.test.ts",
+        "scripts/health-report.mjs"
+      ]
+    },
+    "787": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/changeTracker.historicalRecovery.test.ts",
+        "src/main/engine/fileMutationRisk.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/changeTrackerHistorical.ts",
+        "src/main/engine/changeTrackerAttribution.ts",
+        "src/main/engine/changeTrackerTurnScan.ts",
+        "src/main/engine/changeTrackerList.ts",
+        "src/main/engine/changeTrackerUndo.ts",
+        "src/main/engine/changeTrackerAbsorb.ts",
+        "src/main/engine/changeTrackerLedgerCodec.ts",
+        "src/main/engine/changeTrackerTypes.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/main/engine/fileMutationRisk.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/engine/session/sessionCoordinatorAssembly.ts"
+      ]
+    },
+    "788": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionActivity.test.ts",
+        "src/renderer/src/store/desktopEventProjector.sidechat.test.ts",
+        "src/main/engine/SessionManager.artifacts.test.ts"
+      ],
+      "owner": [
+        "src/shared/sessionActivity.ts",
+        "src/renderer/src/hooks/useSessionActivity.ts",
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/renderer/src/store/chatStoreManageActions.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/app/sessionLifecycle.ts"
+      ]
+    },
+    "789": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SwarmRail.test.tsx",
+        "mobile/src/components/SwarmPill.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SwarmRail.tsx",
+        "mobile/src/components/SwarmPill.tsx"
+      ]
+    },
+    "790": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SideChatPanel.layout.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SideChatPanel.tsx",
+        "src/renderer/src/components/chatColumnLayout.ts"
+      ]
+    },
+    "791": {
       "kind": "invariant",
       "verify": [
         "src/shared/turnSlice.test.ts",

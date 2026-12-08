@@ -2,25 +2,20 @@
 /**
  * CyberSlots 硬件性能诊断扫描器（skill: perf-diagnostics）
  *
- * 只读汇总三类数据，回答「CPU/内存高的时候，到底是谁在吃」：
+ * 只读融合三端 JSONL 与诊断报告，输出六板块性能证据：
+ *   1. 整机高负载与进程归属（system.device / system.diag / diag-*.json）
+ *   2. 主进程 Event Loop、V8、应用进程画像与渲染崩溃
+ *   3. 慢 IPC/RPC、快照、冷加载、算价及复发签名
+ *   4. 桌面与手机卡顿、重水合和常驻抖动
+ *   5. ±2 分钟事故时间线与证据等级
+ *   6. 数据窗口、坏行与盲区自陈
  *
- *   1. 告警事件流 —— `main-*.jsonl` 中 scope ∈ {system.device, system.diag}
- *      · system.device `Device overload detected` / `Device overload recovered`
- *        成对配对 → 每次高负载的持续时长、触发阈值、峰值读数
- *      · system.diag  `high load diagnosis captured` → 归属结论与报告文件路径
- *   2. 诊断报告 —— `logs/diagnostics/diag-<ISO>.json`（全量明细）
- *      → 归因分布 + Top 外部占用者聚合（跨报告按名字归并，看谁反复出现）
- *   3. `--live` —— 现场直接跑一次同款 PowerShell 两次采样 + 归属判定
- *      （复用主进程真源 `src/main/system/processDiagnosis.ts`，esbuild 打包执行），
- *      不必等阈值被越过。**只读**，不写任何文件。
- *
- * 只读保证：本脚本只 `readdirSync` / `readFileSync` / 跑 PowerShell 枚举进程，
- * 不写任何文件、不改任何状态（`--live` 的临时 bundle 写在 os.tmpdir 下并自清）。
+ * `--live` 复用主进程同源逻辑，Windows 走 Win32_Process、macOS 走 ps、
+ * Linux 走原生 /proc。只读业务目录；临时 esbuild bundle 写在 os.tmpdir 并自清。
  *
  * 已知盲区（汇报时如实告知）：
  *   · 主进程日志仅保留 14 天（logger.sweepOldShards 自动清理，可在存储设置改）
- *   · 诊断报告只在**越过阈值**时生成，且带 10 分钟节流 + 单飞 —— 阈值不越就没有
- *   · 归属判定仅 Windows（Get-CimInstance Win32_Process 提供父子关系）
+ *   · 诊断报告有节流与单飞；外部 live 不猜 Electron 内部角色
  *   · **不采集命令行**（引擎 CLI 的 argv 可能带 API Key/Token），故看不到启动参数，
  *     只能靠进程树与名字归因
  *
@@ -58,6 +53,12 @@ const asJson = args.includes('--json');
 const live = args.includes('--live');
 const selftest = args.includes('--selftest');
 const maxSamples = Math.max(1, Number(argValue('--samples') ?? 3));
+const stream = argValue('--stream');
+const since = argValue('--since');
+const sessionId = argValue('--session');
+const appOnly = args.includes('--app-only');
+const topN = Math.max(1, Math.min(100, Number(argValue('--top') ?? 10)));
+if (stream && !['main', 'renderer', 'mobile'].includes(stream)) fail('--stream 仅支持 main|renderer|mobile');
 
 function fail(msg) {
   process.stderr.write('[scan] ' + msg + '\n');
@@ -217,6 +218,77 @@ function collectReports(diagDir, windowDays) {
     out.push({ name, path: join(diagDir, name), txt: join(diagDir, name.replace(/\.json$/, '.txt')), at });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function collectPerfLogFiles(logsDir, windowDays, streamName) {
+  const cutoff = localDateStr(-windowDays);
+  const out = [];
+  let entries;
+  try {
+    entries = readdirSync(logsDir);
+  } catch {
+    return null;
+  }
+  for (const name of entries) {
+    const match = new RegExp(`^${streamName}-(\\d{4}-\\d{2}-\\d{2})\\.jsonl$`).exec(name);
+    if (!match) continue;
+    if (windowDays !== Infinity && match[1] < cutoff) continue;
+    out.push({ name, path: join(logsDir, name), date: match[1], stream: streamName });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function parseSinceMs(value) {
+  if (!value) return null;
+  const match = /^(\d+(?:\.\d+)?)([smhd])$/u.exec(value.trim());
+  if (!match) fail('--since 仅支持如 30m / 2h / 24h / 7d');
+  const scale = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2]];
+  return Number(match[1]) * scale;
+}
+
+async function readFullStackEntries(dataDir, options, mod) {
+  const streams = options.stream ? [options.stream] : ['main', 'renderer', 'mobile'];
+  const entries = [];
+  const coverage = [];
+  const sinceMs = parseSinceMs(options.since);
+  const sinceAt = sinceMs === null ? null : Date.now() - sinceMs;
+  for (const streamName of streams) {
+    const files = collectPerfLogFiles(join(dataDir, 'logs'), options.days, streamName) ?? [];
+    const streamCoverage = { stream: streamName, files: files.map((file) => file.name), firstAt: null, lastAt: null, eventCount: 0, badLines: 0 };
+    for (const file of files) {
+      let text;
+      try {
+        text = readFileSync(file.path, 'utf8');
+      } catch {
+        streamCoverage.badLines += 1;
+        continue;
+      }
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue;
+        const entry = mod.parsePerfLogLine(line);
+        if (!entry) {
+          streamCoverage.badLines += 1;
+          continue;
+        }
+        if (sinceAt !== null && Date.parse(entry.ts) < sinceAt) continue;
+        streamCoverage.firstAt ??= entry.ts;
+        streamCoverage.lastAt = entry.ts;
+        streamCoverage.eventCount += 1;
+        entries.push(entry);
+      }
+    }
+    coverage.push(streamCoverage);
+  }
+  const analysis = mod.analyzePerfEvents(entries, { sessionId: options.sessionId, appOnly: options.appOnly, top: options.top });
+  return {
+    ...analysis,
+    dataCoverage: {
+      streams: coverage,
+      badLines: coverage.reduce((sum, item) => sum + item.badLines, 0),
+      filters: { stream: options.stream ?? 'all', since: options.since ?? null, session: options.sessionId ?? null, appOnly: options.appOnly },
+      blindSpots: coverage.filter((item) => item.files.length === 0 || item.eventCount === 0).map((item) => `${item.stream}: no matching log events`),
+    },
+  };
 }
 
 // ------------------------------------------------------------ 小工具
@@ -382,6 +454,7 @@ function analyze(dataDir, windowDays) {
       memoryPercent: Number(j?.memoryPercent ?? 0),
       thresholdPercent: j?.thresholdPercent ?? null,
       hasIdle: ext.some((p) => /idle/i.test(String(p?.name ?? ''))),
+      ...(j?.roleSummary ? { roleSummary: j.roleSummary } : {}),
       app: { count: Number(j?.app?.count ?? 0), cpu: Number(j?.app?.cpuPercent ?? 0), mem: Number(j?.app?.memoryBytes ?? 0) },
       external: {
         count: Number(j?.external?.count ?? 0),
@@ -524,7 +597,38 @@ function printHuman(a, opts) {
   out.write('              桌面标题栏 ⚡ 胶囊 / 手机端延迟左侧胶囊 → 点击看实时读数与阈值\n');
   out.write('  阈值配置   : 设置 → 通用 → 硬件高负载提醒\n');
 
-  out.write('\n盲区：日志默认保留 14 天；报告只在越阈值时生成且带 10 分钟节流；归属判定仅 Windows；不采集命令行。\n');
+  out.write('\n盲区：日志默认保留 14 天；报告有节流；不采集命令行；外部 live 不猜 Electron 内部角色。\n');
+}
+
+function printFullStack(full, hardware) {
+  const out = process.stdout;
+  out.write('\n── 2. 主进程健康与崩溃 ──\n');
+  out.write(`  Event Loop max ${full.mainHealth.eventLoopMaxMs}ms / p95 max ${full.mainHealth.eventLoopP95MaxMs}ms · heap 峰值 ${full.mainHealth.heapUsedPeakMb}MiB · large object 峰值 ${full.mainHealth.largeObjectPeakMb}MiB · 进程峰值 ${full.mainHealth.processCountPeak}\n`);
+  out.write(`  heap 变化 ${full.mainHealth.heapDeltaMb}MiB · 斜率 ${full.mainHealth.heapSlopeMbPerHour ?? 'n/a'} MiB/h · renderer 崩溃/无响应 ${full.mainHealth.crashCount}\n`);
+  const role = hardware.parsedReports.at(-1)?.roleSummary;
+  if (role) out.write(`  应用内精确角色：主 ${role.main.count} / 渲染 ${role.renderer.count} / GPU ${role.gpu.count} / Utility ${role.utility.count} / 其他子进程 ${role.childProcesses.count}\n`);
+  else out.write('  无应用内 roleSummary；不根据进程名猜 Electron 内部角色。\n');
+
+  out.write('\n── 3. 热路径慢操作与复发签名 TOP ──\n');
+  out.write(`  慢/大快照 ${full.hotPaths.snapshots.slowLargeCount} · 常驻升高 ${full.hotPaths.snapshots.residentElevatedCount} · 最大 ${(full.hotPaths.snapshots.maxBytes / 1048576).toFixed(1)}MiB · stringify max ${full.hotPaths.snapshots.maxStringifyMs}ms · write max ${full.hotPaths.snapshots.maxWriteMs}ms\n`);
+  out.write(`  慢 IPC ${full.hotPaths.ipcTop.count} · 慢 RPC/背压 ${full.hotPaths.rpcTop.count} · 慢冷加载 ${full.hotPaths.coldLoads.count} · 慢算价 ${full.hotPaths.pricing.count}\n`);
+  for (const item of full.hotPaths.recurrent) out.write(`  ${item.count}× ${item.signature} · p50/p95/max ${item.p50}/${item.p95}/${item.max}ms · ${item.scenario}\n`);
+  if (full.unmappedSignatures.length > 0) {
+    out.write('  未映射性能签名（需补入静态规则、元不变量或包络场景）:\n');
+    for (const item of full.unmappedSignatures) out.write(`  ${item.count}× ${item.signature} · ${item.firstAt ?? 'n/a'} → ${item.lastAt ?? 'n/a'}\n`);
+  }
+
+  out.write('\n── 4. 渲染层与移动端卡顿 ──\n');
+  out.write(`  renderer jank ${full.rendererMobile.renderer.jankCount} · switch slow ${full.rendererMobile.renderer.sessionSwitchSlowCount} · projector storm ${full.rendererMobile.renderer.projectorStormCount} · resident thrash ${full.rendererMobile.renderer.residentThrashCount} · rehydrate ${full.rendererMobile.renderer.rehydrateCount}\n`);
+  out.write(`  mobile refreshAll ${full.rendererMobile.mobile.refreshAllWarnCount} · switch slow ${full.rendererMobile.mobile.sessionSwitchSlowCount} · boot ${full.rendererMobile.mobile.bootEventCount}\n`);
+
+  out.write('\n── 5. 事故因果关联时间线（±2 分钟）──\n');
+  if (full.incidents.length === 0) out.write('  无可关联异常事件。\n');
+  for (const incident of full.incidents.slice(-10)) out.write(`  ${fmtTs(incident.startAt)} → ${fmtTs(incident.endAt)} [${incident.evidenceLevel}] ${incident.labels.join(', ')} · ${incident.eventCount} events${incident.sessionIds.length ? ` · ${incident.sessionIds.join(',')}` : ''}\n    ${incident.evidence.join('；')}${incident.guidance.length ? `\n    ${incident.guidance.join('；')}` : ''}\n`);
+
+  out.write('\n── 6. 数据窗口与盲区自陈 ──\n');
+  for (const stream of full.dataCoverage.streams) out.write(`  ${stream.stream}: ${stream.files.length} files / ${stream.eventCount} events / ${stream.badLines} bad · ${stream.firstAt ?? 'n/a'} → ${stream.lastAt ?? 'n/a'}\n`);
+  out.write(`  总坏行 ${full.dataCoverage.badLines}；盲区：${full.dataCoverage.blindSpots.join('；') || '无'}\n`);
 }
 
 // ------------------------------------------------------------ --live 现场诊断
@@ -538,6 +642,28 @@ function snapshotProcesses() {
     windowsHide: true,
   });
   return out;
+}
+
+async function snapshotLiveProcesses(mod) {
+  if (process.platform === 'linux') {
+    const rows = await mod.captureLinuxProcessSnapshot();
+    if (!rows) throw new Error('Linux /proc sampling failed or returned no readable processes');
+    return rows;
+  }
+  if (process.platform === 'darwin') {
+    const stdout = execFileSync('/bin/ps', ['-ax', '-ww', '-o', 'pid=', '-o', 'ppid=', '-o', 'rss=', '-o', 'time=', '-o', 'comm='], {
+      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 15_000,
+    });
+    const rows = mod.parseDarwinPsRows(stdout);
+    if (!rows.length) throw new Error('macOS ps sampling returned no processes');
+    return rows;
+  }
+  if (process.platform === 'win32') {
+    const rows = mod.parseProcRows(JSON.parse(snapshotProcesses()));
+    if (!rows.length) throw new Error('Win32_Process sampling returned no processes');
+    return rows;
+  }
+  throw new Error(`unsupported platform: ${process.platform}`);
 }
 
 /**
@@ -554,15 +680,20 @@ async function bundleLiveEntry() {
   try {
     ({ build } = await import('esbuild'));
   } catch {
-    // 非仓库 cwd 时从仓库根解析（esbuild 是 vitest 的传递依赖）。
     const { createRequire } = await import('node:module');
     const req = createRequire(join(ROOT, 'package.json'));
     ({ build } = await import(pathToFileURL(req.resolve('esbuild')).href));
   }
   const tmp = mkdtempSync(join(tmpdir(), 'cs-perf-live-'));
   const outfile = join(tmp, 'live.mjs');
+  const sources = [
+    'export * from "./src/main/system/processDiagnosis.ts";',
+    'export * from "./src/main/system/perfLogAnalysis.ts";',
+    'export * from "./src/main/system/diagnostics.ts";',
+    'export * from "./src/shared/perfBudgets.ts";',
+  ].join('\n');
   await build({
-    entryPoints: [join(ROOT, 'src', 'main', 'system', 'processDiagnosis.ts')],
+    stdin: { contents: sources, resolveDir: ROOT, sourcefile: 'perf-diagnostics-entry.ts', loader: 'ts' },
     bundle: true,
     format: 'esm',
     platform: 'node',
@@ -570,83 +701,96 @@ async function bundleLiveEntry() {
     tsconfig: join(ROOT, 'tsconfig.node.json'),
     outfile,
     external: ['node:*'],
+    plugins: [{
+      name: 'electron-stub',
+      setup(builder) {
+        builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'perf-stub' }));
+        builder.onLoad({ filter: /.*/, namespace: 'perf-stub' }, () => ({
+          contents: 'export const app = { getAppMetrics: () => [], getPath: () => { throw new Error("Electron app unavailable in read-only CLI"); } };',
+          loader: 'js',
+        }));
+      },
+    }],
     logLevel: 'warning',
   });
   return { mod: await import(pathToFileURL(outfile).href), tmp };
 }
 
 async function runLive() {
-  if (process.platform !== 'win32') fail('--live 仅支持 Windows（归属判定依赖 Win32_Process 父子关系）');
-
   let bundled;
   try {
     bundled = await bundleLiveEntry();
   } catch (err) {
     fail('打包归属逻辑失败（需要仓库内 esbuild，可在仓库根目录执行）: ' + (err?.message ?? err));
   }
-  const { attributeByTree, buildDiagnosisReport, detectAppRoot, diffUsage, parseProcRows, summarizeDiagnosis } = bundled.mod;
-
-  const before = parseProcRows(JSON.parse(snapshotProcesses()));
-  const startedAt = Date.now();
-  await new Promise((r) => setTimeout(r, SAMPLE_WINDOW_MS));
-  const after = parseProcRows(JSON.parse(snapshotProcesses()));
-  const elapsedMs = Date.now() - startedAt;
-
-  const coreCount = cpus().length;
-  const usage = diffUsage(before, after, elapsedMs, coreCount);
-
-  // 归属根：优先锚到**桌面应用主进程**（用户问的是「是不是本程序」）；
-  // 没找到（应用没在跑）则退回本进程树，并如实说明口径。
-  const appRoot = detectAppRoot(after);
-  const rootPid = appRoot ? appRoot.pid : process.pid;
-  const { ours } = attributeByTree(after, rootPid);
-  const oursPids = new Set(ours.map((r) => r.pid));
-  // `diffUsage` 的输出**已是整机占比**（8 核里吃满 1 核 = 12.5%，见其单测），
-  // 故各进程之和直接就是整机 CPU%，**不得再除以核数**（再除一次是双重归一化：
-  // 实测 14.4% 被压成 1.8%，随后份额算出「本程序侧占 628% CPU」这种荒谬值）。
-  const totalBusy = usage.reduce((s, u) => s + u.cpuPercent, 0);
-  const cpuPercent = Math.round(totalBusy * 10) / 10;
-
-  // 内存取系统级读数（与主进程 deviceMonitor 同口径）。
-  const totalBytes = totalmem();
-  let freeBytes = totalBytes;
   try {
-    const os = await import('node:os');
-    freeBytes = os.freemem();
-  } catch {
-    /* 保持保守估计 */
+    const { attributeByTree, buildDiagnosisReport, buildTopologyProcessGroups, detectAppRoot, diffUsage, summarizeDiagnosis } = bundled.mod;
+    let before;
+    try {
+      before = await snapshotLiveProcesses(bundled.mod);
+    } catch (err) {
+      process.stdout.write(JSON.stringify({ live: true, inconclusive: true, reason: String(err?.message ?? err) }, null, 2) + '\n');
+      return;
+    }
+    const startedAt = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, SAMPLE_WINDOW_MS));
+    let after;
+    try {
+      after = await snapshotLiveProcesses(bundled.mod);
+    } catch (err) {
+      process.stdout.write(JSON.stringify({ live: true, inconclusive: true, reason: String(err?.message ?? err) }, null, 2) + '\n');
+      return;
+    }
+    const elapsedMs = Date.now() - startedAt;
+    const coreCount = cpus().length;
+    const usage = diffUsage(before, after, elapsedMs, coreCount);
+    const appRoot = detectAppRoot(after);
+    const rootPid = appRoot?.pid ?? process.pid;
+    const { ours } = attributeByTree(after, rootPid);
+    const oursPids = new Set(ours.map((row) => row.pid));
+    const totalBusy = usage.reduce((sum, row) => sum + row.cpuPercent, 0);
+    const cpuPercent = Math.round(totalBusy * 10) / 10;
+    const totalBytes = totalmem();
+    const { freemem } = await import('node:os');
+    const freeBytes = freemem();
+    const memoryPercent = Math.round(((totalBytes - freeBytes) / totalBytes) * 1000) / 10;
+    const report = buildDiagnosisReport({
+      rootPid,
+      cores: coreCount,
+      totalMemoryBytes: totalBytes,
+      cpuPercent,
+      memoryPercent,
+      thresholdPercent: 0,
+      appUsage: appRoot ? usage.filter((row) => oursPids.has(row.pid)) : [],
+      externalUsage: appRoot ? usage.filter((row) => !oursPids.has(row.pid)) : usage,
+      at: Date.now(),
+    });
+    const attribution = {
+      status: appRoot ? 'app-root' : 'inconclusive',
+      platform: process.platform,
+      roleSource: 'tree-topology',
+      electronInternalRoles: 'not-inferred',
+    };
+    if (!appRoot) {
+      report.verdict = 'inconclusive';
+      report.reason = '未能确认 CyberSlots 主进程根；只展示进程树与可执行名分组，不判定应用内部角色或主因。';
+    }
+    const processGrouping = buildTopologyProcessGroups(after, rootPid);
+    if (asJson) {
+      process.stdout.write(JSON.stringify({ live: true, elapsedMs, report, attribution, processGrouping }, null, 2) + '\n');
+      return;
+    }
+    process.stdout.write('\nCyberSlots 现场诊断（--live，未写业务文件）\n');
+    process.stdout.write(`平台 ${process.platform} · 采样窗口 ${(elapsedMs / 1000).toFixed(1)}s · ${coreCount} 逻辑核 · 整机 CPU ${cpuPercent.toFixed(1)}% / 内存 ${memoryPercent.toFixed(1)}%\n`);
+    process.stdout.write(appRoot
+      ? `归属根：${appRoot.name}#${appRoot.pid}（可验证的应用主进程拓扑）\n\n`
+      : '归属：inconclusive（未确认应用主进程根；不猜 Electron 内部角色）\n\n');
+    process.stdout.write(summarizeDiagnosis(report, 8) + '\n');
+    process.stdout.write(`\n进程树分组：根 ${processGrouping.root.length} / 同名应用子进程 ${processGrouping.sameApplicationName.length} / 异名后代 ${processGrouping.otherDescendants.length} / 外部 ${processGrouping.external.length}\n`);
+    process.stdout.write('不采集命令行；外部 live 仅按进程树与可执行名分组，不按名字猜渲染/GPU/Utility。\n');
+  } finally {
+    rmSync(bundled.tmp, { recursive: true, force: true });
   }
-  const memoryPercent = Math.round(((totalBytes - freeBytes) / totalBytes) * 1000) / 10;
-
-  const report = buildDiagnosisReport({
-    rootPid,
-    cores: coreCount,
-    totalMemoryBytes: totalBytes,
-    cpuPercent,
-    memoryPercent,
-    thresholdPercent: 0, // 现场模式没有阈值语义，占位 0
-    appUsage: usage.filter((u) => oursPids.has(u.pid)),
-    externalUsage: usage.filter((u) => !oursPids.has(u.pid)),
-    at: Date.now(),
-  });
-
-  rmSync(bundled.tmp, { recursive: true, force: true });
-
-  if (asJson) {
-    process.stdout.write(JSON.stringify({ live: true, elapsedMs, report }, null, 2) + '\n');
-    return;
-  }
-  process.stdout.write('\nCyberSlots 现场诊断（--live，未写任何文件）\n');
-  process.stdout.write('采样窗口 ' + (elapsedMs / 1000).toFixed(1) + 's · ' + coreCount + ' 逻辑核 · 整机 CPU ' +
-    cpuPercent.toFixed(1) + '% / 内存 ' + memoryPercent.toFixed(1) + '%\n');
-  process.stdout.write(
-    appRoot
-      ? '归属根：CyberSlots.exe#' + appRoot.pid + '（桌面应用主进程，含渲染/GPU/引擎 CLI/终端子进程）\n\n'
-      : '归属根：本进程#' + process.pid + '（未检测到运行中的 CyberSlots.exe —— 下面只统计本进程树）\n\n',
-  );
-  process.stdout.write(summarizeDiagnosis(report, 8) + '\n');
-  process.stdout.write('\n判定说明：份额 ≥50% 判 app-dominated；两侧样本都不显著才判 inconclusive。\n');
-  process.stdout.write('本命令不采集命令行（凭据安全红线），只看进程树与名字。\n');
 }
 
 // ------------------------------------------------------------ --selftest 可失败性自检
@@ -655,12 +799,34 @@ async function runLive() {
 async function checkLiveEntryBundles() {
   try {
     const { mod, tmp } = await bundleLiveEntry();
-    const needed = ['attributeByTree', 'buildDiagnosisReport', 'detectAppRoot', 'diffUsage', 'parseProcRows', 'summarizeDiagnosis'];
-    const missing = needed.filter((k) => typeof mod[k] !== 'function');
+    const needed = [
+      'attributeByTree', 'buildDiagnosisReport', 'buildTopologyProcessGroups', 'detectAppRoot', 'diffUsage', 'summarizeDiagnosis',
+      'parseProcRows', 'parseDarwinPsRows', 'captureLinuxProcessSnapshot', 'parsePerfLogLine', 'analyzePerfEvents',
+    ];
+    const missing = needed.filter((key) => typeof mod[key] !== 'function');
+    if (missing.length) {
+      rmSync(tmp, { recursive: true, force: true });
+      return { ok: false, label: '--live 打包源模块缺少导出: ' + missing.join(', ') };
+    }
+    const requiredOps = ['main.eventLoopLag', 'main.largeObject', 'renderer.longtask', 'store.coldLoad', 'mobile.sessionSwitch'];
+    const missingOps = requiredOps.filter((op) => !mod.PERF_OP_NAMES.includes(op));
+    const fixtureText = readFileSync(join(ROOT, 'test', 'fixtures', 'perf', '2026-12-07-deidentified.jsonl'), 'utf8');
+    const fixtureEntries = fixtureText.split(/\r?\n/u).filter(Boolean).map((line) => mod.parsePerfLogLine(line));
+    const analysis = mod.analyzePerfEvents(fixtureEntries, { top: 10 });
+    const fixtureOk = analysis.hotPaths.snapshots.slowLargeCount === 97 && analysis.hotPaths.snapshots.residentElevatedCount === 58 &&
+      analysis.hotPaths.snapshots.maxWriteMs >= 1299 && analysis.hotPaths.snapshots.maxStringifyMs >= 759.4 &&
+      analysis.incidents.some((incident) => incident.labels.includes('main-thread-block'));
+    const root = mod.detectAppRoot([
+      { pid: 50, ppid: 1, name: 'bash', workingSetBytes: 1, cpuTime100ns: 0 },
+      { pid: 200, ppid: 50, name: '/tmp/.mount_x/cyberslots (deleted)', workingSetBytes: 9000, cpuTime100ns: 0 },
+      { pid: 201, ppid: 200, name: 'CyberSlots Helper (Renderer)', workingSetBytes: 1000, cpuTime100ns: 0 },
+    ]);
+    const orphanRoot = mod.detectAppRoot([{ pid: 201, ppid: 200, name: 'cyberslots', workingSetBytes: 1000, cpuTime100ns: 0 }]);
     rmSync(tmp, { recursive: true, force: true });
-    return missing.length === 0
-      ? { ok: true, label: '--live 打包源模块可编译且 6 个导出齐全（源模块受 typecheck 覆盖，此处再验打包路径）' }
-      : { ok: false, label: '--live 打包源模块缺少导出: ' + missing.join(', ') };
+    const ok = missingOps.length === 0 && fixtureOk && root?.pid === 200 && orphanRoot === null;
+    return ok
+      ? { ok: true, label: '打包导出/op 对齐 + 12-07 夹具 97/58 与耗时阶段 + AppImage/多实例/fail-closed 全部通过' }
+      : { ok: false, label: `打包自检失败：missingOps=${missingOps.join(',')} fixtureOk=${fixtureOk} root=${root?.pid} orphan=${orphanRoot}` };
   } catch (err) {
     return { ok: false, label: '--live 打包源模块失败: ' + (err?.message ?? err) };
   }
@@ -856,10 +1022,29 @@ async function runSelftest() {
     'win32 平台解析 %APPDATA%/CyberSlots',
   );
 
-  // `--live` 的打包入口**不在任何 tsconfig 的 include 里**（tsconfig.node 只收
-  // src/main|preload|shared），所以路径写错、导入改名都不会被 typecheck 拦住，
-  // 只会在用户真跑 --live 时才炸。这里补一道编译期守卫：能打包才算通过。
-  // esbuild 缺失（skill 被拷到仓库外）时如实报「跳过」，不伪装成通过。
+  writeFileSync(join(logsDir, 'renderer-' + day + '.jsonl'), JSON.stringify({ ts: day + 'T13:00:30.000+08:00', level: 'warn', scope: 'perf.renderer', msg: 'renderer jank', data: { maxTaskMs: 230 } }) + '\n');
+  writeFileSync(join(logsDir, 'mobile-' + day + '.jsonl'), JSON.stringify({ ts: day + 'T13:01:00.000+08:00', level: 'warn', scope: 'perf.mobile', msg: 'session switch slow', data: { switchMs: 1600 } }) + '\nnot-json\n');
+  writeFileSync(
+    join(logsDir, 'main-' + day + '.jsonl'),
+    readFileSync(join(logsDir, 'main-' + day + '.jsonl'), 'utf8') +
+      JSON.stringify({ ts: day + 'T13:02:00.000+08:00', level: 'warn', scope: 'perf.store', msg: 'future degradation signature', data: { sessionId: 's1', ms: 20 } }) + '\n',
+  );
+  const fullBundle = await bundleLiveEntry();
+  const full = await readFullStackEntries(tmp, { days: 14, top: 5 }, fullBundle.mod);
+  rmSync(fullBundle.tmp, { recursive: true, force: true });
+  runCheck(() => full.dataCoverage.streams.length === 3 && full.rendererMobile.renderer.jankCount === 1 && full.rendererMobile.mobile.sessionSwitchSlowCount === 1, '三日志流聚合与六板块新增字段齐全');
+  runCheck(() => full.incidents.some((incident) => incident.labels.includes('renderer-jank') && ['high', 'medium', 'low'].includes(incident.evidenceLevel)), '±2 分钟时间线包含证据等级');
+  runCheck(() => full.dataCoverage.badLines === 1 && full.dataCoverage.streams.every((stream) => Array.isArray(stream.files)), '数据覆盖范围与坏行自陈');
+  runCheck(
+    () => full.unmappedSignatures.length === 1 && full.unmappedSignatures[0].signature === 'perf.store:future degradation signature' && full.unmappedSignatures[0].scenario === 'unmapped',
+    `未映射性能签名显式进入 unmappedSignatures（不再静默回落时间线）：${JSON.stringify(full.unmappedSignatures)}`,
+  );
+  runCheck(
+    () => ['mainHealth', 'hotPaths', 'rendererMobile', 'incidents', 'dataCoverage'].every((key) => key in full),
+    '旧全栈顶层键保持兼容，unmappedSignatures 只做增量',
+  );
+
+  // `--live` 的打包入口同时校验分析模块、预算 op 和真实日志形态夹具。
   const bundleCheck = await checkLiveEntryBundles();
   runCheck(bundleCheck.ok, bundleCheck.label);
 
@@ -888,23 +1073,43 @@ if (selftest) {
     fail('数据目录下没有 logs 子目录: ' + join(dataDir, 'logs') + ' —— 用 --dir <数据目录> 显式指定');
   }
   const result = analyze(dataDir, days);
-  if (asJson) {
-    process.stdout.write(JSON.stringify({
-      dataDir: result.dataDir,
-      days: all ? 'all' : days,
-      logFiles: result.logFiles.map((f) => f.name),
-      reports: result.reports.map((r) => r.name),
-      alerts: result.alerts,
-      unfinishedAlert: result.unfinishedAlert,
-      thresholdHistory: result.thresholdHistory,
-      diagEvents: result.diagEvents,
-      verdictTally: result.verdictTally,
-      reportsParsed: result.parsedReports,
-      topExternal: result.topExternal,
-      sampleFailures: result.sampleFailures,
-      badLines: result.badLines,
-    }, null, 2) + '\n');
-  } else {
-    printHuman(result, { days, all, samples: maxSamples });
+  let fullBundled;
+  try {
+    fullBundled = await bundleLiveEntry();
+  } catch (err) {
+    process.stderr.write('[scan] 全栈分析不可用，降级为硬件板块：' + (err?.message ?? err) + '\n');
+  }
+  try {
+    const full = fullBundled ? await readFullStackEntries(dataDir, { days, since, stream, sessionId, appOnly, top: topN }, fullBundled.mod) : null;
+    if (asJson) {
+      process.stdout.write(JSON.stringify({
+        dataDir: result.dataDir,
+        days: all ? 'all' : days,
+        logFiles: result.logFiles.map((f) => f.name),
+        reports: result.reports.map((r) => r.name),
+        alerts: result.alerts,
+        unfinishedAlert: result.unfinishedAlert,
+        thresholdHistory: result.thresholdHistory,
+        diagEvents: result.diagEvents,
+        verdictTally: result.verdictTally,
+        reportsParsed: result.parsedReports,
+        topExternal: result.topExternal,
+        sampleFailures: result.sampleFailures,
+        badLines: result.badLines,
+        ...(full ? {
+          mainHealth: full.mainHealth,
+          hotPaths: full.hotPaths,
+          rendererMobile: full.rendererMobile,
+          incidents: full.incidents,
+          unmappedSignatures: full.unmappedSignatures,
+        } : {}),
+        dataCoverage: full?.dataCoverage ?? { streams: [], badLines: 0, blindSpots: ['full-stack analysis unavailable (esbuild/bundle failure)'] },
+      }, null, 2) + '\n');
+    } else {
+      printHuman(result, { days, all, samples: maxSamples });
+      if (full) printFullStack(full, result);
+    }
+  } finally {
+    if (fullBundled) rmSync(fullBundled.tmp, { recursive: true, force: true });
   }
 }

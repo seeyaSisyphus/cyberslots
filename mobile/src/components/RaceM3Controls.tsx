@@ -9,7 +9,7 @@
  */
 
 import { useState } from 'react';
-import { AlertTriangle, ArrowRight, ArrowUpRight, CopyPlus, Lock, Minus, Plus, Unlock } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, CopyPlus, Lock, Minus, Plus } from 'lucide-react';
 
 import {
   REOPEN_MAX_ROUNDS,
@@ -17,8 +17,6 @@ import {
   type RaceAdoptStrategy,
   type RacePreJudgeMode,
   type RaceRole,
-  type RaceStage,
-  type RaceSteerableRole,
 } from '@shared/race';
 import { RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
 import type { RaceViewModel } from '@shared/raceViewModel';
@@ -50,17 +48,6 @@ const MOBILE_ADOPT_KEY: Record<RaceAdoptStrategy, 'raceAdoptAdoptA' | 'raceAdopt
   preferA: 'raceAdoptPreferA',
   preferB: 'raceAdoptPreferB',
   preferC: 'raceAdoptPreferC',
-};
-
-const STAGE_LABEL_KEY: Record<RaceStage, 'raceStageConfig' | 'raceStagePlanning' | 'raceStageRebuttal' | 'raceStageJudging' | 'raceStageBuilding' | 'raceStageAuditing' | 'raceStageRepairing' | 'raceStageDone'> = {
-  config: 'raceStageConfig',
-  planning: 'raceStagePlanning',
-  rebuttal: 'raceStageRebuttal',
-  judging: 'raceStageJudging',
-  building: 'raceStageBuilding',
-  auditing: 'raceStageAuditing',
-  repairing: 'raceStageRepairing',
-  done: 'raceStageDone',
 };
 
 export function MobileCwdConflictNotice({
@@ -334,57 +321,27 @@ export function MobileMidRacePreJudgeBar({
   );
 }
 
-export const mobileRaceStageLabelKey = (stage: RaceStage) => STAGE_LABEL_KEY[stage] ?? 'raceStageBuilding';
-
-export function MobileHostRaceLockBanner({
-  stage,
-  targetRole,
-  onSteerBuilder,
-  onUnlockOnce,
-}: {
-  stage: RaceStage;
-  targetRole: RaceSteerableRole;
-  onSteerBuilder: () => void;
-  onUnlockOnce: () => void;
-}): JSX.Element {
+export function MobileHostRaceLockBanner({ onUnlockOnce }: { onUnlockOnce: () => void }): JSX.Element {
   const t = useT();
-  const stageLabel = t(STAGE_LABEL_KEY[stage] ?? 'raceStageBuilding');
   return (
     <div
       data-testid="mobile-host-race-lock-banner"
-      className="mx-3 mt-2 flex flex-wrap items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px]"
-      style={{
-        border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
-        background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
-      }}
+      className="mx-3 mt-2 flex items-center gap-1.5 text-[11px] leading-none"
     >
       <Lock size={12} className="shrink-0" style={{ color: 'var(--warn)' }} />
-      <span className="min-w-0 flex-1 leading-snug" style={{ color: 'var(--ink-soft)' }}>
-        {t('raceHostLockBanner', { stage: stageLabel })}
+      <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
+        {t('raceHostLockBanner')}
       </span>
-      <button
-        type="button"
-        onClick={() => {
-          haptics.impact('light');
-          onSteerBuilder();
-        }}
-        className="inline-flex shrink-0 items-center gap-0.5 rounded-lg px-2 py-0.5 text-[11px] font-semibold text-white transition active:scale-95"
-        style={{ background: 'var(--accent)' }}
-      >
-        <span>{targetRole === 'auditor' ? t('raceHostLockGoAuditor') : t('raceHostLockGoBuilder')}</span>
-        <ArrowRight size={10} />
-      </button>
       <button
         type="button"
         onClick={() => {
           haptics.impact('light');
           onUnlockOnce();
         }}
-        className="inline-flex shrink-0 items-center gap-0.5 rounded-lg px-2 py-0.5 text-[11px] transition active:scale-95"
-        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+        className="shrink-0 font-medium underline underline-offset-2 transition active:opacity-60"
+        style={{ color: 'var(--accent)' }}
       >
-        <Unlock size={10} />
-        <span>{t('raceHostLockUnlockOnce')}</span>
+        {t('raceHostLockUnlockOnce')}
       </button>
     </div>
   );

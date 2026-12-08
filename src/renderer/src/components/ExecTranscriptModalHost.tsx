@@ -41,13 +41,15 @@ function isLive(state: WorkflowAgentState | undefined): boolean {
   return state === 'running' || state === 'queued';
 }
 
+const EMPTY_MESSAGES: UnifiedMessage[] = [];
+
 export default function ExecTranscriptModalHost({
   sessionId,
   messages,
   fallbackScope,
 }: {
   sessionId: string;
-  messages: UnifiedMessage[];
+  messages?: UnifiedMessage[];
   fallbackScope?: LayerScope;
 }): JSX.Element | null {
   const t = useT();
@@ -69,9 +71,12 @@ export default function ExecTranscriptModalHost({
       ? swarmSnapshot?.members?.find((m) => m.conversationId === agentId)
       : undefined;
 
+  const storeMessages = useChatStore((s) => (messages ? undefined : s.ui[sessionId]?.messages));
+  const resolvedMessages = messages ?? storeMessages ?? EMPTY_MESSAGES;
+
   const msg = useMemo(
-    () => (msgId ? messages.find((m): m is ToolMsg => m.id === msgId && m.kind === 'tool_call') : undefined),
-    [msgId, messages],
+    () => (msgId ? resolvedMessages.find((m): m is ToolMsg => m.id === msgId && m.kind === 'tool_call') : undefined),
+    [msgId, resolvedMessages],
   );
   const agent = useMemo(
     () => (msg && agentId ? msg.content?.workflow?.phases.flatMap((p) => p.agents).find((a) => a.id === agentId) : undefined),
@@ -130,7 +135,7 @@ export default function ExecTranscriptModalHost({
       (swarmSnapshot.status === 'ok' &&
         Boolean(agentId) &&
         !swarmSnapshot.members?.some((m) => m.conversationId === agentId)));
-  const gone = !!mine && (swarmGone || (kind !== 'swarm' && messages.length > 0 && !msg));
+  const gone = !!mine && (swarmGone || (kind !== 'swarm' && resolvedMessages.length > 0 && !msg));
   useEffect(() => {
     if (gone) useExecTranscriptStore.getState().close();
   }, [gone]);

@@ -12,15 +12,18 @@
  * 全局 settings.panelDefaultWidth，双击把手恢复默认）。
  */
 
-import { memo, useEffect, useRef, useState } from 'react';
-import { ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, CircleAlert, CircleHelp, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
 import { summarizeChanges } from '@shared/changesVisibility';
-import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { isSessionUnreadVisible, resolveSessionActivity } from '@shared/sessionActivity';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import { useChatStore, type ChatState, type TerminalTab } from '../store/chatStore';
 import { useRightDockLayoutStore } from '../store/rightDockLayoutStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
+import { useXAgentStore } from '../store/xagentStore';
 import { useT } from '../i18n';
 import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -79,6 +82,68 @@ interface TabDesc {
   label: string;
   title?: React.ReactNode;
   closable?: boolean;
+  dotClass?: string;
+}
+
+type SidechatTabPhase = 'awaiting' | 'running' | 'error' | 'unread' | 'idle';
+
+function selectSidechatTabSignature(
+  chat: ChatState,
+  sidechatIds: readonly string[],
+  xagentActiveCsv: string,
+): string {
+  if (sidechatIds.length === 0) return '';
+  const xagentActive = xagentActiveCsv ? new Set(xagentActiveCsv.split(',')) : null;
+  const rows = sidechatIds.map((sid) => {
+    const m = chat.sessions.find((x) => x.id === sid);
+    const ui = chat.ui[sid];
+    const bgActive =
+      hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks) ||
+      Boolean(xagentActive?.has(sid));
+    const act = m
+      ? resolveSessionActivity({
+          status: m.status,
+          sending: Boolean(chat.sending[sid]),
+          dispatching: Boolean(chat.dispatching[sid]),
+          undoing: Boolean(chat.undoing[sid]),
+          bgActive,
+          interrupted: Boolean(m.interrupted),
+        })
+      : undefined;
+    const unread = m && act ? isSessionUnreadVisible(m, act) : false;
+    const phase: SidechatTabPhase = act?.isAwaiting
+      ? 'awaiting'
+      : act?.isRunning
+        ? 'running'
+        : act?.isError
+          ? 'error'
+          : unread
+            ? 'unread'
+            : 'idle';
+    return [sid, phase, m?.forkAnchorText ?? ''];
+  });
+  return JSON.stringify(rows);
+}
+
+function parseSidechatTabStates(
+  sig: string,
+): ReadonlyMap<string, { phase: SidechatTabPhase; anchor: string }> {
+  const map = new Map<string, { phase: SidechatTabPhase; anchor: string }>();
+  if (!sig) return map;
+  try {
+    const rows = JSON.parse(sig) as unknown;
+    if (!Array.isArray(rows)) return map;
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const [sid, phase, anchor] = row;
+      if (typeof sid === 'string' && typeof phase === 'string' && typeof anchor === 'string') {
+        map.set(sid, { phase: phase as SidechatTabPhase, anchor });
+      }
+    }
+  } catch {
+    return map;
+  }
+  return map;
 }
 
 const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
@@ -161,6 +226,12 @@ function RightDock({
   const pendingChanges = summarizeChanges(changes).pendingCount;
   // 验收闭环引导标记（§5.6：批注批次转待验收时 changes tab 出计数，不强制自动切 tab）。
   const acceptPending = useWebAcceptStore((s) => (s.batches[sessionId] ?? []).filter((b) => b.pending).length);
+  const sidechatXAgentCsv = useXAgentStore((s) => {
+    if (sidechatIds.length === 0) return '';
+    return sidechatIds.filter((sid) => s.parentSignals[sid]?.active).join(',');
+  });
+  const sidechatTabSig = useChatStore((s) => selectSidechatTabSignature(s, sidechatIds, sidechatXAgentCsv));
+  const sidechatStates = useMemo(() => parseSidechatTabStates(sidechatTabSig), [sidechatTabSig]);
 
   const isPanelTab = activeTab === 'files' || activeTab === 'changes';
 
@@ -299,18 +370,32 @@ function RightDock({
     tabs.push({ id: `${TERM_PREFIX}${tm.id}`, icon: <SquareTerminal size={13} />, label: basename(tm.cwd), title: tm.cwd, closable: true });
   }
   sidechatIds.forEach((sid, i) => {
-    const branchMeta = useChatStore.getState().sessions.find((m) => m.id === sid);
-    const anchor = branchMeta?.forkAnchorText;
+    const tabState = sidechatStates.get(sid);
+    const phase = tabState?.phase ?? 'idle';
+    const anchor = tabState?.anchor;
     const hint = t('sidechatHint');
     const tip: React.ReactNode = anchor
       ? <><div>{hint}</div><div className="mt-1">⑂ {anchor.length > 40 ? anchor.slice(0, 40) + '…' : anchor}</div></>
       : hint;
+    const tabId = `${SIDE_PREFIX}${sid}`;
+    const icon =
+      phase === 'running' ? (
+        <BrandSpinner size={13} className="text-[var(--brand-star)]" />
+      ) : phase === 'awaiting' ? (
+        <CircleHelp size={13} className="animate-pulse text-warn" />
+      ) : phase === 'error' ? (
+        <CircleAlert size={13} className="text-err" />
+      ) : (
+        <MessagesSquare size={13} />
+      );
+    const dotClass = phase === 'unread' && activeTab !== tabId ? 'bg-accent' : undefined;
     tabs.push({
-      id: `${SIDE_PREFIX}${sid}`,
-      icon: <MessagesSquare size={13} />,
+      id: tabId,
+      icon,
       label: sidechatIds.length > 1 ? `${t('sidechatTab')} ${i + 1}` : t('sidechatTab'),
       title: tip,
       closable: true,
+      ...(dotClass ? { dotClass } : {}),
     });
   });
   if (pendingSidechat) {
@@ -426,6 +511,7 @@ function RightDock({
               closing={closingTabs.has(tb.id)}
               icon={tb.icon}
               label={tb.label}
+              dotClass={tb.dotClass}
               title={tb.title}
               onClick={() => onSelectTab(tb.id)}
               onClose={tb.closable ? () => requestCloseTab(tb.id) : undefined}
@@ -476,6 +562,7 @@ function RightDock({
                         >
                           <span className="shrink-0">{tb.icon}</span>
                           <span className={`min-w-0 truncate ${activeTab === tb.id ? 'font-medium' : ''}`}>{tb.label}</span>
+                          {tb.dotClass && <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${tb.dotClass}`} />}
                         </button>
                         </Tip>
                         {tb.closable && (
@@ -608,6 +695,7 @@ function DockTab({
   closing = false,
   icon,
   label,
+  dotClass,
   title,
   onClick,
   onClose,
@@ -616,6 +704,7 @@ function DockTab({
   closing?: boolean;
   icon: React.ReactNode;
   label: string;
+  dotClass?: string;
   title?: React.ReactNode;
   onClick: () => void;
   onClose?: () => void;
@@ -659,6 +748,7 @@ function DockTab({
     >
       {icon}
       <span className="max-w-28 truncate">{label}</span>
+      {dotClass && <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />}
       {onClose && (
         <Tip content={t('closeTab')}>
         <span

@@ -33,7 +33,7 @@ ObjC.import('ApplicationServices');
     ['CGDisplayBounds', ['CGRect', ['uint32']]],
     ['CGWindowListCopyWindowInfo', ['id', ['uint32', 'uint32']]],
     ['CGPointMake', ['CGPoint', ['double', 'double']]],
-    ['CGEventSourceCreate', ['id', ['uint32']]],
+    ['CGEventSourceCreate', ['id', ['int32']]],
     ['CGEventCreateMouseEvent', ['id', ['id', 'uint32', 'CGPoint', 'uint32']]],
     ['CGEventCreateKeyboardEvent', ['id', ['id', 'uint16', 'bool']]],
     ['CGEventCreateScrollWheelEvent2', ['id', ['id', 'uint32', 'uint32', 'int32', 'int32', 'int32']]],
@@ -41,7 +41,9 @@ ObjC.import('ApplicationServices');
     ['CGEventKeyboardSetUnicodeString', ['void', ['id', 'uint64', 'void*']]],
     ['CGEventSetFlags', ['void', ['id', 'uint64']]],
     ['CGEventSetIntegerValueField', ['void', ['id', 'uint32', 'int64']]],
+    ['CGEventSetLocation', ['void', ['id', 'CGPoint']]],
     ['CGEventPost', ['void', ['uint32', 'id']]],
+    ['CGEventPostToPid', ['void', ['int', 'id']]],
   ];
   for (var i = 0; i < defs.length; i++) {
     try {
@@ -56,6 +58,11 @@ var MAX_ELEMENTS = 600;
 var TREE_TIME_BUDGET_SEC = 3.5;
 var SHOT_MAX_DIM = 1568;
 var SHOT_JPEG_QUALITY = 75;
+// CoreGraphics ABI 常量（固定枚举值，避免 JXA 缺少命名常量返回 undefined）：
+var CG_EVENT_SOURCE_PRIVATE = -1; // kCGEventSourceStatePrivate
+var CG_FIELD_TARGET_UNIX_PID = 41; // kCGEventTargetUnixProcessID
+var CG_FIELD_WINDOW_UNDER_MOUSE = 91; // kCGMouseEventWindowUnderMousePointer
+var CG_FIELD_WINDOW_UNDER_MOUSE_HANDLER = 92; // kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent
 
 function ToolError(message) {
   this.name = 'ToolError';
@@ -779,12 +786,72 @@ function activate(params) {
 
 // ------------------------------------------------------------ AX Tree
 
-function resolveElement(eid) {
-  var node = _idMap[String(eid)];
-  if (!node) {
+function resolveEntry(eid) {
+  var entry = _idMap[String(eid)];
+  if (!entry) {
     throw new ToolError('元素 id=' + eid + ' 不存在（tree 结果已过期？请重新 tree）');
   }
-  return node;
+  if (entry && typeof entry === 'object' && 'node' in entry) {
+    return entry;
+  }
+  return { node: entry, pid: 0, windowHandle: 0, title: '' };
+}
+
+function collectWindowHandlesByPid() {
+  var byPid = {};
+  var infoList = $.CGWindowListCopyWindowInfo(
+    $.kCGWindowListOptionAll | $.kCGWindowListExcludeDesktopElements,
+    0
+  );
+  if (!infoList) return byPid;
+  var count = Number(infoList.count);
+  for (var i = 0; i < count; i++) {
+    var dict = infoList.objectAtIndex(i);
+    if (nsNumberFromDict(dict, 'kCGWindowLayer') !== 0) continue;
+    var handle = nsNumberFromDict(dict, 'kCGWindowNumber');
+    var pid = nsNumberFromDict(dict, 'kCGWindowOwnerPID');
+    if (!handle || !pid) continue;
+    var boundsDict = dict.objectForKey($('kCGWindowBounds'));
+    var x = Math.round(nsNumberFromDict(boundsDict, 'X'));
+    var y = Math.round(nsNumberFromDict(boundsDict, 'Y'));
+    var w = Math.round(nsNumberFromDict(boundsDict, 'Width'));
+    var h = Math.round(nsNumberFromDict(boundsDict, 'Height'));
+    if (w < 2 || h < 2) continue;
+    if (!byPid[pid]) byPid[pid] = [];
+    byPid[pid].push({
+      handle: handle,
+      x: x,
+      y: y,
+      w: w,
+      h: h,
+      title: nsStringFromDict(dict, 'kCGWindowName'),
+    });
+  }
+  return byPid;
+}
+
+function matchWindowHandle(cands, axWin, winTitle) {
+  if (!cands || cands.length === 0) return 0;
+  var box = axWindowBbox(axWin);
+  var hits = [];
+  for (var i = 0; i < cands.length; i++) {
+    var c = cands[i];
+    if (
+      Math.abs(c.x - box.x) <= 4 &&
+      Math.abs(c.y - box.y) <= 4 &&
+      Math.abs(c.w - box.w) <= 4 &&
+      Math.abs(c.h - box.h) <= 4
+    ) {
+      hits.push(c);
+    }
+  }
+  if (hits.length === 1) return hits[0].handle;
+  if (hits.length > 1 && winTitle) {
+    for (var j = 0; j < hits.length; j++) {
+      if (hits[j].title === winTitle) return hits[j].handle;
+    }
+  }
+  return hits.length > 0 ? hits[0].handle : 0;
 }
 
 function buildTreeMeta(element, axRole, controlType) {
@@ -812,7 +879,9 @@ function getTree(params) {
   var truncated = false;
   var nextId = 1;
 
-  function visit(node, winTitle, depth) {
+  var winHandlesByPid = collectWindowHandlesByPid();
+
+  function visit(node, winTitle, appPid, winHandle, depth) {
     if (lines.length >= MAX_ELEMENTS || nowSec() > deadline) {
       truncated = true;
       return false;
@@ -830,7 +899,12 @@ function getTree(params) {
           axCopyStr(node, 'AXDescription') ||
           (label === 'Text' ? axCopyStr(node, 'AXValue') : '');
         var eid = nextId++;
-        _idMap[String(eid)] = node;
+        _idMap[String(eid)] = {
+          node: node,
+          pid: appPid,
+          windowHandle: winHandle,
+          title: winTitle,
+        };
         lines.push(
           eid +
             '|' +
@@ -854,7 +928,7 @@ function getTree(params) {
     if (depth < 40) {
       var children = axCopyArray(node, 'AXChildren');
       for (var i = 0; i < children.length; i++) {
-        if (!visit(children[i], winTitle, depth + 1)) return false;
+        if (!visit(children[i], winTitle, appPid, winHandle, depth + 1)) return false;
       }
     }
     return true;
@@ -895,7 +969,8 @@ function getTree(params) {
     for (var w = 0; w < wins.length; w++) {
       if (axCopyBool(wins[w], 'AXMinimized', false)) continue;
       var wTitle = axCopyStr(wins[w], 'AXTitle') || apps[a].name;
-      if (!visit(wins[w], wTitle, 0)) break;
+      var wHandle = matchWindowHandle(winHandlesByPid[apps[a].pid], wins[w], wTitle);
+      if (!visit(wins[w], wTitle, apps[a].pid, wHandle, 0)) break;
     }
   }
 
@@ -911,6 +986,59 @@ function getTree(params) {
 
 // ------------------------------------------------------------ Mouse / Keyboard Injection
 
+function createBgEventSource() {
+  try {
+    var priv = $.CGEventSourceCreate(CG_EVENT_SOURCE_PRIVATE);
+    if (priv) return priv;
+  } catch {
+    /* fallback below */
+  }
+  return $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
+}
+
+function tagWindowTarget(evt, pid, windowHandle) {
+  if (pid > 0) {
+    $.CGEventSetIntegerValueField(evt, CG_FIELD_TARGET_UNIX_PID, pid);
+  }
+  if (windowHandle > 0) {
+    $.CGEventSetIntegerValueField(evt, CG_FIELD_WINDOW_UNDER_MOUSE, windowHandle);
+    $.CGEventSetIntegerValueField(evt, CG_FIELD_WINDOW_UNDER_MOUSE_HANDLER, windowHandle);
+  }
+}
+
+function postEventToPid(pid, evt) {
+  if (typeof $.CGEventPostToPid !== 'function') {
+    throw new ToolError('后台模式：当前 macOS 运行环境缺少 CGEventPostToPid 绑定');
+  }
+  $.CGEventPostToPid(pid, evt);
+}
+
+function quoteWinTitle(title) {
+  return title ? '「' + title + '」' : '(无标题)';
+}
+
+function resolveBgWindowPoint(params) {
+  var win = findWindow({ handle: params.handle });
+  if (win.minimized) {
+    throw new ToolError('后台模式：窗口已最小化，请先 activate 恢复（后台模式只恢复不抢焦点）');
+  }
+  var wx = Number(params.wx);
+  var wy = Number(params.wy);
+  if (!isFinite(wx) || !isFinite(wy)) {
+    throw new ToolError('后台模式：handle 动作需要有效的 wx/wy 坐标');
+  }
+  if (wx < 0 || wy < 0 || wx >= win.w || wy >= win.h) {
+    throw new ToolError('坐标在窗口客户区外');
+  }
+  return {
+    pid: win.pid,
+    handle: win.handle,
+    title: win.title,
+    x: Math.round(win.x + wx),
+    y: Math.round(win.y + wy),
+  };
+}
+
 function postMouseEvent(type, pt, button, clickState) {
   var src = $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
   var evt = $.CGEventCreateMouseEvent(src, type, pt, button);
@@ -919,6 +1047,17 @@ function postMouseEvent(type, pt, button, clickState) {
     $.CGEventSetIntegerValueField(evt, $.kCGMouseEventClickState, clickState);
   }
   $.CGEventPost($.kCGHIDEventTap, evt);
+}
+
+function postMouseEventToPid(pid, windowHandle, type, pt, button, clickState) {
+  var src = createBgEventSource();
+  var evt = $.CGEventCreateMouseEvent(src, type, pt, button);
+  if (!evt) throw new ToolError('创建 CGEvent 后台鼠标事件失败');
+  tagWindowTarget(evt, pid, windowHandle);
+  if (clickState) {
+    $.CGEventSetIntegerValueField(evt, $.kCGMouseEventClickState, clickState);
+  }
+  postEventToPid(pid, evt);
 }
 
 function clickAt(x, y, count, right) {
@@ -934,6 +1073,21 @@ function clickAt(x, y, count, right) {
     sleepSec(0.02);
     postMouseEvent(upType, pt, button, state);
     if (state < count) sleepSec(0.03);
+  }
+}
+
+function clickAtPid(pid, windowHandle, x, y, count, right) {
+  requireAccessibility();
+  var pt = $.CGPointMake(Number(x), Number(y));
+  var downType = right ? $.kCGEventRightMouseDown : $.kCGEventLeftMouseDown;
+  var upType = right ? $.kCGEventRightMouseUp : $.kCGEventLeftMouseUp;
+  var button = right ? $.kCGMouseButtonRight : $.kCGMouseButtonLeft;
+  var clicks = count || 1;
+  for (var state = 1; state <= clicks; state++) {
+    postMouseEventToPid(pid, windowHandle, downType, pt, button, state);
+    sleepSec(0.02);
+    postMouseEventToPid(pid, windowHandle, upType, pt, button, state);
+    if (state < clicks) sleepSec(0.03);
   }
 }
 
@@ -955,13 +1109,11 @@ function click(params, count, right) {
   if (params.id !== undefined && params.id !== null) {
     requireAccessibility();
     var eid = parseInt(params.id, 10);
-    var node = resolveElement(eid);
+    var entry = resolveEntry(eid);
+    var node = entry.node;
     if (!right && count === 1) {
       var acted = tryAxClickAction(node);
       if (acted) return (bg ? 'bg ' : '') + acted + ' id=' + eid;
-    }
-    if (bg) {
-      throw new ToolError('后台模式：元素无可触发动作（macOS 后台坐标投递不支持），请用前台模式或换元素');
     }
     var box = axWindowBbox(node);
     if (box.w < 1 || box.h < 1) {
@@ -969,11 +1121,23 @@ function click(params, count, right) {
     }
     var cx = box.x + Math.floor(box.w / 2);
     var cy = box.y + Math.floor(box.h / 2);
+    if (bg) {
+      if (!(entry.pid > 0)) {
+        throw new ToolError('后台模式：元素 id=' + eid + ' 无所属进程，无法定向投递，请重新 tree 或用前台模式');
+      }
+      clickAtPid(entry.pid, entry.windowHandle || 0, cx, cy, count, right);
+      return 'bg posted ' + label + ' id=' + eid + ' (' + cx + ',' + cy + ')';
+    }
     clickAt(cx, cy, count, right);
     return label + ' id=' + eid + ' (' + cx + ',' + cy + ')';
   }
   if (bg) {
-    throw new ToolError('后台模式：macOS 不支持 handle 坐标投递，请用 tree 元素 id 或前台模式');
+    if (params.handle === undefined || params.handle === null) {
+      throw new ToolError('后台模式：click 需要 id 或 handle+wx,wy（先 tree 或 screenshot(handle) 取图）');
+    }
+    var target = resolveBgWindowPoint(params);
+    clickAtPid(target.pid, target.handle, target.x, target.y, count, right);
+    return 'bg posted ' + label + ' → ' + quoteWinTitle(target.title) + ' (' + target.x + ',' + target.y + ')';
   }
   var x = Math.round(Number(params.x || 0));
   var y = Math.round(Number(params.y || 0));
@@ -993,6 +1157,22 @@ function postKeyCode(vk, flags) {
   $.CGEventPost($.kCGHIDEventTap, down);
   sleepSec(0.015);
   $.CGEventPost($.kCGHIDEventTap, up);
+}
+
+function postKeyCodeToPid(pid, vk, flags) {
+  var src = createBgEventSource();
+  var down = $.CGEventCreateKeyboardEvent(src, vk, true);
+  var up = $.CGEventCreateKeyboardEvent(src, vk, false);
+  if (!down || !up) throw new ToolError('创建 CGEvent 后台键盘事件失败');
+  tagWindowTarget(down, pid, 0);
+  tagWindowTarget(up, pid, 0);
+  if (flags) {
+    $.CGEventSetFlags(down, flags);
+    $.CGEventSetFlags(up, flags);
+  }
+  postEventToPid(pid, down);
+  sleepSec(0.015);
+  postEventToPid(pid, up);
 }
 
 function clonePasteboardItems(pb) {
@@ -1041,47 +1221,65 @@ function restorePasteboard(pb, savedItems, prevStr) {
 }
 
 function postUnicodeText(text) {
+  return postUnicodeTextInternal(text, 0);
+}
+
+function postUnicodeTextToPid(pid, text) {
+  return postUnicodeTextInternal(text, pid);
+}
+
+function postUnicodeTextInternal(text, targetPid) {
   try {
-  var src = $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
-  var tokens = text.split(/(\r\n|\r|\n|\t)/);
-  for (var t = 0; t < tokens.length; t++) {
-    var seg = tokens[t];
-    if (!seg) continue;
-    if (seg === '\r\n' || seg === '\r' || seg === '\n') {
-      postKeyCode(MAC_VK.enter, 0);
-      continue;
-    }
-    if (seg === '\t') {
-      postKeyCode(MAC_VK.tab, 0);
-      continue;
-    }
-    var offset = 0;
-    while (offset < seg.length) {
-      var end = Math.min(seg.length, offset + 20);
-      if (end < seg.length) {
-        var lastCode = seg.charCodeAt(end - 1);
-        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-          end -= 1;
-        }
+    var toPid = targetPid > 0;
+    var src = toPid ? createBgEventSource() : $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
+    var tokens = text.split(/(\r\n|\r|\n|\t)/);
+    for (var t = 0; t < tokens.length; t++) {
+      var seg = tokens[t];
+      if (!seg) continue;
+      if (seg === '\r\n' || seg === '\r' || seg === '\n') {
+        if (toPid) postKeyCodeToPid(targetPid, MAC_VK.enter, 0);
+        else postKeyCode(MAC_VK.enter, 0);
+        continue;
       }
-      if (end <= offset) end = Math.min(seg.length, offset + 2);
-      var slice = seg.slice(offset, end);
-      offset = end;
-      var evt = $.CGEventCreateKeyboardEvent(src, 0, true);
-      var up = $.CGEventCreateKeyboardEvent(src, 0, false);
-      if (!evt || !up) return false;
-      var utf16 = $(slice).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
-      if (!utf16) return false;
-      $.CGEventKeyboardSetUnicodeString(evt, slice.length, utf16.bytes);
-      $.CGEventKeyboardSetUnicodeString(up, slice.length, utf16.bytes);
-      $.CGEventPost($.kCGHIDEventTap, evt);
-      $.CGEventPost($.kCGHIDEventTap, up);
-      sleepSec(0.01);
+      if (seg === '\t') {
+        if (toPid) postKeyCodeToPid(targetPid, MAC_VK.tab, 0);
+        else postKeyCode(MAC_VK.tab, 0);
+        continue;
+      }
+      var offset = 0;
+      while (offset < seg.length) {
+        var end = Math.min(seg.length, offset + 20);
+        if (end < seg.length) {
+          var lastCode = seg.charCodeAt(end - 1);
+          if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+            end -= 1;
+          }
+        }
+        if (end <= offset) end = Math.min(seg.length, offset + 2);
+        var slice = seg.slice(offset, end);
+        offset = end;
+        var evt = $.CGEventCreateKeyboardEvent(src, 0, true);
+        var up = $.CGEventCreateKeyboardEvent(src, 0, false);
+        if (!evt || !up) return false;
+        var utf16 = $(slice).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
+        if (!utf16) return false;
+        $.CGEventKeyboardSetUnicodeString(evt, slice.length, utf16.bytes);
+        $.CGEventKeyboardSetUnicodeString(up, slice.length, utf16.bytes);
+        if (toPid) {
+          tagWindowTarget(evt, targetPid, 0);
+          tagWindowTarget(up, targetPid, 0);
+          postEventToPid(targetPid, evt);
+          postEventToPid(targetPid, up);
+        } else {
+          $.CGEventPost($.kCGHIDEventTap, evt);
+          $.CGEventPost($.kCGHIDEventTap, up);
+        }
+        sleepSec(0.01);
+      }
     }
-  }
-  return true;
+    return true;
   } catch {
-  return false;
+    return false;
   }
 }
 
@@ -1131,12 +1329,24 @@ function typeText(params) {
 
   if (params.id !== undefined && params.id !== null) {
     var eid = parseInt(params.id, 10);
-    var node = resolveElement(eid);
+    var entry = resolveEntry(eid);
+    var node = entry.node;
     if (axSetAttr(node, 'AXSelectedText', $(text))) {
       return (bg ? 'bg ' : '') + 'text inserted id=' + eid + '（' + n + ' 字符）';
     }
     if (bg) {
-      throw new ToolError('后台模式：元素不支持 AXSelectedText 插入（macOS 不允许用 AXValue 整值覆盖代替输入），请用前台模式');
+      if (!(entry.pid > 0)) {
+        throw new ToolError('后台模式：元素不支持 AXSelectedText 插入且无所属进程，请用前台模式');
+      }
+      var bgBox = axWindowBbox(node);
+      if (bgBox.w >= 1 && bgBox.h >= 1) {
+        clickAtPid(entry.pid, entry.windowHandle || 0, bgBox.x + Math.floor(bgBox.w / 2), bgBox.y + Math.floor(bgBox.h / 2), 1, false);
+        sleepSec(0.04);
+      }
+      if (!postUnicodeTextToPid(entry.pid, text)) {
+        throw new ToolError('后台模式：向目标进程投递文本事件失败');
+      }
+      return 'bg posted ' + n + ' chars id=' + eid;
     }
     if (!axSetAttr(node, 'AXFocused', $.kCFBooleanTrue)) {
       var box = axWindowBbox(node);
@@ -1150,7 +1360,16 @@ function typeText(params) {
   }
 
   if (bg) {
-    throw new ToolError('后台模式：type 需要元素 id（macOS 后台 handle 坐标投递不支持）');
+    if (params.handle === undefined || params.handle === null) {
+      throw new ToolError('后台模式：type 需要 id 或 handle+wx,wy（先 tree 或 screenshot(handle) 取图）');
+    }
+    var target = resolveBgWindowPoint(params);
+    clickAtPid(target.pid, target.handle, target.x, target.y, 1, false);
+    sleepSec(0.04);
+    if (!postUnicodeTextToPid(target.pid, text)) {
+      throw new ToolError('后台模式：向目标进程投递文本事件失败');
+    }
+    return 'bg posted ' + n + ' chars → ' + quoteWinTitle(target.title);
   }
   if (params.focused === true) {
     var viaFocused = pasteText(text);
@@ -1166,11 +1385,61 @@ function typeText(params) {
 }
 
 function scroll(params) {
-  if (params.bg === true) {
-    throw new ToolError('后台模式：macOS 不支持后台滚轮投递，请用前台模式');
-  }
   requireAccessibility();
   var delta = Math.round(Number(params.delta || 0));
+  if (params.bg === true) {
+    if (delta === 0) {
+      return 'bg scroll delta=0 (no-op)';
+    }
+    var pid = 0;
+    var winHandle = 0;
+    var gx = 0;
+    var gy = 0;
+    var targetLabel = '';
+    if (params.id !== undefined && params.id !== null) {
+      var eid = parseInt(params.id, 10);
+      var entry = resolveEntry(eid);
+      if (!(entry.pid > 0)) {
+        throw new ToolError('后台模式：元素 id=' + eid + ' 无所属进程，无法投递滚轮');
+      }
+      var box = axWindowBbox(entry.node);
+      if (box.w < 1 || box.h < 1) {
+        throw new ToolError('元素无可见区域（id=' + eid + '）');
+      }
+      pid = entry.pid;
+      winHandle = entry.windowHandle || 0;
+      gx = box.x + Math.floor(box.w / 2);
+      gy = box.y + Math.floor(box.h / 2);
+      targetLabel = 'id=' + eid;
+    } else if (params.handle !== undefined && params.handle !== null) {
+      var target = resolveBgWindowPoint(params);
+      pid = target.pid;
+      winHandle = target.handle;
+      gx = target.x;
+      gy = target.y;
+      targetLabel = quoteWinTitle(target.title);
+    } else {
+      throw new ToolError('后台模式：scroll 需要 id 或 handle+wx,wy（screenshot(handle) 先取图）');
+    }
+    var bgNotches = Math.max(1, Math.round(Math.abs(delta) / 120));
+    var bgDir = delta >= 0 ? 1 : -1;
+    var bgSrc = createBgEventSource();
+    var bgPt = $.CGPointMake(gx, gy);
+    for (var s = 0; s < bgNotches; s++) {
+      var bgEvt =
+        typeof $.CGEventCreateScrollWheelEvent2 === 'function'
+          ? $.CGEventCreateScrollWheelEvent2(bgSrc, $.kCGScrollEventUnitLine, 1, bgDir, 0, 0)
+          : $.CGEventCreateScrollWheelEvent(bgSrc, $.kCGScrollEventUnitLine, 1, bgDir);
+      if (!bgEvt) throw new ToolError('创建 CGEvent 后台滚轮事件失败');
+      if (typeof $.CGEventSetLocation === 'function') {
+        $.CGEventSetLocation(bgEvt, bgPt);
+      }
+      tagWindowTarget(bgEvt, pid, winHandle);
+      postEventToPid(pid, bgEvt);
+      if (s + 1 < bgNotches) sleepSec(0.02);
+    }
+    return 'bg posted wheel delta=' + delta + ' → ' + targetLabel;
+  }
   var x = Math.round(Number(params.x || 0));
   var y = Math.round(Number(params.y || 0));
   if (delta === 0) {
@@ -1271,9 +1540,6 @@ function hotkey(params) {
   if (typeof keys !== 'string' || !keys.trim()) {
     throw new ToolError('hotkey 需要 keys 参数（如 "cmd+space"、"ctrl+shift+esc"、"^c"）');
   }
-  if (params.bg === true) {
-    throw new ToolError('后台模式：macOS 不支持后台键击投递，请用前台模式');
-  }
   requireAccessibility();
 
   var text = keys.trim();
@@ -1293,6 +1559,27 @@ function hotkey(params) {
         keys +
         '（单键用友好键名 enter/esc/tab/delete/backspace/home/end/pageup/pagedown/方向键/f1..f20，组合用 cmd+a / ctrl+a 友好语法）'
     );
+  }
+  if (params.bg === true) {
+    var targetPid = 0;
+    var targetLabel = '';
+    if (params.handle !== undefined && params.handle !== null) {
+      var win = findWindow({ handle: params.handle });
+      targetPid = win.pid;
+      targetLabel = quoteWinTitle(win.title);
+    } else if (params.id !== undefined && params.id !== null) {
+      var eid = parseInt(params.id, 10);
+      var entry = resolveEntry(eid);
+      targetPid = entry.pid;
+      targetLabel = entry.title ? quoteWinTitle(entry.title) : 'id=' + eid;
+    } else {
+      throw new ToolError('后台模式：hotkey 需要目标窗口（handle 或元素 id）');
+    }
+    if (!(targetPid > 0)) {
+      throw new ToolError('后台模式：无法确定目标窗口进程，无法投递快捷键');
+    }
+    postKeyCodeToPid(targetPid, combo.vk, combo.flags);
+    return 'bg posted hotkey ' + keys + ' → ' + targetLabel;
   }
   postKeyCode(combo.vk, combo.flags);
   return 'hotkey ' + keys;
@@ -1532,7 +1819,9 @@ function launch(params) {
 
   if (/\.app\/?$/i.test(target)) {
     var cleanBundle = target.replace(/\/+$/, '');
-    var openArgs = args.length > 0 ? ['-n', '-a', cleanBundle, '--args'].concat(args) : ['-a', cleanBundle];
+    var openArgs = (params.bg === true ? ['-g'] : []).concat(
+      args.length > 0 ? ['-n', '-a', cleanBundle, '--args'].concat(args) : ['-a', cleanBundle]
+    );
     var openRes = runCommand('/usr/bin/open', openArgs);
     if (openRes.status !== 0) {
       throw new ToolError('launch 启动失败：' + (openRes.stderr.trim() || 'open exited ' + openRes.status));

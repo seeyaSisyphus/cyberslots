@@ -1473,11 +1473,7 @@ export interface MobileOnlyTranslations {
     raceSwapFilesToggle: string;
     raceSwapMoreFiles: string;
     raceHostLockBanner: string;
-    raceHostLockGoBuilder: string;
-    raceHostLockGoAuditor: string;
     raceHostLockUnlockOnce: string;
-    raceHostLockPlaceholder: string;
-    raceHostLockSendToast: string;
     raceHostActiveNoNewTip: string;
     raceHostActiveConflictToast: string;
     raceCwdActiveNotice: string;

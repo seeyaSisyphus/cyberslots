@@ -137,12 +137,18 @@ export interface RemoteSyncTargetSpec {
   authoritative?: boolean;
 }
 
+export type RemoteBackpressurePolicy = 'shed-ephemeral' | 'coalesce-latest' | 'reliable-ordered' | 'drop-frame';
+export type RemotePayloadTier = 'tiny' | 'standard' | 'large-stream';
+
 export interface RemoteEventContract<M extends RemoteEventMethod = RemoteEventMethod> {
   readonly method: M;
   readonly delivery: RemoteDeliveryKind;
   readonly payloadKind: RemotePayloadKind;
   readonly consumer: RemoteConsumerKind;
   readonly replay: RemoteReplayPolicy;
+  readonly backpressure: RemoteBackpressurePolicy;
+  readonly maxPayloadTier: RemotePayloadTier;
+  readonly rateLimit?: 'exempt';
   readonly sync?: RemoteSyncTargetSpec;
 }
 
@@ -152,6 +158,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
   },
   'archive.deleteFlow': {
@@ -159,6 +167,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
   },
   'antigravity.warmup': {
@@ -166,6 +176,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
     sync: { lane: 'antigravityWarmup', keyFields: [], authoritative: true },
   },
@@ -174,6 +186,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['sessionId', 'requestId'], entityFamily: 'approval' },
     sync: { lane: 'approvals', keyFields: ['sessionId', 'requestId'] },
   },
@@ -182,6 +196,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity-delete',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['sessionId', 'requestId'], entityFamily: 'approval' },
     sync: { lane: 'approvals', keyFields: ['sessionId', 'requestId'] },
   },
@@ -190,6 +206,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
     sync: { lane: 'cronRuns', keyFields: [], authoritative: true },
   },
@@ -198,6 +216,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
     sync: { lane: 'crons', keyFields: [], authoritative: true },
   },
@@ -206,6 +226,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'both',
     payloadKind: 'ephemeral',
     consumer: 'store',
+    backpressure: 'shed-ephemeral',
+    maxPayloadTier: 'tiny',
     replay: { kind: 'ignore' },
   },
   'device.revoked': {
@@ -213,6 +235,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'unicast',
     payloadKind: 'lifecycle',
     consumer: 'client-lifecycle',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'ignore' },
   },
   'notification.updated': {
@@ -220,6 +244,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
     sync: { lane: 'notifications', keyFields: [], authoritative: true },
   },
@@ -228,6 +254,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['raceId'] },
   },
   'screencast.frame': {
@@ -235,6 +263,9 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'unicast',
     payloadKind: 'ephemeral',
     consumer: 'overlay',
+    backpressure: 'drop-frame',
+    maxPayloadTier: 'large-stream',
+    rateLimit: 'exempt',
     replay: { kind: 'ignore' },
   },
   'screencast.state': {
@@ -242,6 +273,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'unicast',
     payloadKind: 'snapshot',
     consumer: 'overlay',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'ignore' },
   },
   'session.dispatchAborted': {
@@ -249,6 +282,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'append' },
   },
   'session.dispatching': {
@@ -256,6 +291,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['sessionId'] },
   },
   'session.invalidate': {
@@ -263,6 +300,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'both',
     payloadKind: 'invalidation',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: {
       kind: 'entity-latest-unless',
       keyFields: ['sessionId'],
@@ -275,6 +314,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'invalidation',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
   },
   'session.queueConsumed': {
@@ -282,6 +323,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'edge-event',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'append' },
   },
   'session.queued': {
@@ -289,6 +332,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['sessionId'] },
     sync: { lane: 'queues', keyFields: ['sessionId'] },
   },
@@ -297,6 +342,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'large-stream',
     replay: { kind: 'append' },
   },
   'session.steerCancelled': {
@@ -304,6 +351,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'edge-event',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'append' },
   },
   'session.stream': {
@@ -311,6 +360,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'large-stream',
     replay: { kind: 'stream-fold', sessionField: 'sessionId' },
   },
   'session.taskProgress': {
@@ -318,6 +369,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'large-stream',
     replay: { kind: 'stream-fold', sessionField: 'sessionId' },
   },
   'session.thinking': {
@@ -325,6 +378,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'large-stream',
     replay: { kind: 'stream-fold', sessionField: 'sessionId' },
   },
   'session.toolActivity': {
@@ -332,6 +387,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['sessionId', 'kind'] },
     sync: { lane: 'toolActivity', keyFields: ['sessionId', 'kind'] },
   },
@@ -340,6 +397,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'both',
     payloadKind: 'edge-event',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'append' },
   },
   'session.updated': {
@@ -347,6 +406,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['id'] },
     sync: { lane: 'sessions', keyFields: ['id'] },
   },
@@ -355,6 +416,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'snapshot',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'global-idempotent' },
     sync: { lane: 'settings', keyFields: [], authoritative: true },
   },
@@ -363,6 +426,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['engine'] },
     sync: { lane: 'subagentApply', keyFields: ['engine'] },
   },
@@ -371,6 +436,9 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'ephemeral',
     consumer: 'overlay',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'large-stream',
+    rateLimit: 'exempt',
     replay: { kind: 'ignore' },
   },
   'usage.update': {
@@ -378,6 +446,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'tiny',
     replay: { kind: 'append' },
   },
   'xagent.askReturnReady': {
@@ -385,6 +455,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['parentSessionId'] },
     sync: { lane: 'xagent', keyFields: ['parentSessionId'] },
   },
@@ -393,6 +465,8 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     delivery: 'broadcast',
     payloadKind: 'entity',
     consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['parentSessionId'] },
     sync: { lane: 'xagent', keyFields: ['parentSessionId'] },
   },

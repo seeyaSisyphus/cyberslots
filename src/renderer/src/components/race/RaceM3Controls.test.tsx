@@ -46,7 +46,6 @@ const ROLES: RaceGroup['roles'] = {
 const roots: Root[] = [];
 const INITIAL_RACE_ACTIONS = {
   reopen: useRaceStore.getState().reopen,
-  openRaceIntervention: useRaceStore.getState().openRaceIntervention,
   setPreJudgeMode: useRaceStore.getState().setPreJudgeMode,
   updateRole: useRaceStore.getState().updateRole,
 };
@@ -117,7 +116,6 @@ beforeEach(() => {
     tuneFocusRole: null,
     tuneReopenRounds: null,
     hostLockUnlockedKeys: {},
-    interventionFocus: null,
     ...INITIAL_RACE_ACTIONS,
   });
   const base: Record<string, unknown> = {
@@ -255,26 +253,15 @@ describe('Desktop M3 controls (§4.1b - §4.4)', () => {
     act(() => autoBtn.click());
     expect(onModeChange).toHaveBeenCalledWith('auto');
 
-    const interventionSpy = vi.fn();
     const unlockSpy = vi.fn();
-    useRaceStore.setState({ openRaceIntervention: interventionSpy });
-    const banner = mount(
-      <HostRaceLockBanner
-        raceId="r-build"
-        stage="building"
-        targetRole="builder"
-        hasRacerC={false}
-        onUnlockOnce={unlockSpy}
-      />,
-    );
+    const banner = mount(<HostRaceLockBanner onUnlockOnce={unlockSpy} />);
     expect(banner.querySelector('[data-testid="host-race-lock-banner"]')).not.toBeNull();
-    const goBtn = Array.from(banner.querySelectorAll('button')).find((b) => b.textContent?.includes('向执行者补充指令'))!;
-    const unlockBtn = Array.from(banner.querySelectorAll('button')).find((b) => b.textContent?.includes('临时解锁'))!;
+    expect(banner.textContent).toContain('宿主发送已暂停');
+    expect(banner.textContent).not.toContain('补充指令');
+    const unlockBtn = Array.from(banner.querySelectorAll('button')).find((b) => b.textContent?.includes('本阶段放行'))!;
     act(() => {
-      goBtn.click();
       unlockBtn.click();
     });
-    expect(interventionSpy).toHaveBeenCalledWith('r-build', 'builder');
     expect(unlockSpy).toHaveBeenCalledTimes(1);
 
     // ComposerRaceHistoryMenu：存在未完成赛马时禁止复制复用、隐藏新建入口；全已完成时开放复制并传出克隆源

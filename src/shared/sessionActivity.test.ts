@@ -3,6 +3,7 @@ import {
   canCompactSession,
   collectHostRaceActiveAt,
   encodeHostRaceStatusSignature,
+  encodeHostSidechatStatusSignature,
   indexRacesByHost,
   isConversationBusy,
   isSessionArchiveBlocked,
@@ -10,10 +11,13 @@ import {
   isSessionUnreadVisible,
   mobileRaceHintForSession,
   NO_HOST_RACE,
+  NO_HOST_SIDECHAT,
   parseHostRaceStatusSignature,
+  parseHostSidechatStatusSignature,
   raceHostSignals,
   resolveSessionActivity,
   summarizeHostRaces,
+  summarizeHostSidechats,
   type HostRaceSummary,
   type HostRaceViewModel,
   type SessionActivityInput,
@@ -105,6 +109,7 @@ describe('sessionActivity', () => {
     expect(isSessionArchiveBlocked({ status: 'running' })).toBe(true);
     expect(isSessionArchiveBlocked({ status: 'idle', dispatching: true })).toBe(true);
     expect(isSessionArchiveBlocked({ status: 'idle', raceActive: true })).toBe(true);
+    expect(isSessionArchiveBlocked({ status: 'idle', sidechatActive: true })).toBe(true);
     expect(isSessionArchiveBlocked({ status: 'idle', locked: true })).toBe(true);
     expect(isSessionArchiveBlocked({ status: 'idle', undoing: true })).toBe(true);
     expect(isSessionArchiveBlocked({ status: 'idle', compacting: true })).toBe(true);
@@ -417,6 +422,8 @@ describe('resolveSessionActivity', () => {
                 raceHint: raceMode.hasRunning ? 'running' : raceMode.hasAwaiting ? 'awaiting' : undefined,
               }),
               raceActive,
+              sidechatActive: false,
+              sidechatUnread: false,
               archiveBlocked: isSessionArchiveBlocked({
                 status,
                 dispatching: inFlightMode.inFlight,
@@ -1052,5 +1059,116 @@ describe('isSessionUnreadVisible', () => {
         activity('idle', { hostRace: raceInterrupted }),
       ),
     ).toBe(false);
+  });
+
+  it('surfaces sidechatUnread when host itself is idle and not interrupted', () => {
+    const sideUnread = summarizeHostSidechats([{ id: 'b1', status: 'idle', unread: true }]);
+    const sideRunning = summarizeHostSidechats([{ id: 'b1', status: 'running', unread: true }]);
+    expect(isSessionUnreadVisible({ status: 'idle', unread: false }, activity('idle', { hostSidechat: sideUnread }))).toBe(true);
+    expect(isSessionUnreadVisible({ status: 'idle', unread: false }, activity('idle', { hostSidechat: sideRunning }))).toBe(false);
+    expect(isSessionUnreadVisible({ status: 'running', unread: false }, activity('running', { hostSidechat: sideUnread }))).toBe(false);
+    expect(
+      isSessionUnreadVisible(
+        { status: 'idle', unread: false, interrupted: { at: 1 } },
+        activity('idle', { interrupted: true, hostSidechat: sideUnread }),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('host sidechat summary & activity resolution', () => {
+  it('returns frozen empty summary for empty branches', () => {
+    expect(summarizeHostSidechats(undefined)).toBe(NO_HOST_SIDECHAT);
+    expect(summarizeHostSidechats([])).toBe(NO_HOST_SIDECHAT);
+    expect(Object.isFrozen(NO_HOST_SIDECHAT)).toBe(true);
+  });
+
+  it('aggregates awaiting > error > unread > running priority target and orthogonal flags', () => {
+    const mixed = summarizeHostSidechats([
+      { id: 'b-run', status: 'running', unread: true },
+      { id: 'b-unread', status: 'idle', unread: true },
+      { id: 'b-err', status: 'error' },
+      { id: 'b-await', status: 'awaiting' },
+    ]);
+    expect(mixed).toMatchObject({
+      count: 4,
+      hasAwaiting: true,
+      hasRunning: true,
+      hasError: true,
+      hasUnread: true,
+      active: true,
+      hasAttentionOrUnread: true,
+      priorityTargetId: 'b-await',
+      phase: 'awaiting',
+    });
+
+    const unreadAndRunning = summarizeHostSidechats([
+      { id: 'b-run', status: 'running' },
+      { id: 'b-unread', status: 'idle', unread: true },
+    ]);
+    expect(unreadAndRunning.priorityTargetId).toBe('b-unread');
+    expect(unreadAndRunning.phase).toBe('running');
+
+    const calm = summarizeHostSidechats([{ id: 'b-idle', status: 'idle', unread: false }]);
+    expect(calm).toMatchObject({
+      count: 1,
+      active: false,
+      hasAttentionOrUnread: false,
+      priorityTargetId: 'b-idle',
+      phase: null,
+    });
+  });
+
+  it('elevates idle host displayPhase and blocks archive when sidechat is active', () => {
+    const running = summarizeHostSidechats([{ id: 'b1', status: 'running' }]);
+    const awaiting = summarizeHostSidechats([{ id: 'b1', status: 'awaiting' }]);
+    const err = summarizeHostSidechats([{ id: 'b1', status: 'error' }]);
+    const starting = summarizeHostSidechats([{ id: 'b1', status: 'starting' }]);
+
+    expect(activity('idle', { hostSidechat: running })).toMatchObject({
+      displayPhase: 'running',
+      source: 'sidechat',
+      isRunning: true,
+      sidechatActive: true,
+      archiveBlocked: true,
+    });
+    expect(activity('idle', { hostSidechat: awaiting })).toMatchObject({
+      displayPhase: 'awaiting',
+      source: 'sidechat',
+      isAwaiting: true,
+      sidechatActive: true,
+      archiveBlocked: true,
+    });
+    expect(activity('idle', { hostSidechat: err })).toMatchObject({
+      displayPhase: 'error',
+      source: 'sidechat',
+      isError: true,
+      sidechatActive: false,
+      archiveBlocked: false,
+    });
+    expect(activity('idle', { hostSidechat: starting })).toMatchObject({
+      displayPhase: 'idle',
+      isRunning: false,
+      sidechatActive: true,
+      archiveBlocked: true,
+    });
+    // Own status beats sidechat.
+    expect(activity('running', { hostSidechat: awaiting })).toMatchObject({
+      displayPhase: 'running',
+      source: 'turn',
+    });
+  });
+
+  it('round-trips low-frequency sidechat summary signature', () => {
+    const map = new Map([
+      ['h1', summarizeHostSidechats([{ id: 'b1', status: 'idle', unread: true }])],
+      ['h2', summarizeHostSidechats([{ id: 'b2', status: 'awaiting' }])],
+    ]);
+    const sig = encodeHostSidechatStatusSignature(map);
+    const parsed = parseHostSidechatStatusSignature(sig);
+    expect(parsed.get('h1')).toEqual(map.get('h1'));
+    expect(parsed.get('h2')).toEqual(map.get('h2'));
+    expect(parseHostSidechatStatusSignature('{broken').size).toBe(0);
+    expect(encodeHostSidechatStatusSignature(new Map())).toBe('');
   });
 });

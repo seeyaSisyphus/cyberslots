@@ -28,7 +28,10 @@ import { join } from 'node:path';
 import { foldMessages, tryFoldTailAppend, type FoldCtx } from '@shared/messageFold';
 import { applyOps, applyOpsTolerant, diffMessages, messagesDigest, type MessageOp } from '@shared/messageOps';
 import type { EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
+import { PERF_BUDGETS, PERF_SLOW_OPS_PER_WINDOW, PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 
 import { log } from '../log/logger';
 import { retainCorruptCopy, writeFileAtomic } from '../util/atomicFile';
@@ -36,6 +39,7 @@ import {
   copyTranscriptSidecars,
   hasOffloadableTranscript,
   hydrateMessagesTranscriptsAsync,
+  guardUnoffloadedLargeFields,
   hydrateMessagesTranscriptsSync,
   isSafeSessionId,
   isSafeSidecarRef,
@@ -363,6 +367,16 @@ export class MessageStore {
   private maxSnapshotMsSinceStats = 0;
   private maxStringifyMsSinceStats = 0;
   private evictionsSinceStats = 0;
+  private coldLoadsSinceStats = 0;
+  private maxColdLoadMsSinceStats = 0;
+  private coldLoadBytesSinceStats = 0;
+  private evictionRevivalsSinceStats = 0;
+  private coldLoadWarnsSinceStats = 0;
+  private lastColdLoadWarnAt = Number.NEGATIVE_INFINITY;
+  private totalColdLoads = 0;
+  private totalColdLoadBytes = 0;
+  private maxColdLoadMs = 0;
+  private totalEvictionRevivals = 0;
 
   // ------------------------------------------------------------ 读取
 
@@ -373,12 +387,19 @@ export class MessageStore {
 
   /** 会话消息（异步冷加载，避免主进程主线程在首次读大快照时同步阻塞磁盘 IO）。 */
   async getAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    return (await this.stateAsync(sessionId)).messages.slice();
+    const cold = this.isColdLoad(sessionId);
+    const startedAt = perfNow();
+    const state = await this.stateAsync(sessionId);
+    if (cold) this.noteColdLoad(sessionId, startedAt, state);
+    return state.messages.slice();
   }
 
   /** 桌面渲染层水合专用读取：异步冷加载 + 终态大转录按需剥离（首次打开未瘦身旧会话同样秒传）。 */
   async getForDesktopAsync(sessionId: string): Promise<UnifiedMessage[]> {
+    const cold = this.isColdLoad(sessionId);
+    const startedAt = perfNow();
     const st = await this.stateAsync(sessionId);
+    if (cold) this.noteColdLoad(sessionId, startedAt, st);
     return projectMessagesForDesktop(st.messages);
   }
 
@@ -720,19 +741,19 @@ export class MessageStore {
     this.clearAutoSnapTimer(st);
     // 在飞快照闸：已有快照在链上排队/执行时，本次请求由那一遍覆盖。
     if (st.snapInFlight) {
-      await st.chain.catch(() => undefined);
+      await this.waitForChain(st);
       if (!opts?.awaitFresh) return;
       // 竞态防线（P0）：await 期间若被 evict() 摘出 states，严禁在已淘汰的 st 上再排 S2
       // （evict 尾部会置空 st.messages = []，再排快照会把磁盘 .json 覆盖成 []）；
       // 等 evict 自己的写链落地即可满足 awaitFresh。
       if (this.states.get(sessionId) !== st) {
-        await st.chain.catch(() => undefined);
+        await this.waitForChain(st);
         return;
       }
       if (!st.dirty) return;
       // 若上一遍的 finally 已同步启动新一轮压缩（必然捕获本调用前全部变更），等它落地即可满足 M1。
       if (st.snapInFlight) {
-        await st.chain.catch(() => undefined);
+        await this.waitForChain(st);
         return;
       }
     }
@@ -740,7 +761,7 @@ export class MessageStore {
     this.enqueue(sessionId, st, () =>
       this.runSnapshotPass(sessionId, st, { reason, flushBefore: true }),
     );
-    await st.chain.catch(() => undefined);
+    await this.waitForChain(st);
   }
 
   /** 淘汰内存驻留（快照先行，不变量 1；仅在会话不忙时由 SessionManager 调用）。
@@ -784,7 +805,7 @@ export class MessageStore {
         this.finalizeEvict(sessionId, st);
       }
     });
-    return st.chain.catch(() => undefined);
+    return this.waitForChain(st);
   }
 
   /** 删除会话：连快照、journal、undo 备份与外置转录侧车目录一起清（修复孤儿残留）。 */
@@ -811,7 +832,7 @@ export class MessageStore {
         this.clearLegacyOffloadTimer(st);
         st.pendingLines = [];
         st.dirty = false;
-        await st.chain.catch(() => undefined);
+        await this.waitForChain(st);
         if (this.states.get(sessionId) === st) this.states.delete(sessionId);
       }
       const base = this.snapshotFile(sessionId).replace(/\.json$/, '');
@@ -834,6 +855,11 @@ export class MessageStore {
       this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
       this.bumpStateGen(sessionId);
       this.deleting.delete(sessionId);
+      if (!this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId)) {
+        this.revFloor.delete(sessionId);
+        this.stateGen.delete(sessionId);
+        this.deleteGen.delete(sessionId);
+      }
     }
   }
 
@@ -902,6 +928,7 @@ export class MessageStore {
         await copyTranscriptSidecars(this.dir(), opts.copyFrom, sessionId, st.messages);
       }
       const offloaded = await offloadTerminalTranscripts(this.dir(), sessionId, st.messages);
+      guardUnoffloadedLargeFields(sessionId, st.messages);
       // ── Phase 2（严格同步，直到 writeSnapshot 内 JSON.stringify 完成前严禁 await）──
       this.applyOffloadReplacements(st, offloaded.replacements);
       const epoch = st.rev;
@@ -946,6 +973,41 @@ export class MessageStore {
     }
   }
 
+  private isColdLoad(sessionId: string): boolean {
+    return !this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId);
+  }
+
+  private noteColdLoad(sessionId: string, startedAt: number, state: SessionState): void {
+    if (!perfLoggingEnabled()) return;
+    const now = perfNow();
+    const ms = Math.max(0, now - startedAt);
+    const bytes = Math.max(0, state.bytes);
+    const sidecarOffloaded = state.messages.some(
+      (message) => message.kind === 'tool_call' && isSafeSidecarRef(message.content?.progress?.transcriptRef),
+    );
+    this.totalColdLoads += 1;
+    this.totalColdLoadBytes += bytes;
+    this.maxColdLoadMs = Math.max(this.maxColdLoadMs, ms);
+    this.coldLoadsSinceStats += 1;
+    this.coldLoadBytesSinceStats += bytes;
+    this.maxColdLoadMsSinceStats = Math.max(this.maxColdLoadMsSinceStats, ms);
+    if (
+      (ms >= PERF_BUDGETS['store.coldLoad'].warnMs || bytes >= PERF_BUDGETS['store.coldLoad'].warnBytes) &&
+      this.coldLoadWarnsSinceStats < PERF_SLOW_OPS_PER_WINDOW &&
+      now - this.lastColdLoadWarnAt >= PERF_THROTTLE_MS.storeColdLoad
+    ) {
+      this.coldLoadWarnsSinceStats += 1;
+      this.lastColdLoadWarnAt = now;
+      log.warn('perf.store', 'cold load slow', {
+        sessionId,
+        ms: Math.round(ms * 10) / 10,
+        bytes,
+        sidecarOffloaded,
+        asyncOnly: true,
+      });
+    }
+  }
+
   /** 懒加载：快照 + journal 重放 + 加载期整理（同步读盘，与旧 getMessages 同形态）。 */
   private state(sessionId: string): SessionState {
     const hit = this.states.get(sessionId);
@@ -959,6 +1021,8 @@ export class MessageStore {
       this.pendingEvict.delete(sessionId);
       reviving.lastUsedAt = Date.now();
       this.states.set(sessionId, reviving);
+      this.evictionRevivalsSinceStats += 1;
+      this.totalEvictionRevivals += 1;
       this.bumpStateGen(sessionId);
       return reviving;
     }
@@ -986,6 +1050,8 @@ export class MessageStore {
       this.pendingEvict.delete(sessionId);
       reviving.lastUsedAt = Date.now();
       this.states.set(sessionId, reviving);
+      this.evictionRevivalsSinceStats += 1;
+      this.totalEvictionRevivals += 1;
       this.bumpStateGen(sessionId);
       return Promise.resolve(reviving);
     }
@@ -1008,6 +1074,8 @@ export class MessageStore {
           this.pendingEvict.delete(sessionId);
           racedPending.lastUsedAt = Date.now();
           this.states.set(sessionId, racedPending);
+          this.evictionRevivalsSinceStats += 1;
+          this.totalEvictionRevivals += 1;
           this.bumpStateGen(sessionId);
           return racedPending;
         }
@@ -1143,12 +1211,15 @@ export class MessageStore {
   }
 
   /** 常驻诊断快照（主进程定期日志用）：定位「内存又涨了」时先看这三个数。 */
-  residentStats(): { sessions: number; bytes: number; pendingEvict: number; revFloor: number } {
+  residentStats(): { sessions: number; bytes: number; pendingEvict: number; revFloor: number; coldLoads: number; maxColdLoadMs: number; evictionRevivals: number } {
     return {
       sessions: this.states.size,
       bytes: Math.round(this.residentBytes()),
       pendingEvict: this.pendingEvict.size,
       revFloor: this.revFloor.size,
+      coldLoads: this.totalColdLoads,
+      maxColdLoadMs: Math.round(this.maxColdLoadMs * 10) / 10,
+      evictionRevivals: this.totalEvictionRevivals,
     };
   }
 
@@ -1166,6 +1237,15 @@ export class MessageStore {
       totalMs: Math.round(this.totalSnapshotMs * 10) / 10,
       lastMs: Math.round(this.lastSnapshotMs * 10) / 10,
       lastStringifyMs: Math.round(this.lastStringifyMs * 10) / 10,
+    };
+  }
+
+  coldLoadStats(): { coldLoads: number; totalBytes: number; maxMs: number; evictionRevivals: number } {
+    return {
+      coldLoads: this.totalColdLoads,
+      totalBytes: this.totalColdLoadBytes,
+      maxMs: Math.round(this.maxColdLoadMs * 10) / 10,
+      evictionRevivals: this.totalEvictionRevivals,
     };
   }
 
@@ -1196,6 +1276,10 @@ export class MessageStore {
       maxSnapshotMs: Math.round(this.maxSnapshotMsSinceStats * 10) / 10,
       maxStringifyMs: Math.round(this.maxStringifyMsSinceStats * 10) / 10,
       evictions: this.evictionsSinceStats,
+      evictionRevivals: this.evictionRevivalsSinceStats,
+      coldLoads: this.coldLoadsSinceStats,
+      maxColdLoadMs: Math.round(this.maxColdLoadMsSinceStats * 10) / 10,
+      coldLoadBytes: this.coldLoadBytesSinceStats,
       windowMs: elapsed,
     };
     this.snapshotsSinceStats = 0;
@@ -1203,6 +1287,11 @@ export class MessageStore {
     this.maxSnapshotMsSinceStats = 0;
     this.maxStringifyMsSinceStats = 0;
     this.evictionsSinceStats = 0;
+    this.coldLoadsSinceStats = 0;
+    this.maxColdLoadMsSinceStats = 0;
+    this.coldLoadBytesSinceStats = 0;
+    this.evictionRevivalsSinceStats = 0;
+    this.coldLoadWarnsSinceStats = 0;
     if (elevated) log.warn('messageStore', 'resident stats elevated', payload);
     else log.info('messageStore', 'resident stats', payload);
   }
@@ -1553,11 +1642,28 @@ export class MessageStore {
     });
   }
 
+  private async waitForChain(st: SessionState): Promise<void> {
+    try {
+      await st.chain;
+    } catch (err) {
+      if (err instanceof PerfBudgetViolationError) throw err;
+    }
+  }
+
   private enqueue(sessionId: string, st: SessionState, run: () => Promise<void>): void {
     const next = st.chain.then(run, run);
     st.chain = next;
     next.catch((err) => {
-      // 落盘失败只记日志（与旧 saveMessages 同口径：best-effort，不炸引擎事件流）。
+      if (err instanceof PerfBudgetViolationError) {
+        log.warn('perf.store', 'perf.strict', {
+          sessionId,
+          detail: err.detail,
+          estimatedBytes: err.estimatedBytes,
+          limitBytes: err.limitBytes,
+        });
+        return;
+      }
+      // 其他落盘失败只记日志（与旧 saveMessages 同口径：best-effort，不炸引擎事件流）。
       log.error('messageStore', 'persist failed', { sessionId }, err);
     });
   }

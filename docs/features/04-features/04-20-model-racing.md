@@ -1260,7 +1260,7 @@
 ### ⑦ M3-3 宿主并发锁（方案 A）+ 同工作区写保护 + 赛中切托管
 
 - **同宿主硬门禁**：`RaceManager.create` 拒绝同一 `parentSessionId` 下第二场未终结赛马（`race_host_active_conflict`），前端 `RaceToggle` / `+` 菜单在有未终结场次时首项直接变「进入当前赛马」。
-- **宿主输入框按阶段智能锁**：`planning` / `rebuttal` / `judging` 与停摆态放行；`building` / `repairing` / `auditing` 锁发送，顶条文案说明「赛马执行与审计中，已暂停主对话提问」，右侧给「→ 向执行者 / 审计员补充指令」直达与「临时解锁」（按 `raceHostLockKey(raceId, stage)` 记本阶段一次性放行，切阶段或完结自动复位）；判据 `resolveEffectiveHostRaceLock` + `raceM3Ui.partitionHostRaces`，双端同一份；误发时 Toast 提示「赛马写盘中，已暂停宿主发送」。
+- **宿主输入框按阶段智能锁**：`planning` / `rebuttal` / `judging` 与停摆态放行；`building` / `repairing` / `auditing` 锁发送（按 `raceHostLockKey(raceId, stage)` 记本阶段一次性放行，切阶段或完结自动复位）；判据 `resolveEffectiveHostRaceLock` + `raceM3Ui.partitionHostRaces`，双端同一份。锁定提示 2026-12-08 已收口为输入卡内**单行灰字 +「本阶段放行」文字链** —— 原 warn 色块底 + 双药丸按钮 + 「→ 向执行者 / 审计员补充指令」直达 + 重复 placeholder / Toast 全部下线，见本文末「宿主写锁提示双端瘦身」小节。
 - **跨对话同 `cwd` 两道闸**：发令面板目录行下柔和琥珀提示「同工作区另有 N 场未完成赛马：规划与裁判只读可并发，进入写盘执行或续修时会自动确认」（只比对**去路径化**的 `cwdGroupId` 指纹 —— `raceCwdGroupId` 64-bit 双哈希 + Windows 全路径小写归一，远程投影零明文路径）；进入写盘（`judging → building` / `reopen → repairing`）时同目录他场正在 `building`/`repairing`/`auditing`：人工点击走轻量确认条（推荐「等对方完成再定稿」），`auto` / `designate` 自动刹车停在待定稿并落横幅说明（错误码 `race_cwd_write_conflict`，显式放行走 `forceConcurrentWrite`）。
 - **赛中切决策托管模式**：收进顶栏「整场总控」角色列表下方折叠区（`MidRacePreJudgeBar` / `MobileMidRacePreJudgeBar`），仅在 `planning` / `rebuttal` / `judging && !adopt` 出现；切 `suggest` / `auto` 时把 `preJudgeConfig` **随 `setPreJudgeMode` 原子落库再起跑**（不再前置 `updateRole('preJudge')` 撞 `raceCommandAllowed` → 手机 4009 / 桌面静默丢配置），切 `designate` 校验目标选手在场，切 `off` 时先让在飞初审 superseded 再回人工。
 
@@ -1321,5 +1321,35 @@
 - **待用户实测**：手机端赛马运行中（执行 / 审计阶段）打开「执行过程」抽屉 → 展开介入坞并唤起软键盘 → 底栏严格单行、发送钮不掉行；切三档时胶囊滑块与发送钮图标同步切换；桌面泳道窄栏 / 开右栏展开介入坞同观感。
 
 **行为口诀**：**「第二个输入面也得按单行预算设计 —— 放不下就减控件，不许换行；一枚闪电只代表一档，模式归胶囊、动词归发送钮、收起归泳道头」**。
+
+---
+
+## 宿主写锁提示双端瘦身：单行灰字 + 「本阶段放行」文字链，跨端介入跳转链整链下线（2026-12-08 追加，契约 694 收口）
+
+**用户诉求**：贴手机端赛马进行中的输入框截图问「赛马里不能输入的那一块好丑，怎么设计」。
+
+### ① 判据：功能设计遗漏收口（三处叠加，非纯代码 bug）
+
+M3-3 宿主写锁（2026-11-26）只规划了「锁 + 直达 + 放行」三件事，从未规划它们在窄屏输入卡里怎么共存：ⓐ **同一状态表达三次** —— 锁条长句「赛马「执行」正在操作工作区，已暂停宿主直接发送防写盘冲突」+ 输入框 placeholder 再写一遍「写盘中… 请点上方补充指令或临时解锁」（`rows=1` 直接溢出）+ 发送被拦的 Toast 第三遍；ⓑ **视觉重量错配** —— 约 100px 内塞进 warn 色块底 + 实心主按钮 + 描边按钮 + 灰字四级，`flex-wrap` 在 360px 必折 2–3 行，锁出现 / 消失时整卡高度跳变、消息流贴底抖动（手机锁条在卡片内、桌面在卡片外，双端结构还不一致）；ⓒ **入口位置错** —— 「→ 向执行者 / 审计员补充指令」是赛马页泳道已有的能力（契约 422 / 687），却把跨端跳转入口塞进宿主输入区，写盘期让宿主直接补指令本就易撞并发。
+
+### ② 决策（三轮问询，逐项拍板）
+
+① 视觉选「单行灰字 + 文字链」（无底色无边框不换行，右侧只留文字链）；② 锁定态输入框**保持禁用**（行为零变更、回归面最小）；③ 移除输入区「补充指令」入口；④ 追问「跨端跳转管线已无调用方是否一并删除」→ 选「一并删除」，孤儿状态与副作用整链下线。
+
+### ③ 改法
+
+- **锁条双端同构瘦身**（`src/renderer/src/components/race/RaceM3Controls.tsx` 的 `HostRaceLockBanner` / `mobile/src/components/RaceM3Controls.tsx` 的 `MobileHostRaceLockBanner`）—— 去色块底与边框、去实心主按钮与描边按钮，收敛为 `flex items-center` 单行：`Lock` 12px + `min-w-0 flex-1 truncate` 灰字（`text-ink-soft` / `--ink-soft`）+ `shrink-0` 下划线文字链「本阶段放行」（`text-accent` / `--accent`，手机点击带 `haptics.impact('light')`）；组件 props 只剩 `onUnlockOnce`（阶段名不再进锁条）。
+- **文案与词典收敛** —— `raceHostLockBanner` 改「赛马写盘中 · 宿主发送已暂停」（en `Race is writing files · host send paused`）、`raceHostLockUnlockOnce` 改「本阶段放行」（en `Allow this stage`）；删除 `raceHostLockGoBuilder` / `raceHostLockGoAuditor` / `raceHostLockPlaceholder` / `raceHostLockSendToast`（双端 `zh` / `en` / `types` 同批），手机端只为 placeholder 服务的 `mobileRaceStageLabelKey` + `STAGE_LABEL_KEY` 一并删除。
+- **输入区不再复读状态** —— 桌面 `composerPlaceholderText` 去掉 `hostLocked` / `hostLockStageLabel` 分支（`Composer.tsx` 不再算阶段标签）；手机 `SessionComposerFooter` 的 textarea placeholder 去掉锁分支；手机 `SessionPage` 删掉 `guardedSend` 包装与 `raceHostLockSendToast` —— 锁定期 textarea 与两个发送钮均已 `disabled`，该 Toast 分支 UI 不可达，且桌面端本就没有这条 Toast，删后双端同构。
+- **跨端介入跳转链整链下线** —— 桌面 `raceStore.openRaceIntervention` / `interventionFocus` 与 `RaceView` 审计卡 / 执行段两处 `nonce` 自动展开副作用；手机 `remoteStore.requestRaceIntervention` / `pendingRaceIntervention` / `clearPendingRaceIntervention`、`RacePage` 的消费 effect 与 `laneAutoIntervention`、`RaceLaneSheet.autoOpenIntervention`。赛马页泳道内 💬 人工补充指令（引擎 steer 通道，契约 422 / 687）**不受影响**。
+- **状态机零变更** —— `resolveEffectiveHostRaceLock` / `raceHostLockKey` / `hostLockUnlockedKeys` 与双端 store 的 `unlockRaceHostOnce` 原样保留：按 `raceId:stage` 记本阶段一次性放行、切阶段或完结自动复锁。
+
+### ④ 验证与待实测
+
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；定向 `npx vitest run` **4 文件 / 18 例全绿**（`src/renderer/src/components/race/ComposerHostLock.test.tsx`、桌面与手机 `RaceM3Controls.test.tsx`、`mobile/src/pages/SessionPage.raceM3.test.tsx`：锁条文案含「宿主发送已暂停」且**不含**「补充指令」、锁条内**只有 1 个按钮**且文案为「本阶段放行」、锁定期 textarea placeholder 不含「写盘」、放行后恢复输入与发送、切 `auditing` 自动复锁）。
+- 全仓 grep 十三项零命中（`src` + `mobile`）：`raceHostLockPlaceholder` / `raceHostLockSendToast` / `raceHostLockGoBuilder` / `raceHostLockGoAuditor` / `mobileRaceStageLabelKey` / `pendingRaceIntervention` / `requestRaceIntervention` / `clearPendingRaceIntervention` / `interventionFocus` / `openRaceIntervention` / `laneAutoIntervention` / `autoOpenIntervention` / `guardedSend`。
+- 按契约 417 **未跑全量**。**待用户实测**：双端在赛马 `building` / `repairing` / `auditing` 期间，宿主输入卡内只应剩单行灰字「赛马写盘中 · 宿主发送已暂停」+「本阶段放行」文字链（无补充指令按钮、输入框 placeholder 不重复锁文案）；点文字链后本阶段可发送，切阶段自动重新上锁。
+
+**行为口诀**：**「一个锁定状态在输入区只说一次 —— 一行灰字 + 一个放行链，别用色块和双药丸解释第三遍；跨端跳转入口归赛马页，输入区只管打字」**。
 
 > [← 返回总览](../index.md)

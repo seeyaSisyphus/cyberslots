@@ -21,6 +21,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { sanitizeWebDebugCard } from '@shared/webDebugCard';
+import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { mergeComposerLayout } from '@shared/composerLayout';
 import { sanitizeXAgentSettings } from '@shared/xagent';
@@ -933,6 +934,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     : undefined;
 
   return {
+    perfLogEnabled: perfLoggingEnabled(),
     themeMode: s.themeMode,
     language: s.language,
     // 桌面窗口关闭行为为桌面独占（手机端无入口）：仍投影只为旧版缓存包不崩。

@@ -6,8 +6,11 @@ import { useChatStore } from './chatStore';
 import {
   applyEnvelope,
   cleanupSessionRuntime,
+  estimateMessagesBytes,
   evictSessionHistories,
   historyTouchedAt,
+  MESSAGE_UNKNOWN_FIELD_MAX_NODES,
+  sampleUnknownMessageFieldBytes,
   pinnedHistories,
   resetQueueDispatchForTest,
   scheduleEvictSessionHistories,
@@ -281,5 +284,34 @@ describe('chatStoreRuntime memory eviction (byte budget + escape hatches)', () =
     cleanupSessionRuntime('active-run');
     vi.advanceTimersByTime(2500);
     expect(useChatStore.getState().ui['idle-1']?.messages.length).toBe(0);
+  });
+
+  it('accounts unknown nested payloads within sampling bounds and evicts over the 24MiB budget', () => {
+    const ids = ['active-s', ...Array.from({ length: 7 }, (_, index) => `idle-${index}`)];
+    const ui = Object.fromEntries(ids.map((id) => {
+      const base = makeUi(0);
+      const message = base.messages[0]!;
+      let payload: Record<string, unknown> = { value: 'x'.repeat(2 * 1024 * 1024) };
+      for (let depth = 0; depth < 3; depth += 1) payload = { nested: payload };
+      Object.assign(message, { futurePayload: payload });
+      return [id, base];
+    }));
+    useChatStore.setState({ activeSessionId: 'active-s', sessions: ids.map((id) => makeMeta(id)), ui } as never);
+    for (const [index, id] of ids.entries()) historyTouchedAt.set(id, index);
+
+    const sample = sampleUnknownMessageFieldBytes(ui['idle-0']!.messages[0]!);
+    expect(sample.bytes).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+    expect(sample.nodes).toBeLessThanOrEqual(MESSAGE_UNKNOWN_FIELD_MAX_NODES);
+    expect(estimateMessagesBytes(ui['idle-0']!.messages)).toBeGreaterThan(4 * 1024 * 1024);
+    evictSessionHistories((fn) => useChatStore.setState(fn), useChatStore.getState);
+    expect(useChatStore.getState().ui['idle-0']?.messages).toHaveLength(0);
+    expect(useChatStore.getState().ui['idle-6']?.messages).toHaveLength(1);
+
+    let malformed: Record<string, unknown> = { value: 'x' };
+    for (let depth = 0; depth < 20; depth += 1) malformed = { nested: malformed };
+    const weird = Object.assign(makeUi(0).messages[0]!, { futurePayload: malformed });
+    const bounded = sampleUnknownMessageFieldBytes(weird);
+    expect(bounded.nodes).toBeLessThanOrEqual(MESSAGE_UNKNOWN_FIELD_MAX_NODES);
+    expect(bounded.truncated).toBe(true);
   });
 });

@@ -58,7 +58,6 @@ import { RaceHorse } from '../../components/RaceHorse';
 import {
   MobileHostRaceLockBanner,
   MobileRaceMenuRows,
-  mobileRaceStageLabelKey,
 } from '../../components/RaceM3Controls';
 import { MobileSelect } from '../../components/SelectSheet';
 import { ContextRing, ModelEffortPicker, TowerSwitch } from '../../components/SessionToolbar';
@@ -148,7 +147,6 @@ export interface SessionComposerFooterProps {
   hostRaceLock?: EffectiveHostRaceLock | null;
   hostRaceLocked?: boolean;
   onUnlockRaceHost?: () => void;
-  onSteerLockedRace?: () => void;
   onCloneRace?: (clone: RaceCloneSource) => void;
   onOpenRaceFire: () => void;
   runtime: SessionRuntimeView | undefined;
@@ -451,7 +449,6 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     hostRaceLock,
     hostRaceLocked = false,
     onUnlockRaceHost,
-    onSteerLockedRace,
     onCloneRace,
     onOpenRaceFire,
     runtime,
@@ -642,13 +639,8 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               hasAttachmentsAbove={hasAttachmentRows}
             />
           )}
-          {hostRaceLock?.locked && hostRaceLocked && onSteerLockedRace && onUnlockRaceHost && (
-            <MobileHostRaceLockBanner
-              stage={hostRaceLock.lock.stage}
-              targetRole={hostRaceLock.lock.targetRole}
-              onSteerBuilder={onSteerLockedRace}
-              onUnlockOnce={onUnlockRaceHost}
-            />
+          {hostRaceLock?.locked && hostRaceLocked && onUnlockRaceHost && (
+            <MobileHostRaceLockBanner onUnlockOnce={onUnlockRaceHost} />
           )}
           <textarea
             ref={inputRef}
@@ -683,9 +675,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
             enterKeyHint={enterKeyHint}
             rows={1}
             placeholder={
-              hostRaceLocked && hostRaceLock
-                ? t('raceHostLockPlaceholder', { stage: t(mobileRaceStageLabelKey(hostRaceLock.lock.stage)) })
-                : goalMode
+              goalMode
                   ? t('inputPlaceholderGoal')
                   : swarmMode
                     ? t('swarmModePlaceholder')

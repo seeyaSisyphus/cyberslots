@@ -33,6 +33,8 @@ import {
   getSessionActivitySnapshot,
   useHostRaceSummaries,
   useHostRaceSummary,
+  useHostSidechatSummaries,
+  useHostSidechatSummary,
   useSessionActivity,
   useSessionActivityMap,
 } from './useSessionActivity';
@@ -105,6 +107,7 @@ describe('useSessionActivity（桌面）', () => {
     useChatStore.setState({
       sessions: [],
       ui: {},
+      sidechats: {},
       dispatching: {},
       sending: {},
       undoing: {},
@@ -293,5 +296,71 @@ describe('useSessionActivity（桌面）', () => {
     expect(renders, 'latestId 变化必须重渲染').toBeGreaterThan(1);
     expect(latestId).toBe('r2');
     expect(isRunning, '旧场仍在跑时不禁用运行位').toBe(true);
+  });
+
+  it('聚合挂载中的 sidechat 分支状态并隔离未挂载僵尸分支与高频消息流', async () => {
+    useChatStore.setState({
+      sessions: [
+        fixtureSession('H'),
+        fixtureSession('B1', { parentId: 'H', sidechat: true, status: 'running', updatedAt: 100 }),
+        fixtureSession('Z1', { parentId: 'H', sidechat: true, status: 'idle', unread: true, updatedAt: 99 }),
+      ],
+      sidechats: { H: ['B1'] },
+      ui: {},
+    });
+
+    let renders = 0;
+    let phase = '';
+    let hasUnread = false;
+    let hasRunning = false;
+
+    function SidechatProbe(): null {
+      const act = useSessionActivity('H');
+      const side = useHostSidechatSummary('H');
+      const allSide = useHostSidechatSummaries();
+      useSessionActivityMap();
+      renders += 1;
+      phase = act.displayPhase;
+      hasUnread = side.hasUnread;
+      hasRunning = Boolean(allSide.get('H')?.hasRunning);
+      return null;
+    }
+
+    await act(async () => {
+      root = createRoot(host);
+      root.render(<SidechatProbe />);
+    });
+    expect(phase).toBe('running');
+    expect(hasRunning).toBe(true);
+    expect(hasUnread).toBe(false);
+    expect(renders).toBe(1);
+
+    // 仅 B1 的 updatedAt / messages 变化不得重渲染行。
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          fixtureSession('H'),
+          fixtureSession('B1', { parentId: 'H', sidechat: true, status: 'running', updatedAt: 5000 }),
+          fixtureSession('Z1', { parentId: 'H', sidechat: true, status: 'idle', unread: true, updatedAt: 99 }),
+        ],
+      });
+    });
+    expect(renders).toBe(1);
+
+    // B1 完结未读后：行状态变为 idle + sidechatUnread=true。
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          fixtureSession('H'),
+          fixtureSession('B1', { parentId: 'H', sidechat: true, status: 'idle', unread: true, updatedAt: 6000 }),
+          fixtureSession('Z1', { parentId: 'H', sidechat: true, status: 'idle', unread: true, updatedAt: 99 }),
+        ],
+      });
+    });
+    expect(phase).toBe('idle');
+    expect(hasUnread).toBe(true);
+    expect(hasRunning).toBe(false);
+    expect(getSessionActivitySnapshot('H').sidechatUnread).toBe(true);
+    expect(getSessionActivityMap().get('H')?.sidechatUnread).toBe(true);
   });
 });

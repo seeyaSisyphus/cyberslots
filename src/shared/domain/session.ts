@@ -797,6 +797,36 @@ export interface WebDebugCard {
   summary?: string[];
 }
 
+/** 通用终态大结构外置引用。新增字段使用本结构时，主快照只携带不可变引用，正文按需回取。
+ *  既有 `content.progress.transcriptRef` 继续保持字符串形态，不做存储迁移。 */
+export interface SidecarBlobRef {
+  readonly kind: 'sidecar-blob';
+  readonly ref: string;
+  readonly bytes: number;
+  readonly count?: number;
+}
+
+export function isSidecarBlobRef(value: unknown): value is SidecarBlobRef {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const ref = value as Partial<SidecarBlobRef>;
+  return ref.kind === 'sidecar-blob' && typeof ref.ref === 'string' && ref.ref.length > 0 &&
+    typeof ref.bytes === 'number' && Number.isSafeInteger(ref.bytes) && ref.bytes >= 0;
+}
+
+/** 已纳入既有消息 schema 的顶层字段；新增字段不在此表时才会进入有界未知载荷巡检。 */
+export const UNIFIED_MESSAGE_KNOWN_FIELDS: ReadonlySet<string> = new Set([
+  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'steer', 'sentAsGoal',
+  'xagentDispatch', 'webDebugCard', 'raceResult', 'streaming', 'messageId', 'planDoc', 'planImplemented',
+  'planExitRequestId', 'continuedAfterStop', 'durationMs', 'toolCallId', 'title', 'toolKind', 'toolName',
+  'status', 'content', 'locations', 'reopenedAt', 'entries', 'sessionLevel', 'requestId', 'body',
+  'planReview', 'background', 'blocking', 'persistence', 'options', 'origin', 'browserAction',
+  'computerAction', 'answeredOptionId', 'answeredNote', 'resolvedAt', 'question', 'placeholder',
+  'prefill', 'defaultSelected', 'multiSelect', 'answeredOptionIds', 'canBack', 'planReviewIntent',
+  'allowFreeText', 'detail', 'retry', 'notice', 'message', 'stopReason', 'backgroundPending', 'backgroundKind',
+  'userStopped', 'usage', 'apiDurationMs', 'outputDurationMs', 'subagentDurationMs', 'engine',
+  'modelId', 'resolvedModel', 'effort', 'usageRepaired', 'usageCumulative', 'usageInputRepaired',
+]);
+
 /** One rendered item in the conversation stream. */
 export type UnifiedMessage =
   | {

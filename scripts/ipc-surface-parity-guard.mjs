@@ -56,6 +56,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript';
+import { channelPerfOverrideProblems } from './lib/channelPerfPolicy.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SELF_REL = 'scripts/ipc-surface-parity-guard.mjs';
@@ -500,8 +501,12 @@ function analyze(root, options = {}) {
     if (hasNamespaceIpcImport(sf)) problems.push(`main 文件使用 namespace import（不受支持）：${rel}`);
     if (ipcNames.size === 0) continue;
     const handleIpcLocals = new Set();
+    const sendToRendererLocals = new Set();
     for (const [local, imported] of importBindings(sf, 'util/ipcHandle')) {
       if (imported === 'handleIpc') handleIpcLocals.add(local);
+    }
+    for (const [local, imported] of importBindings(sf, 'util/ipcSend')) {
+      if (imported === 'sendToRenderer') sendToRendererLocals.add(local);
     }
     // 严格包装器识别：只接受「首参原样透传」的顶层函数/变量声明；拒绝
     // handleIpc('x:'+ch) / handleIpc(IPC.delta) 这类变换/忽略首参形态。
@@ -560,7 +565,8 @@ function analyze(root, options = {}) {
       const unknownName = ipcRefName(node, ipcNames);
       if (unknownName) mainUnknown.add(unknownName);
       if (ts.isCallExpression(node)) {
-        const arg = node.arguments[0];
+        const managedSend = ts.isIdentifier(node.expression) && sendToRendererLocals.has(node.expression.text);
+        const arg = node.arguments[managedSend ? 1 : 0];
         const name = arg ? ipcRefName(arg, ipcNames) : null;
         const cname = calleeName(node.expression);
         if (name) {
@@ -570,7 +576,7 @@ function analyze(root, options = {}) {
             mainOn.add(name);
           } else if (ts.isIdentifier(node.expression) && (handleIpcLocals.has(cname) || wrapperNames.has(cname))) {
             handlerCounts.set(name, (handlerCounts.get(name) ?? 0) + 1);
-          } else if (cname === 'send') {
+          } else if (cname === 'send' || managedSend) {
             senders.add(name);
             senderCalls++;
           }
@@ -609,6 +615,7 @@ function analyze(root, options = {}) {
   if (preloadInvoke.size < floors.preloadInvoke) problems.push(`地板塌陷：preload invoke ${preloadInvoke.size} < ${floors.preloadInvoke}`);
   if (handlers.size < floors.mainHandler) problems.push(`地板塌陷：main handler ${handlers.size} < ${floors.mainHandler}`);
   if (senders.size < floors.mainSender) problems.push(`地板塌陷：main sender ${senders.size} < ${floors.mainSender}`);
+  problems.push(...channelPerfOverrideProblems(root, { ipc: new Set(ipcKeys.values()) }));
 
   return {
     ipcKeys,
@@ -877,7 +884,9 @@ this.target.send(IPC.gamma);
 
   const setup = () => {
     rmSync(path.join(tmp, 'src/main'), { recursive: true, force: true });
+    rmSync(path.join(tmp, 'src/shared/channelPerfPolicy.ts'), { force: true });
     writeFixture(tmp, 'src/shared/ipc.ts', base);
+    writeFixture(tmp, 'src/shared/channelPerfPolicy.ts', `export const CHANNEL_PERF_OVERRIDES = Object.freeze([\n  { channel: 'alpha:one', transport: 'ipc', profile: 'long-async', reason: 'fixture' },\n]);\n`);
     writeFixture(tmp, 'src/preload/index.ts', preload);
     writeFixture(tmp, 'src/preload/webview.ts', webview);
     writeFixture(tmp, 'src/main/index.ts', main);
@@ -888,6 +897,14 @@ this.target.send(IPC.gamma);
   const analyzeFixture = () => analyze(tmp, { floors, allowWalk: true });
   const clean = analyzeFixture();
   check('全正例无问题', () => assert(clean.problems.length === 0, clean.problems.join('; ')));
+
+  check('通道预算覆写幽灵键必红', () => {
+    setup();
+    writeFixture(tmp, 'src/shared/channelPerfPolicy.ts', `export const CHANNEL_PERF_OVERRIDES = Object.freeze([\n  { channel: 'alpha:one', transport: 'ipc', profile: 'long-async', reason: 'ok' },\n  { channel: 'ghost:', transport: 'ipc', match: 'prefix', profile: 'long-async', reason: 'bad' },\n]);\n`);
+    const r = analyzeFixture();
+    assert(r.problems.some((p) => p.includes('幽灵 ipc 通道覆写') && p.includes('ghost:')), r.problems.join('; '));
+    assert(!r.problems.some((p) => p.includes('alpha:one')), r.problems.join('; '));
+  });
 
   check('缺 handler 必红', () => {
     writeFixture(tmp, 'src/main/index.ts', main.replace('handle(IPC.alpha, () => {});', ''));
@@ -906,6 +923,13 @@ this.target.send(IPC.gamma);
     writeFixture(tmp, 'src/main/index.ts', main.replace('this.target.send(IPC.gamma);', ''));
     const r = analyzeFixture();
     assert(r.problems.some((p) => p.includes('on 无 main sender')), r.problems.join('; '));
+  });
+
+  check('sendToRenderer 语义化推送入口计入 main sender', () => {
+    setup();
+    writeFixture(tmp, 'src/main/index.ts', `${main.replace('this.target.send(IPC.gamma);', 'sendToRenderer(this.target, IPC.gamma, {}, { mode: "coalesce-latest" });')}\nimport { sendToRenderer } from './util/ipcSend';\n`);
+    const r = analyzeFixture();
+    assert(!r.problems.some((p) => p.includes('on 无 main sender: IPC.gamma')), r.problems.join('; '));
   });
 
   check('缺 ipcMain.on 必红', () => {

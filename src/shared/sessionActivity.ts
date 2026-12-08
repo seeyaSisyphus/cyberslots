@@ -1,7 +1,7 @@
 import type { BackgroundTaskStatus } from './backgroundTask';
 import { isBackgroundRunning, type BackgroundCounts } from './boardSessions';
 import type { RaceStage } from './race';
-import { effectiveSessionRank } from './sessionFamily';
+import { effectiveSessionRank, SESSION_STATUS_RANK } from './sessionFamily';
 import type { SessionStatus } from './types';
 
 /** 对话回合自身处于运行或等待应答态（不同于 starting 引擎握手中）。 */
@@ -19,18 +19,20 @@ export interface ArchiveGateInput {
   status: SessionStatus;
   dispatching?: boolean;
   raceActive?: boolean;
+  sidechatActive?: boolean;
   undoing?: boolean;
   compacting?: boolean;
 }
 
 /** 会话是否禁止归档（主进程/桌面/手机唯一真源：涵盖 running / starting / awaiting /
- *  dispatching / raceActive / locked / undoing / compacting）。 */
+ *  dispatching / raceActive / sidechatActive / locked / undoing / compacting）。 */
 export function isSessionArchiveBlocked(input: ArchiveGateInput): boolean {
   return Boolean(
     input.locked ||
       input.undoing ||
       input.compacting ||
       input.raceActive ||
+      input.sidechatActive ||
       input.dispatching ||
       input.status === 'running' ||
       input.status === 'starting' ||
@@ -259,6 +261,179 @@ export function parseHostRaceStatusSignature(
   return summaries;
 }
 
+// ------------------------------------------------------------ host sidechat summary
+
+export interface HostSidechatFact {
+  id: string;
+  status: SessionStatus;
+  sending?: boolean;
+  dispatching?: boolean;
+  undoing?: boolean;
+  compacting?: boolean;
+  bgActive?: boolean;
+  unread?: boolean;
+  interrupted?: unknown;
+  updatedAt?: number;
+}
+
+export type HostSidechatPhase = 'awaiting' | 'running' | 'error' | 'unread' | null;
+
+/** 宿主会话名下挂载中的 Sidechat 分支正交聚合快照。 */
+export interface HostSidechatSummary {
+  count: number;
+  hasAwaiting: boolean;
+  hasRunning: boolean;
+  hasError: boolean;
+  hasUnread: boolean;
+  /** 存在运行中/待确认/启动中/在途分支（拦截宿主归档）。 */
+  active: boolean;
+  /** 存在运行中/待确认/报错/未读分支（驱动宿主标题旁按需微标）。 */
+  hasAttentionOrUnread: boolean;
+  /** 最高优先级跳转分支 id：awaiting > error > unread > running > 首条。 */
+  priorityTargetId: string | null;
+  /** 最高优先级展示相位：awaiting > running > error > unread > null。 */
+  phase: HostSidechatPhase;
+}
+
+export const NO_HOST_SIDECHAT: HostSidechatSummary = Object.freeze({
+  count: 0,
+  hasAwaiting: false,
+  hasRunning: false,
+  hasError: false,
+  hasUnread: false,
+  active: false,
+  hasAttentionOrUnread: false,
+  priorityTargetId: null,
+  phase: null,
+});
+
+function sidechatPhaseOf(
+  hasAwaiting: boolean,
+  hasRunning: boolean,
+  hasError: boolean,
+  hasUnread: boolean,
+): HostSidechatPhase {
+  if (hasAwaiting) return 'awaiting';
+  if (hasRunning) return 'running';
+  if (hasError) return 'error';
+  if (hasUnread) return 'unread';
+  return null;
+}
+
+/** 单宿主 Sidechat 分支聚合（只统计当前挂载中的活跃分支）。 */
+export function summarizeHostSidechats(
+  branches: readonly HostSidechatFact[] | undefined,
+): HostSidechatSummary {
+  if (!branches || branches.length === 0) return NO_HOST_SIDECHAT;
+  let hasAwaiting = false;
+  let hasRunning = false;
+  let hasError = false;
+  let hasUnread = false;
+  let active = false;
+  let priorityTargetId: string | null = null;
+  let bestScore = -1;
+  for (const branch of branches) {
+    const branchActivity = resolveSessionActivity({
+      status: branch.status,
+      sending: branch.sending,
+      dispatching: branch.dispatching,
+      undoing: branch.undoing,
+      compacting: branch.compacting,
+      bgActive: branch.bgActive,
+      interrupted: Boolean(branch.interrupted),
+    });
+    if (branchActivity.isAwaiting) hasAwaiting = true;
+    if (branchActivity.isRunning) hasRunning = true;
+    if (branchActivity.isError) hasError = true;
+    const branchUnread = isSessionUnreadVisible(branch, branchActivity);
+    if (branchUnread) hasUnread = true;
+    if (branchActivity.archiveBlocked) active = true;
+    const score = branchActivity.isAwaiting
+      ? 4
+      : branchActivity.isError
+        ? 3
+        : branchUnread
+          ? 2
+          : branchActivity.isRunning
+            ? 1
+            : 0;
+    if (score > bestScore) {
+      bestScore = score;
+      priorityTargetId = branch.id;
+    }
+  }
+  return {
+    count: branches.length,
+    hasAwaiting,
+    hasRunning,
+    hasError,
+    hasUnread,
+    active,
+    hasAttentionOrUnread: hasAwaiting || hasRunning || hasError || hasUnread,
+    priorityTargetId,
+    phase: sidechatPhaseOf(hasAwaiting, hasRunning, hasError, hasUnread),
+  };
+}
+
+export type HostSidechatSummaryCollection =
+  | ReadonlyMap<string, HostSidechatSummary>
+  | Readonly<Record<string, HostSidechatSummary>>;
+
+/** 低频 Sidechat 状态签名（不编码 updatedAt/消息流，流式期零重渲染）。 */
+export function encodeHostSidechatStatusSignature(hosts: HostSidechatSummaryCollection): string {
+  const entries = hosts instanceof Map ? [...hosts.entries()] : Object.entries(hosts);
+  if (entries.length === 0) return '';
+  const rows = entries
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([hostId, s]) => [
+      hostId,
+      s.count,
+      s.hasAwaiting ? 1 : 0,
+      s.hasRunning ? 1 : 0,
+      s.hasError ? 1 : 0,
+      s.hasUnread ? 1 : 0,
+      s.active ? 1 : 0,
+      s.priorityTargetId,
+    ]);
+  return JSON.stringify(rows);
+}
+
+/** 解析 {@link encodeHostSidechatStatusSignature}；损坏输入安全回落空表。 */
+export function parseHostSidechatStatusSignature(
+  signature: string | null | undefined,
+): ReadonlyMap<string, HostSidechatSummary> {
+  const summaries = new Map<string, HostSidechatSummary>();
+  if (!signature) return summaries;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(signature);
+  } catch {
+    return summaries;
+  }
+  if (!Array.isArray(parsed)) return summaries;
+  for (const row of parsed) {
+    if (!Array.isArray(row) || row.length < 8) continue;
+    const [hostId, count, awaiting, running, error, unread, active, priorityTargetId] = row;
+    if (typeof hostId !== 'string' || typeof count !== 'number') continue;
+    const hasAwaiting = awaiting === 1;
+    const hasRunning = running === 1;
+    const hasError = error === 1;
+    const hasUnread = unread === 1;
+    summaries.set(hostId, {
+      count,
+      hasAwaiting,
+      hasRunning,
+      hasError,
+      hasUnread,
+      active: active === 1,
+      hasAttentionOrUnread: hasAwaiting || hasRunning || hasError || hasUnread,
+      priorityTargetId: typeof priorityTargetId === 'string' ? priorityTargetId : null,
+      phase: sidechatPhaseOf(hasAwaiting, hasRunning, hasError, hasUnread),
+    });
+  }
+  return summaries;
+}
+
 // ------------------------------------------------------------ mobile sort projections
 
 /** 赛马对宿主会话的排序信号（移动端首页列表排序期消费）。 */
@@ -303,7 +478,7 @@ export type SessionDisplayPhase =
   | 'starting'
   | 'idle';
 
-export type SessionActivitySource = 'turn' | 'dispatch' | 'background' | 'race' | null;
+export type SessionActivitySource = 'turn' | 'dispatch' | 'background' | 'race' | 'sidechat' | null;
 
 export interface SessionActivityInput {
   status: SessionStatus;
@@ -319,6 +494,8 @@ export interface SessionActivityInput {
   bgActive?: boolean;
   /** 名下赛马聚合；缺省即无赛马。 */
   hostRace?: HostRaceSummary;
+  /** 名下 Sidechat 分支聚合；缺省即无分支。 */
+  hostSidechat?: HostSidechatSummary;
   /** 会话自身被打断。 */
   interrupted?: boolean;
   locked?: boolean;
@@ -331,7 +508,7 @@ export interface SessionActivitySnapshot {
   inFlight: boolean;
   conversationRunning: boolean;
   bgRunning: boolean;
-  /** 会话本体阻塞（awaiting/error）；会压过后台与宿主赛马的运行/等待信号。 */
+  /** 会话本体阻塞（awaiting/error）；会压过后台与宿主赛马/sidechat 的运行/等待信号。 */
   ownBlocking: boolean;
   isRunning: boolean;
   isAwaiting: boolean;
@@ -341,28 +518,36 @@ export interface SessionActivitySnapshot {
   source: SessionActivitySource;
   rank: number;
   raceActive: boolean;
+  sidechatActive: boolean;
+  sidechatUnread: boolean;
   archiveBlocked: boolean;
 }
 
-/** 综合裁决：本体回合 > 宿主赛马 > 后台任务；打断只在无其它活动时成立。 */
+/** 综合裁决：本体回合 > 宿主赛马 > 宿主 Sidechat > 后台任务；打断只在无其它活动时成立。 */
 export function resolveSessionActivity(input: SessionActivityInput): SessionActivitySnapshot {
   const { status } = input;
   const hostRace = input.hostRace ?? NO_HOST_RACE;
+  const hostSidechat = input.hostSidechat ?? NO_HOST_SIDECHAT;
   const inFlight = Boolean(input.sending || input.dispatching);
   const conversationRunning = status === 'running' || inFlight;
   // backgroundTasks 与 bgActive 是同一事实的两种投影；布尔信号为真时直接按活跃处理。
   const backgroundSignal = input.bgActive ? true : input.backgroundTasks;
   const bgRunning = !conversationRunning && isBackgroundRunning(status, input.bg, inFlight, backgroundSignal);
   const ownBlocking = status === 'awaiting' || status === 'error';
-  const isRunning = conversationRunning || (!ownBlocking && (bgRunning || hostRace.hasRunning));
-  const isAwaiting = status === 'awaiting' || (!conversationRunning && !ownBlocking && hostRace.hasAwaiting);
-  const isError = status === 'error';
+  const isRunning =
+    conversationRunning || (!ownBlocking && (bgRunning || hostRace.hasRunning || hostSidechat.hasRunning));
+  const isAwaiting =
+    status === 'awaiting' || (!conversationRunning && !ownBlocking && (hostRace.hasAwaiting || hostSidechat.hasAwaiting));
+  const isError = status === 'error' || (!conversationRunning && !ownBlocking && hostSidechat.hasError);
   const isInterrupted =
     !conversationRunning &&
     !ownBlocking &&
     !hostRace.hasAwaiting &&
     !hostRace.hasRunning &&
     !bgRunning &&
+    !hostSidechat.hasAwaiting &&
+    !hostSidechat.hasRunning &&
+    !hostSidechat.hasError &&
     (Boolean(input.interrupted) || hostRace.hasInterrupted);
   const displayPhase: SessionDisplayPhase = conversationRunning
     ? 'running'
@@ -370,12 +555,12 @@ export function resolveSessionActivity(input: SessionActivityInput): SessionActi
       ? 'awaiting'
       : status === 'error'
         ? 'error'
-        : hostRace.hasAwaiting
+        : hostRace.hasAwaiting || hostSidechat.hasAwaiting
           ? 'awaiting'
-          : hostRace.hasRunning
+          : hostRace.hasRunning || hostSidechat.hasRunning || bgRunning
             ? 'running'
-            : bgRunning
-              ? 'running'
+            : hostSidechat.hasError
+              ? 'error'
               : isInterrupted
                 ? 'interrupted'
                 : status === 'starting'
@@ -389,27 +574,50 @@ export function resolveSessionActivity(input: SessionActivityInput): SessionActi
           ? 'turn'
           : hostRace.hasRunning
             ? 'race'
-            : bgRunning
-              ? 'background'
-              : null
+            : hostSidechat.hasRunning
+              ? 'sidechat'
+              : bgRunning
+                ? 'background'
+                : null
       : displayPhase === 'awaiting'
         ? status === 'awaiting'
           ? 'turn'
           : hostRace.hasAwaiting
             ? 'race'
-            : null
-        : null;
-  const rank = effectiveSessionRank(status, {
+            : hostSidechat.hasAwaiting
+              ? 'sidechat'
+              : null
+        : displayPhase === 'error'
+          ? status === 'error'
+            ? null
+            : hostSidechat.hasError
+              ? 'sidechat'
+              : null
+          : null;
+  const sidechatHint = hostSidechat.hasRunning ? 'running' : hostSidechat.hasAwaiting ? 'awaiting' : undefined;
+  const baseRank = effectiveSessionRank(status, {
     dispatching: inFlight,
     bgRunning,
-    raceHint: hostRace.hasRunning ? 'running' : hostRace.hasAwaiting ? 'awaiting' : undefined,
+    raceHint: hostRace.hasRunning ? 'running' : hostRace.hasAwaiting ? 'awaiting' : sidechatHint,
   });
+  const rank =
+    !ownBlocking &&
+    !conversationRunning &&
+    !hostRace.hasRunning &&
+    !hostRace.hasAwaiting &&
+    !bgRunning &&
+    hostSidechat.hasError
+      ? Math.min(baseRank, SESSION_STATUS_RANK.error)
+      : baseRank;
   const raceActive = hostRace.active;
+  const sidechatActive = hostSidechat.active;
+  const sidechatUnread = hostSidechat.hasUnread;
   const archiveBlocked = isSessionArchiveBlocked({
     locked: input.locked,
     status,
     dispatching: inFlight,
     raceActive,
+    sidechatActive,
     undoing: input.undoing,
     compacting: input.compacting,
   });
@@ -426,6 +634,8 @@ export function resolveSessionActivity(input: SessionActivityInput): SessionActi
     source,
     rank,
     raceActive,
+    sidechatActive,
+    sidechatUnread,
     archiveBlocked,
   };
 }
@@ -440,17 +650,19 @@ export interface UnreadDisplayInput {
 
 /**
  * 会话是否应亮「已完成未查看」未读金点（双端列表行 / 折叠组头 / 手机卡片唯一真源，契约 202）：
- *  - 本体 `unread === true`，且未被本机已读账（`locallyReadAt >= updatedAt`）压制；
+ *  - 本体 `unread === true`（且未被本机已读账压制），或名下 Sidechat 分支存在可见未读（`activity.sidechatUnread`）；
  *  - 本体处于可收口空闲态（`idle` / `closed`、未被打断）且综合展示相位为 `'idle'`
  *    （进行中 / 后台在跑 / 投递在途 / 赛马在跑或待决 / 待处理 / 报错 / 启动中一律不亮）。
  */
 export function isSessionUnreadVisible(
   session: UnreadDisplayInput,
-  activity?: Pick<SessionActivitySnapshot, 'displayPhase'>,
+  activity?: Pick<SessionActivitySnapshot, 'displayPhase' | 'sidechatUnread'>,
   locallyReadAt?: number,
 ): boolean {
-  if (!session.unread) return false;
-  if (locallyReadAt !== undefined && locallyReadAt >= (session.updatedAt ?? 0)) return false;
+  const ownUnread =
+    Boolean(session.unread) &&
+    !(locallyReadAt !== undefined && locallyReadAt >= (session.updatedAt ?? 0));
+  if (!ownUnread && !activity?.sidechatUnread) return false;
   if ((session.status !== 'idle' && session.status !== 'closed') || Boolean(session.interrupted)) {
     return false;
   }

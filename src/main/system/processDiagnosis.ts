@@ -35,7 +35,7 @@ export interface RawProcRow {
 /** 单进程诊断结果（含两次采样派生的占用率）。 */
 export interface ProcUsage {
   pid: number;
-  ppid: number;
+  ppid?: number;
   name: string;
   /** 采样窗口内的 CPU 占用，按**整机**归一（0–100，多核合计口径）。 */
   cpuPercent: number;
@@ -60,6 +60,16 @@ export type DiagnosisVerdict =
   /** 两侧都不显著（例如系统空闲 / 刚回落）。 */
   | 'inconclusive';
 
+export interface ProcessRoleSummary {
+  source: 'app-metrics';
+  main: DiagnosisSide;
+  renderer: DiagnosisSide;
+  gpu: DiagnosisSide;
+  utility: DiagnosisSide;
+  otherApp: DiagnosisSide;
+  childProcesses: DiagnosisSide;
+}
+
 export interface DiagnosisReport {
   at: number;
   /** 触发时的整机读数。 */
@@ -78,6 +88,8 @@ export interface DiagnosisReport {
   verdict: DiagnosisVerdict;
   /** 判据说明（人话，直接进报告）。 */
   reason: string;
+  /** 仅应用内经 app.getAppMetrics() 精确识别；外部采集不得猜测 Electron 内部角色。 */
+  roleSummary?: ProcessRoleSummary;
 }
 
 /**
@@ -230,6 +242,7 @@ export function buildDiagnosisReport(input: {
   appUsage: ProcUsage[];
   externalUsage: ProcUsage[];
   at: number;
+  roleSummary?: ProcessRoleSummary;
 }): DiagnosisReport {
   const app = sideOf(input.appUsage);
   const external = sideOf(input.externalUsage);
@@ -277,6 +290,7 @@ export function buildDiagnosisReport(input: {
     rootPid: input.rootPid,
     verdict,
     reason,
+    ...(input.roleSummary ? { roleSummary: input.roleSummary } : {}),
   };
 }
 
@@ -320,14 +334,98 @@ export function summarizeDiagnosis(report: DiagnosisReport, topN = 5): string {
  * 「终端 → node」这条链上，而真正要判定的是**桌面应用**。实测直接 root 在探针自己身上时，
  * CyberSlots 的全部进程被算进「其余程序」—— 恰好把用户的问题答反了。
  *
- * 判据：名为 `CyberSlots.exe` 且**父进程不是另一个 `CyberSlots.exe`** 的那个
- * （渲染 / GPU / utility 进程的父进程都是主进程）。多实例时取常驻内存最大的。
- * 返回 `null` 表示应用没在跑 —— 调用方应如实说明口径，不得假装知道。
+ * 判据：兼容 `CyberSlots.exe` / `CyberSlots` / `cyberslots`，且父进程不是另一个
+ * 应用进程。启动器已退出但应用子树完整时仍可锚定；只有缺乏外部父进程且
+ * 没有任何应用子进程的孤立单进程才 fail-closed 返回 `null`。多实例取最大常驻内存根。
  */
+export function normalizeProcessBaseName(name: string): string {
+  const withoutDeleted = name.trim().replace(/ \(deleted\)$/u, '');
+  return withoutDeleted.split(/[\\/]/u).pop()!.toLowerCase();
+}
+
+function isAppMainProcess(row: RawProcRow): boolean {
+  return /^cyberslots(?:\.exe)?$/u.test(normalizeProcessBaseName(row.name));
+}
+
+function isAppRelatedProcess(row: RawProcRow): boolean {
+  const name = normalizeProcessBaseName(row.name);
+  return isAppMainProcess(row) || /^cyberslots helper(?: \([^)]+\))?$/u.test(name);
+}
+
 export function detectAppRoot(rows: RawProcRow[]): RawProcRow | null {
-  const isApp = (r: RawProcRow): boolean => /^cyberslots\.exe$/i.test(r.name);
-  const appPids = new Set(rows.filter(isApp).map((r) => r.pid));
-  const roots = rows.filter((r) => isApp(r) && !appPids.has(r.ppid));
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  const appPids = new Set(rows.filter(isAppRelatedProcess).map((row) => row.pid));
+  const roots = rows.filter((row) => {
+    if (!isAppMainProcess(row) || appPids.has(row.ppid)) return false;
+    if (row.ppid <= 1 || byPid.has(row.ppid)) return true;
+    return rows.some((child) => child.ppid === row.pid && isAppRelatedProcess(child));
+  });
   if (roots.length === 0) return null;
   return roots.sort((a, b) => b.workingSetBytes - a.workingSetBytes)[0] ?? null;
+}
+
+export interface TopologyProcessGroups {
+  root: RawProcRow[];
+  sameApplicationName: RawProcRow[];
+  otherDescendants: RawProcRow[];
+  external: RawProcRow[];
+}
+
+export function buildTopologyProcessGroups(rows: RawProcRow[], rootPid: number): TopologyProcessGroups {
+  const { ours, others } = attributeByTree(rows, rootPid);
+  return {
+    root: ours.filter((row) => row.pid === rootPid),
+    sameApplicationName: ours.filter((row) => row.pid !== rootPid && isAppRelatedProcess(row)),
+    otherDescendants: ours.filter((row) => row.pid !== rootPid && !isAppRelatedProcess(row)),
+    external: others,
+  };
+}
+
+export interface AppMetricRoleRow {
+  pid: number;
+  type: string;
+  cpu?: { percentCPUUsage?: number };
+  memory?: { workingSetSize?: number };
+}
+
+export function buildProcessRoleSummary(
+  metrics: readonly AppMetricRoleRow[],
+  appUsage: readonly ProcUsage[],
+): ProcessRoleSummary {
+  const usageByPid = new Map(appUsage.map((row) => [row.pid, row]));
+  const metricPids = new Set(metrics.map((metric) => metric.pid));
+  const groups: Record<keyof Omit<ProcessRoleSummary, 'source'>, ProcUsage[]> = {
+    main: [],
+    renderer: [],
+    gpu: [],
+    utility: [],
+    otherApp: [],
+    childProcesses: [],
+  };
+  for (const metric of metrics) {
+    const sampled = usageByPid.get(metric.pid);
+    const usage: ProcUsage = sampled ?? {
+      pid: metric.pid,
+      name: metric.type,
+      cpuPercent: 0,
+      memoryBytes: Math.max(0, metric.memory?.workingSetSize ?? 0) * 1024,
+    };
+    if (metric.type === 'Browser') groups.main.push(usage);
+    else if (metric.type === 'Tab') groups.renderer.push(usage);
+    else if (metric.type === 'GPU') groups.gpu.push(usage);
+    else if (metric.type === 'Utility') groups.utility.push(usage);
+    else groups.otherApp.push(usage);
+  }
+  for (const usage of appUsage) {
+    if (!metricPids.has(usage.pid)) groups.childProcesses.push(usage);
+  }
+  return {
+    source: 'app-metrics',
+    main: sideOf(groups.main),
+    renderer: sideOf(groups.renderer),
+    gpu: sideOf(groups.gpu),
+    utility: sideOf(groups.utility),
+    otherApp: sideOf(groups.otherApp),
+    childProcesses: sideOf(groups.childProcesses),
+  };
 }

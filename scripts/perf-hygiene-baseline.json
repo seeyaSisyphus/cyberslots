@@ -1,0 +1,5748 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "path": "src/main/app/appUpdate.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/app/appUpdate.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/app/appUpdate.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { void this.check(false).catch(() => undefined); }, APP_UPDATE_CHECK_INTERVAL_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/browserScreencast.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval( () => void this.pollTick(), Math.max(this.profile.intervalMs, POLL_MIN_INTERVAL_MS), )",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/browserScreencast.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => void this.pollTick(), Math.max(this.profile.intervalMs, POLL_MIN_INTERVAL_MS))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/browserScreencast.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => void this.pollTick(), PAUSED_RETRY_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/builtinTracing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(outputFile, \"utf8\")",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/builtinTracing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/builtinTracing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(outputFile, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/builtinTracing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(targetFile, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/builtinTracing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(this.tempPath, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/chromePaths.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/chromePaths.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(s.exe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/chromePaths.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(s.profileDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/chromePaths.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(profileDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/diagnosticsTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/diagnosticsTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(targetDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/diagnosticsTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(targetDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/diagnosticsTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmpPath, targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/diagnosticsTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmpPath, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/EverydayBrowserHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/EverydayBrowserHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(dir)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(full)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(stagingDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(uploadsRoot)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(uploadsRootReal)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(payloadDirOf(sessionId))",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(stagingDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(uploadsRoot)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(full, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(subReal, { recursive: true, force: true })",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(target, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(targetReal, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(uploadsRootReal, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/inlineUpload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(fd, dataVerdict.buffer)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/mockTools.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(verdict.realPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/mockTools.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(verdict.realPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(d)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(join(dir, f))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(userDataDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(d, { mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(userDataDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(parent)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(join(dir, old.f), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(fd, text, { encoding: \"utf8\" })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/performanceTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/performanceTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(targetPath), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/performanceTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmpPath, targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/performanceTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmpPath, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(cmd)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(exe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(next)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(outPath), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(outPath, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmpOut, targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screencastTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmpOut, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screenshotTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/screenshotTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(realTarget)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/toolResult.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/toolResult.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(targetPath), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/toolResult.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmpPath, targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/toolResult.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmpPath, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/toolResult.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmpPath, data, { flag: \"wx\" })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/uploadPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(raw)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/uploadPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(raw)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/visualCompareTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(verdict.realPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/browser/visualCompareTool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(verdict.realPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(distExe, exe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(c)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dev)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(distExe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(distStamp)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(exe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(icon)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(manifest)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(script)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(stampFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(distStamp, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(stampFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(profileDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/computer/ComputerService.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => void this.streamTick(), profile.intervalMs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/config/engineConfigs.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "versionCache = new Map<string, { value?: string; failedAt?: number; fingerprint?: string }>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(src, dest)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dest)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(runsFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(taskDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(runsFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { if (!sessions.hasSession(sessionId)) finish({ ok: false, error: L('会话已删除', 'Session deleted') }); }, 2000)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/cronRunSupport.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(check, 1000)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/cron/CronService.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => this.tick(), TICK_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(persistRootDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityFailure.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(logDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityFailure.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(a)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityFailure.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(b)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityFailure.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityFailure.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(latest)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(allowedDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(anchored)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(resolvedCandidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(allowedDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(resolvedCandidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravitySubagentTranscript.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityTranscriptWatch.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityTranscriptWatch.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityTranscriptWatch.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(resolved)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWarmup.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWarmup.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWarmup.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.deps.rootDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWarmup.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWorkflowIO.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWorkflowIO.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/antigravityWorkflowIO.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "textCache = new Map<string, { size: number; mtimeMs: number; snapshot: AntigravityWorkflowTextSnapshot }>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/fixtures/fakeAgent.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/fixtures/fakeAgent.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/fixtures/fakeAgent.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/fixtures/fakeAgent.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(script, fakeAgentSource(logPath, options))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/antigravity/fixtures/fakeAgent.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(script, prelude)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/attachments.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/builtinMcp.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/builtinMcp.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTracker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTracker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(dir, '.git'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTracker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(this.file(sessionId), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerAttribution.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerAttribution.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(canonical)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerLedgerCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerLedgerCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerLedgerCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(host.dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerLedgerCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(f, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerLedgerCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(host.file(sessionId), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerList.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(abs)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerList.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(touchedKey)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerList.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerList.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(join(root, rel))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerSemantic.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(abs)",
+      "count": 6,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerSemantic.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(cur)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerSemantic.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(abs)",
+      "count": 5,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerSemantic.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerTurnScan.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerTurnScan.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(abs)",
+      "count": 5,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(item.abs)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(root, rel))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(abs), { recursive: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(abs, { force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/changeTrackerUndo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(abs, merged.content, { encoding: 'utf8', flag: expectedWriteId === null ? 'wx' : 'w' })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeHome.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(legacy)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeMcpConfig.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeMcpConfig.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeMcpConfig.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeOutputPoller.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => void this.pollOnce(toolUseId), OUTPUT_POLL_INTERVAL_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeSkillProposalProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmpDir, { recursive: true, force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeSkillProposalProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync( settingsFile, JSON.stringify({ env: { [SKILL_PROPOSALS_ENV]: '1', [REMOTE_ENV_TYPE_ENV]: 'local' }, disableAllHooks: true, }), 'utf8', )",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/claudeSubagents.ts",
+      "rule": "P4-parent-string-retained",
+      "signature": "card.tail.slice(-SUBAGENT_TAIL_EMIT)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/modelWindows.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/modelWindows.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.filePath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/resolveClaude.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/claude/resolveClaude.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(packageRoot)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(shim)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(shim, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(shim)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(shim)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "latestCache = new Map<string, LatestEntry>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateDiscovery.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "selfCheckCache = new Map<string, { value?: SelfCheckResult; at?: number; failedAt?: number }>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(src, dest, fsConstants.COPYFILE_FICLONE)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(src, dest)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(backupPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dp.partPath)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(partPath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(preferred)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(backupPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(backupPath, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(stagePath, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(adopted)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(dp.partPath)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateExecutors.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(partPath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateHistory.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateHistory.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(backupPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateHistory.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateHistory.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliUpdateHistory.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliVersionProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/cliVersionProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/claudeCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(projectRoot, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/claudeCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/claudeCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/claudeCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, jsonl, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, artifact, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dshSessionDir(home, cwd, id))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(projectDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(projectDir, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/dshCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, packed)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/imagePayload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/imagePayload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(target), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/imagePayload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/imagePayload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/imagePayload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/imagePayload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, bytes)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/inlineImages.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(a)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(b)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(c)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codec/ompCodec.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, artifact, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/codexCatalogProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(cachePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/codexCatalogProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(home)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/codexCatalogProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(cachePath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/codexCatalogProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/directExposureCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(outPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/directExposureCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(srcPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/directExposureCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(outPath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/directExposureCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(srcPath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/codex/directExposureCatalog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(outPath, patched, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(direct)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(sessionsRoot)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(outDir, { recursive: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir, { withFileTypes: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(root)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compactionReaders.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(found.file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compatAudit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "appendFileSync(targetFile, JSON.stringify({ ts, engine, kind, detail, sample }) + '\\n', 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/compatAudit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(join(userData, 'logs'), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/documentFailureCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.file)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/documentFailureCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/documentFailureCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, this.file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/documentFailureCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, JSON.stringify(this.entries, null, 2), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/documents.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/documents.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshHostRegistry.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.directory, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshHostRegistry.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(this.directory)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshHostRegistry.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshHostRegistry.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 4,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(found.file, backup)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(result.backup, tmp)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(result.backup)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(root, { withFileTypes: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(log.file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, result.file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(result.backup, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(found.file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(result.file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/dshRepair.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(fd, packed)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/DshServerHost.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { if (Date.now() > deadline) fail(L('dsh web 启动超时', 'dsh web startup timed out')); }, 500)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/resolveDsh.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(binTs)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/resolveDsh.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))",
+      "count": 5,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/resolveDsh.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(src, 'apps', 'cli', 'package.json'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/resolveDsh.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(cli)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/dsh/resolveDsh.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "nodeCheckCache = new Map<string, Promise<void>>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineCliUpdate.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(part)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineCliUpdate.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(part)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(from, staged, fsConstants.COPYFILE_FICLONE)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(from, staged)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(targetPath, backupPath, fsConstants.COPYFILE_FICLONE_FORCE)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(targetPath, backupPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(backupPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(opts.backupPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(partPath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(targetPath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(from, to)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(staged, to)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(path, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(partPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/engineResumableDownload.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "assetCache = new Map<string, ReleaseAssetCacheEntry>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/fileMutationRisk.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/fileMutationRisk.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(join(root, rel))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/handoverDocuments.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/handoverDocuments.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/imageCap.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/kapAttachments.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/KapServerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/KapServerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(entry)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/KapServerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/KapServerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(dir, name), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/KapServerHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(home, 'server.token'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/kapWsClient.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => this.transcriptIngress.onTick(Date.now()), 250)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => void this.reconcileActivePrompt().catch(() => undefined), 15_000)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/mcpToolHints.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(configPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/mcpToolHints.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(configPath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(jrnFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(snapFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.dir(), { recursive: true })",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(jrnFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(snapFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(packageJson)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(darwinPnpmGlobal)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(fnmBase)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(nvmNodes)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(pnpmGlobal)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(pnpmHomeGlobal)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/npmGlobal.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(packageJson, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/omp/attachmentNotes.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/omp/hostToolsBridge.ts",
+      "rule": "P4-parent-string-retained",
+      "signature": "this.stderrTail.slice(-500)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/omp/ompRuntimeSync.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(resumePath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/omp/ompWire.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/omp/resumeTarget.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/omp/resumeTarget.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(resumeSessionId)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/ompShared/ompHome.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(xdg, 'omp'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/ompShared/resolveOmp.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(agentDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/ompShared/resolveOmp.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/ompShared/resolveOmp.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/ompShared/subagentUsage.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(tmpdir())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/opencode/OpencodeCatalogWatcher.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/opencode/OpencodeCatalogWatcher.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/opencode/resolveOpencode.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(p)",
+      "count": 4,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(forkFrom)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(resumePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.sessionFile)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.opts.sessionDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/piCatalogProbe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tempCwd, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/resolvePi.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/resolvePi.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/resolvePi.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/pi/resolvePi.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/pi.plugin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(engineSessionId)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/subagentHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/subagentHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, goalFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/subagentHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/subagentHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, content, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/subagentHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, lines.join('\\n'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/plugins/subagentHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, goalOverlayYaml, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/exporter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(snapshotPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/exporter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(wirePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/exporter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(input.dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/exporter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/exporter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/exporter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, content, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/flightRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/flightRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(root, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/flightRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/flightRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/runtimeWire/flightRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\\n`, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionEventHandlers.ts",
+      "rule": "P4-parent-string-retained",
+      "signature": "nl >= 0 && nl + 1 < tail.length ? tail.slice(nl + 1) : tail.slice(sliceStart)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), { force: true, })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync( this.host.messagesFile(sessionId).replace(/\\.json$/, '.undo-bak.json'), JSON.stringify(messages), 'utf8', )",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionPersistenceHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(cwd, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionPersistenceHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionRuntimeFacadeHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionRuntimeFacadeHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(jf)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionRuntimeFacadeHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionRuntimeFacadeHelpers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(jf)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionRuntimeLifecycle.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionUsageLedgerCoordinator.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionUsageLedgerCoordinator.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionUsageLedgerCoordinator.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/sessionUsageLedgerCoordinator.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(this.host.messagesFile(s.meta.id))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/shadowGitGuard.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(metaFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/shadowGitGuard.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(join(this.host.userDataDir(), 'shadow-git'), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/shadowGitGuard.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(metaFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/session/shadowGitGuard.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.markerFile(), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/sessionExport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(result.filePath, markdown, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/sessionLogExport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/sessionLogExport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(dir, f), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/sessionLogExport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(logDir(), 'compat-audit.jsonl'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/sessionLogExport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(result.filePath, json, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/SessionManager.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(this.messagesFile(sessionId))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/SessionManager.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { this.sweepIdleAdapters(); this.evaluateLongSilenceInvariants(); void this.messageStore.enforceResidentCapFully(this.desktopActiveSessionId).catch(() => undefined); }, this.ADAPTER_SWEEP_INTERVAL_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/SessionManager.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => this.sweepUsageCheckpoints(), this.USAGE_CHECKPOINT_SWEEP_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(gitdir, 'HEAD'))",
+      "count": 6,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(cur)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(abs), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(dest), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(gitdir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(join(gitdir, 'info'), { recursive: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(abs, { force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(gitdir, { recursive: true, force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmpWorkTree, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(abs, data, { flag: !exists && exclusiveIfAbsent ? 'wx' : 'w' })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(bse, base, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(cur, current, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(dest, content.stdout)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, '', 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(join(gitdir, 'info', 'exclude'), SHADOW_EXCLUDE.join('\\n') + '\\n', 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(oth, other, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(this.emptyExcludesPath(gitdir), '', 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGitLock.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(lockPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGitLock.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "unlinkSync(lockPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGitObserver.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.logDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/shadowGitObserver.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => this.report(), this.reportIntervalMs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/spawnProbe.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { let active = false; try { active = opts.onTick?.() === true; } catch { active = false; } if (active) lastActivity = Date.now(); if (stallMs > 0 && Date.now() - lastActivity >= stallMs && !killing) { stalled = true; timed",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/subagentTranscriptFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(derived)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/systemNode.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/systemNode.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/transcriptSidecar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dst)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/transcriptSidecar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/transcriptSidecar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/transcriptSidecar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(sidecarDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/transcriptSidecar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/upgradeMarker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/upgradeMarker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(path), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/upgradeMarker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/upgradeMarker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/upgradeMarker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(upgradeMarkerPath(dir), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/upgradeMarker.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, `${JSON.stringify(marker, null, 2)}\\n`, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/mcpImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/mcpImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillProposalReceipts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillProposalReceipts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(dirname(file), ORIGIN_MARKER))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(dirname(it.path), '.cyberslots-origin.json'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(orphanDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/extension/skillService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.srcDir(entry))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/externalFolderTarget.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/externalFolderTarget.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/browse.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "stalledVolumeCache = new Map<string, number>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fileWatcher.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(exe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(resolve(raw))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(join(dir, name))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "unlinkSync(join(dir, entries[i]!.name))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, bytes)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/fs/guard.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(cur)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(from, to)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(lockPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(f, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(targetPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "unlinkSync(lockPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(f, data, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(channel, ...args)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.antigravityAccountsUpdated, wireSnap)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.appNewChat)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.appOpenExternalFolder, delivery)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.dshCatalogUpdated, catalog)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.engineCliUpdateDone, outcome)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.engineCliUpdateProgress, progress)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.opencodeCatalogUpdated, catalog)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.opencodeIntegrationsUpdated, snap)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.sessionActivate, sessionId)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.systemThemeChanged, dark)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "mainWindow.webContents.send(IPC.systemThemeChanged, mode === 'dark')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "win.webContents.send(IPC.appNewChat)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "win.webContents.send(IPC.darwinLoginEnvReady, { applied: loginEnv.applied })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "win.webContents.send(IPC.systemThemeChanged, resolved === 'dark')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(userConfigPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.cfg.dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(userConfigPath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(this.endpointFile(), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/infra/mcpLoopback.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, script, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/ipc/appUpdate.ipc.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/ipc/appUpdate.ipc.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "w.webContents.send(IPC.appUpdateState, state)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/ipc/engine.ipc.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { for (const engine of engineCliUpdateQueued()) { void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => { invalidateCliSnapshots(); }); } }, 30_000)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/ipc/race.ipc.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/ipc/worktree.ipc.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "w.webContents.send(IPC.fsFileChanged, paths)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "appendFileSync(file, line + '\\n', 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(logDir())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(target)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(logDir(), { recursive: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(logDir())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/log/logger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "unlinkSync(target)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/NotificationCenter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(f)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/NotificationCenter.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(f, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/NotifyPopupWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win?.webContents.send('notify-popup:show', { title: item.title, body: item.body, kind: item.kind, theme, })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/NotifyPopupWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('notify-popup:theme', mode)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(c)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dev)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(exe)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(stampFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(stampFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/notify/ToastRegistrar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(src)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/outbox.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/outbox.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/outbox.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/outbox/OutboxStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/outbox/OutboxStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(this.filePath), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/outbox/OutboxStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.filePath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-arrow', { arrow, arrowOffset })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-closing')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-language', next.language)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-language', this.settings.get().language)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-theme', mode)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-theme', this.resolvedTheme())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:bubble-update-body', { body, sessionId })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send(IPC.petBubbleShow, { ...enrichedPayload, arrow, arrowOffset, })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetBubbleWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send(IPC.petBubbleShow, { ...this.currentPayload, theme: this.resolvedTheme(), arrow, arrowOffset, })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetWindow.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => this.dragTick(), DRAG_TICK_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "main.webContents.send(IPC.sessionActivate, sessionId)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:entering')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:leaving')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send('pet:status', mood)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/pet/PetWindow.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send(IPC.petMood, mood)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/cliExecutable.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/cliExecutable.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/cliExecutable.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(filePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backend-win32.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(icoPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(iconSourcePath, join(resourcesDir, 'icon.icns'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(backupDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(bundledIcon)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(candidate)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(ports.iconSourcePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(workflowDir)",
+      "count": 5,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(contentsDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(workflowDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(resourcesDir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(stagingContents, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(contentsDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(workflowDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(bundledIcon)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(iconSourcePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(backupDir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(stagingDir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/darwin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(workflowDir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/desktopAction.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/desktopAction.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/desktopAction.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/desktopAction.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/kde.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/kde.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/kde.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/kde.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/nemo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/nemo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/nemo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/nemo.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/thunar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/thunar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/thunar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/backends/thunar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/env.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(icon)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/contextMenu/win32Exe.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(p, opts)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "ports.existsSync(darwinLaunchAgentPath(ports.homeDir))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "ports.existsSync(plistPath)",
+      "count": 4,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "ports.mkdirSync(dirname(plistPath), { recursive: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "ports.readFileSync(plistPath, 'utf8')",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "ports.rmSync(plistPath, { force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(p, enc)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/darwinAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(p, opts)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/linuxAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/linuxAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/linuxAutostart.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(file, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/linuxSystemdOomPolicy.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(filePath), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/linuxSystemdOomPolicy.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(filePath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/loginShellPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/loginShellPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/loginShellPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/loginShellPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/npmExecutable.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/npmExecutable.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "realpathSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/npmExecutable.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(filePath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(filePath), { recursive: true })",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(lockDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(filePath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(ownerFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(filePath, corruptCopy)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(lockDir, stalePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(stalePath, lockDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(lockDir, { recursive: true, force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(stalePath, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/platform/processOwnership.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(lockDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(join(dir, old.f), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(join(dir, f))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, html, { encoding: 'utf8', flag: 'wx' })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(picked.filePath, buildHtmlExport(record.raw, record.info), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/preview/PreviewProtocol.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => store.sweep(), SWEEP_INTERVAL_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountCliLog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(tokenFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountCliLog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(logDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountCliLog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(tokenFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountCliLog.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountEnvironment.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountLogin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(binDir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountLogin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountLogin.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(shim, '#!/bin/sh\\nexit 0\\n', { mode: 0o755 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.options.rootDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(join(this.options.rootDir, 'accounts', `slot-${slot}`), { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(slotTokenPath(this.options.rootDir, slot), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(dir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(rootDir, 'accounts', `slot-${slot}`))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(slotTokenPath(rootDir, slot))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(input.rootDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(rootDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dir, { withFileTypes: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(logDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountPoolStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(token)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountQuotaCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountQuotaCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(rootDir, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/accountQuotaCache.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/fixtures/fakeLoginCli.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/providers/antigravity/fixtures/fakeLoginCli.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(cliPath, source)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/engineArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/engineArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(sessionsRoot)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/engineArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(join(sessionsRoot, ws))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/engineArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(sessionsRoot)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/engineArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/raceHistoryStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.directory, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/raceHistoryStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(this.directory)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/raceHistoryStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.path(raceId), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/raceHistoryStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(join(this.directory, name), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/race/raceHistoryStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(this.path(raceId), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/attachmentStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/attachmentStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/lanRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.certPath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/lanRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(this.keyPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/lanRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(this.dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/lanRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.certPath, 'utf8')",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/lanRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.metaPath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/relayLeg.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { const ws = this.ws; if (!ws || ws.readyState !== WebSocket.OPEN) return; const now = Date.now(); const sinceTick = this.lastKeepaliveTickAt ? now - this.lastKeepaliveTickAt : KEEPALIVE_INTERVAL_MS; this.lastKeepaliveTick",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/remoteIpc.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(res.filePath, pem, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/remoteService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "win.webContents.send(IPC.remoteStatusChanged, this.statusView())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/rpcSessionReadHandlers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/rpcSessionReadHandlers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(sel.attachmentPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/screencastHub.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => this.scanUpgrades(), UPGRADE_SCAN_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/tailscaleRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(cachedBin)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/tailscaleRelay.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(cand)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/webPushService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/webPushService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(file), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/remote/webPushService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/slash/slashService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(cur, '.git'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/slash/slashService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(root.dir)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/slash/slashService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(p), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/slash/slashService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(claudeBuiltinCachePath(), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/slash/slashService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(p)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/stt/vertex/VertexAuth.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "tokenCache = new Map<string, CachedToken>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/swarm/swarmPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(accountsDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/swarm/swarmPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(root)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/swarm/swarmPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/swarm/swarmPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(accountsDir, { withFileTypes: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/swarm/swarmPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(realFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/swarm/swarmPath.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(realSwarm)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/system/deviceMonitor.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(() => { this.sample(); }, this.sampleIntervalMs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/system/diagnostics.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(diagnosticsRoot(), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/system/diagnostics.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(file, JSON.stringify(report, null, 2), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/system/diagnostics.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(reportPath(report.at, 'txt'), summarizeDiagnosis(report) + '\\n', 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/terminal/TerminalService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(cwd)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/terminal/TerminalService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(homedir())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/trust/trustDrivers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/trust/trustDrivers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(codexHomeDir(), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/trust/trustDrivers.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/trust/trustService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dirname(this.file()), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/trust/trustService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(this.file(), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/dshCredential.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(envFile)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/dshCredential.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/dshCredential.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(envFile, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/dshCredential.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/engineConfigCredentials.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/engineConfigCredentials.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(configPath, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/engineConfigCredentials.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/holidayCalendar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/holidayCalendar.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/pricing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/pricing.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/providerQuota.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/providerQuota.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(path, 'utf8')",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/usageLedger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/usageLedger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/usage/usageLedger.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/atomicFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(file, dest)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/atomicFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(dirname(file))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/atomicFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "renameSync(tmp, file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/atomicFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(join(dirname(file), n), { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/atomicFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tmp, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/atomicFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(tmp, data, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/chromeProfiles.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(s.profileDir)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/jsonFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/jsonFile.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(a)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(b)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(entryPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(variant)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(cur)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(a)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(b)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(cur)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(parent)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(real)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/util/pathIdentity.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "darwinCaseCache = new Map<number, boolean>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/bookmarks.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(app.getPath('userData'), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeHistoryStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(app.getPath('userData'), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(profileDir, 'Bookmarks'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(profileDir, 'History'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(spec.profileDir, 'Default'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(spec.profileDir, { withFileTypes: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(profile.profileDir, 'Bookmarks'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(join(profileRoot, 'Local State'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/chromeImport.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/passwordStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(app.getPath('userData'), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/protocolName.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "nameCache = new Map<string, string | null>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(REC_NET_ROOT, { recursive: true, mode: 0o700 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readdirSync(REC_NET_ROOT)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(path, { recursive: true, force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(tab.recordNet.path, { force: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordArtifacts.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(path, payload.json, { mode: 0o600 })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordCrop.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(step.attachmentPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordCrop.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(opts.root, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/recordCrop.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(path, png)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/urlPool.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(app.getPath('userData'), { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webAgentCapture.ts",
+      "rule": "P6-unmanaged-interval",
+      "signature": "setInterval(fireNudge, BUILTIN_WCV_NUDGE_INTERVAL_MS)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webAnnotationRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "rmSync(dir, { recursive: true, force: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webAnnotationRecorder.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(p, out.toPNG())",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "g.popup.webContents.send(IPC.webEvent, state)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "g.popup.webContents.send(IPC.webPermissionAsk, ask)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "p.g.popup.webContents.send(IPC.webPermissionAsk, null)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "popup.webContents.send(IPC.webChromeLocale, lang)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "popup.webContents.send(IPC.webTheme, mode)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send(channel, payload)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "this.win.webContents.send(IPC.sessionActivate, sessionId)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webDownloadHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(rec.savePath)",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webDownloadHost.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webDownloadHost.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "g.popup.webContents.send(IPC.webDownloadEvent, evt)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webSessionPartition.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(storagePath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/webbrowser/webTabRestoreStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "mkdirSync(dir, { recursive: true })",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/windowTheme.ts",
+      "rule": "P6-unmanaged-renderer-send",
+      "signature": "win.webContents.send(IPC.windowChromeStateChanged, state)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/gitRunner.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(join(root, rel))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/sessionGitState.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(cur, '.git'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/sessionGitState.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(dir, '.git'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/sessionGitState.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(ancestorResolved)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/sessionGitState.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "lstatSync(base.abs)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/sharedDeps.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(srcModules)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/worktreeManage.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/worktreeManage.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(repoRoot)",
+      "count": 4,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/worktreeMerge.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(e.path)",
+      "count": 6,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/worktreeMerge.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(e.repoRoot)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync((stat as any).target)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(e.path)",
+      "count": 4,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(e.repoRoot)",
+      "count": 3,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(first.path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(join(e.path, '.gitmodules'))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(nmPath)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(pe.path)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/WorktreeService.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(pe.repoRoot)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/xagent/XAgentTaskStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "copyFileSync(file, `${file}.v${version}.bak`)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/xagent/XAgentTaskStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(file)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/xagent/XAgentTaskStore.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readFileSync(file, 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/mission/MissionControl.tsx",
+      "rule": "P3-nonfocus-messages",
+      "signature": "itemUi?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/mission/SessionCard.tsx",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[meta.id]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/mission/SessionCard.tsx",
+      "rule": "P3-nonfocus-pin-history",
+      "signature": "pinHistory(meta.id)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/race/JudgePanel.tsx",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[preJudgeSessionId]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/useChangesRailState.ts",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[sessionId]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/workspace/useChangedFiles.ts",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[sessionId]?.messages",
+      "count": 2,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/components/workspace/WorkspacePanel.tsx",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[sessionId]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[sessionId]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/renderer/src/shortcuts.ts",
+      "rule": "P3-nonfocus-messages",
+      "signature": "s.ui[id]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/shared/htmlPreview.ts",
+      "rule": "P4-parent-string-retained",
+      "signature": "raw.slice(Math.max(0, raw.length - TAIL_WINDOW_BYTES))",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/shared/planAnnotation.ts",
+      "rule": "P7-top-level-unbounded-cache",
+      "signature": "annotationCache = new Map<string, PlanAnnotation[]>()",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    }
+  ],
+  "maxAllowDirectives": 2,
+  "history": [
+    {
+      "at": "2026-12-08T06:41:36.345Z",
+      "kind": "accept-expansion",
+      "reason": "P1-P5 全仓扫描面翻转并新增 P6/P7：一次性纳管既有历史实现，后续新增违规硬阻断",
+      "entries": 826,
+      "allowDirectives": 0
+    },
+    {
+      "at": "2026-12-08T08:51:46.554Z",
+      "kind": "accept-expansion",
+      "reason": "审计修复：清除 P0 与 P3 非会话误报，登记两条启动期 P1 绑定注解及现有热路径存量",
+      "entries": 813,
+      "allowDirectives": 2
+    },
+    {
+      "at": "2026-12-08T09:28:56.552Z",
+      "kind": "accept-expansion",
+      "reason": "P3 恢复裸标识符 pinHistory 检查，P4 覆盖任意命名字符串切片，纳管重新检出的存量",
+      "entries": 817,
+      "allowDirectives": 2
+    }
+  ]
+}

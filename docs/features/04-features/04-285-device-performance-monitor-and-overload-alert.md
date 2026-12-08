@@ -126,3 +126,16 @@ DeviceMonitor.onMetrics
 **验证命令**：`npm run typecheck`（Node + Web + Mobile + hooks-guard / check-reuse / ui-guard 四门禁）零错误；`npm run scope:check` 通过。**未实测**：真机负载告警链路（需跑满 CPU 触发，工具默认关）。
 
 **2026-10-01 补测**：`processDiagnosis.test.ts` 24 例全绿（新增 5 条 `detectAppRoot`）；在 `detectAppRoot` 内注入类型错误后 `npm run typecheck:node` 报 `TS2339` 并 exit=1（证明该判定已受 typecheck 覆盖，此前它住在不受覆盖的 skill 脚本里）。
+
+## 追加：主进程 `perfMonitor` 与三平台进程归属（2026-12-08，契约 785）
+
+**背景**：既有监控只覆盖「整机 CPU/内存 ≥90% 持续 15s」。2026-12-02 整机仅 41% 但渲染单核 100%、12-06 V8 堆 3.3GB OOM、12-07 大会话切换阻塞 3–5 秒，三场均未触发告警 —— 说明硬件阈值无法覆盖单核空烧、V8 堆爬升与单会话卡顿。
+
+**落地**：
+
+- **主进程运行时探针（新增 `src/main/system/perfMonitor.ts`）** —— `monitorEventLoopDelay({ resolution: 20 })` + `eventLoopUtilization()` 采 Event Loop lag/ELU；`process.memoryUsage()` + `v8.getHeapSpaceStatistics()` 采 `oldSpace` / `largeObject`；`app.getAppMetrics()` 按 `Browser`/`Tab`/`GPU`/`Utility` 统计进程数与 CPU/内存。30s 内部轻采样（零子进程）与 5 分钟窗口落盘解耦：常态每窗口 1 条 `perf.main` `window` 摘要；`maxLagMs ≥ 200` / `p95 ≥ 80` / `elu ≥ 0.85`、`heapUsed ≥ 512MB`、`largeObject ≥ 128MB`、连续 3 个 30s 采样净增 ≥150MB（90s 捕获窗）或应用进程数 ≥24 时按 60s 节流打 `perf.main` 告警。
+- **压力主动抓拍** —— `src/main/index.ts` 在 `initLogger()` 后启动 `MainPerfMonitor`，把 `memory pressure` / `process bloat` 接入既有 `createDiagnosisTrigger.onAppPressure`（共享 `inFlight` 单飞锁与 10 分钟节流），整机未到 90% 也能自动落 `diag-*.json`；退出前 `stop()`。
+- **三平台进程采集（`diagnostics.ts` / `processDiagnosis.ts`）** —— 补 Linux `/proc/<pid>/{stat,statm,comm}`（按内核时钟与页大小归一、逐进程 `try/catch` 忽略 `ENOENT`/`EACCES`、不读 `cmdline`、`/proc/<pid>/exe` 剥 ` (deleted)`）；`detectAppRoot` 扩到 `cyberslots.exe` / `CyberSlots` / `cyberslots`（兼容 Linux AppImage 挂载基名与 macOS Helper，沿用「父进程不是另一个同类应用进程 + 多实例取最大常驻内存」拓扑判据，无法确认时 fail-closed 返回 `null`）；`DiagnosisReport` 增可选 `roleSummary`，仅应用内 `app.getAppMetrics()` 精确填充，外部采集不猜 Electron 内部角色。
+- **日志口径（`docs/logging.md`）** —— 登记 `perf.main` / `perf.ipc` / `perf.store` / `perf.renderer` / `perf.mobile` 五个 scope 与节流/开关规范；`perf.main` 只记窗口摘要与阈值告警，不落进程命令行与正文。
+
+**验证**：`npx vitest run src/main/system/perfMonitor.test.ts src/main/system/diagnostics.test.ts src/main/system/processDiagnosis.test.ts` → 3 文件全绿（含三平台解析、AppImage/多实例/fail-closed 与 `roleSummary`）；`node .agents/skills/perf-diagnostics/scan.mjs --selftest` 28 项全绿。按契约 417 **未跑全量**；真机压力告警与自动抓拍**待用户实测**（跑满单核/制造大对象后核对 `perf.main` 与 `diag-*.json`）。

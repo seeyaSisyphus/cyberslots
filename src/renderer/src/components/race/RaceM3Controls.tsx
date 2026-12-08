@@ -4,12 +4,12 @@
  *  - CwdWriteConflictStrip（§4.3B 同工作区并发写盘轻量确认）
  *  - BuilderHandoverBar（§4.2 换执行者改动保留交接 vs 清空回退）
  *  - MidRacePreJudgeBar（§4.3C 赛中总控切换 AI 初审策略）
- *  - HostRaceLockBanner（§4.3A 宿主 Composer 锁定条 + 跳转执行者介入 / 临时解锁）
+ *  - HostRaceLockBanner（§4.3A 宿主 Composer 锁定条）
  *  - ComposerRaceHistoryMenu（§4.4 宿主赛马历史下拉列表 + 复用配置重赛）
  */
 
 import { useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowRight, CopyPlus, Lock, Minus, Plus, RotateCcw, Unlock } from 'lucide-react';
+import { AlertTriangle, CopyPlus, Lock, Minus, Plus, RotateCcw } from 'lucide-react';
 
 import {
   DEFAULT_REOPEN_ADD_ROUNDS,
@@ -19,8 +19,6 @@ import {
   type RaceAdoptStrategy,
   type RacePreJudgeMode,
   type RaceRole,
-  type RaceStage,
-  type RaceSteerableRole,
 } from '@shared/race';
 import { RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
 import type { RaceViewModel } from '@shared/raceViewModel';
@@ -332,44 +330,21 @@ export function MidRacePreJudgeBar({
   );
 }
 
-export function HostRaceLockBanner({
-  raceId,
-  stage,
-  targetRole,
-  hasRacerC,
-  onUnlockOnce,
-}: {
-  raceId: string;
-  stage: RaceStage;
-  targetRole: RaceSteerableRole;
-  hasRacerC: boolean;
-  onUnlockOnce: () => void;
-}): JSX.Element {
+export function HostRaceLockBanner({ onUnlockOnce }: { onUnlockOnce: () => void }): JSX.Element {
   const t = useT();
-  const openRaceIntervention = useRaceStore((s) => s.openRaceIntervention);
-  const stageLabel = t(raceStageKey(stage, hasRacerC));
   return (
     <div
       data-testid="host-race-lock-banner"
-      className="mx-3 mb-1.5 flex flex-wrap items-center gap-2 rounded-xl border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-[11.5px]"
+      className="mx-3 mb-1.5 flex items-center gap-1.5 text-[11px] leading-none"
     >
       <Lock size={12} className="shrink-0 text-warn" />
-      <span className="min-w-0 flex-1 text-ink-soft">{t('raceHostLockBanner', { stage: stageLabel })}</span>
-      <button
-        type="button"
-        onClick={() => openRaceIntervention(raceId, targetRole)}
-        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-accent px-2 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
-      >
-        <span>{targetRole === 'auditor' ? t('raceHostLockGoAuditor') : t('raceHostLockGoBuilder')}</span>
-        <ArrowRight size={11} />
-      </button>
+      <span className="min-w-0 flex-1 truncate text-ink-soft">{t('raceHostLockBanner')}</span>
       <button
         type="button"
         onClick={onUnlockOnce}
-        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        className="shrink-0 font-medium text-accent underline underline-offset-2 transition hover:opacity-80"
       >
-        <Unlock size={10} />
-        <span>{t('raceHostLockUnlockOnce')}</span>
+        {t('raceHostLockUnlockOnce')}
       </button>
     </div>
   );

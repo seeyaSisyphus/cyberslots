@@ -13,6 +13,7 @@ import {
   type EvidenceLevel,
   type PromptMark,
   type SessionState,
+  type SettledPathSummary,
   type TurnRecord,
 } from './changeTrackerTypes';
 
@@ -20,6 +21,7 @@ export interface LedgerCodecHost {
   dir: string;
   file(sessionId: string): string;
   loaded: Set<string>;
+  deleted?: ReadonlySet<string>;
   corruptLedgers: Set<string>;
   canonicalRoots: Map<string, string>;
   sessions: Map<string, SessionState>;
@@ -68,6 +70,15 @@ export function ensureSessionCanonicalPaths(host: LedgerCodecHost, sessionId: st
     for (const [abs, hash] of s.lastWriteHash) next.set(migrate(abs), hash);
     s.lastWriteHash = next;
   }
+  if (s.settledPaths && s.settledPaths.size > 0) {
+    const next = new Map<string, SettledPathSummary>();
+    for (const [abs, summary] of s.settledPaths) {
+      const key = migrate(abs);
+      const prev = next.get(key);
+      next.set(key, prev && prev.ts > summary.ts ? prev : summary);
+    }
+    s.settledPaths = next;
+  }
   if (s.protectedUntracked.size > 0) {
     const next = new Set<string>();
     for (const abs of s.protectedUntracked) next.add(migrate(abs));
@@ -106,7 +117,7 @@ export function ensureSessionCanonicalPaths(host: LedgerCodecHost, sessionId: st
 }
 
 export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): void {
-  if (host.loaded.has(sessionId)) return;
+  if (host.deleted?.has(sessionId) || host.loaded.has(sessionId)) return;
   host.loaded.add(sessionId);
   host.corruptLedgers.delete(sessionId);
   try {
@@ -123,6 +134,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       suspectTurns?: unknown;
       evidence?: unknown;
       lastWriteHash?: unknown;
+      settledPaths?: unknown;
       protectedUntracked?: unknown;
       confirmedCreated?: unknown;
       confirmedCreatedMeta?: unknown;
@@ -164,6 +176,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
             .map((t): TurnRecord => {
               const stats = normalizeTurnStats((t as { stats?: unknown }).stats);
               const out: TurnRecord = { before: t.before, after: t.after, files: t.files, ts: t.ts };
+              if (typeof t.root === 'string' && t.root) out.root = t.root;
               if (t.eventFiles) out.eventFiles = t.eventFiles;
               if (t.toolKeys) out.toolKeys = [...t.toolKeys];
               if (t.verifiedCreatedFiles) out.verifiedCreatedFiles = [...t.verifiedCreatedFiles];
@@ -173,24 +186,24 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
               return out;
             })
         : [];
-      const auditTurns = Array.isArray(raw.auditTurns)
-        ? raw.auditTurns.filter((t): t is AuditTurnRecord => {
-            if (!t || typeof t !== 'object') return false;
-            const r = t as AuditTurnRecord;
-            if (typeof r.ts !== 'number') return false;
-            if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
-            return true;
-          })
-        : [];
-      const suspectTurns = Array.isArray(raw.suspectTurns)
-        ? raw.suspectTurns.filter((t): t is AuditTurnRecord => {
-            if (!t || typeof t !== 'object') return false;
-            const r = t as AuditTurnRecord;
-            if (typeof r.ts !== 'number') return false;
-            if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
-            return true;
-          })
-        : [];
+      const normalizeAuditList = (items: unknown): AuditTurnRecord[] =>
+        Array.isArray(items)
+          ? items
+              .filter((t): t is AuditTurnRecord => {
+                if (!t || typeof t !== 'object') return false;
+                const r = t as AuditTurnRecord;
+                if (typeof r.ts !== 'number') return false;
+                if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
+                return true;
+              })
+              .map((t): AuditTurnRecord => ({
+                files: [...t.files],
+                ts: t.ts,
+                ...(typeof t.root === 'string' && t.root ? { root: t.root } : {}),
+              }))
+          : [];
+      const auditTurns = normalizeAuditList(raw.auditTurns);
+      const suspectTurns = normalizeAuditList(raw.suspectTurns);
       const evidence = new Map<string, EvidenceLevel>();
       if (raw.evidence && typeof raw.evidence === 'object' && !Array.isArray(raw.evidence)) {
         for (const [p, value] of Object.entries(raw.evidence as Record<string, unknown>)) {
@@ -201,6 +214,21 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       if (raw.lastWriteHash && typeof raw.lastWriteHash === 'object' && !Array.isArray(raw.lastWriteHash)) {
         for (const [p, value] of Object.entries(raw.lastWriteHash as Record<string, unknown>)) {
           if (typeof value === 'string' && value) lastWriteHash.set(p, value);
+        }
+      }
+      const settledPaths = new Map<string, SettledPathSummary>();
+      if (raw.settledPaths && typeof raw.settledPaths === 'object' && !Array.isArray(raw.settledPaths)) {
+        for (const [p, value] of Object.entries(raw.settledPaths as Record<string, unknown>)) {
+          const item = value as Partial<SettledPathSummary> | null;
+          if (
+            item &&
+            typeof item === 'object' &&
+            (item.tier === 'E1' || item.tier === 'E2' || item.tier === 'E3' || item.tier === 'E4') &&
+            (item.status === 'modified' || item.status === 'added' || item.status === 'deleted') &&
+            typeof item.ts === 'number'
+          ) {
+            settledPaths.set(p, { tier: item.tier, status: item.status, ts: item.ts });
+          }
         }
       }
       const protectedUntracked = new Set<string>();
@@ -304,6 +332,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         suspectTurns,
         evidence,
         lastWriteHash,
+        ...(settledPaths.size > 0 ? { settledPaths } : {}),
         protectedUntracked,
         confirmedCreated,
         confirmedCreatedMeta,
@@ -345,6 +374,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
 
 export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): void {
   host.markLedgerDirty();
+  if (host.deleted?.has(sessionId)) return;
   try {
     const s = host.sessions.get(sessionId);
     if (
@@ -357,6 +387,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         s.turns.length === 0 &&
         s.auditTurns.length === 0 &&
         s.suspectTurns.length === 0 &&
+        (s.settledPaths?.size ?? 0) === 0 &&
         s.protectedUntracked.size === 0 &&
         s.confirmedCreated.size === 0 &&
         s.linked.size === 0 &&
@@ -380,6 +411,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         suspectTurns: s.suspectTurns,
         evidence: Object.fromEntries(s.evidence),
         lastWriteHash: Object.fromEntries(s.lastWriteHash),
+        ...(s.settledPaths && s.settledPaths.size > 0 ? { settledPaths: Object.fromEntries(s.settledPaths) } : {}),
         ...(s.protectedUntracked.size > 0 ? { protectedUntracked: [...s.protectedUntracked] } : {}),
         ...(s.confirmedCreated.size > 0 ? { confirmedCreated: [...s.confirmedCreated] } : {}),
         ...(s.confirmedCreatedMeta.size > 0

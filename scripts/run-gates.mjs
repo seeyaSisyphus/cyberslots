@@ -434,7 +434,7 @@ const GATES = {
     args: ['scripts/arch-budget-guard.mjs', '--selftest'],
   },
   'arch-hub:selftest': {
-    label: '架构枢纽薄入口与显式端口纯度自检（H1–H4）',
+    label: '架构枢纽、核心 Store 与性能策略真源自检（H1–H6）',
     cmd: process.execPath,
     args: ['scripts/arch-hub-guard.mjs', '--selftest'],
   },
@@ -454,7 +454,7 @@ const GATES = {
     args: ['scripts/airspace-guard.mjs', '--check-allowlist'],
   },
   'deps:selftest': {
-    label: '依赖方向门禁自检（D1–D9 正反例 + 棘轮三态）',
+    label: '依赖方向门禁自检（D1–D15 正反例 + 棘轮三态）',
     cmd: process.execPath,
     args: ['scripts/check-deps.mjs', '--selftest'],
   },
@@ -760,6 +760,33 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/session-setting-write-guard.mjs', '--selftest'],
   },
+  'perf-hygiene': {
+    label: 'P1–P7 全仓性能卫生 AST 棘轮（真实扫描）',
+    cmd: process.execPath,
+    args: ['scripts/perf-hygiene-guard.mjs'],
+  },
+  'perf-hygiene:selftest': {
+    label: 'P1–P7 性能卫生、双态豁免与基线膨胀阻断自检',
+    cmd: process.execPath,
+    args: ['scripts/perf-hygiene-guard.mjs', '--selftest'],
+  },
+  'perf-diagnostics:selftest': {
+    label: '三流六板块、事故时间线、三平台 live 与真实日志夹具自检',
+    cmd: process.execPath,
+    args: ['.agents/skills/perf-diagnostics/scan.mjs', '--selftest'],
+  },
+  'perf:budget': {
+    label: '硬件无关复杂度、字节与 V8 堆预算回归',
+    cmd: process.execPath,
+    args: [
+      'node_modules/vitest/vitest.mjs',
+      'run',
+      'test/perf/helpers.test.ts',
+      'test/perf/perfBudget.test.ts',
+      'test/perf/perfArchitectureInvariants.test.ts',
+      'test/perf/envelope.test.ts',
+    ],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -846,8 +873,11 @@ const AGGREGATES = {
     'usage-timing:selftest',
     'session-setting-write',
     'session-setting-write:selftest',
+    'perf-hygiene',
+    'perf-hygiene:selftest',
+    'perf-diagnostics:selftest',
   ],
-  'ci-behavior': ['test'],
+  'ci-behavior': ['test', 'perf:budget'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
   // 跨平台定向：CI 的 platform job 在 windows-latest / ubuntu-latest 两个 runner 上
   // 调用本聚合（同一份清单、同一 SHA）。单独命名而不并进 ci-static，是因为它必须
@@ -856,6 +886,7 @@ const AGGREGATES = {
   // 单跑一条（spec §3.3 W3.7 的验收命令）：`node scripts/run-gates.mjs deps:selftest`。
   // 与 wfcard-probe / rpc-parity 同形（单门禁聚合），门禁声明仍只有 GATES 一份（契约 344）。
   'deps:selftest': ['deps:selftest'],
+  'perf:budget': ['perf:budget'],
   // 单跑一条：`node scripts/run-gates.mjs wfcard-probe`（改手机端卡片几何时按需跑，不必等 ci-static 全量）。
   'wfcard-probe': ['wfcard:probe'],
   // 单跑一条（spec §3.1 W1.6 的验收命令）：`node scripts/run-gates.mjs rpc-parity`

@@ -333,6 +333,457 @@ for k in invalid_inputs:
     expect(jxaSource).not.toMatch(/removeItemAtPathError\([^)]*,\s*null\s*\)/);
     expect(jxaSource).not.toMatch(/createFileAtPathContentsAttributes\([^)]*,\s*null\s*\)/);
     expect(jxaSource).not.toMatch(/contentsOfDirectoryAtPathError\([^)]*,\s*null\s*\)/);
+
+    // 后台定向投递（CGEventPostToPid + CGEventSetLocation + int32 EventSource + open -g）绑定守卫：
+    expect(jxaSource).toContain("['CGEventPostToPid', ['void', ['int', 'id']]]");
+    expect(jxaSource).toContain("['CGEventSetLocation', ['void', ['id', 'CGPoint']]]");
+    expect(jxaSource).toContain("['CGEventSourceCreate', ['id', ['int32']]]");
+  });
+
+  it('Windows DesktopSidecar.cs 后台模式关键路径回归守卫（Invoke 调用、客户区下钻、双击序列、热键修饰键、ScrollPattern、后台 launch）', () => {
+    const csSource = readFileSync(CS_SIDECAR, 'utf8');
+
+    // 1. UIA 单击级联抽成唯一真源，命中 InvokePattern 必须真正调用 inv.Invoke()，且前后台 Click 均复用它
+    const uiaCascade = extractCsMethodBlock(
+      csSource,
+      'private static string TryUiaClickPattern(',
+      'private static object Click(',
+    );
+    expect(uiaCascade).toMatch(/if\s*\(\s*inv\s*!=\s*null\s*\)\s*\{\s*inv\.Invoke\(\);/);
+    expect(uiaCascade).toContain('tog.Toggle()');
+    expect(uiaCascade).toContain('sel.Select()');
+    expect(uiaCascade).toContain('exp.Expand()');
+    const clickBlock = extractCsMethodBlock(csSource, 'private static object Click(', 'private static object ClickBg(');
+    const clickBgBlock = extractCsMethodBlock(csSource, 'private static object ClickBg(', 'private static void ScreenToClientAny(');
+    expect(clickBlock).toContain('TryUiaClickPattern(');
+    expect(clickBgBlock).toContain('TryUiaClickPattern(');
+
+    // 2. ResolveWindowPoint 必须传父窗口客户区坐标 cur 给 ChildWindowFromPointEx（严禁传 screen 屏幕坐标）
+    const resolveBlock = extractCsMethodBlock(
+      csSource,
+      'private static void ResolveWindowPoint(',
+      'private static void EnsureClientPoint(',
+    );
+    expect(resolveBlock).toContain('ChildWindowFromPointEx(child, cur, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)');
+    expect(resolveBlock).toContain('ClientToScreen(child, ref pt)');
+    expect(resolveBlock).toContain('ScreenToClient(next, ref pt)');
+    expect(resolveBlock).not.toContain('ChildWindowFromPointEx(child, screen');
+
+    // 3. PostClick 双击分支必须严格发 DOWN→UP→DBLCLK→UP 并立即 return，不多发前置单击
+    const postClickBlock = extractCsMethodBlock(
+      csSource,
+      'private static void PostClick(',
+      'private static void PostKey(',
+    );
+    expect(postClickBlock).toMatch(/if\s*\(\s*count\s*>=\s*2\s*\)\s*\{[\s\S]*?WM_LBUTTONDOWN[\s\S]*?WM_LBUTTONUP[\s\S]*?WM_LBUTTONDBLCLK[\s\S]*?WM_LBUTTONUP[\s\S]*?return;/);
+    expect(postClickBlock).not.toContain('for (int i = 0; i < count; i++)');
+
+    // 4. HotkeyBg 修饰键必须调用 PostKeyDown（不可调用 PostKey 提前抬起）
+    const hotkeyBgBlock = extractCsMethodBlock(
+      csSource,
+      'private static object HotkeyBg(',
+      'private const int ModCtrl',
+    );
+    expect(hotkeyBgBlock).toContain('PostKeyDown(hwnd, VK_LCONTROL)');
+    expect(hotkeyBgBlock).toContain('PostKeyDown(hwnd, VK_LMENU)');
+    expect(hotkeyBgBlock).toContain('PostKeyDown(hwnd, VK_LSHIFT)');
+    expect(hotkeyBgBlock).toContain('PostKeyDown(hwnd, VK_LWIN)');
+    expect(hotkeyBgBlock).not.toContain('PostKey(hwnd, VK_LCONTROL)');
+    expect(hotkeyBgBlock).not.toContain('PostKey(hwnd, VK_LMENU)');
+    expect(hotkeyBgBlock).not.toContain('PostKey(hwnd, VK_LSHIFT)');
+    expect(hotkeyBgBlock).not.toContain('PostKey(hwnd, VK_LWIN)');
+
+    // 5. Scroll 后台支持 ScrollPattern 与目标屏幕坐标（不再硬编码窗口原点 (0,0)）
+    const scrollBlock = extractCsMethodBlock(
+      csSource,
+      'private static object Scroll(',
+      'private static object Hotkey(',
+    );
+    expect(scrollBlock).toContain('ScrollPattern.Pattern');
+    expect(scrollBlock).toContain('sp.ScrollVertical(');
+    expect(scrollBlock).toContain('screenPt = client;');
+    expect(scrollBlock).toContain('ClientToScreen(hwnd, ref screenPt)');
+
+    // 6. Launch 后台分支走 ShellExecuteEx + SW_SHOWNOACTIVATE 并释放 hProcess
+    const launchBlock = extractCsMethodBlock(
+      csSource,
+      'private static object Launch(',
+      'private static string ResolveAppByName(',
+    );
+    expect(launchBlock).toContain('ShellExecuteEx(ref sei)');
+    expect(launchBlock).toContain('nShow = SW_SHOWNOACTIVATE');
+    expect(launchBlock).toContain('CloseHandle(sei.hProcess)');
+  });
+
+  it('Linux DesktopSidecar.py AT-SPI 单击支持 toggle 语义动作且前后台均不触发 xdotool', () => {
+    const out = runPySidecar<string>(`
+class FakeAction:
+    nActions = 1
+    def __init__(self):
+        self.invoked = []
+    def getName(self, i):
+        return "toggle"
+    def doAction(self, i):
+        self.invoked.append(i)
+        return True
+
+class FakeNode:
+    def __init__(self):
+        self.act = FakeAction()
+    def queryAction(self):
+        return self.act
+
+n1 = FakeNode()
+mod._id_map[7] = n1
+results.append(mod.click({"id": 7}, 1, False))
+results.append(mod.click({"id": 7, "bg": True}, 1, False))
+results.append(len(n1.act.invoked))
+`);
+    expect(out.calls).toEqual([]);
+    expect(out.results).toEqual(['toggle id=7', 'bg toggle id=7', 2]);
+  });
+
+  it('macOS DesktopSidecar.js 后台模式通过 CGEventPostToPid / AX / open -g 执行且绝不调用全局 CGEventPost 或覆写剪贴板', () => {
+    const jxaSource = readFileSync(JXA_SIDECAR, 'utf8');
+    const strippedShebang = jxaSource.startsWith('#!') ? jxaSource.slice(jxaSource.indexOf('\n') + 1) : jxaSource;
+
+    const hidPosts: Array<{ tap: number; evt: Record<string, unknown> }> = [];
+    const pidPosts: Array<{ pid: number; evt: Record<string, unknown> }> = [];
+    const axActionsPerformed: Array<{ id: string; action: string }> = [];
+    const axAttrsWritten: Array<{ id: string; attr: string; value: unknown }> = [];
+    const openCalls: Array<{ path: string; args: string[] }> = [];
+    let pasteboardTouched = false;
+
+    const wrap = (raw: unknown): Record<string, unknown> => {
+      if (raw === null || raw === undefined) return { __nil: true };
+      return {
+        __raw: raw,
+        dataUsingEncoding: () => ({ bytes: String(raw), length: String(raw).length }),
+      };
+    };
+    const unwrap = (v: unknown): unknown =>
+      v && typeof v === 'object' && '__raw' in (v as Record<string, unknown>)
+        ? (v as { __raw: unknown }).__raw
+        : v;
+    const nsArray = (items: unknown[]) => ({
+      __raw: items,
+      count: items.length,
+      objectAtIndex: (i: number) => items[i],
+    });
+    const nsDict = (obj: Record<string, unknown>) => ({
+      objectForKey: (k: unknown) => {
+        const key = String(unwrap(k));
+        return key in obj ? obj[key] : null;
+      },
+    });
+
+    const axBtn = {
+      __id: 'btn1',
+      AXRole: 'AXButton',
+      AXTitle: 'Submit',
+      AXPosition: { __desc: 'x:150 y:240' },
+      AXSize: { __desc: 'w:80 h:30' },
+      AXActions: ['AXPress'],
+      AXChildren: [],
+    };
+    const axCanvas = {
+      __id: 'canvas2',
+      AXRole: 'AXTextField',
+      AXTitle: 'Editor',
+      AXPosition: { __desc: 'x:300 y:400' },
+      AXSize: { __desc: 'w:200 h:40' },
+      AXActions: [],
+      AXChildren: [],
+      acceptSelectedText: false,
+    };
+    const axInput = {
+      __id: 'input3',
+      AXRole: 'AXTextField',
+      AXTitle: 'Search',
+      AXPosition: { __desc: 'x:120 y:120' },
+      AXSize: { __desc: 'w:160 h:24' },
+      AXActions: [],
+      AXChildren: [],
+      acceptSelectedText: true,
+    };
+    const axWin = {
+      __id: 'win101',
+      AXTitle: 'Notes',
+      AXMinimized: false,
+      AXPosition: { __desc: 'x:100 y:200' },
+      AXSize: { __desc: 'w:800 h:600' },
+      AXChildren: [axBtn, axCanvas, axInput],
+    };
+    const appNode = { __id: 'app4242', AXWindows: [axWin] };
+
+    const winDict = nsDict({
+      kCGWindowLayer: wrap(0),
+      kCGWindowNumber: wrap(101),
+      kCGWindowOwnerPID: wrap(4242),
+      kCGWindowBounds: nsDict({ X: wrap(100), Y: wrap(200), Width: wrap(800), Height: wrap(600) }),
+      kCGWindowName: wrap('Notes'),
+      kCGWindowOwnerName: wrap('Notes'),
+      kCGWindowIsOnscreen: wrap(1),
+    });
+
+    const $ = Object.assign(
+      (v?: unknown) => wrap(v),
+      {
+        NSDate: { get date() { return { timeIntervalSince1970: Date.now() / 1000 }; } },
+        NSThread: { sleepForTimeInterval: () => {} },
+        NSUUID: { get UUID() { return { UUIDString: wrap('test-uuid') }; } },
+        NSTemporaryDirectory: () => wrap('/tmp'),
+        NSHomeDirectory: () => wrap('/Users/test'),
+        NSUTF8StringEncoding: 4,
+        NSUTF16LittleEndianStringEncoding: 10,
+        NSFileHandle: {
+          fileHandleWithStandardInput: { availableData: { length: 0 } },
+          fileHandleWithStandardOutput: { writeData: () => {} },
+          fileHandleWithNullDevice: {},
+          fileHandleForWritingAtPath: () => ({ closeFile: undefined }),
+        },
+        NSMutableData: { data: { length: 0, appendData: () => {} }, dataWithLength: () => ({}) },
+        NSData: { data: {}, dataWithContentsOfFile: () => ({ length: 0 }) },
+        NSString: { alloc: { initWithDataEncoding: () => wrap('') } },
+        NSFileManager: {
+          defaultManager: {
+            createFileAtPathContentsAttributes: () => true,
+            removeItemAtPathError: () => true,
+            fileExistsAtPath: () => true,
+          },
+        },
+        NSTask: {
+          alloc: {
+            get init() {
+              const task: Record<string, unknown> = {
+                launchPath: '',
+                arguments: [],
+                isRunning: false,
+                terminationStatus: 0,
+                processIdentifier: 9999,
+                get launch() {
+                  openCalls.push({
+                    path: String(unwrap(task.launchPath)),
+                    args: (unwrap(task.arguments) as unknown[]).map((a) => String(unwrap(a))),
+                  });
+                  return undefined;
+                },
+                get waitUntilExit() { return undefined; },
+              };
+              return task;
+            },
+          },
+        },
+        NSPasteboard: {
+          generalPasteboard: {
+            get pasteboardItems() { pasteboardTouched = true; return nsArray([]); },
+            stringForType: () => { pasteboardTouched = true; return ''; },
+            get clearContents() { pasteboardTouched = true; return undefined; },
+            setStringForType: () => { pasteboardTouched = true; return true; },
+          },
+        },
+        NSWorkspace: {
+          sharedWorkspace: {
+            frontmostApplication: { processIdentifier: 4242 },
+            runningApplications: nsArray([
+              {
+                processIdentifier: 4242,
+                bundleIdentifier: wrap('com.apple.Notes'),
+                activationPolicy: 0,
+                localizedName: wrap('Notes'),
+              },
+            ]),
+          },
+        },
+        kCGWindowListOptionAll: 0,
+        kCGWindowListExcludeDesktopElements: 16,
+        kCGEventSourceStateHIDSystemState: 1,
+        kCGHIDEventTap: 0,
+        kCGEventMouseMoved: 5,
+        kCGEventLeftMouseDown: 1,
+        kCGEventLeftMouseUp: 2,
+        kCGEventRightMouseDown: 3,
+        kCGEventRightMouseUp: 4,
+        kCGMouseButtonLeft: 0,
+        kCGMouseButtonRight: 1,
+        kCGMouseEventClickState: 1,
+        kCGScrollEventUnitLine: 1,
+        kAXValueCGPointType: 1,
+        kAXValueCGSizeType: 2,
+        kCFBooleanTrue: true,
+        kCFBooleanFalse: false,
+        AXIsProcessTrusted: () => true,
+        AXUIElementSetMessagingTimeout: () => 0,
+        AXUIElementCreateApplication: () => appNode,
+        AXUIElementCopyAttributeValue: (el: Record<string, unknown>, attr: unknown, out: unknown[]) => {
+          const k = String(unwrap(attr));
+          if (!(k in el)) return -25212;
+          const v = el[k];
+          out[0] = Array.isArray(v) ? nsArray(v) : wrap(v);
+          return 0;
+        },
+        AXUIElementSetAttributeValue: (el: Record<string, unknown>, attr: unknown, val: unknown) => {
+          const k = String(unwrap(attr));
+          axAttrsWritten.push({ id: String(el.__id), attr: k, value: unwrap(val) });
+          if (k === 'AXSelectedText') return el.acceptSelectedText ? 0 : -25205;
+          return 0;
+        },
+        AXUIElementCopyActionNames: (el: Record<string, unknown>, out: unknown[]) => {
+          out[0] = nsArray(((el.AXActions as string[]) ?? []).map((a) => wrap(a)));
+          return 0;
+        },
+        AXUIElementPerformAction: (el: Record<string, unknown>, action: unknown) => {
+          const a = String(unwrap(action));
+          axActionsPerformed.push({ id: String(el.__id), action: a });
+          return 0;
+        },
+        AXValueGetValue: () => false,
+        CFCopyDescription: (v: unknown) => wrap((unwrap(v) as { __desc?: string })?.__desc ?? ''),
+        CGWindowListCopyWindowInfo: () => nsArray([winDict]),
+        CGPointMake: (x: number, y: number) => ({ x, y }),
+        CGEventSourceCreate: (stateId: number) => ({ kind: 'src', stateId }),
+        CGEventCreateMouseEvent: (src: unknown, type: number, pt: unknown, button: number) => ({
+          kind: 'mouse',
+          src,
+          type,
+          pt,
+          button,
+          fields: {} as Record<number, number>,
+        }),
+        CGEventCreateKeyboardEvent: (src: unknown, vk: number, keyDown: boolean) => ({
+          kind: 'key',
+          src,
+          vk,
+          keyDown,
+          flags: 0,
+          unicode: null as string | null,
+          fields: {} as Record<number, number>,
+        }),
+        CGEventCreateScrollWheelEvent2: (src: unknown, unit: number, count: number, wheel1: number) => ({
+          kind: 'scroll',
+          src,
+          unit,
+          count,
+          wheel1,
+          pt: null as unknown,
+          fields: {} as Record<number, number>,
+        }),
+        CGEventKeyboardSetUnicodeString: (evt: Record<string, unknown>, _len: number, bytes: unknown) => {
+          evt.unicode = bytes;
+        },
+        CGEventSetFlags: (evt: Record<string, unknown>, flags: number) => {
+          evt.flags = flags;
+        },
+        CGEventSetIntegerValueField: (evt: { fields: Record<number, number> }, field: number, val: number) => {
+          evt.fields[field] = val;
+        },
+        CGEventSetLocation: (evt: Record<string, unknown>, pt: unknown) => {
+          evt.pt = pt;
+        },
+        CGEventPost: (tap: number, evt: Record<string, unknown>) => {
+          hidPosts.push({ tap, evt });
+        },
+        CGEventPostToPid: (pid: number, evt: Record<string, unknown>) => {
+          pidPosts.push({ pid, evt });
+        },
+      },
+    );
+
+    const sandbox: Record<string, unknown> = {
+      $,
+      ObjC: {
+        import: () => {},
+        bindFunction: () => {},
+        unwrap,
+        deepUnwrap: (v: unknown) => {
+          const u = unwrap(v);
+          return Array.isArray(u) ? u.map(unwrap) : u;
+        },
+      },
+      Ref: () => [],
+    };
+    const ctx = vm.createContext(sandbox);
+    new vm.Script(strippedShebang, { filename: 'DesktopSidecar.js' }).runInContext(ctx);
+    const dispatch = ctx.dispatch as (method: string, params: Record<string, unknown>) => unknown;
+
+    // 1. tree 填充 _idMap（含 pid + windowHandle）
+    const treeText = String(dispatch('get_tree', {}));
+    expect(treeText).toContain('1|Notes|Button|Submit|150,240,80,30|');
+    expect(treeText).toContain('2|Notes|Edit|Editor|300,400,200,40|');
+    expect(treeText).toContain('3|Notes|Edit|Search|120,120,160,24|');
+
+    // 2. click(id=1, bg) 优先 AXPress，不动 CGEvent
+    expect(dispatch('click', { id: 1, bg: true })).toBe('bg press id=1');
+    expect(axActionsPerformed).toEqual([{ id: 'btn1', action: 'AXPress' }]);
+    expect(pidPosts).toHaveLength(0);
+
+    // 3. click(id=2, bg) 无 AXAction → 回落 CGEventPostToPid（中心点 400,420，带窗口字段 91/92=101）
+    expect(dispatch('click', { id: 2, bg: true })).toBe('bg posted click id=2 (400,420)');
+    expect(pidPosts).toHaveLength(2);
+    expect(pidPosts[0]).toMatchObject({
+      pid: 4242,
+      evt: { kind: 'mouse', type: 1, pt: { x: 400, y: 420 }, fields: { 41: 4242, 91: 101, 92: 101, 1: 1 } },
+    });
+
+    // 4. double_click(handle=101, wx=40, wy=30, bg) → 全局 (140,230) clickState 1→2
+    pidPosts.length = 0;
+    expect(dispatch('double_click', { handle: 101, wx: 40, wy: 30, bg: true })).toContain('(140,230)');
+    expect(pidPosts).toHaveLength(4);
+    expect(pidPosts.map((p) => (p.evt.fields as Record<number, number>)[1])).toEqual([1, 1, 2, 2]);
+    expect(pidPosts[0]!.evt.pt).toEqual({ x: 140, y: 230 });
+
+    // 5. right_click(handle=101, wx=50, wy=60, bg) → RightMouseDown/Up
+    pidPosts.length = 0;
+    expect(dispatch('right_click', { handle: 101, wx: 50, wy: 60, bg: true })).toContain('(150,260)');
+    expect(pidPosts.map((p) => p.evt.type)).toEqual([3, 4]);
+
+    // 6. type(id=3, bg) AXSelectedText 成功时不发 CGEvent
+    pidPosts.length = 0;
+    expect(dispatch('type', { id: 3, text: 'hello', bg: true })).toBe('bg text inserted id=3（5 字符）');
+    expect(pidPosts).toHaveLength(0);
+
+    // 7. type(handle=101, wx=20, wy=15, text='hi\n', bg) → 定向点击 + 定向 Unicode + Enter（不碰剪贴板）
+    pidPosts.length = 0;
+    expect(dispatch('type', { handle: 101, wx: 20, wy: 15, text: 'hi\n', bg: true })).toContain('bg posted 3 chars');
+    expect(pidPosts.some((p) => p.evt.kind === 'mouse' && (p.evt.pt as { x: number; y: number }).x === 120)).toBe(true);
+    expect(pidPosts.some((p) => p.evt.kind === 'key' && p.evt.unicode === 'hi')).toBe(true);
+    expect(pidPosts.some((p) => p.evt.kind === 'key' && p.evt.vk === 0x24)).toBe(true);
+
+    // 8. scroll(handle=101, wx=60, wy=80, delta=-240, bg) → CGEventSetLocation(160,280) + 2 拍滚轮
+    pidPosts.length = 0;
+    expect(dispatch('scroll', { handle: 101, wx: 60, wy: 80, delta: -240, bg: true })).toContain('delta=-240');
+    expect(pidPosts).toHaveLength(2);
+    expect(pidPosts[0]).toMatchObject({
+      pid: 4242,
+      evt: { kind: 'scroll', wheel1: -1, pt: { x: 160, y: 280 }, fields: { 41: 4242, 91: 101, 92: 101 } },
+    });
+
+    // 9. scroll(id=2, delta=120, bg) → 元素中心点 (400,420)
+    pidPosts.length = 0;
+    expect(dispatch('scroll', { id: 2, delta: 120, bg: true })).toBe('bg posted wheel delta=120 → id=2');
+    expect(pidPosts[0]!.evt.pt).toEqual({ x: 400, y: 420 });
+
+    // 10. hotkey(handle=101, keys='cmd+a', bg) → CGEventPostToPid(4242) with cmd flag
+    pidPosts.length = 0;
+    expect(dispatch('hotkey', { handle: 101, keys: 'cmd+a', bg: true })).toContain('bg posted hotkey cmd+a');
+    expect(pidPosts).toHaveLength(2);
+    expect(pidPosts[0]).toMatchObject({ pid: 4242, evt: { kind: 'key', vk: 0x00, keyDown: true, flags: 0x00100000 } });
+
+    // 11. launch .app 后台带 -g，前台不带 -g
+    dispatch('launch', { path: '/Applications/TextEdit.app', bg: true });
+    dispatch('launch', { path: '/Applications/TextEdit.app' });
+    expect(openCalls).toEqual([
+      { path: '/usr/bin/open', args: ['-g', '-a', '/Applications/TextEdit.app'] },
+      { path: '/usr/bin/open', args: ['-a', '/Applications/TextEdit.app'] },
+    ]);
+
+    // 12. 越界坐标拒绝
+    expect(() => dispatch('click', { handle: 101, wx: 800, wy: 10, bg: true })).toThrow('坐标在窗口客户区外');
+
+    // 关键不变量：全程后台操作 0 次全局 HID 注入、0 次剪贴板覆写、0 次 AXValue 整值覆盖
+    expect(hidPosts).toEqual([]);
+    expect(pasteboardTouched).toBe(false);
+    expect(axAttrsWritten.some((w) => w.attr === 'AXValue')).toBe(false);
   });
 
   it.runIf(process.platform === 'darwin')(

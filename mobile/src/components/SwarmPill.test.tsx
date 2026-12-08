@@ -127,6 +127,10 @@ describe('SwarmPill (Mobile)', () => {
     expect(titleBadge?.className).toContain('min-w-0');
     expect(titleBadge?.className).toContain('truncate');
     expect(titleBadge?.className).not.toContain('max-w-[38%]');
+    // 标题徽标只留内容：不得再套四周边框 / 圆角 / 底色（用户 2026-12-08 裁决）
+    expect(titleBadge?.className).not.toContain('rounded');
+    expect(titleBadge?.className).not.toContain('bg-');
+    expect(titleBadge?.getAttribute('style') ?? '').not.toContain('border');
     const summaryEl = host.querySelector('[data-swarm-rail-summary="1"]');
     expect(summaryEl?.textContent).toContain('1 在跑');
     expect(summaryEl?.textContent).toContain('1/2 完成');

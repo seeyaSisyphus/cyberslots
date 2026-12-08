@@ -75,6 +75,19 @@ describe('桌面日志 — mobile 流', () => {
     expect(line).not.toContain('secret-value');
   });
 
+  it('CS_PERF_LOG=off 在主进程落盘边界统一丢弃 perf.*，不影响其他 scope', () => {
+    process.env.CS_PERF_LOG = 'off';
+    try {
+      writeMobileLogs([{ ts: Date.now(), level: 'warn', scope: 'perf.mobile', msg: 'slow' }]);
+      writeRendererLogs([{ ts: Date.now(), level: 'info', scope: 'perf.renderer', msg: 'window' }]);
+      expect(written).toHaveLength(0);
+      writeMobileLogs([{ ts: Date.now(), level: 'warn', scope: 'mobile.boot', msg: 'verdict' }]);
+      expect(written).toHaveLength(1);
+    } finally {
+      delete process.env.CS_PERF_LOG;
+    }
+  });
+
   it('sweep 白名单含 mobile-：过期分片被删（漏改正则的回归锚点）', () => {
     existingFiles = ['mobile-2020-01-01.jsonl', 'main-2020-01-01.jsonl', 'renderer-2020-01-01.jsonl'];
     const swept = sweepOldShards();

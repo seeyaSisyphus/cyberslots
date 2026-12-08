@@ -21,7 +21,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock, Pencil, Pin, PinOff, Unlock } from 'lucide-react';
+import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock, MessagesSquare, Pencil, Pin, PinOff, Unlock } from 'lucide-react';
 
 import { timeAgo } from '@shared/format';
 import type { RaceViewModel } from '@shared/raceViewModel';
@@ -35,10 +35,15 @@ import {
 import type { SessionMeta } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
+import { runSingleSessionArchive } from '../../store/chatStoreManageActions';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useRaceStore } from '../../store/raceStore';
-import { useSessionActivity, useHostRaceSummary } from '../../hooks/useSessionActivity';
+import {
+  useHostRaceSummary,
+  useSessionActivity,
+  useSessionActivityWithSidechat,
+} from '../../hooks/useSessionActivity';
 import { useT } from '../../i18n';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
@@ -412,7 +417,7 @@ export function SessionRow({
   const archiveSession = useChatStore((s) => s.archiveSession);
   // 统一裁决：行状态/归档闸口只认共享快照；赛马徽标只用低频 host summary，
   // 最近一场 prompt 由 selector 返回字符串（latestId 换场即刷新，不订阅整张 RaceViewModel）。
-  const activity = useSessionActivity(meta.id);
+  const { activity, hostSidechat } = useSessionActivityWithSidechat(meta.id);
   const hostRace = useHostRaceSummary(meta.id);
   const hasRace = hostRace.hasRace;
   const raceActive = hostRace.latestActive;
@@ -420,18 +425,42 @@ export function SessionRow({
   const latestRacePrompt = useRaceStore((s) =>
     latestRaceId ? (s.races[latestRaceId]?.prompt ?? '') : '',
   );
+  const showSidechatBadge = hostSidechat.hasAttentionOrUnread;
+  const sidechatBadgeTone = hostSidechat.hasAwaiting
+    ? 'text-warn'
+    : hostSidechat.hasError
+      ? 'text-err'
+      : 'text-accent';
+  const sidechatBadgeDot = hostSidechat.hasAwaiting
+    ? 'bg-warn animate-pulse'
+    : hostSidechat.hasError
+      ? 'bg-err'
+      : hostSidechat.hasUnread
+        ? 'bg-accent'
+        : null;
+  const sidechatBadgeTip = hostSidechat.hasAwaiting
+    ? t('sidechatBadgeAwaitingTip')
+    : hostSidechat.hasError
+      ? t('sidechatBadgeErrorTip')
+      : hostSidechat.hasRunning && hostSidechat.hasUnread
+        ? t('sidechatBadgeRunningAndUnreadTip')
+        : hostSidechat.hasUnread
+          ? t('sidechatBadgeUnreadTip')
+          : t('sidechatBadgeRunningTip');
   const blocked = activity.archiveBlocked;
   const archiveTitle = meta.locked
     ? t('archiveBlockedLocked')
     : activity.raceActive
       ? t('archiveBlockedRace')
-      : meta.status === 'awaiting'
-        ? t('archiveBlockedAwaiting')
-        : meta.status === 'starting' || (activity.inFlight && meta.status !== 'running')
-          ? t('archiveBlockedStarting')
-          : meta.status === 'running'
-            ? t('archiveBlockedRunning')
-            : undefined;
+      : activity.sidechatActive
+        ? t('archiveBlockedSidechat')
+        : meta.status === 'awaiting'
+          ? t('archiveBlockedAwaiting')
+          : meta.status === 'starting' || (activity.inFlight && meta.status !== 'running')
+            ? t('archiveBlockedStarting')
+            : meta.status === 'running'
+              ? t('archiveBlockedRunning')
+              : undefined;
   // 隔离 worktree 待合流状态（分支徽标高亮数据源）：冲突中（merging）琥珀、
   // 有待合流提交或未提交改动（ahead/dirty）金色、干净/无数据中性灰。表更新时
   // 只有本会话条目引用变化才触发本行重渲染（zustand selector 引用比较）。
@@ -498,7 +527,8 @@ export function SessionRow({
       return;
     }
     clearTimeout(timer.current);
-    void archiveSession(meta.id, true);
+    setConfirming(false);
+    runSingleSessionArchive(archiveSession, meta.id, true);
   };
 
   const startRename = (): void => {
@@ -546,7 +576,7 @@ export function SessionRow({
     }
     setCtxOpen(false);
     setCtxConfirmArchive(false);
-    void archiveSession(meta.id, true);
+    runSingleSessionArchive(archiveSession, meta.id, true);
   };
 
   const menuItemCls =
@@ -647,6 +677,25 @@ export function SessionRow({
                 className={`shrink-0 ${raceActive ? 'text-accent' : 'text-ink-faint'}`}
               />
             </span>
+          </Tip>
+        )}
+        {/* Sidechat 分支按需徽标（仅运行中 / 待确认 / 报错 / 未读时出现）：点击直达优先级最高分支 */}
+        {showSidechatBadge && (
+          <Tip content={sidechatBadgeTip}>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                useChatStore.getState().openSidechatBranch(meta.id, hostSidechat.priorityTargetId ?? undefined);
+              }}
+              aria-label={sidechatBadgeTip}
+              className="relative flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center rounded-md p-0.5 transition hover:bg-bg-active"
+            >
+              <MessagesSquare size={12.5} className={`shrink-0 ${sidechatBadgeTone}`} />
+              {sidechatBadgeDot && (
+                <span aria-hidden="true" className={`absolute right-0 top-0 h-1.5 w-1.5 rounded-full ${sidechatBadgeDot}`} />
+              )}
+            </button>
           </Tip>
         )}
         {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
@@ -826,12 +875,17 @@ export function RowIndicatorPresenter({
   switch (activity.displayPhase) {
     case 'running':
       if (activity.source === 'race') return <Tip content={t('raceRunningTitle')}>{slot(spinner())}</Tip>;
+      if (activity.source === 'sidechat') return <Tip content={t('sidechatRunningTitle')}>{slot(spinner())}</Tip>;
       if (activity.source === 'background') return <Tip content={t('statusBgRunning')}>{slot(spinner())}</Tip>;
       return slot(spinner());
     case 'awaiting':
       if (activity.source === 'race') return <Tip content={t('raceAwaitingTitle')}>{slot(question())}</Tip>;
+      if (activity.source === 'sidechat') return <Tip content={t('sidechatAwaitingTitle')}>{slot(question())}</Tip>;
       return slot(question());
     case 'error':
+      if (activity.source === 'sidechat') {
+        return <Tip content={t('sidechatErrorTitle')}>{slot(<CircleAlert size={13} className="text-err" />)}</Tip>;
+      }
       return slot(<CircleAlert size={13} className="text-err" />);
     case 'interrupted':
       // 被打断：琥珀点（比「已完成未看」的蓝点语义更准）
@@ -845,8 +899,9 @@ export function RowIndicatorPresenter({
       return time();
     default:
       if (isSessionUnreadVisible(meta, activity)) {
+        const tipKey = !meta.unread && activity.sidechatUnread ? 'sidechatUnreadTitle' : 'unreadDoneTitle';
         return (
-          <Tip content={t('unreadDoneTitle')}>
+          <Tip content={t(tipKey)}>
             {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
           </Tip>
         );

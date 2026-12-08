@@ -94,6 +94,15 @@ export const DEFAULT_FILTER: SidebarFilter = {
 // 排队消息类型已上移到 @shared/types（preload/main IPC 共用），此处 re-export 保持旧 import 兼容。
 export type { QueuedMessage };
 
+export interface ResidentHistoryStats {
+  totalCount: number;
+  evictableCount: number;
+  pinnedCount: number;
+  totalBytes: number;
+  evictableBytes: number;
+  pinnedBytes: number;
+}
+
 /** 侧栏搜索面板开关的来源（只用于日志归因，绝不参与业务判断）。 */
 export type SearchPanelCause = 'hotkey' | 'sidebar-button' | 'navigate' | 'reveal' | 'dialog';
 
@@ -592,11 +601,14 @@ export interface ChatState {
    *  会再次水合，形成 hydrate→evict 抖动循环。 */
   pinHistory(id: string): void;
   unpinHistory(id: string): void;
+  getResidentHistoryStats(): ResidentHistoryStats;
   forkSession(id: string): Promise<void>;
   /** 采纳主进程已创建的派生隔离会话（置顶台账、初始化模式/思考档；默认选中并滚动定位侧栏，switchTo=false 时只入库不抢焦点）。 */
   adoptBranchedSession(meta: SessionMeta, opts?: { switchTo?: boolean }): void;
   /** 新建一个 sidechat 分支（总是 fork 新会话），返回分支会话 id。 */
   openSidechat(parentId: string): Promise<string>;
+  /** 切换到宿主会话并展开右侧 dock 定位到指定（或优先级最高/首个）sidechat 分支。 */
+  openSidechatBranch(parentId: string, branchId?: string): void;
   /** 关 sidechat tab = 彻底清理：删除分支会话（引擎/消息/侧栏一并移除）。 */
   closeSidechat(branchId: string): Promise<void>;
   /** 新开一个内嵌终端 tab（cwd = 选定的工作区根目录），返回 tab id。 */

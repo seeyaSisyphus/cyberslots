@@ -8,6 +8,7 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
+import { markSessionSwitchIpcSettled } from '../log/perfMonitor';
 import {
   emptyUi,
   mergeHydratedMessages,
@@ -388,8 +389,10 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
               })
               .catch(() => undefined);
           }
+          markSessionSwitchIpcSettled(id);
         })
         .catch((err) => {
+          markSessionSwitchIpcSettled(id);
           finishHydrateRequest(id, seq);
           if (!isLatestHydrateRequest(id, seq)) return;
           if (!get().sessions.some((m) => m.id === id)) return;

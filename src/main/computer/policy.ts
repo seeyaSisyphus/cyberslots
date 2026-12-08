@@ -108,7 +108,8 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
   {
     name: 'activate',
     tier: 'write',
-    description: 'Focus window by handle, pid, or title substring before write actions.',
+    description:
+      'Focus window by handle, pid, or title (for coords/hotkey/focused actions; skip when tree id works without focus).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,7 +123,7 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'click',
     tier: 'write',
     description:
-      'Left-click element by id (preferred, Invoke/AXPress) or coords after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
+      'Left-click element by id (preferred, non-focus UIA/AX/AT-SPI) or coords after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
@@ -143,7 +144,7 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'type',
     tier: 'write',
     description:
-      'Type text into element by id (preferred), at coords, or current focus after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
+      'Type into element by id (preferred, non-focus Value/AX), at coords, or focus after activate. Appends [verify] pixel-diff from 2nd write (1st records baseline).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -292,14 +293,14 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          'Background: prefer element id (UIA/AX). Coords need handle + screenshot(handle) pixels; Electron may ignore posted input.',
+          'Bg: prefer id (UIA/AX/AT-SPI). Coords need handle + screenshot(handle) (Win/macOS; Linux id-only); Electron may ignore.',
         inputSchema: { type: 'object', properties: { ...TARGET_PROPS, ...HANDLE_PROP } },
       };
     case 'type':
       return {
         ...t,
         description:
-          'Background: prefer element id (UIA/AX). Coords need handle + screenshot(handle) pixels; appends only; Electron may ignore.',
+          'Bg: prefer id (UIA/AX/AT-SPI). Coords need handle + screenshot(handle) (Win/macOS; Linux id-only); Electron may ignore.',
         inputSchema: {
           ...t.inputSchema,
           properties: {
@@ -313,29 +314,33 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
     case 'scroll':
       return {
         ...t,
-        description: 'Scroll wheel (120/notch; +up). Background: handle + screenshot(handle) coords required.',
+        description: 'Scroll wheel (120/notch; +up). Bg: id or handle + screenshot(handle) coords (Win/macOS; Linux foreground).',
         inputSchema: {
           ...t.inputSchema,
-          properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
+          properties: { id: TARGET_PROPS.id, ...schemaProps(t.inputSchema), ...HANDLE_PROP },
+          required: ['delta'],
         },
       };
     case 'hotkey':
       return {
         ...t,
         description:
-          "Send key combo to handle or id ('ctrl+s', 'win+r', {WIN}; Win/Linux only, macOS uses foreground).",
+          "Send key combo to handle or id ('ctrl+s', 'cmd+a', 'win+r', {WIN}; Win/macOS bg, Linux foreground).",
         inputSchema: {
           ...t.inputSchema,
           properties: {
             ...schemaProps(t.inputSchema),
-            keys: { type: 'string', description: "Friendly combo ('ctrl+s', 'win+r') or {WIN}." },
+            keys: { type: 'string', description: "Friendly combo ('ctrl+s', 'cmd+a', 'win+r') or {WIN}." },
             ...HANDLE_PROP,
             id: { type: 'number', description: 'Element id from tree (targets its window).' },
           },
         },
       };
     case 'launch':
-      return t;
+      return {
+        ...t,
+        description: t.description + ' Bg: non-activating where OS permits (SW_SHOWNOACTIVATE / open -g).',
+      };
     case 'activate':
       return {
         ...t,

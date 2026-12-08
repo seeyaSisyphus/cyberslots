@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "metrics": {
+    "projectorSetCalls": 1,
+    "ipcHandleCalls": 1,
+    "messageStoreReads": 1,
+    "relayOutboundFrames": 4,
+    "residentBytes": 56640,
+    "managedChildProcesses": 0
+  },
+  "history": [
+    {
+      "at": "2026-12-08T07:04:24.955Z",
+      "kind": "accept-regression",
+      "metric": "projectorSetCalls",
+      "reason": "建立 16 会话复合负载的公共投影接缝基线",
+      "before": 0,
+      "after": 1
+    },
+    {
+      "at": "2026-12-08T07:04:27.747Z",
+      "kind": "accept-regression",
+      "metric": "ipcHandleCalls",
+      "reason": "建立单次真实 IPC 调用的公共接缝基线",
+      "before": 0,
+      "after": 1
+    },
+    {
+      "at": "2026-12-08T07:04:30.430Z",
+      "kind": "accept-regression",
+      "metric": "messageStoreReads",
+      "reason": "建立大会话单次异步冷加载基线",
+      "before": 0,
+      "after": 1
+    },
+    {
+      "at": "2026-12-08T07:04:33.137Z",
+      "kind": "accept-regression",
+      "metric": "relayOutboundFrames",
+      "reason": "建立四帧有序中继推流基线",
+      "before": 0,
+      "after": 4
+    },
+    {
+      "at": "2026-12-08T07:04:35.924Z",
+      "kind": "accept-regression",
+      "metric": "residentBytes",
+      "reason": "建立标准复合负载后的渲染常驻字节基线",
+      "before": 0,
+      "after": 8960
+    },
+    {
+      "at": "2026-12-08T07:04:38.666Z",
+      "kind": "accept-regression",
+      "metric": "managedChildProcesses",
+      "reason": "托管子进程在复合负载收尾必须归零",
+      "before": 0,
+      "after": 0
+    },
+    {
+      "at": "2026-12-08T08:19:53.408Z",
+      "kind": "accept-regression",
+      "metric": "residentBytes",
+      "reason": "正文帧由单字符改为逐帧唯一序列以验证顺序与哈希，更新对应常驻字节基线",
+      "before": 8960,
+      "after": 56640
+    }
+  ]
+}

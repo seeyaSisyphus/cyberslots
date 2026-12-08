@@ -253,6 +253,8 @@ function selftest() {
       'fix(engine): align expected output\n\nDefect-Class: stateful-turn\nFound-By: replay\nBehavior-Change: align replay fixture with fixed stopReason',
     );
     assert(checkCommitMessageFile(msgPath, tmp, {}).ok, '合法 trailers 应放行');
+    writeFileSync(msgPath, 'fix(perf): bound renderer history\n\nDefect-Class: perf\nFound-By: perf-log\nBehavior-Change: align expected output with bounded history');
+    assert(checkCommitMessageFile(msgPath, tmp, {}).ok, 'Defect-Class: perf / Found-By: perf-log 应放行');
 
     // 7. 旁路带理由 → 放行并记账
     writeFileSync(msgPath, 'fix(engine): emergency patch');

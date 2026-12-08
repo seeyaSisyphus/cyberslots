@@ -392,7 +392,7 @@ def _try_atspi_action(node):
         action = node.queryAction()
     except Exception:
         return None
-    for candidate in ("press", "click", "activate"):
+    for candidate in ("press", "click", "activate", "toggle"):
         try:
             for i in range(action.nActions):
                 if (action.getName(i) or "").lower() == candidate:

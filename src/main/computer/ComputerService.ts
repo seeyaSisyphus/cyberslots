@@ -212,6 +212,7 @@ export class ComputerService {
     this.lastManualShotScale = undefined;
     this.lastWinShot = undefined;
     this.lastVerifySample = undefined;
+    this.lastVerifyTarget = undefined;
   };
   private remoteInputQueue: Promise<void> = Promise.resolve();
   private actions: ComputerActionRecord[] = [];
@@ -267,8 +268,9 @@ export class ComputerService {
     this.envelopeRouter.setExternalEmitter(cb);
   }
 
-  /** 写后自动验证：上一次写动作后的屏幕亮度采样（仅存内存最后一帧，stop 清空）。 */
+  /** 写后自动验证：上一次写动作后的屏幕/窗口亮度采样及其目标键（仅存内存最后一帧，stop 清空）。 */
   private lastVerifySample: Uint8Array | undefined;
+  private lastVerifyTarget: string | undefined;
   /** UIA 树短 TTL 缓存：模型常在同一状态连续调用 tree，避免重复全桌面遍历。 */
   private lastTreeText: string | undefined;
   private lastTreeIncludeShell: boolean | undefined;
@@ -303,6 +305,7 @@ export class ComputerService {
     this.inFlightSummaries.clear();
     this.acting.clear();
     this.lastVerifySample = undefined;
+    this.lastVerifyTarget = undefined;
     this.lastWinShot = undefined;
     this.lastShotScaleBySession.clear();
     this.lastManualShotScale = undefined;
@@ -462,6 +465,7 @@ export class ComputerService {
     // 占用释放即丢弃上一帧采样：跨会话/长时间间隔后的首帧只存不比对，
     // 避免拿旧屏幕对比产生「变化 N%」的误导。
     this.lastVerifySample = undefined;
+    this.lastVerifyTarget = undefined;
     this.lastWinShot = undefined;
     // lastShotScale 有意不随占用释放清除：仅作为 shot 空间换算与越界校验的
     // 基准沿用，无安全面（越界坐标仍按该基准拒绝；基准过期最多致换算偏移）。
@@ -865,6 +869,7 @@ export class ComputerService {
     this.streamSubs.clear();
     this.streamSample = undefined;
     this.lastVerifySample = undefined;
+    this.lastVerifyTarget = undefined;
     this.lastWinShot = undefined;
     this.screenshot = undefined;
     this.screenshotAt = 0;
@@ -956,10 +961,10 @@ export class ComputerService {
         error = gate.reason;
         return textResult(gate.reason, true);
       }
-      const darwinBgReason = this.darwinBgUnsupportedReason(def, args);
-      if (darwinBgReason) {
-        error = darwinBgReason;
-        return textResult(darwinBgReason, true);
+      const bgReason = this.bgUnsupportedReason(def, args);
+      if (bgReason) {
+        error = bgReason;
+        return textResult(bgReason, true);
       }
       if (AX_REQUIRED_TOOLS.has(def.name)) {
         this.assertDarwinAccessibility();
@@ -1343,7 +1348,9 @@ export class ComputerService {
         launchArgs.push(`--user-data-dir=${profileDir}`);
       }
     }
-    const receipt = (await this.host.call('launch', { ...(path ? { path } : { name: name! }), args: launchArgs })) as
+    const launchParams: Record<string, unknown> = { ...(path ? { path } : { name: name! }), args: launchArgs };
+    if (this.isBg()) launchParams.bg = true;
+    const receipt = (await this.host.call('launch', launchParams)) as
       | { resolvedPath?: unknown; pid?: unknown }
       | string
       | undefined;
@@ -1496,13 +1503,19 @@ export class ComputerService {
     if (typeof args.y === 'number') preview.y = args.y;
 
     try {
-      // 连续 write 的审批卡复用 1.5s 内的现成截屏，省一次全屏抓帧。
+      const reqHandle = typeof args.handle === 'number' ? args.handle : undefined;
+      const reuseMatches =
+        reqHandle !== undefined
+          ? this.screenshotTarget.kind === 'window' && this.screenshotTarget.handle === reqHandle
+          : this.screenshotTarget.kind === 'screen';
+      const reuseWindowMs = reqHandle !== undefined ? 15_000 : PREVIEW_SCREENSHOT_REUSE_MS;
+      // 连续 write 的审批卡复用最近截屏（后台 handle 动作优先复用匹配的窗口图，避免回退抓用户前台遮挡画面）。
       if (
         this.screenshot &&
         this.screenshotSessionId === sessionId &&
-        this.screenshotTarget.kind === 'screen' &&
+        reuseMatches &&
         this.screenshotAt > 0 &&
-        Date.now() - this.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS
+        Date.now() - this.screenshotAt < reuseWindowMs
       ) {
         preview.previewImage = this.screenshot;
       } else {
@@ -1623,27 +1636,29 @@ export class ComputerService {
     }
   }
 
-  private darwinBgUnsupportedReason(def: ComputerToolDef, args: Record<string, unknown>): string | undefined {
-    if (process.platform !== 'darwin' || !this.isBg()) return undefined;
+  /**
+   * 后台模式平台预检（审批前拦截，避免弹审批卡让用户同意后才在侧车必然报错）：
+   * - Windows（UIA + PostMessage）与 macOS（AX + CGEventPostToPid）全动作走侧车；
+   * - Linux X11 无可靠的后台坐标/滚轮/热键投递机制，诚实前置拒绝。
+   */
+  private bgUnsupportedReason(def: ComputerToolDef, args: Record<string, unknown>): string | undefined {
+    if (process.platform !== 'linux' || !this.isBg()) return undefined;
     if (def.name === 'scroll') {
-      return L('后台模式：macOS 不支持后台滚轮投递，请改用前台模式', 'Background mode: macOS does not support background scroll dispatch; switch to foreground mode');
+      return L('后台模式：Linux X11 不支持后台滚轮投递，请改用前台模式', 'Background mode: Linux X11 does not support background scroll dispatch; switch to foreground mode');
     }
     if (def.name === 'hotkey') {
-      return L('后台模式：macOS 不支持后台键击投递，请改用前台模式', 'Background mode: macOS does not support background keystroke dispatch; switch to foreground mode');
+      return L('后台模式：Linux X11 不支持后台键击投递，请改用前台模式', 'Background mode: Linux X11 does not support background keystroke dispatch; switch to foreground mode');
     }
     if (def.name === 'double_click' || def.name === 'right_click') {
       return L(
-        '后台模式：macOS 仅支持单击与文本插入的 tree 元素 id 动作，不支持双击或右键，请改用前台模式',
-        'Background mode: macOS only supports single click and text insertion by tree element id; double-click and right-click require foreground mode',
+        '后台模式：Linux X11 仅支持单击与文本写入的 tree 元素 id 动作，不支持双击或右键，请改用前台模式',
+        'Background mode: Linux X11 only supports single click and text set by tree element id; double-click and right-click require foreground mode',
       );
     }
-    if (
-      (def.name === 'click' || def.name === 'double_click' || def.name === 'right_click' || def.name === 'type') &&
-      typeof args.id !== 'number'
-    ) {
+    if ((def.name === 'click' || def.name === 'type') && typeof args.id !== 'number') {
       return L(
-        '后台模式：macOS 不支持 handle 坐标投递（仅支持 tree 元素 id），请先调用 tree 获取元素 id 或改用前台模式',
-        'Background mode: macOS does not support handle coordinate dispatch (only tree element id); call tree for an element id or switch to foreground mode',
+        '后台模式：Linux X11 不支持 handle 坐标投递（仅支持 tree 元素 id），请先调用 tree 获取元素 id 或改用前台模式',
+        'Background mode: Linux X11 does not support handle coordinate dispatch (only tree element id); call tree for an element id or switch to foreground mode',
       );
     }
     return undefined;
@@ -1776,7 +1791,7 @@ export class ComputerService {
   private async verifyScreenChange(): Promise<string> {
     try {
       // 后台模式且存在最近窗口截图 → 用窗口 diff（被遮挡目标的主屏 diff 会
-      // 误报「无变化」）；窗口取帧失败回退主屏路径。
+      // 误报「无变化」）；窗口取帧失败回退主屏路径。跨窗口/屏窗切换时不互比。
       if (this.isBg() && this.lastWinShot) {
         const handle = this.lastWinShot.handle;
         const sample = await this.captureWindowSample(handle);
@@ -1784,7 +1799,9 @@ export class ComputerService {
           // 窗口大概率已关闭：丢弃映射，后续动作自然要求重新 screenshot(handle)。
           this.lastWinShot = undefined;
         } else {
-          const prev = this.lastVerifySample;
+          const targetKey = `win:${handle}`;
+          const prev = this.lastVerifyTarget === targetKey ? this.lastVerifySample : undefined;
+          this.lastVerifyTarget = targetKey;
           this.lastVerifySample = sample;
           if (!prev || prev.length !== sample.length) return '';
           const pct = diffPercent(prev, sample);
@@ -1796,7 +1813,8 @@ export class ComputerService {
       }
       const sample = await this.captureScreenSample();
       if (!sample) return '';
-      const prev = this.lastVerifySample;
+      const prev = this.lastVerifyTarget === 'screen' ? this.lastVerifySample : undefined;
+      this.lastVerifyTarget = 'screen';
       this.lastVerifySample = sample;
       if (!prev || prev.length !== sample.length) return '';
       const pct = diffPercent(prev, sample);

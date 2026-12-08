@@ -124,7 +124,8 @@ describe('chatStore MissionControl runtime, explicit addressing, unread & quick 
 
     const arr = [msg];
     const first = estimateMessagesBytes(arr);
-    expect(first).toBe(128 + 10);
+    // 128 基线 + 32 sampleUnknownMessageFieldBytes 根对象开销 + 5*2 UTF-16 正文
+    expect(first).toBe(160 + 10);
     expect(textReads).toBeGreaterThan(0);
     const readsAfterFirst = textReads;
 
@@ -161,9 +162,9 @@ describe('chatStore MissionControl runtime, explicit addressing, unread & quick 
   });
 
   it('computes getResidentHistoryStats across pinned, active, idle evictable, and empty sessions', () => {
-    const mPinned = makeTextMsg('m1', 'a'.repeat(100)); // 128 + 200 = 328
-    const mIdle = makeTextMsg('m2', 'b'.repeat(50)); // 128 + 100 = 228
-    const mActive = makeTextMsg('m3', 'c'.repeat(25)); // 128 + 50 = 178
+    const mPinned = makeTextMsg('m1', 'a'.repeat(100)); // 160 + 200 = 360
+    const mIdle = makeTextMsg('m2', 'b'.repeat(50)); // 160 + 100 = 260
+    const mActive = makeTextMsg('m3', 'c'.repeat(25)); // 160 + 50 = 210
 
     pinHistoryRef('s-pinned');
     useChatStore.setState({
@@ -182,9 +183,9 @@ describe('chatStore MissionControl runtime, explicit addressing, unread & quick 
       totalCount: 3,
       pinnedCount: 1,
       evictableCount: 1,
-      totalBytes: 328 + 228 + 178,
-      pinnedBytes: 328,
-      evictableBytes: 228,
+      totalBytes: 360 + 260 + 210,
+      pinnedBytes: 360,
+      evictableBytes: 260,
     });
   });
 

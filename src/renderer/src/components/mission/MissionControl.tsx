@@ -23,7 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { CronRun, CronTask, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import { RACE_STAGE_ORDER } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
@@ -79,7 +79,6 @@ interface ComposerHandoverSnapshot {
 const MC_RATIO_STORAGE_KEY = 'cyberslots:mc-ratio';
 const MC_VIEW_STORAGE_KEY = 'cyberslots:mc-view';
 const DONE_DISPLAY_CAP = 30;
-const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
 const RATIO_FLEX_CLASSES: Record<RatioPreset, { left: string; right: string }> = {
   '2:1': { left: 'flex-[2]', right: 'flex-[1]' },
@@ -202,9 +201,6 @@ export default function MissionControl(): JSX.Element {
   const cancelling = useChatStore((s) => s.cancelling);
   const missionZoomSessionId = useChatStore((s) => s.missionZoomSessionId);
   const execTargetSessionId = useExecTranscriptStore((s) => s.target?.sessionId ?? null);
-  const execTargetMessages = useChatStore((s) =>
-    execTargetSessionId ? s.ui[execTargetSessionId]?.messages : undefined,
-  );
   // 引擎侧后台任务仍存活/待接续的会话：回合已收尾但工作没结束，看板必须留在
   // 「活跃工作台」（主进程同样不盖 completedAt、不发完成通知，见 SessionManager）。
   const bgRunning = useBackgroundRunningIds();
@@ -919,7 +915,6 @@ export default function MissionControl(): JSX.Element {
       {execTargetSessionId && (
         <ExecTranscriptModalHost
           sessionId={execTargetSessionId}
-          messages={execTargetMessages ?? EMPTY_MESSAGES}
           fallbackScope="window"
         />
       )}

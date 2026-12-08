@@ -60,6 +60,7 @@
 | BP-COMPUTER-001 | `xdotool mousemove --sync` 指针已在目标点时死等，同坐标连点/连滚必 4s 超时且动作未发出 | 13 | computer | 坐标注入禁用 `--sync`（XTest 同连接天然 FIFO）；负坐标经 `--` 分隔防被当选项 | ✅ 单测锚点（`DesktopSidecar.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-003 | JXA 侧车把桥接语义当 ObjC：连发命令崩、窗口枚举空、授权后控件树仍空 | 1 | computer | C 函数先 `ObjC.bindFunction`、可空参数传 `$()`、`NSNotFound`/`NSRange` 数值化、容器元素 `ObjC.unwrap` | ✅ 契约 759 + 单测锚点（`DesktopSidecar.test.ts`） | 2026-12-02 |
+| BP-COMPUTER-004 | Win32 后台投递按前台语义移植：漏调用、坐标系错、双击多发、修饰键提前抬起 | 4 | computer | 后台动作抽共用语义级真源并逐项对齐 Win32 契约（父客户区坐标 / 消息序列 / 修饰键 down-up 配对） | ✅ 单测锚点（`DesktopSidecar.test.ts` / `ComputerService.test.ts`） | 2026-12-08 |
 | BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
 | BP-BROWSER-009 | 新增证据与错误回执出口未过统一脱敏，页面 URL 凭据原样外泄 | 6 | browser | 证据/回执/日志新增出口一律先过 `redactUrlForTool`，非 URL 形态再走 `maskSensitiveInlineText` | ✅ 单测锚点 | 2026-12-03 |
 | BP-BROWSER-010 | Playwright evaluate 收到字符串函数只求值不调用，脚本静默不执行 | 16 | browser | 统一 `invokePageFn` 编译自调用 IIFE + AST 静态守卫钉住字符串函数直传 | ✅ 单测锚点（pageEval + AST） | 2026-12-03 |

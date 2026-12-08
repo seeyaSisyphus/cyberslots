@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
 /**
  * SessionPage + RacePage Mobile M3 集成验证（§4.3A / §4.4）：
- * 1. Plan A 宿主锁定：building/auditing 禁用输入框与发送钮、展示 MobileHostRaceLockBanner；
- *    点击「→ 向执行者/审计员补充指令」写入 pendingRaceIntervention 并跳往 #race/<id>；
- *    点击「临时解锁」恢复编辑与发送，阶段切入 auditing 时自动重新锁定；
+ * 1. Plan A 宿主锁定：building/auditing 禁用输入框与发送钮、展示 MobileHostRaceLockBanner（无补充指令入口、
+ *    不改写输入框 placeholder）；点击「本阶段放行」恢复编辑与发送，阶段切入 auditing 时自动重新锁定；
  * 2. ＋ 菜单 MobileRaceMenuRows：展示进行中/已完赛列表，活跃态禁用克隆，无活跃态点击克隆
  *    写入 raceFireClone 并打开 RaceFireSheet 预填（全角色 + DSH 模式 + C + 轮次 + 预决策，
  *    任务留空并支持一键填入上次文案），关闭抽屉后清零 raceFireClone；
@@ -15,7 +14,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { raceCwdGroupId, type RaceRole } from '@shared/race';
+import { raceCwdGroupId } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import {
   makeTestRaceViewModel,
@@ -225,7 +224,6 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
       raceDefaults: null,
       raceHostUnlockedKeys: {},
       raceFireClone: null,
-      pendingRaceIntervention: null,
       raceLastCwdConflict: null,
       raceMessages: {},
       raceMessageWindows: {},
@@ -262,7 +260,7 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     if (window.location.hash) history.replaceState(null, '', window.location.pathname + window.location.search);
   });
 
-  it('Plan A 宿主锁定：building/auditing 禁用输入与发送、补充指令跳转、临时解锁及跨阶段重锁', async () => {
+  it('Plan A 宿主锁定：building/auditing 禁用输入与发送、本阶段放行及跨阶段重锁', async () => {
     const buildVm = makeRaceVm(
       { id: 'r-lock-1', stage: 'building', interrupted: false },
       { sessionStatuses: { builder: 'running' } },
@@ -275,43 +273,24 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     const el = mount(<SessionPage sessionId={SID} />);
     await flushAsync();
 
-    // 1. building 期锁定态：展示 MobileHostRaceLockBanner，textarea 与发送按钮禁用
+    // 1. building 期锁定态：展示 MobileHostRaceLockBanner（单行灰字 + 放行链），textarea 与发送按钮禁用
     const banner = el.querySelector('[data-testid="mobile-host-race-lock-banner"]');
     expect(banner).not.toBeNull();
-    expect(banner?.textContent).toContain('执行');
+    expect(banner?.textContent).toContain('宿主发送已暂停');
+    expect(banner?.textContent).not.toContain('补充指令');
 
     const textarea = el.querySelector('textarea') as HTMLTextAreaElement;
     expect(textarea).not.toBeNull();
     expect(textarea.disabled).toBe(true);
-    expect(textarea.placeholder).toContain('执行');
+    expect(textarea.placeholder).not.toContain('写盘');
 
     const sendBtn = () => el.querySelector('button[aria-label="发送"]') as HTMLButtonElement;
     expect(sendBtn()).not.toBeNull();
     expect(sendBtn().disabled).toBe(true);
 
-    // 2. 点击「→ 向执行者补充指令」写入 pendingRaceIntervention 并跳往 #race/r-lock-1
-    const steerBtn = Array.from(banner!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('向执行者补充指令'),
-    )!;
-    expect(steerBtn).toBeTruthy();
-    act(() => {
-      steerBtn.click();
-    });
-    expect(useRemoteStore.getState().pendingRaceIntervention).toMatchObject({
-      raceId: 'r-lock-1',
-      role: 'builder',
-    });
-    expect(window.location.hash).toBe('#race/r-lock-1');
-
-    // 复位 hash 与待办信号后测试临时解锁
-    window.location.hash = '';
-    act(() => {
-      useRemoteStore.getState().clearPendingRaceIntervention();
-    });
-
-    // 3. 点击「临时解锁」恢复当前阶段输入与发送
+    // 2. 点击「本阶段放行」恢复当前阶段输入与发送
     const unlockBtn = Array.from(banner!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('临时解锁'),
+      b.textContent?.includes('本阶段放行'),
     )!;
     expect(unlockBtn).toBeTruthy();
     await act(async () => {
@@ -333,7 +312,7 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
       text: '待发送宿主草稿',
     });
 
-    // 4. 阶段推进到 auditing：即使 building 已临时解锁，仍自动重新锁定
+    // 3. 阶段推进到 auditing：即使 building 已放行，仍按阶段键自动重新锁定
     const auditVm = makeRaceVm(
       { id: 'r-lock-1', stage: 'auditing', interrupted: false, updatedAt: now + 500 },
       { sessionStatuses: { auditor: 'running' } },
@@ -347,22 +326,10 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
 
     const relockedBanner = el.querySelector('[data-testid="mobile-host-race-lock-banner"]');
     expect(relockedBanner).not.toBeNull();
-    expect(relockedBanner?.textContent).toContain('独立审计');
+    expect(relockedBanner?.textContent).toContain('宿主发送已暂停');
     expect(textarea.disabled).toBe(true);
     expect(sendBtn().disabled).toBe(true);
 
-    const steerAuditBtn = Array.from(relockedBanner!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('向审计员补充指令'),
-    )!;
-    expect(steerAuditBtn).toBeTruthy();
-    act(() => {
-      steerAuditBtn.click();
-    });
-    expect(useRemoteStore.getState().pendingRaceIntervention).toMatchObject({
-      raceId: 'r-lock-1',
-      role: 'auditor',
-    });
-    expect(window.location.hash).toBe('#race/r-lock-1');
   });
 
   it('＋ 菜单 MobileRaceMenuRows 展示活跃/完赛赛马；活跃时禁用克隆，空闲克隆触发 RaceFireSheet 预填', async () => {
@@ -592,25 +559,6 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
       (b) => b.textContent === '极简模式',
     );
     expect(minimalPresetBtn?.getAttribute('aria-pressed')).toBe('true');
-  });
-
-  it('RacePage 消费 pendingRaceIntervention 自动打开对应角色泳道并展开补充指令坞', async () => {
-    const role: RaceRole = 'builder';
-    const vm = makeRaceVm(
-      { id: 'r-int-open', stage: 'building', interrupted: false },
-      { sessionStatuses: { [role]: 'running' } },
-    );
-    useRemoteStore.setState({
-      raceViewModels: { [vm.id]: vm },
-    });
-    useRemoteStore.getState().requestRaceIntervention(vm.id, role);
-
-    mount(<RacePage raceId={vm.id} />);
-    await flushAsync();
-
-    expect(useRemoteStore.getState().pendingRaceIntervention).toBeNull();
-    const steerGroup = document.querySelector('[role="radiogroup"][aria-label="补充指令"]');
-    expect(steerGroup).not.toBeNull();
   });
 
   it('P0-3：远程投影 RemoteRaceGroup 仅带 cwdGroupId（cwd 省略）时，RaceFireSheet 仍能匹配同工作区活跃赛马并渲染提示', async () => {

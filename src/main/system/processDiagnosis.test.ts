@@ -3,6 +3,8 @@ import { setMainLang } from '../i18n';
 import {
   attributeByTree,
   buildDiagnosisReport,
+  buildProcessRoleSummary,
+  buildTopologyProcessGroups,
   detectAppRoot,
   diffUsage,
   parseProcRows,
@@ -250,6 +252,7 @@ describe('detectAppRoot', () => {
 
   it('多实例（两个主进程）取常驻内存最大的那个', () => {
     const rows = [
+      row(100, 1, 'explorer.exe'),
       row(200, 100, 'CyberSlots.exe', 1000),
       row(400, 100, 'CyberSlots.exe', 9000), // 另一个实例，内存更大
       row(201, 200, 'CyberSlots.exe'),
@@ -263,21 +266,77 @@ describe('detectAppRoot', () => {
     expect(detectAppRoot(rows)?.pid).toBe(200);
   });
 
+  it('Windows 启动器已退出但应用子树完整时仍锚定主进程', () => {
+    const rows = [
+      row(200, 999, 'CyberSlots.exe', 8000),
+      row(201, 200, 'CyberSlots.exe', 1000),
+      row(202, 200, 'node.exe', 500),
+    ];
+    expect(detectAppRoot(rows)?.pid).toBe(200);
+  });
+
   it('应用没在跑 → null（调用方须如实说明口径，不得假装知道）', () => {
     expect(detectAppRoot([row(1, 0, 'node.exe'), row(2, 1, 'explorer.exe')])).toBeNull();
     expect(detectAppRoot([])).toBeNull();
   });
 
-  it('只有渲染进程、主进程缺采样（异常快照）→ 不误认渲染进程为主进程', () => {
-    // 主进程未出现在采样里时，渲染进程的 ppid 指向一个不存在的 pid；
-    // 它自身是 CyberSlots.exe 且父不是 CyberSlots.exe，故会被认作根 —— 这是
-    // 「宁可指到某个真实存在的 CyberSlots 进程」的容错取向，但必须**显式锁住**：
-    // 若将来改成别的策略，这条会红，提示重新审视。
-    const rows = [row(201, 200, 'CyberSlots.exe')]; // 200 不在采样里
-    expect(detectAppRoot(rows)?.pid).toBe(201);
+  it('主进程缺采样或父进程证据缺失 → fail-closed，不误认 Helper/渲染进程', () => {
+    expect(detectAppRoot([row(201, 200, 'CyberSlots.exe')])).toBeNull();
+    expect(detectAppRoot([row(201, 200, 'CyberSlots Helper (Renderer)')])).toBeNull();
+    expect(detectAppRoot([row(201, 200, 'cyberslots')])).toBeNull();
+  });
+
+  it('识别 Linux/AppImage 主程序与 deleted 后缀，并兼容 macOS Helper', () => {
+    const rows = [
+      row(50, 1, 'bash'),
+      row(200, 50, '/tmp/.mount_CyberS123/cyberslots (deleted)', 8000),
+      row(201, 200, 'cyberslots', 1000),
+      row(202, 200, 'CyberSlots Helper (Renderer)', 2000),
+    ];
+    expect(detectAppRoot(rows)?.pid).toBe(200);
   });
 });
 
+
+describe('buildTopologyProcessGroups', () => {
+  it('groups by tree and executable name without guessing Electron internal roles', () => {
+    const groups = buildTopologyProcessGroups([
+      row(100, 1, 'cyberslots'),
+      row(101, 100, 'cyberslots'),
+      row(102, 100, 'node'),
+      row(200, 1, 'chrome'),
+    ], 100);
+    expect(groups.root.map((row) => row.pid)).toEqual([100]);
+    expect(groups.sameApplicationName.map((row) => row.pid)).toEqual([101]);
+    expect(groups.otherDescendants.map((row) => row.pid)).toEqual([102]);
+    expect(groups.external.map((row) => row.pid)).toEqual([200]);
+  });
+});
+
+describe('buildProcessRoleSummary', () => {
+  it('uses exact Electron types and keeps non-Electron descendants separate', () => {
+    const summary = buildProcessRoleSummary(
+      [
+        { pid: 100, type: 'Browser' },
+        { pid: 101, type: 'Tab' },
+        { pid: 102, type: 'GPU' },
+        { pid: 103, type: 'Utility' },
+      ],
+      [
+        { pid: 100, ppid: 1, name: 'CyberSlots', cpuPercent: 1, memoryBytes: 100 },
+        { pid: 101, ppid: 100, name: 'CyberSlots', cpuPercent: 2, memoryBytes: 200 },
+        { pid: 102, ppid: 100, name: 'CyberSlots', cpuPercent: 3, memoryBytes: 300 },
+        { pid: 103, ppid: 100, name: 'CyberSlots', cpuPercent: 4, memoryBytes: 400 },
+        { pid: 104, ppid: 100, name: 'node', cpuPercent: 5, memoryBytes: 500 },
+      ],
+    );
+    expect(summary.main.count).toBe(1);
+    expect(summary.renderer.processes[0]?.pid).toBe(101);
+    expect(summary.gpu.processes[0]?.pid).toBe(102);
+    expect(summary.utility.processes[0]?.pid).toBe(103);
+    expect(summary.childProcesses.processes.map((row) => row.pid)).toEqual([104]);
+  });
+});
 
 describe('processDiagnosis (English localization)', () => {
   it('formats verdict rationale and diagnosis summary in English when mainLang is en', () => {

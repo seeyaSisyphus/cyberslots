@@ -11,6 +11,9 @@
  * 采样窗用假计时器推进 —— 真等 1.2s 会让用例变慢且不稳。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 vi.mock('electron', () => ({
   app: { getPath: () => 'C:/tmp/cyberslots-diag-test' },
@@ -29,7 +32,14 @@ vi.mock('../log/logger', () => ({
   logDir: () => 'C:/tmp/cyberslots-diag-test/logs',
 }));
 
-import { createDiagnosisTrigger, parseDarwinPsRows, parseDarwinPsTimeTo100ns } from './diagnostics';
+import {
+  captureLinuxProcessSnapshot,
+  createDiagnosisTrigger,
+  parseDarwinPsRows,
+  parseDarwinPsTimeTo100ns,
+  parseLinuxProcStat,
+  parseLinuxProcStatm,
+} from './diagnostics';
 
 const SAMPLE_WINDOW_MS = 1200;
 
@@ -156,6 +166,27 @@ describe('createDiagnosisTrigger', () => {
     expect(execFile.mock.calls.length).toBeGreaterThan(afterFail);
   });
 
+  it('应用内压力与整机告警各有独立节流，但共享同一在飞锁', async () => {
+    const trigger = createDiagnosisTrigger();
+    await fire(trigger);
+    trigger.onAppPressure(METRICS);
+    await settle();
+    vi.advanceTimersByTime(SAMPLE_WINDOW_MS + 50);
+    await settle();
+    expect(execFile).toHaveBeenCalledTimes(4);
+  });
+
+  it('应用内压力在飞时整机告警共享单飞锁', async () => {
+    execFile.mockImplementation(() => undefined);
+    const trigger = createDiagnosisTrigger();
+    trigger.onAppPressure(METRICS);
+    await settle();
+    vi.setSystemTime(Date.now() + 10 * 60 * 1000 + 1);
+    trigger.onOverload(METRICS);
+    await settle();
+    expect(execFile).toHaveBeenCalledTimes(1);
+  });
+
   it('darwin ps 解析时间格式并支持 captureDiagnosis 枚举采集', async () => {
     expect(parseDarwinPsTimeTo100ns('0:01.50')).toBe(15_000_000);
     expect(parseDarwinPsTimeTo100ns('01:02:03')).toBe(3723 * 10_000_000);
@@ -189,5 +220,33 @@ describe('createDiagnosisTrigger', () => {
       'high load diagnosis captured',
       expect.objectContaining({ verdict: expect.any(String) }),
     );
+  });
+});
+
+describe('Linux /proc process snapshots', () => {
+  it('parses jiffies and resident pages without reading command lines', async () => {
+    const fields = ['S', '1', '0', '0', '0', '0', '0', '0', '0', '0', '0', '100', '50', '0'];
+    expect(parseLinuxProcStat(`123 (cyber slots) ${fields.join(' ')}`)).toEqual({
+      pid: 123,
+      ppid: 1,
+      comm: 'cyber slots',
+      cpuTime100ns: 15_000_000,
+    });
+    expect(parseLinuxProcStatm('100 25 0 0 0 0 0', 4096)).toBe(102_400);
+    expect(parseLinuxProcStat('bad')).toBeNull();
+
+    const root = mkdtempSync(join(tmpdir(), 'cs-linux-proc-'));
+    try {
+      mkdirSync(join(root, '123'));
+      writeFileSync(join(root, '123', 'stat'), `123 (cyber slots) ${fields.join(' ')}`);
+      writeFileSync(join(root, '123', 'statm'), '100 25 0 0 0 0 0');
+      writeFileSync(join(root, '123', 'comm'), 'cyberslots\n');
+      if (process.platform !== 'win32') symlinkSync('/tmp/.mount_test/cyberslots (deleted)', join(root, '123', 'exe'));
+      mkdirSync(join(root, 'self'));
+      const rows = await captureLinuxProcessSnapshot(root, 4096);
+      expect(rows).toEqual([{ pid: 123, ppid: 1, name: process.platform === 'win32' ? 'cyber slots' : 'cyberslots', workingSetBytes: 102_400, cpuTime100ns: 15_000_000 }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

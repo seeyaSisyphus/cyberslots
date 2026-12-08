@@ -30,6 +30,13 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
     expect(JSON.stringify(pub)).not.toContain('SECRET-KEY');
     // 视觉子系统已移除：投影恒 {enabled:false}（直通输入 → 红）。
     expect(pub.vision).toEqual({ enabled: false });
+    expect(pub.perfLogEnabled).toBe(true);
+    process.env.CS_PERF_LOG = 'off';
+    try {
+      expect(toPublicSettings(s).perfLogEnabled).toBe(false);
+    } finally {
+      delete process.env.CS_PERF_LOG;
+    }
   });
 
   it('工作区实体投影：给 id/名称/目录数与成员显示名，绝对路径绝不下发；旧存档缺失时回落空数组', () => {

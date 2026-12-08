@@ -73,15 +73,29 @@
 
 - 主进程日志与诊断报告仅保留 14 天（`sweepOldShards` 自动清理，可在存储设置改）。
 - 报告只在越过阈值时生成且带 10 分钟节流 + 单飞；阈值不越就没有报告，需要「现在就看」用 `--live`。
-- 归属判定仅 Windows（`Get-CimInstance Win32_Process` 提供父子关系）。
+- 归属判定已覆盖三平台（Windows `Get-CimInstance Win32_Process` / macOS `ps -axo` / Linux `/proc/<pid>/{stat,statm,comm}`）；外部 `--live` 不猜 Electron 内部角色，只有应用内 `diag-*.json` 带 `roleSummary` 时才精确区分主进程/渲染/GPU/Utility。
 - **不采集命令行**（引擎 CLI 的 argv 可能带 API Key/Token），故看不到启动参数，只能靠进程树 + 名字归因。
-- 渲染层无性能专属 scope；面板 UI 自身崩溃记录在 renderer 日志的 `scope=ui.error`，不在扫描范围。
+- 渲染层已有 `perf.renderer` scope、手机端有 `perf.mobile`（2026-12-08 起），面板 UI 自身崩溃仍记录在 renderer 日志的 `scope=ui.error`，不在性能时间线归因内。
 
 ## 九、验证
 
-- `node .agents/skills/perf-diagnostics/scan.mjs --selftest`：**18 项全绿**（含 `--live` 打包源模块可编译且 6 个导出齐全）。
+- `node .agents/skills/perf-diagnostics/scan.mjs --selftest`：**28 项全绿**（v2 增补三日志流聚合、六板块字段、`unmappedSignatures`、12-07 去标识夹具 97/58 回放、AppImage/多实例/fail-closed 等）。
 - **可失败性自检（契约 203）**：六处逐条破坏确认转红 —— 告警配对逻辑（7 条红）、跨报告归并（2 条）、阈值去重（1 条）、报告文件名正则（4 条）、`--live` 入口路径（1 条）、入口导出名（1 条）；全部还原后复验绿。
 - **真实数据实测**：14 天窗口扫出 15 个 `main-*.jsonl` + 8 份诊断报告；识别出 2 次已收尾告警（含一次持续 116 分钟）与 1 次进行中，阈值变更历史 90% → 50%，归因分布 4:4，外部占用者 TOP 榜正确点出反复出现的元凶。
 - `--live` 端到端实测：自动锚定到应用主进程（43 进程归属本程序侧），输出份额与判定。
 - `--json` / `--live --json` / `--dir` 三种模式与退出码（正常 0 / 目录不存在 1 / 自检失败 1）验证通过。
 - `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误；`npm run scope:check` 通过。
+
+## 十、2026-12-08 v2 升级：三端日志全栈融合 · 六板块与事故时间线 · 三平台 `--live`（契约 785）
+
+**背景**：v1 只认 `system.device` / `system.diag` 与 `diag-*.json`。2026-12-07 本机主日志已出现 97 次慢/大快照与 58 次常驻升高，skill 仍报「无应用性能事件」；`--live` 对非 Windows 硬拒；`scenarioOf()` 对未知签名静默回落 `perf-diagnostics-timeline`，线上新退化无法进入闭环。
+
+**落地**：
+
+- **分析逻辑下沉 TS（受 `typecheck` 覆盖）** —— 新增 `src/main/system/perfLogAnalysis.ts`（+ 单测），承载多日志流解析、窗口首/末对比趋势、复发签名 TOP 与 ±2 分钟事故时间线归因纯逻辑，复用 `@shared/perfBudgets` 常量；`scan.mjs` 仍以 esbuild 打包源文件方式加载 `processDiagnosis.ts` / `perfLogAnalysis.ts` / `perfBudgets.ts`，自身只负责文件读取、平台采集与 CLI 呈现，保持纯只读（`--live` 临时 bundle 落 `os.tmpdir` 并自清）。
+- **三流融合与六板块** —— 同时扫描 `main-*.jsonl`、`renderer-*.jsonl`、`mobile-*.jsonl` 与 `logs/diagnostics/diag-*.json`，输出：整机高负载与进程归属、主进程健康与崩溃（`perf.main` + `app.window` 的 `render-process-gone`/`unresponsive`）、热路径慢操作与复发签名 TOP（`perf.ipc`/`perf.store`/`remote`/算价）、渲染与移动端卡顿（`perf.renderer`/`perf.mobile`）、±2 分钟事故因果时间线（结构化归因标签 + 证据等级 + 契约/避坑映射）、数据窗口与盲区自陈。新增 `--stream main|renderer|mobile`、`--since 30m/2h/24h/7d`、`--session`、`--app-only`、`--top N`；`--json` 既有顶层键只增不改。
+- **未映射签名显式暴露** —— `scenarioOf()` 对未知性能签名返回 `'unmapped'`，`--json` 增量输出 `unmappedSignatures`，终端单列板块；`health-report.mjs` 对 30 天内 ≥2 次的未映射签名标红，要求回补静态规则、元不变量或包络场景。
+- **三平台 `--live` 与诚实拆解** —— 解除非 Windows 硬拒：Windows 走 `Win32_Process`、macOS 复用 `parseDarwinPsRows` + `/bin/ps`、Linux 复用 `/proc` 原生采集（不读命令行）；进程内部拆解双口径——应用内 `diag-*.json` 带 `roleSummary` 时展示精确 Electron 角色，外部 `--live` 仅按进程树同名/异名诚实分组，找不到根或采样异常 fail-closed 为 `inconclusive`。
+- **CI 自检与真实日志夹具** —— `scan.mjs --selftest` 扩到 28 项（三流聚合、旧新事件兼容、打包导出/op 对齐、三平台进程解析与 `detectAppRoot`（AppImage/多实例/未运行 fail-closed）、±2 分钟归因与证据等级、坏行/非法目录降级、`test/fixtures/perf/2026-12-07-deidentified.jsonl` 回放必须检出 97 次慢/大快照与 58 次常驻升高）；`run-gates.mjs` 的 `ci-static` 登记 `perf-diagnostics:selftest`。`SKILL.md` 同步参数表、六板块与证据等级解读、三平台 `--live` 说明，删除「仅 Windows」「渲染层无性能 scope」等过期口径。
+
+**验证**：`node .agents/skills/perf-diagnostics/scan.mjs --selftest` → 28 项全绿（含 12-07 夹具 97/58 回放与 `unmappedSignatures` 检出）；`node scripts/health-report.mjs --selftest`、`node scripts/run-gates.mjs ci-static` 中的 `perf-diagnostics:selftest` 通过。按契约 417 **未跑全量**；Linux 宿主 `--live` 与真实 `userData/logs` 的 `--since 24h` 现场读数**待用户实测**。

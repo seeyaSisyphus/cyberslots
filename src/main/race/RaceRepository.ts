@@ -147,6 +147,7 @@ export class RaceRepository {
   load(aliveSessionIds: ReadonlySet<string>): LoadedRaces {
     const file = this.file();
     try {
+      // perf-hygiene-allow[P1]: startup-only one-time race metadata read
       if (!existsSync(file)) return { groups: [], needsWrite: false };
       const parsed = parseRacesFile(JSON.parse(readFileSync(file, 'utf8')));
       if (!parsed.ok) {

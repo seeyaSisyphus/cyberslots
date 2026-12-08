@@ -9,6 +9,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { useQueueDrag } from '../hooks/useQueueDrag';
+import { PERF_BUDGETS } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 import { useForeground } from '../hooks/useForeground';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useComposerExpand } from '../hooks/useComposerExpand';
@@ -33,6 +35,7 @@ import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { getToolActivityLocalAt } from '../store/taskProgressOverlay';
 import {
   client,
+  emitMobilePerfWarn,
   useRemoteStore,
   type DraftFileRef,
   type LocalImage as DraftImage,
@@ -186,7 +189,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
   const raceHostUnlockedKeys = useRemoteStore((s) => s.raceHostUnlockedKeys);
   const unlockRaceHostOnce = useRemoteStore((s) => s.unlockRaceHostOnce);
-  const requestRaceIntervention = useRemoteStore((s) => s.requestRaceIntervention);
 
   const { unfinished: unfinishedHostRaces, finished: finishedHostRaces } = useMemo(
     () => partitionHostRaces(Object.values(raceViewModels ?? {}), sessionId),
@@ -452,6 +454,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     onSessionSwitchUIReset,
   });
 
+  const sessionLoadStartedAtRef = useRef(perfNow());
+  useEffect(() => {
+    sessionLoadStartedAtRef.current = perfNow();
+  }, [sessionId]);
+  useEffect(() => {
+    if (!tailLoaded) return;
+    const switchMs = Math.max(0, perfNow() - sessionLoadStartedAtRef.current);
+    if (switchMs >= PERF_BUDGETS['mobile.sessionSwitch'].warnMs) {
+      emitMobilePerfWarn('sessionSwitch', 'session switch slow', { sessionId, switchMs: Math.round(switchMs * 10) / 10 });
+    }
+  }, [sessionId, tailLoaded]);
+
   const {
     atBottom,
     setAtBottom,
@@ -575,17 +589,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     steerBridgeSkipRef,
     queue,
   });
-
-  const guardedSend = useCallback(
-    (explicitText?: string): Promise<void> => {
-      if (hostRaceLocked) {
-        showToast(t('raceHostLockSendToast'));
-        return Promise.resolve();
-      }
-      return send(explicitText);
-    },
-    [hostRaceLocked, send, showToast, t],
-  );
 
   const bg = runtime?.bg;
   const bgRunning = !busy && !isStarting && hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
@@ -738,7 +741,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     commitWindow,
     syncForeground,
     refreshQueuedSnapshot,
-    send: guardedSend,
+    send,
   });
 
   useEffect(() => {
@@ -1939,11 +1942,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onUnlockRaceHost={() => {
             if (hostRaceLock) unlockRaceHostOnce(hostRaceLock.lockKey);
           }}
-          onSteerLockedRace={() => {
-            if (!hostRaceLock) return;
-            requestRaceIntervention(hostRaceLock.lock.raceId, hostRaceLock.lock.targetRole);
-            location.hash = `race/${hostRaceLock.lock.raceId}`;
-          }}
           onCloneRace={(clone: RaceCloneSource) => {
             haptics.impact('light');
             setRaceFireClone(clone);
@@ -1989,7 +1987,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onActionTouchMove={onActionTouchMove}
           onActionTouchEnd={onActionTouchEnd}
           onActionContextMenu={onActionContextMenu}
-          onSend={() => void guardedSend()}
+          onSend={() => void send()}
           onStopTurn={() => void stopTurn()}
           showToast={showToast}
           archivedBusy={archivedBusy}

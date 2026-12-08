@@ -7,10 +7,11 @@
  *   node scripts/health-report.mjs --selftest
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildSync } from 'esbuild';
 import { parseTrailers, resolveGitCommonDir } from './lib/gitTrailers.mjs';
 import { bypassLogPath } from './lib/gitBypass.mjs';
 
@@ -62,7 +63,7 @@ export function parseGitLogRecords(rawLog) {
 const REAPPLY_PATTERN =
   /(?:补回|误回退|误覆盖|被[^\s，,。]*覆盖|并行[^\s，,。]*覆盖|并发[^\s，,。]*覆盖|并发提交|前一提交|\brevert\b|\brestore\b)/iu;
 
-export function buildHealthReport({ commits112, commits120, commits90, commits30, bypassEntries = [] }) {
+export function buildHealthReport({ commits112, commits120, commits90, commits30, bypassEntries = [], architectureMetrics = null, unmappedSignatures = [] }) {
   const weekly = new Map();
   for (const c of commits112) {
     if (!weekly.has(c.week)) weekly.set(c.week, { week: c.week, total: 0, fix: 0, feat: 0 });
@@ -113,6 +114,40 @@ export function buildHealthReport({ commits112, commits120, commits90, commits30
     .sort((a, b) => b.commits - a.commits || b.scopes - a.scopes)
     .slice(0, 12);
 
+  const perf90 = commits90.filter((c) => c.defectClass === 'perf' || c.type === 'perf' || c.scope === 'perf');
+  const perf30 = commits30.filter((c) => c.defectClass === 'perf' || c.type === 'perf' || c.scope === 'perf');
+  const perfFoundBy = {};
+  for (const c of perf90) if (c.foundBy) perfFoundBy[c.foundBy] = (perfFoundBy[c.foundBy] ?? 0) + 1;
+  const perfUserRatio = (rows) => {
+    const known = rows.filter((c) => c.foundBy);
+    return known.length ? Number((known.filter((c) => c.foundBy === 'user').length / known.length).toFixed(3)) : null;
+  };
+  const perfFileStats = new Map();
+  const isPerfFix = (commit) => commit.type === 'perf' || (commit.type === 'fix' && (commit.defectClass === 'perf' || commit.scope === 'perf'));
+  for (const commit of perf30.filter(isPerfFix)) {
+    for (const file of commit.files) {
+      if (/(?:^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.[^/]+$/u.test(file)) continue;
+      perfFileStats.set(file, (perfFileStats.get(file) ?? 0) + 1);
+    }
+  }
+  const recurrentFiles = [...perfFileStats.entries()].map(([file, commits]) => ({ file, commits })).sort((a, b) => b.commits - a.commits || a.file.localeCompare(b.file)).slice(0, 12);
+  const performanceRedFlags = [
+    ...recurrentFiles.filter((entry) => entry.commits >= 2).map((entry) => ({
+      kind: 'recurrent-file',
+      target: entry.file,
+      count: entry.commits,
+      action: '必须补入静态规则、元不变量或包络场景',
+    })),
+    ...unmappedSignatures.filter((entry) => Number(entry.count ?? 0) >= 2).map((entry) => ({
+      kind: 'unmapped-signature',
+      target: entry.signature,
+      count: entry.count,
+      firstAt: entry.firstAt,
+      lastAt: entry.lastAt,
+      action: '必须补入静态规则、元不变量或包络场景',
+    })),
+  ];
+
   return {
     generatedAt: new Date().toISOString(),
     windows: {
@@ -132,6 +167,26 @@ export function buildHealthReport({ commits112, commits120, commits90, commits30
       userFoundRatio: knownFoundBy > 0 ? Number((userFound / knownFoundBy).toFixed(3)) : null,
     },
     hotspots90,
+    perf: {
+      commits30d: perf30.length,
+      commits90d: perf90.length,
+      defectClassPerf90d: perf90.filter((c) => c.defectClass === 'perf').length,
+      conventionalPerfCommits90d: perf90.filter((c) => c.type === 'perf').length,
+      foundBy: perfFoundBy,
+      userFoundRatio30d: perfUserRatio(perf30),
+      userFoundRatio90d: perfUserRatio(perf90),
+      recurrentFiles,
+    },
+    performanceArchitecture: architectureMetrics
+      ? {
+          ...architectureMetrics,
+          defectClassPerf30d: perf30.filter((c) => c.defectClass === 'perf').length,
+          defectClassPerf90d: perf90.filter((c) => c.defectClass === 'perf').length,
+          userFoundRatio30d: perfUserRatio(perf30),
+          userFoundRatio90d: perfUserRatio(perf90),
+          redFlags: performanceRedFlags,
+        }
+      : null,
     bypassCount: bypassEntries.length,
     bypassEntries: bypassEntries.slice(-20),
   };
@@ -250,6 +305,112 @@ export function collectEngineArchitectureMetrics(cwd) {
   };
 }
 
+export function collectPerfArchitectureMetrics(cwd) {
+  const hygiene = readJsonIfPresent(cwd, 'scripts/perf-hygiene-baseline.json');
+  const exemptions = readJsonIfPresent(cwd, 'scripts/perf-hygiene-exemptions.json');
+  const envelope = readJsonIfPresent(cwd, 'scripts/perf-envelope-baseline.json');
+  const hub = readJsonIfPresent(cwd, 'scripts/arch-hub-baseline.json');
+  const typesPath = path.join(cwd, 'src/renderer/src/store/chatStoreTypes.ts');
+  const storePath = path.join(cwd, 'src/renderer/src/store/chatStore.ts');
+  let sessionUiStateFields = null;
+  try {
+    const source = readFileSync(typesPath, 'utf8');
+    const match = source.match(/export interface SessionUiState \{([\s\S]*?)\n\}/u);
+    sessionUiStateFields = match ? [...match[1].matchAll(/^\s{2}[A-Za-z_$][\w$]*\??:/gmu)].length : null;
+  } catch {
+    sessionUiStateFields = null;
+  }
+  const now = Date.now();
+  const expiringExemptions = (exemptions?.entries ?? []).filter((entry) => {
+    const at = Date.parse(entry.expiresAt);
+    return Number.isFinite(at) && at >= now && at <= now + 30 * 86_400_000;
+  }).map((entry) => ({ path: entry.path, rule: entry.rule, owner: entry.owner, expiresAt: entry.expiresAt }));
+  return {
+    hygiene: {
+      debtEntries: Array.isArray(hygiene?.entries) ? hygiene.entries.length : null,
+      maxAllowDirectives: typeof hygiene?.maxAllowDirectives === 'number' ? hygiene.maxAllowDirectives : null,
+      temporaryExemptions: Array.isArray(exemptions?.entries) ? exemptions.entries.length : null,
+      expiringExemptions,
+    },
+    coreStore: {
+      sessionUiStateFields,
+      sessionUiStateMaxFields: hub?.sessionUiStateMaxFields ?? null,
+      chatStoreBytes: existsSync(storePath) ? Buffer.byteLength(readFileSync(storePath, 'utf8'), 'utf8') : null,
+      chatStoreMaxBytes: hub?.chatStoreMaxBytes ?? null,
+    },
+    envelope: {
+      recentRegressions: (envelope?.history ?? []).filter((entry) => entry.kind === 'accept-regression').slice(-10),
+    },
+  };
+}
+
+function perfLogDirs(cwd, env = process.env) {
+  const candidates = [];
+  const add = (dir) => {
+    if (dir && !candidates.includes(dir)) candidates.push(dir);
+  };
+  const addWithPointer = (dir) => {
+    if (!dir) return;
+    const pointer = readJsonIfPresent(dir, 'data-path.json');
+    if (typeof pointer?.dataDir === 'string' && path.isAbsolute(pointer.dataDir)) add(pointer.dataDir);
+    add(dir);
+  };
+  if (env.CS_USER_DATA_DIR) addWithPointer(path.resolve(env.CS_USER_DATA_DIR));
+  else {
+    const home = process.platform === 'win32' ? (env.USERPROFILE || os.homedir()) : os.homedir();
+    if (process.platform === 'win32') addWithPointer(path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'CyberSlots'));
+    else if (process.platform === 'darwin') addWithPointer(path.join(home, 'Library', 'Application Support', 'CyberSlots'));
+    else addWithPointer(path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'CyberSlots'));
+    addWithPointer(cwd);
+  }
+  return candidates.map((dir) => path.join(dir, 'logs')).filter((dir) => existsSync(dir));
+}
+
+export function readUnmappedSignatures(cwd, env = process.env) {
+  const entries = [];
+  for (const logsDir of perfLogDirs(cwd, env)) {
+    for (const name of readdirSync(logsDir)) {
+      if (!/^(?:main|renderer|mobile)-\d{4}-\d{2}-\d{2}\.jsonl$/u.test(name)) continue;
+      for (const line of readFileSync(path.join(logsDir, name), 'utf8').split(/\r?\n/u)) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (typeof entry.ts === 'string' && typeof entry.scope === 'string' && typeof entry.msg === 'string') entries.push(entry);
+        } catch {
+          // 坏行由诊断扫描的数据覆盖段单独计数。
+        }
+      }
+    }
+  }
+  if (entries.length === 0) return [];
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'cs-health-perf-analysis-'));
+  try {
+    const outfile = path.join(tmp, 'analysis.mjs');
+    const inputFile = path.join(tmp, 'entries.jsonl');
+    buildSync({
+      entryPoints: [path.join(cwd, 'src/main/system/perfLogAnalysis.ts')],
+      absWorkingDir: cwd,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      tsconfig: path.join(cwd, 'tsconfig.node.json'),
+      outfile,
+      logLevel: 'silent',
+    });
+    writeFileSync(inputFile, entries.map((entry) => JSON.stringify(entry)).join('\n'), 'utf8');
+    const probe = `import { readFileSync } from 'node:fs';\nconst { analyzePerfEvents, parsePerfLogLine } = await import(${JSON.stringify(pathToFileURL(outfile).href)});\nconst entries = readFileSync(process.argv[1], 'utf8').split(/\\r?\\n/u).filter(Boolean).map(parsePerfLogLine).filter(Boolean);\nprocess.stdout.write(JSON.stringify(analyzePerfEvents(entries, { top: 100 }).unmappedSignatures));`;
+    try {
+      return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', probe, inputFile], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
+    } catch (error) {
+      console.warn(`[health-report] 未映射性能签名分析失败：${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 export function generateHealthReport(cwd = ROOT) {
   return {
     ...buildHealthReport({
@@ -258,6 +419,8 @@ export function generateHealthReport(cwd = ROOT) {
       commits90: readGitWindow(cwd, 90),
       commits30: readGitWindow(cwd, 30),
       bypassEntries: readBypassEntries(cwd),
+      architectureMetrics: collectPerfArchitectureMetrics(cwd),
+      unmappedSignatures: readUnmappedSignatures(cwd),
     }),
     engineArchitecture: collectEngineArchitectureMetrics(cwd),
   };
@@ -305,6 +468,42 @@ function selftest() {
     assert(report.trailers.userFoundRatio === 0.5, `userFoundRatio 应为 0.5，实际 ${report.trailers.userFoundRatio}`);
     assert(report.hotspots90[0].file === 'src/main/engine/SessionManager.ts', '热点首项应为 SessionManager.ts');
     assert(report.bypassCount === 1, '应统计 bypassCount');
+
+    const perfLogCommit = { ...parsed[0], sha: 'perf111', type: 'perf', scope: 'perf', defectClass: 'perf', foundBy: 'perf-log', files: ['src/main/engine/messageStore.ts'] };
+    const perfUserCommit = { ...parsed[0], sha: 'perf222', type: 'fix', scope: 'perf', defectClass: 'perf', foundBy: 'user', files: ['src/main/engine/messageStore.ts'] };
+    const perfReport = buildHealthReport({ commits112: parsed, commits120: parsed, commits90: [...parsed, perfLogCommit, perfUserCommit], commits30: [...parsed, perfLogCommit, perfUserCommit], bypassEntries: [] });
+    assert(perfReport.perf.commits30d === 2 && perfReport.perf.commits90d === 2, 'perf 30/90 天提交数应准确');
+    assert(perfReport.perf.defectClassPerf90d === 2 && perfReport.perf.conventionalPerfCommits90d === 1, 'perf 尾注与 perf 类型应分账');
+    assert(perfReport.perf.foundBy['perf-log'] === 1 && perfReport.perf.foundBy.user === 1, 'perf Found-By 分布应准确');
+    assert(perfReport.perf.userFoundRatio30d === 0.5 && perfReport.perf.userFoundRatio90d === 0.5, 'perf 用户发现占比趋势应准确');
+    assert(perfReport.perf.recurrentFiles[0].file === 'src/main/engine/messageStore.ts' && perfReport.perf.recurrentFiles[0].commits === 2, 'perf 复发热点文件应聚合');
+    const architecture = collectPerfArchitectureMetrics(ROOT);
+    const architectureReport = buildHealthReport({
+      commits112: parsed,
+      commits120: parsed,
+      commits90: [...parsed, perfLogCommit, perfUserCommit],
+      commits30: [...parsed, perfLogCommit, perfUserCommit],
+      bypassEntries: [],
+      architectureMetrics: architecture,
+      unmappedSignatures: [{ signature: 'perf.store:future degradation', count: 2, firstAt: '2026-12-01T00:00:00Z', lastAt: '2026-12-08T00:00:00Z' }],
+    });
+    assert(architectureReport.performanceArchitecture.hygiene.debtEntries > 0, '腐化段应读取性能卫生存量债');
+    assert(Number.isInteger(architectureReport.performanceArchitecture.coreStore.sessionUiStateFields) && architectureReport.performanceArchitecture.coreStore.sessionUiStateFields >= 0 && architectureReport.performanceArchitecture.coreStore.sessionUiStateFields <= architectureReport.performanceArchitecture.coreStore.sessionUiStateMaxFields, '腐化段应动态读取合法的 SessionUiState 字段数');
+    assert(Array.isArray(architectureReport.performanceArchitecture.envelope.recentRegressions), '腐化段应包含包络接受记录');
+    assert(architectureReport.performanceArchitecture.redFlags.some((entry) => entry.kind === 'recurrent-file'), '同文件反复性能修复必须标红');
+    assert(architectureReport.performanceArchitecture.redFlags.some((entry) => entry.kind === 'unmapped-signature'), '持续未映射签名必须标红并要求补入防线');
+    const nonFixPerf = { ...perfLogCommit, type: 'feat', defectClass: null, files: ['src/main/engine/messageStore.ts'] };
+    const testOnlyPerf = { ...perfLogCommit, files: ['src/main/engine/messageStore.test.ts'] };
+    const windowed = buildHealthReport({ commits112: [], commits120: [], commits90: [perfLogCommit, perfLogCommit, nonFixPerf, testOnlyPerf], commits30: [perfLogCommit, perfLogCommit, nonFixPerf, testOnlyPerf], bypassEntries: [] });
+    assert(windowed.perf.recurrentFiles.length === 1 && windowed.perf.recurrentFiles[0].commits === 2, '30 天复发只统计生产文件的真实 perf 修复');
+    const logsDir = path.join(tmp, 'user-data', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const lines = Array.from({ length: 400 }, (_, index) => JSON.stringify({ ts: '2026-12-08T00:00:00.000Z', level: 'warn', scope: 'perf.store', msg: index % 2 ? 'future recurring signature' : 'unoffloaded large field', data: { sessionId: 's1', estimatedBytes: 70_000 } }));
+    writeFileSync(path.join(logsDir, 'main-2026-12-08.jsonl'), lines.join('\n'), 'utf8');
+    writeFileSync(path.join(logsDir, 'renderer-2026-12-08.jsonl'), `${JSON.stringify({ ts: '2026-12-08T00:00:00.000Z', level: 'warn', scope: 'perf.renderer', msg: 'future renderer signature', data: {} })}\n`, 'utf8');
+    const signatures = readUnmappedSignatures(ROOT, { CS_USER_DATA_DIR: path.join(tmp, 'user-data') });
+    assert(signatures.some((entry) => entry.signature === 'perf.store:future recurring signature' && entry.count === 200), '真实 userData 日志应经临时文件检出大量未映射签名');
+    assert(signatures.some((entry) => entry.signature === 'perf.renderer:future renderer signature'), '周报必须同时读取 renderer 日志流');
 
     const missing = collectEngineArchitectureMetrics(tmp);
     assert(missing.capabilityScenarioGaps.totalNative === null, '缺失场景基线时必须降级为 null');
@@ -368,6 +567,12 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
     console.log(`[health-report] 120天引擎域全口径 fix (含 scope): ${report.windows.engineDomainFixes120d}（约 ${report.windows.engineDomainFixesPerWeek120d}/周）`);
     console.log(`[health-report] 30天恢复/补回类提交（纯补回/误回退口径）: ${report.windows.reapplyCommits30d}（含业务词全量: ${report.windows.restoreKeywordCommits30d}）`);
     console.log(`[health-report] 旁路合入/提交记录数: ${report.bypassCount}`);
+    console.log(`[health-report] 性能缺陷: 30天 ${report.perf.commits30d} / 90天 ${report.perf.commits90d}（Defect-Class ${report.perf.defectClassPerf90d}） | 用户发现占比 30d=${report.perf.userFoundRatio30d ?? 'n/a'} 90d=${report.perf.userFoundRatio90d ?? 'n/a'}`);
+    const perfArch = report.performanceArchitecture;
+    if (perfArch) {
+      console.log(`[health-report] 性能架构腐化: 存量签名 ${perfArch.hygiene.debtEntries ?? 'n/a'} · allow 上限 ${perfArch.hygiene.maxAllowDirectives ?? 'n/a'} · 临时豁免 ${perfArch.hygiene.temporaryExemptions ?? 'n/a'}（30天内到期 ${perfArch.hygiene.expiringExemptions.length}） · SessionUiState ${perfArch.coreStore.sessionUiStateFields ?? 'n/a'}/${perfArch.coreStore.sessionUiStateMaxFields ?? 'n/a'} · chatStore ${perfArch.coreStore.chatStoreBytes ?? 'n/a'}/${perfArch.coreStore.chatStoreMaxBytes ?? 'n/a'}B · 包络接受 ${perfArch.envelope.recentRegressions.length}`);
+      for (const flag of perfArch.redFlags) console.log(`  RED ${flag.kind}: ${flag.target}（${flag.count}）→ ${flag.action}`);
+    }
     const arch = report.engineArchitecture;
     console.log(
       `[health-report] 引擎架构北极星: 场景缺口 ${arch.capabilityScenarioGaps.totalGaps}/${arch.capabilityScenarioGaps.totalNative}（已覆盖 ${arch.capabilityScenarioGaps.coveredNative}） | ProtocolProfile 字段 ${arch.protocolProfileFields} | session 直连引擎 import ${arch.sessionDirectEngineImports} | 引擎测试旁路 ${arch.compatEngineTestBypasses}`,

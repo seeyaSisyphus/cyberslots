@@ -10,18 +10,28 @@ import { useMemo, useState } from 'react';
 import { CircleAlert, X } from 'lucide-react';
 
 import type { CronRun, RemoteCronTask } from '../../rpc/protocol';
-import { client, useRemoteStore } from '../../store/remoteStore';
+import { client, useRemoteStore, type RemoteStore } from '../../store/remoteStore';
 import { useT } from '../../i18n';
 import { BrandSpinner } from '../BrandSpinner';
 import { RunDetailSheet } from './RunDetailSheet';
 
 /** 会话级（应用运行期）已暂缓的中断 run id（与桌面模块级集合同语义）。 */
 const dismissedInterruptedRuns = new Set<string>();
+const EMPTY_CRON_RUNS: CronRun[] = [];
+const EMPTY_CRON_TASKS: RemoteCronTask[] = [];
+
+export function selectCronRunsState(state: RemoteStore): CronRun[] {
+  return Array.isArray(state.cronRuns) ? state.cronRuns : EMPTY_CRON_RUNS;
+}
+
+export function selectCronTasksState(state: RemoteStore): RemoteCronTask[] {
+  return Array.isArray(state.crons) ? state.crons : EMPTY_CRON_TASKS;
+}
 
 export function InterruptedCronCard({ onOpenSession }: { onOpenSession: (sessionId: string) => void }): JSX.Element | null {
   const t = useT();
-  const cronRuns = useRemoteStore((s) => (Array.isArray(s.cronRuns) ? s.cronRuns : []));
-  const crons = useRemoteStore((s) => (Array.isArray(s.crons) ? s.crons : []));
+  const cronRuns = useRemoteStore(selectCronRunsState);
+  const crons = useRemoteStore(selectCronTasksState);
   const showToast = useRemoteStore((s) => s.showToast);
   const [resumeBusy, setResumeBusy] = useState<string | null>(null);
   const [detailTask, setDetailTask] = useState<RemoteCronTask | null>(null);

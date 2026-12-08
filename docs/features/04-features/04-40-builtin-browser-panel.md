@@ -715,3 +715,19 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：定向 `npx vitest run` **8 文件 / 69 例全绿** —— `WebBrowserPanel.airspace.test.tsx` 覆盖两条提示的按钮序列（`放大 / 弹出到独立窗口 / 不再提示`）、`dockFocus` 下收起「放大」、点击关闭后立即隐藏 + `localStorage` 落盘 + 重挂不复现、Agent 提示关闭后不回落普通页提示，以及 `popped` / `iphone14` / `crashed` / `off` 四类不展示；连带 `WebBrowserPanel.popupFocus` / `WelcomeOverlay` / `i18nParity` / `i18nEnglishPurity` / `packGate.smoke` / `OverlaySurface` / `RightDock.widthIsolation` 一并跑过。`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0，改动 3 文件 `oxlint` 0 warning / 0 error，按契约 417 **未跑全量**。**待用户实测**：① 面板拖窄到 `<768px` 打开外部网页 → 提示条右侧有「放大 / 弹出到独立窗口 / ×」，悬停 `×` 显示「不再提示」；② 点 `×` 后立即收起，切会话、刷新、重启后均不再出现；③ 切到 `iPhone 14` 预设、弹出独立窗口、页面崩溃占位或未开页面时提示不出现；④ Agent 页 `<1280px` 提示同样可关，关掉后即使宽度 `<768px` 也不会掉回普通页黄条。
 
 **行为口诀**：**「提醒也是界面 —— 只提醒不给出口，等于把一行高度永久抵押给一句用户早就看懂的话」**；**「用户主动选的模拟态不要劝退，两条提示各记各的记忆」**。
+
+## 弹出态主窗面板不再保留 URL 地址栏（同一交互双入口收口，2026-12-08）
+
+**背景与判据（设计收口，非纯代码 bug）**：用户附右侧「浏览器」面板截图问「内置浏览器弹出时，右侧面板有个 url 输入框，弹出之后，这里就不需要 URL 输入框了吧」。核对源码确认：弹出态（`WebViewState.popped`）下 `WebBrowserPanel` 的工具行仍整条渲染地址胶囊（输入框 + URL 池下拉 + Chrome 历史建议），而同一页面的 Omnibox 就在独立窗口的工具栏里；占位文案也写着「导航仍在面板地址栏操作」。两个地址入口指向同一份活动页签：面板入口在「看不到页面」时语义含糊 —— 输入即写进独立窗页签，并会经 `navigate()` 的 `revealPoppedWindow` 把独立窗唤回前台。按「导航入口单一真源」收口：地址栏只留在页面所在的窗口。
+
+**落地实现**：
+
+- **地址胶囊按 `popped` 门控（`src/renderer/src/components/WebBrowserPanel.tsx`）** —— 输入框与 URL 池下拉整体包进 `{!popped && (…)}`；弹出态改挂 `<div className="min-w-0 flex-1" />` 等宽占位，右侧操作按钮组（批注 / 录制 / DevTools / 调试数据 / 报错 / 下载 / 放大 / 弹出 / 更多）仍贴右缘，工具栏版式与内嵌态一致（不留「地址栏位置塌陷」的观感差）。
+- **airspace 与快捷键同步收口** —— `useAirspaceIntersection(addrDropRef, !popped && addrFocused && groupedPool.total.length > 0, …)`：不渲染的下拉不再登记 `web.addressDropdown` popover reason；view 内 `Ctrl+L` 转发（`webShortcut.key === 'addressbar'`）在弹出态 `addrRef.current?.focus()` 为 no-op（`ref` 为 `null`），地址栏由独立窗自己的 Omnibox 承接，主窗不做第二次入口。
+- **占位文案改口径（`src/renderer/src/i18n/domains/panels.ts`）** —— `webPoppedHint` / `webPoppedHintTabs` 中英双语由「导航仍在面板地址栏操作」改为「导航请在独立窗口的地址栏操作」（`Page popped out to a separate window — navigate from that window's address bar`），不再指向已移除的入口。
+- **保留面** —— 内嵌态地址栏行为完全不变（跟随活动 tab、历史下拉、书签条、`Esc` 失焦分层）；主进程 `WebBrowserService.navigate` 的 `revealPoppedWindow` 兜底保留 —— 独立窗 Omnibox 与程序化入口（对话链接 / 终端 / 通知走 `open`）仍走同一唤回链路，本次只撤掉主窗面板这一条人工入口（2026-11-19 条目里「面板地址栏手动导航唤回弹窗」随之消失）。
+
+**验证与待实测**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx src/renderer/src/components/WebBrowserPanel.airspace.test.tsx` → **2 文件 / 20 例全绿**（`popupFocus` 新增 1 例：弹出态 `webAddressPlaceholder` 输入框为 `null`、回内嵌态重新出现；`airspace` 覆盖地址栏下拉的 popover 登记与弹出态不参与 dock 布局同步）；`npx vitest run test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **2 文件 / 28 例全绿**；`tsc --noEmit -p tsconfig.web.json` 通过；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：① 打开某会话「浏览器」面板 → 点工具栏「弹出到独立窗口」→ 主窗工具行只剩后退 / 前进 / 刷新与右侧操作按钮组，无 URL 输入框，中央占位写「页面已弹出到独立窗口，导航请在独立窗口的地址栏操作」；② 点「回嵌到面板」→ 地址栏恢复、可输入并出历史下拉；③ 在独立窗地址栏输入新地址 → 正常导航（唤回链路不变）。
+
+**行为口诀**：**「页面在哪个窗口，地址栏就只留在那个窗口 —— 主窗面板只剩占位与唤回」**。
+

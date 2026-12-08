@@ -17,7 +17,6 @@ import { resetAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type {
   RaceFinalizeOptions,
-  RaceSteerableRole,
   RaceUpdateRoleOptions,
 } from '@shared/race';
 import type { RaceCloneSource } from '@shared/raceM3Ui';
@@ -151,6 +150,8 @@ export {
 import { rpcErrorMessage } from '../rpc/errors';
 import { BOOT_MARKS } from '@shared/bootTrace';
 import { isContextOverflow } from '@shared/contextWindowNotice';
+import { PERF_BUDGETS, PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
 import { mlog, setSink } from '../log/logger';
 import { translate } from '../i18n';
@@ -213,6 +214,8 @@ import {
   finishMobileXAgentDigestSync,
   resetMobileXAgentStore,
 } from './xagentRemoteActions';
+import { pruneMobileVolatileSessions } from './volatileSessionLru';
+export { MOBILE_VOLATILE_SESSION_LIMIT, pruneMobileVolatileSessions } from './volatileSessionLru';
 
 /** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
 export type DraftFileRef = DraftFileChip;
@@ -340,8 +343,6 @@ export interface RemoteStore extends PersistedState {
   raceHostUnlockedKeys: Record<string, true>;
   /** §4.4 克隆复用配置的源草稿（由 RacePage / + 菜单写入，RaceFireSheet 关闭清零）。 */
   raceFireClone: RaceCloneSource | null;
-  /** §4.3A 从宿主锁定条跳转赛马时要求自动打开对应角色介入输入。 */
-  pendingRaceIntervention: { raceId: string; role: RaceSteerableRole; nonce: number } | null;
   /** §4.3B 最近一次同工作区并发写盘拒绝（finalize/reopen 返回 false 后由调用方弹出轻量确认）。 */
   raceLastCwdConflict: RaceCwdConflictState | null;
   /** 工具卡**大正文**缓存（key = sessionId:messageId；session.messageBody 按需拉取）。
@@ -445,9 +446,6 @@ export interface RemoteStore extends PersistedState {
   unlockRaceHostOnce: (lockKey: string) => void;
   /** §4.4 设置或清空克隆配置源。 */
   setRaceFireClone: (clone: RaceCloneSource | null) => void;
-  /** §4.3A 请求跳转赛马并展开角色介入区。 */
-  requestRaceIntervention: (raceId: string, role: RaceSteerableRole) => void;
-  clearPendingRaceIntervention: () => void;
   clearRaceCwdConflict: () => void;
   /** 按需拉取产物正文（race.artifact），结果缓存进 raceArtifacts；失败返回 false。 */
   loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind) => Promise<boolean>;
@@ -734,6 +732,16 @@ function createArchiveBatchDeps(
   };
 }
 
+const volatileTouchedAt = new Map<string, number>();
+let lastRouteSessionId: string | null = null;
+let volatilePruneInFlight = false;
+
+function routeSessionId(): string | null {
+  const hash = (globalThis as { location?: { hash?: string } }).location?.hash ?? '';
+  const match = /^#session\/([^/?]+)/u.exec(hash);
+  return match?.[1] ?? null;
+}
+
 export const useRemoteStore = create<RemoteStore>()(
   persist(
     (set, get) => ({
@@ -846,7 +854,6 @@ export const useRemoteStore = create<RemoteStore>()(
       raceArtifacts: {},
       raceHostUnlockedKeys: {},
       raceFireClone: null,
-      pendingRaceIntervention: null,
       raceLastCwdConflict: null,
       messageBodies: {},
       settings: null,
@@ -982,6 +989,7 @@ export const useRemoteStore = create<RemoteStore>()(
         resetMobileRuntimeCursors();
         resetAntigravityPoolCache(client.call);
         resetMobileXAgentStore();
+        volatileTouchedAt.clear();
         bumpRaceWindowEpoch();
         bumpArchiveBatchEpoch();
         set({
@@ -993,6 +1001,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshAll: async (reason?: string) => {
+        const perfStartedAt = perfNow();
         if (reason !== 'manual' && reason !== 'paired') autoRefreshLastAt = Date.now();
         const allEpoch = ++refreshAllEpoch;
         const sessionEpoch = ++sessionListEpoch;
@@ -1048,6 +1057,10 @@ export const useRemoteStore = create<RemoteStore>()(
           return ok;
         } finally {
           refreshAllInFlightCount = Math.max(0, refreshAllInFlightCount - 1);
+          const ms = Math.max(0, perfNow() - perfStartedAt);
+          if (ms >= PERF_BUDGETS['mobile.refreshAll'].warnMs) {
+            emitMobilePerfWarn('refreshAll', 'refreshAll slow', { reason: reason ?? 'unknown', ms: Math.round(ms * 10) / 10 });
+          }
         }
       },
 
@@ -1359,20 +1372,6 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ raceFireClone: clone });
       },
 
-      requestRaceIntervention: (raceId, role) => {
-        set((s) => ({
-          pendingRaceIntervention: {
-            raceId,
-            role,
-            nonce: (s.pendingRaceIntervention?.nonce ?? 0) + 1,
-          },
-        }));
-      },
-
-      clearPendingRaceIntervention: () => {
-        set({ pendingRaceIntervention: null });
-      },
-
       clearRaceCwdConflict: () => {
         set({ raceLastCwdConflict: null });
       },
@@ -1587,6 +1586,7 @@ export const useRemoteStore = create<RemoteStore>()(
         try {
           await client.call('session.setArchived', { sessionId, archived: true });
           clearMobileXAgentSession(sessionId);
+          volatileTouchedAt.delete(sessionId);
         } catch (err) {
           const code = err instanceof RpcError ? err.code : 0;
           if (code === 4011) get().showToast(translate('archiveLockedToast'));
@@ -1671,6 +1671,7 @@ export const useRemoteStore = create<RemoteStore>()(
         try {
           await client.call('session.delete', { sessionId }, 120_000);
           clearMobileXAgentSession(sessionId);
+          volatileTouchedAt.delete(sessionId);
           if (showFeedback) get().showToast(translate('archivedDeleteToast'));
           return true;
         } catch {
@@ -2198,6 +2199,55 @@ export const useRemoteStore = create<RemoteStore>()(
   ),
 );
 
+const VOLATILE_WATCH_FIELDS = ['digests', 'runtimeBySession', 'streamBySession', 'thinkingBySession', 'metaBySession', 'taskProgressByKey', 'dispatching', 'sessions'] as const;
+
+useRemoteStore.subscribe((state, previous) => {
+  if (volatilePruneInFlight) return;
+  const routeId = routeSessionId();
+  const routeChanged = routeId !== lastRouteSessionId;
+  const relevantChange = routeChanged || VOLATILE_WATCH_FIELDS.some((field) => state[field] !== previous[field]);
+  if (!relevantChange) return;
+  const now = Date.now();
+  if (routeChanged) {
+    if (routeId) volatileTouchedAt.set(routeId, now);
+    lastRouteSessionId = routeId;
+  }
+  const activityAt = new Map(state.sessions.map((session) => [session.id, session.updatedAt]));
+  for (const record of ['digests', 'runtimeBySession', 'streamBySession', 'thinkingBySession', 'metaBySession'] as const) {
+    if (state[record] === previous[record]) continue;
+    for (const [id, value] of Object.entries(state[record])) {
+      const firstSeen = previous[record][id] === undefined;
+      if (firstSeen) {
+        if (!volatileTouchedAt.has(id)) volatileTouchedAt.set(id, activityAt.get(id) ?? now);
+      } else if (record !== 'digests' && value !== previous[record][id]) volatileTouchedAt.set(id, now);
+    }
+  }
+  if (state.taskProgressByKey !== previous.taskProgressByKey) {
+    for (const [key, value] of Object.entries(state.taskProgressByKey)) {
+      const id = key.split('\0')[0]!;
+      if (previous.taskProgressByKey[key] === undefined) {
+        if (!volatileTouchedAt.has(id)) volatileTouchedAt.set(id, activityAt.get(id) ?? now);
+      } else if (value !== previous.taskProgressByKey[key]) volatileTouchedAt.set(id, now);
+    }
+  }
+  const patch = pruneMobileVolatileSessions(state, routeId, volatileTouchedAt);
+  if (Object.keys(patch).length === 0) return;
+  volatilePruneInFlight = true;
+  try {
+    useRemoteStore.setState((current) => {
+      const next = pruneMobileVolatileSessions(current, routeId, volatileTouchedAt);
+      return Object.keys(next).length > 0 ? next : current;
+    });
+  } finally {
+    volatilePruneInFlight = false;
+  }
+});
+
+export function resetMobileVolatileLruForTest(): void {
+  volatileTouchedAt.clear();
+  lastRouteSessionId = null;
+}
+
 /** 递增序号生成器（key 用）。 */
 export function nextSeq(): number {
   return seq++;
@@ -2216,6 +2266,20 @@ function scheduleDigestRefresh(): void {
     digestRefreshTimer = undefined;
     void useRemoteStore.getState().refreshDigests();
   }, 1200);
+}
+
+const mobilePerfWarnAt = new Map<string, number>();
+
+export function emitMobilePerfWarn(op: string, msg: string, data: Record<string, unknown>): void {
+  if (!perfLoggingEnabled() || useRemoteStore.getState().settings?.perfLogEnabled === false) return;
+  const now = perfNow();
+  if (now - (mobilePerfWarnAt.get(op) ?? Number.NEGATIVE_INFINITY) < PERF_THROTTLE_MS.mobile) return;
+  mobilePerfWarnAt.set(op, now);
+  mlog.warn('perf.mobile', msg, data);
+}
+
+export function __resetMobilePerfForTest(): void {
+  mobilePerfWarnAt.clear();
 }
 
 /** session.listChanged 触发的整轮刷新防抖（600ms 合并）。
@@ -2467,6 +2531,7 @@ function ensureClientWiring(): void {
       resetMobileRuntimeCursors();
       resetAntigravityPoolCache(client.call);
       resetMobileXAgentStore();
+      volatileTouchedAt.clear();
       bumpRaceWindowEpoch();
       bumpArchiveBatchEpoch();
       useRemoteStore.setState({

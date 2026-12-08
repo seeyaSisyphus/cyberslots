@@ -155,6 +155,21 @@ describe('WebBrowserPanel 弹出态「激活窗口」', () => {
     await mount(false);
     expect(buttonByText(focusLabel)).toBeUndefined();
   });
+
+  it('弹出态不渲染 URL 地址输入框（导航真源是独立窗口的 Omnibox），内嵌态照旧渲染', async () => {
+    await mount(true);
+    expect(document.querySelector<HTMLInputElement>(
+      `input[placeholder="${translate('webAddressPlaceholder')}"]`,
+    )).toBeNull();
+
+    await act(async () => {
+      for (const r of roots.splice(0)) r.unmount();
+    });
+    await mount(false);
+    expect(document.querySelector<HTMLInputElement>(
+      `input[placeholder="${translate('webAddressPlaceholder')}"]`,
+    )).toBeTruthy();
+  });
 });
 
 describe('WebBrowserPanel 地址栏跟随活动 tab', () => {

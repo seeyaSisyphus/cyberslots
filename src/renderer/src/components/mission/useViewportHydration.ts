@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 
 import { useChatStore } from '../../store/chatStore';
-import { getResidentHistoryStats } from '../../store/chatStoreRuntime';
 
 export const LIVE_MAX_PINNED_CARDS = 6;
 export const LIVE_PIN_BUDGET_BYTES = 16 * 1024 * 1024;
@@ -182,7 +181,7 @@ export function useViewportHydration(opts: {
       });
 
     const targetPins = new Set<string>();
-    const stats = getResidentHistoryStats(useChatStore.getState);
+    const stats = useChatStore.getState().getResidentHistoryStats();
     let projectedBytes = stats.totalBytes;
 
     for (const cand of sortedCandidates) {

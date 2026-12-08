@@ -342,3 +342,32 @@ DAG 模型（移植 dsh 的 run-gates）：
 - 定向复核：`npx vitest run src/main/engine/ir/compactionKernel.model.test.ts src/renderer/src/store/chatStore.bgTimeoutKick.test.ts src/main/engine/SessionManager.steerEcho.test.ts` → **3 文件 / 20 例全绿**。
 
 **行为口诀**：**「门禁红了先分账：真缺陷改代码、账本滞后收账本、他会话在途只点名 —— 四条 lane 跑到终态，才算收尾」**。
+
+## 十八、性能治理体系：单一预算真源 · 全链路 `perf.*` 遥测 · P1–P7 静态卫生 · 确定性预算/包络回归 · 扩展点防腐化（2026-12-08 追加，契约 785/786）
+
+**背景**：用户先问「近期性能优化做了很多次，为何如此频繁地出现性能问题？反思架构与门禁该如何优化」，随后追问「本项目以后还会做大量新功能，不会改着改着把性能架构改坏了吧？怎么防范？」。
+
+**判据：功能设计遗漏（工程护栏盲区，非纯代码 bug）**：
+
+- **观测偏科** —— 既有 `deviceMonitor` / `diagnostics` 只认「整机 CPU/内存 ≥90% 持续 15s」。2026-12-02 整机仅 41%（渲染单核 100%、93 个应用进程）、12-06 V8 堆 3.3GB OOM、12-07 大会话切换阻塞 3–5 秒，三场均未触发告警；主进程缺 Event Loop / `large_object_space` / `app.getAppMetrics()` 观测，渲染层无性能 scope。
+- **门禁零性能面** —— 30+ 静态门禁与 23 份基线几乎不覆盖运行时性能与内存红线，测试夹具规模比真机小 2–3 个数量级；近 3 个月 14 次带尾注的性能修复中 11 次（79%）由用户发现。
+- **扩展点默认无界** —— 新引擎事件、远端推送、IPC/RPC 通道与消息大载荷没有编译期约束；新功能开新目录/新 Store/新事件即可绕过老热路径黑名单。
+
+**落地**：
+
+- **单一预算真源与窗口聚合（`src/shared/perfBudgets.ts` / `perfWindow.ts`）** —— 采集下限、告警预算、5 分钟窗口、分级节流（主进程 Event Loop 30s / 内存与进程 60s / 渲染 jank 30s / 手机 60s）与 IPC/RPC 长通道覆写集中声明；定长对数直方图用单调钟 `performance.now()` 输出 p50/p95/max，观测间隔超过 3 个窗口周期自动作废；`CS_PERF_LOG=0|off` 全关停（桌面经加载 URL `csPerfLog=off`、手机经公开设置只读投影传递，主进程日志入口再兜底丢弃 `perf.*`）。
+- **三端遥测（只写既有 `main/renderer/mobile-*.jsonl`，不新增分片）** —— `src/main/system/perfMonitor.ts` 采 Event Loop lag/ELU、V8 `oldSpace`/`largeObject` 与 `app.getAppMetrics()` 进程画像（30s 内部轻采样、5 分钟窗口落盘 1 条；压力越阈 60s 节流并联动 `createDiagnosisTrigger`）；`ipcHandle` 统一计时写 `perf.ipc`；`messageStore` 冷加载/淘汰抖动与慢算价写 `perf.store`；渲染 `src/renderer/src/log/perfMonitor.ts` 覆盖 longtask、rAF 掉帧、切会话、projector storm 与常驻抖动（仅可见页采样）；手机 `perf.mobile` 仅越阈 `warn` 且 ≥60s 节流。告警只记摘要，严禁正文、payload、事件流、凭据与进程命令行。
+- **静态卫生门禁（`scripts/perf-hygiene-guard.mjs`，P1–P7）** —— P1 热路径同步 FS；P2 造新引用 Store selector（放行原始值 selector，`ScheduledView` 合法布尔 selector 不动）；P3 非对话目录读 `.messages`/`pinHistory`；P4 驻留展示字段裸 `.slice()`/`.substring()`（排除数组浅拷贝）；P5 整对象 `JSON.stringify` 缓存键；P6 裸 `setInterval`/`ipcMain.handle`/`webContents.send`；P7 模块顶层无界命名缓存。祖父基线 `scripts/perf-hygiene-baseline.json` 去重键不含行号、只减不增；永久冷路径仅规则绑定注解（`// perf-hygiene-allow[P1]: <理由>`）并受 `maxAllowDirectives` 棘轮，临时豁免走 `scripts/perf-hygiene-exemptions.json` 的 `owner`/`reason`/`expiresAt`（过期即红）；历史扩面只能显式 `--accept-expansion --reason` 留痕。接入 `typecheck:web` 与 `ci-static`（含 `--selftest`）。
+- **确定性回归（`test/perf/perfBudget.test.ts` / `perfArchitectureInvariants.test.ts` / `envelope.test.ts`）** —— 只断言硬件无关的计数、字节、N→2N 线性比例与 `--expose-gc` 子进程堆不变量，零绝对墙钟；I1–I5 覆盖全事件合批、远端背压、未知大字段、100 轮结构零残留 + 30 轮 GC 子进程线性下界、`CS_PERF_STRICT` 正反；全局成本包络在稳定公共接缝（`set()`/IPC/读盘/出站帧/可淘汰字节/子进程）断言 ≤ `scripts/perf-envelope-baseline.json` 且结果哈希一致，合法上调走 `--accept-regression --reason` 并在 `history` 留痕。经 `perf:budget` 编入 `ci-behavior`，零新增 CI lane。
+- **扩展点防腐化（契约 786）** —— `src/shared/engineEventPerfPolicy.ts` 穷举全部引擎事件（`batchMode` 承载 `ui-batch` 与 `queue-only-batch`，含 `coalesce`/`affectsMessages`/`runtimePatch`），删除投影器与 outboxBridge 的本地事件集合；`src/shared/remoteEventContracts.ts` 强制声明 `backpressure`/`maxPayloadTier` 并派生可丢弃方法；`src/shared/channelPerfPolicy.ts` 统一 IPC/RPC 覆写、响应体深度 ≤3/节点 ≤64 有界采样与 `PerfBudgetViolationError`（仅 `CS_PERF_STRICT=1` 抛错，生产恒仅节流告警）；`SessionScopedRegistry` 强制 `session-bound`/`bounded` 并挂 `SessionManager`/`chatStoreRuntime`（不接管契约 320/707 核心淘汰），`managedRuntime` 托管后台 interval/子进程并设软配额，`ipcSend.ts` 以 `ordered-stream`/`coalesce-latest` 区分有序流与可覆盖快照；移动端 `volatileSessionLru` 按 32 会话/256 digest 有界清理且活跃路由免淘汰；`SidecarBlobRef` 通用侧车引用 + 落盘 ≥64KiB 未知大字段巡检，`estimateMessagesBytes` 未知字段深度 ≤4/节点 ≤128 有界采样。
+- **缺陷度量闭环** —— `scripts/lib/gitTrailers.mjs` 增补 `Defect-Class: perf` / `Found-By: perf-log`；`scripts/health-report.mjs` 增设性能段（30/90 天数量、发现来源、用户发现占比、复发文件、未映射签名标红）；`arch-hub-guard` H5/H6 冻结 `SessionUiState` 字段上限与策略表单一真源，`check-deps` D15 禁非对话组件导入重消息数据。
+
+**验证（终态，均在最后一次本会话编辑之后）**：
+
+- `npx vitest run test/perf src/shared/perfWindow.test.ts src/shared/boundedCache.test.ts src/shared/channelPerfPolicy.test.ts src/shared/engineEventPerfPolicy.test.ts src/shared/sessionScopedRegistry.test.ts src/main/system/perfMonitor.test.ts src/main/system/perfLogAnalysis.test.ts src/main/system/managedRuntime.test.ts src/main/util/ipcSend.test.ts src/main/util/ipcHandle.test.ts src/main/system/diagnostics.test.ts src/main/system/processDiagnosis.test.ts src/main/engine/messageStore.coldLoad.test.ts src/main/engine/session/sessionPersistenceHelpers.test.ts src/main/remote/remoteService.perfGuard.test.ts src/main/remote/relayLeg.test.ts src/renderer/src/log/perfMonitor.test.ts mobile/src/store/remoteStore.volatileLru.test.ts mobile/src/store/remoteStore.perf.test.ts` → **23 文件 / 152 例全绿**（11.9s）。
+- `node scripts/perf-hygiene-guard.mjs --selftest` → 42 组正反例 + 双态豁免 + 基线收紧/膨胀通过；真仓扫描 1811 个生产文件 / 950 个语法落点 / 817 个基线签名 / 规则绑定注解 2/2 / 临时豁免 0 条 → OK。
+- `node scripts/arch-hub-guard.mjs --selftest`（H1–H6 共 17 反例）、`node scripts/check-deps.mjs --selftest`（D1–D15）、`node scripts/baseline-ratchet-guard.mjs --selftest`（27 份基线）、`node scripts/health-report.mjs --selftest`、`node scripts/contract-verify.mjs`、`node scripts/agents-md.mjs check` 全部 exit 0。
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0。
+- 按契约 417 **未跑全量**；桌面/手机真实交互压测**待用户实测**（多子代理并发 + 大会话切换后核对三端 `perf.*`、`CS_PERF_LOG=0` 静默、`CS_PERF_STRICT=1` 抛错）。
+
+**行为口诀**：**「先有度量再上门禁，先有护栏再重构 —— 新功能漏填性能语义，就让编译器和门禁替人记住」**；**「性能债只减不增，绝对墙钟不进 CI」**；**「大结构终态就搬出快照，未知字段只做有界采样，绝不拿 `JSON.stringify` 当尺子」**。
