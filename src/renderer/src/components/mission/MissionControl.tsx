@@ -5,7 +5,7 @@
  * 所有卡面操作都不必切入会话；纯增量渲染，不触碰消息持久化路径。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlarmClock,
   ChevronDown,
@@ -15,6 +15,7 @@ import {
   Info,
   Layers,
   LayoutDashboard,
+  ListChecks,
   MessageSquare,
   OctagonX,
   Play,
@@ -22,16 +23,27 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { CronRun, CronTask, SessionMeta } from '@shared/types';
+import type { CronRun, CronTask, SessionMeta, UnifiedMessage } from '@shared/types';
 import { RACE_STAGE_ORDER } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
-import { NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
+import { isSessionUnreadVisible, NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from '../../store/chatStore';
+import { useExecTranscriptStore } from '../../store/execTranscriptStore';
 import { useRaceStore } from '../../store/raceStore';
 import { useXAgentStore } from '../../store/xagentStore';
 import { raceStageKey, useT } from '../../i18n';
+import { anyOverlayOpen } from '../../shortcuts';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
+import { LiveSessionCard } from './LiveSessionCard';
+import { MissionControlQuickZoom } from './MissionControlQuickZoom';
+import { useBoardLaneTransitions } from './useBoardLaneTransitions';
+import { useViewportHydration, type LiveHydrationCandidate } from './useViewportHydration';
+import type { ComposerHandoverState } from '../Composer';
+import ExecTranscriptModalHost from '../ExecTranscriptModalHost';
+import { SlideTabs } from '../SlideTabs';
+import { SwarmBoardModalHost } from '../SwarmRail';
 import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
 import { taskTargetIds } from '@shared/cronTargets';
 import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
@@ -47,6 +59,52 @@ interface FlatItem {
   key: string;
   kind: 'session' | 'race';
   id: string;
+}
+
+type RatioPreset = '2:1' | '1:1' | '1:2';
+type ViewMode = 'overview' | 'live';
+
+interface ComposerOwnerState {
+  sessionId: string;
+  host: 'grid' | 'zoom';
+  promotedFromGrid?: boolean;
+}
+
+interface ComposerHandoverSnapshot {
+  goalMode: boolean;
+  swarmMode: boolean;
+  caretOffset: number | null;
+}
+
+const MC_RATIO_STORAGE_KEY = 'cyberslots:mc-ratio';
+const MC_VIEW_STORAGE_KEY = 'cyberslots:mc-view';
+const DONE_DISPLAY_CAP = 30;
+const EMPTY_MESSAGES: UnifiedMessage[] = [];
+
+const RATIO_FLEX_CLASSES: Record<RatioPreset, { left: string; right: string }> = {
+  '2:1': { left: 'flex-[2]', right: 'flex-[1]' },
+  '1:1': { left: 'flex-1', right: 'flex-1' },
+  '1:2': { left: 'flex-[1]', right: 'flex-[2]' },
+};
+
+function readStoredRatio(): RatioPreset {
+  try {
+    const v = localStorage.getItem(MC_RATIO_STORAGE_KEY);
+    if (v === '2:1' || v === '1:1' || v === '1:2') return v;
+  } catch {
+    // 忽略存储异常，回落默认比例
+  }
+  return '2:1';
+}
+
+function readStoredViewMode(): ViewMode {
+  try {
+    const v = localStorage.getItem(MC_VIEW_STORAGE_KEY);
+    if (v === 'overview' || v === 'live') return v;
+  } catch {
+    // 忽略存储异常，回落默认视图
+  }
+  return 'overview';
 }
 
 /** done 列懒水合帽 — 只有前 N 张卡拉取历史做成果摘要（免 pin，淘汰后保轻量摘要）。 */
@@ -142,6 +200,11 @@ export default function MissionControl(): JSX.Element {
   // 主进程侧投递在途（cron/赛马等来源无 sending）——同样归入「进行中」泳道。
   const dispatching = useChatStore((s) => s.dispatching);
   const cancelling = useChatStore((s) => s.cancelling);
+  const missionZoomSessionId = useChatStore((s) => s.missionZoomSessionId);
+  const execTargetSessionId = useExecTranscriptStore((s) => s.target?.sessionId ?? null);
+  const execTargetMessages = useChatStore((s) =>
+    execTargetSessionId ? s.ui[execTargetSessionId]?.messages : undefined,
+  );
   // 引擎侧后台任务仍存活/待接续的会话：回合已收尾但工作没结束，看板必须留在
   // 「活跃工作台」（主进程同样不盖 completedAt、不发完成通知，见 SessionManager）。
   const bgRunning = useBackgroundRunningIds();
@@ -151,6 +214,18 @@ export default function MissionControl(): JSX.Element {
   const [confirmStopAll, setConfirmStopAll] = useState(false);
   useEscClose(confirmStopAll, () => setConfirmStopAll(false));
   const [resumeAllBusy, setResumeAllBusy] = useState(false);
+  const [ratioPreset, setRatioPreset] = useState<RatioPreset>(readStoredRatio);
+  const [viewMode, setViewMode] = useState<ViewMode>(readStoredViewMode);
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [composerOwner, setComposerOwner] = useState<ComposerOwnerState | null>(null);
+  const [handoverState, setHandoverState] = useState<ComposerHandoverSnapshot | null>(null);
+  const handoverRef = useRef<(() => ComposerHandoverState) | null>(null);
+  const composerOwnerRef = useRef(composerOwner);
+  composerOwnerRef.current = composerOwner;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const leftScrollRef = useRef<HTMLDivElement | null>(null);
+  const rightScrollRef = useRef<HTMLDivElement | null>(null);
   // ------------------------------------------------------------ grouping
 
   // 切引擎 chained 分支「接管」父会话：沿 parentId 链折叠，优先显示活动中成员，
@@ -160,40 +235,83 @@ export default function MissionControl(): JSX.Element {
     () => selectBoardSessions(sessions),
     [sessions],
   );
+  const visibleIdSet = useMemo(() => new Set(visible.map((s) => s.id)), [visible]);
 
   // 宿主对话已归档或已删除的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
   const liveSessionIds = useMemo(() => new Set(sessions.filter((s) => !s.archived).map((s) => s.id)), [sessions]);
   const isHostHidden = (g: RaceViewModel): boolean => !!g.parentSessionId && !liveSessionIds.has(g.parentSessionId);
 
-  // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
-  // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
-  const runningOrderRef = useRef<SessionMeta[]>([]);
-  const columns = useMemo(() => {
+  // 家族时间戳：子分支活动把整棵树浮上来，但父卡自身时间保持真实。
+  // 必须基于全量 sessions 计算 —— 看板已折叠 chained 祖先、滤掉赛马角色/
+  // sidechat/归档成员，这些不可见子孙的活动仍应把父卡顶到最新（与侧栏/
+  // 托盘同口径：家族宇宙 = 全量会话，展示子集只做呈现）。
+  const familyTimes = useMemo(
+    () => computeFamilyTimestamps(withDerivedFamilyNodes(sessions, xagentSignals, '__xagent__')),
+    [sessions, xagentSignals],
+  );
+
+  // 权威分区 + 排序（在 30 条截断之前），供租约状态机与未读统计共用。
+  const authoritative = useMemo(() => {
     const { running, inbox, interrupted, done } = partitionBoardSessions(visible, sending, dispatching, bgRunning);
-    // 家族时间戳：子分支活动把整棵树浮上来，但父卡自身时间保持真实。
-    // 必须基于全量 sessions 计算 —— 看板已折叠 chained 祖先、滤掉赛马角色/
-    // sidechat/归档成员，这些不可见子孙的活动仍应把父卡顶到最新（与侧栏/
-    // 托盘同口径：家族宇宙 = 全量会话，展示子集只做呈现）。
-    const familyTimes = computeFamilyTimestamps(
-      withDerivedFamilyNodes(sessions, xagentSignals, '__xagent__'),
-    );
     const byUpdated = (a: SessionMeta, b: SessionMeta): number =>
       (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt);
-    // 进行中列走稳定排序（持 ref 快照）；最近完成列按完成时刻（completedAt），
-    // 其余列仍按家族时间戳降序。
-    runningOrderRef.current = stableRunningOrder(runningOrderRef.current, running, familyTimes);
-    running.splice(0, running.length, ...runningOrderRef.current);
     inbox.sort(byUpdated);
     interrupted.sort(byUpdated);
     done.sort(byCompletionDesc);
-    return { running, inbox, interrupted, done: done.slice(0, 30) };
-  }, [visible, sending, dispatching, bgRunning, sessions, xagentSignals]);
+    return { inbox, interrupted, running, doneAll: done };
+  }, [visible, sending, dispatching, bgRunning, familyTimes]);
+
+  const transitions = useBoardLaneTransitions(authoritative, {
+    composerOwnerSessionId: composerOwner?.sessionId ?? null,
+    zoomSessionId: missionZoomSessionId,
+  });
+
+  // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
+  // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）；
+  // 输入走 transitions.running 以确保原地滞留的卡片留在输入集合内。
+  const runningOrderRef = useRef<SessionMeta[]>([]);
+  const orderedRunning = useMemo(() => {
+    runningOrderRef.current = stableRunningOrder(runningOrderRef.current, transitions.running, familyTimes);
+    return runningOrderRef.current;
+  }, [transitions.running, familyTimes]);
+
+  // 基于未截断权威 doneAll 与 isSessionUnreadVisible 计算未读总数与标已读清单（契约 292 / 761）。
+  const unreadDoneIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const meta of transitions.doneAll) {
+      const activity = resolveSessionActivity({
+        status: meta.status,
+        sending: Boolean(sending[meta.id]),
+        dispatching: Boolean(dispatching[meta.id]),
+        bgActive: bgRunning.has(meta.id),
+        interrupted: Boolean(meta.interrupted),
+        locked: meta.locked,
+        hostRace: NO_HOST_RACE,
+      });
+      if (isSessionUnreadVisible(meta, activity)) {
+        ids.push(meta.id);
+      }
+    }
+    return ids;
+  }, [transitions.doneAll, sending, dispatching, bgRunning]);
+  const unreadDoneSet = useMemo(() => new Set(unreadDoneIds), [unreadDoneIds]);
+  const unreadCount = unreadDoneIds.length;
+  const displayedDone = useMemo(
+    () =>
+      unreadOnly
+        ? transitions.doneAll
+            .filter((s) => !transitions.heldIds.has(s.id) && unreadDoneSet.has(s.id))
+            .slice(0, DONE_DISPLAY_CAP)
+        : transitions.done,
+    [unreadOnly, transitions.doneAll, transitions.heldIds, unreadDoneSet, transitions.done],
+  );
+
   // 「全部停止」只认真实回合（running / 发送或主进程投递在途）：后台任务挂起的会话
   // 主回合已收尾，对它调 cancel 停不掉引擎侧后台工作，反而会留下 userStopPending /
   // cancelRequested 挂账，误杀随后的自动接续回合（ClaudeAdapter.cancel 空窗期记账语义）。
   const cancellable = useMemo(
-    () => columns.running.filter((s) => s.status === 'running' || sending[s.id] || dispatching[s.id]),
-    [columns.running, sending, dispatching],
+    () => orderedRunning.filter((s) => s.status === 'running' || sending[s.id] || dispatching[s.id]),
+    [orderedRunning, sending, dispatching],
   );
   // 任一 running 会话的中止请求在途 → 全部停止按钮进入进行中态。
   const stopAllBusy = useMemo(
@@ -203,12 +321,12 @@ export default function MissionControl(): JSX.Element {
 
   /** 一键续跑所有被打断的会话。 */
   const resumeAll = async (): Promise<void> => {
-    if (resumeAllBusy || columns.interrupted.length === 0) return;
+    if (resumeAllBusy || transitions.interrupted.length === 0) return;
     setResumeAllBusy(true);
     try {
       const store = useChatStore.getState();
       const prompt = t('mcInterruptedResumePrompt');
-      await Promise.all(columns.interrupted.map((s) => store.sendPromptTo(s.id, prompt)));
+      await Promise.all(transitions.interrupted.map((s) => store.sendPromptTo(s.id, prompt)));
     } finally {
       setResumeAllBusy(false);
     }
@@ -230,24 +348,238 @@ export default function MissionControl(): JSX.Element {
     [races, liveSessionIds],
   );
 
+  const hydrationCandidates = useMemo<LiveHydrationCandidate[]>(() => {
+    if (viewMode !== 'live') return [];
+    const list: LiveHydrationCandidate[] = [];
+    let priority = 0;
+    for (const s of transitions.inbox) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++ });
+    for (const s of transitions.interrupted) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++ });
+    for (const s of orderedRunning) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++ });
+    for (const s of displayedDone) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'right', priority: priority++ });
+    return list;
+  }, [viewMode, transitions.inbox, transitions.interrupted, orderedRunning, displayedDone]);
+
+  const { registerCardElement } = useViewportHydration({
+    enabled: viewMode === 'live' && (visible.length > 0 || liveRaces.length > 0),
+    leftRootRef: leftScrollRef,
+    rightRootRef: rightScrollRef,
+    candidates: hydrationCandidates,
+    composerOwnerSessionId: composerOwner?.sessionId ?? null,
+  });
+
+  const registerCardElementRef = useRef(registerCardElement);
+  registerCardElementRef.current = registerCardElement;
+  const acquireLeaseRef = useRef(transitions.acquireCardLease);
+  acquireLeaseRef.current = transitions.acquireCardLease;
+  const releaseLeaseRef = useRef(transitions.releaseCardLease);
+  releaseLeaseRef.current = transitions.releaseCardLease;
+
+  const cardCallbacksRef = useRef<
+    Map<
+      string,
+      {
+        registerElement: (el: HTMLElement | null) => void;
+        onLeaseAcquire: (source: 'pointer' | 'focus') => void;
+        onLeaseRelease: (source: 'pointer' | 'focus') => void;
+      }
+    >
+  >(new Map());
+
+  const getCardCallbacks = useCallback((sessionId: string, pane: 'left' | 'right') => {
+    const cacheKey = `${pane}:${sessionId}`;
+    let entry = cardCallbacksRef.current.get(cacheKey);
+    if (!entry) {
+      entry = {
+        registerElement: (el) => registerCardElementRef.current(sessionId, pane, el),
+        onLeaseAcquire: (source) => acquireLeaseRef.current(sessionId, source),
+        onLeaseRelease: (source) => releaseLeaseRef.current(sessionId, source),
+      };
+      cardCallbacksRef.current.set(cacheKey, entry);
+    }
+    return entry;
+  }, []);
+
+  const navigateToSession = useCallback((sessionId: string): void => {
+    const cs = useChatStore.getState();
+    cs.closeNavigationOverlays?.();
+    cs.selectSession(sessionId);
+    cs.requestSidebarReveal(sessionId);
+  }, []);
+
+  const handleSentSuccess = useCallback((sessionId: string): void => {
+    const cs = useChatStore.getState();
+    const meta = cs.sessions.find((m) => m.id === sessionId);
+    if (meta?.unread) {
+      void cs.markSessionRead(sessionId, { keepInterrupted: true });
+    }
+  }, []);
+
+  const handleActivateGridComposer = useCallback((sessionId: string): void => {
+    useChatStore.getState().warmUpSessionDebounced?.(sessionId);
+    const curOwner = composerOwnerRef.current;
+    if (curOwner?.host === 'grid' && curOwner.sessionId === sessionId) return;
+    if (curOwner) {
+      // 切换前同步捕获/刷回旧宿主草稿，防止输入丢失。
+      handoverRef.current?.();
+    }
+    setHandoverState(null);
+    setComposerOwner({ sessionId, host: 'grid' });
+  }, []);
+
+  const handleCollapseComposer = useCallback((): void => {
+    const curOwner = composerOwnerRef.current;
+    if (curOwner) {
+      useChatStore.getState().cancelWarmUpSessionDebounced?.(curOwner.sessionId);
+    }
+    handoverRef.current?.();
+    setHandoverState(null);
+    setComposerOwner(null);
+  }, []);
+
+  const handleOpenQuickZoom = useCallback((sessionId: string, explicitHandover?: ComposerHandoverState): void => {
+    const cs = useChatStore.getState();
+    cs.warmUpSessionDebounced?.(sessionId);
+    const curOwner = composerOwnerRef.current;
+    const sameSessionFromGrid = curOwner?.sessionId === sessionId && curOwner.host === 'grid';
+    const captured = explicitHandover ?? (curOwner ? (handoverRef.current?.() ?? undefined) : undefined);
+    if (captured && (explicitHandover !== undefined || sameSessionFromGrid)) {
+      setHandoverState({
+        goalMode: captured.goalMode,
+        swarmMode: captured.swarmMode,
+        caretOffset: captured.caretOffset,
+      });
+    } else {
+      setHandoverState(null);
+    }
+    setComposerOwner({
+      sessionId,
+      host: 'zoom',
+      promotedFromGrid: sameSessionFromGrid || Boolean(explicitHandover),
+    });
+    cs.setMissionZoomSessionId(sessionId);
+  }, []);
+
+  const handleCloseQuickZoom = useCallback((): void => {
+    const curOwner = composerOwnerRef.current;
+    const captured = curOwner?.host === 'zoom' ? (handoverRef.current?.() ?? null) : null;
+    const keepGridComposer = curOwner?.host === 'zoom' && curOwner.promotedFromGrid && viewModeRef.current === 'live';
+    if (curOwner?.host === 'zoom' && !keepGridComposer) {
+      useChatStore.getState().cancelWarmUpSessionDebounced?.(curOwner.sessionId);
+    }
+    useChatStore.getState().setMissionZoomSessionId(null);
+    if (keepGridComposer) {
+      setHandoverState(
+        captured
+          ? {
+              goalMode: captured.goalMode,
+              swarmMode: captured.swarmMode,
+              caretOffset: captured.caretOffset,
+            }
+          : null,
+      );
+      setComposerOwner({ sessionId: curOwner.sessionId, host: 'grid' });
+    } else {
+      setHandoverState(null);
+      setComposerOwner(null);
+    }
+  }, []);
+
+  const handleRatioChange = useCallback((id: string): void => {
+    if (id !== '2:1' && id !== '1:1' && id !== '1:2') return;
+    setRatioPreset(id);
+    try {
+      localStorage.setItem(MC_RATIO_STORAGE_KEY, id);
+    } catch {
+      // 忽略存储异常
+    }
+  }, []);
+
+  const handleViewModeChange = useCallback((id: string): void => {
+    if (id !== 'overview' && id !== 'live') return;
+    setViewMode(id);
+    try {
+      localStorage.setItem(MC_VIEW_STORAGE_KEY, id);
+    } catch {
+      // 忽略存储异常
+    }
+    if (id === 'overview' && composerOwnerRef.current?.host === 'grid') {
+      useChatStore.getState().cancelWarmUpSessionDebounced?.(composerOwnerRef.current.sessionId);
+      handoverRef.current?.();
+      setComposerOwner(null);
+      setHandoverState(null);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    useChatStore.getState().cancelWarmUpSessionDebounced?.();
+  }, []);
+
+  // 外部（如 closeNavigationOverlays）清掉 missionZoomSessionId 时同步回收 zoom 宿主所有权。
+  useEffect(() => {
+    if (missionZoomSessionId === null && composerOwner?.host === 'zoom') {
+      setComposerOwner(null);
+      setHandoverState(null);
+    }
+  }, [missionZoomSessionId, composerOwner]);
+
+  // 持有 Composer / Quick Zoom 的会话离开展示集（归档/删除/chained 接管）时收口。
+  useEffect(() => {
+    if (composerOwner && !visibleIdSet.has(composerOwner.sessionId)) {
+      useChatStore.getState().cancelWarmUpSessionDebounced?.(composerOwner.sessionId);
+      setComposerOwner(null);
+      setHandoverState(null);
+    }
+    if (missionZoomSessionId && !visibleIdSet.has(missionZoomSessionId)) {
+      useChatStore.getState().cancelWarmUpSessionDebounced?.(missionZoomSessionId);
+      useChatStore.getState().setMissionZoomSessionId(null);
+    }
+  }, [visibleIdSet, composerOwner, missionZoomSessionId]);
+
   // ---------------------------------------------------------- 键盘流
 
   const flat = useMemo<FlatItem[]>(() => {
     const list: FlatItem[] = [];
-    for (const s of columns.inbox) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
-    for (const s of columns.interrupted) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
-    for (const s of columns.running) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
-    for (const s of columns.done) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
+    for (const s of transitions.inbox) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
+    for (const s of transitions.interrupted) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
+    for (const s of orderedRunning) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
+    for (const s of displayedDone) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     return list;
-  }, [columns]);
+  }, [transitions.inbox, transitions.interrupted, orderedRunning, displayedDone]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
+      if (e.defaultPrevented) return;
+      if (anyOverlayOpen() || confirmStopAll || useChatStore.getState().missionZoomSessionId) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target;
+      if (
+        el instanceof HTMLElement &&
+        (el.isContentEditable ||
+          Boolean(
+            el.closest(
+              'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="menuitem"], [role="option"], [role="menu"], [role="listbox"], [data-airspace-popover]',
+            ),
+          ))
+      ) {
+        return;
+      }
+      const inInteractive =
+        el instanceof HTMLElement &&
+        Boolean(el.closest('button, a[href], summary, [role="button"]'));
+      const focusedCardId =
+        el instanceof HTMLElement ? el.closest<HTMLElement>('[data-mc-card]')?.dataset.mcCard : undefined;
       if (flat.length === 0) return;
       const idx = flat.findIndex((f) => f.key === selectedKey);
+      if (e.key === 's') {
+        const item = idx >= 0 ? flat[idx]! : undefined;
+        const targetSessionId = focusedCardId ?? (item?.kind === 'session' ? item.id : undefined);
+        if (targetSessionId && (!inInteractive || focusedCardId !== undefined)) {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('mc:steer', { detail: { sessionId: targetSessionId } }));
+          return;
+        }
+      }
+      if (inInteractive) return;
       if (e.key === 'j' || e.key === 'ArrowDown') {
         e.preventDefault();
         setSelectedKey(flat[Math.min(idx + 1, flat.length - 1)]!.key);
@@ -255,14 +587,10 @@ export default function MissionControl(): JSX.Element {
         e.preventDefault();
         setSelectedKey(flat[Math.max(idx - 1, 0)]!.key);
       } else if (e.key === 'Enter' && idx >= 0) {
+        e.preventDefault();
         const item = flat[idx]!;
         if (item.kind === 'race') useRaceStore.getState().openRace(item.id);
-        else {
-          // 键盘流打开对话同为导航：侧栏同步定位。
-          const cs = useChatStore.getState();
-          cs.selectSession(item.id);
-          cs.requestSidebarReveal(item.id);
-        }
+        else navigateToSession(item.id);
       } else if (e.key === 'a' && idx >= 0) {
         const item = flat[idx]!;
         if (item.kind === 'race') {
@@ -272,17 +600,33 @@ export default function MissionControl(): JSX.Element {
         const itemUi = useChatStore.getState().ui[item.id];
         const req = itemUi?.pendingRequest ?? findPendingRequest(itemUi?.messages);
         if (req) void useChatStore.getState().answerPermissionTo(item.id, req.requestId, defaultAllowOption(req));
-      } else if (e.key === 's' && idx >= 0) {
+      } else if (e.key === 'r' && idx >= 0) {
         const item = flat[idx]!;
-        if (item.kind === 'session') {
+        if (item.kind !== 'session') return;
+        const cs = useChatStore.getState();
+        const meta = cs.sessions.find((s) => s.id === item.id);
+        if (!meta) return;
+        const ui = cs.ui[meta.id];
+        const activity = resolveSessionActivity({
+          status: meta.status,
+          sending: Boolean(cs.sending[meta.id]),
+          dispatching: Boolean(cs.dispatching[meta.id]),
+          bgActive:
+            hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks) ||
+            Boolean(useXAgentStore.getState().parentSignals[meta.id]?.active),
+          interrupted: Boolean(meta.interrupted),
+          locked: meta.locked,
+          hostRace: NO_HOST_RACE,
+        });
+        if (isSessionUnreadVisible(meta, activity)) {
           e.preventDefault();
-          window.dispatchEvent(new CustomEvent('mc:steer', { detail: { sessionId: item.id } }));
+          void cs.markSessionRead(meta.id, { keepInterrupted: true });
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [flat, selectedKey]);
+  }, [flat, selectedKey, confirmStopAll, navigateToSession]);
 
   // 列表变化后游标失效 → 清除（避免幽灵高亮）。
   useEffect(() => {
@@ -291,42 +635,128 @@ export default function MissionControl(): JSX.Element {
 
   if (visible.length === 0 && liveRaces.length === 0) return <EmptyHero />;
 
+  const ratioClasses = RATIO_FLEX_CLASSES[ratioPreset];
+  const renderLaneCard = (
+    s: SessionMeta,
+    column: 'inbox' | 'interrupted' | 'running' | 'done',
+    hydrate: boolean,
+  ): JSX.Element => {
+    const pane: 'left' | 'right' = column === 'done' ? 'right' : 'left';
+    const cb = getCardCallbacks(s.id, pane);
+    const arrivingClass =
+      pane === 'right'
+        ? transitions.arrivingRight.has(s.id)
+          ? 'mc-arrive-right'
+          : undefined
+        : transitions.arrivingLeft.has(s.id)
+          ? 'mc-arrive-left'
+          : undefined;
+    if (viewMode === 'live') {
+      const composerActive =
+        composerOwner?.host === 'grid' &&
+        composerOwner.sessionId === s.id &&
+        missionZoomSessionId !== s.id;
+      return (
+        <LiveSessionCard
+          key={s.id}
+          meta={s}
+          column={column}
+          selected={selectedKey === `s:${s.id}`}
+          composerActive={composerActive}
+          initialComposerState={
+            composerOwner?.host === 'grid' && composerOwner.sessionId === s.id ? handoverState : null
+          }
+          handoverRef={handoverRef}
+          arrivingClass={arrivingClass}
+          registerElement={cb.registerElement}
+          onLeaseAcquire={cb.onLeaseAcquire}
+          onLeaseRelease={cb.onLeaseRelease}
+          onActivateComposer={handleActivateGridComposer}
+          onCollapseComposer={handleCollapseComposer}
+          onOpenQuickZoom={handleOpenQuickZoom}
+          onNavigateToSession={navigateToSession}
+          onSentSuccess={handleSentSuccess}
+        />
+      );
+    }
+    return (
+      <SessionCard
+        key={s.id}
+        meta={s}
+        column={column}
+        selected={selectedKey === `s:${s.id}`}
+        hydrate={hydrate}
+        onOpenQuickZoom={handleOpenQuickZoom}
+        arrivingClass={arrivingClass}
+        registerElement={cb.registerElement}
+        onLeaseAcquire={cb.onLeaseAcquire}
+        onLeaseRelease={cb.onLeaseRelease}
+        isHeld={column === 'running' && transitions.heldIds.has(s.id)}
+      />
+    );
+  };
+
   return (
     <div className="view-enter flex h-full flex-col overflow-hidden">
-      {/* 头部：标题 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
-          与侧栏新会话行按钮中线（pt-[5px] + 38/2）对齐；图标 18px 与侧栏入口图标同尺寸。 */}
+      {/* 头部：标题 + 双区比率切换 + 概览/实况切换 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
         <LayoutDashboard size={18} className="self-center text-accent" />
         <h1 className="self-center text-[16px] font-semibold leading-[19px] text-ink">{t('mcTitle')}</h1>
+        <span className="flex-1" />
+        <div className="flex shrink-0 items-center gap-2">
+          <div role="group" aria-label={t('mcRatioGroupLabel')}>
+            <SlideTabs
+              small
+              value={ratioPreset}
+              onChange={handleRatioChange}
+              options={[
+                { id: '2:1', label: t('mcRatio21') },
+                { id: '1:1', label: t('mcRatio11') },
+                { id: '1:2', label: t('mcRatio12') },
+              ]}
+            />
+          </div>
+          <div role="group" aria-label={t('mcViewGroupLabel')}>
+            <SlideTabs
+              small
+              value={viewMode}
+              onChange={handleViewModeChange}
+              options={[
+                { id: 'overview', label: t('mcViewOverview') },
+                { id: 'live', label: t('mcViewLive') },
+              ]}
+            />
+          </div>
+        </div>
       </div>
 
       {/* 全局条带：赛马泳道 + cron（仅当存在真实条带时才渲染外层容器，杜绝空态幽灵 pb-3 占位） */}
       <GlobalStrips liveRaces={liveRaces} />
 
-      {/* 双区工作台：左区活跃工作台（自适应双列流式平铺） + 右区成果流水线（单列成果沉淀） */}
+      {/* 双区工作台：左区活跃工作台 + 右区成果流水线（支持 2:1 / 1:1 / 1:2 与容器查询响应式多列） */}
       <div data-mc-board className="flex min-h-0 flex-1 gap-4 px-6 pb-5">
         {/* 左区：活跃工作台（In-Action Zone） */}
-        <div className="flex min-h-0 flex-[68] flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden">
+        <div className={`mc-pane-container flex min-h-0 min-w-0 ${ratioClasses.left} flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden`}>
           <div className="flex shrink-0 items-center gap-2 pl-[22px] pr-3.5 py-1">
             <Zap size={13} className="text-accent" />
             <span className="text-[12px] font-semibold text-ink-soft">{t('mcColActive')}</span>
             <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
-              {columns.inbox.length + columns.interrupted.length + columns.running.length}
+              {transitions.inbox.length + transitions.interrupted.length + orderedRunning.length}
             </span>
-            {columns.inbox.length > 0 && (
+            {transitions.inbox.length > 0 && (
               <span className="flex items-center gap-1 rounded-full bg-warn/15 px-2 py-0.5 text-[10.5px] font-medium text-warn">
                 <span className="h-1.5 w-1.5 rounded-full bg-warn animate-pulse" />
-                {t('mcAwaitingCount', { n: columns.inbox.length })}
+                {t('mcAwaitingCount', { n: transitions.inbox.length })}
               </span>
             )}
-            {columns.interrupted.length > 0 && (
+            {transitions.interrupted.length > 0 && (
               <span className="flex items-center gap-1 rounded-full bg-bg-hover px-2 py-0.5 text-[10.5px] text-ink-faint">
                 <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-                {t('mcInterruptedCount', { n: columns.interrupted.length })}
+                {t('mcInterruptedCount', { n: transitions.interrupted.length })}
               </span>
             )}
             <span className="flex-1" />
-            {columns.interrupted.length > 0 && (
+            {transitions.interrupted.length > 0 && (
               <Tip content={t('mcInterruptedResumePrompt')} side="bottom">
                 <button
                   disabled={resumeAllBusy}
@@ -334,7 +764,7 @@ export default function MissionControl(): JSX.Element {
                   className="flex items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-40"
                 >
                   {resumeAllBusy ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
-                  {t('mcResumeInterrupted', { n: columns.interrupted.length })}
+                  {t('mcResumeInterrupted', { n: transitions.interrupted.length })}
                 </button>
               </Tip>
             )}
@@ -353,48 +783,31 @@ export default function MissionControl(): JSX.Element {
               </Tip>
             )}
           </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
-            {columns.inbox.length + columns.interrupted.length + columns.running.length === 0 ? (
+          <div ref={leftScrollRef} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
+            {transitions.inbox.length + transitions.interrupted.length + orderedRunning.length === 0 ? (
               <div className="px-2 py-12 text-center text-[12px] text-ink-faint">
                 {t('mcColActiveEmpty')}
               </div>
             ) : (
               <>
-                {/* 待审批与待回答：独立网格，单卡标准宽度，绝不与打断或运行中混在同一行 */}
-                {columns.inbox.length > 0 && (
-                  <div data-mc-inbox-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
-                    {columns.inbox.map((s) => (
-                      <SessionCard key={s.id} meta={s} column="inbox" selected={selectedKey === `s:${s.id}`} hydrate />
-                    ))}
+                {/* 待审批与待回答：独立网格，绝不与打断或运行中混在同一行 */}
+                {transitions.inbox.length > 0 && (
+                  <div data-mc-inbox-grid className="mc-grid">
+                    {transitions.inbox.map((s) => renderLaneCard(s, 'inbox', true))}
                   </div>
                 )}
                 {/* 被打断：独立网格另起一行，绝不与待审批或运行中混在同一行 */}
-                {columns.interrupted.length > 0 && (
-                  <div data-mc-interrupted-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
-                    {columns.interrupted.map((s, i) => (
-                      <SessionCard
-                        key={s.id}
-                        meta={s}
-                        column="interrupted"
-                        selected={selectedKey === `s:${s.id}`}
-                        hydrate={i < INTERRUPTED_HYDRATE_CAP}
-                      />
-                    ))}
+                {transitions.interrupted.length > 0 && (
+                  <div data-mc-interrupted-grid className="mc-grid">
+                    {transitions.interrupted.map((s, i) =>
+                      renderLaneCard(s, 'interrupted', i < INTERRUPTED_HYDRATE_CAP),
+                    )}
                   </div>
                 )}
-                {/* 正常进行中任务：在独立网格中平铺，绝不上浮挤入待审批/打断行的空位；
-                    运行卡完全由轻量运行时投影驱动（lastActivity/usage/planProgress/goal），不拉全量磁盘历史、不 pin。 */}
-                {columns.running.length > 0 && (
-                  <div data-mc-running-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
-                    {columns.running.map((s) => (
-                      <SessionCard
-                        key={s.id}
-                        meta={s}
-                        column="running"
-                        selected={selectedKey === `s:${s.id}`}
-                        hydrate={false}
-                      />
-                    ))}
+                {/* 正常进行中任务：在独立网格中平铺，绝不上浮挤入待审批/打断行的空位 */}
+                {orderedRunning.length > 0 && (
+                  <div data-mc-running-grid className="mc-grid">
+                    {orderedRunning.map((s) => renderLaneCard(s, 'running', false))}
                   </div>
                 )}
               </>
@@ -403,28 +816,50 @@ export default function MissionControl(): JSX.Element {
         </div>
 
         {/* 右区：成果流水线（Completed Zone） */}
-        <div className="flex min-h-0 flex-[32] flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden">
+        <div className={`mc-pane-container flex min-h-0 min-w-0 ${ratioClasses.right} flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden`}>
           <div className="flex shrink-0 items-center gap-2 pl-[22px] pr-3.5 py-1">
             <CircleCheck size={13} className="text-ok" />
             <span className="text-[12px] font-semibold text-ink-soft">{t('mcColDone')}</span>
             <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
-              {columns.done.length}
+              {transitions.doneAll.length}
             </span>
+            {unreadCount > 0 && (
+              <span className="flex shrink-0 items-center gap-1 rounded-full bg-accent/15 px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-accent">
+                <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+                {t('mcUnreadCount', { n: unreadCount })}
+              </span>
+            )}
             <span className="flex-1" />
+            <button
+              type="button"
+              aria-pressed={unreadOnly}
+              onClick={() => setUnreadOnly((v) => !v)}
+              className={`flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition ${
+                unreadOnly
+                  ? 'bg-accent/15 font-medium text-accent'
+                  : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+              }`}
+            >
+              {t('mcUnreadOnly')}
+            </button>
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void useChatStore.getState().markSessionsRead(unreadDoneIds)}
+                className="flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ListChecks size={11} />
+                {t('mcMarkAllRead')}
+              </button>
+            )}
           </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
-            {columns.done.length === 0 ? (
+          <div ref={rightScrollRef} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
+            {displayedDone.length === 0 ? (
               <div className="px-2 py-12 text-center text-[12px] text-ink-faint">{t('mcEmptyDone')}</div>
             ) : (
-              columns.done.map((s, i) => (
-                <SessionCard
-                  key={s.id}
-                  meta={s}
-                  column="done"
-                  selected={selectedKey === `s:${s.id}`}
-                  hydrate={i < DONE_HYDRATE_CAP}
-                />
-              ))
+              <div data-mc-done-grid className="mc-grid">
+                {displayedDone.map((s, i) => renderLaneCard(s, 'done', i < DONE_HYDRATE_CAP))}
+              </div>
             )}
           </div>
         </div>
@@ -464,6 +899,29 @@ export default function MissionControl(): JSX.Element {
             </div>
           </div>
         </div>
+      )}
+      <MissionControlQuickZoom
+        sessionId={missionZoomSessionId}
+        composerActive={
+          composerOwner?.host === 'zoom' && composerOwner.sessionId === missionZoomSessionId
+        }
+        initialComposerState={
+          composerOwner?.host === 'zoom' && composerOwner.sessionId === missionZoomSessionId
+            ? handoverState
+            : null
+        }
+        handoverRef={handoverRef}
+        onClose={handleCloseQuickZoom}
+        onNavigateToSession={navigateToSession}
+        onSentSuccess={handleSentSuccess}
+      />
+      <SwarmBoardModalHost />
+      {execTargetSessionId && (
+        <ExecTranscriptModalHost
+          sessionId={execTargetSessionId}
+          messages={execTargetMessages ?? EMPTY_MESSAGES}
+          fallbackScope="window"
+        />
       )}
     </div>
   );
@@ -556,7 +1014,11 @@ function RaceStrip({ races }: { races: RaceViewModel[] }): JSX.Element {
               tabIndex={0}
               onClick={() => useRaceStore.getState().openRace(g.id)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') useRaceStore.getState().openRace(g.id);
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  useRaceStore.getState().openRace(g.id);
+                }
               }}
               className="group flex w-full cursor-pointer items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
             >
@@ -867,6 +1329,7 @@ function CronRow({
 
   const navigateToSession = (sessionId: string): void => {
     const cs = useChatStore.getState();
+    cs.closeNavigationOverlays?.();
     cs.selectSession(sessionId);
     cs.requestSidebarReveal(sessionId);
   };

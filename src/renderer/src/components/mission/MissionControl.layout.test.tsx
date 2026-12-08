@@ -8,7 +8,19 @@ import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture'
 import { useChatStore } from '../../store/chatStore';
 import type { SessionUiState } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { ARRIVAL_SHIMMER_MS, HOLD_GRACE_POINTER_MS } from '@shared/boardTransitions';
 import MissionControl from './MissionControl';
+
+class FakeResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
+
+if (typeof window !== 'undefined' && !window.HTMLElement.prototype.scrollIntoView) {
+  window.HTMLElement.prototype.scrollIntoView = vi.fn();
+}
 
 const roots: Root[] = [];
 
@@ -51,10 +63,16 @@ const mockMeta = (id: string, overrides?: Partial<SessionMeta>): SessionMeta => 
 
 describe('MissionControl 顶栏与全局条带布局', () => {
   beforeEach(() => {
+    localStorage.removeItem('cyberslots:mc-ratio');
+    localStorage.removeItem('cyberslots:mc-view');
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
     window.cyberslots = new Proxy(
       {
         sessionShadowRefusal: vi.fn().mockResolvedValue(null),
         sessionMessagesGet: vi.fn().mockResolvedValue([]),
+        sessionMarkRead: vi.fn().mockResolvedValue(undefined),
+        sessionMarkReadBatch: vi.fn().mockResolvedValue(undefined),
+        sessionWarmUp: vi.fn().mockResolvedValue(undefined),
         cronList: vi.fn().mockResolvedValue([]),
       } as unknown as typeof window.cyberslots,
       {
@@ -66,10 +84,21 @@ describe('MissionControl 顶栏与全局条带布局', () => {
       },
     );
     useChatStore.setState({
+      settings: { language: 'zh', workspaces: [] } as never,
+      activeSessionId: null,
+      dashboardOpen: true,
+      missionZoomSessionId: null,
       sessions: [mockMeta('s1')],
       sending: {},
       dispatching: {},
+      cancelling: {},
       ui: {},
+      queues: {},
+      goals: {},
+      composerDrafts: {},
+      draftXAgent: {},
+      selections: {},
+      lastActivity: {},
       cronRuns: [],
       cronTasks: [],
     });
@@ -79,6 +108,7 @@ describe('MissionControl 顶栏与全局条带布局', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     while (roots.length > 0) {
       const root = roots.pop();
       await act(async () => {
@@ -206,13 +236,15 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     const board = container.querySelector('[data-mc-board]');
     expect(board).not.toBeNull();
 
-    // 双区结构：左区 flex-[68]，右区 flex-[32]；外层面板移除横向 p-2，改用 pt-2 pb-1.5 overflow-hidden 允许滚动容器通铺右边框
+    // 双区结构：默认 2:1 比例（flex-[2] / flex-[1]）且带有 @container 面板类 .mc-pane-container 与 overflow-hidden
     const zones = board!.children;
     expect(zones.length).toBe(2);
-    expect(zones[0]!.className).toContain('flex-[68]');
+    expect(zones[0]!.className).toContain('mc-pane-container');
+    expect(zones[0]!.className).toContain('flex-[2]');
     expect(zones[0]!.className).toContain('overflow-hidden');
     expect(zones[0]!.className).not.toContain('p-2');
-    expect(zones[1]!.className).toContain('flex-[32]');
+    expect(zones[1]!.className).toContain('mc-pane-container');
+    expect(zones[1]!.className).toContain('flex-[1]');
     expect(zones[1]!.className).toContain('overflow-hidden');
     expect(zones[1]!.className).not.toContain('p-2');
 
@@ -233,10 +265,14 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     // 左区标题为「活跃工作台」，右区标题为「最近完成」
     expect(zones[0]!.textContent).toContain('活跃工作台');
     expect(zones[1]!.textContent).toContain('最近完成');
-    // 活跃任务网格包含自适应网格类名
-    const grid = zones[0]!.querySelector('div.grid');
-    expect(grid).not.toBeNull();
-    expect(grid?.className).toContain('xl:grid-cols-2');
+    // 左右双区网格均采用基于 @container 的 .mc-grid（不再写死 xl:grid-cols-2）
+    const runningGrid = zones[0]!.querySelector('[data-mc-running-grid]');
+    expect(runningGrid).not.toBeNull();
+    expect(runningGrid?.className).toContain('mc-grid');
+    expect(runningGrid?.className).not.toContain('xl:grid-cols-2');
+    const doneGrid = zones[1]!.querySelector('[data-mc-done-grid]');
+    expect(doneGrid).not.toBeNull();
+    expect(doneGrid?.className).toContain('mc-grid');
 
     // 卡片渲染正确分布
     const activeCards = zones[0]!.querySelectorAll('[data-mc-card]');
@@ -524,5 +560,244 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(container.querySelector('[data-mc-card="s-done-evict"]')?.textContent).toContain('任务已经顺利交付');
     // 不得再次触发 sessionMessagesGet 形成 hydrate→evict→hydrate 抖动循环
     expect(getMessagesSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('契约 292：顶栏 2:1 / 1:1 / 1:2 比例与概览/实况视图切换支持实时切换与 localStorage 持久化', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'running', title: '任务 1' }),
+        mockMeta('s2', { status: 'idle', completedAt: 1500, title: '完成 1' }),
+      ],
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const board = container.querySelector('[data-mc-board]')!;
+    const ratioGroup = container.querySelector('[role="group"][aria-label="工作区比例"]')!;
+    const viewGroup = container.querySelector('[role="group"][aria-label="视图模式"]')!;
+    expect(ratioGroup).not.toBeNull();
+    expect(viewGroup).not.toBeNull();
+
+const tabLabel = (btn: Element): string =>
+  btn.querySelector('span.grid > span:not([aria-hidden])')?.textContent?.trim() ?? btn.textContent?.trim() ?? '';
+
+    const ratioBtns = Array.from(ratioGroup.querySelectorAll('button'));
+    expect(ratioBtns.map(tabLabel)).toEqual(['2:1', '1:1', '1:2']);
+    expect(ratioBtns[0]!.getAttribute('data-active')).toBe('true');
+    expect(board.children[0]!.className).toContain('flex-[2]');
+    expect(board.children[1]!.className).toContain('flex-[1]');
+
+    await act(async () => {
+      ratioBtns[1]!.click();
+    });
+    expect(board.children[0]!.className).toContain('flex-1');
+    expect(board.children[1]!.className).toContain('flex-1');
+    expect(localStorage.getItem('cyberslots:mc-ratio')).toBe('1:1');
+
+    await act(async () => {
+      ratioBtns[2]!.click();
+    });
+    expect(board.children[0]!.className).toContain('flex-[1]');
+    expect(board.children[1]!.className).toContain('flex-[2]');
+    expect(localStorage.getItem('cyberslots:mc-ratio')).toBe('1:2');
+
+    // 默认概览视图（无实况悬浮回复按钮）
+    expect(container.querySelector('button[aria-label="回复或追问"]')).toBeNull();
+    const viewBtns = Array.from(viewGroup.querySelectorAll('button'));
+    expect(viewBtns.map(tabLabel)).toEqual(['概览', '实况']);
+    expect(viewBtns[0]!.getAttribute('data-active')).toBe('true');
+
+    await act(async () => {
+      viewBtns[1]!.click();
+    });
+    expect(localStorage.getItem('cyberslots:mc-view')).toBe('live');
+    expect(container.querySelectorAll('button[aria-label="回复或追问"]').length).toBe(2);
+    expect(container.querySelector('[data-mc-card="s1"]')?.className).toContain('h-[400px]');
+  });
+
+  it('契约 292 / 761：成果流水线 N 未读 / 仅看未读 / 全部标为已读基于 30 条截断前的全量 done', async () => {
+    const batchSpy = vi.fn().mockResolvedValue(undefined);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMarkReadBatch = batchSpy;
+
+    const doneSessions: SessionMeta[] = Array.from({ length: 35 }, (_, idx) => {
+      const n = idx + 1;
+      // 前 30 条里仅 d-2 未读；第 31、33、35 条（超出 30 条展示帽）也为未读 → 权威未读共 4 条
+      const isUnread = n === 2 || n === 31 || n === 33 || n === 35;
+      return mockMeta(`d-${n}`, {
+        status: 'idle',
+        completedAt: 100_000 - n * 100,
+        updatedAt: 100_000 - n * 100,
+        title: `完成任务 ${n}`,
+        unread: isUnread,
+      });
+    });
+
+    useChatStore.setState({ sessions: doneSessions });
+    const { container } = await mount(<MissionControl />);
+
+    const rightZone = container.querySelector('[data-mc-board]')!.children[1]!;
+    // 默认展示截断到 30 条
+    expect(rightZone.querySelectorAll('[data-mc-done-grid] [data-mc-card]').length).toBe(30);
+    // 未读数按 30 条截断前的全量 done 计算 = 4 未读
+    expect(rightZone.textContent).toContain('4 未读');
+
+    const unreadOnlyBtn = Array.from(rightZone.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '仅看未读',
+    )!;
+    expect(unreadOnlyBtn).toBeDefined();
+    expect(unreadOnlyBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      unreadOnlyBtn.click();
+    });
+    expect(unreadOnlyBtn.getAttribute('aria-pressed')).toBe('true');
+    const filteredIds = Array.from(rightZone.querySelectorAll('[data-mc-done-grid] [data-mc-card]')).map((el) =>
+      el.getAttribute('data-mc-card'),
+    );
+    expect(filteredIds).toEqual(['d-2', 'd-31', 'd-33', 'd-35']);
+
+    const markAllBtn = Array.from(rightZone.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('全部标为已读'),
+    )!;
+    expect(markAllBtn).toBeDefined();
+    await act(async () => {
+      markAllBtn.click();
+    });
+
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    expect(batchSpy).toHaveBeenCalledWith(['d-2', 'd-31', 'd-33', 'd-35'], { keepInterrupted: true });
+    expect(rightZone.textContent).not.toContain('4 未读');
+    expect(rightZone.textContent).not.toContain('全部标为已读');
+  });
+
+  it('契约 292：交互租约原地滞留，完成时不生成双卡幽灵并在宽限期后以单段微光落地右区', async () => {
+    vi.useFakeTimers();
+    useChatStore.setState({
+      sessions: [mockMeta('s-lease', { status: 'running', title: '租约任务' })],
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const board = container.querySelector('[data-mc-board]')!;
+    const card = board.querySelector<HTMLElement>('[data-mc-running-grid] [data-mc-card="s-lease"]')!;
+    expect(card).not.toBeNull();
+
+    // 悬停获取 pointer 租约
+    await act(async () => {
+      card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+
+    // 任务在悬停期间完成：原地滞留在左区运行中网格，右区绝不出现第二个幽灵拷贝
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          mockMeta('s-lease', {
+            status: 'idle',
+            completedAt: 5000,
+            updatedAt: 5000,
+            title: '租约任务',
+          }),
+        ],
+      });
+    });
+
+    expect(board.querySelectorAll('[data-mc-card="s-lease"]').length).toBe(1);
+    expect(board.querySelector('[data-mc-running-grid] [data-mc-card="s-lease"]')).not.toBeNull();
+    expect(board.querySelector('[data-mc-done-grid] [data-mc-card="s-lease"]')).toBeNull();
+
+    // 移出指针，宽限期（700ms）内仍滞留
+    await act(async () => {
+      card.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+      vi.advanceTimersByTime(HOLD_GRACE_POINTER_MS - 1);
+    });
+    expect(board.querySelector('[data-mc-running-grid] [data-mc-card="s-lease"]')).not.toBeNull();
+
+    // 宽限期满后迁移到右区并挂单段入场微光（mc-arrive-right）
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    const arrivedCard = board.querySelector('[data-mc-done-grid] [data-mc-card="s-lease"]');
+    expect(arrivedCard).not.toBeNull();
+    expect(arrivedCard?.className).toContain('mc-arrive-right');
+    expect(board.querySelectorAll('[data-mc-card="s-lease"]').length).toBe(1);
+
+    // 800ms 微光到期后清除到达类
+    await act(async () => {
+      vi.advanceTimersByTime(ARRIVAL_SHIMMER_MS);
+    });
+    expect(board.querySelector('[data-mc-done-grid] [data-mc-card="s-lease"]')?.className).not.toContain(
+      'mc-arrive-right',
+    );
+  });
+
+  it('契约 292 / 761：键盘流 r 快捷键受 isSessionUnreadVisible 门控，且 Quick Zoom 开启时抑制看板快捷键', async () => {
+    const markReadSpy = vi.fn().mockResolvedValue(undefined);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMarkRead = markReadSpy;
+
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-int', {
+          status: 'idle',
+          interrupted: { at: 1000 },
+          unread: true,
+          updatedAt: 3000,
+          title: '被打断未读',
+        }),
+        mockMeta('s-run', {
+          status: 'running',
+          unread: true,
+          updatedAt: 2000,
+          title: '运行中未读',
+        }),
+        mockMeta('s-done', {
+          status: 'idle',
+          completedAt: 1000,
+          updatedAt: 1000,
+          unread: true,
+          title: '完成可见未读',
+        }),
+      ],
+    });
+
+    await mount(<MissionControl />);
+
+    // 第 1 次 j 选中 s-int（被打断卡）：r 不放行
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+    });
+    expect(markReadSpy).not.toHaveBeenCalled();
+
+    // 第 2 次 j 选中 s-run（运行中卡）：r 不放行
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+    });
+    expect(markReadSpy).not.toHaveBeenCalled();
+
+    // 第 3 次 j 选中 s-done（空闲可见未读）：r 放行且传 keepInterrupted: true
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+    });
+    expect(markReadSpy).toHaveBeenCalledTimes(1);
+    expect(markReadSpy).toHaveBeenCalledWith('s-done', { keepInterrupted: true });
+
+    // Quick Zoom 打开时（missionZoomSessionId 非空），r 快捷键必须被看板拦截
+    markReadSpy.mockClear();
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        missionZoomSessionId: 's-done',
+        sessions: s.sessions.map((m) => (m.id === 's-done' ? { ...m, unread: true } : m)),
+      }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
+    });
+    expect(markReadSpy).not.toHaveBeenCalled();
   });
 });

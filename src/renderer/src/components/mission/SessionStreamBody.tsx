@@ -1,0 +1,119 @@
+import { useMemo, type ReactNode } from 'react';
+
+import { sliceRecentTurns, type TurnSliceResult } from '@shared/turnSlice';
+import type { UnifiedMessage } from '@shared/types';
+import { useStickToBottom } from '../../hooks/useStickToBottom';
+import { useT } from '../../i18n';
+import { BackToBottom } from '../BackToBottom';
+import MessageList from '../MessageList';
+import PermissionSheet from '../PermissionSheet';
+import { StreamNavigateContext } from '../stream/StreamFoldContext';
+
+export interface SessionStreamBodyProps {
+  sessionId: string;
+  messages: UnifiedMessage[];
+  maxTurns?: number;
+  fetchTurnCosts?: boolean;
+  disableTranscriptHost?: boolean;
+  showPermissionSheet?: boolean;
+  onNavigateToSession?: (sessionId: string) => void;
+  onOpenQuickZoom?: () => void;
+  emptyText?: string;
+  footerOverlay?: ReactNode;
+  className?: string;
+}
+
+/**
+ * SessionStreamBody — 总控台实况卡片与 Quick Zoom 弹窗共用的流式消息壳。
+ *
+ * 复用桌面唯一 `useStickToBottom` 与 `MessageList`：
+ * - 按闭合 `turn_end` 边界切片（`sliceRecentTurns`）并用 `useMemo` 保持引用稳定；
+ * - 滚动容器刻意不挂 `data-chat-scroll`，隔离全局 ChatView 的 Esc 焦点乒乓；
+ * - 注入 `StreamNavigateContext`，使流内文件/变更/链接在点击预览前先切回完整会话。
+ */
+export function SessionStreamBody({
+  sessionId,
+  messages,
+  maxTurns,
+  fetchTurnCosts = true,
+  disableTranscriptHost = true,
+  showPermissionSheet = false,
+  onNavigateToSession,
+  onOpenQuickZoom,
+  emptyText,
+  footerOverlay,
+  className,
+}: SessionStreamBodyProps): JSX.Element {
+  const t = useT();
+
+  const sliced = useMemo<TurnSliceResult>(
+    () =>
+      maxTurns != null
+        ? sliceRecentTurns(messages, maxTurns)
+        : { messages, omittedCount: 0, omittedTurns: 0 },
+    [messages, maxTurns],
+  );
+
+  const stickKey = maxTurns != null ? `${sessionId}:${maxTurns}` : sessionId;
+  const stick = useStickToBottom(sliced.messages, stickKey);
+
+  return (
+    <StreamNavigateContext.Provider value={onNavigateToSession}>
+      <div className={`flex min-h-0 flex-1 flex-col ${className ?? ''}`.trim()}>
+        <div className="relative min-h-0 flex-1">
+          <div
+            ref={stick.scrollRef}
+            onScroll={stick.onScroll}
+            className="scroll-quiet h-full overflow-x-hidden overflow-y-auto overscroll-contain px-3.5 py-2.5"
+          >
+            <div ref={stick.contentRef} className="flex min-h-full min-w-0 flex-col gap-3">
+              {sliced.omittedTurns > 0 && (
+                <div className="flex justify-center">
+                  {onOpenQuickZoom ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenQuickZoom();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border border-line/70 bg-bg-canvas/80 px-2.5 py-1 text-[11px] text-ink-faint transition hover:border-line hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('mcOmittedTurnsHint', { n: sliced.omittedTurns })}
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center rounded-full border border-line/70 bg-bg-canvas/80 px-2.5 py-1 text-[11px] text-ink-faint">
+                      {t('mcOmittedTurnsHint', { n: sliced.omittedTurns })}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {sliced.messages.length === 0 ? (
+                <div className="flex flex-1 items-center justify-center py-6 text-center text-[12px] text-ink-faint">
+                  {emptyText ?? t('mcEmptyLiveStream')}
+                </div>
+              ) : (
+                <MessageList
+                  sessionId={sessionId}
+                  messages={sliced.messages}
+                  fetchTurnCosts={fetchTurnCosts}
+                  disableTranscriptHost={disableTranscriptHost}
+                />
+              )}
+            </div>
+          </div>
+
+          <BackToBottom
+            show={sliced.messages.length > 0 && !stick.atBottom}
+            onClick={stick.scrollToBottom}
+          />
+          {footerOverlay}
+        </div>
+
+        {showPermissionSheet && <PermissionSheet sessionId={sessionId} />}
+      </div>
+    </StreamNavigateContext.Provider>
+  );
+}
+
+export default SessionStreamBody;

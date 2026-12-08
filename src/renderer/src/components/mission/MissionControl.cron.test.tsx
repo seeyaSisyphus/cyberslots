@@ -298,8 +298,10 @@ describe('MissionControl 定时任务栏所属会话展示与导航', () => {
     expect(container.textContent).not.toContain('超限任务 5');
     expect(container.textContent).not.toContain('超限任务 6');
 
-    // 找到展开按钮并点击
-    const toggleBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+    // 找到展开按钮并点击（限定在条带容器内，避免匹配顶栏 "2:1" 比例切换按钮）
+    const strips = container.querySelector('[data-mc-strips]');
+    expect(strips).not.toBeNull();
+    const toggleBtn = Array.from(strips!.querySelectorAll('button')).find((btn) =>
       btn.textContent?.includes('展开') || btn.textContent?.includes('Show') || btn.textContent?.includes('2'),
     );
     expect(toggleBtn).toBeDefined();

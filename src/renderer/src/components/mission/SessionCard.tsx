@@ -5,7 +5,7 @@
  * 输入、停止/标记已读。所有操作都不必切入会话（IPC 本就按 sessionId 寻址）。
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   CircleHelp,
   CornerDownLeft,
@@ -13,6 +13,7 @@ import {
   Folder,
   FolderGit2,
   ListChecks,
+  Maximize2,
   MessageSquarePlus,
   OctagonX,
   Pause,
@@ -22,29 +23,19 @@ import {
   Unplug,
 } from 'lucide-react';
 
-import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
-import { cleanGoalObjective } from '@shared/goal';
-import { isSessionTurnActive, NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
-import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
-import {
-  fileStats,
-  finalReply,
-  findPendingRequest,
-  hasUnansweredUserTurn,
-  lastError,
-  lastStep,
-  planProgress,
-} from '../../store/sessionCardSummary';
-import { useXAgentStore } from '../../store/xagentStore';
+import { findPendingRequest, hasUnansweredUserTurn } from '../../store/sessionCardSummary';
 import { useT } from '../../i18n';
-import { pathBaseName, sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
+import { worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { RowIconSlot } from '../RowIconSlot';
 import { fmtShort, splitPrefixEmoji, timeAgo } from '@shared/format';
 import { Tip } from '../Tip';
 import { WorkspaceFoldersTip } from '../Sidebar';
+import { useSessionCardModel } from './useSessionCardModel';
+import { useCardLeaseHandlers } from './useCardLeaseHandlers';
 // ------------------------------------------------------------- helpers
 
 export { findPendingRequest, hasUnansweredUserTurn };
@@ -53,19 +44,6 @@ export { findPendingRequest, hasUnansweredUserTurn };
 export function defaultAllowOption(req: Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>): string | undefined {
   return (req.options.find((o) => o.kind.startsWith('allow')) ?? req.options[0])?.optionId;
 }
-
-const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
-  // starting 只表示引擎启动，不属于对话进行中：静态金点 + 「正在启动」文字。
-  starting: { dot: 'bg-accent', text: 'text-accent' },
-  running: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
-  bgRunning: { dot: 'bg-accent', text: 'text-accent' },
-  awaiting: { dot: 'bg-warn animate-pulse', text: 'text-warn' },
-  interrupted: { dot: 'bg-warn', text: 'text-warn' },
-  error: { dot: 'bg-err', text: 'text-err' },
-  idle: { dot: 'bg-ok', text: 'text-ok' },
-  // 已完成徽章不区分空闲与关闭态，避免引擎生命周期造成同文案异色。
-  closed: { dot: 'bg-ok', text: 'text-ok' },
-};
 
 // -------------------------------------------------------------- sub-bits
 
@@ -122,35 +100,80 @@ export interface SessionCardProps {
   selected: boolean;
   /** done 列尾部卡片不水合（懒加载帽），其余列全水合。 */
   hydrate: boolean;
+  onOpenQuickZoom?: (sessionId: string) => void;
+  arrivingClass?: string;
+  registerElement?: (el: HTMLElement | null) => void;
+  onLeaseAcquire?: (source: 'pointer' | 'focus') => void;
+  onLeaseRelease?: (source: 'pointer' | 'focus') => void;
+  isHeld?: boolean;
 }
 
-function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX.Element {
+function SessionCard({
+  meta,
+  column,
+  selected,
+  hydrate,
+  onOpenQuickZoom,
+  arrivingClass,
+  registerElement,
+  onLeaseAcquire,
+  onLeaseRelease,
+  isHeld = false,
+}: SessionCardProps): JSX.Element {
   const t = useT();
-  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const subscribeMessages = column !== 'running';
-  const uiHydrated = useChatStore((s) => s.ui[meta.id]?.hydrated === true);
-  const messages = useChatStore((s) => (subscribeMessages ? s.ui[meta.id]?.messages : undefined));
-  const uiPlanProgress = useChatStore((s) => s.ui[meta.id]?.planProgress);
-  const uiPendingRequest = useChatStore((s) => s.ui[meta.id]?.pendingRequest ?? null);
-  const uiCardSummary = useChatStore((s) =>
-    column === 'done' || column === 'interrupted' ? s.ui[meta.id]?.cardSummary : undefined,
-  );
-  const uiBgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
-  const uiBgTasks = useChatStore((s) => s.ui[meta.id]?.backgroundTasks?.tasks);
-  const uiUsage = useChatStore((s) => s.ui[meta.id]?.usage);
-  const goal = useChatStore((s) => s.goals[meta.id]) as GoalInfo | undefined;
+  const model = useSessionCardModel(meta, { viewMode: 'overview', column, isHeld });
+  const {
+    lang,
+    uiHydrated,
+    pending,
+    plan,
+    origin,
+    err,
+    unanswered,
+    summary,
+    stats,
+    step,
+    unreadVisible,
+    canMarkRead,
+    live,
+    busyUi,
+    bgRunning,
+    showInterrupted,
+    statusLabel,
+    style,
+    queueLen,
+    cancelling,
+    uiUsage,
+    goal,
+    cleanGoalText,
+  } = model;
   const activity = useChatStore((s) => s.lastActivity[meta.id]);
-  const queueLen = useChatStore((s) => s.queues[meta.id]?.length ?? 0);
-  const cancelling = useChatStore((s) => !!s.cancelling[meta.id]);
-  const sending = useChatStore((s) => !!s.sending[meta.id]);
-  const workspaces = useChatStore((s) => s.settings?.workspaces);
   const [steerOpen, setSteerOpen] = useState(false);
   const [steerText, setSteerText] = useState('');
   const [steerTip, setSteerTip] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [resuming, setResuming] = useState(false);
-  const cardRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const registerElementRef = useRef(registerElement);
+  const leaseHandlers = useCardLeaseHandlers({
+    sessionId: meta.id,
+    cardRef,
+    onLeaseAcquire,
+    onLeaseRelease,
+  });
+  registerElementRef.current = registerElement;
+  const setCardRef = useCallback((el: HTMLDivElement | null): void => {
+    cardRef.current = el;
+    registerElementRef.current?.(el);
+  }, []);
+  const lastRegisteredFnRef = useRef(registerElement);
+  useEffect(() => {
+    if (lastRegisteredFnRef.current !== registerElement) {
+      lastRegisteredFnRef.current = registerElement;
+      if (cardRef.current) registerElement?.(cardRef.current);
+    }
+  }, [registerElement]);
   const tipTimer = useRef<ReturnType<typeof setTimeout>>();
   const hydratedForRef = useRef<string | null>(null);
   const pinHistory = useChatStore((s) => s.pinHistory);
@@ -168,13 +191,14 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
   // 懒水合：inbox 随时拉取完整历史；done / interrupted 每代 (id, updatedAt) 最多水合一次提取摘要。
   useEffect(() => {
     if (!hydrate || uiHydrated) return;
+    if (column === 'running' && !isHeld) return;
     const key = `${meta.id}:${meta.updatedAt}`;
     if (column !== 'inbox') {
       if (hydratedForRef.current === key) return;
       hydratedForRef.current = key;
     }
     useChatStore.getState().hydrateSession(meta.id);
-  }, [hydrate, uiHydrated, column, meta.id, meta.updatedAt]);
+  }, [hydrate, uiHydrated, column, isHeld, meta.id, meta.updatedAt]);
 
   // 键盘流选中 → 滚入视野。
   useEffect(() => {
@@ -185,82 +209,14 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
   useEffect(() => {
     const onSteer = (e: Event): void => {
       const ce = e as CustomEvent<{ sessionId: string }>;
-      if (ce.detail?.sessionId === meta.id) setSteerOpen(true);
+      if (ce.detail?.sessionId === meta.id) {
+        setSteerOpen(true);
+        cardRef.current?.querySelector<HTMLInputElement>('input')?.focus();
+      }
     };
     window.addEventListener('mc:steer', onSteer);
     return () => window.removeEventListener('mc:steer', onSteer);
   }, [meta.id]);
-
-  const hasLiveMessages = subscribeMessages && (uiHydrated || (messages !== undefined && messages.length > 0));
-  const pending = useMemo(
-    () => (hasLiveMessages ? findPendingRequest(messages) : uiPendingRequest),
-    [hasLiveMessages, messages, uiPendingRequest],
-  );
-  const plan = useMemo(
-    () => (hasLiveMessages ? planProgress(messages) : (uiPlanProgress ?? uiCardSummary?.plan ?? null)),
-    [hasLiveMessages, messages, uiPlanProgress, uiCardSummary],
-  );
-  // 归属标识（workspace/project 名）：与侧栏 groupSessions 分组规则同源——
-  // workspaceId 命中现有工作区 → 工作区名；否则（含孤儿 workspaceId）回退
-  // 分组键末段目录名（worktree 会话 = 源仓库主工作区根，不显示检出目录名）；
-  // 纯聊天会话无归属，不渲染该行。
-  const origin = useMemo(() => {
-    if (meta.chatMode !== 'work' || !meta.cwd) return null;
-    const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
-    const key = sessionProjectKey(meta);
-    return ws
-      ? { name: ws.name, workspace: true, workspaceInfo: ws }
-      : { name: pathBaseName(key), workspace: false };
-  }, [meta, workspaces]);
-  const err = useMemo(() => (meta.status === 'error' ? lastError(messages) : null), [meta.status, messages]);
-  // 错误卡双态分流（hasUnansweredUserTurn 见上方注释）：未应答回合 → 重试提问；
-  // 已应答/纯启动失败 → 只重连引擎（warmUp → ensureRuntime → startRuntime），
-  // 绝不把上一条提问再发一遍。错误消息可能尚未入库（rendering 层 view 乐观
-  // error 卡），守卫只看已水合消息流，天然容忍该竞态（倾向「重连」侧，安全）。
-  const unanswered = useMemo(
-    () => (meta.status === 'error' ? hasUnansweredUserTurn(messages) : false),
-    [meta.status, messages],
-  );
-  const summary = useMemo(
-    () => (column === 'done' ? (hasLiveMessages ? finalReply(messages) : (uiCardSummary?.summary ?? null)) : null),
-    [column, hasLiveMessages, messages, uiCardSummary],
-  );
-  const stats = useMemo(
-    () => (column === 'done' ? (hasLiveMessages ? fileStats(messages) : (uiCardSummary?.stats ?? null)) : null),
-    [column, hasLiveMessages, messages, uiCardSummary],
-  );
-  const step = useMemo(
-    () => (column === 'interrupted' ? (hasLiveMessages ? lastStep(messages) : (uiCardSummary?.step ?? null)) : null),
-    [column, hasLiveMessages, messages, uiCardSummary],
-  );
-  // 发送/主进程投递在途（消息已发出）属于真实对话在途。mainDispatching 覆盖
-  // cron/赛马等主进程来源（无 sending 标记）。普通会话卡显式 NO_HOST_RACE：
-  // 宿主赛马另有总控台条带，绝不把赛马当回合状态。
-  const mainDispatching = useChatStore((s) => !!s.dispatching[meta.id]);
-  const xagentActive = useXAgentStore((s) => !!s.parentSignals[meta.id]?.active);
-  const sessionActivity = resolveSessionActivity({
-    status: meta.status,
-    sending,
-    dispatching: mainDispatching,
-    bgActive:
-      hasActiveBackgroundWork(uiBgPending, uiBgTasks) || xagentActive,
-    interrupted: Boolean(meta.interrupted),
-    locked: meta.locked,
-    hostRace: NO_HOST_RACE,
-  });
-  const { inFlight, conversationRunning, bgRunning, isInterrupted } = sessionActivity;
-  // 仅「引擎还没进 running/awaiting、消息已发出」才把徽章显示成启动中；
-  // 真实 running 的回合不受 inFlight 影响。
-  const dispatchStarting =
-    inFlight && (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting');
-  const showInterrupted = isInterrupted;
-  const style = STATUS_STYLE[bgRunning ? 'bgRunning' : showInterrupted ? 'interrupted' : dispatchStarting ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
-  // 对话进行中 = running / awaiting / 发送或主进程投递在途；starting 不在此列。
-  // 停止/取消控制面：只认本体回合 + inFlight，绝不把后台任务或赛马当可取消回合。
-  const live = isSessionTurnActive(meta.status) || inFlight;
-  // 状态图标源：对话进行中用品牌三星动效；等待操作用黄问号；
-  // starting 单独出现用静态金点，不表达「进行中」。
-  const busyUi = conversationRunning;
 
   const showTip = (text: string): void => {
     setSteerTip(text);
@@ -274,7 +230,9 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
     setSteerText('');
     setSteerOpen(false);
     const result = await useChatStore.getState().steerLive(meta.id, text);
-    showTip(result === 'steered' ? t('mcSteered') : result === 'queued' ? t('mcQueuedTip') : t('mcSentTip'));
+    if (result === 'steered') showTip(t('mcSteered'));
+    else if (result === 'queued') showTip(t('mcQueuedTip'));
+    else if (result === 'sent') showTip(t('mcSentTip'));
   };
 
   /** 被打断卡片一键续跑：直接往该会话发送续跑消息，留在总控台不切入会话。 */
@@ -307,32 +265,24 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
     }
   };
 
-  const statusLabel = bgRunning
-    ? t('statusBgRunning')
-    : showInterrupted
-      ? t('interrupted')
-      : meta.status === 'running'
-        ? t('running')
-        : meta.status === 'starting' || dispatchStarting
-          ? t('startingEngine')
-        : meta.status === 'awaiting'
-          ? t('awaiting')
-          : meta.status === 'error'
-            ? t('failed')
-            : t('statusDone');
-
   return (
     <div
-      ref={cardRef}
+      ref={setCardRef}
       data-mc-card={meta.id}
+      onMouseEnter={leaseHandlers.onMouseEnter}
+      onMouseLeave={leaseHandlers.onMouseLeave}
+      onFocusCapture={leaseHandlers.onFocusCapture}
+      onBlurCapture={leaseHandlers.onBlurCapture}
       onClick={() => {
         // 总控台打开对话 = 导航：侧栏同步定位到该会话行。
         const cs = useChatStore.getState();
+        cs.closeNavigationOverlays?.();
         cs.selectSession(meta.id);
         cs.requestSidebarReveal(meta.id);
       }}
-      className={`group relative flex min-w-0 cursor-pointer flex-col rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
-        }`}
+      className={`group relative flex min-w-0 cursor-pointer flex-col rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${
+        selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
+      }${arrivingClass ? ` ${arrivingClass}` : ''}`}
     >
       {/* 头行：引擎 + 标题 + 状态 + 时间 */}
       <div className="flex items-center gap-2">
@@ -348,8 +298,8 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
               : 'group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0'
           }`}
         >
-          {meta.unread && !showInterrupted && !bgRunning && !live && (
-            <Tip content={t('unreadOnly')}>
+          {unreadVisible && (
+            <Tip content={t('unreadDoneTitle')}>
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
             </Tip>
           )}
@@ -385,6 +335,8 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
       >
         <Tip content={t('mcSteerTitle')}>
           <button
+            type="button"
+            aria-label={t('mcSteerTitle')}
             onClick={() => setSteerOpen((v) => !v)}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
               steerOpen ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
@@ -393,9 +345,23 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
             <MessageSquarePlus size={13} />
           </button>
         </Tip>
+        <Tip content={t('mcQuickZoomOpen')}>
+          <button
+            type="button"
+            aria-label={t('mcQuickZoomOpen')}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenQuickZoom?.(meta.id);
+            }}
+            className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <Maximize2 size={13} />
+          </button>
+        </Tip>
         {live && (
           <Tip content={cancelling ? t('stopping') : t('mcStop')}>
             <button
+              type="button"
               disabled={cancelling}
               aria-label={cancelling ? t('stopping') : t('mcStop')}
               onClick={() => void useChatStore.getState().cancelSession(meta.id)}
@@ -405,10 +371,12 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
             </button>
           </Tip>
         )}
-        {(meta.unread || meta.interrupted) && (
+        {canMarkRead && (
           <Tip content={t('mcMarkRead')}>
             <button
-              onClick={() => void useChatStore.getState().markSessionRead(meta.id)}
+              type="button"
+              aria-label={t('mcMarkRead')}
+              onClick={() => void useChatStore.getState().markSessionRead(meta.id, { keepInterrupted: true })}
               className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
               <ListChecks size={13} />
@@ -498,7 +466,7 @@ function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX
             <RowIconSlot>
               <Target size={13} className={`shrink-0 ${goal.status === 'paused' ? 'text-ink-faint' : 'text-accent'}`} />
             </RowIconSlot>
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">{cleanGoalObjective(goal.objective)}</span>
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">{cleanGoalText}</span>
             <Tip content={goal.status === 'paused' ? t('mcGoalResume') : t('mcGoalPause')}>
               <button
                 onClick={(e) => {

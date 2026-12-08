@@ -2920,3 +2920,96 @@ input[type='number']::-webkit-inner-spin-button {
   overflow-x: clip;
   overflow-y: visible;
 }
+
+/* ============ 总控台双区容器响应式与单次到达微光（契约 292） ============
+   .mc-pane-container 为左右双区建立 inline-size 容器查询上下文；
+   .mc-grid 在任意工作区比率（2:1 / 1:1 / 1:2）下按容器实宽自动 1→2→3 列排布。
+   .mc-arrive-right / .mc-arrive-left 仅用于目标泳道单次到达落地动效（无双卡幽灵），
+   仅动画 transform / opacity 与短暂的强调色边框/阴影微光，800ms 收敛后随状态清理。 */
+.mc-pane-container {
+  container-type: inline-size;
+}
+
+.mc-grid {
+  display: grid;
+  grid-template-columns: repeat(1, minmax(0, 1fr));
+  gap: 0.75rem;
+  align-items: start;
+}
+
+@container (min-width: 760px) {
+  .mc-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1180px) {
+  .mc-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.mc-arrive-right {
+  animation: mc-arrive-right 800ms var(--ease-decelerate, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+}
+
+.mc-arrive-left {
+  animation: mc-arrive-left 800ms var(--ease-decelerate, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+}
+
+@keyframes mc-arrive-right {
+  0% {
+    opacity: 0;
+    transform: translate3d(-10px, -4px, 0);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent),
+      0 6px 18px color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  32% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent),
+      0 4px 14px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mc-arrive-left {
+  0% {
+    opacity: 0;
+    transform: translate3d(10px, -4px, 0);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent),
+      0 6px 18px color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+
+  32% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent),
+      0 4px 14px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-arrive-right,
+  .mc-arrive-left {
+    animation: none;
+  }
+}
