@@ -3,17 +3,21 @@ import { shouldTriggerSendKey } from '@shared/sendKey';
 import type { FsNode, SlashItem } from '@shared/ipc';
 import { planModeSupported, type SessionMeta } from '@shared/types';
 import { resolveEffectiveEffort } from '../../effort';
-import { registerComposerHandler } from '../../shortcuts';
+import { anyNonZoomOverlayOpen, registerComposerHandler } from '../../shortcuts';
 import { antigravityModelsForSession } from '../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../store/chatStore';
 import { changeSessionEffort, changeSessionModel } from '../../store/sessionSettingController';
 import { activeFirstRoots } from '../../workspaceContext';
 import type { ChipInputHandle } from '../ChipInput';
 import { hiddenModelSlugs, modelPickerFallback } from '../modelPickerFallback';
+import type { ComposerHostMode } from './composerHostPolicy';
 
 export interface UseComposerMenusAndHotkeysInput {
   sessionId: string;
   archived: boolean;
+  hostMode?: ComposerHostMode;
+  autoFocusOnMount?: boolean;
+  initialCaretOffset?: number | null;
   goalMode: boolean;
   starting: boolean;
   meta: SessionMeta | undefined;
@@ -30,6 +34,9 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   const {
     sessionId,
     archived,
+    hostMode = 'chat',
+    autoFocusOnMount = true,
+    initialCaretOffset = null,
     goalMode,
     starting,
     meta,
@@ -44,12 +51,18 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
 
   // 快捷键体系（shortcuts.ts）：注册输入框聚焦/插字能力。
   useEffect(() => {
-    if (!archived) chipRef.current?.focus();
+    if (!archived) {
+      if (initialCaretOffset !== null && initialCaretOffset !== undefined) {
+        chipRef.current?.restoreCaretAtOffset(initialCaretOffset);
+      } else if (autoFocusOnMount) {
+        chipRef.current?.focus();
+      }
+    }
     return registerComposerHandler({
       focus: () => chipRef.current?.focus(),
       insertText: (s) => chipRef.current?.insertTextAtCaret(s),
     });
-  }, [sessionId, archived]);
+  }, [sessionId, archived, autoFocusOnMount, initialCaretOffset]);
 
   // Ctrl+Tab / Shift+Tab 全局切 Agent/Plan。
   useEffect(() => {
@@ -58,19 +71,21 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
       if (m?.archived || (m && !planModeSupported(m.engine, m.agentPreset))) return;
       const next = !(useChatStore.getState().ui[sessionId]?.modes.planMode === true);
       if (next) setGoalMode(false);
-      void useChatStore.getState().setPlanMode(next);
+      void useChatStore.getState().setPlanMode(next, sessionId);
     };
     const onGlobalKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Tab') return;
       const ctrlTab = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
       const shiftTab = e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
       if (!ctrlTab && !shiftTab) return;
+      if (anyNonZoomOverlayOpen()) return;
+      if (hostMode === 'mission-card' && useChatStore.getState().missionZoomSessionId) return;
       e.preventDefault();
       togglePlanMode();
     };
     window.addEventListener('keydown', onGlobalKey);
     return () => window.removeEventListener('keydown', onGlobalKey);
-  }, [sessionId]);
+  }, [sessionId, hostMode]);
 
   // Ctrl+M / Ctrl+Shift+M 循环模型、Ctrl+E / Ctrl+Shift+E 循环思考深度。
   useEffect(() => {
@@ -138,6 +153,8 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
 
     const onKey = (e: KeyboardEvent): void => {
       if (!e.ctrlKey || e.altKey || e.metaKey) return;
+      if (anyNonZoomOverlayOpen()) return;
+      if (hostMode === 'mission-card' && useChatStore.getState().missionZoomSessionId) return;
       const dir: 1 | -1 = e.shiftKey ? -1 : 1;
       const key = e.key.toLowerCase();
       if (key === 'm') {
@@ -150,9 +167,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [sessionId]);
-
-  useEffect(() => setGoalMode(false), [sessionId]);
+  }, [sessionId, hostMode]);
 
   // 斜线命令菜单状态
   const [slashItems, setSlashItems] = useState<SlashItem[]>([]);

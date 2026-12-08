@@ -96,7 +96,7 @@ export default function ContextOverflowRail({
                 onClick={() => {
                   if (busy || compacting) return;
                   setCompacting(true);
-                  void compactSession().finally(() => setCompacting(false));
+                  void compactSession(sessionId).finally(() => setCompacting(false));
                 }}
                 disabled={busy || compacting}
                 className="rounded-md border border-line px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:border-accent/60 hover:text-accent disabled:opacity-50 disabled:hover:border-line disabled:hover:text-ink-soft"

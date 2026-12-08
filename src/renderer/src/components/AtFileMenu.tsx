@@ -18,9 +18,11 @@ interface Props {
   onPick: (node: FsNode) => void;
   /** 输入框原地上浮态：菜单锚定在卡片内部底栏上方，避免顶穿会话标题栏出屏。 */
   inside?: boolean;
+  /** 嵌入式紧凑模式（如总控台 400px 卡片内）收窄列表最大高度避免溢出卡框。 */
+  compact?: boolean;
 }
 
-export default function AtFileMenu({ query, items, active, loading, onActiveChange, onPick, inside = false }: Props): JSX.Element {
+export default function AtFileMenu({ query, items, active, loading, onActiveChange, onPick, inside = false, compact = false }: Props): JSX.Element {
   const t = useT();
   return (
     <div className={`absolute z-30 overflow-hidden rounded-sheet border border-line/70 bg-bg-input shadow-lg ${inside ? 'bottom-12 left-3 right-3' : 'bottom-full left-0 right-0 mb-2'}`}>
@@ -28,7 +30,7 @@ export default function AtFileMenu({ query, items, active, loading, onActiveChan
         <span className="font-mono text-accent">@{query || '*'}</span>
         <span className="min-w-0 flex-1 truncate">{t('atFilesHint')}</span>
       </div>
-      <div className="no-scrollbar max-h-60 overflow-y-auto py-1">
+      <div className={`no-scrollbar overflow-y-auto py-1 ${compact ? 'max-h-40' : 'max-h-60'}`}>
         {loading && items.length === 0 ? (
           <div className="flex items-center justify-center gap-2 px-3 py-4 text-[11px] text-ink-faint">
             <BrandSpinner size={12} color="var(--accent)" /> {t('atFilesLoading')}

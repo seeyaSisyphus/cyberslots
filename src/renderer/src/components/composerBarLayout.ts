@@ -323,6 +323,8 @@ export function useComposerBarLayout(
     swarmMode?: boolean;
     showCornerToggle: boolean;
     expanded?: boolean;
+    allowRace?: boolean;
+    allowExpand?: boolean;
   },
 ): ComposerBarLayoutResult {
   const t = useT();
@@ -446,7 +448,7 @@ export function useComposerBarLayout(
       permission: opts.permissionVisible,
       swarm: swarmCapable,
       tower: towerCapable,
-      race: true,
+      race: opts.allowRace !== false,
       xagent: opts.xagentCapable,
       goal: opts.showGoal,
     },
@@ -469,6 +471,7 @@ export function useComposerBarLayout(
     prev: prevRef.current,
     engine: meta?.engine,
     layout: settings?.composerLayout,
+    supported: opts.allowExpand === false ? { expand: false } : undefined,
   });
   prevRef.current = next;
   return next;

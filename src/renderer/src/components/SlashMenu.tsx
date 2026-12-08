@@ -30,9 +30,11 @@ interface Props {
   onPick: (item: SlashItem) => void;
   /** 输入框原地上浮态：菜单锚定在卡片内部底栏上方，避免顶穿会话标题栏出屏。 */
   inside?: boolean;
+  /** 嵌入式紧凑模式（如总控台 400px 卡片内）收窄列表最大高度避免溢出卡框。 */
+  compact?: boolean;
 }
 
-export default function SlashMenu({ items, active, starting, onActiveChange, onPick, inside = false }: Props): JSX.Element {
+export default function SlashMenu({ items, active, starting, onActiveChange, onPick, inside = false, compact = false }: Props): JSX.Element {
   const t = useT();
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -46,7 +48,7 @@ export default function SlashMenu({ items, active, starting, onActiveChange, onP
 
   return (
     <div className={`absolute z-30 overflow-hidden rounded-2xl border border-line bg-bg-input shadow-lg ${inside ? 'bottom-12 left-3 right-3' : 'bottom-full left-0 right-0 mb-2'}`}>
-      <div ref={listRef} className="no-scrollbar max-h-72 overflow-y-auto py-1">
+      <div ref={listRef} className={`no-scrollbar overflow-y-auto py-1 ${compact ? 'max-h-40' : 'max-h-72'}`}>
         {items.length === 0 &&
           (starting ? (
             <div className="flex items-center gap-2 px-3 py-2.5 text-ui text-ink-faint">

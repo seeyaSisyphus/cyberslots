@@ -6,9 +6,12 @@
  * status line, and click-to-compact context ring.
  */
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
+import { useLayerParentScope, useLayerRoots } from '../layers/LayerScope';
+import { nextLayerSeq, zPriorityOf } from '../layers/layerStore';
+import PopoverSurface from './PopoverSurface';
 import {
   CircleAlert,
   Paperclip,
@@ -102,7 +105,9 @@ import {
   TowerBasePickerBody,
   triggerControlMenuAction,
 } from './composer/ComposerBars';
-import { executeComposerSend } from './composer/composerSendAction';
+import { ComposerEmbeddedShell } from './composer/ComposerEmbeddedShell';
+import { resolveComposerHostPolicy, type ComposerHostMode } from './composer/composerHostPolicy';
+import { executeComposerSend, type ComposerSendOutcome } from './composer/composerSendAction';
 import { XAgentTriggerSlot } from './composer/XAgentTriggerSlot';
 import { XAgentDraftRow } from './XAgentDraftRow';
 import { GoalBar } from './composer/GoalBar';
@@ -117,9 +122,45 @@ import { useComposerMenusAndHotkeys } from './composer/useComposerMenusAndHotkey
 import { useModelPickerState } from './composer/useModelPicker';
 
 export { GoalBar, PlanToggle };
+export type { ComposerHostMode, ComposerSendOutcome };
 
-function Composer({ sessionId }: { sessionId: string }): JSX.Element {
+export interface ComposerHandoverState {
+  text: string;
+  goalMode: boolean;
+  swarmMode: boolean;
+  caretOffset: number | null;
+}
+
+export interface ComposerProps {
+  sessionId: string;
+  hostMode?: ComposerHostMode;
+  autoFocus?: boolean;
+  initialGoalMode?: boolean;
+  initialSwarmMode?: boolean;
+  initialCaretOffset?: number | null;
+  allowSwarmModalHost?: boolean;
+  onSent?: (outcome: ComposerSendOutcome) => void;
+  onCollapse?: () => void;
+  onPromoteZoom?: (handover: ComposerHandoverState) => void;
+  handoverRef?: React.MutableRefObject<(() => ComposerHandoverState) | null>;
+}
+
+function Composer({
+  sessionId,
+  hostMode = 'chat',
+  autoFocus,
+  initialGoalMode = false,
+  initialSwarmMode = false,
+  initialCaretOffset = null,
+  allowSwarmModalHost,
+  onSent,
+  onCollapse,
+  onPromoteZoom,
+  handoverRef,
+}: ComposerProps): JSX.Element {
   const t = useT();
+  const hostPolicy = resolveComposerHostPolicy(hostMode);
+  const allowSwarmHost = allowSwarmModalHost ?? hostPolicy.allowSwarmModalHost;
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const isFirstSessionOnboarding = useChatStore((s) => s.sessions.length <= 1);
   // 已归档会话是只读查看态：输入/发送/回退全部冻结，仅允许阅读与复制。
@@ -141,8 +182,9 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     // 回退回填优先时才有有序快照；无快照则不写 draftSegments（保持原语义）。
     getDraftSegments: () => (restoredDraft.current ? draftSnapshotRef.current ?? undefined : undefined),
   });
+  const overflowThreshold = hostMode === 'mission-card' ? 88 : DESKTOP_INPUT_OVERFLOW_HEIGHT;
   const {
-    expanded,
+    expanded: rawExpanded,
     collapsedHeight,
     showCornerToggle,
     slotRef: expandSlotRef,
@@ -154,15 +196,16 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     text,
     disabled: archived,
     awaitingApproval: meta?.status === 'awaiting',
-    readScrollOverflow: () => chipRef.current?.isScrollOverflowing(DESKTOP_INPUT_OVERFLOW_HEIGHT) ?? false,
+    readScrollOverflow: () => chipRef.current?.isScrollOverflowing(overflowThreshold) ?? false,
     onFocusEditor: () => chipRef.current?.focusRestoringCaret(),
   });
+  const expanded = hostPolicy.expandBehavior === 'float' ? rawExpanded : false;
   const [ctxFullOpen, setCtxFullOpen] = useState(false);
-  const [goalMode, setGoalMode] = useState(false);
-  const [swarmMode, setSwarmMode] = useState(false);
+  const [goalMode, setGoalMode] = useState(() => !!initialGoalMode);
+  const [swarmMode, setSwarmMode] = useState(() => !!initialSwarmMode);
   useEffect(() => {
-    setGoalMode(false);
-    setSwarmMode(false);
+    setGoalMode(!!initialGoalMode);
+    setSwarmMode(!!initialSwarmMode);
   }, [sessionId]);
   // 无会话级 MCP 注入面的引擎点 + 菜单的浏览器/电脑控制 → 同款瞬态提示。
   const [toolBlocked, setToolBlocked] = useState<Exclude<McpToolSupport, 'supported'> | null>(null);
@@ -233,7 +276,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   }, [canXAgent, meta, onXAgentSpecChange, xagentSessionCapable]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
-  const cancel = useChatStore((s) => s.cancel);
+  const cancelSession = useChatStore((s) => s.cancelSession);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
   // 主进程侧投递在途（cron/赛马等来源）：无回合可停但消息应走排队、状态要可见。
@@ -362,9 +405,43 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
       collapseExpanded,
       xagentDispatch: xagentController.spec,
       clearXAgentDraft: xagentController.clear,
+      onSent,
       t,
       force: opts?.force,
     });
+
+  const captureHandover = useCallback((): ComposerHandoverState => {
+    flushDraft();
+    return {
+      text,
+      goalMode,
+      swarmMode,
+      caretOffset: chipRef.current?.caretTextOffset() ?? null,
+    };
+  }, [flushDraft, text, goalMode, swarmMode]);
+
+  useEffect(() => {
+    if (!handoverRef) return;
+    handoverRef.current = captureHandover;
+    return () => {
+      handoverRef.current = null;
+    };
+  }, [handoverRef, captureHandover]);
+
+  const handleToggleExpand = useCallback((): void => {
+    if (hostPolicy.expandBehavior === 'float') {
+      toggleExpanded();
+    } else if (hostPolicy.expandBehavior === 'promote-zoom') {
+      onPromoteZoom?.(captureHandover());
+    }
+  }, [hostPolicy.expandBehavior, toggleExpanded, onPromoteZoom, captureHandover]);
+
+  const effectiveShowCornerToggle =
+    hostPolicy.expandBehavior === 'float'
+      ? showCornerToggle && !archived
+      : hostPolicy.expandBehavior === 'promote-zoom'
+        ? showCornerToggle && !archived && !!onPromoteZoom
+        : false;
 
   /** 🎯 Goal — 目标是「模式」而非即时发送：点击只切换目标编辑模式
    *（不提交），随后按发送/回车才把输入作为 objective 提交给引擎
@@ -383,8 +460,10 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     swarmMode,
     xagentCapable: canXAgent,
     xagentActive: xagentController.active,
-    showCornerToggle: showCornerToggle && !archived,
+    showCornerToggle: effectiveShowCornerToggle,
     expanded,
+    allowRace: hostPolicy.allowRaceAction,
+    allowExpand: hostPolicy.allowExpandAction,
   });
   // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
   // 按支持处理，启动后快照纠正。用于 CtxFullDialog 的前置入口收敛。
@@ -435,6 +514,9 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const menus = useComposerMenusAndHotkeys({
     sessionId,
     archived,
+    hostMode,
+    autoFocusOnMount: autoFocus ?? hostPolicy.autoFocusOnMount,
+    initialCaretOffset,
     goalMode,
     starting,
     meta,
@@ -461,54 +543,52 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     sendKey,
   });
 
-  const { imagesRowClass, inputClass } = resolveDesktopComposerClasses({
+  const { imagesRowClass, inputClass: baseInputClass } = resolveDesktopComposerClasses({
     expanded,
-    showCornerToggle,
+    showCornerToggle: effectiveShowCornerToggle,
     archived,
     hasImages: images.length > 0 || xagentController.active,
   });
+  const inputClass =
+    hostMode === 'mission-card' ? baseInputClass.replace('max-h-32', 'max-h-24') : baseInputClass;
 
-  return (
-    <>
-      <ComposerExpandShell
-        expanded={expanded}
-        collapsedHeight={collapsedHeight}
-        slotRef={expandSlotRef}
-        cardRef={cardRef}
-        onDrop={media.onDrop}
-        onDragOver={(e) => {
-          e.preventDefault();
-          e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
-        }}
-        topRails={
-          <TopRails
-            sessionId={sessionId}
-            onEditGoal={(goalText) => {
-              if (archived) return;
-              // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
-              setText(goalText);
-              onXAgentSpecChange(undefined);
-              setXagentOpen(false);
-              setGoalMode(true);
-              chipRef.current?.focus();
-            }}
-            onEditItem={(item) => {
-              if (archived) return;
-              if (item.webDebugCard) {
-                showToast({ message: t('queueDebugCardEditBlocked'), kind: 'warn' });
-                return;
-              }
-              media.restoreMessage(item.text, item.attachments, item.selections);
-              onXAgentSpecChange(item.goal ? undefined : withoutXAgentDispatchId(item.xagentDispatch));
-              if (item.goal) setXagentOpen(false);
-              setGoalMode(!!item.goal);
-              useChatStore.getState().removeQueued(sessionId, item.id);
-              chipRef.current?.focus();
-            }}
-            onViewSelection={(sels) => setViewingSels(sels)}
-          />
+  const topRailsNode = (
+    <TopRails
+      sessionId={sessionId}
+      filter={hostPolicy.topRailsFilter}
+      onEditGoal={(goalText) => {
+        if (archived) return;
+        // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
+        setText(goalText);
+        onXAgentSpecChange(undefined);
+        setXagentOpen(false);
+        setGoalMode(true);
+        chipRef.current?.focus();
+      }}
+      onEditItem={(item) => {
+        if (archived) return;
+        if (item.webDebugCard) {
+          showToast({ message: t('queueDebugCardEditBlocked'), kind: 'warn' });
+          return;
         }
-      >
+        media.restoreMessage(item.text, item.attachments, item.selections);
+        onXAgentSpecChange(item.goal ? undefined : withoutXAgentDispatchId(item.xagentDispatch));
+        if (item.goal) setXagentOpen(false);
+        setGoalMode(!!item.goal);
+        useChatStore.getState().removeQueued(sessionId, item.id);
+        chipRef.current?.focus();
+      }}
+      onViewSelection={(sels) => setViewingSels(sels)}
+    />
+  );
+
+  const dragOverHandler = (e: React.DragEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
+  };
+
+  const composerCardBody = (
+    <>
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
           {menus.atOpen && (
             <AtFileMenu
@@ -517,6 +597,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               active={menus.atActiveClamped}
               loading={menus.atLoading}
               inside={expanded}
+              compact={hostPolicy.compactAutocomplete}
               onActiveChange={menus.setAtActive}
               onPick={menus.acceptAt}
             />
@@ -528,6 +609,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               active={menus.slashActiveClamped}
               starting={starting}
               inside={expanded}
+              compact={hostPolicy.compactAutocomplete}
               onActiveChange={menus.setSlashActive}
               onPick={menus.acceptSlash}
             />
@@ -615,16 +697,18 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               {ENGINE_LABELS[meta.engine]} · {t('mcpToolUnsupported')}
             </div>
           )}
-          <OnboardingTipBanner
-            storageKey="cyberslots:composer-tip-dismissed"
-            text={t('onboardingTipComposer')}
-            visible={!archived && isFirstSessionOnboarding}
-            className="mx-3 mb-1"
-            testId="composer-onboarding-tip"
-          />
+          {hostPolicy.showOnboardingTip && (
+            <OnboardingTipBanner
+              storageKey="cyberslots:composer-tip-dismissed"
+              text={t('onboardingTipComposer')}
+              visible={!archived && isFirstSessionOnboarding}
+              className="mx-3 mb-1"
+              testId="composer-onboarding-tip"
+            />
+          )}
 
           <div className={`flex items-center gap-1.5 ${COMPOSER_BAR_PL} pr-2 pb-2 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
-            <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
+            <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} portal={hostPolicy.portalMenus} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器 / 电脑控制。
                 当输入框因右侧面板变窄时，按梯队承接从底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
                 并在内部存在活跃模式时将加号图标着色为金色，彻底释放右侧空间以保全模型与思考深度。 */}
@@ -632,6 +716,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               sessionId={sessionId}
               disabled={archived}
               menuActions={barLayout.menuActions}
+              portal={hostPolicy.portalMenus}
               xagentActive={xagentController.active}
               xagentSummary={xagentController.chips.length > 1
                 ? t('xagentTargetCount', { n: xagentController.chips.length })
@@ -648,7 +733,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               goalEditable={goalCapable}
               onToggleGoal={toggleGoalMode}
               expanded={expanded}
-              onExpand={toggleExpanded}
+              onExpand={handleToggleExpand}
               onPickFiles={() => fileInputRef.current?.click()}
               onToolBlocked={setToolBlocked}
             />
@@ -748,7 +833,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
                     visible={barLayout.barExpand}
                     expanded={expanded}
                     archived={archived}
-                    onToggle={toggleExpanded}
+                    onToggle={handleToggleExpand}
                   />
                 ),
               };
@@ -758,7 +843,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
             <div className="flex-1" />
 
             {/* 模型选择：永远保住！自适应弹性伸缩，拒绝硬编码100px截断；窄宽时优先隐去思考深度以保全模型名 */}
-            <ModelPicker sessionId={sessionId} hideEffort={barLayout.hideEffort} />
+            <ModelPicker sessionId={sessionId} hideEffort={barLayout.hideEffort} portal={hostPolicy.portalMenus} />
             {/* 上下文环：合取有效 usage 与宽度阈值平滑淡出退避 */}
             <AnimatedBarItem visible={barLayout.barContextRing}>
               <ContextRing sessionId={sessionId} />
@@ -777,12 +862,41 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               goalMode={goalMode}
               emptyInput={!text.trim() && attachments.length === 0 && selections.length === 0}
               onSend={() => send()}
-              onCancel={() => void cancel()}
+              onCancel={() => void cancelSession(sessionId)}
               setStopFlip={setStopFlip}
               setFlipBack={setFlipBack}
             />
           </div>
-      </ComposerExpandShell>
+    </>
+  );
+
+  return (
+    <>
+      {hostMode === 'chat' ? (
+        <ComposerExpandShell
+          expanded={expanded}
+          collapsedHeight={collapsedHeight}
+          slotRef={expandSlotRef}
+          cardRef={cardRef}
+          onDrop={media.onDrop}
+          onDragOver={dragOverHandler}
+          topRails={topRailsNode}
+        >
+          {composerCardBody}
+        </ComposerExpandShell>
+      ) : (
+        <ComposerEmbeddedShell
+          hostMode={hostMode}
+          cardRef={cardRef}
+          slotRef={expandSlotRef}
+          topRails={topRailsNode}
+          onDrop={media.onDrop}
+          onDragOver={dragOverHandler}
+          onCollapse={onCollapse}
+        >
+          {composerCardBody}
+        </ComposerEmbeddedShell>
+      )}
 
       {ctxFullOpen && (
         <CtxFullDialog
@@ -791,7 +905,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
             // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
             // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
             // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
-            return useChatStore.getState().compactSession();
+            return useChatStore.getState().compactSession(sessionId);
           }}
           onSendAnyway={() => {
             setCtxFullOpen(false);
@@ -818,7 +932,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
       {/* 切引擎预检判「全量装不下」时的决策框。常挂载（DialogFrame 契约：
           open 驱动 + 离场动画），自身读 store，不占 Composer 的本地 state。 */}
       <EngineSwitchOverDialog />
-      <SwarmBoardModalHost sessionId={sessionId} />
+      {allowSwarmHost && <SwarmBoardModalHost sessionId={sessionId} />}
     </>
   );
 }
@@ -831,11 +945,13 @@ export default memo(Composer);
  *  均无内容时整体不渲染，避免空卡片残边。worktree 的 rail 永远在最顶上。 */
 export function TopRails({
   sessionId,
+  filter = 'all',
   onEditGoal,
   onEditItem,
   onViewSelection,
 }: {
   sessionId: string;
+  filter?: 'all' | 'card-compact';
   onEditGoal: (initial: string) => void;
   onEditItem: (item: QueuedMessage) => void;
   onViewSelection: (sels: ChatSelection[]) => void;
@@ -877,21 +993,39 @@ export function TopRails({
   const backgroundRail = useBackgroundRailData(sessionId);
   // 行条栈声明式注册表：**顺序 = @shared/topRailsRegistry.DESKTOP_TOP_RAIL_ORDER**（契约 80 / 492）。
   // 桌面行条自带 border-b 单向底线，不参与 separator 推导（手机端由 RailStack 下发）。
-  const railSlots: RailSlot[] = buildDesktopRailSlots({
-    merge: mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
-    cron: cronRail && <CronRail sessionId={sessionId} />,
-    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
-    plan: hasPlan && <PlanWidget sessionId={sessionId} />,
-    race: hasRace && <RaceStatusPill sessionId={sessionId} />,
-    workflow: workflowRail && <WorkflowRail sessionId={sessionId} />,
-    background: backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
-    tower: tower && <TowerRail sessionId={sessionId} />,
-    swarm: swarm && <SwarmRail sessionId={sessionId} />,
-    shadow: shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
-    ctx: ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
-    changes: visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
-    goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
-  });
+  const railSlots: RailSlot[] = buildDesktopRailSlots(
+    filter === 'card-compact'
+      ? {
+          merge: null,
+          cron: null,
+          queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
+          plan: null,
+          race: null,
+          workflow: null,
+          background: null,
+          tower: null,
+          swarm: null,
+          shadow: null,
+          ctx: null,
+          changes: null,
+          goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
+        }
+      : {
+          merge: mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
+          cron: cronRail && <CronRail sessionId={sessionId} />,
+          queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
+          plan: hasPlan && <PlanWidget sessionId={sessionId} />,
+          race: hasRace && <RaceStatusPill sessionId={sessionId} />,
+          workflow: workflowRail && <WorkflowRail sessionId={sessionId} />,
+          background: backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
+          tower: tower && <TowerRail sessionId={sessionId} />,
+          swarm: swarm && <SwarmRail sessionId={sessionId} />,
+          shadow: shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
+          ctx: ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
+          changes: visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
+          goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
+        },
+  );
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
   return (
@@ -908,9 +1042,11 @@ export function TopRails({
 export function EngineBadge({
   sessionId,
   onSwitchEngine,
+  portal = false,
 }: {
   sessionId: string;
   onSwitchEngine: () => void;
+  portal?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const lang = useLang();
@@ -924,6 +1060,7 @@ export function EngineBadge({
   const engineSwitch = useChatStore((s) => s.engineSwitch);
   const engineSwitchPlanning = useChatStore((s) => s.engineSwitchPlanning);
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
   if (!meta) return null;
   // 按设置 engineOrder 列出除当前引擎外的全部选项。
   const others = engineOrder.filter((e) => e !== meta.engine);
@@ -940,6 +1077,7 @@ export function EngineBadge({
     <div className="relative">
       <Tip content={switching ? t('switchingEngine') : `${t('engine')} · ${ENGINE_LABELS[meta.engine]}`}>
         <button
+          ref={btnRef}
           disabled={switching}
           onClick={() => setOpen(!open)}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover hover:text-ink'}`}
@@ -948,7 +1086,7 @@ export function EngineBadge({
         </button>
       </Tip>
       {open && !switching && (
-        <Dropdown onClose={() => setOpen(false)}>
+        <Dropdown onClose={() => setOpen(false)} anchor={portal ? btnRef.current : undefined}>
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('continueWith')}</div>
           {others.map((other) => {
             // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
@@ -1635,16 +1773,6 @@ export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element |
   const CIRC = 2 * Math.PI * R;
   const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-faint)';
   const barColor = pct > 0.85 ? 'bg-err' : pct > 0.65 ? 'bg-warn' : 'bg-accent';
-  // 等宽右对齐触发钮（与旧 absolute right-0 bottom-9 同视觉；fixed 口径同 EffortPicker）。
-  const popupStyle = (): React.CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - r.top + 4,
-      right: Math.max(8, window.innerWidth - r.right),
-    };
-  };
 
   return (
     <div className="relative">
@@ -1670,68 +1798,72 @@ export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element |
         </svg>
       </button>
       </Tip>
-      {open &&
-        createPortal(
-          <>
-            <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className="z-40 w-72 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
-              {/* 标题行：占用百分比大字 + 状态色点 */}
-              <div className="mb-3 flex items-baseline justify-between">
-                <span className="text-ui font-semibold">{t('ctxTitle')}</span>
-                <span className={`text-lg font-semibold tabular-nums ${pct > 0.85 ? 'text-err' : pct > 0.65 ? 'text-warn' : 'text-ink'}`}>
-                  {Math.round(pct * 100)}%
-                </span>
-              </div>
-              {/* 分段进度条 */}
-              <div className="mb-3 h-2 overflow-hidden rounded-full bg-bg-active">
-                <div className={`h-full rounded-full ${barColor} transition-all duration-300`} style={{ width: `${pct * 100}%` }} />
-              </div>
-              {/* 明细三行 */}
-              <div className="mb-3 space-y-1.5 text-[11.5px]">
-                <div className="flex justify-between">
-                  <span className="text-ink-faint">{t('ctxUsed')}</span>
-                  <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.used)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-ink-faint">{t('ctxFree')}</span>
-                  <span className="font-mono tabular-nums text-ink">{fmtTokens(Math.max(0, usage.size - usage.used))}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-ink-faint">{t('ctxWindow')}</span>
-                  <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.size)}</span>
-                </div>
-              </div>
-              {!compactCapable ? (
-                // 引擎不支持压缩（能力快照 compact=false）→ 前置说明，不出按钮。
-                <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-faint">
-                  {t('compactUnsupported')}
-                </div>
-              ) : busy ? (
-                // 任务进行中不能压缩（会与正跑的回合争引擎回合）→ 给提示。
-                <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
-                  {t('compactBusy')}
-                </div>
-              ) : (
-                <button
-                  onClick={() => {
-                    // 在途闩双保险（disabled 已挡，此处再拦一次防键盘/程序化触发）。
-                    if (compacting) return;
-                    setCompacting(true);
-                    // **不关面板**：压缩期间面板必须留着承载「压缩中…」态 ——
-                    // 关掉会让用户又看不到任何反馈（2026-10-01 实测的原始症状）。
-                    void compactSession().finally(() => setCompacting(false));
-                  }}
-                  disabled={compacting}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {compacting && <BrandSpinner size={12} color="#fff" />}
-                  {compacting ? t('ctxOverflowCompacting') : t('compactStart')}
-                </button>
-              )}
-            </div>
-          </>,
-          document.body,
+      <PopoverSurface
+        open={open}
+        anchorRef={btnRef}
+        align="top-end"
+        gap={4}
+        z="z-40"
+        backdropZ="z-30"
+        animated={false}
+        onDismiss={() => setOpen(false)}
+        source="composer.contextRing"
+        className="w-72 rounded-2xl border border-line bg-bg-input p-4 shadow-lg"
+      >
+        {/* 标题行：占用百分比大字 + 状态色点 */}
+        <div className="mb-3 flex items-baseline justify-between">
+          <span className="text-ui font-semibold">{t('ctxTitle')}</span>
+          <span className={`text-lg font-semibold tabular-nums ${pct > 0.85 ? 'text-err' : pct > 0.65 ? 'text-warn' : 'text-ink'}`}>
+            {Math.round(pct * 100)}%
+          </span>
+        </div>
+        {/* 分段进度条 */}
+        <div className="mb-3 h-2 overflow-hidden rounded-full bg-bg-active">
+          <div className={`h-full rounded-full ${barColor} transition-all duration-300`} style={{ width: `${pct * 100}%` }} />
+        </div>
+        {/* 明细三行 */}
+        <div className="mb-3 space-y-1.5 text-[11.5px]">
+          <div className="flex justify-between">
+            <span className="text-ink-faint">{t('ctxUsed')}</span>
+            <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.used)}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-ink-faint">{t('ctxFree')}</span>
+            <span className="font-mono tabular-nums text-ink">{fmtTokens(Math.max(0, usage.size - usage.used))}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-ink-faint">{t('ctxWindow')}</span>
+            <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.size)}</span>
+          </div>
+        </div>
+        {!compactCapable ? (
+          // 引擎不支持压缩（能力快照 compact=false）→ 前置说明，不出按钮。
+          <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-faint">
+            {t('compactUnsupported')}
+          </div>
+        ) : busy ? (
+          // 任务进行中不能压缩（会与正跑的回合争引擎回合）→ 给提示。
+          <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
+            {t('compactBusy')}
+          </div>
+        ) : (
+          <button
+            onClick={() => {
+              // 在途闩双保险（disabled 已挡，此处再拦一次防键盘/程序化触发）。
+              if (compacting) return;
+              setCompacting(true);
+              // **不关面板**：压缩期间面板必须留着承载「压缩中…」态 ——
+              // 关掉会让用户又看不到任何反馈（2026-10-01 实测的原始症状）。
+              void compactSession(sessionId).finally(() => setCompacting(false));
+            }}
+            disabled={compacting}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {compacting && <BrandSpinner size={12} color="#fff" />}
+            {compacting ? t('ctxOverflowCompacting') : t('compactStart')}
+          </button>
         )}
+      </PopoverSurface>
     </div>
   );
 }
@@ -1814,6 +1946,7 @@ export function AddMenu({
   sessionId,
   disabled = false,
   menuActions,
+  portal = false,
   xagentActive = false,
   xagentSummary,
   onOpenXAgent,
@@ -1837,6 +1970,7 @@ export function AddMenu({
   disabled?: boolean;
   /** 共享求解器给出的菜单归属：`+` 菜单唯一可见性输入。 */
   menuActions: readonly ComposerActionId[];
+  portal?: boolean;
   xagentActive?: boolean;
   xagentSummary?: string;
   onOpenXAgent?: () => void;
@@ -1859,6 +1993,8 @@ export function AddMenu({
   const t = useT();
   const [open, setOpen] = useState(false);
   const [menuView, setMenuView] = useState<'root' | 'accounts' | 'permissions'>('root');
+  const localBtnRef = useRef<HTMLButtonElement>(null);
+  const triggerRef = xagentAnchorRef ?? localBtnRef;
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
@@ -1955,7 +2091,7 @@ export function AddMenu({
     <div className={`relative ${className ?? ''}`}>
       <Tip content={accountSlot.switchingLabel ?? t('addMenu')}>
         <button
-          ref={xagentAnchorRef}
+          ref={triggerRef}
           onClick={() => setOpen(!open)}
           disabled={disabled}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${triggerClass}`}
@@ -1968,6 +2104,7 @@ export function AddMenu({
           onClose={menuView !== 'root' ? () => setMenuView('root') : () => setOpen(false)}
           overlayOnClose={() => setOpen(false)}
           leaving={leaving}
+          anchor={portal ? triggerRef.current : undefined}
         >
           {menuView === 'accounts' ? (
             <ComposerAccountSubmenu
@@ -2065,28 +2202,79 @@ function Dropdown({
    * 不渲染遮罩，改用 取消 按钮 / Esc 关闭。 */
   overlay?: boolean;
 }): JSX.Element {
-  useEscClose(true, onClose);
+  useEscClose(!leaving, onClose);
+  const inWindowScope = useLayerParentScope() === 'window';
+  const roots = useLayerRoots();
+  const windowRoot = inWindowScope && anchor ? roots.window : null;
+  const windowSeqRef = useRef<{ backdrop: number; panel: number }>({ backdrop: 0, panel: 0 });
+  if (windowRoot && windowSeqRef.current.panel === 0) {
+    windowSeqRef.current = {
+      backdrop: nextLayerSeq('window'),
+      panel: nextLayerSeq('window'),
+    };
+  }
+  useLayoutEffect(() => {
+    if (!windowRoot) {
+      windowSeqRef.current = { backdrop: 0, panel: 0 };
+    }
+  }, [windowRoot]);
   // fixed 模式：按锚点按钮 rect 对齐（bottom-9 同款 36px 上移 + 4px 间隙 → bottom = r.top - 4）。
   const anchorStyle = (): React.CSSProperties => {
     const r = anchor?.getBoundingClientRect();
     if (!r) return {};
     const s: React.CSSProperties = { position: 'fixed', bottom: window.innerHeight - r.top + 4 };
-    if (align === 'left') s.left = r.left;
+    if (align === 'left') s.left = Math.max(8, Math.min(r.left, window.innerWidth - 220));
     else s.right = Math.max(8, window.innerWidth - r.right);
     return s;
   };
+  const windowPriority = zPriorityOf('z-40');
+  const windowBackdropZ = windowRoot ? windowPriority * 100000 + windowSeqRef.current.backdrop : undefined;
+  const windowPanelZ = windowRoot ? windowPriority * 100000 + windowSeqRef.current.panel : undefined;
+  const pointerRule: React.CSSProperties | undefined = windowRoot
+    ? { pointerEvents: leaving ? 'none' : 'auto' }
+    : undefined;
+  const backdropStyle: React.CSSProperties | undefined =
+    windowBackdropZ !== undefined
+      ? { zIndex: windowBackdropZ, ...pointerRule }
+      : inWindowScope
+        ? { zIndex: 65 }
+        : undefined;
+  const panelStyle: React.CSSProperties | undefined =
+    anchor || inWindowScope
+      ? {
+          ...(anchor ? anchorStyle() : {}),
+          ...(windowPanelZ !== undefined
+            ? { zIndex: windowPanelZ, ...pointerRule }
+            : inWindowScope
+              ? { zIndex: 70 }
+              : {}),
+        }
+      : undefined;
   const body = (
     <>
       {overlay && (
-        <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={overlayOnClose ?? onClose} />
+        <div
+          style={backdropStyle}
+          className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`}
+          onClick={
+            inWindowScope
+              ? (e) => {
+                  e.stopPropagation();
+                  (overlayOnClose ?? onClose)();
+                }
+              : overlayOnClose ?? onClose
+          }
+        />
       )}
       <div
-        style={anchor ? anchorStyle() : undefined}
+        style={panelStyle}
+        onClick={inWindowScope ? (e) => e.stopPropagation() : undefined}
         className={`z-40 min-w-40 max-w-[calc(100vw-16px)] rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
       >
         {children}
       </div>
     </>
   );
-  return anchor ? createPortal(body, document.body) : body;
+  const portalTarget = windowRoot ?? (typeof document !== 'undefined' ? document.body : null);
+  return anchor && portalTarget ? createPortal(body, portalTarget) : body;
 }

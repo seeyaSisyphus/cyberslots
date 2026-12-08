@@ -39,7 +39,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
     if (pendingAction) return;
     setPendingAction(action);
     // controlGoal 内部已吞错（失败走 announceSystem），不会 reject → finally 必达。
-    void controlGoal(action).finally(() => setPendingAction(null));
+    void controlGoal(action, sessionId).finally(() => setPendingAction(null));
   };
   // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项。
   const busy = useChatStore((s) => {

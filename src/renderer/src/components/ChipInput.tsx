@@ -49,8 +49,10 @@ export interface ChipInputHandle {
   getDraftSnapshot(): ChipDraftSnapshot;
   /** 整体替换为纯文本并把光标移到末尾（斜线命令菜单插入触发词）。 */
   setPlainText(v: string): void;
-  /** 在插入点插入纯文本（打字即聚焦路由用）：先聚焦，字符落到当前/最后光标处。 */
+  /** 在当前光标或记忆落点（无落点则在文末）插入文本，供 shortcuts 打字即聚焦使用。 */
   insertTextAtCaret(s: string): void;
+  /** 将光标恢复到「排除胶囊文本」坐标系下的指定文本偏移并聚焦（跨宿主交接用）。 */
+  restoreCaretAtOffset(offset: number): void;
   /** 光标（实时选区，退化到记忆的最后落点）在「排除胶囊文本」的纯文本坐标系
    *  中的偏移 —— 与父组件 value / getSerializedText 同一坐标系，供「放大输入框」
    *  把落点带过去；框内既无实时选区又无记忆落点 → null。纯读取，不动用户选区。 */
@@ -575,6 +577,59 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       sel?.addRange(range);
       document.execCommand('insertText', false, s);
       emit();
+    },
+    restoreCaretAtOffset: (targetOffset) => {
+      const el = elRef.current;
+      if (!el || disabled) return;
+      let remaining = Math.max(0, targetOffset);
+      let fallback: { node: Node; offset: number } = { node: el, offset: 0 };
+      let hadOutput = false;
+
+      const walk = (parent: Node): { node: Node; offset: number } | null => {
+        const children = Array.from(parent.childNodes);
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i]!;
+          if (child.nodeType === Node.TEXT_NODE) {
+            const len = child.textContent?.length ?? 0;
+            if (remaining <= len) return { node: child, offset: remaining };
+            remaining -= len;
+            if (len > 0) hadOutput = true;
+            fallback = { node: child, offset: len };
+          } else if (child instanceof HTMLElement) {
+            if (child.dataset.chip) {
+              fallback = { node: parent, offset: i + 1 };
+            } else if (child.tagName === 'BR') {
+              if (remaining === 0) return { node: parent, offset: i };
+              remaining = Math.max(0, remaining - 1);
+              hadOutput = true;
+              fallback = { node: parent, offset: i + 1 };
+            } else {
+              if (child.tagName === 'DIV' && hadOutput) {
+                if (remaining === 0) return { node: parent, offset: i };
+                remaining = Math.max(0, remaining - 1);
+              }
+              const hit = walk(child);
+              if (hit) return hit;
+            }
+          }
+        }
+        return null;
+      };
+
+      const pos = walk(el) ?? fallback;
+      const range = document.createRange();
+      try {
+        range.setStart(pos.node, pos.offset);
+      } catch {
+        range.selectNodeContents(el);
+        range.collapse(false);
+      }
+      range.collapse(true);
+      el.focus();
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      lastRange.current = range.cloneRange();
     },
     caretTextOffset: () => {
       const el = elRef.current;

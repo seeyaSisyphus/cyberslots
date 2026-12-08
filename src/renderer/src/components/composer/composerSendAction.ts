@@ -8,6 +8,8 @@ import { showToast } from '../../store/toastStore';
 import type { ChipInputHandle } from '../ChipInput';
 import { annotationAttachmentPaths, type Attachment } from './composerHelpers';
 
+export type ComposerSendOutcome = 'sent' | 'queued' | 'steered' | 'blocked' | 'failed';
+
 export interface ComposerSendContext {
   sessionId: string;
   archived: boolean;
@@ -31,6 +33,7 @@ export interface ComposerSendContext {
   collapseExpanded: () => void;
   xagentDispatch?: XAgentDispatchSpec;
   clearXAgentDraft?: () => void;
+  onSent?: (outcome: ComposerSendOutcome) => void;
   t: (key: MsgKey) => string;
   force?: boolean;
 }
@@ -57,9 +60,21 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     ctx.chipRef.current?.setPlainText('');
     ctx.collapseExpanded();
     if (ctx.inFlight && (ctx.undoing || !ctx.goalLiveEdit)) {
-      void useChatStore.getState().enqueueTo(ctx.sessionId, rawText, paths, undefined, { goal: true });
+      void useChatStore
+        .getState()
+        .enqueueTo(ctx.sessionId, rawText, paths, undefined, { goal: true })
+        .then(
+          (accepted) => ctx.onSent?.(accepted === false ? 'failed' : 'queued'),
+          () => ctx.onSent?.('failed'),
+        );
     } else {
-      void useChatStore.getState().setGoal(rawText, paths);
+      void useChatStore
+        .getState()
+        .setGoalTo(ctx.sessionId, rawText, paths)
+        .then(
+          (outcome) => ctx.onSent?.(outcome),
+          () => ctx.onSent?.('failed'),
+        );
     }
     ctx.chipRef.current?.focus();
     return;
@@ -90,20 +105,29 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     void useChatStore
       .getState()
       .steerLive(ctx.sessionId, fullText, paths, sels, ctx.xagentDispatch)
-      .then((r) => {
-        if (r === 'steered') showToast({ message: ctx.t('injectedIntoRunningTurn') });
-      })
-      .catch(() => undefined);
+      .then(
+        (r) => {
+          if (r === 'steered') showToast({ message: ctx.t('injectedIntoRunningTurn') });
+          ctx.onSent?.(r);
+        },
+        () => ctx.onSent?.('failed'),
+      );
   } else {
     // 统一走 deliverOrQueuePrompt：在途入队；空闲且已有排队项（停止/错误闩锁扣留）按 FIFO 追加并带
     // resumeHeldQueue 推进旧队首，绝不越过既有队列裸发；输入框上方已有 QueuePanel，故静音重复排队 Toast。
-    void useChatStore.getState().deliverOrQueuePrompt(ctx.sessionId, {
-      text: fullText,
-      attachments: paths,
-      selections: sels,
-      xagentDispatch: ctx.xagentDispatch,
-      queuedMessage: false,
-    });
+    void useChatStore
+      .getState()
+      .deliverOrQueuePrompt(ctx.sessionId, {
+        text: fullText,
+        attachments: paths,
+        selections: sels,
+        xagentDispatch: ctx.xagentDispatch,
+        queuedMessage: false,
+      })
+      .then(
+        (outcome) => ctx.onSent?.(outcome),
+        () => ctx.onSent?.('failed'),
+      );
   }
   ctx.clearXAgentDraft?.();
   ctx.chipRef.current?.focus();

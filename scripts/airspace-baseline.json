@@ -2,39 +2,12 @@
   "version": 1,
   "entries": [
     {
-      "signature": "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30",
-      "file": "src/renderer/src/components/Composer.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} />",
-      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in",
       "file": "src/renderer/src/components/Composer.tsx",
       "rule": "A",
       "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
+      "snippet": "<div style={backdropStyle} className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={ inWindowScope ? (e) => { e.stopPropagation(); (overlayOnClose ?? onC…",
       "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface；新增：seed correction: Composer.tsx 的 fixed inset-0 z-30 overlay 透明遮罩实际 5 处（集合式基线漏计 4 处），均为既有债务，非本次新增",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Composer.tsx|B|<> <div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} /> <div style={popupStyle()} className=\"z-40 w-72 #d5fa81642b",
-      "file": "src/renderer/src/components/Composer.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <> <div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} /> <div style={popupStyle()} className=\"z-40 w-72 rounded-2xl border border-line bg-bg-input p-4…",
-      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Composer.tsx|B|body#230d8358dc",
-      "file": "src/renderer/src/components/Composer.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal(body, document.body)",
-      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface。",
       "reviewBy": "2026-11-20"
     },
     {
@@ -44,15 +17,6 @@
       "count": 1,
       "snippet": "<div className=\"fixed inset-0 z-30 cursor-default\" onClick={onClose} />",
       "reason": "输入框选区 chip 菜单的透明 fixed 遮罩；位于会话列内。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-10",
-      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} />",
-      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
       "reviewBy": "2026-11-20"
     },
     {
@@ -205,6 +169,24 @@
         "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in"
       ],
       "reason": "prune Composer.tsx stale baseline count (2 -> 1) after EffortPicker moved to ModelPicker"
+    },
+    {
+      "date": "2026-12-08",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30",
+        "src/renderer/src/components/Composer.tsx|B|<> <div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} /> <div style={popupStyle()} className=\"z-40 w-72 #d5fa81642b",
+        "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-10"
+      ],
+      "reason": "migrate Composer ContextRing to PopoverSurface and lift Dropdown in window scope"
+    },
+    {
+      "date": "2026-12-08",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/Composer.tsx|B|body#230d8358dc"
+      ],
+      "reason": "Composer Dropdown portals into window LayerRoot when mounted"
     }
   ]
 }

@@ -1,0 +1,76 @@
+import { ChevronDown } from 'lucide-react';
+import type { DragEventHandler, ReactNode, RefObject } from 'react';
+
+import { useT } from '../../i18n';
+import { Tip } from '../Tip';
+import type { ComposerHostMode } from './composerHostPolicy';
+
+/**
+ * ComposerEmbeddedShell — 总控台实况网格卡与 Quick Zoom 弹窗共用的嵌入式输入外壳。
+ *
+ * 保持与 ChatView 同源的圆角输入盒、TopRails 与拖拽投递体验，去掉占满全列的
+ * backdrop 与外层大边距，在网格卡内可选展示右上收起按钮以便一键缩回悬浮角标。
+ */
+export function ComposerEmbeddedShell({
+  hostMode,
+  cardRef,
+  slotRef,
+  topRails,
+  onDrop,
+  onDragOver,
+  onCollapse,
+  children,
+}: {
+  hostMode: Exclude<ComposerHostMode, 'chat'>;
+  cardRef: RefObject<HTMLDivElement>;
+  slotRef: RefObject<HTMLDivElement>;
+  topRails: ReactNode;
+  onDrop: DragEventHandler<HTMLDivElement>;
+  onDragOver: DragEventHandler<HTMLDivElement>;
+  onCollapse?: () => void;
+  children: ReactNode;
+}): JSX.Element {
+  const t = useT();
+  const isCard = hostMode === 'mission-card';
+
+  return (
+    <div
+      className={
+        isCard
+          ? 'shrink-0 border-t border-line/60 bg-bg-panel/80 px-2 pb-2 pt-1.5'
+          : 'shrink-0 border-t border-line/70 bg-bg px-4 pb-3 pt-2'
+      }
+      data-composer-embedded={hostMode}
+    >
+      <div ref={cardRef} data-composer-frame="" className="relative mx-auto w-full">
+        {topRails}
+        <div
+          ref={slotRef}
+          data-composer-card=""
+          onDrop={onDrop}
+          onDragOver={onDragOver}
+          className={`group/composer relative flex flex-col border border-line/70 bg-bg-input shadow-sm ${
+            isCard ? 'rounded-2xl' : 'rounded-modal'
+          }`}
+        >
+          {isCard && onCollapse && (
+            <div className="absolute right-2 top-1.5 z-10">
+              <Tip content={t('mcCollapseComposer')}>
+                <button
+                  type="button"
+                  aria-label={t('mcCollapseComposer')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onCollapse}
+                  className="flex h-5 w-5 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <ChevronDown size={13} />
+                </button>
+              </Tip>
+            </div>
+          )}
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}

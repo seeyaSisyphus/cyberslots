@@ -372,7 +372,7 @@ export function GoalDeleteDialog({
       const m = s.sessions.find((x) => x.id === sessionId);
       const stillBusy = m?.status === 'running' || m?.status === 'awaiting' || !!s.sending[sessionId];
       if (alsoStop && stillBusy) await s.cancelSession(sessionId);
-      await s.controlGoal('clear');
+      await s.controlGoal('clear', sessionId);
       setPending(false);
       onClose();
     })();
@@ -521,6 +521,7 @@ export function ComposerSendButton({
         <button
           onClick={onCancel}
           disabled={cancelling}
+          aria-label={cancelling ? t('stopping') : t('stop')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
         >
           {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
