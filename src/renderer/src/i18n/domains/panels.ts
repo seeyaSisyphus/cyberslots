@@ -220,8 +220,8 @@ export const zh = {
   webPopOut: "弹出到独立窗口",
   webPopIn: "回嵌到面板",
   webPopFocus: "激活窗口",
-  webPoppedHint: "页面已弹出到独立窗口，导航仍在面板地址栏操作",
-  webPoppedHintTabs: "页面已弹出到独立窗口（{n} 个标签页），导航仍在面板地址栏操作",
+  webPoppedHint: "页面已弹出到独立窗口，导航请在独立窗口的地址栏操作",
+  webPoppedHintTabs: "页面已弹出到独立窗口（{n} 个标签页），导航请在独立窗口的地址栏操作",
   // 桌面专有面：窗口态浮层盖住 dock 网页时右下角的让位提示（airspace 统一契约）。
   // 移动端无 dock/原生 view 概念，故无此键（契约 206 的登记例外）。
   airspaceHiddenHint: "网页已暂时隐藏 · 关闭后恢复",
@@ -700,8 +700,8 @@ export const en: Record<keyof typeof zh, string> = {
   webPopOut: "Pop out to window",
   webPopIn: "Dock back into panel",
   webPopFocus: "Activate window",
-  webPoppedHint: "Page popped out to a separate window — navigate from the panel address bar",
-  webPoppedHintTabs: "Page popped out to a separate window ({n} tabs) — navigate from the panel address bar",
+  webPoppedHint: "Page popped out to a separate window — navigate from that window's address bar",
+  webPoppedHintTabs: "Page popped out to a separate window ({n} tabs) — navigate from that window's address bar",
   airspaceHiddenHint: "Web page hidden for now · restored when closed",
   webMore: "More",
   webClearDataKeepLogin: "Clear site data (keep login)",
