@@ -48,7 +48,7 @@ import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
-import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
+import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { LiveSession, RenderTarget } from './sessionTypes';
@@ -1084,6 +1084,27 @@ export class SessionLifecycleOpsCoordinator {
     if (!patch) return;
     this.host.persistMetas();
     this.host.forward(sessionId, { type: 'session.meta', patch });
+  }
+
+  /** 批量标记已读：去重后就地应用补丁，有变更时仅落盘一次，再逐条下发 session.meta。 */
+  markReadBatch(sessionIds: readonly string[], opts?: MarkReadOptions): string[] {
+    const patched: Array<{ id: string; patch: MarkReadPatch }> = [];
+    const seen = new Set<string>();
+    for (const id of sessionIds) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const s = this.host.sessions.get(id);
+      if (!s) continue;
+      const patch = applyMarkReadMetaPatch(s.meta, opts);
+      if (!patch) continue;
+      patched.push({ id, patch });
+    }
+    if (patched.length === 0) return [];
+    this.host.persistMetas();
+    for (const { id, patch } of patched) {
+      this.host.forward(id, { type: 'session.meta', patch });
+    }
+    return patched.map((item) => item.id);
   }
 
   setArchived(sessionId: string, archived: boolean): void {

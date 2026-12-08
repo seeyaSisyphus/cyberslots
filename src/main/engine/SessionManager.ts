@@ -2273,6 +2273,10 @@ export class SessionManager implements SessionPort {
     this.lifecycleOpsCoordinator.markRead(sessionId, opts);
   }
 
+  markReadBatch(sessionIds: readonly string[], opts?: MarkReadOptions): string[] {
+    return this.lifecycleOpsCoordinator.markReadBatch(sessionIds, opts);
+  }
+
   /** 归档/还原 — 只改展示态，不碰引擎进程与消息数据（区别于删除）。 */
   setArchived(sessionId: string, archived: boolean): void {
     this.lifecycleOpsCoordinator.setArchived(sessionId, archived);

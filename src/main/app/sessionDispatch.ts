@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { CancelSessionResult, OutboxEnqueueRequest, OutboxMutationResult } from '@shared/ipc';
+import { MAX_MARK_READ_BATCH, type CancelSessionResult, type MarkReadOptions, type OutboxEnqueueRequest, type OutboxMutationResult } from '@shared/ipc';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { extractFileChips } from '@shared/fileChips';
 import {
@@ -27,6 +27,7 @@ import type {
   EngineId,
   EngineSwitchOptions,
   GoalControlAction,
+  NotificationKind,
   PromptDeliveryResult,
   PromptOrigin,
   QueuedMessage,
@@ -44,6 +45,8 @@ import { AppCodedError } from './appResult';
 import type { DomainEventBus } from './domainEventBus';
 
 const SCOPE = 'app.sessionDispatch';
+const COMPLETION_NOTIFICATION_KINDS: readonly NotificationKind[] = ['taskComplete', 'goal', 'cron'];
+export { MAX_MARK_READ_BATCH };
 
 export interface SessionDispatchPort {
   metaOf?(sessionId: string): SessionMeta | undefined;
@@ -114,7 +117,8 @@ export interface SessionDispatchPort {
   forkToEngine?(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<SessionMeta>;
   warmUp(sessionId: string): Promise<void>;
   rename(sessionId: string, title: string): void;
-  markRead?(sessionId: string): void;
+  markRead?(sessionId: string, opts?: MarkReadOptions): void;
+  markReadBatch?(sessionIds: readonly string[], opts?: MarkReadOptions): string[] | void;
   answerPermission?(
     sessionId: string,
     requestId: string,
@@ -138,6 +142,8 @@ export interface SessionDispatchDeps {
   notifications?: {
     markReadForSession(sessionId: string): void;
     markReadForRequest?(sessionId: string, requestId: string): void;
+    markReadForKind?(sessionId: string, kind: NotificationKind): void;
+    markReadForSessionKinds?(sessionIds: readonly string[], kinds: readonly NotificationKind[]): void;
   };
   /** 为新建的永久分支挂载「定时任务去向」rail（经 composition/index 注入，守 D6）。 */
   cronAttachRail?: (meta: SessionMeta, parentId: string) => SessionMeta;
@@ -589,9 +595,63 @@ export class SessionDispatchAppService {
     return this.deps.cronAttachRail ? this.deps.cronAttachRail(meta, sessionId) : meta;
   }
 
-  markRead(sessionId: string): void {
-    this.deps.sessions.markRead?.(sessionId);
+  private clearCompletionNotifications(ids: readonly string[], allowSessionFallback: boolean): void {
+    const notifications = this.deps.notifications;
+    if (!notifications || ids.length === 0) return;
+    if (notifications.markReadForSessionKinds) {
+      notifications.markReadForSessionKinds(ids, COMPLETION_NOTIFICATION_KINDS);
+      return;
+    }
+    if (notifications.markReadForKind) {
+      for (const id of ids) {
+        for (const kind of COMPLETION_NOTIFICATION_KINDS) {
+          notifications.markReadForKind(id, kind);
+        }
+      }
+      return;
+    }
+    if (allowSessionFallback) {
+      for (const id of ids) {
+        notifications.markReadForSession(id);
+      }
+    }
+  }
+
+  markRead(sessionId: string, opts?: MarkReadOptions): void {
+    if (opts !== undefined) this.deps.sessions.markRead?.(sessionId, opts);
+    else this.deps.sessions.markRead?.(sessionId);
+    if (opts?.keepInterrupted) {
+      this.clearCompletionNotifications([sessionId], false);
+      return;
+    }
     this.deps.notifications?.markReadForSession(sessionId);
+  }
+
+  markReadBatch(sessionIds: readonly string[], opts?: MarkReadOptions): string[] {
+    if (!Array.isArray(sessionIds) || sessionIds.length === 0) return [];
+    const unique = [...new Set(sessionIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    if (unique.length === 0) return [];
+    const ids = unique.length > MAX_MARK_READ_BATCH ? unique.slice(0, MAX_MARK_READ_BATCH) : unique;
+    if (unique.length > MAX_MARK_READ_BATCH) {
+      log.warn(SCOPE, 'markReadBatch truncated to cap', { requested: unique.length, max: MAX_MARK_READ_BATCH });
+    }
+    if (this.deps.sessions.markReadBatch) {
+      if (opts !== undefined) this.deps.sessions.markReadBatch(ids, opts);
+      else this.deps.sessions.markReadBatch(ids);
+    } else {
+      for (const id of ids) {
+        if (opts !== undefined) this.deps.sessions.markRead?.(id, opts);
+        else this.deps.sessions.markRead?.(id);
+      }
+    }
+    if (opts?.keepInterrupted) {
+      this.clearCompletionNotifications(ids, false);
+      return ids;
+    }
+    for (const id of ids) {
+      this.deps.notifications?.markReadForSession(id);
+    }
+    return ids;
   }
 
   /**

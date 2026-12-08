@@ -3,13 +3,14 @@
  */
 
 import { BrowserWindow, ipcMain } from 'electron';
-import type { AnswerPermissionRequest, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, MarkReadOptions, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage } from '@shared/types';
 import { exportSessionLogBundle } from '../engine/sessionLogExport';
 import { exportSessionToMarkdown } from '../engine/sessionExport';
 import type { OutboxMoveDirection } from '../outbox';
 import { trustService } from '../trust/trustService';
+import { MAX_MARK_READ_BATCH } from '../app/sessionDispatch';
 import { handleIpc as handle } from '../util/ipcHandle';
 import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
 import type { IpcRegisterContext } from './types';
@@ -201,9 +202,16 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   // 当前对话实例的塔收件箱（只读投影）。同样刻意**不** ensureRuntime：
   // 纯读盘，用户点开收件箱时引擎可能还没起。**绝不标已读**（见 shared/types 的红线）。
   handle(IPC.sessionTowerInbox, (_e, sessionId: string) => sessions.towerInboxFor(sessionId));
-  handle(IPC.sessionMarkRead, (_e, sessionId: string) =>
-    apps.sessionDispatch.markRead(sessionId),
+  handle(IPC.sessionMarkRead, (_e, sessionId: string, opts?: MarkReadOptions) =>
+    opts !== undefined ? apps.sessionDispatch.markRead(sessionId, opts) : apps.sessionDispatch.markRead(sessionId),
   );
+  handle(IPC.sessionMarkReadBatch, (_e, sessionIds: string[], opts?: MarkReadOptions) => {
+    if (!Array.isArray(sessionIds) || sessionIds.length === 0) return [];
+    const bounded = sessionIds.slice(0, MAX_MARK_READ_BATCH * 4);
+    return opts !== undefined
+      ? apps.sessionDispatch.markReadBatch(bounded, opts)
+      : apps.sessionDispatch.markReadBatch(bounded);
+  });
   handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
     // 归档不删任务：级联顺序（会话→定时任务→归档时通知置已读）收口在应用服务层。
     apps.sessionLifecycle.archive(sessionId, archived),

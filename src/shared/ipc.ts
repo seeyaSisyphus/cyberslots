@@ -168,6 +168,7 @@ export const IPC = {
   sessionTowerBranches: 'session:tower-branches',
   sessionTowerInbox: 'session:tower-inbox',
   sessionMarkRead: 'session:mark-read',
+  sessionMarkReadBatch: 'session:mark-read-batch',
   sessionSetArchived: 'session:set-archived',
   sessionSetPinned: 'session:set-pinned',
   sessionSetLocked: 'session:set-locked',
@@ -1893,6 +1894,14 @@ export interface SessionSubagentModelResult {
   sessionPending?: boolean;
 }
 
+/** 标记已读的可选参数：keepInterrupted=true 仅清未读角标，保留 `interrupted` 与 pending question/error 通知。 */
+export interface MarkReadOptions {
+  keepInterrupted?: boolean;
+}
+
+/** 单次 `session:mark-read-batch` IPC 允许处理的最大会话数上限（主进程与渲染层分片共用）。 */
+export const MAX_MARK_READ_BATCH = 500;
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -2067,7 +2076,9 @@ export interface CyberSlotsApi {
    *  **只读、绝不标已读** —— 引擎的已读水位线只由 `TowerInbox` 工具推进；
    *  本程序代读若顺手标已读会绕过 worker 的「未读未清不得 completed」闸门。 */
   sessionTowerInbox(sessionId: string): Promise<TowerInboxView>;
-  sessionMarkRead(sessionId: string): Promise<void>;
+  sessionMarkRead(sessionId: string, opts?: MarkReadOptions): Promise<void>;
+  /** 批量标记会话已读（单次落盘与完成态通知清读；保留 pending question/error 通知），返回本次实际处理的 sessionId 列表。 */
+  sessionMarkReadBatch(sessionIds: string[], opts?: MarkReadOptions): Promise<string[] | void>;
   /** 归档/还原：归档仅从侧栏隐藏，数据与引擎会话全保留（区别于删除）。 */
   sessionSetArchived(sessionId: string, archived: boolean): Promise<void>;
   /** 置顶/取消置顶：置顶到侧栏「置顶对话」分组（纯展示态，不碰引擎进程）。 */

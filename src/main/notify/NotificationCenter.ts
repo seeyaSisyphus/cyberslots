@@ -125,6 +125,21 @@ export class NotificationCenter {
     return this.markMatching((it) => it.sessionId === sessionId && it.kind === kind);
   }
 
+  /** 批量将指定会话集合的指定类型通知置已读（单次遍历、至多一次落盘与推送）。 */
+  markReadForSessionKinds(
+    sessionIds: readonly string[],
+    kinds: readonly NotificationKind[],
+  ): NotificationCenterItem[] {
+    this.ensureLoaded();
+    if (sessionIds.length === 0 || kinds.length === 0) return this.items;
+    const idSet = new Set(sessionIds.filter((id) => id.length > 0));
+    const kindSet = new Set(kinds);
+    if (idSet.size === 0) return this.items;
+    return this.markMatching(
+      (it) => typeof it.sessionId === 'string' && idSet.has(it.sessionId) && kindSet.has(it.kind),
+    );
+  }
+
   /** question 通知按 permission.request id 精确置已读。
    *  旧数据没有 requestId：仅在找不到精确匹配时，清掉同会话无 requestId 的
    *  question 通知作为迁移兜底（不误伤已带 id 的其它待审批卡）。 */

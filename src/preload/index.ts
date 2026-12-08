@@ -196,7 +196,14 @@ const api: CyberSlotsApi = {
   sessionTowerSnapshot: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerSnapshot, sessionId),
   sessionTowerBranches: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerBranches, sessionId),
   sessionTowerInbox: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerInbox, sessionId),
-  sessionMarkRead: (sessionId) => ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
+  sessionMarkRead: (sessionId, opts) =>
+    opts !== undefined
+      ? ipcRenderer.invoke(IPC.sessionMarkRead, sessionId, opts)
+      : ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
+  sessionMarkReadBatch: (sessionIds, opts) =>
+    opts !== undefined
+      ? ipcRenderer.invoke(IPC.sessionMarkReadBatch, sessionIds, opts)
+      : ipcRenderer.invoke(IPC.sessionMarkReadBatch, sessionIds),
   sessionSetArchived: (sessionId, archived) => ipcRenderer.invoke(IPC.sessionSetArchived, sessionId, archived),
   sessionSetPinned: (sessionId, pinned) => ipcRenderer.invoke(IPC.sessionSetPinned, sessionId, pinned),
   sessionSetLocked: (sessionId, locked) => ipcRenderer.invoke(IPC.sessionSetLocked, sessionId, locked),
