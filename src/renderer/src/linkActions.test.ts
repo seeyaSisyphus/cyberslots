@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { useChatStore } from './store/chatStore';
+import { useConfirmStore } from './store/confirmStore';
 import { useToastStore } from './store/toastStore';
-import { reportFileResolutionFailure } from './linkActions';
+import { activateLocalFileLink, activateWebLink, reportFileResolutionFailure } from './linkActions';
 
 describe('linkActions 失败反馈契约', () => {
   const sessionAppendNoteMock = vi.fn().mockResolvedValue(undefined);
@@ -76,5 +78,133 @@ describe('linkActions 失败反馈契约', () => {
     const active = useToastStore.getState().active;
     expect(active?.message).toBe('没有可用的会话，无法打开本地文件');
     expect(sessionAppendNoteMock).not.toHaveBeenCalled();
+  });
+
+  it('K5: urlOpenPreference=ask 仅在用户选择内置浏览器时才回调 onInternalOpen 切入会话', async () => {
+    const webOpen = vi.fn().mockResolvedValue({ ok: true });
+    const openIn = vi.fn().mockResolvedValue(undefined);
+    (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
+      sessionAppendNote: sessionAppendNoteMock,
+      webOpen,
+      openIn,
+    };
+    const workSession = {
+      id: 's-1',
+      engine: 'kimi',
+      title: 's-1',
+      cwd: '/repo',
+      workspaceRoots: ['/repo'],
+      chatMode: 'work',
+      modelId: 'm',
+      permissionMode: 'default',
+      planMode: false,
+      status: 'idle',
+      createdAt: 0,
+      updatedAt: 0,
+      pinned: false,
+    };
+    useChatStore.setState({
+      sessions: [workSession as never],
+      rightPanels: {},
+      webViews: {},
+      settings: { language: 'zh', browser: { urlOpenPreference: 'ask' } } as never,
+    } as never);
+
+    const onInternalOpen = vi.fn();
+    activateWebLink(
+      's-1',
+      'https://example.com/docs',
+      { altKey: false, ctrlKey: false, metaKey: false },
+      { onInternalOpen },
+    );
+    // 三态弹窗未作答前不提前切走页面
+    expect(onInternalOpen).not.toHaveBeenCalled();
+
+    // 选择系统浏览器 -> 不回调 onInternalOpen
+    useConfirmStore.getState().answer('secondary');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onInternalOpen).not.toHaveBeenCalled();
+    expect(openIn).toHaveBeenCalledWith('browser', 'https://example.com/docs');
+
+    // 再点一次选择内置浏览器 -> 回调 onInternalOpen('s-1') 并打开面板
+    activateWebLink(
+      's-1',
+      'https://example.com/docs',
+      { altKey: false, ctrlKey: false, metaKey: false },
+      { onInternalOpen },
+    );
+    useConfirmStore.getState().answer('confirm');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onInternalOpen).toHaveBeenCalledWith('s-1');
+    expect(webOpen).toHaveBeenCalledWith('s-1', 'https://example.com/docs');
+  });
+
+  it('K6: 本地文件按实际打开动作而非单纯 Ctrl 修饰决定是否回调 onInternalOpen', async () => {
+    const openIn = vi.fn().mockResolvedValue(undefined);
+    const fsResolve = vi.fn(async (_sid: string, raw: string) => `/repo/${raw}`);
+    (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
+      sessionAppendNote: sessionAppendNoteMock,
+      openIn,
+      fsResolve,
+      webOpen: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    const workSession = {
+      id: 's-1',
+      engine: 'kimi',
+      title: 's-1',
+      cwd: '/repo',
+      workspaceRoots: ['/repo'],
+      chatMode: 'work',
+      modelId: 'm',
+      permissionMode: 'default',
+      planMode: false,
+      status: 'idle',
+      createdAt: 0,
+      updatedAt: 0,
+      pinned: false,
+    };
+    useChatStore.setState({
+      sessions: [workSession as never],
+      pendingFilePreview: {},
+      settings: { language: 'zh', browser: { urlOpenPreference: 'ask' } } as never,
+    } as never);
+
+    // 1. Ctrl+Click .ts 回落文件预览面板 -> 必须触发 onInternalOpen
+    const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+    const onInternalOpen = vi.fn();
+    activateLocalFileLink(
+      's-1',
+      { path: 'src/index.ts', rawReference: 'src/index.ts' },
+      { altKey: false, ctrlKey: true, metaKey: false },
+      { onInternalOpen },
+    );
+    await tick();
+    expect(onInternalOpen).toHaveBeenCalledWith('s-1');
+
+    // 2. Alt+Click .pdf 走系统浏览器 -> 不应触发 onInternalOpen
+    onInternalOpen.mockClear();
+    activateLocalFileLink(
+      's-1',
+      { path: 'docs/report.pdf', rawReference: 'docs/report.pdf' },
+      { altKey: true, ctrlKey: false, metaKey: false },
+      { onInternalOpen },
+    );
+    await tick();
+    expect(openIn).toHaveBeenCalledWith('browser', '/repo/docs/report.pdf');
+    expect(onInternalOpen).not.toHaveBeenCalled();
+
+    // 3. 工作区外绝对路径普通点击走资源管理器 -> 不应触发 onInternalOpen
+    openIn.mockClear();
+    onInternalOpen.mockClear();
+    activateLocalFileLink(
+      's-1',
+      { path: '/etc/hosts', rawReference: '/etc/hosts' },
+      { altKey: false, ctrlKey: false, metaKey: false },
+      { onInternalOpen },
+    );
+    expect(openIn).toHaveBeenCalledWith('explorer', '/etc/hosts');
+    expect(onInternalOpen).not.toHaveBeenCalled();
   });
 });

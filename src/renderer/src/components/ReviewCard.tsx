@@ -23,6 +23,7 @@ import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
+import { useStreamNavigateToSession } from './stream/StreamFoldContext';
 import { Tip } from './Tip';
 
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
@@ -43,6 +44,7 @@ export function ReviewCard({ msg, sessionId }: { msg: ToolMsg; sessionId: string
   const confirmed = items.filter((f) => f.verdict === 'CONFIRMED').length;
   const plausible = items.length - confirmed;
   const isWork = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.chatMode === 'work');
+  const navigateToSession = useStreamNavigateToSession();
 
   const markdown = useMemo(() => {
     const head = `## ${t('reviewTitle')} — ${t('reviewFindings', { n: items.length })}${findings?.level ? ` (${findings.level})` : ''}`;
@@ -64,6 +66,7 @@ export function ReviewCard({ msg, sessionId }: { msg: ToolMsg; sessionId: string
 
   const openFile = (f: ReviewFinding): void => {
     if (!isWork || msg.status !== 'completed' || isVirtualPath(f.file)) return;
+    navigateToSession?.(sessionId);
     useChatStore.getState().requestChangePreview(sessionId, f.file, f.line);
   };
 

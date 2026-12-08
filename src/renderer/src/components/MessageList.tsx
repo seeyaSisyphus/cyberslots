@@ -86,9 +86,13 @@ function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): st
 function MessageList({
   sessionId,
   messages,
+  fetchTurnCosts = true,
+  disableTranscriptHost = false,
 }: {
   sessionId: string;
   messages: UnifiedMessage[];
+  fetchTurnCosts?: boolean;
+  disableTranscriptHost?: boolean;
 }): JSX.Element {
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   // 启动期已发送（prompt 在途等引擎就绪）也算进行态 — 否则用户发完
@@ -118,6 +122,9 @@ function MessageList({
     version: string;
   }>({ turnEnds: [], requests: [], version: '[]' });
   const { requests: turnCostRequests, version: turnCostVersion } = useMemo(() => {
+    if (!fetchTurnCosts) {
+      return { turnEnds: [] as UnifiedMessage[], requests: [] as TurnUsageCostRequest[], version: '[]' };
+    }
     const turnEnds: UnifiedMessage[] = [];
     for (const m of messages) {
       if (m.kind === 'turn_end') turnEnds.push(m);
@@ -142,13 +149,13 @@ function MessageList({
     const next = { turnEnds, requests, version: JSON.stringify(requests) };
     prevTurnCostRef.current = next;
     return next;
-  }, [messages]);
+  }, [messages, fetchTurnCosts]);
   const userPricing = useChatStore((s) => s.settings?.userPricing);
   const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
   const [turnCosts, setTurnCosts] = useState<Record<string, TurnUsageCost>>({});
   useEffect(() => {
     let alive = true;
-    if (turnCostRequests.length === 0) {
+    if (!fetchTurnCosts || turnCostRequests.length === 0) {
       setTurnCosts({});
       return () => {
         alive = false;
@@ -166,7 +173,7 @@ function MessageList({
     return () => {
       alive = false;
     };
-  }, [sessionId, turnCostVersion, userPricing, pricingExcluded]);
+  }, [sessionId, turnCostVersion, userPricing, pricingExcluded, fetchTurnCosts]);
 
   // 流式热路径：buildStream / 回合折叠 / 结论提取 / 活动判定都是 O(n)
   // 遍历，只在 messages 引用变化（尾替换/边界折叠）时重算；否则每次无关
@@ -277,7 +284,7 @@ function MessageList({
       {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages, { turnActive }) && <ActivityIndicator />}
       {/* 子代理执行过程大窗宿主：挂在**折叠之上**（本层正是折叠的决策者），故卡片被折进
           `Worked for` 后大窗照旧存活 —— 修「subagent 完成后弹窗被自动关掉」。 */}
-      <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />
+      {!disableTranscriptHost && <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />}
     </StreamFoldContext.Provider>
   );
 }

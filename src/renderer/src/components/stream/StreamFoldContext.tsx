@@ -20,3 +20,11 @@ export const StreamFoldContext = createContext<FoldDefaults>(STANDARD_FOLD_DEFAU
 export function useFoldDefaults(): FoldDefaults {
   return useContext(StreamFoldContext);
 }
+
+/** 跨视图会话跳转通道（总控台内点击流内文件/变更/链接时先切入完整会话，避免 RightDock 不可见）。 */
+export const StreamNavigateContext = createContext<((sessionId: string) => void) | undefined>(undefined);
+
+/** 读跨视图会话跳转回调；ChatView 内未提供（返回 undefined）。 */
+export function useStreamNavigateToSession(): ((sessionId: string) => void) | undefined {
+  return useContext(StreamNavigateContext);
+}

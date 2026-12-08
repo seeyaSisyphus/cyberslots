@@ -19,6 +19,7 @@ import { looksLikeFilePath, parseLocalFileHref } from '../../MdLink';
 import { Tip } from '../../Tip';
 import { activateLocalFileLink, requestFilePreviewWithFeedback } from '../../../linkActions';
 import { useT } from '../../../i18n';
+import { useStreamNavigateToSession } from '../StreamFoldContext';
 
 /** react-markdown v9 的 code 渲染分流：围栏块保持默认；
  *  行内代码若像文件路径 → 可点击文件 chip（codex 同款）。
@@ -53,6 +54,7 @@ export function FileChip({
   className?: string;
 }): JSX.Element {
   const t = useT();
+  const navigateToSession = useStreamNavigateToSession();
   const base = path.split(/[\\/]/).pop() ?? path;
   const target = parseLocalFileHref(path);
   // 与聊天链接共用同一份三键说明（浏览器入口按类型裁剪，见 FileLinkTip）。
@@ -62,17 +64,23 @@ export function FileChip({
     <button
       type="button"
       onClick={(e) => {
+        const onInternalOpen = navigateToSession ? (id: string): void => navigateToSession(id) : undefined;
         if (!target) {
-          void requestFilePreviewWithFeedback(sessionId, path);
+          void requestFilePreviewWithFeedback(sessionId, path, undefined, onInternalOpen);
           return;
         }
         e.preventDefault();
-        activateLocalFileLink(sessionId, target, {
-          altKey: e.altKey,
-          ctrlKey: e.ctrlKey,
-          metaKey: e.metaKey,
-          shiftKey: e.shiftKey,
-        });
+        activateLocalFileLink(
+          sessionId,
+          target,
+          {
+            altKey: e.altKey,
+            ctrlKey: e.ctrlKey,
+            metaKey: e.metaKey,
+            shiftKey: e.shiftKey,
+          },
+          onInternalOpen ? { onInternalOpen } : undefined,
+        );
       }}
       className={
         'file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink ' +

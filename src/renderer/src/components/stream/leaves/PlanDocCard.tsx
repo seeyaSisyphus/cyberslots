@@ -58,8 +58,9 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
     Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
   );
   const isSidechat = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.sidechat === true);
-  // 赛马角色会话与 sidechat 分支都没有宿主专属 plan tab（分支消息不在父消息数组内），改开弹窗预览。
-  const noRightPlanDock = isRaceRole || isSidechat;
+  const isActiveHost = useChatStore((s) => s.activeSessionId === sessionId);
+  // 赛马角色会话、sidechat 分支或非激活会话宿主（如总控台）都没有右侧计划面板，改开弹窗预览。
+  const noRightPlanDock = isRaceRole || isSidechat || !isActiveHost;
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
   const [modalOpen, setModalOpen] = useState(false);

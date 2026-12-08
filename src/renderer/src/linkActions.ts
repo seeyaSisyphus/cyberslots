@@ -38,6 +38,11 @@ export interface LinkModifiers {
   shiftKey?: boolean;
 }
 
+export interface ActivateLinkOptions {
+  /** 当链接实际落到应用内视图（内置浏览器或工作区文件预览面板）时回调；外部打开 / 取消不触发。 */
+  onInternalOpen?: (sessionId: string) => void;
+}
+
 function errorDetail(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -55,21 +60,32 @@ function openExternal(sessionId: string | undefined, target: string): void {
   }
   void bridge.openIn('browser', target).catch((err) => report(sessionId, 'fileLinkBrowserOpenFailed', { msg: errorDetail(err) }));
 }
-function openBuiltIn(sessionId: string, url: string, expand = false): void {
+function openBuiltIn(
+  sessionId: string,
+  url: string,
+  expand = false,
+  onInternalOpen?: (sessionId: string) => void,
+): void {
+  onInternalOpen?.(sessionId);
   const store = useChatStore.getState();
   const ret = (expand ? store.webOpenInPanel(sessionId, url, true) : store.webOpenInPanel(sessionId, url)) as unknown;
   if (ret && typeof (ret as Promise<void>).then === 'function') {
     void (ret as Promise<void>).catch((err) => report(sessionId, 'fileLinkBuiltInBrowserFailed', { msg: errorDetail(err) }));
   }
 }
-export function activateWebLink(sessionId: string | undefined, href: string, mods: LinkModifiers): void {
+export function activateWebLink(
+  sessionId: string | undefined,
+  href: string,
+  mods: LinkModifiers,
+  opts?: ActivateLinkOptions,
+): void {
   const targetSessionId = sessionId ?? useChatStore.getState().activeSessionId ?? undefined;
   const openInternal = (): void => {
-    if (targetSessionId) openBuiltIn(targetSessionId, href);
+    if (targetSessionId) openBuiltIn(targetSessionId, href, false, opts?.onInternalOpen);
     else openExternal(targetSessionId, href);
   };
   if (isExpandLinkModifiers(mods)) {
-    if (targetSessionId) openBuiltIn(targetSessionId, href, true);
+    if (targetSessionId) openBuiltIn(targetSessionId, href, true, opts?.onInternalOpen);
     else openExternal(targetSessionId, href);
     return;
   }
@@ -112,7 +128,12 @@ export function activateWebLink(sessionId: string | undefined, href: string, mod
     else if (choice === 'secondary') openExternal(targetSessionId, href);
   });
 }
-export async function requestFilePreviewWithFeedback(sessionId: string | undefined, rawPath: string, line?: number): Promise<SessionFileResolution> {
+export async function requestFilePreviewWithFeedback(
+  sessionId: string | undefined,
+  rawPath: string,
+  line?: number,
+  onInternalOpen?: (sessionId: string) => void,
+): Promise<SessionFileResolution> {
   const startMeta = sessionId ? useChatStore.getState().sessions.find((m) => m.id === sessionId) : undefined;
   const result = await useChatStore.getState().requestFilePreview(sessionId ?? '', rawPath, line);
   if (!result || typeof result !== 'object' || !('ok' in result)) {
@@ -123,10 +144,18 @@ export async function requestFilePreviewWithFeedback(sessionId: string | undefin
       return result;
     }
     reportFileResolutionFailure(sessionId, result);
+    return result;
   }
+  const targetSessionId = sessionId ?? useChatStore.getState().activeSessionId ?? undefined;
+  if (targetSessionId) onInternalOpen?.(targetSessionId);
   return result;
 }
-export function activateLocalFileLink(sessionId: string | undefined, input: LocalLinkTarget, mods: LinkModifiers): void {
+export function activateLocalFileLink(
+  sessionId: string | undefined,
+  input: LocalLinkTarget,
+  mods: LinkModifiers,
+  opts?: ActivateLinkOptions,
+): void {
   const target = input;
   const targetSessionId = sessionId ?? useChatStore.getState().activeSessionId ?? undefined;
   const meta = targetSessionId ? useChatStore.getState().sessions.find((m) => m.id === targetSessionId) : undefined;
@@ -161,7 +190,7 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
       return;
     }
     // 后缀（`#fragment` / `?query`）原样接回 URL：`index.html#install` 打开后直接落到锚点。
-    if (mode === 'internal') openBuiltIn(targetSessionId, fileUrlFromPath(result.path, target.suffix));
+    if (mode === 'internal') openBuiltIn(targetSessionId, fileUrlFromPath(result.path, target.suffix), false, opts?.onInternalOpen);
     else openExternal(targetSessionId, result.path);
   };
   // 浏览器入口闸门：只有浏览器能当文档渲染的类型才消耗修饰键，其余按普通点击分流。
@@ -184,7 +213,7 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
     report(undefined, 'fileLinkNoSession');
     return;
   }
-  void requestFilePreviewWithFeedback(targetSessionId, target.path, target.line);
+  void requestFilePreviewWithFeedback(targetSessionId, target.path, target.line, opts?.onInternalOpen);
 }
 
 
