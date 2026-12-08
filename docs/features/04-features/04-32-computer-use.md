@@ -312,3 +312,82 @@
 **不改的边界**：120s 审批硬超时、auto/yolo 直通、plan 期间照旧审批、锁屏硬拒、`ApprovalBroker` 的 pending 生命周期与手机端 `approval.list` 对账全部原样；本轮只补「审批卡在桌面端可见」与「引擎侧超时不抢在宿主之前」。
 
 **验证与待实测**：`npm run typecheck` 四段（node / web tsc 本体 / mobile / tests）exit 0（`typecheck:web` 链上 `baseline-ratchet` 因他会话新增 `scripts/repo-pii-baseline.json` 未登记而失败，其余守卫全通过）；涉改 6 文件 `oxlint` 0/0；定向 `npx vitest run` **30 文件 / 822 例全绿**（`sessionEventRouter.errorIsolation.test.ts` 覆盖因果排空顺序、通知前置去重、`ops` 落库与 `permission.resolved` 原位结清、契约 583 的 `resync` 剥离；`piMcp.test.ts` 校验分档 `timeout`；`turnFold.test.ts` 覆盖已作答审批不造虚假在途）；按契约 417 **未跑全量**。**待用户实测**：`pi` 会话保持 `default` 档触发 `activate` / `click` → 桌面底部即时出卡（窗口失焦且开启 question 通知时同弹通知）→ 等 70–90s 再点「允许」不应再出现 60s 超时，工具正常完成并收卡；回合收尾后流尾无残留 `Working…`。
+
+## 2026-12-08 后台模式三平台能力补齐（macOS `CGEventPostToPid` 定向投递 · Windows 后台投递契约修正 · Linux X11 审批前诚实拒绝）
+
+> 用户先问「CyberSlots 的 computer use 在不抢焦点层面现在做到什么程度了？默认模式就改成后台模式？」，再拍板「把该做的优化做好，默认模式不改」。默认仍为 `settings.computerUseMode = 'foreground'`（`src/main/config/settings.ts` 未改动）；后台模式仍需用户在设置页显式切换、新会话生效。
+
+### 判据（功能设计遗漏 3 处 + 纯代码 bug 4 处）
+
+- **遗漏 ⓐ：后台模式只按 Windows 规划**。2026-08-23 落地时能力面 = 「UIA 模式 + `PostMessage` 投递」，macOS 因此被整段前置拒绝（滚动 / 组合键 / 双击 / 右键 / handle 坐标一律报错）。而 macOS 的 `CGEventPostToPid` 本可把同一批动作定向投递到目标进程（不改系统鼠标位置、不需要前台），属「只规划了一个平台的后台实现」的功能设计遗漏。
+- **遗漏 ⓑ：`launch` 未规划后台语义**。原实现三平台都是「照常启动」，后台模式下仍会把目标应用拉到前台。
+- **遗漏 ⓒ：审批卡预览与写后验证未规划后台窗口场景**。预览只复用「主屏截图」，后台 handle 动作会展示被遮挡后的用户前台画面；写后 diff 只比对「上一帧」，切窗口 / 屏↔窗切换时会拿旧目标样本互比，产出误导性百分比。
+- **纯代码 bug 4 处**（登记 `BP-COMPUTER-004`）：`ClickBg` 命中 `InvokePattern` 却没调用 `Invoke()` 直接回假成功；`ResolveWindowPoint` 把屏幕坐标喂给只吃父窗口客户区坐标的 `ChildWindowFromPointEx`；`PostClick` 双击多发一拍单击；`HotkeyBg` 修饰键用 `PostKey`（down+up 一起发）在主键之前就抬起。
+
+### 三平台能力矩阵（`computerUseMode = 'background'`）
+
+| 能力 | Windows（`DesktopSidecar.cs`） | macOS（`DesktopSidecar.js`） | Linux X11（`DesktopSidecar.py`） |
+|---|---|---|---|
+| `screenshot(handle)` | `PrintWindow(PW_RENDERFULLCONTENT)`，被遮挡可截、最小化不可 | `screencapture -l`（需屏幕录制权限） | ImageMagick `import -window`（需合成器） |
+| `activate(bg)` | 仅 `SW_SHOWNOACTIVATE` 恢复最小化，不改 z 序 | 仅写 `AXMinimized=false` | `xdotool windowmap`（部分 WM 仍可能提焦） |
+| `click(id)` 单击 | 共用 `TryUiaClickPattern`（Invoke→Toggle→SelectionItem→ExpandCollapse），落空 `PostMessage` | AX `AXPress`/`AXConfirm`/`AXOpen`，落空 `CGEventPostToPid` | AT-SPI `Action`（press/click/activate/toggle） |
+| `double_click` / `right_click` | `PostMessage`（`WM_LBUTTONDBLCLK` / `WM_CONTEXTMENU`） | `CGEventPostToPid` | **审批前拒绝** |
+| `handle + x,y` 点击 / 输入 | `PostMessage` 到最深子窗口 | `CGEventPostToPid`（带目标窗口字段） | **审批前拒绝** |
+| `type` | `ValuePattern.SetValue` → `WM_SETTEXT` → `WM_CHAR` | `AXSelectedText` → 点击 + `CGEventPostToPid` Unicode 键入 | AT-SPI `EditableText.setTextContents` |
+| `scroll` | `ScrollPattern.ScrollVertical` → `WM_MOUSEWHEEL` | `CGEvent` 滚轮 + `CGEventSetLocation` + 定向投递 | **审批前拒绝** |
+| `hotkey` | `WM_KEYDOWN`/`WM_KEYUP` 投递到目标窗口 | `CGEventPostToPid` 键盘事件 | **审批前拒绝** |
+| `launch(bg)` | `ShellExecuteEx` + `SW_SHOWNOACTIVATE` | `/usr/bin/open -g` | 无专用路径（按 WM 行为） |
+
+### macOS：进程定向投递（`resources/computer-sidecar/DesktopSidecar.js`）
+
+- **绑定层**：`ObjC.bindFunction` 补 `CGEventPostToPid` / `CGEventSetLocation`；`CGEventSourceCreate` 签名由 `uint32` 改 `int32`（隔离事件源 `kCGEventSourceStatePrivate = -1` 是负数，按无符号声明会取不到），常量按固定枚举值内联（JXA 不保证有命名常量）。
+- **元素归属**：`getTree` 的 `_idMap` 由「裸 AX 节点」升级为 `{ node, pid, windowHandle, title }` —— 按 pid 取 `CGWindowListCopyWindowInfo`，用几何 ±4px + 标题匹配出窗口号；`resolveEntry` 兼容旧形状（缺归属时 `pid=0`，后台动作直接报「无所属进程」而不是误投到前台）。
+- **动作面**：后台 `click` / `double_click` / `right_click` / `type` / `scroll` / `hotkey` 全量支持 `id` 与 `handle + wx,wy`；语义级优先（AX 动作、`AXSelectedText` 插入），落空走 `CGEventPostToPid` 并打 `kCGMouseEventWindowUnderMousePointer(91)` / `...ThatCanHandleThisEvent(92)` 与 `kCGEventTargetUnixProcessID(41)`。**全程不调用 `CGEventPost(kCGHIDEventTap)`、不移动系统鼠标、不覆写剪贴板**。
+- **后台启动**：`launch` 在 `bg:true` 时给 `.app` 追加 `open -g`（不激活启动）。
+
+### Windows：后台投递契约修正与增强（`resources/computer-sidecar/DesktopSidecar.cs`）
+
+- **共用语义级点击**：抽 `TryUiaClickPattern`（`Invoke → Toggle → SelectionItem → ExpandCollapse`，逐模式 try/catch），前台 `Click` 与后台 `ClickBg` 共用同一真源 —— 顺手让默认前台模式点复选框 / 列表项 / 折叠项也走无焦点语义触发（前台坐标点击仍是兜底）。
+- **客户区坐标下钻**：`ResolveWindowPoint` 循环内改传父窗口客户区坐标（`ChildWindowFromPointEx` 的契约是父客户区坐标，不是屏幕坐标），加 `CWP_SKIPTRANSPARENT` 与 32 层上限。
+- **双击序列**：`PostClick` 严格 `DOWN → UP → DBLCLK → UP` 后返回，不再多发前置单击。
+- **后台快捷键**：`HotkeyBg` 修饰键改 `PostKeyDown`，主键按重复次数 `PostKey`，再逆序 `PostKeyUp`。
+- **后台滚轮**：`id` 路径优先 `ScrollPattern.ScrollVertical`（`delta` 按 120/格换算 1–10 步 `SmallIncrement`/`SmallDecrement`，`delta=0` 直接 no-op），落空回退 `WM_MOUSEWHEEL`，`lParam` 取元素中心（或 handle 客户端点经 `ClientToScreen` 换算）的屏幕坐标，不再写死窗口左上角。
+- **后台启动**：`launch` 的 `bg:true` 走 `ShellExecuteEx`（`SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI` + `SW_SHOWNOACTIVATE`），经 `GetProcessId` 回传 `pid` 后 `CloseHandle` 收尾。
+
+### 主进程：平台矩阵前置预检与窗口感知（`src/main/computer/ComputerService.ts`）
+
+- **`bgUnsupportedReason`（原 `darwinBgUnsupportedReason`）只对 Linux X11 生效**：`scroll` / `hotkey` / `double_click` / `right_click` / 无 `id` 的 `click`·`type` 在**审批之前**直接回可读错误 —— 不再让用户点完「允许」才在侧车必然失败；macOS 不再前置拒绝，全部动作直达侧车。
+- **`runLaunch` 后台透传 `bg:true`**（前台路径不带），由各侧车按平台决定无激活启动方式。
+- **`verifyScreenChange` 增 `lastVerifyTarget`**（`win:<handle>` / `screen`）：只有同一目标才比对上一帧，切窗口或屏↔窗切换时首帧只记基线。
+- **`buildPreview` 窗口感知**：带 `handle` 的后台动作优先复用**匹配该 handle** 的最近窗口截图（15s 窗口，主屏仍为 1.5s），否则才现抓主屏 —— 审批卡不再展示被遮挡后的用户前台画面。
+
+### schema 与文案（`src/main/computer/policy.ts` / `src/renderer/src/i18n/domains/settings.ts`）
+
+- 前台 `activate` / `click` / `type` 描述改为「tree 元素 id 可无焦点触发时不必先 activate」（不再一律引导「写动作前先 activate」）。
+- 后台变体：`scroll` schema 补 `id` 且 `required: ['delta']`（`handle` 坐标不再必填），`hotkey` 补 `cmd+a` 示例，`launch` 声明「后台尽量不激活启动（`SW_SHOWNOACTIVATE` / `open -g`）」；描述压缩以满足契约 621 的内置 MCP 体积预算。
+- 设置页 `computerUseModeBgHint` 中英改为三平台矩阵口径：Windows / macOS 支持 `screenshot(handle)` 后的窗口坐标点击 / 输入 / 滚轮 / 快捷键，Linux X11 后台仅元素 id 与单窗截图。
+
+### Linux 侧车顺带收口
+
+- `_try_atspi_action` 候选动作补 `toggle`：前后台点击切换类控件（复选框 / 开关）优先走 AT-SPI 语义动作，不再落到 `xdotool` 坐标点击。
+
+### 已知限制
+
+- Windows：Electron/Chromium 目标仍可能忽略 `PostMessage`（引导 `launch cdp:true` 切 browser 工具集）；`PrintWindow` 对 DirectX/UWP/GPU 直出窗口可能灰图（回执带 `blank` 告警）；`bg hotkey` 修饰键组合在部分应用上仍读不到 `GetKeyState` 状态。
+- macOS：后台定向投递依赖辅助功能权限（`AXIsProcessTrusted`），窗口截图依赖屏幕录制权限；`AXSelectedText` 不可写且元素无归属进程时回「请用前台模式」。
+- Linux X11：后台无可靠的坐标 / 滚轮 / 热键投递机制，`XSendEvent` 合成事件被 GTK/Qt 普遍忽略 —— 诚实前置拒绝，不静默回退前台注入。
+
+### 文件
+
+- `resources/computer-sidecar/DesktopSidecar.js` — `CGEventPostToPid` / `CGEventSetLocation` 绑定、隔离事件源、`_idMap` 归属、后台全动作定向投递、`open -g`
+- `resources/computer-sidecar/DesktopSidecar.cs` — `TryUiaClickPattern`、客户区坐标下钻、双击序列、`HotkeyBg` 修饰键、`ScrollPattern`、`ShellExecuteEx` 后台启动
+- `resources/computer-sidecar/DesktopSidecar.py` — AT-SPI `toggle` 候选动作
+- `src/main/computer/ComputerService.ts` — `bgUnsupportedReason`、`runLaunch` 后台透传、`lastVerifyTarget`、`buildPreview` 窗口复用
+- `src/main/computer/policy.ts` — 前台无焦点引导 + 后台 schema / 描述
+- `src/renderer/src/i18n/domains/settings.ts` — `computerUseModeBgHint` 中英
+
+### 验证与待实测
+
+- 定向 `npx vitest run src/main/computer/ src/main/engine/builtinMcpBudget.test.ts test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **9 文件 / 183 例通过 + 1 跳过**（跳过项为 darwin-only `osascript` 冒烟）；新增锚点：`DesktopSidecar.test.ts` 的 Windows 后台关键路径结构守卫、Linux AT-SPI `toggle` 行为、macOS `vm` 沙箱行为（12 组后台动作全走 `CGEventPostToPid` / AX / `open -g`，零全局 `CGEventPost`、零剪贴板、零 `AXValue` 覆写），`ComputerService.test.ts` 的三平台后台路由 / Linux 审批前硬拒 / `launch bg` / 跨窗口 verify / 审批预览窗口复用。
+- `npm run typecheck:node` / `typecheck:tests` / `typecheck:web`（含全链静态门禁）exit 0；`arch-budget-guard` OK；涉改 6 个 TS 文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+- **待用户实测**：Windows 被遮挡且不在屏幕左上角的窗口 `tree` + `click(id)` 不再假成功、后台滚轮落在元素上、`launch` 不抢焦点；macOS 授予辅助功能 + 屏幕录制后后台点击 / 输入 / 滚轮 / 快捷键全程不移动系统鼠标；Linux X11 后台不支持的动作在审批前即报错。

@@ -592,25 +592,18 @@ internal static class DesktopSidecar
         outside = client.X < 0 || client.Y < 0 || client.X >= Math.Max(1, cw) || client.Y >= Math.Max(1, ch);
         child = top;
         if (outside) return;
-        // 下钻：屏幕坐标 → 子窗口客户坐标，直到无更深子窗口
-        POINT screen = new POINT { X = client.X + origin.X, Y = client.Y + origin.Y };
-        for (;;)
+        // 下钻：ChildWindowFromPointEx 要求父窗口客户区坐标（严禁传屏幕坐标）。
+        POINT cur = client;
+        for (int depth = 0; depth < 32; depth++)
         {
-            IntPtr next = ChildWindowFromPointEx(child, screen, CWP_SKIPINVISIBLE);
+            IntPtr next = ChildWindowFromPointEx(child, cur, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
             if (next == IntPtr.Zero || next == child) break;
-            // screen 点换算成 next 的客户坐标，继续下钻
-            POINT local = screen;
-            if (!ScreenToClient(next, ref local)) break;
+            POINT pt = cur;
+            if (!ClientToScreen(child, ref pt) || !ScreenToClient(next, ref pt)) break;
             child = next;
-            // 用 local 的屏幕等价点继续找更深的子窗口
-            POINT back = local;
-            ClientToScreen(child, ref back);
-            screen = back;
+            cur = pt;
         }
-        // 最终坐标 = screen 相对 child 客户区原点
-        POINT fin = screen;
-        ScreenToClient(child, ref fin);
-        client = fin;
+        client = cur;
     }
 
     /// <summary>坐标点是否在窗口客户区内（bg 坐标动作前置校验）。</summary>
@@ -639,19 +632,17 @@ internal static class DesktopSidecar
             PostMessage(hwnd, WM_CONTEXTMENU, hwnd, lParamScreen);
             return;
         }
-        for (int i = 0; i < count; i++)
+        if (count >= 2)
         {
-            if (count > 1 && i == 1)
-            {
-                PostMessage(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lParam);
-                PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
-                PostMessage(hwnd, WM_LBUTTONDBLCLK, (IntPtr)MK_LBUTTON, lParam);
-                PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
-                break; // 双击序列一次完成
-            }
+            // 标准 Win32 双击序列：DOWN → UP → DBLCLK → UP（不多发前置单击）。
             PostMessage(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lParam);
             PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+            PostMessage(hwnd, WM_LBUTTONDBLCLK, (IntPtr)MK_LBUTTON, lParam);
+            PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+            return;
         }
+        PostMessage(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lParam);
+        PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
     }
 
     /// <summary>后台键击：WM_KEYDOWN/UP PostMessage 投递到目标窗口。
@@ -676,6 +667,42 @@ internal static class DesktopSidecar
 
     // ------------------------------------------------------------ click 族
 
+    /// <summary>语义级 UIA 单击级联（Invoke → Toggle → SelectionItem → ExpandCollapse）：
+    /// 不移动鼠标、不抢焦点，前后台共用同一真源。</summary>
+    private static string TryUiaClickPattern(AutomationElement el, int id, string prefix)
+    {
+        try
+        {
+            var inv = el.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+            if (inv != null) { inv.Invoke(); return prefix + "invoked id=" + id; }
+        }
+        catch { /* 逐模式尝试 */ }
+        try
+        {
+            var tog = el.GetCurrentPattern(TogglePattern.Pattern) as TogglePattern;
+            if (tog != null) { tog.Toggle(); return prefix + "toggled id=" + id; }
+        }
+        catch { /* 逐模式尝试 */ }
+        try
+        {
+            var sel = el.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+            if (sel != null) { sel.Select(); return prefix + "selected id=" + id; }
+        }
+        catch { /* 逐模式尝试 */ }
+        try
+        {
+            var exp = el.GetCurrentPattern(ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+            if (exp != null)
+            {
+                var st = exp.Current.ExpandCollapseState;
+                if (st == ExpandCollapseState.Collapsed) { exp.Expand(); return prefix + "expanded id=" + id; }
+                if (st == ExpandCollapseState.Expanded) { exp.Collapse(); return prefix + "collapsed id=" + id; }
+            }
+        }
+        catch { /* 逐模式尝试 */ }
+        return null;
+    }
+
     private static object Click(Dictionary<string, object> p, int count, bool right)
     {
         int? id = GetIntOpt(p, "id");
@@ -685,15 +712,11 @@ internal static class DesktopSidecar
         if (id.HasValue)
         {
             var el = ResolveElement(id.Value);
-            // 左键单击优先 InvokePattern：不走坐标、不移动鼠标、不抢焦点。
+            // 左键单击优先 UIA 语义级联：不走坐标、不移动鼠标、不抢焦点。
             if (!right && count == 1)
             {
-                try
-                {
-                    var inv = el.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
-                    if (inv != null) { inv.Invoke(); return "invoked id=" + id.Value; }
-                }
-                catch { /* Invoke 失败回退坐标点击 */ }
+                string uiaReceipt = TryUiaClickPattern(el, id.Value, string.Empty);
+                if (uiaReceipt != null) return uiaReceipt;
             }
             Rect r = el.Current.BoundingRectangle;
             if (r.IsEmpty || r.Width < 1 || r.Height < 1) throw new Exception("元素无可见区域（id=" + id.Value + "）");
@@ -721,35 +744,8 @@ internal static class DesktopSidecar
             // 左键单击：UIA 模式级联（比 PostMessage 可靠——语义级触发）。
             if (!right && count == 1)
             {
-                try
-                {
-                    var inv = el.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
-                    if (inv != null) return "bg invoked id=" + id.Value;
-                }
-                catch { /* 逐模式尝试 */ }
-                try
-                {
-                    var tog = el.GetCurrentPattern(TogglePattern.Pattern) as TogglePattern;
-                    if (tog != null) { tog.Toggle(); return "bg toggled id=" + id.Value; }
-                }
-                catch { /* 逐模式尝试 */ }
-                try
-                {
-                    var sel = el.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
-                    if (sel != null) { sel.Select(); return "bg selected id=" + id.Value; }
-                }
-                catch { /* 逐模式尝试 */ }
-                try
-                {
-                    var exp = el.GetCurrentPattern(ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
-                    if (exp != null)
-                    {
-                        var st = exp.Current.ExpandCollapseState;
-                        if (st == ExpandCollapseState.Collapsed) { exp.Expand(); return "bg expanded id=" + id.Value; }
-                        if (st == ExpandCollapseState.Expanded) { exp.Collapse(); return "bg collapsed id=" + id.Value; }
-                    }
-                }
-                catch { /* 逐模式尝试 */ }
+                string uiaReceipt = TryUiaClickPattern(el, id.Value, "bg ");
+                if (uiaReceipt != null) return uiaReceipt;
             }
             // 级联不支持（或右键/双击）→ 元素中心点投递到元素 hwnd。
             Rect r = el.Current.BoundingRectangle;
@@ -924,30 +920,55 @@ internal static class DesktopSidecar
         int delta = GetInt(p, "delta");
         if (GetBool(p, "bg", false))
         {
+            if (delta == 0) return "bg scroll delta=0 (no-op)";
             IntPtr hwnd;
+            POINT screenPt;
             int? id = GetIntOpt(p, "id");
             if (id.HasValue)
             {
                 var el = ResolveElement(id.Value);
+                // 优先 UIA ScrollPattern：语义级后台滚动，不依赖窗口坐标。
+                try
+                {
+                    var sp = el.GetCurrentPattern(ScrollPattern.Pattern) as ScrollPattern;
+                    if (sp != null && sp.Current.VerticallyScrollable)
+                    {
+                        int steps = Math.Max(1, Math.Min(10, (int)Math.Round(Math.Abs((double)delta) / 120.0)));
+                        ScrollAmount amt = delta > 0 ? ScrollAmount.SmallDecrement : ScrollAmount.SmallIncrement;
+                        for (int s = 0; s < steps; s++) sp.ScrollVertical(amt);
+                        return "bg scrolled id=" + id.Value + " delta=" + delta;
+                    }
+                }
+                catch { /* ScrollPattern 不可用 → 回退 WM_MOUSEWHEEL */ }
                 hwnd = ElementHwnd(el, id.Value);
                 if (hwnd == IntPtr.Zero) throw new Exception("后台模式：元素 " + id.Value + " 无所属窗口，无法投递消息");
+                Rect r = el.Current.BoundingRectangle;
+                if (!r.IsEmpty && r.Width >= 1 && r.Height >= 1)
+                {
+                    screenPt = new POINT { X = (int)(r.X + r.Width / 2), Y = (int)(r.Y + r.Height / 2) };
+                }
+                else
+                {
+                    screenPt = new POINT { X = 0, Y = 0 };
+                    ClientToScreen(hwnd, ref screenPt);
+                }
             }
             else
             {
                 int? handle = GetIntOpt(p, "handle");
-                if (!handle.HasValue) throw new Exception("后台模式：scroll 需要 handle+wx,wy（screenshot(handle) 先取图）");
+                if (!handle.HasValue) throw new Exception("后台模式：scroll 需要 id 或 handle+wx,wy（screenshot(handle) 先取图）");
                 IntPtr child;
                 POINT client;
                 bool outside;
                 ResolveWindowPoint(handle.Value, GetInt(p, "wx"), GetInt(p, "wy"), out child, out client, out outside);
                 if (outside) throw new Exception("坐标在窗口客户区外");
                 hwnd = child;
+                screenPt = client;
+                ClientToScreen(hwnd, ref screenPt);
             }
-            // WM_MOUSEWHEEL：wParam 高字 = delta，lParam = 屏幕坐标。
-            POINT origin = new POINT { X = 0, Y = 0 };
-            ClientToScreen(hwnd, ref origin);
+            // WM_MOUSEWHEEL：wParam 高字 = delta，lParam = 目标点屏幕坐标。
             IntPtr wParam = (IntPtr)(((delta & 0xFFFF) << 16));
-            IntPtr lParam = (IntPtr)((origin.Y << 16) | (origin.X & 0xFFFF));
+            IntPtr lParam = (IntPtr)((screenPt.Y << 16) | (screenPt.X & 0xFFFF));
             PostMessage(hwnd, WM_MOUSEWHEEL, wParam, lParam);
             return "bg posted wheel delta=" + delta + " → " + Quote(WindowTitleOf(hwnd));
         }
@@ -1030,10 +1051,10 @@ internal static class DesktopSidecar
 
         foreach (KeyStroke st in strokes)
         {
-            if (st.Ctrl) PostKey(hwnd, VK_LCONTROL);
-            if (st.Alt) PostKey(hwnd, VK_LMENU);
-            if (st.Shift) PostKey(hwnd, VK_LSHIFT);
-            if (st.Win) PostKey(hwnd, VK_LWIN);
+            if (st.Ctrl) PostKeyDown(hwnd, VK_LCONTROL);
+            if (st.Alt) PostKeyDown(hwnd, VK_LMENU);
+            if (st.Shift) PostKeyDown(hwnd, VK_LSHIFT);
+            if (st.Win) PostKeyDown(hwnd, VK_LWIN);
             for (int n = 0; n < st.Count; n++) PostKey(hwnd, st.Vk);
             if (st.Win) PostKeyUp(hwnd, VK_LWIN);
             if (st.Shift) PostKeyUp(hwnd, VK_LSHIFT);
@@ -1642,13 +1663,41 @@ internal static class DesktopSidecar
         }
         else throw new Exception("launch 需要 name / path / command 参数之一");
 
-        var psi = new ProcessStartInfo { FileName = file, Arguments = args, UseShellExecute = true };
-        Process proc = Process.Start(psi);
+        bool bg = GetBool(p, "bg", false);
         var result = new Dictionary<string, object>
         {
             { "ok", true },
             { "resolvedPath", resolved },
         };
+        if (bg)
+        {
+            // 后台启动：ShellExecuteEx + SW_SHOWNOACTIVATE 尽量避免拉起窗口抢占前台焦点。
+            var sei = new SHELLEXECUTEINFO
+            {
+                cbSize = Marshal.SizeOf(typeof(SHELLEXECUTEINFO)),
+                fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+                lpFile = file,
+                lpParameters = args,
+                nShow = SW_SHOWNOACTIVATE,
+            };
+            if (!ShellExecuteEx(ref sei))
+                throw new Exception("launch（后台）启动失败：Win32 error " + Marshal.GetLastWin32Error());
+            if (sei.hProcess != IntPtr.Zero)
+            {
+                try
+                {
+                    uint bgPid = GetProcessId(sei.hProcess);
+                    if (bgPid != 0) result["pid"] = (int)bgPid;
+                }
+                finally
+                {
+                    CloseHandle(sei.hProcess);
+                }
+            }
+            return result;
+        }
+        var psi = new ProcessStartInfo { FileName = file, Arguments = args, UseShellExecute = true };
+        Process proc = Process.Start(psi);
         if (proc != null)
         {
             try { result["pid"] = proc.Id; } catch { /* 进程已退出则拿不到 pid */ }
@@ -1859,6 +1908,36 @@ internal static class DesktopSidecar
     private const int MK_LBUTTON = 0x0001;
     private const uint KC_UP = 0x40000000;
     private const uint CWP_SKIPINVISIBLE = 0x0001;
+    private const uint CWP_SKIPTRANSPARENT = 0x0004;
+    private const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
+    private const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHELLEXECUTEINFO
+    {
+        public int cbSize;
+        public uint fMask;
+        public IntPtr hwnd;
+        public string lpVerb;
+        public string lpFile;
+        public string lpParameters;
+        public string lpDirectory;
+        public int nShow;
+        public IntPtr hInstApp;
+        public IntPtr lpIDList;
+        public string lpClass;
+        public IntPtr hkeyClass;
+        public uint dwHotKey;
+        public IntPtr hIconOrMonitor;
+        public IntPtr hProcess;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO lpExecInfo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetProcessId(IntPtr hProcess);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SendMessageTimeout(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam, int fuFlags, int uTimeout, out IntPtr lpdwResult);
