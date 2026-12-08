@@ -5,14 +5,16 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import {
   INLINE_DEFERRED_TRANSCRIPT_REF,
   OFFLOAD_TRANSCRIPT_MIN_BYTES,
   copyTranscriptSidecars,
+  guardUnoffloadedLargeFields,
   hasOffloadableTranscript,
+  inspectUnoffloadedLargeFields,
   hydrateMessagesTranscriptsAsync,
   hydrateMessagesTranscriptsSync,
   isSafeSessionId,
@@ -34,6 +36,7 @@ function mkDir(): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
@@ -203,6 +206,41 @@ describe('transcriptSidecar', () => {
     withStaleRef.content!.progress!.transcriptRef = badRef;
     const projected = projectMessagesForDesktop([withStaleRef])[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
     expect(projected.content?.progress?.transcriptRef).toBe(INLINE_DEFERRED_TRANSCRIPT_REF);
+  });
+});
+
+describe('unoffloaded large field inspection', () => {
+  const message = (): UnifiedMessage => ({ id: 'm-large', kind: 'text', turnId: 1, text: '', streaming: false, createdAt: 1 });
+
+  it('捕获 1–4 层未知大字段，跳过通用侧车引用且采样节点封顶', () => {
+    let payload: Record<string, unknown> = { value: 'x'.repeat(1024 * 1024) };
+    for (let index = 0; index < 3; index += 1) payload = { nested: payload };
+    const withLarge = Object.assign(message(), { futurePayload: payload });
+    const findings = inspectUnoffloadedLargeFields([withLarge]);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ messageId: 'm-large', fields: ['futurePayload'], truncated: false });
+    expect(findings[0]!.bytes).toBeGreaterThanOrEqual(2 * 1024 * 1024);
+    expect(findings[0]!.nodes).toBeLessThanOrEqual(128);
+
+    let malformed: Record<string, unknown> = { value: 'x' };
+    for (let index = 0; index < 20; index += 1) malformed = { nested: malformed };
+    const deep = inspectUnoffloadedLargeFields([Object.assign(message(), { futurePayload: malformed })], 1);
+    expect(deep[0]!.nodes).toBeLessThanOrEqual(128);
+    expect(deep[0]!.truncated).toBe(true);
+
+    const externalized = Object.assign(message(), {
+      futurePayload: { kind: 'sidecar-blob', ref: 'abcd.json', bytes: 2 * 1024 * 1024 },
+    });
+    expect(inspectUnoffloadedLargeFields([externalized])).toHaveLength(0);
+  });
+
+  it('CS_PERF_STRICT=1 时落盘巡检抛专用预算异常，关闭时不阻断', () => {
+    const large = Object.assign(message(), { futurePayload: 'x'.repeat(64 * 1024) });
+    vi.stubEnv('CS_PERF_STRICT', '1');
+    vi.stubEnv('NODE_ENV', 'development');
+    expect(() => guardUnoffloadedLargeFields('s-strict', [large])).toThrow('unoffloaded large field');
+    vi.stubEnv('CS_PERF_STRICT', '0');
+    expect(() => guardUnoffloadedLargeFields('s-normal', [large])).not.toThrow();
   });
 });
 

@@ -2787,6 +2787,7 @@ export class SessionManager implements SessionPort {
   /** Kill every child process — called on app quit (anti-orphan). */
   async disposeAll(): Promise<void> {
     this.offProtocolIssue();
+    this.eventRouter.disposeAllSessionResources();
     await this.runtimeLifecycle.disposeAll();
     this.turnInvariants.dispose();
     this.towerOps.clearAll();
@@ -3197,10 +3198,12 @@ export class SessionManager implements SessionPort {
   }
 
   private forgetSessionRuntimeStateOnClose(sessionId: string): void {
+    this.eventRouter.disposeSessionResources(sessionId);
     resetSessionCloseState(this.lifecycleResetHost, sessionId);
   }
 
   private onSessionDeletedState(sessionId: string, deletedMeta: SessionMeta): void {
+    this.eventRouter.disposeSessionResources(sessionId);
     if (this.desktopActiveSessionId === sessionId) this.desktopActiveSessionId = undefined;
     resetSessionDeleteState(this.lifecycleResetHost, sessionId, deletedMeta);
     this.runtimeWireRecorders.delete(sessionId);

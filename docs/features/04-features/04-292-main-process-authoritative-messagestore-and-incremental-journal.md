@@ -295,3 +295,15 @@ Windows 10 用户交回 1.0.3 现场诊断（只读日志 + 进程采样 + 消�
 - 按契约 417 **未跑全量**。**待用户实测**：Windows 打开原三个大会话往返切换，`<id>.json` 自动瘦身到数 MB 并生成 `.transcripts/*.json`，`main-*.jsonl` 不再反复出现 60–103 MB `evict` 慢写与 `resident stats elevated` 刷屏。
 
 **行为口诀**：**「过程流是过程，不是会话正文 —— 终态就搬出快照，用的时候按 ref 取回」**；**「淘汰前先快照，快照前先把侧车落定 —— 内存与磁盘的形态必须在同一刻切换」**；**「整理必须幂等 —— 每次加载都改一刀，就是每次加载丢一行、每次都重写整份快照」**。
+
+## 追加：通用侧车引用与未知大字段巡检（2026-12-08，契约 786）
+
+**背景**：既有 `transcriptRef` 只服务子代理转录。未来新功能若在消息上新增任意终态大结构（快照、日志、导出块），主快照会再次内联膨胀；渲染层 `estimateMessagesBytes()` 只统计已知字段，未知大字段不计入 24 MiB 淘汰预算。
+
+**落地**：
+
+- **通用侧车引用（`src/shared/domain/session.ts`）** —— 新增 `SidecarBlobRef { kind:'sidecar-blob', ref, bytes, count? }` 与 `isSidecarBlobRef()`，供未来新字段以不可变引用形式外置正文；既有 `content.progress.transcriptRef` 保持字符串形态，不做存储迁移。
+- **落盘巡检（`src/main/engine/transcriptSidecar.ts` / `messageStore.ts`）** —— `inspectUnoffloadedLargeFields()` 在快照落盘前扫描单条消息，跳过已知字段白名单与已外置引用，命中 ≥64 KiB 未知大字段时由 `guardUnoffloadedLargeFields()` 打 `perf.store` `unoffloaded large field` 告警（`CS_PERF_STRICT=1` 下抛 `PerfBudgetViolationError`）；`messageStore` 在快照路径调用，不改既有 `transcriptRef` 语义。
+- **渲染层有界估算（`chatStoreRuntime.ts`）** —— `UNIFIED_MESSAGE_KNOWN_FIELDS` 定义已知顶层字段；`estimateMessagesBytes()` 保留已知字段 O(1) 快路径，对未知对象/数组字段用 `samplePayloadBytes` 做深度 ≤4、单消息节点 ≤128 的有界采样（零 `JSON.stringify`），仅在防抖淘汰期运行，未来新增大字段会被计入 24 MiB 预算。
+
+**验证**：`npx vitest run test/perf/perfArchitectureInvariants.test.ts test/perf/perfBudget.test.ts src/main/engine/messageStore.coldLoad.test.ts` 全绿（I3 覆盖 1–4 层 2 MiB 未知字段计入淘汰、深度 >10 畸形对象采样节点恒 ≤128、落盘巡检命中 `unoffloaded large field`）。按契约 417 **未跑全量**。

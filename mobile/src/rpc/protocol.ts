@@ -439,6 +439,7 @@ export type RemoteEngineSettingsCatalog = Partial<
 >;
 
 export interface PublicSettings {
+  perfLogEnabled?: boolean;
   themeMode: string;
   language: string;
   closeBehavior: 'quit' | 'tray';

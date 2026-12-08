@@ -12,13 +12,16 @@
  * 用 `spawnSync` 会把主进程事件循环冻住 2~3 秒（IPC 全停、UI 卡死），既伤体验又
  * 污染正在测量的现场。
  *
- * 平台：Windows（`Get-CimInstance Win32_Process`）与 macOS（`ps -axo`）提供父子关系；
- * 其余平台静默不产报告，不做半吊子替代。
+ * 平台：Windows（`Get-CimInstance Win32_Process`）、macOS（`ps -axo`）与 Linux
+ * （原生 `/proc`）提供父子关系；采集失败时静默降级，不伪造归属结论。
  */
 
+import { app } from 'electron';
 import { execFile } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFile, readdir, readlink } from 'node:fs/promises';
+import { endianness } from 'node:os';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { cutText } from '@shared/text';
@@ -27,7 +30,9 @@ import { logDir } from '../log/logger';
 import {
   attributeByTree,
   buildDiagnosisReport,
+  buildProcessRoleSummary,
   diffUsage,
+  normalizeProcessBaseName,
   parseProcRows,
   summarizeDiagnosis,
   type DiagnosisReport,
@@ -120,8 +125,96 @@ export function parseDarwinPsRows(stdout: string): RawProcRow[] {
   return out;
 }
 
+const LINUX_USER_HZ = 100;
+const AT_PAGESZ = 6;
+
+export function parseLinuxProcStat(stat: string): { pid: number; ppid: number; comm: string; cpuTime100ns: number } | null {
+  const open = stat.indexOf('(');
+  const close = stat.lastIndexOf(') ');
+  if (open < 0 || close < open) return null;
+  const pid = Number(stat.slice(0, open).trim());
+  const comm = stat.slice(open + 1, close);
+  const fields = stat.slice(close + 2).trim().split(/\s+/u);
+  const ppid = Number(fields[1]);
+  const utime = Number(fields[11]);
+  const stime = Number(fields[12]);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || !Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+  return { pid, ppid, comm, cpuTime100ns: Math.max(0, Math.round(((utime + stime) / LINUX_USER_HZ) * 10_000_000)) };
+}
+
+export function parseLinuxProcStatm(statm: string, pageSizeBytes: number): number | null {
+  const residentPages = Number(statm.trim().split(/\s+/u)[1]);
+  if (!Number.isSafeInteger(pageSizeBytes) || pageSizeBytes <= 0 || !Number.isFinite(residentPages) || residentPages < 0) return null;
+  return Math.round(residentPages * pageSizeBytes);
+}
+
+async function linuxPageSize(procRoot: string): Promise<number | null> {
+  try {
+    const auxv = await readFile(join(procRoot, 'self', 'auxv'));
+    const littleEndian = endianness() === 'LE';
+    for (let offset = 0; offset + 16 <= auxv.length; offset += 16) {
+      const type = littleEndian ? Number(auxv.readBigUInt64LE(offset)) : Number(auxv.readBigUInt64BE(offset));
+      const value = littleEndian ? Number(auxv.readBigUInt64LE(offset + 8)) : Number(auxv.readBigUInt64BE(offset + 8));
+      if (type === AT_PAGESZ && Number.isSafeInteger(value) && value > 0) return value;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isMissingProcEntry(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'EACCES';
+}
+
+export async function captureLinuxProcessSnapshot(procRoot = '/proc', pageSizeBytes?: number): Promise<RawProcRow[] | null> {
+  const pageSize = pageSizeBytes ?? (await linuxPageSize(procRoot));
+  if (!pageSize) return null;
+  let names: string[];
+  try {
+    names = await readdir(procRoot);
+  } catch {
+    return null;
+  }
+  const pids = names.filter((name) => /^\d+$/u.test(name));
+  const rows: Array<RawProcRow | null> = [];
+  for (let offset = 0; offset < pids.length; offset += 64) {
+    rows.push(...await Promise.all(pids.slice(offset, offset + 64).map(async (name): Promise<RawProcRow | null> => {
+      try {
+        const root = join(procRoot, name);
+        const [statText, statmText, commText, executable] = await Promise.all([
+          readFile(join(root, 'stat'), 'utf8'),
+          readFile(join(root, 'statm'), 'utf8'),
+          readFile(join(root, 'comm'), 'utf8'),
+          readlink(join(root, 'exe')).catch((error: unknown) => {
+            if (isMissingProcEntry(error)) return '';
+            throw error;
+          }),
+        ]);
+        const stat = parseLinuxProcStat(statText);
+        const workingSetBytes = parseLinuxProcStatm(statmText, pageSize);
+        if (!stat || workingSetBytes === null || stat.pid !== Number(name)) return null;
+        const executableName = executable ? normalizeProcessBaseName(basename(executable)) : '';
+        return {
+          pid: stat.pid,
+          ppid: stat.ppid,
+          name: cutText(executableName || stat.comm || commText.trim() || `pid-${stat.pid}`, 120),
+          workingSetBytes,
+          cpuTime100ns: stat.cpuTime100ns,
+        };
+      } catch {
+        return null;
+      }
+    })));
+  }
+  const present = rows.filter((row): row is RawProcRow => row !== null && row.pid !== 0);
+  return present.length > 0 ? present : null;
+}
+
 /** 跑一次进程枚举；失败/超时一律返回 null（调用方静默降级）。 */
-async function snapshotProcesses(): Promise<RawProcRow[] | null> {
+export async function snapshotProcesses(): Promise<RawProcRow[] | null> {
+  if (process.platform === 'linux') return captureLinuxProcessSnapshot();
   if (process.platform === 'darwin') {
     try {
       const { stdout } = await execFileAsync(
@@ -174,8 +267,6 @@ export async function captureDiagnosis(input: {
   memoryPercent: number;
   thresholdPercent: number;
 }): Promise<DiagnosisReport | null> {
-  if (process.platform !== 'win32' && process.platform !== 'darwin') return null;
-
   const before = await snapshotProcesses();
   if (!before) return null;
 
@@ -194,6 +285,8 @@ export async function captureDiagnosis(input: {
   const appUsage = usage.filter((u) => oursPids.has(u.pid));
   const externalUsage = usage.filter((u) => !oursPids.has(u.pid));
 
+  const metrics = typeof app.getAppMetrics === 'function' ? app.getAppMetrics() : [];
+  const roleSummary = metrics.length > 0 ? buildProcessRoleSummary(metrics, appUsage) : undefined;
   const report = buildDiagnosisReport({
     rootPid: input.rootPid,
     cores: input.cores,
@@ -204,6 +297,7 @@ export async function captureDiagnosis(input: {
     appUsage,
     externalUsage,
     at: Date.now(),
+    roleSummary,
   });
 
   // 全量明细落文件（日志 data 只放摘要 —— 明细可上千行，日志契约要求 data 只放
@@ -232,14 +326,17 @@ export async function captureDiagnosis(input: {
   return report;
 }
 
+export interface DiagnosisMetrics {
+  cpuPercent: number;
+  memoryPercent: number;
+  thresholdPercent: number;
+  cpuCores: number;
+  totalMemoryBytes: number;
+}
+
 export interface DiagnosisTrigger {
-  onOverload: (metrics: {
-    cpuPercent: number;
-    memoryPercent: number;
-    thresholdPercent: number;
-    cpuCores: number;
-    totalMemoryBytes: number;
-  }) => void;
+  onOverload: (metrics: DiagnosisMetrics) => void;
+  onAppPressure: (metrics: DiagnosisMetrics) => void;
 }
 
 /**
@@ -253,29 +350,36 @@ export interface DiagnosisTrigger {
  */
 export function createDiagnosisTrigger(): DiagnosisTrigger {
   let lastCaptureAt = 0;
+  let lastPressureCaptureAt = 0;
   let inFlight = false;
-  return {
-    onOverload: (metrics) => {
-      if (inFlight) return;
-      const now = Date.now();
-      if (now - lastCaptureAt < THROTTLE_MS) return;
-      lastCaptureAt = now;
-      inFlight = true;
-      void captureDiagnosis({
-        rootPid: process.pid,
-        cores: metrics.cpuCores,
-        totalMemoryBytes: metrics.totalMemoryBytes,
-        cpuPercent: metrics.cpuPercent,
-        memoryPercent: metrics.memoryPercent,
-        thresholdPercent: metrics.thresholdPercent,
+  const trigger = (metrics: DiagnosisMetrics, pressure: boolean): void => {
+    if (inFlight) return;
+    const now = Date.now();
+    const previous = pressure ? lastPressureCaptureAt : lastCaptureAt;
+    if (now - previous < THROTTLE_MS) return;
+    if (pressure) lastPressureCaptureAt = now;
+    else lastCaptureAt = now;
+    inFlight = true;
+    void captureDiagnosis({
+      rootPid: process.pid,
+      cores: metrics.cpuCores,
+      totalMemoryBytes: metrics.totalMemoryBytes,
+      cpuPercent: metrics.cpuPercent,
+      memoryPercent: metrics.memoryPercent,
+      thresholdPercent: metrics.thresholdPercent,
+    })
+      .then((report) => {
+        if (!report) {
+          if (pressure) lastPressureCaptureAt = 0;
+          else lastCaptureAt = 0;
+        }
       })
-        .then((report) => {
-          // 采集失败要退掉节流位，否则一次瞬时失败会让接下来 10 分钟都拿不到现场。
-          if (!report) lastCaptureAt = 0;
-        })
-        .finally(() => {
-          inFlight = false;
-        });
-    },
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+  return {
+    onOverload: (metrics) => trigger(metrics, false),
+    onAppPressure: (metrics) => trigger(metrics, true),
   };
 }

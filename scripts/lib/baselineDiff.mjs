@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 
-export const BASELINE_FILE_RE = /^scripts\/[^/]+-(?:baseline|allowlist)\.json$/u;
+export const BASELINE_FILE_RE = /^scripts\/[^/]+-(?:baseline|allowlist|exemptions)\.json$/u;
 export function isBaselineOrAllowlistPath(relPath) {
   return BASELINE_FILE_RE.test(String(relPath ?? '').replace(/\\/gu, '/').replace(/^\.\//u, ''));
 }
@@ -11,6 +11,7 @@ const SCHEMAS = {
   'scripts/airspace-allowlist.json': 'entries-allowlist',
   'scripts/airspace-baseline.json': 'entries-counted',
   'scripts/arch-budget-baseline.json': 'arch-budget',
+  'scripts/arch-hub-baseline.json': 'arch-hub-policy',
   'scripts/contract-verify-baseline.json': 'contract-verify',
   'scripts/coverage-baseline.json': 'coverage-partitions',
   'scripts/coverage-desktop-baseline.json': 'coverage-base',
@@ -27,6 +28,9 @@ const SCHEMAS = {
   'scripts/engine-literals-baseline.json': 'counts-map',
   'scripts/engine-onboarding-baseline.json': 'onboarding-coverage',
   'scripts/oxlint-baseline.json': 'violations-counted',
+  'scripts/perf-hygiene-baseline.json': 'perf-hygiene',
+  'scripts/perf-hygiene-exemptions.json': 'perf-hygiene-exemptions',
+  'scripts/perf-envelope-baseline.json': 'perf-envelope',
   'scripts/repo-pii-baseline.json': 'pii-entries',
   'scripts/rpc-wire-baseline.json': 'rpc-wire',
   'scripts/tracked-artifacts-baseline.json': 'violations-list',
@@ -51,6 +55,7 @@ const violationKey = (v) => `${v?.path ?? ''}|${v?.rule ?? ''}`;
 function debtInNewBaseline(schema, obj) {
   if (!record(obj)) return true;
   if (schema === 'onboarding-coverage' || schema.startsWith('coverage-')) return false;
+  if (schema === 'perf-hygiene' && Number(obj.maxAllowDirectives ?? 0) > 0) return true;
   if (schema === 'arch-budget') return Object.keys(obj.grandfathered ?? {}).length > 0;
   if (schema === 'capability-evidence') {
     if (invalidCapabilityEvidenceContradictions(obj)) return true;
@@ -59,7 +64,7 @@ function debtInNewBaseline(schema, obj) {
   }
   if (schema === 'capability-scenario') return Number(obj.totalGaps ?? 0) > 0;
   if (schema === 'rpc-wire') return Number(obj.unresolvedCalls ?? 0) > 0 || Number(obj.staleTimeoutKeys ?? 0) > 0;
-  if (schema === 'fixture-base') return false;
+  if (schema === 'fixture-base' || schema === 'perf-envelope' || schema === 'arch-hub-policy') return false;
   if (schema === 'pii-entries') return Object.keys(obj.entries ?? {}).length > 0;
   if (schema === 'lifecycle-bypass') return Object.keys(obj.files ?? {}).length > 0;
   if (schema === 'counts-map') return Object.values(obj.counts ?? {}).some((v) => Number(v) > 0);
@@ -110,6 +115,11 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
       break;
     case 'contract-verify':
       for (const k of ['unbound', 'weakLegacy']) p.push(...added(beforeObj[k], afterObj[k]).map((v) => `${k} 新增：${v}`));
+      break;
+    case 'arch-hub-policy':
+      for (const key of ['sessionUiStateMaxFields', 'chatStoreMaxBytes']) {
+        if (Number(afterObj[key] ?? 0) > Number(beforeObj[key] ?? 0)) p.push(`${key} 上限上调`);
+      }
       break;
     case 'coverage-partitions':
       for (const [k, v] of entries(beforeObj.partitions)) {
@@ -179,6 +189,28 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
     case 'onboarding-coverage':
       for (const v of beforeObj.recordEngineIdFiles ?? []) if (!(afterObj.recordEngineIdFiles ?? []).includes(v)) p.push(`删除引擎登记覆盖文件：${v}`);
       break;
+    case 'perf-hygiene': {
+      const key = (v) => `${v?.path ?? ''}|${v?.rule ?? ''}|${v?.signature ?? ''}`;
+      const old = new Map((beforeObj.entries ?? []).map((v) => [key(v), v]));
+      for (const v of afterObj.entries ?? []) {
+        if (!old.has(key(v))) p.push(`新增性能卫生基线签名：${key(v)}`);
+        else if (Number(v.count ?? 0) > Number(old.get(key(v)).count ?? 0)) p.push(`性能卫生签名计数上升：${key(v)}`);
+      }
+      if (Number(afterObj.maxAllowDirectives ?? 0) > Number(beforeObj.maxAllowDirectives ?? 0)) p.push('maxAllowDirectives 上限上调');
+      break;
+    }
+    case 'perf-hygiene-exemptions':
+      p.push(...added(beforeObj.entries, afterObj.entries).map((v) => `新增临时性能豁免：${canonical(v)}`));
+      break;
+    case 'perf-envelope':
+      for (const key of Object.keys(beforeObj.metrics ?? {})) {
+        if (!(key in (afterObj.metrics ?? {}))) p.push(`删除性能包络计数器：${key}`);
+      }
+      for (const [key, value] of Object.entries(afterObj.metrics ?? {})) {
+        if (!(key in (beforeObj.metrics ?? {}))) p.push(`新增性能包络计数器：${key}`);
+        else if (Number(value) > Number(beforeObj.metrics[key])) p.push(`性能包络计数器 ${key} 上升（${beforeObj.metrics[key]} → ${value}）`);
+      }
+      break;
     case 'violations-counted': {
       const old = new Map((beforeObj.violations ?? []).map((v) => [violationKey(v), v]));
       for (const v of afterObj.violations ?? []) {
@@ -211,9 +243,55 @@ export function validateBaselineDocument(relPath, obj) {
   if (['entries-allowlist', 'entries-counted', 'violations-counted', 'violations-list', 'deps', 'contract-verify', 'unbound-list', 'identities', 'onboarding-coverage'].includes(schema)) {
     for (const k of schema === 'deps' ? ['violations', 'cycles'] : schema === 'contract-verify' ? ['unbound', 'weakLegacy'] : schema === 'entries-allowlist' || schema === 'entries-counted' ? ['entries'] : schema === 'unbound-list' ? ['unbound'] : schema === 'identities' ? ['identities'] : schema === 'onboarding-coverage' ? ['recordEngineIdFiles'] : ['violations']) requireArray(k);
   }
+  if (schema === 'perf-hygiene') {
+    requireArray('entries');
+    requireArray('history');
+    if (!Number.isInteger(obj.maxAllowDirectives) || obj.maxAllowDirectives < 0) p.push(`${relPath}: maxAllowDirectives 必须是非负整数`);
+    for (const v of obj.entries ?? []) {
+      if (!nonEmptyReason(v)) p.push(`${relPath}: 性能卫生基线条目 reason 为空`);
+      if (!v?.path || !v?.rule || !v?.signature || !Number.isInteger(v?.count) || v.count <= 0) p.push(`${relPath}: 性能卫生基线条目必须含 path/rule/signature 与正整数 count`);
+    }
+  }
+  if (schema === 'perf-hygiene-exemptions') {
+    requireArray('entries');
+    for (const v of obj.entries ?? []) {
+      for (const field of ['path', 'rule', 'signature', 'owner', 'reason', 'expiresAt']) {
+        if (typeof v?.[field] !== 'string' || !v[field].trim()) p.push(`${relPath}: 临时豁免缺少有效 ${field}`);
+      }
+    }
+  }
+  if (schema === 'perf-envelope') {
+    requireObject('metrics');
+    requireArray('history');
+    for (const [key, value] of Object.entries(obj.metrics ?? {})) {
+      if (!Number.isSafeInteger(value) || value < 0) p.push(`${relPath}: 包络计数器 ${key} 必须是非负整数`);
+    }
+    for (const metric of Object.keys(obj.metrics ?? {})) {
+      let previous = 0;
+      for (const entry of (obj.history ?? []).filter((item) => item.metric === metric)) {
+        if (!nonEmptyReason(entry)) p.push(`${relPath}: 包络 history 条目 reason 为空`);
+        if (!Number.isSafeInteger(entry.before) || !Number.isSafeInteger(entry.after) || entry.before < 0 || entry.after < entry.before) {
+          p.push(`${relPath}: 包络 history 存在非法 before/after（${metric}）`);
+          continue;
+        }
+        if (entry.before !== previous) p.push(`${relPath}: 包络 history 重放断裂（${metric}: ${previous} → ${entry.before}）`);
+        previous = entry.after;
+      }
+      if ((obj.history ?? []).some((item) => item.metric === metric) && Number(obj.metrics[metric]) > previous) {
+        p.push(`${relPath}: 包络指标 ${metric} 超出最近接受值 ${previous}`);
+      }
+    }
+  }
   if (schema === 'entries-allowlist') for (const v of obj.entries ?? []) if (!nonEmptyReason(v)) p.push(`${relPath}: allowlist 条目 reason 为空`);
   if (schema === 'entries-counted') for (const v of obj.entries ?? []) if (!nonEmptyReason(v)) p.push(`${relPath}: 基线条目 reason 为空`);
   if (schema === 'arch-budget') { requireObject('grandfathered'); requireObject('policy'); }
+  if (schema === 'arch-hub-policy') {
+    requireArray('history');
+    for (const key of ['sessionUiStateMaxFields', 'chatStoreMaxBytes']) {
+      if (!Number.isSafeInteger(obj[key]) || obj[key] <= 0) p.push(`${relPath}: ${key} 必须是正整数`);
+    }
+    for (const entry of obj.history ?? []) if (!nonEmptyReason(entry)) p.push(`${relPath}: history 条目 reason 为空`);
+  }
   if (schema === 'coverage-partitions') requireObject('partitions');
   if (schema === 'coverage-base') { requireObject('base'); requireObject('policy'); }
   if (schema === 'capability-evidence') {
@@ -272,7 +350,7 @@ export function collectCommitBaselineRegressions(cwd, sha, changedFiles) {
 
 export function auditBaselineRegistry(root) {
   const scriptsDir = path.join(root, 'scripts');
-  const disk = readdirSync(scriptsDir).filter((f) => /^[^/]+-(?:baseline|allowlist)\.json$/u.test(f)).map((f) => `scripts/${f}`).sort();
+  const disk = readdirSync(scriptsDir).filter((f) => /^[^/]+-(?:baseline|allowlist|exemptions)\.json$/u.test(f)).map((f) => `scripts/${f}`).sort();
   const registered = Object.keys(REGISTERED_BASELINE_SCHEMAS).sort();
   const problems = [];
   for (const rel of disk) if (!REGISTERED_BASELINE_SCHEMAS[rel]) problems.push(`${rel}: 未在 baselineDiff.mjs 登记`);

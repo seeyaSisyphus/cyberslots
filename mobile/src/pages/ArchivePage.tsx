@@ -19,7 +19,7 @@ import {
 } from '@shared/archiveModel';
 import { useArchiveController } from '@shared-ui/hooks/useArchiveController';
 import { projectRawKey, type ProjectGroup, type WorkspaceRef } from './projectGroups';
-import { useRemoteStore } from '../store/remoteStore';
+import { useRemoteStore, type RemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { StatusBadge } from '../components/StatusBadge';
@@ -50,6 +50,11 @@ const GROUP_STORAGE_KEY = 'cs.mobile.archive.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.archive.collapsed';
 /** 稳定的空数组引用：store 选择器里回落用，避免每次渲染换引用触发重算。 */
 const EMPTY_WORKSPACES: WorkspaceRef[] = [];
+const EMPTY_ARCHIVED_SESSIONS: SessionSummary[] = [];
+
+export function selectArchivedSessions(state: RemoteStore): SessionSummary[] {
+  return Array.isArray(state.archivedSessions) ? state.archivedSessions : EMPTY_ARCHIVED_SESSIONS;
+}
 
 /** 归档页跨路由卸载的运行期记忆（同 HomePage.homeSavedScroll 口径；刷新/冷启动不复活）。
  *  滚动位置 + 排序 + 已展开分页一起记：只回贴 scrollTop 而分页回到 50 条时，
@@ -784,7 +789,7 @@ export default function ArchivePage(): JSX.Element {
   // 归档页分组与首页同口径：命名工作区优先于 cwd 项目（归档的工作区会话仍显示
   // 自定义组名，而不是被拆进各自目录的项目组）。
   const archiveWorkspaces = useRemoteStore((s) => (Array.isArray(s.settings?.workspaces) ? s.settings!.workspaces : EMPTY_WORKSPACES));
-  const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : []));
+  const archivedSessions = useRemoteStore(selectArchivedSessions);
   const refreshArchivedSessions = useRemoteStore((s) => s.refreshArchivedSessions);
   const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
   const deleteArchivedSession = useRemoteStore((s) => s.deleteArchivedSession);

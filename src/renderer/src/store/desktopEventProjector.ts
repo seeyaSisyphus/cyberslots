@@ -9,6 +9,7 @@
  */
 
 import { shouldDeferTurnCompletion } from '@shared/backgroundTask';
+import { hasRuntimePatchEventType, isBatchableUiEventType } from '@shared/engineEventPerfPolicy';
 import {
   classifyEnvelopeSequence,
   envelopeCursorKey,
@@ -32,6 +33,7 @@ import {
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 
 import { rlog } from '../log/logger';
+import { projectorPerfTracker } from '../log/perfMonitor';
 import { bumpSwarmRefreshSeq, clearSessionSwarmDismiss } from './chatStoreHelpers';
 import { isMainOwnedQueueEvent } from './outboxBridge';
 import {
@@ -120,24 +122,9 @@ export function resetDesktopEnvelopeCursorsForTest(): void {
   envelopeCursors.clear();
 }
 
-const BATCHABLE_UI_EVENTS = new Set<EngineEvent['type']>([
-  'text.delta',
-  'thinking.delta',
-  'tool.upsert',
-  'plan.update',
-  'usage.update',
-  'system.notice',
-  'session.shadowRefusal',
-  'background.tasks',
-  'background.status',
-  'subagents.update',
-  'subagents.conflict',
-  'thinking.update',
-  'commands.update',
-  'swarm.update',
-  'tower.snapshot',
-  'tower.members',
-]);
+export function desktopEnvelopeStateStats(): { cursors: number; gapBuffers: number } {
+  return { cursors: envelopeCursors.size, gapBuffers: gapBuffers.size };
+}
 
 function samePlanProgress(
   a: SessionPlanProgress | null | undefined,
@@ -150,7 +137,7 @@ function samePlanProgress(
 
 function isBatchableUiEnvelope(envelope: EngineEventEnvelope): boolean {
   if (envelope.resync) return false;
-  return isMainOwnedQueueEvent(envelope.event) || BATCHABLE_UI_EVENTS.has(envelope.event.type);
+  return isBatchableUiEventType(envelope.event.type);
 }
 
 function isActivitySideEffectEvent(event: EngineEvent): boolean {
@@ -216,7 +203,7 @@ function processBatchableEnvelopes(
     }
     const isQueueOnly = isMainOwnedQueueEvent(event);
     if (!isQueueOnly) {
-      if (RUNTIME_PATCH_EVENTS.has(event.type)) {
+      if (hasRuntimePatchEventType(event.type)) {
         plan.runtimeSteps.push({ event, runtimePatch });
       }
       if (event.type === 'plan.update') {
@@ -278,6 +265,7 @@ function processBatchableEnvelopes(
   host.mutateUiBatch!(set, updaters);
 
   for (const miss of missingAnchors) {
+    projectorPerfTracker.noteRehydrate('missingAnchor');
     scheduleMissingAnchorHydration(get, miss.sessionId, miss.afterId);
   }
   const stateAfter = get();
@@ -305,25 +293,6 @@ function processBatchableEnvelopes(
     }
   }
 }
-
-const RUNTIME_PATCH_EVENTS = new Set<EngineEvent['type']>([
-  'session.meta',
-  'models.update',
-  'thinking.update',
-  'modes.update',
-  'commands.update',
-  'swarm.update',
-  'swarm.snapshot',
-  'tower.update',
-  'tower.snapshot',
-  'tower.members',
-  'background.status',
-  'background.tasks',
-  'session.shadowRefusal',
-  'usage.update',
-  'subagents.update',
-  'subagents.conflict',
-]);
 
 function uiFoldSlice(ui: SessionUiState): SessionRuntimeFoldState {
   return {
@@ -563,6 +532,7 @@ function handleTurnEnded(
     };
   });
   if (digest && get().ui[sessionId]?.hydrated && messagesDigest(get().ui[sessionId]!.messages) !== digest) {
+    projectorPerfTracker.noteRehydrate('digestMismatch');
     rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
     get().hydrateSession(sessionId, { force: true });
   }
@@ -730,6 +700,7 @@ function flushGapRecovery(cursorKey: string): void {
   }
 
   const drainedCursor = envelopeCursors.get(cursorKey);
+  projectorPerfTracker.noteRehydrate('gap');
   rlog.warn('chat', 'desktop envelope seq gap; resyncing session', {
     sessionId,
     cursorKey,
@@ -858,12 +829,17 @@ function drainContiguousGapFrames(cursorKey: string, sink: PendingGapItem[]): vo
  * 避免合批吞掉中间序号触发虚假 gap 重水合。
  */
 export function applyDesktopEnvelopeBatch(
-  set: DesktopSetFn,
+  baseSet: DesktopSetFn,
   get: DesktopGetFn,
   host: DesktopProjectorHost,
   envelopes: readonly EngineEventEnvelope[],
 ): void {
   if (envelopes.length === 0) return;
+  projectorPerfTracker.noteEnvelopes(envelopes.length);
+  const set = ((partial: Parameters<DesktopSetFn>[0]) => {
+    projectorPerfTracker.noteSet();
+    return baseSet(partial);
+  }) as DesktopSetFn;
   const ready: PendingGapItem[] = [];
   const flushReady = (): void => {
     if (ready.length === 0) return;
@@ -923,7 +899,7 @@ function processDesktopEnvelope(
   if (event.type === 'user.echo' && event.messageId) host.removePendingMessage(set, sessionId, event.messageId);
 
   const isQueueOnly = isMainOwnedQueueEvent(event);
-  const needsRuntimePatch = !isQueueOnly && RUNTIME_PATCH_EVENTS.has(event.type);
+  const needsRuntimePatch = !isQueueOnly && hasRuntimePatchEventType(event.type);
   const sessionMeta = needsRuntimePatch ? get().sessions.find((m) => m.id === sessionId) : undefined;
   const metaPatch = event.type === 'session.meta' ? event.patch : undefined;
   const effectiveEngine = metaPatch?.engine ?? sessionMeta?.engine;
@@ -940,6 +916,7 @@ function processDesktopEnvelope(
       next = {
         ...next,
         messages: applyOpsTolerant(next.messages, ops, (op) => {
+          projectorPerfTracker.noteRehydrate('missingAnchor');
           scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
         }),
       };

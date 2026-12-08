@@ -21,6 +21,9 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
+import { PerfBudgetViolationError, perfStrictEnabled, samplePayloadBytes, type PayloadSizeSample } from '@shared/channelPerfPolicy';
+import { perfLoggingEnabled } from '@shared/perfBudgets';
+import { isSidecarBlobRef, UNIFIED_MESSAGE_KNOWN_FIELDS } from '@shared/types';
 import type { SubagentTranscriptEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
 
@@ -30,6 +33,70 @@ import { renameWithRetry, writeFileAtomic } from '../util/atomicFile';
 /** 触发侧车外置与桌面 IPC 延迟下发的转录估算体量下限（16 KiB）。
  *  小转录（几条短过程）留内联零额外文件开销；大转录（数十 KB ~ 数 MB）全部外置。 */
 export const OFFLOAD_TRANSCRIPT_MIN_BYTES = 16 * 1024;
+export const UNOFFLOADED_LARGE_FIELD_MIN_BYTES = 64 * 1024;
+export const MESSAGE_FIELD_INSPECTION_MAX_DEPTH = 4;
+export const MESSAGE_FIELD_INSPECTION_MAX_NODES = 128;
+
+export interface LargeMessageFieldInspection extends PayloadSizeSample {
+  readonly messageId: string;
+  readonly fields: readonly string[];
+}
+
+export function inspectUnoffloadedLargeFields(
+  messages: readonly UnifiedMessage[],
+  minBytes = UNOFFLOADED_LARGE_FIELD_MIN_BYTES,
+): LargeMessageFieldInspection[] {
+  const findings: LargeMessageFieldInspection[] = [];
+  for (const message of messages) {
+    if ((message.kind === 'text' || message.kind === 'thinking') && message.streaming) continue;
+    if (message.kind === 'tool_call' && !isTerminalToolStatus(message.status)) continue;
+    const unknown: Record<string, unknown> = {};
+    const fields: string[] = [];
+    let visitedTopLevel = 0;
+    for (const key in message) {
+      if (visitedTopLevel >= MESSAGE_FIELD_INSPECTION_MAX_NODES) break;
+      visitedTopLevel += 1;
+      if (!Object.prototype.hasOwnProperty.call(message, key) || UNIFIED_MESSAGE_KNOWN_FIELDS.has(key)) continue;
+      const value = (message as unknown as Record<string, unknown>)[key];
+      if (isSidecarBlobRef(value)) continue;
+      unknown[key] = value;
+      if (fields.length < 8) fields.push(key);
+    }
+    if (fields.length === 0) continue;
+    const sample = samplePayloadBytes(unknown, MESSAGE_FIELD_INSPECTION_MAX_DEPTH, MESSAGE_FIELD_INSPECTION_MAX_NODES, undefined, -1);
+    if (sample.bytes >= minBytes) findings.push({ messageId: message.id, fields, ...sample });
+  }
+  return findings;
+}
+
+let lastLargeFieldWarnAt = 0;
+
+export function guardUnoffloadedLargeFields(sessionId: string, messages: readonly UnifiedMessage[]): void {
+  const findings = inspectUnoffloadedLargeFields(messages);
+  if (findings.length === 0) return;
+  const first = findings[0]!;
+  if (perfStrictEnabled()) {
+    throw new PerfBudgetViolationError(
+      `messageStore:${sessionId}`,
+      first.bytes,
+      UNOFFLOADED_LARGE_FIELD_MIN_BYTES,
+      'unoffloaded large field',
+    );
+  }
+  if (!perfLoggingEnabled()) return;
+  const now = Date.now();
+  if (now - lastLargeFieldWarnAt < 30_000) return;
+  lastLargeFieldWarnAt = now;
+  log.warn('perf.store', 'unoffloaded large field', {
+    sessionId,
+    messageId: first.messageId,
+    fields: first.fields,
+    estimatedBytes: first.bytes,
+    sampledNodes: first.nodes,
+    truncated: first.truncated,
+    findingCount: findings.length,
+  });
+}
 
 /** 桌面 IPC 投影哨兵：主进程尚未完成后台侧车外置（如首次打开旧版 100 MB 会话）时，
  *  IPC 先剥离大转录并标此哨兵；用户点击展开时 `readTranscriptAsync` 直接从内存内联返回。

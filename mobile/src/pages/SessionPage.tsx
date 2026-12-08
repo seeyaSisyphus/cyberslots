@@ -9,6 +9,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { useQueueDrag } from '../hooks/useQueueDrag';
+import { PERF_BUDGETS } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 import { useForeground } from '../hooks/useForeground';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useComposerExpand } from '../hooks/useComposerExpand';
@@ -33,6 +35,7 @@ import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { getToolActivityLocalAt } from '../store/taskProgressOverlay';
 import {
   client,
+  emitMobilePerfWarn,
   useRemoteStore,
   type DraftFileRef,
   type LocalImage as DraftImage,
@@ -450,6 +453,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     refs,
     onSessionSwitchUIReset,
   });
+
+  const sessionLoadStartedAtRef = useRef(perfNow());
+  useEffect(() => {
+    sessionLoadStartedAtRef.current = perfNow();
+  }, [sessionId]);
+  useEffect(() => {
+    if (!tailLoaded) return;
+    const switchMs = Math.max(0, perfNow() - sessionLoadStartedAtRef.current);
+    if (switchMs >= PERF_BUDGETS['mobile.sessionSwitch'].warnMs) {
+      emitMobilePerfWarn('sessionSwitch', 'session switch slow', { sessionId, switchMs: Math.round(switchMs * 10) / 10 });
+    }
+  }, [sessionId, tailLoaded]);
 
   const {
     atBottom,

@@ -14,6 +14,7 @@ export const DEFECT_CLASSES = [
   'capability-catalog',
   'platform-install',
   'refactor-collateral',
+  'perf',
   'ui',
   'other',
 ];
@@ -24,6 +25,7 @@ export const FOUND_BY_VALUES = [
   'replay',
   'model-test',
   'flight-recorder',
+  'perf-log',
   'review',
   'manual',
 ];

@@ -7,7 +7,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, s
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
+import { cpus, homedir, totalmem } from 'node:os';
 import { join } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
@@ -96,8 +96,12 @@ import { disposeAntigravityWarmupService, initAntigravityWarmupService } from '.
 
 import { getDeviceMonitor } from './system/deviceMonitor';
 import { createDiagnosisTrigger } from './system/diagnostics';
+import { MainPerfMonitor } from './system/perfMonitor';
+import { disposeManagedRuntime } from './system/managedRuntime';
 import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
+import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { handleIpc } from './util/ipcHandle';
+import { sendToRenderer } from './util/ipcSend';
 import { invalidateEngineConfigsSnapshot, registerIpc } from './ipc';
 import { XAgentTaskStore } from './xagent/XAgentTaskStore';
 import { XAgentService } from './xagent/XAgentService';
@@ -236,6 +240,7 @@ let quitting = false;
 let osSessionEnding = false;
 let quitConfirmation: QuitConfirmation | undefined;
 let quitFlow: QuitFlow | undefined;
+let mainPerfMonitor: MainPerfMonitor | undefined;
 let posixSignals: PosixTerminationSignalsHandle | undefined;
 let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
@@ -467,9 +472,11 @@ function createWindow(appSettings: AppSettings): void {
   webBrowser?.attach(mainWindow);
 
   if (isDev) {
-    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL!);
+    const rendererUrl = new URL(process.env.ELECTRON_RENDERER_URL!);
+    if (!perfLoggingEnabled()) rendererUrl.searchParams.set('csPerfLog', 'off');
+    void mainWindow.loadURL(rendererUrl.toString());
   } else {
-    void mainWindow.loadFile(join(import.meta.dirname, '../renderer/index.html'));
+    void mainWindow.loadFile(join(import.meta.dirname, '../renderer/index.html'), perfLoggingEnabled() ? {} : { search: 'csPerfLog=off' });
   }
 }
 
@@ -1362,6 +1369,20 @@ function startApp(): void {
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
     const deviceMonitor = getDeviceMonitor();
     const diagnosisTrigger = createDiagnosisTrigger();
+    mainPerfMonitor = new MainPerfMonitor({
+      onPressure: () => {
+        const latest = deviceMonitor.getLatestMetrics();
+        if (!latest) return;
+        diagnosisTrigger.onAppPressure({
+          cpuPercent: latest.cpuPercent,
+          memoryPercent: latest.memoryPercent,
+          thresholdPercent: latest.thresholdPercent,
+          cpuCores: latest.cpuCores ?? cpus().length,
+          totalMemoryBytes: latest.totalMemoryBytes ?? totalmem(),
+        });
+      },
+    });
+    mainPerfMonitor.start();
     const applyDeviceThresholds = (s: AppSettings): void => {
       deviceMonitor.setConfig(
         deviceMonitorConfigFromUser(s.deviceMonitor.thresholdPercent, s.deviceMonitor.minDurationSec),
@@ -1375,7 +1396,7 @@ function startApp(): void {
     deviceMonitor.onOverload((metrics) => diagnosisTrigger.onOverload(metrics));
     deviceMonitor.onMetrics((metrics) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send(IPC.deviceMetrics, metrics);
+        sendToRenderer(mainWindow, IPC.deviceMetrics, metrics, { mode: 'coalesce-latest' });
       }
     });
     handleIpc(IPC.deviceGetMetrics, () => deviceMonitor.getLatestMetrics(), 'system.device');
@@ -1774,7 +1795,10 @@ function startApp(): void {
       const agentsStop = agentsProvider?.stop();
       const xagentDispose = xagent?.dispose();
       webBrowser?.dispose();
+      mainPerfMonitor?.stop();
+      mainPerfMonitor = undefined;
       getDeviceMonitor().dispose();
+      disposeManagedRuntime();
       return {
         detached: () =>
           Promise.allSettled([markInterrupted, sessions!.disposeAll()]).then(() =>

@@ -23,6 +23,8 @@ import { app } from 'electron';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { perfLoggingEnabled } from '@shared/perfBudgets';
+
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 /** 结构化上下文（必须可 JSON 序列化；只放摘要，不放正文/payload）。 */
@@ -213,6 +215,7 @@ function record(
   err?: unknown,
 ): void {
   if (stream === 'main') mirror(level, scope, msg, data, err);
+  if (scope.startsWith('perf.') && !perfLoggingEnabled()) return;
   if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) return;
   // logDir() 在 app ready 前/非 electron 环境（单测）会抛 —— 「自身故障绝不
   // 外抛」覆盖路径求值本身，不只 writeLine 内部。
@@ -243,6 +246,7 @@ function writeEntries(stream: LogStream, entries: RendererLogEntry[]): void {
   if (!Array.isArray(entries)) return;
   for (const e of entries.slice(0, 200)) {
     if (!e || typeof e.msg !== 'string' || typeof e.scope !== 'string') continue;
+    if (e.scope.startsWith('perf.') && !perfLoggingEnabled()) continue;
     const level: LogLevel = e.level in LEVEL_ORDER ? e.level : 'info';
     if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) continue;
     const ts = typeof e.ts === 'number' ? new Date(e.ts) : new Date();

@@ -4680,6 +4680,62 @@
         "src/main/index.ts",
         "src/main/platform/linuxSystemdOomPolicy.ts"
       ]
+    },
+    "785": {
+      "kind": "process",
+      "verify": [
+        "test/perf/perfBudget.test.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/health-report.mjs"
+      ],
+      "owner": [
+        "src/shared/perfBudgets.ts",
+        "src/shared/perfWindow.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/perf-hygiene-baseline.json",
+        "test/perf/perfBudget.test.ts",
+        "scripts/lib/gitTrailers.mjs",
+        "scripts/health-report.mjs"
+      ]
+    },
+    "786": {
+      "kind": "process",
+      "verify": [
+        "src/shared/engineEventPerfPolicy.test.ts",
+        "src/shared/channelPerfPolicy.test.ts",
+        "src/shared/sessionScopedRegistry.test.ts",
+        "src/main/system/managedRuntime.test.ts",
+        "src/main/util/ipcSend.test.ts",
+        "src/main/remote/remoteService.perfGuard.test.ts",
+        "src/main/system/perfLogAnalysis.test.ts",
+        "mobile/src/store/remoteStore.volatileLru.test.ts",
+        "test/perf/perfArchitectureInvariants.test.ts",
+        "test/perf/envelope.test.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/arch-hub-guard.mjs",
+        "scripts/check-deps.mjs",
+        "scripts/health-report.mjs"
+      ],
+      "owner": [
+        "src/shared/engineEventPerfPolicy.ts",
+        "src/shared/remoteEventContracts.ts",
+        "src/shared/channelPerfPolicy.ts",
+        "src/shared/sessionScopedRegistry.ts",
+        "src/shared/domain/session.ts",
+        "src/main/system/managedRuntime.ts",
+        "src/main/util/ipcSend.ts",
+        "src/main/remote/remotePerfGuard.ts",
+        "src/main/system/perfLogAnalysis.ts",
+        "mobile/src/store/volatileSessionLru.ts",
+        "src/renderer/src/store/chatStoreTypes.ts",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/perf-hygiene-baseline.json",
+        "scripts/perf-hygiene-exemptions.json",
+        "scripts/perf-envelope-baseline.json",
+        "test/perf/perfArchitectureInvariants.test.ts",
+        "test/perf/envelope.test.ts",
+        "scripts/health-report.mjs"
+      ]
     }
   }
 }

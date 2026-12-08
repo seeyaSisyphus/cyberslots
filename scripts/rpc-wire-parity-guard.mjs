@@ -46,6 +46,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { channelPerfOverrideProblems } from './lib/channelPerfPolicy.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const BASELINE_PATH = path.join(ROOT, 'scripts', 'rpc-wire-baseline.json');
@@ -693,7 +694,7 @@ export function collectRemoteEventContracts(files) {
         if (fields.has(name)) errors.push(`${siteLabel([siteOf(entry, sf, field)])} 契约 ${key} 重复声明 ${name}`);
         else fields.set(name, field);
       }
-      for (const required of ['delivery', 'payloadKind', 'consumer', 'replay']) {
+      for (const required of ['delivery', 'payloadKind', 'consumer', 'replay', 'backpressure', 'maxPayloadTier']) {
         if (!fields.has(required)) {
           errors.push(`${siteLabel([site])} 契约 ${key} 缺少必填字段 ${required}`);
         }
@@ -1052,7 +1053,11 @@ export function analyzeRpcWire(root, options = {}) {
     allowlist: options.eventContractAllowlist ?? REMOTE_EVENT_CONTRACT_ALLOWLIST,
     now: options.now ?? Date.now(),
   });
-  const eventContractProblems = [...contractResult.errors, ...contractValidation.problems];
+  const eventContractProblems = [
+    ...contractResult.errors,
+    ...contractValidation.problems,
+    ...channelPerfOverrideProblems(root, { rpc: desktopMethods }),
+  ];
   const resumeProblems = resumeResult.problems;
   const relayEvents = new Set(RELAY_ALLOWLIST.map((e) => e.event));
 
@@ -1801,7 +1806,7 @@ function remoteEventContractsSource(events = []) {
   const entries = events.map((item) => {
     const event = typeof item === 'string' ? item : item.event;
     const consumer = typeof item === 'string' ? 'store' : (item.consumer ?? 'store');
-    return `  '${event}': {\n    method: '${event}',\n    delivery: 'broadcast',\n    payloadKind: 'entity',\n    consumer: '${consumer}',\n    replay: { kind: 'append' },\n  },`;
+    return `  '${event}': {\n    method: '${event}',\n    delivery: 'broadcast',\n    payloadKind: 'entity',\n    consumer: '${consumer}',\n    backpressure: 'reliable-ordered',\n    maxPayloadTier: 'standard',\n    replay: { kind: 'append' },\n  },`;
   });
   return `export const REMOTE_EVENT_CONTRACTS = {\n${entries.join('\n')}\n};\n`;
 }
@@ -1819,15 +1824,27 @@ export function classify(method: string, params: unknown): string | null {
 `;
 
 function baseFiles(overrides = {}) {
+  const rpcHandler = overrides['src/main/remote/rpcHandler.ts'] ?? rpcHandlerSource(["'a.ok'"]);
+  const remoteService = overrides['src/main/remote/remoteService.ts'] ?? remoteServiceSource();
+  const constants = overrides['src/shared/constants.ts'] ?? 'export const PLACEHOLDER = "placeholder.value";\n';
+  const channels = new Set(overrides['src/main/remote/rpcHandler.ts'] ? [] : ['a.ok']);
+  const routeSources = Object.entries(overrides).filter(([rel, source]) => /^src\/main\/remote\/rpc[^/]*\.ts$/u.test(rel) && typeof source === 'string').map(([, source]) => source);
+  for (const source of [rpcHandler, ...routeSources, constants]) {
+    for (const match of source.matchAll(/['"`]([a-z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*)['"`]/gu)) {
+      if (match[1] !== 'placeholder.value') channels.add(match[1]);
+    }
+  }
+  const policy = `export const CHANNEL_PERF_OVERRIDES = Object.freeze([\n${[...channels].map((channel) => `  { channel: '${channel}', transport: 'rpc', profile: 'long-async', reason: 'fixture' },`).join('\n')}\n]);\n`;
   return {
-    'src/main/remote/rpcHandler.ts': rpcHandlerSource(["'a.ok'"]),
-    'src/main/remote/remoteService.ts': remoteServiceSource(),
+    'src/main/remote/rpcHandler.ts': rpcHandler,
+    'src/main/remote/remoteService.ts': remoteService,
     'src/main/remote/remoteSessionResume.ts': REMOTE_SESSION_RESUME_SOURCE,
     'src/shared/remoteEventContracts.ts': remoteEventContractsSource(),
+    'src/shared/channelPerfPolicy.ts': policy,
     'mobile/src/store/remoteStore.ts': mobileStoreSource({ calls: ["client.call('a.ok', {})"] }),
     'mobile/src/rpc/client.ts': clientSource(),
     'mobile/src/events.ts': mobileEventsSource(),
-    'src/shared/constants.ts': 'export const PLACEHOLDER = "placeholder.value";\n',
+    'src/shared/constants.ts': constants,
     'resources/relay-server/relay.js': RELAY_SOURCE,
     ...overrides,
   };
@@ -3011,6 +3028,18 @@ function localSwitch(method: string): boolean {
         );
         expect(analysis.consumerMismatches.includes('e.ok'), 'store 事件无手机处理未被 W5 检出');
         expect(failuresOf(analysis).some((f) => f.title.startsWith('event contracts W5')), '字段/consumer 问题未导致 W5 硬失败');
+      },
+    ),
+  ),
+  fixture('38. RPC 通道预算覆写幽灵键必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/shared/channelPerfPolicy.ts': `export const CHANNEL_PERF_OVERRIDES = Object.freeze([\n  { channel: 'a.ok', transport: 'rpc', profile: 'long-async', reason: 'ok' },\n  { channel: 'ghost.', transport: 'rpc', match: 'prefix', profile: 'long-async', reason: 'bad' },\n]);\n`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(analysis.eventContractProblems.some((p) => p.includes('幽灵 rpc 通道覆写') && p.includes('ghost.')), 'RPC 幽灵覆写未被检出');
+        expect(!analysis.eventContractProblems.some((p) => p.includes('a.ok') && p.includes('幽灵')), '真实 RPC 覆写被误报');
       },
     ),
   ),

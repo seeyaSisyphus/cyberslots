@@ -70,6 +70,10 @@ function selftest() {
       ['scripts/engine-literals-baseline.json', { counts: { kimi: 2 }, history: [{ total: 2 }] }, { counts: {}, history: [{ total: 0 }] }],
       ['scripts/tracked-artifacts-baseline.json', { violations: [{ path: 'a', rule: 'probe' }] }, { violations: [] }],
       ['scripts/engine-capability-evidence-baseline.json', { unproven: ['a.b', 'c.d'] }, { unproven: ['a.b'] }],
+      ['scripts/perf-hygiene-baseline.json', { entries: [{ path: 'a.ts', rule: 'P1', signature: 'x', count: 2 }], maxAllowDirectives: 2 }, { entries: [{ path: 'a.ts', rule: 'P1', signature: 'x', count: 1 }], maxAllowDirectives: 1 }],
+      ['scripts/perf-hygiene-exemptions.json', { entries: [{ path: 'a.ts', rule: 'P1', signature: 'x', owner: 'me', reason: 'migration', expiresAt: '2099-01-01' }] }, { entries: [] }],
+      ['scripts/perf-envelope-baseline.json', { metrics: { projectorSetCalls: 2 }, history: [] }, { metrics: { projectorSetCalls: 1 }, history: [] }],
+      ['scripts/arch-hub-baseline.json', { sessionUiStateMaxFields: 23, chatStoreMaxBytes: 100, history: [] }, { sessionUiStateMaxFields: 22, chatStoreMaxBytes: 90, history: [] }],
     ];
     for (const [rel, before, after] of extraTightening) {
       const got = detectBaselineRegression(rel, before, after);
@@ -91,12 +95,32 @@ function selftest() {
       ['scripts/engine-capability-evidence-baseline.json', { unproven: [] }, { unproven: [], contradictions: ['kimi.totalTokens'] }],
       ['scripts/engine-capability-evidence-baseline.json', { unproven: [] }, { unproven: [], contradictions: 'bad' }],
       ['scripts/engine-capability-evidence-baseline.json', { unproven: [] }, { unproven: [], contradictions: {} }],
+      ['scripts/perf-hygiene-baseline.json', { entries: [] }, { entries: [{ path: 'a.ts', rule: 'P1', signature: 'x', count: 1 }] }],
+      ['scripts/perf-hygiene-baseline.json', { entries: [], maxAllowDirectives: 1 }, { entries: [], maxAllowDirectives: 2 }],
+      ['scripts/perf-hygiene-exemptions.json', { entries: [] }, { entries: [{ path: 'a.ts', rule: 'P1', signature: 'x', owner: 'me', reason: 'migration', expiresAt: '2099-01-01' }] }],
+      ['scripts/perf-envelope-baseline.json', { metrics: { projectorSetCalls: 1 }, history: [] }, { metrics: { projectorSetCalls: 2 }, history: [] }],
+      ['scripts/arch-hub-baseline.json', { sessionUiStateMaxFields: 23, chatStoreMaxBytes: 100, history: [] }, { sessionUiStateMaxFields: 24, chatStoreMaxBytes: 100, history: [] }],
     ];
     for (const [rel, before, after] of regressions) {
       if (!detectBaselineRegression(rel, before, after).length) failures.push(`膨胀/删除未被阻断 ${rel}`);
     }
+    if (!detectBaselineRegression('scripts/perf-envelope-baseline.json', { metrics: { a: 1, b: 1 }, history: [] }, { metrics: { a: 1 }, history: [] }).length) {
+      failures.push('删除包络指标键未被拦截');
+    }
+    if (!validateBaselineDocument('scripts/perf-envelope-baseline.json', { metrics: { a: 3 }, history: [{ metric: 'a', reason: 'bad', before: 0, after: 2 }] }).length) {
+      failures.push('包络 history 与 metrics 不一致未被拦截');
+    }
+    if (validateBaselineDocument('scripts/perf-envelope-baseline.json', { metrics: { a: 1 }, history: [{ metric: 'a', reason: 'tighten', before: 0, after: 2 }] }).length) {
+      failures.push('包络合法收紧被误报');
+    }
+    if (!detectBaselineRegression('scripts/perf-hygiene-baseline.json', null, { entries: [], maxAllowDirectives: 1 }).length) {
+      failures.push('新建基线携带 maxAllowDirectives 上限未被拦截');
+    }
     if (detectBaselineRegression('scripts/engine-capability-evidence-baseline.json', null, { unproven: [] }).length) {
       failures.push('新建零债务 capability-evidence 基线被误报');
+    }
+    if (!detectBaselineRegression('scripts/perf-hygiene-baseline.json', null, { entries: [{ path: 'a.ts', rule: 'P1', signature: 'x', count: 1, reason: 'legacy debt' }] }).length) {
+      failures.push('新建非零 perf-hygiene 基线未被拦截');
     }
     for (const badDoc of [
       { unproven: [], contradictions: ['kimi.totalTokens'] },

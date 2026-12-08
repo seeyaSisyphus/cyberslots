@@ -52,7 +52,7 @@ const DOMAINS = [
   { key: 'worktree', file: 'worktree.md', title: '工作区 / Worktree / Git', trigger: '`src/main/worktree/**`、任何 git 子进程；影子 git、隔离工作区与合流、文件预览与变更清单、数据目录迁移' },
   { key: 'browser-computer', file: 'browser-computer.md', title: '内置浏览器 / 电脑控制', trigger: '`src/main/webbrowser`、`src/main/browser`、`src/main/computer`；内置浏览器窗口/网络/下载/权限闸、录制、桌面侧车' },
   { key: 'ui', file: 'ui.md', title: '双端 UI 规范', trigger: '渲染层任何视觉/交互改动（桌面及双端共享）：弹层/浮层、滚动与贴底、TopRails、输入框、Markdown/代码块、工具卡、圆角/动效/主题' },
-  { key: 'process', file: 'process.md', title: '工程流程 / 门禁 / 测试', trigger: '`scripts/**`、测试/门禁/构建/打包、i18n 新增键、原子写、开机自启注册、公共件提取与架构体量棘轮' },
+  { key: 'process', file: 'process.md', title: '工程流程 / 门禁 / 测试', trigger: '`scripts/**`、测试/门禁/构建/打包、性能/热路径/预算/豁免、i18n 新增键、原子写、开机自启注册、公共件提取与架构体量棘轮' },
 ];
 const ARCH_FILE = 'architecture.md';
 

@@ -2,6 +2,7 @@
  * Renderer outbox bridge — thin mirror & IPC proxy to Main's authoritative OutboxStore.
  */
 
+import { isMainOwnedQueueEventType } from '@shared/engineEventPerfPolicy';
 import type { ChatSelection, EngineEvent, EngineId, QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
 import { useTrustStore } from './trustStore';
 import { rlog } from '../log/logger';
@@ -24,16 +25,8 @@ let unsubOutboxSnapshot: (() => void) | undefined;
 let unsubOutboxDispatchNotice: (() => void) | undefined;
 const snapshotSeq = new Map<string, number>();
 
-const MAIN_OWNED_QUEUE_EVENTS = new Set<string>([
-  'cron.enqueue',
-  'remote.enqueue',
-  'remote.steer',
-  'remote.remove',
-  'remote.move',
-]);
-
 export function isMainOwnedQueueEvent(event: EngineEvent): boolean {
-  return MAIN_OWNED_QUEUE_EVENTS.has(event.type);
+  return isMainOwnedQueueEventType(event.type);
 }
 
 export function resetOutboxBridgeForTest(): void {

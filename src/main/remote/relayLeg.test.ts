@@ -16,6 +16,7 @@ import {
   RAW_EVENT_HIGH_WATER_BYTES,
   RelayLeg,
 } from './relayLeg';
+import { REMOTE_EVENT_CONTRACTS } from '@shared/remoteEventContracts';
 
 function makeLegWithStubWs(bufferedAmount: number) {
   const leg = new RelayLeg('ws://127.0.0.1:0/ws', 'r0', {
@@ -88,6 +89,16 @@ describe('RelayLeg.sendRaw backpressure', () => {
     expect(ctrlOk).toBe(true);
     expect(send).toHaveBeenCalledTimes(6);
     expect(terminate).not.toHaveBeenCalled();
+  });
+
+  it('全注册表背压声明与高水位实测行为一致', () => {
+    for (const [method, contract] of Object.entries(REMOTE_EVENT_CONTRACTS)) {
+      const { leg, send } = makeLegWithStubWs(RAW_EVENT_HIGH_WATER_BYTES + 1);
+      const sent = leg.sendRaw({ v: 1, conn: 'c1', rpc: { jsonrpc: '2.0', method, params: {} } });
+      const shouldShed = contract.backpressure === 'shed-ephemeral' || contract.backpressure === 'drop-frame';
+      expect(sent, `${method} (${contract.backpressure})`).toBe(!shouldShed);
+      expect(send.mock.calls).toHaveLength(shouldShed ? 0 : 1);
+    }
   });
 
   it('超过 RAW_CRITICAL_HIGH_WATER_BYTES 时拒发所有帧并 terminate 断开防 OOM', () => {

@@ -35,6 +35,7 @@ import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './d
 import { appendPendingMessage } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
+import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perfMonitor';
 import { useTrustStore } from './trustStore';
 
 import { antigravityModelsForSession } from './antigravityCatalogLoader';
@@ -445,6 +446,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       raceStore.setRaceView(id, undefined);
     }
     if (prevSessionId && prevSessionId !== id) touchHistory(prevSessionId); // 刚切走的会话仍视为最近使用
+    if (prevSessionId !== id) markSessionSwitchStart(id);
     set({ activeSessionId: id });
     touchHistory(id); // 已水合历史切回也算最近使用，LRU 不误杀刚切走的会话
     void window.cyberslots.sessionMarkRead(id);
@@ -453,7 +455,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         m.id === id ? { ...m, unread: false, interrupted: undefined } : m,
       ),
     }));
+    const wasHydrated = get().ui[id]?.hydrated === true;
     get().hydrateSession(id);
+    if (wasHydrated) markSessionSwitchIpcSettled(id);
     // 预热引擎：恢复态会话不再等首条消息才懒启动，选中即唤醒，
     // 模型/思考深度选择器、命令等立即就绪，首次发送也无启动延迟。
     // 防抖：停留满 WARM_UP_DELAY 且仍是当前会话才真正预热。

@@ -11,6 +11,7 @@
 import WebSocket from 'ws';
 
 import type { RelayEnvelope } from '@shared/remote';
+import { getRemoteEventContract } from '@shared/remoteEventContracts';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { diagnoseRelayDns } from './relayDnsDiagnostic';
@@ -42,7 +43,6 @@ export const RAW_EVENT_HIGH_WATER_BYTES = 4 * 1024 * 1024;
 /** 出站硬断线水位（32MiB）：积压到 32MiB 说明链路彻底阻塞，主动 terminate 触发断线重连与 session.sync 全量对账。 */
 export const RAW_CRITICAL_HIGH_WATER_BYTES = 32 * 1024 * 1024;
 const BACKPRESSURE_WARN_INTERVAL_MS = 5_000;
-const EPHEMERAL_SHEDDABLE_METHODS = new Set(['device.metrics']);
 
 /** 单次重连延时（不含 jitter）：正常走指数曲线，「被顶替 / 密钥错」走固定慢档 ——
  *  后者是 relay 明确拒绝，快重试只会更吵（双实例抢位还会互相踢）。
@@ -171,8 +171,11 @@ export class RelayLeg {
       return false;
     }
     const method = 'method' in frame.rpc && typeof frame.rpc.method === 'string' ? frame.rpc.method : undefined;
+    const backpressure = method === undefined ? undefined : getRemoteEventContract(method)?.backpressure;
     const isSheddableTap =
-      !frame.relay && !('id' in frame.rpc) && method !== undefined && EPHEMERAL_SHEDDABLE_METHODS.has(method);
+      !frame.relay &&
+      !('id' in frame.rpc) &&
+      (backpressure === 'shed-ephemeral' || backpressure === 'drop-frame');
     if (isSheddableTap && buffered > RAW_EVENT_HIGH_WATER_BYTES) {
       const now = Date.now();
       if (now - this.lastBackpressureWarnAt >= BACKPRESSURE_WARN_INTERVAL_MS) {

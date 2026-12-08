@@ -401,6 +401,70 @@
         "scripts/check-engine-literals.mjs",
         "scripts/engine-onboard-inventory.mjs"
       ]
+    },
+    {
+      "id": "performance-budgets",
+      "description": "消息库、侧车、投影、常驻、算价、中继与移动热路径改动触发硬件无关复杂度与内存预算回归",
+      "patterns": [
+        "src/shared/perf*",
+        "src/shared/boundedCache*",
+        "src/shared/engineEventOwnership.ts",
+        "src/shared/engineEventPerfPolicy.ts",
+        "src/shared/remoteEventContracts.ts",
+        "src/shared/channelPerfPolicy.ts",
+        "src/shared/sessionScopedRegistry.ts",
+        "src/shared/ipc.ts",
+        "src/shared/domain/session.ts",
+        "src/main/ipc/*.ipc.ts",
+        "src/main/remote/rpc*",
+        "src/main/remote/remoteService*",
+        "src/main/system/managedRuntime*",
+        "src/main/util/ipcHandle*",
+        "src/main/util/ipcSend*",
+        "src/main/engine/messageStore*",
+        "src/main/engine/transcriptSidecar*",
+        "src/shared/messageOps*",
+        "src/shared/messageFold*",
+        "src/main/engine/session/sessionUsageRuntimeCoordinator*",
+        "src/main/engine/subagentStream*",
+        "src/main/remote/relayLeg*",
+        "src/main/remote/remotePerfGuard*",
+        "src/main/engine/session/sessionEventRouter*",
+        "src/renderer/src/store/desktopEventProjector*",
+        "src/renderer/src/store/chatStoreRuntime*",
+        "src/renderer/src/store/outboxBridge*",
+        "src/renderer/src/store/*Store*.ts",
+        "mobile/src/store/remoteStore*",
+        "mobile/src/store/*Store*.ts",
+        "mobile/src/store/volatileSessionLru*",
+        "scripts/perf-envelope-baseline.json"
+      ],
+      "vitest": [
+        "test/perf/perfBudget.test.ts",
+        "test/perf/helpers.test.ts",
+        "test/perf/perfArchitectureInvariants.test.ts",
+        "test/perf/envelope.test.ts",
+        "src/shared/engineEventPerfPolicy.test.ts",
+        "src/shared/channelPerfPolicy.test.ts",
+        "src/shared/sessionScopedRegistry.test.ts",
+        "src/main/system/managedRuntime.test.ts",
+        "src/main/util/ipcSend.test.ts",
+        "src/main/remote/remoteService.perfGuard.test.ts",
+        "mobile/src/store/remoteStore.volatileLru.test.ts",
+        "src/main/engine/messageStore.test.ts",
+        "src/main/engine/transcriptSidecar.test.ts",
+        "src/main/engine/subagentStream.test.ts",
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.cache.test.ts",
+        "src/main/remote/relayLeg.test.ts",
+        "src/renderer/src/store/desktopEventProjector.test.ts",
+        "src/renderer/src/store/chatStoreRuntime.evict.test.ts",
+        "mobile/src/store/remoteStore.perf.test.ts"
+      ],
+      "scripts": [
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/arch-hub-guard.mjs",
+        "scripts/check-deps.mjs"
+      ]
     }
   ]
 }

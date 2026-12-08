@@ -1,4 +1,5 @@
 import { MainEnvelopeSequencer, type EngineEventLane } from '@shared/envelopeSequence';
+import { SessionScopedRegistry } from '@shared/sessionScopedRegistry';
 import {
   isEngineStreamEvent,
   isHostSessionEvent,
@@ -49,10 +50,11 @@ export type { EventRouterHost, RuntimeSnap };
 export class SessionEventRouter {
   readonly domainEvents: SessionDomainEventPort = createDomainEventPort();
   private readonly sequencer = new MainEnvelopeSequencer();
-  private readonly runtimeFolds = new Map<string, SessionRuntimeFoldState>();
+  private readonly sessionResources = new SessionScopedRegistry({ evictionPolicy: { kind: 'session-bound' } });
+  private readonly runtimeFolds = this.sessionResources.createMap<string, SessionRuntimeFoldState>();
   private adapterEpochDrops = 0;
-  private readonly adapterEpochWarnAt = new Map<string, number>();
-  private readonly adapterEpochDropsSinceWarn = new Map<string, number>();
+  private readonly adapterEpochWarnAt = this.sessionResources.createMap<string, number>();
+  private readonly adapterEpochDropsSinceWarn = this.sessionResources.createMap<string, number>();
   private readonly localListeners = new Map<string, Set<(event: EngineEvent) => void>>();
   private readonly metaListeners = new Set<() => void>();
   private readonly retryRouter: SessionRetryRouter;
@@ -73,6 +75,14 @@ export class SessionEventRouter {
 
   getAdapterEpochDrops(): number {
     return this.adapterEpochDrops;
+  }
+
+  disposeSessionResources(sessionId: string): void {
+    this.sessionResources.disposeSession(sessionId);
+  }
+
+  disposeAllSessionResources(): void {
+    this.sessionResources.disposeAll();
   }
 
   forgetSessionEpochWarn(sessionId: string): void {
@@ -100,7 +110,7 @@ export class SessionEventRouter {
     this.clearSessionListeners(sessionId);
     this.forgetSessionEpochWarn(sessionId);
     this.sequencer.forgetSession(sessionId);
-    this.runtimeFolds.delete(sessionId);
+    this.sessionResources.disposeSession(sessionId);
   }
 
   /** 应用退出（disposeAll，契约 448）：清定时器、退还剩余在途批处理远程队列并清空监听映射。 */
@@ -114,11 +124,9 @@ export class SessionEventRouter {
     if (pendingBatch.length > 0) {
       this.host.setBatchQueue([]);
     }
-    this.adapterEpochWarnAt.clear();
-    this.adapterEpochDropsSinceWarn.clear();
+    this.sessionResources.disposeAll();
     this.localListeners.clear();
     this.metaListeners.clear();
-    this.runtimeFolds.clear();
     this.sequencer.bumpEpoch();
     this.domainEvents.clear();
   }

@@ -8,6 +8,11 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { createTestLiveSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { setUserPricing } from '../../usage/pricing';
+import { log } from '../../log/logger';
+
+vi.mock('../../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
 import type { UsageLedgerEntry, UsageRow } from '../../usage/usageLedger';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './sessionUsageRuntimeCoordinator';
 
@@ -135,6 +140,22 @@ function makeHarness() {
 describe('SessionUsageRuntimeCoordinator ownUsageCost caching', () => {
   afterEach(() => {
     setUserPricing([]);
+    vi.mocked(log.warn).mockReset();
+  });
+
+  it('reports slow pricing with cache-hit state and no message payload', () => {
+    const h = makeHarness();
+    const clock = vi.spyOn(globalThis.performance, 'now').mockReturnValueOnce(0).mockReturnValueOnce(120);
+    try {
+      h.coordinator.ownUsageCost('race-role-1');
+      expect(log.warn).toHaveBeenCalledWith('perf.store', 'usage pricing slow', {
+        sessionId: 'race-role-1',
+        ms: 120,
+        cacheHit: false,
+      });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('reuses cached cost without re-reading messages on repeated calls and shields against caller mutation', () => {

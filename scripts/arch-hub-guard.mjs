@@ -2,7 +2,7 @@
 /**
  * arch-hub-guard — 架构枢纽薄入口与显式端口纯度守卫（契约 344 / 契约 619）。
  *
- * 守护 4 个关键架构枢纽，防止多会话合并或功能迭代把已经拆薄的入口塞胖、或把显式端口退化成宿主耦合：
+ * 守护 4 个传输/端口枢纽与核心 Store、性能策略真源，防止入口与核心状态重新膨胀：
  *   H1 (`src/shared/types.ts`)         纯 Barrel：只允许带 from 的 re-export 语句，禁止本地声明与普通 import。
  *   H2 (`src/main/ipc.ts`)             薄聚合器：禁止导入/调用 ipcMain，体量严控在 <=20 分支 / <=120 语句 / <=12KB。
  *   H3 (`src/main/remote/rpcHandler.ts`) 纯字典派发：`RpcHandler.handle()` 禁止 switch 与 >10 条语句，文件 <=60 分支 / <=240 语句 / <=24KB。
@@ -33,11 +33,18 @@ const HUB_PATHS = Object.freeze({
 
 const H2_LIMITS = Object.freeze({ branches: 20, statements: 120, bytes: 12000 });
 const H3_LIMITS = Object.freeze({ branches: 60, statements: 240, bytes: 24000, handleStatements: 10 });
+const H5_DEFAULT_LIMITS = Object.freeze({ sessionUiStateMaxFields: 23, chatStoreMaxBytes: 78370 });
+const H5_BASELINE = 'scripts/arch-hub-baseline.json';
+const H6_SOURCES = Object.freeze({
+  desktop: 'src/renderer/src/store/desktopEventProjector.ts',
+  outbox: 'src/renderer/src/store/outboxBridge.ts',
+  relay: 'src/main/remote/relayLeg.ts',
+});
 const FORBIDDEN_IPC_METHODS = new Set(['handle', 'on', 'handleOnce', 'once']);
 
 const USAGE = `用法：node scripts/arch-hub-guard.mjs [选项]
 
-默认：校验 4 个架构枢纽（H1 types.ts / H2 ipc.ts / H3 rpcHandler.ts / H4 sessionPort.ts）。
+默认：校验 H1–H6（传输/端口枢纽、核心 Store 上限与性能策略真源）。
   --root <dir>   指定工作区根目录（默认仓库根）
   --json         stdout 输出机器可读 JSON
   --selftest     运行真仓验证与正/反例夹具自检
@@ -302,12 +309,87 @@ export function checkH4SessionPort(root) {
   return { ok: problems.length === 0, problems, metrics };
 }
 
+export function checkH5CoreStoreBudget(root) {
+  const typesPath = 'src/renderer/src/store/chatStoreTypes.ts';
+  const storePath = 'src/renderer/src/store/chatStore.ts';
+  const types = readHub(root, 'H5', typesPath);
+  const store = readHub(root, 'H5', storePath);
+  const problems = [];
+  if (types.error) problems.push(types.error);
+  if (store.error) problems.push(store.error);
+  if (problems.length) return { ok: false, problems, metrics: null };
+  const baselinePath = join(root, H5_BASELINE);
+  const limits = existsSync(baselinePath)
+    ? { ...H5_DEFAULT_LIMITS, ...JSON.parse(readFileSync(baselinePath, 'utf8')) }
+    : H5_DEFAULT_LIMITS;
+  let fields = 0;
+  let declarations = 0;
+  for (const statement of types.sf.statements) {
+    if (!ts.isInterfaceDeclaration(statement) || statement.name.text !== 'SessionUiState') continue;
+    declarations += 1;
+    fields += statement.members.filter(ts.isPropertySignature).length;
+    if (statement.heritageClauses?.length) problems.push('[H5] SessionUiState 禁止 extends/声明继承，防止绕过顶层字段预算');
+  }
+  if (declarations === 0) problems.push('[H5] 找不到 interface SessionUiState（fail-closed）');
+  if (fields > limits.sessionUiStateMaxFields) problems.push(`[H5] SessionUiState 顶层字段 ${fields} > ${limits.sessionUiStateMaxFields}，新功能应独立建细粒度 Store`);
+  if (store.metrics.bytes > limits.chatStoreMaxBytes) problems.push(`[H5] chatStore.ts bytes=${store.metrics.bytes} > ${limits.chatStoreMaxBytes}`);
+  return { ok: problems.length === 0, problems, metrics: { sessionUiStateFields: fields, chatStoreBytes: store.metrics.bytes, limits } };
+}
+
+export function checkH6PerfPolicySources(root) {
+  const problems = [];
+  for (const [kind, rel] of Object.entries(H6_SOURCES)) {
+    const loaded = readHub(root, 'H6', rel);
+    if (loaded.error) {
+      problems.push(loaded.error);
+      continue;
+    }
+    const required = kind === 'relay' ? '@shared/remoteEventContracts' : '@shared/engineEventPerfPolicy';
+    let importsSource = false;
+    const unwrap = (node) => {
+      let current = node;
+      while (current && (ts.isAsExpression(current) || ts.isSatisfiesExpression(current) || ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current))) current = current.expression;
+      return current;
+    };
+    const visit = (node) => {
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === required && !node.importClause?.isTypeOnly) importsSource = true;
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && /(?:event|method|batchable|queue)/iu.test(node.name.text)) {
+        const init = unwrap(node.initializer);
+        if (init && ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === 'Set') {
+          problems.push(`[H6] ${rel}:${lineOf(loaded.sf, node)}: 禁止恢复本地事件/方法 Set ${node.name.text}`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(loaded.sf);
+    if (!importsSource) problems.push(`[H6] ${rel}: 必须消费 ${required} 穷举策略表`);
+  }
+  return { ok: problems.length === 0, problems, metrics: null };
+}
+
+function acceptH5Expansion(root, reason) {
+  const current = checkH5CoreStoreBudget(root);
+  if (!current.metrics) throw new Error(`无法读取 H5 当前指标：${current.problems.join('；')}`);
+  const rel = join(root, H5_BASELINE);
+  const before = existsSync(rel) ? JSON.parse(readFileSync(rel, 'utf8')) : {};
+  const next = {
+    version: 1,
+    sessionUiStateMaxFields: Math.max(before.sessionUiStateMaxFields ?? 0, current.metrics.sessionUiStateFields),
+    chatStoreMaxBytes: Math.max(before.chatStoreMaxBytes ?? 0, current.metrics.chatStoreBytes),
+    history: [...(before.history ?? []), { at: new Date().toISOString(), reason, sessionUiStateFields: current.metrics.sessionUiStateFields, chatStoreBytes: current.metrics.chatStoreBytes }],
+  };
+  writeFileSync(rel, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return next;
+}
+
 export function checkArchHubs(root = ROOT) {
   const hubs = {
     H1: checkH1TypesBarrel(root),
     H2: checkH2IpcAggregator(root),
     H3: checkH3RpcHandler(root),
     H4: checkH4SessionPort(root),
+    H5: checkH5CoreStoreBudget(root),
+    H6: checkH6PerfPolicySources(root),
   };
   const problems = Object.values(hubs).flatMap((r) => r.problems);
   return { ok: problems.length === 0, hubs, problems };
@@ -330,13 +412,20 @@ function seedValidHubRepo(dir) {
     join(dir, HUB_PATHS.H4),
     "import type { EngineId } from '@shared/types';\nexport interface SessionQueryPort { list(): EngineId[]; }\nexport interface SessionCommandPort { rename(id: string): void; }\nexport type SessionPort = SessionCommandPort & SessionQueryPort;\n",
   );
+  mkdirSync(dirname(join(dir, 'src/renderer/src/store/chatStoreTypes.ts')), { recursive: true });
+  mkdirSync(dirname(join(dir, H6_SOURCES.relay)), { recursive: true });
+  writeFileSync(join(dir, 'src/renderer/src/store/chatStoreTypes.ts'), `export interface SessionUiState {\n${Array.from({ length: 23 }, (_, i) => `  f${i}: number;`).join('\n')}\n}\n`);
+  writeFileSync(join(dir, 'src/renderer/src/store/chatStore.ts'), 'export const store = 1;\n');
+  writeFileSync(join(dir, H6_SOURCES.desktop), "import { isBatchableUiEventType } from '@shared/engineEventPerfPolicy';\nexport const f = isBatchableUiEventType;\n");
+  writeFileSync(join(dir, H6_SOURCES.outbox), "import { isMainOwnedQueueEventType } from '@shared/engineEventPerfPolicy';\nexport const f = isMainOwnedQueueEventType;\n");
+  writeFileSync(join(dir, H6_SOURCES.relay), "import { getRemoteEventContract } from '@shared/remoteEventContracts';\nexport const f = getRemoteEventContract;\n");
 }
 
 function runSelftest() {
   const failures = [];
   const realRes = checkArchHubs(ROOT);
   if (!realRes.ok) {
-    failures.push(`真实仓库当前 4 个架构枢纽未全部通过：${realRes.problems.join('；')}`);
+    failures.push(`真实仓库当前 H1–H6 未全部通过：${realRes.problems.join('；')}`);
   }
 
   const tmp = mkdtempSync(join(tmpdir(), 'cs-arch-hub-selftest-'));
@@ -412,6 +501,48 @@ function runSelftest() {
         content: 'export interface SessionQueryPort {}\n',
         needle: 'SessionCommandPort',
       },
+      {
+        label: 'H5-session-ui-fields-overflow',
+        rel: 'src/renderer/src/store/chatStoreTypes.ts',
+        content: `export interface SessionUiState {\n${Array.from({ length: 24 }, (_, i) => `  f${i}: number;`).join('\n')}\n}\n`,
+        needle: '[H5]',
+      },
+      {
+        label: 'H5-chat-store-bytes-overflow',
+        rel: 'src/renderer/src/store/chatStore.ts',
+        content: `export const store = '${'x'.repeat(79_000)}';\n`,
+        needle: '[H5]',
+      },
+      {
+        label: 'H5-interface-merge-and-extends',
+        rel: 'src/renderer/src/store/chatStoreTypes.ts',
+        content: `export interface SessionUiState extends ExtraState {\n${Array.from({ length: 23 }, (_, i) => `  f${i}: number;`).join('\n')}\n}\nexport interface SessionUiState { extra: string; }\n`,
+        needle: '[H5]',
+      },
+      {
+        label: 'H6-local-event-set',
+        rel: H6_SOURCES.desktop,
+        content: "import { isBatchableUiEventType } from '@shared/engineEventPerfPolicy';\nconst BATCHABLE_UI_EVENTS = new Set(['text.delta']);\nexport const f = isBatchableUiEventType;\n",
+        needle: '[H6]',
+      },
+      {
+        label: 'H6-outbox-asserted-local-set',
+        rel: H6_SOURCES.outbox,
+        content: "import { isMainOwnedQueueEventType } from '@shared/engineEventPerfPolicy';\nconst queueEvents = new Set(['remote.enqueue']) as ReadonlySet<string>;\nexport const f = [isMainOwnedQueueEventType, queueEvents];\n",
+        needle: '[H6]',
+      },
+      {
+        label: 'H6-comment-is-not-policy-import',
+        rel: H6_SOURCES.outbox,
+        content: "// @shared/engineEventPerfPolicy\nexport const queueEvents = new Set(['remote.enqueue']);\n",
+        needle: '[H6]',
+      },
+      {
+        label: 'H6-relay-local-method-set',
+        rel: H6_SOURCES.relay,
+        content: "const EPHEMERAL_SHEDDABLE_METHODS = new Set(['device.metrics']);\nexport const f = EPHEMERAL_SHEDDABLE_METHODS;\n",
+        needle: '[H6]',
+      },
     ];
 
     for (const c of cases) {
@@ -432,7 +563,7 @@ function runSelftest() {
       return 1;
     }
     console.log(
-      `[arch-hub] selftest 通过：真仓 4 枢纽通过 + 合法夹具通过 + ${cases.length} 个反例（H1–H4）全部按预期拦截。`,
+      `[arch-hub] selftest 通过：真仓 6 项检查通过 + 合法夹具通过 + ${cases.length} 个反例（H1–H6）全部按预期拦截。`,
     );
     return 0;
   } finally {
@@ -445,11 +576,15 @@ function parseArgs(argv) {
   let json = false;
   let selftest = false;
   let help = false;
+  let acceptH5 = false;
+  let reason;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') help = true;
     else if (a === '--json') json = true;
     else if (a === '--selftest') selftest = true;
+    else if (a === '--accept-h5-expansion') acceptH5 = true;
+    else if (a === '--reason') reason = argv[++i];
     else if (a === '--root') {
       const val = argv[++i];
       if (!val) throw new UsageError('--root 缺少目录参数');
@@ -464,7 +599,7 @@ function parseArgs(argv) {
       throw new UsageError(`未知参数：${a}`);
     }
   }
-  return { root, json, selftest, help };
+  return { root, json, selftest, help, acceptH5, reason };
 }
 
 function isMain() {
@@ -492,11 +627,20 @@ if (isMain()) {
   if (opts.selftest) {
     process.exit(runSelftest());
   }
+  if (opts.acceptH5) {
+    if (!opts.reason?.trim()) {
+      console.error('[arch-hub] --accept-h5-expansion 必须同时提供非空 --reason');
+      process.exit(2);
+    }
+    const next = acceptH5Expansion(opts.root, opts.reason);
+    console.log(`[arch-hub] H5 上限已显式调整并留痕：fields=${next.sessionUiStateMaxFields}, bytes=${next.chatStoreMaxBytes}`);
+    process.exit(0);
+  }
   const result = checkArchHubs(opts.root);
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
   } else if (result.ok) {
-    console.log('[arch-hub] OK（扫描 4 个架构枢纽：H1 types.ts / H2 ipc.ts / H3 rpcHandler.ts / H4 sessionPort.ts，全部通过）');
+    console.log('[arch-hub] OK（H1 types.ts / H2 ipc.ts / H3 rpcHandler.ts / H4 sessionPort.ts / H5 核心 Store / H6 策略真源，全部通过）');
   } else {
     console.error(`[arch-hub] 失败（${result.problems.length} 项）：`);
     for (const p of result.problems) console.error(`  ✗ ${p}`);

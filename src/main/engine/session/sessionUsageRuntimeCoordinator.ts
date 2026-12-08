@@ -17,6 +17,8 @@ import {
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
 import { usageSeedFromMessages } from '@shared/usageSeed';
+import { PERF_BUDGETS, PERF_SLOW_OPS_PER_WINDOW, PERF_THROTTLE_MS, PERF_WINDOW_MS, perfLoggingEnabled } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 import { log } from '../../log/logger';
 import {
   entryCurrency,
@@ -249,6 +251,9 @@ export class SessionUsageRuntimeCoordinator {
   private readonly recentCheckpointQuintuples = new Map<string, Array<{ turnId: number; quintuple: string }>>();
   private readonly messageSummaryCache = new Map<string, MessageTimingSummaryCacheEntry>();
   private readonly ownUsageCostCache = new Map<string, OwnUsageCostCacheEntry>();
+  private pricingWarnWindowAt = 0;
+  private pricingWarnCount = 0;
+  private lastPricingWarnAt = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly host: UsageRuntimeHost) {}
 
@@ -550,6 +555,7 @@ export class SessionUsageRuntimeCoordinator {
   }
 
   ownUsageCost(sessionId: string): OwnUsageCostResult | null {
+    const startedAt = perfNow();
     const meta = this.host.sessions.get(sessionId)?.meta;
     if (!meta) return null;
     const settings = this.host.settings.get();
@@ -581,6 +587,7 @@ export class SessionUsageRuntimeCoordinator {
         sameSessionLedgerEntry(hit.sessionRollback, sessionRollback)
       ) {
         touchLru(this.ownUsageCostCache, sessionId, hit, USAGE_COST_CACHE_MAX);
+        this.notePricingDuration(sessionId, startedAt, true);
         return cloneOwnUsageCostResult(hit.result);
       }
     }
@@ -674,7 +681,23 @@ export class SessionUsageRuntimeCoordinator {
         USAGE_COST_CACHE_MAX,
       );
     }
+    this.notePricingDuration(sessionId, startedAt, false);
     return result;
+  }
+
+  private notePricingDuration(sessionId: string, startedAt: number, cacheHit: boolean): void {
+    if (!perfLoggingEnabled()) return;
+    const now = perfNow();
+    const ms = Math.max(0, now - startedAt);
+    if (ms < PERF_BUDGETS['usage.price'].warnMs) return;
+    if (now - this.pricingWarnWindowAt >= PERF_WINDOW_MS) {
+      this.pricingWarnWindowAt = now;
+      this.pricingWarnCount = 0;
+    }
+    if (this.pricingWarnCount >= PERF_SLOW_OPS_PER_WINDOW || now - this.lastPricingWarnAt < PERF_THROTTLE_MS.storePrice) return;
+    this.pricingWarnCount += 1;
+    this.lastPricingWarnAt = now;
+    log.warn('perf.store', 'usage pricing slow', { sessionId, ms: Math.round(ms * 10) / 10, cacheHit });
   }
 
   turnUsageCosts(sessionId: string, turns: TurnUsageCostRequest[]): TurnUsageCost[] {

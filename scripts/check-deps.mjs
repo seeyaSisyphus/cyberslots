@@ -36,6 +36,9 @@
  *   D14 dialect-pure     引擎方言/纯解码器（dialect/**、dialect.ts、dialectInbound.ts、*WireDecoder.ts）
  *                        禁止依赖 Node 内置 I/O/进程/网络/加密包与 Adapter/ServerHost/WsClient/SessionManager/
  *                        AccountPool/Warmup/session/** / providers/**（value / type / dynamic 全拦）
+ *   D15 non-chat-no-heavy-data
+ *                        导航、总控台、设置与新建非正文组件禁止 import chatStoreRuntime 淘汰内部 API
+ *                        与 messageStore/messageFold/messageOps/messageWindow 等重消息数据模块（全依赖类型）
  *
  * 口径：
  *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
@@ -91,6 +94,7 @@ export const RULES = {
   D12: 'transport-no-bypass',
   D13: 'ipc-composer-no-direct-engine-import',
   D14: 'dialect-pure',
+  D15: 'non-chat-no-heavy-data',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -247,6 +251,9 @@ const RPC_HANDLER_DOMAIN_DIRS = [
 /** D12：IPC 域注册模块禁止运行时直连已由 ApplicationServices 封装的领域目录（type 放行）。 */
 const IPC_DOMAIN_MOD_RE = /^src\/main\/ipc\/[^/]+\.ipc\.ts$/;
 const IPC_CONVERGED_DOMAIN_DIRS = ['src/main/cron', 'src/main/race', 'src/main/worktree'];
+const D15_FROM_RE = /^src\/renderer\/src\/components\/|^mobile\/src\/(?:components|pages)\//u;
+const D15_CONVERSATION_RE = /(?:^|\/)(?:ChatView|MessageList|MessageItem|MessageBubble|Race[^/]*|SideChat[^/]*|StreamPane|SessionPage|TurnParts|TurnRail|PermissionSheet|QuestionPin|PlanDocPanel|PlanWidget|BackgroundRail|WorkflowRail|SessionUsageChip|Composer)\.tsx$|\/(?:race|stream)\/|^mobile\/src\/pages\/session\//u;
+const D15_TARGET_RE = /(?:chatStoreRuntime|messageStore|messageFold|messageFoldHelpers|messageOps|messageWindow)\.ts$/u;
 
 function adapterOf(p) {
   const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
@@ -366,6 +373,7 @@ export function violationsOf(edges) {
     ) {
       add('D13', e);
     }
+    if (D15_FROM_RE.test(from) && !D15_CONVERSATION_RE.test(from) && D15_TARGET_RE.test(to)) add('D15', e);
   }
   return [...out].sort();
 }
@@ -732,6 +740,17 @@ function selftest() {
       'src/renderer/src/components/Composer.tsx',
       "import { A } from './composer/AntigravityAccountMenu';\nexport const C = A;\n",
     );
+    // D15：非正文功能组件不得回读重消息数据；正文组件保持合法
+    put('src/renderer/src/store/chatStoreRuntime.ts', 'export const runtime = 1;\n');
+    put('src/shared/messageFold.ts', 'export const fold = 1;\n');
+    put('src/renderer/src/components/mission/BadPanel.tsx', "import { runtime } from '../../store/chatStoreRuntime';\nexport const bad = runtime;\n");
+    put('src/renderer/src/components/SettingsView.tsx', "import { fold } from '@shared/messageFold';\nexport const bad = fold;\n");
+    put('src/renderer/src/components/MessageList.tsx', "import { fold } from '@shared/messageFold';\nexport const good = fold;\n");
+    put('src/renderer/src/components/Sidebar.tsx', "import { fold } from '@shared/messageFold';\nexport const sidebar = fold;\n");
+    put('src/renderer/src/components/SettingsAccountDialog.tsx', "import { fold } from '@shared/messageFold';\nexport const settings = fold;\n");
+    put('src/renderer/src/components/ArchivedView.tsx', "import { fold } from '@shared/messageFold';\nexport const archived = fold;\n");
+    put('mobile/src/pages/ArchivePage.tsx', "import { fold } from '@shared/messageFold';\nexport const archive = fold;\n");
+    put('src/renderer/src/components/newPanel/FuturePanel.tsx', "import { fold } from '@shared/messageFold';\nexport const future = fold;\n");
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -807,6 +826,14 @@ function selftest() {
     expect(!has('D12', 'src/main/ipc/race.ipc.ts', 'src/main/race/r.ts'), 'D12 不应拦 ipc/*.ipc→race type');
     expect(has('D13', 'src/main/ipc/engine.ipc.ts', 'src/main/engine/codex/b.ts'), 'D13 应拦 ipc→具体引擎');
     expect(has('D13', 'src/renderer/src/components/Composer.tsx', 'src/renderer/src/components/composer/AntigravityAccountMenu.tsx'), 'D13 应拦 Composer→具体引擎 UI 子模块');
+    expect(has('D15', 'src/renderer/src/components/mission/BadPanel.tsx', 'src/renderer/src/store/chatStoreRuntime.ts'), 'D15 应拦总控台→chatStoreRuntime');
+    expect(has('D15', 'src/renderer/src/components/SettingsView.tsx', 'src/shared/messageFold.ts'), 'D15 应拦设置→messageFold');
+    expect(!has('D15', 'src/renderer/src/components/MessageList.tsx', 'src/shared/messageFold.ts'), 'D15 不应拦正文组件');
+    expect(has('D15', 'src/renderer/src/components/Sidebar.tsx', 'src/shared/messageFold.ts'), 'D15 默认应拦 Sidebar');
+    expect(has('D15', 'src/renderer/src/components/SettingsAccountDialog.tsx', 'src/shared/messageFold.ts'), 'D15 默认应拦全部设置面板');
+    expect(has('D15', 'src/renderer/src/components/ArchivedView.tsx', 'src/shared/messageFold.ts'), 'D15 应拦桌面归档页');
+    expect(has('D15', 'mobile/src/pages/ArchivePage.tsx', 'src/shared/messageFold.ts'), 'D15 应拦手机归档页');
+    expect(has('D15', 'src/renderer/src/components/newPanel/FuturePanel.tsx', 'src/shared/messageFold.ts'), 'D15 应拦未来非正文面板');
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
@@ -863,7 +890,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D14 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D15 正反例 + 棘轮三态）');
   return 0;
 }
 

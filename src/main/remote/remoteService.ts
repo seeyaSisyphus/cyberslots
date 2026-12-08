@@ -22,6 +22,7 @@ import { hostname } from 'node:os';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
+import { channelPerfPolicyFor, PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, PartialEngineMap, SessionMeta } from '@shared/types';
 import { hiddenModelSlugs } from '@shared/modelCatalog';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
@@ -47,6 +48,8 @@ import { sliceInheritedHistory } from '@shared/raceContext';
 import type { RemoteEventMap, RemoteEventMethod } from '@shared/remoteEventContracts';
 import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
 import { RemoteSyncVersionTracker } from './remoteSyncVersions';
+import { guardRemotePushFrequency, guardRpcResponsePayload } from './remotePerfGuard';
+export { resetRemotePerfGuardsForTest } from './remotePerfGuard';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteEventVisible,
@@ -169,12 +172,7 @@ const UPDATED_FLUSH_MS = 16;
 const TURN_ENDED_DELAY_MS = 250;
 /** session.listChanged 防抖。 */
 const LIST_CHANGED_DEBOUNCE_MS = 500;
-/** 慢调用告警阈值（ms）：超过它就在 `rpc ok` 之外**再**打一条 `rpc slow`（warn），
- *  并带上 handler 经 ctx.diag 报的成因（阶段耗时/规模）。
- *  为什么需要：`rpc ok.ms` 只说「多慢」，不说「为什么慢」——线上排查时 7.8s 的
- *  worktree.pendingSummary 到底是几个 worktree、几个 git 进程、卡在哪一阶段，
- *  全靠人肉反推。1s 是「用户能感觉到卡」的量级，低于它的调用不刷屏。 */
-const SLOW_RPC_WARN_MS = 1_000;
+/** 慢 RPC 阈值由共享通道预算决定：默认 1000ms 保留跨中继/多 worktree 聚合的体感档位。 */
 /** 流式快照节流：text.delta / thinking.delta 攒批后以 append 增量推手机（实时回显）。
  *  150ms 一批（~6.7 帧/s，与终端流同频）——手机端有 drip 平滑层
  *  （mobile/src/hooks/useDripText.ts）按 40ms 节拍匀速释放，缩短首字延迟与批次空窗。 */
@@ -769,7 +767,10 @@ export class RemoteService {
     }
     // 命名空间键查找：跨腿同 connId 不命中（防串腿冒名）；未知 conn 丢弃。
     if (typeof frame.conn !== 'string' || !this.conns.has(`${leg.tag}:${frame.conn}`)) return;
-    void this.handleClientRpc(`${leg.tag}:${frame.conn}`, rpcFrame);
+    void this.handleClientRpc(`${leg.tag}:${frame.conn}`, rpcFrame).catch((err) => {
+      if (err instanceof PerfBudgetViolationError) return;
+      log.error(SCOPE, 'rpc dispatch failed', { conn: `${leg.tag}:${frame.conn}` }, err instanceof Error ? err : undefined);
+    });
   }
 
   private handleRelayControl(leg: RelayLeg, method: string | undefined, params: unknown): void {
@@ -878,14 +879,25 @@ export class RemoteService {
       // null 是合法结果（如 session.undoPreview 无快照时返回 null），必须原样下发；
       // 仅 undefined（void 方法）补空对象，保证响应帧始终带 result 字段。
       // 历史 bug：result ?? {} 把 null 改成 {}，手机端 UndoSheet 读 preview.files.length 直接崩到错误边界。
+      guardRpcResponsePayload(method, result);
       this.respond(connId, id, result === undefined ? {} : result, ctx.sync);
       const ms = Date.now() - started;
       log.info(SCOPE, 'rpc ok', { method, ms, conn: connId });
       // 慢调用单独留痕（含成因）：`rpc ok` 的行结构与既有分析口径不变，这条是增量。
-      if (ms >= SLOW_RPC_WARN_MS) {
+      if (ms >= channelPerfPolicyFor('rpc', method).warnMs) {
         log.warn(SCOPE, 'rpc slow', { method, ms, conn: connId, ...(ctx.diag ?? {}) });
       }
     } catch (err) {
+      if (err instanceof PerfBudgetViolationError) {
+        log.warn('perf.remote', 'perf.strict', {
+          method,
+          detail: err.detail,
+          estimatedBytes: err.estimatedBytes,
+          limitBytes: err.limitBytes,
+        });
+        this.respondError(connId, id, -32603, 'perf_budget_exceeded', { detail: err.detail });
+        throw err;
+      }
       if (err instanceof RemoteError) {
         this.respondError(connId, id, err.code, err.message, err.data);
         log.info(SCOPE, 'rpc error', { method, code: err.code, ms: Date.now() - started, conn: connId });
@@ -1024,6 +1036,7 @@ export class RemoteService {
     const sync = this.syncVersions.stampEvent(method, payload);
     this.resume.recordBroadcast(method, payload, sync);
     const rpc = sync ? { jsonrpc: '2.0' as const, method, params: payload, sync } : { jsonrpc: '2.0' as const, method, params: payload };
+    guardRemotePushFrequency(method);
     for (const conn of this.conns.values()) {
       if (!conn.authed || !conn.leg || conn.rawConnId === undefined) continue;
       if (this.resume.shouldSuppressForHiddenConn(conn.connId, method, payload)) continue;
@@ -1038,6 +1051,7 @@ export class RemoteService {
     const payload = sanitizeIncrementalWirePatch(method, params) as RemoteEventMap[M];
     const sync = this.syncVersions.stampEvent(method, payload);
     const rpc = sync ? { jsonrpc: '2.0' as const, method, params: payload, sync } : { jsonrpc: '2.0' as const, method, params: payload };
+    guardRemotePushFrequency(method);
     conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc });
   }
 

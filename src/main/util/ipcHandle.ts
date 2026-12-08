@@ -18,7 +18,11 @@
 
 import { ipcMain } from 'electron';
 
+import { checkChannelPayload, ipcBudgetFor, PerfBudgetViolationError, perfStrictEnabled } from '@shared/channelPerfPolicy';
+import { PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
+import { PerfWindowRegistry, perfNow } from '@shared/perfWindow';
 import { log } from '../log/logger';
+import { registerManagedInterval, type ManagedIntervalHandle } from '../system/managedRuntime';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type IpcHandler = (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown;
@@ -84,9 +88,75 @@ function summarizeArg(arg: unknown, depth = 0): unknown {
   return summarizeValue(arg, depth);
 }
 
-/** 入参摘要（仅失败路径调用，不进热路径）。 */
+/** 入参摘要（仅失败与已封顶的慢告警路径调用，不进正常热路径）。 */
 export function summarizeIpcArgs(args: unknown[]): unknown {
   return args.map((arg) => summarizeArg(arg));
+}
+
+function summarizePerfIpcArgs(args: unknown[]): unknown {
+  return args.map((arg) => (typeof arg === 'string' ? lenOnly(arg) : summarizeArg(arg)));
+}
+
+export class IpcPerformanceTracker {
+  private readonly windows = new PerfWindowRegistry();
+
+  constructor(
+    private readonly logger: Pick<typeof log, 'info' | 'warn'> = log,
+    private readonly now: () => number = perfNow,
+  ) {}
+
+  async measure<T>(channel: string, args: unknown[], fn: () => Promise<T>, summarize?: (args: unknown[]) => unknown): Promise<T> {
+    if (!perfLoggingEnabled()) return fn();
+    const startedAt = this.now();
+    try {
+      return await fn();
+    } finally {
+      const ms = Math.max(0, this.now() - startedAt);
+      const { budgetMs } = ipcBudgetFor(channel);
+      const observation = this.windows.observe(channel, ms, budgetMs, this.now());
+      if (observation.reportSlow) {
+        const safeArgs = summarize ? summarize(args) : summarizePerfIpcArgs(args);
+        this.logger.warn('perf.ipc', 'ipc slow', { channel, ms: Math.round(ms * 10) / 10, budgetMs, args: safeArgs });
+      }
+    }
+  }
+
+  drain(): void {
+    const now = this.now();
+    const ready = this.windows.drainReady(now);
+    const droppedChannels = this.windows.drainDroppedKeys();
+    if (ready.length === 0 && droppedChannels === 0) return;
+    const ops = ready
+      .sort(([, a], [, b]) => b.count - a.count)
+      .slice(0, 8)
+      .map(([channel, summary]) => ({ channel, ...summary }));
+    this.logger.info('perf.ipc', 'window', { ops, additionalChannels: Math.max(0, ready.length - ops.length), droppedChannels });
+  }
+}
+
+const ipcPerformance = new IpcPerformanceTracker();
+let ipcPerfTimer: ManagedIntervalHandle | undefined;
+const lastPayloadWarnAt = new Map<string, number>();
+
+function ensureIpcPerfTimer(): void {
+  if (ipcPerfTimer?.active || !perfLoggingEnabled()) return;
+  ipcPerfTimer = registerManagedInterval('ipc-perf-window', PERF_THROTTLE_MS.ipcDrain, () => ipcPerformance.drain());
+}
+
+function guardResponsePayload(channel: string, value: unknown): void {
+  if (!perfStrictEnabled() && !perfLoggingEnabled()) return;
+  const { sample, violation } = checkChannelPayload('ipc', channel, value);
+  if (!violation) return;
+  const now = Date.now();
+  if (now - (lastPayloadWarnAt.get(channel) ?? Number.NEGATIVE_INFINITY) < PERF_THROTTLE_MS.ipcDrain) return;
+  lastPayloadWarnAt.set(channel, now);
+  log.warn('perf.ipc', 'payload bloat', {
+    channel,
+    estimatedBytes: sample.bytes,
+    limitBytes: violation.limitBytes,
+    sampledNodes: sample.nodes,
+    truncated: sample.truncated,
+  });
 }
 
 /** 注册一个带统一错误日志（含通道名 + 入参摘要）的 invoke handler。`scope` 缺省 `ipc`。 */
@@ -96,10 +166,22 @@ export function handleIpc(
   scope = 'ipc',
   summarize: (args: unknown[]) => unknown = summarizeIpcArgs,
 ): void {
+  ensureIpcPerfTimer();
   ipcMain.handle(channel, async (e, ...args) => {
     try {
-      return await fn(e, ...args);
+      const result = await ipcPerformance.measure(channel, args, async () => fn(e, ...args), summarize === summarizeIpcArgs ? undefined : summarize);
+      guardResponsePayload(channel, result);
+      return result;
     } catch (err) {
+      if (err instanceof PerfBudgetViolationError) {
+        log.warn('perf.ipc', 'perf.strict', {
+          channel,
+          detail: err.detail,
+          estimatedBytes: err.estimatedBytes,
+          limitBytes: err.limitBytes,
+        });
+        throw err;
+      }
       // err 原样交给 logger（不筛 Error）：`throw 'string'` 这类非 Error 抛值
       // 也要能落进 err 字段 —— logger 的 serializeErr 接受任意值，此前的
       // `instanceof Error` 筛法会把它们静默丢成 undefined。

@@ -8,7 +8,7 @@
  *  - 数组记长度 + 前两项，嵌套深度封顶 3。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn() } }));
 vi.mock('../log/logger', () => ({
@@ -17,8 +17,14 @@ vi.mock('../log/logger', () => ({
 
 import { ipcMain } from 'electron';
 
+import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { log } from '../log/logger';
-import { handleIpc, summarizeIpcArgs } from './ipcHandle';
+import { handleIpc, IpcPerformanceTracker, summarizeIpcArgs } from './ipcHandle';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
+});
 
 describe('summarizeIpcArgs — 可定位但不记正文', () => {
   it('标识/路径类字段原样保留（定位价值所在）', () => {
@@ -109,6 +115,21 @@ describe('handleIpc — 失败日志', () => {
     expect(log.error).toHaveBeenLastCalledWith('web', 'handler failed', expect.anything(), err);
   });
 
+  it('严格态超体积响应抛专用异常且不污染业务 error 日志，生产态只告警并正常返回', async () => {
+    const payload = 'x'.repeat(300 * 1024);
+    vi.stubEnv('CS_PERF_STRICT', '1');
+    vi.stubEnv('NODE_ENV', 'development');
+    handleIpc('t:bloat', () => payload);
+    await expect(registered()({})).rejects.toBeInstanceOf(PerfBudgetViolationError);
+    expect(log.warn).toHaveBeenCalledWith('perf.ipc', 'perf.strict', expect.objectContaining({ channel: 't:bloat' }));
+    expect(vi.mocked(log.error).mock.calls.filter((call) => call[2]?.channel === 't:bloat')).toHaveLength(0);
+
+    vi.stubEnv('CS_PERF_STRICT', '0');
+    handleIpc('t:bloat-production', () => payload);
+    await expect(registered()({})).resolves.toBe(payload);
+    expect(log.warn).toHaveBeenCalledWith('perf.ipc', 'payload bloat', expect.objectContaining({ channel: 't:bloat-production' }));
+  });
+
   it('通道可覆盖参数摘要：授权码与 localhost 回调 URL 均不进入日志', async () => {
     const secret = '4/test-only-authorization-code';
     const input = `http://localhost:12345/callback?code=${secret}&state=test`;
@@ -123,5 +144,65 @@ describe('handleIpc — 失败日志', () => {
     });
     expect(JSON.stringify(call)).not.toContain(secret);
     expect(JSON.stringify(call)).not.toContain(input);
+  });
+});
+
+describe('IpcPerformanceTracker', () => {
+  it('warns only over the channel budget and keeps message bodies out of logs', async () => {
+    const times = [0, 175, 175];
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const tracker = new IpcPerformanceTracker(logger, () => times.shift() ?? 175);
+    await tracker.measure('session:list', [{ text: 'secret message body' }], async () => 'ok');
+    expect(logger.warn).toHaveBeenCalledWith('perf.ipc', 'ipc slow', {
+      channel: 'session:list',
+      ms: 175,
+      budgetMs: 150,
+      args: [{ text: { len: 19 } }],
+    });
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('secret message body');
+  });
+
+  it('redacts top-level ASCII text even when it has no whitespace', async () => {
+    const times = [0, 200, 200];
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const tracker = new IpcPerformanceTracker(logger, () => times.shift() ?? 200);
+    await tracker.measure('titleGenerate', ['asciiSecret'], async () => 'ok');
+    expect(logger.warn.mock.calls[0]?.[2]).toMatchObject({ args: [{ len: 11 }] });
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('asciiSecret');
+  });
+
+  it('uses the channel custom sanitizer for slow IPC logs', async () => {
+    const times = [0, 200, 200];
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const tracker = new IpcPerformanceTracker(logger, () => times.shift() ?? 200);
+    const secret = 'authorization-code-with-url';
+    await tracker.measure('antigravity:auth', [{ url: secret }], async () => 'ok', () => [{ url: { len: secret.length } }]);
+    expect(logger.warn.mock.calls[0]?.[2]).toMatchObject({ args: [{ url: { len: secret.length } }] });
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(secret);
+  });
+
+  it('uses the centralized long-channel override and aggregates window summaries', async () => {
+    const times = [0, 1600, 1600];
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const tracker = new IpcPerformanceTracker(logger, () => times.shift() ?? 310_000);
+    await tracker.measure('session:create', [], async () => 'ok');
+    expect(logger.warn).not.toHaveBeenCalled();
+    tracker.drain();
+    expect(logger.info).toHaveBeenCalledWith('perf.ipc', 'window', {
+      ops: [expect.objectContaining({ channel: 'session:create', count: 1, max: 1600 })],
+      additionalChannels: 0,
+      droppedChannels: 0,
+    });
+  });
+
+  it('turns all IPC probes off through CS_PERF_LOG', async () => {
+    process.env.CS_PERF_LOG = '0';
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const tracker = new IpcPerformanceTracker(logger, () => 0);
+    const fn = vi.fn(async () => 'ok');
+    await tracker.measure('session:list', ['private text'], fn);
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).not.toHaveBeenCalled();
+    delete process.env.CS_PERF_LOG;
   });
 });

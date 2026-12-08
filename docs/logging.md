@@ -68,6 +68,11 @@
 | `fs` / `settings` / `quota` / `titlegen` / `terminal` / `ipc` / `compat` / `log` | 文件操作、配置读写、供应商配额、标题生成、内嵌终端、IPC 错误、兼容性审计、日志系统自身 |
 | `changes` | 变更跟踪台账（影子 git init 失败 → 回退能力失效、台账落盘失败/损坏） |
 | `mobile.boot` | 手机端启动面包屑结论（闪退归因，落 `main-` 流：`mobile boot verdict`） |
+| `perf.main` | 主进程 Event Loop lag/ELU、V8 old/large-object space、Electron 进程数与内存/CPU；30s 内部采样，5 分钟窗口摘要，压力告警触发既有诊断抓拍 |
+| `perf.ipc` | 统一 IPC 边界耗时、分通道窗口统计与慢调用（入参仅复用 `summarizeIpcArgs` 摘要） |
+| `perf.store` | 异步冷加载、侧车标记、淘汰抖动与慢算价；既有 `messageStore` 快照/常驻日志保持原口径 |
+| 渲染侧：`perf.renderer` | longtask/rAF 掉帧、切会话、projector storm、强制重水合与常驻抖动；仅可见页采样，空闲无窗口日志 |
+| 手机侧：`perf.mobile` | `refreshAll` 与切会话慢加载；仅越阈 `warn`，按 op ≥60s 节流，无常态 `info` 网络上报 |
 | 渲染侧：`app` / `chat` / `race` / `ui.error` | 启动、关键 IPC 调用失败、全局未捕获异常、ErrorBoundary |
 | 手机侧：`ui.error` / `app` / `conn` … | 全局未捕获异常、ErrorBoundary、关键连接事件（落 `mobile-` 流） |
 
@@ -138,6 +143,13 @@ rlog.error('chat', 'sessionPrompt ipc failed', { sessionId }, err);
 5. 用户操作意图（点击触发）记 `info`，自动流程的内部步骤按需 `debug`。
 6. **新增日志流**（新分片前缀）时，必须同步扩 `src/main/log/logger.ts` 的
    `sweepOldShards` 白名单正则 —— 漏改会让该流永不清理且无任何报错。
+
+### 性能遥测节流与开关
+
+- 所有 `perf.*` 只写既有 `main` / `renderer` / `mobile` JSONL，不新增分片；预算、采集下限与长 IPC 覆写集中在 `src/shared/perfBudgets.ts`。
+- 耗时使用单调钟 `performance.now()`；O(1) 定长对数直方图按 5 分钟聚合，观测间隔超过 3 个窗口周期即作废，避免休眠样本伪装成长时间超载。
+- 每 op 每窗口慢告警至多 5 条，并叠加全局/分级节流；主进程 Event Loop 告警 30s、内存/进程压力 60s、桌面 jank 30s、手机越阈告警 60s。严禁逐 delta、逐事件同步落盘。
+- 设 `CS_PERF_LOG=0` 或 `off` 可关闭全部性能探针及写盘，不新增设置页开关。桌面经加载 URL 的 `csPerfLog=off` 传递，手机经公开设置的 `perfLogEnabled` 只读投影传递，主进程日志入口再统一丢弃 `perf.*` 兜底；性能日志仍禁止消息正文、工具入参、payload、事件流、凭据与进程命令行。
 
 ## 9. 手机端启动闪退取证（bootTrace）
 
