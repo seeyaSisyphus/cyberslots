@@ -543,6 +543,28 @@ export function isRaceViewModelDismissed(
   return Boolean(dismissedSignature && dismissedSignature === vm.noticeSignature);
 }
 
+/** 宿主名下的赛马徽标（侧栏 / 手机首页卡）是否因当前活跃 rail 已被同端隐藏而应一并收起。 */
+export function isHostRaceBadgeDismissed<
+  T extends Pick<
+    RaceViewModel<string>,
+    'id' | 'parentSessionId' | 'sessions' | 'updatedAt' | 'stage' | 'needsAttention' | 'hasFinalPlan' | 'noticeSignature'
+  >,
+>(
+  races: readonly T[] | Readonly<Record<string, T>> | undefined,
+  sessionId: string,
+  dismissedSignature: string | undefined,
+  latestRaceId?: string | null,
+): boolean {
+  if (!dismissedSignature || !races) return false;
+  const list: readonly T[] = Array.isArray(races)
+    ? (races as readonly T[])
+    : Object.values(races as Readonly<Record<string, T>>);
+  const railTarget = activeRaceViewModelForSession(list, sessionId, { includeDeliveredWithPlan: true });
+  const target =
+    railTarget ?? (latestRaceId ? list.find((r) => r.id === latestRaceId && r.parentSessionId === sessionId) : undefined);
+  return target ? isRaceViewModelDismissed(target, dismissedSignature) : false;
+}
+
 /** 宿主会话是否已被归档（`@shared/race#raceHostArchived` 的视图模型同构版本）。 */
 export function isRaceViewModelHostArchived(
   vm: Pick<RaceViewModel<string>, 'parentSessionId'>,

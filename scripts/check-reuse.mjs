@@ -452,6 +452,7 @@ const REPEAT_DENYLIST = [
   'raceViewModelPriorityScore',
   'compareRaceViewModelPriority',
   'isRaceViewModelDismissed',
+  'isHostRaceBadgeDismissed',
   'isRaceViewModelHostArchived',
   'isRaceViewModelActive',
   'roleStatusForStageView',

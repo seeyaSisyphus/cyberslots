@@ -4,6 +4,7 @@ import type { RaceGroup } from './race';
 import { fallbackRemoteGroupToViewModel, viewModelToRemoteRaceGroup } from './raceSnapshotSync';
 import {
   activeRaceViewModelForSession,
+  isHostRaceBadgeDismissed,
   buildRaceRoleViewModelFields,
   compareRaceViewModelPriority,
   computeRaceViewStaticMeta,
@@ -675,5 +676,74 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
     const restored = fallbackRemoteGroupToViewModel(legacyRemote);
     expect(restored.revertingBuilder).toBe(true);
     expect(resolveRaceSurfaceActions(restored, { platform: 'mobile' }).topbar.canTuneOverall).toBe(false);
+  });
+});
+
+describe('raceViewModel · isHostRaceBadgeDismissed', () => {
+  it('无隐藏签名或无赛马列表时恒返回 false', () => {
+    const vm = makeViewModel({ id: 'r1', stage: 'building' }, { parentSessionId: 'host-1', noticeSignature: 'sig-1' });
+    expect(isHostRaceBadgeDismissed({ r1: vm }, 'host-1', undefined, 'r1')).toBe(false);
+    expect(isHostRaceBadgeDismissed({ r1: vm }, 'host-1', '', 'r1')).toBe(false);
+    expect(isHostRaceBadgeDismissed(undefined, 'host-1', 'sig-1', 'r1')).toBe(false);
+    expect(isHostRaceBadgeDismissed([], 'host-1', 'sig-1', 'r1')).toBe(false);
+  });
+
+  it('活跃 rail 目标的 noticeSignature 匹配时返回 true，签名推进变化后恢复 false', () => {
+    const building = makeViewModel(
+      { id: 'r1', stage: 'building' },
+      { parentSessionId: 'host-1', noticeSignature: 'r1:building' },
+    );
+    expect(isHostRaceBadgeDismissed({ r1: building }, 'host-1', 'r1:building', 'r1')).toBe(true);
+    expect(isHostRaceBadgeDismissed([building], 'host-1', 'r1:building', 'r1')).toBe(true);
+
+    const auditing = makeViewModel(
+      { id: 'r1', stage: 'auditing' },
+      { parentSessionId: 'host-1', noticeSignature: 'r1:auditing' },
+    );
+    expect(isHostRaceBadgeDismissed({ r1: auditing }, 'host-1', 'r1:building', 'r1')).toBe(false);
+  });
+
+  it('同宿主多场赛马优先匹配 active rail 目标，新开未完结赛马后自动恢复可见', () => {
+    const olderPlan = makeViewModel(
+      { id: 'r-old', stage: 'done', delivered: true, finalPlan: '# plan', finalPlanVersion: 1, updatedAt: 100 },
+      { parentSessionId: 'host-1', hasFinalPlan: true, noticeSignature: 'r-old:done-plan:1' },
+    );
+    const newerPlainDone = makeViewModel(
+      { id: 'r-new-plain', stage: 'done', delivered: true, updatedAt: 200 },
+      { parentSessionId: 'host-1', hasFinalPlan: false, noticeSignature: 'r-new-plain:done' },
+    );
+    // 虽 latestRaceId 为 r-new-plain，但 rail 展示的是 olderPlan，隐藏 olderPlan 后徽标应随同收起
+    expect(
+      isHostRaceBadgeDismissed(
+        { 'r-old': olderPlan, 'r-new-plain': newerPlainDone },
+        'host-1',
+        'r-old:done-plan:1',
+        'r-new-plain',
+      ),
+    ).toBe(true);
+
+    // 新发起一场进行中的赛马后，rail 目标切换为新场，旧场隐藏签名自动失效
+    const freshRunning = makeViewModel(
+      { id: 'r-fresh', stage: 'planning', updatedAt: 300 },
+      { parentSessionId: 'host-1', noticeSignature: 'r-fresh:planning' },
+    );
+    expect(
+      isHostRaceBadgeDismissed(
+        { 'r-old': olderPlan, 'r-fresh': freshRunning },
+        'host-1',
+        'r-old:done-plan:1',
+        'r-fresh',
+      ),
+    ).toBe(false);
+  });
+
+  it('rail 无活跃目标（如已完结无方案）时回退比对 latestRaceId 的通知签名', () => {
+    const doneNoPlan = makeViewModel(
+      { id: 'r1', stage: 'done', delivered: true, updatedAt: 200 },
+      { parentSessionId: 'host-1', hasFinalPlan: false, needsAttention: false, noticeSignature: 'r1:done-v1' },
+    );
+    expect(isHostRaceBadgeDismissed({ r1: doneNoPlan }, 'host-1', 'r1:done-v1', 'r1')).toBe(true);
+    expect(isHostRaceBadgeDismissed({ r1: doneNoPlan }, 'host-1', 'r1:building', 'r1')).toBe(false);
+    expect(isHostRaceBadgeDismissed({ r1: doneNoPlan }, 'host-2', 'r1:done-v1', 'r1')).toBe(false);
   });
 });

@@ -1379,4 +1379,29 @@ M3-3 宿主写锁（2026-11-26）只规划了「锁 + 直达 + 放行」三件�
 
 ---
 
+## 赛马 rail 隐藏联动宿主赛马徽标（左侧对话菜单 / 手机首页对话卡）（2026-12-08 追加，契约 567 延伸 / 793）
+
+**用户诉求**：用户提出「赛马 rail 点了隐藏，左侧对话菜单、手机首页对话卡里的赛马图标也应该跟着隐藏」。
+
+### ① 判据：功能设计遗漏（同一隐藏交互只规划了 rail 本身，非纯代码 bug）
+
+2026-11-15 的赛马行条隐藏（契约 567）只规划了「rail 自己退场 + 签名变化自动复活」，漏了同一场赛马在其他入口的徽标联动：桌面左侧对话菜单 `SessionRow` 的 `<RaceHorse />` 与手机首页对话卡 `SessionCard` 的 `🏇` 都只读 `hostRace.hasRace`，rail 隐藏后徽标仍常驻，形成「rail 已藏、徽标还在」的同一状态两处不一致。属「同一交互多条入口只规划了其中一条」的设计遗漏。
+
+### ② 改法
+
+- **共享判定（`src/shared/raceViewModel.ts`）** —— 新增 `isHostRaceBadgeDismissed(races, sessionId, dismissedSignature, latestRaceId)`：优先取宿主当前活跃 rail 目标（`activeRaceViewModelForSession(list, sessionId, { includeDeliveredWithPlan: true })`）比对 `noticeSignature`；无活跃 rail 目标时仅在 `parentSessionId === sessionId` 条件下回退 `latestRaceId`；命中判定复用 `isRaceViewModelDismissed`，不另写第二份签名逻辑。`scripts/check-reuse.mjs` 的 R1 复用防重清单登记 `isHostRaceBadgeDismissed`。
+- **桌面左侧对话菜单（`src/renderer/src/components/sidebar/SessionRow.tsx`）** —— `useRaceRailDismissed(meta.id)` 订阅同端 `cs.raceRailDismissed`；`useRaceStore` 布尔 selector 调 `isHostRaceBadgeDismissed(s.races, meta.id, dismissedRaceSig, hostRace.latestId)` 得 `raceBadgeDismissed`；`hasRace = hostRace.hasRace && !raceBadgeDismissed` 只控制 `<RaceHorse />` 徽标与 prompt Tip，不改变 `raceActive`（行尾进行态指示）、归档闸门与排序信号。
+- **手机首页对话卡（`mobile/src/components/SessionCard.tsx`）** —— 同构：`useRaceRailDismissed(session.id)` + `useRemoteStore` 布尔 selector 调 `isHostRaceBadgeDismissed(s.raceViewModels, session.id, dismissedRaceSig, hostRace.latestId)`；`hasRace` 只控制 `🏇` 徽标，`raceActive` / 运行转轮 / 归档闸门不变。
+- **恢复语义** —— 隐藏签名来自 `raceNoticeSignature`（阶段 + 状态 + `updatedAt`）：阶段推进 / 报错 / 新开赛马 / 撤销隐藏都会改变或清空签名，徽标自动恢复；`done + hasFinalPlan` 场景 rail 可展开，隐藏后徽标同样收起、撤销恢复。
+
+### ③ 验证与待实测
+
+- 回归锚点：新增 `src/renderer/src/components/Sidebar.raceDismiss.test.tsx`（2 例）与 `mobile/src/components/SessionCard.raceDismiss.test.tsx`（2 例），`src/shared/raceViewModel.test.ts` 补 `isHostRaceBadgeDismissed` 4 例（空签名 / 空列表、活跃 rail 目标匹配与推进、多场优先级与跨宿主回退、无活跃回退 `latestRaceId`）。
+- 定向 `npx vitest run` **9 文件 / 87 例全绿**（含 `Sidebar.rowActions` / `Sidebar.archiveGate` / `SessionCard.homeRefine` / `SessionCard.bgBadge` / 双端 `RaceStatusPill.render`）；`npm run typecheck` 的 node / web（含全链静态门禁）/ tests exit 0；`typecheck:mobile` 增量缓存报 `src/main/app/sessionDispatch.ts` 缺导出（并发会话在途改动，非本对话文件），移动端非增量 `tsc --noEmit -p mobile/tsconfig.json --incremental false` exit 0；`check-reuse --selftest` 通过；改动文件 `oxlint` 0 error（`SessionCard.tsx` 2 条既有未使用参数 warning 与本次无关）；`scope:check` 通过；按契约 417 **未跑全量**。
+- **待用户实测**：① 桌面端在赛马 rail 点隐藏 → 左侧该对话行赛马徽标同步消失（行尾转轮仍在、其它对话徽标不受影响），撤销或赛马推进后恢复；② 手机端左滑隐藏赛马 rail 并落盘 → 返回首页该对话卡 `🏇` 同步隐藏（运行转轮仍在），撤销 / 阶段推进 / 新赛马后恢复。
+
+**行为口诀**：**「rail 藏了，宿主徽标也得跟着藏 —— 同一场赛马在哪个入口都只该露一次；只收徽标，不动进行态与归档闸门」**。
+
+---
+
 > [← 返回总览](../index.md)

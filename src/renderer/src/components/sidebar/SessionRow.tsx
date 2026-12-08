@@ -24,7 +24,7 @@ import {
 import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock, MessagesSquare, Pencil, Pin, PinOff, Unlock } from 'lucide-react';
 
 import { timeAgo } from '@shared/format';
-import type { RaceViewModel } from '@shared/raceViewModel';
+import { isHostRaceBadgeDismissed, type RaceViewModel } from '@shared/raceViewModel';
 import {
   NO_HOST_RACE as NO_HOST_RACE_SUMMARY,
   isSessionUnreadVisible,
@@ -39,6 +39,7 @@ import { runSingleSessionArchive } from '../../store/chatStoreManageActions';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useRaceStore } from '../../store/raceStore';
+import { useRaceRailDismissed } from '../../store/raceRailDismiss';
 import {
   useHostRaceSummary,
   useSessionActivity,
@@ -419,11 +420,17 @@ export function SessionRow({
   // 最近一场 prompt 由 selector 返回字符串（latestId 换场即刷新，不订阅整张 RaceViewModel）。
   const { activity, hostSidechat } = useSessionActivityWithSidechat(meta.id);
   const hostRace = useHostRaceSummary(meta.id);
-  const hasRace = hostRace.hasRace;
+  const dismissedRaceSig = useRaceRailDismissed(meta.id);
+  const raceBadgeDismissed = useRaceStore((s) =>
+    hostRace.hasRace && dismissedRaceSig
+      ? isHostRaceBadgeDismissed(s.races, meta.id, dismissedRaceSig, hostRace.latestId)
+      : false,
+  );
+  const hasRace = hostRace.hasRace && !raceBadgeDismissed;
   const raceActive = hostRace.latestActive;
   const latestRaceId = hostRace.latestId;
   const latestRacePrompt = useRaceStore((s) =>
-    latestRaceId ? (s.races[latestRaceId]?.prompt ?? '') : '',
+    hasRace && latestRaceId ? (s.races[latestRaceId]?.prompt ?? '') : '',
   );
   const showSidechatBadge = hostSidechat.hasAttentionOrUnread;
   const sidechatBadgeTone = hostSidechat.hasAwaiting

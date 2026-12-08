@@ -3,6 +3,7 @@ import { GitBranch, Lock, MessageSquare, Pin, Play } from 'lucide-react';
 
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+import { useRaceRailDismissed } from '../store/raceRailDismiss';
 import { resumeInterruptedSession } from '../store/interruptedTasks';
 import { BrandSpinner } from './BrandSpinner';
 import { StatusBadge } from './StatusBadge';
@@ -11,6 +12,7 @@ import { AgentOrbitRing } from './AgentOrbitRing';
 import { Ic } from './TurnParts';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
+import { isHostRaceBadgeDismissed } from '@shared/raceViewModel';
 import { isSessionArchiveBlocked, isSessionTurnActive, isSessionUnreadVisible } from '@shared/sessionActivity';
 import { useHostRaceSummary, useSessionActivity } from '../hooks/useSessionActivity';
 import { useI18nStore, useT } from '../i18n';
@@ -112,7 +114,13 @@ export function SessionCard({
   // 活跃态单一真源（移动端 Hook 内已做低频签名投影）：赛马/后台/投递/starting 全同源。
   const activity = useSessionActivity(session.id);
   const hostRace = useHostRaceSummary(session.id);
-  const hasRace = hostRace.hasRace;
+  const dismissedRaceSig = useRaceRailDismissed(session.id);
+  const raceBadgeDismissed = useRemoteStore((s) =>
+    hostRace.hasRace && dismissedRaceSig
+      ? isHostRaceBadgeDismissed(s.raceViewModels, session.id, dismissedRaceSig, hostRace.latestId)
+      : false,
+  );
+  const hasRace = hostRace.hasRace && !raceBadgeDismissed;
   const raceActive = hostRace.latestActive;
   const conversationBusy = activity.conversationRunning;
   const engineStarting = activity.displayPhase === 'starting';

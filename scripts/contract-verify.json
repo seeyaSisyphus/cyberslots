@@ -4869,6 +4869,19 @@
         "src/renderer/src/components/mission/MissionControl.tsx",
         "src/renderer/src/shortcuts.ts"
       ]
+    },
+    "793": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/Sidebar.raceDismiss.test.tsx",
+        "mobile/src/components/SessionCard.raceDismiss.test.tsx",
+        "src/shared/raceViewModel.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/renderer/src/components/sidebar/SessionRow.tsx",
+        "mobile/src/components/SessionCard.tsx"
+      ]
     }
   }
 }
