@@ -1,0 +1,74 @@
+# Actions 缓存巡检 —— 仓库缓存上限 10 GB：`package-lock.json` 一改，npm 缓存与
+# electron 二进制缓存就按新 hash 各存一整套（每次约 2.5 GB），几个版本就把上限打满
+# （2026-12-08 实测 39 条 / 10.3 GB，逼近 10 GB 上限）。
+#
+# 策略：**每个前缀只保留最近访问的一条**，其余全部删除（同 lock 的 key 不变，命中不受影响；
+# 旧 lock 的缓存本来就再也命中不了）。保留最近 6 小时内新建的，避免与在跑 job 抢同一代缓存。
+name: Cache Prune
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # 每天 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Delete stale Actions caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/prune.mjs <<'JS'
+          import { writeFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+
+          const repo = process.env.REPO;
+          const gh = (args) => execFileSync('gh', args, { encoding: 'utf8', env: process.env });
+          const list = () => JSON.parse(gh(['api', `/repos/${repo}/actions/caches?per_page=100`])).actions_caches ?? [];
+
+          const caches = list();
+          const total = caches.reduce((s, c) => s + (c.size_in_bytes || 0), 0);
+          const groups = new Map();
+          for (const c of caches) {
+            const prefix = c.key.replace(/-[0-9a-f]{8,}$/i, '');
+            const cur = groups.get(prefix);
+            if (!cur || c.last_accessed_at > cur.last_accessed_at) groups.set(prefix, c);
+          }
+          const keep = new Set([...groups.values()].map((c) => c.id));
+          const fresh = Date.now() - 6 * 60 * 60 * 1000;
+          const drop = caches.filter((c) => !keep.has(c.id) && Date.parse(c.created_at) < fresh);
+
+          let freed = 0;
+          const failed = [];
+          for (const c of drop) {
+            try {
+              gh(['api', '-X', 'DELETE', `/repos/${repo}/actions/caches/${c.id}`]);
+              freed += c.size_in_bytes || 0;
+            } catch {
+              failed.push(c.id);
+            }
+          }
+          const after = list();
+          const afterBytes = after.reduce((s, c) => s + (c.size_in_bytes || 0), 0);
+          console.log(
+            `caches: ${caches.length} → ${after.length} 条；` +
+              `${(total / 1024 / 1024).toFixed(0)}MB → ${(afterBytes / 1024 / 1024).toFixed(0)}MB；` +
+              `本次删除 ${drop.length - failed.length} 条 / 释放 ${(freed / 1024 / 1024).toFixed(0)}MB` +
+              (failed.length ? `；失败 ${failed.join(',')}` : ''),
+          );
+          writeFileSync('/tmp/prune-summary.txt', `${after.length} caches / ${(afterBytes / 1024 / 1024).toFixed(0)}MB`);
+          JS
+          node /tmp/prune.mjs
+          cat /tmp/prune-summary.txt
