@@ -334,9 +334,6 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
   const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
   const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
-  const hostLockStageLabel = effectiveHostLock
-    ? t(raceStageKey(effectiveHostLock.lock.stage, Boolean(races[effectiveHostLock.lock.raceId]?.roles?.racerC)))
-    : '';
 
   const send = (opts?: { force?: boolean }): void =>
     executeComposerSend({
@@ -450,8 +447,6 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const images = attachments.filter((a) => a.isImage);
   const composerPlaceholder = composerPlaceholderText(t, {
     archived,
-    hostLocked: hostRaceLocked,
-    hostLockStageLabel,
     goalMode,
     swarmMode,
     isPlan,
@@ -571,13 +566,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
 
           {/* 代码选区引用改为行内胶囊（见 insertSelectionChip），不再占卡片行 */}
           {effectiveHostLock?.locked && !archived && (
-            <HostRaceLockBanner
-              raceId={effectiveHostLock.lock.raceId}
-              stage={effectiveHostLock.lock.stage}
-              targetRole={effectiveHostLock.lock.targetRole}
-              hasRacerC={Boolean(races[effectiveHostLock.lock.raceId]?.roles?.racerC)}
-              onUnlockOnce={() => unlockHostLockOnce(effectiveHostLock.lockKey)}
-            />
+            <HostRaceLockBanner onUnlockOnce={() => unlockHostLockOnce(effectiveHostLock.lockKey)} />
           )}
 
           <ChipInput

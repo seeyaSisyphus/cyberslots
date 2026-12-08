@@ -22,7 +22,6 @@ import type {
   RaceRoleConfigs,
   RaceSetPreJudgeModeOptions,
   RaceStage,
-  RaceSteerableRole,
   RaceUpdateRoleOptions,
 } from '@shared/race';
 import type { RaceCloneSource } from '@shared/raceM3Ui';
@@ -61,8 +60,6 @@ interface RaceState {
   tuneFocusRole: RaceRole | null;
   /** §4.3A 宿主 Composer 临时解锁记录（key = `${raceId}:${stage}`，仅内存）。 */
   hostLockUnlockedKeys: Record<string, true>;
-  /** §4.3A 从宿主锁定条跳转赛马并自动展开对应角色介入区。 */
-  interventionFocus: { raceId: string; role: RaceSteerableRole; nonce: number } | null;
   /** 纯 UI 展示关闭记录：raceId → 已关闭那一刻的错误签名（错误变化/清除时自动重武装）。 */
   errorDismissed: Record<string, string | undefined>;
   /** raceId → 整场赛马中止请求在途（顶栏中止按钮纯 UI 进行中态）。 */
@@ -88,7 +85,6 @@ interface RaceState {
     maxRepairRounds?: number,
   ): Promise<void>;
   openRace(raceId: string): void;
-  openRaceIntervention(raceId: string, role: RaceSteerableRole): void;
   closeRace(): void;
   setRaceView(sessionId: string, raceId: string | undefined): void;
   unlockHostLockOnce(lockKey: string): void;
@@ -254,7 +250,6 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   tuneOverall: false,
   tuneFocusRole: null,
   hostLockUnlockedKeys: {},
-  interventionFocus: null,
   errorDismissed: {},
   cancelling: {},
   stoppingRoles: {},
@@ -368,15 +363,6 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     if (!raceId) return;
     clearRaceTransientError(set, raceId);
     await window.cyberslots.raceRevise(raceId, annotation);
-  },
-
-  openRaceIntervention(raceId, role) {
-    const activeSessionId = getChatRaceBridge().getActiveSessionId();
-    set((s) => ({
-      activeRaceId: raceId,
-      interventionFocus: { raceId, role, nonce: (s.interventionFocus?.nonce ?? 0) + 1 },
-      ...(activeSessionId ? { raceViews: { ...s.raceViews, [activeSessionId]: raceId } } : {}),
-    }));
   },
 
   unlockHostLockOnce(lockKey) {

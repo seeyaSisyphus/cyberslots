@@ -125,7 +125,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const [tuneRole, setTuneRole] = useState<RaceRole | null>(null);
   const [tuneOverall, setTuneOverall] = useState(false);
   const [reopenTuneRounds, setReopenTuneRounds] = useState<number | null>(null);
-  const [laneAutoIntervention, setLaneAutoIntervention] = useState(false);
   const openTuneFor = (role?: RaceRole, reopenRounds?: number): void => {
     setTuneRole(role ?? null);
     setTuneOverall(false);
@@ -145,18 +144,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     setReopenTuneRounds(null);
   };
   const allRaces = useRemoteStore((s) => s.races);
-  const pendingRaceIntervention = useRemoteStore((s) => s.pendingRaceIntervention);
-  const clearPendingRaceIntervention = useRemoteStore((s) => s.clearPendingRaceIntervention);
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
   const raceViewModels = useRemoteStore((s) => s.raceViewModels);
 
-  useEffect(() => {
-    if (!pendingRaceIntervention || pendingRaceIntervention.raceId !== raceId) return;
-    setLaneAnchorId(undefined);
-    setLaneRole(pendingRaceIntervention.role);
-    setLaneAutoIntervention(true);
-    clearPendingRaceIntervention();
-  }, [pendingRaceIntervention, raceId, clearPendingRaceIntervention]);
   // 错误横幅手动关闭（仅隐藏提示；重试入口仍在横幅/泳道重试钮上），
   // 换一场赛马或错误内容变化时自动复位。
   const [errorDismissed, setErrorDismissed] = useState(false);
@@ -993,7 +983,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         onOpen={() => {
                           if (roleView?.terminalRoleState === 'skipped') return;
                           setLaneAnchorId(undefined);
-                          setLaneAutoIntervention(false);
                           setLaneRole(role);
                         }}
                       />
@@ -1031,7 +1020,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         onOpen={() => {
                           if (roleView?.terminalRoleState === 'skipped') return;
                           setLaneAnchorId(undefined);
-                          setLaneAutoIntervention(false);
                           setLaneRole(role);
                         }}
                       />
@@ -1087,11 +1075,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         readOnly={reviewing}
         reviewStage={reviewing ? shown : undefined}
         anchorMessageId={laneAnchorId}
-        autoOpenIntervention={laneAutoIntervention}
         onClose={() => {
           setLaneRole(null);
           setLaneAnchorId(undefined);
-          setLaneAutoIntervention(false);
         }}
         onTune={(role) => openTuneFor(role)}
       />

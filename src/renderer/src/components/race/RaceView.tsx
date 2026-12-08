@@ -751,7 +751,6 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   // 现场实时泳道的放大弹层（LaneZoom）。与报告 ArtifactZoom 分开
   // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
   const [zoomedLane, setZoomedLane] = useState(false);
-  const interventionFocus = useRaceStore((s) => s.interventionFocus);
   // 审计卡头 💬 追加指令按钮的展开态（泳道 hideHeader，按钮挂卡头；输入框仍在泳道内嵌）。
   const [auditorSteeringOpen, setAuditorSteeringOpen] = useState(false);
   const audit = race.audit;
@@ -759,13 +758,6 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const overrideAllowed = surface.stageBody.canOverrideAudit;
   const reopenAllowed = surface.stageBody.canReopen;
-  const auditorFocusNonce =
-    interventionFocus?.raceId === race.id && interventionFocus.role === 'auditor' ? interventionFocus.nonce : 0;
-  useEffect(() => {
-    if (auditorFocusNonce > 0 && surface.laneHeader.auditor?.showSteer) {
-      setAuditorSteeringOpen(true);
-    }
-  }, [auditorFocusNonce, surface.laneHeader.auditor?.showSteer]);
   const overrideConfirm = useArmedConfirm({
     timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
     confirmMode: surface.stageBody.overrideConfirmMode,
@@ -1119,18 +1111,10 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
   const stopRole = useRaceStore((s) => s.stopRole);
   const builderStopping = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:builder`]));
   const openTune = useRaceStore((s) => s.openTune);
-  const interventionFocus = useRaceStore((s) => s.interventionFocus);
   const [builderSteeringOpen, setBuilderSteeringOpen] = useState(false);
   const [zoomed, setZoomed] = useState(false);
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const builderActions = surface.laneHeader.builder;
-  const builderFocusNonce =
-    interventionFocus?.raceId === race.id && interventionFocus.role === 'builder' ? interventionFocus.nonce : 0;
-  useEffect(() => {
-    if (builderFocusNonce > 0 && builderActions?.showSteer) {
-      setBuilderSteeringOpen(true);
-    }
-  }, [builderFocusNonce, builderActions?.showSteer]);
   const building = !review && (race.stage === 'building' || race.stage === 'repairing');
   const builderTerminalState = race.stage === 'done' && !review ? race.roleViews.builder?.terminalRoleState : undefined;
   const builderSessionId = race.sessions.builder;

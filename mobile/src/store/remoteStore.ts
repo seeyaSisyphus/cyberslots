@@ -17,7 +17,6 @@ import { resetAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type {
   RaceFinalizeOptions,
-  RaceSteerableRole,
   RaceUpdateRoleOptions,
 } from '@shared/race';
 import type { RaceCloneSource } from '@shared/raceM3Ui';
@@ -340,8 +339,6 @@ export interface RemoteStore extends PersistedState {
   raceHostUnlockedKeys: Record<string, true>;
   /** §4.4 克隆复用配置的源草稿（由 RacePage / + 菜单写入，RaceFireSheet 关闭清零）。 */
   raceFireClone: RaceCloneSource | null;
-  /** §4.3A 从宿主锁定条跳转赛马时要求自动打开对应角色介入输入。 */
-  pendingRaceIntervention: { raceId: string; role: RaceSteerableRole; nonce: number } | null;
   /** §4.3B 最近一次同工作区并发写盘拒绝（finalize/reopen 返回 false 后由调用方弹出轻量确认）。 */
   raceLastCwdConflict: RaceCwdConflictState | null;
   /** 工具卡**大正文**缓存（key = sessionId:messageId；session.messageBody 按需拉取）。
@@ -445,9 +442,6 @@ export interface RemoteStore extends PersistedState {
   unlockRaceHostOnce: (lockKey: string) => void;
   /** §4.4 设置或清空克隆配置源。 */
   setRaceFireClone: (clone: RaceCloneSource | null) => void;
-  /** §4.3A 请求跳转赛马并展开角色介入区。 */
-  requestRaceIntervention: (raceId: string, role: RaceSteerableRole) => void;
-  clearPendingRaceIntervention: () => void;
   clearRaceCwdConflict: () => void;
   /** 按需拉取产物正文（race.artifact），结果缓存进 raceArtifacts；失败返回 false。 */
   loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind) => Promise<boolean>;
@@ -846,7 +840,6 @@ export const useRemoteStore = create<RemoteStore>()(
       raceArtifacts: {},
       raceHostUnlockedKeys: {},
       raceFireClone: null,
-      pendingRaceIntervention: null,
       raceLastCwdConflict: null,
       messageBodies: {},
       settings: null,
@@ -1357,20 +1350,6 @@ export const useRemoteStore = create<RemoteStore>()(
 
       setRaceFireClone: (clone) => {
         set({ raceFireClone: clone });
-      },
-
-      requestRaceIntervention: (raceId, role) => {
-        set((s) => ({
-          pendingRaceIntervention: {
-            raceId,
-            role,
-            nonce: (s.pendingRaceIntervention?.nonce ?? 0) + 1,
-          },
-        }));
-      },
-
-      clearPendingRaceIntervention: () => {
-        set({ pendingRaceIntervention: null });
       },
 
       clearRaceCwdConflict: () => {

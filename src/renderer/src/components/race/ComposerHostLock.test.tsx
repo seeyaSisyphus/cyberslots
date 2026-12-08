@@ -2,10 +2,9 @@
 /**
  * Composer 整机 · 宿主赛马写锁（Plan A, §4.3A）与 RaceToggle 历史/克隆菜单（§4.4）集成回归：
  * 1. 宿主存在未打断 building 赛马 → HostRaceLockBanner 出现、ChipInput 只读禁输、发送钮禁用且回车不发送；
- * 2. 点击「→ 向执行者补充指令」触发 openRaceIntervention(raceId, 'builder')；
- * 3. 点击「临时解锁」放行当前 building 阶段发送；推进到 auditing 后按阶段键自动重新锁定并指向 auditor；
- * 4. 打断态 / 只读阶段不锁宿主；
- * 5. RaceToggle 在仅活跃时直达赛马页；存在已完成历史时打开 ComposerRaceHistoryMenu（含未完成行、单活跃禁用克隆并隐藏新开入口）；全完赛后开放 <CopyPlus /> 克隆调用 openSetup(clone)。
+ * 2. 点击「本阶段放行」放行当前 building 阶段发送；推进到 auditing 后按阶段键自动重新锁定；
+ * 3. 打断态 / 只读阶段不锁宿主；
+ * 4. RaceToggle 在仅活跃时直达赛马页；存在已完成历史时打开 ComposerRaceHistoryMenu（含未完成行、单活跃禁用克隆并隐藏新开入口）；全完赛后开放 <CopyPlus /> 克隆调用 openSetup(clone)。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -49,7 +48,6 @@ if (typeof window !== 'undefined' && !window.matchMedia) {
 const INITIAL_RACE_ACTIONS = {
   openRace: useRaceStore.getState().openRace,
   openSetup: useRaceStore.getState().openSetup,
-  openRaceIntervention: useRaceStore.getState().openRaceIntervention,
   unlockHostLockOnce: useRaceStore.getState().unlockHostLockOnce,
 };
 
@@ -145,7 +143,6 @@ function installStores(draft = '', races: Record<string, RaceViewModel> = {}): v
     setupOpen: false,
     setupCloneSource: null,
     hostLockUnlockedKeys: {},
-    interventionFocus: null,
   });
 }
 
@@ -223,26 +220,21 @@ afterEach(async () => {
 });
 
 describe('Composer 整机 · Plan A 宿主写锁与 RaceToggle 历史/克隆菜单', () => {
-  it('building 锁定宿主输入/发送并跳转介入，临时解锁放行当前阶段，进入 auditing 自动重锁', async () => {
-    const interventionSpy = vi.fn((raceId: string, role: 'builder' | 'auditor') =>
-      INITIAL_RACE_ACTIONS.openRaceIntervention(raceId, role),
-    );
+  it('building 锁定宿主输入/发送，本阶段放行后恢复，进入 auditing 自动重锁', async () => {
     const buildingVm = makeVm({ id: 'r-build', stage: 'building', updatedAt: 200 });
     installStores('请帮我补充日志', { 'r-build': buildingVm });
-    useRaceStore.setState({ openRaceIntervention: interventionSpy });
 
     const { container } = await mountComposer();
 
     // 1. building 阶段：锁定横幅在位、输入框只读禁用、发送按钮禁用、回车不发送
     const banner = lockBanner(container);
     expect(banner).not.toBeNull();
-    expect(banner!.textContent).toContain('执行');
-    expect(banner!.textContent).toContain('已暂停宿主直接发送');
+    expect(banner!.textContent).toContain('宿主发送已暂停');
+    expect(banner!.textContent).not.toContain('补充指令');
 
     const input = composerInput(container);
     expect(input.getAttribute('contenteditable')).toBe('false');
     expect(input.getAttribute('aria-disabled')).toBe('true');
-    expect(input.dataset.placeholder).toContain('写盘中');
 
     const sendBtn = sendButton(container);
     expect(sendBtn.disabled).toBe(true);
@@ -253,23 +245,9 @@ describe('Composer 整机 · Plan A 宿主写锁与 RaceToggle 历史/克隆菜�
     });
     expect(sessionPromptMock).not.toHaveBeenCalled();
 
-    // 2. 点击「→ 向执行者补充指令」调用 openRaceIntervention('r-build', 'builder')
-    const goBuilderBtn = Array.from(banner!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('向执行者补充指令'),
-    );
-    expect(goBuilderBtn).toBeTruthy();
-    act(() => {
-      goBuilderBtn!.click();
-    });
-    expect(interventionSpy).toHaveBeenCalledWith('r-build', 'builder');
-    expect(useRaceStore.getState().activeRaceId).toBe('r-build');
-    expect(useRaceStore.getState().interventionFocus).toEqual(
-      expect.objectContaining({ raceId: 'r-build', role: 'builder' }),
-    );
-
-    // 3. 点击「临时解锁」：building 阶段解锁并允许真实发送
+    // 2. 点击「本阶段放行」：building 阶段解锁并允许真实发送
     const unlockBtn = Array.from(banner!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('临时解锁'),
+      b.textContent?.includes('本阶段放行'),
     );
     expect(unlockBtn).toBeTruthy();
     act(() => {
@@ -297,7 +275,7 @@ describe('Composer 整机 · Plan A 宿主写锁与 RaceToggle 历史/克隆菜�
       el.dispatchEvent(new InputEvent('input', { bubbles: true }));
     });
 
-    // 4. 阶段推进到 auditing：即使 building 曾临时解锁，新阶段自动重新锁定并指向 auditor
+    // 3. 阶段推进到 auditing：即使 building 曾放行，新阶段按阶段键自动重新锁定
     await act(async () => {
       useRaceStore.setState({
         races: {
@@ -308,24 +286,12 @@ describe('Composer 整机 · Plan A 宿主写锁与 RaceToggle 历史/克隆菜�
 
     const auditBanner = lockBanner(container);
     expect(auditBanner).not.toBeNull();
-    expect(auditBanner!.textContent).toContain('审计');
+    expect(auditBanner!.textContent).toContain('宿主发送已暂停');
     expect(composerInput(container).getAttribute('contenteditable')).toBe('false');
     expect(composerInput(container).getAttribute('aria-disabled')).toBe('true');
     expect(sendButton(container).disabled).toBe(true);
 
-    const goAuditorBtn = Array.from(auditBanner!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('向审计员补充指令'),
-    );
-    expect(goAuditorBtn).toBeTruthy();
-    act(() => {
-      goAuditorBtn!.click();
-    });
-    expect(interventionSpy).toHaveBeenCalledWith('r-build', 'auditor');
-    expect(useRaceStore.getState().interventionFocus).toEqual(
-      expect.objectContaining({ raceId: 'r-build', role: 'auditor' }),
-    );
-
-    // 5. repairing 阶段同样锁定并指向 builder；打断态或 planning 只读阶段解锁
+    // 4. repairing 阶段同样锁定；打断态或 planning 只读阶段解锁
     await act(async () => {
       useRaceStore.setState({
         races: {
@@ -335,7 +301,7 @@ describe('Composer 整机 · Plan A 宿主写锁与 RaceToggle 历史/克隆菜�
     });
     const repairBanner = lockBanner(container);
     expect(repairBanner).not.toBeNull();
-    expect(repairBanner!.textContent).toContain('向执行者补充指令');
+    expect(repairBanner!.textContent).toContain('宿主发送已暂停');
     expect(sendButton(container).disabled).toBe(true);
 
     // 运行中（inFlight）且有草稿时，「加入等待队列」按钮同样因写锁禁用

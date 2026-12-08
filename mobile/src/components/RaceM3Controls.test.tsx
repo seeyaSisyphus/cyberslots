@@ -172,18 +172,17 @@ describe('Mobile RaceM3Controls & RaceAuditCard §4.1b–§4.4', () => {
     );
     expect(elPre.querySelector('[data-testid="mobile-race-mid-prejudge"]')).not.toBeNull();
 
-    const onSteer = vi.fn();
     const onUnlock = vi.fn();
-    const elLock = mount(
-      <MobileHostRaceLockBanner stage="building" targetRole="builder" onSteerBuilder={onSteer} onUnlockOnce={onUnlock} />,
-    );
-    const steerBtn = Array.from(elLock.querySelectorAll('button')).find((b) => b.textContent?.includes('补充指令'))!;
-    const unlockBtn = Array.from(elLock.querySelectorAll('button')).find((b) => b.textContent?.includes('临时解锁'))!;
+    const elLock = mount(<MobileHostRaceLockBanner onUnlockOnce={onUnlock} />);
+    expect(elLock.textContent).toContain('宿主发送已暂停');
+    expect(elLock.textContent).not.toContain('补充指令');
+    const lockButtons = Array.from(elLock.querySelectorAll('button'));
+    expect(lockButtons).toHaveLength(1);
+    const unlockBtn = lockButtons[0]!;
+    expect(unlockBtn.textContent).toContain('本阶段放行');
     act(() => {
-      steerBtn.click();
       unlockBtn.click();
     });
-    expect(onSteer).toHaveBeenCalledTimes(1);
     expect(onUnlock).toHaveBeenCalledTimes(1);
 
     const onWait = vi.fn();
