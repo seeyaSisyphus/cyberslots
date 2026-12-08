@@ -1352,4 +1352,31 @@ M3-3 宿主写锁（2026-11-26）只规划了「锁 + 直达 + 放行」三件�
 
 **行为口诀**：**「一个锁定状态在输入区只说一次 —— 一行灰字 + 一个放行链，别用色块和双药丸解释第三遍；跨端跳转入口归赛马页，输入区只管打字」**。
 
+---
+
+## 移动端赛马产物抽屉多段弹性收缩与正文顶缘羽化（2026-12-08 追加，契约 106 / 791 收口）
+
+**用户诉求**：贴手机端赛马产物抽屉截图报「final plan v1，planA 那行 tag，在下面正文滚动后，tag 底部都没有边距，像被截断了似的」。
+
+### ① 判据：功能设计遗漏（多段抽屉只按「单滚动区」规划，非纯代码 bug）
+
+产物抽屉（`RaceArtifactSheet`）自建立起是「顶栏 + 产物 Tab 行 + 正文 + 引用栏」四段堆叠，但纵向几何只按「正文一个滚动区」规划：正文用 `max-h-[72vh]` 硬上限，四段都没有声明 flex 收缩语义。`Sheet dock` 卡片本身是 `flex max-h-[82vh] flex-col`，而带 `overflow-x-auto` 的 Tab 行按 CSS 规范 `min-height` 退化为 0 —— 长正文叠加底部安全区把总高顶过 82vh 时，被优先压扁的正是 Tab 行：Electron 离屏实测（390×844）`45.25px → 25.55px`，上下 `py-2` 各 8px 被完全挤掉、标签胶囊底缘被裁切。同批还欠一处规范收口：契约 106 的「滚动容器顶部动态羽化遮罩」只列了 `HomePage` / `SessionPage` / `SideChatOverlay` 三个容器，大抽屉正文区从未纳入 ⇒ 正文滚到 Tab 行下方时字头与标签底边硬切。
+
+### ② 改法（`mobile/src/components/RaceArtifactSheet.tsx`）
+
+- **固定段不参与压缩** —— 顶栏、`data-testid="race-artifact-tabs"` Tab 行与底部引用栏统一 `shrink-0`；Tab 行内边距 `py-2` 改 `pt-2 pb-3`（上 8px / 下 12px），给下方正文滚动留呼吸。
+- **正文接管剩余高度** —— 滚动区由 `max-h-[72vh] overflow-y-auto` 改为 `min-h-0 flex-1 overflow-y-auto overscroll-contain`，`px-5 pt-4 pb-8` 与「首标题不贴顶栏」的 `pt-4` 口径不变（契约 255），滚动穿透被隔离。
+- **顶缘羽化与复位** —— 新增 `scrollRef` + `hasScrolledTop`：`scrollTop > 2` 时挂 `linear-gradient(to bottom, transparent 0px, #000 24px, #000 100%)` 双轨 `WebkitMaskImage` / `maskImage`，滚回顶部自动撤除；`raceId:kind` 变化（切产物）时归零 `scrollTop` 并撤遮罩；关闭（`kind = null`）离场动画期间**不跳顶**，保留原滚动位置不闪空白。
+
+### ③ 验证与待用户实测
+
+- 回归锚点 `mobile/src/components/RaceArtifactSheet.test.tsx` 新增 2 例（文件 16 例全绿）：①头 / Tab 行 / 尾均含 `shrink-0`、Tab 行含 `pb-3`、正文含 `min-h-0 flex-1` 且**不含** `max-h-[72vh]`；②滚动超 2px 挂 24px 遮罩、回顶撤除、切 Tab 归零复位、关闭离场保持 `scrollTop`（两例在临时回退修复后均稳定判红，契约 203）。
+- 定向 `npx vitest run mobile/src/components/RaceArtifactSheet.test.tsx mobile/src/pages/RacePage.test.tsx mobile/src/components/RaceStatusPill.render.test.tsx` → **3 文件 / 88 例全绿**；`typecheck:mobile` / `typecheck:node` / `typecheck:tests` 与 web `tsc` exit 0，`hooks-guard` / `mobile-guard` / `arch-budget-guard` / `ui-guard` 通过；按契约 417 **未跑全量**。
+- Electron 离屏实测（390×844，真实 mobile Tailwind 产物）：修复后 Tab 行恒 `45.25px`（`pb-3` 12px 完整保留），`scrollTop=24` 时半截首行在 24px 羽化区平滑过渡；短正文时卡片自适应收缩（`276.98px`）不撑满 82vh。
+- **待用户实测**：手机端打开含多个产物（Final plan v1 / Plan A / Plan B…）且正文较长的赛马产物抽屉 → Tab 行上下留白均匀、底缘不被裁切；上滑长正文时首行在 Tab 行下方柔和渐隐；滚回顶部与切换产物时视图复位。
+
+**行为口诀**：**「抽屉里的固定段先声明 shrink-0，再把剩余高度交给正文 —— 多段抽屉不许用 max-h 抢兄弟的位置；正文滚到 Tab 底下必须有羽化过渡」**。
+
+---
+
 > [← 返回总览](../index.md)

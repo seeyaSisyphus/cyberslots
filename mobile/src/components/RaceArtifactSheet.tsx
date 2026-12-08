@@ -127,6 +127,22 @@ export default function RaceArtifactSheet({
   // 请求序号：重试可能并发多个请求，只有最后一次的结果允许改写失败态。
   const seqRef = useRef(0);
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
+  const prevArtifactKeyRef = useRef('');
+  useEffect(() => {
+    if (!kind || !effectiveKind) {
+      prevArtifactKeyRef.current = '';
+      return;
+    }
+    const nextKey = `${raceId}:${effectiveKind}`;
+    if (prevArtifactKeyRef.current !== nextKey) {
+      prevArtifactKeyRef.current = nextKey;
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+      setHasScrolledTop(false);
+    }
+  }, [kind, raceId, effectiveKind]);
+
   // 每次打开都重拉：冻结产物（plan/rebuttal）不变，finalPlan 随版本更替；
   // 新鲜度由「打开动作」保证；失败置 failed 走重试态（有本地摘要时保留摘要并提示）。
   const fetchArtifact = useCallback(() => {
@@ -148,8 +164,8 @@ export default function RaceArtifactSheet({
 
   return (
     <Sheet open={!!kind} onClose={onClose} dock>
-      {/* 顶栏：去硬线规范，依赖自然留白与字阶过渡 */}
-      <div className="flex items-center justify-between px-5 pt-3.5 pb-1">
+      {/* 顶栏：去硬线规范，依赖自然留白与字阶过渡；shrink-0 防止长正文挤压顶栏 */}
+      <div className="flex shrink-0 items-center justify-between px-5 pt-3.5 pb-1">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="shrink-0 text-[14px] font-semibold leading-none text-ink">{lastTitleRef.current}</span>
           {currentCfg && (
@@ -168,9 +184,13 @@ export default function RaceArtifactSheet({
           <X size={15} />
         </button>
       </div>
-      {/* 多产物切换 Tab：去满宽硬线，无下划实线，自然留白 */}
+      {/* 多产物切换 Tab：shrink-0 防止带 overflow-x-auto 的容器在 flex-col 下被压缩裁切标签底缘；
+          pb-3 为下方正文滚动保留充足视觉呼吸边距 */}
       {availableTabs.length > 1 && (
-        <div className="flex items-center gap-1.5 overflow-x-auto px-5 py-2 no-scrollbar">
+        <div
+          data-testid="race-artifact-tabs"
+          className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 pt-2 pb-3 no-scrollbar"
+        >
           {availableTabs.map((tab) => (
             <button
               key={tab.kind}
@@ -187,8 +207,26 @@ export default function RaceArtifactSheet({
           ))}
         </div>
       )}
-      {/* pt-4 + px-5：大抽屉充裕留白（契约 1 去硬线 + 留白通透），首标题即使被清 margin-top 也有呼吸间距 */}
-      <div data-testid="race-artifact-scroll" className="max-h-[72vh] overflow-y-auto px-5 pt-4 pb-8">
+      {/* min-h-0 flex-1 接管剩余空间并内部滚动（替代 max-h-[72vh] 挤占兄弟高度）；
+          滚动后挂载顶部 24px 羽化渐变遮罩，消除标签底边硬切字头的断裂感（契约 106）；
+          pt-4 + px-5：首标题即使被清 margin-top 也有呼吸间距（契约 255）。 */}
+      <div
+        ref={scrollRef}
+        data-testid="race-artifact-scroll"
+        onScroll={(e) => {
+          const scrolled = e.currentTarget.scrollTop > 2;
+          if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
+        }}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pt-4 pb-8"
+        style={{
+          WebkitMaskImage: hasScrolledTop
+            ? 'linear-gradient(to bottom, transparent 0px, #000 24px, #000 100%)'
+            : undefined,
+          maskImage: hasScrolledTop
+            ? 'linear-gradient(to bottom, transparent 0px, #000 24px, #000 100%)'
+            : undefined,
+        }}
+      >
         {text ? (
           <>
             {failed && (
@@ -231,7 +269,7 @@ export default function RaceArtifactSheet({
       </div>
       {text && onQuote && (
         <div
-          className="flex items-center justify-between px-5 py-2.5 bg-bg-panel/90 backdrop-blur-lg border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)]"
+          className="flex shrink-0 items-center justify-between px-5 py-2.5 bg-bg-panel/90 backdrop-blur-lg border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)]"
           style={{ paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))' }}
         >
           <span className="text-[11px] text-ink-faint truncate max-w-[180px]">

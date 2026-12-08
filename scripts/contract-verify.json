@@ -4837,6 +4837,15 @@
       ]
     },
     "791": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/RaceArtifactSheet.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceArtifactSheet.tsx"
+      ]
+    },
+    "792": {
       "kind": "invariant",
       "verify": [
         "src/shared/turnSlice.test.ts",
