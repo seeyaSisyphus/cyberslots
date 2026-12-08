@@ -4794,6 +4794,15 @@
         "src/renderer/src/components/SideChatPanel.tsx",
         "src/renderer/src/components/chatColumnLayout.ts"
       ]
+    },
+    "791": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/RaceArtifactSheet.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceArtifactSheet.tsx"
+      ]
     }
   }
 }

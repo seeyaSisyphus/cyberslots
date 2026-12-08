@@ -489,4 +489,173 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     expect(loadRaceArtifact).toHaveBeenCalledWith('race-1', 'contextSeed');
     expect(container.textContent).toContain('保留现有接口签名');
   });
+
+  it('标签行与头尾声明 shrink-0，正文接管 min-h-0 flex-1，防止长正文挤压裁切标签底边距', async () => {
+    useRemoteStore.setState({
+      raceArtifacts: {
+        'race-1:finalPlan': '# 最终方案',
+        'race-1:audit': '# 审计正文',
+      },
+      loadRaceArtifact: vi.fn().mockResolvedValue(true),
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={{
+            id: 'race-1',
+            prompt: 'p',
+            stage: 'done',
+            hasFinalPlan: true,
+            finalPlanVersion: 1,
+            audit: { passed: false, issues: ['问题 1'], hasBody: true },
+            roles: {
+              racerA: { engine: 'codex', modelId: 'gpt-5' },
+              racerB: { engine: 'kimi', modelId: 'k3' },
+              auditor: { engine: 'antigravity', modelId: 'gemini-4-neon' },
+            },
+            artifacts: { planA: true, planB: true },
+            sessions: {},
+            repairRound: 0,
+            awaitingDecision: false,
+            awaitingFinalize: false,
+            interrupted: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as never}
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          onQuote={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const tabs = container.querySelector('[data-testid="race-artifact-tabs"]');
+    const scroll = container.querySelector('[data-testid="race-artifact-scroll"]');
+    expect(tabs).not.toBeNull();
+    expect(scroll).not.toBeNull();
+
+    // 回归锁：tabs 带 overflow-x-auto（CSS 规范使 min-height 退化为 0），若缺少 shrink-0 且
+    // 正文仍用 max-h-[72vh] 而非 min-h-0 flex-1，在 max-h-[82vh] 的 Sheet 中就会压缩标签行高度并裁切底边
+    const tabTokens = tabs!.className.split(/\s+/);
+    expect(tabTokens).toContain('shrink-0');
+    expect(tabTokens).toContain('pb-3');
+    const scrollTokens = scroll!.className.split(/\s+/);
+    expect(scrollTokens).toContain('min-h-0');
+    expect(scrollTokens).toContain('flex-1');
+    expect(scrollTokens).not.toContain('max-h-[72vh]');
+
+    const card = scroll!.parentElement;
+    expect(card).not.toBeNull();
+    const header = card!.firstElementChild;
+    const footer = scroll!.nextElementSibling;
+    expect(header?.className.split(/\s+/)).toContain('shrink-0');
+    expect(footer?.className.split(/\s+/)).toContain('shrink-0');
+  });
+
+  it('正文滚动后挂载顶部羽化遮罩消除标签底边硬切，滚回顶部与切换标签时自动复位', async () => {
+    const getMask = (el: HTMLElement | null): string => {
+      if (!el) return '';
+      const key = Object.keys(el).find((k) => k.startsWith('__reactProps'));
+      const style = (key ? (el as unknown as Record<string, { style?: Record<string, string> }>)[key]?.style : {}) ?? {};
+      return style.maskImage || style.WebkitMaskImage || el.style.maskImage || el.style.webkitMaskImage || '';
+    };
+
+    useRemoteStore.setState({
+      raceArtifacts: {
+        'race-1:finalPlan': '# 最终方案\n\n第 1 段\n\n第 2 段',
+        'race-1:planA': '# 方案 A\n\n正文 A',
+      },
+      loadRaceArtifact: vi.fn().mockResolvedValue(true),
+    });
+
+    const raceProp = {
+      id: 'race-1',
+      prompt: 'p',
+      stage: 'done',
+      hasFinalPlan: true,
+      finalPlanVersion: 1,
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+      },
+      artifacts: { planA: true },
+      sessions: {},
+      repairRound: 0,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      interrupted: false,
+      createdAt: 1,
+      updatedAt: 1,
+    } as never;
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={raceProp}
+          raceId="race-1"
+          kind="finalPlan"
+          title="最终方案"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const scroll = container.querySelector('[data-testid="race-artifact-scroll"]') as HTMLDivElement | null;
+    expect(scroll).not.toBeNull();
+    expect(getMask(scroll)).toBe('');
+
+    // 向下滚动超过 2px：激活顶部羽化遮罩
+    Object.defineProperty(scroll, 'scrollTop', { value: 40, writable: true, configurable: true });
+    await act(async () => {
+      scroll!.dispatchEvent(new Event('scroll'));
+    });
+    expect(getMask(scroll)).toContain('transparent 0px');
+    expect(getMask(scroll)).toContain('24px');
+
+    // 滚回顶部（scrollTop <= 2）：撤销顶部羽化遮罩
+    Object.defineProperty(scroll, 'scrollTop', { value: 0, writable: true, configurable: true });
+    await act(async () => {
+      scroll!.dispatchEvent(new Event('scroll'));
+    });
+    expect(getMask(scroll)).toBe('');
+
+    // 再次滚动后切换产物标签：scrollTop 归零且撤除顶部遮罩
+    Object.defineProperty(scroll, 'scrollTop', { value: 40, writable: true, configurable: true });
+    await act(async () => {
+      scroll!.dispatchEvent(new Event('scroll'));
+    });
+    expect(getMask(scroll)).toContain('transparent 0px');
+
+    // 切换产物标签：scrollTop 归零且撤除顶部遮罩
+    const planATab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('方案 A'),
+    );
+    expect(planATab).toBeTruthy();
+    await act(async () => {
+      planATab!.click();
+    });
+    expect(scroll!.scrollTop).toBe(0);
+    expect(getMask(scroll)).toBe('');
+
+    // 再次滚动后关闭抽屉（kind=null）：离场动画期间不强行跳顶清零 scrollTop
+    Object.defineProperty(scroll, 'scrollTop', { value: 52, writable: true, configurable: true });
+    await act(async () => {
+      scroll!.dispatchEvent(new Event('scroll'));
+    });
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={raceProp}
+          raceId="race-1"
+          kind={null}
+          title="最终方案"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    expect(scroll!.scrollTop).toBe(52);
+  });
 });
