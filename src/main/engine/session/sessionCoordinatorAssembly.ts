@@ -21,6 +21,7 @@ import type {
 } from '@shared/types';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { OutboxStore } from '../../outbox';
+import { pathKeyOf } from '../../util/pathFlavor';
 import type { NotifyOptions } from '../../notify';
 import type { SettingsStore } from '../../config/settings';
 import type { DirectUsageRecorder } from '../../usage/directUsage';
@@ -1121,8 +1122,29 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     antigravitySlotEffortsForModel: (slot, modelId) => deps.agyRecovery.slotEffortsForModel(slot, modelId),
   });
 
+  const allRootsForMeta = (meta: SessionMeta | undefined): string[] => {
+    if (!meta) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const add = (r: string | undefined): void => {
+      if (!r) return;
+      const k = pathKeyOf(r);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(r);
+    };
+    add(meta.cwd);
+    for (const r of deps.effectiveWorkspaceRoots(meta)) add(r);
+    for (const entry of meta.worktree?.entries ?? []) add(entry.path);
+    return out;
+  };
+
   const shadowGuard = new ShadowGitGuard({
-    listSessions: () => [...state.sessions.values()].map((s) => ({ id: s.meta.id, cwd: s.meta.cwd })),
+    listSessions: () =>
+      [...state.sessions.values()].flatMap((s) => {
+        const roots = allRootsForMeta(s.meta);
+        return roots.length > 0 ? roots.map((cwd) => ({ id: s.meta.id, cwd })) : [{ id: s.meta.id, cwd: '' }];
+      }),
     sessionCatalogReady: () => sessionCatalogReadyFromFile(deps.metaFile),
     forward: deps.forward,
     sweepShadow: (liveRoots, opts) => deps.getChanges().sweepShadow(liveRoots, opts),
@@ -1135,6 +1157,20 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   changes.setLimits(deps.settings.get().shadowGit);
   changes.onShadowRefused = (root, refusal) => shadowGuard.publishRefusal(root, refusal);
   changes.onShadowRecovered = (root) => shadowGuard.clearRefusal(root);
+  changes.siblingSessionsForRoot = (root) => {
+    const key = pathKeyOf(root);
+    const ids: string[] = [];
+    for (const [id, live] of state.sessions) {
+      if (live.meta.archived) continue;
+      if (allRootsForMeta(live.meta).some((r) => pathKeyOf(r) === key)) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  };
+  changes.sessionCwdFor = (id) => state.sessions.get(id)?.meta.cwd;
+  changes.sessionWorkspaceRootsFor = (id) => allRootsForMeta(state.sessions.get(id)?.meta);
+  changes.isSessionArchived = (id) => state.sessions.get(id)?.meta.archived === true;
 
   return {
     offProtocolIssue: () => {

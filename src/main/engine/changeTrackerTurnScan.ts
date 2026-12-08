@@ -2,6 +2,18 @@ import { existsSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 
 import { log } from '../log/logger';
+import { pathKeyOf } from '../util/pathFlavor';
+import {
+  deleteByPathKey,
+  deleteByRelKey,
+  findKeyByPathKey,
+  findKeyByRelKey,
+  hasByPathKey,
+  hasByRelKey,
+  lookupByPathKey,
+  lookupByRelKey,
+  relKeyOf,
+} from './changeTrackerHistorical';
 import { reclaimAbsentConfirmedCreated, reclaimPathConfirmedCreated } from './changeTrackerAttribution';
 import {
   blobHashCandidates,
@@ -90,10 +102,10 @@ async function verifyReceiptChain(
   if (!afterHash || (afterHash.length !== 40 && afterHash.length !== 64)) {
     return { verdict: 'unknown', reason: 'missing-after-hash' };
   }
-  if (pending.receiptless?.has(rel)) return { verdict: 'unknown', reason: 'no-receipt' };
-  if (pending.receiptDropped?.has(rel)) return { verdict: 'unknown', reason: 'receipt-dropped' };
-  if (pending.concurrentEditPaths?.has(rel)) return { verdict: 'unknown', reason: 'concurrent-owners' };
-  const all = pending.receipts?.get(rel);
+  if (hasByRelKey(pending.receiptless, root, rel)) return { verdict: 'unknown', reason: 'no-receipt' };
+  if (hasByRelKey(pending.receiptDropped, root, rel)) return { verdict: 'unknown', reason: 'receipt-dropped' };
+  if (hasByRelKey(pending.concurrentEditPaths, root, rel)) return { verdict: 'unknown', reason: 'concurrent-owners' };
+  const all = lookupByRelKey(pending.receipts, root, rel);
   if (!all || all.length === 0) return { verdict: 'unknown', reason: 'no-receipt' };
   const times = host.changedInFileToolWindow(root, rel, fileToolWindows);
   if (times && !shellPathMatches(pending.shellNamed ?? new Set<string>(), rel, root)) {
@@ -153,8 +165,8 @@ async function verifyReceiptChain(
   }
   if (content === null) return { verdict: 'unknown', reason: 'no-receipt' };
   if (pending.opaqueWrites) return { verdict: 'unknown', reason: 'opaque-writes' };
-  if (pending.receiptless?.has(rel)) return { verdict: 'unknown', reason: 'no-receipt' };
-  const latest = pending.receipts?.get(rel) ?? [];
+  if (hasByRelKey(pending.receiptless, root, rel)) return { verdict: 'unknown', reason: 'no-receipt' };
+  const latest = lookupByRelKey(pending.receipts, root, rel) ?? [];
   if (latest.length !== all.length || healthy(latest).length !== latest.length) {
     return { verdict: 'unknown', reason: 'concurrent-change' };
   }
@@ -208,8 +220,8 @@ async function collectTurnStats(
   const sem = semChecked.changes;
   const semOk = safe.length === 0 ? true : semChecked.ok;
   const fmtCandidates = safe.filter((rel) => {
-    const n = num.get(rel);
-    return !sem.has(rel) && numOk && semOk && (n?.adds ?? 0) + (n?.dels ?? 0) > 0;
+    const n = lookupByRelKey(num, root, rel);
+    return !hasByRelKey(sem, root, rel) && numOk && semOk && (n?.adds ?? 0) + (n?.dels ?? 0) > 0;
   });
   const fmtCandidateSet = new Set(fmtCandidates);
   const fmtPatch =
@@ -246,21 +258,21 @@ async function collectTurnStats(
   };
   const budget = { used: 0 };
   for (const rel of files) {
-    const n = num.get(rel);
+    const n = lookupByRelKey(num, root, rel);
     const adds = n?.adds ?? 0;
     const dels = n?.dels ?? 0;
-    const r = raw.get(rel);
+    const r = lookupByRelKey(raw, root, rel);
     const entry: TurnFileStat = {
       adds,
       dels,
       status: r?.status ?? 'modified',
       afterHash: r?.newHash ?? null,
-      afterHashKnown: raw.has(rel),
-      tier: tiers.get(rel) ?? 'E3',
+      afterHashKnown: hasByRelKey(raw, root, rel),
+      tier: lookupByRelKey(tiers, root, rel) ?? 'E3',
     };
     if (fmtCandidateSet.has(rel) && fmtPatch.ok) {
-      const patch = fmtPatch.patches.get(rel);
-      const texts = fmtTexts.get(rel);
+      const patch = lookupByRelKey(fmtPatch.patches, root, rel);
+      const texts = lookupByRelKey(fmtTexts, root, rel);
       if (patch !== undefined && isEdgeWhitespaceOnlyPatch(patch, rel, texts?.from ?? null, texts?.to ?? null)) {
         entry.fmtAdds = adds;
         entry.fmtDels = dels;
@@ -305,7 +317,20 @@ function hasRejectedPendingReceipts(
   root: string,
 ): boolean {
   if (!pending) return false;
-  return evaluateTurnReceiptChainForAbs(pending, abs, normRel(root, abs)).verdict === 'reject';
+  const rawRel = normRel(root, abs);
+  const rel =
+    findKeyByRelKey(pending.receipts, root, rawRel) ??
+    findKeyByRelKey(pending.receiptDropped, root, rawRel) ??
+    findKeyByRelKey(pending.concurrentEditPaths, root, rawRel) ??
+    findKeyByRelKey(pending.files, root, rawRel) ??
+    rawRel;
+  const targetAbs =
+    findKeyByPathKey(pending.confirmedCreatedOwners, abs, root) ??
+    findKeyByPathKey(pending.pendingCreateStampOwners, abs, root) ??
+    findKeyByPathKey(pending.reconfirmedCreatedOwners, abs, root) ??
+    findKeyByPathKey(pending.reconfirmedCreatedPreText, abs, root) ??
+    abs;
+  return evaluateTurnReceiptChainForAbs(pending, targetAbs, rel).verdict === 'reject';
 }
 
 /** 回合末对未收到终态帧的写前新建路径补采签名：存在回执或曾丢弃回执时必须确定性命中 match，否则 fail-closed 撤销并固化 protectedUntracked。 */
@@ -451,7 +476,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
         const candidate: string[] = [];
         const windowSuppressed: string[] = [];
         for (const rel of changed) {
-          if (pending.files.has(rel)) {
+          if (hasByRelKey(pending.files, root, rel)) {
             candidate.push(rel);
             continue;
           }
@@ -470,7 +495,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
         const suspects: string[] = [...windowSuppressed];
         const tiers = new Map<string, EvidenceLevel>();
         for (const rel of candidate) {
-          if (pending.files.has(rel)) {
+          if (hasByRelKey(pending.files, root, rel)) {
             mine.push(rel);
             tiers.set(rel, 'E2');
           } else if (!host.ledgeredByOther(sessionId, root, rel) && shellPathMatches(shellNamed, rel, root)) {
@@ -514,27 +539,28 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               : null;
           retrySafe = false;
           for (const rel of mismatch) {
-            const abs = join(root, rel);
-            pending.files.delete(rel);
-            pending.successOwners?.delete(rel);
-            pending.receipts?.delete(rel);
-            pending.receiptless?.delete(rel);
-            pending.concurrentEditPaths?.delete(rel);
-            pending.confirmedNewFiles?.delete(abs);
-            pending.confirmedCreatedOwners?.delete(abs);
-            pending.pendingCreateStampOwners?.delete(abs);
-            pending.reconfirmedCreatedOwners?.delete(abs);
-            pending.reconfirmedCreatedPreText?.delete(abs);
-            const wasConfirmed = reclaimPathConfirmedCreated(s, abs);
+            const rawAbs = join(root, rel);
+            const abs = findKeyByPathKey(s.touched, rawAbs, root) ?? findKeyByPathKey(s.confirmedCreated, rawAbs, root) ?? rawAbs;
+            deleteByRelKey(pending.files, root, rel);
+            deleteByRelKey(pending.successOwners, root, rel);
+            deleteByRelKey(pending.receipts, root, rel);
+            deleteByRelKey(pending.receiptless, root, rel);
+            deleteByRelKey(pending.concurrentEditPaths, root, rel);
+            deleteByPathKey(pending.confirmedNewFiles, abs, root);
+            deleteByPathKey(pending.confirmedCreatedOwners, abs, root);
+            deleteByPathKey(pending.pendingCreateStampOwners, abs, root);
+            deleteByPathKey(pending.reconfirmedCreatedOwners, abs, root);
+            deleteByPathKey(pending.reconfirmedCreatedPreText, abs, root);
+            const wasConfirmed = reclaimPathConfirmedCreated(s, findKeyByPathKey(s.confirmedCreated, abs, root) ?? abs);
             const missingFromBaseline =
-              !mismatchInBaseline || !mismatchInBaseline.ok || !mismatchInBaseline.present.has(rel);
+              !mismatchInBaseline || !mismatchInBaseline.ok || !hasByRelKey(mismatchInBaseline.present, root, rel);
             // 回执校验失配且无基线（或曾标 confirmedCreated）：无论是否因 shell 窗口降级保留为 E3，
             // 一律撤销新建豁免与待补采凭证并固化 protectedUntracked，防止补采或显式普通/force revert 误删外部替换文件。
             if (wasConfirmed || missingFromBaseline) {
               s.protectedUntracked.add(abs);
               dirty = true;
             }
-            if (s.accepted.delete(abs)) {
+            if (deleteByPathKey(s.accepted, abs, root)) {
               host.markLedgerDirty();
               dirty = true;
             }
@@ -557,20 +583,21 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               if (idx >= 0) mine.splice(idx, 1);
               delete stats[rel];
               suspects.push(rel);
-              if (pending.newTouched?.delete(abs)) {
-                s.touched.delete(abs);
-                s.evidence.delete(abs);
+              if (deleteByPathKey(pending.newTouched, abs, root)) {
+                deleteByPathKey(s.touched, abs, root);
+                deleteByPathKey(s.evidence, abs, root);
+                deleteByPathKey(s.settledPaths, abs, root);
                 dirty = true;
               }
             }
           }
-          const settled = mine.filter((rel) => tiers.get(rel) !== 'E2' || pending.files.has(rel));
+          const settled = mine.filter((rel) => tiers.get(rel) !== 'E2' || hasByRelKey(pending.files, root, rel));
           if (settled.length > 0) {
             if (pending.opaqueWrites) {
               for (const st of Object.values(stats)) if (st.verified) st.verified = false;
             }
             turnStats = stats;
-            const eventFiles = settled.filter((rel) => pending.files.has(rel));
+            const eventFiles = settled.filter((rel) => hasByRelKey(pending.files, root, rel));
             const toolKeys = [...collectTurnToolKeys(pending)];
             const turnRecord: TurnRecord = {
               before: pending.hash,
@@ -578,6 +605,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               files: settled,
               eventFiles,
               ts: Date.now(),
+              root,
               ...(pending.seq !== undefined ? { turnSeq: pending.seq } : {}),
               stats,
               ...(toolKeys.length > 0 ? { toolKeys } : {}),
@@ -585,54 +613,66 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
             s.turns.push(turnRecord);
             if (s.turns.length > MAX_TURNS) s.turns.splice(0, s.turns.length - MAX_TURNS);
             for (const rel of settled) {
-              const abs = join(root, rel);
-              s.evidence.set(abs, tiers.get(rel) ?? 'E3');
+              const rawAbs = join(root, rel);
+              const abs =
+                findKeyByPathKey(s.touched, rawAbs, root) ??
+                findKeyByPathKey(s.confirmedCreated, rawAbs, root) ??
+                rawAbs;
+              const tier = tiers.get(rel) ?? 'E3';
+              s.evidence.set(abs, tier);
               const st = stats[rel];
+              (s.settledPaths ??= new Map()).set(abs, {
+                tier,
+                status: st?.status ?? 'modified',
+                ts: turnRecord.ts,
+              });
               if (st?.afterHashKnown === false) {
                 // 不可知：保守保留旧值。
               } else if (st?.afterHash) {
                 s.lastWriteHash.set(abs, st.afterHash);
               } else {
-                s.lastWriteHash.delete(abs);
+                deleteByPathKey(s.lastWriteHash, abs, root);
               }
-              if (s.confirmedCreated.has(abs)) {
-                const prevMeta = s.confirmedCreatedMeta.get(abs);
-                const hasUnstampedCreate = (pending.pendingCreateStampOwners?.get(abs)?.size ?? 0) > 0;
+              const confirmedKey = findKeyByPathKey(s.confirmedCreated, abs, root);
+              if (confirmedKey !== undefined) {
+                const prevMeta = lookupByPathKey(s.confirmedCreatedMeta, confirmedKey, root);
+                const stampOwners = lookupByPathKey(pending.pendingCreateStampOwners, confirmedKey, root);
+                const hasUnstampedCreate = (stampOwners?.size ?? 0) > 0;
                 if (prevMeta) {
-                  if (matchesFileIdentity(abs, prevMeta, root) && !hasRejectedPendingReceipts(pending, abs, root)) {
+                  if (matchesFileIdentity(confirmedKey, prevMeta, root) && !hasRejectedPendingReceipts(pending, confirmedKey, root)) {
                     // 磁盘实例与上次落盘签名完全一致且无未兑现失配回执，保持有效。
-                  } else if (!pending.opaqueWrites && st?.verified === true && matchesFileBlobHash(abs, st.afterHash)) {
+                  } else if (!pending.opaqueWrites && st?.verified === true && matchesFileBlobHash(confirmedKey, st.afterHash)) {
                     // 回执链密码学校验通过且现盘字节等于 afterHash，安全更新签名。
-                    const id = captureFileIdentity(abs, root);
+                    const id = captureFileIdentity(confirmedKey, root);
                     if (id) {
-                      s.confirmedCreatedMeta.set(abs, id);
-                      verifiedCreatedAbs.add(abs);
+                      s.confirmedCreatedMeta.set(confirmedKey, id);
+                      verifiedCreatedAbs.add(confirmedKey);
                     } else {
-                      reclaimPathConfirmedCreated(s, abs);
-                      s.protectedUntracked.add(abs);
+                      reclaimPathConfirmedCreated(s, confirmedKey);
+                      s.protectedUntracked.add(confirmedKey);
                     }
                   } else {
                     // 回合内落盘完成至 scanTurnEnd 之间（或跨回合）已被外部删建/替换（ABA）：
                     // 绝不盲目重采洗白，立即撤销新建豁免并固化 protectedUntracked。
-                    reclaimPathConfirmedCreated(s, abs);
-                    s.protectedUntracked.add(abs);
+                    reclaimPathConfirmedCreated(s, confirmedKey);
+                    s.protectedUntracked.add(confirmedKey);
                   }
-                } else if (!pending.opaqueWrites && st?.verified === true && matchesFileBlobHash(abs, st.afterHash)) {
-                  const id = captureFileIdentity(abs, root);
+                } else if (!pending.opaqueWrites && st?.verified === true && matchesFileBlobHash(confirmedKey, st.afterHash)) {
+                  const id = captureFileIdentity(confirmedKey, root);
                   if (id) {
-                    s.confirmedCreatedMeta.set(abs, id);
-                    verifiedCreatedAbs.add(abs);
+                    s.confirmedCreatedMeta.set(confirmedKey, id);
+                    verifiedCreatedAbs.add(confirmedKey);
                   } else {
-                    reclaimPathConfirmedCreated(s, abs);
-                    s.protectedUntracked.add(abs);
+                    reclaimPathConfirmedCreated(s, confirmedKey);
+                    s.protectedUntracked.add(confirmedKey);
                   }
                 } else if (hasUnstampedCreate) {
                   // 仅限本回合写前 !existsSync 且未收到任何 completed/terminal 帧的新建路径首次补采（有回执必严检）。
-                  stampUnstampedCreateAtTurnEnd(s, pending, abs, root);
+                  stampUnstampedCreateAtTurnEnd(s, pending, confirmedKey, root);
                 } else {
                   // 旧台账缺少签名或本回合无新建补采凭证：fail-closed 撤销并固化保护。
-                  reclaimPathConfirmedCreated(s, abs);
-                  s.protectedUntracked.add(abs);
+                  reclaimPathConfirmedCreated(s, confirmedKey);
+                  s.protectedUntracked.add(confirmedKey);
                 }
               }
             }
@@ -645,7 +685,10 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
             // 防「同回合取消忽略 / 添加否定规则」导致预存被忽略文件首次进入影子快照却被误判为新建：
             // 只要本回合改过任意 .gitignore，即用基线树规则复核本回合新出现的文件并写入持久化保护集。
             if (
-              changed.some((r) => r === '.gitignore' || r.endsWith('/.gitignore')) &&
+              changed.some((r) => {
+                const rk = relKeyOf(root, r);
+                return rk === '.gitignore' || rk.endsWith('/.gitignore');
+              }) &&
               typeof host.shadow.checkIgnoredAtTree === 'function'
             ) {
               const newlyVisible = settled.filter((rel) => stats[rel]?.status === 'added');
@@ -653,9 +696,9 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
                 const refTree = s.baselineHash ?? pending.hash;
                 const priorIgnore = await host.shadow.checkIgnoredAtTree(root, refTree, newlyVisible);
                 for (const rel of newlyVisible) {
-                  const abs = join(root, rel);
+                  const abs = findKeyByPathKey(s.confirmedCreated, join(root, rel), root) ?? join(root, rel);
                   // 仅对「无法证实由本会话新建」的新显露条目写入 protectedUntracked；已证实新建且未进保护集者放行。
-                  if (priorIgnore.states.get(rel) !== 'not-ignored' && !s.confirmedCreated.has(abs)) {
+                  if (lookupByRelKey(priorIgnore.states, root, rel) !== 'not-ignored' && !hasByPathKey(s.confirmedCreated, abs, root)) {
                     s.protectedUntracked.add(abs);
                     dirty = true;
                   }
@@ -667,16 +710,20 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
         retrySafe = false;
         const auditOnly = suspects.filter((rel) => host.ledgeredByOther(sessionId, root, rel));
         if (auditOnly.length > 0) {
-          s.auditTurns.push({ files: auditOnly, ts: Date.now() });
+          s.auditTurns.push({ files: auditOnly, ts: Date.now(), root });
           if (s.auditTurns.length > MAX_TURNS) s.auditTurns.splice(0, s.auditTurns.length - MAX_TURNS);
           dirty = true;
         }
         if (suspects.length > 0) {
           const seen = new Set<string>();
-          for (const t of s.suspectTurns) for (const rel of t.files) seen.add(rel);
-          const fresh = suspects.filter((rel) => !seen.has(rel));
+          const rootKey = pathKeyOf(root);
+          for (const t of s.suspectTurns) {
+            if (t.root !== undefined && pathKeyOf(t.root) !== rootKey) continue;
+            for (const rel of t.files) seen.add(relKeyOf(root, rel));
+          }
+          const fresh = suspects.filter((rel) => !seen.has(relKeyOf(root, rel)));
           if (fresh.length > 0) {
-            s.suspectTurns.push({ files: fresh, ts: Date.now() });
+            s.suspectTurns.push({ files: fresh, ts: Date.now(), root });
             if (s.suspectTurns.length > MAX_TURNS) s.suspectTurns.splice(0, s.suspectTurns.length - MAX_TURNS);
             dirty = true;
           }
@@ -705,10 +752,10 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
   if (attributed) {
     for (const rel of attributed) {
       const abs = join(root, rel);
-      const acc = s.accepted.get(abs);
-      const st = stat.get(rel);
+      const acc = lookupByPathKey(s.accepted, abs, root);
+      const st = lookupByRelKey(stat, root, rel);
       if (acc && st && acc.status === st.status && acc.adds === st.adds && acc.dels === st.dels) continue;
-      if (!s.touched.has(abs)) {
+      if (!hasByPathKey(s.touched, abs, root)) {
         s.touched.set(abs, Date.now());
         dirty = true;
       }
@@ -719,12 +766,12 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
     const e2IgnoredCheckRels: string[] = [];
     for (const abs of [...s.touched.keys()]) {
       const rel = host.relOf(root, abs);
-      if (stat.has(rel)) continue;
-      if (s.accepted.has(abs)) continue;
+      if (hasByRelKey(stat, root, rel)) continue;
+      if (hasByPathKey(s.accepted, abs, root)) continue;
       if (host.turnsFor(root, rel).length > 0) continue;
       if (host.isGitInvisible(root, abs)) continue;
       pruneCandidates.push({ abs, rel });
-      if (s.evidence.get(abs) === 'E2' && !isHeavyShadowExcludedRel(rel, root)) {
+      if (lookupByPathKey(s.evidence, abs, root) === 'E2' && !isHeavyShadowExcludedRel(rel, root)) {
         try {
           if (statSync(abs).isFile()) e2IgnoredCheckRels.push(rel);
         } catch {
@@ -740,18 +787,19 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
       // 方案 1A：AI 编辑工具（E2 证据）显式改写的 .gitignore 文件（非重目录且磁盘现存），
       // 影子 git 按契约 427 不拍基线，但保留 E2 记录供清单「已忽略」分组只读展示；
       // 确认命中忽略时固化进 protectedUntracked，探测失败（unknown）则 fail-closed 不剪枝。
-      const ignoreState = ignoredCheck?.states.get(rel);
+      const ignoreState = ignoredCheck ? lookupByRelKey(ignoredCheck.states, root, rel) : undefined;
       if (ignoreState === 'ignored') {
-        if (!s.confirmedCreated.has(abs) && !s.protectedUntracked.has(abs)) {
+        if (!hasByPathKey(s.confirmedCreated, abs, root) && !hasByPathKey(s.protectedUntracked, abs, root)) {
           s.protectedUntracked.add(abs);
           dirty = true;
         }
         continue;
       }
       if (ignoreState === 'unknown') continue;
-      s.touched.delete(abs);
-      s.evidence.delete(abs);
-      s.lastWriteHash.delete(abs);
+      deleteByPathKey(s.touched, abs, root);
+      deleteByPathKey(s.evidence, abs, root);
+      deleteByPathKey(s.lastWriteHash, abs, root);
+      deleteByPathKey(s.settledPaths, abs, root);
       reclaimPathConfirmedCreated(s, abs);
       dirty = true;
     }

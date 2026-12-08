@@ -12,6 +12,16 @@ import type { SessionChangeEntry, SessionRevertResult } from '@shared/ipc';
 import { pathKeyOf } from '../util/pathFlavor';
 import { reclaimAbsentConfirmedCreated } from './changeTrackerAttribution';
 import * as fallback from './changeTrackerFallback';
+import {
+  countActiveSessionIds,
+  deleteByPathKey,
+  findKeyByPathKey,
+  hasByPathKey,
+  lookupByPathKey,
+  lookupByRelKey,
+  lookupTurnStat,
+  relKeyOf,
+} from './changeTrackerHistorical';
 import { isOutsideRootRel, normRel, sameBlobHash, semanticCounts } from './changeTrackerSemantic';
 import type {
   DetailedDiffEntry,
@@ -39,12 +49,13 @@ export interface ChangeListHost {
   ensureCanonicalPaths(sessionId: string, root: string): void;
   state(sessionId: string): SessionState;
   canonicalAbs?(root: string, rawPath: string): string;
-  dropTurnFiles?(s: SessionState, rel: string): void;
+  dropTurnFiles?(s: SessionState, rel: string, root?: string): void;
   pathIndexFor(root: string): PathIndex;
   relOf(root: string, abs: string): string;
   turnsFor(root: string, rel: string): IndexedTurn[];
   isGitInvisible(root: string, abs: string): boolean;
   isForeign(sessionId: string, root: string, rel: string, abs: string): boolean;
+  isSessionArchived?: (sessionId: string) => boolean;
   resolveOwner(sessionId: string, abs: string): string;
   rootFor(sessionId: string, ownerId: string, fallbackRoot: string): string;
   accept(sessionId: string, root: string, path?: string, excludePaths?: ReadonlySet<string>): Promise<void>;
@@ -57,6 +68,7 @@ export interface ChangeListHost {
   ): Promise<SessionRevertResult>;
   persist?(sessionId: string): void;
   activeConfirmedNewFiles?(sessionId: string): ReadonlySet<string> | undefined;
+  pruneForeignHistoricalE3?(sessionId: string, root: string): string[];
 }
 
 /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。 */
@@ -175,7 +187,7 @@ export function hasSessionTurnStats(
   for (const abs of absPaths) {
     const rel = host.relOf(root, abs);
     for (const t of host.turnsFor(root, rel)) {
-      if (t.sid === sessionId && t.turn.stats?.[rel]) return true;
+      if (t.sid === sessionId && lookupTurnStat(t.turn.stats, root, rel)) return true;
     }
   }
   return false;
@@ -193,6 +205,7 @@ export async function runListChanges(
   if (reclaimAbsentConfirmedCreated(s, host.activeConfirmedNewFiles?.(sessionId))) {
     host.persist?.(sessionId);
   }
+  host.pruneForeignHistoricalE3?.(sessionId, root);
   if (s.touched.size === 0 && s.accepted.size === 0) return [];
   // 基线缺失（影子 git 整体失败/尚未拍到）= diffStat 恒为空，git 不可见条目照常输出。
   // 只有 touched 路径会查 stat（accepted 用落盘时的存储值）→ 无 touched 时连 diff 都不必跑。
@@ -215,27 +228,30 @@ export async function runListChanges(
   const ignoredCandidates: Array<{ abs: string; rel: string; sessions: number }> = [];
   for (const abs of s.touched.keys()) {
     const rel = host.relOf(root, abs);
-    const st = stat.get(rel);
+    const relKey = relKeyOf(root, rel);
+    const sessionCount = countActiveSessionIds(index.touched.get(relKey), sessionId, host.isSessionArchived);
+    const st = lookupByRelKey(stat, root, rel);
+    const ev = lookupByPathKey(s.evidence, abs, root);
     if (!st) {
       const untracked = fallback.untrackedListFallbackEntry(
         abs,
-        index.touched.get(rel)?.size ?? 0,
+        sessionCount,
         host.isGitInvisible(root, abs),
         diffUnavailable,
         host.isForeign(sessionId, root, rel, abs),
-        s.evidence.get(abs),
+        ev,
       );
       if (untracked) {
         out.push(untracked);
       } else if (
-        s.evidence.get(abs) === 'E2' &&
+        ev === 'E2' &&
         !host.isForeign(sessionId, root, rel, abs) &&
         !host.isGitInvisible(root, abs) &&
         !isHeavyShadowExcludedRel(rel, root)
       ) {
         try {
           if (statSync(abs).isFile()) {
-            ignoredCandidates.push({ abs, rel, sessions: index.touched.get(rel)?.size ?? 0 });
+            ignoredCandidates.push({ abs, rel, sessions: sessionCount });
           }
         } catch {
           /* 文件不存在或不可读时跳过 */
@@ -255,7 +271,7 @@ export async function runListChanges(
     // 回合2 +3 → 应显示 +8 而非 +3）。status 取首回合（本对话引入时的性质）；
     // externalModified 仍锚定最新回合的 afterHash（现态是否越过最后一次落账）。
     const turnStats = mineTurns
-      .map((t) => t.stats?.[rel])
+      .map((t) => lookupTurnStat(t.stats, root, rel))
       .filter((x): x is TurnFileStat => !!x);
     const latestStats = turnStats[turnStats.length - 1];
     // 语义行数（B）：纯格式回合按 0 计，保留文件在清单里（不隐藏）。
@@ -285,7 +301,7 @@ export async function runListChanges(
       adds,
       dels,
       status,
-      sessions: index.touched.get(rel)?.size ?? 0,
+      sessions: sessionCount,
       confidence: mineTurns.length > 0 ? 'confirmed' : 'legacy',
       ...(formatting ? { formatting } : {}),
       ...(externalModified !== undefined ? { externalModified } : {}),
@@ -294,8 +310,8 @@ export async function runListChanges(
   }
   const acceptedToCheck: Array<{ path: string; rel: string }> = [];
   for (const acc of s.accepted.values()) {
-    if (s.touched.has(acc.path)) continue;
-    if (acc.tracked === false && !host.isGitInvisible(root, acc.path) && !s.protectedUntracked.has(acc.path)) {
+    if (hasByPathKey(s.touched, acc.path, root)) continue;
+    if (acc.tracked === false && !host.isGitInvisible(root, acc.path) && !hasByPathKey(s.protectedUntracked, acc.path, root)) {
       const rel = host.relOf(root, acc.path);
       if (!isHeavyShadowExcludedRel(rel, root)) acceptedToCheck.push({ path: acc.path, rel });
     }
@@ -309,7 +325,7 @@ export async function runListChanges(
       : null;
   if (ignoredCheck) {
     for (const c of ignoredCandidates) {
-      const st = ignoredCheck.states.get(c.rel);
+      const st = lookupByRelKey(ignoredCheck.states, root, c.rel);
       if (st === 'ignored') {
         out.push({
           path: c.abs,
@@ -331,27 +347,28 @@ export async function runListChanges(
           status: 'modified',
           tracked: false,
           sessions: c.sessions,
-          ...(s.protectedUntracked.has(c.abs) ? { gitState: 'ignored' as const } : {}),
+          ...(hasByPathKey(s.protectedUntracked, c.abs, root) ? { gitState: 'ignored' as const } : {}),
         });
       }
     }
   }
   for (const acc of s.accepted.values()) {
-    if (s.touched.has(acc.path)) continue; // 再次被编辑后以待接受状态优先
+    if (hasByPathKey(s.touched, acc.path, root)) continue; // 再次被编辑后以待接受状态优先
     const rel = host.relOf(root, acc.path);
     const gitInvisible = host.isGitInvisible(root, acc.path);
     const untracked = acc.tracked === false || gitInvisible;
     const shadowIgnoredAcc =
       acc.tracked === false &&
       !gitInvisible &&
-      (s.protectedUntracked.has(acc.path) || ignoredCheck?.states.get(rel) === 'ignored');
+      (hasByPathKey(s.protectedUntracked, acc.path, root) ||
+        (ignoredCheck ? lookupByRelKey(ignoredCheck.states, root, rel) === 'ignored' : false));
     out.push({
       path: acc.path,
       name: acc.name,
       adds: acc.adds,
       dels: acc.dels,
       status: 'accepted',
-      sessions: index.touched.get(rel)?.size ?? 0,
+      sessions: countActiveSessionIds(index.touched.get(relKeyOf(root, rel)), sessionId, host.isSessionArchived),
       ...(untracked ? { tracked: false } : {}),
       // 强跟 .gitignore 文件接受后仍透传预置 ignored，让 sessionGitState 按真实 Git 覆写为 uncommitted/staged/committed。
       ...(shadowIgnoredAcc ? { gitState: 'ignored' as const } : {}),
@@ -370,14 +387,23 @@ export async function runAuditListChanges(
   const entries = await runListChanges(host, sessionId, root);
   if (s.auditTurns.length === 0 && s.suspectTurns.length === 0) return { entries, widened: 0 };
   const covered = new Set<string>();
-  for (const abs of s.touched.keys()) covered.add(host.relOf(root, abs));
-  for (const abs of s.accepted.keys()) covered.add(host.relOf(root, abs));
+  for (const abs of s.touched.keys()) {
+    const rel = host.relOf(root, abs);
+    if (!isOutsideRootRel(rel)) covered.add(relKeyOf(root, rel));
+  }
+  for (const abs of s.accepted.keys()) {
+    const rel = host.relOf(root, abs);
+    if (!isOutsideRootRel(rel)) covered.add(relKeyOf(root, rel));
+  }
+  const targetRootKey = pathKeyOf(root);
   const extra: string[] = [];
   const seen = new Set<string>();
   for (const t of [...s.auditTurns, ...s.suspectTurns]) {
+    if (t.root !== undefined && pathKeyOf(t.root) !== targetRootKey) continue;
     for (const rel of t.files) {
-      if (covered.has(rel) || seen.has(rel)) continue;
-      seen.add(rel);
+      const key = relKeyOf(root, rel);
+      if (covered.has(key) || seen.has(key)) continue;
+      seen.add(key);
       extra.push(rel);
     }
   }
@@ -395,7 +421,7 @@ export async function runAuditListChanges(
   let widened = 0;
   for (const rel of extra) {
     const abs = join(root, rel);
-    const st = stat.get(rel);
+    const st = lookupByRelKey(stat, root, rel);
     if (st) {
       entries.push({ path: abs, name: basename(rel), adds: st.adds, dels: st.dels, status: st.status, sessions: 0, confidence: 'suspected' });
       widened += 1;
@@ -419,6 +445,9 @@ export async function runAcceptChanges(
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
   const s = host.state(sessionId);
+  const healedKeys = new Set(
+    (host.pruneForeignHistoricalE3?.(sessionId, root) ?? []).map((r) => relKeyOf(root, r)),
+  );
   const { diffAvailable, stat } = await fallback.loadAcceptDiffStat(host.shadow, root, s.baselineHash);
   const excludeKeys =
     excludePaths && excludePaths.size > 0
@@ -427,51 +456,67 @@ export async function runAcceptChanges(
   const canonical = (p: string): string => (host.canonicalAbs ? host.canonicalAbs(root, p) : p);
   const targets = (path ? [path] : [...s.touched.keys()])
     .map(canonical)
-    .filter((abs) => !excludeKeys || !excludeKeys.has(pathKeyOf(abs)));
+    .filter((abs) => {
+      if (excludeKeys && excludeKeys.has(pathKeyOf(abs))) return false;
+      return !healedKeys.has(relKeyOf(root, normRel(root, abs)));
+    });
   // 强跟 .gitignore 文件（无影子基线、不在 stat 中）接受时绝不可当成「已恢复基线」摘账蒸发：
   // 先对无 stat 且非 gitInvisible 的 E2 现存路径批量查一次 checkIgnored。
   const ignoredAcceptRels: string[] = [];
   if (diffAvailable) {
     for (const abs of targets) {
-      if (!s.touched.has(abs)) continue;
-      const rel = normRel(root, abs);
-      if (stat.has(rel) || host.isGitInvisible(root, abs) || s.protectedUntracked.has(abs)) continue;
-      if (s.evidence.get(abs) === 'E2' && !isHeavyShadowExcludedRel(rel, root) && existsSync(abs)) {
+      const touchedKey = findKeyByPathKey(s.touched, abs, root);
+      if (touchedKey === undefined) continue;
+      const rel = normRel(root, touchedKey);
+      if (
+        hasByPathKey(s.protectedUntracked, touchedKey, root) ||
+        lookupByRelKey(stat, root, rel) !== undefined ||
+        host.isGitInvisible(root, touchedKey)
+      ) {
+        continue;
+      }
+      if (lookupByPathKey(s.evidence, touchedKey, root) === 'E2' && !isHeavyShadowExcludedRel(rel, root) && existsSync(touchedKey)) {
         ignoredAcceptRels.push(rel);
       }
     }
   }
-  const ignoredAcceptRelSet = new Set(ignoredAcceptRels);
+  const ignoredAcceptRelSet = new Set(ignoredAcceptRels.map((r) => relKeyOf(root, r)));
   const ignoredAcceptCheck =
     ignoredAcceptRels.length > 0 && typeof host.shadow.checkIgnored === 'function'
       ? await host.shadow.checkIgnored(root, ignoredAcceptRels)
       : null;
   for (const abs of targets) {
-    if (!s.touched.has(abs)) continue;
-    const rel = normRel(root, abs);
-    const st = stat.get(rel);
+    const touchedKey = findKeyByPathKey(s.touched, abs, root);
+    if (touchedKey === undefined) continue;
+    const rel = normRel(root, touchedKey);
+    const st = lookupByRelKey(stat, root, rel);
     const accStats = host
       .turnsFor(root, rel)
       .filter((t) => t.sid === sessionId)
-      .map((t) => t.turn.stats?.[rel])
+      .map((t) => lookupTurnStat(t.turn.stats, root, rel))
       .filter((x): x is TurnFileStat => !!x);
     const semantic = semanticCounts(accStats, { adds: st?.adds ?? 0, dels: st?.dels ?? 0 });
-    s.touched.delete(abs);
-    host.dropTurnFiles?.(s, rel);
+    deleteByPathKey(s.touched, touchedKey, root);
+    deleteByPathKey(s.accepted, touchedKey, root);
+    host.dropTurnFiles?.(s, rel, root);
     if (!st) {
-      const ignoreState = ignoredAcceptRelSet.has(rel) ? ignoredAcceptCheck?.states.get(rel) : undefined;
-      if (ignoreState === 'ignored' && !s.confirmedCreated.has(abs)) s.protectedUntracked.add(abs);
+      const ignoreState = ignoredAcceptRelSet.has(relKeyOf(root, rel)) && ignoredAcceptCheck
+        ? lookupByRelKey(ignoredAcceptCheck.states, root, rel)
+        : undefined;
+      if (ignoreState === 'ignored' && !hasByPathKey(s.confirmedCreated, touchedKey, root)) {
+        s.protectedUntracked.add(touchedKey);
+      }
       const shadowUntracked =
-        host.isGitInvisible(root, abs) ||
-        s.protectedUntracked.has(abs) ||
+        host.isGitInvisible(root, touchedKey) ||
+        hasByPathKey(s.protectedUntracked, touchedKey, root) ||
         (ignoreState !== undefined && ignoreState !== 'not-ignored');
-      const acc = fallback.buildUntrackedAcceptedEntry(abs, shadowUntracked, diffAvailable);
-      if (acc) s.accepted.set(abs, acc);
+      const acc = fallback.buildUntrackedAcceptedEntry(touchedKey, shadowUntracked, diffAvailable);
+      if (acc) s.accepted.set(touchedKey, acc);
       continue;
     }
-    s.accepted.set(abs, {
-      path: abs,
-      name: basename(abs),
+    s.accepted.set(touchedKey, {
+      path: touchedKey,
+      name: basename(touchedKey),
       status: accStats.length > 0 ? accStats[0]!.status : st.status,
       adds: semantic.adds,
       dels: semantic.dels,

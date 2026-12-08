@@ -42,6 +42,14 @@ import {
   type WriteIntent,
 } from './changeTrackerTypes';
 import { statForAttribution, type EditReceipt } from './fileMutationRisk';
+import {
+  findKeyByPathKey,
+  findKeyByRelKey,
+  hasOtherClaimInBuffers,
+  isForeignHistoricalE3Path,
+  lookupByPathKey,
+  relKeyOf,
+} from './changeTrackerHistorical';
 
 /** 集中回收单个路径的 `confirmedCreated` 新建豁免标记与身份签名（删盘 / 剪枝 / ABA / 失败回收共用）。 */
 export function reclaimPathConfirmedCreated(
@@ -85,6 +93,7 @@ let nextTurnIntentId = 1;
 
 export interface AttributionHost {
   readonly sessions: Map<string, SessionState>;
+  readonly deleted?: ReadonlySet<string>;
   readonly pendingTurns: Map<string, PendingTurn>;
   readonly closedPendings?: Map<string, PendingTurn[]>;
   readonly scanningPendings?: Map<string, PendingTurn[]>;
@@ -93,6 +102,8 @@ export interface AttributionHost {
   readonly fileToolWindows: Map<string, Map<string, FileToolWindow>>;
   readonly writeIntents: Map<string, WriteIntent>;
   readonly sessionRoots: Map<string, string>;
+  sessionCwdFor?: (sessionId: string) => string | undefined;
+  isSessionArchived?: (sessionId: string) => boolean;
   ensureLoaded(sessionId: string): void;
   ensureCanonicalPaths(sessionId: string, root: string): void;
   state(sessionId: string): SessionState;
@@ -466,14 +477,20 @@ export function recordEdit(
   root: string,
   opts?: { toolCallId?: string; status?: ToolCallStatus; receipt?: EditReceipt; created?: boolean },
 ): void {
-  if (!rawPath || isVirtualPath(rawPath)) return;
+  if (!rawPath || isVirtualPath(rawPath) || host.deleted?.has(sessionId)) return;
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
-  // 规范化键：Windows 上引擎可能上报正斜杠绝对路径，而 join(root, rel)
-  // 是反斜杠 —— 不归一会出现同一文件两份键（变更清单双行/证据丢一份）。
-  const canonical = host.canonicalAbs(root, rawPath);
-  const rel = normRel(root, canonical);
-  const outsideRoot = isOutsideRootRel(rel);
+  // 规范化键：Windows 上引擎可能上报正斜杠或不同大小写路径，而 join(root, rel)
+  // 是反斜杠 —— 统一对齐到既有台账/缓冲键，避免出现同一文件两份键或回执链分裂。
+  const rawCanonical = host.canonicalAbs(root, rawPath);
+  const s = host.state(sessionId);
+  const canonical =
+    findKeyByPathKey(s.touched, rawCanonical, root) ??
+    findKeyByPathKey(s.accepted, rawCanonical, root) ??
+    findKeyByPathKey(s.confirmedCreated, rawCanonical, root) ??
+    rawCanonical;
+  const rawRel = normRel(root, canonical);
+  const outsideRoot = isOutsideRootRel(rawRel);
   const toolId = opts?.toolCallId || undefined;
   const ownerKey = ownerKeyOfToolId(toolId);
   const isTerminalEdit =
@@ -481,8 +498,9 @@ export function recordEdit(
   const { buf, inFlight } = findTargetBufForTool(host, sessionId, ownerKey, {
     allowClosed: isTerminalEdit,
     onlyAbs: canonical,
-    onlyRel: rel,
+    onlyRel: rawRel,
   });
+  const rel = (buf ? findKeyByRelKey(buf.files, root, rawRel) : undefined) ?? rawRel;
   if (opts?.status === 'failed' || opts?.status === 'canceled') {
     // in_progress 阶段已按成功记过这份归属；工具最终失败必须回收（含 onTurnStart 等待窗），
     // 否则同回合的并发外部写入或已撤销的新建豁免会被错挂进回合/回退轨。
@@ -494,7 +512,6 @@ export function recordEdit(
     }
     return;
   }
-  const s = host.state(sessionId);
   if (buf && hasOtherActiveCreateOwner(buf.pendingCreateStampOwners, buf.reconfirmedCreatedOwners, canonical, ownerKey)) {
     (buf.concurrentEditPaths ??= new Set()).add(rel);
   }
@@ -542,7 +559,7 @@ export function recordEdit(
     !!receipt &&
     !!toolId &&
     receipt.toolCallId === opts?.toolCallId &&
-    host.canonicalAbs(root, receipt.path) === canonical;
+    pathKeyOf(host.canonicalAbs(root, receipt.path)) === pathKeyOf(canonical);
   const hasCreateProof =
     (opts?.status !== 'completed' && !fileExistsNow) ||
     opts?.created === true ||
@@ -819,6 +836,7 @@ export function buildPendingFromInFlight(
   const built: PendingTurn = {
     hash,
     ts: Date.now(),
+    root: inFlight.root,
     intentId: inFlight.intentId,
     files: new Set(inFlight.files),
     allowUnattributed: inFlight.allowUnattributed,
@@ -1028,10 +1046,12 @@ export function isLedgeredByOther(
   sessionId: string,
   index: PathIndex,
   rel: string,
+  isSessionArchived?: (sessionId: string) => boolean,
 ): boolean {
-  for (const id of index.touched.get(rel) ?? []) if (id !== sessionId) return true;
-  for (const id of index.accepted.get(rel) ?? []) if (id !== sessionId) return true;
-  for (const t of index.turns.get(rel) ?? []) if (t.sid !== sessionId) return true;
+  const key = relKeyOf(index.root, rel);
+  for (const id of index.touched.get(key) ?? []) if (id !== sessionId && !isSessionArchived?.(id)) return true;
+  for (const id of index.accepted.get(key) ?? []) if (id !== sessionId && !isSessionArchived?.(id)) return true;
+  for (const t of index.turns.get(key) ?? []) if (t.sid !== sessionId && !isSessionArchived?.(t.sid)) return true;
   return false;
 }
 
@@ -1044,30 +1064,17 @@ export function isClaimedByOther(
   sinceTs: number,
   extra?: {
     closedPendings?: Map<string, PendingTurn[]>;
+    scanningPendings?: Map<string, PendingTurn[]>;
     inFlightTurnStarts?: Map<string, InFlightTurnStart>;
     closedInFlightStarts?: Map<string, InFlightTurnStart[]>;
+    sessionRoots?: ReadonlyMap<string, string>;
+    sessionCwdFor?: (sessionId: string) => string | undefined;
+    isSessionArchived?: (sessionId: string) => boolean;
   },
 ): boolean {
-  for (const [id, p] of pendingTurns) {
-    if (id !== sessionId && p.files.has(rel)) return true;
-  }
-  if (extra?.closedPendings) {
-    for (const [id, list] of extra.closedPendings) {
-      if (id !== sessionId && list.some((p) => p.files.has(rel))) return true;
-    }
-  }
-  if (extra?.inFlightTurnStarts) {
-    for (const [id, inf] of extra.inFlightTurnStarts) {
-      if (id !== sessionId && inf.files.has(rel)) return true;
-    }
-  }
-  if (extra?.closedInFlightStarts) {
-    for (const [id, list] of extra.closedInFlightStarts) {
-      if (id !== sessionId && list.some((inf) => inf.files.has(rel))) return true;
-    }
-  }
+  if (hasOtherClaimInBuffers(sessionId, root, rel, pendingTurns, extra ?? {})) return true;
   for (const t of turnsFor(root, rel)) {
-    if (t.sid !== sessionId && t.ts >= sinceTs) return true;
+    if (t.sid !== sessionId && !extra?.isSessionArchived?.(t.sid) && t.ts >= sinceTs) return true;
   }
   return false;
 }
@@ -1080,12 +1087,19 @@ export function isForeignPath(
   rel: string,
   abs: string,
 ): boolean {
-  const evidence = host.state(sessionId).evidence.get(abs);
-  if (evidence === 'E2' || evidence === 'E3') return false;
+  const evidence = lookupByPathKey(host.state(sessionId).evidence, abs, root);
+  if (evidence === 'E2') return false;
+  if (evidence === 'E3') {
+    return isForeignHistoricalE3Path(host, pendingTurns, sessionId, root, rel, abs);
+  }
   if (host.turnsFor(root, rel).some((t) => t.sid === sessionId)) return false;
   return isClaimedByOther(pendingTurns, (r, p) => host.turnsFor(r, p), sessionId, root, rel, 0, {
     closedPendings: host.closedPendings,
+    scanningPendings: host.scanningPendings,
     inFlightTurnStarts: host.inFlightTurnStarts,
     closedInFlightStarts: host.closedInFlightStarts,
+    sessionRoots: host.sessionRoots,
+    sessionCwdFor: host.sessionCwdFor,
+    isSessionArchived: host.isSessionArchived,
   });
 }

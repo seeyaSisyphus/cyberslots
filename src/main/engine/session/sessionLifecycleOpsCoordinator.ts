@@ -41,7 +41,7 @@ import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/wor
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
-import { recoverHistoricalChangeEvidence } from '../fileMutationRisk';
+import { recoverHistoricalChangeEvidence } from '../changeTrackerHistorical';
 import type { MessageStore } from '../messageStore';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
@@ -97,6 +97,8 @@ export interface LifecycleOpsHost {
         | 'baselineGitHeadsFor'
         | 'baselineGitHeadForPath'
         | 'touchedPathsFor'
+        | 'lifecycleGeneration'
+        | 'invalidatePathIndex'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
@@ -221,7 +223,16 @@ export interface LifecycleOpsHost {
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
 export class SessionLifecycleOpsCoordinator {
+  /** 空闲会话首次历史补账单飞表：防并发 changesList 重入同一会话恢复。 */
+  private readonly recoveringChangeSessions = new Map<string, Promise<void>>();
+  /** 历史补账代次：close / delete / undoToMessage 递增，阻断在途异步任务越界落盘。 */
+  private readonly changeRecoveryEpoch = new Map<string, number>();
+
   constructor(private readonly host: LifecycleOpsHost) {}
+
+  private bumpChangeRecoveryEpoch(sessionId: string): void {
+    this.changeRecoveryEpoch.set(sessionId, (this.changeRecoveryEpoch.get(sessionId) ?? 0) + 1);
+  }
 
   async create(req: SessionCreateRequest): Promise<SessionMeta> {
     return this.createInner(req);
@@ -539,19 +550,74 @@ export class SessionLifecycleOpsCoordinator {
 
   private async recoverHistoricalChanges(sessionId: string, root: string): Promise<void> {
     if (this.host.recoveredChangeSessions.has(sessionId)) return;
-    const msgs =
-      typeof this.host.messageStore?.getHydratedAsync === 'function'
-        ? await this.host.messageStore.getHydratedAsync(sessionId)
-        : typeof this.host.messageStore?.getHydratedSync === 'function'
-          ? this.host.messageStore.getHydratedSync(sessionId)
-          : this.host.getMessages(sessionId);
-    await recoverHistoricalChangeEvidence(
-      this.host.changes,
-      sessionId,
-      root,
-      msgs,
-    );
-    this.host.recoveredChangeSessions.add(sessionId);
+    for (;;) {
+      const inFlight = this.recoveringChangeSessions.get(sessionId);
+      if (!inFlight) break;
+      await inFlight;
+      if (this.host.recoveredChangeSessions.has(sessionId)) return;
+      const liveAfterWait = this.host.sessions.get(sessionId);
+      if (
+        !liveAfterWait ||
+        this.host.closingSessions.has(sessionId) ||
+        this.host.undoingSessions.has(sessionId) ||
+        liveAfterWait.meta.status !== 'idle' ||
+        pathKeyOf(liveAfterWait.meta.cwd) !== pathKeyOf(root)
+      ) {
+        return;
+      }
+    }
+    const startEpoch = this.changeRecoveryEpoch.get(sessionId) ?? 0;
+    const startTrackerGen = this.host.changes.lifecycleGeneration?.(sessionId) ?? 0;
+    const rootKey = pathKeyOf(root);
+    let task!: Promise<void>;
+    const isCurrent = (): boolean => {
+      if (this.recoveringChangeSessions.get(sessionId) !== task) return false;
+      if ((this.changeRecoveryEpoch.get(sessionId) ?? 0) !== startEpoch) return false;
+      if ((this.host.changes.lifecycleGeneration?.(sessionId) ?? 0) !== startTrackerGen) return false;
+      if (this.host.closingSessions.has(sessionId) || this.host.undoingSessions.has(sessionId)) return false;
+      const live = this.host.sessions.get(sessionId);
+      if (!live || live.meta.status !== 'idle') return false;
+      return pathKeyOf(live.meta.cwd) === rootKey;
+    };
+    task = (async (): Promise<void> => {
+      const msgs =
+        typeof this.host.messageStore?.getHydratedAsync === 'function'
+          ? await this.host.messageStore.getHydratedAsync(sessionId)
+          : typeof this.host.messageStore?.getHydratedSync === 'function'
+            ? this.host.messageStore.getHydratedSync(sessionId)
+            : this.host.getMessages(sessionId);
+      if (!isCurrent()) return;
+      log.info('changes', 'historical recovery started', {
+        sessionId,
+        root,
+        messages: msgs.length,
+      });
+      const summary = await recoverHistoricalChangeEvidence(
+        this.host.changes,
+        sessionId,
+        root,
+        msgs,
+        { shouldAbort: () => !isCurrent() },
+      );
+      log.info('changes', 'historical recovery completed', {
+        sessionId,
+        root,
+        candidates: summary.candidates,
+        added: summary.added,
+        skipped: summary.skipped,
+        alreadyPresent: summary.alreadyPresent,
+        ...(summary.aborted ? { aborted: true } : {}),
+      });
+      if (!summary.aborted && isCurrent()) {
+        this.host.recoveredChangeSessions.add(sessionId);
+      }
+    })().finally(() => {
+      if (this.recoveringChangeSessions.get(sessionId) === task) {
+        this.recoveringChangeSessions.delete(sessionId);
+      }
+    });
+    this.recoveringChangeSessions.set(sessionId, task);
+    await task;
   }
 
   async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
@@ -627,9 +693,17 @@ export class SessionLifecycleOpsCoordinator {
       });
     };
     if (path) {
-      const matched = entries.find((e) => pathKeyOf(e.path) === pathKeyOf(path));
-      addCandidate(path, matched?.status ?? 'modified', matched?.gitState);
-      if (matched?.gitState === 'ignored') provisionalIgnored.add(pathKeyOf(path));
+      const targetKey = pathKeyOf(path);
+      const matched = entries.find((e) => pathKeyOf(e.path) === targetKey);
+      const inTouched =
+        matched !== undefined ||
+        (this.host.changes.touchedPathsFor
+          ? this.host.changes.touchedPathsFor(s.meta.id, s.meta.cwd).some((p) => pathKeyOf(p) === targetKey)
+          : true);
+      if (inTouched) {
+        addCandidate(path, matched?.status ?? 'modified', matched?.gitState);
+        if (matched?.gitState === 'ignored') provisionalIgnored.add(targetKey);
+      }
     } else {
       for (const e of entries) {
         addCandidate(e.path, e.status, e.gitState);
@@ -698,6 +772,7 @@ export class SessionLifecycleOpsCoordinator {
     if (!s || (path && !this.changePathInsideSession(s.meta, path))) {
       return { reverted: [], conflicts: [] };
     }
+    this.bumpChangeRecoveryEpoch(sessionId);
     let excludePaths: Set<string> | undefined;
     const gate = await this.committedPathsForSafetyGate(s, 'revert', path);
     if (gate.checkFailed) {
@@ -755,6 +830,7 @@ export class SessionLifecycleOpsCoordinator {
     if (s?.meta.archived) {
       throw new Error(L('已归档会话不能撤销回退', 'Archived sessions cannot undo a revert'));
     }
+    if (s) this.bumpChangeRecoveryEpoch(sessionId);
     return s ? this.host.changes.undoLastRevert(sessionId, s.meta.cwd) : Promise.resolve([]);
   }
 
@@ -877,6 +953,8 @@ export class SessionLifecycleOpsCoordinator {
       }
     }
     this.host.undoingSessions.add(sessionId);
+    this.bumpChangeRecoveryEpoch(sessionId);
+    this.host.recoveredChangeSessions.delete(sessionId);
     let completed = false;
     try {
       const messages = this.host.getMessages(sessionId);
@@ -1127,6 +1205,7 @@ export class SessionLifecycleOpsCoordinator {
     }
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
+    this.host.changes.invalidatePathIndex?.();
     if (archived) {
       s.meta.unread = false;
       this.host.cancelTurnRetry(sessionId, 'closed', false);
@@ -1221,6 +1300,7 @@ export class SessionLifecycleOpsCoordinator {
     this.host.cancelTurnRetry(sessionId, 'closed', false);
     if (!handovering) this.host.abortPendingDispatches(sessionId);
     this.host.clearSubagentTranscriptCache(sessionId);
+    this.bumpChangeRecoveryEpoch(sessionId);
     this.host.recoveredChangeSessions.delete(sessionId);
     const hadAdapter = !!s.adapter;
     const adapter = s.adapter;
@@ -1286,16 +1366,34 @@ export class SessionLifecycleOpsCoordinator {
     }
     const engine = deletedMeta.engine;
     const modelId = deletedMeta.modelId;
+    this.bumpChangeRecoveryEpoch(sessionId);
     await this.close(sessionId);
     this.host.sessions.delete(sessionId);
     this.host.queueCoordinator?.onSessionDeleted(sessionId);
     this.host.onSessionDeletedState(sessionId, deletedMeta);
-    const deletedCwd = deletedMeta.cwd;
-    if (
-      deletedCwd &&
-      ![...this.host.sessions.values()].some((x) => x.meta.cwd && isSameWorkspacePath(x.meta.cwd, deletedCwd))
-    ) {
-      void this.host.changes.destroyRoot(deletedCwd).catch(() => undefined);
+    const allRootsOf = (meta: SessionMeta): string[] => {
+      const seen = new Set<string>();
+      const roots: string[] = [];
+      const add = (r: string | undefined): void => {
+        if (!r) return;
+        const k = pathKeyOf(r);
+        if (seen.has(k)) return;
+        seen.add(k);
+        roots.push(r);
+      };
+      add(meta.cwd);
+      for (const r of this.host.effectiveWorkspaceRoots(meta)) add(r);
+      for (const entry of meta.worktree?.entries ?? []) add(entry.path);
+      return roots;
+    };
+    const remainingRootKeys = new Set<string>();
+    for (const x of this.host.sessions.values()) {
+      for (const r of allRootsOf(x.meta)) remainingRootKeys.add(pathKeyOf(r));
+    }
+    for (const root of allRootsOf(deletedMeta)) {
+      if (!remainingRootKeys.has(pathKeyOf(root))) {
+        void this.host.changes.destroyRoot(root).catch(() => undefined);
+      }
     }
     this.host.persistMetas();
     const rows = this.host.usageRows(sessionId, modelId, engine, deletedMeta.createdAt);

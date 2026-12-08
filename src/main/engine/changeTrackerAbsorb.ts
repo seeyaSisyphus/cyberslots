@@ -19,11 +19,19 @@ export interface AbsorbableTurnRecord {
   turnSeq?: number;
   eventFiles?: string[];
   ts: number;
+  root?: string;
   stats?: Record<string, unknown>;
 }
 
 export interface AbsorbableAuditTurn {
   files: string[];
+  ts: number;
+  root?: string;
+}
+
+export interface AbsorbableSettledPath {
+  tier: string;
+  status: 'modified' | 'added' | 'deleted';
   ts: number;
 }
 
@@ -53,6 +61,7 @@ export interface AbsorbableChangeState<
   suspectTurns: TAudit[];
   evidence: Map<string, TEvi>;
   lastWriteHash: Map<string, string>;
+  settledPaths?: Map<string, AbsorbableSettledPath>;
   protectedUntracked?: Set<string>;
   confirmedCreated?: Set<string>;
   confirmedCreatedMeta?: Map<string, unknown>;
@@ -89,6 +98,7 @@ export function absorbSessionChangeState<
   src: AbsorbableChangeState<TEvi, TTurn, TAudit, TAcc>,
   sourceSessionId: string,
   normalizePath?: (abs: string) => string,
+  sourceRoot?: string,
 ): boolean {
   const hasSrcChanges =
     Boolean(src.baselineHash) ||
@@ -98,6 +108,7 @@ export function absorbSessionChangeState<
     src.auditTurns.length > 0 ||
     src.suspectTurns.length > 0 ||
     src.lastWriteHash.size > 0 ||
+    (src.settledPaths?.size ?? 0) > 0 ||
     (src.protectedUntracked?.size ?? 0) > 0 ||
     (src.confirmedCreated?.size ?? 0) > 0 ||
     src.fallbackEligible === true ||
@@ -138,10 +149,12 @@ export function absorbSessionChangeState<
 
   for (const t of src.turns) {
     const { turnSeq: _childSeq, ...rest } = t;
+    const turnRoot = t.root ?? sourceRoot;
     host.turns.push({
       ...rest,
       files: [...t.files],
       ...(t.eventFiles ? { eventFiles: [...t.eventFiles] } : {}),
+      ...(turnRoot ? { root: turnRoot } : {}),
     } as TTurn);
   }
   if (src.turns.length > 0) {
@@ -150,14 +163,16 @@ export function absorbSessionChangeState<
 
   if (src.auditTurns.length > 0) {
     for (const a of src.auditTurns) {
-      host.auditTurns.push({ ...a, files: [...a.files] });
+      const auditRoot = a.root ?? sourceRoot;
+      host.auditTurns.push({ ...a, files: [...a.files], ...(auditRoot ? { root: auditRoot } : {}) });
     }
     host.auditTurns.sort((a, b) => a.ts - b.ts);
   }
 
   if (src.suspectTurns.length > 0) {
     for (const s of src.suspectTurns) {
-      host.suspectTurns.push({ ...s, files: [...s.files] });
+      const suspectRoot = s.root ?? sourceRoot;
+      host.suspectTurns.push({ ...s, files: [...s.files], ...(suspectRoot ? { root: suspectRoot } : {}) });
     }
     host.suspectTurns.sort((a, b) => a.ts - b.ts);
   }
@@ -173,6 +188,17 @@ export function absorbSessionChangeState<
     const hostPrevTs = prevHostTouched.get(abs);
     if (hostPrevTs === undefined || srcTs >= hostPrevTs) {
       host.lastWriteHash.set(abs, hash);
+    }
+  }
+
+  if (src.settledPaths && src.settledPaths.size > 0) {
+    host.settledPaths ??= new Map();
+    for (const [rawAbs, summary] of src.settledPaths) {
+      const abs = normalizePath ? normalizePath(rawAbs) : rawAbs;
+      const existing = host.settledPaths.get(abs);
+      if (!existing || summary.ts >= existing.ts) {
+        host.settledPaths.set(abs, { ...summary });
+      }
     }
   }
 
@@ -219,6 +245,7 @@ export function absorbSessionChangeState<
   src.suspectTurns = [];
   src.evidence.clear();
   src.lastWriteHash.clear();
+  src.settledPaths?.clear();
   src.protectedUntracked?.clear();
   src.confirmedCreated?.clear();
   src.confirmedCreatedMeta?.clear();
@@ -268,6 +295,7 @@ export function absorbInTracker<
     hostOps.stateOf(srcId),
     srcId,
     effectiveRoot ? (abs) => hostOps.canonAbs(effectiveRoot, abs) : undefined,
+    root ?? hostOps.rootOf(srcId),
   );
   if (!changed) return;
   hostOps.save(hostId);

@@ -380,6 +380,9 @@ PY`;
       expect(state.touched.has('/repo/a/b')).toBe(false);
     }
     expect(shellPathMatches(new Set(['a\\b']), 'a/b', 'C:\\repo')).toBe(true);
+    expect(shellPathMatches(new Set(['Src\\App.ts']), 'src/app.ts', 'C:\\repo')).toBe(true);
+    expect(shellPathMatches(new Set(['Src/*.TS']), 'src/App.ts', 'C:\\repo')).toBe(true);
+    expect(shellPathMatches(new Set(['Src/App.ts']), 'src/app.ts', '/repo')).toBe(false);
   });
 
   it('没有路径形态的 token 时返回空数组（不臆造路径）', () => {
@@ -387,6 +390,49 @@ PY`;
     expect(shellNamedPaths('pwd')).toEqual([]);
     expect(shellNamedPaths('echo hello')).toEqual([]);
     expect(shellNamedPaths('rm -rf')).toEqual([]);
+  });
+
+  it('applyEvidence：支持跨会话避让（shouldSkip）、不重开 accepted、重复调用不覆写既有 E1/E2/E3 时间戳（含 Windows 大小写差异）', () => {
+    const state = {
+      touched: new Map<string, number>([
+        ['C:\\repo\\Keep-E2.ts', 1000],
+        ['C:\\repo\\keep-e3.ts', 2000],
+      ]),
+      evidence: new Map<string, string>([
+        ['C:\\repo\\Keep-E2.ts', 'E2'],
+        ['C:\\repo\\keep-e3.ts', 'E3'],
+      ]),
+      accepted: new Map<string, unknown>([['C:\\repo\\Accepted.ts', {}]]),
+    };
+    const res = applyEvidence(
+      state,
+      'C:\\repo',
+      '.',
+      ['keep-e2.ts', 'keep-e3.ts', 'accepted.ts', 'other-owned.html', 'mine.ts'],
+      { shouldSkip: (rel) => (rel === 'other-owned.html' ? 'ledgered-by-other' : undefined) },
+    );
+    expect(res.added).toEqual(['C:\\repo\\mine.ts']);
+    expect(res.skipped).toEqual([
+      { rel: 'other-owned.html', abs: 'C:\\repo\\other-owned.html', reason: 'ledgered-by-other' },
+    ]);
+    expect(res.alreadyPresent.sort()).toEqual([
+      'C:\\repo\\Keep-E2.ts',
+      'C:\\repo\\accepted.ts',
+      'C:\\repo\\keep-e3.ts',
+    ]);
+    expect(res.dirty).toBe(true);
+    expect(state.touched.get('C:\\repo\\Keep-E2.ts')).toBe(1000);
+    expect(state.evidence.get('C:\\repo\\Keep-E2.ts')).toBe('E2');
+    expect(state.touched.get('C:\\repo\\keep-e3.ts')).toBe(2000);
+    expect(state.touched.size).toBe(3);
+    expect(state.touched.has('C:\\repo\\accepted.ts')).toBe(false);
+    expect(state.touched.has('C:\\repo\\other-owned.html')).toBe(false);
+    expect(state.evidence.get('C:\\repo\\mine.ts')).toBe('E3');
+
+    const second = applyEvidence(state, 'C:\\repo', '.', ['MINE.TS']);
+    expect(second.dirty).toBe(false);
+    expect(second.added).toEqual([]);
+    expect(state.touched.size).toBe(3);
   });
 });
 

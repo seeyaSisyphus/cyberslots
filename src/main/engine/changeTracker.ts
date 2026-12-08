@@ -67,7 +67,7 @@
  */
 
 import { existsSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
@@ -77,7 +77,18 @@ import * as fallback from './changeTrackerFallback';
 import { log } from '../log/logger';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
 import { readBaselineGitHead } from '../worktree/sessionGitState';
-import { applyEvidence, mergeChanges, pathsFor, type EditReceipt } from './fileMutationRisk';
+import { mergeChanges, pathsFor, type EditReceipt } from './fileMutationRisk';
+import {
+  buildPathIndex,
+  collectSessionKeepHashes,
+  dropTurnFilesForRoot,
+  executeNoteShellEvidence,
+  hasByPathKey,
+  loadSiblingLedgersForRoot,
+  pruneForeignHistoricalE3Entries,
+  relKeyOf,
+  type HistoricalRecoveryStats,
+} from './changeTrackerHistorical';
 import { isDriveRoot, ShadowGit, type ShadowOpContext } from './shadowGit';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { absorbInTracker, linkInTracker } from './changeTrackerAbsorb';
@@ -160,6 +171,8 @@ export class ChangeTracker {
   private readonly pendingTurnGen = new Map<string, number>();
   /** 关闭/删除代次（仅 discardOpenPendingTurn / clear 递增，rebindRoot 不递增），防 awaitRebind 期间被 discard 后装回僵尸 pending。 */
   private readonly discardGen = new Map<string, number>();
+  /** 历史补账生命周期代次：onTurnStart / clear / clearState / prepareRebind / discard / undoRevert 时递增，拦截迟到异步写回。 */
+  private readonly lifecycleGen = new Map<string, number>();
   /** onTurnStart / rebindRoot 异步 awaitRebind/snapshot 窗口内的写信号暂存（完成后折叠进 PendingTurn）。 */
   private readonly inFlightTurnStarts = new Map<string, InFlightTurnStart>();
   /** 已收到 turn.ended、但对应 onTurnStart/rebindRoot 快照仍在途的回合（FIFO）：
@@ -215,6 +228,14 @@ export class ChangeTracker {
   onShadowRefused?: (root: string, refusal: ShadowRefusal) => void;
   /** 瞬时判拒（scan-timeout）恢复回调：调用方据此撤下陈旧的行条/pill。 */
   onShadowRecovered?: (root: string) => void;
+  /** 同工作区兄弟会话清单回调（SessionManager 注入）：重建路径索引前按需加载尚未打开的同根台账，确保跨重启避让与存量自愈可见。 */
+  siblingSessionsForRoot?: (root: string) => Iterable<string>;
+  /** 会话当前权威 cwd 回调（SessionManager 注入）：跨重启未加载时精确隔离多根工作区回合。 */
+  sessionCwdFor?: (sessionId: string) => string | undefined;
+  /** 会话当前全部有效工作区根列表回调（SessionManager 注入）：用于 legacy 无 root 回合的跨根隔离与多根保活。 */
+  sessionWorkspaceRootsFor?: (sessionId: string) => readonly string[] | undefined;
+  /** 会话归档状态回调（SessionManager 注入）：归档会话不参与活跃跨会话冲突仲裁与计数，但仍保留自身历史查看。 */
+  isSessionArchived?: (sessionId: string) => boolean;
 
   constructor() {
     this.shadow.onRefused = (root, refusal) => this.onShadowRefused?.(root, refusal);
@@ -251,6 +272,7 @@ export class ChangeTracker {
 
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   onTurnStart(sessionId: string, root: string): Promise<void> {
+    this.bumpLifecycleGen(sessionId);
     const startDiscardGen = this.discardGen.get(sessionId) ?? 0;
     const prevClosedTail = this.closedInFlightStarts.get(sessionId)?.at(-1);
     const prevOpenInFlight = this.inFlightTurnStarts.get(sessionId);
@@ -461,15 +483,32 @@ export class ChangeTracker {
     );
   }
 
-  noteShellEvidence(sessionId: string, rawPath: string, root: string, candidates?: readonly string[]): string[] {
-    this.ensureLoaded(sessionId);
-    this.ensureCanonicalPaths(sessionId, root);
-    const { matched, dirty } = applyEvidence(this.state(sessionId), root, rawPath, candidates);
-    if (dirty) {
-      this.markLedgerDirty();
-      this.persist(sessionId);
-    }
-    return matched;
+  noteShellEvidence(
+    sessionId: string,
+    rawPath: string,
+    root: string,
+    candidates?: readonly string[],
+    stats?: HistoricalRecoveryStats,
+  ): string[] {
+    return executeNoteShellEvidence(
+      {
+        deleted: this.deleted,
+        ensureLoaded: (id) => this.ensureLoaded(id),
+        ensureCanonicalPaths: (id, r) => this.ensureCanonicalPaths(id, r),
+        state: (id) => this.state(id),
+        pathIndexFor: (r) => this.pathIndexFor(r),
+        relOf: (r, abs) => this.relOf(r, abs),
+        ledgeredByOther: (id, r, rel, idx) => this.ledgeredByOther(id, r, rel, idx),
+        claimedByOther: (id, r, rel, sinceTs) => this.claimedByOther(id, r, rel, sinceTs),
+        markLedgerDirty: () => this.markLedgerDirty(),
+        persist: (id) => this.persist(id),
+      },
+      sessionId,
+      rawPath,
+      root,
+      candidates,
+      stats,
+    );
   }
 
   /** 工具终态（与 toolKind/toolName/title/command **无关**）：只收证据、不建证据。 */
@@ -925,10 +964,19 @@ export class ChangeTracker {
   clear(sessionId: string): void {
     // 墓碑：若 rebindRoot 的快照还在途，回来后不得重建已删除会话的孤儿台账。
     this.deleted.add(sessionId);
+    this.bumpLifecycleGen(sessionId);
     this.bumpDiscardGen(sessionId);
     this.inFlightTurnStarts.delete(sessionId);
     this.closedInFlightStarts.delete(sessionId);
     this.clearState(sessionId);
+  }
+
+  lifecycleGeneration(sessionId: string): number {
+    return this.lifecycleGen.get(sessionId) ?? 0;
+  }
+
+  private bumpLifecycleGen(sessionId: string): void {
+    this.lifecycleGen.set(sessionId, (this.lifecycleGen.get(sessionId) ?? 0) + 1);
   }
 
   private bumpPendingTurnGen(sessionId: string): void {
@@ -965,6 +1013,7 @@ export class ChangeTracker {
     preserveInFlights?: ReadonlySet<InFlightTurnStart>,
     preserveClosedInFlights?: InFlightTurnStart[],
   ): void {
+    this.bumpLifecycleGen(sessionId);
     this.bumpPendingTurnGen(sessionId);
     this.sessions.delete(sessionId);
     this.loaded.delete(sessionId);
@@ -995,6 +1044,7 @@ export class ChangeTracker {
 
   /** 会话挂起/关闭（close）时丢弃内存态未闭环在途回合；若有未扫描写信号则持久化 fail-closed 标记（保留 baselineHash 与 closedPendings/closedInFlightStarts）。 */
   discardOpenPendingTurn(sessionId: string): void {
+    this.bumpLifecycleGen(sessionId);
     this.bumpDiscardGen(sessionId);
     this.bumpPendingTurnGen(sessionId);
     const dirtyOpen = this.hasDirtyOpenTurn(sessionId);
@@ -1024,6 +1074,7 @@ export class ChangeTracker {
     startDiscardGen: number;
   } {
     if (this.deleted.has(sessionId)) return { aborted: true, startDiscardGen: 0 };
+    this.bumpLifecycleGen(sessionId);
     const rootKey = pathKeyOf(root);
     const existingInFlight = this.inFlightTurnStarts.get(sessionId);
     const preserveOpen =
@@ -1174,40 +1225,16 @@ export class ChangeTracker {
 
   /** 该会话台账（含进行中回合、未扫回合与同根挂接子会话）引用的全部快照 tree hash —— 安全 gc 的保活集。 */
   keepHashes(sessionId: string, opts?: { root?: string; visited?: Set<string> }): string[] {
-    const visited = opts?.visited ?? new Set<string>();
-    if (visited.has(sessionId)) return [];
-    visited.add(sessionId);
-    this.ensureLoaded(sessionId);
-    const out = new Set<string>();
-    const targetRootKey = opts?.root ? pathKeyOf(opts.root) : undefined;
-    const knownRoot = this.sessionRoots.get(sessionId);
-    const sameRoot = !targetRootKey || !knownRoot || pathKeyOf(knownRoot) === targetRootKey;
-    const s = this.sessions.get(sessionId);
-    if (s && sameRoot) {
-      if (s.baselineHash) out.add(s.baselineHash);
-      for (const m of s.marks) out.add(m.hash);
-      for (const t of s.turns) {
-        out.add(t.before);
-        out.add(t.after);
-      }
-      if (s.lastUndoSafety) out.add(s.lastUndoSafety.hash);
-    }
-    if (sameRoot) {
-      const pending = this.pendingTurns.get(sessionId);
-      if (pending?.hash) out.add(pending.hash);
-      for (const p of this.closedAndScanningPendings(sessionId)) {
-        if (p.hash) out.add(p.hash);
-      }
-    }
-    if (s) {
-      for (const [sourceId, sourceRoot] of s.linked) {
-        if (targetRootKey && (!sourceRoot || pathKeyOf(sourceRoot) !== targetRootKey)) continue;
-        for (const h of this.keepHashes(sourceId, { root: opts?.root ?? sourceRoot, visited })) {
-          out.add(h);
-        }
-      }
-    }
-    return [...out];
+    return collectSessionKeepHashes(sessionId, opts, {
+      ensureLoaded: (id) => this.ensureLoaded(id),
+      sessions: this.sessions,
+      sessionRoots: this.sessionRoots,
+      sessionCwdFor: this.sessionCwdFor,
+      sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
+      pendingTurns: this.pendingTurns,
+      closedAndScanningPendings: (id) => this.closedAndScanningPendings(id),
+      relOf: (r, abs) => this.relOf(r, abs),
+    });
   }
 
   /** 最后一个同 root 会话删除后整仓销毁（引用计数判定在调用方）。 */
@@ -1295,16 +1322,17 @@ export class ChangeTracker {
   private resolveOwner(sessionId: string, abs: string): string {
     this.ensureLoaded(sessionId);
     const host = this.state(sessionId);
-    if (host.touched.has(abs)) return sessionId;
-    for (const [sourceId] of host.linked) {
+    const rootHint = this.sessionRoots.get(sessionId) ?? this.sessionCwdFor?.(sessionId) ?? abs;
+    if (hasByPathKey(host.touched, abs, rootHint)) return sessionId;
+    for (const [sourceId, sourceRoot] of host.linked) {
       this.ensureLoaded(sourceId);
       const source = this.state(sourceId);
-      if (source.touched.has(abs)) return sourceId;
+      if (hasByPathKey(source.touched, abs, sourceRoot || rootHint)) return sourceId;
     }
-    if (host.accepted.has(abs)) return sessionId;
-    for (const [sourceId] of host.linked) {
+    if (hasByPathKey(host.accepted, abs, rootHint)) return sessionId;
+    for (const [sourceId, sourceRoot] of host.linked) {
       const source = this.state(sourceId);
-      if (source.accepted.has(abs)) return sourceId;
+      if (hasByPathKey(source.accepted, abs, sourceRoot || rootHint)) return sourceId;
     }
     return sessionId;
   }
@@ -1336,15 +1364,16 @@ export class ChangeTracker {
   /** 引擎直报但影子 git 不可见判定（嵌套仓库或位于会话工作区根之外）。 */
   private isGitInvisible(root: string, abs: string): boolean {
     if (!root || isOutsideRootRel(this.relOf(root, abs))) return true;
+    const ops = pathOpsForPaths(root, abs);
     const rootKey = pathKeyOf(root);
-    let dir = dirname(abs);
+    let dir = ops.dirname(abs);
     for (;;) {
       const key = pathKeyOf(dir);
       if (key === rootKey) return false; // 到 root（不含）：停止
       const hit = this.gitInvisibleCache.get(key) ?? existsSync(join(dir, '.git'));
       if (!this.gitInvisibleCache.has(key)) this.gitInvisibleCache.set(key, hit);
       if (hit) return true;
-      const parent = dirname(dir);
+      const parent = ops.dirname(dir);
       if (parent === dir) return false; // 文件系统根（路径在 root 之外的情况）
       dir = parent;
     }
@@ -1436,30 +1465,31 @@ export class ChangeTracker {
   }
 
   private ledgeredByOther(sessionId: string, root: string, rel: string, index = this.pathIndexFor(root)): boolean {
-    return isLedgeredByOther(sessionId, index, rel);
+    return isLedgeredByOther(sessionId, index, rel, this.isSessionArchived);
   }
 
   private claimedByOther(sessionId: string, root: string, rel: string, sinceTs: number): boolean {
     return isClaimedByOther(this.pendingTurns, (r, p) => this.turnsFor(r, p), sessionId, root, rel, sinceTs, {
       closedPendings: this.closedPendings,
+      scanningPendings: this.scanningPendings,
       inFlightTurnStarts: this.inFlightTurnStarts,
       closedInFlightStarts: this.closedInFlightStarts,
+      sessionRoots: this.sessionRoots,
+      sessionCwdFor: this.sessionCwdFor,
+      isSessionArchived: this.isSessionArchived,
     });
   }
 
   /** 该文件已不再属于本会话的待回退变更（回退/接受后）—— 从各回合归因里
    *  摘掉，避免下次回退把「已还原/已确认保留」的旧回合再撤销一遍。 */
-  private dropTurnFiles(s: SessionState, rel: string): void {
-    for (const t of s.turns) {
-      const i = t.files.indexOf(rel);
-      if (i >= 0) t.files.splice(i, 1);
-    }
+  private dropTurnFiles(s: SessionState, rel: string, root?: string): void {
+    dropTurnFilesForRoot(s, rel, root);
     this.markLedgerDirty();
   }
 
   /** rel → 归因回合列表（只含调用方要看的会话/时间窗之外的口径裁剪由调用方做）。 */
   private turnsFor(root: string, rel: string): IndexedTurn[] {
-    return this.pathIndexFor(root).turns.get(rel) ?? [];
+    return this.pathIndexFor(root).turns.get(relKeyOf(root, rel)) ?? [];
   }
 
   /** 相对 posix 路径（记忆化）。台账路径形态固定、重复率极高，而 relative() 是
@@ -1474,6 +1504,11 @@ export class ChangeTracker {
     return rel;
   }
 
+  /** 使跨会话路径索引缓存失效（供会话归档/取消归档状态切换后立即刷新仲裁视口）。 */
+  invalidatePathIndex(): void {
+    this.markLedgerDirty();
+  }
+
   /** 台账结构已变（touched/accepted/turns 增删改）→ 索引下次取用时整表重建。
    *  调用点覆盖全部结构写入路径；漏调不致命（下次写入仍会置位），只是可能多跑
    *  一轮旧表 —— 故宁可多调，不可漏调。 */
@@ -1481,8 +1516,27 @@ export class ChangeTracker {
     this.pathIndexDirty = true;
   }
 
+  private pruneForeignHistoricalE3(sessionId: string, root: string): string[] {
+    return pruneForeignHistoricalE3Entries(
+      this.attributionHost(),
+      this.pendingTurns,
+      sessionId,
+      root,
+      (r, abs) => this.relOf(r, abs),
+    );
+  }
+
   /** 取（必要时重建）该 root 的路径索引。 */
   private pathIndexFor(root: string): PathIndex {
+    if (this.pathIndexDirty || !this.pathIndex.has(root)) {
+      loadSiblingLedgersForRoot(
+        root,
+        this.siblingSessionsForRoot,
+        this.loaded,
+        this.deleted,
+        (sid) => this.ensureLoaded(sid),
+      );
+    }
     if (!this.pathIndexDirty) {
       const hit = this.pathIndex.get(root);
       if (hit) return hit;
@@ -1490,27 +1544,17 @@ export class ChangeTracker {
       this.pathIndex.clear();
       this.pathIndexDirty = false;
     }
-    const touched = new Map<string, Set<string>>();
-    const accepted = new Map<string, Set<string>>();
-    const turns = new Map<string, IndexedTurn[]>();
-    const addTo = (m: Map<string, Set<string>>, rel: string, sid: string): void => {
-      let set = m.get(rel);
-      if (!set) m.set(rel, (set = new Set()));
-      set.add(sid);
-    };
-    for (const [id, s] of this.sessions) {
-      for (const p of s.touched.keys()) addTo(touched, this.relOf(root, p), id);
-      for (const p of s.accepted.keys()) addTo(accepted, this.relOf(root, p), id);
-      for (const t of s.turns) {
-        const eventFiles = t.eventFiles;
-        for (const rel of t.files) {
-          let arr = turns.get(rel);
-          if (!arr) turns.set(rel, (arr = []));
-          arr.push({ sid: id, ts: t.ts, eventful: eventFiles ? eventFiles.includes(rel) : false, turn: t });
-        }
-      }
-    }
-    const index: PathIndex = { touched, accepted, turns };
+    const index = buildPathIndex(
+      this.sessions,
+      this.sessionRoots,
+      root,
+      (r, p) => this.relOf(r, p),
+      this.sessionCwdFor,
+      {
+        isSessionArchived: this.isSessionArchived,
+        sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
+      },
+    );
     this.pathIndex.set(root, index);
     return index;
   }
@@ -1689,6 +1733,7 @@ export class ChangeTracker {
       dir: this.dir,
       file: (sessionId) => this.file(sessionId),
       loaded: this.loaded,
+      deleted: this.deleted,
       corruptLedgers: this.corruptLedgers,
       canonicalRoots: this.canonicalRoots,
       sessions: this.sessions,
@@ -1743,18 +1788,22 @@ export class ChangeTracker {
       isGitInvisible: (root, abs) => this.isGitInvisible(root, abs),
       relOf: (root, abs) => this.relOf(root, abs),
       ledgeredByOther: (sessionId, root, rel, index) => this.ledgeredByOther(sessionId, root, rel, index),
-      dropTurnFiles: (s, rel) => this.dropTurnFiles(s, rel),
+      dropTurnFiles: (s, rel, root) => this.dropTurnFiles(s, rel, root),
       persist: (sessionId) => this.persist(sessionId),
       isForeign: (sessionId, root, rel, abs) => this.isForeign(sessionId, root, rel, abs),
       turnsFor: (root, rel) => this.turnsFor(root, rel),
       diffScopeFor: (root, paths) => this.diffScopeFor(root, paths),
       activeConfirmedNewFiles: (sessionId) => this.activeConfirmedNewFiles(sessionId),
+      pruneForeignHistoricalE3: (sessionId, root) => this.pruneForeignHistoricalE3(sessionId, root),
+      bumpLifecycleGen: (sessionId) => this.bumpLifecycleGen(sessionId),
+      isSessionArchived: this.isSessionArchived,
     };
   }
 
   private attributionHost(): AttributionHost {
     return {
       sessions: this.sessions,
+      deleted: this.deleted,
       pendingTurns: this.pendingTurns,
       closedPendings: this.closedPendings,
       scanningPendings: this.scanningPendings,
@@ -1763,6 +1812,8 @@ export class ChangeTracker {
       fileToolWindows: this.fileToolWindows,
       writeIntents: this.writeIntents,
       sessionRoots: this.sessionRoots,
+      sessionCwdFor: this.sessionCwdFor,
+      isSessionArchived: this.isSessionArchived,
       ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),
       ensureCanonicalPaths: (sessionId, root) => this.ensureCanonicalPaths(sessionId, root),
       state: (sessionId) => this.state(sessionId),
@@ -1793,18 +1844,20 @@ export class ChangeTracker {
       ensureCanonicalPaths: (sessionId, root) => this.ensureCanonicalPaths(sessionId, root),
       state: (sessionId) => this.state(sessionId),
       canonicalAbs: (root, rawPath) => this.canonicalAbs(root, rawPath),
-      dropTurnFiles: (s, rel) => this.dropTurnFiles(s, rel),
+      dropTurnFiles: (s, rel, root) => this.dropTurnFiles(s, rel, root),
       pathIndexFor: (root) => this.pathIndexFor(root),
       relOf: (root, abs) => this.relOf(root, abs),
       turnsFor: (root, rel) => this.turnsFor(root, rel),
       isGitInvisible: (root, abs) => this.isGitInvisible(root, abs),
       isForeign: (sessionId, root, rel, abs) => this.isForeign(sessionId, root, rel, abs),
+      isSessionArchived: this.isSessionArchived,
       resolveOwner: (sessionId, abs) => this.resolveOwner(sessionId, abs),
       rootFor: (sessionId, ownerId, fallbackRoot) => this.rootFor(sessionId, ownerId, fallbackRoot),
       accept: (sessionId, root, path, excludePaths) => this.accept(sessionId, root, path, excludePaths),
       revert: (sessionId, root, path, force, excludePaths) => this.revert(sessionId, root, path, force, excludePaths),
       persist: (sessionId) => this.persist(sessionId),
       activeConfirmedNewFiles: (sessionId) => this.activeConfirmedNewFiles(sessionId),
+      pruneForeignHistoricalE3: (sessionId, root) => this.pruneForeignHistoricalE3(sessionId, root),
     };
   }
 

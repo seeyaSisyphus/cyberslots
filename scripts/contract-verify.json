@@ -4736,6 +4736,27 @@
         "test/perf/envelope.test.ts",
         "scripts/health-report.mjs"
       ]
+    },
+    "787": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/changeTracker.historicalRecovery.test.ts",
+        "src/main/engine/fileMutationRisk.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/changeTrackerHistorical.ts",
+        "src/main/engine/changeTrackerAttribution.ts",
+        "src/main/engine/changeTrackerTurnScan.ts",
+        "src/main/engine/changeTrackerList.ts",
+        "src/main/engine/changeTrackerUndo.ts",
+        "src/main/engine/changeTrackerAbsorb.ts",
+        "src/main/engine/changeTrackerLedgerCodec.ts",
+        "src/main/engine/changeTrackerTypes.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/main/engine/fileMutationRisk.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/engine/session/sessionCoordinatorAssembly.ts"
+      ]
     }
   }
 }

@@ -23,6 +23,12 @@ export interface SessionIsolateChangeCheck {
   readonly changedAbsPaths?: readonly string[];
 }
 
+export interface SettledPathSummary {
+  tier: EvidenceLevel;
+  status: FileStatus;
+  ts: number;
+}
+
 export interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
   baselineHash: string | null;
@@ -51,6 +57,8 @@ export interface SessionState {
   /** 回合落账时该文件的 blob hash（afterHash）；用于 list() 判定「回合外又被改」
    *  （externalModified）。key 与 touched 同为规范化绝对路径。 */
   lastWriteHash: Map<string, string>;
+  /** 最近一次已结算回合的归属摘要（独立于 MAX_TURNS 截断与删除态 afterHash 缺失，防超 200 回合删除文件自愈盲区）。 */
+  settledPaths?: Map<string, SettledPathSummary>;
   /** 已知无影子基线的受保护文件（规范化绝对路径，如基线前已被 .gitignore 忽略的 E2 文件）：
    *  即使后续取消忽略或加否定规则，回退轨（revert / undoRevert / race）也绝不允许将其当作新建删除或按空基线合并。 */
   protectedUntracked: Set<string>;
@@ -110,6 +118,7 @@ export interface TurnRecord {
   turnSeq?: number;
   eventFiles?: string[];
   ts: number;
+  root?: string;
   stats?: Record<string, TurnFileStat>;
   toolKeys?: string[];
   verifiedCreatedFiles?: string[];
@@ -119,6 +128,7 @@ export interface TurnRecord {
 export interface AuditTurnRecord {
   files: string[];
   ts: number;
+  root?: string;
 }
 
 export interface AcceptedChange {
@@ -166,6 +176,7 @@ export interface TurnAttributionBuffer {
 export interface PendingTurn extends TurnAttributionBuffer {
   hash: string;
   ts: number;
+  root?: string;
   closed?: boolean;
   seq?: number;
   intentId?: number;
@@ -218,9 +229,12 @@ export type DiffEntry = { adds: number; dels: number; status: FileStatus };
 export type DetailedDiffEntry = DiffEntry & { oldHash: string | null; newHash: string | null };
 
 export interface PathIndex {
+  root: string;
   touched: Map<string, Set<string>>;
   accepted: Map<string, Set<string>>;
   turns: Map<string, IndexedTurn[]>;
+  e2: Map<string, Set<string>>;
+  strongHeld: Map<string, Set<string>>;
 }
 
 export interface IndexedTurn {

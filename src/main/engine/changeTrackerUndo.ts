@@ -8,6 +8,19 @@ import { log } from '../log/logger';
 import { pathKeyOf } from '../util/pathFlavor';
 import { reclaimAbsentConfirmedCreated, reclaimPathConfirmedCreated } from './changeTrackerAttribution';
 import {
+  countActiveSessionIds,
+  deleteByPathKey,
+  findKeyByPathKey,
+  hasByPathKey,
+  hasByRelKey,
+  isBlockedForeignRevertTarget,
+  lastTurnStatForRoot,
+  lookupByPathKey,
+  lookupByRelKey,
+  lookupTurnStat,
+  relKeyOf,
+} from './changeTrackerHistorical';
+import {
   captureFileIdentity,
   capturePreOpState,
   hasSafeParentChain,
@@ -21,7 +34,6 @@ import {
   semanticCounts,
 } from './changeTrackerSemantic';
 import {
-  lastTurnStat,
   markAfter,
   turnAfterMark,
   type AcceptedChange,
@@ -56,12 +68,26 @@ export interface UndoHost {
   isGitInvisible(root: string, abs: string): boolean;
   relOf(root: string, abs: string): string;
   ledgeredByOther(sessionId: string, root: string, rel: string, index?: PathIndex): boolean;
-  dropTurnFiles(s: SessionState, rel: string): void;
+  dropTurnFiles(s: SessionState, rel: string, root?: string): void;
   persist(sessionId: string): void;
   isForeign(sessionId: string, root: string, rel: string, abs: string): boolean;
   turnsFor(root: string, rel: string): IndexedTurn[];
   diffScopeFor(root: string, paths: Iterable<string>): string[] | undefined;
   activeConfirmedNewFiles?(sessionId: string): ReadonlySet<string> | undefined;
+  pruneForeignHistoricalE3?(sessionId: string, root: string): string[];
+  bumpLifecycleGen?(sessionId: string): void;
+  isSessionArchived?: (sessionId: string) => boolean;
+}
+
+function reclaimConfirmedCreatedKey(s: SessionState, abs: string, root: string): boolean {
+  const key =
+    findKeyByPathKey(s.confirmedCreated, abs, root) ??
+    findKeyByPathKey(s.confirmedCreatedMeta, abs, root) ??
+    abs;
+  const r1 = reclaimPathConfirmedCreated(s, key);
+  const r2 = deleteByPathKey(s.confirmedCreated, abs, root);
+  const r3 = deleteByPathKey(s.confirmedCreatedMeta, abs, root);
+  return r1 || r2 || r3;
 }
 
 export async function mergeTurnsOut(
@@ -179,7 +205,7 @@ async function findProtectedBaselineMissing(
       return { protectedReasons, verifiedDeleteIds };
     }
     for (const item of items) {
-      if (!inTree.present.has(item.rel) && existsSync(item.abs)) missing.push(item);
+      if (!hasByRelKey(inTree.present, root, item.rel) && existsSync(item.abs)) missing.push(item);
     }
   } else {
     for (const item of items) {
@@ -194,16 +220,16 @@ async function findProtectedBaselineMissing(
   const needCheck: Array<{ abs: string; rel: string; abaMismatch?: boolean }> = [];
   let metaDirty = false;
   for (const item of missing) {
-    if (s.protectedUntracked.has(item.abs)) {
+    if (hasByPathKey(s.protectedUntracked, item.abs, root)) {
       protectedReasons.set(item.rel, 'git-invisible');
-    } else if (s.confirmedCreated.has(item.abs)) {
-      const expected = s.confirmedCreatedMeta.get(item.abs);
+    } else if (hasByPathKey(s.confirmedCreated, item.abs, root)) {
+      const expected = lookupByPathKey(s.confirmedCreatedMeta, item.abs, root);
       if (expected && matchesFileIdentity(item.abs, expected, root)) {
         verifiedDeleteIds.set(item.abs, expected);
         continue;
       }
       // 外部删除-重建 ABA 或旧台账缺签名：撤销新建豁免并固化 protectedUntracked，阻止普通与 force=true 误删。
-      reclaimPathConfirmedCreated(s, item.abs);
+      reclaimConfirmedCreatedKey(s, item.abs, root);
       s.protectedUntracked.add(item.abs);
       metaDirty = true;
       needCheck.push({ ...item, abaMismatch: true });
@@ -224,8 +250,8 @@ async function findProtectedBaselineMissing(
   let hashProtectedDirty = false;
   for (const { abs, rel, abaMismatch } of needCheck) {
     if (
-      (curCheck && curCheck.states.get(rel) !== 'not-ignored') ||
-      (treeCheck && treeCheck.states.get(rel) !== 'not-ignored')
+      (curCheck && lookupByRelKey(curCheck.states, root, rel) !== 'not-ignored') ||
+      (treeCheck && lookupByRelKey(treeCheck.states, root, rel) !== 'not-ignored')
     ) {
       protectedReasons.set(rel, 'git-invisible');
       continue;
@@ -234,7 +260,7 @@ async function findProtectedBaselineMissing(
       protectedReasons.set(rel, 'external-after-claim');
       continue;
     }
-    const recordedHash = s.lastWriteHash.get(abs);
+    const recordedHash = lookupByPathKey(s.lastWriteHash, abs, root);
     if (recordedHash !== undefined && !matchesFileBlobHash(abs, recordedHash)) {
       s.protectedUntracked.add(abs);
       hashProtectedDirty = true;
@@ -256,7 +282,10 @@ function canSafelyDeleteAtExecution(
   expectedId: CreatedFileIdentity | null | undefined,
 ): boolean {
   if (!expectedId || !matchesFileIdentity(abs, expectedId, root)) return false;
-  if (s.confirmedCreated.has(abs) && !matchesFileIdentity(abs, s.confirmedCreatedMeta.get(abs), root)) {
+  if (
+    hasByPathKey(s.confirmedCreated, abs, root) &&
+    !matchesFileIdentity(abs, lookupByPathKey(s.confirmedCreatedMeta, abs, root), root)
+  ) {
     return false;
   }
   return true;
@@ -273,8 +302,9 @@ async function revertFileGuarded(
   initialPreOpStates: ReadonlyMap<string, CreatedFileIdentity | null | undefined>,
   ctx: ShadowOpContext,
 ): Promise<'ok' | 'toctou' | 'failed'> {
-  const preOpId = initialPreOpStates.has(abs) ? initialPreOpStates.get(abs) : capturePreOpState(abs, root);
-  const expectedDeleteId = verifiedDeleteIds.get(abs) ?? preOpId;
+  const preOpKey = findKeyByPathKey(initialPreOpStates, abs, root);
+  const preOpId = preOpKey !== undefined ? initialPreOpStates.get(preOpKey) : capturePreOpState(abs, root);
+  const expectedDeleteId = lookupByPathKey(verifiedDeleteIds, abs, root) ?? preOpId;
   let deleteBlocked = false;
   let overwriteBlocked = false;
   const ok = await host.shadow.revertFile(root, targetHash, abs, ctx, {
@@ -291,8 +321,8 @@ async function revertFileGuarded(
   });
   if (ok) return 'ok';
   if (deleteBlocked || overwriteBlocked || !matchesPreOpState(abs, preOpId, root)) {
-    if (deleteBlocked || s.confirmedCreated.has(abs) || verifiedDeleteIds.has(abs)) {
-      reclaimPathConfirmedCreated(s, abs);
+    if (deleteBlocked || hasByPathKey(s.confirmedCreated, abs, root) || hasByPathKey(verifiedDeleteIds, abs, root)) {
+      reclaimConfirmedCreatedKey(s, abs, root);
       s.protectedUntracked.add(abs);
     }
     return 'toctou';
@@ -309,6 +339,7 @@ export async function runRevert(
   excludePaths?: ReadonlySet<string>,
   postRevertStates?: Map<string, CreatedFileIdentity | null | undefined>,
 ): Promise<SessionRevertResult> {
+  host.bumpLifecycleGen?.(sessionId);
   await host.awaitRebind(sessionId);
   host.clearDiffCaches();
   host.ensureLoaded(sessionId);
@@ -320,9 +351,27 @@ export async function runRevert(
   const excludeKeys = excludePaths && excludePaths.size > 0
     ? new Set([...excludePaths].map((p) => pathKeyOf(p)))
     : null;
-  const targets = (path ? [path] : [...s.touched.keys()])
-    .map((p) => host.canonicalAbs(root, p))
-    .filter((abs) => !excludeKeys || !excludeKeys.has(pathKeyOf(abs)));
+  const healedKeys = new Set((host.pruneForeignHistoricalE3?.(sessionId, root) ?? []).map((r) => relKeyOf(root, r)));
+  let targets: string[];
+  if (path) {
+    const canonicalTarget = host.canonicalAbs(root, path);
+    if (excludeKeys?.has(pathKeyOf(canonicalTarget))) return result;
+    const targetRel = host.relOf(root, canonicalTarget);
+    const belongs =
+      hasByPathKey(s.touched, canonicalTarget, root) ||
+      hasByPathKey(s.accepted, canonicalTarget, root) ||
+      host.turnsFor(root, targetRel).some((t) => t.sid === sessionId);
+    if (!belongs) {
+      log.info('changes', 'revert refused: path does not belong to session', { sessionId, path: canonicalTarget });
+      result.conflicts.push(canonicalTarget);
+      return result;
+    }
+    targets = [findKeyByPathKey(s.touched, canonicalTarget, root) ?? canonicalTarget];
+  } else {
+    targets = [...s.touched.keys()]
+      .map((p) => host.canonicalAbs(root, p))
+      .filter((abs) => !excludeKeys || !excludeKeys.has(pathKeyOf(abs)));
+  }
   if (targets.length === 0) return result;
   const initialPreOpStates = new Map<string, CreatedFileIdentity | null | undefined>();
   for (const abs of targets) {
@@ -358,7 +407,8 @@ export async function runRevert(
       continue;
     }
     const rel = host.relOf(root, abs);
-    const protectedReason = protectedReasons.get(rel);
+    const relKey = relKeyOf(root, rel);
+    const protectedReason = lookupByRelKey(protectedReasons, root, rel);
     if (protectedReason) {
       // 无影子基线受保护/ABA 文件：无论有无 turns 或 force=true，均禁止删除或空基线三方合并，fail-closed 记入 conflicts + blocked。
       log.info('changes', 'revert blocked: protected untracked/ignored/ABA path without baseline', {
@@ -370,12 +420,33 @@ export async function runRevert(
       blocked[abs] = protectedReason;
       continue;
     }
-    const shared = (touchedIndex.get(rel)?.size ?? 0) > 1;
-    const turns = ownerTurns.get(rel) ?? [];
+    const shared = countActiveSessionIds(touchedIndex.get(relKey), sessionId, host.isSessionArchived) > 1;
+    const turns = ownerTurns.get(relKey) ?? [];
+    const ledgeredOther = host.ledgeredByOther(sessionId, root, rel, revertIndex);
+    const foreign = host.isForeign(sessionId, root, rel, abs);
+    if (
+      isBlockedForeignRevertTarget({
+        healedKeys,
+        sessionState: s,
+        root,
+        rel,
+        abs,
+        ownTurnsCount: turns.length,
+        ledgeredByOther: ledgeredOther,
+        isForeign: foreign,
+      })
+    ) {
+      log.info('changes', 'revert refused: foreign historical E3 or unowned path held by other session', {
+        sessionId,
+        path: abs,
+      });
+      result.conflicts.push(abs);
+      continue;
+    }
     let done = false;
     if (!force && turns.length > 0) {
-      const eventful = turns.some((t) => t.eventFiles?.includes(rel));
-      if (!eventful && host.ledgeredByOther(sessionId, root, rel, revertIndex)) {
+      const eventful = turns.some((t) => t.eventFiles?.some((f) => relKeyOf(root, f) === relKey));
+      if (!eventful && ledgeredOther) {
         log.info('changes', 'revert refused: fallback-only attribution held by other session', { sessionId, path: abs });
         result.conflicts.push(abs);
         continue;
@@ -387,7 +458,7 @@ export async function runRevert(
       if (merged.kind === 'noop') {
         done = true;
       } else if (merged.kind === 'delete') {
-        const expectedDeleteId = verifiedDeleteIds.get(abs) ?? merged.expectedIdentity;
+        const expectedDeleteId = lookupByPathKey(verifiedDeleteIds, abs, root) ?? merged.expectedIdentity;
         if (
           !hasSafeParentChain(root, abs) ||
           (!matchesPreOpState(abs, null, root) && !canSafelyDeleteAtExecution(s, root, abs, expectedDeleteId))
@@ -396,7 +467,7 @@ export async function runRevert(
             sessionId,
             path: abs,
           });
-          if (s.confirmedCreated.has(abs)) reclaimPathConfirmedCreated(s, abs);
+          if (hasByPathKey(s.confirmedCreated, abs, root)) reclaimConfirmedCreatedKey(s, abs, root);
           s.protectedUntracked.add(abs);
           result.conflicts.push(abs);
           blocked[abs] = 'external-after-claim';
@@ -409,7 +480,8 @@ export async function runRevert(
           log.warn('changes', 'scoped revert delete failed', { sessionId, path: abs }, err);
         }
       } else if (merged.kind === 'write') {
-        const expectedWriteId = initialPreOpStates.has(abs) ? initialPreOpStates.get(abs) : merged.expectedIdentity;
+        const expectedWriteKey = findKeyByPathKey(initialPreOpStates, abs, root);
+        const expectedWriteId = expectedWriteKey !== undefined ? initialPreOpStates.get(expectedWriteKey) : merged.expectedIdentity;
         if (!matchesPreOpState(abs, expectedWriteId, root) || !matchesPreOpState(abs, merged.expectedIdentity, root)) {
           log.warn('changes', 'revert write aborted: file changed, recreated, or unsafe parent symlink during async merge (TOCTOU)', {
             sessionId,
@@ -432,14 +504,19 @@ export async function runRevert(
           log.warn('changes', 'scoped revert write failed', { sessionId, path: abs }, err);
         }
       }
-    } else if (force || !shared) {
-      if (!force && s.lastWriteHash.has(abs)) {
-        const recorded = s.lastWriteHash.get(abs);
-        const current = await host.shadow.diffStatDetailed(root, s.baselineHash, [normRel(root, abs)], {
+    } else if (!force && (shared || ledgeredOther || foreign)) {
+      log.info('changes', 'revert refused: unattributed path held by other session', { sessionId, path: abs });
+      result.conflicts.push(abs);
+      continue;
+    } else {
+      if (!force && hasByPathKey(s.lastWriteHash, abs, root)) {
+        const recorded = lookupByPathKey(s.lastWriteHash, abs, root);
+        const nrel = normRel(root, abs);
+        const current = await host.shadow.diffStatDetailed(root, s.baselineHash, [nrel], {
           sessionId,
           caller: 'runRevert',
         });
-        const entry = current.get(normRel(root, abs));
+        const entry = lookupByRelKey(current, root, nrel);
         if (entry && recorded !== undefined && !sameBlobHash(entry.newHash, recorded)) {
           log.info('changes', 'revert blocked: file changed after ledger claim', { sessionId, path: abs });
           result.conflicts.push(abs);
@@ -465,15 +542,16 @@ export async function runRevert(
     }
     result.reverted.push(abs);
     postRevertStates?.set(abs, capturePreOpState(abs, root));
-    s.touched.delete(abs);
-    s.accepted.delete(abs);
+    deleteByPathKey(s.touched, abs, root);
+    deleteByPathKey(s.accepted, abs, root);
+    deleteByPathKey(s.settledPaths, abs, root);
     if (!existsSync(abs)) {
       revertedDeletedFiles.push(abs);
-      if (reclaimPathConfirmedCreated(s, abs)) {
+      if (reclaimConfirmedCreatedKey(s, abs, root)) {
         revertedConfirmedCreated.push(abs);
       }
     }
-    host.dropTurnFiles(s, rel);
+    host.dropTurnFiles(s, rel, root);
   }
   reclaimAbsentConfirmedCreated(s, host.activeConfirmedNewFiles?.(sessionId));
   if (safety && result.reverted.length > 0) {
@@ -507,28 +585,45 @@ async function computeUndoSet(
 }> {
   const skipped = new Map<string, UndoSkipReason>();
   const eligible = new Set<string>();
-  const foreign = new Set<string>();
+  const eligibleKeys = new Set<string>();
+  const foreignKeys = new Set<string>();
   for (const [abs, ts] of s.touched) {
     if (ts !== 0 && ts < mark.ts) continue;
     const rel = host.relOf(root, abs);
+    const key = relKeyOf(root, rel);
     if (host.isForeign(sessionId, root, rel, abs)) {
-      foreign.add(rel);
+      foreignKeys.add(key);
       continue;
     }
     eligible.add(rel);
+    eligibleKeys.add(key);
   }
-  for (const abs of s.accepted.keys()) eligible.add(host.relOf(root, abs));
+  for (const abs of s.accepted.keys()) {
+    const rel = host.relOf(root, abs);
+    eligible.add(rel);
+    eligibleKeys.add(relKeyOf(root, rel));
+  }
   const undoCtx: ShadowOpContext = { sessionId, caller: opts?.detectConflicts ? 'runUndoPreview' : 'runUndoRevert' };
   const stat = await host.shadow.diffStat(root, mark.hash, undefined, undoCtx);
+  const rootKey = pathKeyOf(root);
   const targets = new Map<string, DiffEntry>();
   const merges = new Map<string, TurnRecord[]>();
   for (const [rel, st] of stat) {
-    if (foreign.has(rel)) {
+    const key = relKeyOf(root, rel);
+    if (foreignKeys.has(key)) {
       skipped.set(rel, 'shared-no-attribution');
       continue;
     }
-    if (!eligible.has(rel)) {
-      if (!skipped.has(rel) && s.suspectTurns.some((t) => t.ts >= mark.ts && t.files.includes(rel))) {
+    if (!eligibleKeys.has(key)) {
+      if (
+        !skipped.has(rel) &&
+        s.suspectTurns.some(
+          (t) =>
+            (!t.root || pathKeyOf(t.root) === rootKey) &&
+            t.ts >= mark.ts &&
+            t.files.some((f) => relKeyOf(root, f) === key),
+        )
+      ) {
         skipped.set(rel, 'suspect-only');
       }
       continue;
@@ -549,11 +644,11 @@ async function computeUndoSet(
         skipped.set(rel, 'shared-no-attribution');
         continue;
       }
-      const abs = join(root, rel);
-      const recorded = s.lastWriteHash.get(abs);
+      const abs = host.canonicalAbs(root, rel);
+      const recorded = lookupByPathKey(s.lastWriteHash, abs, root);
       if (recorded !== undefined) {
         const current = await host.shadow.diffStatDetailed(root, mark.hash, [rel], undoCtx);
-        const entry = current.get(rel);
+        const entry = lookupByRelKey(current, root, rel);
         if (entry && !sameBlobHash(entry.newHash, recorded)) {
           skipped.set(rel, 'external-after-claim');
           continue;
@@ -569,7 +664,7 @@ async function computeUndoSet(
       s,
       root,
       mark.hash,
-      [...targets.keys()].map((rel) => ({ rel, abs: join(root, rel) })),
+      [...targets.keys()].map((rel) => ({ rel, abs: host.canonicalAbs(root, rel) })),
       undoCtx,
     );
     verifiedDeleteIds = protection.verifiedDeleteIds;
@@ -581,11 +676,12 @@ async function computeUndoSet(
   }
   const unstatEligible: Array<{ rel: string; abs: string }> = [];
   for (const rel of eligible) {
-    if (stat.has(rel) || skipped.has(rel) || foreign.has(rel)) continue;
-    const abs = join(root, rel);
-    if (host.isGitInvisible(root, abs) || s.protectedUntracked.has(abs)) {
+    const key = relKeyOf(root, rel);
+    if (hasByRelKey(stat, root, rel) || hasByRelKey(skipped, root, rel) || foreignKeys.has(key)) continue;
+    const abs = host.canonicalAbs(root, rel);
+    if (host.isGitInvisible(root, abs) || hasByPathKey(s.protectedUntracked, abs, root)) {
       skipped.set(rel, 'git-invisible');
-    } else if (s.evidence.get(abs) === 'E2' && existsSync(abs)) {
+    } else if (lookupByPathKey(s.evidence, abs, root) === 'E2' && existsSync(abs)) {
       unstatEligible.push({ rel, abs });
     }
   }
@@ -595,13 +691,13 @@ async function computeUndoSet(
       unstatEligible.map((x) => x.rel),
     );
     for (const { rel } of unstatEligible) {
-      if (check.states.get(rel) !== 'not-ignored') skipped.set(rel, 'git-invisible');
+      if (lookupByRelKey(check.states, root, rel) !== 'not-ignored') skipped.set(rel, 'git-invisible');
     }
   }
   if (opts?.detectConflicts && targets.size > 0 && targets.size <= 20) {
     for (const [rel, turns] of [...merges]) {
       try {
-        const merged = await mergeTurnsOut(host.shadow, root, join(root, rel), mark.hash, turns, undoCtx);
+        const merged = await mergeTurnsOut(host.shadow, root, host.canonicalAbs(root, rel), mark.hash, turns, undoCtx);
         if (merged.kind === 'conflict') {
           skipped.set(rel, 'merge-conflict');
           merges.delete(rel);
@@ -618,7 +714,7 @@ async function computeUndoSet(
     unattributed += 1;
   }
   const skippedAbs = new Map<string, UndoSkipReason>();
-  for (const [rel, reason] of skipped) skippedAbs.set(join(root, rel), reason);
+  for (const [rel, reason] of skipped) skippedAbs.set(host.canonicalAbs(root, rel), reason);
   return { targets, merges, unattributed, skipped: skippedAbs, verifiedDeleteIds };
 }
 
@@ -642,9 +738,9 @@ export async function runUndoPreview(
   const index = host.pathIndexFor(root);
   const files: SessionChangeEntry[] = [];
   for (const [rel, st] of targets) {
-    const abs = join(root, rel);
+    const abs = host.canonicalAbs(root, rel);
     const turnStats = (merges.get(rel) ?? [])
-      .map((t) => t.stats?.[rel])
+      .map((t) => lookupTurnStat(t.stats, root, rel))
       .filter((x): x is TurnFileStat => !!x);
     const semantic = semanticCounts(turnStats, { adds: st.adds, dels: st.dels });
     files.push({
@@ -653,7 +749,7 @@ export async function runUndoPreview(
       adds: semantic.adds,
       dels: semantic.dels,
       status: st.status,
-      sessions: index.touched.get(rel)?.size ?? 0,
+      sessions: countActiveSessionIds(index.touched.get(relKeyOf(root, rel)), sessionId, host.isSessionArchived),
     });
   }
   const stale: string[] = [];
@@ -665,25 +761,25 @@ export async function runUndoPreview(
     (host.inFlightTurnStarts?.has(sessionId) ?? false) ||
     (host.closedInFlightStarts?.get(sessionId)?.length ?? 0) > 0;
   if (unsettled) {
-    for (const rel of attributed) unknown.push(join(root, rel));
+    for (const rel of attributed) unknown.push(host.canonicalAbs(root, rel));
   } else if (attributed.length > 0) {
-    const scope = host.diffScopeFor(root, attributed.map((rel) => join(root, rel)));
+    const scope = host.diffScopeFor(root, attributed.map((rel) => host.canonicalAbs(root, rel)));
     const checked =
       scope !== undefined && scope.length === 0
         ? { ok: false, changes: new Map<string, DetailedDiffEntry>() }
         : await host.shadow.diffStatDetailedChecked(root, mark.hash, scope, { sessionId, caller: 'runUndoPreview' });
     for (const rel of attributed) {
-      const abs = join(root, rel);
+      const abs = host.canonicalAbs(root, rel);
       if (!checked.ok) {
         unknown.push(abs);
         continue;
       }
-      const st = lastTurnStat(s, rel, mark);
+      const st = lastTurnStatForRoot(s, rel, mark, root);
       if (!st || st.afterHashKnown === false || (st.afterHashKnown !== true && st.afterHash === null)) {
         unknown.push(abs);
         continue;
       }
-      const current = checked.changes.get(rel);
+      const current = lookupByRelKey(checked.changes, root, rel);
       if (!current) continue;
       if (current.newHash === null && current.status !== 'deleted') {
         unknown.push(abs);
@@ -712,6 +808,7 @@ export async function runUndoRevert(
   root: string,
   messageId: string,
 ): Promise<SessionRevertResult> {
+  host.bumpLifecycleGen?.(sessionId);
   await host.awaitRebind(sessionId);
   host.clearDiffCaches();
   host.ensureLoaded(sessionId);
@@ -728,7 +825,7 @@ export async function runUndoRevert(
   }
   const { targets, merges, skipped, verifiedDeleteIds } = await computeUndoSet(host, s, sessionId, root, mark);
   for (const rel of targets.keys()) {
-    const abs = join(root, rel);
+    const abs = host.canonicalAbs(root, rel);
     if (!initialPreOpStates.has(abs)) initialPreOpStates.set(abs, capturePreOpState(abs, root));
   }
   log.info('changes', 'undo set planned', { sessionId, targets: targets.size, skipReasons: skipped.size });
@@ -741,27 +838,31 @@ export async function runUndoRevert(
   const conflicts: string[] = [];
   let mergeConflicts = 0;
   for (const rel of targets.keys()) {
-    const abs = join(root, rel);
-    const hadConfirmedCreated = s.confirmedCreated.has(abs);
+    const abs = host.canonicalAbs(root, rel);
+    const hadConfirmedCreated = hasByPathKey(s.confirmedCreated, abs, root);
     const validCreatedBeforeRevert =
-      hadConfirmedCreated && matchesFileIdentity(abs, s.confirmedCreatedMeta.get(abs), root);
+      hadConfirmedCreated && matchesFileIdentity(abs, lookupByPathKey(s.confirmedCreatedMeta, abs, root), root);
     const syncConfirmedCreatedAfterRevert = (): void => {
       if (!existsSync(abs)) {
         revertedDeletedFiles.push(abs);
-        if (reclaimPathConfirmedCreated(s, abs)) revertedConfirmedCreated.push(abs);
+        if (reclaimConfirmedCreatedKey(s, abs, root)) revertedConfirmedCreated.push(abs);
       } else if (hadConfirmedCreated) {
         if (validCreatedBeforeRevert) {
           const id = captureFileIdentity(abs, root);
-          if (id) s.confirmedCreatedMeta.set(abs, id);
-          else reclaimPathConfirmedCreated(s, abs);
+          if (id) {
+            const key = findKeyByPathKey(s.confirmedCreated, abs, root) ?? abs;
+            s.confirmedCreatedMeta.set(key, id);
+          } else {
+            reclaimConfirmedCreatedKey(s, abs, root);
+          }
         } else {
-          reclaimPathConfirmedCreated(s, abs);
+          reclaimConfirmedCreatedKey(s, abs, root);
         }
       }
     };
     const turns = merges.get(rel);
     if (!turns) {
-      if (s.protectedUntracked.has(abs)) {
+      if (hasByPathKey(s.protectedUntracked, abs, root)) {
         const base = await host.shadow.showChecked(root, mark.hash, abs, { sessionId, caller: 'runUndoRevert' });
         if (base.status !== 'ok') {
           conflicts.push(abs);
@@ -793,13 +894,13 @@ export async function runUndoRevert(
       continue;
     }
     if (merged.kind === 'delete') {
-      if (s.protectedUntracked.has(abs)) {
+      if (hasByPathKey(s.protectedUntracked, abs, root)) {
         conflicts.push(abs);
         blocked[abs] = 'git-invisible';
         log.warn('changes', 'undo delete blocked for protected untracked path', { sessionId, path: abs });
         continue;
       }
-      const expectedDeleteId = verifiedDeleteIds.get(abs) ?? merged.expectedIdentity;
+      const expectedDeleteId = lookupByPathKey(verifiedDeleteIds, abs, root) ?? merged.expectedIdentity;
       if (
         !hasSafeParentChain(root, abs) ||
         (!matchesPreOpState(abs, null, root) && !canSafelyDeleteAtExecution(s, root, abs, expectedDeleteId))
@@ -808,7 +909,7 @@ export async function runUndoRevert(
           sessionId,
           path: abs,
         });
-        if (s.confirmedCreated.has(abs)) reclaimPathConfirmedCreated(s, abs);
+        if (hasByPathKey(s.confirmedCreated, abs, root)) reclaimConfirmedCreatedKey(s, abs, root);
         s.protectedUntracked.add(abs);
         conflicts.push(abs);
         blocked[abs] = 'external-after-claim';
@@ -822,7 +923,8 @@ export async function runUndoRevert(
         continue;
       }
     } else if (merged.kind === 'write') {
-      const expectedWriteId = initialPreOpStates.has(abs) ? initialPreOpStates.get(abs) : merged.expectedIdentity;
+      const expectedWriteKey = findKeyByPathKey(initialPreOpStates, abs, root);
+      const expectedWriteId = expectedWriteKey !== undefined ? initialPreOpStates.get(expectedWriteKey) : merged.expectedIdentity;
       if (!matchesPreOpState(abs, expectedWriteId, root) || !matchesPreOpState(abs, merged.expectedIdentity, root)) {
         log.warn('changes', 'undo write aborted: file changed, recreated, or unsafe parent symlink during async merge (TOCTOU)', {
           sessionId,
@@ -853,28 +955,43 @@ export async function runUndoRevert(
     s.lastUndoSafety = {
       hash: safety,
       ts: safetyTs,
-      files: [...reverted].map((rel) => join(root, rel)),
+      files: [...reverted].map((rel) => host.canonicalAbs(root, rel)),
       ...(revertedConfirmedCreated.length > 0 ? { confirmedCreated: revertedConfirmedCreated } : {}),
       ...(revertedDeletedFiles.length > 0 ? { deletedFiles: revertedDeletedFiles } : {}),
     };
   }
   for (const abs of [...s.accepted.keys()]) {
-    if (reverted.has(normRel(root, abs))) s.accepted.delete(abs);
+    if (hasByRelKey(reverted, root, normRel(root, abs))) s.accepted.delete(abs);
   }
   if (conflicts.length === 0) {
     s.marks = s.marks.filter((m) => !markAfter(m, mark));
     s.turns = s.turns.filter((t) => !turnAfterMark(t, mark));
   } else {
-    for (const rel of reverted) host.dropTurnFiles(s, rel);
+    for (const rel of reverted) host.dropTurnFiles(s, rel, root);
+  }
+  for (const rel of reverted) {
+    const abs = host.canonicalAbs(root, rel);
+    if (
+      !hasByPathKey(s.touched, abs, root) &&
+      !hasByPathKey(s.accepted, abs, root) &&
+      !s.turns.some(
+        (t) =>
+          (!t.root || pathKeyOf(t.root) === pathKeyOf(root)) &&
+          t.files.some((f) => relKeyOf(root, f) === relKeyOf(root, rel)),
+      )
+    ) {
+      deleteByPathKey(s.settledPaths, abs, root);
+    }
   }
   log.info('changes', 'undo revert applied', { sessionId, reverted: reverted.size, mergeConflicts, skipped: skipped.size });
   host.persist(sessionId);
-  const result: SessionRevertResult = { reverted: [...reverted].map((rel) => join(root, rel)), conflicts };
+  const result: SessionRevertResult = { reverted: [...reverted].map((rel) => host.canonicalAbs(root, rel)), conflicts };
   if (Object.keys(blocked).length > 0) result.blocked = blocked;
   return result;
 }
 
 export async function runUndoLastRevert(host: UndoHost, sessionId: string, root: string): Promise<string[]> {
+  host.bumpLifecycleGen?.(sessionId);
   await host.awaitRebind(sessionId);
   host.clearDiffCaches();
   host.ensureLoaded(sessionId);
@@ -1107,6 +1224,7 @@ export async function runRevertSessionsToBaseline(
 ): Promise<RaceBuilderRevertResult> {
   const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
   if (uniqueIds.length === 0 || !root) return { reverted: true, revertedFiles: [] };
+  for (const sid of uniqueIds) host.bumpLifecycleGen?.(sid);
   const touchedSids: string[] = [];
   for (const sid of uniqueIds) {
     await host.awaitRebind(sid);
