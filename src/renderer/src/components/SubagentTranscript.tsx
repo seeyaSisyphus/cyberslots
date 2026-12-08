@@ -269,12 +269,14 @@ export function SubagentTranscriptModal({
       onEscape={onClose}
       fallbackScope={fallbackScope}
       source={source}
-      className={`flex items-center justify-center bg-transparent p-4 ${backdropCls}`}
+      // 顶缘零内缩：卡片上边线直接落在对话内容区上缘（标题栏下沿），上方不留缝露出下层对话内容；
+      // 顶部两角同步切平（rounded-b-2xl）—— 圆角缺口同样会漏出下层内容。
+      className={`flex items-center justify-center bg-transparent px-4 pb-4 pt-0 ${backdropCls}`}
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
+        className={`flex h-full w-full max-w-4xl flex-col rounded-b-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>

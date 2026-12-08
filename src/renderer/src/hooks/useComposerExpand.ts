@@ -158,9 +158,10 @@ export function useComposerExpand({
   };
 }
 
-/** 桌面端上浮卡片相对会话列的上下内缩总和（top 8px + bottom 20px = 28px）。 */
-const DESKTOP_FLOAT_INSET_Y = 28;
-const DESKTOP_EXPANDED_CSS_HEIGHT = `calc(100% - ${DESKTOP_FLOAT_INSET_Y}px)`;
+/** 桌面端上浮卡片相对会话列的纵向内缩总和（顶缘贴内容区上缘 0px + 底部 20px）。 */
+const DESKTOP_FLOAT_INSET_Y = 20;
+/** 展开落定态高度（随窗口纵向缩放 0ms 自适应）—— 外框 maxHeight 与落定高度共用同一真源。 */
+export const DESKTOP_EXPANDED_CSS_HEIGHT = `calc(100% - ${DESKTOP_FLOAT_INSET_Y}px)`;
 
 /**
  * 桌面端 Composer 原地上浮与收起高度插值状态机：
@@ -300,7 +301,7 @@ export function useComposerFloatMotion(
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      // 展开落定切换为 calc(100% - 28px) 随窗口缩放 0ms 瞬时自适应，且收起点击瞬间不会坍塌；
+      // 展开落定切换为 calc(100% - 20px)（顶缘贴内容区上缘、底部留 20px）随窗口纵向缩放 0ms 瞬时自适应，且收起点击瞬间不会坍塌；
       // 收起落定瞬间维持目标像素高度（settledTargetH），严禁在 React 异步提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''：
       // 否则在 transitionend/setTimeout 与 React MessageChannel 提交之间的渲染帧内，
       // 卡片仍带 data-composer-floating='1'（[data-composer-input] 为 flex:1; max-height:none; min-height:0），

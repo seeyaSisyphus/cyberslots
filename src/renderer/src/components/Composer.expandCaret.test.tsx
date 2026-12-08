@@ -378,7 +378,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
         });
       };
 
-      // 1. 点击展开 → 首帧锁定起始高度 132px（transition: none），双 rAF 后向 592px（620 - 28）插值；TopRails 原位不卸载
+      // 1. 点击展开 → 首帧锁定起始高度 132px（transition: none），双 rAF 后向 600px（620 - 20）插值；TopRails 原位不卸载
       const expandBtn = h.container.querySelector<HTMLButtonElement>(`button[aria-label="${EXPAND_LABEL}"]`)!;
       act(() => expandBtn.click());
       expect(slot.dataset.composerPhase).toBe('expanding');
@@ -392,29 +392,29 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
           expect(frame.firstElementChild, '展开期间 TopRails 严禁从 DOM 卸载').toBe(railBefore);
 
       flushDoubleRaf();
-      expect(slot.style.height).toBe('592px');
+      expect(slot.style.height).toBe('600px');
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
       expect(backdrop.style.opacity).toBe('1');
 
-      // 2. 过渡落定 → 进入 expanded 静止态，切换为 calc(100% - 28px)（窗口纵向缩放 0ms 瞬时跟随且点击收起不坍塌）
+      // 2. 过渡落定 → 进入 expanded 静止态，切换为 calc(100% - 20px)（顶缘贴内容区上缘；窗口纵向缩放 0ms 瞬时跟随且点击收起不坍塌）
       fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
       expect(
         slot.style.height,
-        '展开落定态绑定 calc(100% - 28px) 随窗口缩放自适应且收起点击瞬间不坍塌',
-      ).toBe('calc(100% - 28px)');
+        '展开落定态绑定 calc(100% - 20px) 随窗口缩放自适应且收起点击瞬间不坍塌',
+      ).toBe('calc(100% - 20px)');
       expect(slot.style.transition).toBe('');
       expect(frame.firstElementChild, '展开落定态 TopRails 保持原 DOM 实例').toBe(railBefore);
       expect(inputEl(h.container)).toBe(editor);
 
-      // 3. 点击收起 → 首帧锁定 592px，双 rAF 后平滑回落至 132px，TopRails 全程留在原位零闪烁
+      // 3. 点击收起 → 首帧锁定 600px，双 rAF 后平滑回落至 132px，TopRails 全程留在原位零闪烁
       const collapseBtn = h.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!;
       act(() => collapseBtn.click());
       expect(isExpanded(h.container)).toBe(false);
       expect(slot.dataset.composerPhase).toBe('collapsing');
       expect(slot.dataset.composerFloating).toBe('1');
       expect(slot.style.transition).toBe('none');
-      expect(slot.style.height).toBe('592px');
+      expect(slot.style.height).toBe('600px');
       flushDoubleRaf();
       expect(slot.style.height).toBe('132px');
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
@@ -428,7 +428,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       expect(slot.dataset.composerPhase).toBe('expanding');
       expect(slot.style.height).toBe('280px');
       flushDoubleRaf();
-      expect(slot.style.height).toBe('592px');
+      expect(slot.style.height).toBe('600px');
       fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
 

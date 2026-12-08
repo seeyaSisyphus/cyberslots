@@ -1174,4 +1174,13 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - **手机端同源** —— `settingsProjection` 只要存在 `transcriptRef` 且无内联转录即标 `transcriptDeferred`；`rpcShared.messageBodyOf` 命中 ref 时经 `readMessageTranscriptSync` 回读全文再投影（`session.messageBody` 与 `race.messageBody` 共用）。
 - **验证** —— 新增 `src/renderer/src/components/TaskCard.deferredTranscript.test.tsx`（折叠零拉取 / 失败重试 / 大窗按需全文 / `transcriptIds` 主通道优先 / 双通道失败提示）；`src/main/remote/rpcHandler.messageBody.test.ts` 与 `settingsProjection.test.ts` 补外置卡回读与 `transcriptDeferred` 用例。按契约 417 未跑全量，**待用户实测**。
 
+## 34. ⤢ 大窗顶缘贴对话内容区上缘（2026-12-08，视觉收口，契约 289 延伸）
+
+用户附大窗截图提出「subagent 弹窗，放大输入框，顶部都顶到对话内容区接近顶部不要露出下面内容的位置吧」。判据为**视觉收口（用户裁决）**：会话列浮层遮罩按契约 289 恒为纯透明（`bg-transparent`），大窗此前 `p-4` 给的 16px 顶部呼吸位**等于把下层对话正文露出来**（截图中标题栏与卡片顶边之间确有一条被切掉半行的对话内容）；同批还欠圆角收口 —— 卡片顶缘贴住内容区上缘后，`rounded-2xl` 的两处顶部圆角缺口同样漏底。
+
+- **改法**（`src/renderer/src/components/SubagentTranscript.tsx`）—— `ColumnOverlay` 内边距 `p-4` → `px-4 pb-4 pt-0`（顶缘内缩 0，左右与底部保持 16px 呼吸位）；卡片 `rounded-2xl` → `rounded-b-2xl`（顶部两角切平，底部圆角保留）。卡片仍是 `h-full w-full max-w-4xl`，故上边线直接落在 columnHost 顶 = 标题栏下沿。
+- **不动的部分** —— 遮罩透明度（契约 289 零蒙层）、层级（`z-50` / `ColumnOverlay` portal 进会话列，契约 445）、离场动画（`modal-scale-in/out`）与底部 16px 呼吸位全部保持。
+- **验证** —— Electron 离屏像素探针（临时脚本，已删）：大窗卡片顶缘相对 columnHost 顶 gap **0px**、顶部圆角计算值 `0px`、底部仍 16px；`--revert` 复刻修复前形态（`paddingTop:16px` + 16px 顶部圆角）后同两条判据转红（gap 16px / radius 16px）。定向 `SubagentTranscript.{airspace,window,layout,editCard,liveWindow}` 与 `WorkflowCard.execModal`、`MessageItem.taskSummary` 全绿；`airspace-guard` / `check-reuse` / `contract-verify` OK。按契约 417 未跑全量，真机**待用户实测**。
+- **回归锚点缺口（如实记录）** —— 当前没有单测断言大窗的顶部内缩与顶部圆角（离屏探针是一次性脚本），需代码会话补一条 DOM 断言后再沉淀为编号契约。
+
 > [← 返回功能索引](../index.md)

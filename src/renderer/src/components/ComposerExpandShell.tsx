@@ -1,7 +1,7 @@
 import { useRef, type DragEventHandler, type ReactNode, type RefObject } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 
-import { useComposerFloatMotion } from '../hooks/useComposerExpand';
+import { DESKTOP_EXPANDED_CSS_HEIGHT, useComposerFloatMotion } from '../hooks/useComposerExpand';
 import { useT } from '../i18n';
 import { CHAT_CARD_FRAME, CHAT_OUTER_GUTTER, COMPOSER_INPUT_PX } from './chatColumnLayout';
 import { Tip } from './Tip';
@@ -64,16 +64,20 @@ export function ComposerExpandShell({
           onDragOver={onDragOver}
           className={
             floating
-              ? 'group/composer absolute z-30 mx-auto flex min-h-0 max-w-3xl flex-col rounded-modal border border-line/70 bg-bg-input shadow-sm'
+              ? // 顶缘零内缩：卡片上边线直接落在对话内容区上缘（标题栏下沿），顶部两角同步切平
+                // （`rounded-b-modal`）—— 圆角缺口同样会漏出下层对话内容；底部仍留 20px。
+                'group/composer absolute z-30 mx-auto flex min-h-0 max-w-3xl flex-col rounded-b-modal border border-line/70 bg-bg-input shadow-sm'
               : 'group/composer relative flex flex-col rounded-modal border border-line/70 bg-bg-input shadow-sm'
           }
           style={
             floating
               ? {
+                  // 顶缘零内缩：卡片上边线直接落在对话内容区上缘（标题栏下沿），上方不留缝露出
+                  // 下层对话内容；底部仍留 20px（遮罩 bg-bg/65 覆盖整列，缝隙即露底）。
                   left: 24,
                   right: 24,
                   bottom: 20,
-                  maxHeight: 'calc(100% - 28px)',
+                  maxHeight: DESKTOP_EXPANDED_CSS_HEIGHT,
                 }
               : undefined
           }
