@@ -36,10 +36,11 @@ import {
 } from 'lucide-react';
 
 import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { runSingleSessionArchive } from '../store/chatStoreManageActions';
 import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
-import { useSessionActivity } from '../hooks/useSessionActivity';
+import { useSessionActivityWithSidechat } from '../hooks/useSessionActivity';
 import { isSessionBoundToTask } from '@shared/cronTargets';
 import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
@@ -113,7 +114,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const archived = !!meta?.archived;
-  const activity = useSessionActivity(sessionId);
+  const { activity, hostSidechat } = useSessionActivityWithSidechat(sessionId);
   const persistedMessages = useChatStore((s) => s.ui[sessionId]?.messages) ?? EMPTY_MESSAGES;
   const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated === true);
   const hydrateError = useChatStore((s) => s.ui[sessionId]?.hydrateError);
@@ -263,13 +264,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     ? t('archiveBlockedLocked')
     : activity.raceActive
       ? t('archiveBlockedRace')
-      : meta?.status === 'awaiting'
-        ? t('archiveBlockedAwaiting')
-        : meta?.status === 'starting' || (activity.inFlight && meta?.status !== 'running')
-          ? t('archiveBlockedStarting')
-          : meta?.status === 'running'
-            ? t('archiveBlockedRunning')
-            : undefined;
+      : activity.sidechatActive
+        ? t('archiveBlockedSidechat')
+        : meta?.status === 'awaiting'
+          ? t('archiveBlockedAwaiting')
+          : meta?.status === 'starting' || (activity.inFlight && meta?.status !== 'running')
+            ? t('archiveBlockedStarting')
+            : meta?.status === 'running'
+              ? t('archiveBlockedRunning')
+              : undefined;
   // 切会话时关掉上一个会话的工作区弹窗（组件实例跨会话复用）。
   useEffect(() => {
     setWorkspaceDialog(null);
@@ -462,6 +465,25 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panelOpen, activeTab, tabsKey, sessionId, setRightPanel]);
 
+  // 正在查看某个 sidechat 分支 tab 时同步消账已读 / 中断标记（覆盖从 RaceView 返回等重新挂载场景）。
+  const viewingSidechatId =
+    panelOpen && activeTab.startsWith(SIDE_PREFIX) ? activeTab.slice(SIDE_PREFIX.length) : null;
+  const viewingSidechatNeedsRead = useChatStore((s) => {
+    if (!viewingSidechatId) return false;
+    const branch = s.sessions.find((m) => m.id === viewingSidechatId);
+    return Boolean(branch && (branch.unread || branch.interrupted));
+  });
+  useEffect(() => {
+    if (!viewingSidechatId || !viewingSidechatNeedsRead) return;
+    if (!sidechatIds.includes(viewingSidechatId)) return;
+    void window.cyberslots?.sessionMarkRead?.(viewingSidechatId);
+    useChatStore.setState((s) => ({
+      sessions: s.sessions.map((m) =>
+        m.id === viewingSidechatId ? { ...m, unread: false, interrupted: undefined } : m,
+      ),
+    }));
+  }, [viewingSidechatId, viewingSidechatNeedsRead, sidechatIds]);
+
   const onScroll = stick.onScroll;
 
   const scrollToBottom = stick.scrollToBottom;
@@ -532,10 +554,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     return;
   };
 
-  /** rail sidechat 钮：有分支 → 激活已有 sidechat；没有 → 新建一个分支。
+  /** rail sidechat 钮：有分支 → 优先切到优先级最高（awaiting/error/unread/running）分支；没有 → 新建一个分支。
    *  新建多个分支的入口在 dock tab 栏右侧的 "+"（右 dock 里 sidechatIds 派生）。 */
   const onRailSidechat = async (): Promise<void> => {
-    if (sidechatIds.length) openTab(`${SIDE_PREFIX}${sidechatIds[0]!}`);
+    const targetId = hostSidechat.priorityTargetId ?? sidechatIds[0];
+    if (targetId) openTab(`${SIDE_PREFIX}${targetId}`);
     else await addSidechatTab();
   };
 
@@ -592,13 +615,33 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   // sidechat rail 提示：禁用态要给出原因（引擎启动中 / 分支创建中），
-  // 避免按钮不可点时仍只显示「新建 Sidechat」造成误读。
+  // 未打开 sidechat tab 时透出分支的待确认/报错/未读/运行中状态。
   const sidechatRailTip =
     meta?.status === 'starting'
       ? t('railBranchStarting')
       : sidechatOpening || creating
         ? t('sidechatPending')
-        : t('railBranch');
+        : hostSidechat.hasAwaiting
+          ? t('sidechatBadgeAwaitingTip')
+          : hostSidechat.hasError
+            ? t('sidechatBadgeErrorTip')
+            : hostSidechat.hasRunning && hostSidechat.hasUnread
+              ? t('sidechatBadgeRunningAndUnreadTip')
+              : hostSidechat.hasUnread
+                ? t('sidechatBadgeUnreadTip')
+                : hostSidechat.hasRunning
+                  ? t('sidechatBadgeRunningTip')
+                  : t('railBranch');
+  const sidechatTabFocused = panelOpen && activeTab.startsWith(SIDE_PREFIX);
+  const sidechatRailBadge = sidechatTabFocused
+    ? undefined
+    : hostSidechat.hasAwaiting
+      ? 'warn'
+      : hostSidechat.hasError
+        ? 'err'
+        : hostSidechat.hasUnread
+          ? 'accent'
+          : undefined;
 
   // 右侧图标 rail 快捷按钮（顺序 = 从上到下）：
   // ② 工作区（文件/变更）③ 开发环境（终端/外部打开）
@@ -657,7 +700,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       {meta && (
         <RailButton
           title={sidechatRailTip}
-          active={panelOpen && activeTab.startsWith(SIDE_PREFIX)}
+          active={sidechatTabFocused}
+          badge={sidechatRailBadge}
+          orbit={hostSidechat.hasRunning && !sidechatTabFocused}
+          glow={hostSidechat.hasAttentionOrUnread && !sidechatTabFocused}
           disabled={creating || sidechatOpening || meta.status === 'starting'}
           onClick={() => void onRailSidechat()}
           onHover={() => void window.cyberslots.sessionWarmUp(sessionId)} // 悬停预热父引擎，fork 免等唤醒
@@ -670,6 +716,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       {/* ⑤ AI 工具：内置浏览器（网页） */}
       <RailButton
         title={webRailTip}
+        ariaLabel={t('railWeb')}
         active={panelOpen && activeTab === 'web'}
         badge={webRecording ? 'record' : undefined}
         orbit={webLoading}
@@ -848,7 +895,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   confirmLabel: archived ? undefined : t('confirmArchive'),
                   disabled: archived ? false : archiveBlocked,
                   title: archived ? undefined : archiveBlockedTitle,
-                  onClick: () => void useChatStore.getState().archiveSession(sessionId, !archived),
+                  onClick: () => runSingleSessionArchive(useChatStore.getState().archiveSession, sessionId, !archived),
                 },
                 // === 组 3：定时任务自动化 ===
                 {
@@ -1240,6 +1287,7 @@ function RailSeparator(): JSX.Element {
 
 export function RailButton({
   title,
+  ariaLabel,
   active,
   disabled,
   onClick,
@@ -1250,6 +1298,7 @@ export function RailButton({
   children,
 }: {
   title: React.ReactNode;
+  ariaLabel?: string;
   active?: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -1258,8 +1307,8 @@ export function RailButton({
   /** 角标：折叠态下的觉醒信号（面板收起时唯一可见状态指示）。
    *  录制是「正在监听」级别的高敏状态，必须在 chrome 上权威可见 ——
    *  页内条虽由 closed shadow root 保护，但恶意页面仍可移除/伪造该 host，
-   *  故页内条不能作为唯一真相。 */
-  badge?: 'record';
+   *  故页内条不能作为唯一真相。sidechat 同步借 `'accent' | 'warn' | 'err'` 表达未读/待确认/报错。 */
+  badge?: 'record' | 'accent' | 'warn' | 'err';
   /** 天体引力公转动效：动态任务态（如网页加载中） */
   orbit?: boolean;
   /** 后台已载页态：面板折叠 + 内部有已载页面时的「有货」信号 —— 只把图标点亮成
@@ -1274,9 +1323,21 @@ export function RailButton({
     : glow
       ? 'text-accent hover:bg-bg-hover'
       : 'text-ink hover:bg-bg-hover hover:text-accent';
+  const badgeCls =
+    badge === 'record'
+      ? 'animate-pulse bg-err'
+      : badge === 'warn'
+        ? 'animate-pulse bg-warn'
+        : badge === 'err'
+          ? 'bg-err'
+          : badge === 'accent'
+            ? 'bg-accent'
+            : null;
+  const accessibleName = ariaLabel ?? (typeof title === 'string' ? title : undefined);
   return (
     <Tip content={title} side="left">
       <button
+        aria-label={accessibleName}
         disabled={disabled}
         onClick={onClick}
         onPointerEnter={onHover}
@@ -1284,8 +1345,8 @@ export function RailButton({
       >
         {children}
         {orbit && <PlanetOrbit orbitRadius={12.5} starSizes={[2.2, 1.8, 1.5]} />}
-        {badge === 'record' && (
-          <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-err" />
+        {badgeCls && (
+          <span aria-hidden="true" className={`absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full ${badgeCls}`} />
         )}
       </button>
     </Tip>

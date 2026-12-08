@@ -363,7 +363,7 @@ export function applyFilter(
       }
     });
   }
-  if (f.unreadOnly) out = out.filter((s) => s.unread);
+  if (f.unreadOnly) out = out.filter((s) => Boolean(s.unread || effectiveSignals?.activities?.get(s.id)?.sidechatUnread));
   // 仅看待合流：有待合流提交（ahead>0）/未提交改动（dirty）/冲突解决中
   // （merging）的隔离会话；不在汇总表里（探测失败/非隔离）一律视为无待合流。
   if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0 || pending[s.id]!.dirty));

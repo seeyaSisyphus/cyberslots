@@ -75,8 +75,27 @@ export interface DesktopProjectorHost {
   activityTerminalSessions: Set<string>;
   activityLatestTurn: Map<string, number>;
   turnErrorRetryInFlight: (stopReason: string, retry: TurnRetryViewState | undefined) => boolean;
+  isRaceViewOpen?: () => boolean;
   scheduleEvictHistories?: (set: DesktopSetFn, get: DesktopGetFn) => void;
   flushDeferredEvictHistories?: (set: DesktopSetFn, get: DesktopGetFn) => void;
+}
+
+function isSessionActivelyViewed(
+  get: DesktopGetFn,
+  host: DesktopProjectorHost,
+  sessionId: string,
+): boolean {
+  if (host.isRaceViewOpen?.()) return false;
+  const s = get();
+  const meta = s.sessions.find((m) => m.id === sessionId);
+  if (meta?.sidechat) {
+    const parentId = meta.parentId;
+    if (!parentId || s.activeSessionId !== parentId) return false;
+    if (!s.sidechats?.[parentId]?.includes(sessionId)) return false;
+    const rp = s.rightPanels?.[parentId];
+    return Boolean(rp?.open && rp.activeTab === `side:${sessionId}`);
+  }
+  return s.activeSessionId === sessionId;
 }
 
 const envelopeCursors = new Map<string, EnvelopeCursor>();
@@ -487,10 +506,10 @@ function handleTurnEnded(
         bgPending: ui?.bgPending?.pending,
         tasks: ui?.backgroundTasks?.tasks,
       }));
-  const active = get().activeSessionId === sessionId;
+  const active = isSessionActivelyViewed(get, host, sessionId);
   const prevMeta = get().sessions.find((m) => m.id === sessionId);
   if (active && (!deferCompletion || prevMeta?.unread || prevMeta?.interrupted)) {
-    void window.cyberslots.sessionMarkRead(sessionId);
+    void window.cyberslots?.sessionMarkRead?.(sessionId);
   }
   const retryInFlight = host.turnErrorRetryInFlight(event.stopReason, get().turnRetry[sessionId]);
   const unread = retryInFlight ? false : deferCompletion && event.stopReason !== 'error' ? false : !active;
@@ -972,8 +991,8 @@ function processDesktopEnvelope(
     }
     case 'session.meta': {
       let patch = event.patch;
-      if (patch.unread === true && get().activeSessionId === sessionId) {
-        void window.cyberslots.sessionMarkRead(sessionId);
+      if (patch.unread === true && isSessionActivelyViewed(get, host, sessionId)) {
+        void window.cyberslots?.sessionMarkRead?.(sessionId);
         patch = { ...patch, unread: false };
       }
       if ('engine' in patch || 'antigravityAccountSlot' in patch || patch.engineSessionId === '') {

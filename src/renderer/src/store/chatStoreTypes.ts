@@ -590,6 +590,8 @@ export interface ChatState {
   adoptBranchedSession(meta: SessionMeta, opts?: { switchTo?: boolean }): void;
   /** 新建一个 sidechat 分支（总是 fork 新会话），返回分支会话 id。 */
   openSidechat(parentId: string): Promise<string>;
+  /** 切换到宿主会话并展开右侧 dock 定位到指定（或优先级最高/首个）sidechat 分支。 */
+  openSidechatBranch(parentId: string, branchId?: string): void;
   /** 关 sidechat tab = 彻底清理：删除分支会话（引擎/消息/侧栏一并移除）。 */
   closeSidechat(branchId: string): Promise<void>;
   /** 新开一个内嵌终端 tab（cwd = 选定的工作区根目录），返回 tab id。 */

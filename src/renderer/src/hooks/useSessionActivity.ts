@@ -13,12 +13,18 @@ import { useMemo } from 'react';
 
 import {
   NO_HOST_RACE,
+  NO_HOST_SIDECHAT,
   encodeHostRaceStatusSignature,
+  encodeHostSidechatStatusSignature,
   indexRacesByHost,
   parseHostRaceStatusSignature,
+  parseHostSidechatStatusSignature,
   resolveSessionActivity,
   summarizeHostRaces,
+  summarizeHostSidechats,
   type HostRaceSummary,
+  type HostSidechatFact,
+  type HostSidechatSummary,
   type SessionActivitySnapshot,
 } from '@shared/sessionActivity';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
@@ -200,15 +206,75 @@ function selectHostRaceStatusSignature(s: ReturnType<typeof useRaceStore.getStat
   return projectHostRaces(s.races).signature;
 }
 
-/** 裁决唯一出口：事实 + 宿主赛马 + 后台活跃位 → 快照。 */
+function collectHostSidechatFacts(
+  chat: ChatState,
+  hostId: string,
+  branchIds: readonly string[] | undefined,
+  isBgActive: (branchId: string) => boolean,
+): HostSidechatFact[] {
+  if (!branchIds || branchIds.length === 0) return [];
+  const idx = sessionIndex(chat.sessions);
+  const facts: HostSidechatFact[] = [];
+  for (const bid of branchIds) {
+    const meta = idx.get(bid);
+    if (!meta || !meta.sidechat || meta.parentId !== hostId) continue;
+    facts.push({
+      id: bid,
+      status: meta.status,
+      sending: Boolean(chat.sending[bid]),
+      dispatching: Boolean(chat.dispatching[bid]),
+      undoing: Boolean(chat.undoing[bid]),
+      bgActive: isBgActive(bid),
+      unread: meta.unread,
+      interrupted: meta.interrupted,
+    });
+  }
+  return facts;
+}
+
+function selectHostSidechatSignatureFor(
+  chat: ChatState,
+  hostId: string,
+  xagentBranchIdsCsv: string,
+): string {
+  const branchIds = chat.sidechats[hostId];
+  if (!branchIds || branchIds.length === 0) return '';
+  const xagentActive = xagentBranchIdsCsv ? new Set(xagentBranchIdsCsv.split(',')) : null;
+  const facts = collectHostSidechatFacts(chat, hostId, branchIds, (bid) => {
+    const ui = chat.ui[bid];
+    return (
+      hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks) ||
+      Boolean(xagentActive?.has(bid))
+    );
+  });
+  if (facts.length === 0) return '';
+  return encodeHostSidechatStatusSignature(new Map([[hostId, summarizeHostSidechats(facts)]]));
+}
+
+function selectAllHostSidechatsSignature(
+  chat: ChatState,
+  backgroundIds: ReadonlySet<string>,
+): string {
+  const entries = Object.entries(chat.sidechats);
+  if (entries.length === 0) return '';
+  const summaries = new Map<string, HostSidechatSummary>();
+  for (const [hostId, branchIds] of entries) {
+    const facts = collectHostSidechatFacts(chat, hostId, branchIds, (bid) => backgroundIds.has(bid));
+    if (facts.length > 0) summaries.set(hostId, summarizeHostSidechats(facts));
+  }
+  return encodeHostSidechatStatusSignature(summaries);
+}
+
+/** 裁决唯一出口：事实 + 宿主赛马 + 宿主 Sidechat + 后台活跃位 → 快照。 */
 function resolveActivity(
   fact: SessionActivityFact | undefined,
   hostRace: HostRaceSummary,
   bgActive: boolean,
+  hostSidechat: HostSidechatSummary = NO_HOST_SIDECHAT,
 ): SessionActivitySnapshot {
   if (!fact) {
-    if (!hostRace.hasRace && !bgActive) return IDLE_ACTIVITY;
-    return resolveSessionActivity({ status: 'idle', bgActive, hostRace });
+    if (!hostRace.hasRace && !bgActive && hostSidechat.count === 0) return IDLE_ACTIVITY;
+    return resolveSessionActivity({ status: 'idle', bgActive, hostRace, hostSidechat });
   }
   return resolveSessionActivity({
     status: fact.status,
@@ -219,25 +285,40 @@ function resolveActivity(
     interrupted: fact.interrupted,
     bgActive,
     hostRace,
+    hostSidechat,
   });
 }
 
 function buildActivityMap(
   facts: readonly SessionActivityFact[],
   summaries: ReadonlyMap<string, HostRaceSummary>,
+  sidechatSummaries: ReadonlyMap<string, HostSidechatSummary>,
   backgroundIds: ReadonlySet<string>,
 ): ReadonlyMap<string, SessionActivitySnapshot> {
   const map = new Map<string, SessionActivitySnapshot>();
   for (const fact of facts) {
     map.set(
       fact.id,
-      resolveActivity(fact, summaries.get(fact.id) ?? NO_HOST_RACE, backgroundIds.has(fact.id)),
+      resolveActivity(
+        fact,
+        summaries.get(fact.id) ?? NO_HOST_RACE,
+        backgroundIds.has(fact.id),
+        sidechatSummaries.get(fact.id) ?? NO_HOST_SIDECHAT,
+      ),
     );
   }
   // 只有赛马宿主记录、没有会话元数据的 id 也要覆盖（角色会话不进 sessions 列表）。
   for (const [hostId, summary] of summaries) {
     if (map.has(hostId)) continue;
-    map.set(hostId, resolveActivity(undefined, summary, backgroundIds.has(hostId)));
+    map.set(
+      hostId,
+      resolveActivity(
+        undefined,
+        summary,
+        backgroundIds.has(hostId),
+        sidechatSummaries.get(hostId) ?? NO_HOST_SIDECHAT,
+      ),
+    );
   }
   return map;
 }
@@ -247,16 +328,38 @@ export function useSessionActivityMap(): ReadonlyMap<string, SessionActivitySnap
   const factsSignature = useChatStore(selectSessionFactsSignature);
   const raceSignature = useRaceStore(selectHostRaceStatusSignature);
   const backgroundIds = useBackgroundRunningIds();
+  const sidechatSignature = useChatStore((s) => selectAllHostSidechatsSignature(s, backgroundIds));
   return useMemo(() => {
     const summaries = parseHostRaceStatusSignature(raceSignature);
-    return buildActivityMap(parseSessionFacts(factsSignature), summaries, backgroundIds);
-  }, [factsSignature, raceSignature, backgroundIds]);
+    const sidechats = parseHostSidechatStatusSignature(sidechatSignature);
+    return buildActivityMap(parseSessionFacts(factsSignature), summaries, sidechats, backgroundIds);
+  }, [factsSignature, raceSignature, sidechatSignature, backgroundIds]);
 }
 
-/** 单会话活跃快照（行级签名；未知 id 返回稳定 idle 快照）。 */
-export function useSessionActivity(sessionId: string): SessionActivitySnapshot {
+function useHostSidechatSignature(sessionId: string): string {
+  const sidechatIds = useChatStore((s) => s.sidechats[sessionId]);
+  const sidechatXAgentActive = useXAgentStore((s) => {
+    if (!sidechatIds || sidechatIds.length === 0) return '';
+    return sidechatIds.filter((bid) => s.parentSignals[bid]?.active).join(',');
+  });
+  return useChatStore((s) => selectHostSidechatSignatureFor(s, sessionId, sidechatXAgentActive));
+}
+
+function useHostSidechatSummaryFromSignature(sessionId: string, signature: string): HostSidechatSummary {
+  return useMemo(
+    () => parseHostSidechatStatusSignature(signature).get(sessionId) ?? NO_HOST_SIDECHAT,
+    [signature, sessionId],
+  );
+}
+
+/** 单会话活跃快照 + Sidechat 聚合（共享一次 sidechat 签名订阅，避免行组件重复订阅计算）。 */
+export function useSessionActivityWithSidechat(sessionId: string): {
+  activity: SessionActivitySnapshot;
+  hostSidechat: HostSidechatSummary;
+} {
   const factSignature = useChatStore((s) => sessionFactSignature(s, sessionId));
   const raceSignature = useRaceStore((s) => projectHostRaces(s.races).perHost.get(sessionId) ?? '');
+  const sidechatSignature = useHostSidechatSignature(sessionId);
   // 行级 O(1) 订阅：只认本会话的后台事实（引擎后台任务 / XAgent 宿主信号），
   // 不订阅整表活跃 id 集，别的会话活跃变化不会重渲染本行。
   const engineBgActive = useChatStore((s) => {
@@ -265,11 +368,31 @@ export function useSessionActivity(sessionId: string): SessionActivitySnapshot {
   });
   const xagentBgActive = useXAgentStore((s) => Boolean(s.parentSignals[sessionId]?.active));
   const bgActive = engineBgActive || xagentBgActive;
-  return useMemo(() => {
+  const hostSidechat = useHostSidechatSummaryFromSignature(sessionId, sidechatSignature);
+  const activity = useMemo(() => {
     const hostRace =
       parseHostRaceStatusSignature(raceSignature).get(sessionId) ?? NO_HOST_RACE;
-    return resolveActivity(parseSessionFact(factSignature), hostRace, bgActive);
-  }, [factSignature, raceSignature, bgActive, sessionId]);
+    return resolveActivity(parseSessionFact(factSignature), hostRace, bgActive, hostSidechat);
+  }, [factSignature, raceSignature, bgActive, hostSidechat, sessionId]);
+  return useMemo(() => ({ activity, hostSidechat }), [activity, hostSidechat]);
+}
+
+/** 单会话活跃快照（行级签名；未知 id 返回稳定 idle 快照）。 */
+export function useSessionActivity(sessionId: string): SessionActivitySnapshot {
+  return useSessionActivityWithSidechat(sessionId).activity;
+}
+
+/** 单宿主 Sidechat 分支聚合（逐宿主签名；别的宿主分支变化不会重渲染本行）。 */
+export function useHostSidechatSummary(sessionId: string): HostSidechatSummary {
+  const signature = useHostSidechatSignature(sessionId);
+  return useHostSidechatSummaryFromSignature(sessionId, signature);
+}
+
+/** 宿主会话 → Sidechat 分支聚合表（不含高频时间戳）。 */
+export function useHostSidechatSummaries(): ReadonlyMap<string, HostSidechatSummary> {
+  const backgroundIds = useBackgroundRunningIds();
+  const signature = useChatStore((s) => selectAllHostSidechatsSignature(s, backgroundIds));
+  return useMemo(() => parseHostSidechatStatusSignature(signature), [signature]);
 }
 
 /** 单宿主赛马聚合（逐宿主签名；别的宿主赛马变化不会重渲染本行）。 */
@@ -300,6 +423,13 @@ export function getSessionActivityMap(): ReadonlyMap<string, SessionActivitySnap
   for (const [hostId, list] of indexRacesByHost(races)) {
     summaries.set(hostId, summarizeHostRaces(list));
   }
+  const sidechatSummaries = new Map<string, HostSidechatSummary>();
+  for (const [hostId, branchIds] of Object.entries(chat.sidechats)) {
+    const branchFacts = collectHostSidechatFacts(chat, hostId, branchIds, (bid) =>
+      desktopBackgroundActive(chat, xagent, bid),
+    );
+    if (branchFacts.length > 0) sidechatSummaries.set(hostId, summarizeHostSidechats(branchFacts));
+  }
   const backgroundIds = new Set<string>();
   const facts: SessionActivityFact[] = [];
   for (const m of chat.sessions) {
@@ -317,7 +447,7 @@ export function getSessionActivityMap(): ReadonlyMap<string, SessionActivitySnap
   for (const hostId of summaries.keys()) {
     if (desktopBackgroundActive(chat, xagent, hostId)) backgroundIds.add(hostId);
   }
-  return buildActivityMap(facts, summaries, backgroundIds);
+  return buildActivityMap(facts, summaries, sidechatSummaries, backgroundIds);
 }
 
 /**
@@ -330,7 +460,11 @@ export function getSessionActivitySnapshot(sessionId: string): SessionActivitySn
   const races = useRaceStore.getState().races;
   const meta = sessionIndex(chat.sessions).get(sessionId);
   const hostRace = summarizeHostRaces(indexRacesByHost(races).get(sessionId));
-  if (!meta && !hostRace.hasRace) return IDLE_ACTIVITY;
+  const branchFacts = collectHostSidechatFacts(chat, sessionId, chat.sidechats[sessionId], (bid) =>
+    desktopBackgroundActive(chat, xagent, bid),
+  );
+  const hostSidechat = summarizeHostSidechats(branchFacts);
+  if (!meta && !hostRace.hasRace && hostSidechat.count === 0) return IDLE_ACTIVITY;
   const bgActive = desktopBackgroundActive(chat, xagent, sessionId);
   return resolveSessionActivity({
     status: meta?.status ?? 'idle',
@@ -341,6 +475,7 @@ export function getSessionActivitySnapshot(sessionId: string): SessionActivitySn
     interrupted: Boolean(meta?.interrupted),
     bgActive,
     hostRace,
+    hostSidechat,
   });
 }
 

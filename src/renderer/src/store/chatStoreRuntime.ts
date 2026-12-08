@@ -554,6 +554,7 @@ export const PROJECTOR_HOST: DesktopProjectorHost = {
   activityTerminalSessions,
   activityLatestTurn,
   turnErrorRetryInFlight,
+  isRaceViewOpen: () => Boolean(useRaceStore.getState().activeRaceId),
   scheduleEvictHistories: scheduleEvictSessionHistories,
   flushDeferredEvictHistories: flushDeferredEvictSessionHistories,
 };

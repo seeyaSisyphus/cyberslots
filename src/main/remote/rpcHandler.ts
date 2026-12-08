@@ -216,12 +216,24 @@ export class RpcHandler {
       const raceActive = this.deps.race
         ? summarizeHostRaces(indexRacesByHost(this.deps.race.viewModels({ includeBodies: false })).get(meta.id)).active
         : false;
+      const sidechatActive = sessions.list().some(
+        (b) =>
+          b.sidechat &&
+          b.parentId === meta.id &&
+          isSessionArchiveBlocked({
+            status: b.status,
+            dispatching: sessions.isDispatching(b.id),
+            undoing: sessions.isUndoing(b.id),
+            compacting: this.compactingSessions.has(b.id) || sessions.isCompacting(b.id),
+          }),
+      );
       const blocked = isSessionArchiveBlocked({
         status: meta.status,
         dispatching: sessions.isDispatching(meta.id),
         undoing: sessions.isUndoing(meta.id),
         compacting: this.compactingSessions.has(meta.id) || sessions.isCompacting(meta.id),
         raceActive,
+        sidechatActive,
       });
       if (blocked) throw new RemoteError(4009, 'busy');
     }

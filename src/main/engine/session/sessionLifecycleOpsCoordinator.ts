@@ -29,6 +29,7 @@ import type {
 } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { normalizePermissionMode } from '@shared/permissionModes';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
@@ -1202,6 +1203,14 @@ export class SessionLifecycleOpsCoordinator {
           L('名下子代理运行中，结束后才能归档', 'Subagent tasks under this session are running — finish them before archiving'),
         );
       }
+      if (this.hasActiveSidechat(sessionId)) {
+        throw new Error(
+          L(
+            '名下 Sidechat 分支进行中，结束后才能归档',
+            'A sidechat branch under this session is running — finish it before archiving',
+          ),
+        );
+      }
     }
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
@@ -1230,6 +1239,23 @@ export class SessionLifecycleOpsCoordinator {
     if (!archived) {
       this.host.queueCoordinator?.onSessionUnarchived(sessionId);
     }
+  }
+
+  private hasActiveSidechat(sessionId: string): boolean {
+    for (const child of this.host.sessions.values()) {
+      if (!child.meta.sidechat || child.meta.parentId !== sessionId) continue;
+      if (
+        isSessionArchiveBlocked({
+          status: child.meta.status,
+          dispatching: this.host.isDispatching(child.meta.id),
+          undoing: this.host.undoingSessions.has(child.meta.id),
+          compacting: this.host.compactingSessions?.has(child.meta.id) === true,
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   setPinned(sessionId: string, pinned: boolean): void {

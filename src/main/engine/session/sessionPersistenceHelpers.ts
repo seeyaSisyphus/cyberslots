@@ -857,12 +857,14 @@ export class SessionPersistenceCoordinator {
           meta: {
             ...meta,
             status: 'closed',
-            unread: meta.unread || wasActive,
-            interrupted: wasActive
-              ? { at: meta.updatedAt || Date.now() }
-              : alreadyRead
-                ? undefined
-                : meta.interrupted,
+            unread: meta.sidechat ? false : meta.unread || wasActive,
+            interrupted: meta.sidechat
+              ? undefined
+              : wasActive
+                ? { at: meta.updatedAt || Date.now() }
+                : alreadyRead
+                  ? undefined
+                  : meta.interrupted,
           },
           adapter: undefined,
           adapterEpoch: 0,

@@ -1,9 +1,16 @@
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
-import { indexRacesByHost, resolveSessionActivity, summarizeHostRaces } from '@shared/sessionActivity';
+import { stripIpcError } from '@shared/ipcError';
+import {
+  indexRacesByHost,
+  resolveSessionActivity,
+  summarizeHostRaces,
+  summarizeHostSidechats,
+} from '@shared/sessionActivity';
 import { mergeSessionListTitles } from '@shared/remote';
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { DiffComment } from '@shared/types';
 
+import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import {
   CHANGES_DISMISS_KEY,
@@ -30,6 +37,7 @@ import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 import { useRaceStore } from './raceStore';
 import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
+import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
 
 /** 单调递增的预览请求序号：避免同毫秒连点同一文件:行号时被 FilePreview 的 path:line:nonce 去重吞掉。 */
@@ -38,6 +46,8 @@ const nextPreviewNonce = (): number => ++previewNonceSeq;
 
 export type ChatManageActions = Pick<
   ChatState,
+  | 'openSidechatBranch'
+  | 'setRightPanel'
   | 'addDiffComment'
   | 'deleteDiffComment'
   | 'markDiffCommentsSent'
@@ -70,8 +80,72 @@ export type ChatManageActions = Pick<
   | 'actCronRail'
 >;
 
+/** 单会话交互归档/还原包装：保留 `archiveSession` 对批量归档的静默兜底与异常计数口径，
+ *  同时为单条 UI 入口捕获主进程拒绝（如侧支正在压缩/竞态活跃）并给出 Toast 提示。 */
+export function runSingleSessionArchive(
+  archiveFn: (id: string, archived: boolean) => Promise<void>,
+  id: string,
+  archived: boolean,
+): void {
+  void archiveFn(id, archived).catch((err) => {
+    const detail = stripIpcError(err) || translate(archived ? 'archiveBlockedBusy' : 'unarchiveChat');
+    showToast({ message: `⚠ ${detail}`, kind: 'warn' });
+  });
+}
+
+/** 当前正停留在展开的某个 sidechat 分支 tab 时，就地消掉该分支未读状态并同步主进程。 */
+export function syncVisibleSidechatRead(set: ChatSetFn, get: ChatGetFn): void {
+  if (useRaceStore.getState().activeRaceId) return;
+  const s = get();
+  const hostId = s.activeSessionId;
+  if (!hostId) return;
+  const rp = s.rightPanels[hostId];
+  if (!rp?.open || !rp.activeTab.startsWith('side:')) return;
+  const branchId = rp.activeTab.slice(5);
+  if (!s.sidechats[hostId]?.includes(branchId)) return;
+  const branch = s.sessions.find((m) => m.id === branchId);
+  if (!branch || (!branch.unread && !branch.interrupted)) return;
+  void window.cyberslots?.sessionMarkRead?.(branchId);
+  set((cur) => ({
+    sessions: cur.sessions.map((m) =>
+      m.id === branchId ? { ...m, unread: false, interrupted: undefined } : m,
+    ),
+  }));
+}
+
 export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatManageActions {
   return {
+    openSidechatBranch(parentId, branchId) {
+      const targetId = branchId ?? get().sidechats[parentId]?.[0];
+      const validTarget = Boolean(targetId && get().sidechats[parentId]?.includes(targetId));
+      if (validTarget && targetId) {
+        // 先切好目标 sidechat tab 再 selectSession，防止 selectSession 末尾的
+        // syncVisibleSidechatRead 误把之前停留在另一条 sidechat 分支的未读提前消掉。
+        set((s) => ({
+          rightPanels: {
+            ...s.rightPanels,
+            [parentId]: {
+              ...s.rightPanels[parentId],
+              open: true,
+              activeTab: `side:${targetId}`,
+            },
+          },
+        }));
+      }
+      get().selectSession(parentId, { restoreRace: false });
+      if (validTarget) syncVisibleSidechatRead(set, get);
+    },
+
+    setRightPanel(sessionId, patch) {
+      set((s) => ({
+        rightPanels: {
+          ...s.rightPanels,
+          [sessionId]: { open: false, activeTab: 'files', ...s.rightPanels[sessionId], ...patch },
+        },
+      }));
+      syncVisibleSidechatRead(set, get);
+    },
+
     addDiffComment(sessionId, path, line, body) {
       const text = body.trim();
       if (!text) return;
@@ -229,6 +303,23 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       if (archived) {
         const meta = get().sessions.find((m) => m.id === id);
         const hostRace = summarizeHostRaces(indexRacesByHost(useRaceStore.getState().races).get(id));
+        const sidechatIds = get().sidechats[id] ?? [];
+        const allSessions = get().sessions;
+        const hostSidechat = summarizeHostSidechats(
+          sidechatIds
+            .map((bid) => allSessions.find((m) => m.id === bid))
+            .filter((m): m is NonNullable<typeof m> => Boolean(m && m.sidechat && m.parentId === id))
+            .map((m) => ({
+              id: m.id,
+              status: m.status,
+              sending: Boolean(get().sending[m.id]),
+              dispatching: Boolean(get().dispatching[m.id]),
+              undoing: Boolean(get().undoing[m.id]),
+              unread: m.unread,
+              interrupted: m.interrupted,
+              updatedAt: m.updatedAt,
+            })),
+        );
         const activity = resolveSessionActivity({
           status: meta?.status ?? 'idle',
           sending: Boolean(get().sending[id]),
@@ -237,6 +328,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
           locked: meta?.locked,
           interrupted: Boolean(meta?.interrupted),
           hostRace,
+          hostSidechat,
         });
         // meta.raceId 是赛马角色会话独立拦截（不并入宿主赛马 active）。
         if (meta?.raceId || activity.archiveBlocked) return;

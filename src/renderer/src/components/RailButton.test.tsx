@@ -28,6 +28,7 @@ async function mountButton(props: Partial<Parameters<typeof RailButton>[0]> = {}
     root.render(
       <RailButton
         title={props.title ?? '测试按钮'}
+        ariaLabel={props.ariaLabel}
         active={props.active}
         disabled={props.disabled}
         badge={props.badge}
@@ -113,5 +114,29 @@ describe('RailButton 右侧快捷栏按钮状态指示', () => {
     const btn = host.querySelector('button');
     expect(btn?.className).toContain('bg-accent-soft');
     expect(tokens(btn)).toContain('text-accent');
+  });
+
+  it('sidechat 微点（accent / warn / err）正确渲染对应语义色与脉冲', async () => {
+    const accentHost = await mountButton({ badge: 'accent', glow: true });
+    expect(accentHost.querySelector('.bg-accent')).not.toBeNull();
+
+    const warnHost = await mountButton({ badge: 'warn', glow: true });
+    const warnDot = warnHost.querySelector('.bg-warn');
+    expect(warnDot).not.toBeNull();
+    expect(warnDot?.className).toContain('animate-pulse');
+
+    const errHost = await mountButton({ badge: 'err', glow: true });
+    expect(errHost.querySelector('.bg-err')).not.toBeNull();
+  });
+
+  it('暴露可访问名称（aria-label 取自 string title 或 ariaLabel）且装饰徽标点 aria-hidden', async () => {
+    const strHost = await mountButton({ title: '分支对话（1 条未读）', badge: 'accent' });
+    const btn1 = strHost.querySelector('button');
+    expect(btn1?.getAttribute('aria-label')).toBe('分支对话（1 条未读）');
+    expect(strHost.querySelector('.bg-accent')?.getAttribute('aria-hidden')).toBe('true');
+
+    const jsxHost = await mountButton({ title: <span>JSX Tooltip</span>, ariaLabel: '内置浏览器' });
+    const btn2 = jsxHost.querySelector('button');
+    expect(btn2?.getAttribute('aria-label')).toBe('内置浏览器');
   });
 });

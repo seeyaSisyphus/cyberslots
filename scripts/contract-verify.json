@@ -4757,6 +4757,22 @@
         "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
         "src/main/engine/session/sessionCoordinatorAssembly.ts"
       ]
+    },
+    "788": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionActivity.test.ts",
+        "src/renderer/src/store/desktopEventProjector.sidechat.test.ts",
+        "src/main/engine/SessionManager.artifacts.test.ts"
+      ],
+      "owner": [
+        "src/shared/sessionActivity.ts",
+        "src/renderer/src/hooks/useSessionActivity.ts",
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/renderer/src/store/chatStoreManageActions.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/app/sessionLifecycle.ts"
+      ]
     }
   }
 }

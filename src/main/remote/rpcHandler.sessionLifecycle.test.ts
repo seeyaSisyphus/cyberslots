@@ -51,7 +51,11 @@ function harness(opts: {
   dispatching?: boolean;
   undoing?: boolean;
   compacting?: boolean;
+  dispatchingFor?: readonly string[];
+  undoingFor?: readonly string[];
+  compactingFor?: readonly string[];
   remoteCompacting?: boolean;
+  remoteCompactingFor?: readonly string[];
   deleteError?: Error;
 } = {}) {
   const lifecycle = {
@@ -63,9 +67,9 @@ function harness(opts: {
   const application = { settings: {}, sessionLifecycle: lifecycle } as unknown as ApplicationServices;
   const sessions = {
     list: () => opts.sessions ?? [meta()],
-    isDispatching: () => opts.dispatching ?? false,
-    isUndoing: () => opts.undoing ?? false,
-    isCompacting: () => opts.compacting ?? false,
+    isDispatching: (id: string) => Boolean(opts.dispatching || opts.dispatchingFor?.includes(id)),
+    isUndoing: (id: string) => Boolean(opts.undoing || opts.undoingFor?.includes(id)),
+    isCompacting: (id: string) => Boolean(opts.compacting || opts.compactingFor?.includes(id)),
     // 这些是 fallback 路径（或旧实现）会直接调用的方法：注入生效时不得被触碰。
     setArchived: vi.fn(),
     delete: vi.fn(async () => undefined),
@@ -85,8 +89,12 @@ function harness(opts: {
     race: opts.raceModels ? { viewModels } : undefined,
     application,
   } as never);
+  const compactSet = (rpc as unknown as { compactingSessions: Set<string> }).compactingSessions;
   if (opts.remoteCompacting) {
-    (rpc as unknown as { compactingSessions: Set<string> }).compactingSessions.add('s1');
+    compactSet.add('s1');
+  }
+  for (const id of opts.remoteCompactingFor ?? []) {
+    compactSet.add(id);
   }
   return { rpc, lifecycle, sessions, viewModels, pushRuntimeFor };
 }
@@ -170,6 +178,34 @@ describe('session.setArchived — 远程守卫保持', () => {
     const raceInterrupted = harness({ raceModels: [raceOf('interrupted')] });
     await expect(raceInterrupted.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).resolves.toEqual({});
     expect(raceInterrupted.lifecycle.archive.mock.calls).toEqual([['s1', true]]);
+
+    // 名下 sidechat 分支全活跃口径（running / awaiting / starting / dispatching / undoing / compacting）→ 4009；
+    // error 与 idle+unread 不拦截。
+    for (const status of ['running', 'awaiting', 'starting'] as const) {
+      const blocked = harness({
+        sessions: [meta({ id: 's1' }), meta({ id: 'sc-1', parentId: 's1', sidechat: true, status })],
+      });
+      await expect(blocked.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
+      expect(blocked.lifecycle.archive).not.toHaveBeenCalled();
+    }
+    for (const h of [
+      harness({ sessions: [meta({ id: 's1' }), meta({ id: 'sc-1', parentId: 's1', sidechat: true })], dispatchingFor: ['sc-1'] }),
+      harness({ sessions: [meta({ id: 's1' }), meta({ id: 'sc-1', parentId: 's1', sidechat: true })], undoingFor: ['sc-1'] }),
+      harness({ sessions: [meta({ id: 's1' }), meta({ id: 'sc-1', parentId: 's1', sidechat: true })], compactingFor: ['sc-1'] }),
+      harness({ sessions: [meta({ id: 's1' }), meta({ id: 'sc-1', parentId: 's1', sidechat: true })], remoteCompactingFor: ['sc-1'] }),
+    ]) {
+      await expect(h.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
+      expect(h.lifecycle.archive).not.toHaveBeenCalled();
+    }
+
+    for (const allowedMeta of [
+      meta({ id: 'sc-idle', parentId: 's1', sidechat: true, status: 'idle', unread: true }),
+      meta({ id: 'sc-err', parentId: 's1', sidechat: true, status: 'error', unread: true }),
+    ]) {
+      const ok = harness({ sessions: [meta({ id: 's1' }), allowedMeta] });
+      await expect(ok.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).resolves.toEqual({});
+      expect(ok.lifecycle.archive).toHaveBeenCalledWith('s1', true);
+    }
   });
 
   it('锁定守卫 4011 先于忙碌判定（同时有在跑赛马仍是 4011）', async () => {

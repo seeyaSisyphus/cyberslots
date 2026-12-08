@@ -205,3 +205,9 @@
   - **③ 关键文件** —— `src/renderer/src/components/Sidebar.tsx`（新会话行 / SESSIONS 行 / 底栏两行）、`src/renderer/src/components/sidebar/SessionRow.tsx`（行卡片 `pl-2 pr-1`）、`src/renderer/src/components/sidebar/SidebarMenus.tsx`（`GearMenu` 触发钮 `p-1`）。
   - **④ 验证** —— `npm run typecheck`（node / web / mobile / tests 四段 + hooks-guard / airspace-guard / check-reuse / ui-guard / arch-budget 全链门禁）通过；定向 `npx vitest run src/renderer/src/components/Sidebar.*.test.tsx` **13 文件 / 109 例全绿**；`scope:check` 3 个改动文件全在允许面内。按契约 417 **未跑全量**。**待用户实测**：侧栏从上到下「总控台 → 筛选 → 行尾状态点 / 悬浮归档 → 设置齿轮」应落在同一条垂直中轴；`刚刚` / `46m` / `2h` 与「已归档 N」胶囊右缘应齐平。
   - **行为口诀**：**「图标一条中轴，数字一条右缘；图标按中心对齐，文字按右边界收齐」**。
+- **Sidechat 分支状态透出宿主行与「仅未读」筛选放行（2026-12-08 落地，功能设计遗漏补齐，契约 788，详见 [04-08-sidechat.md](04-08-sidechat.md) 末节）**：用户报「sidechat 运行中或者运行完了未读，左侧菜单体现不出来」—— sidechat 只规划成右栏临时 tab，从未规划它在宿主行上的状态投影，于是行尾指示 / 折叠组头星轨 / 待处理警示点 / 四个状态筛选全部看不到分支。改法：
+  - **① 行尾单槽位（`SessionRow.tsx` 的 `RowIndicatorPresenter`）** —— 仍守 `w-6` 定宽**单槽位**原位置换（契约 291）：分支运行中 `BrandSpinner` + Tip「Sidechat 分支运行中」、待确认 `CircleHelp` 脉冲 +「Sidechat 分支等待确认」（主进程默认抑制 sidechat 系统通知，这是唯一可见入口）、报错 `CircleAlert` +「Sidechat 分支执行出错」、跑完未读金点 +「Sidechat 有新回复未查看」（与主对话「任务已完成，未查看」区分）；相位由 `activity.source === 'sidechat'` 判定，宿主自身状态优先。
+  - **② 标题旁按需微标** —— 仅在 `hostSidechat.hasAttentionOrUnread`（运行中 / 待确认 / 报错 / 未读）时渲染 17px `MessagesSquare`（`awaiting` 琥珀、`error` 红、其余主题金 + 未读金点），全空闲且已读**零占位**（不跟 `RaceHorse` 的常驻档）。
+  - **③ 方案 A 热区分离** —— 点行 / 标题只进主对话、不改 `rightPanels`；点微标 `stopPropagation` 后 `openSidechatBranch(parentId, priorityTargetId)`，先展开右栏并定位最高优先级分支（`awaiting > error > unread > running`）再切会话。
+  - **④ 筛选与归档** —— `applyFilter` 的 `unreadOnly` 放行 `activities.get(id)?.sidechatUnread`；行内归档禁用标题补「名下 Sidechat 分支进行中，暂不能归档」（`archiveBlockedSidechat`），点击改走 `runSingleSessionArchive` 捕获主进程拒绝并弹 Toast。
+  - **验证**：`Sidebar.sidechatStatus.test.tsx` 8 例（四相位 / 微标按需 / 热区分离 / 多分支级联回退 / 僵尸分支不亮 / 仅未读筛选 / 归档禁用与拒绝 Toast）全绿，定向 26 文件 344 例与 `typecheck` 四段均通过，按契约 417 未跑全量；真机**待用户实测**。

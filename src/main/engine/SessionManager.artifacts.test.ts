@@ -28,6 +28,7 @@ import {
   makeTestSessionMeta,
   sessionManagerSeam,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { cleanupStaleSidechats } from '../app/sessionLifecycle';
 import { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -247,6 +248,110 @@ describe('setArchived — 主进程兜底守卫', () => {
     sm.setRaceActiveResolver(() => false);
 
     expect(() => sm.setArchived('host2', true)).not.toThrow();
+  });
+
+  it.each([
+    'running',
+    'awaiting',
+    'starting',
+    'dispatching',
+    'undoing',
+    'compacting',
+  ] as const)('★ 名下 sidechat 分支处于 %s 时不可归档宿主；恢复空闲后可归档', (reason) => {
+    const sm = makeSM();
+    inject(sm, metaOf('host-sc', { status: 'idle' }));
+    inject(sm, metaOf('sc-run', { parentId: 'host-sc', sidechat: true, status: 'idle' }));
+    const seam = sessionManagerSeam(sm);
+    const compactingSet = Reflect.get(sm, 'compactingSessions') as Set<string>;
+
+    if (reason === 'running' || reason === 'awaiting' || reason === 'starting') {
+      seam.sessions.get('sc-run')!.meta.status = reason;
+    } else if (reason === 'dispatching') {
+      seam.dispatchingBegin('sc-run');
+    } else if (reason === 'undoing') {
+      seam.undoingSessions.add('sc-run');
+    } else if (reason === 'compacting') {
+      compactingSet.add('sc-run');
+    }
+
+    expect(() => sm.setArchived('host-sc', true)).toThrow(/Sidechat|sidechat/);
+
+    seam.sessions.get('sc-run')!.meta.status = 'idle';
+    if (reason === 'dispatching') seam.dispatchingEnd('sc-run');
+    seam.undoingSessions.delete('sc-run');
+    compactingSet.delete('sc-run');
+    expect(() => sm.setArchived('host-sc', true)).not.toThrow();
+  });
+
+  it('★ 名下 sidechat 分支仅处于 error / closed / unread 时允许归档宿主', () => {
+    const sm = makeSM();
+    inject(sm, metaOf('host-allow', { status: 'idle' }));
+    inject(sm, metaOf('sc-err', { parentId: 'host-allow', sidechat: true, status: 'error', unread: true }));
+    inject(sm, metaOf('sc-closed', { parentId: 'host-allow', sidechat: true, status: 'closed', unread: true }));
+
+    expect(() => sm.setArchived('host-allow', true)).not.toThrow();
+  });
+
+  it('★ 启动期 cleanupStaleSidechats：仅删除 sidechat（保留普通会话）、单条容错且严格先于 orphan sweep 完成', async () => {
+    const events: string[] = [];
+    const errors: Array<{ id: string; msg: string }> = [];
+    let releaseFirst!: () => void;
+    const firstPending = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const cleanupPromise = cleanupStaleSidechats({
+      listSessions: () => [
+        { id: 'host-keep', sidechat: false },
+        { id: 'sc-1', sidechat: true },
+        { id: 'sc-2', sidechat: true },
+      ],
+      deleteSession: async (id, opts) => {
+        expect(opts).toEqual({ worktreeForce: true });
+        events.push(`delete:${id}:start`);
+        if (id === 'sc-1') {
+          await firstPending;
+          events.push('delete:sc-1:fail');
+          throw new Error('boom-sc-1');
+        }
+        events.push(`delete:${id}:done`);
+      },
+      onError: (id, err) => {
+        errors.push({ id, msg: err instanceof Error ? err.message : String(err) });
+      },
+    }).then(() => {
+      events.push('sweepOrphanedCheckouts');
+    });
+
+    await Promise.resolve();
+    expect(events).toContain('delete:sc-1:start');
+    expect(events).toContain('delete:sc-2:done');
+    expect(events).not.toContain('sweepOrphanedCheckouts');
+
+    releaseFirst();
+    await cleanupPromise;
+
+    expect(events).not.toContain('delete:host-keep:start');
+    expect(events.at(-1)).toBe('sweepOrphanedCheckouts');
+    expect(errors).toEqual([{ id: 'sc-1', msg: 'boom-sc-1' }]);
+  });
+
+  it('★ 冷启恢复 sessions.json 时，遗留 sidechat 分支不标 unread / interrupted', () => {
+    writeFileSync(
+      join(state.dir, 'sessions.json'),
+      JSON.stringify([
+        metaOf('host-keep', { status: 'running', unread: false }),
+        metaOf('sc-stale', { parentId: 'host-keep', sidechat: true, status: 'running', unread: true }),
+      ]),
+      'utf8',
+    );
+    const sm = makeSM();
+    const byId = new Map(sm.list().map((m) => [m.id, m]));
+    expect(byId.get('host-keep')?.unread).toBe(true);
+    expect(byId.get('host-keep')?.interrupted).toBeDefined();
+    expect(byId.get('sc-stale')?.status).toBe('closed');
+    expect(byId.get('sc-stale')?.unread).toBe(false);
+    expect(byId.get('sc-stale')?.interrupted).toBeUndefined();
   });
 });
 

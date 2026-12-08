@@ -43,7 +43,7 @@ import {
   createChatCatalogInitActions,
   syncAntigravityCliPathChanged,
 } from './chatStoreCatalogInit';
-import { createChatManageActions } from './chatStoreManageActions';
+import { createChatManageActions, syncVisibleSidechatRead } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
 import { applySessionModeSwitch, createChatSessionActions } from './chatStoreSessionActions';
 import { createChatWebActions } from './chatStoreWebActions';
@@ -471,6 +471,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       const savedRaceId = after.raceViews[id];
       if (savedRaceId && after.races[savedRaceId]) after.openRace(savedRaceId);
     }
+    syncVisibleSidechatRead(set, get);
   },
 
   async activateSessionFromNotification(sessionId) {
@@ -876,15 +877,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (matched) {
       get().requestSidebarReveal(matched.id);
     }
-  },
-
-  setRightPanel(sessionId, patch) {
-    set((s) => ({
-      rightPanels: {
-        ...s.rightPanels,
-        [sessionId]: { open: false, activeTab: 'files', ...s.rightPanels[sessionId], ...patch },
-      },
-    }));
   },
 
   requestSearchFocus() {
