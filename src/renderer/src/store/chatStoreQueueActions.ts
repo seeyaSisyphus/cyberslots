@@ -45,14 +45,13 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
     async steerLive(sessionId, text, attachments, selections, xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec) {
       // 空闲/出错会话没有可注入的回合 — 走统一投递/排队入口（队列非空时保 FIFO 并解除扣留，队空直发并携带完整附件与选区）。
       if (!isSessionPromptInFlight(get(), sessionId)) {
-        const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
+        return deliverOrQueuePromptImpl(get, sessionId, {
           text,
           attachments,
           selections,
           xagentDispatch,
           queuedMessage: false,
         });
-        return outcome === 'queued' ? 'queued' : outcome === 'blocked' ? 'blocked' : 'sent';
       }
       let ok = false;
       try {
@@ -90,9 +89,9 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
         rlog.error('chat', 'sessionSteer ipc failed', { sessionId }, err);
       }
       if (ok) return 'steered';
-      // 降级入队必须连同附件与选区 —— 只 enqueue 正文会把它们静默丢掉。
-      void get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch });
-      return 'queued';
+      // 降级入队必须连同附件与选区 —— 只 enqueue 正文会把它们静默丢掉；并等待权威入队回执。
+      const queued = await get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch });
+      return queued ? 'queued' : 'failed';
     },
 
     enqueue(text, attachments, selections, xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec) {
@@ -147,7 +146,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
 
     /** 面向指定会话提交 goal（队列补发时 activeSessionId 不一定是目标会话）。 */
     async setGoalTo(sessionId, objective, attachments) {
-      if (!get().sessions.some((s) => s.id === sessionId)) return;
+      if (!get().sessions.some((s) => s.id === sessionId)) return 'failed';
       // 提问入气泡并标注「Sent as goal」（engine 的 thread/goal 不产出用户消息）。
       const userMsg: UnifiedMessage = {
         kind: 'user',
@@ -190,6 +189,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
       try {
         await window.cyberslots.sessionGoalSet(sessionId, objective, attachments, userMsg.id);
+        return 'sent';
       } catch (err) {
         // 失败/投递期取消回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注）。
         const raw = err instanceof Error ? err.message : String(err);
@@ -216,16 +216,17 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
             ],
           };
         });
+        return 'failed';
       } finally {
         set((s) => ({ sending: { ...s.sending, [sessionId]: false } }));
       }
     },
 
-    async controlGoal(action) {
-      const { activeSessionId } = get();
-      if (!activeSessionId) return;
+    async controlGoal(action, sessionId) {
+      const id = sessionId ?? get().activeSessionId;
+      if (!id) return;
       try {
-        await window.cyberslots.sessionGoalControl(activeSessionId, action);
+        await window.cyberslots.sessionGoalControl(id, action);
       } catch (err) {
         // 失败显性化 — 静默吞掉「点了没反应」无从排查；瞬态反馈走 Toast（契约 306）。
         const emsg = err instanceof Error ? err.message : String(err);

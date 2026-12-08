@@ -42,6 +42,11 @@ export function resetQueueDispatchForTest(): void {
     clearTimeout(evictDebounceTimer);
     evictDebounceTimer = undefined;
   }
+  if (chatRuntimeFlags.warmUpTimer !== undefined) {
+    clearTimeout(chatRuntimeFlags.warmUpTimer);
+    chatRuntimeFlags.warmUpTimer = undefined;
+  }
+  clearMissionWarmUpTimer();
   deferredEvict = undefined;
 }
 
@@ -79,7 +84,11 @@ const EVICT_DEBOUNCE_MS = 2_000;
 let evictDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 let deferredEvict: { set: ChatSetFn; get: ChatGetFn; blockedBySessionId: string } | undefined;
 
+const messagesBytesCache = new WeakMap<readonly UnifiedMessage[], number>();
+
 export function estimateMessagesBytes(messages: readonly UnifiedMessage[]): number {
+  const cached = messagesBytesCache.get(messages);
+  if (cached !== undefined) return cached;
   let bytes = 0;
   for (const m of messages) {
     bytes += 128;
@@ -108,16 +117,59 @@ export function estimateMessagesBytes(messages: readonly UnifiedMessage[]): numb
       bytes += (m.message?.length ?? 0) * 2;
     }
   }
+  messagesBytesCache.set(messages, bytes);
   return bytes;
 }
 
 /** 会话历史最近一次被使用/更新的时间（用于 LRU；不入 store，避免额外渲染）。 */
 export const historyTouchedAt = new Map<string, number>();
 
-/** 有组件正在消费该会话消息的 pin 集合。MissionControl 卡片水合后必须
- *  pin 到卸载 —— 否则 evict 把 hydrated 清回 false 后，卡片 effect 会
- *  再次 hydrate，形成抖动循环（此前进入总控台 OOM 的根因）。 */
-export const pinnedHistories = new Set<string>();
+/** 有组件正在消费该会话消息的 pin 引用计数表。MissionControl 卡片/QuickZoom 水合后必须
+ *  pin 到卸载 —— 否则 evict 把 hydrated 清回 false 后，卡片 effect 会再次 hydrate，
+ *  形成抖动循环（此前进入总控台 OOM 的根因）。多处同时持有同一会话时按引用计数保护。 */
+const pinnedHistoryCounts = new Map<string, number>();
+
+export function pinHistoryRef(id: string): number {
+  const next = (pinnedHistoryCounts.get(id) ?? 0) + 1;
+  pinnedHistoryCounts.set(id, next);
+  return next;
+}
+
+/** 递减历史 pin 引用计数；仅当引用归零（真正释放为可淘汰）时返回 true。 */
+export function unpinHistoryRef(id: string): boolean {
+  const cur = pinnedHistoryCounts.get(id);
+  if (!cur) return false;
+  if (cur <= 1) {
+    pinnedHistoryCounts.delete(id);
+    return true;
+  }
+  pinnedHistoryCounts.set(id, cur - 1);
+  return false;
+}
+
+export function isHistoryPinned(id: string): boolean {
+  return (pinnedHistoryCounts.get(id) ?? 0) > 0;
+}
+
+export function getHistoryPinCount(id: string): number {
+  return pinnedHistoryCounts.get(id) ?? 0;
+}
+
+/** 兼容旧调用方与测试夹具的 Set 形态适配器（底层真源为引用计数表 pinnedHistoryCounts）。 */
+export const pinnedHistories = {
+  has: (id: string): boolean => isHistoryPinned(id),
+  add: (id: string): void => {
+    pinHistoryRef(id);
+  },
+  delete: (id: string): boolean => unpinHistoryRef(id),
+  clear: (): void => {
+    pinnedHistoryCounts.clear();
+  },
+  get size(): number {
+    return pinnedHistoryCounts.size;
+  },
+  [Symbol.iterator]: () => pinnedHistoryCounts.keys(),
+};
 
 /** 会话级思考深度落盘串行链（快速连点/快捷键循环时保证最终选择最后落盘）。 */
 const effortWriteChains = new Map<string, Promise<void>>();
@@ -231,7 +283,18 @@ export const chatRuntimeFlags = {
   ompCatalogLoading: false,
   engineConfigsLazyAt: 0,
   warmUpTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  missionWarmUpTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  missionWarmUpSessionId: null as string | null,
 };
+
+export function clearMissionWarmUpTimer(sessionId?: string): void {
+  if (sessionId && chatRuntimeFlags.missionWarmUpSessionId !== sessionId) return;
+  if (chatRuntimeFlags.missionWarmUpTimer !== undefined) {
+    clearTimeout(chatRuntimeFlags.missionWarmUpTimer);
+    chatRuntimeFlags.missionWarmUpTimer = undefined;
+  }
+  chatRuntimeFlags.missionWarmUpSessionId = null;
+}
 
 export const WARM_UP_DELAY = 400;
 
@@ -254,7 +317,7 @@ function isOpenSidechat(s: ReturnType<ChatGetFn>, sessionId: string): boolean {
 
 function canEvictHistory(get: ChatGetFn, sessionId: string): boolean {
   const s = get();
-  if (s.activeSessionId === sessionId || pinnedHistories.has(sessionId) || inFlightHydrate.has(sessionId)) return false;
+  if (s.activeSessionId === sessionId || isHistoryPinned(sessionId) || inFlightHydrate.has(sessionId)) return false;
   if (s.sending[sessionId] || s.dispatching[sessionId] || s.cancelling[sessionId] || s.undoing[sessionId]) return false;
   const retry = s.turnRetry?.[sessionId];
   if (retry && retry.phase !== 'exhausted') return false;
@@ -275,6 +338,40 @@ function canEvictHistory(get: ChatGetFn, sessionId: string): boolean {
   if (meta.sidechat && isOpenSidechat(s, sessionId)) return false;
   if ((s.queues[sessionId]?.length ?? 0) > 0) return false;
   return true;
+}
+
+export interface ResidentHistoryStats {
+  totalCount: number;
+  evictableCount: number;
+  pinnedCount: number;
+  totalBytes: number;
+  evictableBytes: number;
+  pinnedBytes: number;
+}
+
+/** 统计当前渲染层常驻历史（ui.messages 非空）的条数与估算字节占用，供视口 pin 上限与预算裁剪决策。 */
+export function getResidentHistoryStats(get: ChatGetFn): ResidentHistoryStats {
+  const state = get();
+  let totalCount = 0;
+  let evictableCount = 0;
+  let pinnedCount = 0;
+  let totalBytes = 0;
+  let evictableBytes = 0;
+  let pinnedBytes = 0;
+  for (const [id, ui] of Object.entries(state.ui)) {
+    if (!ui || ui.messages.length === 0) continue;
+    const bytes = estimateMessagesBytes(ui.messages);
+    totalCount += 1;
+    totalBytes += bytes;
+    if (isHistoryPinned(id)) {
+      pinnedCount += 1;
+      pinnedBytes += bytes;
+    } else if (canEvictHistory(get, id)) {
+      evictableCount += 1;
+      evictableBytes += bytes;
+    }
+  }
+  return { totalCount, evictableCount, pinnedCount, totalBytes, evictableBytes, pinnedBytes };
 }
 
 /** 淘汰闲置历史（纯内存卸下视图缓存）：消息权威在主进程 messageStore，
@@ -551,7 +648,7 @@ export function applyEnvelopeBatch(set: ChatSetFn, get: ChatGetFn, envelopes: re
 export function cleanupSessionRuntime(sessionId: string): void {
   forgetDesktopSessionEnvelopeState(sessionId);
   historyTouchedAt.delete(sessionId);
-  pinnedHistories.delete(sessionId);
+  pinnedHistoryCounts.delete(sessionId);
   const cancelTimer = cancelWatchdogs.get(sessionId);
   if (cancelTimer) clearTimeout(cancelTimer);
   cancelWatchdogs.delete(sessionId);

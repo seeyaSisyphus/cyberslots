@@ -235,6 +235,9 @@ export interface ChatState {
   usageOpen: boolean;
   /** 总控制台（Mission Control）看板 — 无活动会话时的首页视图。 */
   dashboardOpen: boolean;
+  /** 总控制台 Quick Zoom 弹窗正在查看的会话 id（null = 关闭）。 */
+  missionZoomSessionId: string | null;
+  setMissionZoomSessionId: (id: string | null) => void;
   /** 会话 → 「正在做什么」一行摘要（工具标题/正文首行/思考中），
    *  看板卡片实时显示用；纯内存态，不入持久化。 */
   lastActivity: Record<string, string>;
@@ -580,6 +583,10 @@ export interface ChatState {
    *  返回切换后的档位（调用方用于 toast）。 */
   toggleFoldProfile(sessionId: string): FoldProfile;
   hydrateSession(id: string, opts?: { force?: boolean }): void;
+  /** 单例防抖预热指定会话（独立 missionWarmUpTimer + WARM_UP_DELAY，不与 selectSession 互相踩踏）。 */
+  warmUpSessionDebounced(sessionId: string): void;
+  /** 取消总控台挂起的防抖预热（收起输入栏 / 关闭 Quick Zoom / 导航离开时调用）。 */
+  cancelWarmUpSessionDebounced(sessionId?: string): void;
   /** 组件持有历史引用期间置 pin（MissionControl 卡片等只读面板），
    *  LRU 淘汰不得把这些会话卸下 —— 否则已挂载卡片看到 hydrated 回退 false
    *  会再次水合，形成 hydrate→evict 抖动循环。 */
@@ -664,7 +671,7 @@ export interface ChatState {
   /** 决策框选「正文全留」：正文/工具标题全带、工具输出按目标窗口从新往旧回填
    *（切点由主进程按预检同一个函数算）。用户显式选定，同样清决策态。 */
   confirmEngineSwitchKeepProse(): Promise<void>;
-  compactSession(): Promise<void>;
+  compactSession(sessionId?: string): Promise<void>;
   sendPrompt(text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): Promise<void>;
   sendPromptTo(
     sessionId: string,
@@ -748,8 +755,10 @@ export interface ChatState {
   markPlanImplemented(sessionId: string, messageId: string): void;
   /** 回到总控制台看板（关闭赛马全屏/会话视图）。 */
   openDashboard(): void;
-  /** 看板「标记已读」：不切入会话地清除未读点。 */
-  markSessionRead(id: string): Promise<void>;
+  /** 看板「标记已读」：不切入会话地清除未读点（keepInterrupted=true 时保留「被打断」列身份）。 */
+  markSessionRead(id: string, opts?: { keepInterrupted?: boolean }): Promise<void>;
+  /** 看板「全部标记已读」：批量清除多个会话的未读点（保留 interrupted 与 updatedAt）。 */
+  markSessionsRead(ids: string[]): Promise<void>;
   /** 错误卡一键重试：重发该会话最后一条用户提问（未水合时直接读持久化历史）。 */
   retryLast(sessionId: string): Promise<boolean>;
   /** 原生「继续生成」：以空 prompt 续跑失败回合（dsh `conversationContinuation`）。
@@ -764,7 +773,7 @@ export interface ChatState {
     attachments?: string[],
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
-  ): Promise<'steered' | 'queued' | 'sent' | 'blocked'>;
+  ): Promise<'steered' | 'queued' | 'sent' | 'blocked' | 'failed'>;
   /** 统一异步投递/排队入口：已归档阻止并提示；回合在途或队列非空 → 等待权威入队并弹提示；空闲且队空 → 等待引擎受理。
    *  所有非 Composer 面板/按钮/调试数据/批注/录制/diff 批注发往会话的入口均应走本方法。 */
   deliverOrQueuePrompt(
@@ -793,9 +802,9 @@ export interface ChatState {
    *  · `'none'` —— 队列里已无该项（已被消费/删除），不做任何变更。 */
   cancelSteer(sessionId: string, id: string): Promise<SteerCancelResult | 'none'>;
   setGoal(objective: string, attachments?: string[]): Promise<void>;
-  /** 面向指定会话的 goal 提交（队列派发用；setGoal 是 activeSession 便捷入口）。 */
-  setGoalTo(sessionId: string, objective: string, attachments?: string[]): Promise<void>;
-  controlGoal(action: GoalControlAction): Promise<void>;
+  /** 面向指定会话的 goal 提交（队列派发用；setGoal 是 activeSession 便捷入口）；返回权威结果避免调用方猜状态。 */
+  setGoalTo(sessionId: string, objective: string, attachments?: string[]): Promise<'sent' | 'failed'>;
+  controlGoal(action: GoalControlAction, sessionId?: string): Promise<void>;
   /** 原生 swarm 开关（仅 capabilities.swarm 会话，kimi KAP）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
   /** 原生塔开关（仅 capabilities.tower 会话，kimi KAP）。失败**不回滚静默**：

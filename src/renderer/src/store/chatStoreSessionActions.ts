@@ -20,12 +20,12 @@ import {
   beginHydrateRequest,
   beginModelSwitch,
   currentModelSwitchSeq,
-  evictSessionHistories,
   finishHydrateRequest,
   finishModelSwitchError,
   finishModelSwitchSuccess,
   hasInFlightModelSwitch,
   isLatestHydrateRequest,
+  scheduleEvictSessionHistories,
   touchHistory,
 } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
@@ -378,7 +378,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             }
           }
           touchHistory(id);
-          evictSessionHistories(set, get);
+          scheduleEvictSessionHistories(set, get);
           if (dropped > 0) {
             void bridgeMessagesGet(id)
               .then((again) => {

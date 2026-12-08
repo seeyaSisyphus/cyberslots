@@ -21,7 +21,7 @@ import { translate } from '../i18n';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { AUTOMATED_PROMPT_BLOCKED, isAutomatedPromptOrigin, planModeSupported } from '@shared/types';
 import type { UnifiedMessage } from '@shared/types';
-import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
+import { MAX_MARK_READ_BATCH, type SessionWorkspaceUpdateRequest } from '@shared/ipc';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { stripIpcError } from '@shared/ipcError';
@@ -94,12 +94,17 @@ import {
   cancelWatchdogs,
   chatRuntimeFlags,
   clearCancelling,
-  evictSessionHistories,
+  clearMissionWarmUpTimer,
+  getResidentHistoryStats,
+  isHistoryPinned,
   persistSessionEffort,
-  pinnedHistories,
+  pinHistoryRef,
   resetQueueDispatchForTest,
+  scheduleEvictSessionHistories,
   touchHistory,
+  unpinHistoryRef,
   WARM_UP_DELAY,
+  type ResidentHistoryStats,
 } from './chatStoreRuntime';
 import {
   DEFAULT_FILTER,
@@ -144,18 +149,23 @@ export {
   applySessionMessagesTruncated,
   bumpSessionUpdatedAt,
   DEFAULT_FILTER,
+  getResidentHistoryStats,
   HIDE_EMPTY_GROUPS_STORAGE_KEY,
+  isHistoryPinned,
   isSameOrUnder,
   mergeHydratedMessages,
   normPath,
   pathKeyEq,
+  pinHistoryRef,
   rebasePath,
   resetQueueDispatchForTest,
   seedEffortsFromMetas,
   selectSubagentRows,
   sessionMetasEqual,
   turnErrorRetryInFlight,
+  unpinHistoryRef,
 };
+export type { ResidentHistoryStats };
 export type {
   ChatState,
   DraftAttachment,
@@ -218,6 +228,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   archivedOpen: false,
   usageOpen: false,
   dashboardOpen: true,
+  missionZoomSessionId: null,
   lastActivity: {},
   cronTasks: [],
   cronRuns: [],
@@ -424,6 +435,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 新会话没有历史可水合 — 直接标记 hydrated，避免首条消息被水合门禁拖延落盘。
         ui: { ...s.ui, [created.id]: { ...seedMetaMode(s.ui[created.id], created), hydrated: true } },
         activeSessionId: created.id,
+        missionZoomSessionId: null,
         efforts: created.effort ? { ...s.efforts, [created.id]: created.effort } : s.efforts,
       }));
     } finally {
@@ -445,20 +457,17 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       raceStore.setRaceView(id, undefined);
     }
     if (prevSessionId && prevSessionId !== id) touchHistory(prevSessionId); // 刚切走的会话仍视为最近使用
-    set({ activeSessionId: id });
+    set({ activeSessionId: id, missionZoomSessionId: null });
     touchHistory(id); // 已水合历史切回也算最近使用，LRU 不误杀刚切走的会话
-    void window.cyberslots.sessionMarkRead(id);
-    set((s) => ({
-      sessions: s.sessions.map((m) =>
-        m.id === id ? { ...m, unread: false, interrupted: undefined } : m,
-      ),
-    }));
+    void get().markSessionRead(id);
     get().hydrateSession(id);
+    get().cancelWarmUpSessionDebounced();
     // 预热引擎：恢复态会话不再等首条消息才懒启动，选中即唤醒，
     // 模型/思考深度选择器、命令等立即就绪，首次发送也无启动延迟。
     // 防抖：停留满 WARM_UP_DELAY 且仍是当前会话才真正预热。
     clearTimeout(chatRuntimeFlags.warmUpTimer);
     chatRuntimeFlags.warmUpTimer = setTimeout(() => {
+      chatRuntimeFlags.warmUpTimer = undefined;
       if (get().activeSessionId === id) void window.cyberslots.sessionWarmUp(id);
     }, WARM_UP_DELAY);
     // 切回该会话时恢复它上次停留的赛马页；仅当赛马快照仍存在。
@@ -608,14 +617,32 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
    *  force = digest 对账不一致时的自愈重水合（视图与主进程库已分叉，强拉对齐）。 */
   ...createChatSessionActions(set, get),
 
+  warmUpSessionDebounced(sessionId) {
+    if (!sessionId) return;
+    get().cancelWarmUpSessionDebounced();
+    chatRuntimeFlags.missionWarmUpSessionId = sessionId;
+    chatRuntimeFlags.missionWarmUpTimer = setTimeout(() => {
+      chatRuntimeFlags.missionWarmUpTimer = undefined;
+      if (chatRuntimeFlags.missionWarmUpSessionId !== sessionId) return;
+      chatRuntimeFlags.missionWarmUpSessionId = null;
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      if (!meta || meta.archived) return;
+      void window.cyberslots?.sessionWarmUp?.(sessionId);
+    }, WARM_UP_DELAY);
+  },
+
+  cancelWarmUpSessionDebounced(sessionId) {
+    clearMissionWarmUpTimer(sessionId);
+  },
+
   /** 组件持有消息引用期间 pin 住历史，防止 LRU 淘汰后被组件重新水合。 */
   pinHistory(id) {
-    pinnedHistories.add(id);
+    pinHistoryRef(id);
   },
   unpinHistory(id) {
-    if (!pinnedHistories.delete(id)) return;
-    // 面板卸载后立即收口：把多出来的历史交还给 LRU，避免一直占用内存。
-    evictSessionHistories(set, get);
+    if (!unpinHistoryRef(id)) return;
+    // 面板卸载后防抖收口：把多出来的历史交还给 LRU，避免卡片批量卸载时同步扫描阻塞主线程。
+    scheduleEvictSessionHistories(set, get);
   },
 
   /** Sidechat: branch off the given session and jump into the branch. */
@@ -812,7 +839,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     rlog.info('ui.search', 'search panel toggled', { open, cause });
     set({ sidebarSearchOpen: open });
   },
+  setMissionZoomSessionId(id) {
+    set({ missionZoomSessionId: id });
+  },
   closeNavigationOverlays() {
+    get().cancelWarmUpSessionDebounced();
     // 搜索面板也走单一写入者（带 navigate 归因）；其余覆盖层仍是纯布尔位。
     get().setSearchPanelOpen(false, 'navigate');
     set({
@@ -828,6 +859,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       // worktree 合流面板自带「切会话即收」语义，但只在 activeSessionId 变化时触发；
       // 停在落地页/看板（已经 null）时导航不会触发，必须由导航出口显式收起。
       worktreeMergeSessionId: null,
+      // 总控台 Quick Zoom 弹窗（window 级）：任何导航切换主视图/打开设置/选会话时同步关闭。
+      missionZoomSessionId: null,
     });
     const raceStore = useRaceStore.getState();
     raceStore.closeSetup();
@@ -1052,19 +1085,19 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     await get().forkToEngine(pending.sessionId, pending.engine, { ...pending.opts, handover: { mode: 'keep-prose' } });
   },
 
-  async compactSession() {
-    const { activeSessionId } = get();
-    if (!activeSessionId) return;
+  async compactSession(sessionId) {
+    const id = sessionId ?? get().activeSessionId;
+    if (!id) return;
     // 能力快照前置门（单一真源 = 主进程 capabilities.compact）：不支持的引擎
     // **不发必败 IPC**，直接给明确文案（`!== false` 与移动端同解；undefined =
     // 会话未启动过，按支持处理，启动后快照纠正）。
-    if (get().sessions.find((m) => m.id === activeSessionId)?.capabilities?.compact === false) {
+    if (get().sessions.find((m) => m.id === id)?.capabilities?.compact === false) {
       showToast({ message: `⚠️ ${translate('compactUnsupported')}`, kind: 'warn' });
       return;
     }
     // 支持引擎的失败仍显性提示（剥掉 ipcRenderer.invoke 的包装前缀取主进程原消息）。
     try {
-      await window.cyberslots.sessionCompact(activeSessionId);
+      await window.cyberslots.sessionCompact(id);
     } catch (err) {
       showCompactSessionError(err);
     }
@@ -1622,13 +1655,59 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set({ activeSessionId: null, dashboardOpen: true });
   },
 
-  async markSessionRead(id) {
-    await window.cyberslots.sessionMarkRead(id);
+  async markSessionRead(id, opts) {
+    const fn = window.cyberslots?.sessionMarkRead as
+      | ((id: string, opts?: { keepInterrupted?: boolean }) => Promise<void>)
+      | undefined;
+    if (typeof fn !== 'function') return;
+    try {
+      await (opts ? fn(id, opts) : fn(id));
+    } catch (err) {
+      rlog.error('chat', 'markSessionRead failed', { sessionId: id }, err);
+      return;
+    }
     set((s) => ({
       sessions: s.sessions.map((m) =>
-        m.id === id ? { ...m, unread: false, interrupted: undefined } : m,
+        m.id === id
+          ? opts?.keepInterrupted
+            ? { ...m, unread: false }
+            : { ...m, unread: false, interrupted: undefined }
+          : m,
       ),
     }));
+  },
+
+  async markSessionsRead(ids) {
+    const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)));
+    if (uniqueIds.length === 0) return;
+    const opts = { keepInterrupted: true } as const;
+    const appliedIds: string[] = [];
+    try {
+      if (typeof window.cyberslots?.sessionMarkReadBatch === 'function') {
+        for (let i = 0; i < uniqueIds.length; i += MAX_MARK_READ_BATCH) {
+          const chunk = uniqueIds.slice(i, i + MAX_MARK_READ_BATCH);
+          const res = await window.cyberslots.sessionMarkReadBatch(chunk, opts);
+          if (Array.isArray(res)) appliedIds.push(...res);
+          else appliedIds.push(...chunk);
+        }
+      } else if (typeof window.cyberslots?.sessionMarkRead === 'function') {
+        await Promise.all(uniqueIds.map((id) => window.cyberslots.sessionMarkRead(id, opts)));
+        appliedIds.push(...uniqueIds);
+      }
+    } catch (err) {
+      rlog.error('chat', 'markSessionsRead failed', { count: uniqueIds.length }, err);
+    }
+    if (appliedIds.length === 0) return;
+    const idSet = new Set(appliedIds);
+    set((s) => {
+      let changed = false;
+      const sessions = s.sessions.map((m) => {
+        if (!idSet.has(m.id) || !m.unread) return m;
+        changed = true;
+        return { ...m, unread: false };
+      });
+      return changed ? { sessions } : s;
+    });
   },
 
   async retryLast(sessionId) {

@@ -136,4 +136,19 @@ describe('steerLive · 内容保真', () => {
     expect(q[0]!.text).toBe('重试这条');
     expect(q[0]!.attachments).toEqual(attachments);
   });
+
+  it('非在途投递失败返回 failed，注入降级入队遭拒也等待回执并返回 failed（K4）', async () => {
+    // 1. 非在途时 sessionPrompt 抛错 -> deliverOrQueuePrompt 返回 'failed' -> steerLive 如实透传 'failed'
+    useChatStore.setState({ sessions: [session('idle')] } as never);
+    promptMock.mockRejectedValueOnce(new Error('spawn failed'));
+    const rIdleFail = await useChatStore.getState().steerLive(SID, '空闲失败');
+    expect(rIdleFail).toBe('failed');
+
+    // 2. 在途时 steer 返回 false 且降级 outboxEnqueue 失败 -> 等待 enqueueTo 结果返回 'failed'
+    useChatStore.setState({ sessions: [session('running')] } as never);
+    steerMock.mockResolvedValueOnce(false);
+    (dbl.api.outboxEnqueue as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('outbox full'));
+    const rQueueFail = await useChatStore.getState().steerLive(SID, '注入转排队失败');
+    expect(rQueueFail).toBe('failed');
+  });
 });
