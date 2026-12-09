@@ -23,6 +23,7 @@ import {
   planProgress,
 } from '../../store/sessionCardSummary';
 import { useXAgentStore } from '../../store/xagentStore';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { pathBaseName, sessionProjectKey } from '../../workspaceContext';
 
 export const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
@@ -50,6 +51,7 @@ export interface SessionCardModel {
   column: MissionCardColumn;
   lang: 'zh' | 'en';
   uiHydrated: boolean;
+  hydrateError: string | undefined;
   messages: UnifiedMessage[] | undefined;
   hasLiveMessages: boolean;
   pending: ReturnType<typeof findPendingRequest>;
@@ -119,6 +121,7 @@ export function useSessionCardModel(
   const subscribeMessages = viewMode === 'live' || column !== 'running' || isHeld;
 
   const uiHydrated = useChatStore((s) => s.ui[meta.id]?.hydrated === true);
+  const hydrateError = useChatStore((s) => s.ui[meta.id]?.hydrateError);
   const messages = useChatStore((s) => (subscribeMessages ? s.ui[meta.id]?.messages : undefined));
   const uiPlanProgress = useChatStore((s) => s.ui[meta.id]?.planProgress);
   const uiPendingRequest = useChatStore((s) => s.ui[meta.id]?.pendingRequest ?? null);
@@ -134,6 +137,7 @@ export function useSessionCardModel(
   const undoDraft = useChatStore((s) => s.composerDrafts?.[meta.id]);
   const hasDraftXAgent = useChatStore((s) => !!s.draftXAgent?.[meta.id]);
   const hasSelectionDraft = useChatStore((s) => (s.selections?.[meta.id]?.length ?? 0) > 0);
+  const hasSessionLinkDraft = useSessionLinkStore((s) => (s.drafts[meta.id]?.length ?? 0) > 0);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
 
   const hasLiveMessages = subscribeMessages && (uiHydrated || (messages !== undefined && messages.length > 0));
@@ -202,7 +206,8 @@ export function useSessionCardModel(
       undoDraft?.text.trim() ||
       (undoDraft?.attachments?.length ?? 0) > 0 ||
       hasSelectionDraft ||
-      hasDraftXAgent,
+      hasDraftXAgent ||
+      hasSessionLinkDraft,
   );
   const cleanGoalText = goal ? cleanGoalObjective(goal.objective) : null;
 
@@ -210,6 +215,7 @@ export function useSessionCardModel(
     column,
     lang,
     uiHydrated,
+    hydrateError,
     messages,
     hasLiveMessages,
     pending,

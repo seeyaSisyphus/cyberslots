@@ -434,7 +434,13 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
         onPromoteZoom={onPromoteZoomSpy}
       />,
     );
-    expect(cardContainer.querySelector('[data-composer-embedded="mission-card"]')).not.toBeNull();
+    const cardShell = cardContainer.querySelector<HTMLElement>('[data-composer-embedded="mission-card"]')!;
+    expect(cardShell).not.toBeNull();
+    expect(cardShell.className).not.toContain('border-t');
+    // 外框 LiveSessionCard 为 rounded-xl(12px)，内嵌壳留 6px 对称左右/底距配 rounded-md(6px) 严格同心
+    expect(cardShell.className).toContain('px-1.5');
+    expect(cardShell.className).toContain('pb-1.5');
+    expect(cardContainer.querySelector<HTMLElement>('[data-composer-card]')!.className).toContain('rounded-md');
     expect(cardContainer.querySelector('[data-testid="composer-onboarding-tip"]')).toBeNull();
     expect(cardContainer.textContent).toContain('保持目标');
     expect(cardContainer.textContent).toContain('排队消息');
@@ -467,7 +473,13 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
 
     // C) mission-zoom 宿主：恢复全量 TopRails，无收起/放大按钮，无 OnboardingTip，且默认不抢焦点
     const { container: zoomContainer } = await mount(<Composer sessionId={SID} hostMode="mission-zoom" />);
-    expect(zoomContainer.querySelector('[data-composer-embedded="mission-zoom"]')).not.toBeNull();
+    const zoomShell = zoomContainer.querySelector<HTMLElement>('[data-composer-embedded="mission-zoom"]')!;
+    expect(zoomShell).not.toBeNull();
+    expect(zoomShell.className).not.toContain('border-t');
+    // 外框 MissionControlQuickZoom 为 rounded-modal(24px)，内嵌壳留 12px 对称左右/底距配 rounded-xl(12px) 严格同心
+    expect(zoomShell.className).toContain('px-3');
+    expect(zoomShell.className).toContain('pb-3');
+    expect(zoomContainer.querySelector<HTMLElement>('[data-composer-card]')!.className).toContain('rounded-xl');
     expect(zoomContainer.querySelector('[data-testid="composer-onboarding-tip"]')).toBeNull();
     expect(zoomContainer.querySelector('button[aria-label="收起输入框"]')).toBeNull();
     expect(zoomContainer.querySelector('button[aria-label="放大输入框"]')).toBeNull();

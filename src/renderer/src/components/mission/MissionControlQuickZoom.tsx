@@ -72,9 +72,13 @@ function QuickZoomContent({
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
             <Tip content={meta.title || t('sessionFallback')} onlyOverflow>
-              <span className="min-w-0 truncate text-[14px] font-semibold text-ink">
+              <button
+                type="button"
+                onClick={() => onNavigateToSession(meta.id)}
+                className="min-w-0 cursor-pointer truncate text-left text-[14px] font-semibold text-ink transition hover:text-accent"
+              >
                 {meta.title || t('sessionFallback')}
-              </span>
+              </button>
             </Tip>
             {model.unreadVisible && (
               <Tip content={t('unreadDoneTitle')}>
@@ -184,6 +188,7 @@ function QuickZoomContent({
         fetchTurnCosts={true}
         disableTranscriptHost={true}
         showPermissionSheet={true}
+        showQuestionPin={true}
         onNavigateToSession={onNavigateToSession}
       />
 

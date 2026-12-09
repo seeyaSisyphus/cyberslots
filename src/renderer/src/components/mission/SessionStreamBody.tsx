@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from 'react';
+import { useCallback, useMemo, useRef, type ReactNode } from 'react';
 
 import { sliceRecentTurns, type TurnSliceResult } from '@shared/turnSlice';
 import type { UnifiedMessage } from '@shared/types';
@@ -7,6 +7,7 @@ import { useT } from '../../i18n';
 import { BackToBottom } from '../BackToBottom';
 import MessageList from '../MessageList';
 import PermissionSheet from '../PermissionSheet';
+import QuestionPin from '../QuestionPin';
 import { StreamNavigateContext } from '../stream/StreamFoldContext';
 
 export interface SessionStreamBodyProps {
@@ -16,6 +17,8 @@ export interface SessionStreamBodyProps {
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
   showPermissionSheet?: boolean;
+  showQuestionPin?: boolean;
+  containOverscroll?: boolean;
   onNavigateToSession?: (sessionId: string) => void;
   onOpenQuickZoom?: () => void;
   emptyText?: string;
@@ -38,6 +41,8 @@ export function SessionStreamBody({
   fetchTurnCosts = true,
   disableTranscriptHost = true,
   showPermissionSheet = false,
+  showQuestionPin = false,
+  containOverscroll = true,
   onNavigateToSession,
   onOpenQuickZoom,
   emptyText,
@@ -56,6 +61,9 @@ export function SessionStreamBody({
 
   const stickKey = maxTurns != null ? `${sessionId}:${maxTurns}` : sessionId;
   const stick = useStickToBottom(sliced.messages, stickKey);
+  const stickInterruptRef = useRef(stick.interrupt);
+  stickInterruptRef.current = stick.interrupt;
+  const onBeforeJump = useCallback(() => stickInterruptRef.current(), []);
 
   return (
     <StreamNavigateContext.Provider value={onNavigateToSession}>
@@ -64,9 +72,11 @@ export function SessionStreamBody({
           <div
             ref={stick.scrollRef}
             onScroll={stick.onScroll}
-            className="scroll-quiet h-full overflow-x-hidden overflow-y-auto overscroll-contain px-3.5 py-2.5"
+            className={`scroll-quiet relative h-full overflow-x-hidden overflow-y-auto px-3.5 py-2.5 ${
+              containOverscroll ? 'overscroll-contain' : ''
+            }`.trim()}
           >
-            <div ref={stick.contentRef} className="flex min-h-full min-w-0 flex-col gap-3">
+            <div ref={stick.contentRef} className="isolate flex min-h-full min-w-0 flex-col gap-3">
               {sliced.omittedTurns > 0 && (
                 <div className="flex justify-center">
                   {onOpenQuickZoom ? (
@@ -103,6 +113,9 @@ export function SessionStreamBody({
             </div>
           </div>
 
+          {showQuestionPin && (
+            <QuestionPin sessionId={sessionId} scrollRef={stick.scrollRef} onBeforeJump={onBeforeJump} />
+          )}
           <BackToBottom
             show={sliced.messages.length > 0 && !stick.atBottom}
             onClick={stick.scrollToBottom}

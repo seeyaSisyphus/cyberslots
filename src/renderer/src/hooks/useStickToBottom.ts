@@ -261,6 +261,8 @@ export function useStickToBottom<T>(
     let lastTouchY: number | null = null;
     let touchAccum = 0;
     const onWheel = (e: WheelEvent): void => {
+      // 内容不满一屏时无需打断贴底，避免鼠标在短卡内容区上滚外层容器时误挂回到底部钮与触发重渲染。
+      if (el.scrollHeight <= el.clientHeight + 1) return;
       if (e.deltaY < 0) {
         applyInterrupt(el);
         upwardGesture.current = false; // 滚轮是一次性事件，无「手势结束」可等

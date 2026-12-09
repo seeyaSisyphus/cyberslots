@@ -41,8 +41,8 @@ export function ComposerEmbeddedShell({
     <div
       className={
         isCard
-          ? 'shrink-0 border-t border-line/60 bg-bg-panel/80 px-2 pb-2 pt-1.5'
-          : 'shrink-0 border-t border-line/70 bg-bg px-4 pb-3 pt-2'
+          ? 'shrink-0 bg-bg-panel/80 px-1.5 pb-1.5 pt-1'
+          : 'shrink-0 bg-bg px-3 pb-3 pt-2'
       }
       data-composer-embedded={hostMode}
     >
@@ -56,7 +56,7 @@ export function ComposerEmbeddedShell({
           onDragEnter={onDragEnter}
           onDragLeave={onDragLeave}
           className={`group/composer relative flex flex-col border border-line/70 bg-bg-input shadow-sm ${
-            isCard ? 'rounded-2xl' : 'rounded-modal'
+            isCard ? 'rounded-md' : 'rounded-xl'
           }`}
         >
           {isCard && onCollapse && (

@@ -173,6 +173,15 @@ describe('useStickToBottom', () => {
     expect(api!.atBottom).toBe(false);
   });
 
+  it('内容不满一屏时，鼠标滚轮上滚不得打断贴底或触发无效离底态', async () => {
+    await render();
+    const el = scroller();
+    geo(el, 200, 200, 0); // 内容不满一屏，无溢出可滚
+
+    await wheel(el, -120);
+    expect(api!.atBottom).toBe(true);
+  });
+
   it('闸 3：打断后 scroll 事件读到 near=true（惯性残帧/钉底落位伪装）不得复挂跟随', async () => {
     await render();
     const el = scroller();
