@@ -218,6 +218,46 @@ describe('loopback HTTP 出口', () => {
     expect(JSON.parse(r.body)).toEqual({ error: 'boom' });
   });
 
+  it('per-session token binding 拒绝跨会话伪造 sessionId，forgetSession 后注销该会话令牌', async () => {
+    const onCall = vi.fn(async (sessionId: string) => ({
+      content: [{ type: 'text' as const, text: `caller:${sessionId}` }],
+    }));
+    const loop = makeLoop({ onCall });
+    await loop.ensure();
+
+    const s1Token = loop.manifestEnv('s1').CYBERSLOTS_MCP_TOKEN!;
+    const s2Token = loop.manifestEnv('s2').CYBERSLOTS_MCP_TOKEN!;
+    expect(s1Token).not.toBe(s2Token);
+
+    // s1 持有令牌企图冒充 s2 -> 403 且不触发 onCall
+    const spoofed = await call(loop.port, {
+      token: s1Token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's2', name: 'click', args: {} }),
+    });
+    expect(spoofed.status).toBe(403);
+    expect(JSON.parse(spoofed.body)).toEqual({ error: 'session_mismatch' });
+    expect(onCall).not.toHaveBeenCalled();
+
+    // 省略 body.sessionId 时也严格采用 token 绑定的真实 s2 身份
+    const ok = await call(loop.port, {
+      token: s2Token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ name: 'click', args: {} }),
+    });
+    expect(ok.status).toBe(200);
+    expect(onCall).toHaveBeenCalledWith('s2', 'click', {});
+
+    // forgetSession 后注销 s1 令牌 -> 401
+    loop.forgetSession('s1');
+    const revoked = await call(loop.port, {
+      token: s1Token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's1', name: 'click', args: {} }),
+    });
+    expect(revoked.status).toBe(401);
+  });
+
   it('browser scope 64KB 上限仍生效：超长 body 拒绝，onCall 一次都不被调用', async () => {
     const onCall = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }));
     const loop = makeLoop({ onCall, scope: 'browser', maxBodyBytes: MCP_CALL_BODY_MAX });

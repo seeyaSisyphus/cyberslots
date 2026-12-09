@@ -23,6 +23,7 @@ import { join } from 'node:path';
 
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 
+import { redactErrorRaw } from '@shared/errorDetail';
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { MCP_MANIFEST_FILE_ENV } from './mcpServerScript';
 import { log } from '../log/logger';
@@ -83,8 +84,10 @@ export interface McpLoopbackCfg {
 }
 
 export class McpLoopback {
-  /** 与 MCP 脚本共享的 Bearer token（经 env 注入，只用于本机 loopback 鉴权）。 */
-  private readonly token = randomBytes(16).toString('hex');
+  /** 无 sessionId 兜底令牌（正常受管会话一律按 sessionId 签发独立随机 Bearer token）。 */
+  private readonly fallbackToken = randomBytes(16).toString('hex');
+  private readonly sessionTokens = new Map<string, string>();
+  private readonly tokenToSession = new Map<string, string>();
   private http: Server | undefined;
   private httpPort = 0;
   /** 进行中的 listen（并发 ensure 去重；失败/成功后清空，保证可重试）。 */
@@ -170,6 +173,11 @@ export class McpLoopback {
    *  空 sessionId 早退，避免删成不带会话身份的文件。 */
   forgetSession(sessionId: string): void {
     if (!sessionId) return;
+    const tok = this.sessionTokens.get(sessionId);
+    if (tok) {
+      this.sessionTokens.delete(sessionId);
+      this.tokenToSession.delete(tok);
+    }
     for (const file of [this.claudeConfigFile(sessionId), this.codexManifestFile(sessionId)]) {
       try {
         rmSync(file, { force: true });
@@ -336,6 +344,16 @@ export class McpLoopback {
     });
   }
 
+  private tokenForSession(sessionId: string): string {
+    if (!sessionId) return this.fallbackToken;
+    const existing = this.sessionTokens.get(sessionId);
+    if (existing) return existing;
+    const tok = randomBytes(16).toString('hex');
+    this.sessionTokens.set(sessionId, tok);
+    this.tokenToSession.set(tok, sessionId);
+    return tok;
+  }
+
   /** 脚本 env（每会话注入）：manifest 默认现算，也可显式传入（预热/自检用）。 */
   manifestEnv(sessionId: string, manifest: string = this.cfg.manifestJson()): Record<string, string> {
     return {
@@ -344,7 +362,7 @@ export class McpLoopback {
       // 端口不烘进 spec：会话创建时 HTTP 出口可能尚未拉起。脚本每次调用现读
       // endpoint.json（ensure 落盘），杜绝「spec 端口=0」竞态。
       CYBERSLOTS_MCP_PORTFILE: this.endpointFile(),
-      CYBERSLOTS_MCP_TOKEN: this.token,
+      CYBERSLOTS_MCP_TOKEN: this.tokenForSession(sessionId),
       CYBERSLOTS_SESSION_ID: sessionId,
     };
   }
@@ -430,7 +448,11 @@ export class McpLoopback {
         res.writeHead(404).end();
         return;
       }
-      if (req.headers.authorization !== `Bearer ${this.token}`) {
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      const boundSessionId = bearer ? this.tokenToSession.get(bearer) : undefined;
+      const isFallback = Boolean(bearer) && bearer === this.fallbackToken && this.tokenToSession.size === 0;
+      if (!boundSessionId && !isFallback) {
         res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"unauthorized"}');
         return;
       }
@@ -438,6 +460,17 @@ export class McpLoopback {
       const body = await readBody(req, this.cfg.maxBodyBytes);
       const payload = JSON.parse(body) as { sessionId?: string; callId?: string; name?: string; args?: unknown };
       if (!payload.name) throw new Error('missing tool name');
+      const claimedSessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+      if (boundSessionId && claimedSessionId && claimedSessionId !== boundSessionId) {
+        log.warn(this.cfg.scope, 'MCP caller session mismatch blocked', {
+          boundSessionId,
+          claimedSessionId,
+          tool: payload.name,
+        });
+        res.writeHead(403, { 'content-type': 'application/json' }).end('{"error":"session_mismatch"}');
+        return;
+      }
+      const effectiveSessionId = boundSessionId ?? claimedSessionId;
       const callId = typeof payload.callId === 'string' && payload.callId ? payload.callId : undefined;
       // 审计：受管 stdio MCP 子进程一律带 X-Cyberslots-Client 头（见
       // mcpServerScript）；缺头多半是本机其它进程读到 token 直连 loopback ——
@@ -446,7 +479,7 @@ export class McpLoopback {
       if (typeof client !== 'string' || !client) {
         log.warn(this.cfg.scope, 'external MCP caller (no stdio client marker)', {
           tool: payload.name,
-          sessionId: payload.sessionId,
+          sessionId: effectiveSessionId,
         });
       }
       const normArgs = normalizeArgs(payload.args);
@@ -489,8 +522,8 @@ export class McpLoopback {
       try {
         const passMeta = Boolean(callId) || this.cfg.scope === 'xagent.call';
         const result = passMeta
-          ? await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs, meta)
-          : await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs);
+          ? await this.cfg.onCall(effectiveSessionId, payload.name, normArgs, meta)
+          : await this.cfg.onCall(effectiveSessionId, payload.name, normArgs);
         const json = JSON.stringify(result);
         // 注：Node Readable 默认 autoDestroy=true，readBody 读完后 req.destroyed 即变 true，不能用作断连判据。
         if (clientAborted || res.destroyed || res.writableEnded) {
@@ -506,7 +539,7 @@ export class McpLoopback {
         throw callErr;
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactErrorRaw(err instanceof Error ? err.message : String(err));
       if (res.headersSent) {
         res.end();
         return;
