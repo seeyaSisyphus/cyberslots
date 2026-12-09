@@ -21,7 +21,7 @@ import {
 } from '../../store/sessionSettingController';
 import { hiddenModelSlugs, modelPickerFallback } from '../modelPickerFallback';
 import { EFFORT_LABEL_KEYS } from './composerHelpers';
-import { buildModelChoices } from './modelPickerHelpers';
+import { activeModelHeading, buildModelChoices } from './modelPickerHelpers';
 
 /** ModelPicker 的状态、目录水合、生效思考深度与切换操作封装，确保 hook 顺序恒定。 */
 export function useModelPickerState(sessionId: string) {
@@ -150,6 +150,26 @@ export function useModelPickerState(sessionId: string) {
   const labelFor = (id: string, short?: boolean): string =>
     modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, antigravityModels: antigravityLabelModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
 
+  /** 仪表盘头部当前模型名：多 provider 引擎补 `<provider>/` 前缀（触发胶囊仍用短名）。 */
+  const activeHeading = useMemo(
+    () =>
+      activeModelHeading(
+        {
+          engine: meta?.engine,
+          piCatalogEngine,
+          codexCatalog: catalog,
+          ompCatalog,
+          opencodeCatalog: ocCatalog,
+          dshCatalog,
+          piModels,
+          kimiCatalog: uiModels?.catalog,
+        },
+        activeId,
+        labelFor(activeId),
+      ),
+    [meta?.engine, activeId, piCatalogEngine, catalog, ompCatalog, ocCatalog, dshCatalog, piModels, uiModels?.catalog, kimiModels, claudeLabels, lang, antigravityLabelModels],
+  );
+
   const subagentCap = subagentCapability(meta?.engine);
   const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
   const kimiUnifiedVisible = subagentCap?.level === 'unified';
@@ -267,6 +287,7 @@ export function useModelPickerState(sessionId: string) {
     activeId,
     ocEntryOf,
     labelFor,
+    activeHeading,
     resolved,
     effortDisplay,
     effortItemLabel,

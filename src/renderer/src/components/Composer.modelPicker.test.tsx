@@ -361,6 +361,238 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
     container.remove();
   });
 
+  it('★ 多 provider 引擎：仪表盘当前模型行补 `<provider>/` 前缀，输入框触发胶囊保持短名', async () => {
+    const ompCatalog = {
+      models: [
+        { slug: 'trae/minimax-m4', provider: 'trae', providerName: 'TRAEWORK', modelID: 'minimax-m4', displayName: 'MiniMax M4' },
+        { slug: 'qoder/ultimate', provider: 'qoder', providerName: 'QODER', modelID: 'ultimate', displayName: 'Ultimate' },
+      ],
+    };
+    const mountWith = async (available: string[]): Promise<{ trigger: HTMLButtonElement; root: Root; container: HTMLDivElement }> => {
+      useChatStore.setState({
+        sessions: [{ ...meta(), engine: 'omp', modelId: 'trae/minimax-m4' }],
+        ui: { [SID]: { ...uiWithModels(), models: { current: 'trae/minimax-m4', available } } },
+        settings: { language: 'zh' } as never,
+        codexCatalog: [],
+        kimiModels: [],
+        claudeModelLabels: {},
+        ompCatalog: ompCatalog as never,
+        opencodeCatalog: null,
+        efforts: {},
+      });
+      const { container, root } = mountPicker();
+      await act(async () => {
+        root.render(<ModelPicker sessionId={SID} />);
+      });
+      return { trigger: container.querySelector('button')!, root, container };
+    };
+
+    // ① 可见目录跨多个 provider：仪表盘当前模型行 = `Trae/MiniMax M4`（静态品牌表优先于目录 providerName）。
+    const { trigger, root, container } = await mountWith(['trae/minimax-m4', 'qoder/ultimate']);
+    expect(trigger.textContent).toContain('MiniMax M4');
+    expect(trigger.textContent).not.toContain('Trae/');
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(mainRow.textContent).toContain('Trae/MiniMax M4');
+    root.unmount();
+    container.remove();
+
+    // ② 可见目录只剩单个 provider：前缀照旧（按引擎是否带 provider 维度判定，不随可见集抖动）。
+    const single = await mountWith(['trae/minimax-m4']);
+    await act(async () => {
+      single.trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const singleRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(singleRow.textContent).toContain('Trae/MiniMax M4');
+    single.root.unmount();
+    single.container.remove();
+  });
+
+  it('★ opencode：标题与组头按 provider 首条友好名统一；短名已带前缀/同名不重复拼；胶囊恒为短名', async () => {
+    const ocCatalog = {
+      models: [
+        { slug: 'wb/a', providerID: 'wb', providerName: 'WB', modelID: 'a', displayName: 'WB/gpt-5' },
+        { slug: 'wb/b', providerID: 'wb', providerName: 'WB Alt', modelID: 'b', displayName: 'Claude' },
+        { slug: 'zen/one', providerID: 'zen', providerName: 'Zen', modelID: 'one', displayName: 'Zen' },
+      ],
+    };
+    const mountWith = async (current: string): Promise<{ trigger: HTMLButtonElement; root: Root; container: HTMLDivElement }> => {
+      useChatStore.setState({
+        sessions: [{ ...meta(), engine: 'opencode', modelId: current }],
+        ui: { [SID]: { ...uiWithModels(), models: { current, available: ['wb/a', 'wb/b', 'zen/one'] } } },
+        settings: { language: 'zh' } as never,
+        codexCatalog: [],
+        kimiModels: [],
+        claudeModelLabels: {},
+        ompCatalog: null,
+        opencodeCatalog: ocCatalog as never,
+        efforts: {},
+      });
+      const { container, root } = mountPicker();
+      await act(async () => {
+        root.render(<ModelPicker sessionId={SID} />);
+      });
+      return { trigger: container.querySelector('button')!, root, container };
+    };
+    const headingOf = async (trigger: HTMLButtonElement): Promise<string> => {
+      await act(async () => {
+        trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      return Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!.textContent ?? '';
+    };
+
+    // ① 短名已带 provider 前缀（大小写不同）→ 不重复拼成 `WB/WB/gpt-5`；胶囊只吃短名。
+    const a = await mountWith('wb/a');
+    const aHeading = await headingOf(a.trigger);
+    expect(aHeading).toContain('WB/gpt-5');
+    expect(aHeading).not.toContain('WB/WB');
+    expect(a.trigger.textContent).toBe('WB/gpt-5');
+    a.root.unmount();
+    a.container.remove();
+    document.body.innerHTML = '';
+
+    // ② 同 provider 第二条目：标题与列表组头都取首条友好名（不随条目 providerName 分裂）；胶囊不带前缀。
+    const b = await mountWith('wb/b');
+    expect(await headingOf(b.trigger)).toContain('WB/Claude');
+    expect(b.trigger.textContent).toBe('Claude');
+    b.root.unmount();
+    b.container.remove();
+    document.body.innerHTML = '';
+
+    // ③ 短名与 provider 友好名同字符串 → 不拼成 `Zen/Zen`。
+    const z = await mountWith('zen/one');
+    const zHeading = await headingOf(z.trigger);
+    expect(zHeading).toContain('Zen');
+    expect(zHeading).not.toContain('Zen/Zen');
+    expect(z.trigger.textContent).toBe('Zen');
+    z.root.unmount();
+    z.container.remove();
+  });
+
+  it('★ 目录晚到：挂载后目录补齐 → 标题随之更新（钉住 activeHeading 的 memo 依赖完整）', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'opencode', modelId: 'wb/b' }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'wb/b', available: ['wb/b'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      opencodeCatalog: null,
+      efforts: {},
+    });
+    const { container, root } = mountPicker();
+    await act(async () => {
+      root.render(<ModelPicker sessionId={SID} />);
+    });
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    // 目录未到：label 回落去前缀的 `b`、provider 回落 slug 首段 → `wb/b`（无友好名）。
+    expect(mainRow.textContent).toContain('wb/b');
+    expect(mainRow.textContent).not.toContain('WB Studio');
+
+    // 目录补齐（providerName 友好名）：标题必须跟着更新，memo 依赖漏掉 opencodeCatalog 就会停在旧值。
+    await act(async () => {
+      useChatStore.setState({
+        opencodeCatalog: {
+          models: [{ slug: 'wb/b', providerID: 'wb', providerName: 'WB Studio', modelID: 'b', displayName: 'Claude' }],
+          defaults: {},
+        } as never,
+      });
+    });
+    expect(mainRow.textContent).toContain('WB Studio/Claude');
+
+    // 触发胶囊的 Tip 内容也必须是短名（胶囊侧任何一处都不得带前缀）。
+    const nameSpan = trigger.querySelector('span.truncate')!;
+    // jsdom 无布局（scrollWidth/clientWidth 恒 0）→ onlyOverflow 门禁恒拦截：显式造出溢出。Tip 默认 400ms 进入延迟。
+    Object.defineProperty(nameSpan, 'scrollWidth', { value: 200, configurable: true });
+    Object.defineProperty(nameSpan, 'clientWidth', { value: 100, configurable: true });
+    act(() => {
+      nameSpan.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    const tip = document.body.querySelector('[role="tooltip"]');
+    expect(tip, '悬停胶囊应出现 Tip 浮层').not.toBeNull();
+    expect(tip?.textContent).toBe('Claude');
+    expect(tip?.textContent).not.toContain('WB Studio');
+
+    root.unmount();
+    container.remove();
+  });
+
+  it('★ 目录缺当前 slug（pi）：标题回落 slug 首段作 provider', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'pi', modelId: 'wb/g:minimax-m4' }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'wb/g:minimax-m4', available: ['wb/g:minimax-m4'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      opencodeCatalog: null,
+      piModels: [] as never,
+      efforts: {},
+    });
+    // jsdom 无 preload 桥：pi 目录懒加载会读 `window.cyberslots.piCatalogGet`（此处返回空目录）。
+    Object.assign(window, { cyberslots: { piCatalogGet: vi.fn(async () => ({ models: [] })) } });
+
+    const { container, root } = mountPicker();
+    await act(async () => {
+      root.render(<ModelPicker sessionId={SID} />);
+    });
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(mainRow.textContent).toContain('wb/g:minimax-m4');
+
+    root.unmount();
+    container.remove();
+  });
+
+  it('★ 无 provider 维度引擎（codex）：带 `/` 的 slug 不分组、标题不加前缀', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'codex', modelId: 'openai/gpt-5' }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'openai/gpt-5', available: ['openai/gpt-5'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [{ slug: 'openai/gpt-5', displayName: 'GPT-5' }] as never,
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      opencodeCatalog: null,
+      efforts: {},
+    });
+
+    const { container, root } = mountPicker();
+    await act(async () => {
+      root.render(<ModelPicker sessionId={SID} />);
+    });
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(mainRow.textContent).toContain('GPT-5');
+    expect(mainRow.textContent).not.toContain('openai/');
+
+    // 列表也不得凭 slug 前缀凭空造组头（无 provider 维度 = 不分组）。
+    await act(async () => {
+      mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('[data-model-group-header]')).toHaveLength(0);
+
+    root.unmount();
+    container.remove();
+  });
+
   it('omp 多 Provider 分组展示、各组数量计数与模型项排版正常', async () => {
     const ompCatalog = {
       models: [

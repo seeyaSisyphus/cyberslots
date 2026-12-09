@@ -8,6 +8,7 @@ import { subagentInheritLabel, useT } from '../../i18n';
 import { ENGINE_LABELS } from '../EngineIcon';
 import { HeightMorph } from '../HeightMorph';
 import { ModelList } from '../ModelList';
+import { Tip } from '../Tip';
 import { DropdownItem, EffortSlider } from './ComposerBars';
 
 export function OpenCodeDetailCard({
@@ -105,9 +106,12 @@ export function ModelPickerDashboard({
         className="group flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-center transition hover:bg-bg-hover active:scale-[0.99]"
       >
         <span className="shrink-0 text-accent text-[12px]">✦</span>
-        <span className="truncate text-[13.5px] font-semibold text-ink transition-colors group-hover:text-accent">
-          {activeLabel}
-        </span>
+        {/* 长 `provider/模型名` 在 320px 浮层里会被 truncate 掉模型名尾部：截断时才弹完整组合（Tooltip 规范：禁原生 title）。 */}
+        <Tip content={activeLabel} onlyOverflow>
+          <span className="truncate text-[13.5px] font-semibold text-ink transition-colors group-hover:text-accent">
+            {activeLabel}
+          </span>
+        </Tip>
         <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />
       </button>
 
