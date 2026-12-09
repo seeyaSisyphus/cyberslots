@@ -36,6 +36,7 @@ export const BUILTIN_MCP_SERVER_NAMES = {
   browser: 'cyberslots-browser',
   computer: 'cyberslots-computer',
   agents: 'cyberslots-agents',
+  sessions: 'cyberslots-sessions',
 } as const;
 
 /** MCP server 名字符集：TOML bare key 子集（codex `-c mcp_servers.<name>.*` 直接拼键）。 */

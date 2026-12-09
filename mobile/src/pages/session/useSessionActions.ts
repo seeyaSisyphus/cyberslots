@@ -15,7 +15,10 @@ import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { extractSelections, isRaceArtifactSelection, selectionChipLabeler } from '@shared/selectionChips';
+import { sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
+import { stripSessionLinkMarkers } from '@shared/sessionLinkChips';
 import { engineDisplayLabel, type RaceArtifactSelection } from '@shared/types';
+import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
 import { describeTowerFailure } from '../../components/SessionToolbar';
 import type { SelectionViewTarget } from '../../components/SelectionViewSheet';
 import { focusInputAtEnd, makeUndoTimeoutMs, stopLossOnUndoTimeout } from '../../hooks/useDocumentDrafts';
@@ -847,12 +850,15 @@ export function useSessionActions({
         undoRaceSels,
         selectionChipLabeler(isZh ? 'zh' : 'en'),
       );
+      const undoSessionLinks = res.sentAsGoal ? undefined : sanitizeSessionLinkDraftItems(res.sessionLinks);
+      const restoredCleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
 
       // 切走后再回来时先使目标会话缓存失效，仅回填目标会话的草稿槽，避免污染当前会话窗口/输入态。
       if (activeSessionIdRef.current !== reqSessionId) {
         store.invalidateMessages(reqSessionId);
         store.setDraftXAgent(reqSessionId, res.sentAsGoal ? undefined : withoutXAgentDispatchId(res.xagentDispatch));
-        if (restoredSels.text) store.setDraft(reqSessionId, restoredSels.text);
+        useMobileSessionLinkStore.getState().setDraftLinks(reqSessionId, undoSessionLinks);
+        if (restoredCleanText) store.setDraft(reqSessionId, restoredCleanText);
         if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
         if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
         if (res.images?.length) {
@@ -883,11 +889,12 @@ export function useSessionActions({
       }
 
       store.setDraftXAgent(reqSessionId, res.sentAsGoal ? undefined : withoutXAgentDispatchId(res.xagentDispatch));
+      useMobileSessionLinkStore.getState().setDraftLinks(reqSessionId, undoSessionLinks);
       if (res.sentAsGoal) setXagentOpen(false);
       setGoalMode(!!res.sentAsGoal && goalCapable);
-      if (restoredSels.text) {
-        setInput(restoredSels.text);
-        focusInputAtEnd(inputRef, restoredSels.text.length);
+      if (restoredCleanText) {
+        setInput(restoredCleanText);
+        focusInputAtEnd(inputRef, restoredCleanText.length);
       }
       if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
       if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);

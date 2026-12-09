@@ -12,6 +12,7 @@
 
 import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
 import type { XAgentDispatchSpec } from './xagentDispatch';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from './sessionLink';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type {
   BrowserActionPreview,
@@ -57,7 +58,7 @@ export type EngineStreamEvent =
   /** Echo of a user prompt injected outside the renderer (remote direct send /
    *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
    *  （steer / 远程直发才有）。 */
-  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; selections?: import('./types').ChatSelection[]; webDebugCard?: import('./types').WebDebugCard; xagentDispatch?: XAgentDispatchSpec; messageId?: string; sentAsGoal?: boolean; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'] }
+  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; selections?: import('./types').ChatSelection[]; webDebugCard?: import('./types').WebDebugCard; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[]; sessionLink?: SessionLinkPromptMeta; messageId?: string; sentAsGoal?: boolean; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'] }
   /** 引擎确认已真正消费一次 steer 注入（codex：pending input 被 drain 并产出
    *  匹配 client_user_message_id 的 userMessage item）。此前 steer 只是被 RPC
    *  接受、尚未发给 LLM —— 消费方（SessionManager）应借此延迟 user.echo，

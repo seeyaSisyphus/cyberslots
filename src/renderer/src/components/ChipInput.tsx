@@ -24,6 +24,8 @@
 
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import type { AnnotationSelection, ChatSelection } from '@shared/types';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
+import { makeSessionLinkMarker } from '@shared/sessionLinkChips';
 
 import { dataUrlToBlob, type ChipSegment, type ChipDraftSnapshot } from '../chipMarkers';
 import { translate } from '../i18n';
@@ -49,6 +51,17 @@ export interface ChipInputHandle {
   getDraftSnapshot(): ChipDraftSnapshot;
   /** 整体替换为纯文本并把光标移到末尾（斜线命令菜单插入触发词）。 */
   setPlainText(v: string): void;
+  /** 就地剥离开头匹配已派发文本的前导纯文本节点，不动任何选区/文件/对话胶囊 DOM。 */
+  trimLeadingPlainText(prefix: string): boolean;
+  /** 静默/同步清理指定已提交的 DOM 胶囊（链接 / 文件 / 选区），保留其余并发编辑胶囊。 */
+  removeSubmittedChips(
+    filter: {
+      linkIds?: ReadonlySet<string>;
+      filePaths?: ReadonlySet<string>;
+      selectionIds?: ReadonlySet<string>;
+    },
+    silent?: boolean,
+  ): boolean;
   /** 在当前光标或记忆落点（无落点则在文末）插入文本，供 shortcuts 打字即聚焦使用。 */
   insertTextAtCaret(s: string): void;
   /** 将光标恢复到「排除胶囊文本」坐标系下的指定文本偏移并聚焦（跨宿主交接用）。 */
@@ -64,6 +77,16 @@ export interface ChipInputHandle {
   completeAtMentionText(replacement: string): boolean;
   /** 把光标前的 @query 替换为文件/文件夹引用胶囊（文件候选）。 */
   completeAtMentionFile(name: string, path: string, dir?: boolean): boolean;
+  /** @@ 对话补全上下文：距光标最近的未闭合 @@query（优先于单 @）。 */
+  atSessionQuery(): { query: string } | null;
+  /** 把光标前的 @@query 替换为对话引用/委派胶囊。 */
+  completeAtMentionSession(item: SessionLinkDraftItem): boolean;
+  /** 在当前光标处插入对话引用/委派胶囊（拖拽 / 看板联动插入用）。 */
+  insertSessionLinkChip(item: SessionLinkDraftItem, silent?: boolean): void;
+  /** 就地同步更新已有对话胶囊 DOM（读/派切换等）。 */
+  updateSessionLinkChip(item: SessionLinkDraftItem): void;
+  /** 从 DOM 移除指定 id 的对话胶囊（silent=true 时不触发 emit，供 store 同步防回删）。 */
+  removeSessionLinkChip(linkId: string, silent?: boolean): void;
   /** 含胶囊的完整序列化文本（chip → `名(路径)`）——发送时取此值作 msg.text，
    *  供 UserBubble 按 `name(path)` 解析回行内 chip 渲染。 */
   getSerializedText(): string;
@@ -94,6 +117,17 @@ interface Props {
   onSelectionClick?: (selId: string) => void;
   /** 点击文件胶囊时回调其路径（Composer 据此在右侧 dock 打开预览；目录胶囊不触发）。 */
   onFileClick?: (path: string) => void;
+  /** 编辑导致对话链接胶囊增减后回报当前存活的 linkId（Composer 据此同步 drafts）。 */
+  onSessionLinksChange?: (ids: string[]) => void;
+  /** 点击对话链接胶囊时回调其 linkId（Composer 据此在胶囊旁打开设置 Popover）。 */
+  onSessionLinkClick?: (linkId: string) => void;
+  /** 粘贴含 data-slid 的对话链接胶囊时，交由父级校验资格并回注册进 store；返回 null 时退化为纯文本。 */
+  onSessionLinkPaste?: (pasted: {
+    id: string;
+    targetSessionId: string;
+    targetTitle: string;
+    mode: 'read' | 'dispatch';
+  }) => SessionLinkDraftItem | null;
   placeholder?: string;
   className?: string;
   /** 只读态（已归档会话）：禁止编辑/粘贴/插入芯片，保留文本选择与复制。 */
@@ -111,6 +145,20 @@ function serialize(root: Node, includeChipText = true, segments?: ChipSegment[])
       out += includeChipText ? t : t.replace(/\u00A0/g, ' ');
     } else if (child instanceof HTMLElement) {
       if (child.dataset.chip) {
+        if (child.dataset.slid) {
+          const id = child.dataset.slid;
+          if (includeChipText) out += makeSessionLinkMarker(id);
+          if (segments) {
+            segments.push({
+              type: 'sessionLink',
+              id,
+              targetSessionId: child.dataset.sltarget ?? '',
+              title: child.dataset.name ?? child.dataset.sltarget ?? '',
+              mode: child.dataset.slmode === 'dispatch' ? 'dispatch' : 'read',
+            });
+          }
+          continue;
+        }
         // chip 节点序列化为 `name(path)` 文本，UserBubble 据此解析回行内 chip 渲染。
         if (includeChipText) out += `${child.dataset.name}(${child.dataset.path})`;
         if (segments) {
@@ -238,6 +286,52 @@ function createAnnotationChipElement(id: string, name: string, path: string): HT
   return chip;
 }
 
+function renderSessionLinkChipContents(chip: HTMLElement, item: { id: string; targetSessionId: string; targetTitle?: string; mode: 'read' | 'dispatch' }): void {
+  const title = item.targetTitle || item.targetSessionId;
+  chip.dataset.chip = '1';
+  chip.dataset.slid = item.id;
+  chip.dataset.linkId = item.id;
+  chip.dataset.sltarget = item.targetSessionId;
+  chip.dataset.slmode = item.mode;
+  chip.dataset.name = title;
+  chip.dataset.path = item.targetSessionId;
+  chip.contentEditable = 'false';
+  chip.removeAttribute('title');
+  chip.className = `oc-file-chip oc-sl-chip cursor-pointer ${item.mode === 'dispatch' ? 'oc-sl-dispatch' : 'oc-sl-read'}`;
+  chip.textContent = '';
+  const iconEl = document.createElement('span');
+  iconEl.className = 'oc-sl-icon';
+  iconEl.textContent = item.mode === 'dispatch' ? '⚡' : '📖';
+  const nameEl = document.createElement('span');
+  nameEl.textContent = title;
+  chip.append(iconEl, document.createTextNode('\u00A0'), nameEl);
+}
+
+/** 创建对话引用/委派胶囊（零原生 title 属性；Anchor 通过 `data-link-id`）。 */
+function createSessionLinkChipElement(item: { id: string; targetSessionId: string; targetTitle?: string; mode: 'read' | 'dispatch' }): HTMLElement {
+  const chip = document.createElement('span');
+  renderSessionLinkChipContents(chip, item);
+  return chip;
+}
+
+/** 提取 `@` 或 `@@` 未闭合触发词；单 `@` 主动避让 `@@` 避免冲突。 */
+function findAtTriggerQuery(data: string, offset: number, trigger: '@' | '@@'): { start: number; query: string } | null {
+  if (trigger === '@@') {
+    const start = offset >= 2 ? data.lastIndexOf('@@', offset - 2) : -1;
+    if (start < 0) return null;
+    const query = data.slice(start + 2, offset);
+    if (/[\s]/.test(query)) return null;
+    return { start, query };
+  }
+  const start = offset >= 1 ? data.lastIndexOf('@', offset - 1) : -1;
+  if (start < 0) return null;
+  if (start > 0 && data[start - 1] === '@') return null;
+  if (data[start + 1] === '@') return null;
+  const query = data.slice(start + 1, offset);
+  if (/[\s]/.test(query)) return null;
+  return { start, query };
+}
+
 /**
  * 把纯文本落进 contenteditable 的当前插入点。
  *
@@ -275,10 +369,12 @@ export function insertPlainText(text: string): void {
 }
 
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
-  { value, onChange, onDraftSnapshot, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, onSelectionClick, onFileClick, placeholder, className, disabled },
+  { value, onChange, onDraftSnapshot, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, onSelectionClick, onFileClick, onSessionLinksChange, onSessionLinkClick, onSessionLinkPaste, placeholder, className, disabled },
   ref,
 ) {
   const elRef = useRef<HTMLDivElement>(null);
+  const onSessionLinkPasteRef = useRef(onSessionLinkPaste);
+  onSessionLinkPasteRef.current = onSessionLinkPaste;
 
   const readDraftSnapshot = (): ChipDraftSnapshot => {
     const segments: ChipSegment[] = [];
@@ -313,6 +409,11 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
         path: n.dataset.path ?? '',
         dir: n.dataset.dir === '1',
       })),
+    );
+    onSessionLinksChange?.(
+      Array.from(el.querySelectorAll<HTMLElement>('[data-slid]'))
+        .map((n) => n.dataset.slid ?? '')
+        .filter(Boolean),
     );
   };
 
@@ -362,7 +463,10 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     sel?.addRange(range);
     lastRange.current = range.cloneRange();
     if (!silent) emit();
-    else captureDraft();
+    else {
+      syncEmpty();
+      captureDraft();
+    }
   };
 
   // 外部 value 变更（清空 / 回填）→ 纯文本渲染并把光标移到末尾；与当前
@@ -380,10 +484,21 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
         path: n.dataset.path ?? '',
         dir: n.dataset.dir === '1',
       }));
+      const slChips = Array.from(el.querySelectorAll<HTMLElement>('[data-slid]')).map((n) => ({
+        id: n.dataset.slid ?? '',
+        targetSessionId: n.dataset.sltarget ?? '',
+        targetTitle: n.dataset.name ?? '',
+        mode: (n.dataset.slmode === 'dispatch' ? 'dispatch' : 'read') as 'read' | 'dispatch',
+      }));
       el.textContent = value;
       for (const c of chips) {
         const chip = createFileChipElement(c.name, c.path, c.dir || undefined);
         el.appendChild(chip);
+        el.appendChild(document.createTextNode('\u00A0'));
+      }
+      for (const sc of slChips) {
+        if (!sc.id) continue;
+        el.appendChild(createSessionLinkChipElement(sc));
         el.appendChild(document.createTextNode('\u00A0'));
       }
       syncEmpty();
@@ -408,6 +523,21 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       }
     }
   }, [value]);
+
+  const pruneDomChipNodes = (nodes: HTMLElement[], silent?: boolean): boolean => {
+    if (!nodes.length) return false;
+    for (const n of nodes) {
+      const next = n.nextSibling;
+      if (next && next.nodeType === Node.TEXT_NODE && next.textContent?.startsWith('\u00A0')) {
+        if (next.textContent.length === 1) next.parentNode?.removeChild(next);
+        else next.textContent = next.textContent.slice(1);
+      }
+      n.remove();
+    }
+    if (!silent) emit();
+    else syncEmpty();
+    return true;
+  };
 
   useImperativeHandle(ref, () => ({
     focus: () => {
@@ -465,7 +595,14 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
             ? createFileChipElement(seg.name, seg.path, seg.dir)
             : seg.type === 'ann'
               ? createAnnotationChipElement(seg.id, seg.name, seg.path)
-              : createSelectionChipElement(seg.id, seg.name, seg.rangeLabel, seg.path);
+              : seg.type === 'sessionLink'
+                ? createSessionLinkChipElement({
+                    id: seg.id,
+                    targetSessionId: seg.targetSessionId,
+                    targetTitle: seg.title,
+                    mode: seg.mode,
+                  })
+                : createSelectionChipElement(seg.id, seg.name, seg.rangeLabel, seg.path);
         el.appendChild(chip);
         if (preserveWhitespace) continue;
         const next = parts[i + 1];
@@ -499,6 +636,42 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       sel?.addRange(range);
       emit();
     },
+    trimLeadingPlainText: (prefix) => {
+      const el = elRef.current;
+      const target = prefix.trim();
+      if (!el || !target) return false;
+      const textNodes: Text[] = [];
+      const walk = (root: Node): void => {
+        for (const child of Array.from(root.childNodes)) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            textNodes.push(child as Text);
+          } else if (child instanceof HTMLElement && child.dataset.chip === undefined) {
+            walk(child);
+          }
+        }
+      };
+      walk(el);
+      const joined = textNodes.map((n) => n.nodeValue ?? '').join('');
+      const lead = joined.length - joined.trimStart().length;
+      if (!joined.slice(lead).startsWith(target)) return false;
+      let toConsume = lead + target.length;
+      while (toConsume < joined.length && /[\s\u00A0]/.test(joined[toConsume]!)) {
+        toConsume += 1;
+      }
+      for (const n of textNodes) {
+        if (toConsume <= 0) break;
+        const val = n.nodeValue ?? '';
+        if (val.length <= toConsume) {
+          toConsume -= val.length;
+          n.parentNode?.removeChild(n);
+        } else {
+          n.nodeValue = val.slice(toConsume);
+          toConsume = 0;
+        }
+      }
+      emit();
+      return true;
+    },
     atMentionQuery: () => {
       const el = elRef.current;
       const sel = window.getSelection();
@@ -507,11 +680,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       if (!node || node.nodeType !== Node.TEXT_NODE) return null;
       const data = node.textContent ?? '';
       const offset = Math.min(sel.anchorOffset, data.length);
-      const at = data.lastIndexOf('@', offset - 1);
-      if (at < 0) return null;
-      const query = data.slice(at + 1, offset);
-      if (/[\s]/.test(query)) return null;
-      return { query };
+      const hit = findAtTriggerQuery(data, offset, '@');
+      return hit ? { query: hit.query } : null;
     },
     completeAtMentionText: (replacement) => {
       const el = elRef.current;
@@ -521,10 +691,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       if (!node || node.nodeType !== Node.TEXT_NODE) return false;
       const data = node.textContent ?? '';
       const offset = Math.min(sel.anchorOffset, data.length);
-      const at = data.lastIndexOf('@', offset - 1);
-      if (at < 0) return false;
-      const query = data.slice(at + 1, offset);
-      if (/[\s]/.test(query)) return false;
+      const hit = findAtTriggerQuery(data, offset, '@');
+      if (!hit) return false;
+      const at = hit.start;
       const range = document.createRange();
       range.setStart(node, at);
       range.setEnd(node, offset);
@@ -549,10 +718,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       if (!node || node.nodeType !== Node.TEXT_NODE) return false;
       const data = node.textContent ?? '';
       const offset = Math.min(sel.anchorOffset, data.length);
-      const at = data.lastIndexOf('@', offset - 1);
-      if (at < 0) return false;
-      const query = data.slice(at + 1, offset);
-      if (/[\s]/.test(query)) return false;
+      const hit = findAtTriggerQuery(data, offset, '@');
+      if (!hit) return false;
+      const at = hit.start;
       const range = document.createRange();
       range.setStart(node, at);
       range.setEnd(node, offset);
@@ -565,6 +733,75 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       lastRange.current = range.cloneRange();
       insertChipNode(createFileChipElement(name, path, dir));
       return true;
+    },
+    atSessionQuery: () => {
+      const el = elRef.current;
+      const sel = window.getSelection();
+      if (disabled || !el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return null;
+      const node = sel.anchorNode;
+      if (!node || node.nodeType !== Node.TEXT_NODE) return null;
+      const data = node.textContent ?? '';
+      const offset = Math.min(sel.anchorOffset, data.length);
+      const hit = findAtTriggerQuery(data, offset, '@@');
+      return hit ? { query: hit.query } : null;
+    },
+    completeAtMentionSession: (item) => {
+      const el = elRef.current;
+      const sel = window.getSelection();
+      if (disabled || !el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
+      const node = sel.anchorNode;
+      if (!node || node.nodeType !== Node.TEXT_NODE) return false;
+      const data = node.textContent ?? '';
+      const offset = Math.min(sel.anchorOffset, data.length);
+      const hit = findAtTriggerQuery(data, offset, '@@');
+      if (!hit) return false;
+      const range = document.createRange();
+      range.setStart(node, hit.start);
+      range.setEnd(node, offset);
+      range.deleteContents();
+      range.collapse(true);
+      el.focus();
+      const nextSel = window.getSelection();
+      nextSel?.removeAllRanges();
+      nextSel?.addRange(range);
+      lastRange.current = range.cloneRange();
+      insertChipNode(createSessionLinkChipElement(item));
+      return true;
+    },
+    insertSessionLinkChip: (item, silent) => {
+      const el = elRef.current;
+      if (!el || disabled) return;
+      insertChipNode(createSessionLinkChipElement(item), silent);
+    },
+    updateSessionLinkChip: (item) => {
+      const el = elRef.current;
+      if (!el) return;
+      let changed = false;
+      for (const n of Array.from(el.querySelectorAll<HTMLElement>('[data-slid]'))) {
+        if (n.dataset.slid !== item.id) continue;
+        renderSessionLinkChipContents(n, item);
+        changed = true;
+      }
+      if (changed) emit();
+    },
+    removeSessionLinkChip: (linkId, silent) => {
+      const el = elRef.current;
+      if (!el) return;
+      const targets = Array.from(el.querySelectorAll<HTMLElement>('[data-slid]')).filter(
+        (n) => n.dataset.slid === linkId,
+      );
+      pruneDomChipNodes(targets, silent);
+    },
+    removeSubmittedChips: ({ linkIds, filePaths, selectionIds }, silent) => {
+      const el = elRef.current;
+      if (!el) return false;
+      const targets = Array.from(el.querySelectorAll<HTMLElement>('[data-chip]')).filter((n) => {
+        if (n.dataset.slid && linkIds?.has(n.dataset.slid)) return true;
+        if (n.dataset.filepath && filePaths?.has(n.dataset.filepath)) return true;
+        const selKey = n.dataset.selid ?? n.dataset.annid;
+        return Boolean(selKey && selectionIds?.has(selKey));
+      });
+      return pruneDomChipNodes(targets, silent);
     },
     insertTextAtCaret: (s) => {
       const el = elRef.current;
@@ -715,8 +952,25 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       putText(src.textContent ?? '');
       return;
     }
+    const slid = src.dataset.slid;
     const selid = src.dataset.selid;
     const annid = src.dataset.annid;
+    if (slid && name) {
+      const targetSessionId = src.dataset.sltarget ?? path;
+      const pastedMode = src.dataset.slmode === 'dispatch' ? 'dispatch' : 'read';
+      const resolved = onSessionLinkPasteRef.current?.({
+        id: slid,
+        targetSessionId,
+        targetTitle: name,
+        mode: pastedMode,
+      });
+      if (!resolved) {
+        putText(name);
+        return;
+      }
+      insertChipNode(createSessionLinkChipElement(resolved));
+      return;
+    }
     // 与 insertFileChip 同规则：同路径文件胶囊可重复（一条消息多处引用同一文件）。
     const chip = document.createElement('span');
     chip.dataset.chip = '1';
@@ -873,6 +1127,13 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     onInput();
   };
   const handleClick = (e: React.MouseEvent<HTMLDivElement>): void => {
+    const slChip = (e.target as HTMLElement).closest<HTMLElement>('[data-slid]');
+    const slId = slChip?.dataset.slid;
+    if (slId && onSessionLinkClick) {
+      e.stopPropagation();
+      onSessionLinkClick(slId);
+      return;
+    }
     // 选区（selid）与页面批注（annid）胶囊共用点击查看通道。
     const chip = (e.target as HTMLElement).closest<HTMLElement>('[data-selid],[data-annid]');
     const chipId = chip?.dataset.selid ?? chip?.dataset.annid;

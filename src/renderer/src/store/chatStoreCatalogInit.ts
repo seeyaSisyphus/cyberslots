@@ -35,8 +35,11 @@ import { loadPiCatalogAction } from './piCatalogLoader';
 import { bindOutboxSnapshotListener } from './outboxBridge';
 import { useWebNotifyStore } from './webNotifyStore';
 import { useWebPasswordStore } from './webPasswordStore';
-import { useWebPermissionStore } from './webPermissionStore';
+import {
+  useWebPermissionStore
+} from './webPermissionStore';
 import { initXAgentSubscriptions } from './xagentStore';
+import { initSessionLinkSubscriptions } from './sessionLinkStore';
 import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 
@@ -647,6 +650,7 @@ export function createChatCatalogInitActions(
         void window.cyberslots.computerGetState().then((state) => set({ computer: state })).catch(() => undefined);
       }
       initXAgentSubscriptions(get, subscribe);
+      initSessionLinkSubscriptions();
       // 内置浏览器：视图状态分桶推送 + 批注提交 + view 内白名单快捷键。
       webEventUnsubscribe?.();
       webEventUnsubscribe = window.cyberslots.onWebEvent((state) => {

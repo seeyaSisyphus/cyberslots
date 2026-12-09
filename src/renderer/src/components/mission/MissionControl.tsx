@@ -53,6 +53,7 @@ import { RaceHorse } from '../RaceHorse';
 import { fmtEta, nextRunAtAny } from './cronNext';
 import { useEscClose } from '../../hooks/useEscClose';
 import { Tip } from '../Tip';
+import { applySessionLinkZoomHandover, type ZoomHandoverDraftStore } from '../../utils/sessionDrag';
 
 /** 键盘流游标项：会话卡或赛马决策卡。 */
 interface FlatItem {
@@ -438,6 +439,13 @@ export default function MissionControl(): JSX.Element {
     const curOwner = composerOwnerRef.current;
     const sameSessionFromGrid = curOwner?.sessionId === sessionId && curOwner.host === 'grid';
     const captured = explicitHandover ?? (curOwner ? (handoverRef.current?.() ?? undefined) : undefined);
+    if (!sameSessionFromGrid && explicitHandover?.text !== undefined) {
+      applySessionLinkZoomHandover(
+        sessionId,
+        explicitHandover.text,
+        useChatStore as unknown as ZoomHandoverDraftStore,
+      );
+    }
     if (captured && (explicitHandover !== undefined || sameSessionFromGrid)) {
       setHandoverState({
         goalMode: captured.goalMode,

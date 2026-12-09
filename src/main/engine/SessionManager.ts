@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 
 import type {
   AppSettings,
@@ -847,6 +848,10 @@ export class SessionManager implements SessionPort {
       forgetSessionRuntimeStateOnClose: (sessionId) => this.forgetSessionRuntimeStateOnClose(sessionId),
       prepareRaceContextHandover: (snapshot, engine, modelId, cwd, agentPreset) =>
         this.prepareRaceContextHandover(snapshot, engine, modelId, cwd, agentPreset),
+      materializeSessionLinks: (hostSessionId, links, totalBudget) =>
+        this.sessionLinkMaterializer
+          ? this.sessionLinkMaterializer(hostSessionId, links, totalBudget)
+          : Promise.resolve(''),
     });
 
     this.offProtocolIssue = assembled.offProtocolIssue;
@@ -944,6 +949,14 @@ export class SessionManager implements SessionPort {
 
   outboxEnqueue(req: OutboxEnqueueInput): OutboxMutationResult {
     return this.queueCoordinator.enqueue(req);
+  }
+
+  outboxFlushSync(): void {
+    this.outbox.flushSync();
+  }
+
+  outboxFlushSyncOrThrow(): void {
+    this.outbox.flushSyncOrThrow();
   }
 
   outboxRemove(sessionId: string, itemId: string): OutboxMutationResult {
@@ -1068,6 +1081,18 @@ export class SessionManager implements SessionPort {
 
   setRaceActiveResolver(resolver: (sessionId: string) => boolean): void {
     this.derivedRegistry.raceActiveForHost = resolver;
+  }
+
+  private sessionLinkMaterializer?: (
+    hostSessionId: string,
+    links: readonly SessionLinkDraftItem[],
+    totalBudget?: number,
+  ) => Promise<string>;
+
+  setSessionLinkMaterializer(
+    fn: (hostSessionId: string, links: readonly SessionLinkDraftItem[], totalBudget?: number) => Promise<string>,
+  ): void {
+    this.sessionLinkMaterializer = fn;
   }
 
   /** 文档附件处理计划：nativeExtensions = 可直接走引擎原生通道的扩展名 */
@@ -1815,6 +1840,7 @@ export class SessionManager implements SessionPort {
     dispatchSpec?: Parameters<SessionPromptCoordinator['steer']>[6],
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<boolean> {
     const effectiveMessageId = messageId?.trim() ? messageId : this.nextId();
     return this.promptCoordinator.steer(
@@ -1827,6 +1853,7 @@ export class SessionManager implements SessionPort {
       dispatchSpec,
       commandId,
       webDebugCard,
+      sessionLinks,
     );
   }
 
@@ -1846,6 +1873,7 @@ export class SessionManager implements SessionPort {
     dispatchSpec?: Parameters<SessionPromptCoordinator['trackPendingSteerEcho']>[5],
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): void {
     this.promptCoordinator.trackPendingSteerEcho(
       sessionId,
@@ -1856,6 +1884,7 @@ export class SessionManager implements SessionPort {
       dispatchSpec,
       commandId,
       webDebugCard,
+      sessionLinks,
     );
   }
 
@@ -2204,6 +2233,8 @@ export class SessionManager implements SessionPort {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       sentAsGoal?: boolean;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
   ): void {
     this.persistenceCoordinator.appendUserMessageFromPrompt(sessionId, opts);
@@ -2252,6 +2283,11 @@ export class SessionManager implements SessionPort {
   /** 当前会话是否处于用户停止扣留态（`userStopLatch`）或停止/撤回在途。 */
   isUserStopped(sessionId: string): boolean {
     return this.queueCoordinator?.isUserStopped(sessionId) === true || this.userStopPending.has(sessionId);
+  }
+
+  /** 当前会话是否处于队列错误锁存态（`errorHoldLatch`）。 */
+  isErrorHeld(sessionId: string): boolean {
+    return this.queueCoordinator?.isErrorHeld(sessionId) === true;
   }
 
   /** 手机端删除排队项（session.removeQueued RPC）：转发渲染层按 id 出队
@@ -2465,7 +2501,7 @@ export class SessionManager implements SessionPort {
     flushSessionBgNotice(this.noticeOpsHost, sessionId);
   }
 
-  private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
+  async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
     this.deliverSessionSystemNote(sessionId, note);
     await this.messageStore.whenIdle(sessionId);
   }
@@ -2568,6 +2604,14 @@ export class SessionManager implements SessionPort {
    *  会话始终驻留内存，天然跳过收敛——与旧「busy 时不收敛」同语义。 */
   getMessages(sessionId: string): UnifiedMessage[] {
     return this.messageStore.get(sessionId);
+  }
+
+  peekCachedMessages(sessionId: string): UnifiedMessage[] | undefined {
+    return this.messageStore.peekLoaded(sessionId);
+  }
+
+  async getMessagesAsync(sessionId: string): Promise<UnifiedMessage[]> {
+    return this.messageStore.getAsync(sessionId);
   }
 
   /** 全量还原外置侧车转录的同步读取（供手机 JSON 导出等同步完整导出路径）。 */
@@ -3211,6 +3255,7 @@ export class SessionManager implements SessionPort {
     if (this.desktopActiveSessionId === sessionId) this.desktopActiveSessionId = undefined;
     resetSessionDeleteState(this.lifecycleResetHost, sessionId, deletedMeta);
     this.runtimeWireRecorders.delete(sessionId);
+    this.eventRouter.domainEvents.emitSessionDeleted(sessionId);
   }
 
   private clearBackgroundTimers(): void {

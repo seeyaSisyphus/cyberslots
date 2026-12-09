@@ -18,6 +18,7 @@ import { log } from '../../log/logger';
 export type DomainEnvelopeBatchSubscriber = (batch: readonly EngineEventEnvelope[]) => void;
 export type SessionClosedSubscriber = (sessionId: string) => void;
 export type SessionArchivedSubscriber = (sessionId: string) => void;
+export type SessionDeletedSubscriber = (sessionId: string) => void;
 export type UserTurnDispatchedSubscriber = (sessionId: string) => void;
 export type OutboxSnapshotSubscriber = (sessionId: string, items: QueuedMessage[]) => void;
 export type OutboxConsumedSubscriber = (sessionId: string, item: QueuedMessage) => void;
@@ -28,6 +29,7 @@ export interface SessionDomainEventPort {
   onEnvelopeBatch(listener: DomainEnvelopeBatchSubscriber): () => void;
   onSessionClosed(listener: SessionClosedSubscriber): () => void;
   onSessionArchived(listener: SessionArchivedSubscriber): () => void;
+  onSessionDeleted(listener: SessionDeletedSubscriber): () => void;
   onUserTurnDispatched(listener: UserTurnDispatchedSubscriber): () => void;
   onMetasChanged(listener: () => void): () => void;
   onOutboxSnapshot(listener: OutboxSnapshotSubscriber): () => void;
@@ -37,6 +39,7 @@ export interface SessionDomainEventPort {
   emitEnvelopeBatch(batch: readonly EngineEventEnvelope[]): void;
   emitSessionClosed(sessionId: string): void;
   emitSessionArchived(sessionId: string): void;
+  emitSessionDeleted(sessionId: string): void;
   emitUserTurnDispatched(sessionId: string): void;
   emitMetasChanged(): void;
   emitOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void;
@@ -51,6 +54,7 @@ export function createDomainEventPort(): SessionDomainEventPort {
   const batchListeners = new Set<DomainEnvelopeBatchSubscriber>();
   const closedListeners = new Set<SessionClosedSubscriber>();
   const archivedListeners = new Set<SessionArchivedSubscriber>();
+  const deletedListeners = new Set<SessionDeletedSubscriber>();
   const userTurnListeners = new Set<UserTurnDispatchedSubscriber>();
   const metaListeners = new Set<() => void>();
   const outboxSnapListeners = new Set<OutboxSnapshotSubscriber>();
@@ -70,6 +74,10 @@ export function createDomainEventPort(): SessionDomainEventPort {
     onSessionArchived(listener) {
       archivedListeners.add(listener);
       return () => archivedListeners.delete(listener);
+    },
+    onSessionDeleted(listener) {
+      deletedListeners.add(listener);
+      return () => deletedListeners.delete(listener);
     },
     onUserTurnDispatched(listener) {
       userTurnListeners.add(listener);
@@ -120,6 +128,15 @@ export function createDomainEventPort(): SessionDomainEventPort {
           listener(sessionId);
         } catch (err) {
           log.error('session', 'domain event sessionArchived listener failed', { sessionId }, err);
+        }
+      }
+    },
+    emitSessionDeleted(sessionId) {
+      for (const listener of [...deletedListeners]) {
+        try {
+          listener(sessionId);
+        } catch (err) {
+          log.error('session', 'domain event sessionDeleted listener failed', { sessionId }, err);
         }
       }
     },
@@ -181,6 +198,7 @@ export function createDomainEventPort(): SessionDomainEventPort {
       batchListeners.clear();
       closedListeners.clear();
       archivedListeners.clear();
+      deletedListeners.clear();
       userTurnListeners.clear();
       metaListeners.clear();
       outboxSnapListeners.clear();

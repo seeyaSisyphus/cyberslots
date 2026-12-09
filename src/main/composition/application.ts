@@ -13,6 +13,7 @@ import { CronAppService, type CronAppDeps } from '../app/cronApp';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { RaceControlAppService, type RaceControlAppDeps } from '../app/raceControl';
 import { SessionDispatchAppService, type SessionDispatchDeps } from '../app/sessionDispatch';
+import { SessionLinkAppService, type SessionLinkAppDeps } from '../app/sessionLinkApp';
 import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
 import type { SessionQueryPort } from '../app/sessionPort';
 import { SkillProposalAppService, type SkillProposalDeps } from '../app/skillProposal';
@@ -41,6 +42,7 @@ export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, O
   cronAttachRail?: SessionDispatchDeps['cronAttachRail'];
   cronHelpers?: CronAppDeps['cronHelpers'];
   trust?: RaceControlAppDeps['trust'];
+  sessionLink?: SessionLinkAppDeps['sessionLink'];
 }
 
 export interface ApplicationServices {
@@ -49,6 +51,7 @@ export interface ApplicationServices {
   /** 归档批量删除的宿主单飞执行器（手机 / 桌面都只发起与投影，契约 188 跨端收口）。 */
   readonly archiveDeleteFlow: ArchiveDeleteFlowService;
   readonly sessionDispatch: SessionDispatchAppService;
+  readonly sessionLink: SessionLinkAppService;
   readonly skillProposal: SkillProposalAppService;
   readonly worktree: WorktreeAppService;
   readonly workspaceCatalog: WorkspaceCatalogAppService;
@@ -82,6 +85,9 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     notifications: deps.notifications,
     cronAttachRail: deps.cronAttachRail,
     domainEvents,
+  });
+  const sessionLink = new SessionLinkAppService({
+    sessionLink: deps.sessionLink,
   });
   const skillProposal = new SkillProposalAppService({
     settings: deps.settings,
@@ -120,6 +126,7 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     sessionLifecycle,
     archiveDeleteFlow,
     sessionDispatch,
+    sessionLink,
     skillProposal,
     worktree,
     workspaceCatalog,

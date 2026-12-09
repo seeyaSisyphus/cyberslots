@@ -34,6 +34,7 @@ import { BrandSpinner } from '../components/BrandSpinner';
 import { AntigravityAccounts } from '../components/settings/AntigravityAccounts';
 import { AntigravityWarmup } from '../components/settings/AntigravityWarmup';
 import { XAgentSettings } from '../components/settings/XAgentSettings';
+import { SessionLinkSettings } from '../components/settings/SessionLinkSettings';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
 import {
   antigravityAccountPoolSupported,
@@ -133,7 +134,7 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
   // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
   // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
   //（`resolveHiddenModelsDeltaPatch`），两端同口径。
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, piHiddenModelsDelta, race: racePatch, xagent: xagentPatch, composerLayout: composerLayoutPatch, ...plain } = patch;
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, piHiddenModelsDelta, race: racePatch, xagent: xagentPatch, sessionLink: sessionLinkPatch, composerLayout: composerLayoutPatch, ...plain } = patch;
   void opencodeHiddenModelsDelta;
   void ompHiddenModelsDelta;
   void piHiddenModelsDelta;
@@ -267,6 +268,9 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
     xagent: xagentPatch
       ? sanitizeXAgentSettings({ ...(prev.xagent ?? DEFAULT_XAGENT_SETTINGS), ...xagentPatch })
       : prev.xagent,
+    sessionLink: sessionLinkPatch
+      ? { ...(prev.sessionLink ?? {}), ...sessionLinkPatch } as PublicSettings['sessionLink']
+      : prev.sessionLink,
     stt,
     race,
     engineDefaults,
@@ -1429,6 +1433,8 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
             </Section>
 
             <XAgentSettings commit={commit} />
+
+            <SessionLinkSettings commit={commit} />
 
             <Section title={t('sttTitle')}>
               <SettingGroup>

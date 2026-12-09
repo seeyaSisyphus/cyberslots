@@ -58,6 +58,16 @@ import {
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
+import {
+  MAX_SESSION_LINK_READ_TARGETS,
+  createSessionLinkDraftId,
+  type SessionLinkCandidate,
+  type SessionLinkDraftItem,
+  type SessionLinkMode,
+} from '@shared/sessionLink';
+import { SessionLinkEditSheet } from '../components/SessionLinkEditSheet';
+import { SessionLinkLoopPill, useMobileSessionLinkLoopVisible } from '../components/SessionLinkLoopPill';
+import { useMobileSessionLinkStore } from '../store/sessionLinkStore';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { buildTurnConclusions } from '@shared/turnFold';
 import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
@@ -214,6 +224,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const draftSelections = useRemoteStore((s) => s.draftSelections[sessionId]);
   const setDraftSelections = useRemoteStore((s) => s.setDraftSelections);
   const removeDraftSelection = useRemoteStore((s) => s.removeDraftSelection);
+  const draftSessionLinks = useMobileSessionLinkStore((s) => s.drafts[sessionId]);
+  const sessionLinkSettings = useMobileSessionLinkStore((s) => s.settings);
+  const sessionLinkHostSupported = useMobileSessionLinkStore((s) => s.hostSupported);
+  const [atSessionDismissedStart, setAtSessionDismissedStart] = useState<number | null>(null);
+  const [editingLinkId, setEditingLinkId] = useState<string | null>(null);
+  useEffect(() => {
+    setAtSessionDismissedStart(null);
+    setEditingLinkId(null);
+  }, [sessionId]);
   const [goalMode, setGoalMode] = useState(false);
   const [swarmMode, setSwarmMode] = useState(false);
   const xagentSpec = useRemoteStore((s) => s.draftXAgent[sessionId]);
@@ -249,19 +268,40 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     [sessionId, setDraftFiles, showToast, t],
   );
 
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashQuery = /^\/[^\s]*$/.test(input) ? input.slice(1) : null;
   const slashOpen = slashQuery !== null && slashDismissed !== input;
+  const atSessionMatch =
+    !effectiveArchivedView &&
+    !slashOpen &&
+    !goalMode &&
+    sessionLinkHostSupported &&
+    sessionLinkSettings.enabled
+      ? /(?:^|[\s\n])@@([^\s]*)$/.exec(input.slice(0, inputRef.current?.selectionStart ?? input.length))
+      : null;
+  const atSessionStart = atSessionMatch ? atSessionMatch.index + atSessionMatch[0].lastIndexOf('@@') : null;
+  const atSessionQuery =
+    atSessionMatch && atSessionStart !== atSessionDismissedStart ? (atSessionMatch[1] ?? '') : null;
+  useEffect(() => {
+    if (atSessionDismissedStart !== null && input.slice(atSessionDismissedStart, atSessionDismissedStart + 2) !== '@@') {
+      setAtSessionDismissedStart(null);
+    }
+  }, [atSessionDismissedStart, input]);
   const images = draftImages ?? [];
   const fileChips = useMemo(() => draftFiles ?? [], [draftFiles]);
   const selectionChips = useMemo(() => draftSelections ?? [], [draftSelections]);
+  const sessionLinks = useMemo(() => draftSessionLinks ?? [], [draftSessionLinks]);
+  const editingSessionLink = useMemo(
+    () => (editingLinkId ? sessionLinks.find((l) => l.id === editingLinkId) ?? null : null),
+    [editingLinkId, sessionLinks],
+  );
   const setImages = useCallback(
     (update: DraftImage[] | ((prev: DraftImage[]) => DraftImage[])): void => {
       setDraftImages(sessionId, update);
     },
     [sessionId, setDraftImages],
   );
-  const inputRef = useRef<HTMLTextAreaElement>(null);
   const {
     expanded: showExpandedInput,
     collapsedSlotHeight,
@@ -280,8 +320,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const clearDrafts = useCallback((): void => {
     clearDraftStorage();
     onXAgentSpecChange(undefined);
+    useMobileSessionLinkStore.getState().clearDraftLinks(sessionId);
+    setAtSessionDismissedStart(null);
+    setEditingLinkId(null);
     collapseExpandedInput();
-  }, [clearDraftStorage, collapseExpandedInput, onXAgentSpecChange]);
+  }, [clearDraftStorage, collapseExpandedInput, onXAgentSpecChange, sessionId]);
   const removeDraftImage = useCallback(
     (previewUrl: string): void => {
       haptics.impact('light');
@@ -615,7 +658,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           ? '执行中'
           : 'Running';
 
-  const hasAttachmentRows = images.length > 0 || fileChips.length > 0 || docs.length > 0 || selectionChips.length > 0;
+  const hasAttachmentRows =
+    images.length > 0 || fileChips.length > 0 || docs.length > 0 || selectionChips.length > 0 || sessionLinks.length > 0;
   const hasSendableContent = !!(input.trim() || sttActive || hasAttachmentRows);
   const hasComposerActivity = hasSendableContent || xagentOpen || xagentController.active;
   const hasDraft = hasSendableContent;
@@ -758,6 +802,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const acceptSlash = (name: string): void => {
     setInput(`/${name} `);
     setSlashDismissed(null);
+    inputRef.current?.focus();
+  };
+
+  const acceptAtSession = (candidate: SessionLinkCandidate, mode: SessionLinkMode = 'read'): void => {
+    if (mode === 'dispatch' && candidate.archived) return;
+    const item: SessionLinkDraftItem = {
+      id: createSessionLinkDraftId(candidate.sessionId),
+      targetSessionId: candidate.sessionId,
+      targetTitle: candidate.title,
+      targetEngine: candidate.engine,
+      targetKind: candidate.kind,
+      mode,
+      readScope: sessionLinkSettings.defaultReadScope,
+      ...(mode === 'dispatch' ? { awaitReturn: sessionLinkSettings.defaultAwaitReturn } : {}),
+      crossWorkspace: candidate.sameWorkspace === false,
+      archived: candidate.archived,
+    };
+    if (!useMobileSessionLinkStore.getState().upsertDraftLink(sessionId, item)) {
+      showToast(t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }));
+      return;
+    }
+    const cursor = inputRef.current?.selectionStart ?? input.length;
+    const before = input.slice(0, cursor);
+    const after = input.slice(cursor);
+    const idx = before.lastIndexOf('@@');
+    if (idx >= 0) {
+      const next = `${before.slice(0, idx)}${after.startsWith(' ') ? after.slice(1) : after}`;
+      setInput(next);
+    }
+    setAtSessionDismissedStart(null);
     inputRef.current?.focus();
   };
 
@@ -1394,6 +1468,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   // ── 输入框上方行条栈（顺序 = @shared/topRailsRegistry.MOBILE_TOP_RAIL_ORDER · 契约 80 / 443 / 492）──
   const interruptedResume = useInterruptedResumeView(sessionId, session?.interrupted, busy || effectiveArchivedView);
+  const sessionLinkLoopVisible = useMobileSessionLinkLoopVisible(sessionId);
   const railSlots: RailSlot[] = buildMobileRailSlots({
     merge: {
       active: !!mergeBar,
@@ -1600,6 +1675,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         interruptedResume ? (
           <InterruptedResumePill sessionId={sessionId} interruptedAt={interruptedResume.at} separator={separator} />
         ) : null,
+    },
+    sessionLink: {
+      active: sessionLinkLoopVisible,
+      render: (separator) => <SessionLinkLoopPill sessionId={sessionId} separator={separator} />,
     },
   });
   const railsVis = useEnterLeave(anyRailSlotActive(railSlots), 200);
@@ -1920,6 +1999,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           slashQuery={slashQuery}
           onAcceptSlash={acceptSlash}
           onDismissSlash={() => setSlashDismissed(input)}
+          atSessionQuery={atSessionQuery}
+          onPickAtSession={acceptAtSession}
+          onDismissAtSession={() => setAtSessionDismissedStart(atSessionStart)}
+          sessionLinks={sessionLinks}
+          onEditSessionLink={(item) => setEditingLinkId(item.id)}
+          onRemoveSessionLink={(linkId) => useMobileSessionLinkStore.getState().removeDraftLink(sessionId, linkId)}
           sttEnabled={!!settings?.stt?.enabled}
           sttActive={sttActive}
           sttReady={sttReady}
@@ -2008,6 +2093,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onFiles={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
       />
       <HiddenAttachmentInput inputRef={docInputRef} accept={DRAFT_DOCUMENT_ACCEPT} onFiles={addDocFiles} />
+
+      <SessionLinkEditSheet
+        hostSessionId={sessionId}
+        item={editingSessionLink}
+        onClose={() => setEditingLinkId(null)}
+        onUpdate={(linkId, patch) => useMobileSessionLinkStore.getState().updateDraftLink(sessionId, linkId, patch)}
+        onRemove={(linkId) => {
+          useMobileSessionLinkStore.getState().removeDraftLink(sessionId, linkId);
+          setEditingLinkId(null);
+        }}
+        onNavigateTarget={(targetId) => {
+          window.location.hash = `#session/${targetId}`;
+        }}
+      />
 
       <SessionOverlays
         sessionId={sessionId}

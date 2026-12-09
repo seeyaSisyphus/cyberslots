@@ -146,4 +146,13 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     trail: 'none',
     note: 'Goal 行条（自 Composer 抽出独立成文件）：动作用 actions、计时器在 metrics 贴右缘 R-12（无折叠语义）',
   },
+  {
+    file: 'sessionLink/SessionLinkLoopRail.tsx',
+    headerRows: 1,
+    interactive: true,
+    subRows: true,
+    dismissible: true,
+    trail: 'chevron',
+    note: '跨对话链路与保护：Link2 / ShieldAlert 类别图标（阻断态换警示图标）；待回传行与阻断行走 RailRow，清除提示在 dismiss',
+  },
 ];

@@ -225,6 +225,7 @@ export class SteerLifecycleCoordinator {
       ...(item.selections?.length ? { selections: item.selections } : {}),
       ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
       ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
+      ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
       messageId: item.messageId,
     });
   }
@@ -648,6 +649,7 @@ export class SteerLifecycleCoordinator {
         ...(item.selections?.length ? { selections: item.selections } : {}),
         ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
         ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
+        ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
         messageId: item.messageId,
       });
     }

@@ -1,5 +1,6 @@
 import type { ChatSelection, EngineEvent, EngineId, WebDebugCard } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 
 import { log } from '../../log/logger';
 
@@ -25,6 +26,7 @@ interface PendingSteerEcho {
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
   commandId?: string;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -53,6 +55,7 @@ export class SteerEchoTracker {
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): void {
     this.cancel(sessionId, messageId);
     this.lateAfterEngineCancel.get(sessionId)?.delete(messageId);
@@ -68,6 +71,7 @@ export class SteerEchoTracker {
       ...(selections?.length ? { selections } : {}),
       ...(webDebugCard ? { webDebugCard } : {}),
       ...(xagentDispatch ? { xagentDispatch } : {}),
+      ...(sessionLinks?.length ? { sessionLinks } : {}),
       ...(commandId ? { commandId } : {}),
       timer,
     });
@@ -150,6 +154,7 @@ export class SteerEchoTracker {
       ...(entry.selections?.length ? { selections: entry.selections } : {}),
       ...(entry.webDebugCard ? { webDebugCard: entry.webDebugCard } : {}),
       ...(entry.xagentDispatch ? { xagentDispatch: entry.xagentDispatch } : {}),
+      ...(entry.sessionLinks?.length ? { sessionLinks: entry.sessionLinks } : {}),
       messageId,
     });
     return true;

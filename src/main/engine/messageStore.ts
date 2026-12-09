@@ -385,6 +385,11 @@ export class MessageStore {
     return this.state(sessionId).messages.slice();
   }
 
+  /** 非阻塞读取内存已加载消息；未冷加载过则返回 undefined（绝不触发同步磁盘 IO）。 */
+  peekLoaded(sessionId: string): UnifiedMessage[] | undefined {
+    return this.states.get(sessionId)?.messages.slice();
+  }
+
   /** 会话消息（异步冷加载，避免主进程主线程在首次读大快照时同步阻塞磁盘 IO）。 */
   async getAsync(sessionId: string): Promise<UnifiedMessage[]> {
     const cold = this.isColdLoad(sessionId);

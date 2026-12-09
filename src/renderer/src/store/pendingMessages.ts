@@ -189,6 +189,7 @@ export function applySessionDispatchAborted(
         attachments: target.attachments,
         selections: target.selections,
         xagentDispatch: withoutXAgentDispatchId(target.xagentDispatch),
+        sessionLinks: target.sessionLinks,
         nonce: Date.now(),
       },
     },

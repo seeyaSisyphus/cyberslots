@@ -21,8 +21,32 @@ import type { RemoteSyncEnvelopeMeta } from './remoteSync';
 import type { ChangeGitState } from './changesVisibility';
 import type { ComposerLayout, ComposerLayoutPatch } from './composerLayout';
 import type { XAgentDispatchSpec } from './xagentDispatch';
+import {
+  SESSION_LINK_PROTOCOL_VERSION,
+  type SessionLinkCandidate,
+  type SessionLinkDraftItem,
+  type SessionLinkLoopAlert,
+  type SessionLinkOutlineResponse,
+  type SessionLinkPromptMeta,
+  type SessionLinkRecordView,
+  type SessionLinkSettings,
+  type SessionLinkSystemNotice,
+  type SessionLinkUiStateSnapshot,
+} from './sessionLink';
 import { cutText } from './text';
 export type { RemoteSyncEnvelopeMeta };
+export { SESSION_LINK_PROTOCOL_VERSION };
+export type {
+  SessionLinkCandidate,
+  SessionLinkDraftItem,
+  SessionLinkLoopAlert,
+  SessionLinkOutlineResponse,
+  SessionLinkPromptMeta,
+  SessionLinkRecordView,
+  SessionLinkSettings,
+  SessionLinkSystemNotice,
+  SessionLinkUiStateSnapshot,
+};
 export type {
   AntigravityWarmupAccountStatus,
   AntigravityWarmupChannelConfig,
@@ -1012,6 +1036,8 @@ export interface RemoteUndoResult {
   text: string;
   /** 被移除提问携带的单次跨引擎委派目标；回填时剥离旧 dispatchId。 */
   xagentDispatch?: XAgentDispatchSpec;
+  /** 被移除提问携带的跨对话引用胶囊（供回填恢复）。 */
+  sessionLinks?: SessionLinkDraftItem[];
   /** 桌面磁盘路径 —— 仅桌面端可直接用；手机端用 images 字段回填。 */
   attachments?: string[];
   /** 被移除提问携带的选区引用快照（桌面端回填输入框用；手机端无选区胶囊概念，忽略即可）。 */
@@ -1294,6 +1320,7 @@ export interface RemoteRemoveQueuedResult {
   ok: true;
   selections?: ChatSelection[];
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
 }
 
 /** 手机可渲染消息投影：剥附件本体/选区正文与工具正文（图片只给 imageCount，
@@ -1301,7 +1328,7 @@ export interface RemoteRemoveQueuedResult {
  *  文件引用路径以 fileAttachments 保留供魔法贴切分）；webDebugCard 元信息按需透传；
  *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[]; sessionLink?: SessionLinkPromptMeta; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string; continuedAfterStop?: 'todo_reminder' }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1433,7 +1460,7 @@ export type RemoteMessage =
       turnId: number;
       text: string;
       createdAt: number;
-      notice?: { type: 'bgDone'; names: string[]; count: number };
+      notice?: { type: 'bgDone'; names: string[]; count: number } | SessionLinkSystemNotice;
       /** 切换引擎等系统分割线的明细说明（点击 ⓘ 弹出查看）。 */
       detail?: string;
     }
@@ -1963,6 +1990,8 @@ export interface RemoteQueuedItem {
   webDebugCard?: WebDebugCard;
   /** 本队列项挂载的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
+  /** 随消息排队的跨对话引用胶囊（仅元信息）。 */
+  sessionLinks?: SessionLinkDraftItem[];
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
   /** steer 是否已被引擎受理：false = 仍在途/尚未受理（手机端只显示 spinner，
@@ -2001,6 +2030,8 @@ export interface RemoteQueueConsumedItem {
   webDebugCard?: WebDebugCard;
   /** 被消费队列项携带的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
+  /** 被消费队列项携带的跨对话引用胶囊。 */
+  sessionLinks?: SessionLinkDraftItem[];
   /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */
   goal?: boolean;
 }
@@ -2060,6 +2091,8 @@ export interface PublicSettings {
   perfLogEnabled?: boolean;
   /** 宿主支持的结构化 XAgent UI 委派协议版本；缺省 = 旧宿主不支持。 */
   xagentDispatchVersion?: number;
+  /** 宿主支持的 SessionLink 协议版本；缺省 = 旧宿主不支持。 */
+  sessionLinkProtocolVersion?: number;
   themeMode: string;
   language: string;
   closeBehavior: 'quit' | 'tray';
@@ -2152,6 +2185,8 @@ export interface PublicSettings {
   composerLayout?: ComposerLayout;
   /** 跨引擎子代理（cyberslots-agents MCP）配置。 */
   xagent?: XAgentSettings;
+  /** 对话间互读与委派（SessionLink）配置。 */
+  sessionLink?: SessionLinkSettings;
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */
@@ -2709,6 +2744,7 @@ export type PublicSettingsPatch = Partial<
     | 'usageGrouping'
     | 'race'
     | 'xagent'
+    | 'sessionLink'
     | 'composerLayout'
   >
 > & {
@@ -2722,6 +2758,7 @@ export type PublicSettingsPatch = Partial<
   deviceMonitor?: Partial<DeviceMonitorSettings>;
   antigravityWarmup?: import('./antigravityWarmup').AntigravityWarmupSettingsPatch;
   xagent?: Partial<XAgentSettings>;
+  sessionLink?: Partial<SessionLinkSettings>;
   /** 按设备/引擎/动作增量；引擎或动作 null = 清除对应覆盖。 */
   composerLayout?: ComposerLayoutPatch;
   opencodeHiddenModelsDelta?: HiddenModelsDelta;

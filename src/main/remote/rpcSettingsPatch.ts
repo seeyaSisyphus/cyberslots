@@ -6,6 +6,7 @@ import { REMOTE_ENGINE_IDS } from './rpcShared';
 import { validateAndMergeWarmupPatch } from './antigravityWarmupRpc';
 import { sanitizeRemoteSttPatch } from './sttPatch';
 import { sanitizeXAgentPublicPatch } from './xagentRpc';
+import { sanitizeSessionLinkSettings } from '@shared/sessionLink';
 import { sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import type { SettingsWritePatch } from '@shared/remote';
 import { sanitizeComposerLayoutPatch } from '@shared/composerLayout';
@@ -276,6 +277,10 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   }
   const xagentPatch = sanitizeXAgentPublicPatch(p.xagent, current);
   if (xagentPatch) patch.xagent = xagentPatch;
+  if (p.sessionLink !== undefined) {
+    if (!p.sessionLink || typeof p.sessionLink !== 'object' || Array.isArray(p.sessionLink)) return null;
+    patch.sessionLink = sanitizeSessionLinkSettings({ ...current.sessionLink, ...p.sessionLink });
+  }
 
   return patch;
 }

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent, type MutableRefObject } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -17,9 +17,13 @@ import {
 } from 'lucide-react';
 
 import { fmtShort, timeAgo } from '@shared/format';
+import { MAX_SESSION_LINK_READ_TARGETS } from '@shared/sessionLink';
+import { resolveEffectiveHostRaceLock } from '@shared/raceM3Ui';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
+import { showToast } from '../../store/toastStore';
 import { worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import Composer, { type ComposerHandoverState } from '../Composer';
@@ -28,6 +32,17 @@ import { IconButton } from '../IconButton';
 import { RowIconSlot } from '../RowIconSlot';
 import { WorkspaceFoldersTip } from '../Sidebar';
 import { Tip } from '../Tip';
+import { SessionDragHandle } from '../sessionLink/SessionDragHandle';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
+import {
+  clearActiveSessionDrag,
+  getActiveSessionDrag,
+  isSessionDragTransfer,
+  parseSessionDragPayload,
+  payloadToSessionLinkDraft,
+} from '../../utils/sessionDrag';
+import { SessionLinkCardBar } from '../sessionLink/SessionLinkCardBar';
+import { SessionLinkPopover } from '../sessionLink/SessionLinkPopover';
 import { SessionStreamBody } from './SessionStreamBody';
 import { useSessionCardModel, type MissionCardColumn } from './useSessionCardModel';
 import { useCardLeaseHandlers } from './useCardLeaseHandlers';
@@ -81,6 +96,50 @@ function LiveSessionCardInner({
   const [retrying, setRetrying] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [resuming, setResuming] = useState(false);
+  // 跨对话链路：别的卡片/侧栏会话拖到本卡上 → 底部弹出 SessionLinkCardBar（只读上下文，
+  // 派发由胶囊浮层切；草稿存 store，切 QuickZoom 不丢）。
+  const slSettings = useSessionLinkStore((s) => s.settings);
+  const slDrafts = useSessionLinkStore((s) => s.drafts[meta.id]);
+  const races = useRaceStore((s) => s.races);
+  const hostLockUnlockedKeys = useRaceStore((s) => s.hostLockUnlockedKeys);
+  const slHostLocked = !meta.archived && Boolean(resolveEffectiveHostRaceLock(Object.values(races), meta.id, hostLockUnlockedKeys)?.locked);
+  const [slInspectId, setSlInspectId] = useState<string | null>(null);
+  const [slDragOver, setSlDragOver] = useState(false);
+
+  const onSessionLinkDragOver = (e: ReactDragEvent<HTMLDivElement>): void => {
+    if (meta.archived || slHostLocked || !slSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;
+    if (getActiveSessionDrag()?.sessionId === meta.id) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!slDragOver) setSlDragOver(true);
+  };
+
+  const onSessionLinkDragLeave = (e: ReactDragEvent<HTMLDivElement>): void => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setSlDragOver(false);
+    leaseHandlers.onDragLeave();
+  };
+
+  const onSessionLinkDrop = (e: ReactDragEvent<HTMLDivElement>): void => {
+    setSlDragOver(false);
+    leaseHandlers.onDrop();
+    if (meta.archived || slHostLocked || !slSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearActiveSessionDrag();
+    const payload = parseSessionDragPayload(e.dataTransfer);
+    if (!payload || payload.sessionId === meta.id) return;
+    const item = payloadToSessionLinkDraft(payload, meta, 'read', {
+      defaultReadScope: slSettings.defaultReadScope,
+      defaultAwaitReturn: slSettings.defaultAwaitReturn,
+    });
+    if (item && !useSessionLinkStore.getState().upsertDraftLink(meta.id, item)) {
+      showToast({
+        message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
+        kind: 'warn',
+      });
+    }
+  };
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const registerElementRef = useRef(registerElement);
@@ -176,6 +235,10 @@ function LiveSessionCardInner({
     <div
       ref={setCardRef}
       data-mc-card={meta.id}
+      onDragEnter={leaseHandlers.onDragEnter}
+      onDragOver={onSessionLinkDragOver}
+      onDragLeave={onSessionLinkDragLeave}
+      onDrop={onSessionLinkDrop}
       onMouseEnter={leaseHandlers.onMouseEnter}
       onMouseLeave={leaseHandlers.onMouseLeave}
       onFocusCapture={leaseHandlers.onFocusCapture}
@@ -186,7 +249,7 @@ function LiveSessionCardInner({
           : model.unreadVisible
             ? 'border-accent/55'
             : 'border-line'
-      } ${arrivingClass ?? ''}`.trim()}
+      } ${slDragOver ? ' ring-1 ring-info/60' : ''} ${arrivingClass ?? ''}`.trim()}
     >
       {/* 卡头：仅标题与 [↗] 按钮可导航进完整会话 */}
       <div className="shrink-0 border-b border-line/60 px-3 py-2">
@@ -207,6 +270,7 @@ function LiveSessionCardInner({
             </button>
           </Tip>
           <div className="flex shrink-0 items-center gap-0.5">
+            <SessionDragHandle meta={meta} displayTitle={meta.title || t('sessionFallback')} />
             {model.canMarkRead && (
               <IconButton
                 size="sm"
@@ -443,6 +507,39 @@ function LiveSessionCardInner({
             }
           }}
         />
+      )}
+
+      {!composerActive && (
+        <>
+          <SessionLinkCardBar
+            sessionId={meta.id}
+            draftLinks={slDrafts ?? []}
+            disabled={Boolean(meta.archived) || slHostLocked || !slSettings.enabled}
+            onInspectLink={(linkId) => setSlInspectId(linkId)}
+            onExpandZoom={(draftText) =>
+              onOpenQuickZoom(meta.id, {
+                text: draftText,
+                goalMode: false,
+                swarmMode: false,
+                caretOffset: draftText.length,
+              })
+            }
+            onDismiss={() => useSessionLinkStore.getState().clearDraftLinks(meta.id)}
+          />
+          <SessionLinkPopover
+            hostSessionId={meta.id}
+            item={slDrafts?.find((l) => l.id === slInspectId) ?? null}
+            open={slInspectId !== null}
+            onOpenChange={(open) => {
+              if (!open) setSlInspectId(null);
+            }}
+            onUpdate={(linkId, patch) => useSessionLinkStore.getState().updateDraftLink(meta.id, linkId, patch)}
+            onRemove={(linkId) => {
+              useSessionLinkStore.getState().removeDraftLink(meta.id, linkId);
+              setSlInspectId(null);
+            }}
+          />
+        </>
       )}
     </div>
   );

@@ -6,6 +6,7 @@ import { BrowserWindow, ipcMain } from 'electron';
 import type { AnswerPermissionRequest, MarkReadOptions, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage } from '@shared/types';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { exportSessionLogBundle } from '../engine/sessionLogExport';
 import { exportSessionToMarkdown } from '../engine/sessionExport';
 import type { OutboxMoveDirection } from '../outbox';
@@ -37,6 +38,8 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
       raceResult: req.raceResult,
       displayText: req.displayText,
       xagentDispatch: req.xagentDispatch,
+      sessionLinks: req.sessionLinks,
+      sessionLink: req.sessionLink,
       ack: req.ack,
       commandId: req.commandId,
     });
@@ -161,8 +164,8 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),
   );
-  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: import('@shared/types').ChatSelection[], xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec) =>
-    apps.sessionDispatch.steer({ sessionId, text, attachments, messageId, displayText, selections, xagentDispatch }),
+  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: import('@shared/types').ChatSelection[], xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[]) =>
+    apps.sessionDispatch.steer({ sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks }),
   );
   // 引导中撤回：只撤「已受理、尚未消费」的 steer；'consumed' 如实返回给渲染层
   // 提示「已进入当前回合，无法撤回」（不静默删除队列项）。
@@ -246,5 +249,6 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   );
   ipcMain.on(IPC.xagentComposerPresence, (_e, sessionId: string, active: boolean) => {
     xagent?.setComposerPresence(sessionId, !!active);
+    apps.sessionLink.setComposerPresence(sessionId, !!active);
   });
 }

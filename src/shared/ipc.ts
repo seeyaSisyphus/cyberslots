@@ -8,6 +8,14 @@ import type { DerivedSessionKind } from './sessionPolicy';
 import type { ChangeGitState } from './changesVisibility';
 import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
+import type {
+  SessionLinkCandidate,
+  SessionLinkDispatchAck,
+  SessionLinkDraftItem,
+  SessionLinkOutlineResponse,
+  SessionLinkPromptMeta,
+  SessionLinkUiStateSnapshot,
+} from './sessionLink';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
@@ -624,6 +632,13 @@ export const IPC = {
   xagentComposerPresence: 'xagent:composer-presence',
   xagentTasksChanged: 'xagent:tasks-changed',
   xagentAskReturnReady: 'xagent:ask-return-ready',
+  sessionLinkListCandidates: 'session-link:list-candidates',
+  sessionLinkOutline: 'session-link:outline',
+  sessionLinkSubmit: 'session-link:submit',
+  sessionLinkState: 'session-link:state',
+  sessionLinkCancel: 'session-link:cancel',
+  sessionLinkDismissAlerts: 'session-link:dismiss-alerts',
+  sessionLinkChanged: 'session-link:changed',
 } as const;
 
 export interface SessionCreateRequest {
@@ -1008,6 +1023,10 @@ export interface SessionPromptRequest {
   commandId?: string;
   /** 本次提问挂载的单次跨引擎委派目标（displayText 不含调度信封）。 */
   xagentDispatch?: XAgentDispatchSpec;
+  /** 随提问附带的跨对话只读引用胶囊（纯元信息；主进程出/发前物化上下文）。 */
+  sessionLinks?: SessionLinkDraftItem[];
+  /** 若本提问由跨对话委派触发，记录源会话信息。 */
+  sessionLink?: SessionLinkPromptMeta;
   /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
    *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
   selections?: ChatSelection[];
@@ -1024,6 +1043,8 @@ export interface OutboxEnqueueRequest {
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
+  sessionLink?: SessionLinkPromptMeta;
   source?: QueuedMessage['source'];
   unattendedAuto?: boolean;
   goal?: boolean;
@@ -2042,10 +2063,10 @@ export interface CyberSlotsApi {
   sessionMessageExists(sessionId: string, messageId: string): Promise<boolean>;
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填
    *（sentAsGoal 标记供回填时恢复目标模式 —— goal 提问重发仍走 setGoal 编辑语义）。 */
-  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec }>;
+  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] }>;
   /** Steer the in-flight turn; resolves false when not steerable.
    *  displayText = 回显/落库用的显示文本（选区信封等机器前缀不进气泡）；缺省 = text。 */
-  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): Promise<boolean>;
+  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[]): Promise<boolean>;
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。
    *  · `'cancelled'`  —— 已撤回（队列项保留在原位置，清 steering 标记后按普通排队项派发）；
    *  · `'consumed'`   —— 已进入当前回合，无法撤回（渲染层如实提示，不删除队列项）；
@@ -2730,6 +2751,14 @@ export interface CyberSlotsApi {
   xagentComposerPresence(sessionId: string, active: boolean): void;
   onXAgentTasksChanged(listener: (payload: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void): () => void;
   onXAgentAskReturnReady(listener: (payload: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void): () => void;
+  // --- 对话间互读与委派（SessionLink） ---
+  sessionLinkListCandidates(req: { hostSessionId: string; query?: string; includeArchived?: boolean }): Promise<SessionLinkCandidate[]>;
+  sessionLinkOutline(req: { hostSessionId: string; targetSessionId: string; offset?: number; limit?: number }): Promise<SessionLinkOutlineResponse>;
+  sessionLinkSubmit(req: { hostSessionId: string; text: string; attachments?: string[]; selections?: ChatSelection[]; links: SessionLinkDraftItem[]; displayText?: string; effort?: string; userMessageId?: string; clientNonce?: string }): Promise<SessionLinkDispatchAck>;
+  sessionLinkState(): Promise<SessionLinkUiStateSnapshot>;
+  sessionLinkCancel(linkId: string): Promise<boolean>;
+  sessionLinkDismissAlerts(sessionId?: string): Promise<void>;
+  onSessionLinkChanged(listener: (snapshot: SessionLinkUiStateSnapshot) => void): () => void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

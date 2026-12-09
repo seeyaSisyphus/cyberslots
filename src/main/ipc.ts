@@ -21,6 +21,7 @@ import { registerEngineIpc } from './ipc/engine.ipc';
 import { registerExtensionIpc } from './ipc/extension.ipc';
 import { registerRaceIpc } from './ipc/race.ipc';
 import { registerSessionIpc } from './ipc/session.ipc';
+import { registerSessionLinkIpc } from './ipc/sessionLink.ipc';
 import { registerSystemIpc } from './ipc/system.ipc';
 import type { IpcRegisterContext, IpcRegistrar } from './ipc/types';
 import { registerWorktreeIpc } from './ipc/worktree.ipc';
@@ -39,6 +40,7 @@ export { invalidateEngineConfigsSnapshot } from './ipc/engine.ipc';
 
 const DOMAIN_IPC_REGISTRARS: readonly IpcRegistrar[] = [
   registerSessionIpc,
+  registerSessionLinkIpc,
   registerEngineIpc,
   registerAppUpdateIpc,
   registerRaceIpc,
@@ -110,6 +112,9 @@ export function registerIpc(
     },
     get sessionDispatch() {
       return fallback().sessionDispatch;
+    },
+    get sessionLink() {
+      return fallback().sessionLink;
     },
     get skillProposal() {
       return fallback().skillProposal;

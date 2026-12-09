@@ -14,6 +14,7 @@
 
 import type { DraftFileChip } from '@shared/fileChips';
 import type { RemoteSelectionRef, RemoteUserAttachment } from '@shared/remote';
+import { sanitizeSessionLinkDraftItems, type SessionLinkDraftItem } from '@shared/sessionLink';
 import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 /** persist 键名（逐字保持，改名会让存量凭据/队列/草稿全部静默丢失）。 */
@@ -47,6 +48,7 @@ interface ProjectableQueuedMessage {
   retryAt?: number;
   fallbackForClientId?: string;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
 }
 
 /** 持久化投影后的队列项（imageDatas / documentDatas 已剥离，其余字段逐字保留）。 */
@@ -63,6 +65,7 @@ interface PersistedQueuedMessage {
   retryAt?: number;
   fallbackForClientId?: string;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
 }
 
 export interface PersistedState {
@@ -116,6 +119,9 @@ export function partializePersistedState(s: PersistedState): PersistedState {
             ...(q.retryAt !== undefined ? { retryAt: q.retryAt } : {}),
             fallbackForClientId: q.fallbackForClientId,
             ...(sanitizeXAgentDispatch(q.xagentDispatch) ? { xagentDispatch: sanitizeXAgentDispatch(q.xagentDispatch) } : {}),
+            ...(sanitizeSessionLinkDraftItems(q.sessionLinks)
+              ? { sessionLinks: sanitizeSessionLinkDraftItems(q.sessionLinks) }
+              : {}),
           }),
         ),
       ]),

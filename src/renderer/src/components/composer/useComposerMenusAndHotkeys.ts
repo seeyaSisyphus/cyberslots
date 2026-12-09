@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
 import { shouldTriggerSendKey } from '@shared/sendKey';
 import type { FsNode, SlashItem } from '@shared/ipc';
+import {
+  MAX_SESSION_LINK_READ_TARGETS,
+  createSessionLinkDraftId,
+  type SessionLinkCandidate,
+  type SessionLinkDraftItem,
+  type SessionLinkMode,
+} from '@shared/sessionLink';
 import { planModeSupported, type SessionMeta } from '@shared/types';
 import { resolveEffectiveEffort } from '../../effort';
+import { useT } from '../../i18n';
 import { anyNonZoomOverlayOpen, registerComposerHandler } from '../../shortcuts';
 import { antigravityModelsForSession } from '../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../store/chatStore';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
+import { showToast } from '../../store/toastStore';
 import { changeSessionEffort, changeSessionModel } from '../../store/sessionSettingController';
 import { activeFirstRoots } from '../../workspaceContext';
 import type { ChipInputHandle } from '../ChipInput';
@@ -15,6 +25,7 @@ import type { ComposerHostMode } from './composerHostPolicy';
 export interface UseComposerMenusAndHotkeysInput {
   sessionId: string;
   archived: boolean;
+  hostLocked?: boolean;
   hostMode?: ComposerHostMode;
   autoFocusOnMount?: boolean;
   initialCaretOffset?: number | null;
@@ -34,6 +45,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   const {
     sessionId,
     archived,
+    hostLocked = false,
     hostMode = 'chat',
     autoFocusOnMount = true,
     initialCaretOffset = null,
@@ -173,9 +185,19 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   const [slashItems, setSlashItems] = useState<SlashItem[]>([]);
   const [slashActive, setSlashActive] = useState(0);
   const engineCmds = useChatStore((s) => s.ui[sessionId]?.commands);
+  const t = useT();
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashQuery = !goalMode && /^\/[^\s]*$/.test(text) ? text.slice(1) : null;
   const slashOpen = !archived && slashQuery !== null && slashDismissed !== text;
+
+  // @@ 对话引用/委派补全状态（优先级高于单 @ 文件补全；全模式下可用）
+  const [atSessionQuery, setAtSessionQuery] = useState<string | null>(null);
+  const [atSessionItems, setAtSessionItems] = useState<SessionLinkCandidate[]>([]);
+  const [atSessionActive, setAtSessionActive] = useState(0);
+  const [atSessionLoading, setAtSessionLoading] = useState(false);
+  const sessionLinkEnabled = useSessionLinkStore((s) => s.settings.enabled);
+  const defaultReadScope = useSessionLinkStore((s) => s.settings.defaultReadScope);
+  const defaultAwaitReturn = useSessionLinkStore((s) => s.settings.defaultAwaitReturn);
 
   // @ 文件补全状态
   const [atQuery, setAtQuery] = useState<string | null>(null);
@@ -185,11 +207,40 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   const settings = useChatStore((s) => s.settings);
   const workspace = meta?.workspaceId ? settings?.workspaces.find((w) => w.id === meta.workspaceId) : undefined;
   const atRoots = meta?.chatMode === 'work' ? activeFirstRoots(meta, workspace) : [];
-  const atOpen = !archived && !slashOpen && !goalMode && atQuery !== null && atRoots.length > 0;
+  const atSessionOpen = !archived && !hostLocked && !slashOpen && !goalMode && sessionLinkEnabled && atSessionQuery !== null;
+  const atOpen = !archived && !slashOpen && !goalMode && !atSessionOpen && atQuery !== null && atRoots.length > 0;
 
   useEffect(() => {
-    setAtQuery(chipRef.current?.atMentionQuery()?.query ?? null);
+    const slHit = chipRef.current?.atSessionQuery?.()?.query ?? null;
+    setAtSessionQuery(slHit);
+    setAtQuery(slHit === null ? (chipRef.current?.atMentionQuery()?.query ?? null) : null);
   }, [text, goalMode, sessionId]);
+
+  useEffect(() => {
+    if (!atSessionOpen || atSessionQuery === null) {
+      setAtSessionItems([]);
+      setAtSessionLoading(false);
+      return;
+    }
+    let live = true;
+    setAtSessionLoading(true);
+    const delay = atSessionQuery.length > 0 ? 80 : 0;
+    const timer = setTimeout(() => {
+      void window.cyberslots
+        ?.sessionLinkListCandidates?.({ hostSessionId: sessionId, query: atSessionQuery })
+        .then((items) => {
+          if (live) setAtSessionItems(items.slice(0, 24));
+        })
+        .catch(() => live && setAtSessionItems([]))
+        .finally(() => live && setAtSessionLoading(false));
+    }, delay);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [atSessionOpen, atSessionQuery, sessionId]);
+
+  useEffect(() => setAtSessionActive(0), [atSessionQuery]);
 
   useEffect(() => {
     if (!atOpen || atQuery === null) {
@@ -268,11 +319,43 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   useEffect(() => setSlashActive(0), [slashQuery]);
 
   const slashActiveClamped = slashMatches.length ? Math.min(slashActive, slashMatches.length - 1) : 0;
+  const atSessionActiveClamped = atSessionItems.length ? Math.min(atSessionActive, atSessionItems.length - 1) : 0;
   const atActiveClamped = atItems.length ? Math.min(atActive, atItems.length - 1) : 0;
 
   const acceptSlash = (item: SlashItem): void => {
     chipRef.current?.setPlainText(`/${item.name} `);
     setSlashDismissed(null);
+  };
+
+  const acceptAtSession = (candidate: SessionLinkCandidate, mode: SessionLinkMode = 'read'): void => {
+    if (mode === 'dispatch' && candidate.archived) return;
+    const item: SessionLinkDraftItem = {
+      id: createSessionLinkDraftId(candidate.sessionId),
+      targetSessionId: candidate.sessionId,
+      targetTitle: candidate.title,
+      targetEngine: candidate.engine,
+      targetKind: candidate.kind,
+      mode,
+      readScope: defaultReadScope,
+      ...(mode === 'dispatch' ? { awaitReturn: defaultAwaitReturn } : {}),
+      crossWorkspace: candidate.sameWorkspace === false,
+      archived: candidate.archived,
+    };
+    const store = useSessionLinkStore.getState();
+    const prevIds = new Set(store.getDraftLinks(sessionId).map((x) => x.id));
+    if (!store.upsertDraftLink(sessionId, item)) {
+      showToast({
+        message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
+        kind: 'warn',
+      });
+      return;
+    }
+    const nextIds = new Set(store.getDraftLinks(sessionId).map((x) => x.id));
+    chipRef.current?.completeAtMentionSession?.(item);
+    for (const oldId of prevIds) {
+      if (oldId !== item.id && !nextIds.has(oldId)) chipRef.current?.removeSessionLinkChip?.(oldId, true);
+    }
+    setAtSessionQuery(null);
   };
 
   const acceptAt = (node: FsNode): void => {
@@ -285,6 +368,30 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
     if (archived) return;
+    if (atSessionOpen && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const n = atSessionItems.length;
+        if (n > 0) setAtSessionActive((i) => (i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && atSessionItems.length > 0) {
+        const picked = atSessionItems[atSessionActiveClamped]!;
+        if (e.key === 'Tab' && picked.archived) {
+          e.preventDefault();
+          return;
+        }
+        e.preventDefault();
+        acceptAtSession(picked, e.key === 'Tab' ? 'dispatch' : 'read');
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setAtSessionQuery(null);
+        return;
+      }
+    }
     if (atOpen && !e.nativeEvent.isComposing) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -342,6 +449,13 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
     setSlashActive,
     slashActiveClamped,
     acceptSlash,
+    atSessionOpen,
+    atSessionQuery,
+    atSessionItems,
+    setAtSessionActive,
+    atSessionActiveClamped,
+    atSessionLoading,
+    acceptAtSession,
     atOpen,
     atQuery,
     atItems,

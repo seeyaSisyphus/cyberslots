@@ -20,6 +20,7 @@ import { DEFAULT_MAX_REPAIR_ROUNDS, sanitizeRaceMaxRepairRounds } from '@shared/
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
+import { DEFAULT_SESSION_LINK_SETTINGS, sanitizeSessionLinkSettings } from '@shared/sessionLink';
 import { mergeComposerLayout, sanitizeComposerLayout } from '@shared/composerLayout';
 import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
 import { WEB_TAB_LIMIT_DEFAULT, WEB_VIEW_LRU_LIMIT_DEFAULT } from '@shared/webBrowser';
@@ -161,6 +162,7 @@ const DEFAULTS: AppSettings = {
   mcpManager: true,
   skillManager: true,
   xagent: DEFAULT_XAGENT_SETTINGS,
+  sessionLink: DEFAULT_SESSION_LINK_SETTINGS,
   race: {
     enableRacerC: false,
     defaultPreJudgeMode: 'off',
@@ -410,6 +412,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     mcpManager: typeof s.mcpManager === 'boolean' ? s.mcpManager : DEFAULTS.mcpManager,
     skillManager: typeof s.skillManager === 'boolean' ? s.skillManager : DEFAULTS.skillManager,
     xagent: sanitizeXAgentSettings(s.xagent),
+    sessionLink: sanitizeSessionLinkSettings(s.sessionLink),
     race: {
       enableRacerC: s.race?.enableRacerC ?? DEFAULTS.race.enableRacerC,
       defaultPreJudgeMode: s.race?.defaultPreJudgeMode ?? DEFAULTS.race.defaultPreJudgeMode,
@@ -752,6 +755,9 @@ export class SettingsStore {
     if (patch.antigravityWarmup !== undefined) clean.antigravityWarmup = mergeAntigravityWarmupPatch(this.get().antigravityWarmup, patch.antigravityWarmup);
     if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit }, DEFAULTS.shadowGit);
     if (patch.xagent !== undefined) clean.xagent = sanitizeXAgentSettings({ ...this.get().xagent, ...patch.xagent });
+    if (patch.sessionLink !== undefined) {
+      clean.sessionLink = sanitizeSessionLinkSettings({ ...this.get().sessionLink, ...patch.sessionLink });
+    }
     // 硬件告警阈值：与 migrate 共用同一消毒（set 通道同样可能收到越界/非法值）；
     // 非法输入保留用户原值（传 current 作 fallback），不静默重置为默认。
     if (patch.deviceMonitor !== undefined) {

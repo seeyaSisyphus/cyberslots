@@ -26,8 +26,21 @@ import type {
 import type { PermissionMode, SessionCapabilities, SubagentRole, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
 import type { PublicSTTSettings } from '@shared/stt';
 import type { ComposerLayout } from '@shared/composerLayout';
+import type {
+  SessionLinkDraftItem,
+  SessionLinkPromptMeta,
+  SessionLinkSettings,
+  SessionLinkSystemNotice,
+} from '@shared/sessionLink';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
-export type { XAgentSettings, XAgentTaskPublicView };
+export type {
+  XAgentSettings,
+  XAgentTaskPublicView,
+  SessionLinkDraftItem,
+  SessionLinkPromptMeta,
+  SessionLinkSettings,
+  SessionLinkSystemNotice,
+};
 import type {
   AntigravityWarmupAccountStatus,
   AntigravityWarmupChannelConfig,
@@ -487,6 +500,8 @@ export interface PublicSettings {
   composerLayout?: ComposerLayout;
   xagent?: XAgentSettings;
   xagentDispatchVersion?: number;
+  sessionLink?: SessionLinkSettings;
+  sessionLinkProtocolVersion?: number;
 }
 
 export interface RemoteCronTask {

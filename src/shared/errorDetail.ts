@@ -16,7 +16,7 @@
  */
 
 import { maskSensitiveInlineText } from './sensitiveText';
-import { cutText } from './text';
+import { cutText, truncateOneLine } from './text';
 
 /** 原文绝对上限：无论内联与否，落盘/下发都不超过它（防单条消息被错误体灌爆）。 */
 export const ERROR_RAW_HARD_MAX = 20_000;
@@ -296,6 +296,12 @@ function maskPathSecrets(url: string): string {
 /** 对外暴露的原文脱敏（供单测与需要在别处复用的调用方）。 */
 export function redactErrorRaw(raw: string): string {
   return stripUrlSecrets(maskSensitiveInlineText(raw));
+}
+
+/** 面向日志与诊断摘要的统一错误单行脱敏：先脱敏原文，再单行化并安全截断，杜绝原始 Error 泄漏密钥。 */
+export function redactErrorLine(err: unknown, maxChars = 400): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return cutText(truncateOneLine(redactErrorRaw(raw), maxChars), maxChars);
 }
 
 /** 卡面正文上限：只约束展示句，不约束 raw 原文。 */

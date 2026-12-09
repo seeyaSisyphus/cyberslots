@@ -100,6 +100,7 @@ import { createDiagnosisTrigger } from './system/diagnostics';
 import { MainPerfMonitor } from './system/perfMonitor';
 import { disposeManagedRuntime } from './system/managedRuntime';
 import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
+import { redactErrorLine } from '@shared/errorDetail';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { handleIpc } from './util/ipcHandle';
 import { sendToRenderer } from './util/ipcSend';
@@ -108,6 +109,13 @@ import { XAgentTaskStore } from './xagent/XAgentTaskStore';
 import { XAgentService } from './xagent/XAgentService';
 import { AgentsMcpProvider } from './xagent/agentsMcpProvider';
 import { createXAgentCatalogPort, createXAgentSessionPort, createXAgentSettingsPort } from './xagent/sessionPortImpl';
+import { SessionLinkStore } from './sessionLink/SessionLinkStore';
+import { SessionLinkService } from './sessionLink/SessionLinkService';
+import { SessionsMcpProvider } from './sessionLink/sessionsMcpProvider';
+import {
+  createSessionLinkSessionPort,
+  createSessionLinkSettingsPort,
+} from './sessionLink/sessionPortImpl';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
 import { initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
@@ -228,6 +236,8 @@ let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
 let xagent: XAgentService | undefined;
 let agentsProvider: AgentsMcpProvider | undefined;
+let sessionLink: SessionLinkService | undefined;
+let sessionsProvider: SessionsMcpProvider | undefined;
 let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
@@ -1134,6 +1144,39 @@ function startApp(): void {
     sessions.setRaceActiveResolver((sessionId) =>
       raceForUsage.list().some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
     );
+    const sessionLinkStore = new SessionLinkStore(() => join(app.getPath('userData'), 'session-links.json'));
+    const sessionLinkSettings = createSessionLinkSettingsPort(settings);
+    let applicationRef: ReturnType<typeof createApplicationServices> | undefined;
+    sessionLink = new SessionLinkService({
+      sessions: createSessionLinkSessionPort(sessions, () => applicationRef?.sessionDispatch),
+      settings: sessionLinkSettings,
+      store: sessionLinkStore,
+      notify: {
+        onStateChanged: (snapshot) => {
+          domainBus.emit({ type: 'sessionLink.changed', snapshot });
+        },
+      },
+    });
+    sessions.setSessionLinkMaterializer((hostSessionId, links, totalBudget) =>
+      sessionLink!.materializeReadLinks(hostSessionId, links, totalBudget),
+    );
+    domainBus.on('session.deleted', ({ sessionId }) => {
+      sessionLink?.onSessionDeleted(sessionId);
+    });
+    domainBus.on('session.closed', ({ sessionId }) => {
+      sessionLink?.onSessionClosed(sessionId);
+    });
+    domainBus.on('session.metasChanged', () => {
+      sessionLink?.onSessionsMetasChanged();
+    });
+    domainBus.on('session.userTurnDispatched', ({ sessionId }) => {
+      sessionLink?.onSessionActivated(sessionId);
+    });
+    domainBus.on('session.eventsBatch', ({ batch }) => {
+      for (const env of batch) {
+        if (env.sessionId) sessionLink?.onSessionActivated(env.sessionId);
+      }
+    });
     // 应用服务层（唯一实例）：桌面 IPC 与手机 RPC 共用同一份业务实现。必须在
     // sessions/cron/race 就绪后、remote 与 registerIpc 之前创建；两条传输层入口
     // 只消费它，不得各自再 new（否则双端行为会再次分叉）。
@@ -1149,6 +1192,7 @@ function startApp(): void {
       worktree: worktreeService,
       directUsage,
       xagent: { onParentUserTurn: (sid) => xagent?.onParentUserTurn(sid) },
+      sessionLink,
       cronAttachRail: (meta, parentId) => attachCronRail(sessions!, cron!, meta, parentId),
       cronHelpers: {
         actRail: actCronRail,
@@ -1157,6 +1201,8 @@ function startApp(): void {
       },
       trust: trustService,
     });
+    applicationRef = application;
+    void sessionLink.init().catch((err) => log.warn('sessionLink', 'sessionLink init failed', { error: redactErrorLine(err) }));
     const agyRoot = join(app.getPath('userData'), 'antigravity');
     const agyPool = antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath });
     let lastAgyPoolSnap = agyPool.snapshot();
@@ -1338,6 +1384,14 @@ function startApp(): void {
       settings: xagentSettings,
     });
     sessions.registerBuiltinMcpProvider(agentsProvider);
+    if (sessionLink) {
+      sessionsProvider = new SessionsMcpProvider({
+        dir: join(app.getPath('userData'), 'session-link-mcp'),
+        service: sessionLink,
+        settings: createSessionLinkSettingsPort(settings),
+      });
+      sessions.registerBuiltinMcpProvider(sessionsProvider);
+    }
     sessions.registerDerivedSessionsResolver('xagent', (parentSessionId) => xagent?.getDerivedSessionIds(parentSessionId) ?? []);
     sessions.registerDerivedUsageResolver('xagent', (parentSessionId) => xagent?.getDerivedUsageSnapshots(parentSessionId) ?? []);
     sessions.registerDerivedActiveResolver('xagent', (parentSessionId) => xagent?.hasActiveTasksForParent(parentSessionId) ?? false);
@@ -1810,6 +1864,8 @@ function startApp(): void {
       void computer?.stop();
       const agentsStop = agentsProvider?.stop();
       const xagentDispose = xagent?.dispose();
+      const sessionsProviderStop = sessionsProvider?.stop();
+      const sessionLinkStop = sessionLink?.stop();
       webBrowser?.dispose();
       mainPerfMonitor?.stop();
       mainPerfMonitor = undefined;
@@ -1825,6 +1881,8 @@ function startApp(): void {
             markInterrupted,
             agentsStop,
             xagentDispose,
+            sessionsProviderStop,
+            sessionLinkStop,
             sessions!.disposeAll(),
             browser?.stop(),
             computer?.stop(),

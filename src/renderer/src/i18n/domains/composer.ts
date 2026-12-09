@@ -4,6 +4,7 @@
  */
 
 import { composerSettingsEn, composerSettingsZh } from '@shared/i18n/composer';
+import { sessionLinkEn, sessionLinkZh } from '@shared/i18n/sessionLink';
 import { xagentDispatchEn, xagentDispatchZh } from '@shared/i18n/xagentDispatch';
 
 export const zh = {
@@ -51,6 +52,7 @@ export const zh = {
   engineSystemPromptCodex: "以 developer 消息注入（developer_instructions），自动与 MCP 工具提示合并，不影响 AGENTS.md。",
   engineSystemPromptContextSeed: "该引擎无系统提示词注入面：将以首条用户消息方式附带，仅新会话生效（恢复会话不重复）。",
   ...composerSettingsZh,
+  ...sessionLinkZh,
   ...xagentDispatchZh,
 };
 
@@ -99,5 +101,6 @@ export const en: Record<keyof typeof zh, string> = {
   engineSystemPromptCodex: "Injected as a developer message (developer_instructions), auto-merged with the MCP tool notice; AGENTS.md unaffected.",
   engineSystemPromptContextSeed: "This engine has no system-prompt injection surface: it rides the first user message, new sessions only (not repeated on resume).",
   ...composerSettingsEn,
+  ...sessionLinkEn,
   ...xagentDispatchEn,
 };

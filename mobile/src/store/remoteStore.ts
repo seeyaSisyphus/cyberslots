@@ -117,6 +117,7 @@ import {
   applyRacePullSingle,
 } from './raceSnapshotReducer';
 import type { RaceSnapshotCursor } from '@shared/raceSnapshotSync';
+import { bindMobileSessionLinkRpc } from './sessionLinkStore';
 import {
   RpcClient,
   RpcError,
@@ -214,6 +215,8 @@ import {
   finishMobileXAgentDigestSync,
   resetMobileXAgentStore,
 } from './xagentRemoteActions';
+import { reconcileMobileSessionLinkSettings } from './sessionLinkEvents';
+import { useMobileSessionLinkStore } from './sessionLinkStore';
 import { pruneMobileVolatileSessions } from './volatileSessionLru';
 export { MOBILE_VOLATILE_SESSION_LIMIT, pruneMobileVolatileSessions } from './volatileSessionLru';
 
@@ -650,6 +653,7 @@ const messageBodyInflight = new Map<string, Promise<boolean>>();
  *  「启动中/Working…」、busy 卡死连带本机队列派发也被卡死
  *  （2026-08-26 实测：桌面 07:26 已取消收尾，手机 07:46 仍 busy）。 */
 export const client = new RpcClient();
+bindMobileSessionLinkRpc(client);
 
 /** 生效进度快照的乱序防护（模块级，与 store 生命周期同源）。
  *  快照是「整表替换」，一旦它在途期间有实时事件到达，两者就会打架：
@@ -932,6 +936,7 @@ export const useRemoteStore = create<RemoteStore>()(
         resetMobileRuntimeCursors();
         resetAntigravityPoolCache(client.call);
         resetMobileXAgentStore();
+        useMobileSessionLinkStore.getState().resetHostState();
         bumpRaceWindowEpoch();
         bumpArchiveBatchEpoch();
         set({
@@ -989,6 +994,7 @@ export const useRemoteStore = create<RemoteStore>()(
         resetMobileRuntimeCursors();
         resetAntigravityPoolCache(client.call);
         resetMobileXAgentStore();
+        useMobileSessionLinkStore.getState().resetHostState();
         volatileTouchedAt.clear();
         bumpRaceWindowEpoch();
         bumpArchiveBatchEpoch();
@@ -1042,7 +1048,10 @@ export const useRemoteStore = create<RemoteStore>()(
             },
             get(),
           );
-          if (patch) set(patch);
+          if (patch) {
+            set(patch);
+            reconcileMobileSessionLinkSettings(get().settings, { forceHydrate: true });
+          }
           // 归档批量删除的宿主投影：连接抖动 / 回前台 / 退出重进都靠这一拉恢复进度与停止钮。
           void get().refreshArchiveDeleteFlow();
           if (!superseded) {
@@ -1855,7 +1864,10 @@ export const useRemoteStore = create<RemoteStore>()(
           const next = await client.call<PublicSettings>('settings.update', patch);
           // 形状守卫（与 settings.updated 推送路径 :1345 同口径）：回包非 settings
           // 形状时保持现值，勿把 `{}` 写进 settings（下游 settings.stt.* 会静默失效）。
-          if (next && Array.isArray(next.engineOrder)) set({ settings: next });
+          if (next && Array.isArray(next.engineOrder)) {
+            set({ settings: next });
+            reconcileMobileSessionLinkSettings(next);
+          }
         } catch {
           get().showToast(t('settingsSaveFailed'));
           void get().refreshAll('settings-fail'); // 与桌面重新对齐
@@ -2531,6 +2543,7 @@ function ensureClientWiring(): void {
       resetMobileRuntimeCursors();
       resetAntigravityPoolCache(client.call);
       resetMobileXAgentStore();
+      useMobileSessionLinkStore.getState().resetHostState();
       volatileTouchedAt.clear();
       bumpRaceWindowEpoch();
       bumpArchiveBatchEpoch();

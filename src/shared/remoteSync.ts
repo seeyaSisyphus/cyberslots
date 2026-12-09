@@ -8,6 +8,7 @@
 
 export type RemoteSyncLane =
   | 'xagent'
+  | 'sessionLinks'
   | 'approvals'
   | 'crons'
   | 'cronRuns'

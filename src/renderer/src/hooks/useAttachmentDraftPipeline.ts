@@ -24,6 +24,7 @@ import {
 import type { DraftAttachment } from '../store/chatStore';
 import { IMAGE_RE } from '../components/attachments';
 import { TREE_NODE_MIME } from '../components/workspace/FileTree';
+import { isSessionDragTransfer } from '../utils/sessionDrag';
 import { useT } from '../i18n';
 
 export interface ClipboardImageSaveItem {
@@ -316,6 +317,8 @@ export function useAttachmentDraftPipeline({
     (e: DragEvent): void => {
       e.preventDefault();
       if (disabled) return;
+      // 对话节点拖拽（sidebar/mission-card → Composer/Card）由 SessionLink 浮层接管，不进文件附件管线。
+      if (isSessionDragTransfer(e.dataTransfer)) return;
       const rawNode = e.dataTransfer.getData(TREE_NODE_MIME);
       if (rawNode) {
         try {

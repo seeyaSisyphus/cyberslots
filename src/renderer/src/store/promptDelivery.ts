@@ -24,6 +24,7 @@ import {
   type WebDebugCard,
 } from '@shared/types';
 import { isXAgentDispatchUnavailableError, type XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 
 import { translate } from '../i18n';
 import { showToast } from './toastStore';
@@ -45,7 +46,7 @@ export interface PromptDeliveryState {
 }
 
 export type EnqueueExtra = Partial<
-  Pick<QueuedMessage, 'id' | 'source' | 'cronTaskName' | 'goal' | 'xagentDispatch' | 'webDebugCard'>
+  Pick<QueuedMessage, 'id' | 'source' | 'cronTaskName' | 'goal' | 'xagentDispatch' | 'sessionLinks' | 'webDebugCard'>
 > & {
   /** 空闲且被停止/错误闩锁扣留时，允许主进程解除闩锁并按 FIFO 派发既有队首。 */
   resumeHeldQueue?: boolean;
@@ -62,6 +63,7 @@ export interface PromptDeliveryStore extends PromptDeliveryState {
     origin?: PromptOrigin,
     ack?: 'dispatch',
     xagentDispatch?: XAgentDispatchSpec,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<void>;
   enqueueTo(
     sessionId: string,
@@ -83,6 +85,7 @@ export interface DeliverPromptOptions {
   origin?: PromptOrigin;
   ack?: 'dispatch';
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
   /** 排队提示文案；省略则使用通用 `queueAddedToast`，传 `false` 显式静音。 */
   queuedMessage?: string | false;
   /** 已归档阻止提示文案；省略则使用通用 `inputArchived`，传 `false` 显式静音。 */
@@ -145,13 +148,15 @@ export async function deliverOrQueuePromptImpl(
   const attachments = opts.attachments?.length ? opts.attachments : undefined;
   const selections = opts.selections?.length ? opts.selections : undefined;
   const automated = isAutomatedPromptOrigin(origin);
+  const sessionLinks = opts.sessionLinks?.length ? opts.sessionLinks : undefined;
   const enqueuePrompt = async (resumeHeldQueue: boolean): Promise<DeliverPromptOutcome> => {
     const extra: EnqueueExtra | undefined =
-      opts.webDebugCard || opts.xagentDispatch || automated || resumeHeldQueue
+      opts.webDebugCard || opts.xagentDispatch || sessionLinks || automated || resumeHeldQueue
         ? {
             ...(automated ? { source: (origin === 'cron' ? 'cron' : 'auto') as QueuedMessage['source'] } : {}),
             ...(opts.webDebugCard ? { webDebugCard: opts.webDebugCard } : {}),
             ...(opts.xagentDispatch ? { xagentDispatch: opts.xagentDispatch } : {}),
+            ...(sessionLinks ? { sessionLinks } : {}),
             ...(resumeHeldQueue ? { resumeHeldQueue: true } : {}),
           }
         : undefined;
@@ -189,6 +194,7 @@ export async function deliverOrQueuePromptImpl(
       opts.origin,
       opts.ack ?? 'dispatch',
       opts.xagentDispatch,
+      sessionLinks,
     );
     return 'sent';
   } catch (err) {

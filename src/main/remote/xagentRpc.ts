@@ -26,6 +26,7 @@ export interface XAgentRemotePort {
 export interface XAgentRpcContext {
   xagent?: XAgentRemotePort;
   requireSession: (sessionId: unknown) => SessionMeta;
+  onComposerPresence?: (sessionId: string, active: boolean) => void;
 }
 
 const MAX_TASK_ID_CHARS = 128;
@@ -169,6 +170,7 @@ export async function dispatchXAgentRpc(
         throw new RemoteError(-32602, 'invalid_params: active');
       }
       ctx.xagent?.setComposerPresence(meta.id, params.active);
+      ctx.onComposerPresence?.(meta.id, params.active);
       return { ok: true };
     }
     default:

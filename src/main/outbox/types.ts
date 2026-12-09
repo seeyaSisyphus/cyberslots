@@ -1,4 +1,5 @@
 import type { ChatSelection, QueuedMessage, WebDebugCard } from '@shared/types';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 export const MAX_OUTBOX_PER_SESSION = 200;
@@ -14,6 +15,8 @@ export interface OutboxEnqueueInput {
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
+  sessionLink?: SessionLinkPromptMeta;
   source?: QueuedMessage['source'];
   unattendedAuto?: boolean;
   goal?: boolean;

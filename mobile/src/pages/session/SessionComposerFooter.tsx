@@ -62,6 +62,9 @@ import {
 import { MobileSelect } from '../../components/SelectSheet';
 import { ContextRing, ModelEffortPicker, TowerSwitch } from '../../components/SessionToolbar';
 import { SlashSheet } from '../../components/SlashSheet';
+import { AtSessionSheet } from '../../components/AtSessionSheet';
+import { SessionLinkDraftRow } from '../../components/SessionLinkDraftRow';
+import type { SessionLinkCandidate, SessionLinkDraftItem, SessionLinkMode } from '@shared/sessionLink';
 import { Ic } from '../../components/TurnParts';
 import { VoiceInputOverlay } from '../../components/VoiceInputOverlay';
 import { XAgentTriggerMenuItem, XAgentQuickButton } from '../../components/XAgentTriggerMenuItem';
@@ -130,6 +133,12 @@ export interface SessionComposerFooterProps {
   slashQuery: string | null;
   onAcceptSlash: (name: string) => void;
   onDismissSlash: () => void;
+  atSessionQuery?: string | null;
+  onPickAtSession?: (candidate: SessionLinkCandidate, mode: SessionLinkMode) => void;
+  onDismissAtSession?: () => void;
+  sessionLinks?: readonly SessionLinkDraftItem[];
+  onEditSessionLink?: (item: SessionLinkDraftItem) => void;
+  onRemoveSessionLink?: (linkId: string) => void;
   sttEnabled: boolean;
   sttActive: boolean;
   sttReady: boolean;
@@ -432,6 +441,12 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     slashQuery,
     onAcceptSlash,
     onDismissSlash,
+    atSessionQuery = null,
+    onPickAtSession,
+    onDismissAtSession,
+    sessionLinks = [],
+    onEditSessionLink,
+    onRemoveSessionLink,
     sttEnabled,
     sttActive,
     sttReady,
@@ -576,6 +591,15 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                 onIndexChange={setPreviewIndex}
                 onClose={() => setPreviewIndex(null)}
               />
+              {atSessionQuery !== null && onPickAtSession && onDismissAtSession && (
+                <AtSessionSheet
+                  sessionId={sessionId}
+                  query={atSessionQuery}
+                  inside={showExpandedInput}
+                  onPick={onPickAtSession}
+                  onDismiss={onDismissAtSession}
+                />
+              )}
               {slashOpen && (
                 <SlashSheet
                   sessionId={sessionId}
@@ -637,6 +661,14 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               addLabel={t('xagentAddTarget')}
               removeLabel={t('xagentRemoveTarget')}
               hasAttachmentsAbove={hasAttachmentRows}
+            />
+          )}
+          {sessionLinks.length > 0 && onEditSessionLink && onRemoveSessionLink && (
+            <SessionLinkDraftRow
+              items={sessionLinks}
+              onEdit={onEditSessionLink}
+              onRemove={onRemoveSessionLink}
+              hasAttachmentsAbove={hasAttachmentRows || xagentChips.length > 0}
             />
           )}
           {hostRaceLock?.locked && hostRaceLocked && onUnlockRaceHost && (

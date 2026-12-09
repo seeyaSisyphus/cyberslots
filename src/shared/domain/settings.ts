@@ -2,6 +2,7 @@
 
 import type { RaceAdoptStrategy, RaceMaxRepairRounds, RacePreJudgeMode } from '../race';
 import type { STTSettings } from '../stt';
+import type { SessionLinkSettings } from '../sessionLink';
 import type { WebBrowserSettings } from '../webBrowser';
 import type { XAgentSettings } from '../xagent';
 import type { EngineId, PartialEngineMap, SubagentRole, McpEngineFlags, SkillTargetId, SkillEngineFlags, EngineDefaults } from './engine';
@@ -442,6 +443,8 @@ export interface AppSettings {
   stt?: STTSettings;
   /** 跨引擎子代理（cyberslots-agents MCP）开关、Auto-Return 与超时设置。 */
   xagent?: XAgentSettings;
+  /** 对话间互读与委派（SessionLink / cyberslots-sessions MCP）开关与环路保护配额。 */
+  sessionLink?: SessionLinkSettings;
 }
 
 /** 已配对设备的对外视图（设置页/状态推送；永不携带 tokenHash）。 */

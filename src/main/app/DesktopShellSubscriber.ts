@@ -120,6 +120,9 @@ export function attachDesktopShellSubscriber(
     bus.on('xagent.askReady', ({ parentSessionId, tasks }) => {
       port.send(IPC.xagentAskReturnReady, { parentSessionId, tasks });
     }),
+    bus.on('sessionLink.changed', ({ snapshot }) => {
+      port.send(IPC.sessionLinkChanged, snapshot);
+    }),
     bus.on('antigravity.warmupUpdated', ({ status }) => {
       port.send(IPC.antigravityWarmupUpdated, status);
     }),

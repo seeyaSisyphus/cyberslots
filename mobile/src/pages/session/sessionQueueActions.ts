@@ -7,8 +7,11 @@ import {
   parseRaceArtifactRefPath,
   type SelectionChipLabelT,
 } from '@shared/selectionChips';
+import { sanitizeSessionLinkDraftItems, type SessionLinkDraftItem } from '@shared/sessionLink';
+import { stripSessionLinkMarkers } from '@shared/sessionLinkChips';
 import type { RaceArtifactSelection, SteerCancelResult } from '@shared/types';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
+import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
 import { canMobileSessionTriggerXAgent } from './xagentMobileCapability';
 
 import { restoreQueuedDocuments } from '../../hooks/useDocumentDrafts';
@@ -113,6 +116,7 @@ export interface SessionQueueActionsHost {
     docs?: RemoteUserAttachment[],
     selections?: RaceArtifactSelection[],
     xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec,
+    sessionLinks?: SessionLinkDraftItem[],
   ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
 }
 
@@ -132,10 +136,14 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
   if ((head.documentCount ?? 0) > 0 && !head.documentDatas?.length) {
     const restored = extractFileChips(head.text, head.fileAttachments ?? []);
     const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
-    host.setInput(restoredSels.text);
+    const cleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
+    host.setInput(cleanText);
     if (restored.chips.length) host.setDraftFiles(sessionId, restored.chips);
     if (restoredSels.selections.length) host.setDraftSelections?.(sessionId, restoredSels.selections);
     useRemoteStore.getState().setDraftXAgent(sessionId, withoutXAgentDispatchId(head.xagentDispatch));
+    useMobileSessionLinkStore
+      .getState()
+      .setDraftLinks(sessionId, head.goal ? undefined : sanitizeSessionLinkDraftItems(head.sessionLinks));
     if (head.imageDatas?.length) {
       host.setImages(
         head.imageDatas.map((im) => ({
@@ -188,16 +196,17 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
     host.clearLocalDispatchInFlight(head.id);
     const attempt = head.goal
       ? resendGoal()
-      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined, head.xagentDispatch);
+      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined, head.xagentDispatch, head.sessionLinks);
     void attempt.then((r) => {
       if (r.ok) return;
       const attempts = host.localRetryRef.current.get(head.id)?.attempts ?? 0;
       if (r.code === 4003 || r.code === -32602) {
         const restored = extractFileChips(head.text, head.fileAttachments ?? []);
         const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
+        const cleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
         const st = useRemoteStore.getState();
         if (host.activeSessionIdRef.current === reqSessionId) {
-          host.setInput(restoredSels.text);
+          host.setInput(cleanText);
           if (restored.chips.length) host.setDraftFiles(reqSessionId, restored.chips);
           if (restoredSels.selections.length) host.setDraftSelections?.(reqSessionId, restoredSels.selections);
           if (head.imageDatas?.length) {
@@ -211,7 +220,7 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
           }
           if (head.documentDatas?.length) host.setDocs(draftDocumentsFromPayload(head.documentDatas));
         } else {
-          st.setDraft(reqSessionId, restoredSels.text);
+          st.setDraft(reqSessionId, cleanText);
           if (restored.chips.length) host.setDraftFiles(reqSessionId, restored.chips);
           if (restoredSels.selections.length) st.setDraftSelections(reqSessionId, restoredSels.selections);
           if (head.imageDatas?.length) {
@@ -226,6 +235,7 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
           }
         }
         st.setDraftXAgent(reqSessionId, head.goal ? undefined : withoutXAgentDispatchId(head.xagentDispatch));
+        useMobileSessionLinkStore.getState().setDraftLinks(reqSessionId, head.goal ? undefined : head.sessionLinks);
         host.showToast(r.code === 4003 ? host.t('closedDraftRestored') : host.t('attachmentResendBlocked'));
         return;
       }
@@ -281,10 +291,12 @@ export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMes
   const restored = extractFileChips(q.text, fileRefs);
   const raceSels = resolveQueueRaceSelections(q);
   const restoredSels = extractSelections(restored.text, raceSels, host.selLabelT);
-  host.setInput(restoredSels.text);
+  const cleanText = stripSessionLinkMarkers(restoredSels.text).trimStart();
+  host.setInput(cleanText);
   host.setDraftFiles(sessionId, restored.chips);
   host.setDraftSelections?.(sessionId, restoredSels.selections);
   useRemoteStore.getState().setDraftXAgent(sessionId, q.goal ? undefined : withoutXAgentDispatchId(q.xagentDispatch));
+  useMobileSessionLinkStore.getState().setDraftLinks(sessionId, q.goal ? undefined : sanitizeSessionLinkDraftItems(q.sessionLinks));
   if (q.goal) host.setXagentOpen(false);
   host.setGoalMode(!!q.goal && host.goalCapable);
   if (fileRefs.length > restored.chips.length) host.showToast(host.t('documentsQueuedOnDesktop'));
@@ -365,7 +377,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     const fileRefs = workspaceFileRefs(q.fileAttachments);
     const r = await client.call<RemoteSteerQueuedResult>(
       'session.steerQueued',
-      { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}), ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}) },
+      { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}), ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}), ...(q.sessionLinks?.length ? { sessionLinks: q.sessionLinks } : {}) },
       120_000,
     );
     if (r?.steered) {

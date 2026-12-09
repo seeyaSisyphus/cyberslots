@@ -9,7 +9,20 @@ import {
   selectionChipLabeler,
   toRemoteSelectionRefs,
 } from '@shared/selectionChips';
+import {
+  MAX_SESSION_LINK_DRAFT_ITEMS,
+  buildSessionLinkSubmitFingerprint,
+  deriveSessionLinkExecutionPlan,
+  shouldRotateSessionLinkNonce,
+  type SessionLinkDispatchAck,
+  type SessionLinkDraftItem,
+} from '@shared/sessionLink';
+import {
+  buildImplicitSessionLinkPrompt,
+  stripSessionLinkMarkers,
+} from '@shared/sessionLinkChips';
 import type { RaceArtifactSelection } from '@shared/types';
+import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
 import { useT } from '../../i18n';
 import { RpcError } from '../../rpc/client';
 import type {
@@ -97,6 +110,7 @@ export interface UseSessionSendAndQueueParams {
   dispatchedIdsRef: MutableRefObject<Set<string>>;
   steerBridgeSkipRef: MutableRefObject<Set<string>>;
   queue: QueuedMessage[] | undefined;
+  effort?: string;
 }
 
 export interface UseSessionSendAndQueueResult {
@@ -121,6 +135,7 @@ export interface UseSessionSendAndQueueResult {
     docs?: RemoteUserAttachment[],
     selections?: RaceArtifactSelection[],
     xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec,
+    sessionLinks?: SessionLinkDraftItem[],
   ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
   send: (explicitText?: string) => Promise<void>;
   refreshQueuedSnapshot: () => Promise<void>;
@@ -174,6 +189,7 @@ export function useSessionSendAndQueue({
   dispatchedIdsRef,
   steerBridgeSkipRef,
   queue,
+  effort,
 }: UseSessionSendAndQueueParams): UseSessionSendAndQueueResult {
   const t = useT();
   const connState = useRemoteStore((s) => s.connState);
@@ -186,6 +202,7 @@ export function useSessionSendAndQueue({
   const applyQueuedSnapshot = useRemoteStore((s) => s.applyQueuedSnapshot);
   const xagentDispatch = useRemoteStore((s) => s.draftXAgent[sessionId]);
   const setDraftXAgent = useRemoteStore((s) => s.setDraftXAgent);
+  const draftSessionLinks = useMobileSessionLinkStore((s) => s.drafts[sessionId]);
   const settings = useRemoteStore((s) => s.settings);
   const canTriggerXAgentNow = canMobileSessionTriggerXAgent(session, settings);
 
@@ -198,8 +215,12 @@ export function useSessionSendAndQueue({
   const localRetryRef = useRef(new Map<string, { attempts: number; nextAt: number }>());
   /** 用户主动删除的队列项 id：防止已删除项在在途 RPC 失败回包时被 resurrect 回队列。 */
   const deletedQueueIdsRef = useRef(new Set<string>());
+  /** 跨对话派发意图幂等 nonce（按 sessionId + 草稿指纹缓存，失败/超时回填重试复用同一 nonce，成功后清除）。 */
+  const pendingLinkNonceRef = useRef(new Map<string, { fingerprint: string; nonce: string }>());
   const activeSessionIdRef = useRef(sessionId);
   activeSessionIdRef.current = sessionId;
+  const liveDraftRef = useRef({ input, images, fileChips, docPayload, selectionChips, xagentDispatch });
+  liveDraftRef.current = { input, images, fileChips, docPayload, selectionChips, xagentDispatch };
   const lang: 'zh' | 'en' = isZh ? 'zh' : 'en';
   const selLabelT = selectionChipLabeler(lang);
 
@@ -214,11 +235,73 @@ export function useSessionSendAndQueue({
     sels?: RaceArtifactSelection[],
     spec?: import('@shared/xagentDispatch').XAgentDispatchSpec,
     goal = false,
+    links?: SessionLinkDraftItem[],
   ): void => {
-    restoreDrafts(stripSelMarkers(msgText, sels), imgs, files, docList, sels);
+    const cleanText = stripSessionLinkMarkers(stripSelMarkers(msgText, sels)).trimStart();
+    restoreDrafts(cleanText, imgs, files, docList, sels);
     setGoalMode(goal && goalCapable);
     if (goal) setXagentOpen(false);
     setDraftXAgent(sessionId, goal ? undefined : withoutXAgentDispatchId(spec));
+    useMobileSessionLinkStore.getState().setDraftLinks(sessionId, goal ? undefined : links);
+  };
+
+  /** RPC 在途期间用户继续输入/加附件/加链接时，失败回填做无损合并而非用旧快照覆盖在途编辑。 */
+  const restoreFailedLinkDraft = (
+    submittedRawText: string,
+    submittedImgs: DraftImage[],
+    submittedFiles: DraftFileRef[],
+    submittedDocs: RemoteUserAttachment[],
+    submittedSels: RaceArtifactSelection[],
+    submittedLinks: SessionLinkDraftItem[],
+  ): void => {
+    const live = liveDraftRef.current;
+    const liveLinks = useMobileSessionLinkStore.getState().getDraftLinks(sessionId);
+    const liveXAgent = useRemoteStore.getState().draftXAgent[sessionId];
+    const hasInFlightEdits = Boolean(
+      live.input.trim() ||
+        live.images.length > 0 ||
+        live.fileChips.length > 0 ||
+        live.docPayload.length > 0 ||
+        live.selectionChips.length > 0 ||
+        liveLinks.length > 0 ||
+        liveXAgent?.targets?.length,
+    );
+    if (!hasInFlightEdits) {
+      restoreDraftClean(submittedRawText, submittedImgs, submittedFiles, submittedDocs, submittedSels, live.xagentDispatch, false, submittedLinks);
+      return;
+    }
+    const cleanFailed = stripSessionLinkMarkers(stripSelMarkers(submittedRawText, submittedSels)).trim();
+    const mergedText = [cleanFailed, live.input].filter((s) => s.trim().length > 0).join('\n');
+    const seenImg = new Set(submittedImgs.map((x) => x.previewUrl));
+    const mergedImgs = [...submittedImgs, ...live.images.filter((x) => !seenImg.has(x.previewUrl))];
+    const seenFile = new Set(submittedFiles.map((x) => x.path));
+    const mergedFiles = [...submittedFiles, ...live.fileChips.filter((x) => !seenFile.has(x.path))];
+    const seenDoc = new Set(
+      submittedDocs.map((x) => `${x.name ?? ''}:${x.mime}:${x.dataBase64.length}:${x.dataBase64.slice(0, 24)}`),
+    );
+    const mergedDocs = [
+      ...submittedDocs,
+      ...live.docPayload.filter(
+        (x) => !seenDoc.has(`${x.name ?? ''}:${x.mime}:${x.dataBase64.length}:${x.dataBase64.slice(0, 24)}`),
+      ),
+    ];
+    const seenSel = new Set(submittedSels.map((x) => x.id));
+    const mergedSels = [...submittedSels, ...live.selectionChips.filter((x) => !seenSel.has(x.id))];
+    const seenLink = new Set(submittedLinks.map((x) => x.id));
+    const mergedLinks = [...submittedLinks, ...liveLinks.filter((x) => !seenLink.has(x.id))].slice(
+      0,
+      MAX_SESSION_LINK_DRAFT_ITEMS,
+    );
+    restoreDraftClean(
+      mergedText,
+      mergedImgs,
+      mergedFiles,
+      mergedDocs,
+      mergedSels,
+      liveXAgent ?? live.xagentDispatch,
+      false,
+      mergedLinks,
+    );
   };
 
   /** 桌面权威队列补拉（按显式 targetSessionId）：远端操作失败或 4005 兜底失败时重新对齐，不靠乐观残留硬撑。 */
@@ -279,6 +362,7 @@ export function useSessionSendAndQueue({
     docsArg?: RemoteUserAttachment[],
     selectionsArg?: RaceArtifactSelection[],
     xagentDispatchArg?: import('@shared/xagentDispatch').XAgentDispatchSpec,
+    sessionLinksArg?: SessionLinkDraftItem[],
   ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
     if (xagentDispatchArg) {
@@ -332,6 +416,7 @@ export function useSessionSendAndQueue({
           fileAttachments: files,
           ...(selRefs ? { selections: selRefs } : {}),
           ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
+          ...(sessionLinksArg?.length ? { sessionLinks: sessionLinksArg } : {}),
         },
       ]);
       if (previewsList?.length) setPreviews((pv) => ({ ...pv, [localId]: previewsList }));
@@ -348,6 +433,7 @@ export function useSessionSendAndQueue({
           ...(files ? { fileAttachments: files } : {}),
           ...(sels ? { selections: sels } : {}),
           ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
+          ...(sessionLinksArg?.length ? { sessionLinks: sessionLinksArg } : {}),
         },
         sendTimeoutMs(attachments, 15_000, text),
       );
@@ -375,6 +461,7 @@ export function useSessionSendAndQueue({
             fileAttachments: files,
             ...(selRefs ? { selections: selRefs } : {}),
             ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
+            ...(sessionLinksArg?.length ? { sessionLinks: sessionLinksArg } : {}),
           },
         ]);
         if (previewsList?.length) setPreviews((pv) => ({ ...pv, [expectId]: previewsList }));
@@ -424,6 +511,7 @@ export function useSessionSendAndQueue({
     docsArg?: RemoteUserAttachment[],
     selectionsArg?: RaceArtifactSelection[],
     xagentDispatchArg?: import('@shared/xagentDispatch').XAgentDispatchSpec,
+    sessionLinksArg?: SessionLinkDraftItem[],
   ): boolean => {
     const sels = selectionsArg?.length ? selectionsArg : undefined;
     const selRefs = toRemoteSelectionRefs(sels, lang);
@@ -442,6 +530,7 @@ export function useSessionSendAndQueue({
       fallbackForClientId: fallback?.fallbackForClientId,
       goal: goal || undefined,
       ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
+      ...(sessionLinksArg?.length ? { sessionLinks: sessionLinksArg } : {}),
     };
     const ok = enqueueTo(sessionId, item);
     if (ok) {
@@ -535,10 +624,15 @@ export function useSessionSendAndQueue({
   };
 
   /** 空闲直发路径：撞忙（4009 竞态）→ 本机排队；断连或超时 → 带原 nonce 入本机兜底队列。 */
-  const sendDirect = async (text: string, opts?: { quiet?: boolean }): Promise<void> => {
+  const sendDirect = async (
+    text: string,
+    opts?: { quiet?: boolean },
+    linksArg?: SessionLinkDraftItem[],
+  ): Promise<void> => {
     const imgs = images;
     const files = fileChips;
     const sels = selectionChips;
+    const activeLinks = linksArg !== undefined ? (linksArg.length ? linksArg : undefined) : draftSessionLinks?.length ? draftSessionLinks : undefined;
     clearDrafts();
     const r = await doSend(
       text,
@@ -551,16 +645,17 @@ export function useSessionSendAndQueue({
       docPayload.length ? docPayload : undefined,
       sels.length ? sels : undefined,
       xagentDispatch,
+      activeLinks,
     );
     if (!r.ok) {
       if (r.code === 4009) {
-        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload, sels, xagentDispatch)) showToast(t('queuedBusy'));
-        else restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch);
+        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload, sels, xagentDispatch, activeLinks)) showToast(t('queuedBusy'));
+        else restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, false, activeLinks);
       } else if (r.code === -32000 || r.code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload, sels, xagentDispatch)) showToast(t('queuedUnstable'));
-        else restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch);
+        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload, sels, xagentDispatch, activeLinks)) showToast(t('queuedUnstable'));
+        else restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, false, activeLinks);
       } else {
-        restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch);
+        restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, false, activeLinks);
       }
     }
   };
@@ -571,7 +666,15 @@ export function useSessionSendAndQueue({
     if (isVoiceBusy()) {
       text = completeVoiceFinish(explicitText !== undefined ? explicitText : input).trim();
     }
-    if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0 && fileChips.length === 0 && docs.length === 0 && selectionChips.length === 0) || !session || sending || enqueuing) {
+    const activeLinks = explicitText === undefined ? (draftSessionLinks ?? []) : [];
+    if (
+      !tailLoaded ||
+      !tailLoadedRef.current ||
+      (!text && images.length === 0 && fileChips.length === 0 && docs.length === 0 && selectionChips.length === 0 && activeLinks.length === 0) ||
+      !session ||
+      sending ||
+      enqueuing
+    ) {
       return;
     }
     const draftIssue = imageDraftIssue(images, session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
@@ -587,22 +690,102 @@ export function useSessionSendAndQueue({
     if (!ensureDocsSendable()) return;
     if (blockOnAttachmentTotal(images, docPayload, showToast)) return;
     const asGoal = goalMode;
+    if (asGoal && activeLinks.length > 0) {
+      showToast(t('sessionLinkGoalConflictToast'));
+      return;
+    }
     if (asGoal && !text && selectionChips.length === 0) {
       showToast(t('goalNeedsText'));
       return;
     }
-    const asSwarm = !asGoal && !!swarmMode;
+    const rawText = text;
+    const linkPlan = !asGoal && activeLinks.length > 0 ? deriveSessionLinkExecutionPlan(activeLinks) : null;
+    if (linkPlan?.hasDispatch && (linkPlan.rejectedDispatch || !linkPlan.dispatchTarget)) {
+      showToast(t('sessionLinkDispatchFailedToast', { reason: t('failed') }));
+      return;
+    }
+    const readLinksArg = !asGoal && activeLinks.length > 0 && !linkPlan?.hasDispatch ? [...activeLinks] : undefined;
+    const asSwarm = !asGoal && !linkPlan?.hasDispatch && !!swarmMode;
     const sels = explicitText === undefined ? selectionChips : [];
     const selRefs = toRemoteSelectionRefs(sels, lang);
     if (explicitText === undefined && fileChips.length > 0) text = composeWithFileChips(text, fileChips);
     if (explicitText === undefined && sels.length > 0) text = composeWithSelections(text, sels, selLabelT);
+    if (!asGoal && activeLinks.length > 0 && !text.trim()) {
+      text = buildImplicitSessionLinkPrompt(text, activeLinks, lang);
+    }
     if (asSwarm) text = applySwarmSlashPrefix(text);
     if (asGoal) setGoalMode(false);
     if (asSwarm) setSwarmMode?.(false);
     haptics.impact('light');
+    if (linkPlan?.hasDispatch && linkPlan.dispatchTarget) {
+      if (connState !== 'ready') {
+        showToast(t('sendFailed'));
+        return;
+      }
+      const imgs = images;
+      const files = fileChips;
+      const atts = mergeAttachmentPayload(imgs, docPayload);
+      const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
+      const linksSnapshot = [...activeLinks];
+      const dispatchTitle = linkPlan.dispatchTarget.targetTitle || linkPlan.dispatchTarget.targetSessionId;
+      const effectiveEffort =
+        effort ??
+        useRemoteStore.getState().sessions.find((s) => s.id === linkPlan.dispatchTarget!.targetSessionId)?.effort;
+      const fingerprint = buildSessionLinkSubmitFingerprint({
+        text,
+        links: linksSnapshot,
+        attachmentPaths: [
+          ...(atts?.map((a) => `${a.name ?? ''}:${a.mime}:${a.dataBase64}`) ?? []),
+          ...(fileAtts ?? []),
+        ],
+        selectionKeys: sels.map((s) => s.id),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+      });
+      const cachedNonce = pendingLinkNonceRef.current.get(sessionId);
+      const clientNonce =
+        cachedNonce && cachedNonce.fingerprint === fingerprint ? cachedNonce.nonce : crypto.randomUUID();
+      pendingLinkNonceRef.current.set(sessionId, { fingerprint, nonce: clientNonce });
+      clearDrafts();
+      useMobileSessionLinkStore.getState().clearDraftLinks(sessionId);
+      setSending(true);
+      try {
+        const ack = await client.call<SessionLinkDispatchAck>(
+          'sessionLink.submit',
+          {
+            hostSessionId: sessionId,
+            text,
+            links: linksSnapshot,
+            ...(atts ? { attachments: atts } : {}),
+            ...(fileAtts ? { fileAttachments: fileAtts } : {}),
+            ...(sels.length ? { selections: sels } : {}),
+            ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+            clientNonce,
+          },
+          sendTimeoutMs(atts, 20_000, text),
+        );
+        if (ack?.ok) {
+          pendingLinkNonceRef.current.delete(sessionId);
+          showToast(t('sessionLinkDispatchSucceeded', { title: dispatchTitle }));
+        } else {
+          if (shouldRotateSessionLinkNonce(ack)) {
+            pendingLinkNonceRef.current.delete(sessionId);
+          }
+          restoreFailedLinkDraft(rawText, imgs, files, docPayload, sels, linksSnapshot);
+          const reason = ack?.error || ack?.blockedReason || t('sendFailed');
+          showToast(t('sessionLinkDispatchFailedToast', { reason }));
+        }
+      } catch (err) {
+        restoreFailedLinkDraft(rawText, imgs, files, docPayload, sels, linksSnapshot);
+        const reason = err instanceof RpcError && err.message ? err.message : t('sendFailed');
+        showToast(t('sessionLinkDispatchFailedToast', { reason }));
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
     if (connState !== 'ready') {
       const xagentBlocked = !!xagentDispatch && !canTriggerXAgentNow;
-      if (!enqueueLocal(text, images, undefined, asGoal, fileChips, docPayload, sels, asGoal ? undefined : xagentDispatch)) return;
+      if (!enqueueLocal(text, images, undefined, asGoal, fileChips, docPayload, sels, asGoal ? undefined : xagentDispatch, readLinksArg)) return;
       clearDrafts();
       if (!xagentBlocked || useRemoteStore.getState().settings === null) showToast(t('queuedLocal'));
       return;
@@ -614,7 +797,7 @@ export function useSessionSendAndQueue({
       const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
       const queuedXAgentDispatch = asGoal ? undefined : xagentDispatch;
       if (queuedXAgentDispatch && !canTriggerXAgentNow) {
-        if (enqueueLocal(text, imgs, undefined, false, files, docPayload, sels, queuedXAgentDispatch)) {
+        if (enqueueLocal(text, imgs, undefined, false, files, docPayload, sels, queuedXAgentDispatch, readLinksArg)) {
           clearDrafts();
           if (useRemoteStore.getState().settings === null) showToast(t('queuedLocal'));
         }
@@ -634,6 +817,7 @@ export function useSessionSendAndQueue({
         ...(sels.length ? { localSelections: sels } : {}),
         goal: asGoal || undefined,
         ...(queuedXAgentDispatch ? { xagentDispatch: queuedXAgentDispatch } : {}),
+        ...(readLinksArg ? { sessionLinks: readLinksArg } : {}),
         synced: true,
       });
       if (!enqueued) return;
@@ -652,6 +836,7 @@ export function useSessionSendAndQueue({
             ...(sels.length ? { selections: sels } : {}),
             ...(asGoal ? { goal: true } : {}),
             ...(queuedXAgentDispatch ? { xagentDispatch: queuedXAgentDispatch } : {}),
+            ...(readLinksArg ? { sessionLinks: readLinksArg } : {}),
           },
           sendTimeoutMs(atts, 20_000, text),
         );
@@ -660,21 +845,21 @@ export function useSessionSendAndQueue({
         removeQueued(sessionId, clientId);
         const code = err instanceof RpcError ? err.code : undefined;
         if (code === 4012) {
-          restoreDraftClean(text, imgs, files, docPayload, sels, queuedXAgentDispatch);
+          restoreDraftClean(text, imgs, files, docPayload, sels, queuedXAgentDispatch, false, readLinksArg);
           showToast(t('xagentUnavailable'));
         } else if (code === 4005) {
           if (asGoal) void sendGoal(text);
-          else void sendDirect(text, { quiet: true });
+          else void sendDirect(text, { quiet: true }, readLinksArg);
         } else if (code === 4003) {
-          restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal);
+          restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal, readLinksArg);
           showToast(t('sessionClosed'));
         } else if (code === 4009) {
-          restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal);
+          restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal, readLinksArg);
           showToast(t('revertingRetry'));
         } else {
           const uncertain = code === -32000 || code === undefined;
-          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files, docPayload, sels, asGoal ? undefined : xagentDispatch)) {
-            restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal);
+          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files, docPayload, sels, asGoal ? undefined : xagentDispatch, readLinksArg)) {
+            restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal, readLinksArg);
           } else {
             showToast(t('queuedLocalAutoSend'));
           }
@@ -688,7 +873,7 @@ export function useSessionSendAndQueue({
       void sendGoal(text);
       return;
     }
-    void sendDirect(text);
+    void sendDirect(text, undefined, readLinksArg);
   };
 
   const stillQueued = (id: string): boolean =>

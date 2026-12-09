@@ -128,6 +128,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const prev = existingIdx >= 0 ? messages[existingIdx]! : undefined;
       const raceResult = event.raceResult ?? (prev?.kind === 'user' ? prev.raceResult : undefined);
       const xagentDispatch = event.xagentDispatch ?? (prev?.kind === 'user' ? prev.xagentDispatch : undefined);
+      const sessionLinks = event.sessionLinks ?? (prev?.kind === 'user' ? prev.sessionLinks : undefined);
+      const sessionLink = event.sessionLink ?? (prev?.kind === 'user' ? prev.sessionLink : undefined);
       const webDebugCard = event.webDebugCard ?? (prev?.kind === 'user' ? prev.webDebugCard : undefined);
       const echo: UnifiedMessage = prev?.kind === 'user'
         ? {
@@ -139,6 +141,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             ...(webDebugCard ? { webDebugCard } : {}),
             ...(raceResult ? { raceResult } : {}),
             ...(xagentDispatch ? { xagentDispatch } : {}),
+            ...(sessionLinks?.length ? { sessionLinks } : {}),
+            ...(sessionLink ? { sessionLink } : {}),
             sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
           }
         : {
@@ -151,6 +155,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             ...(webDebugCard ? { webDebugCard } : {}),
             ...(raceResult ? { raceResult } : {}),
             ...(xagentDispatch ? { xagentDispatch } : {}),
+            ...(sessionLinks?.length ? { sessionLinks } : {}),
+            ...(sessionLink ? { sessionLink } : {}),
             sentAsGoal: event.sentAsGoal || undefined,
             createdAt: now,
           };

@@ -19,11 +19,13 @@ import {
   Target,
 } from 'lucide-react';
 
+import { MAX_SESSION_LINK_READ_TARGETS, type SessionLinkDraftItem } from '@shared/sessionLink';
 import { MCP_TOOL_SUPPORT, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
 import { composerSwarmKind, isComposerPermissionActive, type ComposerActionId } from '@shared/composerLayout';
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
+import { useSessionLinkStore } from '../store/sessionLinkStore';
 import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
@@ -61,6 +63,18 @@ import { resolveAddMenuCollapsedState, useComposerBarLayout } from './composerBa
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
+import { AtSessionMenu } from './sessionLink/AtSessionMenu';
+import { ComposerDropZones, resolveComposerDropZone, type ComposerSessionDropZone } from './sessionLink/ComposerDropZones';
+import { SessionLinkPopover } from './sessionLink/SessionLinkPopover';
+import { SessionLinkLoopRail, useSessionLinkLoopRailVisible } from './sessionLink/SessionLinkLoopRail';
+import {
+  clearActiveSessionDrag,
+  getActiveSessionDrag,
+  isSessionDragTransfer,
+  parseSessionDragPayload,
+  payloadToSessionLinkDraft,
+  resolvePastedSessionLinkDraft,
+} from '../utils/sessionDrag';
 import { activeFirstRoots } from '../workspaceContext';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
@@ -123,6 +137,8 @@ import { useModelPickerState } from './composer/useModelPicker';
 
 export { GoalBar, PlanToggle };
 export type { ComposerHostMode, ComposerSendOutcome };
+
+const EMPTY_SESSION_LINKS: SessionLinkDraftItem[] = [];
 
 export interface ComposerHandoverState {
   text: string;
@@ -276,6 +292,48 @@ function Composer({
   }, [canXAgent, meta, onXAgentSpecChange, xagentSessionCapable]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
+  const draftSessionLinks = useSessionLinkStore((s) => s.drafts[sessionId] ?? EMPTY_SESSION_LINKS);
+  const sessionLinkSettings = useSessionLinkStore((s) => s.settings);
+  const [activeLinkId, setActiveLinkId] = useState<string | null>(null);
+  const activeSessionLink = activeLinkId ? draftSessionLinks.find((l) => l.id === activeLinkId) ?? null : null;
+  const [dragZone, setDragZone] = useState<ComposerSessionDropZone | null>(null);
+  const [dragArchivedSource, setDragArchivedSource] = useState(false);
+  const dragDepthRef = useRef(0);
+  useEffect(() => {
+    setActiveLinkId(null);
+    dragDepthRef.current = 0;
+    setDragZone(null);
+  }, [sessionId]);
+  const races = useRaceStore((s) => s.races);
+  const hostLockUnlockedKeys = useRaceStore((s) => s.hostLockUnlockedKeys);
+  const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
+  const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
+  const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
+  // 外部（LiveSessionCard 卡片拖拽 / 看板联动 / store 移除）变更 draftSessionLinks 时同步行内 DOM 胶囊。
+  useEffect(() => {
+    const el = chipRef.current;
+    if (!el || archived) return;
+    const domIds = new Set(
+      el
+        .getDraftSnapshot()
+        .segments.flatMap((seg) => (seg.type === 'sessionLink' ? [seg.id] : [])),
+    );
+    const storeIds = new Set(draftSessionLinks.map((l) => l.id));
+    for (const item of draftSessionLinks) {
+      if (!domIds.has(item.id)) el.insertSessionLinkChip(item, true);
+    }
+    for (const id of domIds) {
+      if (!storeIds.has(id)) el.removeSessionLinkChip(id, true);
+    }
+  }, [draftSessionLinks, sessionId, archived, hostRaceLocked]);
+  useEffect(() => {
+    const clearDragOverlay = (): void => {
+      dragDepthRef.current = 0;
+      setDragZone(null);
+    };
+    window.addEventListener('dragend', clearDragOverlay);
+    return () => window.removeEventListener('dragend', clearDragOverlay);
+  }, []);
   const cancelSession = useChatStore((s) => s.cancelSession);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
@@ -324,7 +382,7 @@ function Composer({
   // 老交互死角是「想中止须先把草稿剪切走、停完再贴回」。改为**右键就地翻面**成
   // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
   // 切会话自动翻回。空输入时本就显示停止钮，无需翻面（canFlipStop 依赖 busy）。
-  const hasDraft = !!text.trim() || attachments.length > 0 || selections.length > 0;
+  const hasDraft = !!text.trim() || attachments.length > 0 || selections.length > 0 || draftSessionLinks.length > 0;
   const hasComposerActivity = hasDraft || xagentOpen || xagentController.active;
   useXAgentComposerPresence(sessionId, text, hasComposerActivity, archived);
   const canFlipStop = busy && hasDraft;
@@ -372,12 +430,6 @@ function Composer({
     t,
   });
 
-  const races = useRaceStore((s) => s.races);
-  const hostLockUnlockedKeys = useRaceStore((s) => s.hostLockUnlockedKeys);
-  const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
-  const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
-  const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
-
   const send = (opts?: { force?: boolean }): void =>
     executeComposerSend({
       sessionId,
@@ -402,6 +454,11 @@ function Composer({
       collapseExpanded,
       xagentDispatch: xagentController.spec,
       clearXAgentDraft: xagentController.clear,
+      sessionLinks: draftSessionLinks,
+      clearSessionLinks: () => {
+        setActiveLinkId(null);
+        useSessionLinkStore.getState().clearDraftLinks(sessionId);
+      },
       onSent,
       t,
       force: opts?.force,
@@ -511,6 +568,7 @@ function Composer({
   const menus = useComposerMenusAndHotkeys({
     sessionId,
     archived,
+    hostLocked: hostRaceLocked,
     hostMode,
     autoFocusOnMount: autoFocus ?? hostPolicy.autoFocusOnMount,
     initialCaretOffset,
@@ -566,7 +624,7 @@ function Composer({
           showToast({ message: t('queueDebugCardEditBlocked'), kind: 'warn' });
           return;
         }
-        media.restoreMessage(item.text, item.attachments, item.selections);
+        media.restoreMessage(item.text, item.attachments, item.selections, item.sessionLinks);
         onXAgentSpecChange(item.goal ? undefined : withoutXAgentDispatchId(item.xagentDispatch));
         if (item.goal) setXagentOpen(false);
         setGoalMode(!!item.goal);
@@ -577,13 +635,103 @@ function Composer({
     />
   );
 
+  const handleSessionLinkDrop = (zone: ComposerSessionDropZone, e: React.DragEvent<HTMLDivElement>): void => {
+    dragDepthRef.current = 0;
+    setDragZone(null);
+    clearActiveSessionDrag();
+    if (archived || hostRaceLocked || !sessionLinkSettings.enabled) return;
+    const payload = parseSessionDragPayload(e.dataTransfer);
+    if (!payload || payload.sessionId === sessionId) return;
+    if (zone === 'dispatch' && payload.archived) return;
+    const draftItem = payloadToSessionLinkDraft(payload, meta, zone, {
+      defaultReadScope: sessionLinkSettings.defaultReadScope,
+      defaultAwaitReturn: sessionLinkSettings.defaultAwaitReturn,
+    });
+    if (!draftItem) return;
+    const slStore = useSessionLinkStore.getState();
+    const prevIds = new Set(slStore.getDraftLinks(sessionId).map((x) => x.id));
+    if (!slStore.upsertDraftLink(sessionId, draftItem)) {
+      showToast({
+        message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
+        kind: 'warn',
+      });
+      return;
+    }
+    const nextIds = new Set(slStore.getDraftLinks(sessionId).map((x) => x.id));
+    chipRef.current?.insertSessionLinkChip(draftItem);
+    for (const oldId of prevIds) {
+      if (oldId !== draftItem.id && !nextIds.has(oldId)) chipRef.current?.removeSessionLinkChip(oldId, true);
+    }
+  };
+
+  const dragEnterHandler = (e: React.DragEvent<HTMLDivElement>): void => {
+    if (archived || hostRaceLocked || !sessionLinkSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;
+    const activeDrag = getActiveSessionDrag();
+    if (activeDrag && activeDrag.sessionId === sessionId) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragArchivedSource(Boolean(activeDrag?.archived));
+    setDragZone(resolveComposerDropZone(e, expandSlotRef.current));
+  };
+
   const dragOverHandler = (e: React.DragEvent<HTMLDivElement>): void => {
     e.preventDefault();
+    if (isSessionDragTransfer(e.dataTransfer)) {
+      const activeDrag = getActiveSessionDrag();
+      if (archived || hostRaceLocked || !sessionLinkSettings.enabled || (activeDrag && activeDrag.sessionId === sessionId)) {
+        e.dataTransfer.dropEffect = 'none';
+        return;
+      }
+      const nextZone = resolveComposerDropZone(e, expandSlotRef.current);
+      const blocked = Boolean(activeDrag?.archived) && nextZone === 'dispatch';
+      e.dataTransfer.dropEffect = blocked ? 'none' : 'copy';
+      if (dragZone !== nextZone) setDragZone(nextZone);
+      return;
+    }
     e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
+  };
+
+  const dragLeaveHandler = (): void => {
+    if (dragDepthRef.current <= 0) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragZone(null);
+  };
+
+  const dropHandler = (e: React.DragEvent<HTMLDivElement>): void => {
+    if (isSessionDragTransfer(e.dataTransfer)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const zone = resolveComposerDropZone(e, expandSlotRef.current);
+      handleSessionLinkDrop(zone, e);
+      return;
+    }
+    dragDepthRef.current = 0;
+    setDragZone(null);
+    media.onDrop(e);
   };
 
   const composerCardBody = (
     <>
+          <ComposerDropZones
+            visible={dragZone !== null}
+            activeZone={dragZone ?? 'read'}
+            dispatchDisabled={dragArchivedSource}
+            compact={hostMode === 'mission-card'}
+            onZoneHover={setDragZone}
+            onDropZone={handleSessionLinkDrop}
+          />
+          {menus.atSessionOpen && (
+            <AtSessionMenu
+              query={menus.atSessionQuery ?? ''}
+              items={menus.atSessionItems}
+              active={menus.atSessionActiveClamped}
+              loading={menus.atSessionLoading}
+              inside={expanded}
+              compact={hostPolicy.compactAutocomplete}
+              onActiveChange={menus.setAtSessionActive}
+              onPick={menus.acceptAtSession}
+            />
+          )}
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
           {menus.atOpen && (
             <AtFileMenu
@@ -661,6 +809,27 @@ function Composer({
             onImagePaste={media.handleImagePaste}
             onSelChipsChange={media.syncSelChips}
             onFileChipsChange={media.syncFileChips}
+            onSessionLinksChange={media.syncSessionLinkChips}
+            onSessionLinkClick={(linkId) => setActiveLinkId((prev) => (prev === linkId ? null : linkId))}
+            onSessionLinkPaste={(pasted) => {
+              if (archived || hostRaceLocked) return null;
+              const slStore = useSessionLinkStore.getState();
+              const resolved = resolvePastedSessionLinkDraft({
+                hostSessionId: sessionId,
+                hostMeta: meta,
+                targetMeta: useChatStore.getState().sessions.find((s) => s.id === pasted.targetSessionId),
+                pasted,
+                currentDrafts: slStore.getDraftLinks(sessionId),
+                settings: sessionLinkSettings,
+              });
+              if (!resolved) return null;
+              if (!slStore.upsertDraftLink(sessionId, resolved.candidate)) {
+                showToast({ message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }), kind: 'warn' });
+                return null;
+              }
+              for (const rid of resolved.replacedIds) chipRef.current?.removeSessionLinkChip(rid, true);
+              return slStore.getDraftLinks(sessionId).find((d) => d.id === resolved.candidate.id) ?? resolved.candidate;
+            }}
             onSelectionsPaste={media.onSelectionsPaste}
             onSelectionClick={(selId) => {
               const cur = useChatStore.getState().selections[sessionId] ?? [];
@@ -849,7 +1018,7 @@ function Composer({
               archived={archived}
               raceLocked={hostRaceLocked}
               goalMode={goalMode}
-              emptyInput={!text.trim() && attachments.length === 0 && selections.length === 0}
+              emptyInput={!text.trim() && attachments.length === 0 && selections.length === 0 && draftSessionLinks.length === 0}
               onSend={() => send()}
               onCancel={() => void cancelSession(sessionId)}
               setStopFlip={setStopFlip}
@@ -867,8 +1036,10 @@ function Composer({
           collapsedHeight={collapsedHeight}
           slotRef={expandSlotRef}
           cardRef={cardRef}
-          onDrop={media.onDrop}
+          onDrop={dropHandler}
           onDragOver={dragOverHandler}
+          onDragEnter={dragEnterHandler}
+          onDragLeave={dragLeaveHandler}
           topRails={topRailsNode}
         >
           {composerCardBody}
@@ -879,13 +1050,42 @@ function Composer({
           cardRef={cardRef}
           slotRef={expandSlotRef}
           topRails={topRailsNode}
-          onDrop={media.onDrop}
+          onDrop={dropHandler}
           onDragOver={dragOverHandler}
+          onDragEnter={dragEnterHandler}
+          onDragLeave={dragLeaveHandler}
           onCollapse={onCollapse}
         >
           {composerCardBody}
         </ComposerEmbeddedShell>
       )}
+      <SessionLinkPopover
+        hostSessionId={sessionId}
+        item={activeSessionLink}
+        open={Boolean(activeSessionLink)}
+        onOpenChange={(open) => {
+          if (!open) setActiveLinkId(null);
+        }}
+        fallbackAnchorRef={expandSlotRef}
+        onUpdate={(linkId, patch) => {
+          const slStore = useSessionLinkStore.getState();
+          const prevIds = new Set(slStore.getDraftLinks(sessionId).map((x) => x.id));
+          slStore.updateDraftLink(sessionId, linkId, patch);
+          const next = slStore.getDraftLinks(sessionId);
+          const nextIds = new Set(next.map((x) => x.id));
+          for (const oldId of prevIds) {
+            if (!nextIds.has(oldId)) chipRef.current?.removeSessionLinkChip(oldId);
+          }
+          const updated = next.find((x) => x.id === linkId);
+          if (updated) chipRef.current?.updateSessionLinkChip(updated);
+        }}
+        onRemove={(linkId) => {
+          chipRef.current?.removeSessionLinkChip(linkId);
+          useSessionLinkStore.getState().removeDraftLink(sessionId, linkId);
+          setActiveLinkId(null);
+        }}
+        onNavigateTarget={(targetId) => useChatStore.getState().selectSession(targetId)}
+      />
 
       {ctxFullOpen && (
         <CtxFullDialog
@@ -976,45 +1176,34 @@ export function TopRails({
   const swarm = useSwarmRailState(sessionId);
   // Workflow rail: after race, before tower (契约 80: 赛马 → Workflow → 塔)
   const workflowRail = useWorkflowRailState(sessionId);
+  // 跨对话链路与保护（等待回传的派发 / 未解除的防环路阻断）：本对话无内容则整条不出现。
+  const sessionLinkLoopVisible = useSessionLinkLoopRailVisible(sessionId);
   // 后台任务 rail：原生台账快照优先，缺省回落到消息流派生（Monitor / 后台 Bash /
   // 异步子代理；Workflow 仍由上面专属 rail 承载）。数据在 Composer 只取一次，
   // 组件只渲染不重复扫描（旧实现组件内再算一遍，每秒全量扫两趟）。
   const backgroundRail = useBackgroundRailData(sessionId);
   // 行条栈声明式注册表：**顺序 = @shared/topRailsRegistry.DESKTOP_TOP_RAIL_ORDER**（契约 80 / 492）。
   // 桌面行条自带 border-b 单向底线，不参与 separator 推导（手机端由 RailStack 下发）。
-  const railSlots: RailSlot[] = buildDesktopRailSlots(
-    filter === 'card-compact'
-      ? {
-          merge: null,
-          cron: null,
-          queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
-          plan: null,
-          race: null,
-          workflow: null,
-          background: null,
-          tower: null,
-          swarm: null,
-          shadow: null,
-          ctx: null,
-          changes: null,
-          goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
-        }
-      : {
-          merge: mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
-          cron: cronRail && <CronRail sessionId={sessionId} />,
-          queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
-          plan: hasPlan && <PlanWidget sessionId={sessionId} />,
-          race: hasRace && <RaceStatusPill sessionId={sessionId} />,
-          workflow: workflowRail && <WorkflowRail sessionId={sessionId} />,
-          background: backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
-          tower: tower && <TowerRail sessionId={sessionId} />,
-          swarm: swarm && <SwarmRail sessionId={sessionId} />,
-          shadow: shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
-          ctx: ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
-          changes: visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
-          goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
-        },
-  );
+  // 注册表必须是**单个对象字面量**：`rails.conformance` 靠 AST 反查「槽位 → 行条文件」，
+  // 外面套条件表达式会让整张表解析不到（顺序冻结 / 挂载集合 / 槽位绑定三道判据全瞎）。
+  // 总控台卡内嵌（card-compact）只留队列与目标条，其余槽位按 compact 短路。
+  const compact = filter === 'card-compact';
+  const railSlots: RailSlot[] = buildDesktopRailSlots({
+    merge: !compact && mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
+    cron: !compact && cronRail && <CronRail sessionId={sessionId} />,
+    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
+    plan: !compact && hasPlan && <PlanWidget sessionId={sessionId} />,
+    race: !compact && hasRace && <RaceStatusPill sessionId={sessionId} />,
+    workflow: !compact && workflowRail && <WorkflowRail sessionId={sessionId} />,
+    background: !compact && backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
+    tower: !compact && tower && <TowerRail sessionId={sessionId} />,
+    swarm: !compact && swarm && <SwarmRail sessionId={sessionId} />,
+    sessionLink: !compact && sessionLinkLoopVisible && <SessionLinkLoopRail sessionId={sessionId} />,
+    shadow: !compact && shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
+    ctx: !compact && ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
+    changes: !compact && visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
+    goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
+  });
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
   return (
@@ -1563,6 +1752,7 @@ export function ModelPicker({
     activeId,
     ocEntryOf,
     labelFor,
+    activeHeading,
     resolved,
     effortDisplay,
     effortItemLabel,
@@ -1638,7 +1828,7 @@ export function ModelPicker({
             {/* 状态 A: 纯单体算力仪表盘 (Monolithic Dashboard View) */}
             {cardView === 'dashboard' && (
               <ModelPickerDashboard
-                activeLabel={labelFor(activeId)}
+                activeLabel={activeHeading}
                 resolved={resolved ?? null}
                 effortDisplay={effortDisplay}
                 effortItemLabel={effortItemLabel}

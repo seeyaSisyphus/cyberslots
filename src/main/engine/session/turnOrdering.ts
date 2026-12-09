@@ -27,6 +27,7 @@ export interface PendingSteerBoundary {
   selections?: import('@shared/types').ChatSelection[];
   webDebugCard?: import('@shared/types').WebDebugCard;
   xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
+  sessionLinks?: import('@shared/sessionLink').SessionLinkDraftItem[];
   commandId?: string;
   activeTurnId?: number;
   boundaryReady?: boolean;

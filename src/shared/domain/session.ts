@@ -10,6 +10,7 @@ import type { SessionWorktree } from './worktree';
 import type { UsageInfo } from './usage';
 import type { BrowserActionPreview, ComputerActionPreview } from './ui';
 import type { XAgentDispatchSpec } from '../xagentDispatch';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta, SessionLinkSystemNotice } from '../sessionLink';
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
 export type PermissionMode = 'default' | 'auto' | 'yolo';
@@ -739,6 +740,10 @@ export interface QueuedMessage {
   webDebugCard?: WebDebugCard;
   /** 本队列项挂载的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
+  /** 随消息排队的跨对话引用/派发胶囊（出队时物化或回填）。 */
+  sessionLinks?: SessionLinkDraftItem[];
+  /** 若本消息为跨对话委派给本会话的执行轮次，挂载来源元信息。 */
+  sessionLink?: SessionLinkPromptMeta;
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;
@@ -816,7 +821,7 @@ export function isSidecarBlobRef(value: unknown): value is SidecarBlobRef {
 /** 已纳入既有消息 schema 的顶层字段；新增字段不在此表时才会进入有界未知载荷巡检。 */
 export const UNIFIED_MESSAGE_KNOWN_FIELDS: ReadonlySet<string> = new Set([
   'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'steer', 'sentAsGoal',
-  'xagentDispatch', 'webDebugCard', 'raceResult', 'streaming', 'messageId', 'planDoc', 'planImplemented',
+  'xagentDispatch', 'sessionLinks', 'sessionLink', 'webDebugCard', 'raceResult', 'streaming', 'messageId', 'planDoc', 'planImplemented',
   'planExitRequestId', 'continuedAfterStop', 'durationMs', 'toolCallId', 'title', 'toolKind', 'toolName',
   'status', 'content', 'locations', 'reopenedAt', 'entries', 'sessionLevel', 'requestId', 'body',
   'planReview', 'background', 'blocking', 'persistence', 'options', 'origin', 'browserAction',
@@ -844,6 +849,10 @@ export type UnifiedMessage =
       sentAsGoal?: boolean;
       /** 该条提问请求的单次跨引擎委派（仅元数据，调度信封不进消息正文）。 */
       xagentDispatch?: XAgentDispatchSpec;
+      /** 随这条提问附带的跨对话引用胶囊（发送时已物化进上下文，此处仅供 UI 回显）。 */
+      sessionLinks?: SessionLinkDraftItem[];
+      /** 若本消息来自跨对话直接委派，记录源会话信息与回传标志。 */
+      sessionLink?: SessionLinkPromptMeta;
       /** 内置浏览器调试数据魔法贴（raw 报告在 text；UI 摘要展示）。 */
       webDebugCard?: WebDebugCard;
       /** 赛马结果汇报：UI 渲染为可折叠卡片（最终方案 + 执行结果），
@@ -1028,8 +1037,9 @@ export type UnifiedMessage =
        *  记录的兼容回退；`notice` 承载机器可读的语义，让每个客户端按**自己的 locale**
        *  渲染同一件事（桌面/手机语言相互独立，落盘定型文案会让手机看到桌面语言）。
        *  渲染方：有 notice 用 notice，没有才用 text。当前唯一形态：
-       *  bgDone = 后台任务完成公告（names 为引擎给的任务名，最多 3 个）。 */
-      notice?: { type: 'bgDone'; names: string[]; count: number };
+       *  bgDone = 后台任务完成公告（names 为引擎给的任务名，最多 3 个）；
+       *  sessionLink = 跨对话互调/派发/回传审计卡。 */
+      notice?: { type: 'bgDone'; names: string[]; count: number } | SessionLinkSystemNotice;
       /** 切换引擎等系统分割线的明细说明（点击或悬停 ⓘ 弹出查看）。 */
       detail?: string;
     }

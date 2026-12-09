@@ -9,6 +9,7 @@ import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatal
 import { ENGINE_MANIFESTS, type EngineModelCatalogSource } from '@shared/engines';
 import type { EngineInfo, SessionSummary } from '@shared/remote';
 import { serializeSelections } from '@shared/selectionChips';
+import { hasDispatchSessionLinkItems, sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
 import { type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@shared/types';
 import { AppCodedError } from '../app/appResult';
 import type { ApplicationServices } from '../composition/application';
@@ -106,6 +107,10 @@ export async function remoteSessionSend(
   // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
   const fileRefPaths = ingestFileAttachments(deps, meta, params.fileAttachments);
   const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, deps.settings);
+  if (params.sessionLinks !== undefined && (!Array.isArray(params.sessionLinks) || hasDispatchSessionLinkItems(params.sessionLinks))) {
+    throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
+  }
+  const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
   const attachmentPaths = [
     ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...fileRefPaths,
@@ -127,6 +132,7 @@ export async function remoteSessionSend(
           clientId: nonce,
           selections: selections.length ? selections : undefined,
           xagentDispatch,
+          sessionLinks,
           resumeHeldQueue: true,
         });
       });
@@ -159,6 +165,7 @@ export async function remoteSessionSend(
       selections: selections.length ? selections : undefined,
       displayText: text,
       xagentDispatch,
+      sessionLinks,
       ack: 'dispatch',
       enforceIdleGate: true,
       autoTitle: true,
@@ -454,10 +461,11 @@ async function remoteSessionSetSubagentModel(
 
 export function createSessionRoutes(getHost: () => RpcSessionRouteHost): RpcRouteTable {
   const dispatchXAgent = (method: string) => (params: Record<string, unknown>, ctx?: RpcCtx) => {
-    const { deps } = getHost();
+    const { deps, apps } = getHost();
     return dispatchXAgentRpc(method, params, {
       xagent: deps.xagent,
       requireSession: (id) => requireRemoteSession(deps.sessions, id),
+      onComposerPresence: (id, active) => apps.sessionLink.setComposerPresence(id, active),
     }, ctx);
   };
 

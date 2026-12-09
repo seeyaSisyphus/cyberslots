@@ -3,6 +3,11 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import type { ChatSelection, QueuedMessage } from '@shared/types';
+import {
+  hasDispatchSessionLinkItems,
+  sanitizeSessionLinkDraftItems,
+  sanitizeSessionLinkPromptMeta,
+} from '@shared/sessionLink';
 import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { sanitizeXAgentDispatch, XAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 
@@ -32,6 +37,10 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
   if (webDebugCard) copy.webDebugCard = webDebugCard;
   const xagentDispatch = sanitizeXAgentDispatch(m.xagentDispatch);
   if (xagentDispatch) copy.xagentDispatch = xagentDispatch;
+  const sessionLinks = sanitizeSessionLinkDraftItems(m.sessionLinks);
+  if (sessionLinks) copy.sessionLinks = sessionLinks;
+  const sessionLink = sanitizeSessionLinkPromptMeta(m.sessionLink);
+  if (sessionLink) copy.sessionLink = sessionLink;
   if (m.steering !== undefined) copy.steering = m.steering;
   if (m.steerAcked !== undefined) copy.steerAcked = m.steerAcked;
   if (m.source !== undefined) copy.source = m.source;
@@ -81,6 +90,20 @@ export function sanitizeOutboxRecord(
       }
       const xagentDispatch = sanitizeXAgentDispatch(obj.xagentDispatch);
       if (xagentDispatch) item.xagentDispatch = xagentDispatch;
+      if (
+        obj.sessionLinks !== undefined &&
+        (!Array.isArray(obj.sessionLinks) || hasDispatchSessionLinkItems(obj.sessionLinks))
+      ) {
+        log.warn('outbox', 'dropped persisted queued item carrying invalid/dispatch sessionLinks', {
+          sessionId,
+          itemId: obj.id,
+        });
+        continue;
+      }
+      const sessionLinks = sanitizeSessionLinkDraftItems(obj.sessionLinks);
+      if (sessionLinks) item.sessionLinks = sessionLinks;
+      const sessionLink = sanitizeSessionLinkPromptMeta(obj.sessionLink);
+      if (sessionLink) item.sessionLink = sessionLink;
       if (obj.source === 'cron' || obj.source === 'auto') item.source = obj.source;
       if (typeof obj.unattendedAuto === 'boolean') item.unattendedAuto = obj.unattendedAuto;
       if (obj.goal === true) item.goal = true;
@@ -191,6 +214,16 @@ export class OutboxStore {
     const xagentDispatch = sanitizeXAgentDispatch(input.xagentDispatch);
     if (input.xagentDispatch !== undefined && !xagentDispatch) throw new XAgentDispatchUnavailableError('invalid_spec');
     if (xagentDispatch) item.xagentDispatch = xagentDispatch;
+    if (
+      input.sessionLinks !== undefined &&
+      (!Array.isArray(input.sessionLinks) || hasDispatchSessionLinkItems(input.sessionLinks))
+    ) {
+      throw new Error('Dispatch SessionLink items must be executed via sessionLink.submit');
+    }
+    const sessionLinks = sanitizeSessionLinkDraftItems(input.sessionLinks);
+    if (sessionLinks) item.sessionLinks = sessionLinks;
+    const sessionLink = sanitizeSessionLinkPromptMeta(input.sessionLink);
+    if (sessionLink) item.sessionLink = sessionLink;
     if (input.source) item.source = input.source;
     if (typeof input.unattendedAuto === 'boolean') item.unattendedAuto = input.unattendedAuto;
     if (input.goal) item.goal = true;
@@ -312,6 +345,8 @@ export class OutboxStore {
     if (next.length === 0) this.queues.delete(sessionId);
     else this.queues.set(sessionId, next);
     this.markDirtyAndNotify(sessionId, next);
+    // 引擎受理后出队立即同步刷盘，消除 300ms debounce 窗口崩溃重启导致重复执行同一委派/消息的风险。
+    this.flushSync();
     return { items: next.map(cloneItem), removed: cloneItem(removed) };
   }
 
@@ -366,6 +401,21 @@ export class OutboxStore {
 
   replaceAll(nextRaw: Record<string, QueuedMessage[]>): void {
     this.ensureLoaded();
+    if (nextRaw && typeof nextRaw === 'object') {
+      for (const list of Object.values(nextRaw)) {
+        if (!Array.isArray(list)) continue;
+        for (const it of list) {
+          if (
+            it &&
+            typeof it === 'object' &&
+            it.sessionLinks !== undefined &&
+            (!Array.isArray(it.sessionLinks) || hasDispatchSessionLinkItems(it.sessionLinks))
+          ) {
+            throw new Error('Dispatch SessionLink items must be executed via sessionLink.submit');
+          }
+        }
+      }
+    }
     const prevKeys = new Set(this.queues.keys());
     this.queues = sanitizeOutboxRecord(nextRaw, {
       maxPerSession: this.maxPerSession,
@@ -382,6 +432,14 @@ export class OutboxStore {
   }
 
   flushSync(): void {
+    try {
+      this.flushSyncOrThrow();
+    } catch {
+      // reportPersistError 已在 flushSyncOrThrow 内记录/通知；后台 debounce 写入保留 dirty 以待后续重试
+    }
+  }
+
+  flushSyncOrThrow(): void {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = undefined;
@@ -400,6 +458,7 @@ export class OutboxStore {
       this.dirty = false;
     } catch (err) {
       reportPersistError('outbox', this.filePath, err);
+      throw err;
     }
   }
 

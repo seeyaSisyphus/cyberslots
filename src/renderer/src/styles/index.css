@@ -569,6 +569,30 @@ input[type='number']::-webkit-inner-spin-button {
   opacity: 0.9;
 }
 
+/* 对话引用/委派行内胶囊（SessionLink） */
+.oc-file-chip.oc-sl-chip::before {
+  display: none;
+}
+
+.oc-file-chip.oc-sl-chip .oc-sl-icon {
+  font-size: 11px;
+  line-height: 1;
+  position: relative;
+  top: 1px;
+}
+
+.oc-file-chip.oc-sl-read {
+  border-color: color-mix(in srgb, var(--info) 35%, var(--line));
+  background: color-mix(in srgb, var(--info) 8%, var(--bg-input));
+  color: var(--ink);
+}
+
+.oc-file-chip.oc-sl-dispatch {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-input));
+  color: var(--ink);
+}
+
 /* 文件树拖拽 ghost — dragstart 瞬时挂到视口外供 setDragImage 快照，
    下一帧即移除（FileTree.tsx onNodeDragStart）。 */
 .fs-drag-ghost {

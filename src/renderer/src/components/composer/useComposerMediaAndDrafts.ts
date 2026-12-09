@@ -1,5 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import { selectionChipMarker } from '@shared/selectionChips';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { ChatSelection } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { ChipDraftSnapshot, ChipSegment } from '../../chipMarkers';
@@ -14,6 +15,7 @@ import {
   selectionRangeLabel,
 } from '../../selections';
 import { useChatStore } from '../../store/chatStore';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeline';
 import { IMAGE_RE } from '../attachments';
 import type { ChipInputHandle } from '../ChipInput';
@@ -80,19 +82,29 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
   };
 
   /** 按消息全文原位回填输入框（回退/队列编辑共用）。 */
-  const restoreMessage = (msgText: string, msgAttachments?: string[], msgSelections?: ChatSelection[]): void => {
+  const restoreMessage = (
+    msgText: string,
+    msgAttachments?: string[],
+    msgSelections?: ChatSelection[],
+    msgSessionLinks?: SessionLinkDraftItem[],
+  ): void => {
     // 批注自带的裁剪图/粘贴图会在重发时由 annotationAttachmentPaths 自动带出，
     // 回填时从普通附件列表里剔除，避免重发附件翻倍或删胶囊后留孤儿图。
     const annPathSet = new Set(annotationAttachmentPaths(msgSelections ?? []));
     const extraAttachments = (msgAttachments ?? []).filter((p) => !annPathSet.has(p));
+    useSessionLinkStore.getState().setDraftLinks(sessionId, msgSessionLinks);
     const parts =
-      extraAttachments.length || msgSelections?.length
-        ? splitChipMarkers(msgText, extraAttachments, msgSelections, t)
+      extraAttachments.length || msgSelections?.length || msgSessionLinks?.length
+        ? splitChipMarkers(msgText, extraAttachments, msgSelections, t, msgSessionLinks)
         : null;
     const presentSelIds = new Set(
       (parts ?? []).flatMap((seg) => (seg.type === 'sel' || seg.type === 'ann' ? [seg.id] : [])),
     );
+    const presentLinkIds = new Set(
+      (parts ?? []).flatMap((seg) => (seg.type === 'sessionLink' ? [seg.id] : [])),
+    );
     const missingSels = (msgSelections ?? []).filter((s) => !presentSelIds.has(s.id));
+    const missingLinks = (msgSessionLinks ?? []).filter((l) => !presentLinkIds.has(l.id));
     const missingSegs: ChipSegment[] = [];
     for (let i = 0; i < missingSels.length; i += 1) {
       if (i > 0) missingSegs.push({ type: 'text', text: ' ' });
@@ -102,6 +114,16 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
           ? { type: 'ann', id: ref.id, name: ref.name, path: ref.path }
           : { type: 'sel', id: ref.id, name: ref.name, rangeLabel: ref.rangeLabel ?? '', path: ref.path },
       );
+    }
+    for (const link of missingLinks) {
+      if (missingSegs.length > 0) missingSegs.push({ type: 'text', text: ' ' });
+      missingSegs.push({
+        type: 'sessionLink',
+        id: link.id,
+        targetSessionId: link.targetSessionId,
+        title: link.targetTitle || link.targetSessionId,
+        mode: link.mode,
+      });
     }
     const willSetSegments = !!(chipRef.current && (parts || missingSegs.length > 0));
     if (msgSelections?.length) {
@@ -142,7 +164,7 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
       return;
     }
     restoredDraft.current = true;
-    restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
+    restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections, undoDraft.sessionLinks);
     if (undoDraft.goal) {
       onXAgentSpecChange(undefined);
       setXagentOpen(false);
@@ -162,7 +184,12 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     const snapshot = state.draftSegments[sessionId];
     if (snapshot && snapshot.text === (state.drafts[sessionId] ?? '')) {
       const ids = new Set((state.selections[sessionId] ?? []).map((s) => s.id));
-      const parts = snapshot.segments.filter((s) => (s.type !== 'sel' && s.type !== 'ann') || ids.has(s.id));
+      const storeLinkIds = new Set(useSessionLinkStore.getState().getDraftLinks(sessionId).map((l) => l.id));
+      const parts = snapshot.segments.filter(
+        (s) =>
+          (s.type !== 'sel' && s.type !== 'ann' && s.type !== 'sessionLink') ||
+          (s.type === 'sessionLink' ? storeLinkIds.has(s.id) : ids.has(s.id)),
+      );
       knownSelIds.current = new Set(parts.flatMap((s) => (s.type === 'sel' || s.type === 'ann' ? [s.id] : [])));
       restoringDraft.current = true;
       try {
@@ -175,6 +202,23 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
         if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, f.dir, true);
       }
       draftSnapshotRef.current = chipRef.current?.getDraftSnapshot() ?? null;
+    }
+    // 看板卡片/其他宿主提前挂进 sessionLinkStore 的草稿：打开 Composer 时补插行内胶囊
+    const pendingLinks = useSessionLinkStore.getState().getDraftLinks(sessionId);
+    if (pendingLinks.length && chipRef.current) {
+      const existing = new Set(
+        chipRef.current
+          .getDraftSnapshot()
+          .segments.flatMap((s) => (s.type === 'sessionLink' ? [s.id] : [])),
+      );
+      restoringDraft.current = true;
+      try {
+        for (const link of pendingLinks) {
+          if (!existing.has(link.id)) chipRef.current.insertSessionLinkChip(link, true);
+        }
+      } finally {
+        restoringDraft.current = false;
+      }
     }
   }, [sessionId, archived]);
 
@@ -270,6 +314,15 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     for (const s of cur) if (!ids.includes(s.id)) removeSelection(sessionId, s.id);
   };
 
+  const syncSessionLinkChips = (ids: string[]): void => {
+    if (restoringDraft.current) return;
+    const store = useSessionLinkStore.getState();
+    const cur = store.getDraftLinks(sessionId);
+    if (!cur.length) return;
+    const keep = cur.filter((item) => ids.includes(item.id));
+    if (keep.length !== cur.length) store.setDraftLinks(sessionId, keep);
+  };
+
   const syncFileChips = (refs: Array<{ name: string; path: string; dir: boolean }>): void => {
     setAttachments((prev) => {
       const imgs = prev.filter((a) => a.isImage);
@@ -325,6 +378,7 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     removeAttachment,
     syncFileChips,
     syncSelChips,
+    syncSessionLinkChips,
     onSelectionsPaste,
     onFullCopyCut,
   };

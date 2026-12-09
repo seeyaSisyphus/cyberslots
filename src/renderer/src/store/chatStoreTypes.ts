@@ -11,6 +11,7 @@ import type {
 } from '@shared/ipc';
 import type { StaticSettingEffect } from '@shared/settingSwitchEffect';
 import type { SettingsWritePatch } from '@shared/remote';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { FoldProfile } from '@shared/transcriptFold';
 import type {
@@ -288,7 +289,7 @@ export interface ChatState {
   undoing: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
    *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
-  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; xagentDispatch?: XAgentDispatchSpec; nonce: number } | undefined>;
+  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[]; nonce: number } | undefined>;
   /** 每个会话下一次发送挂载的单次 XAgent 委派草稿（纯内存）。 */
   draftXAgent: Record<string, XAgentDispatchSpec | undefined>;
   /**
@@ -695,6 +696,7 @@ export interface ChatState {
     origin?: PromptOrigin,
     ack?: 'dispatch',
     xagentDispatch?: XAgentDispatchSpec,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<void>;
   /** 赛马结果汇报：向宿主对话发一条特殊 user 消息（UI 渲染为卡片），
    *  同时把完整赛马结果（最终方案 + 执行结果）发给引擎，使 AI 上下文
@@ -785,6 +787,7 @@ export interface ChatState {
     attachments?: string[],
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<'steered' | 'queued' | 'sent' | 'blocked' | 'failed'>;
   /** 统一异步投递/排队入口：已归档阻止并提示；回合在途或队列非空 → 等待权威入队并弹提示；空闲且队空 → 等待引擎受理。
    *  所有非 Composer 面板/按钮/调试数据/批注/录制/diff 批注发往会话的入口均应走本方法。 */

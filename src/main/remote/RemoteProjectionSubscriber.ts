@@ -13,8 +13,14 @@ import type { AppSettings, QueuedMessage, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from '../app/domainEventBus';
 import type { SettingsStore } from '../config/settings';
 import type { RemoteService } from './remoteService';
-import { pickQueueWebDebugCardFields, pickQueueXAgentFields, toPublicSettings } from './settingsProjection';
+import {
+  pickQueueSessionLinkFields,
+  pickQueueWebDebugCardFields,
+  pickQueueXAgentFields,
+  toPublicSettings,
+} from './settingsProjection';
 import { stripXAgentTaskPayloadsForRemote } from './xagentRpc';
+import { filterVisibleSessionLinkState } from './rpcSessionLinkRoutes';
 
 export interface RemoteProjectionSessionsPort {
   metaOf(sessionId: string): SessionMeta | undefined;
@@ -71,6 +77,7 @@ export function toRemoteQueuedItem(q: QueuedMessage, lang: 'zh' | 'en'): RemoteQ
     ...(q.steerAcked === false ? { steerAcked: false } : {}),
     ...(q.goal ? { goal: true } : {}),
     ...pickQueueXAgentFields(q),
+    ...pickQueueSessionLinkFields(q),
   };
 }
 
@@ -84,6 +91,7 @@ export function toRemoteQueueConsumedItem(item: QueuedMessage, lang: 'zh' | 'en'
     ...pickQueueWebDebugCardFields(item),
     ...(item.goal ? { goal: true } : {}),
     ...pickQueueXAgentFields(item),
+    ...pickQueueSessionLinkFields(item),
   };
 }
 
@@ -183,6 +191,15 @@ export function attachRemoteProjectionSubscriber(
         remote.push('xagent.askReturnReady', { parentSessionId, tasks: stripXAgentTaskPayloadsForRemote(tasks) });
         remote.pushRuntimeFor?.(parentSessionId);
       }
+    }),
+    bus.on('sessionLink.changed', ({ snapshot }) => {
+      const remote = deps.getRemote();
+      if (!remote) return;
+      const filtered = filterVisibleSessionLinkState(deps.sessions, snapshot.records, snapshot.alerts);
+      remote.push('sessionLink.changed', {
+        records: filtered.records,
+        alerts: filtered.alerts,
+      });
     }),
     bus.on('notification.updated', ({ items }) => {
       deps.getRemote()?.handleNotificationsChanged(items);

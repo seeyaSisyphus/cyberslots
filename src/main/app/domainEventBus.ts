@@ -19,6 +19,7 @@ import type {
   SubagentApplyStatus,
 } from '@shared/types';
 import type { XAgentTaskPublicView } from '@shared/xagent';
+import type { SessionLinkUiStateSnapshot } from '@shared/sessionLink';
 import type { SessionDomainEventPort } from '../engine/session/domainEventPort';
 import { log } from '../log/logger';
 
@@ -27,6 +28,7 @@ export type MainDomainEvent =
   | { type: 'session.metasChanged' }
   | { type: 'session.closed'; sessionId: string }
   | { type: 'session.archived'; sessionId: string }
+  | { type: 'session.deleted'; sessionId: string }
   | { type: 'session.userTurnDispatched'; sessionId: string }
   | { type: 'session.subagentApplied'; status: SubagentApplyStatus }
   | { type: 'session.planImplemented'; sessionId: string; messageId: string }
@@ -38,6 +40,7 @@ export type MainDomainEvent =
   | { type: 'race.updated'; raceId: string; event: RaceEvent; wirePayload?: Record<string, unknown> }
   | { type: 'xagent.changed'; parentSessionId: string; tasks: XAgentTaskPublicView[] }
   | { type: 'xagent.askReady'; parentSessionId: string; tasks: XAgentTaskPublicView[] }
+  | { type: 'sessionLink.changed'; snapshot: SessionLinkUiStateSnapshot }
   | { type: 'notification.updated'; items: NotificationCenterItem[] }
   | { type: 'antigravity.warmupUpdated'; status: AntigravityWarmupStatus };
 
@@ -126,6 +129,7 @@ export function bridgeSessionDomainPort(bus: DomainEventBus, port: SessionDomain
     port.onMetasChanged(() => bus.emit({ type: 'session.metasChanged' })),
     port.onSessionClosed((sessionId) => bus.emit({ type: 'session.closed', sessionId })),
     port.onSessionArchived((sessionId) => bus.emit({ type: 'session.archived', sessionId })),
+    port.onSessionDeleted((sessionId) => bus.emit({ type: 'session.deleted', sessionId })),
     port.onUserTurnDispatched((sessionId) => bus.emit({ type: 'session.userTurnDispatched', sessionId })),
     port.onOutboxSnapshot((sessionId, items) => bus.emit({ type: 'outbox.snapshot', sessionId, items })),
     port.onOutboxConsumed((sessionId, item) => bus.emit({ type: 'outbox.consumed', sessionId, item })),

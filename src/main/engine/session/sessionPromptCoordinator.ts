@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
+import { expandSessionLinkDisplayText, pruneOrphanSessionLinkMarkers } from '@shared/sessionLinkChips';
 import { capabilityOf } from '@shared/engineCapabilities';
 import {
   isAutomatedPromptOrigin,
@@ -155,8 +157,15 @@ export interface PromptHost {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       sentAsGoal?: boolean;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
   ) => void;
+  materializeSessionLinks?: (
+    hostSessionId: string,
+    links: readonly SessionLinkDraftItem[],
+    totalBudget?: number,
+  ) => Promise<string>;
   effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
   replaySeedBudgetForSync: (sessionId: string) => number;
   getMessages: (sessionId: string) => UnifiedMessage[];
@@ -425,6 +434,8 @@ export class SessionPromptCoordinator {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
@@ -704,6 +715,8 @@ export class SessionPromptCoordinator {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
     dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
     commandId?: string,
@@ -735,7 +748,10 @@ export class SessionPromptCoordinator {
       ...(unattendedAuto ? { unattendedAuto: true } : {}),
       ...(commandId ? { commandId } : {}),
     });
-    const displayText = userMsgExtras?.displayText ?? text;
+    const displayText = pruneOrphanSessionLinkMarkers(
+      userMsgExtras?.displayText ?? text,
+      userMsgExtras?.sessionLinks,
+    );
     const appendUser = (): void => {
       if (userMessageId) {
         this.host.turnOrdering.setDispatchOwner(sessionId, {
@@ -753,6 +769,8 @@ export class SessionPromptCoordinator {
           ...(userMsgExtras?.selections?.length ? { selections: userMsgExtras.selections } : {}),
           ...(userMsgExtras?.webDebugCard ? { webDebugCard: userMsgExtras.webDebugCard } : {}),
           ...(userMsgExtras?.xagentDispatch ? { xagentDispatch: userMsgExtras.xagentDispatch } : {}),
+          ...(userMsgExtras?.sessionLinks?.length ? { sessionLinks: userMsgExtras.sessionLinks } : {}),
+          ...(userMsgExtras?.sessionLink ? { sessionLink: userMsgExtras.sessionLink } : {}),
           ...(userMsgExtras?.raceResult ? { raceResult: userMsgExtras.raceResult } : {}),
         });
         this.host.appendUserMessageFromPrompt(sessionId, {
@@ -763,6 +781,8 @@ export class SessionPromptCoordinator {
           webDebugCard: userMsgExtras?.webDebugCard,
           raceResult: userMsgExtras?.raceResult,
           xagentDispatch: userMsgExtras?.xagentDispatch,
+          sessionLinks: userMsgExtras?.sessionLinks,
+          sessionLink: userMsgExtras?.sessionLink,
         });
         dispatchState?.markPersisted();
       }
@@ -830,7 +850,23 @@ export class SessionPromptCoordinator {
         routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null),
       );
     }
-    let engineText = text;
+    const cleanEngineBase = pruneOrphanSessionLinkMarkers(text, userMsgExtras?.sessionLinks);
+    let engineText = userMsgExtras?.sessionLinks?.length
+      ? expandSessionLinkDisplayText(cleanEngineBase, userMsgExtras.sessionLinks)
+      : cleanEngineBase;
+    if (userMsgExtras?.sessionLinks?.length && this.host.materializeSessionLinks) {
+      const linkPrefix = await this.abortable(
+        signal,
+        this.host.materializeSessionLinks(
+          sessionId,
+          userMsgExtras.sessionLinks,
+          userMsgExtras.sessionLink?.dispatchReadBudget,
+        ),
+      );
+      if (linkPrefix) {
+        engineText = engineText ? `${linkPrefix}\n\n${engineText}` : linkPrefix;
+      }
+    }
     let seedAttached = false;
     const prepareAttachments = async (baseText: string): Promise<{ text: string; attachments?: string[] } | null> => {
       if (!attachments?.length) return null;
@@ -1178,6 +1214,7 @@ export class SessionPromptCoordinator {
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
     if (this.host.compactingSessions?.has(sessionId)) return false;
@@ -1220,6 +1257,7 @@ export class SessionPromptCoordinator {
         xagentDispatch,
         commandId,
         sanitizedWebDebugCard,
+        sessionLinks,
       );
     } catch (err) {
       if (ctrl.signal.aborted && !dispatched) return false;
@@ -1274,6 +1312,7 @@ export class SessionPromptCoordinator {
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
@@ -1287,14 +1326,24 @@ export class SessionPromptCoordinator {
     const confirmable = this.host.steerPolicyOf
       ? this.host.steerPolicyOf(sessionId).ackMode === 'confirmable'
       : !!steerable.steerConfirmable;
-    const echoText = displayText ?? text;
-    let sendText = text;
+    const echoText = pruneOrphanSessionLinkMarkers(displayText ?? text, sessionLinks);
+    const cleanSteerBase = pruneOrphanSessionLinkMarkers(text, sessionLinks);
+    let sendText = sessionLinks?.length ? expandSessionLinkDisplayText(cleanSteerBase, sessionLinks) : cleanSteerBase;
+    if (sessionLinks?.length && this.host.materializeSessionLinks) {
+      const linkPrefix = await this.abortable(
+        signal,
+        this.host.materializeSessionLinks(sessionId, sessionLinks),
+      );
+      if (linkPrefix) {
+        sendText = sendText ? `${linkPrefix}\n\n${sendText}` : linkPrefix;
+      }
+    }
     let sendAttachments = attachments;
     if (attachments?.length) {
       const plan = this.documentPlan(s);
       const doc = await this.abortable(
         signal,
-        enrichTextWithDocuments(text, attachments, signal, plan.nativeExtensions, plan.forcedExtractExtensions),
+        enrichTextWithDocuments(sendText, attachments, signal, plan.nativeExtensions, plan.forcedExtractExtensions),
       );
       sendText = doc.text;
       sendAttachments = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
@@ -1307,7 +1356,7 @@ export class SessionPromptCoordinator {
     const epochBefore = s.adapterEpoch ?? 0;
     const preTurnOpen = this.host.turnOpen.has(sessionId);
     if (confirmable) {
-      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch, commandId, webDebugCard);
+      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch, commandId, webDebugCard, sessionLinks);
     }
     if (!confirmable) {
       this.host.turnOrdering.beginBoundaryDispatch?.(sessionId, messageId, commandId);
@@ -1343,6 +1392,7 @@ export class SessionPromptCoordinator {
         ...(selections?.length ? { selections } : {}),
         ...(webDebugCard ? { webDebugCard } : {}),
         ...(xagentDispatch !== undefined ? { xagentDispatch } : {}),
+        ...(sessionLinks?.length ? { sessionLinks } : {}),
         ...(commandId ? { commandId } : {}),
       };
       const epochChanged = (s.adapterEpoch ?? 0) !== epochBefore;
@@ -1421,6 +1471,7 @@ export class SessionPromptCoordinator {
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): void {
     this.host.steerEcho.track(
       sessionId,
@@ -1431,6 +1482,7 @@ export class SessionPromptCoordinator {
       xagentDispatch,
       commandId,
       sanitizeWebDebugCard(webDebugCard),
+      sessionLinks,
     );
   }
 

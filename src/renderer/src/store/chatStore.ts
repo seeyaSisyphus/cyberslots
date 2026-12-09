@@ -13,6 +13,7 @@ import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { isXAgentDispatchUnavailableError, withoutXAgentDispatchId, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { runContinueTurn } from './continueTurnAction';
 import { clearXAgentAskReturn } from './xagentStore';
@@ -1072,7 +1073,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections, undefined, 'user', undefined, xagentDispatch);
   },
 
-  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch', xagentDispatch?: XAgentDispatchSpec) {
+  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch', xagentDispatch?: XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[]) {
     const { efforts } = get();
     // 任何经渲染层的新发送都视为用户/队列接管：清掉重试终态（含 exhausted）。
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
@@ -1120,6 +1121,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       selections: selections?.length ? selections : undefined,
       webDebugCard,
       xagentDispatch,
+      ...(sessionLinks?.length ? { sessionLinks } : {}),
       createdAt: Date.now(),
     };
     // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
@@ -1201,6 +1203,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         selections: userMsg.selections,
         webDebugCard: userMsg.webDebugCard,
         xagentDispatch: userMsg.xagentDispatch,
+        sessionLinks: userMsg.sessionLinks,
       }).catch(async (err) => {
         if (isXAgentDispatchUnavailableError(err)) {
           removePendingMessage(set, sessionId, userMsg.id);
@@ -1212,6 +1215,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
                 attachments,
                 selections,
                 xagentDispatch: withoutXAgentDispatchId(xagentDispatch),
+                sessionLinks,
                 nonce: Date.now(),
               },
             },
@@ -1232,7 +1236,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             useTrustStore.getState().requestTrust({
               engine: m.engine,
               cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch),
+              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
             });
           }
           return;
@@ -1481,7 +1485,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
-          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, xagentDispatch: withoutXAgentDispatchId(removed.xagentDispatch), nonce: Date.now() },
+          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, xagentDispatch: withoutXAgentDispatchId(removed.xagentDispatch), sessionLinks: removed.sessionLinks, nonce: Date.now() },
         },
       }));
     } catch (err) {

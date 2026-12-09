@@ -49,6 +49,7 @@ const MOBILE_RAIL_FILES = [
   'mobile/src/components/PlanWidget.tsx',
   'mobile/src/components/QueueRailPill.tsx',
   'mobile/src/components/RaceStatusPill.tsx',
+  'mobile/src/components/SessionLinkLoopPill.tsx',
   'mobile/src/components/ShadowGitPill.tsx',
   'mobile/src/components/SwipeRail.tsx',
   'mobile/src/components/SwarmPill.tsx',
@@ -552,6 +553,7 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       'background',
       'tower',
       'swarm',
+      'sessionLink',
       'shadow',
       'ctx',
       'changes',
@@ -572,6 +574,7 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       'background',
       'tower',
       'swarm',
+      'sessionLink',
       'shadow',
       'ctx',
       'changes',
@@ -728,6 +731,7 @@ const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/CronRail.tsx',
   'src/renderer/src/components/WorktreeMergeBar.tsx',
   'src/renderer/src/components/WorkflowRail.tsx',
+  'src/renderer/src/components/sessionLink/SessionLinkLoopRail.tsx',
 ] as const;
 
 /** 挂载在赛马泳道底部的嵌入式行条（不属于 Composer railSlots，但共用 railRow 原语与五槽对齐/芯片规范）。 */

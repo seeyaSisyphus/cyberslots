@@ -13,6 +13,8 @@ import type { ChatSelection } from '@shared/types';
 import { escapeHtml } from '@shared/text';
 import { FILE_CHIP_IMAGE_RE, fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
 import { selectionChipMarker } from '@shared/selectionChips';
+import { makeSessionLinkMarker } from '@shared/sessionLinkChips';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 
 import type { MsgKey } from './i18n';
 
@@ -24,7 +26,8 @@ export type ChipSegment =
   | { type: 'text'; text: string }
   | { type: 'file'; name: string; path: string; dir?: boolean }
   | { type: 'sel'; id: string; name: string; rangeLabel: string; path: string }
-  | { type: 'ann'; id: string; name: string; path: string };
+  | { type: 'ann'; id: string; name: string; path: string }
+  | { type: 'sessionLink'; id: string; targetSessionId: string; title: string; mode: 'read' | 'dispatch' };
 
 /** 未发送草稿：text 与受控 value 同口径，segments 保留行内位置及原始空白。 */
 export interface ChipDraftSnapshot {
@@ -42,6 +45,7 @@ export function splitChipMarkers(
   attachments: string[] | undefined,
   selections: ChatSelection[] | undefined,
   t: TFunc,
+  sessionLinks?: SessionLinkDraftItem[] | undefined,
 ): ChipSegment[] | null {
   if (!text) return null;
 
@@ -54,16 +58,29 @@ export function splitChipMarkers(
     markers.push({ marker: fileChipMarker(p), seg: { type: 'file', name: fileChipName(p), path: p } });
   }
   // 选区引用 markers：共享 selectionChips 单实现（`name+rangeLabel(path)` / 批注文案(url)）。
-    for (const s of selections ?? []) {
-      const ref = selectionChipMarker(s, t);
-      markers.push({
-        marker: ref.marker,
-        seg:
-          ref.kind === 'annotation'
-            ? { type: 'ann', id: ref.id, name: ref.name, path: ref.path }
-            : { type: 'sel', id: ref.id, name: ref.name, rangeLabel: ref.rangeLabel ?? '', path: ref.path },
-      });
-    }
+  for (const s of selections ?? []) {
+    const ref = selectionChipMarker(s, t);
+    markers.push({
+      marker: ref.marker,
+      seg:
+        ref.kind === 'annotation'
+          ? { type: 'ann', id: ref.id, name: ref.name, path: ref.path }
+          : { type: 'sel', id: ref.id, name: ref.name, rangeLabel: ref.rangeLabel ?? '', path: ref.path },
+    });
+  }
+  // 对话互读/委派 markers：并行使用 `⟦SL:id⟧`（与 selectionChips 完全正交）。
+  for (const link of sessionLinks ?? []) {
+    markers.push({
+      marker: makeSessionLinkMarker(link.id),
+      seg: {
+        type: 'sessionLink',
+        id: link.id,
+        targetSessionId: link.targetSessionId,
+        title: link.targetTitle || link.targetSessionId,
+        mode: link.mode,
+      },
+    });
+  }
   if (!markers.length) return null;
 
   // 贪心前向扫描（共享 fileChips 单实现，与手机端气泡切分同源）。

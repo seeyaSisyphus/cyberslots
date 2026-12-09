@@ -26,6 +26,13 @@ import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { mergeComposerLayout } from '@shared/composerLayout';
 import { sanitizeXAgentSettings } from '@shared/xagent';
 import { sanitizeXAgentDispatch, XAGENT_DISPATCH_SPEC_VERSION, type XAgentDispatchSpec } from '@shared/xagentDispatch';
+import {
+  SESSION_LINK_PROTOCOL_VERSION,
+  sanitizeSessionLinkDraftItems,
+  sanitizeSessionLinkPromptMeta,
+  sanitizeSessionLinkSettings,
+  type SessionLinkDraftItem,
+} from '@shared/sessionLink';
 import { sanitizeRaceMaxRepairRounds } from '@shared/race';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
@@ -488,6 +495,8 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           steer: raw.steer,
           sentAsGoal: raw.sentAsGoal,
           ...(raw.xagentDispatch ? { xagentDispatch: raw.xagentDispatch } : {}),
+          ...pickQueueSessionLinkFields(raw),
+          ...(raw.sessionLink ? { sessionLink: sanitizeSessionLinkPromptMeta(raw.sessionLink) } : {}),
           imageCount: imgN > 0 ? imgN : undefined,
           documentCount: uploadedDocs.length > 0 ? uploadedDocs.length : undefined,
           documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
@@ -998,6 +1007,8 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     piHiddenModels: s.piHiddenModels ?? [],
     xagent: sanitizeXAgentSettings(s.xagent),
     xagentDispatchVersion: XAGENT_DISPATCH_SPEC_VERSION,
+    sessionLink: sanitizeSessionLinkSettings(s.sessionLink),
+    sessionLinkProtocolVersion: SESSION_LINK_PROTOCOL_VERSION,
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时
@@ -1103,6 +1114,13 @@ export function pickQueueSelectionFields(it: { selections?: unknown }): { select
 export function pickQueueXAgentFields(it: { xagentDispatch?: unknown }): { xagentDispatch?: XAgentDispatchSpec } {
   const spec = sanitizeXAgentDispatch(it.xagentDispatch);
   return spec ? { xagentDispatch: spec } : {};
+}
+
+export function pickQueueSessionLinkFields(it: { sessionLinks?: unknown }): {
+  sessionLinks?: SessionLinkDraftItem[];
+} {
+  const links = sanitizeSessionLinkDraftItems(it.sessionLinks);
+  return links ? { sessionLinks: links } : {};
 }
 
 export function pickQueueWebDebugCardFields(it: { webDebugCard?: unknown }): { webDebugCard?: WebDebugCard } {

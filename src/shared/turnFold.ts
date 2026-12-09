@@ -40,6 +40,7 @@ import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { isToolCallActive, type ToolCallActivityView } from './toolCallActivity';
 import { isAbortingTurnStopReason } from './steerPolicy';
 import { isResidentPresentation, joinsActivityGroup, toolPresentationOf, type ToolPresentationView } from './toolPresentation';
+import type { SessionLinkSystemNotice } from './sessionLink';
 
 export {
   agentMessageDetail,
@@ -69,8 +70,9 @@ export interface StreamMsg {
   question?: string;
   answeredOptionId?: string;
   /** system 消息的结构化语义：bgDone = 后台任务完成公告（外层任务链折叠时
-   *  作为过程时间线的一部分收进外层，不能留在主流程里打断最终交付）。 */
-  notice?: { type: 'bgDone'; names: string[]; count: number };
+   *  作为过程时间线的一部分收进外层，不能留在主流程里打断最终交付）；
+   *  sessionLink = 跨对话委派/回传审计卡（始终作为系统卡留在主流程）。 */
+  notice?: { type: 'bgDone'; names: string[]; count: number } | SessionLinkSystemNotice;
   toolName?: string;
   toolKind?: string;
   status?: string;

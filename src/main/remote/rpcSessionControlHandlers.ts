@@ -3,6 +3,7 @@
  */
 import { isAntigravityAccountSlot } from '@shared/antigravity';
 import { isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
+import { hasDispatchSessionLinkItems, sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
 import { canCompactSession } from '@shared/sessionActivity';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedOutcome, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
@@ -64,6 +65,10 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 64);
   const goal = params.goal === true;
   const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, host.deps.settings);
+  if (params.sessionLinks !== undefined && (!Array.isArray(params.sessionLinks) || hasDispatchSessionLinkItems(params.sessionLinks))) {
+    throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
+  }
+  const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
   if (goal && xagentDispatch) throw new RemoteError(-32602, 'invalid_params: xagentDispatch');
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
@@ -78,6 +83,7 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
       goal,
       ...(selections.length ? { selections } : {}),
       ...(xagentDispatch ? { xagentDispatch } : {}),
+      ...(sessionLinks ? { sessionLinks } : {}),
     });
   } catch (err) {
     log.warn(SCOPE, 'session enqueue renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
@@ -119,6 +125,10 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
   const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
   if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
   const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, host.deps.settings);
+  if (params.sessionLinks !== undefined && (!Array.isArray(params.sessionLinks) || hasDispatchSessionLinkItems(params.sessionLinks))) {
+    throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
+  }
+  const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
@@ -131,6 +141,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     messageId: id,
     ...(selections.length ? { displayText: text, selections } : {}),
     ...(xagentDispatch ? { xagentDispatch } : {}),
+    ...(sessionLinks ? { sessionLinks } : {}),
   }));
   const held = !steered && sessions.isUserStopped?.(meta.id) === true;
   const outcome: RemoteSteerQueuedOutcome = steered ? 'steered' : held ? 'held' : 'rejected';
@@ -170,6 +181,7 @@ export async function sessionRemoveQueued(host: RpcSessionControlHost, params: R
     ok: true,
     ...(existing?.selections?.length ? { selections: existing.selections } : {}),
     ...(existing?.xagentDispatch ? { xagentDispatch: existing.xagentDispatch } : {}),
+    ...(existing?.sessionLinks?.length ? { sessionLinks: existing.sessionLinks } : {}),
   };
 }
 

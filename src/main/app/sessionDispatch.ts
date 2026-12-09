@@ -38,6 +38,8 @@ import type {
 } from '@shared/types';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import { stripSessionLinkMarkers } from '@shared/sessionLinkChips';
+import { hasDispatchSessionLinkItems, type SessionLinkDraftItem, type SessionLinkPromptMeta } from '@shared/sessionLink';
 import type { OutboxMoveDirection } from '../outbox/types';
 import { log } from '../log/logger';
 import { generateTitle } from '../titleGen';
@@ -66,6 +68,8 @@ export interface SessionDispatchPort {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -80,6 +84,9 @@ export interface SessionDispatchPort {
     displayText?: string,
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
+    webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   enqueueRemote?(
@@ -88,7 +95,7 @@ export interface SessionDispatchPort {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras?: { selections?: ChatSelection[]; displayText?: string; xagentDispatch?: XAgentDispatchSpec },
+    extras?: { selections?: ChatSelection[]; displayText?: string; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] },
   ): Promise<unknown>;
   steerRemoteQueued?(sessionId: string, id: string, text: string): Promise<boolean>;
   removeRemoteQueued?(sessionId: string, id: string): Promise<boolean>;
@@ -162,6 +169,8 @@ export interface DispatchPromptInput {
   raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
   displayText?: string;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
+  sessionLink?: SessionLinkPromptMeta;
   enginePrefix?: string;
   ack?: 'dispatch';
   skipAccountRecoveryWait?: boolean;
@@ -171,6 +180,8 @@ export interface DispatchPromptInput {
   enforceIdleGate?: boolean;
   /** true = 首条默认标题消息在主进程触发 AI 自动命名。 */
   autoTitle?: boolean;
+  /** true = 本轮属于跨对话委派或自动回传，跳过首条自动命名。 */
+  skipAutoTitle?: boolean;
   /** autoTitle 剥离魔法贴路径用（不含正文）。 */
   fileRefPaths?: readonly string[];
 }
@@ -183,6 +194,7 @@ export interface DispatchSteerInput {
   displayText?: string;
   selections?: ChatSelection[];
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
 }
 
 export interface DispatchEnqueueInput {
@@ -194,6 +206,8 @@ export interface DispatchEnqueueInput {
   selections?: ChatSelection[];
   displayText?: string;
   xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
+  sessionLink?: SessionLinkPromptMeta;
   /** 空闲且主进程 Outbox 已有排队项时，按 FIFO 追加并解除停止/错误闩锁推进旧队首。 */
   resumeHeldQueue?: boolean;
 }
@@ -247,6 +261,7 @@ export class SessionDispatchAppService {
     const startTitle = meta.title;
     const lang = this.deps.settings.get().language === 'en' ? 'en' : 'zh';
     let titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text : text;
+    titleText = stripSessionLinkMarkers(titleText);
     if (stripSelections?.length) {
       titleText = extractSelections(titleText, stripSelections, selectionChipLabeler(lang)).text;
     }
@@ -302,6 +317,8 @@ export class SessionDispatchAppService {
           raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
           displayText?: string;
           xagentDispatch?: XAgentDispatchSpec;
+          sessionLinks?: SessionLinkDraftItem[];
+          sessionLink?: SessionLinkPromptMeta;
         }
       | undefined;
     ack: 'dispatch' | undefined;
@@ -310,6 +327,9 @@ export class SessionDispatchAppService {
     onAccepted: (() => void) | undefined;
   } {
     const meta = this.findMeta(input.sessionId);
+    if (hasDispatchSessionLinkItems(input.sessionLinks)) {
+      throw new AppCodedError('invalid-params', 'Dispatch SessionLink items must be executed via sessionLink.submit');
+    }
     if (input.enforceIdleGate) {
       if (!meta) throw new AppCodedError('not-found', 'session_not_found');
       if (isSendBusyStatus(meta.status)) throw new AppCodedError('busy', 'busy');
@@ -333,7 +353,7 @@ export class SessionDispatchAppService {
       }
     }
 
-    if (input.autoTitle) {
+    if (input.autoTitle && !input.skipAutoTitle) {
       this.autoTitleIfDefault(input.sessionId, input.displayText ?? input.text, input.fileRefPaths, input.selections);
     }
 
@@ -342,6 +362,8 @@ export class SessionDispatchAppService {
       input.webDebugCard !== undefined ||
       input.raceResult !== undefined ||
       input.xagentDispatch !== undefined ||
+      input.sessionLinks?.length ||
+      input.sessionLink !== undefined ||
       effectiveDisplayText !== undefined;
 
     const extras = hasExtras
@@ -350,6 +372,8 @@ export class SessionDispatchAppService {
           ...(input.webDebugCard !== undefined ? { webDebugCard: input.webDebugCard } : {}),
           ...(input.raceResult !== undefined ? { raceResult: input.raceResult } : {}),
           ...(input.xagentDispatch !== undefined ? { xagentDispatch: input.xagentDispatch } : {}),
+          ...(input.sessionLinks?.length ? { sessionLinks: input.sessionLinks } : {}),
+          ...(input.sessionLink !== undefined ? { sessionLink: input.sessionLink } : {}),
           ...(effectiveDisplayText !== undefined ? { displayText: effectiveDisplayText } : {}),
         }
       : undefined;
@@ -427,6 +451,9 @@ export class SessionDispatchAppService {
   }
 
   async steer(input: DispatchSteerInput): Promise<boolean> {
+    if (hasDispatchSessionLinkItems(input.sessionLinks)) {
+      throw new AppCodedError('invalid-params', 'Dispatch SessionLink items must be executed via sessionLink.submit');
+    }
     const ok = await invokeTrimmed(this.deps.sessions, this.deps.sessions.steer, [
       input.sessionId,
       input.text,
@@ -435,6 +462,9 @@ export class SessionDispatchAppService {
       input.displayText,
       input.selections,
       input.xagentDispatch,
+      undefined,
+      undefined,
+      input.sessionLinks,
     ]);
     if (ok) {
       this.deps.xagent?.onParentUserTurn(input.sessionId);
@@ -447,6 +477,9 @@ export class SessionDispatchAppService {
   }
 
   async enqueueRemote(input: DispatchEnqueueInput): Promise<unknown> {
+    if (hasDispatchSessionLinkItems(input.sessionLinks)) {
+      throw new AppCodedError('invalid-params', 'Dispatch SessionLink items must be executed via sessionLink.submit');
+    }
     if (input.resumeHeldQueue === true && this.deps.sessions.outboxEnqueue) {
       this.deps.sessions.outboxEnqueue({
         sessionId: input.sessionId,
@@ -456,6 +489,8 @@ export class SessionDispatchAppService {
         attachments: input.attachments,
         selections: input.selections?.length ? input.selections : undefined,
         xagentDispatch: input.xagentDispatch,
+        sessionLinks: input.sessionLinks?.length ? input.sessionLinks : undefined,
+        sessionLink: input.sessionLink,
         goal: input.goal || undefined,
         resumeHeldQueue: true,
       });
@@ -465,11 +500,15 @@ export class SessionDispatchAppService {
       throw new AppCodedError('internal', 'enqueueRemote unavailable');
     }
     const extras =
-      input.selections?.length || input.displayText !== undefined || input.xagentDispatch !== undefined
+      input.selections?.length ||
+      input.displayText !== undefined ||
+      input.xagentDispatch !== undefined ||
+      input.sessionLinks?.length
         ? {
             ...(input.selections?.length ? { selections: input.selections } : {}),
             ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
             ...(input.xagentDispatch !== undefined ? { xagentDispatch: input.xagentDispatch } : {}),
+            ...(input.sessionLinks?.length ? { sessionLinks: input.sessionLinks } : {}),
           }
         : undefined;
     return this.deps.sessions.enqueueRemote(
@@ -681,10 +720,28 @@ export class SessionDispatchAppService {
   }
 
   outboxReplaceAll(outbox: Record<string, QueuedMessage[]>): void {
+    if (outbox && typeof outbox === 'object') {
+      for (const list of Object.values(outbox)) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            item.sessionLinks !== undefined &&
+            (!Array.isArray(item.sessionLinks) || hasDispatchSessionLinkItems(item.sessionLinks))
+          ) {
+            throw new AppCodedError('invalid-params', 'Dispatch SessionLink items must be executed via sessionLink.submit');
+          }
+        }
+      }
+    }
     this.deps.sessions.outboxReplaceAll?.(outbox);
   }
 
   outboxEnqueue(req: OutboxEnqueueRequest): OutboxMutationResult | undefined {
+    if (req.sessionLinks !== undefined && (!Array.isArray(req.sessionLinks) || hasDispatchSessionLinkItems(req.sessionLinks))) {
+      throw new AppCodedError('invalid-params', 'Dispatch SessionLink items must be executed via sessionLink.submit');
+    }
     return this.deps.sessions.outboxEnqueue?.(req);
   }
 

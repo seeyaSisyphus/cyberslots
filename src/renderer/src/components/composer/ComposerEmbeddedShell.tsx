@@ -18,6 +18,8 @@ export function ComposerEmbeddedShell({
   topRails,
   onDrop,
   onDragOver,
+  onDragEnter,
+  onDragLeave,
   onCollapse,
   children,
 }: {
@@ -27,6 +29,8 @@ export function ComposerEmbeddedShell({
   topRails: ReactNode;
   onDrop: DragEventHandler<HTMLDivElement>;
   onDragOver: DragEventHandler<HTMLDivElement>;
+  onDragEnter?: DragEventHandler<HTMLDivElement>;
+  onDragLeave?: DragEventHandler<HTMLDivElement>;
   onCollapse?: () => void;
   children: ReactNode;
 }): JSX.Element {
@@ -49,6 +53,8 @@ export function ComposerEmbeddedShell({
           data-composer-card=""
           onDrop={onDrop}
           onDragOver={onDragOver}
+          onDragEnter={onDragEnter}
+          onDragLeave={onDragLeave}
           className={`group/composer relative flex flex-col border border-line/70 bg-bg-input shadow-sm ${
             isCard ? 'rounded-2xl' : 'rounded-modal'
           }`}

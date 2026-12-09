@@ -26,6 +26,10 @@ export const CHANNEL_PAYLOAD_MAX_NODES = 64;
 export const CHANNEL_PERF_OVERRIDES: readonly ChannelPerfOverride[] = Object.freeze([
   { channel: 'session:create', transport: 'ipc', profile: 'long-async', reason: 'session creation may start an engine and persist initial state' },
   { channel: 'worktree:', transport: 'ipc', match: 'prefix', profile: 'long-async', reason: 'worktree operations may wait on real git subprocesses' },
+  { channel: 'session-link:submit', transport: 'ipc', profile: 'long-async', reason: 'cross-session dispatch may initialize and prompt target session' },
+  { channel: 'sessionLink.submit', transport: 'rpc', profile: 'long-async', reason: 'cross-session dispatch may initialize and prompt target session' },
+  { channel: 'session-link:outline', transport: 'ipc', profile: 'long-async', reason: 'cross-session outline may async-load target transcript and compaction summary' },
+  { channel: 'sessionLink.outline', transport: 'rpc', profile: 'long-async', reason: 'cross-session outline may async-load target transcript and compaction summary' },
   { channel: 'engine-cli:update', transport: 'ipc', profile: 'long-async', reason: 'engine upgrade may wait on package installation and verification' },
   { channel: 'session:export', transport: 'ipc', profile: 'bulk-transfer', warnMs: PERF_BUDGETS['ipc.long'].warnMs, reason: 'exports may serialize and write a large transcript' },
   { channel: 'session:export-logs', transport: 'ipc', profile: 'bulk-transfer', warnMs: PERF_BUDGETS['ipc.long'].warnMs, reason: 'log exports may serialize and write a large transcript' },

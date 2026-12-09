@@ -44,6 +44,7 @@ import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SessionAccountRecovery } from '../engineAccountRecovery';
 import type { CommandCausalityTracker } from './commandCausality';
 import { SessionPromptCoordinator, type PromptHost } from './sessionPromptCoordinator';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { canSessionTriggerXAgent, isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { SessionPersistenceCoordinator } from './sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator } from './sessionUsageLedgerCoordinator';
@@ -171,6 +172,8 @@ export interface SessionCoordinatorAssemblyDeps {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
       xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
+      sessionLinks?: import('@shared/sessionLink').SessionLinkDraftItem[];
+      sessionLink?: import('@shared/sessionLink').SessionLinkPromptMeta;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -315,6 +318,11 @@ export interface SessionCoordinatorAssemblyDeps {
   onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
   forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
   prepareRaceContextHandover: LifecycleOpsHost['prepareRaceContextHandover'];
+  materializeSessionLinks?: (
+    hostSessionId: string,
+    links: readonly SessionLinkDraftItem[],
+    totalBudget?: number,
+  ) => Promise<string>;
 }
 
 export interface AssembledSessionCoordinators {
@@ -799,6 +807,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     onUserPromptDispatched: (sessionId) => queueCoordinator.onUserPromptDispatched(sessionId),
     onUserTurnDispatched: (sessionId) => eventRouter.domainEvents.emitUserTurnDispatched(sessionId),
     onUserCancel: (sessionId) => queueCoordinator.onUserCancel(sessionId),
+    materializeSessionLinks: deps.materializeSessionLinks,
     onDispatchingEnded: (sessionId) => {
       queueCoordinator.onDispatchingEnded(sessionId);
       const engine = state.sessions.get(sessionId)?.meta.engine;

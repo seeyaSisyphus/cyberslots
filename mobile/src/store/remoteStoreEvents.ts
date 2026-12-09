@@ -10,8 +10,10 @@ import {
   normalizeSubagentApplyStatus,
 } from '@shared/subagentApply';
 import type { RaceArtifactSelection, WebDebugCard } from '@shared/types';
+import { sanitizeSessionLinkDraftItems, type SessionLinkDraftItem } from '@shared/sessionLink';
 import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
+import { handleSessionLinkPushEvent, reconcileMobileSessionLinkSettings } from './sessionLinkEvents';
 
 import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
 import { RpcError } from '../rpc/client';
@@ -77,6 +79,8 @@ export interface QueuedMessage {
   goal?: boolean;
   /** 本队列项挂载的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
+  /** 本队列项附带的跨对话只读引用。 */
+  sessionLinks?: SessionLinkDraftItem[];
 }
 
 /** 队列项 `fileAttachments` 清洗：只保留真正的工作区文件引用，排除上传文档。 */
@@ -322,6 +326,9 @@ export function buildQueuedSnapshotList(prev: QueuedMessage[], items: RemoteQueu
       steerAcked: it.steerAcked === false ? false : undefined,
       goal: it.goal || undefined,
       xagentDispatch: sanitizeXAgentDispatch(it.xagentDispatch ?? old?.xagentDispatch),
+      ...(sanitizeSessionLinkDraftItems(it.sessionLinks ?? old?.sessionLinks)
+        ? { sessionLinks: sanitizeSessionLinkDraftItems(it.sessionLinks ?? old?.sessionLinks) }
+        : {}),
       synced: true,
     };
   });
@@ -369,7 +376,9 @@ export function applyRemoteStoreEvent(
     case 'settings.updated': {
       if (!Array.isArray(p.engineOrder)) break;
       if (!remoteSyncGate.acceptPush('settings', '*', sync).accept) break;
-      set({ settings: p as unknown as PublicSettings });
+      const nextSettings = p as unknown as PublicSettings;
+      set({ settings: nextSettings });
+      reconcileMobileSessionLinkSettings(nextSettings);
       break;
     }
     case SUBAGENT_APPLY_EVENT: {
@@ -617,6 +626,10 @@ export function applyRemoteStoreEvent(
     }
     case 'session.taskProgress': {
       set({ taskProgressByKey: applyTaskProgressEvent(get().taskProgressByKey, p) });
+      break;
+    }
+    case 'sessionLink.changed': {
+      handleSessionLinkPushEvent(p, sync);
       break;
     }
     default:

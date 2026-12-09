@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
+import { hasDispatchSessionLinkItems } from '@shared/sessionLink';
 import { serializeSelections } from '@shared/selectionChips';
 import { promptOriginForQueuedMessage, type ChatSelection, type EngineId, type PromptDeliveryResult, type QueuedMessage, type SessionStatus, type WebDebugCard } from '@shared/types';
 import { shouldHoldAutoDispatchOnTurnEnd, type SteerPolicy } from '@shared/steerPolicy';
 import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE, XAgentDispatchUnavailableError, type XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 
 import type { SteerCancelResult } from '../EngineAdapter';
 import type { PromptOrigin } from '../automatedPromptGuard';
@@ -64,6 +66,8 @@ export interface QueueCoordinatorHost {
       webDebugCard?: WebDebugCard;
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -83,6 +87,7 @@ export interface QueueCoordinatorHost {
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
     webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   setGoal(
@@ -139,6 +144,12 @@ export class SessionQueueCoordinator {
   }
 
   enqueue(input: OutboxEnqueueInput): OutboxMutationResult {
+    if (
+      input.sessionLinks !== undefined &&
+      (!Array.isArray(input.sessionLinks) || hasDispatchSessionLinkItems(input.sessionLinks))
+    ) {
+      throw new Error('Dispatch SessionLink items must be executed via sessionLink.submit');
+    }
     if (input.xagentDispatch !== undefined && !input.goal && this.host.canDispatchXAgent?.(input.sessionId) === false) {
       throw new XAgentDispatchUnavailableError('session_capability');
     }
@@ -205,7 +216,7 @@ export class SessionQueueCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec } = {},
+    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] } = {},
   ): Promise<boolean> {
     this.enqueue({
       sessionId,
@@ -215,6 +226,7 @@ export class SessionQueueCoordinator {
       attachments,
       selections: extras.selections?.length ? extras.selections : undefined,
       xagentDispatch: extras.xagentDispatch,
+      sessionLinks: extras.sessionLinks?.length ? extras.sessionLinks : undefined,
       goal: goal || undefined,
     });
     return true;
@@ -367,6 +379,8 @@ export class SessionQueueCoordinator {
               ...(item.selections?.length ? { selections: item.selections } : {}),
               ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
               ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
+              ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
+              ...(item.sessionLink ? { sessionLink: item.sessionLink } : {}),
               displayText: item.text,
             },
             'dispatch',
@@ -407,6 +421,18 @@ export class SessionQueueCoordinator {
       };
     }
 
+    if (item.sessionLink) {
+      return {
+        sessionId,
+        items: list,
+        outcome: 'rejected',
+        error: L(
+          '跨对话委派任务在目标忙碌排队期间不支持插话引导，请等待当前回合结束后自动按序执行',
+          'Dispatched SessionLink items queued behind an active turn cannot be steered; wait for turn end',
+        ),
+      };
+    }
+
     // Busy: optimistic steer marker before calling adapter (anti-double-dispatch on turn.ended race).
     this.host.outbox.setSteering(sessionId, itemId, true, false);
     if (item.commandId) {
@@ -427,6 +453,7 @@ export class SessionQueueCoordinator {
         item.xagentDispatch,
         item.commandId,
         item.webDebugCard,
+        item.sessionLinks,
       );
     } catch (err) {
       if (isXAgentDispatchUnavailableError(err)) {
@@ -997,6 +1024,8 @@ export class SessionQueueCoordinator {
           ...(item.selections?.length ? { selections: item.selections } : {}),
           ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
           ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
+          ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
+          ...(item.sessionLink ? { sessionLink: item.sessionLink } : {}),
           displayText: item.text,
         },
         undefined,

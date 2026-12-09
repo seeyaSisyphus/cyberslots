@@ -17,6 +17,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type RefObject,
@@ -40,6 +41,8 @@ import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useRaceStore } from '../../store/raceStore';
 import { useRaceRailDismissed } from '../../store/raceRailDismiss';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
+import { startSessionNodeDrag } from '../../utils/sessionDrag';
 import {
   useHostRaceSummary,
   useSessionActivity,
@@ -242,6 +245,9 @@ export function SessionTreeRowShell({
   cardClassName,
   onClick,
   onContextMenu,
+  draggable,
+  onMouseDownCapture,
+  onDragStart,
   children,
 }: {
   sessionId?: string;
@@ -254,6 +260,9 @@ export function SessionTreeRowShell({
   cardClassName: string;
   onClick?: () => void;
   onContextMenu?: (e: ReactMouseEvent<HTMLDivElement>) => void;
+  draggable?: boolean;
+  onMouseDownCapture?: (e: ReactMouseEvent<HTMLDivElement>) => void;
+  onDragStart?: (e: ReactDragEvent<HTMLDivElement>) => void;
   children: ReactNode;
 }): JSX.Element {
   return (
@@ -264,6 +273,9 @@ export function SessionTreeRowShell({
       {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
       <div
         ref={cardRef}
+        draggable={draggable}
+        onMouseDownCapture={onMouseDownCapture}
+        onDragStart={onDragStart}
         onClick={onClick}
         onContextMenu={onContextMenu}
         style={{ marginLeft: depth > 0 ? `${depth * RAIL_STEP}px` : undefined }}
@@ -499,6 +511,8 @@ export function SessionRow({
   const [ctxConfirmArchive, setCtxConfirmArchive] = useState(false);
   // —— F2 / 菜单「重命名」的原位内联编辑 ——
   const [renaming, setRenaming] = useState(false);
+  const sessionLinkEnabled = useSessionLinkStore((s) => s.settings.enabled);
+  const rowDragAllowedRef = useRef(true);
   const [draft, setDraft] = useState(meta.title);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const renameCancelled = useRef(false);
@@ -599,6 +613,23 @@ export function SessionRow({
       childrenCollapsed={childrenCollapsed}
       hasChildRowBelow={hasChildRowBelow}
       cardRef={cardRef}
+      draggable={!renaming && sessionLinkEnabled}
+      onMouseDownCapture={(e) => {
+        const el = e.target as HTMLElement | null;
+        rowDragAllowedRef.current = !el?.closest('button, input, textarea, [data-no-row-drag]');
+      }}
+      onDragStart={(e) => {
+        if (renaming || !sessionLinkEnabled || !rowDragAllowedRef.current) {
+          e.preventDefault();
+          return;
+        }
+        const el = e.target as HTMLElement | null;
+        if (el?.closest('button, input, textarea, [data-no-row-drag]')) {
+          e.preventDefault();
+          return;
+        }
+        startSessionNodeDrag(e, meta, formatSidebarSessionTitle(meta.title) || meta.title, 'sidebar');
+      }}
       onClick={onClick}
       onContextMenu={(e) => {
         e.preventDefault();

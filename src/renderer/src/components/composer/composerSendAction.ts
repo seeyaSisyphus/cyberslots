@@ -1,14 +1,40 @@
 import type { MutableRefObject } from 'react';
 import { applySwarmSlashPrefix } from '@shared/composerLayout';
+import {
+  buildSessionLinkSubmitFingerprint,
+  deriveSessionLinkExecutionPlan,
+  shouldRotateSessionLinkNonce,
+  type SessionLinkDraftItem,
+} from '@shared/sessionLink';
+import {
+  expandSessionLinkDisplayText,
+  pruneOrphanSessionLinkMarkers,
+  stripSessionLinkMarkers,
+} from '@shared/sessionLinkChips';
 import type { ChatSelection } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { showToast } from '../../store/toastStore';
 import type { ChipInputHandle } from '../ChipInput';
 import { annotationAttachmentPaths, type Attachment } from './composerHelpers';
 
 export type ComposerSendOutcome = 'sent' | 'queued' | 'steered' | 'blocked' | 'failed';
+
+const inFlightLinkDispatches = new Set<string>();
+const pendingLinkNonces = new Map<string, { fingerprint: string; nonce: string }>();
+
+function stableLinkNonce(sessionId: string, fingerprint: string): string {
+  const existing = pendingLinkNonces.get(sessionId);
+  if (existing && existing.fingerprint === fingerprint) return existing.nonce;
+  const nonce =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  pendingLinkNonces.set(sessionId, { fingerprint, nonce });
+  return nonce;
+}
 
 export interface ComposerSendContext {
   sessionId: string;
@@ -33,21 +59,33 @@ export interface ComposerSendContext {
   collapseExpanded: () => void;
   xagentDispatch?: XAgentDispatchSpec;
   clearXAgentDraft?: () => void;
+  sessionLinks?: SessionLinkDraftItem[];
+  clearSessionLinks?: () => void;
   onSent?: (outcome: ComposerSendOutcome) => void;
   t: (key: MsgKey) => string;
   force?: boolean;
+  effort?: string;
 }
 
 export function executeComposerSend(ctx: ComposerSendContext): void {
   if (ctx.archived || ctx.hostLocked) return;
   // text state 不含胶囊文本（chip 走 attachments 独立通道）；发送时取
-  // DOM 的完整序列化（含 `name(path)`），供 UserBubble 解析回行内 chip。
-  const rawText = ctx.chipRef.current?.getSerializedText()?.trim() ?? ctx.text.trim();
-  if (!rawText && ctx.attachments.length === 0 && ctx.selections.length === 0) return;
+  // DOM 的完整序列化（含 `name(path)` / `⟦SL:id⟧`），并剪除无 store 背书的孤立标记防泄漏进引擎/气泡。
+  const rawSerializedText = ctx.chipRef.current?.getSerializedText()?.trim() ?? ctx.text.trim();
+  const storeLinks = useSessionLinkStore.getState().getDraftLinks(ctx.sessionId);
+  const sessionLinks = ctx.sessionLinks?.length ? ctx.sessionLinks : storeLinks.length ? storeLinks : undefined;
+  const rawText = pruneOrphanSessionLinkMarkers(rawSerializedText, sessionLinks).trim();
+  const hasLinks = (sessionLinks?.length ?? 0) > 0;
+  if (!rawText && ctx.attachments.length === 0 && ctx.selections.length === 0 && !hasLinks) return;
 
-  // Goal 模式：发送 = 把输入作为 objective 提交，不产出普通对话回合。
+  // Goal 模式：发送 = 把输入作为 objective 提交，不产出普通对话回合；存在跨对话胶囊时显式阻止并保留草稿。
   if (ctx.goalMode) {
-    if (!rawText) return;
+    if (hasLinks) {
+      showToast({ message: ctx.t('sessionLinkGoalConflictToast'), kind: 'warn' });
+      return;
+    }
+    const goalText = stripSessionLinkMarkers(rawText).trim();
+    if (!goalText) return;
     const annPaths = annotationAttachmentPaths(ctx.selections);
     const paths =
       ctx.attachments.length || annPaths.length
@@ -58,11 +96,12 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     ctx.setAttachments([]);
     ctx.setGoalMode(false);
     ctx.chipRef.current?.setPlainText('');
+    ctx.clearSessionLinks?.();
     ctx.collapseExpanded();
     if (ctx.inFlight && (ctx.undoing || !ctx.goalLiveEdit)) {
       void useChatStore
         .getState()
-        .enqueueTo(ctx.sessionId, rawText, paths, undefined, { goal: true })
+        .enqueueTo(ctx.sessionId, goalText, paths, undefined, { goal: true })
         .then(
           (accepted) => ctx.onSent?.(accepted === false ? 'failed' : 'queued'),
           () => ctx.onSent?.('failed'),
@@ -70,13 +109,151 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     } else {
       void useChatStore
         .getState()
-        .setGoalTo(ctx.sessionId, rawText, paths)
+        .setGoalTo(ctx.sessionId, goalText, paths)
         .then(
           (outcome) => ctx.onSent?.(outcome),
           () => ctx.onSent?.('failed'),
         );
     }
     ctx.chipRef.current?.focus();
+    return;
+  }
+
+  const linkPlan = deriveSessionLinkExecutionPlan(sessionLinks);
+  const annPaths = annotationAttachmentPaths(ctx.selections);
+  const paths =
+    ctx.attachments.length || annPaths.length
+      ? Array.from(new Set([...ctx.attachments.map((a) => a.path), ...annPaths]))
+      : undefined;
+  const sels = ctx.selections.length ? ctx.selections : undefined;
+
+  // 含 ⚡ 派发胶囊：只运行目标会话 B，不在宿主 A 上跑模型；若原始派发非法/归档被拒也绝不降级到宿主。
+  if (linkPlan.hasDispatch) {
+    if (linkPlan.rejectedDispatch || !linkPlan.dispatchTarget || !sessionLinks?.length) {
+      showToast({
+        message: ctx.t('sessionLinkDispatchFailedToast').replace('{reason}', ctx.t('failed')),
+        kind: 'warn',
+      });
+      ctx.onSent?.('blocked');
+      return;
+    }
+    if (inFlightLinkDispatches.has(ctx.sessionId)) return;
+    const fullText = rawText;
+    const displayText = expandSessionLinkDisplayText(rawText, sessionLinks) || rawText;
+    const effectiveEffort =
+      ctx.effort ??
+      useChatStore.getState().sessions.find((s) => s.id === linkPlan.dispatchTarget!.targetSessionId)?.effort;
+    const fingerprint = buildSessionLinkSubmitFingerprint({
+      text: fullText,
+      links: sessionLinks,
+      attachmentPaths: paths,
+      selectionKeys: sels?.map((s) => s.id),
+      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+    });
+    const clientNonce = stableLinkNonce(ctx.sessionId, fingerprint);
+    const submittedSerializedTrimmed = rawSerializedText.trim();
+    const submittedPlainTrimmed = stripSessionLinkMarkers(rawText).trim();
+    const submittedStatePlain = ctx.text.trim();
+    const submittedHadSwarm = Boolean(ctx.swarmMode);
+    const submittedHadXAgent = Boolean(ctx.xagentDispatch);
+    const submittedLinkIds = new Set(sessionLinks.map((l) => l.id));
+    const submittedAttPaths = new Set(ctx.attachments.map((a) => a.path));
+    const submittedSelIds = sels ? new Set(sels.map((s) => s.id)) : undefined;
+    inFlightLinkDispatches.add(ctx.sessionId);
+    void window.cyberslots
+      .sessionLinkSubmit({
+        hostSessionId: ctx.sessionId,
+        text: fullText,
+        attachments: paths,
+        selections: sels,
+        links: sessionLinks,
+        displayText,
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        clientNonce,
+      })
+      .then(
+        (ack) => {
+          inFlightLinkDispatches.delete(ctx.sessionId);
+          if (!ack.ok) {
+            if (shouldRotateSessionLinkNonce(ack)) {
+              pendingLinkNonces.delete(ctx.sessionId);
+            }
+            showToast({
+              message:
+                ack.error ||
+                ctx.t('sessionLinkDispatchFailedToast').replace('{reason}', ack.blockedReason || ctx.t('failed')),
+              kind: ack.blockedReason ? 'warn' : 'error',
+            });
+            ctx.onSent?.(ack.blockedReason ? 'blocked' : 'failed');
+            return;
+          }
+          pendingLinkNonces.delete(ctx.sessionId);
+          const liveLinks = useSessionLinkStore.getState().getDraftLinks(ctx.sessionId);
+          const remainingLinks = liveLinks.filter((l) => !submittedLinkIds.has(l.id));
+          if (remainingLinks.length > 0) {
+            useSessionLinkStore.getState().setDraftLinks(ctx.sessionId, remainingLinks);
+          } else {
+            ctx.clearSessionLinks?.();
+            useSessionLinkStore.getState().clearDraftLinks(ctx.sessionId);
+          }
+          if (submittedHadSwarm) ctx.setSwarmMode?.(false);
+          // 仅清理提交瞬间快照对应的内容：若用户在 await 期间继续输入/加附件/加选区/加链接，保留增量编辑不被抹掉。
+          const liveDomTrimmed = ctx.chipRef.current?.getSerializedText().trim();
+          const textUnchanged = liveDomTrimmed === undefined || liveDomTrimmed === submittedSerializedTrimmed;
+          if (textUnchanged) {
+            ctx.setText('');
+            ctx.chipRef.current?.setPlainText('');
+            ctx.collapseExpanded();
+          } else {
+            const chipHandle = ctx.chipRef.current;
+            if (chipHandle) {
+              if (chipHandle.removeSubmittedChips) {
+                chipHandle.removeSubmittedChips(
+                  { linkIds: submittedLinkIds, filePaths: submittedAttPaths, selectionIds: submittedSelIds },
+                  true,
+                );
+              } else {
+                for (const lid of submittedLinkIds) chipHandle.removeSessionLinkChip(lid, true);
+              }
+              if (remainingLinks.length === 0 && (submittedPlainTrimmed || submittedStatePlain)) {
+                // 只删前导已提交纯文本（trimLeadingPlainText 会局部修改文本节点并 emit），不调用 setPlainText 以免抹除并发新增的选区/文件胶囊。
+                const trimmed =
+                  (submittedPlainTrimmed && chipHandle.trimLeadingPlainText?.(submittedPlainTrimmed)) ||
+                  (submittedStatePlain &&
+                    submittedStatePlain !== submittedPlainTrimmed &&
+                    chipHandle.trimLeadingPlainText?.(submittedStatePlain));
+                if (!trimmed && !chipHandle.trimLeadingPlainText && submittedPlainTrimmed) {
+                  const afterStrip = chipHandle.getSerializedText().trim();
+                  if (afterStrip.startsWith(submittedPlainTrimmed)) {
+                    const suffix = afterStrip.slice(submittedPlainTrimmed.length).trimStart();
+                    ctx.setText(suffix);
+                    chipHandle.setPlainText(suffix);
+                  }
+                }
+              }
+            }
+          }
+          for (const a of ctx.attachments) if (a.preview) URL.revokeObjectURL(a.preview);
+          ctx.setAttachments((prev) => (Array.isArray(prev) ? prev.filter((a) => !submittedAttPaths.has(a.path)) : []));
+          if (submittedSelIds) {
+            for (const sid of submittedSelIds) {
+              useChatStore.getState().removeSelection(ctx.sessionId, sid);
+            }
+          }
+          if (submittedHadXAgent) ctx.clearXAgentDraft?.();
+          ctx.onSent?.(ack.queued ? 'queued' : 'sent');
+          ctx.chipRef.current?.focus();
+        },
+        (err) => {
+          inFlightLinkDispatches.delete(ctx.sessionId);
+          const msg = err instanceof Error ? err.message : String(err ?? '');
+          showToast({
+            message: msg || ctx.t('sessionLinkDispatchFailedToast').replace('{reason}', ctx.t('failed')),
+            kind: 'error',
+          });
+          ctx.onSent?.('failed');
+        },
+      );
     return;
   }
 
@@ -87,24 +264,20 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
   }
 
   const fullText = ctx.swarmMode ? applySwarmSlashPrefix(rawText) : rawText;
-  const annPaths = annotationAttachmentPaths(ctx.selections);
-  const paths =
-    ctx.attachments.length || annPaths.length
-      ? Array.from(new Set([...ctx.attachments.map((a) => a.path), ...annPaths]))
-      : undefined;
-  const sels = ctx.selections.length ? ctx.selections : undefined;
   ctx.setText('');
   for (const a of ctx.attachments) if (a.preview) URL.revokeObjectURL(a.preview);
   ctx.setAttachments([]);
   ctx.setSwarmMode?.(false);
   if (sels) useChatStore.getState().clearSelections(ctx.sessionId);
   ctx.chipRef.current?.setPlainText('');
+  ctx.clearSessionLinks?.();
+  useSessionLinkStore.getState().clearDraftLinks(ctx.sessionId);
   ctx.collapseExpanded();
 
   if (ctx.injectable) {
     void useChatStore
       .getState()
-      .steerLive(ctx.sessionId, fullText, paths, sels, ctx.xagentDispatch)
+      .steerLive(ctx.sessionId, fullText, paths, sels, ctx.xagentDispatch, sessionLinks)
       .then(
         (r) => {
           if (r === 'steered') showToast({ message: ctx.t('injectedIntoRunningTurn') });
@@ -122,6 +295,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
         attachments: paths,
         selections: sels,
         xagentDispatch: ctx.xagentDispatch,
+        sessionLinks,
         queuedMessage: false,
       })
       .then(

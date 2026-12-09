@@ -11,6 +11,7 @@ import type { CancelSessionResult, SessionCreateRequest, SessionRaceResultPatchR
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult, RaceGroup } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 import type {
   ChatSelection,
   EngineEvent,
@@ -52,6 +53,7 @@ export interface SessionQueryPort {
   isDispatching?(sessionId: string): boolean;
   isUserStopped?(sessionId: string): boolean;
   getMessages(sessionId: string): UnifiedMessage[];
+  getMessagesAsync?(sessionId: string): Promise<UnifiedMessage[]>;
   transcript(sessionId: string): string;
   changesDigest(sessionId: string): Promise<string>;
   changesDigestMany?(sessionIds: readonly string[]): Promise<string>;
@@ -104,6 +106,8 @@ export interface SessionCommandPort {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -119,6 +123,9 @@ export interface SessionCommandPort {
     displayText?: string,
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
+    webDebugCard?: WebDebugCard,
+    sessionLinks?: SessionLinkDraftItem[],
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   rename(sessionId: string, title: string): void;
@@ -139,6 +146,10 @@ export interface SessionCommandPort {
     opts?: { sentAsGoal?: boolean; selections?: ChatSelection[] },
   ): void;
   appendSystemText(sessionId: string, text: string): Promise<void>;
+  appendSystemNote?(sessionId: string, note: UnifiedMessage): Promise<void>;
+  setSessionLinkMaterializer?(
+    fn: (hostSessionId: string, links: readonly SessionLinkDraftItem[], totalBudget?: number) => Promise<string>,
+  ): void;
   patchRaceResultCard(req: SessionRaceResultPatchRequest): Promise<boolean>;
   linkChanges(hostSessionId: string, builderSessionId: string): void;
   revertBuilderSessions?(

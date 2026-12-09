@@ -11,7 +11,7 @@ import {
 } from './topRailsRegistry';
 
 describe('topRailsRegistry (契约 80 / 492)', () => {
-  it('桌面端 13 个插槽严格遵循契约 80 相对垂直顺序', () => {
+  it('桌面端 14 个插槽严格遵循契约 80 相对垂直顺序', () => {
     expect(DESKTOP_TOP_RAIL_ORDER).toEqual([
       'merge',
       'cron',
@@ -22,6 +22,7 @@ describe('topRailsRegistry (契约 80 / 492)', () => {
       'background',
       'tower',
       'swarm',
+      'sessionLink',
       'shadow',
       'ctx',
       'changes',
@@ -29,7 +30,7 @@ describe('topRailsRegistry (契约 80 / 492)', () => {
     ]);
   });
 
-  it('移动端 15 个插槽严格遵循契约 80 相对垂直顺序', () => {
+  it('移动端 16 个插槽严格遵循契约 80 相对垂直顺序', () => {
     expect(MOBILE_TOP_RAIL_ORDER).toEqual([
       'merge',
       'cron',
@@ -40,6 +41,7 @@ describe('topRailsRegistry (契约 80 / 492)', () => {
       'background',
       'tower',
       'swarm',
+      'sessionLink',
       'shadow',
       'ctx',
       'changes',

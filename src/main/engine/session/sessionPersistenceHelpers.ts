@@ -38,6 +38,7 @@ import { isLegacyStrippedNote } from '@shared/legacyNotes';
 import { isCompactionFailureText } from '@shared/compaction';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { BoundedLruCache } from '@shared/boundedCache';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
@@ -154,6 +155,8 @@ export class SessionPersistenceCoordinator {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       sentAsGoal?: boolean;
       xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      sessionLink?: SessionLinkPromptMeta;
     },
   ): void {
     if (!opts.userMessageId) return;
@@ -169,6 +172,8 @@ export class SessionPersistenceCoordinator {
         raceResult: opts.raceResult,
         sentAsGoal: opts.sentAsGoal || undefined,
         xagentDispatch: opts.xagentDispatch,
+        ...(opts.sessionLinks?.length ? { sessionLinks: opts.sessionLinks } : {}),
+        ...(opts.sessionLink ? { sessionLink: opts.sessionLink } : {}),
         createdAt: Date.now(),
       });
       log.debug('session', 'user message persisted', {

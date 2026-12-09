@@ -33,6 +33,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { XAgentSection } from './SettingsXAgent';
+import { SessionLinkSection } from './SettingsSessionLink';
 import { SettingsComposer } from './SettingsComposer';
 import { VerboseTranscriptCard } from './SettingsVerboseTranscript';
 import { WorktreeManager } from './WorktreeManager';
@@ -208,6 +209,9 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-xagent': [
     'xagentSectionTitle', 'xagentSectionHint', 'xagentEnabledLabel', 'xagentReturnModeLabel',
     'xagentTaskTimeoutLabel', 'xagentWaitTimeoutLabel', 'xagentEngineMatrixTitle',
+    'sessionLinkSettingsTitle', 'sessionLinkSettingEnabled', 'sessionLinkSettingAllowCrossWs',
+    'sessionLinkSettingMcpTools', 'sessionLinkSettingDefaultScope', 'sessionLinkSettingDefaultAwaitReturn',
+    'sessionLinkSettingMaxDepth', 'sessionLinkSettingMaxFanout',
   ],
   'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
   'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset', 'wtManageSection', 'wtManageBranchesSection'],
@@ -1243,7 +1247,13 @@ function ToolPane({ tool, settings, commit, searchQuery }: { tool: ToolId; searc
     case 'tool-skills':
       return <SkillsSection settings={settings} commit={commit} />;
     case 'tool-xagent':
-      return <XAgentSection settings={settings} commit={commit} />;
+      // 跨引擎子代理（XAgent）与跨对话互读/派发（SessionLink）同属「让 AI 调度别的执行体」，同页上下排。
+      return (
+        <>
+          <XAgentSection settings={settings} commit={commit} />
+          <SessionLinkSection settings={settings} commit={commit} />
+        </>
+      );
     case 'tool-title':
       return <TitleGenSection settings={settings} commit={commit} />;
     case 'tool-worktree':

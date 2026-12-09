@@ -15,6 +15,7 @@ import type { AppUpdateState } from '@shared/appUpdate';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
+import type { SessionLinkUiStateSnapshot } from '@shared/sessionLink';
 
 // 首帧主题、缩放与平台标识注入：必须在页面脚本执行前同步设置 <html data-mode> /
 // <html data-platform> / `--cs-zoom`，否则深色/白色主题闪烁且 macOS 无法在首帧按正确缩放预留红绿灯安全区。
@@ -183,8 +184,8 @@ const api: CyberSlotsApi = {
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
   sessionMessageExists: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMessageExists, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
-  sessionSteer: (sessionId, text, attachments, messageId, displayText, selections, xagentDispatch) =>
-    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText, selections, xagentDispatch),
+  sessionSteer: (sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks) =>
+    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks),
   sessionCancelSteer: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionCancelSteer, sessionId, messageId),
   sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
@@ -783,6 +784,17 @@ const api: CyberSlotsApi = {
     ): void => listener(payload);
     ipcRenderer.on(IPC.xagentAskReturnReady, wrapped);
     return () => ipcRenderer.removeListener(IPC.xagentAskReturnReady, wrapped);
+  },
+  sessionLinkListCandidates: (req) => ipcRenderer.invoke(IPC.sessionLinkListCandidates, req),
+  sessionLinkOutline: (req) => ipcRenderer.invoke(IPC.sessionLinkOutline, req),
+  sessionLinkSubmit: (req) => ipcRenderer.invoke(IPC.sessionLinkSubmit, req),
+  sessionLinkState: () => ipcRenderer.invoke(IPC.sessionLinkState),
+  sessionLinkCancel: (linkId) => ipcRenderer.invoke(IPC.sessionLinkCancel, linkId),
+  sessionLinkDismissAlerts: (sessionId) => ipcRenderer.invoke(IPC.sessionLinkDismissAlerts, sessionId),
+  onSessionLinkChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, snapshot: SessionLinkUiStateSnapshot): void => listener(snapshot);
+    ipcRenderer.on(IPC.sessionLinkChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.sessionLinkChanged, wrapped);
   },
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile: (file) => webUtils.getPathForFile(file),

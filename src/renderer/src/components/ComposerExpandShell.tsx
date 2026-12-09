@@ -20,6 +20,8 @@ export function ComposerExpandShell({
   topRails,
   onDrop,
   onDragOver,
+  onDragEnter,
+  onDragLeave,
   children,
 }: {
   expanded: boolean;
@@ -29,6 +31,8 @@ export function ComposerExpandShell({
   topRails: ReactNode;
   onDrop: DragEventHandler<HTMLDivElement>;
   onDragOver: DragEventHandler<HTMLDivElement>;
+  onDragEnter?: DragEventHandler<HTMLDivElement>;
+  onDragLeave?: DragEventHandler<HTMLDivElement>;
   children: ReactNode;
 }): JSX.Element {
   const outerRef = useRef<HTMLDivElement>(null);
@@ -62,6 +66,8 @@ export function ComposerExpandShell({
           data-composer-phase={phase}
           onDrop={onDrop}
           onDragOver={onDragOver}
+          onDragEnter={onDragEnter}
+          onDragLeave={onDragLeave}
           className={
             floating
               ? // 顶缘零内缩：卡片上边线直接落在对话内容区上缘（标题栏下沿），顶部两角同步切平

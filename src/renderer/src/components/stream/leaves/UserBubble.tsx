@@ -17,6 +17,7 @@ import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw
 
 import type { UndoPreview } from '@shared/ipc';
 import { selectionChipMarker } from '@shared/selectionChips';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { escapeHtml } from '@shared/text';
 import type { ChatSelection, UnifiedMessage, WebDebugCard } from '@shared/types';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
@@ -35,6 +36,7 @@ import { UserAttachments } from '../../UserAttachments';
 import { uploadedDocumentNames, UserDocumentChips } from '../../UserDocumentChips';
 import { FileChip } from './MdCode';
 import { UserMessageFlagBadge } from '../../UserMessageFlagBadge';
+import { UserSessionLinkRow } from '../../sessionLink/UserSessionLinkRow';
 
 // ------------------------------------------------------ user attachments
 // 图片附件区（缩略图 / 灯箱 / 读盘失败退化为文件 chip）已整体外移到叶子模块
@@ -51,11 +53,12 @@ function renderUserTextWithChips(
   text: string,
   attachments: string[] | undefined,
   selections: ChatSelection[] | undefined,
+  sessionLinks: SessionLinkDraftItem[] | undefined,
   sessionId: string,
   t: (key: MsgKey, params?: Record<string, string | number>) => string,
   onOpenSelection?: (sel: ChatSelection) => void,
 ): ReactNode {
-  const parts = splitChipMarkers(text, attachments, selections, t);
+  const parts = splitChipMarkers(text, attachments, selections, t, sessionLinks);
   if (!parts) return text;
 
   return (
@@ -141,6 +144,36 @@ function renderUserTextWithChips(
               </Tip>
             );
           }
+          case 'sessionLink': {
+            const matchedLink = sessionLinks?.find((l) => l.id === seg.id);
+            const targetTitle = matchedLink?.targetTitle || seg.title;
+            const isDispatch = seg.mode === 'dispatch';
+            const linkTip = (
+              <div className="space-y-0.5">
+                <div className="font-semibold text-ink">
+                  {isDispatch ? t('sessionLinkDispatchChipPrefix') : t('sessionLinkReadChipPrefix')} · {targetTitle}
+                </div>
+                <div className="pt-0.5 text-[11px] font-medium text-accent">{t('sessionLinkOpenTarget')}</div>
+              </div>
+            );
+            return (
+              <Tip key={`sl-${seg.id}-${i}`} content={linkTip}>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    useChatStore.getState().selectSession(seg.targetSessionId);
+                  }}
+                  className={`oc-file-chip oc-sl-chip cursor-pointer text-left transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] ${
+                    isDispatch ? 'oc-sl-dispatch' : 'oc-sl-read'
+                  }`}
+                >
+                  <span className="oc-sl-icon">{isDispatch ? '⚡' : '📖'}</span>
+                  <span>{targetTitle}</span>
+                </button>
+              </Tip>
+            );
+          }
         }
       })}
     </>
@@ -160,6 +193,7 @@ export async function buildQuestionCopyHtml(
   attachments: string[] | undefined,
   selections: ChatSelection[] | undefined,
   t: (key: MsgKey, params?: Record<string, string | number>) => string,
+  sessionLinks?: SessionLinkDraftItem[],
 ): Promise<string> {
   // 批注自带截图已由 data-sels 快照携带并在重发时经 annotationAttachmentPaths 自动带出，
   // 排除出 data-copy-img 避免粘回输入框重发时另存为新临时路径导致重复上送两份图。
@@ -178,7 +212,7 @@ export async function buildQuestionCopyHtml(
     const dataUrl = await window.cyberslots.attachmentDataUrl(p).catch(() => null);
     if (dataUrl) imgTags.push(`<img data-copy-img="1" src="${dataUrl}" alt="">`);
   }
-  const parts = splitChipMarkers(text, attachments, selections, t);
+  const parts = splitChipMarkers(text, attachments, selections, t, sessionLinks);
   const presentSelIds = new Set(
     (parts ?? []).flatMap((seg) => (seg.type === 'sel' || seg.type === 'ann' ? [seg.id] : [])),
   );
@@ -197,6 +231,7 @@ export async function buildQuestionCopyHtml(
       if (seg.type === 'text') body += escapeHtml(seg.text);
       else if (seg.type === 'file') body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}">${escapeHtml(seg.name)}</span>`;
       else if (seg.type === 'sel') body += `<span data-chip="1" data-name="${escapeAttr(seg.name + seg.rangeLabel)}" data-path="${escapeAttr(seg.path)}" data-selid="${escapeAttr(seg.id)}"><span>${escapeHtml(seg.name)}</span><span class="oc-sel-range">${escapeHtml(seg.rangeLabel)}</span></span>`;
+      else if (seg.type === 'sessionLink') body += `<span data-chip="1" data-slid="${escapeAttr(seg.id)}" data-sltarget="${escapeAttr(seg.targetSessionId)}" data-slmode="${escapeAttr(seg.mode)}" data-name="${escapeAttr(seg.title)}" data-path="${escapeAttr(seg.targetSessionId)}">${seg.mode === 'dispatch' ? '⚡' : '📖'} ${escapeHtml(seg.title)}</span>`;
       else body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}" data-annid="${escapeAttr(seg.id)}">🔖 ${escapeHtml(seg.name)}</span>`;
     }
   } else {
@@ -453,7 +488,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
       // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
       // 单图时再附原生位图表示，外部应用（微信/Word 等）可直接粘出图片。
       // 富路径失败由 copyRich 内部退回纯文本。
-      const html = await buildQuestionCopyHtml(msg.text, msg.attachments, msg.selections, t);
+      const html = await buildQuestionCopyHtml(msg.text, msg.attachments, msg.selections, t, msg.sessionLinks);
       // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
       // 兜住它，让 text/plain + text/html 照常写进去。
       const imageDataUrl =
@@ -510,6 +545,12 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           ))}
           {/* 调试数据魔法贴：摘要卡 + 折叠原文；普通提问仍走原正文渲染 */}
           {msg.webDebugCard && <WebDebugMagicCard msg={msg} />}
+          {/* 未含行内 `⟦SL:id⟧` 标记的关联会话胶囊（如移动端发起或纯附加元数据） */}
+          <UserSessionLinkRow
+            sessionLinks={msg.sessionLinks}
+            text={msg.text}
+            bottomMarginClass={hasFollowingContent ? 'mb-1.5' : ''}
+          />
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览）；纯卡片提问不占空行 */}
           {!msg.webDebugCard && !!msg.text && (
             <>
@@ -519,7 +560,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
               className="overflow-hidden"
               style={textExpanded || !clamped ? undefined : { maxHeight: clampPx }}
             >
-              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t, (sel) => setViewing({ list: [sel], index: 0 }))}
+              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, msg.sessionLinks, sessionId, t, (sel) => setViewing({ list: [sel], index: 0 }))}
             </div>
             {overflowing && !textExpanded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-hover to-transparent" />
@@ -538,7 +579,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           )}
         </div>
         </div>
-        <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
+        <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} sessionLink={msg.sessionLink} />
       </div>
       {/* 操作行常驻占位在气泡下方（hover 才显现，避免悬浮时布局跳动）：
           纯图标 + title 悬浮提示 — 复制提问 / 回退到此处。 */}

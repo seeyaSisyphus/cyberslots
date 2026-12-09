@@ -1,7 +1,9 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, GitBranch, Image, Info, Lightbulb, Play, Copy, Check, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
 
-import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceResult, SessionLinkDraftItem } from '../rpc/protocol';
+import { makeSessionLinkMarker } from '@shared/sessionLinkChips';
+import { SessionLinkAuditBubble } from './SessionLinkAuditBubble';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
@@ -169,6 +171,17 @@ export function MessageBubble({
     case 'error':
       return <ErrorBubble msg={msg} />;
     case 'system':
+      if (msg.notice?.type === 'sessionLink') {
+        return (
+          <SessionLinkAuditBubble
+            notice={msg.notice}
+            fallbackText={msg.text}
+            onOpenSession={(targetId) => {
+              window.location.hash = `#session/${targetId}`;
+            }}
+          />
+        );
+      }
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
       if (msg.text.startsWith('⇄')) {
         return <EngineSwitchDivider msg={msg} />;
@@ -806,7 +819,10 @@ function UserMessageBubble({
   // 主进程预计算）合成候选标记，把正文里的标记原位切回胶囊（共享 fileChips 单实现，
   // 与桌面气泡同口径；无命中 → null 原样纯文本渲染）。
   const chipSegs = useMemo(() => {
-    type Seg = { type: 'file'; name: string; path: string } | { type: 'sel'; ref: RemoteSelectionRef };
+    type Seg =
+      | { type: 'file'; name: string; path: string }
+      | { type: 'sel'; ref: RemoteSelectionRef }
+      | { type: 'sessionLink'; link: SessionLinkDraftItem };
     const markers: { marker: string; seg: Seg }[] = [];
     for (const p of msg.fileAttachments ?? []) {
       markers.push({ marker: fileChipMarker(p), seg: { type: 'file', name: fileChipName(p), path: p } });
@@ -814,8 +830,15 @@ function UserMessageBubble({
     for (const s of msg.selections ?? []) {
       markers.push({ marker: s.marker, seg: { type: 'sel', ref: s } });
     }
+    for (const link of msg.sessionLinks ?? []) {
+      markers.push({ marker: makeSessionLinkMarker(link.id), seg: { type: 'sessionLink', link } });
+    }
     return splitTextByMarkers(msg.text, markers);
-  }, [msg.text, msg.fileAttachments, msg.selections]);
+  }, [msg.text, msg.fileAttachments, msg.selections, msg.sessionLinks]);
+  const standaloneLinks = useMemo(
+    () => (msg.sessionLinks ?? []).filter((l) => !msg.text || !msg.text.includes(makeSessionLinkMarker(l.id))),
+    [msg.sessionLinks, msg.text],
+  );
   // 直接发送的浏览器批注在 msg.text 为空或正文未嵌入 marker 时，独立展示批注胶囊并启用实体块排版。
   const standaloneAnnRefs = useMemo(
     () => (msg.selections ?? []).filter((s) => s.kind === 'annotation' && (!msg.text || !msg.text.includes(s.marker))),
@@ -942,6 +965,28 @@ function UserMessageBubble({
             ))}
           </div>
         )}
+        {standaloneLinks.length > 0 && (
+          <div className={`flex flex-wrap gap-1 ${debugCard || msg.text.trim() ? 'mb-1.5' : ''}`}>
+            {standaloneLinks.map((link) => (
+              <button
+                key={link.id}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  window.location.hash = `#session/${link.targetSessionId}`;
+                }}
+                className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-px text-[0.9em] transition active:opacity-70 ${
+                  link.mode === 'dispatch'
+                    ? 'border-accent/45 bg-accent/12 text-ink'
+                    : 'border-info/35 bg-info/10 text-ink'
+                }`}
+              >
+                <span>{link.mode === 'dispatch' ? '⚡' : '📖'}</span>
+                <span className="truncate">{link.targetTitle || link.targetSessionId}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {debugCard && <WebDebugMagicCard card={debugCard} rawText={msg.text} />}
         {!debugCard && !!msg.text && (
         <>
@@ -961,6 +1006,23 @@ function UserMessageBubble({
                     <span key={i}>{seg.text}</span>
                   ) : seg.type === 'file' ? (
                     <FileRefChip key={`${seg.path}#${i}`} path={seg.path} onOpen={onOpenFileRef} />
+                  ) : seg.type === 'sessionLink' ? (
+                    <button
+                      key={`${seg.link.id}#${i}`}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        window.location.hash = `#session/${seg.link.targetSessionId}`;
+                      }}
+                      className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-px align-baseline text-[0.9em] transition active:opacity-70 ${
+                        seg.link.mode === 'dispatch'
+                          ? 'border-accent/45 bg-accent/12 text-ink'
+                          : 'border-info/35 bg-info/10 text-ink'
+                      }`}
+                    >
+                      <span>{seg.link.mode === 'dispatch' ? '⚡' : '📖'}</span>
+                      <span className="truncate">{seg.link.targetTitle || seg.link.targetSessionId}</span>
+                    </button>
                   ) : (
                     <SelRefChip key={`${seg.ref.id}#${i}`} selRef={seg.ref} onOpen={onOpenSelection ? (r) => onOpenSelection(msg.id, r) : undefined} />
                   ),
@@ -992,7 +1054,7 @@ function UserMessageBubble({
         )}
         </div>
       </div>
-      <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
+      <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} sessionLink={msg.sessionLink} />
       <Lightbox
         srcs={previews ?? []}
         index={zoomIndex}

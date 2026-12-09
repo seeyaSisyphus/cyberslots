@@ -42,7 +42,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       return deliverOrQueuePromptImpl(get, sessionId, opts);
     },
 
-    async steerLive(sessionId, text, attachments, selections, xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec) {
+    async steerLive(sessionId, text, attachments, selections, xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec, sessionLinks?: import('@shared/sessionLink').SessionLinkDraftItem[]) {
       // 空闲/出错会话没有可注入的回合 — 走统一投递/排队入口（队列非空时保 FIFO 并解除扣留，队空直发并携带完整附件与选区）。
       if (!isSessionPromptInFlight(get(), sessionId)) {
         return deliverOrQueuePromptImpl(get, sessionId, {
@@ -50,6 +50,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
           attachments,
           selections,
           xagentDispatch,
+          sessionLinks,
           queuedMessage: false,
         });
       }
@@ -67,6 +68,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
           text,
           selections,
           xagentDispatch,
+          sessionLinks,
         );
       } catch (err) {
         if (isXAgentDispatchUnavailableError(err)) {
@@ -78,6 +80,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
                 attachments,
                 selections,
                 xagentDispatch: withoutXAgentDispatchId(xagentDispatch),
+                sessionLinks,
                 nonce: Date.now(),
               },
             },
@@ -90,7 +93,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       }
       if (ok) return 'steered';
       // 降级入队必须连同附件与选区 —— 只 enqueue 正文会把它们静默丢掉；并等待权威入队回执。
-      const queued = await get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch });
+      const queued = await get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch, sessionLinks });
       return queued ? 'queued' : 'failed';
     },
 
@@ -112,6 +115,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
               selections,
               goal: extra?.goal,
               xagentDispatch: withoutXAgentDispatchId(extra?.xagentDispatch),
+              sessionLinks: extra?.sessionLinks,
               nonce: Date.now(),
             },
           },

@@ -206,9 +206,9 @@ const under = (p, prefix) => p === prefix || p.startsWith(prefix.endsWith('/') ?
 const isClient = (p) => under(p, 'src/renderer') || under(p, 'mobile/src') || under(p, 'src/shared-ui');
 const isBrowser = (p) => under(p, 'src/main/browser');
 const isWebBrowser = (p) => under(p, 'src/main/webbrowser');
-const FEATURES = ['src/main/race', 'src/main/cron'];
+const FEATURES = ['src/main/race', 'src/main/cron', 'src/main/sessionLink'];
 const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/remote'];
-const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/index.ts'];
+const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/sessionLink', 'src/main/remote', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/index.ts'];
 /** D9：应用服务层的反向禁入面（传输层 + 客户端 + 宿主装配/进程入口）。 */
 const APP_FORBIDDEN = [
   'src/main/remote',
@@ -227,6 +227,7 @@ const CORE_NO_REMOTE_DIRS = [
   'src/main/cron',
   'src/main/race',
   'src/main/xagent',
+  'src/main/sessionLink',
 ];
 /** D12：已收口至 ApplicationServices 的纯逻辑/真源模块，传输层与客户端不得绕过直连。 */
 const TRANSPORT_FORBIDDEN_DIRECT = [
@@ -247,10 +248,11 @@ const RPC_HANDLER_DOMAIN_DIRS = [
   'src/main/worktree',
   'src/main/extension',
   'src/main/notify',
+  'src/main/sessionLink',
 ];
 /** D12：IPC 域注册模块禁止运行时直连已由 ApplicationServices 封装的领域目录（type 放行）。 */
 const IPC_DOMAIN_MOD_RE = /^src\/main\/ipc\/[^/]+\.ipc\.ts$/;
-const IPC_CONVERGED_DOMAIN_DIRS = ['src/main/cron', 'src/main/race', 'src/main/worktree'];
+const IPC_CONVERGED_DOMAIN_DIRS = ['src/main/cron', 'src/main/race', 'src/main/worktree', 'src/main/sessionLink'];
 const D15_FROM_RE = /^src\/renderer\/src\/components\/|^mobile\/src\/(?:components|pages)\//u;
 const D15_CONVERSATION_RE = /(?:^|\/)(?:ChatView|MessageList|MessageItem|MessageBubble|Race[^/]*|SideChat[^/]*|StreamPane|SessionPage|TurnParts|TurnRail|PermissionSheet|QuestionPin|PlanDocPanel|PlanWidget|BackgroundRail|WorkflowRail|SessionUsageChip|Composer)\.tsx$|\/(?:race|stream)\/|^mobile\/src\/pages\/session\//u;
 const D15_TARGET_RE = /(?:chatStoreRuntime|messageStore|messageFold|messageFoldHelpers|messageOps|messageWindow)\.ts$/u;
@@ -710,6 +712,12 @@ function selftest() {
     put('src/main/remote/rpcBadRoutes.ts', "import { wtSvc } from '../worktree/svc';\nexport const rbr = wtSvc;\n"); // 反例：rpc*Routes→worktree 值依赖
     put('src/main/ipc/cron.ipc.ts', "import { runner } from '../cron/runner';\nexport const ic = runner;\n"); // 反例：ipc/*.ipc→cron 值依赖
     put('src/main/ipc/race.ipc.ts', "import type { R } from '../race/r';\nexport type IR = R;\n"); // 正例：ipc/*.ipc→race type-only
+    put('src/main/sessionLink/s.ts', 'export const sl = 1;\n');
+    put('src/main/sessionLink/badEng.ts', "import { x } from '../engine/m';\nexport const b = x;\n"); // D4/D3 反例
+    put('src/main/sessionLink/okEng.ts', "import type { M } from '../engine/m';\nexport type O = M;\n"); // D4 正例
+    put('src/main/sessionLink/badRemote.ts', "import { rpc } from '../remote/rpc';\nexport const br = rpc;\n"); // D11 反例
+    put('src/main/ipc/sessionLinkBad.ipc.ts', "import { sl } from '../sessionLink/s';\nexport const isb = sl;\n"); // D12 反例
+    put('src/main/ipc/sessionLink.ipc.ts', "import type { sl } from '../sessionLink/s';\nexport type IS = typeof sl;\n"); // D12 正例
     // D10 扩面：src/main/engine/session/** 同样禁止直接 import 具体引擎模块
     put(
       'src/main/engine/session/badCoord.ts',
@@ -824,6 +832,11 @@ function selftest() {
     expect(has('D12', 'src/main/remote/rpcBadRoutes.ts', 'src/main/worktree/svc.ts'), 'D12 应拦 rpc*Routes→worktree 值依赖');
     expect(has('D12', 'src/main/ipc/cron.ipc.ts', 'src/main/cron/runner.ts'), 'D12 应拦 ipc/*.ipc→cron 值依赖');
     expect(!has('D12', 'src/main/ipc/race.ipc.ts', 'src/main/race/r.ts'), 'D12 不应拦 ipc/*.ipc→race type');
+    expect(has('D4', 'src/main/sessionLink/badEng.ts', 'src/main/engine/m.ts'), 'D4 应拦 sessionLink→engine 值依赖');
+    expect(!has('D4', 'src/main/sessionLink/okEng.ts', 'src/main/engine/m.ts'), 'D4 不应拦 sessionLink→engine type');
+    expect(has('D11', 'src/main/sessionLink/badRemote.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 sessionLink→remote');
+    expect(has('D12', 'src/main/ipc/sessionLinkBad.ipc.ts', 'src/main/sessionLink/s.ts'), 'D12 应拦 ipc/*.ipc→sessionLink 值依赖');
+    expect(!has('D12', 'src/main/ipc/sessionLink.ipc.ts', 'src/main/sessionLink/s.ts'), 'D12 不应拦 ipc/*.ipc→sessionLink type');
     expect(has('D13', 'src/main/ipc/engine.ipc.ts', 'src/main/engine/codex/b.ts'), 'D13 应拦 ipc→具体引擎');
     expect(has('D13', 'src/renderer/src/components/Composer.tsx', 'src/renderer/src/components/composer/AntigravityAccountMenu.tsx'), 'D13 应拦 Composer→具体引擎 UI 子模块');
     expect(has('D15', 'src/renderer/src/components/mission/BadPanel.tsx', 'src/renderer/src/store/chatStoreRuntime.ts'), 'D15 应拦总控台→chatStoreRuntime');

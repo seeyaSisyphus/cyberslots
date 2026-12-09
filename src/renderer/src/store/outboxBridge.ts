@@ -124,6 +124,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     cronTaskName?: string;
     goal?: boolean;
     xagentDispatch?: QueuedMessage['xagentDispatch'];
+    sessionLinks?: QueuedMessage['sessionLinks'];
     webDebugCard?: QueuedMessage['webDebugCard'];
     resumeHeldQueue?: boolean;
   },
@@ -141,6 +142,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     cronTaskName: extra?.cronTaskName,
     goal: extra?.goal,
     xagentDispatch: extra?.xagentDispatch,
+    ...(extra?.sessionLinks?.length ? { sessionLinks: extra.sessionLinks } : {}),
     createdAt: Date.now(),
   };
   let prevQueue: QueuedMessage[] | undefined;
@@ -163,6 +165,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
       cronTaskName: extra?.cronTaskName,
       goal: extra?.goal,
       xagentDispatch: extra?.xagentDispatch,
+      ...(extra?.sessionLinks?.length ? { sessionLinks: extra.sessionLinks } : {}),
       ...(extra?.resumeHeldQueue ? { resumeHeldQueue: true } : {}),
     })
     .then((res) => {

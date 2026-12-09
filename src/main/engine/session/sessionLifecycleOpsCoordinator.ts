@@ -33,6 +33,7 @@ import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -926,7 +927,7 @@ export class SessionLifecycleOpsCoordinator {
   async undoToMessage(
     sessionId: string,
     messageId: string,
-  ): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec }> {
+  ): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] }> {
     const s = this.host.require(sessionId);
     const ctrl = this.controlState(sessionId, s);
     const undoDecision = evaluateHostControlCommand(ctrl, 'undo');
@@ -1054,6 +1055,7 @@ export class SessionLifecycleOpsCoordinator {
         selections: target.selections,
         sentAsGoal: target.sentAsGoal,
         xagentDispatch: target.xagentDispatch,
+        ...(target.sessionLinks?.length ? { sessionLinks: target.sessionLinks } : {}),
       };
     } finally {
       this.host.undoingSessions.delete(sessionId);
@@ -1125,7 +1127,7 @@ export class SessionLifecycleOpsCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec } = {},
+    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] } = {},
   ): Promise<boolean> {
     if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
     return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);

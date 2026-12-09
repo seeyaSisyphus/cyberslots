@@ -29,6 +29,7 @@ import type {
 } from './remote';
 import type { RemoteSyncLane } from './remoteSync';
 import type { XAgentTaskPublicView } from './xagent';
+import type { SessionLinkLoopAlert, SessionLinkRecordView } from './sessionLink';
 
 export interface RemoteDispatchAbortedEvent {
   sessionId: string;
@@ -96,6 +97,7 @@ export interface RemoteEventMap {
   };
   'xagent.askReturnReady': { parentSessionId: string; tasks: XAgentTaskPublicView[] };
   'xagent.tasksChanged': { parentSessionId: string; tasks: XAgentTaskPublicView[] };
+  'sessionLink.changed': { records: SessionLinkRecordView[]; alerts: SessionLinkLoopAlert[] };
 }
 
 export type RemoteEventMethod = keyof RemoteEventMap;
@@ -469,6 +471,16 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['parentSessionId'] },
     sync: { lane: 'xagent', keyFields: ['parentSessionId'] },
+  },
+  'sessionLink.changed': {
+    method: 'sessionLink.changed',
+    delivery: 'broadcast',
+    payloadKind: 'snapshot',
+    consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
+    replay: { kind: 'global-idempotent' },
+    sync: { lane: 'sessionLinks', keyFields: [], authoritative: true },
   },
 };
 
