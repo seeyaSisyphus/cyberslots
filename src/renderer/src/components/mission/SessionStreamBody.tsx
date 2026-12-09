@@ -6,7 +6,7 @@ import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { useT } from '../../i18n';
 import { BackToBottom } from '../BackToBottom';
 import MessageList from '../MessageList';
-import PermissionSheet from '../PermissionSheet';
+import PermissionSheet, { type PermissionSheetHostMode } from '../PermissionSheet';
 import QuestionPin from '../QuestionPin';
 import { StreamNavigateContext } from '../stream/StreamFoldContext';
 
@@ -17,6 +17,7 @@ export interface SessionStreamBodyProps {
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
   showPermissionSheet?: boolean;
+  permissionHostMode?: PermissionSheetHostMode;
   showQuestionPin?: boolean;
   containOverscroll?: boolean;
   onNavigateToSession?: (sessionId: string) => void;
@@ -44,6 +45,7 @@ export function SessionStreamBody({
   fetchTurnCosts = true,
   disableTranscriptHost = true,
   showPermissionSheet = false,
+  permissionHostMode = 'chat',
   showQuestionPin = false,
   containOverscroll = true,
   onNavigateToSession,
@@ -89,7 +91,11 @@ export function SessionStreamBody({
   return (
     <StreamNavigateContext.Provider value={onNavigateToSession}>
       <div className={`flex min-h-0 flex-1 flex-col ${className ?? ''}`.trim()}>
-        <div className="relative min-h-0 flex-1">
+        <div
+          className={`relative min-h-0 flex-1 ${
+            showPermissionSheet && permissionHostMode === 'mission-card' ? 'min-h-[72px]' : ''
+          }`.trim()}
+        >
           <div
             ref={stick.scrollRef}
             onScroll={stick.onScroll}
@@ -145,7 +151,13 @@ export function SessionStreamBody({
           {footerOverlay}
         </div>
 
-        {showPermissionSheet && <PermissionSheet sessionId={sessionId} />}
+        {showPermissionSheet && (
+          <PermissionSheet
+            sessionId={sessionId}
+            hostMode={permissionHostMode}
+            fallbackMessages={messages}
+          />
+        )}
       </div>
     </StreamNavigateContext.Provider>
   );

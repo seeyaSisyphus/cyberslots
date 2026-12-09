@@ -472,7 +472,8 @@ function LiveSessionCardInner({
         maxTurns={2}
         fetchTurnCosts={false}
         disableTranscriptHost={true}
-        showPermissionSheet={false}
+        showPermissionSheet={!quickZoomActive}
+        permissionHostMode="mission-card"
         containOverscroll={false}
         omittedTurnsOverride={model.liveTailOmittedTurns}
         hasEarlierOverride={model.liveTailHasEarlier}

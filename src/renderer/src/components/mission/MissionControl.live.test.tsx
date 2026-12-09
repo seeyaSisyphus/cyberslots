@@ -424,12 +424,14 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
       </>,
     );
 
-    // 实况网格卡片内不渲染 PermissionSheet；实况视图本身已持有 1 份视口 pin
+    // 实况网格卡片内直接拉取 PermissionSheet（mission-card 紧凑模式），且实况视图本身已持有 1 份视口 pin
     const gridCard = container.querySelector('[data-mc-card="s-zoom"]')!;
-    expect(gridCard.textContent).not.toContain('允许一次');
+    const cardSheet = gridCard.querySelector('[data-permission-sheet="mission-card"]');
+    expect(cardSheet).not.toBeNull();
+    expect(gridCard.textContent).toContain('允许一次');
     expect(getHistoryPinCount('s-zoom')).toBe(1);
 
-    // 点击 [⤢] 放大视图（引用计数升为 2）
+    // 点击 [⤢] 放大视图（引用计数升为 2）：底层网格卡让渡 PermissionSheet 给 Quick Zoom，全页保持单点作答框
     const zoomBtn = gridCard.querySelector<HTMLButtonElement>('button[aria-label="放大视图"]')!;
     await act(async () => {
       zoomBtn.click();
@@ -438,12 +440,14 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(useChatStore.getState().missionZoomSessionId).toBe('s-zoom');
     expect(pinnedHistories.has('s-zoom')).toBe(true);
     expect(getHistoryPinCount('s-zoom')).toBe(2);
+    expect(gridCard.querySelector('[data-permission-sheet]')).toBeNull();
 
     const windowRoot = document.body.querySelector('[data-layer-root="window"]')!;
     const surface = windowRoot.querySelector<HTMLElement>('[data-layer-source="mission.quickZoom"]')!;
     expect(surface).not.toBeNull();
     expect(surface.getAttribute('data-layer-scope')).toBe('window');
     expect(surface.querySelector('.scroll-quiet')?.className).toContain('overscroll-contain');
+    expect(surface.querySelector('[data-permission-sheet="chat"]')).not.toBeNull();
 
     // Zoom 内渲染 PermissionSheet 且可直批
     const allowBtn = Array.from(surface.querySelectorAll('button')).find((b) =>
@@ -3061,5 +3065,173 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('LiveSessionCard 卡内直接弹出 ask_user 作答框：支持选项作答、自由文本提交与「稍后决定」收起/恢复', async () => {
+    const answerSpy = vi.fn().mockResolvedValue(undefined);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionAnswerPermission = answerSpy;
+
+    const askMsg: UnifiedMessage = {
+      kind: 'ask_user',
+      id: 'ask-card-1',
+      turnId: 1,
+      requestId: 'req-ask-card-1',
+      question: '(1/2) 候选 steer 缺 modelId，怎么处理？',
+      options: [
+        { optionId: 'opt-skip', name: '跳过该候选', kind: 'allow_once' },
+        { optionId: 'opt-fallback', name: '回落默认模型', kind: 'allow_once' },
+        { optionId: 'opt-reject', name: '跳过', kind: 'reject_once' },
+      ],
+      createdAt: 100,
+    };
+
+    useChatStore.setState({
+      sessions: [mockMeta('s-card-ask', { engine: 'dsh', status: 'awaiting', title: 'Codex更新适配' })],
+      ui: {
+        's-card-ask': makeUi([userMsg('u1', 1, '检查 steer'), askMsg]),
+      },
+      snoozedDecisions: {},
+    });
+
+    const { container } = await mount(
+      <LiveSessionCard
+        meta={useChatStore.getState().sessions[0]!}
+        column="inbox"
+        selected={false}
+        composerActive={false}
+        onActivateComposer={vi.fn()}
+        onCollapseComposer={vi.fn()}
+        onOpenQuickZoom={vi.fn()}
+        onNavigateToSession={vi.fn()}
+      />,
+    );
+
+    const card = container.querySelector<HTMLElement>('[data-mc-card="s-card-ask"]')!;
+    const sheet = card.querySelector<HTMLElement>('[data-permission-sheet="mission-card"]')!;
+    expect(sheet).not.toBeNull();
+    expect(sheet.textContent).toContain('(1/2) 候选 steer 缺 modelId，怎么处理？');
+    expect(sheet.textContent).toContain('跳过该候选');
+    expect(sheet.textContent).toContain('回落默认模型');
+
+    // 1. 点击选项直接卡内作答（不跳出总控台，精确透传 sessionId）
+    const optBtn = Array.from(sheet.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('回落默认模型'),
+    )!;
+    await act(async () => {
+      optBtn.click();
+    });
+    expect(answerSpy).toHaveBeenCalledWith({
+      sessionId: 's-card-ask',
+      requestId: 'req-ask-card-1',
+      optionId: 'opt-fallback',
+      note: undefined,
+    });
+
+    // 2. 点击「稍后决定」在卡内收起为待批复条，再点「回答」重新展开
+    const snoozeBtn = sheet.querySelector<HTMLButtonElement>('button[aria-label="先收起，不答复引擎；读完内容后点下方待批复条继续"]')!;
+    expect(snoozeBtn).not.toBeNull();
+    await act(async () => {
+      snoozeBtn.click();
+    });
+    expect(sheet.textContent).toContain('回答');
+    expect(sheet.textContent).not.toContain('回落默认模型');
+
+    const resumeBtn = Array.from(sheet.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === '回答',
+    )!;
+    await act(async () => {
+      resumeBtn.click();
+    });
+    expect(sheet.textContent).toContain('回落默认模型');
+
+    // 3. 自由文本作答也直接走 card 内 input 提交
+    const noteInput = sheet.querySelector<HTMLInputElement>('input')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(noteInput, '改用主会话 modelId');
+      noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const sendBtn = Array.from(sheet.querySelectorAll('button')).find((b) => b.textContent?.includes('发送'))!;
+    expect(sendBtn).toBeDefined();
+    await act(async () => {
+      sendBtn.click();
+    });
+    expect(answerSpy).toHaveBeenCalledWith({
+      sessionId: 's-card-ask',
+      requestId: 'req-ask-card-1',
+      note: '改用主会话 modelId',
+    });
+  });
+
+  it('LiveSessionCard 未全量水合仅持 uiPendingRequest 或 liveTail 时仍拉出作答框，且已应答 tail 拦截陈旧 pendingRequest', async () => {
+    const askReq: Extract<UnifiedMessage, { kind: 'ask_user' }> = {
+      kind: 'ask_user',
+      id: 'ask-pending-1',
+      turnId: 1,
+      requestId: 'req-pending-1',
+      question: '未水合时也要弹出选项吗？',
+      options: [{ optionId: 'yes', name: '是的', kind: 'allow_once' }],
+      createdAt: 200,
+    };
+
+    useChatStore.setState({
+      sessions: [mockMeta('s-card-unhydrated', { status: 'awaiting', title: '未水合提问' })],
+      ui: {
+        's-card-unhydrated': makeUi([], {
+          hydrated: false,
+          pendingRequest: askReq,
+        }),
+      },
+    });
+
+    const { container, root } = await mount(
+      <LiveSessionCard
+        meta={useChatStore.getState().sessions[0]!}
+        column="inbox"
+        selected={false}
+        composerActive={false}
+        onActivateComposer={vi.fn()}
+        onCollapseComposer={vi.fn()}
+        onOpenQuickZoom={vi.fn()}
+        onNavigateToSession={vi.fn()}
+      />,
+    );
+
+    const card = container.querySelector<HTMLElement>('[data-mc-card="s-card-unhydrated"]')!;
+    expect(card.querySelector('[data-permission-sheet="mission-card"]')).not.toBeNull();
+    expect(card.textContent).toContain('是的');
+
+    // 若 liveTail 已包含该 requestId 的已作答记录，陈旧 pendingRequest 不得重新弹出
+    await act(async () => {
+      useLiveTailStore.setState({
+        entries: {
+          's-card-unhydrated': {
+            messages: [
+              userMsg('u1', 1, '问题'),
+              { ...askReq, answeredOptionId: 'yes' },
+              turnEndMsg('te1', 1),
+            ],
+            omittedTurns: 0,
+            hasEarlier: false,
+            updatedAt: 2000,
+            bytes: 128,
+            loading: false,
+          },
+        },
+      });
+      root.render(
+        <LiveSessionCard
+          meta={useChatStore.getState().sessions[0]!}
+          column="inbox"
+          selected={false}
+          composerActive={false}
+          onActivateComposer={vi.fn()}
+          onCollapseComposer={vi.fn()}
+          onOpenQuickZoom={vi.fn()}
+          onNavigateToSession={vi.fn()}
+        />,
+      );
+    });
+    expect(card.querySelector('[data-permission-sheet]')).toBeNull();
   });
 });
