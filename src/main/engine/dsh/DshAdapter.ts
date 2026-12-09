@@ -157,6 +157,8 @@ import {
   SESSION_PROJECTIONS_ENDPOINT,
   commandsExecuteArgs,
   dshRpc,
+  dshRpcFailureDetail,
+  dshRpcWithTimeoutRetry,
   parseCommandExecution,
   parseSessionForked,
   parseSubagentDetail,
@@ -255,6 +257,9 @@ export class DshAdapter
   private explicitModel: boolean;
   private effort: string | undefined;
   private mode: PermissionMode;
+  /** `/permission <preset>` 与当前 `this.mode` 是否尚未对齐：失败置真（`default`/`auto`
+   *  下不阻断启停，下次 `prompt`/`continueTurn` 前置补发；`yolo` 直接 fail-closed）。 */
+  private permissionSyncPending = false;
   /** Plan 态（适配器权威；与引擎 `plan/mode` 事件互校准）。 */
   private planMode = false;
   /** Plan 切换串行链（防在途切换把后一次意图误判为无操作而丢弃）。 */
@@ -589,15 +594,25 @@ export class DshAdapter
 
     // 模型绑定：显式 slug → selectModel（effort 随绑）；否则采用目录默认路由
     // （follow 快照的 modelSelection 投影到达后再精化）。
+    // 与 session/create 同级走 30s + 超时重试：冷恢复首次触发 resolveAgent()+v3→v4
+    // 迁移可超过 15s，15s 超时会导致后续 /permission 也一并撞超时。
     if (this.explicitModel) {
-      await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
+      await this.applySelectModel(this.modelId, this.effort, {
+        timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+        retryOnTimeout: true,
+      }).catch(() => undefined);
     } else {
       await this.adoptCurrentModel().catch(() => undefined);
     }
     this.emitModels();
 
-    // 权限档断言：失败留痕不阻断（兜底 = 权限卡照弹）。
-    await this.assertPermissionPreset();
+    // 权限档断言：冷恢复/重 I/O 下允许 30s×2；`yolo`（danger-full-access）失败必须
+    // fail-closed 上抛，绝不让「全放行」静默掉进 workspace-write 沙箱（非 yolo 保留兜底）。
+    await this.assertPermissionPreset({
+      timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+      retryOnTimeout: true,
+      throwOnFailure: this.mode === 'yolo',
+    });
 
     // 初始 Plan 态：SessionMeta.planMode 经 opts 带到这里 —— 引擎侧尚未进 Plan，
     // 缺一条 /plan 就会「UI 显示 plan、模型实际未在计划态」。失败只剥离态不阻断
@@ -674,6 +689,7 @@ export class DshAdapter
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     await this.ensureLive();
+    await this.ensurePermissionSynced();
     if (effort && effort !== this.effort) {
       // effort 是 DSH 的 selectModel 独立轴：先热切换再发（失败不阻断 ——
       // 适配器按旧档继续，引擎侧会用路由默认档）。
@@ -698,6 +714,7 @@ export class DshAdapter
    */
   async continueTurn(): Promise<boolean> {
     await this.ensureLive();
+    await this.ensurePermissionSynced();
     return requestDshContinuation({
       conn: () => this.host.conn(),
       sessionId: this.sessionID,
@@ -921,9 +938,15 @@ export class DshAdapter
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
+    // 先下发 `/permission <preset>` 再翻本地态（对齐 setModel / setPlanMode）：
+    // 失败/被拒时原样上抛，让 SessionManager 回滚 meta，绝不留下「界面新、引擎旧」。
+    if (this.sessionID) {
+      await this.assertPermissionPreset({ mode, throwOnFailure: true });
+    } else {
+      this.permissionSyncPending = true;
+    }
     this.mode = mode;
     this.kernel.applyIntent(decodeDshModesFrame(mode, this.planMode));
-    await this.assertPermissionPreset();
     // auto/yolo 自动应答全部挂起审批（yolo 的 never 策略下本不会有新审批帧）。
     if (mode === 'auto' || mode === 'yolo') {
       for (const id of [...this.pendingApprovals]) this.answerPermission(id, 'once');
@@ -1131,8 +1154,17 @@ export class DshAdapter
       this.kernel.applyIntent(decodeDshSessionMetaFrame({ engineSessionId: sid, resumeDowngraded: true }));
     }
     this.subscribe();
-    if (this.explicitModel) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
-    await this.assertPermissionPreset();
+    if (this.explicitModel) {
+      await this.applySelectModel(this.modelId, this.effort, {
+        timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+        retryOnTimeout: true,
+      }).catch(() => undefined);
+    }
+    await this.assertPermissionPreset({
+      timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+      retryOnTimeout: true,
+      throwOnFailure: this.mode === 'yolo',
+    });
     // 新代 = 新 agent / 新进程拓扑：best-effort 重拉命令目录与插件加载状态（不阻断投递）。
     this.commandsPlugins.refreshAfterReconnect();
   }
@@ -1683,29 +1715,104 @@ export class DshAdapter
     return (await this.createReplacementSessionOutcome(withPreset)).sid;
   }
 
+  private presetForMode(mode: PermissionMode = this.mode): 'danger-full-access' | 'workspace-write' {
+    return mode === 'yolo' ? 'danger-full-access' : 'workspace-write';
+  }
+
+  /** 若此前 `/permission` 同步未落地，发送前补对齐；`yolo` 失败 fail-closed 阻断回合。 */
+  private async ensurePermissionSynced(): Promise<void> {
+    if (!this.permissionSyncPending) return;
+    await this.assertPermissionPreset({
+      timeoutMs: DSH_SESSION_LIFECYCLE_TIMEOUT_MS,
+      retryOnTimeout: true,
+      throwOnFailure: this.mode === 'yolo',
+    });
+  }
+
   /** 权限档断言：/permission <preset> 经 Typert commands/execute 下发。 */
-  private async assertPermissionPreset(): Promise<void> {
+  private async assertPermissionPreset(opts?: {
+    mode?: PermissionMode;
+    timeoutMs?: number;
+    retryOnTimeout?: boolean;
+    throwOnFailure?: boolean;
+  }): Promise<boolean> {
+    const targetMode = opts?.mode ?? this.mode;
+    const preset = this.presetForMode(targetMode);
+    const fail = (message: string): false => {
+      this.permissionSyncPending = true;
+      if (opts?.throwOnFailure) throw new Error(message);
+      return false;
+    };
     const conn = this.host.conn();
-    if (!conn) return;
-    const preset = this.mode === 'yolo' ? 'danger-full-access' : 'workspace-write';
-    const call = await dshRpc(
-      conn,
-      COMMANDS_EXECUTE_ENDPOINT,
-      commandsExecuteArgs(this.sessionID, `/permission ${preset}`),
-      DSH_CONTROL_TIMEOUT_MS,
-    );
+    if (!conn) {
+      return fail(
+        L(
+          `dsh 服务未连接，无法切换权限模式 ${targetMode}`,
+          `dsh server not connected; cannot apply permission mode ${targetMode}`,
+        ),
+      );
+    }
+    const timeoutMs = opts?.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS;
+    const args = commandsExecuteArgs(this.sessionID, `/permission ${preset}`);
+    const call = opts?.retryOnTimeout
+      ? await dshRpcWithTimeoutRetry({
+          conn: () => this.host.conn(),
+          endpoint: COMMANDS_EXECUTE_ENDPOINT,
+          args,
+          timeoutMs,
+          isAborted: () => this.disposed,
+          onTimeoutRetry: (detail) => {
+            log.warn('dsh', 'permission preset timed out, retrying once', {
+              sessionId: this.sessionID,
+              preset,
+              timeoutMs,
+              detail,
+            });
+          },
+        })
+      : await dshRpc(conn, COMMANDS_EXECUTE_ENDPOINT, args, timeoutMs);
+    if (!call) {
+      return fail(
+        L(
+          `dsh 服务未连接，无法切换权限模式 ${targetMode}`,
+          `dsh server not connected; cannot apply permission mode ${targetMode}`,
+        ),
+      );
+    }
     if (!call.ok) {
-      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      log.warn('dsh', 'permission preset assert failed', { sessionId: this.sessionID, preset, message });
-      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/permission)', message);
-      return;
+      const detail = dshRpcFailureDetail(call);
+      log.warn('dsh', 'permission preset assert failed', { sessionId: this.sessionID, preset, message: detail });
+      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/permission)', detail);
+      return fail(
+        L(
+          `权限模式 ${targetMode}（/permission ${preset}）下发失败：${detail}`,
+          `Permission mode ${targetMode} (/permission ${preset}) failed: ${detail}`,
+        ),
+      );
     }
     const exec = parseCommandExecution(call.value);
     if (!exec.matched) {
+      log.warn('dsh', 'permission preset command not registered', { sessionId: this.sessionID, preset });
       compatAudit.record('dsh', 'rejected-method', 'commands/execute(/permission)', 'command not registered');
-    } else if (!exec.ok) {
-      log.warn('dsh', 'permission preset refused', { sessionId: this.sessionID, preset, text: exec.text });
+      return fail(
+        L(
+          `当前 dsh 未挂载 /permission 命令，无法启用 ${targetMode}（${preset}）`,
+          `dsh does not expose /permission command; cannot enable ${targetMode} (${preset})`,
+        ),
+      );
     }
+    if (!exec.ok) {
+      const reason = exec.text?.trim() || 'refused';
+      log.warn('dsh', 'permission preset refused', { sessionId: this.sessionID, preset, text: exec.text });
+      return fail(
+        L(
+          `权限模式 ${targetMode}（/permission ${preset}）被拒绝：${reason}`,
+          `Permission mode ${targetMode} (/permission ${preset}) refused: ${reason}`,
+        ),
+      );
+    }
+    this.permissionSyncPending = false;
+    return true;
   }
 
   /**
@@ -1760,21 +1867,39 @@ export class DshAdapter
   }
 
   /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。 */
-  private async applySelectModel(slug: string, effort?: string): Promise<void> {
+  private async applySelectModel(
+    slug: string,
+    effort?: string,
+    opts?: { timeoutMs?: number; retryOnTimeout?: boolean },
+  ): Promise<void> {
     const conn = this.host.conn();
     if (!conn) return;
     const idx = slug.indexOf('/');
     if (idx <= 0) return;
     const provider = slug.slice(0, idx);
     const model = slug.slice(idx + 1);
-    const call = await dshRpc(
-      conn,
-      'session/selectModel',
-      sessionSelectModelArgs(this.sessionID, provider, model, effort),
-      DSH_CONTROL_TIMEOUT_MS,
-    );
+    const timeoutMs = opts?.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS;
+    const args = sessionSelectModelArgs(this.sessionID, provider, model, effort);
+    const call = opts?.retryOnTimeout
+      ? await dshRpcWithTimeoutRetry({
+          conn: () => this.host.conn(),
+          endpoint: 'session/selectModel',
+          args,
+          timeoutMs,
+          isAborted: () => this.disposed,
+          onTimeoutRetry: (detail) => {
+            log.warn('dsh', 'session/selectModel timed out, retrying once', {
+              sessionId: this.sessionID,
+              slug,
+              timeoutMs,
+              detail,
+            });
+          },
+        })
+      : await dshRpc(conn, 'session/selectModel', args, timeoutMs);
+    if (!call) return;
     if (!call.ok) {
-      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+      const message = dshRpcFailureDetail(call);
       log.warn('dsh', 'session/selectModel failed', { sessionId: this.sessionID, slug, message });
       compatAudit.record('dsh', 'rejected-method', 'session/selectModel', message);
       // 上抛：用户显式切模型必须得到可见失败，绝不留下「界面新、引擎旧」的分叉。

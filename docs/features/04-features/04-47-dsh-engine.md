@@ -317,4 +317,16 @@
 
 > 行为口诀：**「长耗时生命周期请求要有自己的超时预算 —— 通用控制面 15s 不是建会话的尺子；超时只许幂等重试同 id，失败必须把底层原因说给用户」**。
 
+## 权限档冷恢复对齐与 fail-closed（2026-12-10，功能设计遗漏补齐，契约 799）
+
+**背景与判据**：用户报「DSH 会话选了全放行（yolo），命令却全部跑在 `bwrap --ro-bind / / …` 沙箱里，删家目录文件一律 `只读文件系统`」。回查会话元数据（`permissionMode: 'yolo'`）、主进程日志与 DSH 落盘事件流：冷恢复时 `session/projections` 只是冷读（不激活 Agent），首次真正触发引擎 `resolveAgent()` + v3→v4 迁移的是紧随其后的 `session/selectModel` 与 `commands/execute(/permission danger-full-access)`，本机实测迁移约 37s；两者却都沿用通用控制面 `DSH_CONTROL_TIMEOUT_MS = 15_000` 且无重试 —— `selectModel` 的超时被 `.catch(() => undefined)` 吞掉后服务端仍最终生效，而 `/permission` 因客户端 15s 断连命中服务端 `if (signal.aborted) throw abortError(signal)` 被**直接丢弃**。整代会话因此停在 DSH 默认的 `permission/preset: workspace-write` + `sandbox/mode: workspace-write` + `approval/policy: ask`，适配器却照常广播 `modes.update('yolo')`；`ensureLive()` 同代又提前返回，后续每轮都不再对齐。属「长耗时冷恢复控制面未规划生命周期预算与幂等重试」＋「失败兜底只按 default/auto 规划、未规划 yolo 的 fail-closed」＋「`setMode` 未沿用 `setModel` / `setPlanMode` 的先下发后落本地态」的功能设计遗漏，不是纯代码 bug。
+
+- **① 冷恢复/重连控制面享生命周期预算（`src/main/engine/dsh/DshAdapter.ts`）** —— `applySelectModel` 与 `assertPermissionPreset` 支持 `{ timeoutMs, retryOnTimeout }`；`startInner` / `ensureLive` / `ensurePermissionSynced` 统一改用 `DSH_SESSION_LIFECYCLE_TIMEOUT_MS = 30_000`（与 `session/create` / `session/projections` 同档），并经 `dshRpcWithTimeoutRetry` 在超时且未 `disposed` 时按最新连接重试 1 次（同一 args；业务错误不重试）。
+- **② `yolo` fail-closed 与脏标记补对齐（同文件）** —— `assertPermissionPreset` 改为返回 `Promise<boolean>`：断连 / RPC 失败 / 命令未挂载 / 引擎拒绝四类失败一律置 `permissionSyncPending = true` 并保留 `compatAudit` 留痕；`start()` 与 `ensureLive()` 对 `yolo` 传 `throwOnFailure`（失败上抛、**不再广播** `modes.update('yolo')`，绝不把「全放行」静默降级成 `workspace-write`），`default` / `auto` 仍保留「失败不阻断启动」的兜底。`prompt()` / `continueTurn()` 投递前经 `ensurePermissionSynced()` 补发 `/permission`：`default` / `auto` 静默补齐，`yolo` 仍未对齐则抛错阻断本回合。
+- **③ `setMode` 先下发后落本地态（同文件）** —— 会话已就绪时先 `assertPermissionPreset({ mode, throwOnFailure: true })`，成功后才写 `this.mode`、广播 `modes.update` 并放行挂起审批；失败原样上抛，由 `sessionSubagentCoordinator.setMode` 回滚 `meta.permissionMode`（与 `setModel` / `setPlanMode` 同口径）。`start()` 之前调用只记录目标档并置脏标记，随后 `start()` 按新档下发，不发空 `sessionID` 的 RPC。
+- **④ 回归锚点与验证** —— 新增 `src/main/engine/dsh/DshAdapter.permission.test.ts` 6 例：冷恢复 `selectModel` 与 `/permission` 各 30s×2 超时重试后成功启动 yolo；`start()` 下 yolo 两次超时 fail-closed 上抛且零 `modes.update`；default 启动失败打脏标记、下次 prompt 前自动补对齐且对齐后不重复下发；跨代重连 `ensureLive` 30s 重试生效、失败阻断 `prompt` / `continueTurn`、服务恢复后自愈；`setMode` 在 RPC 失败 / 命令未挂载 / 被拒三态均上抛且不广播虚假新档，成功切 yolo 仍放行在途审批；`start()` 前 `setMode` 不发空 id RPC。定向 `npx vitest run src/main/engine/dsh test/snapshot/dsh.replay.test.ts test/snapshot/journey.test.ts test/conformance/engineCompatibilityModelSwitch.test.ts test/conformance/publicPipeline.dsh.test.ts test/conformance/engineCompatibilityResilience.test.ts test/conformance/lifecycle.conformance.test.ts` **51 文件 / 605 例全绿**（按契约 417 未跑全量）；`npm run typecheck` 四段 exit 0、`npm run lint` 91 ≤ 基线 105。
+- **⑤ 待用户实测** —— 真实桌面端 + DSH 进程：① 冷恢复超过 15s 的 yolo 会话发需要写工作区外路径的指令，不再被 `bwrap` 只读拦截；② 人为让 `/permission` 下发失败后切 yolo，应显式报错并回滚权限档，发送前也不再假装全放行。
+
+> 行为口诀：**「权限档是引擎实况，不是本地开关 —— 冷恢复的控制面要用生命周期预算；yolo 对齐失败必须拦，绝不把『全放行』静默换成沙箱」**。
+
 > [← 返回总览](../index.md)

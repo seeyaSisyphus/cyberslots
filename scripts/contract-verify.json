@@ -4947,6 +4947,15 @@
         "src/renderer/src/components/mission/SessionStreamBody.tsx",
         "src/renderer/src/components/mission/LiveSessionCard.tsx"
       ]
+    },
+    "799": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/dsh/DshAdapter.permission.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/dsh/DshAdapter.ts"
+      ]
     }
   }
 }
