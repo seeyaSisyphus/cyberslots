@@ -77,11 +77,11 @@ function buttonByText(text: string): HTMLButtonElement | undefined {
   return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
 }
 
-async function mount(popped: boolean): Promise<void> {
+async function mount(popped: boolean, overrides: Partial<WebViewState> = {}): Promise<void> {
   await act(async () => {
     useChatStore.setState({
       settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,
-      webViews: { [SID]: { ...POPPED_VIEW, popped } },
+      webViews: { [SID]: { ...POPPED_VIEW, popped, ...overrides } },
       rightPanels: { [SID]: { open: false, activeTab: 'web' } },
     });
   });
@@ -154,6 +154,60 @@ describe('WebBrowserPanel 弹出态「激活窗口」', () => {
   it('内嵌态不渲染激活窗口按钮（没有独立窗口可激活）', async () => {
     await mount(false);
     expect(buttonByText(focusLabel)).toBeUndefined();
+  });
+
+  // 回归锚点：弹出态 + 页面首屏加载失败（did-fail-load → status='error'）。
+  // view 挂在独立窗口、dock 里没有页面可看，面板必须仍是「弹出占位 + 激活窗口」，
+  // 不得被内嵌态的「页面加载失败」错误页顶掉（用户只能去任务栏翻窗口）；
+  // 页面故障与重载入口都在独立窗口里，面板不镜像。
+  it('弹出态首屏加载失败仍渲染激活窗口 + 回嵌，且不盖出内嵌错误页', async () => {
+    await mount(true, { status: 'error', errorCode: -102, errorText: 'ERR_CONNECTION_REFUSED' });
+
+    expect(buttonByText(focusLabel)).toBeTruthy();
+    expect(buttonByText(popInLabel)).toBeTruthy();
+    expect(document.body.textContent).toContain(translate('webPoppedHint'));
+    expect(document.body.textContent).not.toContain(translate('webLoadError'));
+    expect(document.body.textContent).not.toContain('ERR_CONNECTION_REFUSED');
+    expect(buttonByText(translate('webReload'))).toBeUndefined();
+
+    const btn = buttonByText(focusLabel);
+    await act(async () => {
+      btn?.click();
+    });
+    expect(mockFocus).toHaveBeenCalledWith(SID);
+  });
+
+  it('弹出态崩溃 / 卡死 / 证书错误同样保住激活窗口入口', async () => {
+    for (const broken of [
+      { status: 'crashed' as const, errorText: 'render-process-gone: crashed' },
+      { status: 'unresponsive' as const },
+      { status: 'error' as const, certError: { host: 'a.example', fingerprint: 'ab:cd:ef' } },
+    ]) {
+      await mount(true, broken);
+      expect(buttonByText(focusLabel), `${broken.status} 应保留激活窗口`).toBeTruthy();
+      expect(document.body.textContent, `${broken.status} 不应镜像页面故障`).not.toContain(translate('webCrashed'));
+      expect(document.body.textContent, `${broken.status} 不应镜像页面故障`).not.toContain(translate('webUnresponsive'));
+      expect(document.body.textContent, `${broken.status} 不应镜像页面故障`).not.toContain(translate('webCertTitle'));
+      expect(buttonByText(translate('webReload')), `${broken.status} 不应渲染主窗重载`).toBeUndefined();
+      await act(async () => {
+        for (const r of roots.splice(0)) r.unmount();
+      });
+    }
+  });
+
+  it('内嵌态加载失败照旧渲染错误占位与「重新加载」（不受弹出态优先影响）', async () => {
+    const mockReload = vi.fn(async () => undefined);
+    window.cyberslots = { ...window.cyberslots, webReload: mockReload } as unknown as typeof window.cyberslots;
+
+    await mount(false, { status: 'error', errorCode: -102, errorText: 'ERR_CONNECTION_REFUSED' });
+    expect(buttonByText(focusLabel)).toBeUndefined();
+    expect(document.body.textContent).not.toContain(translate('webPoppedHint'));
+    const reload = buttonByText(translate('webReload'));
+    expect(reload).toBeTruthy();
+    await act(async () => {
+      reload?.click();
+    });
+    expect(mockReload).toHaveBeenCalledWith(SID, true);
   });
 
   it('弹出态不渲染 URL 地址输入框（导航真源是独立窗口的 Omnibox），内嵌态照旧渲染', async () => {

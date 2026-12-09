@@ -4882,6 +4882,15 @@
         "src/renderer/src/components/sidebar/SessionRow.tsx",
         "mobile/src/components/SessionCard.tsx"
       ]
+    },
+    "794": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/WebBrowserPanel.tsx"
+      ]
     }
   }
 }

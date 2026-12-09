@@ -1189,8 +1189,35 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
         className="mx-2 mt-1.5 shrink-0"
         testId="web-browser-onboarding-tip"
       />
-      {/* 主体：占位 div（view 叠加区）或状态占位 */}
-      {blocking ? (
+      {/* 主体：占位 div（view 叠加区）或状态占位。
+          判定顺序固定为「弹出态 → 页面故障 → 无视图空态 → 内嵌占位」：
+          弹出态的 view 挂在独立窗口、dock 里根本没有页面可看，页面首屏加载失败
+          （did-fail-load → status='error'）也只发生在那个窗口里 —— 面板此时唯一职责是
+          把用户送回独立窗口，故 popped 必须排在 blocking 之前。否则首屏失败的弹出页会
+          在主窗面板里盖出一张内嵌态的「页面加载失败」，「激活窗口」入口被顶掉，用户
+          只能去任务栏翻窗口。弹出态同样不镜像页面的加载/崩溃态（与不渲染地址栏、页签
+          同源）：故障与重载入口都在独立窗口里，回嵌后才由下面的 blocking 占位接手。 */}
+      {popped ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-ink-faint">
+          <div className="text-[12.5px]">{tabs.length > 1 ? t('webPoppedHintTabs', { n: tabs.length }) : t('webPoppedHint')}</div>
+          <div className="flex items-center gap-2">
+            {/* 激活窗口：开窗太多或已被最小化时一键唤回前台（主进程 show/restore + focus）。 */}
+            <button
+              className="flex items-center gap-1.5 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
+              onClick={() => void window.cyberslots.webPopupFocus(sessionId).catch(() => undefined)}
+            >
+              <BringToFront size={12} />
+              {t('webPopFocus')}
+            </button>
+            <button
+              className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              onClick={onPopToggle}
+            >
+              {t('webPopIn')}
+            </button>
+          </div>
+        </div>
+      ) : blocking ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
           {view?.certError ? <ShieldAlert size={28} className="text-warn" /> : <Globe size={28} className="text-ink-faint" />}
           <div className="text-[12.5px] font-medium text-ink">
@@ -1241,26 +1268,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               ))}
             </div>
           )}
-        </div>
-      ) : popped ? (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-ink-faint">
-          <div className="text-[12.5px]">{tabs.length > 1 ? t('webPoppedHintTabs', { n: tabs.length }) : t('webPoppedHint')}</div>
-          <div className="flex items-center gap-2">
-            {/* 激活窗口：开窗太多或已被最小化时一键唤回前台（主进程 show/restore + focus）。 */}
-            <button
-              className="flex items-center gap-1.5 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
-              onClick={() => void window.cyberslots.webPopupFocus(sessionId).catch(() => undefined)}
-            >
-              <BringToFront size={12} />
-              {t('webPopFocus')}
-            </button>
-            <button
-              className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              onClick={onPopToggle}
-            >
-              {t('webPopIn')}
-            </button>
-          </div>
         </div>
       ) : (
         // boxRef 必须挂在真正撑满剩余高度的 flex item 上：若外层是普通 block，

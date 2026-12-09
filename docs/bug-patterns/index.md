@@ -114,6 +114,7 @@
 | BP-PROC-012 | 门禁失败注解多行未转义 / 写 stderr，匿名日志读不到失败门禁与上下文 | 2 | process | 注解一律走 stdout + `%25`/`%0D`/`%0A` 转义；四条 lane 统一 tee + 末 60 行上下文 | ✅ ci.yml + `coverage-guard`（契约 782） | 2026-12-07 |
 | BP-PROC-013 | 门禁自检判据放宽成全文匹配、跳过分支零断言，门禁静默变瞎 | 2 | process | 只认 run 正文并按命令起始边界匹配 + 合成反例；跳过分支保留端到端断言 | ✅ selftest（`run-gates` / `health-report`，相关 BP-PROC-001） | 2026-12-07 |
 | BP-ENG-043 | 加载期整理无幂等标记，每次冷加载再裁一次并永久标脏 | 1 | engine | 一次性整理必须写幂等自证字段并在重载时短路；整理后标脏必须可收敛 | ✅ 契约 783 + 单测锚点（`transcriptSidecar.test.ts` / `SessionManager.messageStore.test.ts`） | 2026-12-07 |
+| BP-BROWSER-014 | 弹出态页面首屏失败，主窗面板被故障占位顶掉，「激活窗口」找回入口消失 | 1 | browser | 互斥状态占位按固定优先级排链（弹出态 → 故障 → 空态 → 内嵌），弹出态不镜像页面故障 | ✅ 契约 794 + 单测锚点（`WebBrowserPanel.popupFocus.test.tsx`） | 2026-12-09 |
 
 ## 归档
 
