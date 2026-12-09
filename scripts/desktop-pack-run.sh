@@ -117,6 +117,9 @@ mkdir -p "$(dirname "$LAUNCH_LOG")"
 PROXY_SERVER="${CS_PROXY_SERVER-http://127.0.0.1:7890}"
 launch_args=(--no-sandbox)
 [ -n "$PROXY_SERVER" ] && launch_args+=("--proxy-server=$PROXY_SERVER")
+# 脚本参数原样透传给应用（Chromium 开关），例如 --remote-debugging-port=9333
+# 供 CDP 抓取 app 自身界面的高清截图；不带参数时行为与原来一致。
+launch_args+=("$@")
 setsid "$APP_BIN" "${launch_args[@]}" >>"$LAUNCH_LOG" 2>&1 </dev/null &
 disown 2>/dev/null || true
 sleep 4
