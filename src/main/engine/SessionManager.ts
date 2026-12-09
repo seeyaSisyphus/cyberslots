@@ -612,8 +612,8 @@ export class SessionManager implements SessionPort {
     enabled: (meta) => ENGINE_REGISTRY[meta.engine]?.hasNativeAccountRecovery === true && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
     handover: (sessionId, slot, replayOriginal, options) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal, options),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
-    resume: async (id, text, atts, effort, commandId) => {
-      const res = await this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true, commandId);
+    resume: async (id, text, atts, effort, commandId, extras) => {
+      const res = await this.prompt(id, text, atts, effort, undefined, 'auto', extras, 'dispatch', true, commandId);
       if (!res.delivered) {
         const err = new Error(`Antigravity failover resume aborted (${res.reason})`);
         err.name = 'AbortError';

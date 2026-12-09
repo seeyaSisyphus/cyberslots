@@ -117,6 +117,7 @@ export interface SessionQueueActionsHost {
     selections?: RaceArtifactSelection[],
     xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec,
     sessionLinks?: SessionLinkDraftItem[],
+    targetSessionId?: string,
   ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
 }
 
@@ -196,7 +197,7 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
     host.clearLocalDispatchInFlight(head.id);
     const attempt = head.goal
       ? resendGoal()
-      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined, head.xagentDispatch, head.sessionLinks);
+      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined, head.xagentDispatch, head.sessionLinks, reqSessionId);
     void attempt.then((r) => {
       if (r.ok) return;
       const attempts = host.localRetryRef.current.get(head.id)?.attempts ?? 0;
@@ -416,7 +417,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
       host.steerBridgeSkipRef.current.add(q.id);
       host.dispatchedIdsRef.current.add(q.id);
       host.removeQueued(reqSessionId, q.id);
-      void host.doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, true, q.fileAttachments, q.documentDatas, steerSels.length ? steerSels : undefined, q.xagentDispatch).then((r) => {
+      void host.doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, true, q.fileAttachments, q.documentDatas, steerSels.length ? steerSels : undefined, q.xagentDispatch, q.sessionLinks, reqSessionId).then((r) => {
         if (r.ok) {
           host.showToast(host.t('sentDirectly'));
           return;
@@ -439,7 +440,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
       void host.refreshQueuedSnapshot();
     }
   } finally {
-    host.setSteeringId(null);
+    host.setSteeringId((prev) => (prev === q.id ? null : prev));
   }
 }
 
@@ -474,6 +475,6 @@ export async function cancelQueuedItemAction(host: SessionQueueActionsHost, q: Q
     else host.showToast(host.t('steerWithdrawFailed'));
     void host.refreshQueuedSnapshot();
   } finally {
-    host.setCancellingId(null);
+    host.setCancellingId((prev) => (prev === q.id ? null : prev));
   }
 }

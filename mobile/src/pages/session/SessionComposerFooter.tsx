@@ -6,6 +6,7 @@ import {
   Flame,
   Hand,
   Image as ImageIcon,
+  Link2,
   Mic,
   Paperclip,
   Plus,
@@ -16,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ComposerActionId } from '@shared/composerLayout';
+import { deriveSessionLinkExecutionPlan } from '@shared/sessionLink';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import type { EffectiveHostRaceLock, RaceCloneSource } from '@shared/raceM3Ui';
 import { normalizeEngineId } from '@shared/domain/engine';
@@ -137,6 +139,8 @@ export interface SessionComposerFooterProps {
   onPickAtSession?: (candidate: SessionLinkCandidate, mode: SessionLinkMode) => void;
   onDismissAtSession?: () => void;
   sessionLinks?: readonly SessionLinkDraftItem[];
+  sessionLinkCapable?: boolean;
+  onOpenSessionLink?: () => void;
   onEditSessionLink?: (item: SessionLinkDraftItem) => void;
   onRemoveSessionLink?: (linkId: string) => void;
   sttEnabled: boolean;
@@ -445,6 +449,8 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     onPickAtSession,
     onDismissAtSession,
     sessionLinks = [],
+    sessionLinkCapable = true,
+    onOpenSessionLink,
     onEditSessionLink,
     onRemoveSessionLink,
     sttEnabled,
@@ -520,6 +526,8 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     raceActive: !!unfinishedRaceId,
     xagentCapable,
     xagentActive,
+    sessionLinkCapable,
+    sessionLinkActive: sessionLinks.length > 0,
     sttEnabled,
     sttActive,
     isOverThreeLines,
@@ -568,6 +576,8 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
   };
 
   const hasAnyDraftRows = hasAttachmentRows || xagentChips.length > 0;
+  const dispatchTarget = deriveSessionLinkExecutionPlan(sessionLinks).dispatchTarget;
+  const dispatchTitle = dispatchTarget ? dispatchTarget.targetTitle || dispatchTarget.targetSessionId : undefined;
   const { draftRowClass, textareaClass, enterKeyHint } = resolveMobileComposerViewProps({
     touch: TOUCH,
     expanded: showExpandedInput,
@@ -708,9 +718,16 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
             rows={1}
             placeholder={
               goalMode
-                  ? t('inputPlaceholderGoal')
-                  : swarmMode
-                    ? t('swarmModePlaceholder')
+                ? t('inputPlaceholderGoal')
+                : swarmMode
+                  ? t('swarmModePlaceholder')
+                  : dispatchTitle
+                    ? t(
+                        dispatchTarget?.includeSourceContext
+                          ? 'sessionLinkDispatchPlaceholderWithCtx'
+                          : 'sessionLinkDispatchPlaceholder',
+                        { title: dispatchTitle },
+                      )
                     : queueBusy
                       ? isZh
                         ? '执行中…（发送即排队）'
@@ -937,6 +954,29 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                 }}
                               />
                             ),
+                            sessionLink: onOpenSessionLink ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  haptics.impact('light');
+                                  setShowMore(false);
+                                  onOpenSessionLink();
+                                }}
+                                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                              >
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <Link2 size={14} className={sessionLinks.length > 0 ? 'text-accent' : 'text-ink-soft'} />
+                                </span>
+                                <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">
+                                  {t('composerSettingsActionSessionLink')}
+                                </span>
+                                {sessionLinks.length > 0 && (
+                                  <span className="shrink-0 whitespace-nowrap rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium tabular-nums text-accent">
+                                    {sessionLinks.length}
+                                  </span>
+                                )}
+                              </button>
+                            ) : null,
                           };
                           return menuActions.map((action) =>
                             menuNodes[action] ? <Fragment key={action}>{menuNodes[action]}</Fragment> : null,
@@ -1006,6 +1046,21 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                         onOpenXAgent();
                       }}
                     />
+                  ) : null,
+                  sessionLink: !hide.sessionLink && onOpenSessionLink ? (
+                    <button
+                      type="button"
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        haptics.impact('light');
+                        onOpenSessionLink();
+                      }}
+                      aria-label={t('composerSettingsActionSessionLink')}
+                      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      <Link2 size={14.5} />
+                    </button>
                   ) : null,
                   permission:
                     !hide.permission && permissionCapable ? (

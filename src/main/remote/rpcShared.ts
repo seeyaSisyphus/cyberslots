@@ -397,14 +397,31 @@ export async function ingestAttachments(
  *  防手机端越权把任意磁盘文件引为 prompt 附件；返回归一化路径。
  *  失败时在 data.path 回带**是哪一条引用**出错：手机端发送失败提示要点名该胶囊，
  *  否则用户面对多条引用无从判断该删哪个。 */
-export function ingestFileAttachments(_deps: RpcDeps, meta: SessionMeta, raw: unknown): string[] {
+function resolveReadableAcrossMetas(metas: readonly SessionMeta[], rawPath: string): string {
+  let lastErr: unknown;
+  for (const candidate of metas) {
+    try {
+      return resolveSessionReadFs(candidate, rawPath).target;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error('path_outside_workspace');
+}
+
+export function ingestFileAttachments(
+  _deps: RpcDeps,
+  meta: SessionMeta | readonly SessionMeta[],
+  raw: unknown,
+): string[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: fileAttachments');
   if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many file attachments');
+  const metas = Array.isArray(meta) ? meta : [meta];
   return raw.map((p) => {
     const s = str(p, 'fileAttachments[]', 1024);
     try {
-      return resolveSessionReadFs(meta, s).target;
+      return resolveReadableAcrossMetas(metas, s);
     } catch {
       throw new RemoteError(-32602, 'invalid_params: file_attachment', { path: s });
     }
@@ -429,7 +446,11 @@ export function ingestXAgentDispatch(
  *  放行 race_artifact / annotation / TerminalSelection / CodeSelection，约束总数 ≤ MAX_FILE_ATTACHMENTS、
  *  正文 ≤ MAX_SEND_TEXT_CHARS；CodeSelection 强制校验工作区边界，annotation 剥离客户端传入的本地附件路径；
  *  race_artifact 缺正文时尝试从当前赛马权威群组读取兜底。 */
-export function ingestSelections(deps: RpcDeps, raw: unknown, meta?: SessionMeta): ChatSelection[] {
+export function ingestSelections(
+  deps: RpcDeps,
+  raw: unknown,
+  meta?: SessionMeta | readonly SessionMeta[],
+): ChatSelection[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: selections');
   if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many selections');
@@ -531,9 +552,10 @@ export function ingestSelections(deps: RpcDeps, raw: unknown, meta?: SessionMeta
       if (!id) throw new RemoteError(-32602, 'invalid_params: selections[].id');
       const rawPath = str(o.path, 'selections[].path', 1024);
       let path = rawPath;
-      if (meta) {
+      const metas = meta ? (Array.isArray(meta) ? meta : [meta]) : undefined;
+      if (metas && metas.length > 0) {
         try {
-          path = resolveSessionReadFs(meta, rawPath).target;
+          path = resolveReadableAcrossMetas(metas, rawPath);
         } catch {
           throw new RemoteError(-32602, 'invalid_params: selection_path', { path: rawPath });
         }

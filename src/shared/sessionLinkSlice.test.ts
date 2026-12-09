@@ -7,7 +7,15 @@ import {
   buildSessionLinkSlice,
   SLICE_TOOL_ERR_CAP,
 } from './sessionLinkSlice';
-import { buildSessionLinkSubmitFingerprint, computeWorkspaceScopeKey } from './sessionLink';
+import {
+  applySessionLinkDraftUpdateWithOutcome,
+  buildSessionLinkSubmitFingerprint,
+  computeWorkspaceScopeKey,
+  deriveSessionLinkAuditView,
+  MAX_SESSION_LINK_READ_TARGETS,
+  reconcileSessionLinkDraftArchiveStates,
+  validateRawSessionLinkDispatchRequest,
+} from './sessionLink';
 
 function makeMeta(over: Partial<SessionMeta> = {}): SessionMeta {
   return {
@@ -277,5 +285,258 @@ describe('sessionLinkSlice', () => {
     expect(buildSessionLinkSubmitFingerprint({ ...base, attachmentPaths: ['/b.png'] })).not.toBe(fpBase);
     expect(buildSessionLinkSubmitFingerprint({ ...base, selectionKeys: ['sel-2'] })).not.toBe(fpBase);
     expect(buildSessionLinkSubmitFingerprint({ ...base, effort: 'xhigh' })).not.toBe(fpBase);
+  });
+
+  it('enforces 6-read cap without silent eviction and fills defaultAwaitReturn on dispatch promotion', () => {
+    const sixReads = Array.from({ length: MAX_SESSION_LINK_READ_TARGETS }, (_, i) => ({
+      id: `r_${i}`,
+      targetSessionId: `s_${i}`,
+      targetTitle: `Read ${i}`,
+      mode: 'read' as const,
+      readScope: 'recent_3' as const,
+    }));
+    const dispatchItem = {
+      id: 'd_7',
+      targetSessionId: 's_7',
+      targetTitle: 'Disp 7',
+      mode: 'dispatch' as const,
+      awaitReturn: false,
+      readScope: 'recent_3' as const,
+    };
+    const atCapDraft = [...sixReads, dispatchItem];
+
+    // Switching dispatch -> read at the 6-read cap rejects instead of evicting d_7
+    const capRes = applySessionLinkDraftUpdateWithOutcome(atCapDraft, 'd_7', { mode: 'read' }, 'recent_3', true);
+    expect(capRes.rejectedReadCap).toBe(true);
+    expect(capRes.next).toHaveLength(7);
+    expect(capRes.next?.find((x) => x.id === 'd_7')?.mode).toBe('dispatch');
+
+    // Switching dispatch -> read when target is already in reads is allowed
+    const dupTargetRes = applySessionLinkDraftUpdateWithOutcome(
+      [...sixReads, { ...dispatchItem, id: 'd_dup', targetSessionId: 's_0' }],
+      'd_dup',
+      { mode: 'read' },
+      'recent_3',
+      false,
+    );
+    expect(dupTargetRes.rejectedReadCap).toBe(false);
+    expect(dupTargetRes.next).toHaveLength(6);
+
+    // Switching read -> dispatch inherits defaultAwaitReturn when undefined
+    const promoteRes = applySessionLinkDraftUpdateWithOutcome(
+      [sixReads[0]!, dispatchItem],
+      'r_0',
+      { mode: 'dispatch' },
+      'recent_3',
+      true,
+    );
+    expect(promoteRes.rejectedReadCap).toBe(false);
+    const promoted = promoteRes.next?.find((x) => x.id === 'r_0');
+    expect(promoted?.mode).toBe('dispatch');
+    expect(promoted?.awaitReturn).toBe(true);
+    const demoted = promoteRes.next?.find((x) => x.id === 'd_7');
+    expect(demoted?.mode).toBe('read');
+    expect(demoted?.awaitReturn).toBeUndefined();
+  });
+
+  it('derives shared audit view gating awaiting pill on !warning && wantsReturn and falling back target label', () => {
+    expect(
+      deriveSessionLinkAuditView(
+        { action: 'dispatched', targetSessionId: 't-1', targetTitle: '', awaitReturn: true },
+        { status: 'running', awaitReturn: false },
+      ),
+    ).toEqual({ warning: false, awaiting: false, targetLabel: 't-1' });
+
+    expect(
+      deriveSessionLinkAuditView(
+        { action: 'failed', targetSessionId: 't-1', targetTitle: 'Target 1', awaitReturn: true },
+        { status: 'running', awaitReturn: true },
+      ),
+    ).toEqual({ warning: true, awaiting: false, targetLabel: 'Target 1' });
+
+    expect(
+      deriveSessionLinkAuditView(
+        { action: 'dispatched', targetSessionId: 't-1', targetTitle: 'Target 1', awaitReturn: false },
+        { status: 'running', awaitReturn: true },
+      ),
+    ).toEqual({ warning: false, awaiting: true, targetLabel: 'Target 1' });
+  });
+
+  it('expands inline ⟦SL:id⟧ markers in read slices and session outlines using userMsg.sessionLinks', () => {
+    const meta = makeMeta({ id: 's-inline', title: 'Inline Target' });
+    const msgs: UnifiedMessage[] = [
+      {
+        kind: 'user',
+        id: 'u-sl',
+        turnId: 1,
+        text: 'Compare ⟦SL:l1⟧ and ⟦SL:l2⟧',
+        createdAt: 100,
+        sessionLinks: [
+          { id: 'l1', targetSessionId: 's-a', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+          { id: 'l2', targetSessionId: 's-b', targetTitle: 'Billing', mode: 'read', readScope: 'recent_3' },
+        ],
+      },
+      {
+        kind: 'text',
+        id: 'tx-sl',
+        turnId: 1,
+        text: 'Done.',
+        streaming: false,
+        createdAt: 105,
+      },
+    ];
+    const outline = buildSessionLinkOutline({ meta, messages: msgs });
+    expect(outline.turns[0]?.question).toBe('Compare [📖 Auth] and [📖 Billing]');
+    expect(outline.turns[0]?.question).not.toContain('⟦SL:');
+
+    const slice = buildSessionLinkSlice({
+      meta,
+      messages: msgs,
+      scope: 'recent_3',
+      hostWorkspaceKey: computeWorkspaceScopeKey(meta),
+      includeMcpReadHint: false,
+    });
+    expect(slice.text).toContain('User: Compare [📖 Auth] and [📖 Billing]');
+    expect(slice.text).not.toContain('⟦SL:');
+  });
+
+  it('inherits source-context defaults, clears turns on mode switch, renders dispatch_source_context, and formats return envelopes', () => {
+    // 1) Switching read -> dispatch inherits sourceContext defaults and clears B's selected turnIds
+    const readWithTurns: import('./sessionLink').SessionLinkDraftItem = {
+      id: 'sl_sw',
+      targetSessionId: 'B',
+      targetTitle: 'B',
+      mode: 'read',
+      readScope: 'turns',
+      turnIds: ['b_turn_1'],
+      turnIndices: [0],
+    };
+    const toDisp = applySessionLinkDraftUpdateWithOutcome(
+      [readWithTurns],
+      'sl_sw',
+      { mode: 'dispatch' },
+      'recent_3',
+      true,
+      true,
+      'last_turn',
+    );
+    const dItem = toDisp.next?.find((x) => x.id === 'sl_sw');
+    expect(dItem?.mode).toBe('dispatch');
+    expect(dItem?.includeSourceContext).toBe(true);
+    expect(dItem?.readScope).toBe('last_turn');
+    expect(dItem?.turnIds).toBeUndefined();
+    expect(dItem?.turnIndices).toBeUndefined();
+
+    // Switching dispatch (with source turns) -> read clears source turns and restores defaultReadScope
+    const toRead = applySessionLinkDraftUpdateWithOutcome(
+      [{ ...dItem!, readScope: 'turns', turnIds: ['a_turn_1'], turnIndices: [0] }],
+      'sl_sw',
+      { mode: 'read' },
+      'recent_6',
+      true,
+      true,
+      'last_turn',
+    );
+    const rItem = toRead.next?.find((x) => x.id === 'sl_sw');
+    expect(rItem?.mode).toBe('read');
+    expect(rItem?.includeSourceContext).toBeUndefined();
+    expect(rItem?.readScope).toBe('recent_6');
+    expect(rItem?.turnIds).toBeUndefined();
+
+    // 2) buildSessionLinkSlice supports dispatch_source_context tag and clean formatting of return XML user items
+    const hostMeta = makeMeta({ id: 'A', title: 'Host A' });
+    const srcMsgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'u_real', turnId: 1, text: 'Investigate auth', createdAt: 90 },
+      {
+        kind: 'user',
+        id: 'u_ret',
+        turnId: 1,
+        text: '<session_link_return link_id="sl_1" from_session="C" from_title="SubC">\nAll checks pass.\n</session_link_return>',
+        createdAt: 100,
+      },
+      { kind: 'text', id: 'a1', turnId: 1, text: 'Noted.', streaming: false, createdAt: 110 },
+    ];
+    const srcSlice = buildSessionLinkSlice({
+      meta: hostMeta,
+      messages: srcMsgs,
+      scope: 'last_turn',
+      hostWorkspaceKey: 'dir:/other/ws',
+      includeMcpReadHint: false,
+      tagName: 'dispatch_source_context',
+    });
+    expect(srcSlice.selectedTurnCount).toBe(1);
+    expect(srcSlice.text).toContain('<dispatch_source_context ');
+    expect(srcSlice.text).toContain('cross_workspace="true"');
+    expect(srcSlice.text).toContain('[Returned from SubC]');
+    expect(srcSlice.text).toContain('All checks pass.');
+    expect(srcSlice.text).not.toContain('<session_link_return');
+  });
+
+  it('redacts cross-workspace source paths in prose, tracks packed selectedTurnCount accurately, enforces strict budget floor, and reconciles audit/archived state', () => {
+    // 1) Cross-workspace source cwd path occurrences in text/tool titles are redacted
+    const secretMeta = makeMeta({ id: 's-secret', cwd: '/Users/alice/private-secret-repo' });
+    const crossMsgs = makeTurn(1, {
+      userText: 'Check /Users/alice/private-secret-repo/src/secret.ts',
+      answer: 'Updated \\Users\\alice\\private-secret-repo\\src\\secret.ts safely.',
+    });
+    const crossSlice = buildSessionLinkSlice({
+      meta: secretMeta,
+      messages: crossMsgs,
+      scope: 'last_turn',
+      hostWorkspaceKey: 'dir:/Users/bob/other',
+    });
+    expect(crossSlice.crossWorkspace).toBe(true);
+    expect(crossSlice.text).not.toContain('private-secret-repo');
+    expect(crossSlice.text).toContain('[source-workspace]');
+
+    // 2) selectedTurnCount equals actually packed turns (not total selected) when budget only fits latest turn
+    const manyTurns = Array.from({ length: 6 }, (_, i) =>
+      makeTurn(i + 1, { userText: `Q${i + 1}`, answer: 'A'.repeat(1_200) }),
+    ).flat();
+    const tightSlice = buildSessionLinkSlice({
+      meta: makeMeta(),
+      messages: manyTurns,
+      scope: 'recent_6',
+      charBudget: 2_000,
+      hostWorkspaceKey: 'dir:/repo/a',
+    });
+    expect(tightSlice.selectedTurnCount).toBe(1);
+    expect(tightSlice.selectedTurnRange).toContain('#6');
+
+    // 3) Strict budget ceiling: remaining < 350 returns empty rather than overshooting totalBudget
+    const tinyMulti = buildReferencedSessionsEnvelope({
+      items: [
+        {
+          link: { id: 'r1', targetSessionId: 's-target', mode: 'read', readScope: 'recent_3' },
+          meta: makeMeta(),
+          messages: makeTurn(1, { answer: 'short answer' }),
+        },
+      ],
+      hostWorkspaceKey: 'dir:/repo/a',
+      includeMcpReadHint: false,
+      totalBudget: 250,
+    });
+    expect(tinyMulti.text).toBe('');
+    expect(tinyMulti.includedCount).toBe(0);
+
+    // 4) deriveSessionLinkAuditView suppresses awaiting on returned notices; validateRawSessionLinkDispatchRequest trusts live unarchived meta
+    const retAudit = deriveSessionLinkAuditView(
+      { action: 'returned', targetSessionId: 'B', targetTitle: 'Worker B', awaitReturn: true },
+      { status: 'running', awaitReturn: true },
+    );
+    expect(retAudit.awaiting).toBe(false);
+
+    expect(
+      validateRawSessionLinkDispatchRequest(
+        [{ mode: 'dispatch', targetSessionId: 'B', archived: true }],
+        () => ({ archived: false }),
+      ),
+    ).toEqual({ ok: true });
+
+    const reconciled = reconcileSessionLinkDraftArchiveStates(
+      [{ id: 'sl_1', targetSessionId: 'B', mode: 'read', readScope: 'recent_3', archived: true }],
+      () => false,
+    );
+    expect(reconciled?.[0]?.archived).toBeUndefined();
   });
 });

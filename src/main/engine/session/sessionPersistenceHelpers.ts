@@ -39,6 +39,7 @@ import { isCompactionFailureText } from '@shared/compaction';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { BoundedLruCache } from '@shared/boundedCache';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
@@ -161,6 +162,12 @@ export class SessionPersistenceCoordinator {
   ): void {
     if (!opts.userMessageId) return;
     try {
+      const persistedSessionLink = opts.sessionLink
+        ? (() => {
+            const { dispatchReadBudget: _drop, ...rest } = opts.sessionLink;
+            return rest;
+          })()
+        : undefined;
       this.host.messageStore.append(sessionId, {
         kind: 'user',
         id: opts.userMessageId,
@@ -173,7 +180,7 @@ export class SessionPersistenceCoordinator {
         sentAsGoal: opts.sentAsGoal || undefined,
         xagentDispatch: opts.xagentDispatch,
         ...(opts.sessionLinks?.length ? { sessionLinks: opts.sessionLinks } : {}),
-        ...(opts.sessionLink ? { sessionLink: opts.sessionLink } : {}),
+        ...(persistedSessionLink ? { sessionLink: persistedSessionLink } : {}),
         createdAt: Date.now(),
       });
       log.debug('session', 'user message persisted', {
@@ -888,7 +895,7 @@ export class SessionPersistenceCoordinator {
 
 export function extractSearchText(msg: UnifiedMessage): string | undefined {
   switch (msg.kind) {
-    case 'user': return msg.text;
+    case 'user': return formatSessionLinkPlainText(msg.text, msg.sessionLinks);
     case 'text': return msg.text;
     case 'thinking': return msg.text;
     case 'error': return msg.message;

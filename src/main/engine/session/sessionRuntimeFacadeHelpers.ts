@@ -75,13 +75,29 @@ export function patchRuntimeSnapEntry(
   runtimeSnaps.set(sessionId, { ...cur, ...patch });
 }
 
+function stripTransientOutboxItems(items: QueuedMessage[]): QueuedMessage[] {
+  let dirty = false;
+  for (const it of items) {
+    if (it.dispatchContext !== undefined) {
+      dirty = true;
+      break;
+    }
+  }
+  if (!dirty) return items;
+  return items.map((it) => {
+    if (it.dispatchContext === undefined) return it;
+    const { dispatchContext: _drop, ...rest } = it;
+    return rest;
+  });
+}
+
 export function pushOutboxSnapshotToTarget(
   target: RenderTarget | undefined,
   sessionId: string,
   items: QueuedMessage[],
 ): void {
   if (!target || target.isDestroyed?.()) return;
-  target.send(IPC.outboxSnapshot, sessionId, items);
+  target.send(IPC.outboxSnapshot, sessionId, stripTransientOutboxItems(items));
 }
 
 export function pushOutboxDispatchNoticeToTarget(target: RenderTarget | undefined, sessionId: string): void {
@@ -95,7 +111,7 @@ export function pushAllOutboxSnapshotsToTarget(
 ): void {
   if (!target || target.isDestroyed?.()) return;
   for (const [sessionId, items] of Object.entries(snapshot)) {
-    target.send(IPC.outboxSnapshot, sessionId, items);
+    target.send(IPC.outboxSnapshot, sessionId, stripTransientOutboxItems(items));
   }
 }
 

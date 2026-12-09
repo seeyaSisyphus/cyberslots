@@ -37,7 +37,7 @@ export const composerSettingsZh = {
   composerSettingsVoiceStatusOff: "语音麦克风：语音输入关闭时隐藏",
   composerSettingsMobileShortcuts: "激活模式显示快捷图标",
   composerSettingsMobileShortcutsHint:
-    "开启后，计划、目标、Swarm、Tower、赛马与跨引擎子代理在激活时额外出现在输入框内；加号菜单仍保留入口。",
+    "开启后，计划、目标、Swarm、Tower、赛马、跨引擎子代理与关联对话在激活时额外出现在输入框内；加号菜单仍保留入口。",
   composerSettingsPlaceholderSample: "输入消息…",
   composerSettingsEngineUnsupported: "{engines} 不支持",
   composerSettingsEngineOnly: "仅 {engines}",
@@ -51,6 +51,7 @@ export const composerSettingsZh = {
   composerSettingsActionFiles: "文件",
   composerSettingsActionPhotos: "照片",
   composerSettingsActionExpand: "放大输入框",
+  composerSettingsActionSessionLink: "关联对话",
 } as const;
 
 export type ComposerSettingsI18nKey = keyof typeof composerSettingsZh;
@@ -92,7 +93,7 @@ export const composerSettingsEn: Record<ComposerSettingsI18nKey, string> = {
   composerSettingsVoiceStatusOff: "Voice mic: hidden while speech input is off",
   composerSettingsMobileShortcuts: "Show active mode shortcuts",
   composerSettingsMobileShortcutsHint:
-    "When on, Plan, Goal, Swarm, Tower, Race, and cross-engine subagents also appear inline while active; the plus menu keeps its entry.",
+    "When on, Plan, Goal, Swarm, Tower, Race, cross-engine subagents, and linked chats also appear inline while active; the plus menu keeps its entry.",
   composerSettingsPlaceholderSample: "Message AI…",
   composerSettingsEngineUnsupported: "Not in {engines}",
   composerSettingsEngineOnly: "{engines} only",
@@ -106,4 +107,5 @@ export const composerSettingsEn: Record<ComposerSettingsI18nKey, string> = {
   composerSettingsActionFiles: "Files",
   composerSettingsActionPhotos: "Photos",
   composerSettingsActionExpand: "Expand input",
+  composerSettingsActionSessionLink: "Link chats",
 };

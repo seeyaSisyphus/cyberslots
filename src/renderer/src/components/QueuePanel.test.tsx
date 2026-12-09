@@ -134,4 +134,38 @@ describe('QueuePanel 批注排队展示', () => {
     const editBtns = host.querySelectorAll(`button[aria-label="${translate('queueEdit')}"]`);
     expect(editBtns).toHaveLength(1);
   });
+
+  it('排队项展开与折叠摘要均展开行内 ⟦SL:id⟧ 胶囊（不暴露裸标记）', async () => {
+    const host = await mountQueue([
+      {
+        id: 'q-sl',
+        text: 'Compare ⟦SL:sl_1⟧ now',
+        sessionLinks: [
+          { id: 'sl_1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+        ],
+      },
+    ]);
+    expect(host.textContent).toContain('Compare [📖 Auth] now');
+    expect(host.textContent).not.toContain('⟦SL:');
+
+    // 折叠后摘要栏同样展示可读胶囊
+    const toggleBtn = host.querySelector('button');
+    await act(async () => {
+      toggleBtn?.click();
+    });
+    expect(host.textContent).toContain('Compare [📖 Auth] now');
+    expect(host.textContent).not.toContain('⟦SL:');
+
+    // 移动端同步队列仅携带 standalone sessionLinks（正文无 ⟦SL:id⟧）时，队列行同样展示引用目标
+    const mobHost = await mountQueue([
+      {
+        id: 'q-sl-mob',
+        text: 'Check this',
+        sessionLinks: [
+          { id: 'sl_mob', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+        ],
+      },
+    ]);
+    expect(mobHost.textContent).toContain('📖 Auth Check this');
+  });
 });

@@ -108,6 +108,7 @@ export interface SessionCommandPort {
       xagentDispatch?: XAgentDispatchSpec;
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
+      dispatchContext?: string;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,

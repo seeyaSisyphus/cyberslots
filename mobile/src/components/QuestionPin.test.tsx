@@ -384,4 +384,87 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     expect(call).toHaveBeenCalledTimes(2);
     expect(host.querySelector('button')?.textContent).toBe('恢复显示的历史提问');
   });
+
+  it('吸顶胶囊展开行内 ⟦SL:id⟧ 胶囊（不暴露裸标记）', async () => {
+    scroller.scrollTop = 500;
+    const node = document.createElement('div');
+    node.setAttribute('data-msg-id', 'u-sl');
+    Object.defineProperty(node, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(node, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(node);
+
+    renderPin({
+      sessionId: 's-sl',
+      scrollRef: { current: scroller },
+      messages: [
+        {
+          id: 'u-sl',
+          kind: 'user',
+          text: 'Compare ⟦SL:sl_1⟧ now',
+          turnId: 1,
+          createdAt: 1000,
+          sessionLinks: [
+            { id: 'sl_1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+          ],
+        } as unknown as RemoteMessage,
+      ],
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(host.querySelector('button')?.textContent).toBe('Compare [📖 Auth] now');
+
+    // 移动端直传 standalone sessionLinks（正文不含 ⟦SL:id⟧）：吸顶胶囊同样包含目标引用摘要
+    renderPin({
+      sessionId: 's-sl',
+      scrollRef: { current: scroller },
+      messages: [
+        {
+          id: 'u-sl',
+          kind: 'user',
+          text: 'Check this',
+          turnId: 1,
+          createdAt: 1000,
+          sessionLinks: [
+            { id: 'sl_mob', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+          ],
+        } as unknown as RemoteMessage,
+      ],
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(host.querySelector('button')?.textContent).toBe('📖 Auth Check this');
+
+    // 严格 <session_link_return> 自动回传消息不成为吸顶提问
+    const nodeReal = document.createElement('div');
+    nodeReal.setAttribute('data-msg-id', 'u-real');
+    Object.defineProperty(nodeReal, 'offsetTop', { value: 5, configurable: true });
+    Object.defineProperty(nodeReal, 'offsetHeight', { value: 20, configurable: true });
+    content.appendChild(nodeReal);
+    const nodeRet = document.createElement('div');
+    nodeRet.setAttribute('data-msg-id', 'u-ret');
+    Object.defineProperty(nodeRet, 'offsetTop', { value: 35, configurable: true });
+    Object.defineProperty(nodeRet, 'offsetHeight', { value: 20, configurable: true });
+    content.appendChild(nodeRet);
+    renderPin({
+      sessionId: 's-sl',
+      scrollRef: { current: scroller },
+      messages: [
+        userMsg('u-real', '真实提问', 1),
+        userMsg(
+          'u-ret',
+          '<session_link_return link_id="sl_1" from_session="B" from_title="Worker">\nCompleted.\n</session_link_return>',
+          2,
+        ),
+      ],
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(host.querySelector('button')?.textContent).toBe('真实提问');
+  });
 });

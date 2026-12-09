@@ -787,6 +787,7 @@ const api: CyberSlotsApi = {
   },
   sessionLinkListCandidates: (req) => ipcRenderer.invoke(IPC.sessionLinkListCandidates, req),
   sessionLinkOutline: (req) => ipcRenderer.invoke(IPC.sessionLinkOutline, req),
+  sessionLinkSourceOutline: (req) => ipcRenderer.invoke(IPC.sessionLinkSourceOutline, req),
   sessionLinkSubmit: (req) => ipcRenderer.invoke(IPC.sessionLinkSubmit, req),
   sessionLinkState: () => ipcRenderer.invoke(IPC.sessionLinkState),
   sessionLinkCancel: (linkId) => ipcRenderer.invoke(IPC.sessionLinkCancel, linkId),

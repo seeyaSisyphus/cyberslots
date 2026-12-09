@@ -634,6 +634,7 @@ export const IPC = {
   xagentAskReturnReady: 'xagent:ask-return-ready',
   sessionLinkListCandidates: 'session-link:list-candidates',
   sessionLinkOutline: 'session-link:outline',
+  sessionLinkSourceOutline: 'session-link:source-outline',
   sessionLinkSubmit: 'session-link:submit',
   sessionLinkState: 'session-link:state',
   sessionLinkCancel: 'session-link:cancel',
@@ -1027,6 +1028,8 @@ export interface SessionPromptRequest {
   sessionLinks?: SessionLinkDraftItem[];
   /** 若本提问由跨对话委派触发，记录源会话信息。 */
   sessionLink?: SessionLinkPromptMeta;
+  /** 仅主进程投递模型侧携带：派发瞬间拍下的源对话上下文快照（绝不入消息库）。 */
+  dispatchContext?: string;
   /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
    *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
   selections?: ChatSelection[];
@@ -1045,6 +1048,7 @@ export interface OutboxEnqueueRequest {
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
+  dispatchContext?: string;
   source?: QueuedMessage['source'];
   unattendedAuto?: boolean;
   goal?: boolean;
@@ -2754,6 +2758,7 @@ export interface CyberSlotsApi {
   // --- 对话间互读与委派（SessionLink） ---
   sessionLinkListCandidates(req: { hostSessionId: string; query?: string; includeArchived?: boolean }): Promise<SessionLinkCandidate[]>;
   sessionLinkOutline(req: { hostSessionId: string; targetSessionId: string; offset?: number; limit?: number }): Promise<SessionLinkOutlineResponse>;
+  sessionLinkSourceOutline(req: { hostSessionId: string; offset?: number; limit?: number }): Promise<SessionLinkOutlineResponse>;
   sessionLinkSubmit(req: { hostSessionId: string; text: string; attachments?: string[]; selections?: ChatSelection[]; links: SessionLinkDraftItem[]; displayText?: string; effort?: string; userMessageId?: string; clientNonce?: string }): Promise<SessionLinkDispatchAck>;
   sessionLinkState(): Promise<SessionLinkUiStateSnapshot>;
   sessionLinkCancel(linkId: string): Promise<boolean>;

@@ -50,6 +50,8 @@ export interface UserBubbleLayoutInput {
   hasAnnotationCards?: boolean;
   /** 选区列表（桌面或移动端 selections） */
   selections?: readonly ChatSelection[] | readonly unknown[] | null;
+  /** 是否存在需在实体块下方独立渲染的跨对话链接胶囊行 */
+  hasSessionLinks?: boolean;
 }
 
 export interface UserBubbleLayout {
@@ -113,14 +115,15 @@ export function resolveUserBubbleLayout(input: UserBubbleLayoutInput): UserBubbl
       false);
 
   const hasCards = !!input.webDebugCard || hasAnnotationCards;
+  const hasLinks = Boolean(input.hasSessionLinks);
   const hasEntityBlock = hasImages || hasCards || hasDocuments;
   const hasFollowingText = hasEntityBlock && text.length > 0;
-  const hasContentAfterImages = hasImages && (hasCards || hasDocuments || text.length > 0);
-  const isPureEntityBubble = hasEntityBlock && !hasFollowingText && !hasContentAfterImages;
+  const hasContentAfterImages = hasImages && (hasCards || hasDocuments || hasLinks || text.length > 0);
+  const isPureEntityBubble = hasEntityBlock && !hasFollowingText && !hasContentAfterImages && !hasLinks;
   const imageMarginBottomClass = hasContentAfterImages ? 'mb-2' : '';
   const entityMarginBottomClass = hasFollowingText ? 'mb-2' : '';
-  // 文档行在图片之后、卡片/正文之前：后置还有内容才留 8px 呼吸，末位归零。
-  const documentMarginBottomClass = hasDocuments && (hasCards || text.length > 0) ? 'mb-2' : '';
+  // 文档行在图片之后、卡片/链接/正文之前：后置还有内容才留 8px 呼吸，末位归零。
+  const documentMarginBottomClass = hasDocuments && (hasCards || hasLinks || text.length > 0) ? 'mb-2' : '';
 
   return {
     hasImages,

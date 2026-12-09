@@ -115,6 +115,8 @@
 | BP-PROC-013 | 门禁自检判据放宽成全文匹配、跳过分支零断言，门禁静默变瞎 | 2 | process | 只认 run 正文并按命令起始边界匹配 + 合成反例；跳过分支保留端到端断言 | ✅ selftest（`run-gates` / `health-report`，相关 BP-PROC-001） | 2026-12-07 |
 | BP-ENG-043 | 加载期整理无幂等标记，每次冷加载再裁一次并永久标脏 | 1 | engine | 一次性整理必须写幂等自证字段并在重载时短路；整理后标脏必须可收敛 | ✅ 契约 783 + 单测锚点（`transcriptSidecar.test.ts` / `SessionManager.messageStore.test.ts`） | 2026-12-07 |
 | BP-BROWSER-014 | 弹出态页面首屏失败，主窗面板被故障占位顶掉，「激活窗口」找回入口消失 | 1 | browser | 互斥状态占位按固定优先级排链（弹出态 → 故障 → 空态 → 内嵌），弹出态不镜像页面故障 | ✅ 契约 794 + 单测锚点（`WebBrowserPanel.popupFocus.test.tsx`） | 2026-12-09 |
+| BP-UI-023 | 手写 CSS 后置高特异性覆盖 Tailwind 工具类，可点性光标态反了 | 2 | ui | 工具类后显式补 pointer / default / not-allowed 反向规则 + CSS 文本正则断言 | ✅ 单测锚点（`sessionLinkUi.test.tsx` 正则） | 2026-12-09 |
+| BP-UI-024 | 浮层锚点首帧为 null 或已拆离，弹窗落到右上角 / 整卡角落 | 2 | ui | 读锚点前判 `isConnected`；稳定 getter + `MutationObserver` 重绑 | ✅ 单测锚点（`PopoverSurface.test.tsx` / `sessionLinkUi.test.tsx`） | 2026-12-09 |
 
 ## 归档
 

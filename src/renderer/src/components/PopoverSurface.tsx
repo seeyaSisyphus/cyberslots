@@ -145,7 +145,8 @@ export default function PopoverSurface({
   const [position, setPosition] = useState<PopoverStyle>({ top: EDGE_GAP, right: EDGE_GAP });
 
   const measure = useCallback((): void => {
-    const anchor: AnchorRect | null = anchorRef.current ? anchorRef.current.getBoundingClientRect() : null;
+    const anchorEl = anchorRef.current?.isConnected ? anchorRef.current : null;
+    const anchor: AnchorRect | null = anchorEl ? anchorEl.getBoundingClientRect() : null;
     if (!anchor) {
       // 锚点缺失只发生在瞬时挂载：放右上角，绝不落在 (0,0)。
       setPosition((prev) => (samePosition(prev, { top: EDGE_GAP, right: EDGE_GAP }) ? prev : { top: EDGE_GAP, right: EDGE_GAP }));

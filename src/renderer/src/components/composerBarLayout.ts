@@ -105,6 +105,8 @@ export interface ComposerBarLayoutResult {
   barFiles: boolean;
   hideExpand: boolean;
   barExpand: boolean;
+  hideSessionLink: boolean;
+  barSessionLink: boolean;
 }
 
 function supportedFromPresent(
@@ -113,9 +115,10 @@ function supportedFromPresent(
 ): Partial<Record<ComposerActionId, boolean>> {
   const supported: Partial<Record<ComposerActionId, boolean>> = { ...extra };
   for (const id of BAR_ITEM_IDS) supported[id] = present[id] === true;
-  // files/expand 没有会话级能力快照：缺省支持，显式 false 才门禁。
+  // files/expand/sessionLink 没有会话级能力快照：缺省支持，显式 false 才门禁。
   supported.files = extra?.files ?? true;
   supported.expand = extra?.expand ?? true;
+  supported.sessionLink = extra?.sessionLink ?? true;
   return supported;
 }
 
@@ -138,6 +141,7 @@ function toSharedPrev(prev: ComposerBarLayoutResult | null | undefined): SharedC
       tower: prev.hideTower,
       race: prev.hideRace,
       xagent: prev.hideXAgent,
+      sessionLink: prev.hideSessionLink ?? true,
       goal: prev.hideGoal,
       files: true,
       photos: true,
@@ -216,6 +220,8 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     barFiles: supported.files === true && !hide.files,
     hideExpand: hide.expand,
     barExpand: supported.expand === true && !hide.expand,
+    hideSessionLink: hide.sessionLink,
+    barSessionLink: supported.sessionLink === true && !hide.sessionLink,
   };
 }
 
@@ -228,6 +234,7 @@ export interface AddMenuCollapsedInput {
   towerOn?: boolean;
   raceActive: boolean;
   xagentActive?: boolean;
+  sessionLinkActive?: boolean;
   goalOn: boolean;
 }
 
@@ -238,6 +245,7 @@ export interface AddMenuCollapsedState {
   towerCollapsedVisible: boolean;
   raceCollapsedVisible: boolean;
   xagentCollapsedVisible: boolean;
+  sessionLinkCollapsedVisible: boolean;
   goalCollapsedVisible: boolean;
   filesMenuVisible: boolean;
   expandMenuVisible: boolean;
@@ -259,6 +267,7 @@ export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddM
   const towerCollapsedVisible = inMenu.has('tower');
   const raceCollapsedVisible = inMenu.has('race');
   const xagentCollapsedVisible = inMenu.has('xagent');
+  const sessionLinkCollapsedVisible = inMenu.has('sessionLink');
   const goalCollapsedVisible = inMenu.has('goal');
 
   const hasAnyCollapsed =
@@ -268,6 +277,7 @@ export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddM
     towerCollapsedVisible ||
     raceCollapsedVisible ||
     xagentCollapsedVisible ||
+    sessionLinkCollapsedVisible ||
     goalCollapsedVisible;
 
   const hasActiveCollapsed =
@@ -277,6 +287,7 @@ export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddM
     (towerCollapsedVisible && input.towerOn === true) ||
     (raceCollapsedVisible && input.raceActive) ||
     (xagentCollapsedVisible && input.xagentActive === true) ||
+    (sessionLinkCollapsedVisible && input.sessionLinkActive === true) ||
     (goalCollapsedVisible && input.goalOn);
 
   return {
@@ -286,6 +297,7 @@ export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddM
     towerCollapsedVisible,
     raceCollapsedVisible,
     xagentCollapsedVisible,
+    sessionLinkCollapsedVisible,
     goalCollapsedVisible,
     filesMenuVisible: inMenu.has('files'),
     expandMenuVisible: inMenu.has('expand'),
@@ -320,6 +332,8 @@ export function useComposerBarLayout(
     goalActive: boolean;
     xagentCapable?: boolean;
     xagentActive?: boolean;
+    sessionLinkCapable?: boolean;
+    sessionLinkActive?: boolean;
     swarmMode?: boolean;
     showCornerToggle: boolean;
     expanded?: boolean;
@@ -461,6 +475,7 @@ export function useComposerBarLayout(
       tower: towerOn,
       race: raceActive,
       xagent: opts.xagentActive,
+      sessionLink: opts.sessionLinkActive,
       goal: opts.goalMode || opts.goalActive,
       expand: opts.expanded,
     },
@@ -471,7 +486,13 @@ export function useComposerBarLayout(
     prev: prevRef.current,
     engine: meta?.engine,
     layout: settings?.composerLayout,
-    supported: opts.allowExpand === false ? { expand: false } : undefined,
+    supported:
+      opts.allowExpand === false || opts.sessionLinkCapable === false
+        ? {
+            ...(opts.allowExpand === false ? { expand: false } : {}),
+            ...(opts.sessionLinkCapable === false ? { sessionLink: false } : {}),
+          }
+        : undefined,
   });
   prevRef.current = next;
   return next;

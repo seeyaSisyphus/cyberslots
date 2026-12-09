@@ -8,6 +8,10 @@
 import { memo, type ComponentProps } from 'react';
 
 import { isCompactionNotice } from '@shared/compaction';
+import {
+  extractFallbackSessionLinkReturn,
+  parseSessionLinkReturnEnvelope,
+} from '@shared/sessionLinkReturn';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
 import type { TurnMetrics } from '@shared/usageSummary';
@@ -103,10 +107,42 @@ function MessageItem({
   turnMetrics?: TurnMetrics;
 }): JSX.Element | null {
   switch (msg.kind) {
-    case 'user':
+    case 'user': {
       // 赛马结果汇报：渲染为轻量里程碑分割线，而非普通用户气泡或厚重大卡片。
       if (msg.raceResult) return <RaceResultDivider msg={msg} />;
+      const strictReturn = parseSessionLinkReturnEnvelope(msg.text);
+      const parsedReturn = strictReturn ?? extractFallbackSessionLinkReturn(msg.text);
+      if (parsedReturn) {
+        const isFallback = !strictReturn;
+        return (
+          <>
+            {parsedReturn.items.map((item, idx) => (
+              <SystemMessageItem
+                key={`${item.linkId}_${idx}`}
+                sessionId={sessionId}
+                msg={{
+                  kind: 'system',
+                  id: `${msg.id}_slr_${idx}`,
+                  turnId: msg.turnId,
+                  text: item.body,
+                  notice: {
+                    type: 'sessionLink',
+                    linkId: item.linkId,
+                    action: 'returned',
+                    targetSessionId: item.fromSessionId,
+                    targetTitle: item.fromTitle,
+                    ...(item.body && item.body !== '(empty)' ? { summary: item.body } : {}),
+                    ...(isFallback ? { summaryTruncated: true } : {}),
+                  },
+                  createdAt: msg.createdAt,
+                }}
+              />
+            ))}
+          </>
+        );
+      }
       return <UserBubble msg={msg} sessionId={sessionId} />;
+    }
 
     case 'text': {
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
@@ -154,7 +190,7 @@ function MessageItem({
       return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} turnMetrics={turnMetrics} />;
 
     case 'system':
-      return <SystemMessageItem msg={msg} />;
+      return <SystemMessageItem msg={msg} sessionId={sessionId} />;
 
     default:
       return null;

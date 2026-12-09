@@ -13,6 +13,9 @@
  */
 
 import { formatPinnedQuestionSelections, isPinnableQuestion } from './questionPin';
+import type { SessionLinkDraftItem } from './sessionLink';
+import { formatSessionLinkPlainText } from './sessionLinkChips';
+import { isStrictSessionLinkReturnText } from './sessionLinkReturn';
 
 /** 2 轮及以上问答才显示回合导航（桌面刻度条与手机标题菜单「回合目录」共用）。 */
 export const MIN_TURNS = 2;
@@ -32,6 +35,7 @@ export interface TurnOutlineSourceMessage {
   documentNames?: readonly string[];
   attachments?: readonly unknown[];
   selections?: readonly unknown[];
+  sessionLinks?: readonly SessionLinkDraftItem[];
   raceResult?: unknown;
 }
 
@@ -57,6 +61,7 @@ export interface TurnOutlineItem {
 export function isTurnQuestionMessage(m: TurnOutlineSourceMessage): boolean {
   if (m.kind !== 'user') return false;
   if (m.raceResult) return false;
+  if (isStrictSessionLinkReturnText(m.text)) return false;
   if (isPinnableQuestion(m)) return true;
   return (m.documentCount ?? 0) > 0 || (m.documentNames?.length ?? 0) > 0;
 }
@@ -83,15 +88,17 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
   for (let e = 0; e < entries.length; e++) {
     const { msg, pos } = entries[e]!;
     const rawText = typeof msg.text === 'string' ? msg.text : '';
-    const question = rawText.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(msg.selections);
+    const expandedText = formatSessionLinkPlainText(rawText, msg.sessionLinks);
+    const question = expandedText.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(msg.selections);
     if (
       msg.turnId === -1 &&
       allUser.some((x) => {
         if (x.turnId < 0) return false;
         if (x.id === msg.id) return true;
         const xRaw = typeof x.text === 'string' ? x.text : '';
-        if (rawText) return xRaw === rawText;
-        const xQ = xRaw.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(x.selections);
+        const xExpanded = formatSessionLinkPlainText(xRaw, x.sessionLinks);
+        if (rawText && (xRaw === rawText || xExpanded === expandedText)) return true;
+        const xQ = xExpanded.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(x.selections);
         return question.length > 0 && xQ === question;
       })
     ) {

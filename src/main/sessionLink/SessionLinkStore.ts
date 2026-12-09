@@ -8,6 +8,7 @@
  * - 保留上限：最近 200 条记录 + 最近 50 条告警。
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { promises as fsp } from 'node:fs';
 import { dirname } from 'node:path';
 import { redactErrorRaw } from '@shared/errorDetail';
@@ -32,6 +33,8 @@ const SAVE_DEBOUNCE_MS = 180;
 interface PersistedClientNonceEntry {
   key: string;
   ack: SessionLinkDispatchAck;
+  sourceSessionId?: string;
+  targetSessionId?: string;
   at: number;
 }
 
@@ -159,9 +162,14 @@ export class SessionLinkStore {
   private loadingPromise: Promise<void> | undefined;
   private dirty = false;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
-  private writing: Promise<void> = Promise.resolve();
+  private writeChain: Promise<void> = Promise.resolve();
+  private readonly writeLockCtx = new AsyncLocalStorage<boolean>();
 
   constructor(private readonly filePathFn: () => string) {}
+
+  isLoaded(): boolean {
+    return this.loaded;
+  }
 
   async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
@@ -217,11 +225,33 @@ export class SessionLinkStore {
       this.records = this.trimToCap(records);
       this.alerts = alerts.slice(-MAX_ALERTS);
       const rawNonces = Array.isArray(parsed?.clientNonces) ? parsed.clientNonces : [];
-      this.clientNonces = rawNonces
-        .filter(
-          (n): n is PersistedClientNonceEntry =>
-            Boolean(n && typeof n.key === 'string' && n.key && n.ack && typeof n.ack.ok === 'boolean'),
-        )
+      const validNonces = rawNonces.filter(
+        (n): n is PersistedClientNonceEntry =>
+          Boolean(
+            n &&
+              typeof n.key === 'string' &&
+              n.key &&
+              n.ack &&
+              typeof n.ack.ok === 'boolean' &&
+              typeof n.sourceSessionId === 'string' &&
+              n.sourceSessionId.trim().length > 0,
+          ),
+      );
+      if (validNonces.length !== rawNonces.length) {
+        this.scheduleSave();
+      }
+      this.clientNonces = validNonces
+        .map((n) => ({
+          key: cutText(n.key, 128),
+          ack: { ...n.ack },
+          sourceSessionId: cutText(n.sourceSessionId!.trim(), 64),
+          ...(typeof n.targetSessionId === 'string' && n.targetSessionId
+            ? { targetSessionId: cutText(n.targetSessionId, 64) }
+            : typeof n.ack.targetSessionId === 'string' && n.ack.targetSessionId
+              ? { targetSessionId: cutText(n.ack.targetSessionId, 64) }
+              : {}),
+          at: typeof n.at === 'number' && Number.isFinite(n.at) ? n.at : Date.now(),
+        }))
         .slice(-MAX_CLIENT_NONCES);
     } catch (err) {
       log.warn('sessionLink', 'corrupt session links file; retaining copy', {
@@ -310,9 +340,22 @@ export class SessionLinkStore {
     return hit ? { ...hit.ack } : undefined;
   }
 
-  setClientNonceAck(key: string, ack: SessionLinkDispatchAck): void {
+  setClientNonceAck(
+    key: string,
+    ack: SessionLinkDispatchAck,
+    meta?: { sourceSessionId?: string; targetSessionId?: string },
+  ): void {
     const next = this.clientNonces.filter((n) => n.key !== key);
-    next.push({ key, ack: { ...ack }, at: Date.now() });
+    const sourceSessionId = meta?.sourceSessionId ? cutText(meta.sourceSessionId, 64) : undefined;
+    const rawTarget = meta?.targetSessionId ?? ack.targetSessionId;
+    const targetSessionId = rawTarget ? cutText(rawTarget, 64) : undefined;
+    next.push({
+      key,
+      ack: { ...ack },
+      ...(sourceSessionId ? { sourceSessionId } : {}),
+      ...(targetSessionId ? { targetSessionId } : {}),
+      at: Date.now(),
+    });
     this.clientNonces = next.slice(-MAX_CLIENT_NONCES);
     this.scheduleSave();
   }
@@ -411,9 +454,16 @@ export class SessionLinkStore {
         changed = true;
       }
     }
-    if (cancelledNonceKeys.size > 0) {
-      this.clientNonces = this.clientNonces.filter((n) => !cancelledNonceKeys.has(n.key));
-    }
+    const prevNonces = this.clientNonces.length;
+    this.clientNonces = this.clientNonces.filter(
+      (n) =>
+        Boolean(n.sourceSessionId) &&
+        !cancelledNonceKeys.has(n.key) &&
+        n.sourceSessionId !== sessionId &&
+        n.targetSessionId !== sessionId &&
+        n.ack.targetSessionId !== sessionId,
+    );
+    if (this.clientNonces.length !== prevNonces) changed = true;
     const prevAlerts = this.alerts.length;
     this.alerts = this.alerts.filter(
       (a) => a.sessionId !== sessionId && a.counterpartSessionId !== sessionId,
@@ -433,47 +483,64 @@ export class SessionLinkStore {
     this.saveTimer.unref?.();
   }
 
+  private async runWriteLocked<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.writeLockCtx.getStore() === true) {
+      return fn();
+    }
+    const next = this.writeChain.then(() => this.writeLockCtx.run(true, fn));
+    this.writeChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   private async writePayloadOnce(throwOnErr: boolean): Promise<void> {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = undefined;
-    }
-    if (this.loadFailed) {
-      const guardErr = new Error('Refusing to overwrite SessionLink store after unreadable load failure');
-      if (throwOnErr) throw guardErr;
-      return;
-    }
-    if (!this.dirty) {
-      await this.writing;
-      return;
-    }
-    this.dirty = false;
-    const payload: PersistedSessionLinksFile = {
-      version: PERSIST_VERSION,
-      records: this.trimToCap(this.records),
-      alerts: this.alerts.slice(-MAX_ALERTS),
-      ...(this.clientNonces.length > 0 ? { clientNonces: this.clientNonces.slice(-MAX_CLIENT_NONCES) } : {}),
-    };
-    const file = this.filePathFn();
-    let writeErr: unknown;
-    this.writing = this.writing
-      .then(async () => {
+    await this.runWriteLocked(async () => {
+      if (this.saveTimer) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = undefined;
+      }
+      if (this.loadFailed) {
+        const guardErr = new Error('Refusing to overwrite SessionLink store after unreadable load failure');
+        if (throwOnErr) throw guardErr;
+        return;
+      }
+      if (!this.dirty) return;
+      this.dirty = false;
+      const payload: PersistedSessionLinksFile = {
+        version: PERSIST_VERSION,
+        records: this.trimToCap(this.records),
+        alerts: this.alerts.slice(-MAX_ALERTS),
+        ...(this.clientNonces.length > 0 ? { clientNonces: this.clientNonces.slice(-MAX_CLIENT_NONCES) } : {}),
+      };
+      const file = this.filePathFn();
+      try {
         await fsp.mkdir(dirname(file), { recursive: true });
         await writeJsonAtomic(file, payload);
-      })
-      .catch((err) => {
+      } catch (err) {
         this.dirty = true;
         this.scheduleSave(1_000);
         log.warn('sessionLink', 'failed persisting session links', {
           file,
           error: safeSessionLinkError(err),
         });
-        writeErr = err;
-      });
-    await this.writing;
-    if (throwOnErr && writeErr !== undefined) {
-      throw writeErr;
-    }
+        if (throwOnErr) throw err;
+      }
+    });
+  }
+
+  /** 原子持久化一条新记录，写盘失败时在同一个串行写锁内立即回滚，防止并发写将其复活。 */
+  async persistRecordOrRollback(record: SessionLinkRecordView): Promise<void> {
+    await this.runWriteLocked(async () => {
+      this.upsertRecord(record);
+      try {
+        await this.flushOrThrow();
+      } catch (err) {
+        this.removeRecord(record.linkId);
+        throw err;
+      }
+    });
   }
 
   async flush(): Promise<void> {

@@ -109,4 +109,39 @@ describe('桌面吸顶提问胶囊判据', () => {
     await renderPin([userMsg('u-1', '第一问')]);
     expect(host.querySelector('button')?.getAttribute('title')).toBe('回到这条提问');
   });
+
+  it('吸顶胶囊展开行内 ⟦SL:id⟧ 胶囊（不暴露裸标记）并摘要仅元信息 sessionLinks', async () => {
+    scrolledOutMsg('u-sl');
+    await renderPin([
+      userMsg('u-sl', 'Compare ⟦SL:sl_1⟧ and ⟦SL:orphan⟧', {
+        sessionLinks: [
+          { id: 'sl_1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+        ],
+      }),
+    ]);
+    expect(pinText()).toBe('Compare [📖 Auth] and');
+
+    // 移动端直传 standalone sessionLinks（正文不含 ⟦SL:id⟧）：胶囊仍展示目标引用标题
+    await renderPin([
+      userMsg('u-sl', 'Check this', {
+        sessionLinks: [
+          { id: 'sl_mob', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+        ],
+      }),
+    ]);
+    expect(pinText()).toBe('📖 Auth Check this');
+  });
+
+  it('严格 <session_link_return> 自动回传消息不成为吸顶提问，保留前面真实提问', async () => {
+    scrolledOutMsg('u-real');
+    scrolledOutMsg('u-ret');
+    await renderPin([
+      userMsg('u-real', '帮我修复登录'),
+      userMsg(
+        'u-ret',
+        '<session_link_return link_id="sl_1" from_session="B" from_title="Worker">\n已完成。\n</session_link_return>',
+      ),
+    ]);
+    expect(pinText()).toBe('帮我修复登录');
+  });
 });

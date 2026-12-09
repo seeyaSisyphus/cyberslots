@@ -92,6 +92,8 @@ export function composerPlaceholderText(
     archived: boolean;
     goalMode: boolean;
     swarmMode?: boolean;
+    dispatchTargetTitle?: string;
+    dispatchHasSourceContext?: boolean;
     isPlan: boolean;
     inFlight: boolean;
     starting: boolean;
@@ -102,6 +104,11 @@ export function composerPlaceholderText(
   if (state.archived) return t('inputArchived');
   if (state.goalMode) return t('goalPlaceholder');
   if (state.swarmMode) return t('swarmModePlaceholder');
+  if (state.dispatchTargetTitle) {
+    return state.dispatchHasSourceContext
+      ? t('sessionLinkDispatchPlaceholderWithCtx', { title: state.dispatchTargetTitle })
+      : t('sessionLinkDispatchPlaceholder', { title: state.dispatchTargetTitle });
+  }
   if (state.isPlan && !state.inFlight && !state.starting && !state.bgRunning) return t('planPlaceholder');
   if (state.starting && !state.inFlight) return t('inputStarting');
   if (state.inFlight) return t('inputBusy');

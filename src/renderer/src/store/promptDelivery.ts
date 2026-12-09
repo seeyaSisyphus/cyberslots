@@ -184,7 +184,7 @@ export async function deliverOrQueuePromptImpl(
     return enqueuePrompt(!inFlight && hasQueue && origin === 'user');
   }
   try {
-    await state.sendPromptTo(
+    const baseArgs = [
       sessionId,
       opts.text,
       attachments,
@@ -194,8 +194,10 @@ export async function deliverOrQueuePromptImpl(
       opts.origin,
       opts.ack ?? 'dispatch',
       opts.xagentDispatch,
-      sessionLinks,
-    );
+    ] as const;
+    await (sessionLinks
+      ? state.sendPromptTo(...baseArgs, sessionLinks)
+      : state.sendPromptTo(...baseArgs));
     return 'sent';
   } catch (err) {
     const msg = cleanErrorMessage(err);

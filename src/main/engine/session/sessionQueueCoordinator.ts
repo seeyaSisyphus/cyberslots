@@ -68,6 +68,7 @@ export interface QueueCoordinatorHost {
       xagentDispatch?: XAgentDispatchSpec;
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
+      dispatchContext?: string;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -353,7 +354,12 @@ export class SessionQueueCoordinator {
       try {
         if (item.goal) {
           const engineGoal = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
-          const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
+          const display = item.displayText ?? item.text;
+          const goalExtras = item.selections?.length
+            ? { selections: item.selections, displayText: display }
+            : display !== item.text
+              ? { displayText: display }
+              : undefined;
           await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
           const origin: PromptOrigin = promptOriginForQueuedMessage(item);
@@ -381,7 +387,8 @@ export class SessionQueueCoordinator {
               ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
               ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
               ...(item.sessionLink ? { sessionLink: item.sessionLink } : {}),
-              displayText: item.text,
+              ...(item.dispatchContext ? { dispatchContext: item.dispatchContext } : {}),
+              displayText: item.displayText ?? item.text,
             },
             'dispatch',
             false,
@@ -448,7 +455,7 @@ export class SessionQueueCoordinator {
         engineText,
         item.attachments,
         item.id,
-        item.text,
+        item.displayText ?? item.text,
         item.selections,
         item.xagentDispatch,
         item.commandId,
@@ -1026,7 +1033,8 @@ export class SessionQueueCoordinator {
           ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
           ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
           ...(item.sessionLink ? { sessionLink: item.sessionLink } : {}),
-          displayText: item.text,
+          ...(item.dispatchContext ? { dispatchContext: item.dispatchContext } : {}),
+          displayText: item.displayText ?? item.text,
         },
         undefined,
         false,

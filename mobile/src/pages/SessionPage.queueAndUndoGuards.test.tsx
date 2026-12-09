@@ -78,7 +78,7 @@ describe('F8 · 移动端队列发送/引导失败恢复守卫', () => {
       const session = useRemoteStore((s) => s.sessions.find((x) => x.id === sessionId));
       const queue = useRemoteStore((s) => s.queues[sessionId]);
       const tailLoadedRef = useRef(true);
-      const cancelSkipRef = useRef(false);
+      const cancelSkipRef = useRef(new Set<string>());
       const inputRef = useRef<HTMLTextAreaElement>(null);
       const dispatchedIdsRef = useRef(new Set<string>());
       const steerBridgeSkipRef = useRef(new Set<string>());
@@ -271,7 +271,7 @@ describe('F9 · 移动端回退切会话竞态隔离', () => {
       const [showEnginePicker, setShowEnginePicker] = React.useState(false);
       const [, setShowPlanTip] = React.useState(false);
       const [, setShowGoalTip] = React.useState(false);
-      const cancelSkipRef = useRef(false);
+      const cancelSkipRef = useRef(new Set<string>());
       const inputRef = useRef<HTMLTextAreaElement>(null);
 
       api = useSessionActions({

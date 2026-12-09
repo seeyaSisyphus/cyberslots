@@ -122,7 +122,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'composerSettingsVoiceStatusOn', 'composerSettingsVoiceStatusOff', 'composerSettingsMobileOptionBNote',
     'composerSettingsMobileShortcuts', 'composerSettingsMobileShortcutsHint',
     'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
-    'composerSettingsActionPhotos', 'composerSettingsActionExpand',
+    'composerSettingsActionPhotos', 'composerSettingsActionExpand', 'composerSettingsActionSessionLink',
     'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'browserControl', 'computerControl',
   ],
   permissions: [

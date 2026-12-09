@@ -131,7 +131,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     const container = mount(settings, vi.fn());
 
     expect(container.querySelector('button[aria-label="引擎"]')).toBeNull();
-    expect(zoneItems(container, 'menu')).toEqual(['files', 'expand']);
+    expect(zoneItems(container, 'menu')).toEqual(['files', 'expand', 'sessionLink']);
     expect(zoneItems(container, 'inline')).toEqual(['permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent']);
 
     const inlineZone = container.querySelector<HTMLElement>('[data-composer-zone="inline"]')!;
@@ -181,7 +181,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
       composerLayout: {
         desktop: {
           placements: { files: 'inline' },
-          order: ['expand', 'files', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent'],
+          order: ['expand', 'files', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent', 'sessionLink'],
         },
       },
     });
@@ -203,7 +203,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     expect(commit).toHaveBeenLastCalledWith({
       composerLayout: {
         desktop: {
-          order: ['files', 'swarm', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'],
+          order: ['files', 'swarm', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent', 'sessionLink'],
         },
       },
     });
@@ -235,6 +235,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
       'tower',
       'race',
       'xagent',
+      'sessionLink',
     ]);
     expect(offContainer.querySelector('[data-composer-preview-voice="on"]')).toBeNull();
     expect(offContainer.textContent).toContain('手机端典型宽度（347px）');
@@ -244,7 +245,7 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     const onContainer = mount(makeSettings({ stt: { enabled: true } as never }), commit);
     clickTextButton(rowByText(onContainer, '设备'), '手机端');
     expect(onContainer.querySelector('[data-composer-preview-voice="on"]')).toBeTruthy();
-    expect(onContainer.querySelectorAll('[data-composer-preview-shortcuts="on"] svg')).toHaveLength(6);
+    expect(onContainer.querySelectorAll('[data-composer-preview-shortcuts="on"] svg')).toHaveLength(7);
     expect(onContainer.textContent).not.toContain('常用尺寸可完整放下当前输入框内联按钮');
 
     const groups = onContainer.querySelectorAll('[data-settings-group]');
@@ -302,11 +303,12 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
           tower: 'inline',
           race: 'inline',
           xagent: 'inline',
+          sessionLink: 'inline',
         },
       },
     };
     const container = mount(makeSettings({ composerLayout: allInline }), vi.fn());
-    expect(container.textContent).toContain('窄宽下当前共有 9 个内联项');
+    expect(container.textContent).toContain('窄宽下当前共有 10 个内联项');
     expect(container.textContent).not.toContain('常用尺寸可完整放下当前输入框内联按钮');
   });
 });

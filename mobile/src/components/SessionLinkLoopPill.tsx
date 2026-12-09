@@ -9,6 +9,8 @@ import { useState } from 'react';
 import { Link2, ShieldAlert, X } from 'lucide-react';
 
 import { useT } from '../i18n';
+import { haptics } from '../services/haptics';
+import { useRemoteStore } from '../store/remoteStore';
 import { useMobileSessionLinkStore } from '../store/sessionLinkStore';
 import { RAIL_PRESS, RailHeaderRow, RailRow, RailShell } from './RailRow';
 
@@ -62,14 +64,23 @@ export function SessionLinkLoopPill({
         }
         title={title}
         expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() => {
+          haptics.impact('light');
+          setExpanded((v) => !v);
+        }}
         actions={
           hasAlerts ? (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                void useMobileSessionLinkStore.getState().dismissAlerts(sessionId);
+                haptics.impact('light');
+                void useMobileSessionLinkStore
+                  .getState()
+                  .dismissAlerts(sessionId)
+                  .then((ok) => {
+                    if (!ok) useRemoteStore.getState().showToast(t('sessionLinkActionFailedToast'));
+                  });
               }}
               aria-label={t('sessionLinkRailClearAlerts')}
               className={`rounded px-1.5 py-0.5 text-[11px] font-medium text-ink-soft ${RAIL_PRESS}`}
@@ -89,7 +100,15 @@ export function SessionLinkLoopPill({
               </span>
               <button
                 type="button"
-                onClick={() => void useMobileSessionLinkStore.getState().cancelLink(rec.linkId)}
+                onClick={() => {
+                  haptics.impact('light');
+                  void useMobileSessionLinkStore
+                    .getState()
+                    .cancelLink(rec.linkId)
+                    .then((ok) => {
+                      if (!ok) useRemoteStore.getState().showToast(t('sessionLinkActionFailedToast'));
+                    });
+                }}
                 aria-label={t('sessionLinkRailCancelPending')}
                 className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-warn ${RAIL_PRESS}`}
               >

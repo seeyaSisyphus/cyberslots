@@ -32,6 +32,7 @@ import {
   type MultiSliceSourceItem,
   type SessionSliceOutput,
 } from '@shared/sessionLinkSlice';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { collectTurnOutline } from '@shared/turnOutline';
 import type { SessionLinkSessionPort, SessionLinkSettingsPort } from './ports';
 import { AsyncCompactionReader } from './compactionReadersAsync';
@@ -111,15 +112,23 @@ export class SessionLinkReader {
           ? (this.sessions.peekCachedMessages(meta.id) ?? [])
           : this.sessions.getMessages(meta.id);
       const turnCount = collectTurnOutline(cachedMsgs).length;
-      const lastTextMsg = elig.crossWorkspace
-        ? undefined
-        : [...cachedMsgs]
-            .reverse()
-            .find((m) => (m.kind === 'text' || m.kind === 'user') && 'text' in m && m.text.trim());
-      const lastMessagePreview =
-        lastTextMsg && 'text' in lastTextMsg
-          ? previewSessionText(redactErrorRaw(lastTextMsg.text))
-          : undefined;
+      let rawPreviewText: string | undefined;
+      if (!elig.crossWorkspace) {
+        for (let i = cachedMsgs.length - 1; i >= 0; i -= 1) {
+          const m = cachedMsgs[i]!;
+          if (m.kind === 'user') {
+            const formatted = formatSessionLinkPlainText(m.text, m.sessionLinks).trim();
+            if (formatted) {
+              rawPreviewText = formatted;
+              break;
+            }
+          } else if (m.kind === 'text' && m.text.trim()) {
+            rawPreviewText = m.text;
+            break;
+          }
+        }
+      }
+      const lastMessagePreview = rawPreviewText ? previewSessionText(redactErrorRaw(rawPreviewText)) : undefined;
 
       rows.push({
         sameWs: !elig.crossWorkspace,
@@ -208,6 +217,84 @@ export class SessionLinkReader {
     });
   }
 
+  /**
+   * 仅限发起派发时加载当前宿主会话自身的轮次目录（绝不放宽 `isEligibleSessionLinkTarget` 的 `self` 禁令）。
+   */
+  async getSourceOutline(req: {
+    hostSessionId: string;
+    offset?: number;
+    limit?: number;
+    charBudget?: number;
+  }): Promise<SessionLinkOutlineResponse> {
+    const cfg = this.settings.get() ?? DEFAULT_SESSION_LINK_SETTINGS;
+    if (!cfg.enabled) throw new Error('SessionLink is disabled');
+
+    const hostMeta = this.requireAllowedHost(req.hostSessionId);
+    const messages = await this.loadMessages(hostMeta.id);
+    const summary = await this.compaction.readSummaryAsync(hostMeta, messages);
+    return buildSessionLinkOutline({
+      meta: hostMeta,
+      messages,
+      offset: req.offset,
+      limit: req.limit,
+      hasCompactionSummary: Boolean(summary),
+      hostWorkspaceKey: computeWorkspaceScopeKey(hostMeta),
+      charBudget: req.charBudget,
+    });
+  }
+
+  /**
+   * 在写入 `dispatched` 审计卡之前捕获宿主会话 A 的只读上下文快照，供目标会话 B 模型侧消费。
+   * 跨工作区脱敏口径以目标 B 为视角（`hostWorkspaceKey = targetWs`）。
+   */
+  async materializeSourceContext(req: {
+    sourceSessionId: string;
+    targetSessionId: string;
+    scope: SessionLinkReadScope;
+    turnIds?: string[];
+    turnIndices?: number[];
+    charBudget?: number;
+  }): Promise<{ text: string; scope: SessionLinkReadScope; turnCount: number }> {
+    const cfg = this.settings.get() ?? DEFAULT_SESSION_LINK_SETTINGS;
+    if (!cfg.enabled) return { text: '', scope: req.scope, turnCount: 0 };
+    if (req.charBudget !== undefined && req.charBudget < 350) {
+      return { text: '', scope: req.scope, turnCount: 0 };
+    }
+
+    const { hostMeta: sourceMeta, targetMeta } = this.requireAllowedTarget(
+      req.targetSessionId,
+      req.sourceSessionId,
+      'dispatch',
+    );
+    const messages = await this.loadMessages(sourceMeta.id);
+    const compactionSummary =
+      req.scope === 'full_summary'
+        ? await this.compaction.readSummaryAsync(sourceMeta, messages)
+        : undefined;
+    const targetWs = computeWorkspaceScopeKey(targetMeta);
+    const slice = buildSessionLinkSlice({
+      meta: sourceMeta,
+      messages,
+      scope: req.scope,
+      turnIds: req.turnIds,
+      turnIndices: req.turnIndices,
+      compactionSummary,
+      charBudget: req.charBudget,
+      hostWorkspaceKey: targetWs,
+      includeMcpReadHint: cfg.mcpToolsEnabled && isSessionLinkMcpCapable(targetMeta.engine),
+      tagName: 'dispatch_source_context',
+    });
+    const selectedCount = slice.selectedTurnCount ?? 0;
+    if (selectedCount === 0 && !compactionSummary?.trim()) {
+      return { text: '', scope: slice.scope, turnCount: 0 };
+    }
+    return {
+      text: slice.text,
+      scope: slice.scope,
+      turnCount: selectedCount,
+    };
+  }
+
   /** 将提问/排队项中的多个 `mode === 'read'` 胶囊在 40K（或指定预算）总帽内统一物化为 `<referenced_session>` 信封。 */
   async materializeReadLinks(
     hostSessionId: string,
@@ -221,7 +308,8 @@ export class SessionLinkReader {
     const reads = (sanitizeSessionLinkDraftItems(links, cfg.defaultReadScope) ?? []).filter((l) => l.mode === 'read');
     if (!cfg.enabled || reads.length === 0) return '';
 
-    const budgetCap = Math.max(350, totalBudget ?? 40_000);
+    const budgetCap = totalBudget !== undefined ? Math.max(0, totalBudget) : 40_000;
+    if (budgetCap < 350) return '';
     const hostMeta = this.sessions.metaOf(hostSessionId);
     if (!hostMeta || isSessionHiddenFromLinkCatalog(hostMeta)) return '';
     const hostWs = computeWorkspaceScopeKey(hostMeta);
@@ -273,12 +361,13 @@ export class SessionLinkReader {
       });
     }
 
+    const usedBeforeSlice = noticesChars;
     const materialized = buildReferencedSessionsEnvelope({
       items: validSources,
       hostWorkspaceKey: hostWs,
       includeMcpReadHint,
       totalBudget: budgetCap,
-      initialUsedChars: noticesChars,
+      initialUsedChars: usedBeforeSlice,
     }).text;
 
     return [...fallbackNotices, ...(materialized ? [materialized] : [])].join('\n\n');

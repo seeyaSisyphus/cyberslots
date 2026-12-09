@@ -106,6 +106,82 @@ export function CronGroupIcon({
   return <MessageSquare size={11} className={className} />;
 }
 
+/** 通用可折叠位置组头（工作区/项目/聊天图标 + 名称 + 可选尾标 + 数量胶囊），供定时任务与对话选择器共用。 */
+export function CronSessionGroupHeader({
+  kind,
+  label,
+  count,
+  collapsed,
+  onToggle,
+  badge,
+  className = 'flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft',
+}: {
+  kind: PositionGroupKind;
+  label: string;
+  count: number;
+  collapsed: boolean;
+  onToggle: () => void;
+  badge?: ReactNode;
+  className?: string;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={!collapsed}
+      className={className}
+    >
+      <ChevronRight
+        size={11}
+        className={`shrink-0 transition-transform duration-150 ${collapsed ? '' : 'rotate-90'}`}
+      />
+      <span className="flex w-[13px] shrink-0 items-center justify-center self-center">
+        <CronGroupIcon kind={kind} className={kind === 'workspace' ? 'text-accent' : ''} />
+      </span>
+      <Tip content={label} onlyOverflow>
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+      </Tip>
+      {badge}
+      <span className="shrink-0 rounded-full bg-bg-hover px-1.5 py-0.5 text-[10px] tabular-nums text-ink-faint">
+        {count}
+      </span>
+    </button>
+  );
+}
+
+/** 切引擎徽标（⇄）+ 引擎图标 + 运行中星轨动效（CronSessionTreeRows / SessionPickerModal / AtSessionMenu 共用）。 */
+export function CronSessionEngineBadge({
+  engine,
+  running = false,
+  isSwitched = false,
+  parentEngine,
+}: {
+  engine: EngineId;
+  running?: boolean;
+  isSwitched?: boolean;
+  parentEngine?: EngineId;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <span
+      data-running={running ? 'true' : undefined}
+      className="flex shrink-0 items-center gap-1 self-center"
+    >
+      {isSwitched && (
+        <Tip content={t('cronPickerSwitched', { engine: parentEngine ?? '' })}>
+          <span className="text-[10px] font-semibold text-accent">⇄</span>
+        </Tip>
+      )}
+      <span className="relative flex h-[18px] w-[18px] shrink-0 items-center justify-center">
+        <EngineIcon engine={engine} size={13} className="text-ink-faint" />
+        {running && (
+          <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
+        )}
+      </span>
+    </span>
+  );
+}
+
 /**
  * 定时任务会话树通用单行骨架：直接复用 Sidebar `SessionTreeRowShell` +
  * `SessionBranchChevron` + `SidebarLeadSlot`，保持零像素对齐与 24px 步进。
@@ -248,26 +324,13 @@ export function CronBoundTargetsTree({
         const groupCollapsed = collapsedGroups.has(gKey);
         return (
           <div key={gKey} className="space-y-0.5">
-            <button
-              type="button"
-              onClick={() => toggleGroup(gKey)}
-              aria-expanded={!groupCollapsed}
-              className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-            >
-              <ChevronRight
-                size={11}
-                className={`shrink-0 transition-transform duration-150 ${groupCollapsed ? '' : 'rotate-90'}`}
-              />
-              <span className="flex w-[13px] shrink-0 items-center justify-center self-center">
-                <CronGroupIcon kind={g.kind} className={g.kind === 'workspace' ? 'text-accent' : ''} />
-              </span>
-              <Tip content={g.label} onlyOverflow>
-                <span className="min-w-0 flex-1 truncate">{g.label}</span>
-              </Tip>
-              <span className="shrink-0 rounded-full bg-bg-hover px-1.5 py-0.5 text-[10px] tabular-nums text-ink-faint">
-                {g.sessions.length}
-              </span>
-            </button>
+            <CronSessionGroupHeader
+              kind={g.kind}
+              label={g.label}
+              count={g.sessions.length}
+              collapsed={groupCollapsed}
+              onToggle={() => toggleGroup(gKey)}
+            />
             <CollapsibleGroup expanded={!groupCollapsed}>
               <div className="space-y-0">
                 {g.visibleRows.map(({ node, railLines, hasChildRowBelow, childrenCollapsed }) => {
@@ -286,19 +349,12 @@ export function CronBoundTargetsTree({
                       onToggleCollapse={(e) => toggleBranch(m.id, e)}
                       cardClassName="group relative flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left transition hover:bg-bg-hover"
                     >
-                      <span className="flex shrink-0 items-center gap-1 self-center">
-                        {isSwitched && (
-                          <Tip content={t('cronPickerSwitched', { engine: node.parentEngine ?? '' })}>
-                            <span className="text-[10px] font-semibold text-accent">⇄</span>
-                          </Tip>
-                        )}
-                        <span className="relative flex h-[18px] w-[18px] shrink-0 items-center justify-center">
-                          <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
-                          {running && (
-                            <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
-                          )}
-                        </span>
-                      </span>
+                      <CronSessionEngineBadge
+                        engine={m.engine}
+                        running={running}
+                        isSwitched={isSwitched}
+                        parentEngine={node.parentEngine}
+                      />
                       <Tip content={m.title} onlyOverflow>
                         <span className="min-w-0 flex-1 truncate text-[12px] font-medium leading-[20px] text-ink">
                           {formatSidebarSessionTitle(m.title)}

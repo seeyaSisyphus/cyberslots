@@ -3,7 +3,13 @@ import {
   formatAntigravityAccountLabel,
   type AntigravityAccountSlotId,
 } from '@shared/antigravity';
-import type { EngineEvent } from '@shared/types';
+import type {
+  ChatSelection,
+  EngineEvent,
+  WebDebugCard,
+} from '@shared/types';
+import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -19,12 +25,23 @@ import type {
   AntigravityPreTurnDecision,
 } from '../../providers/antigravity/ports';
 
+export interface AntigravityRecoveryReplayExtras {
+  selections?: ChatSelection[];
+  webDebugCard?: WebDebugCard;
+  xagentDispatch?: XAgentDispatchSpec;
+  sessionLinks?: SessionLinkDraftItem[];
+  sessionLink?: SessionLinkPromptMeta;
+  dispatchContext?: string;
+  displayText?: string;
+}
+
 interface Attempt {
   text: string;
   attachments?: string[];
   effort?: string;
   unattendedAuto?: boolean;
   commandId?: string;
+  extras?: AntigravityRecoveryReplayExtras;
   toolSeen: boolean;
   turnId?: number;
   failedTurnId?: number;
@@ -95,6 +112,7 @@ export interface AntigravityRecoveryHost {
     attachments: string[] | undefined,
     effort: string | undefined,
     commandId?: string,
+    extras?: AntigravityRecoveryReplayExtras,
   ): Promise<void>;
   resumeGoal(
     sessionId: string,
@@ -121,7 +139,14 @@ export class AntigravityRecovery {
 
   notePrompt(
     sessionId: string,
-    input: { text: string; attachments?: string[]; effort?: string; unattendedAuto?: boolean; commandId?: string },
+    input: {
+      text: string;
+      attachments?: string[];
+      effort?: string;
+      unattendedAuto?: boolean;
+      commandId?: string;
+      extras?: AntigravityRecoveryReplayExtras;
+    },
   ): void {
     this.attempts.set(sessionId, { ...input, toolSeen: false });
     this.lastContext.set(sessionId, {
@@ -779,6 +804,15 @@ export class AntigravityRecovery {
         } else {
           await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments);
         }
+      } else if (!attempt.toolSeen && attempt.extras !== undefined) {
+        await this.host.resume(
+          sessionId,
+          attempt.text,
+          attempt.attachments,
+          clampedResumeEffort,
+          attempt.commandId,
+          attempt.extras,
+        );
       } else if (attempt.commandId !== undefined) {
         await this.host.resume(
           sessionId,

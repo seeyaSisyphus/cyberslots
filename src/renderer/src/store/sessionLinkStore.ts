@@ -4,6 +4,8 @@ import {
   DEFAULT_SESSION_LINK_SETTINGS,
   MAX_SESSION_LINK_READ_TARGETS,
   SESSION_LINK_PROTOCOL_VERSION,
+  applySessionLinkDraftUpdateWithOutcome,
+  pruneTargetFromSessionLinkDrafts,
   sanitizeSessionLinkDraftItems,
   type SessionLinkDraftItem,
   type SessionLinkLoopAlert,
@@ -21,17 +23,21 @@ interface SessionLinkStoreState {
   records: SessionLinkRecordView[];
   alerts: SessionLinkLoopAlert[];
   drafts: Record<string, SessionLinkDraftItem[] | undefined>;
+  linkNonces: Record<string, { fingerprint: string; nonce: string } | undefined>;
   hydrated: boolean;
   syncSnapshot: (snap: SessionLinkUiStateSnapshot) => void;
   hydrate: () => Promise<void>;
   getDraftLinks: (sessionId: string) => SessionLinkDraftItem[];
   setDraftLinks: (sessionId: string, links: readonly SessionLinkDraftItem[] | undefined) => void;
   upsertDraftLink: (sessionId: string, item: SessionLinkDraftItem) => boolean;
-  updateDraftLink: (sessionId: string, linkId: string, patch: Partial<SessionLinkDraftItem>) => void;
+  updateDraftLink: (sessionId: string, linkId: string, patch: Partial<SessionLinkDraftItem>) => boolean;
   removeDraftLink: (sessionId: string, linkId: string) => void;
   clearDraftLinks: (sessionId: string) => void;
+  pruneTargetDraftLinks: (targetSessionId: string) => void;
+  resolveLinkNonce: (sessionId: string, fingerprint: string) => string;
+  clearLinkNonce: (sessionId: string) => void;
   cancelLink: (linkId: string) => Promise<boolean>;
-  dismissAlerts: (sessionId?: string) => Promise<void>;
+  dismissAlerts: (sessionId?: string) => Promise<boolean>;
 }
 
 let activeUnsub: (() => void) | undefined;
@@ -42,6 +48,7 @@ export const useSessionLinkStore = create<SessionLinkStoreState>((set, get) => (
   records: [],
   alerts: [],
   drafts: {},
+  linkNonces: {},
   hydrated: false,
 
   syncSnapshot: (snap) => {
@@ -110,24 +117,32 @@ export const useSessionLinkStore = create<SessionLinkStoreState>((set, get) => (
   },
 
   updateDraftLink: (sessionId, linkId, patch) => {
-    if (!sessionId || !linkId) return;
-    const defaultScope = get().settings.defaultReadScope;
+    if (!sessionId || !linkId) return false;
+    const {
+      defaultReadScope,
+      defaultAwaitReturn,
+      defaultDispatchIncludeSourceContext,
+      defaultDispatchSourceScope,
+    } = get().settings;
+    const cur = get().drafts[sessionId] ?? [];
+    if (!cur.some((x) => x.id === linkId)) return false;
+    const { next, rejectedReadCap } = applySessionLinkDraftUpdateWithOutcome(
+      cur,
+      linkId,
+      patch,
+      defaultReadScope,
+      defaultAwaitReturn,
+      defaultDispatchIncludeSourceContext,
+      defaultDispatchSourceScope,
+    );
+    if (rejectedReadCap) return false;
     set((s) => {
-      const cur = s.drafts[sessionId] ?? [];
-      const target = cur.find((x) => x.id === linkId);
-      if (!target) return s;
-      const merged: SessionLinkDraftItem = { ...target, ...patch };
-      if (merged.mode === 'dispatch' && merged.archived) return s;
-      const mapped =
-        merged.mode === 'dispatch' && target.mode !== 'dispatch'
-          ? [...cur.filter((x) => x.id !== linkId && x.mode !== 'dispatch'), merged]
-          : cur.map((x) => (x.id === linkId ? merged : x));
-      const normalized = sanitizeSessionLinkDraftItems(mapped, defaultScope);
       const drafts = { ...s.drafts };
-      if (normalized?.length) drafts[sessionId] = normalized;
+      if (next?.length) drafts[sessionId] = next;
       else delete drafts[sessionId];
       return { drafts };
     });
+    return true;
   },
 
   removeDraftLink: (sessionId, linkId) => {
@@ -156,6 +171,40 @@ export const useSessionLinkStore = create<SessionLinkStoreState>((set, get) => (
     });
   },
 
+  pruneTargetDraftLinks: (targetSessionId) => {
+    if (!targetSessionId) return;
+    const defaultScope = get().settings.defaultReadScope;
+    set((s) => {
+      const drafts = pruneTargetFromSessionLinkDrafts(s.drafts, targetSessionId, defaultScope);
+      const linkNonces = { ...s.linkNonces };
+      delete linkNonces[targetSessionId];
+      return { drafts, linkNonces };
+    });
+  },
+
+  resolveLinkNonce: (sessionId, fingerprint) => {
+    const existing = get().linkNonces[sessionId];
+    if (existing && existing.fingerprint === fingerprint) return existing.nonce;
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    set((s) => ({
+      linkNonces: { ...s.linkNonces, [sessionId]: { fingerprint, nonce } },
+    }));
+    return nonce;
+  },
+
+  clearLinkNonce: (sessionId) => {
+    if (!sessionId) return;
+    set((s) => {
+      if (!s.linkNonces[sessionId]) return s;
+      const linkNonces = { ...s.linkNonces };
+      delete linkNonces[sessionId];
+      return { linkNonces };
+    });
+  },
+
   cancelLink: async (linkId) => {
     try {
       const ok = await window.cyberslots?.sessionLinkCancel?.(linkId);
@@ -169,8 +218,10 @@ export const useSessionLinkStore = create<SessionLinkStoreState>((set, get) => (
   dismissAlerts: async (sessionId) => {
     try {
       await window.cyberslots?.sessionLinkDismissAlerts?.(sessionId);
+      return true;
     } catch (err) {
       rlog.warn('sessionLink', 'dismiss alerts failed', { sessionId, err: err instanceof Error ? err.message : String(err) });
+      return false;
     }
   },
 }));

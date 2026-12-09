@@ -733,6 +733,8 @@ export type ChatSelection = CodeSelection | TerminalSelection | AnnotationSelect
 export interface QueuedMessage {
   id: string;
   text: string;
+  /** 可选展示文案（与送往引擎的 `text` 解耦，供排队跨对话委派保留行内 `⟦SL:id⟧` 可点胶囊）。 */
+  displayText?: string;
   attachments?: string[];
   /** 随消息排队的选区引用（发送时与正文一起序列化）。 */
   selections?: ChatSelection[];
@@ -744,6 +746,8 @@ export interface QueuedMessage {
   sessionLinks?: SessionLinkDraftItem[];
   /** 若本消息为跨对话委派给本会话的执行轮次，挂载来源元信息。 */
   sessionLink?: SessionLinkPromptMeta;
+  /** 仅主进程 Outbox 队列暂存：派发时拍下的源对话上下文快照，出队投递模型后不进消息库。 */
+  dispatchContext?: string;
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;

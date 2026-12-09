@@ -18,6 +18,11 @@ export function registerSessionLinkIpc({ apps }: IpcRegisterContext): void {
     (_e, req: { hostSessionId: string; targetSessionId: string; offset?: number; limit?: number }) =>
       apps.sessionLink.getOutline(req),
   );
+  handle(
+    IPC.sessionLinkSourceOutline,
+    (_e, req: { hostSessionId: string; offset?: number; limit?: number }) =>
+      apps.sessionLink.getSourceOutline(req),
+  );
   handle(IPC.sessionLinkSubmit, (_e, req: SessionLinkSubmitUiRequest) =>
     apps.sessionLink.submit(req),
   );

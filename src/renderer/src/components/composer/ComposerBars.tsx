@@ -10,6 +10,7 @@ import {
   ClipboardList,
   Clock,
   CornerDownRight,
+  Link2,
   Monitor,
   Paperclip,
   Square,
@@ -705,6 +706,8 @@ export function AddMenuItems({
   goalEditable = true,
   xagentOn = false,
   xagentSummary,
+  sessionLinkOn = false,
+  sessionLinkCount = 0,
   antigravitySwitch,
   towerItem,
   onClose,
@@ -716,6 +719,7 @@ export function AddMenuItems({
   onHandleRace,
   onToggleGoal,
   onOpenXAgent,
+  onOpenSessionLink,
 }: {
   expanded: boolean;
   blockedHint: string | undefined;
@@ -734,6 +738,8 @@ export function AddMenuItems({
   goalEditable?: boolean;
   xagentOn?: boolean;
   xagentSummary?: string;
+  sessionLinkOn?: boolean;
+  sessionLinkCount?: number;
   antigravitySwitch?: React.ReactNode;
   /** Tower 菜单承接：复用 TowerToggle 的菜单变体，不复制开塔逻辑。 */
   towerItem?: React.ReactNode;
@@ -746,6 +752,7 @@ export function AddMenuItems({
   onHandleRace: () => void;
   onToggleGoal?: () => void;
   onOpenXAgent?: () => void;
+  onOpenSessionLink?: () => void;
 }): JSX.Element {
   const t = useT();
   const item = ADD_MENU_ITEM_CLASS;
@@ -876,6 +883,26 @@ export function AddMenuItems({
         {xagentOn && xagentSummary && (
           <span className="max-w-[96px] shrink-0 truncate rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
             {xagentSummary}
+          </span>
+        )}
+      </button>
+    ) : null,
+    sessionLink: collapsed.sessionLinkCollapsedVisible ? (
+      <button
+        key="sessionLink"
+        onClick={() => {
+          onClose();
+          onOpenSessionLink?.();
+        }}
+        className={`${item} justify-between`}
+      >
+        <span className="flex items-center gap-2">
+          <Link2 size={13} className={`shrink-0 ${sessionLinkOn ? 'text-accent' : 'text-ink-faint'}`} />
+          <span>{t('composerSettingsActionSessionLink')}</span>
+        </span>
+        {sessionLinkOn && (
+          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent tabular-nums">
+            {sessionLinkCount || 1}
           </span>
         )}
       </button>

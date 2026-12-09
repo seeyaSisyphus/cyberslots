@@ -35,6 +35,7 @@ export const CHANNEL_PERF_OVERRIDES: readonly ChannelPerfOverride[] = Object.fre
   { channel: 'session:export-logs', transport: 'ipc', profile: 'bulk-transfer', warnMs: PERF_BUDGETS['ipc.long'].warnMs, reason: 'log exports may serialize and write a large transcript' },
   { channel: 'remote:export-lan-cert', transport: 'ipc', profile: 'bulk-transfer', warnMs: PERF_BUDGETS['ipc.long'].warnMs, reason: 'certificate export may serialize a large payload' },
   { channel: 'session:messages-get', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit full-history hydration is a bulk transfer' },
+  { channel: 'session:messages-tail', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit live-card recent-turn tail read is a bulk transfer' },
   { channel: 'session:message-transcript', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit transcript expansion is a bulk transfer' },
   { channel: 'session:workflow-transcript', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit workflow transcript expansion is a bulk transfer' },
   { channel: 'fs:read', transport: 'ipc', profile: 'bulk-transfer', reason: 'explicit file reads may return a large file' },

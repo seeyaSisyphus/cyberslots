@@ -81,7 +81,7 @@ describe('applyPublicSettingsPatch · composerLayout Option B 增量合并', () 
   it('null 清除指定动作或整端覆盖，不影响 mobileActiveShortcuts 与桌面端', () => {
     const layout: ComposerLayout = {
       desktop: { placements: { goal: 'menu' } },
-      mobile: { placements: { expand: 'menu' }, order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'] },
+      mobile: { placements: { expand: 'menu' }, order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent', 'sessionLink'] },
       mobileActiveShortcuts: false,
     };
     const clearedAction = applyPublicSettingsPatch(baseSettings(layout), {
@@ -89,7 +89,7 @@ describe('applyPublicSettingsPatch · composerLayout Option B 增量合并', () 
     });
     expect(readMobileComposerLayout(clearedAction)).toEqual({
       desktop: { placements: { goal: 'menu' } },
-      mobile: { order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'] },
+      mobile: { order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent', 'sessionLink'] },
       mobileActiveShortcuts: false,
     });
 
@@ -211,6 +211,7 @@ describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => 
             'tower',
             'race',
             'xagent',
+            'sessionLink',
           ],
         },
       },
@@ -240,7 +241,7 @@ describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => 
     )!;
     const toggle = labelEl.closest<HTMLElement>('div.flex.flex-wrap')!.querySelector<HTMLButtonElement>('button[aria-pressed]')!;
     expect(previewComposerCard.contains(toggle)).toBe(true);
-    expect(previewComposerCard.textContent).toContain('开启后，计划、目标、Swarm、Tower、赛马与跨引擎子代理在激活时额外出现在输入框内');
+    expect(previewComposerCard.textContent).toContain('开启后，计划、目标、Swarm、Tower、赛马、跨引擎子代理与关联对话在激活时额外出现在输入框内');
     expect(toggle.getAttribute('aria-pressed')).toBe('false');
     await act(async () => {
       toggle.click();

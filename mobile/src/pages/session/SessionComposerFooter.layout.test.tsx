@@ -240,7 +240,7 @@ describe('inline / menu 归属', () => {
     expect(onTogglePlanMode).not.toHaveBeenCalled();
   });
 
-  it('Option B：过滤伪造 inline，全部 6 种激活模式在底栏渲染黄色高亮快捷图标且菜单保留入口', async () => {
+  it('Option B：过滤伪造 inline，全部 7 种激活模式在底栏渲染黄色高亮快捷图标且菜单保留入口', async () => {
     const onTogglePlanMode = vi.fn();
     // 即使旧数据含 mobile: { placements: { plan: 'inline', files: 'inline' } }，空闲态仍仅留菜单
     const idleContainer = renderFooter(
@@ -272,6 +272,16 @@ describe('inline / menu 归属', () => {
         towerActive: true,
         unfinishedRaceId: 'race-1',
         xagentActive: true,
+        sessionLinks: [
+          {
+            id: 'sl_layout_1',
+            targetSessionId: 's-target',
+            targetTitle: 'Target',
+            mode: 'read',
+            readScope: 'recent_3',
+          },
+        ],
+        onOpenSessionLink: vi.fn(),
         moreMenu: { mounted: false, leaving: false },
         runtime: {
           ...runtime(),
@@ -283,7 +293,7 @@ describe('inline / menu 归属', () => {
       if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
       else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
     }
-    for (const ariaLabel of ['计划模式', '目标模式', 'Swarm', '塔', '进入赛场', '跨引擎子代理']) {
+    for (const ariaLabel of ['计划模式', '目标模式', 'Swarm', '塔', '进入赛场', '跨引擎子代理', '关联对话']) {
       const btn = label(wideSix, ariaLabel);
       expect(btn, `800px 宽卡片下应同屏渲染高亮图标：${ariaLabel}`).toBeTruthy();
       expect(btn!.style.color).toContain('var(--accent)');
@@ -373,26 +383,37 @@ describe('inline / menu 归属', () => {
     expect(onToggleGoalMode).toHaveBeenCalledWith(true);
   });
 
-  it('菜单按 menuActions 渲染固定动作（含 Swarm）且文字保持不换行；不支持项不出现', async () => {
+  it('菜单按 menuActions 渲染固定动作（含 Swarm 与关联对话）且文字保持不换行；不支持项不出现', async () => {
     const onToggleSwarmMode = vi.fn();
+    const onOpenSessionLink = vi.fn();
+    const setShowMore = vi.fn();
     const container = renderFooter({
       runtime: { ...runtime(), capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true } },
       onToggleSwarmMode,
+      onOpenSessionLink,
+      setShowMore,
     });
-    for (const text of ['权限模式', 'Swarm', '塔', '发起新赛马', '跨引擎子代理', '目标模式', '添加文件', '照片', '放大输入框']) {
+    for (const text of ['权限模式', 'Swarm', '塔', '发起新赛马', '跨引擎子代理', '关联对话', '目标模式', '添加文件', '照片', '放大输入框']) {
       expect(container.textContent).toContain(text);
     }
     const swarmLabel = Array.from(container.querySelectorAll('span')).find((s) => s.textContent === 'Swarm')!;
     expect(swarmLabel.className).toContain('whitespace-nowrap');
     await click(swarmLabel);
     expect(onToggleSwarmMode).toHaveBeenCalledTimes(1);
+
+    const slLabel = Array.from(container.querySelectorAll('span')).find((s) => s.textContent === '关联对话')!;
+    expect(slLabel.className).toContain('whitespace-nowrap');
+    await click(slLabel);
+    expect(onOpenSessionLink).toHaveBeenCalledTimes(1);
+    expect(setShowMore).toHaveBeenCalledWith(false);
     // 账号切换固定项不受 menuActions 影响。
     expect(container.querySelector('[data-testid="account-switch"]')).toBeTruthy();
 
-    const noPlan = renderFooter({ planCapable: false, towerCapable: false, xagentCapable: false });
+    const noPlan = renderFooter({ planCapable: false, towerCapable: false, xagentCapable: false, sessionLinkCapable: false });
     expect(noPlan.textContent).not.toContain('计划模式');
     expect(noPlan.textContent).not.toContain('塔');
     expect(noPlan.textContent).not.toContain('跨引擎子代理');
+    expect(noPlan.textContent).not.toContain('关联对话');
     expect(noPlan.querySelector('[data-testid="account-switch"]')).toBeTruthy();
   });
 });

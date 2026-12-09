@@ -23,6 +23,15 @@
       "copyRunTokens": 40
     },
     {
+      "name": "SessionLinkModeIcon",
+      "shared": "src/shared-ui/components/SessionLinkModeIcon.tsx",
+      "desktop": "src/renderer/src/components/sessionLink/SessionLinkModeIcon.tsx",
+      "mobile": "mobile/src/components/SessionLinkModeIcon.tsx",
+      "exports": ["SessionLinkModeIcon"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
+    },
+    {
       "name": "PlanetOrbit",
       "shared": "src/shared-ui/components/PlanetOrbit.tsx",
       "desktop": "src/renderer/src/components/PlanetOrbit.tsx",

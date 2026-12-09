@@ -8,6 +8,7 @@
 import { useEffect, useState } from 'react';
 import {
   DEFAULT_SESSION_LINK_SETTINGS,
+  SESSION_LINK_MIN_PROTOCOL_VERSION,
   SESSION_LINK_PROTOCOL_VERSION,
   isSessionLinkMcpCapable,
   sanitizeSessionLinkSettings,
@@ -70,7 +71,8 @@ export function SessionLinkSettings({
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const protoVersion = settings?.sessionLinkProtocolVersion ?? 0;
-  const supported = protoVersion >= SESSION_LINK_PROTOCOL_VERSION;
+  const supported = protoVersion >= SESSION_LINK_MIN_PROTOCOL_VERSION;
+  const sourceContextSupported = protoVersion >= SESSION_LINK_PROTOCOL_VERSION;
   const cfg = sanitizeSessionLinkSettings(settings?.sessionLink ?? DEFAULT_SESSION_LINK_SETTINGS);
 
   const patchCfg = (partial: Partial<SessionLinkConfig>): void => {
@@ -151,6 +153,35 @@ export function SessionLinkSettings({
               onChange={(defaultAwaitReturn) => patchCfg({ defaultAwaitReturn })}
             />
           </SettingRow>
+
+          {sourceContextSupported ? (
+            <>
+              <SettingRow label={t('sessionLinkSettingDefaultSourceContext')}>
+                <Toggle
+                  checked={cfg.defaultDispatchIncludeSourceContext}
+                  ariaLabel={t('sessionLinkSettingDefaultSourceContext')}
+                  onChange={(defaultDispatchIncludeSourceContext) =>
+                    patchCfg({ defaultDispatchIncludeSourceContext })
+                  }
+                />
+              </SettingRow>
+
+              <SettingRow label={t('sessionLinkSettingDefaultSourceScope')}>
+                <Segmented
+                  value={cfg.defaultDispatchSourceScope}
+                  options={[
+                    { id: 'last_turn', label: t('sessionLinkScopeShortLastTurn') },
+                    { id: 'recent_3', label: t('sessionLinkScopeShortRecent3') },
+                    { id: 'recent_6', label: t('sessionLinkScopeShortRecent6') },
+                    { id: 'full_summary', label: t('sessionLinkScopeShortFull') },
+                  ]}
+                  onChange={(id) =>
+                    patchCfg({ defaultDispatchSourceScope: id as SessionLinkDefaultReadScope })
+                  }
+                />
+              </SettingRow>
+            </>
+          ) : null}
 
           <SettingRow label={t('sessionLinkSettingMaxDepth')}>
             <ClampedIntInput

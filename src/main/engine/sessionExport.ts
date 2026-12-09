@@ -12,6 +12,8 @@ import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 import { mainLang } from '../i18n';
 import { serializeSelections } from '@shared/selectionChips';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
+import { formatSessionLinkReturnPlainText, parseSessionLinkReturnEnvelope } from '@shared/sessionLinkReturn';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 export interface SessionExportResult {
@@ -90,11 +92,20 @@ export function buildSessionMarkdown(
   for (const m of messages) {
     switch (m.kind) {
       case 'user': {
+        const parsedReturn = parseSessionLinkReturnEnvelope(m.text);
+        if (parsedReturn) {
+          lines.push('### Cross-session Return');
+          lines.push('');
+          lines.push(formatSessionLinkReturnPlainText(parsedReturn, { prefix: 'Returned from' }));
+          lines.push('');
+          break;
+        }
         lines.push('## User');
         if (m.steer) lines.push('> _steered while the turn was running_');
         lines.push('');
-        const body = m.text.trim()
-          ? m.text
+        const expanded = formatSessionLinkPlainText(m.text, m.sessionLinks);
+        const body = expanded
+          ? expanded
           : m.selections?.length
             ? serializeSelections(m.selections, mainLang()).trim()
             : '(attachments only)';
@@ -215,10 +226,18 @@ export function buildSessionPlainText(
   for (const m of messages) {
     switch (m.kind) {
       case 'user': {
+        const parsedReturn = parseSessionLinkReturnEnvelope(m.text);
+        if (parsedReturn) {
+          lines.push('[Cross-session Return]');
+          lines.push(formatSessionLinkReturnPlainText(parsedReturn, { prefix: 'Returned from' }));
+          lines.push('');
+          break;
+        }
         lines.push('[User]');
         if (m.steer) lines.push('(steered while the turn was running)');
-        const body = m.text.trim()
-          ? m.text
+        const expanded = formatSessionLinkPlainText(m.text, m.sessionLinks);
+        const body = expanded
+          ? expanded
           : m.selections?.length
             ? serializeSelections(m.selections, mainLang()).trim()
             : '';

@@ -53,6 +53,8 @@ export interface SessionComposerLayoutInput {
   raceActive: boolean;
   xagentCapable: boolean;
   xagentActive: boolean;
+  sessionLinkCapable?: boolean;
+  sessionLinkActive?: boolean;
   sttEnabled: boolean;
   sttActive: boolean;
   isOverThreeLines: boolean;
@@ -156,6 +158,7 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
         ? !!input.swarmMode
         : false;
   const xagentCapable = input.xagentCapable || input.xagentActive;
+  const sessionLinkCapable = input.sessionLinkCapable !== false;
   const goalCapable = input.goalCapable || !!runtime?.goal;
   const voiceCapable = input.sttEnabled || input.sttActive;
 
@@ -166,6 +169,7 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
     tower: input.towerCapable,
     race: true,
     xagent: xagentCapable,
+    sessionLink: sessionLinkCapable,
     goal: goalCapable,
     files: true,
     photos: true,
@@ -179,6 +183,7 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
     tower: input.towerActive,
     race: input.raceActive,
     xagent: input.xagentActive,
+    sessionLink: input.sessionLinkActive,
     goal: input.goalMode || !!runtime?.goal,
     files: false,
     photos: false,

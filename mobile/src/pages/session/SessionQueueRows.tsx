@@ -1,6 +1,7 @@
 import type { MutableRefObject, TouchEvent } from 'react';
 import { ArrowUp, FileText, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 import { formatSelectionQueuePreview } from '@shared/selectionChips';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { formatWebDebugCardQueuePreview, type WebDebugCardLabelT } from '@shared/webDebugCard';
 import type { QueuedMessage } from '../../store/remoteStore';
 import { useT } from '../../i18n';
@@ -10,12 +11,12 @@ import { QueueFlagBadge } from '../../components/QueueFlagBadge';
 
 /** 移动端队列行与折叠摘要共用的标题格式化：调试卡走摘要、选区/批注走胶囊可读预览。 */
 export function formatMobileQueueRowLabel(
-  q: Pick<QueuedMessage, 'text' | 'selections' | 'webDebugCard'>,
+  q: Pick<QueuedMessage, 'text' | 'selections' | 'sessionLinks' | 'webDebugCard'>,
   t: WebDebugCardLabelT,
 ): string {
   return q.webDebugCard
     ? formatWebDebugCardQueuePreview(q.webDebugCard, t)
-    : formatSelectionQueuePreview(q.text, q.selections);
+    : formatSelectionQueuePreview(formatSessionLinkPlainText(q.text, q.sessionLinks), q.selections);
 }
 
 export interface SessionQueueRowsProps {

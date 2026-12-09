@@ -76,7 +76,7 @@ export interface UseSessionActionsParams {
   busy: boolean;
   sending: boolean;
   canFlipStop: boolean;
-  cancelSkipRef: MutableRefObject<boolean>;
+  cancelSkipRef: MutableRefObject<Set<string>>;
   refs: SessionSharedRefs;
   inputRef: RefObject<HTMLTextAreaElement>;
   setInput: (value: string) => void;
@@ -634,10 +634,11 @@ export function useSessionActions({
 
   const stopTurn = async (): Promise<void> => {
     if (stopping || !busy || sending) return;
+    const stopSessionId = sessionId;
     setStopping(true);
-    cancelSkipRef.current = true;
+    cancelSkipRef.current.add(stopSessionId);
     try {
-      await client.call('session.cancel', { sessionId }, 30_000);
+      await client.call('session.cancel', { sessionId: stopSessionId }, 30_000);
       setAwaitingStop(true);
       clearStopWatchdog();
       stopWatchdogRef.current = setTimeout(() => {
@@ -650,7 +651,7 @@ export function useSessionActions({
       clearStopWatchdog();
       setAwaitingStop(false);
       setStopping(false);
-      cancelSkipRef.current = false;
+      cancelSkipRef.current.delete(stopSessionId);
       showToast(translate('failed'));
     }
   };

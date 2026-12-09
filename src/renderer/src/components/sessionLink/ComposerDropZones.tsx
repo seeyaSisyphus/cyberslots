@@ -6,8 +6,8 @@
  */
 
 import type { DragEvent as ReactDragEvent } from 'react';
-import { BookOpen, Zap } from 'lucide-react';
 import { useT } from '../../i18n';
+import { SessionLinkModeIcon } from './SessionLinkModeIcon';
 
 export type ComposerSessionDropZone = 'read' | 'dispatch';
 
@@ -29,6 +29,7 @@ export interface ComposerDropZonesProps {
   compact?: boolean;
   onZoneHover?: (zone: ComposerSessionDropZone) => void;
   onDropZone?: (zone: ComposerSessionDropZone, e: ReactDragEvent<HTMLDivElement>) => void;
+  onCancelDrop?: () => void;
 }
 
 export function ComposerDropZones({
@@ -38,6 +39,7 @@ export function ComposerDropZones({
   compact = false,
   onZoneHover,
   onDropZone,
+  onCancelDrop,
 }: ComposerDropZonesProps): JSX.Element | null {
   const t = useT();
   if (!visible) return null;
@@ -72,7 +74,7 @@ export function ComposerDropZones({
         }`}
       >
         <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
-          <BookOpen size={14} className="shrink-0 text-info" />
+          <SessionLinkModeIcon mode="read" size={14} />
           <span className="truncate">{t('sessionLinkDropReadTitle')}</span>
         </div>
         {!compact && (
@@ -99,7 +101,10 @@ export function ComposerDropZones({
         onDrop={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (dispatchDisabled) return;
+          if (dispatchDisabled) {
+            onCancelDrop?.();
+            return;
+          }
           onDropZone?.('dispatch', e);
         }}
         className={`flex min-w-0 flex-1 flex-col items-center justify-center rounded-lg border-2 border-dashed px-3 py-2 text-center transition-colors ${
@@ -111,7 +116,11 @@ export function ComposerDropZones({
         }`}
       >
         <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
-          <Zap size={14} className={`shrink-0 ${dispatchDisabled ? 'text-ink-faint' : 'text-accent'}`} />
+          <SessionLinkModeIcon
+            mode="dispatch"
+            size={14}
+            className={dispatchDisabled ? 'text-ink-faint' : 'text-accent'}
+          />
           <span className="truncate">{t('sessionLinkDropDispatchTitle')}</span>
         </div>
         {!compact && (

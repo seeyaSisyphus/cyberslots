@@ -52,6 +52,11 @@ export const MOBILE_COPY_OVERRIDES: Partial<Record<SharedI18nKey, MobileCopyOver
     zh: '下次提问生效：下一条消息起换模型',
     en: 'Applies on your next message',
   },
+  sessionLinkSettingsTitle: {
+    reason: 'compact',
+    note: '移动端中文省略英文括号后缀 (SessionLink)（契约 25）',
+    zh: '跨对话互读与派发',
+  },
 };
 
 export function extractMobileOverrides(lang: 'zh' | 'en'): Partial<Record<SharedI18nKey, string>> {

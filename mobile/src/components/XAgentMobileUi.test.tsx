@@ -424,7 +424,7 @@ describe('Mobile XAgent UI & Offline Queue', () => {
         setXagentOpen,
         goalCapable: true,
         goalLiveEdit: false,
-        cancelSkipRef: { current: false },
+        cancelSkipRef: { current: new Set<string>() },
         input: 'Audit carefully',
         setInput: vi.fn(),
         images: [],

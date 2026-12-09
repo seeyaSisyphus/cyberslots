@@ -38,7 +38,7 @@ import type {
 } from '@shared/types';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
-import { stripSessionLinkMarkers } from '@shared/sessionLinkChips';
+import { formatSessionLinkTitleSource, stripSessionLinkMarkers } from '@shared/sessionLinkChips';
 import { hasDispatchSessionLinkItems, type SessionLinkDraftItem, type SessionLinkPromptMeta } from '@shared/sessionLink';
 import type { OutboxMoveDirection } from '../outbox/types';
 import { log } from '../log/logger';
@@ -171,6 +171,7 @@ export interface DispatchPromptInput {
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
+  dispatchContext?: string;
   enginePrefix?: string;
   ack?: 'dispatch';
   skipAccountRecoveryWait?: boolean;
@@ -255,13 +256,14 @@ export class SessionDispatchAppService {
     text: string,
     stripFileRefPaths?: readonly string[],
     stripSelections?: readonly ChatSelection[],
+    sessionLinks?: readonly SessionLinkDraftItem[],
   ): void {
     const meta = this.findMeta(sessionId);
     if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
     const startTitle = meta.title;
     const lang = this.deps.settings.get().language === 'en' ? 'en' : 'zh';
     let titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text : text;
-    titleText = stripSessionLinkMarkers(titleText);
+    titleText = formatSessionLinkTitleSource(titleText, sessionLinks);
     if (stripSelections?.length) {
       titleText = extractSelections(titleText, stripSelections, selectionChipLabeler(lang)).text;
     }
@@ -280,7 +282,7 @@ export class SessionDispatchAppService {
           break;
         }
       }
-      if (!titleText.trim()) titleText = text;
+      if (!titleText.trim()) titleText = stripSessionLinkMarkers(text);
     }
     const fallback = titleText.trim().slice(0, 24) || startTitle;
     const applyFallback = (): void => {
@@ -354,7 +356,13 @@ export class SessionDispatchAppService {
     }
 
     if (input.autoTitle && !input.skipAutoTitle) {
-      this.autoTitleIfDefault(input.sessionId, input.displayText ?? input.text, input.fileRefPaths, input.selections);
+      this.autoTitleIfDefault(
+        input.sessionId,
+        input.displayText ?? input.text,
+        input.fileRefPaths,
+        input.selections,
+        input.sessionLinks,
+      );
     }
 
     const hasExtras =
@@ -364,6 +372,7 @@ export class SessionDispatchAppService {
       input.xagentDispatch !== undefined ||
       input.sessionLinks?.length ||
       input.sessionLink !== undefined ||
+      input.dispatchContext !== undefined ||
       effectiveDisplayText !== undefined;
 
     const extras = hasExtras
@@ -374,6 +383,7 @@ export class SessionDispatchAppService {
           ...(input.xagentDispatch !== undefined ? { xagentDispatch: input.xagentDispatch } : {}),
           ...(input.sessionLinks?.length ? { sessionLinks: input.sessionLinks } : {}),
           ...(input.sessionLink !== undefined ? { sessionLink: input.sessionLink } : {}),
+          ...(input.dispatchContext !== undefined ? { dispatchContext: input.dispatchContext } : {}),
           ...(effectiveDisplayText !== undefined ? { displayText: effectiveDisplayText } : {}),
         }
       : undefined;

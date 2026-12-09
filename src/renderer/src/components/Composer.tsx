@@ -19,7 +19,11 @@ import {
   Target,
 } from 'lucide-react';
 
-import { MAX_SESSION_LINK_READ_TARGETS, type SessionLinkDraftItem } from '@shared/sessionLink';
+import {
+  MAX_SESSION_LINK_READ_TARGETS,
+  deriveSessionLinkExecutionPlan,
+  type SessionLinkDraftItem,
+} from '@shared/sessionLink';
 import { MCP_TOOL_SUPPORT, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
 import { composerSwarmKind, isComposerPermissionActive, type ComposerActionId } from '@shared/composerLayout';
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
@@ -66,13 +70,16 @@ import AtFileMenu from './AtFileMenu';
 import { AtSessionMenu } from './sessionLink/AtSessionMenu';
 import { ComposerDropZones, resolveComposerDropZone, type ComposerSessionDropZone } from './sessionLink/ComposerDropZones';
 import { SessionLinkPopover } from './sessionLink/SessionLinkPopover';
+import { openLinkedSessionTarget } from './sessionLink/sessionLinkJump';
+import { SessionLinkPickerPopover, SessionLinkTriggerButton } from './sessionLink/SessionLinkPickerPopover';
 import { SessionLinkLoopRail, useSessionLinkLoopRailVisible } from './sessionLink/SessionLinkLoopRail';
 import {
   clearActiveSessionDrag,
   getActiveSessionDrag,
+  isActiveSessionDragAllowed,
   isSessionDragTransfer,
   parseSessionDragPayload,
-  payloadToSessionLinkDraft,
+  resolveDroppedSessionLinkDraft,
   resolvePastedSessionLinkDraft,
 } from '../utils/sessionDrag';
 import { activeFirstRoots } from '../workspaceContext';
@@ -295,12 +302,15 @@ function Composer({
   const draftSessionLinks = useSessionLinkStore((s) => s.drafts[sessionId] ?? EMPTY_SESSION_LINKS);
   const sessionLinkSettings = useSessionLinkStore((s) => s.settings);
   const [activeLinkId, setActiveLinkId] = useState<string | null>(null);
+  const [sessionLinkPickerOpen, setSessionLinkPickerOpen] = useState(false);
+  const sessionLinkTriggerRef = useRef<HTMLButtonElement>(null);
   const activeSessionLink = activeLinkId ? draftSessionLinks.find((l) => l.id === activeLinkId) ?? null : null;
   const [dragZone, setDragZone] = useState<ComposerSessionDropZone | null>(null);
   const [dragArchivedSource, setDragArchivedSource] = useState(false);
   const dragDepthRef = useRef(0);
   useEffect(() => {
     setActiveLinkId(null);
+    setSessionLinkPickerOpen(false);
     dragDepthRef.current = 0;
     setDragZone(null);
   }, [sessionId]);
@@ -309,6 +319,10 @@ function Composer({
   const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
   const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
   const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
+  const sessionLinkCapable = !archived && !hostRaceLocked && sessionLinkSettings.enabled;
+  useEffect(() => {
+    if (!sessionLinkCapable) setSessionLinkPickerOpen(false);
+  }, [sessionLinkCapable]);
   // 外部（LiveSessionCard 卡片拖拽 / 看板联动 / store 移除）变更 draftSessionLinks 时同步行内 DOM 胶囊。
   useEffect(() => {
     const el = chipRef.current;
@@ -321,6 +335,7 @@ function Composer({
     const storeIds = new Set(draftSessionLinks.map((l) => l.id));
     for (const item of draftSessionLinks) {
       if (!domIds.has(item.id)) el.insertSessionLinkChip(item, true);
+      else el.updateSessionLinkChip(item, true);
     }
     for (const id of domIds) {
       if (!storeIds.has(id)) el.removeSessionLinkChip(id, true);
@@ -332,7 +347,11 @@ function Composer({
       setDragZone(null);
     };
     window.addEventListener('dragend', clearDragOverlay);
-    return () => window.removeEventListener('dragend', clearDragOverlay);
+    window.addEventListener('drop', clearDragOverlay, true);
+    return () => {
+      window.removeEventListener('dragend', clearDragOverlay);
+      window.removeEventListener('drop', clearDragOverlay, true);
+    };
   }, []);
   const cancelSession = useChatStore((s) => s.cancelSession);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
@@ -514,6 +533,8 @@ function Composer({
     swarmMode,
     xagentCapable: canXAgent,
     xagentActive: xagentController.active,
+    sessionLinkCapable,
+    sessionLinkActive: draftSessionLinks.length > 0,
     showCornerToggle: effectiveShowCornerToggle,
     expanded,
     allowRace: hostPolicy.allowRaceAction,
@@ -531,6 +552,7 @@ function Composer({
     }
   }, []);
   const xagentAnchorRef = barLayout.hideXAgent ? xagentPlusRef : xagentTriggerRef;
+  const sessionLinkAnchorRef = barLayout.hideSessionLink ? xagentPlusRef : sessionLinkTriggerRef;
   const toggleGoalMode = (): void => {
     if (archived) return;
     if (!goalCapable) return; // 兜底：控件本不渲染，仅防能力快照竞态
@@ -585,10 +607,13 @@ function Composer({
   });
 
   const images = attachments.filter((a) => a.isImage);
+  const dispatchTarget = deriveSessionLinkExecutionPlan(draftSessionLinks).dispatchTarget;
   const composerPlaceholder = composerPlaceholderText(t, {
     archived,
     goalMode,
     swarmMode,
+    dispatchTargetTitle: dispatchTarget ? dispatchTarget.targetTitle || dispatchTarget.targetSessionId : undefined,
+    dispatchHasSourceContext: Boolean(dispatchTarget?.includeSourceContext),
     isPlan,
     inFlight,
     starting,
@@ -641,13 +666,25 @@ function Composer({
     clearActiveSessionDrag();
     if (archived || hostRaceLocked || !sessionLinkSettings.enabled) return;
     const payload = parseSessionDragPayload(e.dataTransfer);
-    if (!payload || payload.sessionId === sessionId) return;
-    if (zone === 'dispatch' && payload.archived) return;
-    const draftItem = payloadToSessionLinkDraft(payload, meta, zone, {
+    if (!payload) return;
+    const targetMeta = useChatStore.getState().sessions.find((s) => s.id === payload.sessionId);
+    const resolved = resolveDroppedSessionLinkDraft(payload, meta, zone, {
       defaultReadScope: sessionLinkSettings.defaultReadScope,
       defaultAwaitReturn: sessionLinkSettings.defaultAwaitReturn,
+      defaultDispatchIncludeSourceContext: sessionLinkSettings.defaultDispatchIncludeSourceContext,
+      defaultDispatchSourceScope: sessionLinkSettings.defaultDispatchSourceScope,
+      allowCrossWorkspace: sessionLinkSettings.allowCrossWorkspace,
+      targetMeta,
     });
-    if (!draftItem) return;
+    if (!resolved.ok) {
+      if (resolved.reason === 'cross_workspace') {
+        showToast({ message: t('sessionLinkCrossWsDisabledToast'), kind: 'warn' });
+      } else if (resolved.reason === 'hidden') {
+        showToast({ message: t('sessionLinkHiddenTargetToast'), kind: 'warn' });
+      }
+      return;
+    }
+    const draftItem = resolved.item;
     const slStore = useSessionLinkStore.getState();
     const prevIds = new Set(slStore.getDraftLinks(sessionId).map((x) => x.id));
     if (!slStore.upsertDraftLink(sessionId, draftItem)) {
@@ -667,7 +704,9 @@ function Composer({
   const dragEnterHandler = (e: React.DragEvent<HTMLDivElement>): void => {
     if (archived || hostRaceLocked || !sessionLinkSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;
     const activeDrag = getActiveSessionDrag();
-    if (activeDrag && activeDrag.sessionId === sessionId) return;
+    if (!isActiveSessionDragAllowed(activeDrag, sessionId, meta, sessionLinkSettings.allowCrossWorkspace)) {
+      return;
+    }
     e.preventDefault();
     dragDepthRef.current += 1;
     setDragArchivedSource(Boolean(activeDrag?.archived));
@@ -678,8 +717,14 @@ function Composer({
     e.preventDefault();
     if (isSessionDragTransfer(e.dataTransfer)) {
       const activeDrag = getActiveSessionDrag();
-      if (archived || hostRaceLocked || !sessionLinkSettings.enabled || (activeDrag && activeDrag.sessionId === sessionId)) {
+      const ineligible =
+        archived ||
+        hostRaceLocked ||
+        !sessionLinkSettings.enabled ||
+        !isActiveSessionDragAllowed(activeDrag, sessionId, meta, sessionLinkSettings.allowCrossWorkspace);
+      if (ineligible) {
         e.dataTransfer.dropEffect = 'none';
+        if (dragZone !== null) setDragZone(null);
         return;
       }
       const nextZone = resolveComposerDropZone(e, expandSlotRef.current);
@@ -719,11 +764,17 @@ function Composer({
             compact={hostMode === 'mission-card'}
             onZoneHover={setDragZone}
             onDropZone={handleSessionLinkDrop}
+            onCancelDrop={() => {
+              dragDepthRef.current = 0;
+              setDragZone(null);
+            }}
           />
           {menus.atSessionOpen && (
             <AtSessionMenu
+              hostSessionId={sessionId}
               query={menus.atSessionQuery ?? ''}
               items={menus.atSessionItems}
+              tree={menus.atSessionTree}
               active={menus.atSessionActiveClamped}
               loading={menus.atSessionLoading}
               inside={expanded}
@@ -805,6 +856,7 @@ function Composer({
             value={text}
             onChange={setText}
             disabled={archived || hostRaceLocked}
+            onSelectionChange={menus.syncMentionQueries}
             onKeyDown={menus.onKeyDown}
             onImagePaste={media.handleImagePaste}
             onSelChipsChange={media.syncSelChips}
@@ -881,6 +933,9 @@ function Composer({
                 : xagentController.chips[0]?.label}
               onOpenXAgent={() => onXAgentOpenChange(true)}
               xagentAnchorRef={xagentPlusRef}
+              sessionLinkActive={draftSessionLinks.length > 0}
+              sessionLinkCount={draftSessionLinks.length}
+              onOpenSessionLink={() => setSessionLinkPickerOpen(true)}
               isPlan={isPlan}
               onTogglePlan={cycleMode}
               planSupported={planSupported}
@@ -969,6 +1024,18 @@ function Composer({
                       anchorRef={xagentAnchorRef}
                       buttonRef={xagentTriggerRef}
                       autoExpandParams={xagentAutoExpandParams}
+                    />
+                  </AnimatedBarItem>
+                ) : null,
+                sessionLink: sessionLinkCapable ? (
+                  <AnimatedBarItem key="sessionLink" visible={barLayout.barSessionLink}>
+                    <SessionLinkTriggerButton
+                      buttonRef={sessionLinkTriggerRef}
+                      active={draftSessionLinks.length > 0}
+                      count={draftSessionLinks.length}
+                      open={sessionLinkPickerOpen}
+                      disabled={archived}
+                      onClick={() => setSessionLinkPickerOpen((v) => !v)}
                     />
                   </AnimatedBarItem>
                 ) : null,
@@ -1066,25 +1133,53 @@ function Composer({
         onOpenChange={(open) => {
           if (!open) setActiveLinkId(null);
         }}
+        anchorScopeRef={expandSlotRef}
         fallbackAnchorRef={expandSlotRef}
         onUpdate={(linkId, patch) => {
           const slStore = useSessionLinkStore.getState();
           const prevIds = new Set(slStore.getDraftLinks(sessionId).map((x) => x.id));
-          slStore.updateDraftLink(sessionId, linkId, patch);
+          if (!slStore.updateDraftLink(sessionId, linkId, patch)) {
+            showToast({
+              message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
+              kind: 'warn',
+            });
+            return;
+          }
           const next = slStore.getDraftLinks(sessionId);
           const nextIds = new Set(next.map((x) => x.id));
           for (const oldId of prevIds) {
             if (!nextIds.has(oldId)) chipRef.current?.removeSessionLinkChip(oldId);
           }
-          const updated = next.find((x) => x.id === linkId);
-          if (updated) chipRef.current?.updateSessionLinkChip(updated);
+          for (const item of next) chipRef.current?.updateSessionLinkChip(item);
         }}
         onRemove={(linkId) => {
           chipRef.current?.removeSessionLinkChip(linkId);
           useSessionLinkStore.getState().removeDraftLink(sessionId, linkId);
           setActiveLinkId(null);
         }}
-        onNavigateTarget={(targetId) => useChatStore.getState().selectSession(targetId)}
+        onNavigateTarget={(targetId) => {
+          openLinkedSessionTarget(targetId);
+        }}
+      />
+      <SessionLinkPickerPopover
+        hostSessionId={sessionId}
+        open={sessionLinkPickerOpen && sessionLinkCapable}
+        onOpenChange={setSessionLinkPickerOpen}
+        anchorRef={sessionLinkAnchorRef}
+        draftLinks={draftSessionLinks}
+        onPick={(candidate, mode) => {
+          if (menus.pickSessionLinkCandidate(candidate, mode, 'insert-chip')) {
+            chipRef.current?.focus();
+          }
+        }}
+        onRemoveLink={(linkId) => {
+          chipRef.current?.removeSessionLinkChip(linkId);
+          useSessionLinkStore.getState().removeDraftLink(sessionId, linkId);
+        }}
+        onClearLinks={() => {
+          for (const link of draftSessionLinks) chipRef.current?.removeSessionLinkChip(link.id);
+          useSessionLinkStore.getState().clearDraftLinks(sessionId);
+        }}
       />
 
       {ctxFullOpen && (
@@ -2128,6 +2223,9 @@ export function AddMenu({
   portal = false,
   xagentActive = false,
   xagentSummary,
+  sessionLinkActive = false,
+  sessionLinkCount = 0,
+  onOpenSessionLink,
   onOpenXAgent,
   xagentAnchorRef,
   isPlan = false,
@@ -2152,6 +2250,9 @@ export function AddMenu({
   portal?: boolean;
   xagentActive?: boolean;
   xagentSummary?: string;
+  sessionLinkActive?: boolean;
+  sessionLinkCount?: number;
+  onOpenSessionLink?: () => void;
   onOpenXAgent?: () => void;
   xagentAnchorRef?: React.RefObject<HTMLButtonElement>;
   isPlan?: boolean;
@@ -2259,6 +2360,7 @@ export function AddMenu({
     towerOn,
     raceActive: unfinishedRaces.length > 0,
     xagentActive,
+    sessionLinkActive,
     goalOn,
   });
   const triggerClass = disabled
@@ -2323,6 +2425,9 @@ export function AddMenu({
               goalEditable={goalEditable}
               xagentOn={xagentActive}
               xagentSummary={xagentSummary}
+              sessionLinkOn={sessionLinkActive}
+              sessionLinkCount={sessionLinkCount}
+              onOpenSessionLink={onOpenSessionLink}
               onOpenXAgent={onOpenXAgent}
               towerItem={
                 <TowerToggle

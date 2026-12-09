@@ -1,7 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
-import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
-import { expandSessionLinkDisplayText, pruneOrphanSessionLinkMarkers } from '@shared/sessionLinkChips';
+import {
+  buildSessionLinkDispatchModelEnvelope,
+  type SessionLinkDraftItem,
+  type SessionLinkPromptMeta,
+} from '@shared/sessionLink';
+import {
+  attachSessionLinkPrefix,
+  expandSessionLinkDisplayText,
+  pruneAndExpandSessionLinkText,
+  pruneOrphanSessionLinkMarkers,
+} from '@shared/sessionLinkChips';
 import { capabilityOf } from '@shared/engineCapabilities';
 import {
   isAutomatedPromptOrigin,
@@ -18,7 +27,7 @@ import {
   type UnifiedMessage,
   type WebDebugCard,
 } from '@shared/types';
-import { L } from '../../i18n';
+import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
 import { goalHasPendingWork } from '../../quitGuard';
 import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction } from '../../slash/slashService';
@@ -436,6 +445,7 @@ export class SessionPromptCoordinator {
       xagentDispatch?: XAgentDispatchSpec;
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
+      dispatchContext?: string;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
@@ -717,6 +727,7 @@ export class SessionPromptCoordinator {
       xagentDispatch?: XAgentDispatchSpec;
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
+      dispatchContext?: string;
     },
     dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
     commandId?: string,
@@ -741,12 +752,31 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
     const unattendedAuto = origin === 'cron';
+    const recoveryExtras =
+      userMsgExtras &&
+      (userMsgExtras.selections?.length ||
+        userMsgExtras.webDebugCard ||
+        userMsgExtras.xagentDispatch ||
+        userMsgExtras.sessionLinks?.length ||
+        userMsgExtras.sessionLink ||
+        userMsgExtras.dispatchContext)
+        ? {
+            ...(userMsgExtras.selections?.length ? { selections: userMsgExtras.selections } : {}),
+            ...(userMsgExtras.webDebugCard ? { webDebugCard: userMsgExtras.webDebugCard } : {}),
+            ...(userMsgExtras.xagentDispatch ? { xagentDispatch: userMsgExtras.xagentDispatch } : {}),
+            ...(userMsgExtras.sessionLinks?.length ? { sessionLinks: userMsgExtras.sessionLinks } : {}),
+            ...(userMsgExtras.sessionLink ? { sessionLink: userMsgExtras.sessionLink } : {}),
+            ...(userMsgExtras.dispatchContext ? { dispatchContext: userMsgExtras.dispatchContext } : {}),
+            ...(userMsgExtras.displayText !== undefined ? { displayText: userMsgExtras.displayText } : {}),
+          }
+        : undefined;
     this.host.agyRecovery.notePrompt(sessionId, {
       text,
       attachments,
       effort,
       ...(unattendedAuto ? { unattendedAuto: true } : {}),
       ...(commandId ? { commandId } : {}),
+      ...(recoveryExtras ? { extras: recoveryExtras } : {}),
     });
     const displayText = pruneOrphanSessionLinkMarkers(
       userMsgExtras?.displayText ?? text,
@@ -850,12 +880,10 @@ export class SessionPromptCoordinator {
         routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null),
       );
     }
-    const cleanEngineBase = pruneOrphanSessionLinkMarkers(text, userMsgExtras?.sessionLinks);
-    let engineText = userMsgExtras?.sessionLinks?.length
-      ? expandSessionLinkDisplayText(cleanEngineBase, userMsgExtras.sessionLinks)
-      : cleanEngineBase;
+    const expandedEngineBase = pruneAndExpandSessionLinkText(text, userMsgExtras?.sessionLinks);
+    let linkPrefix = '';
     if (userMsgExtras?.sessionLinks?.length && this.host.materializeSessionLinks) {
-      const linkPrefix = await this.abortable(
+      linkPrefix = await this.abortable(
         signal,
         this.host.materializeSessionLinks(
           sessionId,
@@ -863,10 +891,15 @@ export class SessionPromptCoordinator {
           userMsgExtras.sessionLink?.dispatchReadBudget,
         ),
       );
-      if (linkPrefix) {
-        engineText = engineText ? `${linkPrefix}\n\n${engineText}` : linkPrefix;
-      }
     }
+    const dispatchNotice = buildSessionLinkDispatchModelEnvelope(
+      userMsgExtras?.sessionLink,
+      mainLang(),
+    );
+    const combinedLinkPrefix = [dispatchNotice, userMsgExtras?.dispatchContext, linkPrefix]
+      .filter(Boolean)
+      .join('\n\n');
+    let engineText = attachSessionLinkPrefix(expandedEngineBase, combinedLinkPrefix, nativeSlash && !route);
     let seedAttached = false;
     const prepareAttachments = async (baseText: string): Promise<{ text: string; attachments?: string[] } | null> => {
       if (!attachments?.length) return null;
@@ -926,10 +959,41 @@ export class SessionPromptCoordinator {
         }
       }
     }
-    const plan = planPromptDispatch({ engine: s.meta.engine, seed: s.meta.contextSeed, route, text, nativeSlash });
-    seedAttached = plan.seedAttached;
-    engineText = plan.engineText;
-    route = plan.route;
+    const initialRoute = route;
+    let promptFallbackMode: 'command' | 'skill' | undefined;
+    let slashCommandExpanded = false;
+    const applyDispatchPlan = (seed: string | undefined): void => {
+      const planned = planPromptDispatch({
+        engine: s.meta.engine,
+        seed,
+        route: initialRoute,
+        text: initialRoute ? text : expandedEngineBase,
+        nativeSlash,
+      });
+      seedAttached = planned.seedAttached;
+      slashCommandExpanded = planned.expanded;
+      route = planned.route;
+      if (!planned.route) {
+        const body = initialRoute
+          ? pruneAndExpandSessionLinkText(planned.engineText, userMsgExtras?.sessionLinks)
+          : planned.engineText;
+        engineText = attachSessionLinkPrefix(body, combinedLinkPrefix, nativeSlash);
+        return;
+      }
+      if (planned.route.type === 'command' && (promptFallbackMode === 'command' || !asCommandCatalogAware(s.adapter)?.command)) {
+        engineText = attachSessionLinkPrefix(expandedEngineBase, combinedLinkPrefix, nativeSlash);
+        return;
+      }
+      if (planned.route.type === 'skill' && (promptFallbackMode === 'skill' || !asSkillPromptable(s.adapter))) {
+        const cleanSkillArgs = planned.route.args
+          ? pruneAndExpandSessionLinkText(planned.route.args, userMsgExtras?.sessionLinks)
+          : '';
+        engineText = attachSessionLinkPrefix(skillReadInstruction(planned.route.path, cleanSkillArgs), combinedLinkPrefix);
+        return;
+      }
+      engineText = planned.engineText;
+    };
+    applyDispatchPlan(s.meta.contextSeed);
     const prepareToken = randomUUID();
     let prepareStarted = false;
     let handedOffToAdapter = false;
@@ -976,10 +1040,7 @@ export class SessionPromptCoordinator {
         }
       }
       if (s.meta.contextSeed !== initialContextSeed) {
-        const replanned = planPromptDispatch({ engine: s.meta.engine, seed: s.meta.contextSeed, route, text, nativeSlash });
-        seedAttached = replanned.seedAttached;
-        engineText = replanned.engineText;
-        route = replanned.route;
+        applyDispatchPlan(s.meta.contextSeed);
         facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
       }
     };
@@ -990,7 +1051,11 @@ export class SessionPromptCoordinator {
           const cmdAware = asCommandCatalogAware(s.adapter);
           if (cmdAware?.command) {
             await ensurePreparedForTurn();
-            const prepared = await prepareAttachments(route.args);
+            const commandArgs = attachSessionLinkPrefix(
+              pruneAndExpandSessionLinkText(route.args, userMsgExtras?.sessionLinks),
+              combinedLinkPrefix,
+            );
+            const prepared = await prepareAttachments(commandArgs);
             throwIfAborted(signal);
             appendUser();
             dispatchState?.setPhase('marking');
@@ -1001,7 +1066,7 @@ export class SessionPromptCoordinator {
             handedOffToAdapter = true;
             await cmdAware.command(
               route.name,
-              prepared?.text ?? route.args,
+              prepared?.text ?? commandArgs,
               prepared ? prepared.attachments : attachments,
               route.path,
               route.skill,
@@ -1010,12 +1075,19 @@ export class SessionPromptCoordinator {
             this.host.touch(s.meta);
             return;
           }
+          promptFallbackMode = 'command';
+          engineText = attachSessionLinkPrefix(expandedEngineBase, combinedLinkPrefix, nativeSlash);
         }
         if (route.type === 'skill') {
+          await runtime;
           const skillPromptable = asSkillPromptable(s.adapter);
+          const cleanSkillArgs = route.args
+            ? pruneAndExpandSessionLinkText(route.args, userMsgExtras?.sessionLinks)
+            : undefined;
           if (skillPromptable) {
             await ensurePreparedForTurn();
-            const prepared = await prepareAttachments(route.args ?? '');
+            const skillPayload = attachSessionLinkPrefix(cleanSkillArgs ?? '', combinedLinkPrefix);
+            const prepared = await prepareAttachments(skillPayload);
             throwIfAborted(signal);
             appendUser();
             dispatchState?.setPhase('marking');
@@ -1024,11 +1096,12 @@ export class SessionPromptCoordinator {
             this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
             markDispatched();
             handedOffToAdapter = true;
-            await skillPromptable.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
+            await skillPromptable.promptSkill(route.name, route.path, prepared?.text ?? skillPayload);
             this.host.touch(s.meta);
             return;
           }
-          engineText = skillReadInstruction(route.path, route.args);
+          promptFallbackMode = 'skill';
+          engineText = attachSessionLinkPrefix(skillReadInstruction(route.path, cleanSkillArgs ?? ''), combinedLinkPrefix);
         }
       }
       let engineAttachments = attachments;
@@ -1053,7 +1126,7 @@ export class SessionPromptCoordinator {
         chars: engineText.length,
         attachments: engineAttachments?.length ?? 0,
         effort: effort ?? 'engine-current',
-        slashCommand: plan.expanded,
+        slashCommand: slashCommandExpanded,
       });
       throwIfAborted(signal);
       try {

@@ -2,7 +2,7 @@ import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '
 import type { SessionMeta } from '@shared/types';
 
 import type { AntigravityActiveSessionHint, AntigravityRecoveryPoolPort } from '../../providers/antigravity/ports';
-import { AntigravityRecovery } from './antigravityRecovery';
+import { AntigravityRecovery, type AntigravityRecoveryReplayExtras } from './antigravityRecovery';
 
 export function createAntigravitySessionRecovery(deps: {
   accountPool: AntigravityRecoveryPoolPort;
@@ -21,6 +21,7 @@ export function createAntigravitySessionRecovery(deps: {
     attachments: string[] | undefined,
     effort: string | undefined,
     commandId?: string,
+    extras?: AntigravityRecoveryReplayExtras,
   ) => Promise<void>;
   resumeGoal: (
     sessionId: string,

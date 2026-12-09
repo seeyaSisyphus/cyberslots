@@ -6,7 +6,7 @@
  * `ENGINE_LABELS` + `isSessionLinkMcpCapable` 动态推导，零引擎字面量。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import {
   DEFAULT_SESSION_LINK_SETTINGS,
@@ -82,8 +82,19 @@ function SessionLinkIntField({
 export function SessionLinkSection({ settings, commit }: SessionLinkPaneProps): JSX.Element {
   const t = useT();
   const cfg = sanitizeSessionLinkSettings(settings.sessionLink ?? DEFAULT_SESSION_LINK_SETTINGS);
+  const rawRef = useRef(settings.sessionLink);
+  const latestCfgRef = useRef(cfg);
+  useEffect(() => {
+    if (settings.sessionLink !== rawRef.current) {
+      rawRef.current = settings.sessionLink;
+      latestCfgRef.current = cfg;
+    }
+  }, [settings.sessionLink, cfg]);
+
   const patch = (p: Partial<SessionLinkSettings>): void => {
-    commit({ sessionLink: sanitizeSessionLinkSettings({ ...cfg, ...p }) });
+    const next = sanitizeSessionLinkSettings({ ...latestCfgRef.current, ...p });
+    latestCfgRef.current = next;
+    commit({ sessionLink: next });
   };
 
   const mcpCapable = ALL_ENGINES.filter((e) => isSessionLinkMcpCapable(e))
@@ -172,6 +183,34 @@ export function SessionLinkSection({ settings, commit }: SessionLinkPaneProps): 
             onChange={(v) => patch({ defaultAwaitReturn: v })}
             ariaLabel={t('sessionLinkSettingDefaultAwaitReturn')}
           />
+        </SettingRow>
+
+        <SettingRow label={t('sessionLinkSettingDefaultSourceContext')}>
+          <Toggle
+            checked={cfg.defaultDispatchIncludeSourceContext}
+            onChange={(v) => patch({ defaultDispatchIncludeSourceContext: v })}
+            ariaLabel={t('sessionLinkSettingDefaultSourceContext')}
+          />
+        </SettingRow>
+
+        <SettingRow label={t('sessionLinkSettingDefaultSourceScope')}>
+          <div className="inline-flex rounded-lg border border-line bg-bg-input p-0.5">
+            {READ_SCOPES.map((opt) => {
+              const active = cfg.defaultDispatchSourceScope === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => patch({ defaultDispatchSourceScope: opt.value })}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    active ? 'bg-accent text-white shadow-sm' : 'text-ink-soft hover:text-ink'
+                  }`}
+                >
+                  {t(opt.labelKey)}
+                </button>
+              );
+            })}
+          </div>
         </SettingRow>
 
         <SettingRow label={t('sessionLinkSettingMaxDepth')}>

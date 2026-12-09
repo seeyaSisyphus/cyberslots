@@ -39,7 +39,13 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RelayLeg } from './relayLeg';
 import { MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX } from './rpcHandler';
 import { projectEnvelopeResync, projectSessionOrderingEvent } from './sessionOrderingProjection';
-import { pickQueueAttachmentFields, pickQueueSelectionFields, pickQueueWebDebugCardFields, pickQueueXAgentFields } from './settingsProjection';
+import {
+  pickQueueAttachmentFields,
+  pickQueueSelectionFields,
+  pickQueueSessionLinkFields,
+  pickQueueWebDebugCardFields,
+  pickQueueXAgentFields,
+} from './settingsProjection';
 import type { TaskProgressCoalescer } from './taskProgressCoalescer';
 import type { ThinkingBuffer } from './laneStreamTracker';
 
@@ -517,6 +523,7 @@ export function handleQueuesSyncImpl(
         ...pickQueueSelectionFields(it),
         ...pickQueueWebDebugCardFields(it),
         ...pickQueueXAgentFields(it),
+        ...pickQueueSessionLinkFields(it),
         steering: it.steering === true ? true : undefined,
         steerAcked: it.steerAcked === false ? false : undefined,
         goal: it.goal === true ? true : undefined,
@@ -547,6 +554,7 @@ export function handleQueueConsumedImpl(
       ...pickQueueSelectionFields(it),
       ...pickQueueWebDebugCardFields(it),
       ...pickQueueXAgentFields(it),
+      ...pickQueueSessionLinkFields(it),
       goal: it.goal === true ? true : undefined,
     },
   });

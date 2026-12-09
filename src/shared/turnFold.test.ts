@@ -4787,4 +4787,90 @@ describe('★ todo_reminder 续跑前已完成交付（continuedAfterStop）折�
     }
     expect(buildTurnConclusions(msgs as never).get('e2')).toBe('阶段 2 完整方案\n\n阶段 2 补充说明');
   });
+
+  it('⑧ 严格 <session_link_return> 存在对应 returned 审计卡时从主消息流隐身；无配对或非严格文本保留', () => {
+    const returnXml =
+      '<session_link_return link_id="sl_ret_1" from_session="B" from_title="Worker">\n任务已完成。\n</session_link_return>\n\n上述已委派的对话任务已完成并自动回传结果。请审阅结论并继续当前任务。';
+    const pairedMsgs = [
+      m('n-ret', 'system', -1, {
+        text: 'Worker 已回传结果',
+        notice: {
+          type: 'sessionLink',
+          linkId: 'sl_ret_1',
+          action: 'returned',
+          targetSessionId: 'B',
+          targetTitle: 'Worker',
+          summary: '任务已完成。',
+        },
+      }),
+      m('u-ret', 'user', 2, { text: returnXml }),
+      textMsg('a-ret', 2, '我继续基于结果推进。'),
+      m('u-mention', 'user', 3, { text: '请帮我排查 <session_link_return> 相关代码' }),
+    ];
+    const pairedIds = visibleIds(buildStream(pairedMsgs as never));
+    expect(pairedIds).not.toContain('user:u-ret');
+    expect(pairedIds).toContain('system:n-ret');
+    expect(pairedIds).toContain('text:a-ret');
+    expect(pairedIds).toContain('user:u-mention');
+
+    // 无对应 returned 审计卡（历史旧消息）时，保留给视图层退化渲染里程碑卡
+    const orphanMsgs = [
+      m('u-orphan', 'user', 1, { text: returnXml }),
+      textMsg('a-orphan', 1, '已阅'),
+    ];
+    expect(visibleIds(buildStream(orphanMsgs as never))).toContain('user:u-orphan');
+  });
+
+  it('⑨ 跨对话 dispatched / returned 审计卡始终留在外层 Worked for 之外，不吞入过程时间线', () => {
+    const returnXml =
+      '<session_link_return link_id="sl_ret_chain" from_session="B" from_title="Worker">\n完成结论。\n</session_link_return>\n\n上述已委派的对话任务已完成并自动回传结果。请审阅结论并继续当前任务。';
+    const msgs = [
+      m('u1', 'user', 1, { text: '开始主任务' }),
+      toolMsg('t1', 1, 'read'),
+      m('disp1', 'system', -1, {
+        text: '已派给 Worker',
+        notice: {
+          type: 'sessionLink',
+          linkId: 'sl_ret_chain',
+          action: 'dispatched',
+          targetSessionId: 'B',
+          targetTitle: 'Worker',
+        },
+      }),
+      textMsg('a1', 1, '已派出子任务。'),
+      endMsg('e1', 1, { stopReason: 'background', backgroundKind: 'task', backgroundPending: true }),
+      toolMsg('t2', 2, 'shell'),
+      textMsg('a2', 2, '等待期间整理好索引。'),
+      endMsg('e2', 2, { stopReason: 'end_turn', backgroundPending: false }),
+      m('ret1', 'system', -1, {
+        text: 'Worker 已回传',
+        notice: {
+          type: 'sessionLink',
+          linkId: 'sl_ret_chain',
+          action: 'returned',
+          targetSessionId: 'B',
+          targetTitle: 'Worker',
+          summary: '完成结论。',
+        },
+      }),
+      m('u_ret', 'user', 3, { text: returnXml }),
+      toolMsg('t3', 3, 'shell'),
+      textMsg('a3', 3, '综合完成。'),
+      endMsg('e3', 3, { stopReason: 'end_turn', backgroundPending: false }),
+    ];
+    const stream = buildStream(msgs as never);
+    const folded = foldFinishedTurns(stream, msgs as never, { taskRunSettled: true });
+    const topSystems = folded
+      .filter((it): it is Extract<typeof it, { type: 'msg' }> => it.type === 'msg' && it.msg.kind === 'system')
+      .map((it) => it.msg.id);
+    expect(topSystems).toContain('disp1');
+    expect(topSystems).toContain('ret1');
+    const nestedSystemIds = folded
+      .filter((it): it is Extract<typeof it, { type: 'worked' }> => it.type === 'worked')
+      .flatMap((w) =>
+        w.items.filter((sub): sub is Extract<typeof sub, { type: 'msg' }> => sub.type === 'msg' && sub.msg.kind === 'system'),
+      )
+      .map((sub) => sub.msg.id);
+    expect(nestedSystemIds).toEqual([]);
+  });
 });

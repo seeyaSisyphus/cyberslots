@@ -242,4 +242,29 @@ describe('userBubbleLayout 提问气泡排版与边距单一真源判据', () =>
     expect(layout.bubblePaddingClass).toBe('p-2.5');
     expect(layout.imageMarginBottomClass).toBe('mb-2');
   });
+
+  it('图片/文档 + 独立 sessionLinks（空正文）：保留 mb-2 呼吸间隔，纯 links 不启用实体块', () => {
+    const imgAndLinks = resolveUserBubbleLayout({
+      text: '',
+      previews: ['blob:http://localhost/img'],
+      hasSessionLinks: true,
+    });
+    expect(imgAndLinks.hasContentAfterImages).toBe(true);
+    expect(imgAndLinks.isPureEntityBubble).toBe(false);
+    expect(imgAndLinks.imageMarginBottomClass).toBe('mb-2');
+
+    const docAndLinks = resolveUserBubbleLayout({
+      text: '',
+      documentNames: ['spec.md'],
+      hasSessionLinks: true,
+    });
+    expect(docAndLinks.documentMarginBottomClass).toBe('mb-2');
+
+    const linksOnly = resolveUserBubbleLayout({
+      text: '',
+      hasSessionLinks: true,
+    });
+    expect(linksOnly.hasEntityBlock).toBe(false);
+    expect(linksOnly.bubblePaddingClass).toBe('px-3 py-2.5');
+  });
 });

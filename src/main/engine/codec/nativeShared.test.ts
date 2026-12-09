@@ -122,4 +122,19 @@ describe('userMessageTextWithSelections（原生 codec 选区/纯批注合流）
     // 已前置过信封的历史消息再次经 codec 处理不得翻倍
     expect(userMessageTextWithSelections({ text: first, selections: [ann] })).toBe(first);
   });
+
+  it('展开用户消息中的 ⟦SL:id⟧ 胶囊并剥除孤立标记，且补全无标记关联对话标签', () => {
+    const out = userMessageTextWithSelections({
+      text: 'Compare ⟦SL:l1⟧ and ⟦SL:orphan⟧',
+      sessionLinks: [{ id: 'l1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' }],
+    });
+    expect(out).toBe('Compare [📖 Auth] and');
+    expect(out).not.toContain('⟦SL:');
+
+    const metaOnly = userMessageTextWithSelections({
+      text: 'Review this',
+      sessionLinks: [{ id: 'l2', targetSessionId: 's-pay', targetTitle: 'Payments', mode: 'read', readScope: 'recent_3' }],
+    });
+    expect(metaOnly).toBe('📖 Payments Review this');
+  });
 });

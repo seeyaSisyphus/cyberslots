@@ -1114,4 +1114,70 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     await expect(recovery.recoverModelUnavailableBeforeTurn('s-cleared')).resolves.toBe(true);
     expect(host.handover).toHaveBeenCalledWith('s-cleared', 2, false);
   });
+
+  it('切号续跑仅在首轮尚未触发工具前透传 userMsgExtras（sessionLink / dispatchContext），工具后继续保持 turnRetryText 且不重复注参', async () => {
+    const preTool = harness({ kind: 'switch', slot: 2 });
+    const replayExtras = {
+      dispatchContext: '<dispatch_source_context id="A">Snapshot</dispatch_source_context>',
+      sessionLink: {
+        version: 1 as const,
+        linkId: 'sl_agy_1',
+        source: { sessionId: 'A', title: 'Host A' },
+        awaitReturn: true,
+      },
+      sessionLinks: [{ id: 'r1', targetSessionId: 'C', mode: 'read' as const, readScope: 'last_turn' as const }],
+    };
+    preTool.recovery.notePrompt('s-pre', {
+      text: 'Fix auth bug',
+      effort: 'low',
+      commandId: 'cmd-sl-1',
+      extras: replayExtras,
+    });
+    preTool.recovery.observe('s-pre', {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'error',
+      error: 'quota',
+      quotaExhausted: true,
+      modelId: 'gemini-4-hydrogen',
+    } as never);
+    await vi.waitFor(() => {
+      expect(preTool.host.resume).toHaveBeenCalledWith(
+        's-pre',
+        'Fix auth bug',
+        undefined,
+        'low',
+        'cmd-sl-1',
+        replayExtras,
+      );
+    });
+
+    const postTool = harness({ kind: 'switch', slot: 2 });
+    postTool.recovery.notePrompt('s-post', {
+      text: 'Fix auth bug',
+      effort: 'low',
+      commandId: 'cmd-sl-2',
+      extras: replayExtras,
+    });
+    postTool.recovery.observe('s-post', {
+      type: 'tool.upsert',
+      callId: 'c1',
+      title: 'read',
+      toolKind: 'read',
+      toolName: 'read',
+      status: 'completed',
+    } as never);
+    postTool.recovery.observe('s-post', {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'error',
+      error: 'quota',
+      quotaExhausted: true,
+      modelId: 'gemini-4-hydrogen',
+    } as never);
+    await vi.waitFor(() => {
+      expect(postTool.host.resume).toHaveBeenCalled();
+    });
+    expect(vi.mocked(postTool.host.resume).mock.calls[0]).toHaveLength(5);
+  });
 });

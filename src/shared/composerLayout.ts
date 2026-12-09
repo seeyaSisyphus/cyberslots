@@ -27,6 +27,7 @@ export type ComposerActionId =
   | 'tower'
   | 'race'
   | 'xagent'
+  | 'sessionLink'
   | 'goal'
   | 'files'
   | 'photos'
@@ -50,12 +51,13 @@ export const COMPOSER_ACTION_IDS: readonly ComposerActionId[] = [
   'tower',
   'race',
   'xagent',
+  'sessionLink',
 ];
 
 /** 单设备可用的动作集合兼出厂默认顺序：photos 仅移动；其余双端共享。 */
 export const COMPOSER_PLATFORM_ACTIONS: Readonly<Record<ComposerPlatform, readonly ComposerActionId[]>> = {
-  desktop: ['files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent'],
-  mobile: ['photos', 'files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent'],
+  desktop: ['files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent', 'sessionLink'],
+  mobile: ['photos', 'files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent', 'sessionLink'],
 };
 
 /** 默认退避优先级（越靠前越晚收起；用户重排 `order` 时按用户顺序覆写）。 */
@@ -86,6 +88,7 @@ export const COMPOSER_DEFAULT_PLACEMENTS: Readonly<
     tower: 'inline',
     race: 'inline',
     xagent: 'inline',
+    sessionLink: 'menu',
   },
   mobile: {
     photos: 'menu',
@@ -98,6 +101,7 @@ export const COMPOSER_DEFAULT_PLACEMENTS: Readonly<
     tower: 'menu',
     race: 'menu',
     xagent: 'menu',
+    sessionLink: 'menu',
   },
 };
 
@@ -256,6 +260,7 @@ export const MOBILE_ACTIVE_SHORTCUT_ACTIONS: readonly ComposerActionId[] = [
   'tower',
   'race',
   'xagent',
+  'sessionLink',
 ];
 
 const MOBILE_ACTIVE_SHORTCUT_SET: ReadonlySet<ComposerActionId> = new Set(MOBILE_ACTIVE_SHORTCUT_ACTIONS);
@@ -277,6 +282,7 @@ function actionMap<T>(value: T): Record<ComposerActionId, T> {
     tower: value,
     race: value,
     xagent: value,
+    sessionLink: value,
     goal: value,
     files: value,
     photos: value,

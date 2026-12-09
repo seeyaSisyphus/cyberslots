@@ -2,8 +2,14 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, GitBranch, Image, Info, Lightbulb, Play, Copy, Check, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult, SessionLinkDraftItem } from '../rpc/protocol';
-import { makeSessionLinkMarker } from '@shared/sessionLinkChips';
+import { filterStandaloneSessionLinks, formatSessionLinkPlainText, makeSessionLinkMarker } from '@shared/sessionLinkChips';
+import {
+  extractFallbackSessionLinkReturn,
+  parseSessionLinkReturnEnvelope,
+} from '@shared/sessionLinkReturn';
+import { canJumpToMobileLinkedSessionId, openMobileLinkedSession } from './sessionLink/mobileSessionLinkJump';
 import { SessionLinkAuditBubble } from './SessionLinkAuditBubble';
+import { SessionLinkModeIcon } from './SessionLinkModeIcon';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
@@ -100,10 +106,39 @@ export function MessageBubble({
   const effectiveWorktreeBusy = planWorktreeBusy ?? Boolean(streamCtx?.planWorktreeBusy);
   const effectivePlanActionBusy = planActionBusy ?? streamCtx?.planActionBusy ?? busy;
   switch (msg.kind) {
-    case 'user':
-       if (msg.raceResult || isRaceResultText(msg.text)) {
+    case 'user': {
+      if (msg.raceResult || isRaceResultText(msg.text)) {
         return <RaceResultDivider result={msg.raceResult} rawText={msg.text} />;
-       }
+      }
+      const strictReturn = parseSessionLinkReturnEnvelope(msg.text);
+      const parsedReturn = strictReturn ?? extractFallbackSessionLinkReturn(msg.text);
+      if (parsedReturn) {
+        const isFallback = !strictReturn;
+        return (
+          <>
+            {parsedReturn.items.map((item, idx) => (
+              <SessionLinkAuditBubble
+                key={`${item.linkId}_${idx}`}
+                notice={{
+                  type: 'sessionLink',
+                  linkId: item.linkId,
+                  action: 'returned',
+                  targetSessionId: item.fromSessionId,
+                  targetTitle: item.fromTitle,
+                  ...(item.body && item.body !== '(empty)' ? { summary: item.body } : {}),
+                  ...(isFallback ? { summaryTruncated: true } : {}),
+                }}
+                fallbackText={item.body}
+                onImage={setZoom}
+                onOpenSession={(targetId) => {
+                  openMobileLinkedSession(targetId);
+                }}
+              />
+            ))}
+            <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
+          </>
+        );
+      }
       return (
         <UserMessageBubble
           msg={msg}
@@ -117,6 +152,7 @@ export function MessageBubble({
           onOpenSelection={onOpenSelection}
         />
       );
+    }
     case 'text':
       if (msg.planDoc) {
         return (
@@ -173,13 +209,17 @@ export function MessageBubble({
     case 'system':
       if (msg.notice?.type === 'sessionLink') {
         return (
-          <SessionLinkAuditBubble
-            notice={msg.notice}
-            fallbackText={msg.text}
-            onOpenSession={(targetId) => {
-              window.location.hash = `#session/${targetId}`;
-            }}
-          />
+          <>
+            <SessionLinkAuditBubble
+              notice={msg.notice}
+              fallbackText={msg.text}
+              onImage={setZoom}
+              onOpenSession={(targetId) => {
+                openMobileLinkedSession(targetId);
+              }}
+            />
+            <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
+          </>
         );
       }
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
@@ -788,6 +828,44 @@ function SelRefChip({ selRef, onOpen }: { selRef: RemoteSelectionRef; onOpen?: (
   );
 }
 
+function MobileSessionLinkChip({ link }: { link: SessionLinkDraftItem }): JSX.Element {
+  const t = useT();
+  const jumpable = useRemoteStore((s) => canJumpToMobileLinkedSessionId(s, link.targetSessionId));
+  const title = link.targetTitle || link.targetSessionId;
+  const toneClass =
+    link.mode === 'dispatch'
+      ? 'border-accent/45 bg-accent/12 text-ink'
+      : 'border-info/35 bg-info/10 text-ink';
+  const inner = (
+    <>
+      <SessionLinkModeIcon mode={link.mode} size={12} />
+      <span className="truncate">{title}</span>
+    </>
+  );
+  if (!jumpable) {
+    return (
+      <span
+        aria-label={`${title} · ${t('sessionLinkAuditTargetDeleted')}`}
+        className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-px align-baseline text-[0.9em] opacity-75 ${toneClass}`}
+      >
+        {inner}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        openMobileLinkedSession(link.targetSessionId);
+      }}
+      className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-px align-baseline text-[0.9em] transition active:opacity-70 ${toneClass}`}
+    >
+      {inner}
+    </button>
+  );
+}
+
 function UserMessageBubble({
   msg,
   previews,
@@ -836,7 +914,7 @@ function UserMessageBubble({
     return splitTextByMarkers(msg.text, markers);
   }, [msg.text, msg.fileAttachments, msg.selections, msg.sessionLinks]);
   const standaloneLinks = useMemo(
-    () => (msg.sessionLinks ?? []).filter((l) => !msg.text || !msg.text.includes(makeSessionLinkMarker(l.id))),
+    () => filterStandaloneSessionLinks(msg.sessionLinks, msg.text),
     [msg.sessionLinks, msg.text],
   );
   // 直接发送的浏览器批注在 msg.text 为空或正文未嵌入 marker 时，独立展示批注胶囊并启用实体块排版。
@@ -892,6 +970,7 @@ function UserMessageBubble({
     hasDocuments: hasDocumentBlock,
     webDebugCard: debugCard,
     hasAnnotationCards: standaloneAnnRefs.length > 0,
+    hasSessionLinks: standaloneLinks.length > 0,
   });
 
   return (
@@ -955,7 +1034,7 @@ function UserMessageBubble({
           </div>
         )}
         {standaloneAnnRefs.length > 0 && (
-          <div className={`flex flex-wrap gap-1.5 ${debugCard || msg.text.trim() ? 'mb-2' : ''}`}>
+          <div className={`flex flex-wrap gap-1.5 ${standaloneLinks.length > 0 || debugCard || msg.text.trim() ? 'mb-2' : ''}`}>
             {standaloneAnnRefs.map((selRef) => (
               <SelRefChip
                 key={selRef.id}
@@ -968,22 +1047,7 @@ function UserMessageBubble({
         {standaloneLinks.length > 0 && (
           <div className={`flex flex-wrap gap-1 ${debugCard || msg.text.trim() ? 'mb-1.5' : ''}`}>
             {standaloneLinks.map((link) => (
-              <button
-                key={link.id}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  window.location.hash = `#session/${link.targetSessionId}`;
-                }}
-                className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-px text-[0.9em] transition active:opacity-70 ${
-                  link.mode === 'dispatch'
-                    ? 'border-accent/45 bg-accent/12 text-ink'
-                    : 'border-info/35 bg-info/10 text-ink'
-                }`}
-              >
-                <span>{link.mode === 'dispatch' ? '⚡' : '📖'}</span>
-                <span className="truncate">{link.targetTitle || link.targetSessionId}</span>
-              </button>
+              <MobileSessionLinkChip key={link.id} link={link} />
             ))}
           </div>
         )}
@@ -1007,22 +1071,7 @@ function UserMessageBubble({
                   ) : seg.type === 'file' ? (
                     <FileRefChip key={`${seg.path}#${i}`} path={seg.path} onOpen={onOpenFileRef} />
                   ) : seg.type === 'sessionLink' ? (
-                    <button
-                      key={`${seg.link.id}#${i}`}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        window.location.hash = `#session/${seg.link.targetSessionId}`;
-                      }}
-                      className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-px align-baseline text-[0.9em] transition active:opacity-70 ${
-                        seg.link.mode === 'dispatch'
-                          ? 'border-accent/45 bg-accent/12 text-ink'
-                          : 'border-info/35 bg-info/10 text-ink'
-                      }`}
-                    >
-                      <span>{seg.link.mode === 'dispatch' ? '⚡' : '📖'}</span>
-                      <span className="truncate">{seg.link.targetTitle || seg.link.targetSessionId}</span>
-                    </button>
+                    <MobileSessionLinkChip key={`${seg.link.id}#${i}`} link={seg.link} />
                   ) : (
                     <SelRefChip key={`${seg.ref.id}#${i}`} selRef={seg.ref} onOpen={onOpenSelection ? (r) => onOpenSelection(msg.id, r) : undefined} />
                   ),
@@ -1065,8 +1114,8 @@ function UserMessageBubble({
         open={menuOpen}
         targetRect={targetRect}
         onClose={() => setMenuOpen(false)}
-        onCopy={() => onCopy?.(msg.text || standaloneAnnRefs.map((r) => r.name).join('\n'))}
-        onUndo={() => onUndo?.(msg.id, msg.text)}
+        onCopy={() => onCopy?.(formatSessionLinkPlainText(msg.text, msg.sessionLinks) || standaloneAnnRefs.map((r) => r.name).join('\n'))}
+        onUndo={() => onUndo?.(msg.id, formatSessionLinkPlainText(msg.text, msg.sessionLinks) || msg.text)}
         canUndo={canUndo}
         hideUndo={hideUndo}
         onBusyClick={onBusyClick}

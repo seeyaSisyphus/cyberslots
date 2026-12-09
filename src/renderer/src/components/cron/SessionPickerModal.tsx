@@ -17,13 +17,16 @@ import { useSessionActivityMap } from '../../hooks/useSessionActivity';
 import { useT } from '../../i18n';
 import { useLayerTransition } from '../../layers/useLayerTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
-import { EngineIcon } from '../EngineIcon';
-import { PlanetOrbit } from '../PlanetOrbit';
 import { Tip } from '../Tip';
 import OverlaySurface from '../OverlaySurface';
 import { SlideTabs } from '../SlideTabs';
 import { formatSidebarSessionTitle } from '../Sidebar';
-import { buildCronTreeGroups, CronGroupIcon, CronSessionRowFrame } from './CronSessionTreeRows';
+import {
+  buildCronTreeGroups,
+  CronGroupIcon,
+  CronSessionEngineBadge,
+  CronSessionRowFrame,
+} from './CronSessionTreeRows';
 
 /** 可选会话：未归档、非赛马角色会话、非 sidechat 分支。 */
 function pickable(m: SessionMeta): boolean {
@@ -268,19 +271,12 @@ export function SessionPickerModal({
                           </span>
 
                           {/* 切引擎徽标 + 引擎图标（同引擎仅由树形导轨表达，不渲染 ↳） */}
-                          <span className="flex shrink-0 items-center gap-1 self-center">
-                            {isSwitched && (
-                              <Tip content={t('cronPickerSwitched', { engine: node.parentEngine ?? '' })}>
-                                <span className="text-[10px] font-semibold text-accent">⇄</span>
-                              </Tip>
-                            )}
-                            <span className="relative flex h-[18px] w-[18px] shrink-0 items-center justify-center">
-                              <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
-                              {running && (
-                                <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
-                              )}
-                            </span>
-                          </span>
+                          <CronSessionEngineBadge
+                            engine={m.engine}
+                            running={running}
+                            isSwitched={isSwitched}
+                            parentEngine={node.parentEngine}
+                          />
 
                           {/* 标题（剥除尾随括号路径噪声，Tip 保留全量原标题） */}
                           <Tip content={m.title} onlyOverflow>

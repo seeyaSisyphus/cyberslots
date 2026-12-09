@@ -11,7 +11,8 @@ import { MCP_TOOL_SUPPORT, type EngineId } from './domain/engine';
 import type { SessionMeta } from './domain/session';
 import { cutText, truncateOneLine } from './text';
 
-export const SESSION_LINK_PROTOCOL_VERSION = 1;
+export const SESSION_LINK_MIN_PROTOCOL_VERSION = 1;
+export const SESSION_LINK_PROTOCOL_VERSION = 2;
 
 /** 同一条提问草稿最多附带的读引用数与派发目标数。 */
 export const MAX_SESSION_LINK_READ_TARGETS = 6;
@@ -55,6 +56,8 @@ export interface SessionLinkDraftItem {
   turnIndices?: number[];
   /** `mode === 'dispatch'` 时是否等待目标回合并自动回传结果（Phase 2 Auto-Return）。 */
   awaitReturn?: boolean;
+  /** `mode === 'dispatch'` 时是否把宿主源对话上下文快照一并带给目标执行（复用 readScope/turnIds/turnIndices）。 */
+  includeSourceContext?: boolean;
   crossWorkspace?: boolean;
   archived?: boolean;
 }
@@ -98,7 +101,10 @@ export interface SessionLinkSystemNotice {
   targetEngine?: EngineId;
   targetMessageId?: string;
   awaitReturn?: boolean;
+  sourceContextScope?: SessionLinkReadScope;
+  sourceContextTurnCount?: number;
   summary?: string;
+  summaryTruncated?: boolean;
   error?: string;
   reason?: string;
   via?: 'ui' | 'mcp';
@@ -172,6 +178,8 @@ export interface SessionLinkSettings {
   mcpToolsEnabled: boolean;
   defaultReadScope: SessionLinkDefaultReadScope;
   defaultAwaitReturn: boolean;
+  defaultDispatchIncludeSourceContext: boolean;
+  defaultDispatchSourceScope: SessionLinkDefaultReadScope;
   maxDepth: number;
   maxFanoutPerTurn: number;
   pairRateWindowMs: number;
@@ -184,6 +192,8 @@ export const DEFAULT_SESSION_LINK_SETTINGS: SessionLinkSettings = {
   mcpToolsEnabled: true,
   defaultReadScope: 'recent_3',
   defaultAwaitReturn: false,
+  defaultDispatchIncludeSourceContext: false,
+  defaultDispatchSourceScope: 'last_turn',
   maxDepth: 4,
   maxFanoutPerTurn: 3,
   pairRateWindowMs: 60_000,
@@ -269,6 +279,24 @@ export function shouldRotateSessionLinkNonce(ack: SessionLinkDispatchAck | undef
   );
 }
 
+/** 依实时会话元数据修正草稿胶囊陈旧的 `archived` 标记（仅当实时状态明确已知时覆写）。 */
+export function reconcileSessionLinkDraftArchiveStates(
+  links: readonly SessionLinkDraftItem[] | undefined,
+  resolveArchived: (targetSessionId: string) => boolean | undefined,
+): SessionLinkDraftItem[] | undefined {
+  if (!links?.length) return undefined;
+  let changed = false;
+  const next = links.map((item) => {
+    const liveArchived = resolveArchived(item.targetSessionId);
+    if (liveArchived === undefined || liveArchived === Boolean(item.archived)) return item;
+    changed = true;
+    if (liveArchived) return { ...item, archived: true };
+    const { archived: _dropArchived, ...rest } = item;
+    return rest;
+  });
+  return changed ? next : [...links];
+}
+
 /** 构造包含完整执行语义的客户端幂等指纹：任一链接范围/等待策略/附件/选区变更都会生成新指纹。 */
 export function buildSessionLinkSubmitFingerprint(input: {
   text: string;
@@ -285,6 +313,7 @@ export function buildSessionLinkSubmitFingerprint(input: {
         l.targetSessionId,
         l.readScope,
         l.awaitReturn ? '1' : '0',
+        l.mode === 'dispatch' && l.includeSourceContext ? '1' : '0',
         l.turnIds?.join('|') ?? '',
         l.turnIndices?.join('|') ?? '',
       ].join(':'),
@@ -436,6 +465,14 @@ export function sanitizeSessionLinkSettings(raw: unknown): SessionLinkSettings {
       typeof src.defaultAwaitReturn === 'boolean'
         ? src.defaultAwaitReturn
         : DEFAULT_SESSION_LINK_SETTINGS.defaultAwaitReturn,
+    defaultDispatchIncludeSourceContext:
+      typeof src.defaultDispatchIncludeSourceContext === 'boolean'
+        ? src.defaultDispatchIncludeSourceContext
+        : DEFAULT_SESSION_LINK_SETTINGS.defaultDispatchIncludeSourceContext,
+    defaultDispatchSourceScope: sanitizeSessionLinkDefaultReadScope(
+      src.defaultDispatchSourceScope,
+      DEFAULT_SESSION_LINK_SETTINGS.defaultDispatchSourceScope,
+    ),
     maxDepth: clampInt(src.maxDepth, 1, 10, DEFAULT_SESSION_LINK_SETTINGS.maxDepth),
     maxFanoutPerTurn: clampInt(
       src.maxFanoutPerTurn,
@@ -457,6 +494,36 @@ export function createSessionLinkDraftId(seed?: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
   const base = seed ? cutText(seed.replace(/[^a-zA-Z0-9_-]/g, ''), 12) : '';
   return base ? `sl_${base}_${rand}` : `sl_${Date.now().toString(36)}_${rand}`;
+}
+
+/** 从候选会话构造草稿条目，供双端 `@@` 补全与功能选择器共用。 */
+export function createSessionLinkDraftFromCandidate(
+  candidate: SessionLinkCandidate,
+  mode: SessionLinkMode,
+  defaults: {
+    defaultReadScope: SessionLinkReadScope;
+    defaultAwaitReturn: boolean;
+    defaultDispatchIncludeSourceContext?: boolean;
+    defaultDispatchSourceScope?: SessionLinkDefaultReadScope;
+  },
+): SessionLinkDraftItem {
+  return {
+    id: createSessionLinkDraftId(candidate.sessionId),
+    targetSessionId: candidate.sessionId,
+    targetTitle: candidate.title,
+    targetEngine: candidate.engine,
+    targetKind: candidate.kind,
+    mode,
+    readScope: mode === 'dispatch' ? (defaults.defaultDispatchSourceScope ?? 'last_turn') : defaults.defaultReadScope,
+    ...(mode === 'dispatch'
+      ? {
+          awaitReturn: defaults.defaultAwaitReturn,
+          includeSourceContext: Boolean(defaults.defaultDispatchIncludeSourceContext),
+        }
+      : {}),
+    crossWorkspace: candidate.sameWorkspace === false,
+    archived: candidate.archived,
+  };
 }
 
 export function sanitizeSessionLinkDraftItem(
@@ -511,6 +578,9 @@ export function sanitizeSessionLinkDraftItem(
   if (mode === 'dispatch' && typeof r.awaitReturn === 'boolean') {
     item.awaitReturn = r.awaitReturn;
   }
+  if (mode === 'dispatch' && typeof r.includeSourceContext === 'boolean') {
+    item.includeSourceContext = r.includeSourceContext;
+  }
   if (typeof r.crossWorkspace === 'boolean') item.crossWorkspace = r.crossWorkspace;
   if (typeof r.archived === 'boolean') item.archived = r.archived;
   return item;
@@ -542,9 +612,6 @@ export function validateRawSessionLinkDispatchRequest(
     if (!targetId) {
       return { ok: false, error: 'Dispatch targetSessionId is required' };
     }
-    if (raw.archived === true) {
-      return { ok: false, error: 'Archived session is read-only and cannot execute dispatched tasks' };
-    }
     if (lookupTarget) {
       const tMeta = lookupTarget(targetId);
       if (!tMeta) {
@@ -556,6 +623,8 @@ export function validateRawSessionLinkDispatchRequest(
       if (isHiddenTarget?.(tMeta)) {
         return { ok: false, error: 'Target internal derived session cannot be linked' };
       }
+    } else if (raw.archived === true) {
+      return { ok: false, error: 'Archived session is read-only and cannot execute dispatched tasks' };
     }
   }
   return { ok: true };
@@ -587,6 +656,114 @@ export function sanitizeSessionLinkDraftItems(
 
   const out = dispatch ? [...reads, dispatch] : reads;
   return out.length > 0 ? out : undefined;
+}
+
+/** 统一双端 store 的单条草稿胶囊更新逻辑：
+ * - 切为 `dispatch` 时把其他 `dispatch` 项降级为 `read`，并按默认配置补全 `awaitReturn`；
+ * - 从 `dispatch` 切回 `read` 且已有 6 条其他读取链接时拒绝修改（返回 rejectedReadCap），绝不静默删掉正在编辑的条目。 */
+export function applySessionLinkDraftUpdateWithOutcome(
+  current: readonly SessionLinkDraftItem[],
+  linkId: string,
+  patch: Partial<SessionLinkDraftItem>,
+  defaultReadScope: SessionLinkReadScope = 'recent_3',
+  defaultAwaitReturn = false,
+  defaultDispatchIncludeSourceContext = false,
+  defaultDispatchSourceScope: SessionLinkDefaultReadScope = 'last_turn',
+): { next: SessionLinkDraftItem[] | undefined; rejectedReadCap: boolean } {
+  const target = current.find((x) => x.id === linkId);
+  if (!target) {
+    return { next: current.length > 0 ? [...current] : undefined, rejectedReadCap: false };
+  }
+  const modeChanging = Boolean(patch.mode && patch.mode !== target.mode);
+  const switchingToDispatch = patch.mode === 'dispatch' && target.mode !== 'dispatch';
+  const switchingToRead = patch.mode === 'read' && target.mode === 'dispatch';
+  const merged: SessionLinkDraftItem = {
+    ...target,
+    ...patch,
+    ...(modeChanging && patch.turnIds === undefined ? { turnIds: undefined, turnIndices: undefined } : {}),
+    ...(switchingToDispatch && patch.readScope === undefined ? { readScope: defaultDispatchSourceScope } : {}),
+    ...(switchingToRead && patch.readScope === undefined ? { readScope: defaultReadScope } : {}),
+    ...(switchingToDispatch && patch.awaitReturn === undefined && target.awaitReturn === undefined
+      ? { awaitReturn: defaultAwaitReturn }
+      : {}),
+    ...(switchingToDispatch &&
+    patch.includeSourceContext === undefined &&
+    target.includeSourceContext === undefined
+      ? { includeSourceContext: defaultDispatchIncludeSourceContext }
+      : {}),
+  };
+  if (switchingToRead) {
+    delete merged.awaitReturn;
+    delete merged.includeSourceContext;
+  }
+  if (merged.mode === 'dispatch' && merged.archived) {
+    return { next: current.length > 0 ? [...current] : undefined, rejectedReadCap: false };
+  }
+  if (target.mode === 'dispatch' && merged.mode === 'read') {
+    const existingOtherReads = current.filter((x) => x.id !== linkId && x.mode === 'read');
+    const alreadyInReads = existingOtherReads.some((x) => x.targetSessionId === merged.targetSessionId);
+    const distinctOtherReadTargets = new Set(existingOtherReads.map((x) => x.targetSessionId)).size;
+    if (!alreadyInReads && distinctOtherReadTargets >= MAX_SESSION_LINK_READ_TARGETS) {
+      return { next: current.length > 0 ? [...current] : undefined, rejectedReadCap: true };
+    }
+  }
+  const mapped: SessionLinkDraftItem[] = [];
+  for (const item of current) {
+    if (item.id === linkId) {
+      mapped.push(merged);
+    } else if (switchingToDispatch && item.mode === 'dispatch') {
+      const { awaitReturn: _dropAwait, includeSourceContext: _dropSrc, ...rest } = item;
+      mapped.push({
+        ...rest,
+        mode: 'read',
+        readScope: defaultReadScope,
+        turnIds: undefined,
+        turnIndices: undefined,
+      });
+    } else {
+      mapped.push(item);
+    }
+  }
+  return { next: sanitizeSessionLinkDraftItems(mapped, defaultReadScope), rejectedReadCap: false };
+}
+
+export function applySessionLinkDraftUpdate(
+  current: readonly SessionLinkDraftItem[],
+  linkId: string,
+  patch: Partial<SessionLinkDraftItem>,
+  defaultReadScope: SessionLinkReadScope = 'recent_3',
+  defaultAwaitReturn = false,
+  defaultDispatchIncludeSourceContext = false,
+  defaultDispatchSourceScope: SessionLinkDefaultReadScope = 'last_turn',
+): SessionLinkDraftItem[] | undefined {
+  return applySessionLinkDraftUpdateWithOutcome(
+    current,
+    linkId,
+    patch,
+    defaultReadScope,
+    defaultAwaitReturn,
+    defaultDispatchIncludeSourceContext,
+    defaultDispatchSourceScope,
+  ).next;
+}
+
+/** 统一双端审计卡/气泡的「等待回传」与告警状态判据（防 `awaitReturn: false` 或异常终态误挂加载徽标）。 */
+export function deriveSessionLinkAuditView(
+  notice: Pick<SessionLinkSystemNotice, 'action' | 'targetSessionId' | 'targetTitle' | 'awaitReturn'>,
+  record?: Pick<SessionLinkRecordView, 'status' | 'awaitReturn'>,
+): { warning: boolean; awaiting: boolean; targetLabel: string } {
+  const warning = notice.action === 'loopBlocked' || notice.action === 'failed';
+  const wantsReturn = record ? record.awaitReturn : Boolean(notice.awaitReturn);
+  const awaiting =
+    !warning &&
+    notice.action !== 'returned' &&
+    wantsReturn &&
+    (record?.status === 'running' || record?.status === 'pending');
+  return {
+    warning,
+    awaiting,
+    targetLabel: notice.targetTitle || notice.targetSessionId,
+  };
 }
 
 export function deriveSessionLinkExecutionPlan(
@@ -696,11 +873,23 @@ export function sanitizeSessionLinkSystemNotice(raw: unknown): SessionLinkSystem
   if (typeof r.summary === 'string' && r.summary.trim()) {
     out.summary = cutText(r.summary.trim(), SUMMARY_MAX_CHARS);
   }
+  if (r.summaryTruncated === true) out.summaryTruncated = true;
   if (typeof r.error === 'string' && r.error.trim()) {
     out.error = cutText(truncateOneLine(r.error, 400), 400);
   }
   if (typeof r.reason === 'string' && r.reason.trim()) {
     out.reason = cutText(truncateOneLine(r.reason, 200), 200);
+  }
+  if (typeof r.sourceContextScope === 'string') {
+    const sc = sanitizeSessionLinkReadScope(r.sourceContextScope);
+    if (sc) out.sourceContextScope = sc;
+  }
+  if (
+    typeof r.sourceContextTurnCount === 'number' &&
+    Number.isInteger(r.sourceContextTurnCount) &&
+    r.sourceContextTurnCount >= 0
+  ) {
+    out.sourceContextTurnCount = r.sourceContextTurnCount;
   }
   if (r.via === 'ui' || r.via === 'mcp') out.via = r.via;
   return out;
@@ -715,8 +904,93 @@ export function formatSessionLinkFlagLabel(
   return meta.awaitReturn && opts.returnLabel ? `${base} · ${opts.returnLabel}` : base;
 }
 
+/** 构造仅投递给目标模型侧的轻量委派信封（绝不进入显示气泡/自动命名）。 */
+export function buildSessionLinkDispatchModelEnvelope(
+  meta: SessionLinkPromptMeta | undefined,
+  lang: 'zh' | 'en',
+): string {
+  if (!meta) return '';
+  const esc = (s: string): string =>
+    s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const safeId = esc(cutText(truncateOneLine(meta.source.sessionId, 64), 64));
+  const rawTitle = truncateOneLine(meta.source.title || meta.source.sessionId, 120);
+  const safeAttrTitle = esc(rawTitle);
+  const safeBodyTitle = rawTitle.replace(/<(\/?)session_link_dispatch\b([^>]*)>/gi, '&lt;$1session_link_dispatch$2&gt;');
+  const awaitAttr = meta.awaitReturn ? ' await_return="true"' : '';
+  const body =
+    lang === 'en'
+      ? meta.awaitReturn
+        ? `Delegated task from conversation "${safeBodyTitle}". When this turn finishes, your final text output will automatically return to the source conversation. Execute the task directly and conclude with clear results, findings, or blockers.`
+        : `Delegated task from conversation "${safeBodyTitle}". Execute the delegated task directly.`
+      : meta.awaitReturn
+        ? `来自对话「${safeBodyTitle}」的委派任务。本回合结束后，你的最终文本内容将自动回传给源对话继续推进，请直接执行任务并在回复末段明确给出执行结果、关键结论或阻塞原因。`
+        : `来自对话「${safeBodyTitle}」的委派任务。请直接处理以下委派任务。`;
+  return `<session_link_dispatch from_session="${safeId}" from_title="${safeAttrTitle}"${awaitAttr}>\n${body}\n</session_link_dispatch>`;
+}
+
+/** 统一双端（桌面 ChipInput/CardBar、移动 DraftRow/AuditCard）对胶囊范围短标签的格式化。 */
+export function formatSessionLinkChipScopeTag(
+  item: Pick<SessionLinkDraftItem, 'mode' | 'readScope' | 'turnIds' | 'turnIndices' | 'includeSourceContext'>,
+  labels: {
+    lastTurn: string;
+    recent3: string;
+    recent6: string;
+    full: string;
+    turns: string;
+    sourcePrefix?: string;
+  },
+): string | undefined {
+  if (item.mode === 'dispatch' && !item.includeSourceContext) return undefined;
+  const turnsCount = (item.turnIds?.length ?? 0) || (item.turnIndices?.length ?? 0);
+  let base: string;
+  switch (item.readScope) {
+    case 'last_turn':
+      base = labels.lastTurn;
+      break;
+    case 'recent_6':
+      base = labels.recent6;
+      break;
+    case 'full_summary':
+      base = labels.full;
+      break;
+    case 'turns':
+      base = turnsCount > 0 ? labels.turns.replace('{n}', String(turnsCount)) : labels.recent3;
+      break;
+    case 'recent_3':
+    default:
+      base = labels.recent3;
+      break;
+  }
+  if (item.mode === 'dispatch') {
+    const prefix = labels.sourcePrefix ?? '';
+    return prefix ? `${prefix}${base}` : base;
+  }
+  return base;
+}
+
 export function previewSessionText(text: string | undefined): string | undefined {
   if (!text) return undefined;
   const s = truncateOneLine(text, PREVIEW_MAX_CHARS);
   return s || undefined;
+}
+
+/** 从跨会话草稿字典中清除指定会话自身的草稿，并剔除其他会话中引用该会话的失效项。 */
+export function pruneTargetFromSessionLinkDrafts(
+  drafts: Readonly<Record<string, SessionLinkDraftItem[] | undefined>>,
+  targetSessionId: string,
+  defaultReadScope: SessionLinkDefaultReadScope,
+): Record<string, SessionLinkDraftItem[] | undefined> {
+  if (!targetSessionId) return { ...drafts };
+  const next: Record<string, SessionLinkDraftItem[] | undefined> = {};
+  for (const [sid, list] of Object.entries(drafts)) {
+    if (sid === targetSessionId || !list?.length) continue;
+    const filtered = list.filter((item) => item.targetSessionId !== targetSessionId);
+    if (filtered.length === list.length) {
+      next[sid] = list;
+      continue;
+    }
+    const normalized = sanitizeSessionLinkDraftItems(filtered, defaultReadScope);
+    if (normalized?.length) next[sid] = normalized;
+  }
+  return next;
 }

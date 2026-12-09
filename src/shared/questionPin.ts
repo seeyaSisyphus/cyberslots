@@ -10,6 +10,8 @@
  * 不同（桌面 `UnifiedMessage` / 手机 `RemoteMessage`），本文件只管判定规则本身。
  */
 
+import { isStrictSessionLinkReturnText } from './sessionLinkReturn';
+
 /** 判据输入的最小形状。两端用户消息都满足：
  *  `attachments` 只有桌面端有、`imageCount` 只有手机端有，故两者都算「带图」。 */
 export interface PinnableQuestionShape {
@@ -30,6 +32,7 @@ export function isPinnableQuestion(m: PinnableQuestionShape): boolean {
   if (m.kind !== 'user') return false;
   if (m.raceResult) return false;
   const text = typeof m.text === 'string' ? m.text : '';
+  if (isStrictSessionLinkReturnText(text)) return false;
   if (text.trim().length > 0) return true;
   // 纯图片 / 纯批注（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
   return (m.imageCount ?? 0) > 0 || (m.attachments?.length ?? 0) > 0 || (m.selections?.length ?? 0) > 0;

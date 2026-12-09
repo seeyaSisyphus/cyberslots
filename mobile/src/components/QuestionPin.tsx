@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RemoteMessage, RemoteTurnOutlineItem, RemoteTurnOutlineResult } from '../rpc/protocol';
 import { isPinnableQuestion } from '@shared/questionPin';
 import { formatSelectionQueuePreview } from '@shared/selectionChips';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { client } from '../store/remoteStore';
@@ -135,7 +136,8 @@ function resolvePinnedState(opts: {
     const nodeTop = nodeTopInScroller(scroller, node);
     const nodeHeight = nodeHeightOf(node);
     if (nodeTop + nodeHeight < line) {
-      const clean = formatSelectionQueuePreview(typeof m.text === 'string' ? m.text : '', m.selections);
+      const expanded = formatSessionLinkPlainText(typeof m.text === 'string' ? m.text : '', m.sessionLinks);
+      const clean = formatSelectionQueuePreview(expanded, m.selections);
       const label = clean.replace(/\s+/g, ' ').trim();
       cur = { id: m.id, text: label || imageLabel };
       curNode = node;

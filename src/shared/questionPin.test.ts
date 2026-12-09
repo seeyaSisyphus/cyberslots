@@ -56,4 +56,20 @@ describe('isPinnableQuestion — 提问判据（双端同源）', () => {
     expect(formatPinnedQuestionSelections([ann])).toBe('🔖 把按钮改圆角');
     expect(formatPinnedQuestionSelections([ann, { ...ann, id: 'a2', instruction: '第二条' }])).toBe('🔖 把按钮改圆角 (+1)');
   });
+
+  it('严格回传信封 <session_link_return> 不作为用户提问吸顶', () => {
+    expect(
+      isPinnableQuestion({
+        kind: 'user',
+        text: '<session_link_return link_id="sl_1" from_session="B" from_title="Worker">\nDone.\n</session_link_return>\n\n上述已委派的对话任务已完成并自动回传结果。请审阅结论并继续当前任务。',
+      }),
+    ).toBe(false);
+    // 普通提问里仅提及标签字样时保持吸顶
+    expect(
+      isPinnableQuestion({
+        kind: 'user',
+        text: '为什么消息里之前出现了 <session_link_return>？',
+      }),
+    ).toBe(true);
+  });
 });

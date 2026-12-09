@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,7 +7,11 @@ import { promises as fsp } from 'node:fs';
 import { createHash } from 'node:crypto';
 import type { AppSettings, PromptDeliveryResult, SessionMeta, UnifiedMessage } from '@shared/types';
 import { DEFAULT_SESSION_LINK_SETTINGS, type SessionLinkSettings, type SessionLinkUiStateSnapshot } from '@shared/sessionLink';
+import { buildReferencedSessionsEnvelope } from '@shared/sessionLinkSlice';
+import { CommandCausalityTracker } from '../engine/session/commandCausality';
+import { SessionQueueCoordinator, type QueueCoordinatorHost } from '../engine/session/sessionQueueCoordinator';
 import { OutboxStore } from '../outbox/OutboxStore';
+import { parseMcpSessionDispatchArgs } from './sessionLinkReturnHelpers';
 import { SessionLinkService } from './SessionLinkService';
 import { SessionLinkStore } from './SessionLinkStore';
 import { SessionsMcpProvider } from './sessionsMcpProvider';
@@ -44,6 +48,7 @@ function makeHarness(initialSettings?: Partial<SessionLinkSettings>) {
   const stoppedSessions = new Set<string>();
   const blockingStatus = new Map<string, 'running' | 'awaiting'>();
   const busySessions = new Set<string>();
+  const errorHeldSessions = new Set<string>();
   const snapshots: SessionLinkUiStateSnapshot[] = [];
 
   let cfg: SessionLinkSettings = { ...DEFAULT_SESSION_LINK_SETTINGS, ...initialSettings };
@@ -55,6 +60,7 @@ function makeHarness(initialSettings?: Partial<SessionLinkSettings>) {
     getMessages: (id) => messages.get(id) ?? [],
     getMessagesAsync: async (id) => messages.get(id) ?? [],
     isUserStopped: (id) => stoppedSessions.has(id),
+    isErrorHeld: (id) => errorHeldSessions.has(id),
     isSessionBusy: (id) => busySessions.has(id),
     automatedPromptBlockingStatus: (id) => blockingStatus.get(id) ?? null,
     appendSystemNote: async (id, note) => {
@@ -118,6 +124,7 @@ function makeHarness(initialSettings?: Partial<SessionLinkSettings>) {
     stoppedSessions,
     blockingStatus,
     busySessions,
+    errorHeldSessions,
     snapshots,
     setCfg: (next: SessionLinkSettings) => {
       cfg = next;
@@ -216,7 +223,13 @@ describe('SessionLinkService', () => {
     expect(h.prompts[1]!.sessionId).toBe('A');
     expect(h.prompts[1]!.origin).toBe('auto');
     expect(h.prompts[1]!.text).toContain('Build is green.');
-    expect(h.notes.get('A')?.some((n) => n.kind === 'system' && n.notice?.type === 'sessionLink' && n.notice.action === 'returned')).toBe(true);
+    await vi.waitFor(
+      () =>
+        expect(
+          h.notes.get('A')?.some((n) => n.kind === 'system' && n.notice?.type === 'sessionLink' && n.notice.action === 'returned'),
+        ).toBe(true),
+      { timeout: 2_000 },
+    );
 
     // Next dispatch with A userStopped -> auto-return blocked with alert
     h.stoppedSessions.add('A');
@@ -664,8 +677,7 @@ describe('SessionLinkService', () => {
     // Reopen A -> deferred Auto-Return fires cleanly with fresh messageId (not skipped despite unaccepted row)
     h.metas.set('A', makeMeta('A', { title: 'Host A', status: 'idle' }));
     closedSvc.onSessionsMetasChanged();
-    await waitMs(50);
-    expect(h.prompts).toHaveLength(1);
+    await vi.waitFor(() => expect(h.prompts).toHaveLength(1), { timeout: 2_000 });
     expect(h.prompts[0]!.userMessageId).not.toBe('sl_ret_preexisting');
     expect(retStore.getRecord('ret-closed-1')?.returnAcceptedAt).toBeTruthy();
 
@@ -724,7 +736,6 @@ describe('SessionLinkService', () => {
   });
 
   it('closes Round 5 invariants: Outbox blocks dispatch, non-ENOENT store error fails closed, ack:dispatch rejects undelivered, cancelled nonce refuses ok:true, unarchive resumes return, and surrogate target ids stay valid', async () => {
-    const waitMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
     const h = makeHarness();
     h.metas.set('A', makeMeta('A', { title: 'Host A' }));
     h.metas.set('B', makeMeta('B', { title: 'Target B' }));
@@ -885,8 +896,7 @@ describe('SessionLinkService', () => {
     });
     expect(cancelledRetry.ok).toBe(false);
     archSvc.onSessionsMetasChanged();
-    await waitMs(40);
-    expect(retPrompts).toHaveLength(1);
+    await vi.waitFor(() => expect(retPrompts).toHaveLength(1), { timeout: 2_000 });
     await archSvc.stop();
   });
 
@@ -1098,8 +1108,7 @@ describe('SessionLinkService', () => {
     // Unarchive A while status stays 'closed' -> must wake deferred Auto-Return immediately!
     h.metas.set('A', makeMeta('A', { title: 'Host A', archived: false, status: 'closed' }));
     compSvc2.onSessionsMetasChanged();
-    await waitMs(40);
-    expect(promptsAfterRestart).toHaveLength(1);
+    await vi.waitFor(() => expect(promptsAfterRestart).toHaveLength(1), { timeout: 2_000 });
     expect(compStore2.getRecord(linkIdComp)?.returnAcceptedAt).toBeTruthy();
     await compSvc2.stop();
 
@@ -1355,9 +1364,8 @@ describe('SessionLinkService', () => {
     for (let w = 0; w < 60 && healStore.getRecord(healAck.linkId!)?.status !== 'completed'; w += 1) {
       await waitMs(25);
     }
-    await waitMs(30);
+    await vi.waitFor(() => expect(selfHealPrompts).toHaveLength(1), { timeout: 5_000 });
     expect(healStore.getRecord(healAck.linkId!)?.status).toBe('completed');
-    expect(selfHealPrompts).toHaveLength(1);
     await healSvc.stop();
 
     // 3) Outbox consumeById flushes synchronously on post-accept consumption (zero 300ms crash replay gap)
@@ -1662,9 +1670,1092 @@ describe('SessionLinkService', () => {
         expect(prompts2).toHaveLength(1);
         expect(prompts2[0]?.sessionId).toBe('A');
       });
+
+      // 3) Read-mode Outbox queue does NOT pre-serialize selections, AND target inline read-link displayText retains marker without duplicating text
+      outboxes.set('A', [{ id: 'q-a-sel' }]);
+      const enqueuedCountBefore = enqueued2.length;
+      const readSelAck = await svc2.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Read with selections',
+        selections: [
+          {
+            id: 'sel-r9',
+            path: '/tmp/a.ts',
+            fileName: 'a.ts',
+            ext: 'ts',
+            startLine: 1,
+            endLine: 3,
+            text: 'const x = 1;',
+          },
+        ],
+        links: [{ id: 'lr_sel', targetSessionId: 'B', mode: 'read', readScope: 'recent_3' }],
+      });
+      expect(readSelAck.ok).toBe(true);
+      expect(readSelAck.queued).toBe(true);
+      expect(enqueued2[enqueuedCountBefore]?.text).toBe('Read with selections');
+      expect(enqueued2[enqueuedCountBefore]?.selections).toHaveLength(1);
+
+      outboxes.set('A', []);
+      outboxes.set('B', []);
+      const inlineDispAck = await svc2.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Check ⟦SL:lr_inline⟧ please ⟦SL:ld_inline⟧',
+        links: [
+          { id: 'lr_inline', targetSessionId: 'A', targetTitle: 'Host A', mode: 'read', readScope: 'recent_3' },
+          { id: 'ld_inline', targetSessionId: 'B', targetTitle: 'Target B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' },
+        ],
+      });
+      expect(inlineDispAck.ok).toBe(true);
+      const lastTargetPrompt = prompts2[prompts2.length - 1]!;
+      expect(lastTargetPrompt.text).toContain('[📖 Host A]');
+      expect(lastTargetPrompt.displayText).toContain('⟦SL:lr_inline⟧');
+      expect(lastTargetPrompt.displayText).not.toContain('⟦SL:ld_inline⟧');
+
+      // 4) Kimi R9 P2-1: Evict completed record BEFORE session deletion via nonce-less fillers; retry must fail rather than replay
+      metas2.set('D', makeMeta('D', { title: 'Evict Target D' }));
+      msgs2.set('D', [{ kind: 'text', id: 'md-1', turnId: 1, text: 'Done D', streaming: false, createdAt: 30 }]);
+      const promptsBeforeD = prompts2.length;
+      const evictAck = await svc2.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Dispatch before eviction',
+        links: [{ id: 'l-d', targetSessionId: 'D', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'evict-before-delete-nonce',
+      });
+      expect(evictAck.ok).toBe(true);
+      expect(prompts2.length).toBe(promptsBeforeD + 1);
+      for (const cb of settles2.get(`sl_cmd_${evictAck.linkId}`) ?? []) {
+        cb({ status: 'done', turnId: 1 });
+      }
+      await vi.waitFor(() => {
+        expect(rawStore2.getRecord(evictAck.linkId!)?.status).toBe('completed');
+      });
+      // Push 205 nonce-less terminal records to evict evictAck's record from the 200-record list while clientNonces retains its key
+      for (let i = 0; i < 205; i += 1) {
+        rawStore2.upsertRecord({
+          linkId: `nonceless_${i}`,
+          sourceSessionId: 'A',
+          sourceTitle: 'Host A',
+          targetSessionId: 'B',
+          targetTitle: 'Target B',
+          mode: 'dispatch',
+          awaitReturn: false,
+          status: 'completed',
+          returnedAt: i + 100,
+          createdAt: i + 100,
+          updatedAt: i + 100,
+          depth: 1,
+          rootSessionId: 'A',
+          via: 'mcp',
+        });
+      }
+      expect(rawStore2.getRecord(evictAck.linkId!)).toBeUndefined();
+      // Now delete D and reload store / retry SAME nonce -> must purge persisted nonce entry and reject (NOT replay stale ok:true)
+      metas2.delete('D');
+      svc2.onSessionDeleted('D');
+      const retryEvictedDeleted = await svc2.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Retry after eviction and delete',
+        links: [{ id: 'l-d', targetSessionId: 'D', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'evict-before-delete-nonce',
+      });
+      expect(retryEvictedDeleted.ok).toBe(false);
+      expect(prompts2.length).toBe(promptsBeforeD + 1);
+
+      // Recreating D with same ID after deletion executes fresh instead of replaying old ACK
+      metas2.set('D', makeMeta('D', { title: 'Recreated D' }));
+      const retryRecreatedD = await svc2.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Fresh dispatch after recreate',
+        links: [{ id: 'l-d', targetSessionId: 'D', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'evict-before-delete-nonce',
+      });
+      expect(retryRecreatedD.ok).toBe(true);
+      expect(prompts2.length).toBe(promptsBeforeD + 2);
+
       await svc2.stop();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('blocks late ACKs on deleted sessions and drops legacy nonces lacking sourceSessionId', async () => {
+    // 1) Deferred prompt deleted target/source before ACK settles must not succeed or poison future retries
+    const deferredDir = mkdtempSync(join(tmpdir(), 'sl-deferred-'));
+    try {
+      const dStore = new SessionLinkStore(() => join(deferredDir, 'links.json'));
+      const dMetas = new Map<string, SessionMeta>([
+        ['A', makeMeta('A', { title: 'Host A' })],
+        ['B', makeMeta('B', { title: 'Target B' })],
+        ['C', makeMeta('C', { title: 'Target C' })],
+        ['S_del', makeMeta('S_del', { title: 'Host Del' })],
+      ]);
+      const dMsgs = new Map<string, UnifiedMessage[]>([
+        ['B', []],
+        ['C', []],
+      ]);
+      const pendingResolvers: Array<(v: PromptDeliveryResult) => void> = [];
+      let deliveredCount = 0;
+
+      const dSvc = new SessionLinkService({
+        sessions: {
+          list: () => [...dMetas.values()],
+          metaOf: (id) => dMetas.get(id),
+          hasSession: (id) => dMetas.has(id),
+          getMessages: (id) => dMsgs.get(id) ?? [],
+          getMessagesAsync: async (id) => dMsgs.get(id) ?? [],
+          isUserStopped: () => false,
+          isSessionBusy: () => false,
+          automatedPromptBlockingStatus: () => null,
+          appendSystemNote: async () => {},
+          prompt: async (): Promise<PromptDeliveryResult> => {
+            deliveredCount += 1;
+            return new Promise<PromptDeliveryResult>((resolve) => {
+              pendingResolvers.push(resolve);
+            });
+          },
+          onCommandSettled: () => () => {},
+        },
+        settings: {
+          get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS }),
+          getSettings: () => ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS } } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store: dStore,
+        notify: { onStateChanged: () => {} },
+      });
+
+      // Delete target B mid-flight before prompt resolves
+      const pTargetDel = dSvc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Deferred to deleted B',
+        links: [{ id: 'ld1', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'def-target-del',
+      });
+      await vi.waitFor(() => {
+        expect(pendingResolvers).toHaveLength(1);
+      });
+      dMetas.delete('B');
+      dSvc.onSessionDeleted('B');
+      pendingResolvers[0]!({ delivered: true });
+      const ackTargetDel = await pTargetDel;
+      expect(ackTargetDel.ok).toBe(false);
+
+      // Retrying while B is gone stays failed without invoking prompt
+      const retryWhileGone = await dSvc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Retry while B gone',
+        links: [{ id: 'ld1', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'def-target-del',
+      });
+      expect(retryWhileGone.ok).toBe(false);
+      expect(deliveredCount).toBe(1);
+
+      // Recreating B executes fresh (no stale cached ok:true ACK)
+      dMetas.set('B', makeMeta('B', { title: 'Recreated B' }));
+      const pTargetRecreated = dSvc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Fresh after B recreate',
+        links: [{ id: 'ld1', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'def-target-del',
+      });
+      await vi.waitFor(() => {
+        expect(pendingResolvers).toHaveLength(2);
+      });
+      pendingResolvers[1]!({ delivered: true });
+      const ackTargetRecreated = await pTargetRecreated;
+      expect(ackTargetRecreated.ok).toBe(true);
+      expect(deliveredCount).toBe(2);
+
+      // Delete source S_del mid-flight before prompt resolves
+      const pSourceDel = dSvc.submitFromUi({
+        hostSessionId: 'S_del',
+        text: 'Deferred from deleted source',
+        links: [{ id: 'ld2', targetSessionId: 'C', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'def-source-del',
+      });
+      await vi.waitFor(() => {
+        expect(pendingResolvers).toHaveLength(3);
+      });
+      dMetas.delete('S_del');
+      dSvc.onSessionDeleted('S_del');
+      pendingResolvers[2]!({ delivered: true });
+      const ackSourceDel = await pSourceDel;
+      expect(ackSourceDel.ok).toBe(false);
+
+      // Direct resolved nonceCache bypass check when target disappears before deletion signal arrives
+      const pCacheHit = dSvc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Cache check C',
+        links: [{ id: 'ld3', targetSessionId: 'C', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'cached-c-nonce',
+      });
+      await vi.waitFor(() => {
+        expect(pendingResolvers).toHaveLength(4);
+      });
+      pendingResolvers[3]!({ delivered: true });
+      expect((await pCacheHit).ok).toBe(true);
+
+      dMetas.delete('C');
+      const retryMissingTargetCached = await dSvc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Cache check C gone',
+        links: [{ id: 'ld3', targetSessionId: 'C', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'cached-c-nonce',
+      });
+      expect(retryMissingTargetCached.ok).toBe(false);
+      await dSvc.stop();
+
+      // 2) Legacy pre-R9 clientNonces entry missing sourceSessionId is dropped fail-closed on store load
+      const legacyDir = mkdtempSync(join(tmpdir(), 'sl-legacy-nonce-'));
+      try {
+        const legacyFile = join(legacyDir, 'links.json');
+        const metasL = new Map<string, SessionMeta>([
+          ['Src', makeMeta('Src', { title: 'Src' })],
+          ['Dst', makeMeta('Dst', { title: 'Dst' })],
+        ]);
+        let promptL = 0;
+        const mkSvc = () => {
+          const st = new SessionLinkStore(() => legacyFile);
+          const sv = new SessionLinkService({
+            sessions: {
+              list: () => [...metasL.values()],
+              metaOf: (id) => metasL.get(id),
+              hasSession: (id) => metasL.has(id),
+              getMessages: () => [],
+              getMessagesAsync: async () => [],
+              isUserStopped: () => false,
+              isSessionBusy: () => false,
+              automatedPromptBlockingStatus: () => null,
+              appendSystemNote: async () => {},
+              prompt: async () => {
+                promptL += 1;
+                return { delivered: true };
+              },
+              onCommandSettled: () => () => {},
+            },
+            settings: {
+              get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS }),
+              getSettings: () => ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS } } as unknown as AppSettings),
+              getLanguage: () => 'en',
+            },
+            store: st,
+            notify: { onStateChanged: () => {} },
+          });
+          return { st, sv };
+        };
+
+        const run1 = mkSvc();
+        const firstAck = await run1.sv.submitFromUi({
+          hostSessionId: 'Src',
+          text: 'Initial run',
+          links: [{ id: 'l_leg', targetSessionId: 'Dst', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+          clientNonce: 'legacy-strip-nonce',
+        });
+        expect(firstAck.ok).toBe(true);
+        expect(promptL).toBe(1);
+        await run1.sv.stop();
+
+        // Corrupt persisted file to mimic pre-R9 legacy state: strip sourceSessionId/targetSessionId and clear records
+        const raw = JSON.parse(readFileSync(legacyFile, 'utf8')) as {
+          records: unknown[];
+          clientNonces: Record<string, Record<string, unknown>>;
+        };
+        raw.records = [];
+        for (const key of Object.keys(raw.clientNonces)) {
+          delete raw.clientNonces[key]!.sourceSessionId;
+          delete raw.clientNonces[key]!.targetSessionId;
+        }
+        writeFileSync(legacyFile, JSON.stringify(raw));
+
+        // Reload -> legacy source-less nonces are discarded, so deleting/recreating Src never replays stale ACK
+        const run2 = mkSvc();
+        const secondAck = await run2.sv.submitFromUi({
+          hostSessionId: 'Src',
+          text: 'Retry after reload',
+          links: [{ id: 'l_leg', targetSessionId: 'Dst', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+          clientNonce: 'legacy-strip-nonce',
+        });
+        expect(secondAck.ok).toBe(true);
+        expect(promptL).toBe(2);
+        await run2.sv.stop();
+      } finally {
+        rmSync(legacyDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(deferredDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents premature ok:true and mid-flight abort bypass on concurrent same-nonce submitFromUi retries', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sl-concurrent-nonce-'));
+    try {
+      const metas = new Map<string, SessionMeta>([
+        ['A', makeMeta('A', { title: 'Source A' })],
+        ['B', makeMeta('B', { title: 'Target B' })],
+      ]);
+      const store = new SessionLinkStore(() => join(dir, 'links.json'));
+      let promptCalls = 0;
+      let resolvePrompt!: (r: PromptDeliveryResult) => void;
+      let nextPromptPromise: (() => Promise<PromptDeliveryResult>) | null = null;
+      const svc = new SessionLinkService({
+        sessions: {
+          list: () => [...metas.values()],
+          metaOf: (id) => metas.get(id),
+          hasSession: (id) => metas.has(id),
+          getMessages: () => [],
+          getMessagesAsync: async () => [],
+          isUserStopped: () => false,
+          isSessionBusy: () => false,
+          automatedPromptBlockingStatus: () => null,
+          appendSystemNote: async () => {},
+          prompt: async () => {
+            promptCalls += 1;
+            if (nextPromptPromise) return nextPromptPromise();
+            return { delivered: true };
+          },
+          onCommandSettled: () => () => {},
+        },
+        settings: {
+          get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS }),
+          getSettings: () => ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS } } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store,
+        notify: { onStateChanged: () => {} },
+      });
+
+      // 1) Request 1 suspends inside prompt() AFTER upsertRecord + flushOrThrow; Request 2 arrives concurrently with same nonce;
+      //    when Request 1 fails delivery, Request 2 MUST NOT receive premature ok:true from pre-flush existingRec.
+      nextPromptPromise = () =>
+        new Promise<PromptDeliveryResult>((resolve) => {
+          resolvePrompt = resolve;
+        });
+      const req1 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Concurrent fail',
+        links: [{ id: 'l_c1', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'concurrent-fail-nonce',
+      });
+      await vi.waitFor(() => {
+        expect(promptCalls).toBe(1);
+      });
+      const req2 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Concurrent fail',
+        links: [{ id: 'l_c1', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'concurrent-fail-nonce',
+      });
+      resolvePrompt({ delivered: false, reason: 'aborted' });
+      const [ack1, ack2] = await Promise.all([req1, req2]);
+      expect(promptCalls).toBe(1);
+      expect(ack1.ok).toBe(false);
+      expect(ack2.ok).toBe(false);
+
+      // 2) Request 1 suspends inside prompt(); target B is deleted mid-flight before prompt resolves { delivered: true }.
+      //    Concurrent Request 2 shares guardedSubmit and BOTH must receive ok:false (never bypassing hasMidFlightDispatchAborted).
+      nextPromptPromise = () =>
+        new Promise<PromptDeliveryResult>((resolve) => {
+          resolvePrompt = resolve;
+        });
+      const delReq1 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Concurrent delete',
+        links: [{ id: 'l_c2', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'concurrent-del-nonce',
+      });
+      await vi.waitFor(
+        () => {
+          expect(promptCalls).toBe(2);
+        },
+        { timeout: 5_000 },
+      );
+      const delReq2 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Concurrent delete',
+        links: [{ id: 'l_c2', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'concurrent-del-nonce',
+      });
+      metas.delete('B');
+      await svc.onSessionDeleted('B');
+      resolvePrompt({ delivered: true });
+      const [delAck1, delAck2] = await Promise.all([delReq1, delReq2]);
+      expect(promptCalls).toBe(2);
+      expect(delAck1.ok).toBe(false);
+      expect(delAck2.ok).toBe(false);
+
+      // 3) Re-create B: concurrent same-nonce retries when Request 1 succeeds share the single dispatch and both return ok:true.
+      metas.set('B', makeMeta('B', { title: 'Target B' }));
+      nextPromptPromise = () =>
+        new Promise<PromptDeliveryResult>((resolve) => {
+          resolvePrompt = resolve;
+        });
+      const okReq1 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Concurrent ok',
+        links: [{ id: 'l_c3', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'concurrent-ok-nonce',
+      });
+      await vi.waitFor(() => {
+        expect(promptCalls).toBe(3);
+      });
+      const okReq2 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Concurrent ok',
+        links: [{ id: 'l_c3', targetSessionId: 'B', mode: 'dispatch', awaitReturn: false, readScope: 'recent_3' }],
+        clientNonce: 'concurrent-ok-nonce',
+      });
+      resolvePrompt({ delivered: true });
+      const [okAck1, okAck2] = await Promise.all([okReq1, okReq2]);
+      expect(promptCalls).toBe(3);
+      expect(okAck1.ok).toBe(true);
+      expect(okAck2.ok).toBe(true);
+      expect(okAck2.linkId).toBe(okAck1.linkId);
+
+      // 4) Closing source A mid-flight (onSessionClosed, NOT delete) must NOT rewrite an accepted dispatch to ok:false or trigger duplicate dispatch on retry
+      nextPromptPromise = () =>
+        new Promise<PromptDeliveryResult>((resolve) => {
+          resolvePrompt = resolve;
+        });
+      const closeReq1 = svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Close A mid-flight',
+        links: [{ id: 'l_close', targetSessionId: 'B', mode: 'dispatch', awaitReturn: true, readScope: 'recent_3' }],
+        clientNonce: 'close-mid-flight-nonce',
+      });
+      await vi.waitFor(() => {
+        expect(promptCalls).toBe(4);
+      });
+      svc.onSessionClosed('A');
+      resolvePrompt({ delivered: true });
+      const closeAck1 = await closeReq1;
+      expect(closeAck1.ok).toBe(true);
+      expect(closeAck1.linkId).toBeTruthy();
+
+      // Reopen A and retry with same nonce -> replays existing ack without calling prompt() a second time
+      svc.onSessionActivated('A');
+      const closeAckRetry = await svc.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Close A mid-flight',
+        links: [{ id: 'l_close', targetSessionId: 'B', mode: 'dispatch', awaitReturn: true, readScope: 'recent_3' }],
+        clientNonce: 'close-mid-flight-nonce',
+      });
+      expect(closeAckRetry.ok).toBe(true);
+      expect(closeAckRetry.linkId).toBe(closeAck1.linkId);
+      expect(promptCalls).toBe(4);
+
+      await svc.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('generates userMessageId and forwards ack=dispatch on idle read-only submitFromUi', async () => {
+    const h = makeHarness();
+    activeCleanup = h.cleanup;
+    h.metas.set('A', makeMeta('A', { title: 'Host A' }));
+    h.metas.set('B', makeMeta('B', { title: 'Reader B' }));
+    h.messages.set('B', [{ kind: 'text', id: 'rb1', turnId: 1, text: 'Reader slice', streaming: false, createdAt: 10 }]);
+
+    const ack = await h.service.submitFromUi({
+      hostSessionId: 'A',
+      text: 'Summarize ⟦SL:lr_idle⟧',
+      links: [{ id: 'lr_idle', targetSessionId: 'B', targetTitle: 'Reader B', mode: 'read', readScope: 'recent_3' }],
+    });
+    expect(ack).toEqual({ ok: true, mode: 'read' });
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0]!.sessionId).toBe('A');
+    expect(h.prompts[0]!.userMessageId).toMatch(/^sl_rd_/);
+    expect(h.prompts[0]!.ack).toBe('dispatch');
+  });
+
+  it('Audit fixes B1-B4/B6/B8/B9: outbox cancel/delete cleanup, post-restart causality remove, store rollback serialization, completion retry dedup, autoReturn concurrency lock, 350-char budget, and pre-init deletion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sl-audit-b-'));
+    try {
+      // B1 & B2: Real OutboxStore + CommandCausalityTracker + SessionQueueCoordinator + SessionLinkService
+      const outbox = new OutboxStore({ filePath: join(dir, 'outbox.json'), debounceMs: 50 });
+      const causality = new CommandCausalityTracker();
+      const metas = new Map<string, SessionMeta>([
+        ['A', makeMeta('A', { title: 'Host A' })],
+        ['B', makeMeta('B', { title: 'Target B', status: 'running' })],
+      ]);
+      const msgs = new Map<string, UnifiedMessage[]>();
+      const queueHost: QueueCoordinatorHost = {
+        sessions: new Map([
+          [
+            'B',
+            {
+              meta: metas.get('B')!,
+              adapter: undefined,
+              adapterEpoch: 0,
+              adapterLastUsedAt: 0,
+              bgAlive: 0,
+              bgPending: 0,
+            } as never,
+          ],
+        ]),
+        outbox,
+        commandCausality: causality,
+        isDispatching: () => false,
+        isUndoing: () => false,
+        isClosing: () => false,
+        worktreeOpBlocking: () => false,
+        hasActiveTurnRetry: () => false,
+        isShuttingDown: () => false,
+        prompt: async () => ({ delivered: true }),
+        steer: async () => false,
+        cancelSteer: async () => 'unknown',
+        setGoal: async () => {},
+        newId: () => 'gen-q',
+      };
+      const coord = new SessionQueueCoordinator(queueHost);
+      const makePort = (c: CommandCausalityTracker, q: SessionQueueCoordinator): SessionLinkSessionPort => ({
+        list: () => [...metas.values()],
+        metaOf: (id) => metas.get(id),
+        hasSession: (id) => metas.has(id),
+        getMessages: (id) => msgs.get(id) ?? [],
+        getMessagesAsync: async (id) => msgs.get(id) ?? [],
+        isSessionBusy: (id) => metas.get(id)?.status === 'running',
+        outboxList: (id) => q.getQueue(id),
+        outboxRemove: (id, itemId) => Boolean(q.remove(id, itemId).removed),
+        appendSystemNote: async () => {},
+        prompt: async () => ({ delivered: true }),
+        enqueuePrompt: async (inp) => {
+          q.enqueue({
+            sessionId: inp.sessionId,
+            id: inp.clientId,
+            clientId: inp.clientId,
+            text: inp.text,
+            displayText: inp.displayText,
+            attachments: inp.attachments,
+            selections: inp.selections,
+            sessionLinks: inp.sessionLinks,
+            sessionLink: inp.sessionLink,
+            source: inp.source,
+            commandId: inp.commandId,
+          });
+          outbox.flushSync();
+        },
+        onCommandSettled: (cmdId, cb) =>
+          c.onSettled(cmdId, (s) => cb({ status: s.reason === 'completed' ? 'done' : 'cancelled', error: s.error })),
+      });
+
+      const storeFile = join(dir, 'sl-b1.json');
+      const store1 = new SessionLinkStore(() => storeFile);
+      const svc1 = new SessionLinkService({
+        sessions: makePort(causality, coord),
+        settings: {
+          get: () => DEFAULT_SESSION_LINK_SETTINGS,
+          getSettings: () => ({ sessionLink: DEFAULT_SESSION_LINK_SETTINGS } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store: store1,
+        notify: { onStateChanged: () => {} },
+      });
+      await svc1.init();
+
+      // B1a: cancelLink on pending dispatch removes queued entry from target Outbox
+      const ackCancel = await svc1.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Pending to cancel',
+        links: [{ id: 'l_b1a', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3' }],
+      });
+      expect(ackCancel.ok).toBe(true);
+      expect(outbox.get('B')).toHaveLength(1);
+      expect(await svc1.cancelLink(ackCancel.linkId!)).toBe(true);
+      expect(outbox.get('B')).toHaveLength(0);
+
+      // B1b: onSessionDeleted of Host A removes Host A's pending dispatch from Target B's Outbox
+      const ackDel = await svc1.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Pending to delete host',
+        links: [{ id: 'l_b1b', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3' }],
+      });
+      expect(ackDel.ok).toBe(true);
+      expect(outbox.get('B')).toHaveLength(1);
+      svc1.onSessionDeleted('A');
+      expect(outbox.get('B')).toHaveLength(0);
+      expect(store1.getRecord(ackDel.linkId!)?.status).toBe('cancelled');
+      metas.set('A', makeMeta('A', { title: 'Host A' }));
+
+      // B2: Restart with persisted pending link in Outbox -> queue remove settles CommandCausalityTracker
+      const ackRestart = await svc1.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Survives restart',
+        links: [{ id: 'l_b2', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3', awaitReturn: true }],
+      });
+      expect(ackRestart.ok).toBe(true);
+      expect(outbox.get('B')).toHaveLength(1);
+      await svc1.stop();
+
+      const outbox2 = new OutboxStore({ filePath: join(dir, 'outbox.json'), debounceMs: 50 });
+      const causality2 = new CommandCausalityTracker();
+      const coord2 = new SessionQueueCoordinator({ ...queueHost, outbox: outbox2, commandCausality: causality2 });
+      const store2 = new SessionLinkStore(() => storeFile);
+      const svc2 = new SessionLinkService({
+        sessions: makePort(causality2, coord2),
+        settings: {
+          get: () => DEFAULT_SESSION_LINK_SETTINGS,
+          getSettings: () => ({ sessionLink: DEFAULT_SESSION_LINK_SETTINGS } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store: store2,
+        notify: { onStateChanged: () => {} },
+      });
+      await svc2.init();
+      expect(store2.getRecord(ackRestart.linkId!)?.status).toBe('pending');
+      const queuedId = outbox2.get('B')[0]!.id;
+      await coord2.removeRemoteQueued('B', queuedId);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(store2.getRecord(ackRestart.linkId!)?.status).toBe('cancelled');
+      await svc2.stop();
+
+      // B3: SessionLinkStore.persistRecordOrRollback prevents resurrection on concurrent write after W1 failure
+      const s3File = join(dir, 'sl-b3.json');
+      const store3 = new SessionLinkStore(() => s3File);
+      await store3.ensureLoaded();
+      const baseRec = {
+        sourceSessionId: 'A',
+        sourceTitle: 'A',
+        targetSessionId: 'B',
+        targetTitle: 'B',
+        mode: 'dispatch' as const,
+        awaitReturn: false,
+        status: 'running' as const,
+        createdAt: 1,
+        updatedAt: 1,
+        depth: 1,
+        rootSessionId: 'A',
+        via: 'ui' as const,
+      };
+      const flushSpy3 = vi.spyOn(store3, 'flushOrThrow').mockRejectedValueOnce(new Error('transient EIO'));
+      const pFail = store3.persistRecordOrRollback({ ...baseRec, linkId: 'lnk_rollback' });
+      const pKeep = store3.persistRecordOrRollback({ ...baseRec, linkId: 'lnk_keep' });
+      await expect(pFail).rejects.toThrow('transient EIO');
+      await expect(pKeep).resolves.toBeUndefined();
+      flushSpy3.mockRestore();
+      const coldStore3 = new SessionLinkStore(() => s3File);
+      await coldStore3.ensureLoaded();
+      expect(coldStore3.getRecord('lnk_rollback')).toBeUndefined();
+      expect(coldStore3.getRecord('lnk_keep')).toBeDefined();
+
+      // B4: onSessionsMetasChanged must NOT bypass completion retry backoff or fire concurrent settlements
+      let b4Reads = 0;
+      let releaseFirstRead!: (msgs: UnifiedMessage[]) => void;
+      const b4Settlers = new Map<string, Array<(s: CommandSettlementView) => void>>();
+      const store4 = new SessionLinkStore(() => join(dir, 'sl-b4.json'));
+      const svc4 = new SessionLinkService({
+        sessions: {
+          list: () => [...metas.values()],
+          metaOf: (id) => metas.get(id),
+          hasSession: (id) => metas.has(id),
+          getMessages: () => [],
+          getMessagesAsync: async () => {
+            b4Reads += 1;
+            if (b4Reads === 1) throw new Error('temporary read fail');
+            return new Promise((resolve) => {
+              releaseFirstRead = resolve;
+            });
+          },
+          isSessionBusy: () => false,
+          appendSystemNote: async () => {},
+          prompt: async () => ({ delivered: true }),
+          onCommandSettled: (cmdId, cb) => {
+            const arr = b4Settlers.get(cmdId) ?? [];
+            arr.push(cb);
+            b4Settlers.set(cmdId, arr);
+            return () => {};
+          },
+        },
+        settings: {
+          get: () => DEFAULT_SESSION_LINK_SETTINGS,
+          getSettings: () => ({ sessionLink: DEFAULT_SESSION_LINK_SETTINGS } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store: store4,
+        notify: { onStateChanged: () => {} },
+        completionRetryBaseMs: 80,
+      });
+      await svc4.init();
+      metas.set('B', makeMeta('B', { title: 'Target B', status: 'idle' }));
+      const ackB4 = await svc4.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Retry dedup',
+        links: [{ id: 'l_b4', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3' }],
+      });
+      expect(ackB4.ok).toBe(true);
+      for (const cb of b4Settlers.get(`sl_cmd_${ackB4.linkId}`) ?? []) cb({ status: 'done', turnId: 1 });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(b4Reads).toBe(1);
+      // Repeated metadata ticks while backoff timer is armed must NOT trigger extra reads
+      svc4.onSessionsMetasChanged();
+      svc4.onSessionsMetasChanged();
+      svc4.onSessionActivated('B');
+      await new Promise((r) => setTimeout(r, 15));
+      expect(b4Reads).toBe(1);
+      // Wait for scheduled retry -> enters 2nd read and blocks on promise; extra ticks must NOT run concurrently
+      await new Promise((r) => setTimeout(r, 90));
+      expect(b4Reads).toBe(2);
+      svc4.onSessionsMetasChanged();
+      releaseFirstRead([{ kind: 'text', id: 'm_b4', turnId: 1, text: 'Done B4', streaming: false, createdAt: 2 }]);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(b4Reads).toBe(2);
+      expect(store4.getRecord(ackB4.linkId!)?.status).toBe('completed');
+      await svc4.stop();
+
+      // B6: flushAutoReturn concurrency lock avoids double prompt while getMessagesAsync is pending
+      let retPromptCalls = 0;
+      let srcReadCalls = 0;
+      let releaseSrcRead!: (m: UnifiedMessage[]) => void;
+      const store6 = new SessionLinkStore(() => join(dir, 'sl-b6.json'));
+      await store6.ensureLoaded();
+      const b6Settlers = new Map<string, Array<(s: CommandSettlementView) => void>>();
+      const svc6 = new SessionLinkService({
+        sessions: {
+          list: () => [...metas.values()],
+          metaOf: (id) => metas.get(id),
+          hasSession: (id) => metas.has(id),
+          getMessages: () => [],
+          getMessagesAsync: (id) => {
+            if (id !== 'A') {
+              return Promise.resolve([{ kind: 'text', id: 'm_b6', turnId: 1, text: 'Worker reply', streaming: false, createdAt: 2 }]);
+            }
+            srcReadCalls += 1;
+            if (srcReadCalls === 1) {
+              return new Promise((resolve) => {
+                releaseSrcRead = resolve;
+              });
+            }
+            return Promise.resolve([]);
+          },
+          isSessionBusy: () => false,
+          appendSystemNote: async () => {},
+          prompt: async (inp) => {
+            if (inp.origin === 'auto') retPromptCalls += 1;
+            return { delivered: true };
+          },
+          onCommandSettled: (cmdId, cb) => {
+            const arr = b6Settlers.get(cmdId) ?? [];
+            arr.push(cb);
+            b6Settlers.set(cmdId, arr);
+            return () => {};
+          },
+        },
+        settings: {
+          get: () => DEFAULT_SESSION_LINK_SETTINGS,
+          getSettings: () => ({ sessionLink: DEFAULT_SESSION_LINK_SETTINGS } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store: store6,
+        notify: { onStateChanged: () => {} },
+        returnDebounceMs: 5,
+      });
+      await svc6.init();
+      const ack6a = await svc6.submitFromUi({
+        hostSessionId: 'A',
+        text: 'First auto-return',
+        links: [{ id: 'l_6a', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3', awaitReturn: true }],
+      });
+      for (const cb of b6Settlers.get(`sl_cmd_${ack6a.linkId}`) ?? []) cb({ status: 'done', turnId: 1 });
+      await vi.waitFor(() => expect(srcReadCalls).toBe(1), { timeout: 5_000 });
+      // Second link completes while flushAutoReturn for A is awaiting getMessagesAsync('A')
+      const ack6b = await svc6.submitFromUi({
+        hostSessionId: 'A',
+        text: 'Second auto-return',
+        links: [{ id: 'l_6b', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3', awaitReturn: true }],
+      });
+      for (const cb of b6Settlers.get(`sl_cmd_${ack6b.linkId}`) ?? []) cb({ status: 'done', turnId: 2 });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(srcReadCalls).toBe(1);
+      releaseSrcRead([]);
+      await vi.waitFor(() => expect(retPromptCalls).toBe(2), { timeout: 5_000 });
+      await svc6.stop();
+
+      // B8: parseMcpSessionDispatchArgs dedups before 6-cap & buildReferencedSessionsEnvelope honors 350..449 budget
+      const parsed = parseMcpSessionDispatchArgs(
+        {
+          target_session_id: 'B',
+          prompt: 'go',
+          read_session_ids: ['s1', ' s1 ', 's2', 's3', 's4', 's5', 's6', 's7'],
+        },
+        'recent_3',
+        false,
+      );
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.readLinks.map((l) => l.targetSessionId)).toEqual(['s1', 's2', 's3', 's4', 's5', 's6']);
+      }
+      const envLow = buildReferencedSessionsEnvelope({
+        items: [
+          {
+            link: { id: 'l_low', targetSessionId: 'B', mode: 'read', readScope: 'last_turn' },
+            meta: metas.get('B')!,
+            messages: [{ kind: 'user', id: 'u', turnId: 1, text: 'Hi', createdAt: 1 }],
+          },
+        ],
+        hostWorkspaceKey: 'dir:/repo/main',
+        includeMcpReadHint: false,
+        totalBudget: 400,
+      });
+      expect(envLow.includedCount).toBe(1);
+      expect(envLow.text).toContain('<referenced_session ');
+
+      // B9: onSessionDeleted arriving before init() finishes ensureLoaded() still cancels persisted records
+      const b9File = join(dir, 'sl-b9.json');
+      writeFileSync(
+        b9File,
+        JSON.stringify({
+          version: 1,
+          records: [{ ...baseRec, linkId: 'lnk_pre_del', sourceSessionId: 'A_PRE_DEL', status: 'running' }],
+          alerts: [],
+        }),
+      );
+      const store9 = new SessionLinkStore(() => b9File);
+      const origEnsure = store9.ensureLoaded.bind(store9);
+      let releaseEnsure!: () => void;
+      vi.spyOn(store9, 'ensureLoaded').mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseEnsure = () => {
+              void origEnsure().then(resolve);
+            };
+          }),
+      );
+      const svc9 = new SessionLinkService({
+        sessions: makePort(causality, coord),
+        settings: {
+          get: () => DEFAULT_SESSION_LINK_SETTINGS,
+          getSettings: () => ({ sessionLink: DEFAULT_SESSION_LINK_SETTINGS } as unknown as AppSettings),
+          getLanguage: () => 'en',
+        },
+        store: store9,
+        notify: { onStateChanged: () => {} },
+      });
+      const initPromise = svc9.init();
+      svc9.onSessionDeleted('A_PRE_DEL');
+      releaseEnsure();
+      await initPromise;
+      expect(store9.getRecord('lnk_pre_del')?.status).toBe('cancelled');
+      expect(store9.getRecord('lnk_pre_del')?.cancelReason).toBe('session_deleted');
+      await svc9.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('captures pre-audit source context in shared budget, blocks bare empty dispatch, keeps self locked, and preserves multiline returned summary', async () => {
+    const h = makeHarness({ defaultDispatchIncludeSourceContext: false, defaultDispatchSourceScope: 'last_turn' });
+    activeCleanup = h.cleanup;
+    h.metas.set('A', makeMeta('A', { title: 'Host A', cwd: '/repo/a' }));
+    h.metas.set('B', makeMeta('B', { title: 'Worker B', cwd: '/repo/b' }));
+    h.metas.set('C', makeMeta('C', { title: 'Ref C', cwd: '/repo/a' }));
+    h.messages.set('A', [
+      { kind: 'user', id: 'ua_1', turnId: 1, text: 'First turn on /repo/a/secret.ts', createdAt: 100 },
+      { kind: 'text', id: 'ta_1', turnId: 1, text: 'Found auth issue in /repo/a/secret.ts', streaming: false, createdAt: 110 },
+    ]);
+    h.messages.set('C', [
+      { kind: 'user', id: 'uc_1', turnId: 1, text: 'Spec', createdAt: 100 },
+      { kind: 'text', id: 'tc_1', turnId: 1, text: 'Spec details', streaming: false, createdAt: 110 },
+    ]);
+    await h.service.init();
+
+    // 1) self target read outline still throws while dedicated getSourceOutline succeeds
+    await expect(h.service.getOutline({ hostSessionId: 'A', targetSessionId: 'A' })).rejects.toThrow(/self/);
+    const srcOutline = await h.service.getSourceOutline({ hostSessionId: 'A' });
+    expect(srcOutline.turns.map((t) => t.id)).toEqual(['ua_1']);
+
+    // 2) bare empty dispatch without includeSourceContext/read/attachments/selections fails closed
+    const bareEmpty = await h.service.submitFromUi({
+      hostSessionId: 'A',
+      text: '   ',
+      links: [{ id: 'd_empty', targetSessionId: 'B', mode: 'dispatch', readScope: 'last_turn' }],
+    });
+    expect(bareEmpty.ok).toBe(false);
+    expect(h.prompts).toHaveLength(0);
+
+    // 3) empty dispatch WITH includeSourceContext + read link captures A pre-audit, redacts cross-ws for B, reserves budget, and preserves multiline summary
+    const withSrcAck = await h.service.submitFromUi({
+      hostSessionId: 'A',
+      text: '',
+      links: [
+        { id: 'r_c', targetSessionId: 'C', targetTitle: 'Ref C', mode: 'read', readScope: 'last_turn' },
+        {
+          id: 'd_src',
+          targetSessionId: 'B',
+          targetTitle: 'Worker B',
+          mode: 'dispatch',
+          readScope: 'turns',
+          turnIds: ['ua_1'],
+          turnIndices: [0],
+          includeSourceContext: true,
+          awaitReturn: true,
+        },
+      ],
+    });
+    expect(withSrcAck.ok).toBe(true);
+    expect(h.prompts).toHaveLength(1);
+    const p0 = h.prompts[0]!;
+    expect(p0.dispatchContext).toContain('<dispatch_source_context ');
+    expect(p0.dispatchContext).toContain('cross_workspace="true"');
+    expect(p0.dispatchContext).toContain('Found auth issue');
+    expect(p0.dispatchContext).not.toContain('已派给');
+    expect(p0.sessionLink?.dispatchReadBudget).toBeLessThan(40_000);
+
+    const dispNote = h.notes
+      .get('A')
+      ?.find((n): n is Extract<UnifiedMessage, { kind: 'system' }> => n.kind === 'system' && n.notice?.type === 'sessionLink' && n.notice.action === 'dispatched');
+    expect(dispNote?.notice?.type === 'sessionLink' ? dispNote.notice.sourceContextScope : undefined).toBe('turns');
+    expect(dispNote?.notice?.type === 'sessionLink' ? dispNote.notice.sourceContextTurnCount : undefined).toBe(1);
+
+    // 4) multiline returned summary >300 chars is preserved up to 4000 chars on returned audit notice
+    const multilineSummary = `Line 1: summary start\n\n${'Detail item\n'.repeat(35)}End line.`;
+    h.messages.set('B', [
+      { kind: 'user', id: withSrcAck.targetMessageId!, turnId: 1, text: p0.text, createdAt: 200 },
+      { kind: 'text', id: 'tb_1', turnId: 1, text: multilineSummary, streaming: false, createdAt: 210 },
+    ]);
+    h.settleCommand(`sl_cmd_${withSrcAck.linkId}`, { status: 'done', turnId: 1 });
+    await vi.waitFor(() => {
+      const retNote = h.notes
+        .get('A')
+        ?.find((n): n is Extract<UnifiedMessage, { kind: 'system' }> => n.kind === 'system' && n.notice?.type === 'sessionLink' && n.notice.action === 'returned');
+      const sum = retNote?.notice?.type === 'sessionLink' ? retNote.notice.summary : undefined;
+      expect(sum).toContain('\n');
+      expect(sum?.length).toBeGreaterThan(350);
+    });
+  });
+
+  it('hardens error_hold deferral, cancel races, empty/failed sourceContext, summary priority/condensation, and entity-safe XML batching', async () => {
+    const h = makeHarness();
+    activeCleanup = h.cleanup;
+    await h.service.init();
+
+    h.metas.set('A', makeMeta('A', { title: 'Host A' }));
+    h.metas.set('B', makeMeta('B', { title: 'Worker B' }));
+    h.messages.set('A', [{ kind: 'user', id: 'ua_1', turnId: 1, text: 'Origin Q', createdAt: 10 }]);
+    h.messages.set('B', []);
+
+    // 1) error_hold defers return into deferredReturnSources, dedupes error_hold alert, ignores premature wake while still held, and delivers once cleared
+    const holdAck = await h.service.submitFromUi({
+      hostSessionId: 'A',
+      text: 'Do step 1',
+      links: [{ id: 'l_hold', targetSessionId: 'B', mode: 'dispatch', readScope: 'recent_3', awaitReturn: true }],
+    });
+    expect(holdAck.ok).toBe(true);
+    h.errorHeldSessions.add('A');
+    const tailConclusion = 'FINAL_CRITICAL_CONCLUSION_END';
+    const planDocText = 'PLAN_DOC_PROLOGUE_' + 'P'.repeat(4_500);
+    h.messages.set('B', [
+      { kind: 'user', id: holdAck.targetMessageId!, turnId: 1, text: 'Do step 1', createdAt: 20 },
+      { kind: 'text', id: 'tb_plan', turnId: 1, text: planDocText, planDoc: true, streaming: false, createdAt: 21 },
+      {
+        kind: 'text',
+        id: 'tb_ans',
+        turnId: 1,
+        text: `Head section\n\n${'Middle detail line. '.repeat(300)}\n\n${tailConclusion}`,
+        streaming: false,
+        createdAt: 22,
+      },
+    ]);
+    h.settleCommand(`sl_cmd_${holdAck.linkId}`, { status: 'done', turnId: 1 });
+    await vi.waitFor(
+      () => {
+        expect(h.service.getState().alerts.filter((a) => a.reason === 'error_hold')).toHaveLength(1);
+      },
+      { timeout: 5_000 },
+    );
+    expect(h.prompts).toHaveLength(1); // Only dispatch to B so far, no auto-return yet
+
+    // Activation while errorHold is STILL active must not spam duplicate alerts or flush
+    h.service.onSessionActivated('A');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(h.service.getState().alerts.filter((a) => a.reason === 'error_hold')).toHaveLength(1);
+    expect(h.prompts).toHaveLength(1);
+
+    // Clear errorHold and wake session A -> auto-return delivers with preserved tail conclusion & summaryTruncated notice
+    h.errorHeldSessions.delete('A');
+    h.service.onSessionActivated('A');
+    await vi.waitFor(() => {
+      expect(h.prompts.filter((p) => p.sessionId === 'A')).toHaveLength(1);
+    });
+    const retPrompt = h.prompts.find((p) => p.sessionId === 'A')!;
+    expect(retPrompt.text).toContain(tailConclusion);
+    expect(retPrompt.text).not.toContain('PLAN_DOC_PROLOGUE_');
+    expect(retPrompt.text).toContain('…[truncated ');
+    const retNote = h.notes
+      .get('A')
+      ?.find((n): n is Extract<UnifiedMessage, { kind: 'system' }> => n.kind === 'system' && n.notice?.type === 'sessionLink' && n.notice.action === 'returned');
+    expect(retNote?.notice?.type === 'sessionLink' ? retNote.notice.summaryTruncated : undefined).toBe(true);
+
+    // 2) Cancel race during second dispatch flushOrThrow (after persistRecordOrRollback releases write lock) aborts cleanly before prompt attachment
+    let resolveFlush: (() => void) | undefined;
+    let flushSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const origPersist = h.store.persistRecordOrRollback.bind(h.store);
+    const origFlush = h.store.flushOrThrow.bind(h.store);
+    const persistSpy = vi.spyOn(h.store, 'persistRecordOrRollback').mockImplementationOnce(async (rec) => {
+      await origPersist(rec);
+      h.busySessions.add('C');
+      flushSpy = vi.spyOn(h.store, 'flushOrThrow').mockImplementationOnce(async () => {
+        await origFlush();
+        await new Promise<void>((r) => {
+          resolveFlush = r;
+        });
+      });
+    });
+    h.metas.set('C', makeMeta('C', { title: 'Worker C', status: 'idle' }));
+    const racePromise = h.service.submitFromUi({
+      hostSessionId: 'A',
+      text: 'Race task',
+      links: [{ id: 'l_race', targetSessionId: 'C', mode: 'dispatch', readScope: 'recent_3' }],
+    });
+    await vi.waitFor(() => expect(resolveFlush).toBeTypeOf('function'));
+    const pendingRec = h.service.getState().records.find((r) => r.targetSessionId === 'C');
+    expect(pendingRec).toBeTruthy();
+    await h.service.cancelLink(pendingRec!.linkId);
+    resolveFlush?.();
+    const raceAck = await racePromise;
+    flushSpy?.mockRestore();
+    persistSpy.mockRestore();
+    expect(raceAck.ok).toBe(false);
+    expect(h.prompts.filter((p) => p.sessionId === 'C')).toHaveLength(0);
+    expect(h.queuedPrompts.filter((p) => p.sessionId === 'C')).toHaveLength(0);
+
+    // 3) Missing prompt instructions + empty sourceContext snapshot fails cleanly instead of empty blind dispatch
+    h.metas.set('A_empty', makeMeta('A_empty', { title: 'Empty Source' }));
+    h.messages.set('A_empty', []);
+    const emptySrcAck = await h.service.submitFromUi({
+      hostSessionId: 'A_empty',
+      text: '⟦SL:l_es⟧',
+      links: [
+        {
+          id: 'l_es',
+          targetSessionId: 'B',
+          mode: 'dispatch',
+          readScope: 'last_turn',
+          includeSourceContext: true,
+        },
+      ],
+    });
+    expect(emptySrcAck.ok).toBe(false);
+    expect(emptySrcAck.error).toContain('empty');
+
+    // 4) Uncaught materializeSourceContext error wraps into structured { ok: false, error }
+    h.metas.set('A_throw', makeMeta('A_throw', { title: 'Throw Source' }));
+    const readerObj = (h.service as unknown as { reader: { materializeSourceContext: () => Promise<never> } }).reader;
+    const matSpy = vi.spyOn(readerObj, 'materializeSourceContext').mockRejectedValueOnce(new Error('disk boom: secret=/tmp/x'));
+    const errAck = await h.service.submitFromUi({
+      hostSessionId: 'A_throw',
+      text: 'Task with broken source',
+      links: [
+        {
+          id: 'l_err',
+          targetSessionId: 'B',
+          mode: 'dispatch',
+          readScope: 'last_turn',
+          includeSourceContext: true,
+        },
+      ],
+    });
+    matSpy.mockRestore();
+    expect(errAck.ok).toBe(false);
+    expect(errAck.error).toContain('disk boom');
   });
 });

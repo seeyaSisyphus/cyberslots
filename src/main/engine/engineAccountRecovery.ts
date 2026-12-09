@@ -5,7 +5,7 @@ import {
   disposeAntigravityAccountPool,
 } from '../providers/antigravity/accountPool';
 import type { AntigravityActiveSessionHint } from '../providers/antigravity/ports';
-import type { AntigravityRecovery } from './antigravity/antigravityRecovery';
+import type { AntigravityRecovery, AntigravityRecoveryReplayExtras } from './antigravity/antigravityRecovery';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
 
 export type SessionAccountRecovery = AntigravityRecovery;
@@ -30,6 +30,7 @@ export interface SessionAccountRecoveryDeps {
     attachments: string[] | undefined,
     effort: string | undefined,
     commandId?: string,
+    extras?: AntigravityRecoveryReplayExtras,
   ) => Promise<void>;
   resumeGoal: (
     sessionId: string,

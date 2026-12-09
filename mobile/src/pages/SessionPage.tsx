@@ -60,12 +60,13 @@ import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
 import {
   MAX_SESSION_LINK_READ_TARGETS,
-  createSessionLinkDraftId,
+  createSessionLinkDraftFromCandidate,
   type SessionLinkCandidate,
-  type SessionLinkDraftItem,
   type SessionLinkMode,
 } from '@shared/sessionLink';
+import { SessionLinkPickerSheet } from '../components/AtSessionSheet';
 import { SessionLinkEditSheet } from '../components/SessionLinkEditSheet';
+import { openMobileLinkedSession } from '../components/sessionLink/mobileSessionLinkJump';
 import { SessionLinkLoopPill, useMobileSessionLinkLoopVisible } from '../components/SessionLinkLoopPill';
 import { useMobileSessionLinkStore } from '../store/sessionLinkStore';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
@@ -228,9 +229,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sessionLinkSettings = useMobileSessionLinkStore((s) => s.settings);
   const sessionLinkHostSupported = useMobileSessionLinkStore((s) => s.hostSupported);
   const [atSessionDismissedStart, setAtSessionDismissedStart] = useState<number | null>(null);
+  const [sessionLinkPickerOpen, setSessionLinkPickerOpen] = useState(false);
   const [editingLinkId, setEditingLinkId] = useState<string | null>(null);
   useEffect(() => {
     setAtSessionDismissedStart(null);
+    setSessionLinkPickerOpen(false);
     setEditingLinkId(null);
   }, [sessionId]);
   const [goalMode, setGoalMode] = useState(false);
@@ -269,16 +272,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   );
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [caretPos, setCaretPos] = useState<number | null>(null);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashQuery = /^\/[^\s]*$/.test(input) ? input.slice(1) : null;
   const slashOpen = slashQuery !== null && slashDismissed !== input;
+  const atSessionCaret = inputRef.current?.selectionStart ?? caretPos ?? input.length;
   const atSessionMatch =
     !effectiveArchivedView &&
     !slashOpen &&
     !goalMode &&
     sessionLinkHostSupported &&
     sessionLinkSettings.enabled
-      ? /(?:^|[\s\n])@@([^\s]*)$/.exec(input.slice(0, inputRef.current?.selectionStart ?? input.length))
+      ? /(?:^|[\s\n])@@([^\s]*)$/.exec(input.slice(0, atSessionCaret))
       : null;
   const atSessionStart = atSessionMatch ? atSessionMatch.index + atSessionMatch[0].lastIndexOf('@@') : null;
   const atSessionQuery =
@@ -379,6 +384,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     (el: HTMLTextAreaElement) => {
       recordSelection(el);
       rememberInputCaret(el);
+      const pos = el.selectionStart ?? null;
+      setCaretPos((prev) => (prev === pos ? prev : pos));
     },
     [recordSelection, rememberInputCaret],
   );
@@ -449,7 +456,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [showPlanTip, setShowPlanTip] = useState(false);
   const [showGoalTip, setShowGoalTip] = useState(false);
   const [showSwarmTip, setShowSwarmTip] = useState(false);
-  const cancelSkipRef = useRef(false);
+  const cancelSkipRef = useRef<Set<string>>(new Set());
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const titleBtnRef = useRef<HTMLButtonElement>(null);
@@ -572,9 +579,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const {
     sending,
-    setSending,
     enqueuing,
-    setEnqueuing,
     queueBusy,
     turnBusy,
     busy,
@@ -661,7 +666,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const hasAttachmentRows =
     images.length > 0 || fileChips.length > 0 || docs.length > 0 || selectionChips.length > 0 || sessionLinks.length > 0;
   const hasSendableContent = !!(input.trim() || sttActive || hasAttachmentRows);
-  const hasComposerActivity = hasSendableContent || xagentOpen || xagentController.active;
+  const hasComposerActivity = hasSendableContent || xagentOpen || xagentController.active || sessionLinkPickerOpen;
   const hasDraft = hasSendableContent;
   const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || awaiting));
 
@@ -805,34 +810,38 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     inputRef.current?.focus();
   };
 
-  const acceptAtSession = (candidate: SessionLinkCandidate, mode: SessionLinkMode = 'read'): void => {
+  const commitSessionLinkPick = (
+    candidate: SessionLinkCandidate,
+    mode: SessionLinkMode = 'read',
+    stripAtMention = true,
+  ): void => {
     if (mode === 'dispatch' && candidate.archived) return;
-    const item: SessionLinkDraftItem = {
-      id: createSessionLinkDraftId(candidate.sessionId),
-      targetSessionId: candidate.sessionId,
-      targetTitle: candidate.title,
-      targetEngine: candidate.engine,
-      targetKind: candidate.kind,
-      mode,
-      readScope: sessionLinkSettings.defaultReadScope,
-      ...(mode === 'dispatch' ? { awaitReturn: sessionLinkSettings.defaultAwaitReturn } : {}),
-      crossWorkspace: candidate.sameWorkspace === false,
-      archived: candidate.archived,
-    };
+    const item = createSessionLinkDraftFromCandidate(candidate, mode, {
+      defaultReadScope: sessionLinkSettings.defaultReadScope,
+      defaultAwaitReturn: sessionLinkSettings.defaultAwaitReturn,
+      defaultDispatchIncludeSourceContext: sessionLinkSettings.defaultDispatchIncludeSourceContext,
+      defaultDispatchSourceScope: sessionLinkSettings.defaultDispatchSourceScope,
+    });
     if (!useMobileSessionLinkStore.getState().upsertDraftLink(sessionId, item)) {
       showToast(t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }));
       return;
     }
-    const cursor = inputRef.current?.selectionStart ?? input.length;
-    const before = input.slice(0, cursor);
-    const after = input.slice(cursor);
-    const idx = before.lastIndexOf('@@');
-    if (idx >= 0) {
-      const next = `${before.slice(0, idx)}${after.startsWith(' ') ? after.slice(1) : after}`;
-      setInput(next);
+    if (stripAtMention) {
+      const cursor = inputRef.current?.selectionStart ?? input.length;
+      const before = input.slice(0, cursor);
+      const after = input.slice(cursor);
+      const idx = before.lastIndexOf('@@');
+      if (idx >= 0) {
+        const next = `${before.slice(0, idx)}${after.startsWith(' ') ? after.slice(1) : after}`;
+        setInput(next);
+      }
+      setAtSessionDismissedStart(null);
+      inputRef.current?.focus();
     }
-    setAtSessionDismissedStart(null);
-    inputRef.current?.focus();
+  };
+
+  const acceptAtSession = (candidate: SessionLinkCandidate, mode: SessionLinkMode = 'read'): void => {
+    commitSessionLinkPick(candidate, mode, true);
   };
 
   const {
@@ -918,7 +927,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         undoing,
         queue: st.queues[sessionId],
         onResumeLocalQueue: () => {
-          cancelSkipRef.current = false;
+          cancelSkipRef.current.delete(sessionId);
         },
         sendRpc: (p, timeoutMs) => client.call('session.send', p, timeoutMs),
         enqueueRpc: (p, timeoutMs) => client.call('session.enqueue', p, timeoutMs),
@@ -988,8 +997,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, { modal: 'approval' });
 
   onSessionSwitchUIResetRef.current = () => {
-    setSending(false);
-    setEnqueuing(false);
     const nextQueue = useRemoteStore.getState().queues[sessionId] ?? [];
     lastQueueRef.current = nextQueue;
     prevQueueLenRef.current = nextQueue.length;
@@ -2003,6 +2010,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onPickAtSession={acceptAtSession}
           onDismissAtSession={() => setAtSessionDismissedStart(atSessionStart)}
           sessionLinks={sessionLinks}
+          sessionLinkCapable={!effectiveArchivedView && !hostRaceLocked && sessionLinkHostSupported && sessionLinkSettings.enabled}
+          onOpenSessionLink={() => setSessionLinkPickerOpen(true)}
           onEditSessionLink={(item) => setEditingLinkId(item.id)}
           onRemoveSessionLink={(linkId) => useMobileSessionLinkStore.getState().removeDraftLink(sessionId, linkId)}
           sttEnabled={!!settings?.stt?.enabled}
@@ -2098,14 +2107,28 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         hostSessionId={sessionId}
         item={editingSessionLink}
         onClose={() => setEditingLinkId(null)}
-        onUpdate={(linkId, patch) => useMobileSessionLinkStore.getState().updateDraftLink(sessionId, linkId, patch)}
+        onUpdate={(linkId, patch) => {
+          if (!useMobileSessionLinkStore.getState().updateDraftLink(sessionId, linkId, patch)) {
+            showToast(t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }));
+          }
+        }}
         onRemove={(linkId) => {
           useMobileSessionLinkStore.getState().removeDraftLink(sessionId, linkId);
           setEditingLinkId(null);
         }}
         onNavigateTarget={(targetId) => {
-          window.location.hash = `#session/${targetId}`;
+          openMobileLinkedSession(targetId);
         }}
+      />
+
+      <SessionLinkPickerSheet
+        sessionId={sessionId}
+        open={sessionLinkPickerOpen && !effectiveArchivedView && !hostRaceLocked && sessionLinkHostSupported && sessionLinkSettings.enabled}
+        onClose={() => setSessionLinkPickerOpen(false)}
+        draftLinks={sessionLinks}
+        onPick={(candidate, mode) => commitSessionLinkPick(candidate, mode, false)}
+        onRemoveLink={(linkId) => useMobileSessionLinkStore.getState().removeDraftLink(sessionId, linkId)}
+        onClearLinks={() => useMobileSessionLinkStore.getState().clearDraftLinks(sessionId)}
       />
 
       <SessionOverlays

@@ -174,6 +174,7 @@ export interface SessionCoordinatorAssemblyDeps {
       xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
       sessionLinks?: import('@shared/sessionLink').SessionLinkDraftItem[];
       sessionLink?: import('@shared/sessionLink').SessionLinkPromptMeta;
+      dispatchContext?: string;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,

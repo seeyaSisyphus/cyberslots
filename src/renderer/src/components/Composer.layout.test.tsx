@@ -329,4 +329,82 @@ describe('Composer 整机 · 共享布局接线', () => {
       expect(btn.className, `+ 菜单项「${btn.textContent}」必须带 whitespace-nowrap`).toContain('whitespace-nowrap');
     }
   });
+
+  it('sessionLink 默认进 + 菜单：点击打开会话选择器并写入草稿，移入 inline 后在底栏直显', async () => {
+    const candidates = [
+      {
+        sessionId: 's-target-1',
+        title: 'API Refactor',
+        engine: 'codex',
+        kind: 'chat',
+        cwd: '/repo/api',
+        workspaceKey: '/repo/api',
+        turnCount: 3,
+        updatedAt: 100,
+        sameWorkspace: true,
+      },
+    ];
+    const listCandidatesMock = vi.fn(async () => candidates);
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = new Proxy(
+      {
+        sessionChangesList: vi.fn(async () => []),
+        sessionPrompt: sessionPromptMock,
+        sessionSetPlanMode: sessionSetPlanModeMock,
+        sessionSetMode: sessionSetModeMock,
+        sessionLinkListCandidates: listCandidatesMock,
+        onAntigravityAccountsUpdated: vi.fn(() => () => undefined),
+      },
+      {
+        get: (target, key) => (key in target ? Reflect.get(target, key) : () => Promise.resolve(undefined)),
+      },
+    );
+
+    const { useSessionLinkStore } = await import('../store/sessionLinkStore');
+    useSessionLinkStore.setState({ drafts: {} });
+
+    setStore(settingsWith({}), sessionMeta('kimi'));
+    const { container } = mountComposer();
+
+    // 默认在 + 菜单中，不在底栏内联
+    expect(visibleBarItems(container).some((item) => item.querySelector('svg.lucide-link-2'))).toBe(false);
+
+    openPlusMenu(container);
+    const linkMenuBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('关联对话'),
+    );
+    expect(linkMenuBtn).toBeTruthy();
+
+    await act(async () => {
+      linkMenuBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const picker = document.body.querySelector<HTMLElement>('[data-testid="session-link-picker-popover"]');
+    expect(picker).not.toBeNull();
+    expect(picker?.textContent).toContain('API Refactor');
+
+    const pickRowBtn = Array.from(picker!.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      (b.textContent ?? '').includes('API Refactor'),
+    );
+    expect(pickRowBtn).toBeTruthy();
+    await act(async () => {
+      pickRowBtn!.click();
+    });
+
+    expect(useSessionLinkStore.getState().getDraftLinks(SID)).toHaveLength(1);
+    expect(useSessionLinkStore.getState().getDraftLinks(SID)[0]?.targetSessionId).toBe('s-target-1');
+    expect(plusButton(container).className).toContain('text-accent');
+
+    // 当用户拖入 inline 时，底栏直显 Link2 按钮且 + 菜单不再重复
+    setStore(settingsWith({ desktop: { placements: { sessionLink: 'inline' } } }), sessionMeta('kimi'));
+    const { container: inlineContainer } = mountComposer();
+    const inlineBtn = inlineContainer.querySelector<HTMLButtonElement>(
+      '[data-composer-bar-item="visible"] button[aria-label="关联对话"]',
+    );
+    expect(inlineBtn).toBeTruthy();
+    openPlusMenu(inlineContainer);
+    expect(menuButtonTexts(inlineContainer).some((text) => text.includes('关联对话'))).toBe(false);
+    useSessionLinkStore.setState({ drafts: {} });
+  });
 });

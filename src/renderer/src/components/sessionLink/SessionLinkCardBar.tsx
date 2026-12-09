@@ -7,38 +7,34 @@
  * - 点击右上 `Maximize2` 无损移交 QuickZoom 并保活 `useSessionLinkStore` 草稿与已输入正文。
  */
 
-import { useState } from 'react';
-import { BookOpen, CornerDownLeft, Maximize2, X, Zap } from 'lucide-react';
+import { useEffect, useState, type RefObject } from 'react';
+import { CornerDownLeft, Maximize2, X } from 'lucide-react';
 import {
   buildSessionLinkSubmitFingerprint,
   deriveSessionLinkExecutionPlan,
+  formatSessionLinkChipScopeTag,
+  reconcileSessionLinkDraftArchiveStates,
   shouldRotateSessionLinkNonce,
   type SessionLinkDraftItem,
 } from '@shared/sessionLink';
-import { expandSessionLinkDisplayText, makeSessionLinkMarker } from '@shared/sessionLinkChips';
+import {
+  buildImplicitSessionLinkPrompt,
+  expandSessionLinkDisplayText,
+  makeSessionLinkMarker,
+  validateSessionLinkDispatchInput,
+} from '@shared/sessionLinkChips';
 import { useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { showToast } from '../../store/toastStore';
 import { Tip } from '../Tip';
-
-const cardBarNonces = new Map<string, { fingerprint: string; nonce: string }>();
-
-function stableCardBarNonce(sessionId: string, fingerprint: string): string {
-  const existing = cardBarNonces.get(sessionId);
-  if (existing && existing.fingerprint === fingerprint) return existing.nonce;
-  const nonce =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  cardBarNonces.set(sessionId, { fingerprint, nonce });
-  return nonce;
-}
+import { SessionLinkModeIcon } from './SessionLinkModeIcon';
 
 export interface SessionLinkCardBarProps {
   sessionId: string;
   draftLinks: SessionLinkDraftItem[];
   effort?: string;
+  containerRef?: RefObject<HTMLDivElement>;
   onInspectLink: (linkId: string) => void;
   onExpandZoom: (draftText: string) => void;
   onDismiss: () => void;
@@ -49,6 +45,7 @@ export function SessionLinkCardBar({
   sessionId,
   draftLinks,
   effort,
+  containerRef,
   onInspectLink,
   onExpandZoom,
   onDismiss,
@@ -58,29 +55,70 @@ export function SessionLinkCardBar({
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
 
+  useEffect(() => {
+    setText('');
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (draftLinks.length === 0) setText('');
+  }, [draftLinks.length]);
+
   if (draftLinks.length === 0) return null;
 
   const primaryTitle = draftLinks[0]?.targetTitle || draftLinks[0]?.targetSessionId || '';
+  const plan = deriveSessionLinkExecutionPlan(draftLinks);
+  const dispatchTarget = plan.dispatchTarget;
+  const inputPlaceholder = dispatchTarget
+    ? t(
+        dispatchTarget.includeSourceContext
+          ? 'sessionLinkDispatchPlaceholderWithCtx'
+          : 'sessionLinkDispatchPlaceholder',
+        { title: dispatchTarget.targetTitle || dispatchTarget.targetSessionId },
+      )
+    : t('sessionLinkCardBarPlaceholder', { title: primaryTitle });
 
   const submit = async (): Promise<void> => {
     if (sending || disabled) return;
-    const linksSnapshot = [...draftLinks];
+    const linksSnapshot =
+      reconcileSessionLinkDraftArchiveStates(draftLinks, (targetId) => {
+        const meta = useChatStore.getState().sessions.find((m) => m.id === targetId);
+        return meta ? Boolean(meta.archived) : undefined;
+      }) ?? [...draftLinks];
     const submittedIds = new Set(linksSnapshot.map((l) => l.id));
     const trimmed = text.trim();
     const markerPrefix = linksSnapshot.map((l) => makeSessionLinkMarker(l.id)).join(' ');
-    const fullText = trimmed ? `${markerPrefix} ${trimmed}` : markerPrefix;
     const plan = deriveSessionLinkExecutionPlan(linksSnapshot);
+    const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
+    const fullText = trimmed
+      ? `${markerPrefix} ${trimmed}`
+      : !plan.hasDispatch
+        ? `${markerPrefix} ${buildImplicitSessionLinkPrompt(markerPrefix, linksSnapshot, lang)}`.trim()
+        : markerPrefix;
+
+    if (plan.hasDispatch) {
+      if (plan.rejectedDispatch || !plan.dispatchTarget) {
+        showToast({
+          message: t('sessionLinkDispatchFailedToast', { reason: t('failed') }),
+          kind: 'warn',
+        });
+        return;
+      }
+      const dispatchCheck = validateSessionLinkDispatchInput({
+        text: fullText,
+        links: linksSnapshot,
+      });
+      if (!dispatchCheck.ok) {
+        showToast({
+          message: t('sessionLinkEmptyDispatchToast'),
+          kind: 'warn',
+        });
+        return;
+      }
+    }
 
     setSending(true);
     try {
-      if (plan.hasDispatch) {
-        if (plan.rejectedDispatch || !plan.dispatchTarget) {
-          showToast({
-            message: t('sessionLinkDispatchFailedToast', { reason: t('failed') }),
-            kind: 'warn',
-          });
-          return;
-        }
+      if (plan.hasDispatch && plan.dispatchTarget) {
         const displayText = expandSessionLinkDisplayText(fullText, linksSnapshot) || fullText;
         const effectiveEffort =
           effort ??
@@ -90,7 +128,7 @@ export function SessionLinkCardBar({
           links: linksSnapshot,
           ...(effectiveEffort ? { effort: effectiveEffort } : {}),
         });
-        const clientNonce = stableCardBarNonce(sessionId, fingerprint);
+        const clientNonce = useSessionLinkStore.getState().resolveLinkNonce(sessionId, fingerprint);
         const ack = await window.cyberslots.sessionLinkSubmit({
           hostSessionId: sessionId,
           text: fullText,
@@ -101,7 +139,7 @@ export function SessionLinkCardBar({
         });
         if (!ack.ok) {
           if (shouldRotateSessionLinkNonce(ack)) {
-            cardBarNonces.delete(sessionId);
+            useSessionLinkStore.getState().clearLinkNonce(sessionId);
           }
           showToast({
             message:
@@ -111,7 +149,7 @@ export function SessionLinkCardBar({
           });
           return;
         }
-        cardBarNonces.delete(sessionId);
+        useSessionLinkStore.getState().clearLinkNonce(sessionId);
         const liveLinks = useSessionLinkStore.getState().getDraftLinks(sessionId);
         const remaining = liveLinks.filter((l) => !submittedIds.has(l.id));
         if (remaining.length > 0) {
@@ -149,6 +187,7 @@ export function SessionLinkCardBar({
 
   return (
     <div
+      ref={containerRef}
       data-sessionlink-card-bar=""
       className="mt-2 rounded-lg border border-info/30 bg-bg-input/90 p-2"
       onClick={(e) => e.stopPropagation()}
@@ -158,11 +197,19 @@ export function SessionLinkCardBar({
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
           {draftLinks.map((link) => {
             const isDispatch = link.mode === 'dispatch';
+            const scopeTag = formatSessionLinkChipScopeTag(link, {
+              lastTurn: t('sessionLinkScopeShortLastTurn'),
+              recent3: t('sessionLinkScopeShortRecent3'),
+              recent6: t('sessionLinkScopeShortRecent6'),
+              full: t('sessionLinkScopeShortFull'),
+              turns: t('sessionLinkScopeShortTurns'),
+              sourcePrefix: t('sessionLinkChipSourcePrefix'),
+            });
             return (
               <span
                 key={link.id}
                 data-link-id={link.id}
-                className={`inline-flex max-w-[170px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] leading-tight transition ${
+                className={`inline-flex max-w-[210px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] leading-tight transition ${
                   isDispatch
                     ? 'border-accent/45 bg-accent/12 text-ink'
                     : 'border-info/40 bg-info/10 text-ink'
@@ -171,17 +218,14 @@ export function SessionLinkCardBar({
                 <button
                   type="button"
                   onClick={() => onInspectLink(link.id)}
-                  className="inline-flex min-w-0 items-center gap-1 text-left"
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1 text-left"
                 >
-                  {isDispatch ? (
-                    <Zap size={10} className="shrink-0 text-accent" />
-                  ) : (
-                    <BookOpen size={10} className="shrink-0 text-info" />
-                  )}
+                  <SessionLinkModeIcon mode={link.mode} size={11} />
                   <span className="truncate font-medium">
                     {isDispatch ? t('sessionLinkDispatchChipPrefix') : t('sessionLinkReadChipPrefix')} ·{' '}
                     {link.targetTitle || link.targetSessionId}
                   </span>
+                  {scopeTag ? <span className="shrink-0 text-[10px] text-ink-faint">{scopeTag}</span> : null}
                 </button>
                 <button
                   type="button"
@@ -200,7 +244,11 @@ export function SessionLinkCardBar({
             type="button"
             data-sessionlink-expand-zoom=""
             aria-label={t('sessionLinkCardBarExpand')}
-            onClick={() => onExpandZoom(text)}
+            onClick={() => {
+              const draft = text;
+              setText('');
+              onExpandZoom(draft);
+            }}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-bg-hover hover:text-ink"
           >
             <Maximize2 size={11} />
@@ -230,7 +278,7 @@ export function SessionLinkCardBar({
             if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
             if (e.key === 'Escape') onDismiss();
           }}
-          placeholder={t('sessionLinkCardBarPlaceholder', { title: primaryTitle })}
+          placeholder={inputPlaceholder}
           className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-faint disabled:cursor-not-allowed disabled:opacity-60"
         />
         <button

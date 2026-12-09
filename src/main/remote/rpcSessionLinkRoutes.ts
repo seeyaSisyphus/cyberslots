@@ -4,7 +4,10 @@
  * 严格遵守 D12：全部动作收口经 `host.apps.sessionLink`，零直连 `src/main/sessionLink/`。
  */
 
+import { promises as fsp } from 'node:fs';
 import {
+  computeWorkspaceScopeKey,
+  deriveSessionLinkExecutionPlan,
   isSessionHiddenFromLinkCatalog,
   sanitizeSessionLinkDraftItems,
   validateRawSessionLinkDispatchRequest,
@@ -213,6 +216,23 @@ export function createSessionLinkRoutes(getHost: () => RpcSessionLinkHost): RpcR
         limit,
       });
     },
+    'sessionLink.sourceOutline': async (params) => {
+      const host = getHost();
+      const hostMeta = requireHost(host, params.hostSessionId ?? params.sessionId);
+      const offset =
+        typeof params.offset === 'number' && Number.isInteger(params.offset) && params.offset >= 0
+          ? params.offset
+          : undefined;
+      const limit =
+        typeof params.limit === 'number' && Number.isInteger(params.limit) && params.limit > 0
+          ? Math.min(50, params.limit)
+          : undefined;
+      return host.apps.sessionLink.getSourceOutline({
+        hostSessionId: hostMeta.id,
+        offset,
+        limit,
+      });
+    },
     'sessionLink.submit': async (params) => {
       const host = getHost();
       const meta = requireHost(host, params.hostSessionId ?? params.sessionId);
@@ -238,31 +258,83 @@ export function createSessionLinkRoutes(getHost: () => RpcSessionLinkHost): RpcR
         throw new RemoteError(-32602, 'invalid_params: links');
       }
       const deps = host.deps;
-      const fileRefPaths = deps ? ingestFileAttachments(deps, meta, params.fileAttachments) : [];
-      const selections = deps ? ingestSelections(deps, params.selections, meta) : [];
-      const uploadedPaths =
-        deps && params.attachments
-          ? await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))
-          : [];
-      const attachmentPaths = [...uploadedPaths, ...fileRefPaths];
+      const plan = deriveSessionLinkExecutionPlan(links);
+      const dispatchTargetId = plan.hasDispatch ? plan.dispatchTarget?.targetSessionId : undefined;
+      const dispatchTargetMeta = dispatchTargetId && deps ? deps.sessions.metaOf(dispatchTargetId) : undefined;
+      const hasAttachmentPayload =
+        (Array.isArray(params.attachments) && params.attachments.length > 0) ||
+        (Array.isArray(params.fileAttachments) && params.fileAttachments.length > 0) ||
+        (Array.isArray(params.selections) && params.selections.length > 0);
+      if (dispatchTargetId && deps && !dispatchTargetMeta) {
+        if (hasAttachmentPayload) {
+          throw new RemoteError(-32602, 'invalid_params: target session not found');
+        }
+      }
+      if (
+        dispatchTargetMeta &&
+        hasAttachmentPayload &&
+        computeWorkspaceScopeKey(meta) !== computeWorkspaceScopeKey(dispatchTargetMeta)
+      ) {
+        return {
+          ok: false,
+          mode: 'dispatch',
+          error: 'Cross-workspace dispatch cannot forward attachments or workspace code selections',
+        };
+      }
+      const attOwnerMeta = dispatchTargetMeta ?? meta;
+      const allowedPathMetas = dispatchTargetMeta ? [meta, dispatchTargetMeta] : [meta];
+      const fileRefPaths = deps ? ingestFileAttachments(deps, allowedPathMetas, params.fileAttachments) : [];
+      const selections = deps ? ingestSelections(deps, params.selections, allowedPathMetas) : [];
       const clientNonce =
         typeof params.clientNonce === 'string' && params.clientNonce.trim()
           ? cutText(params.clientNonce.trim(), 64)
           : undefined;
+      const stateBefore = host.apps.sessionLink.getState();
+      if (!stateBefore.settings.enabled) {
+        return {
+          ok: false,
+          mode: 'dispatch',
+          error: 'SessionLink is disabled in settings',
+        };
+      }
+      if (clientNonce) {
+        const replayed = await host.apps.sessionLink.peekNonceReplay?.(meta.id, clientNonce);
+        if (replayed) return replayed;
+      }
+      const preExistingLinkIds = new Set(stateBefore.records.map((r) => r.linkId));
+      const uploadedPaths =
+        deps && params.attachments
+          ? await ingestAttachments(deps, attOwnerMeta.id, params.attachments, sessionAttachmentLimits(attOwnerMeta.engine))
+          : [];
+      const cleanupUploaded = async (): Promise<void> => {
+        if (uploadedPaths.length === 0) return;
+        await Promise.allSettled(uploadedPaths.map((p) => fsp.unlink(p).catch(() => undefined)));
+      };
+      const attachmentPaths = [...uploadedPaths, ...fileRefPaths];
       const effort =
         typeof params.effort === 'string' && params.effort.trim()
           ? cutText(params.effort.trim(), 32)
           : undefined;
-      return host.apps.sessionLink.submit({
-        hostSessionId: meta.id,
-        text,
-        ...(attachmentPaths.length ? { attachments: attachmentPaths } : {}),
-        ...(selections.length ? { selections } : {}),
-        links,
-        displayText: text,
-        ...(effort ? { effort } : {}),
-        ...(clientNonce ? { clientNonce } : {}),
-      });
+      try {
+        const ack = await host.apps.sessionLink.submit({
+          hostSessionId: meta.id,
+          text,
+          ...(attachmentPaths.length ? { attachments: attachmentPaths } : {}),
+          ...(selections.length ? { selections } : {}),
+          links,
+          displayText: text,
+          ...(effort ? { effort } : {}),
+          ...(clientNonce ? { clientNonce } : {}),
+        });
+        const isInFlightReplay = Boolean(ack.ok && ack.linkId && preExistingLinkIds.has(ack.linkId));
+        if (!ack.ok || isInFlightReplay) {
+          await cleanupUploaded();
+        }
+        return ack;
+      } catch (err) {
+        await cleanupUploaded();
+        throw err;
+      }
     },
     'sessionLink.state': (_params, ctx?: RpcCtx) => {
       const host = getHost();

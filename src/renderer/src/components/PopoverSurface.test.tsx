@@ -199,6 +199,26 @@ describe('PopoverSurface 定位', () => {
     expect(panel().style.right).toBe('8px');
   });
 
+  it('锚点从 DOM 拆离（isConnected=false）时退回右上角而不测量 {0,0,0,0}', async () => {
+    const anchorEl = document.createElement('button');
+    document.body.appendChild(anchorEl);
+    setRect(anchorEl, { left: 320, top: 480, width: 80, height: 24 });
+    await mount(
+      <PopoverSurface open align="top-start" anchorRef={{ current: anchorEl }} onDismiss={() => {}} source="test.detached">
+        <div>menu</div>
+      </PopoverSurface>,
+    );
+    resize();
+    expect(panel().style.left).toBe('320px');
+
+    anchorEl.remove();
+    setRect(anchorEl, { left: 0, top: 0, width: 0, height: 0 });
+    resize();
+    expect(panel().style.top).toBe('8px');
+    expect(panel().style.right).toBe('8px');
+    expect(panel().style.left).toBe('');
+  });
+
   it('纯位移由 250ms 轮询跟手（锚点下移后位置更新）', async () => {
     const { container } = await mount(<Harness open align="bottom-end" />);
     setAnchorRect(container, { left: 100, top: 50, width: 50, height: 20 });

@@ -1680,6 +1680,7 @@ export const useRemoteStore = create<RemoteStore>()(
         try {
           await client.call('session.delete', { sessionId }, 120_000);
           clearMobileXAgentSession(sessionId);
+          useMobileSessionLinkStore.getState().pruneTargetDraftLinks(sessionId);
           volatileTouchedAt.delete(sessionId);
           if (showFeedback) get().showToast(translate('archivedDeleteToast'));
           return true;

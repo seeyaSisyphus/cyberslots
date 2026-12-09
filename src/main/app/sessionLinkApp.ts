@@ -41,11 +41,26 @@ export class SessionLinkAppService {
     return this.deps.sessionLink.getOutline(req);
   }
 
+  async getSourceOutline(req: {
+    hostSessionId: string;
+    offset?: number;
+    limit?: number;
+  }): Promise<SessionLinkOutlineResponse> {
+    if (!this.deps.sessionLink?.getSourceOutline) {
+      throw new Error('SessionLink source outline unavailable');
+    }
+    return this.deps.sessionLink.getSourceOutline(req);
+  }
+
   async submit(req: SessionLinkSubmitUiRequest): Promise<SessionLinkDispatchAck> {
     if (!this.deps.sessionLink) {
       return { ok: false, mode: 'dispatch', error: 'SessionLink service unavailable' };
     }
     return this.deps.sessionLink.submitFromUi(req);
+  }
+
+  async peekNonceReplay(hostSessionId: string, clientNonce: string): Promise<SessionLinkDispatchAck | undefined> {
+    return this.deps.sessionLink?.peekClientNonceReplay?.(hostSessionId, clientNonce);
   }
 
   getState(): SessionLinkUiStateSnapshot {

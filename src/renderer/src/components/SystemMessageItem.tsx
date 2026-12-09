@@ -6,6 +6,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { translate, useT, type MsgKey } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { SessionLinkAuditCard } from './sessionLink/SessionLinkAuditCard';
+import { openLinkedSessionTarget } from './sessionLink/sessionLinkJump';
 import { Tip } from './Tip';
 
 function systemNoticeText(msg: Extract<UnifiedMessage, { kind: 'system' }>): string {
@@ -17,8 +18,10 @@ function systemNoticeText(msg: Extract<UnifiedMessage, { kind: 'system' }>): str
 
 export function SystemMessageItem({
   msg,
+  sessionId,
 }: {
   msg: Extract<UnifiedMessage, { kind: 'system' }>;
+  sessionId?: string;
 }): JSX.Element {
   const t = useT();
 
@@ -27,7 +30,10 @@ export function SystemMessageItem({
       <SessionLinkAuditCard
         notice={msg.notice}
         fallbackText={msg.text}
-        onOpenSession={(targetId) => useChatStore.getState().selectSession(targetId)}
+        sessionId={sessionId}
+        onOpenSession={(targetId) => {
+          openLinkedSessionTarget(targetId);
+        }}
       />
     );
   }

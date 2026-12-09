@@ -137,6 +137,7 @@ describe('toPublicSettings — Composer 布局投影', () => {
           'tower',
           'race',
           'xagent',
+          'sessionLink',
         ],
       },
       mobile: {
@@ -152,6 +153,7 @@ describe('toPublicSettings — Composer 布局投影', () => {
           'tower',
           'race',
           'xagent',
+          'sessionLink',
         ],
       },
       mobileActiveShortcuts: false,

@@ -14,6 +14,7 @@ import { setI18nLang } from '../i18nLang';
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
+import { formatSessionLinkTitleSource } from '@shared/sessionLinkChips';
 import { isXAgentDispatchUnavailableError, withoutXAgentDispatchId, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { runContinueTurn } from './continueTurnAction';
 import { clearXAgentAskReturn } from './xagentStore';
@@ -1148,8 +1149,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
               ? sel0.title
               : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
         : '';
-      const title = typedText.slice(0, 24) || selTitle || session.title;
-      autoTitleSession(get, set, sessionId, typedText, title);
+      const titleSource = formatSessionLinkTitleSource(typedText, sessionLinks);
+      const title = titleSource.slice(0, 24) || selTitle || session.title;
+      autoTitleSession(get, set, sessionId, titleSource, title);
     }
     // 思考深度下发值 = EffortPicker 的显示值（共享解析 src/renderer/src/effort.ts）：
     // 用户未显选档时，界面展示的默认档同样是用户意图 —— 引擎会话档是引擎侧
@@ -1619,7 +1621,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const msgs = ui?.hydrated ? ui.messages : await window.cyberslots.sessionMessagesGet(sessionId);
     const lastUser = [...msgs].reverse().find((m) => m.kind === 'user');
     if (!lastUser || lastUser.kind !== 'user') return false;
-    await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections, lastUser.webDebugCard, 'user', undefined, lastUser.xagentDispatch);
+    await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections, lastUser.webDebugCard, 'user', undefined, lastUser.xagentDispatch, lastUser.sessionLinks);
     return true;
   },
 

@@ -20,6 +20,7 @@ import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeli
 import { IMAGE_RE } from '../attachments';
 import type { ChipInputHandle } from '../ChipInput';
 import { annotationAttachmentPaths, stripChipRefs, type Attachment } from './composerHelpers';
+import { applySubmittedDraftClearToComposer, registerActiveComposerReconcile } from './composerSendAction';
 
 export interface UseComposerMediaAndDraftsInput {
   sessionId: string;
@@ -307,6 +308,16 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     onNonImageFiles: insertFileChips,
     hydrateDroppedTreeImagePreview: true,
   });
+
+  const activeReconcileTargetRef = useRef({ chipRef, setText, setAttachments });
+  activeReconcileTargetRef.current = { chipRef, setText, setAttachments };
+  useEffect(
+    () =>
+      registerActiveComposerReconcile(sessionId, (spec) => {
+        applySubmittedDraftClearToComposer(activeReconcileTargetRef.current, spec);
+      }),
+    [sessionId],
+  );
 
   const syncSelChips = (ids: string[]): void => {
     if (restoringDraft.current) return;

@@ -6,30 +6,15 @@
  */
 
 import { memo } from 'react';
-import { BookOpen, X, Zap } from 'lucide-react';
+import { X } from 'lucide-react';
 
-import type { SessionLinkDraftItem, SessionLinkReadScope } from '@shared/sessionLink';
+import {
+  formatSessionLinkChipScopeTag,
+  type SessionLinkDraftItem,
+} from '@shared/sessionLink';
 import { useT } from '../i18n';
-
-function scopeBadgeLabel(
-  scope: SessionLinkReadScope,
-  turnsCount: number | undefined,
-  t: ReturnType<typeof useT>,
-): string {
-  switch (scope) {
-    case 'last_turn':
-      return t('sessionLinkScopeShortLastTurn');
-    case 'recent_6':
-      return t('sessionLinkScopeShortRecent6');
-    case 'full_summary':
-      return t('sessionLinkScopeShortFull');
-    case 'turns':
-      return turnsCount && turnsCount > 0 ? t('sessionLinkScopeShortTurns', { n: turnsCount }) : t('sessionLinkScopeShortRecent3');
-    case 'recent_3':
-    default:
-      return t('sessionLinkScopeShortRecent3');
-  }
-}
+import { haptics } from '../services/haptics';
+import { SessionLinkModeIcon } from './SessionLinkModeIcon';
 
 export interface SessionLinkDraftRowProps {
   items: readonly SessionLinkDraftItem[];
@@ -46,6 +31,14 @@ export const SessionLinkDraftRow = memo(function SessionLinkDraftRow({
 }: SessionLinkDraftRowProps): JSX.Element | null {
   const t = useT();
   if (items.length === 0) return null;
+  const scopeLabels = {
+    lastTurn: t('sessionLinkScopeShortLastTurn'),
+    recent3: t('sessionLinkScopeShortRecent3'),
+    recent6: t('sessionLinkScopeShortRecent6'),
+    full: t('sessionLinkScopeShortFull'),
+    turns: t('sessionLinkScopeShortTurns'),
+    sourcePrefix: t('sessionLinkChipSourcePrefix'),
+  };
 
   return (
     <div
@@ -54,8 +47,7 @@ export const SessionLinkDraftRow = memo(function SessionLinkDraftRow({
     >
       {items.map((item) => {
         const isDispatch = item.mode === 'dispatch';
-        const turnsCount = (item.turnIds?.length ?? 0) || (item.turnIndices?.length ?? 0);
-        const scopeTag = !isDispatch ? scopeBadgeLabel(item.readScope, turnsCount, t) : undefined;
+        const scopeTag = formatSessionLinkChipScopeTag(item, scopeLabels);
         return (
           <div
             key={item.id}
@@ -68,13 +60,16 @@ export const SessionLinkDraftRow = memo(function SessionLinkDraftRow({
           >
             <button
               type="button"
-              onClick={() => onEdit(item)}
+              onClick={() => {
+                haptics.impact('light');
+                onEdit(item);
+              }}
               className="flex min-w-0 items-center gap-1 text-left transition active:opacity-70"
             >
               {isDispatch ? (
-                <Zap size={11} className="shrink-0 text-accent" />
+                <SessionLinkModeIcon mode="dispatch" size={12} />
               ) : (
-                <BookOpen size={11} className="shrink-0 text-info" />
+                <SessionLinkModeIcon mode="read" size={12} />
               )}
               <span className="max-w-[140px] truncate font-medium">
                 {item.targetTitle || item.targetSessionId}
@@ -85,7 +80,10 @@ export const SessionLinkDraftRow = memo(function SessionLinkDraftRow({
             </button>
             <button
               type="button"
-              onClick={() => onRemove(item.id)}
+              onClick={() => {
+                haptics.impact('light');
+                onRemove(item.id);
+              }}
               aria-label={t('sessionLinkRemoveChip')}
               className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
             >

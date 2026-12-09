@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Clock, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 
 import type { ChatSelection } from '@shared/types';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { formatWebDebugCardQueuePreview } from '@shared/webDebugCard';
 import { formatXAgentDelegationLabel, sanitizeXAgentDispatch } from '@shared/xagentDispatch';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
@@ -32,7 +33,8 @@ function queueItemLabel(
   if (item.webDebugCard) {
     return formatWebDebugCardQueuePreview(item.webDebugCard, t);
   }
-  if (item.text.trim()) return item.text;
+  const labelText = formatSessionLinkPlainText(item.displayText ?? item.text, item.sessionLinks);
+  if (labelText.trim()) return labelText;
   const sels = item.selections ?? [];
   const anns = sels.filter(isAnnotationSelection);
   if (anns.length > 1) {

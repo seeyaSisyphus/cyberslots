@@ -11,12 +11,14 @@ export interface OutboxEnqueueInput {
   id?: string;
   clientId?: string;
   text: string;
+  displayText?: string;
   attachments?: string[];
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
+  dispatchContext?: string;
   source?: QueuedMessage['source'];
   unattendedAuto?: boolean;
   goal?: boolean;

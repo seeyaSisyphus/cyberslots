@@ -33,6 +33,7 @@ import {
   sanitizeSessionLinkSettings,
   type SessionLinkDraftItem,
 } from '@shared/sessionLink';
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { sanitizeRaceMaxRepairRounds } from '@shared/race';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
@@ -496,7 +497,16 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           sentAsGoal: raw.sentAsGoal,
           ...(raw.xagentDispatch ? { xagentDispatch: raw.xagentDispatch } : {}),
           ...pickQueueSessionLinkFields(raw),
-          ...(raw.sessionLink ? { sessionLink: sanitizeSessionLinkPromptMeta(raw.sessionLink) } : {}),
+          ...(raw.sessionLink
+            ? {
+                sessionLink: (() => {
+                  const clean = sanitizeSessionLinkPromptMeta(raw.sessionLink);
+                  if (!clean) return undefined;
+                  const { dispatchReadBudget: _drop, ...rest } = clean;
+                  return rest;
+                })(),
+              }
+            : {}),
           imageCount: imgN > 0 ? imgN : undefined,
           documentCount: uploadedDocs.length > 0 ? uploadedDocs.length : undefined,
           documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
@@ -847,7 +857,10 @@ export function digestActivity(status: SessionMeta['status'], interrupted: boole
       const m = msgs[i]!;
       if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return oneLine(m.title, 120);
       if (m.kind === 'text' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
-      if (m.kind === 'user' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
+      if (m.kind === 'user' && (m.text.trim() || m.sessionLinks?.length)) {
+        const clean = formatSessionLinkPlainText(m.text, m.sessionLinks);
+        if (clean) return oneLine(clean.split('\n', 1)[0] ?? '', 120);
+      }
     }
     return undefined;
   }

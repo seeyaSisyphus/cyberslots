@@ -19,6 +19,8 @@
 
 import { estimateSeedTokens } from '@shared/seedTokens';
 import { engineManifest } from '@shared/engines';
+import { expandSessionLinkDisplayText, filterStandaloneSessionLinks, formatSessionLinkPlainText } from '@shared/sessionLinkChips';
+import { formatSessionLinkReturnPlainText, parseSessionLinkReturnEnvelope } from '@shared/sessionLinkReturn';
 import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
 import { L } from '../i18n';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
@@ -160,6 +162,13 @@ function seedLine(
 ): string | null {
   switch (m.kind) {
     case 'user': {
+      const parsedReturn = parseSessionLinkReturnEnvelope(m.text);
+      if (parsedReturn) {
+        const cleanReturn = formatSessionLinkReturnPlainText(parsedReturn, {
+          prefix: L('跨对话回传: ', 'Returned from '),
+        });
+        return clip(cleanReturn, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP);
+      }
       const extras: string[] = [];
       if (m.attachments?.length) extras.push(`${L('附件: ', 'Attachment: ')}${m.attachments.join(', ')}`);
       if (m.selections?.length)
@@ -176,11 +185,18 @@ function seedLine(
             )
             .join(', ')}`,
         );
+      const expandedText = expandSessionLinkDisplayText(m.text, m.sessionLinks);
+      const standaloneLinks = filterStandaloneSessionLinks(m.sessionLinks, m.text, expandedText);
+      if (standaloneLinks.length > 0) {
+        extras.push(
+          `${L('引用对话: ', 'Referenced sessions: ')}${standaloneLinks.map((l) => `${l.mode === 'dispatch' ? '⚡' : '📖'} ${l.targetTitle || l.targetSessionId}`).join(', ')}`,
+        );
+      }
       const userPrefix = L('【用户】', '[User] ');
       const extrasBlock = extras.length
         ? L(`\n（${extras.join('；')}）`, `\n(${extras.join('; ')})`)
         : '';
-      return `${userPrefix}${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}${extrasBlock}`;
+      return `${userPrefix}${clip(expandedText, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}${extrasBlock}`;
     }
     case 'text':
       return `${L('【助手】', '[Assistant] ')}${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}`;
@@ -355,7 +371,9 @@ export function serializeHistoryWithStats(
   /** 每轮被省略时进摘要的那一问（clipped）；无 user 消息的轮次不进摘要。 */
   const questions: (string | null)[] = turns.map((t) => {
     const u = t.find((m) => m.kind === 'user');
-    return u ? clip(u.text.replace(/\s+/g, ' '), 60) : null;
+    if (!u) return null;
+    const clean = formatSessionLinkPlainText(u.text, u.sessionLinks).replace(/\s+/g, ' ').trim();
+    return clean ? clip(clean, 60) : null;
   });
   const omissionLine = (n: number, joined: string): string =>
     L(

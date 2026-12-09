@@ -18,6 +18,7 @@ import {
   GripVertical,
   Hand,
   Image as ImageIcon,
+  Link2,
   Maximize2,
   Mic,
   Paperclip,
@@ -56,6 +57,7 @@ const ACTION_LABEL_KEYS: Partial<Record<ComposerActionId, MobileMsgKey>> = {
   tower: 'towerRailTitle',
   race: 'settingsRace',
   xagent: 'xagentTitle',
+  sessionLink: 'composerSettingsActionSessionLink',
   goal: 'goalMode',
   files: 'composerSettingsActionFiles',
   photos: 'composerSettingsActionPhotos',
@@ -100,6 +102,8 @@ function ActionGlyph({
       return <RaceHorse size={size} className={className} />;
     case 'xagent':
       return <Bot size={size} className={className} />;
+    case 'sessionLink':
+      return <Link2 size={size} className={className} />;
     case 'goal':
       return <Target size={size} className={className} />;
     case 'files':

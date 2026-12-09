@@ -31,6 +31,7 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
     id: m.id,
     text: m.text,
   };
+  if (typeof m.displayText === 'string' && m.displayText !== m.text) copy.displayText = m.displayText;
   if (m.attachments?.length) copy.attachments = [...m.attachments];
   if (m.selections?.length) copy.selections = cloneSelections(m.selections);
   const webDebugCard = sanitizeWebDebugCard(m.webDebugCard);
@@ -41,6 +42,7 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
   if (sessionLinks) copy.sessionLinks = sessionLinks;
   const sessionLink = sanitizeSessionLinkPromptMeta(m.sessionLink);
   if (sessionLink) copy.sessionLink = sessionLink;
+  if (typeof m.dispatchContext === 'string' && m.dispatchContext) copy.dispatchContext = m.dispatchContext;
   if (m.steering !== undefined) copy.steering = m.steering;
   if (m.steerAcked !== undefined) copy.steerAcked = m.steerAcked;
   if (m.source !== undefined) copy.source = m.source;
@@ -75,6 +77,9 @@ export function sanitizeOutboxRecord(
         commandId: typeof obj.commandId === 'string' && obj.commandId ? obj.commandId : opts.newId(),
         createdAt: typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) ? obj.createdAt : opts.now(),
       };
+      if (typeof obj.displayText === 'string' && obj.displayText !== obj.text) {
+        item.displayText = obj.displayText;
+      }
       if (Array.isArray(obj.attachments)) {
         const atts = obj.attachments.filter((a): a is string => typeof a === 'string' && a.length > 0);
         if (atts.length) item.attachments = atts;
@@ -104,6 +109,9 @@ export function sanitizeOutboxRecord(
       if (sessionLinks) item.sessionLinks = sessionLinks;
       const sessionLink = sanitizeSessionLinkPromptMeta(obj.sessionLink);
       if (sessionLink) item.sessionLink = sessionLink;
+      if (typeof obj.dispatchContext === 'string' && obj.dispatchContext) {
+        item.dispatchContext = obj.dispatchContext.slice(0, 42_000);
+      }
       if (obj.source === 'cron' || obj.source === 'auto') item.source = obj.source;
       if (typeof obj.unattendedAuto === 'boolean') item.unattendedAuto = obj.unattendedAuto;
       if (obj.goal === true) item.goal = true;
@@ -207,6 +215,9 @@ export class OutboxStore {
       commandId: input.commandId ?? this.newId(),
       createdAt: this.now(),
     };
+    if (typeof input.displayText === 'string' && input.displayText && input.displayText !== input.text) {
+      item.displayText = input.displayText;
+    }
     if (input.attachments?.length) item.attachments = [...input.attachments];
     if (input.selections?.length) item.selections = cloneSelections(input.selections);
     const webDebugCard = sanitizeWebDebugCard(input.webDebugCard);
@@ -224,6 +235,9 @@ export class OutboxStore {
     if (sessionLinks) item.sessionLinks = sessionLinks;
     const sessionLink = sanitizeSessionLinkPromptMeta(input.sessionLink);
     if (sessionLink) item.sessionLink = sessionLink;
+    if (typeof input.dispatchContext === 'string' && input.dispatchContext) {
+      item.dispatchContext = input.dispatchContext.slice(0, 42_000);
+    }
     if (input.source) item.source = input.source;
     if (typeof input.unattendedAuto === 'boolean') item.unattendedAuto = input.unattendedAuto;
     if (input.goal) item.goal = true;

@@ -46,6 +46,7 @@ export interface SessionLinkSessionPort {
     createdAt?: number;
     sessionLink?: SessionLinkPromptMeta;
   }>;
+  outboxRemove?(sessionId: string, itemId: string): boolean;
   automatedPromptBlockingStatus?(sessionId: string): 'running' | 'awaiting' | null;
   appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void>;
   prompt(input: {
@@ -59,6 +60,7 @@ export interface SessionLinkSessionPort {
     displayText?: string;
     sessionLinks?: SessionLinkDraftItem[];
     sessionLink?: SessionLinkPromptMeta;
+    dispatchContext?: string;
     commandId?: string;
     skipAutoTitle?: boolean;
     ack?: 'dispatch';
@@ -73,6 +75,7 @@ export interface SessionLinkSessionPort {
     displayText?: string;
     sessionLinks?: SessionLinkDraftItem[];
     sessionLink?: SessionLinkPromptMeta;
+    dispatchContext?: string;
     source?: 'cron' | 'auto';
     commandId?: string;
   }): Promise<void>;
@@ -132,6 +135,12 @@ export interface SessionLinkServicePort {
     limit?: number;
     charBudget?: number;
   }): Promise<SessionLinkOutlineResponse>;
+  getSourceOutline?(req: {
+    hostSessionId: string;
+    offset?: number;
+    limit?: number;
+    charBudget?: number;
+  }): Promise<SessionLinkOutlineResponse>;
   readSlice(req: SessionLinkReadSliceRequest): Promise<SessionSliceOutput>;
   materializeReadLinks(
     hostSessionId: string,
@@ -139,6 +148,7 @@ export interface SessionLinkServicePort {
     totalBudget?: number,
   ): Promise<string>;
   submitFromUi(req: SessionLinkSubmitUiRequest): Promise<SessionLinkDispatchAck>;
+  peekClientNonceReplay?(hostSessionId: string, clientNonce: string): Promise<SessionLinkDispatchAck | undefined>;
   getState(): SessionLinkUiStateSnapshot;
   cancelLink(linkId: string): Promise<boolean>;
   dismissAlerts(sessionId?: string): void;

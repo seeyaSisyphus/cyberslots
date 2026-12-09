@@ -10,6 +10,7 @@
 
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { serializeSelections } from '@shared/selectionChips';
+import { expandSessionLinkDisplayText, formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import type { UnifiedMessage } from '@shared/types';
 import { L, mainLang } from '../../i18n';
 
@@ -23,8 +24,12 @@ type UserMsg = Extract<UnifiedMessage, { kind: 'user' }>;
  * `m.selections`；历史上旧消息可能已将信封内联在 `m.text` 开头。此处先判重再前置，
  * 避免切引擎后纯批注整轮丢指令，也不对历史消息重复序列化。
  */
-export function userMessageTextWithSelections(m: Pick<UserMsg, 'text' | 'selections'>): string {
-  const raw = m.text ?? '';
+export function userMessageTextWithSelections(m: Pick<UserMsg, 'text' | 'selections' | 'sessionLinks'>): string {
+  const srcText = m.text ?? '';
+  const raw =
+    m.sessionLinks?.length || srcText.includes('⟦SL:')
+      ? formatSessionLinkPlainText(srcText, m.sessionLinks) || expandSessionLinkDisplayText(srcText, m.sessionLinks)
+      : srcText;
   if (!m.selections?.length) return raw;
   const lang = mainLang();
   const envelope = serializeSelections(m.selections, lang);

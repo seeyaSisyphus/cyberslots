@@ -3,13 +3,16 @@ import { applySwarmSlashPrefix } from '@shared/composerLayout';
 import {
   buildSessionLinkSubmitFingerprint,
   deriveSessionLinkExecutionPlan,
+  reconcileSessionLinkDraftArchiveStates,
   shouldRotateSessionLinkNonce,
   type SessionLinkDraftItem,
 } from '@shared/sessionLink';
 import {
+  buildImplicitSessionLinkPrompt,
   expandSessionLinkDisplayText,
   pruneOrphanSessionLinkMarkers,
   stripSessionLinkMarkers,
+  validateSessionLinkDispatchInput,
 } from '@shared/sessionLinkChips';
 import type { ChatSelection } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
@@ -23,17 +26,120 @@ import { annotationAttachmentPaths, type Attachment } from './composerHelpers';
 export type ComposerSendOutcome = 'sent' | 'queued' | 'steered' | 'blocked' | 'failed';
 
 const inFlightLinkDispatches = new Set<string>();
-const pendingLinkNonces = new Map<string, { fingerprint: string; nonce: string }>();
 
-function stableLinkNonce(sessionId: string, fingerprint: string): string {
-  const existing = pendingLinkNonces.get(sessionId);
-  if (existing && existing.fingerprint === fingerprint) return existing.nonce;
-  const nonce =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  pendingLinkNonces.set(sessionId, { fingerprint, nonce });
-  return nonce;
+export interface SubmittedDraftClearSpec {
+  submittedPlainTrimmed: string;
+  submittedStatePlain: string;
+  submittedSerializedTrimmed: string;
+  submittedLinkIds: Set<string>;
+  submittedAttPaths: Set<string>;
+  submittedSelIds?: Set<string>;
+  remainingLinksCount: number;
+}
+
+type ActiveComposerReconciler = (spec: SubmittedDraftClearSpec) => void;
+const activeComposerReconcilers = new Map<string, Set<ActiveComposerReconciler>>();
+
+export function registerActiveComposerReconcile(sessionId: string, fn: ActiveComposerReconciler): () => void {
+  let listeners = activeComposerReconcilers.get(sessionId);
+  if (!listeners) {
+    listeners = new Set();
+    activeComposerReconcilers.set(sessionId, listeners);
+  }
+  listeners.add(fn);
+  return () => {
+    listeners?.delete(fn);
+    if (listeners && listeners.size === 0) activeComposerReconcilers.delete(sessionId);
+  };
+}
+
+export function applySubmittedDraftClearToComposer(
+  target: {
+    chipRef: MutableRefObject<ChipInputHandle | null>;
+    setText: (v: string) => void;
+    setAttachments: React.Dispatch<React.SetStateAction<Attachment[]>>;
+    collapseExpanded?: () => void;
+  },
+  spec: SubmittedDraftClearSpec,
+): void {
+  const chipHandle = target.chipRef.current;
+  if (!chipHandle) return;
+  const liveDomTrimmed = chipHandle.getSerializedText().trim();
+  const textUnchanged = liveDomTrimmed === spec.submittedSerializedTrimmed;
+  if (textUnchanged) {
+    target.setText('');
+    chipHandle.setPlainText('');
+    target.collapseExpanded?.();
+  } else {
+    if (chipHandle.removeSubmittedChips) {
+      chipHandle.removeSubmittedChips(
+        { linkIds: spec.submittedLinkIds, filePaths: spec.submittedAttPaths, selectionIds: spec.submittedSelIds },
+        true,
+      );
+    } else {
+      for (const lid of spec.submittedLinkIds) chipHandle.removeSessionLinkChip(lid, true);
+    }
+    if (spec.remainingLinksCount === 0 && (spec.submittedPlainTrimmed || spec.submittedStatePlain)) {
+      // 只删前导已提交纯文本（trimLeadingPlainText 会局部修改文本节点并 emit），不调用 setPlainText 以免抹除并发新增的选区/文件胶囊。
+      const trimmed =
+        (spec.submittedPlainTrimmed && chipHandle.trimLeadingPlainText?.(spec.submittedPlainTrimmed)) ||
+        (spec.submittedStatePlain &&
+          spec.submittedStatePlain !== spec.submittedPlainTrimmed &&
+          chipHandle.trimLeadingPlainText?.(spec.submittedStatePlain));
+      if (!trimmed && !chipHandle.trimLeadingPlainText && spec.submittedPlainTrimmed) {
+        const afterStrip = chipHandle.getSerializedText().trim();
+        if (afterStrip.startsWith(spec.submittedPlainTrimmed)) {
+          const suffix = afterStrip.slice(spec.submittedPlainTrimmed.length).trimStart();
+          target.setText(suffix);
+          chipHandle.setPlainText(suffix);
+        }
+      }
+    }
+  }
+  target.setAttachments((prev) => {
+    if (!Array.isArray(prev)) return [];
+    for (const a of prev) if (spec.submittedAttPaths.has(a.path) && a.preview) URL.revokeObjectURL(a.preview);
+    return prev.filter((a) => !spec.submittedAttPaths.has(a.path));
+  });
+}
+
+function reconcileUnmountedChatStoreDraft(sessionId: string, spec: SubmittedDraftClearSpec): void {
+  useChatStore.setState((s) => {
+    const curDraft = s.drafts[sessionId] ?? '';
+    const curAtts = s.draftAttachments[sessionId] ?? [];
+    const curSnap = s.draftSegments[sessionId];
+    let nextDraft = curDraft;
+    const curTrim = curDraft.trim();
+    if (curTrim === spec.submittedPlainTrimmed || curTrim === spec.submittedStatePlain) {
+      nextDraft = '';
+    } else if (spec.submittedPlainTrimmed && curDraft.trimStart().startsWith(spec.submittedPlainTrimmed)) {
+      nextDraft = curDraft.trimStart().slice(spec.submittedPlainTrimmed.length).trimStart();
+    } else if (spec.submittedStatePlain && curDraft.trimStart().startsWith(spec.submittedStatePlain)) {
+      nextDraft = curDraft.trimStart().slice(spec.submittedStatePlain.length).trimStart();
+    }
+    const nextAtts = curAtts.filter((a) => !spec.submittedAttPaths.has(a.path));
+    let nextSnap = curSnap;
+    if (curSnap) {
+      const filteredSegs = curSnap.segments.filter((seg) => {
+        if (seg.type === 'sessionLink' && spec.submittedLinkIds.has(seg.id)) return false;
+        if (seg.type === 'file' && spec.submittedAttPaths.has(seg.path)) return false;
+        if ((seg.type === 'sel' || seg.type === 'ann') && spec.submittedSelIds?.has(seg.id)) return false;
+        return true;
+      });
+      const remainingSegs = nextDraft === '' ? filteredSegs.filter((seg) => seg.type !== 'text') : filteredSegs;
+      nextSnap =
+        remainingSegs.length > 0 || nextDraft.length > 0
+          ? { text: nextDraft, segments: remainingSegs }
+          : undefined;
+    }
+    return {
+      ...(nextDraft !== curDraft ? { drafts: { ...s.drafts, [sessionId]: nextDraft } } : {}),
+      ...(nextAtts.length !== curAtts.length
+        ? { draftAttachments: { ...s.draftAttachments, [sessionId]: nextAtts } }
+        : {}),
+      ...(nextSnap !== curSnap ? { draftSegments: { ...s.draftSegments, [sessionId]: nextSnap } } : {}),
+    };
+  });
 }
 
 export interface ComposerSendContext {
@@ -73,7 +179,13 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
   // DOM 的完整序列化（含 `name(path)` / `⟦SL:id⟧`），并剪除无 store 背书的孤立标记防泄漏进引擎/气泡。
   const rawSerializedText = ctx.chipRef.current?.getSerializedText()?.trim() ?? ctx.text.trim();
   const storeLinks = useSessionLinkStore.getState().getDraftLinks(ctx.sessionId);
-  const sessionLinks = ctx.sessionLinks?.length ? ctx.sessionLinks : storeLinks.length ? storeLinks : undefined;
+  const rawSessionLinks = ctx.sessionLinks?.length ? ctx.sessionLinks : storeLinks.length ? storeLinks : undefined;
+  const sessionLinks = rawSessionLinks
+    ? reconcileSessionLinkDraftArchiveStates(rawSessionLinks, (targetId) => {
+        const meta = useChatStore.getState().sessions.find((m) => m.id === targetId);
+        return meta ? Boolean(meta.archived) : undefined;
+      })
+    : undefined;
   const rawText = pruneOrphanSessionLinkMarkers(rawSerializedText, sessionLinks).trim();
   const hasLinks = (sessionLinks?.length ?? 0) > 0;
   if (!rawText && ctx.attachments.length === 0 && ctx.selections.length === 0 && !hasLinks) return;
@@ -137,6 +249,21 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
       ctx.onSent?.('blocked');
       return;
     }
+    if (ctx.xagentDispatch?.targets?.length) {
+      showToast({ message: ctx.t('sessionLinkXAgentConflictToast'), kind: 'warn' });
+      return;
+    }
+    const dispatchValidation = validateSessionLinkDispatchInput({
+      text: rawText,
+      links: sessionLinks,
+      hasAttachments: ctx.attachments.length > 0,
+      hasSelections: ctx.selections.length > 0,
+    });
+    if (!dispatchValidation.ok) {
+      showToast({ message: ctx.t('sessionLinkEmptyDispatchToast'), kind: 'warn' });
+      ctx.onSent?.('blocked');
+      return;
+    }
     if (inFlightLinkDispatches.has(ctx.sessionId)) return;
     const fullText = rawText;
     const displayText = expandSessionLinkDisplayText(rawText, sessionLinks) || rawText;
@@ -150,7 +277,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
       selectionKeys: sels?.map((s) => s.id),
       ...(effectiveEffort ? { effort: effectiveEffort } : {}),
     });
-    const clientNonce = stableLinkNonce(ctx.sessionId, fingerprint);
+    const clientNonce = useSessionLinkStore.getState().resolveLinkNonce(ctx.sessionId, fingerprint);
     const submittedSerializedTrimmed = rawSerializedText.trim();
     const submittedPlainTrimmed = stripSessionLinkMarkers(rawText).trim();
     const submittedStatePlain = ctx.text.trim();
@@ -176,7 +303,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
           inFlightLinkDispatches.delete(ctx.sessionId);
           if (!ack.ok) {
             if (shouldRotateSessionLinkNonce(ack)) {
-              pendingLinkNonces.delete(ctx.sessionId);
+              useSessionLinkStore.getState().clearLinkNonce(ctx.sessionId);
             }
             showToast({
               message:
@@ -187,7 +314,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
             ctx.onSent?.(ack.blockedReason ? 'blocked' : 'failed');
             return;
           }
-          pendingLinkNonces.delete(ctx.sessionId);
+          useSessionLinkStore.getState().clearLinkNonce(ctx.sessionId);
           const liveLinks = useSessionLinkStore.getState().getDraftLinks(ctx.sessionId);
           const remainingLinks = liveLinks.filter((l) => !submittedLinkIds.has(l.id));
           if (remainingLinks.length > 0) {
@@ -197,44 +324,26 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
             useSessionLinkStore.getState().clearDraftLinks(ctx.sessionId);
           }
           if (submittedHadSwarm) ctx.setSwarmMode?.(false);
-          // 仅清理提交瞬间快照对应的内容：若用户在 await 期间继续输入/加附件/加选区/加链接，保留增量编辑不被抹掉。
-          const liveDomTrimmed = ctx.chipRef.current?.getSerializedText().trim();
-          const textUnchanged = liveDomTrimmed === undefined || liveDomTrimmed === submittedSerializedTrimmed;
-          if (textUnchanged) {
-            ctx.setText('');
-            ctx.chipRef.current?.setPlainText('');
-            ctx.collapseExpanded();
+          const clearSpec: SubmittedDraftClearSpec = {
+            submittedPlainTrimmed,
+            submittedStatePlain,
+            submittedSerializedTrimmed,
+            submittedLinkIds,
+            submittedAttPaths,
+            submittedSelIds,
+            remainingLinksCount: remainingLinks.length,
+          };
+          if (ctx.chipRef.current) {
+            applySubmittedDraftClearToComposer(ctx, clearSpec);
           } else {
-            const chipHandle = ctx.chipRef.current;
-            if (chipHandle) {
-              if (chipHandle.removeSubmittedChips) {
-                chipHandle.removeSubmittedChips(
-                  { linkIds: submittedLinkIds, filePaths: submittedAttPaths, selectionIds: submittedSelIds },
-                  true,
-                );
-              } else {
-                for (const lid of submittedLinkIds) chipHandle.removeSessionLinkChip(lid, true);
-              }
-              if (remainingLinks.length === 0 && (submittedPlainTrimmed || submittedStatePlain)) {
-                // 只删前导已提交纯文本（trimLeadingPlainText 会局部修改文本节点并 emit），不调用 setPlainText 以免抹除并发新增的选区/文件胶囊。
-                const trimmed =
-                  (submittedPlainTrimmed && chipHandle.trimLeadingPlainText?.(submittedPlainTrimmed)) ||
-                  (submittedStatePlain &&
-                    submittedStatePlain !== submittedPlainTrimmed &&
-                    chipHandle.trimLeadingPlainText?.(submittedStatePlain));
-                if (!trimmed && !chipHandle.trimLeadingPlainText && submittedPlainTrimmed) {
-                  const afterStrip = chipHandle.getSerializedText().trim();
-                  if (afterStrip.startsWith(submittedPlainTrimmed)) {
-                    const suffix = afterStrip.slice(submittedPlainTrimmed.length).trimStart();
-                    ctx.setText(suffix);
-                    chipHandle.setPlainText(suffix);
-                  }
-                }
-              }
+            // 提交在途切走导致原 Composer 卸载：先清 useChatStore 草稿快照，并通知已重挂的新实例同步清理。
+            reconcileUnmountedChatStoreDraft(ctx.sessionId, clearSpec);
+            for (const a of ctx.attachments) if (a.preview) URL.revokeObjectURL(a.preview);
+            const activeSet = activeComposerReconcilers.get(ctx.sessionId);
+            if (activeSet) {
+              for (const reconcileFn of activeSet) reconcileFn(clearSpec);
             }
           }
-          for (const a of ctx.attachments) if (a.preview) URL.revokeObjectURL(a.preview);
-          ctx.setAttachments((prev) => (Array.isArray(prev) ? prev.filter((a) => !submittedAttPaths.has(a.path)) : []));
           if (submittedSelIds) {
             for (const sid of submittedSelIds) {
               useChatStore.getState().removeSelection(ctx.sessionId, sid);
@@ -263,7 +372,17 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     return;
   }
 
-  const fullText = ctx.swarmMode ? applySwarmSlashPrefix(rawText) : rawText;
+  const plainTextWithoutMarkers = stripSessionLinkMarkers(rawText).trim();
+  const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
+  const promptText =
+    hasLinks &&
+    !linkPlan.hasDispatch &&
+    !plainTextWithoutMarkers &&
+    ctx.attachments.length === 0 &&
+    ctx.selections.length === 0
+      ? `${rawText} ${buildImplicitSessionLinkPrompt(rawText, sessionLinks!, lang)}`.trim()
+      : rawText;
+  const fullText = ctx.swarmMode ? applySwarmSlashPrefix(promptText) : promptText;
   ctx.setText('');
   for (const a of ctx.attachments) if (a.preview) URL.revokeObjectURL(a.preview);
   ctx.setAttachments([]);

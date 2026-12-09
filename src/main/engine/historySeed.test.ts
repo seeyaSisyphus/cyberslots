@@ -606,4 +606,74 @@ describe('historySeed (English localization)', () => {
       setMainLang('zh');
     }
   });
+
+  it('展开历史种子里的 ⟦SL:id⟧ 胶囊并在孤立标记与纯元信息场景不泄露裸标记', () => {
+    const text = serializeHistory([
+      {
+        kind: 'user',
+        id: 'u-sl-1',
+        turnId: 1,
+        text: 'Compare ⟦SL:l1⟧ and ⟦SL:orphan⟧',
+        sessionLinks: [{ id: 'l1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' }],
+        createdAt: 100,
+      },
+      {
+        kind: 'user',
+        id: 'u-sl-2',
+        turnId: 2,
+        text: 'Meta only ask',
+        sessionLinks: [{ id: 'l2', targetSessionId: 's-pay', targetTitle: 'Payments', mode: 'read', readScope: 'recent_3' }],
+        createdAt: 200,
+      },
+    ]);
+    expect(text).toContain('【用户】Compare [📖 Auth] and');
+    expect(text).toContain('引用对话: 📖 Payments');
+    expect(text).not.toContain('⟦SL:');
+
+    // 紧预算触发 omissionLine 时，被省略轮次的提问摘要同样展开 ⟦SL:id⟧ 与 standalone sessionLinks，不泄露裸标记
+    const tightStats = serializeHistoryWithStats(
+      [
+        {
+          kind: 'user',
+          id: 'u-omit-1',
+          turnId: 1,
+          text: 'Compare ⟦SL:l1⟧ and ⟦SL:orphan⟧',
+          sessionLinks: [{ id: 'l1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' }],
+          createdAt: 100,
+        },
+        { kind: 'text', id: 'a-omit-1', turnId: 1, text: 'Long answer '.repeat(25), streaming: false, createdAt: 110 },
+        {
+          kind: 'user',
+          id: 'u-omit-2',
+          turnId: 2,
+          text: 'Check standalone',
+          sessionLinks: [{ id: 'l2', targetSessionId: 's-pay', targetTitle: 'Payments', mode: 'read', readScope: 'recent_3' }],
+          createdAt: 200,
+        },
+        { kind: 'text', id: 'a-omit-2', turnId: 2, text: 'Second answer '.repeat(25), streaming: false, createdAt: 210 },
+        { kind: 'user', id: 'u-keep-3', turnId: 3, text: 'Latest question', createdAt: 300 },
+        { kind: 'text', id: 'a-keep-3', turnId: 3, text: 'Latest answer', streaming: false, createdAt: 310 },
+      ],
+      { budget: 500, recentTurns: 1 },
+    );
+    expect(tightStats.droppedTurns).toBe(2);
+    expect(tightStats.text).toContain('已省略');
+    expect(tightStats.text).toContain('Compare [📖 Auth] and');
+    expect(tightStats.text).toContain('📖 Payments Check standalone');
+    expect(tightStats.text).not.toContain('⟦SL:');
+
+    // 自动回传信封 <session_link_return> 在历史种子中转成人类可读纯文本（不泄漏 XML 外壳）
+    const returnSeed = serializeHistory([
+      {
+        kind: 'user',
+        id: 'u-ret-seed',
+        turnId: 1,
+        text: '<session_link_return link_id="sl_s1" from_session="B" from_title="Worker B">\n修复已完成。\n</session_link_return>',
+        createdAt: 100,
+      },
+    ]);
+    expect(returnSeed).toContain('[跨对话回传:  Worker B]');
+    expect(returnSeed).toContain('修复已完成。');
+    expect(returnSeed).not.toContain('<session_link_return');
+  });
 });

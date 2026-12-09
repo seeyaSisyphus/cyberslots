@@ -10,56 +10,68 @@
  *   聚合防抖、用户输入让路及停止/错误锁存 fail-closed）。
  */
 
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
-import { redactErrorRaw } from '@shared/errorDetail';
 import { serializeSelections } from '@shared/selectionChips';
 import {
   DEFAULT_SESSION_LINK_SETTINGS,
   SESSION_LINK_PROTOCOL_VERSION,
   SESSION_LINK_TOTAL_READ_CHARS,
   computeWorkspaceScopeKey,
-  createSessionLinkDraftId,
   deriveSessionLinkExecutionPlan,
   isEligibleSessionLinkTarget,
   isSessionHiddenFromLinkCatalog,
   sanitizeSessionLinkDraftItems,
-  sanitizeSessionLinkReadScope,
   validateRawSessionLinkDispatchRequest,
   type SessionLinkCandidate,
   type SessionLinkDispatchAck,
   type SessionLinkDraftItem,
   type SessionLinkLoopReason,
   type SessionLinkOutlineResponse,
-  type SessionLinkPromptMeta,
+  type SessionLinkReadScope,
   type SessionLinkRecordView,
   type SessionLinkSystemNotice,
   type SessionLinkUiStateSnapshot,
 } from '@shared/sessionLink';
-import {
-  buildImplicitSessionLinkPrompt,
-  expandSessionLinkDisplayText,
-} from '@shared/sessionLinkChips';
+import { validateSessionLinkDispatchInput } from '@shared/sessionLinkChips';
+import type { SessionSliceOutput } from '@shared/sessionLinkSlice';
 import {
   evaluateSessionLinkDispatchGuard,
   resolveActiveChainLineage,
 } from '@shared/sessionLinkLoopGuard';
-import { scopeDefaultBudget, type SessionSliceOutput } from '@shared/sessionLinkSlice';
 import { SessionScopedRegistry } from '@shared/sessionScopedRegistry';
-import { truncateOneLine } from '@shared/text';
 import type { McpToolCallMeta, McpToolResult } from '../infra/mcpLoopback';
 import { log } from '../log/logger';
 import { SessionLinkReader } from './SessionLinkReader';
 import {
-  ackFromExistingNonceRecord,
+  SessionLinkTurnQuotaTracker,
+  handleSessionLinkMcpToolCall,
+} from './sessionLinkMcpHandler';
+import {
   assembleAutoReturnBatch,
+  buildDispatchedAuditNotice,
+  buildDispatchTargetPromptArtifacts,
+  buildLoopBlockedArtifacts,
+  buildReturnedAuditNotice,
   buildSessionsMcpManifestJson,
+  classifyAutoReturnGate,
   classifySettlementFailure,
+  clearNonceEntriesForSession,
+  computeDispatchBudgetAllocation,
+  computeSubmitNonceKey,
+  createDispatchRecordAndPromptMeta,
+  createSessionLinkAlert,
+  evictNonceCacheIfFull,
+  extractRawDispatchTargetId,
   extractTurnSummary,
+  extractUiDispatchSourceContext,
   formatAuditNoticeFallbackText,
-  formatLoopReasonText,
-  mcpTextResult,
+  hasMidFlightDispatchAborted,
+  lookupNonceReplayAck,
+  recoverOrphanRecordFromOutbox,
+  resolveDispatchStopOrCancelError,
   safeSessionLinkError,
+  validateSourceContextDispatchSnapshot,
 } from './sessionLinkReturnHelpers';
 import type { SessionLinkStore } from './SessionLinkStore';
 import type {
@@ -81,12 +93,6 @@ const MAX_COMPLETION_RETRIES = 32;
 const MAX_ACTIVE_LINKS = 200;
 const MAX_NONCE_CACHE = 128;
 
-interface TurnQuotaLedger {
-  generation: number;
-  readUsed: number;
-  fanoutUsed: number;
-}
-
 export interface SessionLinkServiceDeps {
   sessions: SessionLinkSessionPort;
   settings: SessionLinkSettingsPort;
@@ -102,22 +108,32 @@ export class SessionLinkService implements SessionLinkServicePort {
   private readonly sessionResources = new SessionScopedRegistry({
     evictionPolicy: { kind: 'session-bound' },
   });
-  private readonly turnQuotas = this.sessionResources.createMap<string, TurnQuotaLedger>();
-  private nextQuotaGen = 1;
+  private readonly quotas = new SessionLinkTurnQuotaTracker(this.sessionResources);
   private readonly closedSessions = new Set<string>();
   private readonly archivedStates = new Map<string, boolean>();
   private readonly unarchivedWakeSources = new Set<string>();
   private readonly composerActiveUntil = this.sessionResources.createMap<string, number>();
   private readonly lifecycleEpoch = new Map<string, number>();
+  private readonly deletionEpoch = new Map<string, number>();
   private readonly pendingReturns = new Map<
     string,
     { timer?: ReturnType<typeof setTimeout>; linkIds: string[]; retries: number; alerted?: boolean }
   >();
   private readonly deferredReturnSources = new Set<string>();
-  private readonly deferredSummaryReads = new Map<string, CommandSettlementView>();
-  private readonly settlementRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly errorHoldAlerted = new Set<string>();
+  private readonly deferredSummaryReads = new Map<
+    string,
+    { settlement: CommandSettlementView; attempt: number; targetWasClosed?: boolean }
+  >();
+  private readonly settlementRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly completionInFlight = new Set<string>();
+  private readonly autoReturnInFlight = new Set<string>();
+  private readonly deletedBeforeInit = new Set<string>();
+  private readonly dismissedBeforeInit = new Set<string>();
+  private initialized = false;
   private readonly settlementUnsubs = new Map<string, () => void>();
   private readonly nonceCache = new Map<string, SessionLinkDispatchAck | Promise<SessionLinkDispatchAck>>();
+  private readonly nonceMeta = new Map<string, { sourceSessionId: string; targetSessionId?: string }>();
   private stopped = false;
   private readonly now: () => number;
   private readonly returnDebounceMs: number;
@@ -128,56 +144,6 @@ export class SessionLinkService implements SessionLinkServicePort {
     this.now = deps.now ?? (() => Date.now());
     this.returnDebounceMs = deps.returnDebounceMs ?? AUTO_RETURN_DEBOUNCE_MS;
     this.completionRetryBaseMs = Math.max(1, deps.completionRetryBaseMs ?? 250);
-  }
-
-  private getOrCreateTurnQuota(sessionId: string): TurnQuotaLedger {
-    let ledger = this.turnQuotas.get(sessionId);
-    if (!ledger) {
-      ledger = { generation: this.nextQuotaGen++, readUsed: 0, fanoutUsed: 0 };
-      this.turnQuotas.set(sessionId, ledger);
-    }
-    return ledger;
-  }
-
-  private reserveTurnRead(
-    sessionId: string,
-    desiredChars: number,
-    minChars: number,
-  ):
-    | { ok: true; generation: number; reserved: number; remainingBefore: number }
-    | { ok: false; used: number } {
-    const ledger = this.getOrCreateTurnQuota(sessionId);
-    const remaining = SESSION_LINK_TOTAL_READ_CHARS - ledger.readUsed;
-    if (remaining < minChars) {
-      return { ok: false, used: ledger.readUsed };
-    }
-    const reserved = Math.min(remaining, Math.max(minChars, desiredChars));
-    ledger.readUsed += reserved;
-    return { ok: true, generation: ledger.generation, reserved, remainingBefore: remaining };
-  }
-
-  private settleTurnRead(
-    sessionId: string,
-    reservation: { generation: number; reserved: number; remainingBefore: number },
-    actualChars: number,
-  ): void {
-    const ledger = this.turnQuotas.get(sessionId);
-    if (!ledger || ledger.generation !== reservation.generation) return;
-    const consumed = Math.min(reservation.remainingBefore, Math.max(0, actualChars));
-    ledger.readUsed = Math.max(0, ledger.readUsed - reservation.reserved + consumed);
-  }
-
-  private reserveTurnFanout(sessionId: string): { generation: number; fanoutBefore: number } {
-    const ledger = this.getOrCreateTurnQuota(sessionId);
-    const fanoutBefore = ledger.fanoutUsed;
-    ledger.fanoutUsed += 1;
-    return { generation: ledger.generation, fanoutBefore };
-  }
-
-  private rollbackTurnFanout(sessionId: string, generation: number): void {
-    const ledger = this.turnQuotas.get(sessionId);
-    if (!ledger || ledger.generation !== generation) return;
-    ledger.fanoutUsed = Math.max(0, ledger.fanoutUsed - 1);
   }
 
   private syncArchivedTransition(meta: SessionMeta | undefined): void {
@@ -212,6 +178,17 @@ export class SessionLinkService implements SessionLinkServicePort {
   async init(): Promise<void> {
     await this.deps.store.ensureLoaded();
     if (this.stopped) return;
+    let preInitChanged = false;
+    for (const deletedId of this.deletedBeforeInit) {
+      if (this.applyDeletedSessionToStore(deletedId)) preInitChanged = true;
+    }
+    this.deletedBeforeInit.clear();
+    for (const scope of this.dismissedBeforeInit) {
+      if (this.deps.store.dismissAlerts(scope === '*' ? undefined : scope)) preInitChanged = true;
+    }
+    this.dismissedBeforeInit.clear();
+    if (preInitChanged) await this.deps.store.flush();
+    if (this.stopped) return;
     for (const meta of this.deps.sessions.list()) {
       this.archivedStates.set(meta.id, Boolean(meta.archived));
     }
@@ -225,26 +202,9 @@ export class SessionLinkService implements SessionLinkServicePort {
     for (const meta of this.deps.sessions.list()) {
       const queued = this.deps.sessions.outboxList?.(meta.id) ?? [];
       for (const it of queued) {
-        const slMeta = it.sessionLink;
-        if (!slMeta?.linkId || this.deps.store.getRecord(slMeta.linkId)) continue;
-        const ts = typeof it.createdAt === 'number' ? it.createdAt : this.now();
-        const recovered: SessionLinkRecordView = {
-          linkId: slMeta.linkId,
-          sourceSessionId: slMeta.source.sessionId,
-          sourceTitle: slMeta.source.title,
-          targetSessionId: meta.id,
-          targetTitle: meta.title || meta.id,
-          targetEngine: meta.engine,
-          targetMessageId: it.id,
-          mode: 'dispatch',
-          awaitReturn: Boolean(slMeta.awaitReturn),
-          status: 'pending',
-          createdAt: ts,
-          updatedAt: ts,
-          depth: slMeta.depth ?? 1,
-          rootSessionId: slMeta.rootSessionId ?? slMeta.source.sessionId,
-          via: slMeta.via ?? 'ui',
-        };
+        if (!it.sessionLink?.linkId || this.deps.store.getRecord(it.sessionLink.linkId)) continue;
+        const recovered = recoverOrphanRecordFromOutbox(meta, it, this.now());
+        if (!recovered) continue;
         this.deps.store.upsertRecord(recovered);
         resumedPending.push(recovered);
         recoveredOrphans = true;
@@ -264,7 +224,7 @@ export class SessionLinkService implements SessionLinkServicePort {
     for (const rec of pendingCompletions) {
       if (this.stopped) return;
       const settlement: CommandSettlementView = { status: 'done', turnId: rec.settlementTurnId };
-      this.deferredSummaryReads.set(rec.linkId, settlement);
+      this.deferredSummaryReads.set(rec.linkId, { settlement, attempt: 0 });
       void this.onLinkCommandSettled(rec.linkId, settlement, 0);
     }
 
@@ -288,6 +248,7 @@ export class SessionLinkService implements SessionLinkServicePort {
     }
     if (reconciledReturns.length > 0) await this.deps.store.flush();
     if (this.stopped) return;
+    this.initialized = true;
     this.emitState();
   }
 
@@ -305,12 +266,17 @@ export class SessionLinkService implements SessionLinkServicePort {
       if (entry.timer) clearTimeout(entry.timer);
     }
     this.pendingReturns.clear();
-    for (const timer of this.settlementRetryTimers) {
+    for (const timer of this.settlementRetryTimers.values()) {
       clearTimeout(timer);
     }
     this.settlementRetryTimers.clear();
     this.deferredReturnSources.clear();
+    this.errorHoldAlerted.clear();
     this.deferredSummaryReads.clear();
+    this.deletedBeforeInit.clear();
+    this.dismissedBeforeInit.clear();
+    this.nonceCache.clear();
+    this.nonceMeta.clear();
     this.sessionResources.disposeAll();
     await this.deps.store.flush();
   }
@@ -344,6 +310,16 @@ export class SessionLinkService implements SessionLinkServicePort {
     return this.reader.getOutline(req);
   }
 
+  async getSourceOutline(req: {
+    hostSessionId: string;
+    offset?: number;
+    limit?: number;
+    charBudget?: number;
+  }): Promise<SessionLinkOutlineResponse> {
+    await this.deps.store.ensureLoaded();
+    return this.reader.getSourceOutline(req);
+  }
+
   async readSlice(req: SessionLinkReadSliceRequest): Promise<SessionSliceOutput> {
     await this.deps.store.ensureLoaded();
     return this.reader.readSlice(req);
@@ -373,7 +349,7 @@ export class SessionLinkService implements SessionLinkServicePort {
   }
 
   onTurnEnded(sessionId: string): void {
-    this.turnQuotas.delete(sessionId);
+    this.quotas.clear(sessionId);
     const pending = this.pendingReturns.get(sessionId);
     if (pending && pending.linkIds.length > 0) {
       if (pending.timer) clearTimeout(pending.timer);
@@ -410,15 +386,18 @@ export class SessionLinkService implements SessionLinkServicePort {
   onSessionActivated(sessionId: string): void {
     if (this.stopped || !sessionId) return;
     if (this.deferredSummaryReads.size > 0) {
-      for (const [linkId, settlement] of [...this.deferredSummaryReads.entries()]) {
+      for (const [linkId, entry] of [...this.deferredSummaryReads.entries()]) {
+        if (this.completionInFlight.has(linkId)) continue;
         const rec = this.deps.store.getRecord(linkId);
         if (!rec || (rec.status !== 'pending' && rec.status !== 'running')) {
           this.deferredSummaryReads.delete(linkId);
+          this.clearSettlementRetryTimer(linkId);
           continue;
         }
-        if (rec.targetSessionId === sessionId) {
+        if (rec.targetSessionId === sessionId && (!this.settlementRetryTimers.has(linkId) || entry.targetWasClosed)) {
           this.deferredSummaryReads.delete(linkId);
-          void this.onLinkCommandSettled(linkId, settlement, 0);
+          this.clearSettlementRetryTimer(linkId);
+          void this.onLinkCommandSettled(linkId, entry.settlement, entry.attempt);
         }
       }
     }
@@ -428,6 +407,11 @@ export class SessionLinkService implements SessionLinkServicePort {
     if (meta.status === 'closed' && !this.unarchivedWakeSources.has(sessionId)) return;
     this.closedSessions.delete(sessionId);
     if (!this.deferredReturnSources.has(sessionId)) return;
+    const stillErrorHeld =
+      Boolean(this.deps.sessions.isErrorHeld?.(sessionId)) ||
+      this.deps.sessions.automatedPromptBlockingStatus?.(sessionId) === 'awaiting';
+    if (stillErrorHeld) return;
+    this.errorHoldAlerted.delete(sessionId);
     this.deferredReturnSources.delete(sessionId);
     for (const rec of this.deps.store.listRecords()) {
       if (rec.sourceSessionId === sessionId && rec.status === 'completed' && rec.awaitReturn && !rec.returnedAt) {
@@ -442,16 +426,23 @@ export class SessionLinkService implements SessionLinkServicePort {
       this.syncArchivedTransition(meta);
     }
     if (this.deferredSummaryReads.size > 0) {
-      for (const [linkId, settlement] of [...this.deferredSummaryReads.entries()]) {
+      for (const [linkId, entry] of [...this.deferredSummaryReads.entries()]) {
+        if (this.completionInFlight.has(linkId)) continue;
         const rec = this.deps.store.getRecord(linkId);
         if (!rec || (rec.status !== 'pending' && rec.status !== 'running')) {
           this.deferredSummaryReads.delete(linkId);
+          this.clearSettlementRetryTimer(linkId);
           continue;
         }
         const tMeta = this.deps.sessions.metaOf(rec.targetSessionId);
-        if (tMeta && (tMeta.status !== 'closed' || rec.completionPending)) {
+        if (
+          tMeta &&
+          tMeta.status !== 'closed' &&
+          (!this.settlementRetryTimers.has(linkId) || entry.targetWasClosed)
+        ) {
           this.deferredSummaryReads.delete(linkId);
-          void this.onLinkCommandSettled(linkId, settlement, 0);
+          this.clearSettlementRetryTimer(linkId);
+          void this.onLinkCommandSettled(linkId, entry.settlement, entry.attempt);
         }
       }
     }
@@ -468,17 +459,70 @@ export class SessionLinkService implements SessionLinkServicePort {
     }
   }
 
+  private clearSettlementRetryTimer(linkId: string): void {
+    const timer = this.settlementRetryTimers.get(linkId);
+    if (timer) {
+      clearTimeout(timer);
+      this.settlementRetryTimers.delete(linkId);
+    }
+  }
+
+  private removePendingOutboxForRecord(rec: SessionLinkRecordView): void {
+    if (
+      typeof this.deps.sessions.outboxRemove !== 'function' ||
+      typeof this.deps.sessions.outboxList !== 'function'
+    ) {
+      return;
+    }
+    const queued = this.deps.sessions.outboxList(rec.targetSessionId) ?? [];
+    const cmdId = `sl_cmd_${rec.linkId}`;
+    for (const item of queued) {
+      if (item.commandId === cmdId || (rec.targetMessageId && item.id === rec.targetMessageId)) {
+        this.deps.sessions.outboxRemove(rec.targetSessionId, item.id);
+      }
+    }
+  }
+
+  private applyDeletedSessionToStore(sessionId: string): boolean {
+    let removedOutbox = false;
+    for (const rec of this.deps.store.listRecords()) {
+      if (rec.status === 'pending' && rec.sourceSessionId === sessionId && rec.targetSessionId !== sessionId) {
+        const unsub = this.settlementUnsubs.get(rec.linkId);
+        if (unsub) {
+          this.settlementUnsubs.delete(rec.linkId);
+          try {
+            unsub();
+          } catch {
+            /* ignore */
+          }
+        }
+        this.clearSettlementRetryTimer(rec.linkId);
+        this.removePendingOutboxForRecord(rec);
+        removedOutbox = true;
+      }
+    }
+    clearNonceEntriesForSession(this.nonceCache, this.nonceMeta, this.deps.store.listRecords(), sessionId);
+    const storeChanged = this.deps.store.cancelByDeletedSession(sessionId);
+    return storeChanged || removedOutbox;
+  }
+
   onSessionDeleted(sessionId: string): void {
+    if (!this.initialized) {
+      this.deletedBeforeInit.add(sessionId);
+    }
     this.closedSessions.delete(sessionId);
     this.archivedStates.delete(sessionId);
     this.unarchivedWakeSources.delete(sessionId);
     this.deferredReturnSources.delete(sessionId);
+    this.errorHoldAlerted.delete(sessionId);
     this.lifecycleEpoch.set(sessionId, (this.lifecycleEpoch.get(sessionId) ?? 0) + 1);
+    this.deletionEpoch.set(sessionId, (this.deletionEpoch.get(sessionId) ?? 0) + 1);
     this.sessionResources.disposeSession(sessionId);
     for (const [linkId] of [...this.deferredSummaryReads.entries()]) {
       const rec = this.deps.store.getRecord(linkId);
       if (!rec || rec.sourceSessionId === sessionId || rec.targetSessionId === sessionId) {
         this.deferredSummaryReads.delete(linkId);
+        this.clearSettlementRetryTimer(linkId);
       }
     }
     for (const [linkId, unsub] of [...this.settlementUnsubs.entries()]) {
@@ -504,17 +548,15 @@ export class SessionLinkService implements SessionLinkServicePort {
         this.pendingReturns.delete(srcId);
       }
     }
-    for (const r of this.deps.store.listRecords()) {
-      if ((r.sourceSessionId === sessionId || r.targetSessionId === sessionId) && r.clientNonceKey) {
-        this.nonceCache.delete(r.clientNonceKey);
-      }
-    }
-    if (this.deps.store.cancelByDeletedSession(sessionId)) {
+    if (this.applyDeletedSessionToStore(sessionId)) {
       this.emitState();
     }
   }
 
   dismissAlerts(sessionId?: string): void {
+    if (!this.initialized) {
+      this.dismissedBeforeInit.add(sessionId ?? '*');
+    }
     if (this.deps.store.dismissAlerts(sessionId)) {
       this.emitState();
     }
@@ -523,12 +565,14 @@ export class SessionLinkService implements SessionLinkServicePort {
   async cancelLink(linkId: string): Promise<boolean> {
     await this.deps.store.ensureLoaded();
     this.deferredSummaryReads.delete(linkId);
+    this.clearSettlementRetryTimer(linkId);
     const rec = this.deps.store.getRecord(linkId);
     if (!rec || (rec.status !== 'pending' && rec.status !== 'running')) {
       return false;
     }
     if (rec.clientNonceKey) {
       this.nonceCache.delete(rec.clientNonceKey);
+      this.nonceMeta.delete(rec.clientNonceKey);
     }
     const unsub = this.settlementUnsubs.get(linkId);
     if (unsub) {
@@ -547,8 +591,38 @@ export class SessionLinkService implements SessionLinkServicePort {
       updatedAt: ts,
       settledAt: ts,
     });
+    if (rec.status === 'pending') {
+      this.removePendingOutboxForRecord(rec);
+    }
+    await this.deps.store.flush();
     this.emitState();
     return true;
+  }
+
+  async peekClientNonceReplay(
+    hostSessionId: string,
+    clientNonce: string,
+  ): Promise<SessionLinkDispatchAck | undefined> {
+    if (this.stopped) return undefined;
+    await this.deps.store.ensureLoaded();
+    if (this.stopped) return undefined;
+    const nonceKey = computeSubmitNonceKey(hostSessionId, clientNonce);
+    if (!nonceKey) return undefined;
+    const res = lookupNonceReplayAck({
+      nonceKey,
+      nonceCache: this.nonceCache,
+      nonceMeta: this.nonceMeta,
+      getRecordByNonceKey: (k) => this.deps.store.getRecordByClientNonceKey(k),
+      getPersistedAck: (k) => this.deps.store.getClientNonceAck(k),
+      hasSession: (id) => this.deps.sessions.hasSession(id),
+      getRecord: (id) => this.deps.store.getRecord(id),
+    });
+    if (!res) return undefined;
+    if (typeof (res as Promise<unknown>).then === 'function') {
+      const ack = await (res as Promise<SessionLinkDispatchAck>).catch(() => undefined);
+      return ack?.ok ? ack : undefined;
+    }
+    return (res as SessionLinkDispatchAck).ok ? (res as SessionLinkDispatchAck) : undefined;
   }
 
   async submitFromUi(req: SessionLinkSubmitUiRequest): Promise<SessionLinkDispatchAck> {
@@ -577,20 +651,24 @@ export class SessionLinkService implements SessionLinkServicePort {
       this.onSessionActivated(req.hostSessionId);
     }
 
-    const rawNonce = typeof req.clientNonce === 'string' ? req.clientNonce.trim() : '';
-    const nonceKey = rawNonce
-      ? createHash('sha256').update(`${req.hostSessionId}\0${rawNonce}`).digest('hex')
-      : '';
+    const nonceKey = computeSubmitNonceKey(req.hostSessionId, req.clientNonce);
+    const hasSess = (id: string): boolean => this.deps.sessions.hasSession(id);
+    const getRec = (id: string) => this.deps.store.getRecord(id);
     if (nonceKey) {
-      // 优先以记录当前真实状态为准：防初次回执 ok:true 后任务转为 cancelled/failed/blocked 仍被旧 ACK 掩盖。
-      const existingRec = this.deps.store.getRecordByClientNonceKey(nonceKey);
-      if (existingRec) return ackFromExistingNonceRecord(existingRec);
-      const persistedAck = this.deps.store.getClientNonceAck(nonceKey);
-      if (persistedAck) return persistedAck;
-      if (this.nonceCache.has(nonceKey)) {
-        return this.nonceCache.get(nonceKey)!;
-      }
+      const replayed = lookupNonceReplayAck({
+        nonceKey,
+        nonceCache: this.nonceCache,
+        nonceMeta: this.nonceMeta,
+        getRecordByNonceKey: (k) => this.deps.store.getRecordByClientNonceKey(k),
+        getPersistedAck: (k) => this.deps.store.getClientNonceAck(k),
+        hasSession: hasSess,
+        getRecord: getRec,
+      });
+      if (replayed) return replayed;
     }
+    const rawTargetId = extractRawDispatchTargetId(req.links);
+    const srcDelEpochAtStart = this.deletionEpoch.get(req.hostSessionId) ?? 0;
+    const targetDelEpochAtStart = rawTargetId ? (this.deletionEpoch.get(rawTargetId) ?? 0) : 0;
 
     const runSubmit = async (): Promise<SessionLinkDispatchAck> => {
       // 严禁畸形/缺失/归档目标的 dispatch 被 sanitize 静默丢弃后回落到宿主 A 跑模型。
@@ -624,15 +702,16 @@ export class SessionLinkService implements SessionLinkServicePort {
 
       if (!plan.hasDispatch || !plan.dispatchTarget) {
         const displayText = req.displayText ?? req.text;
+        const userMessageId = req.userMessageId || `sl_rd_${randomUUID().slice(0, 12)}`;
         const selPrefix = req.selections?.length ? serializeSelections(req.selections, lang) : '';
-        // 宿主即使空闲只要 Outbox 非空就必须走 FIFO 排队，绝不越过既有队首直接抢发。
+        // 宿主即使空闲只要 Outbox 非空就必须走 FIFO 排队，绝不越过既有队首直接抢发（selections 交由出队统一序列化，禁止预拼接导致双份信封）。
         if (this.isSessionBusyOrQueued(req.hostSessionId) && this.deps.sessions.enqueuePrompt) {
           await this.deps.sessions.enqueuePrompt({
             sessionId: req.hostSessionId,
-            text: selPrefix + req.text,
+            text: req.text,
             attachments: req.attachments,
             ...(req.effort ? { effort: req.effort } : {}),
-            clientId: req.userMessageId || `sl_rd_${randomUUID().slice(0, 12)}`,
+            clientId: userMessageId,
             selections: req.selections,
             displayText,
             sessionLinks: plan.readTargets.length > 0 ? plan.readTargets : undefined,
@@ -644,11 +723,12 @@ export class SessionLinkService implements SessionLinkServicePort {
           text: selPrefix + req.text,
           attachments: req.attachments,
           effort: req.effort,
-          userMessageId: req.userMessageId,
+          userMessageId,
           origin: 'user',
           selections: req.selections,
           displayText,
           sessionLinks: plan.readTargets.length > 0 ? plan.readTargets : undefined,
+          ack: 'dispatch',
         });
         if (!delivery.delivered) {
           return {
@@ -660,6 +740,22 @@ export class SessionLinkService implements SessionLinkServicePort {
         return { ok: true, mode: 'read' };
       }
 
+      if (plan.hasDispatch) {
+        const inputCheck = validateSessionLinkDispatchInput({
+          text: req.text,
+          links,
+          hasAttachments: Boolean(req.attachments?.length),
+          hasSelections: Boolean(req.selections?.length),
+        });
+        if (!inputCheck.ok) {
+          return {
+            ok: false,
+            mode: 'dispatch',
+            error: 'Dispatch task instructions cannot be empty without referenced or source context',
+          };
+        }
+      }
+
       return this.executeDispatch({
         sourceSessionId: req.hostSessionId,
         targetSessionId: plan.dispatchTarget.targetSessionId,
@@ -668,6 +764,7 @@ export class SessionLinkService implements SessionLinkServicePort {
         selections: req.selections,
         readLinks: plan.readTargets,
         awaitReturn: plan.dispatchTarget.awaitReturn ?? settings.defaultAwaitReturn,
+        sourceContext: extractUiDispatchSourceContext(plan.dispatchTarget),
         effort: req.effort,
         via: 'ui',
         lang,
@@ -678,36 +775,79 @@ export class SessionLinkService implements SessionLinkServicePort {
       });
     };
 
-    const p = runSubmit();
-    if (nonceKey) {
-      if (this.nonceCache.size >= MAX_NONCE_CACHE) {
-        const oldest = this.nonceCache.keys().next().value;
-        if (oldest !== undefined) this.nonceCache.delete(oldest);
-      }
-      this.nonceCache.set(nonceKey, p);
+    if (!nonceKey) {
+      return runSubmit();
+    }
+
+    evictNonceCacheIfFull(this.nonceCache, this.nonceMeta, MAX_NONCE_CACHE);
+    let guardedSubmit!: Promise<SessionLinkDispatchAck>;
+    guardedSubmit = (async (): Promise<SessionLinkDispatchAck> => {
       try {
-        const ack = await p;
-        if (ack.ok) {
-          this.nonceCache.set(nonceKey, ack);
-          this.deps.store.setClientNonceAck(nonceKey, ack);
-          try {
-            await this.deps.store.flushOrThrow();
-          } catch (flushErr) {
-            log.warn('sessionLink', 'client nonce ack flush failed (record nonceKey still durable)', {
-              nonceKey,
-              error: safeSessionLinkError(flushErr),
+        const ack = await runSubmit();
+        const resolvedTargetId = ack.targetSessionId || rawTargetId;
+        const deletedOrAbortedMidFlight = hasMidFlightDispatchAborted({
+          stopped: this.stopped,
+          srcDelEpochNow: this.deletionEpoch.get(req.hostSessionId) ?? 0,
+          srcDelEpochAtStart,
+          sourceSessionId: req.hostSessionId,
+          resolvedTargetId,
+          targetDelEpochNow: resolvedTargetId ? (this.deletionEpoch.get(resolvedTargetId) ?? 0) : 0,
+          targetDelEpochAtStart,
+          ack,
+          hasSession: hasSess,
+          getRecord: getRec,
+        });
+        const stillCurrent = this.nonceCache.get(nonceKey) === guardedSubmit;
+        if (ack.ok && !deletedOrAbortedMidFlight) {
+          if (stillCurrent) {
+            this.nonceCache.set(nonceKey, ack);
+            this.nonceMeta.set(nonceKey, {
+              sourceSessionId: req.hostSessionId,
+              ...(resolvedTargetId ? { targetSessionId: resolvedTargetId } : {}),
             });
+            this.deps.store.setClientNonceAck(nonceKey, ack, {
+              sourceSessionId: req.hostSessionId,
+              ...(resolvedTargetId ? { targetSessionId: resolvedTargetId } : {}),
+            });
+            try {
+              await this.deps.store.flushOrThrow();
+            } catch (flushErr) {
+              log.warn('sessionLink', 'client nonce ack flush failed (record nonceKey still durable)', {
+                nonceKey,
+                error: safeSessionLinkError(flushErr),
+              });
+            }
           }
-        } else {
+          return ack;
+        }
+        if (stillCurrent) {
           this.nonceCache.delete(nonceKey);
+          this.nonceMeta.delete(nonceKey);
+        }
+        if (ack.ok && deletedOrAbortedMidFlight) {
+          return {
+            ok: false,
+            mode: ack.mode,
+            linkId: ack.linkId,
+            targetSessionId: ack.targetSessionId,
+            error: 'Session was deleted or link terminated during dispatch',
+          };
         }
         return ack;
       } catch (err) {
-        this.nonceCache.delete(nonceKey);
+        if (this.nonceCache.get(nonceKey) === guardedSubmit) {
+          this.nonceCache.delete(nonceKey);
+          this.nonceMeta.delete(nonceKey);
+        }
         throw err;
       }
-    }
-    return p;
+    })();
+    this.nonceCache.set(nonceKey, guardedSubmit);
+    this.nonceMeta.set(nonceKey, {
+      sourceSessionId: req.hostSessionId,
+      ...(rawTargetId ? { targetSessionId: rawTargetId } : {}),
+    });
+    return guardedSubmit;
   }
 
   manifestJson(): string {
@@ -720,168 +860,28 @@ export class SessionLinkService implements SessionLinkServicePort {
     rawArgs: Record<string, unknown>,
     _meta?: McpToolCallMeta,
   ): Promise<McpToolResult> {
-    try {
-      if (this.stopped) {
-        return mcpTextResult('SessionLink service is stopped.', true);
-      }
-      await this.deps.store.ensureLoaded();
-      if (this.stopped) {
-        return mcpTextResult('SessionLink service is stopped.', true);
-      }
-      const settings = this.deps.settings.get() ?? DEFAULT_SESSION_LINK_SETTINGS;
-      if (!settings.enabled || !settings.mcpToolsEnabled) {
-        return mcpTextResult('SessionLink MCP tools are disabled in CyberSlots settings.', true);
-      }
-      const hostMeta = this.deps.sessions.metaOf(sessionId);
-      if (!hostMeta || hostMeta.archived || isSessionHiddenFromLinkCatalog(hostMeta)) {
-        return mcpTextResult(`Caller session ineligible or not found: ${sessionId}`, true);
-      }
-      this.closedSessions.delete(sessionId);
-      if (this.deferredReturnSources.has(sessionId)) {
-        this.onSessionActivated(sessionId);
-      }
-
-      switch (name) {
-        case 'session_list': {
-          const query = typeof rawArgs.query === 'string' ? rawArgs.query : undefined;
-          const includeArchived = rawArgs.include_archived === true;
-          const items = this.listCandidates({ hostSessionId: sessionId, query, includeArchived });
-          return mcpTextResult({ sessions: items });
-        }
-        case 'session_outline': {
-          const targetId = typeof rawArgs.session_id === 'string' ? rawArgs.session_id.trim() : '';
-          if (!targetId) return mcpTextResult('session_id is required', true);
-          const offset = typeof rawArgs.offset === 'number' ? rawArgs.offset : undefined;
-          const limit = typeof rawArgs.limit === 'number' ? rawArgs.limit : undefined;
-          const readRes = this.reserveTurnRead(sessionId, 6_000, 350);
-          if (!readRes.ok) {
-            return mcpTextResult(
-              `Per-turn SessionLink read budget exhausted (${readRes.used}/${SESSION_LINK_TOTAL_READ_CHARS} chars used).`,
-              true,
-            );
+    return handleSessionLinkMcpToolCall(
+      {
+        isStopped: () => this.stopped,
+        ensureStoreLoaded: () => this.deps.store.ensureLoaded(),
+        settings: this.deps.settings,
+        metaOf: (id) => this.deps.sessions.metaOf(id),
+        markSessionActiveForMcp: (id) => {
+          this.closedSessions.delete(id);
+          if (this.deferredReturnSources.has(id)) {
+            this.onSessionActivated(id);
           }
-          let committed = false;
-          try {
-            const outline = await this.getOutline({
-              hostSessionId: sessionId,
-              targetSessionId: targetId,
-              offset,
-              limit,
-              charBudget: readRes.reserved,
-            });
-            const serialized = JSON.stringify(outline);
-            this.settleTurnRead(sessionId, readRes, serialized.length);
-            committed = true;
-            return mcpTextResult(outline);
-          } finally {
-            if (!committed) this.settleTurnRead(sessionId, readRes, 0);
-          }
-        }
-        case 'session_read': {
-          const targetId = typeof rawArgs.session_id === 'string' ? rawArgs.session_id.trim() : '';
-          if (!targetId) return mcpTextResult('session_id is required', true);
-          const scope = sanitizeSessionLinkReadScope(rawArgs.scope, settings.defaultReadScope);
-          const turnIds = Array.isArray(rawArgs.turn_ids)
-            ? rawArgs.turn_ids.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-            : undefined;
-          const includeTools = rawArgs.include_tools === true;
-          const reqBudget = typeof rawArgs.char_budget === 'number' ? rawArgs.char_budget : undefined;
-
-          const readRes = this.reserveTurnRead(sessionId, reqBudget ?? scopeDefaultBudget(scope), 800);
-          if (!readRes.ok) {
-            return mcpTextResult(
-              `Per-turn SessionLink read budget exhausted (${readRes.used}/${SESSION_LINK_TOTAL_READ_CHARS} chars used).`,
-              true,
-            );
-          }
-          let committed = false;
-          try {
-            const slice = await this.readSlice({
-              hostSessionId: sessionId,
-              targetSessionId: targetId,
-              scope,
-              turnIds,
-              includeTools,
-              charBudget: readRes.reserved,
-            });
-            this.settleTurnRead(sessionId, readRes, slice.text.length);
-            committed = true;
-            return mcpTextResult(slice.text);
-          } finally {
-            if (!committed) this.settleTurnRead(sessionId, readRes, 0);
-          }
-        }
-        case 'session_dispatch': {
-          const targetId =
-            typeof rawArgs.target_session_id === 'string' ? rawArgs.target_session_id.trim() : '';
-          const prompt = typeof rawArgs.prompt === 'string' ? rawArgs.prompt.trim() : '';
-          if (!targetId || !prompt) {
-            return mcpTextResult('target_session_id and prompt are required', true);
-          }
-          const readIds = Array.isArray(rawArgs.read_session_ids)
-            ? rawArgs.read_session_ids.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
-            : [];
-          const readLinks: SessionLinkDraftItem[] = readIds.map((rid) => ({
-            id: createSessionLinkDraftId(rid),
-            targetSessionId: rid,
-            mode: 'read',
-            readScope: settings.defaultReadScope,
-          }));
-          // 先以 generation token 原子预占扇出与读取配额，防止跨 turn 异步竞态或 dispatch.read_session_ids 绕过 40K 总帽。
-          const fanoutRes = this.reserveTurnFanout(sessionId);
-          let readRes: { generation: number; reserved: number; remainingBefore: number } | undefined;
-          if (readLinks.length > 0) {
-            const desiredRead = readLinks.length * scopeDefaultBudget(settings.defaultReadScope);
-            const r = this.reserveTurnRead(sessionId, desiredRead, 350);
-            if (!r.ok) {
-              this.rollbackTurnFanout(sessionId, fanoutRes.generation);
-              return mcpTextResult(
-                `Per-turn SessionLink read budget exhausted (${r.used}/${SESSION_LINK_TOTAL_READ_CHARS} chars used).`,
-                true,
-              );
-            }
-            readRes = r;
-          }
-          let succeeded = false;
-          try {
-            const ack = await this.executeDispatch({
-              sourceSessionId: sessionId,
-              targetSessionId: targetId,
-              rawPrompt: prompt,
-              readLinks,
-              awaitReturn:
-                typeof rawArgs.await_return === 'boolean'
-                  ? rawArgs.await_return
-                  : settings.defaultAwaitReturn,
-              via: 'mcp',
-              lang: this.deps.settings.getLanguage(),
-              fanoutCount: fanoutRes.fanoutBefore,
-              isAutomated: true,
-              ...(readRes ? { dispatchReadBudget: readRes.reserved } : {}),
-            });
-            if (!ack.ok) {
-              return mcpTextResult(ack.error || `Dispatch blocked (${ack.blockedReason ?? 'unknown'})`, true);
-            }
-            succeeded = true;
-            return mcpTextResult({
-              dispatched: true,
-              link_id: ack.linkId,
-              target_session_id: ack.targetSessionId,
-              queued: Boolean(ack.queued),
-            });
-          } finally {
-            if (!succeeded) {
-              this.rollbackTurnFanout(sessionId, fanoutRes.generation);
-              if (readRes) this.settleTurnRead(sessionId, readRes, 0);
-            }
-          }
-        }
-        default:
-          return mcpTextResult(`Unknown tool: ${name}`, true);
-      }
-    } catch (err) {
-      return mcpTextResult(safeSessionLinkError(err), true);
-    }
+        },
+        quotas: this.quotas,
+        listCandidates: (req) => this.listCandidates(req),
+        getOutline: (req) => this.getOutline(req),
+        readSlice: (req) => this.readSlice(req),
+        executeDispatch: (input) => this.executeDispatch(input),
+      },
+      sessionId,
+      name,
+      rawArgs,
+    );
   }
 
   private async executeDispatch(input: {
@@ -892,6 +892,11 @@ export class SessionLinkService implements SessionLinkServicePort {
     selections?: SessionLinkSubmitUiRequest['selections'];
     readLinks: SessionLinkDraftItem[];
     awaitReturn: boolean;
+    sourceContext?: {
+      scope: SessionLinkReadScope;
+      turnIds?: string[];
+      turnIndices?: number[];
+    };
     effort?: string;
     via: 'ui' | 'mcp';
     lang: 'zh' | 'en';
@@ -1003,69 +1008,101 @@ export class SessionLinkService implements SessionLinkServicePort {
       });
     }
 
-    const linkId = input.clientNonce
-      ? `sl_${createHash('sha256').update(`${sourceMeta.id}:${input.clientNonce}`).digest('hex').slice(0, 12)}`
-      : `sl_${randomUUID().slice(0, 12)}`;
-    const commandId = `sl_cmd_${linkId}`;
-    const targetMessageId = input.clientNonce
-      ? `sl_msg_${createHash('sha256').update(`msg:${sourceMeta.id}:${input.clientNonce}`).digest('hex').slice(0, 16)}`
-      : randomUUID();
     const ts = this.now();
-
-    const expanded = expandSessionLinkDisplayText(input.rawPrompt, input.readLinks);
-    const cleanText =
-      expanded.trim() ||
-      buildImplicitSessionLinkPrompt(
-        input.rawPrompt,
-        [...input.readLinks, { id: linkId, targetSessionId: targetMeta.id, mode: 'dispatch', readScope: 'recent_3' }],
-        input.lang,
-      );
-
-    const promptMeta: SessionLinkPromptMeta = {
-      version: 1,
-      linkId,
-      source: {
-        sessionId: sourceMeta.id,
-        title: sourceMeta.title || sourceMeta.id,
-        engine: sourceMeta.engine,
-        workspaceKey: hostWs,
-      },
+    const { linkId, commandId, targetMessageId, promptMeta, record } = createDispatchRecordAndPromptMeta({
+      sourceMeta,
+      targetMeta,
+      hostWs,
+      targetBusy: this.isSessionBusyOrQueued(targetMeta.id),
       awaitReturn: input.awaitReturn,
       depth: guard.nextDepth,
       rootSessionId: guard.rootSessionId,
+      activeLinkId: chain.activeLinkId,
+      clientNonce: input.clientNonce,
+      clientNonceKey: input.clientNonceKey,
       via: input.via,
-      ...(input.dispatchReadBudget !== undefined ? { dispatchReadBudget: input.dispatchReadBudget } : {}),
-    };
+      now: ts,
+    });
 
-    const initialTargetBusy = this.isSessionBusyOrQueued(targetMeta.id);
-
-    const record: SessionLinkRecordView = {
+    const { cleanText, cleanDisplayText } = buildDispatchTargetPromptArtifacts({
       linkId,
-      sourceSessionId: sourceMeta.id,
-      sourceTitle: sourceMeta.title || sourceMeta.id,
+      rawPrompt: input.rawPrompt,
       targetSessionId: targetMeta.id,
-      targetTitle: targetMeta.title || targetMeta.id,
-      targetEngine: targetMeta.engine,
-      targetMessageId,
-      mode: 'dispatch',
-      awaitReturn: input.awaitReturn,
-      status: initialTargetBusy ? 'pending' : 'running',
-      createdAt: ts,
-      updatedAt: ts,
-      ...(chain.activeLinkId ? { parentLinkId: chain.activeLinkId } : {}),
-      ...(input.clientNonce ? { clientNonce: input.clientNonce } : {}),
-      ...(input.clientNonceKey ? { clientNonceKey: input.clientNonceKey } : {}),
-      depth: guard.nextDepth,
-      rootSessionId: guard.rootSessionId,
-      via: input.via,
-    };
+      readLinks: input.readLinks,
+      includeSourceContext: Boolean(input.sourceContext),
+      lang: input.lang,
+    });
+
+    const budgetAlloc = computeDispatchBudgetAllocation({
+      promptMeta,
+      lang: input.lang,
+      dispatchReadBudget: input.dispatchReadBudget,
+      readLinksCount: input.readLinks.length,
+      sourceScope: input.sourceContext?.scope,
+    });
+    let remainingBudget = budgetAlloc.remainingBudget;
+    let sourceSnapshot: { text: string; scope: SessionLinkReadScope; turnCount: number } | undefined;
+    if (input.sourceContext) {
+      try {
+        sourceSnapshot = await this.reader.materializeSourceContext({
+          sourceSessionId: sourceMeta.id,
+          targetSessionId: targetMeta.id,
+          scope: input.sourceContext.scope,
+          turnIds: input.sourceContext.turnIds,
+          turnIndices: input.sourceContext.turnIndices,
+          charBudget: budgetAlloc.sourceCap,
+        });
+      } catch (srcErr) {
+        return {
+          ok: false,
+          mode: 'dispatch',
+          linkId,
+          targetSessionId: targetMeta.id,
+          error: safeSessionLinkError(srcErr),
+        };
+      }
+      const srcErr = validateSourceContextDispatchSnapshot({
+        stopped: this.stopped,
+        livePair: this.isLiveSessionPair(sourceMeta.id, targetMeta.id),
+        rawPrompt: input.rawPrompt,
+        readLinks: input.readLinks,
+        attachments: input.attachments,
+        selections: input.selections,
+        sourceContext: input.sourceContext,
+        sourceSnapshot,
+      });
+      if (srcErr) {
+        return {
+          ok: false,
+          mode: 'dispatch',
+          linkId,
+          targetSessionId: targetMeta.id,
+          error: srcErr,
+        };
+      }
+      if (sourceSnapshot.text) {
+        remainingBudget = Math.max(0, remainingBudget - (sourceSnapshot.text.length + 2));
+      }
+    }
+    if (input.readLinks.length > 0 || input.dispatchReadBudget !== undefined || input.sourceContext) {
+      promptMeta.dispatchReadBudget = Math.min(SESSION_LINK_TOTAL_READ_CHARS, remainingBudget);
+    }
+    record.status = this.isSessionBusyOrQueued(targetMeta.id) ? 'pending' : 'running';
 
     // 先将链记录严格落盘（fail-closed），再产生外部队列/执行/审计副作用，防崩溃或写入失败导致无根派发。
-    this.deps.store.upsertRecord(record);
     try {
-      await this.deps.store.flushOrThrow();
+      if (typeof this.deps.store.persistRecordOrRollback === 'function') {
+        await this.deps.store.persistRecordOrRollback(record);
+      } else {
+        this.deps.store.upsertRecord(record);
+        try {
+          await this.deps.store.flushOrThrow();
+        } catch (err) {
+          this.deps.store.removeRecord(linkId);
+          throw err;
+        }
+      }
     } catch (persistErr) {
-      this.deps.store.removeRecord(linkId);
       return { ok: false, mode: 'dispatch', linkId, targetSessionId: targetMeta.id, error: safeSessionLinkError(persistErr) };
     }
     if (this.stopped) {
@@ -1083,40 +1120,34 @@ export class SessionLinkService implements SessionLinkServicePort {
     this.emitState();
 
     // 在来源会话仅写入系统审计卡（不跑来源会话模型！）
-    await this.appendAuditNotice(sourceMeta.id, {
-      type: 'sessionLink',
-      linkId,
-      action: 'dispatched',
-      targetSessionId: targetMeta.id,
-      targetTitle: targetMeta.title || targetMeta.id,
-      targetEngine: targetMeta.engine,
-      targetMessageId,
-      awaitReturn: input.awaitReturn,
-      summary: truncateOneLine(redactErrorRaw(cleanText), 240),
-      via: input.via,
-    });
+    await this.appendAuditNotice(
+      sourceMeta.id,
+      buildDispatchedAuditNotice({
+        linkId,
+        targetMeta,
+        targetMessageId,
+        awaitReturn: input.awaitReturn,
+        cleanText,
+        via: input.via,
+        sourceContextScope: input.sourceContext?.scope,
+        sourceSnapshot,
+      }),
+    );
 
     // async 审计落盘后重查最新记录、来源与目标，防期间用户 cancel / stop / delete / archive 后用入口快照回写覆盖。
     const latestRec = this.deps.store.getRecord(linkId);
-    if (this.stopped || !latestRec || (latestRec.status !== 'pending' && latestRec.status !== 'running')) {
+    const earlyStopErr = resolveDispatchStopOrCancelError(this.stopped, latestRec);
+    if (earlyStopErr || !latestRec) {
       return {
         ok: false,
         mode: 'dispatch',
         linkId,
         targetSessionId: targetMeta.id,
-        error: this.stopped ? 'SessionLink service is stopped' : 'Link was cancelled before dispatch',
+        error: earlyStopErr ?? 'Link was cancelled before dispatch',
       };
     }
 
-    const latestSourceMeta = this.deps.sessions.metaOf(sourceMeta.id);
-    const latestTargetMeta = this.deps.sessions.metaOf(targetMeta.id);
-    if (
-      !latestSourceMeta ||
-      latestSourceMeta.archived ||
-      !latestTargetMeta ||
-      latestTargetMeta.archived ||
-      isSessionHiddenFromLinkCatalog(latestTargetMeta)
-    ) {
+    if (!this.isLiveSessionPair(sourceMeta.id, targetMeta.id)) {
       const failErr = 'Source or target session unavailable or archived before dispatch';
       this.deps.store.upsertRecord({
         ...latestRec,
@@ -1168,6 +1199,18 @@ export class SessionLinkService implements SessionLinkServicePort {
       this.emitState();
     }
 
+    const recBeforeAttach = this.deps.store.getRecord(linkId);
+    const attachStopErr = resolveDispatchStopOrCancelError(this.stopped, recBeforeAttach);
+    if (attachStopErr) {
+      return {
+        ok: false,
+        mode: 'dispatch',
+        linkId,
+        targetSessionId: targetMeta.id,
+        error: attachStopErr,
+      };
+    }
+
     const unsub = this.deps.sessions.onCommandSettled(commandId, (settlement) => {
       void this.onLinkCommandSettled(linkId, settlement);
     });
@@ -1182,9 +1225,10 @@ export class SessionLinkService implements SessionLinkServicePort {
           ...(input.effort ? { effort: input.effort } : {}),
           clientId: targetMessageId,
           selections: input.selections,
-          displayText: cleanText,
+          displayText: cleanDisplayText,
           sessionLinks: input.readLinks.length > 0 ? input.readLinks : undefined,
           sessionLink: promptMeta,
+          ...(sourceSnapshot?.text ? { dispatchContext: sourceSnapshot.text } : {}),
           ...(input.via === 'mcp' ? { source: 'auto' as const } : {}),
           commandId,
         });
@@ -1210,9 +1254,10 @@ export class SessionLinkService implements SessionLinkServicePort {
         userMessageId: targetMessageId,
         origin: input.via === 'mcp' ? 'auto' : 'user',
         selections: input.selections,
-        displayText: cleanText,
+        displayText: cleanDisplayText,
         sessionLinks: input.readLinks.length > 0 ? input.readLinks : undefined,
         sessionLink: promptMeta,
+        ...(sourceSnapshot?.text ? { dispatchContext: sourceSnapshot.text } : {}),
         commandId,
         skipAutoTitle: true,
         ack: 'dispatch',
@@ -1257,58 +1302,17 @@ export class SessionLinkService implements SessionLinkServicePort {
     rootSessionId: string;
     lang: 'zh' | 'en';
   }): Promise<SessionLinkDispatchAck> {
-    const ts = this.now();
-    const linkId = `sl_blk_${randomUUID().slice(0, 10)}`;
-    const reasonMsg = formatLoopReasonText(opts.reason, opts.lang);
-    this.deps.store.upsertRecord({
-      linkId,
-      sourceSessionId: opts.sourceMeta.id,
-      sourceTitle: opts.sourceMeta.title || opts.sourceMeta.id,
-      targetSessionId: opts.targetMeta.id,
-      targetTitle: opts.targetMeta.title || opts.targetMeta.id,
-      targetEngine: opts.targetMeta.engine,
-      mode: 'dispatch',
-      awaitReturn: opts.awaitReturn,
-      status: 'blocked',
-      blockedReason: opts.reason,
-      createdAt: ts,
-      updatedAt: ts,
-      settledAt: ts,
-      depth: opts.depth,
-      rootSessionId: opts.rootSessionId,
-      via: opts.via,
-      error: reasonMsg,
+    const artifacts = buildLoopBlockedArtifacts({
+      ...opts,
+      ts: this.now(),
+      linkId: `sl_blk_${randomUUID().slice(0, 10)}`,
+      alertId: `sl_al_${randomUUID().slice(0, 10)}`,
     });
-    this.deps.store.addAlert({
-      id: `sl_al_${randomUUID().slice(0, 10)}`,
-      sessionId: opts.sourceMeta.id,
-      counterpartSessionId: opts.targetMeta.id,
-      reason: opts.reason,
-      message: reasonMsg,
-      createdAt: ts,
-    });
+    this.deps.store.upsertRecord(artifacts.record);
+    this.deps.store.addAlert(artifacts.alert);
     this.emitState();
-
-    await this.appendAuditNotice(opts.sourceMeta.id, {
-      type: 'sessionLink',
-      linkId,
-      action: 'loopBlocked',
-      targetSessionId: opts.targetMeta.id,
-      targetTitle: opts.targetMeta.title || opts.targetMeta.id,
-      targetEngine: opts.targetMeta.engine,
-      reason: opts.reason,
-      error: reasonMsg,
-      via: opts.via,
-    });
-
-    return {
-      ok: false,
-      mode: 'dispatch',
-      linkId,
-      targetSessionId: opts.targetMeta.id,
-      blockedReason: opts.reason,
-      error: reasonMsg,
-    };
+    await this.appendAuditNotice(opts.sourceMeta.id, artifacts.notice);
+    return artifacts.ack;
   }
 
   private async onLinkCommandSettled(
@@ -1316,140 +1320,159 @@ export class SessionLinkService implements SessionLinkServicePort {
     settlement: CommandSettlementView,
     readAttempt = 0,
   ): Promise<void> {
-    if (this.stopped) return;
-    const unsub = this.settlementUnsubs.get(linkId);
-    if (unsub) {
-      this.settlementUnsubs.delete(linkId);
-      try {
-        unsub();
-      } catch {
-        /* ignore */
+    if (this.stopped || this.completionInFlight.has(linkId)) return;
+    this.clearSettlementRetryTimer(linkId);
+    this.completionInFlight.add(linkId);
+    try {
+      const unsub = this.settlementUnsubs.get(linkId);
+      if (unsub) {
+        this.settlementUnsubs.delete(linkId);
+        try {
+          unsub();
+        } catch {
+          /* ignore */
+        }
       }
-    }
-    const rec = this.deps.store.getRecord(linkId);
-    if (!rec) return;
-    if (rec.status === 'cancelled' || rec.status === 'blocked' || rec.status === 'completed' || rec.status === 'failed') {
-      return;
-    }
+      const rec = this.deps.store.getRecord(linkId);
+      if (!rec) return;
+      if (rec.status === 'cancelled' || rec.status === 'blocked' || rec.status === 'completed' || rec.status === 'failed') {
+        return;
+      }
 
-    const ts = this.now();
-    if (settlement.status !== 'done') {
-      const { nextStatus, cancelReason, safeError } = classifySettlementFailure(settlement.status, settlement.error);
-      if (rec.clientNonceKey) {
-        this.nonceCache.delete(rec.clientNonceKey);
-      }
-      this.deps.store.upsertRecord({
-        ...rec,
-        status: nextStatus,
-        error: safeError,
-        cancelReason,
-        updatedAt: ts,
-        settledAt: ts,
-      });
-      await this.deps.store.flush();
-      if (this.stopped) return;
-      this.emitState();
-      if (this.deps.sessions.hasSession(rec.sourceSessionId)) {
-        await this.appendAuditNotice(rec.sourceSessionId, {
-          type: 'sessionLink',
-          linkId: rec.linkId,
-          action: 'failed',
-          targetSessionId: rec.targetSessionId,
-          targetTitle: rec.targetTitle,
-          targetEngine: rec.targetEngine,
-          error: safeError || settlement.status,
-          via: rec.via,
+      const ts = this.now();
+      if (settlement.status !== 'done') {
+        const { nextStatus, cancelReason, safeError } = classifySettlementFailure(settlement.status, settlement.error);
+        if (rec.clientNonceKey) {
+          this.nonceCache.delete(rec.clientNonceKey);
+          this.nonceMeta.delete(rec.clientNonceKey);
+        }
+        this.deps.store.upsertRecord({
+          ...rec,
+          status: nextStatus,
+          error: safeError,
+          cancelReason,
+          updatedAt: ts,
+          settledAt: ts,
         });
+        await this.deps.store.flush();
+        if (this.stopped) return;
+        this.emitState();
+        if (this.deps.sessions.hasSession(rec.sourceSessionId)) {
+          await this.appendAuditNotice(rec.sourceSessionId, {
+            type: 'sessionLink',
+            linkId: rec.linkId,
+            action: 'failed',
+            targetSessionId: rec.targetSessionId,
+            targetTitle: rec.targetTitle,
+            targetEngine: rec.targetEngine,
+            error: safeError || settlement.status,
+            via: rec.via,
+          });
+        }
+        return;
       }
-      return;
-    }
 
-    // 已收到 done 结算立即写入并刷盘 completionPending，杜绝读消息前硬崩溃导致误标 restarted。
-    this.deps.store.upsertRecord({
-      ...rec,
-      completionPending: true,
-      ...(settlement.turnId !== undefined ? { settlementTurnId: settlement.turnId } : {}),
-      settledAt: rec.settledAt ?? ts,
-      updatedAt: ts,
-    });
-    await this.deps.store.flush();
-    if (this.stopped) return;
-    const preReadRec = this.deps.store.getRecord(linkId);
-    if (!preReadRec || (preReadRec.status !== 'pending' && preReadRec.status !== 'running')) {
-      return;
-    }
+      // 已收到 done 结算立即写入并刷盘 completionPending，杜绝读消息前硬崩溃导致误标 restarted。
+      if (!rec.completionPending || (settlement.turnId !== undefined && rec.settlementTurnId !== settlement.turnId)) {
+        this.deps.store.upsertRecord({
+          ...rec,
+          completionPending: true,
+          ...(settlement.turnId !== undefined ? { settlementTurnId: settlement.turnId } : {}),
+          settledAt: rec.settledAt ?? ts,
+          updatedAt: ts,
+        });
+        await this.deps.store.flush();
+        if (this.stopped) return;
+      }
+      const preReadRec = this.deps.store.getRecord(linkId);
+      if (!preReadRec || (preReadRec.status !== 'pending' && preReadRec.status !== 'running')) {
+        return;
+      }
 
-    let targetMsgs: readonly UnifiedMessage[];
-    try {
-      targetMsgs =
-        typeof this.deps.sessions.getMessagesAsync === 'function'
-          ? await this.deps.sessions.getMessagesAsync(preReadRec.targetSessionId)
-          : this.deps.sessions.getMessages(preReadRec.targetSessionId);
-    } catch (readErr) {
-      log.warn('sessionLink', 'failed reading target messages on settlement; keeping active for retry', {
-        linkId,
-        attempt: readAttempt,
-        error: safeSessionLinkError(readErr),
-      });
+      let targetMsgs: readonly UnifiedMessage[];
+      try {
+        targetMsgs =
+          typeof this.deps.sessions.getMessagesAsync === 'function'
+            ? await this.deps.sessions.getMessagesAsync(preReadRec.targetSessionId)
+            : this.deps.sessions.getMessages(preReadRec.targetSessionId);
+      } catch (readErr) {
+        log.warn('sessionLink', 'failed reading target messages on settlement; keeping active for retry', {
+          linkId,
+          attempt: readAttempt,
+          error: safeSessionLinkError(readErr),
+        });
+        if (this.stopped) return;
+        this.scheduleCompletionRetry(linkId, settlement, readAttempt, preReadRec.targetSessionId);
+        return;
+      }
       if (this.stopped) return;
-      this.scheduleCompletionRetry(linkId, settlement, readAttempt);
-      return;
-    }
-    if (this.stopped) return;
-    // async 读取后重读最新记录，若期间被用户 cancel / delete / blocked 绝不覆盖为 completed。
-    const latestRec = this.deps.store.getRecord(linkId);
-    if (!latestRec || (latestRec.status !== 'pending' && latestRec.status !== 'running')) {
-      return;
-    }
+      // async 读取后重读最新记录，若期间被用户 cancel / delete / blocked 绝不覆盖为 completed。
+      const latestRec = this.deps.store.getRecord(linkId);
+      if (!latestRec || (latestRec.status !== 'pending' && latestRec.status !== 'running')) {
+        return;
+      }
 
-    const summary =
-      extractTurnSummary(targetMsgs, settlement.turnId, latestRec.targetMessageId) ||
-      '(No text output from target turn)';
+      const summary =
+        extractTurnSummary(targetMsgs, settlement.turnId, latestRec.targetMessageId) ||
+        '(No text output from target turn)';
 
-    this.deps.store.upsertRecord({
-      ...latestRec,
-      status: 'completed',
-      summary,
-      completionPending: undefined,
-      settlementTurnId: undefined,
-      updatedAt: ts,
-      settledAt: latestRec.settledAt ?? ts,
-    });
-    try {
-      await this.deps.store.flushOrThrow();
-    } catch (flushErr) {
-      log.warn('sessionLink', 'failed persisting completed sessionLink record; retaining completionPending for retry', {
-        linkId,
-        error: safeSessionLinkError(flushErr),
-      });
       this.deps.store.upsertRecord({
         ...latestRec,
-        completionPending: true,
-        ...(settlement.turnId !== undefined ? { settlementTurnId: settlement.turnId } : {}),
-        settledAt: latestRec.settledAt ?? ts,
+        status: 'completed',
+        summary,
+        completionPending: undefined,
+        settlementTurnId: undefined,
         updatedAt: ts,
+        settledAt: latestRec.settledAt ?? ts,
       });
-      this.scheduleCompletionRetry(linkId, settlement, readAttempt);
-      return;
-    }
-    this.deferredSummaryReads.delete(linkId);
-    if (this.stopped) return;
-    this.emitState();
-
-    const srcMeta = this.deps.sessions.metaOf(latestRec.sourceSessionId);
-    this.syncArchivedTransition(srcMeta);
-    if (latestRec.awaitReturn && srcMeta) {
-      if (srcMeta.archived || this.isSourceClosed(latestRec.sourceSessionId, srcMeta)) {
-        this.deferredReturnSources.add(latestRec.sourceSessionId);
-      } else {
-        this.scheduleAutoReturn(latestRec.sourceSessionId, latestRec.linkId);
+      try {
+        await this.deps.store.flushOrThrow();
+      } catch (flushErr) {
+        log.warn('sessionLink', 'failed persisting completed sessionLink record; retaining completionPending for retry', {
+          linkId,
+          error: safeSessionLinkError(flushErr),
+        });
+        this.deps.store.upsertRecord({
+          ...latestRec,
+          completionPending: true,
+          ...(settlement.turnId !== undefined ? { settlementTurnId: settlement.turnId } : {}),
+          settledAt: latestRec.settledAt ?? ts,
+          updatedAt: ts,
+        });
+        this.scheduleCompletionRetry(linkId, settlement, readAttempt, latestRec.targetSessionId);
+        return;
       }
+      this.deferredSummaryReads.delete(linkId);
+      if (this.stopped) return;
+      this.emitState();
+
+      const srcMeta = this.deps.sessions.metaOf(latestRec.sourceSessionId);
+      this.syncArchivedTransition(srcMeta);
+      if (latestRec.awaitReturn && srcMeta) {
+        if (srcMeta.archived || this.isSourceClosed(latestRec.sourceSessionId, srcMeta)) {
+          this.deferredReturnSources.add(latestRec.sourceSessionId);
+        } else {
+          this.scheduleAutoReturn(latestRec.sourceSessionId, latestRec.linkId);
+        }
+      }
+    } finally {
+      this.completionInFlight.delete(linkId);
     }
   }
 
-  private scheduleCompletionRetry(linkId: string, settlement: CommandSettlementView, attempt: number): void {
+  private scheduleCompletionRetry(
+    linkId: string,
+    settlement: CommandSettlementView,
+    attempt: number,
+    targetSessionId?: string,
+  ): void {
+    const nextAttempt = attempt + 1;
+    const targetWasClosed = targetSessionId
+      ? this.deps.sessions.metaOf(targetSessionId)?.status === 'closed'
+      : undefined;
     // 始终挂接恢复映射，即使超出前期快试窗口仍保持有界指数退避自愈定时器，避免空闲静默停滞。
-    this.deferredSummaryReads.set(linkId, settlement);
+    this.deferredSummaryReads.set(linkId, { settlement, attempt: nextAttempt, targetWasClosed });
+    this.clearSettlementRetryTimer(linkId);
     if (attempt >= MAX_COMPLETION_RETRIES) return;
     const delay =
       attempt < 4
@@ -1459,11 +1482,13 @@ export class SessionLinkService implements SessionLinkServicePort {
             this.completionRetryBaseMs * Math.pow(2, Math.min(7, attempt)),
           );
     const retryTimer = setTimeout(() => {
-      this.settlementRetryTimers.delete(retryTimer);
-      void this.onLinkCommandSettled(linkId, settlement, attempt + 1);
+      if (this.settlementRetryTimers.get(linkId) === retryTimer) {
+        this.settlementRetryTimers.delete(linkId);
+      }
+      void this.onLinkCommandSettled(linkId, settlement, nextAttempt);
     }, delay);
     retryTimer.unref?.();
-    this.settlementRetryTimers.add(retryTimer);
+    this.settlementRetryTimers.set(linkId, retryTimer);
   }
 
   private scheduleAutoReturn(sourceSessionId: string, linkId: string): void {
@@ -1485,61 +1510,75 @@ export class SessionLinkService implements SessionLinkServicePort {
       this.pendingReturns.delete(sourceSessionId);
       return;
     }
+    if (this.autoReturnInFlight.has(sourceSessionId)) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => {
+        void this.flushAutoReturn(sourceSessionId);
+      }, this.returnDebounceMs);
+      entry.timer.unref?.();
+      return;
+    }
+    this.autoReturnInFlight.add(sourceSessionId);
+    try {
+      await this.flushAutoReturnInner(sourceSessionId, entry);
+    } finally {
+      this.autoReturnInFlight.delete(sourceSessionId);
+    }
+  }
+
+  private async flushAutoReturnInner(
+    sourceSessionId: string,
+    entry: { timer?: ReturnType<typeof setTimeout>; linkIds: string[]; retries: number; alerted?: boolean },
+  ): Promise<void> {
 
     const epochAtStart = this.lifecycleEpoch.get(sourceSessionId) ?? 0;
     const srcMeta = this.deps.sessions.metaOf(sourceSessionId);
-    if (!srcMeta) {
-      this.pendingReturns.delete(sourceSessionId);
-      this.deferredReturnSources.delete(sourceSessionId);
-      return;
-    }
-    if (srcMeta.archived || this.isSourceClosed(sourceSessionId, srcMeta)) {
-      this.pendingReturns.delete(sourceSessionId);
-      this.deferredReturnSources.add(sourceSessionId);
-      return;
-    }
-
     const userStopped = this.deps.sessions.isUserStopped?.(sourceSessionId);
     const blockStatus = this.deps.sessions.automatedPromptBlockingStatus?.(sourceSessionId);
     const hasErrorHold =
       Boolean(this.deps.sessions.isErrorHeld?.(sourceSessionId)) || blockStatus === 'awaiting';
     const typingUntil = this.composerActiveUntil.get(sourceSessionId) ?? 0;
+    const preGate = classifyAutoReturnGate({
+      hasMeta: Boolean(srcMeta),
+      archivedOrClosed: Boolean(srcMeta && (srcMeta.archived || this.isSourceClosed(sourceSessionId, srcMeta))),
+      userStopped,
+      errorHeld: hasErrorHold,
+      busyOrTyping:
+        this.now() < typingUntil || this.isSessionBusyOrQueued(sourceSessionId) || blockStatus === 'running',
+    });
 
-    if (userStopped) {
-      this.deps.store.addAlert({
-        id: `sl_al_${randomUUID().slice(0, 10)}`,
-        sessionId: sourceSessionId,
-        reason: 'user_stopped',
-        message: formatLoopReasonText('user_stopped', this.deps.settings.getLanguage()),
-        createdAt: this.now(),
-      });
+    if (preGate === 'missing') {
+      this.pendingReturns.delete(sourceSessionId);
+      this.deferredReturnSources.delete(sourceSessionId);
+      return;
+    }
+    if (preGate === 'closed_or_archived') {
+      this.pendingReturns.delete(sourceSessionId);
+      this.deferredReturnSources.add(sourceSessionId);
+      return;
+    }
+    if (preGate === 'user_stopped') {
+      this.deps.store.addAlert(
+        createSessionLinkAlert(sourceSessionId, 'user_stopped', this.deps.settings.getLanguage(), this.now()),
+      );
       this.pendingReturns.delete(sourceSessionId);
       this.emitState();
       return;
     }
-
-    if (hasErrorHold) {
-      if (!entry.alerted) {
+    if (preGate === 'error_hold') {
+      if (!entry.alerted && !this.errorHoldAlerted.has(sourceSessionId)) {
         entry.alerted = true;
-        this.deps.store.addAlert({
-          id: `sl_al_${randomUUID().slice(0, 10)}`,
-          sessionId: sourceSessionId,
-          reason: 'error_hold',
-          message: formatLoopReasonText('error_hold', this.deps.settings.getLanguage()),
-          createdAt: this.now(),
-        });
+        this.errorHoldAlerted.add(sourceSessionId);
+        this.deps.store.addAlert(
+          createSessionLinkAlert(sourceSessionId, 'error_hold', this.deps.settings.getLanguage(), this.now()),
+        );
         this.emitState();
       }
+      this.deferredReturnSources.add(sourceSessionId);
       this.pendingReturns.delete(sourceSessionId);
       return;
     }
-
-    // 正在输入或会话忙/Outbox 非空时让路重排（保持来源 FIFO 与输入礼让），绝不越过既有队首抢发。
-    if (
-      this.now() < typingUntil ||
-      this.isSessionBusyOrQueued(sourceSessionId) ||
-      blockStatus === 'running'
-    ) {
+    if (preGate === 'busy') {
       entry.retries += 1;
       const delay = Math.min(AUTO_RETURN_MAX_BACKOFF_MS, AUTO_RETURN_RETRY_DELAY_MS * Math.min(8, entry.retries));
       entry.timer = setTimeout(() => {
@@ -1578,7 +1617,7 @@ export class SessionLinkService implements SessionLinkServicePort {
       getRecord: (id) => this.deps.store.getRecord(id),
       userStopped,
       hasErrorHold,
-      sourceArchived: srcMeta.archived,
+      sourceArchived: srcMeta?.archived,
       lang: this.deps.settings.getLanguage(),
     });
     for (const rec of alreadyAcceptedRecords) {
@@ -1630,23 +1669,21 @@ export class SessionLinkService implements SessionLinkServicePort {
     }
     // async flushOrThrow 期间若已 close / delete / stop / archive / 加锁，绝不触发 prompt 重新唤醒会话。
     const freshSrcMeta = this.deps.sessions.metaOf(sourceSessionId);
-    if (
-      this.stopped ||
-      (this.lifecycleEpoch.get(sourceSessionId) ?? 0) !== epochAtStart ||
-      !freshSrcMeta
-    ) {
-      return;
-    }
-    if (freshSrcMeta.archived || this.isSourceClosed(sourceSessionId, freshSrcMeta)) {
+    if (this.stopped || (this.lifecycleEpoch.get(sourceSessionId) ?? 0) !== epochAtStart) return;
+    const freshBlockStatus = this.deps.sessions.automatedPromptBlockingStatus?.(sourceSessionId);
+    const freshGate = classifyAutoReturnGate({
+      hasMeta: Boolean(freshSrcMeta),
+      archivedOrClosed: Boolean(freshSrcMeta && (freshSrcMeta.archived || this.isSourceClosed(sourceSessionId, freshSrcMeta))),
+      userStopped: this.deps.sessions.isUserStopped?.(sourceSessionId),
+      errorHeld: Boolean(this.deps.sessions.isErrorHeld?.(sourceSessionId)) || freshBlockStatus === 'awaiting',
+      busyOrTyping: freshBlockStatus === 'running' || this.isSessionBusyOrQueued(sourceSessionId),
+    });
+    if (freshGate === 'missing' || freshGate === 'user_stopped') return;
+    if (freshGate === 'closed_or_archived' || freshGate === 'error_hold') {
       this.deferredReturnSources.add(sourceSessionId);
       return;
     }
-    if (
-      this.deps.sessions.isUserStopped?.(sourceSessionId) ||
-      this.deps.sessions.isErrorHeld?.(sourceSessionId) ||
-      this.deps.sessions.automatedPromptBlockingStatus?.(sourceSessionId) === 'awaiting' ||
-      this.isSessionBusyOrQueued(sourceSessionId)
-    ) {
+    if (freshGate === 'busy') {
       for (const rec of deliverRecords) this.scheduleAutoReturn(sourceSessionId, rec.linkId);
       return;
     }
@@ -1666,6 +1703,7 @@ export class SessionLinkService implements SessionLinkServicePort {
         // 已获引擎受理（delivered===true）：无论期间是否触发 stopped/close，必须先落盘 acceptance 防重启重发。
         const returnedAt = this.now();
         this.unarchivedWakeSources.delete(sourceSessionId);
+        this.errorHoldAlerted.delete(sourceSessionId);
         for (const rec of deliverRecords) {
           this.deps.store.upsertRecord({
             ...rec,
@@ -1679,18 +1717,9 @@ export class SessionLinkService implements SessionLinkServicePort {
           return;
         }
         this.emitState();
-        for (const rec of deliverRecords) {
-          await this.appendAuditNotice(sourceSessionId, {
-            type: 'sessionLink',
-            linkId: rec.linkId,
-            action: 'returned',
-            targetSessionId: rec.targetSessionId,
-            targetTitle: rec.targetTitle,
-            targetEngine: rec.targetEngine,
-            summary: truncateOneLine(redactErrorRaw(rec.summary || ''), 300),
-            via: rec.via,
-          });
-        }
+        await Promise.allSettled(
+          deliverRecords.map((rec) => this.appendAuditNotice(sourceSessionId, buildReturnedAuditNotice(rec))),
+        );
         return;
       }
       if (this.stopped || (this.lifecycleEpoch.get(sourceSessionId) ?? 0) !== epochAtStart) {
@@ -1706,7 +1735,7 @@ export class SessionLinkService implements SessionLinkServicePort {
         sourceSessionId,
         error: safeSessionLinkError(err),
       });
-      if ((this.lifecycleEpoch.get(sourceSessionId) ?? 0) === epochAtStart && this.deps.sessions.hasSession(sourceSessionId)) {
+      if (!this.stopped && (this.lifecycleEpoch.get(sourceSessionId) ?? 0) === epochAtStart && this.deps.sessions.hasSession(sourceSessionId)) {
         const requeue = this.pendingReturns.get(sourceSessionId) ?? { linkIds: [], retries: entry.retries + 1 };
         for (const rec of deliverRecords) {
           if (!requeue.linkIds.includes(rec.linkId)) requeue.linkIds.push(rec.linkId);
@@ -1745,6 +1774,12 @@ export class SessionLinkService implements SessionLinkServicePort {
         error: safeSessionLinkError(err),
       });
     }
+  }
+
+  private isLiveSessionPair(sourceSessionId: string, targetSessionId: string): boolean {
+    const src = this.deps.sessions.metaOf(sourceSessionId);
+    const tgt = this.deps.sessions.metaOf(targetSessionId);
+    return Boolean(src && !src.archived && tgt && !tgt.archived && !isSessionHiddenFromLinkCatalog(tgt));
   }
 
   private emitState(): void {

@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useMemo, useState, type MutableRefObject } from 'react';
 import { shouldTriggerSendKey } from '@shared/sendKey';
 import type { FsNode, SlashItem } from '@shared/ipc';
 import {
   MAX_SESSION_LINK_READ_TARGETS,
-  createSessionLinkDraftId,
+  createSessionLinkDraftFromCandidate,
   type SessionLinkCandidate,
-  type SessionLinkDraftItem,
   type SessionLinkMode,
 } from '@shared/sessionLink';
 import { planModeSupported, type SessionMeta } from '@shared/types';
@@ -20,6 +19,10 @@ import { changeSessionEffort, changeSessionModel } from '../../store/sessionSett
 import { activeFirstRoots } from '../../workspaceContext';
 import type { ChipInputHandle } from '../ChipInput';
 import { hiddenModelSlugs, modelPickerFallback } from '../modelPickerFallback';
+import {
+  useSessionLinkCandidateSearch,
+  useSessionLinkCandidateTree,
+} from '../sessionLink/AtSessionMenu';
 import type { ComposerHostMode } from './composerHostPolicy';
 
 export interface UseComposerMenusAndHotkeysInput {
@@ -192,12 +195,12 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
 
   // @@ 对话引用/委派补全状态（优先级高于单 @ 文件补全；全模式下可用）
   const [atSessionQuery, setAtSessionQuery] = useState<string | null>(null);
-  const [atSessionItems, setAtSessionItems] = useState<SessionLinkCandidate[]>([]);
   const [atSessionActive, setAtSessionActive] = useState(0);
-  const [atSessionLoading, setAtSessionLoading] = useState(false);
   const sessionLinkEnabled = useSessionLinkStore((s) => s.settings.enabled);
   const defaultReadScope = useSessionLinkStore((s) => s.settings.defaultReadScope);
   const defaultAwaitReturn = useSessionLinkStore((s) => s.settings.defaultAwaitReturn);
+  const defaultDispatchIncludeSourceContext = useSessionLinkStore((s) => s.settings.defaultDispatchIncludeSourceContext);
+  const defaultDispatchSourceScope = useSessionLinkStore((s) => s.settings.defaultDispatchSourceScope);
 
   // @ 文件补全状态
   const [atQuery, setAtQuery] = useState<string | null>(null);
@@ -209,36 +212,24 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   const atRoots = meta?.chatMode === 'work' ? activeFirstRoots(meta, workspace) : [];
   const atSessionOpen = !archived && !hostLocked && !slashOpen && !goalMode && sessionLinkEnabled && atSessionQuery !== null;
   const atOpen = !archived && !slashOpen && !goalMode && !atSessionOpen && atQuery !== null && atRoots.length > 0;
+  const { items: atSessionRawItems, loading: atSessionLoading } = useSessionLinkCandidateSearch(
+    sessionId,
+    atSessionOpen,
+    atSessionQuery,
+  );
+  const atSessionTree = useSessionLinkCandidateTree(sessionId, atSessionRawItems, atSessionOpen);
+  const atSessionItems = atSessionTree.flatCandidates;
 
-  useEffect(() => {
+  const syncMentionQueries = useCallback((): void => {
     const slHit = chipRef.current?.atSessionQuery?.()?.query ?? null;
-    setAtSessionQuery(slHit);
-    setAtQuery(slHit === null ? (chipRef.current?.atMentionQuery()?.query ?? null) : null);
-  }, [text, goalMode, sessionId]);
+    setAtSessionQuery((prev) => (prev === slHit ? prev : slHit));
+    const fileHit = slHit === null ? (chipRef.current?.atMentionQuery()?.query ?? null) : null;
+    setAtQuery((prev) => (prev === fileHit ? prev : fileHit));
+  }, [chipRef]);
 
   useEffect(() => {
-    if (!atSessionOpen || atSessionQuery === null) {
-      setAtSessionItems([]);
-      setAtSessionLoading(false);
-      return;
-    }
-    let live = true;
-    setAtSessionLoading(true);
-    const delay = atSessionQuery.length > 0 ? 80 : 0;
-    const timer = setTimeout(() => {
-      void window.cyberslots
-        ?.sessionLinkListCandidates?.({ hostSessionId: sessionId, query: atSessionQuery })
-        .then((items) => {
-          if (live) setAtSessionItems(items.slice(0, 24));
-        })
-        .catch(() => live && setAtSessionItems([]))
-        .finally(() => live && setAtSessionLoading(false));
-    }, delay);
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [atSessionOpen, atSessionQuery, sessionId]);
+    syncMentionQueries();
+  }, [text, goalMode, sessionId, syncMentionQueries]);
 
   useEffect(() => setAtSessionActive(0), [atSessionQuery]);
 
@@ -327,35 +318,53 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
     setSlashDismissed(null);
   };
 
-  const acceptAtSession = (candidate: SessionLinkCandidate, mode: SessionLinkMode = 'read'): void => {
-    if (mode === 'dispatch' && candidate.archived) return;
-    const item: SessionLinkDraftItem = {
-      id: createSessionLinkDraftId(candidate.sessionId),
-      targetSessionId: candidate.sessionId,
-      targetTitle: candidate.title,
-      targetEngine: candidate.engine,
-      targetKind: candidate.kind,
-      mode,
-      readScope: defaultReadScope,
-      ...(mode === 'dispatch' ? { awaitReturn: defaultAwaitReturn } : {}),
-      crossWorkspace: candidate.sameWorkspace === false,
-      archived: candidate.archived,
-    };
-    const store = useSessionLinkStore.getState();
-    const prevIds = new Set(store.getDraftLinks(sessionId).map((x) => x.id));
-    if (!store.upsertDraftLink(sessionId, item)) {
-      showToast({
-        message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
-        kind: 'warn',
+  const pickSessionLinkCandidate = useCallback(
+    (
+      candidate: SessionLinkCandidate,
+      mode: SessionLinkMode = 'read',
+      completion: 'at-mention' | 'insert-chip' = 'at-mention',
+    ): boolean => {
+      if (mode === 'dispatch' && candidate.archived) return false;
+      const item = createSessionLinkDraftFromCandidate(candidate, mode, {
+        defaultReadScope,
+        defaultAwaitReturn,
+        defaultDispatchIncludeSourceContext,
+        defaultDispatchSourceScope,
       });
-      return;
-    }
-    const nextIds = new Set(store.getDraftLinks(sessionId).map((x) => x.id));
-    chipRef.current?.completeAtMentionSession?.(item);
-    for (const oldId of prevIds) {
-      if (oldId !== item.id && !nextIds.has(oldId)) chipRef.current?.removeSessionLinkChip?.(oldId, true);
-    }
-    setAtSessionQuery(null);
+      const store = useSessionLinkStore.getState();
+      const prevIds = new Set(store.getDraftLinks(sessionId).map((x) => x.id));
+      if (!store.upsertDraftLink(sessionId, item)) {
+        showToast({
+          message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
+          kind: 'warn',
+        });
+        return false;
+      }
+      const nextIds = new Set(store.getDraftLinks(sessionId).map((x) => x.id));
+      if (completion === 'at-mention') {
+        chipRef.current?.completeAtMentionSession?.(item);
+      } else {
+        chipRef.current?.insertSessionLinkChip?.(item);
+      }
+      for (const oldId of prevIds) {
+        if (oldId !== item.id && !nextIds.has(oldId)) chipRef.current?.removeSessionLinkChip?.(oldId, true);
+      }
+      setAtSessionQuery(null);
+      return true;
+    },
+    [
+      chipRef,
+      defaultAwaitReturn,
+      defaultDispatchIncludeSourceContext,
+      defaultDispatchSourceScope,
+      defaultReadScope,
+      sessionId,
+      t,
+    ],
+  );
+
+  const acceptAtSession = (candidate: SessionLinkCandidate, mode: SessionLinkMode = 'read'): void => {
+    pickSessionLinkCandidate(candidate, mode, 'at-mention');
   };
 
   const acceptAt = (node: FsNode): void => {
@@ -452,10 +461,12 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
     atSessionOpen,
     atSessionQuery,
     atSessionItems,
+    atSessionTree,
     setAtSessionActive,
     atSessionActiveClamped,
     atSessionLoading,
     acceptAtSession,
+    pickSessionLinkCandidate,
     atOpen,
     atQuery,
     atItems,
@@ -463,6 +474,7 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
     atActiveClamped,
     atLoading,
     acceptAt,
+    syncMentionQueries,
     onKeyDown,
   };
 }

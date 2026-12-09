@@ -41,6 +41,7 @@ import { isToolCallActive, type ToolCallActivityView } from './toolCallActivity'
 import { isAbortingTurnStopReason } from './steerPolicy';
 import { isResidentPresentation, joinsActivityGroup, toolPresentationOf, type ToolPresentationView } from './toolPresentation';
 import type { SessionLinkSystemNotice } from './sessionLink';
+import { parseSessionLinkReturnEnvelope } from './sessionLinkReturn';
 
 export {
   agentMessageDetail,
@@ -225,8 +226,28 @@ export function isTransparentPlanMsg(m: StreamMsg): boolean {
 }
 
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
+  const returnedNoticeLinkIds = new Set<string>();
+  for (const m of messages) {
+    if (
+      m.kind === 'system' &&
+      m.notice &&
+      m.notice.type === 'sessionLink' &&
+      m.notice.action === 'returned' &&
+      m.notice.linkId
+    ) {
+      returnedNoticeLinkIds.add(m.notice.linkId);
+    }
+  }
   const items: Array<StreamItemOf<T>> = [];
   for (const m of messages) {
+    // SessionLink 自动回传的 `<session_link_return>` user 消息在已有对应 `returned` 系统卡时折叠隐藏，
+    // 避免原始 XML 气泡与回传卡双份重复；若无对应通知卡（如崩溃窗口遗留），保留交由视图兜底展示里程碑卡。
+    if (m.kind === 'user' && returnedNoticeLinkIds.size > 0) {
+      const parsedReturn = parseSessionLinkReturnEnvelope(m.text);
+      if (parsedReturn && parsedReturn.items.every((it) => returnedNoticeLinkIds.has(it.linkId))) {
+        continue;
+      }
+    }
     // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（sessionLevel / turnId<=0）
     // 不属于任何回合，只喂 PlanWidget，不落对话流。
     if (isTransparentPlanMsg(m)) continue;
@@ -753,6 +774,14 @@ export function foldFinishedTurns<T extends StreamMsg>(
       withTaskRuns.push(it);
       pending = [];
       afterUser = true;
+    } else if (it.type === 'msg' && it.msg.kind === 'system' && it.msg.notice?.type === 'sessionLink') {
+      // 跨对话委派/回传审计卡始终作为主流程里程碑留在外层 Worked for 之外；
+      // returned 卡对应被折叠隐藏的 `<session_link_return>` 用户边界。
+      const isReturnBoundary = it.msg.notice.action === 'returned';
+      withTaskRuns.push(...(afterUser ? foldSegment(pending, isReturnBoundary) : pending));
+      withTaskRuns.push(it);
+      pending = [];
+      if (isReturnBoundary) afterUser = true;
     } else if (afterUser) {
       pending.push(it);
     } else {

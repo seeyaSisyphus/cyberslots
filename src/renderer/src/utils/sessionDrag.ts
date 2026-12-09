@@ -32,11 +32,32 @@ export interface SessionDragPayload {
   sourceHost: 'sidebar' | 'mission-card';
 }
 
-let activeSessionDragSnapshot: { sessionId: string; archived: boolean } | null = null;
+export interface ActiveSessionDragSnapshot {
+  sessionId: string;
+  archived: boolean;
+  workspaceKey: string;
+  hidden: boolean;
+}
+
+let activeSessionDragSnapshot: ActiveSessionDragSnapshot | null = null;
 let dragEndListenerAttached = false;
 
-export function getActiveSessionDrag(): { sessionId: string; archived: boolean } | null {
+export function getActiveSessionDrag(): ActiveSessionDragSnapshot | null {
   return activeSessionDragSnapshot;
+}
+
+export function isActiveSessionDragAllowed(
+  active: ActiveSessionDragSnapshot | null,
+  hostSessionId: string,
+  hostMeta: WorkspaceScopeMeta | undefined,
+  allowCrossWorkspace: boolean,
+): boolean {
+  if (!active) return true;
+  if (active.sessionId === hostSessionId || active.hidden) return false;
+  if (!allowCrossWorkspace && hostMeta && active.workspaceKey !== computeWorkspaceScopeKey(hostMeta)) {
+    return false;
+  }
+  return true;
 }
 
 export function clearActiveSessionDrag(): void {
@@ -103,7 +124,12 @@ export function startSessionNodeDrag(
   sourceHost: 'sidebar' | 'mission-card',
 ): void {
   const payload = buildSessionDragPayload(meta, displayTitle, sourceHost);
-  activeSessionDragSnapshot = { sessionId: payload.sessionId, archived: Boolean(payload.archived) };
+  activeSessionDragSnapshot = {
+    sessionId: payload.sessionId,
+    archived: Boolean(payload.archived),
+    workspaceKey: payload.workspaceKey,
+    hidden: isSessionHiddenFromLinkCatalog(meta),
+  };
   if (typeof window !== 'undefined' && !dragEndListenerAttached) {
     dragEndListenerAttached = true;
     window.addEventListener('dragend', () => {
@@ -135,6 +161,61 @@ export function startSessionNodeDrag(
   }
 }
 
+export type DroppedSessionLinkResult =
+  | { ok: true; item: SessionLinkDraftItem }
+  | { ok: false; reason: 'self' | 'hidden' | 'cross_workspace' | 'archived_dispatch' | 'invalid' };
+
+/** 统一校验拖放目标资格（同源对齐粘贴/MCP 判据：隐藏会话拦截 + 跨工作区开关 + 归档降级）。 */
+export function resolveDroppedSessionLinkDraft(
+  payload: SessionDragPayload,
+  hostMeta: WorkspaceScopeMeta | undefined,
+  mode: SessionLinkMode,
+  defaults: {
+    defaultReadScope: SessionLinkDefaultReadScope;
+    defaultAwaitReturn: boolean;
+    defaultDispatchIncludeSourceContext?: boolean;
+    defaultDispatchSourceScope?: SessionLinkDefaultReadScope;
+    allowCrossWorkspace: boolean;
+    targetMeta?: SessionMeta;
+  },
+): DroppedSessionLinkResult {
+  const hostId = (hostMeta as { id?: string } | undefined)?.id ?? '';
+  if (hostId && payload.sessionId === hostId) return { ok: false, reason: 'self' };
+  if (defaults.targetMeta && isSessionHiddenFromLinkCatalog(defaults.targetMeta)) {
+    return { ok: false, reason: 'hidden' };
+  }
+  const targetArchived = defaults.targetMeta?.archived ?? Boolean(payload.archived);
+  const hostWs = hostMeta ? computeWorkspaceScopeKey(hostMeta) : '';
+  const targetWs = defaults.targetMeta ? computeWorkspaceScopeKey(defaults.targetMeta) : payload.workspaceKey;
+  if (mode === 'dispatch' && targetArchived) return { ok: false, reason: 'archived_dispatch' };
+  const elig = isEligibleSessionLinkTarget({
+    targetSessionId: payload.sessionId,
+    hostSessionId: hostId,
+    targetWorkspaceKey: targetWs,
+    hostWorkspaceKey: hostWs,
+    allowCrossWorkspace: defaults.allowCrossWorkspace,
+    mode,
+    archived: targetArchived,
+  });
+  if (!elig.ok) {
+    return {
+      ok: false,
+      reason: elig.reason === 'cross_workspace_blocked' ? 'cross_workspace' : 'invalid',
+    };
+  }
+  const item = payloadToSessionLinkDraft(
+    {
+      ...payload,
+      ...(defaults.targetMeta ? { title: defaults.targetMeta.title || payload.title, archived: defaults.targetMeta.archived } : {}),
+      workspaceKey: targetWs,
+    },
+    hostMeta,
+    mode,
+    defaults,
+  );
+  return item ? { ok: true, item } : { ok: false, reason: 'invalid' };
+}
+
 export function payloadToSessionLinkDraft(
   payload: SessionDragPayload,
   hostMeta: WorkspaceScopeMeta | undefined,
@@ -142,6 +223,8 @@ export function payloadToSessionLinkDraft(
   defaults: {
     defaultReadScope: SessionLinkDefaultReadScope;
     defaultAwaitReturn: boolean;
+    defaultDispatchIncludeSourceContext?: boolean;
+    defaultDispatchSourceScope?: SessionLinkDefaultReadScope;
   },
 ): SessionLinkDraftItem | null {
   const effectiveMode: SessionLinkMode = mode === 'dispatch' && payload.archived ? 'read' : mode;
@@ -154,8 +237,16 @@ export function payloadToSessionLinkDraft(
       targetEngine: payload.engine,
       targetKind: payload.kind ?? 'chat',
       mode: effectiveMode,
-      readScope: defaults.defaultReadScope,
-      ...(effectiveMode === 'dispatch' ? { awaitReturn: defaults.defaultAwaitReturn } : {}),
+      readScope:
+        effectiveMode === 'dispatch'
+          ? (defaults.defaultDispatchSourceScope ?? 'last_turn')
+          : defaults.defaultReadScope,
+      ...(effectiveMode === 'dispatch'
+        ? {
+            awaitReturn: defaults.defaultAwaitReturn,
+            ...(defaults.defaultDispatchIncludeSourceContext ? { includeSourceContext: true } : {}),
+          }
+        : {}),
       crossWorkspace: Boolean(hostWorkspaceKey && hostWorkspaceKey !== payload.workspaceKey),
       ...(payload.archived ? { archived: true } : {}),
     },
@@ -207,7 +298,14 @@ export function resolvePastedSessionLinkDraft(opts: {
   targetMeta?: SessionMeta;
   pasted: { id: string; targetSessionId: string; targetTitle: string; mode: SessionLinkMode };
   currentDrafts: readonly SessionLinkDraftItem[];
-  settings: { enabled: boolean; allowCrossWorkspace: boolean; defaultReadScope: SessionLinkDefaultReadScope; defaultAwaitReturn: boolean };
+  settings: {
+    enabled: boolean;
+    allowCrossWorkspace: boolean;
+    defaultReadScope: SessionLinkDefaultReadScope;
+    defaultAwaitReturn: boolean;
+    defaultDispatchIncludeSourceContext?: boolean;
+    defaultDispatchSourceScope?: SessionLinkDefaultReadScope;
+  };
 }): { candidate: SessionLinkDraftItem; replacedIds: string[] } | null {
   const { hostSessionId, hostMeta, targetMeta, pasted, currentDrafts, settings } = opts;
   if (!settings.enabled || !targetMeta || targetMeta.id === hostSessionId || isSessionHiddenFromLinkCatalog(targetMeta)) {
@@ -228,6 +326,10 @@ export function resolvePastedSessionLinkDraft(opts: {
   if (!elig.ok) return null;
   const prevSame = currentDrafts.find((d) => d.targetSessionId === targetMeta.id && d.mode === nextMode);
   const id = prevSame?.id ?? createSessionLinkDraftId(targetMeta.id);
+  const defaultScopeForMode =
+    nextMode === 'dispatch'
+      ? (settings.defaultDispatchSourceScope ?? 'last_turn')
+      : settings.defaultReadScope;
   const candidate = sanitizeSessionLinkDraftItem(
     {
       id,
@@ -235,8 +337,15 @@ export function resolvePastedSessionLinkDraft(opts: {
       targetTitle: targetMeta.title || pasted.targetTitle || targetMeta.id,
       targetEngine: targetMeta.engine,
       mode: nextMode,
-      readScope: prevSame?.readScope ?? settings.defaultReadScope,
-      ...(nextMode === 'dispatch' ? { awaitReturn: prevSame?.awaitReturn ?? settings.defaultAwaitReturn } : {}),
+      readScope: prevSame?.readScope ?? defaultScopeForMode,
+      ...(nextMode === 'dispatch'
+        ? {
+            awaitReturn: prevSame?.awaitReturn ?? settings.defaultAwaitReturn,
+            ...(prevSame?.includeSourceContext ?? settings.defaultDispatchIncludeSourceContext
+              ? { includeSourceContext: true }
+              : {}),
+          }
+        : {}),
       crossWorkspace: elig.crossWorkspace,
       ...(targetMeta.archived ? { archived: true } : {}),
     },

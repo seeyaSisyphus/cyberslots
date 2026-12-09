@@ -89,4 +89,44 @@ describe('buildSessionMarkdown', () => {
     expect(buildSessionExportContent(meta, messages, { format: 'text' })).toContain('[User]\nhi');
     expect(buildSessionExportContent(meta, messages, { format: 'markdown' })).toContain('## User\n\nhi');
   });
+
+  it('expands inline ⟦SL:id⟧ markers and includes standalone sessionLinks in markdown and plain text exports', () => {
+    const messages = [
+      {
+        kind: 'user',
+        id: 'u-sl',
+        turnId: 1,
+        text: 'Compare ⟦SL:l1⟧ and ⟦SL:orphan⟧',
+        sessionLinks: [
+          { id: 'l1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read', readScope: 'recent_3' },
+          { id: 'l2', targetSessionId: 's-pay', targetTitle: 'Payments', mode: 'read', readScope: 'recent_3' },
+        ],
+        createdAt: 1,
+      },
+    ] as UnifiedMessage[];
+    const md = buildSessionMarkdown(meta, messages);
+    const txt = buildSessionPlainText(meta, messages);
+    expect(md).toContain('📖 Payments Compare [📖 Auth] and');
+    expect(md).not.toContain('⟦SL:');
+    expect(txt).toContain('📖 Payments Compare [📖 Auth] and');
+    expect(txt).not.toContain('⟦SL:');
+
+    // 自动回传 XML 在导出文本/Markdown 中转为可读段落
+    const retMessages = [
+      {
+        kind: 'user',
+        id: 'u-ret-exp',
+        turnId: 1,
+        text: '<session_link_return link_id="sl_e1" from_session="B" from_title="Worker B">\nAll tests green.\n</session_link_return>',
+        createdAt: 1,
+      },
+    ] as UnifiedMessage[];
+    const retMd = buildSessionMarkdown(meta, retMessages);
+    const retTxt = buildSessionPlainText(meta, retMessages);
+    expect(retMd).toContain('### Cross-session Return');
+    expect(retMd).toContain('[Returned from Worker B]\nAll tests green.');
+    expect(retMd).not.toContain('<session_link_return');
+    expect(retTxt).toContain('[Cross-session Return]');
+    expect(retTxt).not.toContain('<session_link_return');
+  });
 });

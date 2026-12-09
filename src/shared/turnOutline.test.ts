@@ -88,4 +88,39 @@ describe('turnOutline — 跨端回合目录单一真源', () => {
       { id: 'u-ann-2', turnIndex: 1, msgIndex: 2, question: '🔖 调整底部间距' },
     ]);
   });
+
+  it('展开用户提问中的 ⟦SL:id⟧ 胶囊并保持乐观消息与服务端回显去重', () => {
+    const links = [
+      { id: 'l1', targetSessionId: 's-auth', targetTitle: 'Auth', mode: 'read' as const, readScope: 'recent_3' as const },
+    ];
+    const msgs: TurnOutlineSourceMessage[] = [
+      { id: 'u-srv', kind: 'user', turnId: 1, text: 'Compare ⟦SL:l1⟧ please', sessionLinks: links },
+      { id: 'u-opt-dup', kind: 'user', turnId: -1, text: 'Compare [📖 Auth] please' },
+      { id: 'u-2', kind: 'user', turnId: 2, text: 'Inspect ⟦SL:l1⟧ & ⟦SL:orphan⟧', sessionLinks: links },
+      { id: 'u-mob', kind: 'user', turnId: 3, text: 'Check this', sessionLinks: links },
+    ];
+    const out = collectTurnOutline(msgs);
+    expect(out.map((x) => ({ id: x.id, question: x.question }))).toEqual([
+      { id: 'u-srv', question: 'Compare [📖 Auth] please' },
+      { id: 'u-2', question: 'Inspect [📖 Auth] &' },
+      { id: 'u-mob', question: '📖 Auth Check this' },
+    ]);
+  });
+
+  it('排除严格 <session_link_return> 自动回传消息，不污染右侧回合目录', () => {
+    const msgs: TurnOutlineSourceMessage[] = [
+      { id: 'u-real', kind: 'user', turnId: 1, text: '真正的第一问' },
+      { id: 'a-real', kind: 'text', turnId: 1, text: '第一问回答' },
+      {
+        id: 'u-ret',
+        kind: 'user',
+        turnId: 2,
+        text: '<session_link_return link_id="sl_1" from_session="B" from_title="Worker">\n执行成功。\n</session_link_return>',
+      },
+      { id: 'a-ret', kind: 'text', turnId: 2, text: '基于回传继续总结' },
+      { id: 'u-real-2', kind: 'user', turnId: 3, text: '真正的第二问' },
+    ];
+    expect(isTurnQuestionMessage(msgs[2]!)).toBe(false);
+    expect(collectTurnOutline(msgs).map((x) => x.id)).toEqual(['u-real', 'u-real-2']);
+  });
 });

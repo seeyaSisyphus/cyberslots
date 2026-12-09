@@ -43,6 +43,7 @@ import {
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 import { useRaceStore } from './raceStore';
+import { useSessionLinkStore } from './sessionLinkStore';
 import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
@@ -382,6 +383,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       for (const a of get().draftAttachments?.[id] ?? []) if (a.preview) URL.revokeObjectURL(a.preview);
       useRaceStore.getState().setRaceView(id, undefined);
       clearXAgentAskReturn(id);
+      useSessionLinkStore.getState().pruneTargetDraftLinks(id);
       set((s) => {
         const deletedMeta = s.sessions.find((m) => m.id === id);
         const nextSessions = s.sessions.filter((m) => m.id !== id);

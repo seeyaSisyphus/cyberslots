@@ -19,6 +19,7 @@ import {
   makeSessionLinkMarker,
   pruneOrphanSessionLinkMarkers,
   splitSessionLinkMarkers,
+  validateSessionLinkDispatchInput,
 } from './sessionLinkChips';
 
 function makeRecord(over: Partial<SessionLinkRecordView>): SessionLinkRecordView {
@@ -275,5 +276,25 @@ describe('sessionLink + loopGuard + chips', () => {
       makeRecord({ linkId: 'l-bc-2', sourceSessionId: 'B', targetSessionId: 'C', depth: 2, rootSessionId: 'A', status: 'running' }),
     ]);
     expect(sameSrcAmbig.ambiguous).toBe(true);
+  });
+
+  it('validates dispatch input: blocks empty bare dispatch, allows source-context / read / attachment / selection dispatches', () => {
+    const bareDisp = [{ id: 'd1', targetSessionId: 'B', mode: 'dispatch' as const, readScope: 'last_turn' as const }];
+    expect(validateSessionLinkDispatchInput({ text: '', links: bareDisp })).toEqual({ ok: false, reason: 'empty_dispatch' });
+    expect(validateSessionLinkDispatchInput({ text: '⟦SL:d1⟧   ', links: bareDisp })).toEqual({ ok: false, reason: 'empty_dispatch' });
+
+    const withSrcDisp = [
+      { id: 'd1', targetSessionId: 'B', mode: 'dispatch' as const, readScope: 'last_turn' as const, includeSourceContext: true },
+    ];
+    expect(validateSessionLinkDispatchInput({ text: '⟦SL:d1⟧', links: withSrcDisp })).toEqual({ ok: true });
+    expect(validateSessionLinkDispatchInput({ text: '', links: bareDisp, hasAttachments: true })).toEqual({ ok: true });
+    expect(validateSessionLinkDispatchInput({ text: '', links: bareDisp, hasSelections: true })).toEqual({ ok: true });
+    expect(
+      validateSessionLinkDispatchInput({
+        text: '',
+        links: [{ id: 'r1', targetSessionId: 'C', mode: 'read', readScope: 'recent_3' }, ...bareDisp],
+      }),
+    ).toEqual({ ok: true });
+    expect(buildImplicitSessionLinkPrompt('', withSrcDisp, 'zh')).toContain('参考对话上下文');
   });
 });

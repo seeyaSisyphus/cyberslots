@@ -8,7 +8,9 @@ import { DEFAULT_SESSION_LINK_SETTINGS, sanitizeSessionLinkSettings } from '@sha
 import type { SessionDispatchAppService } from '../app/sessionDispatch';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
+import { log } from '../log/logger';
 import type { SessionLinkSessionPort, SessionLinkSettingsPort } from './ports';
+import { safeSessionLinkError } from './sessionLinkReturnHelpers';
 
 export function createSessionLinkSessionPort(
   sessions: SessionManager,
@@ -48,6 +50,20 @@ export function createSessionLinkSessionPort(
     outboxList(sessionId: string) {
       return sessions.outboxList(sessionId);
     },
+    outboxRemove(sessionId: string, itemId: string): boolean {
+      const res = sessions.outboxRemove(sessionId, itemId);
+      if (!res.removed) return false;
+      try {
+        sessions.outboxFlushSyncOrThrow?.();
+      } catch (err) {
+        log.warn('sessionLink', 'failed flushing outbox after link cancel/remove', {
+          sessionId,
+          itemId,
+          error: safeSessionLinkError(err),
+        });
+      }
+      return true;
+    },
     automatedPromptBlockingStatus(sessionId: string) {
       return sessions.automatedPromptBlockingStatus(sessionId);
     },
@@ -68,6 +84,7 @@ export function createSessionLinkSessionPort(
           displayText: input.displayText,
           sessionLinks: input.sessionLinks,
           sessionLink: input.sessionLink,
+          dispatchContext: input.dispatchContext,
           commandId: input.commandId,
           skipAutoTitle: input.skipAutoTitle,
           ack: input.ack,
@@ -85,6 +102,7 @@ export function createSessionLinkSessionPort(
           ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
           ...(input.sessionLinks?.length ? { sessionLinks: input.sessionLinks } : {}),
           ...(input.sessionLink ? { sessionLink: input.sessionLink } : {}),
+          ...(input.dispatchContext ? { dispatchContext: input.dispatchContext } : {}),
         },
         input.ack,
         false,
@@ -97,11 +115,13 @@ export function createSessionLinkSessionPort(
         id: input.clientId,
         clientId: input.clientId,
         text: input.text,
+        ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
         attachments: input.attachments,
         ...(input.effort ? { effort: input.effort } : {}),
         selections: input.selections,
         sessionLinks: input.sessionLinks,
         sessionLink: input.sessionLink,
+        dispatchContext: input.dispatchContext,
         ...(input.source ? { source: input.source } : {}),
         commandId: input.commandId,
       });

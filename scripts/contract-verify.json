@@ -4891,6 +4891,35 @@
       "owner": [
         "src/renderer/src/components/WebBrowserPanel.tsx"
       ]
+    },
+    "795": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionLinkReturn.test.ts",
+        "src/shared/turnFold.test.ts",
+        "src/shared/questionPin.test.ts",
+        "src/shared/turnOutline.test.ts"
+      ],
+      "owner": [
+        "src/shared/sessionLinkReturn.ts",
+        "src/shared/turnFold.ts",
+        "src/shared/questionPin.ts",
+        "src/shared/turnOutline.ts",
+        "src/renderer/src/components/MessageItem.tsx",
+        "mobile/src/components/MessageBubble.tsx"
+      ]
+    },
+    "796": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionLinkLoopGuard.test.ts",
+        "src/main/sessionLink/SessionLinkService.test.ts"
+      ],
+      "owner": [
+        "src/shared/sessionLink.ts",
+        "src/main/sessionLink/SessionLinkReader.ts",
+        "src/main/sessionLink/SessionLinkService.ts"
+      ]
     }
   }
 }

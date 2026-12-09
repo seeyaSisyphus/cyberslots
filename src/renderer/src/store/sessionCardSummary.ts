@@ -9,6 +9,7 @@
  *    `running` 卡片也无需订阅 `ui[id].messages` 或拉全量磁盘历史。
  */
 
+import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import type { PlanEntry, UnifiedMessage } from '@shared/types';
 
 export type PendingCardRequest = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
@@ -85,7 +86,10 @@ export function lastStep(messages: readonly UnifiedMessage[] | undefined): strin
     const m = messages[i]!;
     if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return m.title.trim().slice(0, 80);
     if (m.kind === 'text' && m.text.trim()) return m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
-    if (m.kind === 'user' && m.text.trim()) return m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
+    if (m.kind === 'user' && (m.text.trim() || (m.sessionLinks?.length ?? 0) > 0)) {
+      const plain = formatSessionLinkPlainText(m.text, m.sessionLinks).trimStart().split('\n', 1)[0]!.trim();
+      if (plain) return plain.slice(0, 80);
+    }
   }
   return null;
 }

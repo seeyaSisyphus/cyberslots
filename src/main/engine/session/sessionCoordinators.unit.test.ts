@@ -23,7 +23,7 @@ import { DEFAULT_DEVICE_MONITOR_CONFIG } from '@shared/deviceMetrics';
 import { type AppSettings, type EngineEvent, type EngineId, type SessionMeta, type TowerSnapshot, type UnifiedMessage, type WorktreeEntry } from '@shared/types';
 import { defaultSTTSettings } from '@shared/stt';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import { materializeTurnText, SessionPersistenceCoordinator, type PersistenceHost } from './sessionPersistenceHelpers';
+import { materializeTurnText, extractSearchText, SessionPersistenceCoordinator, type PersistenceHost } from './sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, type UsageLedgerHost } from './sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './sessionUsageRuntimeCoordinator';
 import { SessionEventRouter, type EventRouterHost } from './sessionEventRouter';
@@ -40,7 +40,9 @@ import type { LiveSession } from './sessionTypes';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { MessageStore } from '../messageStore';
 import { TurnInvariantMonitor } from '../turnInvariantMonitor';
-import { evaluateLongSilenceInvariantsForSessions } from './sessionRuntimeFacadeHelpers';
+import { evaluateLongSilenceInvariantsForSessions, pushOutboxSnapshotToTarget } from './sessionRuntimeFacadeHelpers';
+import { OutboxStore } from '../../outbox/OutboxStore';
+import { SessionQueueCoordinator, type QueueCoordinatorHost } from './sessionQueueCoordinator';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError } from '../../worktree/WorktreeService';
 
@@ -1953,6 +1955,412 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       ]);
     } finally {
       monitor.dispose();
+    }
+  });
+
+  it('20. SessionPromptCoordinator.prompt 经过 planPromptDispatch 后仍保留 <referenced_session> 上下文并展开 ⟦SL:id⟧ 胶囊', async () => {
+    const dispatchedPrompts: Array<{ text: string }> = [];
+    const dispatchedCommands: Array<{ name: string; args: string }> = [];
+    const session = makeSession({
+      meta: { id: 's-sl', engine: 'kimi', cwd: '/tmp/nonexistent-sl-test' },
+      adapter: {
+        start: async () => ({ engineSessionId: 'eng-sl' }),
+        prompt: async (text: string) => {
+          dispatchedPrompts.push({ text });
+        },
+        cancel: async () => undefined,
+        setModel: async () => undefined,
+        setMode: async () => undefined,
+        setPlanMode: async () => undefined,
+        answerPermission: () => undefined,
+        dispose: async () => undefined,
+      },
+    });
+    let recoverModelFn: (() => Promise<boolean>) | undefined;
+    const host: PromptHost = {
+      sessions: new Map([['s-sl', session]]),
+      settings: { get: () => ({ documentAttachments: { kimiKap: 'auto', opencodePdf: 'auto', overrides: [] } }) },
+      messageStore: { remove: () => true },
+      changes: { dropMark: async () => undefined, markPrompt: async () => undefined },
+      agyRecovery: {
+        pending: async () => undefined,
+        notePrompt: () => undefined,
+        cancel: async () => undefined,
+        noteSteer: () => undefined,
+        noteGoal: () => undefined,
+        recoverModelUnavailableBeforeTurn: async () => (recoverModelFn ? recoverModelFn() : false),
+      },
+      turnClock: new TurnClock({ isActiveTurn: () => false, now: () => 1000, newId: () => 'id-sl' }),
+      steerEcho: new SteerEchoTracker({
+        hasSession: () => true,
+        engineOf: () => 'kimi',
+        forward: () => undefined,
+        recordAudit: () => undefined,
+      }),
+      turnOrdering: {
+        hasPendingSteer: () => false,
+        dispatchOwnerFor: () => undefined,
+        clearDispatchOwner: () => undefined,
+        setDispatchOwner: () => undefined,
+        waitCancelQuiescence: async () => undefined,
+        armCancelQuiescence: () => undefined,
+        flushAcceptedBoundaryAfterTurnClose: () => undefined,
+        queueBoundarySteer: () => undefined,
+      },
+      dispatchingCount: new Map(),
+      worktreeOpsBusy: new Set(),
+      pendingDispatchAborts: new Map(),
+      pendingDispatchMeta: new Map(),
+      retiredPromptMarks: new Map(),
+      undoingSessions: new Set(),
+      userStopPending: new Set(),
+      turnOpen: new Set(),
+      seedInflight: new Map(),
+      seedPreserve: new Set(),
+      seedErroredTurns: new Set(),
+      handoverReceipts: new Map(),
+      usageSeedCache: new Map(),
+      lastUsageSnapshot: new Map(),
+      runtimeSnaps: new Map(),
+      retryPromptMarkers: new Map(),
+      steerCancelInFlight: new Map(),
+      goalDispatchInFlight: new Set(),
+      goalStatus: new Map(),
+      markPromptTimeoutMs: 100,
+      documentFailureCache: { rememberFromError: () => undefined },
+      sharesWorktree: () => false,
+      mapRootToWorktree: (_wt, root) => root,
+      hasNativeAccountRecovery: () => false,
+      activeTurnIdForCancel: () => 0,
+      notifyBuiltinMcpTurnEnded: () => undefined,
+      require: () => session,
+      ensureRuntime: async () => undefined,
+      cancelTurnRetry: () => undefined,
+      turnRetryOf: () => undefined,
+      appendUserMessageFromPrompt: () => undefined,
+      materializeSessionLinks: async () => '<referenced_session id="r1">Auth slice</referenced_session>',
+      effectiveWorkspaceRoots: () => [],
+      replaySeedBudgetForSync: () => 10_000,
+      getMessages: () => [],
+      persistMetas: () => undefined,
+      forward: () => undefined,
+      touch: () => undefined,
+      refreshTowerSnapshot: async () => emptyTowerSnapshot(),
+    };
+    const coord = new SessionPromptCoordinator(host);
+    const links = [{ id: 'l_auth', targetSessionId: 'r1', targetTitle: 'Auth', mode: 'read' as const, readScope: 'recent_3' as const }];
+
+    // 1) 普通提问：不丢 <referenced_session>，展开有效 ⟦SL:l_auth⟧ 并剥除孤立 ⟦SL:orphan⟧
+    await coord.prompt('s-sl', 'Compare ⟦SL:l_auth⟧ and ⟦SL:orphan⟧', undefined, undefined, 'u1', 'user', { sessionLinks: links });
+    expect(dispatchedPrompts[0]?.text).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+    expect(dispatchedPrompts[0]?.text).toContain('Compare [📖 Auth] and');
+    expect(dispatchedPrompts[0]?.text).not.toContain('⟦SL:');
+
+    // 2) 带 contextSeed 时同样保留 seed + <referenced_session> + 展开后的胶囊
+    session.meta.contextSeed = 'SEED_HISTORY';
+    await coord.prompt('s-sl', 'Follow up ⟦SL:l_auth⟧', undefined, undefined, 'u2', 'user', { sessionLinks: links });
+    expect(dispatchedPrompts[1]?.text).toContain('SEED_HISTORY');
+    expect(dispatchedPrompts[1]?.text).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+    expect(dispatchedPrompts[1]?.text).toContain('[📖 Auth]');
+    expect(dispatchedPrompts[1]?.text).not.toContain('⟦SL:');
+    session.meta.contextSeed = undefined;
+
+    // 3) 原生斜杠（claude /compact）：保持 '/' 在字节 0 并后置 <referenced_session>
+    session.meta.engine = 'claude';
+    host.runtimeSnaps.set('s-sl', { commands: [{ name: 'compact', description: 'compact' }] } as never);
+    await coord.prompt('s-sl', '/compact ⟦SL:l_auth⟧', undefined, undefined, 'u3', 'user', { sessionLinks: links });
+    expect(dispatchedPrompts[2]?.text.startsWith('/compact [📖 Auth]')).toBe(true);
+    expect(dispatchedPrompts[2]?.text).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+    expect(dispatchedPrompts[2]?.text).not.toContain('⟦SL:');
+
+    // 4) route.type === 'command'（opencode）：cmdAware.command 与无 command 兜底两条路径均保留参考上下文与展开胶囊
+    session.meta.engine = 'opencode';
+    host.runtimeSnaps.set('s-sl', { commands: [{ name: 'review', description: 'review' }] } as never);
+    session.adapter = {
+      ...session.adapter!,
+      command: async (name: string, args: string) => {
+        dispatchedCommands.push({ name, args });
+      },
+    } as FacetedEngineAdapter;
+    await coord.prompt('s-sl', '/review ⟦SL:l_auth⟧', undefined, undefined, 'u4', 'user', { sessionLinks: links });
+    expect(dispatchedCommands).toHaveLength(1);
+    expect(dispatchedCommands[0]!.args).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+    expect(dispatchedCommands[0]!.args).toContain('[📖 Auth]');
+    expect(dispatchedCommands[0]!.args).not.toContain('⟦SL:');
+
+    delete (session.adapter as { command?: unknown }).command;
+    await coord.prompt('s-sl', '/review ⟦SL:l_auth⟧', undefined, undefined, 'u5', 'user', { sessionLinks: links });
+    expect(dispatchedPrompts[3]?.text).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+    expect(dispatchedPrompts[3]?.text).toContain('[📖 Auth]');
+    expect(dispatchedPrompts[3]?.text).not.toContain('⟦SL:');
+
+    // 5) route.type === 'command' 走无 command 兜底且 ensurePreparedForTurn 期间 contextSeed 变更重规划，不得覆盖回裸 text
+    let prepareCount = 0;
+    host.hasNativeAccountRecovery = () => true;
+    recoverModelFn = async () => {
+      session.meta.contextSeed = 'RECOVERED_SEED';
+      return true;
+    };
+    session.adapter = {
+      ...session.adapter!,
+      preparePrompt: async () => {
+        prepareCount += 1;
+        if (prepareCount === 1) {
+          throw Object.assign(new Error('model unavailable'), { code: 'antigravity-model-unavailable' });
+        }
+      },
+    } as FacetedEngineAdapter;
+    await coord.prompt('s-sl', '/review ⟦SL:l_auth⟧', undefined, undefined, 'u6', 'user', { sessionLinks: links });
+    expect(prepareCount).toBe(2);
+    expect(dispatchedPrompts[4]?.text).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+    expect(dispatchedPrompts[4]?.text).toContain('[📖 Auth]');
+    expect(dispatchedPrompts[4]?.text).not.toContain('⟦SL:');
+
+    // 6) extractSearchText 展开 ⟦SL:id⟧ 并剥除孤立标记，不泄露裸标记进搜索摘要（纯孤立标记不回退裸原文）
+    const searchSnippet = extractSearchText({
+      kind: 'user',
+      id: 'u-search',
+      turnId: 1,
+      text: 'Compare ⟦SL:l_auth⟧ and ⟦SL:orphan⟧',
+      sessionLinks: links,
+      createdAt: 1,
+    });
+    expect(searchSnippet).toBe('Compare [📖 Auth] and');
+    expect(searchSnippet).not.toContain('⟦SL:');
+    expect(
+      extractSearchText({
+        kind: 'user',
+        id: 'u-search-orphan',
+        turnId: 2,
+        text: '⟦SL:orphan⟧',
+        createdAt: 2,
+      }),
+    ).toBe('');
+
+    // 7) route.type === 'skill'：冷启动等待 ensureRuntime 后再检查 promptSkill，且 fallback 经 contextSeed 重规划不被裸 /skill 覆盖
+    const skillCwd = mkdtempSync(join(tmpdir(), 'sl-skill-'));
+    try {
+      mkdirSync(join(skillCwd, '.agents', 'skills', 'sl-test-skill'), { recursive: true });
+      writeFileSync(
+        join(skillCwd, '.agents', 'skills', 'sl-test-skill', 'SKILL.md'),
+        '---\nname: sl-test-skill\ndescription: test skill\n---\nbody\n',
+        'utf8',
+      );
+      const dispatchedSkills: Array<{ name: string; path: string; payload: string }> = [];
+      session.meta.engine = 'pi';
+      session.meta.cwd = skillCwd;
+      session.meta.contextSeed = undefined;
+      host.runtimeSnaps.set('s-sl', { commands: [] } as never);
+      host.hasNativeAccountRecovery = () => false;
+      recoverModelFn = undefined;
+
+      // (a) 冷启动：adapter 初始为 undefined，ensureRuntime 注入 promptSkill，必须等待后命中原生 promptSkill
+      session.adapter = undefined;
+      host.ensureRuntime = async () => {
+        session.adapter = {
+          start: async () => ({ engineSessionId: 'eng-sl-skill' }),
+          prompt: async (text: string) => {
+            dispatchedPrompts.push({ text });
+          },
+          promptSkill: async (name: string, path: string, payload: string) => {
+            dispatchedSkills.push({ name, path, payload });
+          },
+          cancel: async () => undefined,
+          setModel: async () => undefined,
+          setMode: async () => undefined,
+          setPlanMode: async () => undefined,
+          answerPermission: () => undefined,
+          dispose: async () => undefined,
+        } as FacetedEngineAdapter;
+      };
+      await coord.prompt('s-sl', '/sl-test-skill Compare ⟦SL:l_auth⟧ and ⟦SL:orphan⟧', undefined, undefined, 'u7', 'user', {
+        sessionLinks: links,
+      });
+      expect(dispatchedSkills).toHaveLength(1);
+      expect(dispatchedSkills[0]!.name).toBe('sl-test-skill');
+      expect(dispatchedSkills[0]!.payload).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+      expect(dispatchedSkills[0]!.payload).toContain('Compare [📖 Auth] and');
+      expect(dispatchedSkills[0]!.payload).not.toContain('⟦SL:');
+
+      // (b) adapter 不支持 promptSkill → 进入 skillReadInstruction fallback，即使随后 ensurePreparedForTurn 变更 contextSeed 并切出 promptSkill adapter，也绝不把 engineText 覆写为裸 '/sl-test-skill ...'
+      const promptsBeforeSkillFallback = dispatchedPrompts.length;
+      let skillPrepareCount = 0;
+      host.ensureRuntime = async () => undefined;
+      host.hasNativeAccountRecovery = () => true;
+      recoverModelFn = async () => {
+        session.meta.contextSeed = 'SKILL_RECOVERED_SEED';
+        session.adapter = {
+          ...session.adapter!,
+          promptSkill: async (name: string, path: string, payload: string) => {
+            dispatchedSkills.push({ name, path, payload });
+          },
+        } as FacetedEngineAdapter;
+        return true;
+      };
+      session.adapter = {
+        start: async () => ({ engineSessionId: 'eng-sl-skill-fb' }),
+        prompt: async (text: string) => {
+          dispatchedPrompts.push({ text });
+        },
+        preparePrompt: async () => {
+          skillPrepareCount += 1;
+          if (skillPrepareCount === 1) {
+            throw Object.assign(new Error('model unavailable'), { code: 'antigravity-model-unavailable' });
+          }
+        },
+        cancel: async () => undefined,
+        setModel: async () => undefined,
+        setMode: async () => undefined,
+        setPlanMode: async () => undefined,
+        answerPermission: () => undefined,
+        dispose: async () => undefined,
+      } as FacetedEngineAdapter;
+      await coord.prompt('s-sl', '/sl-test-skill Verify ⟦SL:l_auth⟧', undefined, undefined, 'u8', 'user', {
+        sessionLinks: links,
+      });
+      expect(skillPrepareCount).toBe(2);
+      expect(dispatchedSkills).toHaveLength(1);
+      expect(dispatchedPrompts).toHaveLength(promptsBeforeSkillFallback + 1);
+      const fallbackText = dispatchedPrompts[promptsBeforeSkillFallback]!.text;
+      expect(fallbackText).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
+      expect(fallbackText).toContain('SKILL.md');
+      expect(fallbackText).toContain('Verify [📖 Auth]');
+      expect(fallbackText).not.toContain('⟦SL:');
+
+      // (c) dispatchContext + sessionLink envelope injected transiently into engine without leaking into user bubble / appended message
+      const promptsBeforeDc = dispatchedPrompts.length;
+      const appendedSpy = vi.spyOn(host, 'appendUserMessageFromPrompt');
+      await coord.prompt('s-sl', 'Fix bug cleanly', undefined, undefined, 'u_dc_1', 'user', {
+        dispatchContext: '<dispatch_source_context id="A">Context snippet</dispatch_source_context>',
+        sessionLink: {
+          version: 1,
+          linkId: 'sl_dc_1',
+          source: { sessionId: 'A', title: 'Origin A' },
+          awaitReturn: true,
+        },
+      });
+      expect(dispatchedPrompts).toHaveLength(promptsBeforeDc + 1);
+      const dcText = dispatchedPrompts[promptsBeforeDc]!.text;
+      expect(dcText).toContain('<session_link_dispatch ');
+      expect(dcText).toContain('<dispatch_source_context id="A">Context snippet</dispatch_source_context>');
+      expect(dcText).toContain('Fix bug cleanly');
+      const storedDcCall = appendedSpy.mock.calls.find((c) => c[1]?.userMessageId === 'u_dc_1');
+      expect(storedDcCall?.[1]?.text).toBe('Fix bug cleanly');
+      expect(JSON.stringify(storedDcCall)).not.toContain('dispatch_source_context');
+
+      // (d) Outbox auto-dequeue forwards dispatchContext to host.prompt while IPC push strips dispatchContext; appendUserMessageFromPrompt strips dispatchReadBudget
+      const outboxDir = mkdtempSync(join(tmpdir(), 'sl-q-dc-'));
+      try {
+        const outbox = new OutboxStore({ filePath: join(outboxDir, 'outbox.json') });
+        const queuePrompts: Array<{ text: string; extras?: unknown }> = [];
+        const sentSnapshots: unknown[] = [];
+        const qMeta: SessionMeta = {
+          id: 's-q',
+          engine: 'claude',
+          title: 'Queue Target',
+          cwd: '/repo',
+          chatMode: 'work',
+          modelId: 'sonnet',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'idle',
+          createdAt: 1000,
+          updatedAt: 2000,
+          pinned: false,
+        };
+        const qLive = { meta: qMeta } as unknown as LiveSession;
+        const qHost: QueueCoordinatorHost = {
+          sessions: new Map([['s-q', qLive]]),
+          outbox,
+          commandCausality: {
+            registerQueued: vi.fn((id: string) => id),
+            onDispatchRequeued: vi.fn(),
+            cancelSessionCommands: vi.fn(),
+            attachSteeredCommand: vi.fn(),
+            settleCommand: vi.fn(),
+            bindCommandTurn: vi.fn(),
+          } as never,
+          isDispatching: () => false,
+          isUndoing: () => false,
+          isClosing: () => false,
+          isCancelling: () => false,
+          isCompacting: () => false,
+          worktreeOpBlocking: () => false,
+          hasActiveTurnRetry: () => false,
+          isShuttingDown: () => false,
+          prompt: async (_sid, text, _atts, _eff, _uid, _org, userMsgExtras) => {
+            queuePrompts.push({ text, extras: userMsgExtras });
+            return { delivered: true };
+          },
+          steer: async () => true,
+          cancelSteer: vi.fn(async () => ({ status: 'cancelled' }) as never),
+          setGoal: async () => undefined,
+          newId: () => 'id-q',
+          dispatchDelayMs: 0,
+        };
+        const qCoord = new SessionQueueCoordinator(qHost);
+        qCoord.enqueue({
+          sessionId: 's-q',
+          id: 'qm-dc',
+          text: 'Queued delegated task',
+          dispatchContext: '<dispatch_source_context id="A">Source slice</dispatch_source_context>',
+          sessionLink: {
+            version: 1,
+            linkId: 'sl_q_1',
+            source: { sessionId: 'A', title: 'Host A' },
+            awaitReturn: true,
+            dispatchReadBudget: 12_000,
+          },
+        });
+        pushOutboxSnapshotToTarget(
+          {
+            isDestroyed: () => false,
+            send: (_ch, _sid, items) => sentSnapshots.push(items),
+          },
+          's-q',
+          outbox.get('s-q'),
+        );
+        expect(JSON.stringify(sentSnapshots)).not.toContain('dispatchContext');
+
+        qCoord.tryDispatchNext('s-q');
+        await vi.waitFor(() => expect(queuePrompts).toHaveLength(1));
+        expect((queuePrompts[0]!.extras as { dispatchContext?: string }).dispatchContext).toContain(
+          '<dispatch_source_context id="A">Source slice</dispatch_source_context>',
+        );
+
+        const persistStore = new MessageStore(() => outboxDir);
+        const persistence = new SessionPersistenceCoordinator({
+          sessions: new Map(),
+          messageStore: persistStore,
+          settings: { get: () => ({ workspaces: [] }) },
+          userDataDir: outboxDir,
+          turnText: new Map(),
+          turnFallback: new Map(),
+          turnPlanDoc: new Map(),
+          liveSnippets: new Map(),
+          getTarget: () => undefined,
+          readWorkflowAgentTranscript: async () => ({ entries: [] }),
+          onDomainUserMessageAppended: vi.fn(),
+        } as unknown as PersistenceHost);
+        persistence.appendUserMessageFromPrompt('s-q', {
+          userMessageId: 'u-strip-budget',
+          text: 'Task body',
+          sessionLink: {
+            version: 1,
+            linkId: 'sl_q_1',
+            source: { sessionId: 'A', title: 'Host A' },
+            awaitReturn: true,
+            dispatchReadBudget: 12_000,
+          },
+        });
+        const appended = persistStore.get('s-q').find((m) => m.id === 'u-strip-budget');
+        expect(appended?.kind === 'user' ? appended.sessionLink?.linkId : undefined).toBe('sl_q_1');
+        expect(appended?.kind === 'user' ? appended.sessionLink?.dispatchReadBudget : 'unexpected').toBeUndefined();
+      } finally {
+        rmSync(outboxDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(skillCwd, { recursive: true, force: true });
     }
   });
 });

@@ -12,6 +12,7 @@ import type { SessionLinkLoopAlert, SessionLinkRecordView } from '@shared/sessio
 import { ENGINE_LABELS } from '@shared/types';
 import { useT } from '../../i18n';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
+import { showToast } from '../../store/toastStore';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { RailHeaderRow, RailLeadIcon, RailMetrics, RailRow } from '../railRow';
 import { Tip } from '../Tip';
@@ -71,7 +72,14 @@ export function SessionLinkLoopRail({ sessionId }: { sessionId: string }): JSX.E
           hasAlerts
             ? {
                 label: t('sessionLinkRailClearAlerts'),
-                onClick: () => void useSessionLinkStore.getState().dismissAlerts(sessionId),
+                onClick: () => {
+                  void useSessionLinkStore
+                    .getState()
+                    .dismissAlerts(sessionId)
+                    .then((ok) => {
+                      if (!ok) showToast({ message: t('sessionLinkActionFailedToast'), kind: 'warn' });
+                    });
+                },
               }
             : undefined
         }
@@ -93,7 +101,14 @@ export function SessionLinkLoopRail({ sessionId }: { sessionId: string }): JSX.E
                   <button
                     type="button"
                     aria-label={t('sessionLinkRailCancelPending')}
-                    onClick={() => void useSessionLinkStore.getState().cancelLink(r.linkId)}
+                    onClick={() => {
+                      void useSessionLinkStore
+                        .getState()
+                        .cancelLink(r.linkId)
+                        .then((ok) => {
+                          if (!ok) showToast({ message: t('sessionLinkActionFailedToast'), kind: 'warn' });
+                        });
+                    }}
                     className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                   >
                     <X size={11} />

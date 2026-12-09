@@ -9,6 +9,7 @@ import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFile
 import { randomUUID } from 'node:crypto';
 import { cpus, homedir, totalmem } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 import { invalidateEngineConfigVersionCache, kimiHomeDir } from './config/engineConfigs';
@@ -462,6 +463,26 @@ function createWindow(appSettings: AppSettings): void {
     if (isAllowedPreviewFrameUrl(details.url)) return;
     details.preventDefault();
     log.warn('preview.navigate-blocked', 'subframe navigation blocked', { url: sanitizePreviewUrl(details.url) });
+  });
+
+  // 主帧导航兜底守卫：渲染层任何未绑定 custom link handler 的 <a> 外链均禁止劫持主窗。
+  mainWindow.webContents.on('will-navigate', (details) => {
+    let isAllowed = false;
+    try {
+      const targetUrl = new URL(details.url);
+      if (isDev) {
+        isAllowed = targetUrl.origin === new URL(process.env.ELECTRON_RENDERER_URL!).origin;
+      } else {
+        const expectedFileUrl = pathToFileURL(join(import.meta.dirname, '../renderer/index.html'));
+        isAllowed = targetUrl.protocol === 'file:' && targetUrl.pathname === expectedFileUrl.pathname;
+      }
+    } catch {
+      isAllowed = false;
+    }
+    if (isAllowed) return;
+    details.preventDefault();
+    if (/^https?:\/\//i.test(details.url)) void shell.openExternal(details.url);
+    log.warn('preview.navigate-blocked', 'mainframe navigation blocked', { url: sanitizePreviewUrl(details.url) });
   });
 
   // External links open in the default browser, never in-app.
