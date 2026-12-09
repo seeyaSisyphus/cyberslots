@@ -667,6 +667,41 @@ const tabLabel = (btn: Element): string =>
     expect(batchSpy).toHaveBeenCalledWith(['d-2', 'd-31', 'd-33', 'd-35'], { keepInterrupted: true });
     expect(rightZone.textContent).not.toContain('4 未读');
     expect(rightZone.textContent).not.toContain('全部标为已读');
+    expect(rightZone.textContent).toContain('暂无未读的已完成会话');
+    expect(rightZone.textContent).not.toContain('暂无最近完成的会话');
+  });
+
+  it('开启仅看未读且无未读已完成会话时显示未读专属空态文案，不显示暂无最近完成的会话', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-run', { status: 'running', title: '运行中' }),
+        mockMeta('s-done-read', { status: 'idle', completedAt: 5000, updatedAt: 5000, title: '已读完成', unread: false }),
+      ],
+    });
+    const { container } = await mount(<MissionControl />);
+    const rightZone = container.querySelector('[data-mc-board]')!.children[1]!;
+    expect(rightZone.querySelectorAll('[data-mc-done-grid] [data-mc-card]').length).toBe(1);
+
+    const unreadOnlyBtn = Array.from(rightZone.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '仅看未读',
+    )!;
+    await act(async () => {
+      unreadOnlyBtn.click();
+    });
+    expect(rightZone.textContent).toContain('暂无未读的已完成会话');
+    expect(rightZone.textContent).not.toContain('暂无最近完成的会话');
+
+    // 关闭仅看未读后恢复展示卡片；仅当全部已完成都清空且未开启仅看未读时才显示默认空态
+    await act(async () => {
+      unreadOnlyBtn.click();
+    });
+    expect(rightZone.querySelectorAll('[data-mc-done-grid] [data-mc-card]').length).toBe(1);
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [mockMeta('s-run', { status: 'running', title: '运行中' })],
+      });
+    });
+    expect(rightZone.textContent).toContain('暂无最近完成的会话');
   });
 
   it('契约 292：交互租约原地滞留，完成时不生成双卡幽灵并在宽限期后以单段微光落地右区', async () => {

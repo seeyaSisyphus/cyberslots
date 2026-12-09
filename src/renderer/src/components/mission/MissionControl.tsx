@@ -859,7 +859,7 @@ export default function MissionControl(): JSX.Element {
           </div>
           <div ref={rightScrollRef} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
             {displayedDone.length === 0 ? (
-              <div className="px-2 py-12 text-center text-[12px] text-ink-faint">{t('mcEmptyDone')}</div>
+              <div className="px-2 py-12 text-center text-[12px] text-ink-faint">{t(unreadOnly ? 'mcEmptyDoneUnread' : 'mcEmptyDone')}</div>
             ) : (
               <div data-mc-done-grid className="mc-grid">
                 {displayedDone.map((s, i) => renderLaneCard(s, 'done', i < DONE_HYDRATE_CAP))}
