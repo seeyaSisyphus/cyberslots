@@ -315,112 +315,116 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
     // hidden↔visible 切换重播 panel-in 滑入动画（TerminalPanel 同款容器模式）。
     <div className={`${hidden ? 'hidden' : 'panel-in flex'} min-h-0 shrink-0 flex-col bg-bg`} style={{ width }}>
       {/* 查询表单：回车执行；左侧 chevron 展开替换行；Aa / .* 切换大小写与正则；多根时可选范围。 */}
-      <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-2">
-        <Tip content={t('wspReplaceToggle')}>
-          <button
-            type="button"
-            onClick={toggleReplace}
-            aria-label={t('wspReplaceToggle')}
-            aria-expanded={replaceOpen}
-            className={`flex h-7 w-5 shrink-0 items-center justify-center rounded-md transition hover:bg-bg-hover ${replaceOpen ? 'text-ink' : 'text-ink-soft hover:text-ink'}`}
-          >
-            <ChevronRight size={13} className={`transition-transform ${replaceOpen ? 'rotate-90' : ''}`} />
-          </button>
-        </Tip>
-        <input
-          ref={inputRef}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              runSearch();
-            }
-          }}
-          placeholder={t('wspSearchPlaceholder')}
-          className="h-7 min-w-0 flex-1 rounded-md border border-line bg-bg-input px-2 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
-        />
-        <Tip content={t('wspSearchCase')}>
-          <button
-            onClick={() => setCaseSensitive((v) => !v)}
-            aria-label={t('wspSearchCase')}
-            className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${caseSensitive ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
-          >
-            Aa
-          </button>
-        </Tip>
-        <Tip content={t('wspSearchRegex')}>
-          <button
-            onClick={() => setUseRegex((v) => !v)}
-            aria-label={t('wspSearchRegex')}
-            className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${useRegex ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
-          >
-            .*
-          </button>
-        </Tip>
-        {roots.length > 1 && (
-          <Select
-            value={scope}
-            onChange={(v) => setScope(v)}
-            aria-label={t('wspSearchAllRoots')}
-            className="h-7 max-w-36 shrink-0 rounded-md border border-line bg-bg-input px-1 text-[11.5px] text-ink focus:border-accent focus:outline-none"
-          >
-            <option value="">{t('wspSearchAllRoots')}</option>
-            {roots.map((r) => (
-              <option key={r} value={r}>
-                {r.split(/[\\/]/).filter(Boolean).pop() ?? r}
-              </option>
-            ))}
-          </Select>
+      <div className="flex shrink-0 flex-col gap-1.5 px-2.5 py-2">
+        <div className="flex items-center gap-1.5">
+          <Tip content={t('wspReplaceToggle')}>
+            <button
+              type="button"
+              onClick={toggleReplace}
+              aria-label={t('wspReplaceToggle')}
+              aria-expanded={replaceOpen}
+              className={`flex h-7 w-5 shrink-0 items-center justify-center rounded-md transition hover:bg-bg-hover ${replaceOpen ? 'text-ink' : 'text-ink-soft hover:text-ink'}`}
+            >
+              <ChevronRight size={13} className={`transition-transform ${replaceOpen ? 'rotate-90' : ''}`} />
+            </button>
+          </Tip>
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                runSearch();
+              }
+            }}
+            placeholder={t('wspSearchPlaceholder')}
+            className="h-7 min-w-0 flex-1 rounded-md border border-line bg-bg-input px-2 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+          />
+          <Tip content={t('wspSearchCase')}>
+            <button
+              onClick={() => setCaseSensitive((v) => !v)}
+              aria-label={t('wspSearchCase')}
+              className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${caseSensitive ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
+            >
+              Aa
+            </button>
+          </Tip>
+          <Tip content={t('wspSearchRegex')}>
+            <button
+              onClick={() => setUseRegex((v) => !v)}
+              aria-label={t('wspSearchRegex')}
+              className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${useRegex ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
+            >
+              .*
+            </button>
+          </Tip>
+          {roots.length > 1 && (
+            <Select
+              value={scope}
+              onChange={(v) => setScope(v)}
+              aria-label={t('wspSearchAllRoots')}
+              className="h-7 max-w-36 shrink-0 rounded-md border border-line bg-bg-input px-1 text-[11.5px] text-ink focus:border-accent focus:outline-none"
+            >
+              <option value="">{t('wspSearchAllRoots')}</option>
+              {roots.map((r) => (
+                <option key={r} value={r}>
+                  {r.split(/[\\/]/).filter(Boolean).pop() ?? r}
+                </option>
+              ))}
+            </Select>
+          )}
+        </div>
+
+        {/* 替换行：与查询输入左缘对齐；AB = 保留大小写；右侧 = 全部替换。 */}
+        {replaceOpen && (
+          <div className="flex items-center gap-1.5">
+            <span className="w-5 shrink-0" aria-hidden />
+            <input
+              ref={replaceInputRef}
+              value={replaceText}
+              onChange={(e) => setReplaceText(e.target.value)}
+              placeholder={t('wspReplacePlaceholder')}
+              aria-label={t('wspReplacePlaceholder')}
+              className="h-7 min-w-0 flex-1 rounded-md border border-line bg-bg-input px-2 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+            />
+            <Tip content={t('wspReplacePreserveCase')}>
+              <button
+                onClick={() => setPreserveCase((v) => !v)}
+                aria-label={t('wspReplacePreserveCase')}
+                aria-pressed={preserveCase}
+                className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${preserveCase ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
+              >
+                AB
+              </button>
+            </Tip>
+            <Tip content={replaceStale && ran ? t('wspReplaceStale') : t('wspReplaceAll')}>
+              <button
+                onClick={() => void runReplace(groups ?? [], true)}
+                disabled={!canReplace}
+                aria-label={t('wspReplaceAll')}
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${canReplace ? 'border-accent bg-accent/15 text-accent hover:bg-accent/25' : 'cursor-not-allowed border-line bg-bg-input text-ink-faint opacity-60'}`}
+              >
+                {replacing ? <BrandSpinner size={12} /> : <ReplaceAll size={13} />}
+              </button>
+            </Tip>
+          </div>
+        )}
+
+        {/* 查询已改但未重搜：替换必须锁住，避免「看着旧结果、替换新查询」。 */}
+        {replaceOpen && (!ran || replaceStale) && (
+          <div className="flex items-start gap-1.5">
+            <span className="w-5 shrink-0" aria-hidden />
+            <span className="min-w-0 flex-1 text-[10.5px] leading-4 text-ink-faint">
+              {ran ? t('wspReplaceStale') : t('wspReplaceNeedSearch')}
+            </span>
+          </div>
         )}
       </div>
 
-      {/* 替换行：与查询输入左缘对齐；AB = 保留大小写；右侧 = 全部替换。 */}
-      {replaceOpen && (
-        <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-1.5">
-          <span className="w-5 shrink-0" aria-hidden />
-          <input
-            ref={replaceInputRef}
-            value={replaceText}
-            onChange={(e) => setReplaceText(e.target.value)}
-            placeholder={t('wspReplacePlaceholder')}
-            aria-label={t('wspReplacePlaceholder')}
-            className="h-7 min-w-0 flex-1 rounded-md border border-line bg-bg-input px-2 text-[12.5px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
-          />
-          <Tip content={t('wspReplacePreserveCase')}>
-            <button
-              onClick={() => setPreserveCase((v) => !v)}
-              aria-label={t('wspReplacePreserveCase')}
-              aria-pressed={preserveCase}
-              className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${preserveCase ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
-            >
-              AB
-            </button>
-          </Tip>
-          <Tip content={replaceStale && ran ? t('wspReplaceStale') : t('wspReplaceAll')}>
-            <button
-              onClick={() => void runReplace(groups ?? [], true)}
-              disabled={!canReplace}
-              aria-label={t('wspReplaceAll')}
-              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${canReplace ? 'border-accent bg-accent/15 text-accent hover:bg-accent/25' : 'cursor-not-allowed border-line bg-bg-input text-ink-faint opacity-60'}`}
-            >
-              {replacing ? <BrandSpinner size={12} /> : <ReplaceAll size={13} />}
-            </button>
-          </Tip>
-        </div>
-      )}
-
-      {/* 查询已改但未重搜：替换必须锁住，避免「看着旧结果、替换新查询」。 */}
-      {replaceOpen && ran && replaceStale && (
-        <div className="border-b border-line px-2.5 py-1 text-[10.5px] text-ink-faint">{t('wspReplaceStale')}</div>
-      )}
-      {replaceOpen && !ran && (
-        <div className="border-b border-line px-2.5 py-1 text-[10.5px] text-ink-faint">{t('wspReplaceNeedSearch')}</div>
-      )}
-
       {/* 结果统计行 */}
       {stats && groups && (
-        <div className="flex items-center gap-2 border-b border-line px-2.5 py-1.5 text-[11px] text-ink-faint">
+        <div className="flex shrink-0 items-center gap-2 px-2.5 pb-1 text-[11px] text-ink-faint">
           <span className="tabular-nums">{t('wspSearchStats', { files: groups.length, hits: stats.hitCount })}</span>
           {stats.truncated && <span className="truncate">{t('wspSearchTruncated')}</span>}
         </div>
@@ -428,7 +432,7 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
 
       {/* 上次替换的逐文件失败清单：toast 一闪而过，权限/守卫拒绝的原因需要留在这里。 */}
       {replaceFailures.length > 0 && (
-        <div role="alert" className="border-b border-line bg-err/5 px-2.5 py-1.5 text-[10.5px] leading-4 text-err">
+        <div role="alert" className="mx-2.5 mb-1 shrink-0 rounded-md border border-err/20 bg-err/5 px-2.5 py-1.5 text-[10.5px] leading-4 text-err">
           <div className="font-medium">{t('wspReplaceFailedFiles', { n: replaceFailures.length })}</div>
           {replaceFailures.slice(0, 3).map((f) => (
             <Tip key={f.path} content={f.message}>

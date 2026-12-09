@@ -258,5 +258,47 @@ describe('SearchPanel 搜索替换', () => {
 
     expect(container.textContent).toContain('以下文件未替换（1）');
     expect(container.textContent).toContain('a.ts — 路径命中敏感目录规则');
+    expect(container.querySelectorAll('.border-b').length).toBe(0);
+  });
+
+  it('搜索栏在收起、展开、提示与结果统计态均不堆叠水平分隔线', async () => {
+    fsSearch.mockImplementation(async (root: string) => ({
+      files: [{ path: `${root}/a.ts`, relPath: 'a.ts', hits: [{ line: 1, text: 'const needle = 1;' }] }],
+      hitCount: 1,
+      truncated: false,
+      scanned: 1,
+    }));
+    const { container } = await mount(<SearchPanel sessionId="s1" roots={['/proj', '/proj2']} width={360} hidden={false} />);
+    const toggle = container.querySelector('button[aria-label="展开/收起替换"]') as HTMLButtonElement;
+    expect(toggle).toBeTruthy();
+
+    // 若因模块级记忆已处于展开态，先切回闭合态验证收起形态。
+    if (container.querySelector('input[aria-label="替换为（正则支持 $1）"]')) {
+      await act(async () => {
+        toggle.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+    }
+    expect(container.querySelector('input[aria-label="替换为（正则支持 $1）"]')).toBeNull();
+    expect(container.querySelectorAll('.border-b').length).toBe(0);
+
+    // 展开替换行：展示替换输入与「先搜索，再替换」提示，仍无多余横向分隔线。
+    await act(async () => {
+      toggle.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.querySelector('input[aria-label="替换为（正则支持 $1）"]')).toBeTruthy();
+    expect(container.textContent).toContain('先搜索，再替换');
+    expect(container.querySelectorAll('.border-b').length).toBe(0);
+
+    // 执行搜索并修改查询触发脏态提示与结果统计：依旧无多余横向分隔线。
+    const searchInput = container.querySelector('input[placeholder*="搜索工作区"]') as HTMLInputElement;
+    await typeInto(searchInput, 'needle');
+    await act(async () => {
+      searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flush();
+    await typeInto(searchInput, 'needle2');
+    expect(container.textContent).toContain('查询已修改，请先回车重新搜索');
+    expect(container.textContent).toContain('2 个文件 · 2 处匹配');
+    expect(container.querySelectorAll('.border-b').length).toBe(0);
   });
 });
