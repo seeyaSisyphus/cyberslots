@@ -359,6 +359,12 @@ function replayEntries(frames: readonly unknown[], cwd: string): ReplayEntry[] {
  * 不解析内容、不裁决场景。未匹配的请求回最小成功应答（thread/list 回空列表），
  * 避免适配器因录制未覆盖的探测而挂死；匹配到的 in 帧若 id 与录制不同，
  * 按真实出站 id 改写（同一适配器重放时 id 通常一致，这里是防御性对齐）。
+ *
+ * **in 帧逐条送达（每条让出一次事件循环）**：真机上每条 in 帧都是独立到达的，
+ * 适配器的 `await` 续体（例如在途 `thread/list` 应答）会在后续通知之前跑完。
+ * 若把剩余 in 帧同步灌完，适配器会在一个突发里先处理完所有通知（子代理场景里
+ * 子线程 `turn/completed` 会先关卡），之后才轮到应答续体 —— 0.175.0 实测因此
+ * 多发一次录制里不存在的 `thread/list` 补拉（见 subagent 场景）。
  */
 function writeReplayCli(
   dir: string,
@@ -411,19 +417,16 @@ function writeReceipt() {
   );
 }
 
-/** 吐出当前位置连续的 in 帧（遇到下一条 out 条目即停，等待真实出站帧）。 */
-function flushIn() {
-  while (idx < ENTRIES.length && ENTRIES[idx].direction === 'in') {
-    const payload = JSON.parse(JSON.stringify(ENTRIES[idx].payload));
-    if (payload.method === undefined && payload.id !== undefined) {
-      const actual = idRemap.get(String(payload.id));
-      if (actual !== undefined) payload.id = actual;
-    }
-    out(payload);
-    written += 1;
-    idx += 1;
+/** 送出当前位置这一条 in 帧（调用方负责在两次送出之间让出事件循环）。 */
+function deliverOneIn() {
+  const payload = JSON.parse(JSON.stringify(ENTRIES[idx].payload));
+  if (payload.method === undefined && payload.id !== undefined) {
+    const actual = idRemap.get(String(payload.id));
+    if (actual !== undefined) payload.id = actual;
   }
-  if (idx >= ENTRIES.length) writeReceipt();
+  out(payload);
+  written += 1;
+  idx += 1;
 }
 
 /** 录制 out 条目与真实出站帧是否对齐。 */
@@ -454,7 +457,6 @@ function onFrame(frame) {
       idRemap.set(String(entry.payload.id), frame.id);
     }
     idx += 1;
-    flushIn();
     return;
   }
   // 录制未覆盖的出站请求：给最小成功应答（thread/list 空列表），不静默挂起。
@@ -462,6 +464,40 @@ function onFrame(frame) {
     unmatched.push(frame.method);
     genericResult(frame);
   }
+}
+
+// 串行节拍器：按录制顺序推进，且**每送一条 in 帧就让出一次事件循环**。
+// · idx 指向 in 条目 → 先送这一条（真机逐帧到达的等价交错，适配器的 await 续体
+//   会在后续通知之前跑完）；
+// · idx 指向 out 条目（或已到末尾）→ 处理适配器已发来的出站帧（保持录制顺序，
+//   出站帧先入队，等前面的 in 帧送完再匹配）；
+// · 全部条目消费完且队列排空 → 写回执（inbound 计数与 requests.jsonl 行数一致）。
+const pending = [];
+let scheduled = false;
+
+function schedule() {
+  if (scheduled) return;
+  scheduled = true;
+  // 用定时器（而非 setImmediate）让出：写进管道的数据要等**适配器进程**自己读走并
+  // 处理，setImmediate 只让出本进程的事件循环，写入仍会在管道里合并成一批，
+  // 适配器照样会在一个突发里处理多条通知。定时器给对端留出真实的读入+处理窗口。
+  setTimeout(tick, 0);
+}
+
+function tick() {
+  scheduled = false;
+  if (idx < ENTRIES.length && ENTRIES[idx].direction === 'in') {
+    deliverOneIn();
+    schedule();
+    return;
+  }
+  if (pending.length > 0) {
+    onFrame(pending.shift());
+    schedule();
+    return;
+  }
+  if (idx >= ENTRIES.length) writeReceipt();
+  // 否则：等适配器下一条出站帧（stdin 'line' 会 schedule）。
 }
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -473,11 +509,13 @@ rl.on('line', (line) => {
     return;
   }
   if (!frame || typeof frame !== 'object') return;
-  onFrame(frame);
+  pending.push(frame);
+  schedule();
 });
 rl.on('close', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 process.on('SIGINT', () => process.exit(0));
+schedule();
 `;
   writeFileSync(cliEntry, script, { encoding: 'utf8', mode: 0o644 });
   return { cliEntry, requestsPath, receiptPath };
