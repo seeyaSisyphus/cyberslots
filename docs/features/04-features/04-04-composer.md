@@ -317,4 +317,22 @@
   - 堆叠层级探针：`{ bZ: "10", sZ: "20", topElId: "slot" }`，输入框卡片 100% 处于遮罩上方；
   - 排版切点实测：输入框左右 padding 严格对称（16px），前 3 行文字右边缘与可用宽残差均 `< 1字符`，零提前折行。
 - 契约 203 能红自检：故意破坏状态推导、过渡清理、改回 `{!floating && topRails}`、改回 `pl-4 pr-11` 或改回 `z-25`，测试均精准转红，还原后全绿。
+
+## 模型选择器「当前模型」行补 provider 前缀与组头统一（2026-12-09，功能设计遗漏补齐，契约 102）
+
+### 1. 判据
+模型选择器弹层顶部的「当前模型」行（带 ✦ 的入口行）此前只渲染模型短名。omp / opencode / dsh / pi / kimi 的模型目录都按 provider 分组，同一短名分属不同 provider 时仪表盘无从分辨来源；而输入框底栏触发胶囊是最宽度敏感位（契约 102 只允许「模型名｜思考深度」）——两处诉求相反，属**功能设计遗漏**：provider 维度只该落在选择器侧。
+
+### 2. 实现
+- `src/renderer/src/components/composer/modelPickerHelpers.ts`：新增 `createModelGroupResolver(input)`，一次建表 O(目录) 把 slug 解析为 `{ group, groupLabel }`，列表分组与标题共用同一口径；新增 `activeModelHeading(input, activeId, label)`，解析出 provider 即返回 `<provider 友好名>/<短名>`。
+- 判定口径：**按引擎是否带 provider 维度**（omp / opencode / dsh / pi / kimi），不按当前可见目录跨几个 provider —— 隐藏黑名单、可见集变化都不改变标题形态；无 provider 维度的引擎（codex / claude / antigravity）与解析不出 provider 的模型保持短名。
+- slug 首段回落只在目录缺该 slug 时生效，且仅限 omp / opencode / dsh / pi；kimi 的 model 键本身即真值不回落；codex / claude / antigravity 的带 `/` slug 不分组（避免把 vendor 前缀误当 provider）。
+- 组头：同一 provider 下多条目 `providerName` 不一致时统一取**首条**（列表组头与标题同源，不按条目分裂）；目录缺条目时用该 slug 自带的 `providerName` 兜底。
+- 去重：短名已以 provider 技术 id 或友好名开头（大小写不敏感）或与友好名同字符串时不再拼接，避免 `WB/WB/gpt-5`、`MiniMax/MiniMax`、`Zen/Zen`。
+- 消费侧：`composer/useModelPicker.ts` 的 `activeHeading`（memo，依赖覆盖 `labelFor` 全部数据源）→ `Composer.tsx` 仅接到 `ModelPickerDashboard.activeLabel`；触发胶囊仍 `labelFor(activeId, true)`，二级列表 `label` 仍为短名（provider 由组头表达）。仪表盘行 `truncate` 时用 `<Tip onlyOverflow>` 展示完整组合（禁原生 `title`）。
+
+### 3. 验证与回归锚点
+- `src/renderer/src/components/composer/modelPickerHelpers.test.ts`（10 例纯函数）：静态品牌表优先、去重双候选与大小写、同名不拼、omp 回落 / kimi 不回落、无 provider 引擎零泄漏、opencode 组头首条、同 slug 首条、条目 `provider === ''` 不误回落、`buildModelChoices` 的 `label` 恒短名。
+- `src/renderer/src/components/Composer.modelPicker.test.tsx` 新增 5 例：omp 多 / 单 provider 前缀且胶囊严格短名、opencode 组头统一与胶囊严格相等（含 Tip 内容）、目录晚到后标题重算（钉 memo 依赖）、pi 目录缺 slug 回落、codex 带 `/` slug 不分组不加前缀。
+- 定向 9 文件 98 例全绿；17 项变异（去重双候选 / 大小写 / omp·kimi·codex 回落开关 / opencode 组头 / `known === undefined` / `set()` 首条 / 列表 label / 胶囊文本与 Tip / memo 依赖）全部被抓，源码还原 md5 一致；`tsc -p tsconfig.web.json` 0 error；hooks-guard / check-reuse / ui-guard / arch-budget-guard / check-engine-literals / check-deps / agents-md / contract-verify 全绿。按契约 417 未跑全量，真机**待用户实测**（运行中实例为旧包，重启或 `npm run dev` 后点开模型胶囊即可验）。
 > [← 返回总览](../index.md)
