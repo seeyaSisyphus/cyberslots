@@ -4920,6 +4920,21 @@
         "src/main/sessionLink/SessionLinkReader.ts",
         "src/main/sessionLink/SessionLinkService.ts"
       ]
+    },
+    "797": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/messageTailReader.test.ts",
+        "src/renderer/src/components/mission/MissionControl.live.test.tsx"
+      ],
+      "owner": [
+        "src/main/engine/messageTailReader.ts",
+        "src/main/engine/messageStore.ts",
+        "src/renderer/src/store/chatStoreLiveTail.ts",
+        "src/renderer/src/components/mission/useViewportHydration.ts",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx",
+        "src/renderer/src/components/mission/SessionStreamBody.tsx"
+      ]
     }
   }
 }

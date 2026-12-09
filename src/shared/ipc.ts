@@ -141,6 +141,8 @@ export const IPC = {
   sessionRename: 'session:rename',
   sessionDelete: 'session:delete',
   sessionMessagesGet: 'session:messages-get',
+  /** 实况卡片专用轻量尾段读取：只拉最近 N 轮消息（绝不拉全量或污染主进程常驻缓存）。 */
+  sessionMessagesTail: 'session:messages-tail',
   /** 按需读取单张子代理卡的完整转录（侧车外置或桌面 IPC 延迟下发时回取全文）。 */
   sessionMessageTranscript: 'session:message-transcript',
   /** 同步桌面当前浏览焦点会话（仅用于主进程消息常驻预算保护，与已读状态解耦）。 */
@@ -1924,6 +1926,17 @@ export interface MarkReadOptions {
   keepInterrupted?: boolean;
 }
 
+/** 实况视图轻量尾段读取返回体：仅含末尾 N 轮消息及更早轮次提示，不替代完整会话水合。 */
+export interface SessionMessagesTailResult {
+  messages: UnifiedMessage[];
+  /** 精确省略的更早内容轮数；从大快照尾部局部读取时为 null（配合 hasEarlier 提示）。 */
+  omittedTurns: number | null;
+  /** 切片之前是否还有更早内容。 */
+  hasEarlier: boolean;
+  /** 本次返回是否已覆盖会话全部消息。 */
+  complete: boolean;
+}
+
 /** 单次 `session:mark-read-batch` IPC 允许处理的最大会话数上限（主进程与渲染层分片共用）。 */
 export const MAX_MARK_READ_BATCH = 500;
 
@@ -2005,6 +2018,8 @@ export interface CyberSlotsApi {
   /** 管理界面删除遗留任务分支（CONFIRM_REQUIRED = 有未合入提交，force 重试）。 */
   worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
+  /** 实况卡片专用轻量尾段读取：只拉最近 `maxTurns`（默认 2）轮，避免全量读盘与 IPC 阻塞。 */
+  sessionMessagesTail(sessionId: string, maxTurns?: number): Promise<SessionMessagesTailResult>;
   /** 按需读取单张子代理工具卡的完整转录（零截断；无转录/未命中返回 null）。 */
   sessionMessageTranscript(
     sessionId: string,

@@ -15,6 +15,7 @@ import {
 } from './desktopEventProjector';
 import { useRaceStore } from './raceStore';
 import { forgetRightDockSessionWidth } from './rightDockLayoutStore';
+import { forgetLiveTail, onHistoriesEvicted } from './chatStoreLiveTail';
 import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
@@ -417,6 +418,13 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
   }
   if (evictIds.length === 0) return;
   residentThrashTracker.noteEvictions(evictIds);
+  const evictedSnapshots: Array<{ id: string; messages: UnifiedMessage[]; updatedAt: number }> = [];
+  for (const id of evictIds) {
+    const cur = state.ui[id];
+    if (!cur || !cur.hydrated || cur.messages.length === 0) continue;
+    const meta = state.sessions.find((m) => m.id === id);
+    evictedSnapshots.push({ id, messages: cur.messages, updatedAt: meta?.updatedAt ?? 0 });
+  }
   set((s) => {
     let ui = s.ui;
     for (const id of evictIds) {
@@ -426,6 +434,7 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
     }
     return ui === s.ui ? s : { ui };
   });
+  onHistoriesEvicted(evictedSnapshots);
 }
 
 /** 防抖触发闲置历史淘汰（供 turn.ended / 状态回落调用，避免后台/子代理流长驻内存；
@@ -678,6 +687,7 @@ export function cleanupSessionRuntime(sessionId: string): void {
   effortWriteChains.delete(sessionId);
   changePreviewSeq.delete(sessionId);
   forgetRightDockSessionWidth(sessionId);
+  forgetLiveTail(sessionId);
   if (deferredEvict?.blockedBySessionId === sessionId) {
     flushDeferredEvictSessionHistories();
   }

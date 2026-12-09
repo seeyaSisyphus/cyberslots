@@ -819,6 +819,9 @@ export class OutboxIpcTestDouble {
     this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
+  /** 契约 204 对齐：测试替身队列仅驻留内存，无需在重读磁盘后补登 CommandCausalityTracker。 */
+  reconcilePersistedOutboxCausality(): void {}
+
   onEngineMaintenanceCleared(engine: EngineId): void {
     for (const sessionId of this.queues.keys()) {
       const gate = this.resolveGate(sessionId);

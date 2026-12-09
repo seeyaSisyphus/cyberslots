@@ -22,11 +22,13 @@
  */
 
 import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { appendFile, readFile, rm } from 'node:fs/promises';
+import { appendFile, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import type { SessionMessagesTailResult } from '@shared/ipc';
 import { foldMessages, tryFoldTailAppend, type FoldCtx } from '@shared/messageFold';
 import { applyOps, applyOpsTolerant, diffMessages, messagesDigest, type MessageOp } from '@shared/messageOps';
+import { sliceRecentTurns } from '@shared/turnSlice';
 import type { EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
@@ -35,6 +37,7 @@ import { perfNow } from '@shared/perfWindow';
 
 import { log } from '../log/logger';
 import { retainCorruptCopy, writeFileAtomic } from '../util/atomicFile';
+import { normalizeKeepTurns, readRecentTurnsFromSnapshotFile } from './messageTailReader';
 import {
   copyTranscriptSidecars,
   hasOffloadableTranscript,
@@ -348,6 +351,8 @@ export class MessageStore {
   /** 会话删除代次与正在删除集合：拦截「删会话并发在飞异步读盘」把已删会话重新塞回 states 或复活文件。 */
   private readonly deleteGen = new Map<string, number>();
   private readonly deleting = new Set<string>();
+  /** 在途 `getRecentTurnsForDesktopAsync` 会话令牌集：仅标记本会话被 delete() 命中，不受无关会话删除波及。 */
+  private readonly activeTailReads = new Map<string, Set<{ abortedByDelete: boolean }>>();
   /** 会话状态代次：同步加载/复活/写入/快照/淘汰/删除时单调递增，防 `stateAsync` 写回陈旧读盘结果。 */
   private readonly stateGen = new Map<string, number>();
   /** 后台存量转录瘦身并发闸（一次最多压 1 个旧大会话，防止多会话冷切换触发堆/IO 尖峰）。 */
@@ -406,6 +411,151 @@ export class MessageStore {
     const st = await this.stateAsync(sessionId);
     if (cold) this.noteColdLoad(sessionId, startedAt, st);
     return projectMessagesForDesktop(st.messages);
+  }
+
+  /** 实况卡片专用轻量尾段读取：只返最近 `maxTurns`（默认 2）轮消息，冷态局部读文件尾且不污染常驻缓存。 */
+  async getRecentTurnsForDesktopAsync(sessionId: string, maxTurns = 2): Promise<SessionMessagesTailResult> {
+    const keepTurns = normalizeKeepTurns(maxTurns);
+    const empty: SessionMessagesTailResult = { messages: [], omittedTurns: 0, hasEarlier: false, complete: true };
+    const tailToken = { abortedByDelete: false };
+    let tokenSet = this.activeTailReads.get(sessionId);
+    if (!tokenSet) {
+      tokenSet = new Set();
+      this.activeTailReads.set(sessionId, tokenSet);
+    }
+    tokenSet.add(tailToken);
+
+    const sliceResident = (messages: readonly UnifiedMessage[]): SessionMessagesTailResult => {
+      const sliced = sliceRecentTurns(messages, keepTurns);
+      return {
+        messages: projectMessagesForDesktop(sliced.messages),
+        omittedTurns: sliced.omittedTurns,
+        hasEarlier: sliced.omittedTurns > 0,
+        complete: sliced.omittedCount === 0,
+      };
+    };
+
+    try {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (this.deleting.has(sessionId) || tailToken.abortedByDelete) return empty;
+        const delGenAtStart = this.deleteGen.get(sessionId) ?? 0;
+        const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
+
+        const resident = this.states.get(sessionId);
+        if (resident) {
+          resident.lastUsedAt = Date.now();
+          return sliceResident(resident.messages);
+        }
+        const pending = this.pendingEvict.get(sessionId);
+        if (pending) {
+          await pending.chain.catch(() => undefined);
+          if (
+            this.deleting.has(sessionId) ||
+            tailToken.abortedByDelete ||
+            (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart
+          ) {
+            return empty;
+          }
+          continue;
+        }
+        const inflight = this.loadingStates.get(sessionId);
+        if (inflight) {
+          const st = await inflight;
+          if (
+            this.deleting.has(sessionId) ||
+            tailToken.abortedByDelete ||
+            (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart
+          ) {
+            return empty;
+          }
+          if (this.states.get(sessionId) !== st) continue;
+          return sliceResident(st.messages);
+        }
+
+        let hasJournal = false;
+        try {
+          const jrnStat = await stat(this.journalFile(sessionId));
+          hasJournal = jrnStat.size > 0;
+        } catch {
+          hasJournal = false;
+        }
+
+        if (this.deleting.has(sessionId) || tailToken.abortedByDelete) return empty;
+        if (hasJournal) break;
+
+        const tail = await readRecentTurnsFromSnapshotFile(
+          this.snapshotFile(sessionId),
+          keepTurns,
+          this.reconcile ? (msgs) => this.reconcile!(msgs, sessionId) : undefined,
+        );
+        if (
+          this.deleting.has(sessionId) ||
+          tailToken.abortedByDelete ||
+          (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart
+        ) {
+          return empty;
+        }
+        const racedResident = this.states.get(sessionId);
+        if (racedResident) {
+          racedResident.lastUsedAt = Date.now();
+          return sliceResident(racedResident.messages);
+        }
+        const latePending = this.pendingEvict.get(sessionId);
+        if (latePending) {
+          await latePending.chain.catch(() => undefined);
+          continue;
+        }
+        const lateInflight = this.loadingStates.get(sessionId);
+        if (lateInflight) {
+          const st = await lateInflight;
+          if (
+            this.deleting.has(sessionId) ||
+            tailToken.abortedByDelete ||
+            (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart
+          ) {
+            return empty;
+          }
+          if (this.states.get(sessionId) !== st) continue;
+          return sliceResident(st.messages);
+        }
+        if ((this.stateGen.get(sessionId) ?? 0) !== stateGenAtStart) {
+          continue;
+        }
+        if (tail) return tail;
+        break;
+      }
+
+      for (let fb = 0; fb < 4; fb += 1) {
+        if (this.deleting.has(sessionId) || tailToken.abortedByDelete) return empty;
+        const fbDelGen = this.deleteGen.get(sessionId) ?? 0;
+        const cold = this.isColdLoad(sessionId);
+        const startedAt = perfNow();
+        const st = await this.stateAsync(sessionId);
+        if (cold) this.noteColdLoad(sessionId, startedAt, st);
+        if (
+          this.deleting.has(sessionId) ||
+          tailToken.abortedByDelete ||
+          (this.deleteGen.get(sessionId) ?? 0) !== fbDelGen
+        ) {
+          return empty;
+        }
+        if (this.states.get(sessionId) !== st) {
+          continue;
+        }
+        return sliceResident(st.messages);
+      }
+      const finalResident = this.states.get(sessionId);
+      if (finalResident && !this.deleting.has(sessionId) && !tailToken.abortedByDelete) {
+        finalResident.lastUsedAt = Date.now();
+        return sliceResident(finalResident.messages);
+      }
+      return empty;
+    } finally {
+      tokenSet.delete(tailToken);
+      if (tokenSet.size === 0 && this.activeTailReads.get(sessionId) === tokenSet) {
+        this.activeTailReads.delete(sessionId);
+      }
+    }
   }
 
   /** 按需异步读取单张工具卡的完整子代理转录（支持内联与外置侧车，数据零截断）。 */
@@ -816,6 +966,10 @@ export class MessageStore {
   /** 删除会话：连快照、journal、undo 备份与外置转录侧车目录一起清（修复孤儿残留）。 */
   async delete(sessionId: string): Promise<void> {
     this.deleting.add(sessionId);
+    const activeReadsOnEntry = this.activeTailReads.get(sessionId);
+    if (activeReadsOnEntry) {
+      for (const token of activeReadsOnEntry) token.abortedByDelete = true;
+    }
     this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
     this.bumpStateGen(sessionId);
     try {
@@ -857,6 +1011,10 @@ export class MessageStore {
         }
       }
     } finally {
+      const activeReadsOnExit = this.activeTailReads.get(sessionId);
+      if (activeReadsOnExit) {
+        for (const token of activeReadsOnExit) token.abortedByDelete = true;
+      }
       this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
       this.bumpStateGen(sessionId);
       this.deleting.delete(sessionId);

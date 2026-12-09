@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent, type MutableRefObject } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -17,13 +17,9 @@ import {
 } from 'lucide-react';
 
 import { fmtShort, timeAgo } from '@shared/format';
-import { MAX_SESSION_LINK_READ_TARGETS } from '@shared/sessionLink';
-import { resolveEffectiveHostRaceLock } from '@shared/raceM3Ui';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
-import { useRaceStore } from '../../store/raceStore';
-import { showToast } from '../../store/toastStore';
 import { worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import Composer, { type ComposerHandoverState } from '../Composer';
@@ -34,15 +30,9 @@ import { WorkspaceFoldersTip } from '../Sidebar';
 import { Tip } from '../Tip';
 import { SessionDragHandle } from '../sessionLink/SessionDragHandle';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
-import {
-  clearActiveSessionDrag,
-  getActiveSessionDrag,
-  isSessionDragTransfer,
-  parseSessionDragPayload,
-  payloadToSessionLinkDraft,
-} from '../../utils/sessionDrag';
 import { SessionLinkCardBar } from '../sessionLink/SessionLinkCardBar';
 import { SessionLinkPopover } from '../sessionLink/SessionLinkPopover';
+import { useMissionCardSessionLink } from '../sessionLink/useMissionCardSessionLink';
 import { SessionStreamBody } from './SessionStreamBody';
 import { useSessionCardModel, type MissionCardColumn } from './useSessionCardModel';
 import { useCardLeaseHandlers } from './useCardLeaseHandlers';
@@ -57,7 +47,7 @@ export interface LiveSessionCardProps {
   initialComposerState?: { goalMode: boolean; swarmMode: boolean; caretOffset: number | null } | null;
   handoverRef?: MutableRefObject<(() => ComposerHandoverState) | null>;
   arrivingClass?: string;
-  registerElement?: (el: HTMLElement | null) => void;
+  registerElement?: (el: HTMLElement | null, removedEl?: HTMLElement | null) => void;
   onLeaseAcquire?: (source: 'pointer' | 'focus') => void;
   onLeaseRelease?: (source: 'pointer' | 'focus') => void;
   onActivateComposer: (sessionId: string) => void;
@@ -65,6 +55,9 @@ export interface LiveSessionCardProps {
   onOpenQuickZoom: (sessionId: string, handover?: ComposerHandoverState) => void;
   onNavigateToSession: (sessionId: string) => void;
   onSentSuccess?: (sessionId: string) => void;
+  quickZoomActive?: boolean;
+  hydrationDeferred?: boolean;
+  onForceLoad?: (sessionId: string) => void;
 }
 
 /**
@@ -90,63 +83,24 @@ function LiveSessionCardInner({
   onOpenQuickZoom,
   onNavigateToSession,
   onSentSuccess,
+  quickZoomActive = false,
+  hydrationDeferred = false,
+  onForceLoad,
 }: LiveSessionCardProps): JSX.Element {
   const t = useT();
   const model = useSessionCardModel(meta, { viewMode: 'live', column });
   const [retrying, setRetrying] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [resuming, setResuming] = useState(false);
-  // 跨对话链路：别的卡片/侧栏会话拖到本卡上 → 底部弹出 SessionLinkCardBar（只读上下文，
-  // 派发由胶囊浮层切；草稿存 store，切 QuickZoom 不丢）。
-  const slSettings = useSessionLinkStore((s) => s.settings);
-  const slDrafts = useSessionLinkStore((s) => s.drafts[meta.id]);
-  const races = useRaceStore((s) => s.races);
-  const hostLockUnlockedKeys = useRaceStore((s) => s.hostLockUnlockedKeys);
-  const slHostLocked = !meta.archived && Boolean(resolveEffectiveHostRaceLock(Object.values(races), meta.id, hostLockUnlockedKeys)?.locked);
-  const [slInspectId, setSlInspectId] = useState<string | null>(null);
-  const [slDragOver, setSlDragOver] = useState(false);
-
-  const onSessionLinkDragOver = (e: ReactDragEvent<HTMLDivElement>): void => {
-    if (meta.archived || slHostLocked || !slSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;
-    if (getActiveSessionDrag()?.sessionId === meta.id) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-    if (!slDragOver) setSlDragOver(true);
-  };
-
-  const onSessionLinkDragLeave = (e: ReactDragEvent<HTMLDivElement>): void => {
-    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-    setSlDragOver(false);
-    leaseHandlers.onDragLeave();
-  };
-
-  const onSessionLinkDrop = (e: ReactDragEvent<HTMLDivElement>): void => {
-    setSlDragOver(false);
-    leaseHandlers.onDrop();
-    if (meta.archived || slHostLocked || !slSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    clearActiveSessionDrag();
-    const payload = parseSessionDragPayload(e.dataTransfer);
-    if (!payload || payload.sessionId === meta.id) return;
-    const item = payloadToSessionLinkDraft(payload, meta, 'read', {
-      defaultReadScope: slSettings.defaultReadScope,
-      defaultAwaitReturn: slSettings.defaultAwaitReturn,
-    });
-    if (item && !useSessionLinkStore.getState().upsertDraftLink(meta.id, item)) {
-      showToast({
-        message: t('sessionLinkReadCapToast', { max: MAX_SESSION_LINK_READ_TARGETS }),
-        kind: 'warn',
-      });
-    }
-  };
 
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const slBarRef = useRef<HTMLDivElement>(null);
   const registerElementRef = useRef(registerElement);
   registerElementRef.current = registerElement;
   const setCardRef = useCallback((el: HTMLDivElement | null) => {
+    const removedEl = el ? null : cardRef.current;
     cardRef.current = el;
-    registerElementRef.current?.(el);
+    registerElementRef.current?.(el, removedEl);
   }, []);
 
   const leaseHandlers = useCardLeaseHandlers({
@@ -155,6 +109,28 @@ function LiveSessionCardInner({
     onLeaseAcquire,
     onLeaseRelease,
   });
+
+  // 跨对话链路：仅当卡处于收起态且主动把别的卡片/侧栏会话拖到本卡上时才弹出 SessionLinkCardBar；
+  // 若从卡内 Composer 收起（即使草稿含 session link），一律收起为悬浮 💬 并由金点提示草稿留存。
+  const [slCardBarOpen, setSlCardBarOpen] = useState(false);
+  const {
+    slSettings,
+    slDrafts,
+    slHostLocked,
+    slInspectId,
+    setSlInspectId,
+    slDragOver,
+    onSessionLinkDragOver,
+    onSessionLinkDragLeave,
+    onSessionLinkDrop,
+    onSessionLinkUpdate,
+  } = useMissionCardSessionLink({ meta, leaseHandlers, suppressInspect: composerActive || quickZoomActive });
+
+  useEffect(() => {
+    if ((composerActive || quickZoomActive || !slDrafts?.length) && slCardBarOpen) {
+      setSlCardBarOpen(false);
+    }
+  }, [composerActive, quickZoomActive, slDrafts?.length, slCardBarOpen]);
 
   useEffect(() => {
     if (selected) {
@@ -212,7 +188,7 @@ function LiveSessionCardInner({
             e.stopPropagation();
             onActivateComposer(meta.id);
           }}
-          className="relative flex h-8 w-8 items-center justify-center rounded-full border border-line bg-bg-panel/95 text-ink-soft shadow-md backdrop-blur-sm transition hover:bg-bg-hover hover:text-ink active:scale-95"
+          className="relative flex h-8 w-8 items-center justify-center rounded-full border border-line bg-bg-panel text-ink-soft shadow-md transition-colors hover:bg-bg-hover hover:text-ink active:scale-95"
         >
           <MessageSquare size={14} />
           {model.hasDraft && (
@@ -238,12 +214,21 @@ function LiveSessionCardInner({
       onDragEnter={leaseHandlers.onDragEnter}
       onDragOver={onSessionLinkDragOver}
       onDragLeave={onSessionLinkDragLeave}
-      onDrop={onSessionLinkDrop}
+      onDrop={(e) => {
+        const prevLinks = useSessionLinkStore.getState().drafts[meta.id];
+        onSessionLinkDrop(e);
+        if (!composerActive && !quickZoomActive) {
+          const nextLinks = useSessionLinkStore.getState().drafts[meta.id];
+          if (nextLinks && nextLinks !== prevLinks && nextLinks.length > 0) {
+            setSlCardBarOpen(true);
+          }
+        }
+      }}
       onMouseEnter={leaseHandlers.onMouseEnter}
       onMouseLeave={leaseHandlers.onMouseLeave}
       onFocusCapture={leaseHandlers.onFocusCapture}
       onBlurCapture={leaseHandlers.onBlurCapture}
-      className={`group relative flex h-[400px] min-w-0 flex-col overflow-hidden rounded-xl border bg-bg-panel transition-all duration-200 ${
+      className={`group relative flex h-[400px] min-w-0 flex-col overflow-hidden rounded-xl border bg-bg-panel transition-[border-color,box-shadow] duration-200 ${
         selected
           ? 'border-accent shadow-md ring-1 ring-accent/40'
           : model.unreadVisible
@@ -251,9 +236,9 @@ function LiveSessionCardInner({
             : 'border-line'
       } ${slDragOver ? ' ring-1 ring-info/60' : ''} ${arrivingClass ?? ''}`.trim()}
     >
-      {/* 卡头：仅标题与 [↗] 按钮可导航进完整会话 */}
-      <div className="shrink-0 border-b border-line/60 px-3 py-2">
-        <div className="flex items-center gap-1.5">
+      {/* 卡头：与概览 SessionCard 对齐同一 12px 内边距、头行状态位与右上悬浮操作胶囊；仅标题与 [↗] 可导航进完整会话 */}
+      <div className="shrink-0 border-b border-line/60 px-3 pb-2.5 pt-3">
+        <div className="flex items-center gap-2">
           <RowIconSlot>
             <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
           </RowIconSlot>
@@ -269,61 +254,31 @@ function LiveSessionCardInner({
               {meta.title || t('sessionFallback')}
             </button>
           </Tip>
-          <div className="flex shrink-0 items-center gap-0.5">
-            <SessionDragHandle meta={meta} displayTitle={meta.title || t('sessionFallback')} />
-            {model.canMarkRead && (
-              <IconButton
-                size="sm"
-                label={t('mcMarkRead')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void useChatStore.getState().markSessionRead(meta.id, { keepInterrupted: true });
-                }}
-              >
-                <Check size={13} />
-              </IconButton>
+          <SessionDragHandle meta={meta} displayTitle={meta.title || t('sessionFallback')} />
+          <div className="flex shrink-0 items-center gap-1.5 transition-opacity duration-150 group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0">
+            {model.unreadVisible && (
+              <Tip content={t('unreadDoneTitle')} side="bottom">
+                <span data-mc-unread-dot="" className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+              </Tip>
             )}
-            <IconButton
-              size="sm"
-              label={t('mcQuickZoomOpen')}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleOpenZoom();
-              }}
-            >
-              <Maximize2 size={12} />
-            </IconButton>
-            {model.live && (
-              <IconButton
-                size="sm"
-                tone="danger"
-                label={model.cancelling ? t('stopping') : t('mcStop')}
-                disabled={model.cancelling}
-                busy={model.cancelling}
-                busySize={12}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void useChatStore.getState().cancelSession(meta.id);
-                }}
-              >
-                <OctagonX size={13} />
-              </IconButton>
-            )}
-            <IconButton
-              size="sm"
-              label={t('mcViewFullChat')}
-              onClick={(e) => {
-                e.stopPropagation();
-                onNavigateToSession(meta.id);
-              }}
-            >
-              <ArrowUpRight size={13} />
-            </IconButton>
+            <span className={`flex shrink-0 items-center gap-1 text-[11px] ${model.style.text}`}>
+              {model.bgRunning ? (
+                <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
+              ) : !model.showInterrupted && meta.status === 'awaiting' ? (
+                <CircleHelp size={13} className="shrink-0 animate-pulse" />
+              ) : !model.showInterrupted && model.busyUi ? (
+                <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
+              ) : (
+                <span className={`h-1.5 w-1.5 rounded-full ${model.style.dot}`} />
+              )}
+              {model.statusLabel}
+            </span>
+            <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">{timeLabel}</span>
           </div>
         </div>
 
-        <div className="mt-1 flex min-w-0 items-center gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        {(model.origin || meta.worktree?.branch || model.queueLen > 0) && (
+          <div className="mt-1 flex min-w-0 items-center gap-1.5">
             {model.origin && (
               <Tip
                 content={
@@ -364,28 +319,62 @@ function LiveSessionCardInner({
               </Tip>
             )}
           </div>
+        )}
+      </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {model.unreadVisible && (
-              <Tip content={t('unreadDoneTitle')} side="bottom">
-                <span data-mc-unread-dot="" className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-              </Tip>
-            )}
-            <span className={`flex shrink-0 items-center gap-1 text-[11px] ${model.style.text}`}>
-              {model.bgRunning ? (
-                <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
-              ) : !model.showInterrupted && meta.status === 'awaiting' ? (
-                <CircleHelp size={13} className="shrink-0 animate-pulse" />
-              ) : !model.showInterrupted && model.busyUi ? (
-                <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
-              ) : (
-                <span className={`h-1.5 w-1.5 rounded-full ${model.style.dot}`} />
-              )}
-              {model.statusLabel}
-            </span>
-            <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">{timeLabel}</span>
-          </div>
-        </div>
+      {/* 操作行：右上角悬浮胶囊（与概览卡同位），hover/focus-within 时平滑淡入置换头行状态 */}
+      <div
+        className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {model.canMarkRead && (
+          <IconButton
+            size="sm"
+            label={t('mcMarkRead')}
+            onClick={(e) => {
+              e.stopPropagation();
+              void useChatStore.getState().markSessionRead(meta.id, { keepInterrupted: true });
+            }}
+          >
+            <Check size={13} />
+          </IconButton>
+        )}
+        <IconButton
+          size="sm"
+          label={t('mcQuickZoomOpen')}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleOpenZoom();
+          }}
+        >
+          <Maximize2 size={12} />
+        </IconButton>
+        {model.live && (
+          <IconButton
+            size="sm"
+            tone="danger"
+            label={model.cancelling ? t('stopping') : t('mcStop')}
+            disabled={model.cancelling}
+            busy={model.cancelling}
+            busySize={12}
+            onClick={(e) => {
+              e.stopPropagation();
+              void useChatStore.getState().cancelSession(meta.id);
+            }}
+          >
+            <OctagonX size={13} />
+          </IconButton>
+        )}
+        <IconButton
+          size="sm"
+          label={t('mcViewFullChat')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onNavigateToSession(meta.id);
+          }}
+        >
+          <ArrowUpRight size={13} />
+        </IconButton>
       </div>
 
       {/* 紧凑状态条：Goal / 被打断续跑 / 错误重试或重连 */}
@@ -484,6 +473,29 @@ function LiveSessionCardInner({
         fetchTurnCosts={false}
         disableTranscriptHost={true}
         showPermissionSheet={false}
+        containOverscroll={false}
+        omittedTurnsOverride={model.liveTailOmittedTurns}
+        hasEarlierOverride={model.liveTailHasEarlier}
+        emptyText={
+          !model.liveStreamReady
+            ? model.liveLoadError || (hydrationDeferred ? t('mcHydrateDeferred') : t('loading'))
+            : undefined
+        }
+        emptyAction={
+          !model.liveStreamReady && onForceLoad && (model.liveLoadError || hydrationDeferred) ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onForceLoad(meta.id);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-soft transition hover:border-accent/50 hover:bg-bg-hover hover:text-ink"
+            >
+              <RotateCcw size={11} />
+              {model.liveLoadError ? t('mcRetryLoad') : t('mcLoadNow')}
+            </button>
+          ) : null
+        }
         onNavigateToSession={onNavigateToSession}
         onOpenQuickZoom={handleOpenZoom}
         footerOverlay={!composerActive ? floatingReplyButton : null}
@@ -509,11 +521,12 @@ function LiveSessionCardInner({
         />
       )}
 
-      {!composerActive && (
+      {!composerActive && !quickZoomActive && slCardBarOpen && (
         <>
           <SessionLinkCardBar
             sessionId={meta.id}
             draftLinks={slDrafts ?? []}
+            containerRef={slBarRef}
             disabled={Boolean(meta.archived) || slHostLocked || !slSettings.enabled}
             onInspectLink={(linkId) => setSlInspectId(linkId)}
             onExpandZoom={(draftText) =>
@@ -524,16 +537,21 @@ function LiveSessionCardInner({
                 caretOffset: draftText.length,
               })
             }
-            onDismiss={() => useSessionLinkStore.getState().clearDraftLinks(meta.id)}
+            onDismiss={() => {
+              setSlCardBarOpen(false);
+              useSessionLinkStore.getState().clearDraftLinks(meta.id);
+            }}
           />
           <SessionLinkPopover
             hostSessionId={meta.id}
             item={slDrafts?.find((l) => l.id === slInspectId) ?? null}
             open={slInspectId !== null}
+            anchorScopeRef={slBarRef}
+            fallbackAnchorRef={slBarRef}
             onOpenChange={(open) => {
               if (!open) setSlInspectId(null);
             }}
-            onUpdate={(linkId, patch) => useSessionLinkStore.getState().updateDraftLink(meta.id, linkId, patch)}
+            onUpdate={onSessionLinkUpdate}
             onRemove={(linkId) => {
               useSessionLinkStore.getState().removeDraftLink(meta.id, linkId);
               setSlInspectId(null);

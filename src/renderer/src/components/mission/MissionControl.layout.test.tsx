@@ -835,4 +835,96 @@ const tabLabel = (btn: Element): string =>
     });
     expect(markReadSpy).not.toHaveBeenCalled();
   });
+
+  it('概览/实况切换触发方向性 mc-view-swap-* 动效，执行中转已完成时留存兄弟卡走 FLIP 补位而到达卡仅播 mc-arrive-right', async () => {
+    const animateCalls: Array<{ id: string | null; frames: Keyframe[]; options: KeyframeAnimationOptions }> = [];
+    const origAnimate = HTMLElement.prototype.animate;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+
+    // 模拟不同行高/位置，让 FLIP 在 jsdom 下可测
+    const mockTopById: Record<string, number> = {
+      's-run-1': 0,
+      's-run-2': 120,
+      's-done-old': 0,
+    };
+    HTMLElement.prototype.getBoundingClientRect = function (): DOMRect {
+      const cardId = this.getAttribute?.('data-mc-card');
+      if (cardId) {
+        const top = mockTopById[cardId] ?? 0;
+        return { left: 0, top, width: 300, height: 100, right: 300, bottom: top + 100, x: 0, y: top, toJSON: () => ({}) };
+      }
+      return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600, x: 0, y: 0, toJSON: () => ({}) };
+    };
+    HTMLElement.prototype.animate = function (
+      frames: Keyframe[] | PropertyIndexedKeyframes | null,
+      options?: number | KeyframeAnimationOptions,
+    ): Animation {
+      animateCalls.push({
+        id: this.getAttribute?.('data-mc-card') ?? null,
+        frames: (Array.isArray(frames) ? frames : []) as Keyframe[],
+        options: (typeof options === 'object' && options ? options : {}) as KeyframeAnimationOptions,
+      });
+      return { cancel: vi.fn(), onfinish: null, oncancel: null } as unknown as Animation;
+    };
+
+    try {
+      useChatStore.setState({
+        sessions: [
+          mockMeta('s-run-1', { status: 'running', updatedAt: 4000, title: '运行卡1' }),
+          mockMeta('s-run-2', { status: 'running', updatedAt: 3000, title: '运行卡2' }),
+          mockMeta('s-done-old', { status: 'idle', completedAt: 2000, updatedAt: 2000, title: '旧完成卡' }),
+        ],
+      });
+
+      const { container } = await mount(<MissionControl />);
+      // 初次挂载不触发 view-swap 动效（由外层 view-enter 承担）
+      expect(container.querySelector('.mc-view-swap-live')).toBeNull();
+      expect(container.querySelector('.mc-view-swap-overview')).toBeNull();
+
+      // 切到「实况」→ 触发 mc-view-swap-live；切回「概览」→ 触发 mc-view-swap-overview
+      const viewGroup = container.querySelector('[aria-label="视图模式"]')!;
+      const viewBtns = Array.from(viewGroup.querySelectorAll('button'));
+      await act(async () => {
+        viewBtns[1]!.click();
+      });
+      expect(container.querySelectorAll('.mc-view-swap-live').length).toBe(2);
+
+      await act(async () => {
+        viewBtns[0]!.click();
+      });
+      expect(container.querySelectorAll('.mc-view-swap-overview').length).toBe(2);
+
+      // 模拟 s-run-1 完成并迁移到右区顶部：s-run-2 上移、s-done-old 下移、s-run-1 仅走 mc-arrive-right
+      animateCalls.length = 0;
+      mockTopById['s-run-2'] = 0;
+      mockTopById['s-run-1'] = 0;
+      mockTopById['s-done-old'] = 120;
+
+      await act(async () => {
+        useChatStore.setState({
+          sessions: [
+            mockMeta('s-run-1', { status: 'idle', completedAt: 5000, updatedAt: 5000, title: '运行卡1' }),
+            mockMeta('s-run-2', { status: 'running', updatedAt: 3000, title: '运行卡2' }),
+            mockMeta('s-done-old', { status: 'idle', completedAt: 2000, updatedAt: 2000, title: '旧完成卡' }),
+          ],
+        });
+      });
+
+      const flipRun2 = animateCalls.find((c) => c.id === 's-run-2');
+      const flipDoneOld = animateCalls.find((c) => c.id === 's-done-old');
+      const flipArrived = animateCalls.find((c) => c.id === 's-run-1');
+
+      expect(flipRun2).toBeDefined();
+      expect(flipRun2!.frames[0]?.transform).toBe('translate3d(0px, 120px, 0)');
+      expect(flipDoneOld).toBeDefined();
+      expect(flipDoneOld!.frames[0]?.transform).toBe('translate3d(0px, -120px, 0)');
+      expect(flipArrived).toBeUndefined();
+      expect(container.querySelector('[data-mc-done-grid] [data-mc-card="s-run-1"]')?.className).toContain(
+        'mc-arrive-right',
+      );
+    } finally {
+      HTMLElement.prototype.animate = origAnimate;
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+    }
+  });
 });

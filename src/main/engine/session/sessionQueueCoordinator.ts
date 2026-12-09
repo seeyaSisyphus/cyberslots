@@ -138,6 +138,25 @@ export class SessionQueueCoordinator {
 
   constructor(private readonly host: QueueCoordinatorHost) {
     this.dispatchDelayMs = host.dispatchDelayMs ?? DEFAULT_DISPATCH_DELAY_MS;
+    this.reconcilePersistedOutboxCausality();
+  }
+
+  /** 启动/替换持久化队列后为已存在的非空 commandId 补登因果台账，保证重启后删除/取消仍触发 settled 通知。 */
+  reconcilePersistedOutboxCausality(): void {
+    if (
+      typeof this.host.outbox.snapshot !== 'function' ||
+      typeof this.host.commandCausality.registerQueued !== 'function'
+    ) {
+      return;
+    }
+    const snap = this.host.outbox.snapshot();
+    for (const [sessionId, items] of Object.entries(snap)) {
+      for (const item of items) {
+        if (!item.commandId) continue;
+        const origin = promptOriginForQueuedMessage(item);
+        this.host.commandCausality.registerQueued(item.commandId, sessionId, origin === 'user' ? 'queue' : origin);
+      }
+    }
   }
 
   getQueue(sessionId: string): QueuedMessage[] {
@@ -233,6 +252,21 @@ export class SessionQueueCoordinator {
     return true;
   }
 
+  private finalizeRemovedItem(sessionId: string, removed: QueuedMessage | undefined): void {
+    if (!removed) return;
+    if (removed.commandId) {
+      const origin = promptOriginForQueuedMessage(removed);
+      this.host.commandCausality.registerQueued(
+        removed.commandId,
+        sessionId,
+        origin === 'user' ? 'queue' : origin,
+      );
+      this.host.commandCausality.settleCommand(removed.commandId, 'cancelled');
+    }
+    this.clearBlockedHead(sessionId, removed.id);
+    this.tryDispatchNext(sessionId, { noRetry: true });
+  }
+
   remove(sessionId: string, itemId: string): OutboxMutationResult {
     const res = this.host.outbox.remove(sessionId, itemId);
     if (res.blocked) {
@@ -242,13 +276,7 @@ export class SessionQueueCoordinator {
         error: L('该消息正在引导中，无法删除', 'Cannot remove an item while steering is active'),
       };
     }
-    if (res.removed?.commandId) {
-      this.host.commandCausality.settleCommand(res.removed.commandId, 'cancelled');
-    }
-    if (res.removed) {
-      this.clearBlockedHead(sessionId, res.removed.id);
-      this.tryDispatchNext(sessionId, { noRetry: true });
-    }
+    this.finalizeRemovedItem(sessionId, res.removed);
     return {
       sessionId,
       items: res.items,
@@ -261,13 +289,7 @@ export class SessionQueueCoordinator {
     if (res.blocked) {
       throw new Error(L('该消息正在引导中，无法删除', 'Cannot remove an item while steering is active'));
     }
-    if (res.removed?.commandId) {
-      this.host.commandCausality.settleCommand(res.removed.commandId, 'cancelled');
-    }
-    if (res.removed) {
-      this.clearBlockedHead(sessionId, res.removed.id);
-      this.tryDispatchNext(sessionId, { noRetry: true });
-    }
+    this.finalizeRemovedItem(sessionId, res.removed);
     return true;
   }
 

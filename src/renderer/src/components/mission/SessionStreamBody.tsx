@@ -22,6 +22,9 @@ export interface SessionStreamBodyProps {
   onNavigateToSession?: (sessionId: string) => void;
   onOpenQuickZoom?: () => void;
   emptyText?: string;
+  emptyAction?: ReactNode;
+  omittedTurnsOverride?: number | null;
+  hasEarlierOverride?: boolean;
   footerOverlay?: ReactNode;
   className?: string;
 }
@@ -46,6 +49,9 @@ export function SessionStreamBody({
   onNavigateToSession,
   onOpenQuickZoom,
   emptyText,
+  emptyAction,
+  omittedTurnsOverride,
+  hasEarlierOverride,
   footerOverlay,
   className,
 }: SessionStreamBodyProps): JSX.Element {
@@ -65,6 +71,21 @@ export function SessionStreamBody({
   stickInterruptRef.current = stick.interrupt;
   const onBeforeJump = useCallback(() => stickInterruptRef.current(), []);
 
+  const effectiveOmittedTurns =
+    omittedTurnsOverride === undefined
+      ? sliced.omittedTurns
+      : omittedTurnsOverride === null
+        ? null
+        : omittedTurnsOverride + sliced.omittedTurns;
+  const showEarlierHint =
+    (effectiveOmittedTurns != null && effectiveOmittedTurns > 0) ||
+    Boolean(hasEarlierOverride) ||
+    sliced.omittedTurns > 0;
+  const earlierHintLabel =
+    effectiveOmittedTurns != null && effectiveOmittedTurns > 0
+      ? t('mcOmittedTurnsHint', { n: effectiveOmittedTurns })
+      : t('mcOmittedEarlierHint');
+
   return (
     <StreamNavigateContext.Provider value={onNavigateToSession}>
       <div className={`flex min-h-0 flex-1 flex-col ${className ?? ''}`.trim()}>
@@ -77,7 +98,7 @@ export function SessionStreamBody({
             }`.trim()}
           >
             <div ref={stick.contentRef} className="isolate flex min-h-full min-w-0 flex-col gap-3">
-              {sliced.omittedTurns > 0 && (
+              {showEarlierHint && (
                 <div className="flex justify-center">
                   {onOpenQuickZoom ? (
                     <button
@@ -88,19 +109,20 @@ export function SessionStreamBody({
                       }}
                       className="inline-flex items-center gap-1 rounded-full border border-line/70 bg-bg-canvas/80 px-2.5 py-1 text-[11px] text-ink-faint transition hover:border-line hover:bg-bg-hover hover:text-ink"
                     >
-                      {t('mcOmittedTurnsHint', { n: sliced.omittedTurns })}
+                      {earlierHintLabel}
                     </button>
                   ) : (
                     <span className="inline-flex items-center rounded-full border border-line/70 bg-bg-canvas/80 px-2.5 py-1 text-[11px] text-ink-faint">
-                      {t('mcOmittedTurnsHint', { n: sliced.omittedTurns })}
+                      {earlierHintLabel}
                     </span>
                   )}
                 </div>
               )}
 
               {sliced.messages.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center py-6 text-center text-[12px] text-ink-faint">
-                  {emptyText ?? t('mcEmptyLiveStream')}
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 py-6 text-center text-[12px] text-ink-faint">
+                  <span>{emptyText ?? t('mcEmptyLiveStream')}</span>
+                  {emptyAction}
                 </div>
               ) : (
                 <MessageList

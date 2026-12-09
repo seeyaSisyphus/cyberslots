@@ -56,6 +56,7 @@ import type {
   SearchHit,
   SessionChangeDiff,
   SessionChangeEntry,
+  SessionMessagesTailResult,
   SessionRevertResult,
   SessionSearchRequest,
   SessionWorkspaceUpdateRequest,
@@ -977,6 +978,7 @@ export class SessionManager implements SessionPort {
 
   outboxReplaceAll(next: Record<string, QueuedMessage[]>): void {
     this.outbox.replaceAll(next);
+    this.queueCoordinator.reconcilePersistedOutboxCausality();
   }
 
   commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined {
@@ -2630,6 +2632,14 @@ export class SessionManager implements SessionPort {
   getMessagesForDesktop(sessionId: string): Promise<UnifiedMessage[]> {
     if (!this.sessions.has(sessionId)) return Promise.resolve([]);
     return this.messageStore.getForDesktopAsync(sessionId);
+  }
+
+  /** 实况卡片专用轻量尾段读取：只取最近 `maxTurns`（默认 2）轮，避免全量读盘与常驻抖动。 */
+  getRecentTurnsForDesktop(sessionId: string, maxTurns = 2): Promise<SessionMessagesTailResult> {
+    if (!this.sessions.has(sessionId)) {
+      return Promise.resolve({ messages: [], omittedTurns: 0, hasEarlier: false, complete: true });
+    }
+    return this.messageStore.getRecentTurnsForDesktopAsync(sessionId, maxTurns);
   }
 
   /** 按需异步读取单张子代理卡的完整转录（支持内联与侧车外置，零截断）。 */

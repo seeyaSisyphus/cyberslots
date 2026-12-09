@@ -163,6 +163,7 @@ const api: CyberSlotsApi = {
   worktreeManageRemoveCheckout: (req) => ipcRenderer.invoke(IPC.worktreeManageRemoveCheckout, req),
   worktreeManageDeleteBranch: (req) => ipcRenderer.invoke(IPC.worktreeManageDeleteBranch, req),
   sessionMessagesGet: (sessionId) => ipcRenderer.invoke(IPC.sessionMessagesGet, sessionId),
+  sessionMessagesTail: (sessionId, maxTurns) => ipcRenderer.invoke(IPC.sessionMessagesTail, sessionId, maxTurns),
   sessionMessageTranscript: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionMessageTranscript, sessionId, messageId),
   sessionSetActive: (sessionId) => ipcRenderer.invoke(IPC.sessionSetActive, sessionId),

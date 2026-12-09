@@ -104,8 +104,7 @@ export class CommandCausalityTracker {
 
   registerQueued(commandId: string | undefined, sessionId: string, origin: CommandSourceOrigin = 'queue'): string {
     const id = commandId || this.newId();
-    const existing = this.entries.get(id);
-    if (existing) return id;
+    if (this.entries.has(id) || this.settled.has(id)) return id;
     this.entries.set(id, {
       commandId: id,
       sessionId,

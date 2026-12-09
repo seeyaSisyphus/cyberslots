@@ -13,6 +13,7 @@ import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import type { GoalInfo, SessionMeta, UnifiedMessage, WorkspaceInfo } from '@shared/types';
 import { useT } from '../../i18n';
 import { useChatStore, type SessionUiState } from '../../store/chatStore';
+import { useLiveTailStore } from '../../store/chatStoreLiveTail';
 import {
   fileStats,
   finalReply,
@@ -52,6 +53,14 @@ export interface SessionCardModel {
   lang: 'zh' | 'en';
   uiHydrated: boolean;
   hydrateError: string | undefined;
+  /** 实况流是否已就绪（已全量水合、已有活跃流消息、或轻量尾段已加载完成）。 */
+  liveStreamReady: boolean;
+  /** 实况加载失败时的文案（全量水合或轻量尾段错误）。 */
+  liveLoadError: string | undefined;
+  /** 仅使用轻量尾段预览时的精确省略轮数（大快照局部读时为 null）；使用全量消息时为 undefined。 */
+  liveTailOmittedTurns: number | null | undefined;
+  /** 仅使用轻量尾段预览时是否存在更早内容；使用全量消息时为 undefined。 */
+  liveTailHasEarlier: boolean | undefined;
   messages: UnifiedMessage[] | undefined;
   hasLiveMessages: boolean;
   pending: ReturnType<typeof findPendingRequest>;
@@ -79,6 +88,18 @@ export interface SessionCardModel {
   uiUsage: SessionUiState['usage'];
   goal: GoalInfo | undefined;
   cleanGoalText: string | null;
+}
+
+/** 将发送在途的乐观提问（pendingMessages）按 id 去重追加到视图末尾，不污染持久化尾段基准。 */
+function appendUnseenPending(
+  base: UnifiedMessage[] | undefined,
+  pending: UnifiedMessage[] | undefined,
+): UnifiedMessage[] | undefined {
+  if (!pending || pending.length === 0) return base;
+  if (!base || base.length === 0) return pending;
+  const seen = new Set(base.map((m) => m.id));
+  const extra = pending.filter((m) => !seen.has(m.id));
+  return extra.length > 0 ? [...base, ...extra] : base;
 }
 
 /**
@@ -122,7 +143,9 @@ export function useSessionCardModel(
 
   const uiHydrated = useChatStore((s) => s.ui[meta.id]?.hydrated === true);
   const hydrateError = useChatStore((s) => s.ui[meta.id]?.hydrateError);
-  const messages = useChatStore((s) => (subscribeMessages ? s.ui[meta.id]?.messages : undefined));
+  const uiMessages = useChatStore((s) => (subscribeMessages ? s.ui[meta.id]?.messages : undefined));
+  const pendingMessages = useChatStore((s) => (subscribeMessages ? s.pendingMessages?.[meta.id] : undefined));
+  const liveTail = useLiveTailStore((s) => (viewMode === 'live' ? s.entries[meta.id] : undefined));
   const uiPlanProgress = useChatStore((s) => s.ui[meta.id]?.planProgress);
   const uiPendingRequest = useChatStore((s) => s.ui[meta.id]?.pendingRequest ?? null);
   const uiCardSummary = useChatStore((s) =>
@@ -140,10 +163,26 @@ export function useSessionCardModel(
   const hasSessionLinkDraft = useSessionLinkStore((s) => (s.drafts[meta.id]?.length ?? 0) > 0);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
 
-  const hasLiveMessages = subscribeMessages && (uiHydrated || (messages !== undefined && messages.length > 0));
+  const uiHasAuthoritativeMessages = subscribeMessages && uiHydrated;
+  const uiHasOptimisticMessages =
+    subscribeMessages && !uiHydrated && uiMessages !== undefined && uiMessages.length > 0;
+  const hasPendingMessages = Boolean(pendingMessages && pendingMessages.length > 0);
+  const tailReady =
+    viewMode === 'live' && !uiHasAuthoritativeMessages && Boolean(liveTail && !liveTail.loading && !liveTail.error);
+  const baseMessages = uiHasAuthoritativeMessages ? uiMessages : tailReady ? liveTail!.messages : uiMessages;
+  const messages = useMemo(
+    () => appendUnseenPending(baseMessages, pendingMessages),
+    [baseMessages, pendingMessages],
+  );
+  const hasLiveMessages = uiHasAuthoritativeMessages || tailReady || uiHasOptimisticMessages || hasPendingMessages;
+  const liveStreamReady = hasLiveMessages;
+  const liveLoadError =
+    hydrateError ?? (viewMode === 'live' && !uiHasAuthoritativeMessages && !tailReady ? liveTail?.error : undefined);
+  const liveTailOmittedTurns = tailReady ? liveTail!.omittedTurns : undefined;
+  const liveTailHasEarlier = tailReady ? liveTail!.hasEarlier : undefined;
   const pending = useMemo(
-    () => (hasLiveMessages ? findPendingRequest(messages) : uiPendingRequest),
-    [hasLiveMessages, messages, uiPendingRequest],
+    () => (hasLiveMessages ? (findPendingRequest(messages) ?? (uiHydrated ? null : uiPendingRequest)) : uiPendingRequest),
+    [hasLiveMessages, messages, uiHydrated, uiPendingRequest],
   );
   const plan = useMemo(
     () => (hasLiveMessages ? planProgress(messages) : (uiPlanProgress ?? uiCardSummary?.plan ?? null)),
@@ -216,6 +255,10 @@ export function useSessionCardModel(
     lang,
     uiHydrated,
     hydrateError,
+    liveStreamReady,
+    liveLoadError,
+    liveTailOmittedTurns,
+    liveTailHasEarlier,
     messages,
     hasLiveMessages,
     pending,

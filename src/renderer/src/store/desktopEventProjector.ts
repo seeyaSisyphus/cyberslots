@@ -35,6 +35,13 @@ import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { rlog } from '../log/logger';
 import { projectorPerfTracker } from '../log/perfMonitor';
 import { bumpSwarmRefreshSeq, clearSessionSwarmDismiss } from './chatStoreHelpers';
+import {
+  appendLiveTailNote,
+  applyLiveTailOps,
+  hasPendingOrInFlightTail,
+  invalidateLiveTail,
+  invalidateLiveTailIfActive,
+} from './chatStoreLiveTail';
 import { isMainOwnedQueueEvent } from './outboxBridge';
 import {
   applySessionDispatchAborted,
@@ -254,7 +261,7 @@ function processBatchableEnvelopes(
         next = {
           ...next,
           messages: applyOpsTolerant(next.messages, plan.ops, (op) => {
-            missingAnchors.push({ sessionId, afterId: op.afterId ?? '' });
+            if (next.hydrated) missingAnchors.push({ sessionId, afterId: op.afterId ?? '' });
           }),
         };
       }
@@ -290,6 +297,9 @@ function processBatchableEnvelopes(
   const stateAfter = get();
   for (const [sessionId, plan] of perSession) {
     const curUi = stateAfter.ui[sessionId];
+    if (plan.ops.length > 0) {
+      applyLiveTailOps(sessionId, plan.ops, Boolean(curUi?.hydrated));
+    }
     if (curUi?.hydrated || (curUi?.messages?.length ?? 0) > 0) host.touchHistory(sessionId);
     if (plan.lastTextDeltaTurnId !== undefined && get().planPreview[sessionId]) {
       const msgs = get().ui[sessionId]?.messages ?? [];
@@ -729,6 +739,8 @@ function flushGapRecovery(cursorKey: string): void {
   });
   if (get().ui[sessionId]?.hydrated && typeof get().hydrateSession === 'function') {
     get().hydrateSession(sessionId, { force: true });
+  } else if (!get().ui[sessionId]?.hydrated) {
+    invalidateLiveTailIfActive(sessionId);
   }
   if (typeof window !== 'undefined' && typeof window.cyberslots?.sessionList === 'function') {
     void window.cyberslots
@@ -912,7 +924,11 @@ function processDesktopEnvelope(
 
   if (resync) {
     host.mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
-    triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
+    if (get().ui[sessionId]?.hydrated) {
+      triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
+    } else {
+      invalidateLiveTailIfActive(sessionId);
+    }
     return;
   }
   if (event.type === 'user.echo' && event.messageId) host.removePendingMessage(set, sessionId, event.messageId);
@@ -935,8 +951,10 @@ function processDesktopEnvelope(
       next = {
         ...next,
         messages: applyOpsTolerant(next.messages, ops, (op) => {
-          projectorPerfTracker.noteRehydrate('missingAnchor');
-          scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
+          if (next.hydrated) {
+            projectorPerfTracker.noteRehydrate('missingAnchor');
+            scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
+          }
         }),
       };
     }
@@ -953,6 +971,9 @@ function processDesktopEnvelope(
   });
 
   const curUi = get().ui[sessionId];
+  if (ops?.length) {
+    applyLiveTailOps(sessionId, ops, Boolean(curUi?.hydrated));
+  }
   if (curUi?.hydrated || (curUi?.messages?.length ?? 0) > 0) host.touchHistory(sessionId);
   if (isQueueOnly) return;
 
@@ -973,6 +994,7 @@ function processDesktopEnvelope(
         host.mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
       }
       if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {
+        const hadTurnEnded = host.activityTerminalSessions.has(sessionId);
         host.activityTerminalSessions.add(sessionId);
         host.clearActivity(set, get, sessionId);
         host.mutateUi(set, sessionId, (ui) => {
@@ -983,9 +1005,17 @@ function processDesktopEnvelope(
         host.clearCancelling(set, sessionId);
         host.scheduleEvictHistories?.(set, get);
         void get().refreshWorktreePending();
+        if (!curUi?.hydrated && (event.status === 'error' || !hadTurnEnded)) {
+          invalidateLiveTailIfActive(sessionId);
+        }
       } else {
         host.activityTerminalSessions.delete(sessionId);
-        if (event.status === 'awaiting') host.flushDeferredEvictHistories?.(set, get);
+        if (event.status === 'awaiting') {
+          host.flushDeferredEvictHistories?.(set, get);
+          if (!curUi?.hydrated && hasPendingOrInFlightTail(sessionId)) {
+            invalidateLiveTail(sessionId);
+          }
+        }
       }
       return;
     }
@@ -1033,6 +1063,7 @@ function processDesktopEnvelope(
       host.mutateUi(set, sessionId, (ui) =>
         ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
       );
+      appendLiveTailNote(sessionId, event.message);
       return;
     case 'session.dispatchAborted':
       applySessionDispatchAborted(set, get, {
@@ -1091,8 +1122,14 @@ function processDesktopEnvelope(
       return;
     case 'error':
       host.noteActivity(set, get, sessionId, event);
+      if (!ops?.length && !curUi?.hydrated) {
+        invalidateLiveTailIfActive(sessionId);
+      }
       return;
     default:
+      if (event.type === 'turn.started' && !ops?.length && !curUi?.hydrated && hasPendingOrInFlightTail(sessionId)) {
+        invalidateLiveTail(sessionId);
+      }
       handleDefaultEventSideEffects(set, get, host, sessionId, event);
   }
 }

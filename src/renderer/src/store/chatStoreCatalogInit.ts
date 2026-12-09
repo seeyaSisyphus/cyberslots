@@ -8,6 +8,7 @@ import type { QueuedMessage } from '@shared/types';
 
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
+import { invalidateLiveTail, patchLiveTailPlanImplemented, patchLiveTailRaceResult } from './chatStoreLiveTail';
 import {
   invalidateAntigravityCatalog,
   listInflightAntigravityCatalogTargets,
@@ -545,13 +546,15 @@ export function createChatCatalogInitActions(
       // 磁盘由主进程权威库承载（回退即主进程截断），渲染层只同步视图、不再落盘；
       // 桌面本地回退已自行截断，这里按 messageId 找不到即幂等跳过。
       truncatedUnsubscribe?.();
-      truncatedUnsubscribe = window.cyberslots.onSessionMessagesTruncated((payload) =>
-        applySessionMessagesTruncated(set, get, payload),
-      );
+      truncatedUnsubscribe = window.cyberslots.onSessionMessagesTruncated((payload) => {
+        invalidateLiveTail(payload.sessionId);
+        applySessionMessagesTruncated(set, get, payload);
+      });
       // 手机端标记计划「已实施」（主进程直写磁盘后推送）→ 同步内存视图。
       // 桌面本地路径（markPlanImplemented action 经 IPC 落库后同样收此回声）幂等兼容。
       planImplementedUnsubscribe?.();
       planImplementedUnsubscribe = window.cyberslots.onSessionPlanImplemented(({ sessionId, messageId }) => {
+        patchLiveTailPlanImplemented(sessionId, messageId);
         const ui = get().ui[sessionId];
         if (!ui?.hydrated) return;
         if (!ui.messages.some((m) => m.kind === 'text' && m.id === messageId && !m.planImplemented)) return;
@@ -567,9 +570,10 @@ export function createChatCatalogInitActions(
       // 为什么必须有这条：视图若停留在旧交付态，下一次 turn.ended 的 digest 对账
       //（messagesDigest 含 text.length）会判定分叉并强制重水合，把卡片翻回旧态。
       raceResultPatchedUnsubscribe?.();
-      raceResultPatchedUnsubscribe = window.cyberslots.onSessionRaceResultPatched((payload) =>
-        applyRaceResultPatched(set, get, payload),
-      );
+      raceResultPatchedUnsubscribe = window.cyberslots.onSessionRaceResultPatched((payload) => {
+        patchLiveTailRaceResult(payload);
+        applyRaceResultPatched(set, get, payload);
+      });
       // opencode 目录与集成状态推送（异步 provider 发现 / 外部凭据同步重启后同步更新内存快照）。
       opencodeCatalogUnsubscribe?.();
       opencodeCatalogUnsubscribe =

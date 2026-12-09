@@ -10,11 +10,23 @@ import {
   HOLD_GRACE_ZOOM_MS,
 } from '@shared/boardTransitions';
 import * as turnSliceMod from '@shared/turnSlice';
+import { DEFAULT_SESSION_LINK_SETTINGS } from '@shared/sessionLink';
+import { makeSessionLinkMarker } from '@shared/sessionLinkChips';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import LayerRoot from '../../layers/LayerRoot';
 import { reset as resetLayerStore } from '../../layers/layerStore';
-import { useChatStore, type SessionUiState } from '../../store/chatStore';
 import {
+  applyEnvelope,
+  applyEnvelopeBatch,
+  applyRaceResultPatched,
+  applySessionMessagesTruncated,
+  useChatStore,
+  type SessionUiState,
+} from '../../store/chatStore';
+import { useSessionLinkStore } from '../../store/sessionLinkStore';
+import { buildSessionDragPayload, SESSION_NODE_MIME } from '../../utils/sessionDrag';
+import {
+  evictSessionHistories,
   getHistoryPinCount,
   historyTouchedAt,
   pinnedHistories,
@@ -22,6 +34,19 @@ import {
   WARM_UP_DELAY,
 } from '../../store/chatStoreRuntime';
 import { useExecTranscriptStore } from '../../store/execTranscriptStore';
+import {
+  applyLiveTailOps,
+  invalidateLiveTail,
+  LIVE_TAIL_MAX_BYTES,
+  LIVE_TAIL_MAX_CONCURRENCY,
+  LIVE_TAIL_MAX_ENTRIES,
+  patchLiveTailRaceResult,
+  requestLiveTail,
+  resetLiveTailStoreForTest,
+  seedLiveTailFromMessages,
+  setProtectedLiveTailIds,
+  useLiveTailStore,
+} from '../../store/chatStoreLiveTail';
 import { useRaceStore } from '../../store/raceStore';
 import { useToastStore } from '../../store/toastStore';
 import { resetPlanWorktreeIsolateCacheForTest } from '../../hooks/usePlanWorktreeIsolate';
@@ -40,6 +65,7 @@ import {
   LIVE_MAX_PINNED_CARDS,
   LIVE_PIN_BUDGET_BYTES,
   OFFSCREEN_UNPIN_GRACE_MS,
+  SCROLL_SETTLE_MS,
   useViewportHydration,
   type LiveHydrationCandidate,
 } from './useViewportHydration';
@@ -136,15 +162,19 @@ function setEditorTextAndCaret(editor: HTMLElement, value: string, caretOffset?:
 }
 
 describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与流内导航契约', () => {
+  const ORIGINAL_HYDRATE_SESSION = useChatStore.getState().hydrateSession;
+
   beforeEach(() => {
     vi.restoreAllMocks();
     localStorage.clear();
     localStorage.setItem('cyberslots:mc-view', 'live');
     resetLayerStore();
     resetQueueDispatchForTest();
+    resetLiveTailStoreForTest();
     resetPlanWorktreeIsolateCacheForTest();
     historyTouchedAt.clear();
     pinnedHistories.clear();
+    useChatStore.setState({ hydrateSession: ORIGINAL_HYDRATE_SESSION });
     useToastStore.setState({ active: null });
     useExecTranscriptStore.setState({ target: null });
     window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -154,6 +184,12 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
       {
         sessionShadowRefusal: vi.fn().mockResolvedValue(null),
         sessionMessagesGet: vi.fn().mockResolvedValue([]),
+        sessionMessagesTail: vi.fn().mockResolvedValue({
+          messages: [],
+          omittedTurns: 0,
+          hasEarlier: false,
+          complete: true,
+        }),
         sessionMarkRead: vi.fn().mockResolvedValue(undefined),
         sessionMarkReadBatch: vi.fn().mockResolvedValue(undefined),
         sessionWarmUp: vi.fn().mockResolvedValue(undefined),
@@ -262,8 +298,13 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(card).not.toBeNull();
     expect(card.className).toContain('h-[400px]');
 
-    // 滚动容器绝不带 data-chat-scroll（隔离 ChatView Esc 乒乓）
+    // 滚动容器绝不带 data-chat-scroll（隔离 ChatView Esc 乒乓），且网格实况卡不挂 overscroll-contain 以免阻断看板滚轮链
     expect(card.querySelector('[data-chat-scroll]')).toBeNull();
+    const cardScroller = card.querySelector<HTMLElement>('.scroll-quiet');
+    expect(cardScroller).not.toBeNull();
+    expect(cardScroller!.className).not.toContain('overscroll-contain');
+    const replyBtn = card.querySelector<HTMLButtonElement>('button[aria-label="回复或追问"]');
+    expect(replyBtn?.className).not.toContain('backdrop-blur');
 
     // 仅展示最近 2 轮（第 3 轮闭合 + 第 4 轮进行中），第 1/2 轮被折叠提示替代
     expect(card.textContent).not.toContain('第一轮提问');
@@ -402,6 +443,7 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     const surface = windowRoot.querySelector<HTMLElement>('[data-layer-source="mission.quickZoom"]')!;
     expect(surface).not.toBeNull();
     expect(surface.getAttribute('data-layer-scope')).toBe('window');
+    expect(surface.querySelector('.scroll-quiet')?.className).toContain('overscroll-contain');
 
     // Zoom 内渲染 PermissionSheet 且可直批
     const allowBtn = Array.from(surface.querySelectorAll('button')).find((b) =>
@@ -798,20 +840,20 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(latest.arrivingLeft.has('s2')).toBe(false);
   });
 
-  it('useViewportHydration：遵守 LIVE_MAX_PINNED_CARDS(6) 与字节预算帽，离屏宽限回收并在 unmount 清零全部 pin', async () => {
+  it('useViewportHydration：遵守 LIVE_MAX_PINNED_CARDS(16) 与字节预算帽，离屏宽限回收、双区均衡与卸载防误删', async () => {
     vi.useFakeTimers();
-    type IoInstance = { cb: IntersectionObserverCallback; observed: Set<Element> };
+    type IoInstance = { root: Element | Document | null; cb: IntersectionObserverCallback; observed: Set<Element> };
     const ioInstances: IoInstance[] = [];
     const OriginalIO = globalThis.IntersectionObserver;
 
     class MockIO implements IntersectionObserver {
       readonly root: Element | Document | null;
-      readonly rootMargin = '180px 0px';
+      readonly rootMargin = '100px 0px';
       readonly thresholds = [0.01];
       private readonly rec: IoInstance;
       constructor(cb: IntersectionObserverCallback, init?: IntersectionObserverInit) {
         this.root = init?.root ?? null;
-        this.rec = { cb, observed: new Set() };
+        this.rec = { root: this.root, cb, observed: new Set() };
         ioInstances.push(this.rec);
       }
       observe(target: Element): void {
@@ -831,12 +873,21 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
 
     try {
       const hydrateSpy = vi.fn();
-      const ids = Array.from({ length: 8 }, (_, i) => `c-${i + 1}`);
+      const totalCards = LIVE_MAX_PINNED_CARDS + 2;
+      const ownerId = `c-${totalCards}`;
+      const replaceTargetId = `c-${LIVE_MAX_PINNED_CARDS}`;
+      const overflowLastId = `c-${LIVE_MAX_PINNED_CARDS + 1}`;
+      const ids = Array.from({ length: totalCards }, (_, i) => `c-${i + 1}`);
       const sessions = ids.map((id) => mockMeta(id));
       const ui: Record<string, SessionUiState> = {};
       for (const id of ids) {
         ui[id] = makeUi([], { hydrated: false });
       }
+      // 模拟概览模式下遗留了大量未 pin 的可淘汰历史（> 24 MiB），不得误阻断当前实况视口水合
+      const hugeIdleText = 'z'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 2048);
+      sessions.push(mockMeta('c-idle-evictable'));
+      ui['c-idle-evictable'] = makeUi([textMsg('ev-big', 1, hugeIdleText)], { hydrated: true });
+
       useChatStore.setState({
         sessions,
         ui,
@@ -880,11 +931,11 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
         );
       }
 
-      const { container, root } = await mount(<HydrationHarness owner="c-8" cands={candidates} />);
+      const { container, root } = await mount(<HydrationHarness owner={ownerId} cands={candidates} />);
       const leftObs = ioInstances[0]!;
       const domCards = Array.from(container.querySelectorAll<HTMLElement>('[data-mc-card]'));
 
-      // 8 张全部进入视口：严格最多 pin 6 张，且 composerOwner('c-8') 优先入选
+      // 全部进入视口：严格最多 pin 16 张，且 composerOwner 优先入选（不受 c-idle-evictable 未 pin 字节拖累）
       await act(async () => {
         leftObs.cb(
           domCards.map(
@@ -895,53 +946,61 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
       });
 
       expect(pinnedHistories.size).toBe(LIVE_MAX_PINNED_CARDS);
-      expect(pinnedHistories.has('c-8')).toBe(true);
+      expect(pinnedHistories.has(ownerId)).toBe(true);
       expect(pinnedHistories.has('c-1')).toBe(true);
-      expect(pinnedHistories.has('c-6')).toBe(false);
-      expect(pinnedHistories.has('c-7')).toBe(false);
+      expect(pinnedHistories.has(replaceTargetId)).toBe(false);
+      expect(pinnedHistories.has(overflowLastId)).toBe(false);
       expect(hydrateSpy).toHaveBeenCalledTimes(LIVE_MAX_PINNED_CARDS);
 
-      // c-1 离屏 1200ms 宽限期后取消 pin（替补 c-6 顺位顶上）
+      // c-1 离屏时，在屏候补 replaceTargetId 立即接管 pin 名额（离屏宽限卡不挤占在屏新卡）
       await act(async () => {
         leftObs.cb(
           [{ target: domCards[0]!, isIntersecting: false }] as unknown as IntersectionObserverEntry[],
           leftObs as unknown as IntersectionObserver,
         );
+      });
+      expect(pinnedHistories.has('c-1')).toBe(false);
+      expect(pinnedHistories.has(replaceTargetId)).toBe(true);
+
+      // 宽限测试：当总可见未满上限时（只让 c-2 与 c-3 留屏外，剩余 < 16），离屏卡保留满 1200ms 才解 pin
+      await act(async () => {
+        leftObs.cb(
+          domCards.slice(3).map(
+            (target) => ({ target, isIntersecting: false }) as unknown as IntersectionObserverEntry,
+          ),
+          leftObs as unknown as IntersectionObserver,
+        );
         vi.advanceTimersByTime(OFFSCREEN_UNPIN_GRACE_MS - 1);
       });
-      expect(pinnedHistories.has('c-1')).toBe(true);
-
+      expect(pinnedHistories.has('c-4')).toBe(true);
       await act(async () => {
         vi.advanceTimersByTime(1);
       });
-      expect(pinnedHistories.has('c-1')).toBe(false);
-      expect(pinnedHistories.has('c-6')).toBe(true);
+      expect(pinnedHistories.has('c-4')).toBe(false);
 
-      // 字节预算帽测试：注入超 16MiB 历史后，新未水合卡不再无限放行
+      // 字节预算帽测试：注入超 LIVE_PIN_BUDGET_BYTES 的已 pin 历史后，新未水合卡不再无限放行
       const bigText = 'x'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 1024);
       await act(async () => {
         useChatStore.setState((s) => ({
           ui: {
             ...s.ui,
-            'c-8': makeUi([textMsg('big', 1, bigText)], { hydrated: true }),
+            [ownerId]: makeUi([textMsg('big', 1, bigText)], { hydrated: true }),
           },
         }));
       });
 
-      // c-1 重新回到视口（由于离屏时已清理 hydratedGenRef，应允许再次协调/补水合或受预算控制）
+      // c-1 重新回到视口：受已 pin 字节帽控制不被额外 pin/水合
       hydrateSpy.mockClear();
       await act(async () => {
         leftObs.cb(
           [{ target: domCards[0]!, isIntersecting: true }] as unknown as IntersectionObserverEntry[],
           leftObs as unknown as IntersectionObserver,
         );
-        // 触发 candidates 引用变更以进入预算重算
-        root.render(<HydrationHarness owner="c-8" cands={[...candidates]} />);
+        root.render(<HydrationHarness owner={ownerId} cands={[...candidates]} />);
       });
-      // 超预算后连最高优先级 re-enter 的未水合卡 c-1 也不被额外 pin/水合
       expect(pinnedHistories.has('c-1')).toBe(false);
       expect(hydrateSpy).not.toHaveBeenCalledWith('c-1');
-      expect(hydrateSpy).not.toHaveBeenCalledWith('c-7');
+      expect(hydrateSpy).not.toHaveBeenCalledWith(overflowLastId);
 
       // 组件卸载时彻底归零所有 pin 引用计数
       await act(async () => {
@@ -952,6 +1011,166 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     } finally {
       globalThis.IntersectionObserver = OriginalIO;
     }
+  });
+
+  it('useViewportHydration：左右双区交替水合不饿死右区滚动卡，且跨栏重挂载旧卸载不误退订新节点', async () => {
+    type IoInstance = { root: Element | Document | null; cb: IntersectionObserverCallback; observed: Set<Element> };
+    const ioInstances: IoInstance[] = [];
+    const OriginalIO = globalThis.IntersectionObserver;
+
+    class MockIO implements IntersectionObserver {
+      readonly root: Element | Document | null;
+      readonly rootMargin = '100px 0px';
+      readonly thresholds = [0.01];
+      private readonly rec: IoInstance;
+      constructor(cb: IntersectionObserverCallback, init?: IntersectionObserverInit) {
+        this.root = init?.root ?? null;
+        this.rec = { root: this.root, cb, observed: new Set() };
+        ioInstances.push(this.rec);
+      }
+      observe(target: Element): void {
+        this.rec.observed.add(target);
+      }
+      unobserve(target: Element): void {
+        this.rec.observed.delete(target);
+      }
+      disconnect(): void {
+        this.rec.observed.clear();
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    globalThis.IntersectionObserver = MockIO as unknown as typeof IntersectionObserver;
+
+    try {
+      const hydrateSpy = vi.fn();
+      const leftIds = Array.from({ length: 12 }, (_, i) => `l-${i + 1}`);
+      const rightIds = Array.from({ length: 12 }, (_, i) => `r-${i + 1}`);
+      const allIds = [...leftIds, ...rightIds];
+      const ui: Record<string, SessionUiState> = {};
+      for (const id of allIds) {
+        ui[id] = makeUi([], { hydrated: false });
+      }
+      useChatStore.setState({
+        sessions: allIds.map((id) => mockMeta(id)),
+        ui,
+        hydrateSession: hydrateSpy,
+      });
+
+      const candidates: LiveHydrationCandidate[] = [
+        ...leftIds.map((id, i) => ({ id, updatedAt: 1000, pane: 'left' as const, priority: i })),
+        ...rightIds.map((id, i) => ({ id, updatedAt: 1000, pane: 'right' as const, priority: 100 + i })),
+      ];
+
+      let regFn!: ReturnType<typeof useViewportHydration>['registerCardElement'];
+      function DualPaneHarness(): JSX.Element {
+        const leftRef = useRef<HTMLDivElement | null>(null);
+        const rightRef = useRef<HTMLDivElement | null>(null);
+        const { registerCardElement } = useViewportHydration({
+          enabled: true,
+          leftRootRef: leftRef,
+          rightRootRef: rightRef,
+          candidates,
+          composerOwnerSessionId: null,
+        });
+        regFn = registerCardElement;
+        return (
+          <>
+            <div ref={leftRef} data-pane="left">
+              {leftIds.map((id) => (
+                <div key={id} data-mc-card={id} ref={(node) => registerCardElement(id, 'left', node)} />
+              ))}
+            </div>
+            <div ref={rightRef} data-pane="right">
+              {rightIds.map((id) => (
+                <div key={id} data-mc-card={id} ref={(node) => registerCardElement(id, 'right', node)} />
+              ))}
+            </div>
+          </>
+        );
+      }
+
+      const { container } = await mount(<DualPaneHarness />);
+      const leftObs = ioInstances[0]!;
+      const rightObs = ioInstances[1]!;
+
+      const leftCards = Array.from(container.querySelectorAll<HTMLElement>('[data-pane="left"] [data-mc-card]'));
+      const rightCards = Array.from(container.querySelectorAll<HTMLElement>('[data-pane="right"] [data-mc-card]'));
+
+      // 左区 12 张与右区 12 张同时在视口内（合计 24 > 16）：交替配额下各水合 8 张，右区绝不被左区饿死
+      await act(async () => {
+        leftObs.cb(
+          leftCards.map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry),
+          leftObs as unknown as IntersectionObserver,
+        );
+        rightObs.cb(
+          rightCards.map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry),
+          rightObs as unknown as IntersectionObserver,
+        );
+      });
+
+      const hydratedLeft = leftIds.filter((id) => pinnedHistories.has(id));
+      const hydratedRight = rightIds.filter((id) => pinnedHistories.has(id));
+      expect(hydratedLeft.length).toBe(8);
+      expect(hydratedRight.length).toBe(8);
+      expect(hydrateSpy).toHaveBeenCalledWith('r-1');
+      expect(hydrateSpy).toHaveBeenCalledWith('r-8');
+
+      // 跨栏迁移竞态保护：新节点已登记在 right 后，旧节点在 left 晚到的 ref(null, oldEl) 不得误删新节点观测
+      const oldEl = leftCards[0]!;
+      const newRightEl = document.createElement('div');
+      newRightEl.dataset.mcCard = 'l-1';
+      regFn('l-1', 'right', newRightEl);
+      regFn('l-1', 'left', null, oldEl);
+      expect(rightObs.observed.has(newRightEl)).toBe(true);
+    } finally {
+      globalThis.IntersectionObserver = OriginalIO;
+    }
+  });
+
+  it('LiveSessionCard 在未水合/加载失败时展示加载中或报错，而非误导性空白「暂无消息流」', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-loading', { status: 'idle', completedAt: 5000 }),
+        mockMeta('s-err', { status: 'idle', completedAt: 4000 }),
+      ],
+      ui: {
+        's-loading': makeUi([], { hydrated: false }),
+        's-err': makeUi([], { hydrated: false, hydrateError: '读取历史失败' }),
+      },
+    });
+
+    const { container } = await mount(
+      <>
+        <LiveSessionCard
+          meta={mockMeta('s-loading', { status: 'idle', completedAt: 5000 })}
+          column="done"
+          selected={false}
+          composerActive={false}
+          onActivateComposer={vi.fn()}
+          onCollapseComposer={vi.fn()}
+          onOpenQuickZoom={vi.fn()}
+          onNavigateToSession={vi.fn()}
+        />
+        <LiveSessionCard
+          meta={mockMeta('s-err', { status: 'idle', completedAt: 4000 })}
+          column="done"
+          selected={false}
+          composerActive={false}
+          onActivateComposer={vi.fn()}
+          onCollapseComposer={vi.fn()}
+          onOpenQuickZoom={vi.fn()}
+          onNavigateToSession={vi.fn()}
+        />
+      </>,
+    );
+
+    const loadingCard = container.querySelector('[data-mc-card="s-loading"]')!;
+    const errCard = container.querySelector('[data-mc-card="s-err"]')!;
+    expect(loadingCard.textContent).toContain('加载中…');
+    expect(loadingCard.textContent).not.toContain('暂无消息流');
+    expect(errCard.textContent).toContain('读取历史失败');
   });
 
   it('实况流内点击路由：PlanDocCard 走内置弹窗，EditCard / ReviewCard / FileChip / MdLink 先切入会话再预览', async () => {
@@ -1296,5 +1515,1551 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     });
     expect(selectSpy).not.toHaveBeenCalled();
     anchorEl.remove();
+  });
+
+  it('F1: interrupted SessionCard & LiveSessionCard expand ⟦SL:id⟧ markers and standalone sessionLinks without raw marker leakage', async () => {
+    const marker = makeSessionLinkMarker('sl_mc_1');
+    const links = [
+      { id: 'sl_mc_1', targetSessionId: 's_other', targetTitle: 'Auth Repo', mode: 'read' as const, readScope: 'recent_3' as const },
+    ];
+    const sInt = mockMeta('s-int-sl', {
+      status: 'idle',
+      title: 'Interrupted Link Card',
+      interrupted: { at: 5000 },
+    });
+    const sIntEmpty = mockMeta('s-int-sl-empty', {
+      status: 'idle',
+      title: 'Interrupted Standalone Link Card',
+      interrupted: { at: 5000 },
+    });
+    useChatStore.setState({
+      sessions: [sInt, sIntEmpty],
+      ui: {
+        's-int-sl': makeUi([
+          {
+            kind: 'user',
+            id: 'u-int-1',
+            turnId: 1,
+            text: `Compare ${marker} with diff`,
+            sessionLinks: links,
+            createdAt: 1000,
+          },
+        ]),
+        's-int-sl-empty': makeUi([
+          {
+            kind: 'user',
+            id: 'u-int-2',
+            turnId: 1,
+            text: '',
+            sessionLinks: links,
+            createdAt: 1000,
+          },
+        ]),
+      },
+    });
+
+    await mount(
+      <>
+        <SessionCard meta={sInt} column="interrupted" selected={false} hydrate={true} />
+        <SessionCard meta={sIntEmpty} column="interrupted" selected={false} hydrate={true} />
+        <LiveSessionCard
+          meta={sInt}
+          column="interrupted"
+          selected={false}
+          composerActive={false}
+          onActivateComposer={vi.fn()}
+          onCollapseComposer={vi.fn()}
+          onOpenQuickZoom={vi.fn()}
+          onNavigateToSession={vi.fn()}
+        />
+      </>,
+    );
+
+    const card1 = document.body.querySelector<HTMLElement>('[data-mc-card="s-int-sl"]')!;
+    const card2 = document.body.querySelector<HTMLElement>('[data-mc-card="s-int-sl-empty"]')!;
+    expect(card1.textContent).toContain('Compare [📖 Auth Repo] with diff');
+    expect(card1.textContent).not.toContain('⟦SL:');
+    expect(card2.textContent).toMatch(/📖\s*Auth Repo/);
+    expect(card2.textContent).not.toContain('⟦SL:');
+    const liveCards = document.body.querySelectorAll<HTMLElement>('[data-mc-card="s-int-sl"]');
+    expect(liveCards[1]?.textContent).toContain('Compare [📖 Auth Repo] with diff');
+    expect(liveCards[1]?.textContent).not.toContain('⟦SL:');
+  });
+
+  it('LiveSessionCard 收起卡内输入框时一律完整收起（含 sessionLink 草稿也不缩为小输入条），仅收起态主动拖入才弹出 SessionLinkCardBar', async () => {
+    localStorage.setItem('cyberslots:mc-view', 'live');
+    const sHost = mockMeta('s-sl-host', { status: 'running', title: 'Host Card', cwd: '/ws/same' });
+    const sOther = mockMeta('s-sl-other', { status: 'idle', title: 'Other Card', cwd: '/ws/same' });
+    useChatStore.setState({
+      sessions: [sHost, sOther],
+      ui: {
+        's-sl-host': makeUi([]),
+        's-sl-other': makeUi([]),
+      },
+    });
+    useSessionLinkStore.setState({
+      settings: { ...DEFAULT_SESSION_LINK_SETTINGS, enabled: true },
+      drafts: {
+        's-sl-host': [
+          {
+            id: 'sl_collapse_1',
+            targetSessionId: 's-sl-other',
+            targetTitle: 'Other Card',
+            mode: 'read',
+            readScope: 'recent_3',
+          },
+        ],
+      },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const hostCard = (): HTMLElement => container.querySelector<HTMLElement>('[data-mc-card="s-sl-host"]')!;
+
+    // 初次渲染即带 sessionLink 草稿时保持收起态，不主动弹出迷你输入条，并点亮草稿金点
+    expect(hostCard().querySelector('[data-sessionlink-card-bar]')).toBeNull();
+    expect(hostCard().querySelector('[data-composer-embedded]')).toBeNull();
+    expect(hostCard().querySelector('[data-mc-draft-dot]')).not.toBeNull();
+
+    // 展开卡内 Composer 后点击「收起输入框」→ 一律收起，不缩成 SessionLinkCardBar，且草稿仍在 store
+    await act(async () => {
+      hostCard().querySelector<HTMLButtonElement>('button[aria-label="回复或追问"]')!.click();
+    });
+    expect(hostCard().querySelector('[data-composer-embedded="mission-card"]')).not.toBeNull();
+
+    await act(async () => {
+      hostCard().querySelector<HTMLButtonElement>('button[aria-label="收起输入框"]')!.click();
+    });
+    expect(hostCard().querySelector('[data-composer-embedded]')).toBeNull();
+    expect(hostCard().querySelector('[data-sessionlink-card-bar]')).toBeNull();
+    expect(useSessionLinkStore.getState().getDraftLinks('s-sl-host')).toHaveLength(1);
+    expect(hostCard().querySelector('[data-mc-draft-dot]')).not.toBeNull();
+
+    // 收起态主动从另一张卡拖入 session → 允许弹出 SessionLinkCardBar；随后点开 Composer 再收起时仍彻底收起
+    const dragPayload = JSON.stringify(buildSessionDragPayload(sOther, sOther.title, 'mission-card'));
+    await act(async () => {
+      const dropEv = new Event('drop', { bubbles: true, cancelable: true }) as unknown as DragEvent;
+      Object.defineProperty(dropEv, 'dataTransfer', {
+        value: {
+          types: [SESSION_NODE_MIME],
+          getData: (mime: string) => (mime === SESSION_NODE_MIME ? dragPayload : ''),
+          dropEffect: 'copy',
+        },
+      });
+      hostCard().dispatchEvent(dropEv);
+    });
+    expect(hostCard().querySelector('[data-sessionlink-card-bar]')).not.toBeNull();
+
+    await act(async () => {
+      hostCard().querySelector<HTMLButtonElement>('button[aria-label="回复或追问"]')!.click();
+    });
+    expect(hostCard().querySelector('[data-composer-embedded="mission-card"]')).not.toBeNull();
+    expect(hostCard().querySelector('[data-sessionlink-card-bar]')).toBeNull();
+
+    await act(async () => {
+      hostCard().querySelector<HTMLButtonElement>('button[aria-label="收起输入框"]')!.click();
+    });
+    expect(hostCard().querySelector('[data-composer-embedded]')).toBeNull();
+    expect(hostCard().querySelector('[data-sessionlink-card-bar]')).toBeNull();
+
+    useSessionLinkStore.setState({ drafts: {} });
+  });
+
+  it('LiveSessionCard 与 SessionCard 对齐统一卡头设计：12px 上/侧内边距、状态与相对时间留驻首行、操作钮收于右上悬浮胶囊', async () => {
+    const sDone = mockMeta('s-hdr-align', {
+      status: 'idle',
+      unread: true,
+      completedAt: Date.now() - 13 * 60_000,
+      updatedAt: Date.now() - 13 * 60_000,
+      cwd: '/mock/ws/alpha',
+      title: '对齐测试卡',
+    });
+    useChatStore.setState({
+      sessions: [sDone],
+      ui: { 's-hdr-align': makeUi([]) },
+    });
+
+    const { container } = await mount(
+      <LiveSessionCard
+        meta={sDone}
+        column="done"
+        selected={false}
+        composerActive={false}
+        onActivateComposer={vi.fn()}
+        onCollapseComposer={vi.fn()}
+        onOpenQuickZoom={vi.fn()}
+        onNavigateToSession={vi.fn()}
+      />,
+    );
+
+    const card = container.querySelector<HTMLElement>('[data-mc-card="s-hdr-align"]')!;
+    const header = card.firstElementChild as HTMLElement;
+    expect(header.className).toContain('pt-3');
+    expect(header.className).toContain('px-3');
+
+    const row1 = header.firstElementChild as HTMLElement;
+    expect(row1.className).toContain('gap-2');
+    const unreadDot = row1.querySelector('[data-mc-unread-dot]')!;
+    expect(unreadDot).not.toBeNull();
+    const fadeCluster = unreadDot.closest('div.transition-opacity')!;
+    expect(fadeCluster.className).toContain('group-hover:opacity-0');
+    expect(fadeCluster.textContent).toContain('已完成');
+    expect(fadeCluster.textContent).toContain('13');
+
+    // 第二行仅承载 origin，不再重复落状态与时间
+    const row2 = header.children[1] as HTMLElement;
+    expect(row2.textContent).toContain('alpha');
+    expect(row2.textContent).not.toContain('已完成');
+
+    // 操作胶囊锚定右上角 right-2.5 top-2.5（与 SessionCard 同位）
+    const navBtn = card.querySelector<HTMLButtonElement>('button[aria-label="查看完整对话"]')!;
+    const actionPill = navBtn.closest('div.absolute')!;
+    expect(actionPill.className).toContain('right-2.5');
+    expect(actionPill.className).toContain('top-2.5');
+  });
+
+  it('QuickZoom 弹窗点击标题也能跳转到完整对话', async () => {
+    const selectSpy = vi.fn();
+    const revealSpy = vi.fn();
+    const sZoomNav = mockMeta('s-zoom-title-nav', { status: 'idle', title: '弹窗标题跳转测试' });
+    useChatStore.setState({
+      sessions: [sZoomNav],
+      missionZoomSessionId: 's-zoom-title-nav',
+      ui: { 's-zoom-title-nav': makeUi([]) },
+      selectSession: selectSpy,
+      requestSidebarReveal: revealSpy,
+    });
+
+    await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+
+    const surface = document.body.querySelector<HTMLElement>('[data-layer-source="mission.quickZoom"]')!;
+    const titleBtn = Array.from(surface.querySelectorAll('button')).find(
+      (b) => b.textContent === '弹窗标题跳转测试',
+    )!;
+    expect(titleBtn).toBeDefined();
+
+    await act(async () => {
+      titleBtn.click();
+    });
+    expect(selectSpy).toHaveBeenCalledWith('s-zoom-title-nav');
+    expect(revealSpy).toHaveBeenCalledWith('s-zoom-title-nav');
+    expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+  });
+
+  it('QuickZoom 弹窗中提问气泡滚出顶部视口时自动浮现 QuestionPin 并支持点击回跳（实况网格卡不挂 QuestionPin）', async () => {
+    vi.useFakeTimers();
+    const sPin = mockMeta('s-zoom-qpin', { status: 'idle', title: '弹窗提问浮现测试' });
+    const pinMsgs: UnifiedMessage[] = [
+      userMsg('u-zoom-pin', 1, '请问如何优化缓存命中率'),
+      textMsg('a-zoom-pin', 1, '长回复内容'.repeat(40)),
+      turnEndMsg('e-zoom-pin', 1),
+    ];
+    useChatStore.setState({
+      sessions: [sPin],
+      missionZoomSessionId: 's-zoom-qpin',
+      ui: { 's-zoom-qpin': makeUi(pinMsgs) },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+
+    const surface = document.body.querySelector<HTMLElement>('[data-layer-source="mission.quickZoom"]')!;
+    const scroller = surface.querySelector<HTMLElement>('.scroll-quiet')!;
+    expect(scroller.className).toContain('relative');
+
+    const msgNode = scroller.querySelector<HTMLElement>('[data-msg-id="u-zoom-pin"]')!;
+    expect(msgNode).not.toBeNull();
+    Object.defineProperty(msgNode, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(msgNode, 'offsetHeight', { value: 40, configurable: true });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 400, configurable: true });
+    scroller.scrollTop = 200;
+    const scrollToSpy = vi.fn();
+    scroller.scrollTo = scrollToSpy as unknown as typeof scroller.scrollTo;
+
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(50);
+    });
+
+    const pinBtn = surface.querySelector<HTMLButtonElement>('button[title="回到这条提问"]')!;
+    expect(pinBtn).not.toBeNull();
+    expect(pinBtn.textContent).toBe('请问如何优化缓存命中率');
+
+    await act(async () => {
+      pinBtn.click();
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
+
+    // 实况网格卡内不挂载 QuestionPin
+    const cardScroller = container.querySelector<HTMLElement>('[data-mc-card="s-zoom-qpin"] .scroll-quiet');
+    if (cardScroller) {
+      const cardMsg = cardScroller.querySelector<HTMLElement>('[data-msg-id="u-zoom-pin"]');
+      if (cardMsg) {
+        Object.defineProperty(cardMsg, 'offsetTop', { value: 10, configurable: true });
+        Object.defineProperty(cardMsg, 'offsetHeight', { value: 40, configurable: true });
+      }
+      cardScroller.scrollTop = 200;
+      await act(async () => {
+        cardScroller.dispatchEvent(new Event('scroll'));
+        vi.advanceTimersByTime(50);
+      });
+      expect(container.querySelector('[data-mc-card="s-zoom-qpin"] button[title="回到这条提问"]')).toBeNull();
+    }
+
+    vi.useRealTimers();
+  });
+
+  it('QuickZoom 弹窗内点击 SessionLink 魔法贴时 SessionLinkPopover 必须精准锚定到该胶囊位置（而非右上角或卡片回退）', async () => {
+    const sHost = mockMeta('s-zoom-sl', { status: 'running', title: '弹窗魔法贴锚定测试' });
+    const sTarget = mockMeta('s-target-sl', { status: 'idle', completedAt: 5000, title: '目标对话' });
+    const marker = makeSessionLinkMarker('sl_zoom_1');
+    (window.cyberslots as unknown as Record<string, unknown>).sessionLinkOutline = vi.fn().mockResolvedValue({
+      sessionId: 's-target-sl',
+      title: '目标对话',
+      engine: 'codex',
+      kind: 'project',
+      workspaceKey: 'dir:/mock/ws',
+      totalTurns: 1,
+      offset: 0,
+      turns: [{ id: 'u1', turnIndex: 0, question: 'Q1' }],
+      changedFiles: [],
+      hasCompactionSummary: false,
+    });
+
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+
+    useSessionLinkStore.setState({
+      settings: DEFAULT_SESSION_LINK_SETTINGS,
+      records: [],
+      alerts: [],
+      drafts: {
+        's-zoom-sl': [
+          {
+            id: 'sl_zoom_1',
+            targetSessionId: 's-target-sl',
+            targetTitle: '目标对话',
+            targetEngine: 'codex',
+            mode: 'read',
+            readScope: 'recent_3',
+          },
+        ],
+      },
+      linkNonces: {},
+      hydrated: true,
+    });
+    useChatStore.setState({
+      sessions: [sHost, sTarget],
+      drafts: { 's-zoom-sl': `请参考 ${marker} 继续` },
+      ui: {
+        's-zoom-sl': makeUi([]),
+        's-target-sl': makeUi([]),
+      },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+
+    const zoomBtn = container.querySelector<HTMLButtonElement>('[data-mc-card="s-zoom-sl"] button[aria-label="放大视图"]')!;
+    expect(zoomBtn).not.toBeNull();
+    await act(async () => {
+      zoomBtn.click();
+    });
+
+    const zoomSurface = document.body.querySelector<HTMLElement>('[data-layer-source="mission.quickZoom"]')!;
+    expect(zoomSurface).not.toBeNull();
+    const chip = zoomSurface.querySelector<HTMLElement>('[data-link-id="sl_zoom_1"]')!;
+    expect(chip).not.toBeNull();
+    const card = zoomSurface.querySelector<HTMLElement>('[data-composer-card]')!;
+    expect(card).not.toBeNull();
+
+    // 模拟真实布局：卡片贴底 (left=200..900, top=660..760)，胶囊在卡片内偏右位置 (left=420..540, top=680..704)
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({
+      left: 200,
+      top: 660,
+      right: 900,
+      bottom: 760,
+      width: 700,
+      height: 100,
+      x: 200,
+      y: 660,
+      toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(chip, 'getBoundingClientRect').mockReturnValue({
+      left: 420,
+      top: 680,
+      right: 540,
+      bottom: 704,
+      width: 120,
+      height: 24,
+      x: 420,
+      y: 680,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    await act(async () => {
+      chip.click();
+    });
+
+    const popPanel = document.body.querySelector<HTMLElement>('[data-airspace-popover]')!;
+    expect(popPanel).not.toBeNull();
+    expect(popPanel.closest('[data-layer-root]')?.getAttribute('data-layer-root')).toBe('window');
+    expect(popPanel.style.left).toBe('420px');
+    expect(popPanel.style.bottom).toBe(`${800 - (680 - 8)}px`);
+    expect(popPanel.style.right).toBe('');
+    expect(popPanel.style.top).toBe('');
+  });
+
+  it('左栏持有超 24 MiB 运行中大会话时，右栏已完成冷卡片仍经 sessionMessagesTail 即时加载且不截断 ui.messages，点击放大仍触发全量水合', async () => {
+    const hugeDiffText = 'x'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 8192);
+    const hugeRunningToolMsg: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'big-diff-tool',
+      turnId: 1,
+      toolCallId: 'call-big-diff',
+      title: 'Edit huge.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 101,
+      content: {
+        diff: { path: 'src/huge.ts', oldText: hugeDiffText, newText: 'ok' },
+        additions: 1,
+        deletions: 1,
+      },
+    };
+    const tailReplyMsgs = [
+      userMsg('done-u2', 12, '请排查实况卡加载'),
+      textMsg('done-a2', 12, '已定位根因并验证完成'),
+      turnEndMsg('done-te2', 12),
+    ];
+    const fullDoneMsgs = [
+      userMsg('done-u1', 1, '早期第一轮提问'),
+      textMsg('done-a1', 1, '早期第一轮回答'),
+      turnEndMsg('done-te1', 1),
+      ...tailReplyMsgs,
+    ];
+
+    const tailSpy = vi.fn(async (sid: string) => {
+      if (sid === 's-done-cold') {
+        return {
+          messages: tailReplyMsgs,
+          omittedTurns: null,
+          hasEarlier: true,
+          complete: false,
+        };
+      }
+      return { messages: [], omittedTurns: 0, hasEarlier: false, complete: true };
+    });
+    const fullGetSpy = vi.fn(async (sid: string) => (sid === 's-done-cold' ? fullDoneMsgs : []));
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesGet = fullGetSpy;
+
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-big-run', { status: 'running', title: '超大运行中会话', updatedAt: 9000 }),
+        mockMeta('s-done-cold', { status: 'idle', title: '右栏冷已完成会话', updatedAt: 8000, completedAt: 8000 }),
+      ],
+      ui: {
+        's-big-run': makeUi([hugeRunningToolMsg, textMsg('big-1', 1, '仍在执行中')], { hydrated: true }),
+        's-done-cold': makeUi([], { hydrated: false }),
+      },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+
+    // 等待尾段 IPC resolve 并渲染
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const doneCard = container.querySelector('[data-mc-card="s-done-cold"]')!;
+    expect(doneCard).not.toBeNull();
+    // 绝不因左栏 >24 MiB 卡住「加载中…」，直接展示尾段内容 + 大文件局部读的更早对话提示
+    expect(tailSpy).toHaveBeenCalledWith('s-done-cold', 2);
+    expect(doneCard.textContent).toContain('已定位根因并验证完成');
+    expect(doneCard.textContent).toContain('还有更早对话 · 点击放大查看全部');
+    expect(doneCard.textContent).not.toContain('加载中…');
+    // 契约 757：绝不篡改或截断 ui[id].messages，也绝不把未全量水合会话误标 hydrated=true
+    expect(useChatStore.getState().ui['s-done-cold']?.hydrated).toBe(false);
+    expect(useChatStore.getState().ui['s-done-cold']?.messages).toEqual([]);
+    expect(fullGetSpy).not.toHaveBeenCalledWith('s-done-cold');
+
+    // 点击「还有更早对话 · 点击放大查看全部」打开 Quick Zoom → 触发权威全量 sessionMessagesGet
+    const earlierBtn = Array.from(doneCard.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('还有更早对话'),
+    )!;
+    expect(earlierBtn).toBeDefined();
+    await act(async () => {
+      earlierBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useChatStore.getState().missionZoomSessionId).toBe('s-done-cold');
+    expect(fullGetSpy).toHaveBeenCalledWith('s-done-cold');
+    expect(useChatStore.getState().ui['s-done-cold']?.hydrated).toBe(true);
+  });
+
+  it('快速滚动期间静置防抖跳过中间划过的卡片，停稳后仅并发限流加载当前停驻视口内卡片', async () => {
+    vi.useFakeTimers();
+    type IoInstance = { root: Element | Document | null; cb: IntersectionObserverCallback; observed: Set<Element> };
+    const ioInstances: IoInstance[] = [];
+    const OriginalIO = globalThis.IntersectionObserver;
+
+    class MockIO implements IntersectionObserver {
+      readonly root: Element | Document | null;
+      readonly rootMargin = '100px 0px';
+      readonly thresholds = [0.01];
+      private readonly rec: IoInstance;
+      constructor(cb: IntersectionObserverCallback, init?: IntersectionObserverInit) {
+        this.root = init?.root ?? null;
+        this.rec = { root: this.root, cb, observed: new Set() };
+        ioInstances.push(this.rec);
+      }
+      observe(target: Element): void {
+        this.rec.observed.add(target);
+      }
+      unobserve(target: Element): void {
+        this.rec.observed.delete(target);
+      }
+      disconnect(): void {
+        this.rec.observed.clear();
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    globalThis.IntersectionObserver = MockIO as unknown as typeof IntersectionObserver;
+
+    try {
+      const resolvers = new Map<string, () => void>();
+      let maxInFlight = 0;
+      let curInFlight = 0;
+      const tailSpy = vi.fn((sid: string) => {
+        curInFlight += 1;
+        maxInFlight = Math.max(maxInFlight, curInFlight);
+        return new Promise((resolve) => {
+          resolvers.set(sid, () => {
+            curInFlight -= 1;
+            resolve({
+              messages: [textMsg(`t-${sid}`, 1, `内容 ${sid}`), turnEndMsg(`te-${sid}`, 1)],
+              omittedTurns: 0,
+              hasEarlier: false,
+              complete: true,
+            });
+          });
+        });
+      });
+      (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+
+      const rightIds = Array.from({ length: 12 }, (_, i) => `r-${i + 1}`);
+      const ui: Record<string, SessionUiState> = {};
+      for (const id of rightIds) ui[id] = makeUi([], { hydrated: false });
+      useChatStore.setState({
+        sessions: rightIds.map((id, i) => mockMeta(id, { updatedAt: 1000 + i })),
+        ui,
+      });
+
+      const candidates: LiveHydrationCandidate[] = rightIds.map((id, i) => ({
+        id,
+        updatedAt: 1000 + i,
+        pane: 'right',
+        priority: i,
+        preferTailPreview: true,
+      }));
+
+      function ScrollHarness(): JSX.Element {
+        const leftRef = useRef<HTMLDivElement | null>(null);
+        const rightRef = useRef<HTMLDivElement | null>(null);
+        const { registerCardElement } = useViewportHydration({
+          enabled: true,
+          leftRootRef: leftRef,
+          rightRootRef: rightRef,
+          candidates,
+          composerOwnerSessionId: null,
+        });
+        return (
+          <>
+            <div ref={leftRef} data-pane="left" />
+            <div ref={rightRef} data-pane="right">
+              {rightIds.map((id) => (
+                <div key={id} data-mc-card={id} ref={(node) => registerCardElement(id, 'right', node)} />
+              ))}
+            </div>
+          </>
+        );
+      }
+
+      const { container } = await mount(<ScrollHarness />);
+      const rightPane = container.querySelector<HTMLElement>('[data-pane="right"]')!;
+      const rightObs = ioInstances[1]!;
+      const rightCards = Array.from(rightPane.querySelectorAll<HTMLElement>('[data-mc-card]'));
+
+      // 模拟用户快速连滑：先派发 scroll，随后 r-1..r-6 快速进入又离开视口，最终停在 r-7..r-11
+      await act(async () => {
+        rightPane.dispatchEvent(new Event('scroll'));
+        rightObs.cb(
+          rightCards.slice(0, 6).map((target) => ({ target, isIntersecting: true }) as unknown as IntersectionObserverEntry),
+          rightObs as unknown as IntersectionObserver,
+        );
+        vi.advanceTimersByTime(50);
+        rightPane.dispatchEvent(new Event('scroll'));
+        rightObs.cb(
+          [
+            ...rightCards.slice(0, 6).map((target) => ({ target, isIntersecting: false })),
+            ...rightCards.slice(6, 11).map((target) => ({ target, isIntersecting: true })),
+          ] as unknown as IntersectionObserverEntry[],
+          rightObs as unknown as IntersectionObserver,
+        );
+      });
+
+      // 滚动尚未静置：零 IPC 发出，沿途划过的 r-1..r-6 全部跳过
+      expect(tailSpy).not.toHaveBeenCalled();
+
+      // 停稳满 SCROLL_SETTLE_MS：只对停驻的 r-7..r-11 入队，且并发数严格不超过 LIVE_TAIL_MAX_CONCURRENCY
+      await act(async () => {
+        vi.advanceTimersByTime(SCROLL_SETTLE_MS);
+      });
+      expect(tailSpy).toHaveBeenCalledTimes(LIVE_TAIL_MAX_CONCURRENCY);
+      expect(maxInFlight).toBe(LIVE_TAIL_MAX_CONCURRENCY);
+      expect(tailSpy.mock.calls.map((c) => c[0])).toEqual(['r-7', 'r-8', 'r-9']);
+
+      // 在排队中的 r-11 还没开始发 IPC 前又滑出视口 → 轮到它时直接丢弃，绝不补发无用 IPC
+      await act(async () => {
+        rightObs.cb(
+          [{ target: rightCards[10]!, isIntersecting: false }] as unknown as IntersectionObserverEntry[],
+          rightObs as unknown as IntersectionObserver,
+        );
+        resolvers.get('r-7')?.();
+        resolvers.get('r-8')?.();
+        resolvers.get('r-9')?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(tailSpy.mock.calls.map((c) => c[0])).toEqual(['r-7', 'r-8', 'r-9', 'r-10']);
+      expect(tailSpy).not.toHaveBeenCalledWith('r-11', expect.anything());
+      expect(useLiveTailStore.getState().entries['r-7']?.messages[0]).toMatchObject({ id: 't-r-7' });
+    } finally {
+      globalThis.IntersectionObserver = OriginalIO;
+      vi.useRealTimers();
+    }
+  });
+
+  it('无尾段接口且超 24 MiB 预算暂缓时，LiveSessionCard 展示诚实暂缓提示与手动点击加载按钮，绝不无限假「加载中…」', async () => {
+    const forceSpy = vi.fn();
+    useChatStore.setState({
+      sessions: [mockMeta('s-deferred', { status: 'idle', completedAt: 5000 })],
+      ui: {
+        's-deferred': makeUi([], { hydrated: false }),
+      },
+    });
+
+    const { container } = await mount(
+      <LiveSessionCard
+        meta={mockMeta('s-deferred', { status: 'idle', completedAt: 5000 })}
+        column="done"
+        selected={false}
+        composerActive={false}
+        hydrationDeferred={true}
+        onForceLoad={forceSpy}
+        onActivateComposer={vi.fn()}
+        onCollapseComposer={vi.fn()}
+        onOpenQuickZoom={vi.fn()}
+        onNavigateToSession={vi.fn()}
+      />,
+    );
+
+    const card = container.querySelector('[data-mc-card="s-deferred"]')!;
+    expect(card.textContent).toContain('已暂缓自动加载以控制内存');
+    expect(card.textContent).not.toContain('加载中…');
+    const loadBtn = Array.from(card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('点击加载'),
+    )!;
+    expect(loadBtn).toBeDefined();
+    await act(async () => {
+      loadBtn.click();
+    });
+    expect(forceSpy).toHaveBeenCalledWith('s-deferred');
+  });
+
+  it('回归 #1：可见 tail 卡片收到回退截断（invalidateLiveTail）且 updatedAt 未变时，立即重新拉取新尾段而非卡死加载中', async () => {
+    let phase = 1;
+    const tailSpy = vi.fn(async () => {
+      if (phase === 1) {
+        return {
+          messages: [userMsg('u1', 1, '首问'), textMsg('a1', 1, '第一版回答'), turnEndMsg('te1', 1)],
+          omittedTurns: 0,
+          hasEarlier: false,
+          complete: true,
+        };
+      }
+      return {
+        messages: [userMsg('u0', 1, '截断后保留轮'), textMsg('a0', 1, '截断后的权威新尾段'), turnEndMsg('te0', 1)],
+        omittedTurns: 0,
+        hasEarlier: false,
+        complete: true,
+      };
+    });
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+
+    useChatStore.setState({
+      sessions: [mockMeta('s-trunc-tail', { status: 'idle', updatedAt: 5000, completedAt: 5000 })],
+      ui: { 's-trunc-tail': makeUi([], { hydrated: false }) },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const card = container.querySelector('[data-mc-card="s-trunc-tail"]')!;
+    expect(card.textContent).toContain('第一版回答');
+
+    // 模拟远程回退触发 session:messages-truncated（meta.updatedAt 保持 5000 不变）
+    phase = 2;
+    await act(async () => {
+      invalidateLiveTail('s-trunc-tail');
+      applySessionMessagesTruncated(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        { sessionId: 's-trunc-tail', messageId: 'u1' },
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(tailSpy).toHaveBeenCalledTimes(2);
+    expect(card.textContent).toContain('截断后的权威新尾段');
+    expect(card.textContent).not.toContain('加载中…');
+  });
+
+  it('回归 #2：未水合卡片收到 session.noteAppended 不抹掉 2 轮尾段预览且保持更早提示，未水合脏 ui 不覆写尾段，missingAnchor 不绕过 24 MiB 预算强拉全量', async () => {
+    const tailMsgs: UnifiedMessage[] = [
+      userMsg('u-tail-1', 1, '首轮提问'),
+      textMsg('a-tail-1', 1, '首轮回答内容'),
+      turnEndMsg('te-tail-1', 1),
+      userMsg('u-tail-2', 2, '次轮提问'),
+      {
+        kind: 'text',
+        id: 'race-card-tail',
+        turnId: 2,
+        text: '赛马已放行权威尾段',
+        streaming: false,
+        createdAt: 201,
+        planImplemented: true,
+      },
+      turnEndMsg('te-tail-2', 2),
+    ];
+    const tailSpy = vi.fn().mockResolvedValue({
+      messages: tailMsgs,
+      omittedTurns: 0,
+      hasEarlier: false,
+      complete: true,
+    });
+    const fullGetSpy = vi.fn().mockResolvedValue([]);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesGet = fullGetSpy;
+
+    // 预设未水合 ui.messages 里残存陈旧同 id 副本与已去重旧卡：权威 liveTail 就绪后绝不可被陈旧 ui.messages 覆写或复活
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-note-tail', { status: 'idle', updatedAt: 4000, completedAt: 4000 }),
+        mockMeta('s-unhydrated-run', { status: 'running', updatedAt: 4500 }),
+      ],
+      ui: {
+        's-note-tail': makeUi(
+          [
+            {
+              kind: 'text',
+              id: 'race-card-tail',
+              turnId: 2,
+              text: '陈旧未水合副本不应覆盖权威尾段',
+              streaming: false,
+              createdAt: 201,
+            },
+            textMsg('stale-removed-dup', 2, '已被去重的幽灵旧卡不应复活'),
+          ],
+          { hydrated: false },
+        ),
+        's-unhydrated-run': makeUi([], { hydrated: false }),
+      },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const card = container.querySelector('[data-mc-card="s-note-tail"]')!;
+    expect(card.textContent).toContain('赛马已放行权威尾段');
+    expect(card.textContent).not.toContain('陈旧未水合副本不应覆盖权威尾段');
+    expect(card.textContent).not.toContain('已被去重的幽灵旧卡不应复活');
+
+    // session.noteAppended 同步追加进 liveTail 后：原有第 2 轮保留、新公告可见，且被挤出 2 轮窗口的首轮会触发「还有更早 1 轮」提示
+    await act(async () => {
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: 's-note-tail',
+        ts: Date.now(),
+        event: {
+          type: 'session.noteAppended',
+          message: {
+            kind: 'system',
+            id: 'note-new-1',
+            turnId: -1,
+            text: '📌 合流已落盘',
+            createdAt: 4100,
+          },
+        },
+      });
+    });
+    expect(card.textContent).toContain('赛马已放行权威尾段');
+    expect(card.textContent).toContain('📌 合流已落盘');
+    expect(card.textContent).toContain('还有更早 1 轮 · 点击放大查看全部');
+
+    // 对预算暂缓（未全量水合且未 pin）的 running 卡片喂入缺锚点 put op，不得触发 scheduleMissingAnchorHydration 强拉全量绕过 24 MiB 帽
+    const hugeLeft = 'h'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 8192);
+    const hugeToolMsg: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'big-l-tool',
+      turnId: 1,
+      toolCallId: 'call-big-l',
+      title: 'Edit big.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 101,
+      content: { diff: { path: 'big.ts', oldText: hugeLeft, newText: 'ok' }, additions: 1, deletions: 1 },
+    };
+    fullGetSpy.mockClear();
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          mockMeta('s-big-left', { status: 'running', updatedAt: 9000 }),
+          mockMeta('s-unhydrated-bg', { status: 'running', updatedAt: 4600 }),
+        ],
+        ui: {
+          's-big-left': makeUi([hugeToolMsg], { hydrated: true }),
+          's-unhydrated-bg': makeUi([], { hydrated: false }),
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    vi.useFakeTimers();
+    try {
+      fullGetSpy.mockClear();
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: 's-unhydrated-bg',
+        ts: Date.now(),
+        event: { type: 'text.delta', turnId: 9, text: 'hello' },
+        ops: [
+          {
+            op: 'put',
+            id: 'm-9',
+            afterId: 'missing-prev-turn',
+            msg: textMsg('m-9', 9, 'hello'),
+          },
+        ],
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(100);
+      });
+      expect(fullGetSpy).not.toHaveBeenCalledWith('s-unhydrated-bg');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('回归 #3/#5/#9/#10：队列合并保留 force/priority、重叠并发不突破上限、LRU 淘汰与失败重试/赛马修补正常', async () => {
+    const resolvers: Array<() => void> = [];
+    let maxConcurrent = 0;
+    let currentConcurrent = 0;
+    const calls: string[] = [];
+
+    const tailSpy = vi.fn((sid: string) => {
+      calls.push(sid);
+      currentConcurrent += 1;
+      maxConcurrent = Math.max(maxConcurrent, currentConcurrent);
+      return new Promise<{
+        messages: UnifiedMessage[];
+        omittedTurns: number | null;
+        hasEarlier: boolean;
+        complete: boolean;
+      }>((resolve, reject) => {
+        resolvers.push(() => {
+          currentConcurrent -= 1;
+          if (sid === 's-fail-once' && calls.filter((x) => x === 's-fail-once').length === 1) {
+            reject(new Error('network timeout'));
+            return;
+          }
+          resolve({
+            messages: [textMsg(`m-${sid}`, 1, `内容 ${sid}`), turnEndMsg(`te-${sid}`, 1)],
+            omittedTurns: 0,
+            hasEarlier: false,
+            complete: true,
+          });
+        });
+      });
+    });
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+
+    // 占满 3 路在途并发后，对第 4 个排队项先以 force=true/priority=-1 入队，再以 force=false/priority=8 重入队
+    expect(requestLiveTail({ sessionId: 'c1', updatedAt: 1, priority: 0 })).toBe(true);
+    expect(requestLiveTail({ sessionId: 'c2', updatedAt: 1, priority: 1 })).toBe(true);
+    expect(requestLiveTail({ sessionId: 'c3', updatedAt: 1, priority: 2 })).toBe(true);
+    // 已有缓存的 s-retry 先制造一个正常条目再验证 force:true 不被降级跳过
+    seedLiveTailFromMessages('c4', [textMsg('old', 1, '旧'), turnEndMsg('old-te', 1)], 10);
+    expect(requestLiveTail({ sessionId: 'c4', updatedAt: 10, priority: -1, force: true })).toBe(true);
+    expect(requestLiveTail({ sessionId: 'c4', updatedAt: 10, priority: 9, force: false, isWanted: () => false })).toBe(true);
+    // 再给正在飞的 c1 追加一次 force:true 并立即排第 5 个，验证并发总数不超 3
+    expect(requestLiveTail({ sessionId: 'c1', updatedAt: 2, priority: -1, force: true })).toBe(true);
+    expect(requestLiveTail({ sessionId: 'c5', updatedAt: 1, priority: 5 })).toBe(true);
+
+    expect(calls).toEqual(['c1', 'c2', 'c3']);
+    // 放行 c2，c4(force:true, priority:-1) 必须抢在 c1(force) 或 c5 前且不被 isWanted=false 丢弃
+    await act(async () => {
+      resolvers[1]!();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(calls).toContain('c4');
+    // 全部放行期间最大并发不得超过 LIVE_TAIL_MAX_CONCURRENCY
+    while (resolvers.length > 0) {
+      const next = resolvers.shift()!;
+      await act(async () => {
+        next();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    }
+    expect(maxConcurrent).toBeLessThanOrEqual(LIVE_TAIL_MAX_CONCURRENCY);
+
+    // 验证 seedLiveTailFromMessages 在同 updatedAt 下内容变化时立即更新，以及 patchLiveTailRaceResult
+    const origCard: UnifiedMessage = { kind: 'text', id: 'rc-1', turnId: 2, text: '赛马旧卡', streaming: false, createdAt: 20 };
+    const patchedCard: UnifiedMessage = { kind: 'text', id: 'rc-1', turnId: 2, text: '赛马已放行新卡', streaming: false, createdAt: 20 };
+    seedLiveTailFromMessages('s-race-tail', [origCard, turnEndMsg('te-r', 2)], 500);
+    seedLiveTailFromMessages('s-race-tail', [patchedCard, turnEndMsg('te-r', 2)], 500);
+    expect(useLiveTailStore.getState().entries['s-race-tail']?.messages[0]).toMatchObject({ text: '赛马已放行新卡' });
+    patchLiveTailRaceResult({
+      sessionId: 's-race-tail',
+      message: { ...patchedCard, text: '二次翻案' },
+    });
+    expect(useLiveTailStore.getState().entries['s-race-tail']?.messages[0]).toMatchObject({ text: '二次翻案' });
+    applyRaceResultPatched((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: 's-race-tail',
+      message: patchedCard,
+    });
+
+    // 验证 seedLiveTailFromMessages 使在途较旧 IPC 失效，且 patchLiveTailRaceResult 在未落盘在途请求时递增 invalidationSeq
+    resetLiveTailStoreForTest();
+    let resolveSlowSeedRace!: () => void;
+    let resolvePatchRace!: () => void;
+    const raceSeedSpy = vi.fn((sid: string) => {
+      return new Promise<{
+        messages: UnifiedMessage[];
+        omittedTurns: number | null;
+        hasEarlier: boolean;
+        complete: boolean;
+      }>((resolve) => {
+        const handler = () =>
+          resolve({
+            messages: [textMsg(`stale-${sid}`, 1, `旧磁盘 ${sid}`), turnEndMsg(`te-${sid}`, 1)],
+            omittedTurns: 0,
+            hasEarlier: false,
+            complete: true,
+          });
+        if (sid === 's-seed-race') resolveSlowSeedRace = handler;
+        else resolvePatchRace = handler;
+      });
+    });
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = raceSeedSpy;
+    expect(requestLiveTail({ sessionId: 's-seed-race', updatedAt: 100, priority: 0 })).toBe(true);
+    seedLiveTailFromMessages(
+      's-seed-race',
+      [textMsg('fresh-1', 2, '权威水合最新内容'), turnEndMsg('te-fresh', 2)],
+      200,
+    );
+    await act(async () => {
+      resolveSlowSeedRace();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useLiveTailStore.getState().entries['s-seed-race']?.messages[0]).toMatchObject({
+      text: '权威水合最新内容',
+    });
+    expect(useLiveTailStore.getState().entries['s-seed-race']?.updatedAt).toBe(200);
+    // 较旧 updatedAt 请求应直接命中 updatedAt >= 判断而跳过 IPC
+    const callsBeforeOlder = raceSeedSpy.mock.calls.length;
+    expect(requestLiveTail({ sessionId: 's-seed-race', updatedAt: 150, priority: 0 })).toBe(true);
+    expect(raceSeedSpy.mock.calls.length).toBe(callsBeforeOlder);
+
+    const seqBeforePatch = useLiveTailStore.getState().invalidationSeq;
+    expect(requestLiveTail({ sessionId: 's-patch-inflight', updatedAt: 300, priority: 0 })).toBe(true);
+    patchLiveTailRaceResult({ sessionId: 's-patch-inflight', message: patchedCard });
+    expect(useLiveTailStore.getState().invalidationSeq).toBe(seqBeforePatch + 1);
+    await act(async () => {
+      resolvePatchRace();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useLiveTailStore.getState().entries['s-patch-inflight']).toBeUndefined();
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+
+    // 验证 LRU 条数/字节淘汰（保护 protectedIds，淘汰最早触达条目）
+    setProtectedLiveTailIds(new Set(['lru-0']));
+    for (let i = 0; i < LIVE_TAIL_MAX_ENTRIES + 4; i += 1) {
+      seedLiveTailFromMessages(
+        `lru-${i}`,
+        [textMsg(`lm-${i}`, 1, 'y'.repeat(1024)), turnEndMsg(`lte-${i}`, 1)],
+        100 + i,
+      );
+    }
+    const afterCount = Object.keys(useLiveTailStore.getState().entries);
+    expect(afterCount.length).toBeLessThanOrEqual(LIVE_TAIL_MAX_ENTRIES);
+    expect(afterCount).toContain('lru-0');
+
+    // 验证字节超 LIVE_TAIL_MAX_BYTES 时同样按 LRU 淘汰非保护大条目
+    resetLiveTailStoreForTest();
+    setProtectedLiveTailIds(new Set(['big-keep']));
+    const bigPayload = 'b'.repeat((LIVE_TAIL_MAX_BYTES / 2) + 2048);
+    seedLiveTailFromMessages('big-old', [textMsg('bo', 1, bigPayload), turnEndMsg('bo-te', 1)], 1);
+    seedLiveTailFromMessages('big-keep', [textMsg('bk', 1, bigPayload), turnEndMsg('bk-te', 1)], 2);
+    expect(useLiveTailStore.getState().entries['big-old']).toBeUndefined();
+    expect(useLiveTailStore.getState().entries['big-keep']).toBeDefined();
+
+    // 验证 LiveSessionCard 在尾段请求失败时展示「重新加载」并点击成功恢复
+    resetLiveTailStoreForTest();
+    useChatStore.setState({
+      sessions: [mockMeta('s-fail-once', { status: 'idle', updatedAt: 9000, completedAt: 9000 })],
+      ui: { 's-fail-once': makeUi([], { hydrated: false }) },
+    });
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    await act(async () => {
+      resolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const retryCard = container.querySelector('[data-mc-card="s-fail-once"]')!;
+    const reloadBtn = Array.from(retryCard.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重新加载'),
+    )!;
+    expect(reloadBtn).toBeDefined();
+    await act(async () => {
+      reloadBtn.click();
+    });
+    await act(async () => {
+      resolvers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(retryCard.textContent).toContain('内容 s-fail-once');
+    expect(retryCard.textContent).not.toContain('重新加载');
+  });
+
+  it('回归 #4：手动 forceLoadCard 不被 LIVE_MAX_PINNED_CARDS 踢出，且已水合未 pin 大历史按真实字节计数防同帧放行超载', async () => {
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = undefined;
+    const hydrateSpy = vi.fn();
+    const total = LIVE_MAX_PINNED_CARDS + 1;
+    const ids = Array.from({ length: total }, (_, i) => `m-${i + 1}`);
+    const ui: Record<string, SessionUiState> = {};
+    for (const id of ids) ui[id] = makeUi([], { hydrated: false });
+    // 第 1 张已从 ChatView 水合但尚未 pin，体积超过 24 MiB
+    const hugeOld = 'q'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 4096);
+    const hugeUnpinnedTool: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'big-unpinned-tool',
+      turnId: 1,
+      toolCallId: 'call-big-unpinned',
+      title: 'Edit big2.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 101,
+      content: { diff: { path: 'big2.ts', oldText: hugeOld, newText: 'ok' }, additions: 1, deletions: 1 },
+    };
+    ui['m-1'] = makeUi([hugeUnpinnedTool], { hydrated: true });
+
+    useChatStore.setState({
+      sessions: ids.map((id, i) => mockMeta(id, { status: 'running', updatedAt: 5000 - i })),
+      ui,
+      hydrateSession: hydrateSpy,
+    });
+
+    const { root } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    // m-1 真实字节超 24 MiB，m-2..m-17 应被字节预算暂缓，不致同帧一起全量水合
+    expect(hydrateSpy).not.toHaveBeenCalledWith('m-2');
+    expect(hydrateSpy).not.toHaveBeenCalledWith(`m-${total}`);
+
+    await act(async () => {
+      root.unmount();
+    });
+    roots.pop();
+
+    // 换一组全部轻量的卡以填满 16 个 pin 名额，验证第 17 张通过「点击加载」手动加载后稳驻 pin
+    hydrateSpy.mockClear();
+    pinnedHistories.clear();
+    const uiSmall: Record<string, SessionUiState> = {};
+    for (const id of ids) uiSmall[id] = makeUi([], { hydrated: false });
+    useChatStore.setState({
+      sessions: ids.map((id, i) => mockMeta(id, { status: 'running', updatedAt: 6000 - i })),
+      ui: uiSmall,
+    });
+    const { container: container2 } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+
+    const lastCard = container2.querySelector(`[data-mc-card="m-${total}"]`)!;
+    const manualBtn = Array.from(lastCard.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('点击加载'),
+    )!;
+    expect(manualBtn).toBeDefined();
+    await act(async () => {
+      manualBtn.click();
+    });
+    expect(hydrateSpy).toHaveBeenCalledWith(`m-${total}`, { force: true });
+    expect(pinnedHistories.has(`m-${total}`)).toBe(true);
+  });
+
+  it('回归 R3 #1：预算暂缓活跃卡 liveTail 实时同步流式 ops、待审批与崩溃状态，且继续发送乐观气泡不被旧 liveTail 遮挡', async () => {
+    const hugeLeft = 'x'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 8192);
+    const hugeToolMsg: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'r3-big-tool',
+      turnId: 1,
+      toolCallId: 'call-r3-big',
+      title: 'Edit big.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 101,
+      content: { diff: { path: 'big.ts', oldText: hugeLeft, newText: 'ok' }, additions: 1, deletions: 1 },
+    };
+
+    let crashStage = 0;
+    const tailSpy = vi.fn(async (sid: string) => {
+      if (sid === 's-r3-deferred') {
+        if (crashStage === 0) {
+          return {
+            messages: [userMsg('u-1', 1, '首轮问题'), textMsg('a-1', 1, '首轮初始回复'), turnEndMsg('te-1', 1)],
+            omittedTurns: 2,
+            hasEarlier: true,
+            complete: false,
+          };
+        }
+        return {
+          messages: [
+            userMsg('u-1', 1, '首轮问题'),
+            { kind: 'error', id: 'err-crash', turnId: 2, message: '进程异常退出', createdAt: 300 },
+          ],
+          omittedTurns: 2,
+          hasEarlier: true,
+          complete: false,
+        };
+      }
+      return { messages: [], omittedTurns: 0, hasEarlier: false, complete: true };
+    });
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-r3-big', { status: 'awaiting', updatedAt: 9000 }),
+        mockMeta('s-r3-deferred', { status: 'running', updatedAt: 8000 }),
+      ],
+      ui: {
+        's-r3-big': makeUi([hugeToolMsg], { hydrated: true }),
+        's-r3-deferred': makeUi([], { hydrated: false }),
+      },
+      pendingMessages: {},
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const deferredCard = container.querySelector('[data-mc-card="s-r3-deferred"]')!;
+    expect(deferredCard.textContent).toContain('首轮初始回复');
+
+    // 1. 乐观 pendingMessages 立即上屏，不被已缓存的 liveTail 遮挡；随后 user.echo + 流式 batch ops 实时同步到 liveTail
+    await act(async () => {
+      useChatStore.setState({
+        pendingMessages: {
+          's-r3-deferred': [userMsg('u-opt', -1, '继续追加新指令')],
+        },
+      });
+    });
+    expect(deferredCard.textContent).toContain('继续追加新指令');
+
+    await act(async () => {
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: 's-r3-deferred',
+        ts: Date.now(),
+        event: { type: 'user.echo', turnId: 2, text: '继续追加新指令', messageId: 'u-opt' },
+        ops: [{ op: 'put', id: 'u-opt', afterId: 'te-1', msg: userMsg('u-opt', 2, '继续追加新指令') }],
+      });
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+        {
+          sessionId: 's-r3-deferred',
+          ts: Date.now(),
+          event: { type: 'text.delta', turnId: 2, text: '流式第一段' },
+          ops: [{ op: 'put', id: 'a-2', afterId: 'u-opt', msg: textMsg('a-2', 2, '流式第一段') }],
+        },
+        {
+          sessionId: 's-r3-deferred',
+          ts: Date.now(),
+          event: { type: 'text.delta', turnId: 2, text: '·第二段增量' },
+          ops: [{ op: 'appendText', id: 'a-2', text: '·第二段增量' }],
+        },
+      ]);
+    });
+    expect(useChatStore.getState().pendingMessages['s-r3-deferred'] ?? []).toHaveLength(0);
+    expect(deferredCard.textContent).toContain('流式第一段·第二段增量');
+
+    // 2. 不经 turn.ended 直接以 session.status = 'error' 崩溃（meta.updatedAt 不变）→ 使 liveTail 失效并重拉错误态
+    crashStage = 1;
+    await act(async () => {
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: 's-r3-deferred',
+        ts: Date.now(),
+        event: { type: 'session.status', status: 'error' },
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(tailSpy).toHaveBeenCalledTimes(2);
+    const crashedCard = container.querySelector('[data-mc-card="s-r3-deferred"]')!;
+    expect(crashedCard.textContent).toContain('进程异常退出');
+  });
+
+  it('回归 R4 #1：第 17 张已水合未 pin 活跃卡在真实 LRU 淘汰后不卡「加载中…」：有尾段通道保留 liveTail 同步、无尾段通道即时转 deferred', async () => {
+    const topIds = Array.from({ length: LIVE_MAX_PINNED_CARDS }, (_, i) => `top-${i + 1}`);
+    const archIds = Array.from({ length: 9 }, (_, i) => `arch-${i + 1}`);
+    const s17Initial = [userMsg('n17-u', 1, '第17卡提问'), textMsg('n17-a', 1, '第17卡已水合原文'), turnEndMsg('n17-te', 1)];
+
+    const buildState = () => {
+      const ui: Record<string, SessionUiState> = {};
+      for (const id of topIds) ui[id] = makeUi([], { hydrated: false });
+      ui['n-17'] = makeUi(s17Initial, { hydrated: true });
+      for (const id of archIds) ui[id] = makeUi([textMsg(`am-${id}`, 1, '归档占槽')], { hydrated: true });
+
+      const sessions: SessionMeta[] = [
+        ...topIds.map((id, i) => mockMeta(id, { status: 'awaiting', updatedAt: 9000 - i })),
+        mockMeta('n-17', { status: 'error', updatedAt: 5000 }),
+        ...archIds.map((id, i) => mockMeta(id, { status: 'idle', archived: true, updatedAt: 100 + i })),
+      ];
+      return { sessions, ui };
+    };
+
+    // 场景 A：有 sessionMessagesTail 时，第 17 张已水合卡被同步留种并受 protectedIds 保护；
+    // 期间虽 uiHydrated=true，applyLiveTailOps 仍同步维护尾段；随后真淘汰 ui['n-17'] 时无缝回落 liveTail。
+    useChatStore.setState(buildState());
+    historyTouchedAt.clear();
+    historyTouchedAt.set('n-17', 1);
+    archIds.forEach((id, i) => historyTouchedAt.set(id, 100 + i));
+
+    const { container, root } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    const cardA = container.querySelector('[data-mc-card="n-17"]')!;
+    expect(cardA.textContent).toContain('第17卡已水合原文');
+    expect(useLiveTailStore.getState().entries['n-17']?.messages[1]).toMatchObject({ id: 'n17-a' });
+
+    await act(async () => {
+      // 验证 protectedIds 保护下，uiHydrated=true 时 applyLiveTailOps 不会被 forgetLiveTail 抹掉
+      applyLiveTailOps(
+        'n-17',
+        [{ op: 'put', id: 'n17-tail-sync', afterId: 'n17-te', msg: textMsg('n17-tail-sync', 2, '尾段同步保留') }],
+        true,
+      );
+    });
+    expect(useLiveTailStore.getState().entries['n-17']?.messages.map((m) => m.id)).toContain('n17-tail-sync');
+
+    await act(async () => {
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: 'n-17',
+        ts: Date.now(),
+        event: { type: 'text.delta', turnId: 2, text: '在途水合期间新增量' },
+        ops: [{ op: 'put', id: 'n17-live', afterId: 'n17-te', msg: textMsg('n17-live', 2, '在途水合期间新增量') }],
+      });
+      // applyEnvelope 会 touchHistory('n-17')；把 n-17 设为最老 LRU 项以触发真实淘汰
+      historyTouchedAt.set('n-17', 1);
+      evictSessionHistories((fn) => useChatStore.setState(fn), useChatStore.getState);
+    });
+    expect(useChatStore.getState().ui['n-17']?.hydrated).toBe(false);
+    expect(cardA.textContent).toContain('在途水合期间新增量');
+    expect(cardA.textContent).not.toContain('加载中…');
+
+    await act(async () => {
+      root.unmount();
+    });
+    roots.pop();
+
+    // 场景 B：无 sessionMessagesTail 时，第 17 张已水合卡在真实淘汰后由 onHistoriesEvicted 唤醒转入 deferredIds
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = undefined;
+    resetLiveTailStoreForTest();
+    pinnedHistories.clear();
+    historyTouchedAt.clear();
+    useChatStore.setState(buildState());
+    historyTouchedAt.set('n-17', 1);
+    archIds.forEach((id, i) => historyTouchedAt.set(id, 100 + i));
+
+    const { container: containerB } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    const cardB = containerB.querySelector('[data-mc-card="n-17"]')!;
+    expect(cardB.textContent).toContain('第17卡已水合原文');
+
+    await act(async () => {
+      evictSessionHistories((fn) => useChatStore.setState(fn), useChatStore.getState);
+    });
+    expect(useChatStore.getState().ui['n-17']?.hydrated).toBe(false);
+    expect(cardB.textContent).toContain('已暂缓自动加载以控制内存');
+    expect(cardB.textContent).toContain('点击加载');
+    expect(cardB.textContent).not.toContain('加载中…');
+  });
+
+  it('回归 R5 #1：LRU 淘汰未水合会话残留的 ui.messages 时，不得反向覆盖受保护的权威 liveTail', async () => {
+    const tailSpy = vi.fn().mockResolvedValue({
+      messages: [
+        userMsg('u1', 1, '首轮问题'),
+        textMsg('a1', 1, '首轮回答'),
+        turnEndMsg('te1', 1),
+        userMsg('u2', 2, '次轮问题'),
+        textMsg('a2', 2, '权威次轮回答'),
+        turnEndMsg('te2', 2),
+      ],
+      omittedTurns: 3,
+      hasEarlier: true,
+      complete: false,
+    });
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+
+    const archIds = Array.from({ length: 9 }, (_, i) => `r5-arch-${i + 1}`);
+    const ui: Record<string, SessionUiState> = {
+      // 未水合会话因增量/公告残留局部 ui.messages，但实际权威预览在 useLiveTailStore
+      's-r5-evict': makeUi([textMsg('partial-frag', 9, '未水合局部残片')], { hydrated: false }),
+    };
+    for (const id of archIds) ui[id] = makeUi([textMsg(`am-${id}`, 1, '归档占槽')], { hydrated: true });
+
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s-r5-evict', { status: 'idle', updatedAt: 5000, completedAt: 5000 }),
+        ...archIds.map((id, i) => mockMeta(id, { status: 'idle', archived: true, updatedAt: 100 + i })),
+      ],
+      ui,
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const card = container.querySelector('[data-mc-card="s-r5-evict"]')!;
+    expect(tailSpy).toHaveBeenCalledTimes(1);
+    expect(card.textContent).toContain('权威次轮回答');
+    expect(card.textContent).toContain('还有更早 3 轮');
+
+    await act(async () => {
+      historyTouchedAt.clear();
+      historyTouchedAt.set('s-r5-evict', 1);
+      archIds.forEach((id, i) => historyTouchedAt.set(id, 100 + i));
+      evictSessionHistories((fn) => useChatStore.setState(fn), useChatStore.getState);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // ui.messages 被回收清零，但 liveTail 不得被未水合残片覆盖，也不会无故重复拉盘
+    expect(useChatStore.getState().ui['s-r5-evict']?.messages ?? []).toHaveLength(0);
+    expect(useChatStore.getState().ui['s-r5-evict']?.hydrated).toBe(false);
+    const tailEntry = useLiveTailStore.getState().entries['s-r5-evict'];
+    expect(tailEntry?.omittedTurns).toBe(3);
+    expect(tailEntry?.hasEarlier).toBe(true);
+    expect(tailEntry?.messages.map((m) => m.id)).toContain('a2');
+    expect(tailEntry?.messages.map((m) => m.id)).not.toContain('partial-frag');
+    expect(card.textContent).toContain('权威次轮回答');
+    expect(card.textContent).toContain('还有更早 3 轮');
+    expect(card.textContent).not.toContain('未水合局部残片');
+    expect(tailSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('回归 R5 #2：未水合 liveTail 会话遭遇 seq 丢包缺口（flushGapRecovery）与 resync: true 时均使其失效并重拉', async () => {
+    let stage = 0;
+    const tailSpy = vi.fn(async () => {
+      if (stage === 0) {
+        return {
+          messages: [userMsg('g-u1', 1, '问题1'), textMsg('g-a1', 1, '初始尾段内容'), turnEndMsg('g-te1', 1)],
+          omittedTurns: 0,
+          hasEarlier: false,
+          complete: true,
+        };
+      }
+      if (stage === 1) {
+        return {
+          messages: [
+            userMsg('g-u1', 1, '问题1'),
+            textMsg('g-a2', 2, '缺口重拉最新内容'),
+            turnEndMsg('g-te2', 2),
+          ],
+          omittedTurns: 0,
+          hasEarlier: false,
+          complete: true,
+        };
+      }
+      return {
+        messages: [
+          userMsg('g-u1', 1, '问题1'),
+          textMsg('g-a3', 3, 'fold-resync恢复内容'),
+          turnEndMsg('g-te3', 3),
+        ],
+        omittedTurns: 0,
+        hasEarlier: false,
+        complete: true,
+      };
+    });
+    const fullGetSpy = vi.fn().mockResolvedValue([]);
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesGet = fullGetSpy;
+
+    useChatStore.setState({
+      sessions: [mockMeta('s-r5-gap', { status: 'idle', updatedAt: 6000, completedAt: 6000 })],
+      ui: { 's-r5-gap': makeUi([], { hydrated: false }) },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const card = container.querySelector('[data-mc-card="s-r5-gap"]')!;
+    expect(tailSpy).toHaveBeenCalledTimes(1);
+    expect(card.textContent).toContain('初始尾段内容');
+
+    vi.useFakeTimers();
+    try {
+      // 1. 建立游标 seq=1 后跳过 seq=2 直接收 seq=3（无 ops），超时触发 flushGapRecovery -> invalidateLiveTailIfActive
+      stage = 1;
+      await act(async () => {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: 's-r5-gap',
+          ts: Date.now(),
+          producerEpoch: 1,
+          seq: 1,
+          event: { type: 'text.delta', turnId: 2, text: 'seq1' },
+        });
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: 's-r5-gap',
+          ts: Date.now(),
+          producerEpoch: 1,
+          seq: 3,
+          event: { type: 'text.delta', turnId: 2, text: 'seq3' },
+        });
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(60);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(tailSpy).toHaveBeenCalledTimes(2);
+      expect(fullGetSpy).not.toHaveBeenCalled();
+      expect(card.textContent).toContain('缺口重拉最新内容');
+
+      // 2. 收到 resync: true 信封时，未水合会话亦须使 liveTail 失效重拉
+      stage = 2;
+      await act(async () => {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: 's-r5-gap',
+          ts: Date.now(),
+          producerEpoch: 1,
+          seq: 4,
+          resync: true,
+          event: { type: 'text.delta', turnId: 3, text: '' },
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(tailSpy).toHaveBeenCalledTimes(3);
+      expect(fullGetSpy).not.toHaveBeenCalled();
+      expect(card.textContent).toContain('fold-resync恢复内容');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

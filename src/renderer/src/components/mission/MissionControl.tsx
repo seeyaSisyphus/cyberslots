@@ -5,7 +5,7 @@
  * 所有卡面操作都不必切入会话；纯增量渲染，不触碰消息持久化路径。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlarmClock,
   ChevronDown,
@@ -39,6 +39,7 @@ import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCa
 import { LiveSessionCard } from './LiveSessionCard';
 import { MissionControlQuickZoom } from './MissionControlQuickZoom';
 import { useBoardLaneTransitions } from './useBoardLaneTransitions';
+import { useCardGridFlip } from './useCardGridFlip';
 import { useViewportHydration, type LiveHydrationCandidate } from './useViewportHydration';
 import type { ComposerHandoverState } from '../Composer';
 import ExecTranscriptModalHost from '../ExecTranscriptModalHost';
@@ -213,6 +214,7 @@ export default function MissionControl(): JSX.Element {
   const [resumeAllBusy, setResumeAllBusy] = useState(false);
   const [ratioPreset, setRatioPreset] = useState<RatioPreset>(readStoredRatio);
   const [viewMode, setViewMode] = useState<ViewMode>(readStoredViewMode);
+  const [viewSwapGen, setViewSwapGen] = useState(0);
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [composerOwner, setComposerOwner] = useState<ComposerOwnerState | null>(null);
   const [handoverState, setHandoverState] = useState<ComposerHandoverSnapshot | null>(null);
@@ -349,19 +351,39 @@ export default function MissionControl(): JSX.Element {
     if (viewMode !== 'live') return [];
     const list: LiveHydrationCandidate[] = [];
     let priority = 0;
-    for (const s of transitions.inbox) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++ });
-    for (const s of transitions.interrupted) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++ });
-    for (const s of orderedRunning) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++ });
-    for (const s of displayedDone) list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'right', priority: priority++ });
+    for (const s of transitions.inbox) {
+      list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++, preferTailPreview: false });
+    }
+    for (const s of transitions.interrupted) {
+      list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++, preferTailPreview: true });
+    }
+    for (const s of orderedRunning) {
+      list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'left', priority: priority++, preferTailPreview: false });
+    }
+    for (const s of displayedDone) {
+      list.push({ id: s.id, updatedAt: s.updatedAt, pane: 'right', priority: priority++, preferTailPreview: true });
+    }
     return list;
   }, [viewMode, transitions.inbox, transitions.interrupted, orderedRunning, displayedDone]);
 
-  const { registerCardElement } = useViewportHydration({
+  const { registerCardElement, deferredIds, forceLoadCard } = useViewportHydration({
     enabled: viewMode === 'live' && (visible.length > 0 || liveRaces.length > 0),
     leftRootRef: leftScrollRef,
     rightRootRef: rightScrollRef,
     candidates: hydrationCandidates,
     composerOwnerSessionId: composerOwner?.sessionId ?? null,
+  });
+
+  useCardGridFlip({
+    enabled: visible.length > 0 || liveRaces.length > 0,
+    leftScrollRef,
+    rightScrollRef,
+    viewMode,
+    ratioPreset,
+    inbox: transitions.inbox,
+    interrupted: transitions.interrupted,
+    running: orderedRunning,
+    done: displayedDone,
   });
 
   const registerCardElementRef = useRef(registerCardElement);
@@ -375,19 +397,33 @@ export default function MissionControl(): JSX.Element {
     Map<
       string,
       {
-        registerElement: (el: HTMLElement | null) => void;
+        registerElement: (el: HTMLElement | null, removedEl?: HTMLElement | null) => void;
         onLeaseAcquire: (source: 'pointer' | 'focus') => void;
         onLeaseRelease: (source: 'pointer' | 'focus') => void;
       }
     >
   >(new Map());
 
+  useEffect(() => {
+    for (const key of cardCallbacksRef.current.keys()) {
+      const sep = key.indexOf(':');
+      const sid = sep >= 0 ? key.slice(sep + 1) : key;
+      if (!liveSessionIds.has(sid)) {
+        cardCallbacksRef.current.delete(key);
+      }
+    }
+  }, [liveSessionIds]);
+
+  useEffect(() => () => {
+    cardCallbacksRef.current.clear();
+  }, []);
+
   const getCardCallbacks = useCallback((sessionId: string, pane: 'left' | 'right') => {
     const cacheKey = `${pane}:${sessionId}`;
     let entry = cardCallbacksRef.current.get(cacheKey);
     if (!entry) {
       entry = {
-        registerElement: (el) => registerCardElementRef.current(sessionId, pane, el),
+        registerElement: (el, removedEl) => registerCardElementRef.current(sessionId, pane, el, removedEl),
         onLeaseAcquire: (source) => acquireLeaseRef.current(sessionId, source),
         onLeaseRelease: (source) => releaseLeaseRef.current(sessionId, source),
       };
@@ -500,6 +536,9 @@ export default function MissionControl(): JSX.Element {
 
   const handleViewModeChange = useCallback((id: string): void => {
     if (id !== 'overview' && id !== 'live') return;
+    if (id !== viewModeRef.current) {
+      setViewSwapGen((n) => n + 1);
+    }
     setViewMode(id);
     try {
       localStorage.setItem(MC_VIEW_STORAGE_KEY, id);
@@ -640,6 +679,8 @@ export default function MissionControl(): JSX.Element {
   if (visible.length === 0 && liveRaces.length === 0) return <EmptyHero />;
 
   const ratioClasses = RATIO_FLEX_CLASSES[ratioPreset];
+  const viewSwapClass =
+    viewSwapGen > 0 ? (viewMode === 'live' ? 'mc-view-swap-live' : 'mc-view-swap-overview') : '';
   const renderLaneCard = (
     s: SessionMeta,
     column: 'inbox' | 'interrupted' | 'running' | 'done',
@@ -680,6 +721,9 @@ export default function MissionControl(): JSX.Element {
           onOpenQuickZoom={handleOpenQuickZoom}
           onNavigateToSession={navigateToSession}
           onSentSuccess={handleSentSuccess}
+          quickZoomActive={missionZoomSessionId === s.id}
+          hydrationDeferred={deferredIds.has(s.id)}
+          onForceLoad={forceLoadCard}
         />
       );
     }
@@ -696,6 +740,7 @@ export default function MissionControl(): JSX.Element {
         onLeaseAcquire={cb.onLeaseAcquire}
         onLeaseRelease={cb.onLeaseRelease}
         isHeld={column === 'running' && transitions.heldIds.has(s.id)}
+        quickZoomActive={missionZoomSessionId === s.id}
       />
     );
   };
@@ -789,11 +834,11 @@ export default function MissionControl(): JSX.Element {
           </div>
           <div ref={leftScrollRef} className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
             {transitions.inbox.length + transitions.interrupted.length + orderedRunning.length === 0 ? (
-              <div className="px-2 py-12 text-center text-[12px] text-ink-faint">
+              <div key={viewMode} className={`px-2 py-12 text-center text-[12px] text-ink-faint ${viewSwapClass}`.trim()}>
                 {t('mcColActiveEmpty')}
               </div>
             ) : (
-              <>
+              <div key={viewMode} className={`flex flex-col gap-2.5 ${viewSwapClass}`.trim()}>
                 {/* 待审批与待回答：独立网格，绝不与打断或运行中混在同一行 */}
                 {transitions.inbox.length > 0 && (
                   <div data-mc-inbox-grid className="mc-grid">
@@ -814,7 +859,7 @@ export default function MissionControl(): JSX.Element {
                     {orderedRunning.map((s) => renderLaneCard(s, 'running', false))}
                   </div>
                 )}
-              </>
+              </div>
             )}
           </div>
         </div>
@@ -859,10 +904,14 @@ export default function MissionControl(): JSX.Element {
           </div>
           <div ref={rightScrollRef} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
             {displayedDone.length === 0 ? (
-              <div className="px-2 py-12 text-center text-[12px] text-ink-faint">{t(unreadOnly ? 'mcEmptyDoneUnread' : 'mcEmptyDone')}</div>
+              <div key={viewMode} className={`px-2 py-12 text-center text-[12px] text-ink-faint ${viewSwapClass}`.trim()}>
+                {t(unreadOnly ? 'mcEmptyDoneUnread' : 'mcEmptyDone')}
+              </div>
             ) : (
-              <div data-mc-done-grid className="mc-grid">
-                {displayedDone.map((s, i) => renderLaneCard(s, 'done', i < DONE_HYDRATE_CAP))}
+              <div key={viewMode} className={viewSwapClass || undefined}>
+                <div data-mc-done-grid className="mc-grid">
+                  {displayedDone.map((s, i) => renderLaneCard(s, 'done', i < DONE_HYDRATE_CAP))}
+                </div>
               </div>
             )}
           </div>
@@ -1288,7 +1337,7 @@ function CronStrip({ visible, now }: { visible: Array<{ task: CronTask; next: nu
 
 /** 全局条带（赛马泳道 + cron）：只有在至少有一个条带需要渲染时才渲染外层容器，
  *  空态（无赛马且无临近/中断 cron）彻底返回 null，消除幽灵 pb-3（12px）占位。 */
-function GlobalStrips({ liveRaces }: { liveRaces: RaceViewModel[] }): JSX.Element | null {
+const GlobalStrips = memo(function GlobalStrips({ liveRaces }: { liveRaces: RaceViewModel[] }): JSX.Element | null {
   const { entries: interruptedEntries, triggerDismiss } = useInterruptedCronEntries();
   const { visible: imminentCron, now: cronNow } = useImminentCronTasks();
 
@@ -1305,7 +1354,7 @@ function GlobalStrips({ liveRaces }: { liveRaces: RaceViewModel[] }): JSX.Elemen
       {hasCron && <CronStrip visible={imminentCron} now={cronNow} />}
     </div>
   );
-}
+});
 
 // 只接已过滤的行：task 必 enabled 且 next 非空（CronStrip 的 visible 不变量）。
 function CronRow({

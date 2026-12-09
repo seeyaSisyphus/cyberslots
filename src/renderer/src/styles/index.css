@@ -2998,6 +2998,39 @@ input[type='number']::-webkit-inner-spin-button {
    仅动画 transform / opacity 与短暂的强调色边框/阴影微光，800ms 收敛后随状态清理。 */
 .mc-pane-container {
   container-type: inline-size;
+  transition: flex-grow 280ms var(--ease-spring);
+}
+
+.mc-view-swap-live {
+  animation: mc-view-swap-live 240ms var(--ease-spring) backwards;
+}
+
+.mc-view-swap-overview {
+  animation: mc-view-swap-overview 240ms var(--ease-spring) backwards;
+}
+
+@keyframes mc-view-swap-live {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 4px, 0) scale(0.99);
+  }
+
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes mc-view-swap-overview {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 4px, 0) scale(0.99);
+  }
+
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .mc-grid {
@@ -3020,64 +3053,70 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .mc-arrive-right {
-  animation: mc-arrive-right 800ms var(--ease-decelerate, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+  animation: mc-arrive-right 800ms var(--ease-spring) backwards;
 }
 
 .mc-arrive-left {
-  animation: mc-arrive-left 800ms var(--ease-decelerate, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+  animation: mc-arrive-left 800ms var(--ease-spring) backwards;
 }
 
 @keyframes mc-arrive-right {
   0% {
     opacity: 0;
-    transform: translate3d(-10px, -4px, 0);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    transform: translate3d(-36px, -6px, 0) scale(0.96);
+    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent),
-      0 6px 18px color-mix(in srgb, var(--accent) 14%, transparent);
+      0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent),
+      0 8px 24px color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
-  32% {
+  45% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    transform: translate3d(0, 0, 0) scale(1);
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent),
-      0 4px 14px color-mix(in srgb, var(--accent) 10%, transparent);
+      0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
+      0 4px 16px color-mix(in srgb, var(--accent) 12%, transparent);
   }
 
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes mc-arrive-left {
   0% {
     opacity: 0;
-    transform: translate3d(10px, -4px, 0);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    transform: translate3d(36px, -6px, 0) scale(0.96);
+    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent),
-      0 6px 18px color-mix(in srgb, var(--accent) 14%, transparent);
+      0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent),
+      0 8px 24px color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
-  32% {
+  45% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    transform: translate3d(0, 0, 0) scale(1);
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
     box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent),
-      0 4px 14px color-mix(in srgb, var(--accent) 10%, transparent);
+      0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
+      0 4px 16px color-mix(in srgb, var(--accent) 12%, transparent);
   }
 
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .mc-pane-container {
+    transition: none;
+  }
+
+  .mc-view-swap-live,
+  .mc-view-swap-overview,
   .mc-arrive-right,
   .mc-arrive-left {
     animation: none;

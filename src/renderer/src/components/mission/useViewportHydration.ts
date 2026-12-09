@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 
-import { useChatStore } from '../../store/chatStore';
+import { isHistoryPinned, useChatStore } from '../../store/chatStore';
+import {
+  estimateTailBytes,
+  requestLiveTail,
+  seedLiveTailFromMessages,
+  setProtectedLiveTailIds,
+  useLiveTailStore,
+} from '../../store/chatStoreLiveTail';
 
 export const LIVE_MAX_PINNED_CARDS = 16;
 export const LIVE_PIN_BUDGET_BYTES = 24 * 1024 * 1024;
 export const OFFSCREEN_UNPIN_GRACE_MS = 1200;
+/** 滚动静置防抖窗口（ms）：快速划过中间卡片时不发冷读盘 IPC，停稳后再加载当前视口卡片。 */
+export const SCROLL_SETTLE_MS = 140;
 const OBSERVER_ROOT_MARGIN = '100px 0px';
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 
 export type HydrationPane = 'left' | 'right';
 
@@ -14,6 +24,8 @@ export interface LiveHydrationCandidate {
   updatedAt: number;
   pane: HydrationPane;
   priority: number;
+  /** 静态卡片（done/interrupted）优先走轻量尾段预览，不占全量 pin 预算；缺省 false 走全量水合。 */
+  preferTailPreview?: boolean;
 }
 
 function interleaveByPane(
@@ -27,6 +39,14 @@ function interleaveByPane(
     if (i < right.length) out.push(right[i]!);
   }
   return out;
+}
+
+function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
 }
 
 function rankCandidates(
@@ -79,13 +99,17 @@ function rankCandidates(
  * useViewportHydration — 实况视图下的视口门控水合与驻留引用计数管理器。
  *
  * 设计要点：
- * - 按各自真实滚动容器（左区活跃台 / 右区成果流）建立 IntersectionObserver；
- * - 区分「当前真正在视口内（active）」与「离屏宽限保留（grace）」：在屏可见卡永远优先于
- *   离屏宽限卡，且左右双区交替排位，避免多列/大屏或单区卡片过多时饿死对侧滚动卡；
- * - 受 `LIVE_MAX_PINNED_CARDS` 与 `LIVE_PIN_BUDGET_BYTES`（经 `getResidentHistoryStats().pinnedBytes`）
- *   双重预算约束，不把未 pin 的可淘汰缓存算作可见卡的阻断额度；
- * - 离屏经 1200ms 宽限 + 代次令牌防抖动后释放 `unpinHistoryRef`；
- * - 每代 `(id, updatedAt)` 只做一次兜底 `hydrateSession`，并在 unmount 全量清 pin。
+ * - 按各自真实滚动容器（左区活跃台 / 右区成果流）建立 IntersectionObserver 与被动 scroll 静置防抖：
+ *   快速滚动扫过中间卡片时不发冷加载 IPC，停稳 140ms 后只拉取当前停驻视口内的卡片；
+ * - 两级水合分流：
+ *   1. 静态卡片（`done` / `interrupted`，`preferFullHydration: false`）在主进程提供 `sessionMessagesTail`
+ *      时走独立 `liveTailStore` 轻量尾段预览（只读最近 2 轮、并发上限 3、绝不占 `chatStore` pin 预算，
+ *      也不截断 `ui[id].messages`），彻底避免左栏单张大 running 卡把右栏全部饿死；
+ *   2. 活跃流式卡片（`running` / `inbox` / `composerOwner`）或无尾段接口的环境走全量 `hydrateSession`
+ *      + `pinHistoryRef` 预算约束（`LIVE_MAX_PINNED_CARDS` / `LIVE_PIN_BUDGET_BYTES`）；
+ *      若活跃卡超字节预算被暂拦，有尾段接口时平滑降级展示 2 轮尾段，无尾段接口时记入 `deferredIds`
+ *      交由卡面展示诚实提示与手动加载按钮，不再假装「加载中…」死等；
+ * - 离屏经 1200ms 宽限 + 代次令牌防抖动后释放 `unpinHistoryRef`，并在 unmount 全量清 pin。
  */
 export function useViewportHydration(opts: {
   enabled: boolean;
@@ -101,22 +125,36 @@ export function useViewportHydration(opts: {
     removedEl?: HTMLElement | null,
   ) => void;
   visibleIds: ReadonlySet<string>;
+  /** 因全量预算暂缓且无法降级尾段预览的可见卡集合（卡面展示诚实状态 + 手动加载）。 */
+  deferredIds: ReadonlySet<string>;
+  /** 手动触发/重试单张卡片加载（覆盖预算暂缓或错误态）。 */
+  forceLoadCard: (sessionId: string) => void;
 } {
   const { enabled, leftRootRef, rightRootRef, candidates, composerOwnerSessionId } = opts;
   const elementsRef = useRef<Map<string, { pane: HydrationPane; el: HTMLElement }>>(new Map());
   const activeVisibleSetRef = useRef<Set<string>>(new Set());
   const graceVisibleSetRef = useRef<Set<string>>(new Set());
   const [visibleVersion, setVisibleVersion] = useState(0);
+  const tailInvalidationSeq = useLiveTailStore((s) => s.invalidationSeq);
+  const [deferredIds, setDeferredIds] = useState<ReadonlySet<string>>(EMPTY_ID_SET);
 
   const pinnedSetRef = useRef<Set<string>>(new Set());
+  const manualFullHydrateSetRef = useRef<Set<string>>(new Set());
   const offscreenTimersRef = useRef<Map<string, { timer: ReturnType<typeof setTimeout>; gen: number }>>(new Map());
   const genRef = useRef<Map<string, number>>(new Map());
   const hydratedGenRef = useRef<Map<string, string>>(new Map());
+  const isScrollingRef = useRef(false);
+  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const candidatesRef = useRef(candidates);
+  candidatesRef.current = candidates;
+  const composerOwnerRef = useRef(composerOwnerSessionId);
+  composerOwnerRef.current = composerOwnerSessionId;
   const observersRef = useRef<{
     left?: IntersectionObserver;
     right?: IntersectionObserver;
     leftRoot?: HTMLElement | null;
     rightRoot?: HTMLElement | null;
+    cleanupScroll?: () => void;
   }>({});
 
   const bumpGen = useCallback((id: string): number => {
@@ -130,6 +168,14 @@ export function useViewportHydration(opts: {
     if (!entry) return;
     clearTimeout(entry.timer);
     offscreenTimersRef.current.delete(id);
+  }, []);
+
+  const clearScrollSettle = useCallback((): void => {
+    if (scrollSettleTimerRef.current !== undefined) {
+      clearTimeout(scrollSettleTimerRef.current);
+      scrollSettleTimerRef.current = undefined;
+    }
+    isScrollingRef.current = false;
   }, []);
 
   const setPinned = useCallback((id: string, pin: boolean): boolean => {
@@ -149,12 +195,14 @@ export function useViewportHydration(opts: {
     return false;
   }, []);
 
-  // 初始化与重建 IntersectionObserver（当启用开关或两个滚动容器就绪/重挂时）。
+  // 初始化与重建 IntersectionObserver + 被动 scroll 静置监听。
   useEffect(() => {
     if (!enabled) {
+      observersRef.current.cleanupScroll?.();
       observersRef.current.left?.disconnect();
       observersRef.current.right?.disconnect();
       observersRef.current = {};
+      clearScrollSettle();
       for (const entry of offscreenTimersRef.current.values()) {
         clearTimeout(entry.timer);
       }
@@ -189,8 +237,37 @@ export function useViewportHydration(opts: {
     if (prev.left && prev.right && prev.leftRoot === leftRoot && prev.rightRoot === rightRoot) {
       return;
     }
+    prev.cleanupScroll?.();
     prev.left?.disconnect();
     prev.right?.disconnect();
+    clearScrollSettle();
+
+    const onPaneScroll = (): void => {
+      isScrollingRef.current = true;
+      if (scrollSettleTimerRef.current !== undefined) {
+        clearTimeout(scrollSettleTimerRef.current);
+      }
+      scrollSettleTimerRef.current = setTimeout(() => {
+        scrollSettleTimerRef.current = undefined;
+        isScrollingRef.current = false;
+        setVisibleVersion((v) => v + 1);
+      }, SCROLL_SETTLE_MS);
+    };
+
+    const scrollRoots: HTMLElement[] = [];
+    if (leftRoot) {
+      leftRoot.addEventListener('scroll', onPaneScroll, { passive: true });
+      scrollRoots.push(leftRoot);
+    }
+    if (rightRoot && rightRoot !== leftRoot) {
+      rightRoot.addEventListener('scroll', onPaneScroll, { passive: true });
+      scrollRoots.push(rightRoot);
+    }
+    const cleanupScroll = (): void => {
+      for (const root of scrollRoots) {
+        root.removeEventListener('scroll', onPaneScroll);
+      }
+    };
 
     const handleEntries: IntersectionObserverCallback = (entries) => {
       let changed = false;
@@ -218,7 +295,7 @@ export function useViewportHydration(opts: {
             const timer = setTimeout(() => {
               offscreenTimersRef.current.delete(sid);
               if ((genRef.current.get(sid) ?? 0) !== token) return;
-              if (graceVisibleSetRef.current.delete(sid)) {
+              if (graceVisibleSetRef.current.delete(sid) && !isScrollingRef.current) {
                 setVisibleVersion((v) => v + 1);
               }
             }, OFFSCREEN_UNPIN_GRACE_MS);
@@ -226,7 +303,8 @@ export function useViewportHydration(opts: {
           }
         }
       }
-      if (changed) setVisibleVersion((v) => v + 1);
+      // 正在滚动时只更新 ref 可见集，待 scrollSettle 停稳后一次性触发水合，避免沿途卡片风暴。
+      if (changed && !isScrollingRef.current) setVisibleVersion((v) => v + 1);
     };
 
     const makeObserver = (root: HTMLElement | null): IntersectionObserver =>
@@ -238,88 +316,144 @@ export function useViewportHydration(opts: {
 
     const leftObs = makeObserver(leftRoot);
     const rightObs = makeObserver(rightRoot);
-    observersRef.current = { left: leftObs, right: rightObs, leftRoot, rightRoot };
+    observersRef.current = { left: leftObs, right: rightObs, leftRoot, rightRoot, cleanupScroll };
 
     for (const rec of elementsRef.current.values()) {
       const targetObs = rec.pane === 'left' ? leftObs : rightObs;
       targetObs.observe(rec.el);
     }
-  }, [enabled, candidates, leftRootRef, rightRootRef, clearOffscreenTimer, bumpGen]);
+  }, [enabled, candidates, leftRootRef, rightRootRef, clearOffscreenTimer, clearScrollSettle, bumpGen]);
 
-  // 协调 pin 集合、预算帽与懒水合。
+  // 协调两级水合：活跃/全量卡走 pin + 预算帽，静态卡走轻量尾段队列（永不被对侧大卡饿死）。
   useEffect(() => {
     if (!enabled) {
       for (const id of [...pinnedSetRef.current]) {
         setPinned(id, false);
       }
+      manualFullHydrateSetRef.current.clear();
       for (const id of [...offscreenTimersRef.current.keys()]) {
         clearOffscreenTimer(id);
       }
+      setProtectedLiveTailIds(EMPTY_ID_SET);
+      setDeferredIds((prev) => (prev.size === 0 ? prev : EMPTY_ID_SET));
       return;
     }
 
     const ioUnavailable = typeof IntersectionObserver === 'undefined';
-    const { ordered, candidateMap } = rankCandidates(
-      candidates,
+    const hasTailBridge =
+      typeof window !== 'undefined' && typeof window.cyberslots?.sessionMessagesTail === 'function';
+    const allCandidateMap = new Map<string, LiveHydrationCandidate>();
+    for (const cand of candidates) {
+      allCandidateMap.set(cand.id, cand);
+    }
+
+    // 先清掉已离开展示集的过时可见标记与定时器。
+    for (const id of [...activeVisibleSetRef.current]) {
+      if (!allCandidateMap.has(id)) {
+        activeVisibleSetRef.current.delete(id);
+        clearOffscreenTimer(id);
+      }
+    }
+    for (const id of [...graceVisibleSetRef.current]) {
+      if (!allCandidateMap.has(id)) {
+        graceVisibleSetRef.current.delete(id);
+        clearOffscreenTimer(id);
+      }
+    }
+    for (const id of [...manualFullHydrateSetRef.current]) {
+      if (!allCandidateMap.has(id)) {
+        manualFullHydrateSetRef.current.delete(id);
+      }
+    }
+
+    // 滚动进行中不发起新的冷读盘/水合请求（静置定时器会在 <=140ms 后触发唯一一次收敛）。
+    if (isScrollingRef.current) {
+      for (const id of [...pinnedSetRef.current]) {
+        if (!allCandidateMap.has(id)) {
+          setPinned(id, false);
+        }
+      }
+      return;
+    }
+
+    const fullCandidates: LiveHydrationCandidate[] = [];
+    const tailCandidates: LiveHydrationCandidate[] = [];
+    for (const cand of candidates) {
+      const useTailPreview =
+        hasTailBridge &&
+        cand.preferTailPreview === true &&
+        cand.id !== composerOwnerSessionId &&
+        !manualFullHydrateSetRef.current.has(cand.id);
+      if (useTailPreview) tailCandidates.push(cand);
+      else fullCandidates.push(cand);
+    }
+
+    const { ordered: orderedFull, candidateMap: fullCandidateMap } = rankCandidates(
+      fullCandidates,
       composerOwnerSessionId,
       activeVisibleSetRef.current,
       graceVisibleSetRef.current,
       ioUnavailable,
     );
 
-    // 先解除已离开列表或彻底离屏（既不在 active 也不在 grace）的旧 pin，
-    // 并顺便清掉已离开 candidates 的过时可见标记，防止占住集合。
-    for (const id of [...activeVisibleSetRef.current]) {
-      if (!candidateMap.has(id)) {
-        activeVisibleSetRef.current.delete(id);
-        clearOffscreenTimer(id);
-      }
-    }
-    for (const id of [...graceVisibleSetRef.current]) {
-      if (!candidateMap.has(id)) {
-        graceVisibleSetRef.current.delete(id);
-        clearOffscreenTimer(id);
-      }
-    }
+    // 解除已离开全量候选集或彻底离屏的旧 pin。
     for (const id of [...pinnedSetRef.current]) {
       const stillVisible =
         ioUnavailable ||
         id === composerOwnerSessionId ||
         activeVisibleSetRef.current.has(id) ||
         graceVisibleSetRef.current.has(id);
-      if (!candidateMap.has(id) || !stillVisible) {
+      if (!fullCandidateMap.has(id) || !stillVisible) {
         setPinned(id, false);
       }
     }
 
-    const selectTargetPins = (): { targetPins: Set<string>; skippedActiveForBytes: boolean } => {
+    const selectTargetPins = (): {
+      targetPins: Set<string>;
+      skippedActiveIds: string[];
+      skippedActiveForBytes: boolean;
+    } => {
       const targetPins = new Set<string>();
+      const skippedActiveIds: string[] = [];
       const stateSnapshot = useChatStore.getState();
       const stats = stateSnapshot.getResidentHistoryStats();
       // 只按已 pin 驻留集计预算，避免概览页/其他闲置会话残留的 evictableBytes 阻断当前实况视口水合。
       let projectedBytes = stats.pinnedBytes;
       let skippedActiveForBytes = false;
 
-      for (const { cand, isGrace } of ordered) {
-        if (targetPins.size >= LIVE_MAX_PINNED_CARDS) break;
-        const alreadyResident = pinnedSetRef.current.has(cand.id) || stateSnapshot.ui[cand.id]?.hydrated;
+      for (const { cand, isGrace } of orderedFull) {
+        const alreadyHydrated = stateSnapshot.ui[cand.id]?.hydrated === true;
+        const isManual = manualFullHydrateSetRef.current.has(cand.id);
+        if (!isManual && targetPins.size >= LIVE_MAX_PINNED_CARDS) {
+          if (!isGrace) skippedActiveIds.push(cand.id);
+          continue;
+        }
+        const alreadyResident = pinnedSetRef.current.has(cand.id) || alreadyHydrated;
         if (isGrace && projectedBytes > LIVE_PIN_BUDGET_BYTES) {
           continue;
         }
-        if (!alreadyResident && projectedBytes > LIVE_PIN_BUDGET_BYTES && targetPins.size > 0) {
-          if (!isGrace) skippedActiveForBytes = true;
+        if (!alreadyResident && !isManual && projectedBytes > LIVE_PIN_BUDGET_BYTES && targetPins.size > 0) {
+          if (!isGrace) {
+            skippedActiveForBytes = true;
+            skippedActiveIds.push(cand.id);
+          }
           continue;
         }
         targetPins.add(cand.id);
-        if (!pinnedSetRef.current.has(cand.id)) {
-          // 新加入水合的卡保守计 0.5MB 增量预留，防止单帧同时放行太多未评估大历史。
-          projectedBytes += 512 * 1024;
+        if (!pinnedSetRef.current.has(cand.id) && !isHistoryPinned(cand.id)) {
+          if (alreadyHydrated) {
+            const uiMessages = stateSnapshot.ui[cand.id]?.messages;
+            projectedBytes += uiMessages && uiMessages.length > 0 ? estimateTailBytes(uiMessages) : 512 * 1024;
+          } else {
+            // 新加入水合的卡保守计 0.5MB 增量预留，防止单帧同时放行太多未评估大历史。
+            projectedBytes += 512 * 1024;
+          }
         }
       }
-      return { targetPins, skippedActiveForBytes };
+      return { targetPins, skippedActiveIds, skippedActiveForBytes };
     };
 
-    let { targetPins, skippedActiveForBytes } = selectTargetPins();
+    let { targetPins, skippedActiveIds, skippedActiveForBytes } = selectTargetPins();
 
     // 1. 取消超额或已被在屏卡挤出的 pin；若腾出了已 pin 字节，为被字节帽暂拦的在屏卡立即复算一次。
     let unpinnedAny = false;
@@ -329,14 +463,14 @@ export function useViewportHydration(opts: {
       }
     }
     if (unpinnedAny && skippedActiveForBytes) {
-      ({ targetPins } = selectTargetPins());
+      ({ targetPins, skippedActiveIds } = selectTargetPins());
     }
 
-    // 2. 再钉住目标集合并按需触发每代一次的 hydrateSession。
+    // 2. 钉住目标全量集合并按需触发每代一次的 hydrateSession。
     const state = useChatStore.getState();
     for (const id of targetPins) {
       setPinned(id, true);
-      const cand = candidateMap.get(id);
+      const cand = fullCandidateMap.get(id);
       if (!cand) continue;
       const genKey = `${cand.id}:${cand.updatedAt}`;
       const isHydrated = state.ui[id]?.hydrated === true;
@@ -345,14 +479,75 @@ export function useViewportHydration(opts: {
         state.hydrateSession(id);
       }
     }
-  }, [enabled, candidates, composerOwnerSessionId, visibleVersion, setPinned, clearOffscreenTimer]);
 
-  // 组件卸载时彻底归零引用计数、Observer 与定时器。
+    // 3. 轻量尾段预览通道：覆盖全部静态卡 + 超预算降级的活跃卡，永不被对侧大卡 24 MiB 预算锁死。
+    if (hasTailBridge) {
+      const protectedTail = new Set<string>();
+      const leftTailActive: LiveHydrationCandidate[] = [];
+      const rightTailActive: LiveHydrationCandidate[] = [];
+
+      const pushTailCand = (cand: LiveHydrationCandidate, forceActive: boolean): void => {
+        const isActive = forceActive || ioUnavailable || activeVisibleSetRef.current.has(cand.id);
+        const isGrace = graceVisibleSetRef.current.has(cand.id);
+        if (isActive || isGrace) {
+          protectedTail.add(cand.id);
+        }
+        if (isActive) {
+          if (cand.pane === 'left') leftTailActive.push(cand);
+          else rightTailActive.push(cand);
+        }
+      };
+
+      for (const cand of tailCandidates) {
+        pushTailCand(cand, false);
+      }
+      for (const skippedId of skippedActiveIds) {
+        const cand = fullCandidateMap.get(skippedId);
+        if (cand) pushTailCand(cand, true);
+      }
+
+      leftTailActive.sort((a, b) => a.priority - b.priority);
+      rightTailActive.sort((a, b) => a.priority - b.priority);
+      const orderedTail = interleaveByPane(leftTailActive, rightTailActive);
+
+      setProtectedLiveTailIds(protectedTail);
+      for (let i = 0; i < orderedTail.length; i += 1) {
+        const cand = orderedTail[i]!;
+        const ui = state.ui[cand.id];
+        if (ui?.hydrated) {
+          // 已在内存中的完整历史直接同步切出 2 轮尾段（零 IPC），后续原历史被 LRU 回收也不闪回加载中。
+          seedLiveTailFromMessages(cand.id, ui.messages, cand.updatedAt, 2);
+          continue;
+        }
+        requestLiveTail({
+          sessionId: cand.id,
+          updatedAt: cand.updatedAt,
+          maxTurns: 2,
+          priority: i,
+          force: false,
+          isWanted: () =>
+            ioUnavailable ||
+            activeVisibleSetRef.current.has(cand.id) ||
+            cand.id === composerOwnerRef.current,
+        });
+      }
+      setDeferredIds((prev) => (prev.size === 0 ? prev : EMPTY_ID_SET));
+    } else {
+      setProtectedLiveTailIds(EMPTY_ID_SET);
+      const nextDeferred: ReadonlySet<string> =
+        skippedActiveIds.length > 0 ? new Set(skippedActiveIds) : EMPTY_ID_SET;
+      setDeferredIds((prev) => (sameIdSet(prev, nextDeferred) ? prev : nextDeferred));
+    }
+  }, [enabled, candidates, composerOwnerSessionId, visibleVersion, tailInvalidationSeq, setPinned, clearOffscreenTimer]);
+
+  // 组件卸载时彻底归零引用计数、Observer、scroll 监听与定时器。
   useEffect(() => {
     return () => {
+      observersRef.current.cleanupScroll?.();
       observersRef.current.left?.disconnect();
       observersRef.current.right?.disconnect();
       observersRef.current = {};
+      clearScrollSettle();
       for (const entry of offscreenTimersRef.current.values()) {
         clearTimeout(entry.timer);
       }
@@ -362,11 +557,48 @@ export function useViewportHydration(opts: {
         store.unpinHistory(id);
       }
       pinnedSetRef.current.clear();
+      manualFullHydrateSetRef.current.clear();
       hydratedGenRef.current.clear();
       activeVisibleSetRef.current.clear();
       graceVisibleSetRef.current.clear();
+      setProtectedLiveTailIds(EMPTY_ID_SET);
     };
-  }, []);
+  }, [clearScrollSettle]);
+
+  const forceLoadCard = useCallback(
+    (sessionId: string): void => {
+      const cand = candidatesRef.current.find((c) => c.id === sessionId);
+      const updatedAt = cand?.updatedAt ?? 0;
+      const store = useChatStore.getState();
+      const hasTailBridge =
+        typeof window !== 'undefined' && typeof window.cyberslots?.sessionMessagesTail === 'function';
+      const hasFullHydrateError = Boolean(store.ui[sessionId]?.hydrateError);
+
+      if (hasTailBridge && !hasFullHydrateError && (cand?.preferTailPreview === true || sessionId !== composerOwnerRef.current)) {
+        requestLiveTail({
+          sessionId,
+          updatedAt,
+          maxTurns: 2,
+          priority: -1,
+          force: true,
+        });
+        return;
+      }
+
+      manualFullHydrateSetRef.current.add(sessionId);
+      setPinned(sessionId, true);
+      hydratedGenRef.current.set(sessionId, `${sessionId}:${updatedAt}`);
+      store.hydrateSession(sessionId, { force: true });
+      setVisibleVersion((v) => v + 1);
+      setDeferredIds((prev) => {
+        if (!prev.has(sessionId)) return prev;
+        const next = new Set(prev);
+        next.delete(sessionId);
+        return next;
+      });
+    },
+    [setPinned],
+  );
 
   const registerCardElement = useCallback(
     (
@@ -407,5 +639,5 @@ export function useViewportHydration(opts: {
     () => new Set([...activeVisibleSetRef.current, ...graceVisibleSetRef.current]),
     [visibleVersion],
   );
-  return { registerCardElement, visibleIds };
+  return { registerCardElement, visibleIds, deferredIds, forceLoadCard };
 }

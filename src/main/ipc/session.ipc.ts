@@ -101,6 +101,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     apps.sessionLifecycle.delete(sessionId, opts),
   );
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessagesForDesktop(sessionId));
+  handle(IPC.sessionMessagesTail, (_e, sessionId: string, maxTurns?: number) =>
+    sessions.getRecentTurnsForDesktop(sessionId, maxTurns),
+  );
   handle(IPC.sessionMessageTranscript, (_e, sessionId: string, messageId: string) =>
     sessions.readMessageTranscript(sessionId, messageId),
   );
