@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { TopRails } from './Composer';
-import { RAIL_RIGHT_SLOT_PX } from './railLayout';
+import { RAIL_LEAD_SLOT, RAIL_RIGHT_SLOT_PX } from './railLayout';
 import { spacePx } from '../test-utils/spacing';
 
 const SID = 's-desktop-queue-align';
@@ -137,5 +137,43 @@ describe('桌面 QueuePanel 左右 12px 对称与行条同轴', () => {
     expect(editBtn.className).toContain('h-5');
     const steerBtn = queueRow.querySelector('button[aria-label^="引导"]') as HTMLElement;
     expect(steerBtn.className).toContain('h-5');
+  });
+
+  it('队列项行首图标与头部行首图标同槽同尺寸（中心线 = 12 + 16/2 = 20px）', async () => {
+    const host = await mount();
+
+    const headerRow = host.querySelector('[data-rail-header]') as HTMLElement;
+    const headerLead = headerRow.querySelector('[data-rail-lead]') as HTMLElement;
+    const queueRow = host.querySelector('.queue-row-in') as HTMLElement;
+    const rowLead = queueRow.firstElementChild as HTMLElement;
+    expect(headerLead, '头部行首图标槽存在').toBeTruthy();
+    expect(rowLead.getAttribute('data-rail-lead'), '队列行首图标槽是行壳第一个子节点').not.toBeNull();
+
+    // ① 同一套 16px 定宽定高居中槽：槽宽或居中方式一漂移，图标的分数偏移
+    //    （13px 图标在 16px 槽内 = 1.5px）就会被设备像素吸附到不同侧，
+    //    行间中心线出现 0.5~1px 锯齿（用户 2026-12-09 实拍报障的那一类错位）。
+    for (const cls of RAIL_LEAD_SLOT.split(/\s+/)) {
+      expect(headerLead.className.split(/\s+/), `头部图标槽缺 ${cls}`).toContain(cls);
+      expect(rowLead.className.split(/\s+/), `队列图标槽缺 ${cls}`).toContain(cls);
+    }
+
+    // ② 图标同尺寸同 viewBox：12px / 13px / 14px 混用会得到不同的槽内偏移，
+    //    同样吸附到不同侧 —— 行条图标的「同一尺寸」是中心线对齐的充要条件。
+    const headerIcon = headerLead.querySelector('svg') as SVGElement;
+    const rowIcon = rowLead.querySelector('svg') as SVGElement;
+    for (const [name, icon] of [
+      ['头部', headerIcon],
+      ['队列项', rowIcon],
+    ] as const) {
+      expect(icon, `${name}图标存在`).toBeTruthy();
+      expect(icon.getAttribute('width'), `${name}图标宽`).toBe('13');
+      expect(icon.getAttribute('height'), `${name}图标高`).toBe('13');
+      expect(icon.getAttribute('viewBox'), `${name}图标 viewBox`).toBe('0 0 24 24');
+    }
+
+    // ③ 行壳左内边距 + 行 gap 与头部行逐值相同 → 两个 16px 槽的中心线同在
+    //    12 + 16/2 = 20px（左缘 12 起、槽中心 20、正文 36 三轴贯通）。
+    expect(spacePx(queueRow.className, 'pl'), '队列行左内边距').toBe(spacePx(headerRow.className, 'pl'));
+    expect(spacePx(queueRow.className, 'gap'), '队列行 gap').toBe(spacePx(headerRow.className, 'gap'));
   });
 });
