@@ -1,0 +1,29 @@
+{
+  "description": "codex resume: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "0.175.0",
+  "protocolGen": "codex.appserver.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-12-09T15:54:06.624Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "codex.appServer",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "phases": [
+    {
+      "phase": 1,
+      "frames": 44
+    },
+    {
+      "phase": 2,
+      "frames": 110
+    }
+  ],
+  "modelId": "wb/g:deepseek-flash"
+}

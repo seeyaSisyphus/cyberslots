@@ -1,5 +1,19 @@
 # 4.12 引擎层
 
+## codex `0.175.0` 观察期 → 正式转正：复用同一候选零重录 · 13 场景结构零差异 · live 基线仅 `basic-turn` 事件序位移（2026-12-10，引擎认证状态收口）
+
+**背景与判据**：用户要求把 codex `0.175.0` 从观察期转正。判据为**认证状态收口（非 bug）** —— 观察期晋级（提交 `057a1c2b4`）已把 13 场景 probe 证据、`approval` 结构差异与 staging 审阅记录落账，本轮只做「零事故后转正」这一状态跃迁：不改适配器、不改方言目录、不重录 wire、不手改 live。转正前先跑 dry-run 确认零结构差异、语义评估 PASS、无阻断项，再用唯一写口 `--promote --graduate --write` 落盘。
+
+- **① 复用同一候选、零额外 CLI 录制** —— `engine-doctor --engine codex --from <观察期候选目录> --out .dev/engine-doctor/codex-graduate-0.175.0 --promote --graduate --write`：13 场景全部「复用 `--from` 已录制证据（零额外 CLI 录制）」，`approval` 另复录第 2 次做同版本方差（run1 vs run2 结构 0）；结论「全部场景录制成功；无结构差异」，帧普查新增帧类型无、未分类帧（阻断晋级）无；覆盖 `covered=81 / extra=48 / legacy=1 / n/a=6 / notRecordable=1 / blocked=0 / drift=5 / missing=0`。
+- **② 语义评估 PASS（候选根只读纪律）** —— 语义层用 `CS_SNAPSHOT=eval` 驱动（不写盘、不做 expected 逐字节比对）；候选根 refresh 被 `test/snapshot/replay.ts` 的 `assertRecordAllowed` 拒绝，基线 expected 未重算；13 场景 `drive=ok` / 结构 0 / 判定 CLEAN。
+- **③ staging expected 复核（CLEAN=12 / SEMANTIC_CHANGED=1）** —— 唯一变化是 `basic-turn` 的 21 处事件序位移（`eventTypes[2]` 由 `models.update` 变 `system.notice`，即 `system.notice` 与 `models.update` / `modes.update` 的相对顺序，契约 598 非不变量），无字段增删；live 基线只有 `test/snapshots/codex/basic-turn/expected.json` 变动，其余 12 场景 expected 为 CLEAN。
+- **④ 单写口原子写入** —— 台账 `scripts/engine-certification-ledger.json` 新增 codex@`0.175.0`：`evidenceStatus=live` + `certificationState=certified`、`anomalies=[]`、`engineVersionSource=probe`、`recordedAt=2026-12-09T23:27:09.920Z`、`evidenceSha256=b0f7104ef74f31a67a5ba249540aef870f9076740c459bc7cb7f612ddd4f8aa3`；原观察期条目降为 `superseded`（`certificationState=probation`，两条 accepted 审阅记录原样保留），条目总数 63。认证清单 `src/shared/engineCertification.ts` 改为 `ENGINE_CERTIFIED_VERSIONS.codex = ['0.175.0']`，`ENGINE_PROBATION_VERSIONS` 移除 codex。
+- **⑤ 归档与兼容记账** —— 13 场景三件套（39 个文件）归档到 `test/snapshots/_archive/codex/0.175.0/`，live 保留 17 个目录（`capability-probe` / `question-free-text` / `skill-prompt` / `steer-ack` 四个辅助探针不进认证集、不归档）。`rollbackCompatible=true`（归档回放 `0.172.0` / `0.173.0` / `0.174.0` / `0.175.0` → true）；`0.167.0` / `0.169.0` 全红、`0.171.0` 仅 `subagent` 红 ⇒ `wireCompatible=false` 如实记账（旧归档不能全部被当前适配器回放，不代表当前版本不可运行）。
+- **⑥ 能力证据对账（`subagent.stats`）** —— `proven=0 / unproven=1 / deferred=2 / contradiction=0 / regressions=0 / sideChannelErrors=0 / baselineErrors=0`，无任何晋级闸阻断项。
+- **⑦ 验证与下一步** —— 定向 `npx vitest run test/engineCertification.snapshots.test.ts` **25 例全绿**、`test/snapshot/codex.appServer.replay.test.ts` + `test/snapshot/replayRoot.test.ts` **38 例全绿**；`node scripts/engine-doctor.mjs --status` 报 codex `T1 | 0.175.0 | probe | CERTIFIED | CLEAN (eval=PASS)`，下一步建议已变为 `node scripts/run-gates.mjs engine-upgrade --engine codex`；`node scripts/check-engine-literals.mjs` OK（存量 0 处 / 0 个文件，无上涨）。本轮未跑聚合 `engine-upgrade` 门禁，按契约 417 **未跑全量**。**待用户实测**：设置 › 引擎显示 codex `0.175.0` 且已转正（无「未认证」阻断徽标）；普通回合、命令 / 文件审批、提问卡（含跳过）、Plan、`/compact`、resume、子代理与回合中 steer 行为正常，侧栏齿轮无黄点、设置诊断卡无新增 `ProtocolIssue`。
+
+> 行为口诀：**「转正复用同一候选：不重录、不手改 live、不动归档 wire；结构零差异 + 语义 PASS + 无阻断项，才把版本从观察期搬进认证清单」**。
+
 ## codex `0.174.0` → `0.175.0` 对接与观察期晋级：协议面零适配（Class B）· 新增 `thread/sample/textDelta` 登记 ignored · 13 场景 probe 取证（2026-12-10，引擎版本跃迁与认证状态收口）
 
 **背景与判据**：用户要求把 codex 升级「都处理好推进到底」。现场 `codex-cli 0.175.0` 已装，认证清单与 live 台账原停在 `0.174.0`（`CERTIFIED`）。按 engine-upgrade 执行「上游协议产物对比 → 13 场景真机录制与同版本方差 → 真实适配器回放 → staging expected 审阅 → 单写口观察期晋级」。
