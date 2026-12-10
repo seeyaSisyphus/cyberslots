@@ -101,7 +101,7 @@ beforeEach(() => {
 afterEach(() => {
   forkSpy?.mockRestore();
   forkSpy = undefined;
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: string }> = {}): SessionManager {
