@@ -354,7 +354,7 @@ function SessionCard({
 
       {/* 操作行：右上角悬浮胶囊，hover 时平滑淡入置换，平时不占卡片高度 */}
       <div
-        className={`absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 shadow-sm backdrop-blur-sm transition-opacity duration-150 ${
+        className={`absolute right-2.5 top-2.5 z-10 flex items-center gap-1 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 shadow-sm backdrop-blur-sm transition-opacity duration-150 ${
           steerOpen
             ? 'opacity-100'
             : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'

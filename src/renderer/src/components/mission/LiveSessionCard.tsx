@@ -44,6 +44,10 @@ import { useSessionCardModel, type MissionCardColumn } from './useSessionCardMod
 import { useCardLeaseHandlers } from './useCardLeaseHandlers';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
+const CAPSULE_BTN_BASE =
+  'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition active:scale-90 disabled:pointer-events-none';
+const CAPSULE_BTN_DEFAULT = `${CAPSULE_BTN_BASE} hover:bg-bg-hover hover:text-ink disabled:opacity-50`;
+const CAPSULE_BTN_DANGER = `${CAPSULE_BTN_BASE} hover:bg-err/15 hover:text-err disabled:opacity-40`;
 
 export interface LiveSessionCardProps {
   meta: SessionMeta;
@@ -348,12 +352,13 @@ function LiveSessionCardInner({
 
       {/* 操作行：右上角悬浮胶囊（与概览卡同位），hover/focus-within 时平滑淡入置换头行状态 */}
       <div
-        className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+        className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-1 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
         onClick={(e) => e.stopPropagation()}
       >
         {model.canMarkRead && (
           <IconButton
-            size="sm"
+            bare
+            className={CAPSULE_BTN_DEFAULT}
             label={t('mcMarkRead')}
             onClick={(e) => {
               e.stopPropagation();
@@ -364,19 +369,20 @@ function LiveSessionCardInner({
           </IconButton>
         )}
         <IconButton
-          size="sm"
+          bare
+          className={CAPSULE_BTN_DEFAULT}
           label={t('mcQuickZoomOpen')}
           onClick={(e) => {
             e.stopPropagation();
             handleOpenZoom();
           }}
         >
-          <Maximize2 size={12} />
+          <Maximize2 size={13} />
         </IconButton>
         {model.live && (
           <IconButton
-            size="sm"
-            tone="danger"
+            bare
+            className={CAPSULE_BTN_DANGER}
             label={model.cancelling ? t('stopping') : t('mcStop')}
             disabled={model.cancelling}
             busy={model.cancelling}
@@ -390,7 +396,8 @@ function LiveSessionCardInner({
           </IconButton>
         )}
         <IconButton
-          size="sm"
+          bare
+          className={CAPSULE_BTN_DEFAULT}
           label={t('mcViewFullChat')}
           onClick={(e) => {
             e.stopPropagation();

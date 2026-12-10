@@ -86,9 +86,14 @@ describe('SessionCard 追加指令空间利用率与悬浮胶囊交互契约', (
     expect(card).not.toBeNull();
     expect(card?.className).toContain('relative');
 
-    // 右上角有绝对定位的悬浮胶囊
+    // 右上角有绝对定位的悬浮胶囊，采用 gap-1 间距与 24px 按钮防误触
     const capsule = card?.querySelector('.absolute.right-2\\.5.top-2\\.5');
     expect(capsule).not.toBeNull();
+    expect(capsule?.className).toContain('gap-1');
+    for (const btn of Array.from(capsule!.querySelectorAll('button'))) {
+      expect(btn.className).toContain('h-6');
+      expect(btn.className).toContain('w-6');
+    }
 
     // 默认没有输入框
     expect(container.querySelector('input')).toBeNull();
