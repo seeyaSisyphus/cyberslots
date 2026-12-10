@@ -2126,7 +2126,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -2162,6 +2162,57 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "codex",
+      "version": "0.175.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "6ff2a06c4a1914d3199ec10220a5bd2b6a417b5ff79922e4d0cadd9007d821f0",
+      "recordedAt": "2026-12-09T23:27:09.920Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: approval 场景 in:proc:item/started 与 in:proc:item/completed 的 $.params.item.processId 由 null 变为 null|string、$.params.item.aggregatedOutput 由 null 变为 null|string，并新增 $.params.item.commandActions[].name 与 $.params.item.commandActions[].path：本轮该场景多录到一条 read 动作的 commandExecution（聚合输出非空），上游 rust-v0.174.0..rust-v0.175.0 的 ThreadItem.ts 与 CommandAction.ts 零 diff，属运行时取值差异而非协议变更；方差已测（run1 vs run2 结构 0），适配器不消费这些新增键，卡片外观无变化。 (approval:6)",
+        "accepted-review: 已逐场景核对 staging 重算 expected.json 与用户可见外观：approval 多一条 tool.upsert（本轮多一次 commandExecution，结构差异另见 --accept-structural-change）；basic-turn、edit、plan、question-multi、shell-error 的 eventTypes 位移来自 system.notice 与 models.update/modes.update 的相对顺序（契约 598 非不变量）；compact、shell、steer、resume 的差异是 events[].used 用量数值与流式分片长度；question 的提问卡由 wire_choice 三选项变为 wire_check 两选项，属同 prompt 下模型输出差异，卡片种类、isOther 与 permission.resolved 终态一致；subagent 的 messages[2].transcript 由 2 条变 1 条且首条 kind 由 think 变 text、stats.totalTokens 12039→12016、wire.outbound 由 7 条变 6 条（0.175.0 真机少一次 thread/list 补拉）；cancel 为 CLEAN。13 场景 drive 全 ok，census unclassifiedFrames 为空，卡片/提问/审批/子代理外观无退化。"
+      ],
+      "revision": {
+        "gitHead": "b6a2edde37da669e7f51dbebc25310b758efd793",
+        "dirty": true,
+        "filesSha256": "71071eeff8543872a04e1a84c3bb06129866257735a84955e544df2189245594"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-10T00:04:26.784Z",
+        "reason": "S1b-Delta：按 rust-v0.174.0..rust-v0.175.0 源码 diff 与 engine:protocol:diff 核对，新增仅 thread/sample/textDelta 通知（已在 dialect 目录登记 ignored）、SpendControlUnit 与 GetAccountRateLimitsParams.threadId、SpendControlLimitSnapshot.unit、ConfigRequirements.allowLocal 三个可选字段，生命周期字段零变化；S1b-Reality：engine-capability-evidence 对账 subagent.stats 的 totalTokens 由 unproven 升 proven，totalDurationMs 与 totalToolUseCount 仍为 client-not-connected 延迟债（本轮未接线），无 contradiction 与 NATIVE_MAPPING_REGRESSION，sideChannelDiff 无增删；steerCancel、swarm、tower、commandCatalog、thinkingTier 等 unsupported 面与 fork emulated 维持原判且理由仍成立。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 2,
+          "deferredSubagentStats": 2,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 0,
+          "total": 27
+        }
+      }
     }
   ]
 }

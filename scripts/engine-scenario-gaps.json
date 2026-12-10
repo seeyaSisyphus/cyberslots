@@ -236,7 +236,7 @@
     },
     {
       "engine": "codex",
-      "reason": "13 个认证基线场景已在 codex 0.173.0 真机重录并晋级观察期；能力探针等辅助场景（capability-probe / question-free-text / skill-prompt / steer-ack）保留 0.172.0 录制（属 extra 辅助证据，不进认证场景集）。回放按各夹具 engineVersion 切片。"
+      "reason": "13 个认证基线场景已在 codex 0.175.0 真机重录并晋级观察期；能力探针等辅助场景（capability-probe / question-free-text / skill-prompt / steer-ack）保留 0.172.0 录制（属 extra 辅助证据，不进认证场景集）。回放按各夹具 engineVersion 切片。"
     }
   ],
   "notRecordable": [

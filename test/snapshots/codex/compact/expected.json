@@ -57,7 +57,7 @@
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 13424
+      "used": 13454
     },
     {
       "backgroundPending": false,
@@ -68,10 +68,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 3200,
         "contextMax": 950000,
-        "contextUsed": 13424,
-        "inputTokens": 13405,
+        "contextUsed": 13454,
+        "inputTokens": 13435,
         "outputTokens": 19,
-        "totalTokens": 13424
+        "totalTokens": 13454
       }
     },
     {
@@ -95,17 +95,17 @@
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 13424
+      "used": 13454
     },
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 8976
+      "used": 9229
     },
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 8472
+      "used": 8525
     },
     {
       "status": "completed",
@@ -122,10 +122,10 @@
         "apiCalls": 3,
         "cachedInputTokens": 3712,
         "contextMax": 950000,
-        "contextUsed": 13424,
-        "inputTokens": 8548,
-        "outputTokens": 428,
-        "totalTokens": 8976
+        "contextUsed": 13454,
+        "inputTokens": 8540,
+        "outputTokens": 689,
+        "totalTokens": 9229
       }
     },
     {
@@ -160,10 +160,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 3200,
         "contextMax": 950000,
-        "contextUsed": 13424,
-        "inputTokens": 13405,
+        "contextUsed": 13454,
+        "inputTokens": 13435,
         "outputTokens": 19,
-        "totalTokens": 13424
+        "totalTokens": 13454
       }
     },
     {

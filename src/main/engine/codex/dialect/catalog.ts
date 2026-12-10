@@ -52,6 +52,10 @@ export const CODEX_NOTIFICATION_CATALOG = defineDialectCatalog({
     'thread/project/updated': 'thread project assignment telemetry',
     'thread/attachment/updated': 'thread attachment sync telemetry',
     'thread/prediction/updated': 'thread prediction telemetry',
+    // codex 0.175.0 新增的线程采样文本流（ThreadSampleTextDeltaNotification）。
+    // 本端不使用 thread sampling，无卡片面：主线程路径原本就会被「Delta 后缀兜底」
+    // safe-ignore，显式登记让子线程路径与 census 分类同样落 ignored，不产生 unknown 漂移。
+    'thread/sample/textDelta': 'thread sampling text delta stream (codex >=0.175.0); app does not use thread sampling, no card surface',
     'item/fileChange/patchUpdated': 'incremental file patch preview superseded by completed fileChange item',
     'item/mcpToolCall/progress': 'MCP tool call progress heartbeat superseded by item completion',
     'item/autoApprovalReview/started': 'guardian auto-approval review start telemetry',

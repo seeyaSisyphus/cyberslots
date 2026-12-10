@@ -85,14 +85,6 @@
       "type": "tool.upsert"
     },
     {
-      "subagent": {
-        "model": "wb/g:deepseek-flash",
-        "modelSource": "engine"
-      },
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
       "transcript": [
         {
           "kind": "think",
@@ -116,6 +108,14 @@
     },
     {
       "type": "background.status"
+    },
+    {
+      "subagent": {
+        "model": "wb/g:deepseek-flash",
+        "modelSource": "engine"
+      },
+      "turnId": 1,
+      "type": "tool.upsert"
     },
     {
       "transcript": [
