@@ -3,12 +3,13 @@
  * 从 MessageItem.tsx 抽出至 stream/leaves/（设计 §3.5 宿主叶子），核心派生复用 `@shared/turnStatsViewModel`。
  */
 
-import { useMemo, useState } from 'react';
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { antigravityAccountPoolSupported, mergeAntigravityCatalogModels } from '@shared/antigravity';
 import { Check, ClipboardCheck, Copy, Info } from 'lucide-react';
 
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { effortLabel, fmtDurationShort, fmtElapsed, fmtInt } from '@shared/format';
+import { isUserStoppedTurn } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
 import { ENGINE_LABELS, type TurnUsageCost, type UnifiedMessage } from '@shared/types';
 import type { TurnMetrics } from '@shared/usageSummary';
@@ -18,6 +19,58 @@ import { useT } from '../../../i18n';
 import { antigravityModelsForSession } from '../../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../../store/chatStore';
 import { Tip } from '../../Tip';
+
+const DEFAULT_GAP_PX = 6;
+const DEFAULT_DOT_PX = 7;
+/** 换行后与图标按钮 `p-0.5`（2px）墨迹左缘对齐。 */
+const WRAPPED_STATS_INDENT_PX = 2;
+
+type WrapLayout = {
+  key: string;
+  wrapped: boolean;
+  rows: number[][];
+};
+
+function measureElementWidth(el: HTMLElement): number {
+  const rectW = el.getBoundingClientRect().width;
+  return rectW > 0 ? rectW : el.offsetWidth;
+}
+
+function wrapLayoutsEqual(a: WrapLayout, b: WrapLayout): boolean {
+  if (a.key !== b.key || a.wrapped !== b.wrapped || a.rows.length !== b.rows.length) return false;
+  for (let i = 0; i < a.rows.length; i++) {
+    const ra = a.rows[i]!;
+    const rb = b.rows[i]!;
+    if (ra.length !== rb.length) return false;
+    for (let j = 0; j < ra.length; j++) {
+      if (ra[j] !== rb[j]) return false;
+    }
+  }
+  return true;
+}
+
+/** 将统计项按行内可用宽度贪心折行（单项 `whitespace-nowrap` 不内部断行，且不留行首/行尾悬空 `·`）。 */
+function packStatRows(itemWidths: readonly number[], lineAvail: number, sepW: number): number[][] {
+  const rows: number[][] = [];
+  let current: number[] = [];
+  let currentW = 0;
+  for (let i = 0; i < itemWidths.length; i++) {
+    const w = itemWidths[i]!;
+    if (current.length === 0) {
+      current.push(i);
+      currentW = w;
+    } else if (currentW + sepW + w <= lineAvail + 0.5) {
+      current.push(i);
+      currentW += sepW + w;
+    } else {
+      rows.push(current);
+      current = [i];
+      currentW = w;
+    }
+  }
+  if (current.length > 0) rows.push(current);
+  return rows;
+}
 
 /** 回合结束统计行（取代分隔线）：↑上行（缓存比例） · ↓下行 · tts · 用时 · 费用。
  *  复制按钮是纯图标，在统计行行首常驻显示。
@@ -66,6 +119,11 @@ export function TurnStats({
   // 两个独立反馈态（正文 / 结论）用 key 区分，不再各声明一个 useState。
   const { isCopied, copy: copyText } = useCopyFeedback();
   const [infoOpen, setInfoOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const prefixRef = useRef<HTMLDivElement>(null);
+  const statsRef = useRef<HTMLSpanElement>(null);
+  const dotWidthRef = useRef(0);
+  const [layout, setLayout] = useState<WrapLayout>({ key: '', wrapped: false, rows: [] });
 
   // omp 透传 API 原始语义归一、kimi approx 隐藏策略、t/s 与 tooltip 口径收敛到 @shared/turnStatsViewModel。
   const { inlineParts: parts, hintKind } = deriveTurnStatsViewModel({
@@ -82,9 +140,78 @@ export function TurnStats({
     allowApproxContext: true,
   });
 
+  const stopped = isUserStoppedTurn(msg.stopReason);
+  const stoppedText = stopped && parts[0] === t('msgStopped') ? parts[0] : undefined;
+  const statsParts = stoppedText ? parts.slice(1) : parts;
+  const statsKey = `${stoppedText ?? ''}\0${statsParts.join('\0')}`;
+  const hasStats = statsParts.length > 0;
+  const hasConclusion = Boolean(conclusionText);
+  const rendered = parts.length > 0 || Boolean(turnMetrics);
+
+  useLayoutEffect(() => {
+    if (!rendered || !hasStats) return;
+    const check = (): void => {
+      const container = containerRef.current;
+      const prefix = prefixRef.current;
+      const statsEl = statsRef.current;
+      if (!container || !prefix || !statsEl) return;
+      const available = container.clientWidth;
+      if (available <= 0) return;
+
+      const itemNodes = statsEl.querySelectorAll<HTMLElement>('[data-stat-item]');
+      if (itemNodes.length !== statsParts.length) return;
+
+      const rowEl = statsEl.querySelector<HTMLElement>('[data-stat-row]') ?? statsEl;
+      const rawGap = Number.parseFloat(getComputedStyle(rowEl).columnGap);
+      const gap = Number.isFinite(rawGap) && rawGap > 0 ? rawGap : DEFAULT_GAP_PX;
+      const dotNode = statsEl.querySelector<HTMLElement>('[data-stat-sep]');
+      const measuredDot = dotNode ? measureElementWidth(dotNode) : 0;
+      if (measuredDot > 0) dotWidthRef.current = measuredDot;
+      const dotW = measuredDot > 0 ? measuredDot : dotWidthRef.current || DEFAULT_DOT_PX;
+      const sepW = gap * 2 + dotW;
+
+      const prefixW = measureElementWidth(prefix);
+      const itemWidths: number[] = [];
+      let statsSingleW = 0;
+      for (let i = 0; i < itemNodes.length; i++) {
+        const w = measureElementWidth(itemNodes[i]!);
+        itemWidths.push(w);
+        statsSingleW += w;
+      }
+      if (itemWidths.length > 1) {
+        statsSingleW += (itemWidths.length - 1) * sepW;
+      }
+
+      const bridgeW = stoppedText ? sepW : gap;
+      const shouldWrap = prefixW + bridgeW + statsSingleW > available + 0.5;
+      const next: WrapLayout = shouldWrap
+        ? {
+            key: statsKey,
+            wrapped: true,
+            rows: packStatRows(itemWidths, Math.max(0, available - WRAPPED_STATS_INDENT_PX), sepW),
+          }
+        : {
+            key: statsKey,
+            wrapped: false,
+            rows: [itemWidths.map((_, i) => i)],
+          };
+      setLayout((prev) => (wrapLayoutsEqual(prev, next) ? prev : next));
+    };
+
+    check();
+
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      const ro = new ResizeObserver(check);
+      ro.observe(containerRef.current);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
+  }, [rendered, hasStats, hasConclusion, statsKey, stoppedText, statsParts.length]);
+
   // 行内统计为空但仍有单回合指标时照常渲染：ⓘ 信息卡是这些指标的唯一入口，
   // 早退会让「无 token / 无用时 / 无费用」的回合（如 kimi ACP 近似行）看不到 tip。
-  if (parts.length === 0 && !turnMetrics) return null;
+  if (!rendered) return null;
   // 统计行 tooltip：↑ 段两种口径易误读（累计上行+缓存命中率 vs 上下文占用），
   // 悬浮说明消除歧义（2026-08-13 用户实测把缓存率当成上下文占用百分比）。
   const statsTitle =
@@ -143,100 +270,137 @@ export function TurnStats({
     void copyText(conclusionText, 'conclusion');
   };
 
+  const isLayoutSynced = layout.key === statsKey;
+  const wrapped = hasStats && isLayoutSynced && layout.wrapped;
+  const effectiveRows = hasStats
+    ? isLayoutSynced
+      ? layout.rows
+      : [statsParts.map((_, i) => i)]
+    : [];
+
   return (
     <div
-      className="group/stats -my-1 flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums text-ink-faint"
+      ref={containerRef}
+      className={`group/stats -my-1 flex min-w-0 max-w-full font-mono text-[11px] leading-none tabular-nums text-ink-faint ${
+        wrapped ? 'flex-col items-start gap-y-1' : 'items-center gap-1.5'
+      }`}
     >
-      {/* 只复制最终结论 — 行首常驻图标（有结论时显示），与统计文字同一中线 */}
-      {conclusionText && (
-        <Tip content={isCopied('conclusion') ? t('copied') : t('copyConclusion')}>
-        <button
-          onClick={copyConclusion}
-          className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
+      {/* 前缀操作区（复制结论/回答 + ⓘ 信息卡 + 可选已停止）：宽度不足时固定留在首行，统计从上行 token 起换到下一行 */}
+      <div ref={prefixRef} className="flex shrink-0 items-center gap-1.5">
+        {/* 只复制最终结论 — 行首常驻图标（有结论时显示），与统计文字同一中线 */}
+        {conclusionText && (
+          <Tip content={isCopied('conclusion') ? t('copied') : t('copyConclusion')}>
+            <button
+              onClick={copyConclusion}
+              className="flex shrink-0 items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
+            >
+              {isCopied('conclusion') ? <Check size={10} className="text-ok" /> : <ClipboardCheck size={10} />}
+            </button>
+          </Tip>
+        )}
+        {/* 复制本回合完整回答 — 行首常驻图标，与统计文字同一中线 */}
+        <Tip content={isCopied('answer') ? t('copied') : t('copyAnswer')}>
+          <button
+            onClick={copyAnswer}
+            className="flex shrink-0 items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
+          >
+            {isCopied('answer') ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
+          </button>
+        </Tip>
+        {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
+        <span
+          className="relative flex shrink-0 items-center"
+          onMouseEnter={() => setInfoOpen(true)}
+          onMouseLeave={() => setInfoOpen(false)}
         >
-          {isCopied('conclusion') ? <Check size={10} className="text-ok" /> : <ClipboardCheck size={10} />}
-        </button>
+          <button
+            type="button"
+            aria-label={t('answerInfo')}
+            onFocus={() => setInfoOpen(true)}
+            onBlur={() => setInfoOpen(false)}
+            className="flex shrink-0 items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
+          >
+            <Info size={10} />
+          </button>
+          {infoOpen && (
+            <div className="pointer-events-none absolute bottom-5 left-0 z-20 whitespace-nowrap rounded-xl border border-line bg-bg-input px-3 py-2 font-sans text-[12px] leading-5 shadow-lg">
+              <div className="grid grid-cols-[auto_1fr] gap-x-3">
+                <span className="text-ink-faint">{t('completedAt')}</span>
+                <span className="tabular-nums text-ink-soft">{new Date(msg.createdAt).toLocaleString()}</span>
+                {infoEngine && (
+                  <>
+                    <span className="text-ink-faint">{t('engine')}</span>
+                    <span className="text-ink-soft">{ENGINE_LABELS[infoEngine]}</span>
+                  </>
+                )}
+                {infoModel && (
+                  <>
+                    <span className="text-ink-faint">{t('model')}</span>
+                    <span className="text-ink-soft">{infoModel}</span>
+                  </>
+                )}
+                {infoEffort && (
+                  <>
+                    <span className="text-ink-faint">{t('effort')}</span>
+                    <span className="text-ink-soft">{effortLabel(infoEffort)}</span>
+                  </>
+                )}
+                {turnMetrics && (
+                  <>
+                    <span className="text-ink-faint">{t('turnInfoApiCalls')}</span>
+                    <span className="tabular-nums text-ink-soft">
+                      {(turnMetrics.estimatedCalls ? '≈ ' : '') + fmtInt(turnMetrics.calls)}
+                    </span>
+                    <span className="text-ink-faint">{t('turnInfoLlmTime')}</span>
+                    <span className="tabular-nums text-ink-soft">
+                      {turnMetrics.llmMs != null ? fmtDurationShort(turnMetrics.llmMs) : '—'}
+                    </span>
+                    <span className="text-ink-faint">{t('turnInfoToolCalls')}</span>
+                    <span className="tabular-nums text-ink-soft">{fmtInt(turnMetrics.toolCalls)}</span>
+                    <span className="text-ink-faint">{t('turnInfoToolTime')}</span>
+                    <span className="tabular-nums text-ink-soft">
+                      {turnMetrics.toolMs != null ? fmtDurationShort(turnMetrics.toolMs) : '—'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </span>
+        {stoppedText && <span className="shrink-0 whitespace-nowrap">{stoppedText}</span>}
+      </div>
+      {!wrapped && stoppedText && hasStats && (
+        <span className="shrink-0 select-none text-ink-faint/40">·</span>
+      )}
+      {hasStats && (
+        <Tip content={statsTitle} side="bottom" nowrap disabled={!statsTitle}>
+          <span
+            ref={statsRef}
+            className={
+              wrapped
+                ? 'flex max-w-full flex-col items-start gap-y-1 pl-0.5 leading-snug'
+                : 'flex shrink-0 items-center gap-1.5'
+            }
+          >
+            {effectiveRows.map((row, rowIdx) => (
+              <span key={rowIdx} data-stat-row="" className="flex items-center gap-1.5">
+                {row.map((partIdx, colIdx) => (
+                  <Fragment key={partIdx}>
+                    {colIdx > 0 && (
+                      <span data-stat-sep="" className="shrink-0 select-none text-ink-faint/40">
+                        ·
+                      </span>
+                    )}
+                    <span data-stat-item="" className="shrink-0 whitespace-nowrap">
+                      {statsParts[partIdx]}
+                    </span>
+                  </Fragment>
+                ))}
+              </span>
+            ))}
+          </span>
         </Tip>
       )}
-      {/* 复制本回合完整回答 — 行首常驻图标，与统计文字同一中线 */}
-      <Tip content={isCopied('answer') ? t('copied') : t('copyAnswer')}>
-      <button
-        onClick={copyAnswer}
-        className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
-      >
-        {isCopied('answer') ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
-      </button>
-      </Tip>
-      {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
-      <span
-        className="relative flex items-center"
-        onMouseEnter={() => setInfoOpen(true)}
-        onMouseLeave={() => setInfoOpen(false)}
-      >
-        <button
-          type="button"
-          aria-label={t('answerInfo')}
-          onFocus={() => setInfoOpen(true)}
-          onBlur={() => setInfoOpen(false)}
-          className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
-        >
-          <Info size={10} />
-        </button>
-        {infoOpen && (
-          <div className="pointer-events-none absolute bottom-5 left-0 z-20 whitespace-nowrap rounded-xl border border-line bg-bg-input px-3 py-2 font-sans text-[12px] leading-5 shadow-lg">
-            <div className="grid grid-cols-[auto_1fr] gap-x-3">
-              <span className="text-ink-faint">{t('completedAt')}</span>
-              <span className="tabular-nums text-ink-soft">{new Date(msg.createdAt).toLocaleString()}</span>
-              {infoEngine && (
-                <>
-                  <span className="text-ink-faint">{t('engine')}</span>
-                  <span className="text-ink-soft">{ENGINE_LABELS[infoEngine]}</span>
-                </>
-              )}
-              {infoModel && (
-                <>
-                  <span className="text-ink-faint">{t('model')}</span>
-                  <span className="text-ink-soft">{infoModel}</span>
-                </>
-              )}
-              {infoEffort && (
-                <>
-                  <span className="text-ink-faint">{t('effort')}</span>
-                  <span className="text-ink-soft">{effortLabel(infoEffort)}</span>
-                </>
-              )}
-              {turnMetrics && (
-                <>
-                  <span className="text-ink-faint">{t('turnInfoApiCalls')}</span>
-                  <span className="tabular-nums text-ink-soft">
-                    {(turnMetrics.estimatedCalls ? '≈ ' : '') + fmtInt(turnMetrics.calls)}
-                  </span>
-                  <span className="text-ink-faint">{t('turnInfoLlmTime')}</span>
-                  <span className="tabular-nums text-ink-soft">
-                    {turnMetrics.llmMs != null ? fmtDurationShort(turnMetrics.llmMs) : '—'}
-                  </span>
-                  <span className="text-ink-faint">{t('turnInfoToolCalls')}</span>
-                  <span className="tabular-nums text-ink-soft">{fmtInt(turnMetrics.toolCalls)}</span>
-                  <span className="text-ink-faint">{t('turnInfoToolTime')}</span>
-                  <span className="tabular-nums text-ink-soft">
-                    {turnMetrics.toolMs != null ? fmtDurationShort(turnMetrics.toolMs) : '—'}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-        )}
-      </span>
-      <Tip content={statsTitle} side="bottom" nowrap disabled={!statsTitle}>
-      <span className="flex items-center gap-1.5">
-        {parts.map((p, i) => (
-          <span key={i} className="flex items-center gap-1.5">
-            {i > 0 && <span className="text-ink-faint/40">·</span>}
-            {p}
-          </span>
-        ))}
-      </span>
-      </Tip>
     </div>
   );
 }

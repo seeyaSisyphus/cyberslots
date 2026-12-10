@@ -4956,6 +4956,29 @@
       "owner": [
         "src/main/engine/dsh/DshAdapter.ts"
       ]
+    },
+    "800": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/MessageItem.turnStats.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/stream/leaves/TurnStats.tsx"
+      ]
+    },
+    "801": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/App.sidebarPeek.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/sidebar/SidebarOverlayContext.tsx",
+        "src/renderer/src/components/PopoverSurface.tsx",
+        "src/renderer/src/App.tsx",
+        "src/renderer/src/components/Sidebar.tsx",
+        "src/renderer/src/components/Tip.tsx",
+        "src/renderer/src/components/UsageQuota.tsx"
+      ]
     }
   }
 }
