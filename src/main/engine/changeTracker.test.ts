@@ -839,7 +839,9 @@ describe('ChangeTracker 台账路径索引', () => {
   // 假绿用例**；防退化的真实保障由下面的规模用例（`list()` 复杂度）与
   // `revertIndex` 快照的实现注释共同承担。
 
-  it('大规模台账下 list() 不退化为 O(文件数 × 台账规模)', async () => {
+  // 覆盖率插桩会把纯 CPU 的规模用例放大约 5–10 倍（CI coverage lane 实测 >180s 超时）；
+  // 该用例是墙钟性能锚点，只在无插桩的 test lane 运行，coverage lane 用环境变量跳过。
+  it.skipIf(process.env.CS_SKIP_PERF_TESTS === '1')('大规模台账下 list() 不退化为 O(文件数 × 台账规模)', async () => {
     // 真机实测规模量级：单台账 5,896 文件 / 全部台账 touched 合计 ~14k。
     // 造数据的 I/O 与被测逻辑无关（那 36M 次比较才是），故只落盘 owner 的文件、
     // 其余会话仅 noteEdit 挂账（计数只看 touched），把用例耗时压回逻辑本身。

@@ -4094,8 +4094,10 @@ describe('XAgentService real McpLoopback delivery settlement', () => {
       const bodyOk = JSON.parse(parsedOk.content[0]!.text) as { ok: boolean; task: XAgentTaskPublicView };
       expect(bodyOk.ok).toBe(true);
       expect(bodyOk.task.resultSummary).toBe('PARTIAL-OK-BODY');
-      await new Promise((r) => setTimeout(r, 250));
-      expect(store.get(spawnOk.taskId)?.returnedToParent).toBe(true);
+      await vi.waitFor(
+        () => expect(store.get(spawnOk.taskId)?.returnedToParent).toBe(true),
+        { timeout: 10_000 },
+      );
       expect(harness.prompts.filter((p) => p.sessionId === 'p-http-c' && p.origin === 'auto')).toHaveLength(0);
 
       // 2) Aborted agent_cancel HTTP response -> leaves returnedToParent unset and delivers via Auto-Return with salvaged partial text
@@ -4136,9 +4138,14 @@ describe('XAgentService real McpLoopback delivery settlement', () => {
       reqAbort.destroy();
       await closed;
 
-      await new Promise((r) => setTimeout(r, 350));
+      await vi.waitFor(
+        () =>
+          expect(
+            harness.prompts.filter((p) => p.sessionId === 'p-http-c' && p.origin === 'auto'),
+          ).toHaveLength(1),
+        { timeout: 10_000 },
+      );
       const autoAfterAbort = harness.prompts.filter((p) => p.sessionId === 'p-http-c' && p.origin === 'auto');
-      expect(autoAfterAbort).toHaveLength(1);
       expect(autoAfterAbort[0]!.text).toContain(salvagedOnAbort);
       expect(store.get(spawnAbort.taskId)?.returnedToParent).toBe(true);
     } finally {

@@ -127,6 +127,11 @@ jobs:
       - name: Install deps (mobile PWA)
         run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
+      # npm ci 偶发留下半截 electron（无 path.txt）：补装一次，避免无关用例整文件 suite fail。
+      - name: Ensure electron binary
+        shell: bash
+        run: node -e "require('electron')" || node node_modules/electron/install.js
+
       - name: Behavior gates (ci-behavior)
         shell: pwsh
         run: |
@@ -172,10 +177,18 @@ jobs:
       - name: Install deps (mobile PWA)
         run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
 
+      # npm ci 偶发留下半截 electron（无 path.txt）：补装一次，避免无关用例整文件 suite fail。
+      - name: Ensure electron binary
+        shell: bash
+        run: node -e "require('electron')" || node node_modules/electron/install.js
+
       # 聚合 ci-coverage：test:coverage 与 coverage:selftest 同层并发，
       # coverage:guard 依赖前者（needs），前驱失败则自动跳过而不误报。
       - name: Coverage gates (ci-coverage)
         shell: pwsh
+        env:
+          # v8 插桩会把纯 CPU 的墙钟性能锚点放大 5–10 倍；该用例只在无插桩 test lane 跑。
+          CS_SKIP_PERF_TESTS: '1'
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'ci-coverage.log'
           npm run check:ci:coverage 2>&1 | Tee-Object -FilePath $log

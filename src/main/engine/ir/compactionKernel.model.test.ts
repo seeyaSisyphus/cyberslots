@@ -152,8 +152,13 @@ describe('CompactionKernel (K4) model property tests', () => {
               expect(typeof f.title).toBe('string');
               expect((f.title ?? '').length).toBeGreaterThan(0);
               if (f.status === 'in_progress') {
-                expect(seenSyntheticOpenIds.has(f.toolCallId)).toBe(false);
-                seenSyntheticOpenIds.add(f.toolCallId);
+                // reuseCardWithinTurn 的 profile 允许同一张卡在回合内再次进入 in_progress
+                // （已由下面 terminalCount 的同一条件豁免）；只有不复用的 profile 才要求
+                // 每个 synthetic open id 只出现一次。
+                if (!profile.reuseCardWithinTurn) {
+                  expect(seenSyntheticOpenIds.has(f.toolCallId)).toBe(false);
+                  seenSyntheticOpenIds.add(f.toolCallId);
+                }
               } else if (f.status === 'completed' || f.status === 'failed' || f.status === 'canceled') {
                 const isResetUpgrade =
                   f.status === 'completed' && prevResetTarget === f.toolCallId && resetUpgradeAllowed.has(f.toolCallId);
