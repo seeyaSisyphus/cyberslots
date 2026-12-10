@@ -77,7 +77,12 @@ describe('SubagentCardKernel (K7) model property tests', () => {
             // `opened` 对同一 toolCallId 是**重开**（新一次尝试）：卡片行内容按新卡从空开始，
             // 不应把上一张卡的非空行当成「必须保留」。故重开时清掉该 id 的记忆，
             // 让下面的不变量只在同一张卡的生命周期内成立。
-            if (sig.kind === 'subagent.signal' && sig.phase === 'opened') {
+            if (
+              sig.kind === 'subagent.signal' &&
+              (sig.phase === 'opened' || sig.phase === 'settled' || sig.phase === 'cancelled')
+            ) {
+              // opened 是重开（新一次尝试）；settled/cancelled 按产品语义会清空旧进度行
+              // （除非终态帧自带新行）。两者都意味着「上一段非空行」不再要求保留。
               nonEmptyLines.delete(sig.toolCallId);
             }
 

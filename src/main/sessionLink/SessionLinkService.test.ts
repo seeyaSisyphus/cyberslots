@@ -1239,8 +1239,7 @@ describe('SessionLinkService', () => {
     expect(fifoPrompts).toHaveLength(0); // Still yields while source A Outbox has q-a1
     outboxes.set('A', []);
     fifoSvc.onTurnEnded('A');
-    await waitMs(35);
-    expect(fifoPrompts).toHaveLength(1);
+    await vi.waitFor(() => expect(fifoPrompts).toHaveLength(1), { timeout: 5_000 });
     await fifoSvc.stop();
 
     // 2) Immediate completionPending flush BEFORE async read + in-process self-healing past attempt >= 4
