@@ -382,7 +382,9 @@ PY`;
     expect(shellPathMatches(new Set(['a\\b']), 'a/b', 'C:\\repo')).toBe(true);
     expect(shellPathMatches(new Set(['Src\\App.ts']), 'src/app.ts', 'C:\\repo')).toBe(true);
     expect(shellPathMatches(new Set(['Src/*.TS']), 'src/App.ts', 'C:\\repo')).toBe(true);
-    expect(shellPathMatches(new Set(['Src/App.ts']), 'src/app.ts', '/repo')).toBe(false);
+    // pathOpsForPaths 以宿主平台优先：Windows 宿主即使 root 写成 POSIX 形态也按 win32
+    // 折叠大小写；POSIX 宿主才保持大小写敏感。
+    expect(shellPathMatches(new Set(['Src/App.ts']), 'src/app.ts', '/repo')).toBe(process.platform === 'win32');
   });
 
   it('没有路径形态的 token 时返回空数组（不臆造路径）', () => {

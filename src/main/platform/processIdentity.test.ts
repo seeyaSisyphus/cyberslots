@@ -20,7 +20,7 @@ const PROCESS_TIMEOUT_MS = 60_000;
  * Windows 上 `identity` 走 PowerShell + WMI（内部 5s 预算），满载 runner 偶发超时 → undefined，
  * 把「WMI 慢」误判成「身份读不到」（platform lane windows 实测红）。轮询重试到读出身份或预算用尽。
  */
-async function identityEventually(pid: number, budgetMs = 15_000): Promise<string | undefined> {
+async function identityEventually(pid: number, budgetMs = 40_000): Promise<string | undefined> {
   const deadline = Date.now() + budgetMs;
   for (;;) {
     const id = await identity(pid);

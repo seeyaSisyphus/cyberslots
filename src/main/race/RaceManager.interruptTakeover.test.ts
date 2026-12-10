@@ -76,7 +76,7 @@ afterEach(async () => {
   vi.useRealTimers();
   await Promise.all(managers.splice(0).map((m) => m.disposeAll()));
   vi.restoreAllMocks();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 interface TurnHandle {

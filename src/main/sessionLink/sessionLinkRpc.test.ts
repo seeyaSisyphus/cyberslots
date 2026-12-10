@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 let mockedUserDataDir = '';
@@ -930,10 +930,13 @@ describe('OutboxStore + RPC + Projection SessionLink parity', () => {
         {} as never,
       );
       expect(wtAck).toMatchObject({ ok: true, linkId: 'lnk_wt_1' });
+      // 产品按宿主路径语义归一：Windows 上 /repo/src/app.ts 会落到当前盘符根，
+      // 期望值同样走 resolve，避免把 POSIX 字面量当成跨平台真值。
+      const hostFilePath = resolve('/repo/src/app.ts');
       expect(submitSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          attachments: ['/repo/src/app.ts'],
-          selections: [expect.objectContaining({ path: '/repo/src/app.ts' })],
+          attachments: [hostFilePath],
+          selections: [expect.objectContaining({ path: hostFilePath })],
         }),
       );
 
