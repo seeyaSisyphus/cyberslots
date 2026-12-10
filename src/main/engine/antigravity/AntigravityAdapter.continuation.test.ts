@@ -154,6 +154,9 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     await waitFor(() => of(h.events, 'error').length === 1);
 
     expect(of(h.events, 'error')[0]).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+    // error 事件可能先于 settleBackgroundWork/failAll 落盘；等 turn.ended 后再断言卡片终态，
+    // 避免 coverage/满载下读到「error 已发、卡片仍 completed」的中间态。
+    await waitFor(() => of(h.events, 'turn.ended').at(-1)?.stopReason === 'error');
     for (let index = 0; index < children.length; index += 1) {
       expect(latestCard(`quota-task-${index}`)).toMatchObject({
         status: 'failed',
