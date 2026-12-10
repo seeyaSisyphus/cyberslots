@@ -32,6 +32,7 @@ import { EdgeFade } from './FadeScroll';
 import { ArrangedRows } from './sidebar/SessionRow';
 import { GroupHeader, EmptyHint, ProjectGroup, WorkspaceGroup } from './sidebar/SidebarGroups';
 import { FilterMenu, GearMenu, type EnginePickOpts } from './sidebar/SidebarMenus';
+import { useSidebarPeekLock } from './sidebar/SidebarOverlayContext';
 import {
   applyFilter,
   arrange,
@@ -62,6 +63,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   // 「Projects 组头 + → 选引擎 → 浏览目录 → 建会话」的中间态：浏览器第二步也要带上
   // 第一步选定的 dsh 模式（否则这一步把模式吞掉）。
   const [quickProjectEngine, setQuickProjectEngine] = useState<{ engine: EngineId; agentPreset?: string } | null>(null);
+  // 浮出侧栏打开工作区/目录弹窗（含无 column host 时就地渲染的遮罩）期间保活 peek，
+  // 否则外层容器切回 opacity-0 会把就地挂载的工作区弹窗一并隐形。
+  useSidebarPeekLock(!!overlay && (wsDialog.open || quickProjectEngine !== null));
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const setSearchOpen = (v: boolean): void => useChatStore.getState().setSearchPanelOpen(v, 'sidebar-button');
 

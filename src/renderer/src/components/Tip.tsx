@@ -35,6 +35,7 @@ import { isPointInRect, pickAnchorRectIndex, type AnchorPointLike, type AnchorRe
 
 import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
+import { useSidebarPeekLock } from './sidebar/SidebarOverlayContext';
 
 type Side = 'top' | 'bottom' | 'left' | 'right';
 type Align = 'start' | 'center' | 'end';
@@ -743,6 +744,11 @@ export function Tip({
     unregisterActiveTip(getActiveEntry());
   }, [getActiveEntry]);
 
+  const mounted = visible || leaving;
+  // interactive 浮层（如工作区多目录面板）portal 到 body 且接管指针，
+  // 处于折叠态浮出侧栏内时须保活 peek，避免指针移入浮层即误收起侧栏。
+  useSidebarPeekLock(!suppressed && mounted && effectiveInteractive);
+
   if (suppressed) {
     return children;
   }
@@ -832,8 +838,6 @@ export function Tip({
         }
       : null),
   });
-
-  const mounted = visible || leaving;
 
   return (
     <>

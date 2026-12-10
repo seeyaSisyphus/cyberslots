@@ -9,6 +9,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 import { CalendarDays, CircleGauge, Clock, RefreshCw, Users } from 'lucide-react';
 import { QuotaLevelGlyph } from './QuotaLevelGlyph';
 import { Tip } from './Tip';
+import { useSidebarPeekLock } from './sidebar/SidebarOverlayContext';
 
 
 import {
@@ -748,6 +749,8 @@ export function UsageQuickButton(): JSX.Element {
   const availability = useChatStore((s) => s.engineAvailability);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
+  // 292px 宽的悬浮小窗会探出默认 256px 侧栏右缘，小窗展示期间保活悬停预览态。
+  useSidebarPeekLock(menuOpen);
   const timer = useRef(0);
   const bigTimer = useRef(0);
   const [today, setToday] = useState<UsageStatsResult | null>(null);

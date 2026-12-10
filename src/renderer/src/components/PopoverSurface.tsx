@@ -23,6 +23,7 @@ import { useAirspaceIntersection, useLayoutWake } from '../hooks/useAirspaceInte
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 import { useLayerParentScope, useLayerRoots } from '../layers/LayerScope';
 import { nextLayerSeq, zPriorityOf } from '../layers/layerStore';
+import { useSidebarOverlay, useSidebarPeekLock } from './sidebar/SidebarOverlayContext';
 
 const activePopoverKeys = new Set<object>();
 
@@ -49,6 +50,17 @@ const EDGE_GAP = 8;
  */
 const WINDOW_POPOVER_BACKDROP_Z = 65;
 const WINDOW_POPOVER_Z = 70;
+const WINDOW_ROOT_Z = 60;
+
+/**
+ * 折叠态悬停浮出侧栏宿主处于 hostZ（如 30）；其内门户菜单仍挂载在 document.body，
+ * 必须把遮罩与面板等比抬升到 (hostZ, WINDOW_ROOT_Z) 区间：既压过侧栏本体，
+ * 又保持遮罩 < 主菜单 < 二级子菜单顺序，且永不越过 window 级 layer root (60)。
+ */
+function elevateAboveOverlayHost(priority: number, hostZ: number): number {
+  if (priority >= WINDOW_ROOT_Z) return priority;
+  return Math.min(WINDOW_ROOT_Z - 1, Math.max(priority, hostZ + Math.max(1, Math.ceil(priority / 2))));
+}
 
 type AnchorRect = { left: number; top: number; right: number; bottom: number };
 type PopoverStyle = CSSProperties & { '--popover-avail-h'?: string };
@@ -219,6 +231,9 @@ export default function PopoverSurface({
   const roots = useLayerRoots();
   const inWindowScope = parentScope === 'window';
   const windowRoot = inWindowScope ? roots.window : null;
+  const sidebarOverlay = useSidebarOverlay();
+  const inSidebarOverlay = !!sidebarOverlay && !inWindowScope;
+  useSidebarPeekLock(open && !!sidebarOverlay);
 
   const activeKeyRef = useRef({});
   useLayoutEffect(() => {
@@ -251,6 +266,7 @@ export default function PopoverSurface({
   const backdropMotion = animated ? (leaving ? 'overlay-out' : 'overlay-in') : '';
   const panelMotion = animated ? (leaving ? 'pop-out pointer-events-none' : 'pop-in') : '';
   const priority = zPriorityOf(z);
+  const backdropPriority = zPriorityOf(backdropZ);
   const windowSeqs = windowRoot
     ? windowSeqRef.current.panel
       ? windowSeqRef.current
@@ -260,12 +276,16 @@ export default function PopoverSurface({
     ? priority * 100000 + windowSeqs!.panel
     : inWindowScope
       ? Math.max(WINDOW_POPOVER_Z, priority)
-      : undefined;
+      : inSidebarOverlay
+        ? elevateAboveOverlayHost(priority, sidebarOverlay.hostZ)
+        : undefined;
   const backdropZIndex = windowRoot
     ? priority * 100000 + windowSeqs!.backdrop
     : inWindowScope
-      ? Math.min(panelZ! - 1, Math.max(WINDOW_POPOVER_BACKDROP_Z, zPriorityOf(backdropZ)))
-      : undefined;
+      ? Math.min(panelZ! - 1, Math.max(WINDOW_POPOVER_BACKDROP_Z, backdropPriority))
+      : inSidebarOverlay
+        ? Math.min(panelZ! - 1, elevateAboveOverlayHost(backdropPriority, sidebarOverlay.hostZ))
+        : undefined;
   const pointerRule: CSSProperties | undefined = windowRoot
     ? { pointerEvents: leaving ? 'none' : 'auto' }
     : undefined;

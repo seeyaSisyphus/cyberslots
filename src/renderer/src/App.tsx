@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 import { useChatStore } from './store/chatStore';
@@ -9,6 +9,7 @@ import { useAppUpdateStore } from './store/appUpdateStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
 import { useLang, useT } from './i18n';
 import Sidebar from './components/Sidebar';
+import { SidebarOverlayContext, type SidebarOverlayApi } from './components/sidebar/SidebarOverlayContext';
 import { BrandHero, BrandMark } from './components/brand';
 import ChatView from './components/ChatView';
 import NewSessionView from './components/NewSessionView';
@@ -144,6 +145,35 @@ function useTaskbarBadge(): void {
   }, [sessions, hostRaces]);
 }
 
+const PEEK_SIDEBAR_Z = 30;
+const PEEK_LEAVE_DELAY_MS = 250;
+
+interface PointerPoint {
+  x: number;
+  y: number;
+}
+
+function pointInElement(el: HTMLElement | null, pt: PointerPoint): boolean {
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
+}
+
+function pointInPeekArea(
+  panel: HTMLElement | null,
+  hotzone: HTMLElement | null,
+  sidebarWidth: number,
+  pt: PointerPoint,
+): boolean {
+  if (pointInElement(panel, pt) || pointInElement(hotzone, pt)) return true;
+  // 侧栏正从 -sidebarWidth 滑入的 300ms 过渡期，指针已从左缘热区移向右侧按钮时，
+  // panel 的实时边缘尚未追上指针；按热区锚定的展开目标矩形保活，防半途误收起。
+  if (!hotzone) return false;
+  const hr = hotzone.getBoundingClientRect();
+  if (hr.width <= 0 || hr.height <= 0) return false;
+  return pt.x >= hr.left && pt.x <= hr.left + sidebarWidth && pt.y >= hr.top && pt.y <= hr.bottom;
+}
+
 export default function App(): JSX.Element {
   const t = useT();
   const lang = useLang();
@@ -177,9 +207,20 @@ export default function App(): JSX.Element {
   const resizeDrag = useRef<{ startX: number; startWidth: number } | null>(null);
   const [resizing, setResizing] = useState(false);
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
+  const settingsOpen = useChatStore((s) => s.settingsOpen);
+  const usageOpen = useChatStore((s) => s.usageOpen);
+  const cronOpen = useChatStore((s) => s.cronOpen);
+  const archivedOpen = useChatStore((s) => s.archivedOpen);
+  const windowOverlayOpen = settingsOpen || usageOpen || cronOpen || archivedOpen || searchOpen;
   const [peek, setPeek] = useState(false);
   const [bootPhase, setBootPhase] = useState<'boot' | 'leaving' | 'done'>('boot');
   const peekTimer = useRef<ReturnType<typeof setTimeout>>();
+  const peekLockCountRef = useRef(0);
+  const peekHotzoneRef = useRef<HTMLDivElement>(null);
+  const peekPanelRef = useRef<HTMLDivElement>(null);
+  const lastPointerRef = useRef<PointerPoint | null>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
 
   useTaskbarBadge();
 
@@ -355,14 +396,107 @@ export default function App(): JSX.Element {
   };
 
   // 折叠态：悬停左缘热区 → 浮出侧栏；移开延迟收起；常驻展开走标题栏固定按钮。
-  const peekEnter = (): void => {
-    clearTimeout(peekTimer.current);
+  const cancelPeekLeave = useCallback((): void => {
+    if (peekTimer.current !== undefined) {
+      clearTimeout(peekTimer.current);
+      peekTimer.current = undefined;
+    }
+  }, []);
+
+  const schedulePeekLeave = useCallback((): void => {
+    if (peekLockCountRef.current > 0 || peekTimer.current !== undefined) return;
+    peekTimer.current = setTimeout(() => {
+      peekTimer.current = undefined;
+      if (peekLockCountRef.current === 0) setPeek(false);
+    }, PEEK_LEAVE_DELAY_MS);
+  }, []);
+
+  const peekEnter = (e?: ReactMouseEvent): void => {
+    if (e && (e.clientX !== 0 || e.clientY !== 0)) {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+    }
+    cancelPeekLeave();
+    const s = useChatStore.getState();
+    if (s.settingsOpen || s.usageOpen || s.cronOpen || s.archivedOpen || s.sidebarSearchOpen) return;
     setPeek(true);
   };
-  const peekLeave = (): void => {
-    clearTimeout(peekTimer.current);
-    peekTimer.current = setTimeout(() => setPeek(false), 250);
+  const peekLeave = (e?: ReactMouseEvent): void => {
+    if (e && (e.clientX !== 0 || e.clientY !== 0)) {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+    }
+    schedulePeekLeave();
   };
+
+  const sidebarOverlayApi = useMemo<SidebarOverlayApi>(
+    () => ({
+      hostZ: PEEK_SIDEBAR_Z,
+      acquirePeekLock: () => {
+        let released = false;
+        peekLockCountRef.current += 1;
+        cancelPeekLeave();
+        return () => {
+          if (released) return;
+          released = true;
+          peekLockCountRef.current = Math.max(0, peekLockCountRef.current - 1);
+          if (peekLockCountRef.current > 0) return;
+          const pt = lastPointerRef.current;
+          const panel = peekPanelRef.current;
+          const hotzone = peekHotzoneRef.current;
+          const hasLayout =
+            (panel?.getBoundingClientRect().width ?? 0) > 0 ||
+            (hotzone?.getBoundingClientRect().width ?? 0) > 0;
+          if (pt && hasLayout && !pointInPeekArea(panel, hotzone, sidebarWidthRef.current, pt)) {
+            schedulePeekLeave();
+          }
+        };
+      },
+    }),
+    [cancelPeekLeave, schedulePeekLeave],
+  );
+
+  useEffect(() => () => cancelPeekLeave(), [cancelPeekLeave]);
+
+  // 展开侧栏或打开全屏/模态覆盖层（如从浮出侧栏点开设置页）时立即收起 peek，
+  // 防止浮出侧栏残留在覆盖层之下、关闭设置后悬停态异常复现。
+  useEffect(() => {
+    if (!sidebarCollapsed || windowOverlayOpen) {
+      cancelPeekLeave();
+      setPeek(false);
+    }
+  }, [sidebarCollapsed, windowOverlayOpen, cancelPeekLeave]);
+
+  // peek 展开期间跟踪指针：既在弹层锁持有时记录点击遮罩关闭的落点，也兜底修复
+  // 「遮罩卸载后指针未重新 enter 即直接移出侧栏时漏派发 onMouseLeave」的竞态。
+  useEffect(() => {
+    if (!sidebarCollapsed || !peek) return;
+    const onPointerMove = (e: PointerEvent): void => {
+      const pt = { x: e.clientX, y: e.clientY };
+      lastPointerRef.current = pt;
+      if (peekLockCountRef.current > 0) return;
+      const panel = peekPanelRef.current;
+      const hotzone = peekHotzoneRef.current;
+      const hasLayout =
+        (panel?.getBoundingClientRect().width ?? 0) > 0 ||
+        (hotzone?.getBoundingClientRect().width ?? 0) > 0;
+      if (!hasLayout) return;
+      if (pointInPeekArea(panel, hotzone, sidebarWidthRef.current, pt)) {
+        cancelPeekLeave();
+      } else {
+        schedulePeekLeave();
+      }
+    };
+    const onPointerDown = (e: PointerEvent): void => {
+      if (e.clientX !== 0 || e.clientY !== 0) {
+        lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      }
+    };
+    window.addEventListener('pointermove', onPointerMove, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [sidebarCollapsed, peek, cancelPeekLeave, schedulePeekLeave]);
 
   // 平台分流：Linux 无 WCO 叠加层（契约 144）—— 顶栏右簇改与下方内容行同构对齐
   // （铃铛居中于 48px 槽位 = 右侧 rail 列心；性能徽标右缘 = 内容行 px-5 右缘）。
@@ -465,9 +599,17 @@ export default function App(): JSX.Element {
         {sidebarCollapsed && (
           <>
             {/* 折叠态：左缘隐形热区（悬停浮出侧栏预览；常驻展开用标题栏按钮） */}
-            <div className="absolute bottom-0 left-0 top-0 z-20 w-2" onMouseEnter={peekEnter} onMouseLeave={peekLeave} />
+            <div
+              ref={peekHotzoneRef}
+              data-sidebar-peek-hotzone
+              className="absolute bottom-0 left-0 top-0 z-20 w-2"
+              onMouseEnter={peekEnter}
+              onMouseLeave={peekLeave}
+            />
             {/* 悬浮浮出的侧栏（overlay，不挤压内容区） */}
             <div
+              ref={peekPanelRef}
+              data-sidebar-peek={peek ? 'open' : 'closed'}
               onMouseEnter={peekEnter}
               onMouseLeave={peekLeave}
               style={{ marginLeft: peek ? 0 : -sidebarWidth }}
@@ -475,7 +617,9 @@ export default function App(): JSX.Element {
                 peek ? 'opacity-100' : 'opacity-0'
               }`}
             >
-              <Sidebar overlay />
+              <SidebarOverlayContext.Provider value={sidebarOverlayApi}>
+                <Sidebar overlay />
+              </SidebarOverlayContext.Provider>
             </div>
           </>
         )}
