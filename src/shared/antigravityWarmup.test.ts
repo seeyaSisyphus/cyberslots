@@ -8,6 +8,9 @@ import {
   mergeAntigravityCatalogModels,
 } from './antigravity';
 import {
+  areAllEnabledWarmupChannelsRolling,
+  planAntigravityChannelWake,
+  type AntigravityWarmupChannelLedger,
   antigravityModelsForChannel,
   antigravityWarmupCatalogFromWire,
   antigravityWarmupConfiguredAccounts,
@@ -380,5 +383,144 @@ describe('antigravityWarmup shared helpers', () => {
       className: 'text-err',
       rawError: 'acp crashed',
     });
+  });
+});
+
+describe('antigravityWarmup · 唤醒计划与滚动判定', () => {
+  const stagger = (): number => 60_000;
+  const resetAt = NOW + 6 * 86_400_000;
+
+  it('planAntigravityChannelWake：tier 跳过、冷却预约、休眠计划与重置计划复用', () => {
+    const tierLedger: AntigravityWarmupChannelLedger = {};
+    expect(planAntigravityChannelWake(tierLedger, { action: 'skip', outcome: 'skipped-tier' }, undefined, NOW, stagger)).toBe(false);
+    const tierCleared: AntigravityWarmupChannelLedger = { plannedResetAt: 1, plannedWakeAt: 2 };
+    expect(
+      planAntigravityChannelWake(tierCleared, { action: 'skip', outcome: 'skipped-tier' }, undefined, NOW, stagger),
+    ).toBe(true);
+    expect(tierCleared.plannedResetAt).toBeUndefined();
+    expect(tierCleared.plannedWakeAt).toBeUndefined();
+
+    const cooldownValid: AntigravityWarmupChannelLedger = { plannedResetAt: resetAt, plannedWakeAt: resetAt + 1 };
+    expect(
+      planAntigravityChannelWake(
+        cooldownValid,
+        { action: 'skip', outcome: 'skipped-cooldown', nextWakeAt: resetAt },
+        undefined,
+        NOW,
+        stagger,
+      ),
+    ).toBe(false);
+
+    const cooldownNew: AntigravityWarmupChannelLedger = {};
+    expect(
+      planAntigravityChannelWake(
+        cooldownNew,
+        { action: 'skip', outcome: 'skipped-cooldown', nextWakeAt: resetAt },
+        undefined,
+        NOW,
+        stagger,
+      ),
+    ).toBe(true);
+    expect(cooldownNew.plannedResetAt).toBe(resetAt);
+    expect(cooldownNew.plannedWakeAt).toBe(resetAt + 60_000);
+
+    const futureWake: AntigravityWarmupChannelLedger = { plannedWakeAt: NOW + 5_000 };
+    expect(
+      planAntigravityChannelWake(
+        futureWake,
+        { action: 'skip', outcome: 'skipped-cooldown' },
+        undefined,
+        NOW,
+        stagger,
+      ),
+    ).toBe(false);
+
+    const staleWake: AntigravityWarmupChannelLedger = { plannedWakeAt: NOW - 5_000 };
+    expect(
+      planAntigravityChannelWake(
+        staleWake,
+        { action: 'skip', outcome: 'skipped-cooldown' },
+        undefined,
+        NOW,
+        stagger,
+      ),
+    ).toBe(true);
+    expect(staleWake.plannedWakeAt).toBe(NOW + 60_000);
+    expect(staleWake.plannedResetAt).toBeUndefined();
+
+    const matchingReset: AntigravityWarmupChannelLedger = { plannedResetAt: resetAt, plannedWakeAt: resetAt + 1 };
+    expect(planAntigravityChannelWake(matchingReset, { action: 'warm' }, resetAt, NOW, stagger)).toBe(false);
+
+    const matchingDormant: AntigravityWarmupChannelLedger = { plannedWakeAt: NOW + 1_000 };
+    expect(planAntigravityChannelWake(matchingDormant, { action: 'warm' }, undefined, NOW, stagger)).toBe(false);
+
+    const newReset: AntigravityWarmupChannelLedger = { plannedResetAt: 1, plannedWakeAt: 2 };
+    expect(planAntigravityChannelWake(newReset, { action: 'warm' }, resetAt, NOW, stagger)).toBe(true);
+    expect(newReset.plannedResetAt).toBe(resetAt);
+    expect(newReset.plannedWakeAt).toBe(NOW + 60_000);
+
+    const dormant: AntigravityWarmupChannelLedger = { plannedResetAt: 1 };
+    expect(planAntigravityChannelWake(dormant, { action: 'warm' }, undefined, NOW, stagger)).toBe(true);
+    expect(dormant.plannedResetAt).toBeUndefined();
+    expect(dormant.plannedWakeAt).toBe(NOW + 60_000);
+  });
+
+  it('areAllEnabledWarmupChannelsRolling：全禁用、quota 窗口、台账与观测滚动', () => {
+    const settings = defaultAntigravityWarmupSettings();
+    const disabled = {
+      ...settings,
+      channels: { thirdParty: { enabled: false }, gemini: { enabled: false } },
+    };
+    expect(areAllEnabledWarmupChannelsRolling(undefined, undefined, disabled, NOW)).toBe(true);
+    expect(areAllEnabledWarmupChannelsRolling(undefined, undefined, settings, NOW)).toBe(false);
+
+    const rollingQuota = {
+      queriedAt: NOW,
+      windows: [
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: 'weekly' as const, remainingFraction: 0.5, resetsAt: resetAt },
+      ],
+    };
+    expect(areAllEnabledWarmupChannelsRolling(undefined, rollingQuota, settings, NOW)).toBe(true);
+
+    const warmQuota = {
+      queriedAt: NOW,
+      windows: [
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+    expect(areAllEnabledWarmupChannelsRolling(undefined, warmQuota, settings, NOW)).toBe(false);
+
+    const tierLedger = {
+      thirdParty: { lastResult: { channel: 'thirdParty' as const, outcome: 'skipped-tier' as const, at: NOW } },
+      gemini: { lastResult: { channel: 'gemini' as const, outcome: 'skipped-tier' as const, at: NOW } },
+    };
+    expect(areAllEnabledWarmupChannelsRolling(tierLedger, undefined, settings, NOW)).toBe(true);
+    expect(areAllEnabledWarmupChannelsRolling({ thirdParty: {} }, undefined, settings, NOW)).toBe(false);
+
+    const exactLedger = {
+      thirdParty: { lastWarmedResetsAt: resetAt },
+      gemini: { lastWarmedResetsAt: resetAt },
+    };
+    expect(areAllEnabledWarmupChannelsRolling(exactLedger, undefined, settings, NOW)).toBe(true);
+
+    const observedLedger = {
+      thirdParty: { lastObservedResetsAt: resetAt, lastObservedRemaining: 0.5 },
+      gemini: { lastObservedResetsAt: resetAt, lastObservedRemaining: 0.5 },
+    };
+    expect(areAllEnabledWarmupChannelsRolling(observedLedger, undefined, settings, NOW)).toBe(true);
+
+    const fullObserved = {
+      thirdParty: { lastObservedResetsAt: resetAt, lastObservedRemaining: 1 },
+      gemini: { lastObservedResetsAt: resetAt, lastObservedRemaining: 1 },
+    };
+    expect(areAllEnabledWarmupChannelsRolling(fullObserved, undefined, settings, NOW)).toBe(false);
+
+    const expired = {
+      thirdParty: { lastObservedResetsAt: NOW - 1 },
+      gemini: { lastObservedResetsAt: NOW - 1 },
+    };
+    expect(areAllEnabledWarmupChannelsRolling(expired, undefined, settings, NOW)).toBe(false);
   });
 });
