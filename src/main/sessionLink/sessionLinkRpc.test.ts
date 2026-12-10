@@ -263,7 +263,7 @@ describe('OutboxStore + RPC + Projection SessionLink parity', () => {
       rootSessionId: 's1',
       via: 'ui' as const,
       summary: 'X'.repeat(4_000),
-      error: 'Err secret sk-0123456789abcdef0123456789abcdef',
+      error: 'Err secret [redacted-placeholder]',
       clientNonce: 'n'.repeat(64),
       clientNonceKey: 'k'.repeat(64),
     }));
