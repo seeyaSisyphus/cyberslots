@@ -1,5 +1,16 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-12-10 追加（内置浏览器地址栏超长 URL 显示省略号 —— 内嵌面板胶囊与弹出窗 Omnibox 同口径 · 失焦省略号 / 聚焦交给原生编辑滚动，详见 [04-features/04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) 末节与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报「内置浏览器地址栏，url 超出宽度范围应该显示省略号」。
+> - **① 判据：功能设计遗漏（地址栏只规划了常规长度 URL 的展示，漏了超长 URL 的展示口径）** —— 地址栏输入框沿用 `<input>` 的 UA 默认表现：文本超宽时按字符硬切，路径中段被截断且没有任何省略提示，用户看不出「后面还有」；而同一面板的 URL 池、书签行、页签标题早已统一 `truncate` 省略号口径，地址栏是唯一没被这条展示约定覆盖的文本面。不是某处写错，是缺一条展示约定。
+> - **② 内嵌面板胶囊（`src/renderer/src/components/WebBrowserPanel.tsx`）** —— 地址输入框类名补 `text-ellipsis`（Tailwind `text-overflow: ellipsis`）；`<input>` 的 UA 默认 `overflow: hidden` 已负责裁切，故**不写 `truncate`**（契约 270 禁止 `truncate` 与显式 `overflow-*` 同元素混用，且其 `min-width: 0` / `overflow-x: clip` 对输入框无意义）。
+> - **③ 弹出窗 Omnibox（`src/renderer/popup.html`）** —— `#addr` 胶囊规则补 `text-overflow: ellipsis`，与内嵌面板同一条口径（弹出态是同一地址栏的另一宿主，不能一边省略一边硬切）。
+> - **④ 交互口径：失焦省略、聚焦让位** —— 失焦态尾部显示 `…`；一旦聚焦，Chromium 原生让位给编辑滚动（省略号消失、光标可见、可继续滚动看全文），与 Chrome 自身 Omnibox 行为一致 —— 展示用省略号，编辑不让省略号吃掉可编辑区。
+> - **⑤ 未改动面** —— 无 i18n 键、无 IPC / 主进程改动、无新增依赖；URL 池下拉、书签行、页签标题的既有 `truncate` 不变。
+> - **⑥ 验证与待实测** —— 定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx` **2 文件 / 23 例全绿**；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；`npm run scope:check` 通过；另做两项机制实测 —— Tailwind 管线由改动文件确实生成 `.text-ellipsis { text-overflow: ellipsis }`，Chromium（与 Electron 同引擎）实测「失焦出省略号 / 聚焦自动滚动」。按契约 417 **未跑全量**。**待用户实测**：面板地址栏输入长 URL 回车后点消息区让地址栏失焦 → 尾部出现 `…` 而非硬切；点回地址栏 → 省略号消失、可正常编辑滚动；弹出到独立窗口后重复同样两步，观感一致。
+> - **⑦ 行为口诀** —— **「地址栏是输入框，但没在编辑时它就是一行展示文本 —— 失焦给省略号，聚焦把场地让给光标」**。
+>
+> 最后更新：2026-12-10（**内置浏览器地址栏超长 URL 省略号** —— 判据属功能设计遗漏（地址栏未规划超长 URL 的展示口径，硬切无提示）。内嵌面板输入框补 `text-ellipsis`、弹出窗 `#addr` 补 `text-overflow: ellipsis`，共用「失焦省略号 / 聚焦原生编辑滚动」一条口径；不写 `truncate`（契约 270），无 i18n / IPC 改动。定向 2 文件 23 例全绿、`typecheck` 四段 exit 0、`scope:check` 通过，按契约 417 未跑全量，真机**待用户实测**）
+
 > 🆕 **2026-12-10 追加（codex `0.175.0` 观察期 → 正式转正 —— 复用同一候选零重录 · 13 场景结构零差异 · live 基线仅 `basic-turn` 事件序位移，详见 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 顶节与 [00-changelog.md](00-changelog.md) 同日条目）**：用户要求把 codex `0.175.0` 从观察期转正。转正前 dry-run 已确认 13 场景零结构差异、语义评估 PASS、无阻断项，遂用 `engine-doctor --engine codex --from <观察期候选目录> --out .dev/engine-doctor/codex-graduate-0.175.0 --promote --graduate --write` 走唯一写口。
 > - **① 判据：非 bug，属引擎认证状态收口（观察期 → 正式认证）** —— 观察期晋级（提交 `057a1c2b4`）已把 13 场景 probe 证据与审阅记录落账；本轮只做「零事故后转正」这一状态跃迁，不改适配器、不改方言目录、不重录 wire。
 > - **② 复用同一候选、零额外 CLI 录制** —— 13 场景全部「复用 `--from` 已录制证据」，`approval` 另复录第 2 次做同版本方差（run1 vs run2 结构 0）；结论「全部场景录制成功；无结构差异」，帧普查新增帧类型无、未分类帧（阻断晋级）无；覆盖 `covered=81 / extra=48 / legacy=1 / n/a=6 / notRecordable=1 / blocked=0 / drift=5 / missing=0`。

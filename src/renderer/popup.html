@@ -593,7 +593,9 @@
       height: 16px;
     }
 
-    /* 地址栏：Chrome 经典大圆角胶囊 Omnibox */
+    /* 地址栏：Chrome 经典大圆角胶囊 Omnibox。
+       text-overflow: ellipsis —— 长 URL 在失焦态显示省略号（聚焦态 Chromium 原生让位给
+       编辑滚动，不遮挡光标）；input 的 UA 默认 overflow:hidden 已提供裁切。 */
     #addr {
       flex: 1 1 auto;
       min-width: 140px;
@@ -605,6 +607,7 @@
       color: var(--input-fg);
       font-size: 12.5px;
       padding: 0 14px;
+      text-overflow: ellipsis;
       outline: none;
       margin: 0 4px;
       transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;

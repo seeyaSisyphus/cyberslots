@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-12-10 追加（内置浏览器地址栏超长 URL 显示省略号 —— 内嵌面板胶囊与弹出窗 Omnibox 同口径 · 失焦省略号 / 聚焦交给原生编辑滚动，详见 [index.md](index.md) 同日条目与 [04-features/04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) 末节）**：用户报「内置浏览器地址栏，url 超出宽度范围应该显示省略号」。
+> - **① 判据：功能设计遗漏** —— 地址栏输入框沿用 `<input>` 的 UA 默认表现：文本超宽时按字符硬切，路径中段被截断且没有任何省略提示，看不出「后面还有」；而同一面板的 URL 池 / 书签行 / 页签标题早已统一 `truncate` 省略号口径，地址栏是唯一没被这条展示约定覆盖的文本面。
+> - **② 内嵌面板胶囊** —— `WebBrowserPanel.tsx` 地址输入框类名补 `text-ellipsis`；`<input>` 的 UA 默认 `overflow: hidden` 已提供裁切，故**不写 `truncate`**（契约 270 禁止 `truncate` 与显式 `overflow-*` 同元素混用）。
+> - **③ 弹出窗 Omnibox** —— `src/renderer/popup.html` 的 `#addr` 胶囊规则补 `text-overflow: ellipsis`；弹出态是同一地址栏的另一宿主，两侧同口径，不能一边省略一边硬切。
+> - **④ 交互口径：失焦省略、聚焦让位** —— 失焦态尾部显示 `…`；聚焦后 Chromium 原生让位给编辑滚动（省略号消失、光标可见、可滚动看全文），与 Chrome 自身 Omnibox 一致。
+> - **⑤ 验证与待实测** —— 定向 Vitest `WebBrowserPanel.airspace` + `WebBrowserPanel.popupFocus` **2 文件 / 23 例全绿**；`npm run typecheck` 四段 exit 0、`scope:check` 通过；Tailwind 管线实测生成 `.text-ellipsis { text-overflow: ellipsis }`，Chromium（同引擎）实测失焦出省略号 / 聚焦自动滚动。按契约 417 **未跑全量**。**待用户实测**：面板地址栏输入长 URL 回车后失焦 → 尾部 `…`；点回地址栏 → 省略号消失、可编辑滚动；弹出独立窗后同两步观感一致。
+>
+> 最后更新：2026-12-10（**内置浏览器地址栏超长 URL 省略号** —— 判据属功能设计遗漏（地址栏未规划超长 URL 展示口径，硬切无提示）。内嵌面板 `text-ellipsis` + 弹出窗 `#addr` `text-overflow: ellipsis`，共用「失焦省略号 / 聚焦原生编辑滚动」；不写 `truncate`（契约 270），无 i18n / IPC 改动。定向 2 文件 23 例全绿、`typecheck` 四段 exit 0、`scope:check` 通过，按契约 417 未跑全量，真机**待用户实测**）
+
 > 🆕 **2026-12-10 追加（codex `0.175.0` 观察期 → 正式转正 —— 复用同一候选零重录 · 13 场景结构零差异 · live 基线仅 `basic-turn` 事件序位移，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 顶节）**：用户要求把 codex `0.175.0` 从观察期转正；转正前 dry-run 已确认零结构差异、语义评估 PASS、无阻断项。
 > - **① 判据：非 bug，属引擎认证状态收口** —— 观察期晋级（提交 `057a1c2b4`）已把 13 场景 probe 证据与审阅记录落账；本轮只做「零事故后转正」的状态跃迁，不改适配器、不改方言目录、不重录 wire。
 > - **② 复用同一候选、零额外 CLI 录制** —— `engine-doctor --engine codex --from <观察期候选目录> --out .dev/engine-doctor/codex-graduate-0.175.0 --promote --graduate --write`；13 场景全部「复用 `--from` 已录制证据」，`approval` 另复录第 2 次做同版本方差（run1 vs run2 结构 0）；结论「全部场景录制成功；无结构差异」，帧普查新增帧类型无、未分类帧无；覆盖 `covered=81 / extra=48 / legacy=1 / n/a=6 / notRecordable=1 / blocked=0 / drift=5 / missing=0`。

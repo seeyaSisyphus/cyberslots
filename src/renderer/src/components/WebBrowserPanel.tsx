@@ -756,12 +756,15 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           {!popped && (
           <div className="relative min-w-0 flex-1">
             <div className="group/addr flex w-full items-center rounded-lg bg-bg/50 px-2.5 py-1 text-[12px] text-ink transition-all duration-150 hover:bg-bg/80 focus-within:bg-bg focus-within:shadow-[0_1px_2px_rgba(0,0,0,0.05)] focus-within:ring-1 focus-within:ring-accent/40">
+              {/* text-ellipsis：URL 超出胶囊宽度时显示省略号（失焦态；聚焦态由 Chromium
+                  原生让位给编辑滚动，不遮挡光标）。input 的 UA 默认 overflow:hidden
+                  已提供裁切，故不写 truncate（契约 270 禁止与显式 overflow-* 混用）。 */}
               <input
                 ref={addrRef}
                 value={address}
                 placeholder={t('webAddressPlaceholder')}
                 spellCheck={false}
-                className="w-full bg-transparent text-[12px] text-ink placeholder:text-ink-faint outline-none"
+                className="w-full bg-transparent text-[12px] text-ink text-ellipsis placeholder:text-ink-faint outline-none"
                 onChange={(e) => setAddress(e.target.value)}
                 onFocus={() => { clearAddrBlurTimer(); setAddrFocused(true); loadPool(); loadChromeHistory(); }}
                 onBlur={() => {

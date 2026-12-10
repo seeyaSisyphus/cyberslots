@@ -731,3 +731,18 @@ SGVsbG8gd29ybGQ…
 
 **行为口诀**：**「页面在哪个窗口，地址栏就只留在那个窗口 —— 主窗面板只剩占位与唤回」**。
 
+
+## 地址栏超长 URL 显示省略号（内嵌面板与弹出窗 Omnibox 同口径，2026-12-10）
+
+**背景与判据（功能设计遗漏收口，非纯代码 bug）**：用户报「内置浏览器地址栏，url 超出宽度范围应该显示省略号」。核对确认不是某处写错：地址栏沿用 `<input>` 的 UA 默认表现 —— 文本超宽时按字符硬切，路径中段被截断且没有任何省略提示，看不出「后面还有」；而同一面板的 URL 池、书签行、页签标题早已统一 `truncate` 省略号口径。地址栏是唯一没被这条展示约定覆盖的文本面，属「地址栏只规划了常规长度 URL 的展示，漏了超长 URL」的功能设计遗漏。
+
+**落地实现**：
+
+- **内嵌面板胶囊（`src/renderer/src/components/WebBrowserPanel.tsx`）** —— 地址输入框类名补 `text-ellipsis`（= `text-overflow: ellipsis`）。`<input>` 的 UA 默认 `overflow: hidden` 已提供裁切，故**不写 `truncate`**：契约 270 禁止 `truncate` 与显式 `overflow-*` 同元素混用，且 `.truncate` 的 `min-width: 0` / `overflow-x: clip` 对输入框没有意义。
+- **弹出窗 Omnibox（`src/renderer/popup.html`）** —— `#addr` 的胶囊规则补 `text-overflow: ellipsis`；弹出态是同一地址栏的另一宿主，两侧必须同一条口径，不能一边省略一边硬切。
+- **交互口径：失焦省略、聚焦让位** —— 失焦态尾部显示 `…`；聚焦后 Chromium 原生让位给编辑滚动（省略号消失、光标可见、可继续滚动看全文），与 Chrome 自身 Omnibox 行为一致 —— 展示用省略号，编辑不让省略号吃掉可编辑区。
+- **未改动面** —— 无 i18n 键、无 IPC / 主进程改动、无新增依赖；URL 池下拉、书签行、页签标题的既有 `truncate` 不变。
+
+**验证与待实测**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx` → **2 文件 / 23 例全绿**；`npm run typecheck` 四段（node / web 含 `ui-guard` / `contract-verify` 等全链静态守卫 / mobile / tests）exit 0；`npm run scope:check` 通过。另做两项机制实测：① 本项目 Tailwind 管线（`tailwindcss -c tailwind.config.js --content` 指向改动文件）确实产出 `.text-ellipsis { text-overflow: ellipsis }`；② Chromium（与 Electron 同引擎）实测 `<input>` 加 `text-overflow: ellipsis` 后失焦出省略号、聚焦自动滚动。按契约 417 **未跑全量**。**待用户实测**：① 面板地址栏输入一条长 URL 回车，点消息区让地址栏失焦 → 尾部显示 `…`（不再硬切）；② 点回地址栏 → 省略号消失、可正常编辑与滚动；③ 弹出到独立窗口后重复 ①②，观感一致。
+
+**行为口诀**：**「地址栏是输入框，但没在编辑时它就是一行展示文本 —— 失焦给省略号，聚焦把场地让给光标」**。
