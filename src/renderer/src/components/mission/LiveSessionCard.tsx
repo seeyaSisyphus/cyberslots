@@ -20,6 +20,12 @@ import { fmtShort, timeAgo } from '@shared/format';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
+import {
+  LIVE_CARD_INITIAL_TURNS,
+  expandLiveCardTurns,
+  loadEarlierLiveTail,
+  useLiveTailStore,
+} from '../../store/chatStoreLiveTail';
 import { worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import Composer, { type ComposerHandoverState } from '../Composer';
@@ -89,6 +95,7 @@ function LiveSessionCardInner({
 }: LiveSessionCardProps): JSX.Element {
   const t = useT();
   const model = useSessionCardModel(meta, { viewMode: 'live', column });
+  const turnLimit = useLiveTailStore((s) => s.turnLimits[meta.id] ?? LIVE_CARD_INITIAL_TURNS);
   const [retrying, setRetrying] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [resuming, setResuming] = useState(false);
@@ -178,6 +185,22 @@ function LiveSessionCardInner({
   const handleOpenZoom = useCallback(() => {
     onOpenQuickZoom(meta.id, composerActive ? handoverRef?.current?.() : undefined);
   }, [meta.id, composerActive, handoverRef, onOpenQuickZoom]);
+
+  const handleLoadEarlier = useCallback(async (): Promise<boolean> => {
+    if (model.uiHydrated) {
+      expandLiveCardTurns(meta.id);
+      return true;
+    }
+    if (typeof window !== 'undefined' && typeof window.cyberslots?.sessionMessagesTail === 'function') {
+      return loadEarlierLiveTail(meta.id, meta.updatedAt);
+    }
+    if (onForceLoad) {
+      expandLiveCardTurns(meta.id);
+      onForceLoad(meta.id);
+      return true;
+    }
+    return false;
+  }, [model.uiHydrated, meta.id, meta.updatedAt, onForceLoad]);
 
   const floatingReplyButton = (
     <div className="absolute bottom-3 right-3 z-10">
@@ -466,11 +489,11 @@ function LiveSessionCardInner({
         </div>
       )}
 
-      {/* 最近 2 轮实时消息流 */}
+      {/* 实时消息流：默认展示最近 2 轮，上滑到顶自动在卡内续加载更早轮次 */}
       <SessionStreamBody
         sessionId={meta.id}
         messages={model.messages ?? EMPTY_MESSAGES}
-        maxTurns={2}
+        maxTurns={turnLimit}
         fetchTurnCosts={false}
         disableTranscriptHost={true}
         showPermissionSheet={!quickZoomActive}
@@ -478,6 +501,9 @@ function LiveSessionCardInner({
         containOverscroll={false}
         omittedTurnsOverride={model.liveTailOmittedTurns}
         hasEarlierOverride={model.liveTailHasEarlier}
+        onLoadEarlier={handleLoadEarlier}
+        loadingEarlier={model.liveTailLoadingOlder}
+        earlierError={model.liveTailLoadOlderError}
         emptyText={
           !model.liveStreamReady
             ? model.liveLoadError || (hydrationDeferred ? t('mcHydrateDeferred') : t('loading'))

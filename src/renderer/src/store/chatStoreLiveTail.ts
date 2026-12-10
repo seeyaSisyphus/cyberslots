@@ -19,9 +19,13 @@ import { rlog } from '../log/logger';
 export const LIVE_TAIL_MAX_CONCURRENCY = 3;
 export const LIVE_TAIL_MAX_ENTRIES = 32;
 export const LIVE_TAIL_MAX_BYTES = 16 * 1024 * 1024;
+export const LIVE_CARD_INITIAL_TURNS = 2;
+export const LIVE_CARD_LOAD_OLDER_STEP = 8;
 
 export interface LiveTailEntry {
   messages: UnifiedMessage[];
+  /** 当前尾段快照所覆盖的最近轮数上限（上滑续加载时递增）。 */
+  maxTurns: number;
   /** 精确省略的更早内容轮数；大快照局部读取时为 null（配合 hasEarlier 显示泛化提示）。 */
   omittedTurns: number | null;
   hasEarlier: boolean;
@@ -29,6 +33,10 @@ export interface LiveTailEntry {
   bytes: number;
   loading: boolean;
   error?: string;
+  /** 已有尾段展示时正在向上续加载更早轮次（保留已显示消息，不退回全卡加载中）。 */
+  loadingOlder?: boolean;
+  /** 向上续加载失败时的错误文案（保留已显示消息，仅顶部提示重试）。 */
+  loadOlderError?: string;
 }
 
 export interface LiveTailRequest {
@@ -43,6 +51,8 @@ export interface LiveTailRequest {
 
 interface LiveTailStoreState {
   entries: Record<string, LiveTailEntry>;
+  /** 各实况卡片当前展开展示的最近轮数上限（默认 LIVE_CARD_INITIAL_TURNS，上滑续加载递增）。 */
+  turnLimits: Record<string, number>;
   /** 仅在被截断/显式失效时递增，唤醒 useViewportHydration 复核可见卡片，避免正常缓存写入引发重算。 */
   invalidationSeq: number;
 }
@@ -53,21 +63,60 @@ interface QueuedTailTask {
   maxTurns: number;
   priority: number;
   force: boolean;
+  expandTurnLimit?: boolean;
   isWanted?: () => boolean;
+  waiters: Array<(ok: boolean) => void>;
 }
 
 export const useLiveTailStore = create<LiveTailStoreState>(() => ({
   entries: {},
+  turnLimits: {},
   invalidationSeq: 0,
 }));
 
 const pendingQueue: QueuedTailTask[] = [];
-const inFlightBySession = new Map<string, { seq: number; updatedAt: number; bridgeFn: unknown }>();
+const inFlightBySession = new Map<
+  string,
+  { seq: number; updatedAt: number; maxTurns: number; bridgeFn: unknown; waiters: Array<(ok: boolean) => void> }
+>();
 const activeInFlightTokens = new Set<number>();
 const latestSessionSeq = new Map<string, number>();
 const touchedAt = new Map<string, number>();
 let nextGlobalSeq = 0;
 let protectedIds: ReadonlySet<string> = new Set();
+
+function resolveWaiters(waiters: readonly ((ok: boolean) => void)[] | undefined, ok: boolean): void {
+  if (!waiters || waiters.length === 0) return;
+  for (const fn of waiters) fn(ok);
+}
+
+/** 查询某张实况卡当前展开的轮数上限（默认 2 轮）。 */
+export function getLiveCardTurnLimit(sessionId: string): number {
+  return useLiveTailStore.getState().turnLimits[sessionId] ?? LIVE_CARD_INITIAL_TURNS;
+}
+
+/** 同步递增全量已水合/回退卡片的展开轮数上限，返回递增后的新上限。 */
+export function expandLiveCardTurns(sessionId: string, step = LIVE_CARD_LOAD_OLDER_STEP): number {
+  const safeStep = Math.max(1, Math.floor(step));
+  let nextLimit = LIVE_CARD_INITIAL_TURNS + safeStep;
+  useLiveTailStore.setState((s) => {
+    const cur = s.turnLimits[sessionId] ?? LIVE_CARD_INITIAL_TURNS;
+    nextLimit = cur + safeStep;
+    return {
+      turnLimits: {
+        ...s.turnLimits,
+        [sessionId]: nextLimit,
+      },
+    };
+  });
+  return nextLimit;
+}
+
+/** 重置全部卡片的临时展开轮数（离开总控台时调用，保留条目缓存但恢复首屏 2 轮视角）。 */
+export function resetLiveCardTurnLimits(): void {
+  if (Object.keys(useLiveTailStore.getState().turnLimits).length === 0) return;
+  useLiveTailStore.setState({ turnLimits: {} });
+}
 
 const tailBytesCache = new WeakMap<readonly UnifiedMessage[], number>();
 
@@ -146,64 +195,110 @@ function evictOverflowEntries(): void {
 
   useLiveTailStore.setState((s) => {
     const next = { ...s.entries };
+    const nextTurnLimits = { ...s.turnLimits };
     let changed = false;
+    let limitsChanged = false;
     for (const id of toDrop) {
       if (id in next) {
         delete next[id];
         changed = true;
       }
+      if (id in nextTurnLimits) {
+        delete nextTurnLimits[id];
+        limitsChanged = true;
+      }
     }
-    return changed ? { entries: next } : s;
+    if (!changed && !limitsChanged) return s;
+    return {
+      ...(changed ? { entries: next } : {}),
+      ...(limitsChanged ? { turnLimits: nextTurnLimits } : {}),
+    };
   });
+}
+
+function isTailCacheSatisfied(entry: LiveTailEntry | undefined, updatedAt: number, maxTurns: number): boolean {
+  if (!entry || entry.loading || entry.error) return false;
+  if (entry.updatedAt < updatedAt) return false;
+  return entry.maxTurns >= maxTurns || !entry.hasEarlier;
 }
 
 function pumpTailQueue(): void {
   if (pendingQueue.length === 0) return;
   pendingQueue.sort((a, b) => a.priority - b.priority);
+  const deferredSameSession: QueuedTailTask[] = [];
 
   while (activeInFlightTokens.size < LIVE_TAIL_MAX_CONCURRENCY && pendingQueue.length > 0) {
     const task = pendingQueue.shift()!;
     if (!task.force && task.isWanted && !task.isWanted()) {
+      resolveWaiters(task.waiters, false);
       continue;
     }
     const bridge = typeof window !== 'undefined' ? window.cyberslots?.sessionMessagesTail : undefined;
     if (typeof bridge !== 'function') {
-      pendingQueue.length = 0;
-      return;
+      resolveWaiters(task.waiters, false);
+      while (pendingQueue.length > 0) {
+        resolveWaiters(pendingQueue.shift()!.waiters, false);
+      }
+      break;
     }
     const existing = useLiveTailStore.getState().entries[task.sessionId];
-    if (
-      !task.force &&
-      existing &&
-      !existing.loading &&
-      !existing.error &&
-      existing.updatedAt >= task.updatedAt
-    ) {
+    if (!task.force && isTailCacheSatisfied(existing, task.updatedAt, task.maxTurns)) {
       touchedAt.set(task.sessionId, Date.now());
+      if (task.expandTurnLimit) {
+        useLiveTailStore.setState((s) => ({
+          turnLimits: {
+            ...s.turnLimits,
+            [task.sessionId]: Math.max(s.turnLimits[task.sessionId] ?? LIVE_CARD_INITIAL_TURNS, task.maxTurns),
+          },
+        }));
+      }
+      resolveWaiters(task.waiters, true);
       continue;
     }
     const inflight = inFlightBySession.get(task.sessionId);
-    if (!task.force && inflight && inflight.bridgeFn === bridge && inflight.updatedAt >= task.updatedAt) {
+    if (inflight) {
+      if (
+        !task.force &&
+        inflight.bridgeFn === bridge &&
+        inflight.updatedAt >= task.updatedAt &&
+        inflight.maxTurns >= task.maxTurns
+      ) {
+        inflight.waiters.push(...task.waiters);
+        continue;
+      }
+      // 同一会话已有在途请求且本次需要更大轮数或强制刷新：保留顺序等上一拍落定后再派发，避免双并发互相覆盖。
+      deferredSameSession.push(task);
       continue;
     }
 
     const seq = ++nextGlobalSeq;
     latestSessionSeq.set(task.sessionId, seq);
-    inFlightBySession.set(task.sessionId, { seq, updatedAt: task.updatedAt, bridgeFn: bridge });
+    const waiters = [...task.waiters];
+    inFlightBySession.set(task.sessionId, {
+      seq,
+      updatedAt: task.updatedAt,
+      maxTurns: task.maxTurns,
+      bridgeFn: bridge,
+      waiters,
+    });
     activeInFlightTokens.add(seq);
 
     void bridge(task.sessionId, task.maxTurns)
       .then((res) => {
         activeInFlightTokens.delete(seq);
-        if (inFlightBySession.get(task.sessionId)?.seq === seq) {
+        const curInflight = inFlightBySession.get(task.sessionId);
+        if (curInflight?.seq === seq) {
           inFlightBySession.delete(task.sessionId);
         }
         if (latestSessionSeq.get(task.sessionId) !== seq) {
+          const latestEntry = useLiveTailStore.getState().entries[task.sessionId];
+          resolveWaiters(waiters, isTailCacheSatisfied(latestEntry, task.updatedAt, task.maxTurns));
           pumpTailQueue();
           return;
         }
         const curBefore = useLiveTailStore.getState().entries[task.sessionId];
-        if (!task.force && curBefore && !curBefore.loading && !curBefore.error && curBefore.updatedAt > task.updatedAt) {
+        if (!task.force && isTailCacheSatisfied(curBefore, task.updatedAt, task.maxTurns) && curBefore!.updatedAt > task.updatedAt) {
+          resolveWaiters(waiters, true);
           pumpTailQueue();
           return;
         }
@@ -213,34 +308,46 @@ function pumpTailQueue(): void {
         let committed = false;
         useLiveTailStore.setState((s) => {
           const cur = s.entries[task.sessionId];
-          if (!task.force && cur && !cur.loading && !cur.error && cur.updatedAt > task.updatedAt) {
+          if (!task.force && isTailCacheSatisfied(cur, task.updatedAt, task.maxTurns) && cur!.updatedAt > task.updatedAt) {
             return s;
           }
           committed = true;
+          const nextLimit = task.expandTurnLimit
+            ? Math.max(s.turnLimits[task.sessionId] ?? LIVE_CARD_INITIAL_TURNS, task.maxTurns)
+            : s.turnLimits[task.sessionId];
           return {
             entries: {
               ...s.entries,
               [task.sessionId]: {
                 messages,
+                maxTurns: task.maxTurns,
                 omittedTurns: res?.omittedTurns ?? 0,
                 hasEarlier: Boolean(res?.hasEarlier),
                 updatedAt: task.updatedAt,
                 bytes,
                 loading: false,
                 error: undefined,
+                loadingOlder: false,
+                loadOlderError: undefined,
               },
             },
+            ...(nextLimit !== undefined && nextLimit !== s.turnLimits[task.sessionId]
+              ? { turnLimits: { ...s.turnLimits, [task.sessionId]: nextLimit } }
+              : {}),
           };
         });
         if (committed) evictOverflowEntries();
+        resolveWaiters(waiters, true);
         pumpTailQueue();
       })
       .catch((err) => {
         activeInFlightTokens.delete(seq);
-        if (inFlightBySession.get(task.sessionId)?.seq === seq) {
+        const curInflight = inFlightBySession.get(task.sessionId);
+        if (curInflight?.seq === seq) {
           inFlightBySession.delete(task.sessionId);
         }
         if (latestSessionSeq.get(task.sessionId) !== seq) {
+          resolveWaiters(waiters, false);
           pumpTailQueue();
           return;
         }
@@ -248,23 +355,46 @@ function pumpTailQueue(): void {
         const detail = formatTailError(err);
         useLiveTailStore.setState((s) => {
           const prev = s.entries[task.sessionId];
+          // 已有已加载消息时，续加载失败绝不覆盖既有正文、只写顶部 loadOlderError 供重试。
+          if (prev && prev.messages.length > 0) {
+            return {
+              entries: {
+                ...s.entries,
+                [task.sessionId]: {
+                  ...prev,
+                  loading: false,
+                  error: undefined,
+                  loadingOlder: false,
+                  loadOlderError: detail,
+                },
+              },
+            };
+          }
           return {
             entries: {
               ...s.entries,
               [task.sessionId]: {
-                messages: prev?.messages ?? [],
+                messages: [],
+                maxTurns: prev?.maxTurns ?? task.maxTurns,
                 omittedTurns: prev?.omittedTurns ?? 0,
                 hasEarlier: prev?.hasEarlier ?? false,
                 updatedAt: task.updatedAt,
-                bytes: prev?.bytes ?? 0,
+                bytes: 0,
                 loading: false,
                 error: detail,
+                loadingOlder: false,
+                loadOlderError: undefined,
               },
             },
           };
         });
+        resolveWaiters(waiters, false);
         pumpTailQueue();
       });
+  }
+
+  if (deferredSameSession.length > 0) {
+    pendingQueue.push(...deferredSameSession);
   }
 }
 
@@ -274,33 +404,40 @@ export function setProtectedLiveTailIds(ids: ReadonlySet<string>): void {
   evictOverflowEntries();
 }
 
-/** 从已全量水合的内存消息同步提取 2 轮尾段快照（零 IPC，防止原历史被 LRU 淘汰后实况卡闪回「加载中…」）。 */
+/** 从已全量水合的内存消息同步提取尾段快照（零 IPC，防止原历史被 LRU 淘汰后实况卡闪回「加载中…」）。 */
 export function seedLiveTailFromMessages(
   sessionId: string,
   messages: readonly UnifiedMessage[],
   updatedAt: number,
-  maxTurns = 2,
+  maxTurns = LIVE_CARD_INITIAL_TURNS,
 ): void {
+  const state = useLiveTailStore.getState();
+  const existing = state.entries[sessionId];
+  const curLimit = state.turnLimits[sessionId] ?? LIVE_CARD_INITIAL_TURNS;
+  const keepTurns = Math.max(maxTurns, curLimit, existing?.maxTurns ?? LIVE_CARD_INITIAL_TURNS);
+
   // 权威内存版本已就绪：作废任何更旧在途/排队 IPC，防止慢返回反过来覆写最新快照。
   latestSessionSeq.set(sessionId, ++nextGlobalSeq);
   const inflight = inFlightBySession.get(sessionId);
   if (inflight && inflight.updatedAt <= updatedAt) {
     inFlightBySession.delete(sessionId);
+    resolveWaiters(inflight.waiters, true);
   }
   for (let i = pendingQueue.length - 1; i >= 0; i--) {
     const t = pendingQueue[i]!;
     if (t.sessionId === sessionId && !t.force && t.updatedAt <= updatedAt) {
       pendingQueue.splice(i, 1);
+      resolveWaiters(t.waiters, true);
     }
   }
 
-  const sliced = sliceRecentTurns(messages, maxTurns);
-  const existing = useLiveTailStore.getState().entries[sessionId];
+  const sliced = sliceRecentTurns(messages, keepTurns);
   if (
     existing &&
     !existing.loading &&
     !existing.error &&
     existing.updatedAt === updatedAt &&
+    existing.maxTurns >= keepTurns &&
     existing.omittedTurns === sliced.omittedTurns &&
     existing.messages.length === sliced.messages.length &&
     sliced.messages.every((m, i) => m === existing.messages[i])
@@ -315,45 +452,78 @@ export function seedLiveTailFromMessages(
       ...s.entries,
       [sessionId]: {
         messages: sliced.messages,
+        maxTurns: keepTurns,
         omittedTurns: sliced.omittedTurns,
         hasEarlier: sliced.omittedTurns > 0,
         updatedAt,
         bytes,
         loading: false,
         error: undefined,
+        loadingOlder: false,
+        loadOlderError: undefined,
       },
     },
   }));
   evictOverflowEntries();
 }
 
-/** 入队请求指定会话的轻量尾段预览；返回 true 表示已命中缓存或已受理入队。 */
-export function requestLiveTail(req: LiveTailRequest): boolean {
+function enqueueTailRequest(
+  req: LiveTailRequest & { expandTurnLimit?: boolean },
+  waiter?: (ok: boolean) => void,
+): boolean {
   const bridge = typeof window !== 'undefined' ? window.cyberslots?.sessionMessagesTail : undefined;
-  if (typeof bridge !== 'function') return false;
-
-  const maxTurns = req.maxTurns ?? 2;
-  const force = Boolean(req.force);
-  const existing = useLiveTailStore.getState().entries[req.sessionId];
-  if (!force && existing && !existing.loading && !existing.error && existing.updatedAt >= req.updatedAt) {
-    touchedAt.set(req.sessionId, Date.now());
-    return true;
+  if (typeof bridge !== 'function') {
+    waiter?.(false);
+    return false;
   }
 
+  const state = useLiveTailStore.getState();
   const inflight = inFlightBySession.get(req.sessionId);
-  if (!force && inflight && inflight.bridgeFn === bridge && inflight.updatedAt >= req.updatedAt) {
+  const existing = state.entries[req.sessionId];
+  const maxTurns = Math.max(
+    req.maxTurns ?? LIVE_CARD_INITIAL_TURNS,
+    state.turnLimits[req.sessionId] ?? LIVE_CARD_INITIAL_TURNS,
+    existing?.maxTurns ?? LIVE_CARD_INITIAL_TURNS,
+    inflight?.maxTurns ?? LIVE_CARD_INITIAL_TURNS,
+  );
+  const force = Boolean(req.force);
+  if (!force && isTailCacheSatisfied(existing, req.updatedAt, maxTurns)) {
+    touchedAt.set(req.sessionId, Date.now());
+    waiter?.(true);
     return true;
   }
 
-  // 用户手动重试失败项时立刻清错并切回 loading 态给即时反馈。
-  if (force && existing?.error) {
+  if (
+    !force &&
+    inflight &&
+    inflight.bridgeFn === bridge &&
+    inflight.updatedAt >= req.updatedAt &&
+    inflight.maxTurns >= maxTurns
+  ) {
+    if (waiter) inflight.waiters.push(waiter);
+    return true;
+  }
+
+  // 用户手动重试失败项或已有消息基础上向更早续加载时，立刻给出清晰态反馈且绝不清空已有正文。
+  if (existing && (force && existing.error)) {
     useLiveTailStore.setState((s) => {
       const cur = s.entries[req.sessionId];
       if (!cur) return s;
       return {
         entries: {
           ...s.entries,
-          [req.sessionId]: { ...cur, loading: true, error: undefined },
+          [req.sessionId]: { ...cur, loading: true, error: undefined, loadingOlder: false, loadOlderError: undefined },
+        },
+      };
+    });
+  } else if (existing && existing.messages.length > 0 && (maxTurns > existing.maxTurns || (force && existing.loadOlderError))) {
+    useLiveTailStore.setState((s) => {
+      const cur = s.entries[req.sessionId];
+      if (!cur) return s;
+      return {
+        entries: {
+          ...s.entries,
+          [req.sessionId]: { ...cur, loadingOlder: true, loadOlderError: undefined },
         },
       };
     });
@@ -365,17 +535,20 @@ export function requestLiveTail(req: LiveTailRequest): boolean {
     const mergedForce = prev.force || force;
     const prevWanted = prev.isWanted;
     const nextWanted = req.isWanted;
+    const waiters = waiter ? [...prev.waiters, waiter] : prev.waiters;
     pendingQueue[queuedIdx] = {
       sessionId: req.sessionId,
       updatedAt: Math.max(prev.updatedAt, req.updatedAt),
       maxTurns: Math.max(prev.maxTurns, maxTurns),
       priority: Math.min(prev.priority, req.priority),
       force: mergedForce,
+      expandTurnLimit: Boolean(prev.expandTurnLimit || req.expandTurnLimit),
       isWanted: mergedForce
         ? undefined
         : !prevWanted || !nextWanted
           ? undefined
           : () => prevWanted() || nextWanted(),
+      waiters,
     };
   } else {
     pendingQueue.push({
@@ -384,31 +557,88 @@ export function requestLiveTail(req: LiveTailRequest): boolean {
       maxTurns,
       priority: req.priority,
       force,
+      expandTurnLimit: req.expandTurnLimit,
       isWanted: force ? undefined : req.isWanted,
+      waiters: waiter ? [waiter] : [],
     });
   }
   pumpTailQueue();
   return true;
 }
 
+/** 入队请求指定会话的轻量尾段预览；返回 true 表示已命中缓存或已受理入队。 */
+export function requestLiveTail(req: LiveTailRequest): boolean {
+  return enqueueTailRequest(req);
+}
+
+/** 为尾段模式卡片按步长续加载更早轮次（保留已有正文，不截断/污染 chatStore.ui）。 */
+export function loadEarlierLiveTail(
+  sessionId: string,
+  updatedAt: number,
+  step = LIVE_CARD_LOAD_OLDER_STEP,
+): Promise<boolean> {
+  const safeStep = Math.max(1, Math.floor(step));
+  const state = useLiveTailStore.getState();
+  const existing = state.entries[sessionId];
+  const curLimit = state.turnLimits[sessionId] ?? LIVE_CARD_INITIAL_TURNS;
+
+  if (existing && !existing.loading && !existing.error) {
+    if (existing.maxTurns > curLimit) {
+      const nextLimit = Math.min(existing.maxTurns, curLimit + safeStep);
+      useLiveTailStore.setState((s) => ({
+        turnLimits: { ...s.turnLimits, [sessionId]: nextLimit },
+      }));
+      return Promise.resolve(true);
+    }
+    if (!existing.hasEarlier) {
+      return Promise.resolve(true);
+    }
+  }
+
+  const targetTurns = Math.max(curLimit, existing?.maxTurns ?? LIVE_CARD_INITIAL_TURNS) + safeStep;
+  return new Promise<boolean>((resolve) => {
+    enqueueTailRequest(
+      {
+        sessionId,
+        updatedAt,
+        maxTurns: targetTurns,
+        priority: -1,
+        force: true,
+        expandTurnLimit: true,
+      },
+      resolve,
+    );
+  });
+}
+
 function clearSessionTailQueues(sessionId: string): void {
   latestSessionSeq.delete(sessionId);
+  const inflight = inFlightBySession.get(sessionId);
   inFlightBySession.delete(sessionId);
+  resolveWaiters(inflight?.waiters, false);
   touchedAt.delete(sessionId);
   for (let i = pendingQueue.length - 1; i >= 0; i--) {
-    if (pendingQueue[i]!.sessionId === sessionId) pendingQueue.splice(i, 1);
+    if (pendingQueue[i]!.sessionId === sessionId) {
+      const [removed] = pendingQueue.splice(i, 1);
+      resolveWaiters(removed?.waiters, false);
+    }
   }
 }
 
 /** 清理单个会话的尾段缓存与在途序号（会话删除时调用，不保留任何句柄）。 */
 export function forgetLiveTail(sessionId: string): void {
   clearSessionTailQueues(sessionId);
-  if (sessionId in useLiveTailStore.getState().entries) {
+  const state = useLiveTailStore.getState();
+  if (sessionId in state.entries || sessionId in state.turnLimits) {
     useLiveTailStore.setState((s) => {
-      if (!(sessionId in s.entries)) return s;
+      const hasEntry = sessionId in s.entries;
+      const hasLimit = sessionId in s.turnLimits;
+      if (!hasEntry && !hasLimit) return s;
       const next = { ...s.entries };
+      const nextLimits = { ...s.turnLimits };
       delete next[sessionId];
-      return { entries: next };
+      delete nextLimits[sessionId];
+      return { entries: next, turnLimits: nextLimits };
     });
   }
 }
@@ -481,7 +711,12 @@ export function applyLiveTailOps(
   }
   if (nextRaw === entry.messages) return;
 
-  const sliced = sliceRecentTurns(nextRaw, 2);
+  const keepTurns = Math.max(
+    entry.maxTurns,
+    useLiveTailStore.getState().turnLimits[sessionId] ?? LIVE_CARD_INITIAL_TURNS,
+    LIVE_CARD_INITIAL_TURNS,
+  );
+  const sliced = sliceRecentTurns(nextRaw, keepTurns);
   const nextOmitted = entry.omittedTurns === null ? null : entry.omittedTurns + sliced.omittedTurns;
   const nextHasEarlier = entry.hasEarlier || sliced.omittedTurns > 0;
   const bytes = estimateTailBytes(sliced.messages);
@@ -495,6 +730,7 @@ export function applyLiveTailOps(
         [sessionId]: {
           ...cur,
           messages: sliced.messages,
+          maxTurns: keepTurns,
           omittedTurns: nextOmitted,
           hasEarlier: nextHasEarlier,
           bytes,
@@ -595,14 +831,14 @@ export function appendLiveTailNote(sessionId: string, message: UnifiedMessage): 
   evictOverflowEntries();
 }
 
-/** 当 chatStore LRU 淘汰未 pin 历史时：为仍在实况视口的受保护卡同步留种 2 轮尾段（零 IPC），并唤醒 useViewportHydration 复核。 */
+/** 当 chatStore LRU 淘汰未 pin 历史时：为仍在实况视口的受保护卡同步留种尾段（零 IPC），并唤醒 useViewportHydration 复核。 */
 export function onHistoriesEvicted(
   evicted: readonly { id: string; messages: readonly UnifiedMessage[]; updatedAt: number }[],
 ): void {
   if (evicted.length === 0) return;
   for (const item of evicted) {
     if (protectedIds.has(item.id) && item.messages.length > 0) {
-      seedLiveTailFromMessages(item.id, item.messages, item.updatedAt, 2);
+      seedLiveTailFromMessages(item.id, item.messages, item.updatedAt, getLiveCardTurnLimit(item.id));
     }
   }
   useLiveTailStore.setState((s) => ({ invalidationSeq: s.invalidationSeq + 1 }));
@@ -610,6 +846,12 @@ export function onHistoriesEvicted(
 
 /** 仅供单测：彻底清空尾段缓存、并发队列与在途序号。 */
 export function resetLiveTailStoreForTest(): void {
+  for (const inflight of inFlightBySession.values()) {
+    resolveWaiters(inflight.waiters, false);
+  }
+  for (const task of pendingQueue) {
+    resolveWaiters(task.waiters, false);
+  }
   pendingQueue.length = 0;
   inFlightBySession.clear();
   activeInFlightTokens.clear();
@@ -617,5 +859,5 @@ export function resetLiveTailStoreForTest(): void {
   touchedAt.clear();
   nextGlobalSeq = 0;
   protectedIds = new Set();
-  useLiveTailStore.setState({ entries: {}, invalidationSeq: 0 });
+  useLiveTailStore.setState({ entries: {}, turnLimits: {}, invalidationSeq: 0 });
 }

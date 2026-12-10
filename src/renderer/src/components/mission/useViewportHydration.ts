@@ -3,7 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { isHistoryPinned, useChatStore } from '../../store/chatStore';
 import {
   estimateTailBytes,
+  getLiveCardTurnLimit,
   requestLiveTail,
+  resetLiveCardTurnLimits,
   seedLiveTailFromMessages,
   setProtectedLiveTailIds,
   useLiveTailStore,
@@ -514,15 +516,16 @@ export function useViewportHydration(opts: {
       for (let i = 0; i < orderedTail.length; i += 1) {
         const cand = orderedTail[i]!;
         const ui = state.ui[cand.id];
+        const turnLimit = getLiveCardTurnLimit(cand.id);
         if (ui?.hydrated) {
-          // 已在内存中的完整历史直接同步切出 2 轮尾段（零 IPC），后续原历史被 LRU 回收也不闪回加载中。
-          seedLiveTailFromMessages(cand.id, ui.messages, cand.updatedAt, 2);
+          // 已在内存中的完整历史直接同步切出当前展开轮数的尾段（零 IPC），后续原历史被 LRU 回收也不闪回加载中。
+          seedLiveTailFromMessages(cand.id, ui.messages, cand.updatedAt, turnLimit);
           continue;
         }
         requestLiveTail({
           sessionId: cand.id,
           updatedAt: cand.updatedAt,
-          maxTurns: 2,
+          maxTurns: turnLimit,
           priority: i,
           force: false,
           isWanted: () =>
@@ -562,6 +565,7 @@ export function useViewportHydration(opts: {
       activeVisibleSetRef.current.clear();
       graceVisibleSetRef.current.clear();
       setProtectedLiveTailIds(EMPTY_ID_SET);
+      resetLiveCardTurnLimits();
     };
   }, [clearScrollSettle]);
 
@@ -578,7 +582,7 @@ export function useViewportHydration(opts: {
         requestLiveTail({
           sessionId,
           updatedAt,
-          maxTurns: 2,
+          maxTurns: getLiveCardTurnLimit(sessionId),
           priority: -1,
           force: true,
         });

@@ -707,5 +707,38 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     expect(cache.restoreRatio('s-3')).toBeCloseTo(0.25, 5);
     expect(cache.restoreRatio('s-51')).toBeCloseTo(0.25, 5);
   });
+
+  it('acknowledgePrependScroll：长列表顶部前插不误触向下复挂；短列表前插贴底时不浮出回到底部钮', async () => {
+    await render();
+    const el = scroller();
+    geo(el, 1000, 200, 800);
+
+    // 场景 A：用户主动上滑到顶部并打断跟随，前插 600px 后 scrollTop 同步上移 600px
+    await act(async () => {
+      api!.interrupt();
+    });
+    expect(api!.atBottom).toBe(false);
+    scrollHeight = 1600;
+    el.scrollTop = 620;
+    await act(async () => {
+      api!.acknowledgePrependScroll({ wasNotScrollable: false });
+    });
+    // 随后的异步 scroll 事件读取到的 step 应为 0，不得累加 downwardAccum 误判回底
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+
+    // 场景 B：短卡此前不可滚（scrollHeight <= clientHeight），前插后落位贴底缘 -> 收起回到底部钮
+    geo(el, 180, 200, 0);
+    await act(async () => {
+      api!.interrupt();
+    });
+    expect(api!.atBottom).toBe(false);
+    scrollHeight = 900;
+    el.scrollTop = 700;
+    await act(async () => {
+      api!.acknowledgePrependScroll({ wasNotScrollable: true });
+    });
+    expect(api!.atBottom).toBe(true);
+  });
 });
 

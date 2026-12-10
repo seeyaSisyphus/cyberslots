@@ -94,6 +94,11 @@ export interface StickToBottomApi {
    * 跟随，防止跳转落点被在途推流（drip + ResizeObserver）立刻拽回底部。
    */
   interrupt: () => void;
+  /**
+   * 顶部前插更早消息并补偿 scrollTop 后调用：同步内部位移基准与清空累计向下量，
+   * 防止前插写入触发的 scroll 事件被误判为「用户向下回滚」。
+   */
+  acknowledgePrependScroll: (opts?: { wasNotScrollable?: boolean }) => void;
 }
 
 export interface ScrollPositionCache {
@@ -664,5 +669,31 @@ export function useStickToBottom<T>(
     if (el) opts.current.onPersist?.(el, false);
   };
 
-  return { scrollRef, contentRef, atBottom, onScroll, scrollToBottom, interrupt: interruptFn };
+  const acknowledgePrependScroll = (ackOpts?: { wasNotScrollable?: boolean }): void => {
+    const el = scrollRef.current;
+    if (!el) return;
+    lastWritten.current = el.scrollTop;
+    prevScrollTop.current = el.scrollTop;
+    prevScrollHeight.current = el.scrollHeight;
+    prevClientHeight.current = el.clientHeight;
+    downwardAccum.current = 0;
+    downwardIntent.current = false;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (ackOpts?.wasNotScrollable && dist < STICK_AT_EDGE_PX) {
+      interrupted.current = false;
+      upwardGesture.current = false;
+      stickToBottom.current = true;
+      setAtBottom(true);
+    }
+  };
+
+  return {
+    scrollRef,
+    contentRef,
+    atBottom,
+    onScroll,
+    scrollToBottom,
+    interrupt: interruptFn,
+    acknowledgePrependScroll,
+  };
 }

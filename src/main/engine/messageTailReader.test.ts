@@ -358,5 +358,16 @@ describe('messageTailReader & MessageStore.getRecentTurnsForDesktopAsync', () =>
     ]);
     expect(healthyTail.messages.map((m) => m.id)).toContain('a-healthy-j');
     expect(healthyTail.omittedTurns).toBe(2);
+
+    // 实况卡持续向上续加载超过旧 16 轮上限时，可按请求轮数完整向回读取并准确返回剩余轮数
+    const longHistory = buildConversation(30, 4);
+    const longFile = join(dir, 'long-30.json');
+    writeFileSync(longFile, JSON.stringify(longHistory), 'utf8');
+    const twentyFive = await readRecentTurnsFromSnapshotFile(longFile, 25);
+    expect(twentyFive).not.toBeNull();
+    expect(twentyFive!.messages).toEqual(sliceRecentTurns(longHistory, 25).messages);
+    expect(twentyFive!.omittedTurns).toBe(5);
+    expect(twentyFive!.hasEarlier).toBe(true);
+    expect(twentyFive!.complete).toBe(false);
   });
 });

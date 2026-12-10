@@ -322,9 +322,19 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     });
     expect(selectSpy).not.toHaveBeenCalled();
 
-    // 点击省略轮次提示打开 Quick Zoom（仍不切走 activeSessionId）
+    // 点击省略轮次提示在卡片内原地续加载更早轮次（不弹 Quick Zoom，不切走 activeSessionId）
     await act(async () => {
       omittedHint!.click();
+    });
+    expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+    expect(selectSpy).not.toHaveBeenCalled();
+    expect(card.textContent).toContain('第一轮提问');
+    expect(card.textContent).toContain('第二轮回答');
+
+    // 点击卡片右上 [放大视图] 按钮仍可打开 Quick Zoom（仍不切走 activeSessionId）
+    const zoomBtn = card.querySelector<HTMLButtonElement>('button[aria-label="放大视图"]')!;
+    await act(async () => {
+      zoomBtn.click();
     });
     expect(useChatStore.getState().missionZoomSessionId).toBe('s-live');
     expect(selectSpy).not.toHaveBeenCalled();
@@ -2096,23 +2106,34 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
 
     const doneCard = container.querySelector('[data-mc-card="s-done-cold"]')!;
     expect(doneCard).not.toBeNull();
-    // 绝不因左栏 >24 MiB 卡住「加载中…」，直接展示尾段内容 + 大文件局部读的更早对话提示
+    // 绝不因左栏 >24 MiB 卡住「加载中…」，直接展示尾段内容 + 大文件局部读的卡内续加载提示
     expect(tailSpy).toHaveBeenCalledWith('s-done-cold', 2);
     expect(doneCard.textContent).toContain('已定位根因并验证完成');
-    expect(doneCard.textContent).toContain('还有更早对话 · 点击放大查看全部');
+    expect(doneCard.textContent).toContain('还有更早对话 · 上滑或点击加载');
     expect(doneCard.textContent).not.toContain('加载中…');
     // 契约 757：绝不篡改或截断 ui[id].messages，也绝不把未全量水合会话误标 hydrated=true
     expect(useChatStore.getState().ui['s-done-cold']?.hydrated).toBe(false);
     expect(useChatStore.getState().ui['s-done-cold']?.messages).toEqual([]);
     expect(fullGetSpy).not.toHaveBeenCalledWith('s-done-cold');
 
-    // 点击「还有更早对话 · 点击放大查看全部」打开 Quick Zoom → 触发权威全量 sessionMessagesGet
+    // 点击「还有更早对话 · 上滑或点击加载」只走卡内尾段扩轮（不弹 Quick Zoom，也不污染 ui.messages）
     const earlierBtn = Array.from(doneCard.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('还有更早对话'),
     )!;
     expect(earlierBtn).toBeDefined();
     await act(async () => {
       earlierBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(tailSpy).toHaveBeenCalledWith('s-done-cold', 10);
+    expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+    expect(fullGetSpy).not.toHaveBeenCalledWith('s-done-cold');
+
+    // 点击卡头 [放大视图] 打开 Quick Zoom → 才触发权威全量 sessionMessagesGet
+    const zoomBtn = doneCard.querySelector<HTMLButtonElement>('button[aria-label="放大视图"]')!;
+    await act(async () => {
+      zoomBtn.click();
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -2449,7 +2470,7 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     });
     expect(card.textContent).toContain('赛马已放行权威尾段');
     expect(card.textContent).toContain('📌 合流已落盘');
-    expect(card.textContent).toContain('还有更早 1 轮 · 点击放大查看全部');
+    expect(card.textContent).toContain('还有更早 1 轮 · 上滑或点击加载');
 
     // 对预算暂缓（未全量水合且未 pin）的 running 卡片喂入缺锚点 put op，不得触发 scheduleMissingAnchorHydration 强拉全量绕过 24 MiB 帽
     const hugeLeft = 'h'.repeat((LIVE_PIN_BUDGET_BYTES / 2) + 8192);
@@ -3309,6 +3330,7 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
               { ...askReq, answeredOptionId: 'yes' },
               turnEndMsg('te1', 1),
             ],
+            maxTurns: 2,
             omittedTurns: 0,
             hasEarlier: false,
             updatedAt: 2000,
@@ -3331,5 +3353,284 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
       );
     });
     expect(card.querySelector('[data-permission-sheet]')).toBeNull();
+  });
+
+  it('实况卡滚到顶部自动续加载更早轮次：保持滚动锚点、支持失败保留正文并重试，短卡在外层顶区上滚也可触发', async () => {
+    const buildTurns = (count: number): UnifiedMessage[] => {
+      const list: UnifiedMessage[] = [];
+      for (let i = 1; i <= count; i += 1) {
+        list.push(userMsg(`auto-u-${i}`, i, `轮次问题-${i}`));
+        list.push(textMsg(`auto-a-${i}`, i, `轮次回答-${i}`));
+        list.push(turnEndMsg(`auto-te-${i}`, i));
+      }
+      return list;
+    };
+    const all12 = buildTurns(12);
+    const pendingTailResolvers: Array<(ok: boolean) => void> = [];
+    let failTenOnce = true;
+    const tailSpy = vi.fn(
+      (sid: string, maxTurns = 2) =>
+        new Promise<{ messages: UnifiedMessage[]; omittedTurns: number | null; hasEarlier: boolean; complete: boolean }>(
+          (resolve, reject) => {
+            if (sid !== 's-auto-older') {
+              resolve({ messages: [], omittedTurns: 0, hasEarlier: false, complete: true });
+              return;
+            }
+            if (maxTurns === 2) {
+              const s = turnSliceMod.sliceRecentTurns(all12, 2);
+              resolve({
+                messages: s.messages,
+                omittedTurns: s.omittedTurns,
+                hasEarlier: true,
+                complete: false,
+              });
+              return;
+            }
+            pendingTailResolvers.push((ok) => {
+              if (!ok) {
+                reject(new Error('tail read temporary error'));
+                return;
+              }
+              const s = turnSliceMod.sliceRecentTurns(all12, maxTurns);
+              resolve({
+                messages: s.messages,
+                omittedTurns: s.omittedTurns,
+                hasEarlier: s.omittedTurns > 0,
+                complete: s.omittedTurns === 0,
+              });
+            });
+          },
+        ),
+    );
+    (window.cyberslots as unknown as Record<string, unknown>).sessionMessagesTail = tailSpy;
+    useChatStore.setState({
+      sessions: [mockMeta('s-auto-older', { status: 'idle', title: '滚动续加载卡', updatedAt: 7000, completedAt: 7000 })],
+      ui: { 's-auto-older': makeUi([], { hydrated: false }) },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const card = container.querySelector<HTMLElement>('[data-mc-card="s-auto-older"]')!;
+    const scroller = card.querySelector<HTMLElement>('.scroll-quiet')!;
+    expect(card.textContent).toContain('轮次回答-11');
+    expect(card.textContent).toContain('轮次回答-12');
+    expect(card.textContent).not.toContain('轮次回答-10');
+    expect(card.textContent).toContain('还有更早 10 轮 · 上滑或点击加载');
+
+    // 模拟真实 DOM 布局度量：行高随实际已渲染的 [data-msg-id] 节点数动态变化，并在 getSnapshotBeforeUpdate → componentDidUpdate 之间发生增长
+    const rowHeightPx = 100;
+    const measureContentRows = (): HTMLElement[] =>
+      Array.from(scroller.querySelectorAll<HTMLElement>('[data-msg-id]')).filter(
+        (n) => n.parentElement?.parentElement === scroller,
+      );
+    const computeDynamicHeight = (): number => 200 + measureContentRows().length * rowHeightPx;
+    const clientHeight = 300;
+    let scrollTop = 0;
+    scroller.getBoundingClientRect = () =>
+      ({ top: 0, bottom: clientHeight, left: 0, right: 300, width: 300, height: clientHeight, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    Object.defineProperty(scroller, 'scrollHeight', { get: computeDynamicHeight, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = Math.max(0, Math.min(v, Math.max(0, computeDynamicHeight() - clientHeight)));
+      },
+      configurable: true,
+    });
+    // 初始先对齐底部
+    scrollTop = computeDynamicHeight() - clientHeight;
+
+    // 为当前与新前插的消息行提供视口坐标（依赖实时 DOM 顺序与 scrollTop）
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    const getRectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === scroller) {
+        return { top: 0, bottom: clientHeight, left: 0, right: 300, width: 300, height: clientHeight, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.dataset?.msgId && scroller.contains(this)) {
+        const rows = measureContentRows();
+        const idx = rows.indexOf(this);
+        if (idx >= 0) {
+          const top = idx * rowHeightPx - scrollTop;
+          return { top, bottom: top + rowHeightPx, left: 0, right: 300, width: 300, height: rowHeightPx, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+        }
+      }
+      return origGetRect.call(this);
+    });
+
+    try {
+      // 用户上滑到接近卡片顶部 (scrollTop -> 40) -> 自动触发 maxTurns=10 请求
+      const bottomBeforeScroll = computeDynamicHeight() - clientHeight;
+      await act(async () => {
+        scrollTop = bottomBeforeScroll;
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+        scrollTop = 40;
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      });
+      expect(tailSpy).toHaveBeenCalledWith('s-auto-older', 10);
+      // 请求在途：已有 11/12 轮保持可见，顶部展示「正在加载更早对话…」
+      expect(card.textContent).toContain('正在加载更早对话…');
+      expect(card.textContent).toContain('轮次回答-12');
+
+      // 本次 10 轮请求失败：正文保留，顶部展示失败重试提示；点击重试仍请求 10 轮（不跳成 18）
+      if (failTenOnce) {
+        failTenOnce = false;
+        await act(async () => {
+          pendingTailResolvers.shift()?.(false);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(card.textContent).toContain('轮次回答-12');
+      expect(card.textContent).toContain('加载更早对话失败 · 点击重试');
+      const retryPill = card.querySelector<HTMLButtonElement>('button[data-mc-load-earlier]')!;
+      await act(async () => {
+        retryPill.click();
+      });
+      expect(tailSpy).toHaveBeenLastCalledWith('s-auto-older', 10);
+
+      // 记录前插前首条可见行，10 轮成功落盘后 DOM 头部增加 8 轮（24 条消息、24 行 = +2400px），锚点应把 scrollTop 精确归位到 40 + delta
+      const rowsBeforeTen = measureContentRows().length;
+      await act(async () => {
+        pendingTailResolvers.shift()?.(true);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const rowsAddedTen = measureContentRows().length - rowsBeforeTen;
+      expect(rowsAddedTen).toBeGreaterThan(0);
+      expect(card.textContent).toContain('轮次回答-3');
+      expect(card.textContent).toContain('轮次回答-10');
+      expect(card.textContent).toContain('还有更早 2 轮 · 上滑或点击加载');
+      expect(scrollTop).toBe(40 + rowsAddedTen * rowHeightPx);
+      expect(useChatStore.getState().missionZoomSessionId).toBeNull();
+      expect(useChatStore.getState().ui['s-auto-older']?.hydrated).toBe(false);
+
+      // 继续上滑到新顶部 -> 自动触发 18 轮，彻底加载完第 1/2 轮并移除顶部胶囊
+      await act(async () => {
+        scrollTop = 30;
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      });
+      expect(tailSpy).toHaveBeenLastCalledWith('s-auto-older', 18);
+      await act(async () => {
+        pendingTailResolvers.shift()?.(true);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(card.textContent).toContain('轮次回答-1');
+      expect(card.textContent).toContain('轮次回答-2');
+      expect(card.querySelector('[data-mc-load-earlier]')).toBeNull();
+    } finally {
+      getRectSpy.mockRestore();
+    }
+
+    // 验证全量已水合运行卡（uiHydrated=true）滚到顶部直接本地步进扩轮（零额外 IPC，且不重置贴底）
+    tailSpy.mockClear();
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [mockMeta('s-hydrated-run', { status: 'running', title: '运行中长会话', updatedAt: 9999 })],
+        ui: { 's-hydrated-run': makeUi(buildTurns(12), { hydrated: true }) },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const runCard = container.querySelector<HTMLElement>('[data-mc-card="s-hydrated-run"]')!;
+    const runScroller = runCard.querySelector<HTMLElement>('.scroll-quiet')!;
+    expect(runCard.textContent).not.toContain('轮次回答-10');
+    expect(runCard.textContent).toContain('还有更早 10 轮 · 上滑或点击加载');
+    let runScrollTop = 500;
+    Object.defineProperty(runScroller, 'scrollHeight', { get: () => 800, configurable: true });
+    Object.defineProperty(runScroller, 'clientHeight', { get: () => 300, configurable: true });
+    Object.defineProperty(runScroller, 'scrollTop', {
+      get: () => runScrollTop,
+      set: (v: number) => { runScrollTop = v; },
+      configurable: true,
+    });
+    await act(async () => {
+      runScrollTop = 500;
+      runScroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      runScrollTop = 20;
+      runScroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    expect(runCard.textContent).toContain('轮次回答-3');
+    expect(runCard.textContent).toContain('还有更早 2 轮 · 上滑或点击加载');
+    expect(tailSpy).not.toHaveBeenCalled();
+
+    // 验证短卡（scrollHeight <= clientHeight）在无外层滚动偏移时 wheel 上滚也能自动触发，而在外层已滚动时不劫持外层滚动
+    const shortCardParent = document.createElement('div');
+    shortCardParent.style.overflowY = 'auto';
+    let outerScrollHeight = 1200;
+    let outerClientHeight = 600;
+    let outerScrollTop = 200;
+    Object.defineProperty(shortCardParent, 'scrollHeight', { get: () => outerScrollHeight, configurable: true });
+    Object.defineProperty(shortCardParent, 'clientHeight', { get: () => outerClientHeight, configurable: true });
+    Object.defineProperty(shortCardParent, 'scrollTop', { get: () => outerScrollTop, configurable: true });
+    const shortLoadSpy = vi.fn(async () => true);
+
+    const shortMountHost = document.createElement('div');
+    shortCardParent.appendChild(shortMountHost);
+    document.body.appendChild(shortCardParent);
+    const shortRoot = createRoot(shortMountHost);
+    try {
+      await act(async () => {
+        shortRoot.render(
+          <SessionStreamBody
+            sessionId="s-short-wheel"
+            messages={buildTurns(4)}
+            maxTurns={2}
+            onLoadEarlier={shortLoadSpy}
+          />,
+        );
+      });
+      const shortScroller = shortMountHost.querySelector<HTMLElement>('.scroll-quiet')!;
+      Object.defineProperty(shortScroller, 'scrollHeight', { get: () => 200, configurable: true });
+      Object.defineProperty(shortScroller, 'clientHeight', { get: () => 300, configurable: true });
+      Object.defineProperty(shortScroller, 'scrollTop', { get: () => 0, configurable: true });
+
+      // 外层看板不在顶部 (outerScrollTop=200)：短卡内 wheel 上滚不劫持外层滚轮
+      await act(async () => {
+        shortScroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true }));
+      });
+      expect(shortLoadSpy).not.toHaveBeenCalled();
+
+      // 外层看板回到顶部 (outerScrollTop=0)：短卡内 wheel 上滚立即触发卡内续加载
+      outerScrollTop = 0;
+      await act(async () => {
+        shortScroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true }));
+      });
+      expect(shortLoadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => {
+        shortRoot.unmount();
+      });
+      shortCardParent.remove();
+    }
+
+    // 验证已展开到 10 轮的尾段卡片收到流式 delta/put op 时仍保持 10 轮窗口，不被 applyLiveTailOps 裁回 2 轮
+    const opsTail: UnifiedMessage[] = buildTurns(10);
+    resetLiveTailStoreForTest();
+    const s10 = turnSliceMod.sliceRecentTurns(opsTail, 10);
+    useLiveTailStore.setState({
+      entries: {
+        's-ops-keep': {
+          messages: s10.messages,
+          maxTurns: 10,
+          omittedTurns: 2,
+          hasEarlier: true,
+          updatedAt: 5000,
+          bytes: 512,
+          loading: false,
+        },
+      },
+      turnLimits: { 's-ops-keep': 10 },
+    });
+    const newMsg = userMsg('ops-u-11', 11, '第11轮新消息');
+    applyLiveTailOps('s-ops-keep', [{ op: 'put', id: newMsg.id, afterId: 'auto-te-10', msg: newMsg }], false);
+    const updatedEntry = useLiveTailStore.getState().entries['s-ops-keep'];
+    expect(updatedEntry?.maxTurns).toBe(10);
+    expect(updatedEntry?.messages.map((m) => m.id)).toContain('auto-a-2');
+    expect(updatedEntry?.messages.map((m) => m.id)).toContain('ops-u-11');
   });
 });

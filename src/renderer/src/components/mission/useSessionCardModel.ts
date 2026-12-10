@@ -61,6 +61,10 @@ export interface SessionCardModel {
   liveTailOmittedTurns: number | null | undefined;
   /** 仅使用轻量尾段预览时是否存在更早内容；使用全量消息时为 undefined。 */
   liveTailHasEarlier: boolean | undefined;
+  /** 尾段模式下正在向上续加载更早轮次。 */
+  liveTailLoadingOlder: boolean;
+  /** 尾段模式下向上续加载更早轮次失败文案。 */
+  liveTailLoadOlderError: string | undefined;
   messages: UnifiedMessage[] | undefined;
   hasLiveMessages: boolean;
   pending: ReturnType<typeof findPendingRequest>;
@@ -180,6 +184,8 @@ export function useSessionCardModel(
     hydrateError ?? (viewMode === 'live' && !uiHasAuthoritativeMessages && !tailReady ? liveTail?.error : undefined);
   const liveTailOmittedTurns = tailReady ? liveTail!.omittedTurns : undefined;
   const liveTailHasEarlier = tailReady ? liveTail!.hasEarlier : undefined;
+  const liveTailLoadingOlder = tailReady ? Boolean(liveTail!.loadingOlder) : false;
+  const liveTailLoadOlderError = tailReady ? liveTail!.loadOlderError : undefined;
   const pending = useMemo(
     () => (hasLiveMessages ? (findPendingRequest(messages) ?? (uiHydrated ? null : uiPendingRequest)) : uiPendingRequest),
     [hasLiveMessages, messages, uiHydrated, uiPendingRequest],
@@ -259,6 +265,8 @@ export function useSessionCardModel(
     liveLoadError,
     liveTailOmittedTurns,
     liveTailHasEarlier,
+    liveTailLoadingOlder,
+    liveTailLoadOlderError,
     messages,
     hasLiveMessages,
     pending,

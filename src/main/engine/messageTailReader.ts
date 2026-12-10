@@ -88,10 +88,13 @@ interface ReverseScanOutcome {
   hasEarlierBeforeBoundary: boolean;
 }
 
-/** 规范化尾部读取轮数：非法值或 `< 1` 的正小数一律回落默认 2，并封顶 16 防止单次扫窗过大。 */
+/** 尾部增量加载允许的最大单次请求轮数上限（支持长会话在实况卡内持续上滑展开）。 */
+export const MAX_TAIL_KEEP_TURNS = 10_000;
+
+/** 规范化尾部读取轮数：非法值或 `< 1` 的正小数一律回落默认 2，并封顶 MAX_TAIL_KEEP_TURNS 防极端整数越界。 */
 export function normalizeKeepTurns(maxTurns = 2): number {
   const floored = Number.isFinite(maxTurns) ? Math.floor(maxTurns) : 2;
-  return floored >= 1 ? Math.min(floored, 16) : 2;
+  return floored >= 1 ? Math.min(floored, MAX_TAIL_KEEP_TURNS) : 2;
 }
 
 function countContentTurns(messages: readonly UnifiedMessage[]): number {

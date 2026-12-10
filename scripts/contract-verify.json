@@ -4979,6 +4979,19 @@
         "src/renderer/src/components/Tip.tsx",
         "src/renderer/src/components/UsageQuota.tsx"
       ]
+    },
+    "802": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/hooks/useStickToBottom.test.tsx",
+        "src/renderer/src/components/mission/MissionControl.live.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/hooks/useStickToBottom.ts",
+        "src/renderer/src/components/mission/SessionStreamBody.tsx",
+        "src/renderer/src/components/mission/prependScrollAnchor.ts",
+        "src/renderer/src/components/mission/LiveSessionCard.tsx"
+      ]
     }
   }
 }
