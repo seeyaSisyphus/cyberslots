@@ -30,7 +30,7 @@ vi.mock('../notify', () => ({ notifyWithSession: (opts: Record<string, unknown>)
 const dirs: string[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 beforeEach(() => {
   notify.calls = [];
