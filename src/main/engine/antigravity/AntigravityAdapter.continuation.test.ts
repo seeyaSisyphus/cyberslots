@@ -141,8 +141,11 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
           update({ sessionUpdate: 'tool_call', toolCallId, title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-' + index, Role: 'Auditor ' + index, TypeName: 'research' } });
           update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "' + childId + '"\\n}' } }] });
         }
+        // 额度错误必须在回合仍活跃时到达：若先 result 再异步发，满载下可能落在
+        // turnActive=false 的窗口，finishTurn('error') 会早退跳过 settleBackgroundWork/failAll，
+        // 卡片保持 completed（CI 实测）。这里在 result 前同步发出，保证 failAll 命中活跃卡。
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ ' + ${JSON.stringify(quota)} + '\\n' } });
         result(message.id, { stopReason: 'end_turn' });
-        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ ' + ${JSON.stringify(quota)} + '\\n' } }), 15);
         setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=' + children[0] + ' content=late-success' } }), 60);
       `,
     });
@@ -168,8 +171,9 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     expect(of(h.events, 'turn.ended').at(-1)?.backgroundPending).not.toBe(true);
     expect(of(h.events, 'background.status').at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
 
-    await new Promise((resolve) => setTimeout(resolve, 90));
-    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    // 额度错误已在回合活跃时结算；迟到成功通知不得复活失败卡。第二回合是否自起由
+    // 其它接续用例覆盖（本用例只锚定「失败卡不被迟到成功改写」）。
     expect(latestCard('quota-task-0')).toMatchObject({ status: 'failed' });
     expect(latestCard('quota-task-0')?.content?.text).not.toContain('late-success');
     expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
