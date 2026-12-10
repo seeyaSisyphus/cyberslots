@@ -108,6 +108,7 @@ function LiveSessionCardInner({
     cardRef,
     onLeaseAcquire,
     onLeaseRelease,
+    focusLeaseSuppressed: composerActive,
   });
 
   // 跨对话链路：仅当卡处于收起态且主动把别的卡片/侧栏会话拖到本卡上时才弹出 SessionLinkCardBar；

@@ -645,6 +645,60 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(restoredGoalBtn.className).toContain('bg-accent-soft');
   });
 
+  it('Composer 展开的完成卡在宽限后迁出活跃区，计数归零且草稿保留', async () => {
+    vi.useFakeTimers();
+    const sessionId = 's-composer-done';
+    useChatStore.setState({
+      sessions: [mockMeta(sessionId, { status: 'running', title: '完成后自动迁移' })],
+      ui: { [sessionId]: makeUi([]) },
+      drafts: { [sessionId]: '尚未发送的草稿' },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const board = container.querySelector('[data-mc-board]')!;
+    const leftZone = board.children[0] as HTMLElement;
+    const activeCount = (): string | undefined =>
+      leftZone.firstElementChild?.querySelectorAll('span')[1]?.textContent?.trim();
+    expect(activeCount()).toBe('1');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(`[data-mc-card="${sessionId}"] button[aria-label="回复或追问"]`)!.click();
+    });
+    expect(container.querySelector('[data-composer-embedded="mission-card"]')).not.toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('[data-composer-input]'));
+
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          mockMeta(sessionId, {
+            status: 'idle',
+            completedAt: 5000,
+            updatedAt: 5000,
+            title: '完成后自动迁移',
+          }),
+        ],
+      });
+    });
+    expect(board.querySelector(`[data-mc-running-grid] [data-mc-card="${sessionId}"]`)).not.toBeNull();
+    expect(activeCount()).toBe('1');
+
+    await act(async () => {
+      vi.advanceTimersByTime(HOLD_GRACE_ZOOM_MS - 1);
+    });
+    expect(board.querySelector(`[data-mc-running-grid] [data-mc-card="${sessionId}"]`)).not.toBeNull();
+    expect(activeCount()).toBe('1');
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(board.querySelector(`[data-mc-running-grid] [data-mc-card="${sessionId}"]`)).toBeNull();
+    expect(board.querySelector(`[data-mc-done-grid] [data-mc-card="${sessionId}"]`)).not.toBeNull();
+    expect(board.querySelectorAll(`[data-mc-card="${sessionId}"]`)).toHaveLength(1);
+    expect(activeCount()).toBe('0');
+    expect(container.querySelector('[data-composer-embedded="mission-card"]')).not.toBeNull();
+    expect(useChatStore.getState().drafts[sessionId]).toBe('尚未发送的草稿');
+  });
+
   it('isSessionUnreadVisible 门控 ✓ 按钮与金点，并仅在权威 sent/queued/steered 回执后消未读（failed 不提前清）', async () => {
     const markReadSpy = vi.fn().mockResolvedValue(undefined);
     let rejectNextPrompt = true;
@@ -842,6 +896,50 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
       vi.advanceTimersByTime(ARRIVAL_SHIMMER_MS);
     });
     expect(latest.arrivingLeft.has('s2')).toBe(false);
+  });
+
+  it('useBoardLaneTransitions：Composer 完成后有界放行，宽限内回合重开取消旧释放定时器', async () => {
+    vi.useFakeTimers();
+    let latest!: EffectiveBoardResult;
+
+    function Harness({ auth }: { auth: AuthoritativeBoardColumns }): null {
+      latest = useBoardLaneTransitions(auth, { composerOwnerSessionId: 's1', zoomSessionId: null });
+      return null;
+    }
+
+    const running = mockMeta('s1', { status: 'running' });
+    const done = mockMeta('s1', { status: 'idle', completedAt: 5000 });
+    const runningAuth = { inbox: [], interrupted: [], running: [running], doneAll: [] };
+    const doneAuth = { inbox: [], interrupted: [], running: [], doneAll: [done] };
+    const { root } = await mount(<Harness auth={runningAuth} />);
+
+    await act(async () => {
+      root.render(<Harness auth={doneAuth} />);
+    });
+    expect(latest.heldIds.has('s1')).toBe(true);
+
+    await act(async () => {
+      vi.advanceTimersByTime(HOLD_GRACE_ZOOM_MS - 200);
+      root.render(<Harness auth={runningAuth} />);
+      vi.advanceTimersByTime(HOLD_GRACE_ZOOM_MS);
+    });
+    await act(async () => {
+      root.render(<Harness auth={doneAuth} />);
+    });
+    expect(latest.heldIds.has('s1')).toBe(true);
+    expect(latest.running.map((s) => s.id)).toEqual(['s1']);
+
+    await act(async () => {
+      vi.advanceTimersByTime(HOLD_GRACE_ZOOM_MS - 1);
+    });
+    expect(latest.heldIds.has('s1')).toBe(true);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(latest.heldIds.has('s1')).toBe(false);
+    expect(latest.running).toEqual([]);
+    expect(latest.done.map((s) => s.id)).toEqual(['s1']);
+    expect(latest.arrivingRight.has('s1')).toBe(true);
   });
 
   it('useViewportHydration：遵守 LIVE_MAX_PINNED_CARDS(16) 与字节预算帽，离屏宽限回收、双区均衡与卸载防误删', async () => {

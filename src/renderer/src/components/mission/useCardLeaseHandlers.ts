@@ -7,6 +7,7 @@ export interface UseCardLeaseHandlersOptions {
   cardRef: RefObject<HTMLDivElement | null>;
   onLeaseAcquire?: (source: CardLeaseSource) => void;
   onLeaseRelease?: (source: CardLeaseSource) => void;
+  focusLeaseSuppressed?: boolean;
 }
 
 export interface CardLeaseHandlers {
@@ -34,13 +35,15 @@ function isFocusedControlActive(card: HTMLDivElement | null): boolean {
  *   拖拽经过卡片时保活卡片不洗牌重排，拖走或放下后成对释放；
  * - 组件卸载、sessionId 切换或父层收回租约回调时兜底归还仍持有的租约；
  * - 持有 focus 租约期间同步在提交后与子树 DOM 变更时复核 `activeElement`，
- *   修复聚焦按钮被 disabled 或卸载（Chromium / jsdom 不一定会派发 blur）导致的租约泄漏。
+ *   修复聚焦按钮被 disabled 或卸载（Chromium / jsdom 不一定会派发 blur）导致的租约泄漏；
+ * - 外部租约已覆盖同一焦点交互时可抑制重复 focus 租约，避免双重持卡。
  */
 export function useCardLeaseHandlers({
   sessionId,
   cardRef,
   onLeaseAcquire,
   onLeaseRelease,
+  focusLeaseSuppressed = false,
 }: UseCardLeaseHandlersOptions): CardLeaseHandlers {
   const pointerInsideRef = useRef(false);
   const dragDepthRef = useRef(0);
@@ -131,6 +134,10 @@ export function useCardLeaseHandlers({
   }, [sessionId, hasHandlers]);
 
   useEffect(() => {
+    if (focusLeaseSuppressed) {
+      releaseFocus();
+      return;
+    }
     if (!focusHeldRef.current) return;
     if (!isFocusedControlActive(cardRef.current)) {
       releaseFocus();
@@ -165,6 +172,10 @@ export function useCardLeaseHandlers({
       syncPointerDragLease();
     },
     onFocusCapture: () => {
+      if (focusLeaseSuppressed) {
+        releaseFocus();
+        return;
+      }
       if (!acquireRef.current || focusHeldRef.current) return;
       focusHeldRef.current = true;
       acquireRef.current('focus');

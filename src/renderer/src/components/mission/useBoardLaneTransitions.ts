@@ -122,7 +122,8 @@ function stepMachine(
  * 设计决策：
  * - 无原位退出幽灵（单一实卡，绝不双卡并存）；
  * - 鼠标/焦点/嵌入式 Composer/Quick Zoom 持有租约时原地滞留；
- * - 最后一个租约释放后经来源宽限时间（pointer 700ms / zoom 400ms）放行至目标区，
+ * - Composer 对应的权威会话完成后仅保留 400ms 宽限，不因输入框持续展开而无限滞留；
+ * - 最后一个租约释放后经来源宽限时间（pointer 700ms / composer/zoom 400ms）放行至目标区，
  *   并在目标区触发 800ms 单次轻落微光（`.mc-arrive-right` / `.mc-arrive-left`）。
  */
 export function useBoardLaneTransitions(
@@ -218,6 +219,8 @@ export function useBoardLaneTransitions(
   );
 
   // 同步外部状态驱动的租约：嵌入式 Composer 持有者、Quick Zoom 会话。
+  const composerOwnerDone =
+    composerOwnerSessionId !== null && authColumns.done.some((session) => session.id === composerOwnerSessionId);
   const prevComposerOwnerRef = useRef<string | null>(null);
   useEffect(() => {
     const prev = prevComposerOwnerRef.current;
@@ -225,10 +228,14 @@ export function useBoardLaneTransitions(
       releaseCardLease(prev, 'composer', true);
     }
     if (composerOwnerSessionId) {
-      acquireCardLease(composerOwnerSessionId, 'composer');
+      if (composerOwnerDone) {
+        releaseCardLease(composerOwnerSessionId, 'composer');
+      } else {
+        acquireCardLease(composerOwnerSessionId, 'composer');
+      }
     }
     prevComposerOwnerRef.current = composerOwnerSessionId;
-  }, [composerOwnerSessionId, acquireCardLease, releaseCardLease]);
+  }, [composerOwnerSessionId, composerOwnerDone, acquireCardLease, releaseCardLease]);
 
   const prevZoomRef = useRef<string | null>(null);
   useEffect(() => {
