@@ -766,10 +766,15 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const updated = await switchPromise;
     expect(updated.antigravityAccountSlot).toBe(3);
     await promptPromise;
-    await vi.waitFor(() => {
-      expect(manager!.outboxList(id)).toEqual([]);
-      expect(promptsOnNewSlot.length).toBe(2);
-    });
+    // coverage 满载下队列派发（idle 事件 → 唤醒 outbox）可能远超默认 1s 轮询窗；
+    // 这里只放宽等待预算，断言口径不变。
+    await vi.waitFor(
+      () => {
+        expect(manager!.outboxList(id)).toEqual([]);
+        expect(promptsOnNewSlot.length).toBe(2);
+      },
+      { timeout: 15_000 },
+    );
     expect(promptsOnNewSlot.some((t) => t.includes('并发补发消息'))).toBe(true);
     expect(promptsOnNewSlot[1]).toBe('排队后续消息');
     expect(pool.activeSlot).toBe(1);
