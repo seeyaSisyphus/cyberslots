@@ -43,6 +43,8 @@ import { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { evaluateLongSilenceInvariantsForSessions, pushOutboxSnapshotToTarget } from './sessionRuntimeFacadeHelpers';
 import { OutboxStore } from '../../outbox/OutboxStore';
 import { SessionQueueCoordinator, type QueueCoordinatorHost } from './sessionQueueCoordinator';
+import { CommandCausalityTracker } from './commandCausality';
+import { createTestLiveSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError } from '../../worktree/WorktreeService';
 
@@ -2067,7 +2069,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
 
     // 3) 原生斜杠（claude /compact）：保持 '/' 在字节 0 并后置 <referenced_session>
     session.meta.engine = 'claude';
-    host.runtimeSnaps.set('s-sl', { commands: [{ name: 'compact', description: 'compact' }] } as never);
+    host.runtimeSnaps.set('s-sl', { commands: [{ name: 'compact', description: 'compact' }] });
     await coord.prompt('s-sl', '/compact ⟦SL:l_auth⟧', undefined, undefined, 'u3', 'user', { sessionLinks: links });
     expect(dispatchedPrompts[2]?.text.startsWith('/compact [📖 Auth]')).toBe(true);
     expect(dispatchedPrompts[2]?.text).toContain('<referenced_session id="r1">Auth slice</referenced_session>');
@@ -2075,7 +2077,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
 
     // 4) route.type === 'command'（opencode）：cmdAware.command 与无 command 兜底两条路径均保留参考上下文与展开胶囊
     session.meta.engine = 'opencode';
-    host.runtimeSnaps.set('s-sl', { commands: [{ name: 'review', description: 'review' }] } as never);
+    host.runtimeSnaps.set('s-sl', { commands: [{ name: 'review', description: 'review' }] });
     session.adapter = {
       ...session.adapter!,
       command: async (name: string, args: string) => {
@@ -2150,7 +2152,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       session.meta.engine = 'pi';
       session.meta.cwd = skillCwd;
       session.meta.contextSeed = undefined;
-      host.runtimeSnaps.set('s-sl', { commands: [] } as never);
+      host.runtimeSnaps.set('s-sl', { commands: [] });
       host.hasNativeAccountRecovery = () => false;
       recoverModelFn = undefined;
 
@@ -2268,18 +2270,11 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
           updatedAt: 2000,
           pinned: false,
         };
-        const qLive = { meta: qMeta } as unknown as LiveSession;
+        const qLive = createTestLiveSession(qMeta);
         const qHost: QueueCoordinatorHost = {
           sessions: new Map([['s-q', qLive]]),
           outbox,
-          commandCausality: {
-            registerQueued: vi.fn((id: string) => id),
-            onDispatchRequeued: vi.fn(),
-            cancelSessionCommands: vi.fn(),
-            attachSteeredCommand: vi.fn(),
-            settleCommand: vi.fn(),
-            bindCommandTurn: vi.fn(),
-          } as never,
+          commandCausality: new CommandCausalityTracker(),
           isDispatching: () => false,
           isUndoing: () => false,
           isClosing: () => false,
@@ -2293,7 +2288,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
             return { delivered: true };
           },
           steer: async () => true,
-          cancelSteer: vi.fn(async () => ({ status: 'cancelled' }) as never),
+          cancelSteer: vi.fn(async () => 'cancelled' as const),
           setGoal: async () => undefined,
           newId: () => 'id-q',
           dispatchDelayMs: 0,
@@ -2339,9 +2334,15 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
           turnPlanDoc: new Map(),
           liveSnippets: new Map(),
           getTarget: () => undefined,
+          persistMetas: () => undefined,
+          isScratchChatDir: () => false,
+          onMessagesReplaced: () => undefined,
+          messagesFile: (id: string) => join(outboxDir, `${id}.json`),
+          diskMtimeMs: () => 0,
+          readHostSubagentTranscript: async () => undefined,
           readWorkflowAgentTranscript: async () => ({ entries: [] }),
-          onDomainUserMessageAppended: vi.fn(),
-        } as unknown as PersistenceHost);
+          stripLegacyStaleCapabilities: () => undefined,
+        });
         persistence.appendUserMessageFromPrompt('s-q', {
           userMessageId: 'u-strip-budget',
           text: 'Task body',

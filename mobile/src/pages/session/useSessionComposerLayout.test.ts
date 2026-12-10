@@ -211,6 +211,7 @@ describe('默认档案与菜单归属', () => {
       'tower',
       'race',
       'xagent',
+      'sessionLink',
     ]);
     expect(r.menuActive).toBe(false);
     expect(r.expandVisible).toBe(false);

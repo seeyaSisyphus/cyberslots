@@ -111,7 +111,7 @@ beforeEach(() => {
     cancelling: {},
     dispatching: {},
     undoing: {},
-    cancel: cancelMock,
+    cancelSession: cancelMock,
   } as never);
   mount();
 });

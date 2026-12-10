@@ -1133,14 +1133,7 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
       commandId: 'cmd-sl-1',
       extras: replayExtras,
     });
-    preTool.recovery.observe('s-pre', {
-      type: 'turn.ended',
-      turnId: 1,
-      stopReason: 'error',
-      error: 'quota',
-      quotaExhausted: true,
-      modelId: 'gemini-4-hydrogen',
-    } as never);
+    preTool.recovery.observe('s-pre', quotaEnded);
     await vi.waitFor(() => {
       expect(preTool.host.resume).toHaveBeenCalledWith(
         's-pre',
@@ -1159,22 +1152,8 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
       commandId: 'cmd-sl-2',
       extras: replayExtras,
     });
-    postTool.recovery.observe('s-post', {
-      type: 'tool.upsert',
-      callId: 'c1',
-      title: 'read',
-      toolKind: 'read',
-      toolName: 'read',
-      status: 'completed',
-    } as never);
-    postTool.recovery.observe('s-post', {
-      type: 'turn.ended',
-      turnId: 1,
-      stopReason: 'error',
-      error: 'quota',
-      quotaExhausted: true,
-      modelId: 'gemini-4-hydrogen',
-    } as never);
+    postTool.recovery.observe('s-post', tool);
+    postTool.recovery.observe('s-post', quotaEnded);
     await vi.waitFor(() => {
       expect(postTool.host.resume).toHaveBeenCalled();
     });

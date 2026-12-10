@@ -51,7 +51,7 @@ describe('Phase 5 · chatStore 不再发必败 IPC', () => {
   const store = read('src/renderer/src/store/chatStore.ts');
 
   it('★ compactSession：unsupported 时前置 return（不发 sessionCompact）', () => {
-    const m = /async compactSession\(\)[\s\S]{0,900}?\n  \},/.exec(store);
+    const m = /async compactSession\([^)]*\)[\s\S]{0,900}?\n  \},/.exec(store);
     expect(m, '未匹配到 compactSession 实现').toBeTruthy();
     const body = m![0];
     expect(body).toMatch(/capabilities\?\.compact\s*===\s*false/);

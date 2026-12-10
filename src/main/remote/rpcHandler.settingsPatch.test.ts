@@ -177,6 +177,7 @@ describe('sanitizeRemotePublicPatch — Composer 布局增量写', () => {
           'tower',
           'race',
           'xagent',
+          'sessionLink',
         ],
       },
     });
@@ -365,7 +366,7 @@ describe('settings.update — Composer 布局真实 handler 接缝', () => {
       desktop: { placements: { race: 'menu' } },
       mobile: {
         placements: { expand: 'menu' },
-        order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'],
+        order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent', 'sessionLink'],
       },
       mobileActiveShortcuts: false,
     });

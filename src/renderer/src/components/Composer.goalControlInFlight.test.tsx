@@ -76,7 +76,7 @@ describe('GoalBar · 暂停/继续在途闩', () => {
       pause.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(controlGoal).toHaveBeenCalledTimes(1);
-    expect(controlGoal).toHaveBeenCalledWith('pause');
+    expect(controlGoal).toHaveBeenCalledWith('pause', SID);
     expect(controlBtn(container, /暂停/).disabled, '在途期间必须禁用').toBe(true);
 
     // 二次点击（即便 disabled 挡不住，如键盘/程序化触发）不得再发一次。
@@ -102,6 +102,6 @@ describe('GoalBar · 暂停/继续在途闩', () => {
     act(() => {
       resume.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(controlGoal).toHaveBeenCalledWith('resume');
+    expect(controlGoal).toHaveBeenCalledWith('resume', SID);
   });
 });

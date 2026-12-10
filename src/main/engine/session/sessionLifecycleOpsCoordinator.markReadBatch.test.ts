@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, SessionMeta } from '@shared/types';
 import { SessionLifecycleOpsCoordinator, type LifecycleOpsHost } from './sessionLifecycleOpsCoordinator';
 import type { LiveSession } from './sessionTypes';
+import { createTestLiveSession, makeTestAppSettings } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 function makeMeta(patch: Partial<SessionMeta> = {}): SessionMeta {
   return {
@@ -23,9 +24,109 @@ function makeMeta(patch: Partial<SessionMeta> = {}): SessionMeta {
 }
 
 function makeLiveSession(patch: Partial<SessionMeta> = {}): LiveSession {
+  return createTestLiveSession(makeMeta(patch));
+}
+
+/** markReadBatch 只读 sessions / persistMetas / forward；其余宿主端口用不到，
+ *  这里按类型补齐全量 no-op（误用即抛错），避免用类型断言掩盖缺失字段。 */
+function makeLifecycleHost(
+  sessions: Map<string, LiveSession>,
+  persistMetas: () => void,
+  forward: (id: string, event: EngineEvent) => void,
+): LifecycleOpsHost {
+  const unused = (name: string) => () => {
+    throw new Error(`unused host method: ${name}`);
+  };
   return {
-    meta: makeMeta(patch),
-  } as unknown as LiveSession;
+    sessions,
+    settings: { get: () => makeTestAppSettings() },
+    userDataDir: '/tmp/mark-read-batch',
+    trust: { isTrusted: unused('trust.isTrusted'), confirm: unused('trust.confirm') },
+    worktree: {
+      create: unused('worktree.create'),
+      markOwnership: unused('worktree.markOwnership'),
+      precheckDelete: unused('worktree.precheckDelete'),
+      cleanup: unused('worktree.cleanup'),
+    },
+    createUntrustedWorkspaceError: (engine, cwd) => new Error(`untrusted ${engine}:${cwd}`),
+    createWorktreeError: (code, message) => new Error(`${code}:${message}`),
+    mapRootToWorktree: (_wt, root) => root,
+    sharesWorktree: () => false,
+    supportsAgentPreset: () => true,
+    retainTowerSessionHint: () => undefined,
+    messageStore: { evict: unused('messageStore.evict'), delete: unused('messageStore.delete') },
+    changes: {
+      listMerged: unused('changes.listMerged'),
+      diffMerged: unused('changes.diffMerged'),
+      revertMerged: unused('changes.revertMerged'),
+      acceptMerged: unused('changes.acceptMerged'),
+      revertSafety: unused('changes.revertSafety'),
+      undoLastRevert: unused('changes.undoLastRevert'),
+      link: unused('changes.link'),
+      absorb: unused('changes.absorb'),
+      undoPreview: unused('changes.undoPreview'),
+      undoRevert: unused('changes.undoRevert'),
+      dropMark: unused('changes.dropMark'),
+      destroyRoot: unused('changes.destroyRoot'),
+      auditList: unused('changes.auditList'),
+      baselineChangedPaths: unused('changes.baselineChangedPaths'),
+      noteEdit: unused('changes.noteEdit'),
+      noteShellEvidence: unused('changes.noteShellEvidence'),
+    },
+    usageRollbackLedger: { append: unused('usageRollbackLedger.append') },
+    usageCheckpointLedger: { removeTurns: unused('usageCheckpointLedger.removeTurns') },
+    usageLedger: { append: unused('usageLedger.append') },
+    closingSessions: new Set(),
+    closingInFlight: new Map(),
+    undoingSessions: new Set(),
+    retiredPromptMarks: new Map(),
+    recoveredChangeSessions: new Set(),
+    scanSettle: new Map(),
+    getTarget: () => undefined,
+    require: (id) => {
+      const s = sessions.get(id);
+      if (!s) throw new Error(`missing session ${id}`);
+      return s;
+    },
+    policyOf: unused('policyOf'),
+    effectiveWorkspaceRoots: (meta) => [meta.cwd],
+    makeScratchDir: (id) => `/tmp/mark-read-batch/${id}`,
+    forkWindowFor: async () => undefined,
+    nativeHandover: unused('nativeHandover'),
+    startRuntime: async () => undefined,
+    trackStarting: async (_s, p) => p,
+    saveMessages: async () => undefined,
+    getMessages: () => [],
+    messagesFile: (id) => `/tmp/mark-read-batch/${id}.json`,
+    isDispatching: () => false,
+    raceActiveForHost: () => false,
+    cancelTurnRetry: () => undefined,
+    checkpointInFlightUsage: () => undefined,
+    markRetiredEpoch: () => undefined,
+    bumpAdapterEpoch: () => 0,
+    clearPendingSteerEcho: () => undefined,
+    abortPendingDispatches: () => false,
+    clearSubagentTranscriptCache: () => undefined,
+    flushBackgroundUsage: () => undefined,
+    resetEngineBgTasks: () => undefined,
+    releaseBuiltinMcpSession: () => undefined,
+    emitLocal: () => undefined,
+    onSessionClosed: () => undefined,
+    pruneSubagentApplyPending: () => undefined,
+    onSessionDeletedState: () => undefined,
+    usageRows: () => [],
+    dropUsageRowCacheEntry: () => undefined,
+    dropSearchIndex: () => undefined,
+    flushBatchNow: () => undefined,
+    replaySeedBudgetForSync: () => 0,
+    queueSeedDocumentUpgrade: () => undefined,
+    forward,
+    notifyMetasChanged: () => undefined,
+    persistMetas,
+    prepareRaceContextHandover: unused('prepareRaceContextHandover'),
+    forgetSessionRuntimeStateOnClose: () => undefined,
+    resetSessionMetaOnUndo: () => undefined,
+  };
 }
 
 describe('SessionLifecycleOpsCoordinator.markReadBatch', () => {
@@ -40,11 +141,7 @@ describe('SessionLifecycleOpsCoordinator.markReadBatch', () => {
     ]);
     const persistMetas = vi.fn();
     const forward = vi.fn<(id: string, event: EngineEvent) => void>();
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      persistMetas,
-      forward,
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(makeLifecycleHost(sessions, persistMetas, forward));
 
     const patched = coord.markReadBatch(['s1', '', 's2', 's1', 'missing', 's-clean']);
 
@@ -75,11 +172,7 @@ describe('SessionLifecycleOpsCoordinator.markReadBatch', () => {
     ]);
     const persistMetas = vi.fn();
     const forward = vi.fn<(id: string, event: EngineEvent) => void>();
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      persistMetas,
-      forward,
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(makeLifecycleHost(sessions, persistMetas, forward));
 
     const patched = coord.markReadBatch(['s1', 's2', 's3'], { keepInterrupted: true });
 
@@ -100,11 +193,7 @@ describe('SessionLifecycleOpsCoordinator.markReadBatch', () => {
     const sessions = new Map<string, LiveSession>([['s-clean', sClean]]);
     const persistMetas = vi.fn();
     const forward = vi.fn();
-    const coord = new SessionLifecycleOpsCoordinator({
-      sessions,
-      persistMetas,
-      forward,
-    } as unknown as LifecycleOpsHost);
+    const coord = new SessionLifecycleOpsCoordinator(makeLifecycleHost(sessions, persistMetas, forward));
 
     expect(coord.markReadBatch([])).toEqual([]);
     expect(coord.markReadBatch(['', 'missing', 's-clean'])).toEqual([]);

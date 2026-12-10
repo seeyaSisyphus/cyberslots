@@ -112,7 +112,7 @@ describe('Phase 1 门面 parity', () => {
     expect(sm.shadowRefusalFor('empty')).toBeNull();
   });
 
-  it('私有门面 trackPendingSteerEcho 完整转发全部 8 个参数（含第 8 参 webDebugCard）', () => {
+  it('私有门面 trackPendingSteerEcho 完整转发全部 9 个参数（含 webDebugCard 与 sessionLinks）', () => {
     const sm = makeSM();
     const promptCoordinator = Reflect.get(sm, 'promptCoordinator') as {
       trackPendingSteerEcho: (...args: unknown[]) => void;
@@ -121,8 +121,19 @@ describe('Phase 1 门面 parity', () => {
     const fn = Reflect.get(sm, 'trackPendingSteerEcho') as (...args: unknown[]) => void;
     const card = { kind: 'network' as const, url: 'https://example.com', n: 2, prompt: 'check' };
     const xagent = { version: 1 as const, targets: [{ engine: 'kimi' as const }] };
+    const links = [{ id: 'l1', targetSessionId: 'r1', mode: 'read' as const, readScope: 'last_turn' as const }];
 
-    fn.call(sm, 's1', 'm1', 'hello', ['/tmp/a.png'], undefined, xagent, 'cmd-1', card);
-    expect(spy).toHaveBeenCalledWith('s1', 'm1', 'hello', ['/tmp/a.png'], undefined, xagent, 'cmd-1', card);
+    fn.call(sm, 's1', 'm1', 'hello', ['/tmp/a.png'], undefined, xagent, 'cmd-1', card, links);
+    expect(spy).toHaveBeenCalledWith(
+      's1',
+      'm1',
+      'hello',
+      ['/tmp/a.png'],
+      undefined,
+      xagent,
+      'cmd-1',
+      card,
+      links,
+    );
   });
 });
