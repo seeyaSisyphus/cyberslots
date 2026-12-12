@@ -38,6 +38,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
 import { reportProtocolIssue } from '../ir';
@@ -314,6 +315,9 @@ export class DshServerHost {
         pathHint: managedChildPathHint(spec.command, spec.args, 'dsh'),
         kind: 'dsh-server',
       });
+    }
+    if (childPid) {
+      void isolateLinuxChildProcess({ pid: childPid, kind: 'engine-host', tag: 'dsh' });
     }
     if (childPid) {
       this.attachWatchdog(child);

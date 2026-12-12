@@ -7,6 +7,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { EngineStartError } from '../engineError';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
 import { codexSpawnEnv, type CodexSpawnSpec } from './resolveCodex';
@@ -35,6 +36,9 @@ export function spawnCodexProcess(
       const pid = child.pid;
       child.once('exit', () => unregisterDarwinManagedChild(pid));
       child.once('error', () => unregisterDarwinManagedChild(pid));
+    }
+    if (child.pid) {
+      void isolateLinuxChildProcess({ pid: child.pid, kind: 'engine-session', tag: 'codex' });
     }
     return child;
   } catch (err) {

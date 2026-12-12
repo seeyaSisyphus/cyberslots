@@ -13,8 +13,14 @@ import type { WebContents } from 'electron';
 import type { IPty } from '@lydell/node-pty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const ptyMock = vi.hoisted(() => ({ spawn: vi.fn() }));
+const ptyMock = vi.hoisted(() => ({
+  spawn: vi.fn(),
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
 vi.mock('@lydell/node-pty', () => ({ spawn: ptyMock.spawn }));
+vi.mock('../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: ptyMock.isolate,
+}));
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
@@ -34,6 +40,7 @@ function makePty(): FakePty {
   let data: ((chunk: string) => void) | undefined;
   let exit: ((event: { exitCode: number }) => void) | undefined;
   const proc = {
+    pid: 5511,
     onData: (cb: (chunk: string) => void) => {
       data = cb;
       return { dispose: () => undefined };
@@ -195,9 +202,15 @@ describe('TerminalService shell 接线', () => {
   });
 
   it('dispose 会 kill PTY 并移除会话；重复 dispose 无副作用', () => {
+    ptyMock.isolate.mockClear();
     const fake = queuePty();
     const service = new TerminalService();
     service.create('t7', tmp);
+    expect(ptyMock.isolate).toHaveBeenCalledWith({
+      pid: 5511,
+      kind: 'terminal',
+      tag: 'terminal',
+    });
 
     service.dispose('t7');
     service.dispose('t7');

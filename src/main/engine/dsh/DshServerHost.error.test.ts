@@ -1,8 +1,58 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+
+const dshSpawnMocks = vi.hoisted(() => ({
+  spawnOverride: undefined as ((...args: unknown[]) => unknown) | undefined,
+  mockResolve: false,
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawn: (...args: unknown[]) =>
+      dshSpawnMocks.spawnOverride
+        ? dshSpawnMocks.spawnOverride(...args)
+        : (actual.spawn as (...a: unknown[]) => unknown)(...args),
+  };
+});
+vi.mock('./resolveDsh', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./resolveDsh')>();
+  return {
+    ...actual,
+    isDshLaunchAvailable: async (input: unknown) =>
+      dshSpawnMocks.mockResolve ? true : actual.isDshLaunchAvailable(input as Parameters<typeof actual.isDshLaunchAvailable>[0]),
+    assertDshProtocolVersion: async (input: unknown) =>
+      dshSpawnMocks.mockResolve ? undefined : actual.assertDshProtocolVersion(input as Parameters<typeof actual.assertDshProtocolVersion>[0]),
+    resolveDshLaunch: (input: unknown, args: string[]) =>
+      dshSpawnMocks.mockResolve
+        ? { command: 'dsh', args, cwd: '.', label: 'dsh', requiresNodeCheck: false }
+        : actual.resolveDshLaunch(input as Parameters<typeof actual.resolveDshLaunch>[0], args),
+  };
+});
+vi.mock('../../platform/parentWatchdog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../platform/parentWatchdog')>();
+  return {
+    ...actual,
+    spawnParentWatchdog: (...args: unknown[]) =>
+      dshSpawnMocks.mockResolve
+        ? Object.assign(new EventEmitter(), {
+            pid: 8899,
+            stdin: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: vi.fn(),
+          })
+        : (actual.spawnParentWatchdog as (...a: unknown[]) => unknown)(...args),
+  };
+});
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: dshSpawnMocks.isolate,
+}));
 
 import { MemoryChildProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { EngineStartError, attributeStartupError } from '../engineError';
@@ -219,5 +269,36 @@ describe('DSH 跨重启回收生命周期', () => {
     expect(catalog.models).toEqual([]);
     expect(catalog.presets.length).toBeGreaterThan(0);
     expect(catalog.error).toBeTruthy();
+  });
+
+  it('spawn 后触发 Linux 子进程 cgroup 隔离（engine-host / dsh）', async () => {
+    dshSpawnMocks.mockResolve = true;
+    dshSpawnMocks.isolate.mockClear();
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 8801,
+      exitCode: null as number | null,
+      killed: false,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn(() => true),
+    });
+    dshSpawnMocks.spawnOverride = () => {
+      queueMicrotask(() => fakeChild.emit('exit', 1, null));
+      return fakeChild;
+    };
+    const host = new DshServerHost({}, undefined, { warmProbe: false });
+    try {
+      await host.ensure().catch(() => undefined);
+      expect(dshSpawnMocks.isolate).toHaveBeenCalledWith({
+        pid: 8801,
+        kind: 'engine-host',
+        tag: 'dsh',
+      });
+    } finally {
+      dshSpawnMocks.mockResolve = false;
+      dshSpawnMocks.spawnOverride = undefined;
+      host.stop();
+    }
   });
 });

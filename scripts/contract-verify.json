@@ -4992,6 +4992,50 @@
         "src/renderer/src/components/mission/prependScrollAnchor.ts",
         "src/renderer/src/components/mission/LiveSessionCard.tsx"
       ]
+    },
+    "803": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/platform/linuxChildIsolation.test.ts",
+        "src/main/platform/linuxSystemdOomPolicy.test.ts"
+      ],
+      "owner": [
+        "src/main/platform/linuxChildIsolation.ts",
+        "src/main/platform/linuxSystemdOomPolicy.ts",
+        "src/main/engine/omp/rpcTransport.ts",
+        "src/main/engine/pi/PiTransport.ts",
+        "src/main/engine/claude/ClaudeAdapter.ts",
+        "src/main/engine/codex/codexSpawnError.ts",
+        "src/main/engine/acp/acpProcess.ts",
+        "src/main/engine/opencode/OpencodeServerHost.ts",
+        "src/main/engine/kimi/KapServerHost.ts",
+        "src/main/engine/dsh/DshServerHost.ts",
+        "src/main/terminal/TerminalService.ts",
+        "src/main/browser/BrowserHost.ts",
+        "src/main/computer/ComputerHost.ts"
+      ]
+    },
+    "804": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/interactionState.test.ts",
+        "src/shared/uiPreferences.test.ts",
+        "src/renderer/src/store/interactionStateStore.test.ts",
+        "src/renderer/src/store/uiPreferenceStore.test.ts",
+        "mobile/src/store/interactionStateStore.test.ts",
+        "mobile/src/store/uiPreferenceStore.test.ts",
+        "src/renderer/src/hooks/useRailExpanded.test.tsx"
+      ],
+      "owner": [
+        "src/shared/interactionState.ts",
+        "src/shared/uiPreferences.ts",
+        "src/renderer/src/store/interactionStateStore.ts",
+        "src/renderer/src/store/uiPreferenceStore.ts",
+        "src/renderer/src/hooks/useRailExpanded.ts",
+        "mobile/src/store/interactionStateStore.ts",
+        "mobile/src/store/uiPreferenceStore.ts",
+        "mobile/src/hooks/useRailExpanded.ts"
+      ]
     }
   }
 }

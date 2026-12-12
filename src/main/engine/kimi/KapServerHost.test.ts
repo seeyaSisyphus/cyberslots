@@ -35,12 +35,18 @@ const wdState = vi.hoisted(() => ({
  * 不会创建。这里给 `identity` 一个确定值，同时让 T1 能真正钉住身份透传。
  */
 const idState = vi.hoisted(() => ({ identity: vi.fn(async (): Promise<string | undefined> => 'linux:12345') }));
+const isolation = vi.hoisted(() => ({
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
 vi.mock('node:child_process', () => ({ spawn: state.spawn, execFile: vi.fn() }));
 vi.mock('../../platform/processIdentity', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../platform/processIdentity')>();
   return { ...actual, identity: idState.identity };
 });
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: isolation.isolate,
+}));
 vi.mock('../../platform/parentWatchdog', () => ({ spawnParentWatchdog: wdState.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 vi.mock('../npmGlobal', () => ({ newestNpmPackage: () => undefined }));
@@ -979,9 +985,15 @@ describe('KapServerHost 父死看门狗与自采纳守卫', () => {
   });
 
   it('T8b 看门狗退避上限耗尽后停止重拉（willRetry:false），健康运行 ≥30s 后计数归零', async () => {
+    isolation.isolate.mockClear();
     state.spawn.mockImplementation(() => fakeChild(58671, 'tok-wd-cap', 5152));
     const host = new KapServerHost();
     await host.ensure();
+    expect(isolation.isolate).toHaveBeenCalledWith({
+      pid: 5152,
+      kind: 'engine-host',
+      tag: 'kimi',
+    });
     const wd1 = await nextWatchdog();
 
     vi.useFakeTimers();

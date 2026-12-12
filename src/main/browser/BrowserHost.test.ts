@@ -27,6 +27,7 @@ const h = vi.hoisted(() => ({
   waitForDevtools: vi.fn(),
   spawn: vi.fn(),
   killEngineTree: vi.fn(),
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
 }));
 
 vi.mock('./browserHostUtils', () => ({
@@ -36,6 +37,9 @@ vi.mock('./browserHostUtils', () => ({
 vi.mock('./chromePaths', () => ({ resolveChromePath: () => '/fake/chrome' }));
 vi.mock('node:child_process', () => ({ spawn: h.spawn }));
 vi.mock('../engine/killTree', () => ({ killEngineTree: h.killEngineTree }));
+vi.mock('../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: h.isolate,
+}));
 
 import { BrowserHost } from './BrowserHost';
 
@@ -156,10 +160,16 @@ describe('BrowserHost · ensure/stop 代次', () => {
     host.setExitHook(hook);
 
     const firstChild = fakeChild();
+    h.isolate.mockClear();
     h.findFreePort.mockResolvedValueOnce(46005);
     h.waitForDevtools.mockResolvedValueOnce(undefined);
     h.spawn.mockReturnValueOnce(firstChild);
     await expect(host.ensure()).resolves.toBe(46005);
+    expect(h.isolate).toHaveBeenCalledWith({
+      pid: 4242,
+      kind: 'browser',
+      tag: 'browser',
+    });
 
     const secondChild = fakeChild();
     h.findFreePort.mockResolvedValueOnce(46006);

@@ -105,6 +105,7 @@
 | BP-ENG-039 | 旁路列表/落盘取证只在事件到达瞬间查一次，异步落盘未就绪被当作不存在 | 2 | engine | 未命中不判无：后续生命周期信号补拉 + 事件自报字段兜底；RPC 明确 `-32600`/`-32601` 才短路 | ✅ 单测锚点（`CodexAdapter.subagentMetaFetch`） | 2026-12-03 |
 | BP-PROC-014 | BSD `ps` 多列写成一个 `-o pid=,ppid=`，后续列被吞成首列表头而只输出一列 | 6 | process | 每列单独一个 `-o`（`-o pid= -o ppid= …`，长命令加 `-ww`）；解析前先核列数，少列即当枚举失败 | ✅ 单测锚点（`parentWatchdog` / `processTree` / `orphanSweep` / `hostOrphanSweep`） | 2026-12-04 |
 | BP-PROC-015 | 早期注册的 SIGTERM 被 Chromium 覆盖，外部终止卡确认弹窗 90s 后 SIGKILL | 1 | process | `whenReady` 后 `removeListener`+`on` 重绑夺回 sigaction；持久监听吸收重复信号并置 `osSessionEnding` 走 `QuitFlow` | ✅ 单测锚点 + 真机探针 | 2026-12-07 |
+| BP-PROC-016 | 启动期只读一次进程归属元数据，Chromium 尚未迁入 app scope 即判「不适用」并静默跳过 | 1 | process | 归属元数据（`/proc/self/cgroup`）读取一律有界退避重试（累计 ~2.8s、unref 定时器）；终态必落结构化日志，禁首探未命中即静默返回 | ✅ 单测锚点（`linuxSystemdOomPolicy.test.ts`）+ 真机探针 | 2026-12-12 |
 | BP-SESSION-001 | 并发切档只做 UI 序号，主进程无写链且回滚取爆发前旧值，界面与引擎撕裂 | 3 | session | 每会话串行写链 + 适配器成功即提交 + 回滚到最后已确认值 + 失败按权威 list 对账 | ✅ 单测锚点（`SessionManager.setModel` / `subagentApplyEvents` / 双端 `sessionSettingController`） | 2026-12-05 |
 | BP-REMOTE-008 | 异步回包只在成功路径校验代次，过期错误与无 turnId 事件仍改写进行态 | 3 | remote | 请求序号 + 回合代次在成功/失败两径同守卫；无 turnId 的边沿只许 starting 推进 | ✅ 单测锚点（`SideChatOverlay.turnActive` / `remoteStore.subagentApply`） | 2026-12-05 |
 | BP-BROWSER-013 | 探测/验证返回空或异常时按成功放行，点击与填值报成功但未生效或落到别的节点 | 3 | browser | 只有哨兵 `kind` + `applied===true` 才算成功；探测/验证异常与 owner 认不出一律 fail-closed 回「结果未知」 | ✅ 单测锚点（`bvtRound3Regressions` / `hitTestProbe` / `fillTrusted`） | 2026-12-05 |

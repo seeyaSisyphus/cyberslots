@@ -33,6 +33,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { createStdioLineReader } from '../stdioLines';
 import { isPiResponse, parsePiFrame, type PiExtensionUIResponse, type PiFrame, type PiResponseFrame } from './piProtocol';
 
@@ -200,6 +201,9 @@ export class PiProcessTransport implements PiChannel {
         pathHint: managedChildPathHint(command, args, 'pi'),
         kind: 'pi',
       });
+    }
+    if (childPid) {
+      void isolateLinuxChildProcess({ pid: childPid, kind: 'engine-session', tag: 'pi' });
     }
     log.info('engine.pi', 'engine spawned', {
       // 只记摘要：命令基名 + 参数名/计数 + 正文长度 + 会话文件基名（不含正文与完整路径）。

@@ -26,6 +26,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../platform/linuxChildIsolation';
 import { findFreePort, waitForDevtools } from './browserHostUtils';
 import { resolveChromePath } from './chromePaths';
 import type { BrowserHostLike } from './hostTypes';
@@ -115,6 +116,9 @@ export class BrowserHost implements BrowserHostLike {
     if (child.pid && process.platform === 'darwin') {
       if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
       registerDarwinManagedChild({ pid: child.pid, pathHint: 'browser-profile', kind: 'browser-chrome' });
+    }
+    if (child.pid) {
+      void isolateLinuxChildProcess({ pid: child.pid, kind: 'browser', tag: 'browser' });
     }
     log.info('browser.host', 'chrome spawned', { exe, port, pid: child.pid, profileDir });
 

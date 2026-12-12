@@ -36,6 +36,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { createStdioLineReader } from '../stdioLines';
 import { ompAudit } from './identity';
 
@@ -223,6 +224,9 @@ export class OmpTransport {
         pathHint: managedChildPathHint(command, args, 'omp'),
         kind: 'omp',
       });
+    }
+    if (childPid) {
+      void isolateLinuxChildProcess({ pid: childPid, kind: 'engine-session', tag: 'omp' });
     }
     log.info('engine.omp', 'engine spawned', {
       command,

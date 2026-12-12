@@ -32,6 +32,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
@@ -515,6 +516,9 @@ export class KapServerHost {
         pathHint: managedChildPathHint(spec.command, spec.args, 'kimi'),
         kind: 'kap-server',
       });
+    }
+    if (child.pid) {
+      void isolateLinuxChildProcess({ pid: child.pid, kind: 'engine-host', tag: 'kimi' });
     }
     log.info('host.kap', 'kimi web spawned', { command: spec.command, home, pid: child.pid });
     this.attachWatchdog(child);

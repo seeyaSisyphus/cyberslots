@@ -21,6 +21,9 @@ const ownership = vi.hoisted(() => ({
   register: vi.fn(),
   unregister: vi.fn(),
 }));
+const isolation = vi.hoisted(() => ({
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
 vi.mock('node:child_process', () => ({ spawn: state.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn(), awaitEngineTreeExit: vi.fn(async () => true) }));
 vi.mock('../../platform/processOwnership', async (importOriginal) => {
@@ -31,6 +34,9 @@ vi.mock('../../platform/processOwnership', async (importOriginal) => {
     unregisterDarwinManagedChild: ownership.unregister,
   };
 });
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: isolation.isolate,
+}));
 
 /** 传输层降级记账户（`ompAudit` 是 rpcTransport 的**唯一**依赖自 resolveOmp 的出口）。 */
 const audit = vi.hoisted(() => ({ calls: [] as Array<{ kind: string; detail: string }> }));
@@ -287,5 +293,17 @@ describe('OmpTransport v2 rpc_chunk 重组', () => {
     } finally {
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
     }
+  });
+
+  it('spawn 后触发 Linux 子进程 cgroup 隔离（engine-session / omp）', async () => {
+    isolation.isolate.mockClear();
+    const h = makeHarness();
+    await handshake(h);
+    expect(isolation.isolate).toHaveBeenCalledWith({
+      pid: 4242,
+      kind: 'engine-session',
+      tag: 'omp',
+    });
+    await h.transport.dispose();
   });
 });

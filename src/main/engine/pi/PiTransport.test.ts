@@ -10,7 +10,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+const isolation = vi.hoisted(() => ({
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: isolation.isolate,
+}));
 
 import { PiProcessTransport, summarizeSpawnArgs } from './PiTransport';
 import type { PiFrame } from './piProtocol';
@@ -61,8 +68,14 @@ function makeTransport(): {
 
 describe('PiProcessTransport · 真实子进程', () => {
   it('按 id 关联响应；事件帧进 tap', async () => {
+    isolation.isolate.mockClear();
     const { transport, frames } = makeTransport();
     try {
+      expect(isolation.isolate).toHaveBeenCalledWith({
+        pid: transport.pid,
+        kind: 'engine-session',
+        tag: 'pi',
+      });
       const res = await transport.request({ type: 'echo', message: 'hello' });
       expect(res).toMatchObject({ type: 'response', command: 'echo', success: true, data: { len: 5 } });
       expect(frames).toEqual([]);

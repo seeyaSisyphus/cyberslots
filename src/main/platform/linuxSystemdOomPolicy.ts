@@ -33,6 +33,7 @@ import { dirname, join } from 'node:path';
 
 import { app } from 'electron';
 
+import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { writeFileAtomicSync } from '../util/atomicFile';
 
@@ -42,6 +43,12 @@ export const OOM_POLICY_MANAGED_MARKER = '# Managed by CyberSlots (linuxSystemdO
 const SYSTEMCTL_SHOW_TIMEOUT_MS = 3_000;
 const SYSTEMCTL_RELOAD_TIMEOUT_MS = 5_000;
 const SAFE_UNIT_NAME_RE = /^[A-Za-z0-9_.@\\:-]+$/;
+/**
+ * Chromium 在 `app.whenReady()` 之后才会异步经 D-Bus `StartTransientUnit` 把进程迁入
+ * `app-cyberslots-<pid>.scope`（实测晚于 `logger ready` 12–22ms，高负载下可能更久）。
+ * 因此首探未命中 CyberSlots unit 时做有界异步退避重探（累计 ~2.8s），绝不阻断启动。
+ */
+export const DEFAULT_CGROUP_RETRY_DELAYS_MS: readonly number[] = [50, 150, 350, 750, 1_500];
 
 export interface SystemdUserUnitTarget {
   /** 当前进程所属的完整用户态 systemd unit 名（如 `app-cyberslots-2868351.scope`）。 */
@@ -94,6 +101,8 @@ export interface EnsureLinuxSystemdOomPolicyDeps {
   writeFileAtomic: (path: string, content: string) => void;
   queryOomPolicy: (unitName: string) => Promise<string | null>;
   daemonReload: () => Promise<boolean>;
+  retryDelaysMs?: readonly number[];
+  delay?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -216,48 +225,78 @@ function safeReadText(filePath: string): string | null {
   }
 }
 
-/** 可注入依赖的核心对账实现（供单测在无真实 systemd 环境与临时目录下逐出口覆盖）。 */
-export async function ensureLinuxSystemdOomPolicyWithDeps(
-  deps: EnsureLinuxSystemdOomPolicyDeps,
-): Promise<EnsureOomPolicyResult> {
-  if (deps.platform !== 'linux') return { status: 'skipped', reason: 'non-linux' };
-  if (!deps.isPackaged) return { status: 'skipped', reason: 'unpackaged' };
+function defaultDelay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 
+async function tryEnsureLinuxSystemdOomPolicyOnce(
+  deps: EnsureLinuxSystemdOomPolicyDeps,
+): Promise<{
+  result: EnsureOomPolicyResult;
+  retryable: boolean;
+  cgroupPath?: string | null;
+}> {
   const cgroup = deps.readCgroup();
-  if (!cgroup) return { status: 'skipped', reason: 'no-cgroup' };
+  if (!cgroup) {
+    return { result: { status: 'skipped', reason: 'no-cgroup' }, retryable: true };
+  }
 
   const target = parseLinuxSystemdUserUnit(cgroup);
-  if (!target) return { status: 'skipped', reason: 'not-cyberslots-unit' };
+  if (!target) {
+    return {
+      result: { status: 'skipped', reason: 'not-cyberslots-unit' },
+      retryable: true,
+      cgroupPath: extractSystemdCgroupPath(cgroup),
+    };
+  }
 
   const file = join(deps.appDataDir, 'systemd', 'user', target.dropInDirName, OOM_POLICY_DROPIN_FILE);
   const want = buildSystemdOomPolicyDropIn(target.section);
   const existing = deps.readFile(file);
   if (existing !== null) {
     if (existing === want) {
-      return { status: 'unchanged', reason: 'already-present', unit: target.unitName, file };
+      return {
+        result: { status: 'unchanged', reason: 'already-present', unit: target.unitName, file },
+        retryable: false,
+      };
     }
     if (!existing.includes(OOM_POLICY_MANAGED_MARKER)) {
       log.info('app.startup', 'linux systemd OOMPolicy drop-in is user-managed; skipping overwrite', {
         unit: target.unitName,
         file,
       });
-      return { status: 'skipped', reason: 'user-managed', unit: target.unitName, file };
+      return {
+        result: { status: 'skipped', reason: 'user-managed', unit: target.unitName, file },
+        retryable: false,
+      };
     }
   }
 
   const currentPolicy = await deps.queryOomPolicy(target.unitName);
   if (currentPolicy === null) {
-    return { status: 'skipped', reason: 'systemctl-unavailable', unit: target.unitName };
+    return {
+      result: { status: 'skipped', reason: 'systemctl-unavailable', unit: target.unitName },
+      retryable: true,
+    };
   }
   if (currentPolicy === 'continue') {
-    return { status: 'unchanged', reason: 'already-effective', unit: target.unitName };
+    return {
+      result: { status: 'unchanged', reason: 'already-effective', unit: target.unitName },
+      retryable: false,
+    };
   }
 
   try {
     deps.writeFileAtomic(file, want);
   } catch (err) {
     log.warn('app.startup', 'linux systemd OOMPolicy drop-in write failed', { unit: target.unitName, file }, err);
-    return { status: 'failed', reason: 'write-failed', unit: target.unitName, file };
+    return {
+      result: { status: 'failed', reason: 'write-failed', unit: target.unitName, file },
+      retryable: false,
+    };
   }
 
   const reloaded = await deps.daemonReload();
@@ -274,7 +313,47 @@ export async function ensureLinuxSystemdOomPolicyWithDeps(
       { unit: target.unitName, file, previousPolicy: currentPolicy },
     );
   }
-  return { status: 'installed', unit: target.unitName, file, previousPolicy: currentPolicy, reloaded };
+  return {
+    result: { status: 'installed', unit: target.unitName, file, previousPolicy: currentPolicy, reloaded },
+    retryable: false,
+  };
+}
+
+/** 可注入依赖的核心对账实现（供单测在无真实 systemd 环境与临时目录下逐出口覆盖）。 */
+export async function ensureLinuxSystemdOomPolicyWithDeps(
+  deps: EnsureLinuxSystemdOomPolicyDeps,
+): Promise<EnsureOomPolicyResult> {
+  if (deps.platform !== 'linux') return { status: 'skipped', reason: 'non-linux' };
+  if (!deps.isPackaged) return { status: 'skipped', reason: 'unpackaged' };
+
+  const retryDelays = deps.retryDelaysMs ?? DEFAULT_CGROUP_RETRY_DELAYS_MS;
+  const delay = deps.delay ?? defaultDelay;
+
+  let attempt = await tryEnsureLinuxSystemdOomPolicyOnce(deps);
+  for (const waitMs of retryDelays) {
+    if (!attempt.retryable) break;
+    await delay(waitMs);
+    attempt = await tryEnsureLinuxSystemdOomPolicyOnce(deps);
+  }
+
+  const { result } = attempt;
+  if (result.status === 'unchanged') {
+    log.info('app.startup', 'linux systemd OOMPolicy already configured', {
+      reason: result.reason,
+      unit: result.unit,
+      ...(result.file ? { file: result.file } : {}),
+    });
+  } else if (result.status === 'skipped' && result.reason === 'systemctl-unavailable') {
+    log.warn('app.startup', 'linux systemd OOMPolicy skipped: systemctl unavailable', {
+      unit: result.unit,
+    });
+  } else if (result.status === 'skipped' && (result.reason === 'no-cgroup' || result.reason === 'not-cyberslots-unit')) {
+    log.info('app.startup', 'linux systemd OOMPolicy skipped', {
+      reason: result.reason,
+      ...(attempt.cgroupPath ? { cgroupPath: cutText(attempt.cgroupPath, 180) } : {}),
+    });
+  }
+  return result;
 }
 
 /**

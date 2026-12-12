@@ -32,6 +32,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import {
+  DEFAULT_CGROUP_RETRY_DELAYS_MS,
   OOM_POLICY_DROPIN_FILE,
   OOM_POLICY_MANAGED_MARKER,
   buildSystemdOomPolicyDropIn,
@@ -39,6 +40,7 @@ import {
   parseLinuxSystemdUserUnit,
   type EnsureLinuxSystemdOomPolicyDeps,
 } from './linuxSystemdOomPolicy';
+import { log } from '../log/logger';
 
 describe('parseLinuxSystemdUserUnit', () => {
   it.each([
@@ -186,6 +188,7 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
     );
     const queryOomPolicy = vi.fn(async () => 'stop' as string | null);
     const daemonReload = vi.fn(async () => true);
+    const delay = vi.fn(async () => {});
     const writeFileAtomic = vi.fn((filePath: string, content: string) => {
       mkdirSync(dirname(filePath), { recursive: true });
       writeFileSync(filePath, content, 'utf8');
@@ -206,18 +209,25 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
       writeFileAtomic,
       queryOomPolicy,
       daemonReload,
+      delay,
       ...overrides,
     };
-    return { deps, readCgroup, readFile, writeFileAtomic, queryOomPolicy, daemonReload };
+    return { deps, readCgroup, readFile, writeFileAtomic, queryOomPolicy, daemonReload, delay };
   }
 
-  it('skips non-linux and unpackaged runs without touching cgroup or systemd', async () => {
+  beforeEach(() => {
+    vi.mocked(log.info).mockClear();
+    vi.mocked(log.warn).mockClear();
+  });
+
+  it('skips non-linux and unpackaged runs without touching cgroup, systemd, or delay', async () => {
     const win = makeDeps({ platform: 'win32' });
     expect(await ensureLinuxSystemdOomPolicyWithDeps(win.deps)).toEqual({
       status: 'skipped',
       reason: 'non-linux',
     });
     expect(win.readCgroup).not.toHaveBeenCalled();
+    expect(win.delay).not.toHaveBeenCalled();
 
     const dev = makeDeps({ isPackaged: false });
     expect(await ensureLinuxSystemdOomPolicyWithDeps(dev.deps)).toEqual({
@@ -225,15 +235,76 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
       reason: 'unpackaged',
     });
     expect(dev.readCgroup).not.toHaveBeenCalled();
+    expect(dev.delay).not.toHaveBeenCalled();
   });
 
-  it('skips when cgroup is unreadable or belongs to a non-CyberSlots unit', async () => {
+  it('retries bounded times when cgroup starts in launcher scope before Chromium moves it to CyberSlots scope', async () => {
+    let calls = 0;
+    const f = makeDeps({
+      retryDelaysMs: [50, 150, 350],
+      readCgroup: vi.fn(() => {
+        calls += 1;
+        if (calls < 3) {
+          return '0::/user.slice/user-1000.slice/session-c2.scope\n';
+        }
+        return '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-cyberslots-3792.scope\n';
+      }),
+    });
+    const expectedFile = join(tempRoot, 'systemd', 'user', 'app-cyberslots-.scope.d', OOM_POLICY_DROPIN_FILE);
+
+    const result = await ensureLinuxSystemdOomPolicyWithDeps(f.deps);
+    expect(result).toEqual({
+      status: 'installed',
+      unit: 'app-cyberslots-3792.scope',
+      file: expectedFile,
+      previousPolicy: 'stop',
+      reloaded: true,
+    });
+    expect(f.delay).toHaveBeenCalledTimes(2);
+    expect(f.delay).toHaveBeenNthCalledWith(1, 50);
+    expect(f.delay).toHaveBeenNthCalledWith(2, 150);
+    expect(f.daemonReload).toHaveBeenCalledOnce();
+    expect(readFileSync(expectedFile, 'utf8')).toBe(buildSystemdOomPolicyDropIn('Scope'));
+  });
+
+  it('retries transient systemctl null on inherited stopping scope and recovers once moved', async () => {
+    let cgroupReads = 0;
+    const f = makeDeps({
+      retryDelaysMs: [50, 150],
+      readCgroup: vi.fn(() => {
+        cgroupReads += 1;
+        return cgroupReads === 1
+          ? '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-cyberslots-100.scope\n'
+          : '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-cyberslots-200.scope\n';
+      }),
+      queryOomPolicy: vi.fn(async (unit) => (unit === 'app-cyberslots-100.scope' ? null : 'stop')),
+    });
+
+    const result = await ensureLinuxSystemdOomPolicyWithDeps(f.deps);
+    expect(result).toMatchObject({
+      status: 'installed',
+      unit: 'app-cyberslots-200.scope',
+      reloaded: true,
+    });
+    expect(f.delay).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips and logs diagnostic reason after bounded retries when cgroup stays unreadable or non-CyberSlots', async () => {
+    expect(DEFAULT_CGROUP_RETRY_DELAYS_MS.length).toBeGreaterThanOrEqual(3);
+
     const noCgroup = makeDeps({ readCgroup: vi.fn(() => null) });
     expect(await ensureLinuxSystemdOomPolicyWithDeps(noCgroup.deps)).toEqual({
       status: 'skipped',
       reason: 'no-cgroup',
     });
+    expect(noCgroup.delay).toHaveBeenCalledTimes(DEFAULT_CGROUP_RETRY_DELAYS_MS.length);
+    expect(log.info).toHaveBeenCalledWith(
+      'app.startup',
+      'linux systemd OOMPolicy skipped',
+      expect.objectContaining({ reason: 'no-cgroup' }),
+    );
 
+    vi.mocked(log.info).mockClear();
     const other = makeDeps({
       readCgroup: vi.fn(() => '0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-123.scope'),
     });
@@ -243,6 +314,11 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
     });
     expect(other.queryOomPolicy).not.toHaveBeenCalled();
     expect(other.writeFileAtomic).not.toHaveBeenCalled();
+    expect(log.info).toHaveBeenCalledWith(
+      'app.startup',
+      'linux systemd OOMPolicy skipped',
+      expect.objectContaining({ reason: 'not-cyberslots-unit', cgroupPath: expect.stringContaining('vte-spawn-123.scope') }),
+    );
   });
 
   it('installs drop-in and reloads systemd once, then hits zero-subprocess idempotent fast path', async () => {
@@ -276,6 +352,12 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
     expect(f.queryOomPolicy).not.toHaveBeenCalled();
     expect(f.writeFileAtomic).not.toHaveBeenCalled();
     expect(f.daemonReload).not.toHaveBeenCalled();
+    expect(f.delay).not.toHaveBeenCalled();
+    expect(log.info).toHaveBeenCalledWith(
+      'app.startup',
+      'linux systemd OOMPolicy already configured',
+      expect.objectContaining({ reason: 'already-present', unit: 'app-cyberslots-2868351.scope' }),
+    );
   });
 
   it('never overwrites a user-authored drop-in lacking the managed marker', async () => {
@@ -322,6 +404,12 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
       unit: 'app-cyberslots-2868351.scope',
     });
     expect(unavail.writeFileAtomic).not.toHaveBeenCalled();
+    expect(unavail.delay).toHaveBeenCalledTimes(DEFAULT_CGROUP_RETRY_DELAYS_MS.length);
+    expect(log.warn).toHaveBeenCalledWith(
+      'app.startup',
+      'linux systemd OOMPolicy skipped: systemctl unavailable',
+      expect.objectContaining({ unit: 'app-cyberslots-2868351.scope' }),
+    );
 
     const effective = makeDeps({ queryOomPolicy: vi.fn(async () => 'continue') });
     expect(await ensureLinuxSystemdOomPolicyWithDeps(effective.deps)).toEqual({
@@ -331,6 +419,7 @@ describe('ensureLinuxSystemdOomPolicyWithDeps', () => {
     });
     expect(effective.writeFileAtomic).not.toHaveBeenCalled();
     expect(effective.daemonReload).not.toHaveBeenCalled();
+    expect(effective.delay).not.toHaveBeenCalled();
   });
 
   it('handles write failure and daemon-reload failure gracefully without throwing', async () => {

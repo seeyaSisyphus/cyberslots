@@ -37,6 +37,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../platform/linuxChildIsolation';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { assertSupportedComputerPlatform, hasX11Display, isWaylandSession } from './platform';
 
@@ -135,6 +136,9 @@ export class ComputerHost {
     if (child.pid && process.platform === 'darwin') {
       if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
       registerDarwinManagedChild({ pid: child.pid, pathHint: DARWIN_SOURCE_FILE, kind: 'computer-sidecar' });
+    }
+    if (child.pid) {
+      void isolateLinuxChildProcess({ pid: child.pid, kind: 'sidecar', tag: 'computer' });
     }
     log.info(SCOPE, 'sidecar spawned', { exe: plan.command, pid: child.pid });
 

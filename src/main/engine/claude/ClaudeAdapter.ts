@@ -47,6 +47,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   DialectCensusTracker,
@@ -622,6 +623,9 @@ export class ClaudeAdapter
         pathHint: managedChildPathHint(spec.command, spec.args, 'claude'),
         kind: 'claude',
       });
+    }
+    if (child.pid && !this.opts.createProcess) {
+      void isolateLinuxChildProcess({ pid: child.pid, kind: 'engine-session', tag: 'claude' });
     }
     this.goalRuntime.resetOnSpawn();
     this.subagents.resetBackgroundLedger();

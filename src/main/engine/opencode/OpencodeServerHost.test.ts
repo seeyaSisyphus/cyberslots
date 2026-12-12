@@ -31,12 +31,18 @@ const wdState = vi.hoisted(() => ({
 }));
 /** 身份原语隔离（W5-A2-01）：避免 Windows 上 `execFile` 被桩后 identity 永挂。 */
 const idState = vi.hoisted(() => ({ identity: vi.fn(async (): Promise<string | undefined> => 'linux:12345') }));
+const isolation = vi.hoisted(() => ({
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
 vi.mock('node:child_process', () => ({ spawn: state.spawn, execFile: vi.fn() }));
 vi.mock('../../platform/processIdentity', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../platform/processIdentity')>();
   return { ...actual, identity: idState.identity };
 });
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: isolation.isolate,
+}));
 vi.mock('../../platform/parentWatchdog', () => ({ spawnParentWatchdog: wdState.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 // v2 起 host 还消费 `rejectNonV2` 与 `probeOpencodeVersion`（版本门）——**夹具必须补全**，
@@ -1511,8 +1517,14 @@ describe('OpencodeServerHost OAuth 兼容（定价 / 项目目录路由 / 集成
     const onReady = vi.fn();
     host.onReady(onReady);
     try {
+      isolation.isolate.mockClear();
       await host.ensure(undefined, '/proj/todo');
       expect(state.spawn).toHaveBeenCalledTimes(2);
+      expect(isolation.isolate).toHaveBeenCalledWith({
+        pid: 4242,
+        kind: 'engine-host',
+        tag: 'opencode',
+      });
       expect(onReady).toHaveBeenCalledTimes(1);
     } finally {
       host.stop();

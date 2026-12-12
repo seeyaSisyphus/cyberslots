@@ -13,12 +13,19 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
+const isolation = vi.hoisted(() => ({
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
+
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-computerhost-test-')) },
 }));
 
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock('../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: isolation.isolate,
 }));
 
 import { log } from '../log/logger';
@@ -319,8 +326,14 @@ describe('ComputerHost sidecar exit lifecycle', () => {
       .mockResolvedValue({ command: process.execPath, args: ['-e', MOCK_SIDECAR_SCRIPT] });
     const host = new ComputerHost();
     try {
+      isolation.isolate.mockClear();
       await host.ensure();
       const child = (host as unknown as { child: ChildProcess }).child;
+      expect(isolation.isolate).toHaveBeenCalledWith({
+        pid: child.pid,
+        kind: 'sidecar',
+        tag: 'computer',
+      });
       child.stdin!.end();
       await expect(host.call('click', { x: 1, y: 2 }, 1_000)).rejects.toThrow();
     } finally {

@@ -10,12 +10,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   spawn: vi.fn(),
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
 }));
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, spawn: mocks.spawn };
 });
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: mocks.isolate,
+}));
 vi.mock('../../log/logger', () => ({ log: mocks.logger }));
 vi.mock('./resolveCodex', () => ({
   resolveCodexCli: (args: string[]) => ({ command: 'codex.exe', args, label: 'codex.exe' }),
@@ -87,6 +91,7 @@ describe('CodexAdapter spawn ENAMETOOLONG', () => {
       thrown = err;
     }
     expect(thrown).toBeInstanceOf(EngineStartError);
+    expect(mocks.isolate).toHaveBeenCalledWith({ pid: 1234, kind: 'engine-session', tag: 'codex' });
     expect((thrown as EngineStartError).detail.code).toBe('cli.args-too-long');
     expect((thrown as EngineStartError).message).toContain('启动参数过长');
     expect((thrown as EngineStartError).message).not.toContain('spawn ENAMETOOLONG');

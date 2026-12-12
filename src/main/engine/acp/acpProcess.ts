@@ -15,6 +15,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 
 export interface AcpProcessExitInfo {
@@ -76,6 +77,10 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
       pathHint: managedChildPathHint(options.command, options.args, 'acp'),
       kind: 'acp',
     });
+  }
+  if (child.pid) {
+    const tag = options.logScope?.replace(/^engine\./, '') || 'acp';
+    void isolateLinuxChildProcess({ pid: child.pid, kind: 'engine-session', tag });
   }
   const stderrTail: string[] = [];
   const maxStderrLines = options.stderrTailLines ?? DEFAULT_STDERR_TAIL_LINES;

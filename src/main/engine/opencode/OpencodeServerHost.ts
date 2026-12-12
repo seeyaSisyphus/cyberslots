@@ -38,6 +38,7 @@ import {
   registerDarwinManagedChild,
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
+import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { findFreePort } from '../../util/net';
 import { pathKeyOf } from '../../util/pathFlavor';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
@@ -389,6 +390,9 @@ export class OpencodeServerHost {
         pathHint: managedChildPathHint(spec.command, spec.args, 'opencode'),
         kind: 'opencode-serve',
       });
+    }
+    if (child.pid) {
+      void isolateLinuxChildProcess({ pid: child.pid, kind: 'engine-host', tag: 'opencode' });
     }
     log.info('host.opencode', 'serve spawned', { command: spec.command, port, pid: child.pid });
     this.attachWatchdog(child);

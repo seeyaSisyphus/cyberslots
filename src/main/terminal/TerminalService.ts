@@ -16,6 +16,7 @@ import type { IPty } from '@lydell/node-pty';
 
 import { IPC } from '@shared/ipc';
 import { log } from '../log/logger';
+import { isolateLinuxChildProcess } from '../platform/linuxChildIsolation';
 import { resolveShellProfile } from '../platform/shellProfile';
 
 /** 每个会话保留的原始输出回放缓存上限（字符数）。
@@ -90,6 +91,9 @@ export class TerminalService {
     });
 
     this.sessions.set(id, { proc, cwd, replay: '', ...(owner ? { owner } : {}) });
+    if (proc.pid) {
+      void isolateLinuxChildProcess({ pid: proc.pid, kind: 'terminal', tag: 'terminal' });
+    }
     log.info('terminal', 'shell created', { id, cwd, command: shell.command });
     return '';
   }

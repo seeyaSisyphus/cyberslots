@@ -6,7 +6,28 @@
  * ④ 同步 Task 的 tool_result 收卡带摘要（异步 Agent 生命周期见下方专节）。
  * 不经真实子进程：直调私有 handleLine 驱动事件流。
  */
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+
+const spawnIsolationMocks = vi.hoisted(() => ({
+  spawnOverride: undefined as ((...args: unknown[]) => unknown) | undefined,
+  isolate: vi.fn(async () => ({ status: 'skipped' as const, reason: 'test-env' as const })),
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawn: (...args: unknown[]) =>
+      spawnIsolationMocks.spawnOverride
+        ? spawnIsolationMocks.spawnOverride(...args)
+        : (actual.spawn as (...a: unknown[]) => unknown)(...args),
+  };
+});
+vi.mock('../../platform/linuxChildIsolation', () => ({
+  isolateLinuxChildProcess: spawnIsolationMocks.isolate,
+}));
 
 import type { EngineEvent } from '@shared/types';
 import { killEngineTree } from '../killTree';
@@ -4452,5 +4473,32 @@ describe('ClaudeAdapter 进程退出终态 / reset 接续 / 超时后 result 进
     expect(cardFrames.every((e) => e.turnId === t1TurnId)).toBe(true);
     expect(cardFrames.at(-1)?.status).toBe('completed');
     await h.adapter.dispose();
+  });
+
+  it('真实 spawn（非 createProcess 替身）触发 Linux 子进程 cgroup 隔离', async () => {
+    spawnIsolationMocks.isolate.mockClear();
+    const fakeProc = Object.assign(new EventEmitter(), {
+      pid: 9901,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      killed: false,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn(() => true),
+    });
+    spawnIsolationMocks.spawnOverride = () => fakeProc;
+    const adapter = new ClaudeAdapter({ cwd: '.', cliEntry: __filename, turnTimeoutMin: 0 }, () => undefined);
+    try {
+      await adapter.start();
+      expect(spawnIsolationMocks.isolate).toHaveBeenCalledWith({
+        pid: 9901,
+        kind: 'engine-session',
+        tag: 'claude',
+      });
+    } finally {
+      spawnIsolationMocks.spawnOverride = undefined;
+      await adapter.dispose();
+    }
   });
 });
