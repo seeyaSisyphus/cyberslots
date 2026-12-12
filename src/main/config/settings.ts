@@ -64,8 +64,12 @@ const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'o
 
 
 const DEFAULTS: AppSettings = {
-  themeMode: 'light',
-  language: 'zh',
+  // 全新安装默认深色（与手机端 remote.mobileTheme 缺省 dark 同口径）。
+  themeMode: 'dark',
+  // 全新安装的默认语言 = 英文（开源对外口径）：只有「首装无 settings.json」或
+  // 「老配置缺 language 字段」才落到这里；已存值的用户（zh / en）原样保留，
+  // 见下方 migrate 的 `language: s.language ?? DEFAULTS.language`。
+  language: 'en',
   closeBehavior: 'tray',
   folderPickerMode: 'builtin',
   // 起始位置平台默认：Windows 沿用「此电脑」盘符列表（Explorer 惯例），
@@ -331,7 +335,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
   const mobileVerboseTranscript = sanitizeVerboseTranscriptMap(s.mobileVerboseTranscript);
 
   return {
-    themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
+    // legacy `theme` 字段（只有 themeMode 缺失的老配置）：显式 dark / light 原样保留 ——
+    // 默认值从 light 改成 dark 后，老用户的浅色偏好不得被静默翻成深色。
+    themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : s.theme === 'light' ? 'light' : DEFAULTS.themeMode),
     language: s.language ?? DEFAULTS.language,
     closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
     folderPickerMode: s.folderPickerMode === 'native' ? 'native' : 'builtin',

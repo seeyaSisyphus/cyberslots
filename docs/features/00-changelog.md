@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-12-12 追加（全新安装默认外观改为英文 + 深色 —— 默认值单一真源 · 首帧兜底同口径 · legacy 显式值不被默认变更覆盖，详见 [index.md](index.md) 同日条目与 [04-features/04-10-settings.md](04-features/04-10-settings.md) 置顶条目 · 新增契约 805）**：用户先提「新用户引导里，默认的语言是英文」，核对代码与全新数据目录实测后确认现状其实是中文默认（`DEFAULTS.language = 'zh'` / `themeMode = 'light'`），随后拍板「默认改成英文」「默认深色」。
+> - **① 判据：默认口径变更（用户拍板）+ 一处由变更引出的收口** —— 全新安装外观（语言 / 主题）此前按「中文 + 浅色」定，对外开源后新用户第一屏就是中文浅色；改默认本身是产品决策，但 `migrate` 的 legacy `theme` 分支写成「非 `dark` 即 `DEFAULTS.themeMode`」，默认翻深后会把老配置里显式 `theme: 'light'` 静默改成深色 —— 属同一变更必须一并收口的存量写法。
+> - **② 单一真源（`src/main/config/settings.ts`）** —— `DEFAULTS.themeMode: 'light' → 'dark'`、`DEFAULTS.language: 'zh' → 'en'`；只在「首装无 settings.json」或「老配置缺字段」时生效，已存 `language` / `themeMode` 原样保留。
+> - **③ 首帧同口径（`src/renderer/src/i18nLang.ts`）** —— `activeLang` 模块初始值 `'zh' → 'en'`：settings 未就绪时 `useT()` 走它，否则新用户会先闪一帧中文；窗口首帧主题仍由主进程 `resolveMode(themeMode)` 经 preload `--cs-theme=` 注入。
+> - **④ legacy 显式值保留** —— `migrate` 的 `themeMode` 改为 `s.themeMode ?? (s.theme === 'dark' ? 'dark' : s.theme === 'light' ? 'light' : DEFAULTS.themeMode)`，老配置显式 `theme: 'light'` 保持浅色。
+> - **⑤ 验证与待实测** —— 定向 **3 文件 / 80 例** + **5 文件 / 56 例**全绿；`npm run build`（含 prebuild 全量 `typecheck` 链）exit 0、`scope:check` 通过；按契约 417 **未跑全量**。全新数据目录实跑：`settings.json` = `{language:'en', themeMode:'dark'}`、主日志 `main window created { mode: 'dark' }`、渲染层日志 `store initialized { sessions: 0, language: 'en' }`。**待用户实测**：深色首启欢迎层的像素观感。
+> - **⑥ 行为口诀** —— **「默认值只在主进程 DEFAULTS 声明一次：首帧兜底跟着它，legacy 显式值压过它」**。
+>
+> 最后更新：2026-12-12（**全新安装默认外观改英文 + 深色** —— 默认口径变更（用户拍板）：`DEFAULTS.language 'zh'→'en'`、`DEFAULTS.themeMode 'light'→'dark'` 作唯一真源，渲染层 `i18nLang` 首帧兜底同步 en；`migrate` legacy `theme` 分支改为显式保留 light / dark，已存 language / themeMode 原样保留。定向 3 文件 80 例 + 5 文件 56 例全绿、`npm run build`（含全量 typecheck 链）exit 0、`scope:check` 通过，按契约 417 未跑全量，深色首启观感**待用户实测**）
+
 > 🆕 **2026-12-12 追加（用户交互状态中心 v1 —— Rail 展开/折叠按对话记忆 · 右侧面板宽度并入中心 · 双端同源，详见 [index.md](index.md) 同日条目与 [04-features/04-378-ui-interaction-state-center-and-preference-migration.md](04-features/04-378-ui-interaction-state-center-and-preference-migration.md) · 新增契约 804）**：用户先报「各个 rail 的展开折叠状态应该和对话挂钩的，比如展开了某个 rail，下次回来还是展开的」，随后要求「专门做个保存用户操作状态的中心，提供这种用户个性化记录的功能，统一架构」，并追问「还有哪些状态需要存到这里」。
 > - **① 判据：功能设计遗漏** —— 桌面 10 类 / 移动端 8 类原地展开行条的 open 几乎都是组件 `useState`，切会话/重启即回默认；行条隐藏离场、业务不可展开、赛马换场自动复位还会顺手 `setOpen(false)`，把「暂时看不见」误记成「用户要收起」。右侧面板宽度另有一套 `rightDockLayoutStore` 解析/失败恢复/对账逻辑，新增 Rail 状态若再写一套会形成第二套约定。
 > - **② 共享纯逻辑（`src/shared/interactionState.ts`）** —— 物理键 `cs.ui.railOpen.v1`，形状 `{v:1,h:{host:{sessionId:{feature:{v,t,k?}}}},d?:{host:{sessionId:deletedAt}}}`；桌面 host 固定 `desktop`，移动端 `hostId || 'unpaired'`；feature 为 `railId` 或 `railId.section`；`t` 为端侧单调交互时钟（同毫秒连点也递增），`k` 为赛马 `raceId` 实例守卫。解析五态 `empty/ok/corrupt/future-version/read-threw`：损坏先备份一次、future 与读失败转只读绝不回写；写失败保留本运行内存值、只记节流告警。

@@ -5036,6 +5036,17 @@
         "mobile/src/store/uiPreferenceStore.ts",
         "mobile/src/hooks/useRailExpanded.ts"
       ]
+    },
+    "805": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/config/settings.test.ts",
+        "src/renderer/src/i18nLang.test.ts"
+      ],
+      "owner": [
+        "src/main/config/settings.ts",
+        "src/renderer/src/i18nLang.ts"
+      ]
     }
   }
 }

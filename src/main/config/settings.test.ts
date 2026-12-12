@@ -40,6 +40,26 @@ function rawDir(raw: unknown): string {
   return dir;
 }
 
+describe('全新安装默认值（语言 / 主题）', () => {
+  it('新装（无 settings.json）默认英文 + 深色', () => {
+    const s = storeWith(undefined).get();
+    expect(s.language).toBe('en');
+    expect(s.themeMode).toBe('dark');
+  });
+
+  it('老配置已存语言 / 主题原样保留（只改默认，不覆盖存量）', () => {
+    expect(storeWith({ language: 'zh' }).get().language).toBe('zh');
+    expect(storeWith({ language: 'en' }).get().language).toBe('en');
+    expect(storeWith({ themeMode: 'light' }).get().themeMode).toBe('light');
+    expect(storeWith({ themeMode: 'white' }).get().themeMode).toBe('white');
+  });
+
+  it('legacy `theme` 字段的显式 light 不被新默认翻成 dark', () => {
+    expect(storeWith({ theme: 'light' }).get().themeMode).toBe('light');
+    expect(storeWith({ theme: 'dark' }).get().themeMode).toBe('dark');
+  });
+});
+
 describe('engineDefaults 按引擎合并（跨端写入互不洗掉）', () => {
   it('部分表写入只改目标引擎，其它引擎默认值原样保留', () => {
     const store = storeWith({

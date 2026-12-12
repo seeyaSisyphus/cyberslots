@@ -2,7 +2,9 @@ import { useSyncExternalStore } from 'react';
 
 export type I18nLang = 'zh' | 'en';
 
-let activeLang: I18nLang = 'zh';
+/** settings 未就绪（init 返回前 / 设置读取失败）时的首帧兜底：
+ *  与主进程 DEFAULTS.language 同口径（全新安装默认英文），避免首帧闪中文。 */
+let activeLang: I18nLang = 'en';
 const listeners = new Set<() => void>();
 
 export function getI18nLang(): I18nLang {
