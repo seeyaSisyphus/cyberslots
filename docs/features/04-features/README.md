@@ -1,4 +1,4 @@
-本章 359 个功能模块（编号至 4.377）已按模块拆分为独立文件：
+本章 360 个功能模块（编号至 4.378）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -361,3 +361,4 @@
 | 4.375 Antigravity 池级模型总集唯一真源（跨引擎选型读全池并集 · 对话内模型与思考档严格单槽隔离 · 手机端按槽位分桶与冷槽水合 · 新建会话按模型能力选槽并与运行期 `antigravityAutoSwitch` 解耦 · 403 全池熔断优先 · 档位名弱化为实测能力兜底） | [04-375-antigravity-pool-catalog-ssot-and-capability-scheduling.md](04-375-antigravity-pool-catalog-ssot-and-capability-scheduling.md) |
 | 4.376 子代理过程流 V8 堆 OOM 根治与中继出站背压（原生转发期停用私有 `.output` 轮询 · 旧版 CLI 有状态读盘：单飞 / 代际 / `StringDecoder` / 行预算与 `discardUntilNewline` / JSONL 白名单锁定 / `tailAnchor` 回卷 / 排空停表 · 全文回退与有界进度行解耦（`detachDisplayText` 剥离 V8 父串）· `progress.tail` 快照语义与 `tailMode` / `tailReset` 瞬态标记 · 中继 4 MiB / 32 MiB 两级背压只丢可覆盖推送 · 远程指纹去重，契约 778 / 779 / 780） | [04-376-subagent-stream-memory-governance-and-relay-backpressure.md](04-376-subagent-stream-memory-governance-and-relay-backpressure.md) |
 | 4.377 跨对话互读与直接委派（SessionLink：去程可附带源对话上下文快照 · 回程严格解析 + 单张可展开回执卡 · `@@` 候选树复用自动任务层级与运行态 · 双端跳转门禁与降级胶囊 · 协议 v2 · 40K 共享预算 · 多轮只读审核加固） | [04-377-session-link-cross-session-collaboration.md](04-377-session-link-cross-session-collaboration.md) |
+| 4.378 用户交互状态中心与第一档 UI 偏好收编（Rail 展开/折叠按对话记忆 · 右侧面板宽度并入中心 · 双端 `useRailExpanded` · 桌面 15 项 / 移动端 4+3 项偏好收编 · host 隔离信封 · UI 偏好 key 棘轮，契约 804） | [04-378-ui-interaction-state-center-and-preference-migration.md](04-378-ui-interaction-state-center-and-preference-migration.md) |
