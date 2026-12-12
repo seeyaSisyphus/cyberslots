@@ -65,6 +65,10 @@ afterEach(async () => {
 });
 
 beforeEach(() => {
+
+  // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+  setI18nLang('zh');
   mockChat.sessions[0]!.status = 'idle';
   vi.useFakeTimers();
   // 夹具时间戳是固定小整数（1000/2000/3000），若让假时钟从真实 now 起走，
@@ -120,6 +124,8 @@ function clickButtonWithText(container: HTMLElement, text: string): void {
     button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
 }
+
+import { setI18nLang } from '../i18nLang';
 
 describe('工具卡进度与组摘要渲染', () => {
   it('进行中 shell 卡显示引擎耗时（12s）；<2s 不显示', async () => {

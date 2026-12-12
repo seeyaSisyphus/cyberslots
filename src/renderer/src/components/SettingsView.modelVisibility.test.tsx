@@ -39,6 +39,8 @@ const ROWS = [
   { slug: 'q/o', providerID: 'q', providerName: 'Q', label: 'O' },
 ];
 
+import { setI18nLang } from '../i18nLang';
+
 describe('ModelVisibility 写入语义', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -62,6 +64,10 @@ describe('ModelVisibility 写入语义', () => {
     Array.from(host.querySelectorAll<HTMLElement>('div[title]')).find((d) => d.getAttribute('title') !== null && (d.textContent ?? '').includes(label));
 
   beforeEach(() => {
+
+    // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+    setI18nLang('zh');
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);

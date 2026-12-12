@@ -52,6 +52,10 @@ const click = (el: Element): void => {
 };
 
 beforeEach(() => {
+
+  // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+  setI18nLang('zh');
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -65,6 +69,8 @@ afterEach(() => {
   container.remove();
   vi.useRealTimers();
 });
+
+import { setI18nLang } from '../i18nLang';
 
 describe('VerboseTranscriptCard（桌面）', () => {
   it('未开启任何引擎：总开关为关，并显示「已开启 0/N」', () => {

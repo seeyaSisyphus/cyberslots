@@ -65,6 +65,10 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+
+  // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+  setI18nLang('zh');
   transcriptMock.calls = 0;
   transcriptMock.unavailable = false;
   (window as unknown as { cyberslots: unknown }).cyberslots = {
@@ -154,6 +158,8 @@ function execButton(container: HTMLElement): HTMLButtonElement {
 function modal(container: HTMLElement): HTMLElement | null {
   return container.querySelector<HTMLElement>('.max-w-4xl');
 }
+
+import { setI18nLang } from '../i18nLang';
 
 describe('子代理执行过程大窗：终态折叠不关窗', () => {
   it('运行中点开大窗后，卡片终态被折进 Worked for 也不关窗（旧实现随卡卸载 → 红）', async () => {

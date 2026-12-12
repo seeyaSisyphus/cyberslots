@@ -88,6 +88,10 @@ const SAMPLE_ENTRIES: SubagentTranscriptEntry[] = [
 ];
 
 beforeEach(() => {
+
+  // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+  setI18nLang('zh');
   useExecTranscriptStore.setState({ target: null });
 });
 
@@ -102,6 +106,8 @@ afterEach(() => {
   delete (window as unknown as { cyberslots?: unknown }).cyberslots;
   vi.restoreAllMocks();
 });
+
+import { setI18nLang } from '../i18nLang';
 
 describe('TaskCard & ExecTranscriptModalHost · 外置转录按需拉取', () => {
   it('折叠态零拉取且保留 ⤢ 入口；展开后按需加载全文，失败后可手动重试恢复', async () => {

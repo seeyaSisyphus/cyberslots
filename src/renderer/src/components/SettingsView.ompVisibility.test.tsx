@@ -43,6 +43,8 @@ const SNAP = {
   configExists: true,
 };
 
+import { setI18nLang } from '../i18nLang';
+
 describe('OmpConfigCard / OmpModelVisibility 单栏口径', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -78,6 +80,10 @@ describe('OmpConfigCard / OmpModelVisibility 单栏口径', () => {
     );
 
   beforeEach(() => {
+
+    // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+    setI18nLang('zh');
     hoisted.settings.language = 'zh';
     hoisted.settings.ompHiddenModels = [];
     hoisted.ompCatalog = { models: OMP_ROWS };

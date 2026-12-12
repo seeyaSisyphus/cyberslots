@@ -67,6 +67,10 @@ async function probe(supported: boolean | null, envState: string): Promise<void>
 }
 
 beforeEach(() => {
+
+  // 全新安装默认语言已改为 en（df276b09e）；本文件锚定中文文案，显式切 zh。
+
+  setI18nLang('zh');
   hoisted.settings.claudeSkillProposals = false;
   hoisted.saveSettings.mockReset();
   hoisted.probe.mockReset();
@@ -84,6 +88,8 @@ afterEach(() => {
   delete (window as unknown as { cyberslots?: unknown }).cyberslots;
   vi.restoreAllMocks();
 });
+
+import { setI18nLang } from '../i18nLang';
 
 describe('ClaudeConfigCard — ProposeSkills 开关', () => {
   it('未检测时开关禁用；检测支持后 supported=true + unset 可开启', async () => {
