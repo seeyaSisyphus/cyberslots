@@ -43,6 +43,8 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   const { sm } = createTestSessionManager(state.dir, {
+    // 全新安装默认语言已改为 en（df276b09e）；本套件锚定中文 Goal 公告，显式切 zh。
+    language: 'zh',
     errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
     workspaces: [],
   });

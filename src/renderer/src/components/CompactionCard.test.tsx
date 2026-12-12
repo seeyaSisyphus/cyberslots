@@ -5,18 +5,22 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CompactionCard } from './CompactionCard';
+import { setI18nLang } from '../i18nLang';
 
 describe('CompactionCard (桌面端)', () => {
   let container: HTMLDivElement;
   let root: Root;
 
   beforeEach(() => {
+    // 全新安装默认语言已改为 en（df276b09e）；本用例锚定中文文案，显式切 zh。
+    setI18nLang('zh');
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
   });
 
   afterEach(() => {
+    setI18nLang('en');
     act(() => {
       root.unmount();
     });
