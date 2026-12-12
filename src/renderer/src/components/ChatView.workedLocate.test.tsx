@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackgroundTaskView } from '@shared/backgroundTask';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetInteractionStateForTest } from '../store/interactionStateStore';
 import ChatView from './ChatView';
 
 const SID = 'sess-desktop-worked-locate';
@@ -20,6 +21,9 @@ describe('ChatView + BackgroundRail 点击已折叠进 Worked for 的子代理�
   let scrolledElements: HTMLElement[] = [];
 
   beforeEach(() => {
+    // Rail 开合已迁到 interactionStateStore（物理 key 持久化）：不清会把上一用例
+    // 展开的 rail 状态带进下一用例，导致「展开后台任务」按钮不存在。
+    resetInteractionStateForTest();
     vi.useFakeTimers();
     scrolledElements = [];
     origScrollIntoView = HTMLElement.prototype.scrollIntoView;
