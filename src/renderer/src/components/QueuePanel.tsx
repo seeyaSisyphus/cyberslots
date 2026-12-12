@@ -22,6 +22,7 @@ import { isAnnotationSelection, isRaceArtifactSelection } from '../selections';
 import { RailHeaderRow, RailHint, RailLeadIcon, railRowClass } from './railRow';
 import { Tip } from './Tip';
 import { QueueFlagBadge } from './QueueFlagBadge';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
 const QUEUE_LIST_MAX_HEIGHT = 'min(184px, 32vh)';
@@ -79,7 +80,8 @@ export function QueuePanel({
   const steerCancelCapable = useChatStore(
     (s) => s.sessions.find((m) => m.id === sessionId)?.capabilities?.steerCancel === true,
   );
-  const [open, setOpen] = useState(() => queue.length > 0);
+  // 展开偏好按会话持久化（railId=queue）；用户手动收起后新入队不自动重开。
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'queue', defaultExpanded: true });
   const dragFrom = useRef<number | null>(null);
   const queueScrollRef = useRef<HTMLDivElement | null>(null);
   const followQueueTailRef = useRef(false);
@@ -101,13 +103,12 @@ export function QueuePanel({
     return () => clearTimeout(timer);
   }, [steerNotice]);
 
-  // 队列新增消息时，头部条闪一下 accent；第一条消息到达时默认展开。
+  // 队列新增消息时，头部条闪一下 accent（默认展开由 useRailExpanded 的 defaultExpanded 提供）。
   const [bump, setBump] = useState(0);
   const prevLen = useRef(queue.length);
   useEffect(() => {
     const grew = queue.length > prevLen.current;
     if (grew) setBump((n) => n + 1);
-    if (prevLen.current === 0 && queue.length > 0) setOpen(true);
     prevLen.current = queue.length;
   }, [queue.length]);
 
@@ -139,7 +140,7 @@ export function QueuePanel({
           </span>
         }
         summary={!open && queue[0] ? queueItemLabel(queue[0], t) : undefined}
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         expanded={open}
       />
       {/* 折叠容器与其余行条同源（CollapsibleGroup）：不再裸条件渲染硬切高度。 */}
