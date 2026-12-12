@@ -794,6 +794,12 @@ jobs:
           set -euo pipefail
           assets_csv=$(gh release view "$TAG" --json assets -q '[.assets[].name] | join(",")')
           notes_file=$(mktemp)
+          # workflow_dispatch 的 draft 发布不会在远端建 tag（gh release create --draft
+          # 使用 untagged 占位）；release-notes 需要 git ref，这里就地建本地 tag。
+          # 只建本地 ref，不 push，避免触发 tag push 的正式发布流水线。
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag "$TAG" "$GITHUB_SHA"
+          fi
           node scripts/release-notes.mjs --repo "$GH_REPO" --tag "$TAG" --assets "$assets_csv" --out "$notes_file"
           if [ "$DRAFT" = "true" ]; then
             gh release edit "$TAG" --notes-file "$notes_file"
