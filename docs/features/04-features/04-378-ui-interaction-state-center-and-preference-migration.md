@@ -56,7 +56,7 @@ open = canExpand && !suppressed && (stored ?? defaultExpanded)
 
 **桌面（10 类 / 13 个 feature）**：`queue`、`plan`、`cron`、`background`、`tower`、`swarm`、`shadow`、`changes`（root / `committed` / `ignored`）、`sessionLink`、`race`（`members` / `artifacts`，带 `raceId` 实例键）。
 
-**移动端（8 类 / 9 个 feature）**：`queue`、`plan`、`background`、`tower`、`swarm`、`shadow`、`sessionLink`、`race.artifacts`（带 `raceId`）。
+**移动端（8 类 / 8 个 feature）**：`queue`、`plan`、`background`、`tower`、`swarm`、`shadow`、`sessionLink`、`race.artifacts`（带 `raceId`）。
 
 * 移动端 `changes` / `cron` / `workflow` / `goal` / `live` / `interrupted` / `merge` 是 Sheet / Dialog / 触发器，不是原地展开行条，**不收编**。
 * 移动端原先 `onBeforeDismiss` 里的 `setOpen(false)` 改为 `dismissing` 临时抑制；隐藏动作不写「用户收起」。
