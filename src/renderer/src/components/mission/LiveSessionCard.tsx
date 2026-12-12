@@ -496,45 +496,47 @@ function LiveSessionCardInner({
         </div>
       )}
 
-      {/* 实时消息流：默认展示最近 2 轮，上滑到顶自动在卡内续加载更早轮次 */}
-      <SessionStreamBody
-        sessionId={meta.id}
-        messages={model.messages ?? EMPTY_MESSAGES}
-        maxTurns={turnLimit}
-        fetchTurnCosts={false}
-        disableTranscriptHost={true}
-        showPermissionSheet={!quickZoomActive}
-        permissionHostMode="mission-card"
-        containOverscroll={false}
-        omittedTurnsOverride={model.liveTailOmittedTurns}
-        hasEarlierOverride={model.liveTailHasEarlier}
-        onLoadEarlier={handleLoadEarlier}
-        loadingEarlier={model.liveTailLoadingOlder}
-        earlierError={model.liveTailLoadOlderError}
-        emptyText={
-          !model.liveStreamReady
-            ? model.liveLoadError || (hydrationDeferred ? t('mcHydrateDeferred') : t('loading'))
-            : undefined
-        }
-        emptyAction={
-          !model.liveStreamReady && onForceLoad && (model.liveLoadError || hydrationDeferred) ? (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onForceLoad(meta.id);
-              }}
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-soft transition hover:border-accent/50 hover:bg-bg-hover hover:text-ink"
-            >
-              <RotateCcw size={11} />
-              {model.liveLoadError ? t('mcRetryLoad') : t('mcLoadNow')}
-            </button>
-          ) : null
-        }
-        onNavigateToSession={onNavigateToSession}
-        onOpenQuickZoom={handleOpenZoom}
-        footerOverlay={!composerActive ? floatingReplyButton : null}
-      />
+      {/* 实时消息流：默认展示最近 2 轮，上滑到顶自动在卡内续加载更早轮次；组合态至少保留 72px。 */}
+      <div data-mc-stream-frame="" className="flex min-h-[72px] flex-1 flex-col">
+        <SessionStreamBody
+          sessionId={meta.id}
+          messages={model.messages ?? EMPTY_MESSAGES}
+          maxTurns={turnLimit}
+          fetchTurnCosts={false}
+          disableTranscriptHost={true}
+          showPermissionSheet={!quickZoomActive}
+          permissionHostMode="mission-card"
+          containOverscroll={false}
+          omittedTurnsOverride={model.liveTailOmittedTurns}
+          hasEarlierOverride={model.liveTailHasEarlier}
+          onLoadEarlier={handleLoadEarlier}
+          loadingEarlier={model.liveTailLoadingOlder}
+          earlierError={model.liveTailLoadOlderError}
+          emptyText={
+            !model.liveStreamReady
+              ? model.liveLoadError || (hydrationDeferred ? t('mcHydrateDeferred') : t('loading'))
+              : undefined
+          }
+          emptyAction={
+            !model.liveStreamReady && onForceLoad && (model.liveLoadError || hydrationDeferred) ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onForceLoad(meta.id);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-soft transition hover:border-accent/50 hover:bg-bg-hover hover:text-ink"
+              >
+                <RotateCcw size={11} />
+                {model.liveLoadError ? t('mcRetryLoad') : t('mcLoadNow')}
+              </button>
+            ) : null
+          }
+          onNavigateToSession={onNavigateToSession}
+          onOpenQuickZoom={handleOpenZoom}
+          footerOverlay={!composerActive ? floatingReplyButton : null}
+        />
+      </div>
 
       {/* 嵌入式 Composer：全局同刻最多一个宿主挂载 */}
       {composerActive && (

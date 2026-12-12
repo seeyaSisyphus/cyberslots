@@ -9,6 +9,7 @@
  * 新口径：**右缘对齐优先**。折叠箭头进 16px 尾标槽（右缘 `R-32`），队列行同样
  * `pr-8`，行内动作（引导/编辑/删除）作为最后一簇贴同一条 `R-32` 竖线。
  */
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,10 +17,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { TopRails } from './Composer';
-import { RAIL_LEAD_SLOT, RAIL_RIGHT_SLOT_PX } from './railLayout';
+import { RAIL_LEAD_SLOT, RAIL_RIGHT_SLOT_PX, RAIL_SCROLL_GUTTER_PX } from './railLayout';
 import { spacePx } from '../test-utils/spacing';
 
 const SID = 's-desktop-queue-align';
+const INDEX_CSS = readFileSync('src/renderer/src/styles/index.css', 'utf8');
 
 class FakeResizeObserver {
   observe(): void {}
@@ -62,7 +64,7 @@ const session = (over: Partial<SessionMeta> = {}): SessionMeta => ({
 const roots: Root[] = [];
 const containers: HTMLDivElement[] = [];
 
-async function mount(): Promise<HTMLDivElement> {
+async function mount(filter: 'all' | 'card-compact' = 'all'): Promise<HTMLDivElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   containers.push(container);
@@ -70,7 +72,13 @@ async function mount(): Promise<HTMLDivElement> {
   roots.push(root);
   await act(async () => {
     root.render(
-      <TopRails sessionId={SID} onEditGoal={() => {}} onEditItem={() => {}} onViewSelection={() => {}} />,
+      <TopRails
+        sessionId={SID}
+        filter={filter}
+        onEditGoal={() => {}}
+        onEditItem={() => {}}
+        onViewSelection={() => {}}
+      />,
     );
   });
   await act(async () => {});
@@ -105,7 +113,7 @@ afterEach(async () => {
 });
 
 describe('桌面 QueuePanel 左右 12px 对称与行条同轴', () => {
-  it('折叠箭头紧跟标题后，主行与队列项行统一 pl-3 pr-3（12px 对称），行内动作直接贴 R-12', async () => {
+  it('折叠箭头紧跟标题后，队列行 pr-2 加 4px 滚动槽与主行 pr-3 同为 R-12', async () => {
     const host = await mount();
 
     const header = host.querySelector('[data-rail-header]') as HTMLElement;
@@ -120,11 +128,12 @@ describe('桌面 QueuePanel 左右 12px 对称与行条同轴', () => {
     expect(chevron, '方向箭头紧跟标题位于主行按钮内').toBeTruthy();
     expect(chevron.classList.contains('rotate-90')).toBe(true);
 
-    // 队列项行：同一对称行壳（pl-3 / pr-3），行首 16px 图标槽
+    // 队列项行：左 pl-3；右侧 pr-2 + 4px 稳定滚动条槽，与主行 pr-3 同轴
     const queueRow = host.querySelector('.queue-row-in') as HTMLElement;
     expect(queueRow, '队列项行存在').toBeTruthy();
     expect(spacePx(queueRow.className, 'pl')).toBe(12);
-    expect(spacePx(queueRow.className, 'pr')).toBe(RAIL_RIGHT_SLOT_PX);
+    expect(spacePx(queueRow.className, 'pr')).toBe(RAIL_RIGHT_SLOT_PX - RAIL_SCROLL_GUTTER_PX);
+    expect(spacePx(queueRow.className, 'pr') + RAIL_SCROLL_GUTTER_PX).toBe(RAIL_RIGHT_SLOT_PX);
     expect(queueRow.firstElementChild?.getAttribute('data-rail-lead')).not.toBeNull();
 
     // 行内动作（引导/编辑/删除）仍是 20px 图标槽，贴齐 12px 右缘
@@ -175,5 +184,45 @@ describe('桌面 QueuePanel 左右 12px 对称与行条同轴', () => {
     //    12 + 16/2 = 20px（左缘 12 起、槽中心 20、正文 36 三轴贯通）。
     expect(spacePx(queueRow.className, 'pl'), '队列行左内边距').toBe(spacePx(headerRow.className, 'pl'));
     expect(spacePx(queueRow.className, 'gap'), '队列行 gap').toBe(spacePx(headerRow.className, 'gap'));
+  });
+});
+
+describe('桌面 QueuePanel 长队列限高', () => {
+  it('普通宿主约 6 行、总控台约 4 行并露出续行，40 条明细完整保留且可键盘滚动', async () => {
+    useChatStore.setState({
+      queues: {
+        [SID]: Array.from({ length: 40 }, (_, i) => ({ id: `q-overflow-${i}`, text: `排队消息 ${i + 1}` })),
+      },
+    });
+
+    const host = await mount();
+    const list = host.querySelector<HTMLElement>('[data-queue-scroll]');
+    expect(list, '普通宿主的队列滚动区存在').not.toBeNull();
+    expect(list!.style.maxHeight).toBe('min(184px, 32vh)');
+    expect(list!.style.scrollbarGutter).toBe('stable');
+    expect(list!.className).toContain('overflow-y-auto');
+    expect(list!.className).toContain('overflow-x-hidden');
+    expect(list!.className).toContain('overscroll-contain');
+    expect(list!.className).toContain('scroll-quiet');
+    expect(list!.className).not.toContain('no-scrollbar');
+    expect(list!.tabIndex).toBe(0);
+    expect(list!.getAttribute('role')).toBe('region');
+    expect(list!.querySelectorAll('.queue-row-in')).toHaveLength(40);
+    expect(list!.querySelector('[data-rail-header]'), '主行不随明细滚动').toBeNull();
+
+    const compactHost = await mount('card-compact');
+    const compactList = compactHost.querySelector<HTMLElement>('[data-queue-scroll]');
+    expect(compactList, '总控台紧凑宿主的队列滚动区存在').not.toBeNull();
+    expect(compactList!.style.maxHeight).toBe('min(128px, 24vh)');
+    expect(compactList!.querySelectorAll('.queue-row-in')).toHaveLength(40);
+  });
+});
+
+describe('桌面 QueuePanel 真实 CSS 依赖', () => {
+  it('滚动槽常量与全局滚动条宽度对账，窄宽徽标收纳使用真实容器查询', () => {
+    const scrollbarRules = INDEX_CSS.match(/::-webkit-scrollbar,\s*\n\*::-webkit-scrollbar\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(scrollbarRules).toContain(`width: ${RAIL_SCROLL_GUTTER_PX}px`);
+    expect(INDEX_CSS).toMatch(/\.queue-rail-shell\s*\{[^}]*container-type:\s*inline-size/);
+    expect(INDEX_CSS).toMatch(/@container \(max-width: 559px\)\s*\{\s*\.queue-rail-shell \.queue-meta\s*\{\s*display: none/);
   });
 });

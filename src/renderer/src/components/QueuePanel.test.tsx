@@ -4,21 +4,15 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, ChatSelection } from '@shared/types';
 import { translate } from '../i18n';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
-import { resetInteractionStateForTest } from '../store/interactionStateStore';
 import { QueuePanel } from './QueuePanel';
 
 const SID = 's-queue-ann';
 const roots: Root[] = [];
-
-beforeEach(() => {
-  // 展开偏好落在 Zustand（跨用例保留），逐用例清账。
-  resetInteractionStateForTest();
-});
 
 afterEach(async () => {
   for (const r of roots.splice(0)) {
@@ -28,13 +22,11 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   useChatStore.setState({ queues: {}, sessions: [] });
-  resetInteractionStateForTest();
 });
 
 async function mountQueue(
   queue: QueuedMessage[],
   onViewSelection = vi.fn(),
-  sessionId = SID,
   onEditItem: (item: QueuedMessage) => void = vi.fn(),
 ): Promise<HTMLDivElement> {
   await act(async () => {
@@ -42,7 +34,7 @@ async function mountQueue(
       settings: { language: 'zh' } as unknown as AppSettings,
       sessions: [
         {
-          id: sessionId,
+          id: SID,
           engine: 'claude',
           title: 't',
           cwd: '/tmp',
@@ -56,7 +48,7 @@ async function mountQueue(
           pinned: false,
         },
       ],
-      queues: { [sessionId]: queue },
+      queues: { [SID]: queue },
     });
   });
   const host = document.createElement('div');
@@ -64,7 +56,7 @@ async function mountQueue(
   const root = createRoot(host);
   roots.push(root);
   await act(async () => {
-    root.render(<QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />);
+    root.render(<QueuePanel sessionId={SID} onEditItem={onEditItem} onViewSelection={onViewSelection} />);
   });
   return host;
 }
@@ -93,6 +85,9 @@ describe('QueuePanel 批注排队展示', () => {
       b.textContent?.includes(translate('selRefs')),
     );
     expect(refBtn).toBeTruthy();
+    expect(refBtn!.className).toContain('queue-meta');
+    expect(refBtn!.className).not.toContain('hidden');
+    expect(hostSingle.firstElementChild!.className).toContain('queue-rail-shell');
     await act(async () => {
       refBtn!.click();
     });
@@ -180,44 +175,77 @@ describe('QueuePanel 批注排队展示', () => {
     ]);
     expect(mobHost.textContent).toContain('📖 Auth Check this');
   });
-});
 
-describe('QueuePanel 展开态持久化', () => {
-  const header = (host: HTMLElement): HTMLButtonElement =>
-    host.querySelector('[data-rail-header] button') as HTMLButtonElement;
+  it('新增队列项只在用户已位于队尾时跟随，阅读较早条目时不抢滚动位置', async () => {
+    const items = Array.from({ length: 40 }, (_, i) => ({ id: `q-tail-${i}`, text: `队列 ${i + 1}` }));
+    const host = await mountQueue(items);
+    const list = host.querySelector<HTMLElement>('[data-queue-scroll]')!;
+    let scrollHeight = 1120;
+    Object.defineProperty(list, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(list, 'clientHeight', { configurable: true, value: 172 });
 
-  it('默认展开；手动收起后新增/清空再入队都保持收起，重挂载仍收起', async () => {
-    const host = await mountQueue([{ id: 'q1', text: '一' }]);
-    expect(header(host).getAttribute('aria-expanded')).toBe('true');
+    list.scrollTop = 0;
+    await act(async () => {
+      list.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    scrollHeight += 28;
+    await act(async () => {
+      useChatStore.setState({ queues: { [SID]: [...items, { id: 'q-tail-40', text: '队尾 41' }] } });
+    });
+    expect(list.scrollTop).toBe(0);
 
-    await act(async () => header(host).click());
-    expect(header(host).getAttribute('aria-expanded')).toBe('false');
-
+    list.scrollTop = scrollHeight - 172;
+    await act(async () => {
+      list.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    scrollHeight += 28;
     await act(async () => {
       useChatStore.setState({
-        queues: { [SID]: [{ id: 'q1', text: '一' }, { id: 'q2', text: '二' }] },
+        queues: {
+          [SID]: [...items, { id: 'q-tail-40', text: '队尾 41' }, { id: 'q-tail-41', text: '队尾 42' }],
+        },
       });
     });
-    expect(header(host).getAttribute('aria-expanded')).toBe('false');
-
-    await act(async () => {
-      useChatStore.setState({ queues: { [SID]: [] } });
-    });
-    await act(async () => {
-      useChatStore.setState({ queues: { [SID]: [{ id: 'q3', text: '三' }] } });
-    });
-    expect(header(host).getAttribute('aria-expanded')).toBe('false');
-
-    const remounted = await mountQueue([{ id: 'q4', text: '四' }]);
-    expect(header(remounted).getAttribute('aria-expanded')).toBe('false');
+    expect(list.scrollTop).toBe(scrollHeight);
   });
+});
 
-  it('A/B 会话展开态互相隔离', async () => {
-    const hostA = await mountQueue([{ id: 'qa', text: 'A' }], undefined, 's-queue-a');
-    await act(async () => header(hostA).click());
-    expect(header(hostA).getAttribute('aria-expanded')).toBe('false');
+describe('QueuePanel 溢出列表操作', () => {
+  it('40 条时跨屏拖拽与末条编辑、删除、steer 仍使用原始条目和索引', async () => {
+    const originalActions = {
+      moveQueued: useChatStore.getState().moveQueued,
+      removeQueued: useChatStore.getState().removeQueued,
+      steerQueued: useChatStore.getState().steerQueued,
+    };
+    const moveSpy = vi.fn();
+    const removeSpy = vi.fn();
+    const steerSpy = vi.fn().mockResolvedValue('head');
+    const onEdit = vi.fn();
+    try {
+      useChatStore.setState({ moveQueued: moveSpy, removeQueued: removeSpy, steerQueued: steerSpy });
+      const items = Array.from({ length: 40 }, (_, i) => ({ id: `q-actions-${i}`, text: `操作 ${i + 1}` }));
+      const host = await mountQueue(items, undefined, onEdit);
+      const rows = host.querySelectorAll<HTMLElement>('.queue-row-in');
+      expect(rows).toHaveLength(40);
+      const last = rows[39]!;
 
-    const hostB = await mountQueue([{ id: 'qb', text: 'B' }], undefined, 's-queue-b');
-    expect(header(hostB).getAttribute('aria-expanded')).toBe('true');
+      await act(async () => {
+        rows[0]!.dispatchEvent(new MouseEvent('dragstart', { bubbles: true }));
+        last.dispatchEvent(new MouseEvent('dragover', { bubbles: true, cancelable: true }));
+        last.dispatchEvent(new MouseEvent('drop', { bubbles: true }));
+      });
+      expect(moveSpy).toHaveBeenCalledWith(SID, 0, 39);
+
+      await act(async () => {
+        last.querySelector<HTMLButtonElement>(`button[aria-label="${translate('queueEdit')}"]`)!.click();
+        last.querySelector<HTMLButtonElement>(`button[aria-label="${translate('remove')}"]`)!.click();
+        last.querySelector<HTMLButtonElement>(`button[aria-label="${translate('queueSteer')}"]`)!.click();
+      });
+      expect(onEdit).toHaveBeenCalledWith(items[39]);
+      expect(removeSpy).toHaveBeenCalledWith(SID, 'q-actions-39');
+      expect(steerSpy).toHaveBeenCalledWith(SID, 'q-actions-39');
+    } finally {
+      useChatStore.setState(originalActions);
+    }
   });
 });

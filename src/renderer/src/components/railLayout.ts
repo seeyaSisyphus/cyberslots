@@ -39,6 +39,9 @@ export const RAIL_TITLE_INSET_PX = RAIL_PAD_X_PX + RAIL_LEAD_ICON_PX + RAIL_LEAD
 /** 右侧常态内边距（12px，与左侧 pl-3 完全对称）。 */
 export const RAIL_RIGHT_SLOT_PX = RAIL_PAD_X_PX;
 
+/** 内嵌滚动区的 4px 滚动条槽位计入行右缘，避免溢出前后操作列横向跳动。 */
+export const RAIL_SCROLL_GUTTER_PX = 4;
+
 /** 指标列（③）常态右缘内距 = 12px（无右端箭头占位与 32px 死槽）。 */
 export const RAIL_METRICS_RIGHT_PX = RAIL_PAD_X_PX;
 
@@ -64,8 +67,12 @@ export const RAIL_METRICS = 'flex shrink-0 items-center gap-1.5 font-mono text-[
 export const RAIL_DISMISS_SLOT =
   'pointer-events-none flex shrink-0 items-center overflow-hidden -ml-2 w-0 opacity-0 transition-[width,margin,opacity] duration-150 ease-out motion-reduce:transition-none group-hover:pointer-events-auto group-hover:-ml-1 group-hover:w-5 group-hover:opacity-100 focus-within:pointer-events-auto focus-within:-ml-1 focus-within:w-5 focus-within:opacity-100';
 
+const RAIL_ROW_PREFIX = 'flex w-full items-center gap-2 py-0.5 pl-3';
+const RAIL_ROW_SUFFIX = 'text-left transition hover:bg-bg-hover/50';
+
 /** 展开行壳（与主行同网格：左 12 + ① + 8 … 右 12 对称）。 */
-export const RAIL_ROW = 'flex w-full items-center gap-2 py-0.5 pl-3 pr-3 text-left transition hover:bg-bg-hover/50';
+export const RAIL_ROW = `${RAIL_ROW_PREFIX} pr-3 ${RAIL_ROW_SUFFIX}`;
+export const RAIL_ROW_SCROLL_GUTTER = `${RAIL_ROW_PREFIX} pr-2 ${RAIL_ROW_SUFFIX}`;
 
 /** 行条次级说明 / 提示：与标题首字同列（36px），右侧同样 12px 对称边距。 */
 export const RAIL_HINT = 'pl-9 pr-3';

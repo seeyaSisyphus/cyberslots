@@ -163,6 +163,7 @@ describe('QueuePanel 引导结果提示条：左缘对齐队列行正文列', ()
       (d.textContent ?? '').includes('当前引擎不支持即时引导') && d.children.length === 0,
     );
     expect(notice).toBeTruthy();
+    expect(host.querySelector('[data-queue-scroll]')!.contains(notice!), '提示条固定在明细滚动区外').toBe(false);
     // 36px = 行条 12px 内边距 + 16px 行首图标槽 + 8px 间距 —— 与队列行正文列严格同列。
     expect(notice!.className).toContain('pl-9');
     expect(notice!.className).not.toContain('px-3');

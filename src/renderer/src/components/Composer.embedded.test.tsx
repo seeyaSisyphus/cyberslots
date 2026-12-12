@@ -419,6 +419,7 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
     expect(chatContainer.textContent).toContain('完成拆分'); // PlanWidget
     expect(chatContainer.textContent).toContain('保持目标'); // GoalBar
     expect(chatContainer.textContent).toContain('排队消息'); // QueuePanel
+    expect(chatContainer.querySelector<HTMLElement>('[data-queue-scroll]')!.style.maxHeight).toBe('min(184px, 32vh)');
     expect(chatContainer.querySelector('svg.lucide-triangle-alert')).not.toBeNull(); // ContextOverflowRail
     await act(async () => chatRoot.unmount());
     roots.pop();
@@ -440,10 +441,16 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
     // 外框 LiveSessionCard 为 rounded-xl(12px)，内嵌壳留 6px 对称左右/底距配 rounded-md(6px) 严格同心
     expect(cardShell.className).toContain('px-1.5');
     expect(cardShell.className).toContain('pb-1.5');
+    expect(cardShell.className).toContain('min-h-0');
+    expect(cardShell.className).toContain('shrink');
+    expect(cardContainer.querySelector<HTMLElement>('[data-composer-frame]')!.className).toContain('min-h-0');
+    expect(cardContainer.querySelector<HTMLElement>('[data-composer-frame]')!.className).toContain('flex-1');
+    expect(cardContainer.querySelector<HTMLElement>('[data-composer-card]')!.className).toContain('shrink-0');
     expect(cardContainer.querySelector<HTMLElement>('[data-composer-card]')!.className).toContain('rounded-md');
     expect(cardContainer.querySelector('[data-testid="composer-onboarding-tip"]')).toBeNull();
     expect(cardContainer.textContent).toContain('保持目标');
     expect(cardContainer.textContent).toContain('排队消息');
+    expect(cardContainer.querySelector<HTMLElement>('[data-queue-scroll]')!.style.maxHeight).toBe('min(128px, 24vh)');
     expect(cardContainer.textContent).not.toContain('完成拆分');
     expect(cardContainer.querySelector('svg.lucide-triangle-alert')).toBeNull();
 
@@ -484,6 +491,7 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
     expect(zoomContainer.querySelector('button[aria-label="收起输入框"]')).toBeNull();
     expect(zoomContainer.querySelector('button[aria-label="放大输入框"]')).toBeNull();
     expect(zoomContainer.textContent).toContain('完成拆分');
+    expect(zoomContainer.querySelector<HTMLElement>('[data-queue-scroll]')!.style.maxHeight).toBe('min(184px, 32vh)');
     expect(zoomContainer.querySelector('svg.lucide-triangle-alert')).not.toBeNull();
   });
 

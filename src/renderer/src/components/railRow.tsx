@@ -29,6 +29,7 @@ import {
   RAIL_LEAD_SLOT,
   RAIL_METRICS,
   RAIL_ROW,
+  RAIL_ROW_SCROLL_GUTTER,
   RAIL_TRAIL_ACTIONS,
 } from './railLayout';
 import { Tip } from './Tip';
@@ -274,8 +275,9 @@ export function RailRow({
 
 /** 需要自定义容器（如可拖拽的队列行 `<div draggable>`）时复用同一行壳 class ——
  *  行条作者从这里拿几何，而不是自己拼 `pl-3 pr-3`。 */
-export function railRowClass(extra = ''): string {
-  return `${RAIL_ROW} ${extra}`.trim();
+export function railRowClass(extra = '', { scrollGutter = false }: { scrollGutter?: boolean } = {}): string {
+  const base = scrollGutter ? RAIL_ROW_SCROLL_GUTTER : RAIL_ROW;
+  return `${base} ${extra}`.trim();
 }
 
 /** 次级说明 / 提示列：与标题首字同列（36px），右侧同样 12px 对称边距。 */

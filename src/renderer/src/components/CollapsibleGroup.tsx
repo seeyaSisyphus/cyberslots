@@ -11,9 +11,11 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 export function CollapsibleGroup({
   expanded,
   children,
+  className = '',
 }: {
   expanded: boolean;
   children: ReactNode;
+  className?: string;
 }): JSX.Element {
   // 首次渲染如果 expanded=true，跳过入场动画（直接展开态）。
   const initialRef = useRef(true);
@@ -30,7 +32,7 @@ export function CollapsibleGroup({
 
   return (
     <div
-      className={`group-collapse${expanded ? ' expanded' : ''}`}
+      className={`group-collapse${expanded ? ' expanded' : ''}${className ? ` ${className}` : ''}`}
       style={skipAnim ? { transition: 'none' } : undefined}
     >
       <div className="group-collapse-inner">

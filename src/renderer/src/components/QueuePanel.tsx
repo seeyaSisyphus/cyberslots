@@ -6,7 +6,7 @@
  * 主行几何全部由 `railRow.tsx` 的 `RailHeaderRow` 具名插槽承载（契约 542），
  * 本文件不再手写任何行条壳类名。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUp, Clock, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 
 import type { ChatSelection } from '@shared/types';
@@ -22,9 +22,10 @@ import { isAnnotationSelection, isRaceArtifactSelection } from '../selections';
 import { RailHeaderRow, RailHint, RailLeadIcon, railRowClass } from './railRow';
 import { Tip } from './Tip';
 import { QueueFlagBadge } from './QueueFlagBadge';
-import { useRailExpanded } from '../hooks/useRailExpanded';
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
+const QUEUE_LIST_MAX_HEIGHT = 'min(184px, 32vh)';
+const QUEUE_COMPACT_LIST_MAX_HEIGHT = 'min(128px, 24vh)';
 
 /** 队列行展示标题：调试数据优先按魔法贴摘要展示；正文为空时按选区/批注摘要或附件计数兜底。 */
 function queueItemLabel(
@@ -60,10 +61,12 @@ export function QueuePanel({
   sessionId,
   onEditItem,
   onViewSelection,
+  compact = false,
 }: {
   sessionId: string;
   onEditItem: (item: QueuedMessage) => void;
   onViewSelection?: (sels: ChatSelection[]) => void;
+  compact?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const queue = useChatStore((s) => s.queues[sessionId]) ?? EMPTY_QUEUE;
@@ -76,9 +79,12 @@ export function QueuePanel({
   const steerCancelCapable = useChatStore(
     (s) => s.sessions.find((m) => m.id === sessionId)?.capabilities?.steerCancel === true,
   );
-  // 展开偏好按会话持久化（railId=queue）；用户手动收起后新入队不自动重开。
-  const { open, toggle } = useRailExpanded({ sessionId, railId: 'queue', defaultExpanded: true });
+  const [open, setOpen] = useState(() => queue.length > 0);
   const dragFrom = useRef<number | null>(null);
+  const queueScrollRef = useRef<HTMLDivElement | null>(null);
+  const followQueueTailRef = useRef(false);
+  const prevTailLen = useRef(queue.length);
+  const tailSessionRef = useRef(sessionId);
   // Transient per-panel notice after a steer attempt falls back / re-routes /
   // is cancelled (or cannot be cancelled).
   const [steerNotice, setSteerNotice] = useState<{
@@ -95,19 +101,34 @@ export function QueuePanel({
     return () => clearTimeout(timer);
   }, [steerNotice]);
 
-  // 队列新增消息时，头部条闪一下 accent（默认展开由 useRailExpanded 的 defaultExpanded 提供）。
+  // 队列新增消息时，头部条闪一下 accent；第一条消息到达时默认展开。
   const [bump, setBump] = useState(0);
   const prevLen = useRef(queue.length);
   useEffect(() => {
     const grew = queue.length > prevLen.current;
     if (grew) setBump((n) => n + 1);
+    if (prevLen.current === 0 && queue.length > 0) setOpen(true);
     prevLen.current = queue.length;
   }, [queue.length]);
+
+  useLayoutEffect(() => {
+    const el = queueScrollRef.current;
+    if (tailSessionRef.current !== sessionId) {
+      tailSessionRef.current = sessionId;
+      followQueueTailRef.current = false;
+      if (el) el.scrollTop = 0;
+    } else if (queue.length === 0) {
+      followQueueTailRef.current = false;
+    } else if (queue.length > prevTailLen.current && followQueueTailRef.current && el) {
+      el.scrollTop = el.scrollHeight;
+    }
+    prevTailLen.current = queue.length;
+  }, [queue.length, sessionId]);
 
   if (queue.length === 0) return null;
 
   return (
-    <div className="border-b border-line bg-bg-panel/60">
+    <div className={`queue-rail-shell border-b border-line bg-bg-panel/60${compact ? ' flex min-h-0 shrink flex-col' : ''}`}>
       {/* 行条网格（设计 1）：行首 16px 类别图标 → 标题 36px → 内联箭头，左右对称 12px。 */}
       <RailHeaderRow
         icon={<Clock size={13} strokeWidth={2} />}
@@ -118,12 +139,28 @@ export function QueuePanel({
           </span>
         }
         summary={!open && queue[0] ? queueItemLabel(queue[0], t) : undefined}
-        onClick={toggle}
+        onClick={() => setOpen(!open)}
         expanded={open}
       />
       {/* 折叠容器与其余行条同源（CollapsibleGroup）：不再裸条件渲染硬切高度。 */}
-      <CollapsibleGroup expanded={open}>
-        <div className="no-scrollbar pb-1">
+      <CollapsibleGroup expanded={open} className={compact ? 'min-h-0 shrink' : undefined}>
+        <div
+          ref={queueScrollRef}
+          data-queue-scroll=""
+          role="region"
+          aria-label={t('queueWaiting')}
+          tabIndex={0}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            followQueueTailRef.current =
+              el.scrollHeight > el.clientHeight + 1 && el.scrollHeight - el.clientHeight - el.scrollTop <= 4;
+          }}
+          className={`overflow-x-hidden overflow-y-auto overscroll-contain scroll-quiet pb-1 [scrollbar-gutter:stable]${compact ? ' h-full min-h-0' : ''}`}
+          style={{
+            maxHeight: compact ? QUEUE_COMPACT_LIST_MAX_HEIGHT : QUEUE_LIST_MAX_HEIGHT,
+            scrollbarGutter: 'stable',
+          }}
+        >
           {queue.map((item, i) => {
             const label = queueItemLabel(item, t);
             return (
@@ -136,7 +173,7 @@ export function QueuePanel({
                 if (dragFrom.current !== null && dragFrom.current !== i) moveQueued(sessionId, dragFrom.current, i);
                 dragFrom.current = null;
               }}
-              className={railRowClass('queue-row-in group py-1')}
+              className={railRowClass('queue-row-in group py-1', { scrollGutter: true })}
             >
               <RailLeadIcon>
                 <GripVertical size={13} className="cursor-grab text-ink-faint/60 group-hover:text-ink-faint" />
@@ -158,7 +195,7 @@ export function QueuePanel({
                   }
                   side="bottom"
                 >
-                  <span className="inline-flex shrink-0 items-center self-center">
+                  <span className="queue-meta inline-flex shrink-0 items-center self-center">
                     <QueueFlagBadge goal={item.goal} xagentDispatch={item.xagentDispatch} />
                   </span>
                 </Tip>
@@ -168,7 +205,7 @@ export function QueuePanel({
                 // 排队区分；hover 提示任务名与「本轮结束后自动发送」。
                 <Tip content={t('queueCronTitle', { name: item.cronTaskName ?? t('queueCronBadge') })} side="bottom">
                   <span
-                    className="flex shrink-0 items-center gap-1 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
+                    className="queue-meta flex shrink-0 items-center gap-1 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
                   >
                     <Clock size={10} />
                     <span className="max-w-[140px] truncate">{item.cronTaskName ?? t('queueCronBadge')}</span>
@@ -183,7 +220,7 @@ export function QueuePanel({
                       e.stopPropagation();
                       onViewSelection?.(item.selections!);
                     }}
-                    className="shrink-0 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
+                    className="queue-meta shrink-0 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
                   >
                     +{item.selections.length} {t('selRefs')}
                   </button>
@@ -192,7 +229,7 @@ export function QueuePanel({
               {item.attachments && item.attachments.length > 0 && (
                 <Tip content={item.attachments.join('\n')} side="bottom">
                   <span
-                    className="flex shrink-0 items-center gap-1 self-center rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-soft"
+                    className="queue-meta flex shrink-0 items-center gap-1 self-center rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-soft"
                   >
                     {/* translate-y-[0.5px] 光学校正：10px 小字行盒 15px，items-center
                         几何居中后回形针图标视心偏高 ~0.8px（实测 Δmass -0.77），
@@ -296,24 +333,24 @@ export function QueuePanel({
             </div>
           );
           })}
-          {steerNotice && (
-            // 提示条走 <RailHint>（pl-9 pr-3 = 36/12）：左缘与队列行正文列严格同列，
-            // 右缘对称 12px，不再手写 pl-[19px] 之类的第二套缩进。
-            <RailHint className="pb-1 text-[11px] text-warn">
-              {t(
-                (
-                  {
-                    moved: 'queueSteerMoved',
-                    sent: 'queueSteerSent',
-                    cancelled: 'queueSteerCancelled',
-                    cancelConsumed: 'queueSteerCancelConsumed',
-                    cancelFailed: 'queueSteerCancelFailed',
-                  } as const
-                )[steerNotice.kind as 'moved'] ?? 'queueSteerHead',
-              )}
-            </RailHint>
-          )}
         </div>
+        {steerNotice && (
+          // 提示条走 <RailHint>（pl-9 pr-3 = 36/12）：左缘与队列行正文列严格同列，
+          // 右缘对称 12px，不再手写 pl-[19px] 之类的第二套缩进。
+          <RailHint className="pb-1 text-[11px] text-warn">
+            {t(
+              (
+                {
+                  moved: 'queueSteerMoved',
+                  sent: 'queueSteerSent',
+                  cancelled: 'queueSteerCancelled',
+                  cancelConsumed: 'queueSteerCancelConsumed',
+                  cancelFailed: 'queueSteerCancelFailed',
+                } as const
+              )[steerNotice.kind as 'moved'] ?? 'queueSteerHead',
+            )}
+          </RailHint>
+        )}
       </CollapsibleGroup>
     </div>
   );

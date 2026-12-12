@@ -2031,6 +2031,16 @@ input[type='number']::-webkit-inner-spin-button {
 
 
 
+.queue-rail-shell {
+  container-type: inline-size;
+}
+
+@container (max-width: 559px) {
+  .queue-rail-shell .queue-meta {
+    display: none;
+  }
+}
+
 /* 新消息加入等待队列时，行从上方滑入淡入 */
 .queue-row-in {
   animation: queue-row-in var(--motion-chip) ease-out;

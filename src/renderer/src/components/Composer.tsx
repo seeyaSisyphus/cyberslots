@@ -1286,7 +1286,7 @@ export function TopRails({
   const railSlots: RailSlot[] = buildDesktopRailSlots({
     merge: !compact && mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
     cron: !compact && cronRail && <CronRail sessionId={sessionId} />,
-    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
+    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} compact={compact} />,
     plan: !compact && hasPlan && <PlanWidget sessionId={sessionId} />,
     race: !compact && hasRace && <RaceStatusPill sessionId={sessionId} />,
     workflow: !compact && workflowRail && <WorkflowRail sessionId={sessionId} />,
@@ -1302,7 +1302,11 @@ export function TopRails({
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
   return (
-    <div className={`${COMPOSER_TOP_RAILS_MX} -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg`}>
+    <div
+      className={`${COMPOSER_TOP_RAILS_MX} -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg${
+        compact ? ' flex min-h-0 shrink flex-col' : ''
+      }`}
+    >
       <RailStack slots={railSlots} />
     </div>
   );

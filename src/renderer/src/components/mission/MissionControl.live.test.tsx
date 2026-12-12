@@ -297,6 +297,7 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     const card = container.querySelector<HTMLElement>('[data-mc-card="s-live"]')!;
     expect(card).not.toBeNull();
     expect(card.className).toContain('h-[400px]');
+    expect(card.querySelector<HTMLElement>('[data-mc-stream-frame]')!.className).toContain('min-h-[72px]');
 
     // 滚动容器绝不带 data-chat-scroll（隔离 ChatView Esc 乒乓），且网格实况卡不挂 overscroll-contain 以免阻断看板滚轮链
     expect(card.querySelector('[data-chat-scroll]')).toBeNull();

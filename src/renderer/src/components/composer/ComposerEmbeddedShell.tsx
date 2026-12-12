@@ -41,12 +41,16 @@ export function ComposerEmbeddedShell({
     <div
       className={
         isCard
-          ? 'shrink-0 bg-bg-panel/80 px-1.5 pb-1.5 pt-1'
+          ? 'flex min-h-0 shrink flex-col bg-bg-panel/80 px-1.5 pb-1.5 pt-1'
           : 'shrink-0 bg-bg px-3 pb-3 pt-2'
       }
       data-composer-embedded={hostMode}
     >
-      <div ref={cardRef} data-composer-frame="" className="relative mx-auto w-full">
+      <div
+        ref={cardRef}
+        data-composer-frame=""
+        className={isCard ? 'relative mx-auto flex min-h-0 w-full flex-1 flex-col' : 'relative mx-auto w-full'}
+      >
         {topRails}
         <div
           ref={slotRef}
@@ -56,7 +60,7 @@ export function ComposerEmbeddedShell({
           onDragEnter={onDragEnter}
           onDragLeave={onDragLeave}
           className={`group/composer relative flex flex-col border border-line/70 bg-bg-input shadow-sm ${
-            isCard ? 'rounded-md' : 'rounded-xl'
+            isCard ? 'min-h-0 shrink-0 rounded-md' : 'rounded-xl'
           }`}
         >
           {isCard && onCollapse && (
