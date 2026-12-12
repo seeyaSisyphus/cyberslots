@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useI18nStore } from '../i18n';
 import type { RemoteSwarmBoardView, RemoteSwarmSnapshot, WorkflowAgentTranscript } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileInteractionStateForTest } from '../store/interactionStateStore';
 import { SwarmPill, SwarmPillSheets } from './SwarmPill';
 
 let SID = '';
@@ -67,6 +68,7 @@ describe('SwarmPill (Mobile)', () => {
   beforeEach(() => {
     SID = `s-swarm-pill-${++sidSeq}`;
     localStorage.clear();
+    resetMobileInteractionStateForTest();
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({ swarmDismissed: {}, toast: null });
   });

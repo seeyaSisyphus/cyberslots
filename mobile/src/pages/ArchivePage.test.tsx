@@ -17,6 +17,11 @@ import ArchivePage, { resetArchiveListMemoryForTest } from './ArchivePage';
 import { resetBackInterceptForTest } from '../hooks/useBackIntercept';
 import { bumpArchiveBatchEpoch, resetArchiveDeleteOutcomeToastsForTest } from '../store/archiveBatchActions';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { readMobileArchiveCollapsed, resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
+import {
+  MOBILE_ARCHIVE_COLLAPSED_KEY,
+  MOBILE_ARCHIVE_COLLAPSED_V1_KEY,
+} from '@shared/uiPreferences';
 import { useI18nStore } from '../i18n';
 
 const roots: Root[] = [];
@@ -29,12 +34,14 @@ beforeEach(() => {
   vi.spyOn(history, 'go').mockImplementation(() => undefined);
   resetArchiveListMemoryForTest();
   resetBackInterceptForTest();
+  resetMobileUiPreferencesForTest();
   bumpArchiveBatchEpoch();
   location.hash = '#archive';
   history.replaceState(null, '', '#archive');
   useI18nStore.getState().setLocale('zh');
   useRemoteStore.setState({
     connState: 'ready',
+    hostId: '',
     deviceToken: 'token',
     archivedLoaded: true,
     archiveDeleteFlow: null,
@@ -59,6 +66,7 @@ afterEach(async () => {
     });
   }
   resetBackInterceptForTest();
+  resetMobileUiPreferencesForTest();
   document.body.innerHTML = '';
   vi.restoreAllMocks();
 });
@@ -791,4 +799,101 @@ describe('ArchivePage', () => {
       Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '中止并删除'),
     ).toBeUndefined();
   });
+  it('折叠快照：旧无 host key 仅回退当前 host，首次写入生成 v1 且旧键冻结', async () => {
+    localStorage.setItem(MOBILE_ARCHIVE_COLLAPSED_KEY, JSON.stringify({ 'd:/work': true }));
+    useRemoteStore.setState({ hostId: 'host-a' });
+
+    const container = await mount();
+    expect(groupHeader(container, 'work').nextElementSibling!.classList.contains('open')).toBe(false);
+
+    // 首次落盘生成 host-a 的 v1 快照；旧键原样保留
+    const envelope = JSON.parse(localStorage.getItem(MOBILE_ARCHIVE_COLLAPSED_V1_KEY)!) as {
+      v: number;
+      h: Record<string, Record<string, boolean>>;
+    };
+    expect(envelope).toEqual({ v: 1, h: { 'host-a': { 'd:/work': true } } });
+    expect(localStorage.getItem(MOBILE_ARCHIVE_COLLAPSED_KEY)).toBe(JSON.stringify({ 'd:/work': true }));
+  });
+
+  it('host 切换：先载入新 host 折叠快照（含聊天组空串 key），旧 host 内存不写进新 host', async () => {
+    // 第二个分组是纯聊天：位置组 key 为空串，旧 JSON 原样可存。
+    localStorage.setItem(
+      MOBILE_ARCHIVE_COLLAPSED_V1_KEY,
+      JSON.stringify({ v: 1, h: { 'host-a': { 'd:/work': true }, 'host-b': { '': true } } }),
+    );
+    useRemoteStore.setState({ hostId: 'host-a' });
+
+    const container = await mount();
+    expect(groupHeader(container, 'work').nextElementSibling!.classList.contains('open')).toBe(false);
+    expect(groupHeader(container, '聊天').nextElementSibling!.classList.contains('open')).toBe(true);
+
+    // host-a 展开 work 组
+    await act(async () => {
+      groupHeader(container, 'work').click();
+    });
+    expect(groupHeader(container, 'work').nextElementSibling!.classList.contains('open')).toBe(true);
+
+    // 切到 host-b：聊天组折叠、work 展开；host-a 的展开动作不得写进 host-b
+    await act(async () => {
+      useRemoteStore.setState({ hostId: 'host-b' });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(groupHeader(container, '聊天').nextElementSibling!.classList.contains('open')).toBe(false);
+    expect(groupHeader(container, 'work').nextElementSibling!.classList.contains('open')).toBe(true);
+    const envelope = JSON.parse(localStorage.getItem(MOBILE_ARCHIVE_COLLAPSED_V1_KEY)!) as {
+      h: Record<string, Record<string, boolean>>;
+    };
+    expect(envelope.h['host-b']).toEqual({ '': true });
+    expect(envelope.h['host-a']).toEqual({ 'd:/work': false });
+
+    // 聊天组折叠态本身可持久化（空串 key 不被丢弃）
+    expect(envelope.h['host-b']!['']).toBe(true);
+
+    // 切回 host-a：恢复本 host 的折叠/展开状态
+    await act(async () => {
+      useRemoteStore.setState({ hostId: 'host-a' });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(groupHeader(container, 'work').nextElementSibling!.classList.contains('open')).toBe(true);
+    expect(groupHeader(container, '聊天').nextElementSibling!.classList.contains('open')).toBe(true);
+  });
+
+  it('热切 host 时读失败：新 host 首次恢复写不写空 override，恢复读通后快照仍在', async () => {
+    localStorage.setItem(MOBILE_ARCHIVE_COLLAPSED_V1_KEY, JSON.stringify({ v: 1, h: { 'host-b': { '': true } } }));
+    useRemoteStore.setState({ hostId: 'host-a' });
+    const container = await mount();
+    expect(groupHeader(container, '聊天').nextElementSibling!.classList.contains('open')).toBe(true);
+
+    let blocked = true;
+    const originalGetItem = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation((key: string) => {
+      if (blocked) throw new Error('read blocked');
+      return originalGetItem.call(localStorage, key);
+    });
+    await act(async () => {
+      useRemoteStore.setState({ hostId: 'host-b' });
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    blocked = false;
+
+    expect(readMobileArchiveCollapsed('host-b')).toEqual({ '': true });
+  });
+
 });
+
+/** 归档分组组头：role=button 且紧随折叠容器。 */
+function groupHeader(container: HTMLElement, label: string): HTMLElement {
+  const found = [...container.querySelectorAll<HTMLElement>('[role="button"]')].find(
+    (el) =>
+      (el.textContent ?? '').includes(label) &&
+      el.nextElementSibling?.classList.contains('collapsible') === true,
+  );
+  expect(found).toBeTruthy();
+  return found!;
+}

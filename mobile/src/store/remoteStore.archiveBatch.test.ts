@@ -17,6 +17,8 @@ import { RpcError } from '../rpc/client';
 import type { SessionSummary } from '../rpc/protocol';
 import { bumpArchiveBatchEpoch, resetArchiveDeleteOutcomeToastsForTest } from './archiveBatchActions';
 import { client, useRemoteStore, type ToastInput } from './remoteStore';
+import { readRailOpen } from '@shared/interactionState';
+import { resetMobileInteractionStateForTest, useMobileInteractionStateStore } from './interactionStateStore';
 
 function archivedSummary(id: string): SessionSummary {
   return {
@@ -69,6 +71,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  resetMobileInteractionStateForTest();
   bumpArchiveBatchEpoch();
   resetArchiveDeleteOutcomeToastsForTest();
   useRemoteStore.setState({
@@ -90,6 +93,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetMobileInteractionStateForTest();
   bumpArchiveBatchEpoch();
   resetArchiveDeleteOutcomeToastsForTest();
   useRemoteStore.setState({
@@ -131,8 +135,12 @@ describe('remoteStore · 归档批量删除宿主执行与投影', () => {
     const startCalls = callSpy.mock.calls.filter(([method]) => method === 'archive.deleteFlowStart');
     expect(startCalls[0]?.[1]).toEqual({ kind: 'clearAll' });
 
+    useMobileInteractionStateStore.getState().setRailExpanded('host-1', 'single-1', 'plan', true);
+    useMobileInteractionStateStore.getState().setRailExpanded('host-other', 'single-1', 'plan', false);
     expect(await useRemoteStore.getState().deleteArchivedSession('single-1')).toBe(true);
     expect(callSpy.mock.calls.some(([method]) => method === 'session.delete')).toBe(true);
+    expect(readRailOpen(useMobileInteractionStateStore.getState().railSnapshot, 'host-1', 'single-1', 'plan')).toBeUndefined();
+    expect(readRailOpen(useMobileInteractionStateStore.getState().railSnapshot, 'host-other', 'single-1', 'plan')).toBe(false);
   });
 
   it('退出重进：refreshArchiveDeleteFlow 拉回宿主在途进度与停止钮', async () => {

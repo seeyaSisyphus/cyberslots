@@ -8,11 +8,11 @@
  * 展开/收起走 CollapsibleGroup 高度动画（grid-template-rows 0fr↔1fr 200ms）。
  */
 
-import { useState } from 'react';
 import { FileDiff, GitCommitHorizontal, Info } from 'lucide-react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
 import { summarizeChanges } from '@shared/changesVisibility';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useChatStore } from '../store/chatStore';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useT } from '../i18n';
@@ -109,11 +109,20 @@ export default function ChangesBar({
   dismissKey: string;
 }): JSX.Element {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  // 三处展开态互相独立（root / committed / ignored），按会话持久化。
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'changes' });
   // 部分提交时，输入框上方紧凑展开区里「已提交」子组默认折叠，优先露出待提交项。
-  const [committedOpen, setCommittedOpen] = useState(false);
+  const { open: committedOpen, toggle: toggleCommitted } = useRailExpanded({
+    sessionId,
+    railId: 'changes',
+    section: 'committed',
+  });
   // 方案 3A：已忽略分组与待提交/已提交并存时默认折叠。
-  const [ignoredOpen, setIgnoredOpen] = useState(false);
+  const { open: ignoredOpen, toggle: toggleIgnored } = useRailExpanded({
+    sessionId,
+    railId: 'changes',
+    section: 'ignored',
+  });
   // 行内目录前缀以会话 cwd 为基准（影子 git 跟踪根 = cwd）。
   const cwd = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.cwd ?? '');
   const summary = summarizeChanges(entries);
@@ -221,7 +230,7 @@ export default function ChangesBar({
             </span>
           ) : undefined
         }
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         expanded={open}
         metrics={
           !summary.hasActiveTracked ? undefined : summary.allCommitted || summary.allIgnored ? (
@@ -257,7 +266,7 @@ export default function ChangesBar({
                   <RailSubgroupToggle
                     label={t('wsChangesCommittedSection', { n: summary.committedCount })}
                     expanded={committedOpen}
-                    onClick={() => setCommittedOpen((v) => !v)}
+                    onClick={toggleCommitted}
                     tone="text-ok/85"
                   />
                   <CollapsibleGroup expanded={committedOpen}>
@@ -272,7 +281,7 @@ export default function ChangesBar({
                   <RailSubgroupToggle
                     label={t('wsChangesIgnoredSection', { n: summary.ignoredCount })}
                     expanded={ignoredOpen}
-                    onClick={() => setIgnoredOpen((v) => !v)}
+                    onClick={toggleIgnored}
                     tone="text-ink-faint"
                   />
                   <CollapsibleGroup expanded={ignoredOpen}>

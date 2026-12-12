@@ -14,6 +14,7 @@ import { useThemeStore, setStatusBarThemeColor, statusBarColorFor } from './them
 import { useI18nStore, useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
+import { initMobileInteractionStorageSync } from './store/interactionStateStore';
 import { BOOT_MARKS } from '@shared/bootTrace';
 import { mark } from './log/bootTrace';
 import { BrandHero } from './components/BrandHero';
@@ -65,6 +66,7 @@ function parseHash(): Route {
 
 export default function App(): JSX.Element {
   const locale = useI18nStore((s) => s.locale);
+  useEffect(() => initMobileInteractionStorageSync(), []);
   useEffect(() => {
     document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN';
     document.title = 'CyberSlots Remote';

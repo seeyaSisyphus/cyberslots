@@ -124,40 +124,6 @@ export function persistDiffComments(value: Record<string, DiffComment[]>): void 
   }
 }
 
-export const COLLAPSED_WORKSPACES_KEY = 'cs.collapsedWorkspaces';
-export const COLLAPSED_PROJECTS_KEY = 'cs.collapsedProjects';
-export const WS_COLLAPSED_KEY = 'cs.wsCollapsed';
-export const PROJ_COLLAPSED_KEY = 'cs.projCollapsed';
-/** 侧栏「隐藏无对话分组」偏好：默认开启，显式存 '0' 才关闭。 */
-export const HIDE_EMPTY_GROUPS_STORAGE_KEY = 'cs.sidebar.hideEmptyGroups';
-
-export function readHideEmptyGroups(): boolean {
-  try {
-    return localStorage.getItem(HIDE_EMPTY_GROUPS_STORAGE_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
-
-export function readJsonMap<T>(key: string): Record<string, T> {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, T>) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function persistJsonMap(key: string, val: Record<string, unknown>): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(val));
-  } catch {
-    // 存储不可用时静默降级
-  }
-}
-
 /** 路径归一：去掉尾部斜杠、反斜杠折成正斜杠（Windows 分隔符混用；大小写另由
  *  调用方决定是否折叠）。store 与 WorkspacePanel 共用，避免判据两处各写一遍。 */
 export function normPath(p: string): string {

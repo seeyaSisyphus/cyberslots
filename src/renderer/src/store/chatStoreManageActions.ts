@@ -44,7 +44,7 @@ import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 import { useRaceStore } from './raceStore';
 import { useSessionLinkStore } from './sessionLinkStore';
-import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
+import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
 import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
 
@@ -544,6 +544,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       // 全量回拉按 titleUpdatedAt 合并：定时任务触发的列表快照可能早于一次
       // 手机端自动命名，整表替换会把桌面刚收到的新标题打回旧值。
       setTimeout(() => {
+        const requestedAt = captureInteractionRequestTime();
         void window.cyberslots
           .sessionList()
           .then((sessions) => {
@@ -553,7 +554,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
               reconciledIds = next.map((m) => m.id);
               return { sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) };
             });
-            if (reconciledIds) reconcileRightDockSessionWidths(reconciledIds);
+            if (reconciledIds) reconcileInteractionSessions(reconciledIds, requestedAt);
           });
       }, 1200);
     },

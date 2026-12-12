@@ -9,12 +9,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { SIDEBAR_WIDTH_DEFAULT, clampSidebarWidth, useSidebarLayoutStore } from './sidebarLayoutStore';
+import { resetUiPreferenceStoreForTest } from './uiPreferenceStore';
 
 const KEY = 'cs.sidebarWidth';
 
 describe('侧栏宽度钳制与持久化', () => {
   beforeEach(() => {
-    localStorage.removeItem(KEY);
+    resetUiPreferenceStoreForTest();
     useSidebarLayoutStore.setState({ sidebarWidth: SIDEBAR_WIDTH_DEFAULT });
   });
 

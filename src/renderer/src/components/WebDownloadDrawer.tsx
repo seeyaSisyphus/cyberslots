@@ -38,7 +38,6 @@ import FileIcon from './workspace/fileIcons';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 
-const DRAWER_H_KEY = 'cs.webDownloadDrawerHeight';
 const DRAWER_H_DEF = 240;
 
 /** 进度百分比：totalBytes 未知（服务端未给 Content-Length）返回 null = 不确定态。 */
@@ -196,7 +195,7 @@ export default function WebDownloadDrawer({
   const rootRef = useRef<HTMLDivElement>(null);
   const { renderHeight, dragHandleProps } = useResizableDrawerHeight({
     rootRef,
-    storageKey: DRAWER_H_KEY,
+    preferenceId: 'webDownloadDrawerHeight',
     defaultHeight: DRAWER_H_DEF,
     minHeight: 180,
     maxHeight: 600,

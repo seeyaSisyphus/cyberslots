@@ -26,6 +26,7 @@ import BackgroundRailPill, {
 } from './BackgroundRailPill';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileInteractionStateForTest } from '../store/interactionStateStore';
 import type { RemoteBackgroundTask, RemoteMessage } from '../rpc/protocol';
 
 let host: HTMLDivElement;
@@ -98,6 +99,7 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
     localStorage.clear();
+    resetMobileInteractionStateForTest();
     useI18nStore.getState().setLocale('zh');
     useRemoteStore.setState({ backgroundRailDismissed: {} });
     host = document.createElement('div');
@@ -312,7 +314,7 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(useRemoteStore.getState().backgroundRailDismissed['s1']).toBeUndefined();
   });
 
-  it('★ 原地展开定位只认 link.messageId：有锚点跳转且收起，无锚点不跳转', () => {
+  it('★ 原地展开定位只认 link.messageId：有锚点跳转，无锚点不跳转，定位不改写展开偏好', () => {
     const onLocate = vi.fn();
     render({
       sessionId: 's1',
@@ -344,7 +346,8 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
       linkedBtn.click();
     });
     expect(onLocate).toHaveBeenCalledWith('msg-1');
-    expect(collapsible.classList.contains('open')).toBe(false);
+    // 定位是跳转动作，不得顺手把用户偏好写成收起。
+    expect(collapsible.classList.contains('open')).toBe(true);
   });
 
   it('★ 仅有待回传 askReturnCount 且无后台任务时：显示摘要 + 回传按钮、不可展开，签名含 |ask:N', async () => {

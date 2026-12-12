@@ -22,6 +22,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import { HomeFilterSheet } from './HomeFilterSheet';
 import type { HomeFilterSheetProps } from './HomeFilterSheet';
 import HomePage, { clearCreateCacheForTest } from '../pages/HomePage';
+import { resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore, client } from '../store/remoteStore';
 import type { PublicSettings, SessionSummary } from '../rpc/protocol';
@@ -32,6 +33,7 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    resetMobileUiPreferencesForTest();
     host = document.createElement('div');
     document.body.appendChild(host);
     root = null;
@@ -44,6 +46,7 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
     host.remove();
     vi.restoreAllMocks();
     localStorage.clear();
+    resetMobileUiPreferencesForTest();
   });
 
   function baseProps(overrides: Partial<HomeFilterSheetProps> = {}): HomeFilterSheetProps {

@@ -95,9 +95,13 @@ export default function HomePage(): JSX.Element {
   const restoredRef = useRef(false);
   const [hasScrolledTop, setHasScrolledTop] = useState(() => homeSavedScroll > 2);
   const [atListBottom, setAtListBottom] = useState(false);
+  // 折叠/阶梯按 host 维度隔离：切 host 时先载入新 host 的持久化快照，再允许回写。
+  const hostId = useRemoteStore((s) => s.hostId);
+  const loadedHostRef = useRef<string | null>(hostId);
+  const didMountRef = useRef(false);
   // 大组展开阶梯（按组 key 记录阶段：0=默认 7 棵 → 1=17 棵 → 2=32 棵 → 3=全展）。
-  // 初值取持久化快照：进会话/设置再返回（HomePage 重挂）时阶段必须原样恢复。
-  const [groupSteps, setGroupSteps] = useState<Record<string, number>>(readStoredGroupSteps);
+  // 初值取当前 host 的持久化快照：进会话/设置再返回（HomePage 重挂）时阶段必须原样恢复。
+  const [groupSteps, setGroupSteps] = useState<Record<string, number>>(() => readStoredGroupSteps(hostId));
   const sessions = useRemoteStore((s) => s.sessions);
   const archivedSessions = useRemoteStore((s) => s.archivedSessions);
   // 树形编排的「全量宇宙」= 展示集 ∪ 归档集：归档会话不展示，但必须参与 parentId
@@ -294,7 +298,9 @@ export default function HomePage(): JSX.Element {
   };
   /** pendingSummary 在途去重（开关翻转/抽屉重开连发时防重入）。 */
   const pendingInflightRef = useRef(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() =>
+    readStoredCollapsed(hostId),
+  );
   // 工作区组左滑菜单：renaming/removing 是两级浮层（重命名输入、移除确认），
   // 各自压独立返回栈帧（契约 59：父子弹层不得共用单 entry）。
   const [wsMenu, setWsMenu] = useState<WorkspaceRef | null>(null);
@@ -315,9 +321,26 @@ export default function HomePage(): JSX.Element {
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
   const renameWorkspace = useRemoteStore((s) => s.renameWorkspace);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  // host 变更：先读入新 host 的折叠/阶梯再解除持久化闸门，旧 host 内存绝不写进新 host。
   useEffect(() => {
-    writeStoredCollapsed(collapsedGroups);
-  }, [collapsedGroups]);
+    if (loadedHostRef.current === hostId) return;
+    loadedHostRef.current = null;
+    setCollapsedGroups(readStoredCollapsed(hostId));
+    setGroupSteps(readStoredGroupSteps(hostId));
+  }, [hostId]);
+  // 折叠与阶梯共用同一写入口（合并 effect 保证切 host 当帧只记 host、不写旧状态）。
+  useEffect(() => {
+    if (loadedHostRef.current === null) {
+      loadedHostRef.current = hostId;
+      // 新 host 的首次恢复写与冷启动同口径：读失败时不把空默认值写成 override。
+      didMountRef.current = false;
+      return;
+    }
+    const options = { preserveOnFailure: didMountRef.current };
+    writeStoredCollapsed(collapsedGroups, hostId, options);
+    writeStoredGroupSteps(groupSteps, hostId, options);
+    didMountRef.current = true;
+  }, [collapsedGroups, groupSteps, hostId]);
 
   /** 拉取待合流摘要：失败/旧桌面无此方法（-32601）一律静默，保留旧数据不打扰用户。 */
   const fetchPendingMerge = useCallback((): void => {
@@ -764,10 +787,6 @@ export default function HomePage(): JSX.Element {
         : [],
     [regularSessions, workspaces, groupByProject, sortKey, isZh, hideEmptyGroups, treeUniverse, sortData],
   );
-  // 展开阶段落盘（PWA 生命周期记忆）：进会话再返回时组内已展开到哪一档原样恢复。
-  useEffect(() => {
-    writeStoredGroupSteps(groupSteps);
-  }, [groupSteps]);
   // 工作区设置窗的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
   // 组（`groups` 由非置顶会话构成，置顶成员会被漏掉）。
   const wsSessions = useMemo(() => {

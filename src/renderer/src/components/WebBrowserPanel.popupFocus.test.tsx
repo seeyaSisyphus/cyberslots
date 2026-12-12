@@ -16,6 +16,7 @@ import type { AppSettings, SessionMeta } from '@shared/types';
 import type { WebViewState, WebUrlPoolEntry } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
 import WebBrowserPanel from './WebBrowserPanel';
 
 class FakeResizeObserver {
@@ -95,6 +96,7 @@ async function mount(popped: boolean, overrides: Partial<WebViewState> = {}): Pr
 }
 
 beforeEach(() => {
+  resetUiPreferenceStoreForTest();
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   window.cyberslots = {
     ...window.cyberslots,
@@ -223,6 +225,36 @@ describe('WebBrowserPanel 弹出态「激活窗口」', () => {
     expect(document.querySelector<HTMLInputElement>(
       `input[placeholder="${translate('webAddressPlaceholder')}"]`,
     )).toBeTruthy();
+  });
+
+  it('书签栏开关写真实 key cs.webShowBookmarks，重挂载按记忆恢复', async () => {
+    await mount(true);
+    expect(document.body.textContent).toContain(translate('webBookmarkEmpty'));
+
+    const more = [...document.querySelectorAll('button')].find((b) =>
+      b.querySelector('.lucide-ellipsis, .lucide-more-horizontal'),
+    );
+    expect(more).toBeTruthy();
+    await act(async () => {
+      more!.click();
+    });
+    const toggle = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === translate('webShowBookmarksBar'),
+    );
+    expect(toggle).toBeTruthy();
+    await act(async () => {
+      toggle!.click();
+    });
+    expect(localStorage.getItem('cs.webShowBookmarks')).toBe('0');
+    expect(document.body.textContent).not.toContain(translate('webBookmarkEmpty'));
+
+    // 重挂载：从中心读回关闭值，书签栏不再渲染。
+    await act(async () => {
+      for (const r of roots.splice(0)) r.unmount();
+    });
+    document.body.innerHTML = '';
+    await mount(true);
+    expect(document.body.textContent).not.toContain(translate('webBookmarkEmpty'));
   });
 });
 

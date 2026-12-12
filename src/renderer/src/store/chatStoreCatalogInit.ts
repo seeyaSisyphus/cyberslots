@@ -41,7 +41,7 @@ import {
 } from './webPermissionStore';
 import { initXAgentSubscriptions } from './xagentStore';
 import { initSessionLinkSubscriptions } from './sessionLinkStore';
-import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
+import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 
 /** 选择器展开触发的懒刷新节流 — 展开重读的意图是「改完 catalog 无需重启
@@ -355,6 +355,7 @@ export function createChatCatalogInitActions(
       let sessions: Awaited<ReturnType<typeof window.cyberslots.sessionList>>;
       let settings: Awaited<ReturnType<typeof window.cyberslots.settingsGet>>;
       let outbox: Record<string, QueuedMessage[]> = {};
+      const sessionsRequestedAt = captureInteractionRequestTime();
       try {
         [sessions, settings, outbox] = await Promise.all([
           window.cyberslots.sessionList(),
@@ -381,7 +382,7 @@ export function createChatCatalogInitActions(
         efforts: restoredEfforts,
         queues: { ...restoredQueues, ...s.queues },
       }));
-      reconcileRightDockSessionWidths(sessions.map((m) => m.id));
+      reconcileInteractionSessions(sessions.map((m) => m.id), sessionsRequestedAt);
       const externalTarget = get().externalProjectTarget;
       if (externalTarget) {
         const matched = sessions.find(
@@ -437,7 +438,7 @@ export function createChatCatalogInitActions(
         if (sessionMetasEqual(prevSessions, next)) return;
         // 远端删除或主进程自动回收（如临时 XAgent/赛马子会话）时同步回收模块级游标与孤儿 ui。
         const nextIds = new Set(next.map((m) => m.id));
-        reconcileRightDockSessionWidths(nextIds);
+        reconcileInteractionSessions(nextIds, captureInteractionRequestTime());
         const removedIds: string[] = [];
         for (const m of prevSessions) {
           if (!nextIds.has(m.id)) {

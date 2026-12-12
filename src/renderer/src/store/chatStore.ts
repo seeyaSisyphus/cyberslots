@@ -8,7 +8,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 
 import { useRaceStore } from './raceStore';
 import { registerChatRaceBridge } from './chatRaceBridge';
-import { copyRightDockSessionWidth, reconcileRightDockSessionWidths } from './rightDockLayoutStore';
+import { captureInteractionRequestTime, copyInteractionSession, reconcileInteractionSessions } from './interactionStateStore';
 import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
@@ -39,6 +39,7 @@ import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perfMonitor';
 import { useTrustStore } from './trustStore';
+import { readUiPreference, writeUiPreference } from './uiPreferenceStore';
 
 import { antigravityModelsForSession } from './antigravityCatalogLoader';
 import {
@@ -56,10 +57,7 @@ import {
   bumpSwarmRefreshSeq,
   CHANGES_DISMISS_KEY,
   clearSessionSwarmDismiss,
-  COLLAPSED_PROJECTS_KEY,
-  COLLAPSED_WORKSPACES_KEY,
   currentSwarmRefreshSeq,
-  HIDE_EMPTY_GROUPS_STORAGE_KEY,
   isDefaultTitle,
   mergeHydratedMessages,
   mutateUi,
@@ -67,12 +65,8 @@ import {
   normPath,
   pathKeyEq,
   isSameOrUnder,
-  persistJsonMap,
   PLAN_DISMISS_KEY,
-  PROJ_COLLAPSED_KEY,
   readDiffComments,
-  readHideEmptyGroups,
-  readJsonMap,
   rebasePath,
   removePendingMessage,
   resolveSessionFileFromSessions,
@@ -87,7 +81,6 @@ import {
   turnErrorRetryInFlight,
   withIpcTimeout,
   WORKFLOW_DISMISS_KEY,
-  WS_COLLAPSED_KEY,
   applyRaceResultPatched,
   applySessionMessagesTruncated,
 } from './chatStoreHelpers';
@@ -151,7 +144,6 @@ export {
   bumpSessionUpdatedAt,
   DEFAULT_FILTER,
   getResidentHistoryStats,
-  HIDE_EMPTY_GROUPS_STORAGE_KEY,
   isHistoryPinned,
   isSameOrUnder,
   mergeHydratedMessages,
@@ -233,7 +225,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   lastActivity: {},
   cronTasks: [],
   cronRuns: [],
-  filter: { ...DEFAULT_FILTER, hideEmptyGroups: readHideEmptyGroups() },
+  filter: { ...DEFAULT_FILTER, hideEmptyGroups: readUiPreference('sidebarHideEmptyGroups') },
   worktreePending: {},
   worktreeDirtyNonce: 0,
   goals: {},
@@ -255,11 +247,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   drafts: {},
   draftAttachments: {},
   draftSegments: {},
-  sidebarCollapsed: localStorage.getItem('cs.sidebarCollapsed') === '1',
-  collapsedWorkspaces: readJsonMap<boolean>(COLLAPSED_WORKSPACES_KEY),
-  collapsedProjects: readJsonMap<boolean>(COLLAPSED_PROJECTS_KEY),
-  wsCollapsed: localStorage.getItem(WS_COLLAPSED_KEY) === '1',
-  projCollapsed: localStorage.getItem(PROJ_COLLAPSED_KEY) === '1',
+  sidebarCollapsed: readUiPreference('sidebarCollapsed'),
+  collapsedWorkspaces: readUiPreference('collapsedWorkspaces'),
+  collapsedProjects: readUiPreference('collapsedProjects'),
+  wsCollapsed: readUiPreference('wsCollapsed'),
+  projCollapsed: readUiPreference('projCollapsed'),
   dockFocus: false,
   dockFocusSidebar: null,
   sidebarReveal: null,
@@ -488,12 +480,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (!meta) {
       // 通知可能来自刚创建、渲染层列表尚未同步的会话 — 重拉一次再定位。
       try {
+        const requestedAt = captureInteractionRequestTime();
         const list = await window.cyberslots.sessionList();
         // 全量回拉同样按 titleUpdatedAt 合并：回包可能比本地旧（手机端刚改名、
         // 桌面已有更新标题），整表替换会把新标题打回旧值。
         const next = mergeSessionListTitles(get().sessions, list);
         set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
-        reconcileRightDockSessionWidths(next.map((m) => m.id));
+        reconcileInteractionSessions(next.map((m) => m.id), requestedAt);
         meta = next.find((m) => m.id === sessionId);
       } catch (err) {
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
@@ -632,7 +625,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
         efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
       }));
-      copyRightDockSessionWidth(id, meta.id);
+      copyInteractionSession(id, meta.id);
       get().selectSession(meta.id);
       // 主进程已在 fork 产物上挂好「定时任务去向」rail（源会话无绑定任务则不挂）；
       // 这里补拉一次任务列表，保证候选计数/清单首帧就是最新。
@@ -648,7 +641,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
       efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
     }));
-    if (meta.parentId) copyRightDockSessionWidth(meta.parentId, meta.id);
+    if (meta.parentId) copyInteractionSession(meta.parentId, meta.id);
     if (opts?.switchTo !== false) {
       get().selectSession(meta.id);
       get().requestSidebarReveal(meta.id);
@@ -703,37 +696,33 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   toggleSidebar() {
     const next = !get().sidebarCollapsed;
-    localStorage.setItem('cs.sidebarCollapsed', next ? '1' : '0');
+    writeUiPreference('sidebarCollapsed', next);
     // 网页调试模式期间用户手动切侧栏：把最新选择记为退出时恢复目标，
     // 否则退出调试模式会把侧栏弹回进入前的旧状态，覆盖用户手动操作。
     set({ sidebarCollapsed: next, ...(get().dockFocus ? { dockFocusSidebar: next } : {}) });
   },
 
   setWsCollapsed(collapsed) {
-    try {
-      localStorage.setItem(WS_COLLAPSED_KEY, collapsed ? '1' : '0');
-    } catch {}
+    writeUiPreference('wsCollapsed', collapsed);
     set({ wsCollapsed: collapsed });
   },
 
   setProjCollapsed(collapsed) {
-    try {
-      localStorage.setItem(PROJ_COLLAPSED_KEY, collapsed ? '1' : '0');
-    } catch {}
+    writeUiPreference('projCollapsed', collapsed);
     set({ projCollapsed: collapsed });
   },
 
   toggleWorkspaceCollapse(workspaceId) {
     const next = !get().collapsedWorkspaces[workspaceId];
     const map = { ...get().collapsedWorkspaces, [workspaceId]: next };
-    persistJsonMap(COLLAPSED_WORKSPACES_KEY, map);
+    writeUiPreference('collapsedWorkspaces', map);
     set({ collapsedWorkspaces: map });
   },
 
   toggleProjectCollapse(projectKey) {
     const next = !get().collapsedProjects[projectKey];
     const map = { ...get().collapsedProjects, [projectKey]: next };
-    persistJsonMap(COLLAPSED_PROJECTS_KEY, map);
+    writeUiPreference('collapsedProjects', map);
     set({ collapsedProjects: map });
   },
 
@@ -748,11 +737,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     for (const w of workspaces) {
       map[w.id] = nextCollapsed;
     }
-    persistJsonMap(COLLAPSED_WORKSPACES_KEY, map);
+    writeUiPreference('collapsedWorkspaces', map);
     if (!nextCollapsed && s.wsCollapsed) {
-      try {
-        localStorage.setItem(WS_COLLAPSED_KEY, '0');
-      } catch {}
+      writeUiPreference('wsCollapsed', false);
     }
     set({
       collapsedWorkspaces: map,
@@ -772,11 +759,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     for (const k of projectKeys) {
       map[k] = nextCollapsed;
     }
-    persistJsonMap(COLLAPSED_PROJECTS_KEY, map);
+    writeUiPreference('collapsedProjects', map);
     if (!nextCollapsed && s.projCollapsed) {
-      try {
-        localStorage.setItem(PROJ_COLLAPSED_KEY, '0');
-      } catch {}
+      writeUiPreference('projCollapsed', false);
     }
     set({
       collapsedProjects: map,
@@ -1748,9 +1733,9 @@ useChatStore.subscribe((s, prev) => {
 
 // 注册 chatRaceBridge，彻底切断 raceStore.ts -> chatStore.ts 的模块级依赖环（契约：DAG 零环）。
 registerChatRaceBridge({
-  setSessions(sessions) {
+  setSessions(sessions, requestedAt) {
     useChatStore.setState({ sessions });
-    reconcileRightDockSessionWidths(sessions.map((m) => m.id));
+    reconcileInteractionSessions(sessions.map((m) => m.id), requestedAt);
   },
   announceSystem,
   getWorkspaceAutoTrust() {

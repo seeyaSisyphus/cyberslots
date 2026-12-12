@@ -37,6 +37,7 @@ import {
   type SwarmRailSummaryTone,
   type SwarmRailView,
 } from '@shared/swarmRail';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useT } from '../i18n';
 import { MOTION_MODAL, resolveMotionMs } from '../lib/motionTokens';
 import { useChatStore } from '../store/chatStore';
@@ -145,7 +146,7 @@ export function useSwarmRailState(sessionId: string): SwarmRailView | null {
 
 export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'swarm' });
   const [refreshing, setRefreshing] = useState(false);
 
   const view = useSwarmRailState(sessionId);
@@ -164,7 +165,6 @@ export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Ele
   useEffect(() => {
     const prev = prevSessionIdRef.current;
     prevSessionIdRef.current = sessionId;
-    setOpen(false);
     setRefreshing(false);
     setInlineActive(false);
     if (!hosted && prev !== sessionId && swarmBoardModalState.sessionId === prev) {
@@ -249,7 +249,7 @@ export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Ele
             </Tip>
           ) : undefined
         }
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         expanded={open}
         metrics={
           view.summary.length === 0 ? undefined : (

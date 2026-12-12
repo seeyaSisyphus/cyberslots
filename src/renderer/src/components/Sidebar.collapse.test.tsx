@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import Sidebar from './Sidebar';
 import { DEFAULT_FILTER, useChatStore } from '../store/chatStore';
+import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { pathKey } from '../workspaceContext';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
@@ -54,6 +55,7 @@ describe('侧栏分组折叠态摘要与承接底色', () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    resetUiPreferenceStoreForTest();
     container = document.createElement('div');
     document.body.appendChild(container);
     useSidebarLayoutStore.setState({
@@ -176,10 +178,12 @@ describe('侧栏分组折叠态摘要与承接底色', () => {
       titleButton.click();
     });
     expect(useChatStore.getState().wsCollapsed).toBe(true);
+    expect(localStorage.getItem('cs.wsCollapsed')).toBe('1');
     await act(async () => {
       titleButton.click();
     });
     expect(useChatStore.getState().wsCollapsed).toBe(false);
+    expect(localStorage.getItem('cs.wsCollapsed')).toBe('0');
 
     // 「全部折叠」微按钮 → 二级工作区全部折叠，图标/文案翻转为「全部展开」。
     const collapseAll = container.querySelector('[aria-label="全部折叠"]') as HTMLButtonElement;
@@ -188,7 +192,24 @@ describe('侧栏分组折叠态摘要与承接底色', () => {
       collapseAll.click();
     });
     expect(useChatStore.getState().collapsedWorkspaces['ws-1']).toBe(true);
+    expect(JSON.parse(localStorage.getItem('cs.collapsedWorkspaces') ?? '{}')['ws-1']).toBe(true);
     expect(container.querySelector('[aria-label="全部展开"]')).not.toBeNull();
+  });
+
+  it('侧栏折叠与分组折叠写入 UI 偏好中心真实 key', () => {
+    localStorage.removeItem('cs.sidebarCollapsed');
+    useChatStore.setState({ sidebarCollapsed: false, dockFocus: false, dockFocusSidebar: null });
+    useChatStore.getState().toggleSidebar();
+    expect(useChatStore.getState().sidebarCollapsed).toBe(true);
+    expect(localStorage.getItem('cs.sidebarCollapsed')).toBe('1');
+
+    useChatStore.getState().toggleWorkspaceCollapse('ws-9');
+    expect(useChatStore.getState().collapsedWorkspaces['ws-9']).toBe(true);
+    expect(JSON.parse(localStorage.getItem('cs.collapsedWorkspaces') ?? '{}')['ws-9']).toBe(true);
+
+    useChatStore.getState().toggleProjectCollapse('proj-9');
+    expect(useChatStore.getState().collapsedProjects['proj-9']).toBe(true);
+    expect(JSON.parse(localStorage.getItem('cs.collapsedProjects') ?? '{}')['proj-9']).toBe(true);
   });
 });
 

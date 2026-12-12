@@ -10,6 +10,7 @@ import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeft, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
 import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../store/raceRailDismiss';
@@ -405,7 +406,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const showToast = useRemoteStore((s) => s.showToast);
-  const [open, setOpen] = useState(false);
   const [viewArtifactKind, setViewArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
 
   const race = useVisibleMobileRace(sessionId);
@@ -420,8 +420,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   } = useAsyncRailDismiss({
     signature,
     resetKey: sessionId,
-    // 点击瞬间同步收起展开态（与旧实现同拍）。
-    onBeforeDismiss: () => setOpen(false),
     onCommit: (committedKey) => persistRaceRailDismissed(sessionId, committedKey),
     onUndo: () => persistRaceRailDismissed(sessionId, ''),
   });
@@ -437,10 +435,10 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   }, [sessionId, refreshRaces]);
 
   useEffect(() => {
-    // 换场（race.id 变化，含赛马消失 → undefined）：收起折叠区并关闭产物抽屉。
+    // 换场（race.id 变化，含赛马消失 → undefined）：关闭产物抽屉。
     // 残留的 viewArtifactKind 会把上一场的产物类别套在新赛马上（抽屉标题按新场
     // artifacts.find 取，类别可能不存在 → 空标题 + 空正文），且抽屉会无故弹开。
-    setOpen(false);
+    // 展开态由 useRailExpanded 的 raceId 实例键隔离，这里不写用户偏好。
     setViewArtifactKind(null);
   }, [race?.id]);
 
@@ -465,9 +463,16 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   const canExpandInline = Boolean(
     race && isDonePlan && !race.needsAttention && !race.error,
   );
-  useEffect(() => {
-    if (!canExpandInline) setOpen(false);
-  }, [canExpandInline]);
+  // 展开态是用户交互偏好（默认收起），按赛马实例（race.id）隔离持久化；
+  // 不可原地展开 / 离场只是临时抑制，不写偏好。
+  const { open, toggle } = useRailExpanded({
+    sessionId,
+    railId: 'race',
+    section: 'artifacts',
+    instanceKey: race?.id,
+    canExpand: canExpandInline,
+    suppressed: dismissing,
+  });
   const artifacts = useMemo(
     () => (race && canExpandInline ? getMobileRaceArtifactEntries(race, t) : []),
     [race, canExpandInline, t],
@@ -515,7 +520,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
 
   const handleRowClick = (): void => {
     haptics.impact('light');
-    setOpen((v) => !v);
+    toggle();
   };
 
   const handleQuoteKind = (kind: RemoteRaceArtifactKind, itemTitle: string): void => {

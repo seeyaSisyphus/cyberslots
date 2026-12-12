@@ -19,8 +19,14 @@ import { TopRails } from '../Composer';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
 import { readRaceRailDismissed, resetRaceRailDismissed } from '../../store/raceRailDismiss';
+import { resetInteractionStateForTest } from '../../store/interactionStateStore';
 
 const roots: Root[] = [];
+
+// 展开偏好同时存在于 Zustand 与 localStorage，必须在文件级每个用例前复位；
+// 仅清 localStorage 或只在新 describe 复位会让旧用例的 true 泄漏到后续点击。
+beforeEach(() => resetInteractionStateForTest());
+afterEach(() => resetInteractionStateForTest());
 
 function makeRace(
   overrides: TestRaceGroupOverrides = {},
@@ -988,5 +994,87 @@ describe('RaceStatusPill · 执行⇄审计闭环细分展示（方案 B）', ()
     expect(text).not.toContain('已冲线');
     expect(text).not.toContain('已停止');
     expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+  });
+});
+
+describe('RaceStatusPill · 展开态按场次与分区隔离', () => {
+  let container: HTMLDivElement;
+  let prevCyberslots: unknown;
+
+  const sessions = [
+    { id: 'sess-a', engine: 'codex', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'gpt-5', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+    { id: 'sess-b', engine: 'kimi', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: true, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+    { id: 'sess-c', engine: 'opencode', title: 'C', cwd: 'C:/work', chatMode: 'work', modelId: 'sonnet', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+  ];
+
+  beforeEach(() => {
+    resetInteractionStateForTest();
+    resetRaceRailDismissed();
+    prevCyberslots = window.cyberslots;
+    window.cyberslots = {
+      ...window.cyberslots,
+      raceGet: vi.fn().mockResolvedValue(null),
+    };
+    container = document.createElement('div');
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    window.cyberslots = prevCyberslots as typeof window.cyberslots;
+    document.body.innerHTML = '';
+    resetInteractionStateForTest();
+    vi.restoreAllMocks();
+  });
+
+  it('成员区与产物区各用独立布尔，换场不继承展开态', async () => {
+    const running = makeRace({}, { sessionStatuses: { racerA: 'running', racerB: 'idle', racerC: 'running' } });
+    useRaceStore.setState({ races: { [running.id]: running }, activeRaceId: null });
+    useChatStore.setState({ sessions: sessions as never, ui: {} });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const membersToggle = (): HTMLButtonElement =>
+      container.querySelector('[data-race-members-toggle]') as HTMLButtonElement;
+    const headerBtn = (): HTMLButtonElement =>
+      container.querySelector('[data-rail-header] button') as HTMLButtonElement;
+
+    await act(async () => membersToggle().click());
+    expect(membersToggle().getAttribute('aria-expanded')).toBe('true');
+
+    // 换场：同会话另一场赛马，成员区不继承上一场
+    const next = makeRace({ id: 'r2' }, { sessionStatuses: { racerA: 'running', racerB: 'idle', racerC: 'running' } });
+    await act(async () => useRaceStore.setState({ races: { [next.id]: next } }));
+    expect(membersToggle().getAttribute('aria-expanded')).toBe('false');
+
+    // 完赛产物区单独展开
+    const done = makeRace({
+      id: 'r3',
+      stage: 'done',
+      delivered: true,
+      finalPlan: '# 最终方案正文',
+      finalPlanVersion: 1,
+      artifacts: { planA: '# A 方案' },
+    });
+    await act(async () => useRaceStore.setState({ races: { [done.id]: done } }));
+    expect(headerBtn().getAttribute('aria-expanded')).toBe('false');
+    await act(async () => headerBtn().click());
+    expect(headerBtn().getAttribute('aria-expanded')).toBe('true');
+
+    // 切到另一场运行中赛马：成员区仍收起（产物区布尔不泄漏到成员区）
+    await act(async () => useRaceStore.setState({ races: { [next.id]: next } }));
+    expect(membersToggle().getAttribute('aria-expanded')).toBe('false');
+
+    // 回到同一场完赛：产物区保留自己的展开偏好
+    await act(async () => useRaceStore.setState({ races: { [done.id]: done } }));
+    expect(headerBtn().getAttribute('aria-expanded')).toBe('true');
   });
 });

@@ -20,7 +20,8 @@ import type { AppLanguage, AppSettings, EngineId } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
 import { dshPresetLabel } from '@shared/dshPresets';
 
-import { DEFAULT_FILTER, HIDE_EMPTY_GROUPS_STORAGE_KEY, useChatStore, type SidebarFilter } from '../../store/chatStore';
+import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../../store/chatStore';
+import { writeUiPreference } from '../../store/uiPreferenceStore';
 import { useLang, useT, type MsgKey } from '../../i18n';
 import { rlog } from '../../log/logger';
 import { useEscClose } from '../../hooks/useEscClose';
@@ -301,14 +302,12 @@ export function FilterMenu(): JSX.Element {
   useEscClose(open, () => setOpen(false));
   const { menuOpen, leaving } = useMenuAnimation(open);
   const dirty = JSON.stringify(filter) !== JSON.stringify(DEFAULT_FILTER);
+  const didMountRef = useRef(false);
   const patch = (p: Partial<SidebarFilter>): void => useChatStore.setState({ filter: { ...filter, ...p } });
   // 「隐藏无对话分组」是长期视图偏好：跨启动记住（其余筛选仍按会话级临时条件）。
   useEffect(() => {
-    try {
-      localStorage.setItem(HIDE_EMPTY_GROUPS_STORAGE_KEY, filter.hideEmptyGroups ? '1' : '0');
-    } catch {
-      /* 存储不可用时静默降级 */
-    }
+    writeUiPreference('sidebarHideEmptyGroups', filter.hideEmptyGroups, { preserveOnFailure: didMountRef.current });
+    didMountRef.current = true;
   }, [filter.hideEmptyGroups]);
 
   const statusItems: Array<{ id: SidebarFilter['status']; label: string }> = [

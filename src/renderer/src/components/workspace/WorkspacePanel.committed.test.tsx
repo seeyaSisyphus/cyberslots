@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionChangeEntry } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
+import { resetUiPreferenceStoreForTest } from '../../store/uiPreferenceStore';
 import { useToastStore } from '../../store/toastStore';
 import { translate } from '../../i18n';
 import WorkspacePanel from './WorkspacePanel';
@@ -38,6 +39,7 @@ let root: Root;
 
 beforeEach(() => {
   localStorage.clear();
+  resetUiPreferenceStoreForTest();
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     sessionChangesList: vi.fn(async () => []),
     sessionChangesRevertSafety: vi.fn(async () => null),
@@ -514,6 +516,19 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
 
 
 describe('WorkspacePanel 窄态单栏切换与状态保活', () => {
+  it('变更清单收窄宽度从真实 key cs.changesWidthPreview 读回并夹紧到面板区间', async () => {
+    localStorage.setItem('cs.changesWidthPreview', '300');
+    const path = `${ROOT}/a.ts`;
+    useChatStore.setState({ workspaceViews: { [SID]: { diff: { path, external: false } } } });
+    await renderPanel([mkEntry('a.ts')], 700);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const list = host.querySelector<HTMLElement>('[data-workspace-pane="list"]')!;
+    expect(parseFloat(list.style.width)).toBe(300);
+  });
+
   it('files < 384px：单栏隐藏分割线，列表 width:0 且保持挂载；切列表/点文件/拖宽恢复双栏且不写宽度设置', async () => {
     const path = `${ROOT}/a.ts`;
     useChatStore.setState({

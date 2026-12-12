@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CronRailActResult } from '@shared/ipc';
 import type { CronTask, SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetInteractionStateForTest } from '../store/interactionStateStore';
 import CronRail from './CronRail';
 
 const roots: Root[] = [];
@@ -73,6 +74,8 @@ const mockRailAct = vi.fn();
 const mockCronList = vi.fn();
 
 beforeEach(() => {
+  // 展开偏好按会话持久化在 Zustand，逐用例清账，避免上一个用例留下的展开态。
+  resetInteractionStateForTest();
   mockRailAct.mockReset();
   mockCronList.mockReset();
   mockCronList.mockResolvedValue([]);

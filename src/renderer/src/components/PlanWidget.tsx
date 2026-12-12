@@ -4,11 +4,11 @@
  * （唯一真源，与 Composer 外层容器共用，防「内容已藏、边框还在」的空壳条）。
  */
 
-import { useState } from 'react';
 import { Circle, CircleCheck, ListTodo } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
@@ -30,7 +30,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
   });
   // 关闭键的回合分量：与 resolveVisiblePlan 尾扫同一口径（最新真实回合号）。
   const currentTurnId = useChatStore((s) => latestTurnId(s.ui[sessionId]?.messages ?? EMPTY_MESSAGES));
-  const [open, setOpen] = useState(false);
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'plan' });
 
   if (!plan) return null;
   const done = plan.entries.filter((e) => e.status === 'completed').length;
@@ -41,7 +41,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
         icon={<ListTodo size={13} strokeWidth={2} />}
         iconTone="text-ink-soft"
         title={t('todoLabel')}
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         expanded={open}
         metrics={
           /* 收起态不展示当前任务文本 — 只留进度，详情点开看。 */

@@ -38,6 +38,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 
 import HomePage from './HomePage';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
 import { useI18nStore } from '../i18n';
 import type { SessionSummary } from '../rpc/protocol';
 import type { RaceViewModel } from '@shared/raceViewModel';
@@ -99,7 +100,7 @@ describe('HomePage · 赛马宿主排序（进行中优先 / 更新时间）', (
   };
 
   beforeEach(() => {
-    localStorage.clear();
+    resetMobileUiPreferencesForTest();
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       connState: 'ready',
@@ -128,7 +129,7 @@ describe('HomePage · 赛马宿主排序（进行中优先 / 更新时间）', (
     act(() => root?.unmount());
     root = null;
     host.remove();
-    localStorage.clear();
+    resetMobileUiPreferencesForTest();
     vi.restoreAllMocks();
   });
 

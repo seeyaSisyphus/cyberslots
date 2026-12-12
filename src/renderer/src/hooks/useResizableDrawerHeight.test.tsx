@@ -3,7 +3,11 @@ import { act, useRef, type PointerEvent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
 import { useResizableDrawerHeight, type ResizableDrawerHeightResult } from './useResizableDrawerHeight';
+
+const DEBUG_KEY = 'cs.webDebugDrawerHeight';
+const DOWNLOAD_KEY = 'cs.webDownloadDrawerHeight';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -21,7 +25,7 @@ function Probe(props: Omit<Parameters<typeof useResizableDrawerHeight>[0], 'root
 
 beforeEach(() => {
   latest = null;
-  localStorage.clear();
+  resetUiPreferenceStoreForTest();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -30,25 +34,29 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
-  localStorage.clear();
+  resetUiPreferenceStoreForTest();
 });
 
 describe('useResizableDrawerHeight', () => {
-  it('读取 localStorage 记忆值，越界/无效值回退默认高度', () => {
-    localStorage.setItem('k-drawer', '320');
-    act(() => root.render(<Probe storageKey="k-drawer" defaultHeight={240} />));
+  it('按两个真实抽屉 key 读取记忆值，越界/无效值回退默认高度', () => {
+    localStorage.setItem(DEBUG_KEY, '320');
+    act(() => root.render(<Probe preferenceId="webDebugDrawerHeight" defaultHeight={240} />));
     expect(latest!.height).toBe(320);
 
     act(() => root.unmount());
     root = createRoot(container);
-    localStorage.setItem('k-drawer', '9999');
-    act(() => root.render(<Probe storageKey="k-drawer" defaultHeight={240} />));
+    localStorage.setItem(DOWNLOAD_KEY, '9999');
+    act(() => root.render(<Probe preferenceId="webDownloadDrawerHeight" defaultHeight={240} />));
     expect(latest!.height).toBe(240);
   });
 
-  it('拖动把手按夹紧范围更新高度并写回 localStorage，松手后停止跟随', () => {
+  it('拖动把手按夹紧范围更新高度并写回对应真实 key，松手后停止跟随', () => {
     const capture = vi.fn();
-    act(() => root.render(<Probe storageKey="k-drag" defaultHeight={260} minHeight={180} maxHeight={400} />));
+    act(() =>
+      root.render(
+        <Probe preferenceId="webDownloadDrawerHeight" defaultHeight={260} minHeight={180} maxHeight={400} />,
+      ),
+    );
     expect(latest!.renderHeight).toBe(260);
 
     act(() => {
@@ -66,7 +74,9 @@ describe('useResizableDrawerHeight', () => {
       latest!.dragHandleProps.onPointerMove({ clientY: 400 } as PointerEvent<HTMLElement>);
     });
     expect(latest!.height).toBe(360);
-    expect(localStorage.getItem('k-drag')).toBe('360');
+    expect(localStorage.getItem(DOWNLOAD_KEY)).toBe('360');
+    // 另一个抽屉 key 不被误写。
+    expect(localStorage.getItem(DEBUG_KEY)).toBeNull();
 
     // 上拖超限 → 夹紧到 maxHeight 400
     act(() => {
@@ -84,13 +94,13 @@ describe('useResizableDrawerHeight', () => {
     expect(latest!.height).toBe(400);
   });
 
-  it('maxViewportRatio 限制拖拽高度不超过视口比例', () => {
+  it('maxViewportRatio 限制拖拽高度不超过视口比例，并写入真实 key', () => {
     const origH = window.innerHeight;
     Object.defineProperty(window, 'innerHeight', { value: 400, configurable: true });
     try {
       act(() =>
         root.render(
-          <Probe storageKey="k-ratio" defaultHeight={200} minHeight={180} maxHeight={600} maxViewportRatio={0.7} />,
+          <Probe preferenceId="webDebugDrawerHeight" defaultHeight={200} minHeight={180} maxHeight={600} maxViewportRatio={0.7} />,
         ),
       );
       act(() => {
@@ -106,6 +116,7 @@ describe('useResizableDrawerHeight', () => {
       });
       // 400 * 0.7 = 280 < maxHeight 600
       expect(latest!.height).toBe(280);
+      expect(localStorage.getItem(DEBUG_KEY)).toBe('280');
     } finally {
       Object.defineProperty(window, 'innerHeight', { value: origH, configurable: true });
     }

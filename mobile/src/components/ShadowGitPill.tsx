@@ -11,7 +11,6 @@
  * 样式遵循 rails 行条范式（ChangesStatusPill 同款）：20px 定宽居中图标槽 +
  * gap-1.5，整行点按展开说明，左滑隐藏（SwipeRail）。
  */
-import { useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
 
 import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNotice';
@@ -19,6 +18,7 @@ import type { RemoteShadowRefusal } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useRailDismiss } from '../hooks/useRailDismiss';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
@@ -35,7 +35,6 @@ export function ShadowGitPill({
   const t = useT();
   const dismissed = useRemoteStore((s) => s.shadowRefusalDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissShadowRefusal);
-  const [open, setOpen] = useState(false);
 
   const signature = shadowRefusalSignature(refusal);
   // 离场态派生自「正在关闭的签名」：判拒真变化（规模变了）时离场态自动失效，
@@ -46,6 +45,8 @@ export function ShadowGitPill({
     onCommit: (committedKey) => dismiss(sessionId, committedKey),
     onUndo: () => dismiss(sessionId, ''),
   });
+  // 展开态是用户交互偏好（默认收起），按 session 持久化；离场只是临时抑制，不写偏好。
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'shadow', suppressed: dismissing });
   if (dismissed === signature) return null;
 
   const { key, hintKey, params } = shadowRefusalRender(refusal);
@@ -68,7 +69,7 @@ export function ShadowGitPill({
           expanded={open}
           onClick={() => {
             haptics.impact('light');
-            setOpen((v) => !v);
+            toggle();
           }}
         />
         <div className={`collapsible ${open ? 'open' : ''}`}>

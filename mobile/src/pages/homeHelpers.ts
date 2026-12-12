@@ -1,10 +1,15 @@
 import { SESSION_STATUS_RANK, statusRank } from '@shared/sessionFamily';
 import type { RaceViewModel } from '@shared/raceViewModel';
 
-import { TREE_ALL_STEP } from '../components/SessionListRows';
 import type { SessionSortData, SessionSortKey } from '../components/sessionTree';
 import { translate, type MobileMsgKey } from '../i18n';
 import type { SessionSummary } from '../rpc/protocol';
+import {
+  readMobileHomeCollapsed,
+  readMobileHomeGroupSteps,
+  writeMobileHomeCollapsed,
+  writeMobileHomeGroupSteps,
+} from '../store/uiPreferenceStore';
 import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 
 export const STAGE_KEYS: Record<string, MobileMsgKey> = {
@@ -63,58 +68,24 @@ export function stageLabelForRace(
   return t(STAGE_KEYS[race.stage] ?? 'raceStagePlanning');
 }
 
-export const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
-/** 大组阶梯展开阶段（组 key → step）。 */
-export const GROUP_STEPS_STORAGE_KEY = 'cs.mobile.home.groupSteps';
-export const GROUP_STEPS_MAX_KEYS = 200;
 export const PINNED_GROUP_KEY = '__pinned__';
 
-export function readStoredCollapsed(): Record<string, boolean> {
-  try {
-    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, boolean>) : {};
-  } catch {
-    return {};
-  }
+/** 折叠状态按 host 维度落盘（空 hostId 归 unpaired）；编解码/旧键回退全部委托共享中心。 */
+export function readStoredCollapsed(hostId = ''): Record<string, boolean> {
+  return readMobileHomeCollapsed(hostId);
 }
 
-export function writeStoredCollapsed(value: Record<string, boolean>): void {
-  try {
-    localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(value));
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
+export function writeStoredCollapsed(value: Record<string, boolean>, hostId = '', options?: { preserveOnFailure?: boolean }): void {
+  writeMobileHomeCollapsed(hostId, value, options);
 }
 
-/** 读展开阶段：逐项钳到 `[0, TREE_ALL_STEP]`（旧版本阶段表或脏数据不得越界）。 */
-export function readStoredGroupSteps(): Record<string, number> {
-  try {
-    const raw = localStorage.getItem(GROUP_STEPS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        out[k] = Math.max(0, Math.min(TREE_ALL_STEP, Math.floor(v)));
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
+/** 读展开阶段（按 host）：`[0, TREE_ALL_STEP]` 钳制与 200 条上限由共享中心负责。 */
+export function readStoredGroupSteps(hostId = ''): Record<string, number> {
+  return readMobileHomeGroupSteps(hostId);
 }
 
-export function writeStoredGroupSteps(value: Record<string, number>): void {
-  try {
-    const entries = Object.entries(value);
-    const capped = entries.length > GROUP_STEPS_MAX_KEYS ? Object.fromEntries(entries.slice(-GROUP_STEPS_MAX_KEYS)) : value;
-    localStorage.setItem(GROUP_STEPS_STORAGE_KEY, JSON.stringify(capped));
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
+export function writeStoredGroupSteps(value: Record<string, number>, hostId = '', options?: { preserveOnFailure?: boolean }): void {
+  writeMobileHomeGroupSteps(hostId, value, options);
 }
 
 /** 按位置分组；命名工作区优先于 cwd 项目（worktree 会话归源项目组），纯聊天归「聊天」组。 */

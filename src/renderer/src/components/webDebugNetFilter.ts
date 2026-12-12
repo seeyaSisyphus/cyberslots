@@ -14,11 +14,9 @@
  */
 
 import type { WebNetworkEntry } from '@shared/webBrowser';
+import { NET_BUCKETS, type NetBucket } from '@shared/uiPreferences';
 
-/** 类型桶（顺序即 chip 行顺序，与 Chrome 的排列一致，SSE 插在 WS 之后）。 */
-export const NET_BUCKETS = ['xhr', 'doc', 'css', 'js', 'font', 'img', 'media', 'ws', 'sse', 'other'] as const;
-
-export type NetBucket = (typeof NET_BUCKETS)[number];
+export { NET_BUCKETS, type NetBucket };
 
 /** 条目 → 桶。`type` 为空/未知时按 URL 兜底：`.css` / `.js` 文件，以及 CSS API 那种
  *  以 `/css?family=…` 结尾的路径（旧口径只覆盖了后者，`.css` 文件会漏成 other，本次补齐）。 */

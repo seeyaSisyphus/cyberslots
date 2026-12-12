@@ -183,7 +183,6 @@ export function useSessionSendAndQueue({
   setPreviews,
   refetch,
   refetchLadder,
-  setQueueExpanded,
   steeringId,
   setSteeringId,
   cancellingId,
@@ -621,7 +620,6 @@ export function useSessionSendAndQueue({
     };
     const ok = enqueueTo(targetSid, item);
     if (ok) {
-      if (activeSessionIdRef.current === targetSid) setQueueExpanded(true);
       if (xagentDispatchArg) {
         const st = useRemoteStore.getState();
         const currentSession =
@@ -1085,7 +1083,6 @@ export function useSessionSendAndQueue({
         synced: true,
       });
       if (!enqueued) return;
-      setQueueExpanded(true);
       const enqSessionId = sessionId;
       clearSubmittedDrafts();
       setEnqueuingFor(enqSessionId, true);

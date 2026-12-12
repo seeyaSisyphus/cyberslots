@@ -14,7 +14,7 @@ import {
   type DesktopProjectorHost,
 } from './desktopEventProjector';
 import { useRaceStore } from './raceStore';
-import { forgetRightDockSessionWidth } from './rightDockLayoutStore';
+import { forgetInteractionSession } from './interactionStateStore';
 import { forgetLiveTail, onHistoriesEvicted } from './chatStoreLiveTail';
 import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
@@ -686,7 +686,7 @@ export function cleanupSessionRuntime(sessionId: string): void {
   modelSwitchTracks.delete(sessionId);
   effortWriteChains.delete(sessionId);
   changePreviewSeq.delete(sessionId);
-  forgetRightDockSessionWidth(sessionId);
+  forgetInteractionSession(sessionId);
   forgetLiveTail(sessionId);
   if (deferredEvict?.blockedBySessionId === sessionId) {
     flushDeferredEvictSessionHistories();

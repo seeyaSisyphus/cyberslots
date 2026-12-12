@@ -23,6 +23,7 @@ import { summarizeChanges } from '@shared/changesVisibility';
 import { stripIpcError } from '@shared/ipcError';
 import { isPathInsideAnyRoot } from '@shared/localLinks';
 import { pathKeyEq, useChatStore } from '../../store/chatStore';
+import { readUiPreference, writeUiPreference } from '../../store/uiPreferenceStore';
 import { requestFilePreviewWithFeedback } from '../../linkActions';
 import { showToast } from '../../store/toastStore';
 import { planFsEvent } from './fsEventPlan';
@@ -34,7 +35,6 @@ import { BrandHero } from '../brand';
 import {
   CHANGES_MINI_MAX,
   CHANGES_MINI_MIN,
-  CHANGES_MINI_DEF,
   TREE_MINI_DEF,
   TREE_MINI_MAX,
   TREE_MINI_MIN,
@@ -47,15 +47,7 @@ import { changeStatCh, DiffStat } from '../changeStats';
 
 const clampPane = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
 
-const CHANGES_MINI_LS_KEY = 'cs.changesWidthPreview';
-/** 变更列表头切换到紧凑摘要与图标化批量按钮的宽度阈值（px）。 */
 const CHANGES_HEADER_COMPACT_W = 400;
-
-
-const readChangesMiniWidth = (): number => {
-  const v = parseInt(localStorage.getItem(CHANGES_MINI_LS_KEY) ?? '', 10);
-  return isNaN(v) ? CHANGES_MINI_DEF : clampPane(v, CHANGES_MINI_MIN, CHANGES_MINI_MAX);
-};
 
 interface Props {
   sessionId: string;
@@ -102,12 +94,14 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const openDiff = workspaceView?.diff ?? null;
 
   // 预览打开时文件树收窄宽度 = settings.treeMiniWidth（设置页与中间把手同一真值源）；
-  // 变更清单收窄宽度仍走 localStorage（cs.changesWidthPreview）。
+  // 变更清单收窄宽度走 UI 偏好中心（真实 key cs.changesWidthPreview）。
   const [treePreviewWidth, setTreePreviewWidth] = useState<number>(() => {
     const v = useChatStore.getState().settings?.treeMiniWidth;
     return clampPane(v ?? TREE_MINI_DEF, TREE_MINI_MIN, TREE_MINI_MAX);
   });
-  const [changesPreviewWidth, setChangesPreviewWidth] = useState<number>(readChangesMiniWidth);
+  const [changesPreviewWidth, setChangesPreviewWidth] = useState<number>(() =>
+    clampPane(readUiPreference('changesWidthPreview'), CHANGES_MINI_MIN, CHANGES_MINI_MAX),
+  );
   const treePreviewWidthRef = useRef(treePreviewWidth);
   treePreviewWidthRef.current = treePreviewWidth;
   const changesPreviewWidthRef = useRef(changesPreviewWidth);
@@ -406,7 +400,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             onPointerUp={() => {
               treeDrag.current = null;
               if (tab === 'files') void useChatStore.getState().saveSettings({ treeMiniWidth: treePreviewWidthRef.current });
-              else localStorage.setItem(CHANGES_MINI_LS_KEY, String(changesPreviewWidthRef.current));
+              else writeUiPreference('changesWidthPreview', changesPreviewWidthRef.current);
             }}
             className="w-1 shrink-0 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
           />

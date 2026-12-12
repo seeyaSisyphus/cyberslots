@@ -26,6 +26,7 @@ import type { AppSettings, SessionMeta } from '@shared/types';
 import type { WebConsoleEntry, WebDebugSnapshot, WebNetworkEntry } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
 import { useToastStore } from '../store/toastStore';
 import { useWebSendGateStore } from '../store/webSendGateStore';
 import WebDebugDrawer from './WebDebugDrawer';
@@ -130,10 +131,8 @@ beforeEach(() => {
   // 默认按宽抽屉（800px）挂载；test/setup-dom.ts 已全局注入 ResizeObserver，
   // 若不桩 clientWidth 则 jsdom 恒为 0 会把所有用例判进窄态分支。
   restoreDefaultWidth = stubClientWidth(800);
-  // 落 localStorage 的记忆键（类型多选 / 隐藏预检 / 保留日志）：用例之间必须清零，否则互相污染
-  localStorage.removeItem('cs.webDebugTypes');
-  localStorage.removeItem('cs.webDebugHidePreflight');
-  localStorage.removeItem('cs.webDebugPreserve');
+  // 落 UI 偏好中心的记忆键（类型多选 / 隐藏预检 / 保留日志）：用例之间必须清零，否则互相污染
+  resetUiPreferenceStoreForTest();
   mockSnapshot.mockClear();
   mockWatch.mockClear();
   mockClear.mockClear();

@@ -22,6 +22,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+import { resetMobileInteractionStateForTest } from '../store/interactionStateStore';
 import type { RemoteMessage, SessionRuntimeView, SessionSummary } from '../rpc/protocol';
 
 function seedSession(id: string, extra?: Partial<SessionSummary>): void {
@@ -56,6 +57,7 @@ describe('SessionPage PlanWidget 集成', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     localStorage.clear();
+    resetMobileInteractionStateForTest();
     useI18nStore.getState().setLocale('zh');
     host = document.createElement('div');
     document.body.appendChild(host);

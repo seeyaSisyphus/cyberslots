@@ -32,8 +32,13 @@ import MobileRaceStatusPill from './RaceStatusPill';
 import { useI18nStore } from '../i18n';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { readRaceRailDismissed, resetRaceRailDismissed } from '../store/raceRailDismiss';
+import { resetMobileInteractionStateForTest } from '../store/interactionStateStore';
 
 
+
+beforeEach(() => {
+  resetMobileInteractionStateForTest();
+});
 
 const _globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
 
@@ -426,6 +431,39 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
       openRaceBtn!.click();
     });
     expect(location.hash).toBe('#race/race-done-1');
+  });
+
+  it('换场（race.id 变化）不沿用上一场的展开态，新场回到默认收起', async () => {
+    const raceA = makeRace({ id: 'race-a', stage: 'done', delivered: true, finalPlan: 'plan', finalPlanVersion: 1 });
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [raceA.id]: raceA } });
+    });
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+    expect(container.textContent ?? '').toContain('通读代码并设计架构');
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-expanded]')?.click();
+    });
+    expect(container.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+
+    const raceB = makeRace({
+      id: 'race-b',
+      prompt: '第二场赛马',
+      stage: 'done',
+      delivered: true,
+      finalPlan: 'plan',
+      finalPlanVersion: 1,
+    });
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [raceB.id]: raceB } });
+    });
+    await act(async () => {
+      root.render(<MobileRaceStatusPill sessionId="sess-host" />);
+    });
+    expect(container.textContent ?? '').toContain('第二场赛马');
+    expect(container.textContent ?? '').not.toContain('通读代码并设计架构');
+    expect(container.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('点击行的「引用到对话」注入 race_artifact 魔法贴进草稿而非裸填 markdown 原文，且同产物去重', async () => {

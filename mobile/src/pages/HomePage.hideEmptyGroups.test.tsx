@@ -17,6 +17,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import { toTestRemoteRaceGroup } from '@test/raceViewModelFixture';
 import HomePage, { clearCreateCacheForTest } from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';
+import { resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
 import { useI18nStore } from '../i18n';
 import type { PublicSettings, SessionSummary } from '../rpc/protocol';
 
@@ -79,7 +80,7 @@ describe('HomePage 隐藏无对话的工作区与项目', () => {
   }
 
   beforeEach(() => {
-    localStorage.clear();
+    resetMobileUiPreferencesForTest();
     host = document.createElement('div');
     document.body.appendChild(host);
     root = null;
@@ -123,7 +124,7 @@ describe('HomePage 隐藏无对话的工作区与项目', () => {
     root = null;
     host.remove();
     vi.restoreAllMocks();
-    localStorage.clear();
+    resetMobileUiPreferencesForTest();
   });
 
   async function render(): Promise<void> {

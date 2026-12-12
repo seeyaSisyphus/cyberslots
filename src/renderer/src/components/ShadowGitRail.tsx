@@ -13,19 +13,19 @@
  * 规模真变化才重新浮现；与 ChangesBar / PlanWidget 的 dismissed 语义同构）。
  */
 
-import { useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
 
 import type { ShadowRefusal } from '@shared/types';
 import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useChatStore } from '../store/chatStore';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { RailHeaderRow, RailHint } from './railRow';
 
 export default function ShadowGitRail({ sessionId, refusal }: { sessionId: string; refusal: ShadowRefusal }): JSX.Element | null {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'shadow' });
   const dismissed = useChatStore((s) => s.dismissedShadowRefusal[sessionId]);
   const dismiss = useChatStore((s) => s.dismissShadowRefusal);
   const signature = shadowRefusalSignature(refusal);
@@ -39,7 +39,7 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
         iconTone="text-warn"
         title={t(key, params)}
         titleFlex
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         expanded={open}
         dismiss={{ label: t('shadowRefusalDismissHint'), onClick: () => dismiss(sessionId, signature) }}
       />

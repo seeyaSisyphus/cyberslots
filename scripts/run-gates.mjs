@@ -413,6 +413,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/check-reuse.mjs', '--selftest'],
   },
+  'interaction-state:selftest': {
+    label: '用户交互状态存储 key 棘轮自检（新增散键 / 过期基线 / 受管注册 / 接线）',
+    cmd: process.execPath,
+    args: ['scripts/interaction-state-guard.mjs', '--selftest'],
+  },
   'split-i18n:selftest': {
     label: 'i18n 重拆脚本 fail-closed 自检（共享展开 / 裸 spread / 主入口安全）',
     cmd: process.execPath,
@@ -813,6 +818,7 @@ const AGGREGATES = {
     'notes:selftest',
     'hooks:selftest',
     'reuse:selftest',
+    'interaction-state:selftest',
     'split-i18n:selftest',
     'ui:selftest',
     'pricing-check:selftest',

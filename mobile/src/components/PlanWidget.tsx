@@ -4,7 +4,7 @@
  * 关闭记录完整键 = 清单签名@关闭时回合号（snooze 语义，与桌面一致）：同回合
  * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Circle, CircleCheck, ListTodo } from 'lucide-react';
 import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
@@ -12,6 +12,7 @@ import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { useRailDismiss } from '../hooks/useRailDismiss';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { latestTurnId, planDismissKey, planSignature, resolveVisiblePlan } from '@shared/planVisibility';
@@ -38,7 +39,6 @@ export function PlanWidget({
   const planDismissed = useRemoteStore((s) => s.planDismissed[sessionId]);
   const dismissPlan = useRemoteStore((s) => s.dismissPlan);
   const plan = resolveVisiblePlan(messages, running, planDismissed);
-  const [open, setOpen] = useState(false);
   // 关闭键在离场动画末尾才落库，届时需用最新清单复核；回合号则锁定在点击瞬间。
   const latestRef = useRef<{ plan: RemotePlanMsg | null; messages: RemoteMessage[] }>({ plan: null, messages: [] });
   const clickedTurnIdRef = useRef(0);
@@ -55,10 +55,9 @@ export function PlanWidget({
   const { dismissing, handleDismiss, handleUndoDismiss } = useRailDismiss({
     signature,
     resetKey: sessionId,
-    // 点击瞬间的同步副作用：立即收起展开态并通知宿主（与旧实现同拍）。
+    // 点击瞬间的同步副作用：记录关闭键上下文并通知宿主（展开偏好不在这里改写）。
     onBeforeDismiss: () => {
       clickedTurnIdRef.current = latestTurnId(latestRef.current.messages);
-      setOpen(false);
       onDismiss?.();
     },
     // 到点用最新 plan 复核，但回合号必须保持点击时快照：窗口内新回合起跑应让行条复活。
@@ -70,6 +69,8 @@ export function PlanWidget({
     onCommit: (committedKey) => dismissPlan(sessionId, committedKey),
     onUndo: () => dismissPlan(sessionId, ''),
   });
+  // 展开态是用户交互偏好（默认收起），按 session 持久化；离场只是临时抑制，不写偏好。
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'plan', suppressed: dismissing });
 
   if (!plan) return null;
 
@@ -94,7 +95,7 @@ export function PlanWidget({
         expanded={open}
         onClick={() => {
           haptics.impact('light');
-          setOpen((v) => !v);
+          toggle();
         }}
       />
       {/* 原地展开：使用 collapsible 机制实现平滑动画过渡 */}

@@ -32,6 +32,7 @@ import type { RemoteBackgroundTask } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import {
   RAIL_KIND_CHIP,
   RAIL_PRESS,
@@ -341,7 +342,6 @@ export default function BackgroundRailPill({
   const dismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissBackgroundRail);
   const showToast = useRemoteStore((s) => s.showToast);
-  const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   // 收帧锚点表：跨渲染保持（源年龄只在前进时重锚，迟到/重复帧不回拨）。
   const clockRef = useRef<BackgroundRailClock | null>(null);
@@ -383,6 +383,7 @@ export default function BackgroundRailPill({
   });
   // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
   const needsTick = items.length > 0 || countsOnly;
+  const expandable = items.length > 0;
 
   useEffect(() => {
     if (!needsTick) return;
@@ -398,10 +399,15 @@ export default function BackgroundRailPill({
   const { dismissing, handleDismiss, handleUndoDismiss } = useAsyncRailDismiss({
     signature,
     resetKey: sessionId,
-    // 点击瞬间同步收起展开态（与旧实现同拍）。
-    onBeforeDismiss: () => setOpen(false),
     onCommit: (committedKey) => dismiss(sessionId, committedKey),
     onUndo: () => dismiss(sessionId, ''),
+  });
+  // 展开态是用户交互偏好（默认收起），按 session 持久化；离场/不可展开只是临时抑制，不写偏好。
+  const { open, toggle } = useRailExpanded({
+    sessionId,
+    railId: 'background',
+    canExpand: expandable,
+    suppressed: dismissing,
   });
 
   if (!active) return null;
@@ -411,11 +417,9 @@ export default function BackgroundRailPill({
 
   const locate = (messageId: string): void => {
     haptics.impact('light');
-    setOpen(false);
     onLocate?.(messageId);
   };
 
-  const expandable = items.length > 0;
   // 展开态下完整列表已在下方展示，主行不再复读单任务标题与单任务事件/耗时（与 QueueRailPill 同口径）。
   const showHeaderPreview = !(expandable && open);
   const badgeCount = countsOnly ? countsTotal : activeCount;
@@ -431,7 +435,7 @@ export default function BackgroundRailPill({
 
   const toggleOpen = (): void => {
     haptics.impact('light');
-    setOpen((v) => !v);
+    toggle();
   };
 
   const handleDispatchAskReturn = (): void => {

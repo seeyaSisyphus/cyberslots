@@ -1,8 +1,23 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
 
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import {
+  MOBILE_HOME_COLLAPSED_PROJECTS_KEY,
+  MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY,
+  MOBILE_HOME_GROUP_STEPS_KEY,
+  MOBILE_HOME_GROUP_STEPS_V1_KEY,
+} from '@shared/uiPreferences';
 import { computeSessionSortData, sortSessionsWithData } from '../components/sessionTree';
 import type { SessionSummary } from '../rpc/protocol';
-import { groupSessions } from './homeHelpers';
+import { resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
+import {
+  groupSessions,
+  readStoredCollapsed,
+  readStoredGroupSteps,
+  writeStoredCollapsed,
+  writeStoredGroupSteps,
+} from './homeHelpers';
 import type { WorkspaceRef } from './projectGroups';
 
 function mk(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -104,5 +119,68 @@ describe('homeHelpers.groupSessions（与桌面侧栏 FilterMenu 对齐）', () 
     const sorted = sortSessionsWithData(list, 'created', data);
     const groups = groupSessions(sorted, WORKSPACES, 'created', '聊天', undefined, data);
     expect(groups.map((g) => g.label)).toEqual(['组B', '组A']);
+  });
+});
+
+describe('homeHelpers 折叠/阶梯按 host 维度委托中心', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetMobileUiPreferencesForTest();
+  });
+
+  afterEach(() => {
+    resetMobileUiPreferencesForTest();
+    localStorage.clear();
+  });
+
+  it('新 key 缺失时旧无 host map 回退当前 host；写入生成 v1 且旧键冻结', () => {
+    localStorage.setItem(MOBILE_HOME_COLLAPSED_PROJECTS_KEY, JSON.stringify({ g1: 1, g2: 0 }));
+    expect(readStoredCollapsed('host-a')).toEqual({ g1: true, g2: false });
+    expect(readStoredCollapsed('host-b')).toEqual({ g1: true, g2: false });
+
+    writeStoredCollapsed({ g1: false }, 'host-a');
+    const envelope = JSON.parse(localStorage.getItem(MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY)!) as {
+      v: number;
+      h: Record<string, Record<string, boolean>>;
+    };
+    expect(envelope).toEqual({ v: 1, h: { 'host-a': { g1: false } } });
+    expect(localStorage.getItem(MOBILE_HOME_COLLAPSED_PROJECTS_KEY)).toBe(
+      JSON.stringify({ g1: 1, g2: 0 }),
+    );
+    // 新 key 存在后不再回退旧键，另一 host 读到空
+    expect(readStoredCollapsed('host-b')).toEqual({});
+  });
+
+  it('默认空 hostId 归 unpaired；host A/B 折叠与阶梯互不串', () => {
+    writeStoredCollapsed({ pinned: true });
+    expect(readStoredCollapsed()).toEqual({ pinned: true });
+
+    writeStoredGroupSteps({ '/proj': 1 }, 'host-a');
+    writeStoredGroupSteps({ '/proj': 2 }, 'host-b');
+    expect(readStoredGroupSteps('host-a')).toEqual({ '/proj': 1 });
+    expect(readStoredGroupSteps('host-b')).toEqual({ '/proj': 2 });
+
+    const envelope = JSON.parse(localStorage.getItem(MOBILE_HOME_GROUP_STEPS_V1_KEY)!) as {
+      h: Record<string, Record<string, number>>;
+    };
+    expect(envelope.h).toEqual({ 'host-a': { '/proj': 1 }, 'host-b': { '/proj': 2 } });
+  });
+
+  it('阶梯旧值 clamp 到 0..3、保留最后 200 项，折叠 map 与阶梯 map 分离', () => {
+    localStorage.setItem(MOBILE_HOME_GROUP_STEPS_KEY, JSON.stringify({ a: -2, b: 9, c: 1.9, d: '2', e: 2 }));
+    expect(readStoredGroupSteps('host-a')).toEqual({ a: 0, b: 3, c: 1, e: 2 });
+
+    writeStoredGroupSteps(
+      Object.fromEntries(Array.from({ length: 205 }, (_, i) => [`k${i}`, 9])),
+      'host-a',
+    );
+    const steps = readStoredGroupSteps('host-a');
+    expect(Object.keys(steps)).toHaveLength(200);
+    expect(steps.k4).toBeUndefined();
+    expect(steps.k5).toBe(3);
+
+    writeStoredCollapsed({ g: true }, 'host-a');
+    expect(readStoredCollapsed('host-a')).toEqual({ g: true });
+    expect(Object.keys(readStoredGroupSteps('host-a'))).toHaveLength(200);
   });
 });

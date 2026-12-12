@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { useEnterLeave } from '../../hooks/useEnterLeave';
+import { useRailExpanded } from '../../hooks/useRailExpanded';
 import type { RemoteMessage, RemoteQueueConsumedItem } from '../../rpc/protocol';
 import type { QueuedMessage } from '../../store/remoteStore';
 import type { SessionSharedRefs } from './sessionSharedRefs';
@@ -44,7 +45,12 @@ export function useQueueTransitions({
   refs,
   syncState,
 }: UseQueueTransitionsParams): UseQueueTransitionsResult {
-  const [queueExpanded, setQueueExpanded] = useState(true);
+  // 队列行条默认展开；用户手动收起后按 session 持久化，入队/新批次不再自动重开。
+  const { open: queueExpanded, setExpanded: setQueueExpanded } = useRailExpanded({
+    sessionId,
+    railId: 'queue',
+    defaultExpanded: true,
+  });
   const [steeringId, setSteeringId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const steerBridgeSkipRef = useRef<Set<string>>(new Set());
@@ -210,7 +216,6 @@ export function useQueueTransitions({
   useEffect(() => {
     if (queued.length > prevQueueLenRef.current) {
       setQueueBump((n) => n + 1);
-      if (prevQueueLenRef.current === 0) setQueueExpanded(true);
     }
     prevQueueLenRef.current = queued.length;
   }, [queued.length]);

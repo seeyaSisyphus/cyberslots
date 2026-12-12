@@ -40,6 +40,7 @@ import {
 import { t } from '../i18n';
 import { subscribeForeground } from '../hooks/useForeground';
 import { dualStorage } from './storage';
+import { forgetMobileInteractionSession } from './interactionStateStore';
 import {
   type CronRun,
   EngineInfo,
@@ -1679,6 +1680,7 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ archivedSessions: prev.filter((s) => s.id !== sessionId) });
         try {
           await client.call('session.delete', { sessionId }, 120_000);
+          forgetMobileInteractionSession(get().hostId, sessionId);
           clearMobileXAgentSession(sessionId);
           useMobileSessionLinkStore.getState().pruneTargetDraftLinks(sessionId);
           volatileTouchedAt.delete(sessionId);

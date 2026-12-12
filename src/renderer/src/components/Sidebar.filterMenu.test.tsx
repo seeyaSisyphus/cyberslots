@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { FilterMenu } from './Sidebar';
 import { DEFAULT_FILTER, useChatStore } from '../store/chatStore';
+import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
 
 /** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
 const roots: Root[] = [];
@@ -13,6 +14,7 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
+    resetUiPreferenceStoreForTest();
     container = document.createElement('div');
     document.body.appendChild(container);
     useChatStore.setState({ filter: DEFAULT_FILTER });

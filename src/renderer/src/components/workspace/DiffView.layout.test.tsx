@@ -15,6 +15,7 @@ import type { SessionChangeDiff } from '@shared/ipc';
 
 import DiffView from './DiffView';
 import { useChatStore } from '../../store/chatStore';
+import { resetUiPreferenceStoreForTest } from '../../store/uiPreferenceStore';
 
 // jsdom 没有 scrollIntoView：打开 diff 后组件会定位首个改动块，挂空实现即可。
 if (!Element.prototype.scrollIntoView) {
@@ -29,6 +30,7 @@ let root: Root | null = null;
 let host: HTMLElement | null = null;
 
 beforeEach(() => {
+  resetUiPreferenceStoreForTest();
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     sessionChangesDiff: () => Promise.resolve(DIFF),
   };
@@ -40,7 +42,7 @@ afterEach(async () => {
   host?.remove();
   root = null;
   host = null;
-  localStorage.clear();
+  resetUiPreferenceStoreForTest();
 });
 
 async function render(layout: 'inline' | 'side' | 'stack'): Promise<HTMLElement> {

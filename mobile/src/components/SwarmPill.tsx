@@ -35,6 +35,7 @@ import {
 } from '@shared/swarmRail';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useT } from '../i18n';
 import type {
   RemoteSwarmBoardView,
@@ -164,7 +165,6 @@ export function SwarmPill({
   const dismiss = useRemoteStore((s) => s.dismissSwarm);
   const showToast = useRemoteStore((s) => s.showToast);
 
-  const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const sheetState = useSyncExternalStore(subscribeSwarmSheet, getSwarmSheetSnapshot);
   const hosted = sheetState.hostCount > 0;
@@ -189,7 +189,6 @@ export function SwarmPill({
   useEffect(() => {
     const prev = prevSessionIdRef.current;
     prevSessionIdRef.current = sessionId;
-    setOpen(false);
     setRefreshing(false);
     setInlineSheetActive(false);
     if (!hosted && prev !== sessionId && swarmSheetState.sessionId === prev) {
@@ -199,11 +198,6 @@ export function SwarmPill({
 
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
-  useEffect(() => {
-    if (open && onRefreshRef.current) {
-      void onRefreshRef.current().catch(() => undefined);
-    }
-  }, [open, sessionId]);
 
   const view = buildSwarmRailView({ snapshot, runningMembers });
   // 隐藏签名与可见性视图同源；视图为空时传空签名（共享状态机对空签名不进入离场态、
@@ -218,11 +212,16 @@ export function SwarmPill({
   } = useAsyncRailDismiss({
     signature,
     resetKey: sessionId,
-    // 点击瞬间同步收起展开态（与旧实现同拍）。
-    onBeforeDismiss: () => setOpen(false),
     onCommit: (committedKey) => dismiss(sessionId, committedKey),
     onUndo: () => dismiss(sessionId, ''),
   });
+  // 展开态是用户交互偏好（默认收起），按 session 持久化；离场只是临时抑制，不写偏好。
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'swarm', suppressed: dismissing });
+  useEffect(() => {
+    if (open && onRefreshRef.current) {
+      void onRefreshRef.current().catch(() => undefined);
+    }
+  }, [open, sessionId]);
 
   const isSwarmActive = Boolean(
     view && (view.runningMembers > 0 || (snapshot?.status === 'ok' && !snapshot.swarmDone)),
@@ -335,7 +334,7 @@ export function SwarmPill({
             expanded={open}
             onClick={() => {
               haptics.impact('light');
-              setOpen((v) => !v);
+              toggle();
             }}
           />
 

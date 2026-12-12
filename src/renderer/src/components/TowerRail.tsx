@@ -44,6 +44,7 @@ import {
 } from '@shared/towerRail';
 import { stampLabel } from '@shared/dates';
 import type { TowerInboxView } from '@shared/types';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
@@ -80,7 +81,7 @@ export function useTowerRailState(sessionId: string): TowerRailView | null {
 
 export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'tower' });
   const view = useTowerRailState(sessionId);
   const snapshot = useChatStore((s) => s.ui[sessionId]?.towerSnapshot);
   const dismiss = useChatStore((s) => s.dismissTower);
@@ -177,7 +178,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
             </span>
           ) : undefined
         }
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         expanded={open}
         metrics={
           view.summary.length === 0 ? undefined : (

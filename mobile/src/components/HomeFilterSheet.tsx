@@ -9,7 +9,7 @@
  *     常驻置灰不卸载（防高度跳变），保留原偏好。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 
 import { useT } from '../i18n';
@@ -19,6 +19,14 @@ import { Segmented } from './Segmented';
 import { Sheet } from './Sheet';
 import { Ic } from './TurnParts';
 import type { SessionSortKey } from './sessionTree';
+import {
+  readMobileHomeGroupByProject,
+  readMobileHomeHideEmptyGroups,
+  readMobileHomeSort,
+  writeMobileHomeGroupByProject,
+  writeMobileHomeHideEmptyGroups,
+  writeMobileHomeSort,
+} from '../store/uiPreferenceStore';
 
 export const DEFAULT_HOME_SORT: SessionSortKey = 'status';
 
@@ -28,10 +36,6 @@ export const HOME_SORT_OPTIONS: ReadonlyArray<{ key: SessionSortKey; msgKey: Mob
   { key: 'created', msgKey: 'sortCreated' },
 ];
 
-const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
-const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
-const HIDE_EMPTY_GROUPS_STORAGE_KEY = 'cs.mobile.home.hideEmptyGroups';
-
 export function useHomeFilterPrefs(): {
   groupByProject: boolean;
   setGroupByProject: (next: boolean) => void;
@@ -40,52 +44,24 @@ export function useHomeFilterPrefs(): {
   hideEmptyGroups: boolean;
   setHideEmptyGroups: (next: boolean) => void;
 } {
-  const [groupByProject, setGroupByProject] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(GROUP_STORAGE_KEY) !== '0';
-    } catch {
-      return true;
-    }
-  });
-  const [sortKey, setSortKey] = useState<SessionSortKey>(() => {
-    try {
-      const v = localStorage.getItem(SORT_STORAGE_KEY);
-      return HOME_SORT_OPTIONS.some((o) => o.key === v) ? (v as SessionSortKey) : DEFAULT_HOME_SORT;
-    } catch {
-      return DEFAULT_HOME_SORT;
-    }
-  });
+  const [groupByProject, setGroupByProject] = useState<boolean>(() => readMobileHomeGroupByProject());
+  // 非法/旧排序值（updatedAt / unread / title…）由共享 codec 统一回落默认「进行中优先」。
+  const [sortKey, setSortKey] = useState<SessionSortKey>(() => readMobileHomeSort());
   // 「隐藏无对话的工作区与项目」默认开启：显式存 '0' 才显示空组。
-  const [hideEmptyGroups, setHideEmptyGroups] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(HIDE_EMPTY_GROUPS_STORAGE_KEY) !== '0';
-    } catch {
-      return true;
-    }
-  });
+  const [hideEmptyGroups, setHideEmptyGroups] = useState<boolean>(() => readMobileHomeHideEmptyGroups());
+  const didMountRef = useRef(false);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(SORT_STORAGE_KEY, sortKey);
-    } catch {
-      /* 隐私模式等不可写场景静默忽略 */
-    }
+    writeMobileHomeSort(sortKey, { preserveOnFailure: didMountRef.current });
   }, [sortKey]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(GROUP_STORAGE_KEY, groupByProject ? '1' : '0');
-    } catch {
-      /* 隐私模式等不可写场景静默忽略 */
-    }
+    writeMobileHomeGroupByProject(groupByProject, { preserveOnFailure: didMountRef.current });
   }, [groupByProject]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(HIDE_EMPTY_GROUPS_STORAGE_KEY, hideEmptyGroups ? '1' : '0');
-    } catch {
-      /* 隐私模式等不可写场景静默忽略 */
-    }
+    writeMobileHomeHideEmptyGroups(hideEmptyGroups, { preserveOnFailure: didMountRef.current });
+    didMountRef.current = true;
   }, [hideEmptyGroups]);
 
   return {

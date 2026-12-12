@@ -29,6 +29,7 @@ import {
 } from '@shared/raceViewModel';
 import type { RaceArtifactSelection } from '@shared/types';
 
+import { useRailExpanded } from '../../hooks/useRailExpanded';
 import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../../store/raceRailDismiss';
@@ -359,7 +360,8 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
   const race = visible?.race;
   const signature = visible?.signature ?? '';
-  const [open, setOpen] = useState(false);
+  // 产物清单与成员态势是两块独立布尔（不同 section）；换场用 race.id 实例守卫，
+  // 不继承上一场的展开态。
   // 「继续」在途态：按钮从「纯导航」变成「真动作」后，连点不再无害 —— 必须在
   // early return 之前声明（React Hook 规则），并与手机端同款禁用。
   const [resuming, setResuming] = useState(false);
@@ -371,16 +373,17 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const canExpandInline = Boolean(race && isDonePlan && !race.needsAttention && !error);
   const roles = race?.pitRoles ?? [];
   const canExpand = canExpandInline || Boolean(race && (!isDone || !canExpandInline) && roles.length > 0);
+  const { open, toggle } = useRailExpanded({
+    sessionId,
+    railId: 'race',
+    section: canExpandInline ? 'artifacts' : 'members',
+    instanceKey: race?.id,
+    canExpand,
+  });
   const artifacts = useMemo(
     () => (race && canExpandInline ? getRaceArtifactEntries(race, t) : []),
     [race, canExpandInline, t],
   );
-  useEffect(() => {
-    setOpen(false);
-  }, [race?.id, sessionId, canExpandInline]);
-  useEffect(() => {
-    if (!canExpand) setOpen(false);
-  }, [canExpand]);
 
   // 走针只在权威 stageClock.running 时启动（等人工/无在飞回合停表）。
   const now = useNow(race != null && race.stageClock.running && race.stageClock.startedAt != null);
@@ -476,7 +479,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
             <span className="min-w-0 max-w-[200px] truncate text-ink-soft">{race.prompt}</span>
           </Tip>
         }
-        onClick={canExpandInline ? () => setOpen((v) => !v) : goRace}
+        onClick={canExpandInline ? toggle : goRace}
         expanded={canExpandInline ? open : undefined}
         actions={
           hasActions ? (
@@ -486,7 +489,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                 <Tip content={t('raceStatusMembersToggle')} side="bottom">
                   <button
                     type="button"
-                    onClick={() => setOpen((v) => !v)}
+                    onClick={toggle}
                     aria-expanded={open}
                     aria-label={t('raceStatusMembersToggle')}
                     data-race-members-toggle=""
@@ -555,14 +558,13 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         dismiss={{
           label: t('raceRailDismissHint'),
           onClick: () => {
-            setOpen(false);
             persistRaceRailDismissed(sessionId, signature);
           },
         }}
       />
 
       {/* 原地展开区：完赛显示产物清单（含底部通栏赛马视图入口），未完赛由芯片组控制显示成员态势 */}
-      <CollapsibleGroup expanded={canExpand && open}>
+      <CollapsibleGroup expanded={open}>
         <div className="border-t border-line/40 pb-2 pt-1.5">
           {canExpandInline ? (
             <div className="space-y-1">

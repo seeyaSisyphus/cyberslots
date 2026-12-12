@@ -19,6 +19,7 @@ import React from 'react';
 import { ShadowGitPill } from './ShadowGitPill';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileInteractionStateForTest } from '../store/interactionStateStore';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import type { RemoteShadowRefusal } from '../rpc/protocol';
 
@@ -47,6 +48,7 @@ describe('ShadowGitPill 移动端影子 git 判拒行条', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     localStorage.clear();
+    resetMobileInteractionStateForTest();
     useI18nStore.getState().setLocale('zh');
     useRemoteStore.setState({ shadowRefusalDismissed: {} });
     host = document.createElement('div');

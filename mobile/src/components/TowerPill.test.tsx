@@ -29,7 +29,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RemoteTowerInboxView, RemoteTowerSnapshot } from '../rpc/protocol';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileInteractionStateForTest } from '../store/interactionStateStore';
 import { TowerPill } from './TowerPill';
+
+beforeEach(() => {
+  resetMobileInteractionStateForTest();
+});
 
 const SID = 's-tower-pill';
 

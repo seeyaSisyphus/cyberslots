@@ -1,17 +1,21 @@
 /**
  * useResizableDrawerHeight — 网页面板底部可拖拉高度抽屉的统一高度状态与把手交互。
  *
- * 组合 `useDrawerMaxHeight` 的可用高物理上界夹紧 + `localStorage` 记忆 +
+ * 组合 `useDrawerMaxHeight` 的可用高物理上界夹紧 + UI 偏好中心记忆 +
  * 「所见即所拖」（以当前实际 `renderHeight` 为拖动起点）指针捕获。
  */
 
 import { useCallback, useRef, useState, type PointerEvent, type RefObject } from 'react';
 
+import { readUiPreference, writeUiPreference } from '../store/uiPreferenceStore';
 import { useDrawerMaxHeight } from './useDrawerMaxHeight';
+
+/** 仅抽屉高度偏好走本 hook；两个真实 key 由偏好中心统一映射。 */
+export type DrawerHeightPreferenceId = 'webDebugDrawerHeight' | 'webDownloadDrawerHeight';
 
 export interface UseResizableDrawerHeightOptions {
   rootRef: RefObject<HTMLElement | null>;
-  storageKey: string;
+  preferenceId: DrawerHeightPreferenceId;
   defaultHeight: number;
   minHeight?: number;
   maxHeight?: number;
@@ -31,31 +35,18 @@ export interface ResizableDrawerHeightResult {
   };
 }
 
-function readStoredDrawerHeight(
-  storageKey: string,
-  defaultHeight: number,
-  minHeight: number,
-  maxHeight: number,
-): number {
-  try {
-    const saved = Number(localStorage.getItem(storageKey));
-    return Number.isFinite(saved) && saved >= minHeight && saved <= maxHeight ? saved : defaultHeight;
-  } catch {
-    return defaultHeight;
-  }
-}
-
 export function useResizableDrawerHeight({
   rootRef,
-  storageKey,
+  preferenceId,
   defaultHeight,
   minHeight = 180,
   maxHeight = 600,
   maxViewportRatio,
 }: UseResizableDrawerHeightOptions): ResizableDrawerHeightResult {
-  const [height, setHeight] = useState<number>(() =>
-    readStoredDrawerHeight(storageKey, defaultHeight, minHeight, maxHeight),
-  );
+  const [height, setHeight] = useState<number>(() => {
+    const saved = readUiPreference(preferenceId);
+    return saved !== null && saved >= minHeight && saved <= maxHeight ? saved : defaultHeight;
+  });
   const dragRef = useRef<{ startY: number; startH: number } | null>(null);
   const maxAvailH = useDrawerMaxHeight(rootRef);
   const renderHeight = maxAvailH === null ? height : Math.max(0, Math.min(height, maxAvailH));
@@ -86,13 +77,9 @@ export function useResizableDrawerHeight({
       if (!d) return;
       const next = clampDragHeight(d.startH + (d.startY - e.clientY));
       setHeight(next);
-      try {
-        localStorage.setItem(storageKey, String(next));
-      } catch {
-        /* 忽略存储受限异常 */
-      }
+      writeUiPreference(preferenceId, next);
     },
-    [clampDragHeight, storageKey],
+    [clampDragHeight, preferenceId],
   );
 
   const endDrag = useCallback((): void => {

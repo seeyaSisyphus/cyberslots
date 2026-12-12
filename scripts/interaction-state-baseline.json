@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "legacy": [
+    "cs.changesDismissed",
+    "cs.contextOverflowDismissed",
+    "cs.diffComments.v1",
+    "cs.externalProjectTarget",
+    "cs.mobileInterruptedPill.",
+    "cs.mobileInterruptedSnooze",
+    "cs.planDismissed",
+    "cs.raceNoticeDismissed",
+    "cs.raceRailDismissed",
+    "cs.shadowRefusalDismissed",
+    "cs.swarmDismissed",
+    "cs.towerDismissed",
+    "cs.workflowDismissed"
+  ]
+}

@@ -32,6 +32,8 @@ import { useChatStore } from '../../store/chatStore';
 import { requestFilePreviewWithFeedback } from '../../linkActions';
 import { useT } from '../../i18n';
 import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from '@shared/diffRows';
+import type { DiffLayout } from '@shared/uiPreferences';
+import { readUiPreference, writeUiPreference } from '../../store/uiPreferenceStore';
 import { Tip } from '../Tip';
 import PopoverSurface from '../PopoverSurface';
 import { useEscClose } from '../../hooks/useEscClose';
@@ -41,17 +43,6 @@ import { useCompactHeader } from './panelPaneWidths';
 
 /** zustand selector 返回稳定空数组，避免每次渲染新引用触发订阅风暴。 */
 const NO_DIFF_COMMENTS: DiffComment[] = [];
-
-/** 视图布局：inline = 单栏统一 diff；side = 左右两栏；stack = 上下两栏。 */
-type DiffLayout = 'inline' | 'side' | 'stack';
-
-/** 布局是纯展示偏好，与 cs.changesWidthPreview 同类落 localStorage，不进 settings。 */
-const DIFF_LAYOUT_LS_KEY = 'cs.diffLayout';
-
-const readDiffLayout = (): DiffLayout => {
-  const v = localStorage.getItem(DIFF_LAYOUT_LS_KEY);
-  return v === 'side' || v === 'stack' ? v : 'inline';
-};
 
 /** 批注卡缩进 = 对应视图的 gutter 宽度，让批注左缘与代码列对齐。
  *  单栏 gutter = pl-2 + 旧行号 w-9 + 新行号 w-9 + 标记 w-3 = 92px；
@@ -99,7 +90,7 @@ export default function DiffView({
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const bodyRef = useRef<HTMLDivElement | null>(null);
   // 视图布局（单栏 / 左右两栏 / 上下两栏）：纯前端展示偏好，跨会话、跨文件记忆。
-  const [layout, setLayout] = useState<DiffLayout>(readDiffLayout);
+  const [layout, setLayout] = useState<DiffLayout>(() => readUiPreference('diffLayout'));
   // 两栏模式的两个滚动容器：纵向滚动互相同步，横向各自独立。
   const paneBeforeRef = useRef<HTMLDivElement | null>(null);
   const paneAfterRef = useRef<HTMLDivElement | null>(null);
@@ -335,7 +326,7 @@ export default function DiffView({
 
   const chooseLayout = (next: DiffLayout): void => {
     setLayout(next);
-    localStorage.setItem(DIFF_LAYOUT_LS_KEY, next);
+    writeUiPreference('diffLayout', next);
   };
 
   const layoutButtonClass = (id: DiffLayout): string =>

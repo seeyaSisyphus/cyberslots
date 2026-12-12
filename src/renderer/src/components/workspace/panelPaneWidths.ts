@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { CHANGES_WIDTH_DEFAULT } from '@shared/uiPreferences';
 
 /**
  * WorkspacePanel 分栏布局阈值与宽度分配的唯一真源。
@@ -14,7 +15,7 @@ export const TREE_MINI_DEF = 240;
 
 export const CHANGES_MINI_MIN = 180;
 export const CHANGES_MINI_MAX = 360;
-export const CHANGES_MINI_DEF = 240;
+export const CHANGES_MINI_DEF = CHANGES_WIDTH_DEFAULT;
 
 /** 详情与左侧栏之间拖拽把手的实际宽度（w-1 = 4px）。 */
 export const PANE_DIVIDER_W = 4;

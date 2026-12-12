@@ -4,15 +4,21 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, ChatSelection } from '@shared/types';
 import { translate } from '../i18n';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
+import { resetInteractionStateForTest } from '../store/interactionStateStore';
 import { QueuePanel } from './QueuePanel';
 
 const SID = 's-queue-ann';
 const roots: Root[] = [];
+
+beforeEach(() => {
+  // 展开偏好落在 Zustand（跨用例保留），逐用例清账。
+  resetInteractionStateForTest();
+});
 
 afterEach(async () => {
   for (const r of roots.splice(0)) {
@@ -22,15 +28,21 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   useChatStore.setState({ queues: {}, sessions: [] });
+  resetInteractionStateForTest();
 });
 
-async function mountQueue(queue: QueuedMessage[], onViewSelection = vi.fn()): Promise<HTMLDivElement> {
+async function mountQueue(
+  queue: QueuedMessage[],
+  onViewSelection = vi.fn(),
+  sessionId = SID,
+  onEditItem: (item: QueuedMessage) => void = vi.fn(),
+): Promise<HTMLDivElement> {
   await act(async () => {
     useChatStore.setState({
       settings: { language: 'zh' } as unknown as AppSettings,
       sessions: [
         {
-          id: SID,
+          id: sessionId,
           engine: 'claude',
           title: 't',
           cwd: '/tmp',
@@ -44,7 +56,7 @@ async function mountQueue(queue: QueuedMessage[], onViewSelection = vi.fn()): Pr
           pinned: false,
         },
       ],
-      queues: { [SID]: queue },
+      queues: { [sessionId]: queue },
     });
   });
   const host = document.createElement('div');
@@ -52,7 +64,7 @@ async function mountQueue(queue: QueuedMessage[], onViewSelection = vi.fn()): Pr
   const root = createRoot(host);
   roots.push(root);
   await act(async () => {
-    root.render(<QueuePanel sessionId={SID} onEditItem={vi.fn()} onViewSelection={onViewSelection} />);
+    root.render(<QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />);
   });
   return host;
 }
@@ -167,5 +179,45 @@ describe('QueuePanel 批注排队展示', () => {
       },
     ]);
     expect(mobHost.textContent).toContain('📖 Auth Check this');
+  });
+});
+
+describe('QueuePanel 展开态持久化', () => {
+  const header = (host: HTMLElement): HTMLButtonElement =>
+    host.querySelector('[data-rail-header] button') as HTMLButtonElement;
+
+  it('默认展开；手动收起后新增/清空再入队都保持收起，重挂载仍收起', async () => {
+    const host = await mountQueue([{ id: 'q1', text: '一' }]);
+    expect(header(host).getAttribute('aria-expanded')).toBe('true');
+
+    await act(async () => header(host).click());
+    expect(header(host).getAttribute('aria-expanded')).toBe('false');
+
+    await act(async () => {
+      useChatStore.setState({
+        queues: { [SID]: [{ id: 'q1', text: '一' }, { id: 'q2', text: '二' }] },
+      });
+    });
+    expect(header(host).getAttribute('aria-expanded')).toBe('false');
+
+    await act(async () => {
+      useChatStore.setState({ queues: { [SID]: [] } });
+    });
+    await act(async () => {
+      useChatStore.setState({ queues: { [SID]: [{ id: 'q3', text: '三' }] } });
+    });
+    expect(header(host).getAttribute('aria-expanded')).toBe('false');
+
+    const remounted = await mountQueue([{ id: 'q4', text: '四' }]);
+    expect(header(remounted).getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('A/B 会话展开态互相隔离', async () => {
+    const hostA = await mountQueue([{ id: 'qa', text: 'A' }], undefined, 's-queue-a');
+    await act(async () => header(hostA).click());
+    expect(header(hostA).getAttribute('aria-expanded')).toBe('false');
+
+    const hostB = await mountQueue([{ id: 'qb', text: 'B' }], undefined, 's-queue-b');
+    expect(header(hostB).getAttribute('aria-expanded')).toBe('true');
   });
 });

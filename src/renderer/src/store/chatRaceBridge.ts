@@ -1,7 +1,7 @@
 import type { SessionMeta } from '@shared/types';
 
 export interface ChatRaceBridge {
-  setSessions(sessions: SessionMeta[]): void;
+  setSessions(sessions: SessionMeta[], requestedAt: number): void;
   announceSystem(sessionId: string, text: string): void;
   getWorkspaceAutoTrust(): boolean;
   autoTitleIfDefault(sessionId: string, sourceText: string): void;

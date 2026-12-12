@@ -5,11 +5,12 @@
  * `../railRow` 的具名插槽承载，展开区用 `CollapsibleGroup` 做 0fr↔1fr 过渡。
  */
 
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { Link2, ShieldAlert, X } from 'lucide-react';
 
 import type { SessionLinkLoopAlert, SessionLinkRecordView } from '@shared/sessionLink';
 import { ENGINE_LABELS } from '@shared/types';
+import { useRailExpanded } from '../../hooks/useRailExpanded';
 import { useT } from '../../i18n';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { showToast } from '../../store/toastStore';
@@ -47,7 +48,7 @@ export function SessionLinkLoopRail({ sessionId }: { sessionId: string }): JSX.E
   const t = useT();
   const records = useSessionLinkStore((s) => s.records);
   const alerts = useSessionLinkStore((s) => s.alerts);
-  const [open, setOpen] = useState(false);
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'sessionLink' });
 
   const pendingReturns = useMemo(() => pendingReturnsOf(records, sessionId), [records, sessionId]);
   const activeAlerts = useMemo(() => activeAlertsOf(alerts, sessionId), [alerts, sessionId]);
@@ -66,7 +67,7 @@ export function SessionLinkLoopRail({ sessionId }: { sessionId: string }): JSX.E
             ? t('sessionLinkRailAlertCount', { n: activeAlerts.length })
             : t('sessionLinkRailRunningCount', { n: pendingReturns.length })
         }
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         expanded={open}
         dismiss={
           hasAlerts

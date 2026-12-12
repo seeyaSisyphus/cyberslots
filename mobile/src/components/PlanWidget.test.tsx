@@ -16,6 +16,8 @@ import React from 'react';
 import { PlanWidget } from './PlanWidget';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { resetMobileInteractionStateForTest, useMobileInteractionStateStore } from '../store/interactionStateStore';
+import { readRailOpen } from '@shared/interactionState';
 import type { RemoteMessage } from '../rpc/protocol';
 
 declare global {
@@ -35,6 +37,7 @@ describe('PlanWidget 移动端待办行条组件', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     localStorage.clear();
+    resetMobileInteractionStateForTest();
     useI18nStore.getState().setLocale('zh');
     useRemoteStore.setState({ planDismissed: {} });
     host = document.createElement('div');
@@ -337,5 +340,76 @@ describe('PlanWidget 移动端待办行条组件', () => {
     });
     expect(host.textContent).toContain('待办');
     expect(host.textContent).toContain('0/1');
+  });
+
+  it('展开偏好按会话持久化：重挂载保持，A/B 会话互不影响', () => {
+    const msgs: RemoteMessage[] = [
+      {
+        kind: 'plan',
+        id: 'p1',
+        turnId: 1,
+        createdAt: 200,
+        entries: [{ status: 'pending', content: '任务A' }],
+      },
+    ];
+    renderWidget({ sessionId: 's1', messages: msgs, running: true });
+    act(() => {
+      (host.querySelector('button[aria-expanded]') as HTMLButtonElement).click();
+    });
+    expect(host.querySelector('.collapsible')?.classList.contains('open')).toBe(true);
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    renderWidget({ sessionId: 's1', messages: msgs, running: true });
+    expect(host.querySelector('.collapsible')?.classList.contains('open')).toBe(true);
+
+    // B 会话没有手动展开记录 → 默认收起，不继承 A 的展开态。
+    renderWidget({ sessionId: 's2', messages: msgs, running: true });
+    expect(host.querySelector('.collapsible')?.classList.contains('open')).toBe(false);
+    expect(
+      readRailOpen(useMobileInteractionStateStore.getState().railSnapshot, 'unpaired', 's2', 'plan'),
+    ).toBeUndefined();
+  });
+
+  it('离场抑制不写 false：展开偏好保留，隐藏后内容更新复活仍展开', () => {
+    const msgs: RemoteMessage[] = [
+      {
+        kind: 'plan',
+        id: 'p1',
+        turnId: 1,
+        createdAt: 200,
+        entries: [{ status: 'pending', content: '任务A' }],
+      },
+    ];
+    renderWidget({ sessionId: 's1', messages: msgs, running: true });
+    act(() => {
+      (host.querySelector('button[aria-expanded]') as HTMLButtonElement).click();
+    });
+    act(() => {
+      (host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement).click();
+    });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(host.innerHTML).toBe('');
+    expect(
+      readRailOpen(useMobileInteractionStateStore.getState().railSnapshot, 'unpaired', 's1', 'plan'),
+    ).toBe(true);
+
+    const revived: RemoteMessage[] = [
+      {
+        kind: 'plan',
+        id: 'p1',
+        turnId: 1,
+        createdAt: 400,
+        entries: [{ status: 'in_progress', content: '任务A' }],
+      },
+    ];
+    renderWidget({ sessionId: 's1', messages: revived, running: true });
+    expect(host.textContent).toContain('待办');
+    expect(host.querySelector('.collapsible')?.classList.contains('open')).toBe(true);
+    expect(
+      readRailOpen(useMobileInteractionStateStore.getState().railSnapshot, 'unpaired', 's1', 'plan'),
+    ).toBe(true);
   });
 });

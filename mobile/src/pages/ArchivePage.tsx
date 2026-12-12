@@ -20,6 +20,12 @@ import {
 import { useArchiveController } from '@shared-ui/hooks/useArchiveController';
 import { projectRawKey, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { useRemoteStore, type RemoteStore } from '../store/remoteStore';
+import {
+  readMobileArchiveCollapsed,
+  readMobileArchiveGroupByProject,
+  writeMobileArchiveCollapsed,
+  writeMobileArchiveGroupByProject,
+} from '../store/uiPreferenceStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { StatusBadge } from '../components/StatusBadge';
@@ -46,8 +52,6 @@ const V_WINDOW_MS = 140;
 const FLAT_PAGE_SIZE = 50;
 const GROUP_PAGE_SIZE = 50;
 
-const GROUP_STORAGE_KEY = 'cs.mobile.archive.groupByProject';
-const COLLAPSED_STORAGE_KEY = 'cs.mobile.archive.collapsed';
 /** 稳定的空数组引用：store 选择器里回落用，避免每次渲染换引用触发重算。 */
 const EMPTY_WORKSPACES: WorkspaceRef[] = [];
 const EMPTY_ARCHIVED_SESSIONS: SessionSummary[] = [];
@@ -71,23 +75,6 @@ export function resetArchiveListMemoryForTest(): void {
   archiveSavedSortKey = 'archivedAt';
   archiveSavedFlatLimit = FLAT_PAGE_SIZE;
   archiveSavedGroupLimits.clear();
-}
-
-function readStoredGroup(): boolean {
-  try {
-    return localStorage.getItem(GROUP_STORAGE_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
-
-function readStoredCollapsed(): Record<string, boolean> {
-  try {
-    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
 }
 
 function groupSessions(sorted: SessionSummary[], workspaces: ReadonlyArray<WorkspaceRef>, sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
@@ -801,6 +788,8 @@ export default function ArchivePage(): JSX.Element {
   const runArchiveBatchRestore = useRemoteStore((s) => s.runArchiveBatchRestore);
   const connState = useRemoteStore((s) => s.connState);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
+  // 折叠状态按 host 维度隔离：切 host 先载入新 host 快照，再允许回写。
+  const hostId = useRemoteStore((s) => s.hostId);
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<SessionSummary | null>(null);
@@ -832,8 +821,13 @@ export default function ArchivePage(): JSX.Element {
   });
   const searchHasContent = searchQuery.trim().length > 0;
   const [sortKey, setSortKey] = useState<ArchiveSortKey>(archiveSavedSortKey);
-  const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
+  // 排序/分页/滚动仍只保留 PWA 运行期内存；分组与折叠是设备级 / host 级持久偏好。
+  const [groupByProject, setGroupByProject] = useState<boolean>(() => readMobileArchiveGroupByProject());
+  const loadedHostRef = useRef<string | null>(hostId);
+  const didMountRef = useRef(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() =>
+    readMobileArchiveCollapsed(hostId),
+  );
   const [flatLimit, setFlatLimit] = useState(archiveSavedFlatLimit);
   const [skipGroupAnim, setSkipGroupAnim] = useState(false);
   const skipTimerRef = useRef<number | undefined>(undefined);
@@ -858,20 +852,26 @@ export default function ArchivePage(): JSX.Element {
     archiveSavedFlatLimit = flatLimit;
   }, [sortKey, flatLimit]);
   useEffect(() => {
-    try {
-      localStorage.setItem(GROUP_STORAGE_KEY, groupByProject ? '1' : '0');
-    } catch {
-      /* 隐私模式等静默忽略 */
-    }
+    writeMobileArchiveGroupByProject(groupByProject, { preserveOnFailure: didMountRef.current });
   }, [groupByProject]);
 
+  // host 变更：先读入新 host 的折叠快照再解除持久化闸门，旧 host 内存绝不写进新 host。
   useEffect(() => {
-    try {
-      localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(collapsedGroups));
-    } catch {
-      /* 隐私模式等静默忽略 */
+    if (loadedHostRef.current === hostId) return;
+    loadedHostRef.current = null;
+    setCollapsedGroups(readMobileArchiveCollapsed(hostId));
+  }, [hostId]);
+
+  useEffect(() => {
+    if (loadedHostRef.current === null) {
+      loadedHostRef.current = hostId;
+      // 新 host 的首次恢复写与冷启动同口径：读失败时不把空默认值写成 override。
+      didMountRef.current = false;
+      return;
     }
-  }, [collapsedGroups]);
+    writeMobileArchiveCollapsed(hostId, collapsedGroups, { preserveOnFailure: didMountRef.current });
+    didMountRef.current = true;
+  }, [collapsedGroups, hostId]);
 
   const toggleGroup = (key: string): void => {
     haptics.impact('light');

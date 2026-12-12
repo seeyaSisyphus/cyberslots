@@ -23,6 +23,11 @@ vi.mock('../rpc/client', async (importOriginal) =>
 
 import HomePage from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';
+import { resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
+import {
+  MOBILE_HOME_COLLAPSED_PROJECTS_KEY,
+  MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY,
+} from '@shared/uiPreferences';
 import { useI18nStore } from '../i18n';
 import type { SessionSummary } from '../rpc/protocol';
 
@@ -56,8 +61,10 @@ describe('HomePage 首页置顶栏目展开折叠', () => {
       return {};
     });
     localStorage.clear();
+    resetMobileUiPreferencesForTest();
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
+      hostId: '',
       connState: 'ready',
       sessions: [
         makeSession('s-pinned-1', '置顶会话一', true),
@@ -89,6 +96,7 @@ describe('HomePage 首页置顶栏目展开折叠', () => {
     }
     host.remove();
     localStorage.clear();
+    resetMobileUiPreferencesForTest();
     vi.restoreAllMocks();
   });
 
@@ -160,11 +168,10 @@ describe('HomePage 首页置顶栏目展开折叠', () => {
     const collapsible = parent.querySelector('.collapsible')!;
     expect(collapsible.classList.contains('open')).toBe(false);
 
-    // localStorage 写入了折叠状态
-    const rawStored = localStorage.getItem('cs.mobile.home.collapsedProjects');
+    // 折叠状态写入 host map v1（空 hostId 归 unpaired）
+    const rawStored = localStorage.getItem(MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY);
     expect(rawStored).not.toBeNull();
-    const parsed: Record<string, unknown> = JSON.parse(rawStored!);
-    expect(parsed.__pinned__).toBe(true);
+    expect(JSON.parse(rawStored!)).toEqual({ v: 1, h: { unpaired: { __pinned__: true } } });
 
     // 再次点击展开
     await act(async () => {
@@ -175,12 +182,14 @@ describe('HomePage 首页置顶栏目展开折叠', () => {
     expect(arrowSpan.style.transform).toBe('rotate(90deg)');
     expect(collapsible.classList.contains('open')).toBe(true);
 
-    const reStored: Record<string, unknown> = JSON.parse(localStorage.getItem('cs.mobile.home.collapsedProjects')!);
-    expect(reStored.__pinned__).toBe(false);
+    const reStored = JSON.parse(localStorage.getItem(MOBILE_HOME_COLLAPSED_PROJECTS_V1_KEY)!) as {
+      h: Record<string, Record<string, unknown>>;
+    };
+    expect(reStored.h.unpaired!.__pinned__).toBe(false);
   });
 
-  it('localStorage 预设折叠状态时，初始渲染即为折叠态', async () => {
-    localStorage.setItem('cs.mobile.home.collapsedProjects', JSON.stringify({ __pinned__: true }));
+  it('localStorage 预设旧无 host 折叠状态时回退为当前 host，初始渲染即为折叠态', async () => {
+    localStorage.setItem(MOBILE_HOME_COLLAPSED_PROJECTS_KEY, JSON.stringify({ __pinned__: true }));
 
     await renderHome();
 
@@ -195,5 +204,10 @@ describe('HomePage 首页置顶栏目展开折叠', () => {
     const parent = pinnedBtn.parentElement!;
     const collapsible = parent.querySelector('.collapsible')!;
     expect(collapsible.classList.contains('open')).toBe(false);
+
+    // 旧无 host key 仅作为回退来源，永不被删改（首次写 v1 后旧键冻结）。
+    expect(localStorage.getItem(MOBILE_HOME_COLLAPSED_PROJECTS_KEY)).toBe(
+      JSON.stringify({ __pinned__: true }),
+    );
   });
 });

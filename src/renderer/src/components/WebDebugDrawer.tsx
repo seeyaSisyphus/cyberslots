@@ -14,9 +14,11 @@ import { Ban, Check, ChevronDown, ChevronLeft, ChevronRight, MoreHorizontal, Rot
 
 import type { WebConsoleEntry, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
+import { NET_BUCKETS, type NetBucket } from '@shared/uiPreferences';
 import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
+import { readUiPreference, writeUiPreference } from '../store/uiPreferenceStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -26,13 +28,12 @@ import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
-import { NET_BUCKETS, isCorsPreflight, matchesNetBuckets, netBucketCounts, netBucketOf, netTypeLabel, type NetBucket } from './webDebugNetFilter';
+import { isCorsPreflight, matchesNetBuckets, netBucketCounts, netBucketOf, netTypeLabel } from './webDebugNetFilter';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
 const CONSOLE_CAP = 300;
 const NETWORK_CAP = 1000; // 与主进程 NET_LOG_CAP 同口径（正文另有字节预算兜底）
-/** 调试抽屉高度（localStorage 记忆；顶部边条可拖动调整）。 */
-const DRAWER_H_KEY = 'cs.webDebugDrawerHeight';
+/** 调试抽屉高度记在 UI 偏好中心（顶部边条可拖动调整）。 */
 const DRAWER_H_DEF = 260;
 
 type DbgTab = 'console' | 'network' | 'storage';
@@ -66,23 +67,8 @@ const BUCKET_I18N: Record<NetBucket, 'dbgTypeXhr' | 'dbgTypeDoc' | 'dbgTypeCss' 
   other: 'dbgTypeOther',
 };
 
-/** 网络类型多选记忆（与 cs.webDebugPreserve 同款）。 */
-const TYPES_KEY = 'cs.webDebugTypes';
-/** 「隐藏 CORS 预检」记忆（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
-const HIDE_PREFLIGHT_KEY = 'cs.webDebugHidePreflight';
 /** 抽屉窄态切换阈值：小于该宽度时网络高级过滤收进左锚定「更多」浮层，清空/发送钮同步紧凑化。 */
 const NARROW_ROW_PX = 460;
-
-/** 读出记忆的类型选择：只认已知桶（旧版本残留值 / 手改值都不炸）。 */
-function readNetTypes(): Set<NetBucket> {
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem(TYPES_KEY) ?? '[]');
-    if (!Array.isArray(raw)) return new Set();
-    return new Set(raw.filter((v): v is NetBucket => typeof v === 'string' && (NET_BUCKETS as readonly string[]).includes(v)));
-  } catch {
-    return new Set();
-  }
-}
 
 /**
  * 调试抽屉的方形复选标记：勾选框**恒在文字左侧**，勾选态实色底 + 白勾（Chrome 同款语义）。
@@ -509,11 +495,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [tab, setTab] = useState<DbgTab>('console');
   const [search, setSearch] = useState('');
   const [level, setLevel] = useState<LevelFilter>('all');
-  // 网络类型多选：空集 = 不筛（等价 Chrome 的 All）；localStorage 记忆。
-  const [types, setTypes] = useState<Set<NetBucket>>(readNetTypes);
+  // 网络类型多选：空集 = 不筛（等价 Chrome 的 All）；UI 偏好中心记忆。
+  const [types, setTypes] = useState<Set<NetBucket>>(() => new Set(readUiPreference('webDebugTypes')));
   const [onlyFailed, setOnlyFailed] = useState(false);
   /** 隐藏 CORS 预检（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
-  const [hidePreflight, setHidePreflight] = useState<boolean>(() => localStorage.getItem(HIDE_PREFLIGHT_KEY) === '1');
+  const [hidePreflight, setHidePreflight] = useState<boolean>(() => readUiPreference('webDebugHidePreflight'));
   // 网络开关（仅失败 / 隐藏 CORS 预检）在宽抽屉直接平铺于第二行；窄抽屉收进左锚定「更多」浮层，
   // 避免第二行拥挤折行或挤占列表高度。
   const [moreOpen, setMoreOpen] = useState(false);
@@ -541,11 +527,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [netDetailId, setNetDetailId] = useState<string | null>(null);
   const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response' | 'stream'>('headers');
   // F12 preserve log：默认只保留当前页（主帧导航清空），勾选后保留到 tab 生命周期。
-  const [preserve, setPreserve] = useState<boolean>(() => localStorage.getItem('cs.webDebugPreserve') === '1');
-  // 调试抽屉高度：顶部边条可上下拖动，localStorage 记忆 + 可用高上界夹紧（「所见即所拖」）。
+  const [preserve, setPreserve] = useState<boolean>(() => readUiPreference('webDebugPreserve'));
+  // 调试抽屉高度：顶部边条可上下拖动，偏好中心记忆 + 可用高上界夹紧（「所见即所拖」）。
   const { renderHeight, dragHandleProps } = useResizableDrawerHeight({
     rootRef,
-    storageKey: DRAWER_H_KEY,
+    preferenceId: 'webDebugDrawerHeight',
     defaultHeight: DRAWER_H_DEF,
     minHeight: 180,
     maxHeight: 600,
@@ -611,13 +597,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       const next = new Set(prev);
       if (next.has(b)) next.delete(b);
       else next.add(b);
-      if (next.size) localStorage.setItem(TYPES_KEY, JSON.stringify([...next]));
-      else localStorage.removeItem(TYPES_KEY);
+      writeUiPreference('webDebugTypes', [...next]);
       return next;
     });
   }, []);
   const clearTypes = useCallback((): void => {
-    localStorage.removeItem(TYPES_KEY);
+    writeUiPreference('webDebugTypes', []);
     setTypes(new Set());
   }, []);
 
@@ -712,7 +697,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   );
 
   const togglePreserve = useCallback((next: boolean): void => {
-    localStorage.setItem('cs.webDebugPreserve', next ? '1' : '0');
+    writeUiPreference('webDebugPreserve', next);
     setPreserve(next);
     // 抽屉开着时主进程同步 preserve 状态；关抽屉时 cleanup 不重置该 flag。
     void window.cyberslots.webDebugWatch(sessionId, true, next).catch(() => undefined);
@@ -874,7 +859,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   });
 
   const toggleHidePreflight = useCallback((next: boolean): void => {
-    localStorage.setItem(HIDE_PREFLIGHT_KEY, next ? '1' : '0');
+    writeUiPreference('webDebugHidePreflight', next);
     setHidePreflight(next);
   }, []);
 

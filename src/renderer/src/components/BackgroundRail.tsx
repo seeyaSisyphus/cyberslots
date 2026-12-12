@@ -31,6 +31,7 @@ import {
   selectPrimaryBackgroundItem,
 } from '@shared/backgroundRailView';
 import type { UnifiedMessage } from '@shared/types';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { useXAgentStore } from '../store/xagentStore';
@@ -247,7 +248,9 @@ export function BackgroundRail({
   const dismissBackgroundRail = useChatStore((s) => s.dismissBackgroundRail);
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const isDispatching = useXAgentStore((s) => Boolean(s.dispatching[sessionId]));
-  const [open, setOpen] = useState(false);
+  // 计数兜底没有可展开内容：只压有效展开值，不写用户偏好。
+  const expandable = data.tasks.length > 0;
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'background', canExpand: expandable });
   const [detailId, setDetailId] = useState<string | null>(null);
 
   const activeTasks = data.tasks.filter(isActiveBackgroundItem);
@@ -263,7 +266,6 @@ export function BackgroundRail({
   });
   if (!current && !countsOnly && !hasAskReturn) return null;
 
-  const expandable = data.tasks.length > 0;
   // 展开态下完整列表已在下方展示，主行不再复读单任务标题与单任务事件/耗时（与等待队列同口径）。
   const showHeaderPreview = !(expandable && open);
   const runningCount = countsOnly ? countsTotal : activeTasks.length;
@@ -344,7 +346,7 @@ export function BackgroundRail({
             </button>
           ) : undefined
         }
-        onClick={!expandable ? undefined : () => setOpen((v) => !v)}
+        onClick={!expandable ? undefined : toggle}
         expanded={!expandable ? undefined : open}
         ariaLabel={!expandable ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
         trail={!expandable ? 'none' : 'chevron'}
@@ -359,7 +361,7 @@ export function BackgroundRail({
         dismiss={{ label: t('bgRailDismissHint'), onClick: () => dismissBackgroundRail(sessionId, data.signature) }}
       />
 
-      <CollapsibleGroup expanded={expandable && open}>
+      <CollapsibleGroup expanded={open}>
         <div className="pb-1.5">
           {data.tasks.map((task) => {
             const messageId = resolveLocateMessageId(task);

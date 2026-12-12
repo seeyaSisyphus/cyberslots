@@ -35,6 +35,7 @@ import { raceErrorDismissSignature, type RaceViewModel } from '@shared/raceViewM
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { getChatRaceBridge } from './chatRaceBridge';
+import { captureInteractionRequestTime } from './interactionStateStore';
 import { useTrustStore } from './trustStore';
 
 interface RaceState {
@@ -182,7 +183,8 @@ function applyRaceEnvelope(set: SetFn, envelope: RaceEventEnvelope): void {
 
   // 新角色会话创建时同步会话目录（仅服务 RaceLane 对消息流的直接订阅与会话查找）。
   if (event.type === 'race.role') {
-    void window.cyberslots.sessionList().then((sessions) => getChatRaceBridge().setSessions(sessions));
+    const requestedAt = captureInteractionRequestTime();
+    void window.cyberslots.sessionList().then((sessions) => getChatRaceBridge().setSessions(sessions, requestedAt));
   }
 
   let entered: RaceStage | undefined;

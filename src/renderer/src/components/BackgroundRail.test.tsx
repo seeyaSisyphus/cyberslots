@@ -8,9 +8,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { BackgroundTaskView } from '@shared/backgroundTask';
+import { DESKTOP_INTERACTION_HOST, readRailOpen } from '@shared/interactionState';
 import { spacePx, widthPx } from '../test-utils/spacing';
 import { BackgroundRail, useBackgroundRailData, type BackgroundRailData } from './BackgroundRail';
 import { useChatStore } from '../store/chatStore';
+import { resetInteractionStateForTest, useInteractionStateStore } from '../store/interactionStateStore';
 
 if (typeof window !== 'undefined' && !window.matchMedia) {
   window.matchMedia = (query: string): MediaQueryList =>
@@ -83,6 +85,8 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
   let root: Root;
 
   beforeEach(() => {
+    // 展开偏好按会话持久化在 Zustand，localStorage.clear 清不掉，逐用例显式清账。
+    resetInteractionStateForTest();
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
@@ -332,7 +336,9 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(host.textContent).toContain('(3)');
     // 无明细 → 无展开入口（不伪造一个点了没反应的 chevron）
     expect(host.querySelector('button[aria-label="展开后台任务"]')).toBeNull();
-    // 进行态星芒环绕仍在
+    // 不可展开只压有效值，不写用户偏好
+    expect(readRailOpen(useInteractionStateStore.getState().railSnapshot, DESKTOP_INTERACTION_HOST, SID, 'background')).toBeUndefined();
+    // 进行态星芒环绕仍正常
     expect(host.querySelector('svg.lucide-activity')).not.toBeNull();
   });
 

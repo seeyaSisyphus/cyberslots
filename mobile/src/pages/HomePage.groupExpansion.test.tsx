@@ -16,10 +16,20 @@ vi.mock('../rpc/client', async (importOriginal) =>
 
 import HomePage from './HomePage';
 import { useRemoteStore } from '../store/remoteStore';
+import { readMobileHomeGroupSteps, resetMobileUiPreferencesForTest } from '../store/uiPreferenceStore';
+import { MOBILE_HOME_GROUP_STEPS_KEY, MOBILE_HOME_GROUP_STEPS_V1_KEY } from '@shared/uiPreferences';
 import { useI18nStore } from '../i18n';
 
-const STEPS_KEY = 'cs.mobile.home.groupSteps';
+const STEPS_KEY = MOBILE_HOME_GROUP_STEPS_V1_KEY;
 const now = 1_700_000_000_000;
+
+/** 当前 host map 中某个 host 的阶梯快照（v1 envelope）。 */
+function stepsOf(host = 'unpaired'): Record<string, number> {
+  const envelope = JSON.parse(localStorage.getItem(STEPS_KEY) ?? '{"h":{}}') as {
+    h?: Record<string, Record<string, number>>;
+  };
+  return envelope.h?.[host] ?? {};
+}
 
 function seedSessions(count: number): void {
   useRemoteStore.setState({
@@ -54,7 +64,9 @@ describe('HomePage 大组展开阶段与生命周期记忆', () => {
       disconnect(): void {}
     } as unknown as typeof ResizeObserver;
     localStorage.clear();
+    resetMobileUiPreferencesForTest();
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ hostId: '' });
     container = document.createElement('div');
     document.body.appendChild(container);
   });
@@ -62,6 +74,7 @@ describe('HomePage 大组展开阶段与生命周期记忆', () => {
   afterEach(() => {
     container.remove();
     localStorage.clear();
+    resetMobileUiPreferencesForTest();
     vi.restoreAllMocks();
   });
 
@@ -98,7 +111,7 @@ describe('HomePage 大组展开阶段与生命周期记忆', () => {
     });
     expect(visibleCount()).toBe(17);
     expect(findButton('展开 15 条（剩余 23 条）')).not.toBeNull();
-    expect(Object.values(JSON.parse(localStorage.getItem(STEPS_KEY) ?? '{}'))).toEqual([1]);
+    expect(Object.values(stepsOf())).toEqual([1]);
 
     // 3. 点第 2 次：+15 → 32 条；最后一跳才改「展开剩余」口径
     await act(async () => {
@@ -132,7 +145,7 @@ describe('HomePage 大组展开阶段与生命周期记忆', () => {
       collapse!.click();
     });
     expect(visibleCount()).toBe(7);
-    expect(Object.values(JSON.parse(localStorage.getItem(STEPS_KEY) ?? '{}'))).toContain(0);
+    expect(Object.values(stepsOf())).toContain(0);
 
     await act(async () => {
       root2.unmount();
@@ -196,5 +209,89 @@ describe('HomePage 大组展开阶段与生命周期记忆', () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it('host 切换：先载入新 host 的阶梯快照，旧 host 内存绝不写进新 host', async () => {
+    seedSessions(40);
+    useRemoteStore.setState({ hostId: 'host-a' });
+    // host-b 已有「阶段 2=32 条」；旧无 host key 一并预置，验证新 key 存在时不回退。
+    localStorage.setItem(
+      STEPS_KEY,
+      JSON.stringify({ v: 1, h: { 'host-b': { '/proj': 2 } } }),
+    );
+    localStorage.setItem(MOBILE_HOME_GROUP_STEPS_KEY, JSON.stringify({ '/proj': 1 }));
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+    await settle();
+    expect(visibleCount()).toBe(7);
+    expect(stepsOf('host-a')).toEqual({});
+
+    // host-a 展开一档
+    await act(async () => {
+      findButton('展开 10 条（剩余 33 条）')!.click();
+    });
+    expect(visibleCount()).toBe(17);
+    expect(stepsOf('host-a')).toEqual({ '/proj': 1 });
+
+    // 切到 host-b：立即呈现其 32 条快照，且 host-a 的 1 阶段不得被写进 host-b
+    await act(async () => {
+      useRemoteStore.setState({ hostId: 'host-b' });
+    });
+    await settle();
+    expect(visibleCount()).toBe(32);
+    expect(stepsOf('host-b')).toEqual({ '/proj': 2 });
+    expect(stepsOf('host-a')).toEqual({ '/proj': 1 });
+
+    // 切回 host-a：恢复 17 条
+    await act(async () => {
+      useRemoteStore.setState({ hostId: 'host-a' });
+    });
+    await settle();
+    expect(visibleCount()).toBe(17);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('热切 host 时读失败：新 host 首次恢复写不写空 override，恢复后可读回原快照', async () => {
+    seedSessions(40);
+    useRemoteStore.setState({ hostId: 'host-a' });
+    localStorage.setItem(STEPS_KEY, JSON.stringify({ v: 1, h: { 'host-b': { '/proj': 2 } } }));
+    let root = createRoot(container);
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+    await settle();
+    await act(async () => {
+      findButton('展开 10 条（剩余 33 条）')!.click();
+    });
+    expect(stepsOf('host-a')).toEqual({ '/proj': 1 });
+
+    let blocked = true;
+    const originalGetItem = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation((key: string) => {
+      if (blocked) throw new Error('read blocked');
+      return originalGetItem.call(localStorage, key);
+    });
+    await act(async () => {
+      useRemoteStore.setState({ hostId: 'host-b' });
+    });
+    await settle();
+    blocked = false;
+
+    expect(readMobileHomeGroupSteps('host-b')).toEqual({ '/proj': 2 });
+    expect(stepsOf('host-a')).toEqual({ '/proj': 1 });
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+    await settle();
+    expect(visibleCount()).toBe(32);
+    await act(async () => root.unmount());
   });
 });

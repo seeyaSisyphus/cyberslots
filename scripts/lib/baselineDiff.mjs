@@ -30,6 +30,7 @@ const SCHEMAS = {
   'scripts/oxlint-baseline.json': 'violations-counted',
   'scripts/perf-hygiene-baseline.json': 'perf-hygiene',
   'scripts/perf-hygiene-exemptions.json': 'perf-hygiene-exemptions',
+  'scripts/interaction-state-baseline.json': 'interaction-state',
   'scripts/perf-envelope-baseline.json': 'perf-envelope',
   'scripts/repo-pii-baseline.json': 'pii-entries',
   'scripts/rpc-wire-baseline.json': 'rpc-wire',
@@ -164,6 +165,9 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
       break;
     case 'unbound-list':
       p.push(...added(beforeObj.unbound, afterObj.unbound).map((v) => `unbound 新增：${v}`));
+      break;
+    case 'interaction-state':
+      p.push(...added(beforeObj.legacy, afterObj.legacy).map((v) => `UI 偏好遗留 key 新增：${v}`));
       break;
     case 'fixture-base':
       if (!afterObj.base) p.push('fixture base 被清空');
@@ -314,6 +318,13 @@ export function validateBaselineDocument(relPath, obj) {
   if (schema === 'fixture-base') {
     if (!/^[0-9a-f]{40}$/u.test(obj.base ?? '')) p.push(`${relPath}: base 必须是 40 位十六进制 SHA`);
     if (!nonEmptyReason(obj)) p.push(`${relPath}: reason 为空`);
+  }
+  if (schema === 'interaction-state') {
+    requireArray('legacy');
+    if (obj.version !== 1) p.push(`${relPath}: version 必须为 1`);
+    for (const key of obj.legacy ?? []) {
+      if (typeof key !== 'string' || !key.startsWith('cs.')) p.push(`${relPath}: legacy 条目必须是以 cs. 开头的字符串`);
+    }
   }
   return p;
 }

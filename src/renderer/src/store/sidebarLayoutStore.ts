@@ -16,16 +16,17 @@
  *
  * 宽度契约（最终方案步骤 5）：
  *   · 默认 256px，钳制区间 [224, min(420, 窗口宽 - 520)]；
- *   · localStorage 键 `cs.sidebarWidth` 持久化，非法值回落默认；
+ *   · UI 偏好中心键 `cs.sidebarWidth` 持久化，非法值回落默认；
  *   · 原生 WebContentsView bounds、浮层 airspace 锚点与 RightDock 放大宽度都订阅它。
  * 可见性态一律**纯内存**（与折叠前的本地 state 一致，不落盘）。
  */
 
 import { create } from 'zustand';
 
-const SIDEBAR_WIDTH_KEY = 'cs.sidebarWidth';
-/** 侧栏宽度默认值（双击拖拽条复位目标）。 */
-export const SIDEBAR_WIDTH_DEFAULT = 256;
+import { SIDEBAR_WIDTH_DEFAULT } from '@shared/uiPreferences';
+import { readUiPreference, writeUiPreference } from './uiPreferenceStore';
+
+export { SIDEBAR_WIDTH_DEFAULT };
 /** 侧栏宽度钳制单一真源（拖拽 / 双击复位 / 持久化读取同源）：
  *  下限 224px；上限 min(420, 窗口宽 - 520) —— 给中间对话区留够保底宽度。 */
 export const clampSidebarWidth = (w: number): number => {
@@ -34,18 +35,8 @@ export const clampSidebarWidth = (w: number): number => {
   return Math.round(Math.max(224, Math.min(n, max)));
 };
 
-function readSidebarWidth(): number {
-  try {
-    const raw = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
-    if (!Number.isFinite(raw) || raw <= 0) return SIDEBAR_WIDTH_DEFAULT;
-    return clampSidebarWidth(raw);
-  } catch {
-    return SIDEBAR_WIDTH_DEFAULT;
-  }
-}
-
 interface SidebarLayoutState {
-  /** 侧栏展开宽度（px，224~420 随窗口宽夹紧；localStorage 键 cs.sidebarWidth 持久化）。 */
+  /** 侧栏展开宽度（px，224~420 随窗口宽夹紧；偏好中心键 cs.sidebarWidth 持久化）。 */
   sidebarWidth: number;
   /** 设置侧栏宽度（persist=false 供拖拽逐帧跟手，松手时再落盘）。 */
   setSidebarWidth: (width: number, opts?: { persist?: boolean }) => void;
@@ -68,7 +59,7 @@ interface SidebarLayoutState {
 }
 
 export const useSidebarLayoutStore = create<SidebarLayoutState>((set, get) => ({
-  sidebarWidth: readSidebarWidth(),
+  sidebarWidth: clampSidebarWidth(readUiPreference('sidebarWidth')),
   sidebarRenameRequest: null,
   pinnedCollapsed: false,
   chatsCollapsed: false,
@@ -77,15 +68,9 @@ export const useSidebarLayoutStore = create<SidebarLayoutState>((set, get) => ({
 
   setSidebarWidth(width, opts) {
     const next = clampSidebarWidth(width);
-    // 拖拽逐帧只改内存（persist:false），松手/双击时才写 localStorage —— 避免
+    // 拖拽逐帧只改内存（persist:false），松手/双击时才写偏好中心 —— 避免
     // 每帧同步 IO 抖动。持久化失败不影响本次运行内的宽度。
-    if (opts?.persist !== false) {
-      try {
-        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next));
-      } catch {
-        /* 存储不可用时静默降级 */
-      }
-    }
+    if (opts?.persist !== false) writeUiPreference('sidebarWidth', next);
     if (get().sidebarWidth !== next) set({ sidebarWidth: next });
   },
 

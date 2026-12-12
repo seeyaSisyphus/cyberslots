@@ -60,6 +60,7 @@ import type { RemoteTowerInboxView, RemoteTowerSnapshot } from '../rpc/protocol'
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useRailDismiss } from '../hooks/useRailDismiss';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -128,7 +129,6 @@ export function TowerPill({
   const t = useT();
   const dismissed = useRemoteStore((s) => s.towerDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissTower);
-  const [open, setOpen] = useState(false);
   // 收尾二次确认开关 与 成员死亡解释目标。**必须在 early return 之前**
   // （hook 无条件顶层执行，hooks-guard 硬拦）。
   const [confirmTeardown, setConfirmTeardown] = useState(false);
@@ -154,6 +154,8 @@ export function TowerPill({
     onCommit: (committedKey) => dismiss(sessionId, committedKey),
     onUndo: () => dismiss(sessionId, ''),
   });
+  // 展开态是用户交互偏好（默认收起），按 session 持久化；离场只是临时抑制，不写偏好。
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'tower', suppressed: dismissing });
 
   if (!view) return null;
   if (dismissed === signature) return null;
@@ -218,7 +220,7 @@ export function TowerPill({
           expanded={open}
           onClick={() => {
             haptics.impact('light');
-            setOpen((v) => !v);
+            toggle();
           }}
         />
         <div className={`collapsible ${open ? 'open' : ''}`}>

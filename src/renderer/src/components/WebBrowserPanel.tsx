@@ -39,6 +39,7 @@ import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
 import OnboardingTipBanner, { useDismissibleFlag } from './onboarding/OnboardingTipBanner';
 import { useChatStore } from '../store/chatStore';
+import { readUiPreference, writeUiPreference } from '../store/uiPreferenceStore';
 import { showToast } from '../store/toastStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useAirspaceHidden, useAirspaceLayer, useAirspaceStore } from '../store/airspaceStore';
@@ -211,20 +212,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
   useEscClose(menuOpen, () => setMenuOpen(false));
   const moreBtnRef = useRef<HTMLButtonElement>(null);
-  const [showBookmarks, setShowBookmarks] = useState<boolean>(() => {
-    try {
-      const v = localStorage.getItem('cs.webShowBookmarks');
-      return v === null ? true : v === '1';
-    } catch {
-      return true;
-    }
-  });
+  const [showBookmarks, setShowBookmarks] = useState<boolean>(() => readUiPreference('webShowBookmarks'));
   const toggleShowBookmarks = useCallback(() => {
     setShowBookmarks((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem('cs.webShowBookmarks', next ? '1' : '0');
-      } catch {}
+      writeUiPreference('webShowBookmarks', next);
       return next;
     });
   }, []);
@@ -279,7 +271,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   // 抽屉关闭时也把 preserve-log 偏好同步给主进程（主帧导航按它决定是否清缓冲）。
   useEffect(() => {
     if (drawerOpen || !hasView) return;
-    const keep = localStorage.getItem('cs.webDebugPreserve') === '1';
+    const keep = readUiPreference('webDebugPreserve');
     void window.cyberslots.webDebugWatch(sessionId, false, keep).catch(() => undefined);
   }, [sessionId, hasView, drawerOpen, activeTabId]);
   // console + 网络错误合计（任一 > 0 即可一键反馈给 agent）。

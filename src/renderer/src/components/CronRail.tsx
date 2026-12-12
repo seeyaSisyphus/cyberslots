@@ -15,6 +15,7 @@ import { useMemo, useState } from 'react';
 import { CalendarClock } from 'lucide-react';
 
 import type { CronRailDecision, CronTask } from '@shared/types';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
@@ -50,7 +51,7 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
   const view = useCronRailState(sessionId);
   const target = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const source = useChatStore((s) => s.sessions.find((m) => m.id === view?.from));
-  const [open, setOpen] = useState(false);
+  const { open, toggle } = useRailExpanded({ sessionId, railId: 'cron' });
   const [busy, setBusy] = useState<CronRailDecision | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -93,11 +94,11 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
         iconTone="text-accent"
         title={t('cronRailTitle', { n: view.tasks.length })}
         summary={view.tasks.map((x) => x.name).join(' · ')}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         expanded={open}
         actions={
           <button
-            onClick={() => setOpen((v) => !v)}
+            onClick={toggle}
             className="rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
           >
             {open ? t('cronRailCollapse') : t('cronRailAct')}

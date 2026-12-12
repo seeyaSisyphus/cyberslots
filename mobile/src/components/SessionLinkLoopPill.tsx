@@ -5,12 +5,12 @@
  * `RailShell` 单向顶线 + `RailHeaderRow` + `RAIL_PRESS`（无 `active:bg-*`/`hover:bg-*`）。
  */
 
-import { useState } from 'react';
 import { Link2, ShieldAlert, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useRemoteStore } from '../store/remoteStore';
+import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useMobileSessionLinkStore } from '../store/sessionLinkStore';
 import { RAIL_PRESS, RailHeaderRow, RailRow, RailShell } from './RailRow';
 
@@ -35,7 +35,8 @@ export function SessionLinkLoopPill({
   separator?: boolean;
 }): JSX.Element | null {
   const t = useT();
-  const [expanded, setExpanded] = useState(false);
+  // 展开态是用户交互偏好（默认收起），按 session 持久化。
+  const { open: expanded, toggle } = useRailExpanded({ sessionId, railId: 'sessionLink' });
 
   const records = useMobileSessionLinkStore((s) => s.records);
   const alerts = useMobileSessionLinkStore((s) => s.alerts);
@@ -66,7 +67,7 @@ export function SessionLinkLoopPill({
         expanded={expanded}
         onClick={() => {
           haptics.impact('light');
-          setExpanded((v) => !v);
+          toggle();
         }}
         actions={
           hasAlerts ? (

@@ -50,7 +50,7 @@ import {
   triggerFoldResyncIfNeeded,
 } from './pendingMessages';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
-import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
+import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
@@ -743,6 +743,7 @@ function flushGapRecovery(cursorKey: string): void {
     invalidateLiveTailIfActive(sessionId);
   }
   if (typeof window !== 'undefined' && typeof window.cyberslots?.sessionList === 'function') {
+    const requestedAt = captureInteractionRequestTime();
     void window.cyberslots
       .sessionList()
       .then((list) => {
@@ -761,7 +762,7 @@ function flushGapRecovery(cursorKey: string): void {
           reconciledIds = next.map((m) => m.id);
           return { sessions: next };
         });
-        if (reconciledIds) reconcileRightDockSessionWidths(reconciledIds);
+        if (reconciledIds) reconcileInteractionSessions(reconciledIds, requestedAt);
         const fresh = list.find((m) => m.id === sessionId);
         if (fresh) {
           host.mutateUi(set, sessionId, (ui) => ({
