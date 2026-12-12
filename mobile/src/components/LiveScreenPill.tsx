@@ -2,17 +2,17 @@
  * LiveScreenPill — 输入框上方 rails 行条：browser/computer 工具活动（acting）时浮现，
  * 整行点按打开实时画面观测层。数据源 = store.toolActivity（session.toolActivity 推送，
  * 桌面按会话过滤投影）。acting 是秒级瞬逝信号，父级经 useLinger 驻留挂载：结束后
- * 行条转为「操作了浏览器/电脑」定格态（BrandSpinner 定格）继续可点，倒计时结束才
- * 卸载；常驻入口另在标题 ⋯ 菜单「画面观测」。
+ * 行条转为「操作了浏览器/电脑」定格态继续可点，倒计时结束才卸载；常驻入口另在标题
+ * ⋯ 菜单「画面观测」。
  *
- * 样式遵循 rails 行条范式（GoalStatusPill 同款）：20px 定宽图标槽 + gap-1.5，
- * acting = BrandSpinner（会话状态图标统一映射：执行中一律 Lv1）。
+ * 样式遵循 rails 行条范式（GoalStatusPill 同款）：20px 定宽图标槽只放类别图标
+ * （Globe / Monitor），进行态与定格态一律不挂 BrandSpinner（契约 49：行条不做动态
+ * 光污染）；状态由标题文案「正在操作 × / 操作了 ×」承载。
  */
 import { Globe, Monitor } from 'lucide-react';
 
 import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteToolActivity } from '../rpc/protocol';
-import { BrandSpinner } from './BrandSpinner';
 import { RailHeaderRow, RailShell } from './RailRow';
 import { haptics } from '../services/haptics';
 import { useT } from '../i18n';
@@ -62,13 +62,7 @@ export function LiveScreenPill({
             <Monitor size={12} style={{ color: 'var(--accent)' }} />
           )
         }
-        title={
-          <>
-            <BrandSpinner size={11} color={acting ? 'var(--accent)' : 'var(--ink-faint)'} spinning={acting} />
-            <span>{label}</span>
-          </>
-        }
-        titleClassName="flex shrink-0 items-center gap-1.5"
+        title={<span>{label}</span>}
         summary={
           pick.summary ? <span style={{ color: 'var(--ink-soft)' }}>{pick.summary}</span> : undefined
         }

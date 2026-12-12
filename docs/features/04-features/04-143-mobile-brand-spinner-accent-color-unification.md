@@ -48,6 +48,7 @@
 将所有顶栏交互行条、状态指示胶囊与功能浮层中的运行中动画全部收拢到品牌主体色 `var(--accent)`：
 - **画面观测行条与浮层（`LiveScreenPill.tsx` / `LiveTicker.tsx` / `LiveScreenOverlay.tsx`）**：
   - 观测行条 acting 动效与浮层最新工具运行中状态星芒统一注入 `color="var(--accent)"`；
+  - **2026-12-12 更新**：`LiveScreenPill` 标题前的星芒已移除（行条左槽只留类别图标，状态由「正在操作 × / 操作了 ×」文案承载），本条配色约束对其不再适用，详见 [04-123](04-123-mobile-remote-live-screen-and-binary-screencast.md) §9；
   - 画面观测全屏浮层中的审批等待指示行 `BrandSpinner` 显式指定 `color="var(--accent)"`。
 - **定时任务行条（`CronRail.tsx`）**：
   - 定时任务后台执行在途指示三星统一采用 `color="var(--accent)"`。

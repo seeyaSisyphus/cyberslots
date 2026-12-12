@@ -287,4 +287,12 @@ export interface RemoteScreencastInputParams {
 
 ---
 
+## 9. 2026-12-12 收口：观测行条标题前 loading 星芒移除 —— 左槽只留类别图标，状态交给文案
+
+- **判据：视觉规范收口（行条规范与实现不一致，按判据归功能设计遗漏收口）** —— 契约 49 要求移动端输入框上方行条左槽只放 20px 类别图标、进行态不叠动态装饰，以文字作为唯一定态心跳；`LiveScreenPill` 却沿用「进行态一律 BrandSpinner（Lv1）」的会话状态映射，在标题前额外挂了一颗 11px 星芒，驻留定格态还以 `--ink-faint` 停转留在「操作了电脑」前 —— 静止三星没有任何状态信息，只会被读成卡住的 loading。用户附手机端实拍截图问「桌面控制 rail 不需要左边那个 loading 图标吧？」，核对后确认属规范与实现不一致。
+- **实现（`mobile/src/components/LiveScreenPill.tsx`）** —— 删除标题前 `<BrandSpinner size={11} spinning={acting}>` 与 `BrandSpinner` import；`title` 收敛为 `<span>{label}</span>`，去掉只为星芒服务的 `titleClassName="flex shrink-0 items-center gap-1.5"`（回落行壳默认 `shrink-0`，首字仍与图标槽同轴）；左缘 20px 槽保持 `Globe` / `Monitor` 类别图标，`Watch ›` 尾标、整行点按打开 `LiveScreenOverlay`、acting 驻留与文案切换（「正在操作 × / 操作了 ×」）全部不变；头部注释同步去掉「BrandSpinner 定格 / acting = BrandSpinner」描述。
+- **验证** —— 定向 `npx vitest run mobile/src/components/LiveScreenPill.test.tsx mobile/src/pages/SessionPage.livePill.test.tsx` **2 文件 / 9 例全绿**（现有用例未断言星芒，行为锁定不变）；`npm run typecheck:mobile` exit 0、`npx oxlint mobile/src/components/LiveScreenPill.tsx` 0 告警、`scope:check` 通过。按契约 417 **未跑全量**，真机**待用户实测**：进行中与结束后驻留的行条标题前均无星芒，`Watch ›` 仍可点开实时画面。
+
+---
+
 > [← 返回功能索引](../index.md)

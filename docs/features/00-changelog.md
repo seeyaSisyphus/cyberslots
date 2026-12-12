@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-12-12 追加（移动端画面观测行条去掉标题前 loading 星芒 —— 左缘只留类别图标 · 状态由文案承载，详见 [index.md](index.md) 同日条目与 [04-features/04-123-mobile-remote-live-screen-and-binary-screencast.md](04-features/04-123-mobile-remote-live-screen-and-binary-screencast.md) 末节）**：用户附手机端实拍截图问「桌面控制 rail 不需要左边那个 loading 图标吧？」—— 截图正是驻留定格态：「操作了电脑」前挂着一颗 `spinning={false}` 的淡色三星，静止不动却占着 loading 的形，读起来像卡住的转圈。
+> - **① 判据：视觉规范收口（行条规范与实现不一致，按判据归功能设计遗漏收口）** —— 契约 49 要求移动端输入框上方行条左槽只放 20px 类别图标、进行态不叠动态装饰，以文字作为唯一定态心跳；`LiveScreenPill` 沿用「进行态一律 BrandSpinner（Lv1）」的会话状态映射，在标题前额外挂 11px 星芒，定格态还以 `--ink-faint` 停转留在「操作了电脑」前 —— 状态已由「正在操作 × / 操作了 ×」文案区分，星芒零增量信息。
+> - **② 落地（`mobile/src/components/LiveScreenPill.tsx`）** —— 删除标题前 `BrandSpinner` 与 import，`title` 收敛为 `<span>{label}</span>`、去掉只为星芒服务的 `titleClassName`（回落行壳默认 `shrink-0`，首字与图标槽同轴）；左缘 20px 槽保持 `Globe` / `Monitor`，`Watch ›` 尾标、整行点按打开观测层与驻留逻辑均不变；头部注释同步。
+> - **③ 验证与待实测** —— 定向 `npx vitest run mobile/src/components/LiveScreenPill.test.tsx mobile/src/pages/SessionPage.livePill.test.tsx` **2 文件 / 9 例全绿**（用例未断言星芒，无需改测试）；`npm run typecheck:mobile` exit 0、`npx oxlint` 0 告警、`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：电脑控制进行中与结束后驻留的行条标题前均无星芒，`Watch ›` 仍可点开实时画面。
+> - **④ 行为口诀** —— **「行条左槽只认类别图标 —— 正在跑还是刚跑完，交给文案说，别拿一坨停住的星芒冒充 loading」**。
+>
+> 最后更新：2026-12-12（**移动端画面观测行条去掉标题前 loading 星芒** —— 判据属视觉规范收口（契约 49 要求行条只留类别图标、以文字为定态心跳，`LiveScreenPill` 却在标题前额外挂 BrandSpinner，定格态留下停转淡星零信息量）。删除该星芒与 import，`title` 收敛为纯文案、左槽保留 Globe/Monitor，`Watch ›` 与点按开观测层不变。定向 2 文件 9 例全绿、`typecheck:mobile` exit 0、`oxlint` 0 告警、`scope:check` 通过，按契约 417 未跑全量，真机**待用户实测**）
+
 > 🆕 **2026-12-11 追加（总控台实况卡滚到顶部自动续加载更早轮次 —— 卡内原地向上翻，不再逼人放大看 · 前插锚点零跳变 · 双通道增量扩轮，详见 [index.md](index.md) 同日条目与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 末节 · 新增契约 802）**：用户附实拍截图报「第一卡里面还有更早 97 轮，放大查看 —— 这个是总控台卡片自己的功能？正常对话加载没有这个逻辑啊，而且这个也不对，我总控台的意义就是一眼看全部，你非要我放大干嘛？」，并要求「滚到卡片顶部自动续加载」。
 > - **① 判据：功能设计遗漏** —— 实况卡是 `h-[400px]` 定高、自带滚动容器的卡片，却只规划了「固定最近 2 轮 + 想看更早必须点开 Quick Zoom 放大弹窗」一种阅读形态；顶部提示把「点击放大查看全部」写死成唯一出口，漏了「人就停在实况卡上往上翻」这条最基本的路径。
 > - **② 卡内向上分页（`src/renderer/src/components/mission/SessionStreamBody.tsx`）** —— 新增 `onLoadEarlier` / `loadingEarlier` / `earlierError`：距顶 80–160px（`clientHeight × 0.35` 夹紧）或滚轮触顶（`scrollTop <= 2`）即续加载；短卡（无内部滚动条）只有最近可滚祖先已贴顶（`scrollTop <= 1`）才响应，避免扫过卡片劫持外层看板滚动；顶部胶囊三态（可加载 / `正在加载更早对话…` / `加载更早对话失败 · 点击重试`，失败按 900ms→8s 退避且保留正文）；`useStickToBottom` 的 `resetKey` 由 `${sessionId}:${maxTurns}` 收敛为 `sessionId`，扩轮不再被当成切会话复位到底部；`⤢` 放大钮保留为可选入口。
