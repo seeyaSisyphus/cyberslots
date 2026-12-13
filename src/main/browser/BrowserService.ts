@@ -401,6 +401,7 @@ export class BrowserService {
       acting: this.acting,
       pendingApprovals: this.broker.pendingSnapshot(),
       actions,
+      sessionInfo: this.sessionInfo,
     });
   }
 
@@ -440,6 +441,7 @@ export class BrowserService {
       this.ledger,
       sessionId,
       expectedPageId,
+      this.sessionInfo?.(sessionId)?.hostSessionId,
     );
   }
 

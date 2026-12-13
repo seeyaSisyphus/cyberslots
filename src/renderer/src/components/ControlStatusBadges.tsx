@@ -385,7 +385,11 @@ export function ControlStatusBadges(): JSX.Element {
   const browserSignal = deriveBrowserBadgeSignal(browser);
 
   const now = Date.now();
-  const ownerName = resolveSessionDisplayName(sessions, computer.ownerSessionId);
+  const ownerNavSessionId = computer.ownerHostSessionId || computer.ownerSessionId;
+  const ownerName = resolveSessionDisplayName(sessions, computer.ownerSessionId, {
+    hostSessionId: computer.ownerHostSessionId,
+    hostLabel: computer.ownerHostLabel,
+  });
   const ownerMinsLeft =
     typeof computer.ownerExpiresAt === 'number' ? Math.ceil((computer.ownerExpiresAt - now) / 60_000) : undefined;
   const showOwnerNote = Boolean(ownerName) && isOwnerLeaseActive(computer.ownerSessionId, computer.ownerExpiresAt, now);
@@ -484,9 +488,9 @@ export function ControlStatusBadges(): JSX.Element {
     error: computer.error,
     remoteObservers: computerObservers,
     modeLabel: computerUseMode === 'background' ? t('controlModeBackground') : t('controlModeForeground'),
-    sessionId: showOwnerNote ? computer.ownerSessionId : undefined,
+    sessionId: showOwnerNote ? ownerNavSessionId : undefined,
     sessionNote: computerSessionNote,
-    sessionClickable: Boolean(showOwnerNote && computer.ownerSessionId && computer.ownerSessionId !== activeSessionId),
+    sessionClickable: Boolean(showOwnerNote && ownerNavSessionId && ownerNavSessionId !== activeSessionId),
     startLabel: t('computerStart'),
     onStart: () => runEnsureAction(() => window.cyberslots.computerEnsure(), computerTitle, t),
     onStop: () => runStopAction(() => window.cyberslots.computerStop(), computerTitle, t),

@@ -525,4 +525,69 @@ describe('SessionEventRouter error isolation', () => {
     router.onEngineEvent('s1', { type: 'turn.ended', turnId: 5, stopReason: 'cancelled', userStopped: true });
     expect(mcpTurnEnded).toHaveBeenCalledTimes(2);
   });
+
+  it('emitExternalEnvelope 在折叠与 IPC 下发之后通知 router.subscribe 订阅者（browser:* / computer:* 审批中继链路）', () => {
+    let storeMsgs: UnifiedMessage[] = [];
+    const subEvents: Array<{ type: string; requestId?: string; rawSentCountAtFire: number; foldedBeforeNotify: boolean }> = [];
+    const { router, rawSent } = makeRouterHarness({
+      questionNotify: true,
+      getMessages: () => storeMsgs,
+      fold: (_sid, ev, ctx) => {
+        const next = foldMessages(storeMsgs, ev, ctx);
+        const ops = diffMessages(storeMsgs, next);
+        storeMsgs = next;
+        return ops;
+      },
+    });
+
+    router.subscribe('s1', (ev) => {
+      subEvents.push({
+        type: ev.type,
+        requestId: 'requestId' in ev ? ev.requestId : undefined,
+        rawSentCountAtFire: rawSent.length,
+        foldedBeforeNotify: storeMsgs.some((m) => m.kind === 'permission' && m.requestId === 'browser:req-sub-1'),
+      });
+    });
+
+    router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 1000,
+      lane: 'tool-approval',
+      event: {
+        type: 'permission.request',
+        turnId: 0,
+        requestId: 'browser:req-sub-1',
+        isQuestion: false,
+        origin: 'browser',
+        title: '[Browser] click uid=7',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    });
+
+    router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 2000,
+      lane: 'tool-approval',
+      event: {
+        type: 'permission.resolved',
+        requestId: 'browser:req-sub-1',
+        optionId: 'allow',
+      },
+    });
+
+    expect(subEvents).toEqual([
+      {
+        type: 'permission.request',
+        requestId: 'browser:req-sub-1',
+        rawSentCountAtFire: 1,
+        foldedBeforeNotify: true,
+      },
+      {
+        type: 'permission.resolved',
+        requestId: 'browser:req-sub-1',
+        rawSentCountAtFire: 2,
+        foldedBeforeNotify: true,
+      },
+    ]);
+  });
 });

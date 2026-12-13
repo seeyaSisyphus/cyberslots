@@ -562,6 +562,110 @@ describe('XAgentService', () => {
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
   });
 
+  it('relays browser:* and computer:* approvals with session persistence, forwards allow_session, and reconciles child resolution', async () => {
+    harness.addParent('p-bc', 'codex', 'default');
+    const spawned = parseResult(
+      await service.handleToolCall('p-bc', 'agent_spawn', {
+        engine: 'claude',
+        role: 'reviewer',
+        prompt: 'check web and desktop',
+      }),
+    );
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(taskId)!.childSessionId!;
+
+    // 1) Child emits browser:* permission.request -> relayed to parent preserving origin/browserAction and persistence:'session'
+    harness.emit(childId, {
+      type: 'permission.request',
+      turnId: 0,
+      isQuestion: false,
+      requestId: 'browser:req-b1',
+      origin: 'browser',
+      browserAction: {
+        tool: 'click',
+        tier: 'write',
+        summary: 'click uid=7',
+        selector: '#submit',
+      },
+      title: '[Browser] click uid=7',
+      body: 'Write action',
+      options: [
+        { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_session', name: 'Allow this domain for session', kind: 'allow_always' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+
+    const bCompositeId = `xagent:${taskId}:browser:req-b1`;
+    expect(store.get(taskId)!.status).toBe('awaiting_approval');
+    expect(harness.hostEvents.get('p-bc')!).toContainEqual(
+      expect.objectContaining({
+        type: 'permission.request',
+        requestId: bCompositeId,
+        origin: 'browser',
+        persistence: 'session',
+        browserAction: expect.objectContaining({ tool: 'click', summary: 'click uid=7' }),
+      }),
+    );
+
+    expect(service.answerPermission(bCompositeId, 'allow_session')).toBe(true);
+    expect(harness.permissionAnswers).toEqual([
+      { sessionId: childId, requestId: 'browser:req-b1', optionId: 'allow_session' },
+    ]);
+    expect(store.get(taskId)!.status).toBe('running');
+
+    // 2) Child emits computer:* permission.request, then child-side ApprovalBroker times out -> child emits permission.resolved
+    harness.emit(childId, {
+      type: 'permission.request',
+      turnId: 0,
+      isQuestion: false,
+      requestId: 'computer:req-c1',
+      origin: 'computer',
+      computerAction: {
+        tool: 'click',
+        tier: 'write',
+        summary: 'click (10,20)',
+        x: 10,
+        y: 20,
+      },
+      title: '[Desktop] click (10,20)',
+      body: 'Write action',
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'allow_session', name: 'Allow for session', kind: 'allow_always' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+
+    const cCompositeId = `xagent:${taskId}:computer:req-c1`;
+    expect(store.get(taskId)!.status).toBe('awaiting_approval');
+    expect(harness.hostEvents.get('p-bc')!).toContainEqual(
+      expect.objectContaining({
+        type: 'permission.request',
+        requestId: cCompositeId,
+        origin: 'computer',
+        persistence: 'session',
+        computerAction: expect.objectContaining({ tool: 'click', summary: 'click (10,20)' }),
+      }),
+    );
+
+    harness.emit(childId, {
+      type: 'permission.resolved',
+      requestId: 'computer:req-c1',
+    });
+    expect(harness.hostEvents.get('p-bc')!).toContainEqual({
+      type: 'permission.resolved',
+      requestId: cCompositeId,
+    });
+    expect(store.get(taskId)!.status).toBe('running');
+    expect(store.get(taskId)!.pendingApproval).toBeUndefined();
+
+    await service.cancelTaskFromUi(taskId, 'p-bc');
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
   it('rejects nested spawns (depth >= 1) and hides MCP provider on derived/unsupported sessions (I4)', async () => {
     const derived = harness.addParent('child-caller', 'claude', 'default', 'xagent');
     const res = await service.handleToolCall('child-caller', 'agent_spawn', { prompt: 'sub' });

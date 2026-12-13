@@ -87,6 +87,7 @@ export class ApprovalRelay {
       ...event,
       requestId: compositeId,
       title,
+      persistence: 'session',
     });
     if (!injected && this.sessions.hasSession(task.parentSessionId)) {
       xlog('warn', 'approval.relay_inject_failed', {

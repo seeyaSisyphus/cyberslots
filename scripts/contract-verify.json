@@ -5047,6 +5047,27 @@
         "src/main/config/settings.ts",
         "src/renderer/src/i18nLang.ts"
       ]
+    },
+    "806": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionEventRouter.errorIsolation.test.ts",
+        "src/main/webbrowser/webAgentBridgeHost.test.ts",
+        "src/main/browser/browserActivityProjection.test.ts",
+        "src/renderer/src/components/ControlStatusBadges.test.tsx"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionEventRouter.ts",
+        "src/main/engine/session/sessionNotifier.ts",
+        "src/main/xagent/ApprovalRelay.ts",
+        "src/main/remote/rpcSessionControlHandlers.ts",
+        "src/main/webbrowser/webAgentGroupScope.ts",
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/browser/builtinTargetPlan.ts",
+        "src/main/browser/browserActivityProjection.ts",
+        "src/main/computer/ComputerService.ts",
+        "src/renderer/src/components/control/browserActivityModel.ts"
+      ]
     }
   }
 }

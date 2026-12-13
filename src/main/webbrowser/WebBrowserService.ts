@@ -80,7 +80,7 @@ import {
 } from './webContextMenu';
 import { DEBUGGER_BOUND, OFF, POPUP_CHROME_TOTAL_H, type WebGroup, type WebTab } from './webBrowserTypes';
 import { WebDownloadHost } from './webDownloadHost';
-import { WebAgentBridgeHost, type AgentCaptureOptions, type AgentViewportOptions } from './webAgentBridgeHost';
+import { WebAgentBridgeHost, type AgentCaptureOptions, type AgentSessionGroupResolver, type AgentViewportOptions } from './webAgentBridgeHost';
 import { WebAnnotationRecorder } from './webAnnotationRecorder';
 import {
   applyLocalFileScrollbar, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
@@ -2026,6 +2026,7 @@ export class WebBrowserService {
   // ---------- agent CDP 桥 / 调试捕获（委托 WebAgentBridgeHost） ----------
 
   setAgentTargetsListener(fn: (() => void) | null): void { this.bridge.setAgentTargetsListener(fn); }
+  setAgentGroupResolver(fn: AgentSessionGroupResolver | null): void { this.bridge.setGroupResolver(fn); }
   agentViewReady(sessionId: string): boolean { return this.bridge.agentViewReady(sessionId); }
   onAgentViewReady(sessionId: string, cb: () => void): () => void { return this.bridge.onAgentViewReady(sessionId, cb); }
   agentListTargets(): ReturnType<WebAgentBridgeHost['agentListTargets']> { return this.bridge.agentListTargets(); }
@@ -2057,7 +2058,7 @@ export class WebBrowserService {
   agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number, opts?: AgentViewportOptions): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height, opts); }
   agentClearBackgroundViewport(sessionId: string, tabId: string): void {
     if (this.bridge.agentClearBackgroundViewport(sessionId, tabId)) {
-      const g = this.groups.get(sessionId);
+      const g = this.groups.get(this.bridge.resolveGroupSessionId(sessionId));
       if (g) this.applyViewport(g);
     }
   }

@@ -161,7 +161,7 @@ import {
 import { healAutostart } from './platform/autostart';
 import { ensureLinuxSystemdOomPolicy } from './platform/linuxSystemdOomPolicy';
 import { runStartupHostOrphanSweep } from './platform/hostOrphanSweep';
-import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
+import { engineDisplayLabel, type AppSettings, type EngineEventEnvelope, type EngineId, type PermissionMode, type WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
@@ -1371,12 +1371,46 @@ function startApp(): void {
       // 审批时返回 false 回退引擎通道。
       computer?.answerPermission(requestId, Array.isArray(optionId) ? optionId[0] : optionId) ?? false,
     );
-    // 会话信息解析器：两个服务共用同一解析逻辑（审批卡外发知悉 + 免审批档判定用；root 供 builtin 宿主建组定 partition）。
-    const sessionInfoResolver = (sessionId: string): { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean; root?: string } | undefined => {
+    // 会话信息解析器：两个服务共用同一解析逻辑（审批卡外发知悉 + 免审批档判定 + 派生子会话归属映射；root 供 builtin 宿主建组定 partition）。
+    const sessionInfoResolver = (
+      sessionId: string,
+    ): {
+      engine: EngineId;
+      permissionMode?: PermissionMode;
+      planMode?: boolean;
+      root?: string;
+      hostSessionId?: string;
+      hostLabel?: string;
+      hostRoot?: string;
+    } | undefined => {
       const meta = sessions?.list().find((s) => s.id === sessionId);
-      return meta ? { engine: meta.engine, permissionMode: meta.permissionMode, planMode: meta.planMode, root: sessions?.cwdOf(sessionId) ?? '' } : undefined;
+      if (!meta) return undefined;
+      let hostMeta: { hostSessionId: string; hostLabel: string; hostRoot: string } | undefined;
+      if (meta.derivedKind === 'xagent' && meta.parentId) {
+        const role =
+          meta.title.startsWith('Subagent (') && meta.title.endsWith(')')
+            ? meta.title.slice('Subagent ('.length, -1).trim()
+            : '';
+        const engineLabel = engineDisplayLabel(meta.engine, { short: true });
+        hostMeta = {
+          hostSessionId: meta.parentId,
+          hostRoot: sessions?.cwdOf(meta.parentId) ?? '',
+          hostLabel: role ? `${engineLabel} · ${role}` : engineLabel,
+        };
+      }
+      return {
+        engine: meta.engine,
+        permissionMode: meta.permissionMode,
+        planMode: meta.planMode,
+        root: sessions?.cwdOf(sessionId) ?? '',
+        ...hostMeta,
+      };
     };
     browser.bindSessionResolver(sessionInfoResolver); // builtin 组 partition 需要 root（cwdOf）
+    webBrowser.setAgentGroupResolver((sessionId) => {
+      const info = sessionInfoResolver(sessionId);
+      return info?.hostSessionId ? { groupSessionId: info.hostSessionId, root: info.hostRoot } : undefined;
+    });
     computer.bindSessionResolver(sessionInfoResolver);
     const xagentStore = new XAgentTaskStore(() => join(app.getPath('userData'), 'xagent-tasks.json'));
     xagentStore.load();

@@ -14,7 +14,9 @@ import type { Page } from "playwright-core";
 import { L } from "../i18n";
 import { livePageOf } from "./actionScope";
 import {
+  filterUnclaimedBuiltinTargets,
   isAgentTabClosed,
+  isBuiltinTabClaimedByOther,
   planBuiltinTarget,
   type BuiltinTargetIdentity,
   type BuiltinTargetPlan,
@@ -67,7 +69,10 @@ function planProbeBuiltin(
   const live = livePageOf(ref?.page);
   const boundMeta = live ? ref?.builtinPageMeta.get(live) : undefined;
   const agentTabs = host.settings?.get().browserUse.agentTabs ?? true;
-  const targets = host.host.agentListTabs(sessionId);
+  const rawTargets = host.host.agentListTabs(sessionId);
+  const { targets } = filterUnclaimedBuiltinTargets(rawTargets, (t) =>
+    isBuiltinTabClaimedByOther(host.ledger, host.pages, sessionId, t),
+  );
   const plan = planBuiltinTarget({
     agentTabs,
     toolName,
@@ -84,7 +89,7 @@ function planProbeBuiltin(
     live,
     // 与执行段 browserBuiltinPages.ts 同源：宿主未暴露目标集且桶内已有活页、无 meta 时
     // 没有任何 (epoch, tabId, targetId) 身份可复核 → 沿用该页（旧单页兼容路径）。
-    legacyUnboundLive: targets.length === 0 && !!live && !boundMeta,
+    legacyUnboundLive: rawTargets.length === 0 && !!live && !boundMeta,
     plan,
   };
 }

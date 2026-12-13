@@ -584,7 +584,11 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
 
   // 校验 optionId：
   const validIds = new Set(card.options.map((o) => o.optionId));
-  const toolLayer = requestId.startsWith('browser:') || requestId.startsWith('computer:');
+  const toolLayer =
+    requestId.startsWith('browser:') ||
+    requestId.startsWith('computer:') ||
+    card.origin === 'browser' ||
+    card.origin === 'computer';
   if (Array.isArray(optionId)) {
     if (!card.isQuestion || !card.multiSelect) throw new RemoteError(-32602, 'invalid_params: multiSelect required');
     if (optionId.some((o) => !validIds.has(o))) throw new RemoteError(-32602, 'invalid_params: unknown optionId');

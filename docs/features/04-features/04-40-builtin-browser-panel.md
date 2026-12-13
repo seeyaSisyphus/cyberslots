@@ -746,3 +746,11 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx` → **2 文件 / 23 例全绿**；`npm run typecheck` 四段（node / web 含 `ui-guard` / `contract-verify` 等全链静态守卫 / mobile / tests）exit 0；`npm run scope:check` 通过。另做两项机制实测：① 本项目 Tailwind 管线（`tailwindcss -c tailwind.config.js --content` 指向改动文件）确实产出 `.text-ellipsis { text-overflow: ellipsis }`；② Chromium（与 Electron 同引擎）实测 `<input>` 加 `text-overflow: ellipsis` 后失焦出省略号、聚焦自动滚动。按契约 417 **未跑全量**。**待用户实测**：① 面板地址栏输入一条长 URL 回车，点消息区让地址栏失焦 → 尾部显示 `…`（不再硬切）；② 点回地址栏 → 省略号消失、可正常编辑与滚动；③ 弹出到独立窗口后重复 ①②，观感一致。
 
 **行为口诀**：**「地址栏是输入框，但没在编辑时它就是一行展示文本 —— 失焦给省略号，聚焦把场地让给光标」**。
+
+## 派生子会话（XAgent 子代理）的浏览器组归属父会话（2026-12-13）
+
+**背景与判据（功能设计遗漏收口）**：内置浏览器组此前按「一个会话一个 `WebGroup`」建模，`derivedKind:'xagent'` 的派生子会话被当成独立宿主 —— 它会自建一组用户看不见的后台页、看不到父会话正在浏览的页签，而 `syncSessions` 又会因子会话 `root`（worktree / scratch）与父组不一致把整组判失效销毁。属「组归属只按会话 ID 一一对应规划、未按『派生会话继承宿主』规划」的设计遗漏，不是纯代码 bug。
+
+**落地实现**：新增纯叶子 `src/main/webbrowser/webAgentGroupScope.ts`（组定位 / 创建者页签隔离 / 关闭授权），`WebAgentBridgeHost` 增 `setGroupResolver`，全部 `agent*` 方法统一经 `resolveGroupSessionId` 定位父组：懒建组用父会话 `root`（避免 `syncSessions` 误毁组），`isolatedContext` 的 partition 仍带调用者 `sessionId`，`agent` 页以 `tab.sessionId` 记创建者 —— `agentListTabs` 共享 `user` 页但只暴露自己创建的 `agent` 页，`agentCloseTab` / `closeAgentTabs` 只关自己开的页；被父会话占坑的共享 `user` 页由 `isBuiltinTabClaimedByOther` + `filterUnclaimedBuiltinTargets` 过滤后零等待转独立后台页（非主动导航工具自动 `carryUrl` 延续当前 URL），共享页的 `close` / `crash` 监听登记到 `ref.appPageOff`，`releaseSession` 自动摘净。主进程在 `browser.bindSessionResolver` 之后注入 `webBrowser.setAgentGroupResolver`，映射来源与活动投影共用同一 `sessionInfoResolver`。
+
+**验证与待实测**：定向 `npx vitest run src/main/webbrowser/webAgentBridgeHost.test.ts src/main/browser/browserActivityProjection.test.ts src/main/browser/BrowserServiceBuiltin.test.ts` 全绿（组路由 / 创建者隔离 / 被占页转独立页 / 监听摘净）；`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**。**待用户实测**：父会话右侧开着某网站时派子代理操作网页 → 子代理另起自己的后台页、不抢占也不关闭父会话用户页，任务结束释放后父会话页仍可正常点击。契约见 `docs/agents/browser-computer.md` 806。

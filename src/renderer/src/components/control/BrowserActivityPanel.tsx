@@ -195,14 +195,18 @@ export function BrowserActivityPanel({
           return;
         }
         if (res.mode === 'dock') {
-          const nav = await navigateToBrowserSession(sessionId);
+          const dockSessionId =
+            res.hostSessionId ||
+            effectiveSessions.find((s) => s.sessionId === sessionId)?.hostSessionId ||
+            sessionId;
+          const nav = await navigateToBrowserSession(dockSessionId);
           if (!mountedRef.current) return;
           if (!nav.opened) {
             showToast({ kind: 'warn', message: t('browserActivityOpenUnavailableToast') });
             return;
           }
-          if (nav.mode === 'chat' && nav.activeSessionId === sessionId) {
-            useChatStore.getState().setRightPanel(sessionId, { activeTab: 'web', open: true });
+          if (nav.mode === 'chat' && nav.activeSessionId === dockSessionId) {
+            useChatStore.getState().setRightPanel(dockSessionId, { activeTab: 'web', open: true });
           } else {
             showToast({ kind: 'warn', message: t('browserActivityRevealUnavailableToast') });
             return;
@@ -231,12 +235,17 @@ export function BrowserActivityPanel({
 
   const renderRow = (item: BrowserSessionActivity): JSX.Element => {
     const rowKey = item.sessionId || `anon-${item.order}`;
-    const sessionMeta = item.sessionId ? sessionsMeta.find((s) => s.id === item.sessionId) : undefined;
+    const navSessionId = item.hostSessionId || item.sessionId;
+    const sessionMeta = navSessionId ? sessionsMeta.find((s) => s.id === navSessionId) : undefined;
     const hasSessionMeta = Boolean(sessionMeta);
-    const name = resolveSessionDisplayName(sessionsMeta, item.sessionId) ?? t('browserControl');
+    const name =
+      resolveSessionDisplayName(sessionsMeta, item.sessionId, {
+        hostSessionId: item.hostSessionId,
+        hostLabel: item.hostLabel,
+      }) ?? t('browserControl');
     const isCurrent =
-      Boolean(item.sessionId) &&
-      item.sessionId === activeSessionId &&
+      Boolean(navSessionId) &&
+      navSessionId === activeSessionId &&
       !dashboardOpen &&
       !activeRaceId;
     return (
@@ -250,7 +259,7 @@ export function BrowserActivityPanel({
         expanded={expandedIds.has(rowKey)}
         busy={busy}
         onToggleExpand={() => toggleExpand(rowKey)}
-        onOpenSession={handleOpenSession}
+        onOpenSession={() => handleOpenSession(navSessionId)}
         onRevealPage={handleRevealPage}
       />
     );

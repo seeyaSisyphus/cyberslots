@@ -60,6 +60,9 @@ export type SessionInfoResolver = (
       permissionMode?: PermissionMode;
       planMode?: boolean;
       root?: string;
+      hostSessionId?: string;
+      hostLabel?: string;
+      hostRoot?: string;
     }
   | undefined;
 

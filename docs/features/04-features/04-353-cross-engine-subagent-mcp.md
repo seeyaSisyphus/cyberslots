@@ -699,4 +699,38 @@
 
 ---
 
+## 25. 2026-12-13 补齐：子代理控制桌面浏览器 / 电脑控制（工具层审批回传 · 内置浏览器宿主归属 · 活动中心可见）
+
+用户先问「xagent 的 subagent 可以控制桌面浏览器吗」。逐层核对后的结论是「有条件可以」：能力面本就在 —— `claude` / `codex` / `omp` / `pi` / `antigravity` 五个 `mcpToolSupport: 'supported'` 的引擎能拿到 `cyberslots-browser` / `cyberslots-computer`（`kimi` / `opencode` / `dsh` 声明 `unsupported`，`SessionManager` 注册内置 MCP 时只按开关、不看引擎，拿不到就是引擎侧不注入），`browserUse` 的 `managed` / `everyday` / `builtin` 三档与 `computerUse` 都能真正动手。但三条链路都断在设计未覆盖处：写操作一旦要过服务层审批就永远等不到人，内置浏览器里看不到父会话正在浏览的页，活动中心 / 电脑控制胶囊也显示不出一条可跳转的子代理行。用户随即要求「把问题处理掉」。
+
+**判据：功能设计遗漏（三处入口 / 归属只按「引擎原生审批 + 1:1 会话浏览器组 + 可见会话」规划）** —— ① 审批转发（§4 `ApprovalRelay`）只规划了引擎原生 `permission.request` 这一条入口，订阅的是 `emitLocal`；而 `browser:` / `computer:` 的服务层审批是后来加的 `emitExternalEnvelope` 旁路，只折叠消息、发 IPC，**从不进本地订阅者链路**，于是子代理的审批卡既不会中继到父会话、也不会进手机端审批列表，只能干等 120s 判拒。② 内置浏览器组按「一个会话一个 `WebGroup`」建模，`derivedKind:'xagent'` 子会话被当成独立宿主：自建不可见的后台页、看不到父会话的页签，而 `WebBrowserService.syncSessions` 又会因子会话 `root`（worktree / scratch）与父组 `root` 不一致把整组判为失效销毁。③ 活动中心与电脑控制胶囊都按「`sessionId` 一定在会话列表里」取名与跳转，而派生子会话被 `derivedKind` 过滤在列表之外，桌面通知点下去也找不到会话落点。属三条入口 / 归属维度只规划了一条、一个宿主、一类会话的设计遗漏，不是某处写错。
+
+### 25.1 改法
+
+- **审批回传闭环** —— `SessionEventRouter.emitExternalEnvelope` 在折叠与 IPC 下发**之后**补 `this.emitLocal(raw.sessionId, raw.event)`（放在折叠后是为了让同步监听器不会抢在 `permission.request` 落库前把 `permission.resolved` 提前收口）；`ApprovalRelay` 给注入父会话的中继卡补 `persistence: 'session'`，父会话在子代理后台运行期间正常 `turn.ended` 不再误清挂起卡（`userStopped` / 上下文丢失 / 取消 / 释放 / 服务 120s 超时仍按原口径即时回收）；`sessionNotifier` 把 `meta.sidechat` 判断上收为 `isSilentDerivedSession`（`sidechat || derivedKind === 'xagent'`），四个通知入口一并静默，杜绝「点了没落点」的孤儿桌面通知；手机 RPC `approvalRespond` 的 `toolLayer` 判定从「`requestId` 前缀」扩到「前缀 **或** `card.origin === 'browser' | 'computer'`」，中继后的 `xagent:<taskId>:browser:<uuid>` 与直连工具审批完全同口径。
+- **内置浏览器归属宿主组（`src/main/webbrowser/webAgentGroupScope.ts`，新增纯叶子）** —— 组定位、按创建者隔离与关闭授权全部下沉为纯函数：`resolveAgentGroupSessionId` / `resolveAgentGroupTarget`（映射到父组且带 `root` 时用父会话 `root`，否则回退调用方传入值）、`tabOwnerSessionId`（`tab.sessionId || g.sessionId`，兼容旧数据）、`filterAgentLiveTabs` / `buildFrozenAgentTabTargets`（共享 `user` 页、只暴露自己创建的 `agent` 页）、`canCallerCloseAgentTab` / `selectClosableAgentTabs`（只关自己开的页）、`buildAgentTabLogFields`（日志带 `ownerSessionId`）。`WebAgentBridgeHost` 增 `setGroupResolver`，全部 `agent*` 方法（列表 / 建页 / 关页 / 视口 / 激活 / 调试 / 存储 / 抓帧）统一经 `resolveGroupSessionId` 定位父组；`agentNewTab` 懒建组用父 `root`、`newTabSeqBySession` 与失败记录按组登记、`isolatedContext` 的 partition 仍带调用者 `sessionId`（兄弟子代理同名隔离上下文不串）；`WebBrowserService` 暴露 `setAgentGroupResolver`，`agentClearBackgroundViewport` 回放组视口时按组查。
+- **共享 `user` 页防抢占（`src/main/browser/builtinTargetPlan.ts` + `browserBuiltinPages.ts` / `probePage.ts` / `pageTools.ts`）** —— 新增 `isBuiltinTabClaimedByOther`（账本 `owner` 或他会话活页 `builtinPageMeta` 命中同 `(epoch, tabId)` 即视为被占）与 `filterUnclaimedBuiltinTargets`（滤掉被占的 `user` 页，回带首个被占活动页供延续 URL）；审批前探测与执行段、`list_pages`、单页列表四处同口径过滤，`legacyUnboundLive` 仍按**未过滤**的原始目标集判定（避免把「被他人占坑」误判成旧单页模式）；非主动导航工具在转建独立后台页时 `carryUrl` 自动延续父会话当前 URL（`prefersAgentTabOnFirstBind` 的工具不续）；共享页的 `close` / `crash` 监听改登记到 `ref.appPageOff`，`releaseSession` → `resetRef` 自动 `page.off` 摘净，不泄漏也不干扰父会话后续绑定。
+- **活动中心 / 电脑控制胶囊宿主映射** —— 共享类型加 `BrowserSessionActivity.hostSessionId|hostLabel`、`BrowserRevealResult.hostSessionId`、`ComputerPanelState.ownerHostSessionId|ownerHostLabel`；`browserActivityProjection` 的投影上下文新增 `sessionInfo`，活动行带宿主字段并纳入 `sessionActivitiesSignature`，`revealBuiltinSessionPage` 多收一个 `hostSessionId` 并在 `dock` 回执里原样带回（**仍不碰 `ref.page` / `setBuiltinActionPage`**，契约 747 不变）；`ComputerService.getState` 按占用会话查宿主；主进程 `sessionInfoResolver` 对 `derivedKind === 'xagent'` 解析 `hostSessionId = parentId`、`hostRoot = cwdOf(parentId)` 与「`engineDisplayLabel` · 角色（取自 `Subagent (<role>)` 标题）」标签，并紧接 `browser.bindSessionResolver` 之后注入 `webBrowser.setAgentGroupResolver`；渲染层 `resolveSessionDisplayName` 在直查不到时回退 `宿主标题 · 标签`，`BrowserActivityPanel` 用 `hostSessionId || sessionId` 找会话 meta、算 `isCurrent`、接「去审批 / 前往对话」跳转，「查看页面」仍以**子会话 ID** 调 `browserRevealSessionPage` 再按回执 `hostSessionId` 切回父会话展开 `web` 面板；`ControlStatusBadges` 的电脑控制占用者同样按 `ownerHostSessionId || ownerSessionId` 取名与跳转（未知 / 已关闭会话仍保留按钮并弹「该对话已不可用」提示，沿用既有口径）。
+
+### 25.2 关键文件
+
+- 审批：`src/main/engine/session/sessionEventRouter.ts`、`src/main/engine/session/sessionNotifier.ts`、`src/main/xagent/ApprovalRelay.ts`、`src/main/remote/rpcSessionControlHandlers.ts`
+- 内置浏览器：`src/main/webbrowser/webAgentGroupScope.ts`（新）、`src/main/webbrowser/webAgentBridgeHost.ts`、`src/main/webbrowser/WebBrowserService.ts`、`src/main/browser/builtinTargetPlan.ts`、`src/main/browser/browserBuiltinPages.ts`、`src/main/browser/probePage.ts`、`src/main/browser/pageTools.ts`
+- 投影与接线：`src/shared/domain/ui.ts`、`src/main/browser/browserActivityProjection.ts`、`src/main/browser/BrowserService.ts`、`src/main/computer/ComputerService.ts`、`src/main/index.ts`
+- 渲染层：`src/renderer/src/components/control/browserActivityModel.ts`、`src/renderer/src/components/control/BrowserActivityPanel.tsx`、`src/renderer/src/components/ControlStatusBadges.tsx`
+- 回归：`src/main/engine/session/sessionEventRouter.errorIsolation.test.ts`、`src/main/engine/session/sessionNotifier.test.ts`、`src/main/xagent/XAgentService.test.ts`、`src/main/webbrowser/webAgentBridgeHost.test.ts`、`src/main/browser/browserActivityProjection.test.ts`、`src/renderer/src/components/control/browserActivityModel.test.ts`、`src/renderer/src/components/ControlStatusBadges.test.tsx`
+- 规范：`docs/agents/browser-computer.md` 契约 806
+
+### 25.3 验证与待实测
+
+- 定向 `npx vitest run` **12 文件 / 276 例全绿**：`sessionEventRouter.errorIsolation`（`emitExternalEnvelope` 在折叠与 IPC 之后同步通知 `subscribe` 订阅者）、`sessionNotifier`（`derivedKind:'xagent'` 在四个通知入口全静默、普通会话照常）、`XAgentService`（`browser:*` / `computer:*` 审批中继保留 `origin` / `browserAction` / `computerAction` 且带 `persistence:'session'`、`allow_session` 回写子会话、子会话 `permission.resolved` 回收父卡并恢复 `running`）、`webAgentBridgeHost`（`setGroupResolver` 下父组懒建用父 `root`、父子与兄弟子代理 `agentListTabs` 共享 `user` 页但互不暴露 `agent` 页、`closeAgentTabs(child1)` / `agentCloseTab(child1, …)` 不伤父会话与 `child2`、`agentViewReady` / `agentActivateTab` 路由父组）、`browserActivityProjection`（宿主字段投影、reveal 回传 `hostSessionId` 且不改 `ref.page`、被父占坑的 `user` 页零等待转独立 `agent` 页并在 `releaseSession` 摘净监听）、`browserActivityModel`（`resolveSessionDisplayName` 回退 `宿主标题 · 标签`）、`ControlStatusBadges`（活动中心行显示宿主标题与角色、去审批跳父会话、查看页面后在父会话展开 `web` 面板、电脑控制胶囊同口径）；连同 `SessionManager.xagentSeams` / `rpcHandler.approvalCancel` / `rpcHandler.approvalNoteLimit` / `BrowserServiceBuiltin` / `ComputerService` 一起跑。
+- `npm run typecheck` 四段（node / web 含全链静态与架构守卫 / mobile / tests）exit 0；`tsconfig.node.json` 在默认 2GB 堆下会 OOM，需 `NODE_OPTIONS=--max-old-space-size=4096`。改动 27 文件 `oxlint --deny no-unused-vars --deny no-floating-promises` 0 错；`arch-budget-guard` / `xagent-boundary-guard` / `check-deps` / `contract-verify` 均通过；`scope:check` 通过；按契约 417 **未跑全量**。
+- **待用户实测**：① 非 `yolo` 档父会话派 `pi` / `codex` 子代理去点网页或点桌面 → 父会话与手机端直接弹 `[引擎 · 角色] [浏览器] / [桌面]` 审批卡，子会话不弹孤儿通知；父会话正常结束回合时子代理挂起卡仍在，作答后子代理继续或拒绝。② 父会话右侧已开某网页时子代理开始操作 → 子代理另起自己的后台页（不抢占用户页）且不卡 5s 超时；子代理任务结束释放后父会话用户页仍可正常点。③ 顶栏浏览器活动中心与电脑控制胶囊在别的会话里打开 → 行 / 占用者显示「父会话标题 · 引擎 · 角色」，「去审批 / 前往对话 / 切换到该会话」跳回父会话，「查看页面」跳回父会话并展开右侧 `web` 面板显示子代理页。
+
+### 25.4 行为口诀
+
+**「子代理的审批、页签、占用都记在宿主名下，创建者只关自己开的页 —— 审批要能回到人手里，页签要能回到父对话里。」**
+
+---
+
 > [← 返回总览](../index.md)

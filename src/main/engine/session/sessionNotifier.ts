@@ -12,8 +12,12 @@ type SessionNotifierHost = Pick<EventRouterHost, 'notify' | 'getMessages' | 'def
   settings: { get: () => Pick<AppSettings, 'notifications'> };
 };
 
+function isSilentDerivedSession(meta: SessionMeta): boolean {
+  return Boolean(meta.sidechat || meta.derivedKind === 'xagent');
+}
+
 export function notifyGoalComplete(host: SessionNotifierHost, meta: SessionMeta, objective: string): void {
-  if (meta.sidechat) return;
+  if (isSilentDerivedSession(meta)) return;
   const prefs = host.settings.get().notifications;
   if (!prefs.taskComplete) return;
   host.notify({
@@ -25,12 +29,23 @@ export function notifyGoalComplete(host: SessionNotifierHost, meta: SessionMeta,
 }
 
 export function notifyTaskComplete(host: SessionNotifierHost, meta: SessionMeta): void {
-  if (meta.sidechat) return;
+  if (isSilentDerivedSession(meta)) return;
   host.notify({
     title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
     body: L('点击查看结果', 'Click to view the result'),
     sessionId: meta.id,
     kind: 'taskComplete',
+  });
+}
+
+export function notifySessionError(host: SessionNotifierHost, meta: SessionMeta, message: string): void {
+  if (isSilentDerivedSession(meta)) return;
+  if (!host.settings.get().notifications.error) return;
+  host.notify({
+    title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
+    body: message.slice(0, 120),
+    sessionId: meta.id,
+    kind: 'error',
   });
 }
 
@@ -40,7 +55,7 @@ export function maybeNotify(
   event: EngineEvent,
   hasActiveRetry: (sessionId: string) => boolean,
 ): void {
-  if (meta.sidechat) return;
+  if (isSilentDerivedSession(meta)) return;
   const prefs = host.settings.get().notifications;
   if (event.type === 'turn.ended' && prefs.taskComplete && !meta.title.startsWith('⏰')) {
     if (
@@ -71,12 +86,7 @@ export function maybeNotify(
     });
   } else if (event.type === 'error' && prefs.error) {
     if (!hasActiveRetry(meta.id)) {
-      host.notify({
-        title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
-        body: event.message.slice(0, 120),
-        sessionId: meta.id,
-        kind: 'error',
-      });
+      notifySessionError(host, meta, event.message);
     }
   } else if (event.type === 'turn.retry.exhausted' && prefs.error) {
     host.notify({

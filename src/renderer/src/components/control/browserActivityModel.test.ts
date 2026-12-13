@@ -141,6 +141,23 @@ describe('browserActivityModel', () => {
 
     expect(resolveSessionDisplayName([{ id: 'abcdef1234', title: '测试页' }], 'abcdef1234')).toBe('测试页');
     expect(resolveSessionDisplayName([], 'abcdef1234')).toBe('abcdef12');
+    expect(
+      resolveSessionDisplayName([{ id: 'p-1', title: '父对话' }], 'child-xagent-9', {
+        hostSessionId: 'p-1',
+        hostLabel: 'Codex · reviewer',
+      }),
+    ).toBe('父对话 · Codex · reviewer');
+    expect(
+      resolveSessionDisplayName([{ id: 'p-1', title: '父对话' }], 'child-xagent-9', {
+        hostSessionId: 'p-1',
+      }),
+    ).toBe('父对话');
+    expect(
+      resolveSessionDisplayName([], 'child-xagent-9', {
+        hostSessionId: 'parent123456',
+        hostLabel: 'Claude',
+      }),
+    ).toBe('parent12 · Claude');
     expect(resolveSessionDisplayName([], undefined)).toBeUndefined();
 
     expect(isBrowserSubsession(undefined)).toBe(false);

@@ -35,6 +35,19 @@ import {
   type AgentNewTabFailure,
   type AgentTabQuotaInfo,
 } from './webSessionPartition';
+import {
+  buildAgentTabLogFields,
+  buildFrozenAgentTabTargets,
+  canCallerAccessTab,
+  canCallerCloseAgentTab,
+  filterAgentLiveTabs,
+  resolveAgentGroupSessionId,
+  resolveAgentGroupTarget,
+  selectClosableAgentTabs,
+  tabOwnerSessionId,
+  type AgentSessionGroupResolver,
+} from './webAgentGroupScope';
+export type { AgentSessionGroupResolver } from './webAgentGroupScope';
 
 export interface WebAgentBridgeEnv {
   groups: Map<string, WebGroup>;
@@ -80,8 +93,17 @@ export class WebAgentBridgeHost {
   private newTabSeq = 0;
   private isoSeq = 0;
   private readonly pendingScreencastStarts = new WeakMap<WebTab, number>();
+  private groupResolver: AgentSessionGroupResolver | null = null;
 
   constructor(private readonly env: WebAgentBridgeEnv) {}
+
+  setGroupResolver(fn: AgentSessionGroupResolver | null): void {
+    this.groupResolver = fn;
+  }
+
+  resolveGroupSessionId(sessionId: string): string {
+    return resolveAgentGroupSessionId(this.groupResolver, sessionId);
+  }
 
   notifyTargetsChanged(): void {
     this.agentTargetsNotify?.();
@@ -205,9 +227,10 @@ export class WebAgentBridgeHost {
   }
 
   agentCaptureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined {
-    const g = this.env.groups.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const g = this.env.groups.get(groupSessionId);
     if (!g) return undefined;
-    return this.captureDiag.get(`${sessionId}:${g.epoch}:${tabId}`);
+    return this.captureDiag.get(`${groupSessionId}:${g.epoch}:${tabId}`);
   }
 
   private recordCaptureDiagnostics(sessionId: string, diag: BuiltinCaptureDiagnostics): void {
@@ -419,22 +442,23 @@ export class WebAgentBridgeHost {
 
   /** agent 视图就绪判定：活动 tab 真实可见且 view bounds 非零。 */
   agentViewReady(sessionId: string): boolean {
-    const g = this.env.groups.get(sessionId);
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g && (g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0]);
     return !!g && !!tab && this.isTabVisible(g, tab);
   }
 
   /** 订阅「活动 tab view bounds 由零变非零」（一次性，兑现即摘）。 */
   onAgentViewReady(sessionId: string, cb: () => void): () => void {
-    let set = this.agentViewReadySubs.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    let set = this.agentViewReadySubs.get(groupSessionId);
     if (!set) {
       set = new Set();
-      this.agentViewReadySubs.set(sessionId, set);
+      this.agentViewReadySubs.set(groupSessionId, set);
     }
     set.add(cb);
     return () => {
       set.delete(cb);
-      if (!set.size) this.agentViewReadySubs.delete(sessionId);
+      if (!set.size) this.agentViewReadySubs.delete(groupSessionId);
     };
   }
 
@@ -446,8 +470,8 @@ export class WebAgentBridgeHost {
   }
 
   /** 当前暴露给 agent 的 CDP 目标集。 */
-  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> {
-    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> = [];
+  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; ownerSessionId?: string; active: boolean; visible: boolean }> {
+    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; ownerSessionId?: string; active: boolean; visible: boolean }> = [];
     for (const g of this.env.groups.values()) {
       for (const tab of g.tabs) {
         if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
@@ -463,6 +487,7 @@ export class WebAgentBridgeHost {
           tabId: tab.id,
           epoch: g.epoch,
           owner: tab.owner,
+          ownerSessionId: tabOwnerSessionId(g, tab),
           active: tab.id === g.activeTabId,
           visible: this.isTabVisible(g, tab),
         });
@@ -484,57 +509,43 @@ export class WebAgentBridgeHost {
     tabId: string;
     epoch: number;
     owner: WebTabOwner;
+    ownerSessionId?: string;
     active: boolean;
     visible: boolean;
     frozen?: boolean;
     ready?: boolean;
   }> {
-    const live = this.agentListTargets().filter((t) => t.sessionId === sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const live = filterAgentLiveTabs(this.agentListTargets(), groupSessionId, sessionId);
     if (!opts?.includeFrozen) return live;
-    const g = this.env.groups.get(sessionId);
-    if (!g) return live;
     const seenTabs = new Set(live.map((t) => t.tabId));
-    const frozenTabs = g.tabs
-      .filter((tab) => tab.frozen && !seenTabs.has(tab.id))
-      .map((tab) => ({
-        targetId: tab.mainFrameId || `frozen:${tab.id}`,
-        sessionId: g.sessionId,
-        webContentsId: 0,
-        url: tab.url,
-        lastValidUrl: tab.lastValidUrl,
-        title: tab.title,
-        tabId: tab.id,
-        epoch: g.epoch,
-        owner: tab.owner,
-        active: tab.id === g.activeTabId,
-        visible: false,
-        frozen: true,
-        ready: false,
-      }));
+    const frozenTabs = buildFrozenAgentTabTargets(this.env.groups.get(groupSessionId), seenTabs, sessionId);
     return [...live, ...frozenTabs];
   }
 
   agentTabQuota(sessionId: string): AgentTabQuotaInfo {
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
     return computeAgentTabQuota(
-      this.env.groups.get(sessionId),
+      this.env.groups.get(groupSessionId),
       this.lastNewTabFailure,
       this.env.tabLimit(),
-      sessionId,
+      groupSessionId,
     );
   }
 
   agentLastKnownViewport(sessionId: string): { width: number; height: number } | null {
-    const r = this.env.groups.get(sessionId)?.lastKnownDockCssRect;
+    const r = this.env.groups.get(this.resolveGroupSessionId(sessionId))?.lastKnownDockCssRect;
     return r && r.width > 0 && r.height > 0 ? { width: Math.round(r.width), height: Math.round(r.height) } : null;
   }
 
   /** agent 目标 tab 就位：无组 → 建组；冻结 → 激活；崩溃 → 重建；空白 tab → about:blank。 */
   async agentEnsureActiveTab(sessionId: string, root: string): Promise<{ targetId: string; webContentsId: number; tabId: string } | null> {
-    let g = this.env.groups.get(sessionId);
-    if (!g) g = this.env.createGroup(sessionId, '', root);
+    const { groupSessionId, root: groupRoot } = resolveAgentGroupTarget(this.groupResolver, sessionId, root);
+    let g = this.env.groups.get(groupSessionId);
+    if (!g) g = this.env.createGroup(groupSessionId, '', groupRoot);
     let tab = this.env.activeTab(g);
     if (tab.frozen) {
-      this.env.activateTab(sessionId, tab.id);
+      this.env.activateTab(groupSessionId, tab.id);
       tab = this.env.activeTab(g);
     }
     if (tab.dead) this.env.recreateTab(g, tab);
@@ -560,7 +571,7 @@ export class WebAgentBridgeHost {
       while (!isTargetExposed(this.env.captureFlags(tab)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
     }
     if (!isTargetExposed(this.env.captureFlags(tab))) {
-      log.warn('web.view', 'agentEnsureActiveTab: main frame id unavailable', { sessionId, tabId: tab.id });
+      log.warn('web.view', 'agentEnsureActiveTab: main frame id unavailable', buildAgentTabLogFields(groupSessionId, sessionId, { tabId: tab.id }));
       return null;
     }
     if (tab.owner === 'agent') this.applyTabAgentViewport(g, tab);
@@ -672,12 +683,13 @@ export class WebAgentBridgeHost {
     root: string,
     opts?: { isolatedContext?: boolean | string },
   ): Promise<{ targetId: string; tabId: string } | null> {
+    const { groupSessionId, root: groupRoot } = resolveAgentGroupTarget(this.groupResolver, sessionId, root);
     const seq = ++this.newTabSeq;
-    this.newTabSeqBySession.set(sessionId, seq);
-    this.lastNewTabFailure.delete(sessionId);
-    let g = this.env.groups.get(sessionId);
+    this.newTabSeqBySession.set(groupSessionId, seq);
+    this.lastNewTabFailure.delete(groupSessionId);
+    let g = this.env.groups.get(groupSessionId);
     const createdNewGroup = !g;
-    if (!g) g = this.env.createGroup(sessionId, '', root, { skipInitialTab: true });
+    if (!g) g = this.env.createGroup(groupSessionId, '', groupRoot, { skipInitialTab: true });
     let partitionOverride: string | undefined;
     let ephemeralPartition = false;
     if (typeof opts?.isolatedContext === 'string' && opts.isolatedContext.trim()) {
@@ -686,7 +698,7 @@ export class WebAgentBridgeHost {
       partitionOverride = `iso-agent-${sessionId}-e-${++this.isoSeq}`;
       ephemeralPartition = true;
     }
-    const tab = this.createAgentTab(g, partitionOverride, ephemeralPartition);
+    const tab = this.createAgentTab(g, sessionId, partitionOverride, ephemeralPartition);
     if (!tab) {
       if (createdNewGroup && g.tabs.length === 0 && this.env.closeTransientGroup) {
         this.env.closeTransientGroup(g, { preserveLastFailure: true });
@@ -701,26 +713,26 @@ export class WebAgentBridgeHost {
       await this.env.ensureDebugger(g, tab);
       this.applyTabAgentViewport(g, tab);
     } catch (err) {
-      log.warn('web.view', 'agentNewTab: background tab renderer/debugger init failed', { sessionId, tabId: tab.id }, err);
+      log.warn('web.view', 'agentNewTab: background tab renderer/debugger init failed', buildAgentTabLogFields(groupSessionId, sessionId, { tabId: tab.id }), err);
     }
-    const groupAlive = this.env.groups.get(sessionId) === g && g.tabs.includes(tab);
+    const groupAlive = this.env.groups.get(groupSessionId) === g && g.tabs.includes(tab);
     if (!groupAlive) return null;
     const wc = tab.view?.webContents;
     if (!wc || wc.isDestroyed() || !isTargetExposed(this.env.captureFlags(tab))) {
       const reason = !wc || wc.isDestroyed() ? 'view-unavailable' : 'init-failed';
-      if (this.newTabSeqBySession.get(sessionId) === seq) {
-        noteAgentTabFailure(this.lastNewTabFailure, sessionId, g, this.env.tabLimit(), reason);
+      if (this.newTabSeqBySession.get(groupSessionId) === seq) {
+        noteAgentTabFailure(this.lastNewTabFailure, groupSessionId, g, this.env.tabLimit(), reason);
       }
-      log.warn('web.view', 'agentNewTab: main frame id unavailable, closing zombie tab', { sessionId, tabId: tab.id, reason });
+      log.warn('web.view', 'agentNewTab: main frame id unavailable, closing zombie tab', buildAgentTabLogFields(groupSessionId, sessionId, { tabId: tab.id, reason }));
       if (g.tabs.length <= 1 && this.env.closeTransientGroup) {
         this.env.closeTransientGroup(g, { preserveLastFailure: true });
       } else {
-        this.env.tabClose(sessionId, tab.id);
+        this.env.tabClose(groupSessionId, tab.id);
       }
       return null;
     }
-    if (this.newTabSeqBySession.get(sessionId) === seq) {
-      this.lastNewTabFailure.delete(sessionId);
+    if (this.newTabSeqBySession.get(groupSessionId) === seq) {
+      this.lastNewTabFailure.delete(groupSessionId);
     }
     this.env.pushState(g);
     return { targetId: tab.mainFrameId!, tabId: tab.id };
@@ -728,16 +740,17 @@ export class WebAgentBridgeHost {
 
   private createAgentTab(
     g: WebGroup,
+    callerSessionId: string,
     partitionOverride?: string,
     ephemeralPartition = false,
   ): WebTab | null {
     if (g.tabs.length >= this.env.tabLimit()) {
       noteAgentTabFailure(this.lastNewTabFailure, g.sessionId, g, this.env.tabLimit(), 'tab-limit');
-      log.warn('web.tab', 'tab limit reached (agent tab)', { sessionId: g.sessionId, limit: this.env.tabLimit() });
+      log.warn('web.tab', 'tab limit reached (agent tab)', buildAgentTabLogFields(g.sessionId, callerSessionId, { limit: this.env.tabLimit() }));
       return null;
     }
     const tab: WebTab = {
-      id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, keepAlive: false, zeroMounted: false,
+      id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: callerSessionId, view: null, frozen: false, keepAlive: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
       recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
@@ -758,33 +771,35 @@ export class WebAgentBridgeHost {
     g.tabs.push(tab);
     tab.view = this.env.buildView(g, tab, false);
     this.agentMountZeroBounds(g.sessionId, tab.id);
-    log.info('web.tab', 'agent tab created', { sessionId: g.sessionId, tabId: tab.id });
+    log.info('web.tab', 'agent tab created', buildAgentTabLogFields(g.sessionId, callerSessionId, { tabId: tab.id }));
     this.env.pushState(g);
     return tab;
   }
 
   async agentCloseTab(sessionId: string, tabId: string): Promise<boolean> {
-    const g = this.env.groups.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const g = this.env.groups.get(groupSessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab || tab.owner !== 'agent') return false;
-    this.lastNewTabFailure.delete(sessionId);
-    this.env.tabClose(sessionId, tabId);
+    if (!canCallerCloseAgentTab(g, tab, sessionId)) return false;
+    this.lastNewTabFailure.delete(groupSessionId);
+    this.env.tabClose(groupSessionId, tabId);
     return true;
   }
 
   closeAgentTabs(sessionId: string, opts?: { preserveTabIds?: ReadonlySet<string> }): void {
-    const g = this.env.groups.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const g = this.env.groups.get(groupSessionId);
     if (!g) return;
-    this.lastNewTabFailure.delete(sessionId);
-    const agentTabs = g.tabs.filter((t) => t.owner === 'agent' && !opts?.preserveTabIds?.has(t.id));
+    this.lastNewTabFailure.delete(groupSessionId);
+    const agentTabs = selectClosableAgentTabs(g, sessionId, opts?.preserveTabIds);
     let closed = 0;
     for (const tab of agentTabs) {
       if (!g.tabs.includes(tab)) continue;
       if (tab.partitionOverride) tab.ephemeralPartition = true;
-      this.env.tabClose(sessionId, tab.id);
+      this.env.tabClose(groupSessionId, tab.id);
       closed++;
     }
-    if (closed > 0) log.info('web.tab', 'agent tabs closed for session', { sessionId, closed });
+    if (closed > 0) log.info('web.tab', 'agent tabs closed for session', buildAgentTabLogFields(groupSessionId, sessionId, { closed }));
   }
 
   private ensureTabMountedForOffscreen(g: WebGroup, tab: WebTab): void {
@@ -812,7 +827,7 @@ export class WebAgentBridgeHost {
   }
 
   agentMountZeroBounds(sessionId: string, tabId: string): void {
-    const g = this.env.groups.get(sessionId);
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab) return;
     this.ensureTabMountedForOffscreen(g, tab);
@@ -825,7 +840,7 @@ export class WebAgentBridgeHost {
     height: number,
     opts?: AgentViewportOptions,
   ): void {
-    const g = this.env.groups.get(sessionId);
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.tabs.find((t) => t.id === tabId);
     const wc = tab?.view?.webContents;
     if (!g || !tab || !wc || wc.isDestroyed()) return;
@@ -862,7 +877,7 @@ export class WebAgentBridgeHost {
   /** 清除 emulate / 手动视口覆写：后台 agent tab 回默认 1920×1080；前台/用户 tab 取消 deviceEmulation，
    *  返回 true 表示宿主需要重放组视口预设（后台页已就地套默认虚拟视口，返回 false）。 */
   agentClearBackgroundViewport(sessionId: string, tabId: string): boolean {
-    const g = this.env.groups.get(sessionId);
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab) return false;
     const wc = tab.view?.webContents;
@@ -953,10 +968,11 @@ export class WebAgentBridgeHost {
     tabId: string,
     opts?: { focus?: boolean },
   ): { ok: boolean; visible: boolean; popped: boolean } {
-    const g = this.env.groups.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const g = this.env.groups.get(groupSessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab) return { ok: false, visible: false, popped: false };
-    this.env.activateTab(sessionId, tabId);
+    if (!g || !tab || !canCallerAccessTab(g, tab, sessionId)) return { ok: false, visible: false, popped: false };
+    this.env.activateTab(groupSessionId, tabId);
     // Agent 工具触发的切页/解冻（focus=false）只切换目标 tab，不唤起或聚焦独立弹出窗，避免打断用户输入；
     // 用户在面板点击查看（默认 focus=true）仍恢复/置前/聚焦弹出窗。
     if (g.popped && g.popup && !g.popup.isDestroyed()) {
@@ -973,11 +989,12 @@ export class WebAgentBridgeHost {
         /* best-effort focus */
       }
     }
-    return { ok: true, visible: this.agentViewReady(sessionId), popped: g.popped };
+    return { ok: true, visible: this.agentViewReady(groupSessionId), popped: g.popped };
   }
 
   agentClearDebug(sessionId: string, tabId: string, target: 'console' | 'network' | 'all' = 'all', upToTs?: number): boolean {
-    const g = this.env.groups.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const g = this.env.groups.get(groupSessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab) return false;
     const cutoff = typeof upToTs === 'number' && Number.isFinite(upToTs) ? upToTs : undefined;
@@ -1016,7 +1033,7 @@ export class WebAgentBridgeHost {
       tab.debugPending.network = [];
     }
     if (tab.debugWatch && tab.id === g.activeTabId) {
-      this.env.send(IPC.webDebugEvent, { sessionId, console: [], network: [], reset: target === 'all' && cutoff === undefined });
+      this.env.send(IPC.webDebugEvent, { sessionId: groupSessionId, console: [], network: [], reset: target === 'all' && cutoff === undefined });
     }
     this.env.pushState(g);
     return true;
@@ -1044,7 +1061,7 @@ export class WebAgentBridgeHost {
       encodedDataLength?: number;
     }>;
   } | null> {
-    const g = this.env.groups.get(sessionId);
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab) return null;
     try {
@@ -1100,7 +1117,7 @@ export class WebAgentBridgeHost {
     ids: readonly string[],
     opts?: NetBodyFetchOptions,
   ): Promise<Map<string, NetBodyOutcome>> {
-    const tab = this.env.groups.get(sessionId)?.tabs.find((t) => t.id === tabId);
+    const tab = this.env.groups.get(this.resolveGroupSessionId(sessionId))?.tabs.find((t) => t.id === tabId);
     return collectNetworkBodies(tab, ids, opts);
   }
 
@@ -1115,7 +1132,8 @@ export class WebAgentBridgeHost {
     origin: string;
     entries: Array<[key: string, value: string, chars: number]>;
   } | null> {
-    const g = this.env.groups.get(sessionId);
+    const groupSessionId = this.resolveGroupSessionId(sessionId);
+    const g = this.env.groups.get(groupSessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab || tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
     try {

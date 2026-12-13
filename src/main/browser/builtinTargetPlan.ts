@@ -381,3 +381,63 @@ export function userTabSelectWarning(owner?: "agent" | "user"): string {
     " [Note: selected tab is user-owned, shares the live browser pane, and cannot be closed via close_page]",
   );
 }
+
+/** 判定共享组内 builtin user 页签是否已被其他活跃会话占坑（账本归属或活动 ref.page 绑定）。 */
+export function isBuiltinTabClaimedByOther<TPage extends object>(
+  ledger: {
+    liveRecords(): Iterable<{
+      owner?: string;
+      origin: string;
+      builtin?: { epoch: number; tabId: string };
+    }>;
+  },
+  pages: ReadonlyMap<
+    string,
+    {
+      page?: TPage;
+      builtinPageMeta: ReadonlyMap<TPage, { epoch: number; tabId: string }>;
+    }
+  >,
+  sessionId: string,
+  target: Pick<BuiltinAgentTabTarget, "epoch" | "tabId">,
+): boolean {
+  for (const rec of ledger.liveRecords()) {
+    if (
+      rec.origin === "builtin" &&
+      rec.owner &&
+      rec.owner !== sessionId &&
+      rec.builtin?.epoch === target.epoch &&
+      rec.builtin?.tabId === target.tabId
+    ) {
+      return true;
+    }
+  }
+  for (const [sid, ref] of pages) {
+    if (sid === sessionId || !ref.page) continue;
+    const meta = ref.builtinPageMeta.get(ref.page);
+    if (meta && meta.epoch === target.epoch && meta.tabId === target.tabId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 过滤已被其他会话占坑的共享 user 页签，返回本会话可见目标集及被占活动 user 页（供 carryUrl 延续）。 */
+export function filterUnclaimedBuiltinTargets(
+  rawTargets: readonly BuiltinAgentTabTarget[],
+  isClaimedByOther: (target: BuiltinAgentTabTarget) => boolean,
+): {
+  targets: BuiltinAgentTabTarget[];
+  claimedOtherUser?: BuiltinAgentTabTarget;
+} {
+  let claimedOtherUser: BuiltinAgentTabTarget | undefined;
+  const targets: BuiltinAgentTabTarget[] = [];
+  for (const t of rawTargets) {
+    if (t.owner === "user" && isClaimedByOther(t)) {
+      if (!claimedOtherUser && t.active) claimedOtherUser = t;
+      continue;
+    }
+    targets.push(t);
+  }
+  return { targets, claimedOtherUser };
+}

@@ -27,8 +27,10 @@ import {
 } from "./pageIdentity";
 import {
   builtinUrlHealthFields,
+  filterUnclaimedBuiltinTargets,
   formatBuiltinNewPageError,
   formatCloseQuotaSuffix,
+  isBuiltinTabClaimedByOther,
   markAgentTabClosed,
   matchesBuiltinOwnerFilter,
   parseListOwnerFilter,
@@ -267,7 +269,10 @@ async function runBuiltinSinglePage(
     !host.pageActionPending(ref.page, sessionId)
       ? ref.page
       : undefined;
-  const raw = host.host.agentListTabs(sessionId, { includeFrozen: true });
+  const { targets: raw } = filterUnclaimedBuiltinTargets(
+    host.host.agentListTabs(sessionId, { includeFrozen: true }),
+    (t) => isBuiltinTabClaimedByOther(host.ledger, host.pages, sessionId, t),
+  );
   const rec = bound ? host.ledger.recordOf(bound) : undefined;
   const tab =
     (rec?.builtin ? raw.find((t) => t.tabId === rec.builtin!.tabId) : undefined) ??
@@ -407,7 +412,10 @@ async function runBuiltinListPages(
     if (rec.owner === sessionId && !byTab.has(key))
       byTab.set(key, { id: rec.id, builtin: rec.key });
   }
-  const raw = host.host.agentListTabs(sessionId, { includeFrozen: true });
+  const { targets: raw } = filterUnclaimedBuiltinTargets(
+    host.host.agentListTabs(sessionId, { includeFrozen: true }),
+    (t) => isBuiltinTabClaimedByOther(host.ledger, host.pages, sessionId, t),
+  );
   const ordered = [
     ...raw.filter((t) => t.owner === "agent"),
     ...raw.filter((t) => t.owner === "user"),

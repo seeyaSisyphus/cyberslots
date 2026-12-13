@@ -866,4 +866,182 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(show).toHaveBeenCalledTimes(1);
     expect(focus).toHaveBeenCalledTimes(1);
   });
+
+  it("setGroupResolver：子代理共享父组并继承父 root（防 worktree 触发 syncSessions 误删），且按创建者隔离 agent 页签", async () => {
+    const groups = new Map<string, WebGroup>();
+    let tabSeq = 0;
+    const createGroupCalls: Array<{ sessionId: string; root: string }> = [];
+    const tabCloseCalls: Array<{ sessionId: string; tabId: string }> = [];
+    const activateCalls: Array<{ sessionId: string; tabId: string }> = [];
+
+    const makeFakeTab = (
+      id: string,
+      owner: "user" | "agent",
+      sessionId: string,
+      opts?: { wcId?: number; frameId?: string; frozen?: boolean },
+    ): WebTab =>
+      ({
+        id,
+        owner,
+        sessionId,
+        frozen: Boolean(opts?.frozen),
+        dead: false,
+        url: `https://${id}.test/`,
+        title: id,
+        mainFrameId: opts?.frameId ?? `frame-${id}`,
+        frameReady: !opts?.frozen,
+        captureReady: !opts?.frozen,
+        debuggerDeferred: false,
+        layerContexts: new Map(),
+        netSessions: new Map(),
+        netDisabledSessions: new Set(),
+        consoleSeq: 0,
+        consoleLog: [],
+        consoleErrors: [],
+        consoleErrorEntries: [],
+        debugPending: { console: [], network: [] },
+        dbg: { isAttached: () => true, sendCommand: async () => ({}) },
+        view: opts?.frozen
+          ? null
+          : {
+              webContents: {
+                id: opts?.wcId ?? ++tabSeq + 500,
+                isDestroyed: () => false,
+                loadURL: vi.fn(async () => undefined),
+                getURL: () => `https://${id}.test/`,
+                setBackgroundThrottling: vi.fn(),
+                enableDeviceEmulation: vi.fn(),
+              },
+              getBounds: () => ({ x: 0, y: 0, width: owner === "user" ? 800 : 0, height: owner === "user" ? 600 : 0 }),
+              setBounds: vi.fn(),
+            },
+      }) as unknown as WebTab;
+
+    const env = {
+      groups,
+      getWin: () => ({
+        isDestroyed: () => false,
+        isMinimized: () => false,
+        isVisible: () => true,
+        contentView: { addChildView: vi.fn(), children: [] },
+      }),
+      tabLimit: () => 20,
+      activeTab: (g: WebGroup) => g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0]!,
+      createGroup: (sessionId: string, _url: string, root: string) => {
+        createGroupCalls.push({ sessionId, root });
+        const g = {
+          sessionId,
+          root,
+          epoch: 1,
+          tabSeq: 0,
+          tabs: [],
+          activeTabId: "",
+          popped: false,
+          popup: null,
+          popupOverlayOpen: false,
+        } as unknown as WebGroup;
+        groups.set(sessionId, g);
+        return g;
+      },
+      activateTab: (sessionId: string, tabId: string) => {
+        activateCalls.push({ sessionId, tabId });
+        const g = groups.get(sessionId);
+        if (g) g.activeTabId = tabId;
+      },
+      tabClose: (sessionId: string, tabId: string) => {
+        tabCloseCalls.push({ sessionId, tabId });
+        const g = groups.get(sessionId);
+        if (g) g.tabs = g.tabs.filter((t) => t.id !== tabId);
+      },
+      recreateTab: vi.fn(),
+      buildView: (g: WebGroup, tab: WebTab) => {
+        const fake = makeFakeTab(tab.id, tab.owner, tab.sessionId, {
+          wcId: 600 + ++tabSeq,
+          frameId: `frame-${tab.id}`,
+        });
+        tab.mainFrameId = fake.mainFrameId;
+        (tab as unknown as { captureReady: boolean }).captureReady = true;
+        (tab as unknown as { frameReady: boolean }).frameReady = true;
+        (tab as unknown as { dbg: unknown }).dbg = fake.dbg;
+        void g;
+        return fake.view!;
+      },
+      ensureDebugger: vi.fn(async () => ({ isAttached: () => true, sendCommand: async () => ({}) })),
+      captureFlags: (tab: WebTab) => ({
+        captureReady: tab.captureReady,
+        frameReady: tab.frameReady,
+        mainFrameId: tab.mainFrameId,
+      }),
+      markAgentInput: vi.fn(),
+      onLayerMessage: vi.fn(),
+      onNotifyMessage: vi.fn(),
+      pushState: vi.fn(),
+      send: vi.fn(),
+    } as unknown as WebAgentBridgeEnv;
+
+    const host = new WebAgentBridgeHost(env);
+    host.setGroupResolver((sid) =>
+      sid === "child-1" || sid === "child-2"
+        ? { groupSessionId: "parent-1", root: "/repo/parent" }
+        : undefined,
+    );
+
+    // 1. 子代理在 worktree 下懒建父组：必须使用父会话 root，tab.sessionId 归属 child-1
+    const created1 = await host.agentNewTab("child-1", "/repo/worktree-child-1", { isolatedContext: "auth" });
+    expect(created1).not.toBeNull();
+    expect(createGroupCalls).toEqual([{ sessionId: "parent-1", root: "/repo/parent" }]);
+    const parentGroup = groups.get("parent-1")!;
+    expect(parentGroup.tabs[0]!.sessionId).toBe("child-1");
+    expect(parentGroup.tabs[0]!.partitionOverride).toContain("iso-agent-child-1-");
+
+    // 2. 向父组加入 user 页、父自身 agent 页、child-2 agent 页（含冻结页），校验各方 agentListTabs 互不串台
+    const userTab = makeFakeTab("tab-user", "user", "parent-1", { wcId: 701, frameId: "f-u" });
+    const parentAgentTab = makeFakeTab("tab-parent-a", "agent", "parent-1", { wcId: 702, frameId: "f-pa" });
+    const child2FrozenTab = makeFakeTab("tab-c2-frozen", "agent", "child-2", { frozen: true, frameId: "f-c2f" });
+    const child2LiveTab = makeFakeTab("tab-c2-live", "agent", "child-2", { wcId: 703, frameId: "f-c2l" });
+    parentGroup.tabs.push(userTab, parentAgentTab, child2FrozenTab, child2LiveTab);
+    parentGroup.activeTabId = userTab.id;
+
+    expect(host.agentListTabs("child-1", { includeFrozen: true }).map((t) => t.tabId)).toEqual([
+      created1!.tabId,
+      "tab-user",
+    ]);
+    expect(host.agentListTabs("child-2", { includeFrozen: true }).map((t) => t.tabId)).toEqual([
+      "tab-user",
+      "tab-c2-live",
+      "tab-c2-frozen",
+    ]);
+    expect(host.agentListTabs("parent-1", { includeFrozen: true }).map((t) => t.tabId)).toEqual([
+      "tab-user",
+      "tab-parent-a",
+    ]);
+
+    // 3. agentViewReady / agentActivateTab 路由父组，但严禁 child-1 激活 child-2 的私有 agent tab
+    expect(host.agentViewReady("child-1")).toBe(true);
+    expect(host.agentActivateTab("child-1", "tab-c2-live").ok).toBe(false);
+    expect(host.agentActivateTab("child-1", created1!.tabId, { focus: false })).toEqual({
+      ok: true,
+      visible: false,
+      popped: false,
+    });
+    expect(activateCalls).toContainEqual({ sessionId: "parent-1", tabId: created1!.tabId });
+    parentGroup.activeTabId = userTab.id;
+
+    // 4. 关闭权限与回合回收严格按创建者隔离
+    await expect(host.agentCloseTab("child-1", "tab-c2-live")).resolves.toBe(false);
+    await expect(host.agentCloseTab("child-1", "tab-user")).resolves.toBe(false);
+    expect(tabCloseCalls).toHaveLength(0);
+
+    host.closeAgentTabs("child-1");
+    expect(tabCloseCalls).toEqual([{ sessionId: "parent-1", tabId: created1!.tabId }]);
+    expect(parentGroup.tabs.map((t) => t.id)).toEqual([
+      "tab-user",
+      "tab-parent-a",
+      "tab-c2-frozen",
+      "tab-c2-live",
+    ]);
+
+    await expect(host.agentCloseTab("child-2", "tab-c2-live")).resolves.toBe(true);
+    expect(tabCloseCalls.at(-1)).toEqual({ sessionId: "parent-1", tabId: "tab-c2-live" });
+  });
 });

@@ -570,6 +570,9 @@ export class SessionEventRouter {
         log.warn('session', 'external envelope IPC send failed', { sessionId: envelope.sessionId }, err);
       }
     }
+    // Notify local subscribers (e.g. XAgent ApprovalRelay) after folding and IPC dispatch
+    // so synchronous listeners cannot resolve before the permission card has folded.
+    this.emitLocal(raw.sessionId, raw.event);
     return envelope;
   }
 

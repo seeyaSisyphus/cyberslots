@@ -138,13 +138,22 @@ export function formatUrlHost(
   }
 }
 
-/** 将会话 ID 解析为可读标题（与 ControlStatusBadges 既有短 id 回退同源）。 */
+/** 将会话 ID 解析为可读标题（优先直接匹配会话标题，次之以宿主标题+来源标签拼接，最后回退短 id）。 */
 export function resolveSessionDisplayName(
   sessions: ReadonlyArray<{ id: string; title?: string }>,
   sessionId: string | undefined,
+  opts?: { hostSessionId?: string; hostLabel?: string },
 ): string | undefined {
   if (!sessionId) return undefined;
-  return sessions.find((m) => m.id === sessionId)?.title || sessionId.slice(0, 8);
+  const direct = sessions.find((m) => m.id === sessionId)?.title;
+  if (direct) return direct;
+  const hostId = opts?.hostSessionId;
+  if (hostId) {
+    const hostTitle = sessions.find((m) => m.id === hostId)?.title || hostId.slice(0, 8);
+    const label = opts?.hostLabel?.trim();
+    return label ? `${hostTitle} · ${label}` : hostTitle;
+  }
+  return sessionId.slice(0, 8);
 }
 
 /** 判断会话是否属于无独立内置浏览器的子会话（sidechat 分支或赛马选手）。 */

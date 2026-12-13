@@ -164,6 +164,10 @@ export interface BrowserSessionTabSummary {
 /** 渲染层「浏览器活动中心」单会话活动投影。 */
 export interface BrowserSessionActivity {
   sessionId: string;
+  /** 派生子会话归属的宿主可见会话 ID（如 xagent → 父会话 ID）。 */
+  hostSessionId?: string;
+  /** 派生子会话附加来源标签（如 Codex · reviewer）。 */
+  hostLabel?: string;
   /** 会话首次进入浏览器服务的单调序号，供同优先级桶内防跳动稳定排序。 */
   order: number;
   state: BrowserSessionActivityState;
@@ -202,6 +206,8 @@ export interface BrowserRevealResult {
   mode?: 'dock' | 'popup';
   tabId?: string;
   pageId?: string;
+  /** 派生子会话 dock 态应切回并展开右侧网页面板的宿主会话 ID。 */
+  hostSessionId?: string;
   reason?: 'stale' | 'unsupported' | 'unavailable';
 }
 
@@ -278,6 +284,10 @@ export type RemoteInputAction =
 export interface ComputerPanelState {
   /** 当前占用电脑控制的会话（write 独占：首个写动作获取，空闲超时/会话关闭释放）；无 = 空闲。 */
   ownerSessionId?: string;
+  /** 派生子会话占用时关联的宿主可见会话 ID（跳转目标）。 */
+  ownerHostSessionId?: string;
+  /** 派生子会话占用时的来源标签（如 Codex · reviewer）。 */
+  ownerHostLabel?: string;
   /** 占用空闲释放时间戳（ms）；无 = 不过期。 */
   ownerExpiresAt?: number;
   status: ComputerServiceStatus;

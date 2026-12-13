@@ -1055,4 +1055,99 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     expect(barsSrc).toContain('icon: AppWindow');
     expect(barsSrc).not.toContain('Globe');
   });
+
+  it('xagent 派生子会话：活动中心展示宿主标题与角色、去审批与查看页面跳回父会话，电脑控制胶囊展示并跳转宿主会话', async () => {
+    browserRevealSpy.mockResolvedValueOnce({
+      ok: true,
+      mode: 'dock',
+      tabId: 'tab-child-1',
+      pageId: 'p-child-1',
+      hostSessionId: 's2',
+    });
+
+    useChatStore.setState({
+      activeSessionId: 's1',
+      dashboardOpen: false,
+      sessions: [makeSession('s1', '主会话'), makeSession('s2', '测试会话')],
+      browser: {
+        status: 'running',
+        mode: 'builtin',
+        actions: [],
+        acting: false,
+        sessions: [
+          {
+            sessionId: 'child-xagent-1',
+            hostSessionId: 's2',
+            hostLabel: 'Codex · reviewer',
+            order: 1,
+            state: 'awaiting',
+            pageId: 'p-child-1',
+            pageTitle: '子代理页面',
+            pageUrl: 'https://subagent.example.test/',
+            tabCount: 1,
+            tabs: [
+              {
+                pageId: 'p-child-1',
+                title: '子代理页面',
+                url: 'https://subagent.example.test/',
+                active: true,
+                tabOwner: 'agent',
+                canReveal: true,
+              },
+            ],
+            pendingApproval: {
+              requestId: 'browser:child-req-1',
+              summary: '点击 uid=7',
+              requestedAt: Date.now(),
+            },
+            recentActions: [],
+            canReveal: true,
+          },
+        ],
+      } satisfies BrowserPanelState,
+      computer: {
+        status: 'running',
+        locked: false,
+        acting: false,
+        ownerSessionId: 'child-xagent-1',
+        ownerHostSessionId: 's2',
+        ownerHostLabel: 'Codex · reviewer',
+        ownerExpiresAt: Date.now() + 180_000,
+        actions: [],
+      },
+    });
+
+    const { host } = mountEl(<ControlStatusBadges />);
+
+    // 1. 浏览器活动中心行显示宿主标题 + 子代理标签，「去审批」跳转到父会话 s2
+    const bBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!;
+    act(() => bBtn.click());
+    const bPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(bPanel.textContent).toContain('测试会话 · Codex · reviewer');
+
+    act(() => bPanel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-child-xagent-1"]')!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('s2');
+
+    // 2. 重开面板点击「查看页面」：仍以原始 childSessionId 调 reveal，再切回父会话 s2 展开 web 面板
+    useChatStore.setState({ activeSessionId: 's1', rightPanels: {} });
+    act(() => bBtn.click());
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-child-xagent-1"]')!.click());
+    await flushMicrotasks();
+    expect(browserRevealSpy).toHaveBeenCalledWith('child-xagent-1', 'p-child-1');
+    expect(useChatStore.getState().activeSessionId).toBe('s2');
+    expect(useChatStore.getState().rightPanels.s2).toEqual({ activeTab: 'web', open: true });
+
+    // 3. 电脑控制胶囊显示宿主标题 + 子代理标签，点击「切换到该会话」跳回父会话 s2
+    useChatStore.setState({ activeSessionId: 's1' });
+    const cBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-computer"]')!;
+    act(() => cBtn.click());
+    const cPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-computer"]')!;
+    expect(cPanel.textContent).toContain('测试会话 · Codex · reviewer');
+    const jumpBtn = Array.from(cPanel.querySelectorAll('button')).find((b) => b.textContent?.includes('切换到该会话'));
+    expect(jumpBtn).toBeDefined();
+    act(() => jumpBtn!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('s2');
+  });
 });

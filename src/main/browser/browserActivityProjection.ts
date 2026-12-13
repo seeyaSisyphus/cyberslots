@@ -38,6 +38,9 @@ export interface BrowserProjectionContext {
   readonly acting: ActingLedger;
   readonly pendingApprovals: ReadonlyArray<PendingApprovalSnapshot>;
   readonly actions: ReadonlyArray<BrowserActionRecord>;
+  readonly sessionInfo?: (
+    sessionId: string,
+  ) => { hostSessionId?: string; hostLabel?: string } | undefined;
 }
 
 interface InFlightEntry {
@@ -231,9 +234,17 @@ export class BrowserActivityTracker {
 
       const activeTab = tabs.find((tab) => tab.active) ?? tabs[0];
       const order = this.touchOrder(sessionId);
+      const info = ctx.sessionInfo?.(sessionId);
+      const hostSessionId =
+        info?.hostSessionId && info.hostSessionId !== sessionId
+          ? info.hostSessionId
+          : undefined;
+      const hostLabel = hostSessionId && info?.hostLabel ? info.hostLabel : undefined;
 
       out.push({
         sessionId,
+        ...(hostSessionId ? { hostSessionId } : {}),
+        ...(hostLabel ? { hostLabel } : {}),
         order,
         state,
         ...(activeTab?.pageId ? { pageId: activeTab.pageId } : {}),
@@ -400,6 +411,8 @@ export function sessionActivitiesSignature(list: ReadonlyArray<BrowserSessionAct
   return JSON.stringify(
     list.map((s) => [
       s.sessionId,
+      s.hostSessionId ?? "",
+      s.hostLabel ?? "",
       s.state,
       s.pageId ?? "",
       s.pageTitle ?? "",
@@ -436,6 +449,7 @@ export function revealBuiltinSessionPage(
   ledger: PageLedger,
   sessionId: string,
   expectedPageId?: string,
+  hostSessionId?: string,
 ): BrowserRevealResult {
   if (!sessionId) return { ok: false, reason: "unavailable" };
   if (!isBuiltinHost(host)) return { ok: false, reason: "unsupported" };
@@ -485,5 +499,6 @@ export function revealBuiltinSessionPage(
     mode: activated.popped ? "popup" : "dock",
     tabId: matchedTab.tabId,
     pageId: targetPageId,
+    ...(hostSessionId && hostSessionId !== sessionId ? { hostSessionId } : {}),
   };
 }

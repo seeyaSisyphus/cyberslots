@@ -15,10 +15,13 @@ import { sleep, withTimeout } from "../util/async";
 import { BUILTIN_CDP_PROBE_TIMEOUT_MS } from "./browserDomTools";
 import {
   clearAgentTabClosed,
+  filterUnclaimedBuiltinTargets,
   formatBuiltinNewPageError,
   isAgentTabClosed,
+  isBuiltinTabClaimedByOther,
   isHistoryNavTool,
   planBuiltinTarget,
+  prefersAgentTabOnFirstBind,
 } from "./builtinTargetPlan";
 import {
   agentNewTabWithCleanup,
@@ -97,12 +100,15 @@ export function builtinSessionPageImpl(
       if (!isBuiltinHost(host)) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
       const live = ref.page && !ref.page.isClosed() ? ref.page : undefined;
       const boundMeta = live ? ref.builtinPageMeta.get(live) : undefined;
-      const targets = host.agentListTabs(sessionId);
+      const rawTargets = host.agentListTabs(sessionId);
       // 宿主未暴露任何目标集（CDP 桥未就绪 / 单页模式）且桶内已有活页、无 meta 时沿用该页：
       // 此时没有任何 (epoch, tabId, targetId) 身份可复核，任何规划（含 createAgent）都会
       // 丢掉「面板可见时复用当前活动页」的既有语义 → 保持旧单页兼容路径。
-      if (targets.length === 0 && live && !boundMeta) return live;
+      if (rawTargets.length === 0 && live && !boundMeta) return live;
 
+      const { targets, claimedOtherUser } = filterUnclaimedBuiltinTargets(rawTargets, (t) =>
+        isBuiltinTabClaimedByOther(h.ledger, h.pages, sessionId, t),
+      );
       const viewReady = host.agentViewReady(sessionId);
       const plan = planBuiltinTarget({
         agentTabs: h.agentTabs,
@@ -149,7 +155,12 @@ export function builtinSessionPageImpl(
       const root = h.getSessionRoot(sessionId);
       const carryUrl =
         (plan.kind === "existing" || plan.kind === "createAgent" ? plan.carryUrl : undefined) ??
-        intent?.carryUrl;
+        intent?.carryUrl ??
+        (plan.kind === "createAgent" &&
+        claimedOtherUser?.url &&
+        !prefersAgentTabOnFirstBind(intent?.toolName, intent?.args)
+          ? claimedOtherUser.url
+          : undefined);
       let page: Page | undefined;
       let createdTabId: string | undefined;
 
@@ -606,8 +617,16 @@ function adoptBuiltinPageImpl(
   }
   if (!ref.origin || ref.origin !== "builtin") ref.origin = "builtin";
   void syncSessionMockRoutesToPage(ref, page);
-  page.on("close", () => h.onPageGone(sessionId, ref, page));
-  page.on("crash", () => h.onPageGone(sessionId, ref, page));
+  if (!ref.appPageOff?.has(page)) {
+    const onGone = (): void => h.onPageGone(sessionId, ref, page);
+    page.on("close", onGone);
+    page.on("crash", onGone);
+    (ref.appPageOff ??= new Map()).set(page, () => {
+      page.off?.("close", onGone);
+      page.off?.("crash", onGone);
+      ref.appPageOff?.delete(page);
+    });
+  }
 }
 
 export function builtinMetaForTargetImpl(

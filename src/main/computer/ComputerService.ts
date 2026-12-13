@@ -166,7 +166,7 @@ export interface ComputerStreamState {
 }
 
 /** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。 */
-type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean } | undefined;
+type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean; hostSessionId?: string; hostLabel?: string } | undefined;
 
 interface ShotScale {
   screenW: number;
@@ -346,9 +346,22 @@ export class ComputerService {
   getState(): ComputerPanelState {
     // 占用惰性 TTL 在 getState 时计算（不挂定时器）：超空闲期的占用视为已释放。
     const owner = this.effectiveOwner();
+    let ownerExpiresAt: number | undefined;
+    let hostFields: Pick<ComputerPanelState, 'ownerHostSessionId' | 'ownerHostLabel'> | undefined;
+    if (owner) {
+      ownerExpiresAt = owner.lastActionAt + OWNER_IDLE_TTL_MS;
+      const info = this.sessionInfo?.(owner.sessionId);
+      if (info?.hostSessionId && info.hostSessionId !== owner.sessionId) {
+        hostFields = {
+          ownerHostSessionId: info.hostSessionId,
+          ownerHostLabel: info.hostLabel,
+        };
+      }
+    }
     return {
       ownerSessionId: owner?.sessionId,
-      ownerExpiresAt: owner ? owner.lastActionAt + OWNER_IDLE_TTL_MS : undefined,
+      ...hostFields,
+      ownerExpiresAt,
       status: this.status,
       locked: this.isLocked(),
       screenshot: this.screenshot,

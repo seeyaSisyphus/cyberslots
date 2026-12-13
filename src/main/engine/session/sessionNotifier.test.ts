@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
-import { maybeNotify } from './sessionNotifier';
+import { maybeNotify, notifyGoalComplete, notifySessionError, notifyTaskComplete } from './sessionNotifier';
 
 const meta: SessionMeta = {
   id: 's1',
@@ -109,5 +109,30 @@ describe('maybeNotify permission.request 同 surface 去重', () => {
     const { host, notify } = hostWith([permissionMessage]);
     maybeNotify(host, meta, questionEvent('q1', { isQuestion: false }), () => false);
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('derivedKind === "xagent" 子会话静默跳过全部桌面通知（避免不可点孤儿通知与重复弹窗）', () => {
+    const { host, notify } = hostWith([]);
+    const xagentMeta: SessionMeta = {
+      ...meta,
+      id: 'child-xagent-1',
+      parentId: 's1',
+      derivedKind: 'xagent',
+      title: 'Subagent (reviewer)',
+    };
+
+    maybeNotify(host, xagentMeta, questionEvent('x-q1', { origin: 'browser', isQuestion: false }), () => false);
+    maybeNotify(host, xagentMeta, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, () => false);
+    maybeNotify(host, xagentMeta, { type: 'error', turnId: 1, message: 'boom', source: 'engine' }, () => false);
+    maybeNotify(host, xagentMeta, { type: 'turn.retry.exhausted', turnId: 1, retryId: 'r-1', attempts: 3, message: 'fail' }, () => false);
+    notifyGoalComplete(host, xagentMeta, 'finish goal');
+    notifyTaskComplete(host, xagentMeta);
+    notifySessionError(host, xagentMeta, 'err');
+
+    expect(notify).not.toHaveBeenCalled();
+
+    // 对照：普通会话同一事件正常触发通知
+    maybeNotify(host, meta, questionEvent('normal-q1'), () => false);
+    expect(notify).toHaveBeenCalledTimes(1);
   });
 });

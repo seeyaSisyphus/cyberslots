@@ -721,4 +721,141 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     expect(bgPopup.listenerCount('framenavigated')).toBe(0);
     expect(pushedStates(send).at(-1)?.sessions?.some((s) => s.sessionId === 's1')).toBe(false);
   });
+
+  it('builtin 派生子会话：投影携带 hostSessionId/hostLabel，reveal 回传 hostSessionId，共享 user 页已被父占位时零等待转入独立 agent 页并在 releaseSession 摘净监听', async () => {
+    const pages: FakePage[] = [];
+    const ctx = {
+      pages: () => pages.filter((p) => !p.closed),
+      newPage: async () => {
+        const p = new FakePage('unused');
+        pages.push(p);
+        return p;
+      },
+      newCDPSession: async (p: FakePage) => fakeCdpSession(p),
+    };
+    const userPage = new FakePage('tgt-u', { url: 'https://user.test/', goto: 'navigate', evaluate: () => true });
+    userPage.ctx = ctx as never;
+    const childAgentPage = new FakePage('tgt-ca', { url: 'about:blank', goto: 'navigate', evaluate: () => true });
+    childAgentPage.ctx = ctx as never;
+    pages.push(userPage);
+
+    const tabs: Array<BuiltinAgentTabTarget & { ownerSessionId?: string }> = [
+      { targetId: 'tgt-u', tabId: 'tab-u', epoch: 1, sessionId: 'parent-1', webContentsId: 10, url: 'https://user.test/', title: 'User', owner: 'user', active: true, visible: true },
+    ];
+    const agentActivateTab = vi.fn(() => ({ ok: true, visible: true, popped: false }));
+    const agentNewTab = vi.fn(async (sid: string) => {
+      if (!pages.includes(childAgentPage)) pages.push(childAgentPage);
+      tabs.push({
+        targetId: 'tgt-ca',
+        tabId: 'tab-ca',
+        epoch: 1,
+        sessionId: 'parent-1',
+        ownerSessionId: sid,
+        webContentsId: 11,
+        url: 'about:blank',
+        title: 'Agent',
+        owner: 'agent',
+        active: false,
+        visible: false,
+      });
+      return { targetId: 'tgt-ca', tabId: 'tab-ca' };
+    });
+
+    const builtinHost: BuiltinBrowserHostLike = {
+      mode: 'builtin' as const,
+      running: true,
+      setExitHook: vi.fn(),
+      setTargetsChangedHook: vi.fn(),
+      ensure: async () => 9222,
+      stop: vi.fn(),
+      ensureAgentTab: async () => ({ targetId: 'tgt-u' }),
+      agentListTabs: vi.fn((sid: string) =>
+        tabs.filter((t) => t.owner === 'user' || (t.ownerSessionId ?? t.sessionId) === sid),
+      ),
+      agentNewTab,
+      agentCloseTab: vi.fn(async () => true),
+      closeAgentTabs: vi.fn((sid: string) => {
+        for (let i = tabs.length - 1; i >= 0; i--) {
+          if (tabs[i]!.owner === 'agent' && tabs[i]!.ownerSessionId === sid) tabs.splice(i, 1);
+        }
+      }),
+      agentMountZeroBounds: vi.fn(),
+      agentSetBackgroundViewport: vi.fn(),
+      agentActivateTab,
+      agentViewReady: () => true,
+      onAgentViewReady: () => () => undefined,
+    };
+
+    const svc = new BrowserService({
+      get: () => ({
+        browserUse: {
+          enabled: true,
+          mode: 'builtin',
+          warmStart: false,
+          navWhitelist: [],
+          devtoolsWhitelist: [],
+          agentTabs: true,
+          devtoolsReadPolicy: 'ask',
+        },
+        fsGuard: {},
+      }),
+    } as never);
+    svc.attach({ isDestroyed: () => false, send: vi.fn() } as never);
+    svc.bindSessionResolver(((sid: string) =>
+      sid === 'child-1'
+        ? { engine: 'codex', permissionMode: 'yolo', hostSessionId: 'parent-1', hostLabel: 'Codex · reviewer' }
+        : { engine: 'claude', permissionMode: 'yolo' }) as never);
+
+    const anySvc = svc as unknown as {
+      host: BuiltinBrowserHostLike;
+      status: string;
+      pwBrowser: unknown;
+      mcp: unknown;
+      pages: Map<string, { page?: unknown }>;
+    };
+    anySvc.host = builtinHost;
+    anySvc.status = 'running';
+    anySvc.pwBrowser = { isConnected: () => true, contexts: () => [ctx], close: async () => undefined };
+    anySvc.mcp = { ensure: async () => undefined, close: async () => undefined, forgetSession: vi.fn() };
+
+    // 1) 父会话先读取/占坑 userPage；随后子代理 snapshot 必须零超时转建独立 agent tab 并带入 user.test URL
+    await svc.execute('parent-1', 'snapshot', {});
+    expect(anySvc.pages.get('parent-1')?.page).toBe(userPage);
+
+    const childSnap = await svc.execute('child-1', 'snapshot', {});
+    expect(childSnap.isError).toBeUndefined();
+    expect(agentNewTab).toHaveBeenCalledTimes(1);
+    expect(anySvc.pages.get('child-1')?.page).toBe(childAgentPage);
+    expect(childAgentPage.url()).toBe('https://user.test/');
+
+    // 2) 活动投影必须包含 hostSessionId / hostLabel，revealSessionPage 返回 hostSessionId 且不篡改绑定
+    const childActivity = svc.getState().sessions?.find((s) => s.sessionId === 'child-1');
+    expect(childActivity).toMatchObject({
+      sessionId: 'child-1',
+      hostSessionId: 'parent-1',
+      hostLabel: 'Codex · reviewer',
+      canReveal: true,
+    });
+    const revealRes = svc.revealSessionPage('child-1', childActivity?.pageId);
+    expect(revealRes).toMatchObject({
+      ok: true,
+      mode: 'dock',
+      tabId: 'tab-ca',
+      hostSessionId: 'parent-1',
+    });
+    expect(anySvc.pages.get('child-1')?.page).toBe(childAgentPage);
+
+    // 3) 若子代理独立认领并绑定共享 userPage 后释放会话，必须通过 appPageOff 摘净 close/crash 监听
+    await svc.releaseSession('parent-1');
+    await svc.releaseSession('child-1');
+    expect(userPage.listenerCount('close')).toBe(0);
+    expect(userPage.listenerCount('crash')).toBe(0);
+
+    await svc.execute('child-1', 'snapshot', {});
+    expect(anySvc.pages.get('child-1')?.page).toBe(userPage);
+    expect(userPage.listenerCount('close')).toBeGreaterThan(0);
+    await svc.releaseSession('child-1');
+    expect(userPage.listenerCount('close')).toBe(0);
+    expect(userPage.listenerCount('crash')).toBe(0);
+  });
 });
