@@ -86,11 +86,15 @@ describe('SessionCard 追加指令空间利用率与悬浮胶囊交互契约', (
     expect(card).not.toBeNull();
     expect(card?.className).toContain('relative');
 
-    // 右上角有绝对定位的悬浮胶囊，采用 gap-1 间距与 24px 按钮防误触
+    // 右上角有绝对定位的悬浮胶囊，采用 gap-1 间距与 24px 按钮防误触；link 拖拽手柄收于胶囊首位与右侧按钮水平对齐、等距
     const capsule = card?.querySelector('.absolute.right-2\\.5.top-2\\.5');
     expect(capsule).not.toBeNull();
     expect(capsule?.className).toContain('gap-1');
-    for (const btn of Array.from(capsule!.querySelectorAll('button'))) {
+    expect(capsule?.className).toContain('items-center');
+    const capsuleButtons = Array.from(capsule!.querySelectorAll('button'));
+    expect(capsuleButtons[0]?.hasAttribute('data-session-drag-handle')).toBe(true);
+    expect(card?.querySelectorAll('[data-session-drag-handle]').length).toBe(1);
+    for (const btn of capsuleButtons) {
       expect(btn.className).toContain('h-6');
       expect(btn.className).toContain('w-6');
     }
@@ -158,7 +162,7 @@ describe('SessionCard 追加指令空间利用率与悬浮胶囊交互契约', (
     );
 
     // 点击打开
-    const steerBtn = container.querySelector('.absolute button');
+    const steerBtn = container.querySelector('button[aria-label="追加指令"]');
     await act(async () => {
       steerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });

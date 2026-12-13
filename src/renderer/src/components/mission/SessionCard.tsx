@@ -317,7 +317,6 @@ function SessionCard({
           <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
         </RowIconSlot>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
-        <SessionDragHandle meta={meta} displayTitle={meta.title} />
         {/* 常规态右侧：未读点 + 状态指示 + 相对时间（hover/打开追加时淡出让位给操作胶囊） */}
         <div
           className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${
@@ -361,6 +360,7 @@ function SessionCard({
         }`}
         onClick={(e) => e.stopPropagation()}
       >
+        <SessionDragHandle meta={meta} displayTitle={meta.title} />
         <Tip content={t('mcSteerTitle')}>
           <button
             type="button"

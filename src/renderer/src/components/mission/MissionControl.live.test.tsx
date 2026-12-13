@@ -1826,14 +1826,17 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(row2.textContent).toContain('alpha');
     expect(row2.textContent).not.toContain('已完成');
 
-    // 操作胶囊锚定右上角 right-2.5 top-2.5（与 SessionCard 同位），采用防误触 24px 按钮与 gap-1 间距
+    // 操作胶囊锚定右上角 right-2.5 top-2.5（与 SessionCard 同位），采用防误触 24px 按钮与 gap-1 间距；link 拖拽手柄收于胶囊首位与右侧按钮水平对齐、等距
+    expect(row1.querySelector('[data-session-drag-handle]')).toBeNull();
     const navBtn = card.querySelector<HTMLButtonElement>('button[aria-label="查看完整对话"]')!;
     const actionPill = navBtn.closest('div.absolute')!;
     expect(actionPill.className).toContain('right-2.5');
     expect(actionPill.className).toContain('top-2.5');
     expect(actionPill.className).toContain('gap-1');
+    expect(actionPill.className).toContain('items-center');
     const pillButtons = Array.from(actionPill.querySelectorAll('button'));
     expect(pillButtons.length).toBeGreaterThanOrEqual(2);
+    expect(pillButtons[0]?.hasAttribute('data-session-drag-handle')).toBe(true);
     for (const btn of pillButtons) {
       expect(btn.className).toContain('h-6');
       expect(btn.className).toContain('w-6');

@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-12-13 追加（总控台卡片 link 拖拽手柄收进右上操作胶囊 —— 24px 同几何 · `gap-1` 等距 · 中线水平对齐，详见 [index.md](index.md) 同日条目与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 末节 · 契约 135 文本同步）**：用户附总控台卡片截图报「总控台 link 图标要和右边图标间距相等，水平对齐」。
+> - **① 判据：功能设计遗漏（手柄只规划了「标题行末尾一个图标位」，从未规划它与右上悬浮胶囊的关系）** —— `SessionDragHandle` 于 2026-12-09 随跨对话链路落地时直接插在标题与「未读点 / 状态 / 相对时间」淡出簇之间，尺寸沿用侧栏行内档 `h-5 w-5`（20px）+ `rounded`；右上操作胶囊却是 `absolute right-2.5 top-2.5` 的独立浮层、内钮一律 24px（`h-6 w-6` + `rounded-md`）。同一个「卡片右上角动作」两套几何：`Link2` 小一档、纵向中心跟着标题行行高浮动，与右侧图标的水平间距还随状态文案与相对时间长度漂移。
+> - **② 手柄几何对齐胶囊（`src/renderer/src/components/sessionLink/SessionDragHandle.tsx`）** —— 按钮类名改 `flex h-6 w-6 … rounded-md`（24px 方框 + 6px 圆角，与胶囊内其余裸按钮同档），`Link2` 仍 13px；`cursor-grab` / `active:cursor-grabbing`、`data-session-drag-handle` 锚点、拖拽 `startSessionNodeDrag` 与点击 info toast 语义不变。
+> - **③ 两视图同步移入胶囊首位（`src/renderer/src/components/mission/SessionCard.tsx` / `LiveSessionCard.tsx`）** —— 概览卡与实况卡均把 `<SessionDragHandle />` 从标题行删除、作为右上胶囊的**第一个子节点**插入：胶囊本身 `flex items-center gap-1`，`Tip` 只 `cloneElement` 注入事件不套外壳，于是手柄与右侧按钮自动等距 4px、同一 `items-center` 中线贯通，不再受标题与状态文本长度影响；锚点、hover / `focus-within` 淡入置换、`steerOpen` 常显与零高度占位均不变。
+> - **④ 回归锚点与验证** —— `SessionCard.steer.test.tsx` 断言胶囊 `items-center` / 首钮为手柄 / 整卡仅一个手柄 / 胶囊按钮均 `h-6 w-6`，并把「打开追加指令」取钮选择器由 `.absolute button` 改为 `button[aria-label="追加指令"]`（旧选择器会命中新首位手柄）；`MissionControl.live.test.tsx` 断言实况卡标题行无手柄、胶囊 `items-center`、`pillButtons[0]` 即手柄。定向 `npx vitest run` **4 文件 / 73 例全绿**；`npm run typecheck` 四段 exit 0、`npm run lint` 91 ≤ 基线 105、`scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：悬停卡片右上角，`Link2` 与右侧图标等宽等距、中心线水平贯通，按住仍可正常拖拽。
+> - **⑤ 行为口诀** —— **「右上角的动作都住在同一个胶囊里：同一 24px 几何、同一 4px 间距，手柄也不例外」**。
+>
+> 最后更新：2026-12-13（**总控台卡片 link 拖拽手柄收进右上操作胶囊** —— 判据属功能设计遗漏（手柄只规划「标题行一个图标位」，20px 行内档与胶囊 24px 裸按钮两套几何）。`SessionDragHandle` 改 `h-6 w-6 rounded-md`，概览卡与实况卡均移入 `right-2.5 top-2.5` 悬浮胶囊首位，随胶囊 `items-center gap-1` 等距 4px、中线对齐；拖拽 / toast / 锚点语义与淡入置换不变。定向 4 文件 73 例全绿、`typecheck` 四段 exit 0、`lint` 91 ≤ 105、`scope:check` 通过，按契约 417 未跑全量，真机**待用户实测**）
+
 > 🆕 **2026-12-12 追加（全新安装默认外观改为英文 + 深色 —— 默认值单一真源 · 首帧兜底同口径 · legacy 显式值不被默认变更覆盖，详见 [index.md](index.md) 同日条目与 [04-features/04-10-settings.md](04-features/04-10-settings.md) 置顶条目 · 新增契约 805）**：用户先提「新用户引导里，默认的语言是英文」，核对代码与全新数据目录实测后确认现状其实是中文默认（`DEFAULTS.language = 'zh'` / `themeMode = 'light'`），随后拍板「默认改成英文」「默认深色」。
 > - **① 判据：默认口径变更（用户拍板）+ 一处由变更引出的收口** —— 全新安装外观（语言 / 主题）此前按「中文 + 浅色」定，对外开源后新用户第一屏就是中文浅色；改默认本身是产品决策，但 `migrate` 的 legacy `theme` 分支写成「非 `dark` 即 `DEFAULTS.themeMode`」，默认翻深后会把老配置里显式 `theme: 'light'` 静默改成深色 —— 属同一变更必须一并收口的存量写法。
 > - **② 单一真源（`src/main/config/settings.ts`）** —— `DEFAULTS.themeMode: 'light' → 'dark'`、`DEFAULTS.language: 'zh' → 'en'`；只在「首装无 settings.json」或「老配置缺字段」时生效，已存 `language` / `themeMode` 原样保留。

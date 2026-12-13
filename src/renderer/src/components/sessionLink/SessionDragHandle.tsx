@@ -47,7 +47,7 @@ export function SessionDragHandle({
           e.stopPropagation();
           showToast({ message: t('sessionLinkDragClickToast'), kind: 'info' });
         }}
-        className="flex h-5 w-5 shrink-0 cursor-grab items-center justify-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink active:cursor-grabbing"
+        className="flex h-6 w-6 shrink-0 cursor-grab items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink active:cursor-grabbing"
       >
         <Link2 size={13} />
       </button>

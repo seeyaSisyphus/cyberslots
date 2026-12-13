@@ -282,7 +282,6 @@ function LiveSessionCardInner({
               {meta.title || t('sessionFallback')}
             </button>
           </Tip>
-          <SessionDragHandle meta={meta} displayTitle={meta.title || t('sessionFallback')} />
           <div className="flex shrink-0 items-center gap-1.5 transition-opacity duration-150 group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0">
             {model.unreadVisible && (
               <Tip content={t('unreadDoneTitle')} side="bottom">
@@ -355,6 +354,7 @@ function LiveSessionCardInner({
         className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-1 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 opacity-0 shadow-sm transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
         onClick={(e) => e.stopPropagation()}
       >
+        <SessionDragHandle meta={meta} displayTitle={meta.title || t('sessionFallback')} />
         {model.canMarkRead && (
           <IconButton
             bare
