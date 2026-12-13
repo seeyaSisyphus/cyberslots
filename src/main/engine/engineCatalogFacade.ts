@@ -417,16 +417,20 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
   }],
   ['opencode', ({ ocCatalog, hiddenOc }) => {
     if (!ocCatalog || ocCatalog.error) return undefined;
+    const providerNames = collectProviderNames(ocCatalog.models);
     return {
       models: ocCatalog.models
         .filter((m) => !hiddenOc.has(m.slug))
-        .map((m) => opt(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.providerID, m.providerName ?? m.providerID)),
+        .map((m) => {
+          const providerLabel = providerNames[m.providerID] ?? m.providerName ?? m.providerID;
+          return opt(m.slug, `${providerLabel} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.providerID, providerLabel);
+        }),
       defaultEfforts: engineDefaultEfforts('opencode'),
       visibility: {
         rows: ocCatalog.models.map((m) => ({
           slug: m.slug,
           providerID: m.providerID,
-          providerName: m.providerName ?? m.providerID,
+          providerName: providerNames[m.providerID] ?? m.providerName ?? m.providerID,
           label: m.displayName ?? m.modelID,
           ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
         })),
@@ -435,6 +439,12 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
   }],
   ['omp', ({ ompCatalog, hiddenOmp }) => {
     if (!ompCatalog || ompCatalog.error) return undefined;
+    const providerNames: Record<string, string> = {};
+    for (const m of ompCatalog.models) {
+      if (m.provider && m.providerName && !(m.provider in providerNames)) {
+        providerNames[m.provider] = m.providerName;
+      }
+    }
     return {
       models: ompCatalog.models
         .filter((m) => !hiddenOmp.has(m.slug))
@@ -443,6 +453,7 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
           `${m.provider} / ${m.displayName ?? m.modelID}`,
           m.reasoning === false ? [] : m.efforts?.length ? [...OMP_BASE_EFFORTS, ...m.efforts] : OMP_BASE_EFFORTS,
           m.provider,
+          modelProviderLabel(m.provider, providerNames),
         )),
       defaultEfforts: engineDefaultEfforts('omp'),
       visibility: {

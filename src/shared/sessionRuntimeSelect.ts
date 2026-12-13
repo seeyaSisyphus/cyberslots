@@ -208,16 +208,36 @@ export function selectRuntimeView(
   const labels = usesClaudeModelLabels(meta.engine) ? ctx.claudeAliasLabels : ctx.catalogLabels;
   if (labels && Object.keys(labels).length) models.labels = labels;
 
-  if (ctx.modelProviders) {
+  // fold.models.catalog 携带运行期 KimiCatalogModel[]（models.update 推送）：
+  // 作为未水合窗口期的 providers 兜底，ctx.modelProviders 优先覆盖。
+  let mergedProviders = ctx.modelProviders;
+  if (fold.models?.catalog?.length) {
+    const foldProviders: Record<string, string> = {};
+    for (const entry of fold.models.catalog) {
+      if (entry.model && entry.provider && !(entry.model in foldProviders)) {
+        foldProviders[entry.model] = entry.provider;
+      }
+    }
+    if (Object.keys(foldProviders).length) {
+      mergedProviders = mergedProviders ? { ...foldProviders, ...mergedProviders } : foldProviders;
+    }
+  }
+
+  const visibleIds =
+    models.current && !models.available.includes(models.current)
+      ? [models.current, ...models.available]
+      : models.available;
+
+  if (mergedProviders) {
     const visible: Record<string, string> = {};
-    for (const id of models.available) {
-      const provider = ctx.modelProviders[id];
+    for (const id of visibleIds) {
+      const provider = mergedProviders[id];
       if (provider) visible[id] = provider;
     }
     if (Object.keys(visible).length) models.providers = visible;
   }
 
-  const providerNames = visibleProviderNames(models.available, ctx.modelProviders, ctx.modelProviderNames);
+  const providerNames = visibleProviderNames(visibleIds, mergedProviders, ctx.modelProviderNames);
   if (providerNames) models.providerNames = providerNames;
 
   const thinking = selectThinking(fold, ctx, currentModelId, models.current);

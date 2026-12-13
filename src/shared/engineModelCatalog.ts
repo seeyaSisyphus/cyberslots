@@ -39,9 +39,11 @@ import {
 } from './types';
 import {
   applyHiddenModels,
+  formatModelHeadingWithProvider,
   hiddenModelSlugs,
   modelDisplayLabel as sharedModelDisplayLabel,
   modelProviderLabel,
+  modelProviderOf,
   type ModelOption,
 } from './modelCatalog';
 import { CLAUDE_LABELS, CLAUDE_MODELS, claudeModelLabel } from './claudeModelLabels';
@@ -444,6 +446,56 @@ export function engineUsesCatalogProvider(engine: string | undefined): boolean {
 
 export function engineUsesDshCatalog(engine: string | undefined): boolean {
   return engineManifest(engine)?.usesDshCatalog === true;
+}
+
+/** 引擎的模型目录是否具备 provider 维度（多 provider 引擎：omp / opencode / dsh / pi / kimi）。 */
+export function engineHasModelProvider(engine: string | undefined): boolean {
+  const m = engineManifest(engine);
+  if (!m) return false;
+  return Boolean(
+    m.usesOmpCatalog ||
+    m.usesOpencodeCatalog ||
+    m.usesDshCatalog ||
+    m.usesPiProbeCatalog ||
+    m.usesCatalogProvider,
+  );
+}
+
+/** 目录缺失该 slug 时是否允许回落首段 `/` 作为 provider id（仅 slug 结构恒为 `<provider>/<model>` 的引擎；
+ *  kimi 的 model 键本身即真值，codex / claude / antigravity 无 provider 维度）。 */
+export function engineModelProviderPrefixFallback(engine: string | undefined): boolean {
+  const m = engineManifest(engine);
+  if (!m) return false;
+  return Boolean(m.usesOmpCatalog || m.usesOpencodeCatalog || m.usesDshCatalog || m.usesPiProbeCatalog);
+}
+
+/** 消费侧（移动端 `SessionToolbar` 等）从 wire `runtime.models` 解析单条模型的 provider 分组与友好名。
+ *  与桌面 `createModelGroupResolver` 同口径：无 provider 维度引擎恒返回空；kimi 不回落 slug 首段；
+ *  组头友好名走 `modelProviderLabel(group, providerNames)`。 */
+export function resolveWireModelGroup(
+  engine: string | undefined,
+  value: string,
+  providers?: Readonly<Record<string, string>> | null,
+  providerNames?: Readonly<Record<string, string>> | null,
+): { group: string; groupLabel: string } {
+  if (!value || !engineHasModelProvider(engine)) return { group: '', groupLabel: '' };
+  const known = providers?.[value];
+  const group = known ?? (engineModelProviderPrefixFallback(engine) ? modelProviderOf(value) : '');
+  if (!group) return { group: '', groupLabel: '' };
+  return { group, groupLabel: modelProviderLabel(group, providerNames) };
+}
+
+/** 基于 wire `runtime.models` 计算选择器仪表盘「当前模型」标题（双端同口径契约 102）。 */
+export function wireActiveModelHeading(
+  engine: string | undefined,
+  activeId: string,
+  label: string,
+  providers?: Readonly<Record<string, string>> | null,
+  providerNames?: Readonly<Record<string, string>> | null,
+): string {
+  if (!activeId || !label) return label;
+  const { group, groupLabel } = resolveWireModelGroup(engine, activeId, providers, providerNames);
+  return formatModelHeadingWithProvider(label, group, groupLabel);
 }
 
 /** 引擎是否使用内置静态模型目录（如 claude 别名槽位），无需等待动态拉取模型列表即可视作目录就绪。 */

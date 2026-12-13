@@ -235,4 +235,15 @@ describe('RemoteService models.providerNames 投影（组头友好名）', () =>
     svc.setModelFallback('omp', ['google/glm-5.3']);
     expect(svc.buildRuntimeView(ompMeta).models.providerNames).toBeUndefined();
   });
+
+  it('★ omp setModelProviders + setModelProviderNames 同源投影，且覆盖未入 available 的 current 模型', () => {
+    const ompMeta = { ...OC_META, id: 's7', engine: 'omp', modelId: 'wb/glm-5.3' } as unknown as SessionMeta;
+    const svc = makeService(ompMeta);
+    svc.setModelFallback('omp', ['qoder/ultimate']);
+    svc.setModelProviders('omp', { 'wb/glm-5.3': 'wb', 'qoder/ultimate': 'qoder' });
+    svc.setModelProviderNames('omp', { wb: 'WorkBuddy', qoder: 'Qoder Cloud' });
+    const view = svc.buildRuntimeView(ompMeta);
+    expect(view.models.providers).toEqual({ 'wb/glm-5.3': 'wb', 'qoder/ultimate': 'qoder' });
+    expect(view.models.providerNames).toEqual({ wb: 'WorkBuddy', qoder: 'Qoder Cloud' });
+  });
 });

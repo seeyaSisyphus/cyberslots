@@ -2,7 +2,7 @@ import { fmtCtxWindow } from '@shared/format';
 import { engineUsesCatalogProvider, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
 import type { ModelOption } from '@shared/modelCatalog';
-import { modelProviderLabel } from '@shared/modelCatalog';
+import { formatModelHeadingWithProvider, modelProviderLabel } from '@shared/modelCatalog';
 import type {
   CodexCatalogModel,
   DshCatalog,
@@ -56,7 +56,7 @@ export function createModelGroupResolver(input: ModelGroupSource): (slug: string
   if (engineUsesOmpCatalog(engine)) {
     for (const m of ompCatalog?.models ?? []) {
       set(m.slug, m.provider);
-      if (m.provider && m.providerName) names[m.provider] = m.providerName;
+      if (m.provider && m.providerName && !(m.provider in names)) names[m.provider] = m.providerName;
     }
     labelOf = (p) => modelProviderLabel(p, names);
     prefixFallback = true;
@@ -93,12 +93,6 @@ export function createModelGroupResolver(input: ModelGroupSource): (slug: string
   };
 }
 
-/** label 是否已带 provider 前缀（大小写不敏感；同时认 provider 技术 id 与友好名）。 */
-function hasProviderPrefix(label: string, ...candidates: readonly (string | undefined)[]): boolean {
-  const lower = label.toLowerCase();
-  return candidates.some((c) => !!c && lower.startsWith(`${c.toLowerCase()}/`));
-}
-
 /** 选择器仪表盘「当前模型」标题：多 provider 引擎（目录自带 provider 维度：omp / opencode /
  *  dsh / pi / kimi）一律 `<provider 友好名>/<模型短名>`，短名分属不同 provider 时仪表盘才分得清；
  *  无 provider 维度的引擎（codex / claude / antigravity）与解析不出 provider 的模型保持短名。
@@ -107,10 +101,7 @@ function hasProviderPrefix(label: string, ...candidates: readonly (string | unde
 export function activeModelHeading(input: ModelGroupSource, activeId: string, label: string): string {
   if (!activeId || !label) return label;
   const { group, groupLabel } = createModelGroupResolver(input)(activeId);
-  if (!group) return label;
-  const name = groupLabel || group;
-  if (hasProviderPrefix(label, group, name) || label.toLowerCase() === name.toLowerCase()) return label;
-  return `${name}/${label}`;
+  return formatModelHeadingWithProvider(label, group, groupLabel);
 }
 
 export function buildModelChoices(input: BuildModelChoicesInput): ModelOption[] {

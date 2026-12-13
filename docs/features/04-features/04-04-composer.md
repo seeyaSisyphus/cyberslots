@@ -335,4 +335,25 @@
 - `src/renderer/src/components/composer/modelPickerHelpers.test.ts`（10 例纯函数）：静态品牌表优先、去重双候选与大小写、同名不拼、omp 回落 / kimi 不回落、无 provider 引擎零泄漏、opencode 组头首条、同 slug 首条、条目 `provider === ''` 不误回落、`buildModelChoices` 的 `label` 恒短名。
 - `src/renderer/src/components/Composer.modelPicker.test.tsx` 新增 5 例：omp 多 / 单 provider 前缀且胶囊严格短名、opencode 组头统一与胶囊严格相等（含 Tip 内容）、目录晚到后标题重算（钉 memo 依赖）、pi 目录缺 slug 回落、codex 带 `/` slug 不分组不加前缀。
 - 定向 9 文件 98 例全绿；17 项变异（去重双候选 / 大小写 / omp·kimi·codex 回落开关 / opencode 组头 / `known === undefined` / `set()` 首条 / 列表 label / 胶囊文本与 Tip / memo 依赖）全部被抓，源码还原 md5 一致；`tsc -p tsconfig.web.json` 0 error；hooks-guard / check-reuse / ui-guard / arch-budget-guard / check-engine-literals / check-deps / agents-md / contract-verify 全绿。按契约 417 未跑全量，真机**待用户实测**（运行中实例为旧包，重启或 `npm run dev` 后点开模型胶囊即可验）。
+
+## 手机端同口径补齐与主进程 provider 投影（2026-12-13，双端收口，契约 102 文本同步，260 的分组键同源条款沿用）
+
+### 1. 判据
+用户提出「桌面端不是做了那种多 provider 引擎的模型选择器里面显示 provider 名么，手机端也要，双端同步的」。上一节（2026-12-09）只把前缀落在**桌面**选择器（`activeModelHeading` 直读本地目录），手机端仪表盘主模型行仍只有短名；主进程 `remoteHydrateEngineCatalog` 的 `providers` / `providerNames` 投影也只覆盖 kimi（KAP 目录）与 opencode（设置目录回调），omp / dsh / pi 在手机端只能靠 slug 首段猜 provider（友好名恒缺），且 `session.getRuntime` 的补水合条件只看 `thinking` / `labels` —— 冷启动打开会话、没先逛设置页时手机端拿不到分组与友好名。属**功能设计遗漏**（同一交互只规划了桌面一端 + 投影只按「已接过的两个引擎」规划）。
+
+### 2. 实现
+- `src/shared/modelCatalog.ts`：新增 `formatModelHeadingWithProvider(label, group, groupLabel)` —— 前缀拼接与去重的唯一口径（大小写不敏感、同时认 provider 技术 id 与友好名、短名与友好名同名不重复拼）；`collectProviderNames` 改为同 provider 取**首条非空**友好名，缺友好名才回落 providerID。
+- `src/shared/engineModelCatalog.ts`：新增 `engineHasModelProvider`（omp / opencode / dsh / pi / kimi，按 `EngineManifest` 能力位判定，不写引擎字面量）、`engineModelProviderPrefixFallback`（仅 omp / opencode / dsh / pi）、`resolveWireModelGroup` 与 `wireActiveModelHeading` —— 手机端不持目录，全部基于 wire `runtime.models.providers` / `providerNames`。
+- `src/shared/sessionRuntimeSelect.ts`：`fold.models.catalog`（kimi 实时 `models.update` 帧携带的目录）作为 `providers` 的兜底合并进 `ctx.modelProviders`（水合未到的窗口期也有分组）；`models.current` 纳入可见集，当前模型暂不在 `available` 时也投影 provider / 友好名。
+- `src/main/remote/rpcSessionRoutes.ts`：`remoteHydrateEngineCatalog` 在目录水合后对带 provider 维度的引擎同时落 `setModelProviders` + `setModelProviderNames`（同 provider 首条友好名；空表即显式清表，引擎卸载不留陈旧组头）；kimi 目录为空时回退 `snap.kimi.providers`。
+- `src/main/remote/rpcSessionReadHandlers.ts`：`sessionGetRuntime` 增 `needsProviders`（缺 `providers` 且引擎有 provider 维度时补水合一次，与 `needsThinking` / `needsLabels` 同口径）。
+- `src/main/engine/engineCatalogFacade.ts`：设置页目录 `opencode` / `omp` 的 `providerLabel` 与 `visibility.rows.providerName` 同源首条友好名（omp 仍走静态品牌表，`TRAEWORK` 不会盖掉 `Trae`）。
+- `src/renderer/src/components/composer/modelPickerHelpers.ts`：桌面 `activeModelHeading` 改为复用 `formatModelHeadingWithProvider`（删掉本地 `hasProviderPrefix`），omp 友好名同样取首条 —— 双端只剩一套拼接/去重实现。
+- `mobile/src/components/SessionToolbar.tsx`：抽屉仪表盘主模型行改用 `wireActiveModelHeading(engine, current, label, providers, providerNames)`；二级列表分组改 `resolveWireModelGroup`（codex / claude / antigravity 带 `/` 的 slug 不再误拆、kimi 未命中 `providers` 不回落前缀）；**触发胶囊与二级列表行恒为短名**（契约 102 的宽度敏感位）。
+
+### 3. 验证与回归锚点
+- `src/shared/modelCatalog.test.ts`（拼接/去重、同 provider 首条友好名）、`src/shared/engineModelCatalog.test.ts`（provider 维度判定、kimi 不回落、无 provider 引擎零泄漏）、`src/shared/sessionRuntimeFold.test.ts`（`fold.models.catalog` 兜底 providers + 当前模型纳入可见集）。
+- `src/main/remote/rpcHandler.modelLabels.test.ts`（omp / opencode 水合同落 providers + providerNames；`session.getRuntime` 缺 providers 时自动补水合）、`src/main/remote/remoteService.runtimeLabels.test.ts`（omp providers / providerNames 同源投影）、`src/main/engine/engineCatalogFacade.test.ts`（omp `providerLabel`、opencode 同 provider 首条）。
+- `mobile/src/components/SessionToolbar.labels.test.tsx` 新增 1 例覆盖 opencode / omp / dsh / pi / kimi 与 codex / antigravity 六类口径：仪表盘行 `WB Studio/Claude`、`Trae/MiniMax M4`、`DeepSeek/DeepSeek R1`、`Antigravity/Claude Opus 4.6`、`Kimi/K3.1 Pro`，同名与已带前缀不重复拼，胶囊恒等于短名、二级列表行恒短名、无 provider 引擎不加前缀。
+- `NODE_OPTIONS=--max-old-space-size=4096 npm run typecheck` 四段 exit 0（默认 2GB 堆会在 `typecheck:node` OOM）；`npm run lint` 91 ≤ 基线 105；定向 `npx vitest run` **24 文件 / 311 例全绿**；按契约 417 **未跑全量**。真机 **待用户实测**：手机 PWA 冷启动直接打开 omp / opencode / dsh / pi / kimi 会话（不先逛设置页）→ 点开模型抽屉，仪表盘行显示 `<provider 友好名>/<模型短名>`、列表按 provider 分组且组头为友好名、底栏胶囊与列表行仍是短名；切到 codex / claude / antigravity 会话不出现任何前缀与分组。
 > [← 返回总览](../index.md)

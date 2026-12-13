@@ -586,4 +586,29 @@ describe('engineCatalogFacade', () => {
     expect(clampNonAgy).not.toHaveBeenCalled();
     expect(liveClaude.effort).toBe('max');
   });
+
+  it('omp 模型投影带 providerLabel 且 opencode 同 provider 取首条友好名', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    mockFetchOmpCatalogCached.mockResolvedValueOnce({
+      models: [
+        { slug: 'trae/minimax-m4', provider: 'trae', providerName: 'TRAEWORK', modelID: 'minimax-m4', displayName: 'MiniMax M4' },
+        { slug: 'wb/glm-5.3', provider: 'wb', providerName: 'WorkBuddy', modelID: 'glm-5.3', displayName: 'GLM 5.3' },
+      ],
+    });
+    const opencodeHost = {
+      getCatalog: async () => ({
+        models: [
+          { slug: 'wb/a', providerID: 'wb', providerName: 'WB Studio', modelID: 'a', displayName: 'GPT-5' },
+          { slug: 'wb/b', providerID: 'wb', providerName: 'WB Alt', modelID: 'b', displayName: 'Claude' },
+        ],
+        defaults: {},
+      }),
+    };
+    const onOcProviderNames = vi.fn();
+    const res = await getEngineSettingsCatalog({ settings, opencodeHost, onOcProviderNames }, { force: true });
+    expect(res.omp?.models.map((m) => m.providerLabel)).toEqual(['Trae', 'WorkBuddy']);
+    expect(res.opencode?.models.map((m) => m.providerLabel)).toEqual(['WB Studio', 'WB Studio']);
+    expect(onOcProviderNames).toHaveBeenCalledWith({ wb: 'WB Studio' });
+  });
 });

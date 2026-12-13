@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
+import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, engineHasModelProvider } from '@shared/engineModelCatalog';
 import { ENGINE_MANIFESTS, type EngineModelCatalogSource } from '@shared/engines';
 import type { EngineInfo, SessionSummary } from '@shared/remote';
 import { serializeSelections } from '@shared/selectionChips';
@@ -246,10 +246,29 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
     type HydratedCatalog = {
       efforts?: string[];
       defaultEffort?: string;
-      catalog?: ReadonlyArray<{ slug: string; displayName?: string; efforts?: readonly string[]; defaultEffort?: string }>;
+      catalog?: ReadonlyArray<{
+        slug: string;
+        displayName?: string;
+        provider?: string;
+        providerID?: string;
+        providerName?: string;
+        efforts?: readonly string[];
+        defaultEffort?: string;
+      }>;
     };
     const hydrateFromRuntimeCatalog = async (
-      fetchCat: (() => Promise<{ error?: string; models: ReadonlyArray<{ slug: string; displayName?: string }> }>) | undefined,
+      fetchCat:
+        | (() => Promise<{
+            error?: string;
+            models: ReadonlyArray<{
+              slug: string;
+              displayName?: string;
+              provider?: string;
+              providerID?: string;
+              providerName?: string;
+            }>;
+          }>)
+        | undefined,
     ): Promise<HydratedCatalog> => {
       const info = await deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
       const cat = fetchCat ? await fetchCat().catch(() => null) : null;
@@ -289,6 +308,14 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
           const providers: Record<string, string> = {};
           for (const m of entries) if (m.provider) providers[m.model] = m.provider;
           if (Object.keys(providers).length) deps.service.setModelProviders('kimi', providers);
+        } else if (snap.kimi.providers?.length) {
+          const providers: Record<string, string> = {};
+          for (const p of snap.kimi.providers) {
+            for (const m of p.models) {
+              if (m.alias && p.id && !(m.alias in providers)) providers[m.alias] = p.id;
+            }
+          }
+          if (Object.keys(providers).length) deps.service.setModelProviders?.('kimi', providers);
         }
         return { efforts, defaultEffort, catalog };
       },
@@ -334,7 +361,8 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       'opencode-catalog': () => hydrateFromRuntimeCatalog(deps.opencodeHost ? () => deps.opencodeHost!.getCatalog(false) : undefined),
       'dsh-catalog': () => hydrateFromRuntimeCatalog(deps.dshCatalog ? () => deps.dshCatalog!.get(false) : undefined),
     };
-    const source = ENGINE_MANIFESTS[meta.engine].modelCatalogSource;
+    const manifest = ENGINE_MANIFESTS[meta.engine];
+    const source = manifest.modelCatalogSource;
     const agySlotScope = antigravityAccountPoolSupported(meta.engine)
       ? (meta.antigravityAccountSlot ?? 'active')
       : undefined;
@@ -371,6 +399,22 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       } else {
         deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
         deps.service.setModelFallback(meta.engine, catalog.map((m) => m.slug));
+        if (engineHasModelProvider(meta.engine)) {
+          const providers: Record<string, string> = {};
+          const providerNames: Record<string, string> = {};
+          for (const m of catalog) {
+            const pid = m.provider ?? m.providerID;
+            if (!pid) continue;
+            if (!(m.slug in providers)) providers[m.slug] = pid;
+            if (m.providerName && !(pid in providerNames)) providerNames[pid] = m.providerName;
+          }
+          if (Object.keys(providers).length || manifest.hydratesRemoteCatalog) {
+            deps.service.setModelProviders?.(meta.engine, providers);
+          }
+          if (Object.keys(providerNames).length || manifest.hydratesRemoteCatalog) {
+            deps.service.setModelProviderNames?.(meta.engine, providerNames);
+          }
+        }
       }
     }
     if (efforts?.length) {

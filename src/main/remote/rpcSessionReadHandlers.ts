@@ -9,6 +9,7 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
+import { engineHasModelProvider } from '@shared/engineModelCatalog';
 import { ENGINE_MANIFESTS } from '@shared/engines';
 import { isAnnotationSelection } from '@shared/selectionChips';
 import { xagentDigestFields } from './xagentRpc';
@@ -370,11 +371,13 @@ export async function sessionGetRuntime(host: RpcSessionReadHost, params: Record
   const manifest = ENGINE_MANIFESTS[meta.engine];
   const needsThinking = !view.thinking && manifest.hydratesThinkingFallback;
   const needsLabels = !view.models.labels && manifest.hydratesRemoteCatalog;
+  const needsProviders =
+    !view.models.providers && manifest.hydratesRemoteCatalog && engineHasModelProvider(meta.engine);
   const needsSlotFallback =
     antigravityAccountPoolSupported(meta.engine) &&
     typeof host.deps.service.hasCatalogFallback === 'function' &&
     !host.deps.service.hasCatalogFallback(meta.engine, meta.antigravityAccountSlot);
-  if (needsThinking || needsLabels || needsSlotFallback) {
+  if (needsThinking || needsLabels || needsProviders || needsSlotFallback) {
     await host.hydrateEngineCatalog(meta);
     view = host.deps.service.buildRuntimeView(meta);
   }

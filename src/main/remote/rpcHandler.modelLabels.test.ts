@@ -40,7 +40,10 @@ vi.mock('../config/engineConfigs', () => ({
 }));
 
 /** 可控的 omp 目录（每次 warmUp 都会经 fetchOmpCatalogCached 读它）。 */
-let ompCatalog: { models: Array<{ slug: string; provider: string; modelID: string; displayName?: string }>; error?: string } = { models: [] };
+let ompCatalog: {
+  models: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string }>;
+  error?: string;
+} = { models: [] };
 /** 可控的 KAP 目录（kimi 分支读 `sessions.kimiCatalog()`；`provider` 是分组权威面）。 */
 let kimiCatalog: KimiCatalogModel[] = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({
@@ -95,17 +98,19 @@ const KIMI_META = {
   sidechat: false,
 } as unknown as SessionMeta;
 
-function makeHandler(extra: SessionMeta[] = []): {
+function makeHandler(extra: SessionMeta[] = [], opts: { opencodeModels?: Array<{ slug: string; providerID: string; providerName: string; modelID: string; displayName?: string }> } = {}): {
   rpc: RpcHandler;
   labelCalls: Array<{ engine: string; labels: Record<string, string> }>;
   fallbackCalls: Array<{ engine: string; models: string[] }>;
   providerCalls: Array<{ engine: string; providers: Record<string, string> }>;
+  providerNameCalls: Array<{ engine: string; names: Record<string, string> }>;
   effortCalls: unknown[][];
   thinkingCalls: unknown[][];
 } {
   const labelCalls: Array<{ engine: string; labels: Record<string, string> }> = [];
   const fallbackCalls: Array<{ engine: string; models: string[] }> = [];
   const providerCalls: Array<{ engine: string; providers: Record<string, string> }> = [];
+  const providerNameCalls: Array<{ engine: string; names: Record<string, string> }> = [];
   const effortCalls: unknown[][] = [];
   const thinkingCalls: unknown[][] = [];
   const rpc = new RpcHandler({
@@ -123,6 +128,13 @@ function makeHandler(extra: SessionMeta[] = []): {
       kimiCatalog: async () => kimiCatalog,
       isUndoing: () => false,
     } as never,
+    ...(opts.opencodeModels
+      ? {
+          opencodeHost: {
+            getCatalog: async () => ({ models: opts.opencodeModels!, defaults: {} }),
+          } as never,
+        }
+      : {}),
     notifications: {} as never,
     cron: {} as never,
     registry: {} as never,
@@ -141,11 +153,14 @@ function makeHandler(extra: SessionMeta[] = []): {
       setModelProviders: (engine: string, providers: Record<string, string>) => {
         providerCalls.push({ engine, providers });
       },
+      setModelProviderNames: (engine: string, names: Record<string, string>) => {
+        providerNameCalls.push({ engine, names });
+      },
     } as never,
     webPush: {} as never,
     onSettingsChanged: vi.fn(),
   } as never);
-  return { rpc, labelCalls, fallbackCalls, providerCalls, effortCalls, thinkingCalls };
+  return { rpc, labelCalls, fallbackCalls, providerCalls, providerNameCalls, effortCalls, thinkingCalls };
 }
 
 describe('session.warmUp — 目录模型展示名水合', () => {
@@ -314,5 +329,51 @@ describe('session.warmUp — Pi 冷启动探针水合', () => {
       piInstalled = false;
       piCatalogMod.clearPiCatalog();
     }
+  });
+});
+
+describe('session.warmUp / session.getRuntime — 多 provider 引擎 providers 与 providerNames 水合', () => {
+  it('★ omp 与 opencode 水合同时落 providers 与 providerNames（同 provider 取首条友好名）', async () => {
+    ompCatalog = {
+      models: [
+        { slug: 'wb/glm-5.3', provider: 'wb', providerName: 'WorkBuddy', modelID: 'glm-5.3', displayName: 'GLM 5.3' },
+        { slug: 'wb/alt', provider: 'wb', providerName: 'WB Alt', modelID: 'alt', displayName: 'Alt' },
+      ],
+    };
+    const ocMeta = {
+      id: 'oc-1',
+      engine: 'opencode',
+      modelId: 'wb/b',
+      permissionMode: 'default',
+      planMode: false,
+      archived: false,
+      sidechat: false,
+    } as unknown as SessionMeta;
+    const h = makeHandler([ocMeta], {
+      opencodeModels: [
+        { slug: 'wb/a', providerID: 'wb', providerName: 'WB Studio', modelID: 'a', displayName: 'GPT-5' },
+        { slug: 'wb/b', providerID: 'wb', providerName: 'WB Alt', modelID: 'b', displayName: 'Claude' },
+      ],
+    });
+    await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
+    expect(h.providerCalls).toContainEqual({
+      engine: 'omp',
+      providers: { 'wb/glm-5.3': 'wb', 'wb/alt': 'wb' },
+    });
+    expect(h.providerNameCalls).toContainEqual({
+      engine: 'omp',
+      names: { wb: 'WorkBuddy' },
+    });
+
+    // session.getRuntime 在缺少 providers 时必须自动补水合（无需先打开设置页）
+    await h.rpc.handle('session.getRuntime', { sessionId: 'oc-1' }, ctx);
+    expect(h.providerCalls).toContainEqual({
+      engine: 'opencode',
+      providers: { 'wb/a': 'wb', 'wb/b': 'wb' },
+    });
+    expect(h.providerNameCalls).toContainEqual({
+      engine: 'opencode',
+      names: { wb: 'WB Studio' },
+    });
   });
 });

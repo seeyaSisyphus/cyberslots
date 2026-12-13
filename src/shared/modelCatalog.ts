@@ -136,13 +136,37 @@ export function modelProviderLabel(
 }
 
 /** 目录行 → `provider id → 友好名` 表（组头文案的唯一来源；opencode 的
- *  `providerName` 与 `providerID` 不同名，slug 前缀推不出友好名）。 */
+ *  `providerName` 与 `providerID` 不同名，slug 前缀推不出友好名；同 provider 取首条友好名，契约 102）。 */
 export function collectProviderNames(
   rows: readonly { providerID?: string; providerName?: string }[],
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const row of rows) if (row.providerID) out[row.providerID] = row.providerName ?? row.providerID;
+  for (const row of rows) {
+    if (row.providerID && row.providerName && !(row.providerID in out)) {
+      out[row.providerID] = row.providerName;
+    }
+  }
+  for (const row of rows) {
+    if (row.providerID && !(row.providerID in out)) out[row.providerID] = row.providerID;
+  }
   return out;
+}
+
+/**
+ * 格式化选择器「当前模型」标题（契约 102：多 provider 引擎补 `<provider 友好名>/` 前缀，
+ * 触发胶囊与二级列表行仍保持短名；双端复用同一去重口径）。
+ */
+export function formatModelHeadingWithProvider(
+  label: string,
+  group: string | undefined,
+  groupLabel?: string,
+): string {
+  if (!label || !group) return label;
+  const name = groupLabel || group;
+  const lower = label.toLowerCase();
+  const hasPrefix = [group, name].some((c) => !!c && lower.startsWith(`${c.toLowerCase()}/`));
+  if (hasPrefix || lower === name.toLowerCase()) return label;
+  return `${name}/${label}`;
 }
 
 /** 只投影**当前可见**的 provider 友好名（控帧体积：按 provider 键，非按模型键）。

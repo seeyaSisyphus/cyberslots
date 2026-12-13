@@ -12,12 +12,16 @@ import type { EngineConfigsSnapshot, KimiCatalogModel, KimiConfigModel } from '.
 import {
   claudeModelOptions,
   engineDefaultEfforts,
+  engineHasModelProvider,
   engineModelCatalogKnown,
   engineModelDefault,
   engineModelDefaultEffort,
   engineModelEfforts,
+  engineModelProviderPrefixFallback,
   enumerateEngineModelOptions,
   modelDisplayLabel,
+  resolveWireModelGroup,
+  wireActiveModelHeading,
   type EngineModelSource,
 } from './engineModelCatalog';
 
@@ -355,6 +359,102 @@ describe('engineModelCatalogKnown · 目录就绪判断', () => {
     expect(engineModelCatalogKnown('dsh', populated)).toBe(true);
     expect(engineModelCatalogKnown('pi', populated)).toBe(true);
     expect(engineModelCatalogKnown('antigravity', populated)).toBe(true);
+  });
+});
+
+describe('engineHasModelProvider / engineModelProviderPrefixFallback', () => {
+  it('★ 五大带 provider 维度的引擎判定准确；仅 kimi 不回落 slug 首段', () => {
+    for (const engine of ['omp', 'opencode', 'dsh', 'pi'] as const) {
+      expect(engineHasModelProvider(engine), engine).toBe(true);
+      expect(engineModelProviderPrefixFallback(engine), engine).toBe(true);
+    }
+    expect(engineHasModelProvider('kimi')).toBe(true);
+    expect(engineModelProviderPrefixFallback('kimi')).toBe(false);
+
+    for (const engine of ['codex', 'claude', 'antigravity', undefined] as const) {
+      expect(engineHasModelProvider(engine), String(engine)).toBe(false);
+      expect(engineModelProviderPrefixFallback(engine), String(engine)).toBe(false);
+    }
+  });
+});
+
+describe('resolveWireModelGroup / wireActiveModelHeading', () => {
+  it('★ omp / opencode / dsh / pi：优先静态品牌表，其次 wire providerNames，再回落 slug 首段', () => {
+    expect(
+      wireActiveModelHeading(
+        'omp',
+        'trae/minimax-m4',
+        'MiniMax M4',
+        { 'trae/minimax-m4': 'trae' },
+        { trae: 'TRAEWORK' },
+      ),
+    ).toBe('Trae/MiniMax M4');
+    expect(
+      wireActiveModelHeading(
+        'omp',
+        'wb/glm-5.3',
+        'GLM 5.3',
+        { 'wb/glm-5.3': 'wb' },
+        { wb: 'WorkBuddy' },
+      ),
+    ).toBe('WorkBuddy/GLM 5.3');
+    expect(wireActiveModelHeading('omp', 'codebuddy/new-model', 'New Model')).toBe('CodeBuddy/New Model');
+    expect(
+      wireActiveModelHeading(
+        'opencode',
+        'wb/b',
+        'Claude',
+        { 'wb/b': 'wb' },
+        { wb: 'WB Studio' },
+      ),
+    ).toBe('WB Studio/Claude');
+    expect(wireActiveModelHeading('dsh', 'deepseek/deepseek-r1', 'DeepSeek R1')).toBe('DeepSeek/DeepSeek R1');
+    expect(
+      wireActiveModelHeading('pi', 'google-antigravity/claude-opus-4-6', 'Claude Opus 4.6'),
+    ).toBe('Antigravity/Claude Opus 4.6');
+  });
+
+  it('★ 短名已带前缀（技术 id 或友好名，大小写不敏感）或与友好名同串时不重复拼', () => {
+    expect(
+      wireActiveModelHeading(
+        'opencode',
+        'wb/a',
+        'WB Studio/gpt-5',
+        { 'wb/a': 'wb' },
+        { wb: 'WB Studio' },
+      ),
+    ).toBe('WB Studio/gpt-5');
+    expect(
+      wireActiveModelHeading(
+        'opencode',
+        'qoder/two',
+        'qoder/ultimate',
+        { 'qoder/two': 'qoder' },
+        { qoder: 'Qoder Cloud' },
+      ),
+    ).toBe('qoder/ultimate');
+    expect(
+      wireActiveModelHeading('opencode', 'zen/one', 'Zen', { 'zen/one': 'zen' }, { zen: 'Zen' }),
+    ).toBe('Zen');
+  });
+
+  it('★ kimi：providers 命中即补前缀；未知 `p2/ghost` 不回落 slug 首段', () => {
+    expect(wireActiveModelHeading('kimi', 'kimi-k3', 'kimi-k3', { 'kimi-k3': 'kimi' })).toBe('Kimi/kimi-k3');
+    expect(wireActiveModelHeading('kimi', 'GLM 5.3', 'GLM 5.3', { 'GLM 5.3': 'wb' }, { wb: 'WorkBuddy' })).toBe(
+      'WorkBuddy/GLM 5.3',
+    );
+    expect(wireActiveModelHeading('kimi', 'p2/ghost', 'Ghost', { 'kimi-k3': 'kimi' })).toBe('Ghost');
+    expect(resolveWireModelGroup('kimi', 'p2/ghost', { 'kimi-k3': 'kimi' })).toEqual({ group: '', groupLabel: '' });
+  });
+
+  it('★ 无 provider 维度引擎（codex / claude / antigravity）：带 `/` 也不分组不加前缀', () => {
+    for (const engine of ['codex', 'claude', 'antigravity'] as const) {
+      expect(resolveWireModelGroup(engine, 'vendor/model-x')).toEqual({ group: '', groupLabel: '' });
+      expect(wireActiveModelHeading(engine, 'vendor/model-x', 'Model X')).toBe('Model X');
+    }
+    expect(wireActiveModelHeading('claude', 'sonnet', 'wb/g:deepseek-flash（Sonnet）')).toBe(
+      'wb/g:deepseek-flash（Sonnet）',
+    );
   });
 });
 

@@ -17,9 +17,11 @@ import {
   MODEL_SEARCH_THRESHOLD,
   PROVIDER_DISPLAY_NAMES,
   applyHiddenModels,
+  collectProviderNames,
   filterHiddenSlugs,
   filterModelOptions,
   flattenModelGroups,
+  formatModelHeadingWithProvider,
   groupModelOptions,
   hiddenModelSlugs,
   modelDisplayLabel,
@@ -253,5 +255,30 @@ describe('modelOptionsFromWire', () => {
       labelFor: (v) => v,
     });
     expect(noSentinel.map((o) => o.value)).toEqual(['ghost', 'a/one']);
+  });
+});
+
+describe('collectProviderNames / formatModelHeadingWithProvider', () => {
+  it('★ 同 provider 多条目 providerName 不一致时取首条；缺 providerName 回落 providerID', () => {
+    expect(
+      collectProviderNames([
+        { providerID: 'wb', providerName: 'WB Studio' },
+        { providerID: 'wb', providerName: 'WB Alt' },
+        { providerID: 'plain' },
+      ]),
+    ).toEqual({ wb: 'WB Studio', plain: 'plain' });
+  });
+
+  it('★ formatModelHeadingWithProvider：按双端同一口径补前缀并去重', () => {
+    expect(formatModelHeadingWithProvider('MiniMax M4', 'trae', 'Trae')).toBe('Trae/MiniMax M4');
+    expect(formatModelHeadingWithProvider('MiniMax M4', 'trae')).toBe('trae/MiniMax M4');
+    expect(formatModelHeadingWithProvider('WB Studio/gpt-5', 'wb', 'WB Studio')).toBe('WB Studio/gpt-5');
+    expect(formatModelHeadingWithProvider('wb studio/gpt-5', 'wb', 'WB Studio')).toBe('wb studio/gpt-5');
+    expect(formatModelHeadingWithProvider('qoder/ultimate', 'qoder', 'Qoder Cloud')).toBe('qoder/ultimate');
+    expect(formatModelHeadingWithProvider('Zen', 'zen', 'Zen')).toBe('Zen');
+    expect(formatModelHeadingWithProvider('zen', 'zen', 'Zen')).toBe('zen');
+    expect(formatModelHeadingWithProvider('Model X', '', 'Ignored')).toBe('Model X');
+    expect(formatModelHeadingWithProvider('Model X', undefined, 'Ignored')).toBe('Model X');
+    expect(formatModelHeadingWithProvider('', 'trae', 'Trae')).toBe('');
   });
 });

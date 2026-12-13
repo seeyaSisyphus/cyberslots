@@ -26,8 +26,6 @@ import { effortLabel, fmtTokens } from '@shared/format';
 import {
   filterModelOptions,
   modelDisplayLabel,
-  modelProviderLabel,
-  modelProviderOf,
   shouldShowModelSearch,
   withCurrent,
   type ModelOption,
@@ -39,7 +37,11 @@ import { isSettingEffectBusy } from '@shared/settingSwitchEffect';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
 import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
-import { engineStripsModelPrefix } from '@shared/engineModelCatalog';
+import {
+  engineStripsModelPrefix,
+  resolveWireModelGroup,
+  wireActiveModelHeading,
+} from '@shared/engineModelCatalog';
 
 export { EffortPicker, EffortSlider, ModeSwitch };
 
@@ -239,6 +241,17 @@ export function ModelEffortPicker({
   };
   const labelModel = (id: string): string => modelDisplayLabel(id, labelSources);
   const modelName = currentModel ? labelModel(currentModel) : t('langAuto');
+  // 抽屉仪表盘主模型行：多 provider 引擎补 `<provider 友好名>/` 前缀（与桌面 activeModelHeading 同口径，契约 102）；
+  // 触发胶囊（输入框底栏，宽度敏感）仍恒保持短名。
+  const modelHeading = currentModel
+    ? wireActiveModelHeading(
+        engine,
+        currentModel,
+        modelName,
+        runtime.models?.providers,
+        runtime.models?.providerNames,
+      )
+    : modelName;
   // 触发胶囊（输入框底栏，宽度敏感）：claude 网关映射只显示自定义名，省略「（别名）」；
   // 抽屉内主模型行/列表行保持完整形态。
   const modelNameShort = currentModel
@@ -288,17 +301,19 @@ export function ModelEffortPicker({
     return alias ? t('subagentInheritUsesRole', { role: alias }) : t('subagentFollowMain');
   };
 
-  /** 单个模型 → 选择器条目（短名 + provider 组头）。分组键走共享派生：引擎权威表
-   *  （`runtime.models.providers`）优先、缺表回落 slug 首个 `/` 之前；组头文案走
-   *  `runtime.models.providerNames`（opencode 的 `Google AI Studio` 等友好名）。 */
+  /** 单个模型 → 选择器条目（短名 + provider 组头）。分组与友好名解析走共享
+   *  `resolveWireModelGroup`（无 provider 维度引擎不分组，kimi 不回落 slug 首段）。 */
   const modelOptionOf = (value: string): ModelOption => {
-    const group = modelProviderOf(value, runtime.models?.providers);
+    const { group, groupLabel } = resolveWireModelGroup(
+      engine,
+      value,
+      runtime.models?.providers,
+      runtime.models?.providerNames,
+    );
     return {
       value,
       label: labelModel(value),
-      ...(group
-        ? { group, groupLabel: modelProviderLabel(group, runtime.models?.providerNames) }
-        : {}),
+      ...(group ? { group, groupLabel } : {}),
     };
   };
 
@@ -423,7 +438,7 @@ export function ModelEffortPicker({
               >
                 <span className="shrink-0 text-accent text-[13px]">✦</span>
                 <span className="truncate text-[15px] font-semibold text-ink">
-                  {modelName}
+                  {modelHeading}
                 </span>
                 {/* 引擎启动期列表仍是兜底：主模型名旁给转圈，否则用户会把这唯一的
                     兜底名当成「该引擎只有一个模型」（桌面退化态胶囊转圈的手机端对应物）。 */}

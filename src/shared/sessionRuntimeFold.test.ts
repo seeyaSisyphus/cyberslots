@@ -368,4 +368,33 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
     expect(reverted.subagents?.appliedKey).toBe('K1');
     expect(reverted.subagents?.degraded).toBeUndefined();
   });
+
+  it('projects models.providers from folded models.catalog (kimi live models.update) and covers current model', () => {
+    const folded = foldSessionRuntime(
+      {},
+      {
+        type: 'models.update',
+        current: 'GLM 5.3',
+        available: ['kimi/k3.1-pro'],
+        catalog: [
+          { model: 'GLM 5.3', provider: 'wb', displayName: 'GLM 5.3' },
+          { model: 'kimi/k3.1-pro', provider: 'kimi', displayName: 'K3.1 Pro' },
+        ],
+      },
+    ).state;
+
+    const view = selectRuntimeView(
+      folded,
+      makeSelectCtx({
+        meta: baseMeta({ engine: 'kimi', modelId: 'GLM 5.3' }),
+        modelProviderNames: { wb: 'WorkBuddy' },
+      }),
+    );
+
+    expect(view.models.providers).toEqual({
+      'GLM 5.3': 'wb',
+      'kimi/k3.1-pro': 'kimi',
+    });
+    expect(view.models.providerNames).toEqual({ wb: 'WorkBuddy' });
+  });
 });

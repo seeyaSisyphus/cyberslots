@@ -255,4 +255,141 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     expect(document.querySelector('[data-model-list]')).toBeTruthy();
     expect(document.querySelector('[data-model-list]')!.parentElement!.querySelector('input')).toBeNull();
   });
+
+  it('★ 多 provider 引擎（omp/opencode/dsh/pi/kimi）：仪表盘主模型行显示 `<provider 友好名>/<短名>`，胶囊与列表行恒短名', () => {
+    // 1. opencode：组头友好名取 providerNames，短名已带前缀/同名不重复拼
+    render(
+      baseRuntime({
+        models: {
+          current: 'wb/b',
+          available: ['wb/a', 'wb/b', 'zen/one'],
+          labels: { 'wb/a': 'WB Studio/gpt-5', 'wb/b': 'Claude', 'zen/one': 'Zen' },
+          providers: { 'wb/a': 'wb', 'wb/b': 'wb', 'zen/one': 'zen' },
+          providerNames: { wb: 'WB Studio', zen: 'Zen' },
+        },
+      }),
+    );
+    // baseRuntime 的 render 默认用 engine: 'claude'，下面显式以各多 provider 引擎挂载验证
+    const renderEngine = (eng: string, models: SessionRuntimeView['models']): HTMLButtonElement => {
+      act(() => {
+        root.render(
+          React.createElement(ModelEffortPicker, {
+            sessionId: 's1',
+            runtime: baseRuntime({ models }),
+            engine: eng,
+            onToast: () => undefined,
+          }),
+        );
+      });
+      return host.querySelector('button')!;
+    };
+
+    // opencode: `wb/b` -> 胶囊仅 `Claude`，仪表盘主模型行 `WB Studio/Claude`
+    const ocBtn = renderEngine('opencode', {
+      current: 'wb/b',
+      available: ['wb/a', 'wb/b', 'zen/one'],
+      labels: { 'wb/a': 'WB Studio/gpt-5', 'wb/b': 'Claude', 'zen/one': 'Zen' },
+      providers: { 'wb/a': 'wb', 'wb/b': 'wb', 'zen/one': 'zen' },
+      providerNames: { wb: 'WB Studio', zen: 'Zen' },
+    });
+    expect(ocBtn.textContent).toBe('Claude');
+    act(() => {
+      ocBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('WB Studio/Claude');
+
+    // 短名已带前缀 / 同名时不重复拼
+    renderEngine('opencode', {
+      current: 'wb/a',
+      available: ['wb/a', 'zen/one'],
+      labels: { 'wb/a': 'WB Studio/gpt-5', 'zen/one': 'Zen' },
+      providers: { 'wb/a': 'wb', 'zen/one': 'zen' },
+      providerNames: { wb: 'WB Studio', zen: 'Zen' },
+    });
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('WB Studio/gpt-5');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).not.toContain('WB Studio/WB Studio');
+
+    renderEngine('opencode', {
+      current: 'zen/one',
+      available: ['zen/one'],
+      labels: { 'zen/one': 'Zen' },
+      providers: { 'zen/one': 'zen' },
+      providerNames: { zen: 'Zen' },
+    });
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('Zen');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).not.toContain('Zen/Zen');
+
+    // omp：静态品牌表优先（trae -> Trae，即便 providerNames 为 TRAEWORK），且胶囊恒短名
+    const ompBtn = renderEngine('omp', {
+      current: 'trae/minimax-m4',
+      available: ['trae/minimax-m4'],
+      labels: { 'trae/minimax-m4': 'MiniMax M4' },
+      providers: { 'trae/minimax-m4': 'trae' },
+      providerNames: { trae: 'TRAEWORK' },
+    });
+    expect(ompBtn.textContent).toBe('MiniMax M4');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('Trae/MiniMax M4');
+
+    // dsh / pi：回落 slug 首段 + 静态品牌表
+    const dshBtn = renderEngine('dsh', {
+      current: 'deepseek/deepseek-r1',
+      available: ['deepseek/deepseek-r1'],
+      labels: { 'deepseek/deepseek-r1': 'DeepSeek R1' },
+    });
+    expect(dshBtn.textContent).toBe('DeepSeek R1');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('DeepSeek/DeepSeek R1');
+
+    const piBtn = renderEngine('pi', {
+      current: 'google-antigravity/claude-opus-4-6',
+      available: ['google-antigravity/claude-opus-4-6'],
+      labels: { 'google-antigravity/claude-opus-4-6': 'Claude Opus 4.6' },
+    });
+    expect(piBtn.textContent).toBe('Claude Opus 4.6');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('Antigravity/Claude Opus 4.6');
+
+    // kimi：命中 providers 补 `Kimi/`，未命中 `p2/ghost` 不按 `/` 拆组
+    const kimiBtn = renderEngine('kimi', {
+      current: 'kimi/k3.1-pro',
+      available: ['kimi/k3.1-pro', 'p2/ghost'],
+      labels: { 'kimi/k3.1-pro': 'K3.1 Pro', 'p2/ghost': 'Ghost' },
+      providers: { 'kimi/k3.1-pro': 'kimi' },
+    });
+    expect(kimiBtn.textContent).toBe('K3.1 Pro');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('Kimi/K3.1 Pro');
+
+    renderEngine('kimi', {
+      current: 'p2/ghost',
+      available: ['kimi/k3.1-pro', 'p2/ghost'],
+      labels: { 'kimi/k3.1-pro': 'K3.1 Pro', 'p2/ghost': 'Ghost' },
+      providers: { 'kimi/k3.1-pro': 'kimi' },
+    });
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('Ghost');
+    expect(document.querySelector('[data-model-dashboard-row]')?.textContent).not.toContain('p2/');
+
+    // 无 provider 维度引擎（codex / claude / antigravity）：带 `/` 也不分组不加前缀
+    for (const eng of ['codex', 'antigravity'] as const) {
+      const nonProvBtn = renderEngine(eng, {
+        current: 'vendor/model-x',
+        available: ['vendor/model-x'],
+        labels: { 'vendor/model-x': 'Model X' },
+      });
+      expect(nonProvBtn.textContent).toBe('Model X');
+      expect(document.querySelector('[data-model-dashboard-row]')?.textContent).toContain('Model X');
+      expect(document.querySelector('[data-model-dashboard-row]')?.textContent).not.toContain('vendor/');
+    }
+
+    // 确认二级列表行仍为短名（不含重复前缀）
+    renderEngine('opencode', {
+      current: 'wb/b',
+      available: ['wb/a', 'wb/b'],
+      labels: { 'wb/a': 'GPT-5', 'wb/b': 'Claude' },
+      providers: { 'wb/a': 'wb', 'wb/b': 'wb' },
+      providerNames: { wb: 'WB Studio' },
+    });
+    act(() => {
+      document.querySelector('[data-model-dashboard-row]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const listRowText = document.querySelector('[data-model-option="wb/b"]')?.textContent ?? '';
+    expect(listRowText).toBe('Claude');
+  });
 });
