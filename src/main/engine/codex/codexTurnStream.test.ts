@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, ErrorRetryRateLimitPolicy } from '@shared/types';
 import {
   DEFAULT_QUESTION_KERNEL_PROFILE,
   QuestionKernelController,
@@ -11,7 +11,10 @@ import { CodexInteractions } from './codexInteractions';
 import { CodexSubagents } from './codexSubagents';
 import { CodexTurnStream, type CodexTurnStreamHost } from './codexTurnStream';
 
-function createFixture() {
+function createFixture(options?: {
+  getRateLimitPolicy?: () => ErrorRetryRateLimitPolicy;
+  abortBlockedRetry?: (turnId: number, opts?: { escalate?: boolean }) => Promise<void> | void;
+}) {
   const events: EngineEvent[] = [];
   let activeCodexTurnId = 'codex-t1';
   let modelId = 'gpt-5';
@@ -108,6 +111,8 @@ function createFixture() {
     feedWatchdog: vi.fn(),
     holdTool,
     releaseTool,
+    ...(options?.getRateLimitPolicy ? { getRateLimitPolicy: options.getRateLimitPolicy } : {}),
+    ...(options?.abortBlockedRetry ? { abortBlockedRetry: options.abortBlockedRetry } : {}),
   };
   const stream = new CodexTurnStream(host, toolCards, subagents, interactions);
   return { events, stream, holdTool, releaseTool, steerKernel };
@@ -295,5 +300,121 @@ describe('CodexTurnStream', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('aborts blocked retries once for hard quota and 429 never policy and settles turn as error', () => {
+    const abortQuota = vi.fn();
+    const q = createFixture({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortQuota });
+    q.stream.onNotification('turn/started', { turn: { id: 'codex-t1' } });
+    q.stream.onNotification('error', {
+      turnId: 'codex-t1',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    // 同一回合重复 willRetry 不重复发 error 或二次 cancel
+    q.stream.onNotification('error', {
+      turnId: 'codex-t1',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    expect(abortQuota).toHaveBeenCalledTimes(1);
+    expect(q.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(q.events.find((e) => e.type === 'error')).toMatchObject({ transient: false, status: 429 });
+    expect(q.events.some((e) => e.type === 'system.notice')).toBe(false);
+    q.stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'interrupted' } });
+    expect(q.events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+
+    const abortNever = vi.fn();
+    const pNever = createFixture({ getRateLimitPolicy: () => 'never', abortBlockedRetry: abortNever });
+    pNever.stream.onNotification('turn/started', { turn: { id: 'codex-t1' } });
+    pNever.stream.onNotification('error', {
+      turnId: 'codex-t1',
+      willRetry: true,
+      error: { message: 'HTTP 429 Too Many Requests' },
+    });
+    expect(abortNever).toHaveBeenCalledTimes(1);
+    expect(pNever.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(pNever.events.find((e) => e.type === 'error')).toMatchObject({ transient: false, status: 429 });
+    expect(pNever.events.some((e) => e.type === 'system.notice')).toBe(false);
+    pNever.stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'interrupted' } });
+    expect(pNever.events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('spontaneous 后台回合被阻断重试时按 error 收口、failed 完成帧不双发错误；取消失败不锁死去重', async () => {
+    // 1. 自发后台回合 + interrupted 完成帧
+    const abortBg1 = vi.fn();
+    const bg1 = createFixture({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortBg1 });
+    bg1.stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'completed' } });
+    bg1.events.length = 0;
+    bg1.stream.onNotification('turn/started', { turn: { id: 'codex-bg-1' } });
+    bg1.stream.onNotification('error', {
+      turnId: 'codex-bg-1',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    bg1.stream.onNotification('turn/completed', { turn: { id: 'codex-bg-1', status: 'interrupted' } });
+    expect(abortBg1).toHaveBeenCalledTimes(1);
+    expect(bg1.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(bg1.events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+
+    // 2. 自发后台回合 + failed 完成帧（携带 error）：不得重复发第二条 error 且按 error 收口
+    const abortBg2 = vi.fn();
+    const bg2 = createFixture({ getRateLimitPolicy: () => 'never', abortBlockedRetry: abortBg2 });
+    bg2.stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'completed' } });
+    bg2.events.length = 0;
+    bg2.stream.onNotification('turn/started', { turn: { id: 'codex-bg-2' } });
+    bg2.stream.onNotification('error', {
+      turnId: 'codex-bg-2',
+      willRetry: true,
+      error: { message: 'HTTP 429 Too Many Requests' },
+    });
+    bg2.stream.onNotification('turn/completed', {
+      turn: { id: 'codex-bg-2', status: 'failed', error: { message: 'HTTP 429 Too Many Requests' } },
+    });
+    expect(abortBg2).toHaveBeenCalledTimes(1);
+    expect(bg2.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(bg2.events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+
+    // 3. abortBlockedRetry 首次 reject 时不锁死，第二帧仍会重试取消且仅发一次 error
+    const abortFlaky = vi.fn().mockRejectedValueOnce(new Error('interrupt failed')).mockResolvedValue(undefined);
+    const flaky = createFixture({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortFlaky });
+    flaky.stream.onNotification('turn/started', { turn: { id: 'codex-flaky' } });
+    flaky.stream.onNotification('error', {
+      turnId: 'codex-flaky',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    flaky.stream.onNotification('error', {
+      turnId: 'codex-flaky',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    await Promise.resolve();
+    expect(abortFlaky).toHaveBeenCalledTimes(2);
+    expect(flaky.events.filter((e) => e.type === 'error')).toHaveLength(1);
+
+    // 4. P0-2: 异步 cancel 确认成功后若仍收到后续 willRetry，作废确认并以 escalate:true 触发强停
+    const abortEsc = vi.fn().mockResolvedValue(undefined);
+    const esc = createFixture({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortEsc });
+    esc.stream.onNotification('turn/started', { turn: { id: 'codex-esc' } });
+    esc.stream.onNotification('error', {
+      turnId: 'codex-esc',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(abortEsc).toHaveBeenNthCalledWith(1, 1, { escalate: false });
+    esc.stream.onNotification('error', {
+      turnId: 'codex-esc',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    await Promise.resolve();
+    expect(abortEsc).toHaveBeenCalledTimes(2);
+    expect(abortEsc).toHaveBeenNthCalledWith(2, 1, { escalate: true });
+    expect(esc.events.filter((e) => e.type === 'error')).toHaveLength(1);
   });
 });

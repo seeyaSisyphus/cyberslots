@@ -6,11 +6,13 @@
  *  - `api_retry` / `api_error` / `turn_preempted` / `notification(stop-hook-error)` / `command_lifecycle` / `active_goal`
  */
 
+import type { ErrorRetryRateLimitPolicy } from '@shared/types';
 import { truncateOneLine } from '@shared/text';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { parseContextOverflowError } from '../contextOverflowError';
+import { BlockedRetryTurnGuard, evaluateBlockedEngineRetry } from '../turnRetry';
 import {
   CompactionKernelController,
   RetryKernelController,
@@ -72,14 +74,25 @@ export interface ClaudeSystemRouterHost {
   isTurnHeld: () => boolean;
   setTurnHeld: (held: boolean) => void;
   recordCompactOverflowTokens: (used: number) => void;
+  getRateLimitPolicy?: () => ErrorRetryRateLimitPolicy;
+  abortBlockedRetry?: (turnId: number, opts?: { escalate?: boolean }) => Promise<void> | void;
 }
 
 export class ClaudeSystemRouter {
   requestInFlight = false;
   preemptedTurn = false;
   compactTurnActive = false;
+  private readonly blockedRetries = new BlockedRetryTurnGuard();
   readonly compaction: CompactionKernelController;
   readonly retry: RetryKernelController;
+
+  hasBlockedRetryAbort(turnId: number): boolean {
+    return this.blockedRetries.has(turnId);
+  }
+
+  consumeBlockedRetryAbort(turnId: number): boolean {
+    return this.blockedRetries.consume(turnId);
+  }
 
   constructor(private readonly host: ClaudeSystemRouterHost) {
     this.compaction = new CompactionKernelController(
@@ -182,6 +195,7 @@ export class ClaudeSystemRouter {
       clearFailedAutoTurns: true,
     });
     this.retry.submit({ kind: 'retry.control', op: 'reset' });
+    this.blockedRetries.clear();
     this.requestInFlight = false;
     this.preemptedTurn = false;
   }
@@ -265,15 +279,55 @@ export class ClaudeSystemRouter {
   private handleApiRetryFrame(
     ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'api_retry' | 'api_error' }>,
   ): void {
+    const turnId = this.host.getTurnId();
+    const policy = this.host.getRateLimitPolicy?.() ?? 'delay';
+    const decision = evaluateBlockedEngineRetry({
+      message: ev.errorText,
+      status: ev.errorStatus,
+      rateLimitPolicy: policy,
+    });
+    if (decision.blocked) {
+      this.blockedRetries.intercept(turnId, {
+        attempt: ev.attempt,
+        emitError: () => {
+          this.host.emitFrame({
+            kind: 'error',
+            turnId,
+            source: 'provider',
+            message: ev.errorText,
+            ...(decision.status !== undefined ? { status: decision.status } : {}),
+            transient: false,
+          });
+          log.warn('engine.claude', 'blocked retry frame by quota/rateLimit policy', {
+            subtype: ev.subtype,
+            hardQuota: decision.hardQuota,
+            rateLimitPolicy: policy,
+            errorStatus: ev.errorStatus,
+            error: ev.errorText.slice(0, 200),
+          });
+        },
+        runCancel: this.host.abortBlockedRetry
+          ? (_attempt, meta) => this.host.abortBlockedRetry?.(turnId, meta)
+          : undefined,
+        onCancelError: (err, attempt) => {
+          log.warn('engine.claude', 'abortBlockedRetry failed', { turnId, attempt, error: String(err) });
+        },
+      });
+      return;
+    }
+    const retryMessage =
+      ev.errorStatus === 429 && decision.status === undefined
+        ? `HTTP 429 ${ev.errorText}`
+        : ev.errorText;
     const attempt = ev.attempt;
     const res = this.retry.submit({
       kind: 'retry.signal',
       phase: 'scheduled',
-      turnId: this.host.getTurnId(),
+      turnId,
       ...(attempt !== undefined ? { attempt } : {}),
       ...(ev.maxRetries !== undefined ? { maxAttempts: ev.maxRetries } : {}),
       ...(ev.retryDelayMs !== undefined ? { delayMs: ev.retryDelayMs } : {}),
-      message: ev.errorText,
+      message: retryMessage,
       source: 'provider',
     });
     log.warn('engine.claude', 'api retry frame', {

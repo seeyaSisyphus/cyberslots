@@ -4171,5 +4171,54 @@ describe('OpencodeAdapter OAuth 兼容（免费模型兜底 / 目录传递 / glo
     expect(errs[0]).toMatchObject({ source: 'provider', code: 'provider.unknown', message: 'Unknown provider' });
     await a.adapter.dispose();
   });
+
+  it('P0-1/P1-1: abortBlockedRetry 中断失败时先以 error 结清本地 turn 再停共享 host（不补发 server-exited）；旧回合延迟失败不误杀新回合', async () => {
+    // 1. P0-1: interrupt 返回 500 → 强停共享 host 并以 error 结清本地 turn；随后 host 退出不产生重复 server-exited 错误
+    const a1 = await makeAdapter({
+      respond: (path) => {
+        if (path.endsWith('/interrupt')) return { ok: false, status: 500, body: JSON.stringify({ message: 'interrupt down' }) };
+        return undefined;
+      },
+    });
+    const stopSpy1 = vi.spyOn(a1.session.host, 'stop').mockImplementation(() => {
+      a1.session.triggerHostExit();
+    });
+    const { done: done1 } = await startTurn(a1, 'oc-blocked');
+    await a1.adapter.abortBlockedRetry(1);
+    await done1;
+    expect(stopSpy1).toHaveBeenCalledTimes(1);
+    expect(of(a1.events, 'turn.ended')).toEqual([expect.objectContaining({ turnId: 1, stopReason: 'error' })]);
+    expect(of(a1.events, 'error').some((e) => e.code === 'server-exited')).toBe(false);
+    await a1.adapter.dispose();
+
+    // 2. P1-1: 旧回合 1 的 interrupt 延迟失败时若已进入新回合 2，绝不调 host.stop() 误杀新回合
+    let resolveStaleInterrupt!: (res: Response) => void;
+    const a2 = await makeAdapter({
+      onFetch: (path) => {
+        if (path.endsWith('/interrupt')) {
+          return new Promise<Response>((r) => {
+            resolveStaleInterrupt = r;
+          });
+        }
+        return undefined;
+      },
+    });
+    const stopSpy2 = vi.spyOn(a2.session.host, 'stop');
+    const { done: t1Done } = await startTurn(a2, 'oc-t1');
+    const abortP = a2.adapter.abortBlockedRetry(1);
+    await vi.waitFor(() => expect(resolveStaleInterrupt).toBeDefined());
+    // 旧回合 1 结束并开始新回合 2
+    a2.onSse(sse('session.execution.succeeded', withSid()));
+    await t1Done;
+    const { done: t2Done } = await startTurn(a2, 'oc-t2');
+    // 旧回合 1 的 interrupt 迟到返回 500 → 不得强停 host，也不得结束新回合 2
+    resolveStaleInterrupt(new Response(JSON.stringify({ message: 'late 500' }), { status: 500 }));
+    await abortP;
+    expect(stopSpy2).not.toHaveBeenCalled();
+    a2.onSse(sse('session.execution.succeeded', withSid()));
+    await t2Done;
+    expect(of(a2.events, 'turn.ended').at(-1)).toMatchObject({ turnId: 2, stopReason: 'end_turn' });
+    await a2.adapter.dispose();
+  });
 });
 

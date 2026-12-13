@@ -123,6 +123,7 @@ const api: CyberSlotsApi = {
   sessionCancelSubagents: (sessionId, subagentIds) =>
     ipcRenderer.invoke(IPC.sessionCancelSubagents, sessionId, subagentIds),
   sessionRetryCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionRetryCancel, sessionId),
+  sessionRetryNow: (sessionId) => ipcRenderer.invoke(IPC.sessionRetryNow, sessionId),
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
   sessionTakeover: (sessionId) => ipcRenderer.invoke(IPC.sessionTakeover, sessionId),

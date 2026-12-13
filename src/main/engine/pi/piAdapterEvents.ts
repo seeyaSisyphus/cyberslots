@@ -8,6 +8,7 @@
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
+import { isHardQuotaMessage } from '../turnRetry';
 import {
   type CompactionKernelController,
   type DialectCensusTracker,
@@ -113,6 +114,7 @@ export interface PiEventHost {
   settleCurrentTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void;
   refreshSessionStats(): void;
   onSteerBoundary(): void;
+  abortEngineRetry?: (attempt?: number) => void;
 }
 
 /** 分发一条 Pi RPC 入站帧。 */
@@ -202,8 +204,17 @@ export function handlePiUiRequest(host: PiEventHost, req: PiExtensionUIRequest):
 export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
   const modelSlug = host.getModelSlug();
   const decoded = decodePiEventInbound(frame, { census: host.dialectCensus, fallbackModel: modelSlug || undefined });
-  host.applyDecodeResult(decoded.result);
   const e = decoded.event;
+  // 硬配额会在下方 auto_retry_start 分支统一置 terminal turnError 并单次调用 abortEngineRetry，
+  // 此处剥离 turn.retry.scheduled 避免 SessionEventRouter 再触发 cancelEngineRetry 双发 abort_retry。
+  const resultToApply =
+    e.kind === 'auto_retry_start' && isHardQuotaMessage(e.message)
+      ? {
+          ...decoded.result,
+          intents: decoded.result.intents.filter((intent) => intent.kind !== 'turn.retry.scheduled'),
+        }
+      : decoded.result;
+  host.applyDecodeResult(resultToApply);
   switch (e.kind) {
     case 'agent_start':
       host.ensureSpontaneousTurn();
@@ -211,9 +222,15 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       return;
     case 'agent_end':
       if (e.willRetry && host.isTurnActive()) {
-        host.kernel.applyIntent(
-          decodePiNoticeFrame(host.getTurnId(), L('Pi 将自动重试本次调用', 'Pi will retry this call automatically')),
-        );
+        const turnErr = host.getTurnError();
+        if (turnErr && isHardQuotaMessage(turnErr.message, turnErr.code)) {
+          host.setTurnError({ ...turnErr, transient: false });
+          host.abortEngineRetry?.();
+        } else {
+          host.kernel.applyIntent(
+            decodePiNoticeFrame(host.getTurnId(), L('Pi 将自动重试本次调用', 'Pi will retry this call automatically')),
+          );
+        }
       }
       host.turnWatchdog.feed();
       return;
@@ -223,10 +240,18 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       if (host.isCompactInFlight() || !host.isTurnActive()) return;
       const cancelRequested = host.isTurnCancelRequested();
       const turnError = host.getTurnError();
+      const hardQuotaTerminal =
+        turnError?.transient === false && isHardQuotaMessage(turnError.message, turnError.code);
       const spontaneous = host.isSpontaneous();
       host.settleCurrentTurn(
-        cancelRequested || e.aborted ? 'cancelled' : turnError ? 'error' : spontaneous ? 'background' : 'end_turn',
-        spontaneous && !(cancelRequested || e.aborted || turnError) ? 'task' : undefined,
+        cancelRequested || (e.aborted && !hardQuotaTerminal)
+          ? 'cancelled'
+          : turnError
+            ? 'error'
+            : spontaneous
+              ? 'background'
+              : 'end_turn',
+        spontaneous && !(cancelRequested || (e.aborted && !hardQuotaTerminal) || turnError) ? 'task' : undefined,
       );
       return;
     }
@@ -348,6 +373,13 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       return;
     }
     case 'auto_retry_start': {
+      if (isHardQuotaMessage(e.message)) {
+        if (!host.isTurnActive()) return;
+        host.setTurnError({ message: e.message, code: 'rate_limit_error', transient: false });
+        host.clearRetryTimer();
+        host.abortEngineRetry?.(e.attempt);
+        return;
+      }
       host.retryKernel.submit({
         kind: 'retry.signal',
         phase: 'scheduled',

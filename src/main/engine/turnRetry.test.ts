@@ -1,6 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { setMainLang } from '../i18n';
-import { TURN_RETRY_TEXT, classifyTurnError, retryDelayMs, turnRetryText } from './turnRetry';
+import {
+  BlockedRetryTurnGuard,
+  MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS,
+  RATE_LIMIT_INITIAL_DELAY_MS,
+  RATE_LIMIT_MAX_ATTEMPTS,
+  RATE_LIMIT_MAX_AUTO_WAIT_MS,
+  TURN_RETRY_TEXT,
+  classifyTurnError,
+  evaluateBlockedEngineRetry,
+  evaluateTurnErrorRetry,
+  isHardQuotaMessage,
+  isRateLimit429Error,
+  parseRetryAfterMs,
+  retryDelayMs,
+  turnRetryText,
+} from './turnRetry';
 
 describe('classifyTurnError', () => {
   it('retries the opencode console endpoint outage signature', () => {
@@ -288,5 +303,283 @@ describe('turnRetryText (zh/en)', () => {
     } finally {
       setMainLang('zh');
     }
+  });
+});
+
+describe('429 限流与硬配额上限分类及冷却计算', () => {
+  it('硬配额/套餐上限报错（含 Token Plan 2056）即使上游标 transient:true 也不得重试', () => {
+    const quotaMsg =
+      '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056) (type=rate_limit_error)';
+    expect(isHardQuotaMessage(quotaMsg, 'rate_limit_error')).toBe(true);
+    expect(isHardQuotaMessage('insufficient_quota: billing hard limit reached')).toBe(true);
+    expect(isHardQuotaMessage('Your credit balance is too low to access the API')).toBe(true);
+    expect(isHardQuotaMessage('HTTP 429 Too Many Requests')).toBe(false);
+
+    expect(
+      classifyTurnError('provider', quotaMsg, {
+        code: 'rate_limit_error',
+        status: 429,
+        transient: true,
+      }),
+    ).toEqual({ retryable: false, reason: 'not-retryable' });
+
+    expect(
+      classifyTurnError('provider', 'Too many requests', {
+        code: 'insufficient_quota',
+        status: 429,
+        transient: true,
+      }),
+    ).toEqual({ retryable: false, reason: 'not-retryable' });
+  });
+
+  it('保留 Antigravity check quota + antigravity-transient 的切号/重试兼容性', () => {
+    expect(
+      classifyTurnError('provider', 'please check quota and try again', {
+        code: 'antigravity-transient',
+        transient: true,
+      }),
+    ).toEqual({ retryable: true, reason: 'provider-transient' });
+  });
+
+  it('rateLimitPolicy=never 时屏蔽所有 429（含 transient:true），但不误杀普通 502', () => {
+    expect(isRateLimit429Error({ status: 429, message: 'HTTP 429 Too Many Requests' })).toBe(true);
+    expect(
+      classifyTurnError('provider', 'Too Many Requests', {
+        status: 429,
+        transient: true,
+        rateLimitPolicy: 'never',
+      }),
+    ).toEqual({ retryable: false, reason: 'not-retryable' });
+
+    expect(
+      classifyTurnError('provider', '502 Bad Gateway', {
+        status: 502,
+        transient: true,
+        rateLimitPolicy: 'never',
+      }),
+    ).toEqual({ retryable: true, reason: 'provider-transient' });
+  });
+
+  it('parseRetryAfterMs 解析多种 Retry-After / reset 表达，正确区分 500ms 与分钟', () => {
+    expect(parseRetryAfterMs('HTTP 429 Retry-After: 45')).toBe(45_000);
+    expect(parseRetryAfterMs('HTTP 429 Retry-After: 500ms')).toBe(500);
+    expect(parseRetryAfterMs('rate limited, retry_after_ms=8000')).toBe(8_000);
+    expect(parseRetryAfterMs('Please try again in 500ms')).toBe(500);
+    expect(parseRetryAfterMs('Resets in 250ms')).toBe(250);
+    expect(parseRetryAfterMs('Please try again in 1m500ms')).toBe(60_500);
+    expect(parseRetryAfterMs('Please try again in 2m30s')).toBe(150_000);
+    expect(parseRetryAfterMs('Rate limit exhausted. Resets in 1h7m24s')).toBe(4_044_000);
+    expect(parseRetryAfterMs('请于 30 秒后重试')).toBe(30_000);
+    expect(parseRetryAfterMs('HTTP 429 Too Many Requests')).toBeUndefined();
+  });
+
+  it('isHardQuotaMessage 不误杀“未达到/剩余/仅提到上限”的信息性文案', () => {
+    expect(isHardQuotaMessage('未达到 Token Plan 用量上限')).toBe(false);
+    expect(isHardQuotaMessage('Token Plan 用量上限剩余 50%，当前触发 RPM 限流 429')).toBe(false);
+    expect(isHardQuotaMessage('套餐用量上限 1000/min')).toBe(false);
+    expect(isHardQuotaMessage('套餐用量已耗尽，请充值')).toBe(true);
+  });
+
+  it('evaluateTurnErrorRetry 对普通 429 应用长冷却/3次上限并熔断超长等待（500ms 不误熔断）', () => {
+    const subSecond429 = evaluateTurnErrorRetry(
+      'provider',
+      'HTTP 429 try again in 500ms',
+      { status: 429 },
+      { initialDelayMs: 5_000, maxDelayMs: 60_000 },
+    );
+    expect(subSecond429).toEqual({
+      decision: { retryable: true, reason: 'provider-transient' },
+      isRateLimit: true,
+      suggestedDelayMs: 15_000,
+      suggestedMaxAttempts: RATE_LIMIT_MAX_ATTEMPTS,
+      hasExplicitRetryAfter: true,
+    });
+
+    const default429 = evaluateTurnErrorRetry(
+      'provider',
+      'HTTP 429 Too Many Requests',
+      { status: 429, transient: true },
+      { initialDelayMs: 5_000, maxDelayMs: 60_000 },
+    );
+    expect(default429).toEqual({
+      decision: { retryable: true, reason: 'provider-transient' },
+      isRateLimit: true,
+      suggestedDelayMs: RATE_LIMIT_INITIAL_DELAY_MS,
+      suggestedMaxAttempts: RATE_LIMIT_MAX_ATTEMPTS,
+      hasExplicitRetryAfter: false,
+    });
+
+    const parsedShort429 = evaluateTurnErrorRetry(
+      'provider',
+      'rate limited, retry_after_ms=8000',
+      { status: 429 },
+      { initialDelayMs: 5_000, maxDelayMs: 60_000 },
+    );
+    expect(parsedShort429).toEqual({
+      decision: { retryable: true, reason: 'provider-transient' },
+      isRateLimit: true,
+      suggestedDelayMs: 15_000,
+      suggestedMaxAttempts: RATE_LIMIT_MAX_ATTEMPTS,
+      hasExplicitRetryAfter: true,
+    });
+
+    const parsed429 = evaluateTurnErrorRetry(
+      'provider',
+      'HTTP 429 please try again in 45s',
+      { status: 429 },
+      { initialDelayMs: 5_000, maxDelayMs: 60_000 },
+    );
+    expect(parsed429).toEqual({
+      decision: { retryable: true, reason: 'provider-transient' },
+      isRateLimit: true,
+      suggestedDelayMs: 47_000,
+      suggestedMaxAttempts: RATE_LIMIT_MAX_ATTEMPTS,
+      hasExplicitRetryAfter: true,
+    });
+
+    const hugeWait429 = evaluateTurnErrorRetry(
+      'provider',
+      'Rate limit resets in 20m',
+      { status: 429 },
+      { initialDelayMs: 5_000, maxDelayMs: 60_000 },
+    );
+    expect(RATE_LIMIT_MAX_AUTO_WAIT_MS).toBe(600_000);
+    expect(hugeWait429).toEqual({
+      decision: { retryable: false, reason: 'not-retryable' },
+      isRateLimit: true,
+      cooldownTooLong: true,
+    });
+
+    expect(evaluateTurnErrorRetry('provider', '502 Bad Gateway', { status: 502 })).toEqual({
+      decision: { retryable: true, reason: 'provider-transient' },
+      isRateLimit: false,
+    });
+  });
+
+  it('parseRetryAfterMs 支持 Retry-After 复合时长头（大小写与标点边界）且 evaluateBlockedEngineRetry 统一判定', () => {
+    expect(parseRetryAfterMs('Retry-After: 1m500ms')).toBe(60_500);
+    expect(parseRetryAfterMs('Retry-After: 1m 30s')).toBe(90_000);
+    expect(parseRetryAfterMs('RETRY-AFTER: 1M500MS.')).toBe(60_500);
+    expect(parseRetryAfterMs('Retry-After: 120')).toBe(120_000);
+    expect(parseRetryAfterMs('Retry-After: 1m, error code 500')).toBe(60_000);
+
+    expect(
+      evaluateBlockedEngineRetry({
+        message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。',
+        rateLimitPolicy: 'delay',
+      }),
+    ).toMatchObject({ blocked: true, hardQuota: true, rateLimitBlocked: false, status: 429 });
+    expect(
+      evaluateBlockedEngineRetry({
+        message: 'HTTP 429 Too Many Requests',
+        rateLimitPolicy: 'never',
+      }),
+    ).toMatchObject({ blocked: true, hardQuota: false, rateLimitBlocked: true, status: 429 });
+    expect(
+      evaluateBlockedEngineRetry({
+        message: 'HTTP 429 Too Many Requests',
+        rateLimitPolicy: 'delay',
+      }),
+    ).toMatchObject({ blocked: false, hardQuota: false, rateLimitBlocked: false, status: 429 });
+  });
+
+  it('BlockedRetryTurnGuard 区分 in-flight/confirmed/failed：失败可有限重试，单回合仅发一次 error', async () => {
+    const guard = new BlockedRetryTurnGuard();
+    const emitError = vi.fn();
+    let rejectFirst!: (err: Error) => void;
+    let callCount = 0;
+    const runCancel = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<void>((_res, rej) => {
+          rejectFirst = rej;
+        });
+      }
+      if (callCount === 2) return Promise.reject(new Error('second fail'));
+      return Promise.resolve();
+    });
+    const onCancelError = vi.fn();
+
+    guard.intercept(1, { emitError, runCancel, onCancelError });
+    // in-flight 期间重复帧去重
+    guard.intercept(1, { emitError, runCancel, onCancelError });
+    expect(emitError).toHaveBeenCalledTimes(1);
+    expect(runCancel).toHaveBeenCalledTimes(1);
+
+    // 首次失败 → 解除闩锁，允许下一次重入
+    rejectFirst(new Error('first fail'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onCancelError).toHaveBeenCalledTimes(1);
+
+    guard.intercept(1, { emitError, runCancel, onCancelError });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runCancel).toHaveBeenCalledTimes(2);
+    expect(onCancelError).toHaveBeenCalledTimes(2);
+
+    // 第 3 次成功 → confirmed，后续帧不再重入
+    guard.intercept(1, { emitError, runCancel, onCancelError });
+    await Promise.resolve();
+    guard.intercept(1, { emitError, runCancel, onCancelError });
+    expect(runCancel).toHaveBeenCalledTimes(3);
+    expect(emitError).toHaveBeenCalledTimes(1);
+    expect(guard.consume(1)).toBe(true);
+    expect(guard.consume(1)).toBe(false);
+
+    // 连续全部失败受 MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS 上限约束
+    const alwaysFail = vi.fn().mockRejectedValue(new Error('always fail'));
+    for (let i = 0; i < MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS + 2; i++) {
+      guard.intercept(2, { emitError, runCancel: alwaysFail });
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(alwaysFail).toHaveBeenCalledTimes(MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS);
+
+    // P0-2 & Round-5 P0: 1→2→3→4 连续确认后仍有更新进展（或换新 retryId），绝不被普通次数上限吞掉，始终传 escalate:true 且仅发一次错
+    const emitEscErr = vi.fn();
+    const escalated = vi.fn().mockResolvedValue(undefined);
+    guard.intercept(3, { attempt: 1, retryId: 'r-1', emitError: emitEscErr, runCancel: escalated });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(escalated).toHaveBeenNthCalledWith(1, 1, { escalate: false });
+    // 同 attempt/retryId 去重
+    guard.intercept(3, { attempt: 1, retryId: 'r-1', emitError: emitEscErr, runCancel: escalated });
+    await Promise.resolve();
+    expect(escalated).toHaveBeenCalledTimes(1);
+    // 2→3→4→新 retryId 全部不得被 MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS=3 吞掉
+    for (const [idx, next] of [
+      { attempt: 2, retryId: 'r-1' },
+      { attempt: 3, retryId: 'r-1' },
+      { attempt: 4, retryId: 'r-1' },
+      { attempt: 4, retryId: 'r-2' },
+    ].entries()) {
+      guard.intercept(3, { ...next, emitError: emitEscErr, runCancel: escalated });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(escalated).toHaveBeenNthCalledWith(idx + 2, 1, { escalate: true });
+    }
+    expect(escalated).toHaveBeenCalledTimes(5);
+    expect(emitEscErr).toHaveBeenCalledTimes(1);
+
+    // 普通失败 2 次 → 第 3 次确认成功（cancelAttempts=3）→ 第 4 次更高级进展仍必须触发 escalate:true
+    let seq = 0;
+    const flakyThenEsc = vi.fn(() => {
+      seq += 1;
+      if (seq <= 2) return Promise.reject(new Error(`fail-${seq}`));
+      return Promise.resolve();
+    });
+    const emitFlakyErr = vi.fn();
+    for (let i = 1; i <= 3; i++) {
+      guard.intercept(4, { attempt: 1, retryId: 'rf-1', emitError: emitFlakyErr, runCancel: flakyThenEsc });
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(flakyThenEsc).toHaveBeenCalledTimes(3);
+    guard.intercept(4, { attempt: 2, retryId: 'rf-1', emitError: emitFlakyErr, runCancel: flakyThenEsc });
+    await Promise.resolve();
+    expect(flakyThenEsc).toHaveBeenCalledTimes(4);
+    expect(flakyThenEsc).toHaveBeenNthCalledWith(4, 3, { escalate: true });
+    expect(emitFlakyErr).toHaveBeenCalledTimes(1);
   });
 });

@@ -445,7 +445,14 @@ function handleRetryEvent(
       turnRetry: {
         ...s.turnRetry,
         [sessionId]: s.turnRetry[sessionId]
-          ? { ...s.turnRetry[sessionId]!, attempt: event.attempt, phase: 'running', nextAt: undefined }
+          ? {
+              ...s.turnRetry[sessionId]!,
+              attempt: event.attempt,
+              phase: 'running',
+              nextAt: undefined,
+              ...(event.reason !== undefined ? { reason: event.reason } : {}),
+              ...(event.canRetryNow !== undefined ? { canRetryNow: event.canRetryNow } : {}),
+            }
           : undefined,
       },
     }));
@@ -471,6 +478,8 @@ function handleRetryEvent(
     phase: r.phase,
     ...(r.nextAt !== undefined ? { nextAt: r.nextAt } : {}),
     message: r.message ?? '',
+    ...(r.reason !== undefined ? { reason: r.reason } : {}),
+    ...(r.canRetryNow !== undefined ? { canRetryNow: r.canRetryNow } : {}),
   };
   if (event.type === 'turn.retry.scheduled') {
     set((s) => ({

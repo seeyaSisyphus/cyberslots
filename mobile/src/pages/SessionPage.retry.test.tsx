@@ -131,4 +131,62 @@ describe('SessionPage 超时兜底自动补发', () => {
       host.remove();
     }
   }, 25_000);
+
+  it('archivedView=true 只读归档视图不渲染历史重试操作按钮（立即重试/取消/重试当前任务）', async () => {
+    const archivedSession = {
+      id: 's-arch',
+      title: '归档会话',
+      engine: 'codex',
+      status: 'idle',
+      cwd: 'D:/proj',
+      updatedAt: now,
+      createdAt: now,
+      archived: true,
+    };
+    useRemoteStore.setState({
+      archivedLoaded: true,
+      archivedSessions: [archivedSession as never],
+    });
+    callMock.mockImplementation((method: string) => {
+      if (method === 'session.archivedList') {
+        return Promise.resolve([archivedSession]);
+      }
+      if (method === 'session.getMessagesTail' || method === 'session.getMessages') {
+        return Promise.resolve({
+          items: [
+            {
+              kind: 'error',
+              id: 'arch-err-1',
+              turnId: 1,
+              createdAt: now,
+              message: 'HTTP 429 rate limit',
+              retry: { attempt: 2, maxAttempts: 3, exhausted: true, reason: 'rate-limit' },
+            },
+          ],
+          total: 1,
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-arch" archivedView />);
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      expect(host.textContent).toContain('已重试 2 次仍失败');
+      const labels = Array.from(host.querySelectorAll('button')).map((b) => b.textContent?.trim());
+      expect(labels).not.toContain('立即重试');
+      expect(labels).not.toContain('取消');
+      expect(labels).not.toContain('重试当前任务');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

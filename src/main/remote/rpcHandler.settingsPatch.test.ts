@@ -15,6 +15,7 @@ import type { SessionManager } from '../engine/SessionManager';
 import type { AppSettings, RaceSettings } from '@shared/types';
 import type { PublicSettings, RemoteRaceDefaults } from '@shared/remote';
 import { RpcHandler, sanitizeRemotePublicPatch, type RpcCtx } from './rpcHandler';
+import { sessionContinue, sessionRetryNow, type RpcSessionControlHost } from './rpcSessionControlHandlers';
 import { mergeComposerLayout, resolveComposerPlacement } from '@shared/composerLayout';
 import type { RemoteService } from './remoteService';
 
@@ -810,5 +811,46 @@ describe('settings.update — 赛马默认配置', () => {
     }
     expect(JSON.stringify(current())).toBe(before);
     expect(sanitizeRemotePublicPatch({ race: { defaultDesignateStrategy: null } }, current())?.race?.defaultDesignateStrategy).toBeUndefined();
+  });
+});
+
+describe('rpcSessionControlHandlers — session.retryNow 与 session.continue', () => {
+  function controlHost(opts: { archived?: boolean; retryTriggered?: boolean; continued?: boolean } = {}) {
+    const meta = { id: 's1', archived: opts.archived === true, sidechat: false };
+    const retryAutoRetryNow = vi.fn().mockReturnValue(opts.retryTriggered ?? true);
+    const continueTurn = vi.fn().mockResolvedValue(opts.continued ?? true);
+    const host = {
+      deps: {
+        sessions: {
+          list: () => [meta],
+          isUndoing: () => false,
+          continueTurn,
+        },
+      },
+      apps: {
+        sessionDispatch: {
+          retryAutoRetryNow,
+        },
+      },
+    } as unknown as RpcSessionControlHost;
+    return { host, retryAutoRetryNow, continueTurn };
+  }
+
+  it('sessionRetryNow 转调 sessionDispatch.retryAutoRetryNow 并返回 triggered 布尔', async () => {
+    const { host, retryAutoRetryNow } = controlHost({ retryTriggered: true });
+    await expect(sessionRetryNow(host, { sessionId: 's1' })).resolves.toEqual({ triggered: true });
+    expect(retryAutoRetryNow).toHaveBeenCalledWith('s1');
+
+    const inactive = controlHost({ retryTriggered: false });
+    await expect(sessionRetryNow(inactive.host, { sessionId: 's1' })).resolves.toEqual({ triggered: false });
+  });
+
+  it('sessionContinue 转调 sessions.continueTurn 并拦截已归档会话', async () => {
+    const { host, continueTurn } = controlHost({ continued: true });
+    await expect(sessionContinue(host, { sessionId: 's1' })).resolves.toEqual({ continued: true });
+    expect(continueTurn).toHaveBeenCalledWith('s1');
+
+    const archived = controlHost({ archived: true });
+    await expect(sessionContinue(archived.host, { sessionId: 's1' })).rejects.toMatchObject({ code: 4004 });
   });
 });

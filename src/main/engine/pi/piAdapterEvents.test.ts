@@ -319,4 +319,32 @@ describe('piAdapterEvents', () => {
       genMs: 1_500,
     });
   });
+
+  it('auto_retry_start 硬配额剥离 turn.retry.scheduled 避免集中总闸重复触发 abortEngineRetry', () => {
+    const abortEngineRetry = vi.fn();
+    const h = createHost({ abortEngineRetry });
+    h.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    handlePiFrame(h.host, {
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    expect(h.events.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
+    expect(abortEngineRetry).toHaveBeenCalledTimes(1);
+
+    // P2-1: 回合非活跃（settled 后迟到帧）时不再覆写 turnError，也不再触发 abortEngineRetry
+    h.turnSettlement.submit({ kind: 'turn.settlement', op: 'turn-finished', stopReason: 'error', emitIdle: false });
+    h.host.setTurnError(undefined);
+    handlePiFrame(h.host, {
+      type: 'auto_retry_start',
+      attempt: 2,
+      maxAttempts: 3,
+      delayMs: 4_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    expect(abortEngineRetry).toHaveBeenCalledTimes(1);
+    expect(h.host.getTurnError()).toBeUndefined();
+  });
 });

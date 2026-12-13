@@ -3,10 +3,11 @@
  * backfill/fallback, background turn lifecycle, and busy/tool-hold timing.
  */
 
-import type { GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
+import type { ErrorRetryRateLimitPolicy, GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
+import { BlockedRetryTurnGuard, evaluateBlockedEngineRetry } from '../turnRetry';
 import {
   CompactionKernelController,
   DialectCensusTracker,
@@ -92,11 +93,14 @@ export interface CodexTurnStreamHost {
   feedWatchdog(): void;
   holdTool(id: string): void;
   releaseTool(id: string): void;
+  getRateLimitPolicy?(): ErrorRetryRateLimitPolicy;
+  abortBlockedRetry?(turnId: number, opts?: { escalate?: boolean }): Promise<void> | void;
 }
 
 export class CodexTurnStream {
   lastTurnUsage: UsageInfo | undefined;
   latestTotalUsage: CumulativeUsageSnapshot | undefined;
+  private readonly blockedRetries = new BlockedRetryTurnGuard();
   turnUsageBaseline: CumulativeUsageSnapshot | undefined;
   turnApiCalls = 0;
   turnStartedAt = 0;
@@ -171,12 +175,21 @@ export class CodexTurnStream {
 
   resetOnExit(): void {
     this.bgTurns.clear();
+    this.blockedRetries.clear();
     this.backgroundCodexTurnId = '';
     this.backgroundLocalTurnId = 0;
     this.backgroundIsCompact = false;
     this.bgUsageBaseline = undefined;
     this.bgApiCalls = 0;
     this.busyKeys.clear();
+  }
+
+  hasActiveLocalTurn(localTurn: number): boolean {
+    if (this.host.turnSettlement.activeTurn?.turnId === localTurn) return true;
+    for (const entry of this.bgTurns.values()) {
+      if (entry.localTurn === localTurn) return true;
+    }
+    return false;
   }
 
   emitGoal(raw: CodexJson | null): void {
@@ -402,6 +415,7 @@ export class CodexTurnStream {
         return;
       }
       if (codexTurnId && !this.codexTurnToLocal.has(codexTurnId)) {
+        this.blockedRetries.delete(this.host.turnSettlement.activeTurn.turnId);
         this.host.setActiveCodexTurnId(codexTurnId);
         this.bindPromptCodexTurn(codexTurnId, this.host.turnSettlement.activeTurn.turnId);
       }
@@ -541,9 +555,10 @@ export class CodexTurnStream {
         this.host.setActiveCodexTurnId('');
       }
       const localTurn = entry.localTurn;
+      const blockedAbort = this.blockedRetries.consume(localTurn);
       if (this.backgroundLocalTurnId === localTurn) this.backgroundLocalTurnId = 0;
       this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
-      if (status === 'failed' && error) {
+      if (status === 'failed' && error && !blockedAbort) {
         this.host.kernel.applyIntent({
           kind: 'error',
           turnId: localTurn,
@@ -579,9 +594,13 @@ export class CodexTurnStream {
         kind: 'turn.settlement',
         op: 'turn-finished',
         turnId: localTurn,
-        stopReason: 'background',
-        backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
-        showStats: !isCompact,
+        stopReason: blockedAbort ? 'error' : 'background',
+        ...(blockedAbort
+          ? {}
+          : {
+              backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
+            }),
+        showStats: !isCompact && !blockedAbort,
         usage: this.subagents.mergeSubagentUsage(settledUsage, localTurn),
         durationMs: bgDurationMs,
         ...(bgApiDurationMs !== undefined && bgApiDurationMs > 0 ? { apiDurationMs: bgApiDurationMs } : {}),
@@ -591,7 +610,8 @@ export class CodexTurnStream {
       return;
     }
     const promptTurnId = this.host.turnSettlement.activeTurn?.turnId ?? turnId;
-    if (status === 'failed' && error) {
+    const blockedAbort = this.blockedRetries.consume(promptTurnId);
+    if (status === 'failed' && error && !blockedAbort) {
       this.host.kernel.applyIntent({
         kind: 'error',
         turnId: promptTurnId,
@@ -625,7 +645,7 @@ export class CodexTurnStream {
       kind: 'turn.settlement',
       op: 'turn-finished',
       turnId: promptTurnId,
-      stopReason: status === 'completed' ? 'end_turn' : status,
+      stopReason: blockedAbort ? 'error' : status === 'completed' ? 'end_turn' : status,
       usage: this.subagents.mergeSubagentUsage(usage, promptTurnId),
       durationMs: this.turnDurationMs(durationMs),
       ...(apiDurationMs !== undefined && apiDurationMs > 0 ? { apiDurationMs } : {}),
@@ -635,8 +655,13 @@ export class CodexTurnStream {
   }
 
   private onErrorNotification(n: Extract<CodexDecodedNotification, { kind: 'error' }>): void {
-    if (n.willRetry) {
-      const summary = n.message.trim();
+    const summary = n.message.trim();
+    const decision = evaluateBlockedEngineRetry({
+      message: summary,
+      code: n.code,
+      rateLimitPolicy: this.host.getRateLimitPolicy?.(),
+    });
+    if (n.willRetry && !decision.blocked) {
       const noticeText = `${L('Codex 自动重试中：', 'Codex is retrying: ')}${summary}`;
       log.info('engine.codex', 'engine warning surfaced', { method: 'retrying', chars: summary.length });
       this.retry.submit({
@@ -652,13 +677,42 @@ export class CodexTurnStream {
       });
       return;
     }
+    if (n.willRetry && decision.blocked) {
+      this.blockedRetries.intercept(n.turnId, {
+        escalateAfterAsyncConfirm: true,
+        emitError: () => {
+          this.host.kernel.applyIntent({
+            kind: 'error',
+            turnId: n.turnId,
+            source: 'provider',
+            message: n.message,
+            ...(n.code ? { code: n.code } : {}),
+            ...(decision.status !== undefined ? { status: decision.status } : {}),
+            transient: false,
+          });
+        },
+        runCancel: this.host.abortBlockedRetry
+          ? (_attempt, meta) => this.host.abortBlockedRetry?.(n.turnId, meta)
+          : undefined,
+        onCancelError: (err, attempt) => {
+          log.warn('engine.codex', 'abortBlockedRetry failed', {
+            turnId: n.turnId,
+            attempt,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        },
+      });
+      return;
+    }
     this.host.kernel.applyIntent({
       kind: 'error',
       turnId: n.turnId,
       source: 'provider',
       message: n.message,
       ...(n.code ? { code: n.code } : {}),
-      ...(INCOMPLETE_RESPONSE_RE.test(n.message) || n.code === MODEL_NOT_FOUND_ERROR_INFO ? { transient: false } : {}),
+      ...(decision.blocked || INCOMPLETE_RESPONSE_RE.test(n.message) || n.code === MODEL_NOT_FOUND_ERROR_INFO
+        ? { transient: false }
+        : {}),
     });
   }
 

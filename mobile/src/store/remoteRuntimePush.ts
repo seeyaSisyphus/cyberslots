@@ -76,6 +76,21 @@ export function getRuntimePushGen(sessionId: string): number {
   return runtimePushGen.get(sessionId) ?? 0;
 }
 
+/** 把桌面下发的相对剩余冷却毫秒数 `remainingMs` 重锚为手机本地 `nextAt` 并清掉 `remainingMs`（避免重挂载重算）。 */
+export function normalizeMobileRuntimeRetry(view: SessionRuntimeView): SessionRuntimeView {
+  if (view.retry?.phase === 'waiting' && typeof view.retry.remainingMs === 'number') {
+    const { remainingMs, ...restRetry } = view.retry;
+    return {
+      ...view,
+      retry: {
+        ...restRetry,
+        nextAt: Date.now() + Math.max(0, remainingMs),
+      },
+    };
+  }
+  return view;
+}
+
 /** 校验 `session.runtime` 推送单调性并产出合并后的最新运行时视图；乱序/过期返回 undefined。 */
 export function foldMobileRuntimePush(
   payload: Record<string, unknown>,
@@ -90,7 +105,9 @@ export function foldMobileRuntimePush(
   // `partial`（会话销毁时的 retry 清除帧）只是**半帧**：整帧替换会把该会话
   // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
   // 完整投影仍整帧替换（保持既有的「缺键即清空」语义）。
-  const normalized = mergeRemoteRuntimeView(prevView, view, payload.partial === true);
+  const rawMerged = mergeRemoteRuntimeView(prevView, view, payload.partial === true);
+  // 若桌面下发了相对剩余等待毫秒 `remainingMs`，以手机收到帧的本机时刻重锚 `nextAt`（契约 44）。
+  const normalized = normalizeMobileRuntimeRetry(rawMerged);
   const merged: SessionRuntimeView =
     producerEpoch !== undefined && runtimeSeq !== undefined
       ? { ...normalized, producerEpoch, runtimeSeq }

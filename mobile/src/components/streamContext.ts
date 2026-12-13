@@ -1,5 +1,5 @@
 import { createContext, useContext, type JSX } from 'react';
-import type { RemoteMessage, RemoteSelectionRef, RemoteTurnUsageCost } from '../rpc/protocol';
+import type { RemoteMessage, RemoteSelectionRef, RemoteTurnUsageCost, SessionRuntimeView } from '../rpc/protocol';
 import { foldDefaults, type FoldDefaults } from '@shared/transcriptFold';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { streamItemKey } from '@shared/streamItems';
@@ -69,6 +69,41 @@ export interface StreamRenderContext {
    *  缺省 = 标准档手机端（`SubagentTranscript` 不注入，固定标准档 —— 契约 670）。
    *  **身份必须稳定**（同其它 ctx 字段）：渲染项 memo 比较 `p.ctx === n.ctx`。 */
   fold?: FoldDefaults;
+  /** 当前活跃回合重试态（来自 session.runtime），以及唯一命中的错误卡 id。 */
+  activeRetry?: SessionRuntimeView['retry'];
+  activeRetryCardId?: string;
+  onRetryNow?: () => void;
+  onCancelRetry?: () => void;
+  onContinueErrorTurn?: () => void;
+}
+
+/** 定位当前活跃重试应挂靠的错误卡 id（带数字 turnId 只匹配同回合或 -1 哨兵卡；缺失 turnId 时回落最近错误卡）。 */
+export function findActiveRetryCardId(
+  messages: readonly RemoteMessage[],
+  retry: SessionRuntimeView['retry'],
+): string | undefined {
+  if (!retry) return undefined;
+  const turnId = retry.turnId;
+  if (typeof turnId === 'number') {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.kind === 'error' && m.turnId === turnId) return m.id;
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.kind === 'error' && m.turnId === -1) return m.id;
+    }
+    return undefined;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'error' && m.turnId === -1) return m.id;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'error') return m.id;
+  }
+  return undefined;
 }
 
 /** 折叠默认值的渲染通道：`StreamItemNode` 用 `ctx.fold` 作 Provider，

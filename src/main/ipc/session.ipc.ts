@@ -49,6 +49,7 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     apps.sessionDispatch.cancelSubagents(sessionId, subagentIds),
   );
   handle(IPC.sessionRetryCancel, (_e, sessionId: string) => apps.sessionDispatch.cancelAutoRetry(sessionId));
+  handle(IPC.sessionRetryNow, (_e, sessionId: string) => apps.sessionDispatch.retryAutoRetryNow(sessionId));
   handle(IPC.sessionWarmUp, async (_e, sessionId: string) => {
     await waitForDarwinLoginShellEnv();
     return sessions.warmUp(sessionId);

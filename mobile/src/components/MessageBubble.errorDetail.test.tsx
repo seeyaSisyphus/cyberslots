@@ -11,9 +11,10 @@
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MessageBubble } from './MessageBubble';
+import { StreamRenderCtxContext, findActiveRetryCardId, type StreamRenderContext } from './streamContext';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useI18nStore } from '../i18n';
 
@@ -172,5 +173,166 @@ describe('手机报错卡 · 防溢出契约不被破坏', () => {
     const pre = el.querySelector('pre') as HTMLElement;
     expect(pre.className).toContain('[overflow-wrap:anywhere]');
     expect(pre.className).toContain('overflow-auto');
+  });
+});
+
+describe('手机报错卡 · 自动重试与 429 限流状态（立即重试 / 取消 / 耗尽）', () => {
+  let rHost: HTMLDivElement;
+  let rRoot: Root;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+    useI18nStore.setState({ locale: 'zh' });
+    rHost = document.createElement('div');
+    document.body.appendChild(rHost);
+    rRoot = createRoot(rHost);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    act(() => rRoot.unmount());
+    rHost.remove();
+  });
+
+  async function renderBubble(msg: RemoteMessage, ctx: StreamRenderContext): Promise<HTMLElement> {
+    await act(async () => {
+      rRoot.render(
+        <StreamRenderCtxContext.Provider value={ctx}>
+          <MessageBubble msg={msg} />
+        </StreamRenderCtxContext.Provider>,
+      );
+    });
+    return rHost;
+  }
+
+  it('429 waiting 绑定到当前错误卡时显示限流冷却倒计时、立即重试与取消，非激活卡不展示', async () => {
+    const onRetryNow = vi.fn();
+    const onCancelRetry = vi.fn();
+    const nextAt = Date.now() + 60_000;
+    const msg = errMsg({ id: 'err-active', turnId: 1 });
+    const otherMsg = errMsg({ id: 'err-older', turnId: 0 });
+    const ctx: StreamRenderContext = {
+      activeRetryCardId: 'err-active',
+      activeRetry: {
+        turnId: 1,
+        attempt: 1,
+        maxAttempts: 3,
+        phase: 'waiting',
+        nextAt,
+        reason: 'rate-limit',
+        canRetryNow: true,
+        message: 'HTTP 429',
+      },
+      onRetryNow,
+      onCancelRetry,
+    };
+
+    const el = await renderBubble(msg, ctx);
+    expect(el.textContent).toContain('↻ 限流冷却中 1/3 · 60s 后重试');
+    const retryNowBtn = [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === '立即重试');
+    const cancelBtn = [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === '取消');
+    expect(retryNowBtn).toBeTruthy();
+    expect(cancelBtn).toBeTruthy();
+
+    await act(async () => {
+      retryNowBtn!.click();
+      cancelBtn!.click();
+    });
+    expect(onRetryNow).toHaveBeenCalledTimes(1);
+    expect(onCancelRetry).toHaveBeenCalledTimes(1);
+
+    const inactiveEl = await renderBubble(otherMsg, ctx);
+    expect(inactiveEl.textContent).not.toContain('限流冷却中');
+    expect(inactiveEl.textContent).not.toContain('立即重试');
+  });
+
+  it('canRetryNow=false 或 undefined 时隐藏立即重试，429 running 展示恢复重试与取消', async () => {
+    const elWait = await renderBubble(errMsg({ id: 'err-1', turnId: 1 }), {
+      activeRetryCardId: 'err-1',
+      activeRetry: {
+        turnId: 1,
+        attempt: 1,
+        maxAttempts: 3,
+        phase: 'waiting',
+        nextAt: Date.now() + 10_000,
+        reason: 'transient',
+        canRetryNow: false,
+        message: 'retry',
+      },
+      onCancelRetry: vi.fn(),
+    });
+    expect(elWait.textContent).toContain('↻ 自动重试 1/3 · 10s');
+    expect([...elWait.querySelectorAll('button')].some((b) => b.textContent?.trim() === '立即重试')).toBe(false);
+    expect([...elWait.querySelectorAll('button')].some((b) => b.textContent?.trim() === '取消')).toBe(true);
+
+    const elUndef = await renderBubble(errMsg({ id: 'err-undef', turnId: 1 }), {
+      activeRetryCardId: 'err-undef',
+      activeRetry: {
+        turnId: 1,
+        attempt: 1,
+        maxAttempts: 3,
+        phase: 'waiting',
+        nextAt: Date.now() + 10_000,
+        reason: 'transient',
+        message: 'engine retry',
+      },
+      onRetryNow: vi.fn(),
+      onCancelRetry: vi.fn(),
+    });
+    expect([...elUndef.querySelectorAll('button')].some((b) => b.textContent?.trim() === '立即重试')).toBe(false);
+
+    const elRun = await renderBubble(errMsg({ id: 'err-2', turnId: 2 }), {
+      activeRetryCardId: 'err-2',
+      activeRetry: {
+        turnId: 2,
+        attempt: 2,
+        maxAttempts: 3,
+        phase: 'running',
+        reason: 'rate-limit',
+        message: '429',
+      },
+      onCancelRetry: vi.fn(),
+    });
+    expect(elRun.textContent).toContain('↻ 限流冷却完成 2/3 · 执行中…');
+    expect([...elRun.querySelectorAll('button')].some((b) => b.textContent?.trim() === '取消')).toBe(true);
+  });
+
+  it('提前 exhausted 态显示实际 attempt 次数，findActiveRetryCardId 缺卡时不误绑旧卡', async () => {
+    const onContinueErrorTurn = vi.fn();
+    const el = await renderBubble(
+      errMsg({
+        id: 'err-ex',
+        turnId: 3,
+        retry: { attempt: 1, maxAttempts: 3, exhausted: true, reason: 'rate-limit' },
+      }),
+      { onContinueErrorTurn },
+    );
+    expect(el.textContent).toContain('已重试 1 次仍失败');
+    expect(el.textContent).not.toContain('已重试 3 次仍失败');
+    const continueBtn = [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === '重试当前任务');
+    expect(continueBtn).toBeTruthy();
+    await act(async () => {
+      continueBtn!.click();
+    });
+    expect(onContinueErrorTurn).toHaveBeenCalledTimes(1);
+
+    expect(
+      findActiveRetryCardId([errMsg({ id: 'old-err', turnId: 2 })], {
+        turnId: 5,
+        attempt: 1,
+        maxAttempts: 3,
+        phase: 'waiting',
+        message: '429',
+      }),
+    ).toBeUndefined();
+    expect(
+      findActiveRetryCardId([errMsg({ id: 'fallback-err', turnId: 2 })], {
+        attempt: 1,
+        maxAttempts: 3,
+        phase: 'waiting',
+        message: '429',
+      }),
+    ).toBe('fallback-err');
   });
 });

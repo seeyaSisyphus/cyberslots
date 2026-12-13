@@ -382,8 +382,21 @@ export type HostSessionEvent =
       delayMs: number;
       nextAt: number;
       message: string;
+      reason?: 'rate-limit' | 'transient';
+      canRetryNow?: boolean;
     }
-  | { type: 'turn.retry.started'; turnId: number; retryId: string; attempt: number; maxAttempts?: number; phase?: 'waiting' | 'running'; message?: string; source?: 'client' | 'engine' | 'provider' }
+  | {
+      type: 'turn.retry.started';
+      turnId: number;
+      retryId: string;
+      attempt: number;
+      maxAttempts?: number;
+      phase?: 'waiting' | 'running';
+      message?: string;
+      source?: 'client' | 'engine' | 'provider';
+      reason?: 'rate-limit' | 'transient';
+      canRetryNow?: boolean;
+    }
   | { type: 'turn.retry.recovered'; turnId: number; retryId: string; attempts?: number; source?: 'client' | 'engine' | 'provider' }
   | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message?: string; source?: 'client' | 'engine' | 'provider' }
   | { type: 'turn.retry.cancelled'; turnId: number; retryId: string };

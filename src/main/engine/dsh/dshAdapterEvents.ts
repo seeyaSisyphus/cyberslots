@@ -107,6 +107,7 @@ export interface DshEventHost {
   isTurnActive(): boolean;
   isCancelRequested(): boolean;
   isTurnHadError(): boolean;
+  isBlockedRetryAborted?(): boolean;
   isSpontaneous(): boolean;
   flagTurnError(): void;
   openSpontaneousTurn(): void;
@@ -152,7 +153,9 @@ export function stopReasonOfDshTurnEnd(
   turnHadError: boolean,
   dialectCensus: DialectCensusTracker,
   applyDecodeResult: (result: WireDecodeResult) => void,
+  blockedRetryAborted = false,
 ): string {
+  if (blockedRetryAborted) return 'error';
   if (cancelRequested) return 'cancelled';
   switch (evt.reason) {
     case 'completed':
@@ -236,19 +239,31 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       return;
     case 'turnEnd': {
       if (evt.turn && host.getEngineTurn() && evt.turn !== host.getEngineTurn()) return;
+      const blocked = host.isBlockedRetryAborted?.() === true;
       if (evt.errorMessage) {
         host.flagTurnError();
-        host.applyIntent(
-          decodeDshErrorFrame({
-            turnId: host.getTurnId(),
-            source: 'provider',
-            message: evt.errorMessage,
-            ...(evt.errorCode === undefined ? {} : { code: evt.errorCode }),
-          }),
-        );
+        if (!blocked) {
+          host.applyIntent(
+            decodeDshErrorFrame({
+              turnId: host.getTurnId(),
+              source: 'provider',
+              message: evt.errorMessage,
+              ...(evt.errorCode === undefined ? {} : { code: evt.errorCode }),
+            }),
+          );
+        }
       }
       if (host.isSpontaneous()) {
-        host.finishTurn(host.isCancelRequested() ? 'cancelled' : host.isTurnHadError() ? 'error' : 'background', 'task');
+        host.finishTurn(
+          blocked
+            ? 'error'
+            : host.isCancelRequested()
+              ? 'cancelled'
+              : host.isTurnHadError()
+                ? 'error'
+                : 'background',
+          blocked ? undefined : 'task',
+        );
         if (host.shouldEmitIdle()) host.applyIntent(decodeDshSessionStatusFrame('idle'));
         return;
       }

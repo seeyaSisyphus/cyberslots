@@ -650,10 +650,11 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         });
         break;
       case 'error': {
-        // detail（source/cause/impact/phase/evidence/code/status/raw）全量透传，保证
+        // detail（source/cause/impact/phase/evidence/code/status/raw）与 retry 脚注全量透传，保证
         // 手机端与桌面同构（契约 331：raw 必须原样透传，脱敏在适配层出口完成，不依赖
         // 投影层；本模块只做白名单重建）。缺省不带 detail（旧消息维持现状）。
         const detail = raw.detail && Object.keys(raw.detail).length ? raw.detail : undefined;
+        const retry = raw.retry ? { ...raw.retry } : undefined;
         out.push({
           kind: 'error',
           id: raw.id,
@@ -661,6 +662,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           message: raw.message,
           createdAt: raw.createdAt,
           ...(detail ? { detail } : {}),
+          ...(retry ? { retry } : {}),
         });
         break;
       }
@@ -1004,7 +1006,11 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     mobileVerboseTranscript: s.mobileVerboseTranscript ?? {},
     htmlPreviewEnabled: s.htmlPreviewEnabled ?? true,
     htmlPreviewExternalResources: s.htmlPreviewExternalResources ?? false,
-    errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
+    errorRetry: {
+      enabled: s.errorRetry.enabled,
+      maxAttempts: s.errorRetry.maxAttempts,
+      rateLimitPolicy: s.errorRetry.rateLimitPolicy ?? 'delay',
+    },
     workspaceAutoTrust: s.workspaceAutoTrust,
     cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
     // Composer 位置偏好：新宿主无偏好也恒下发 `{}`（旧宿主缺键 = undefined，手机端

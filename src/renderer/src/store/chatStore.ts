@@ -16,7 +16,7 @@ import { showCompactSessionError, showToast } from './toastStore';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { formatSessionLinkTitleSource } from '@shared/sessionLinkChips';
 import { isXAgentDispatchUnavailableError, withoutXAgentDispatchId, type XAgentDispatchSpec } from '@shared/xagentDispatch';
-import { runContinueTurn } from './continueTurnAction';
+import { patchTurnRetryClear, reportContinueError, runCancelTurnRetry, runContinueTurn, runRetryTurnNow } from './continueTurnAction';
 import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
 
@@ -1388,13 +1388,15 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   async cancelTurnRetry(sessionId) {
-    // 乐观清态：主进程随后会补 turn.retry.cancelled 事件并落错误卡状态。
-    set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-    try {
-      await window.cyberslots.sessionRetryCancel(sessionId);
-    } catch (err) {
-      rlog.warn('chat', 'sessionRetryCancel ipc failed', { sessionId, err: String(err) });
-    }
+    return runCancelTurnRetry(sessionId, get().turnRetry[sessionId]?.retryId, (id) =>
+      set((s) => patchTurnRetryClear(s, sessionId, id)),
+    );
+  },
+
+  retryTurnNow(sessionId) {
+    return runRetryTurnNow(sessionId, get().turnRetry[sessionId]?.retryId, (id) =>
+      set((s) => patchTurnRetryClear(s, sessionId, id)),
+    );
   },
 
   async cancelSession(sessionId) {
@@ -1615,8 +1617,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       archived: get().sessions.find((m) => m.id === sessionId)?.archived === true,
       native: () => window.cyberslots.sessionContinue(sessionId),
       fallback: () => get().sendPromptTo(sessionId, translate('continuePrompt')),
-      onError: (err) =>
-        rlog.warn('chat', 'sessionContinue ipc failed', { sessionId, err: String(err) }),
+      onError: (err) => reportContinueError(sessionId, err),
     });
   },
 

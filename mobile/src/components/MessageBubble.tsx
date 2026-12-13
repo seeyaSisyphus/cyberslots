@@ -1,5 +1,5 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, GitBranch, Image, Info, Lightbulb, Play, Copy, Check, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, GitBranch, Image, Info, Lightbulb, Play, Copy, Check, RotateCcw, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult, SessionLinkDraftItem } from '../rpc/protocol';
 import { filterStandaloneSessionLinks, formatSessionLinkPlainText, makeSessionLinkMarker } from '@shared/sessionLinkChips';
@@ -31,7 +31,7 @@ import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider, parseSystemNoteView } from '@shared/engineSwitch';
-import { errorCardView } from '@shared/errorDetail';
+import { errorCardView, retryCountdownSeconds } from '@shared/errorDetail';
 import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
 import { parseRaceResultDeliveryBadges } from '@shared/raceResultReport';
 import { usePlanAnnotation } from './usePlanAnnotation';
@@ -233,8 +233,24 @@ export function MessageBubble({
       return null;
   }
 }
+function useMobileRetryCountdown(nextAt?: number, remainingMs?: number): number {
+  const targetAt = useMemo(
+    () => (typeof remainingMs === 'number' ? Date.now() + Math.max(0, remainingMs) : nextAt),
+    [nextAt, remainingMs],
+  );
+  const [left, setLeft] = useState(() => retryCountdownSeconds(targetAt));
+  useEffect(() => {
+    if (!targetAt) return;
+    const tick = (): void => setLeft(retryCountdownSeconds(targetAt));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [targetAt]);
+  return left;
+}
+
 /** 报错卡 — 与桌面 `MessageItem.ErrorCard` **同构**（信息分层：卡面 message +
- *  来源徽标/错误码/HTTP 状态，可选就地展开脱敏原文）。
+ *  来源徽标/错误码/HTTP 状态，可选就地展开脱敏原文 + 重试状态操作行）。
  *
  *  与桌面的**刻意不对称**（勿当 bug 修掉）：移动端窄屏 + 弱网，原文展开区
  *  高度上限更紧（`max-h-40`），且不给「复制原文」按钮（长按选择已够用，
@@ -242,6 +258,42 @@ export function MessageBubble({
 function ErrorBubble({ msg }: { msg: RemoteMessage & { kind: 'error' } }): JSX.Element {
   const t = useT();
   const [rawOpen, setRawOpen] = useState(false);
+  const streamCtx = useStreamRenderCtx();
+  const liveRetry = streamCtx?.activeRetry && streamCtx.activeRetryCardId === msg.id ? streamCtx.activeRetry : undefined;
+  const retry = liveRetry
+    ? {
+        attempt: liveRetry.attempt,
+        maxAttempts: liveRetry.maxAttempts,
+        nextAt: liveRetry.nextAt,
+        remainingMs: liveRetry.remainingMs,
+        exhausted: liveRetry.phase === 'exhausted',
+        recovered: false,
+        cancelled: false,
+        reason: liveRetry.reason,
+        canRetryNow: liveRetry.canRetryNow,
+      }
+    : msg.retry
+      ? { ...msg.retry, remainingMs: undefined }
+      : undefined;
+  const countdown = useMobileRetryCountdown(retry?.nextAt, retry?.remainingMs);
+  const attempt = retry?.attempt;
+  const maxAttempts = retry?.maxAttempts ?? attempt ?? 0;
+  const isRateLimit = retry?.reason === 'rate-limit';
+  const waiting =
+    !!retry &&
+    !retry.exhausted &&
+    !retry.recovered &&
+    !retry.cancelled &&
+    (retry.nextAt !== undefined || retry.remainingMs !== undefined) &&
+    attempt !== undefined;
+  const running =
+    !!retry &&
+    !retry.exhausted &&
+    !retry.recovered &&
+    !retry.cancelled &&
+    retry.nextAt === undefined &&
+    retry.remainingMs === undefined &&
+    attempt !== undefined;
   // 展示判定走 `@shared/errorDetail.errorCardView`（契约 24 单一真源）：桌面
   // `ErrorCard` 消费同一函数，两端对同一份 detail 必然得出相同结论 —— 此前两端
   // 各写一遍判据属禁止的分叉形态（一端微调就会造成同一故障两端信息量不一致）。
@@ -306,6 +358,67 @@ function ErrorBubble({ msg }: { msg: RemoteMessage & { kind: 'error' } }): JSX.E
             )}
           </>
         )}
+        {retry?.exhausted ? (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            <span>{t('errorRetryExhausted', { n: String(attempt ?? maxAttempts) })}</span>
+            {streamCtx?.onContinueErrorTurn && (
+              <button
+                type="button"
+                onClick={() => streamCtx.onContinueErrorTurn?.()}
+                className="inline-flex items-center gap-1 rounded-lg border border-err/30 px-2.5 py-1 text-err active:opacity-80"
+              >
+                <RotateCcw size={12} />
+                {t('errorRetryCurrent')}
+              </button>
+            )}
+          </div>
+        ) : waiting ? (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            <span>
+              {t(isRateLimit ? 'errorRetryRateLimitAttempt' : 'errorRetryAttempt', {
+                attempt: String(attempt),
+                max: String(maxAttempts),
+                seconds: String(countdown),
+              })}
+            </span>
+            {retry?.canRetryNow === true && streamCtx?.onRetryNow && (
+              <button
+                type="button"
+                onClick={() => streamCtx.onRetryNow?.()}
+                className="rounded-lg border border-line px-2.5 py-0.5 text-ink-soft active:bg-bg-hover"
+              >
+                {t('errorRetryNow')}
+              </button>
+            )}
+            {streamCtx?.onCancelRetry && (
+              <button
+                type="button"
+                onClick={() => streamCtx.onCancelRetry?.()}
+                className="rounded-lg border border-line px-2.5 py-0.5 text-ink-soft active:bg-bg-hover"
+              >
+                {t('errorRetryCancel')}
+              </button>
+            )}
+          </div>
+        ) : running ? (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            <span>
+              {t(isRateLimit ? 'errorRetryRateLimitRunning' : 'errorRetryRunning', {
+                attempt: String(attempt),
+                max: String(maxAttempts),
+              })}
+            </span>
+            {streamCtx?.onCancelRetry && (
+              <button
+                type="button"
+                onClick={() => streamCtx.onCancelRetry?.()}
+                className="rounded-lg border border-line px-2.5 py-0.5 text-ink-soft active:bg-bg-hover"
+              >
+                {t('errorRetryCancel')}
+              </button>
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );

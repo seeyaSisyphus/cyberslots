@@ -721,6 +721,8 @@ export interface ChatState {
   cancelSession(sessionId: string): Promise<void>;
   /** 仅取消当前错误自动重试链（不触达普通停止按钮的 goal pause 等语义）。 */
   cancelTurnRetry(sessionId: string): Promise<void>;
+  /** 跳过剩余等待倒计时，立即执行当前错误自动重试。 */
+  retryTurnNow(sessionId: string): Promise<void>;
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
   /** 子代理配置生效进度（引擎 → 还在跑、挂起后会生效的会话数）。

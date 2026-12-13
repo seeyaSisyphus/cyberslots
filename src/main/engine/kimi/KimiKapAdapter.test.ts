@@ -6703,4 +6703,33 @@ describe('KimiKapAdapter 静默 idle 收尾与跨代/看门狗归属回归（A2�
     expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['running', 'awaiting']);
     await adapter.dispose();
   });
+
+  it('P0-1/P1-1: abortBlockedRetry 在 prompt:abort 与 session:cancel 均失败时不吞错，强停共享 host 并结清 error；陈旧 turnId 不误杀新回合', async () => {
+    const stopMock = vi.fn();
+    const { adapter, events } = makeRetryAdapter({ stop: stopMock });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/prompts')) return okEnvelope({ prompt_id: 'p-blocked' });
+        // 模拟 :abort 和 :cancel 全部失败（普通 cancel() 会吞错，abortBlockedRetry 必须强停）
+        return envelope({ code: 500, msg: 'abort failed', data: null }, 500);
+      }),
+    );
+    const p1 = adapter.prompt('blocked-kimi');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // 陈旧/错代 turnId 不得触发任何中止或强停
+    await adapter.abortBlockedRetry(999);
+    expect(stopMock).not.toHaveBeenCalled();
+
+    // 真实活跃回合 turnId=1：prompt:abort 与 session:cancel 均失败 → 强停 host 并以 error 收口
+    await adapter.abortBlockedRetry(1);
+    await p1;
+    expect(stopMock).toHaveBeenCalledTimes(1);
+    expect(events.filter((e) => e.type === 'turn.ended')).toEqual([
+      expect.objectContaining({ turnId: 1, stopReason: 'error' }),
+    ]);
+    await adapter.dispose();
+  });
 });

@@ -39,6 +39,7 @@ import type {
   InFlightUsageSnapshot,
   SessionLifecycleFacet,
   Steerable,
+  BlockedRetryAbortable,
   SteerBoundaryNotifying,
   SubagentInspectable,
   Swarmable,
@@ -105,6 +106,7 @@ import { mapTaskTerminal } from './kapSubagentPolicy';
 import { displaySummary, displayViewCore, type KapToolView } from './kapToolView';
 import { TERMINAL_TASK_STATES } from './kapTranscriptHelpers';
 import { engineTurnOrdinal, KapTranscriptIngress } from './kapTranscriptIngress';
+import { abortKapBlockedRetryTurn } from './kapTranscriptIngressTasks';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import type { KapServerMeta, KapWireProfile } from './kapWireProtocol';
 import {
@@ -204,6 +206,7 @@ export interface KimiKapAdapterOptions {
 export class KimiKapAdapter
   implements
     EngineAdapter,
+    BlockedRetryAbortable,
     Forkable,
     SessionLifecycleFacet,
     Compactable,
@@ -1110,6 +1113,37 @@ export class KimiKapAdapter
   /** KAP 1.0 唯一的会话级中止面是 `POST /sessions/:id:cancel`（2.6 的 `:abort` 已上游删除）。 */
   private async cancelSessionFallback(): Promise<void> {
     await this.api('POST', `/sessions/${this.sessionId}:cancel`, {}).catch(() => undefined);
+  }
+
+  /**
+   * 集中总闸阻断引擎重试的严格强停 facet：逻辑下沉至 `abortKapBlockedRetryTurn`，
+   * 绝不吞错 resolve，经回合代际复核后停共享 kap-server 并结清目标回合。
+   */
+  abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void> {
+    return abortKapBlockedRetryTurn(
+      {
+        sessionId: this.sessionId,
+        isDisposed: () => this.disposed,
+        getActivePrompt: () => this.active,
+        hasBgTurn: (id) => this.bgTurns.has(id),
+        takeBgTurn: (id) => {
+          const bg = this.bgTurns.get(id);
+          this.bgTurns.delete(id);
+          return bg;
+        },
+        onBeforeCancel: (id) => {
+          this.cancelAllInteractions();
+          this.steerCancelState.noteCancel(id);
+        },
+        api: (method, path, body) => this.api(method, path, body),
+        stopHost: () => this.opts.host.stop(),
+        emitBgTurnEnded: (id) => this.kernel.emitTurnEnded({ turnId: id, stopReason: 'error', backgroundPending: false }),
+        onWarn: (msg, id, err) =>
+          log.warn('engine.kimi', msg, { sessionId: this.sessionId, turnId: id, error: errorMessage(err) }),
+      },
+      turnId,
+      opts,
+    );
   }
 
   /** prompt id 迟到时补发空窗期记账的中止；失败显性化（无调用方可接异常）。 */

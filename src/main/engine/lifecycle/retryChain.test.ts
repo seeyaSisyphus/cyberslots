@@ -332,4 +332,59 @@ describe('RetryChain：会话级自动重试链', () => {
     expect(ledger.exhaustTurn('wt-3').map((r) => r.retryId)).toEqual(['main:step-4:0']);
     expect(ledger.get('main:step-4:0')?.phase).toBe('exhausted');
   });
+
+  it('explicitDelayMs（Retry-After）不向下抖动、不乘指数退避、不被普通 maxDelayMs 压低，且不污染后续退避', () => {
+    const { chain, clock, scheduled } = makeChain();
+    const jitterCfg = { initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 };
+
+    // 1. 首次显式 122s：即使带 0.25 jitter，实际调度也不得低于 122_000
+    chain.start({
+      retryId: 'r-explicit',
+      failedTurnId: 1,
+      maxAttempts: 4,
+      message: '429 Retry-After: 120',
+      baseDelayMs: 60_000,
+      explicitDelayMs: 122_000,
+      reason: 'rate-limit',
+      config: jitterCfg,
+    });
+    expect(scheduled[0]).toBeGreaterThanOrEqual(122_000);
+    expect(scheduled[0]).toBeLessThanOrEqual(Math.round(122_000 * 1.1));
+
+    // 2. 二次仍带 Retry-After: 120：不得按 attempt=2 翻倍成 244s
+    expect(chain.begin('r-explicit')).toBe(true);
+    chain.fail({
+      message: '429 Retry-After: 120',
+      retryable: true,
+      explicitDelayMs: 122_000,
+      reason: 'rate-limit',
+      config: jitterCfg,
+    });
+    expect(scheduled[1]).toBeGreaterThanOrEqual(122_000);
+    expect(scheduled[1]).toBeLessThanOrEqual(Math.round(122_000 * 1.1));
+
+    // 3. 大值显式 502s（> maxDelayMs=300s）：不得被 maxDelayMs 钳短
+    expect(chain.begin('r-explicit')).toBe(true);
+    chain.fail({
+      message: '429 Retry-After: 500',
+      retryable: true,
+      explicitDelayMs: 502_000,
+      reason: 'rate-limit',
+      config: jitterCfg,
+    });
+    expect(scheduled[2]).toBeGreaterThanOrEqual(502_000);
+
+    // 4. 后续若变成未带 Retry-After 的普通错：回用 baseDelayMs 的指数退避且清掉显式覆盖
+    expect(chain.begin('r-explicit')).toBe(true);
+    chain.fail({
+      message: '502 Bad Gateway',
+      retryable: true,
+      reason: 'transient',
+      config: { initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0 },
+    });
+    // attempt=4, baseDelayMs=60_000 → min(60_000 * 8, 300_000) = 300_000
+    expect(scheduled[3]).toBe(300_000);
+    expect(chain.get()?.reason).toBe('transient');
+    expect(clock.pending()).toBe(1);
+  });
 });

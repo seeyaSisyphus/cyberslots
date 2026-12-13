@@ -115,6 +115,7 @@ export const IPC = {
   /** 单独取消运行中的后台子代理（不打断主回合；引擎侧按 subagentId 硬杀）。 */
   sessionCancelSubagents: 'session:cancel-subagents',
   sessionRetryCancel: 'session:retry-cancel',
+  sessionRetryNow: 'session:retry-now',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
   /** KAP 会话锁接管（仅确认另一 Kimi Code 进程已退出时）。 */
@@ -1957,6 +1958,8 @@ export interface CyberSlotsApi {
   ): Promise<{ cancelled: number; noop: number; failed: number }>;
   /** 仅取消当前错误自动重试链（waiting 清定时器；running 顺带中断当前重试回合）。 */
   sessionRetryCancel(sessionId: string): Promise<void>;
+  /** 等待倒计时期间立即执行下一次重试（waiting 以外无动作，返回是否已触发）。 */
+  sessionRetryNow(sessionId: string): Promise<boolean>;
   /** 预热：选中会话时立即唤醒引擎进程（恢复态不再懒启动）。 */
   sessionWarmUp(sessionId: string): Promise<void>;
   sessionSetSubagentModel(

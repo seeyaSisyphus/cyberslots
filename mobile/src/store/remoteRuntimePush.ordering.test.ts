@@ -121,4 +121,41 @@ describe('remoteRuntimePush F3 · getRuntime 与 live push 单调定序', () => 
     expect(u).toBeDefined();
     expect(getRuntimePushGen('s1')).toBeGreaterThan(gen2);
   });
+
+  it('foldMobileRuntimePush 把 remainingMs 重锚到本地 nextAt 并清掉 remainingMs 防止重挂载回跳', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+      const pushed = foldMobileRuntimePush(
+        {
+          sessionId: 's1',
+          runtime: rtView({
+            retry: {
+              turnId: 2,
+              attempt: 1,
+              maxAttempts: 3,
+              phase: 'waiting',
+              nextAt: 999,
+              remainingMs: 45_000,
+              reason: 'rate-limit',
+              canRetryNow: true,
+            },
+          }),
+        },
+        undefined,
+      );
+      expect(pushed?.merged.retry).toEqual({
+        turnId: 2,
+        attempt: 1,
+        maxAttempts: 3,
+        phase: 'waiting',
+        nextAt: Date.now() + 45_000,
+        reason: 'rate-limit',
+        canRetryNow: true,
+      });
+      expect(pushed?.merged.retry && 'remainingMs' in pushed.merged.retry).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -48,6 +48,7 @@ import { randomUUID } from 'node:crypto';
 
 import { optStr as strOf } from '@shared/jsonNarrow';
 import type {
+  ErrorRetryRateLimitPolicy,
   GoalControlAction,
   GoalInfo,
   PermissionMode,
@@ -82,6 +83,7 @@ import type {
   Forkable,
   Goalable,
   InFlightUsageSnapshot,
+  RateLimitPolicyAware,
   SteerCancellable,
   SteerCancelResult,
   Steerable,
@@ -93,6 +95,7 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
+import { BlockedRetryTurnGuard, evaluateBlockedEngineRetry } from '../turnRetry';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { BackgroundLedger } from '../backgroundLedger';
 import { DshSubagentBackground } from './DshSubagentBackground';
@@ -239,7 +242,8 @@ export class DshAdapter
     TelemetryReadable,
     ContextWindowAware,
     Continuable,
-    DialectCensusAware
+    DialectCensusAware,
+    RateLimitPolicyAware
 {
   readonly steerConfirmable = true;
 
@@ -250,7 +254,14 @@ export class DshAdapter
   private engineTurn: number | undefined;
   /** 经 `RetryKernelController` 按 `retryId` 去重、回合边界清零的引擎重试公告状态机。 */
   private readonly retryKernel: RetryKernelController;
+  private rateLimitPolicyGetter: (() => ErrorRetryRateLimitPolicy) | undefined;
+  private readonly blockedRetries = new BlockedRetryTurnGuard();
+  private lastCancelRpcFailed = false;
   private disposed = false;
+
+  setRateLimitPolicyGetter(getter: () => ErrorRetryRateLimitPolicy): void {
+    this.rateLimitPolicyGetter = getter;
+  }
   private modelId: string;
   /** 用户显式选过模型（构造入参或 setModel）—— follow 快照的 modelSelection
    *  投影不再覆盖。 */
@@ -641,6 +652,7 @@ export class DshAdapter
       this.finishTurn('cancelled');
     }
     this.disposed = true;
+    this.blockedRetries.clear();
     // 携带池残留（workflow 成员用量未被任何冲账口取走）—— 如实记审计，绝不静默消失：
     // SessionManager 的 close/rehome/退出路径都会在 dispose 前 `takeBackgroundUsage()`，
     // 走到这里还有残量说明那条路没接上，用户在「引擎兼容性诊断」里能看到它。
@@ -901,8 +913,12 @@ export class DshAdapter
     // 挂起审批/提问先拒掉：取消后引擎不再等待应答（opencode 先例）。
     for (const eventId of [...this.pendingApprovals]) this.answerPermission(eventId);
     for (const requestId of this.questions.pendingIds()) this.answerPermission(requestId);
+    this.lastCancelRpcFailed = false;
     const conn = this.host.conn();
-    if (!conn) return;
+    if (!conn) {
+      this.lastCancelRpcFailed = true;
+      return;
+    }
     // 仅对已从 spliced 回填真实 engineItemId 的待消费 steer 做 best-effort remove，绝不拿 requestId 猜。
     const knownItemIds = [...new Set(
       [...this.pendingSteer.values()]
@@ -917,8 +933,11 @@ export class DshAdapter
         ),
       );
     }
-    await dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
+    const res = await dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
       .catch(() => undefined);
+    if (!res || !res.ok) {
+      this.lastCancelRpcFailed = true;
+    }
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -1056,6 +1075,7 @@ export class DshAdapter
       isTurnActive: () => this.turnActive,
       isCancelRequested: () => this.cancelRequested,
       isTurnHadError: () => this.turnHadError,
+      isBlockedRetryAborted: () => this.blockedRetries.has(this.turnId),
       isSpontaneous: () => this.turnSettlement.isSpontaneous(),
       flagTurnError: () => {
         this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
@@ -1201,6 +1221,7 @@ export class DshAdapter
       this.turnHadError,
       this.dialectCensus,
       (result) => this.pipeline.applyDecodeResult(result),
+      this.blockedRetries.has(this.turnId),
     );
   }
 
@@ -1513,6 +1534,38 @@ export class DshAdapter
     // 用**引擎**轮次号判归属（本地 turnId 与引擎轮次在恢复会话后不同步）；号未回填
     // 时只按「回合在跑」放行 —— 宁可多报一条，也不让重试再次静默。
     if (this.engineTurn !== undefined && evt.turn !== this.engineTurn) return;
+    const policy = this.rateLimitPolicyGetter?.() ?? 'delay';
+    const decision = evaluateBlockedEngineRetry({
+      message: evt.failureMessage,
+      code: evt.failureCode,
+      rateLimitPolicy: policy,
+    });
+    if (decision.blocked) {
+      const targetTurnId = this.turnId;
+      this.blockedRetries.intercept(targetTurnId, {
+        attempt: evt.retry,
+        retryId: evt.retryId,
+        emitError: () => {
+          this.kernel.applyIntent({
+            kind: 'error',
+            turnId: targetTurnId,
+            source: 'provider',
+            message:
+              evt.failureMessage ||
+              evt.failureCode ||
+              L('触发限流或额度限制，已停止自动重试', 'Rate limit or quota reached — auto-retry stopped'),
+            ...(evt.failureCode ? { code: evt.failureCode } : {}),
+            ...(decision.status !== undefined ? { status: decision.status } : {}),
+            transient: false,
+          });
+        },
+        runCancel: (attempt, meta) => this.runBlockedRetryAbort(targetTurnId, attempt, meta),
+        onCancelError: (err, attempt) => {
+          log.warn('dsh', 'cancel blocked engine retry failed', { sessionId: this.sessionID, turnId: targetTurnId, attempt }, err);
+        },
+      });
+      return;
+    }
     // 同一重试链只报一次（按 retryId，不按 retry===1：重连可能错过链首帧，
     // 迟到看到的第 2 次尝试同样是用户第一次可见的失败信号）。
     this.retryKernel.submit({
@@ -1612,10 +1665,47 @@ export class DshAdapter
     }
   }
 
+  private async runBlockedRetryAbort(
+    targetTurnId: number,
+    attempt: number,
+    opts?: { escalate?: boolean },
+  ): Promise<void> {
+    const isTargetActive = (): boolean => !this.disposed && this.turnActive && this.turnId === targetTurnId;
+    if (!isTargetActive()) return;
+    if (opts?.escalate) {
+      this.finishTurn('error');
+      this.host.stop();
+      return;
+    }
+    try {
+      await this.cancel();
+    } catch (err) {
+      if (attempt >= 2 && isTargetActive()) {
+        this.finishTurn('error');
+        this.host.stop();
+      }
+      throw err;
+    }
+    // P1-1 代际复核：await 期间若旧回合已收尾或新回合已开始，绝不读跨回合标志或补发二次 session/cancel 误杀新回合。
+    if (!isTargetActive()) return;
+    if (!this.lastCancelRpcFailed) return;
+    const conn = this.host.conn();
+    if (conn && this.sessionID) {
+      const retryRes = await dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
+        .catch(() => undefined);
+      if (retryRes?.ok) return;
+    }
+    if (!isTargetActive()) return;
+    this.finishTurn('error');
+    this.host.stop();
+    throw new Error('dsh session/cancel failed for blocked retry');
+  }
+
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     if (!this.turnSettlement.isTurnActive()) return;
     this.turnWatchdog.disarm();
     this.settleQuestionsForTurn(stopReason);
+    this.blockedRetries.delete(this.turnId);
     this.engineTurn = undefined;
     this.retryKernel.submit({
       kind: 'retry.control',

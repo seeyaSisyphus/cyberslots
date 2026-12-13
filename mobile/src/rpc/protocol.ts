@@ -23,7 +23,7 @@ import type {
   PublicEngineDefaults,
   RemoteGoalView,
 } from '@shared/remote';
-import type { PermissionMode, SessionCapabilities, SubagentRole, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
+import type { ErrorRetryRateLimitPolicy, PermissionMode, SessionCapabilities, SubagentRole, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
 import type { PublicSTTSettings } from '@shared/stt';
 import type { ComposerLayout } from '@shared/composerLayout';
 import type {
@@ -315,13 +315,17 @@ export interface SessionRuntimeView {
   capabilities?: SessionCapabilities;
   usage?: { used: number; size: number };
   goal?: RemoteGoalView | null;
-  /** 回合自动重试投影（nextAt 按收帧锚点外推倒计时，不裸减对方时钟，契约 44）。 */
+  /** 回合自动重试投影（remainingMs / nextAt 按收帧锚点外推倒计时，不裸减对方时钟，契约 44）。 */
   retry?: {
+    turnId?: number;
     attempt: number;
     maxAttempts: number;
     phase: 'waiting' | 'running' | 'exhausted';
     message?: string;
     nextAt?: number;
+    remainingMs?: number;
+    reason?: 'rate-limit' | 'transient';
+    canRetryNow?: boolean;
   } | null;
   subagents?: {
     rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;
@@ -491,7 +495,7 @@ export interface PublicSettings {
   fullLoadRttMs?: number;
   stt?: PublicSTTSettings;
   screencast?: PublicScreencastSettings;
-  errorRetry?: { enabled: boolean; maxAttempts: number };
+  errorRetry?: { enabled: boolean; maxAttempts: number; rateLimitPolicy?: ErrorRetryRateLimitPolicy };
   workspaceAutoTrust?: boolean;
   cronParallelConcurrency?: number;
   opencodeHiddenModels?: string[];

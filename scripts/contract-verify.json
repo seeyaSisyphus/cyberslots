@@ -5068,6 +5068,34 @@
         "src/main/computer/ComputerService.ts",
         "src/renderer/src/components/control/browserActivityModel.ts"
       ]
+    },
+    "807": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/turnRetry.test.ts",
+        "src/main/engine/SessionManager.turnRetry.test.ts",
+        "src/main/engine/omp/OmpAdapter.test.ts",
+        "src/main/engine/pi/PiAdapter.test.ts",
+        "src/main/engine/kimi/KimiKapAdapter.test.ts",
+        "src/main/engine/opencode/OpencodeAdapter.test.ts",
+        "src/main/engine/codex/CodexAdapter.test.ts",
+        "src/main/engine/claude/ClaudeAdapter.test.ts",
+        "src/main/engine/dsh/DshAdapter.retryNotice.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/turnRetry.ts",
+        "src/main/engine/EngineAdapter.ts",
+        "src/main/engine/session/sessionEventRouter.ts",
+        "src/main/engine/session/sessionRetryRouter.ts",
+        "src/main/engine/omp/ompTurnLifecycle.ts",
+        "src/main/engine/omp/OmpAdapter.ts",
+        "src/main/engine/pi/PiAdapter.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/opencode/OpencodeAdapter.ts",
+        "src/main/engine/codex/codexTurnStream.ts",
+        "src/main/engine/claude/claudeSystemRouter.ts",
+        "src/main/engine/dsh/DshAdapter.ts"
+      ]
     }
   }
 }

@@ -1,4 +1,5 @@
 import { RetryKernelController, type CanonicalFrameSink, type RetryKernelProfile } from '../ir';
+import { isHardQuotaMessage } from '../turnRetry';
 import { L } from '../../i18n';
 
 const OPENCODE_RETRY_MAX_ATTEMPTS = 11;
@@ -46,6 +47,7 @@ export class EngineRetryTracker {
   }
 
   scheduled(frame: EngineRetryFrame): void {
+    const hardQuota = isHardQuotaMessage(frame.message);
     const turnId = this.host.turnId();
     const attempt = Math.max(1, Math.trunc(frame.attempt));
     const now = this.host.now();
@@ -82,7 +84,7 @@ export class EngineRetryTracker {
       message: frame.message,
       ...(frame.assistantMessageId ? { correlationId: frame.assistantMessageId } : {}),
       preserveSameTurnChain: true,
-      noticeText,
+      ...(hardQuota ? { skipNotice: true } : { noticeText }),
       source: 'engine',
       atMs: now,
     });

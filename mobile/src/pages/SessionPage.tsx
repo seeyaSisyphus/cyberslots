@@ -28,10 +28,11 @@ import type {
   RemoteTowerInboxView,
   RemoteTowerSnapshot,
   SessionLocateResult,
+  SessionRuntimeView,
   WorkflowAgentTranscript,
   WorktreeMergePrecheckRpcResult,
 } from '../rpc/protocol';
-import { getRuntimePushGen } from '../store/remoteRuntimePush';
+import { getRuntimePushGen, normalizeMobileRuntimeRetry } from '../store/remoteRuntimePush';
 import { getToolActivityLocalAt } from '../store/taskProgressOverlay';
 import {
   client,
@@ -104,7 +105,7 @@ import { anyRailSlotActive, RailStack, type RailSlot } from '../components/RailS
 import { RowIconSlot } from '../components/RowIconSlot';
 import { SessionIdContext } from '../components/sessionScope';
 import { ShadowGitPill } from '../components/ShadowGitPill';
-import { StreamRenderCtxContext } from '../components/streamContext';
+import { StreamRenderCtxContext, findActiveRetryCardId } from '../components/streamContext';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
 import { SwarmPill, SwarmPillSheets, useSwarmPillView } from '../components/SwarmPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
@@ -1415,6 +1416,49 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     session?.status === 'starting' ||
     planIsolateBusy;
 
+  const activeRetry = effectiveArchivedView ? undefined : runtime?.retry;
+  const activeRetryCardId = useMemo(
+    () => findActiveRetryCardId(shown, activeRetry),
+    [shown, activeRetry],
+  );
+  const handleRetryNow = useCallback(() => {
+    if (effectiveArchivedView) return;
+    void client
+      .call<{ triggered?: boolean }>('session.retryNow', { sessionId })
+      .then((res) => {
+        if (res?.triggered) return;
+        showToast(t('errorRetryNowUnavailable'));
+        const expectedPushGen = getRuntimePushGen(sessionId);
+        void client
+          .call<SessionRuntimeView>('session.getRuntime', { sessionId })
+          .then((rt) => {
+            if (rt) setRuntime(sessionId, normalizeMobileRuntimeRetry(rt), { expectedPushGen });
+          })
+          .catch(() => undefined);
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err));
+      });
+  }, [effectiveArchivedView, sessionId, showToast, t, setRuntime]);
+  const handleCancelRetry = useCallback(() => {
+    if (effectiveArchivedView) return;
+    void client.call('session.retryCancel', { sessionId }).catch((err) => {
+      showToast(err instanceof Error ? err.message : String(err));
+    });
+  }, [effectiveArchivedView, sessionId, showToast]);
+  const handleContinueErrorTurn = useCallback(() => {
+    if (effectiveArchivedView) return;
+    void client
+      .call<{ continued?: boolean }>('session.continue', { sessionId })
+      .then((res) => {
+        if (!res?.continued) return deliverActionPrompt(t('errorRetryContinuePrompt'));
+        return undefined;
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err));
+      });
+  }, [effectiveArchivedView, sessionId, deliverActionPrompt, t, showToast]);
+
   const streamCtx = useMemo<StreamRenderContext>(
     () => ({
       sessionEngine: session?.engine,
@@ -1443,6 +1487,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       renderToolCall: renderToolStandalone,
       // 折叠默认值：本会话当前引擎 × 手机端独立开关（桌面 verboseTranscript 不参与）。
       fold: foldDefaults(resolveFoldProfile(mobileVerboseTranscript, session?.engine), 'mobile'),
+      activeRetry,
+      activeRetryCardId,
+      onRetryNow: effectiveArchivedView ? undefined : handleRetryNow,
+      onCancelRetry: effectiveArchivedView ? undefined : handleCancelRetry,
+      onContinueErrorTurn: effectiveArchivedView ? undefined : handleContinueErrorTurn,
     }),
     [
       session?.engine,
@@ -1470,6 +1519,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       bgActive,
       userPreviews,
       mobileVerboseTranscript,
+      activeRetry,
+      activeRetryCardId,
+      handleRetryNow,
+      handleCancelRetry,
+      handleContinueErrorTurn,
     ],
   );
 

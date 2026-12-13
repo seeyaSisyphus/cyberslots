@@ -8,6 +8,7 @@ import { canonicalFrameToEngineEvent, type CanonicalFrame } from '../ir';
 
 import { normalizeErrorStatus } from '@shared/errorDetail';
 import { syntheticCardId } from '../toolCard';
+import { isHardQuotaMessage } from '../turnRetry';
 
 import { KAP_ERROR_META, mapKapNotice } from './kapCommon';
 import type { ConversationTurnHeader } from './kapTranscriptTypes';
@@ -654,11 +655,20 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     const attempt = numOf(input.retry.nextAttempt) ?? (failedAttempt ?? 0) + 1;
     const retryId = `${agentId}:${input.stepId}:${failedAttempt ?? attempt}`;
     const message = this.retryMessage(input.retry);
+    const hardQuota = Boolean(message && isHardQuotaMessage(message));
+    if (
+      hardQuota &&
+      Object.values(proj.retryKernel.currentState.chainsById).some(
+        (c) => c.wireTurnId === input.wireTurnId && c.message && isHardQuotaMessage(c.message),
+      )
+    ) {
+      return;
+    }
     const maxAttempts = numOf(input.retry.maxAttempts);
     const delayMs = numOf(input.retry.delayMs);
     if (proj.retryKernel.getByRetryId(retryId) !== undefined) return;
     const localTurn = this.ensureTurnLocal(agentId, input.wireTurnId);
-    const needNotice = failedAttempt === undefined || maxAttempts === undefined;
+    const needNotice = !hardQuota && (failedAttempt === undefined || maxAttempts === undefined);
     proj.retryKernel.submit({
       kind: 'retry.signal',
       phase: 'scheduled',
@@ -946,4 +956,80 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       ...(localTurn === undefined ? {} : { localTurn, turnId: this.ordinal(agentId, wireTurnId) }),
     });
   }
+}
+
+export interface KapBlockedRetryAbortHost {
+  readonly sessionId: string;
+  isDisposed: () => boolean;
+  getActivePrompt: () => { localTurn: number; promptId?: string; resolve: (reason: string) => void } | undefined;
+  hasBgTurn: (turnId: number) => boolean;
+  takeBgTurn: (turnId: number) => { localTurn: number } | undefined;
+  onBeforeCancel: (turnId: number) => void;
+  api: (method: string, path: string, body: Record<string, unknown>) => Promise<unknown>;
+  stopHost: () => void;
+  emitBgTurnEnded: (turnId: number) => void;
+  onWarn: (msg: string, turnId: number, err: unknown) => void;
+}
+
+/**
+ * KAP 阻断引擎重试的严格强停编排（叶子辅助件，控 `KimiKapAdapter` 分支预算）：
+ * 不吞错 resolve；先试 prompt:abort，失败降级 session:cancel；全失败或 escalate=true
+ * 时按回合代际复核后强停共享 kap-server 并以 error 结清目标回合。
+ */
+export async function abortKapBlockedRetryTurn(
+  host: KapBlockedRetryAbortHost,
+  turnId: number,
+  opts?: { escalate?: boolean },
+): Promise<void> {
+  const isTargetTurnActive = (): boolean => {
+    if (host.isDisposed()) return false;
+    const active = host.getActivePrompt();
+    return active?.localTurn === turnId || host.hasBgTurn(turnId);
+  };
+  const forceStop = (): void => {
+    if (host.isDisposed()) return;
+    const active = host.getActivePrompt();
+    if (active?.localTurn === turnId) {
+      host.stopHost();
+      active.resolve('error');
+      return;
+    }
+    const bg = host.takeBgTurn(turnId);
+    if (bg) {
+      host.stopHost();
+      host.emitBgTurnEnded(bg.localTurn);
+    }
+  };
+  if (!isTargetTurnActive()) return;
+  if (opts?.escalate) {
+    forceStop();
+    return;
+  }
+  host.onBeforeCancel(turnId);
+  const active = host.getActivePrompt();
+  const activePromptId =
+    active?.localTurn === turnId && active.promptId && !active.promptId.startsWith('skill:')
+      ? active.promptId
+      : undefined;
+  try {
+    if (activePromptId) {
+      await host.api('POST', `/sessions/${host.sessionId}/prompts/${activePromptId}:abort`, {});
+      return;
+    }
+    await host.api('POST', `/sessions/${host.sessionId}:cancel`, {});
+    return;
+  } catch (primaryErr) {
+    host.onWarn('abortBlockedRetry primary abort failed; trying session:cancel fallback', turnId, primaryErr);
+  }
+  if (!isTargetTurnActive()) return;
+  if (activePromptId) {
+    try {
+      await host.api('POST', `/sessions/${host.sessionId}:cancel`, {});
+      return;
+    } catch (fallbackErr) {
+      host.onWarn('abortBlockedRetry session:cancel fallback failed; force-stopping kap host', turnId, fallbackErr);
+    }
+  }
+  if (!isTargetTurnActive()) return;
+  forceStop();
 }

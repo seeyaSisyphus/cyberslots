@@ -1976,4 +1976,49 @@ describe('CodexAdapter 引导中遇停止与有限迟到确认窗口', () => {
     expect(confirmed[0]).toMatchObject({ type: 'steer.confirmed', messageId: 'q-race-1' });
     await session.dispose();
   });
+
+  it('P1-1: 旧回合阻断重试的 turn/interrupt 延迟失败时若已进入新回合，绝不强杀子进程误伤新回合', async () => {
+    let rejectInterrupt!: (err: Error) => void;
+    const { session, events } = await makeAdapter({
+      onRpcRequest: (method) => {
+        if (method === 'turn/interrupt') {
+          return new Promise((_res, rej) => {
+            rejectInterrupt = rej;
+          });
+        }
+        return undefined;
+      },
+    });
+    const proc = session.process()!;
+    const killSpy = vi.spyOn(proc, 'kill');
+
+    const { done: t1 } = await session.startTurn('turn-1');
+    await session.pushNotification('error', {
+      turnId: 'turn-1',
+      willRetry: true,
+      error: { message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。' },
+    });
+    await vi.waitFor(() => expect(rejectInterrupt).toBeDefined());
+
+    // 旧回合 1 先结束并开启新回合 2
+    await session.pushNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'turn-1', status: 'interrupted' },
+    });
+    await t1;
+
+    const { done: t2 } = await session.startTurn('turn-2');
+    // 旧回合 1 的 turn/interrupt 迟到 reject → 不得杀进程误伤回合 2
+    rejectInterrupt(new Error('stale interrupt failed'));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(killSpy).not.toHaveBeenCalled();
+
+    await session.pushNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'turn-2', status: 'completed' },
+    });
+    await t2;
+    expect(events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'end_turn' });
+    await session.dispose();
+  });
 });

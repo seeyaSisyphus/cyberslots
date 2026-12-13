@@ -4501,4 +4501,65 @@ describe('ClaudeAdapter 进程退出终态 / reset 接续 / 超时后 result 进
       await adapter.dispose();
     }
   });
+
+  it('P1-1: 旧回合阻断重试的 cancel 延迟失败时若已进入新回合，绝不强杀子进程误伤新回合', async () => {
+    const h = makeTurnHarness();
+    const proc = h.session.process();
+    const t1 = await h.startTurn('turn-1');
+    const liveProc = proc ?? h.session.process()!;
+    const killSpy = vi.spyOn(liveProc, 'kill');
+
+    let rejectCancel!: (err: Error) => void;
+    vi.spyOn(h.adapter, 'cancel').mockImplementationOnce(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectCancel = rej;
+        }),
+    );
+
+    h.as.handleLine(
+      line({
+        type: 'system',
+        subtype: 'api_retry',
+        attempt: 1,
+        max_retries: 5,
+        error: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+        error_status: 429,
+      }),
+    );
+    await vi.waitFor(() => expect(rejectCancel).toBeDefined());
+
+    // 旧回合 1 先收尾，开启新回合 2
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    const t2 = await h.startTurn('turn-2');
+    // 旧回合 1 的 cancel 迟到 reject → 不得强杀新回合 2 所在子进程
+    rejectCancel(new Error('stale claude cancel failed'));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(killSpy).not.toHaveBeenCalled();
+
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t2.promise;
+
+    // Round-5 P2: 非 escalate 入口直接收到过期 turnId 时必须先判 isTargetActive() 拒绝，不得误取消正在运行的新回合
+    const hStaleEntry = makeTurnHarness();
+    const cancelEntrySpy = vi.spyOn(hStaleEntry.adapter, 'cancel');
+    const tFresh1 = await hStaleEntry.startTurn('turn-1');
+    hStaleEntry.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await tFresh1.promise;
+    const tFresh2 = await hStaleEntry.startTurn('turn-2');
+    const sysRouterHost = (
+      hStaleEntry.adapter as unknown as {
+        systemRouter: { host: { abortBlockedRetry?: (turnId: number, opts?: { escalate?: boolean }) => Promise<void> } };
+      }
+    ).systemRouter.host;
+    // 当前活跃回合是 turnId=2；以过期 turnId=1 直接调用非 escalate 入口不得触发 cancel()
+    await sysRouterHost.abortBlockedRetry?.(1);
+    expect(cancelEntrySpy).not.toHaveBeenCalled();
+    hStaleEntry.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await tFresh2.promise;
+    await hStaleEntry.adapter.dispose();
+    await h.adapter.dispose();
+  });
 });

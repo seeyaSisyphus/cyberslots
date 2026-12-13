@@ -64,6 +64,7 @@ export interface TurnErrorEntry {
   turnId: number;
   source: 'client' | 'engine' | 'provider';
   message: string;
+  status?: number;
   quotaExhausted?: boolean;
   code?: string;
   transient?: boolean;
@@ -71,6 +72,8 @@ export interface TurnErrorEntry {
   retryDisplayText?: string;
   retryMaxAttempts?: number;
   retryDelayMs?: number;
+  explicitRetryDelayMs?: number;
+  retryReason?: 'rate-limit' | 'transient';
 }
 
 /** task 卡子代理完整历史的增量缓存条目。 */

@@ -10,7 +10,7 @@
  * `FacetedEngineAdapter` 与运行时窄化守卫消费。
  */
 
-import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, WorkflowAgentTranscript } from '@shared/types';
+import type { ErrorRetryRateLimitPolicy, GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, WorkflowAgentTranscript } from '@shared/types';
 import type { DialectCensusSnapshot } from './ir/dialectCatalog';
 import type { UsageInFlightSnapshot } from './ir/usageKernel';
 import type { SteerTurnTopology } from '@shared/steerPolicy';
@@ -352,6 +352,19 @@ export interface DialectCensusAware {
 export interface EffortSyncable {
   setEffort(effort: string | undefined): void;
 }
+
+/** 429 自动重试策略同步 facet：引擎侧 retry 入口可实时读取 `rateLimitPolicy`（`'delay' | 'never'`）。 */
+export interface RateLimitPolicyAware {
+  setRateLimitPolicyGetter(getter: () => ErrorRetryRateLimitPolicy): void;
+}
+
+/**
+ * 集中总闸阻断引擎重试时的严格强停 facet（不得吞错 resolve，须校验回合代际，
+ * 必要时强停引擎/共享 server 并静默结清目标回合，绝不二次投影退出错误）。
+ */
+export interface BlockedRetryAbortable {
+  abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void>;
+}
 export type EngineAdapterFacets = Partial<
   CancelableEngineRetry &
     SubagentConfigurable &
@@ -375,7 +388,9 @@ export type EngineAdapterFacets = Partial<
     PromptPreparable &
     SteerBoundaryNotifying &
     DialectCensusAware &
-    EffortSyncable
+    EffortSyncable &
+    RateLimitPolicyAware &
+    BlockedRetryAbortable
 >;
 /** 宿主持有的适配器完整句柄（核心必选面 + 可选能力 facets）。 */
 export type FacetedEngineAdapter = EngineAdapter & EngineAdapterFacets;
@@ -493,4 +508,12 @@ export function asDialectCensusAware(adapter: FacetedEngineAdapter | undefined):
 
 export function asEffortSyncable(adapter: FacetedEngineAdapter | undefined): EffortSyncable | undefined {
   return hasMethod(adapter, 'setEffort') ? adapter : undefined;
+}
+
+export function asRateLimitPolicyAware(adapter: FacetedEngineAdapter | undefined): RateLimitPolicyAware | undefined {
+  return hasMethod(adapter, 'setRateLimitPolicyGetter') ? adapter : undefined;
+}
+
+export function asBlockedRetryAbortable(adapter: FacetedEngineAdapter | undefined): BlockedRetryAbortable | undefined {
+  return hasMethod(adapter, 'abortBlockedRetry') ? adapter : undefined;
 }

@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MessageItem from './MessageItem';
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import type { UnifiedMessage } from '../../../shared/types';
 
 const errMsg = (extra: Partial<Extract<UnifiedMessage, { kind: 'error' }>> = {}): UnifiedMessage =>
@@ -256,5 +257,225 @@ describe('报错卡 · KAP 会话占用接管', () => {
       confirm!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(takeover).toHaveBeenCalledWith('s-err');
+  });
+});
+
+describe('报错卡 · 自动重试与 429 限流状态（立即重试 / 取消 / 耗尽）', () => {
+  const origState = {
+    turnRetry: useChatStore.getState().turnRetry,
+    retryTurnNow: useChatStore.getState().retryTurnNow,
+    cancelTurnRetry: useChatStore.getState().cancelTurnRetry,
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    useChatStore.setState(origState as never);
+  });
+
+  it('429 waiting 且 canRetryNow=true 时显示限流冷却倒计时、立即重试与取消并触发 store 动作', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+    const retryTurnNow = vi.fn().mockResolvedValue(undefined);
+    const cancelTurnRetry = vi.fn().mockResolvedValue(undefined);
+    const nextAt = Date.now() + 60_000;
+    const msg = errMsg({
+      id: 'e-rl-wait',
+      turnId: 1,
+      retry: {
+        attempt: 1,
+        maxAttempts: 3,
+        nextAt,
+        reason: 'rate-limit',
+        canRetryNow: true,
+      },
+    });
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      turnRetry: {
+        's-err': {
+          retryId: 'r-1',
+          turnId: 1,
+          attempt: 1,
+          maxAttempts: 3,
+          phase: 'waiting',
+          nextAt,
+          message: 'HTTP 429',
+          reason: 'rate-limit',
+          canRetryNow: true,
+        },
+      },
+      retryTurnNow,
+      cancelTurnRetry,
+    } as never);
+
+    const el = await render(msg);
+    expect(el.textContent).toContain('↻ 限流冷却中 1/3 · 60s 后重试');
+    const retryNowBtn = [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === '立即重试');
+    const cancelBtn = [...el.querySelectorAll('button')].find((b) => b.textContent?.trim() === '取消');
+    expect(retryNowBtn).toBeTruthy();
+    expect(cancelBtn).toBeTruthy();
+
+    await act(async () => {
+      retryNowBtn!.click();
+      cancelBtn!.click();
+    });
+    expect(retryTurnNow).toHaveBeenCalledWith('s-err');
+    expect(cancelTurnRetry).toHaveBeenCalledWith('s-err');
+  });
+
+  it('canRetryNow=false 或 undefined 时仅展示自动重试倒计时与取消，隐藏立即重试按钮', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+    const nextAt = Date.now() + 10_000;
+    const msg = errMsg({
+      id: 'e-eng-wait',
+      turnId: 2,
+      retry: {
+        attempt: 1,
+        maxAttempts: 3,
+        nextAt,
+        reason: 'transient',
+        canRetryNow: false,
+      },
+    });
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      turnRetry: {
+        's-err': {
+          retryId: 'r-2',
+          turnId: 2,
+          attempt: 1,
+          maxAttempts: 3,
+          phase: 'waiting',
+          nextAt,
+          message: 'retryable',
+          reason: 'transient',
+          canRetryNow: false,
+        },
+      },
+    } as never);
+
+    const el = await render(msg);
+    expect(el.textContent).toContain('↻ 自动重试 1/3 · 10s');
+    expect([...el.querySelectorAll('button')].some((b) => b.textContent?.trim() === '立即重试')).toBe(false);
+    expect([...el.querySelectorAll('button')].some((b) => b.textContent?.trim() === '取消')).toBe(true);
+
+    // 引擎自发重试不写 canRetryNow（undefined），同样不得展示「立即重试」按钮。
+    const engineMsg = errMsg({
+      id: 'e-eng-undef',
+      turnId: 2,
+      retry: { attempt: 1, maxAttempts: 3, nextAt, reason: 'transient' },
+    });
+    const elUndef = await render(engineMsg);
+    expect([...elUndef.querySelectorAll('button')].some((b) => b.textContent?.trim() === '立即重试')).toBe(false);
+  });
+
+  it('429 running 与提前 exhausted 态分别展示恢复重试文案和实际已重试次数', async () => {
+    const runningMsg = errMsg({
+      id: 'e-rl-run',
+      turnId: 3,
+      retry: { attempt: 2, maxAttempts: 3, reason: 'rate-limit' },
+    });
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      turnRetry: {
+        's-err': {
+          retryId: 'r-3',
+          turnId: 3,
+          attempt: 2,
+          maxAttempts: 3,
+          phase: 'running',
+          message: '429',
+          reason: 'rate-limit',
+        },
+      },
+    } as never);
+    const runEl = await render(runningMsg);
+    expect(runEl.textContent).toContain('↻ 限流冷却完成 2/3 · 执行中…');
+    expect([...runEl.querySelectorAll('button')].some((b) => b.textContent?.trim() === '取消')).toBe(true);
+
+    const exhaustedMsg = errMsg({
+      id: 'e-rl-ex',
+      turnId: 3,
+      retry: { attempt: 1, maxAttempts: 3, exhausted: true, reason: 'rate-limit' },
+    });
+    act(() => {
+      useChatStore.setState({
+        settings: { language: 'zh' },
+        turnRetry: {},
+      } as never);
+    });
+    const exEl = await render(exhaustedMsg);
+    expect(exEl.textContent).toContain('已重试 1 次仍失败');
+    expect(exEl.textContent).not.toContain('已重试 3 次仍失败');
+    expect([...exEl.querySelectorAll('button')].some((b) => b.textContent?.trim() === '重试当前任务')).toBe(true);
+  });
+
+  it('store.retryTurnNow 返回 false 与 continueTurn fallback 失败均向用户显性提示', async () => {
+    const prevBridge = (window as unknown as { cyberslots?: unknown }).cyberslots;
+    const toastSpy = vi.spyOn(useToastStore.getState(), 'show');
+    const sendSpy = vi.spyOn(useChatStore.getState(), 'sendPromptTo').mockRejectedValue(new Error('send failed'));
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      ...(prevBridge as object | undefined),
+      sessionRetryNow: vi.fn().mockResolvedValue(false),
+      sessionContinue: vi.fn().mockResolvedValue(false),
+    };
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      turnRetry: { 's-err': { retryId: 'r', turnId: 1, attempt: 1, maxAttempts: 3, phase: 'waiting', message: 'e' } },
+    } as never);
+    try {
+      await origState.retryTurnNow('s-err');
+      expect(useChatStore.getState().turnRetry['s-err']).toBeUndefined();
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('当前暂无可立即执行的自动重试') }));
+
+      await useChatStore.getState().continueTurn('s-err');
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('重试当前任务失败') }));
+
+      useChatStore.setState({
+        turnRetry: { 's-err': { retryId: 'r-keep', turnId: 2, attempt: 1, maxAttempts: 3, phase: 'waiting', message: 'rate limit' } },
+      } as never);
+      (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots.sessionRetryCancel = vi
+        .fn()
+        .mockRejectedValue(new Error('cancel ipc boom'));
+      toastSpy.mockClear();
+      await origState.cancelTurnRetry('s-err');
+      expect(useChatStore.getState().turnRetry['s-err']).toMatchObject({ retryId: 'r-keep', phase: 'waiting' });
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'warn', message: expect.stringContaining('cancel ipc boom') }),
+      );
+
+      // P2-2: 取消/立即重试回包延迟到达前若已切入新一代重试链 B，旧回包不得误清 B 的倒计时状态
+      let resolveCancel!: () => void;
+      let resolveRetryNow!: (v: boolean) => void;
+      (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots.sessionRetryCancel = vi.fn(
+        () => new Promise<void>((r) => { resolveCancel = r; }),
+      );
+      (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots.sessionRetryNow = vi.fn(
+        () => new Promise<boolean>((r) => { resolveRetryNow = r; }),
+      );
+      useChatStore.setState({
+        turnRetry: { 's-err': { retryId: 'chain-A', turnId: 3, attempt: 1, maxAttempts: 3, phase: 'waiting', message: '429' } },
+      } as never);
+      const pendingCancel = origState.cancelTurnRetry('s-err');
+      useChatStore.setState({
+        turnRetry: { 's-err': { retryId: 'chain-B', turnId: 4, attempt: 1, maxAttempts: 3, phase: 'waiting', message: '429 B' } },
+      } as never);
+      resolveCancel();
+      await pendingCancel;
+      expect(useChatStore.getState().turnRetry['s-err']).toMatchObject({ retryId: 'chain-B', turnId: 4 });
+
+      const pendingNow = origState.retryTurnNow('s-err');
+      useChatStore.setState({
+        turnRetry: { 's-err': { retryId: 'chain-C', turnId: 5, attempt: 1, maxAttempts: 3, phase: 'waiting', message: '429 C' } },
+      } as never);
+      resolveRetryNow(false);
+      await pendingNow;
+      expect(useChatStore.getState().turnRetry['s-err']).toMatchObject({ retryId: 'chain-C', turnId: 5 });
+    } finally {
+      (window as unknown as { cyberslots?: unknown }).cyberslots = prevBridge;
+      toastSpy.mockRestore();
+      sendSpy.mockRestore();
+    }
   });
 });

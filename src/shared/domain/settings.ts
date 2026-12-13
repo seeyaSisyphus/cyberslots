@@ -146,6 +146,11 @@ export interface NotificationSettings {
   error: boolean;
 }
 
+/** 429 速率限制（非硬额度上限）的自动重试策略：
+ *  - 'delay'（默认）：推迟隔一会再试（优先遵循 Retry-After；缺省长冷却 60s 起，最多 3 次）；
+ *  - 'never'：识别到 429 限流即停，不自动重试。 */
+export type ErrorRetryRateLimitPolicy = 'delay' | 'never';
+
 /** 回合级错误自动重试（客户端兜底）：引擎内部重试耗尽后，turn.ended(error)
  *  仍会以「继续」重试若干次。队列在重试耗尽后保持不动，绝不自动派发。 */
 export interface ErrorRetrySettings {
@@ -159,6 +164,8 @@ export interface ErrorRetrySettings {
   maxDelayMs: number;
   /** 对称抖动比例（0–0.5）。 */
   jitterRatio: number;
+  /** 429 速率限制策略（缺省按 'delay' 长冷却推迟重试）。 */
+  rateLimitPolicy?: ErrorRetryRateLimitPolicy;
 }
 
 /** 渲染层暂存的回合自动重试视图（turn.retry.* 事件驱动，纯内存）。 */
@@ -171,6 +178,8 @@ export interface TurnRetryViewState {
   phase: 'waiting' | 'running' | 'exhausted';
   nextAt?: number;
   message: string;
+  reason?: 'rate-limit' | 'transient';
+  canRetryNow?: boolean;
 }
 
 /** 赛马单角色默认（设置页配置，发起面板预填）：空串表示跟随引擎设置默认 → 目录默认 → 可选最高档。 */

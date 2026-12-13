@@ -11,7 +11,7 @@ import { log } from '../../log/logger';
 import { asCancelableEngineRetry } from '../EngineAdapter';
 import { DEFAULT_RETRY_KERNEL_PROFILE, isStopReasonRetryable } from '../ir';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from '../lifecycle/retryChain';
-import { classifyTurnError, turnRetryText } from '../turnRetry';
+import { RATE_LIMIT_INITIAL_DELAY_MS, evaluateTurnErrorRetry, turnRetryText } from '../turnRetry';
 import { maybeNotify } from './sessionNotifier';
 import type { EventRouterHost } from './sessionRouterTypes';
 import type { LiveSession, TurnErrorEntry } from './sessionTypes';
@@ -66,6 +66,14 @@ export class SessionRetryRouter {
         });
       }
     }
+  }
+
+  /** 渲染层「立即重试」按钮：waiting 期直接取消倒计时并立刻重发一次；其它相位无动作。 */
+  retryAutoRetryNow(sessionId: string): boolean {
+    const retry = this.turnRetryOf(sessionId);
+    if (!retry || retry.phase !== 'waiting') return false;
+    void this.fireTurnRetry(sessionId);
+    return true;
   }
 
   private retrySettings(): AppSettings['errorRetry'] {
@@ -123,6 +131,8 @@ export class SessionRetryRouter {
           delayMs,
           nextAt: record.nextAt ?? Date.now() + delayMs,
           message: record.message,
+          reason: record.reason ?? 'transient',
+          canRetryNow: true,
         });
       },
       onFire: () => {
@@ -194,6 +204,8 @@ export class SessionRetryRouter {
       ...(error.retryText ? { retryText: error.retryText } : {}),
       ...(error.retryDisplayText ? { retryDisplayText: error.retryDisplayText } : {}),
       ...(error.retryDelayMs !== undefined ? { baseDelayMs: error.retryDelayMs } : {}),
+      ...(error.explicitRetryDelayMs !== undefined ? { explicitDelayMs: error.explicitRetryDelayMs } : {}),
+      ...(error.retryReason !== undefined ? { reason: error.retryReason } : {}),
       ...(unattendedAuto ? { unattendedAuto: true } : {}),
       config: cfg,
     });
@@ -209,6 +221,8 @@ export class SessionRetryRouter {
       retryDisplayText?: string;
       retryMaxAttempts?: number;
       retryDelayMs?: number;
+      explicitRetryDelayMs?: number;
+      retryReason?: 'rate-limit' | 'transient';
     },
     retryable: boolean,
   ): void {
@@ -221,6 +235,8 @@ export class SessionRetryRouter {
       ...(error.retryDisplayText !== undefined ? { retryDisplayText: error.retryDisplayText } : {}),
       ...(error.retryMaxAttempts !== undefined ? { retryMaxAttempts: error.retryMaxAttempts } : {}),
       ...(error.retryDelayMs !== undefined ? { retryDelayMs: error.retryDelayMs } : {}),
+      ...(error.explicitRetryDelayMs !== undefined ? { explicitDelayMs: error.explicitRetryDelayMs } : {}),
+      ...(error.retryReason !== undefined ? { reason: error.retryReason } : {}),
       config: this.retrySettings(),
     });
     if (outcome === 'exhausted' && this.retryChainFor(sessionId) === chain) {
@@ -252,6 +268,8 @@ export class SessionRetryRouter {
       turnId: retry.failedTurnId,
       retryId: retry.retryId,
       attempt: retry.attempt,
+      reason: retry.reason ?? 'transient',
+      canRetryNow: true,
     });
     const marker = retry.retryId;
     this.host.retryPromptMarkers.set(sessionId, marker);
@@ -268,13 +286,41 @@ export class SessionRetryRouter {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (this.turnRetryOf(sessionId)?.retryId !== marker) return;
+      const current = this.turnRetryOf(sessionId);
+      // 仅补结算仍在 running 中的本轮；waiting 表示回合终态已处理过本轮失败，防双结算。
+      if (!current || current.retryId !== marker || current.phase !== 'running') return;
       if (msg.includes(AUTOMATED_PROMPT_BLOCKED) || msg.includes('superseded') || /cancel|interrupt/i.test(msg)) {
         this.cancelTurnRetry(sessionId, 'superseded');
         return;
       }
-      const decision = classifyTurnError('client', msg, { quotaExhausted: false });
-      this.retryAttemptFailed(sessionId, { source: 'client', message: msg }, decision.retryable);
+      const cfg = this.retrySettings();
+      const evaluated = evaluateTurnErrorRetry(
+        'client',
+        msg,
+        {
+          quotaExhausted: false,
+          rateLimitPolicy: cfg.rateLimitPolicy ?? 'delay',
+        },
+        cfg,
+      );
+      const nextErr: TurnErrorEntry = {
+        turnId: current.activeTurnId ?? current.failedTurnId,
+        source: 'client',
+        message: msg,
+        retryReason: evaluated.isRateLimit ? 'rate-limit' : 'transient',
+        ...(evaluated.isRateLimit && evaluated.hasExplicitRetryAfter
+          ? {
+              explicitRetryDelayMs: evaluated.suggestedDelayMs,
+              ...(current.baseDelayMs === undefined ? { retryDelayMs: RATE_LIMIT_INITIAL_DELAY_MS } : {}),
+            }
+          : evaluated.isRateLimit && evaluated.suggestedDelayMs !== undefined && current.baseDelayMs === undefined
+            ? { retryDelayMs: evaluated.suggestedDelayMs }
+            : {}),
+        ...(evaluated.isRateLimit && evaluated.suggestedMaxAttempts !== undefined
+          ? { retryMaxAttempts: evaluated.suggestedMaxAttempts }
+          : {}),
+      };
+      this.retryAttemptFailed(sessionId, nextErr, evaluated.decision.retryable);
     } finally {
       if (this.host.retryPromptMarkers.get(sessionId) === marker) {
         this.host.retryPromptMarkers.delete(sessionId);
@@ -309,17 +355,83 @@ export class SessionRetryRouter {
         this.cancelTurnRetry(sessionId, 'superseded', pending !== undefined);
         return;
       }
-      const decision = classifyTurnError(err.source, err.message, {
-        code: err.code,
-        transient: err.transient,
-        quotaExhausted: quota,
-      });
+      const cfg = this.retrySettings();
+      const evaluated = evaluateTurnErrorRetry(
+        err.source,
+        err.message,
+        {
+          code: err.code,
+          status: err.status,
+          transient: err.transient,
+          quotaExhausted: quota,
+          rateLimitPolicy: cfg.rateLimitPolicy ?? 'delay',
+        },
+        cfg,
+      );
       if (pending) {
         if (pending.phase === 'waiting') return;
         if (pending.activeTurnId !== undefined && pending.activeTurnId !== event.turnId) return;
-        this.retryAttemptFailed(sessionId, err, decision.retryable);
-      } else if (decision.retryable && event.backgroundPending !== true) {
-        this.startTurnRetry(sessionId, event.turnId, err);
+        const baseFallbackDelay =
+          evaluated.isRateLimit && pending.baseDelayMs === undefined
+            ? Math.max(err.retryDelayMs ?? 0, RATE_LIMIT_INITIAL_DELAY_MS)
+            : err.retryDelayMs;
+        const explicitDelay =
+          evaluated.isRateLimit && evaluated.hasExplicitRetryAfter
+            ? Math.max(err.explicitRetryDelayMs ?? 0, evaluated.suggestedDelayMs ?? 0)
+            : err.explicitRetryDelayMs;
+        const nextMaxAttempts = evaluated.isRateLimit
+          ? err.retryMaxAttempts !== undefined
+            ? Math.min(err.retryMaxAttempts, evaluated.suggestedMaxAttempts ?? cfg.maxAttempts)
+            : evaluated.suggestedMaxAttempts
+          : err.retryMaxAttempts;
+        const nextErr: TurnErrorEntry = evaluated.isRateLimit
+          ? {
+              ...err,
+              retryReason: 'rate-limit',
+              ...(baseFallbackDelay !== undefined ? { retryDelayMs: baseFallbackDelay } : {}),
+              ...(explicitDelay !== undefined ? { explicitRetryDelayMs: explicitDelay } : {}),
+              ...(nextMaxAttempts !== undefined ? { retryMaxAttempts: nextMaxAttempts } : {}),
+            }
+          : {
+              ...err,
+              retryReason: 'transient',
+            };
+        this.retryAttemptFailed(sessionId, nextErr, evaluated.decision.retryable);
+      } else if (evaluated.decision.retryable && event.backgroundPending !== true) {
+        const nextErr: TurnErrorEntry = evaluated.isRateLimit
+          ? {
+              ...err,
+              retryReason: 'rate-limit',
+              ...(evaluated.suggestedMaxAttempts !== undefined
+                ? {
+                    retryMaxAttempts:
+                      err.retryMaxAttempts !== undefined
+                        ? Math.min(err.retryMaxAttempts, evaluated.suggestedMaxAttempts)
+                        : evaluated.suggestedMaxAttempts,
+                  }
+                : {}),
+              ...(evaluated.hasExplicitRetryAfter
+                ? {
+                    explicitRetryDelayMs: evaluated.suggestedDelayMs,
+                    retryDelayMs:
+                      err.retryDelayMs !== undefined
+                        ? Math.max(err.retryDelayMs, RATE_LIMIT_INITIAL_DELAY_MS)
+                        : RATE_LIMIT_INITIAL_DELAY_MS,
+                  }
+                : evaluated.suggestedDelayMs !== undefined
+                  ? {
+                      retryDelayMs:
+                        err.retryDelayMs !== undefined
+                          ? Math.max(err.retryDelayMs, evaluated.suggestedDelayMs)
+                          : evaluated.suggestedDelayMs,
+                    }
+                  : {}),
+            }
+          : {
+              ...err,
+              retryReason: 'transient',
+            };
+        this.startTurnRetry(sessionId, event.turnId, nextErr);
       }
       return;
     }

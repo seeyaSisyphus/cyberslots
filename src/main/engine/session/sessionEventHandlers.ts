@@ -644,6 +644,7 @@ function applyErrorEvent(
     turnId: event.turnId ?? 0,
     source: event.source,
     message: event.message,
+    ...(event.status !== undefined ? { status: event.status } : {}),
     quotaExhausted: event.quotaExhausted,
     code: overflow ? CONTEXT_OVERFLOW_CODE : event.code,
     transient: event.transient,

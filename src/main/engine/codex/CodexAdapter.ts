@@ -9,6 +9,7 @@
 
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type {
+  ErrorRetryRateLimitPolicy,
   GoalControlAction,
   PermissionMode,
   PlanEntry,
@@ -23,6 +24,7 @@ import type {
   ForkSourceable,
   Goalable,
   InFlightUsageSnapshot,
+  RateLimitPolicyAware,
   SkillPromptable,
   Steerable,
   SubagentConfigurable,
@@ -131,7 +133,8 @@ export class CodexAdapter
     DocumentCapable,
     Goalable,
     TelemetryReadable,
-    DialectCensusAware
+    DialectCensusAware,
+    RateLimitPolicyAware
 {
   /** steer 被 RPC 接受后，引擎会在真正消费该输入（drain pending input 并产出
    *  userMessage item）时异步确认 —— SessionManager 据此延迟 user.echo。 */
@@ -158,6 +161,11 @@ export class CodexAdapter
   private disposed = false;
   private modelId: string;
   private mode: PermissionMode;
+  private rateLimitPolicyGetter: (() => ErrorRetryRateLimitPolicy) | undefined;
+
+  setRateLimitPolicyGetter(getter: () => ErrorRetryRateLimitPolicy): void {
+    this.rateLimitPolicyGetter = getter;
+  }
   private plan: boolean;
   /** 活性看门狗：回合内连续 N 分钟零协议事件判僵死（interrupt 唤回→杀树）。 */
   private readonly turnWatchdog: TurnWatchdog;
@@ -314,6 +322,41 @@ export class CodexAdapter
         feedWatchdog: () => this.turnWatchdog.feed(),
         holdTool: (id) => this.turnWatchdog.holdTool(id),
         releaseTool: (id) => this.turnWatchdog.releaseTool(id),
+        getRateLimitPolicy: () => this.rateLimitPolicyGetter?.() ?? 'delay',
+        abortBlockedRetry: async (turnId, opts) => {
+          const childAtStart = this.child;
+          const isTargetActive = (): boolean =>
+            !this.disposed && this.turnStream.hasActiveLocalTurn(turnId) && this.child === childAtStart;
+          if (!isTargetActive()) return;
+          if (opts?.escalate) {
+            if (childAtStart) {
+              this.watchdogKilling = true;
+              killEngineTree(childAtStart);
+            }
+            return;
+          }
+          try {
+            await this.cancel();
+          } catch (err) {
+            // P1-1 代际复核：await 期间若旧回合已结束或已进入新回合，只记录日志，绝不误杀新回合进程。
+            if (!isTargetActive()) {
+              log.debug('engine.codex', 'ignored stale abortBlockedRetry failure after turn advanced', {
+                turnId,
+                error: errorMessage(err),
+              });
+              throw err;
+            }
+            log.warn('engine.codex', 'cancel blocked retry failed; force-stopping codex process', {
+              turnId,
+              error: errorMessage(err),
+            });
+            if (childAtStart) {
+              this.watchdogKilling = true;
+              killEngineTree(childAtStart);
+            }
+            throw err;
+          }
+        },
       },
       this.toolCards,
       this.subagents,

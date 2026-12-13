@@ -68,6 +68,7 @@ import type {
   DeviceMonitorSettings,
   ComputerActionPreview,
   EngineId,
+  ErrorRetryRateLimitPolicy,
   EngineSwitchFit,
   EngineSwitchHandover,
   EngineSwitchPlan,
@@ -1453,6 +1454,17 @@ export type RemoteMessage =
       /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）；旧消息与无诊断信息缺省。
        *  形状单一真源在 `@shared/errorDetail`（与桌面同口径，双端同构渲染）。 */
       detail?: ErrorDetail;
+      /** 回合级自动重试脚注（与桌面 UnifiedMessage.retry 同构）。 */
+      retry?: {
+        attempt?: number;
+        maxAttempts?: number;
+        nextAt?: number;
+        exhausted?: boolean;
+        recovered?: boolean;
+        cancelled?: boolean;
+        reason?: 'rate-limit' | 'transient';
+        canRetryNow?: boolean;
+      };
     }
   | {
       kind: 'system';
@@ -1664,11 +1676,15 @@ export interface SessionRuntimeView {
    *  为锚点本地外推倒计时，不裸减对方时钟——同 turnElapsedMs 口径，契约 44）。
    *  `phase:'exhausted'` 为终态展示（重试链已耗尽）。 */
   retry?: {
+    turnId?: number;
     attempt: number;
     maxAttempts: number;
     phase: 'waiting' | 'running' | 'exhausted';
     message?: string;
     nextAt?: number;
+    remainingMs?: number;
+    reason?: 'rate-limit' | 'transient';
+    canRetryNow?: boolean;
   } | null;
   /** 本会话的子代理模型（会话级覆盖 ⊕ 全局角色表，已折叠 inherit）；
    *  appliesOnSuspend=true 表示改动要等引擎挂起才生效（codex/omp）。
@@ -2159,8 +2175,8 @@ export interface PublicSettings {
   stt?: PublicSTTSettings;
   /** 远程画面观测/接管公开投影（口令本体与 hash 永不下发，只给 pinSet 布尔）。 */
   screencast?: PublicScreencastSettings;
-  /** 回合级错误自动重试（无人值守档）：只投影开关与次数，退避细节留桌面。 */
-  errorRetry?: { enabled: boolean; maxAttempts: number };
+  /** 回合级错误自动重试（无人值守档）：投影开关、次数与 429 策略，退避细节留桌面。 */
+  errorRetry?: { enabled: boolean; maxAttempts: number; rateLimitPolicy?: ErrorRetryRateLimitPolicy };
   /** 打开未信任项目/工作区时自动信任（手机端建会话不再被信任门打断）。 */
   workspaceAutoTrust?: boolean;
   /** 并行定时任务派发并发窗口（1–20，缺省 5；手机端在定时任务编辑表单就地调）。 */
@@ -2750,7 +2766,7 @@ export type PublicSettingsPatch = Partial<
 > & {
   engineOrder?: string[];
   race?: PublicRaceSettingsPatch;
-  errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
+  errorRetry?: Partial<{ enabled: boolean; maxAttempts: number; rateLimitPolicy: ErrorRetryRateLimitPolicy }>;
   notifications?: Partial<PublicSettings['notifications']>;
   browserUse?: Partial<PublicSettings['browserUse']>;
   engineDefaults?: Partial<Record<string, Partial<PublicEngineDefaults>>>;

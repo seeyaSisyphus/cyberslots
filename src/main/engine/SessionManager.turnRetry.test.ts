@@ -16,10 +16,12 @@ import type { AppSettings, EngineEvent, EngineId } from '@shared/types';
 import { SessionManager } from './SessionManager';
 import type { RetryChain } from './lifecycle/retryChain';
 import type { TurnErrorEntry } from './session/sessionTypes';
+import * as notifyMod from '../notify';
 import {
   createTestLiveSession,
   createTestSessionManager,
   installMethodSpy,
+  makeFakeEngineAdapter,
   makeTestSessionMeta,
   sessionManagerSeam,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
@@ -449,5 +451,540 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
 
     await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * (1 + ERROR_RETRY.jitterRatio) + 1);
     expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'auto', undefined);
+  });
+});
+
+describe('SessionManager 429 限流 / 硬配额 / 立即重试', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('硬配额 429（Token Plan 用量上限）即使 transient:true 也不起重试链', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056) (type=rate_limit_error)',
+      code: 'rate_limit_error',
+      status: 429,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(sm, 's1', 1, 'error');
+    expect(chainOf(sm, 's1')).toBeUndefined();
+  });
+
+  it('普通 429 使用长冷却（60s / 最多 3 次 / reason=rate-limit），策略设为 never 时不起链', () => {
+    vi.useFakeTimers();
+    const smDelay = makeSM();
+    injectSession(smDelay, 's1', 'omp');
+    turnErrorOf(smDelay).set('s1', {
+      turnId: 1,
+      message: 'HTTP 429 Too Many Requests',
+      status: 429,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(smDelay, 's1', 1, 'error');
+    expect(chainOf(smDelay, 's1')?.get()).toMatchObject({
+      failedTurnId: 1,
+      attempt: 1,
+      maxAttempts: 3,
+      baseDelayMs: 60_000,
+      phase: 'waiting',
+      reason: 'rate-limit',
+    });
+
+    const smNever = makeSM();
+    sessionManagerSeam(smNever).settings.set({
+      errorRetry: {
+        ...sessionManagerSeam(smNever).settings.get().errorRetry,
+        rateLimitPolicy: 'never',
+      },
+    });
+    injectSession(smNever, 's1', 'omp');
+    turnErrorOf(smNever).set('s1', {
+      turnId: 1,
+      message: 'HTTP 429 Too Many Requests',
+      status: 429,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(smNever, 's1', 1, 'error');
+    expect(chainOf(smNever, 's1')).toBeUndefined();
+  });
+
+  it('retryAutoRetryNow 在 waiting 态立即跳过冷却并防重复触发', async () => {
+    vi.useFakeTimers();
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({ delivered: true });
+
+    expect(sm.retryAutoRetryNow('s1')).toBe(false);
+
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      message: 'HTTP 429 Too Many Requests',
+      status: 429,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(sm, 's1', 1, 'error');
+    expect(chainOf(sm, 's1')?.get()?.phase).toBe('waiting');
+    expect(promptSpy).not.toHaveBeenCalled();
+
+    expect(sm.retryAutoRetryNow('s1')).toBe(true);
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ phase: 'running', reason: 'rate-limit' });
+    // 已进入 running 态，重复点击立即重试返回 false。
+    expect(sm.retryAutoRetryNow('s1')).toBe(false);
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(promptSpy).toHaveBeenCalledTimes(1);
+
+    // 原先的 60s 定时器已被清除，推进时间不再重复派发。
+    await vi.advanceTimersByTimeAsync(70_000);
+    expect(promptSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('fireTurnRetry catch 只在 running 态补结算（不双扣 attempt），且 429 变为 502 后刷新 reason=transient', async () => {
+    vi.useFakeTimers();
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    let rejectPrompt!: (e: Error) => void;
+    vi.spyOn(sm, 'prompt').mockImplementation(
+      () =>
+        new Promise((_res, rej) => {
+          rejectPrompt = rej;
+        }),
+    );
+
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      message: 'HTTP 429 Too Many Requests',
+      status: 429,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(sm, 's1', 1, 'error');
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ attempt: 1, phase: 'waiting', reason: 'rate-limit' });
+
+    // 开始第 1 次立即重试 -> running；然后模拟回合先通过 error + turn.ended(502) 推进为 attempt=2 waiting，
+    // 随后原先的 prompt promise 才 reject：catch 看到 phase=waiting，严禁再 fail() 一次把 attempt 加到 3。
+    expect(sm.retryAutoRetryNow('s1')).toBe(true);
+    await Promise.resolve();
+    const retry = chainOf(sm, 's1')!.get()!;
+    expect(retry.phase).toBe('running');
+    retry.activeTurnId = 2;
+    turnErrorOf(sm).set('s1', {
+      turnId: 2,
+      message: '502 Bad Gateway',
+      status: 502,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(sm, 's1', 2, 'error');
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ attempt: 2, phase: 'waiting', reason: 'transient' });
+
+    rejectPrompt(new Error('HTTP 429 rate limit'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ attempt: 2, phase: 'waiting', reason: 'transient' });
+  });
+
+  it('fireTurnRetry running 态抛 client 429 异常时走 evaluateTurnErrorRetry 写 rate-limit 冷却', async () => {
+    vi.useFakeTimers();
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    // 先由普通 503 起链（maxAttempts=5），再在首次执行 prompt 时抛出 429 client 错误。
+    vi.spyOn(sm, 'prompt').mockRejectedValueOnce(new Error('HTTP 429 Too Many Requests'));
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      message: '503 Service Unavailable',
+      status: 503,
+      transient: true,
+      source: 'provider',
+    });
+    endTurn(sm, 's1', 1, 'error');
+    expect(sm.retryAutoRetryNow('s1')).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({
+      attempt: 2,
+      maxAttempts: 3,
+      phase: 'waiting',
+      reason: 'rate-limit',
+    });
+  });
+
+  it('可自动重试错误在回合内不提前弹通知；硬配额不可重试错误仅在 turn.ended 后通知一次', () => {
+    const sm = makeSM();
+    sessionManagerSeam(sm).settings.set({
+      notifications: { taskComplete: false, question: false, error: true },
+    });
+    injectSession(sm, 's1', 'omp');
+    const notifySpy = vi.spyOn(notifyMod, 'notifyWithSession').mockImplementation(() => undefined);
+    const seam = sessionManagerSeam(sm);
+
+    // 1. 回合内出现可重试 503：error 到来与 turn.ended 起链都不弹系统通知。
+    seam.onEngineEvent('s1', { type: 'turn.started', turnId: 1 });
+    seam.onEngineEvent('s1', { type: 'error', turnId: 1, source: 'provider', message: '503 Service Unavailable', status: 503, transient: true });
+    expect(notifySpy).not.toHaveBeenCalled();
+    seam.onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(chainOf(sm, 's1')?.get()?.phase).toBe('waiting');
+    expect(notifySpy).not.toHaveBeenCalled();
+
+    // 取消该链，再测试硬配额不可重试场景：error 时延后，turn.ended 判不重试后弹一次通知。
+    sm.cancelAutoRetry('s1');
+    notifySpy.mockClear();
+    seam.onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
+    seam.onEngineEvent('s1', {
+      type: 'error',
+      turnId: 2,
+      source: 'provider',
+      message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056)',
+      status: 429,
+      transient: false,
+    });
+    expect(notifySpy).not.toHaveBeenCalled();
+    seam.onEngineEvent('s1', { type: 'turn.ended', turnId: 2, stopReason: 'error' });
+    expect(chainOf(sm, 's1')).toBeUndefined();
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy.mock.calls[0]?.[0]).toMatchObject({ kind: 'error', sessionId: 's1' });
+  });
+
+  it('SessionEventRouter 在 rateLimitPolicy=never 时阻断 Cancelable 引擎 429 重试：补发唯一 error(transient:false)、aborted 终态仍单次通知、并抑制后续重复 error', async () => {
+    const sm = makeSM();
+    sessionManagerSeam(sm).settings.set({
+      errorRetry: {
+        ...sessionManagerSeam(sm).settings.get().errorRetry,
+        rateLimitPolicy: 'never',
+      },
+      notifications: { taskComplete: false, question: false, error: true },
+    });
+    const notifySpy = vi.spyOn(notifyMod, 'notifyWithSession').mockImplementation(() => undefined);
+    const cancelEngineRetry = vi.fn().mockResolvedValue(undefined);
+    const meta = makeTestSessionMeta('s-eng', 'omp', { status: 'running' });
+    sessionManagerSeam(sm).sessions.set(
+      's-eng',
+      createTestLiveSession(meta, {
+        adapter: {
+          ...makeFakeEngineAdapter(),
+          cancelEngineRetry,
+        } as never,
+      }),
+    );
+    const events: EngineEvent[] = [];
+    sm.subscribe('s-eng', (e) => events.push(e));
+    const seam = sessionManagerSeam(sm);
+    // 1. 普通 429 scheduled -> cancelEngineRetry -> 无 error 帧的 cancelled 收口（OMP/Pi aborted 形态）
+    seam.onEngineEvent('s-eng', { type: 'turn.started', turnId: 1 });
+    seam.onEngineEvent('s-eng', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'omp-retry-1',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 5000,
+      nextAt: Date.now() + 5000,
+      message: 'HTTP 429 Too Many Requests',
+    });
+    seam.onEngineEvent('s-eng', { type: 'system.notice', turnId: 1, text: 'Retrying…' });
+    seam.onEngineEvent('s-eng', { type: 'turn.retry.cancelled', turnId: 1, retryId: 'omp-retry-1' });
+    seam.onEngineEvent('s-eng', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+    await Promise.resolve();
+
+    expect(cancelEngineRetry).toHaveBeenCalledTimes(1);
+    expect(events.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
+    expect(events.some((e) => e.type === 'system.notice')).toBe(false);
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(events.find((e) => e.type === 'error')).toMatchObject({ transient: false, status: 429 });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(chainOf(sm, 's-eng')).toBeUndefined();
+
+    // 2. 若引擎收口前又额外发出同回合 error 帧，总闸必须去重，保持仅一张错误卡、一次通知
+    notifySpy.mockClear();
+    events.length = 0;
+    seam.onEngineEvent('s-eng', { type: 'turn.started', turnId: 2 });
+    seam.onEngineEvent('s-eng', {
+      type: 'turn.retry.scheduled',
+      turnId: 2,
+      retryId: 'omp-retry-2',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 5000,
+      nextAt: Date.now() + 5000,
+      message: 'HTTP 429 Too Many Requests',
+    });
+    seam.onEngineEvent('s-eng', {
+      type: 'error',
+      turnId: 2,
+      source: 'provider',
+      message: 'HTTP 429 Too Many Requests',
+      status: 429,
+      transient: true,
+    });
+    seam.onEngineEvent('s-eng', { type: 'turn.ended', turnId: 2, stopReason: 'error' });
+    await Promise.resolve();
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(chainOf(sm, 's-eng')).toBeUndefined();
+  });
+
+  it('SessionEventRouter 阻断引擎重试取消失败时不锁死：cancelEngineRetry 失败升级 cancel()→dispose()，全失败时第二帧可重试且仅发一次 error', async () => {
+    const sm = makeSM();
+    sessionManagerSeam(sm).settings.set({
+      errorRetry: {
+        ...sessionManagerSeam(sm).settings.get().errorRetry,
+        rateLimitPolicy: 'never',
+      },
+    });
+    const cancelEngineRetry = vi.fn().mockRejectedValue(new Error('abort_retry rejected'));
+    const cancel = vi.fn().mockRejectedValueOnce(new Error('cancel failed')).mockResolvedValue(undefined);
+    const dispose = vi.fn().mockRejectedValueOnce(new Error('dispose failed')).mockResolvedValue(undefined);
+    const meta = makeTestSessionMeta('s-esc', 'pi', { status: 'running' });
+    sessionManagerSeam(sm).sessions.set(
+      's-esc',
+      createTestLiveSession(meta, {
+        adapter: {
+          ...makeFakeEngineAdapter(),
+          cancelEngineRetry,
+          cancel,
+          dispose,
+        } as never,
+      }),
+    );
+    const events: EngineEvent[] = [];
+    sm.subscribe('s-esc', (e) => events.push(e));
+    const seam = sessionManagerSeam(sm);
+
+    seam.onEngineEvent('s-esc', { type: 'turn.started', turnId: 1 });
+    seam.onEngineEvent('s-esc', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'pi-retry-1',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 2000,
+      nextAt: Date.now() + 2000,
+      message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await vi.waitFor(() => {
+      expect(dispose).toHaveBeenCalledTimes(1);
+    });
+    expect(cancelEngineRetry).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    // 首次三级取消全部失败，cancelState 回到 failed；第二帧到达必须再次介入取消且不得发第二张 error 卡
+    seam.onEngineEvent('s-esc', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'pi-retry-2',
+      attempt: 2,
+      maxAttempts: 5,
+      delayMs: 4000,
+      nextAt: Date.now() + 4000,
+      message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await vi.waitFor(() => {
+      expect(cancel).toHaveBeenCalledTimes(2);
+    });
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(events.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
+  });
+
+  it('SessionEventRouter 优先走 BlockedRetryAbortable：首次确认后若引擎推进到更高级 attempt，作废旧确认并触发 escalate=true', async () => {
+    const sm = makeSM();
+    sessionManagerSeam(sm).settings.set({
+      errorRetry: {
+        ...sessionManagerSeam(sm).settings.get().errorRetry,
+        rateLimitPolicy: 'never',
+      },
+    });
+    const abortBlockedRetry = vi.fn().mockResolvedValue(undefined);
+    const meta = makeTestSessionMeta('s-strict', 'opencode', { status: 'running' });
+    sessionManagerSeam(sm).sessions.set(
+      's-strict',
+      createTestLiveSession(meta, {
+        adapter: {
+          ...makeFakeEngineAdapter(),
+          abortBlockedRetry,
+        } as never,
+      }),
+    );
+    const events: EngineEvent[] = [];
+    sm.subscribe('s-strict', (e) => events.push(e));
+    const seam = sessionManagerSeam(sm);
+
+    seam.onEngineEvent('s-strict', { type: 'turn.started', turnId: 1 });
+    seam.onEngineEvent('s-strict', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'oc-retry-1',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 2000,
+      nextAt: Date.now() + 2000,
+      message: 'HTTP 429 Too Many Requests',
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(abortBlockedRetry).toHaveBeenCalledTimes(1);
+    expect(abortBlockedRetry).toHaveBeenNthCalledWith(1, 1, { escalate: false });
+
+    // 同 attempt=1 重复帧仍去重
+    seam.onEngineEvent('s-strict', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'oc-retry-1',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 2000,
+      nextAt: Date.now() + 2000,
+      message: 'HTTP 429 Too Many Requests',
+    });
+    await Promise.resolve();
+    expect(abortBlockedRetry).toHaveBeenCalledTimes(1);
+
+    // 确认后引擎连续推进 2→3→4 及换新 retryId，绝不被普通次数上限(3)吞掉，始终触发 escalate=true 且保持唯一错卡与唯一终态
+    for (const [idx, next] of [
+      { attempt: 2, retryId: 'oc-retry-1' },
+      { attempt: 3, retryId: 'oc-retry-1' },
+      { attempt: 4, retryId: 'oc-retry-1' },
+      { attempt: 4, retryId: 'oc-retry-2' },
+    ].entries()) {
+      seam.onEngineEvent('s-strict', {
+        type: 'turn.retry.scheduled',
+        turnId: 1,
+        retryId: next.retryId,
+        attempt: next.attempt,
+        maxAttempts: 5,
+        delayMs: 4000,
+        nextAt: Date.now() + 4000,
+        message: 'HTTP 429 Too Many Requests',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(abortBlockedRetry).toHaveBeenNthCalledWith(idx + 2, 1, { escalate: true });
+    }
+    expect(abortBlockedRetry).toHaveBeenCalledTimes(5);
+    seam.onEngineEvent('s-strict', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'turn.ended')).toEqual([expect.objectContaining({ stopReason: 'error' })]);
+    expect(events.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
+  });
+
+  it('SessionEventRouter 对非 Cancelable 引擎阻断硬配额/429 never 重试：补发 error(transient:false)、单次 cancel()、零不变量违例、单次通知', async () => {
+    const sm = makeSM();
+    sessionManagerSeam(sm).settings.set({
+      errorRetry: {
+        ...sessionManagerSeam(sm).settings.get().errorRetry,
+        rateLimitPolicy: 'never',
+      },
+      notifications: { taskComplete: false, question: false, error: true },
+    });
+    const notifySpy = vi.spyOn(notifyMod, 'notifyWithSession').mockImplementation(() => undefined);
+    const runtimeViolations: string[] = [];
+    sessionManagerSeam(sm).turnInvariants.setViolationHandlers({
+      onRuntimeViolation: (_sid, _eng, v) => runtimeViolations.push(v.code),
+    });
+
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const meta = makeTestSessionMeta('s-opencode', 'opencode', { status: 'running' });
+    sessionManagerSeam(sm).sessions.set(
+      's-opencode',
+      createTestLiveSession(meta, {
+        adapter: {
+          ...makeFakeEngineAdapter(),
+          cancel: cancelSpy,
+        } as never,
+      }),
+    );
+
+    const events: EngineEvent[] = [];
+    sm.subscribe('s-opencode', (e) => events.push(e));
+    const seam = sessionManagerSeam(sm);
+
+    seam.onEngineEvent('s-opencode', { type: 'turn.started', turnId: 1 });
+    seam.onEngineEvent('s-opencode', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'opencode-retry-1',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 5_000,
+      nextAt: Date.now() + 5_000,
+      message: 'HTTP 429 Too Many Requests',
+    });
+    // 同回合重复 scheduled 不得二次 cancel 或二次报错
+    seam.onEngineEvent('s-opencode', {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'opencode-retry-1',
+      attempt: 2,
+      maxAttempts: 5,
+      delayMs: 10_000,
+      nextAt: Date.now() + 10_000,
+      message: 'HTTP 429 Too Many Requests',
+    });
+    seam.onEngineEvent('s-opencode', { type: 'system.notice', turnId: 1, text: 'Retrying…' });
+    seam.onEngineEvent('s-opencode', { type: 'turn.retry.cancelled', turnId: 1, retryId: 'opencode-retry-1' });
+    seam.onEngineEvent('s-opencode', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+
+    await Promise.resolve();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(events.find((e) => e.type === 'error')).toMatchObject({ transient: false, status: 429 });
+    expect(events.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
+    expect(events.some((e) => e.type === 'turn.retry.cancelled')).toBe(false);
+    expect(events.some((e) => e.type === 'system.notice')).toBe(false);
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'cancelled' });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(chainOf(sm, 's-opencode')).toBeUndefined();
+    expect(runtimeViolations).toEqual([]);
+    const silentRetryViolations = seam.turnInvariants
+      .evaluateSilentFinalize('s-opencode', 'opencode')
+      .filter((v) => v.code.startsWith('turn.retry.'));
+    expect(silentRetryViolations).toEqual([]);
+  });
+
+  it('错误通知按回合跨 exhausted 崩溃兜底、late exhausted 与重复崩溃状态严格去重（各仅通知一次）', () => {
+    const sm = makeSM();
+    sessionManagerSeam(sm).settings.set({
+      errorRetry: {
+        ...sessionManagerSeam(sm).settings.get().errorRetry,
+        enabled: false,
+      },
+      notifications: { taskComplete: false, question: false, error: true },
+    });
+    injectSession(sm, 's1', 'omp');
+    const notifySpy = vi.spyOn(notifyMod, 'notifyWithSession').mockImplementation(() => undefined);
+    const seam = sessionManagerSeam(sm);
+
+    // 1. error -> turn.retry.exhausted -> session.status('error')（无 turn.ended）：只发 1 次通知
+    seam.onEngineEvent('s1', { type: 'turn.started', turnId: 1 });
+    seam.onEngineEvent('s1', { type: 'error', turnId: 1, source: 'provider', message: '502 upstream down', transient: true });
+    seam.onEngineEvent('s1', { type: 'turn.retry.exhausted', turnId: 1, retryId: 'r1', attempts: 3, message: '502 upstream down', source: 'engine' });
+    seam.onEngineEvent('s1', { type: 'session.status', status: 'error', detail: 'crashed' });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 2. error -> turn.ended('error') -> 迟到 turn.retry.exhausted：只发 1 次通知
+    notifySpy.mockClear();
+    seam.onEngineEvent('s1', { type: 'session.status', status: 'running' });
+    seam.onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
+    seam.onEngineEvent('s1', { type: 'error', turnId: 2, source: 'provider', message: '429 quota reached', status: 429, transient: false });
+    seam.onEngineEvent('s1', { type: 'turn.ended', turnId: 2, stopReason: 'error' });
+    seam.onEngineEvent('s1', { type: 'turn.retry.exhausted', turnId: 2, retryId: 'r2', attempts: 1, message: '429 quota reached', source: 'engine' });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 3. error -> session.status('error') -> session.status('closed')（无 exhausted 与 turn.ended）：只发 1 次通知
+    notifySpy.mockClear();
+    seam.onEngineEvent('s1', { type: 'session.status', status: 'running' });
+    seam.onEngineEvent('s1', { type: 'turn.started', turnId: 3 });
+    seam.onEngineEvent('s1', { type: 'error', turnId: 3, source: 'provider', message: 'connection dropped', transient: false });
+    seam.onEngineEvent('s1', { type: 'session.status', status: 'error', detail: 'process-died' });
+    seam.onEngineEvent('s1', { type: 'session.status', status: 'closed', detail: 'process-closed' });
+    expect(notifySpy).toHaveBeenCalledTimes(1);
   });
 });

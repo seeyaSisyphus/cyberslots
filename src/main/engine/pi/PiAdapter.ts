@@ -43,6 +43,7 @@ import type {
   EngineAdapter,
   ForkSourceable,
   Forkable,
+  BlockedRetryAbortable,
   InFlightUsageSnapshot,
   SkillPromptable,
   Steerable,
@@ -160,6 +161,7 @@ export interface PiAdapterOptions {
 export class PiAdapter
   implements
     EngineAdapter,
+    BlockedRetryAbortable,
     CancelableEngineRetry,
     Forkable,
     ForkSourceable,
@@ -549,15 +551,142 @@ export class PiAdapter
     }
   }
 
+  private retryAbortState:
+    | { turnId: number; status: 'in-flight' | 'confirmed'; attempt: number; promise?: Promise<void> }
+    | undefined;
+  private retryAbortEscalatedTurnId: number | undefined;
+
+  private sendAbortRetryOnce(incomingAttempt = 1): Promise<void> {
+    const targetTurnId = this.turnId;
+    const cur = this.retryAbortState;
+    if (cur && cur.turnId === targetTurnId) {
+      if (cur.status === 'confirmed') return Promise.resolve();
+      if (cur.status === 'in-flight' && cur.promise) return cur.promise;
+    }
+    const state: { turnId: number; status: 'in-flight' | 'confirmed'; attempt: number; promise?: Promise<void> } = {
+      turnId: targetTurnId,
+      status: 'in-flight',
+      attempt: incomingAttempt,
+    };
+    const req = (async () => {
+      try {
+        const res = await this.requireChannel().request({ type: 'abort_retry' }, { timeoutMs: 15_000 });
+        if (!res.success) {
+          const detail = res.error ?? 'unknown';
+          compatAudit.record('pi', 'rejected-method', 'abort_retry rejected', detail);
+          throw new Error(`Pi abort_retry rejected: ${detail}`);
+        }
+        if (this.retryAbortState === state) {
+          this.retryAbortState = { turnId: targetTurnId, status: 'confirmed', attempt: incomingAttempt };
+        }
+      } catch (err) {
+        if (this.retryAbortState === state) {
+          this.retryAbortState = undefined;
+        }
+        throw err;
+      }
+    })();
+    state.promise = req;
+    this.retryAbortState = state;
+    return req;
+  }
+
+  /** 硬配额/策略阻断重试的严格中止通道：校验回合代际、确认后出现更高 attempt 立即作废并升级 abort → 强停进程。 */
+  private async abortBlockedEngineRetry(incomingAttempt?: number, forceEscalate = false): Promise<void> {
+    const targetTurnId = this.turnId;
+    const channelAtStart = this.channel;
+    const isTargetTurnCurrent = (): boolean =>
+      !this.disposed && this.turnActive && this.turnId === targetTurnId && this.channel === channelAtStart;
+    if (!isTargetTurnCurrent()) return;
+
+    if (this.retryAbortEscalatedTurnId === targetTurnId) {
+      // 上一次 abort 仍未能阻止引擎继续发硬配额重试帧 → 代际复核后强制收尾并终止进程。
+      this.settleCurrentTurn('error');
+      await this.terminate().catch(() => undefined);
+      return;
+    }
+
+    const cur = this.retryAbortState;
+    const progressedAfterConfirm =
+      cur?.turnId === targetTurnId &&
+      cur.status === 'confirmed' &&
+      incomingAttempt !== undefined &&
+      incomingAttempt > cur.attempt;
+
+    if (forceEscalate || progressedAfterConfirm) {
+      if (progressedAfterConfirm) this.retryAbortState = undefined;
+    } else {
+      try {
+        await this.sendAbortRetryOnce(incomingAttempt ?? 1);
+        return;
+      } catch (err) {
+        compatAudit.record('pi', 'protocol-mismatch', 'abort-retry-failed', {
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    if (!isTargetTurnCurrent()) return;
+    if (
+      this.retryAbortState?.turnId === targetTurnId &&
+      this.retryAbortState.status === 'in-flight' &&
+      this.retryAbortState.promise
+    ) {
+      await this.retryAbortState.promise;
+      return;
+    }
+    const escState: { turnId: number; status: 'in-flight' | 'confirmed'; attempt: number; promise?: Promise<void> } = {
+      turnId: targetTurnId,
+      status: 'in-flight',
+      attempt: incomingAttempt ?? 1,
+    };
+    const escalation = (async () => {
+      try {
+        const channel = channelAtStart;
+        if (channel && !channel.exited) {
+          const res = await channel.request({ type: 'abort' }, { timeoutMs: 15_000 });
+          if (res.success) {
+            if (isTargetTurnCurrent()) {
+              this.retryAbortEscalatedTurnId = targetTurnId;
+            }
+            if (this.retryAbortState === escState) this.retryAbortState = undefined;
+            return;
+          }
+          compatAudit.record('pi', 'rejected-method', 'abort fallback for blocked retry rejected', res.error);
+        }
+      } catch (err) {
+        compatAudit.record('pi', 'protocol-mismatch', 'abort-fallback-for-blocked-retry-failed', {
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (this.retryAbortState === escState) this.retryAbortState = undefined;
+      // P1-1 代际复核：await 期间若旧回合已结束或进入新回合，绝不误杀新回合进程！
+      if (!isTargetTurnCurrent()) return;
+      this.settleCurrentTurn('error');
+      await this.terminate().catch(() => undefined);
+    })();
+    escState.promise = escalation;
+    this.retryAbortState = escState;
+    await escalation;
+  }
+
+  /** 集中总闸阻断重试的严格强停 facet（与硬配额共用同一代际守卫与强停链路）。 */
+  async abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void> {
+    if (this.disposed || !this.turnActive || this.turnId !== turnId) return;
+    this.retryKernel.submit({ kind: 'retry.control', op: 'cancel', turnId });
+    await this.abortBlockedEngineRetry(undefined, opts?.escalate === true);
+  }
+
   /** 引擎内自动重试的取消（Pi `abort_retry`）。 */
   async cancelEngineRetry(): Promise<void> {
     this.retryKernel.submit({ kind: 'retry.control', op: 'cancel', turnId: this.turnId });
     try {
-      await this.requireChannel().request({ type: 'abort_retry' }, { timeoutMs: 15_000 });
+      await this.sendAbortRetryOnce();
     } catch (err) {
       compatAudit.record('pi', 'protocol-mismatch', 'abort-retry-failed', {
         message: err instanceof Error ? err.message : String(err),
       });
+      throw err;
     }
   }
 
@@ -953,6 +1082,8 @@ export class PiAdapter
     if (this.disposed) return;
     this.disposed = true;
     this.steeredTurnId = undefined;
+    this.retryAbortState = undefined;
+    this.retryAbortEscalatedTurnId = undefined;
     this.turnWatchdog.disarm();
     const channel = this.channel;
     this.channel = undefined;
@@ -1146,6 +1277,8 @@ export class PiAdapter
     opts?: { origin?: 'background' | 'compaction'; backgroundKind?: 'compact' | 'goal-idle' | 'task' },
   ): void {
     this.turnError = undefined;
+    this.retryAbortState = undefined;
+    this.retryAbortEscalatedTurnId = undefined;
     this.stream.text = '';
     this.stream.thinking = '';
     this.stream.usage = undefined;
@@ -1278,6 +1411,8 @@ export class PiAdapter
     if (this.disposed) return;
     this.disposed = true;
     this.steeredTurnId = undefined;
+    this.retryAbortState = undefined;
+    this.retryAbortEscalatedTurnId = undefined;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
     // 终止旧进程 = 不再有作答通道：提问按取消口径全清（K6 发裸 resolved）。
@@ -1417,6 +1552,9 @@ export class PiAdapter
       settleCurrentTurn: (stopReason, backgroundKind) => this.settleCurrentTurn(stopReason, backgroundKind),
       refreshSessionStats: () => void this.refreshSessionStats().catch(() => undefined),
       onSteerBoundary: () => this.steerBoundaryListener?.(),
+      abortEngineRetry: (attempt) => {
+        void this.abortBlockedEngineRetry(attempt).catch(() => undefined);
+      },
     };
   }
 

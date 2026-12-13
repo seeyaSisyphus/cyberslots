@@ -6,7 +6,7 @@
 import { useEffect, useState } from 'react';
 import { Check, ChevronRight, CircleAlert, Copy, RotateCcw } from 'lucide-react';
 
-import { errorCardView } from '@shared/errorDetail';
+import { errorCardView, retryCountdownSeconds } from '@shared/errorDetail';
 import type { UnifiedMessage } from '@shared/types';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT } from '../../../i18n';
@@ -15,10 +15,10 @@ import { Tip } from '../../Tip';
 import { Collapsible } from './Collapsible';
 
 function useRetryCountdown(nextAt?: number): number {
-  const [left, setLeft] = useState(() => (nextAt ? Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)) : 0));
+  const [left, setLeft] = useState(() => retryCountdownSeconds(nextAt));
   useEffect(() => {
     if (!nextAt) return;
-    const tick = (): void => setLeft(Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)));
+    const tick = (): void => setLeft(retryCountdownSeconds(nextAt));
     tick();
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
@@ -30,10 +30,12 @@ export function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { k
   const t = useT();
   const continueTurn = useChatStore((s) => s.continueTurn);
   const cancelTurnRetry = useChatStore((s) => s.cancelTurnRetry);
+  const retryTurnNow = useChatStore((s) => s.retryTurnNow);
   const retry = msg.retry;
   const countdown = useRetryCountdown(retry?.nextAt);
   const attempt = retry?.attempt;
   const maxAttempts = retry?.maxAttempts ?? attempt ?? 0;
+  const isRateLimit = retry?.reason === 'rate-limit';
   const waiting = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt !== undefined && attempt !== undefined;
   const running = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt === undefined && attempt !== undefined;
   // 分层诊断信息（来源徽标 / 错误码 / HTTP 状态 / 脱敏原文）。旧消息与无诊断信息的
@@ -170,34 +172,53 @@ export function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { k
           </div>
         )}
         {retry?.exhausted ? (
-          <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
+          <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-ink-soft">
             <span>
-              {t('errorRetryExhausted', { n: String(maxAttempts) })}
+              {t('errorRetryExhausted', { n: String(attempt ?? maxAttempts) })}
             </span>
             <button
               onClick={() => void continueTurn(sessionId)}
-              className="inline-flex items-center gap-1 rounded-full border border-err/30 px-2.5 py-1 text-err transition hover:bg-err/10"
+              className="inline-flex items-center gap-1 rounded-lg border border-err/30 px-2.5 py-1 text-err transition hover:bg-err/10"
             >
               <RotateCcw size={12} />
               {t('errorRetryCurrent')}
             </button>
           </div>
         ) : waiting ? (
-          <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
-            <span>{t('errorRetryAttempt', { attempt: String(attempt), max: String(maxAttempts), seconds: String(countdown) })}</span>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            <span>
+              {t(isRateLimit ? 'errorRetryRateLimitAttempt' : 'errorRetryAttempt', {
+                attempt: String(attempt),
+                max: String(maxAttempts),
+                seconds: String(countdown),
+              })}
+            </span>
+            {retry?.canRetryNow === true && (
+              <button
+                onClick={() => void retryTurnNow(sessionId)}
+                className="rounded-lg border border-line px-2.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('errorRetryNow')}
+              </button>
+            )}
             <button
               onClick={() => void cancelTurnRetry(sessionId)}
-              className="rounded-full border border-line px-2.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              className="rounded-lg border border-line px-2.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               {t('errorRetryCancel')}
             </button>
           </div>
         ) : running ? (
-          <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
-            <span>{t('errorRetryRunning', { attempt: String(attempt), max: String(maxAttempts) })}</span>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            <span>
+              {t(isRateLimit ? 'errorRetryRateLimitRunning' : 'errorRetryRunning', {
+                attempt: String(attempt),
+                max: String(maxAttempts),
+              })}
+            </span>
             <button
               onClick={() => void cancelTurnRetry(sessionId)}
-              className="rounded-md border border-line px-2 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              className="rounded-lg border border-line px-2.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               {t('errorRetryCancel')}
             </button>

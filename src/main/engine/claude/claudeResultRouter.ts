@@ -126,12 +126,13 @@ export class ClaudeResultRouter {
     }
     if (this.host.goalRuntime.goalCommandPending) this.host.goalRuntime.settleGoalCommand(true);
     const turnId = this.host.getTurnId();
+    const blockedRetryAborted = this.host.systemRouter.consumeBlockedRetryAbort(turnId);
     const isError = ev.isError;
     const subtype = ev.subtype;
     const preempted = this.host.systemRouter.preemptedTurn;
     this.host.systemRouter.preemptedTurn = false;
     const terminalReason = ev.terminalReason;
-    if (isError) {
+    if (isError && !blockedRetryAborted) {
       const msg = ev.resultText ?? ev.errorText ?? (subtype || L('运行失败', 'Run failed'));
       if (subtype !== 'error_during_execution') {
         this.host.kernel.applyIntent({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
@@ -265,15 +266,17 @@ export class ClaudeResultRouter {
     const steerContinuation = this.host.controlPlane.hasConfirmedTurn(this.host.getTurnId());
     const stopReason = preempted
       ? 'end_turn'
-      : aborted
-        ? 'interrupted'
-        : isError
-          ? subtype === 'error_during_execution'
-            ? 'interrupted'
-            : 'error'
-          : this.host.systemRouter.compactPromptActive || (this.host.goalRuntime.injectedTurnActive && !steerContinuation)
-            ? 'background'
-            : 'end_turn';
+      : blockedRetryAborted
+        ? 'error'
+        : aborted
+          ? 'interrupted'
+          : isError
+            ? subtype === 'error_during_execution'
+              ? 'interrupted'
+              : 'error'
+            : this.host.systemRouter.compactPromptActive || (this.host.goalRuntime.injectedTurnActive && !steerContinuation)
+              ? 'background'
+              : 'end_turn';
     const merged = this.host.subagents.mergeHeldUsage(usage, durationMs);
     this.finishTurn(stopReason, undefined, merged.usage, merged.durationMs);
   }

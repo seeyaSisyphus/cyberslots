@@ -23,7 +23,7 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
       htmlPreviewExternalResources: false,
     } as unknown as AppSettings;
     const pub = toPublicSettings(s);
-    expect(pub.errorRetry).toEqual({ enabled: true, maxAttempts: 5 });
+    expect(pub.errorRetry).toEqual({ enabled: true, maxAttempts: 5, rateLimitPolicy: 'delay' });
     expect(pub.workspaceAutoTrust).toBe(true);
     expect(pub.htmlPreviewEnabled).toBe(true);
     expect(pub.htmlPreviewExternalResources).toBe(false);

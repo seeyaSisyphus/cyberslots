@@ -103,6 +103,7 @@ export interface SessionDispatchPort {
   cancel(sessionId: string): Promise<CancelSessionResult>;
   cancelSubagents(sessionId: string, subagentIds: string[]): Promise<{ cancelled: number; noop: number; failed: number }>;
   cancelAutoRetry?(sessionId: string): boolean | void;
+  retryAutoRetryNow?(sessionId: string): boolean;
   announceUser?(
     sessionId: string,
     text: string,
@@ -562,6 +563,10 @@ export class SessionDispatchAppService {
 
   cancelAutoRetry(sessionId: string): boolean | void {
     return this.deps.sessions.cancelAutoRetry?.(sessionId);
+  }
+
+  retryAutoRetryNow(sessionId: string): boolean {
+    return this.deps.sessions.retryAutoRetryNow?.(sessionId) ?? false;
   }
 
   async setGoal(input: DispatchGoalInput): Promise<void> {

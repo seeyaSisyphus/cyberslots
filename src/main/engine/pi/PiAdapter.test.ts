@@ -1873,4 +1873,214 @@ describe('PiAdapter 引导中遇主动停止（clear_queue 前置撤回）', () 
     await done;
     await h.adapter.dispose();
   });
+
+  it('auto_retry_start 携带硬配额 429 时严格只发一次 abort_retry、不发 turn.retry.scheduled 且按 error 收口', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('quota-pi');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056)',
+    });
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'abort_retry'));
+    // 同回合即便随后外部再调 cancelEngineRetry，也不得重复发第二条 abort_retry
+    await h.adapter.cancelEngineRetry();
+
+    expect(h.channel.sent.filter((c) => c.type === 'abort_retry')).toHaveLength(1);
+    expect(of(h.events, 'turn.retry.scheduled')).toHaveLength(0);
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+    expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('error');
+    expect(of(h.events, 'error').at(-1)?.transient).toBe(false);
+    // P2-1: 回合 settled 之后迟到的同回合硬配额 auto_retry_start 不得再发第二次 abort_retry 或覆写错误
+    h.channel.emit({
+      type: 'auto_retry_start',
+      attempt: 2,
+      maxAttempts: 3,
+      delayMs: 4000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056)',
+    });
+    await Promise.resolve();
+    expect(h.channel.sent.filter((c) => c.type === 'abort_retry')).toHaveLength(1);
+    expect(of(h.events, 'error')).toHaveLength(1);
+    await h.adapter.dispose();
+  });
+
+  it('abort_retry 返回 success:false 或异常时不锁死去重：升级 abort；abort 也拒绝或仍继续重试时强停进程且仅发一次终态 error', async () => {
+    // 1. abort_retry 被拒绝（success:false）且 abort 也失败 → 立刻以唯一 error 收口并终止进程
+    const ch1 = new FakePiChannel((cmd) => {
+      if (cmd.type === 'abort_retry') return { success: false, error: 'not retrying' };
+      if (cmd.type === 'abort') return { success: false, error: 'abort denied' };
+      return undefined;
+    });
+    const h1 = makeAdapter({}, ch1);
+    await h1.adapter.start();
+    h1.events.length = 0;
+    const done1 = h1.adapter.prompt('quota-reject-both');
+    await waitFor(() => ch1.sent.some((c) => c.type === 'prompt'));
+    ch1.emit({ type: 'agent_start' });
+    ch1.emit({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await done1;
+    await waitFor(() => ch1.exited);
+    expect(ch1.sent.filter((c) => c.type === 'abort_retry')).toHaveLength(1);
+    expect(ch1.sent.filter((c) => c.type === 'abort')).toHaveLength(1);
+    expect(of(h1.events, 'error')).toHaveLength(1);
+    expect(of(h1.events, 'error')[0]).toMatchObject({ transient: false });
+    expect(of(h1.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h1.events, 'turn.ended')[0]?.stopReason).toBe('error');
+
+    // 2. abort_retry 被拒绝、abort 成功，但引擎随后又发第二帧硬配额 auto_retry_start → 强停进程且仅一次终态 error
+    const ch2 = new FakePiChannel((cmd) => {
+      if (cmd.type === 'abort_retry') return { success: false, error: 'busy' };
+      if (cmd.type === 'abort') return { success: true };
+      return undefined;
+    });
+    const h2 = makeAdapter({}, ch2);
+    await h2.adapter.start();
+    h2.events.length = 0;
+    const done2 = h2.adapter.prompt('quota-second-frame');
+    await waitFor(() => ch2.sent.some((c) => c.type === 'prompt'));
+    ch2.emit({ type: 'agent_start' });
+    ch2.emit({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await waitFor(() => ch2.sent.filter((c) => c.type === 'abort').length === 1);
+    await Promise.resolve();
+    expect(ch2.exited).toBe(false);
+    // 引擎未停并再次发第二帧硬配额重试 → 不得被去重吞掉，直接强停进程
+    ch2.emit({
+      type: 'auto_retry_start',
+      attempt: 2,
+      maxAttempts: 3,
+      delayMs: 4000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await done2;
+    await waitFor(() => ch2.exited);
+    expect(of(h2.events, 'error')).toHaveLength(1);
+    expect(of(h2.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h2.events, 'turn.ended')[0]?.stopReason).toBe('error');
+
+    // 3. cancelEngineRetry 遇到 abort_retry{success:false} 必须拒绝上抛，且允许后续再次调用
+    let attemptCount = 0;
+    const ch3 = new FakePiChannel((cmd) => {
+      if (cmd.type === 'abort_retry') {
+        attemptCount += 1;
+        return attemptCount === 1 ? { success: false, error: 'try later' } : { success: true };
+      }
+      return undefined;
+    });
+    const h3 = makeAdapter({}, ch3);
+    await h3.adapter.start();
+    const done3 = h3.adapter.prompt('cancel-retry-fail');
+    await waitFor(() => ch3.sent.some((c) => c.type === 'prompt'));
+    ch3.emit({ type: 'agent_start' });
+    await expect(h3.adapter.cancelEngineRetry()).rejects.toThrow(/abort_retry rejected/);
+    await expect(h3.adapter.cancelEngineRetry()).resolves.toBeUndefined();
+    expect(ch3.sent.filter((c) => c.type === 'abort_retry')).toHaveLength(2);
+    ch3.emit({ type: 'agent_settled', aborted: true });
+    await done3;
+    await h3.adapter.dispose();
+
+    // 4. P0-2: 首次 abort_retry 返回 success:true，但引擎随后发 attempt=2 硬配额 → 作废确认并升级 abort；若仍发 attempt=3 → 强停进程且单错
+    const ch4 = new FakePiChannel();
+    const h4 = makeAdapter({}, ch4);
+    await h4.adapter.start();
+    h4.events.length = 0;
+    const done4 = h4.adapter.prompt('quota-progressed-after-ok');
+    await waitFor(() => ch4.sent.some((c) => c.type === 'prompt'));
+    ch4.emit({ type: 'agent_start' });
+    ch4.emit({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 2000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await waitFor(() => ch4.sent.filter((c) => c.type === 'abort_retry').length === 1);
+    await Promise.resolve();
+    // 引擎无视 abort_retry{success:true} 继续推进到 attempt=2 → 必须升级到 abort
+    ch4.emit({
+      type: 'auto_retry_start',
+      attempt: 2,
+      maxAttempts: 5,
+      delayMs: 4000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await waitFor(() => ch4.sent.filter((c) => c.type === 'abort').length === 1);
+    await Promise.resolve();
+    // 若仍继续推进到 attempt=3 → 强停进程且仅一次终态 error
+    ch4.emit({
+      type: 'auto_retry_start',
+      attempt: 3,
+      maxAttempts: 5,
+      delayMs: 8000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await done4;
+    await waitFor(() => ch4.exited);
+    expect(of(h4.events, 'error')).toHaveLength(1);
+    expect(of(h4.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h4.events, 'turn.ended')[0]?.stopReason).toBe('error');
+
+    // 5. P1-1: 旧回合 1 的升级 abort 延迟失败时若已进入新回合 2，绝不误杀新回合进程
+    const ch5 = new FakePiChannel((cmd) => {
+      if (cmd.type === 'abort_retry') return { success: false, error: 'not retrying' };
+      return undefined;
+    });
+    let resolveStaleAbort!: (frame: { type: 'response'; command: string; success: boolean; error?: string }) => void;
+    const origReq5 = ch5.request.bind(ch5);
+    ch5.request = (cmd, opts) => {
+      if (cmd.type === 'abort') {
+        ch5.sent.push(cmd);
+        return new Promise((r) => {
+          resolveStaleAbort = r;
+        });
+      }
+      return origReq5(cmd, opts);
+    };
+    const h5 = makeAdapter({}, ch5);
+    await h5.adapter.start();
+    const t1 = h5.adapter.prompt('stale-t1');
+    await waitFor(() => ch5.sent.some((c) => c.type === 'prompt'));
+    ch5.emit({ type: 'agent_start' });
+    ch5.emit({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await waitFor(() => ch5.sent.filter((c) => c.type === 'abort').length === 1);
+    // 旧回合 1 正常收尾，随后开始新回合 2
+    ch5.emit({ type: 'agent_settled', aborted: true });
+    await t1;
+    const t2 = h5.adapter.prompt('fresh-t2');
+    await waitFor(() => ch5.sent.filter((c) => c.type === 'prompt').length === 2);
+    ch5.emit({ type: 'agent_start' });
+    // 旧回合 1 的 abort 迟到返回失败 → 不得 terminate() 杀掉新回合 2
+    resolveStaleAbort({ type: 'response', command: 'abort', success: false, error: 'stale abort failed' });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ch5.exited).toBe(false);
+    ch5.emit({ type: 'agent_settled', aborted: false });
+    await t2;
+    expect(of(h5.events, 'turn.ended').at(-1)?.stopReason).toBe('end_turn');
+    await h5.adapter.dispose();
+  });
 });

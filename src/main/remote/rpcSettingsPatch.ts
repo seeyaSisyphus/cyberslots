@@ -184,11 +184,14 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   if (p.errorRetry !== undefined) {
     if (p.errorRetry && typeof p.errorRetry === 'object' && !Array.isArray(p.errorRetry)) {
       const r = p.errorRetry as Record<string, unknown>;
-      // 局部更新：只放行开关与次数，退避/抖动继续沿用桌面侧已调好的值。
+      // 局部更新：放行开关、次数与 429 限流策略，退避/抖动继续沿用桌面侧已调好的值。
       const next = { ...current.errorRetry };
       if (typeof r.enabled === 'boolean') next.enabled = r.enabled;
       if (typeof r.maxAttempts === 'number' && Number.isFinite(r.maxAttempts)) {
         next.maxAttempts = Math.max(1, Math.min(10, Math.round(r.maxAttempts)));
+      }
+      if (r.rateLimitPolicy === 'delay' || r.rateLimitPolicy === 'never') {
+        next.rateLimitPolicy = r.rateLimitPolicy;
       }
       patch.errorRetry = next;
     }

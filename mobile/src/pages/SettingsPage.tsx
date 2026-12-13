@@ -247,6 +247,9 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
       ? {
           enabled: patch.errorRetry.enabled ?? prev.errorRetry?.enabled ?? false,
           maxAttempts: patch.errorRetry.maxAttempts ?? prev.errorRetry?.maxAttempts ?? 3,
+          ...((patch.errorRetry.rateLimitPolicy ?? prev.errorRetry?.rateLimitPolicy) !== undefined
+            ? { rateLimitPolicy: patch.errorRetry.rateLimitPolicy ?? prev.errorRetry?.rateLimitPolicy }
+            : {}),
         }
       : prev.errorRetry,
     deviceMonitor: patch.deviceMonitor
@@ -983,14 +986,44 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                   />
                 </SettingRow>
                 {settings.errorRetry?.enabled && (
-                  <SettingRow label={t('errorRetryAttempts')}>
-                    <NumberField
-                      value={settings.errorRetry.maxAttempts}
-                      min={1}
-                      max={10}
-                      onCommit={(maxAttempts) => commit({ errorRetry: { enabled: true, maxAttempts } })}
-                    />
-                  </SettingRow>
+                  <>
+                    <SettingRow label={t('errorRetryAttempts')}>
+                      <NumberField
+                        value={settings.errorRetry.maxAttempts}
+                        min={1}
+                        max={10}
+                        onCommit={(maxAttempts) =>
+                          commit({
+                            errorRetry: {
+                              enabled: true,
+                              maxAttempts,
+                              ...(settings.errorRetry?.rateLimitPolicy !== undefined
+                                ? { rateLimitPolicy: settings.errorRetry.rateLimitPolicy }
+                                : {}),
+                            },
+                          })
+                        }
+                      />
+                    </SettingRow>
+                    <SettingRow label={t('errorRetryRateLimitPolicy')} hint={t('errorRetryRateLimitPolicyHint')}>
+                      <Segmented
+                        value={settings.errorRetry.rateLimitPolicy ?? 'delay'}
+                        options={[
+                          { id: 'delay', label: t('errorRetryRateLimitDelay') },
+                          { id: 'never', label: t('errorRetryRateLimitNever') },
+                        ]}
+                        onChange={(rateLimitPolicy) =>
+                          commit({
+                            errorRetry: {
+                              enabled: true,
+                              maxAttempts: settings.errorRetry?.maxAttempts ?? 3,
+                              rateLimitPolicy: rateLimitPolicy as 'delay' | 'never',
+                            },
+                          })
+                        }
+                      />
+                    </SettingRow>
+                  </>
                 )}
               </SettingGroup>
             </Section>

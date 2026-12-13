@@ -521,3 +521,8 @@ export function errorCardView(detail: ErrorDetail | undefined): ErrorCardView {
     rawChars: detail?.raw?.chars ?? 0,
   };
 }
+
+/** 计算自动重试剩余倒计时秒数（双端 ErrorCard / ErrorBubble 共用单一口径）。 */
+export function retryCountdownSeconds(nextAt?: number, now = Date.now()): number {
+  return nextAt ? Math.max(0, Math.ceil((nextAt - now) / 1000)) : 0;
+}

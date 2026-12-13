@@ -107,6 +107,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
+    'errorRetryRateLimitPolicy', 'errorRetryRateLimitPolicyHint', 'errorRetryRateLimitDelay', 'errorRetryRateLimitNever',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
@@ -1026,29 +1027,48 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           hint={t('errorRetryHint')}
           extra={
             retry.enabled ? (
-              <div className="grid max-w-md grid-cols-2 gap-3">
-                <label className="text-xs text-ink-soft">
-                  {t('errorRetryAttempts')}
-                  <input
-                    value={retryAttemptsDraft}
-                    inputMode="numeric"
-                    onChange={(e) => setRetryAttemptsDraft(e.target.value)}
-                    onBlur={saveRetryAttempts}
-                    onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                    className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+              <div className="space-y-3">
+                <div className="grid max-w-md grid-cols-2 gap-3">
+                  <label className="text-xs text-ink-soft">
+                    {t('errorRetryAttempts')}
+                    <input
+                      value={retryAttemptsDraft}
+                      inputMode="numeric"
+                      onChange={(e) => setRetryAttemptsDraft(e.target.value)}
+                      onBlur={saveRetryAttempts}
+                      onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                      className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+                    />
+                  </label>
+                  <label className="text-xs text-ink-soft">
+                    {t('errorRetryMaxDelay')}
+                    <input
+                      value={retryMaxDelayDraft}
+                      inputMode="numeric"
+                      onChange={(e) => setRetryMaxDelayDraft(e.target.value)}
+                      onBlur={saveRetryMaxDelay}
+                      onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                      className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+                    />
+                  </label>
+                </div>
+                <div className="flex max-w-md flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs text-ink-soft">{t('errorRetryRateLimitPolicy')}</div>
+                    <div className="mt-0.5 text-[11px] text-ink-faint">{t('errorRetryRateLimitPolicyHint')}</div>
+                  </div>
+                  <Segmented
+                    small
+                    value={retry.rateLimitPolicy ?? 'delay'}
+                    options={[
+                      { id: 'delay', label: t('errorRetryRateLimitDelay') },
+                      { id: 'never', label: t('errorRetryRateLimitNever') },
+                    ]}
+                    onChange={(rateLimitPolicy) =>
+                      commit({ errorRetry: { ...retry, rateLimitPolicy: rateLimitPolicy as 'delay' | 'never' } })
+                    }
                   />
-                </label>
-                <label className="text-xs text-ink-soft">
-                  {t('errorRetryMaxDelay')}
-                  <input
-                    value={retryMaxDelayDraft}
-                    inputMode="numeric"
-                    onChange={(e) => setRetryMaxDelayDraft(e.target.value)}
-                    onBlur={saveRetryMaxDelay}
-                    onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                    className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
-                  />
-                </label>
+                </div>
               </div>
             ) : undefined
           }

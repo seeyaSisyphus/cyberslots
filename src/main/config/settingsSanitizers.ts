@@ -287,6 +287,10 @@ export function sanitizeErrorRetry(raw: unknown, defaults: AppSettings['errorRet
       typeof r.jitterRatio === 'number' && Number.isFinite(r.jitterRatio)
         ? Math.max(0, Math.min(0.5, r.jitterRatio))
         : defaults.jitterRatio,
+    rateLimitPolicy:
+      r.rateLimitPolicy === 'delay' || r.rateLimitPolicy === 'never'
+        ? r.rateLimitPolicy
+        : (defaults.rateLimitPolicy ?? 'delay'),
   };
 }
 

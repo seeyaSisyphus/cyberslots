@@ -242,6 +242,23 @@ export async function sessionRetryCancel(host: RpcSessionControlHost, params: Re
   return {};
 }
 
+export async function sessionRetryNow(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ triggered: boolean }> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSession(sessions, params.sessionId);
+  assertNotUndoing(sessions, meta);
+  const triggered = host.apps.sessionDispatch.retryAutoRetryNow?.(meta.id) ?? false;
+  return { triggered };
+}
+
+export async function sessionContinue(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ continued: boolean }> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSession(sessions, params.sessionId);
+  if (meta.archived) throw new RemoteError(4003, 'archived');
+  assertNotUndoing(sessions, meta);
+  const continued = await sessions.continueTurn(meta.id);
+  return { continued };
+}
+
 /** session.compact — 手机端主动触发上下文压缩（桌面 ContextRing 同款动作）。
  *  压缩是独立回合：running/awaiting 或投递在途时拒绝（与桌面按钮 busy 同口径）；
  *  starting 放行 —— SessionManager.compact 会等引擎启动完成后再执行 /compact。 */

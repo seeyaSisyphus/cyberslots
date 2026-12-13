@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, PlanEntry } from '@shared/types';
+import type { EngineEvent, ErrorRetryRateLimitPolicy, PlanEntry } from '@shared/types';
 import { QuestionKernelController, SteerKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
 import { CLAUDE_PROTOCOL_PROFILE } from '../plugins/claude.plugin';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -8,6 +8,7 @@ import { ClaudeAgentInit } from './claudeAgentInit';
 import { ClaudeControlPlane } from './claudeControlPlane';
 import { ClaudeGoalRuntime } from './claudeGoalRuntime';
 import { ClaudeMessageRouter } from './claudeMessageRouter';
+import { ClaudeResultRouter } from './claudeResultRouter';
 import { ClaudeSubagents } from './claudeSubagents';
 import { ClaudeSystemRouter } from './claudeSystemRouter';
 import { ClaudeWorkflows } from './claudeWorkflows';
@@ -19,7 +20,16 @@ function decodeSystem(raw: Record<string, unknown>) {
   return { system: out.system, sessionId: out.sessionId };
 }
 
-function setup() {
+function decodeResult(raw: Record<string, unknown>) {
+  const out = decodeClaudeInboundObject(raw).event;
+  if (out.kind !== 'result') throw new Error(`expected result event, got ${out.kind}`);
+  return out;
+}
+
+function setup(options?: {
+  getRateLimitPolicy?: () => ErrorRetryRateLimitPolicy;
+  abortBlockedRetry?: (turnId: number, opts?: { escalate?: boolean }) => Promise<void> | void;
+}) {
   const events: EngineEvent[] = [];
   const kernel = new TurnLifecycleKernel({
     sessionId: 'sess-1',
@@ -166,9 +176,37 @@ function setup() {
       overflowTokens = used;
       events.push({ type: 'usage.update', used, size: 0 });
     },
+    ...(options?.getRateLimitPolicy ? { getRateLimitPolicy: options.getRateLimitPolicy } : {}),
+    ...(options?.abortBlockedRetry ? { abortBlockedRetry: options.abortBlockedRetry } : {}),
   });
+  const resultRouter = new ClaudeResultRouter(
+    {
+      kernel,
+      usageProfile: CLAUDE_PROTOCOL_PROFILE.usage,
+      toolCards,
+      subagents,
+      workflows,
+      controlPlane,
+      goalRuntime,
+      messageRouter,
+      systemRouter,
+      captureSession: vi.fn(),
+      getResetPendingOldSessionId: () => undefined,
+      getModelId: () => 'claude-sonnet-4-6',
+      getResolvedModel: () => resolvedModel,
+      getTurnId: () => turnId,
+      isDisposed: () => false,
+      isPromptActive: () => true,
+      hasTurnDone: () => true,
+      completeTurnDone: vi.fn(),
+      clearTurnTimersOnFinish: vi.fn(),
+      emitUsageUpdate: vi.fn(),
+    },
+    false,
+  );
   return {
     systemRouter,
+    resultRouter,
     events,
     subagents,
     messageRouter,
@@ -229,5 +267,106 @@ describe('ClaudeSystemRouter', () => {
     systemRouter.handleSystem(compactFail.system, compactFail.sessionId);
     expect(getOverflowTokens()).toBe(205000);
     expect(events.some((e) => e.type === 'tool.upsert' && e.toolKind === 'compact' && e.status === 'failed')).toBe(true);
+  });
+
+  it('intercepts hard quota and 429 never policy in api_retry once, aborts turn, and settles as error', () => {
+    const abortQuota = vi.fn();
+    const hQuota = setup({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortQuota });
+    const quotaRetry = decodeSystem({
+      type: 'system',
+      subtype: 'api_retry',
+      attempt: 1,
+      max_retries: 5,
+      error: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+      error_status: 429,
+    });
+    hQuota.systemRouter.handleSystem(quotaRetry.system, quotaRetry.sessionId);
+    hQuota.systemRouter.handleSystem(quotaRetry.system, quotaRetry.sessionId);
+
+    expect(abortQuota).toHaveBeenCalledTimes(1);
+    expect(hQuota.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(hQuota.events.find((e) => e.type === 'error')).toMatchObject({ transient: false, status: 429 });
+
+    const abortedRes = decodeResult({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      terminal_reason: 'aborted_streaming',
+      result: 'aborted',
+      duration_ms: 50,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+    });
+    hQuota.resultRouter.handleResult(abortedRes);
+    expect(hQuota.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(hQuota.events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+
+    const abortNever = vi.fn();
+    const hNever = setup({ getRateLimitPolicy: () => 'never', abortBlockedRetry: abortNever });
+    const rateRetry = decodeSystem({
+      type: 'system',
+      subtype: 'api_retry',
+      attempt: 1,
+      max_retries: 5,
+      error: 'HTTP 429 Too Many Requests',
+      error_status: 429,
+    });
+    hNever.systemRouter.handleSystem(rateRetry.system, rateRetry.sessionId);
+    expect(abortNever).toHaveBeenCalledTimes(1);
+    expect(hNever.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(hNever.events.find((e) => e.type === 'error')).toMatchObject({ transient: false, status: 429 });
+    hNever.resultRouter.handleResult(abortedRes);
+    expect(hNever.events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('retries abortBlockedRetry on next blocked api_retry frame when previous cancel rejected, emitting error only once', async () => {
+    const abortFlaky = vi.fn().mockRejectedValueOnce(new Error('interrupt failed')).mockResolvedValue(undefined);
+    const h = setup({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortFlaky });
+    const quotaRetry = decodeSystem({
+      type: 'system',
+      subtype: 'api_retry',
+      attempt: 1,
+      max_retries: 5,
+      error: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+      error_status: 429,
+    });
+    h.systemRouter.handleSystem(quotaRetry.system, quotaRetry.sessionId);
+    await Promise.resolve();
+    await Promise.resolve();
+    h.systemRouter.handleSystem(quotaRetry.system, quotaRetry.sessionId);
+    await Promise.resolve();
+    expect(abortFlaky).toHaveBeenCalledTimes(2);
+    expect(h.events.filter((e) => e.type === 'error')).toHaveLength(1);
+
+    // P0-2: 首次取消确认成功后若推进到 attempt=2，作废确认并传 escalate:true
+    const abortEsc = vi.fn().mockResolvedValue(undefined);
+    const hEsc = setup({ getRateLimitPolicy: () => 'delay', abortBlockedRetry: abortEsc });
+    const retry1 = decodeSystem({
+      type: 'system',
+      subtype: 'api_retry',
+      attempt: 1,
+      max_retries: 5,
+      error: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+      error_status: 429,
+    });
+    const retry2 = decodeSystem({
+      type: 'system',
+      subtype: 'api_retry',
+      attempt: 2,
+      max_retries: 5,
+      error: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+      error_status: 429,
+    });
+    hEsc.systemRouter.handleSystem(retry1.system, retry1.sessionId);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(abortEsc).toHaveBeenNthCalledWith(1, 1, { escalate: false });
+    hEsc.systemRouter.handleSystem(retry2.system, retry2.sessionId);
+    await Promise.resolve();
+    expect(abortEsc).toHaveBeenCalledTimes(2);
+    expect(abortEsc).toHaveBeenNthCalledWith(2, 1, { escalate: true });
+    expect(hEsc.events.filter((e) => e.type === 'error')).toHaveLength(1);
   });
 });

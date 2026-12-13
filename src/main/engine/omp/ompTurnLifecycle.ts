@@ -31,6 +31,7 @@ import {
   type TurnLifecycleKernel,
   type TurnSettlementKernelProfile,
 } from '../ir';
+import { isHardQuotaMessage } from '../turnRetry';
 
 const DEFAULT_OMP_RETRY_PROFILE: RetryKernelProfile = {
   ownership: 'engine-frames',
@@ -127,6 +128,8 @@ export interface OmpTurnLifecycleHost {
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   notifySteerBoundary?: () => void;
   isManualCompactInFlight?: () => boolean;
+  isCurrentTransport?: (transport: Pick<OmpTransport, 'request'>) => boolean;
+  forceStopBlockedTurn?: (turnId: number, expectedTransport?: Pick<OmpTransport, 'request'>) => Promise<void>;
   settlement?: TurnSettlementController;
   retryKernel?: RetryKernelController;
   turnSettlement?: TurnSettlementKernelProfile;
@@ -149,6 +152,15 @@ export class OmpTurnLifecycle {
   private turnTextSinceTool = '';
   private readonly turnToolCallIds = new Set<string>();
   private turnFailure: TurnFailure | undefined;
+  private hardQuotaAbortedRetry = false;
+  private hardQuotaAbortState:
+    | {
+        turnId: number;
+        status: 'in-flight' | 'confirmed' | 'escalated';
+        attempt: number;
+        transport?: Pick<OmpTransport, 'request'>;
+      }
+    | undefined;
   private readonly seenUsageKeys = new Set<string>();
   private readonly toolPlaceholders: OmpToolPlaceholderFilter;
 
@@ -256,6 +268,8 @@ export class OmpTurnLifecycle {
     this.turnTextSinceTool = '';
     this.turnToolCallIds.clear();
     this.turnFailure = undefined;
+    this.hardQuotaAbortedRetry = false;
+    this.hardQuotaAbortState = undefined;
     this.seenUsageKeys.clear();
     this.activeBackgroundPending = false;
     this.lastCompletedStopMessage = undefined;
@@ -497,18 +511,21 @@ export class OmpTurnLifecycle {
     if (!turn) return;
     const status = str(frame.status) ?? 'completed';
     const error = extractOmpErrorFields(frame);
-    if (status === 'error' || error) {
+    const hadHardQuotaAbort = this.hardQuotaAbortedRetry;
+    this.hardQuotaAbortedRetry = false;
+    if (status === 'error' || error || hadHardQuotaAbort) {
       const message = (error ? str(error.message) : undefined) ?? this.turnFailure?.message ?? L('回合失败', 'Turn failed');
-      const retryable = error && typeof error.retryable === 'boolean' ? error.retryable : undefined;
+      const rawRetryable = error && typeof error.retryable === 'boolean' ? error.retryable : undefined;
       const code = (error ? str(error.code) : undefined) ?? this.turnFailure?.code ?? 'omp-prompt-error';
       const httpStatus = (error ? num(error.httpStatus) : undefined) ?? this.turnFailure?.status;
+      const retryable = hadHardQuotaAbort || isHardQuotaMessage(message, code) ? false : rawRetryable;
       this.host.emitError('provider', message, code, httpStatus, retryable);
     }
     const sessionSettled = frame.sessionSettled !== false;
     const stopReason =
-      status === 'aborted' || (status === 'completed' && this.turnSettlement.isCancelRequested())
+      this.turnSettlement.isCancelRequested() || (status === 'aborted' && !hadHardQuotaAbort)
         ? 'cancelled'
-        : status === 'error'
+        : status === 'error' || hadHardQuotaAbort
           ? 'error'
           : 'end_turn';
     this.settleTurn(stopReason, { backgroundPending: !sessionSettled || turn.backgroundPending });
@@ -524,7 +541,25 @@ export class OmpTurnLifecycle {
     this.host.background.clearScanLens();
     const turn = this.activeTurn;
     if (!turn) return;
-    const stopReason = this.turnSettlement.isCancelRequested() ? 'cancelled' : turn.host ? 'end_turn' : 'background';
+    const hadHardQuotaAbort = this.hardQuotaAbortedRetry;
+    this.hardQuotaAbortedRetry = false;
+    const cancelRequested = this.turnSettlement.isCancelRequested();
+    if (hadHardQuotaAbort && !cancelRequested && this.turnFailure) {
+      this.host.emitError(
+        'provider',
+        this.turnFailure.message,
+        this.turnFailure.code,
+        this.turnFailure.status,
+        false,
+      );
+    }
+    const stopReason = cancelRequested
+      ? 'cancelled'
+      : hadHardQuotaAbort
+        ? 'error'
+        : turn.host
+          ? 'end_turn'
+          : 'background';
     this.settleTurn(stopReason, {
       backgroundPending: false,
       ...(turn.host ? {} : { backgroundKind: 'task' as const, showStats: true }),
@@ -532,12 +567,87 @@ export class OmpTurnLifecycle {
   }
 
   onAutoRetryStart(frame: OmpFrame): void {
+    const message = str(frame.errorMessage) ?? '';
+    if (isHardQuotaMessage(message)) {
+      this.lastCompletedStopMessage = undefined;
+      const turnId = this.ensureTurn(false);
+      const attempt = num(frame.attempt) ?? 1;
+      this.hardQuotaAbortedRetry = true;
+      this.turnFailure = this.turnFailure
+        ? { ...this.turnFailure, transient: false }
+        : { message, code: 'rate_limit_error', status: 429, transient: false };
+      const cur =
+        this.hardQuotaAbortState &&
+        (!this.hardQuotaAbortState.transport || this.isTransportCurrent(this.hardQuotaAbortState.transport))
+          ? this.hardQuotaAbortState
+          : undefined;
+      if (cur?.turnId === turnId) {
+        if (cur.status === 'in-flight') return;
+        if (cur.status === 'confirmed' && attempt <= cur.attempt) return;
+        if (cur.status === 'escalated') {
+          // 升级 abort 已执行但引擎仍继续发硬配额重试帧 → 代际+transport 复核后静默强停进程
+          let transport: Pick<OmpTransport, 'request'> | undefined;
+          try {
+            transport = this.host.requireTransport();
+          } catch {
+            // test seam without live transport
+          }
+          this.hardQuotaAbortState = { turnId, status: 'in-flight', attempt, transport };
+          void this.forceStopBlockedHardQuotaTurn(turnId, transport);
+          return;
+        }
+        // confirmed 后出现更高级 attempt：作废旧确认，直接跳过 abort_retry 升级到通道 abort → 强停
+        log.warn('engine.omp', 'hard quota retry progressed after confirmed abort_retry; escalating to abort', {
+          turnId,
+          prevAttempt: cur.attempt,
+          attempt,
+        });
+        try {
+          const transport = this.host.requireTransport();
+          this.hardQuotaAbortState = { turnId, status: 'in-flight', attempt, transport };
+          void this.escalateHardQuotaAbort(turnId, attempt, transport);
+        } catch {
+          this.hardQuotaAbortState = { turnId, status: 'in-flight', attempt };
+          void this.forceStopBlockedHardQuotaTurn(turnId);
+        }
+        return;
+      }
+      log.info('engine.omp', 'hard quota detected in auto_retry_start; aborting engine retry', { turnId, attempt });
+      try {
+        const transport = this.host.requireTransport();
+        this.hardQuotaAbortState = { turnId, status: 'in-flight', attempt, transport };
+        void transport
+          .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
+          .then((res) => {
+            if (res && res.success === false) {
+              throw new Error(`omp abort_retry rejected: ${str(res.error) ?? 'unknown'}`);
+            }
+            if (
+              this.activeTurn?.id === turnId &&
+              this.isTransportCurrent(transport) &&
+              this.hardQuotaAbortState?.turnId === turnId &&
+              this.hardQuotaAbortState.transport === transport
+            ) {
+              this.hardQuotaAbortState = { turnId, status: 'confirmed', attempt, transport };
+            }
+          })
+          .catch(async (err: unknown) => {
+            log.warn('engine.omp', 'abort_retry on hard quota failed; escalating to abort', { turnId, error: String(err) });
+            await this.escalateHardQuotaAbort(turnId, attempt, transport);
+          });
+      } catch {
+        if (this.hardQuotaAbortState?.turnId === turnId) {
+          this.hardQuotaAbortState = undefined;
+        }
+        // test seam without live transport
+      }
+      return;
+    }
     this.lastCompletedStopMessage = undefined;
     const turnId = this.ensureTurn(false);
     const attempt = num(frame.attempt) ?? 1;
     const maxAttempts = num(frame.maxAttempts) ?? 10;
     const delayMs = num(frame.delayMs) ?? 0;
-    const message = str(frame.errorMessage) ?? '';
     const errorId = num(frame.errorId);
     const retryId = errorId !== undefined ? `omp-retry-${errorId}` : 'omp-retry';
     this.retryKernel.submit({
@@ -581,6 +691,67 @@ export class OmpTurnLifecycle {
     });
   }
 
+  private isTransportCurrent(transport: Pick<OmpTransport, 'request'>): boolean {
+    return this.host.isCurrentTransport ? this.host.isCurrentTransport(transport) : true;
+  }
+
+  private async escalateHardQuotaAbort(
+    turnId: number,
+    attempt: number,
+    transport: Pick<OmpTransport, 'request'>,
+  ): Promise<void> {
+    if (this.activeTurn?.id !== turnId || !this.isTransportCurrent(transport)) {
+      if (this.hardQuotaAbortState?.transport === transport) this.hardQuotaAbortState = undefined;
+      return;
+    }
+    try {
+      const abortRes = await transport.request({ type: 'abort' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
+      if (abortRes && abortRes.success === false) {
+        throw new Error(`omp abort rejected: ${str(abortRes.error) ?? 'unknown'}`);
+      }
+      if (
+        this.activeTurn?.id === turnId &&
+        this.isTransportCurrent(transport) &&
+        this.hardQuotaAbortState?.turnId === turnId &&
+        this.hardQuotaAbortState.transport === transport
+      ) {
+        this.hardQuotaAbortState = { turnId, status: 'escalated', attempt, transport };
+      }
+      return;
+    } catch (abortErr: unknown) {
+      log.warn('engine.omp', 'abort fallback on hard quota failed', { turnId, error: String(abortErr) });
+    }
+    if (this.activeTurn?.id !== turnId || !this.isTransportCurrent(transport)) {
+      if (this.hardQuotaAbortState?.transport === transport) this.hardQuotaAbortState = undefined;
+      return;
+    }
+    await this.forceStopBlockedHardQuotaTurn(turnId, transport);
+  }
+
+  private async forceStopBlockedHardQuotaTurn(
+    turnId: number,
+    expectedTransport?: Pick<OmpTransport, 'request'>,
+  ): Promise<void> {
+    if (this.activeTurn?.id !== turnId) return;
+    if (expectedTransport && !this.isTransportCurrent(expectedTransport)) return;
+    if (this.host.forceStopBlockedTurn) {
+      await this.host.forceStopBlockedTurn(turnId, expectedTransport);
+      return;
+    }
+    this.settleBlockedTurnAsError(turnId);
+  }
+
+  settleBlockedTurnAsError(turnId: number): void {
+    if (this.activeTurn?.id !== turnId) return;
+    const hadHardQuotaAbort = this.hardQuotaAbortedRetry;
+    this.hardQuotaAbortedRetry = false;
+    this.hardQuotaAbortState = undefined;
+    if (hadHardQuotaAbort && this.turnFailure) {
+      this.host.emitError('provider', this.turnFailure.message, this.turnFailure.code, this.turnFailure.status, false);
+    }
+    this.settleTurn('error', { backgroundPending: false, emitIdle: false });
+  }
+
   async cancelEngineRetry(): Promise<void> {
     if (!this.retryKernel.activeChain) return;
     this.retryKernel.submit({
@@ -588,11 +759,11 @@ export class OmpTurnLifecycle {
       op: 'cancel',
       turnId: this.activeTurn?.id ?? this.turnId,
     });
-    await this.host.requireTransport()
-      .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
-      .catch((err: unknown) => {
-        log.warn('engine.omp', 'abort_retry failed', { error: String(err) });
-      });
+    const res = await this.host.requireTransport()
+      .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
+    if (res && res.success === false) {
+      throw new Error(`omp abort_retry rejected: ${str(res.error) ?? 'unknown'}`);
+    }
   }
 
   settleTurn(

@@ -1339,4 +1339,36 @@ describe('KapTranscriptIngress error ordering and notice deduplication', () => {
     );
     expect(h.events.filter((e) => e.type === 'error')).toHaveLength(3);
   });
+
+  it('硬配额 retry 帧透传 turn.retry(scheduled) 交由集中总闸阻断、零公告且同回合去重', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_quota', 1)));
+    const quotaMsg = '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。';
+    h.ingress.onConversationFrame(
+      turnUpdatedFrame('t_quota', {
+        retry: {
+          attempt: 1,
+          next_attempt: 2,
+          max_attempts: 4,
+          delay_ms: 1_000,
+          error: { name: 'RateLimitError', message: quotaMsg, status_code: 429 },
+        },
+      }),
+    );
+    h.ingress.onConversationFrame(
+      turnUpdatedFrame('t_quota', {
+        retry: {
+          attempt: 2,
+          next_attempt: 3,
+          max_attempts: 4,
+          delay_ms: 2_000,
+          error: { name: 'RateLimitError', message: quotaMsg, status_code: 429 },
+        },
+      }),
+    );
+    const scheduled = h.events.filter((e) => e.type === 'turn.retry' && e.payload.phase === 'scheduled');
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]?.payload).toMatchObject({ turnId: 1, message: quotaMsg });
+    expect(h.events.filter((e) => e.type === 'notice')).toHaveLength(0);
+  });
 });

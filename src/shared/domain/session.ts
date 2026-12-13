@@ -1029,6 +1029,8 @@ export type UnifiedMessage =
         exhausted?: boolean;
         recovered?: boolean;
         cancelled?: boolean;
+        reason?: 'rate-limit' | 'transient';
+        canRetryNow?: boolean;
       };
     }
   | {

@@ -282,4 +282,24 @@ describe('SettingsPage 跨端设置补齐', () => {
     await flush();
     expect(toggleFor('额度耗尽自动切号')).toBeUndefined();
   });
+
+  it('通用 · 异常自动重试：开启后显示 429 限流处理策略并支持切换', async () => {
+    await openCategory('通用');
+    expect(buttonsIn('延后等待')).toHaveLength(0);
+    expect(buttonsIn('不自动重试')).toHaveLength(0);
+
+    useRemoteStore.setState({
+      settings: {
+        ...(baseSettings() as Record<string, unknown>),
+        errorRetry: { enabled: true, maxAttempts: 3, rateLimitPolicy: 'delay' },
+      } as never,
+    });
+    await openCategory('通用');
+    expect(host.textContent).toContain('429 限流处理');
+    const neverBtn = buttonsIn('不自动重试')[0];
+    await click(neverBtn);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      errorRetry: { enabled: true, maxAttempts: 3, rateLimitPolicy: 'never' },
+    });
+  });
 });

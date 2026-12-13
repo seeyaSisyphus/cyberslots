@@ -33,6 +33,8 @@ export interface TurnRetryFoldState {
   phase: 'waiting' | 'running' | 'exhausted';
   message?: string;
   nextAt?: number;
+  reason?: 'rate-limit' | 'transient';
+  canRetryNow?: boolean;
 }
 
 export interface SubagentsFoldState {
@@ -227,6 +229,8 @@ export function foldSessionRuntime(
           phase: 'waiting',
           nextAt: event.nextAt,
           message: event.message,
+          ...(event.reason !== undefined ? { reason: event.reason } : {}),
+          ...(event.canRetryNow !== undefined ? { canRetryNow: event.canRetryNow } : {}),
         },
       });
 
@@ -240,6 +244,10 @@ export function foldSessionRuntime(
           maxAttempts: event.maxAttempts ?? existing?.maxAttempts ?? 0,
           phase: 'running',
           ...(event.message ?? existing?.message ? { message: event.message ?? existing?.message } : {}),
+          ...(event.reason ?? existing?.reason ? { reason: event.reason ?? existing?.reason } : {}),
+          ...(event.canRetryNow ?? existing?.canRetryNow !== undefined
+            ? { canRetryNow: event.canRetryNow ?? existing?.canRetryNow }
+            : {}),
         },
       });
     }
@@ -256,6 +264,7 @@ export function foldSessionRuntime(
           ...(event.message ?? existing?.message !== undefined
             ? { message: event.message ?? existing?.message }
             : {}),
+          ...(existing?.reason !== undefined ? { reason: existing.reason } : {}),
         },
       });
     }

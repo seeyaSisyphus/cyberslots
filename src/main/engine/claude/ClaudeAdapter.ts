@@ -15,6 +15,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
 import type {
+  ErrorRetryRateLimitPolicy,
   GoalControlAction,
   GoalInfo,
   PermissionMode,
@@ -33,6 +34,7 @@ import type {
   EngineAdapter,
   Goalable,
   InFlightUsageSnapshot,
+  RateLimitPolicyAware,
   Steerable,
   SteerCancellable,
   SteerCancelResult,
@@ -137,7 +139,8 @@ export class ClaudeAdapter
     TelemetryReadable,
     ContextWindowAware,
     DialectCensusAware,
-    EffortSyncable
+    EffortSyncable,
+    RateLimitPolicyAware
 {
   private child: ChildProcessWithoutNullStreams | undefined;
   private sessionId = '';
@@ -146,6 +149,11 @@ export class ClaudeAdapter
   private turnInterruptOrigin: 'user' | 'watchdog' | 'pending-cancel' | undefined;
   private modelId: string;
   private resolvedModel: string | undefined;
+  private rateLimitPolicyGetter: (() => ErrorRetryRateLimitPolicy) | undefined;
+
+  setRateLimitPolicyGetter(getter: () => ErrorRetryRateLimitPolicy): void {
+    this.rateLimitPolicyGetter = getter;
+  }
 
   private get turnId(): number {
     return this.turnSettlement.turnId;
@@ -180,6 +188,7 @@ export class ClaudeAdapter
   private activePromptSlashCommand: string | undefined;
   private resetPendingOldSessionId: string | undefined;
   private readonly pendingInterruptIds = new Set<string>();
+  private lastInterruptSent = true;
   private readonly stderrTail: string[] = [];
 
   private readonly stdoutReader = createStdioLineReader({
@@ -404,6 +413,48 @@ export class ClaudeAdapter
       recordCompactOverflowTokens: (used) => {
         this.goalRuntime.lastApiInputTokens = used;
         this.kernel.applyIntent({ kind: 'usage.update', used, size: 0 });
+      },
+      getRateLimitPolicy: () => this.rateLimitPolicyGetter?.() ?? 'delay',
+      abortBlockedRetry: async (turnId, opts) => {
+        const childAtStart = this.child;
+        const isTargetActive = (): boolean =>
+          !this.disposed &&
+          this.turnId === turnId &&
+          (this.promptActive || this.goalRuntime.injectedTurnActive) &&
+          this.child === childAtStart;
+        if (!isTargetActive()) return;
+        if (opts?.escalate) {
+          if (childAtStart) {
+            this.watchdogKilling = true;
+            killEngineTree(childAtStart);
+          }
+          return;
+        }
+        this.lastInterruptSent = true;
+        try {
+          await this.cancel();
+          if (!this.lastInterruptSent) {
+            throw new Error('claude interrupt write failed');
+          }
+        } catch (err) {
+          // P1-1 代际复核：仅当同一回合与同一子进程仍活跃时才强停，避免迟到失败误杀新回合。
+          if (!isTargetActive()) {
+            log.debug('engine.claude', 'ignored stale abortBlockedRetry failure after turn advanced', {
+              turnId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            throw err;
+          }
+          log.warn('engine.claude', 'cancel blocked retry failed; force-stopping claude process', {
+            turnId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (childAtStart) {
+            this.watchdogKilling = true;
+            killEngineTree(childAtStart);
+          }
+          throw err;
+        }
       },
     });
 
@@ -894,11 +945,12 @@ export class ClaudeAdapter
       if (oldest === undefined) break;
       this.pendingInterruptIds.delete(oldest);
     }
-    this.send({
+    const sent = this.send({
       type: 'control_request',
       request_id: requestId,
       request: cancelQueued ? { subtype: 'interrupt', cancel_queued: true } : { subtype: 'interrupt' },
     });
+    this.lastInterruptSent = sent;
     if (cancelQueued) {
       log.info('engine.claude', 'interrupt cancels queued steers', { count: this.controlPlane.pendingSteerCount() });
     }
@@ -1105,6 +1157,21 @@ export class ClaudeAdapter
         stillQueued: ev.stillQueued.length,
         cancelled: ev.cancelledList.length,
       });
+      if (
+        ev.subtype === 'error' &&
+        this.systemRouter.hasBlockedRetryAbort(this.turnId) &&
+        (this.promptActive || this.goalRuntime.injectedTurnActive) &&
+        this.child &&
+        !this.disposed
+      ) {
+        log.warn('engine.claude', 'interrupt rejected for blocked retry; force-stopping claude process', {
+          requestId,
+          turnId: this.turnId,
+          error: ev.error,
+        });
+        this.watchdogKilling = true;
+        killEngineTree(this.child);
+      }
       if (ev.stillQueued.length) {
         reportProtocolIssue({
           kind: 'unknown',

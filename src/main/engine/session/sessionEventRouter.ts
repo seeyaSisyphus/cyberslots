@@ -26,8 +26,10 @@ import { buildFoldCtx } from '@shared/foldContext';
 import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
 import { log } from '../../log/logger';
+import { asBlockedRetryAbortable, asCancelableEngineRetry } from '../EngineAdapter';
 import { isBackgroundTaskEvent } from '../backgroundTaskRegistry';
 import type { RetryChain, RetryCancelReason, RetryRecord } from '../lifecycle/retryChain';
+import { evaluateBlockedEngineRetry, MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS } from '../turnRetry';
 import { markEventProducerEpoch } from './commandCausality';
 import { createDomainEventPort, type SessionDomainEventPort } from './domainEventPort';
 import { canClaimDispatchOwnerOnTurnStart } from './steerLifecycleCoordinator';
@@ -37,7 +39,7 @@ import {
   trackTurnTextEvent,
   type SessionEventHandlerDeps,
 } from './sessionEventHandlers';
-import { maybeNotify, notifyGoalComplete, notifyTaskComplete } from './sessionNotifier';
+import { maybeNotify, notifyGoalComplete, notifySessionError, notifyTaskComplete } from './sessionNotifier';
 import { isTowerToolEvent } from './sessionPersistenceHelpers';
 import { SessionRetryRouter } from './sessionRetryRouter';
 import type { EventRouterHost, RuntimeSnap } from './sessionRouterTypes';
@@ -55,6 +57,25 @@ export class SessionEventRouter {
   private adapterEpochDrops = 0;
   private readonly adapterEpochWarnAt = this.sessionResources.createMap<string, number>();
   private readonly adapterEpochDropsSinceWarn = this.sessionResources.createMap<string, number>();
+  private readonly suppressedEngineRetries = this.sessionResources.createMap<
+    string,
+    {
+      turnId: number;
+      retryIds: Set<string>;
+      suppressNotice: boolean;
+      errorEmitted: boolean;
+      cancelState: 'in-flight' | 'confirmed' | 'failed';
+      cancelAttempts: number;
+      escalated?: boolean;
+      escalationFailures?: number;
+      confirmedAttempt?: number;
+      confirmedRetryId?: string;
+    }
+  >();
+  private readonly deferredTurnErrorNotify = this.sessionResources.createSet<string>();
+  private readonly engineRetryExhaustedThisTurn = this.sessionResources.createSet<string>();
+  private readonly notifiedTerminalErrorTurn = this.sessionResources.createMap<string, number>();
+  private readonly lastSeenTurnId = this.sessionResources.createMap<string, number>();
   private readonly localListeners = new Map<string, Set<(event: EngineEvent) => void>>();
   private readonly metaListeners = new Set<() => void>();
   private readonly retryRouter: SessionRetryRouter;
@@ -83,6 +104,14 @@ export class SessionEventRouter {
 
   disposeAllSessionResources(): void {
     this.sessionResources.disposeAll();
+  }
+
+  private markTurnErrorNotified(sessionId: string, turnId: number): void {
+    this.notifiedTerminalErrorTurn.set(sessionId, turnId);
+  }
+
+  private wasTurnErrorNotified(sessionId: string, turnId: number): boolean {
+    return this.notifiedTerminalErrorTurn.get(sessionId) === turnId;
   }
 
   forgetSessionEpochWarn(sessionId: string): void {
@@ -139,6 +168,10 @@ export class SessionEventRouter {
 
   cancelAutoRetry(sessionId: string): void {
     this.retryRouter.cancelAutoRetry(sessionId);
+  }
+
+  retryAutoRetryNow(sessionId: string): boolean {
+    return this.retryRouter.retryAutoRetryNow(sessionId);
   }
 
   retryChainFor(sessionId: string): RetryChain | undefined {
@@ -243,6 +276,37 @@ export class SessionEventRouter {
     const s = this.host.sessions.get(sessionId);
     const eventEpoch = adapterEpoch ?? s?.adapterEpoch ?? 0;
     const agyObservedInHandler = Boolean(s && event.type === 'turn.ended');
+    if (event.type === 'turn.started') {
+      this.suppressedEngineRetries.delete(sessionId);
+      this.deferredTurnErrorNotify.delete(sessionId);
+      this.engineRetryExhaustedThisTurn.delete(sessionId);
+    }
+    const hadActiveRetryBeforeEnd = event.type === 'turn.ended' && this.turnRetryOf(sessionId) !== undefined;
+    const eventTurnId = 'turnId' in event && typeof event.turnId === 'number' && event.turnId > 0 ? event.turnId : undefined;
+    if (eventTurnId !== undefined) {
+      this.lastSeenTurnId.set(sessionId, eventTurnId);
+    }
+    if (event.type === 'turn.started') {
+      this.deferredTurnErrorNotify.delete(sessionId);
+      this.engineRetryExhaustedThisTurn.delete(sessionId);
+      if (this.notifiedTerminalErrorTurn.get(sessionId) !== event.turnId) {
+        this.notifiedTerminalErrorTurn.delete(sessionId);
+      }
+      if (this.suppressedEngineRetries.get(sessionId)?.turnId !== event.turnId) {
+        this.suppressedEngineRetries.delete(sessionId);
+      }
+    }
+    const turnErrBeforeEnd =
+      event.type === 'turn.ended' &&
+      event.userStopped !== true &&
+      (event.stopReason === 'error' ||
+        (event.stopReason === 'cancelled' && this.suppressedEngineRetries.has(sessionId)))
+        ? this.host.turnError.get(sessionId)
+        : undefined;
+    const deferredCrashErr =
+      event.type === 'session.status' && (event.status === 'error' || event.status === 'closed')
+        ? this.host.turnError.get(sessionId)
+        : undefined;
     if (s) {
       if (s.adapter) this.host.noteAdapterUse(s);
       if (isEngineStreamEvent(event)) {
@@ -264,7 +328,72 @@ export class SessionEventRouter {
         const _exhaustive: never = event;
         void _exhaustive;
       }
-      this.maybeNotify(s.meta, event);
+      if (event.type === 'turn.retry.exhausted') {
+        this.engineRetryExhaustedThisTurn.add(sessionId);
+      }
+      if (event.type === 'error' && this.host.turnOpen.has(sessionId)) {
+        // 回合尚在进行时先把报错通知延后到 turn.ended，等自动重试分类结果落地，避免「先弹出错再进 60s 冷却」。
+        this.deferredTurnErrorNotify.add(sessionId);
+      } else if (event.type === 'error') {
+        if (event.turnId && event.turnId > 0) {
+          if (!this.wasTurnErrorNotified(sessionId, event.turnId)) {
+            this.maybeNotify(s.meta, event);
+            this.markTurnErrorNotified(sessionId, event.turnId);
+          }
+        } else {
+          this.maybeNotify(s.meta, event);
+        }
+      } else if (event.type === 'turn.retry.exhausted') {
+        const exhaustedTurnId = event.turnId > 0 ? event.turnId : (this.lastSeenTurnId.get(sessionId) ?? 0);
+        if (!this.wasTurnErrorNotified(sessionId, exhaustedTurnId)) {
+          this.maybeNotify(s.meta, event);
+          this.markTurnErrorNotified(sessionId, exhaustedTurnId);
+        }
+      } else if (event.type === 'turn.ended') {
+        this.maybeNotify(s.meta, event);
+        const hadDeferredErr = this.deferredTurnErrorNotify.delete(sessionId);
+        const engineExhausted = this.engineRetryExhaustedThisTurn.delete(sessionId);
+        const suppressedEnd = this.suppressedEngineRetries.get(sessionId);
+        this.suppressedEngineRetries.delete(sessionId);
+        const crashAfterSuppressed =
+          suppressedEnd !== undefined && event.stopReason === 'cancelled' && event.userStopped !== true
+            ? this.host.turnError.get(sessionId)
+            : undefined;
+        const notifyErr = turnErrBeforeEnd ?? crashAfterSuppressed;
+        const endedTurnId = event.turnId > 0 ? event.turnId : (this.lastSeenTurnId.get(sessionId) ?? 0);
+        if (
+          (hadDeferredErr || suppressedEnd !== undefined) &&
+          event.userStopped !== true &&
+          (event.stopReason === 'error' || (suppressedEnd !== undefined && event.stopReason === 'cancelled')) &&
+          !hadActiveRetryBeforeEnd &&
+          this.turnRetryOf(sessionId) === undefined &&
+          !engineExhausted &&
+          !this.wasTurnErrorNotified(sessionId, endedTurnId) &&
+          notifyErr
+        ) {
+          notifySessionError(this.host, s.meta, notifyErr.message);
+          this.markTurnErrorNotified(sessionId, endedTurnId);
+        }
+      } else if (event.type === 'session.status' && (event.status === 'error' || event.status === 'closed')) {
+        this.maybeNotify(s.meta, event);
+        const hadDeferredErr = this.deferredTurnErrorNotify.delete(sessionId);
+        const engineExhausted = this.engineRetryExhaustedThisTurn.delete(sessionId);
+        this.suppressedEngineRetries.delete(sessionId);
+        const crashTurnId = this.lastSeenTurnId.get(sessionId) ?? 0;
+        if (
+          hadDeferredErr &&
+          deferredCrashErr &&
+          event.detail !== 'normal' &&
+          this.turnRetryOf(sessionId) === undefined &&
+          !engineExhausted &&
+          !this.wasTurnErrorNotified(sessionId, crashTurnId)
+        ) {
+          notifySessionError(this.host, s.meta, deferredCrashErr.message);
+          this.markTurnErrorNotified(sessionId, crashTurnId);
+        }
+      } else {
+        this.maybeNotify(s.meta, event);
+      }
     }
     if (!agyObservedInHandler) this.host.observeAgyRecovery(sessionId, event);
     this.trackTurnText(sessionId, event);
@@ -306,6 +435,19 @@ export class SessionEventRouter {
     event: EngineStreamEvent,
     eventEpoch: number = s.adapterEpoch ?? 0,
   ): { stop: true } | { stop: false; event: EngineStreamEvent } {
+    if (event.type === 'system.notice') {
+      const sup = this.suppressedEngineRetries.get(sessionId);
+      if (sup?.suppressNotice && (event.turnId === sup.turnId || event.turnId === -1)) {
+        sup.suppressNotice = false;
+        return { stop: true };
+      }
+    }
+    if (event.type === 'error') {
+      const sup = this.suppressedEngineRetries.get(sessionId);
+      if (sup?.errorEmitted && (event.turnId === sup.turnId || event.turnId === undefined)) {
+        return { stop: true };
+      }
+    }
     return dispatchEngineStreamEvent(this.handlerDeps, sessionId, s, event, eventEpoch);
   }
 
@@ -335,8 +477,8 @@ export class SessionEventRouter {
   }
 
   private handleHostSessionEvent(
-    _sessionId: string,
-    _s: LiveSession,
+    sessionId: string,
+    s: LiveSession,
     event: HostSessionEvent,
   ): { stop: true } | { stop: false; event: HostSessionEvent } {
     // 主机会话事件按变体穷举校验：正常主进程指令经 emitRetryEvent / forward 下发，此处作为三层归属显式边界。
@@ -352,11 +494,106 @@ export class SessionEventRouter {
       case 'remote.steer':
       case 'remote.remove':
       case 'remote.move':
-      case 'turn.retry.scheduled':
+        return { stop: false, event };
+      case 'turn.retry.scheduled': {
+        const policy = this.host.settings.get().errorRetry.rateLimitPolicy ?? 'delay';
+        const blocked = evaluateBlockedEngineRetry({ message: event.message, rateLimitPolicy: policy });
+        if (blocked.blocked) {
+          const prev = this.suppressedEngineRetries.get(sessionId);
+          const sameTurn = prev?.turnId === event.turnId;
+          const entry = sameTurn
+            ? prev
+            : {
+                turnId: event.turnId,
+                retryIds: new Set<string>(),
+                suppressNotice: true,
+                errorEmitted: false,
+                cancelState: 'failed' as 'in-flight' | 'confirmed' | 'failed',
+                cancelAttempts: 0,
+              };
+          entry.retryIds.add(event.retryId);
+          entry.suppressNotice = true;
+          this.suppressedEngineRetries.set(sessionId, entry);
+
+          // 无论引擎是否实现 CancelableEngineRetry，被总闸拦截的重试都必须在总闸形成唯一终态错误事实，
+          // 避免 OMP/Pi 在 rateLimitPolicy=never 取消后仅发无正文的 aborted 收口导致零错误卡/零通知。
+          if (!entry.errorEmitted && event.message) {
+            const existingErr = this.host.turnError.get(sessionId);
+            if (existingErr && existingErr.turnId === event.turnId) {
+              this.host.turnError.set(sessionId, { ...existingErr, transient: false });
+            } else {
+              this.onEngineEvent(
+                sessionId,
+                {
+                  type: 'error',
+                  turnId: event.turnId,
+                  source: 'provider',
+                  message: event.message,
+                  ...(blocked.status !== undefined ? { status: blocked.status } : {}),
+                  transient: false,
+                },
+                s.adapterEpoch,
+                { skipTurnInvariants: true },
+              );
+            }
+            entry.errorEmitted = true;
+          }
+
+          const progressedAfterConfirm =
+            entry.cancelState === 'confirmed' &&
+            ((event.attempt !== undefined &&
+              entry.confirmedAttempt !== undefined &&
+              event.attempt > entry.confirmedAttempt) ||
+              (entry.confirmedRetryId !== undefined && event.retryId !== entry.confirmedRetryId));
+          if (progressedAfterConfirm) {
+            entry.cancelState = 'failed';
+            entry.escalated = true;
+          }
+
+          if (entry.cancelState === 'in-flight' || entry.cancelState === 'confirmed') {
+            return { stop: true };
+          }
+          const isEscalation = progressedAfterConfirm || entry.escalated === true;
+          if (isEscalation) {
+            // 确认失效后的更高级重试进展与普通失败重试分开计数：绝不被普通次数上限吞掉，始终放行触发 escalate=true 强停。
+            if (!progressedAfterConfirm && (entry.escalationFailures ?? 0) >= MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS) {
+              return { stop: true };
+            }
+          } else if (entry.cancelAttempts >= MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS) {
+            return { stop: true };
+          }
+
+          entry.cancelState = 'in-flight';
+          if (!isEscalation) {
+            entry.cancelAttempts += 1;
+          }
+          const attemptNo = isEscalation ? Math.max(1, entry.cancelAttempts) : entry.cancelAttempts;
+          const targetEpoch = s.adapterEpoch ?? 0;
+          log.info('session', 'blocked engine auto-retry by quota/rateLimit policy', {
+            sessionId,
+            turnId: event.turnId,
+            retryId: event.retryId,
+            hardQuota: blocked.hardQuota,
+            rateLimitPolicy: policy,
+            cancelAttempt: attemptNo,
+            escalate: isEscalation,
+          });
+          void this.abortBlockedEngineRetry(sessionId, s, targetEpoch, event.turnId, entry, attemptNo, {
+            escalate: isEscalation,
+            engineAttempt: event.attempt,
+            retryId: event.retryId,
+          });
+          return { stop: true };
+        }
+        return { stop: false, event };
+      }
       case 'turn.retry.started':
       case 'turn.retry.recovered':
       case 'turn.retry.exhausted':
       case 'turn.retry.cancelled':
+        if (this.suppressedEngineRetries.get(sessionId)?.retryIds.has(event.retryId)) {
+          return { stop: true };
+        }
         return { stop: false, event };
       default: {
         const _exhaustive: never = event;
@@ -365,6 +602,112 @@ export class SessionEventRouter {
     }
   }
 
+
+  private async abortBlockedEngineRetry(
+    sessionId: string,
+    s: LiveSession,
+    adapterEpoch: number,
+    turnId: number,
+    entry: {
+      turnId: number;
+      cancelState: 'in-flight' | 'confirmed' | 'failed';
+      cancelAttempts: number;
+      escalated?: boolean;
+      escalationFailures?: number;
+      confirmedAttempt?: number;
+      confirmedRetryId?: string;
+    },
+    attemptNo: number,
+    meta: { escalate: boolean; engineAttempt?: number; retryId: string },
+  ): Promise<void> {
+    const stillCurrent = (): boolean =>
+      this.suppressedEngineRetries.get(sessionId) === entry &&
+      entry.turnId === turnId &&
+      this.host.sessions.get(sessionId) === s &&
+      (s.adapterEpoch ?? 0) === adapterEpoch;
+
+    const markConfirmed = (): void => {
+      if (!stillCurrent()) return;
+      entry.cancelState = 'confirmed';
+      if (meta.escalate) entry.escalationFailures = 0;
+      entry.confirmedAttempt = meta.engineAttempt;
+      entry.confirmedRetryId = meta.retryId;
+    };
+
+    const markFailed = (): void => {
+      if (!stillCurrent()) return;
+      entry.cancelState = 'failed';
+      if (meta.escalate) entry.escalationFailures = (entry.escalationFailures ?? 0) + 1;
+    };
+
+    const adapter = s.adapter;
+    if (!adapter) {
+      markConfirmed();
+      return;
+    }
+
+    // 优先走适配器专门的严格强停 facet（不吞错 resolve、含回合代际复核、失败直达静默强停并结清 turn）。
+    const strictAbortable = asBlockedRetryAbortable(adapter);
+    if (strictAbortable) {
+      try {
+        await strictAbortable.abortBlockedRetry(turnId, { escalate: meta.escalate || attemptNo > 1 });
+        markConfirmed();
+      } catch (err) {
+        log.warn('session', 'strict abortBlockedRetry failed', {
+          sessionId,
+          turnId,
+          attemptNo,
+          escalate: meta.escalate || attemptNo > 1,
+        }, err);
+        markFailed();
+      }
+      return;
+    }
+
+    const cancelable = asCancelableEngineRetry(adapter);
+    if (cancelable && attemptNo === 1 && !meta.escalate) {
+      try {
+        await cancelable.cancelEngineRetry();
+        markConfirmed();
+        return;
+      } catch (err) {
+        log.warn('session', 'cancel blocked engine auto-retry failed; escalating to adapter.cancel()', {
+          sessionId,
+          turnId,
+          attemptNo,
+        }, err);
+      }
+    }
+
+    if (!stillCurrent()) return;
+
+    if (!meta.escalate) {
+      try {
+        await adapter.cancel();
+        markConfirmed();
+        return;
+      } catch (err) {
+        log.warn('session', 'cancel turn for blocked engine retry failed; escalating to adapter.dispose()', {
+          sessionId,
+          turnId,
+          attemptNo,
+        }, err);
+      }
+    }
+
+    if (!stillCurrent()) return;
+    markFailed();
+    try {
+      await adapter.dispose();
+      markConfirmed();
+    } catch (disposeErr) {
+      log.warn('session', 'dispose adapter fallback for blocked engine retry failed', {
+        sessionId,
+        turnId,
+        attemptNo,
+      }, disposeErr);
+    }
+  }
 
   notifyGoalComplete(meta: SessionMeta, objective: string): void {
     notifyGoalComplete(this.host, meta, objective);

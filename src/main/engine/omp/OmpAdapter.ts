@@ -37,6 +37,7 @@ import type {
   DialectCensusAware,
   EngineAdapter,
   Goalable,
+  BlockedRetryAbortable,
   InFlightUsageSnapshot,
   Steerable,
   SteerBoundaryNotifying,
@@ -115,6 +116,7 @@ export { DEFAULT_OMP_FALLBACK_PROFILE };
 export class OmpAdapter
   implements
     EngineAdapter,
+    BlockedRetryAbortable,
     CancelableEngineRetry,
     Compactable,
     CommandCatalogAware,
@@ -325,6 +327,8 @@ export class OmpAdapter
       refreshContextUsage: (origin) => this.refreshContextUsage(origin),
       notifySteerBoundary: () => this.steerBoundaryListener?.(),
       isManualCompactInFlight: () => this.runtimeSync.manualCompactInFlight,
+      isCurrentTransport: (t) => this.transport === t,
+      forceStopBlockedTurn: (turnId, expectedTransport) => this.forceStopBlockedTurn(turnId, expectedTransport),
       settlement: this.pipeline.settlement,
       retryKernel: this.pipeline.retry,
       turnSettlement: this.pipeline.profile.turnSettlement,
@@ -681,6 +685,66 @@ export class OmpAdapter
 
   cancelEngineRetry(): Promise<void> {
     return this.turnLifecycle.cancelEngineRetry();
+  }
+
+  /** 集中总闸阻断重试的严格强停：绝不吞错 resolve；按回合与 transport 代际双复核，必要时静默强停并结清 turn。 */
+  async abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void> {
+    const transportAtStart = this.transport;
+    const isCurrent = (): boolean =>
+      !this.disposed && this.activeTurn?.id === turnId && this.transport === transportAtStart;
+    if (!isCurrent()) return;
+    if (opts?.escalate) {
+      await this.forceStopBlockedTurn(turnId, transportAtStart);
+      return;
+    }
+    if (this.turnLifecycle.retryKernel.activeChain) {
+      try {
+        await this.turnLifecycle.cancelEngineRetry();
+        return;
+      } catch (err) {
+        log.warn('engine.omp', 'abortBlockedRetry: abort_retry failed; escalating to strict abort', {
+          turnId,
+          detail: String(err),
+        });
+      }
+    }
+    if (!isCurrent() || !transportAtStart) return;
+    this.controlPlane.withdrawPendingInputs('cancel');
+    this.controlPlane.settleHostCalls();
+    this.turnWatchdog.resume();
+    try {
+      const restored = await transportAtStart.request({ type: 'abort_and_restore_queue' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
+      if (restored && restored.success === true) return;
+    } catch (err) {
+      log.warn('engine.omp', 'abortBlockedRetry: abort_and_restore_queue failed', { turnId, detail: String(err) });
+    }
+    if (!isCurrent()) return;
+    try {
+      const aborted = await transportAtStart.request({ type: 'abort' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
+      if (aborted && aborted.success === true) return;
+    } catch (err) {
+      log.warn('engine.omp', 'abortBlockedRetry: abort failed', { turnId, detail: String(err) });
+    }
+    if (!isCurrent()) return;
+    await this.forceStopBlockedTurn(turnId, transportAtStart);
+  }
+
+  /** 静默强停被阻断重试的回合与底层进程：复用看门狗的 suppressExitEmit，并校验 transport 代际避免误杀换代后的新 transport。 */
+  private async forceStopBlockedTurn(
+    turnId: number,
+    expectedTransport?: Pick<OmpTransportLike, 'request'>,
+  ): Promise<void> {
+    if (this.disposed || this.activeTurn?.id !== turnId) return;
+    if (expectedTransport !== undefined && this.transport !== expectedTransport) return;
+    const transport = this.transport;
+    this.transport = undefined;
+    this.suppressExitEmit = true;
+    this.controlPlane.withdrawPendingInputs('error');
+    this.controlPlane.settleHostCalls();
+    void this.controlPlane.closeHostTools();
+    this.turnLifecycle.settleBlockedTurnAsError(turnId);
+    this.kernel.setStatus('closed', 'engine-exited');
+    await transport?.dispose(new Error('blocked engine retry force-stopped')).catch(() => undefined);
   }
 
   // ------------------------------------------------------------- frame mapping

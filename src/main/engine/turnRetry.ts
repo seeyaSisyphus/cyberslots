@@ -8,12 +8,43 @@
  * by SessionManager to retry the *turn boundary* with `继续`.
  */
 
+import type { ErrorRetryRateLimitPolicy } from '@shared/types';
 import { mainLang } from '../i18n';
 
 export interface RetryDecision {
   retryable: boolean;
   reason: 'provider-transient' | 'network-transient' | 'engine-transient' | 'not-retryable';
 }
+
+/** 429 速率限制默认首次冷却延迟（60s，跨过主流分钟级 RPM/TPM 滑动窗口）。 */
+export const RATE_LIMIT_INITIAL_DELAY_MS = 60_000;
+/** 429 速率限制单链最大重试次数上限（与用户全局 maxAttempts 取较小者）。 */
+export const RATE_LIMIT_MAX_ATTEMPTS = 3;
+/** 解析出上游 Retry-After 时的最小等待与边界缓冲。 */
+export const RATE_LIMIT_MIN_PARSED_DELAY_MS = 15_000;
+export const RATE_LIMIT_RETRY_BUFFER_MS = 2_000;
+/** 若上游告知需等待超过该窗口（或用户配置的 maxDelayMs），直接停下不挂机等待。 */
+export const RATE_LIMIT_MAX_AUTO_WAIT_MS = 600_000;
+
+/** 明确的套餐/周期/账户硬额度耗尽签名：即便上游用 HTTP 429 + rate_limit_error 返回
+ *  且标了 retryable:true，也不得进入自动重试（须充值、切号或等待长周期重置）。 */
+const HARD_QUOTA_RE =
+  /已(?:达到|触及|超过|超出)[^。\n]{0,40}(?:用量|额度|套餐)上限|Token\s*Plan[^。\n]{0,30}(?:已?(?:用尽|耗尽|用完)|不足|超限|已达上限)|(?:升级|购买|充值)[^。\n]{0,20}(?:套餐|积分|用量|额度)|套餐(?:用量|额度)已?(?:耗尽|用完|用尽)|账号?(?:用量|额度)已?(?:耗尽|用完|用尽)|(?:可用|当前)?余额不足|insufficient[ _-]?quota|exceeded your current quota|billing[ _-]?(?:hard|soft)?[ _-]?limit|spend[ _-]?limit|usage[ _-]?limit(?:_|\s)?(?:reached|exceeded)|plan[ _-]?limit|monthly[ _-]?limit|weekly[ _-]?limit|quota[ _-]?(?:exhausted|depleted)|upgrade your (?:plan|subscription|tier)|purchase (?:more )?(?:credits|quota)|top up your balance|account has run out of credits|(?:credit\s+)?balance\s+(?:is\s+)?(?:too\s+low|insufficient|exhausted|depleted)/i;
+
+/** 识别真实的 429 / 速率或并发限制（避免把文件行号 `:429` 当成 HTTP 429）。 */
+const RATE_LIMIT_RE =
+  /(?:^|[^\w:.])429(?:[^\w]|$)|http\s*429|\(429\)|code\s*429|rate[ _-]?limit(?:_error)?|too many requests|requests per (?:minute|second)|tokens per (?:minute|second)|(?:rpm|tpm|qps|rpd)\b.*limit|请求(?:过于)?频繁|触发限流|速率限制|并发(?:请求)?(?:数|上限|已满)/i;
+
+const RATE_LIMIT_ERROR_CODES = new Set([
+  'ratelimitexceeded',
+  'provider.rate-limit',
+  'provider.rate_limit',
+  'rate_limited',
+  'rate_limit_error',
+  'too_many_requests',
+  'throttling',
+  'ratelimit',
+]);
 
 /** Errors that should never be retried blindly. These generally require a
  *  user/config change and retrying only spends tokens or duplicates work. */
@@ -84,9 +115,13 @@ const TERMINAL_ERROR_CODES = new Set([
 export interface TurnErrorHints {
   /** 语言无关的英文原文或引擎错误码（`error` 事件的 `code`）。 */
   code?: string;
+  /** HTTP 状态码（如 429）。 */
+  status?: number;
   /** 产出点显式声明的瞬时性（`error` 事件的 `transient`）。 */
   transient?: boolean;
   quotaExhausted?: boolean;
+  /** 用户配置的 429 速率限制处理策略（缺省 'delay'）。 */
+  rateLimitPolicy?: ErrorRetryRateLimitPolicy;
 }
 
 const NOT_RETRYABLE: RetryDecision = { retryable: false, reason: 'not-retryable' };
@@ -99,30 +134,143 @@ function retryableFor(source: 'client' | 'engine' | 'provider'): RetryDecision {
   };
 }
 
+/** 判别是否属于明确的套餐/周期/账户硬额度耗尽文案（排除通用 transient 429 占位）。 */
+export function isHardQuotaMessage(message: string, code?: string): boolean {
+  const codeLower = code?.trim().toLowerCase();
+  if (codeLower && (TRANSIENT_ERROR_CODES.has(codeLower) || codeLower === 'antigravity-transient')) {
+    return false;
+  }
+  return HARD_QUOTA_RE.test(message ?? '') || (codeLower ? HARD_QUOTA_RE.test(codeLower) : false);
+}
+
+/** 判别是否为 HTTP 429 / 速率或并发限制错误。 */
+export function isRateLimit429Error(input: { status?: number; code?: string; message: string }): boolean {
+  if (input.status === 429) return true;
+  const codeLower = input.code?.trim().toLowerCase();
+  if (codeLower && RATE_LIMIT_ERROR_CODES.has(codeLower)) return true;
+  if (codeLower && RATE_LIMIT_RE.test(codeLower)) return true;
+  return RATE_LIMIT_RE.test(input.message ?? '');
+}
+
+function unitToMs(unit: string | undefined, defaultBareUnitMs: number): number {
+  if (!unit) return defaultBareUnitMs;
+  const u = unit.toLowerCase();
+  if (u === 'ms' || u === '毫秒') return 1;
+  if (u.startsWith('h') || u.startsWith('小')) return 3_600_000;
+  if (u.startsWith('m') || u.startsWith('分')) return 60_000;
+  return 1_000;
+}
+
+/** 从错误正文中提取上游建议的冷却/重试等待毫秒数（支持 Retry-After、英文复合时长与常见中文提示）。 */
+export function parseRetryAfterMs(message: string): number | undefined {
+  const text = String(message ?? '');
+  if (!text) return undefined;
+
+  const explicitMs = /retry[-_ ]?after[-_ ]?ms\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(text);
+  if (explicitMs) {
+    const val = Number(explicitMs[1]);
+    if (Number.isFinite(val) && val > 0) return Math.round(val);
+  }
+
+  const headerCompound =
+    /retry[-_ ]?after\s*[:=]\s*((?:\d+(?:\.\d+)?\s*(?:ms|hr|hrs|hours|hour|mins|min|minutes|minute|secs|sec|seconds|second|h|m|s)(?![a-z])\s*)+)/i.exec(
+      text,
+    );
+  if (headerCompound?.[1]) {
+    let total = 0;
+    const segRe =
+      /(\d+(?:\.\d+)?)\s*(ms|hr|hrs|hours|hour|mins|min|minutes|minute|secs|sec|seconds|second|h|m|s)(?![a-z])/gi;
+    let m: RegExpExecArray | null;
+    while ((m = segRe.exec(headerCompound[1])) !== null) {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) total += val * unitToMs(m[2], 1_000);
+    }
+    if (total > 0) return Math.round(total);
+  }
+
+  const headerLike =
+    /retry[-_ ]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|hr|hrs|hours|hour|mins|min|minutes|minute|secs|sec|seconds|second|h|m|s)?(?![a-z]|\s*\d)/i.exec(
+      text,
+    );
+  if (headerLike) {
+    const val = Number(headerLike[1]);
+    if (Number.isFinite(val) && val > 0) {
+      return Math.round(val * unitToMs(headerLike[2], 1_000));
+    }
+  }
+
+  const compound =
+    /(?:try again|retry|available|resets?|cooldown)\s*(?:in|after|:)\s*((?:\d+(?:\.\d+)?\s*(?:ms|hr|hrs|hours|hour|mins|min|minutes|minute|secs|sec|seconds|second|h|m|s)(?![a-z])\s*)+)/i.exec(
+      text,
+    );
+  if (compound?.[1]) {
+    let total = 0;
+    const partRe =
+      /(\d+(?:\.\d+)?)\s*(ms|hr|hrs|hours|hour|mins|min|minutes|minute|secs|sec|seconds|second|h|m|s)(?![a-z])/gi;
+    let m: RegExpExecArray | null;
+    while ((m = partRe.exec(compound[1])) !== null) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > 0) total += n * unitToMs(m[2], 1_000);
+    }
+    if (total > 0) return Math.round(total);
+  }
+
+  const zhHint = /(?:请(?:于|在)?|等待)?\s*(\d+(?:\.\d+)?)\s*(毫秒|秒钟?|分钟?|小时)\s*(?:后(?:再试|重试)|后再试|后重试)/.exec(text);
+  if (zhHint) {
+    const val = Number(zhHint[1]);
+    if (Number.isFinite(val) && val > 0) {
+      return Math.round(val * unitToMs(zhHint[2], 1_000));
+    }
+  }
+  return undefined;
+}
+
+export interface BlockedEngineRetryDecision {
+  blocked: boolean;
+  hardQuota: boolean;
+  rateLimitBlocked: boolean;
+  status?: number;
+}
+
+/**
+ * 统一判定引擎侧自动重试事件是否应立即阻断（停止引擎继续重试并按终态收口）：
+ * 1) 硬配额/套餐耗尽消息无条件阻断；
+ * 2) 普通 429 限流在用户设置 `rateLimitPolicy === 'never'` 时阻断。
+ */
+export function evaluateBlockedEngineRetry(params: {
+  message?: string;
+  code?: string;
+  status?: number;
+  rateLimitPolicy?: ErrorRetryRateLimitPolicy;
+}): BlockedEngineRetryDecision {
+  const message = params.message ?? '';
+  const hardQuota = isHardQuotaMessage(message, params.code);
+  const isRateLimit = isRateLimit429Error({
+    message,
+    ...(params.code ? { code: params.code } : {}),
+    ...(params.status !== undefined ? { status: params.status } : {}),
+  });
+  const rateLimitBlocked = (params.rateLimitPolicy ?? 'delay') === 'never' && isRateLimit;
+  const blocked = hardQuota || rateLimitBlocked;
+  const status = params.status ?? (isRateLimit ? 429 : undefined);
+  return {
+    blocked,
+    hardQuota,
+    rateLimitBlocked,
+    ...(status !== undefined ? { status } : {}),
+  };
+}
+
 /**
  * 回合级错误的重试判定。
  *
  * **判定次序**（越靠前越是真值）：
- *   1. `transient`（产出点显式声明）—— 见下；
- *   2. `quotaExhausted`；
- *   3. 结构化瞬时码白名单（整码全等，见 `TRANSIENT_ERROR_CODES`）—— 先于文本表；
- *   4. 文本表：先看 `code`（语言无关），没命中再用 `message` 兜一次。
- *
- * **为什么显式声明必须压过文本表**：`message` 是**本地化之后**的文案
- * （`L(zh,en)` 只返回界面语言那一种），而两张表都是**纯文本正则**。两个后果：
- *   · 同族文案缺一个子串就判反 —— `codex 进程意外退出` 既不匹配英文
- *     `process exited`，也不含中文表里的 `进程退出` 子串 → 中文界面不重试、
- *     英文界面重试（同一故障）；
- *   · 看门狗 / server 崩溃的文案**必然**含「中断 / interrupt」，而 NEVER_RETRY
- *     表就含 `interrupt|中止|中断` → 这类瞬时故障**永远命中终态分支**，
- *     与多份代码注释明写的意图（「看门狗中止 ≠ 用户主动停止，可自动重试」）相反。
- * 故：产出点握有原文/错误码时放 `code`，明确是瞬时故障时置 `transient: true`；
- * 文本嗅探只在两者都缺席时兜底。
- *
- * **为什么码白名单要单独一层**：两张表都是字面匹配 —— `policy` 在码名里可能只是
- * 路由/策略域的名词（`policyCapacityUnavailable` = 路由容量受限、带 retry_after），
- * 在文案里却是终态语义。整码全等让「协议枚举的语义」压过「码名里恰好出现的单词」，
- * 又不会放宽 `CyberPolicy` / `MisalignmentPolicyViolation` 一类真终态码。
+ *   1. `transient: false` 与 `quotaExhausted`（强终态）；
+ *   2. 结构化终态码 `TERMINAL_ERROR_CODES` 与强硬额度/套餐上限文案 `HARD_QUOTA_RE`
+ *      （压过引擎仅按 HTTP 状态随手标出的 `retryable: true`）；
+ *   3. 429 策略为 `'never'` 且命中速率限制 → 不重试；
+ *   4. `transient: true` 与结构化瞬时码白名单（`TRANSIENT_ERROR_CODES`）；
+ *   5. 文本表与 HTTP 429 / provider 兜底。
  */
 export function classifyTurnError(
   source: 'client' | 'engine' | 'provider',
@@ -131,14 +279,22 @@ export function classifyTurnError(
   hints: TurnErrorHints | boolean = {},
 ): RetryDecision {
   const h: TurnErrorHints = typeof hints === 'boolean' ? { quotaExhausted: hints } : hints;
-  if (h.transient === true) return retryableFor(source);
   if (h.transient === false) return NOT_RETRYABLE;
   if (h.quotaExhausted) return NOT_RETRYABLE;
+  const codeLower = h.code?.trim().toLowerCase();
+  if (codeLower && TERMINAL_ERROR_CODES.has(codeLower)) return NOT_RETRYABLE;
+  const isKnownTransientCode = !!codeLower && TRANSIENT_ERROR_CODES.has(codeLower);
+  if (!isKnownTransientCode && isHardQuotaMessage(message, h.code)) return NOT_RETRYABLE;
+
+  const isRateLimit = isRateLimit429Error({ status: h.status, code: h.code, message });
+  if (isRateLimit && h.rateLimitPolicy === 'never') return NOT_RETRYABLE;
+
+  if (h.transient === true) return retryableFor(source);
   // 结构化码的语义取自协议枚举，不取自码名字面：先于两张文本表短路（契约 496）。
-  if (h.code && TRANSIENT_ERROR_CODES.has(h.code.trim().toLowerCase())) return retryableFor(source);
-  if (h.code && TERMINAL_ERROR_CODES.has(h.code.trim().toLowerCase())) return NOT_RETRYABLE;
+  if (isKnownTransientCode) return retryableFor(source);
+
   const text = String(message ?? '').toLowerCase();
-  const probe = h.code ? h.code.toLowerCase() : text;
+  const probe = codeLower ?? text;
   if (NEVER_RETRY_RE.test(probe)) return NOT_RETRYABLE;
   if (RETRYABLE_RE.test(probe)) return retryableFor(source);
   // code 与 message 内容不同 → 再用本地化文案兜一次（两表都是文本表）。
@@ -146,12 +302,55 @@ export function classifyTurnError(
     if (NEVER_RETRY_RE.test(text)) return NOT_RETRYABLE;
     if (RETRYABLE_RE.test(text)) return retryableFor(source);
   }
+  if (h.status === 429) return retryableFor(source);
   // Provider errors are normally transport/upstream failures. If the adapter
   // already classified the event as provider-side and the text does not hit
   // the explicit blacklist, err on the side of retrying once the turn has
   // truly ended.
   if (source === 'provider') return retryableFor(source);
   return NOT_RETRYABLE;
+}
+
+export interface EvaluatedTurnRetry {
+  decision: RetryDecision;
+  isRateLimit: boolean;
+  cooldownTooLong?: boolean;
+  suggestedDelayMs?: number;
+  suggestedMaxAttempts?: number;
+  hasExplicitRetryAfter?: boolean;
+}
+
+/** 综合判定是否重试及 429 冷却参数（`SessionRetryRouter` 单一入口）。 */
+export function evaluateTurnErrorRetry(
+  source: 'client' | 'engine' | 'provider',
+  message: string,
+  hints: TurnErrorHints = {},
+  retryConfig?: { initialDelayMs: number; maxDelayMs: number },
+): EvaluatedTurnRetry {
+  const decision = classifyTurnError(source, message, hints);
+  if (!decision.retryable) {
+    return { decision, isRateLimit: false };
+  }
+  const isRateLimit = isRateLimit429Error({ status: hints.status, code: hints.code, message });
+  if (!isRateLimit) {
+    return { decision, isRateLimit: false };
+  }
+  const parsedMs = parseRetryAfterMs(message);
+  const maxWaitMs = Math.max(RATE_LIMIT_MAX_AUTO_WAIT_MS, retryConfig?.maxDelayMs ?? 300_000);
+  if (parsedMs !== undefined && parsedMs > maxWaitMs) {
+    return { decision: NOT_RETRYABLE, isRateLimit: true, cooldownTooLong: true };
+  }
+  const suggestedDelayMs =
+    parsedMs !== undefined
+      ? Math.max(RATE_LIMIT_MIN_PARSED_DELAY_MS, parsedMs + RATE_LIMIT_RETRY_BUFFER_MS)
+      : Math.max(RATE_LIMIT_INITIAL_DELAY_MS, retryConfig?.initialDelayMs ?? 5_000);
+  return {
+    decision,
+    isRateLimit: true,
+    suggestedDelayMs,
+    suggestedMaxAttempts: RATE_LIMIT_MAX_ATTEMPTS,
+    hasExplicitRetryAfter: parsedMs !== undefined,
+  };
 }
 
 /** Symmetric jitter, matching the engine implementations:
@@ -179,4 +378,140 @@ export const TURN_RETRY_TEXT = '继续';
 
 export function turnRetryText(lang: 'zh' | 'en' = mainLang()): string {
   return lang === 'en' ? 'Continue' : TURN_RETRY_TEXT;
+}
+
+export interface BlockedRetryTurnState {
+  errorEmitted: boolean;
+  cancelState: 'in-flight' | 'confirmed' | 'failed';
+  cancelAttempts: number;
+  escalated?: boolean;
+  escalationFailures?: number;
+  confirmedAttempt?: number;
+  confirmedRetryId?: string;
+  asyncConfirmed?: boolean;
+}
+
+export const MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS = 3;
+
+/**
+ * 引擎侧单回合「硬配额 / rateLimitPolicy=never」阻断重试的状态守卫：
+ *  - 同一回合最多发一次终态 error（`errorEmitted`）；
+ *  - 严格区分取消「进行中 / 已确认 / 失败」，绝不把失败/被拒的中止请求当成已确认去重；
+ *  - 若取消已确认后引擎仍推进到更高级重试（`attempt` 递增、换新 `retryId`，或显式开启异步确认后重入），
+ *    立即作废旧确认并携带 `escalate: true` 触发强制收口；确认失效后的最终强停与普通取消失败重试分开计数，
+ *    绝不被普通 `MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS` 上限吞掉；
+ *  - 取消失败后退回 `failed`，允许后续重试帧在上限内重触发取消或触发强制收口。
+ */
+export class BlockedRetryTurnGuard {
+  private readonly turns = new Map<number, BlockedRetryTurnState>();
+
+  has(turnId: number): boolean {
+    return this.turns.has(turnId);
+  }
+
+  consume(turnId: number): boolean {
+    return this.turns.delete(turnId);
+  }
+
+  delete(turnId: number): void {
+    this.turns.delete(turnId);
+  }
+
+  clear(): void {
+    this.turns.clear();
+  }
+
+  intercept(
+    turnId: number,
+    opts: {
+      attempt?: number;
+      retryId?: string;
+      /** 协议帧本身无 attempt/retryId 计数时（如 Codex error{willRetry:true}），若异步取消已 resolve 后仍收到后续帧则判作废并升级强停。 */
+      escalateAfterAsyncConfirm?: boolean;
+      emitError: () => void;
+      runCancel?: (attempt: number, meta: { escalate: boolean }) => Promise<void> | void;
+      onCancelError?: (err: unknown, attempt: number) => void;
+    },
+  ): void {
+    let state = this.turns.get(turnId);
+    if (!state) {
+      state = { errorEmitted: false, cancelState: 'failed', cancelAttempts: 0 };
+      this.turns.set(turnId, state);
+    }
+    if (!state.errorEmitted) {
+      state.errorEmitted = true;
+      opts.emitError();
+    }
+    const progressedAfterConfirm =
+      state.cancelState === 'confirmed' &&
+      ((opts.attempt !== undefined &&
+        state.confirmedAttempt !== undefined &&
+        opts.attempt > state.confirmedAttempt) ||
+        (opts.retryId !== undefined &&
+          state.confirmedRetryId !== undefined &&
+          opts.retryId !== state.confirmedRetryId) ||
+        (opts.escalateAfterAsyncConfirm === true && state.asyncConfirmed === true));
+    if (progressedAfterConfirm) {
+      state.cancelState = 'failed';
+      state.escalated = true;
+    }
+    if (state.cancelState === 'in-flight' || state.cancelState === 'confirmed') return;
+    const isEscalation = progressedAfterConfirm || state.escalated === true;
+    if (isEscalation) {
+      // 确认失效后的每次新进展始终允许触发 escalate:true 强停；若升级本身连续失败，则单独按上限防死循环。
+      if (!progressedAfterConfirm && (state.escalationFailures ?? 0) >= MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS) return;
+    } else if (state.cancelAttempts >= MAX_BLOCKED_RETRY_CANCEL_ATTEMPTS) {
+      return;
+    }
+    state.cancelState = 'in-flight';
+    if (!isEscalation) {
+      state.cancelAttempts += 1;
+    }
+    const attempt = isEscalation ? Math.max(1, state.cancelAttempts) : state.cancelAttempts;
+    const captured = state;
+    const seenAttempt = opts.attempt;
+    const seenRetryId = opts.retryId;
+    if (!opts.runCancel) {
+      captured.cancelState = 'confirmed';
+      captured.confirmedAttempt = seenAttempt;
+      captured.confirmedRetryId = seenRetryId;
+      return;
+    }
+    let ret: Promise<void> | void;
+    try {
+      ret = opts.runCancel(attempt, { escalate: isEscalation });
+    } catch (err) {
+      if (this.turns.get(turnId) === captured) {
+        captured.cancelState = 'failed';
+        if (isEscalation) captured.escalationFailures = (captured.escalationFailures ?? 0) + 1;
+      }
+      opts.onCancelError?.(err, attempt);
+      return;
+    }
+    if (ret && typeof (ret as Promise<void>).then === 'function') {
+      void Promise.resolve(ret).then(
+        () => {
+          if (this.turns.get(turnId) === captured) {
+            captured.cancelState = 'confirmed';
+            captured.asyncConfirmed = true;
+            if (isEscalation) captured.escalationFailures = 0;
+            if (seenAttempt !== undefined) captured.confirmedAttempt = seenAttempt;
+            if (seenRetryId !== undefined) captured.confirmedRetryId = seenRetryId;
+          }
+        },
+        (err) => {
+          if (this.turns.get(turnId) === captured) {
+            captured.cancelState = 'failed';
+            if (isEscalation) captured.escalationFailures = (captured.escalationFailures ?? 0) + 1;
+          }
+          opts.onCancelError?.(err, attempt);
+        },
+      );
+    } else {
+      captured.cancelState = 'confirmed';
+      if (isEscalation) captured.escalationFailures = 0;
+      if (seenAttempt !== undefined) captured.confirmedAttempt = seenAttempt;
+      if (seenRetryId !== undefined) captured.confirmedRetryId = seenRetryId;
+    }
+  }
 }

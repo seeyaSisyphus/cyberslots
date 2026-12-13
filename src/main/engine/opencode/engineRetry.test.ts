@@ -121,4 +121,15 @@ describe('EngineRetryTracker', () => {
     h.tracker.stepStarted('m1');
     expect(h.events.filter((e) => e.type === 'turn.retry.recovered')).toHaveLength(0);
   });
+
+  it('硬配额 429 透传 turn.retry.scheduled 交由集中总闸取消并停发重试公告', () => {
+    const h = harness();
+    h.setTurnId(9);
+    h.tracker.scheduled({
+      attempt: 1,
+      message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056)',
+    });
+    expect(h.events.filter((e) => e.type === 'turn.retry.scheduled')).toHaveLength(1);
+    expect(h.events.filter((e) => e.type === 'system.notice')).toHaveLength(0);
+  });
 });

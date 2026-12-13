@@ -1617,6 +1617,31 @@ describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
     expect(turnEnds(events)).toHaveLength(1);
     expect(turnEnds(events)[0]!.stopReason).toBe('cancelled');
   });
+
+  it('auto_retry_start 携带硬配额 429 时立即发 abort_retry 且零 turn.retry.scheduled，终态按 error 收口', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const pending = adapter.prompt('quota-auto-retry');
+    await flush();
+    const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
+    emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 5000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056) (type=rate_limit_error)',
+    });
+    await flush();
+
+    expect(events.some((event) => event.type === 'turn.retry.scheduled')).toBe(false);
+    expect(transport.requests.some((request) => request.type === 'abort_retry')).toBe(true);
+
+    emitFrame({ type: 'prompt_result', id: promptId, status: 'aborted', sessionSettled: true });
+    await pending;
+
+    const err = events.filter((e) => e.type === 'error').at(-1);
+    expect(err).toMatchObject({ type: 'error', source: 'provider', transient: false });
+    expect(turnEnds(events).at(-1)?.stopReason).toBe('error');
+  });
 });
 
 describe('OmpAdapter 自发 2-turn / 跨回合子代理 jsonl 用量 / 退出与销毁终态回归', () => {
@@ -1975,5 +2000,260 @@ describe('OmpAdapter 引导中遇主动停止与看门狗隔离', () => {
     cleanAdapter.emitFrame(promptResultOk(pid3));
     await p3;
     expect(cleanAdapter.events.some((e) => e.type === 'text.continued')).toBe(false);
+  });
+
+  it('★ auto_retry_start 拦截硬配额后若 session_settled 早于 prompt_result 到达仍发终态 error 与 error 收口', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const pending = adapter.prompt('quota-early-settled');
+    await flush();
+    const pid = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+    emitFrame({ type: 'agent_start' });
+    emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    expect(transport.requests.filter((r) => r.type === 'abort_retry')).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'turn.retry.scheduled')).toHaveLength(0);
+
+    // session_settled 早于 prompt_result 到达
+    emitFrame({ type: 'session_settled' });
+    // 迟到的 prompt_result 不得再补发重复 error / turn.ended
+    emitFrame(promptResultOk(pid));
+    await pending;
+
+    const errs = events.filter((e) => e.type === 'error');
+    const ended = turnEnds(events);
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ transient: false, status: 429 });
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('★ auto_retry_start 硬配额遇到 abort_retry/abort 均失败时强制收口并销毁 transport，cancelEngineRetry 拒绝时如实上抛', async () => {
+    // 1. hard quota: abort_retry 返回 success:false 且 abort 也失败 → 立即以单次 error 收口并静默 dispose transport（即使 dispose 触发 onExit 也不得补发 omp-exit 错误）
+    const h1 = await makeAdapter();
+    const origReq1 = h1.transport.request.bind(h1.transport);
+    h1.transport.request = async (cmd, opts) => {
+      if (cmd.type === 'abort_retry') {
+        h1.transport.requests.push(cmd);
+        return { type: 'response', id: cmd.id, command: 'abort_retry', success: false, error: 'not retrying' };
+      }
+      if (cmd.type === 'abort') {
+        h1.transport.requests.push(cmd);
+        return { type: 'response', id: cmd.id, command: 'abort', success: false, error: 'abort denied' };
+      }
+      return origReq1(cmd, opts);
+    };
+    h1.transport.dispose = async () => {
+      h1.transport.disposed += 1;
+      h1.emitExit({ code: 1, signal: null, error: new Error('force killed') });
+    };
+    const pending1 = h1.adapter.prompt('quota-abort-both-fail');
+    await flush();
+    h1.emitFrame({ type: 'agent_start' });
+    h1.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await pending1;
+    await vi.waitFor(() => {
+      expect(h1.transport.disposed).toBeGreaterThanOrEqual(1);
+    });
+    expect(h1.transport.requests.filter((r) => r.type === 'abort_retry')).toHaveLength(1);
+    expect(h1.transport.requests.filter((r) => r.type === 'abort')).toHaveLength(1);
+    expect(h1.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(h1.events.some((e) => e.type === 'error' && e.code === 'omp-exit')).toBe(false);
+    expect(turnEnds(h1.events)).toHaveLength(1);
+    expect(turnEnds(h1.events)[0]).toMatchObject({ stopReason: 'error' });
+
+    // 2. cancelEngineRetry: abort_retry 返回 success:false 必须上抛拒绝
+    const h2 = await makeAdapter();
+    const origReq2 = h2.transport.request.bind(h2.transport);
+    h2.transport.request = async (cmd, opts) => {
+      if (cmd.type === 'abort_retry') {
+        h2.transport.requests.push(cmd);
+        return { type: 'response', id: cmd.id, command: 'abort_retry', success: false, error: 'rejected' };
+      }
+      return origReq2(cmd, opts);
+    };
+    const pending2 = h2.adapter.prompt('cancel-retry-reject');
+    await flush();
+    const pid2 = String(h2.transport.requests.find((r) => r.type === 'prompt')!.id);
+    h2.emitFrame({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 5_000, errorMessage: 'HTTP 429' });
+    await expect(h2.adapter.cancelEngineRetry()).rejects.toThrow(/abort_retry rejected/);
+    h2.emitFrame(promptResultOk(pid2));
+    await pending2;
+  });
+
+  it('★ P0-1/P0-2/P1-1: abortBlockedRetry 全失败静默强停、首次 abort_retry 成功后新 attempt 升级强停、旧回合迟到失败不误杀新回合', async () => {
+    // 1. P0-1: abortBlockedRetry 遇到 abort_retry/abort_and_restore_queue/abort 全部失败 → 不吞错，静默强停并结清 turn
+    const hStrict = await makeAdapter();
+    const origStrict = hStrict.transport.request.bind(hStrict.transport);
+    hStrict.transport.request = async (cmd, opts) => {
+      if (cmd.type === 'abort_retry' || cmd.type === 'abort_and_restore_queue' || cmd.type === 'abort') {
+        hStrict.transport.requests.push(cmd);
+        return { type: 'response', id: cmd.id, command: cmd.type, success: false, error: 'denied' };
+      }
+      return origStrict(cmd, opts);
+    };
+    hStrict.transport.dispose = async () => {
+      hStrict.transport.disposed += 1;
+      hStrict.emitExit({ code: 1, signal: null, error: new Error('killed') });
+    };
+    const pStrict = hStrict.adapter.prompt('strict-never');
+    await flush();
+    hStrict.emitFrame({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 5_000, errorMessage: 'HTTP 429' });
+    await hStrict.adapter.abortBlockedRetry(1);
+    await pStrict;
+    expect(hStrict.transport.disposed).toBe(1);
+    expect(hStrict.events.some((e) => e.type === 'error' && e.code === 'omp-exit')).toBe(false);
+    expect(turnEnds(hStrict.events)).toEqual([expect.objectContaining({ stopReason: 'error' })]);
+
+    // 2. P0-2: 硬配额首次 abort_retry 返回 success:true，随后引擎仍发 attempt=2 → 升级 abort；若仍发 attempt=3 → 静默强停
+    const hProg = await makeAdapter();
+    hProg.transport.dispose = async () => {
+      hProg.transport.disposed += 1;
+      hProg.emitExit({ code: 1, signal: null, error: new Error('killed') });
+    };
+    const pProg = hProg.adapter.prompt('quota-progress');
+    await flush();
+    hProg.emitFrame({ type: 'agent_start' });
+    hProg.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await flush();
+    expect(hProg.transport.requests.filter((r) => r.type === 'abort_retry')).toHaveLength(1);
+    // 同 attempt=1 重放仍去重
+    hProg.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await flush();
+    expect(hProg.transport.requests.filter((r) => r.type === 'abort')).toHaveLength(0);
+    // 更高级 attempt=2 到达 → 作废旧确认，直接升级 abort
+    hProg.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 2,
+      maxAttempts: 5,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await flush();
+    expect(hProg.transport.requests.filter((r) => r.type === 'abort_retry')).toHaveLength(1);
+    expect(hProg.transport.requests.filter((r) => r.type === 'abort')).toHaveLength(1);
+    // 升级 abort 后引擎仍发 attempt=3 → 不回退重发 abort_retry，直接静默强停
+    hProg.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 3,
+      maxAttempts: 5,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await pProg;
+    await vi.waitFor(() => expect(hProg.transport.disposed).toBe(1));
+    expect(hProg.transport.requests.filter((r) => r.type === 'abort_retry')).toHaveLength(1);
+    expect(hProg.events.filter((e) => e.type === 'error')).toHaveLength(1);
+    expect(turnEnds(hProg.events)).toEqual([expect.objectContaining({ stopReason: 'error' })]);
+
+    // 3. P1-1: 旧回合 1 的 abort_retry 延迟失败时若已进入新回合 2，绝不发 abort 也不 dispose 误杀新回合
+    const hStale = await makeAdapter();
+    let rejectOldAbortRetry!: (err: Error) => void;
+    const origStale = hStale.transport.request.bind(hStale.transport);
+    hStale.transport.request = async (cmd, opts) => {
+      if (cmd.type === 'abort_retry') {
+        hStale.transport.requests.push(cmd);
+        return new Promise((_res, rej) => {
+          rejectOldAbortRetry = rej;
+        });
+      }
+      return origStale(cmd, opts);
+    };
+    const p1 = hStale.adapter.prompt('turn-1');
+    await flush();
+    const pid1 = String(hStale.transport.requests.find((r) => r.type === 'prompt')!.id);
+    hStale.emitFrame({ type: 'agent_start' });
+    hStale.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await flush();
+    // 旧回合 1 先收尾，紧接着开启新回合 2
+    hStale.emitFrame({ type: 'prompt_result', id: pid1, status: 'aborted', sessionSettled: true });
+    await p1;
+    const p2 = hStale.adapter.prompt('turn-2');
+    await flush();
+    const pid2 = String(hStale.transport.requests.filter((r) => r.type === 'prompt').at(-1)!.id);
+    // 此时旧回合 1 的 abort_retry 迟到 reject：不得对新回合 2 发 abort 或 dispose
+    rejectOldAbortRetry(new Error('stale abort_retry failed'));
+    await flush();
+    expect(hStale.transport.requests.filter((r) => r.type === 'abort')).toHaveLength(0);
+    expect(hStale.transport.disposed).toBe(0);
+    hStale.emitFrame(promptResultOk(pid2));
+    await p2;
+
+    // 4. Round-5 P1: 同一活跃回合内 transport A 的 abort_retry 在途时 transport 被换代为 B，A 迟到失败绝不 dispose B
+    const hSwap = await makeAdapter();
+    let rejectOldTransportAbortRetry!: (err: Error) => void;
+    const origSwap = hSwap.transport.request.bind(hSwap.transport);
+    hSwap.transport.request = async (cmd, opts) => {
+      if (cmd.type === 'abort_retry') {
+        hSwap.transport.requests.push(cmd);
+        return new Promise((_res, rej) => {
+          rejectOldTransportAbortRetry = rej;
+        });
+      }
+      return origSwap(cmd, opts);
+    };
+    const pSwap = hSwap.adapter.prompt('same-turn-transport-swap');
+    await flush();
+    const pidSwap = String(hSwap.transport.requests.find((r) => r.type === 'prompt')!.id);
+    hSwap.emitFrame({ type: 'agent_start' });
+    hSwap.emitFrame({
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 5_000,
+      errorMessage: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐。',
+    });
+    await flush();
+    // 模拟审批档重启换代为新 transport B（保留同一活跃回合）
+    const newTransportRequests: Json[] = [];
+    let newTransportDisposed = 0;
+    const transportB: FakeTransport = {
+      ...hSwap.transport,
+      requests: newTransportRequests,
+      async request(cmd) {
+        newTransportRequests.push(cmd);
+        return { success: true, data: {} };
+      },
+      async dispose() {
+        newTransportDisposed += 1;
+      },
+    };
+    (hSwap.adapter as unknown as { transport: FakeTransport | undefined }).transport = transportB;
+    // 旧 transport A 的 abort_retry 迟到失败 → 必须识别为陈旧 transport，不得向 B 发 abort 也不得 dispose B
+    rejectOldTransportAbortRetry(new Error('old transport A abort_retry failed'));
+    await flush();
+    expect(newTransportRequests.filter((r) => r.type === 'abort')).toHaveLength(0);
+    expect(newTransportDisposed).toBe(0);
+    // 原回合在新 transport B 上仍保持活跃，正常收口
+    hSwap.emitFrame({ type: 'prompt_result', id: pidSwap, status: 'aborted', sessionSettled: true });
+    await pSwap;
   });
 });

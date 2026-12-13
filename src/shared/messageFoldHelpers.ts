@@ -780,13 +780,34 @@ export function foldTurnRetryEvent(
   const m = next[idx]!;
   if (m.kind !== 'error') return messages;
   if (event.type === 'turn.retry.scheduled') {
-    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempt, maxAttempts: event.maxAttempts, nextAt: event.nextAt, exhausted: false } };
+    next[idx] = {
+      ...m,
+      retry: {
+        ...m.retry,
+        attempt: event.attempt,
+        maxAttempts: event.maxAttempts,
+        nextAt: event.nextAt,
+        exhausted: false,
+        ...(event.reason !== undefined ? { reason: event.reason } : {}),
+        ...(event.canRetryNow !== undefined ? { canRetryNow: event.canRetryNow } : {}),
+      },
+    };
   } else if (event.type === 'turn.retry.started') {
-    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempt, nextAt: undefined, exhausted: false } };
+    next[idx] = {
+      ...m,
+      retry: {
+        ...m.retry,
+        attempt: event.attempt,
+        nextAt: undefined,
+        exhausted: false,
+        ...(event.reason !== undefined ? { reason: event.reason } : {}),
+        ...(event.canRetryNow !== undefined ? { canRetryNow: event.canRetryNow } : {}),
+      },
+    };
   } else if (event.type === 'turn.retry.exhausted') {
-    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempts, maxAttempts: m.retry?.maxAttempts ?? event.attempts, nextAt: undefined, exhausted: true } };
+    next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempts, maxAttempts: m.retry?.maxAttempts ?? event.attempts, nextAt: undefined, exhausted: true, canRetryNow: undefined } };
   } else if (event.type === 'turn.retry.cancelled') {
-    next[idx] = { ...m, retry: { ...m.retry, cancelled: true, nextAt: undefined } };
+    next[idx] = { ...m, retry: { ...m.retry, cancelled: true, nextAt: undefined, canRetryNow: undefined } };
   } else {
     const suffix = (ctx?.lang ?? 'zh') === 'zh' ? '（已自动恢复）' : ' (auto-recovered)';
     next[idx] = {

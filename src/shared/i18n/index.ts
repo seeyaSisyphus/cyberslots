@@ -3,6 +3,7 @@
  */
 import { changesEn, changesZh, type ChangesI18nKey } from './changes';
 import { composerSettingsEn, composerSettingsZh, type ComposerSettingsI18nKey } from './composer';
+import { errorRetryEn, errorRetryZh, type ErrorRetryI18nKey } from './errorRetry';
 import { railsMiscEn, railsMiscZh, type RailsMiscI18nKey } from './railsMisc';
 import { railsOnboardingEn, railsOnboardingZh, type RailsOnboardingI18nKey } from './railsOnboarding';
 import { railsScheduledEn, railsScheduledZh, type RailsScheduledI18nKey } from './railsScheduled';
@@ -19,6 +20,8 @@ export {
   changesZh,
   composerSettingsEn,
   composerSettingsZh,
+  errorRetryEn,
+  errorRetryZh,
   railsMiscEn,
   railsMiscZh,
   railsOnboardingEn,
@@ -43,6 +46,7 @@ export {
 export type {
   ChangesI18nKey,
   ComposerSettingsI18nKey,
+  ErrorRetryI18nKey,
   RailsMiscI18nKey,
   RailsOnboardingI18nKey,
   RailsScheduledI18nKey,
@@ -58,6 +62,7 @@ export type {
 export const sharedI18nZh = {
   ...changesZh,
   ...composerSettingsZh,
+  ...errorRetryZh,
   ...swarmZh,
   ...railsMiscZh,
   ...railsOnboardingZh,
@@ -75,6 +80,7 @@ export type SharedI18nKey = keyof typeof sharedI18nZh;
 export const sharedI18nEn: Record<SharedI18nKey, string> = {
   ...changesEn,
   ...composerSettingsEn,
+  ...errorRetryEn,
   ...swarmEn,
   ...railsMiscEn,
   ...railsOnboardingEn,

@@ -477,4 +477,58 @@ describe('OmpTurnLifecycle', () => {
       genMs: 900,
     });
   });
+
+  it('demotes upstream retryable:true to transient:false when prompt_result carries hard quota 429 message', async () => {
+    const { tl, events } = setup();
+    const pending = tl.beginPrompt('p-quota-429');
+    tl.onPromptResult({
+      type: 'prompt_result',
+      id: 'p-quota-429',
+      agentInvoked: true,
+      status: 'error',
+      sessionSettled: true,
+      error: {
+        message: '429 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。(2056) (type=rate_limit_error)',
+        code: 'rate_limit_error',
+        httpStatus: 429,
+        retryable: true,
+      },
+    });
+    await tl.waitPromptSettled(pending);
+    const err = events.filter((e) => e.type === 'error').at(-1);
+    expect(err).toMatchObject({
+      type: 'error',
+      source: 'provider',
+      code: 'rate_limit_error',
+      status: 429,
+      transient: false,
+    });
+  });
+
+  it('preserves transient:true for ordinary 429 rate-limit errors in prompt_result', async () => {
+    const { tl, events } = setup();
+    const pending = tl.beginPrompt('p-rl-429');
+    tl.onPromptResult({
+      type: 'prompt_result',
+      id: 'p-rl-429',
+      agentInvoked: true,
+      status: 'error',
+      sessionSettled: true,
+      error: {
+        message: 'HTTP 429 Too Many Requests, please retry after 30s',
+        code: 'rate_limit_error',
+        httpStatus: 429,
+        retryable: true,
+      },
+    });
+    await tl.waitPromptSettled(pending);
+    const err = events.filter((e) => e.type === 'error').at(-1);
+    expect(err).toMatchObject({
+      type: 'error',
+      source: 'provider',
+      code: 'rate_limit_error',
+      status: 429,
+      transient: true,
+    });
+  });
 });

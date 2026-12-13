@@ -85,6 +85,7 @@ import type {
 } from '@shared/ipc';
 import { type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
+  asRateLimitPolicyAware,
   asSteerable,
   asSteerBoundaryNotifying,
   type FacetedEngineAdapter,
@@ -1192,6 +1193,11 @@ export class SessionManager implements SessionPort {
   /** 渲染层「取消自动重试」按钮：waiting 只清定时器；running 顺带中断当前重试回合。 */
   cancelAutoRetry(sessionId: string): void {
     this.eventRouter.cancelAutoRetry(sessionId);
+  }
+
+  /** 渲染层「立即重试」按钮：waiting 期跳过剩余冷却并立即触发下一次重试。 */
+  retryAutoRetryNow(sessionId: string): boolean {
+    return this.eventRouter.retryAutoRetryNow(sessionId);
   }
 
   /** 只读查询：该会话现存的链实例（未起过链/已结清并删表 → undefined），**不创建**。 */
@@ -2908,6 +2914,7 @@ export class SessionManager implements SessionPort {
       asSteerBoundaryNotifying(injected)?.setSteerBoundaryListener(() => {
         if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) this.turnOrdering.noteSteerBoundary(meta.id);
       });
+      asRateLimitPolicyAware(injected)?.setRateLimitPolicyGetter(() => this.settings.get().errorRetry.rateLimitPolicy ?? 'delay');
       return injected;
     }
     const settings = this.settings.get();
@@ -2954,6 +2961,7 @@ export class SessionManager implements SessionPort {
         this.turnOrdering.noteSteerBoundary(meta.id);
       }
     });
+    asRateLimitPolicyAware(adapter)?.setRateLimitPolicyGetter(() => this.settings.get().errorRetry.rateLimitPolicy ?? 'delay');
     if (
       effectiveResumeSessionId &&
       !quietResumeFallback &&

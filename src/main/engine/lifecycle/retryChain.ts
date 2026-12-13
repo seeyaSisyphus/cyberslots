@@ -35,6 +35,8 @@ export interface RetryRecord {
   retryText?: string;
   retryDisplayText?: string;
   baseDelayMs?: number;
+  /** 本轮上游显式要求的最小等待（Retry-After）：直设冷却下限，不乘指数退避、不向下抖动。 */
+  explicitDelayMs?: number;
   /** 下一次 fire 的墙钟时刻（仅 waiting 有意义）。 */
   nextAt?: number;
   activeTurnId?: number;
@@ -42,6 +44,8 @@ export interface RetryRecord {
   timer?: unknown;
   /** 起链快照：原失败回合是否属无人值守 Cron（重放期间保持不变，防止借 retry 绕过合规禁令）。 */
   unattendedAuto?: boolean;
+  /** 重试起因分类（区分普通瞬时错误与 429 限流冷却）。 */
+  reason?: 'rate-limit' | 'transient';
 }
 
 export interface RetryChainConfig {
@@ -58,7 +62,9 @@ export interface RetryStartInput {
   retryText?: string;
   retryDisplayText?: string;
   baseDelayMs?: number;
+  explicitDelayMs?: number;
   unattendedAuto?: boolean;
+  reason?: 'rate-limit' | 'transient';
   config: RetryChainConfig;
 }
 
@@ -69,6 +75,8 @@ export interface RetryFailInput {
   retryDisplayText?: string;
   retryMaxAttempts?: number;
   retryDelayMs?: number;
+  explicitDelayMs?: number;
+  reason?: 'rate-limit' | 'transient';
   config: RetryChainConfig;
 }
 
@@ -108,7 +116,9 @@ export class RetryChain {
       ...(input.retryText === undefined ? {} : { retryText: input.retryText }),
       ...(input.retryDisplayText === undefined ? {} : { retryDisplayText: input.retryDisplayText }),
       ...(input.baseDelayMs === undefined ? {} : { baseDelayMs: input.baseDelayMs }),
+      ...(input.explicitDelayMs === undefined ? {} : { explicitDelayMs: input.explicitDelayMs }),
       ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
     };
     this.record = record;
     this.schedule(record, input.config, 'start');
@@ -140,6 +150,8 @@ export class RetryChain {
     if (input.retryDisplayText !== undefined) record.retryDisplayText = input.retryDisplayText;
     // 新失败自带基准延迟则更新；否则沿用本链基准（不退回全局 5s）。
     if (input.retryDelayMs !== undefined) record.baseDelayMs = input.retryDelayMs;
+    record.explicitDelayMs = input.explicitDelayMs;
+    if (input.reason !== undefined) record.reason = input.reason;
     this.clearTimer(record);
     this.schedule(record, input.config, 'fail');
     return 'scheduled';
@@ -200,13 +212,22 @@ export class RetryChain {
   }
 
   private schedule(record: RetryRecord, config: RetryChainConfig, cause: 'start' | 'fail'): void {
-    const baseDelayMs = record.baseDelayMs ?? config.initialDelayMs;
-    const delayMs = retryDelayMs(
-      record.attempt,
-      baseDelayMs,
-      Math.max(config.maxDelayMs, baseDelayMs),
-      config.jitterRatio,
-    );
+    let delayMs: number;
+    if (record.explicitDelayMs !== undefined) {
+      // 上游显式给出的 Retry-After 只做轻微正向防惊群抖动，绝不向下穿破下限、绝不叠加 2^n 放大。
+      const floorMs = Math.max(1_000, Math.round(record.explicitDelayMs));
+      const upJitter = Math.min(0.1, Math.max(0, Number.isFinite(config.jitterRatio) ? config.jitterRatio : 0.1));
+      delayMs = Math.round(floorMs * (1 + Math.random() * upJitter));
+      record.explicitDelayMs = undefined;
+    } else {
+      const baseDelayMs = record.baseDelayMs ?? config.initialDelayMs;
+      delayMs = retryDelayMs(
+        record.attempt,
+        baseDelayMs,
+        Math.max(config.maxDelayMs, baseDelayMs),
+        config.jitterRatio,
+      );
+    }
     const nextAt = this.hooks.now() + delayMs;
     const epoch = ++this.timerEpoch;
     record.nextAt = nextAt;

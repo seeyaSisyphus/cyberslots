@@ -294,12 +294,17 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       break;
     case 'turn.retry.scheduled':
     case 'turn.retry.started':
+      if (!meta) break;
+      remote.pushRuntime(meta);
+      remote.markUpdated(env.sessionId);
+      break;
     case 'turn.retry.exhausted':
     case 'turn.retry.recovered':
     case 'turn.retry.cancelled':
       if (!meta) break;
       remote.pushRuntime(meta);
       remote.markUpdated(env.sessionId);
+      if (isRemoteVisible(meta)) remote.push('session.invalidate', { sessionId: env.sessionId });
       break;
     case 'permission.request': {
       // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界并收尾当前思考段。

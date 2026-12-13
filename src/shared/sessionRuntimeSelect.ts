@@ -242,11 +242,17 @@ export function selectRuntimeView(
 
   const retryProjection: SessionRuntimeView['retry'] = fold.retry
     ? {
+        ...(fold.retry.turnId !== undefined ? { turnId: fold.retry.turnId } : {}),
         attempt: fold.retry.attempt,
         maxAttempts: fold.retry.maxAttempts,
         phase: fold.retry.phase,
         ...(fold.retry.message !== undefined ? { message: fold.retry.message } : {}),
         ...(fold.retry.nextAt !== undefined ? { nextAt: fold.retry.nextAt } : {}),
+        ...(fold.retry.phase === 'waiting' && fold.retry.nextAt !== undefined
+          ? { remainingMs: Math.max(0, fold.retry.nextAt - now) }
+          : {}),
+        ...(fold.retry.reason !== undefined ? { reason: fold.retry.reason } : {}),
+        ...(fold.retry.canRetryNow !== undefined ? { canRetryNow: fold.retry.canRetryNow } : {}),
       }
     : undefined;
 

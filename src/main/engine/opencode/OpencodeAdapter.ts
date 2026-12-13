@@ -79,6 +79,7 @@ import type {
   EngineAdapter,
   Forkable,
   InFlightUsageSnapshot,
+  BlockedRetryAbortable,
   NativeInjectable,
   PermissionAnswerOutcome,
   SteerCancellable,
@@ -218,6 +219,7 @@ export { DEFAULT_OPENCODE_FALLBACK_PROFILE };
 export class OpencodeAdapter
   implements
     EngineAdapter,
+    BlockedRetryAbortable,
     Forkable,
     Compactable,
     CommandCatalogAware,
@@ -956,7 +958,11 @@ export class OpencodeAdapter
   }
 
   async cancel(): Promise<void> {
-    if (!this.sessionID) return;
+    await this.cancelAndVerifyInterrupt();
+  }
+
+  private async cancelAndVerifyInterrupt(): Promise<boolean> {
+    if (!this.sessionID) return false;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
     // pendingPermissions 只含权限请求（表单卡在 questions 台账）；其 reply 由 answerPermission
     // 内部 fire-and-forget（`void this.api(...).catch`），此处只需同步定格/清账，不阻塞后续 interrupt。
@@ -989,13 +995,53 @@ export class OpencodeAdapter
     // 永不触发，「停止无效」的兜底被关掉、回合可无限挂。
     this.turnWatchdog.resume();
     await this.steers.withdrawPendingOnAbort(1_500);
-    await this.sendInterrupt();
+    return this.sendInterrupt();
   }
 
   /** 裸中断：`POST /api/session/{id}/interrupt`（v2；v1 是 `/abort`）。 */
-  private async sendInterrupt(): Promise<void> {
-    if (!this.sessionID) return;
-    await this.api(ocV2SessionRoute(this.sessionID, 'interrupt'), { method: 'POST' });
+  private async sendInterrupt(): Promise<boolean> {
+    if (!this.sessionID) return false;
+    const res = await this.api(ocV2SessionRoute(this.sessionID, 'interrupt'), { method: 'POST' });
+    return res.ok;
+  }
+
+  /**
+   * 集中总闸阻断重试的严格强停 facet：不得落回不发取消、不结清 turn 的通用 dispose()。
+   * 优先调严格 `cancelAndVerifyInterrupt()`（校验 `POST /interrupt` 返回 `res.ok === true`），
+   * 非 2xx / 异常或 escalate=true 时按回合代际复核，先以 error 结清本地回合（阻断 handleHostExit
+   * 二次发 server-exited 错误）再停共享 server。
+   */
+  async abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void> {
+    const isTargetTurnActive = (): boolean => !this.disposed && this.turnActive && this.turnId === turnId;
+    if (!isTargetTurnActive()) return;
+    if (opts?.escalate) {
+      this.forceStopBlockedTurn(turnId);
+      return;
+    }
+    try {
+      const ok = await this.cancelAndVerifyInterrupt();
+      if (ok) return;
+      log.warn('engine.opencode', 'abortBlockedRetry: interrupt returned non-ok; force-stopping opencode host', {
+        sessionId: this.sessionID,
+        turnId,
+      });
+    } catch (err) {
+      log.warn('engine.opencode', 'abortBlockedRetry: cancel/interrupt failed; force-stopping opencode host', {
+        sessionId: this.sessionID,
+        turnId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!isTargetTurnActive()) return;
+    this.forceStopBlockedTurn(turnId);
+  }
+
+  private forceStopBlockedTurn(turnId: number): void {
+    if (this.disposed || !this.turnActive || this.turnId !== turnId) return;
+    this.engineRetry.clear();
+    // 先结清本地回合（turnActive=false），避免后续 host.stop() → handleHostExit() 补发第二条 server-exited 错误。
+    this.settleCurrentTurn('error', undefined, false);
+    this.host.stop();
   }
 
   async setModel(modelId: string): Promise<void> {
