@@ -141,7 +141,7 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 
 错误卡组件（`src/renderer/src/components/MessageItem.tsx`）全面升级重试态交互展示与操作入口：
 
-### 5.1 三态清晰呈现
+### 5.1 各态清晰呈现
 
 1. **退避等待态（`waiting`）**：
    - 文案：`↻ 自动重试 N/M · Xs`（每秒实时倒计时）；限流冷却时改为 `↻ 限流冷却中 N/M · Xs 后重试`；
