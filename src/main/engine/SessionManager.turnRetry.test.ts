@@ -669,10 +669,7 @@ describe('SessionManager 429 限流 / 硬配额 / 立即重试', () => {
     sessionManagerSeam(sm).sessions.set(
       's-eng',
       createTestLiveSession(meta, {
-        adapter: {
-          ...makeFakeEngineAdapter(),
-          cancelEngineRetry,
-        } as never,
+        adapter: makeFakeEngineAdapter({ cancelEngineRetry }),
       }),
     );
     const events: EngineEvent[] = [];
@@ -747,12 +744,7 @@ describe('SessionManager 429 限流 / 硬配额 / 立即重试', () => {
     sessionManagerSeam(sm).sessions.set(
       's-esc',
       createTestLiveSession(meta, {
-        adapter: {
-          ...makeFakeEngineAdapter(),
-          cancelEngineRetry,
-          cancel,
-          dispose,
-        } as never,
+        adapter: makeFakeEngineAdapter({ cancelEngineRetry, cancel, dispose }),
       }),
     );
     const events: EngineEvent[] = [];
@@ -807,10 +799,7 @@ describe('SessionManager 429 限流 / 硬配额 / 立即重试', () => {
     sessionManagerSeam(sm).sessions.set(
       's-strict',
       createTestLiveSession(meta, {
-        adapter: {
-          ...makeFakeEngineAdapter(),
-          abortBlockedRetry,
-        } as never,
+        adapter: makeFakeEngineAdapter({ abortBlockedRetry }),
       }),
     );
     const events: EngineEvent[] = [];
@@ -895,10 +884,7 @@ describe('SessionManager 429 限流 / 硬配额 / 立即重试', () => {
     sessionManagerSeam(sm).sessions.set(
       's-opencode',
       createTestLiveSession(meta, {
-        adapter: {
-          ...makeFakeEngineAdapter(),
-          cancel: cancelSpy,
-        } as never,
+        adapter: makeFakeEngineAdapter({ cancel: cancelSpy }),
       }),
     );
 

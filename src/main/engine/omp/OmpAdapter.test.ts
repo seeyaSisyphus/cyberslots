@@ -2246,7 +2246,7 @@ describe('OmpAdapter 引导中遇主动停止与看门狗隔离', () => {
         newTransportDisposed += 1;
       },
     };
-    (hSwap.adapter as unknown as { transport: FakeTransport | undefined }).transport = transportB;
+    Reflect.set(hSwap.adapter, 'transport', transportB);
     // 旧 transport A 的 abort_retry 迟到失败 → 必须识别为陈旧 transport，不得向 B 发 abort 也不得 dispose B
     rejectOldTransportAbortRetry(new Error('old transport A abort_retry failed'));
     await flush();

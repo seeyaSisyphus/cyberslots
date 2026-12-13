@@ -4550,10 +4550,10 @@ describe('ClaudeAdapter 进程退出终态 / reset 接续 / 超时后 result 进
     await tFresh1.promise;
     const tFresh2 = await hStaleEntry.startTurn('turn-2');
     const sysRouterHost = (
-      hStaleEntry.adapter as unknown as {
-        systemRouter: { host: { abortBlockedRetry?: (turnId: number, opts?: { escalate?: boolean }) => Promise<void> } };
+      Reflect.get(hStaleEntry.adapter, 'systemRouter') as {
+        host: { abortBlockedRetry?: (turnId: number, opts?: { escalate?: boolean }) => Promise<void> };
       }
-    ).systemRouter.host;
+    ).host;
     // 当前活跃回合是 turnId=2；以过期 turnId=1 直接调用非 escalate 入口不得触发 cancel()
     await sysRouterHost.abortBlockedRetry?.(1);
     expect(cancelEntrySpy).not.toHaveBeenCalled();
