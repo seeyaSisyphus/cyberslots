@@ -87,7 +87,7 @@ describe('resolveTaskCardAvatarPresentation（方案 A1）', () => {
     }
   });
 
-  it('原生子代理卡或等待卡（wait=true）保持原样：done 仍走 subagent-done-avatar、failed 仍走 bg-err/10 text-err', () => {
+  it('原生子代理卡或等待卡（wait=true）：done 收为纯净中性（bg-bg-hover text-ink，不染绿）、failed 仍走 bg-err/10 text-err', () => {
     expect(
       resolveTaskCardAvatarPresentation({
         active: true,
@@ -104,7 +104,7 @@ describe('resolveTaskCardAvatarPresentation（方案 A1）', () => {
         wait: false,
         xagentEngine: undefined,
       }),
-    ).toEqual({ slotClass: 'subagent-done-avatar' });
+    ).toEqual({ slotClass: 'bg-bg-hover text-ink' });
 
     expect(
       resolveTaskCardAvatarPresentation({
@@ -113,7 +113,7 @@ describe('resolveTaskCardAvatarPresentation（方案 A1）', () => {
         wait: true,
         xagentEngine: 'claude',
       }),
-    ).toEqual({ slotClass: 'subagent-done-avatar' });
+    ).toEqual({ slotClass: 'bg-bg-hover text-ink' });
 
     expect(
       resolveTaskCardAvatarPresentation({

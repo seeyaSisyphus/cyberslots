@@ -59,5 +59,14 @@ describe('resolveXAgentCardEngine', () => {
         xagentEngine: 'claude',
       }),
     ).toEqual({ slotClass: 'xagent-done-avatar' });
+
+    expect(
+      resolveTaskCardAvatarPresentation({
+        active: false,
+        terminalBadge: 'done',
+        wait: false,
+        xagentEngine: undefined,
+      }),
+    ).toEqual({ slotClass: 'bg-bg-hover text-ink' });
   });
 });

@@ -224,11 +224,15 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
   const iconCircle = (host: HTMLElement): HTMLElement | null =>
     host.querySelector('span[aria-hidden].rounded-full') as HTMLElement | null;
 
-  it('真完成态：左侧 Bot 圆片淡鼠尾草绿底图标，右侧显示淡绿对号「已完成」', async () => {
+  it('真完成态：左侧 Bot 圆片纯净中性（bg-bg-hover + text-ink，不变绿），右侧显示淡绿对号「已完成」', async () => {
     const host = await render(taskMsg(undefined, '审计任务', { model: 'deepseek-flash' }, undefined, { status: 'completed' }));
     expect(host.querySelector('.engine-orbit-ring')).toBeNull();
     const circle = iconCircle(host);
-    expect(circle?.className).toContain('subagent-done-avatar');
+    expect(circle?.classList.contains('bg-bg-hover')).toBe(true);
+    expect(circle?.classList.contains('text-ink')).toBe(true);
+    expect(circle?.classList.contains('text-ink-faint')).toBe(false);
+    expect(circle?.classList.contains('subagent-done-avatar')).toBe(false);
+    expect(circle?.className).not.toContain('ring-');
     const badge = host.querySelector('[data-badge="subagent-terminal"]');
     expect(badge?.getAttribute('data-badge-kind')).toBe('done');
     expect(badge?.className).toContain('subagent-done-text');
@@ -253,8 +257,10 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
     expect(failedBadge?.textContent).toBe('Failed');
 
     const canceled = await render(taskMsg(undefined, '取消任务', undefined, undefined, { status: 'canceled' }));
-    expect(iconCircle(canceled)?.className).toContain('bg-bg-hover');
-    expect(iconCircle(canceled)?.className).not.toContain('subagent-done-avatar');
+    expect(iconCircle(canceled)?.classList.contains('bg-bg-hover')).toBe(true);
+    expect(iconCircle(canceled)?.classList.contains('text-ink-faint')).toBe(true);
+    expect(iconCircle(canceled)?.classList.contains('text-ink')).toBe(false);
+    expect(iconCircle(canceled)?.classList.contains('subagent-done-avatar')).toBe(false);
     const canceledBadge = canceled.querySelector('[data-badge="subagent-terminal"]');
     expect(canceledBadge?.getAttribute('data-badge-kind')).toBe('canceled');
     expect(canceledBadge?.textContent).toBe('Canceled');
@@ -262,7 +268,9 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
 
   it('诚实性边界：bgFallbackSettled / detached / receipt / proposed 绝不亮绿标', async () => {
     const fallback = await render(taskMsg(undefined, '兜底任务', undefined, { bgFallbackSettled: true }, { status: 'completed' }));
-    expect(iconCircle(fallback)?.className).not.toContain('subagent-done-avatar');
+    expect(iconCircle(fallback)?.classList.contains('text-ink-faint')).toBe(true);
+    expect(iconCircle(fallback)?.classList.contains('text-ink')).toBe(false);
+    expect(iconCircle(fallback)?.classList.contains('subagent-done-avatar')).toBe(false);
     expect(fallback.querySelector('[data-badge="subagent-terminal"]')?.getAttribute('data-badge-kind')).toBe('unknown');
     expect(fallback.textContent).not.toContain('已完成');
 
@@ -272,8 +280,10 @@ describe('桌面端任务卡完成态视觉区分与诚实性边界（契约 29�
       [{}, 'proposed'],
     ] as const) {
       const host = await render(taskMsg(undefined, '边界任务', undefined, { ...extra }, { status }));
-      expect(iconCircle(host)?.className).toContain('bg-bg-hover');
-      expect(iconCircle(host)?.className).not.toContain('subagent-done-avatar');
+      expect(iconCircle(host)?.classList.contains('bg-bg-hover')).toBe(true);
+      expect(iconCircle(host)?.classList.contains('text-ink-faint')).toBe(true);
+      expect(iconCircle(host)?.classList.contains('text-ink')).toBe(false);
+      expect(iconCircle(host)?.classList.contains('subagent-done-avatar')).toBe(false);
       expect(host.querySelector('[data-badge="subagent-terminal"]')).toBeNull();
       expect(host.textContent).not.toContain('已完成');
       expect(host.textContent).not.toContain('Done');
@@ -458,18 +468,28 @@ describe('桌面端跨引擎子代理卡（xagent · 方案 A1）', () => {
     }
   });
 
-  it('未知引擎短名回落 Bot + 文字徽标；bgWait 等待卡保持沙漏；原生 task 即使同短名也不变', async () => {
+  it('未知引擎短名回落 Bot + 文字徽标；bgWait 等待卡保持沙漏（完成态同为纯净中性）；原生 task 即使同短名也不变', async () => {
     const unknown = await render(xagentMsg('Some New Engine', 'completed'));
     expect(unknown.querySelector('.lucide-bot')).toBeTruthy();
-    expect(iconCircle(unknown)?.className).toContain('subagent-done-avatar');
+    expect(iconCircle(unknown)?.classList.contains('bg-bg-hover')).toBe(true);
+    expect(iconCircle(unknown)?.classList.contains('text-ink')).toBe(true);
+    expect(iconCircle(unknown)?.classList.contains('subagent-done-avatar')).toBe(false);
     expect(unknown.textContent).toContain('◇ Some New Engine');
 
     const waiting = await render(xagentMsg('Claude Code', 'in_progress', { bgWait: true }));
     expect(waiting.querySelector('.lucide-hourglass')).toBeTruthy();
 
+    const waitingDone = await render(xagentMsg('Claude Code', 'completed', { bgWait: true }));
+    expect(waitingDone.querySelector('.lucide-hourglass')).toBeTruthy();
+    expect(iconCircle(waitingDone)?.classList.contains('bg-bg-hover')).toBe(true);
+    expect(iconCircle(waitingDone)?.classList.contains('text-ink')).toBe(true);
+    expect(iconCircle(waitingDone)?.classList.contains('subagent-done-avatar')).toBe(false);
+
     const nativeSameLabel = await render(taskMsg('Claude Code', '原生任务', undefined, undefined, { status: 'completed' }));
     expect(nativeSameLabel.querySelector('.lucide-bot')).toBeTruthy();
-    expect(iconCircle(nativeSameLabel)?.className).toContain('subagent-done-avatar');
+    expect(iconCircle(nativeSameLabel)?.classList.contains('bg-bg-hover')).toBe(true);
+    expect(iconCircle(nativeSameLabel)?.classList.contains('text-ink')).toBe(true);
+    expect(iconCircle(nativeSameLabel)?.classList.contains('subagent-done-avatar')).toBe(false);
     expect(nativeSameLabel.textContent).toContain('◇ Claude Code');
   });
 });

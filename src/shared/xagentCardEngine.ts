@@ -30,7 +30,9 @@ export interface TaskCardAvatarPresentation {
 }
 
 const NATIVE_AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
-  done: 'subagent-done-avatar',
+  // 完成语义只由卡头右端 ✓ 已完成 / Done 承载；左圆片收为纯净中性（bg-bg-hover + text-ink），
+  // 与 xagent .xagent-done-avatar 同色阶，避免左右双绿抢戏，同时与取消/兜底的 text-ink-faint 拉开层次。
+  done: 'bg-bg-hover text-ink',
   failed: 'bg-err/10 text-err',
   canceled: 'bg-bg-hover text-ink-faint',
   unknown: 'bg-bg-hover text-ink-faint',
@@ -59,7 +61,8 @@ export function resolveXAgentCardEngine(
 
 /**
  * 推导 TaskCard 左侧 24px 圆片与内部引擎字形的状态类（双端唯一真源）。
- * - 原生子代理与等待卡沿用既有 `subagent-done-avatar` / `bg-err/10 text-err` 体系；
+ * - 原生子代理与等待卡：运行态金环 + 星轨，真完成走纯净中性 `bg-bg-hover text-ink`（不染绿），
+ *   failed 走 `bg-err/10 text-err`，其余走 `bg-bg-hover text-ink-faint`；
  * - XAgent 引擎字形走方案 A1 中性圆片 + 轻环体系，避免彩色引擎标与绿/红底撞色。
  */
 export function resolveTaskCardAvatarPresentation(input: {

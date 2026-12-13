@@ -1297,7 +1297,7 @@ describe('手机端子代理卡展开底部 padding 留白（消除紧挨底边�
  *    `brand-sparkle`，几何见 `AgentOrbitRing.test.tsx`），标题行**绝不**再堆
  *    `Delegating` / `Done` / 免审批（`autoApproved`）这类冗余标签 —— 那会白吃掉
  *    50~60px 标题宽度；
- *  · 完成态静默收敛为静态中性浅底（`bg-bg-hover text-ink-faint`），只有异常才显式标红。
+ *  · 完成态静默收敛为纯净中性圆片（`bg-bg-hover text-ink`），完成语义只由右端 ✓ Done 承载，只有异常才显式标红。
  */
 describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', () => {
   /** 卡头左侧图标圆片（24px，`aria-hidden`）。 */
@@ -1314,13 +1314,17 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
     }
   });
 
-  it('★ 完成态：星轨静默收敛、圆片转淡鼠尾草绿（subagent-done-avatar）且右上角显淡绿对号「已完成 / Done」', async () => {
+  it('★ 完成态：星轨静默收敛、圆片转纯净中性（bg-bg-hover text-ink，不变绿）且右上角显淡绿对号「已完成 / Done」', async () => {
     useI18nStore.setState({ locale: 'en' });
     const el = await render({ ...BASE, status: 'completed' });
     expect(el.querySelector('.engine-orbit-ring'), '完成态不得残留星轨').toBeNull();
     const circle = iconCircle(el);
     expect(circle, '圆片必须在（几何不塌）').toBeTruthy();
-    expect(circle!.className, '完成态 = 淡绿圆片').toContain('subagent-done-avatar');
+    expect(circle!.classList.contains('bg-bg-hover'), '完成态 = 纯净中性圆片底').toBe(true);
+    expect(circle!.classList.contains('text-ink'), '完成态 = 主墨色图标').toBe(true);
+    expect(circle!.classList.contains('text-ink-faint'), '完成态不得退灰').toBe(false);
+    expect(circle!.classList.contains('subagent-done-avatar'), '完成态左圆片不得再染绿').toBe(false);
+    expect(circle!.className, '完成态不得加描边环').not.toContain('ring-');
     expect(circle!.className, '完成态不得标红').not.toContain('bg-err/10');
     const badge = el.querySelector('[data-badge="subagent-terminal"]');
     expect(badge?.getAttribute('data-badge-kind')).toBe('done');
@@ -1338,10 +1342,12 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
     useI18nStore.setState({ locale: 'en' });
   });
 
-  it('★ 诚实性边界：bgFallbackSettled / detached / receipt / proposed 绝不亮绿标', async () => {
+  it('★ 诚实性边界：bgFallbackSettled / detached / receipt / proposed 绝不亮绿标，且与真完成 text-ink 拉开灰阶', async () => {
     const fallback = await render({ ...BASE, status: 'completed', task: { bgFallbackSettled: true } });
-    expect(iconCircle(fallback)!.className).toContain('bg-bg-hover');
-    expect(iconCircle(fallback)!.className).not.toContain('subagent-done-avatar');
+    expect(iconCircle(fallback)!.classList.contains('bg-bg-hover')).toBe(true);
+    expect(iconCircle(fallback)!.classList.contains('text-ink-faint')).toBe(true);
+    expect(iconCircle(fallback)!.classList.contains('text-ink')).toBe(false);
+    expect(iconCircle(fallback)!.classList.contains('subagent-done-avatar')).toBe(false);
     expect(fallback.querySelector('[data-badge="subagent-terminal"]')?.getAttribute('data-badge-kind')).toBe('unknown');
     expect(fallback.textContent).not.toContain('Done');
 
@@ -1355,8 +1361,10 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
       document.body.appendChild(host);
       root = createRoot(host);
       const edge = await render({ ...BASE, status, task: taskExtra });
-      expect(iconCircle(edge)!.className).toContain('bg-bg-hover');
-      expect(iconCircle(edge)!.className).not.toContain('subagent-done-avatar');
+      expect(iconCircle(edge)!.classList.contains('bg-bg-hover')).toBe(true);
+      expect(iconCircle(edge)!.classList.contains('text-ink-faint')).toBe(true);
+      expect(iconCircle(edge)!.classList.contains('text-ink')).toBe(false);
+      expect(iconCircle(edge)!.classList.contains('subagent-done-avatar')).toBe(false);
       expect(edge.querySelector('[data-badge="subagent-terminal"]')).toBeNull();
       expect(edge.textContent).not.toContain('Done');
     }

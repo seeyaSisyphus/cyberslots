@@ -1121,7 +1121,7 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 ### 31.3 真完成态双端视觉（左圆片浅绿底绿图标 + 右上角绿色对号）
 
 - **单一真源**（`src/shared/taskCardViewModel.ts`）—— 新增 `TaskCardTerminalBadge = 'done' | 'failed' | 'canceled' | 'unknown' | 'none'` 与 `resolveTerminalBadge`：`bgFallbackSettled → 'unknown'`；`active → 'none'`；`failed` / `canceled` 各归其位；**只有** `!active && status === 'completed' && !receipt && bgTracking !== 'detached'` 才判 `'done'`；其余（含 `proposed`）一律 `'none'`。
-- **左侧 24px 圆片** —— 桌面 `AVATAR_SLOT_CLASS` / 手机 `TASK_AVATAR_SLOT_CLASS` 同表：`done` 为 **专用柔绿** `subagent-done-avatar`（`--subagent-done` 8% 微淡圆片底 + 低饱和鼠尾草绿前景，与运行中金底 `ring-accent/35 bg-accent/10` + `AgentOrbitRing`、失败 `bg-err/10 text-err`、取消 / 未知 `bg-bg-hover text-ink-faint` 形成四档对称）。首版曾直接复用全局 `--ok`（高饱和亮绿），2026-12-01 同批收口为柔绿，详见 §31.8。
+- **左侧 24px 圆片** —— 桌面 `AVATAR_SLOT_CLASS` / 手机 `TASK_AVATAR_SLOT_CLASS` 同表：`done` 为 **专用柔绿** `subagent-done-avatar`（`--subagent-done` 8% 微淡圆片底 + 低饱和鼠尾草绿前景，与运行中金底 `ring-accent/35 bg-accent/10` + `AgentOrbitRing`、失败 `bg-err/10 text-err`、取消 / 未知 `bg-bg-hover text-ink-faint` 形成四档对称）。首版曾直接复用全局 `--ok`（高饱和亮绿），2026-12-01 同批收口为柔绿，详见 §31.8；2026-12-13 起原生子代理与等待卡的完成态改走纯净中性 `bg-bg-hover text-ink`，`.subagent-done-avatar` 只留给大窗状态胶囊，详见 §35。
 - **右上角状态位（`⤢` 左侧、与 `Failed` / `Canceled` / `状态未知` 互斥）** —— 新增 `[data-badge="subagent-terminal"]`：`done` 渲染 `<CircleCheck />` + `t('workflowDone')`（`已完成` / `Done`，与 `WorkflowCard` 同词同源），`unknown` 沿用 `subagentMemberUnknown`，`failed` / `canceled` 沿用红 / 灰文本；运行期该槽位不占位，标题宽度零损失。
 - **诚实性边界（绝不误报绿标）** —— 重启后兜底（`bgFallbackSettled`）、无终态通道（`bgTracking === 'detached'`）、派发回执（`receipt`）、`proposed` 与非终态一律不亮绿勾，只给灰底或「状态未知」。
 
@@ -1154,8 +1154,8 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 用户实拍桌面暗色截图反馈「**已完成 subagent 那个绿色太绿了，淡一些优雅一些，双端改**」。判据为**视觉收口（非功能新增、非 bug）**：上一版完成态直接复用全局语义绿 `--ok` —— 移动浅色 `#16a34a` 是高饱和 Tailwind green-600，桌面暗色 `#66a06b` 在 `bg-ok/10` 淡底上依然偏艳，一屏多张已完成卡时抢视线；功能行为（真完成态才亮绿标、兜底 / 回执绝不亮标）完全不变，只动色。
 
 - **双端样式入口**（`src/renderer/src/styles/index.css` / `mobile/src/styles/index.css`）—— 新增专用 token `--subagent-done`（桌面浅色 `#65997b` / 暗色 `#638a66`；手机浅色 `#629c7a` / 暗色 `#638a66`，低饱和鼠尾草绿）与两个原子类：`.subagent-done-avatar`（`color-mix(in srgb, var(--subagent-done) 8%, transparent)` 微淡圆片底 + 同色前景）、`.subagent-done-text`（同色前景）。**全局 `--ok` 一字未动**：会话状态点、连通性、diff 增行等既有成功语义照旧。
-- **挂载点（四处一处不漏）** —— 桌面 `TaskCard.tsx` 的 `AVATAR_SLOT_CLASS.done` / `TERMINAL_TEXT_CLASS.done`、桌面大窗标题徽标 `stream/AgentStateBadge.tsx` 的 `done` 分支、手机 `TurnParts.tsx` 的 `TASK_AVATAR_SLOT_CLASS.done` / `TASK_TERMINAL_TEXT_CLASS.done`。四档语义与互斥性不变：完成柔绿 / 失败 `bg-err/10 text-err` / 取消与未知灰 / 运行中金底星轨。
-- **测试锚点** —— `MessageItem.subagentBadge`（桌面）、`TurnParts.taskCard` / `TurnParts.taskProgress`（手机）的完成态断言由 `bg-ok/10` / `text-ok` 改为 `subagent-done-avatar` / `subagent-done-text`；诚实性边界用例（兜底 / `detached` / 回执 / `proposed` 不亮标）原样保留并同步改判据，防「换色顺手放宽判据」。
+- **挂载点（四处一处不漏）** —— 桌面 `TaskCard.tsx` 的 `AVATAR_SLOT_CLASS.done` / `TERMINAL_TEXT_CLASS.done`、桌面大窗标题徽标 `stream/AgentStateBadge.tsx` 的 `done` 分支、手机 `TurnParts.tsx` 的 `TASK_AVATAR_SLOT_CLASS.done` / `TASK_TERMINAL_TEXT_CLASS.done`。四档语义与互斥性不变：完成柔绿 / 失败 `bg-err/10 text-err` / 取消与未知灰 / 运行中金底星轨。（2026-12-13 起桌面 `TaskCard` 与手机 `TurnParts` 的完成态圆片已改为纯净中性 `bg-bg-hover text-ink`，柔绿只留在 `AgentStateBadge` 与大窗右端文字，详见 §35。）
+- **测试锚点** —— `MessageItem.subagentBadge`（桌面）、`TurnParts.taskCard` / `TurnParts.taskProgress`（手机）的完成态断言由 `bg-ok/10` / `text-ok` 改为 `subagent-done-avatar` / `subagent-done-text`；诚实性边界用例（兜底 / `detached` / 回执 / `proposed` 不亮标）原样保留并同步改判据，防「换色顺手放宽判据」。（2026-12-13 起完成态断言再改为 `classList` 精确判 `bg-bg-hover` + `text-ink` 且 `not text-ink-faint`，见 §35。）
 - **验证与待实测** —— 终稿后 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；定向 `npx vitest run` **6 文件 / 125 例全绿**（+`themeTokens` / `truncateAxisDecoupling` / `streamKernel.imports`）；涉改 6 个 TS/TSX `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。**待用户实测**：双端浅色 / 暗色各打开一屏含多张已完成子代理卡的对话，圆片底、图标与 `✓ 已完成` / `Done` 应为柔和鼠尾草绿、不再扎眼，失败红与取消灰的区分不受影响。
 
 ## 32. 过程流缓冲内存治理：全文回退与进度行来源彻底解耦（2026-12-06，纯代码 bug + 功能设计遗漏收口，详见 §4.376 / 契约 778）
@@ -1182,5 +1182,16 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - **不动的部分** —— 遮罩透明度（契约 289 零蒙层）、层级（`z-50` / `ColumnOverlay` portal 进会话列，契约 445）、离场动画（`modal-scale-in/out`）与底部 16px 呼吸位全部保持。
 - **验证** —— Electron 离屏像素探针（临时脚本，已删）：大窗卡片顶缘相对 columnHost 顶 gap **0px**、顶部圆角计算值 `0px`、底部仍 16px；`--revert` 复刻修复前形态（`paddingTop:16px` + 16px 顶部圆角）后同两条判据转红（gap 16px / radius 16px）。定向 `SubagentTranscript.{airspace,window,layout,editCard,liveWindow}` 与 `WorkflowCard.execModal`、`MessageItem.taskSummary` 全绿；`airspace-guard` / `check-reuse` / `contract-verify` OK。按契约 417 未跑全量，真机**待用户实测**。
 - **回归锚点缺口（如实记录）** —— 当前没有单测断言大窗的顶部内缩与顶部圆角（离屏探针是一次性脚本），需代码会话补一条 DOM 断言后再沉淀为编号契约。
+
+## 35. 子代理任务卡完成态左圆片去绿：纯净中性圆片 + 主墨色，完成只说一次（2026-12-13，视觉收口 · 契约 29 / 774 文本改写）
+
+用户附手机端子代理完成卡截图报「子代理完成卡，左侧图标变成绿色，我始终觉得不好看不协调，怎么设计呢」。判据为**功能设计遗漏（收口）**：完成态自 §31.3 / §31.8 起只有「左圆片整片染柔绿 + 右端绿标」这一套口径，而跨引擎子代理卡已于 2026-12-06（[04-353](04-353-cross-engine-subagent-mcp.md) §24）收为纯净中性底 —— 同一「已完成」在三张同族卡（原生子代理 / 等待卡 / 跨引擎卡）上出现两种表达；`24px` 圆片整颗染绿在浅色卡面上显脏，且与右端柔绿 `✓ 已完成` 重复表达同一状态，卡片左右两头抢视线。
+
+- **单一真源一处改动**（`src/shared/xagentCardEngine.ts`）—— `NATIVE_AVATAR_SLOT_CLASS.done` 由 `subagent-done-avatar` 改为 `bg-bg-hover text-ink`。双端卡片（桌面 `src/renderer/src/components/TaskCard.tsx` / 手机 `mobile/src/components/TurnParts.tsx`）都读 `resolveTaskCardAvatarPresentation`，接线零改动；等待卡（`bgWait`）完成态同样落回中性。
+- **灰阶与互斥** —— 完成 = 中性浅底 `bg-bg-hover` + 主墨色 `text-ink`；取消 / 兜底（`bgFallbackSettled`）/ `detached` / 回执 / `proposed` 保持 `bg-bg-hover text-ink-faint`（与完成拉开一档灰阶，仍是「未确认」语义）；失败保持 `bg-err/10 text-err`；运行态金环 + `AgentOrbitRing` 一字未动。
+- **完成语义唯一出口** —— 右端 `[data-badge="subagent-terminal"]` 的 `.subagent-done-text`（`✓ 已完成` / `Done`，柔绿）不变；`.subagent-done-avatar` 类**保留**，继续服务桌面大窗顶栏状态胶囊 `src/renderer/src/components/stream/AgentStateBadge.tsx` 的 `done` 分支（那里是文字胶囊，绿意承担「已完成」词面，不与卡头圆片重复）；移动端该类自此无消费方，样式与 `--subagent-done` token 仍双端同构保留。
+- **测试锚点** —— `src/shared/xagentCardEngine.test.ts` 与 `mobile/src/components/xagentCardEngine.test.ts` 断言原生 `done` 槽为 `bg-bg-hover text-ink`；桌面 `MessageItem.subagentBadge.test.tsx`、手机 `TurnParts.taskCard.test.tsx` / `TurnParts.taskProgress.test.tsx` 的完成态断言改为 `classList` 精确判 `bg-bg-hover` + `text-ink`、且 `not text-ink-faint` / `not subagent-done-avatar` / 无 `ring-`；诚实性边界用例补「兜底 / 取消必须是 `text-ink-faint` 而非 `text-ink`」，防「去绿顺手放宽判据」。
+- **验证与待实测** —— 定向 `npx vitest run` **8 文件 / 158 例全绿**；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；6 个改动文件 `oxlint --type-aware` 0 warning / 0 error；`npx electron-vite build` + `npm run build:mobile` 成功，`out/renderer/assets/*.css` 与 `mobile/dist/assets/*.css` 均含 `.bg-bg-hover`（`var(--bg-hover)`）与 `.text-ink`（`var(--ink)`）；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：双端深浅色各看一张已完成原生子代理卡（与等待卡）→ 左圆片中性灰底 + 主墨色图标、无绿环，右端仍柔绿 `✓ 已完成 / Done`；失败红底 / 取消灰底不变；大窗顶栏状态胶囊仍柔绿。
+- **行为口诀** —— **「左圆片只说身份，完成只说一次 —— 同一张卡上不重复染绿」**。
 
 > [← 返回功能索引](../index.md)
