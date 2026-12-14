@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MdPre from './MdCodeBlock';
 import { MdFenceScope } from './mdFence';
+import { SessionIdContext } from './sessionScope';
 import { useI18nStore } from '../i18n';
 import { setJumpLockActive } from '../services/jumpLockSignal';
 
@@ -390,6 +391,59 @@ describe('MdMermaid 移动端图表渲染', () => {
     } finally {
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+
+  it('双会话 .session-scroll 共存时按 sessionId 隔离：SideChat 持锁不阻断主会话 Mermaid 滚动补偿', async () => {
+    mermaidMock.parse.mockResolvedValue(undefined);
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">ok</text></svg>',
+    });
+    const code = 'flowchart LR\n  A --> B';
+    const main = mountChartInScroller();
+    const side = mountChartInScroller();
+
+    setJumpLockActive(true, 'side-owner', 'br-mmd');
+    try {
+      installChartGeometry(main.host);
+      installChartGeometry(side.host);
+      await act(async () => {
+        main.root.render(
+          <SessionIdContext.Provider value="main-mmd">
+            <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+              <MdPre>
+                <code className="language-mermaid">{code}</code>
+              </MdPre>
+            </MdFenceScope>
+          </SessionIdContext.Provider>,
+        );
+        side.root.render(
+          <SessionIdContext.Provider value="br-mmd">
+            <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+              <MdPre>
+                <code className="language-mermaid">{code}</code>
+              </MdPre>
+            </MdFenceScope>
+          </SessionIdContext.Provider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // SideChat 自身持锁让位；主会话（未被锁定）Mermaid 高度补偿正常执行
+      expect(side.writes).toEqual([]);
+      expect(main.writes.length).toBeGreaterThan(0);
+      expect(main.writes[main.writes.length - 1]).toBeGreaterThan(1200);
+    } finally {
+      setJumpLockActive(false, 'side-owner');
+      await act(async () => {
+        main.root.unmount();
+        side.root.unmount();
+      });
+      main.host.remove();
+      side.host.remove();
     }
   });
 });

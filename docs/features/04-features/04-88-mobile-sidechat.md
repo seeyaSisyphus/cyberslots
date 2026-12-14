@@ -131,6 +131,14 @@
 - 层内除 `running` 外单独维护实时 `starting`，`turnActive = running && !starting` 同时喂给模型 / 思考档与权限入口 —— `starting` 阶段切设置不弹「执行中等待生效」。
 - `session.getMeta` 加请求序号与回合代次：过期的成功回包、过期的 4004（不再误关浮层）与 `turnEnded` 后迟到的无 `turnId` `toolActivity` 都不改写进行态；`session.runtime` / `session.listChanged` 等轮询统一注入删除处理，切换分支时复位防重入标记。
 
+## 吸顶提问胶囊 + 回到底部 + 滚动/定位事务同源接入（2026-12-14，功能设计遗漏补齐，详见 [§4.24](04-24-question-pin.md)）
+
+**用户诉求与判据**：用户问「sidechat 怎么没有提问被滚出视窗后的悬浮气泡」，确认该浮层即 `QuestionPin` 后拍板双端都要。判据为**功能设计遗漏** —— `QuestionPin` / `BackToBottom` 只按主对话 `SessionPage` 规划过挂载面，覆盖层当时只有一套私有滚动实现 + `OverlayScrollThumb`。
+
+**实现**：`SideChatOverlay` 删除私有滚动/前插实现，改接共享 `useSessionSharedRefs` + `useSessionScroll` + `useJumpLock`（`minStart: seed`、`enableSearchHighlight: false`），分页走 `commitOlderSlice` / `trackOlderTask` / `clampOlderPageToMinStart`，渲染项补 `data-msg-id` / `data-message-ids` 与 `.history-loader-in`；挂载 `<QuestionPin ... windowMinStart={seed} />` 与 `<BackToBottom show={!atBottom} onClick={scrollToBottom} />`。`QuestionPin` 新增 `windowMinStart`：只有越过分叉点才回落 `session.getTurnOutline`，目录/缺口区间与 `beforeId` 回包均夹在 `[forkSeedCount, …)`；`jumpLockSignal` 的锁与跳转目标改为按 `owner + sessionId` 分区登记（新增 `isJumpLockActiveForSession` / `getJumpTargetForSession`），`saveScrollPos` / `WorkedForRow` / `ActivityGroup` / `MdMermaid` 按 `SessionIdContext` 判定，主会话与分支并发定位互不踩踏。
+
+**验证与待实测**：新增 `SideChatOverlay.scrollPin.test.tsx`（显隐/回跳/种子边界补页/并发定位隔离/关层与离场零写回/StrictMode），与桌面端合计 **29 文件 / 219 例全绿**（未跑全量）；**待用户实测**：手机分支上翻出现胶囊与 `↓`、纯文档提问显示 `[文档]`、长分支补页不拉出父会话种子历史。
+
 ---
 
 > [← 返回总览](../index.md)

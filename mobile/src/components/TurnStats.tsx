@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { fmtCostNative, fmtDurationShort, fmtInt, fmtWorkedStages } from '@shared/format';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
@@ -10,7 +10,8 @@ import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
-import { getJumpTarget, subscribeJumpTarget } from '../services/jumpLockSignal';
+import { getJumpTargetForSession, subscribeJumpTarget } from '../services/jumpLockSignal';
+import { useSessionId } from './sessionScope';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
@@ -168,7 +169,9 @@ function workedChildKey(it: RenderItem): string {
 
 /** 已结束回合的过程折叠行；items 可递归嵌套任务链阶段。 */
 export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
-  const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
+  const sessionId = useSessionId();
+  const getSessionJumpTarget = useCallback(() => getJumpTargetForSession(sessionId), [sessionId]);
+  const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getSessionJumpTarget, () => null);
   const targetIndex = findWorkedTargetIndex(items, jumpTarget?.messageId);
   // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中仍强制展开（契约 725）。
   const { workedOpen } = useFoldDefaults();

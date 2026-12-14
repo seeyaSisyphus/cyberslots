@@ -467,4 +467,274 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     });
     expect(host.querySelector('button')?.textContent).toBe('真实提问');
   });
+
+  it('windowMinStart（SideChat forkSeedCount 边界）：未越过种子下界不查目录，越过时只钉住下界内的提问', async () => {
+    const call = vi.spyOn(client, 'call').mockResolvedValue({
+      totalMessages: 160,
+      items: [
+        { id: 'u-seed', turnIndex: 0, msgIndex: 20, question: '父对话种子提问（不应出现）' },
+        { id: 'u-branch-early', turnIndex: 1, msgIndex: 80, question: '分支内更早提问' },
+      ],
+    });
+    scroller.scrollTop = 100;
+
+    // 1. windowStart === windowMinStart（分支已加载到种子起点）：不再误查 session.getTurnOutline
+    renderPin({
+      sessionId: 's-side-seed',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 50,
+      windowMinStart: 50,
+      windowTotal: 160,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(call).not.toHaveBeenCalled();
+    expect(host.querySelector('button')).toBeNull();
+
+    // 2. windowStart > windowMinStart：拉取目录并只匹配 [windowMinStart, windowStart) 区间
+    renderPin({
+      sessionId: 's-side-seed',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowMinStart: 50,
+      windowTotal: 160,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('button')?.textContent).toBe('分支内更早提问');
+
+    // 3. 若目录里只有种子区间的项（< windowMinStart），绝不越界钉住父历史
+    call.mockResolvedValueOnce({
+      totalMessages: 160,
+      items: [{ id: 'u-seed-only', turnIndex: 0, msgIndex: 30, question: '父历史提问' }],
+    });
+    renderPin({
+      sessionId: 's-side-seed-only',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowMinStart: 50,
+      windowTotal: 160,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('button')).toBeNull();
+
+    // 4. 未加载历史中的纯文档提问（outline 含 documentNames/documentCount）：优先显示文档名/ [文档]，不退化为 [图片]
+    call.mockResolvedValueOnce({
+      totalMessages: 160,
+      items: [
+        {
+          id: 'u-side-doc',
+          turnIndex: 0,
+          msgIndex: 80,
+          question: '',
+          imageOnly: true,
+          documentCount: 1,
+          documentNames: ['architecture.pdf'],
+        },
+      ],
+    });
+    const onDocJump = vi.fn();
+    renderPin({
+      sessionId: 's-side-doc-outline',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowMinStart: 50,
+      windowTotal: 160,
+      onJump: onDocJump,
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const outlineDocBtn = host.querySelector('button')!;
+    expect(outlineDocBtn.textContent).toBe('[文档] architecture.pdf');
+    await act(async () => {
+      outlineDocBtn.click();
+    });
+    expect(onDocJump).toHaveBeenCalledWith('u-side-doc');
+
+    // 仅 documentCount 无名称 → 兜底 [文档]；纯图片 → 保持 [图片]
+    call.mockResolvedValueOnce({
+      totalMessages: 160,
+      items: [{ id: 'u-side-doc-cnt', turnIndex: 0, msgIndex: 82, question: '', imageOnly: true, documentCount: 2 }],
+    });
+    renderPin({
+      sessionId: 's-side-doc-count-outline',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowMinStart: 50,
+      windowTotal: 160,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('button')?.textContent).toBe('[文档]');
+
+    call.mockResolvedValueOnce({
+      totalMessages: 160,
+      items: [{ id: 'u-side-img-outline', turnIndex: 0, msgIndex: 84, question: '', imageOnly: true }],
+    });
+    renderPin({
+      sessionId: 's-side-img-outline',
+      scrollRef: { current: scroller },
+      messages: [],
+      windowStart: 100,
+      windowMinStart: 50,
+      windowTotal: 160,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('button')?.textContent).toBe('[图片]');
+  });
+
+  it('纯文档提问（documentCount / documentNames）滚出视口时接替前文字提问展示文档摘要并精确回跳', async () => {
+    const prevTextMsg = userMsg('u-prev-text', '上一轮文字提问', 1);
+    const nodePrev = document.createElement('div');
+    nodePrev.setAttribute('data-msg-id', 'u-prev-text');
+    Object.defineProperty(nodePrev, 'offsetTop', { value: 5, configurable: true });
+    Object.defineProperty(nodePrev, 'offsetHeight', { value: 30, configurable: true });
+    content.appendChild(nodePrev);
+
+    const docMsg1 = {
+      id: 'u-doc-named',
+      kind: 'user',
+      text: '',
+      turnId: 2,
+      createdAt: 1000,
+      documentCount: 1,
+      documentNames: ['design-spec.pdf'],
+    } as unknown as RemoteMessage;
+    const nodeNamed = document.createElement('div');
+    nodeNamed.setAttribute('data-msg-id', 'u-doc-named');
+    Object.defineProperty(nodeNamed, 'offsetTop', { value: 50, configurable: true });
+    Object.defineProperty(nodeNamed, 'offsetHeight', { value: 30, configurable: true });
+    content.appendChild(nodeNamed);
+
+    const onJump = vi.fn();
+    scroller.scrollTop = 120;
+    renderPin({
+      sessionId: 's-doc',
+      scrollRef: { current: scroller },
+      messages: [prevTextMsg, docMsg1],
+      onJump,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const docBtn = host.querySelector('button')!;
+    expect(docBtn.textContent).toBe('[文档] design-spec.pdf');
+    await act(async () => {
+      docBtn.click();
+    });
+    expect(onJump).toHaveBeenCalledWith('u-doc-named');
+
+    const docMsgCountOnly = {
+      id: 'u-doc-count',
+      kind: 'user',
+      text: '   ',
+      turnId: 3,
+      createdAt: 2000,
+      documentCount: 2,
+    } as unknown as RemoteMessage;
+    const nodeCountOnly = document.createElement('div');
+    nodeCountOnly.setAttribute('data-msg-id', 'u-doc-count');
+    Object.defineProperty(nodeCountOnly, 'offsetTop', { value: 90, configurable: true });
+    Object.defineProperty(nodeCountOnly, 'offsetHeight', { value: 30, configurable: true });
+    content.appendChild(nodeCountOnly);
+
+    scroller.scrollTop = 160;
+    renderPin({
+      sessionId: 's-doc',
+      scrollRef: { current: scroller },
+      messages: [prevTextMsg, docMsg1, docMsgCountOnly],
+      onJump,
+    });
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(host.querySelector('button')?.textContent).toBe('[文档]');
+  });
+
+  it('jumping=true 飞行期冻结 push 位移并抑制 question-pin 入场动画，释放后立即恢复最新位移', async () => {
+    const node1 = document.createElement('div');
+    node1.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(node1, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(node1, 'offsetHeight', { value: 30, configurable: true });
+    content.appendChild(node1);
+
+    const node2 = document.createElement('div');
+    node2.setAttribute('data-msg-id', 'u-2');
+    Object.defineProperty(node2, 'offsetTop', { value: 130, configurable: true });
+    Object.defineProperty(node2, 'offsetHeight', { value: 30, configurable: true });
+    content.appendChild(node2);
+
+    const msgs = [userMsg('u-1', '第一问', 1), userMsg('u-2', '第二问', 2)];
+    scroller.scrollTop = 100; // nextTop = 30，无 push
+    renderPin({
+      sessionId: 's-jump-freeze',
+      scrollRef: { current: scroller },
+      messages: msgs,
+      jumping: false,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const btnBefore = host.querySelector('button')!;
+    expect(btnBefore.className).toContain('question-pin');
+    expect(btnBefore.parentElement?.style.transform ?? '').toBe('');
+
+    // 进入 jumping=true 并滚动使 u-2 侵入顶缘 push 区（130 - 122 = 8 < 14）
+    renderPin({
+      sessionId: 's-jump-freeze',
+      scrollRef: { current: scroller },
+      messages: msgs,
+      jumping: true,
+      onJump: vi.fn(),
+    });
+    scroller.scrollTop = 122;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const btnJumping = host.querySelector('button')!;
+    expect(btnJumping.className).not.toContain('question-pin');
+    expect(btnJumping.parentElement?.style.transform ?? '').toBe('');
+
+    // 释放 jumping=false：立即应用最新负向 translateY 上推位移
+    renderPin({
+      sessionId: 's-jump-freeze',
+      scrollRef: { current: scroller },
+      messages: msgs,
+      jumping: false,
+      onJump: vi.fn(),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const btnReleased = host.querySelector('button')!;
+    expect(btnReleased.parentElement?.style.transform).toMatch(/translateY\(-\d+px\)/);
+  });
 });

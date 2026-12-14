@@ -16,8 +16,9 @@ import { findParseableMermaidSource } from '@shared/mermaidRepair';
 import { mermaidLightboxDataUrl, standaloneSvg } from '@shared/mermaidSvg';
 import { Lightbox } from './Lightbox';
 import { haptics } from '../services/haptics';
-import { isJumpLockActive } from '../services/jumpLockSignal';
+import { isJumpLockActiveForSession } from '../services/jumpLockSignal';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { useSessionId } from './sessionScope';
 
 type MermaidApi = (typeof import('mermaid'))['default'];
 type MermaidTheme = 'default' | 'dark';
@@ -75,6 +76,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   /** 异步 SVG 渲染前后用于补偿父滚动位置的尺寸快照。 */
   const shiftRef = useRef<{ height: number; top: number; wasAtBottom: boolean } | null>(null);
   const t = useT();
+  const sessionId = useSessionId();
   const mode = useThemeStore((s) => s.effectiveTheme);
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -142,7 +144,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
     // 这里的 scrollTop 补偿会腰斩在途 smooth scroll（正是「只滑一半」的根因）。
     // 让位即可 —— 图表撑高的高度变化会触发 RO，事务的 assertJumpPosition 会按
     // 目标内容坐标重新对齐落点，观感不丢补偿。
-    if (isJumpLockActive()) return;
+    if (isJumpLockActiveForSession(sessionId)) return;
     // 图表在视口上方长高时，把 scroller 向下补同样高度，保持当前可见内容不动。
     const topAfter = root.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
     const growthAbove = Math.max(0, Math.min(delta, scroller.scrollTop - topAfter));

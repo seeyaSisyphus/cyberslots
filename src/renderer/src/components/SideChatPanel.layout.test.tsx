@@ -100,12 +100,20 @@ function resolveElementBoxes(
   let avail: HBox = { left: 0, right: colWidth };
   let lastBorder: HBox = avail;
   let lastRadius = 0;
+  let parentRowCenter = false;
   for (const el of chain) {
     const tokens = el.className.split(/\s+/).filter(Boolean);
     const { pl, pr, borderX, maxW, mxAuto, stableGutter, radius } = parseBoxTokens(tokens);
+
+    if (tokens.includes('absolute')) {
+      const rightInset = el.style.right ? parseFloat(el.style.right) : 0;
+      avail = { left: avail.left, right: avail.right - rightInset };
+    }
+
     const availW = avail.right - avail.left;
     const boxW = maxW !== undefined ? Math.min(availW, maxW) : availW;
-    const left = mxAuto ? avail.left + (availW - boxW) / 2 : avail.left;
+    const centered = mxAuto || parentRowCenter;
+    const left = centered ? avail.left + (availW - boxW) / 2 : avail.left;
     const borderBox: HBox = { left, right: left + boxW };
     const isScroller = el === scrollerEl;
     const sbw = isScroller && (hasOverflow || stableGutter) ? SCROLLBAR_W : 0;
@@ -116,6 +124,7 @@ function resolveElementBoxes(
     };
     lastBorder = borderBox;
     lastRadius = radius;
+    parentRowCenter = tokens.includes('flex') && !tokens.includes('flex-col') && tokens.includes('justify-center');
   }
 
   return { borderBox: lastBorder, contentBox: avail, radius: lastRadius };
@@ -273,9 +282,28 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
     expect(textareaBox.contentBox).toEqual(innerStraight);
 
     // 4. PermissionSheet 内层内容列与输入框切点 / 消息流左右端点对齐
-    const permOuter = scroller.nextElementSibling as HTMLElement;
+    const scrollWrap = scroller.parentElement!;
+    const permOuter = scrollWrap.nextElementSibling as HTMLElement;
     const permInner = permOuter.firstElementChild as HTMLElement;
     const permBox = resolveElementBoxes(aside, permInner, width, hasOverflow);
     expect(permBox.contentBox).toEqual(outerStraight);
+
+    // 5. QuestionPin 外壳与内容列右缘在 SideChatPanel 中同样 0px 对齐（与 ChatView 同构）
+    const userNode = scroller.querySelector<HTMLElement>('[data-msg-id="su-1"]')!;
+    Object.defineProperty(userNode, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(userNode, 'offsetHeight', { value: 32, configurable: true });
+    const effectiveSbw = hasOverflow || scroller.className.split(/\s+/).includes('[scrollbar-gutter:stable]') ? SCROLLBAR_W : 0;
+    Object.defineProperty(scroller, 'offsetWidth', { value: width, configurable: true });
+    Object.defineProperty(scroller, 'clientWidth', { value: width - effectiveSbw, configurable: true });
+    scroller.scrollTop = 100;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    const pinBtn = scrollWrap.querySelector<HTMLButtonElement>('button[title="回到这条提问"]');
+    expect(pinBtn).not.toBeNull();
+    const pinInner = pinBtn!.parentElement!;
+    const pinGeom = resolveElementBoxes(aside, pinInner, width, hasOverflow, scroller);
+    expect(pinGeom.contentBox.right).toBe(outerStraight.right);
   });
 });

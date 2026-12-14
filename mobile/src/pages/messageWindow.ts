@@ -38,9 +38,9 @@ export function windowFromTail(sessionId: string, total: number, tail: RemoteMes
   };
 }
 
-/** 是否还有更早内容可加载（含窗口内部缺口）。 */
-export function hasOlderMessages(w: MessageWindow): boolean {
-  return w.start > 0 || w.gap != null;
+/** 是否还有更早内容可加载（含窗口内部缺口；Sidechat 传 forkSeedCount 作 minStart 下界）。 */
+export function hasOlderMessages(w: MessageWindow, minStart = 0): boolean {
+  return w.start > minStart || (w.gap != null && w.gap.end > minStart);
 }
 
 /** 后台自动暖加载窗口上限（条）：首屏 80 条落定后，后台仅预热最近一段历史（约 2~3 屏）
@@ -146,6 +146,33 @@ export function mergeTailWindow(window: MessageWindow, total: number, tail: Remo
   };
 }
 
+/** 分支对话（SideChat）渲染切片：跳过 `forkSeedCount` 个父会话种子条，兼容跨越种子边界的 gap。 */
+export function sliceMessagesAfterSeed(w: MessageWindow, seed: number): RemoteMessage[] {
+  if (seed <= 0) return w.items;
+  if (!w.gap || seed <= w.gap.start) {
+    const offset = Math.max(0, seed - w.start);
+    return offset > 0 ? w.items.slice(offset) : w.items;
+  }
+  const prefixLen = Math.max(0, w.gap.start - w.start);
+  const postSeedSkip = Math.max(0, seed - w.gap.end);
+  const offset = prefixLen + postSeedSkip;
+  return offset > 0 ? w.items.slice(offset) : w.items;
+}
+
+/** 夹紧带回的 `beforeId` 分页：服务端按游标翻页若越过 `minStart`（如分支 `forkSeedCount`），只保留 `>= minStart` 段。 */
+export function clampOlderPageToMinStart<
+  T extends { items: RemoteMessage[]; start?: number; total?: number },
+>(page: T, minStart: number): T {
+  if (minStart <= 0 || typeof page.start !== 'number' || page.start >= minStart) return page;
+  const clampedStart = Math.min(minStart, page.start + page.items.length);
+  const drop = clampedStart - page.start;
+  return {
+    ...page,
+    items: drop > 0 ? page.items.slice(drop) : [],
+    start: clampedStart,
+  };
+}
+
 /**
  * 把紧邻窗口上方的一批更早消息前插（支持保留下方的既有 gap）。
  * 调用方保证 fetchedStart + olderItems 长度恰好等于 window.start。
@@ -156,16 +183,18 @@ export function mergeOlderWindow(
   olderItems: RemoteMessage[],
   total: number,
   resolvedStart?: number,
+  minStart = 0,
 ): MessageWindow {
   const have = new Set(window.items.map((m) => m.id));
   const add = olderItems.filter((m) => !have.has(m.id));
   if (add.length === 0) {
-    if (resolvedStart === 0 && window.start !== 0) {
-      const delta = -window.start;
+    const atFloor = resolvedStart != null && resolvedStart >= 0 && resolvedStart <= minStart;
+    if (atFloor && window.start > resolvedStart) {
+      const delta = resolvedStart - window.start;
       return {
         sessionId: window.sessionId,
         total,
-        start: 0,
+        start: resolvedStart,
         items: window.items,
         ...(window.gap
           ? { gap: { start: Math.max(0, window.gap.start + delta), end: Math.max(0, window.gap.end + delta) } }
@@ -189,6 +218,29 @@ export function mergeOlderWindow(
   };
 }
 
+function closeOrShrinkGap(
+  window: MessageWindow,
+  gap: { start: number; end: number },
+  total: number,
+  resolvedStart: number | undefined,
+  minStart: number,
+): MessageWindow {
+  if (resolvedStart != null && resolvedStart <= gap.start) {
+    return { sessionId: window.sessionId, total, start: window.start, items: window.items };
+  }
+  if (resolvedStart != null && minStart > 0 && resolvedStart <= Math.max(gap.start, minStart) && resolvedStart < gap.end) {
+    const nextGapEnd = Math.max(gap.start, resolvedStart);
+    return {
+      sessionId: window.sessionId,
+      total,
+      start: window.start,
+      items: window.items,
+      ...(gap.start < nextGapEnd ? { gap: { start: gap.start, end: nextGapEnd } } : {}),
+    };
+  }
+  return { ...window, total };
+}
+
 /**
  * 回填窗口内部缺口的一页：把 [fetchedStart, gap.end) 的消息插到 prefix 与 tail
  * 之间。fetchedStart == gap.start 时缺口填平；否则缺口终点左移。
@@ -199,24 +251,19 @@ export function mergeGapWindow(
   gapItems: RemoteMessage[],
   total: number,
   resolvedStart?: number,
+  minStart = 0,
 ): MessageWindow {
   const gap = window.gap;
   if (!gap) return { ...window, total };
   const effStart = resolvedStart ?? fetchedStart;
   if (gapItems.length === 0) {
-    if (resolvedStart != null && resolvedStart <= gap.start) {
-      return { sessionId: window.sessionId, total, start: window.start, items: window.items };
-    }
-    return { ...window, total };
+    return closeOrShrinkGap(window, gap, total, resolvedStart, minStart);
   }
   const prefixLen = Math.max(0, Math.min(window.items.length, gap.start - window.start));
   const have = new Set(window.items.map((m) => m.id));
   const add = gapItems.filter((m) => !have.has(m.id));
   if (add.length === 0) {
-    if (resolvedStart != null && resolvedStart <= gap.start) {
-      return { sessionId: window.sessionId, total, start: window.start, items: window.items };
-    }
-    return { ...window, total };
+    return closeOrShrinkGap(window, gap, total, resolvedStart, minStart);
   }
   const nextItems = [...window.items.slice(0, prefixLen), ...add, ...window.items.slice(prefixLen)];
   const nextGapEnd = Math.max(gap.start, effStart);
@@ -253,26 +300,35 @@ export function applyOlderSlice(
   slice: readonly RemoteMessage[],
   pageTotal?: number,
   resolvedStart?: number,
+  minStart = 0,
 ): OlderSliceApplyResult {
   if (cur.sessionId !== snap.sessionId) return null;
   const total = mergedOlderTotal(cur, snap, pageTotal, resolvedStart);
 
   if (snap.gap) {
     const snapGap = snap.gap;
-    if (slice.length === 0) {
-      if (resolvedStart != null && cur.gap && cur.start === snap.start && cur.gap.start === snapGap.start && resolvedStart <= cur.gap.start) {
-        return { next: mergeGapWindow(cur, fetchStart, [], total, resolvedStart), added: [] };
-      }
-      return sameWindowShape(cur, snap) ? 'satisfied' : null;
-    }
     if (!cur.gap) {
       return cur.total >= snap.total && cur.start <= snap.start ? 'satisfied' : null;
+    }
+    const snapAnchorId = olderPageAnchorId(snap);
+    const curAnchorId = olderPageAnchorId(cur);
+    if (slice.length === 0) {
+      const gapAtFloor =
+        resolvedStart != null && (resolvedStart <= cur.gap.start || (minStart > 0 && resolvedStart <= minStart));
+      if (
+        gapAtFloor &&
+        cur.start === snap.start &&
+        cur.gap.start === snapGap.start &&
+        cur.gap.end <= snapGap.end &&
+        (snapAnchorId == null || curAnchorId === snapAnchorId)
+      ) {
+        return { next: mergeGapWindow(cur, fetchStart, [], total, resolvedStart, minStart), added: [] };
+      }
+      return sameWindowShape(cur, snap) ? 'satisfied' : null;
     }
     if (cur.start !== snap.start || cur.gap.start !== snapGap.start) return null;
     if (cur.gap.end > snapGap.end) return null;
 
-    const snapAnchorId = olderPageAnchorId(snap);
-    const curAnchorId = olderPageAnchorId(cur);
     if (!curAnchorId) return null;
 
     if (cur.gap.end === snapGap.end) {
@@ -280,10 +336,10 @@ export function applyOlderSlice(
       const have = new Set(cur.items.map((m) => m.id));
       const added = slice.filter((m) => !have.has(m.id));
       if (added.length === 0) {
-        const next = mergeGapWindow(cur, fetchStart, [], total, resolvedStart);
+        const next = mergeGapWindow(cur, fetchStart, [], total, resolvedStart, minStart);
         return next.gap !== cur.gap || total !== cur.total ? { next, added: [] } : 'satisfied';
       }
-      return { next: mergeGapWindow(cur, fetchStart, slice as RemoteMessage[], total, resolvedStart), added };
+      return { next: mergeGapWindow(cur, fetchStart, slice as RemoteMessage[], total, resolvedStart, minStart), added };
     }
 
     // refetch 往左多覆盖了一段尾部（cur.gap.end < snapGap.end）：
@@ -297,12 +353,13 @@ export function applyOlderSlice(
     if (added.length === 0) {
       return total !== cur.total ? { next: { ...cur, total }, added: [] } : 'satisfied';
     }
-    return { next: mergeGapWindow(cur, baseStart, sub, total, resolvedStart), added };
+    return { next: mergeGapWindow(cur, baseStart, sub, total, resolvedStart, minStart), added };
   }
 
   if (slice.length === 0) {
-    if (resolvedStart === 0 && cur.start === snap.start && cur.start > 0 && cur.items[0]?.id === snap.items[0]?.id) {
-      return { next: mergeOlderWindow(cur, fetchStart, [], total, 0), added: [] };
+    const atFloor = resolvedStart != null && resolvedStart >= 0 && resolvedStart <= minStart;
+    if (atFloor && cur.start === snap.start && cur.start > resolvedStart && cur.items[0]?.id === snap.items[0]?.id) {
+      return { next: mergeOlderWindow(cur, fetchStart, [], total, resolvedStart, minStart), added: [] };
     }
     return sameWindowShape(cur, snap) ? 'satisfied' : null;
   }
@@ -312,14 +369,14 @@ export function applyOlderSlice(
     const have = new Set(cur.items.map((m) => m.id));
     const added = slice.filter((m) => !have.has(m.id));
     if (added.length === 0) return 'satisfied';
-    return { next: mergeOlderWindow(cur, fetchStart, slice as RemoteMessage[], total, resolvedStart), added };
+    return { next: mergeOlderWindow(cur, fetchStart, slice as RemoteMessage[], total, resolvedStart, minStart), added };
   }
 
   if (cur.start === snap.start) {
     if (cur.items[0]?.id !== snapAnchorId) return null;
     if (cur.gap && cur.gap.start <= cur.start) return null;
     const beforeLen = cur.items.length;
-    const next = mergeOlderWindow(cur, fetchStart, slice as RemoteMessage[], total, resolvedStart);
+    const next = mergeOlderWindow(cur, fetchStart, slice as RemoteMessage[], total, resolvedStart, minStart);
     const addedCount = next.items.length - beforeLen;
     if (addedCount <= 0) return next.start !== cur.start || total !== cur.total ? { next, added: [] } : 'satisfied';
     return { next, added: next.items.slice(0, addedCount) };
@@ -334,7 +391,7 @@ export function applyOlderSlice(
     if (!curHeadId || cut <= 0 || cut >= slice.length || slice[cut]?.id !== curHeadId) return null;
     const sub = slice.slice(0, cut);
     const beforeLen = cur.items.length;
-    const next = mergeOlderWindow(cur, baseStart, sub, total, resolvedStart);
+    const next = mergeOlderWindow(cur, baseStart, sub, total, resolvedStart, minStart);
     const addedCount = next.items.length - beforeLen;
     if (addedCount <= 0) return next.start !== cur.start || total !== cur.total ? { next, added: [] } : 'satisfied';
     return { next, added: next.items.slice(0, addedCount) };
@@ -371,6 +428,22 @@ export function renderItemHeadId(it: RenderItemOf<RemoteMessage>): string | unde
   if (it.type === 'msg') return it.msg.id;
   if (it.type === 'tools') return it.entries[0]?.id;
   return it.items[0] ? renderItemHeadId(it.items[0]) : undefined;
+}
+
+/** 计算窗口内部缺口右侧第一条可见渲染项的 itemKey（供前插零位移补偿与 QuestionPin 共用）。 */
+export function findGapAnchorKey(items: readonly RenderItemOf<RemoteMessage>[], w: MessageWindow): string | null {
+  const gap = w.gap;
+  if (!gap) return null;
+  const tailStart = Math.max(0, gap.start - w.start);
+  const tailIds = new Set<string>();
+  for (let i = tailStart; i < w.items.length; i++) {
+    tailIds.add(w.items[i]!.id);
+  }
+  for (const it of items) {
+    const headId = renderItemHeadId(it);
+    if (headId && tailIds.has(headId)) return renderItemKey(it);
+  }
+  return null;
 }
 
 export const OLDER_RACE_MAX_RETRIES = 2;
@@ -424,6 +497,7 @@ export type CommitOlderSliceParams = {
   items: readonly RemoteMessage[];
   pageTotal?: number;
   resolvedStart?: number;
+  minStart?: number;
   sessionId: string;
   auto?: boolean;
   isJumpLocked?: () => boolean;
@@ -451,7 +525,15 @@ export async function commitOlderSlice(
       box.outcome = 'gated';
       return null;
     }
-    const res = applyOlderSlice(cur, params.snap, params.fetchStart, params.items, params.pageTotal, params.resolvedStart);
+    const res = applyOlderSlice(
+      cur,
+      params.snap,
+      params.fetchStart,
+      params.items,
+      params.pageTotal,
+      params.resolvedStart,
+      params.minStart ?? 0,
+    );
     if (!res) {
       box.outcome = 'race';
       return null;
@@ -792,6 +874,7 @@ export async function runSessionOlderRangeLoad(p: SessionOlderRangeLoadParams): 
 export type JumpOlderPagingParams = {
   sessionId: string;
   targetMessageId: string;
+  minStart?: number;
   keepPaging: () => boolean;
   getWindow: () => MessageWindow;
   getPageLimit: () => number;
@@ -814,15 +897,16 @@ export type JumpOlderPagingParams = {
  *    避免每拉一小页就触发一次全量消息折叠与整树重排导致主线程卡顿与定位超时。
  */
 export async function runJumpOlderPaging(p: JumpOlderPagingParams): Promise<void> {
+  const minStart = p.minStart ?? 0;
   let stalls = 0;
   let safetyPages = 0;
   const maxPages = Math.max(256, Math.ceil((p.getWindow().total || 1000) + 16));
-  while (p.keepPaging() && hasOlderMessages(p.getWindow()) && safetyPages < maxPages) {
+  while (p.keepPaging() && hasOlderMessages(p.getWindow(), minStart) && safetyPages < maxPages) {
     const snap = p.getWindow();
     if (snap.sessionId !== p.sessionId) return;
-    const gap = snap.gap;
+    const gap = snap.gap != null && snap.gap.end > minStart ? snap.gap : undefined;
     let cursor = gap ? gap.end : snap.start;
-    const floor = gap ? gap.start : 0;
+    const floor = gap ? Math.max(minStart, gap.start) : minStart;
     let anchor = olderPageAnchorId(snap);
     let latestTotal = snap.total;
     let resolvedStart: number | undefined;
@@ -844,19 +928,20 @@ export async function runJumpOlderPaging(p: JumpOlderPagingParams): Promise<void
       }
       if (!page) break;
       if (typeof page.total === 'number') latestTotal = page.total;
-      if (page.items.length === 0) {
-        if (page.start === 0) {
-          resolvedStart = 0;
-          cursor = 0;
+      const clamped = clampOlderPageToMinStart(page, minStart);
+      if (clamped.items.length === 0) {
+        if (clamped.start != null && clamped.start <= minStart) {
+          resolvedStart = clamped.start;
+          cursor = clamped.start;
         }
         break;
       }
-      p.onFetched(page.items);
-      batch.splice(0, 0, ...page.items);
-      anchor = page.items[0]!.id;
-      cursor = typeof page.start === 'number' ? page.start : cursor - page.items.length;
-      if (typeof page.start === 'number') resolvedStart = page.start;
-      if (page.items.some((m) => m.id === p.targetMessageId)) {
+      p.onFetched(clamped.items);
+      batch.splice(0, 0, ...clamped.items);
+      anchor = clamped.items[0]!.id;
+      cursor = typeof clamped.start === 'number' ? clamped.start : cursor - clamped.items.length;
+      if (typeof clamped.start === 'number') resolvedStart = clamped.start;
+      if (clamped.items.some((m) => m.id === p.targetMessageId)) {
         hitTarget = true;
         break;
       }
@@ -869,7 +954,7 @@ export async function runJumpOlderPaging(p: JumpOlderPagingParams): Promise<void
       if (stalls >= 3) break;
       continue;
     }
-    if (batch.length === 0 && resolvedStart !== 0) {
+    if (batch.length === 0 && (resolvedStart == null || resolvedStart > minStart)) {
       stalls += 1;
       if (stalls >= 3) break;
       continue;
@@ -883,6 +968,7 @@ export async function runJumpOlderPaging(p: JumpOlderPagingParams): Promise<void
       items: batch,
       pageTotal: latestTotal,
       resolvedStart,
+      minStart,
       sessionId: p.sessionId,
       auto: false,
       beforeApply: () => p.beforeApply(!!gap),

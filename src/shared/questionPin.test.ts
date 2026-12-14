@@ -9,7 +9,11 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { formatPinnedQuestionSelections, isPinnableQuestion } from './questionPin';
+import {
+  formatPinnedQuestionDocuments,
+  formatPinnedQuestionSelections,
+  isPinnableQuestion,
+} from './questionPin';
 
 describe('isPinnableQuestion — 提问判据（双端同源）', () => {
   it('非 user 消息一律不算：text / tool / system', () => {
@@ -71,5 +75,17 @@ describe('isPinnableQuestion — 提问判据（双端同源）', () => {
         text: '为什么消息里之前出现了 <session_link_return>？',
       }),
     ).toBe(true);
+  });
+
+  it('纯文档提问（documentCount / documentNames）算一问并提炼胶囊摘要', () => {
+    expect(isPinnableQuestion({ kind: 'user', text: '', documentCount: 1 })).toBe(true);
+    expect(isPinnableQuestion({ kind: 'user', text: '   ', documentNames: ['spec.pdf'] })).toBe(true);
+    expect(isPinnableQuestion({ kind: 'user', text: '', documentCount: 0, documentNames: [] })).toBe(false);
+
+    expect(formatPinnedQuestionDocuments(['spec.pdf'], 1, '[文档]')).toBe('[文档] spec.pdf');
+    expect(formatPinnedQuestionDocuments(['a.pdf', 'b.md'], 2, '[文档]')).toBe('[文档] a.pdf, b.md');
+    expect(formatPinnedQuestionDocuments([], 2, '[文档]')).toBe('[文档]');
+    expect(formatPinnedQuestionDocuments(['spec.pdf'])).toBe('spec.pdf');
+    expect(formatPinnedQuestionDocuments([], 0, '[文档]')).toBe('');
   });
 });

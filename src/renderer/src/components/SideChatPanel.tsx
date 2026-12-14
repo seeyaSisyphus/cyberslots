@@ -6,13 +6,14 @@
  * 面板宽度由 RightDock 统一管理（dock 左缘把手拖拽），此处只受控渲染。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, GitFork, Image as ImageIcon, Square } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import { BackToBottom } from './BackToBottom';
 import { Tip } from './Tip';
 import {
   CHAT_CARD_FRAME,
@@ -23,6 +24,7 @@ import {
 } from './chatColumnLayout';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
+import QuestionPin from './QuestionPin';
 import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
 import { useComposerDraft } from '../hooks/useComposerDraft';
@@ -96,7 +98,11 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     restoreRatio: () => sidechatScrollCache.restoreRatio(sessionId),
     onPersist: (el, atBottom) => sidechatScrollCache.save(sessionId, el, atBottom),
   });
-  const { scrollRef, contentRef } = stick;
+  const { scrollRef, contentRef, atBottom, scrollToBottom, interrupt } = stick;
+  // 稳定化 onBeforeJump 引用，避免每次 render 击穿 memo(QuestionPin)（同 ChatView）。
+  const stickInterruptRef = useRef(interrupt);
+  stickInterruptRef.current = interrupt;
+  const onBeforeJump = useCallback(() => stickInterruptRef.current(), []);
 
   const send = (): void => {
     const value = text.trim();
@@ -134,20 +140,26 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
 
   return (
     <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg" style={{ width }}>
-      <div
-        ref={scrollRef}
-        onScroll={stick.onScroll}
-        className={`min-h-0 flex-1 overflow-x-hidden overflow-y-auto ${CHAT_SCROLLER_GUTTER}`}
-      >
-        <div ref={contentRef} className={`isolate ${CHAT_CONTENT_COLUMN} flex min-w-0 flex-col gap-3 py-3 text-[13px]`}>
-          <ForkSeam
-            anchorText={meta?.forkAnchorText}
-            anchorId={meta?.forkAnchorId}
-            parentId={meta?.parentId}
-            empty={visible.length === 0 && !busy}
-          />
-          {visible.length > 0 && <MessageList sessionId={sessionId} messages={visible} />}
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollRef}
+          onScroll={stick.onScroll}
+          className={`relative h-full overflow-x-hidden overflow-y-auto ${CHAT_SCROLLER_GUTTER}`}
+        >
+          <div ref={contentRef} className={`isolate ${CHAT_CONTENT_COLUMN} flex min-w-0 flex-col gap-3 py-3 text-[13px]`}>
+            <ForkSeam
+              anchorText={meta?.forkAnchorText}
+              anchorId={meta?.forkAnchorId}
+              parentId={meta?.parentId}
+              empty={visible.length === 0 && !busy}
+            />
+            {visible.length > 0 && <MessageList sessionId={sessionId} messages={visible} />}
+          </div>
         </div>
+        {/* 当前提问滚出上缘后钉在顶部的提问胶囊（点击回跳） */}
+        <QuestionPin sessionId={sessionId} messages={visible} scrollRef={scrollRef} onBeforeJump={onBeforeJump} />
+        {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方） */}
+        <BackToBottom show={!atBottom} onClick={scrollToBottom} />
       </div>
 
       <PermissionSheet sessionId={sessionId} />

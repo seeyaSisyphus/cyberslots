@@ -67,10 +67,30 @@ describe('turnOutline — 跨端回合目录单一真源', () => {
     expect(isTurnQuestionMessage(msgs[2]!)).toBe(true);
     expect(isTurnQuestionMessage(msgs[3]!)).toBe(false);
 
-    const out = collectTurnOutline(msgs);
+    const out = collectTurnOutline([
+      ...msgs,
+      { id: 'u-doc-count', kind: 'user', turnId: 5, text: '', documentCount: 2 },
+      {
+        id: 'u-doc-att',
+        kind: 'user',
+        turnId: 6,
+        text: '',
+        attachments: ['/tmp/ws/remote-attachments/12345678-1234-1234-1234-1234567890ab-arch.pdf'],
+      },
+    ]);
     expect(out).toEqual([
       { id: 'u-img', turnIndex: 0, msgIndex: 1, question: '', imageOnly: true },
-      { id: 'u-doc', turnIndex: 1, msgIndex: 2, question: '', imageOnly: true },
+      { id: 'u-doc', turnIndex: 1, msgIndex: 2, question: '', imageOnly: true, documentNames: ['spec.pdf'] },
+      { id: 'u-doc-count', turnIndex: 2, msgIndex: 4, question: '', imageOnly: true, documentCount: 2 },
+      {
+        id: 'u-doc-att',
+        turnIndex: 3,
+        msgIndex: 5,
+        question: '',
+        imageOnly: true,
+        documentCount: 1,
+        documentNames: ['arch.pdf'],
+      },
     ]);
   });
 

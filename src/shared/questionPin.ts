@@ -19,7 +19,11 @@ export interface PinnableQuestionShape {
   text?: unknown;
   /** 手机端：随提问发送的图片数量。 */
   imageCount?: number;
-  /** 桌面端：随提问发送的附件（图片）路径 / 数据。 */
+  /** 手机端：随提问发送的文档数量。 */
+  documentCount?: number;
+  /** 手机端：随提问发送的文档文件名列表。 */
+  documentNames?: readonly string[];
+  /** 桌面端：随提问发送的附件（图片/文档）路径 / 数据。 */
   attachments?: readonly unknown[];
   /** 双端：随提问发送的结构化选区/批注（如纯浏览器批注，`text === ''`）。 */
   selections?: readonly unknown[];
@@ -34,8 +38,28 @@ export function isPinnableQuestion(m: PinnableQuestionShape): boolean {
   const text = typeof m.text === 'string' ? m.text : '';
   if (isStrictSessionLinkReturnText(text)) return false;
   if (text.trim().length > 0) return true;
-  // 纯图片 / 纯批注（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
-  return (m.imageCount ?? 0) > 0 || (m.attachments?.length ?? 0) > 0 || (m.selections?.length ?? 0) > 0;
+  // 纯图片 / 纯文档 / 纯批注（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
+  return (
+    (m.imageCount ?? 0) > 0 ||
+    (m.documentCount ?? 0) > 0 ||
+    (m.documentNames?.length ?? 0) > 0 ||
+    (m.attachments?.length ?? 0) > 0 ||
+    (m.selections?.length ?? 0) > 0
+  );
+}
+
+/** 把用户消息附带的文档清单浓缩为胶囊可读摘要；无文件名但有数量时回退 fallbackLabel。 */
+export function formatPinnedQuestionDocuments(
+  documentNames?: readonly string[],
+  documentCount?: number,
+  fallbackLabel = '',
+): string {
+  const names = (documentNames ?? []).map((n) => n.trim()).filter(Boolean);
+  if (names.length > 0) {
+    const joined = names.join(', ');
+    return fallbackLabel ? `${fallbackLabel} ${joined}` : joined;
+  }
+  return (documentCount ?? 0) > 0 ? fallbackLabel : '';
 }
 
 /** 从空正文提问的 selections 中提炼单行展示摘要（桌面 QuestionPin / TurnOutline 共用）。 */

@@ -9,7 +9,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RemoteMessage, RemoteTurnOutlineItem, RemoteTurnOutlineResult } from '../rpc/protocol';
-import { isPinnableQuestion } from '@shared/questionPin';
+import { formatPinnedQuestionDocuments, isPinnableQuestion } from '@shared/questionPin';
 import { formatSelectionQueuePreview } from '@shared/selectionChips';
 import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { useT } from '../i18n';
@@ -25,8 +25,10 @@ export interface QuestionPinProps {
    *  true 期间不播入场动画、冻结上推位移，避免定位过程中胶囊因目标切换重挂重播
    *  造成的闪动。不写 scrollTop、不接管事务，也不影响上报的目标 id。 */
   jumping?: boolean;
-  /** 局部窗口在全量历史中的起始下标（>0 时上方仍有未加载历史，越过已加载提问顶线后回落回合目录）。 */
+  /** 局部窗口在全量历史中的起始下标（> windowMinStart 时上方仍有未加载历史，越过已加载提问顶线后回落回合目录）。 */
   windowStart?: number;
+  /** 窗口允许追溯的最小全局下标（SideChat 分支传 forkSeedCount，种子前缀不算更早历史）。 */
+  windowMinStart?: number;
   /** 局部窗口内部缺口（[windowGapStart, windowGapEnd) 未加载）；windowGapTailKey 为缺口右侧首项 key。 */
   windowGapStart?: number;
   windowGapEnd?: number;
@@ -83,10 +85,12 @@ function nodeHeightOf(node: HTMLElement): number {
   return h > 0 ? h : node.getBoundingClientRect().height;
 }
 
-function formatOutlineLabel(item: RemoteTurnOutlineItem, imageLabel: string): string {
-  if (item.imageOnly) return imageLabel;
+function formatOutlineLabel(item: RemoteTurnOutlineItem, imageLabel: string, docLabel: string): string {
   const text = (typeof item.question === 'string' ? item.question : '').replace(/\s+/g, ' ').trim();
-  return text || imageLabel;
+  if (text) return text;
+  const docText = formatPinnedQuestionDocuments(item.documentNames, item.documentCount, docLabel);
+  if (docText) return docText;
+  return imageLabel;
 }
 
 function findLastOutlineInRange(
@@ -106,10 +110,12 @@ function resolvePinnedState(opts: {
   userMsgs: readonly Extract<RemoteMessage, { kind: 'user' }>[];
   outlineItems: readonly RemoteTurnOutlineItem[] | null;
   windowStart: number;
+  windowMinStart: number;
   windowGapStart?: number;
   windowGapEnd?: number;
   windowGapTailKey?: string;
   imageLabel: string;
+  docLabel: string;
 }): {
   pinned: { id: string; text: string } | null;
   nextTop: number | undefined;
@@ -120,10 +126,12 @@ function resolvePinnedState(opts: {
     userMsgs,
     outlineItems,
     windowStart,
+    windowMinStart,
     windowGapStart,
     windowGapEnd,
     windowGapTailKey,
     imageLabel,
+    docLabel,
   } = opts;
   const line = scroller.scrollTop + 4;
   let cur: { id: string; text: string } | null = null;
@@ -139,7 +147,8 @@ function resolvePinnedState(opts: {
       const expanded = formatSessionLinkPlainText(typeof m.text === 'string' ? m.text : '', m.sessionLinks);
       const clean = formatSelectionQueuePreview(expanded, m.selections);
       const label = clean.replace(/\s+/g, ' ').trim();
-      cur = { id: m.id, text: label || imageLabel };
+      const docText = formatPinnedQuestionDocuments(m.documentNames, m.documentCount, docLabel);
+      cur = { id: m.id, text: label || docText || imageLabel };
       curNode = node;
     } else {
       nextTop = nodeTop - scroller.scrollTop;
@@ -147,7 +156,8 @@ function resolvePinnedState(opts: {
     }
   }
 
-  const hasGap = windowGapStart != null && windowGapEnd != null && windowGapEnd > windowGapStart;
+  const effWindowGapStart = windowGapStart != null ? Math.max(windowGapStart, windowMinStart) : undefined;
+  const hasGap = effWindowGapStart != null && windowGapEnd != null && windowGapEnd > effWindowGapStart;
   const tailNode = hasGap && windowGapTailKey ? findAnchorNode(scroller, windowGapTailKey) : null;
   const tailNodeTop = tailNode ? nodeTopInScroller(scroller, tailNode) : 0;
   const curNodeTop = curNode ? nodeTopInScroller(scroller, curNode) : 0;
@@ -161,10 +171,11 @@ function resolvePinnedState(opts: {
   let needsOutline = false;
   if (inGapTail && windowGapEnd != null) {
     needsOutline = true;
-    minIdx = cur != null && windowGapStart != null ? windowGapStart : 0;
+    minIdx = cur != null && effWindowGapStart != null ? effWindowGapStart : windowMinStart;
     maxExclusive = windowGapEnd;
-  } else if (cur == null && windowStart > 0) {
+  } else if (cur == null && windowStart > windowMinStart) {
     needsOutline = true;
+    minIdx = windowMinStart;
     maxExclusive = windowStart;
   }
 
@@ -183,7 +194,7 @@ function resolvePinnedState(opts: {
     const hit = findLastOutlineInRange(outlineItems, minIdx, maxExclusive);
     if (hit) {
       return {
-        pinned: { id: hit.id, text: formatOutlineLabel(hit, imageLabel) },
+        pinned: { id: hit.id, text: formatOutlineLabel(hit, imageLabel, docLabel) },
         nextTop,
         needsOutline: true,
       };
@@ -199,6 +210,7 @@ export function QuestionPin({
   hidden,
   jumping,
   windowStart = 0,
+  windowMinStart = 0,
   windowGapStart,
   windowGapEnd,
   windowGapTailKey,
@@ -237,7 +249,8 @@ export function QuestionPin({
   );
 
   const hasOlder =
-    windowStart > 0 || (windowGapStart != null && windowGapEnd != null && windowGapEnd > windowGapStart);
+    windowStart > windowMinStart ||
+    (windowGapStart != null && windowGapEnd != null && windowGapEnd > Math.max(windowGapStart, windowMinStart));
   const sessionOutline = outline?.sessionId === sessionId ? outline : null;
   const hiddenHistoryEnd = Math.max(windowStart, windowGapEnd ?? 0);
   const outlineStale =
@@ -303,10 +316,12 @@ export function QuestionPin({
       userMsgs,
       outlineItems: sessionOutline?.items ?? null,
       windowStart,
+      windowMinStart,
       windowGapStart,
       windowGapEnd,
       windowGapTailKey,
       imageLabel: t('pinnedQuestionImage'),
+      docLabel: t('pinnedQuestionDocument'),
     });
     setWantsOutline((prev) => (prev === res.needsOutline ? prev : res.needsOutline));
     setPinned((prev) =>
@@ -322,6 +337,7 @@ export function QuestionPin({
     t,
     sessionOutline,
     windowStart,
+    windowMinStart,
     windowGapStart,
     windowGapEnd,
     windowGapTailKey,

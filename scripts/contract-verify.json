@@ -5124,6 +5124,26 @@
         "src/main/engine/omp/dialectInbound.ts",
         "src/main/engine/runtimeWire/recorder.ts"
       ]
+    },
+    "810": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/SideChatOverlay.scrollPin.test.tsx",
+        "mobile/src/components/MdMermaid.test.tsx",
+        "mobile/src/components/QuestionPin.test.tsx",
+        "mobile/src/pages/messageWindow.test.ts"
+      ],
+      "owner": [
+        "mobile/src/services/jumpLockSignal.ts",
+        "mobile/src/pages/session/useJumpLock.ts",
+        "mobile/src/pages/session/sessionScrollHelpers.ts",
+        "mobile/src/components/SideChatOverlay.tsx",
+        "mobile/src/components/QuestionPin.tsx",
+        "mobile/src/pages/messageWindow.ts",
+        "mobile/src/components/TurnStats.tsx",
+        "mobile/src/components/ActivityGroup.tsx",
+        "mobile/src/components/MdMermaid.tsx"
+      ]
     }
   }
 }

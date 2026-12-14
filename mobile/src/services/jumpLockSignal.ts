@@ -12,16 +12,35 @@
  *
  * 约定：只有定位事务的建立/释放能改这个值；任何读取方在 true 期间都不得写 scrollTop。
  */
-let jumpLockActive = false;
+export type JumpLockOwner = string | symbol;
+
+const activeLocks = new Map<JumpLockOwner, string>();
 
 /** 定位事务是否进行中（飞行 / 抗漂移 hold 均算）。 */
 export function isJumpLockActive(): boolean {
-  return jumpLockActive;
+  return activeLocks.size > 0;
 }
 
-/** 仅供 SessionPage 的定位事务调用（beginJump 置 true、cancelJump 置 false）。 */
-export function setJumpLockActive(active: boolean): void {
-  jumpLockActive = active;
+/** 查询指定会话当前是否被定位事务锁住（空串锁代表未绑会话的兼容调用；空串查询退回任意锁）。 */
+export function isJumpLockActiveForSession(sessionId: string): boolean {
+  if (!sessionId) return activeLocks.size > 0;
+  for (const lockedSessionId of activeLocks.values()) {
+    if (lockedSessionId === '' || lockedSessionId === sessionId) return true;
+  }
+  return false;
+}
+
+/** 由各端定位事务（SessionPage / SideChatOverlay）按各自 owner 标记启停，避免多事务并发互相踩踏。 */
+export function setJumpLockActive(
+  active: boolean,
+  owner: JumpLockOwner = 'default',
+  sessionId = '',
+): void {
+  if (active) {
+    activeLocks.set(owner, sessionId);
+  } else {
+    activeLocks.delete(owner);
+  }
 }
 
 export interface JumpTarget {
@@ -29,23 +48,48 @@ export interface JumpTarget {
   nonce: number;
 }
 
-let jumpTarget: JumpTarget | null = null;
+interface ScopedTargetEntry {
+  sessionId: string;
+  target: JumpTarget;
+}
+
+const activeTargets = new Map<JumpLockOwner, ScopedTargetEntry>();
+let cachedJumpTarget: JumpTarget | null = null;
 let jumpTargetNonce = 0;
 const targetListeners = new Set<() => void>();
 
-/** 当前定位事务的目标消息（含单调 nonce 以区分同目标重复点击）。 */
-export function getJumpTarget(): JumpTarget | null {
-  return jumpTarget;
+function selectLatestTarget(sessionId?: string): JumpTarget | null {
+  let latest: JumpTarget | null = null;
+  for (const entry of activeTargets.values()) {
+    if (sessionId && entry.sessionId !== '' && entry.sessionId !== sessionId) continue;
+    if (!latest || entry.target.nonce > latest.nonce) latest = entry.target;
+  }
+  return latest;
 }
 
-/** 由定位事务在起步与收尾时更新，驱动 WorkedForRow 等折叠容器按需自动展开。 */
-export function setJumpTarget(messageId: string | null): void {
+/** 当前定位事务的目标消息（含单调 nonce 以区分同目标重复点击；多事务共存时取最新发起者）。 */
+export function getJumpTarget(): JumpTarget | null {
+  return cachedJumpTarget;
+}
+
+/** 按 sessionId 查询当前定位目标（保留各自稳定 JumpTarget 引用供 useSyncExternalStore 消费）。 */
+export function getJumpTargetForSession(sessionId: string): JumpTarget | null {
+  if (!sessionId) return cachedJumpTarget;
+  return selectLatestTarget(sessionId);
+}
+
+/** 由定位事务在起步与收尾时按 owner + sessionId 更新，驱动 WorkedForRow 等折叠容器按需自动展开。 */
+export function setJumpTarget(
+  messageId: string | null,
+  owner: JumpLockOwner = 'default',
+  sessionId = '',
+): void {
   if (messageId === null) {
-    if (jumpTarget === null) return;
-    jumpTarget = null;
+    if (!activeTargets.delete(owner)) return;
   } else {
-    jumpTarget = { messageId, nonce: ++jumpTargetNonce };
+    activeTargets.set(owner, { sessionId, target: { messageId, nonce: ++jumpTargetNonce } });
   }
+  cachedJumpTarget = selectLatestTarget();
   for (const listener of targetListeners) listener();
 }
 

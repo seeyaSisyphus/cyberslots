@@ -9,28 +9,39 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { formatPinnedQuestionSelections, isPinnableQuestion } from '@shared/questionPin';
+import { formatPinnedQuestionDocuments, formatPinnedQuestionSelections, isPinnableQuestion } from '@shared/questionPin';
 import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import type { UnifiedMessage } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { CHAT_CONTENT_COLUMN, CHAT_SCROLL_OVERLAY_GUTTER } from './chatColumnLayout';
+import { uploadedDocumentNames } from './UserDocumentChips';
 
 const RESIZE_THROTTLE_MS = 200;
+
+function escapeAttrValue(id: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(id)
+    : id.replace(/["\\]/g, '\\$&');
+}
 
 function QuestionPin({
   sessionId,
   scrollRef,
+  messages: messagesProp,
   onBeforeJump,
 }: {
   sessionId: string;
   scrollRef: React.RefObject<HTMLDivElement>;
+  /** 可选显式消息源（供 SideChatPanel 传入跳过 forkSeedCount 且含 pending 的可见切片）。 */
+  messages?: readonly UnifiedMessage[];
   /** 跳转前回调：置粘性打断，防止落点被在途推流（drip + ResizeObserver）拽回底部。 */
   onBeforeJump?: () => void;
 }): JSX.Element | null {
   const t = useT();
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages);
+  const storeMessages = useChatStore((s) => (messagesProp ? undefined : s.ui[sessionId]?.messages));
+  const messages = messagesProp ?? storeMessages;
   const [pinned, setPinned] = useState<{ id: string; text: string } | null>(null);
   // 下一条提问逼近顶缘时把胶囊往上推出去的位移（≤0，sticky 分组头手感）。
   const [push, setPush] = useState(0);
@@ -50,7 +61,14 @@ function QuestionPin({
     const prev = prevUserMsgsRef.current;
     if (
       prev.length === next.length &&
-      prev.every((p, idx) => p.id === next[idx]!.id && p.text === next[idx]!.text && p.selections === next[idx]!.selections && p.sessionLinks === next[idx]!.sessionLinks)
+      prev.every(
+        (p, idx) =>
+          p.id === next[idx]!.id &&
+          p.text === next[idx]!.text &&
+          p.attachments === next[idx]!.attachments &&
+          p.selections === next[idx]!.selections &&
+          p.sessionLinks === next[idx]!.sessionLinks,
+      )
     ) {
       return prev;
     }
@@ -67,11 +85,19 @@ function QuestionPin({
     let cur: { id: string; text: string } | null = null;
     let nextTop: number | undefined; // 下一条提问顶缘相对视口的 y
     for (const m of userMsgs) {
-      const node = scroller.querySelector(`[data-msg-id="${m.id}"]`);
+      const node = scroller.querySelector(`[data-msg-id="${escapeAttrValue(m.id)}"]`);
       if (!(node instanceof HTMLElement)) continue;
       if (node.offsetTop + node.offsetHeight < line) {
         const label = formatSessionLinkPlainText(m.text, m.sessionLinks).replace(/\s+/g, ' ').trim();
-        cur = { id: m.id, text: label || formatPinnedQuestionSelections(m.selections) || t('pinnedQuestionImage') };
+        const docLabel = formatPinnedQuestionDocuments(
+          uploadedDocumentNames(m.attachments),
+          undefined,
+          t('pinnedQuestionDocument'),
+        );
+        cur = {
+          id: m.id,
+          text: label || formatPinnedQuestionSelections(m.selections) || docLabel || t('pinnedQuestionImage'),
+        };
       } else {
         nextTop = node.offsetTop - scroller.scrollTop;
         break;
@@ -127,7 +153,7 @@ function QuestionPin({
 
   const jump = (): void => {
     const scroller = scrollRef.current;
-    const node = scroller?.querySelector(`[data-msg-id="${pinned.id}"]`);
+    const node = scroller?.querySelector(`[data-msg-id="${escapeAttrValue(pinned.id)}"]`);
     if (scroller && node instanceof HTMLElement) {
       // 先打断跟随再跳：回看本轮提问是「用户明确要看历史」的意图，落点不得被拽回。
       onBeforeJump?.();

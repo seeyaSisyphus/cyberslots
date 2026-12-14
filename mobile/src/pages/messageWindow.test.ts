@@ -4,6 +4,7 @@ import type { RemoteMessage } from '../rpc/protocol';
 import {
   applyOlderSlice,
   canApplyOlderSlice,
+  clampOlderPageToMinStart,
   emptyWindow,
   hasOlderMessages,
   raceSeedHistory,
@@ -11,6 +12,8 @@ import {
   mergeOlderWindow,
   mergeTailWindow,
   olderPageAnchorId,
+  runJumpOlderPaging,
+  sliceMessagesAfterSeed,
   windowFromTail,
 } from './messageWindow';
 
@@ -184,5 +187,132 @@ describe('messageWindow', () => {
       expect(atZero.next.start).toBe(0);
       expect(hasOlderMessages(atZero.next)).toBe(false);
     }
+  });
+
+  it('sliceMessagesAfterSeed 与 clampOlderPageToMinStart 正确处理跨越 forkSeedCount 的缺口与越界页', async () => {
+    const seed = 20;
+    // gap=[10, 30) 跨越 seed=20：items=[5..9, 30..34]
+    const gapWindow = {
+      sessionId: 'br',
+      total: 35,
+      start: 5,
+      gap: { start: 10, end: 30 },
+      items: [...range(5, 10), ...range(30, 35)],
+    };
+    expect(sliceMessagesAfterSeed(gapWindow, seed).map((m) => m.id)).toEqual(['30', '31', '32', '33', '34']);
+
+    // beforeId 返回越界页 [15..29], start=15：夹紧至 seed=20 后仅保留 [20..29]
+    const rawPage = { items: range(15, 30), start: 15, total: 35 };
+    const clamped = clampOlderPageToMinStart(rawPage, seed);
+    expect(clamped.start).toBe(20);
+    expect(clamped.items.map((m) => m.id)).toEqual(range(20, 30).map((m) => m.id));
+
+    const filled = applyOlderSlice(gapWindow, gapWindow, 20, clamped.items, clamped.total, clamped.start, seed);
+    expect(filled && filled !== 'satisfied').toBe(true);
+    if (filled && filled !== 'satisfied') {
+      expect(filled.next.gap).toEqual({ start: 10, end: 20 });
+      expect(hasOlderMessages(filled.next, seed)).toBe(false);
+      expect(sliceMessagesAfterSeed(filled.next, seed).map((m) => m.id)).toEqual(range(20, 35).map((m) => m.id));
+    }
+
+    // 所有返回的 beforeId 条目都落在 seed 之下时（clamped items=[], start=20）：收窄 gap / start 至 seed
+    const driftedGap = {
+      sessionId: 'br',
+      total: 30,
+      start: 5,
+      gap: { start: 10, end: 25 },
+      items: [...range(5, 10), ...range(25, 30)],
+    };
+    const clampedEmpty = clampOlderPageToMinStart({ items: range(15, 20), start: 15, total: 30 }, seed);
+    expect(clampedEmpty).toEqual({ items: [], start: 20, total: 30 });
+    const shrunk = applyOlderSlice(driftedGap, driftedGap, 20, clampedEmpty.items, clampedEmpty.total, clampedEmpty.start, seed);
+    expect(shrunk && shrunk !== 'satisfied').toBe(true);
+    if (shrunk && shrunk !== 'satisfied') {
+      expect(shrunk.next.gap).toEqual({ start: 10, end: 20 });
+      expect(hasOlderMessages(shrunk.next, seed)).toBe(false);
+    }
+
+    // runJumpOlderPaging 同样夹紧 beforeId 返回的 start < minStart 页，绝不把父种子合入窗口
+    let win = windowFromTail('br', 30, range(24, 30));
+    await runJumpOlderPaging({
+      sessionId: 'br',
+      targetMessageId: '20',
+      minStart: seed,
+      getWindow: () => win,
+      keepPaging: () => true,
+      getPageLimit: () => 50,
+      fetchPage: async () => ({ items: range(16, 24), start: 16, total: 30 }),
+      onFetched: () => undefined,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => undefined,
+    });
+    expect(win.start).toBe(20);
+    expect(win.items.map((m) => m.id)).toEqual(range(20, 30).map((m) => m.id));
+  });
+
+  it('applyOlderSlice 在 snap.gap 存在但并发 refetch 已闭合 cur.gap 且返回空切片+有效 resolvedStart 时不抛异常', async () => {
+    const seed = 20;
+    const snapGap = {
+      sessionId: 'br',
+      total: 30,
+      start: 5,
+      gap: { start: 10, end: 25 },
+      items: [...range(5, 10), ...range(25, 30)],
+    };
+    // 场景 1：在途期间 refetch 已把缺口补齐并覆盖更多内容（cur.gap === undefined, total >= snap.total, start <= snap.start）
+    const curClosed = {
+      sessionId: 'br',
+      total: 31,
+      start: 5,
+      items: range(5, 31),
+    };
+    expect(() => applyOlderSlice(curClosed, snapGap, 20, [], 30, 20, seed)).not.toThrow();
+    expect(applyOlderSlice(curClosed, snapGap, 20, [], 30, 20, seed)).toBe('satisfied');
+
+    // 场景 2：在途期间 undo 截断历史使 cur.gap 消失且 total < snap.total -> 返回 null 触发重试，绝不崩溃
+    const curTruncated = {
+      sessionId: 'br',
+      total: 22,
+      start: 5,
+      items: range(5, 22),
+    };
+    expect(() => applyOlderSlice(curTruncated, snapGap, 20, [], 30, 20, seed)).not.toThrow();
+    expect(applyOlderSlice(curTruncated, snapGap, 20, [], 30, 20, seed)).toBeNull();
+
+    // 场景 3：cur.gap 仍在但并发 refetch 将 cur.gap.end 推远超过 snap.gap.end，此时空切片+resolvedStart<=minStart 不得把新缺口裁掉
+    const curAdvancedGap = {
+      sessionId: 'br',
+      total: 35,
+      start: 5,
+      gap: { start: 10, end: 30 },
+      items: [...range(5, 10), ...range(30, 35)],
+    };
+    expect(applyOlderSlice(curAdvancedGap, snapGap, 20, [], 30, 20, seed)).toBeNull();
+
+    // 场景 4：runJumpOlderPaging 期间并发 refetch 闭合 gap，且服务端返回的 beforeId 全落在 seed 之下被裁空
+    let win: ReturnType<typeof windowFromTail> = snapGap;
+    await runJumpOlderPaging({
+      sessionId: 'br',
+      targetMessageId: '21',
+      minStart: seed,
+      getWindow: () => win,
+      keepPaging: () => true,
+      getPageLimit: () => 50,
+      fetchPage: async () => {
+        // 模拟 fetch 途中并发 refetch 闭合了 cur.gap
+        win = curClosed;
+        return { items: range(15, 20), start: 15, total: 30 };
+      },
+      onFetched: () => undefined,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => undefined,
+    });
+    expect(win).toEqual(curClosed);
   });
 });

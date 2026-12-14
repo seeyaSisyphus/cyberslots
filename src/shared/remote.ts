@@ -2533,6 +2533,8 @@ export interface RemoteTurnOutlineItem {
   msgIndex: number;
   question: string;
   imageOnly?: boolean;
+  documentCount?: number;
+  documentNames?: string[];
   heading?: string;
   snippet?: string;
 }

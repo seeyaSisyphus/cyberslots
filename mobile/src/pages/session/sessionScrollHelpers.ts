@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { MobileMsgKey } from '../../i18n';
 import type { RemoteEngineSwitchPlan } from '../../rpc/protocol';
-import { isJumpLockActive } from '../../services/jumpLockSignal';
+import { isJumpLockActiveForSession } from '../../services/jumpLockSignal';
 
 export const REFETCH_DELAYS = [150, 1000, 3500];
 /** 停止确认超时（与桌面 chatStore.cancelSession 的 15s 兜底同值）：超过则判定
@@ -226,7 +226,7 @@ export const scrollCache = new Map<string, ScrollSnapshot>();
 export function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
   // 定位事务进行中（视口处于「飞往落点」的中间态）不落盘离底位置：此时 ratio 是半程值，
   // 切会话往返还回半程 —— 由事务统一闸掉，释放时再补一次最终落点（见 cancelJump）。
-  if (isJumpLockActive() && !atBottom) return;
+  if (isJumpLockActiveForSession(id) && !atBottom) return;
   const maxScroll = el.scrollHeight - el.clientHeight;
   const ratio = maxScroll > 0 ? el.scrollTop / maxScroll : 1;
   scrollCache.delete(id); // 重新插入以刷新 insertion order（LRU）

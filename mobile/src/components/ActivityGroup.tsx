@@ -10,7 +10,7 @@
  * （`.collapsible`，与既有折叠容器同一 house curve），不做滚动补偿。
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
 import {
   collapseSnapshotRuns,
@@ -34,7 +34,8 @@ import { isToolCallActive } from '@shared/toolCallActivity';
 import { fmtElapsed } from '@shared/format';
 import type { RemoteMessage } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
-import { getJumpTarget, subscribeJumpTarget, type JumpTarget } from '../services/jumpLockSignal';
+import { getJumpTargetForSession, subscribeJumpTarget, type JumpTarget } from '../services/jumpLockSignal';
+import { useSessionId } from './sessionScope';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
@@ -115,7 +116,9 @@ export function ActivityGroup({
   const { toolSummaryOpen, settleCollapse, thinkingOpen } = useFoldDefaults();
   const [summaryUserOpen, setSummaryUserOpen] = useState<boolean | null>(null);
   const summaryOpen = summaryUserOpen ?? toolSummaryOpen;
-  const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
+  const sessionId = useSessionId();
+  const getSessionJumpTarget = useCallback(() => getJumpTargetForSession(sessionId), [sessionId]);
+  const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getSessionJumpTarget, () => null);
   const containsJumpTarget = jumpTarget != null && group.entries.some((e) => e.id === jumpTarget.messageId);
   useLayoutEffect(() => {
     if (containsJumpTarget && !windowOpen) {

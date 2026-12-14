@@ -27,11 +27,13 @@ import type { SessionSharedRefs } from './sessionSharedRefs';
 export interface UseJumpLockParams {
   sessionId: string;
   refs: SessionSharedRefs;
+  minStart?: number;
   loadOlder: (opts?: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' }) => Promise<void>;
-  loadAllOlder: (opts?: { auto?: boolean }) => Promise<void>;
+  loadAllOlder?: (opts?: { auto?: boolean }) => Promise<void>;
   enqueueWindowUpdate: (mutate: (cur: MessageWindow) => MessageWindow | null) => Promise<boolean>;
-  queueAutoLoad: (delay: number) => void;
+  queueAutoLoad?: (delay: number) => void;
   setAtBottom: Dispatch<SetStateAction<boolean>>;
+  enableSearchHighlight?: boolean;
 }
 
 export interface UseJumpLockResult {
@@ -47,11 +49,13 @@ export interface UseJumpLockResult {
 export function useJumpLock({
   sessionId,
   refs,
+  minStart = 0,
   loadOlder,
   loadAllOlder,
   enqueueWindowUpdate,
   queueAutoLoad,
   setAtBottom,
+  enableSearchHighlight = true,
 }: UseJumpLockParams): UseJumpLockResult {
   const {
     listRef,
@@ -89,6 +93,8 @@ export function useJumpLock({
   /** search-flash 摘除定时器：**按节点记账**。单句柄会在换目标时顶掉旧节点的摘除，
    *  使旧 class 永久残留（见 flashJumpNode）。 */
   const jumpFlashTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
+  const signalOwnerRef = useRef<symbol | null>(null);
+  if (!signalOwnerRef.current) signalOwnerRef.current = Symbol('jump-lock');
   /** 定位事务飞行中的**展示态**（只下发给吸顶胶囊，不参与任何滚动判定）：
    *  beginJumpToMessage 置 true、cancelJump 置 false。 */
   const [jumping, setJumping] = useState(false);
@@ -202,8 +208,8 @@ export function useJumpLock({
     const targetId = lock.messageId;
     const align = lock.align;
     lock.active = false;
-    setJumpLockActive(false);
-    if (reason !== 'restart') setJumpTarget(null);
+    setJumpLockActive(false, signalOwnerRef.current!);
+    if (reason !== 'restart') setJumpTarget(null, signalOwnerRef.current!);
     setJumping(false);
     lock.phase = 'idle';
     lock.messageId = '';
@@ -231,7 +237,7 @@ export function useJumpLock({
       } else if (pendingOlderLoadRef.current) {
         pendingOlderLoadRef.current = false;
         const w = windowRef.current;
-        if (w.sessionId === sessionId && shouldAutoWarmOlder(w) && document.visibilityState !== 'hidden') {
+        if (queueAutoLoad && w.sessionId === sessionId && shouldAutoWarmOlder(w) && document.visibilityState !== 'hidden') {
           queueAutoLoad(0);
         }
       }
@@ -335,7 +341,7 @@ export function useJumpLock({
       else if (
         !lock.askedOlder &&
         now - lock.missingSince >= JUMP_MISSING_LOAD_OLDER_MS &&
-        hasOlderMessages(windowRef.current) &&
+        hasOlderMessages(windowRef.current, minStart) &&
         !loadingOlderRef.current
       ) {
         lock.askedOlder = true;
@@ -486,8 +492,8 @@ export function useJumpLock({
     const lock = jumpLockRef.current;
     jumpEpochRef.current += 1;
     lock.active = true;
-    setJumpLockActive(true);
-    setJumpTarget(messageId);
+    setJumpLockActive(true, signalOwnerRef.current!, sessionId);
+    setJumpTarget(messageId, signalOwnerRef.current!, sessionId);
     setJumping(true);
     lock.messageId = messageId;
     lock.align = opts.align ?? 'start';
@@ -552,7 +558,7 @@ export function useJumpLock({
         await olderInFlightRef.current;
       }
       if (!keepPaging()) return;
-      if (!windowRef.current.gap && windowRef.current.start <= FULL_LOAD_PAGE) {
+      if (loadAllOlder && !windowRef.current.gap && windowRef.current.start - minStart <= FULL_LOAD_PAGE) {
         await loadAllOlder();
         if (!keepPaging()) return;
       }
@@ -561,6 +567,7 @@ export function useJumpLock({
         runJumpOlderPaging({
           sessionId,
           targetMessageId: msgId,
+          minStart,
           keepPaging,
           getWindow: () => windowRef.current,
           getPageLimit: () => Math.min(adaptivePageLimit(sessionId, FULL_LOAD_PAGE), OLDER_PAGE_MAX_WITH_ANCHOR),
@@ -578,7 +585,7 @@ export function useJumpLock({
     } finally {
       const lock = jumpLockRef.current;
       if (jumpEpochRef.current === myEpoch && lock.active && lock.messageId === msgId && lock.pagingOlder) {
-        if (targetLoaded() || !hasOlderMessages(windowRef.current)) lock.askedOlder = true;
+        if (targetLoaded() || !hasOlderMessages(windowRef.current, minStart)) lock.askedOlder = true;
         const el = listRef.current;
         if (el) finishJumpPaging(lock, el);
         else lock.pagingOlder = false;
@@ -612,7 +619,7 @@ export function useJumpLock({
 
   // 搜索定位与高亮：点击搜索结果进入会话后，平滑居中滚动到目标消息并高亮闪烁。
   useEffect(() => {
-    if (!searchHighlight || searchHighlight.sessionId !== sessionId) return;
+    if (!enableSearchHighlight || !searchHighlight || searchHighlight.sessionId !== sessionId) return;
     const targetId = searchHighlight.messageId;
     if (!targetId) {
       useRemoteStore.getState().setSearchHighlight(null);

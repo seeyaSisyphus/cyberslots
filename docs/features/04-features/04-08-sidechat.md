@@ -174,4 +174,12 @@
 
 **行为口诀**：**「同一列里的边距只有一个真源 —— 分支面板不许自带一套 px，分隔线两侧必须对称」**。
 
+## 吸顶提问胶囊 + 回到底部悬浮钮接入（2026-12-14，功能设计遗漏补齐，详见 [§4.24](04-24-question-pin.md)）
+
+**用户诉求与判据**：用户问「sidechat 怎么没有提问被滚出视窗后的悬浮气泡」，确认该浮层即 `QuestionPin` 后拍板「吸顶胶囊和回到底部的，sidechat 双端都要」。判据为**功能设计遗漏** —— `QuestionPin` / `BackToBottom` 只按「主对话 `ChatView` 宿主」规划过挂载面，`SideChatPanel` 作为简化 mini 面板只有裸滚动容器 + `MessageList`，没有这层视口浮层。
+
+**实现**：`<aside>` 内新增 `relative min-h-0 flex-1` 包裹（`scrollRef` 补 `relative h-full` 作 `offsetParent`），滚动区之后挂 `<QuestionPin sessionId messages={visible} scrollRef onBeforeJump />` 与 `<BackToBottom show={!atBottom} onClick={scrollToBottom} />`；`messages` 传 `forkSeedCount` 之后且含 pending 的可见切片（分支继承的父历史不钉），`onBeforeJump` 取 `useStickToBottom` 的 `interrupt` 并经 ref 稳定引用。
+
+**验证与待实测**：新增 `SideChatPanel.scrollPin.test.tsx`，与手机端合计 **29 文件 / 219 例全绿**（未跑全量）；**待用户实测**：分支多轮长回答上翻 → 胶囊出现并可平滑回跳、离底出现 `↓` 可回底。
+
 > [← 返回总览](../index.md)

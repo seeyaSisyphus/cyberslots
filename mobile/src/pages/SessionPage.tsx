@@ -114,7 +114,7 @@ import WorkflowRailPill from '../components/WorkflowRailPill';
 import { hasInFlightTurn, shouldShowTailIndicator, turnActiveOf } from '../components/activityTail';
 import { useLiveStreamMessages } from '../hooks/useLiveStream';
 import { translate, useI18nStore, useT } from '../i18n';
-import { hasOlderMessages, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
+import { findGapAnchorKey, hasOlderMessages, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import { useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
 import { SessionComposerFooter } from './session/SessionComposerFooter';
 import { SessionHeader } from './session/SessionHeader';
@@ -1367,17 +1367,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (tailClosed || indicatorGone) repaintScrollStrip();
   }, [tailVisible, tailState.open, repaintScrollStrip]);
 
-  const gapAnchorKey = useMemo(() => {
-    const gap = msgWindow.gap;
-    if (!gap) return null;
-    const tailStart = Math.max(0, gap.start - msgWindow.start);
-    const tailIds = new Set(msgWindow.items.slice(tailStart).map((m) => m.id));
-    for (const it of items) {
-      const headId = renderItemHeadId(it);
-      if (headId && tailIds.has(headId)) return renderItemKey(it);
-    }
-    return null;
-  }, [items, msgWindow]);
+  const gapAnchorKey = useMemo(() => findGapAnchorKey(items, msgWindow), [items, msgWindow]);
   gapAnchorKeyRef.current = gapAnchorKey;
 
   const turnTexts = useTurnTexts(messages);

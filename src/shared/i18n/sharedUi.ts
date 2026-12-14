@@ -33,6 +33,7 @@ export const sharedUiZh = {
   contextNotCompacted: "未发生压缩",
   compacting: "正在压缩上下文…",
   tokensSaved: "释放",
+  pinnedQuestionDocument: "[文档]",
 } as const;
 
 export type SharedUiI18nKey = keyof typeof sharedUiZh;
@@ -67,4 +68,5 @@ export const sharedUiEn: Record<SharedUiI18nKey, string> = {
   contextNotCompacted: "No compaction happened",
   compacting: "Compacting context…",
   tokensSaved: "Saved",
+  pinnedQuestionDocument: "[Document]",
 };

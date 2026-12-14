@@ -12,10 +12,11 @@
  *    「本条提问之后、下一条提问之前的首条 text」位置配对，兼容全量历史形态。
  */
 
+import { FILE_CHIP_IMAGE_RE } from './fileChips';
+import { displayAttachmentName, isRemoteUploadPath } from './mobileAttachmentPolicy';
 import { formatPinnedQuestionSelections, isPinnableQuestion } from './questionPin';
 import type { SessionLinkDraftItem } from './sessionLink';
 import { formatSessionLinkPlainText } from './sessionLinkChips';
-import { isStrictSessionLinkReturnText } from './sessionLinkReturn';
 
 /** 2 轮及以上问答才显示回合导航（桌面刻度条与手机标题菜单「回合目录」共用）。 */
 export const MIN_TURNS = 2;
@@ -51,6 +52,10 @@ export interface TurnOutlineItem {
   question: string;
   /** 纯图片或纯文档提问（无文字正文，消费端据此展示 `[图片]` 等本地化占位）。 */
   imageOnly?: boolean;
+  /** 纯文档提问的文档数量（与 imageOnly 并存以兼容旧端）。 */
+  documentCount?: number;
+  /** 纯文档提问的文档名称列表（供胶囊与目录优先展示文档名）。 */
+  documentNames?: string[];
   /** 本轮 AI 回复中的首个 Markdown 标题（`# ~ ###`）。 */
   heading?: string;
   /** 本轮 AI 回复清洗 Markdown 后的纯文本摘要（已剥除首个标题前缀）。 */
@@ -59,11 +64,31 @@ export interface TurnOutlineItem {
 
 /** 该 user 消息是否算作一轮有效用户提问（覆盖图片 + 文档无文字提问，排除赛马结果卡）。 */
 export function isTurnQuestionMessage(m: TurnOutlineSourceMessage): boolean {
-  if (m.kind !== 'user') return false;
-  if (m.raceResult) return false;
-  if (isStrictSessionLinkReturnText(m.text)) return false;
-  if (isPinnableQuestion(m)) return true;
-  return (m.documentCount ?? 0) > 0 || (m.documentNames?.length ?? 0) > 0;
+  return isPinnableQuestion(m);
+}
+
+function extractOutlineDocuments(
+  msg: TurnOutlineSourceMessage,
+): { documentCount?: number; documentNames?: string[] } {
+  const names = (msg.documentNames ?? []).map((n) => n.trim()).filter(Boolean);
+  if (names.length > 0) {
+    return {
+      ...(typeof msg.documentCount === 'number' && msg.documentCount > 0 ? { documentCount: msg.documentCount } : {}),
+      documentNames: names,
+    };
+  }
+  if ((msg.documentCount ?? 0) > 0) {
+    return { documentCount: msg.documentCount };
+  }
+  if (Array.isArray(msg.attachments)) {
+    const docs = msg.attachments.filter(
+      (p): p is string => typeof p === 'string' && !FILE_CHIP_IMAGE_RE.test(p) && isRemoteUploadPath(p),
+    );
+    if (docs.length > 0) {
+      return { documentCount: docs.length, documentNames: docs.map(displayAttachmentName) };
+    }
+  }
+  return {};
 }
 
 /** 从有序消息序列提炼回合目录列表（oldest → newest）。 */
@@ -129,7 +154,12 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
       msgIndex: pos,
       question,
     };
-    if (!question) item.imageOnly = true;
+    if (!question) {
+      item.imageOnly = true;
+      const docs = extractOutlineDocuments(msg);
+      if (docs.documentCount !== undefined) item.documentCount = docs.documentCount;
+      if (docs.documentNames !== undefined) item.documentNames = docs.documentNames;
+    }
     if (heading) item.heading = heading;
     if (snippet) item.snippet = snippet.slice(0, SNIPPET_MAX_CHARS);
     turns.push(item);
