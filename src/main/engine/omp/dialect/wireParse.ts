@@ -80,6 +80,47 @@ export function asyncJobOf(envelope: unknown): Record<string, unknown> | undefin
   return details && isRecord(details.async) ? details.async : undefined;
 }
 
+/**
+ * 巨型诊断字段裁剪（2026-12-14 omp `details.trace` 风暴事故）。
+ *
+ * omp 的 bash 工具把每次 fork 累积进 `details.trace.units[]`，并随进度/终态帧全量重发
+ * （实测单帧 2.9MB）。`trace` 在本仓库**没有任何功能消费方** —— 真正被读取的是
+ * `details.async`（后台任务生命周期）、`details.jobs` / `details.cancelled`（批量任务）、
+ * `details.progress`（进度）与 `details.resolvedPath` / `details.path`（文件 locations），
+ * 这些键一律原样保留。只把超过 16KiB 的诊断字段换成摘要（体量 + 事件数），
+ * 小 trace 原样保留（常规命令零行为变化）。不改动入参，未裁剪时返回原对象。
+ */
+const OVERSIZED_DIAGNOSTIC_KEYS = new Set(['trace']);
+const MAX_DIAGNOSTIC_BYTES = 16 * 1024;
+
+export function stripOversizedToolDiagnostics<T>(envelope: T): T {
+  if (!isRecord(envelope) || !isRecord(envelope.details)) return envelope;
+  const details = envelope.details;
+  let patched: Record<string, unknown> | undefined;
+  for (const key of Object.keys(details)) {
+    if (!OVERSIZED_DIAGNOSTIC_KEYS.has(key)) continue;
+    const value = details[key];
+    if (value === undefined) continue;
+    let bytes: number;
+    try {
+      bytes = JSON.stringify(value)?.length ?? 0;
+    } catch {
+      continue; // 循环引用等异常结构：不碰，交给下游原有容错
+    }
+    if (bytes <= MAX_DIAGNOSTIC_BYTES) continue;
+    patched ??= { ...details };
+    const units = isRecord(value) && Array.isArray(value.units) ? value.units.length : undefined;
+    patched[key] = {
+      omitted: true,
+      bytes,
+      ...(units !== undefined ? { events: units } : {}),
+      reason: 'oversized engine diagnostics stripped (omp trace-storm guard)',
+    };
+  }
+  if (!patched) return envelope;
+  return { ...envelope, details: patched } as T;
+}
+
 /** 文件工具终态的 `details.resolvedPath` → locations。 */
 export function resolvedToolLocationsFor(toolName: string, value: unknown): string[] | undefined {
   if (toolName !== 'edit' && toolName !== 'write') return undefined;

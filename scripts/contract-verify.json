@@ -5110,6 +5110,20 @@
         "electron-builder-mac.yml",
         ".github/workflows/release.yml"
       ]
+    },
+    "809": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/omp/rpcTransport.test.ts",
+        "src/main/engine/runtimeWire/recorder.test.ts",
+        "src/main/engine/omp/dialectInbound.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/omp/rpcTransport.ts",
+        "src/main/engine/omp/dialect/wireParse.ts",
+        "src/main/engine/omp/dialectInbound.ts",
+        "src/main/engine/runtimeWire/recorder.ts"
+      ]
     }
   }
 }

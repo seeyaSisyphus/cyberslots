@@ -25,7 +25,7 @@ import {
   toolCardContentFor,
 } from './ompWire';
 import type { OmpFrame } from './rpcTransport';
-import { resultText, toolResultLocationsFor } from './toolResult';
+import { resultText, stripOversizedToolDiagnostics, toolResultLocationsFor } from './toolResult';
 import { resolvedToolLocationsFor } from './ompWire';
 
 export interface OmpDecodedNarrationBlock {
@@ -236,26 +236,31 @@ export function decodeOmpInboundFrame(
       };
       break;
     }
-    case 'tool_execution_update':
+    case 'tool_execution_update': {
+      // 超大诊断字段（details.trace）在此裁剪：本事件把信封透传给下游（工具卡/消息库/子代理
+      // 协调器），不裁则 3MB 级诊断对象随每次进度刷新进入消息库与跨端推送。
+      const partialResult = stripOversizedToolDiagnostics(frame.partialResult);
       event = {
         kind: 'tool_execution_update',
         toolCallId: str(frame.toolCallId) ?? '',
         toolName: str(frame.toolName) ?? '',
-        text: resultText(frame.partialResult),
-        partialResult: frame.partialResult,
+        text: resultText(partialResult),
+        partialResult,
       };
       break;
+    }
     case 'tool_execution_end': {
       const toolName = str(frame.toolName) ?? '';
+      const result = stripOversizedToolDiagnostics(frame.result);
       event = {
         kind: 'tool_execution_end',
         toolCallId: str(frame.toolCallId) ?? '',
         toolName,
-        text: resultText(frame.result),
-        locations: toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result),
-        detached: str(asyncJobOf(frame.result)?.state) === 'running',
+        text: resultText(result),
+        locations: toolResultLocationsFor(toolName, result) ?? resolvedToolLocationsFor(toolName, result),
+        detached: str(asyncJobOf(result)?.state) === 'running',
         isError: frame.isError === true,
-        result: frame.result,
+        result,
         rawFrame: frame,
       };
       break;

@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 168076,
-      "updatedAt": "2026-12-09",
-      "reason": "新增契约 799（引擎权限档先下发后落本地态 + 冷恢复控制面生命周期预算/幂等重试 + yolo 对齐失败 fail-closed）：权限档静默降级会整代漂移，属跨引擎共性约束；engine.md 无冗余段落可删，已压缩为单条最小表述，按需 +674B"
+      "max": 168964,
+      "updatedAt": "2026-12-14",
+      "reason": "新增契约 809（运行期 wire 采集体量预算与超大进度帧背压）：2026-12-14 omp 两次 exit 1 的根因是采集层只按帧数限容、传输层对 >1MiB 进度帧无背压，属跨引擎共性约束；engine.md 无可删冗余段落，已压缩为单条最小表达。绑定 rpcTransport / recorder / dialectInbound 三个测试。"
     }
   },
   "history": [
@@ -196,6 +196,13 @@
       "from": 167402,
       "to": 168076,
       "reason": "新增契约 799（引擎权限档先下发后落本地态 + 冷恢复控制面生命周期预算/幂等重试 + yolo 对齐失败 fail-closed）：权限档静默降级会整代漂移，属跨引擎共性约束；engine.md 无冗余段落可删，已压缩为单条最小表述，按需 +674B"
+    },
+    {
+      "at": "2026-12-14",
+      "file": "engine.md",
+      "from": 168076,
+      "to": 168964,
+      "reason": "新增契约 809（运行期 wire 采集体量预算与超大进度帧背压）：2026-12-14 omp 两次 exit 1 的根因是采集层只按帧数限容、传输层对 >1MiB 进度帧无背压，属跨引擎共性约束；engine.md 无可删冗余段落，已压缩为单条最小表达。绑定 rpcTransport / recorder / dialectInbound 三个测试。"
     }
   ]
 }

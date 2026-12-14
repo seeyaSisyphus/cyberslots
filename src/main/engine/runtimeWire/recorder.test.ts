@@ -147,6 +147,96 @@ describe('RuntimeWireRecorder · 导出候选夹具', () => {
   });
 });
 
+describe('RuntimeWireRecorder · 体量预算（omp details.trace 风暴事故）', () => {
+  /** 事故帧形态：`details.trace.units[]` 每次 fork 追加一条，下一帧全量重发。 */
+  function traceFrame(events: number): Record<string, unknown> {
+    return {
+      type: 'tool_execution_update',
+      toolCallId: 'call_1',
+      toolName: 'bash',
+      partialResult: {
+        content: [{ type: 'text', text: 'syntax ok' }],
+        details: {
+          trace: {
+            v: 1,
+            seq: events,
+            units: Array.from({ length: events }, (_, i) => ({
+              at: i,
+              line: i,
+              bytes: 17,
+              argv: ['ps', '-o', 'ppid=', '-p', String(1000 + i)],
+              nodes: [{ k: 'pipeline', lo: 0, hi: 0, state: 'ok' }],
+            })),
+          },
+        },
+      },
+    };
+  }
+
+  it('诊断长数组只留头部样本 + 总数占位（16000 次 fork 不再全量展开）', () => {
+    const sanitized = sanitizeWireValue(traceFrame(16000)) as Record<string, unknown>;
+    const units = (
+      ((sanitized.partialResult as Record<string, unknown>).details as Record<string, unknown>)
+        .trace as Record<string, unknown>
+    ).units as unknown[];
+    expect(units).toHaveLength(33);
+    expect(units.at(-1)).toBe('<array-truncated:total=16000>');
+    expect(units[0]).toMatchObject({ at: 0, bytes: 17 });
+    // 脱敏后体量从 MB 级降到 KB 级
+    expect(JSON.stringify(sanitized).length).toBeLessThan(64 * 1024);
+  });
+
+  it('超宽对象保留键数上限并记录被裁键数', () => {
+    const wide = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`k${i}`, i]));
+    const sanitized = sanitizeWireValue(wide) as Record<string, unknown>;
+    expect(Object.keys(sanitized)).toHaveLength(65);
+    expect(sanitized['<object-truncated>']).toBe(136);
+    expect(sanitized.k0).toBe(0);
+  });
+
+  it('节点预算耗尽即停止深入（占位符而非无限递归）', () => {
+    const deepWide = Array.from({ length: 32 }, () => Object.fromEntries(
+      Array.from({ length: 64 }, (_, i) => [`k${i}`, { nested: [1, 2, 3, 4, 5] }]),
+    ));
+    const sanitized = sanitizeWireValue({ payload: deepWide });
+    expect(JSON.stringify(sanitized)).toContain('<node-budget-exhausted>');
+  });
+
+  it('单帧超字节上限换成摘要帧：类型/工具标识与原始体量留痕', () => {
+    // 长字符串会被脱敏占位，真正撑大体量的是诊断结构（数字/短键数组），用事故同形态构造。
+    const rec = new RuntimeWireRecorder({ engine: 'omp', maxFrameBytes: 256 });
+    rec.record('rpc', 'in', {
+      type: 'tool_execution_end',
+      toolCallId: 'call_9',
+      toolName: 'bash',
+      units: Array.from({ length: 32 }, (_, i) => ({ argv: ['ps', '-o', 'ppid='], seq: i })),
+    });
+    const frame = rec.snapshot()[0]!;
+    expect(frame.payload.type).toBe('tool_execution_end');
+    expect(frame.payload.toolCallId).toBe('call_9');
+    expect(typeof frame.payload['<frame-truncated-bytes>']).toBe('number');
+    expect(rec.bufferedBytes).toBeLessThan(256);
+  });
+
+  it('总字节预算触发淘汰：缓冲有界、丢弃计数、至少保留最新帧', () => {
+    const rec = new RuntimeWireRecorder({ engine: 'omp', maxFrames: 2000, maxBytes: 4096 });
+    for (let i = 0; i < 50; i += 1) rec.record('rpc', 'in', { type: 'evt', seq: i, pad: 'y'.repeat(150) });
+    expect(rec.bufferedBytes).toBeLessThanOrEqual(4096);
+    expect(rec.dropped).toBeGreaterThan(0);
+    expect(rec.size).toBeGreaterThan(0);
+    expect(rec.snapshot().at(-1)!.payload.seq).toBe(49);
+  });
+
+  it('事故强度回放：200 帧累积 trace 后缓冲与导出体积仍有界', () => {
+    const rec = new RuntimeWireRecorder({ engine: 'omp' });
+    for (let i = 1; i <= 200; i += 1) rec.record('rpc', 'in', traceFrame(i * 100));
+    expect(rec.bufferedBytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+    const exported = rec.exportFixture({ scenario: 'trace-storm' });
+    expect(exported.wire.length).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(JSON.parse(exported.wire.split('\n')[1]!).payload.type).toBe('tool_execution_update');
+  });
+});
+
 describe('RuntimeWireRecorder · 采集失败不拖主链路', () => {
   it('record 遇到不可序列化值不抛错（getter 抛异常时静默丢弃）', () => {
     const rec = recorder();

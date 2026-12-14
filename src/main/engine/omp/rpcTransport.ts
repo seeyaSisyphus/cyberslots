@@ -57,6 +57,20 @@ const CHUNK_BYTES = 256 * 1024;
 const CHUNK_BASE64_CHARS = Math.ceil(CHUNK_BYTES / 3) * 4;
 /** 单次逻辑帧的最大分片数。 */
 const MAX_CHUNKS = Math.ceil(MAX_REASSEMBLED_BYTES / CHUNK_BYTES);
+/**
+ * 入站**进度帧**背压上限（与入站物理帧上限同口径 1MiB）。
+ *
+ * 2026-12-14 事故：omp 19.4.4 的 bash 工具把每次 fork 累积进 `details.trace.units[]` 并随
+ * `tool_execution_update` 全量重发 —— fork 密集脚本下单帧 2.9MB、约 180 帧/s，主进程
+ * JSON.parse + 下游分发跟不上到达速率，stdout 积压约 14s 后 omp 自己的 128MiB 输出
+ * spool 超限，引擎主动 exit 1（两次退出均如此）。
+ * 只丢**进度帧**：它是可由 `tool_execution_end` 重建的中间态（终态帧不丢、正文不丢），
+ * 与 v1 那种静默 elide 消息正文的本质区别就在于终态语义不变。判型只看帧头，误判宁可放行。
+ */
+const MAX_PROGRESS_FRAME_BYTES = 1024 * 1024;
+/** 丢弃日志节流：风暴期间 180 帧/s，逐帧记日志本身就会成为新的阻塞源。 */
+const PROGRESS_DROP_LOG_INTERVAL_MS = 5_000;
+
 /** stderr 尾部留痕行数（意外退出诊断）。 */
 const STDERR_TAIL_LINES = 60;
 /** 优雅退出窗口（关 stdin 后等进程自行退出）。 */
@@ -410,7 +424,27 @@ export class OmpTransport {
     this.consumeLine(line);
   }
 
+  private droppedProgressFrames = 0;
+  private lastProgressDropLogAt = 0;
+
+  /** 超大进度帧背压：true = 已丢弃（不 parse、不 dispatch），false = 照常走主链路。 */
+  private shouldDropOversizedProgressFrame(text: string, bytes: number): boolean {
+    if (bytes <= MAX_PROGRESS_FRAME_BYTES) return false;
+    if (!/"type"\s*:\s*"tool_execution_update"/.test(text.slice(0, 256))) return false;
+    this.droppedProgressFrames += 1;
+    const now = Date.now();
+    if (now - this.lastProgressDropLogAt >= PROGRESS_DROP_LOG_INTERVAL_MS) {
+      this.lastProgressDropLogAt = now;
+      log.warn('engine.omp', 'oversized tool progress frame dropped (backpressure)', {
+        bytes,
+        droppedTotal: this.droppedProgressFrames,
+      });
+    }
+    return true;
+  }
+
   private consumeLine(line: string): void {
+    if (this.shouldDropOversizedProgressFrame(line, Buffer.byteLength(line, 'utf8'))) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -518,6 +552,7 @@ export class OmpTransport {
       ompAudit('parse-error', 'chunk-utf8-decode-failed', String(err));
       return;
     }
+    if (this.shouldDropOversizedProgressFrame(text, joined.byteLength)) return;
     try {
       const parsed: unknown = JSON.parse(text);
       if (isRecord(parsed)) this.dispatchInbound(parsed);

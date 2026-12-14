@@ -1,1 +1,1 @@
-export { resultText, toolResultLocationsFor } from './dialect/wireParse';
+export { resultText, stripOversizedToolDiagnostics, toolResultLocationsFor } from './dialect/wireParse';

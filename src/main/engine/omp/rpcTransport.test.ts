@@ -307,3 +307,68 @@ describe('OmpTransport v2 rpc_chunk 重组', () => {
     await h.transport.dispose();
   });
 });
+
+// ------------------------------------------- 超大进度帧背压（omp details.trace 风暴）
+
+describe('OmpTransport 超大进度帧背压', () => {
+  /** 事故同形态：details.trace 随进度帧全量重发，单帧 > 1MiB。 */
+  function oversizedFrame(type: string): Json {
+    return {
+      type,
+      toolCallId: 'call_1',
+      toolName: 'bash',
+      partialResult: {
+        content: [{ type: 'text', text: 'syntax ok' }],
+        details: { trace: { seq: 16961, pad: 'x'.repeat(1_100_000) } },
+      },
+    };
+  }
+
+  async function feedChunked(h: Harness, frame: Json): Promise<void> {
+    const text = JSON.stringify(frame);
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(1024 * 1024);
+    for (const chunk of splitChunks(Buffer.from(text, 'utf8'))) h.feed(chunk);
+  }
+
+  it('分片重组的超大 tool_execution_update 不交付（终态帧随后照常交付）', async () => {
+    const h = makeHarness();
+    await handshake(h);
+    await feedChunked(h, oversizedFrame('tool_execution_update'));
+    expect(h.onFrame).not.toHaveBeenCalled();
+    // 背压只丢中间进度：同一工具的终态帧必须完整到达，否则工具卡会永远 in_progress。
+    await feedChunked(h, oversizedFrame('tool_execution_end'));
+    expect(h.onFrame).toHaveBeenCalledTimes(1);
+    expect(h.onFrame.mock.calls[0]![0]).toMatchObject({ type: 'tool_execution_end', toolCallId: 'call_1' });
+    await h.transport.dispose();
+  });
+
+  it('小于 1MiB 的进度帧照常交付（常规命令零行为变化）', async () => {
+    const h = makeHarness();
+    await handshake(h);
+    h.feed({ type: 'tool_execution_update', toolCallId: 'call_2', partialResult: { content: [{ type: 'text', text: 'ok' }] } });
+    expect(h.onFrame).toHaveBeenCalledTimes(1);
+    await h.transport.dispose();
+  });
+
+  it('type 不在帧头可判位置时宁可放行（不为背压误判其它大帧）', async () => {
+    const h = makeHarness();
+    await handshake(h);
+    const frame = { pad: 'y'.repeat(600), ...oversizedFrame('tool_execution_update') };
+    await feedChunked(h, frame);
+    expect(h.onFrame).toHaveBeenCalledTimes(1);
+    await h.transport.dispose();
+  });
+
+  it('单行路径同样背压（ready 声明更大的 maxFrameBytes 时物理上限不再先拦截）', async () => {
+    const h = makeHarness();
+    const p = h.transport.start();
+    h.feed({ ...READY_V2, maxFrameBytes: 4 * 1024 * 1024 });
+    await p;
+    h.onFrame.mockClear();
+    h.feed(oversizedFrame('tool_execution_update'));
+    expect(h.onFrame).not.toHaveBeenCalled();
+    h.feed({ type: 'tool_execution_update', toolCallId: 'call_3', partialResult: { content: [] } });
+    expect(h.onFrame).toHaveBeenCalledTimes(1);
+    await h.transport.dispose();
+  });
+});

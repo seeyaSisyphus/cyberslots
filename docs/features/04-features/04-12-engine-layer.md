@@ -1,5 +1,23 @@
 # 4.12 引擎层
 
+## codex `0.175.0` → `0.177.4` 对接与观察期晋级：协议面零适配（Class B）· 新增可空 `clientTurnId` 不接线 · 13 场景 probe 取证 + 子代理第三遍方差归零（2026-12-14，引擎版本跃迁与认证状态收口）
+
+**背景与判据**：用户提出「/engine-upgrade codex引擎升级了做好适配」。现场 `codex-cli 0.177.4` 已装，认证清单与 live 台账停在 `0.175.0`（`CERTIFIED`）。按 engine-upgrade 走「上游协议产物对比 → `S1b` 能力面复查 → 13 场景真机录制与同版本方差 → 真实适配器回放 → staging expected 审阅 → 单写口观察期晋级」。
+
+**判级：Class B（协议面零适配）**。`engine:protocol:diff --engine codex --from rust-v0.175.0 --to rust-v0.177.4` 与 `codex-rs/app-server-protocol` 产物 diff 核对：唯一结构性新增是 `Turn.clientTurnId`（`thread/start` 的 `result.turn`、`turn/started`、`turn/completed`），可空且本端不消费；属性删除 0，方法集与 `ThreadItemPayload` 变体未变。上游另有客户端回合 ID、提问路由与权限请求绑定的改动，均落在既有 RPC 参数 / 通知元数据面。帧普查未出现未分类帧，故不改解码器、不改方言目录。
+
+- **① 13 场景真机录制（probe 证据）** —— 正式集 13 个场景全部 `recorded`（`engineVersionSource=probe`，模型 `wb/g:deepseek-flash`），另录 `repeat-2` 做同版本方差；`capability-probe` / `question-free-text` / `skill-prompt` / `steer-ack` 四个辅助探针不进认证集。
+- **② 方差地板：`subagent` 补第三遍才归因** —— `subagent` 基线结构差异 3，而 run1 vs run2 方差 12（transcript 条数与 `think`/`text` 类型、一次 `thread/list` 补拉），按 `isInconclusive` 判 `INCONCLUSIVE`；补 `repeat-3` 后 run1 vs run3 结构方差 0 < 基线 3，归因成立。其余 12 场景两遍方差均为 0。
+- **③ 结构差异逐项终审（`--accept-structural-change`）** —— 12 个场景共同新增仅 `clientTurnId`（本轮取 `null`）；`approval` 另有 `item/started.processId`、`item/completed.aggregatedOutput` 由 `null|string` 收敛为 `null`，`commandActions[].name/path` 本轮未出现。协议产物属性删除为 0、`approval` 同版本两遍方差 0 ⇒ 属本轮命令动作有无，非字段退役；全部场景 `drive=ok`、未分类帧为空。
+- **④ staging expected 审阅（`--accept-review`）** —— `CLEAN=0 / VALUE_ONLY=1 / SEMANTIC_CHANGED=12`：`cancel` 仅 `_mergedLength` 与正文长度；其余为 `system.notice` / `models.update` / `modes.update` 的相对顺序（契约 598 非不变量）、`question` 选项 id 与文本 / 思考增量次序、`question-multi` 选项 id、`subagent` 的 transcript 条数与 `think`/`text` 类型及 `thread/list` 次数、`edit` / `compact` / `resume` / `shell` / `shell-error` / `steer` 的正文分块与 `used` / usage 数值。审批、提问、编辑、压缩、steer 与子代理终态、用户可见卡片结构无退化。
+- **⑤ 单写口原子写入** —— `--promote --write`：台账新增 codex@`0.177.4` `live` + `probation`（`recordedAt=2026-12-14T04:00:32.361Z`、`evidenceSha256=87c4c9b8…`、`anomalies` 两条 = accepted-structural-change + accepted-review、`capabilityAudit` 一并落账，条目总数 70），`0.175.0` 转 `superseded`；认证清单 `ENGINE_CERTIFIED_VERSIONS.codex = []`、`ENGINE_PROBATION_VERSIONS.codex = ['0.177.4']`。
+- **⑥ 归档与兼容记账** —— live `0.175.0` 证据归档覆盖 `test/snapshots/_archive/codex/0.175.0/`（同版本目录已存在，被本轮覆盖）；其中 `basic-turn/expected.json` 有一处事件序位移（`system.notice` 前置到 `models.update` 之前），`wire.jsonl` 未变 —— 该顺序不属不变量。live 保留 13 正式场景 + 4 个辅助探针。`rollbackCompatible=true`（7 个归档版本均 ≥ 最低支持版本、逐场景回放跑完），`wireCompatible=false` 如实记账（`0.167.0` / `0.169.0` 全红、`0.171.0` 仅 `subagent` 红：旧归档不能被当前适配器全部回放，非当前版本运行缺陷）。
+- **⑦ 能力面复查（`S1b`）** —— `rust-v0.175.0..rust-v0.177.4` 未新增 `steerCancel` / `commandCatalog` / `nativeDocumentAttach` / `thinkingTier` / `contextLostSignal` 对应 RPC 或通知，`fork` 仍走既有惰性 emulated 通道；`codex.totalDurationMs` 与 `codex.totalToolUseCount` 继续是 `client-not-connected` 延期项。`engine-capability-evidence --check --engine codex` 报 `proven=1 / unproven=0 / deferred=2 / contradiction=0 / regressions=0 / sideChannelErrors=0`，无新解锁、无映射退化。
+- **⑧ 上游 Goal 链路故障（如实留证，不进认证集）** —— 辅助探针 `capability-probe` 稳定失败：`thread/goal/set` 之后的普通 `turn/start` 在约 850ms 返回空错误正文 + `codexErrorInfo:"other"`。隔离探针四组对照（不设 Goal / 设后清除 / 设后保留 / 关闭工具延迟加载）确认「只要调用过 `thread/goal/set` 就失败」，关闭 Goals 又被 RPC 拒绝；上游 `main` 尚无对应修复。失败 wire 保留在候选目录，未吞错放行。
+- **⑨ 验证与下一步** —— 定向 `npx vitest run test/engineCertification.snapshots.test.ts test/snapshot/productionComposition.smoke.test.ts` **59 例全绿**；`npm run typecheck` 四段 exit 0；`verify:artifacts`、`engine:compat:guard`、`engine:lifecycle:guard` 通过；`engine-doctor --status --engine codex` 报 `T1 | 0.177.4 | probe | PROMOTED_PROBATION`，下一步 `node scripts/engine-doctor.mjs --engine codex --promote --graduate --write`。聚合 `node scripts/run-gates.mjs engine-upgrade --engine codex --no-fail-fast` **19 条 17 通过**：两条红项均为跨会话存量（`engine-fixture:guard` 历史提交 `ff40290a` 的 antigravity / dsh / pi G3 夹具缺口；`engine-scenario-coverage:check` 总表漂移，源自其它引擎在途重录），门禁另提示共享核有改动、合流前需跑不带 `--engine` 的全量 engine-upgrade。按契约 417 **未跑全量**。**待用户实测**：设置 › 引擎显示 codex `0.177.4`（观察期不挂「未认证」阻断徽标）；普通回合、命令 / 文件审批、提问卡（含跳过）、Plan、`/compact`、resume、子代理与回合中 steer 正常收尾；当前模型通道下启用 Goal 会命中 ⑧ 的上游错误。
+
+> 行为口诀：**「先看协议产物再加真机方差：新增可空字段不接线就不动解码器；方差没归零的差异只能叫不可归因，不许当版本结论」**。
+
 ## codex `0.175.0` 观察期 → 正式转正：复用同一候选零重录 · 13 场景结构零差异 · live 基线仅 `basic-turn` 事件序位移（2026-12-10，引擎认证状态收口）
 
 **背景与判据**：用户要求把 codex `0.175.0` 从观察期转正。判据为**认证状态收口（非 bug）** —— 观察期晋级（提交 `057a1c2b4`）已把 13 场景 probe 证据、`approval` 结构差异与 staging 审阅记录落账，本轮只做「零事故后转正」这一状态跃迁：不改适配器、不改方言目录、不重录 wire、不手改 live。转正前先跑 dry-run 确认零结构差异、语义评估 PASS、无阻断项，再用唯一写口 `--promote --graduate --write` 落盘。
@@ -1537,5 +1555,25 @@
 - **思考档属编排层平台不变量**：`@shared/settingSwitchEffect` 统一 `EFFORT_SWITCH_EFFECT = 'next-turn'`（8 份 manifest 不再各写一份无消费者的 `effortSwitchEffect`），`setEffort` 只写 `meta.effort`，普通 `prompt` / 队列出队 / `turnRetry` 才下发，`steer` 不改档；新增 `test/conformance/engineCompatibilityEffortSwitch.test.ts` 以真实 `SessionManager` + 8 个真实适配器钉住该语义。
 - **模型 / 权限写串行化**：`sessionSubagentCoordinator` 按会话一条写链，适配器成功即提交真实结果（即便已被后续请求超越），最新请求失败回滚到任务开始时的真实值（= 上一个已确认成功值）；`await` 后复检会话仍在 `sessions`，已删除会话不再写 `meta` / 补广播 / 重建 runtime 快照。
 - **子代理下发真值**：`subagents.update({ applied, key, degraded, reverted })` 接入独立于编排挂起队列的 `adapterSubagentApplyPending`（只对 `hotApply` 引擎），过期 `key` 不生效，`assumed` / `reverted` 均不播「已生效」；`IPC.sessionSetSubagentModel` 返回 `SessionSubagentModelResult`（`applyStatus` / `sessionPending`），远端 RPC 形状与协议版本不变。
+
+## 运行期 wire 采集的体量上限：环形缓冲按字节限容 · 单帧超限换摘要帧 · 脱敏结构节点预算（2026-12-14，功能设计遗漏补齐，新增契约 809）
+
+**背景与根因**：`omp` 会话连续两次 `omp 进程意外退出 (code=1 signal=none)`（现场与传输层背压见 [04-17-omp.md](04-17-omp.md) 末节）。取事故包时发现 `RuntimeWireRecorder` **只按帧数限容**（`maxFrames` 默认 2000），而 `details.trace` 风暴下单帧已达 2.94 MB：
+
+- 2000 帧环形缓冲常驻 **249.5 MB**（主进程 `heapUsed` 已到 817 MB / `rss` 1095 MB）；
+- `adapter-exit` 事故包**同步**写出 **261 MB** `wire.jsonl`（主进程阻塞约 16s），而当时根分区已 100% 满；
+- 脱敏遍历对诊断数组 / 对象**无结构上限**，`trace.units[]` 一万六千项被逐项展开。
+
+判据属功能设计遗漏：采集层自建立起只规划了「帧数有界」这一条硬红线（`recorder.ts` 注释第三条），**从未规划「字节有界」**；帧数有界不等于体量有界。
+
+**落地**（`src/main/engine/runtimeWire/recorder.ts`）：
+
+- **① 脱敏结构预算** —— `sanitizeWireValue` 改为一次顶层调用内**共享**节点预算（`NODE_BUDGET = 4000`，递归不各自重置，否则巨型诊断字段照样全量展开）：数组只留前 `MAX_ARRAY_ITEMS = 32` 项 + `<array-truncated:total=N>` 占位，对象只留前 `MAX_OBJECT_KEYS = 64` 键 + `<object-truncated>` 计数，预算耗尽落 `<node-budget-exhausted>`。
+- **② 单帧上限与摘要帧** —— `maxFrameBytes`（默认 256 KiB）：超限帧换成只保留 `type` / `toolCallId` / `toolName` 与 `<frame-truncated-bytes>` 的摘要帧，**原始体量留痕**、诊断大字段丢掉。
+- **③ 总字节上限** —— `maxBytes`（默认 8 MiB）：维护 `bufferedBytes`，超帧数或超字节都淘汰最旧帧并计入 `dropped`；`clear()` 一并清零。保留「至少留最新一帧」，避免单帧超预算时把缓冲清空。
+
+**验证**：`src/main/engine/runtimeWire/recorder.test.ts` 新增 6 例（16000 项 trace 只留 33 项且脱敏后 <64 KiB、超宽对象保留 64 键 + 被裁键数、节点预算耗尽出占位符、单帧超限换摘要帧且 `bufferedBytes` 受控、总字节预算触发淘汰且保留最新帧、**事故强度回放** 200 帧累积 trace 后缓冲与导出体积仍 ≤ 8 MiB）。真实事故帧回放：249.5 MB → 4.3 MB（58×）、最大单帧 2868 KB → 19.4 KB。`npx vitest run src/main/engine/runtimeWire` **11 文件 / 62 例全绿**，`npm run typecheck` 四段 exit 0，按契约 417 **未跑全量**。
+
+> 行为口诀：**「帧数有界不等于体量有界 —— 采集层三条预算缺一不可：节点、单帧、总量」**。
 
 > [← 返回总览](../index.md)

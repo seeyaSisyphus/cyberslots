@@ -35,6 +35,10 @@ export interface RuntimeWireRecorderOptions {
   engine: string;
   /** 环形缓冲容量（帧）。默认 2000 —— 约等于一次长回合的量级。 */
   maxFrames?: number;
+  /** 环形缓冲总字节上限（脱敏后序列化口径）。默认 8MiB —— 帧数有界不等于字节有界。 */
+  maxBytes?: number;
+  /** 单帧字节上限（脱敏后序列化口径），超出替换为摘要帧。默认 256KiB。 */
+  maxFrameBytes?: number;
   /** 注入时钟（测试用）。 */
   now?: () => number;
 }
@@ -56,6 +60,21 @@ export interface RuntimeWireExport {
 }
 
 const DEFAULT_MAX_FRAMES = 2000;
+/**
+ * 字节预算：2026-12-14 omp `details.trace` 风暴事故 —— bash 工具把每次 fork 累积进
+ * `details.trace.units[]` 并逐帧全量重发，单帧 2.9MB、约 180 帧/s。2000 帧的环形缓冲
+ * 因此常驻 250MB+，事故导出又同步写出 261MB bundle（主进程阻塞约 16s，磁盘 100%）。
+ * 只按帧数限容挡不住这种帧，必须同时按字节限容。
+ */
+const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_FRAME_BYTES = 256 * 1024;
+
+/** 脱敏结构预算：诊断数组/对象只留头部样本 + 总数占位，节点预算耗尽即停止深入。 */
+const MAX_ARRAY_ITEMS = 32;
+const MAX_OBJECT_KEYS = 64;
+const NODE_BUDGET = 4000;
+const ARRAY_TRUNCATED = (total: number): string => `<array-truncated:total=${total}>`;
+const NODE_EXHAUSTED = '<node-budget-exhausted>';
 
 /** 判定是否显式开启采集。默认关；只认 `1` / `true`（大小写不敏感）。 */
 export function isRuntimeWireRecorderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -132,50 +151,86 @@ export function sanitizeWireValue(
   options: { pathTokens?: readonly { from: string; to: string }[] } = {},
   depth = 0,
 ): unknown {
-  if (depth > 12) return '<depth-limit>';
-  if (typeof value === 'string') {
-    const tokenized = tokenizePaths(value, options.pathTokens ?? []);
-    return tokenized.length > LONG_STRING ? placeholder(tokenized, undefined) : tokenized;
-  }
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value;
-  if (Array.isArray(value)) return value.map((item) => sanitizeWireValue(item, options, depth + 1));
-  if (typeof value === 'object' && value !== undefined) {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (typeof item === 'string' && SENSITIVE_KEY.test(key)) {
-        out[key] = '<redacted>';
-        continue;
-      }
-      if (typeof item === 'string' && TEXT_KEYS.has(key.toLowerCase())) {
-        out[key] = placeholder(item, undefined);
-        continue;
-      }
-      const sanitized = sanitizeWireValue(item, options, depth + 1);
-      if (sanitized !== undefined) out[key] = sanitized;
+  // 节点预算在一次顶层调用内共享：递归不能各自重置，否则巨型诊断字段（trace）照样全量展开。
+  const budget = { remaining: NODE_BUDGET };
+  const walk = (input: unknown, level: number): unknown => {
+    if (level > 12) return '<depth-limit>';
+    if (budget.remaining <= 0) return NODE_EXHAUSTED;
+    budget.remaining -= 1;
+    if (typeof input === 'string') {
+      const tokenized = tokenizePaths(input, options.pathTokens ?? []);
+      return tokenized.length > LONG_STRING ? placeholder(tokenized, undefined) : tokenized;
     }
-    return out;
-  }
-  // 函数 / symbol / undefined：不落盘
-  return undefined;
+    if (typeof input === 'number' || typeof input === 'boolean' || input === null) return input;
+    if (Array.isArray(input)) {
+      const kept = input.slice(0, MAX_ARRAY_ITEMS).map((item) => walk(item, level + 1));
+      if (input.length > MAX_ARRAY_ITEMS) kept.push(ARRAY_TRUNCATED(input.length));
+      return kept;
+    }
+    if (typeof input === 'object' && input !== undefined) {
+      const out: Record<string, unknown> = {};
+      const entries = Object.entries(input as Record<string, unknown>);
+      for (const [key, item] of entries.slice(0, MAX_OBJECT_KEYS)) {
+        if (typeof item === 'string' && SENSITIVE_KEY.test(key)) {
+          out[key] = '<redacted>';
+          continue;
+        }
+        if (typeof item === 'string' && TEXT_KEYS.has(key.toLowerCase())) {
+          out[key] = placeholder(item, undefined);
+          continue;
+        }
+        const sanitized = walk(item, level + 1);
+        if (sanitized !== undefined) out[key] = sanitized;
+      }
+      if (entries.length > MAX_OBJECT_KEYS) out['<object-truncated>'] = entries.length - MAX_OBJECT_KEYS;
+      return out;
+    }
+    // 函数 / symbol / undefined：不落盘
+    return undefined;
+  };
+  return walk(value, depth);
 }
 
 /** 环形 wire 采集器。实例化即「已开启」——是否创建由调用方按开关决定。 */
 export class RuntimeWireRecorder {
   readonly engine: string;
   private readonly maxFrames: number;
+  private readonly maxBytes: number;
+  private readonly maxFrameBytes: number;
   private readonly now: () => number;
   private readonly frames: RuntimeWireFrame[] = [];
   private readonly pathTokens: { from: string; to: string }[];
   private nextSeq = 1;
   private droppedFrames = 0;
+  private totalBytes = 0;
   private readonly startedAt: number;
 
   constructor(options: RuntimeWireRecorderOptions, pathTokens: readonly { from: string; to: string }[] = []) {
     this.engine = options.engine;
     this.maxFrames = Math.max(1, options.maxFrames ?? DEFAULT_MAX_FRAMES);
+    this.maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_MAX_BYTES);
+    this.maxFrameBytes = Math.max(256, options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES);
     this.now = options.now ?? Date.now;
     this.pathTokens = [...pathTokens];
     this.startedAt = this.now();
+  }
+
+  /** 帧的落盘口径字节数（与 exportFixture 逐行 JSON 同形，不含换行符）。 */
+  private static frameBytes(frame: RuntimeWireFrame): number {
+    return JSON.stringify({ channel: frame.channel, direction: frame.direction, payload: frame.payload }).length;
+  }
+
+  /**
+   * 单帧超字节上限时换成摘要帧：保留排障真正要看的类型/工具标识与原始体量，
+   * 丢掉诊断大字段本身。绝不抛出 —— 采集是旁路。
+   */
+  private static summarizeOversize(frame: RuntimeWireFrame, bytes: number): RuntimeWireFrame {
+    const payload: Record<string, unknown> = { '<frame-truncated-bytes>': bytes };
+    for (const key of ['type', 'toolCallId', 'toolName']) {
+      const value = frame.payload[key];
+      if (typeof value === 'string') payload[key] = value;
+    }
+    return { ...frame, payload };
   }
 
   /** 记录一帧（调用方传**原始**帧，这里负责脱敏）。 */
@@ -188,17 +243,30 @@ export class RuntimeWireRecorder {
       return;
     }
     if (typeof sanitized !== 'object' || sanitized === null || Array.isArray(sanitized)) return;
-    this.frames.push({
+    let frame: RuntimeWireFrame = {
       seq: this.nextSeq,
       channel,
       direction,
       payload: sanitized as Record<string, unknown>,
-    });
+    };
+    let bytes = RuntimeWireRecorder.frameBytes(frame);
+    if (bytes > this.maxFrameBytes) {
+      frame = RuntimeWireRecorder.summarizeOversize(frame, bytes);
+      bytes = RuntimeWireRecorder.frameBytes(frame);
+    }
+    this.frames.push(frame);
+    this.totalBytes += bytes;
     this.nextSeq += 1;
-    while (this.frames.length > this.maxFrames) {
-      this.frames.shift();
+    while (this.frames.length > 1 && (this.frames.length > this.maxFrames || this.totalBytes > this.maxBytes)) {
+      const oldest = this.frames.shift();
+      if (oldest) this.totalBytes -= RuntimeWireRecorder.frameBytes(oldest);
       this.droppedFrames += 1;
     }
+  }
+
+  /** 当前缓冲的总字节（脱敏后序列化口径）。 */
+  get bufferedBytes(): number {
+    return this.totalBytes;
   }
 
   get size(): number {
@@ -221,6 +289,7 @@ export class RuntimeWireRecorder {
   clear(): void {
     this.frames.length = 0;
     this.droppedFrames = 0;
+    this.totalBytes = 0;
   }
 
   /** 导出为「候选夹具」：wire.jsonl + snapshot.json（与脚本录制器同形，source 明确不同）。 */
