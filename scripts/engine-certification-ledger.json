@@ -2244,8 +2244,59 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
+    },
+    {
+      "engine": "codex",
+      "version": "0.177.4",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "87c4c9b8718b643f1c61178b8add059317e73afe1d92c1e79edf8d1743700097",
+      "recordedAt": "2026-12-14T04:00:32.361Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: basic-turn、edit、question、question-multi、cancel、shell、shell-error、subagent、plan、resume、compact、steer 仅在 $.result.turn、turn/started 与 turn/completed 新增可空 clientTurnId，旧适配器不消费该键且回合仍按原 id 收尾；approval 另有 item/started.processId 与 item/completed.aggregatedOutput 由 null|string 变为 null、commandActions[].name/path 本轮未出现，rust-v0.175.0..rust-v0.177.4 协议产物属性删除为 0，approval 同版本两遍方差为 0，属于本轮命令动作有无而非字段退役；subagent 第三遍与首遍结构方差为 0，全部场景 drive=ok、unclassifiedFrames 为空。 (basic-turn:3, edit:3, question:3, question-multi:3, cancel:3, approval:9, shell:3, shell-error:3, subagent:3, plan:3, resume:3, compact:3, steer:3)",
+        "accepted-review: 已逐场景审阅 Staging expected.json：cancel 为 VALUE_ONLY；approval 少一条 commandExecution 工具卡且事件顺序变化，basic-turn/plan/question 的 models.update、modes.update、system.notice 顺序变化，question 的选项与文本/思考增量次序变化，question-multi 的选项 id 变化，subagent 的 transcript 条数、think/text 类型、thread/list 次数与 totalTokens 变化，edit/compact/resume/shell/shell-error/steer 的正文、used 和 usage 数值变化，均来自同 prompt 下模型行为及 I/O 时序；13 场景真实适配器 drive 全 ok，审批、提问、编辑、压缩、steer、子代理终态与用户可见卡片结构无退化。"
+      ],
+      "revision": {
+        "gitHead": "064e4dafa94e7595b5fb125e3ad4e623c6bc9789",
+        "dirty": true,
+        "filesSha256": "ea4d97d7fd5cf774a1e22737292635a5ffc9ec34b30590827d8ceafb9719feb2"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-14T05:31:10.922Z",
+        "reason": "S1b-Delta 已按 rust-v0.175.0..rust-v0.177.4 源码与 protocol:diff 核查：新增 Turn.clientTurnId、thread/turns 元数据、动态工具 outputSchema 等，未新增 steerCancel、commandCatalog、nativeDocumentAttach、thinkingTier、contextLostSignal 对应 RPC/通知，fork 仍走既有惰性 emulated 通道；S1b-Reality 的 engine-capability-evidence --check 与候选对账均为 proven=1、unproven=0、deferred=2、contradiction=0、regressions=0、sideChannelErrors=0，codex.totalDurationMs 与 codex.totalToolUseCount 继续属于 client-not-connected 既有延期项，本轮无新解锁，其余 unsupported/waived 面维持机制级原判。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 2,
+          "deferredSubagentStats": 2,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 0,
+          "total": 27
+        }
+      }
     }
   ]
 }

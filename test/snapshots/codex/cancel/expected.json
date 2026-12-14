@@ -42,7 +42,7 @@
       "type": "system.notice"
     },
     {
-      "text": "<text:length=2>",
+      "text": "<text:length=19>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -65,7 +65,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=2>",
+      "text": "<text:length=19>",
       "turnId": 1
     },
     {
@@ -84,7 +84,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=2>",
+      "text": "<text:length=19>",
       "turnId": 1
     },
     {
