@@ -470,6 +470,7 @@
 756. 跨端工具活动投影（`session.toolActivity`）的完整语义契约
 776. Antigravity 池级总集与单槽目录跨端双语义契约
 780. 中继出站分级背压与「只丢可覆盖推送」契约
+813. 跨端观测面必须先按宿主归属上卷 XAgent 派生子会话
 
 ## 工作区 / Worktree / Git → [`worktree.md`](worktree.md)
 47. 普通对话与工作区会话元信息分流与防内部临时路径暴露

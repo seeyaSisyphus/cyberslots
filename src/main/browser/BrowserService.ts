@@ -227,6 +227,11 @@ const SETTLE_QUIET_CAP_MS = 600;
 /** 工具回执形状：单一真源在 toolResult.ts（契约 202），此处只保留本地别名。 */
 type ToolResult = PageToolResult;
 
+/** 只读复用模式下无可用页面的哨兵错误（managed/everyday 区分"无页可看"与其它故障）。 */
+export class ReuseNoPageError extends Error {
+  override readonly name = "ReuseNoPageError";
+}
+
 export class BrowserService {
   private host: BrowserHostLike;
   private target: WebContents | undefined;
@@ -617,7 +622,13 @@ export class BrowserService {
   async captureNow(sessionId: string): Promise<{ data: string; width: number; height: number } | undefined> {
     await this.ensure();
     const ref = this.refFor(sessionId);
-    const page = await this.sessionPage(sessionId, ref, "reuse");
+    let page: Page;
+    try {
+      page = await this.sessionPage(sessionId, ref, "reuse");
+    } catch (err) {
+      if (!isBuiltinHost(this.host) && err instanceof ReuseNoPageError) return undefined;
+      throw err;
+    }
     const b64 = await this.captureJpeg(ref, page);
     if (!b64) return undefined;
     const size = jpegSize(Buffer.from(b64, "base64"));
@@ -1297,6 +1308,20 @@ export class BrowserService {
     if (ref.origin === "app") {
       const next = this.repointAppPage(sessionId, ref);
       if (next) return next;
+    }
+    // 非 builtin 模式下 "reuse"（投屏/手动拉帧/远程触控）严禁静默认领陌生页或新建空白页。
+    if (builtinBackground === "reuse") {
+      const owned = this.ledger
+        .liveRecords()
+        .find((r) => r.owner === sessionId && !(r.page as Page).isClosed());
+      if (owned) {
+        const ownedPage = owned.page as Page;
+        this.bindRefPage(sessionId, ref, ownedPage, owned.ownsPage);
+        return ownedPage;
+      }
+      throw new ReuseNoPageError(
+        L("当前会话没有可观测的浏览器页面", "No active browser page is observable for this session"),
+      );
     }
     // 首个 await 前捕获代次；回收后迟到页不得交付或导航。
     const epoch = this.sessionGate.epochOf(sessionId);

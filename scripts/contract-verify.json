@@ -5200,6 +5200,23 @@
         "src/renderer/src/components/workspace/SearchPanel.tsx",
         "src/renderer/src/components/workspace/FileTree.tsx"
       ]
+    },
+    "813": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/screencastHub.test.ts",
+        "src/main/browser/BrowserServiceSessions.test.ts",
+        "src/main/computer/ComputerService.test.ts",
+        "mobile/src/components/LiveScreenOverlay.reconnect.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/screencastHub.ts",
+        "src/main/remote/screencastHostRouting.ts",
+        "src/main/remote/remoteProjectionHelpers.ts",
+        "src/main/browser/BrowserService.ts",
+        "src/main/computer/ComputerService.ts",
+        "mobile/src/components/LiveScreenOverlay.tsx"
+      ]
     }
   }
 }

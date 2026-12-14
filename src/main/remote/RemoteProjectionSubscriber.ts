@@ -135,6 +135,12 @@ export function attachRemoteProjectionSubscriber(
     bus.on('session.closed', ({ sessionId }) => {
       deps.getRemote()?.dropSession(sessionId);
     }),
+    bus.on('session.archived', ({ sessionId }) => {
+      deps.getRemote()?.dropSession(sessionId);
+    }),
+    bus.on('session.deleted', ({ sessionId }) => {
+      deps.getRemote()?.dropSession(sessionId, { deleted: true });
+    }),
     bus.on('session.subagentApplied', ({ status }) => {
       deps.getRemote()?.ingestSubagentApplyStatus(status);
     }),

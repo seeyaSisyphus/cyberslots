@@ -46,6 +46,9 @@ import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { wireClearField } from './RemoteProjectionSubscriber';
 import { SCREENCAST_ERR, type InputUnlockManager } from './inputUnlock';
+import { ScreencastHostRouter, type ScreencastHostMapping } from './screencastHostRouting';
+
+export type { ScreencastHostMapping };
 
 const SCOPE = 'remote.cast';
 
@@ -134,6 +137,12 @@ interface SessionStream {
   activeKind: RemoteScreencastKind | null;
   /** browser 源句柄（computer 源是 hub 全局单例，不在此）。 */
   browserCast?: { stop: () => Promise<void> };
+  /** 当前 browser 推流实际绑定的服务侧会话 ID（主会话自身或活跃 XAgent 子会话）。 */
+  browserTargetSessionId?: string;
+  /** 观测中的子会话退场后等待本宿主下一次真实 browser 活动/活页再启流（避免误回落无页父会话）。 */
+  browserAwaitTarget?: boolean;
+  /** browser 启动/切源代次：防止在途异步 start/回调写串。 */
+  browserStartSeq: number;
   browserStarting: boolean;
   /** browser 启动期间收到档位重启请求时置位，启动收口后自动按最新档位重启。 */
   browserRestartPending: boolean;
@@ -171,19 +180,13 @@ export interface ScreencastHubDeps {
   pushBinaryTo: (connId: string, frame: RemoteScreencastFrame, jpeg: Buffer) => boolean | void;
   /** 会话远程事件可见性（非归档/非赛马；RemoteService metaOf + isRemoteEventVisible）。 */
   isSessionVisible: (sessionId: string) => boolean;
+  /** 可选：将工具服务原始会话映射回手机端可见宿主会话（不传则按 isSessionVisible 恒等映射）。 */
+  resolveHostSession?: (sessionId: string) => ScreencastHostMapping | undefined;
 }
 
 export class ScreencastHub {
   private readonly streams = new Map<string, SessionStream>();
-  /** acting 投影的上一份快照（边沿 diff 用）。 */
-  private acting: Record<RemoteScreencastKind, ReadonlyMap<string, number>> = {
-    browser: new Map(),
-    computer: new Map(),
-  };
-  private readonly toolActivities: Record<RemoteScreencastKind, Map<string, RemoteToolActivity>> = {
-    browser: new Map(),
-    computer: new Map(),
-  };
+  private readonly router: ScreencastHostRouter;
   private unsubscribeServices: Array<() => void> = [];
   private upgradeTimer?: NodeJS.Timeout;
   private disposed = false;
@@ -197,6 +200,19 @@ export class ScreencastHub {
   private computerProfileIdx = 0;
 
   constructor(private readonly deps: ScreencastHubDeps) {
+    this.router = new ScreencastHostRouter({
+      isSessionVisible: deps.isSessionVisible,
+      resolveHostSession: deps.resolveHostSession,
+      getBrowserState: () =>
+        (deps.browser as { getState?: () => BrowserPanelState } | undefined)?.getState?.(),
+      readComputerState: () => {
+        const fn = (deps.computer as { getState?: () => ComputerPanelState } | undefined)?.getState;
+        return typeof fn === 'function' ? { supported: true, state: fn.call(deps.computer) } : { supported: false };
+      },
+      pushToolActivity: (activity) => {
+        if (!this.disposed) this.deps.pushAll('session.toolActivity', activity);
+      },
+    });
     if (deps.browser) {
       this.unsubscribeServices.push(
         deps.browser.onStateChange((state, acting) => this.onServiceState('browser', state, acting)),
@@ -236,6 +252,7 @@ export class ScreencastHub {
         subs: new Map(),
         desired,
         activeKind: null,
+        browserStartSeq: 0,
         browserStarting: false,
         browserRestartPending: false,
         computerAttached: false,
@@ -265,7 +282,9 @@ export class ScreencastHub {
       lastSentAt: 0,
     };
     stream.subs.set(connId, sub);
+    const prevDesired = stream.desired;
     stream.desired = desired; // 多设备分歧时以最新订阅意图为准
+    if (desired === 'browser' && prevDesired !== 'browser') stream.browserAwaitTarget = false;
     this.cancelHiddenSuspend(stream);
     if (stream.suspended) {
       stream.suspended = false;
@@ -322,7 +341,7 @@ export class ScreencastHub {
         this.cancelHiddenSuspend(stream);
         if (stream.suspended) {
           stream.suspended = false;
-          this.resumeSuspendedSource(stream);
+          if (this.resumeSuspendedSource(stream)) this.updateObservers();
         } else {
           if (stream.lastFrame && Date.now() - stream.lastFrame.timestamp <= FRESH_REPLAY_MS) {
             this.sendFrame(stream, sub, stream.lastFrame, stream.lastJpeg);
@@ -360,6 +379,7 @@ export class ScreencastHub {
   }
 
   private stopActiveSource(stream: SessionStream): void {
+    stream.browserStartSeq++;
     if (stream.retryTimer) {
       clearTimeout(stream.retryTimer);
       stream.retryTimer = undefined;
@@ -368,23 +388,33 @@ export class ScreencastHub {
       void stream.browserCast.stop();
       stream.browserCast = undefined;
     }
+    stream.browserStarting = false;
     stream.browserRestartPending = false;
+    if (
+      stream.desired === 'browser' &&
+      stream.browserTargetSessionId &&
+      stream.browserTargetSessionId !== stream.sessionId
+    ) {
+      stream.browserAwaitTarget = true;
+    }
+    stream.browserTargetSessionId = undefined;
+    stream.lastFrame = undefined;
+    stream.lastJpeg = undefined;
     if (stream.computerAttached) {
       stream.computerAttached = false;
       this.releaseComputerStream();
     }
   }
 
-  private resumeSuspendedSource(stream: SessionStream): void {
+  private resumeSuspendedSource(stream: SessionStream): boolean {
     log.info(SCOPE, 'stream resumed (observer visible)', { sessionId: stream.sessionId, activeKind: stream.activeKind });
-    if (stream.activeKind === 'browser') this.startBrowserSource(stream);
-    else if (stream.activeKind === 'computer') this.attachComputerStream(stream);
-    else this.reevaluate(stream);
+    return this.reevaluate(stream);
   }
 
   private nudgeActiveSource(stream: SessionStream): void {
     if (stream.activeKind === 'browser') {
-      (this.deps.browser as { nudgeScreencast?: (sid: string) => void } | undefined)?.nudgeScreencast?.(stream.sessionId);
+      const targetSid = stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId);
+      (this.deps.browser as { nudgeScreencast?: (sid: string) => void } | undefined)?.nudgeScreencast?.(targetSid);
     } else if (stream.activeKind === 'computer') {
       (this.deps.computer as { nudgeScreenStream?: () => void } | undefined)?.nudgeScreenStream?.();
     }
@@ -421,34 +451,78 @@ export class ScreencastHub {
   }
 
   private chooseKind(stream: SessionStream): RemoteScreencastKind | null {
-    if (stream.desired !== 'auto') return this.kindAvailable(stream.desired) ? stream.desired : null;
-    const bActing = (this.acting.browser.get(stream.sessionId) ?? 0) > 0 && this.kindAvailable('browser');
-    const cActing = (this.acting.computer.get(stream.sessionId) ?? 0) > 0 && this.kindAvailable('computer');
+    const hasBrowserTarget = this.router.hasKnownBrowserTarget(stream.sessionId);
+    if (hasBrowserTarget) stream.browserAwaitTarget = false;
+    if (stream.desired !== 'auto') {
+      if (stream.desired === 'browser') {
+        if (!this.kindAvailable('browser')) return null;
+        const mode = this.deps.settings.get().browserUse?.mode ?? 'managed';
+        const exitedChild = Boolean(stream.browserTargetSessionId && stream.browserTargetSessionId !== stream.sessionId);
+        const waitUnpagedNonBuiltin = mode !== 'builtin' && this.router.hasAuthoritativeBrowserSessions();
+        if (!hasBrowserTarget && (stream.browserAwaitTarget || exitedChild || waitUnpagedNonBuiltin)) {
+          stream.browserAwaitTarget = true;
+          return null;
+        }
+        return 'browser';
+      }
+      return this.kindAvailable(stream.desired) ? stream.desired : null;
+    }
+    const act = this.router.activityFor(stream.sessionId);
+    const bActing = act.browser > 0 && this.kindAvailable('browser') && hasBrowserTarget;
+    const cActing = act.computer > 0 && this.kindAvailable('computer');
     if (bActing) return 'browser'; // 并列时 browser 优先（冻结决策）
     if (cActing) return 'computer';
-    if (stream.activeKind && this.kindAvailable(stream.activeKind)) return stream.activeKind; // 粘性
-    const avail = (['browser', 'computer'] as const).filter((k) => this.kindAvailable(k));
+    if (stream.activeKind && this.kindAvailable(stream.activeKind)) {
+      if (stream.activeKind !== 'browser' || hasBrowserTarget) return stream.activeKind; // 粘性
+    }
+    const avail = (['browser', 'computer'] as const).filter(
+      (k) => this.kindAvailable(k) && (k !== 'browser' || hasBrowserTarget),
+    );
     return avail.length === 1 ? avail[0]! : null; // 唯一可用源兜底；都无/两可 → 挂起等待
   }
 
-  private reevaluate(stream: SessionStream): void {
-    if (this.disposed || stream.subs.size === 0 || stream.suspended) return;
+  private reevaluate(stream: SessionStream): boolean {
+    if (this.disposed || stream.subs.size === 0 || stream.suspended) return false;
+    const prevKind = stream.activeKind;
     const want = this.chooseKind(stream);
-    if (want === stream.activeKind && (want === null || stream.browserCast || stream.computerAttached || stream.browserStarting)) return;
+    if (want === 'browser') {
+      const wantTarget = this.router.resolveBrowserTargetSessionId(stream.sessionId);
+      if (
+        stream.activeKind === 'browser' &&
+        stream.browserTargetSessionId === wantTarget &&
+        (stream.browserCast || stream.browserStarting || Boolean(stream.retryTimer))
+      ) {
+        return false;
+      }
+      this.applyKind(stream, want, wantTarget);
+      return stream.activeKind !== prevKind;
+    }
+    if (want === stream.activeKind && (want === null || stream.browserCast || stream.computerAttached || stream.browserStarting)) {
+      return false;
+    }
     this.applyKind(stream, want);
+    return stream.activeKind !== prevKind;
   }
 
-  private applyKind(stream: SessionStream, kind: RemoteScreencastKind | null): void {
-    if (stream.activeKind === 'browser' && stream.browserCast) {
+  private applyKind(stream: SessionStream, kind: RemoteScreencastKind | null, browserTargetSessionId?: string): void {
+    stream.browserStartSeq++;
+    if (stream.browserCast) {
       void stream.browserCast.stop();
       stream.browserCast = undefined;
     }
+    stream.browserStarting = false;
     if (stream.activeKind === 'computer' && stream.computerAttached) {
       stream.computerAttached = false;
       this.releaseComputerStream();
     }
+    if (stream.retryTimer) {
+      clearTimeout(stream.retryTimer);
+      stream.retryTimer = undefined;
+    }
     stream.browserRestartPending = false;
     stream.activeKind = kind;
+    stream.browserTargetSessionId =
+      kind === 'browser' ? (browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId)) : undefined;
     stream.lastFrame = undefined;
     stream.lastJpeg = undefined;
     for (const sub of stream.subs.values()) sub.deferred = undefined;
@@ -462,7 +536,7 @@ export class ScreencastHub {
     stream.retryTimer = setTimeout(() => {
       stream.retryTimer = undefined;
       if (this.disposed || stream.subs.size === 0 || stream.suspended) return;
-      this.reevaluate(stream);
+      if (this.reevaluate(stream)) this.updateObservers();
       // 源启动失败但源类型未变时（ensure 抛错等）主动再试。
       if (stream.activeKind === 'browser' && !stream.browserCast && !stream.browserStarting) this.startBrowserSource(stream);
       if (stream.activeKind === 'computer' && !stream.computerAttached) this.attachComputerStream(stream);
@@ -531,15 +605,30 @@ export class ScreencastHub {
   private startBrowserSource(stream: SessionStream): void {
     const browser = this.deps.browser;
     if (!browser || stream.browserStarting || this.disposed || stream.suspended) return;
+    const targetSessionId = stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId);
+    stream.browserTargetSessionId = targetSessionId;
+    const startSeq = ++stream.browserStartSeq;
     stream.browserStarting = true;
     stream.browserRestartPending = false;
     const profile = PROFILES[stream.profileIdx] ?? PROFILES[0];
     browser
-      .startScreencast(stream.sessionId, { intervalMs: profile.intervalMs, quality: profile.quality, maxWidth: profile.maxWidth, maxHeight: profile.maxHeight }, {
-        onFrame: (f) => this.onBrowserFrame(stream, f),
-        onState: (s) => this.onBrowserState(stream, s),
-      })
+      .startScreencast(
+        targetSessionId,
+        { intervalMs: profile.intervalMs, quality: profile.quality, maxWidth: profile.maxWidth, maxHeight: profile.maxHeight },
+        {
+          onFrame: (f) => {
+            if (stream.browserStartSeq === startSeq) this.onBrowserFrame(stream, f);
+          },
+          onState: (s) => {
+            if (stream.browserStartSeq === startSeq) this.onBrowserState(stream, s);
+          },
+        },
+      )
       .then((handle) => {
+        if (stream.browserStartSeq !== startSeq) {
+          void handle.stop();
+          return;
+        }
         stream.browserStarting = false;
         // 等待期间订阅已空/已切源/已暂停 → 立即停掉新流。
         if (this.disposed || stream.subs.size === 0 || stream.activeKind !== 'browser' || stream.suspended) {
@@ -554,9 +643,23 @@ export class ScreencastHub {
         }
       })
       .catch((err) => {
+        if (stream.browserStartSeq !== startSeq) return;
         stream.browserStarting = false;
         stream.browserRestartPending = false;
-        log.warn(SCOPE, 'browser source start failed', { sessionId: stream.sessionId, error: err instanceof Error ? err.message : String(err) });
+        if (err instanceof Error && err.name === 'ReuseNoPageError') {
+          log.info(SCOPE, 'browser source awaiting live page', { sessionId: stream.sessionId, targetSessionId });
+          if (stream.subs.size === 0 || stream.suspended) return;
+          stream.browserAwaitTarget = true;
+          const prevKind = stream.activeKind;
+          this.applyKind(stream, null);
+          if (stream.activeKind !== prevKind) this.updateObservers();
+          return;
+        }
+        log.warn(SCOPE, 'browser source start failed', {
+          sessionId: stream.sessionId,
+          targetSessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
         if (stream.subs.size === 0 || stream.suspended) return;
         this.pushState(stream, { paused: true, reason: 'unavailable', message: err instanceof Error ? err.message : String(err) });
         this.scheduleRetry(stream);
@@ -726,7 +829,7 @@ export class ScreencastHub {
     for (const s of this.streams.values()) this.pushState(s, {});
   }
 
-  // ------------------------------------------------------------ acting 投影
+  // ------------------------------------------------------------ 宿主归属解析与 acting 聚合投影
 
   private onServiceState(
     kind: RemoteScreencastKind,
@@ -735,60 +838,78 @@ export class ScreencastHub {
     inFlightSummaries?: ReadonlyMap<string, string>,
   ): void {
     if (this.disposed) return;
-    const prev = this.acting[kind];
-    const allKeys = new Set([...prev.keys(), ...acting.keys()]);
-    for (const sid of allKeys) {
-      const was = prev.get(sid) ?? 0;
-      const now = acting.get(sid) ?? 0;
-      const summary =
-        now > 0
-          ? (inFlightSummaries?.get(sid) ??
-              ('sessions' in state ? state.sessions?.find((s) => s.sessionId === sid)?.inFlight?.summary : undefined) ??
-              state.actions.find((a) => a.sessionId === sid)?.summary)
-          : undefined;
-      const activity: RemoteToolActivity = {
-        sessionId: sid,
-        kind,
-        acting: now > 0,
-        running: now,
-        ...(summary ? { summary } : {}),
-        at: Date.now(),
-      };
-      if (now > 0) this.toolActivities[kind].set(sid, activity);
-      else this.toolActivities[kind].delete(sid);
-      if (was === now || !this.deps.isSessionVisible(sid)) continue;
-      this.deps.pushAll('session.toolActivity', activity);
-    }
-    // 必须快照拷贝：acting 是 ActingLedger 内部的活 Map（原地增删），持有引用会让
-    // 下一次 diff 变成「自己比自己」——边沿事件永远不再触发（实测首条后全静默）。
-    this.acting[kind] = new Map(acting);
-    // acting 边沿驱动 auto 源重估。
+    this.router.ingestServiceState(kind, state, acting, inFlightSummaries);
+    // acting 边沿驱动 auto 源重估，以及显式/活跃 browser 目标切换与退场跟随。
+    let kindChanged = false;
     for (const stream of this.streams.values()) {
-      if (stream.desired === 'auto') this.reevaluate(stream);
+      if (stream.desired === 'auto' || (kind === 'browser' && stream.desired === 'browser')) {
+        if (this.reevaluate(stream)) kindChanged = true;
+      }
     }
+    if (kindChanged) this.updateObservers();
+  }
+
+  /** 会话关闭/删除清理：回收路由缓存与不可见会话流，并重估受影响流。 */
+  dropSession(sessionId: string, opts?: { deleted?: boolean }): void {
+    if (this.disposed || !sessionId) return;
+    this.router.dropSession(sessionId);
+    let changed = false;
+    const ownStream = this.streams.get(sessionId);
+    if (ownStream) {
+      if (opts?.deleted || !this.router.isHostVisible(sessionId)) {
+        this.destroyStream(ownStream);
+        changed = true;
+      } else if (this.reevaluate(ownStream)) {
+        changed = true;
+      }
+    }
+    for (const stream of this.streams.values()) {
+      if (stream.browserTargetSessionId === sessionId || stream.desired === 'auto') {
+        if (this.reevaluate(stream)) changed = true;
+      }
+    }
+    if (changed) this.updateObservers();
+  }
+
+  /** 会话列表/归档变更对账：清理失效映射与已归档/删除宿主观测流。 */
+  reconcileSessions(): void {
+    if (this.disposed) return;
+    this.router.reconcileSessions();
+    let changed = false;
+    for (const [sid, stream] of [...this.streams.entries()]) {
+      if (!this.router.isHostVisible(sid)) {
+        this.destroyStream(stream);
+        changed = true;
+      } else if ((stream.desired === 'auto' || stream.desired === 'browser') && this.reevaluate(stream)) {
+        changed = true;
+      }
+    }
+    if (changed) this.updateObservers();
   }
 
   /** 某会话当前是否有工具活动（LivePill 之外，手机端订阅前预查可用）。 */
   activityFor(sessionId: string): { browser: number; computer: number } {
-    return { browser: this.acting.browser.get(sessionId) ?? 0, computer: this.acting.computer.get(sessionId) ?? 0 };
+    return this.router.activityFor(sessionId);
   }
 
   toolActivitiesFor(sessionId: string): RemoteToolActivity[] {
-    const activities: RemoteToolActivity[] = [];
-    for (const kind of ['browser', 'computer'] as const) {
-      const activity = this.toolActivities[kind].get(sessionId);
-      if (activity && activity.running > 0) activities.push({ ...activity });
-    }
-    return activities;
+    return this.router.toolActivitiesFor(sessionId);
   }
 
   // ------------------------------------------------------------ 手动单帧
 
   async snapshot(sessionId: string): Promise<RemoteScreencastSnapshotResult> {
     const stream = this.streams.get(sessionId);
-    const kind = stream?.activeKind ?? (this.kindAvailable('browser') ? 'browser' : this.kindAvailable('computer') ? 'computer' : null);
+    const kind =
+      stream?.activeKind ??
+      (this.kindAvailable('browser') && this.router.hasKnownBrowserTarget(sessionId)
+        ? 'browser'
+        : this.kindAvailable('computer')
+          ? 'computer'
+          : null);
     if (kind === 'browser' && this.deps.browser) {
-      const r = await this.deps.browser.captureNow(sessionId).catch(() => undefined);
+      const targetSid = stream?.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(sessionId);
+      const r = await this.deps.browser.captureNow(targetSid).catch(() => undefined);
       return { frame: r ? { kind: 'browser', data: r.data, width: r.width, height: r.height, timestamp: Date.now() } : null };
     }
     if (kind === 'computer' && this.deps.computer) {
@@ -820,8 +941,12 @@ export class ScreencastHub {
     const action = this.buildAction(kind, stream, params);
     const svc = kind === 'browser' ? this.deps.browser : this.deps.computer;
     if (!svc) throw new RemoteError(SCREENCAST_ERR.unavailable, 'screencast_unavailable');
+    const targetSid =
+      kind === 'browser'
+        ? (stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(sessionId))
+        : this.router.resolveComputerInputSessionId(sessionId);
     try {
-      await svc.remoteInput(sessionId, action);
+      await svc.remoteInput(targetSid, action);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new RemoteError(SCREENCAST_ERR.unavailable, msg === 'locked' ? 'desktop_locked' : 'input_failed', { detail: msg.slice(0, 120) });

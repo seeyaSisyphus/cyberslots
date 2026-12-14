@@ -281,4 +281,46 @@ describe('LiveScreenOverlay 1-RTT 重连恢复与零泄漏防误触回归', () =
     const inputCalls = bridge.calls.filter((c) => c.method === 'screencast.input');
     expect(inputCalls).toHaveLength(0);
   });
+
+  it('已收帧后服务端下发 activeKind=null 且 reason=unavailable 时清掉定格帧并展示等待卡片（不误显已暂停）', async () => {
+    await mount();
+    // 1. 先收到子会话 browser 首帧（写入 hasFrame=true 与 kindRef='browser'）
+    await act(async () => {
+      for (const cb of [...bridge.eventCbs]) {
+        cb('screencast.frame', {
+          sessionId: 's1',
+          frameId: 1,
+          timestamp: Date.now(),
+          kind: 'browser',
+          data: 'AAAA',
+          width: 800,
+          height: 600,
+          metadata: { title: 'Child Page', url: 'https://child.example' },
+        });
+      }
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('Child Page');
+
+    // 2. 子会话退出：服务端推 activeKind=null, paused=true, reason='unavailable'
+    await act(async () => {
+      for (const cb of [...bridge.eventCbs]) {
+        cb('screencast.state', {
+          sessionId: 's1',
+          activeKind: null,
+          paused: true,
+          reason: 'unavailable',
+          observers: 1,
+        });
+      }
+      await Promise.resolve();
+    });
+
+    const zh = useI18nStore.getState().locale !== 'en';
+    const expectedWaiting = zh ? '等待画面源…' : 'Waiting for a source…';
+    const unexpectedOccluded = zh ? '画面已暂停（窗口最小化或面板已收起）' : 'Paused (window minimized or panel collapsed)';
+    expect(host.textContent).toContain(expectedWaiting);
+    expect(host.textContent).not.toContain(unexpectedOccluded);
+    expect(host.textContent).not.toContain('Child Page');
+  });
 });

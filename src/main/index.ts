@@ -161,7 +161,8 @@ import {
 import { healAutostart } from './platform/autostart';
 import { ensureLinuxSystemdOomPolicy } from './platform/linuxSystemdOomPolicy';
 import { runStartupHostOrphanSweep } from './platform/hostOrphanSweep';
-import { engineDisplayLabel, type AppSettings, type EngineEventEnvelope, type EngineId, type PermissionMode, type WindowAppearance } from '@shared/types';
+import { type AppSettings, type EngineEventEnvelope, type EngineId, type PermissionMode, type WindowAppearance } from '@shared/types';
+import { formatXAgentHostLabel } from '@shared/xagent';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
@@ -1387,15 +1388,10 @@ function startApp(): void {
       if (!meta) return undefined;
       let hostMeta: { hostSessionId: string; hostLabel: string; hostRoot: string } | undefined;
       if (meta.derivedKind === 'xagent' && meta.parentId) {
-        const role =
-          meta.title.startsWith('Subagent (') && meta.title.endsWith(')')
-            ? meta.title.slice('Subagent ('.length, -1).trim()
-            : '';
-        const engineLabel = engineDisplayLabel(meta.engine, { short: true });
         hostMeta = {
           hostSessionId: meta.parentId,
           hostRoot: sessions?.cwdOf(meta.parentId) ?? '',
-          hostLabel: role ? `${engineLabel} · ${role}` : engineLabel,
+          hostLabel: formatXAgentHostLabel(meta.engine, meta.title),
         };
       }
       return {

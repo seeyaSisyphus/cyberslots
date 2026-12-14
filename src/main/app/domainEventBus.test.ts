@@ -185,7 +185,8 @@ describe('domainEventBus', () => {
     const fakeRemote = {
       ingestEngineEvents: (batch: EngineEventEnvelope[]) => remoteCalls.push(`events:${batch.length}`),
       scheduleListChanged: () => remoteCalls.push('listChanged'),
-      dropSession: (sid: string) => remoteCalls.push(`drop:${sid}`),
+      dropSession: (sid: string, opts?: { deleted?: boolean }) =>
+        remoteCalls.push(opts?.deleted ? `drop:${sid}:deleted` : `drop:${sid}`),
       ingestSubagentApplyStatus: () => remoteCalls.push('subagentApply'),
       handleQueuesSync: (entries: Array<{ sessionId: string; items: unknown[] }>) =>
         remoteCalls.push(`queues:${entries.map((e) => `${e.sessionId}=${e.items.length}`).join(',')}`),
@@ -225,11 +226,14 @@ describe('domainEventBus', () => {
     expect(desktopCalls).toContain('readSess:s-vis');
     expect(remoteCalls).toContain('drop:s-vis');
 
-    // 用户回合派发与归档事件经总线透传给 DesktopShellPort
+    // 用户回合派发、归档与永久删除事件经总线透传给 DesktopShellPort / RemoteProjectionSubscriber
     bus.emit({ type: 'session.userTurnDispatched', sessionId: 's-vis' });
     expect(desktopCalls).toContain('userTurn:s-vis');
     bus.emit({ type: 'session.archived', sessionId: 's-vis' });
     expect(desktopCalls).toContain('parentArchive:s-vis');
+    expect(remoteCalls).toContain('drop:s-vis');
+    bus.emit({ type: 'session.deleted', sessionId: 's-vis' });
+    expect(remoteCalls).toContain('drop:s-vis:deleted');
 
     // XAgent 可见性过滤：归档会话只送桌面，不推远端；askReady 同步刷新远端 runtime 计数
     bus.emit({ type: 'xagent.changed', parentSessionId: 's-arch', tasks: [] });

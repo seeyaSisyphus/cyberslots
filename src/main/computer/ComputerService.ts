@@ -74,6 +74,7 @@ import {
   checkImagePoint,
   decideGate,
   decideOwner,
+  decideRemoteInputOwner,
   grantKey,
   isAutoApproveMode,
   summarizeArgs,
@@ -752,7 +753,7 @@ export class ComputerService {
     if (!this.settings.get().computerUse) throw new Error(L('computer use 未开启', 'computer use is disabled'));
     if (this.isLocked()) throw new Error('locked');
     await this.ensure();
-    const ownership = decideOwner(this.effectiveOwner(), sessionId, Date.now());
+    const ownership = decideRemoteInputOwner(this.effectiveOwner(), sessionId, this.sessionInfo, Date.now());
     if (ownership.decision === 'deny') {
       throw new Error(ownership.reason);
     }
@@ -763,12 +764,13 @@ export class ComputerService {
         throw new Error(L('桌面控制已停止或重新启动，请重试', 'Desktop control has stopped or restarted; please retry'));
       }
       if (this.isLocked()) throw new Error('locked');
-      const recheck = decideOwner(this.effectiveOwner(), sessionId, Date.now());
+      const recheck = decideRemoteInputOwner(this.effectiveOwner(), sessionId, this.sessionInfo, Date.now());
       if (recheck.decision === 'deny') {
         throw new Error(recheck.reason);
       }
-      this.acquireOwner(sessionId);
-      const gen = this.beginActing(sessionId);
+      const targetSessionId = recheck.targetSessionId;
+      this.acquireOwner(targetSessionId);
+      const gen = this.beginActing(targetSessionId);
       const t0 = Date.now();
       try {
         switch (action.kind) {
@@ -792,16 +794,16 @@ export class ComputerService {
         this.nudgeScreenStream();
         log.info('computer', 'remote input injected', {
           kind: action.kind,
-          sessionId,
+          sessionId: targetSessionId,
           durationMs: Date.now() - t0,
           ok: true,
           ...(action.kind === 'text' ? { textLength: action.text.length } : {}),
         });
       } catch (err) {
-        log.warn('computer', 'remote input failed', { kind: action.kind, sessionId, error: err instanceof Error ? err.message : String(err) });
+        log.warn('computer', 'remote input failed', { kind: action.kind, sessionId: targetSessionId, error: err instanceof Error ? err.message : String(err) });
         throw err;
       } finally {
-        this.endActing(sessionId, gen);
+        this.endActing(targetSessionId, gen);
       }
     });
     this.remoteInputQueue = runTask.then(

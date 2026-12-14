@@ -78,7 +78,11 @@ export function applyToolActivityEvent(
   if (a.acting || prev?.acting) {
     toolActivityLocalAt.set(sid, now);
   }
-  const merged = prev ? { ...prev, ...a } : a;
+  // 仅在收口进入驻留展示（!acting）时沿用上帧摘要；新轮次 acting=true 未带摘要时绝不继承上一轮/上一子代理的陈旧摘要
+  const merged: RemoteToolActivity =
+    !a.acting && a.summary === undefined && prev?.summary
+      ? { ...a, summary: prev.summary }
+      : a;
   return { ...curMap, [sid]: { ...cur, [a.kind]: merged } };
 }
 

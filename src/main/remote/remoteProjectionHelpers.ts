@@ -6,6 +6,7 @@
  */
 
 import { planModeSupported, type AppSettings, type EngineEventEnvelope, type SessionMeta } from '@shared/types';
+import { formatXAgentHostLabel } from '@shared/xagent';
 import { isDuplicateInteractionSurface } from '@shared/interactionPolicy';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -577,6 +578,7 @@ export interface RemoteListChangedHost {
   setLastListSignature(sig: string): void;
   invalidateRuntime(sessionId: string): void;
   forgetSessionCursors(sessionId: string): void;
+  reconcileScreencast?(): void;
   push: RemotePushFn;
 }
 
@@ -598,6 +600,7 @@ export function reconcileAndPushListChangedImpl(remote: RemoteListChangedHost): 
   for (const id of [...remote.queueMirror.keys()]) {
     if (!alive.has(id)) remote.queueMirror.delete(id);
   }
+  remote.reconcileScreencast?.();
   // 远程终端 PTY 对账：会话删除后回收 remote:<sessionId> 残留（桌面 tab 的
   //  uuid key 不受影响）。删除动作也可能来自桌面 — 统一在此兜底。
   if (remote.terminal) {
@@ -627,4 +630,27 @@ export function reconcileAndPushListChangedImpl(remote: RemoteListChangedHost): 
   if (signature === remote.getLastListSignature()) return;
   remote.setLastListSignature(signature);
   remote.push('session.listChanged', { reason: 'metas' });
+}
+
+/** 将工具底层会话 ID 归属为手机端可见宿主会话：
+ *  - xagent 派生子会话：映射到远端可见的宿主父会话，并附带 `引擎 · 角色` 标签；
+ *  - 普通可见会话 / sidechat：恒等映射到自身；
+ *  - 归档 / 赛马 / 缺失 / 父已归档：返回 undefined（不投影）。 */
+export function resolveScreencastHostSession(
+  metaOf: (sessionId: string) => SessionMeta | undefined,
+  sessionId: string,
+): { hostSessionId: string; label?: string } | undefined {
+  const meta = metaOf(sessionId);
+  if (!meta) return undefined;
+  if (meta.derivedKind === 'xagent' && meta.parentId) {
+    if (meta.archived) return undefined;
+    const parentMeta = metaOf(meta.parentId);
+    if (!parentMeta || !isRemoteEventVisible(parentMeta)) return undefined;
+    return {
+      hostSessionId: parentMeta.id,
+      label: formatXAgentHostLabel(meta.engine, meta.title),
+    };
+  }
+  if (!isRemoteEventVisible(meta)) return undefined;
+  return { hostSessionId: meta.id };
 }

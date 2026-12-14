@@ -1840,4 +1840,96 @@ describe('远程观测状态推送（多会话并发 + 在途动作摘要）', (
     await p1;
     await svc.stop();
   });
+
+  it('decideRemoteInputOwner 与 remoteInput 防护：子会话回合结束释放独占权后回落宿主、已销毁子会话拒绝续锁（N2/M4）', async () => {
+    const { decideRemoteInputOwner } = await import('./policy');
+    const now = 1_000_000;
+
+    // 1. 子会话 c1 仍持有未过期 owner：允许并维持 owner=c1
+    expect(
+      decideRemoteInputOwner(
+        { sessionId: 'c1', lastActionAt: now - 1000 },
+        'c1',
+        () => ({ hostSessionId: 'p1' }),
+        now,
+      ),
+    ).toEqual({ decision: 'allow', targetSessionId: 'c1' });
+
+    // 2. TOCTOU：c1 刚结束回合清除了 owner（或已超 TTL），迟到入队/执行时回落记账到宿主 p1
+    expect(
+      decideRemoteInputOwner(undefined, 'c1', () => ({ hostSessionId: 'p1' }), now),
+    ).toEqual({ decision: 'allow', targetSessionId: 'p1' });
+
+    // 3. c1 已被关闭删除（sessionInfo 返回 undefined）：拒绝桌面控制，防止在已销毁子会话名下建锁
+    expect(
+      decideRemoteInputOwner(undefined, 'c1', () => undefined, now).decision,
+    ).toBe('deny');
+
+    // 3b. 第三方会话 other 持有未过期独占锁：即使 c1 有合法宿主也不得绕过互斥，直接 deny
+    expect(
+      decideRemoteInputOwner(
+        { sessionId: 'other', lastActionAt: now - 1000 },
+        'c1',
+        () => ({ hostSessionId: 'p1' }),
+        now,
+      ),
+    ).toMatchObject({ decision: 'deny' });
+
+    // 3c. c1 自身占用已超 OWNER_IDLE_TTL_MS 过期：过期锁视为失效，记账回落宿主 p1
+    const { OWNER_IDLE_TTL_MS } = await import('./policy');
+    expect(
+      decideRemoteInputOwner(
+        { sessionId: 'c1', lastActionAt: now - OWNER_IDLE_TTL_MS },
+        'c1',
+        () => ({ hostSessionId: 'p1' }),
+        now,
+      ),
+    ).toEqual({ decision: 'allow', targetSessionId: 'p1' });
+
+    // 4. 端到端 ComputerService.remoteInput 排队期 TOCTOU 复查：c1 releaseOwnerForSession 后，p1 记账接手而非重锁 c1
+    const { svc } = harness({ computerUseMode: 'foreground' });
+    svc.bindSessionResolver(((id: string) =>
+      id === 'c1'
+        ? { engine: 'pi', permissionMode: 'yolo', hostSessionId: 'p1' }
+        : id === 'p1'
+          ? { engine: 'claude', permissionMode: 'yolo' }
+          : undefined) as never);
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let callIdx = 0;
+    const hostCall = vi.fn(async () => {
+      callIdx++;
+      if (callIdx === 1) await gate;
+      return 'ok';
+    });
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    (svc as unknown as { captureWindowSample: unknown }).captureWindowSample = vi.fn(async () => new Uint8Array(64).fill(100));
+
+    try {
+      await svc.execute('c1', 'click', { x: 10, y: 10 });
+      expect(svc.getState().ownerSessionId).toBe('c1');
+
+      const firstInput = svc.remoteInput('c1', { kind: 'click', x: 12, y: 12 });
+      const secondInput = svc.remoteInput('c1', { kind: 'click', x: 20, y: 20 });
+      await vi.waitFor(() => expect(hostCall).toHaveBeenCalledTimes(1));
+
+      // 第一条仍卡在执行期时，c1 回合结束释放桌面独占权
+      svc.releaseOwnerForSession('c1');
+      releaseFirst();
+      await Promise.all([firstInput, secondInput]);
+
+      // 第二条排入时发现 c1 已不是当前 owner，应记账在宿主 p1 名下而非重新锁死 c1
+      expect(svc.getState().ownerSessionId).toBe('p1');
+
+      // 若子会话 c-deleted 已被删出 sessionInfo 解析器，remoteInput 直接拒绝
+      await expect(svc.remoteInput('c-deleted', { kind: 'click', x: 1, y: 1 })).rejects.toThrow(
+        /已不存在|no longer exists/,
+      );
+      expect(svc.getState().ownerSessionId).toBe('p1');
+    } finally {
+      await svc.stop();
+    }
+  });
 });

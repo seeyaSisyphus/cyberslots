@@ -506,4 +506,39 @@ describe('remoteStore taskProgress 叠加层', () => {
     expect(wiped.s2).toBeUndefined();
     expect(getToolActivityLocalAt('s2')).toBeUndefined();
   });
+
+  it('acting=true 新轮次未带 summary 时清除上一轮 XAgent 驻留的陈旧摘要（M1 回归，经由 useRemoteStore.handleEvent 真链路）', () => {
+    // 1. XAgent 子会话执行工具
+    handle('session.toolActivity', {
+      sessionId: 'p1',
+      kind: 'computer',
+      acting: true,
+      running: 1,
+      summary: '[Pi · Publisher] 点击 发布',
+      at: 10,
+    });
+    expect(useRemoteStore.getState().toolActivity.p1?.computer?.summary).toBe('[Pi · Publisher] 点击 发布');
+
+    // 2. 子会话结束（收口事件省略 summary，手机端保留上轮摘要供 30s 驻留展示）
+    handle('session.toolActivity', { sessionId: 'p1', kind: 'computer', acting: false, running: 0, at: 20 });
+    expect(useRemoteStore.getState().toolActivity.p1?.computer?.acting).toBe(false);
+    expect(useRemoteStore.getState().toolActivity.p1?.computer?.summary).toBe('[Pi · Publisher] 点击 发布');
+
+    // 3. 紧接着宿主机/触控接管开始新一轮无摘要 acting=true（如 remoteInput）：绝不能继承旧 [Pi · Publisher] 摘要
+    handle('session.toolActivity', { sessionId: 'p1', kind: 'computer', acting: true, running: 1, at: 30 });
+    expect(useRemoteStore.getState().toolActivity.p1?.computer?.acting).toBe(true);
+    expect(useRemoteStore.getState().toolActivity.p1?.computer?.summary).toBeUndefined();
+
+    // 4. 新轮次补发实时摘要后再收口，仍正确驻留当轮摘要
+    handle('session.toolActivity', {
+      sessionId: 'p1',
+      kind: 'computer',
+      acting: true,
+      running: 1,
+      summary: '点击 确定',
+      at: 40,
+    });
+    handle('session.toolActivity', { sessionId: 'p1', kind: 'computer', acting: false, running: 0, at: 50 });
+    expect(useRemoteStore.getState().toolActivity.p1?.computer?.summary).toBe('点击 确定');
+  });
 });

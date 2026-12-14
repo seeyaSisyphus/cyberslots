@@ -4,7 +4,17 @@
  * 100% 纯类型与常量，无任何 Node / Electron / 引擎适配器依赖。
  */
 
+import { engineDisplayLabel } from './domain/engine';
 import type { EngineId, PermissionMode, UsageInfo } from './types';
+
+export function formatXAgentHostLabel(engine: string, title: string): string {
+  const role =
+    title.startsWith('Subagent (') && title.endsWith(')')
+      ? title.slice('Subagent ('.length, -1).trim()
+      : '';
+  const engineLabel = engineDisplayLabel(engine, { short: true });
+  return role ? `${engineLabel} · ${role}` : engineLabel;
+}
 
 export type XAgentReturnMode = 'always' | 'ask' | 'off';
 

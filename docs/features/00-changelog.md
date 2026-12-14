@@ -1,5 +1,18 @@
 # 更新记录
 
+> 🆕 **2026-12-14 追加（XAgent 子代理操作浏览器 / 电脑时，宿主对话也出观测行条与实时画面 —— 宿主归属聚合投影 · browser 源跟随活跃子会话 · 会话退场对账回收，详见 [index.md](index.md) 同日条目与 [04-features/04-123-mobile-remote-live-screen-and-binary-screencast.md](04-features/04-123-mobile-remote-live-screen-and-binary-screencast.md) 第 10 节）**：用户附手机端实拍截图问「看这个对话，subagent/xagent 里面操作浏览器，主对话不能显示操作浏览器的观测 rail 吗」，随后追问多个 XAgent 同时操作浏览器会不会互相抢占。判据为**功能设计遗漏** —— 跨端观测链（`ScreencastHub` → `session.toolActivity` → `LiveScreenPill` / `LiveScreenOverlay`）只按「宿主会话自身 `sessionId`」规划，而 XAgent 子代理（`derivedKind: 'xagent'`）的浏览器 / 电脑调用记在**子会话**名下：桌面侧早已按契约 806 归宿主，远程观测链却没接这层映射。
+> - **① 宿主归属单一真源** —— `src/main/remote/remoteProjectionHelpers.ts` 新增 `resolveScreencastHostSession`（xagent → 父会话 + `引擎 · 角色`；普通可见会话恒等；归档 / 赛马 / 缺失 → 不投影），经 `RemoteService` 注入枢纽；`src/shared/xagent.ts` 新增 `formatXAgentHostLabel`，标题栏 `sessionInfoResolver` 与远程投影共用。
+> - **② 归集路由叶子模块（新增 `src/main/remote/screencastHostRouting.ts`）** —— `ScreencastHostRouter` 按宿主折叠 acting（宿主自身优先，否则当前 / 最近活跃子会话，摘要带 `[引擎 · 角色]`）、在途摘要优先于已完成 `actions`、计数 / 目标 / 摘要变化即补推、`dropSession` / `reconcileSessions` 清缓存且**不缓存可见性**。
+> - **③ 枢纽源选择与目标路由（`src/main/remote/screencastHub.ts`）** —— `auto` 按归集 acting 选源 + `hasKnownBrowserTarget` 门槛；流上新增 `browserTargetSessionId`，起流 / 补帧 / 单帧 / 触控跟随当前活跃子会话；`computer` 触控按真实占用者注入；宿主无页时归零 `activeKind: null` 等待态而非 5s 报错重试；`stopActiveSource` 清定格帧。
+> - **④ 退场对账** —— `session.archived` / `session.deleted` 接入 `dropSession`（删除直接销毁），列表对账经 `reconcileScreencast` 触发 `hub.reconcileSessions()`。
+> - **⑤ 无页不建空白页** —— `src/main/browser/BrowserService.ts` 新增 `ReuseNoPageError`：非 `builtin` 的 `reuse` 只认领归属本会话的自有活页，找不到即抛错，`captureNow` 返回 `undefined`。
+> - **⑥ 触控不占用已退出子会话** —— `src/main/computer/policy.ts` 新增 `decideRemoteInputOwner`（会话已销毁拒绝 / 独占权已释放回落宿主），`ComputerService.ts` 入队前与执行前双重校验。
+> - **⑦ 手机端口径对齐** —— `mobile/src/store/taskProgressOverlay.ts` 新一轮 `acting: true` 不继承陈旧摘要；`mobile/src/components/LiveScreenOverlay.tsx` 显式 `activeKind: null` 清定格帧 / 标题并回到「等待画面源…」。
+> - **⑧ 验证与待实测** —— 定向 `npx vitest run` **15 文件 / 293 例全绿**；`npm run lint` 通过（违规 90 / 基线 105）；`typecheck:node` / `typecheck:mobile` / `test/tsconfig.json` 三段 exit 0；`hooks-guard` / `arch-budget-guard` / `ui-guard` / `check-reuse` 全绿。按契约 417 **未跑全量**，真机**待用户实测**（宿主自身不开页派发开网页的 XAgent 应出行条与画面、结束后退回等待且 `managed` 不弹空白页；并发子代理不抢断直播、不串旧摘要）。
+> - **⑨ 行为口诀** —— **「子代理的浏览器 / 电脑，记在子会话、看要落在宿主 —— 计数按宿主折叠、摘要带引擎与角色；画面跟当前活跃的那个，退场就回到等待，绝不认领陌生页、也不在已退出的子会话名下占锁」**。
+>
+> 最后更新：2026-12-14（**XAgent 派生会话的浏览器 / 电脑操作在宿主对话出观测行条与实时画面** —— 判据属功能设计遗漏。新增 `screencastHostRouting.ts` + `resolveScreencastHostSession` + `formatXAgentHostLabel`，`ScreencastHub` 按宿主选源并把起流 / 补帧 / 单帧 / 触控路由到活跃子会话，退场经归档 / 删除事件与列表对账回收；`BrowserService.ReuseNoPageError` 杜绝静默建空白页、`decideRemoteInputOwner` 双检防续锁；手机端停继承陈旧摘要、显式 `activeKind: null` 清定格帧。定向 15 文件 293 例全绿、lint 通过、三段 typecheck exit 0、四项静态守卫全绿，按契约 417 未跑全量，真机**待用户实测**）
+
 > 🆕 **2026-12-14 追加（dsh `0.3.0-rc.1` 观察期 → 正式转正 —— 复用同一候选零重录 · 17 场景结构零差异 · 台账 `live(certified)` 与认证清单收口，详见 [index.md](index.md) 同日条目与 [04-features/04-47-dsh-engine.md](04-features/04-47-dsh-engine.md) 末节）**：用户提出「转正」。观察期晋级（提交 `5ef796627`）已把 17 场景 probe 证据与审阅记录落账；本轮只做「零事故后转正」这一认证状态跃迁，不改适配器、不改方言目录、不重录 wire。
 > - **① 判据：非 bug，属引擎认证状态收口（观察期 → 正式认证）** —— 观察期台账 dsh@`0.3.0-rc.1 live(probation)`（`evidenceSha256=4e78030d…`）与清单 `dsh: []` + 观察期 `['0.3.0-rc.1']` 保持完好、`test/snapshots/dsh/_incidents/` 无事故记录；按 engine-upgrade S4b `--graduate` 走唯一写口。
 > - **② 复用同一候选、零额外 CLI 录制** —— 17 场景候选 = 观察期晋级时的真机录制（`--from` 取只含单轮的候选目录，不含旧 `repeat-2`，避免与已与基线等值的候选做无意义方差比较）；17 场景全部「结构差异 0 个 label」、`drive=ok` 17/17、帧普查新增/消失帧类型均无、未分类帧 0。

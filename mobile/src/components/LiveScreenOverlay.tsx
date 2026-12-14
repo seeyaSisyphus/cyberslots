@@ -336,9 +336,12 @@ export function LiveScreenOverlay({
     subEpochRef.current += 1;
     setPhase('subscribing');
     setStreamState(null);
-    // 切源/重试清旧画布与 hasFrame，防止新源 unavailable 时残留旧源定格画面。
+    // 切源/重试清旧画布、旧标题与 kindRef，防止新源 unavailable 时残留旧源定格画面。
+    kindRef.current = null;
     hasFrameRef.current = false;
     setHasFrame(false);
+    setHeader({});
+    setLatencyMs(null);
     lastFrameIdRef.current = 0;
     skewRef.current = null;
     ackRef.current.drawnFrameId = 0;
@@ -349,7 +352,18 @@ export function LiveScreenOverlay({
       if (method === 'screencast.frame') onFrameEvent(params as RemoteScreencastFrame);
       else if (method === 'screencast.state') {
         const s = params as RemoteScreencastState;
-        if (s.sessionId === sessionId) setStreamState(s);
+        if (s.sessionId === sessionId) {
+          if (s.activeKind !== undefined) kindRef.current = s.activeKind;
+          if (s.paused && s.reason === 'unavailable' && s.activeKind === null) {
+            // 当前已无活跃源（如 XAgent 子会话退出/等待新建页面）：清空定格帧与页面标题，切回等待态。
+            hasFrameRef.current = false;
+            setHasFrame(false);
+            pipelineRef.current?.reset();
+            setHeader({});
+            setLatencyMs(null);
+          }
+          setStreamState(s);
+        }
       }
     });
     /** 重发订阅（preserving 当前 desired / binary+ack 协商，幂等 RPC，不需先 unsubscribe）。 */
@@ -773,7 +787,7 @@ export function LiveScreenOverlay({
 
   // ──────────────────────────────────────────── 渲染
 
-  const activeKind = streamState?.activeKind ?? kindRef.current;
+  const activeKind = streamState && streamState.activeKind !== undefined ? streamState.activeKind : kindRef.current;
   const paused = streamState?.paused === true;
   const waiting = !paused && phase === 'live' && !hasFrame;
   // 键盘避让：触控态文字输入条贴底，根节点让出输入法占高避免被键盘整条覆盖

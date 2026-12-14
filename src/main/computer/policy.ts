@@ -398,6 +398,36 @@ export function decideOwner(
   };
 }
 
+/**
+ * 远程接管输入（remoteInput）独占与会话有效性联合裁决：
+ * - 若已绑定 sessionInfoResolver 且会话已不存在，拒绝输入（防止在已销毁子会话名下续锁）；
+ * - 若请求挂在已释放/超期独占权的 XAgent 子会话下（TOCTOU：回合刚结束释放 owner），
+ *   回落至其宿主的 `hostSessionId` 记账，避免在已退出的子会话名下重新抓锁 10 分钟；
+ * - 最终交由 `decideOwner` 判定是否被他人占用。
+ */
+export function decideRemoteInputOwner(
+  owner: OwnerState | undefined,
+  sessionId: string,
+  sessionInfoResolver: ((sessionId: string) => { hostSessionId?: string } | undefined) | undefined,
+  now: number,
+): { decision: 'allow'; targetSessionId: string } | { decision: 'deny'; reason: string } {
+  const info = sessionInfoResolver?.(sessionId);
+  if (sessionInfoResolver && !info) {
+    return {
+      decision: 'deny',
+      reason: L('会话已不存在，拒绝桌面控制', 'Session no longer exists; desktop control rejected'),
+    };
+  }
+  const activeOwner = owner && owner.lastActionAt + OWNER_IDLE_TTL_MS > now ? owner : undefined;
+  const targetSessionId =
+    info?.hostSessionId && info.hostSessionId !== sessionId && activeOwner?.sessionId !== sessionId
+      ? info.hostSessionId
+      : sessionId;
+  const ownership = decideOwner(owner, targetSessionId, now);
+  if (ownership.decision === 'deny') return ownership;
+  return { decision: 'allow', targetSessionId };
+}
+
 // ---------------------------------------------------------- 本会话允许（授权记忆键）
 // grantKey 实现已统一收口至 ../infra/approvalGate，上方 re-export 导出。
 

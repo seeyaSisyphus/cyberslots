@@ -588,3 +588,54 @@ describe('take_screenshot 离屏兜底（窗口最小化主路径挂起，2026-0
     expect(textOf(res)).toContain('Timeout 8000ms');
   });
 });
+
+describe('BrowserService.sessionPage("reuse") in managed mode', () => {
+  it('会话无可用页面时 startScreencast / remoteInput 拒绝且绝不调用 newPage() 静默建空白页，captureNow 返回 undefined', async () => {
+    const { svc, newPage, pages } = harness();
+
+    await expect(
+      svc.startScreencast(
+        's1',
+        { maxWidth: 800, maxHeight: 600, quality: 70, intervalMs: 400 },
+        { onFrame: vi.fn(), onState: vi.fn() },
+      ),
+    ).rejects.toThrow(/没有可观测的浏览器页面|No active browser page/);
+    await expect(svc.remoteInput('s1', { kind: 'click', x: 10, y: 10 })).rejects.toThrow(
+      /没有可观测的浏览器页面|No active browser page/,
+    );
+    await expect(svc.captureNow('s1')).resolves.toBeUndefined();
+    expect(newPage).not.toHaveBeenCalled();
+    expect(pages).toHaveLength(0);
+  });
+
+  it('ctx 中已有他会话页或未认领空白页时，s1 的 "reuse" 仍拒绝（不冒领），仅当 ledger 保有 s1 自有活页时复原绑定', async () => {
+    const { svc, newPage, pages } = harness();
+    // s2 拥有一页 + 注入一页无人认领页面
+    await svc.execute('s2', 'navigate_page', { url: 'https://s2.example/' });
+    const unclaimed = new FakePage('UNCLAIMED', { goto: 'navigate' });
+    pages.push(unclaimed);
+    const countBefore = pages.length;
+
+    await expect(
+      svc.startScreencast(
+        's1',
+        { maxWidth: 800, maxHeight: 600, quality: 70, intervalMs: 400 },
+        { onFrame: vi.fn(), onState: vi.fn() },
+      ),
+    ).rejects.toThrow(/没有可观测的浏览器页面|No active browser page/);
+    await expect(svc.captureNow('s1')).resolves.toBeUndefined();
+    expect(internals(svc).pages.get('s1')?.page).toBeUndefined();
+    expect(pages).toHaveLength(countBefore);
+
+    // s1 自己建页后即使桶上 ref.page 被临时清空，只要 ledger.liveRecords() 仍有 s1 活页，reuse 应成功复原绑定且不新建页
+    await svc.execute('s1', 'navigate_page', { url: 'https://s1.example/' });
+    const s1Page = internals(svc).pages.get('s1')!.page;
+    expect(s1Page).toBeDefined();
+    (internals(svc).pages.get('s1') as { page?: unknown }).page = undefined;
+    const callsAfterS1 = newPage.mock.calls.length;
+
+    await svc.captureNow('s1');
+    expect(internals(svc).pages.get('s1')?.page).toBe(s1Page);
+    expect(newPage).toHaveBeenCalledTimes(callsAfterS1);
+  });
+});

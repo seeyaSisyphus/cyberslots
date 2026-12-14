@@ -115,6 +115,7 @@ import {
   handleRelayControlImpl,
   ingestRemoteEnvelopeImpl,
   reconcileAndPushListChangedImpl,
+  resolveScreencastHostSession,
   type StreamBuffer,
 } from './remoteProjectionHelpers';
 import { WebPushService } from './webPushService';
@@ -364,6 +365,7 @@ export class RemoteService {
         const meta = this.metaOf(sessionId);
         return !!meta && isRemoteEventVisible(meta);
       },
+      resolveHostSession: (sessionId) => resolveScreencastHostSession((id) => this.metaOf(id), sessionId),
     });
     for (const item of deps.notifications.list?.() ?? []) this.knownNotificationIds.add(item.id);
     this.webPush.pruneToDevices(new Set(this.registry.list().map((d) => d.deviceId)));
@@ -1240,6 +1242,7 @@ export class RemoteService {
     this.clearSessionStreamState(sessionId);
     this.laneStreams.dropSession(sessionId);
     this.taskProgress.dropSession(sessionId);
+    this.hub.dropSession(sessionId, opts);
     const turnEnded = this.turnEndedTimers.get(sessionId);
     if (turnEnded) {
       clearTimeout(turnEnded);
@@ -1949,6 +1952,7 @@ export class RemoteService {
         setLastListSignature: (sig) => { this.lastListSignature = sig; },
         invalidateRuntime: (id) => this.invalidateRuntime(id),
         forgetSessionCursors: (id) => this.forgetSessionCursors(id),
+        reconcileScreencast: () => this.hub.reconcileSessions(),
         push: (method, params) => this.push(method, params),
       });
     }, LIST_CHANGED_DEBOUNCE_MS);
