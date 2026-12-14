@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
+import { attachContentObservers, isProgrammaticScrollReconciled } from './scrollRestoreCore';
+
 /**
  * 列表流自动贴底 —— **桌面端唯一实现**（对话区 ChatView / 侧分支 SideChatPanel /
  * 赛马泳道 RaceLane / 子代理过程流 SubagentTranscript / 右侧动作面板
@@ -106,9 +108,15 @@ export interface ScrollPositionCache {
   save: (id: string, el: HTMLElement, atBottom: boolean) => void;
   /** 恢复快照：离开时在底部（或无快照）→ null（走贴底）；否则返回比例位置。 */
   restoreRatio: (id: string) => number | null;
+  /** 删除指定条目（会话删除/对账清理用）。 */
+  delete: (id: string) => void;
+  /** 按前缀清理相关条目。 */
+  deleteByPrefix: (prefix: string) => void;
+  /** 列举当前缓存全部键（全量会话对账回收用）。 */
+  keys: () => string[];
 }
 
-/** 创建桌面会话/分支滚动位置 LRU 缓存（ChatView / SideChatPanel 共用）。 */
+/** 创建桌面会话/分支滚动位置 LRU 缓存（ChatView 共用；SideChat 已迁入 Tier A 永不淘汰桶）。 */
 export function createScrollPositionCache(maxEntries = 50): ScrollPositionCache {
   const cache = new Map<string, { ratio: number; wasAtBottom: boolean }>();
   return {
@@ -126,8 +134,23 @@ export function createScrollPositionCache(maxEntries = 50): ScrollPositionCache 
       const cached = cache.get(id);
       return cached && !cached.wasAtBottom ? cached.ratio : null;
     },
+    delete(id) {
+      cache.delete(id);
+    },
+    deleteByPrefix(prefix) {
+      if (!prefix) return;
+      for (const k of [...cache.keys()]) {
+        if (k.startsWith(prefix)) cache.delete(k);
+      }
+    },
+    keys() {
+      return [...cache.keys()];
+    },
   };
 }
+
+/** ChatView 会话级滚动缓存单一真源（供会话生命周期同步清理）。 */
+export const chatViewScrollCache = createScrollPositionCache(50);
 
 export function useStickToBottom<T>(
   items: readonly T[],
@@ -465,15 +488,7 @@ export function useStickToBottom<T>(
         setAtBottom(true);
       }
     };
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(handleObserverTick) : null;
-    ro?.observe(content);
-    ro?.observe(el);
-    const mo = typeof MutationObserver === 'function' ? new MutationObserver(handleObserverTick) : null;
-    mo?.observe(content, { childList: true, subtree: true, characterData: true });
-    return () => {
-      ro?.disconnect();
-      mo?.disconnect();
-    };
+    return attachContentObservers(el, handleObserverTick, content);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasItems]);
 
@@ -481,8 +496,7 @@ export function useStickToBottom<T>(
     const el = scrollRef.current;
     if (!el) return;
     if (pendingRestoreRatio.current != null) {
-      const w = lastWritten.current;
-      if (w != null && Math.abs(el.scrollTop - w) <= 1) {
+      if (isProgrammaticScrollReconciled(el.scrollTop, lastWritten.current, 1)) {
         // 这一拍是程序化回贴触发的异步 scroll：同步游标、跳过记账且不撤消待定窗口。
         prevScrollTop.current = el.scrollTop;
         prevScrollHeight.current = el.scrollHeight;

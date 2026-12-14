@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, ArrowLeft, ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
+import { AlertCircle, ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, PanelLeftClose, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
@@ -18,7 +18,26 @@ import { copyText } from '../../lib/clipboard';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
+import { useScrollPositionRestore } from '../../hooks/useScrollPositionRestore';
+import { probeRootCaseInsensitive } from './rootCaseProbe';
 import { useChatStore } from '../../store/chatStore';
+import {
+  ensureSessionCoordination,
+  ensureSessionMemory,
+  findOwnerRoot,
+  getCachedTreeChildren,
+  isPathSameOrUnder,
+  isSessionMemoryDeleted,
+  notifyWorkspaceSignalChanged,
+  panelPathEq,
+  panelPathKey,
+  peekSessionCoordination,
+  peekSessionMemory,
+  setCachedTreeChildren,
+  useRightPanelMemoryStore,
+  type FileTreeNodeRef,
+} from '../../store/rightPanelMemoryStore';
+import { formatShortcutText } from '../../shortcuts';
 import { pathBaseName } from '../../workspaceContext';
 import { Tip } from '../Tip';
 
@@ -30,26 +49,46 @@ interface Props {
   activeRoot?: string;
   /** 当前在预览/编辑面板中打开的文件 — 树中常驻高亮（无则 null）。 */
   activePath?: string | null;
+  /** 存在未保存草稿的文件路径集合 — 行尾渲染强调小圆点。 */
+  dirtyPaths?: ReadonlySet<string>;
+  /** 标签右键「在文件树中定位」触发信号：清空过滤、逐级展开父目录、滚动居中并闪烁定位行。 */
+  revealRequest?: { path: string; nonce: number } | null;
   onOpenFile: (path: string) => void;
   /** 当前 session id — 用于「添加到对话」（写入 chatStore）。 */
   sessionId: string;
   /** 终端目录候选 — 用于「通过终端打开」（打开新终端 tab）。 */
   onAddTerminal?: (cwd: string) => void;
+  /** 宽屏分栏有打开文件时，提供主动收起文件树的入口。 */
+  canCollapseList?: boolean;
+  onCollapseList?: () => void;
   /** 窄态单栏显示列表时，提供一键返回原预览的入口。 */
   showPreviewToggle?: boolean;
   onBackToPreview?: () => void;
+  hidden?: boolean;
 }
 
-/** 绝对路径归属的 workspace 根（Windows 不区分大小写）；找不到退回 primary。
- *  多根下 fsTree/fsWrite 的边界校验必须用归属根，用 primary 会误判越界。 */
-export function ownerRoot(path: string, roots: string[]): string {
-  const norm = (p: string): string => p.replace(/[\\/]+$/, '').toLowerCase();
-  const p = norm(path);
-  for (const r of roots) {
-    const rn = norm(r);
-    if (p === rn || p.startsWith(rn + '\\') || p.startsWith(rn + '/')) return r;
+/** 绝对路径归属的 workspace 根（Windows 不区分大小写；POSIX 区分大小写）；找不到退回 primary。 */
+export function ownerRoot(path: string, roots: string[], sessionId?: string): string {
+  return findOwnerRoot(path, roots, sessionId);
+}
+
+function refToFsNode(ref: FileTreeNodeRef | null): FsNode | null {
+  return ref ? { name: pathBaseName(ref.path) || ref.path, path: ref.path, dir: ref.dir } : null;
+}
+
+function parentDirOf(rawPath: string): string {
+  if (rawPath === '/' || rawPath === '\\') return rawPath;
+  const trimmed = rawPath.replace(/[\\/]+$/, '');
+  if (/^[a-zA-Z]:$/.test(trimmed)) {
+    const sep = rawPath.includes('/') && !rawPath.includes('\\') ? '/' : '\\';
+    return `${trimmed}${sep}`;
   }
-  return roots[0]!;
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx < 0) return trimmed;
+  if (idx === 0) return trimmed[0]!;
+  const head = trimmed.slice(0, idx);
+  if (/^[a-zA-Z]:$/.test(head)) return `${head}${trimmed[idx]}`;
+  return head;
 }
 
 /** 树内拖拽节点的自定义 MIME — Composer 据此识别内部拖拽
@@ -73,34 +112,59 @@ const GIT_COLORS: Record<string, string> = {
   R: 'text-info',
 };
 
-export default function FileTree({ roots, activeRoot, activePath = null, onOpenFile, sessionId, onAddTerminal, showPreviewToggle = false, onBackToPreview }: Props): JSX.Element {
+function seedInitialChildren(
+  sessionId: string,
+  roots: readonly string[],
+  expandedMap: Record<string, string>,
+): Record<string, FsNode[]> {
+  const out: Record<string, FsNode[]> = {};
+  for (const r of roots) {
+    const cached = getCachedTreeChildren(sessionId, r, { root: r, sessionId });
+    if (cached) out[r] = cached;
+  }
+  for (const rawDir of Object.values(expandedMap)) {
+    const owner = findOwnerRoot(rawDir, roots, sessionId);
+    const cached = getCachedTreeChildren(sessionId, rawDir, { root: owner, sessionId });
+    if (cached) out[rawDir] = cached;
+  }
+  return out;
+}
+
+export default function FileTree({ roots, activeRoot, activePath = null, dirtyPaths, revealRequest = null, onOpenFile, sessionId, onAddTerminal, canCollapseList = false, onCollapseList, showPreviewToggle = false, onBackToPreview, hidden = false }: Props): JSX.Element {
   const t = useT();
-  const [children, setChildren] = useState<Record<string, FsNode[]>>({});
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  // 多根时根分组可折叠 — 记「已折叠」而非「已展开」，默认全展开。
-  const [collapsedRoots, setCollapsedRoots] = useState<Set<string>>(new Set());
+  const wsSignalRev = useRightPanelMemoryStore((s) => s.workspaceSignalRev[sessionId] ?? 0);
+  void wsSignalRev;
+
+  const treeMem = peekSessionMemory(sessionId)?.fileTree;
+  const expandedMap = treeMem?.expanded ?? {};
+  const collapsedMap = treeMem?.collapsedRoots ?? {};
+  const filter = treeMem?.filter ?? '';
+  const clipboard = treeMem?.clipboard ?? null;
+  const selectedNode = useMemo(() => refToFsNode(treeMem?.selectedNode ?? null), [treeMem?.selectedNode]);
+  const focusedNodeRef = useRef<FsNode | null>(refToFsNode(treeMem?.focusedNode ?? null));
+  const focusedMemRef = treeMem?.focusedNode ?? null;
+  focusedNodeRef.current = refToFsNode(focusedMemRef);
+
+  const [children, setChildren] = useState<Record<string, FsNode[]>>(() =>
+    seedInitialChildren(sessionId, roots, treeMem?.expanded ?? {}),
+  );
   const [git, setGit] = useState<Record<string, string>>({});
   // 被 .gitignore 忽略的路径（绝对路径，目录整条折叠 + 叶子文件逐条）— 置灰渲染。
   const [ignored, setIgnored] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
-  // 拖放导入高亮（拖入区域时描边）。
+  // 纯瞬态 UI（切换/卸载即复位，不进持久记忆）：dragOver / editingPath / deleteTarget / creating / menu。
   const [dragOver, setDragOver] = useState(false);
-  // 搜索过滤。
-  const [filter, setFilter] = useState('');
-  // 剪贴板状态：记录剪切/复制的源节点 + 操作类型（cut = 移动，copy = 拷贝）。
-  const [clipboard, setClipboard] = useState<{ node: FsNode; op: 'cut' | 'copy' } | null>(null);
-  // 内联重命名：正在编辑的节点路径（仅一个节点同时可编辑）。
   const [editingPath, setEditingPath] = useState<string | null>(null);
-  // 删除确认弹窗：记录待删除的节点。
   const [deleteTarget, setDeleteTarget] = useState<FsNode | null>(null);
-  // 内联新建：父目录 + 类型（VS Code Explorer 同款 phantom row）。
   const [creating, setCreating] = useState<{ parentDir: string; kind: FsCreateKind } | null>(null);
-  // 当前在文件树中选中的节点（文件或文件夹），用于背景高亮及顶部工具栏/快捷键操作的目标上下文。
-  const [selectedNode, setSelectedNode] = useState<FsNode | null>(null);
+  const [flashPath, setFlashPath] = useState<string | null>(null);
+  const lastRevealNonceRef = useRef<number>(0);
   // 刷新按钮 loading：并发刷新按发起序号收敛，只有最后一次请求完成才停转。
   const [refreshing, setRefreshing] = useState(false);
   const refreshSeq = useRef(0);
-  // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
+
   const [menu, setMenu] = useState<{
     x: number;
     y?: number;
@@ -109,9 +173,91 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     node: FsNode;
   } | null>(null);
   const [menuShown, setMenuShown] = useState(false);
+
+  const lastSessionRef = useRef(sessionId);
+  if (lastSessionRef.current !== sessionId) {
+    lastSessionRef.current = sessionId;
+    const nextMem = peekSessionMemory(sessionId)?.fileTree;
+    setChildren(seedInitialChildren(sessionId, roots, nextMem?.expanded ?? {}));
+    setGit({});
+    setIgnored([]);
+    setError(null);
+    setDragOver(false);
+    setEditingPath(null);
+    setDeleteTarget(null);
+    setCreating(null);
+    setMenu(null);
+    setMenuShown(false);
+    setRefreshing(false);
+    setFlashPath(null);
+    lastRevealNonceRef.current = 0;
+  }
+
   const { menuOpen, leaving } = useMenuAnimation(menuShown);
   useEscClose(menuShown, () => setMenuShown(false));
   const closeMenu = useCallback((): void => setMenuShown(false), []);
+
+  const rootsKey = roots.join('|');
+  const rootsRef = useRef(roots);
+  rootsRef.current = roots;
+  const keyOf = useCallback(
+    (p: string): string => panelPathKey(p, { root: findOwnerRoot(p, rootsRef.current, sessionId), sessionId }),
+    [rootsKey, sessionId],
+  );
+
+  const setSelectedAndFocused = useCallback(
+    (sel: FsNode | null, foc: FsNode | null = sel) => {
+      focusedNodeRef.current = foc;
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem) return;
+      mem.fileTree.selectedNode = sel ? { path: sel.path, canonicalKey: keyOf(sel.path), dir: sel.dir } : null;
+      mem.fileTree.focusedNode = foc ? { path: foc.path, canonicalKey: keyOf(foc.path), dir: foc.dir } : null;
+      notifyWorkspaceSignalChanged(sessionId);
+    },
+    [sessionId, keyOf],
+  );
+
+  const setFilter = useCallback(
+    (next: string) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem || mem.fileTree.filter === next) return;
+      mem.fileTree.filter = next;
+      notifyWorkspaceSignalChanged(sessionId);
+    },
+    [sessionId],
+  );
+
+  const setClipboard = useCallback(
+    (next: { node: FsNode; op: 'cut' | 'copy' } | null) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem) return;
+      mem.fileTree.clipboard = next
+        ? { op: next.op, path: next.node.path, canonicalKey: keyOf(next.node.path), dir: next.node.dir }
+        : null;
+      notifyWorkspaceSignalChanged(sessionId);
+    },
+    [sessionId, keyOf],
+  );
+
+  const updateExpanded = useCallback(
+    (updater: (prev: Record<string, string>) => Record<string, string>) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem) return;
+      mem.fileTree.expanded = updater(mem.fileTree.expanded);
+      notifyWorkspaceSignalChanged(sessionId);
+    },
+    [sessionId],
+  );
+
+  const updateCollapsedRoots = useCallback(
+    (updater: (prev: Record<string, string>) => Record<string, string>) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem) return;
+      mem.fileTree.collapsedRoots = updater(mem.fileTree.collapsedRoots);
+      notifyWorkspaceSignalChanged(sessionId);
+    },
+    [sessionId],
+  );
   const openMenu = useCallback((e: React.MouseEvent, n: FsNode): void => {
     e.preventDefault();
     const vw = window.innerWidth;
@@ -159,103 +305,266 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     setMenuShown(true);
   }, []);
 
-  /** 相对路径 = 归属根前缀剥除（大小写不敏感比较，保留原始大小写输出）。 */
+  /** 相对路径 = 归属根前缀剥除（POSIX 区分大小写；Windows/已确认根按 canonical 剥除）。 */
   const relOf = (p: string): string => {
-    const r = ownerRoot(p, roots).replace(/[\\/]+$/, '');
+    const r = findOwnerRoot(p, roots, sessionId).replace(/[\\/]+$/, '');
     const pp = p.replace(/[\\/]+$/, '');
-    const low = pp.toLowerCase();
-    return low.startsWith(r.toLowerCase() + '\\') || low.startsWith(r.toLowerCase() + '/') ? pp.slice(r.length + 1) : p;
+    if (isPathSameOrUnder(pp, r, { root: r, sessionId }) && !panelPathEq(pp, r, { root: r, sessionId })) {
+      return pp.slice(r.length + 1);
+    }
+    return p;
   };
 
   // 改名 / 编辑文件：徽标 M/A/U/D/R 按状态染色（沿用现有 GIT_COLORS）。
-  // 与文件本身共用配色——徽标已是单字符，文件名同步染色更易扫读。
   const fileStatusColor = (code: string): string => GIT_COLORS[code] ?? '';
 
-  // Windows 路径大小写不敏感 + 分隔符混用，比较前统一归一化。
-  const normKey = (p: string): string => p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
-  const primary = activeRoot && roots.some((r) => normKey(r) === normKey(activeRoot)) ? roots.find((r) => normKey(r) === normKey(activeRoot))! : roots[0]!;
-  // normKey 必须在 useMemo 工厂之前声明——渲染期同步执行工厂，let/const
-  // 没有提升会撞 TDZ（曾在第一次跑 set-git 时叠造成静默崩溃，已踩坑）。
-  const activeKey = activePath ? normKey(activePath) : null;
+  const primary =
+    activeRoot && roots.some((r) => panelPathEq(r, activeRoot, { root: r, sessionId }))
+      ? roots.find((r) => panelPathEq(r, activeRoot, { root: r, sessionId }))!
+      : roots[0]!;
+  const activeKey = activePath ? keyOf(activePath) : null;
+  const dirtyKeys = useMemo<Set<string>>(() => {
+    const out = new Set<string>();
+    if (dirtyPaths) {
+      for (const p of dirtyPaths) out.add(keyOf(p));
+    }
+    return out;
+  }, [dirtyPaths, keyOf]);
+  const flashKey = flashPath ? keyOf(flashPath) : null;
 
-  // 「含变更后代」的目录集 — git 仅给叶文件绝对路径，按前缀汇总所有
-  // 祖先目录；子节点未展开也照常显圆点（VS Code 风）。闭包通过上面的
-  // normKey 拼前缀；deps=[git]，状态变更即重算。
   const dirsWithChanges = useMemo<Set<string>>(() => {
     const dirs = new Set<string>();
     const sepRe = /[\\/]/;
     for (const p of Object.keys(git)) {
-      const parts = normKey(p).split(sepRe);
+      const k = keyOf(p);
+      const isUnc = k.startsWith('//');
+      const parts = k.split(sepRe);
       let cur = '';
       for (let i = 0; i < parts.length - 1; i++) {
-        cur = cur ? `${cur}/${parts[i]}` : parts[i]!;
+        const seg = parts[i]!;
+        if (i === 0 && seg === '') {
+          cur = isUnc ? '//' : '/';
+          continue;
+        }
+        cur = cur === '/' || cur === '//' ? `${cur}${seg}` : cur ? `${cur}/${seg}` : seg;
         dirs.add(cur);
       }
     }
     return dirs;
-  }, [git]);
+  }, [git, keyOf]);
 
-  // 被 git 忽略的节点判定 — ignored 里的目录整条折叠（`node_modules/`）、
-  // 叶子文件逐条；节点命中 = 自身或任一祖先（含目录子孙）在清单里，单靠
-  // 归一化字符串前缀即可覆盖（与 dirsWithChanges 同 key 空间）。
   const ignoredKeys = useMemo<Set<string>>(() => {
     const keys = new Set<string>();
-    for (const p of ignored) keys.add(normKey(p));
+    for (const p of ignored) keys.add(keyOf(p));
     return keys;
-  }, [ignored]);
+  }, [ignored, keyOf]);
   const isIgnored = useCallback(
     (path: string): boolean => {
-      const key = normKey(path);
+      const key = keyOf(path);
       if (ignoredKeys.has(key)) return true;
       for (const k of ignoredKeys) if (key.startsWith(`${k}/`)) return true;
       return false;
     },
-    [ignoredKeys],
+    [ignoredKeys, keyOf],
   );
 
   const multi = roots.length > 1;
-  const rootsKey = roots.join('|');
+  const treeScrollRef = useRef<HTMLDivElement>(null);
 
   const loadDir = useCallback(
-    async (dir: string): Promise<void> => {
+    async (dir: string): Promise<FsNode[] | null> => {
+      const owner = findOwnerRoot(dir, rootsRef.current, sessionId);
+      const dk = panelPathKey(dir, { root: owner, sessionId });
+      const coord = ensureSessionCoordination(sessionId);
+      const dirGen = (coord?.fileTree.dirReadGenByDir.get(dk) ?? 0) + 1;
+      coord?.fileTree.dirReadGenByDir.set(dk, dirGen);
       try {
-        const nodes = await window.cyberslots.fsTree(ownerRoot(dir, roots), dir);
+        const nodes = await window.cyberslots.fsTree(owner, dir);
+        const curCoord = peekSessionCoordination(sessionId);
+        if (
+          activeSessionRef.current !== sessionId ||
+          isSessionMemoryDeleted(sessionId) ||
+          curCoord?.fileTree.dirReadGenByDir.get(dk) !== dirGen
+        ) {
+          return null;
+        }
+        setCachedTreeChildren(sessionId, dir, nodes, { root: owner, sessionId });
         setChildren((c) => ({ ...c, [dir]: nodes }));
+        if (panelPathEq(dir, owner, { root: owner, sessionId })) {
+          void probeRootCaseInsensitive(sessionId, owner, dir, nodes);
+        }
+        return nodes;
       } catch (err) {
+        const curCoord = peekSessionCoordination(sessionId);
+        if (
+          activeSessionRef.current !== sessionId ||
+          isSessionMemoryDeleted(sessionId) ||
+          curCoord?.fileTree.dirReadGenByDir.get(dk) !== dirGen
+        ) {
+          return null;
+        }
         setError(err instanceof Error ? err.message : String(err));
+        return null;
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rootsKey],
+    [sessionId, rootsKey],
   );
 
   const refresh = useCallback(async (): Promise<void> => {
     const seq = ++refreshSeq.current;
+    const coord = ensureSessionCoordination(sessionId);
+    const refGen = coord ? ++coord.fileTree.refreshGen : seq;
     setRefreshing(true);
     setError(null);
     try {
       await Promise.all(roots.map((r) => loadDir(r)));
-      // git 状态各根分别取再合并（key 是绝对路径，不会冲突）；ignored 清单
-      // 同步合并（非 git 仓库为空数组，置灰自然不出现）。
       const results = await Promise.all(roots.map((r) => window.cyberslots.fsGitStatus(r)));
+      const curCoord = peekSessionCoordination(sessionId);
+      if (
+        activeSessionRef.current !== sessionId ||
+        isSessionMemoryDeleted(sessionId) ||
+        curCoord?.fileTree.refreshGen !== refGen
+      ) {
+        return;
+      }
       setGit(Object.assign({}, ...results.map((res) => res.status)));
       setIgnored(results.flatMap((res) => res.ignored));
-      // Reload any expanded dirs so the tree stays fresh — 等待全部完成，
-      // 顶部刷新按钮要转就转到整棵树（含展开层）真正刷新完为止。
-      await Promise.all(Array.from(expanded).map((dir) => loadDir(dir)));
+      const latestExpanded = Object.values(peekSessionMemory(sessionId)?.fileTree.expanded ?? {});
+      await Promise.all(latestExpanded.map((dir) => loadDir(dir)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (activeSessionRef.current === sessionId && !isSessionMemoryDeleted(sessionId)) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      // 有更新的刷新请求在途时，本次 finally 不提前停转。
-      if (seq === refreshSeq.current) setRefreshing(false);
+      if (seq === refreshSeq.current && activeSessionRef.current === sessionId) setRefreshing(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rootsKey, expanded, loadDir]);
+  }, [sessionId, rootsKey, loadDir]);
 
   useEffect(() => {
     void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rootsKey]);
+  }, [sessionId, rootsKey]);
+
+  // 脉冲高亮自动清除（独立 effect，不受父组件 roots 重渲染影响）。
+  useEffect(() => {
+    if (!flashPath) return;
+    const timer = setTimeout(() => setFlashPath(null), 1800);
+    return () => clearTimeout(timer);
+  }, [flashPath]);
+
+  // 加载出子节点后验证恢复态 selectedNode / focusedNode 是否仍存在于对应已加载父目录（失效即清）。
+  useEffect(() => {
+    const mem = peekSessionMemory(sessionId);
+    if (!mem) return;
+    const isStillPresent = (ref: FileTreeNodeRef | null): boolean => {
+      if (!ref) return true;
+      if (roots.some((r) => panelPathEq(r, ref.path, { root: r, sessionId }))) return true;
+      const parent = parentDirOf(ref.path);
+      const list = children[parent];
+      if (!list) return true;
+      return list.some((n) => panelPathEq(n.path, ref.path, { root: findOwnerRoot(n.path, roots, sessionId), sessionId }));
+    };
+    const selOk = isStillPresent(mem.fileTree.selectedNode);
+    const focOk = isStillPresent(mem.fileTree.focusedNode);
+    if (!selOk || !focOk) {
+      if (!selOk) mem.fileTree.selectedNode = null;
+      if (!focOk) {
+        mem.fileTree.focusedNode = null;
+        focusedNodeRef.current = null;
+      }
+      notifyWorkspaceSignalChanged(sessionId);
+    }
+  }, [children, roots, sessionId]);
+
+  const treeScroll = useScrollPositionRestore({
+    enabled: !hidden && children[primary] !== undefined,
+    restoreKey: sessionId,
+    scrollRef: treeScrollRef,
+    savedPosition: treeMem ? { top: treeMem.scrollTop, left: treeMem.scrollLeft } : null,
+    defaultPosition: { top: 0, left: 0 },
+    onSave: (pos) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) {
+        mem.fileTree.scrollTop = pos.top;
+        mem.fileTree.scrollLeft = pos.left;
+      }
+    },
+  });
+
+  // 标签右键「在文件树中定位」：清空过滤、自顶向下按 fsTree 真实路径展开并加载祖先目录、
+  // 抢占滚位恢复后滚入视口并触发脉冲高亮（不受 RightDock 重渲染新 roots 引用打断）。
+  const preemptTreeScroll = treeScroll.preempt;
+  useEffect(() => {
+    if (!revealRequest || revealRequest.nonce === lastRevealNonceRef.current) return;
+    lastRevealNonceRef.current = revealRequest.nonce;
+    const targetPath = revealRequest.path;
+    const curRoots = rootsRef.current;
+    const owner = findOwnerRoot(targetPath, curRoots, sessionId);
+    if (!isPathSameOrUnder(targetPath, owner, { root: owner, sessionId })) return;
+
+    preemptTreeScroll();
+    setFilter('');
+    updateCollapsedRoots((prev) => {
+      const rk = keyOf(owner);
+      if (prev[rk] === undefined) return prev;
+      const next = { ...prev };
+      delete next[rk];
+      return next;
+    });
+
+    const ancestors: string[] = [];
+    let cur = parentDirOf(targetPath);
+    while (cur && isPathSameOrUnder(cur, owner, { root: owner, sessionId })) {
+      ancestors.push(cur);
+      if (panelPathEq(cur, owner, { root: owner, sessionId })) break;
+      const parent = parentDirOf(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    ancestors.reverse();
+
+    setSelectedAndFocused({ name: pathBaseName(targetPath) || targetPath, path: targetPath, dir: false });
+    setFlashPath(targetPath);
+
+    let alive = true;
+    const scrollTarget = (): void => {
+      if (!alive) return;
+      const container = treeScrollRef.current;
+      if (!container) return;
+      const targetKey = keyOf(targetPath);
+      const buttons = container.querySelectorAll<HTMLElement>('[data-tree-path]');
+      for (const btn of buttons) {
+        const p = btn.dataset.treePath;
+        if (p && keyOf(p) === targetKey) {
+          btn.scrollIntoView?.({ block: 'center' });
+          break;
+        }
+      }
+    };
+
+    void (async () => {
+      // 自顶向下逐层加载，用 fsTree 返回的真实 n.path 对齐展开键与 children 键，
+      // 避免 Windows 下链接正斜杠与 fsTree 反斜杠失配导致展开目录为空。
+      let prevNodes = await loadDir(owner);
+      for (const rawDir of ancestors) {
+        if (!alive) return;
+        if (panelPathEq(rawDir, owner, { root: owner, sessionId })) continue;
+        const rawKey = keyOf(rawDir);
+        const matched = prevNodes?.find((n) => n.dir && keyOf(n.path) === rawKey);
+        const exactDir = matched?.path ?? rawDir;
+        updateExpanded((prev) => (prev[rawKey] === exactDir ? prev : { ...prev, [rawKey]: exactDir }));
+        prevNodes = await loadDir(exactDir);
+      }
+      if (!alive) return;
+      preemptTreeScroll();
+      requestAnimationFrame(scrollTarget);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [revealRequest, rootsKey, sessionId, keyOf, setFilter, updateCollapsedRoots, updateExpanded, setSelectedAndFocused, loadDir, preemptTreeScroll]);
 
   // 外部变更感知：窗口获得焦点 / 从后台切回时自动刷新文件树 + git 状态。
   // 节流 2s — 快速切窗口不连发。
@@ -279,58 +588,56 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
   }, [refresh]);
 
   const toggle = (dir: string): void => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(dir)) {
-        next.delete(dir);
+    const dk = keyOf(dir);
+    let shouldLoad = false;
+    updateExpanded((prev) => {
+      const next = { ...prev };
+      if (next[dk] !== undefined) {
+        delete next[dk];
       } else {
-        next.add(dir);
-        if (!children[dir]) void loadDir(dir);
+        next[dk] = dir;
+        if (!children[dir]) shouldLoad = true;
       }
       return next;
     });
+    if (shouldLoad) void loadDir(dir);
   };
 
-  /** 获取用于新建的目标父目录：
-   * 1. 优先使用当前选中的节点（文件夹为自身，文件为其父目录）；
-   * 2. 其次使用当前在编辑器打开的文件所在父目录；
-   * 3. 兜底到 active 根目录 primary。 */
+  /** 获取用于新建的目标父目录 */
   const getTargetDir = useCallback((): string => {
     if (selectedNode) {
       if (selectedNode.dir) return selectedNode.path;
-      const parent = selectedNode.path.replace(/[\\/][^\\/]+$/, '');
+      const parent = parentDirOf(selectedNode.path);
       return parent || primary;
     }
     if (activePath) {
-      const parent = activePath.replace(/[\\/][^\\/]+$/, '');
+      const parent = parentDirOf(activePath);
       return parent || primary;
     }
     return primary;
   }, [selectedNode, activePath, primary]);
 
-  /** 进入内联新建模式：展开父目录及其所有祖先目录、确保它已读取，并清掉搜索过滤避免新行被隐藏。 */
+  /** 进入内联新建模式 */
   const beginCreate = (parentDir: string, kind: FsCreateKind): void => {
     setEditingPath(null);
     setError(null);
     setFilter('');
-    const root = ownerRoot(parentDir, roots);
-    // 确保从目标父目录到根目录的整条路径都被展开
-    setExpanded((prev) => {
-      const next = new Set(prev);
+    const root = findOwnerRoot(parentDir, roots, sessionId);
+    updateExpanded((prev) => {
+      const next = { ...prev };
       let cur = parentDir;
-      const normRoot = normKey(root);
-      while (cur && normKey(cur).startsWith(normRoot)) {
-        next.add(cur);
-        if (normKey(cur) === normRoot) break;
-        const p = cur.replace(/[\\/][^\\/]+$/, '');
+      while (cur && isPathSameOrUnder(cur, root, { root, sessionId })) {
+        next[keyOf(cur)] = cur;
+        if (panelPathEq(cur, root, { root, sessionId })) break;
+        const p = parentDirOf(cur);
         if (p === cur) break;
         cur = p;
       }
       return next;
     });
-    setCollapsedRoots((prev) => {
-      const next = new Set(prev);
-      next.delete(root);
+    updateCollapsedRoots((prev) => {
+      const next = { ...prev };
+      delete next[keyOf(root)];
       return next;
     });
     void loadDir(parentDir);
@@ -346,19 +653,16 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       return;
     }
     try {
-      const newPath = await window.cyberslots.fsCreate(ownerRoot(current.parentDir, roots), current.parentDir, name, current.kind);
+      const newPath = await window.cyberslots.fsCreate(findOwnerRoot(current.parentDir, roots, sessionId), current.parentDir, name, current.kind);
       setCreating(null);
       setError(null);
-      // 新建文件夹后展开并选中，新建文件交给右侧预览/编辑器打开并选中（VS Code 同款）。
       if (current.kind === 'folder') {
-        setExpanded((prev) => new Set(prev).add(newPath));
+        updateExpanded((prev) => ({ ...prev, [keyOf(newPath)]: newPath }));
         const node: FsNode = { name, path: newPath, dir: true };
-        setSelectedNode(node);
-        focusedNode.current = node;
+        setSelectedAndFocused(node);
       } else {
         const node: FsNode = { name, path: newPath, dir: false };
-        setSelectedNode(node);
-        focusedNode.current = node;
+        setSelectedAndFocused(node);
       }
       await refresh();
       if (current.kind === 'file') onOpenFile(newPath);
@@ -401,21 +705,27 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     if (paths.length) void window.cyberslots.fsImport(primary, paths).then(() => void refresh());
   };
 
-  /** 粘贴：把 clipboard 里的源拷贝/移动到 destDir。
-   *  destDir = 目标节点是目录则自身，否则取父目录（VS Code 同款）。 */
+  /** 粘贴：把 clipboard 里的源拷贝/移动到 destDir；恢复态剪贴板先校验源文件仍在磁盘。 */
   const paste = useCallback(async (destNode: FsNode | null): Promise<void> => {
     if (!clipboard) return;
     const destDir = destNode
-      ? destNode.dir ? destNode.path : destNode.path.replace(/[\\/][^\\/]+$/, '')
+      ? destNode.dir ? destNode.path : parentDirOf(destNode.path)
       : primary;
-    const root = ownerRoot(clipboard.node.path, roots);
+    const root = findOwnerRoot(clipboard.path, roots, sessionId);
     try {
+      if (typeof window.cyberslots?.fsExists === 'function') {
+        const exists = await window.cyberslots.fsExists(clipboard.path);
+        if (!exists) {
+          setClipboard(null);
+          return;
+        }
+      }
       if (clipboard.op === 'cut') {
-        const newPath = await window.cyberslots.fsMove(root, clipboard.node.path, destDir);
-        useChatStore.getState().pushFsEvent(sessionId, { kind: 'moved', path: clipboard.node.path, newPath, dir: clipboard.node.dir });
-        setClipboard(null); // 剪切后清空（VS Code：粘贴一次即消）
+        const newPath = await window.cyberslots.fsMove(root, clipboard.path, destDir);
+        useChatStore.getState().pushFsEvent(sessionId, { kind: 'moved', path: clipboard.path, newPath, dir: clipboard.dir });
+        setClipboard(null);
       } else {
-        await window.cyberslots.fsCopy(root, clipboard.node.path, destDir);
+        await window.cyberslots.fsCopy(root, clipboard.path, destDir);
       }
       setError(null);
     } catch (err) {
@@ -424,41 +734,37 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     }
     void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clipboard, roots, refresh]);
+  }, [clipboard, roots, sessionId, refresh, setClipboard]);
 
-  // Ctrl+C / Ctrl+X / Ctrl+V — 仅在文件树区域内、且无内联编辑/搜索框焦点时响应。
-  // focusedNode: 最近一次获得焦点的树节点（右键菜单也会更新）；
-  // 粘贴目标用 focusedNode（目录则粘入、文件则粘入父目录）。
   const treeRef = useRef<HTMLDivElement>(null);
-  const focusedNode = useRef<FsNode | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!e.ctrlKey && !e.metaKey) return;
-      const tag = (e.target as HTMLElement).tagName;
+      const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (!treeRef.current?.contains(e.target as Node)) return;
+      if (!(e.target instanceof Node) || !treeRef.current?.contains(e.target)) return;
       if (e.key === 'c') {
-        const targetNode = focusedNode.current ?? selectedNode;
+        const targetNode = focusedNodeRef.current ?? selectedNode;
         if (targetNode) {
           setClipboard({ node: targetNode, op: 'copy' });
           e.preventDefault();
         }
       } else if (e.key === 'x') {
-        const targetNode = focusedNode.current ?? selectedNode;
+        const targetNode = focusedNodeRef.current ?? selectedNode;
         if (targetNode) {
           setClipboard({ node: targetNode, op: 'cut' });
           e.preventDefault();
         }
       } else if (e.key === 'v') {
         if (clipboard) {
-          void paste(focusedNode.current ?? selectedNode);
+          void paste(focusedNodeRef.current ?? selectedNode);
           e.preventDefault();
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [clipboard, paste]);
+  }, [clipboard, paste, selectedNode, setClipboard]);
 
 
   // 过滤：匹配名称的所有节点 + 所有祖先目录（保持树结构可见）。
@@ -536,19 +842,16 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       ...(children[dir] ?? [])
         .filter((n) => !filteredPaths || filteredPaths.has(n.path))
         .map((n) => {
-        const isMenuTarget = menuShown && menu !== null && normKey(menu.node.path) === normKey(n.path);
-        const isSelected = selectedNode !== null && normKey(selectedNode.path) === normKey(n.path);
-        const isActive = !n.dir && activeKey !== null && normKey(n.path) === activeKey;
+        const nKey = keyOf(n.path);
+        const isMenuTarget = menuShown && menu !== null && keyOf(menu.node.path) === nKey;
+        const isSelected = selectedNode !== null && keyOf(selectedNode.path) === nKey;
+        const isActive = !n.dir && activeKey !== null && nKey === activeKey;
+        const isDirty = !n.dir && dirtyKeys.has(nKey);
+        const isFlashing = flashKey !== null && nKey === flashKey;
         const isRowHighlighted = isMenuTarget || isSelected || isActive;
         const fileCode = !n.dir ? git[n.path] : undefined;
-        // 目录级提示：任一后代变更即在右侧显圆点；未展开子节点也照常显
-        // （与 IDE 视图一致），闭包复用上面的 normKey 归一化路径。
-        const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
-        // 被 .gitignore 忽略 — IDE 同款置灰（名字/图标降为 ink-faint），不抢
-        // 状态色：ignored 与 git 状态互斥（`!!` 条目不会同时出现在 status 里）。
+        const dirChanged = n.dir && dirsWithChanges.has(nKey);
         const nodeIgnored = isIgnored(n.path);
-        // 文件名配色：active 用 ink；文件按状态色；目录按子变更暖色
-        // （text-warn/85 略降饱和，呼应 IDE 视觉而非硬撞 warn）。
         const nameColor = isActive || isSelected || isMenuTarget
           ? 'text-ink'
           : fileCode
@@ -557,28 +860,27 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               ? 'text-warn/85'
               : 'text-ink';
         // 搜索模式下包含匹配后代的目录自动展开。
-        const isExpanded = n.dir && (expanded.has(n.path) || (filteredPaths !== null && filteredPaths.has(n.path)));
+        const isExpanded = n.dir && (expandedMap[nKey] !== undefined || (filteredPaths !== null && filteredPaths.has(n.path)));
         return (
           <div key={n.path}>
             <Tip content={n.path}>
               <button
+                data-tree-path={n.path}
                 draggable={editingPath !== n.path}
                 onDragStart={(e) => onNodeDragStart(e, n)}
-                onFocus={() => { focusedNode.current = n; setSelectedNode(n); }}
+                onFocus={() => setSelectedAndFocused(n)}
                 onClick={() => {
-                  focusedNode.current = n;
-                  setSelectedNode(n);
+                  setSelectedAndFocused(n);
                   if (editingPath !== n.path) n.dir ? toggle(n.path) : onOpenFile(n.path);
                 }}
                 onDoubleClick={() => editingPath !== n.path && !n.dir && onOpenFile(n.path)}
                 onContextMenu={(e) => {
-                  focusedNode.current = n;
-                  setSelectedNode(n);
+                  setSelectedAndFocused(n);
                   openMenu(e, n);
                 }}
                 className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[13px] ${
                   isRowHighlighted ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
-                }${clipboard?.op === 'cut' && clipboard.node.path === n.path ? ' opacity-50' : ''}`}
+                }${isFlashing ? ' search-flash' : ''}${clipboard?.op === 'cut' && clipboard.canonicalKey === nKey ? ' opacity-50' : ''}`}
                 style={{ paddingLeft: 6 + depth * 14 }}
               >
             {n.dir ? (
@@ -621,12 +923,11 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                       try {
                         // 用主进程返回的绝对新路径（此前手拼 `${parent}/${newName}` 会把
                         // Windows 的反斜杠父路径与正斜杠拼成混合分隔符）。
-                        const newPath = await window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName);
+                        const newPath = await window.cyberslots.fsRename(findOwnerRoot(n.path, roots, sessionId), n.path, newName);
                         useChatStore.getState().pushFsEvent(sessionId, { kind: 'moved', path: n.path, newPath, dir: n.dir });
-                        if (selectedNode && normKey(selectedNode.path) === normKey(n.path)) {
+                        if (selectedNode && keyOf(selectedNode.path) === nKey) {
                           const updatedNode = { ...selectedNode, name: newName, path: newPath };
-                          setSelectedNode(updatedNode);
-                          focusedNode.current = updatedNode;
+                          setSelectedAndFocused(updatedNode);
                         }
                         setError(null);
                         await refresh();
@@ -643,6 +944,13 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               /* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink；
                * ignored 压过一切状态色 — 「这个文件不进版本库」是更强的语义。 */
               <span className={`min-w-0 flex-1 truncate ${nodeIgnored ? 'text-ink-faint' : nameColor}`}>{n.name}</span>
+            )}
+            {editingPath !== n.path && isDirty && (
+              <span
+                data-tree-dirty=""
+                aria-label={t('fpUnsavedBadge')}
+                className="h-[5px] w-[5px] shrink-0 self-center rounded-full bg-accent"
+              />
             )}
             {editingPath !== n.path && !n.dir && fileCode && (
               <span className={`shrink-0 font-mono text-[10px] font-bold ${fileStatusColor(fileCode) || 'text-ink-faint'}`}>
@@ -686,25 +994,38 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       }}
       onDrop={onDrop}
     >
-      <div className="flex min-w-0 items-center justify-between gap-1 px-2 py-1.5">
+      <div className="flex h-9 min-w-0 shrink-0 items-center gap-1 border-b border-line px-2">
+        {canCollapseList && onCollapseList && (
+          <Tip content={formatShortcutText(t('wsCollapseFileTree'))}>
+            <button
+              type="button"
+              data-action="collapse-list"
+              aria-label={formatShortcutText(t('wsCollapseFileTree'))}
+              onClick={onCollapseList}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </Tip>
+        )}
+        {showPreviewToggle && onBackToPreview && (
+          <Tip content={t('wsBackToPreview')}>
+            <button
+              type="button"
+              aria-label={t('wsBackToPreview')}
+              onClick={onBackToPreview}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </Tip>
+        )}
         <Tip content={multi ? roots.join('\n') : primary}>
           <span className="block min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
             {multi ? t('treeProjectCount', { n: roots.length }) : pathBaseName(primary)}
           </span>
         </Tip>
         <div className="flex shrink-0 items-center gap-0.5">
-          {showPreviewToggle && onBackToPreview && (
-            <Tip content={t('wsBackToPreview')}>
-              <button
-                type="button"
-                aria-label={t('wsBackToPreview')}
-                onClick={onBackToPreview}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              >
-                <ArrowLeft size={14} />
-              </button>
-            </Tip>
-          )}
           <Tip content={t('treeNewFile')}>
             <button
               onClick={() => beginCreate(getTargetDir(), 'file')}
@@ -756,20 +1077,20 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         </div>
       </div>
       <div
+        ref={treeScrollRef}
+        onScroll={(e) => treeScroll.onScroll(e.currentTarget)}
         className="min-h-0 flex-1 overflow-y-auto px-1 pb-2"
         onClick={(e) => {
           // 点击底部空白留白区域时清除子节点选中，让新建回到根目录
           if (e.target === e.currentTarget) {
-            setSelectedNode(null);
-            focusedNode.current = null;
+            setSelectedAndFocused(null);
           }
         }}
         onContextMenu={(e) => {
           // 在空白处右键：呼出当前根目录的右键菜单
           if (e.target === e.currentTarget) {
             const rootNode: FsNode = { name: pathBaseName(primary), path: primary, dir: true };
-            setSelectedNode(rootNode);
-            focusedNode.current = rootNode;
+            setSelectedAndFocused(rootNode);
             openMenu(e, rootNode);
           }
         }}
@@ -796,14 +1117,13 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         ) : multi ? (
           // 多根：每个项目一个可折叠分组（VS Code 多根风格），active 徽标跟随会话。
           roots.map((r) => {
-            const folded = collapsedRoots.has(r);
-            // 多根项目本身也按 dirsWithChanges 染色；与递归节点同一组 key 空间，
-            // 无需重复造前缀汇总。含变更时给 text-warn/85 + 圆点。
-            const rootChanged = dirsWithChanges.has(normKey(r));
+            const rKey = keyOf(r);
+            const folded = collapsedMap[rKey] !== undefined;
+            const rootChanged = dirsWithChanges.has(rKey);
             const rootName = pathBaseName(r);
             const rootNode: FsNode = { name: rootName, path: r, dir: true };
-            const isRootMenuTarget = menuShown && menu !== null && normKey(menu.node.path) === normKey(r);
-            const isRootSelected = selectedNode !== null && normKey(selectedNode.path) === normKey(r);
+            const isRootMenuTarget = menuShown && menu !== null && keyOf(menu.node.path) === rKey;
+            const isRootSelected = selectedNode !== null && keyOf(selectedNode.path) === rKey;
             const isRootHighlighted = isRootMenuTarget || isRootSelected;
             return (
               <div key={r}>
@@ -811,20 +1131,18 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                   <button
                     draggable
                     onDragStart={(e) => onNodeDragStart(e, rootNode)}
-                    onFocus={() => { focusedNode.current = rootNode; setSelectedNode(rootNode); }}
+                    onFocus={() => setSelectedAndFocused(rootNode)}
                     onClick={() => {
-                      focusedNode.current = rootNode;
-                      setSelectedNode(rootNode);
-                      setCollapsedRoots((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(r)) next.delete(r);
-                        else next.add(r);
+                      setSelectedAndFocused(rootNode);
+                      updateCollapsedRoots((prev) => {
+                        const next = { ...prev };
+                        if (next[rKey] !== undefined) delete next[rKey];
+                        else next[rKey] = r;
                         return next;
                       });
                     }}
                     onContextMenu={(e) => {
-                      focusedNode.current = rootNode;
-                      setSelectedNode(rootNode);
+                      setSelectedAndFocused(rootNode);
                       openMenu(e, rootNode);
                     }}
                     className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold ${
@@ -1039,12 +1357,11 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         target={deleteTarget}
         onConfirm={async (targetNode) => {
           try {
-            await window.cyberslots.fsDelete(ownerRoot(targetNode.path, roots), targetNode.path);
+            await window.cyberslots.fsDelete(findOwnerRoot(targetNode.path, roots, sessionId), targetNode.path);
             // 告知视图层：已打开该文件（或该目录下文件）的预览/编辑态须失效。
             useChatStore.getState().pushFsEvent(sessionId, { kind: 'deleted', path: targetNode.path, dir: targetNode.dir });
-            if (selectedNode && normKey(selectedNode.path) === normKey(targetNode.path)) {
-              setSelectedNode(null);
-              focusedNode.current = null;
+            if (selectedNode && keyOf(selectedNode.path) === keyOf(targetNode.path)) {
+              setSelectedAndFocused(null);
             }
             setError(null);
             await refresh();

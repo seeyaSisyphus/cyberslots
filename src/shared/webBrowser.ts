@@ -117,6 +117,17 @@ export interface WebTabOpenResult {
   ok: boolean;
   reason?: 'tab-limit' | 'invalid-url';
   limit?: number;
+  epoch?: number;
+  tabId?: string;
+}
+
+/** 内置浏览器写操作确认回执（main → renderer，用于三游标 settled 结算与失败回滚）。 */
+export interface WebWriteAck {
+  ok: boolean;
+  sessionId: string;
+  epoch?: number;
+  tabId?: string;
+  reason?: 'missing' | 'tab-limit' | 'invalid-url' | 'unavailable';
 }
 
 /** tab rail 展示用的单 tab 摘要（WebViewState.tabs 元素；§4 多 tab）。 */
@@ -229,9 +240,12 @@ export interface WebViewState {
   activeTabId: string;
   /** tab 上限设置快照（弹出窗页签条的「+」据此禁用）。 */
   tabLimit: number;
+  /** 视图组代次（组关闭/重建时递增；off 态为 0，与 tabId 构成前端 (epoch, tabId) 键）。 */
+  readonly epoch?: number;
 }
 
 export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
+  epoch: 0,
   status: 'off',
   url: '',
   title: '',
@@ -418,6 +432,8 @@ export interface WebRecordingStep {
 /** main → renderer：单步增量（注入层 binding → 主进程补全后推送）。 */
 export interface WebRecordingEvent {
   sessionId: string;
+  /** 视图组代次（组重建递增，防旧组同号 tab-1 异步事件串入新组）。 */
+  readonly epoch?: number;
   /** 步骤归属 tab（录制按 tab 持有清单；渲染层据此丢弃后台 tab 的收口步）。 */
   tabId: string;
   step: WebRecordingStep;
@@ -591,6 +607,16 @@ export interface WebNetworkEntry { id: string; method: string; url: string; type
 
 /** 调试数据全量快照（webDebugSnapshot 返回）。 */
 export interface WebDebugSnapshot { console: WebConsoleEntry[]; network: WebNetworkEntry[] }
+
+/** 调试数据增量推送（main → renderer；带 `(epoch, tabId)` 隔离切 tab/重建组尾随包）。 */
+export interface WebDebugEvent {
+  sessionId: string;
+  epoch?: number;
+  tabId?: string;
+  console: WebConsoleEntry[];
+  network: WebNetworkEntry[];
+  reset?: boolean;
+}
 
 /** view 内白名单快捷键触发（main → renderer；地址栏聚焦/查找条等渲染层 UI 动作）。 */
 export interface WebShortcutEvent {

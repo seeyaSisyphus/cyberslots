@@ -12,8 +12,8 @@
  * 全局 settings.panelDefaultWidth，双击把手恢复默认）。
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, CircleAlert, CircleHelp, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, CircleAlert, CircleHelp, Expand, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText, Plus, Search, Shrink, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
 import { summarizeChanges } from '@shared/changesVisibility';
@@ -21,6 +21,7 @@ import { isSessionUnreadVisible, resolveSessionActivity } from '@shared/sessionA
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore, type ChatState, type TerminalTab } from '../store/chatStore';
 import { useRightDockLayoutStore } from '../store/rightDockLayoutStore';
+import { ensureSessionMemory, peekSessionMemory } from '../store/rightPanelMemoryStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useXAgentStore } from '../store/xagentStore';
@@ -172,7 +173,15 @@ function RightDock({
   // "+"菜单的终端目录候选 / 文件树多根：优先会话级 workspaceRoots 快照
   // （旧数据回退工作区实体定义）；active cwd 在终端候选里置首。
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta.workspaceId));
-  const sessionRoots = isWork ? sessionWorkspaceRoots(meta, workspace) : [];
+  const planPreviewMsgId = useChatStore((s) => s.planPreview[sessionId]);
+  const sessionRoots = useMemo(
+    () => (isWork ? sessionWorkspaceRoots(meta, workspace) : []),
+    [isWork, meta, workspace],
+  );
+  const effectiveWorkRoots = useMemo(
+    () => (sessionRoots.length ? sessionRoots : [meta.cwd]),
+    [sessionRoots, meta.cwd],
+  );
   const termFolders = isWork ? activeFirstRoots(meta, workspace) : [];
   // 两个下拉（「+」新终端菜单 / 全部标签页）从 tab 条向下展开，可能伸进
   // 「网页」tab 的原生 WebContentsView 区域 —— PopoverSurface 只在自身矩形
@@ -243,6 +252,7 @@ function RightDock({
   // 期间仅内存生效（不写回会话宽度或全局设置）；退出时直接恢复当前会话自己的正常宽度，
   // 切到其他对话再退出也不会串用上一对话的宽度。
   const dockFocus = useChatStore((s) => s.dockFocus);
+  const toggleDockFocus = useChatStore((s) => s.toggleDockFocus);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
   const settingsPanelWidth = useChatStore((s) => s.settings?.panelDefaultWidth);
@@ -262,19 +272,25 @@ function RightDock({
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [resizing, setResizing] = useState(false);
   const normalPanelWidth = clampNormalPanelWidth(dragWidth ?? baseNormalWidth, windowWidth);
-  const [focusWidth, setFocusWidth] = useState<number | null>(null);
+  const [focusWidth, setFocusWidth] = useState<number | null>(() => {
+    const saved = peekSessionMemory(sessionId)?.dock.focusWidth ?? null;
+    if (saved === null) return null;
+    return clampFocusPanelWidth(saved, window.innerWidth, sidebarReserve);
+  });
 
+  // dockFocus 期间记住本会话拖拽出的放大宽度；退出时不抹掉记忆，双击或重置才清。
   useEffect(() => {
-    if (!dockFocus) {
-      setFocusWidth(null);
-      return;
-    }
-    // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出其当前宽度
-    // （可拖拽调宽 224~420，硬编码 256 会在扩宽后把对话区挤没）。
-    // 窗口缩放或侧栏变化时保留用户手动拖出的放大宽度并按新上限钳制，不直接重置回满宽。
-    const max = focusMaxPanelWidth(windowWidth, sidebarReserve);
-    setFocusWidth((prev) => (prev === null ? max : clampFocusPanelWidth(prev, windowWidth, sidebarReserve)));
-  }, [dockFocus, windowWidth, sidebarReserve]);
+    if (!dockFocus) return;
+    const saved = peekSessionMemory(sessionId)?.dock.focusWidth ?? null;
+    setFocusWidth((prev) => {
+      const base = prev ?? saved;
+      if (base === null) return null;
+      const clamped = clampFocusPanelWidth(base, windowWidth, sidebarReserve);
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.dock.focusWidth = clamped;
+      return clamped;
+    });
+  }, [sessionId, dockFocus, windowWidth, sidebarReserve]);
 
   const panelWidth = dockFocus
     ? (focusWidth ?? focusMaxPanelWidth(windowWidth, sidebarReserve))
@@ -316,8 +332,12 @@ function RightDock({
     drag.current = null;
     if (e) releaseCapture(e.currentTarget, e.pointerId);
     setResizing(false);
-    if (d.focus) setFocusWidth(dockFocus ? d.startW : null);
-    else setDragWidth(null);
+    if (d.focus) {
+      const restored = dockFocus ? d.startW : null;
+      setFocusWidth(restored);
+      const mem = ensureSessionMemory(sessionId);
+      if (mem && dockFocus) mem.dock.focusWidth = restored;
+    } else setDragWidth(null);
   };
 
   const finishResizeDrag = (e: React.PointerEvent<HTMLDivElement>): void => {
@@ -342,6 +362,8 @@ function RightDock({
     );
     if (d.focus) {
       setFocusWidth(finalW);
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.dock.focusWidth = finalW;
       return;
     }
     if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
@@ -412,6 +434,35 @@ function RightDock({
   const stripFade = useEdgeFade<HTMLDivElement>('x');
   const stripRef = stripFade.ref;
   const overflowing = stripFade.overflowing;
+  // 恢复已记忆 tab 条滚动位：与 DOM 挂载同帧写入，并在首次恢复期间抑制 DockTab
+  // 的激活自动对齐抢走横向位置（用户切/点 tab 或新增 tab 后立即解除抑制）。
+  const restoredTabAnchorRef = useRef<{ sessionId: string; activeTab: string } | null>(
+    (peekSessionMemory(sessionId)?.dock.tabStripScrollLeft ?? 0) > 0 ? { sessionId, activeTab } : null,
+  );
+  const writingStripRestoreRef = useRef(false);
+  if (
+    restoredTabAnchorRef.current &&
+    (restoredTabAnchorRef.current.sessionId !== sessionId || restoredTabAnchorRef.current.activeTab !== activeTab)
+  ) {
+    restoredTabAnchorRef.current = null;
+  }
+  useLayoutEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const saved = peekSessionMemory(sessionId)?.dock.tabStripScrollLeft ?? 0;
+    if (saved > 0) {
+      restoredTabAnchorRef.current = { sessionId, activeTab };
+      writingStripRestoreRef.current = true;
+      el.scrollLeft = saved;
+      writingStripRestoreRef.current = false;
+    }
+    // 仅在会话变化或初次挂载时回贴；activeTab 在挂载内变化由 DockTab 自行对齐
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  const suppressInitialTabAlign =
+    restoredTabAnchorRef.current?.sessionId === sessionId && restoredTabAnchorRef.current?.activeTab === activeTab;
+
   // 鼠标悬浮 tab 条滚轮 → 纵向滚轮转横向滚动（VS Code 同款交互）。
   // 原生监听 passive:false 才能 preventDefault —— 不拦截的话纵向滚动会
   // 穿透到下层内容（终端缓冲区等）；纯横向 deltaY=0 的触摸板滚动放行原生。
@@ -423,10 +474,12 @@ function RightDock({
       if (el.scrollWidth <= el.clientWidth + 1) return; // 未溢出不拦，放行默认
       e.preventDefault();
       el.scrollLeft += e.deltaY;
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.dock.tabStripScrollLeft = el.scrollLeft;
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [sessionId]);
 
   return (
     <div className="relative flex min-h-0 shrink-0 flex-col border-x border-line bg-bg">
@@ -486,7 +539,9 @@ function RightDock({
         onLostPointerCapture={cancelResizeDrag}
         onDoubleClick={() => {
           if (dockFocus) {
-            setFocusWidth(focusMaxPanelWidth(windowWidth, sidebarReserve));
+            setFocusWidth(null);
+            const mem = ensureSessionMemory(sessionId);
+            if (mem) mem.dock.focusWidth = null;
             return;
           }
           clearSessionWidth(sessionId);
@@ -502,18 +557,27 @@ function RightDock({
         <div className="relative flex min-w-0 flex-1 items-center">
           <div
             ref={stripRef}
+            onScroll={(e) => {
+              if (writingStripRestoreRef.current) return;
+              const mem = ensureSessionMemory(sessionId);
+              if (mem) mem.dock.tabStripScrollLeft = e.currentTarget.scrollLeft;
+            }}
             className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-2"
           >
             {tabs.map((tb) => (
             <DockTab
               key={tb.id}
               active={activeTab === tb.id}
+              suppressAlign={suppressInitialTabAlign}
               closing={closingTabs.has(tb.id)}
               icon={tb.icon}
               label={tb.label}
               dotClass={tb.dotClass}
               title={tb.title}
-              onClick={() => onSelectTab(tb.id)}
+              onClick={() => {
+                restoredTabAnchorRef.current = null;
+                onSelectTab(tb.id);
+              }}
               onClose={tb.closable ? () => requestCloseTab(tb.id) : undefined}
             />
             ))}
@@ -638,6 +702,24 @@ function RightDock({
                   </Tip>
             </PopoverSurface>
           </div>
+
+          {/* 一键放大/还原右侧面板：所有 Tab（文件/变更/搜索/终端/网页等）共享同一顶栏入口 */}
+          <Tip content={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}>
+            <button
+              type="button"
+              data-action="dock-focus"
+              aria-label={dockFocus ? t('dockFocusOff') : t('dockFocusOn')}
+              aria-pressed={dockFocus}
+              onClick={toggleDockFocus}
+              className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+                dockFocus
+                  ? 'bg-accent/15 text-accent'
+                  : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+              }`}
+            >
+              {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
+            </button>
+          </Tip>
         </div>
       </div>
 
@@ -646,7 +728,7 @@ function RightDock({
         {isPanelTab && isWork && (
           <WorkspacePanel
             sessionId={sessionId}
-            roots={sessionRoots.length ? sessionRoots : [meta.cwd]}
+            roots={effectiveWorkRoots}
             activeRoot={meta.cwd}
             tab={activeTab as PanelTab}
             treeWidth={panelWidth}
@@ -661,7 +743,7 @@ function RightDock({
         {isWork && (
           <SearchPanel
             sessionId={sessionId}
-            roots={sessionRoots.length ? sessionRoots : [meta.cwd]}
+            roots={effectiveWorkRoots}
             width={panelWidth}
             hidden={activeTab !== 'search'}
           />
@@ -680,7 +762,7 @@ function RightDock({
           </div>
         )}
         {activeTab === 'plan' && planText !== undefined && (
-          <PlanDocPanel sessionId={sessionId} text={planText} width={panelWidth} onClose={() => onCloseTab('plan')} />
+          <PlanDocPanel key={`${sessionId}:${planPreviewMsgId ?? 'plan'}`} sessionId={sessionId} text={planText} width={panelWidth} onClose={() => onCloseTab('plan')} />
         )}
         {activeTab === 'web' && <WebBrowserPanel sessionId={sessionId} meta={meta} width={panelWidth} resizing={resizing} />}
       </div>
@@ -692,6 +774,7 @@ export default memo(RightDock);
 
 function DockTab({
   active,
+  suppressAlign = false,
   closing = false,
   icon,
   label,
@@ -701,6 +784,7 @@ function DockTab({
   onClose,
 }: {
   active: boolean;
+  suppressAlign?: boolean;
   closing?: boolean;
   icon: React.ReactNode;
   label: string;
@@ -712,13 +796,11 @@ function DockTab({
   const t = useT();
   const ref = useRef<HTMLButtonElement>(null);
   // 激活时滚入视野 — tab 多时切换/新建不至于"失踪"在滚动区外。
-  // 手动只滚 tab 条自身：不用 scrollIntoView —— 它会连带滚动所有可滚祖先，
-  // 窄窗口下曾把 App 的 overflow 主容器横向滚出「面板可见但点击全部
-  // 落空」的错位死态（hit-test 与渲染不同步，实测踩坑）。
+  // 恢复挂载且已有 tabStripScrollLeft 时跳过首次对齐，防止覆盖用户手滚的横向视口。
   useEffect(() => {
     const el = ref.current;
     const strip = el?.parentElement; // tabs 是 stripRef 容器的直接子元素
-    if (!active || !el || !strip) return;
+    if (!active || suppressAlign || !el || !strip) return;
     const align = (): void => {
       // 按内容盒对齐并避开两端渐隐区（STRIP_FADE），不让激活 tab 被淡出
       const cs = getComputedStyle(strip);
@@ -735,7 +817,7 @@ function DockTab({
     const ro = new ResizeObserver(align);
     ro.observe(strip);
     return () => ro.disconnect();
-  }, [active]);
+  }, [active, suppressAlign]);
   return (
     <Tip content={title}>
     <button

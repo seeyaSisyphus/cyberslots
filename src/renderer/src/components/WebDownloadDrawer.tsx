@@ -30,6 +30,13 @@ import { fmtBytes, timeAgoHuman, type RelTimeKey } from '@shared/format';
 import { stripIpcError } from '@shared/ipcError';
 import type { WebDownloadCmd, WebDownloadItem } from '@shared/webBrowser';
 import { useChatStore } from '../store/chatStore';
+import {
+  ensureSessionCoordination,
+  ensureSessionMemory,
+  isSessionMemoryDeleted,
+  peekSessionMemory,
+} from '../store/rightPanelMemoryStore';
+import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
@@ -193,6 +200,7 @@ export default function WebDownloadDrawer({
   const items = useChatStore((s) => s.webDownloads[sessionId]) ?? [];
   const setWebDownloads = useChatStore((s) => s.setWebDownloads);
   const rootRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const { renderHeight, dragHandleProps } = useResizableDrawerHeight({
     rootRef,
     preferenceId: 'webDownloadDrawerHeight',
@@ -201,16 +209,33 @@ export default function WebDownloadDrawer({
     maxHeight: 600,
   });
 
-  // 打开即标记已读（清工具条徽标）→ 再拉权威快照
+  // 打开即标记已读（清工具条徽标）→ 再拉权威快照（downloadSnapshotGen 防旧请求跨会话写回）
   useEffect(() => {
     let alive = true;
+    const coord = ensureSessionCoordination(sessionId);
+    const snapGen = coord ? ++coord.webSession.downloadSnapshotGen : 0;
     void (async () => {
       await window.cyberslots.webDownloadMarkRead(sessionId).catch(() => undefined);
       const list = await window.cyberslots.webDownloadSnapshot(sessionId).catch(() => null);
+      if (isSessionMemoryDeleted(sessionId)) return;
+      if (coord && coord.webSession.downloadSnapshotGen !== snapGen) return;
       if (alive && list) setWebDownloads(sessionId, list);
     })();
     return () => { alive = false; };
   }, [sessionId, setWebDownloads]);
+
+  const savedDlScroll = peekSessionMemory(sessionId)?.web.session.downloadDrawer.scrollTop ?? null;
+  const listScroll = useScrollPositionRestore({
+    enabled: items.length > 0,
+    restoreKey: sessionId,
+    scrollRef: listRef,
+    savedPosition: savedDlScroll !== null ? { top: savedDlScroll } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.downloadDrawer.scrollTop = pos.top;
+    },
+  });
 
   // 抽屉开着时新到的终态条目同样算「已看到」
   const hasUnreadItem = items.some((d) => d.unread);
@@ -328,7 +353,11 @@ export default function WebDownloadDrawer({
           </button>
         </div>
       ) : (
-        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain px-2 py-1.5 scroll-quiet">
+        <div
+          ref={listRef}
+          onScroll={() => listScroll.onScroll()}
+          className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain px-2 py-1.5 scroll-quiet"
+        >
           {items.map((d) => (
             <DownloadRow key={d.id} sessionId={sessionId} item={d} />
           ))}

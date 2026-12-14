@@ -26,6 +26,7 @@ import type { AppSettings, SessionMeta } from '@shared/types';
 import type { WebConsoleEntry, WebDebugSnapshot, WebNetworkEntry } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { resetAllRightPanelMemoryForTest } from '../store/rightPanelMemoryStore';
 import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
 import { useToastStore } from '../store/toastStore';
 import { useWebSendGateStore } from '../store/webSendGateStore';
@@ -131,7 +132,8 @@ beforeEach(() => {
   // 默认按宽抽屉（800px）挂载；test/setup-dom.ts 已全局注入 ResizeObserver，
   // 若不桩 clientWidth 则 jsdom 恒为 0 会把所有用例判进窄态分支。
   restoreDefaultWidth = stubClientWidth(800);
-  // 落 UI 偏好中心的记忆键（类型多选 / 隐藏预检 / 保留日志）：用例之间必须清零，否则互相污染
+  // 落 UI 偏好中心及纯内存工作区状态：用例之间必须清零，否则跨用例共享 SID 时互相污染
+  resetAllRightPanelMemoryForTest();
   resetUiPreferenceStoreForTest();
   mockSnapshot.mockClear();
   mockWatch.mockClear();
@@ -161,6 +163,7 @@ afterEach(async () => {
   restoreDefaultWidth = null;
   document.body.innerHTML = '';
   useChatStore.setState({ webViews: {} });
+  resetAllRightPanelMemoryForTest();
 });
 
 describe('WebDebugDrawer 控制台内联级别胶囊筛选（去 Select）', () => {
@@ -966,6 +969,7 @@ describe('WebDebugDrawer 发送与等待队列接入（含 Network 调试数据�
     // 2) Storage（忙态入队）
     for (const r of roots.splice(0)) await act(async () => r.unmount());
     document.body.innerHTML = '';
+    resetAllRightPanelMemoryForTest();
     {
       const sendPromptTo = vi.fn(async (..._args: unknown[]) => undefined);
       const enqueueTo = vi.fn(async (..._args: unknown[]) => true);
@@ -1002,6 +1006,7 @@ describe('WebDebugDrawer 发送与等待队列接入（含 Network 调试数据�
     // 3) Mixed（跨 tab 勾选 Console + Network，忙态入队）
     for (const r of roots.splice(0)) await act(async () => r.unmount());
     document.body.innerHTML = '';
+    resetAllRightPanelMemoryForTest();
     {
       const sendPromptTo = vi.fn(async (..._args: unknown[]) => undefined);
       const enqueueTo = vi.fn(async (..._args: unknown[]) => true);
@@ -1087,6 +1092,7 @@ describe('WebDebugDrawer 发送与等待队列接入（含 Network 调试数据�
     // 2) 空闲 sendPromptTo 抛错
     for (const r of roots.splice(0)) await act(async () => r.unmount());
     document.body.innerHTML = '';
+    resetAllRightPanelMemoryForTest();
     {
       const sendPromptTo = vi.fn(async (..._args: unknown[]) => {
         throw new Error('ipc crashed');

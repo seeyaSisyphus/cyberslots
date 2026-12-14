@@ -16,30 +16,107 @@ import type { SessionChangeEntry } from '@shared/ipc';
 import { CHANGES_SETTLE_DELAYS_MS, isEditTool } from '@shared/changesVisibility';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import {
+  clearAllCachedChangesForTest,
+  deleteCachedChanges,
+  ensureSessionCoordination,
+  getCachedChanges,
+  isSessionMemoryDeleted,
+  onRightPanelSessionDisposed,
+  peekSessionCoordination,
+  setCachedChanges,
+} from '../../store/rightPanelMemoryStore';
 
-/** 模块级缓存：同 sessionId 切换 tab / 面板重挂载时直接命中，不闪空。 */
-export const changesCache = new Map<string, SessionChangeEntry[]>();
-/** 同 sessionId 并发拉取单飞表：RightDock / ChangesBar 同时触发时共享一次 IPC。 */
-const changesInflight = new Map<string, Promise<SessionChangeEntry[]>>();
-/** 外部终端 / 内置终端聚焦切换触发重拉的防抖时间戳（ms）。 */
-const lastExternalRefreshAt = new Map<string, number>();
+/**
+ * ChangesFlightCoordinator — 会话变更清单并发请求单飞去重器（脱离纯内存持久化中心，避免 store 持有 Promise）。
+ * 会话销毁或 tombstoned 时拒绝新请求并立即清理在途登记表。
+ */
+class ChangesFlightCoordinator {
+  private readonly flightsBySession = new Map<string, Map<string, Promise<SessionChangeEntry[]>>>();
+
+  clearSession(sessionId: string): void {
+    this.flightsBySession.delete(sessionId);
+  }
+
+  clearAll(): void {
+    this.flightsBySession.clear();
+  }
+
+  fetchDeduped(
+    sessionId: string,
+    inflightKey: string,
+    fetcher: () => Promise<SessionChangeEntry[]>,
+  ): Promise<SessionChangeEntry[]> {
+    if (isSessionMemoryDeleted(sessionId)) {
+      return Promise.resolve([]);
+    }
+    let bucket = this.flightsBySession.get(sessionId);
+    const existing = bucket?.get(inflightKey);
+    if (existing) return existing;
+    if (!bucket) {
+      bucket = new Map();
+      this.flightsBySession.set(sessionId, bucket);
+    }
+    const promise = fetcher().finally(() => {
+      const cur = this.flightsBySession.get(sessionId);
+      if (cur?.get(inflightKey) === promise) {
+        cur.delete(inflightKey);
+        if (cur.size === 0) this.flightsBySession.delete(sessionId);
+      }
+    });
+    bucket.set(inflightKey, promise);
+    return promise;
+  }
+}
+
+const changesFlights = new ChangesFlightCoordinator();
+onRightPanelSessionDisposed((sessionId) => {
+  if (sessionId === null) changesFlights.clearAll();
+  else changesFlights.clearSession(sessionId);
+});
+
+/** Tier B 兼容门面（由 rightPanelMemoryStore 持有 LRU + 墓碑拦截；EditCard 与测试同步读写）。 */
+export const changesCache = {
+  get(sessionId: string): SessionChangeEntry[] | undefined {
+    return getCachedChanges(sessionId)?.changes;
+  },
+  has(sessionId: string): boolean {
+    return getCachedChanges(sessionId) !== undefined;
+  },
+  set(sessionId: string, entries: SessionChangeEntry[]): void {
+    const curGen = peekSessionCoordination(sessionId)?.changes.settledGen ?? 0;
+    setCachedChanges(sessionId, { changes: entries, settledGen: curGen });
+  },
+  delete(sessionId: string): boolean {
+    const existed = getCachedChanges(sessionId) !== undefined;
+    deleteCachedChanges(sessionId);
+    return existed;
+  },
+  clear(): void {
+    clearAllCachedChangesForTest();
+  },
+};
+
 const EXTERNAL_REFRESH_COOLDOWN_MS = 400;
 
+export function fetchChangesDeduped(
+  sessionId: string,
+  inflightKey: string,
+  fetcher: () => Promise<SessionChangeEntry[]>,
+): Promise<SessionChangeEntry[]> {
+  return changesFlights.fetchDeduped(sessionId, inflightKey, fetcher);
+}
+
 function fetchChangesShared(sessionId: string, inflightKey = sessionId): Promise<SessionChangeEntry[]> {
-  const inflight = changesInflight.get(inflightKey);
-  if (inflight) return inflight;
-  const p = window.cyberslots.sessionChangesList(sessionId).finally(() => {
-    if (changesInflight.get(inflightKey) === p) changesInflight.delete(inflightKey);
-  });
-  changesInflight.set(inflightKey, p);
-  return p;
+  return fetchChangesDeduped(sessionId, inflightKey, () => window.cyberslots.sessionChangesList(sessionId));
 }
 
 function triggerExternalRefresh(sessionId: string): void {
+  const coord = ensureSessionCoordination(sessionId);
+  if (!coord) return;
   const now = Date.now();
-  const prev = lastExternalRefreshAt.get(sessionId) ?? 0;
-  if (now - prev < EXTERNAL_REFRESH_COOLDOWN_MS) return;
-  lastExternalRefreshAt.set(sessionId, now);
+  if (now - coord.changes.lastExternalRefreshAt < EXTERNAL_REFRESH_COOLDOWN_MS) return;
+  coord.changes.lastExternalRefreshAt = now;
   useChatStore.getState().refreshSessionChanges(sessionId);
 }
 
@@ -68,10 +145,18 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
     }
     return n;
   });
-  // 初始值优先用缓存，避免面板切换 / 重挂载闪空。
-  const [entries, setEntries] = useState<SessionChangeEntry[]>(() => changesCache.get(sessionId) ?? []);
-  const [loading, setLoading] = useState(() => !changesCache.has(sessionId));
-  const [settledSeq, setSettledSeq] = useState(0);
+  // 初始值优先用 Tier B 缓存 + Tier C settledGen，避免面板切换 / 重挂载闪空。
+  const [entries, setEntries] = useState<SessionChangeEntry[]>(() => getCachedChanges(sessionId)?.changes ?? []);
+  const [loading, setLoading] = useState(() => !getCachedChanges(sessionId));
+  const [settledSeq, setSettledSeq] = useState(() => peekSessionCoordination(sessionId)?.changes.settledGen ?? 0);
+  const lastSessionRef = useRef(sessionId);
+  if (lastSessionRef.current !== sessionId) {
+    lastSessionRef.current = sessionId;
+    const cached = getCachedChanges(sessionId);
+    setEntries(cached?.changes ?? []);
+    setLoading(!cached);
+    setSettledSeq(peekSessionCoordination(sessionId)?.changes.settledGen ?? 0);
+  }
   // 回合结束（status 变化）也要重取：shell 命令改动由主进程在 turn.ended
   // 后异步 git 扫尾登记，大仓库可能超过 900ms，故延迟两拍兜底。
   const status = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.status);
@@ -131,22 +216,40 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
   useEffect(() => {
     let alive = true;
     // 依赖变化时仅在无缓存时标记 loading（有缓存则静默刷新，不闪屏）。
-    if (!changesCache.has(sessionId)) setLoading(true);
+    if (!getCachedChanges(sessionId)) setLoading(true);
     const fetchNow = (): void => {
       const seq = ++reqSeqRef.current;
+      const coord = ensureSessionCoordination(sessionId);
+      if (coord) coord.changes.fetchGen += 1;
       void fetchChangesShared(sessionId, refreshKeyRef.current)
         .then((e) => {
-          if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
-            changesCache.set(sessionId, e);
+          if (
+            alive &&
+            aliveRef.current &&
+            activeSessionRef.current === sessionId &&
+            seq === reqSeqRef.current &&
+            !isSessionMemoryDeleted(sessionId)
+          ) {
+            const c = ensureSessionCoordination(sessionId);
+            const nextGen = c ? ++c.changes.settledGen : settledSeq + 1;
+            setCachedChanges(sessionId, { changes: e, settledGen: nextGen });
             setEntries(e);
             setLoading(false);
-            setSettledSeq((n) => n + 1);
+            setSettledSeq(nextGen);
           }
         })
         .catch(() => {
-          if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
+          if (
+            alive &&
+            aliveRef.current &&
+            activeSessionRef.current === sessionId &&
+            seq === reqSeqRef.current &&
+            !isSessionMemoryDeleted(sessionId)
+          ) {
+            const c = ensureSessionCoordination(sessionId);
+            const nextGen = c ? ++c.changes.settledGen : settledSeq + 1;
             setLoading(false);
-            setSettledSeq((n) => n + 1);
+            setSettledSeq(nextGen);
           }
         });
     };
@@ -176,17 +279,33 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
     const inflightKey = `${sessionId}|${refreshTick}|${worktreeDirtyNonce}`;
     void fetchChangesShared(sessionId, inflightKey)
       .then((e) => {
-        if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
-          changesCache.set(sessionId, e);
+        if (
+          alive &&
+          aliveRef.current &&
+          activeSessionRef.current === sessionId &&
+          seq === reqSeqRef.current &&
+          !isSessionMemoryDeleted(sessionId)
+        ) {
+          const c = ensureSessionCoordination(sessionId);
+          const nextGen = c ? ++c.changes.settledGen : settledSeq + 1;
+          setCachedChanges(sessionId, { changes: e, settledGen: nextGen });
           setEntries(e);
           setLoading(false);
-          setSettledSeq((n) => n + 1);
+          setSettledSeq(nextGen);
         }
       })
       .catch(() => {
-        if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
+        if (
+          alive &&
+          aliveRef.current &&
+          activeSessionRef.current === sessionId &&
+          seq === reqSeqRef.current &&
+          !isSessionMemoryDeleted(sessionId)
+        ) {
+          const c = ensureSessionCoordination(sessionId);
+          const nextGen = c ? ++c.changes.settledGen : settledSeq + 1;
           setLoading(false);
-          setSettledSeq((n) => n + 1);
+          setSettledSeq(nextGen);
         }
       });
     return () => {

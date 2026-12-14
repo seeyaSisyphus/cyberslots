@@ -19,7 +19,6 @@ import {
   replaceNext,
   search,
   setSearchQuery,
-  selectMatches,
 } from '@codemirror/search';
 import type { EditorState, Extension, Text as CmText } from '@codemirror/state';
 
@@ -111,9 +110,23 @@ function countMatches(state: EditorState, query: SearchQuery, selFrom: number, s
   return { total, capped, index };
 }
 
-/* ── 记忆面板展开态 ─────────────────────── */
+/* ── 持久化回调接口 ────────────────────── */
 
-let replaceExpanded = false;
+export interface VsFindPanelSyncState {
+  findQuery: string;
+  findCase: boolean;
+  findRegex: boolean;
+  findWholeWord: boolean;
+  replaceText: string;
+}
+
+export interface VsFindPanelOptions {
+  getInitialReplaceExpanded?: () => boolean;
+  onReplaceExpandedChange?: (expanded: boolean) => void;
+  onQueryChange?: (state: VsFindPanelSyncState) => void;
+  /** 面板首次挂载时是否聚焦并全选搜索输入框（恢复态重挂传入 false 防止抢焦点）。 */
+  shouldFocusOnMount?: () => boolean;
+}
 
 /* ── 面板实现 ──────────────────────────────── */
 
@@ -123,6 +136,8 @@ class VsFindPanel implements Panel {
 
   private view: EditorView;
   private query: SearchQuery;
+  private replaceExpanded: boolean;
+  private opts: VsFindPanelOptions;
 
   // inputs
   private searchField: HTMLInputElement;
@@ -141,8 +156,10 @@ class VsFindPanel implements Panel {
   // count label
   private countLabel: HTMLSpanElement;
 
-  constructor(view: EditorView) {
+  constructor(view: EditorView, opts: VsFindPanelOptions = {}) {
     this.view = view;
+    this.opts = opts;
+    this.replaceExpanded = opts.getInitialReplaceExpanded?.() ?? false;
     const spec = getSearchQuery(view.state);
     this.query = new SearchQuery({
       search: spec.search,
@@ -214,10 +231,10 @@ class VsFindPanel implements Panel {
       replaceSingle,
       replaceAllBtn,
     ]) as HTMLDivElement;
-    this.replaceRow.style.display = replaceExpanded ? '' : 'none';
+    this.replaceRow.style.display = this.replaceExpanded ? '' : 'none';
 
     /* ── 展开/折叠 ─────────── */
-    this.expandIcon = svgIcon(replaceExpanded ? ICON_CHEVRON_DOWN : ICON_CHEVRON_RIGHT, 14);
+    this.expandIcon = svgIcon(this.replaceExpanded ? ICON_CHEVRON_DOWN : ICON_CHEVRON_RIGHT, 14);
     this.expandBtn = el('button', {
       class: 'cm-vsf-expand',
       type: 'button',
@@ -243,8 +260,10 @@ class VsFindPanel implements Panel {
   /* ── Panel 生命周期 ──── */
 
   mount(): void {
-    this.searchField.focus();
-    this.searchField.select();
+    if (this.opts.shouldFocusOnMount?.() !== false) {
+      this.searchField.focus();
+      this.searchField.select();
+    }
   }
 
   get pos(): number {
@@ -305,6 +324,13 @@ class VsFindPanel implements Panel {
       this.query = q;
       this.view.dispatch({ effects: setSearchQuery.of(q) });
     }
+    this.opts.onQueryChange?.({
+      findQuery: q.search,
+      findCase: q.caseSensitive,
+      findRegex: q.regexp,
+      findWholeWord: q.wholeWord,
+      replaceText: q.replace,
+    });
   }
 
   private syncFromQuery(q: SearchQuery): void {
@@ -331,9 +357,10 @@ class VsFindPanel implements Panel {
   }
 
   private toggleReplace(): void {
-    replaceExpanded = !replaceExpanded;
-    this.replaceRow.style.display = replaceExpanded ? '' : 'none';
-    this.expandIcon.innerHTML = replaceExpanded ? ICON_CHEVRON_DOWN : ICON_CHEVRON_RIGHT;
+    this.replaceExpanded = !this.replaceExpanded;
+    this.replaceRow.style.display = this.replaceExpanded ? '' : 'none';
+    this.expandIcon.innerHTML = this.replaceExpanded ? ICON_CHEVRON_DOWN : ICON_CHEVRON_RIGHT;
+    this.opts.onReplaceExpandedChange?.(this.replaceExpanded);
   }
 
   private updateCount(): void {
@@ -361,13 +388,13 @@ class VsFindPanel implements Panel {
 /* ── 导出 ──────────────────────────────── */
 
 /** 创建自定义面板实例（传给 search({createPanel})）。 */
-export function createVsFindPanel(view: EditorView): Panel {
-  return new VsFindPanel(view);
+export function createVsFindPanel(view: EditorView, opts?: VsFindPanelOptions): Panel {
+  return new VsFindPanel(view, opts);
 }
 
 /** 搜索扩展——替换默认面板为 VS Code 风格浮动面板。 */
-export function vsFindSearch(): Extension {
-  return search({ top: true, createPanel: createVsFindPanel });
+export function vsFindSearch(opts?: VsFindPanelOptions): Extension {
+  return search({ top: true, createPanel: (view) => createVsFindPanel(view, opts) });
 }
 
 /** Sticky scroll 父链（VS Code indentation 模型同款语义）：从首个可见行向上找

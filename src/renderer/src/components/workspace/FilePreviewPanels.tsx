@@ -91,6 +91,7 @@ export function PreviewFindBar({
   const t = useT();
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
+    if (focusNonce <= 0) return;
     inputRef.current?.focus();
     inputRef.current?.select();
   }, [focusNonce]);
@@ -354,6 +355,9 @@ export function NumberedSource({
   findMatches,
   findActiveIndex,
   findActiveLine,
+  initialFolds,
+  contentSig,
+  onFoldsChange,
 }: {
   text: string;
   ext: string;
@@ -368,6 +372,9 @@ export function NumberedSource({
   findMatches: PreviewFindMatch[];
   findActiveIndex: number;
   findActiveLine: number | null;
+  initialFolds?: readonly number[];
+  contentSig?: string | null;
+  onFoldsChange?: (folds: number[]) => void;
 }): JSX.Element {
   const t = useT();
   const addSelection = useChatStore((s) => s.addSelection);
@@ -376,8 +383,10 @@ export function NumberedSource({
   const preRef = useRef<HTMLDivElement>(null);
   /** 非 null = 选区浮动按钮（位置 + 已解析的行号/文本快照）。 */
   const [selBtn, setSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
-  /** 已折叠的块头行号集合（1-based）。 */
-  const [folds, setFolds] = useState<ReadonlySet<number>>(new Set());
+  /** 已折叠的块头行号集合（1-based）；同内容重挂恢复，内容真正变化时清零。 */
+  const [folds, setFolds] = useState<ReadonlySet<number>>(() => new Set(initialFolds ?? []));
+  const onFoldsChangeRef = useRef(onFoldsChange);
+  onFoldsChangeRef.current = onFoldsChange;
   /** 视口虚拟化状态：行高/上下 padding 恒定，可以直接按 scrollTop 换算首行。 */
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(600);
@@ -391,6 +400,7 @@ export function NumberedSource({
       const next = new Set(prev);
       if (next.has(ln)) next.delete(ln);
       else next.add(ln);
+      onFoldsChangeRef.current?.([...next]);
       return next;
     });
 
@@ -485,15 +495,30 @@ export function NumberedSource({
           next.delete(start);
         }
       }
+      if (next) onFoldsChangeRef.current?.([...next]);
       return next ?? prev;
     });
   }, [findActiveLine, foldEndBy]);
 
-  // 文件内容刷新（AI 改动/切文件）后旧选区快照与折叠态作废 → 复位。
+  // 文件内容真正发生变化时清掉旧选区与折叠态；同内容（如重挂或带 initialFolds 恢复）不误删。
+  const prevSigRef = useRef<string>(contentSig ?? text);
+  const prevIdentityRef = useRef<string>(`${sessionId}\0${path}`);
   useEffect(() => {
     setSelBtn(null);
-    setFolds(new Set());
-  }, [text]);
+    const id = `${sessionId}\0${path}`;
+    const nextSig = contentSig ?? text;
+    if (prevIdentityRef.current !== id) {
+      prevIdentityRef.current = id;
+      prevSigRef.current = nextSig;
+      setFolds(new Set(initialFolds ?? []));
+      return;
+    }
+    if (prevSigRef.current !== nextSig) {
+      prevSigRef.current = nextSig;
+      setFolds(new Set());
+      onFoldsChangeRef.current?.([]);
+    }
+  }, [sessionId, path, text, contentSig, initialFolds]);
 
   /** 把 DOM 选区钳制到 <pre> 内，换算成 1-based 行号 + 文本快照并定位浮动按钮。 */
   const evalSelection = (): void => {
@@ -963,13 +988,59 @@ function readFilePreviewTheme(): { mode: 'dark' | 'light'; background?: string; 
   return { mode, background, foreground };
 }
 
-export function SandboxedHtmlPreview({ text, path }: { text: string; path: string }): JSX.Element {
+export function SandboxedHtmlPreview({
+  text,
+  path,
+  initialScrollTop = 0,
+  initialDocRevision = 0,
+  onSaveScrollTop,
+  onDocRevisionChange,
+}: {
+  text: string;
+  path: string;
+  initialScrollTop?: number;
+  initialDocRevision?: number;
+  onSaveScrollTop?: (scrollTop: number) => void;
+  onDocRevisionChange?: (rev: number) => void;
+}): JSX.Element {
   const t = useT();
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const idRef = useRef<string | null>(null);
   if (idRef.current === null) idRef.current = createHtmlPreviewId();
-  const revisionRef = useRef(0);
+  const revisionRef = useRef(initialDocRevision);
+  const restoredForUrlRef = useRef<string | null>(null);
+  const saveScrollRef = useRef(onSaveScrollTop);
+  saveScrollRef.current = onSaveScrollTop;
+  const revChangeRef = useRef(onDocRevisionChange);
+  revChangeRef.current = onDocRevisionChange;
+  const desiredScrollRef = useRef(initialScrollTop);
+  desiredScrollRef.current = initialScrollTop;
+
+  useEffect(() => {
+    const onMsg = (e: MessageEvent): void => {
+      const win = iframeRef.current?.contentWindow;
+      if (!win || e.source !== win) return;
+      const data = e.data as { source?: string; type?: string; scrollTop?: number } | null;
+      if (!data || data.source !== 'cs-preview') return;
+      if (data.type === 'scroll' && typeof data.scrollTop === 'number') {
+        saveScrollRef.current?.(Math.max(0, data.scrollTop));
+      } else if ((data.type === 'ready' || data.type === 'height') && url && restoredForUrlRef.current !== url) {
+        if (desiredScrollRef.current > 0) {
+          try {
+            win.postMessage({ source: 'cs-preview', type: 'restore-scroll', scrollTop: desiredScrollRef.current }, '*');
+          } catch {
+            /* ignore */
+          }
+        }
+        if (data.type === 'height') restoredForUrlRef.current = url;
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, [url]);
+
   useEffect(() => {
     const id = idRef.current;
     if (!id) return;
@@ -979,6 +1050,8 @@ export function SandboxedHtmlPreview({ text, path }: { text: string; path: strin
       return;
     }
     const revision = ++revisionRef.current;
+    revChangeRef.current?.(revision);
+    restoredForUrlRef.current = null;
     setUrl(null);
     setError(null);
     void publish({
@@ -1015,10 +1088,23 @@ export function SandboxedHtmlPreview({ text, path }: { text: string; path: strin
   }
   return (
     <iframe
+      ref={iframeRef}
       title={path}
       src={url}
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
+      onLoad={() => {
+        if (desiredScrollRef.current > 0) {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { source: 'cs-preview', type: 'restore-scroll', scrollTop: desiredScrollRef.current },
+              '*',
+            );
+          } catch {
+            /* ignore */
+          }
+        }
+      }}
       className="h-full w-full border-0 bg-white"
     />
   );

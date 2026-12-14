@@ -341,6 +341,8 @@ function runtimeScript(nonce: string, nonceAttr: boolean): string {
     'try{post({source:SOURCE,type:"ready"});}catch(e){}',
     'try{report();}catch(e){}',
     'try{setTimeout(report,0);}catch(e){}',
+    'var scrollT=0;try{addEventListener("scroll",function(){try{var d=document;var y=window.scrollY||(d&&d.documentElement&&d.documentElement.scrollTop)||(d&&d.body&&d.body.scrollTop)||0;if(Math.abs(y-scrollT)>=1){scrollT=y;post({source:SOURCE,type:"scroll",scrollTop:y});}}catch(e){}},{passive:true});}catch(e){}',
+    'try{addEventListener("message",function(e){try{if(e.source===parent&&e.data&&e.data.source===SOURCE&&e.data.type==="restore-scroll"){var top=Number(e.data.scrollTop)||0;scrollT=top;window.scrollTo(0,top);}}catch(e){}});}catch(e){}',
     '})();' + '<' + '/script>',
   ];
   return lines.join('');

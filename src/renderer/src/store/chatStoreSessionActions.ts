@@ -32,7 +32,9 @@ import {
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
-import { copyInteractionSession } from './interactionStateStore';
+import { captureInteractionRequestTime } from './interactionStateStore';
+import { inheritDerivedSessionMemory } from './sessionMemoryLifecycle';
+import { markSessionMemoryLive } from './rightPanelMemoryStore';
 import { extractSessionCardSummary, findPendingRequest } from './sessionCardSummary';
 import { showToast } from './toastStore';
 import { useTrustStore } from './trustStore';
@@ -41,6 +43,9 @@ export type ChatSessionActions = Pick<
   ChatState,
   | 'hydrateSession'
   | 'forkToEngine'
+  | 'forkSession'
+  | 'adoptBranchedSession'
+  | 'openSidechat'
   | 'beginEngineSwitch'
   | 'setModel'
   | 'setSubagentModel'
@@ -426,6 +431,14 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       try {
         const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), translate('opSwitchEngine'));
         const inPlace = meta.id === id;
+        const derived = inPlace
+          ? {}
+          : inheritDerivedSessionMemory({
+              kind: 'fork-to-engine',
+              sourceMeta: forkMeta,
+              targetMeta: meta,
+              state: get(),
+            });
         set((s) => {
           const draft = s.drafts[id];
           const draftAttachments = s.draftAttachments[id];
@@ -445,9 +458,11 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
                 ? s.draftAttachments
                 : { ...s.draftAttachments, [meta.id]: draftAttachments },
             efforts: nextEfforts,
+            ...(derived.rightPanel ? { rightPanels: { ...s.rightPanels, [meta.id]: derived.rightPanel } } : {}),
+            ...(derived.workspaceView ? { workspaceViews: { ...s.workspaceViews, [meta.id]: derived.workspaceView } } : {}),
+            ...(derived.filePreviewViews ? { filePreviewViews: { ...s.filePreviewViews, [meta.id]: derived.filePreviewViews } } : {}),
           };
         });
-        if (!inPlace) copyInteractionSession(id, meta.id);
         get().selectSession(meta.id);
         if (!inPlace) void get().loadCron();
       } catch (err) {
@@ -535,6 +550,65 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
           kind: 'warn',
         });
         return false;
+      }
+    },
+
+    async forkSession(id) {
+      set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === id)?.engine ?? null });
+      try {
+        const created = await withIpcTimeout(window.cyberslots.sessionFork(id), translate('opForkSession'));
+        markSessionMemoryLive(created.id, captureInteractionRequestTime());
+        const sourceMeta = get().sessions.find((m) => m.id === id);
+        const derived = inheritDerivedSessionMemory({ kind: 'fork-session', sourceMeta, targetMeta: created, state: get() });
+        set((s) => ({
+          sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+          ui: { ...s.ui, [created.id]: seedMetaMode(s.ui[created.id], created) },
+          efforts: created.effort ? { ...s.efforts, [created.id]: created.effort } : s.efforts,
+          ...(derived.rightPanel ? { rightPanels: { ...s.rightPanels, [created.id]: derived.rightPanel } } : {}),
+          ...(derived.workspaceView ? { workspaceViews: { ...s.workspaceViews, [created.id]: derived.workspaceView } } : {}),
+          ...(derived.filePreviewViews ? { filePreviewViews: { ...s.filePreviewViews, [created.id]: derived.filePreviewViews } } : {}),
+        }));
+        get().selectSession(created.id);
+        void get().loadCron();
+      } finally {
+        set({ creating: false, creatingEngine: null });
+      }
+    },
+
+    adoptBranchedSession(meta, opts) {
+      markSessionMemoryLive(meta.id, captureInteractionRequestTime());
+      const parentMeta = meta.parentId ? get().sessions.find((m) => m.id === meta.parentId) : undefined;
+      const derived = meta.parentId
+        ? inheritDerivedSessionMemory({ kind: 'adopt-branch', sourceMeta: parentMeta, targetMeta: meta, state: get() })
+        : {};
+      set((s) => ({
+        sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
+        ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
+        efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
+        ...(derived.rightPanel ? { rightPanels: { ...s.rightPanels, [meta.id]: derived.rightPanel } } : {}),
+      }));
+      if (opts?.switchTo !== false) {
+        get().selectSession(meta.id);
+        get().requestSidebarReveal(meta.id);
+      }
+    },
+
+    async openSidechat(parentId) {
+      set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === parentId)?.engine ?? null });
+      try {
+        const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), translate('opOpenSidechat'));
+        markSessionMemoryLive(meta.id, captureInteractionRequestTime());
+        set((s) => ({
+          sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
+          ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
+          sidechats: { ...s.sidechats, [parentId]: [...(s.sidechats[parentId] ?? []), meta.id] },
+          efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
+        }));
+        get().hydrateSession(meta.id);
+        void window.cyberslots.sessionWarmUp(meta.id);
+        return meta.id;
+      } finally {
+        set({ creating: false, creatingEngine: null });
       }
     },
   };

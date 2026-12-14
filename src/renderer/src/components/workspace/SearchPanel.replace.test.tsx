@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import SearchPanel from './SearchPanel';
 import { confirmAction } from '../../store/confirmStore';
+import { resetAllRightPanelMemoryForTest } from '../../store/rightPanelMemoryStore';
 import { useToastStore } from '../../store/toastStore';
 
 // 多文件替换的确认框是 App 根部常驻组件；这里只测调用语义，直接替换 confirmAction。
@@ -51,6 +52,7 @@ let fsSearch: ReturnType<typeof vi.fn>;
 let fsReplace: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  resetAllRightPanelMemoryForTest();
   fsSearch = vi.fn().mockResolvedValue({
     files: [{ path: '/proj/a.ts', relPath: 'a.ts', hits: [{ line: 1, text: 'const needle = 1;' }] }],
     hitCount: 1,

@@ -7,7 +7,7 @@
 
 import type { BrowserWindow, WebContentsView } from 'electron';
 
-import type { WebBrowserSettings } from '../../shared/webBrowser';
+import type { WebBrowserSettings, WebWriteAck } from '../../shared/webBrowser';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
 import {
@@ -106,11 +106,13 @@ export function dropBlankHistoryEntryImpl(tab: WebTab): void {
 /**
  * 激活 tab：旧 view 卸载 → 新 view 挂载并重放 dockRect/popup fit；冻结 tab 惰性重建。
  */
-export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId: string): void {
+export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId: string): WebWriteAck {
   const g = h.groups.get(sessionId);
   const tab = g?.tabs.find((t) => t.id === tabId);
-  if (!g || !tab) return;
-  if (tab.id === g.activeTabId && !tab.frozen) return;
+  if (!g || !tab) return { ok: false, sessionId, ...(tabId ? { tabId } : {}), reason: 'missing' };
+  if (tab.id === g.activeTabId && !tab.frozen) {
+    return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
+  }
   const prev = h.activeTab(g);
   if (prev && prev.id !== tab.id) {
     if (prev.annotating) {
@@ -150,6 +152,7 @@ export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId
   }
   h.pushState(g);
   log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
+  return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
 }
 
 /** 为即将进行的导航唤醒冻结 tab（不加载旧 URL，由调用方紧接着 loadTabUrl）。 */
@@ -173,11 +176,15 @@ function activateNeighborImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab):
 }
 
 /** 关闭 tab（webTabClose）：关活动 tab 先切相邻；最后一个 = 视图回 off。 */
-export function tabCloseImpl(h: WebTabLifecycleHost, sessionId: string, tabId: string): void {
+export function tabCloseImpl(h: WebTabLifecycleHost, sessionId: string, tabId: string): WebWriteAck {
   const g = h.groups.get(sessionId);
   const tab = g?.tabs.find((t) => t.id === tabId);
-  if (!g || !tab) return;
-  if (g.tabs.length <= 1) { h.closeSession(sessionId); return; }
+  if (!g || !tab) return { ok: false, sessionId, ...(tabId ? { tabId } : {}), reason: 'missing' };
+  const epoch = g.epoch;
+  if (g.tabs.length <= 1) {
+    h.closeSession(sessionId);
+    return { ok: true, sessionId, epoch, tabId };
+  }
   if (tab.id === g.activeTabId) activateNeighborImpl(h, g, tab);
   h.sweepRecordCrops(tab);
   destroyViewImpl(h, g, tab);
@@ -191,23 +198,25 @@ export function tabCloseImpl(h: WebTabLifecycleHost, sessionId: string, tabId: s
   }
   h.pushState(g);
   log.info('web.tab', 'tab closed', { sessionId, tabId });
+  return { ok: true, sessionId, epoch, tabId };
 }
 
 /** 冻结/解冻 tab（webTabFreeze）：手动休眠放弃保活态，解冻恢复保活并激活。 */
-export function setTabFrozenImpl(h: WebTabLifecycleHost, sessionId: string, tabId: string, frozen: boolean): void {
+export function setTabFrozenImpl(h: WebTabLifecycleHost, sessionId: string, tabId: string, frozen: boolean): WebWriteAck {
   const g = h.groups.get(sessionId);
   const tab = g?.tabs.find((t) => t.id === tabId);
-  if (!g || !tab) return;
-  if (tab.owner === 'agent') return;
-  if (!frozen) { activateTabImpl(h, sessionId, tabId); return; }
-  if (tab.frozen) return;
+  if (!g || !tab) return { ok: false, sessionId, ...(tabId ? { tabId } : {}), reason: 'missing' };
+  if (tab.owner === 'agent') return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
+  if (!frozen) return activateTabImpl(h, sessionId, tabId);
+  if (tab.frozen) return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
   if (tab.id === g.activeTabId) {
-    if (g.tabs.length < 2) return;
+    if (g.tabs.length < 2) return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
     activateNeighborImpl(h, g, tab);
   }
   tab.keepAlive = false;
   freezeTabImpl(h, g, tab);
   h.pushState(g);
+  return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
 }
 
 /** 销毁 view 保留 tab 条目；永不冻活动 tab、agent tab 与 keepAlive tab。 */

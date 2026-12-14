@@ -477,8 +477,8 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     expect(host.textContent).not.toContain(translate('controlBuiltinReady'));
 
     const headerBtns = [...host.querySelectorAll<HTMLButtonElement>('header button')];
-    // 顺序：0=后退 1=前进 2=刷新 3=DevTools 4=调试抽屉 5=发送报错给agent 6=下载 7=放大 8=弹出 9=更多
-    expect(headerBtns).toHaveLength(10);
+    // 顺序：0=后退 1=前进 2=刷新 3=DevTools 4=调试抽屉 5=发送报错给agent 6=下载 7=弹出 8=更多（放大已上提至 RightDock 顶栏全 Tab 共享）
+    expect(headerBtns).toHaveLength(9);
     expect(headerBtns[0]!.disabled).toBe(true); // 后退（无历史）
     expect(headerBtns[1]!.disabled).toBe(true); // 前进（无历史）
     expect(headerBtns[2]!.disabled).toBe(false); // 刷新
@@ -486,27 +486,24 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     expect(headerBtns[4]!.disabled).toBe(false); // 调试抽屉
     expect(headerBtns[5]!.disabled).toBe(true); // 发送报错给 agent
     expect(headerBtns[6]!.disabled).toBe(false); // 下载
-    expect(headerBtns[7]!.disabled).toBe(false); // 放大
-    expect(headerBtns[8]!.disabled).toBe(false); // 弹出
-    expect(headerBtns[9]!.disabled).toBe(false); // 更多
+    expect(headerBtns[7]!.disabled).toBe(false); // 弹出
+    expect(headerBtns[8]!.disabled).toBe(false); // 更多
 
     await act(async () => {
       headerBtns[2]!.click(); // 刷新
       headerBtns[3]!.click(); // DevTools
       headerBtns[4]!.click(); // 调试抽屉
-      headerBtns[7]!.click(); // 放大
-      headerBtns[8]!.click(); // 弹出
+      headerBtns[7]!.click(); // 弹出
     });
     expect(webReload).toHaveBeenCalledWith(SID, false);
     expect(webOpenDevtools).toHaveBeenCalledWith(SID);
-    expect(useChatStore.getState().dockFocus).toBe(true);
     expect(mockPopToggle).toHaveBeenCalledTimes(1);
     // 调试抽屉已打开（无视图时也可展开）
     expect(host.textContent).toContain(translate('dbgEmpty'));
 
     // 打开「更多」菜单，依赖视口/缓存/重载/关闭的操作均可点击
     await act(async () => {
-      headerBtns[9]!.click();
+      headerBtns[8]!.click();
     });
     const vpBtn = buttonByText('1280');
     const hardReloadBtn = buttonByText(translate('webHardReload'));
@@ -521,16 +518,16 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
 
     await act(async () => { vpBtn?.click(); });
     expect(webSetViewport).toHaveBeenCalledWith(SID, '1280');
-    await act(async () => { headerBtns[9]!.click(); });
+    await act(async () => { headerBtns[8]!.click(); });
     await act(async () => { buttonByText(translate('webHardReload'))?.click(); });
     expect(webReload).toHaveBeenCalledWith(SID, true);
-    await act(async () => { headerBtns[9]!.click(); });
+    await act(async () => { headerBtns[8]!.click(); });
     await act(async () => { buttonByText(translate('webClearDataKeepLogin'))?.click(); });
     expect(webClearData).toHaveBeenCalledWith(SID, true);
-    await act(async () => { headerBtns[9]!.click(); });
+    await act(async () => { headerBtns[8]!.click(); });
     await act(async () => { buttonByText(translate('webClearDataAll'))?.click(); });
     expect(webClearData).toHaveBeenCalledWith(SID, false);
-    await act(async () => { headerBtns[9]!.click(); });
+    await act(async () => { headerBtns[8]!.click(); });
     await act(async () => { buttonByText(translate('webCloseView'))?.click(); });
     expect(webClose).toHaveBeenCalledWith(SID);
     useChatStore.setState({ dockFocus: false });

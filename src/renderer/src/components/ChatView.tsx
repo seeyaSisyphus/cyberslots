@@ -72,7 +72,13 @@ import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 import LayerRoot from '../layers/LayerRoot';
 import { LayerScopeProvider } from '../layers/LayerScope';
-import { createScrollPositionCache, useStickToBottom } from '../hooks/useStickToBottom';
+import { isSidechatRouteAlive } from '../store/chatStoreHelpers';
+import {
+  beginSidechatOpening,
+  finishSidechatOpening,
+  useRightPanelMemoryStore,
+} from '../store/rightPanelMemoryStore';
+import { chatViewScrollCache, useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
 import PopoverSurface from './PopoverSurface';
 import { CHAT_CONTENT_COLUMN, CHAT_SCROLLER_GUTTER } from './chatColumnLayout';
@@ -106,9 +112,7 @@ export function hasLoadedWebPage(state: WebViewState | undefined): boolean {
   return (state.tabs ?? []).some((tb) => isLoadedPageUrl(tb.url)) || isLoadedPageUrl(state.url);
 }
 
-// ── 切会话滚动位置记忆 ──────────────────────────────────────
-// 模块级 LRU Map：记住每个会话离开时的滚动位置，切回时恢复（最多保留最近 50 个会话）。
-const scrollCache = createScrollPositionCache(50);
+// 切会话滚动位置复用共享 chatViewScrollCache（由 sessionMemoryLifecycle 在会话删除/对账时同步清理）。
 
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -167,7 +171,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       </div>
     );
   }, [webLoaded, webView, webLoading, t]);
-  const [sidechatOpening, setSidechatOpening] = useState(false);
+  const sidechatOpening = useRightPanelMemoryStore((s) => !!s.sidechatOpening[sessionId]);
   // 标题内联重命名（⋯ 菜单触发）：Enter/blur 提交，Esc 取消，空标题不提交。
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -298,8 +302,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 滚动位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
   // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
   const stick = useStickToBottom(messages, sessionId, {
-    restoreRatio: () => scrollCache.restoreRatio(sessionId),
-    onPersist: (el, atBottom) => scrollCache.save(sessionId, el, atBottom),
+    restoreRatio: () => chatViewScrollCache.restoreRatio(sessionId),
+    onPersist: (el, atBottom) => chatViewScrollCache.save(sessionId, el, atBottom),
   });
   const { scrollRef, contentRef, atBottom } = stick;
 
@@ -511,16 +515,18 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   /** 新开 sidechat 分支 tab：乐观先开占位 tab（fork/引擎唤醒在后台跑），
    *  fork 完成后原地换成真实分支面板，避免点击后干等 loading。 */
   const addSidechatTab = async (): Promise<void> => {
-    setSidechatOpening(true);
+    const token = beginSidechatOpening(sessionId);
     openTab(SIDE_PENDING);
     try {
       const id = await openSidechat(sessionId);
-      // 用户中途没切走才跳到新分支；占位 tab 随 opening 结束自动消失。
-      if (useChatStore.getState().rightPanels[sessionId]?.activeTab === SIDE_PENDING) {
+      // 校验契约 762：仅当宿主仍与分支连通且右侧仍停留在 SIDE_PENDING 时才切入真实分支；
+      // 若期间曾切走对话再切回，rightPanels[sessionId].activeTab 仍保留，回切后即可见。
+      const st = useChatStore.getState();
+      if (isSidechatRouteAlive(st.sessions, id, sessionId) && st.rightPanels[sessionId]?.activeTab === SIDE_PENDING) {
         setRightPanel(sessionId, { activeTab: `${SIDE_PREFIX}${id}` });
       }
     } finally {
-      setSidechatOpening(false);
+      finishSidechatOpening(sessionId, token);
     }
   };
 

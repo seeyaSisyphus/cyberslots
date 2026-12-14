@@ -10,7 +10,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 
 import {
   findTextRange,
+  type PlanAnnotation,
   type PlanAnnotationHighlight,
+  type PlanAnnotationPopup,
 } from '@shared/planAnnotation';
 import { usePlanAnnotationState } from '@shared-ui/hooks/usePlanAnnotationState';
 
@@ -25,6 +27,11 @@ export interface UseDesktopPlanAnnotationOptions {
   readonly delaySelectionMs?: number | null;
   /** 弹窗最小安全右边距（默认 280）。 */
   readonly popupRightInset?: number;
+  readonly getInitialFootInput?: (cacheKey: string) => string;
+  readonly getInitialPopupDraft?: (cacheKey: string) => { popup: PlanAnnotationPopup; inputValue: string } | null;
+  readonly onFootInputChange?: (cacheKey: string, value: string) => void;
+  readonly onPopupDraftChange?: (cacheKey: string, popup: PlanAnnotationPopup | null, inputValue: string) => void;
+  readonly buildNewAnnotationMeta?: (selectedText: string) => Partial<PlanAnnotation>;
 }
 
 const createUuid = (): string => crypto.randomUUID();
@@ -36,9 +43,23 @@ export function useDesktopPlanAnnotation({
   useOuterContainer = false,
   delaySelectionMs = null,
   popupRightInset = 280,
+  getInitialFootInput,
+  getInitialPopupDraft,
+  onFootInputChange,
+  onPopupDraftChange,
+  buildNewAnnotationMeta,
 }: UseDesktopPlanAnnotationOptions) {
-  const state = usePlanAnnotationState({ cacheKey, createId: createUuid });
+  const state = usePlanAnnotationState({
+    cacheKey,
+    createId: createUuid,
+    getInitialFootInput,
+    getInitialPopupDraft,
+    onFootInputChange,
+    onPopupDraftChange,
+    buildNewAnnotationMeta,
+  });
   const {
+    isKeySynced,
     annotations,
     setAnnotations,
     popup,
@@ -58,10 +79,14 @@ export function useDesktopPlanAnnotation({
   const scrollBodyRef = useRef<HTMLDivElement>(null);
   const outerContainerRef = useRef<HTMLElement>(null);
   const popupInputRef = useRef<HTMLTextAreaElement>(null);
+  /** 仅用户划词选区或点击编辑时聚焦弹窗输入框；恢复旧 popupDraft 时不抢焦点。 */
+  const userOpenedPopupRef = useRef(false);
 
-  // 弹窗出现时自动聚焦输入框，编辑已有批注时光标置尾。
+  // 弹窗由用户交互触发出现时自动聚焦输入框，编辑已有批注时光标置尾。
   useEffect(() => {
     if (!popup) return;
+    if (!userOpenedPopupRef.current) return;
+    userOpenedPopupRef.current = false;
     const timer = setTimeout(() => {
       const el = popupInputRef.current;
       if (!el) return;
@@ -115,8 +140,8 @@ export function useDesktopPlanAnnotation({
     const cRect = container.getBoundingClientRect();
     const results: PlanAnnotationHighlight[] = [];
     for (const ann of annotations) {
-      if (!ann.selectedText) continue;
-      const range = findTextRange(container, ann.selectedText);
+      if (!ann.selectedText || ann.status === 'stale') continue;
+      const range = findTextRange(container, ann.selectedText, ann.contextPrefix, ann.contextSuffix);
       if (!range) continue;
       const clientRects = range.getClientRects();
       const rects: PlanAnnotationHighlight['rects'] = [];
@@ -156,6 +181,7 @@ export function useDesktopPlanAnnotation({
       const panelEl = outerContainerRef.current;
       if (!panelEl) return;
       const panelRect = panelEl.getBoundingClientRect();
+      userOpenedPopupRef.current = true;
       setPopup({
         top: rect.bottom - panelRect.top + 6,
         left: Math.max(8, Math.min(rect.left - panelRect.left, panelRect.width - popupRightInset)),
@@ -163,6 +189,7 @@ export function useDesktopPlanAnnotation({
       });
     } else {
       const cRect = scrollEl.getBoundingClientRect();
+      userOpenedPopupRef.current = true;
       setPopup({
         top: rect.bottom - cRect.top + scrollEl.scrollTop + 6,
         left: Math.max(8, Math.min(rect.left - cRect.left, Math.max(8, cRect.width - popupRightInset))),
@@ -211,6 +238,7 @@ export function useDesktopPlanAnnotation({
           left = 8;
         }
         const maxLeft = (panelWidth ?? panelRect.width) - popupRightInset;
+        userOpenedPopupRef.current = true;
         setPopup({
           top,
           left: Math.min(left, maxLeft),
@@ -218,6 +246,7 @@ export function useDesktopPlanAnnotation({
           editingId: id,
         });
       } else if (hi) {
+        userOpenedPopupRef.current = true;
         setPopup({
           top: hi.iconTop + 24,
           left: Math.max(8, hi.rects[0]?.left ?? 8),
@@ -241,6 +270,7 @@ export function useDesktopPlanAnnotation({
   );
 
   return {
+    isKeySynced,
     annotations,
     setAnnotations,
     popup,

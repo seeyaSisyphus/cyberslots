@@ -442,6 +442,7 @@ export class WebBrowserService {
     const dc = this.downloadHost.counts(g.sessionId);
     return {
       sessionId: g.sessionId,
+      epoch: g.epoch,
       status: tab.status,
       url: tab.url,
       title: tab.title,
@@ -473,6 +474,7 @@ export class WebBrowserService {
   }
 
   private pushState(g: WebGroup): void {
+    if (this.groups.get(g.sessionId) !== g) return;
     const state = this.buildState(g);
     this.send(IPC.webEvent, state);
     // 弹出态：chrome 工具条页订阅同一份状态（地址栏/导航钮/批注钮同步）
@@ -752,8 +754,8 @@ export class WebBrowserService {
     return tab;
   }
 
-  activateTab(sessionId: string, tabId: string): void {
-    activateTabImpl(this.tabLifecycleHost(), sessionId, tabId);
+  activateTab(sessionId: string, tabId: string): ReturnType<typeof activateTabImpl> {
+    return activateTabImpl(this.tabLifecycleHost(), sessionId, tabId);
   }
 
   /** 新建 tab（webTabNew；url 缺省 = 空白 tab 等地址栏输入）。 */
@@ -767,13 +769,13 @@ export class WebBrowserService {
   }
 
   /** 关闭 tab（webTabClose）：关活动 tab 先切相邻；最后一个 = 视图回 off。 */
-  tabClose(sessionId: string, tabId: string): void {
-    tabCloseImpl(this.tabLifecycleHost(), sessionId, tabId);
+  tabClose(sessionId: string, tabId: string): ReturnType<typeof tabCloseImpl> {
+    return tabCloseImpl(this.tabLifecycleHost(), sessionId, tabId);
   }
 
   /** 冻结/解冻 tab（webTabFreeze）：实现在 webTabLifecycle.ts。 */
-  setTabFrozen(sessionId: string, tabId: string, frozen: boolean): void {
-    setTabFrozenImpl(this.tabLifecycleHost(), sessionId, tabId, frozen);
+  setTabFrozen(sessionId: string, tabId: string, frozen: boolean): ReturnType<typeof setTabFrozenImpl> {
+    return setTabFrozenImpl(this.tabLifecycleHost(), sessionId, tabId, frozen);
   }
 
   /** 挂载 tab 的 view 到当前宿主（主窗 dock 或 popup）并重放布局。 */
@@ -840,7 +842,7 @@ export class WebBrowserService {
       handleDidStartNavigation(id, tab, isMainFrame, (ch, payload) => this.send(ch, payload), details.isSameDocument || isInPlace);
     });
     wc.on('did-navigate', () => {
-      handleDidNavigate(id, tab, true, (ch, payload) => this.send(ch, payload));
+      handleDidNavigate(id, tab, true, (ch, payload) => this.send(ch, payload), g.epoch);
       syncNav();
       this.bridge.reapplyTabAgentViewport(g, tab);
       this.bridge.maybeReensureAgentDebugger(g, tab);
@@ -1074,55 +1076,64 @@ export class WebBrowserService {
    * **唯一**允许裸本地路径（`/…`、`C:\…`、`\\host\share\…`）的入口，见
    * `normalizeAddressBarInput`。程序化打开走 `open` → `loadTabUrl` 默认严格档。
    */
-  navigate(sessionId: string, url: string, root = ''): void {
+  navigate(sessionId: string, url: string, root = ''): import('../../shared/webBrowser').WebWriteAck {
     const g = this.groups.get(sessionId);
     if (!g) {
-      if (!url.trim()) return;
-      this.createGroup(sessionId, url, root, true);
+      if (!url.trim()) return { ok: false, sessionId, reason: 'invalid-url' };
+      const createdGroup = this.createGroup(sessionId, url, root, true);
       this.evictLru(sessionId);
-      return;
+      return { ok: true, sessionId, epoch: createdGroup.epoch, tabId: createdGroup.activeTabId };
     }
     const tab = this.activeTab(g);
-    if (tab.dead) return;
+    if (tab.dead) return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
     if (tab.frozen) thawTabForNavigationImpl(this.tabLifecycleHost(), g, tab);
     this.loadTabUrl(g, tab, url, true);
     if (g.popped && (!g.popup || g.popup.isDestroyed() || g.popup.isMinimized() || !g.popup.isVisible() || !g.popup.isFocused())) {
       this.revealPoppedWindow(g);
     }
+    return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
   }
 
-  goBack(sessionId: string): void {
+  goBack(sessionId: string): import('../../shared/webBrowser').WebWriteAck {
     const g = this.groups.get(sessionId);
-    if (!g) return;
+    if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.activeTab(g);
     const nav = tab.view?.webContents.navigationHistory;
     if (nav?.canGoBack()) {
       tab.pendingUrl = undefined;
       nav.goBack();
+      return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
     }
+    return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
   }
 
-  goForward(sessionId: string): void {
+  goForward(sessionId: string): import('../../shared/webBrowser').WebWriteAck {
     const g = this.groups.get(sessionId);
-    if (!g) return;
+    if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.activeTab(g);
     const nav = tab.view?.webContents.navigationHistory;
     if (nav?.canGoForward()) {
       tab.pendingUrl = undefined;
       nav.goForward();
+      return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
     }
+    return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
   }
 
-  reload(sessionId: string, hard: boolean): void {
+  reload(sessionId: string, hard: boolean): import('../../shared/webBrowser').WebWriteAck {
     const g = this.groups.get(sessionId);
-    if (!g) return;
+    if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.activeTab(g);
-    if (tab.dead) { this.recreateTab(g, tab); return; }
-    if (tab.frozen) { this.activateTab(sessionId, tab.id); return; }
+    if (tab.dead) {
+      this.recreateTab(g, tab);
+      return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
+    }
+    if (tab.frozen) return this.activateTab(sessionId, tab.id);
     const wc = tab.view?.webContents;
-    if (!wc) return;
+    if (!wc) return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
     if (hard) void wc.session.clearCache().finally(() => wc.reloadIgnoringCache());
     else wc.reload();
+    return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
   }
 
   close(sessionId: string): void {
@@ -2081,7 +2092,7 @@ export class WebBrowserService {
       : this.bridge.agentStorageSnapshot(sessionId, tabId, values, keys, prefix);
   }
   ownsWebContents(webContentsId: number): boolean { return this.bridge.ownsWebContents(webContentsId); }
-  debugClear(sessionId: string): void { this.bridge.debugClear(sessionId); }
+  debugClear(sessionId: string): ReturnType<WebAgentBridgeHost['debugClear']> { return this.bridge.debugClear(sessionId); }
   debugDrawerToggle(sessionId: string): void { this.bridge.debugDrawerToggle(sessionId); }
 
   // ---------- 下载（委托 WebDownloadHost） ----------

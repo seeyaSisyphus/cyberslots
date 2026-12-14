@@ -105,7 +105,7 @@ import type {
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebTabOpenResult, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebDebugEvent, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebTabOpenResult, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent, WebWriteAck } from './webBrowser';
 export const IPC = {
   // renderer → main (invoke/handle)
   sessionCreate: 'session:create',
@@ -2456,19 +2456,19 @@ export interface CyberSlotsApi {
   webOpen(sessionId: string, url?: string): Promise<WebTabOpenResult | void>;
   /** 销毁会话视图（render 进程立即释放）。 */
   webClose(sessionId: string): Promise<void>;
-  webNavigate(sessionId: string, url: string): Promise<void>;
+  webNavigate(sessionId: string, url: string): Promise<WebWriteAck | void>;
   /** 新建 tab 并激活（url 缺省 = 空白 tab 等地址栏输入；受 tabLimit 上限约束）。 */
   webTabNew(sessionId: string, url?: string): Promise<WebTabOpenResult | void>;
   /** 关闭指定 tab（关活动 tab 先切相邻；最后一个 = 视图回 off）。 */
-  webTabClose(sessionId: string, tabId: string): Promise<void>;
+  webTabClose(sessionId: string, tabId: string): Promise<WebWriteAck | void>;
   /** 激活 tab（冻结 tab 惰性重建 view 并加载记录 URL）。 */
-  webTabActivate(sessionId: string, tabId: string): Promise<void>;
+  webTabActivate(sessionId: string, tabId: string): Promise<WebWriteAck | void>;
   /** 冻结/解冻 tab（冻结 = 销毁 view 保留条目记 url/title；解冻 = 激活重建）。 */
-  webTabFreeze(sessionId: string, tabId: string, frozen: boolean): Promise<void>;
-  webGoBack(sessionId: string): Promise<void>;
-  webGoForward(sessionId: string): Promise<void>;
+  webTabFreeze(sessionId: string, tabId: string, frozen: boolean): Promise<WebWriteAck | void>;
+  webGoBack(sessionId: string): Promise<WebWriteAck | void>;
+  webGoForward(sessionId: string): Promise<WebWriteAck | void>;
   /** hard = reloadIgnoringCache（Service Worker 陈旧缓存的解药）。 */
-  webReload(sessionId: string, hard?: boolean): Promise<void>;
+  webReload(sessionId: string, hard?: boolean): Promise<WebWriteAck | void>;
   /** 布局同步通道：占位 div 的 rect（DIP，主窗客户区坐标系）；null = 隐藏（overlay 打开/切会话）。 */
   webSetBounds(sessionId: string, rect: { x: number; y: number; width: number; height: number } | null): Promise<void>;
   webGetState(sessionId: string): Promise<WebViewState>;
@@ -2568,7 +2568,7 @@ export interface CyberSlotsApi {
   /** 调试增量推送开关（开 = 新增条目 300ms 节流推 webDebugEvent；preserve 见 F12 preserve log）。 */
   webDebugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void>;
   /** 清空当前活动 tab 的 console/network 缓冲（F12 清空按钮；不影响其他 tab）。 */
-  webDebugClear(sessionId: string): Promise<void>;
+  webDebugClear(sessionId: string): Promise<WebWriteAck | void>;
   /** 弹出窗工具条：请求主窗开/关调试抽屉。 */
   webDebugDrawerToggle(sessionId: string): Promise<void>;
   /** 弹出窗工具条：请求主窗发送一键反馈报错。 */
@@ -2601,7 +2601,7 @@ export interface CyberSlotsApi {
   /** 订阅网页权限确认请求（统一自绘闸；null = 主进程已了结，渲染层收弹窗）。 */
   onWebPermissionAsk(listener: (ask: WebPermissionAsk | null) => void): () => void;
   /** 订阅调试数据增量推送（debugWatch 开启期间；network 按 id 合并）。 */
-  onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[]; reset?: boolean }) => void): () => void;
+  onWebDebugEvent(listener: (e: WebDebugEvent) => void): () => void;
   /** 订阅视图状态推送（main → renderer，按 sessionId 分桶全量）。 */
   onWebEvent(listener: (state: WebViewState) => void): () => void;
   /** 订阅内置浏览器弹出窗主题同步（main → popup chrome 页）。 */

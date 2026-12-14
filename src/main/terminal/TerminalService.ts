@@ -23,6 +23,7 @@ import { resolveShellProfile } from '../platform/shellProfile';
  *  renderer 重挂载（HMR / 切会话 / 刷新）时 xterm 缓冲清零，而后端 PTY 保活，
  *  新 xterm 只能靠回放重建滚动历史；容量对齐前端 scrollback=50000 行典型体量。 */
 const REPLAY_CAP = 4_000_000;
+const MAX_EXITED_REPLAYS = 64;
 
 interface TermSession {
   proc: IPty;
@@ -37,6 +38,8 @@ interface TermSession {
 /** 每个会话一个常驻 PTY 的后端服务（shell 策略见 `platform/shellProfile`）。 */
 export class TerminalService {
   private readonly sessions = new Map<string, TermSession>();
+  /** 进程自然退出后按 id 保留带退出摘要的最近输出（同 cwd 重建时接续显示历史；dispose/切 cwd/超上限清理）。 */
+  private readonly exitedReplays = new Map<string, { cwd: string; replay: string }>();
   private target: WebContents | undefined;
   /** 远程终端 tap（RemoteService 注入）：所有 PTY 输出原样旁路一份，
    *  由订阅方按 key 前缀过滤（桌面 tab = uuid，远程 = remote:<sessionId>）。 */
@@ -60,6 +63,8 @@ export class TerminalService {
       return existing.replay;
     }
     if (existing) this.dispose(id);
+    const prevExited = this.exitedReplays.get(id);
+    const initialReplay = prevExited && prevExited.cwd === cwd ? prevExited.replay : '';
 
     const shell = resolveShellProfile();
     let proc: IPty;
@@ -78,6 +83,7 @@ export class TerminalService {
       log.error('terminal', 'pty spawn failed', { id, cwd, command: shell.command }, err);
       throw err;
     }
+    this.exitedReplays.delete(id);
 
     proc.onData((d) => {
       const s = this.sessions.get(id);
@@ -85,17 +91,29 @@ export class TerminalService {
       this.emit(id, d);
     });
     proc.onExit(({ exitCode }) => {
-      this.emit(id, `\r\n\x1b[90m[shell exited: ${exitCode}]\x1b[0m\r\n`);
+      const banner = `\r\n\x1b[90m[shell exited: ${exitCode}]\x1b[0m\r\n`;
+      const s = this.sessions.get(id);
+      if (s?.proc === proc) {
+        const finalReplay = (s.replay + banner).slice(-REPLAY_CAP);
+        this.sessions.delete(id);
+        this.exitedReplays.delete(id);
+        this.exitedReplays.set(id, { cwd: s.cwd, replay: finalReplay });
+        while (this.exitedReplays.size > MAX_EXITED_REPLAYS) {
+          const oldest = this.exitedReplays.keys().next().value;
+          if (oldest === undefined) break;
+          this.exitedReplays.delete(oldest);
+        }
+      }
+      this.emit(id, banner);
       log.info('terminal', 'shell exited', { id, exitCode });
-      if (this.sessions.get(id)?.proc === proc) this.sessions.delete(id);
     });
 
-    this.sessions.set(id, { proc, cwd, replay: '', ...(owner ? { owner } : {}) });
+    this.sessions.set(id, { proc, cwd, replay: initialReplay, ...(owner ? { owner } : {}) });
     if (proc.pid) {
       void isolateLinuxChildProcess({ pid: proc.pid, kind: 'terminal', tag: 'terminal' });
     }
     log.info('terminal', 'shell created', { id, cwd, command: shell.command });
-    return '';
+    return initialReplay;
   }
 
   /** PTY 是否存活（attach 校验/对账用）。 */
@@ -139,6 +157,7 @@ export class TerminalService {
   }
 
   dispose(id: string): void {
+    this.exitedReplays.delete(id);
     const s = this.sessions.get(id);
     if (!s) return;
     this.sessions.delete(id);
@@ -153,7 +172,8 @@ export class TerminalService {
    *  返回被回收的 key 列表（日志摘要用）。 */
   disposeWhere(pred: (id: string) => boolean): string[] {
     const removed: string[] = [];
-    for (const id of [...this.sessions.keys()]) {
+    const seen = new Set<string>([...this.sessions.keys(), ...this.exitedReplays.keys()]);
+    for (const id of seen) {
       if (!pred(id)) continue;
       this.dispose(id);
       removed.push(id);
@@ -163,6 +183,7 @@ export class TerminalService {
 
   disposeAll(): void {
     for (const id of [...this.sessions.keys()]) this.dispose(id);
+    this.exitedReplays.clear();
   }
 
   private emit(id: string, data: string): void {

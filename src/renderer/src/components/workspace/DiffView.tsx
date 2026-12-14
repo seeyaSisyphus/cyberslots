@@ -19,8 +19,8 @@
  * tab + 打开预览，WorkspacePanel 消费信号后自动关掉本 diff）。
  */
 
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { AlignJustify, ArrowLeft, ChevronRight, Columns2, FileCode, MessageSquarePlus, MoreHorizontal, RotateCcw, Rows2, Send, Trash2, X } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlignJustify, ChevronRight, Columns2, FileCode, MessageSquarePlus, MoreHorizontal, PanelLeftOpen, RotateCcw, Rows2, Send, Trash2, X } from 'lucide-react';
 
 import type { SessionChangeDiff } from '@shared/ipc';
 import type { ChangeGitState } from '@shared/changesVisibility';
@@ -29,6 +29,19 @@ import { buildDiffCommentsPrompt, unsentDiffComments } from '@shared/diffComment
 import { BrandHero, BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
+import {
+  computeContentSignature,
+  ensureSessionCoordination,
+  getCachedDiffData,
+  getOrCreateDiffViewMemory,
+  isSessionMemoryDeleted,
+  panelPathKey,
+  peekDiffViewMemory,
+  setCachedDiffData,
+  useRightPanelMemoryStore,
+  type DiffCommentDraftMemory,
+} from '../../store/rightPanelMemoryStore';
+import { useScrollPositionRestore } from '../../hooks/useScrollPositionRestore';
 import { requestFilePreviewWithFeedback } from '../../linkActions';
 import { useT } from '../../i18n';
 import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from '@shared/diffRows';
@@ -38,6 +51,7 @@ import { Tip } from '../Tip';
 import PopoverSurface from '../PopoverSurface';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
+import { formatShortcutText } from '../../shortcuts';
 import { useCompactHeader } from './panelPaneWidths';
 
 
@@ -53,15 +67,48 @@ const PANE_GUTTER_CLASS = 'ml-[72px]';
 /** 两栏模式单侧滚动容器（纵向滚动器 + 横向独立滚动，gutter sticky 固定）。 */
 const PANE_SCROLL_CLASS = 'min-h-0 min-w-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5';
 
+/** 当内容发生变化时，按锚点文本尝试重锚定未发送的行级批注草稿，找不到则温和退回文件级草稿（line=0）保不丢。 */
+function reanchorCommentDraft(draft: DiffCommentDraftMemory, newRows: Row[]): DiffCommentDraftMemory {
+  if (draft.line === undefined || draft.line === 0) return { ...draft, line: 0 };
+  const exactSame = newRows.find(
+    (r) => r.newN === draft.line && (!draft.anchorText || r.text === draft.anchorText),
+  );
+  if (exactSame) return { ...draft, line: exactSame.newN };
+  if (draft.anchorText) {
+    const candidates = newRows.filter((r) => r.newN !== undefined && r.text === draft.anchorText);
+    if (candidates.length > 0) {
+      let best = candidates[0]!;
+      let bestDist = Math.abs((best.newN ?? 0) - draft.line);
+      for (let i = 1; i < candidates.length; i++) {
+        const cand = candidates[i]!;
+        const dist = Math.abs((cand.newN ?? 0) - draft.line);
+        if (dist < bestDist) {
+          best = cand;
+          bestDist = dist;
+        }
+      }
+      return { ...draft, line: best.newN };
+    }
+  }
+  if (newRows.some((r) => r.newN === draft.line)) return { ...draft };
+  return {
+    ...draft,
+    staleLineFallback: draft.staleLineFallback ?? draft.line,
+    line: 0,
+  };
+}
+
 export default function DiffView({
   sessionId,
   path,
   nonce,
+  hidden = false,
   canRevert = true,
   gitState,
   root,
   showRootName,
   showListToggle = false,
+  listCollapsed = false,
   onShowList,
   onClose,
   onRevert,
@@ -69,6 +116,8 @@ export default function DiffView({
   sessionId: string;
   path: string;
   nonce: number;
+  /** 所在面板隐藏（切 tab 或折叠预览）时冻结滚动监听并关闭弹层。 */
+  hidden?: boolean;
   /** 已接受或已提交文件只读查看 diff，隐藏回退按钮。 */
   canRevert?: boolean;
   /** 相对真实 Git HEAD 的提交态（头部展示状态徽标与语义提示）。 */
@@ -77,17 +126,27 @@ export default function DiffView({
   root: string;
   /** 多根 workspace：目录前缀补 root 名。 */
   showRootName?: boolean;
-  /** 窄态单栏模式下展示「显示变更列表」入口。 */
+  /** 主动收起变更列表或窄态单栏模式下展示「展开/显示变更列表」入口。 */
   showListToggle?: boolean;
+  /** true = 宽屏主动收起态（Tooltip 带 Ctrl+B）；false = 窄态单栏。 */
+  listCollapsed?: boolean;
   onShowList?: () => void;
   onClose: () => void;
   onRevert: () => void;
 }): JSX.Element {
   const t = useT();
+  const wsSignalRev = useRightPanelMemoryStore((s) => s.workspaceSignalRev[sessionId] ?? 0);
+  void wsSignalRev;
   const { ref: headerRef, compact } = useCompactHeader<HTMLDivElement>();
-  const [data, setData] = useState<SessionChangeDiff | null>(null);
-  // 展开的 gap 段（按段下标记）；数据重取后重置回折叠态。
-  const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
+  const pathOpts = useMemo(() => ({ root, sessionId }), [root, sessionId]);
+  const diffKey = panelPathKey(path, pathOpts);
+  const [data, setData] = useState<SessionChangeDiff | null>(
+    () => getCachedDiffData<SessionChangeDiff>(sessionId, path, { root, sessionId }) ?? null,
+  );
+  // 展开的 gap 段（按段下标记）；同内容重启/切回从内存恢复，内容真正变化时重置回折叠态。
+  const [expanded, setExpanded] = useState<ReadonlySet<number>>(
+    () => new Set(peekDiffViewMemory(sessionId, path, { root, sessionId })?.expandedGaps ?? []),
+  );
   const bodyRef = useRef<HTMLDivElement | null>(null);
   // 视图布局（单栏 / 左右两栏 / 上下两栏）：纯前端展示偏好，跨会话、跨文件记忆。
   const [layout, setLayout] = useState<DiffLayout>(() => readUiPreference('diffLayout'));
@@ -98,28 +157,70 @@ export default function DiffView({
   const allComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_DIFF_COMMENTS);
   const fileComments = allComments.filter((c) => c.path === path);
   const unsent = unsentDiffComments(fileComments).sort((a, b) => a.line - b.line || a.createdAt - b.createdAt);
-  const [commentLine, setCommentLine] = useState<number | null>(null);
-  const [commentDraft, setCommentDraft] = useState('');
+  const [commentLine, setCommentLine] = useState<number | null>(
+    () => peekDiffViewMemory(sessionId, path, { root, sessionId })?.commentDraft?.line ?? null,
+  );
+  const [commentDraft, setCommentDraft] = useState<string>(
+    () => peekDiffViewMemory(sessionId, path, { root, sessionId })?.commentDraft?.draft ?? '',
+  );
+  const [commentFocusNonce, setCommentFocusNonce] = useState(0);
   const [sendingComments, setSendingComments] = useState(false);
 
-  // 切文件/重新打开后复位行内 composer。
-  useEffect(() => {
-    setCommentLine(null);
-    setCommentDraft('');
-  }, [path]);
+  // 切换会话/文件时立即从 Tier A/B 回填保活状态（不因重挂而闪烁或清掉未发批注草稿）。
+  const mountedDiffIdRef = useRef<string>(`${sessionId}\0${diffKey}`);
+  useLayoutEffect(() => {
+    const nextId = `${sessionId}\0${diffKey}`;
+    if (mountedDiffIdRef.current === nextId) return;
+    mountedDiffIdRef.current = nextId;
+    const mem = peekDiffViewMemory(sessionId, path, pathOpts);
+    const cached = getCachedDiffData<SessionChangeDiff>(sessionId, path, pathOpts) ?? null;
+    setData(cached);
+    setExpanded(new Set(mem?.expandedGaps ?? []));
+    setCommentLine(mem?.commentDraft?.line ?? null);
+    setCommentDraft(mem?.commentDraft?.draft ?? '');
+    setCommentFocusNonce(0);
+  }, [sessionId, diffKey, path, pathOpts]);
 
   useEffect(() => {
     let alive = true;
+    const coord = ensureSessionCoordination(sessionId);
+    const gen = coord ? ++coord.diffFetchGen : 0;
     void window.cyberslots.sessionChangesDiff(sessionId, path).then((d) => {
-      if (alive) {
-        setData(d);
-        setExpanded(new Set());
+      if (isSessionMemoryDeleted(sessionId)) return;
+      if (coord && coord.diffFetchGen !== gen) return;
+      setCachedDiffData(sessionId, path, d, pathOpts);
+      const nextSig = d ? computeContentSignature(`${d.before ?? ''}\n\0${d.after ?? ''}`) : null;
+      const mem = getOrCreateDiffViewMemory(sessionId, path, pathOpts);
+      let nextExpanded: ReadonlySet<number> = new Set();
+      let nextDraft: DiffCommentDraftMemory | null = mem?.commentDraft ?? null;
+      if (mem) {
+        const prevSig = mem.contentSignature;
+        const contentChanged = prevSig !== null && prevSig !== nextSig;
+        mem.contentSignature = nextSig;
+        if (contentChanged) {
+          mem.expandedGaps = [];
+          mem.expanded = false;
+          mem.scrollByLayout = {};
+          if (mem.commentDraft && d) {
+            nextDraft = reanchorCommentDraft(mem.commentDraft, buildRows(d.before, d.after));
+            mem.commentDraft = nextDraft;
+          }
+        } else {
+          nextExpanded = new Set(mem.expandedGaps ?? []);
+        }
+      }
+      if (!alive) return;
+      setData(d);
+      setExpanded(nextExpanded);
+      if (nextDraft) {
+        setCommentLine(nextDraft.line ?? null);
+        setCommentDraft(nextDraft.draft);
       }
     });
     return () => {
       alive = false;
     };
-  }, [sessionId, path, nonce]);
+  }, [sessionId, path, nonce, pathOpts]);
 
   const name = path.split(/[\\/]/).pop() ?? path;
   // LCS 与折叠分别是 O(n·m) / O(n)：memo 掉，避免写批注等高频重渲染时重算。
@@ -141,12 +242,48 @@ export default function DiffView({
   const orphanComments = fileComments.filter((c) => c.line === 0 || !presentLines.has(c.line));
   const sentCount = fileComments.length - unsent.length;
 
+  const openCommentComposer = (line: number, anchorText?: string): void => {
+    setCommentLine(line);
+    setCommentDraft('');
+    setCommentFocusNonce((n) => n + 1);
+    const mem = getOrCreateDiffViewMemory(sessionId, path, pathOpts);
+    if (mem) {
+      mem.commentDraft = {
+        line,
+        draft: '',
+        ...(anchorText !== undefined ? { anchorText } : {}),
+      };
+    }
+  };
+
+  const updateCommentDraft = (next: string): void => {
+    setCommentDraft(next);
+    const mem = getOrCreateDiffViewMemory(sessionId, path, pathOpts);
+    if (!mem || commentLine === null) return;
+    mem.commentDraft = {
+      ...(mem.commentDraft ?? {}),
+      line: commentLine,
+      draft: next,
+    };
+  };
+
+  const cancelCommentComposer = (): void => {
+    setCommentLine(null);
+    setCommentDraft('');
+    setCommentFocusNonce(0);
+    const mem = peekDiffViewMemory(sessionId, path, pathOpts);
+    if (mem) mem.commentDraft = null;
+  };
+
   const submitComment = (line: number): void => {
     const body = commentDraft.trim();
     if (!body) return;
     useChatStore.getState().addDiffComment(sessionId, path, line, body);
     setCommentDraft('');
     setCommentLine(null);
+    setCommentFocusNonce(0);
+    const mem = peekDiffViewMemory(sessionId, path, pathOpts);
+    if (mem) mem.commentDraft = null;
   };
 
   /** 一键发回 agent：统一走异步 deliverOrQueuePrompt，等待权威受理后才标 sent（失败保留 unsent 供重试）。 */
@@ -171,16 +308,17 @@ export default function DiffView({
     const lineComments = anchor === undefined ? [] : commentsForLine(anchor);
     return (
       <Fragment key={`${anchor ?? 'd'}-${ri}`}>
-        <DiffRow row={r} hasComments={lineComments.length > 0} addCommentTitle={t('diffCommentAdd')} onAddComment={anchor === undefined ? undefined : () => { setCommentLine(anchor); setCommentDraft(''); }} />
+        <DiffRow row={r} hasComments={lineComments.length > 0} addCommentTitle={t('diffCommentAdd')} onAddComment={anchor === undefined ? undefined : () => openCommentComposer(anchor, r.text)} />
         {lineComments.map((c) => (
           <CommentCard key={c.id} comment={c} onDelete={() => useChatStore.getState().deleteDiffComment(sessionId, c.id)} />
         ))}
         {commentLine === anchor && (
           <CommentComposer
             value={commentDraft}
-            onChange={setCommentDraft}
-            onCancel={() => setCommentLine(null)}
+            onChange={updateCommentDraft}
+            onCancel={cancelCommentComposer}
             onSubmit={() => submitComment(anchor!)}
+            focusNonce={commentFocusNonce}
           />
         )}
       </Fragment>
@@ -203,11 +341,12 @@ export default function DiffView({
       {commentLine === anchor && (
         <CommentComposer
           value={commentDraft}
-          onChange={setCommentDraft}
-          onCancel={() => setCommentLine(null)}
+          onChange={updateCommentDraft}
+          onCancel={cancelCommentComposer}
           onSubmit={() => submitComment(anchor)}
           indentClass={PANE_GUTTER_CLASS}
           decorative={decorative}
+          focusNonce={decorative ? 0 : commentFocusNonce}
         />
       )}
     </>
@@ -229,7 +368,7 @@ export default function DiffView({
             side={side}
             hasComments={lineComments.length > 0}
             addCommentTitle={t('diffCommentAdd')}
-            onAddComment={anchor === undefined ? undefined : () => { setCommentLine(anchor); setCommentDraft(''); }}
+            onAddComment={anchor === undefined ? undefined : () => openCommentComposer(anchor, r.text)}
           />
           {anchor !== undefined && (lineComments.length > 0 || commentLine === anchor) && (
             <div className={decorative ? 'invisible' : undefined} aria-hidden={decorative || undefined}>
@@ -288,39 +427,100 @@ export default function DiffView({
     </div>
   );
 
-  // 打开（或重取、切换布局）后滚动定位到第一个改动块；展开/收起 gap 不触发（data 未变）。
+  const dataSig = data ? computeContentSignature(`${data.before ?? ''}\n\0${data.after ?? ''}`) : '';
+  const scrollMem = peekDiffViewMemory(sessionId, path, pathOpts)?.scrollByLayout[layout];
+  const scrollRestoreKey = `${sessionId}\0${diffKey}\0${layout}\0${dataSig}`;
+
+  const savePaneScroll = useCallback(
+    (targetLayout: DiffLayout, pane: 'body' | 'before' | 'after', pos: { top: number; left: number }) => {
+      const mem = getOrCreateDiffViewMemory(sessionId, path, pathOpts);
+      if (!mem) return;
+      mem.scrollByLayout[targetLayout] = {
+        ...mem.scrollByLayout[targetLayout],
+        [pane]: { top: pos.top, left: pos.left },
+      };
+    },
+    [sessionId, path, pathOpts],
+  );
+
+  const inlineScroll = useScrollPositionRestore({
+    enabled: !hidden && !!data && layout === 'inline',
+    restoreKey: scrollRestoreKey,
+    scrollRef: bodyRef,
+    savedPosition: scrollMem?.body ?? null,
+    defaultPosition: null,
+    onSave: (pos) => savePaneScroll('inline', 'body', pos),
+  });
+
+  const beforeScroll = useScrollPositionRestore({
+    enabled: !hidden && !!data && layout !== 'inline',
+    restoreKey: scrollRestoreKey,
+    scrollRef: paneBeforeRef,
+    savedPosition:
+      scrollMem?.before ?? (scrollMem?.after ? { top: scrollMem.after.top, left: 0 } : null),
+    defaultPosition: null,
+    onSave: (pos) => savePaneScroll(layout, 'before', pos),
+  });
+
+  const afterScroll = useScrollPositionRestore({
+    enabled: !hidden && !!data && layout !== 'inline',
+    restoreKey: scrollRestoreKey,
+    scrollRef: paneAfterRef,
+    savedPosition:
+      scrollMem?.after ?? (scrollMem?.before ? { top: scrollMem.before.top, left: 0 } : null),
+    defaultPosition: null,
+    onSave: (pos) => savePaneScroll(layout, 'after', pos),
+  });
+
+  // 打开（或重取、切换布局）后仅在当前布局无已保存滚动记忆时定位到第一个改动块；展开/收起 gap 不触发。
   useEffect(() => {
-    if (!data) return;
+    if (!data || hidden) return;
+    const saved = peekDiffViewMemory(sessionId, path, pathOpts)?.scrollByLayout[layout];
+    const hasSaved = layout === 'inline' ? !!saved?.body : !!(saved?.before || saved?.after);
+    if (hasSaved) return;
     const panes = layout === 'inline' ? [bodyRef.current] : [paneBeforeRef.current, paneAfterRef.current];
     for (const pane of panes) pane?.querySelector('[data-first-hunk]')?.scrollIntoView({ block: 'nearest' });
-  }, [data, layout]);
+  }, [data, layout, hidden, sessionId, path, pathOpts]);
 
   // 两栏模式：两侧纵向滚动同步（VS Code 同款；横向滚动各自独立，方便同一行里
   // 对比两种缩进）。对齐行模型保证两侧等高，scrollTop 直接对拷即可；值相等就
   // 跳过，于是对拷触发的 scroll 事件不会来回反弹。
   useEffect(() => {
-    if (layout === 'inline') return;
+    if (layout === 'inline' || hidden) return;
     const before = paneBeforeRef.current;
     const after = paneAfterRef.current;
     if (!before || !after) return;
-    const link = (src: HTMLDivElement, dst: HTMLDivElement) => (): void => {
-      if (dst.scrollTop !== src.scrollTop) dst.scrollTop = src.scrollTop;
+    const link = (
+      src: HTMLDivElement,
+      dst: HTMLDivElement,
+      srcApi: typeof beforeScroll,
+      dstApi: typeof afterScroll,
+    ) => (): void => {
+      if (dst.scrollTop !== src.scrollTop) {
+        if (!srcApi.controller.isActive()) dstApi.preempt();
+        dst.scrollTop = src.scrollTop;
+      }
     };
-    const onBefore = link(before, after);
-    const onAfter = link(after, before);
+    const onBefore = link(before, after, beforeScroll, afterScroll);
+    const onAfter = link(after, before, afterScroll, beforeScroll);
     before.addEventListener('scroll', onBefore, { passive: true });
     after.addEventListener('scroll', onAfter, { passive: true });
     return () => {
       before.removeEventListener('scroll', onBefore);
       after.removeEventListener('scroll', onAfter);
     };
-  }, [layout, data]);
+  }, [layout, data, hidden, beforeScroll, afterScroll]);
 
   const toggleGap = (idx: number): void =>
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(idx)) next.delete(idx);
       else next.add(idx);
+      const mem = getOrCreateDiffViewMemory(sessionId, path, pathOpts);
+      if (mem) {
+        mem.expandedGaps = [...next];
+        mem.expanded = next.size > 0;
+      }
       return next;
     });
 
@@ -336,15 +536,15 @@ export default function DiffView({
     <div className="flex min-h-0 flex-1 flex-col">
       <div ref={headerRef} data-diff-header="" className="flex min-w-0 shrink-0 items-center gap-2 overflow-clip border-b border-line px-3 py-2">
         {showListToggle && onShowList && (
-          <Tip content={t('wsShowChangesList')}>
+          <Tip content={listCollapsed ? formatShortcutText(t('wsExpandChangesList')) : t('wsShowChangesList')}>
             <button
               type="button"
               data-action="diff-show-list"
               aria-label={t('wsShowChangesList')}
               onClick={onShowList}
-              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              className="shrink-0 rounded-md p-1 text-ink-soft transition hover:bg-bg-active hover:text-ink"
             >
-              <ArrowLeft size={13} />
+              <PanelLeftOpen size={14} />
             </button>
           </Tip>
         )}
@@ -355,6 +555,7 @@ export default function DiffView({
         {compact ? (
           <>
             <DiffMoreMenu
+              hidden={hidden}
               gitState={gitState}
               adds={adds}
               dels={dels}
@@ -365,7 +566,7 @@ export default function DiffView({
               sentCount={sentCount}
               sendingComments={sendingComments}
               onChooseLayout={chooseLayout}
-              onAddFileComment={() => { setCommentLine(0); setCommentDraft(''); }}
+              onAddFileComment={() => openCommentComposer(0)}
               onSendComments={() => void sendComments()}
               onClearSent={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
               onOpenFullFile={() => void requestFilePreviewWithFeedback(sessionId, path)}
@@ -436,7 +637,7 @@ export default function DiffView({
             {/* 文件级批注（line=0）：对整份改动写总评 */}
             <Tip content={t('diffCommentAddFile')}>
               <button
-                onClick={() => { setCommentLine(0); setCommentDraft(''); }}
+                onClick={() => openCommentComposer(0)}
                 className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
               >
                 <MessageSquarePlus size={13} />
@@ -502,7 +703,7 @@ export default function DiffView({
         </div>
       )}
       {layout === 'inline' ? (
-        <div ref={bodyRef} className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5">
+        <div ref={bodyRef} onScroll={() => inlineScroll.onScroll()} className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5">
           {segments === null ? loadingBlock : (
             <>
               {/* 文件级批注 + 锚定行已消失的批注（不丢数据） */}
@@ -520,10 +721,11 @@ export default function DiffView({
                   {commentLine === 0 && (
                     <CommentComposer
                       value={commentDraft}
-                      onChange={setCommentDraft}
-                      onCancel={() => setCommentLine(null)}
+                      onChange={updateCommentDraft}
+                      onCancel={cancelCommentComposer}
                       onSubmit={() => submitComment(0)}
                       indentClass={INLINE_GUTTER_CLASS}
+                      focusNonce={commentFocusNonce}
                     />
                   )}
                 </div>
@@ -557,10 +759,10 @@ export default function DiffView({
         <div className={`flex min-h-0 flex-1 ${layout === 'side' ? 'flex-row' : 'flex-col'}`}>
           {paneSegments === null ? loadingBlock : (
             <>
-              <div ref={paneBeforeRef} className={PANE_SCROLL_CLASS} data-diff-pane="before">{renderPaneBody('before')}</div>
+              <div ref={paneBeforeRef} onScroll={() => beforeScroll.onScroll()} className={PANE_SCROLL_CLASS} data-diff-pane="before">{renderPaneBody('before')}</div>
               {/* 中缝：左右模式竖线 / 上下模式横线 */}
               <div className={layout === 'side' ? 'w-px shrink-0 bg-line' : 'h-px shrink-0 bg-line'} />
-              <div ref={paneAfterRef} className={PANE_SCROLL_CLASS} data-diff-pane="after">{renderPaneBody('after')}</div>
+              <div ref={paneAfterRef} onScroll={() => afterScroll.onScroll()} className={PANE_SCROLL_CLASS} data-diff-pane="after">{renderPaneBody('after')}</div>
             </>
           )}
         </div>
@@ -570,6 +772,7 @@ export default function DiffView({
 }
 
 function DiffMoreMenu({
+  hidden,
   gitState,
   adds,
   dels,
@@ -586,6 +789,7 @@ function DiffMoreMenu({
   onOpenFullFile,
   onRevert,
 }: {
+  hidden: boolean;
   gitState?: ChangeGitState;
   adds: number;
   dels: number;
@@ -607,6 +811,9 @@ function DiffMoreMenu({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
   useEscClose(open, () => setOpen(false));
+  useEffect(() => {
+    if (hidden) setOpen(false);
+  }, [hidden]);
   const close = (): void => setOpen(false);
   const run = (fn: () => void) => () => {
     close();
@@ -865,6 +1072,7 @@ function CommentComposer({
   onSubmit,
   indentClass = INLINE_GUTTER_CLASS,
   decorative = false,
+  focusNonce = 0,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -873,12 +1081,21 @@ function CommentComposer({
   indentClass?: string;
   /** 改前侧的等高占位副本：不可见、不抢焦点（真实输入框只在改后侧）。 */
   decorative?: boolean;
+  /** 仅用户主动打开输入框时递增聚焦；恢复草稿保持 0 不抢焦点。 */
+  focusNonce?: number;
 }): JSX.Element {
   const t = useT();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!decorative && focusNonce > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [decorative, focusNonce]);
   return (
     <div className={`mb-1 ${indentClass} rounded-md border border-line bg-bg-panel p-1.5 font-sans`}>
       <textarea
-        autoFocus={!decorative}
+        ref={textareaRef}
+        tabIndex={decorative ? -1 : undefined}
         value={value}
         placeholder={t('diffCommentPlaceholder')}
         onChange={(e) => onChange(e.target.value)}

@@ -168,7 +168,7 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
       await Promise.resolve();
     });
 
-    const diffAside = host.querySelector('aside')!;
+    const diffAside = host.querySelector('[data-workspace-pane="diff"]')!;
     expect(diffAside.textContent).toContain(translate('wsCommittedFile'));
     // DiffView 内无 RotateCcw 回退图标
     expect(diffAside.querySelector('.lucide-rotate-ccw')).toBeNull();
@@ -178,7 +178,7 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
       mkEntry('a.ts', { adds: 8, dels: 3, gitState: 'uncommitted' }),
       mkEntry('b.ts', { adds: 2, dels: 0, gitState: 'committed' }),
     ]);
-    const diffAsideAfterReset = host.querySelector('aside')!;
+    const diffAsideAfterReset = host.querySelector('[data-workspace-pane="diff"]')!;
     expect(diffAsideAfterReset.querySelector('.lucide-rotate-ccw')).not.toBeNull();
   });
 
@@ -194,7 +194,7 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
       await Promise.resolve();
     });
 
-    const diffAside = host.querySelector('aside')!;
+    const diffAside = host.querySelector('[data-workspace-pane="diff"]')!;
     expect(diffAside.textContent).toContain(translate('changesPartialChip'));
     expect(diffAside.textContent).toContain(translate('changesPartialTip'));
     expect(diffAside.querySelector('.lucide-rotate-ccw')).not.toBeNull();
@@ -263,7 +263,7 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
     await act(async () => {
       await Promise.resolve();
     });
-    const diffAside = host.querySelector('aside')!;
+    const diffAside = host.querySelector('[data-workspace-pane="diff"]')!;
     expect(diffAside.textContent).toContain(translate('changesIgnoredChip'));
     expect(diffAside.textContent).toContain(translate('changesIgnoredTip'));
     expect(diffAside.querySelector('.lucide-rotate-ccw')).not.toBeNull();

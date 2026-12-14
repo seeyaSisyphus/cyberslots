@@ -14,6 +14,7 @@ import type { SettingsWritePatch } from '@shared/remote';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { FoldProfile } from '@shared/transcriptFold';
+import type { CanonicalPathOptions } from './rightPanelMemoryStore';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -626,6 +627,7 @@ export interface ChatState {
   requestSearchFocus(): void;
   /** 更新某会话 WorkspacePanel 的视图状态（只写补丁，保留未提及字段）。 */
   setWorkspaceView(sessionId: string, patch: Partial<WorkspacePanelView>): void;
+  toggleWorkspaceListCollapsed(sessionId: string, tab: 'files' | 'changes'): void;
   /** 保存/清除某会话下某路径的文件预览视图快照。 */
   setFilePreviewView(sessionId: string, path: string, view: FilePreviewViewState | undefined): void;
   setPlanPreview(sessionId: string, messageId: string | undefined): void;
@@ -675,7 +677,13 @@ export interface ChatState {
   consumeFsEvents(sessionId: string): FsPathEvent[];
   /** 把某路径（dir=true 时含其整个子树）的预览快照键迁移到新路径——
    *  重命名/移动已打开文件时保住未保存草稿，而不是误判成「文件已删除」。 */
-  moveFilePreviewView(sessionId: string, oldPath: string, newPath: string, dir: boolean): void;
+  moveFilePreviewView(
+    sessionId: string,
+    oldPath: string,
+    newPath: string,
+    dir: boolean,
+    pathOpts?: CanonicalPathOptions,
+  ): void;
   forkToEngine(id: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<void>;
   /** 切引擎统一入口：先纯测量预检，再决定直接切 / 弹决策框。UI 只应调这个。 */
   beginEngineSwitch(id: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<void>;
@@ -906,10 +914,19 @@ export interface WorkspaceDiffView {
   line?: number;
 }
 
-/** WorkspacePanel 的会话级视图状态：文件预览与变更 diff 分别保留，
+/** WorkspacePanel 的会话级视图状态：多开文件标签、收起状态与变更 diff 分别保留，
  *  切到其他 tab / 会话再回来时原样恢复（纯内存，不落盘）。 */
 export interface WorkspacePanelView {
+  /** 兼容字段：与当前激活的文件标签保持同步（无打开文件时为 null）。 */
   file?: WorkspaceFileView | null;
+  /** 已打开的文件标签列表（点击文件常驻多开）。 */
+  openFiles?: WorkspaceFileView[];
+  /** 当前激活的文件路径（无打开文件时为 null）。 */
+  activeFilePath?: string | null;
+  /** 用户主动收起文件树（有打开文件时生效）。 */
+  fileTreeCollapsed?: boolean;
+  /** 用户主动收起变更列表（有打开 diff 时生效）。 */
+  changesListCollapsed?: boolean;
   diff?: WorkspaceDiffView | null;
 }
 

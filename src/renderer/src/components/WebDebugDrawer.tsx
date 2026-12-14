@@ -16,6 +16,14 @@ import type { WebConsoleEntry, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
 import { NET_BUCKETS, type NetBucket } from '@shared/uiPreferences';
 import { useChatStore } from '../store/chatStore';
+import {
+  bumpWebTabPasteEpoch,
+  getOrCreateWebTabMemory,
+  getWebTabCoord,
+  isSessionMemoryDeleted,
+  peekWebTabMemory,
+  resolveWebTabKey,
+} from '../store/rightPanelMemoryStore';
 import { showToast } from '../store/toastStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { readUiPreference, writeUiPreference } from '../store/uiPreferenceStore';
@@ -24,6 +32,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePasteImages } from '../hooks/usePasteImages';
 import { useResizableDrawerHeight } from '../hooks/useResizableDrawerHeight';
+import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
@@ -254,8 +263,31 @@ function formatPreview(val: unknown, depth = 0): string {
 }
 
 /** 单个 JSON 节点：类似 Chrome DevTools 展示内联 preview 与属性树 */
-function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth: number }): JSX.Element {
-  const [open, setOpen] = useState(depth < 1);
+function JsonNode({
+  name,
+  value,
+  depth,
+  nodePath,
+  expandedPaths,
+  onTogglePath,
+}: {
+  name?: string;
+  value: unknown;
+  depth: number;
+  nodePath?: string;
+  expandedPaths?: ReadonlySet<string>;
+  onTogglePath?: (path: string, nextOpen: boolean) => void;
+}): JSX.Element {
+  const persistedOpen =
+    nodePath && expandedPaths
+      ? depth < 1
+        ? !expandedPaths.has(`!${nodePath}`)
+        : expandedPaths.has(nodePath)
+      : depth < 1;
+  const [open, setOpen] = useState(persistedOpen);
+  useEffect(() => {
+    setOpen(persistedOpen);
+  }, [persistedOpen]);
   const isObj = value !== null && typeof value === 'object' && !Array.isArray(value);
   const isArr = Array.isArray(value);
   if (isObj || isArr) {
@@ -268,7 +300,12 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
       <div>
         <button
           className="inline-flex items-center gap-1 rounded px-0.5 text-left font-mono text-[11px] leading-5 text-ink-soft transition hover:bg-bg-hover"
-          onClick={() => !isEmpty && setOpen((v) => !v)}
+          onClick={() => {
+            if (isEmpty) return;
+            const next = !open;
+            setOpen(next);
+            if (nodePath && onTogglePath) onTogglePath(nodePath, next);
+          }}
         >
           {!isEmpty && (open ? (
             <ChevronDown size={10} className="shrink-0 text-ink-faint" />
@@ -281,7 +318,15 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
         {open && !isEmpty && (
           <div className="ml-3 border-l border-line/60 pl-2">
             {entries.map(([k, v]) => (
-              <JsonNode key={k} name={k} value={v} depth={depth + 1} />
+              <JsonNode
+                key={k}
+                name={k}
+                value={v}
+                depth={depth + 1}
+                nodePath={nodePath ? `${nodePath}.${k}` : undefined}
+                expandedPaths={expandedPaths}
+                onTogglePath={onTogglePath}
+              />
             ))}
           </div>
         )}
@@ -312,9 +357,27 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
 }
 
 /** JSON 正文渲染：合法 JSON 用可展开树；非 JSON 退回 pre 原文。 */
-function JsonBody({ text }: { text: string }): JSX.Element {
+function JsonBody({
+  text,
+  scopePath,
+  expandedPaths,
+  onTogglePath,
+}: {
+  text: string;
+  scopePath?: string;
+  expandedPaths?: ReadonlySet<string>;
+  onTogglePath?: (path: string, nextOpen: boolean) => void;
+}): JSX.Element {
   try {
-    return <JsonNode value={JSON.parse(text)} depth={0} />;
+    return (
+      <JsonNode
+        value={JSON.parse(text)}
+        depth={0}
+        nodePath={scopePath}
+        expandedPaths={expandedPaths}
+        onTogglePath={onTogglePath}
+      />
+    );
   } catch {
     return <pre className="whitespace-pre-wrap break-all text-ink-soft">{text}</pre>;
   }
@@ -485,19 +548,22 @@ function currentPage(sessionId: string): { title: string; url: string } {
 
 export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
+  const webView = useChatStore((s) => s.webViews[sessionId]);
   // console/network/storage 对外站同样采集、可发送（发送前过脱敏确认闸）。
-  const ownership = useChatStore((s) => s.webViews[sessionId]?.ownership);
+  const ownership = webView?.ownership;
   // 切 tab 时重初始化（debugWatch 主进程已跟随新活动 tab，这里重拉快照换数据源）。
-  const activeTabId = useChatStore((s) => s.webViews[sessionId]?.activeTabId);
+  const activeTabId = webView?.activeTabId;
   // 页面 URL：网络行拿它比对请求 origin，只给跨域请求挂 host 前缀。
-  const pageUrl = useChatStore((s) => s.webViews[sessionId]?.url ?? '');
+  const pageUrl = webView?.url ?? '';
+  const { epoch, tabId } = resolveWebTabKey(webView);
+  const initialDbg = peekWebTabMemory(sessionId, epoch, tabId)?.debugDrawer;
 
-  const [tab, setTab] = useState<DbgTab>('console');
-  const [search, setSearch] = useState('');
-  const [level, setLevel] = useState<LevelFilter>('all');
+  const [tab, setTabState] = useState<DbgTab>(() => initialDbg?.subTab ?? 'console');
+  const [search, setSearchState] = useState(() => initialDbg?.consoleFilter.search ?? '');
+  const [level, setLevelState] = useState<LevelFilter>(() => initialDbg?.consoleFilter.level ?? 'all');
   // 网络类型多选：空集 = 不筛（等价 Chrome 的 All）；UI 偏好中心记忆。
   const [types, setTypes] = useState<Set<NetBucket>>(() => new Set(readUiPreference('webDebugTypes')));
-  const [onlyFailed, setOnlyFailed] = useState(false);
+  const [onlyFailed, setOnlyFailedState] = useState(() => initialDbg?.netFilter.onlyFailed ?? false);
   /** 隐藏 CORS 预检（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
   const [hidePreflight, setHidePreflight] = useState<boolean>(() => readUiPreference('webDebugHidePreflight'));
   // 网络开关（仅失败 / 隐藏 CORS 预检）在宽抽屉直接平铺于第二行；窄抽屉收进左锚定「更多」浮层，
@@ -510,24 +576,150 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const headRowRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const detailScrollRef = useRef<HTMLDivElement>(null);
   const [consoleEntries, setConsoleEntries] = useState<WebConsoleEntry[]>([]);
   const [networkEntries, setNetworkEntries] = useState<WebNetworkEntry[]>([]);
   const [storageEntries, setStorageEntries] = useState<[string, string][] | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selected, setSelectedState] = useState<Set<string>>(() => new Set(initialDbg?.selectedKeys ?? []));
   // 发送前提示词：勾选 console/network 后点发送先开这个小输入框，确认后把提示词放报告前。
-  const [composeOpen, setComposeOpen] = useState(false);
-  const [promptDraft, setPromptDraft] = useState('');
+  const [composeOpen, setComposeOpenState] = useState(() => initialDbg?.composeOpen ?? false);
+  const [composeFocusNonce, setComposeFocusNonce] = useState(0);
+  const composeInputRef = useRef<HTMLTextAreaElement>(null);
+  const [promptDraft, setPromptDraftState] = useState(() => initialDbg?.promptDraft ?? '');
   // 普通报告发送防重入闩 + 代次令牌（覆盖 gateWebSend 与 deliverOrQueuePrompt 异步窗口）。
   const [composeSending, setComposeSending] = useState(false);
   const composeSendingRef = useRef(false);
   const sendGenRef = useRef(0);
+  const currentKeyRef = useRef(`${sessionId}\0${epoch}\0${tabId}`);
+  currentKeyRef.current = `${sessionId}\0${epoch}\0${tabId}`;
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
+
+  const composePasteOwner = useMemo(
+    () => ({
+      sessionId,
+      epoch,
+      tabId,
+      surface: 'debug-compose' as const,
+      getPaths: () => peekWebTabMemory(sessionId, epoch, tabId)?.debugDrawer.composePastedImagePaths ?? [],
+      setPaths: (next: string[]) => {
+        const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+        if (tm) tm.debugDrawer.composePastedImagePaths = next;
+      },
+    }),
+    [sessionId, epoch, tabId],
+  );
   // 提示词发送框的粘贴图托盘：图随消息附件发送。
-  const composePaste = usePasteImages();
+  const composePaste = usePasteImages({ owner: composePasteOwner });
   // F12 风格网络详情：点击请求行后，列表区切换为该请求的 Headers/Payload/Response。
-  const [netDetailId, setNetDetailId] = useState<string | null>(null);
-  const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response' | 'stream'>('headers');
+  const [netDetailId, setNetDetailIdState] = useState<string | null>(() => initialDbg?.netDetailId ?? null);
+  const [netDetailTab, setNetDetailTabState] = useState<'headers' | 'payload' | 'response' | 'stream'>(
+    () => initialDbg?.netDetailTab ?? 'headers',
+  );
+  const [jsonExpandedPaths, setJsonExpandedPaths] = useState<Set<string>>(
+    () => new Set(initialDbg?.jsonExpandedPaths ?? []),
+  );
   // F12 preserve log：默认只保留当前页（主帧导航清空），勾选后保留到 tab 生命周期。
   const [preserve, setPreserve] = useState<boolean>(() => readUiPreference('webDebugPreserve'));
+
+  const setTab = useCallback((next: DbgTab): void => {
+    setTabState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.subTab = next;
+  }, [sessionId, epoch, tabId]);
+
+  const setSearch = useCallback((next: string): void => {
+    setSearchState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.consoleFilter.search = next;
+  }, [sessionId, epoch, tabId]);
+
+  const setLevel = useCallback((next: LevelFilter): void => {
+    setLevelState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.consoleFilter.level = next;
+  }, [sessionId, epoch, tabId]);
+
+  const setOnlyFailed = useCallback((updater: boolean | ((v: boolean) => boolean)): void => {
+    setOnlyFailedState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (tm) tm.debugDrawer.netFilter.onlyFailed = next;
+      return next;
+    });
+  }, [sessionId, epoch, tabId]);
+
+  const setSelected = useCallback((updater: Set<string> | ((prev: Set<string>) => Set<string>)): void => {
+    setSelectedState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (tm) tm.debugDrawer.selectedKeys = [...next];
+      return next;
+    });
+  }, [sessionId, epoch, tabId]);
+
+  const setComposeOpen = useCallback((next: boolean): void => {
+    setComposeOpenState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.composeOpen = next;
+  }, [sessionId, epoch, tabId]);
+
+  const setPromptDraft = useCallback((next: string): void => {
+    setPromptDraftState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.promptDraft = next;
+  }, [sessionId, epoch, tabId]);
+
+  const setNetDetailId = useCallback((next: string | null): void => {
+    setNetDetailIdState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.netDetailId = next;
+  }, [sessionId, epoch, tabId]);
+
+  const setNetDetailTab = useCallback((next: 'headers' | 'payload' | 'response' | 'stream'): void => {
+    setNetDetailTabState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+    if (tm) tm.debugDrawer.netDetailTab = next;
+  }, [sessionId, epoch, tabId]);
+
+  const handleToggleJsonPath = useCallback((nodePath: string, nextOpen: boolean): void => {
+    setJsonExpandedPaths((prev) => {
+      const next = new Set(prev);
+      const segments = nodePath.split('.').length - 1;
+      if (segments < 1) {
+        if (nextOpen) next.delete(`!${nodePath}`);
+        else next.add(`!${nodePath}`);
+      } else {
+        if (nextOpen) next.add(nodePath);
+        else next.delete(nodePath);
+      }
+      const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (tm) tm.debugDrawer.jsonExpandedPaths = [...next];
+      return next;
+    });
+  }, [sessionId, epoch, tabId]);
+
+  // 切会话 / 切 (epoch, tabId) 时从 Tier A 恢复完整抽屉状态，避免旧 tab 状态串入新 tab。
+  const mountedKeyRef = useRef(`${sessionId}\0${epoch}\0${tabId}`);
+  useLayoutEffect(() => {
+    const nextKey = `${sessionId}\0${epoch}\0${tabId}`;
+    if (mountedKeyRef.current === nextKey) return;
+    mountedKeyRef.current = nextKey;
+    const dbg = peekWebTabMemory(sessionId, epoch, tabId)?.debugDrawer;
+    setTabState(dbg?.subTab ?? 'console');
+    setSearchState(dbg?.consoleFilter.search ?? '');
+    setLevelState(dbg?.consoleFilter.level ?? 'all');
+    setOnlyFailedState(dbg?.netFilter.onlyFailed ?? false);
+    setSelectedState(new Set(dbg?.selectedKeys ?? []));
+    setComposeOpenState(dbg?.composeOpen ?? false);
+    setComposeFocusNonce(0);
+    setPromptDraftState(dbg?.promptDraft ?? '');
+    setNetDetailIdState(dbg?.netDetailId ?? null);
+    setNetDetailTabState(dbg?.netDetailTab ?? 'headers');
+    setJsonExpandedPaths(new Set(dbg?.jsonExpandedPaths ?? []));
+    setStorageEntries(null);
+  }, [sessionId, epoch, tabId]);
   // 调试抽屉高度：顶部边条可上下拖动，偏好中心记忆 + 可用高上界夹紧（「所见即所拖」）。
   const { renderHeight, dragHandleProps } = useResizableDrawerHeight({
     rootRef,
@@ -578,7 +770,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       sendGenRef.current += 1;
       composeSendingRef.current = false;
     };
-  }, [sessionId]);
+  }, [sessionId, epoch, tabId]);
 
   // 回到宽屏或离开网络 tab 时收起窄屏浮层，避免残留开启态。
   useEffect(() => {
@@ -609,18 +801,27 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   // 打开：提升采集 + 全量快照初始化 + 订阅增量（按 sessionId 过滤）；关闭：退订并还原采集。
   useEffect(() => {
     let alive = true;
-    setNetDetailId(null);
-    void window.cyberslots.webDebugWatch(sessionId, true, preserve).catch(() => undefined);
+    const targetSession = sessionId;
+    const targetEpoch = epoch;
+    const targetTabId = tabId;
+    const targetKey = `${targetSession}\0${targetEpoch}\0${targetTabId}`;
+    const coord = getWebTabCoord(targetSession, targetEpoch, targetTabId);
+    const snapGen = coord ? ++coord.debugSnapshotGen : 0;
+    void window.cyberslots.webDebugWatch(targetSession, true, preserve).catch(() => undefined);
     void window.cyberslots
-      .webDebugSnapshot(sessionId)
+      .webDebugSnapshot(targetSession)
       .then((snap) => {
-        if (!alive) return;
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.debugSnapshotGen !== snapGen) return;
+        if (!alive || currentKeyRef.current !== targetKey) return;
         setConsoleEntries(snap.console.slice(-CONSOLE_CAP));
         setNetworkEntries(snap.network.slice(-NETWORK_CAP));
       })
       .catch(() => undefined);
     const off = window.cyberslots.onWebDebugEvent((e) => {
-      if (e.sessionId !== sessionId) return;
+      if (e.sessionId !== targetSession || currentKeyRef.current !== targetKey) return;
+      if (e.epoch !== undefined && e.epoch > 0 && e.epoch !== targetEpoch) return;
+      if (e.tabId !== undefined && e.tabId !== '' && e.tabId !== targetTabId) return;
       if (e.reset) {
         setConsoleEntries([]);
         setNetworkEntries([]);
@@ -632,17 +833,28 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     return () => {
       alive = false;
       off();
-      void window.cyberslots.webDebugWatch(sessionId, false).catch(() => undefined);
+      void window.cyberslots.webDebugWatch(targetSession, false).catch(() => undefined);
     };
-  }, [sessionId, activeTabId]);
+  }, [sessionId, activeTabId, epoch, tabId]);
 
   // Storage：首次切到该 tab 拉取一次；「刷新」按钮重拉。
   const loadStorage = useCallback((): void => {
+    const targetSession = sessionId;
+    const targetEpoch = epoch;
+    const targetTabId = tabId;
+    const targetKey = `${targetSession}\0${targetEpoch}\0${targetTabId}`;
+    const coord = getWebTabCoord(targetSession, targetEpoch, targetTabId);
+    const storageGen = coord ? ++coord.storageSnapshotGen : 0;
     void window.cyberslots
-      .webLocalStorage(sessionId)
-      .then((r) => setStorageEntries(r?.entries ?? []))
+      .webLocalStorage(targetSession)
+      .then((r) => {
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.storageSnapshotGen !== storageGen) return;
+        if (currentKeyRef.current !== targetKey) return;
+        setStorageEntries(r?.entries ?? []);
+      })
       .catch(() => undefined);
-  }, [sessionId]);
+  }, [sessionId, epoch, tabId]);
   useEffect(() => {
     if (tab === 'storage' && storageEntries === null) loadStorage();
   }, [tab, storageEntries, loadStorage]);
@@ -689,6 +901,32 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     () => (netDetailId ? networkEntries.find((e) => e.id === netDetailId) ?? null : null),
     [networkEntries, netDetailId],
   );
+
+  // 列表 / 网络详情滚动恢复（Tier A debugDrawer）
+  const savedListScroll = peekWebTabMemory(sessionId, epoch, tabId)?.debugDrawer.listScrollTop ?? null;
+  const listScroll = useScrollPositionRestore({
+    enabled: !(tab === 'network' && !!netDetail),
+    restoreKey: `${sessionId}\0${epoch}\0${tabId}\0${tab}`,
+    scrollRef: listScrollRef,
+    savedPosition: savedListScroll !== null ? { top: savedListScroll } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (tm) tm.debugDrawer.listScrollTop = pos.top;
+    },
+  });
+  const savedDetailScroll = peekWebTabMemory(sessionId, epoch, tabId)?.debugDrawer.netDetailScrollTop ?? null;
+  const detailScroll = useScrollPositionRestore({
+    enabled: tab === 'network' && !!netDetail,
+    restoreKey: `${sessionId}\0${epoch}\0${tabId}\0${netDetail?.id ?? ''}\0${netDetailTab}`,
+    scrollRef: detailScrollRef,
+    savedPosition: savedDetailScroll !== null ? { top: savedDetailScroll } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const tm = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (tm) tm.debugDrawer.netDetailScrollTop = pos.top;
+    },
+  });
 
   // Storage 过滤：搜索（key / value）。
   const filteredStorage = useMemo(
@@ -747,13 +985,20 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     setSelected(allFilteredSelected ? new Set() : new Set(filteredKeys));
   }, [allFilteredSelected, filteredKeys]);
 
+  // 仅当用户主动点击「发送」新打开 compose 弹窗时聚焦输入框，切回记忆态时不抢焦点。
+  useEffect(() => {
+    if (!composeOpen || composeFocusNonce <= 0) return;
+    composeInputRef.current?.focus();
+  }, [composeOpen, composeFocusNonce]);
+
   // 点发送先开提示词输入框；确认后才真正组装报告 + 走脱敏闸 + 发送。
   const onSend = useCallback((): void => {
     if (n === 0 && selectedAnyCount === 0) return;
     setPromptDraft('');
     composePaste.clear();
     setComposeOpen(true);
-  }, [n, selectedAnyCount, composePaste]);
+    setComposeFocusNonce((c) => c + 1);
+  }, [n, selectedAnyCount, composePaste, setComposeOpen, setPromptDraft]);
 
   const doSend = useCallback((prompt: string): void => {
     if (composeSendingRef.current) return;
@@ -818,6 +1063,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     };
     composeSendingRef.current = true;
     setComposeSending(true);
+    const targetSession = sessionId;
+    const targetEpoch = epoch;
+    const targetTabId = tabId;
+    const targetKey = `${targetSession}\0${targetEpoch}\0${targetTabId}`;
+    const coord = getWebTabCoord(targetSession, targetEpoch, targetTabId);
+    const sendTabGen = coord ? ++coord.debugSendGen : 0;
     const gen = ++sendGenRef.current;
     void (async () => {
       try {
@@ -829,27 +1080,41 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           confirmEnabled: useChatStore.getState().settings?.browser.envAnnotateConfirm !== false,
           hits,
         });
-        if (!ok || sendGenRef.current !== gen) return; // 取消或已失效：勾选保留，方便用户删改后再发
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.debugSendGen !== sendTabGen) return;
+        if (!ok || sendGenRef.current !== gen || currentKeyRef.current !== targetKey) return; // 取消或已失效：勾选保留，方便用户删改后再发
         // 粘贴图随报告一起作为附件（托盘可见才发送，不做隐式夹带）
         const attachments = composePaste.paths.length ? composePaste.paths : undefined;
-        const outcome = await useChatStore.getState().deliverOrQueuePrompt(sessionId, {
+        const outcome = await useChatStore.getState().deliverOrQueuePrompt(targetSession, {
           text: finalText,
           attachments,
           webDebugCard: card,
         });
-        if (sendGenRef.current !== gen) return;
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.debugSendGen !== sendTabGen) return;
         if (outcome !== 'sent' && outcome !== 'queued') return;
-        composePaste.clear();
-        setSelected(new Set());
-        setComposeOpen(false);
+        bumpWebTabPasteEpoch(targetSession, targetEpoch, targetTabId);
+        const tm = peekWebTabMemory(targetSession, targetEpoch, targetTabId);
+        if (tm) {
+          tm.debugDrawer.composeOpen = false;
+          tm.debugDrawer.promptDraft = '';
+          tm.debugDrawer.composePastedImagePaths = [];
+          tm.debugDrawer.selectedKeys = [];
+        }
+        if (sendGenRef.current === gen && currentKeyRef.current === targetKey) {
+          composePaste.clear();
+          setSelected(new Set());
+          setComposeOpen(false);
+          setPromptDraft('');
+        }
       } finally {
-        if (sendGenRef.current === gen) {
+        if (sendGenRef.current === gen && sessionRef.current === targetSession) {
           composeSendingRef.current = false;
           setComposeSending(false);
         }
       }
     })();
-  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership, composePaste, t]);
+  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, epoch, tabId, ownership, composePaste, setComposeOpen, setPromptDraft, setSelected, t]);
 
   const onComposeKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
     mode: 'ctrl-enter',
@@ -1121,7 +1386,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             <div className="shrink-0 text-[12.5px] font-semibold text-ink">{t('dbgPromptTitle')}</div>
             <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
               <textarea
-                autoFocus
+                ref={composeInputRef}
                 value={promptDraft}
                 placeholder={t('dbgPromptPlaceholder')}
                 onChange={(e) => setPromptDraft(e.target.value)}
@@ -1137,7 +1402,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                   sendGenRef.current += 1;
                   composeSendingRef.current = false;
                   setComposeSending(false);
+                  const coord = getWebTabCoord(sessionId, epoch, tabId);
+                  if (coord) coord.debugSendGen += 1;
                   composePaste.clear();
+                  setPromptDraft('');
                   setComposeOpen(false);
                 }}
                 className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
@@ -1145,7 +1413,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 {t('cancel')}
               </button>
               <button
-                disabled={composeSending}
+                disabled={composeSending || composePaste.saving}
                 onClick={() => doSend(promptDraft)}
                 className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
               >
@@ -1157,7 +1425,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       )}
 
       {/* 内容区（抽屉内唯一滚动容器） */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={listScrollRef} onScroll={() => listScroll.onScroll()} className="min-h-0 flex-1 overflow-y-auto">
         {tab === 'network' && netDetail ? (
           <div className="flex h-full flex-col">
             <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1">
@@ -1191,7 +1459,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 </button>
               ))}
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-5 text-ink-soft">
+            <div ref={detailScrollRef} onScroll={() => detailScroll.onScroll()} className="min-h-0 flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-5 text-ink-soft">
               {netDetailTab === 'headers' && (
                 <>
                   <div className="mb-1 font-semibold text-ink">{t('dbgReqHeaders')}</div>
@@ -1235,7 +1503,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               )}
               {netDetailTab === 'payload' && (
                 netDetail.postData ? (
-                  <JsonBody text={netDetail.postData} />
+                  <JsonBody
+                    text={netDetail.postData}
+                    scopePath={`${netDetail.id}:payload`}
+                    expandedPaths={jsonExpandedPaths}
+                    onTogglePath={handleToggleJsonPath}
+                  />
                 ) : (
                   <div className="text-ink-faint">{t('dbgNoData')}</div>
                 )
@@ -1244,7 +1517,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 netDetail.body !== undefined ? (
                   <>
                     {netDetail.bodyTruncated && <div className="mb-1 text-warn">{t('dbgTruncated')}</div>}
-                    <JsonBody text={netDetail.body} />
+                    <JsonBody
+                      text={netDetail.body}
+                      scopePath={`${netDetail.id}:${netDetailTab}`}
+                      expandedPaths={jsonExpandedPaths}
+                      onTogglePath={handleToggleJsonPath}
+                    />
                   </>
                 ) : netDetail.bodyTruncated ? (
                   // 正文被缓冲预算丢掉了（条目还在）——明写原因，别显示成「没有响应体」

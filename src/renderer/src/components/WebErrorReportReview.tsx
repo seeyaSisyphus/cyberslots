@@ -6,68 +6,160 @@
  * 复核语义：报错数据仍是主进程快照，用户确认后才过脱敏闸并发送。
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Send, TriangleAlert, X } from 'lucide-react';
 
 import type { WebErrorReport } from '@shared/webBrowser';
 import { useEscClose } from '../hooks/useEscClose';
 import { usePasteImages } from '../hooks/usePasteImages';
+import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useT } from '../i18n';
 import { formatShortcutText } from '../shortcuts';
 import { useChatStore } from '../store/chatStore';
+import {
+  getOrCreateWebTabMemory,
+  getWebTabCoord,
+  isSessionMemoryDeleted,
+  peekWebTabMemory,
+  resolveWebTabKey,
+} from '../store/rightPanelMemoryStore';
 import { BrandSpinner } from './brand';
 import { PastedImageTray } from './PastedImageTray';
 
-export default function WebErrorReportReview({ sessionId, onClose }: {
+export default function WebErrorReportReview({ sessionId, focusNonce = 0, onClose }: {
   sessionId: string;
+  focusNonce?: number;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
   const sendWebErrorReport = useChatStore((s) => s.sendWebErrorReport);
+  const webView = useChatStore((s) => s.webViews[sessionId]);
+  const { epoch, tabId } = resolveWebTabKey(webView);
+  const initialTabMem = peekWebTabMemory(sessionId, epoch, tabId)?.errorReview;
   const [report, setReport] = useState<WebErrorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
-  const [note, setNote] = useState('');
+  const [noteState, setNoteState] = useState(() => initialTabMem?.draft ?? '');
   const [sending, setSending] = useState(false);
-  const paste = usePasteImages();
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
 
-  useEscClose(!sending, () => { if (!sending) onClose(); });
+  useEffect(() => {
+    if (focusNonce <= 0) return;
+    noteInputRef.current?.focus();
+  }, [focusNonce]);
+
+  const pasteOwner = useMemo(
+    () => ({
+      sessionId,
+      epoch,
+      tabId,
+      surface: 'error-review' as const,
+      getPaths: () => peekWebTabMemory(sessionId, epoch, tabId)?.errorReview.pastedImagePaths ?? [],
+      setPaths: (next: string[]) => {
+        const m = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+        if (m) m.errorReview.pastedImagePaths = next;
+      },
+    }),
+    [sessionId, epoch, tabId],
+  );
+  const paste = usePasteImages({ owner: pasteOwner });
+
+  const setNote = useCallback(
+    (next: string): void => {
+      setNoteState(next);
+      const m = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (m) m.errorReview.draft = next;
+    },
+    [sessionId, epoch, tabId],
+  );
+
+  // 切会话 / 切 tab 时从对应 (epoch, tabId) 恢复备注草稿，不清空已有内容。
+  const mountedKeyRef = useRef(`${sessionId}\0${epoch}\0${tabId}`);
+  useLayoutEffect(() => {
+    const k = `${sessionId}\0${epoch}\0${tabId}`;
+    if (mountedKeyRef.current === k) return;
+    mountedKeyRef.current = k;
+    const mem = peekWebTabMemory(sessionId, epoch, tabId)?.errorReview;
+    setNoteState(mem?.draft ?? '');
+  }, [sessionId, epoch, tabId]);
+
+  const dismissAndReset = useCallback((): void => {
+    paste.clear();
+    const m = peekWebTabMemory(sessionId, epoch, tabId);
+    if (m) {
+      m.errorReview.draft = '';
+      m.errorReview.pastedImagePaths = [];
+      m.errorReview.scrollTop = 0;
+    }
+    onClose();
+  }, [paste, sessionId, epoch, tabId, onClose]);
+
+  useEscClose(!sending, () => { if (!sending) dismissAndReset(); });
 
   useEffect(() => {
     let alive = true;
+    const targetSession = sessionId;
+    const coord = getWebTabCoord(targetSession, epoch, tabId);
+    const gen = coord ? ++coord.errorReportGen : 0;
     setLoading(true);
     setFailed(false);
     void window.cyberslots
-      .webErrorReport(sessionId)
+      .webErrorReport(targetSession)
       .then((next) => {
-        if (!alive) return;
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.errorReportGen !== gen) return;
+        if (!alive || sessionRef.current !== targetSession) return;
         setReport(next);
         setLoading(false);
       })
       .catch(() => {
-        if (!alive) return;
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.errorReportGen !== gen) return;
+        if (!alive || sessionRef.current !== targetSession) return;
         setFailed(true);
         setLoading(false);
       });
     return () => { alive = false; };
-  }, [sessionId]);
+  }, [sessionId, epoch, tabId]);
 
+  const savedScroll = peekWebTabMemory(sessionId, epoch, tabId)?.errorReview.scrollTop ?? null;
+  const bodyScroll = useScrollPositionRestore({
+    enabled: !loading,
+    restoreKey: `${sessionId}\0${epoch}\0${tabId}\0${report ? 1 : 0}`,
+    scrollRef: bodyScrollRef,
+    savedPosition: savedScroll !== null ? { top: savedScroll } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const m = getOrCreateWebTabMemory(sessionId, epoch, tabId);
+      if (m) m.errorReview.scrollTop = pos.top;
+    },
+  });
+
+  const note = noteState;
   const errorCount = (report?.consoleErrors.length ?? 0) + (report?.netErrors.length ?? 0);
-  const canSend = !!report && errorCount > 0 && !sending && !loading;
+  const canSend = !!report && errorCount > 0 && !sending && !loading && !paste.saving;
 
   const submit = async (): Promise<void> => {
     if (!canSend) return;
+    const targetSession = sessionId;
+    const targetEpoch = epoch;
+    const targetTabId = tabId;
     setSending(true);
-    const ok = await sendWebErrorReport(sessionId, {
+    const ok = await sendWebErrorReport(targetSession, {
       note: note.trim() || undefined,
       attachments: paste.paths,
     });
-    setSending(false);
-    // 脱敏闸取消时保留复核层与用户草稿；发送/入队成功才关闭。
+    if (sessionRef.current === targetSession) setSending(false);
+    // 脱敏闸取消时保留复核层与用户草稿；发送/入队成功才清理草稿与糊图并关闭。
     if (!ok) return;
     paste.clear();
-    onClose();
+    const m = peekWebTabMemory(targetSession, targetEpoch, targetTabId);
+    if (m) m.errorReview = { draft: '', pastedImagePaths: [], scrollTop: 0 };
+    if (sessionRef.current === targetSession) onClose();
   };
   const onKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
     mode: 'ctrl-enter',
@@ -93,13 +185,13 @@ export default function WebErrorReportReview({ sessionId, onClose }: {
             aria-label={t('cancel')}
             className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
             disabled={sending}
-            onClick={onClose}
+            onClick={dismissAndReset}
           >
             <X size={15} />
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2">
+        <div ref={bodyScrollRef} onScroll={() => bodyScroll.onScroll()} className="min-h-0 flex-1 overflow-y-auto px-4 py-2">
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-faint">
               <BrandSpinner size={14} />
@@ -128,7 +220,7 @@ export default function WebErrorReportReview({ sessionId, onClose }: {
           )}
 
           <textarea
-            autoFocus
+            ref={noteInputRef}
             rows={3}
             value={note}
             disabled={loading || failed || errorCount === 0}
@@ -148,7 +240,7 @@ export default function WebErrorReportReview({ sessionId, onClose }: {
             type="button"
             disabled={sending}
             className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
-            onClick={onClose}
+            onClick={dismissAndReset}
           >
             {t('cancel')}
           </button>

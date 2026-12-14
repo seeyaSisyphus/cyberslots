@@ -519,6 +519,8 @@ export class WebAnnotationRecorder {
       byAgent: Date.now() < tab.agentInputUntil ? true : undefined,
       createdAt: Date.now(),
     });
+    const startEpoch = g.epoch;
+    const startTabId = tab.id;
     let box = step.box;
     tab.recordSteps.push(step);
     if (executionContextId !== undefined) {
@@ -533,10 +535,23 @@ export class WebAnnotationRecorder {
       }
     }
     if (step.box) step.thumbDataUrl = await this.recordThumb(tab, step.box).catch(() => undefined);
+    if (
+      this.env.groups.get(g.sessionId) !== g ||
+      g.epoch !== startEpoch ||
+      tab.id !== startTabId ||
+      !g.tabs.includes(tab)
+    ) {
+      return;
+    }
     const index = tab.recordSteps.indexOf(step);
     if (index < 0) return;
     const evt: WebRecordingEvent = {
-      sessionId: g.sessionId, tabId: tab.id, step, index, total: tab.recordSteps.length,
+      sessionId: g.sessionId,
+      epoch: g.epoch,
+      tabId: tab.id,
+      step,
+      index,
+      total: tab.recordSteps.length,
     };
     this.env.send(IPC.webRecordingEvent, evt);
     this.env.pushState(g);

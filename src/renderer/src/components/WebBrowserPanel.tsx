@@ -12,14 +12,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bot, BringToFront, Check, Circle, Download, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
-  PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
+  ArrowLeft, ArrowRight, Bookmark, Bot, BringToFront, Check, Circle, Download, ExternalLink, Globe, MoreHorizontal, PanelBottom,
+  PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
 import { BrandSpinner } from './brand';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
 import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
+import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
 
 import type { SessionMeta } from '@shared/types';
 import {
@@ -39,6 +40,45 @@ import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
 import OnboardingTipBanner, { useDismissibleFlag } from './onboarding/OnboardingTipBanner';
 import { useChatStore } from '../store/chatStore';
+import {
+  allocateWebWriteGen,
+  bumpWebTabPasteEpoch,
+  deleteWebTabMemory,
+  ensureSessionCoordination,
+  ensureSessionMemory,
+  getOrCreateWebTabMemory,
+  getWebTabCoord,
+  isSessionMemoryDeleted,
+  isWebWriteSettled,
+  notifyWebSignalChanged,
+  peekSessionMemory,
+  peekWebTabMemory,
+  pruneStaleWebEpochs,
+  recordSettledWebWriteGen,
+  resolveWebTabKey,
+  useRightPanelMemoryStore,
+} from '../store/rightPanelMemoryStore';
+
+/** Tab 级 FIFO 写操作队列（按 `(sessionId, epoch, tabId)` 串行化，防止连续点击乱序结算）。 */
+class WebWriteFifo {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.tails.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.tails.set(key, tail);
+    void tail.finally(() => {
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    });
+    return next;
+  }
+}
+
+const webWriteFifo = new WebWriteFifo();
 import { readUiPreference, writeUiPreference } from '../store/uiPreferenceStore';
 import { showToast } from '../store/toastStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
@@ -201,14 +241,36 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   // 本面板只消费 useAirspaceHidden()——新增浮层严禁再改这里的逐信号接线。
   const acceptBatches = useWebAcceptStore((s) => s.batches[sessionId]);
 
-  const [address, setAddress] = useState('');
+  const hasView = !!view && view.status !== 'off';
+  // 弹出态（V1b）：view 迁到独立窗口，面板显示占位、布局同步暂停。
+  const popped = !!view?.popped;
+  // 多 tab（V1.5 §4）：rail 数据源 + 上限（超限禁用「+」）。
+  const tabs = view?.tabs ?? [];
+  const activeTabId = view?.activeTabId ?? '';
+  const activeTabInfo = tabs.find((tab) => tab.id === activeTabId);
+  const { epoch: tabEpoch, tabId: memTabId } = resolveWebTabKey(view);
+  const webSignalRev = useRightPanelMemoryStore((s) => s.webSignalRev[sessionId] ?? 0);
+
+  // 当主进程返回 off (epoch=0) 或视图组重建换代后，清退该会话旧 epoch 下全部 tab 记忆。
+  useEffect(() => {
+    if (!view) return;
+    pruneStaleWebEpochs(sessionId, view.status === 'off' ? 0 : tabEpoch);
+  }, [sessionId, view, tabEpoch]);
+
+  const initWsMem = peekSessionMemory(sessionId)?.web.session;
+  const initTabMem = peekWebTabMemory(sessionId, tabEpoch, memTabId);
+
+  const [address, setAddressState] = useState(
+    () => initTabMem?.dirtyUrlInput ?? view?.url ?? '',
+  );
   const [addrFocused, setAddrFocused] = useState(false);
   const [pool, setPool] = useState<WebUrlPoolEntry[]>([]);
   const [chromeHistory, setChromeHistory] = useState<WebChromeHistoryEntry[]>([]);
   const [bookmarks, setBookmarks] = useState<WebBookmark[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
-  // 一键反馈报错：复核层内补说明 + 粘贴图，确认后才发送。
-  const [errorReviewOpen, setErrorReviewOpen] = useState(false);
+  // 一键反馈报错：复核层内补说明 + 粘贴图，确认后才发送（显隐存 Tier A web.session）。
+  const [errorReviewOpen, setErrorReviewOpenState] = useState(() => initWsMem?.errorReviewOpen ?? false);
+  const [errorReviewFocusNonce, setErrorReviewFocusNonce] = useState(0);
   const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
   useEscClose(menuOpen, () => setMenuOpen(false));
   const moreBtnRef = useRef<HTMLButtonElement>(null);
@@ -222,27 +284,33 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   }, []);
   const [narrowHintDismissed, dismissNarrowHint] = useDismissibleFlag(WEB_NARROW_HINT_DISMISSED_KEY);
   const [agentNarrowHintDismissed, dismissAgentNarrowHint] = useDismissibleFlag(WEB_AGENT_NARROW_HINT_DISMISSED_KEY);
-  const [editingAnn, setEditingAnn] = useState<string | null>(null);
-  const [editingAnnDraft, setEditingAnnDraft] = useState('');
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingAnn, setEditingAnnState] = useState<string | null>(() => initWsMem?.annotationsUi.editingAnnId ?? null);
+  const [editingAnnFocusNonce, setEditingAnnFocusNonce] = useState(0);
+  const editingAnnInputRef = useRef<HTMLInputElement>(null);
+  const [editingAnnDraft, setEditingAnnDraftState] = useState(() => initWsMem?.annotationsUi.editingAnnDraft ?? '');
+  const [drawerOpen, setDrawerOpenState] = useState(() => initWsMem?.drawerOpen ?? false);
   /** 底部下载抽屉（插在占位 div 之下，页面可见性不中断）。 */
-  const [downloadOpen, setDownloadOpen] = useState(false);
-  // 录制复核弹层（停录即弹）：步骤清单只在弹层里出现 —— 录制期间页面零占位
-  // （底部步骤条会压缩 WebContentsView 视口高度），实时反馈交给页内控制条。
-  const [reviewOpen, setReviewOpen] = useState(false);
+  const [downloadOpen, setDownloadOpenState] = useState(() => initWsMem?.downloadOpen ?? false);
+  // 录制复核弹层（停录即弹）：步骤清单只在弹层里出现 —— 录制期间页面零占位。
+  const [reviewOpen, setReviewOpenState] = useState(() => initTabMem?.recordReviewOpen ?? false);
+  const [reviewFocusNonce, setReviewFocusNonce] = useState(0);
   /** 已按（会话 + 活动 tab）拉齐录制清单的键：镜像残留他 tab 步骤时不得抢先弹层。 */
   const [recSyncKey, setRecSyncKey] = useState('');
   /** 手动重试录制快照的 nonce（快照失败/换源在途时，徽标点击不该像没反应）。 */
   const [recSyncNonce, setRecSyncNonce] = useState(0);
   /** 批注按钮在录制中点下 → 主进程会先隐式停录：本次停录不弹复核层。 */
   const suppressNextReview = useRef(false);
-  /** 用户手动收起复核弹层后不再自动弹（待交付步骤仍在，工具栏徽标可重开）。 */
+  /** 用户手动收起复核弹层后不再自动弹（持久按 startedAt 存入 tabMem.reviewDismissedStartedAt）。 */
   const reviewDismissed = useRef(false);
-  // 页内查找（Ctrl+F 白名单）：输入即查，Esc/关闭按钮清空高亮。
-  const [findOpen, setFindOpen] = useState(false);
-  const [findText, setFindText] = useState('');
+  // 页内查找（Ctrl+F 白名单）：输入即查，Esc/关闭按钮清空高亮；按 (epoch, tabId) 保活。
+  const [findOpen, setFindOpenState] = useState(() => initTabMem?.findOpen ?? false);
+  const [findText, setFindTextState] = useState(() => initTabMem?.findText ?? '');
   const findRef = useRef<HTMLInputElement>(null);
   const addrRef = useRef<HTMLInputElement>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
+  const bookmarkStripRef = useRef<HTMLDivElement>(null);
+  const acceptListRef = useRef<HTMLDivElement>(null);
+  const annListRef = useRef<HTMLDivElement>(null);
   const addrBlurTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const clearAddrBlurTimer = useCallback(() => {
     clearTimeout(addrBlurTimerRef.current);
@@ -253,14 +321,109 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const addrDropRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
 
-  const hasView = !!view && view.status !== 'off';
-  // 弹出态（V1b）：view 迁到独立窗口，面板显示占位、布局同步暂停。
-  const popped = !!view?.popped;
-  // 多 tab（V1.5 §4）：rail 数据源 + 上限（超限禁用「+」）。
-  const tabs = view?.tabs ?? [];
-  const activeTabId = view?.activeTabId ?? '';
-  const activeTabInfo = tabs.find((tab) => tab.id === activeTabId);
   const recSteps = useChatStore((s) => s.webRecordings[sessionId]) ?? [];
+  const recStartedAt = recSteps[0]?.createdAt ?? (recSteps.length > 0 ? 1 : null);
+
+  // 会话级 setter（同步写 Tier A web.session）
+  const setDrawerOpen = useCallback((updater: boolean | ((v: boolean) => boolean)): void => {
+    setDrawerOpenState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.drawerOpen = next;
+      return next;
+    });
+  }, [sessionId]);
+
+  const setDownloadOpen = useCallback((updater: boolean | ((v: boolean) => boolean)): void => {
+    setDownloadOpenState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.downloadOpen = next;
+      return next;
+    });
+  }, [sessionId]);
+
+  const setErrorReviewOpen = useCallback((next: boolean): void => {
+    setErrorReviewOpenState(next);
+    const m = ensureSessionMemory(sessionId);
+    if (m) m.web.session.errorReviewOpen = next;
+  }, [sessionId]);
+
+  const setEditingAnn = useCallback((next: string | null): void => {
+    setEditingAnnState(next);
+    const m = ensureSessionMemory(sessionId);
+    if (m) m.web.session.annotationsUi.editingAnnId = next;
+  }, [sessionId]);
+
+  const setEditingAnnDraft = useCallback((next: string): void => {
+    setEditingAnnDraftState(next);
+    const m = ensureSessionMemory(sessionId);
+    if (m) m.web.session.annotationsUi.editingAnnDraft = next;
+  }, [sessionId]);
+
+  const setReviewOpen = useCallback((next: boolean): void => {
+    setReviewOpenState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, tabEpoch, memTabId);
+    if (tm) tm.recordReviewOpen = next;
+  }, [sessionId, tabEpoch, memTabId]);
+
+  const setFindOpen = useCallback((next: boolean): void => {
+    setFindOpenState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, tabEpoch, memTabId);
+    if (tm) tm.findOpen = next;
+  }, [sessionId, tabEpoch, memTabId]);
+
+  const setFindText = useCallback((next: string): void => {
+    setFindTextState(next);
+    const tm = getOrCreateWebTabMemory(sessionId, tabEpoch, memTabId);
+    if (tm) tm.findText = next;
+  }, [sessionId, tabEpoch, memTabId]);
+
+  const setAddress = useCallback((next: string, dirty = true): void => {
+    setAddressState(next);
+    if (dirty) {
+      const tm = getOrCreateWebTabMemory(sessionId, tabEpoch, memTabId);
+      if (tm) tm.dirtyUrlInput = next;
+    }
+  }, [sessionId, tabEpoch, memTabId]);
+
+  // 切会话时从 Tier A web.session 还原抽屉与批注内联编辑状态
+  const mountedWebSessionRef = useRef(sessionId);
+  useEffect(() => {
+    if (mountedWebSessionRef.current === sessionId) return;
+    mountedWebSessionRef.current = sessionId;
+    const ws = peekSessionMemory(sessionId)?.web.session;
+    setDrawerOpenState(ws?.drawerOpen ?? false);
+    setDownloadOpenState(ws?.downloadOpen ?? false);
+    setErrorReviewOpenState(ws?.errorReviewOpen ?? false);
+    setErrorReviewFocusNonce(0);
+    setEditingAnnState(ws?.annotationsUi.editingAnnId ?? null);
+    setEditingAnnFocusNonce(0);
+    setEditingAnnDraftState(ws?.annotationsUi.editingAnnDraft ?? '');
+  }, [sessionId]);
+
+  // 切 (epoch, tabId) 时还原查找栏、复核弹窗与脏地址栏输入
+  const mountedWebTabKeyRef = useRef(`${sessionId}\0${tabEpoch}\0${memTabId}`);
+  useEffect(() => {
+    const nextKey = `${sessionId}\0${tabEpoch}\0${memTabId}`;
+    if (mountedWebTabKeyRef.current === nextKey) return;
+    mountedWebTabKeyRef.current = nextKey;
+    const tm = peekWebTabMemory(sessionId, tabEpoch, memTabId);
+    setFindOpenState(tm?.findOpen ?? false);
+    setFindTextState(tm?.findText ?? '');
+    setReviewOpenState(tm?.recordReviewOpen ?? false);
+    setReviewFocusNonce(0);
+    reviewDismissed.current = tm?.reviewDismissedStartedAt !== null && tm?.reviewDismissedStartedAt !== undefined;
+    if (tm?.dirtyUrlInput !== null && tm?.dirtyUrlInput !== undefined) {
+      setAddressState(tm.dirtyUrlInput);
+    }
+  }, [sessionId, tabEpoch, memTabId]);
+
+  useEffect(() => {
+    if (!editingAnn || editingAnnFocusNonce <= 0) return;
+    editingAnnInputRef.current?.focus();
+  }, [editingAnn, editingAnnFocusNonce]);
+
   // 镜像是否已按（会话 + 活动 tab）同权威快照对齐：未对齐一律不弹层、不渲染清单
   // （换源窗口里的删/排序/交付会打到活动 tab，而文本还是上一个 tab 的 —— 必须闸住）。
   const recSynced = recSyncKey === `${sessionId}|${activeTabId}`;
@@ -276,42 +439,43 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   }, [sessionId, hasView, drawerOpen, activeTabId]);
   // console + 网络错误合计（任一 > 0 即可一键反馈给 agent）。
   const errTotal = (view?.consoleErrorCount ?? 0) + (view?.netErrorCount ?? 0);
-  // 切会话/面板重挂/切 tab/**录制态翻转**时用主进程权威快照拉齐录制清单：增量事件可能
-  // 发生在组件未挂载期间（面板收起时录制仍在跑——用户的注意力在页面里），只靠增量会漏步。
-  // 录制步骤**归属各自 tab**（主进程按活动 tab 持有清单），所以切 tab 必须整体换源：
-  // 只按增量追加会让两个 tab 的步骤混进同一份清单，而交付/丢弃操作打的是活动 tab。
-  // 快照恒为权威（含停止未交付的清单：steps 在、active=false，照原样恢复）。
-  // **停录边沿必须回源**：页内条「丢弃」只在主进程清清单（渲染层镜像不会自清），
-  // 不回源会让旧步骤变成幽灵清单（弹层/徽标/交付全错）。
+  // 切会话/面板重挂/切 tab/录制态翻转时用主进程权威快照拉齐录制清单（recordSnapshotGen 防旧响应串台）。
   useEffect(() => {
     if (!hasView) return;
     let alive = true;
-    // 先标记未同步：弹层自动弹出与渲染都等这份权威快照落地（防换源窗口里拿上一个
-    // tab 的镜像去点删/排序/交付 —— 那些操作打的是活动 tab）。
+    const targetSession = sessionId;
+    const coord = getWebTabCoord(targetSession, tabEpoch, memTabId);
+    const snapGen = coord ? ++coord.recordSnapshotGen : 0;
     setRecSyncKey('');
     void window.cyberslots
-      .webRecordSnapshot(sessionId)
+      .webRecordSnapshot(targetSession)
       .then((snap) => {
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.recordSnapshotGen !== snapGen) return;
         if (!alive) return;
-        useChatStore.getState().setWebRecording(sessionId, snap?.steps ?? []);
-        setRecSyncKey(`${sessionId}|${activeTabId}`);
+        useChatStore.getState().setWebRecording(targetSession, snap?.steps ?? []);
+        setRecSyncKey(`${targetSession}|${activeTabId}`);
       })
       .catch(() => {
-        // 快照失败：关层 + 保持未同步（fail-open 到「页面可见、无弹层」），
-        // 徽标点击会带 nonce 重试；绝不用旧镜像去撑弹层。
+        if (!alive) return;
         setReviewOpen(false);
         setRecSyncKey('');
       });
     return () => { alive = false; };
-  }, [sessionId, hasView, activeTabId, view?.recording?.active, recSyncNonce]);
-  // 切会话 / 面板挂载时用主进程权威批注清单拉齐（弹出态收集的批注回嵌/重开即见）。
+  }, [sessionId, hasView, activeTabId, tabEpoch, memTabId, view?.recording?.active, recSyncNonce, setReviewOpen]);
+  // 切会话 / 面板挂载时用主进程权威批注清单拉齐（annotationsSnapshotGen 防乱序覆盖）。
   useEffect(() => {
     if (!hasView || typeof window.cyberslots?.webAnnotationsSnapshot !== 'function') return;
     let alive = true;
+    const targetSession = sessionId;
+    const coord = ensureSessionCoordination(targetSession);
+    const annGen = coord ? ++coord.webSession.annotationsSnapshotGen : 0;
     void window.cyberslots
-      .webAnnotationsSnapshot(sessionId)
+      .webAnnotationsSnapshot(targetSession)
       .then((items) => {
-        if (alive && Array.isArray(items)) syncWebAnnotations(sessionId, items);
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.webSession.annotationsSnapshotGen !== annGen) return;
+        if (alive && Array.isArray(items)) syncWebAnnotations(targetSession, items);
       })
       .catch(() => undefined);
     return () => { alive = false; };
@@ -443,8 +607,10 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       setTimeout(() => findRef.current?.focus(), 0);
     } else if (webShortcut.key === 'record-review') {
       setReviewOpen(true);
+      setReviewFocusNonce((n) => n + 1);
     } else if (webShortcut.key === 'weberrorreport') {
       setErrorReviewOpen(true);
+      setErrorReviewFocusNonce((n) => n + 1);
     }
   }, [webShortcut, sessionId]);
 
@@ -467,7 +633,8 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
     if (errorReportRequest === undefined) return;
     consumeWebErrorReportRequest(sessionId);
     setErrorReviewOpen(true);
-  }, [errorReportRequest, sessionId, consumeWebErrorReportRequest]);
+    setErrorReviewFocusNonce((n) => n + 1);
+  }, [errorReportRequest, sessionId, consumeWebErrorReportRequest, setErrorReviewOpen]);
 
   // 在途下载但本地清单为空（面板挂载晚于 started 事件）→ 拉一次快照，工具条进度条才有数据源。
   const downloadActive = view?.downloadActive ?? 0;
@@ -485,11 +652,62 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   }, [downloadList]);
   useEffect(() => {
     if (downloadActive <= 0 || (downloadList?.length ?? 0) > 0) return;
+    const coord = ensureSessionCoordination(sessionId);
+    const dlGen = coord ? ++coord.webSession.downloadSnapshotGen : 0;
     void window.cyberslots
       .webDownloadSnapshot(sessionId)
-      .then((list) => webDownloadSnapshotSync(sessionId, list))
+      .then((list) => {
+        if (isSessionMemoryDeleted(sessionId)) return;
+        if (coord && coord.webSession.downloadSnapshotGen !== dlGen) return;
+        webDownloadSnapshotSync(sessionId, list);
+      })
       .catch(() => undefined);
   }, [downloadActive, downloadList?.length, sessionId, webDownloadSnapshotSync]);
+
+  // 统一 Tab 级 FIFO 写通道：分配 latestWriteGen → 串行 invoke → 校验 ACK (epoch/ok) → 推进 settledWriteGen 唤醒订阅。
+  const runWebTabWrite = useCallback(
+    <T,>(
+      opEpoch: number,
+      opTabId: string,
+      invoke: () => Promise<T>,
+      onConfirmed?: (res: T, isLatest: boolean) => void,
+      onSettled?: (res: T, isLatest: boolean) => void,
+    ): void => {
+      const canTrack = opEpoch > 0 && Boolean(opTabId);
+      const wg = canTrack ? allocateWebWriteGen(sessionId, opEpoch, opTabId) : 0;
+      const fifoKey = canTrack ? `${sessionId}\0${opEpoch}\0${opTabId}` : sessionId;
+      void webWriteFifo
+        .enqueue(fifoKey, () => Promise.resolve(invoke()))
+        .then((res) => {
+          if (isSessionMemoryDeleted(sessionId)) return;
+          const ackOk =
+            res === undefined ||
+            res === null ||
+            typeof res !== 'object' ||
+            !('ok' in res) ||
+            (res as { ok?: boolean }).ok !== false;
+          const ackEpoch =
+            res && typeof res === 'object' && 'epoch' in res && typeof (res as { epoch?: unknown }).epoch === 'number'
+              ? (res as { epoch: number }).epoch
+              : undefined;
+          if (ackEpoch !== undefined && opEpoch > 0 && ackEpoch !== opEpoch) {
+            if (wg > 0) recordSettledWebWriteGen(sessionId, opEpoch, opTabId, wg);
+            notifyWebSignalChanged(sessionId);
+            return;
+          }
+          const isLatest = wg > 0 ? recordSettledWebWriteGen(sessionId, opEpoch, opTabId, wg) : true;
+          notifyWebSignalChanged(sessionId);
+          if (ackOk) onConfirmed?.(res, isLatest);
+          onSettled?.(res, isLatest);
+        })
+        .catch(() => {
+          if (isSessionMemoryDeleted(sessionId)) return;
+          if (wg > 0) recordSettledWebWriteGen(sessionId, opEpoch, opTabId, wg);
+          notifyWebSignalChanged(sessionId);
+        });
+    },
+    [sessionId],
+  );
 
   // ---------- 地址栏 ----------
   const openUrl = useCallback((raw: string): void => {
@@ -498,10 +716,12 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
     clearAddrBlurTimer();
     setAddrFocused(false);
     addrRef.current?.blur();
+    const tm = peekWebTabMemory(sessionId, tabEpoch, memTabId);
+    if (tm) tm.dirtyUrlInput = null;
     // 地址栏是唯一的「手动输入」通道：webNavigate 允许裸本地路径，并在组不存在时就地建组
     // （不再分流到程序化 webOpen —— 那条通道保持严格 URL 归一化）。
-    void window.cyberslots.webNavigate(sessionId, url).catch(() => undefined);
-  }, [sessionId, clearAddrBlurTimer]);
+    runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webNavigate(sessionId, url));
+  }, [sessionId, tabEpoch, memTabId, clearAddrBlurTimer, runWebTabWrite]);
 
   const loadPool = useCallback((): void => {
     if (!meta.cwd) return;
@@ -571,15 +791,22 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       .catch(() => undefined);
   }, [popped, dockFocus, toggleDockFocus, sessionId, meta.title, meta.cwd]);
 
-  // 地址栏跟随活动 tab 的页面导航（非编辑中时；空白 tab 清空）。
-  // 切 tab 必须无条件换源：新建 tab 的「+」会在 IPC 返回前先把焦点移入地址栏，
-  // 若仍按「编辑中不回写」跳过，新空白 tab 会残留上一个 tab 的 URL。
-  const addressTabIdRef = useRef(activeTabId);
+  // 地址栏跟随活动 tab 的页面导航（非编辑且无未提交 dirtyUrlInput、且当前 tab 无未结算写操作时回写）。
+  const addressTabIdRef = useRef(`${sessionId}\0${tabEpoch}\0${memTabId}`);
   useEffect(() => {
-    const tabChanged = addressTabIdRef.current !== activeTabId;
-    addressTabIdRef.current = activeTabId;
-    if (tabChanged || !addrFocused) setAddress(view?.url ?? '');
-  }, [view?.url, activeTabId, addrFocused]);
+    const k = `${sessionId}\0${tabEpoch}\0${memTabId}`;
+    const tabChanged = addressTabIdRef.current !== k;
+    addressTabIdRef.current = k;
+    const dirty = peekWebTabMemory(sessionId, tabEpoch, memTabId)?.dirtyUrlInput;
+    if (dirty !== null && dirty !== undefined) {
+      if (tabChanged) setAddressState(dirty);
+      return;
+    }
+    if (!tabChanged && !isWebWriteSettled(sessionId, tabEpoch, memTabId)) {
+      return;
+    }
+    if (tabChanged || !addrFocused) setAddressState(view?.url ?? '');
+  }, [view?.url, sessionId, tabEpoch, memTabId, addrFocused, webSignalRev]);
 
   const annotating = view?.annotating ?? false;
   // 刚点击工具栏「批注」按钮或切回主窗控件时，键盘焦点仍在主窗而非 WebContentsView；
@@ -600,28 +827,87 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   );
   const recState = view?.recording;
   const recording = recState?.active ?? false;
+  const wasRecordingRef = useRef(recording);
   // 停录且有步骤 → 弹复核；录制中恒关（页面零占位），交付/丢弃清空后自动关闭。
-  // 手动收起后不再自动弹（reviewDismissed），按钮徽标 / Ctrl+Shift+E 可重开；
-  // 换 tab 换源（recSteps 变化）时按同一口径重判。
+  // 手动收起后按 reviewDismissedStartedAt 记住，切会话/重挂回来不再追弹。
   useEffect(() => {
+    const wasRecording = wasRecordingRef.current;
+    wasRecordingRef.current = recording;
+    const tm = peekWebTabMemory(sessionId, tabEpoch, memTabId);
     if (recording) {
       reviewDismissed.current = false;
+      if (tm) {
+        tm.reviewDismissedStartedAt = null;
+        tm.recordingReview = null;
+      }
+      bumpWebTabPasteEpoch(sessionId, tabEpoch, memTabId);
       setReviewOpen(false);
       return;
     }
-    // 批注触发的隐式停录（annotate() 先停录再激活批注）不是「录完交付」时刻：
-    // 弹层会盖住页面把刚要做的批注挡在半路，只留徽标；回到空闲也不追弹。
-    // suppressNextReview 是按钮侧的**先行**标志（主进程两段式推送里先到的那拍
-    // 还没带上 annotating，只看 annotating 会闪出一层再收掉）。
     if (annotating || suppressNextReview.current) {
       suppressNextReview.current = false;
       reviewDismissed.current = true;
+      if (tm) tm.reviewDismissedStartedAt = recStartedAt ?? 1;
       setReviewOpen(false);
       return;
     }
-    if (recSteps.length > 0 && recSynced && !reviewDismissed.current) setReviewOpen(true);
-    else if (recSteps.length === 0) setReviewOpen(false);
-  }, [recording, annotating, recSteps.length, recSynced, sessionId, activeTabId]);
+    const alreadyDismissed =
+      reviewDismissed.current ||
+      (recStartedAt !== null && tm?.reviewDismissedStartedAt === recStartedAt);
+    if (recSteps.length > 0 && recSynced && !alreadyDismissed) {
+      setReviewOpen(true);
+      if (wasRecording) setReviewFocusNonce((n) => n + 1);
+    } else if (recSteps.length === 0) {
+      setReviewOpen(false);
+    }
+  }, [recording, annotating, recSteps.length, recSynced, sessionId, tabEpoch, memTabId, recStartedAt, setReviewOpen]);
+
+  // strip / list 滚动位置恢复（Tier A web.session）
+  const wsForScroll = peekSessionMemory(sessionId)?.web.session;
+  const tabStripScroll = useScrollPositionRestore({
+    enabled: hasView && !popped,
+    restoreKey: `${sessionId}\0tabStrip`,
+    scrollRef: tabStripRef,
+    savedPosition: wsForScroll ? { left: wsForScroll.tabStripScrollLeft } : null,
+    defaultPosition: { left: 0 },
+    onSave: (pos) => {
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.tabStripScrollLeft = pos.left;
+    },
+  });
+  const bookmarkStripScroll = useScrollPositionRestore({
+    enabled: showBookmarks && (hasView || bookmarks.length > 0),
+    restoreKey: `${sessionId}\0bmStrip`,
+    scrollRef: bookmarkStripRef,
+    savedPosition: wsForScroll ? { left: wsForScroll.bookmarkStripScrollLeft } : null,
+    defaultPosition: { left: 0 },
+    onSave: (pos) => {
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.bookmarkStripScrollLeft = pos.left;
+    },
+  });
+  const acceptListScroll = useScrollPositionRestore({
+    enabled: acceptBatches ? acceptBatches.some((b) => b.pending) : false,
+    restoreKey: `${sessionId}\0acceptList`,
+    scrollRef: acceptListRef,
+    savedPosition: wsForScroll ? { top: wsForScroll.acceptanceUi.scrollTop } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.acceptanceUi.scrollTop = pos.top;
+    },
+  });
+  const annListScroll = useScrollPositionRestore({
+    enabled: anns.length > 0 && !recording && !reviewOpen,
+    restoreKey: `${sessionId}\0annList`,
+    scrollRef: annListRef,
+    savedPosition: wsForScroll ? { top: wsForScroll.annotationsUi.listScrollTop } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const m = ensureSessionMemory(sessionId);
+      if (m) m.web.session.annotationsUi.listScrollTop = pos.top;
+    },
+  });
   const canAnnotate = !!view?.annotateSupported && !meta.raceId;
   // §7.5 OAuth 回退：部分登录服务会拒绝 Electron UA。命中已知登录域时给外部打开入口。
   const oauthFallback = !!view && !popped && /accounts\.google\.com|github\.com\/login|login\.microsoftonline\.com|appleid\.apple\.com/i.test(view.url ?? '');
@@ -639,7 +925,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       <header className="flex shrink-0 flex-col border-b border-line/50 bg-bg-panel/95">
         {/* tab 条（Safari 浮起卡片式标签页；弹出态不显示） */}
         {hasView && !popped && (
-          <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-1.5 pb-1">
+          <div
+            ref={tabStripRef}
+            onScroll={() => tabStripScroll.onScroll()}
+            className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-1.5 pb-1"
+          >
             {tabs.map((tab) => {
               const active = tab.id === activeTabId;
               return (
@@ -657,7 +947,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   >
                     <button
                       className="flex min-w-0 items-center gap-1.5"
-                      onClick={() => void window.cyberslots.webTabActivate(sessionId, tab.id)}
+                      onClick={() => runWebTabWrite(tabEpoch, tab.id, () => window.cyberslots.webTabActivate(sessionId, tab.id))}
                     >
                       {tab.frozen && <Snowflake size={11} className="shrink-0 text-ink-faint" />}
                       {tab.owner === 'agent' && (
@@ -673,7 +963,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                       <button
                         className="shrink-0 rounded-md p-0.5 text-ink-faint opacity-0 transition-all hover:bg-bg/60 hover:text-ink hover:opacity-100 group-hover/tab:opacity-60 disabled:opacity-20"
                         disabled={active && tabs.length < 2}
-                        onClick={() => void window.cyberslots.webTabFreeze(sessionId, tab.id, true)}
+                        onClick={() => runWebTabWrite(tabEpoch, tab.id, () => window.cyberslots.webTabFreeze(sessionId, tab.id, true))}
                       >
                         <Snowflake size={10} />
                       </button>
@@ -684,7 +974,17 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                       className={`shrink-0 rounded-md p-0.5 text-ink-faint transition-all hover:bg-bg/60 hover:text-err hover:opacity-100 group-hover/tab:opacity-60 ${
                         active ? 'opacity-50 hover:opacity-100' : 'opacity-0'
                       }`}
-                      onClick={() => void window.cyberslots.webTabClose(sessionId, tab.id)}
+                      onClick={() => {
+                        // P1-10：先等主进程 webTabClose 成功回执后再清理该 tab 记忆，失败/拒批保留用户草稿与粘贴态。
+                        runWebTabWrite(
+                          tabEpoch,
+                          tab.id,
+                          () => window.cyberslots.webTabClose(sessionId, tab.id),
+                          () => {
+                            deleteWebTabMemory(sessionId, tabEpoch, tab.id);
+                          },
+                        );
+                      }}
                     >
                       <X size={10} />
                     </button>
@@ -697,12 +997,18 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                 className="shrink-0 rounded-lg p-1 text-ink-faint transition-colors hover:bg-bg/40 hover:text-ink disabled:opacity-30"
                 disabled={tabs.length >= tabLimit}
                 onClick={() => {
-                  void Promise.resolve(window.cyberslots.webTabNew(sessionId)).then((res) => {
-                    const r = res as WebTabOpenResult | undefined;
-                    if (r && !r.ok && r.reason === 'tab-limit') {
-                      showToast({ message: t('webTabLimitToast', { n: r.limit ?? tabLimit }), kind: 'warn' });
-                    }
-                  });
+                  runWebTabWrite(
+                    tabEpoch,
+                    memTabId,
+                    () => window.cyberslots.webTabNew(sessionId),
+                    undefined,
+                    (res) => {
+                      const r = res as WebTabOpenResult | undefined;
+                      if (r && !r.ok && r.reason === 'tab-limit') {
+                        showToast({ message: t('webTabLimitToast', { n: r.limit ?? tabLimit }), kind: 'warn' });
+                      }
+                    },
+                  );
                   addrRef.current?.focus();
                 }}
               >
@@ -718,7 +1024,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
               disabled={!view?.canBack}
-              onClick={() => void window.cyberslots.webGoBack(sessionId)}
+              onClick={() => runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webGoBack(sessionId))}
             >
               <ArrowLeft size={13} />
             </button>
@@ -727,7 +1033,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
               disabled={!view?.canForward}
-              onClick={() => void window.cyberslots.webGoForward(sessionId)}
+              onClick={() => runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webGoForward(sessionId))}
             >
               <ArrowRight size={13} />
             </button>
@@ -735,7 +1041,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webReload')} side="bottom">
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
-              onClick={() => void window.cyberslots.webReload(sessionId, false)}
+              onClick={() => runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webReload(sessionId, false))}
             >
               {view?.status === 'loading' ? <BrandSpinner size={13} color="var(--accent)" /> : <RotateCw size={13} />}
             </button>
@@ -757,7 +1063,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                 placeholder={t('webAddressPlaceholder')}
                 spellCheck={false}
                 className="w-full bg-transparent text-[12px] text-ink text-ellipsis placeholder:text-ink-faint outline-none"
-                onChange={(e) => setAddress(e.target.value)}
+                onChange={(e) => setAddress(e.target.value, true)}
                 onFocus={() => { clearAddrBlurTimer(); setAddrFocused(true); loadPool(); loadChromeHistory(); }}
                 onBlur={() => {
                   clearAddrBlurTimer();
@@ -850,6 +1156,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   if (recording) void window.cyberslots.webRecord(sessionId, false);
                   else if (recSteps.length > 0) {
                     setReviewOpen(true);
+                    setReviewFocusNonce((n) => n + 1);
                     // 未对齐（快照失败/换源在途）再拉一次：否则渲染门挡住，点了像没反应。
                     if (!recSynced) setRecSyncNonce((n) => n + 1);
                   }
@@ -888,7 +1195,10 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             <button
               className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${errTotal > 0 ? 'text-err hover:bg-bg/60' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
               disabled={!hasView || errTotal === 0}
-              onClick={() => setErrorReviewOpen(true)}
+              onClick={() => {
+                setErrorReviewOpen(true);
+                setErrorReviewFocusNonce((n) => n + 1);
+              }}
             >
               <TriangleAlert size={13} />
             </button>
@@ -928,15 +1238,6 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   {downloadUnread > 99 ? '99+' : downloadUnread}
                 </span>
               )}
-            </button>
-          </Tip>
-          {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
-          <Tip content={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}>
-            <button
-              className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${dockFocus ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
-              onClick={toggleDockFocus}
-            >
-              {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
             </button>
           </Tip>
           <Tip content={popped ? t('webPopIn') : t('webPopOut')}>
@@ -1034,7 +1335,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
                 onClick={() => {
                   setMenuOpen(false);
-                  void window.cyberslots.webReload(sessionId, true);
+                  runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webReload(sessionId, true));
                 }}
               >
                 {t('webHardReload')}
@@ -1070,7 +1371,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
       </PopoverSurface>
         {/* 书签条（受 showBookmarks 控制；无 view 且无书签时隐藏） */}
         {showBookmarks && (hasView || bookmarks.length > 0) && (
-          <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-0.5 text-[11px]">
+          <div
+            ref={bookmarkStripRef}
+            onScroll={() => bookmarkStripScroll.onScroll()}
+            className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-0.5 text-[11px]"
+          >
             <Tip content={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}>
               <button
                 className={`shrink-0 rounded-md p-1 transition disabled:opacity-30 ${
@@ -1239,7 +1544,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             )}
             <button
               className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              onClick={() => void window.cyberslots.webReload(sessionId, true)}
+              onClick={() => runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webReload(sessionId, true))}
             >
               {t('webReload')}
             </button>
@@ -1291,7 +1596,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
 
       {/* 待验收区块（V1.5 §5.6 验收闭环：批次卡 + 条目级复验，并排对比浮层挂 App 根部） */}
       {pendingBatches.length > 0 && (
-        <div className="max-h-44 shrink-0 overflow-y-auto border-t border-line">
+        <div
+          ref={acceptListRef}
+          onScroll={() => acceptListScroll.onScroll()}
+          className="max-h-44 shrink-0 overflow-y-auto border-t border-line"
+        >
           <div className="border-b border-line/50 px-2.5 py-1 text-[11px] font-medium text-ink-soft">
             {t('webAcceptTitle')}
           </div>
@@ -1349,7 +1658,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           录制时用户注意力在页面里（操作走页内条），批注入口临时让位；复核弹层
           打开时同样不渲染（弹层整面覆盖）。 */}
       {anns.length > 0 && !recording && !reviewOpen && (
-        <div className="max-h-44 shrink-0 overflow-y-auto border-t border-line">
+        <div
+          ref={annListRef}
+          onScroll={() => annListScroll.onScroll()}
+          className="max-h-44 shrink-0 overflow-y-auto border-t border-line"
+        >
           {anns.map((a, i) => (
             <div key={a.id} className="flex items-start gap-2 border-b border-line/50 px-2.5 py-1.5 last:border-b-0">
               <span className="mt-0.5 shrink-0 rounded bg-accent/15 px-1 text-[10px] font-medium text-accent">{i + 1}</span>
@@ -1359,7 +1672,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
               <div className="min-w-0 flex-1">
                 {editingAnn === a.id ? (
                   <input
-                    autoFocus
+                    ref={editingAnnInputRef}
                     value={editingAnnDraft}
                     className="w-full rounded border border-line bg-bg px-1.5 py-0.5 text-[12px] text-ink outline-none focus:border-accent"
                     onChange={(e) => setEditingAnnDraft(e.target.value)}
@@ -1388,6 +1701,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                       onClick={() => {
                         setEditingAnnDraft(a.instruction);
                         setEditingAnn(a.id);
+                        setEditingAnnFocusNonce((n) => n + 1);
                       }}
                     >
                       {a.instruction}
@@ -1436,7 +1750,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
 
       {/* 一键反馈报错复核层：补说明 + 粘贴图片 + 确认发送 */}
       {errorReviewOpen && (
-        <WebErrorReportReview sessionId={sessionId} onClose={() => setErrorReviewOpen(false)} />
+        <WebErrorReportReview
+          sessionId={sessionId}
+          focusNonce={errorReviewFocusNonce}
+          onClose={() => setErrorReviewOpen(false)}
+        />
       )}
 
       {/* 录制复核弹层：步骤清单 + 意图输入 + 粘贴图片 + 交付决策（停录即弹） */}
@@ -1445,7 +1763,13 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           sessionId={sessionId}
           steps={recSteps}
           archived={!!meta.archived}
-          onClose={() => { reviewDismissed.current = true; setReviewOpen(false); }}
+          focusNonce={reviewFocusNonce}
+          onClose={() => {
+            reviewDismissed.current = true;
+            const tm = getOrCreateWebTabMemory(sessionId, tabEpoch, memTabId);
+            if (tm) tm.reviewDismissedStartedAt = recStartedAt ?? 1;
+            setReviewOpen(false);
+          }}
         />
       )}
     </aside>

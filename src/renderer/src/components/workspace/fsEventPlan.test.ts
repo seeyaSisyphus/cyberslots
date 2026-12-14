@@ -121,4 +121,26 @@ describe('planFsEvent —— 删除', () => {
     const p = planFsEvent(deleted('C:\\W\\A.ts', false), view('c:/w/a.ts'), {});
     expect(p.closeCleanFile).toBe('c:/w/a.ts');
   });
+
+  it('多开标签：目录改名同步重关联全部子树标签，目录删除只关干净标签并保留脏标签走探针', () => {
+    const multiView: WorkspacePanelView = {
+      openFiles: [{ path: '/w/src/a.ts' }, { path: '/w/src/b.ts' }, { path: '/w/other.ts' }],
+      activeFilePath: '/w/src/a.ts',
+      file: { path: '/w/src/a.ts' },
+      diff: null,
+    };
+    const mv = planFsEvent(moved('/w/src', '/w/lib', true), multiView, {});
+    expect(mv.movedFiles).toEqual([
+      { oldPath: '/w/src/a.ts', newPath: '/w/lib/a.ts' },
+      { oldPath: '/w/src/b.ts', newPath: '/w/lib/b.ts' },
+    ]);
+
+    const del = planFsEvent(deleted('/w/src', true), multiView, {
+      '/w/src/a.ts': cleanSnap(),
+      '/w/src/b.ts': dirtySnap(),
+    });
+    expect(del.closeCleanFiles).toEqual(['/w/src/a.ts']);
+    expect(del.probeFiles).toEqual(['/w/src/b.ts']);
+    expect(del.probeFile).toBe(true);
+  });
 });

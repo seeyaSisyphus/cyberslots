@@ -153,12 +153,21 @@ describe('FilePreview —— 外部改盘后的 git 基准刷新', () => {
   });
 
   it('路径大小写/分隔符不一致也算命中（Windows 盘符与反斜杠混用）', async () => {
+    await mount(<FilePreview path="C:\\w\\a.ts" root="C:\\w" sessionId={SID} onClose={vi.fn()} />);
+    await settle();
+
+    await pushChange(['c:/w/A.TS']);
+
+    expect(window.cyberslots.gitBaseContent).toHaveBeenCalledTimes(2);
+  });
+
+  it('POSIX 路径大小写严格隔离（/w/A.TS 不误命中 /w/a.ts）', async () => {
     await mount(<FilePreview path={PATH} root={ROOT} sessionId={SID} onClose={vi.fn()} />);
     await settle();
 
-    await pushChange(['\\w\\A.TS']);
+    await pushChange(['/w/A.TS']);
 
-    expect(window.cyberslots.gitBaseContent).toHaveBeenCalledTimes(2);
+    expect(window.cyberslots.gitBaseContent).toHaveBeenCalledTimes(1);
   });
 
   it('挂载即向主进程声明监视本文件（订阅不是单向的）', async () => {

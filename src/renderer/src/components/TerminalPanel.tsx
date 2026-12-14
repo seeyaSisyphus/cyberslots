@@ -13,6 +13,10 @@ import { MessageSquarePlus } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 
 import { useChatStore } from '../store/chatStore';
+import {
+  getTerminalScrollMemory,
+  setTerminalScrollMemory,
+} from '../store/rightPanelMemoryStore';
 import { useT } from '../i18n';
 import { copyText, readClipboardText } from '../lib/clipboard';
 import { isExpandLinkModifiers } from '../shortcuts';
@@ -156,6 +160,17 @@ function readTheme(): Record<string, string> {
   };
 }
 
+function applyTerminalScrollMemory(term: Terminal, sessionId: string, termId: string): void {
+  const saved = getTerminalScrollMemory(sessionId, termId);
+  if (!saved) return;
+  if (saved.atBottom) {
+    term.scrollToBottom();
+  } else {
+    const target = Math.max(0, term.buffer.active.baseY - saved.offsetFromBottomRows);
+    term.scrollToLine(target);
+  }
+}
+
 export default function TerminalPanel({
   termId,
   cwd,
@@ -173,9 +188,12 @@ export default function TerminalPanel({
   const hostRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const scrollReadyRef = useRef(false);
   // hidden 是切换 tab 的瞬时态，effect 里读最新值需走 ref。
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   const [selBtn, setSelBtn] = useState<SelBtnState | null>(null);
   const addSelection = useChatStore((s) => s.addSelection);
 
@@ -267,9 +285,22 @@ export default function TerminalPanel({
       });
     };
 
-    // 选区变化/滚动/尺寸变化都会让按钮位置失效，统一重算（滚动后终点可能已出视口）。
+    const saveScrollMemory = (): void => {
+      if (!scrollReadyRef.current || hiddenRef.current) return;
+      const buf = term.buffer.active;
+      const offset = Math.max(0, buf.baseY - buf.viewportY);
+      setTerminalScrollMemory(sessionIdRef.current, termId, {
+        atBottom: offset === 0,
+        offsetFromBottomRows: offset,
+      });
+    };
+
+    // 选区变化/滚动/尺寸变化都会让按钮位置失效，统一重算；滚动同时记入纯内存 Tier A。
     const offSel = term.onSelectionChange(updateSelBtn);
-    const offScroll = term.onScroll(updateSelBtn);
+    const offScroll = term.onScroll(() => {
+      updateSelBtn();
+      saveScrollMemory();
+    });
     const offResize = term.onResize(updateSelBtn);
 
     // Ctrl+C（有选区时复制而非发 ^C）；Ctrl+Shift+C 恒为复制。复制后保留选区，
@@ -338,6 +369,11 @@ export default function TerminalPanel({
       for (const d of pending) term.write(d);
       pending.length = 0;
       replayed = true;
+      term.write('', () => {
+        if (!alive) return;
+        applyTerminalScrollMemory(term, sessionIdRef.current, termId);
+        scrollReadyRef.current = true;
+      });
     });
     const inputDisp = term.onData((data) => void window.cyberslots.terminalInput(termId, data));
 
@@ -359,7 +395,15 @@ export default function TerminalPanel({
     void document.fonts?.ready?.then(() => {
       if (alive) syncSize();
     });
-    term.focus();
+    // 仅当前可见且焦点不在文本输入框内时自动聚焦终端，防止后台 tab 预挂载或回退抢走输入焦点。
+    if (!hiddenRef.current) {
+      const active = document.activeElement;
+      const inEditable =
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        (active instanceof HTMLElement && active.isContentEditable);
+      if (!inEditable) term.focus();
+    }
 
     // 运行时切明暗模式 → 重读主题（含 ANSI 调色板），否则旧终端留着
     // 另一套明暗的颜色会直接不可读。
@@ -369,6 +413,8 @@ export default function TerminalPanel({
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mode'] });
 
     return () => {
+      saveScrollMemory();
+      scrollReadyRef.current = false;
       alive = false;
       ro.disconnect();
       mo.disconnect();
@@ -383,6 +429,17 @@ export default function TerminalPanel({
       // 后端 shell 保留（不 dispose）—— 关 tab 时由 store.removeTerminal 收尾。
     };
   }, [termId, cwd]);
+
+  // 切回终端 tab（hidden false）后恢复已记忆的滚屏高度（display:none 切回可能重置 viewportY）。
+  useEffect(() => {
+    if (hidden) return;
+    const term = termRef.current;
+    if (!term || !scrollReadyRef.current) return;
+    const raf = requestAnimationFrame(() => {
+      if (termRef.current === term) applyTerminalScrollMemory(term, sessionId, termId);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [hidden, sessionId, termId]);
 
   // hidden 时保持挂载（xterm 缓冲保活），显示时 ResizeObserver 触发重排。
   // 宽度由 RightDock 统一管理（dock 左缘把手拖拽）。

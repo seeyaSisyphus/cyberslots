@@ -23,6 +23,7 @@ import { getSessionActivityMap } from './hooks/useSessionActivity';
 import { anyOverlayOpen as anyLayerOverlayOpen, getSurfaces } from './layers/layerStore';
 import { latestLegacyEscapeOrder } from './layers/escapeOrder';
 import { anyPopoverSurfaceOpen } from './components/PopoverSurface';
+import { getOpenFiles } from './components/workspace/workspaceTabs';
 import {
   applyFilter,
   filterEmptyGroups,
@@ -348,6 +349,36 @@ export function installGlobalShortcuts(): () => void {
       if (!view?.annotateSupported) return;
       e.preventDefault();
       void window.cyberslots.webAnnotate(id, !view.annotating).catch(() => undefined);
+      return;
+    }
+
+    // Ctrl/Cmd+B：收起/展开右侧工作区的文件树或变更列表（仅当右侧面板处于 files/changes 且有打开详情时生效）。
+    // CodeMirror 编辑区内照常生效（对齐 VS Code Ctrl+B 习惯）；终端与覆盖层让位。
+    // 优先经自定义事件交由挂载中的 WorkspacePanel 走统一布局命令（窄态单栏翻 narrowShowList，
+    // 宽屏翻 listCollapsed）；面板未挂载时回落直接更新 store。
+    if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+      if (e.repeat) return;
+      if (inTerminal(target)) return;
+      if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
+      const s = useChatStore.getState();
+      const id = s.activeSessionId;
+      if (!id) return;
+      const rp = s.rightPanels[id];
+      if (!rp?.open) return;
+      const view = s.workspaceViews[id];
+      const activeTab =
+        rp.activeTab === 'files' && getOpenFiles(view).length > 0
+          ? 'files'
+          : rp.activeTab === 'changes' && view?.diff
+            ? 'changes'
+            : null;
+      if (!activeTab) return;
+      e.preventDefault();
+      const detail = { sessionId: id, tab: activeTab, handled: false };
+      window.dispatchEvent(new CustomEvent('cs:toggle-workspace-list', { detail }));
+      if (!detail.handled) {
+        s.toggleWorkspaceListCollapsed(id, activeTab);
+      }
       return;
     }
 

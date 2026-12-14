@@ -17,7 +17,6 @@ import {
 import {
   applyRaceResultPatched,
   applySessionMessagesTruncated,
-  cleanupDeletedSidechatHostArtifacts,
   mutateUi,
   seedEffortsFromMetas,
   sessionMetasEqual,
@@ -25,7 +24,6 @@ import {
 import {
   applyEnvelopeBatch,
   chatRuntimeFlags,
-  cleanupSessionRuntime,
   flushDeferredEvictSessionHistories,
   hasInFlightModelSwitch,
 } from './chatStoreRuntime';
@@ -41,7 +39,13 @@ import {
 } from './webPermissionStore';
 import { initXAgentSubscriptions } from './xagentStore';
 import { initSessionLinkSubscriptions } from './sessionLinkStore';
-import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
+import { captureInteractionRequestTime } from './interactionStateStore';
+import {
+  buildStorePatchForRemovedSessions,
+  disposeRemovedSessionsEffects,
+  reconcileLiveSessionMemories,
+} from './sessionMemoryLifecycle';
+import { pruneStaleWebEpochs } from './rightPanelMemoryStore';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 
 /** 选择器展开触发的懒刷新节流 — 展开重读的意图是「改完 catalog 无需重启
@@ -382,7 +386,7 @@ export function createChatCatalogInitActions(
         efforts: restoredEfforts,
         queues: { ...restoredQueues, ...s.queues },
       }));
-      reconcileInteractionSessions(sessions.map((m) => m.id), sessionsRequestedAt);
+      reconcileLiveSessionMemories(sessions, sessionsRequestedAt);
       const externalTarget = get().externalProjectTarget;
       if (externalTarget) {
         const matched = sessions.find(
@@ -436,63 +440,36 @@ export function createChatCatalogInitActions(
         // 改名/归档/置顶等展示态变更不刷 updatedAt，只比时间戳会把标题广播整表丢掉
         //（手机端自动命名的标题在桌面永远不生效，直到下一次无关活动）。
         if (sessionMetasEqual(prevSessions, next)) return;
-        // 远端删除或主进程自动回收（如临时 XAgent/赛马子会话）时同步回收模块级游标与孤儿 ui。
+        // 远端删除或主进程自动回收（如临时 XAgent/赛马子会话）时同步回收模块级游标与孤儿 ui/rightPanel 内存。
         const nextIds = new Set(next.map((m) => m.id));
-        reconcileInteractionSessions(nextIds, captureInteractionRequestTime());
+        reconcileLiveSessionMemories(next, captureInteractionRequestTime());
         const removedIds: string[] = [];
         for (const m of prevSessions) {
-          if (!nextIds.has(m.id)) {
-            removedIds.push(m.id);
-            cleanupSessionRuntime(m.id);
-          }
+          if (!nextIds.has(m.id)) removedIds.push(m.id);
+        }
+        const snapshotBefore = { terminals: get().terminals, draftAttachments: get().draftAttachments };
+        if (removedIds.length > 0) {
+          disposeRemovedSessionsEffects(removedIds, snapshotBefore, nextIds);
         }
         set((s) => {
-          let ui = s.ui;
-          let copied = false;
-          const ensureUiCopy = (): void => {
-            if (!copied) {
-              ui = { ...ui };
-              copied = true;
-            }
-          };
-          let pendingFilePreview = s.pendingFilePreview;
-          let workspaceViews = s.workspaceViews;
-          let filePreviewViews = s.filePreviewViews;
-          if (removedIds.length > 0) {
-            for (const id of removedIds) {
-              if (id in ui) {
-                ensureUiCopy();
-                delete ui[id];
-              }
-              const deletedMeta = prevSessions.find((m) => m.id === id);
-              if (deletedMeta?.sidechat) {
-                const cleanup = cleanupDeletedSidechatHostArtifacts(
-                  { pendingFilePreview, workspaceViews, filePreviewViews, webViews: s.webViews },
-                  deletedMeta,
-                  next,
-                );
-                if (cleanup.pendingFilePreview) pendingFilePreview = cleanup.pendingFilePreview;
-                if (cleanup.workspaceViews) workspaceViews = cleanup.workspaceViews;
-                if (cleanup.filePreviewViews) filePreviewViews = cleanup.filePreviewViews;
-              }
-            }
-          }
+          const cleanupPatch =
+            removedIds.length > 0 ? buildStorePatchForRemovedSessions(s, removedIds, next) : {};
+          const ui = { ...(cleanupPatch.ui ?? s.ui) };
+          let uiChanged = cleanupPatch.ui !== undefined;
           // 权威会话列表广播时校准 ui.models.current，避免无在途 setModel 时选择器仍停留在旧乐观值。
           for (const m of next) {
             const curUi = ui[m.id];
             if (!curUi || !m.modelId || hasInFlightModelSwitch(m.id)) continue;
             if (curUi.models.current !== m.modelId) {
-              ensureUiCopy();
+              uiChanged = true;
               ui[m.id] = { ...curUi, models: { ...curUi.models, current: m.modelId } };
             }
           }
           return {
+            ...cleanupPatch,
             sessions: next,
             efforts: seedEffortsFromMetas(s.efforts, next),
-            ...(ui !== s.ui ? { ui } : {}),
-            ...(pendingFilePreview !== s.pendingFilePreview ? { pendingFilePreview } : {}),
-            ...(workspaceViews !== s.workspaceViews ? { workspaceViews } : {}),
-            ...(filePreviewViews !== s.filePreviewViews ? { filePreviewViews } : {}),
+            ...(uiChanged ? { ui } : {}),
           };
         });
         flushDeferredEvictSessionHistories(set, get);
@@ -659,8 +636,36 @@ export function createChatCatalogInitActions(
       // 内置浏览器：视图状态分桶推送 + 批注提交 + view 内白名单快捷键。
       webEventUnsubscribe?.();
       webEventUnsubscribe = window.cyberslots.onWebEvent((state) => {
+        const incomingEpoch = state.epoch ?? 0;
+        const curPrev = get().webViews[state.sessionId];
+        const prevEpoch = curPrev?.epoch ?? 0;
+        // 拒绝旧代次（如异步关组前遗留回调或乱序帧）回滚当前有效视图组状态
+        if (
+          curPrev &&
+          curPrev.status !== 'off' &&
+          state.status !== 'off' &&
+          incomingEpoch > 0 &&
+          prevEpoch > 0 &&
+          incomingEpoch < prevEpoch
+        ) {
+          return;
+        }
+        if (state.status === 'off') {
+          pruneStaleWebEpochs(state.sessionId, 0);
+        } else if (incomingEpoch > 0) {
+          pruneStaleWebEpochs(state.sessionId, incomingEpoch);
+        }
         set((s) => {
           const prev = s.webViews[state.sessionId];
+          if (
+            prev &&
+            prev.status !== 'off' &&
+            state.status !== 'off' &&
+            incomingEpoch > 0 &&
+            (prev.epoch ?? 0) > incomingEpoch
+          ) {
+            return {};
+          }
           const panel = s.rightPanels[state.sessionId];
           let rightPanels = s.rightPanels;
           // 弹出/回嵌联动右侧面板：弹出时收起，回嵌后重新展开（仅 web tab）。
@@ -691,9 +696,12 @@ export function createChatCatalogInitActions(
         : undefined;
       webRecordingUnsubscribe?.();
       webRecordingUnsubscribe = window.cyberslots.onWebRecordingEvent((evt) => {
-        // 录制步骤**归属各自 tab**（主进程按活动 tab 持有清单）：切走瞬间的收口步
-        // 属于后台 tab，不能混进当前展示的清单；切回该 tab 时由快照整体换源恢复。
-        const activeTabId = get().webViews[evt.sessionId]?.activeTabId;
+        // 录制步骤**归属各自 `(epoch, tabId)`**：切走瞬间或旧组销毁前的收口步绝不混入新组/新 tab。
+        const view = get().webViews[evt.sessionId];
+        if (!view || view.status === 'off') return;
+        const curEpoch = view.epoch && view.epoch > 0 ? view.epoch : 1;
+        if (evt.epoch !== undefined && evt.epoch > 0 && evt.epoch !== curEpoch) return;
+        const activeTabId = view.activeTabId;
         if (activeTabId && evt.tabId && evt.tabId !== activeTabId) return;
         get().appendWebRecordingStep(evt.sessionId, evt.step, evt.index);
       });

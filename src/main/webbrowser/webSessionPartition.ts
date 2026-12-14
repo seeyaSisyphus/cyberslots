@@ -492,6 +492,7 @@ export function handleDidNavigate(
   tab: WebTab,
   isMainFrame: boolean,
   send: (channel: string, payload: unknown) => void,
+  epoch?: number,
 ): void {
   if (!isMainFrame || tab.debugPendingDocumentSeq === undefined) return;
   const current = tab.debugPendingDocumentSeq;
@@ -507,7 +508,16 @@ export function handleDidNavigate(
     console: tab.debugPending.console.filter((entry) => entry.navigationId === current),
     network: tab.debugPending.network.filter((entry) => entry.navigationId === current),
   };
-  if (tab.debugWatch) send(IPC.webDebugEvent, { sessionId: id, console: [], network: [], reset: true });
+  if (tab.debugWatch) {
+    send(IPC.webDebugEvent, {
+      sessionId: id,
+      ...(epoch !== undefined ? { epoch } : {}),
+      tabId: tab.id,
+      console: [],
+      network: [],
+      reset: true,
+    });
+  }
 }
 
 export function handleDidFailNavigation(tab: WebTab, isMainFrame: boolean): void {

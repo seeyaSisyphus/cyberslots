@@ -7,7 +7,7 @@
 import type { BrowserWindow, WebContentsView } from 'electron';
 import { IPC } from '../../shared/ipc';
 import { cutText } from '../../shared/text';
-import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebTabOwner } from '../../shared/webBrowser';
+import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebTabOwner, type WebWriteAck } from '../../shared/webBrowser';
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
@@ -1033,7 +1033,14 @@ export class WebAgentBridgeHost {
       tab.debugPending.network = [];
     }
     if (tab.debugWatch && tab.id === g.activeTabId) {
-      this.env.send(IPC.webDebugEvent, { sessionId: groupSessionId, console: [], network: [], reset: target === 'all' && cutoff === undefined });
+      this.env.send(IPC.webDebugEvent, {
+        sessionId: groupSessionId,
+        epoch: g.epoch,
+        tabId: tab.id,
+        console: [],
+        network: [],
+        reset: target === 'all' && cutoff === undefined,
+      });
     }
     this.env.pushState(g);
     return true;
@@ -1228,20 +1235,34 @@ export class WebAgentBridgeHost {
     const pending = tab.debugPending;
     if (!pending.console.length && !pending.network.length) return;
     tab.debugPending = { console: [], network: [] };
-    if (this.env.groups.get(g.sessionId) !== g) return;
-    this.env.send(IPC.webDebugEvent, { sessionId: g.sessionId, console: pending.console, network: pending.network });
+    if (this.env.groups.get(g.sessionId) !== g || tab.id !== g.activeTabId) return;
+    this.env.send(IPC.webDebugEvent, {
+      sessionId: g.sessionId,
+      epoch: g.epoch,
+      tabId: tab.id,
+      console: pending.console,
+      network: pending.network,
+    });
   }
 
-  debugClear(sessionId: string): void {
+  debugClear(sessionId: string): WebWriteAck {
     const g = this.env.groups.get(sessionId);
-    if (!g) return;
+    if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.env.activeTab(g);
     tab.consoleLog = [];
     tab.recentConsoleFingerprints?.clear();
     clearNetBuffers(tab);
     tab.debugPending = { console: [], network: [] };
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
-    this.env.send(IPC.webDebugEvent, { sessionId, console: [], network: [], reset: true });
+    this.env.send(IPC.webDebugEvent, {
+      sessionId,
+      epoch: g.epoch,
+      tabId: tab.id,
+      console: [],
+      network: [],
+      reset: true,
+    });
+    return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
   }
 
   debugDrawerToggle(sessionId: string): void {

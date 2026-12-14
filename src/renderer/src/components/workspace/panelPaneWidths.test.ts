@@ -81,4 +81,23 @@ describe('derivePaneLayout', () => {
       expect(layout.listWidth + layout.previewWidth + layout.dividerWidth).toBe(800);
     }
   });
+
+  it.each(TABS)('%s: listCollapsed collapses the list pane to 0 and expands detail to full width when preview is open', (tab) => {
+    const collapsed = derivePaneLayout({ tab, panelWidth: 800, hasPreview: true, preferPaneWidth: 240, listCollapsed: true });
+    expect(collapsed).toMatchObject({
+      mode: 'collapsed-list',
+      listWidth: 0,
+      previewWidth: 800,
+      dividerWidth: 0,
+    });
+
+    // 无详情态即使传 listCollapsed=true 也绝不收起列表（否则面板全空）
+    const noPreview = derivePaneLayout({ tab, panelWidth: 800, hasPreview: false, preferPaneWidth: 240, listCollapsed: true });
+    expect(noPreview).toMatchObject({
+      mode: 'split',
+      listWidth: 800,
+      previewWidth: 0,
+      dividerWidth: 0,
+    });
+  });
 });

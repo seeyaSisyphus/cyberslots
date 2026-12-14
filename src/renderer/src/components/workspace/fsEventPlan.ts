@@ -14,20 +14,32 @@
  */
 
 import type { FilePreviewViewState, FsPathEvent, WorkspacePanelView } from '../../store/chatStore';
-import { isSameOrUnder, pathKeyEq, rebasePath } from '../../store/chatStore';
+import {
+  isPathSameOrUnder,
+  panelPathEq,
+  rebaseCanonicalPath,
+  type CanonicalPathOptions,
+} from '../../store/rightPanelMemoryStore';
+import { findFilePreviewSnap, getActiveFile, getOpenFiles, isFilePreviewSnapDirty } from './workspaceTabs';
 
 export interface FsEventPlan {
   /** 快照键迁移范围（按事件自身 old→new；dir=true 覆盖整棵子树）。无命中时也传，
    *  由 store 侧自行判空（无命中不写入，零副作用）。 */
   moveSnapshots: { oldPath: string; newPath: string; dir: boolean } | null;
-  /** 打开中的文件应重关联到的新路径（null = 不涉及）。 */
+  /** 当前激活文件应重关联到的新路径（null = 不涉及；保留兼容旧调用方/单测）。 */
   filePath: string | null;
+  /** 所有命中改名/移动的已打开标签路径映射（空数组 = 不涉及）。 */
+  movedFiles: Array<{ oldPath: string; newPath: string }>;
   /** 打开中的 diff 应重关联到的新路径（null = 不涉及）。 */
   diffPath: string | null;
-  /** 命中删除且**无**未保存改动 → 关闭该预览并清快照（值为被删路径）。 */
+  /** 当前激活文件命中删除且干净（保留兼容旧调用方/单测）。 */
   closeCleanFile: string | null;
+  /** 所有命中删除且**无**未保存改动的已打开文件标签（关闭并清快照）。 */
+  closeCleanFiles: string[];
   /** 命中删除且**有**未保存改动 → 触发探针（不关闭）。 */
   probeFile: boolean;
+  /** 所有命中删除且有未保存改动的已打开文件路径。 */
+  probeFiles: string[];
   /** 命中删除 → 关闭该 diff 视图。 */
   closeDiff: boolean;
 }
@@ -35,41 +47,61 @@ export interface FsEventPlan {
 const IDLE: FsEventPlan = {
   moveSnapshots: null,
   filePath: null,
+  movedFiles: [],
   diffPath: null,
   closeCleanFile: null,
+  closeCleanFiles: [],
   probeFile: false,
+  probeFiles: [],
   closeDiff: false,
 };
 
 /** 路径是否命中「被删对象」（目录删除命中其整棵子树）。 */
-function hitByDelete(p: string, ev: FsPathEvent): boolean {
-  return ev.dir ? isSameOrUnder(p, ev.path) : pathKeyEq(p, ev.path);
+function hitByDelete(p: string, ev: FsPathEvent, pathOpts?: CanonicalPathOptions): boolean {
+  return ev.dir ? isPathSameOrUnder(p, ev.path, pathOpts) : panelPathEq(p, ev.path, pathOpts);
 }
 
 export function planFsEvent(
   ev: FsPathEvent,
   view: WorkspacePanelView | undefined,
   snapshots: Record<string, FilePreviewViewState | undefined> | undefined,
+  pathOpts?: CanonicalPathOptions,
 ): FsEventPlan {
+  const openFiles = getOpenFiles(view);
+  const activeFile = getActiveFile(view, pathOpts);
+
   if (ev.kind === 'moved' && ev.newPath) {
     const newPath = ev.newPath;
+    const movedFiles: Array<{ oldPath: string; newPath: string }> = [];
+    for (const f of openFiles) {
+      const next = rebaseCanonicalPath(f.path, ev.path, newPath, ev.dir, pathOpts);
+      if (next) movedFiles.push({ oldPath: f.path, newPath: next });
+    }
     return {
       ...IDLE,
       moveSnapshots: { oldPath: ev.path, newPath, dir: ev.dir },
-      filePath: view?.file ? rebasePath(view.file.path, ev.path, newPath, ev.dir) : null,
-      diffPath: view?.diff ? rebasePath(view.diff.path, ev.path, newPath, ev.dir) : null,
+      filePath: activeFile ? rebaseCanonicalPath(activeFile.path, ev.path, newPath, ev.dir, pathOpts) : null,
+      movedFiles,
+      diffPath: view?.diff ? rebaseCanonicalPath(view.diff.path, ev.path, newPath, ev.dir, pathOpts) : null,
     };
   }
   if (ev.kind !== 'deleted') return IDLE;
 
-  const file = view?.file;
-  const snap = file ? snapshots?.[file.path] : undefined;
-  const dirty = snap?.draft !== undefined && snap.draft !== snap.baseline;
-  const fileHit = !!file && hitByDelete(file.path, ev);
+  const closeCleanFiles: string[] = [];
+  const probeFiles: string[] = [];
+  for (const f of openFiles) {
+    if (!hitByDelete(f.path, ev, pathOpts)) continue;
+    const snap = findFilePreviewSnap(snapshots, f.path, pathOpts)?.snap;
+    if (isFilePreviewSnapDirty(snap)) probeFiles.push(f.path);
+    else closeCleanFiles.push(f.path);
+  }
+  const activeClean = activeFile && closeCleanFiles.some((p) => panelPathEq(p, activeFile.path, pathOpts)) ? activeFile.path : null;
   return {
     ...IDLE,
-    closeCleanFile: fileHit && !dirty ? file.path : null,
-    probeFile: fileHit && dirty,
-    closeDiff: !!view?.diff && hitByDelete(view.diff.path, ev),
+    closeCleanFile: activeClean,
+    closeCleanFiles,
+    probeFile: probeFiles.length > 0,
+    probeFiles,
+    closeDiff: !!view?.diff && hitByDelete(view.diff.path, ev, pathOpts),
   };
 }

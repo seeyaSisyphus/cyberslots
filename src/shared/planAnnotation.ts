@@ -6,6 +6,7 @@
  *  - 「根据批注重审方案」把清单组装成 prompt，按引擎走 claude deny-message / 其余引擎应答后补发。
  */
 
+import { SessionScopedRegistry } from './sessionScopedRegistry';
 import { cutText } from './text';
 import { engineManifest, enginePlanReviewNoteStrategy } from './engines';
 
@@ -14,6 +15,14 @@ export interface PlanAnnotation {
   /** 锚定的选中文字；自由附言（底部输入框直填）为空串。 */
   selectedText: string;
   comment: string;
+  /** 正文定位状态：anchored = 当前正文唯一命中或自由附言；stale = 同 msgId 正文变动后无法唯一重锚（仍保留批注文本供显式展示）。 */
+  status?: 'anchored' | 'stale';
+  /** 选中文字前上下文窗口，用于同 previewMsgId 正文局部修改后唯一重锚。 */
+  contextPrefix?: string;
+  /** 选中文字后上下文窗口。 */
+  contextSuffix?: string;
+  /** 写入/最后确认该批注时的正文内容指纹。 */
+  planContentSig?: string;
 }
 
 export interface PlanAnnotationPopup {
@@ -60,10 +69,172 @@ interface DomTextLike extends DomNodeLike {
 /** `NodeFilter.SHOW_TEXT` 的数值（shared 不引 DOM lib，故用字面量；规范恒定 4）。 */
 const SHOW_TEXT = 4;
 
-/** 在容器的 DOM 文本节点中查找 searchText，返回对应的 Range； */
+const CONTEXT_WINDOW_CHARS = 32;
+
+function scoreContextMatch(
+  full: string,
+  startIdx: number,
+  matchLen: number,
+  contextPrefix?: string,
+  contextSuffix?: string,
+): number {
+  let score = 0;
+  if (contextPrefix) {
+    const before = full.slice(Math.max(0, startIdx - contextPrefix.length), startIdx);
+    const maxLen = Math.min(before.length, contextPrefix.length);
+    for (let i = 1; i <= maxLen; i += 1) {
+      if (before[before.length - i] === contextPrefix[contextPrefix.length - i]) score += 1;
+      else break;
+    }
+  }
+  if (contextSuffix) {
+    const afterStart = startIdx + matchLen;
+    const after = full.slice(afterStart, afterStart + contextSuffix.length);
+    const maxLen = Math.min(after.length, contextSuffix.length);
+    for (let i = 0; i < maxLen; i += 1) {
+      if (after[i] === contextSuffix[i]) score += 1;
+      else break;
+    }
+  }
+  return score;
+}
+
+function collectOccurrences(haystack: string, needle: string): number[] {
+  if (!needle) return [];
+  const out: number[] = [];
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx < 0) break;
+    out.push(idx);
+    pos = idx + Math.max(1, needle.length);
+  }
+  return out;
+}
+
+function stripInlineMarkdown(md: string): string {
+  return md
+    .replace(/```[\s\S]*?```/g, (m) => m.replace(/```[^\n]*\n?|\n?```/g, ''))
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+}
+
+/** 从原文提取选中片段前后各 32 字符的上下文窗口（用于正文局部改写后的唯一重锚定）。 */
+export function extractAnnotationContext(
+  body: string,
+  searchText: string,
+  occOffset?: number,
+): { contextPrefix: string; contextSuffix: string } {
+  if (!body || !searchText) return { contextPrefix: '', contextSuffix: '' };
+  let idx = occOffset !== undefined && occOffset >= 0 ? occOffset : body.indexOf(searchText);
+  let target = body;
+  if (idx < 0) {
+    target = stripInlineMarkdown(body);
+    idx = target.indexOf(searchText);
+  }
+  if (idx < 0) {
+    const normTarget = target.replace(/\s+/g, ' ');
+    const normSearch = searchText.replace(/\s+/g, ' ').trim();
+    const nIdx = normSearch ? normTarget.indexOf(normSearch) : -1;
+    if (nIdx < 0) return { contextPrefix: '', contextSuffix: '' };
+    return {
+      contextPrefix: normTarget.slice(Math.max(0, nIdx - CONTEXT_WINDOW_CHARS), nIdx),
+      contextSuffix: normTarget.slice(nIdx + normSearch.length, nIdx + normSearch.length + CONTEXT_WINDOW_CHARS),
+    };
+  }
+  return {
+    contextPrefix: target.slice(Math.max(0, idx - CONTEXT_WINDOW_CHARS), idx),
+    contextSuffix: target.slice(idx + searchText.length, idx + searchText.length + CONTEXT_WINDOW_CHARS),
+  };
+}
+
+/** 同 previewMsgId 正文变更后重锚定批注：精确/上下文唯一匹配 → 'anchored'；消失或歧义 → 'stale'（永不丢弃用户批注）。 */
+export function reanchorPlanAnnotations(
+  annotations: readonly PlanAnnotation[],
+  newBody: string,
+  newSig: string,
+): { changed: boolean; next: PlanAnnotation[] } {
+  if (annotations.length === 0) return { changed: false, next: annotations as PlanAnnotation[] };
+  let changed = false;
+  const plainBody = stripInlineMarkdown(newBody);
+  const normBody = plainBody.replace(/\s+/g, ' ');
+  const next = annotations.map((a): PlanAnnotation => {
+    if (!a.selectedText) {
+      if (a.status === 'anchored' && a.planContentSig === newSig) return a;
+      changed = true;
+      return { ...a, status: 'anchored', planContentSig: newSig };
+    }
+    if (a.planContentSig === newSig && a.status) return a;
+
+    let searchTarget = newBody;
+    let searchNeedle = a.selectedText;
+    let occs = collectOccurrences(searchTarget, searchNeedle);
+    if (occs.length === 0) {
+      searchTarget = plainBody;
+      occs = collectOccurrences(searchTarget, searchNeedle);
+    }
+    if (occs.length === 0) {
+      searchTarget = normBody;
+      searchNeedle = a.selectedText.replace(/\s+/g, ' ').trim();
+      occs = collectOccurrences(searchTarget, searchNeedle);
+    }
+
+    if (occs.length === 1) {
+      const off = occs[0]!;
+      const ctx = extractAnnotationContext(searchTarget, searchNeedle, off);
+      changed = true;
+      return {
+        ...a,
+        status: 'anchored',
+        contextPrefix: ctx.contextPrefix,
+        contextSuffix: ctx.contextSuffix,
+        planContentSig: newSig,
+      };
+    }
+
+    if (occs.length > 1 && (a.contextPrefix || a.contextSuffix)) {
+      let bestIdx = -1;
+      let bestScore = 0;
+      let tied = false;
+      for (const off of occs) {
+        const s = scoreContextMatch(searchTarget, off, searchNeedle.length, a.contextPrefix, a.contextSuffix);
+        if (s > bestScore) {
+          bestScore = s;
+          bestIdx = off;
+          tied = false;
+        } else if (s === bestScore && s > 0) {
+          tied = true;
+        }
+      }
+      if (bestIdx >= 0 && bestScore > 0 && !tied) {
+        const ctx = extractAnnotationContext(searchTarget, searchNeedle, bestIdx);
+        changed = true;
+        return {
+          ...a,
+          status: 'anchored',
+          contextPrefix: ctx.contextPrefix,
+          contextSuffix: ctx.contextSuffix,
+          planContentSig: newSig,
+        };
+      }
+    }
+
+    changed = true;
+    return { ...a, status: 'stale', planContentSig: newSig };
+  });
+  return { changed, next };
+}
+
+/** 在容器的 DOM 文本节点中查找 searchText（支持可选上下文窗口消歧），返回对应的 Range； */
 export function findTextRange(
   container: DomNodeLike,
   searchText: string,
+  contextPrefix?: string,
+  contextSuffix?: string,
 ): ReturnType<DomDocumentLike['createRange']> | null {
   // R2 shared 纯净性：本文件**禁止直接碰 DOM 全局**（document/window/…）——
   // 一律走传入节点的 ownerDocument；类型也走结构化接口（不引 lib.dom）。
@@ -74,15 +245,17 @@ export function findTextRange(
   let n: DomNodeLike | null;
   while ((n = walker.nextNode())) nodes.push(n as DomTextLike);
 
-  // 精确匹配（单节点 —— 覆盖 90% 场景）
-  for (const tn of nodes) {
-    const c = tn.textContent ?? '';
-    const idx = c.indexOf(searchText);
-    if (idx >= 0) {
-      const r = doc.createRange();
-      r.setStart(tn, idx);
-      r.setEnd(tn, idx + searchText.length);
-      return r;
+  // 仅当无上下文消歧需求时走单节点快速精确匹配（覆盖 90% 场景）
+  if (!contextPrefix && !contextSuffix) {
+    for (const tn of nodes) {
+      const c = tn.textContent ?? '';
+      const idx = c.indexOf(searchText);
+      if (idx >= 0) {
+        const r = doc.createRange();
+        r.setStart(tn, idx);
+        r.setEnd(tn, idx + searchText.length);
+        return r;
+      }
     }
   }
 
@@ -97,14 +270,27 @@ export function findTextRange(
     }
   }
 
-  // 先精确搜索拼接后全文
-  let idx = full.indexOf(searchText);
-  if (idx >= 0 && idx + searchText.length <= charMap.length) {
-    const r = doc.createRange();
-    r.setStart(charMap[idx]!.node, charMap[idx]!.offset);
-    const e = charMap[idx + searchText.length - 1]!;
-    r.setEnd(e.node, e.offset + 1);
-    return r;
+  // 先精确搜索拼接后全文（含上下文消歧）
+  const occs = collectOccurrences(full, searchText);
+  if (occs.length > 0) {
+    let idx = occs[0]!;
+    if (occs.length > 1 && (contextPrefix || contextSuffix)) {
+      let bestScore = -1;
+      for (const off of occs) {
+        const s = scoreContextMatch(full, off, searchText.length, contextPrefix, contextSuffix);
+        if (s > bestScore) {
+          bestScore = s;
+          idx = off;
+        }
+      }
+    }
+    if (idx + searchText.length <= charMap.length) {
+      const r = doc.createRange();
+      r.setStart(charMap[idx]!.node, charMap[idx]!.offset);
+      const e = charMap[idx + searchText.length - 1]!;
+      r.setEnd(e.node, e.offset + 1);
+      return r;
+    }
   }
 
   // whitespace-normalized 降级（选区含 \n 但 DOM 无 \n 的情况）
@@ -112,7 +298,7 @@ export function findTextRange(
   const ns = norm(searchText);
   if (!ns) return null;
   const nf = norm(full);
-  idx = nf.indexOf(ns);
+  const idx = nf.indexOf(ns);
   if (idx < 0) return null;
 
   // 建立 normalized→original 下标映射
@@ -140,8 +326,91 @@ export function clampedQuote(s: string, max = 80): string {
   return s.length > max ? cutText(s, max) + '…' : s;
 }
 
-/** 模块级缓存：批注按 sessionId+text 存储，组件卸载/重挂不丢失。 */
-export const annotationCache = new Map<string, PlanAnnotation[]>();
+/** Tier A 会话级计划批注注册表：会话存活期内永不 LRU 淘汰，随会话删除同步释放。 */
+const annotationRegistry = new SessionScopedRegistry({ evictionPolicy: { kind: 'session-bound' } });
+const annotationSessionBuckets = annotationRegistry.createMap<string, Map<string, PlanAnnotation[]>>();
+
+function sessionKeyOfAnnotationCacheKey(cacheKey: string): string {
+  const sep = cacheKey.indexOf('\0');
+  return sep >= 0 ? cacheKey.slice(0, sep) : cacheKey;
+}
+
+class SessionScopedAnnotationCache implements Map<string, PlanAnnotation[]> {
+  readonly [Symbol.toStringTag] = 'Map';
+
+  get size(): number {
+    let total = 0;
+    for (const bucket of annotationSessionBuckets.values()) total += bucket.size;
+    return total;
+  }
+
+  get(key: string): PlanAnnotation[] | undefined {
+    return annotationSessionBuckets.get(sessionKeyOfAnnotationCacheKey(key))?.get(key);
+  }
+
+  has(key: string): boolean {
+    return annotationSessionBuckets.get(sessionKeyOfAnnotationCacheKey(key))?.has(key) ?? false;
+  }
+
+  set(key: string, value: PlanAnnotation[]): this {
+    const sid = sessionKeyOfAnnotationCacheKey(key);
+    let bucket = annotationSessionBuckets.get(sid);
+    if (!bucket) {
+      bucket = new Map();
+      annotationSessionBuckets.set(sid, bucket);
+    }
+    bucket.set(key, value);
+    return this;
+  }
+
+  delete(key: string): boolean {
+    const sid = sessionKeyOfAnnotationCacheKey(key);
+    const bucket = annotationSessionBuckets.get(sid);
+    if (!bucket) return false;
+    const removed = bucket.delete(key);
+    if (removed && bucket.size === 0) annotationSessionBuckets.delete(sid);
+    return removed;
+  }
+
+  clear(): void {
+    annotationRegistry.disposeAll();
+  }
+
+  forEach(callbackfn: (value: PlanAnnotation[], key: string, map: Map<string, PlanAnnotation[]>) => void, thisArg?: unknown): void {
+    for (const [k, v] of this.entries()) callbackfn.call(thisArg, v, k, this);
+  }
+
+  *entries(): MapIterator<[string, PlanAnnotation[]]> {
+    for (const bucket of annotationSessionBuckets.values()) {
+      yield* bucket.entries();
+    }
+  }
+
+  *keys(): MapIterator<string> {
+    for (const bucket of annotationSessionBuckets.values()) {
+      yield* bucket.keys();
+    }
+  }
+
+  *values(): MapIterator<PlanAnnotation[]> {
+    for (const bucket of annotationSessionBuckets.values()) {
+      yield* bucket.values();
+    }
+  }
+
+  [Symbol.iterator](): MapIterator<[string, PlanAnnotation[]]> {
+    return this.entries();
+  }
+}
+
+/** 模块级缓存：批注按 `${sessionId}\0${msgId}` 存储，组件卸载/重挂与 Tier B 压测均不丢失。 */
+export const annotationCache: Map<string, PlanAnnotation[]> = new SessionScopedAnnotationCache();
+
+/** 删除/对账清理指定会话的全部计划批注缓存（仅删目标会话，不波及兄弟/子分支）。 */
+export function forgetPlanAnnotationsForSession(sessionId: string): void {
+  if (!sessionId) return;
+  annotationRegistry.disposeSession(sessionId);
+}
 
 /** 批注清单 → prompt 列表文本（锚定的带「」引文，自由附言直接上行）。 */
 export function buildAnnotationList(annotations: PlanAnnotation[], lang: 'zh' | 'en' = 'zh'): string {

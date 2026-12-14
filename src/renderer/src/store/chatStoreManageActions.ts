@@ -20,7 +20,6 @@ import {
   SWARM_DISMISS_KEY,
   TOWER_DISMISS_KEY,
   WORKFLOW_DISMISS_KEY,
-  cleanupDeletedSidechatHostArtifacts,
   isSidechatRouteAlive,
   persistDiffComments,
   reportFileResolutionFailure,
@@ -33,7 +32,6 @@ import {
   changePreviewSeq,
   chatRuntimeFlags,
   clearMissionWarmUpTimer,
-  cleanupSessionRuntime,
   getResidentHistoryStats as readResidentHistoryStats,
   pinHistoryRef,
   scheduleEvictSessionHistories,
@@ -45,6 +43,7 @@ import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 import { useRaceStore } from './raceStore';
 import { useSessionLinkStore } from './sessionLinkStore';
 import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
+import { buildStorePatchForRemovedSessions, disposeRemovedSessionsEffects } from './sessionMemoryLifecycle';
 import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
 
@@ -378,55 +377,19 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         rlog.error('chat', 'sessionDelete ipc failed', { sessionId: id }, err);
         throw err;
       });
-      // 同步清理：该会话挂的终端 PTY，以及它在任意 sidechat 映射里的引用。
-      for (const t of get().terminals[id] ?? []) void window.cyberslots.terminalDispose(t.id);
-      for (const a of get().draftAttachments?.[id] ?? []) if (a.preview) URL.revokeObjectURL(a.preview);
+      // 同步清理：终端 PTY、草稿预览 URL、赛马/关联/rightPanelMemoryStore 与运行时台账。
+      const snapshotBefore = { terminals: get().terminals, draftAttachments: get().draftAttachments };
       useRaceStore.getState().setRaceView(id, undefined);
       clearXAgentAskReturn(id);
       useSessionLinkStore.getState().pruneTargetDraftLinks(id);
       set((s) => {
-        const deletedMeta = s.sessions.find((m) => m.id === id);
         const nextSessions = s.sessions.filter((m) => m.id !== id);
-        const hostCleanup = deletedMeta ? cleanupDeletedSidechatHostArtifacts(s, deletedMeta, nextSessions) : {};
         return {
           sessions: nextSessions,
-          activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
-          worktreeMergeSessionId: s.worktreeMergeSessionId === id ? null : s.worktreeMergeSessionId,
-          terminals: { ...s.terminals, [id]: undefined },
-          rightPanels: { ...s.rightPanels, [id]: undefined },
-          workspaceViews: Object.fromEntries(Object.entries(hostCleanup.workspaceViews ?? s.workspaceViews).filter(([k]) => k !== id)),
-          ...(hostCleanup.pendingFilePreview ? { pendingFilePreview: hostCleanup.pendingFilePreview } : {}),
-          filePreviewViews: Object.fromEntries(Object.entries(hostCleanup.filePreviewViews ?? s.filePreviewViews).filter(([k]) => k !== id)),
-        fsEvents: Object.fromEntries(Object.entries(s.fsEvents).filter(([k]) => k !== id)),
-        goals: { ...s.goals, [id]: undefined },
-        efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
-        queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
-        lastActivity: Object.fromEntries(Object.entries(s.lastActivity).filter(([k]) => k !== id)),
-        turnRetry: Object.fromEntries(Object.entries(s.turnRetry).filter(([k]) => k !== id)),
-        undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
-        antigravityAccountSwitching: Object.fromEntries(
-          Object.entries(s.antigravityAccountSwitching ?? {}).filter(([k]) => k !== id),
-        ),
-        ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
-        pendingMessages: Object.fromEntries(Object.entries(s.pendingMessages ?? {}).filter(([k]) => k !== id)),
-        planDismissed: { ...s.planDismissed, [id]: undefined },
-        dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
-        dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
-        dismissedContextOverflow: { ...s.dismissedContextOverflow, [id]: undefined },
-        dismissedTower: { ...s.dismissedTower, [id]: undefined },
-        dismissedSwarm: { ...s.dismissedSwarm, [id]: undefined },
-        workflowDismissed: { ...s.workflowDismissed, [id]: undefined },
-        modelPickerRequests: Object.fromEntries(Object.entries(s.modelPickerRequests).filter(([k]) => k !== id)),
-        changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
-        diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
-        sidechats: Object.fromEntries(
-          Object.entries(s.sidechats).map(([k, v]) => [k, k === id ? undefined : v?.filter((x) => x !== id)]),
-        ),
-        draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
-        draftSegments: Object.fromEntries(Object.entries(s.draftSegments).filter(([k]) => k !== id)),
-        draftXAgent: Object.fromEntries(Object.entries(s.draftXAgent).filter(([k]) => k !== id)),
-        composerDrafts: Object.fromEntries(Object.entries(s.composerDrafts).filter(([k]) => k !== id)),
-        webAnnotations: Object.fromEntries(Object.entries(s.webAnnotations).filter(([k]) => k !== id)),
+          ...buildStorePatchForRemovedSessions(s, [id], nextSessions, {
+            clearDismissMaps: true,
+            clearActiveSession: true,
+          }),
         };
       });
       persistDismissMap(PLAN_DISMISS_KEY, get().planDismissed);
@@ -438,7 +401,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       persistDismissMap(WORKFLOW_DISMISS_KEY, get().workflowDismissed);
       persistDiffComments(get().diffComments);
       // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
-      cleanupSessionRuntime(id);
+      disposeRemovedSessionsEffects([id], snapshotBefore, get().sessions.map((m) => m.id));
     },
 
     async requestDeleteSession(id) {

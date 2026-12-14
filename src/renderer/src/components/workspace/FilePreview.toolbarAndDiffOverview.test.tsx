@@ -138,9 +138,16 @@ afterEach(async () => {
 });
 
 describe('FilePreview 工具栏「添加到对话」按钮', () => {
-  it('源码态与编辑态工具栏均展示按钮，点击后投递当前文件到 pendingComposerFiles', async () => {
+  it('代码文件打开即直接可编辑，工具栏展示保存与添加到对话，点击后投递到 pendingComposerFiles', async () => {
     const { container } = await mount(<FilePreview path={PATH} root={ROOT} sessionId={SID} onClose={vi.fn()} />);
     await settle();
+
+    // 普通代码文件默认直接进入编辑态，无需先点铅笔
+    expect(container.querySelector('[data-file-mode="edit"]')).toBeTruthy();
+    expect(container.querySelector('button[data-action="edit"]')).toBeNull();
+    const saveBtn = container.querySelector<HTMLButtonElement>('button[data-action="save"]');
+    expect(saveBtn).toBeTruthy();
+    expect(saveBtn?.disabled).toBe(true);
 
     const addBtn = container.querySelector<HTMLButtonElement>('button[data-action="add-to-chat"]');
     expect(addBtn).toBeTruthy();
@@ -150,25 +157,44 @@ describe('FilePreview 工具栏「添加到对话」按钮', () => {
       addBtn!.click();
     });
     expect(useChatStore.getState().pendingComposerFiles[SID]).toEqual([{ name: 'demo.ts', path: PATH }]);
+  });
 
-    // 切入编辑态后按钮仍在工具栏可用，不误隐藏或失效
-    const editBtn = container.querySelector<HTMLButtonElement>('button[data-action="edit"]');
-    expect(editBtn).toBeTruthy();
-    await act(async () => {
-      editBtn!.click();
+  it('可编辑 Markdown 默认渲染预览，支持 预览⇄编辑 二态切换，切回预览实时渲染未保存草稿并展示快捷保存条', async () => {
+    const fsWrite = vi.fn().mockResolvedValue(undefined);
+    stubCyberslots({ fsWrite });
+    // 预置未保存 Markdown 草稿（初始在 edit 态）
+    useChatStore.getState().setFilePreviewView(SID, MD_PATH, {
+      mode: 'edit',
+      draft: '# Draft Heading\nUpdated body',
+      baseline: '# Original',
     });
+    const { container } = await mount(<FilePreview path={MD_PATH} root={ROOT} sessionId={SID} onClose={vi.fn()} />);
     await settle();
 
-    const editModeAddBtn = container.querySelector<HTMLButtonElement>('button[data-action="add-to-chat"]');
-    expect(editModeAddBtn).toBeTruthy();
-    expect(editModeAddBtn?.disabled).toBe(false);
+    const previewBtn = container.querySelector<HTMLButtonElement>('button[data-md-mode="preview"]');
+    const editBtn = container.querySelector<HTMLButtonElement>('button[data-md-mode="edit"]');
+    expect(previewBtn).toBeTruthy();
+    expect(editBtn).toBeTruthy();
+    expect(editBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    // 切回预览不弹窗、不丢草稿，展示草稿横幅并实时渲染草稿正文
     await act(async () => {
-      editModeAddBtn!.click();
+      previewBtn!.click();
     });
-    expect(useChatStore.getState().pendingComposerFiles[SID]).toEqual([
-      { name: 'demo.ts', path: PATH },
-      { name: 'demo.ts', path: PATH },
-    ]);
+    await settle();
+    expect(container.querySelector('[data-file-mode="preview"]')).toBeTruthy();
+    expect(container.querySelector('[data-md-draft-banner]')).toBeTruthy();
+    expect(container.textContent).toContain('Draft Heading');
+
+    // 点击横幅「保存」后写盘，保持预览态且横幅消失
+    const quickSave = container.querySelector<HTMLButtonElement>('button[data-action="md-draft-save"]')!;
+    await act(async () => {
+      quickSave.click();
+    });
+    await settle();
+    expect(fsWrite).toHaveBeenCalledWith(MD_PATH, '# Draft Heading\nUpdated body', ROOT);
+    expect(container.querySelector('[data-file-mode="preview"]')).toBeTruthy();
+    expect(container.querySelector('[data-md-draft-banner]')).toBeNull();
   });
 
   it('Markdown 预览态与 readOnly 文档也提供工具栏添加到对话入口', async () => {
@@ -334,19 +360,13 @@ describe('FilePreview / DiffView 窄宽顶栏收纳与浮层逃逸', () => {
     const menu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-more"]');
     expect(menu).toBeTruthy();
     expect(container.contains(menu)).toBe(false);
-    expect(menu!.querySelector('[data-action="more-edit"]')).toBeTruthy();
+    // 普通代码文件直接处于编辑态：··· 菜单直接提供自动换行、保存（无改动置灰）、添加到对话与外部打开。
+    expect(menu!.querySelector('[data-action="more-word-wrap"]')).toBeTruthy();
+    expect(menu!.querySelector<HTMLButtonElement>('[data-action="more-save"]')?.disabled).toBe(true);
     expect(menu!.querySelector('[data-action="more-add-to-chat"]')).toBeTruthy();
     expect(menu!.querySelector('[data-action="more-open-in-vscode"]')).toBeTruthy();
 
-    // 编辑入口可从 ··· 菜单执行；编辑态下保存为禁用态，自动换行与退出编辑可执行。
-    await act(async () => menu!.querySelector<HTMLButtonElement>('[data-action="more-edit"]')!.click());
-    await settle();
-    await act(async () => more!.click());
-    const editMenu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-more"]')!;
-    expect(editMenu.querySelector('[data-action="more-word-wrap"]')).toBeTruthy();
-    expect(editMenu.querySelector<HTMLButtonElement>('[data-action="more-save"]')?.disabled).toBe(true);
-    expect(editMenu.querySelector('[data-action="more-exit-edit"]')).toBeTruthy();
-    await act(async () => editMenu.querySelector<HTMLButtonElement>('[data-action="more-add-to-chat"]')!.click());
+    await act(async () => menu!.querySelector<HTMLButtonElement>('[data-action="more-add-to-chat"]')!.click());
     expect(useChatStore.getState().pendingComposerFiles[SID]).toHaveLength(1);
 
     // 外部打开菜单项走 OPEN_TARGETS 统一真源。

@@ -184,14 +184,16 @@ describe('TerminalService shell 接线', () => {
     expect(tap).toHaveBeenCalledWith('t5', '\u001b[32mok\u001b[0m');
   });
 
-  it('PTY 退出：广播 shell exited 摘要并清掉会话', () => {
-    const fake = queuePty();
+  it('PTY 退出：广播 shell exited 摘要、live has/replayOf 清零，同 cwd 重建接续保留历史与退出摘要', () => {
+    const first = queuePty();
+    const second = queuePty();
     const { target, send } = fakeTarget();
     const service = new TerminalService();
     service.attach(target);
     service.create('t6', tmp);
+    first.emitData('before-exit\r\n');
 
-    fake.emitExit(7);
+    first.emitExit(7);
 
     expect(service.has('t6')).toBe(false);
     expect(service.replayOf('t6')).toBeUndefined();
@@ -199,6 +201,32 @@ describe('TerminalService shell 接线', () => {
     expect(last[0]).toBe(IPC.terminalData);
     expect(last[1].id).toBe('t6');
     expect(last[1].data).toContain('[shell exited: 7]');
+
+    // 重挂载同 cwd：接续历史与 [shell exited: 7] 摘要并播种给新 PTY
+    const restored = service.create('t6', tmp);
+    expect(restored).toContain('before-exit');
+    expect(restored).toContain('[shell exited: 7]');
+    expect(service.replayOf('t6')).toBe(restored);
+    expect(ptyMock.spawn).toHaveBeenCalledTimes(2);
+
+    // spawn 抛错时不得提前清掉 exitedReplays，后续重试仍能恢复退出前历史
+    const third = queuePty();
+    service.create('t6b', tmp);
+    third.emitData('before-spawn-fail\r\n');
+    third.emitExit(3);
+    ptyMock.spawn.mockImplementationOnce(() => {
+      throw new Error('EAGAIN temporary');
+    });
+    expect(() => service.create('t6b', tmp)).toThrow('EAGAIN temporary');
+    queuePty();
+    const afterRetry = service.create('t6b', tmp);
+    expect(afterRetry).toContain('before-spawn-fail');
+    expect(afterRetry).toContain('[shell exited: 3]');
+
+    // 显式 dispose / disposeWhere 彻底清理 exitedReplays，避免泄到新建会话
+    second.emitExit(0);
+    expect(service.disposeWhere((id) => id === 't6')).toEqual(['t6']);
+    expect(service.create('t6', tmp)).toBe('');
   });
 
   it('dispose 会 kill PTY 并移除会话；重复 dispose 无副作用', () => {

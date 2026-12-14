@@ -29,11 +29,9 @@ import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
-import { createScrollPositionCache, useStickToBottom } from '../hooks/useStickToBottom';
+import { ensureSessionMemory, peekSessionMemory } from '../store/rightPanelMemoryStore';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 import { ModelPicker, PermissionPicker } from './Composer';
-
-// 切到右侧 files/web 等其它 tab 后再切回 SideChat 时恢复离底滚动位置（同 ChatView 口径）。
-const sidechatScrollCache = createScrollPositionCache(50);
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
   const t = useT();
@@ -95,8 +93,17 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   // resetKey 用分支会话 id：分支面板实例跨分支复用，切分支时复位跟随态；
   // 切到 files/web tab 卸载再切回时保留离底滚动位置。
   const stick = useStickToBottom(visible, sessionId, {
-    restoreRatio: () => sidechatScrollCache.restoreRatio(sessionId),
-    onPersist: (el, atBottom) => sidechatScrollCache.save(sessionId, el, atBottom),
+    restoreRatio: () => {
+      const cached = peekSessionMemory(sessionId)?.sidechatScroll;
+      return cached && !cached.atBottom ? cached.ratio : null;
+    },
+    onPersist: (el, atBottom) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem) return;
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      const ratio = maxScroll > 0 ? Math.max(0, Math.min(1, el.scrollTop / maxScroll)) : 1;
+      mem.sidechatScroll = { ratio, atBottom };
+    },
   });
   const { scrollRef, contentRef, atBottom, scrollToBottom, interrupt } = stick;
   // 稳定化 onBeforeJump 引用，避免每次 render 击穿 memo(QuestionPin)（同 ChatView）。

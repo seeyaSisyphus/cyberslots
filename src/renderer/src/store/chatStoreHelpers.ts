@@ -5,6 +5,13 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } from '@shared/types';
 import type { WebErrorReport } from '@shared/webBrowser';
 
+import {
+  panelPathEq,
+  isPathSameOrUnder,
+  isWindowsFlavorPath,
+  rebaseCanonicalPath,
+} from './rightPanelMemoryStore';
+import { closeFileTabs, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
@@ -124,39 +131,26 @@ export function persistDiffComments(value: Record<string, DiffComment[]>): void 
   }
 }
 
-/** 路径归一：去掉尾部斜杠、反斜杠折成正斜杠（Windows 分隔符混用；大小写另由
- *  调用方决定是否折叠）。store 与 WorkspacePanel 共用，避免判据两处各写一遍。 */
+/** 路径归一：去掉尾部斜杠、Windows 分隔符折成正斜杠（大小写不动；POSIX 保留大小写）。
+ *  store 与 WorkspacePanel 共用，避免判据两处各写一遍。 */
 export function normPath(p: string): string {
-  return p.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  const stripped = p.replace(/[\\/]+$/, '');
+  return isWindowsFlavorPath(p) || p.includes('\\') ? stripped.replace(/\\/g, '/') : stripped;
 }
 
-/** 路径等价口径（Windows 不区分大小写、分隔符混用）。 */
+/** 路径等价口径（Windows 形态不区分大小写、POSIX 严格保留大小写）。 */
 export function pathKeyEq(a: string, b: string): boolean {
-  return normPath(a).toLowerCase() === normPath(b).toLowerCase();
+  return panelPathEq(a, b);
 }
 
-/** p 是否等于 dir 或位于 dir 之下（前端路径前缀判定，不解析 `..`）。 */
+/** p 是否等于 dir 或位于 dir 之下（前端路径前缀判定，不解析 `..`；POSIX 区分大小写）。 */
 export function isSameOrUnder(p: string, dir: string): boolean {
-  const k = normPath(p).toLowerCase();
-  const d = normPath(dir).toLowerCase();
-  return k === d || k.startsWith(`${d}/`);
+  return isPathSameOrUnder(p, dir);
 }
 
-/** 把 p 从 oldDir 之下重定位到 newDir 之下；不命中返回 null。
- *  - 比较一律走小写（Windows 路径不区分大小写），但**切片用原串**，返回的新路径
- *    保留磁盘上的真实大小写；
- *  - `dir=false` 只在 p 与 oldDir 等价时重定位（单文件改名）；
- *  - 结果的分隔符跟随 newDir —— 直接拼 `newDir + 剩余段` 会把
- *    `C:\Work\Lib` 与 `/a.ts` 拼成混用分隔符，后续字符串比较/落盘路径都不干净。 */
+/** 把 p 从 oldDir 之下重定位到 newDir 之下；不命中返回 null（POSIX 严格区分大小写）。 */
 export function rebasePath(p: string, oldDir: string, newDir: string, dir: boolean): string | null {
-  const k = normPath(p);
-  const old = normPath(oldDir);
-  const kl = k.toLowerCase();
-  const ol = old.toLowerCase();
-  if (kl === ol) return newDir;
-  if (!dir || !kl.startsWith(`${ol}/`)) return null;
-  const sep = newDir.includes('\\') ? '\\' : '/';
-  return `${newDir}${sep}${k.slice(old.length + 1).split('/').join(sep)}`;
+  return rebaseCanonicalPath(p, oldDir, newDir, dir);
 }
 
 /** 会话类 IPC 的兜底超时：主进程卡口偶发无回应时，不再让 UI 永久停留在 creating。
@@ -611,15 +605,19 @@ export function cleanupDeletedSidechatHostArtifacts(
     out.pendingFilePreview = { ...state.pendingFilePreview, [parentId]: undefined };
   }
 
-  const openFile = state.workspaceViews[parentId]?.file;
-  if (
-    openFile &&
-    openFile.sourceSessionId === deletedMeta.id &&
-    isPathOwnedOnlyByDeleted(openFile.path, deletedRoots, keptRoots)
-  ) {
+  const parentView = state.workspaceViews[parentId];
+  const openFiles = getOpenFiles(parentView);
+  const removedOpenPaths = openFiles
+    .filter(
+      (f) =>
+        f.sourceSessionId === deletedMeta.id &&
+        isPathOwnedOnlyByDeleted(f.path, deletedRoots, keptRoots),
+    )
+    .map((f) => f.path);
+  if (removedOpenPaths.length > 0 && parentView) {
     out.workspaceViews = {
       ...state.workspaceViews,
-      [parentId]: { ...state.workspaceViews[parentId], file: null },
+      [parentId]: closeFileTabs(parentView, removedOpenPaths),
     };
   }
 

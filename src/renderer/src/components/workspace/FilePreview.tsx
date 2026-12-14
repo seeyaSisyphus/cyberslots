@@ -13,30 +13,54 @@ import { closeSearchPanel, openSearchPanel, searchPanelOpen } from '@codemirror/
 import { Compartment, RangeSet, StateEffect, StateField } from '@codemirror/state';
 import { computeStickyChain, vsFindSearch } from './cmFindPanel';
 import { EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
-import { ArrowLeft, Code2, Eye, ExternalLink, MessageSquarePlus, MoreHorizontal, Pencil, Save, WrapText, X } from 'lucide-react';
+import { MessageSquarePlus } from 'lucide-react';
 
 import type { GitBaseContent } from '@shared/ipc';
-import { useChatStore, pathKeyEq, type FilePreviewViewState } from '../../store/chatStore';
-import { BrandSpinner } from '../brand';
-import { FileLabel } from '../changedFilePath';
-import { useT } from '../../i18n';
-import { useEscClose } from '../../hooks/useEscClose';
-import { useMenuAnimation } from '../../hooks/useMenuAnimation';
-import { copyText } from '../../lib/clipboard';
-import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
-import { anyOverlayOpen, formatShortcutText } from '../../shortcuts';
-import { computeLineDiff, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
+import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
+import { showToast } from '../../store/toastStore';
 import {
-  fileUrlFromPath,
-  isBrowserDocumentPath,
-  isBuiltinBrowserDocumentPath,
-} from '@shared/localLinks';
+  computeContentSignature,
+  deleteFilePreviewMemory,
+  getOrCreateFilePreviewMemory,
+  isSessionMemoryDeleted,
+  panelPathEq,
+  panelPathKey,
+  peekFilePreviewMemory,
+  useRightPanelMemoryStore,
+} from '../../store/rightPanelMemoryStore';
+import { startDeepLinkScrollCommit } from '../../hooks/scrollRestoreCore';
+import { useScrollPositionRestore } from '../../hooks/useScrollPositionRestore';
+import { BrandSpinner } from '../brand';
+import { useT } from '../../i18n';
+import { copyText } from '../../lib/clipboard';
+import { anyOverlayOpen } from '../../shortcuts';
+import { computeLineDiff, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
 import { Tip } from '../Tip';
-import PopoverSurface from '../PopoverSurface';
 import { useCompactHeader } from './panelPaneWidths';
-// 「用外部程序打开」图标与目标清单真源（与 rail / 侧栏菜单共用同一份，
-// 此前这里用 lucide 单色线稿、Git Bash 用通用 Git 红标，与另一处菜单两副样子）。
-import { OPEN_TARGETS } from '../openTargetIcons';
+import { FilePreviewBanners, FilePreviewHeader, UnsavedChangesDialog } from './FilePreviewChrome';
+import {
+  classifyReloadedDiskContent,
+  evaluatePreviewSaveShortcut,
+  isBinaryDiskText,
+  isFilePreviewWritable,
+  isImageDocExt,
+  isPreviewableDocExt,
+  resolveInitialFileMode,
+  resolveLoadedFileMode,
+  type FilePreviewMode,
+} from './filePreviewHelpers';
+import { enqueueFileSave, reconcileSnapshotAfterSave, subscribeFileSaved } from './fileSaveCoordinator';
+import { findFilePreviewSnap } from './workspaceTabs';
+import { probeRootCaseInsensitive } from './rootCaseProbe';
+import {
+  buildFilePreviewCmFindOptions,
+  getSavedPreviewScroll,
+  isConflictAcknowledged,
+  restoreEditViewMemory,
+  savePreviewScroll,
+  syncEditViewMemory,
+  syncPreviewFindField,
+} from './filePreviewMemory';
 
 import {
   buildLineMarkers,
@@ -59,7 +83,6 @@ import {
 import {
   DiffOverview,
   EditorStatusBar,
-  IconBtn,
   MdSelectionArea,
   NumberedSource,
   PreviewFindBar,
@@ -69,18 +92,6 @@ import {
 export { buildSelectionHighlight };
 
 // 扩展名 → highlight.js 语言的表已下沉 @shared/highlightLangs（与手机端同一份）。
-
-/** git 状态徽标配色（与文件树 GIT_COLORS 同语义）：新增绿 / 修改琥珀 / 删除红 / 重命名蓝。 */
-const GIT_BADGE_CLS: Record<string, string> = {
-  M: 'bg-warn/15 text-warn',
-  A: 'bg-ok/15 text-ok',
-  U: 'bg-ok/15 text-ok',
-  D: 'bg-err/15 text-err',
-  R: 'bg-info/15 text-info',
-};
-
-/** 可直接 <img> 渲染的图片扩展名 — 命中即走 data URL 预览，不读文本。 */
-const IMG_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']);
 
 const EMPTY_STICKY: Array<{ ln: number; text: string }> = [];
 
@@ -100,7 +111,7 @@ function flushWatchRegistry(): void {
   watchPushTimer = null;
   // 老版本 preload / 测试桩可能没有这个通道：缺了就静默降级为「无实时刷新」，
   // 绝不能因为一个可选增强把预览整个打挂（手动切文件重开仍然照常工作）。
-  void window.cyberslots.fsWatch?.([...watchRegistry.keys()]);
+  void window.cyberslots?.fsWatch?.([...watchRegistry.keys()]);
 }
 
 function retainWatch(path: string): void {
@@ -141,20 +152,41 @@ interface Props {
   /** 窄态单栏模式下展示「显示文件树」入口。 */
   showListToggle?: boolean;
   onShowList?: () => void;
+  /** 上方已有 EditorTabBar 时隐藏本面包屑条自带的关闭按钮，避免双 X 重复。 */
+  hideClose?: boolean;
   onClose: () => void;
 }
 
-type Mode = 'preview' | 'source' | 'edit';
+type Mode = FilePreviewMode;
 
-export default function FilePreview({ path, root, showRootName, sessionId, linkSessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, showListToggle = false, onShowList, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, linkSessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, showListToggle = false, onShowList, hideClose = false, onClose }: Props): JSX.Element {
   const effectiveLinkSessionId = linkSessionId ?? sessionId;
   const t = useT();
+  const wsSignalRev = useRightPanelMemoryStore((s) => s.workspaceSignalRev[sessionId] ?? 0);
+  void wsSignalRev;
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const { ref: headerRef, compact } = useCompactHeader<HTMLDivElement>();
+  const pathOpts = useMemo(() => ({ root, sessionId }), [root, sessionId]);
+  const initialFpMem = peekFilePreviewMemory(sessionId, path, { root, sessionId });
+  const initialExt = path.split(/[.]/).pop()?.toLowerCase() ?? '';
+  const initialFindBucket =
+    initialExt === 'md' || initialExt === 'markdown'
+      ? initialFpMem?.previewView
+      : initialFpMem?.sourceView;
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [truncated, setTruncated] = useState(false);
-  const [ext, setExt] = useState('');
-  const [mode, setMode] = useState<Mode>('preview');
+  const [ext, setExt] = useState(initialExt);
+  const [mode, setMode] = useState<Mode>(() => {
+    const persisted = findFilePreviewSnap(
+      useChatStore.getState().filePreviewViews[sessionId],
+      path,
+      { root, sessionId },
+    )?.snap;
+    return resolveInitialFileMode({ ext: initialExt, readOnly, persistedMode: persisted?.mode });
+  });
+  const [consumedNonceTick, setConsumedNonceTick] = useState(0);
+  const [editorReadyTick, setEditorReadyTick] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   /** 编辑模式语法高亮语言（按文件名异步匹配，未命中则纯文本）。 */
@@ -163,22 +195,28 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
   const [gitBase, setGitBase] = useState<GitBaseContent | null>(null);
   /** 状态栏：光标行/列 + 选区字符数。 */
   const [stat, setStat] = useState({ line: 1, col: 1, selLen: 0 });
-  /** 非 null = 编辑中未保存，但 AI 已改磁盘 — 存磁盘新内容供冲突提示。 */
-  const [conflict, setConflict] = useState<string | null>(null);
+  /** 非 null = 编辑中未保存，但 AI 已改磁盘 — 存磁盘新内容及截断元数据供冲突提示与安全加载。 */
+  const [conflict, setConflict] = useState<{ text: string; truncated: boolean; ext?: string } | null>(null);
   /** 未保存确认弹窗：'close' = 关文件 / 'exit' = 退出编辑，null = 不弹。 */
   const [unsavedAsk, setUnsavedAsk] = useState<'close' | 'exit' | null>(null);
   /** 图片文件的 data URL（非 null 即图片预览态）。 */
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   /** 二进制文件标记（含读不出 data URL 的图片）— 只给提示，不预览不编辑。 */
   const [binary, setBinary] = useState(false);
+  /** 脏草稿期间磁盘暂变为二进制的写保护标记：保留草稿可见并禁写，磁盘恢复文本后自动解除。 */
+  const [diskBinary, setDiskBinary] = useState(false);
   /** 大文件进入编辑态时读全量中（pencil 按钮转圈）。 */
   const [loadingFull, setLoadingFull] = useState(false);
+  const fullReadSeqRef = useRef(0);
   /** 已读全量的大文件：reload 同步也要读全量，避免被截断文本顶掉。 */
   const fullLoadedRef = useRef(false);
   /** 当前 state 已经归属的 path；防止切文件那一帧把上一文件的草稿写进新 path。 */
   const loadedPathRef = useRef<string | null>(null);
-  /** 非文本文件（图片/二进制）：reload 同步跳过（不能当文本读盘）。 */
-  const nonTextRef = useRef(false);
+  /** 纯图片文件标记：reload 同步跳过（二进制文本文件不再跳过，支持外部恢复文本后自愈）。 */
+  const isImageRef = useRef(false);
+  /** 单调读盘代次：协调首载 / reload / 全量读取 / 聚焦恢复 / 删除探针与落盘写回，确保滞后回包绝不覆写更新态。 */
+  const readGenRef = useRef(0);
+  const applyReloadedRef = useRef<((f: { text: string; truncated: boolean; ext: string }) => void) | null>(null);
   /** 外部改盘信号（主进程 fs:file-changed 推送）：递增即重取 git 基准 + 重读正文。
    *  与 reloadKey 分开是因为语义不同 —— reloadKey 是「AI 正在改」，本信号是
    *  「盘上已经不是我们看到的那份」，两者都要刷新但触发源与节流口径无关。 */
@@ -188,15 +226,43 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
    *  不持久化——切会话/折叠 dock 重挂载后由 [path] 读盘失败 + 存在性探针自愈。 */
   const [deleted, setDeleted] = useState(false);
 
-  /** 预览态（源码/纯文本视图）文件内搜索。编辑态仍走 CodeMirror search panel。 */
-  const [findOpen, setFindOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState('');
+  /** 预览态（源码/纯文本视图）文件内搜索；初始从 Tier A 恢复。编辑态仍走 CodeMirror search panel。 */
+  const [findOpen, setFindOpenState] = useState<boolean>(() => initialFindBucket?.findOpen ?? false);
+  const [findQuery, setFindQueryState] = useState<string>(() => initialFindBucket?.findQuery ?? '');
   const [findCase, setFindCase] = useState(false);
   const [findWord, setFindWord] = useState(false);
   const [findRegex, setFindRegex] = useState(false);
-  const [findIndex, setFindIndex] = useState(0);
-  /** 每次 Ctrl+F 递增：让已打开的搜索条重新 focus+select 输入框。 */
+  const [findIndex, setFindIndexState] = useState<number>(() => initialFindBucket?.findMatchIdx ?? 0);
+  /** 每次 Ctrl+F 递增：让已打开的搜索条重新 focus+select 输入框（恢复态恒 0 不抢焦点）。 */
   const [findFocusNonce, setFindFocusNonce] = useState(0);
+  const suppressCmFindFocusRef = useRef(false);
+  const modeRefForFind = useRef<Mode>(mode);
+  modeRefForFind.current = mode;
+
+  const setFindOpen = useCallback(
+    (next: boolean): void => {
+      setFindOpenState(next);
+      syncPreviewFindField(sessionId, path, pathOpts, modeRefForFind.current, 'findOpen', next);
+    },
+    [sessionId, path, pathOpts],
+  );
+  const setFindQuery = useCallback(
+    (next: string): void => {
+      setFindQueryState(next);
+      syncPreviewFindField(sessionId, path, pathOpts, modeRefForFind.current, 'findQuery', next);
+    },
+    [sessionId, path, pathOpts],
+  );
+  const setFindIndex = useCallback(
+    (updater: number | ((prev: number) => number)): void => {
+      setFindIndexState((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        syncPreviewFindField(sessionId, path, pathOpts, modeRefForFind.current, 'findMatchIdx', next);
+        return next;
+      });
+    },
+    [sessionId, path, pathOpts],
+  );
   /** 换行偏移只在搜索面板打开后构建，平时大文件预览零额外开销。 */
   const findLineStarts = useMemo(() => {
     const starts: number[] = [0];
@@ -237,6 +303,11 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     fileInstanceSeqRef.current += 1;
   }
   sessionPathRef.current = { sessionId, path };
+  useEffect(() => () => {
+    // 卸载时同步递增实例序号与读盘代次，确保任何在途异步写盘/读盘/删除探针回包不再污染已卸载实例或全局 store。
+    fileInstanceSeqRef.current += 1;
+    readGenRef.current += 1;
+  }, []);
   /** onClose 的稳定引用：探针回调（异步，可能晚于一次渲染）里要用最新回调。 */
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -300,10 +371,60 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     return () => { alive = false; };
   }, [fileName]);
 
+  /** 同步记录磁盘内容签名：内容真正变化时清零失效折叠态与编辑选区；同内容重挂不动。 */
+  const syncContentSignature = useCallback(
+    (diskText: string): void => {
+      const mem = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+      if (!mem) return;
+      const nextSig = computeContentSignature(diskText);
+      const changed = mem.contentSignature !== null && mem.contentSignature !== nextSig;
+      mem.contentSignature = nextSig;
+      if (changed) {
+        mem.sourceView.folds = [];
+        mem.editView.cmFolds = [];
+        mem.editView.selection = null;
+      }
+    },
+    [sessionId, path, pathOpts],
+  );
+
+  /** 冲突判重：三签名（基线、草稿、磁盘）完全一致且已被用户确认「保留我的」时不再重复弹窗。 */
+  const maybeSetConflict = useCallback(
+    (diskText: string, currentDraft: string, baselineText: string, diskTruncated = false, diskExt?: string): void => {
+      if (isConflictAcknowledged(sessionId, path, pathOpts, diskText, currentDraft, baselineText)) {
+        setConflict(null);
+        return;
+      }
+      setConflict({ text: diskText, truncated: diskTruncated, ext: diskExt });
+    },
+    [sessionId, path, pathOpts],
+  );
+
+  // 订阅同 (sessionId, canonicalPath) 跨挂载/批量落盘事件：同步推进存活实例的本地 text 基线
+  // 并递增 readGenRef 作废早于本次落盘的在途读盘，杜绝自保存被误判 AI 冲突或被旧读盘回退。
+  useEffect(() => {
+    return subscribeFileSaved((ev) => {
+      if (ev.sessionId !== sessionId || ev.canonicalKey !== panelPathKey(path, pathOpts)) return;
+      readGenRef.current += 1;
+      textRef.current = ev.savedDraft;
+      setText(ev.savedDraft);
+      if (ev.newerDraft !== undefined && draftRef.current === ev.savedDraft) {
+        draftRef.current = ev.newerDraft;
+        setDraft(ev.newerDraft);
+      }
+      setConflict(null);
+      setDeleted(false);
+    });
+  }, [sessionId, path, pathOpts]);
+
   useEffect(() => {
     let alive = true;
-    const persisted: FilePreviewViewState | undefined =
-      useChatStore.getState().filePreviewViews[sessionId]?.[path];
+    const readGen = ++readGenRef.current;
+    const persisted: FilePreviewViewState | undefined = findFilePreviewSnap(
+      useChatStore.getState().filePreviewViews[sessionId],
+      path,
+      pathOpts,
+    )?.snap;
     const restoreDirty =
       !readOnly &&
       persisted?.draft !== undefined &&
@@ -318,52 +439,72 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     setConflict(null);
     setImageUrl(null);
     setBinary(false);
+    setDiskBinary(false);
     setDeleted(false); // 切文件：orphan 态归属旧文件，随新文件读盘重新判定。
-    setLoadingFull(false);
-    setFindOpen(false);
-    setFindQuery('');
+    fullLoadedRef.current = !readOnly && persisted?.full === true;
+    isImageRef.current = false;
+    const e = path.split(/[.]/).pop()?.toLowerCase() ?? '';
+    const isCanPreviewExt = isPreviewableDocExt(e);
+    const existingMem = peekFilePreviewMemory(sessionId, path, pathOpts);
+    const htmlPrefCode = (e === 'html' || e === 'htm') && existingMem?.htmlView.mode === 'code';
+    // 代码/纯文本默认打开即直接可编辑（VS Code 体验，不抢焦点）；
+    // Markdown/HTML 默认渲染预览（二态切换 预览⇄编辑）；只读区外文档保持只读查看。
+    const nextMode: Mode = resolveInitialFileMode({
+      ext: e,
+      readOnly,
+      persistedMode: persisted?.mode,
+      htmlPrefCode,
+    });
+    const bucket = nextMode === 'preview' ? existingMem?.previewView : existingMem?.sourceView;
+    setFindOpenState(bucket?.findOpen ?? false);
+    setFindFocusNonce(0);
+    setFindQueryState(bucket?.findQuery ?? '');
     setFindCase(false);
     setFindWord(false);
     setFindRegex(false);
-    setFindIndex(0);
-    fullLoadedRef.current = !readOnly && persisted?.full === true;
-    nonTextRef.current = false;
-    const e = path.split(/[.]/).pop()?.toLowerCase() ?? '';
-    const fallbackMode = e === 'md' || e === 'markdown' || e === 'html' || e === 'htm' ? 'preview' : 'source';
-    const nextMode: Mode =
-      readOnly && persisted?.mode === 'edit' ? fallbackMode : (persisted?.mode ?? fallbackMode);
+    setFindIndexState(bucket?.findMatchIdx ?? 0);
     // 图片：走 data URL 直接渲染；读不出来（非真图片/损坏）落回二进制提示。
-    if (IMG_EXTS.has(e)) {
-      nonTextRef.current = true;
+    if (isImageDocExt(e)) {
+      isImageRef.current = true;
       setExt(e);
       setMode('preview');
       window.cyberslots
         .attachmentDataUrl(path)
         .then((url) => {
-          if (!alive) return;
+          if (!alive || readGenRef.current !== readGen) return;
           if (url) setImageUrl(url);
           else setBinary(true);
         })
         .catch(() => {
           // 图片读不出：可能是「不是真图片」，也可能是已被删除。探针确认后
           // 干净则关闭、有改动则进 orphan 态（图片无草稿，实际走关闭分支）。
-          if (!alive) return;
-          void confirmGone().then((gone) => { if (gone && alive) handleConfirmedGone(); else if (alive) setBinary(true); });
+          if (!alive || readGenRef.current !== readGen) return;
+          void confirmGone(readGen).then((gone) => {
+            if (!alive || readGenRef.current !== readGen) return;
+            if (gone) handleConfirmedGone();
+            else setBinary(true);
+          });
         });
       return () => {
         alive = false;
       };
     }
     if (restoreDirty && persisted) {
-      // 切会话/折叠 dock 后重挂载：先用快照恢复编辑视图（草稿 + 磁盘基线），
-      // 不让异步读盘把未保存内容顶掉；读盘后仅做冲突检测。
-      setText(persisted.baseline ?? '');
-      setDraft(persisted.draft ?? '');
-      setMode('edit');
+      // 切会话/切标签/折叠 dock 后重挂载：先用快照恢复草稿 + 磁盘基线（MD/HTML 支持带草稿实时预览态），
+      // 同步刷新 ref 以便首载 fsRead 回包时由 applyReloadedDiskContent 统一做冲突/收口/二进制裁决。
+      const initBase = persisted.baseline ?? '';
+      const initDraft = persisted.draft ?? '';
+      textRef.current = initBase;
+      draftRef.current = initDraft;
+      setText(initBase);
+      setDraft(initDraft);
+      setMode(isCanPreviewExt && persisted.mode === 'preview' ? 'preview' : 'edit');
       setTruncated(false);
       setExt(e);
       loadedPathRef.current = path;
     } else {
+      textRef.current = null;
+      draftRef.current = '';
       setText(null);
       setDraft('');
       setTruncated(false);
@@ -373,38 +514,50 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     window.cyberslots
       .fsRead(path, fullLoadedRef.current)
       .then((f) => {
-        if (!alive) return;
+        if (!alive || readGenRef.current !== readGen) return;
+        if (restoreDirty) {
+          if (!isBinaryDiskText(f.text)) void probeRootCaseInsensitive(sessionId, root, path);
+          setExt(f.ext);
+          // 统一复用 applyReloadedDiskContent：基于实时 textRef/draftRef 裁决冲突/收口/二进制，
+          // 绝不把外部磁盘的 f.truncated 提前写入完整本地草稿造成「保留我的」永久不可保存死锁。
+          applyReloadedRef.current?.(f);
+          return;
+        }
         // 二进制探测：首 8KB 含 NUL 即判二进制（UTF-16 文本也会命中——
         // 本就按 UTF-8 读，与其乱码不如明示不可编辑）。
-        if (f.text.slice(0, 8192).includes('\0')) {
-          nonTextRef.current = true;
+        if (isBinaryDiskText(f.text)) {
           setBinary(true);
+          setDiskBinary(true);
           setTruncated(f.truncated);
           setExt(f.ext);
           setMode('source');
           return;
         }
-        if (restoreDirty) {
-          setExt(f.ext);
-          setTruncated(f.truncated);
-          // 离开期间磁盘被外部修改：保留草稿并提示冲突，由用户选择保留哪版。
-          if (f.text !== (persisted?.baseline ?? '')) setConflict(f.text);
-          return;
-        }
+        void probeRootCaseInsensitive(sessionId, root, path);
+        // 大文件（>2MB 截断预览）绝不能以截断正文直接进编辑态，否则保存会半截覆写全盘；
+        // 非截断可编辑代码文件若来自 fork 剥草稿残留的 'source'，收敛为直接编辑态保持体验一致。
+        const resolvedMode: Mode = resolveLoadedFileMode({
+          nextMode,
+          truncated: f.truncated,
+          fullLoaded: fullLoadedRef.current,
+          readOnly,
+          isCanPreview: isCanPreviewExt,
+        });
+        syncContentSignature(f.text);
         loadedPathRef.current = path;
         setText(f.text);
         setDraft(f.text);
         setTruncated(f.truncated);
         setExt(f.ext);
-        setMode(nextMode);
+        setMode(resolvedMode);
       })
       .catch((e) => {
-        if (!alive) return;
+        if (!alive || readGenRef.current !== readGen) return;
         // 读盘失败：先探针确认是否已被删除（重挂载时文件可能已消失）。
         // 确认删除 → 有未保存改动则 orphan（restoreDirty 分支已恢复草稿）、
         // 干净则关闭；未确认（权限/占用）→ 维持原错误条。
-        void confirmGone().then((gone) => {
-          if (!alive) return;
+        void confirmGone(readGen).then((gone) => {
+          if (!alive || readGenRef.current !== readGen) return;
           if (gone) handleConfirmedGone();
           else setError(e instanceof Error ? e.message : String(e));
         });
@@ -414,12 +567,19 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     };
   }, [path, sessionId, readOnly]);
 
-  // 把当前已加载文件的干净视图快照写入 chatStore。loadedPathRef 兜住 path 切换帧：
-  // 那一帧 path 已变但 text/draft 还属于上一个文件，不能张冠李戴。
-  // dirty 快照由 handleChange 在击键时同步写（最新击键不丢），这里只负责模式/读盘状态。
+  // 把当前已加载文件的视图快照同步写入 chatStore。loadedPathRef 兜住 path 切换帧：
+  // 脏态下（如 Markdown 在 编辑⇄预览 间切换）保留 draft/baseline 一并更新 mode。
   useEffect(() => {
     if (text === null || imageUrl || binary || loadedPathRef.current !== path) return;
-    if (draft !== text) return;
+    if (draft !== text) {
+      useChatStore.getState().setFilePreviewView(sessionId, path, {
+        mode,
+        draft,
+        baseline: text,
+        ...(fullLoadedRef.current ? { full: true } : {}),
+      });
+      return;
+    }
     useChatStore.getState().setFilePreviewView(sessionId, path, {
       mode,
       ...(fullLoadedRef.current ? { full: true } : {}),
@@ -434,39 +594,55 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     useChatStore.getState().setFilePreviewView(sessionId, path, undefined);
   }, [sessionId, path]);
 
-  /** 保存；无改动时短路不写盘。返回是否成功（供「保存并关闭」决定是否真的关）。 */
+  const writable = isFilePreviewWritable({
+    readOnly,
+    text,
+    binary,
+    diskBinary,
+    truncated,
+  });
+
+  /** 保存；无改动或不可写（只读/未加载/二进制/截断大文件）时 fail-closed 拒绝写盘。
+   *  通过 fileSaveCoordinator 按路径串行化写盘，保存后保持当前视图态。 */
   const save = useCallback(async (): Promise<boolean> => {
-    if (readOnly || saving || draft === text) return true;
-    // 保存后切回查看态，先记录编辑态纵向滚动位置供还原。
-    const sd = editorViewRef.current?.scrollDOM;
-    previewScrollSaveRef.current = sd?.scrollTop ?? 0;
+    if (saving || !writable) return false;
+    if (draft === text) return true;
+    const savedDraft = draft;
+    const stayMode: Mode = modeRef.current;
     const startSession = sessionPathRef.current.sessionId;
     const startPath = sessionPathRef.current.path;
+    const startPathOpts = { root, sessionId: startSession };
+    const startFull = fullLoadedRef.current;
     const instanceSeq = fileInstanceSeqRef.current;
     const isSameInstance = () =>
       fileInstanceSeqRef.current === instanceSeq &&
       sessionPathRef.current.sessionId === startSession &&
       sessionPathRef.current.path === startPath;
-    const nextViewMode = canPreview ? 'preview' : 'source';
-    const nextViewFull = fullLoadedRef.current ? { full: true as const } : {};
     setSaving(true);
     setError(null);
     try {
-      await window.cyberslots.fsWrite(startPath, draft, root);
-      // Clear dirty snapshot for the saved file even if the user switched away mid-save.
-      useChatStore.getState().setFilePreviewView(startSession, startPath, {
-        mode: nextViewMode,
-        ...nextViewFull,
-      });
-      if (!isSameInstance()) {
+      const wrote = await enqueueFileSave(startSession, startPath, startPathOpts, async () => {
+        if (isSessionMemoryDeleted(startSession)) return false;
+        await window.cyberslots.fsWrite(startPath, savedDraft, root);
+        const memPost = peekFilePreviewMemory(startSession, startPath, startPathOpts);
+        if (memPost) {
+          memPost.contentSignature = computeContentSignature(savedDraft);
+          memPost.acknowledgedConflict = null;
+        }
+        reconcileSnapshotAfterSave(startSession, startPath, startPathOpts, savedDraft, stayMode, startFull);
         return true;
+      });
+      if (!wrote || !isSameInstance()) {
+        return wrote;
       }
-      setText(draft);
+      readGenRef.current += 1;
+      textRef.current = savedDraft;
+      setText(savedDraft);
       setConflict(null);
       // 保存到已删除路径 = 重新创建文件（主进程 writeFileChecked 无 ENOENT 分支，
       // 静默重建；与 VS Code 同款语义）→ 退出 orphan 态。
       setDeleted(false);
-      setMode(nextViewMode);
+      showToast({ message: t('fpSaved', { name: fileName }), kind: 'success' });
       return true;
     } catch (e) {
       if (isSameInstance()) {
@@ -478,7 +654,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         setSaving(false);
       }
     }
-  }, [readOnly, saving, draft, canPreview, path, root, sessionId, text]);
+  }, [writable, saving, draft, path, root, sessionId, text, pathOpts, fileName, t]);
 
   // keymap 引用最新 save，但不随每次输入重建扩展（避免编辑器频繁重配置）。
   const saveRef = useRef(save);
@@ -489,9 +665,15 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
    *  与 VS Code 同款二次确认（延迟 + 复探）：首次 false 后再等一拍复探，
    *  并顺带确认所属 root 是否仍在——root 也没了视为网络盘掉线，不得据此关预览。
    *  返回 true = 确认已被删除（调用方方可进 orphan / 关闭）。 */
-  const confirmGone = useCallback(async (): Promise<boolean> => {
+  const confirmGone = useCallback(async (expectedReadGen?: number): Promise<boolean> => {
     const startPath = sessionPathRef.current.path;
     const startSession = sessionPathRef.current.sessionId;
+    const startSeq = fileInstanceSeqRef.current;
+    const isStale = (): boolean =>
+      fileInstanceSeqRef.current !== startSeq ||
+      sessionPathRef.current.path !== startPath ||
+      sessionPathRef.current.sessionId !== startSession ||
+      (expectedReadGen !== undefined && readGenRef.current !== expectedReadGen);
     const probe = async (p: string): Promise<boolean | null> => {
       try {
         return (await window.cyberslots.fsExists(p)) === false;
@@ -499,14 +681,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         return null; // 探测本身失败（权限/网络）→ 无法确认，不当作已删除。
       }
     };
-    if ((await probe(path)) !== true) return false;
+    if ((await probe(path)) !== true || isStale()) return false;
     await new Promise((r) => setTimeout(r, 150));
-    if ((await probe(path)) !== true) return false;
-    // 在途期间用户可能已切到别的文件：本结果属于旧文件，绝不能作用到新文件上
-    // （否则会把刚打开的文件误关 / 误挂 orphan 横幅）。
-    if (sessionPathRef.current.path !== startPath || sessionPathRef.current.sessionId !== startSession) return false;
-    // root 也消失 → 大概率网络盘掉线而非单文件被删；保守起见不动。
+    if (isStale() || (await probe(path)) !== true || isStale()) return false;
+    // root 也消失 → 大概率网络盘掉线而非单文件被删；root 探测完后再次校验代次与路径。
     const rootGone = await probe(root);
+    if (isStale()) return false;
     return rootGone !== true;
   }, [path, root]);
 
@@ -519,8 +699,61 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       return;
     }
     useChatStore.getState().setFilePreviewView(sessionId, path, undefined);
+    deleteFilePreviewMemory(sessionId, path, pathOpts);
     onCloseRef.current();
-  }, [sessionId, path]);
+  }, [sessionId, path, pathOpts]);
+
+  /** 统一收敛重读磁盘后的内容状态：补齐二进制 NUL 检测、首载空基线守卫、脏草稿冲突保护与 >2MB 截断降级。 */
+  const applyReloadedDiskContent = useCallback(
+    (f: { text: string; truncated: boolean; ext: string }): void => {
+      const decision = classifyReloadedDiskContent(f, {
+        currentText: textRef.current,
+        currentDraft: draftRef.current,
+        mode: modeRef.current,
+      });
+      if (decision.kind === 'binary-dirty-error') {
+        setDiskBinary(true);
+        setConflict(null);
+        setError(t('fpBinary'));
+        return;
+      }
+      if (decision.kind === 'binary-clean') {
+        setDiskBinary(true);
+        setBinary(true);
+        setConflict(null);
+        setTruncated(f.truncated);
+        setExt(f.ext);
+        setMode('source');
+        return;
+      }
+      setDiskBinary(false);
+      setBinary(false);
+      if (decision.kind === 'dirty-conflict') {
+        setError(null);
+        maybeSetConflict(f.text, draftRef.current, textRef.current ?? '', f.truncated, f.ext);
+        return;
+      }
+      if (decision.kind === 'dirty-same') {
+        setError(null);
+        setConflict(null);
+        return;
+      }
+      if (decision.downgradeToSource) {
+        fullLoadedRef.current = false;
+        setMode('source');
+      }
+      loadedPathRef.current = sessionPathRef.current.path;
+      setError(null);
+      setConflict(null);
+      syncContentSignature(f.text);
+      setText(f.text);
+      setDraft(f.text);
+      setTruncated(f.truncated);
+      setExt(f.ext);
+    },
+    [maybeSetConflict, syncContentSignature, t],
+  );
+  applyReloadedRef.current = applyReloadedDiskContent;
 
   /** 重新读盘（AI 改动 / 回退 / 外部改盘共用）。编辑模式不覆盖未保存草稿；
    *  读盘失败走存在性探针，只对「确定不存在」收尾（干净关闭 / 脏进 orphan）。
@@ -528,34 +761,31 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
    *  一律走 ref 读最新值：本回调被多个 effect 触发（reloadKey、外部变更推送），
    *  闭包捕获的 mode/draft/text 在长驻订阅里会是挂载期的陈旧快照。 */
   const reloadFromDisk = useCallback((): void => {
-    if (nonTextRef.current) return; // 图片/二进制不当文本重读
+    if (isImageRef.current) return; // 纯图片不当文本重读；二进制文本允许外部恢复文本后自愈
     const p = sessionPathRef.current.path;
+    const readGen = ++readGenRef.current;
     void window.cyberslots
       .fsRead(p, fullLoadedRef.current)
       .then((f) => {
-        // 在途期间切了文件：本结果属于旧文件，绝不能灌进新文件视图。
-        if (sessionPathRef.current.path !== p) return;
+        // 在途期间切了文件或有更新读盘发起：本结果已过时，绝不能灌进视图。
+        if (sessionPathRef.current.path !== p || readGenRef.current !== readGen) return;
         // 读盘成功 = 文件确实还在 → 无条件解除 orphan（含下面提前 return 的脏编辑
         // 分支：否则 orphan 期间被外部重建时会留下「已删除」横幅 + 文件名划线）。
         setDeleted(false);
-        // 编辑模式且有未保存改动：磁盘也变了 → 冲突，不覆盖草稿，弹提示条。
-        if (modeRef.current === 'edit' && draftRef.current !== textRef.current) {
-          if (f.text !== textRef.current) setConflict(f.text);
-          return;
-        }
-        setText(f.text);
-        setDraft(f.text);
-        setTruncated(f.truncated);
-        setExt(f.ext);
+        applyReloadedDiskContent(f);
       })
       .catch(() => {
         // 读盘失败：可能是文件被删（应用内删除信号 / AI shell rm / 回退），
         // 也可能是权限/占用等暂时性错误。走存在性探针区分，只对「确定不存在」
         // 收尾——干净则关闭，有未保存改动则进 orphan 态保留内容。
-        if (sessionPathRef.current.path !== p) return;
-        void confirmGone().then((gone) => { if (gone) handleConfirmedGone(); });
+        if (sessionPathRef.current.path !== p || readGenRef.current !== readGen) return;
+        void confirmGone(readGen).then((gone) => {
+          if (gone && sessionPathRef.current.path === p && readGenRef.current === readGen) {
+            handleConfirmedGone();
+          }
+        });
       });
-  }, [confirmGone, handleConfirmedGone]);
+  }, [applyReloadedDiskContent, confirmGone, handleConfirmedGone]);
   /** 稳定引用：两个触发 effect（reloadKey / 外部推送）只按各自的 nonce 重跑。
    *  直接把 reloadFromDisk 放进依赖数组会让它在 path 变化时也换身份 ——
    *  切文件会连带多打一次 fsRead（[path] 主效果已经读过一次）。 */
@@ -597,15 +827,15 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     retainWatch(abs);
     // 同 flushWatchRegistry：通道缺失时降级为「无实时刷新」，不抛。
     const off = window.cyberslots.onFsFileChanged?.((paths) => {
-      // 路径比较走 store 的大小写不敏感口径（Windows 盘符/大小写混用）。
-      if (!paths.some((p) => pathKeyEq(p, abs))) return;
+      // 规范路径比较（POSIX 区分大小写，Windows 与显式大小写不敏感根折叠）。
+      if (!paths.some((p) => panelPathEq(p, abs, pathOpts))) return;
       setExternalNonce((n) => n + 1);
     });
     return () => {
       off?.();
       releaseWatch(abs);
     };
-  }, [path]);
+  }, [path, pathOpts]);
 
   // 外部删除感知（资源管理器/git 操作删；应用内删除走 fsEvents 信号，不经此）。
   // 与 FileTree 同款：窗口获得焦点 / 从后台切回时节流探测一次（2s）。
@@ -617,27 +847,20 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       const now = Date.now();
       if (now - lastProbeRef.current < 2000) return;
       lastProbeRef.current = now;
-      void confirmGone().then((gone) => {
+      const probeGen = readGenRef.current;
+      void confirmGone(probeGen).then((gone) => {
+        if (readGenRef.current !== probeGen) return;
         if (gone) handleConfirmedGone();
         else if (deleted) {
-          // 文件回来了（外部重建/撤销删除）→ 解除 orphan 并重读内容。
-          // 有未保存改动时**不得**覆盖草稿：orphan 期间的编辑与重建后的磁盘内容
-          // 是两版内容，按既有冲突语义交给用户二选一（同 reload 通道）。
-          // 在途期间切了文件则整个放弃（否则旧文件内容会灌进新文件视图）。
+          // 文件回来了（外部重建/撤销删除）→ 解除 orphan 并经统一 readGenRef 重读内容。
           if (sessionPathRef.current.path !== path) return;
           setDeleted(false);
+          const recoverGen = ++readGenRef.current;
           void window.cyberslots
             .fsRead(path, fullLoadedRef.current)
             .then((f) => {
-              if (sessionPathRef.current.path !== path) return;
-              if (draftRef.current !== textRef.current) {
-                if (f.text !== textRef.current) setConflict(f.text);
-                return;
-              }
-              setText(f.text);
-              setDraft(f.text);
-              setTruncated(f.truncated);
-              setExt(f.ext);
+              if (sessionPathRef.current.path !== path || readGenRef.current !== recoverGen) return;
+              applyReloadedDiskContent(f);
             })
             .catch(() => undefined);
         }
@@ -691,13 +914,33 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     window.getSelection()?.selectAllChildren(zone);
   }, [isMd, mode]);
 
-  // 隐藏时收起浮层与文件内搜索：它们不能跟着挂载态泄漏到其他 tab；
-  // 未保存草稿仍留在本组件状态中，切回后原样恢复。
+  // 隐藏时收起弹窗确认（不跨 tab 泄漏）；文件内 find bar / 查询状态按 Tier A 保活，切回即见。
   useEffect(() => {
     if (!hidden) return;
     setUnsavedAsk(null);
-    setFindOpen(false);
   }, [hidden]);
+
+  // 捕获阶段优先拦截工作区预览区（含标签栏/预览正文/非编辑器按钮）的 Ctrl/Cmd+S：
+  // 必须先于 ChatView 的冒泡阶段 Ctrl+S（新建 Sidechat），防止在 Markdown 实时预览或
+  // 刚切标签未点进 CodeMirror 时误建 Sidechat；主 Composer 与其他输入区仍正常放行。
+  useEffect(() => {
+    if (hidden) return;
+    const onCaptureSave = (e: KeyboardEvent): void => {
+      const action = evaluatePreviewSaveShortcut(e, {
+        isMac: window.cyberslots?.platform === 'darwin',
+        overlayOpen: anyOverlayOpen(),
+        container: containerRef.current,
+        readOnly: !writable,
+        dirty,
+      });
+      if (action === 'ignore') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (action === 'save') void saveRef.current();
+    };
+    window.addEventListener('keydown', onCaptureSave, { capture: true });
+    return () => window.removeEventListener('keydown', onCaptureSave, { capture: true });
+  }, [hidden, writable, dirty]);
 
   // 文件预览打开期间接管工作区面板内的 Ctrl+F / F3 / Esc：
   // 焦点在文件树行上（没有点进文件）也能打开/导航文件内搜索，而不是误开侧栏会话搜索。
@@ -724,8 +967,18 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
           }
           return;
         }
-        // md 渲染预览按行号搜索没有意义：切到源码视图再开搜索（与「查看源码」同一入口）。
-        if (canPreview && mode === 'preview') setMode('source');
+        // md/html 渲染预览按行号搜索没有意义：可编辑文件切入编辑态并自动打开搜索面板，只读文件切源码视图。
+        if (canPreview && mode === 'preview') {
+          if (!readOnly && !truncated) {
+            setFindOpen(false);
+            enteringEditRef.current = true;
+            pendingOpenCmFindRef.current = true;
+            editScrollSaveRef.current = contentScrollRef.current?.scrollTop ?? 0;
+            setMode('edit');
+            return;
+          }
+          setMode('source');
+        }
         if (findOpen) { setFindOpen(false); return; }
         setFindOpen(true);
         setFindFocusNonce((n) => n + 1);
@@ -750,7 +1003,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hidden, mode, canPreview, text, binary, imageUrl, findOpen, goFind, selectAllContent]);
+  }, [hidden, mode, canPreview, readOnly, truncated, text, binary, imageUrl, findOpen, goFind, selectAllContent]);
 
   // 当前命中滚动到视口中线（源码视图行高恒定 20px）。折叠态由 NumberedSource
   // 收到 activeFind.line 后自动展开该行所在折叠块。
@@ -765,11 +1018,16 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
   }, [findOpen, activeFind]);
 
   /** 进入编辑：截断预览的大文件先读全量——截断草稿一旦保存会半个文件覆盖整个文件。 */
+  const enteringEditRef = useRef(false);
+  /** Markdown/HTML 预览态按 Ctrl+F 切入编辑态后，待 CodeMirror 就绪自动展开搜索条。 */
+  const pendingOpenCmFindRef = useRef(false);
   const enterEdit = useCallback(async (): Promise<void> => {
-    if (readOnly) return;
+    if (readOnly || loadingFull) return;
     setFindOpen(false);
     // 切换前保存预览态纵向滚动位置，进入编辑后在 handleCreate 里按像素还原。
-    editScrollSaveRef.current = contentScrollRef.current?.scrollTop ?? 0;
+    const top = contentScrollRef.current?.scrollTop ?? 0;
+    editScrollSaveRef.current = top;
+    enteringEditRef.current = true;
     if (!truncated || fullLoadedRef.current) {
       setMode('edit');
       return;
@@ -777,17 +1035,35 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     const startSession = sessionPathRef.current.sessionId;
     const startPath = sessionPathRef.current.path;
     const instanceSeq = fileInstanceSeqRef.current;
+    const readGen = ++readGenRef.current;
+    const fullSeq = ++fullReadSeqRef.current;
     setLoadingFull(true);
     try {
       const f = await window.cyberslots.fsRead(startPath, true);
       if (
         fileInstanceSeqRef.current !== instanceSeq ||
         sessionPathRef.current.sessionId !== startSession ||
-        sessionPathRef.current.path !== startPath
+        sessionPathRef.current.path !== startPath ||
+        readGenRef.current !== readGen
       ) {
         return;
       }
+      if (isBinaryDiskText(f.text)) {
+        setBinary(true);
+        setDiskBinary(true);
+        setConflict(null);
+        setTruncated(f.truncated);
+        setExt(f.ext);
+        setMode('source');
+        return;
+      }
       fullLoadedRef.current = true;
+      loadedPathRef.current = startPath;
+      setBinary(false);
+      setDiskBinary(false);
+      setError(null);
+      setConflict(null);
+      syncContentSignature(f.text);
       setText(f.text);
       setDraft(f.text);
       setTruncated(false);
@@ -796,12 +1072,14 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       if (
         fileInstanceSeqRef.current === instanceSeq &&
         sessionPathRef.current.sessionId === startSession &&
-        sessionPathRef.current.path === startPath
+        sessionPathRef.current.path === startPath &&
+        readGenRef.current === readGen
       ) {
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally {
       if (
+        fullReadSeqRef.current === fullSeq &&
         fileInstanceSeqRef.current === instanceSeq &&
         sessionPathRef.current.sessionId === startSession &&
         sessionPathRef.current.path === startPath
@@ -809,25 +1087,38 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         setLoadingFull(false);
       }
     }
-  }, [readOnly, truncated, path]);
+  }, [readOnly, loadingFull, truncated, syncContentSignature]);
 
-  /** 退出编辑回查看态；有未保存改动先弹确认（保存并退出 / 放弃修改 / 取消）。 */
-  const exitEdit = useCallback((): void => {
-    // 切换前保存编辑态纵向滚动位置，退出后在 useEffect 里还原 contentScrollRef。
-    previewScrollSaveRef.current = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
-    setEditSelBtn(null);
-    if (!dirty) {
-      setMode(canPreview ? 'preview' : 'source');
-      return;
-    }
-    setUnsavedAsk('exit');
-  }, [dirty, canPreview]);
+  /** Markdown / HTML 二态切换（预览 ⇄ 编辑）：切回预览不弹窗丢草稿，直接实时预览未保存内容。 */
+  const switchCanPreviewMode = useCallback(
+    (targetMode: 'preview' | 'edit'): void => {
+      if (targetMode === 'edit') {
+        void enterEdit();
+        return;
+      }
+      const exitTop = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
+      const memPre = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+      if (memPre && modeRef.current === 'edit') {
+        memPre.editView.scrollTop = exitTop;
+      }
+      setEditSelBtn(null);
+      setFindOpen(false);
+      setMode('preview');
+    },
+    [enterEdit, sessionId, path, pathOpts, setFindOpen],
+  );
 
-  /** 自动换行（Alt+Z）：走 Compartment 显式 reconfig，不进 editExtensions
-   *  依赖——整套扩展重建会抖掉折叠状态。 */
-  const [wrap, setWrap] = useState(false);
+  /** 自动换行（Alt+Z）：走 Compartment 显式 reconfig，同时记忆进 Tier A filePreviewByPath。 */
+  const [wrap, setWrap] = useState<boolean>(() => initialFpMem?.wrap ?? false);
   const wrapCompartment = useMemo(() => new Compartment(), []);
-  const toggleWrap = useCallback((): void => setWrap((w) => !w), []);
+  const toggleWrap = useCallback((): void => {
+    setWrap((w) => {
+      const next = !w;
+      const mem = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+      if (mem) mem.wrap = next;
+      return next;
+    });
+  }, [sessionId, path, pathOpts]);
   useEffect(() => {
     editorViewRef.current?.dispatch({ effects: wrapCompartment.reconfigure(wrap ? EditorView.lineWrapping : []) });
   }, [wrap, wrapCompartment]);
@@ -911,13 +1202,24 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
   );
   const diffCompartment = useMemo(() => new Compartment(), []);
   const editorViewRef = useRef<EditorView | null>(null);
+  const editorScrollCleanupRef = useRef<(() => void) | null>(null);
   const updateStat = useCallback((view: EditorView): void => {
     const sel = view.state.selection.main;
     const line = view.state.doc.lineAt(sel.head);
     setStat({ line: line.number, col: sel.head - line.from + 1, selLen: Math.abs(sel.to - sel.from) });
   }, []);
+  useEffect(() => {
+    if (mode === 'edit') return;
+    // 离开编辑态（如 Markdown/HTML 切回预览）立即清空已销毁的 EditorView 引用，
+    // 防止后续 gitBase/wrap 或二次深链跳行向已销毁实例 dispatch。
+    editorScrollCleanupRef.current?.();
+    editorScrollCleanupRef.current = null;
+    editorViewRef.current = null;
+  }, [mode]);
   useEffect(
     () => () => {
+      editorScrollCleanupRef.current?.();
+      editorScrollCleanupRef.current = null;
       editorViewRef.current = null;
     },
     [],
@@ -925,10 +1227,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
 
   /** 源码/预览态的滚动容器（编辑态由 CodeMirror 内部自滚动）。 */
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
-  /** 切换 preview↔edit 时保存滚动位置（仅纵向）：preview/source → editScrollSaveRef，edit → previewScrollSaveRef。
-   *  横向滚动跨容器硬还原会破坏 CM6 布局（cm-gutters 透明背景下与 cm-content 重叠），按纵向一维即可。 */
   const editScrollSaveRef = useRef(0);
-  const previewScrollSaveRef = useRef(0);
   /** 编辑态选区「添加到对话」浮动按钮位置与内容。 */
   const [editSelBtn, setEditSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
   const addSelection = useChatStore((s) => s.addSelection);
@@ -957,7 +1256,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         const view = editorViewRef.current;
         if (!view) return;
         const ln = Math.max(1, Math.min(view.state.doc.lines, Math.round(line)));
-        view.dispatch({ effects: EditorView.scrollIntoView(view.state.doc.line(ln).from, { y: 'center' }) });
+        const from = view.state.doc.line(ln).from;
+        // 不调用 view.focus()：从对话文件芯片点击跳行不得抢走聊天输入框焦点。
+        view.dispatch({
+          selection: { anchor: from },
+          effects: EditorView.scrollIntoView(from, { y: 'center' }),
+        });
         return;
       }
       const el = contentScrollRef.current;
@@ -968,15 +1272,68 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     [mode],
   );
 
-  /** initialLine 消费去重键（path:line:nonce）：同文件不同行、同行重复点击
-   *  都要重新跳转；reload 同步（text 变、key 不变）不重复拉回旧行。
-   *  跳转后目标行脉冲高亮（search-flash）：虚拟滚动的行渲染有延迟，多时间点重试。 */
-  const initialLineHandledRef = useRef('');
+  /** 统一滚动位置恢复（契约 220 + 深链让位；覆盖源码/Markdown 预览/HTML 源码视图）。 */
+  const fpKey = panelPathKey(path, pathOpts);
+  const currentMemForScroll = peekFilePreviewMemory(sessionId, path, pathOpts);
+  const deepLinkNonce = initialLine ? (initialLineNonce ?? initialLine) : null;
+  const hasPendingDeepLink = Boolean(
+    initialLine &&
+    text !== null &&
+    !binary &&
+    !imageUrl &&
+    deepLinkNonce !== null &&
+    currentMemForScroll?.consumedLineNonce !== deepLinkNonce,
+  );
+  const hasPendingDeepLinkRef = useRef(hasPendingDeepLink);
+  hasPendingDeepLinkRef.current = hasPendingDeepLink;
+  const savedContentScroll = useMemo(
+    () => getSavedPreviewScroll(currentMemForScroll, isHtml, canPreview && mode === 'preview'),
+    [currentMemForScroll, isHtml, canPreview, mode, consumedNonceTick],
+  );
+
+  const contentScroll = useScrollPositionRestore({
+    enabled: !hidden && text !== null && !imageUrl && !binary && mode !== 'edit' && !(isHtml && mode === 'preview'),
+    restoreKey: `${sessionId}\0${fpKey}\0${mode}\0${currentMemForScroll?.contentSignature ?? ''}`,
+    scrollRef: contentScrollRef,
+    hasActiveDeepLink: hasPendingDeepLink,
+    savedPosition: savedContentScroll,
+    defaultPosition: { top: 0, left: 0 },
+    onSave: (pos) => {
+      savePreviewScroll(sessionId, path, pathOpts, isHtml, canPreview && modeRef.current === 'preview', pos);
+    },
+  });
+
+  /** initialLine 深链定位（consumedLineNonce 严格防二次回拉；打断即标消费，绝不覆盖用户手滑滚动）。 */
   useEffect(() => {
-    if (!initialLine || text === null) return;
-    const key = `${path}:${initialLine}:${initialLineNonce ?? 0}`;
-    if (initialLineHandledRef.current === key) return;
-    initialLineHandledRef.current = key;
+    if (hidden || !initialLine || text === null || binary || imageUrl || deepLinkNonce === null) return;
+    const mem = peekFilePreviewMemory(sessionId, path, pathOpts);
+    if (mem?.consumedLineNonce === deepLinkNonce) return;
+    const markConsumed = (): void => {
+      const target = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+      if (target) target.consumedLineNonce = deepLinkNonce;
+      setConsumedNonceTick((x) => x + 1);
+    };
+    if (mode === 'edit') {
+      if (!editorViewRef.current) return;
+      jumpToLine(initialLine);
+      markConsumed();
+      return;
+    }
+    if (isHtml && mode === 'preview') {
+      markConsumed();
+      return;
+    }
+    const el = contentScrollRef.current;
+    if (!el) return;
+    const targetTop = Math.max(0, (initialLine - 1) * PV_ROW_H + PV_TOP_PAD - el.clientHeight / 2);
+    const cancelDeepLink = startDeepLinkScrollCommit({
+      el,
+      targetTop,
+      behavior: 'smooth',
+      isCancelled: () => sessionPathRef.current.sessionId !== sessionId || sessionPathRef.current.path !== path,
+      onCommit: markConsumed,
+      onAbort: markConsumed,
+    });
     const flashRow = (): void => {
       const row = contentScrollRef.current?.querySelector<HTMLElement>(`[data-ln="${initialLine}"]`);
       if (!row || row.dataset.searchFlashed) return;
@@ -987,12 +1344,26 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         delete row.dataset.searchFlashed;
       }, 2100);
     };
-    const timers = [80, 400, 900, 1600].map((delay) => setTimeout(() => {
-      if (delay === 80) jumpToLine(initialLine);
-      flashRow();
-    }, delay));
-    return () => timers.forEach(clearTimeout);
-  }, [initialLine, initialLineNonce, text, jumpToLine, path]);
+    const timers = [80, 400, 900, 1600].map((delay) => setTimeout(flashRow, delay));
+    return () => {
+      cancelDeepLink();
+      timers.forEach(clearTimeout);
+    };
+  }, [hidden, initialLine, deepLinkNonce, text, binary, imageUrl, mode, isHtml, sessionId, path, pathOpts, jumpToLine, editorReadyTick]);
+
+  const cmFindExtension = useMemo(
+    () =>
+      vsFindSearch(
+        buildFilePreviewCmFindOptions(sessionId, path, pathOpts, {
+          shouldFocusOnMount: () => {
+            const skip = suppressCmFindFocusRef.current;
+            suppressCmFindFocusRef.current = false;
+            return !skip;
+          },
+        }),
+      ),
+    [sessionId, path, pathOpts],
+  );
 
   const editExtensions = useMemo(
     () => [
@@ -1004,7 +1375,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       codeFolding(FOLD_PILL_CONFIG),
       FOLD_HEURISTIC,
       FOLD_GUTTER,
-      vsFindSearch(),
+      cmFindExtension,
       SELECTION_LINE_HIGHLIGHT,
       INDENT_GUIDES,
       syntaxHighlighting(CM_HIGHLIGHT),
@@ -1020,7 +1391,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       stickyScrollExt,
       ...(editLang ? [editLang] : []),
     ],
-    [editLang, diffCompartment, diffField, wrapCompartment, toggleWrap, stickyScrollExt],
+    [editLang, diffCompartment, diffField, wrapCompartment, toggleWrap, stickyScrollExt, cmFindExtension],
   );
 
   // 标记表变化（git 基准到达 / 每次编辑）→ 派发重建 effect，让新行号表生效。
@@ -1075,41 +1446,66 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       if (vu.viewportChanged && !vu.selectionSet && !vu.docChanged) setEditSelBtn(null);
       // sticky scroll：滚动（视口变化）/ 几何变化 / 编辑后重算父链。
       if (vu.viewportChanged || vu.docChanged || vu.geometryChanged) updateSticky(vu.view);
+      syncEditViewMemory(sessionId, path, pathOpts, vu);
     },
-    [updateStat, updateSticky],
+    [updateStat, updateSticky, sessionId, path, pathOpts],
   );
   const handleCreate = useCallback(
     (view: EditorView) => {
+      editorScrollCleanupRef.current?.();
+      editorScrollCleanupRef.current = null;
       editorViewRef.current = view;
+      setEditorReadyTick((n) => n + 1);
       updateStat(view);
       updateSticky(view);
+      if (wrap) view.dispatch({ effects: wrapCompartment.reconfigure(EditorView.lineWrapping) });
       // 进入编辑态时往往 gitBase 还没到达（异步），上面 [gitBase, lineDiff] 那个 effect
       // 当时 editorView 还是 null 早 return 了；这里 editorView 已 ready，
       // 一旦 gitBase 就绪就立刻派一次 diffRebuild，避免「git 标识必须改一行才出来」。
       const g = lineDiffRef.current.rows.size > 0 || lineDiffRef.current.dels.size > 0;
       if (g) view.dispatch({ effects: diffRebuild.of(lineDiffRef.current) });
-      // 还原从预览态切入编辑态前保存的纵向滚动位置（按像素直接设）。
-      const saved = editScrollSaveRef.current;
-      if (saved > 0) {
-        requestAnimationFrame(() => { view.scrollDOM.scrollTop = saved; });
+
+      const fromHandoff = enteringEditRef.current;
+      enteringEditRef.current = false;
+      const shouldOpenFind = pendingOpenCmFindRef.current;
+      pendingOpenCmFindRef.current = false;
+      const handoffTop = editScrollSaveRef.current;
+      editScrollSaveRef.current = 0;
+      const pendingDeepLink = hasPendingDeepLinkRef.current;
+
+      suppressCmFindFocusRef.current = !shouldOpenFind;
+      const mem = restoreEditViewMemory(sessionId, path, pathOpts, view, fromHandoff || pendingDeepLink, hidden);
+      if (shouldOpenFind) {
+        suppressCmFindFocusRef.current = false;
+        view.focus();
+        openSearchPanel(view);
       }
+      suppressCmFindFocusRef.current = false;
+
+      const targetTop = fromHandoff ? handoffTop : pendingDeepLink ? 0 : (mem?.editView.scrollTop ?? 0);
+      const targetLeft = fromHandoff || pendingDeepLink ? 0 : (mem?.editView.scrollLeft ?? 0);
+      let restorePending = targetTop > 0 || targetLeft > 0;
+      if (restorePending) {
+        requestAnimationFrame(() => {
+          if (editorViewRef.current === view) {
+            view.scrollDOM.scrollTop = targetTop;
+            view.scrollDOM.scrollLeft = targetLeft;
+          }
+          restorePending = false;
+        });
+      }
+      const onDomScroll = (): void => {
+        if (restorePending) return;
+        const m = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+        if (!m) return;
+        m.editView.scrollTop = view.scrollDOM.scrollTop;
+        m.editView.scrollLeft = view.scrollDOM.scrollLeft;
+      };
+      view.scrollDOM.addEventListener('scroll', onDomScroll, { passive: true });
+      editorScrollCleanupRef.current = () => view.scrollDOM.removeEventListener('scroll', onDomScroll);
     },
-    [updateStat, updateSticky, diffRebuild],
+    [updateStat, updateSticky, diffRebuild, wrap, wrapCompartment, sessionId, path, pathOpts, hidden],
   );
-  // 从编辑态退出后（mode 变为 preview/source）还原到进编辑前的预览滚动位置。
-  // 仅在真正离开 edit 时还原：preview↔source 切换共用同一滚动容器，DOM 天然
-  // 保位，误还原会用陈旧快照覆盖当前位置。
-  const prevModeRef = useRef(mode);
-  useEffect(() => {
-    const wasEdit = prevModeRef.current === 'edit';
-    prevModeRef.current = mode;
-    if (mode === 'edit' || !wasEdit) return;
-    const saved = previewScrollSaveRef.current;
-    if (saved <= 0) return;
-    requestAnimationFrame(() => {
-      if (contentScrollRef.current) contentScrollRef.current.scrollTop = saved;
-    });
-  }, [mode]);
 
   const closePreview = (): void => {
     if (dirty) setUnsavedAsk('close');
@@ -1120,172 +1516,94 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
   };
 
   return (
-    <div data-file-preview-ready={!hidden && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={headerRef} data-file-preview-header="" className="flex min-w-0 shrink-0 items-center gap-1 overflow-clip px-3 pb-1 pt-2">
-        {showListToggle && onShowList && (
-          <Tip content={t('wsShowFileTree')}>
-            <button
-              type="button"
-              data-action="show-list"
-              aria-label={t('wsShowFileTree')}
-              onClick={onShowList}
-              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <ArrowLeft size={13} />
-            </button>
-          </Tip>
-        )}
-        {/* 截断只发生在弱化目录前缀，文件名不足时再省略（与 ChangesList 同组件同口径）。
-            orphan（磁盘已删）→ 划线 + 降透明（VS Code strikethrough 同款语义）。 */}
-        <span className={`min-w-0 flex-1 font-mono text-[12.5px] text-ink${deleted ? ' line-through opacity-60' : ''}`}>
-          <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
-        </span>
-        {compact ? (
-          <>
-            <FilePreviewMoreMenu
-              path={path}
-              sessionId={effectiveLinkSessionId}
-              mode={mode}
-              canPreview={canPreview}
-              imageUrl={imageUrl}
-              binary={binary}
-              readOnly={readOnly}
-              archived={archived}
-              deleted={deleted}
-              loadingFull={loadingFull}
-              saving={saving}
-              dirty={dirty}
-              wrap={wrap}
-              gitStatus={gitBase?.status}
-              onToggleSource={() => {
-                setFindOpen(false);
-                setMode(mode === 'preview' ? 'source' : 'preview');
-              }}
-              onEnterEdit={() => void enterEdit()}
-              onToggleWrap={toggleWrap}
-              onSave={() => void save()}
-              onExitEdit={exitEdit}
-              onAddToChat={addFileToChat}
-            />
-            <IconBtn data-action="close" title={t('close')} onClick={closePreview}>
-              <X size={13} />
-            </IconBtn>
-          </>
-        ) : (
-          <>
-            {gitBase?.status && (
-              <span className={`shrink-0 rounded px-1.5 py-[1px] font-mono text-[10px] font-bold ${GIT_BADGE_CLS[gitBase.status] ?? 'text-ink-faint'}`}>
-                {gitBase.status}
-              </span>
-            )}
-            {canPreview && mode !== 'edit' && !imageUrl && !binary && (
-              <IconBtn
-                title={mode === 'preview' ? t('fpViewSource') : t('fpPreview')}
-                onClick={() => {
-                  setFindOpen(false);
-                  setMode(mode === 'preview' ? 'source' : 'preview');
-                }}
-              >
-                {mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />}
-              </IconBtn>
-            )}
-            {!readOnly && !imageUrl && !binary &&
-              (mode !== 'edit' ? (
-                <IconBtn data-action="edit" title={t('fpEdit')} onClick={() => void enterEdit()}>
-                  {loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />}
-                </IconBtn>
-              ) : (
-                <>
-                  <IconBtn title={formatShortcutText(t('fpWordWrap'))} onClick={toggleWrap} accent={wrap}>
-                    <WrapText size={13} />
-                  </IconBtn>
-                  <IconBtn
-                    title={saving ? t('fpSaving') : dirty ? formatShortcutText(t('fpSave')) : t('fpNoChanges')}
-                    onClick={() => void save()}
-                    disabled={saving || !dirty}
-                    accent={dirty && !saving}
-                  >
-                    {saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />}
-                  </IconBtn>
-                  <IconBtn title={t('fpExitEdit')} onClick={exitEdit}>
-                    <Eye size={13} />
-                  </IconBtn>
-                </>
-              ))}
-            <IconBtn
-              data-action="add-to-chat"
-              title={archived ? t('archivedActionDisabled') : t('addToChat')}
-              disabled={archived || deleted}
-              onClick={addFileToChat}
-            >
-              <MessageSquarePlus size={13} />
-            </IconBtn>
-            <OpenInMenu path={path} sessionId={effectiveLinkSessionId} />
-            <IconBtn data-action="close" title={t('close')} onClick={closePreview}>
-              <X size={13} />
-            </IconBtn>
-          </>
-        )}
-      </div>
+    <div
+      ref={containerRef}
+      tabIndex={-1}
+      data-file-preview-ready={!hidden && !imageUrl && !binary ? '' : undefined}
+      data-file-mode={mode}
+      className="flex min-h-0 min-w-0 flex-1 flex-col outline-none"
+    >
+      <FilePreviewHeader
+        headerRef={headerRef}
+        compact={compact}
+        hidden={hidden}
+        hideClose={hideClose}
+        showListToggle={showListToggle}
+        onShowList={onShowList}
+        path={path}
+        fileName={fileName}
+        root={root}
+        showRootName={showRootName}
+        linkSessionId={effectiveLinkSessionId}
+        mode={mode}
+        canPreview={canPreview}
+        imageUrl={imageUrl}
+        binary={binary}
+        readOnly={readOnly}
+        archived={archived}
+        deleted={deleted}
+        loadingFull={loadingFull}
+        saving={saving}
+        dirty={dirty && writable}
+        wrap={wrap}
+        gitStatus={gitBase?.status}
+        onToggleSource={() => {
+          setFindOpen(false);
+          const next: Mode = mode === 'preview' ? 'source' : 'preview';
+          if (isHtml) {
+            const m = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+            if (m) m.htmlView.mode = next === 'preview' ? 'preview' : 'code';
+          }
+          setMode(next);
+        }}
+        onSwitchCanPreview={switchCanPreviewMode}
+        onEnterEdit={() => void enterEdit()}
+        onToggleWrap={toggleWrap}
+        onSave={() => void save()}
+        onAddToChat={addFileToChat}
+        onClose={closePreview}
+      />
 
-      {truncated && <div className="bg-warn/10 px-2 py-1 text-[11px] text-warn">{t('fpTooLarge')}</div>}
-      {error && <div className="bg-err/10 px-2 py-1 text-[11px] text-err">{error}</div>}
-      {conflict !== null && (
-        <div className="flex flex-wrap items-center gap-2 bg-warn/10 px-2 py-1.5 text-[11px] text-warn">
-          <span className="min-w-0 flex-1">{t('fpConflict')}</span>
-          <button
-            onClick={() => {
-              setText(conflict);
-              setDraft(conflict);
-              setConflict(null);
-            }}
-            className="shrink-0 rounded-md bg-warn/20 px-2 py-0.5 font-medium hover:bg-warn/30"
-          >
-            {t('fpLoadAiVersion')}
-          </button>
-          <button onClick={() => setConflict(null)} className="shrink-0 rounded-md px-2 py-0.5 hover:bg-bg-hover">
-            {t('fpKeepMine')}
-          </button>
-        </div>
-      )}
-
-      {deleted && (
-        <div className="flex flex-wrap items-center gap-2 bg-err/10 px-2 py-1.5 text-[11px] text-err">
-          <span className="min-w-0 flex-1">{dirty ? t('fpDeletedDirty') : t('fpDeletedClean')}</span>
-          {dirty ? (
-            <>
-              {/* 保存 = 重建文件（主进程 writeFileChecked 无 ENOENT 分支，静默重建；
-                  与 VS Code「保存到已删路径即重建」同语义）。成功后 save() 内清 deleted。 */}
-              <button
-                onClick={() => void save()}
-                disabled={saving}
-                className="shrink-0 rounded-md bg-err/20 px-2 py-0.5 font-medium hover:bg-err/30 disabled:opacity-50"
-              >
-                {t('fpDeletedSave')}
-              </button>
-              <button
-                onClick={() => {
-                  clearPersistedView();
-                  onClose();
-                }}
-                className="shrink-0 rounded-md px-2 py-0.5 hover:bg-bg-hover"
-              >
-                {t('fpDeletedDiscard')}
-              </button>
-            </>
-          ) : (
-            <button
-              onClick={() => {
-                clearPersistedView();
-                onClose();
-              }}
-              className="shrink-0 rounded-md bg-err/20 px-2 py-0.5 font-medium hover:bg-err/30"
-            >
-              {t('close')}
-            </button>
-          )}
-        </div>
-      )}
+      <FilePreviewBanners
+        showDraftPreviewBanner={canPreview && mode === 'preview' && dirty && writable && !imageUrl && !binary}
+        truncated={truncated}
+        error={error}
+        conflict={conflict?.text ?? null}
+        deleted={deleted}
+        dirty={dirty && writable}
+        saving={saving}
+        onSave={() => void save()}
+        onLoadAiVersion={(diskText) => {
+          const diskTruncated = conflict?.truncated ?? false;
+          syncContentSignature(diskText);
+          const m = peekFilePreviewMemory(sessionId, path, pathOpts);
+          if (m) m.acknowledgedConflict = null;
+          setText(diskText);
+          setDraft(diskText);
+          setTruncated(diskTruncated);
+          if (diskTruncated && modeRef.current === 'edit') {
+            fullLoadedRef.current = false;
+            setMode('source');
+          }
+          setConflict(null);
+        }}
+        onKeepMine={(diskText) => {
+          const m = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+          if (m) {
+            m.acknowledgedConflict = {
+              baselineSig: computeContentSignature(text) ?? '',
+              draftSig: computeContentSignature(draft) ?? '',
+              diskSig: computeContentSignature(diskText) ?? '',
+            };
+          }
+          setConflict(null);
+        }}
+        onDiscardDeleted={() => {
+          clearPersistedView();
+          deleteFilePreviewMemory(sessionId, path, pathOpts);
+          onClose();
+        }}
+      />
 
       {/* 外层不滚动：给 DiffOverview 一个「视口等高」的定位锚（VS Code overview ruler
           语义——整文档按行号比例映射到可见高度）；内层才是唯一滚动容器。 */}
@@ -1328,7 +1646,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
             focusNonce={findFocusNonce}
           />
         )}
-        <div ref={contentScrollRef} className={`h-full overflow-auto${codeScroll ? ' pv-code-scroll' : ''}`}>
+        <div ref={contentScrollRef} onScroll={() => contentScroll.onScroll()} className={`h-full overflow-auto${codeScroll ? ' pv-code-scroll' : ''}`}>
           {imageUrl ? (
             <div className="flex h-full items-center justify-center p-4">
               <img src={imageUrl} alt={fileName} className="max-h-full max-w-full object-contain" />
@@ -1339,6 +1657,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
             <div className="flex items-center gap-2 p-4 text-ui text-ink-faint">
               <BrandSpinner size={12} color="var(--accent)" /> {t('loading')}
             </div>
+          ) : text === null ? (
+            <div className="p-4 text-ui text-ink-faint" data-file-load-error="" />
           ) : mode === 'edit' ? (
             <div className="flex h-full min-h-0 flex-col">
               <div className="relative min-h-0 flex-1">
@@ -1409,7 +1729,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
             </div>
           ) : isMd && mode === 'preview' ? (
             <MdSelectionArea
-              text={text ?? ''}
+              text={draft}
               path={path}
               fileName={fileName}
               ext={ext}
@@ -1420,7 +1740,20 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
               t={t}
             />
           ) : isHtml && mode === 'preview' ? (
-            <SandboxedHtmlPreview text={text ?? ''} path={path} />
+            <SandboxedHtmlPreview
+              text={draft}
+              path={path}
+              initialScrollTop={currentMemForScroll?.htmlView.scrollTop ?? 0}
+              initialDocRevision={currentMemForScroll?.htmlView.docRevision ?? 0}
+              onSaveScrollTop={(top) => {
+                const m = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+                if (m) m.htmlView.scrollTop = top;
+              }}
+              onDocRevisionChange={(rev) => {
+                const m = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+                if (m) m.htmlView.docRevision = rev;
+              }}
+            />
           ) : (
             <NumberedSource
               text={text ?? ''}
@@ -1433,6 +1766,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
               findMatches={findOpen ? findData.matches : []}
               findActiveIndex={findOpen ? findIndex : -1}
               findActiveLine={findOpen ? (activeFind?.line ?? null) : null}
+              initialFolds={currentMemForScroll?.sourceView.folds}
+              contentSig={currentMemForScroll?.contentSignature ?? null}
+              onFoldsChange={(folds) => {
+                const m = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+                if (m) m.sourceView.folds = folds;
+              }}
             />
           )}
         </div>
@@ -1449,14 +1788,22 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
           const v = unsavedAsk;
           setUnsavedAsk(null);
           // 放弃修改切回查看态：同步记录编辑态纵向滚动位置供还原。
-          previewScrollSaveRef.current = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
+          const exitTop = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
+          const memPre = getOrCreateFilePreviewMemory(sessionId, path, pathOpts);
+          if (memPre) {
+            memPre.editView.scrollTop = exitTop;
+            memPre.acknowledgedConflict = null;
+            if (isHtml) memPre.htmlView.codeScrollTop = exitTop;
+            else if (canPreview) memPre.previewView.scrollTop = exitTop;
+            else memPre.sourceView.scrollTop = exitTop;
+          }
           setEditSelBtn(null);
           if (v === 'close') {
             clearPersistedView();
             onClose();
           } else {
             setDraft(text ?? ''); // 放弃修改：草稿回滚到已存内容
-            setMode(canPreview ? 'preview' : 'source');
+            setMode(canPreview ? (isHtml && memPre?.htmlView.mode === 'code' ? 'source' : 'preview') : 'source');
             // 同步清掉 dirty 快照，防止随后立即切会话又复活已放弃的草稿。
             useChatStore.getState().setFilePreviewView(sessionId, path, {
               mode: canPreview ? 'preview' : 'source',
@@ -1481,314 +1828,5 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         }}
       />
     </div>
-  );
-}
-
-function FilePreviewMoreMenu({
-  path,
-  sessionId,
-  mode,
-  canPreview,
-  imageUrl,
-  binary,
-  readOnly,
-  archived,
-  deleted,
-  loadingFull,
-  saving,
-  dirty,
-  wrap,
-  gitStatus,
-  onToggleSource,
-  onEnterEdit,
-  onToggleWrap,
-  onSave,
-  onExitEdit,
-  onAddToChat,
-}: {
-  path: string;
-  sessionId: string;
-  mode: Mode;
-  canPreview: boolean;
-  imageUrl: string | null;
-  binary: boolean;
-  readOnly: boolean;
-  archived: boolean;
-  deleted: boolean;
-  loadingFull: boolean;
-  saving: boolean;
-  dirty: boolean;
-  wrap: boolean;
-  gitStatus?: string;
-  onToggleSource: () => void;
-  onEnterEdit: () => void;
-  onToggleWrap: () => void;
-  onSave: () => void;
-  onExitEdit: () => void;
-  onAddToChat: () => void;
-}): JSX.Element {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const { menuOpen, leaving } = useMenuAnimation(open);
-  useEscClose(open, () => setOpen(false));
-  const close = (): void => setOpen(false);
-  const run = (fn: () => void) => () => {
-    close();
-    fn();
-  };
-
-  const builtinOk = isBuiltinBrowserDocumentPath(path);
-  const browserOk = isBrowserDocumentPath(path);
-  const openBrowser = (): void => {
-    close();
-    if (builtinOk) void useChatStore.getState().webOpenInPanel(sessionId, fileUrlFromPath(path));
-    else void window.cyberslots.openIn('browser', path);
-  };
-
-  const item = (
-    action: string,
-    label: string,
-    icon: JSX.Element,
-    onClick: () => void,
-    disabled = false,
-    hint?: string,
-  ): JSX.Element => (
-    <button
-      key={action}
-      type="button"
-      role="menuitem"
-      data-action={action}
-      disabled={disabled}
-      onClick={onClick}
-      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-ink transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40"
-    >
-      <span className="flex w-4 shrink-0 items-center justify-center text-ink-soft">{icon}</span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {hint && <span className="shrink-0 font-mono text-[10px] text-ink-faint">{hint}</span>}
-    </button>
-  );
-
-  return (
-    <>
-      <Tip content={t('moreActions')}>
-        <button
-          ref={triggerRef}
-          type="button"
-          data-action="more-menu"
-          aria-label={t('moreActions')}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          className={`shrink-0 rounded-md p-1 transition hover:bg-bg-hover hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`}
-        >
-          <MoreHorizontal size={14} />
-        </button>
-      </Tip>
-      <PopoverSurface
-        open={menuOpen}
-        leaving={leaving}
-        anchorRef={triggerRef}
-        align="bottom-end"
-        gap={4}
-        fitViewport
-        z="z-20"
-        backdropZ="z-10"
-        onDismiss={close}
-        source="filePreviewMore"
-        className="max-h-[min(70vh,var(--popover-avail-h,70vh))] w-max min-w-44 max-w-[min(18rem,calc(100vw-16px))] overflow-y-auto overscroll-contain scroll-quiet rounded-[14px] border border-line/70 bg-bg-input p-1.5 shadow-xl"
-      >
-        <div data-menu="file-preview-more" role="menu" aria-label={t('moreActions')}>
-          {gitStatus && (
-            <div className="flex items-center justify-between gap-3 px-2 py-1 text-[11px] text-ink-faint">
-              <span>Git</span>
-              <span className="rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[10px] font-bold text-ink-soft">{gitStatus}</span>
-            </div>
-          )}
-          {canPreview && mode !== 'edit' && !imageUrl && !binary && item(
-            'more-toggle-source',
-            mode === 'preview' ? t('fpViewSource') : t('fpPreview'),
-            mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />,
-            run(onToggleSource),
-          )}
-          {!readOnly && !imageUrl && !binary && mode !== 'edit' && item(
-            'more-edit',
-            t('fpEdit'),
-            loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />,
-            run(onEnterEdit),
-          )}
-          {!readOnly && !imageUrl && !binary && mode === 'edit' && (
-            <>
-              {item('more-word-wrap', formatShortcutText(t('fpWordWrap')), <WrapText size={13} />, run(onToggleWrap), false, wrap ? formatShortcutText('Alt+Z') : undefined)}
-              {item(
-                'more-save',
-                saving ? t('fpSaving') : dirty ? formatShortcutText(t('fpSave')) : t('fpNoChanges'),
-                saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />,
-                run(onSave),
-                saving || !dirty,
-              )}
-              {item('more-exit-edit', t('fpExitEdit'), <Eye size={13} />, run(onExitEdit))}
-            </>
-          )}
-          <div className="my-1 border-t border-line/50" />
-          {item(
-            'more-add-to-chat',
-            archived ? t('archivedActionDisabled') : t('addToChat'),
-            <MessageSquarePlus size={13} />,
-            run(onAddToChat),
-            archived || deleted,
-          )}
-          <div className="my-1 border-t border-line/50" />
-          <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-ink-faint">{t('railOpenIn')}</div>
-          {browserOk && item(
-            builtinOk ? 'more-open-in-panel' : 'more-open-in-browser',
-            builtinOk ? t('railOpenInBuiltin') : t('railOpenInSystem'),
-            <ExternalLink size={14} />,
-            openBrowser,
-          )}
-          {OPEN_TARGETS.map((tg) => item(
-            `more-open-in-${tg.id}`,
-            tg.labelKey ? t(tg.labelKey) : tg.label,
-            <tg.icon size={15} />,
-            () => {
-              close();
-              void window.cyberslots.openIn(tg.id, path);
-            },
-          ))}
-        </div>
-      </PopoverSurface>
-    </>
-  );
-}
-
-function OpenInMenu({ path, sessionId }: { path: string; sessionId: string }): JSX.Element {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const { menuOpen, leaving } = useMenuAnimation(open);
-  useEscClose(open, () => setOpen(false));
-  const close = (): void => setOpen(false);
-  // 浏览器入口与聊天链接同一道闸（见 @shared/localLinks）：只有浏览器能渲染的类型才
-  // 出现在菜单里 —— md / txt / 代码等在浏览器里只会显示原始文本，预览面板才是归宿；
-  // PDF 内置浏览器不渲染（WCV 未启用 Chromium PDF 阅读器），只给系统浏览器。
-  const builtinOk = isBuiltinBrowserDocumentPath(path);
-  const browserOk = isBrowserDocumentPath(path);
-  const openBrowser = (): void => {
-    close();
-    if (builtinOk) void useChatStore.getState().webOpenInPanel(sessionId, fileUrlFromPath(path));
-    else void window.cyberslots.openIn('browser', path);
-  };
-  return (
-    <>
-      <Tip content={t('railOpenIn')}>
-        <button
-          ref={triggerRef}
-          type="button"
-          data-action="open-in"
-          aria-label={t('railOpenIn')}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          className={`shrink-0 rounded-md p-1 transition hover:bg-bg-hover hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`}
-        >
-          <ExternalLink size={13} />
-        </button>
-      </Tip>
-      <PopoverSurface
-        open={menuOpen}
-        leaving={leaving}
-        anchorRef={triggerRef}
-        align="bottom-end"
-        gap={4}
-        fitViewport
-        z="z-20"
-        backdropZ="z-10"
-        onDismiss={close}
-        source="filePreviewOpenIn"
-        className="min-w-36 max-h-[min(70vh,var(--popover-avail-h,70vh))] overflow-y-auto overscroll-contain scroll-quiet rounded-lg border border-line bg-bg-input py-1 shadow-lg"
-      >
-        <div data-menu="file-preview-open-in" role="menu" aria-label={t('railOpenIn')}>
-          {browserOk && (
-            <button
-              type="button"
-              role="menuitem"
-              data-action="open-in-browser"
-              onClick={openBrowser}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-            >
-              <ExternalLink size={16} className="text-ink-softer" />
-              {builtinOk ? t('railOpenInBuiltin') : t('railOpenInSystem')}
-            </button>
-          )}
-          {OPEN_TARGETS.map((tg) => (
-            <button
-              key={tg.id}
-              type="button"
-              role="menuitem"
-              data-action={`open-in-${tg.id}`}
-              onClick={() => {
-                close();
-                void window.cyberslots.openIn(tg.id, path);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-            >
-              <tg.icon size={16} />
-              {tg.labelKey ? t(tg.labelKey) : tg.label}
-            </button>
-          ))}
-        </div>
-      </PopoverSurface>
-    </>
-  );
-}
-
-/** 未保存确认弹窗：保存 / 放弃修改 / 取消。保存中禁用按钮防重，失败不关文件。 */
-function UnsavedChangesDialog({
-  variant,
-  open,
-  fileName,
-  saving,
-  onCancel,
-  onDiscard,
-  onSaveConfirm,
-}: { variant: 'close' | 'exit'; open: boolean; fileName: string; saving: boolean; onCancel: () => void; onDiscard: () => void; onSaveConfirm: () => void }): JSX.Element | null {
-  const t = useT();
-  useEscClose(open, onCancel);
-  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
-  if (!mounted) return null;
-
-  return createPortal(
-    <div
-      data-airspace-safe="fp-unsaved"
-      className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
-      onClick={onCancel}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={`w-[320px] rounded-modal border border-line bg-bg px-5 pb-4 pt-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
-      >
-        <div className="text-sm font-semibold">{t('fpUnsavedTitle')}</div>
-        <div className="mt-2 text-[12px] leading-5 text-ink-soft">
-          {t(variant === 'close' ? 'fpUnsavedHint' : 'fpUnsavedExitHint', { name: fileName })}
-        </div>
-        <div className="mt-4 flex items-center justify-end gap-2">
-          <button onClick={onCancel} disabled={saving} className="rounded-full px-3.5 py-1.5 text-ui text-ink-soft hover:bg-bg-hover disabled:opacity-40">
-            {t('cancel')}
-          </button>
-          <button onClick={onDiscard} disabled={saving} className="rounded-full px-3.5 py-1.5 text-ui text-err hover:bg-err/10 disabled:opacity-40">
-            {t(variant === 'close' ? 'fpDiscardClose' : 'fpDiscardExit')}
-          </button>
-          <button
-            onClick={onSaveConfirm}
-            disabled={saving}
-            className="flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-          >
-            {saving && <BrandSpinner size={12} color="#fff" />}
-            {saving ? t('fpSaving') : t(variant === 'close' ? 'fpSaveClose' : 'fpSaveExit')}
-          </button>
-        </div>
-      </div>
-    </div>,
-    document.body,
   );
 }

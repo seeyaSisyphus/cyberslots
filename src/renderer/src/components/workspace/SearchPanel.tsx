@@ -13,13 +13,23 @@
  *  - 写盘走主进程 fs:replace（fsGuard 同源门禁、逐文件回执、失败隔离）。
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronRight, Replace, ReplaceAll } from 'lucide-react';
 
 import type { FsReplaceResult, FsSearchFileHits } from '@shared/ipc';
 import { useChatStore } from '../../store/chatStore';
 import { confirmAction } from '../../store/confirmStore';
 import { showToast } from '../../store/toastStore';
+import {
+  createDefaultSearchPanelMemory,
+  ensureSessionCoordination,
+  ensureSessionMemory,
+  getCachedSearchGroups,
+  isSessionMemoryDeleted,
+  peekSessionMemory,
+  setCachedSearchGroups,
+} from '../../store/rightPanelMemoryStore';
+import { useScrollPositionRestore } from '../../hooks/useScrollPositionRestore';
 import { useT } from '../../i18n';
 import { BrandSpinner } from '../brand';
 import { Select } from '../Select';
@@ -48,9 +58,6 @@ interface RanQuery {
   /** 执行时的根范围（'' = 全部根）—— 改 scope 后未重搜必须视为脏态。 */
   scope: string;
 }
-
-/** 替换行展开态跨面板挂载保留（VS Code 同款记忆；不落盘）。 */
-let replaceExpanded = false;
 
 /** 单行内命中区间（<mark> 高亮用）：字面量循环 indexOf、正则 matchAll。 */
 function matchRanges(text: string, ran: RanQuery): Array<[number, number]> {
@@ -106,32 +113,34 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
   const t = useT();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
+  const resultsScrollRef = useRef<HTMLDivElement | null>(null);
   /** 只有用户主动展开时才聚焦替换输入（挂载时恢复的展开态不抢焦点）。 */
   const focusReplaceOnOpen = useRef(false);
-  // 请求序号（last-wins）：主进程新调用会取消旧扫描，旧响应回来时序号已
-  // 落后 → 丢弃，不覆盖新查询的结果与状态（同 VSCode search cancellation）。
-  const reqSeq = useRef(0);
-  const [query, setQuery] = useState('');
-  const [caseSensitive, setCaseSensitive] = useState(false);
-  const [useRegex, setUseRegex] = useState(false);
+
+  const initialMem = peekSessionMemory(sessionId)?.search ?? createDefaultSearchPanelMemory();
+  const [query, setQueryState] = useState(initialMem.query);
+  const [caseSensitive, setCaseSensitiveState] = useState(initialMem.caseSensitive);
+  const [useRegex, setUseRegexState] = useState(initialMem.regex);
   // 多根默认全搜（''）；单根没有切换必要，选择器也不渲染。
-  const [scope, setScope] = useState('');
+  const [scope, setScopeState] = useState(initialMem.scope);
   const [searching, setSearching] = useState(false);
-  const [ran, setRan] = useState<RanQuery | null>(null);
-  const [groups, setGroups] = useState<FileGroup[] | null>(null);
-  const [stats, setStats] = useState<{ hitCount: number; truncated: boolean } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [ran, setRan] = useState<RanQuery | null>(initialMem.ran);
+  const [groups, setGroups] = useState<FileGroup[] | null>(
+    () => getCachedSearchGroups(sessionId) ?? null,
+  );
+  const [stats, setStats] = useState<{ hitCount: number; truncated: boolean } | null>(initialMem.stats);
+  const [error, setErrorState] = useState<string | null>(initialMem.error);
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(initialMem.collapsedFiles));
   // —— 替换 ——
-  const [replaceOpen, setReplaceOpen] = useState(replaceExpanded);
-  const [replaceText, setReplaceText] = useState('');
-  const [preserveCase, setPreserveCase] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(initialMem.replaceOpen);
+  const [replaceText, setReplaceTextState] = useState(initialMem.replaceText);
+  const [preserveCase, setPreserveCaseState] = useState(initialMem.preserveCase);
   const [replacing, setReplacing] = useState(false);
   /** 上次替换的逐文件失败清单：toast 只够说一句，失败原因需要常驻到下次搜索/替换。 */
-  const [replaceFailures, setReplaceFailures] = useState<FsReplaceResult['failed']>([]);
+  const [replaceFailures, setReplaceFailures] = useState<FsReplaceResult['failed']>(initialMem.replaceFailures);
   /** 同步互斥：状态更新到下一帧前挡住双击/连点造成的并发写盘。 */
   const replaceBusy = useRef(false);
-  /** 替换跨越 await（确认/写盘）：会话切走后不得把旧结果灌进新会话视图。 */
+  /** 替换/搜索跨越 await：会话切走后不直接把旧 UI 灌进新会话视图，而是仅按 sessionId + 代次落回记忆库。 */
   const sessionRef = useRef(sessionId);
   sessionRef.current = sessionId;
   /** 当前已执行查询：替换收尾自动重搜前比对，避免覆盖用户期间发起的新查询。 */
@@ -155,29 +164,106 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
     replaceInputRef.current?.focus();
   }, [replaceOpen]);
 
-  // 切会话：roots 变了，旧结果与折叠态不再有意义；序号前进让在途响应也不落进新会话。
-  useEffect(() => {
-    reqSeq.current++;
-    setGroups(null);
-    setStats(null);
-    setError(null);
-    setCollapsed(new Set());
-    setRan(null);
-    setReplaceFailures([]);
+  // 切会话：从目标会话 Tier A/B 记忆恢复查询、选项、展开态、折叠集合与滚动位置，绝不互相串扰。
+  const mountedSessionRef = useRef(sessionId);
+  useLayoutEffect(() => {
+    if (mountedSessionRef.current === sessionId) return;
+    mountedSessionRef.current = sessionId;
+    const mem = peekSessionMemory(sessionId)?.search ?? createDefaultSearchPanelMemory();
+    setQueryState(mem.query);
+    setCaseSensitiveState(mem.caseSensitive);
+    setUseRegexState(mem.regex);
+    setScopeState(mem.scope);
+    setRan(mem.ran);
+    setGroups(getCachedSearchGroups(sessionId) ?? null);
+    setStats(mem.stats);
+    setErrorState(mem.error);
+    setCollapsed(new Set(mem.collapsedFiles));
+    setReplaceOpen(mem.replaceOpen);
+    setReplaceTextState(mem.replaceText);
+    setPreserveCaseState(mem.preserveCase);
+    setReplaceFailures(mem.replaceFailures);
+    setSearching(false);
+    setReplacing(false);
   }, [sessionId]);
 
+  const setQuery = (next: string): void => {
+    setQueryState(next);
+    const mem = ensureSessionMemory(sessionId);
+    if (mem) mem.search.query = next;
+  };
+  const toggleCaseSensitive = (): void => {
+    setCaseSensitiveState((prev) => {
+      const next = !prev;
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.search.caseSensitive = next;
+      return next;
+    });
+  };
+  const toggleUseRegex = (): void => {
+    setUseRegexState((prev) => {
+      const next = !prev;
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.search.regex = next;
+      return next;
+    });
+  };
+  const setScope = (next: string): void => {
+    setScopeState(next);
+    const mem = ensureSessionMemory(sessionId);
+    if (mem) mem.search.scope = next;
+  };
+  const setReplaceText = (next: string): void => {
+    setReplaceTextState(next);
+    const mem = ensureSessionMemory(sessionId);
+    if (mem) mem.search.replaceText = next;
+  };
+  const togglePreserveCase = (): void => {
+    setPreserveCaseState((prev) => {
+      const next = !prev;
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.search.preserveCase = next;
+      return next;
+    });
+  };
+  const setError = useCallback((next: string | null, targetSession = sessionId): void => {
+    const mem = ensureSessionMemory(targetSession);
+    if (mem) mem.search.error = next;
+    if (sessionRef.current === targetSession) setErrorState(next);
+  }, [sessionId]);
+
+  const savedScrollTop = peekSessionMemory(sessionId)?.search.scrollTop ?? null;
+  const resultsScroll = useScrollPositionRestore({
+    enabled: !hidden && groups !== null && groups.length > 0,
+    restoreKey: `${sessionId}\0${groups?.length ?? 0}`,
+    scrollRef: resultsScrollRef,
+    savedPosition: savedScrollTop !== null ? { top: savedScrollTop } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.search.scrollTop = pos.top;
+    },
+  });
+
   /** 执行一次查询（结果刷新 / 替换后重搜共用；参数必须来自已执行查询而非输入框）。 */
-  const executeSearch = useCallback((q: RanQuery): void => {
-    // 允许打断在途搜索：主进程侧新调用取消旧扫描（last-wins epoch），
-    // 这里按序号丢弃迟到的旧响应。
-    const seq = ++reqSeq.current;
-    setError(null);
-    setSearching(true);
-    setRan(q);
+  const executeSearch = useCallback((q: RanQuery, targetSession = sessionId): void => {
+    const coord = ensureSessionCoordination(targetSession);
+    const seq = coord ? ++coord.search.searchGen : 0;
+    const memStart = ensureSessionMemory(targetSession);
+    if (memStart) {
+      memStart.search.error = null;
+      memStart.search.ran = q;
+    }
+    if (sessionRef.current === targetSession) {
+      setErrorState(null);
+      setSearching(true);
+      setRan(q);
+    }
     const targets = q.scope ? [q.scope] : roots;
     void Promise.all(targets.map((r) => window.cyberslots.fsSearch(r, { query: q.query, caseSensitive: q.caseSensitive, regex: q.regex })))
       .then((results) => {
-        if (seq !== reqSeq.current) return; // 已被更新查询取代，丢弃旧响应
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.search.searchGen !== seq) return; // 已被更新查询取代，丢弃旧响应
         const merged: FileGroup[] = [];
         let hitCount = 0;
         let truncated = false;
@@ -187,18 +273,28 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
           for (const f of res.files) merged.push({ ...f, root: targets[i]! });
         });
         merged.sort((a, b) => a.relPath.localeCompare(b.relPath));
-        setGroups(merged);
-        setStats({ hitCount, truncated });
+        const nextStats = { hitCount, truncated };
+        setCachedSearchGroups(targetSession, merged);
+        const memDone = ensureSessionMemory(targetSession);
+        if (memDone) memDone.search.stats = nextStats;
+        if (sessionRef.current === targetSession) {
+          setGroups(merged);
+          setStats(nextStats);
+        }
       })
       .catch((err: unknown) => {
-        if (seq !== reqSeq.current) return;
-        setError(err instanceof Error ? err.message : String(err));
+        if (isSessionMemoryDeleted(targetSession)) return;
+        if (coord && coord.search.searchGen !== seq) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        const memErr = ensureSessionMemory(targetSession);
+        if (memErr) memErr.search.error = msg;
+        if (sessionRef.current === targetSession) setErrorState(msg);
       })
       .finally(() => {
-        if (seq !== reqSeq.current) return;
-        setSearching(false);
+        if (coord && coord.search.searchGen !== seq) return;
+        if (sessionRef.current === targetSession) setSearching(false);
       });
-  }, [roots]);
+  }, [roots, sessionId]);
 
   const runSearch = useCallback((): void => {
     const q = query.trim();
@@ -211,9 +307,15 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
         return;
       }
     }
+    const mem = ensureSessionMemory(sessionId);
+    if (mem) {
+      mem.search.replaceFailures = [];
+      mem.search.scrollTop = 0;
+    }
     setReplaceFailures([]);
-    executeSearch({ query: q, caseSensitive, regex: useRegex, scope });
-  }, [query, caseSensitive, useRegex, scope, executeSearch, t]);
+    if (resultsScrollRef.current) resultsScrollRef.current.scrollTop = 0;
+    executeSearch({ query: q, caseSensitive, regex: useRegex, scope }, sessionId);
+  }, [query, caseSensitive, useRegex, scope, executeSearch, t, sessionId, setError]);
 
   /** 输入框/开关/范围与「已执行查询」不一致 → 结果已脏，禁止替换（先回车重搜）。 */
   const replaceStale = ran === null
@@ -232,21 +334,26 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
       else next.add(path);
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.search.collapsedFiles = [...next];
       return next;
     });
   };
 
   const toggleReplace = (): void => {
     const next = !replaceOpen;
-    replaceExpanded = next;
     if (next) focusReplaceOnOpen.current = true;
     setReplaceOpen(next);
+    const mem = ensureSessionMemory(sessionId);
+    if (mem) mem.search.replaceOpen = next;
   };
 
   /** 替换指定结果文件（全部替换 = 传当前全部分组；单文件 = 传该分组）。 */
   const runReplace = async (targets: FileGroup[], all = false): Promise<void> => {
     if (!ran || replaceStale || replacing || replaceBusy.current || targets.length === 0) return;
     const startedSession = sessionId;
+    const coord = ensureSessionCoordination(startedSession);
+    const replaceGen = coord ? ++coord.search.replaceGen : 0;
     // 多文件替换没有应用内撤销，先确认；单文件替换与 VS Code 单文件动作对齐，不打断。
     if (targets.length > 1) {
       const ok = await confirmAction({
@@ -255,7 +362,8 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
         confirmLabel: t('wspReplaceAll'),
         danger: true,
       });
-      if (!ok || sessionRef.current !== startedSession) return;
+      if (!ok || isSessionMemoryDeleted(startedSession)) return;
+      if (coord && coord.search.replaceGen !== replaceGen) return;
     }
     // 按归属根分组：主进程每个 root 只接受落在其边界内的文件。
     const byRoot = new Map<string, string[]>();
@@ -265,9 +373,16 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
       else byRoot.set(g.root, [g.path]);
     }
     replaceBusy.current = true;
-    setReplacing(true);
-    setError(null);
-    setReplaceFailures([]);
+    const memStart = ensureSessionMemory(startedSession);
+    if (memStart) {
+      memStart.search.error = null;
+      memStart.search.replaceFailures = [];
+    }
+    if (sessionRef.current === startedSession) {
+      setReplacing(true);
+      setErrorState(null);
+      setReplaceFailures([]);
+    }
     try {
       const results = await Promise.all([...byRoot.entries()].map(([root, files]) =>
         window.cyberslots.fsReplace(root, {
@@ -279,11 +394,16 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
           files,
         }),
       ));
-      if (sessionRef.current !== startedSession) return;
+      if (isSessionMemoryDeleted(startedSession)) return;
+      if (coord && coord.search.replaceGen !== replaceGen) return;
       const replacementCount = results.reduce((sum, r) => sum + r.replacementCount, 0);
       const changedFiles = results.reduce((sum, r) => sum + r.files.length, 0);
       const failed = results.flatMap((r) => r.failed);
-      setReplaceFailures(failed);
+      const memDone = ensureSessionMemory(startedSession);
+      if (memDone) memDone.search.replaceFailures = failed;
+      if (sessionRef.current === startedSession) {
+        setReplaceFailures(failed);
+      }
       if (failed.length > 0) {
         showToast({
           message: replacementCount > 0
@@ -300,12 +420,17 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
       }
       // 替换后按同一查询重搜：结果、统计与「无匹配」空态都跟手刷新。
       // 期间用户若已发起新查询，绝不拿旧查询把新结果盖掉。
-      if (ranRef.current === ran) executeSearch(ran);
+      if (ranRef.current === ran) executeSearch(ran, startedSession);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (isSessionMemoryDeleted(startedSession)) return;
+      if (coord && coord.search.replaceGen !== replaceGen) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const memErr = ensureSessionMemory(startedSession);
+      if (memErr) memErr.search.error = msg;
+      if (sessionRef.current === startedSession) setErrorState(msg);
     } finally {
       replaceBusy.current = false;
-      setReplacing(false);
+      if (sessionRef.current === startedSession) setReplacing(false);
     }
   };
 
@@ -343,7 +468,7 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
           />
           <Tip content={t('wspSearchCase')}>
             <button
-              onClick={() => setCaseSensitive((v) => !v)}
+              onClick={toggleCaseSensitive}
               aria-label={t('wspSearchCase')}
               className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${caseSensitive ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
             >
@@ -352,7 +477,7 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
           </Tip>
           <Tip content={t('wspSearchRegex')}>
             <button
-              onClick={() => setUseRegex((v) => !v)}
+              onClick={toggleUseRegex}
               aria-label={t('wspSearchRegex')}
               className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${useRegex ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
             >
@@ -390,7 +515,7 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
             />
             <Tip content={t('wspReplacePreserveCase')}>
               <button
-                onClick={() => setPreserveCase((v) => !v)}
+                onClick={togglePreserveCase}
                 aria-label={t('wspReplacePreserveCase')}
                 aria-pressed={preserveCase}
                 className={`h-7 w-7 shrink-0 rounded-md border font-mono text-[11px] transition ${preserveCase ? 'border-accent bg-accent/15 text-ink' : 'border-line bg-bg-input text-ink-soft hover:text-ink'}`}
@@ -444,7 +569,7 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
       )}
 
       {/* 结果列表：文件分组（可折叠）+ 命中行 */}
-      <div className="min-h-0 flex-1 overflow-y-auto py-1">
+      <div ref={resultsScrollRef} onScroll={() => resultsScroll.onScroll()} className="min-h-0 flex-1 overflow-y-auto py-1">
         {(searching || replacing) && (
           <div className="flex items-center gap-2 px-3 py-3 text-[12px] text-ink-faint">
             <BrandSpinner size={13} />

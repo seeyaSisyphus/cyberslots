@@ -5144,6 +5144,62 @@
         "mobile/src/components/ActivityGroup.tsx",
         "mobile/src/components/MdMermaid.tsx"
       ]
+    },
+    "811": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/workspace/workspaceTabs.test.ts",
+        "src/renderer/src/components/workspace/panelPaneWidths.test.ts",
+        "src/renderer/src/components/workspace/fsEventPlan.test.ts",
+        "src/renderer/src/components/workspace/fileSaveCoordinator.test.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.multiTab.test.tsx",
+        "src/renderer/src/components/workspace/WorkspacePanel.committed.test.tsx",
+        "src/renderer/src/components/workspace/FilePreview.switchSave.test.tsx",
+        "src/renderer/src/components/workspace/FilePreview.toolbarAndDiffOverview.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/workspace/workspaceTabs.ts",
+        "src/renderer/src/components/workspace/panelPaneWidths.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.tsx",
+        "src/renderer/src/components/workspace/EditorTabBar.tsx",
+        "src/renderer/src/components/workspace/UnsavedTabsDialog.tsx",
+        "src/renderer/src/components/workspace/FilePreview.tsx",
+        "src/renderer/src/components/workspace/FilePreviewChrome.tsx",
+        "src/renderer/src/components/workspace/filePreviewHelpers.ts",
+        "src/renderer/src/components/workspace/fileSaveCoordinator.ts",
+        "src/renderer/src/components/workspace/fsEventPlan.ts",
+        "src/renderer/src/components/RightDock.tsx",
+        "src/renderer/src/shortcuts.ts"
+      ]
+    },
+    "812": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/rightPanelMemoryStore.test.ts",
+        "src/renderer/src/store/sessionMemoryLifecycle.test.ts",
+        "src/renderer/src/hooks/scrollRestoreCore.test.ts",
+        "src/renderer/src/hooks/useScrollPositionRestore.test.tsx",
+        "src/renderer/src/components/workspace/WorkspaceKeepAliveAdversarial.test.tsx",
+        "src/renderer/src/components/PlanDocPanel.keepAlive.test.tsx",
+        "src/renderer/src/components/TerminalPanel.keepAlive.test.tsx",
+        "src/renderer/src/components/WebBrowserPanel.keepAlive.test.tsx",
+        "src/renderer/src/store/chatStore.memoryAdversarial.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/rightPanelMemoryStore.ts",
+        "src/renderer/src/store/sessionMemoryLifecycle.ts",
+        "src/renderer/src/hooks/scrollRestoreCore.ts",
+        "src/renderer/src/hooks/useScrollPositionRestore.ts",
+        "src/renderer/src/components/workspace/rootCaseProbe.ts",
+        "src/renderer/src/components/RightDock.tsx",
+        "src/renderer/src/components/PlanDocPanel.tsx",
+        "src/renderer/src/components/TerminalPanel.tsx",
+        "src/renderer/src/components/WebBrowserPanel.tsx",
+        "src/renderer/src/components/workspace/FilePreview.tsx",
+        "src/renderer/src/components/workspace/DiffView.tsx",
+        "src/renderer/src/components/workspace/SearchPanel.tsx",
+        "src/renderer/src/components/workspace/FileTree.tsx"
+      ]
     }
   }
 }

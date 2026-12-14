@@ -8,7 +8,14 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 
 import { useRaceStore } from './raceStore';
 import { registerChatRaceBridge } from './chatRaceBridge';
-import { captureInteractionRequestTime, copyInteractionSession, reconcileInteractionSessions } from './interactionStateStore';
+import { captureInteractionRequestTime } from './interactionStateStore';
+import {
+  buildStorePatchForRemovedSessions,
+  collectRemovedSessionIdsForReconcile,
+  disposeRemovedSessionsEffects,
+  reconcileLiveSessionMemories,
+} from './sessionMemoryLifecycle';
+import { deleteTerminalMemory, isSessionMemoryDeleted, markSessionMemoryLive, rebaseCanonicalPath } from './rightPanelMemoryStore';
 import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
@@ -41,6 +48,7 @@ import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perf
 import { useTrustStore } from './trustStore';
 import { readUiPreference, writeUiPreference } from './uiPreferenceStore';
 
+import { findFilePreviewSnap, getOpenFiles, normalizeWorkspaceView } from '../components/workspace/workspaceTabs';
 import { antigravityModelsForSession } from './antigravityCatalogLoader';
 import {
   createChatCatalogInitActions,
@@ -421,6 +429,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       });
       if (!meta) return;
       const created = meta;
+      markSessionMemoryLive(created.id, captureInteractionRequestTime());
       // 新会话默认思考深度已随 meta.effort 落盘；未设置则走引擎配置/目录
       // 默认链（不写 override）。只作用于新建会话。
       set((s) => ({
@@ -484,9 +493,23 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         const list = await window.cyberslots.sessionList();
         // 全量回拉同样按 titleUpdatedAt 合并：回包可能比本地旧（手机端刚改名、
         // 桌面已有更新标题），整表替换会把新标题打回旧值。
-        const next = mergeSessionListTitles(get().sessions, list);
-        set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
-        reconcileInteractionSessions(next.map((m) => m.id), requestedAt);
+        const prevState = get();
+        const next = mergeSessionListTitles(prevState.sessions, list);
+        const nextIds = new Set(next.map((m) => m.id));
+        const removedIds = collectRemovedSessionIdsForReconcile(prevState.sessions, next, requestedAt);
+        if (removedIds.length > 0) {
+          disposeRemovedSessionsEffects(
+            removedIds,
+            { terminals: prevState.terminals, draftAttachments: prevState.draftAttachments },
+            nextIds,
+          );
+        }
+        set((s) => ({
+          ...(removedIds.length > 0 ? buildStorePatchForRemovedSessions(s, removedIds, next) : {}),
+          sessions: next,
+          efforts: seedEffortsFromMetas(s.efforts, next),
+        }));
+        reconcileLiveSessionMemories(next, requestedAt);
         meta = next.find((m) => m.id === sessionId);
       } catch (err) {
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
@@ -615,63 +638,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
    *  force = digest 对账不一致时的自愈重水合（视图与主进程库已分叉，强拉对齐）。 */
   ...createChatSessionActions(set, get),
 
-  /** Sidechat: branch off the given session and jump into the branch. */
-  async forkSession(id) {
-    set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === id)?.engine ?? null });
-    try {
-      const meta = await withIpcTimeout(window.cyberslots.sessionFork(id), translate('opForkSession'));
-      set((s) => ({
-        sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
-        ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
-        efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
-      }));
-      copyInteractionSession(id, meta.id);
-      get().selectSession(meta.id);
-      // 主进程已在 fork 产物上挂好「定时任务去向」rail（源会话无绑定任务则不挂）；
-      // 这里补拉一次任务列表，保证候选计数/清单首帧就是最新。
-      void get().loadCron();
-    } finally {
-      set({ creating: false, creatingEngine: null });
-    }
-  },
-
-  adoptBranchedSession(meta, opts) {
-    set((s) => ({
-      sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
-      ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
-      efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
-    }));
-    if (meta.parentId) copyInteractionSession(meta.parentId, meta.id);
-    if (opts?.switchTo !== false) {
-      get().selectSession(meta.id);
-      get().requestSidebarReveal(meta.id);
-    }
-  },
-
-  /** Sidechat（右侧分支对话）：fork 出只读分支，在主对话右侧面板打开，
-   *  不切换主会话。隔离形态（plan / guard / none）的判据与策略理由见
-   *  `@shared/sidechat` 的 `sidechatIsolation`（单一真源，主进程同源）。 */
-  async openSidechat(parentId) {
-    set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === parentId)?.engine ?? null });
-    try {
-      // 分支的 plan 隔离与引擎默认思考档由主进程 fork 的 sidechat 路径统一落定
-      //（与手机端 sidechat.open 同一条链，见 SessionManager.applySidechatDefaults），
-      // 这里只采用返回的最终 meta，不再本地补写 —— 两端各写一份必然漂移。
-      const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), translate('opOpenSidechat'));
-      set((s) => ({
-        sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
-        ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
-        sidechats: { ...s.sidechats, [parentId]: [...(s.sidechats[parentId] ?? []), meta.id] },
-        efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
-      }));
-      get().hydrateSession(meta.id);
-      // 预热分支引擎（fork 只建元数据、不启动进程；已在跑时主进程 warmUp 为空操作）。
-      void window.cyberslots.sessionWarmUp(meta.id);
-      return meta.id;
-    } finally {
-      set({ creating: false, creatingEngine: null });
-    }
-  },
+  /** 关 tab 即清理：分支是阅后即焚的只读问答，直接删会话 */
 
   async closeSidechat(branchId) {
     // 关 tab 即清理：分支是阅后即焚的只读问答，直接删会话；
@@ -689,6 +656,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   removeTerminal(sessionId, termId) {
     void window.cyberslots.terminalDispose(termId); // 同步杀掉后端 PTY
+    deleteTerminalMemory(sessionId, termId);
     set((s) => ({
       terminals: { ...s.terminals, [sessionId]: (s.terminals[sessionId] ?? []).filter((t) => t.id !== termId) },
     }));
@@ -871,16 +839,34 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   setWorkspaceView(sessionId, patch) {
+    if (isSessionMemoryDeleted(sessionId)) return;
+    set((s) => {
+      const next = normalizeWorkspaceView(s.workspaceViews[sessionId], patch, { sessionId });
+      return { workspaceViews: { ...s.workspaceViews, [sessionId]: next } };
+    });
+  },
+
+  toggleWorkspaceListCollapsed(sessionId, tab) {
+    if (isSessionMemoryDeleted(sessionId)) return;
     set((s) => {
       const prev = s.workspaceViews[sessionId];
-      const next: WorkspacePanelView = { file: null, diff: null, ...prev, ...patch };
+      if (tab === 'files') {
+        if (getOpenFiles(prev).length === 0) return {};
+        const next = normalizeWorkspaceView(prev, { fileTreeCollapsed: !prev?.fileTreeCollapsed }, { sessionId });
+        return { workspaceViews: { ...s.workspaceViews, [sessionId]: next } };
+      }
+      if (!prev?.diff) return {};
+      const next = normalizeWorkspaceView(prev, { changesListCollapsed: !prev.changesListCollapsed }, { sessionId });
       return { workspaceViews: { ...s.workspaceViews, [sessionId]: next } };
     });
   },
 
   setFilePreviewView(sessionId, path, view) {
+    if (isSessionMemoryDeleted(sessionId)) return;
     set((s) => {
       const byPath = { ...(s.filePreviewViews[sessionId] ?? {}) };
+      const existing = findFilePreviewSnap(byPath, path, { sessionId });
+      if (existing && existing.key !== path) delete byPath[existing.key];
       if (view === undefined) delete byPath[path];
       else byPath[path] = view;
       const filePreviewViews = { ...s.filePreviewViews };
@@ -903,28 +889,35 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     return pending;
   },
 
-  moveFilePreviewView(sessionId, oldPath, newPath, dir) {
+  moveFilePreviewView(sessionId, oldPath, newPath, dir, pathOpts) {
+    if (isSessionMemoryDeleted(sessionId)) return;
     set((s) => {
       const byPath = s.filePreviewViews[sessionId];
       if (!byPath) return {};
       const next: Record<string, FilePreviewViewState | undefined> = {};
+      const movedEntries: Array<{ moved: string; view: FilePreviewViewState | undefined }> = [];
       let changed = false;
+      const effectiveOpts = pathOpts ?? { sessionId };
       const hasDraft = (v: FilePreviewViewState | undefined): boolean =>
         v?.draft !== undefined && v.draft !== v.baseline;
+      // 第一趟：先保留所有未迁移条目，消除源键/目标键遍历顺序敏感性。
       for (const [key, view] of Object.entries(byPath)) {
-        const moved = rebasePath(key, oldPath, newPath, dir);
+        const moved = rebaseCanonicalPath(key, oldPath, newPath, dir, effectiveOpts);
         if (moved === null) {
           next[key] = view;
-          continue;
+        } else {
+          changed = true;
+          movedEntries.push({ moved, view });
         }
-        changed = true;
-        // 目标键已有快照（罕见：该路径曾被打开过且遗留快照）时**不得静默丢草稿**：
-        // 未保存改动优先保留；两边都是草稿则认被迁移者（用户刚操作的那一份）。
-        const existing = next[moved];
-        if (existing !== undefined && hasDraft(existing) && !hasDraft(view)) continue;
-        next[moved] = view;
       }
       if (!changed) return {};
+      // 第二趟：按等价路径合并迁移项——未保存草稿优先，双草稿认被迁移者，并清理大小写等价旧键。
+      for (const { moved, view } of movedEntries) {
+        const existingHit = findFilePreviewSnap(next, moved, effectiveOpts);
+        if (existingHit && hasDraft(existingHit.snap) && !hasDraft(view)) continue;
+        if (existingHit && existingHit.key !== moved) delete next[existingHit.key];
+        next[moved] = view;
+      }
       return { filePreviewViews: { ...s.filePreviewViews, [sessionId]: next } };
     });
   },
@@ -1735,8 +1728,21 @@ useChatStore.subscribe((s, prev) => {
 // 注册 chatRaceBridge，彻底切断 raceStore.ts -> chatStore.ts 的模块级依赖环（契约：DAG 零环）。
 registerChatRaceBridge({
   setSessions(sessions, requestedAt) {
-    useChatStore.setState({ sessions });
-    reconcileInteractionSessions(sessions.map((m) => m.id), requestedAt);
+    const prevState = useChatStore.getState();
+    const nextIds = new Set(sessions.map((m) => m.id));
+    const removedIds = collectRemovedSessionIdsForReconcile(prevState.sessions, sessions, requestedAt);
+    if (removedIds.length > 0) {
+      disposeRemovedSessionsEffects(
+        removedIds,
+        { terminals: prevState.terminals, draftAttachments: prevState.draftAttachments },
+        nextIds,
+      );
+    }
+    useChatStore.setState((s) => ({
+      ...(removedIds.length > 0 ? buildStorePatchForRemovedSessions(s, removedIds, sessions) : {}),
+      sessions,
+    }));
+    reconcileLiveSessionMemories(sessions, requestedAt);
   },
   announceSystem,
   getWorkspaceAutoTrust() {

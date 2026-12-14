@@ -9,10 +9,18 @@
  *  4. 积累批注后点「根据批注重审方案」发给 AI 重新规划
  */
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Check, Copy, Download, GitBranch, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
+import {
+  computeContentSignature,
+  ensureSessionCoordination,
+  getOrCreatePlanDocMemory,
+  isSessionMemoryDeleted,
+  peekPlanDocMemory,
+} from '../store/rightPanelMemoryStore';
+import { useScrollPositionRestore } from '../hooks/useScrollPositionRestore';
 import {
   isPlanImplementing,
   isSessionPromptInFlight,
@@ -31,10 +39,14 @@ import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { Tip } from './Tip';
 import {
+  annotationCache,
   buildAnnotationList,
   clampedQuote,
+  extractAnnotationContext,
   planReviewCarriesNote,
+  reanchorPlanAnnotations,
   retryWhileBusy,
+  type PlanAnnotationPopup,
 } from '@shared/planAnnotation';
 
 // ── Component ──────────────────────────────────────────────────
@@ -105,6 +117,8 @@ export default function PlanDocPanel({
     () => isPlanImplementing(sessionId),
   );
   const mountedRef = useRef(true);
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -117,9 +131,79 @@ export default function PlanDocPanel({
   const { isCopied, copy: copyText } = useCopyFeedback();
   const title = extractPlanTitle(text) ?? t('planDocTitle');
 
-  // ── Annotations (per-session persistent, @shared-ui/usePlanAnnotationState via desktop wrapper) ──
-  const cacheKey = `${sessionId}\0${text}`;
+  // ── Annotations (稳定按 sessionId\0msgKeyId 为键，禁止用正文 text 做 key) ──
+  const msgKeyId = previewMsgId || 'plan';
+  const cacheKey = `${sessionId}\0${msgKeyId}`;
+  const textSig = computeContentSignature(text) ?? '';
+
+  const parsePlanCacheKey = (key: string): { sid: string; msgId: string } => {
+    const sep = key.indexOf('\0');
+    return sep >= 0
+      ? { sid: key.slice(0, sep), msgId: key.slice(sep + 1) || 'plan' }
+      : { sid: key, msgId: 'plan' };
+  };
+
+  const getInitialFootInput = useCallback(
+    (key: string): string => {
+      const { sid, msgId } = parsePlanCacheKey(key);
+      return peekPlanDocMemory(sid, msgId)?.footInput ?? '';
+    },
+    [],
+  );
+
+  const getInitialPopupDraft = useCallback(
+    (key: string): { popup: PlanAnnotationPopup; inputValue: string } | null => {
+      const { sid, msgId } = parsePlanCacheKey(key);
+      const d = peekPlanDocMemory(sid, msgId)?.annotationPopupDraft;
+      if (!d) return null;
+      return {
+        popup: {
+          top: d.top,
+          left: d.left,
+          selectedText: d.selectedText,
+          ...(d.editingId ? { editingId: d.editingId } : {}),
+        },
+        inputValue: d.inputValue,
+      };
+    },
+    [],
+  );
+
+  const onFootInputChange = useCallback((key: string, val: string): void => {
+    const { sid, msgId } = parsePlanCacheKey(key);
+    const mem = getOrCreatePlanDocMemory(sid, msgId);
+    if (mem) mem.footInput = val;
+  }, []);
+
+  const onPopupDraftChange = useCallback(
+    (key: string, nextPopup: PlanAnnotationPopup | null, nextInput: string): void => {
+      const { sid, msgId } = parsePlanCacheKey(key);
+      const mem = nextPopup ? getOrCreatePlanDocMemory(sid, msgId) : peekPlanDocMemory(sid, msgId);
+      if (!mem) return;
+      mem.annotationPopupDraft = nextPopup
+        ? {
+            top: nextPopup.top,
+            left: nextPopup.left,
+            selectedText: nextPopup.selectedText,
+            ...(nextPopup.editingId ? { editingId: nextPopup.editingId } : {}),
+            inputValue: nextInput,
+          }
+        : null;
+    },
+    [],
+  );
+
+  const buildNewAnnotationMeta = useCallback(
+    (selectedText: string) => ({
+      ...extractAnnotationContext(text, selectedText),
+      planContentSig: textSig,
+      status: 'anchored' as const,
+    }),
+    [text, textSig],
+  );
+
   const {
+    isKeySynced,
     annotations,
     setAnnotations,
     popup,
@@ -142,6 +226,38 @@ export default function PlanDocPanel({
     panelWidth: width,
     useOuterContainer: true,
     popupRightInset: 280,
+    getInitialFootInput,
+    getInitialPopupDraft,
+    onFootInputChange,
+    onPopupDraftChange,
+    buildNewAnnotationMeta,
+  });
+
+  const msgKeyIdRef = useRef(msgKeyId);
+  msgKeyIdRef.current = msgKeyId;
+  const popupSnapshotRef = useRef<{ editingId?: string; inputValue: string } | null>(null);
+  popupSnapshotRef.current = popup ? { editingId: popup.editingId, inputValue } : null;
+
+  // 同 previewMsgId 正文变更：基于上下文窗口重锚定，失配批注转 'stale' 保存在列表中而不丢失。
+  // 切换 previewMsgId 那一帧 isKeySynced 为 false，严禁拿旧消息批注对新消息正文重锚。
+  useEffect(() => {
+    if (!isKeySynced) return;
+    const { changed, next } = reanchorPlanAnnotations(annotations, text, textSig);
+    if (changed) setAnnotations(next);
+  }, [isKeySynced, text, textSig, annotations, setAnnotations]);
+
+  // 正文滚动位置恢复（契约 220，纯内存 Tier A planDocByMsgId）。
+  const savedPlanScroll = peekPlanDocMemory(sessionId, msgKeyId)?.scrollTop ?? null;
+  const docScroll = useScrollPositionRestore({
+    enabled: Boolean(text),
+    restoreKey: cacheKey,
+    scrollRef,
+    savedPosition: savedPlanScroll !== null ? { top: savedPlanScroll } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const mem = getOrCreatePlanDocMemory(sessionId, msgKeyId);
+      if (mem) mem.scrollTop = pos.top;
+    },
   });
 
   // ── Actions ──────────────────────────────────────────────────
@@ -151,27 +267,38 @@ export default function PlanDocPanel({
 
   const implement = (): void => {
     if (isPlanWorktreeIsolateBusy(sessionId) || isPlanImplementing(sessionId)) return;
-    void runPlanImplementSingleFlight(sessionId, async () => {
+    const startedSession = sessionId;
+    const startedMsgId = previewMsgId;
+    const coord = ensureSessionCoordination(startedSession);
+    const planGen = coord ? ++coord.planGen : 0;
+    void runPlanImplementSingleFlight(startedSession, async () => {
       try {
         if (planExitRequestId) {
           // opencode plan_exit 原生通道：等待应答成功后再落已实施标记并关闭面板，失败保留可重试。
-          await useChatStore.getState().answerPermissionTo(sessionId, planExitRequestId, 'Yes');
-          if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
-          if (mountedRef.current) onClose();
+          await useChatStore.getState().answerPermissionTo(startedSession, planExitRequestId, 'Yes');
+          if (isSessionMemoryDeleted(startedSession)) return;
+          if (coord && coord.planGen !== planGen) return;
+          if (startedMsgId) useChatStore.getState().markPlanImplemented(startedSession, startedMsgId);
+          if (sessionRef.current === startedSession && mountedRef.current) onClose();
           return;
         }
         // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 统一投递/排队入口（防 300ms 窗口忙态撞车），
         // 仅在权威受理（sent / queued）后才落已实施标记并关闭面板，失败或阻塞保留按钮可重试。
-        await setPlanMode(false, sessionId);
+        await setPlanMode(false, startedSession);
         await new Promise<void>((resolve) => setTimeout(resolve, 300));
-        const outcome = await useChatStore.getState().deliverOrQueuePrompt(sessionId, {
+        if (isSessionMemoryDeleted(startedSession)) return;
+        if (coord && coord.planGen !== planGen) return;
+        const outcome = await useChatStore.getState().deliverOrQueuePrompt(startedSession, {
           text: t('planImplementPrompt'),
         });
+        if (isSessionMemoryDeleted(startedSession)) return;
+        if (coord && coord.planGen !== planGen) return;
         if (outcome === 'sent' || outcome === 'queued') {
-          if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
-          if (mountedRef.current) onClose();
+          if (startedMsgId) useChatStore.getState().markPlanImplemented(startedSession, startedMsgId);
+          if (sessionRef.current === startedSession && mountedRef.current) onClose();
         }
       } catch (err) {
+        if (sessionRef.current !== startedSession) return;
         const detail = (err instanceof Error ? err.message : String(err ?? ''))
           .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
           .trim();
@@ -183,33 +310,81 @@ export default function PlanDocPanel({
   const reviewWithAnnotations = async (): Promise<void> => {
     if (planWt.busy || isPlanWorktreeIsolateBusy(sessionId) || reviewingRef.current) return;
     const pending = footInput.trim();
+    const submittedById = new Map(
+      annotations.map((a) => [a.id, { sig: `${a.selectedText}\0${a.comment}`, origComment: a.comment }]),
+    );
+    const startedEditingId = popup?.editingId;
+    const startedPopupInput = inputValue;
     const all = pending ? [...annotations, { id: '__draft__', selectedText: '', comment: pending }] : annotations;
     if (all.length === 0) return;
+    const startedSession = sessionId;
+    const startedKeyId = msgKeyId;
+    const startedCacheKey = cacheKey;
+    const coord = ensureSessionCoordination(startedSession);
+    const planGen = coord ? ++coord.planGen : 0;
     reviewingRef.current = true;
     setReviewing(true);
     const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
     const list = buildAnnotationList(all, lang);
     const prompt = t('planReviewPrompt', { annotations: list });
     const store = useChatStore.getState();
-    const engine = store.sessions.find((m) => m.id === sessionId)?.engine;
-    // 一次投递即完成的引擎：批注原文随「拒绝」进模型（与手机端 ApprovalCard 同口径）。
-    //   claude → deny message；kimi → KAP approvals 的 feedback（引擎侧实测：feedback
-    //   非空则不 stopTurn，把「User rejected the plan. Feedback: …」喂回同一回合继续修订）；
-    //   dsh/opencode → 提问卡 custom / reject message。
+    const engine = store.sessions.find((m) => m.id === startedSession)?.engine;
     const noteCarrier = planReviewCarriesNote(engine);
-    // 批注重审 = 否决当前计划稿（留在 plan 模式）+ 发批注。挂着的计划审批卡
-    // 必须随作答结束 —— 不作答会一直占着待批弹层首位，新一轮审批卡到了也
-    // 先展旧计划。卡与本面板同源（permission.request 的 body 即面板全文），
-    // 按 body 精确配对；reject 类选项即「拒绝/修改计划」语义。
-    const pendingCard = (store.ui[sessionId]?.messages ?? []).find(
+    const pendingCard = (store.ui[startedSession]?.messages ?? []).find(
       (m) => m.kind === 'permission' && m.answeredOptionId === undefined && m.body === text,
     );
     const fail = (busyish: boolean): void => {
-      // 不静默：批注清单与自由附言原样还给面板（**不含**合成草稿条目，
-      // 免得 __draft__ 假 id 混进缓存），并如实告知失败原因。
-      setAnnotations(annotations);
-      setFootInput(pending);
+      // 发起重审时未清空状态，失败后保留原批注与在途期间新增的输入/批注，不回滚覆盖用户后续编辑。
       showToast({ message: busyish ? t('planReviewBusy') : t('planReviewFailed'), kind: 'warn' });
+    };
+    const clearSubmittedDraft = (): void => {
+      const stillOnStarted =
+        sessionRef.current === startedSession && msgKeyIdRef.current === startedKeyId && mountedRef.current;
+      const mem = peekPlanDocMemory(startedSession, startedKeyId);
+      const curPopup = stillOnStarted ? popupSnapshotRef.current : mem?.annotationPopupDraft;
+      const activeDirtyEditingId = ((): string | null => {
+        if (!curPopup?.editingId) return null;
+        const sub = submittedById.get(curPopup.editingId);
+        if (!sub) return null;
+        const sameAsSubmitStart =
+          curPopup.editingId === startedEditingId && curPopup.inputValue === startedPopupInput;
+        const matchesOrig = curPopup.inputValue.trim() === sub.origComment.trim();
+        return !sameAsSubmitStart || !matchesOrig ? curPopup.editingId : null;
+      })();
+      const isRemovableSubmitted = (a: { id: string; selectedText: string; comment: string }): boolean => {
+        if (activeDirtyEditingId && a.id === activeDirtyEditingId) return false;
+        const sub = submittedById.get(a.id);
+        if (!sub) return false;
+        return `${a.selectedText}\0${a.comment}` === sub.sig;
+      };
+      const remainingCached = (annotationCache.get(startedCacheKey) ?? []).filter((a) => !isRemovableSubmitted(a));
+      if (stillOnStarted) {
+        setAnnotations((prev) => {
+          const prevIds = new Set(prev.map((a) => a.id));
+          return [...prev, ...remainingCached.filter((a) => !prevIds.has(a.id))].filter(
+            (a) => !isRemovableSubmitted(a),
+          );
+        });
+        setFootInput((prev) => (prev.trim() === pending ? '' : prev));
+        setPopup((prev) =>
+          prev?.editingId && submittedById.has(prev.editingId) && prev.editingId !== activeDirtyEditingId ? null : prev,
+        );
+      } else if (remainingCached.length === 0) {
+        annotationCache.delete(startedCacheKey);
+      } else {
+        annotationCache.set(startedCacheKey, remainingCached);
+      }
+
+      if (mem) {
+        if (mem.footInput.trim() === pending) mem.footInput = '';
+        if (
+          mem.annotationPopupDraft?.editingId &&
+          submittedById.has(mem.annotationPopupDraft.editingId) &&
+          mem.annotationPopupDraft.editingId !== activeDirtyEditingId
+        ) {
+          mem.annotationPopupDraft = null;
+        }
+      }
     };
     const isBusyError = (err: unknown): boolean => {
       const m = String(err instanceof Error ? err.message : err).toLowerCase();
@@ -219,40 +394,41 @@ export default function PlanDocPanel({
       if (pendingCard?.kind === 'permission') {
         const rejectId = pendingCard.options.find((o) => o.kind.startsWith('reject'))?.optionId;
         if (noteCarrier) {
-          await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId, prompt);
-          setAnnotations([]);
-          setFootInput('');
+          await store.answerPermissionTo(startedSession, pendingCard.requestId, rejectId, prompt);
+          if (isSessionMemoryDeleted(startedSession)) return;
+          if (coord && coord.planGen !== planGen) return;
+          clearSubmittedDraft();
           return;
         }
-        await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId);
+        await store.answerPermissionTo(startedSession, pendingCard.requestId, rejectId);
       }
-      // 非 noteCarrier 引擎：answerPermissionTo 仅完成应答 IPC，回合收尾是异步的；
-      // 复用与移动端同源的有界退避 retryWhileBusy 等会话回落空闲后再投递：
-      // 空闲且队空时直发；空闲但已有排队项时走统一 deliverOrQueuePrompt（带 resumeHeldQueue 推进旧队首，保 FIFO）。
       await retryWhileBusy(
         async () => {
+          if (isSessionMemoryDeleted(startedSession)) throw new Error('session deleted');
+          if (coord && coord.planGen !== planGen) throw new Error('plan gen superseded');
           const latest = useChatStore.getState();
-          if (isSessionPromptInFlight(latest, sessionId)) {
+          if (isSessionPromptInFlight(latest, startedSession)) {
             throw new Error('session busy');
           }
-          if ((latest.queues[sessionId]?.length ?? 0) > 0) {
-            const outcome = await latest.deliverOrQueuePrompt(sessionId, { text: prompt });
+          if ((latest.queues[startedSession]?.length ?? 0) > 0) {
+            const outcome = await latest.deliverOrQueuePrompt(startedSession, { text: prompt });
             if (outcome !== 'sent' && outcome !== 'queued') {
               throw new Error('plan review delivery failed');
             }
             return;
           }
-          await latest.sendPromptTo(sessionId, prompt, undefined, undefined, undefined, undefined, 'user', 'dispatch');
+          await latest.sendPromptTo(startedSession, prompt, undefined, undefined, undefined, undefined, 'user', 'dispatch');
         },
         isBusyError,
       );
-      setAnnotations([]);
-      setFootInput('');
+      if (isSessionMemoryDeleted(startedSession)) return;
+      if (coord && coord.planGen !== planGen) return;
+      clearSubmittedDraft();
     } catch (err) {
-      fail(isBusyError(err));
+      if (coord && coord.planGen === planGen) fail(isBusyError(err));
     } finally {
       reviewingRef.current = false;
-      setReviewing(false);
+      if (mountedRef.current) setReviewing(false);
     }
   };
   // ── Render ───────────────────────────────────────────────────
@@ -290,6 +466,7 @@ export default function PlanDocPanel({
       {/* ── Scrollable content with highlights ── */}
       <div
         ref={scrollRef}
+        onScroll={() => docScroll.onScroll()}
         className="relative min-h-0 flex-1 overflow-y-auto"
         onMouseUp={handleContentMouseUp}
       >
@@ -320,9 +497,8 @@ export default function PlanDocPanel({
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}
         {highlights.map((h, idx) => (
-            <Tip content={annotations.find((a) => a.id === h.id)?.comment}>
+            <Tip key={`icon-${h.id}`} content={annotations.find((a) => a.id === h.id)?.comment}>
             <button
-              key={`icon-${h.id}`}
               className="absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-bold leading-none text-white shadow transition hover:scale-110 hover:shadow-md"
               style={{ top: h.iconTop, right: h.iconRight }}
               onMouseUp={(e) => e.stopPropagation()}
@@ -332,6 +508,25 @@ export default function PlanDocPanel({
             </button>
             </Tip>
           ))}
+        {/* 正文改动后未能精确重锚定的批注保留在卡片列表，点选可查阅/修改/删去 */}
+        {annotations.some((a) => a.status === 'stale' && Boolean(a.selectedText)) && (
+          <div className="mx-4 mb-3 flex flex-col gap-1 rounded-md border border-warn/30 bg-warn/5 p-2 text-[11px]">
+            {annotations
+              .filter((a) => a.status === 'stale' && Boolean(a.selectedText))
+              .map((a) => (
+                <button
+                  key={`stale-${a.id}`}
+                  type="button"
+                  onClick={() => openEditPopup(a.id)}
+                  className="flex items-center justify-between gap-2 rounded px-1.5 py-0.5 text-left text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <span className="truncate">
+                    “{clampedQuote(a.selectedText, 36)}” — {a.comment}
+                  </span>
+                </button>
+              ))}
+          </div>
+        )}
       </div>
 
       {/* ── Popup（绝对定位在 aside 内） ── */}

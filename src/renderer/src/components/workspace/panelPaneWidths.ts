@@ -36,7 +36,7 @@ export const CHANGES_SPLIT_MIN = CHANGES_MINI_MIN + PANE_DIVIDER_W + DIFF_MIN;
 export const COMPACT_HEADER_W = 280;
 
 export type PanelTab = 'files' | 'changes';
-export type PaneLayoutMode = 'split' | 'single';
+export type PaneLayoutMode = 'split' | 'single' | 'collapsed-list';
 
 export interface PaneLayoutInput {
   tab: PanelTab;
@@ -44,6 +44,8 @@ export interface PaneLayoutInput {
   hasPreview: boolean;
   preferPaneWidth: number;
   showListInSingle?: boolean;
+  /** 用户主动收起左侧列表栏（仅在有详情打开且处于宽屏分栏条件时生效）。 */
+  listCollapsed?: boolean;
 }
 
 export interface PaneLayout {
@@ -64,6 +66,7 @@ export function derivePaneLayout({
   hasPreview,
   preferPaneWidth,
   showListInSingle = false,
+  listCollapsed = false,
 }: PaneLayoutInput): PaneLayout {
   const splitMin = tab === 'files' ? FILES_SPLIT_MIN : CHANGES_SPLIT_MIN;
   const paneMin = tab === 'files' ? TREE_MINI_MIN : CHANGES_MINI_MIN;
@@ -74,6 +77,15 @@ export function derivePaneLayout({
   }
 
   if (panelWidth <= 0 || panelWidth >= splitMin) {
+    if (listCollapsed) {
+      return {
+        mode: 'collapsed-list',
+        listWidth: 0,
+        previewWidth: Math.max(0, panelWidth),
+        dividerWidth: 0,
+        splitMin,
+      };
+    }
     const listWidth = Math.max(
       paneMin,
       Math.min(preferPaneWidth, Math.max(0, panelWidth - previewTargetMin - PANE_DIVIDER_W)),

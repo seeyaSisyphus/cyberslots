@@ -14,25 +14,55 @@
  * （含未保存草稿）与 diff 状态保存在 chatStore 的会话级视图台账中，切回时恢复。
  */
 
-import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, ChevronRight, GitCommitHorizontal, Info, RotateCcw, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronRight, GitCommitHorizontal, Info, PanelLeftClose, RotateCcw, X } from 'lucide-react';
 
 import type { DiffComment } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
+import { pathBaseName } from '@shared/remote';
 import { summarizeChanges } from '@shared/changesVisibility';
 import { stripIpcError } from '@shared/ipcError';
-import { isPathInsideAnyRoot } from '@shared/localLinks';
-import { pathKeyEq, useChatStore } from '../../store/chatStore';
+import { useChatStore } from '../../store/chatStore';
+import {
+  ensureSessionMemory,
+  findOwnerRoot,
+  isPathSameOrUnder,
+  isSessionMemoryDeleted,
+  notifyWorkspaceSignalChanged,
+  panelPathEq,
+  panelPathKey,
+  peekSessionMemory,
+  useRightPanelMemoryStore,
+  writeRevertConflictsMemory,
+} from '../../store/rightPanelMemoryStore';
+import { migrateRightPanelMemoryOnFsEvent } from '../../store/sessionMemoryLifecycle';
+import { useScrollPositionRestore } from '../../hooks/useScrollPositionRestore';
 import { readUiPreference, writeUiPreference } from '../../store/uiPreferenceStore';
 import { requestFilePreviewWithFeedback } from '../../linkActions';
+import { copyText } from '../../lib/clipboard';
+import { formatShortcutText } from '../../shortcuts';
 import { showToast } from '../../store/toastStore';
 import { planFsEvent } from './fsEventPlan';
 import { useT } from '../../i18n';
 import FileTree, { ownerRoot } from './FileTree';
 import FilePreview from './FilePreview';
 import DiffView from './DiffView';
+import EditorTabBar from './EditorTabBar';
+import UnsavedTabsDialog from './UnsavedTabsDialog';
+import { safeWriteDraftForClose } from './fileSaveCoordinator';
+import {
+  activateFileTab,
+  closeFileTabs,
+  collectDirtyPaths,
+  findFilePreviewSnap,
+  getActiveFile,
+  getOpenFiles,
+  isFilePreviewSnapDirty,
+  openFileTab,
+} from './workspaceTabs';
 import { BrandHero } from '../brand';
 import {
+  CHANGES_MINI_DEF,
   CHANGES_MINI_MAX,
   CHANGES_MINI_MIN,
   TREE_MINI_DEF,
@@ -48,6 +78,7 @@ import { changeStatCh, DiffStat } from '../changeStats';
 const clampPane = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
 
 const CHANGES_HEADER_COMPACT_W = 400;
+const EMPTY_STRING_ARRAY: string[] = [];
 
 interface Props {
   sessionId: string;
@@ -79,11 +110,41 @@ export type PanelTab = 'files' | 'changes';
 export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, treeWidth, hidden = false, changes, changesLoading, changesNonce, changesSettledSeq, onRefreshChanges, onAddTerminal }: Props): JSX.Element {
   // 文件预览 / 变更 diff 的打开状态提升到 chatStore（按会话隔离）：
   // 切到其他 tab、折叠 dock、切到其他对话再回来时，视图与明细原样恢复。
+  const t = useT();
   const workspaceView = useChatStore((s) => s.workspaceViews[sessionId]);
   const setWorkspaceView = useChatStore((s) => s.setWorkspaceView);
+  const toggleWorkspaceListCollapsed = useChatStore((s) => s.toggleWorkspaceListCollapsed);
+  const filePreviewViews = useChatStore((s) => s.filePreviewViews[sessionId]);
   // 已归档会话只读：变更面板仍可查看 diff，但不允许回退文件或撤销回退。
   const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
-  const openFile = workspaceView?.file ?? null;
+  const sessionPathOpts = useMemo(() => ({ sessionId }), [sessionId]);
+  const openFiles = useMemo(() => getOpenFiles(workspaceView), [workspaceView]);
+  const openFile = useMemo(() => getActiveFile(workspaceView, sessionPathOpts), [workspaceView, sessionPathOpts]);
+  const dirtyPaths = useMemo<ReadonlySet<string>>(() => {
+    const out = new Set<string>();
+    if (!filePreviewViews) return out;
+    for (const [p, snap] of Object.entries(filePreviewViews)) {
+      if (isFilePreviewSnapDirty(snap)) out.add(p);
+    }
+    return out;
+  }, [filePreviewViews]);
+  const [pendingClose, setPendingClose] = useState<{ all: string[]; dirty: string[] } | null>(null);
+  const [savingBatch, setSavingBatch] = useState(false);
+  const [revealRequest, setRevealRequest] = useState<{ path: string; nonce: number } | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const lastPanelSessionRef = useRef(sessionId);
+  if (lastPanelSessionRef.current !== sessionId) {
+    lastPanelSessionRef.current = sessionId;
+    if (pendingClose) setPendingClose(null);
+    if (savingBatch) setSavingBatch(false);
+    if (revealRequest) setRevealRequest(null);
+  }
   const liveSourceSessionId = useChatStore((s) =>
     openFile?.sourceSessionId && s.sessions.some((m) => m.id === openFile.sourceSessionId)
       ? openFile.sourceSessionId
@@ -107,7 +168,10 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const changesPreviewWidthRef = useRef(changesPreviewWidth);
   changesPreviewWidthRef.current = changesPreviewWidth;
   // 拖拽状态：中间把手控制当前 tab 的左侧栏宽。
-  const treeDrag = useRef<{ startX: number; startW: number } | null>(null);
+  const treeDrag = useRef<{ pointerId: number; startX: number; startW: number; moved: boolean } | null>(null);
+  const listAsideRef = useRef<HTMLElement | null>(null);
+  const previewAsideRef = useRef<HTMLElement | null>(null);
+  const diffAsideRef = useRef<HTMLElement | null>(null);
 
   // 设置页改 treeMiniWidth → 收窄宽度实时跟随（拖拽写穿后回流同值即 no-op）。
   const settingsTreeMiniWidth = useChatStore((s) => s.settings?.treeMiniWidth);
@@ -115,20 +179,17 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     if (settingsTreeMiniWidth !== undefined) setTreePreviewWidth(clampPane(settingsTreeMiniWidth, TREE_MINI_MIN, TREE_MINI_MAX));
   }, [settingsTreeMiniWidth]);
 
-  // 外部编辑卡打开门禁（用 ref 与 Zustand 同步写入保持同拍，避免 useSyncExternalStore sync-lane 抢跑于 useState）：
-  // 当点击时清单未命中对应条目（即使 changesLoading === false），必须等待本次触发的刷新就绪后再裁决，
-  // 期间绝不挂载 DiffView（杜绝短暂 sessionChangesDiff 伪全文 diff）。
-  const externalDiffGateRef = useRef<{
-    sessionId: string;
-    path: string;
-    baselineSettledSeq: number | undefined;
-    baselineChanges: SessionChangeEntry[];
-    sawLoading: boolean;
-  } | null>(null);
+  // workspace 非持久核心态（revertConflicts / fsProbeNonce / narrowShowList / externalDiffGate）
+  // 统一存 rightPanelMemoryStore Tier A，并经 workspaceSignalRev 在跨异步/切换时即时刷新。
+  const workspaceSignalRev = useRightPanelMemoryStore((s) => s.workspaceSignalRev[sessionId] ?? 0);
+  void workspaceSignalRev;
+  const wsMem = peekSessionMemory(sessionId)?.workspace;
 
   // files / changes 各自只显示自己的详情视图；状态分别保留，切回时恢复。
   // 无影子基线条目（tracked === false）或未命中的外部/首载 diff 在任何入口与在途刷新下都绝不挂载 DiffView。
-  const openDiffEntry = openDiff ? changes.find((c) => pathKeyEq(c.path, openDiff.path)) : undefined;
+  const openDiffEntry = openDiff
+    ? changes.find((c) => panelPathEq(c.path, openDiff.path, { root: findOwnerRoot(openDiff.path, roots, sessionId), sessionId }))
+    : undefined;
   const openDiffUntracked = openDiffEntry?.tracked === false;
   const openDiffDeferred = Boolean(openDiff && !openDiffEntry && (openDiff.external || changesLoading));
   const filePreview = tab === 'files' ? openFile : null;
@@ -141,37 +202,60 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
 
   // 窄态单栏仅在当前 WorkspacePanel 内生效，绝不写回 settings / rightDockLayoutStore。
   // 列表页与详情页始终挂载，用 width: 0 + overflow-clip 保活目录、搜索词、滚动位置与草稿。
-  const [narrowShowList, setNarrowShowList] = useState(false);
+  const narrowShowList = wsMem?.narrowShowList ?? false;
+  const setNarrowShowList = useCallback(
+    (next: boolean) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (!mem || mem.workspace.narrowShowList === next) return;
+      mem.workspace.narrowShowList = next;
+      notifyWorkspaceSignalChanged(sessionId);
+    },
+    [sessionId],
+  );
+  const listCollapsed = tab === 'files'
+    ? Boolean(workspaceView?.fileTreeCollapsed)
+    : Boolean(workspaceView?.changesListCollapsed);
   const paneLayout = derivePaneLayout({
     tab,
     panelWidth: treeWidth,
     hasPreview,
     preferPaneWidth: panePreviewWidth,
     showListInSingle: narrowShowList,
+    listCollapsed,
   });
   const mode = paneLayout.mode;
   const effectiveTreeWidth = paneLayout.listWidth;
   const effectivePreviewWidth = paneLayout.previewWidth;
 
-  // 双栏或无详情时列表必须可见；恢复到宽屏/关闭详情后自动回到详情优先态。
+  // 非单栏或无详情时清理窄态回切位；加载挂起期间（openDiffDeferred）保留 narrowShowList，不提前抹掉。
+  const tabMayHavePreview = tab === 'files' ? Boolean(openFile) : Boolean(openDiff && !openDiffUntracked);
   useEffect(() => {
-    if (!hasPreview || mode === 'split') setNarrowShowList(false);
-  }, [hasPreview, mode]);
+    if ((!tabMayHavePreview || mode !== 'single') && narrowShowList) {
+      setNarrowShowList(false);
+    }
+  }, [tabMayHavePreview, mode, narrowShowList, setNarrowShowList]);
 
-  // AI 正文文件 chip 点击信号：打开该文件预览并消费清除（ChatView 只负责
+  // AI 正文文件 chip / 工作区搜索点击信号：在多标签中打开或聚焦目标文件并消费清除（ChatView 只负责
   // 开 files tab 不清除 — 保证点击时 dock 未挂载也能在挂载后落地）。
   const pendingPreview = useChatStore((s) => s.pendingFilePreview[sessionId]);
   useEffect(() => {
     if (!pendingPreview) return;
-    setWorkspaceView(sessionId, {
-      file: {
-        path: pendingPreview.path,
-        ...(pendingPreview.line ? { line: pendingPreview.line, lineNonce: pendingPreview.nonce } : {}),
-        ...(pendingPreview.sourceSessionId ? { sourceSessionId: pendingPreview.sourceSessionId } : {}),
-      },
-    });
+    setNarrowShowList(false);
+    const curView = useChatStore.getState().workspaceViews[sessionId];
+    setWorkspaceView(
+      sessionId,
+      openFileTab(
+        curView,
+        {
+          path: pendingPreview.path,
+          ...(pendingPreview.line ? { line: pendingPreview.line, lineNonce: pendingPreview.nonce } : {}),
+          ...(pendingPreview.sourceSessionId ? { sourceSessionId: pendingPreview.sourceSessionId } : {}),
+        },
+        { root: findOwnerRoot(pendingPreview.path, roots, sessionId), sessionId },
+      ),
+    );
     useChatStore.setState((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: undefined } }));
-  }, [pendingPreview, sessionId, setWorkspaceView]);
+  }, [pendingPreview, sessionId, roots, setWorkspaceView, setNarrowShowList]);
 
   // 编辑工具卡点击信号：打开该文件的变更 diff 并消费清除（同上，ChatView
   // 只开 changes tab）；若当前清单已确认其无影子基线（tracked:false），直达文件预览绝不打开伪 diff；
@@ -180,21 +264,25 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   useEffect(() => {
     if (!pendingChange) return;
     useChatStore.setState((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: undefined } }));
-    const matched = changes.find((c) => pathKeyEq(c.path, pendingChange.path));
+    const owner = findOwnerRoot(pendingChange.path, roots, sessionId);
+    const matched = changes.find((c) => panelPathEq(c.path, pendingChange.path, { root: owner, sessionId }));
+    const mem = ensureSessionMemory(sessionId);
     if (matched?.tracked === false) {
-      externalDiffGateRef.current = null;
+      if (mem) mem.workspace.externalDiffGate = null;
       setWorkspaceView(sessionId, { diff: null });
       void requestFilePreviewWithFeedback(sessionId, pendingChange.path, pendingChange.line);
     } else {
-      externalDiffGateRef.current = matched
-        ? null
-        : {
-            sessionId,
-            path: pendingChange.path,
-            baselineSettledSeq: changesSettledSeq,
-            baselineChanges: changes,
-            sawLoading: changesLoading,
-          };
+      if (mem) {
+        mem.workspace.externalDiffGate = matched
+          ? null
+          : {
+              at: Date.now(),
+              path: pendingChange.path,
+              baselineSettledGen: changesSettledSeq,
+              baselineChanges: changes,
+              sawLoading: changesLoading,
+            };
+      }
       setWorkspaceView(sessionId, {
         diff: {
           path: pendingChange.path,
@@ -204,40 +292,40 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
       });
     }
     onRefreshChanges();
-  }, [pendingChange, changes, changesLoading, changesSettledSeq, sessionId, setWorkspaceView, onRefreshChanges]);
+  }, [pendingChange, changes, changesLoading, changesSettledSeq, sessionId, roots, setWorkspaceView, onRefreshChanges]);
 
   const prevOpenDiffExternalRef = useRef(false);
   useEffect(() => {
     const wasExternal = prevOpenDiffExternalRef.current;
     prevOpenDiffExternalRef.current = Boolean(openDiff?.external);
+    const mem = peekSessionMemory(sessionId);
     if (!openDiff?.external) {
       // 仅在「外部 diff 从开变关」或切到普通 diff 时清理 gate；避免同帧 pendingChange 刚写入 gate、
       // 当前 effect 闭包仍为 openDiff=null 时把刚登记的 gate 提前抹掉。
-      if (wasExternal || openDiff) externalDiffGateRef.current = null;
+      if ((wasExternal || openDiff) && mem) mem.workspace.externalDiffGate = null;
       return;
     }
     if (openDiffEntry) {
-      externalDiffGateRef.current = null;
+      if (mem) mem.workspace.externalDiffGate = null;
       return;
     }
-    const gate = externalDiffGateRef.current;
+    const gate = mem?.workspace.externalDiffGate ?? null;
     const gateMatches =
       gate !== null &&
-      gate.sessionId === sessionId &&
-      pathKeyEq(gate.path, openDiff.path);
+      panelPathEq(gate.path, openDiff.path, { root: findOwnerRoot(openDiff.path, roots, sessionId), sessionId });
     if (gateMatches && changesLoading && !gate.sawLoading) {
       gate.sawLoading = true;
     }
     const settled = gateMatches
-      ? changesSettledSeq !== undefined && gate.baselineSettledSeq !== undefined
-        ? changesSettledSeq > gate.baselineSettledSeq && !changesLoading
+      ? changesSettledSeq !== undefined && gate.baselineSettledGen !== undefined
+        ? changesSettledSeq > gate.baselineSettledGen && !changesLoading
         : !changesLoading && (gate.sawLoading || changes !== gate.baselineChanges)
       : !changesLoading;
     if (!settled) return;
-    externalDiffGateRef.current = null;
+    if (mem) mem.workspace.externalDiffGate = null;
     setWorkspaceView(sessionId, { diff: null });
     void requestFilePreviewWithFeedback(sessionId, openDiff.path, openDiff.line);
-  }, [openDiff, openDiffEntry, changesSettledSeq, changesLoading, changes, sessionId, setWorkspaceView]);
+  }, [openDiff, openDiffEntry, changesSettledSeq, changesLoading, changes, sessionId, roots, setWorkspaceView]);
 
   // FileTree 应用内删改信号：命中已打开的预览/diff 时——
   //  改名/移动 → 迁移路径 + 迁移快照键（保住未保存草稿，不误判成「已删除」）；
@@ -245,32 +333,69 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   //             有未保存改动则不关，借 reloadKey 把该事件带进 FilePreview，
   //             由其重读失败 → 存在性探针 → 进 orphan 态（内容保留）。
   const fsEvents = useChatStore((s) => s.fsEvents[sessionId]);
-  const [fsProbeNonce, setFsProbeNonce] = useState(0);
+  const fsProbeNonce = wsMem?.fsProbeNonce ?? 0;
   useEffect(() => {
     if (!fsEvents?.length) return;
     const events = useChatStore.getState().consumeFsEvents(sessionId);
     for (const ev of events) {
       const st = useChatStore.getState();
       const view = st.workspaceViews[sessionId];
-      const plan = planFsEvent(ev, view, st.filePreviewViews[sessionId]);
+      const previews = st.filePreviewViews[sessionId];
+      const evOpts = { root: findOwnerRoot(ev.path, roots, sessionId), sessionId };
+      const plan = planFsEvent(ev, view, previews, evOpts);
+      const dirtyPreviewKeys = new Set<string>();
+      if (previews) {
+        for (const [rawPath, snap] of Object.entries(previews)) {
+          if (snap && snap.draft !== undefined && snap.draft !== snap.baseline) {
+            dirtyPreviewKeys.add(panelPathKey(rawPath, { root: findOwnerRoot(rawPath, roots, sessionId), sessionId }));
+          }
+        }
+      }
+      // 同步迁移右侧面板 Tier A/B 记忆键（含未打开预览的折叠/滚动、Diff 滚动及 Search/Tree 缓存；
+      // 保留 orphan 脏文件的 Tier A 预览记忆）。
+      migrateRightPanelMemoryOnFsEvent(sessionId, ev, { roots, dirtyPreviewKeys });
       // 快照键按事件自身 old→new 整棵子树迁移（含未打开文件的脏草稿）；无命中时
       // store 侧不写入，零副作用。
       if (plan.moveSnapshots) {
         const { oldPath, newPath, dir } = plan.moveSnapshots;
-        st.moveFilePreviewView(sessionId, oldPath, newPath, dir);
+        st.moveFilePreviewView(sessionId, oldPath, newPath, dir, evOpts);
       }
-      // 展开原对象（保留 line 等字段）：setWorkspaceView 是浅合并，只传 {path} 会丢行号。
-      if (plan.filePath && view?.file) setWorkspaceView(sessionId, { file: { ...view.file, path: plan.filePath } });
+      if (plan.movedFiles.length > 0 && view) {
+        const currentFiles = getOpenFiles(view);
+        const nextFiles = currentFiles.map((item) => {
+          const hit = plan.movedFiles.find((m) => panelPathEq(m.oldPath, item.path, evOpts));
+          return hit ? { ...item, path: hit.newPath } : item;
+        });
+        const curActivePath = getActiveFile(view, evOpts)?.path ?? null;
+        const activeHit = curActivePath
+          ? plan.movedFiles.find((m) => panelPathEq(m.oldPath, curActivePath, evOpts))
+          : undefined;
+        const nextActivePath = activeHit?.newPath ?? plan.filePath ?? curActivePath;
+        setWorkspaceView(sessionId, {
+          openFiles: nextFiles,
+          activeFilePath: nextActivePath,
+        });
+      }
       if (plan.diffPath && view?.diff) setWorkspaceView(sessionId, { diff: { ...view.diff, path: plan.diffPath } });
-      if (plan.closeCleanFile) {
-        st.setFilePreviewView(sessionId, plan.closeCleanFile, undefined);
-        setWorkspaceView(sessionId, { file: null });
+      if (plan.closeCleanFiles.length > 0) {
+        for (const p of plan.closeCleanFiles) {
+          const found = findFilePreviewSnap(st.filePreviewViews[sessionId], p, evOpts);
+          st.setFilePreviewView(sessionId, found?.key ?? p, undefined);
+        }
+        const latestView = useChatStore.getState().workspaceViews[sessionId];
+        setWorkspaceView(sessionId, closeFileTabs(latestView, plan.closeCleanFiles, evOpts));
       }
       // 脏文件不关：把事件带进 reloadKey，由 FilePreview 探针确认后进 orphan 态保留内容。
-      if (plan.probeFile) setFsProbeNonce((n) => n + 1);
+      if (plan.probeFile) {
+        const m = ensureSessionMemory(sessionId);
+        if (m) {
+          m.workspace.fsProbeNonce += 1;
+          notifyWorkspaceSignalChanged(sessionId);
+        }
+      }
       if (plan.closeDiff) setWorkspaceView(sessionId, { diff: null });
     }
-  }, [fsEvents, sessionId, setWorkspaceView]);
+  }, [fsEvents, sessionId, roots, setWorkspaceView]);
 
   // 无影子基线条目（外部编辑卡直达或 Diff 打开后在途翻转为 tracked:false）：立即关闭 diff 并切到现盘文件预览。
   useEffect(() => {
@@ -302,13 +427,14 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
 
   // 会话级精准回退：conflicts = 与其他会话改动交织、无法只撤销本会话部分的
   // 文件（主进程已跳过、未动盘），ChangesList 横幅只作说明，可关闭。
-  const [revertConflicts, setRevertConflicts] = useState<string[]>([]);
+  // 异步回退写穿 rightPanelMemoryStore + workspaceSignalRev，切换对话不丢横幅。
+  const revertConflicts = wsMem?.revertConflicts ?? EMPTY_STRING_ARRAY;
   const doRevert = (path: string | undefined, force = false, after?: () => void): void => {
     if (archived) return;
     void window.cyberslots
       .sessionChangesRevert(sessionId, path, force)
       .then((r) => {
-        setRevertConflicts(r.conflicts);
+        writeRevertConflictsMemory(sessionId, r.conflicts);
         onRefreshChanges();
         after?.();
       })
@@ -318,103 +444,244 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
       });
   };
 
+  const closeTabsImmediately = useCallback(
+    (paths: readonly string[], targetSessionId = sessionId): void => {
+      if (paths.length === 0 || isSessionMemoryDeleted(targetSessionId)) return;
+      const st = useChatStore.getState();
+      const byPath = st.filePreviewViews[targetSessionId];
+      for (const p of paths) {
+        const opts = { root: findOwnerRoot(p, roots, targetSessionId), sessionId: targetSessionId };
+        const found = findFilePreviewSnap(byPath, p, opts);
+        st.setFilePreviewView(targetSessionId, found?.key ?? p, undefined);
+      }
+      setWorkspaceView(
+        targetSessionId,
+        closeFileTabs(st.workspaceViews[targetSessionId], paths, { sessionId: targetSessionId }),
+      );
+    },
+    [sessionId, roots, setWorkspaceView],
+  );
+
+  const requestCloseTabs = useCallback(
+    (paths: string[]): void => {
+      if (paths.length === 0) return;
+      const dirty = collectDirtyPaths(paths, useChatStore.getState().filePreviewViews[sessionId], sessionPathOpts);
+      if (dirty.length === 0) {
+        closeTabsImmediately(paths);
+        return;
+      }
+      setPendingClose({ all: paths, dirty });
+    },
+    [sessionId, sessionPathOpts, closeTabsImmediately],
+  );
+
+  const closeSavedTabs = useCallback((): void => {
+    const byPath = useChatStore.getState().filePreviewViews[sessionId];
+    const clean = openFiles
+      .filter((f) => {
+        const opts = { root: findOwnerRoot(f.path, roots, sessionId), sessionId };
+        return !isFilePreviewSnapDirty(findFilePreviewSnap(byPath, f.path, opts)?.snap);
+      })
+      .map((f) => f.path);
+    if (clean.length === 0) {
+      showToast({ message: t('wsNoSavedTabsToClose'), kind: 'info' });
+      return;
+    }
+    closeTabsImmediately(clean);
+  }, [openFiles, sessionId, roots, closeTabsImmediately, t]);
+
+  const saveAndClosePending = useCallback(async (): Promise<void> => {
+    const req = pendingClose;
+    if (!req || savingBatch) return;
+    const startSessionId = sessionId;
+    setSavingBatch(true);
+    const keepOpen = new Set<string>();
+    let firstConflictPath: string | null = null;
+    try {
+      for (const p of req.dirty) {
+        if (isSessionMemoryDeleted(startSessionId)) return;
+        const root = ownerRoot(p, roots, startSessionId);
+        const readOnly = !isPathSameOrUnder(p, root, { root, sessionId: startSessionId });
+        const outcome = await safeWriteDraftForClose({
+          sessionId: startSessionId,
+          path: p,
+          root,
+          readOnly,
+        });
+        if (isSessionMemoryDeleted(startSessionId)) return;
+        if (!outcome.ok) {
+          if (outcome.reason === 'session-deleted') return;
+          keepOpen.add(p);
+          if (outcome.reason === 'conflict') {
+            if (!firstConflictPath) firstConflictPath = p;
+            showToast({
+              message: t('fpSaveConflictSkipped', { name: pathBaseName(p) || p }),
+              kind: 'warn',
+            });
+          } else {
+            showToast({
+              message: t('fpSaveFailed', {
+                name: pathBaseName(p) || p,
+                msg: outcome.message ? stripIpcError(outcome.message) : outcome.reason,
+              }),
+              kind: 'error',
+            });
+          }
+        } else if (outcome.stillDirty) {
+          // 写盘期间又产生新编辑：保留标签，不丢失新增内容。
+          keepOpen.add(p);
+        }
+      }
+      if (isSessionMemoryDeleted(startSessionId)) return;
+      const closable = req.all.filter((p) => !keepOpen.has(p));
+      if (closable.length > 0) closeTabsImmediately(closable, startSessionId);
+      if (firstConflictPath) {
+        const latestView = useChatStore.getState().workspaceViews[startSessionId];
+        setWorkspaceView(
+          startSessionId,
+          activateFileTab(latestView, firstConflictPath, { sessionId: startSessionId }),
+        );
+        // 冲突项本就激活时 FilePreview 不会重挂载：递增 fsProbeNonce 立即驱动重读盘拉出冲突横幅。
+        const m = ensureSessionMemory(startSessionId);
+        if (m) {
+          m.workspace.fsProbeNonce += 1;
+          notifyWorkspaceSignalChanged(startSessionId);
+        }
+      }
+    } finally {
+      if (mountedRef.current && lastPanelSessionRef.current === startSessionId) {
+        setSavingBatch(false);
+        setPendingClose(null);
+      }
+    }
+  }, [pendingClose, savingBatch, sessionId, roots, closeTabsImmediately, setWorkspaceView, t]);
+
+  const revealInTree = useCallback(
+    (p: string): void => {
+      if (mode === 'single') {
+        setNarrowShowList(true);
+      }
+      setWorkspaceView(sessionId, { fileTreeCollapsed: false });
+      setRevealRequest((prev) => ({ path: p, nonce: (prev?.nonce ?? 0) + 1 }));
+    },
+    [mode, sessionId, setNarrowShowList, setWorkspaceView],
+  );
+
+  const copyRelPath = useCallback(
+    (p: string): void => {
+      const r = findOwnerRoot(p, roots, sessionId).replace(/[\\/]+$/, '');
+      const cleaned = p.replace(/[\\/]+$/, '');
+      const rel =
+        isPathSameOrUnder(cleaned, r, { root: r, sessionId }) && !panelPathEq(cleaned, r, { root: r, sessionId })
+          ? cleaned.slice(r.length + 1)
+          : p;
+      void copyText(rel).then((ok) => {
+        showToast(
+          ok
+            ? { message: t('wsCopiedRelPath', { path: rel }), kind: 'info' }
+            : { message: t('wsCopyRelPathFailed'), kind: 'error' },
+        );
+      });
+    },
+    [roots, sessionId, t],
+  );
+
+  const expandList = useCallback((): void => {
+    if (mode === 'single') {
+      setNarrowShowList(true);
+      if (tab === 'files' && workspaceView?.fileTreeCollapsed) {
+        setWorkspaceView(sessionId, { fileTreeCollapsed: false });
+      } else if (tab === 'changes' && workspaceView?.changesListCollapsed) {
+        setWorkspaceView(sessionId, { changesListCollapsed: false });
+      }
+      return;
+    }
+    if (tab === 'files') setWorkspaceView(sessionId, { fileTreeCollapsed: false });
+    else setWorkspaceView(sessionId, { changesListCollapsed: false });
+  }, [mode, tab, sessionId, workspaceView?.fileTreeCollapsed, workspaceView?.changesListCollapsed, setNarrowShowList, setWorkspaceView]);
+
+  const toggleListByShortcut = useCallback((): void => {
+    if (!hasPreview) return;
+    if (mode === 'single') {
+      setNarrowShowList(!narrowShowList);
+      return;
+    }
+    toggleWorkspaceListCollapsed(sessionId, tab);
+  }, [hasPreview, mode, narrowShowList, setNarrowShowList, toggleWorkspaceListCollapsed, sessionId, tab]);
+
+  // 统一接收 Ctrl/Cmd+B：窄态单栏切 narrowShowList（立即见效、不污染 listCollapsed），宽屏翻 listCollapsed。
+  useEffect(() => {
+    if (hidden) return;
+    const onToggle = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ sessionId: string; tab: PanelTab; handled: boolean }>).detail;
+      if (!detail || detail.sessionId !== sessionId || detail.tab !== tab) return;
+      detail.handled = true;
+      toggleListByShortcut();
+    };
+    window.addEventListener('cs:toggle-workspace-list', onToggle);
+    return () => window.removeEventListener('cs:toggle-workspace-list', onToggle);
+  }, [hidden, sessionId, tab, toggleListByShortcut]);
+
   const previewPaneHidden = mode === 'single' && narrowShowList;
-  const listPaneHidden = mode === 'single' && !narrowShowList;
+  const listPaneHidden = (mode === 'single' && !narrowShowList) || mode === 'collapsed-list';
+  const previewPaneInert = tab !== 'files' || previewPaneHidden || pendingClose !== null || savingBatch;
+  const diffPaneInert = tab !== 'changes' || previewPaneHidden;
+
+  // 同步 inert 属性并在收起瞬间移出滞留焦点，避免 aria-hidden 告警与 0px 不可见按钮被 Enter/Tab 误触发。
+  useEffect(() => {
+    const syncInert = (el: HTMLElement | null, flag: boolean): void => {
+      if (!el) return;
+      (el as HTMLElement & { inert: boolean }).inert = flag;
+      if (flag) {
+        el.setAttribute('inert', '');
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && el.contains(active)) active.blur();
+      } else {
+        el.removeAttribute('inert');
+      }
+    };
+    syncInert(listAsideRef.current, listPaneHidden);
+    syncInert(previewAsideRef.current, previewPaneInert);
+    syncInert(diffAsideRef.current, diffPaneInert);
+  }, [listPaneHidden, previewPaneInert, diffPaneInert, openFile, openDiff, openDiffUntracked, openDiffDeferred]);
+
+  const cancelTreeDrag = useCallback(
+    (pointerId?: number): void => {
+      const d = treeDrag.current;
+      if (!d || (pointerId !== undefined && d.pointerId !== pointerId)) return;
+      treeDrag.current = null;
+      if (!d.moved) return;
+      if (tab === 'files') {
+        treePreviewWidthRef.current = d.startW;
+        setTreePreviewWidth(d.startW);
+      } else {
+        changesPreviewWidthRef.current = d.startW;
+        setChangesPreviewWidth(d.startW);
+      }
+    },
+    [tab],
+  );
+
+  useEffect(() => () => cancelTreeDrag(), [cancelTreeDrag]);
+
+  const activeFileOwnerRoot = openFile ? ownerRoot(openFile.path, roots, sessionId) : '';
+  const activeFileReadOnly = openFile
+    ? !isPathSameOrUnder(openFile.path, activeFileOwnerRoot, { root: activeFileOwnerRoot, sessionId })
+    : false;
 
   return (
     <>
-      {/* 详情面板：files tab → 文件预览；changes tab → diff 对照。
-          两个视图在打开后都保持挂载，只随 tab 切换 hidden/显示，因此各自的
-          编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。
-          窄态让位用 width: 0 + overflow-clip，绝不用 display:none/卸载。 */}
-      {openFile && (
-        <aside
-          data-workspace-pane="preview"
-          data-pane-mode={mode}
-          aria-hidden={tab !== 'files' || previewPaneHidden || undefined}
-          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 overflow-clip sheet-in flex-col border-r border-line bg-bg${previewPaneHidden ? ' pointer-events-none' : ''}`}
-          style={tab === 'files' ? { width: previewPaneHidden ? 0 : effectivePreviewWidth } : undefined}
-        >
-          <FilePreview
-            key={`${sessionId}:${openFile.path}`}
-            path={openFile.path}
-            root={ownerRoot(openFile.path, roots)}
-            showRootName={roots.length > 1}
-            sessionId={sessionId}
-            linkSessionId={liveSourceSessionId}
-            reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`}
-            initialLine={openFile.line}
-            initialLineNonce={openFile.lineNonce}
-            hidden={hidden || tab !== 'files' || previewPaneHidden}
-            readOnly={!isPathInsideAnyRoot(openFile.path, roots)}
-            showListToggle={mode === 'single'}
-            onShowList={() => setNarrowShowList(true)}
-            onClose={() => setWorkspaceView(sessionId, { file: null })}
-          />
-        </aside>
-      )}
-      {openDiff && !openDiffUntracked && !openDiffDeferred && (() => {
-        const openDiffCommitted = openDiffEntry?.gitState === 'committed';
-        const openDiffAccepted = openDiffEntry ? openDiffEntry.status === 'accepted' : Boolean(openDiff.accepted);
-        return (
-          <aside
-            data-workspace-pane="diff"
-            data-pane-mode={mode}
-            aria-hidden={tab !== 'changes' || previewPaneHidden || undefined}
-            className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 overflow-clip sheet-in flex-col border-r border-line bg-bg${previewPaneHidden ? ' pointer-events-none' : ''}`}
-            style={tab === 'changes' ? { width: previewPaneHidden ? 0 : effectivePreviewWidth } : undefined}
-          >
-            <DiffView
-              sessionId={sessionId}
-              path={openDiff.path}
-              nonce={changesNonce}
-              canRevert={!archived && !openDiffAccepted && !openDiffCommitted && openDiffEntry?.tracked !== false}
-              gitState={openDiffEntry?.gitState}
-              root={ownerRoot(openDiff.path, roots)}
-              showRootName={roots.length > 1}
-              showListToggle={mode === 'single'}
-              onShowList={() => setNarrowShowList(true)}
-              onClose={() => setWorkspaceView(sessionId, { diff: null })}
-              onRevert={() => doRevert(openDiff.path, false, () => setWorkspaceView(sessionId, { diff: null }))}
-            />
-          </aside>
-        );
-      })()}
-      {hasPreview && mode === 'split' && (
-        <>
-          {/* 预览与树/变更清单之间的拖拽把手 — 调整当前 tab 的左侧栏收窄宽度 */}
-          <div
-            data-workspace-divider=""
-            onPointerDown={(e) => {
-              treeDrag.current = { startX: e.clientX, startW: panePreviewWidth };
-              (e.target as HTMLElement).setPointerCapture(e.pointerId);
-            }}
-            onPointerMove={(e) => {
-              const d = treeDrag.current;
-              if (!d) return;
-              // 向右拖 → 左侧栏变窄；向左拖 → 左侧栏变宽
-              const next = Math.max(paneMin, Math.min(paneMax, d.startW + (d.startX - e.clientX)));
-              if (tab === 'files') setTreePreviewWidth(next);
-              else setChangesPreviewWidth(next);
-            }}
-            onPointerUp={() => {
-              treeDrag.current = null;
-              if (tab === 'files') void useChatStore.getState().saveSettings({ treeMiniWidth: treePreviewWidthRef.current });
-              else writeUiPreference('changesWidthPreview', changesPreviewWidthRef.current);
-            }}
-            className="w-1 shrink-0 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
-          />
-        </>
-      )}
-
-      {/* 文件树/变更清单：无详情时占满 treeWidth；有详情时收窄到 effectiveTreeWidth。
-          这里不设 width transition：详情挂载瞬间若左栏仍在过渡，总宽会短暂超过
-          panelWidth，把中间对话区挤动一下再弹回（用户可见跳变）。 */}
+      {/* 左侧列表栏（VS Code 左树/变更列表 + 右多标签编辑/Diff 布局）：
+          无详情时占满 treeWidth；有详情时收窄到 effectiveTreeWidth；
+          主动收起（collapsed-list）或窄态单栏看详情时 width: 0 + overflow-clip 保活目录展开、过滤词与滚动位置。 */}
       <aside
+        ref={listAsideRef}
         data-workspace-pane="list"
         data-pane-mode={mode}
         aria-hidden={listPaneHidden || undefined}
-        className={`flex min-h-0 min-w-0 shrink-0 flex-col overflow-clip bg-bg${listPaneHidden ? ' pointer-events-none' : ''}`}
+        className={`flex min-h-0 min-w-0 shrink-0 flex-col overflow-clip bg-bg${
+          hasPreview && mode === 'split' ? ' border-r border-line' : ''
+        }${listPaneHidden ? ' pointer-events-none' : ''}`}
         style={{ width: listPaneHidden ? 0 : effectiveTreeWidth }}
       >
         {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画
@@ -425,12 +692,21 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               roots={roots}
               activeRoot={activeRoot ?? roots[0] ?? ''}
               activePath={activePath}
+              dirtyPaths={dirtyPaths}
+              revealRequest={revealRequest}
+              hidden={hidden || tab !== 'files' || listPaneHidden}
               onOpenFile={(p) => {
                 setNarrowShowList(false);
-                setWorkspaceView(sessionId, { file: { path: p } });
+                const curView = useChatStore.getState().workspaceViews[sessionId];
+                setWorkspaceView(
+                  sessionId,
+                  openFileTab(curView, { path: p }, { root: findOwnerRoot(p, roots, sessionId), sessionId }),
+                );
               }}
               sessionId={sessionId}
               onAddTerminal={onAddTerminal}
+              canCollapseList={hasPreview && mode === 'split'}
+              onCollapseList={() => toggleWorkspaceListCollapsed(sessionId, 'files')}
               showPreviewToggle={hasPreview && mode === 'single' && narrowShowList}
               onBackToPreview={() => setNarrowShowList(false)}
             />
@@ -440,9 +716,11 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               loading={changesLoading}
               sessionId={sessionId}
               roots={roots}
+              activePath={openDiff?.path ?? null}
               conflicts={revertConflicts}
+              hidden={hidden || tab !== 'changes' || listPaneHidden}
               onRevert={(path) => doRevert(path)}
-              onDismissConflicts={() => setRevertConflicts([])}
+              onDismissConflicts={() => writeRevertConflictsMemory(sessionId, [])}
               onOpen={(p, accepted) => {
                 setNarrowShowList(false);
                 setWorkspaceView(sessionId, { diff: { path: p, external: false, accepted } });
@@ -451,12 +729,171 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               detailOpen={hasPreview}
               panelWidth={effectiveTreeWidth}
               readOnly={archived}
+              canCollapseList={hasPreview && mode === 'split'}
+              onCollapseList={() => toggleWorkspaceListCollapsed(sessionId, 'changes')}
               showPreviewToggle={hasPreview && mode === 'single' && narrowShowList}
               onBackToPreview={() => setNarrowShowList(false)}
             />
           )}
         </div>
       </aside>
+
+      {hasPreview && mode === 'split' && (
+        <div
+          data-workspace-divider=""
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            treeDrag.current = {
+              pointerId: e.pointerId,
+              startX: e.clientX,
+              startW: effectiveTreeWidth,
+              moved: false,
+            };
+            try {
+              (e.target as HTMLElement).setPointerCapture(e.pointerId);
+            } catch {
+              /* jsdom 或合成事件无 pointer capture 时静默降级 */
+            }
+          }}
+          onPointerMove={(e) => {
+            const d = treeDrag.current;
+            if (!d || d.pointerId !== e.pointerId) return;
+            const delta = e.clientX - d.startX;
+            if (!d.moved && Math.abs(delta) < 3) return;
+            d.moved = true;
+            // 列表在左：向右拖 → 左侧栏变宽；向左拖 → 左侧栏变窄
+            const next = Math.max(paneMin, Math.min(paneMax, d.startW + delta));
+            if (tab === 'files') {
+              treePreviewWidthRef.current = next;
+              setTreePreviewWidth(next);
+            } else {
+              changesPreviewWidthRef.current = next;
+              setChangesPreviewWidth(next);
+            }
+          }}
+          onPointerUp={(e) => {
+            const d = treeDrag.current;
+            if (!d || d.pointerId !== e.pointerId) return;
+            treeDrag.current = null;
+            if (!d.moved) return;
+            if (tab === 'files') void useChatStore.getState().saveSettings({ treeMiniWidth: treePreviewWidthRef.current });
+            else writeUiPreference('changesWidthPreview', changesPreviewWidthRef.current);
+          }}
+          onPointerCancel={(e) => cancelTreeDrag(e.pointerId)}
+          onLostPointerCapture={(e) => cancelTreeDrag(e.pointerId)}
+          onDoubleClick={() => {
+            treeDrag.current = null;
+            if (tab === 'files') {
+              treePreviewWidthRef.current = TREE_MINI_DEF;
+              setTreePreviewWidth(TREE_MINI_DEF);
+              void useChatStore.getState().saveSettings({ treeMiniWidth: TREE_MINI_DEF });
+            } else {
+              changesPreviewWidthRef.current = CHANGES_MINI_DEF;
+              setChangesPreviewWidth(CHANGES_MINI_DEF);
+              writeUiPreference('changesWidthPreview', CHANGES_MINI_DEF);
+            }
+          }}
+          className="w-1 shrink-0 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
+        />
+      )}
+
+      {/* 右侧详情面板：files tab → 多开标签栏 + FilePreview；changes tab → DiffView。
+          两个视图在打开后都保持挂载，只随 tab 切换 hidden/显示，因此各自的
+          编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。
+          窄态让位用 width: 0 + overflow-clip，绝不用 display:none/卸载。 */}
+      {openFile && (
+        <aside
+          ref={previewAsideRef}
+          data-workspace-pane="preview"
+          data-pane-mode={mode}
+          aria-hidden={tab !== 'files' || previewPaneHidden || undefined}
+          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 overflow-clip sheet-in flex-col bg-bg${previewPaneHidden ? ' pointer-events-none' : ''}`}
+          style={tab === 'files' ? { width: previewPaneHidden ? 0 : effectivePreviewWidth } : undefined}
+        >
+          <EditorTabBar
+            sessionId={sessionId}
+            tabs={openFiles}
+            activePath={openFile.path}
+            roots={roots}
+            dirtyPaths={dirtyPaths}
+            hidden={hidden || tab !== 'files' || previewPaneHidden}
+            showExpandTree={mode === 'collapsed-list' || mode === 'single'}
+            treeCollapsed={mode === 'collapsed-list'}
+            onExpandTree={expandList}
+            onSelectTab={(p) => {
+              setNarrowShowList(false);
+              const curView = useChatStore.getState().workspaceViews[sessionId];
+              setWorkspaceView(
+                sessionId,
+                activateFileTab(curView, p, { root: findOwnerRoot(p, roots, sessionId), sessionId }),
+              );
+            }}
+            onRequestClose={requestCloseTabs}
+            onCloseSaved={closeSavedTabs}
+            onRevealInTree={revealInTree}
+            onCopyRelPath={copyRelPath}
+          />
+          <FilePreview
+            key={`${sessionId}:${openFile.path}`}
+            path={openFile.path}
+            root={activeFileOwnerRoot}
+            showRootName={roots.length > 1}
+            sessionId={sessionId}
+            linkSessionId={liveSourceSessionId}
+            reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`}
+            initialLine={openFile.line}
+            initialLineNonce={openFile.lineNonce}
+            hidden={hidden || tab !== 'files' || previewPaneHidden}
+            readOnly={activeFileReadOnly}
+            showListToggle={false}
+            hideClose
+            onClose={() => closeTabsImmediately([openFile.path])}
+          />
+        </aside>
+      )}
+      {openDiff && !openDiffUntracked && !openDiffDeferred && (() => {
+        const openDiffCommitted = openDiffEntry?.gitState === 'committed';
+        const openDiffAccepted = openDiffEntry ? openDiffEntry.status === 'accepted' : Boolean(openDiff.accepted);
+        return (
+          <aside
+            ref={diffAsideRef}
+            data-workspace-pane="diff"
+            data-pane-mode={mode}
+            aria-hidden={tab !== 'changes' || previewPaneHidden || undefined}
+            className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 overflow-clip sheet-in flex-col bg-bg${previewPaneHidden ? ' pointer-events-none' : ''}`}
+            style={tab === 'changes' ? { width: previewPaneHidden ? 0 : effectivePreviewWidth } : undefined}
+          >
+            <DiffView
+              sessionId={sessionId}
+              path={openDiff.path}
+              nonce={changesNonce}
+              hidden={hidden || tab !== 'changes' || previewPaneHidden}
+              canRevert={!archived && !openDiffAccepted && !openDiffCommitted && openDiffEntry?.tracked !== false}
+              gitState={openDiffEntry?.gitState}
+              root={findOwnerRoot(openDiff.path, roots, sessionId)}
+              showRootName={roots.length > 1}
+              showListToggle={mode === 'collapsed-list' || mode === 'single'}
+              listCollapsed={mode === 'collapsed-list'}
+              onShowList={expandList}
+              onClose={() => setWorkspaceView(sessionId, { diff: null })}
+              onRevert={() => doRevert(openDiff.path, false, () => setWorkspaceView(sessionId, { diff: null }))}
+            />
+          </aside>
+        );
+      })()}
+
+      <UnsavedTabsDialog
+        open={pendingClose !== null}
+        dirtyPaths={pendingClose?.dirty ?? EMPTY_STRING_ARRAY}
+        saving={savingBatch}
+        onCancel={() => setPendingClose(null)}
+        onDiscard={() => {
+          const req = pendingClose;
+          setPendingClose(null);
+          if (req) closeTabsImmediately(req.all);
+        }}
+        onSaveAndClose={() => void saveAndClosePending()}
+      />
     </>
   );
 }
@@ -566,6 +1003,7 @@ function ChangesList({
   loading,
   sessionId,
   roots,
+  activePath = null,
   conflicts,
   onRevert,
   onDismissConflicts,
@@ -574,14 +1012,19 @@ function ChangesList({
   detailOpen = false,
   panelWidth = 520,
   readOnly = false,
+  canCollapseList = false,
+  onCollapseList,
   showPreviewToggle = false,
   onBackToPreview,
+  hidden = false,
 }: {
   changes: SessionChangeEntry[];
   loading: boolean;
   sessionId: string;
   /** workspace 全部根目录（行内目录前缀按归属根取相对路径）。 */
   roots: string[];
+  /** 当前正在对照的变更文件路径（高亮对应列表行）。 */
+  activePath?: string | null;
   /** 上次回退被跳过的文件（与其他会话改动交织，主进程未动盘）。 */
   conflicts: string[];
   /** 会话级精准回退（只撤销本会话的改动）；path 省略 = 全部。 */
@@ -595,26 +1038,70 @@ function ChangesList({
   panelWidth?: number;
   /** 已归档会话：保留查看与接受，隐藏一切回退/撤销回退操作。 */
   readOnly?: boolean;
+  /** 宽屏分栏有 diff 打开时，提供主动收起变更列表的入口。 */
+  canCollapseList?: boolean;
+  onCollapseList?: () => void;
   /** 窄态单栏显示变更列表时，提供一键返回原 diff 的入口。 */
   showPreviewToggle?: boolean;
   onBackToPreview?: () => void;
+  hidden?: boolean;
 }): JSX.Element {
   const t = useT();
-  // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销）。
+  // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销，纯瞬态不入记忆）。
   const [confirmAll, setConfirmAll] = useState(false);
-  // 部分提交时，「已提交」分组在变更 Tab 中默认展开且可折叠。
-  const [committedOpen, setCommittedOpen] = useState(true);
-  // 方案 3A：「已忽略」分组与待提交/已提交并存时默认折叠，点击展开。
-  const [ignoredOpen, setIgnoredOpen] = useState(false);
+  // 撤销回退是整文件覆盖式恢复（回退后的新编辑会被顶替），同样两次点击确认（纯瞬态）。
+  const [confirmUndo, setConfirmUndo] = useState(false);
+  const lastChangesSessionRef = useRef(sessionId);
+  if (lastChangesSessionRef.current !== sessionId) {
+    lastChangesSessionRef.current = sessionId;
+    if (confirmAll) setConfirmAll(false);
+    if (confirmUndo) setConfirmUndo(false);
+  }
+  const wsSignalRev = useRightPanelMemoryStore((s) => s.workspaceSignalRev[sessionId] ?? 0);
+  void wsSignalRev;
+  const listMem = peekSessionMemory(sessionId)?.workspace.changesList;
+  const committedOpen = listMem?.committedOpen ?? true;
+  const ignoredOpen = listMem?.ignoredOpen ?? false;
+  const safetyDismissedTs = listMem?.safetyDismissedTs ?? 0;
+
+  const setCommittedOpen = (updater: boolean | ((prev: boolean) => boolean)): void => {
+    const mem = ensureSessionMemory(sessionId);
+    if (!mem) return;
+    mem.workspace.changesList.committedOpen =
+      typeof updater === 'function' ? updater(mem.workspace.changesList.committedOpen) : updater;
+    notifyWorkspaceSignalChanged(sessionId);
+  };
+  const setIgnoredOpen = (updater: boolean | ((prev: boolean) => boolean)): void => {
+    const mem = ensureSessionMemory(sessionId);
+    if (!mem) return;
+    mem.workspace.changesList.ignoredOpen =
+      typeof updater === 'function' ? updater(mem.workspace.changesList.ignoredOpen) : updater;
+    notifyWorkspaceSignalChanged(sessionId);
+  };
+  const setSafetyDismissedTs = (ts: number): void => {
+    const mem = ensureSessionMemory(sessionId);
+    if (!mem) return;
+    mem.workspace.changesList.safetyDismissedTs = ts;
+    notifyWorkspaceSignalChanged(sessionId);
+  };
+
   // 批注只做计数徽标（行内批注在 DiffView 内查看/编辑）。
   const diffComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_WORKSPACE_COMMENTS);
   // 撤销回退：上次回退的反悔快照（主进程台账）。清单每次重取后顺带重查——
   // 回退/撤销后清单变化即驱动这里刷新，横幅自动出现/消失。
   const [revertSafety, setRevertSafety] = useState<{ files: string[]; ts: number } | null>(null);
-  // 横幅关闭只按快照 ts 本地隐藏（不清主进程快照，下次新回退带来新 ts 会再出现）。
-  const [safetyDismissedTs, setSafetyDismissedTs] = useState(0);
-  // 撤销回退是整文件覆盖式恢复（回退后的新编辑会被顶替），同样两次点击确认。
-  const [confirmUndo, setConfirmUndo] = useState(false);
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const listScroll = useScrollPositionRestore({
+    enabled: !hidden && !loading && changes.length > 0,
+    restoreKey: sessionId,
+    scrollRef: listScrollRef,
+    savedPosition: listMem ? { top: listMem.scrollTop } : null,
+    defaultPosition: { top: 0 },
+    onSave: (pos) => {
+      const mem = ensureSessionMemory(sessionId);
+      if (mem) mem.workspace.changesList.scrollTop = pos.top;
+    },
+  });
   useEffect(() => {
     let alive = true;
     void window.cyberslots
@@ -711,12 +1198,16 @@ function ChangesList({
       : untracked && ignoredRow
         ? [c.path, t('wsIgnoredPreviewTip')]
         : [c.path, ...changeEntryTips(c, t)];
+    const activeRow =
+      activePath !== null &&
+      panelPathEq(c.path, activePath, { root: findOwnerRoot(c.path, roots, sessionId), sessionId });
     return (
       <div
         key={c.path}
-        className={`group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover ${
-          mutedRow ? 'opacity-75 transition-opacity hover:opacity-100' : ''
-        }`}
+        data-change-active={activeRow ? 'true' : undefined}
+        className={`group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-1.5 text-[12.5px] ${
+          activeRow ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
+        } ${mutedRow ? 'opacity-75 transition-opacity hover:opacity-100' : ''}`}
       >
         {untracked ? (
           // 无影子基线文件（方案 1A .gitignore E2 文件 / git add -f 强跟文件 / 嵌套仓等）：
@@ -872,6 +1363,19 @@ function ChangesList({
         data-changes-header=""
         className="flex min-h-[39px] min-w-0 shrink-0 items-center gap-2 overflow-clip border-b border-line px-3 py-2 text-ui"
       >
+        {canCollapseList && onCollapseList && (
+          <Tip content={formatShortcutText(t('wsCollapseChangesList'))}>
+            <button
+              type="button"
+              data-action="collapse-list"
+              aria-label={formatShortcutText(t('wsCollapseChangesList'))}
+              onClick={onCollapseList}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </Tip>
+        )}
         {showPreviewToggle && onBackToPreview && (
           <Tip content={t('wsBackToDiff')}>
             <button
@@ -880,7 +1384,7 @@ function ChangesList({
               onClick={onBackToPreview}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
-              <ArrowLeft size={14} />
+              <PanelLeftClose size={14} />
             </button>
           </Tip>
         )}
@@ -985,7 +1489,11 @@ function ChangesList({
           </button>
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto py-1">
+      <div
+        ref={listScrollRef}
+        onScroll={(e) => listScroll.onScroll(e.currentTarget)}
+        className="min-h-0 flex-1 overflow-y-auto py-1"
+      >
         {allIgnored ? (
           summary.ignored.map((c) => renderRow(c, 'ignored'))
         ) : (
