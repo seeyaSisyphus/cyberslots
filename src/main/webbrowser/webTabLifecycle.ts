@@ -21,6 +21,11 @@ import { sweepNetFiles } from './recordArtifacts';
 import { CAPTURE_WARMUP_MAX_MS, OFF, type WebGroup, type WebTab } from './webBrowserTypes';
 import { pickLruVictim, shouldEvictGroup } from './webLru';
 import { clearPartitionData } from './webSessionPartition';
+import {
+  attachChildView,
+  detachExceptHost,
+  ensureChildViewAttached,
+} from './webViewMount';
 
 export interface WebTabLifecycleHost {
   readonly groups: Map<string, WebGroup>;
@@ -245,16 +250,16 @@ export function mountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): 
   const view = tab.view;
   if (!view) return;
   const mainWin = h.getWin();
-  if (tab.zeroMounted) {
-    try { if (mainWin && !mainWin.isDestroyed()) mainWin.contentView.removeChildView(view); } catch { /* noop */ }
-    try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-    tab.zeroMounted = false;
-  }
-  if (g.popped && g.popup && !g.popup.isDestroyed()) {
-    g.popup.contentView.addChildView(view);
+  const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
+  const mainHost = mainWin && !mainWin.isDestroyed() ? mainWin : null;
+  const targetHost = popupHost ?? mainHost;
+  tab.zeroMounted = false;
+  detachExceptHost(targetHost, mainWin, g.popup, view);
+  if (popupHost) {
+    attachChildView(popupHost, view);
     h.fitPopup(g);
-  } else if (mainWin && !mainWin.isDestroyed()) {
-    mainWin.contentView.addChildView(view);
+  } else if (mainHost) {
+    attachChildView(mainHost, view);
     view.setBounds(g.dockRect ?? OFF);
     g.visible = g.dockRect !== null;
     h.maybeEmitAgentViewReady(g);
@@ -265,7 +270,7 @@ export function mountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): 
   h.applyViewport(g);
 }
 
-/** 卸载 tab 的 view：保活 tab 改挂零 bounds，非保活才摘挂载 + 限流。 */
+/** 卸载 tab 的 view：保活 tab 保持在同窗 contentView 并归零 bounds（不 removeChildView）；非保活才摘挂载 + 限流。 */
 function unmountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void {
   const view = tab.view;
   if (!view) return;
@@ -274,10 +279,9 @@ function unmountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void 
   const mainHost = mainWin && !mainWin.isDestroyed() ? mainWin : null;
   const host = popupHost ?? mainHost;
   if ((tab.keepAlive || tab.owner === 'agent') && host && !view.webContents.isDestroyed()) {
-    try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-    try { if (mainWin && !mainWin.isDestroyed()) mainWin.contentView.removeChildView(view); } catch { /* noop */ }
+    detachExceptHost(host, mainWin, g.popup, view);
     try {
-      host.contentView.addChildView(view);
+      ensureChildViewAttached(host, view);
       view.setBounds(OFF);
       view.webContents.setBackgroundThrottling(false);
       tab.zeroMounted = true;
@@ -287,8 +291,7 @@ function unmountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void 
     }
     return;
   }
-  try { if (mainWin && !mainWin.isDestroyed()) mainWin.contentView.removeChildView(view); } catch { /* noop */ }
-  try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
+  detachExceptHost(null, mainWin, g.popup, view);
   view.webContents.setBackgroundThrottling(!(tab.keepAlive || tab.owner === 'agent'));
   tab.zeroMounted = false;
 }

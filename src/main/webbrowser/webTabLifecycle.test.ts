@@ -269,4 +269,76 @@ describe("webTabLifecycle", () => {
     expect(host.pushOff).toHaveBeenCalledWith("s-old");
     expect(host.pushOff).not.toHaveBeenCalledWith("s-restored");
   });
+
+  it("同窗切换 keepAlive 页签不调用 removeChildView（主窗 dock 与弹出窗 popup 均保留合成树挂载）", () => {
+    const t1 = fakeTab("user-1", "user", 1);
+    const t2 = fakeTab("user-2", "user", 2);
+    t1.tab.keepAlive = true;
+    t2.tab.keepAlive = true;
+    const group = makeGroup([t1.tab, t2.tab], "user-1");
+    const { host } = makeHost(group);
+
+    const mainChildren: unknown[] = [t1.tab.view];
+    const mainRemove = vi.fn((v: unknown) => {
+      const idx = mainChildren.indexOf(v);
+      if (idx >= 0) mainChildren.splice(idx, 1);
+    });
+    const mainAdd = vi.fn((v: unknown) => {
+      const idx = mainChildren.indexOf(v);
+      if (idx >= 0) mainChildren.splice(idx, 1);
+      mainChildren.push(v);
+    });
+    const mainWin = {
+      isDestroyed: () => false,
+      contentView: { children: mainChildren, addChildView: mainAdd, removeChildView: mainRemove },
+    } as unknown as BrowserWindow;
+    host.getWin = () => mainWin;
+
+    // 1) 主窗 dock 来回切页签：绝不触发 removeChildView
+    activateTabImpl(host, "s1", "user-2");
+    activateTabImpl(host, "s1", "user-1");
+    expect(mainRemove).not.toHaveBeenCalled();
+    expect(t2.setBounds).toHaveBeenLastCalledWith(OFF);
+    expect(t1.setBounds).toHaveBeenLastCalledWith(group.dockRect);
+    expect(mainChildren).toContain(t1.tab.view);
+    expect(mainChildren).toContain(t2.tab.view);
+
+    // 2) 弹出窗同窗切换（t1 在 popup，t3 也在 popup）：同样绝不触发 popup.removeChildView
+    const t3 = fakeTab("user-3", "user", 3);
+    t3.tab.keepAlive = true;
+    group.tabs.push(t3.tab);
+    const popupChildren: unknown[] = [t3.tab.view, t1.tab.view];
+    mainRemove(t1.tab.view); // 模拟 popOut 已从 mainWin 摘离 t1
+    mainRemove.mockClear();
+    const popupRemove = vi.fn((v: unknown) => {
+      const idx = popupChildren.indexOf(v);
+      if (idx >= 0) popupChildren.splice(idx, 1);
+    });
+    const popupAdd = vi.fn((v: unknown) => {
+      const idx = popupChildren.indexOf(v);
+      if (idx >= 0) popupChildren.splice(idx, 1);
+      popupChildren.push(v);
+    });
+    group.popped = true;
+    group.popup = {
+      isDestroyed: () => false,
+      contentView: { children: popupChildren, addChildView: popupAdd, removeChildView: popupRemove },
+    } as unknown as BrowserWindow;
+
+    activateTabImpl(host, "s1", "user-3");
+    activateTabImpl(host, "s1", "user-1");
+    expect(popupRemove).not.toHaveBeenCalled();
+    expect(popupChildren).toEqual([t3.tab.view, t1.tab.view]);
+
+    // 3) 在弹出窗内切到仍滞留 mainWin 的后台页签 t2：只从 mainWin 摘离并迁入 popup
+    activateTabImpl(host, "s1", "user-2");
+    expect(mainRemove).toHaveBeenCalledWith(t2.tab.view);
+    expect(popupRemove).not.toHaveBeenCalled();
+    expect(popupChildren).toContain(t2.tab.view);
+    expect(popupChildren).toContain(t1.tab.view);
+    expect(t1.tab.zeroMounted).toBe(true);
+    expect(t2.tab.zeroMounted).toBe(false);
+    expect(t1.setBounds).toHaveBeenLastCalledWith(OFF);
+    expect(host.fitPopup).toHaveBeenCalled();
+  });
 });

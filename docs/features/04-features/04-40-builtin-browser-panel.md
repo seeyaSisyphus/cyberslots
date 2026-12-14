@@ -754,3 +754,27 @@ SGVsbG8gd29ybGQ…
 **落地实现**：新增纯叶子 `src/main/webbrowser/webAgentGroupScope.ts`（组定位 / 创建者页签隔离 / 关闭授权），`WebAgentBridgeHost` 增 `setGroupResolver`，全部 `agent*` 方法统一经 `resolveGroupSessionId` 定位父组：懒建组用父会话 `root`（避免 `syncSessions` 误毁组），`isolatedContext` 的 partition 仍带调用者 `sessionId`，`agent` 页以 `tab.sessionId` 记创建者 —— `agentListTabs` 共享 `user` 页但只暴露自己创建的 `agent` 页，`agentCloseTab` / `closeAgentTabs` 只关自己开的页；被父会话占坑的共享 `user` 页由 `isBuiltinTabClaimedByOther` + `filterUnclaimedBuiltinTargets` 过滤后零等待转独立后台页（非主动导航工具自动 `carryUrl` 延续当前 URL），共享页的 `close` / `crash` 监听登记到 `ref.appPageOff`，`releaseSession` 自动摘净。主进程在 `browser.bindSessionResolver` 之后注入 `webBrowser.setAgentGroupResolver`，映射来源与活动投影共用同一 `sessionInfoResolver`。
 
 **验证与待实测**：定向 `npx vitest run src/main/webbrowser/webAgentBridgeHost.test.ts src/main/browser/browserActivityProjection.test.ts src/main/browser/BrowserServiceBuiltin.test.ts` 全绿（组路由 / 创建者隔离 / 被占页转独立页 / 监听摘净）；`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**。**待用户实测**：父会话右侧开着某网站时派子代理操作网页 → 子代理另起自己的后台页、不抢占也不关闭父会话用户页，任务结束释放后父会话页仍可正常点击。契约见 `docs/agents/browser-computer.md` 806。
+
+## 弹出窗 / 回嵌后整页黑屏收口：挂载单一真源与合成器重挂修复（功能设计遗漏，2026-12-15 · 契约 814）
+
+**背景与判据（功能设计遗漏收口，非纯代码 bug）**：用户附弹出窗截图问「我这个弹出的内置浏览器怎么站点都黑了啊」—— 页面区域整块只剩宿主底色，页签条与地址栏正常。核对后确认不是某处的孤立写错，而是**弹出 / 回嵌的视图挂载生命周期只规划了「把活动页签搬过去、再搬回来」这一条主线**，三个维度没被设计覆盖：
+
+- **① 同一宿主内「隐藏」被实现成摘离再挂回** —— 切页隐藏走 `removeChildView` +（需要时）`addChildView`，而同一子系统的 agent 页与保活页签走的是「bounds 归零 `0×0`、保持挂载」的零挂载保活。同一交互两条路径，且**摘离再挂回会拆坏该 `WebContentsView` 的合成器子树挂接**。
+- **② 跨窗迁移只搬活动页签** —— `popOut` / `popIn` 只处理活动页签；弹窗内的后台保活 / `agent` 页签被摘离后仍留 `zeroMounted: true`，账面状态与真实挂载脱节（既不在宿主 `children` 里，也不该认为自己是「已挂载但归零」）。
+- **③ 没有任何「重挂后重建合成器挂接」的步骤** —— Electron 44 Linux/X11 Aura 的 `AddChildView` 对被摘离过的 view **不会完整重建** `ui::Layer` / `DelegatedFrameHost`，表现为宿主底色黑屏；即使对窗口做一次透明度轻推（`setOpacity(0.99999 → 1)`），单页签弹窗内后续 `reload()` / `loadURL()` 仍会再次黑屏，且 `webContents.capturePage()` 抛 `UnknownVizError`。
+
+**落地实现**：
+
+- **挂载单一真源（新增 `src/main/webbrowser/webViewMount.ts`）** —— 五个出口收口全部挂载与摘离：`attachChildView`（挂入并置顶）/ `ensureChildViewAttached`（只保证在位）/ `detachChildView`（摘离并打待修复标记）/ `detachExceptHost`（只摘非目标宿主）/ `popInViews`（回嵌整组归位）。要点：同宿主已在 `contentView.children` 内且无需修复时**不重复 `addChildView`、也绝不先 `removeChildView` 再 `add`**；摘离过的 view 进模块级 `WeakSet` 待修复标记，Linux 上重挂后插入一个瞬态轻量 `Electron.View` 哨兵 → 再 `addChildView(view)`（走 Views 的 `ReorderChildView` 路径重建 Aura/Viz 图层挂接）→ 立即摘掉哨兵并清标记；非 Linux 或拿不到 `View` 构造器时退化为直接挂入（不伪造修复）。宿主销毁竞态一律 `try/catch` 吞掉、不改状态机。
+- **同窗零销毁（`src/main/webbrowser/webTabLifecycle.ts`）** —— `mountTabImpl` 改走 `detachExceptHost` + `attachChildView`（同宿主切页零销毁）；`unmountTabImpl` 的保活 / `agent` 分支改 `ensureChildViewAttached`：已经在宿主里就只把 bounds 归零（`OFF`）并关后台节流，不再摘挂载；非保活页签仍完整摘离并恢复后台限流。
+- **弹窗与回嵌接线（`src/main/webbrowser/WebBrowserService.ts`）** —— `popOut` 的摘离走 `detachChildView(this.win, view)`、chrome 页 `did-finish-load` 后的挂入走 `attachChildView(popup, view)`（P19/P20 的「等 chrome 页提交再挂 + `show()`」时序不变）；`popIn` 整段收口为 `popInViews(popup, this.win, g.tabs, view, OFF)`：从 popup 摘净**全部**页签视图（防窗口销毁带走后台页签引用），弹窗内的零挂载保活 / `agent` 后台页签一并迁回主窗并保持 `0×0` 待命（主窗已销毁则把 `zeroMounted` 复位为 `false`），活动页签挂回主窗归零。已无必要的窗口透明度轻推路径一并删除。
+
+**验证与待实测**：
+
+- 定向 `npx vitest run src/main/webbrowser/` → **43 文件 / 656 例全绿**。新增 `webViewMount.test.ts` 7 例（同窗只按需 `add` 绝不 `remove` / `contentView` 无 `children` 的轻量 mock 兼容 / `detachExceptHost` 不误摘目标宿主 / Linux 哨兵重排修复并清标记 / 非 Linux 与无哨兵工厂退化且不抛错 / 已滞留顶层仍能补做修复 / `popInViews` 全页签归位）；`webTabLifecycle.test.ts` 新增 1 例（主窗与弹窗内切换 keepAlive 页签均不触发 `removeChildView`；仍滞留主窗的后台页签切进弹窗时只从主窗摘离并迁入，`zeroMounted` 同步）。
+- 定向 `npx vitest run src/main/browser/BrowserServiceBuiltin.test.ts src/main/browser/screenshotProvenance.test.ts` → **2 文件 / 54 例全绿**（确认摘挂载口径变更未影响内置浏览器截图的表面策略）。
+- **Electron 44 Linux/X11 真机像素探针**（会话临时脚本，未入库；真实 `WebBrowserService` + 真实窗口 + `desktopCapturer` 采样中心像素）**22 个检测点全绿**：多页签的 dock → `popOut` → 弹窗内 `reload` / `navigate` / 切页 → 新建页签 → 面板折叠重开 → `popIn` → 回主窗切页与刷新，以及单页签 `popOut → reload → navigate → popIn → reload` 六个点（此前同一探针在单页签弹窗 `reload` / `navigate` 后会露出宿主底色或仅白底，`capturePage` 报 `UnknownVizError`）。
+- 改动 5 文件 `oxlint` 0 warning / 0 error；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0。按契约 417 **未跑全量**。
+- **待用户实测**：① 开一个会话的「浏览器」面板只留 1 个页签，点工具栏「弹出独立窗口」→ 网页正常显示（不是黑底），点工具栏刷新与地址栏导航都正常出画面；② 多开几个页签，在弹窗内来回切、刷新、导航 → 页面始终正常；③ 点「回嵌到面板」→ 主窗面板内切页签、折叠再展开侧栏、刷新，页面仍正常渲染且不黑。
+
+**行为口诀**：**「同一个宿主里换页只改 bounds，绝不摘了再挂；换宿主才摘，挂回去必须把合成器挂接重建一次；回嵌把弹窗里的页签全部搬回来，一个都不许留在已销毁的窗口里」**。

@@ -44,6 +44,11 @@ import { cssPxToDip } from '../windowPlacement';
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
 import { redactUrlForTool } from '../util/urlRedact';
 import { freezeEvidenceOnCrash } from './recordEvidence';
+import {
+  attachChildView,
+  detachChildView,
+  popInViews,
+} from './webViewMount';
 
 function safePowerMonitor(): Electron.PowerMonitor | undefined {
   try {
@@ -1493,7 +1498,7 @@ export class WebBrowserService {
       e.preventDefault();
       this.syncPopupTitle(g);
     });
-    this.win.contentView.removeChildView(view);
+    detachChildView(this.win, view);
     // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时
     // 有概率连带 view 不再出新帧（弹窗全黑）。故先摘出待命，等 chrome 页 did-finish-load
     // 后再挂入 + show；800ms 兜底直接挂（宁可冒黑屏险也不永隐）。
@@ -1533,7 +1538,7 @@ export class WebBrowserService {
       attached = true;
       // 兜底窗口内若已切 tab（本 view 被卸载），挂载权归 mountTab，这里只负责 show
       if (this.activeTab(g)?.view === view) {
-        try { popup.contentView.addChildView(view); } catch { /* noop */ }
+        try { attachChildView(popup, view); } catch { /* noop */ }
         fit(); // P3 实证①：迁移后 bounds 冻结在旧值，必须立即 setBounds 填满新宿主
       }
       popup.show();
@@ -1589,11 +1594,7 @@ export class WebBrowserService {
     g.popup = null;
     // 回嵌后不再有 popup chrome 上的权限浮层；防止下次弹出继承陈旧隐藏态。
     g.popupOverlayOpen = false;
-    if (view) {
-      try { if (popup && !popup.isDestroyed()) popup.contentView.removeChildView(view); } catch { /* noop */ }
-      if (this.win && !this.win.isDestroyed()) this.win.contentView.addChildView(view);
-      view.setBounds(OFF);
-    }
+    popInViews(popup, this.win, g.tabs, view, OFF);
     g.visible = false;
     this.bridge.reapplyTabAgentViewport(g, tab);
     if (popup && !popup.isDestroyed() && !closing) popup.destroy();

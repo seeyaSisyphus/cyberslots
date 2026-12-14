@@ -5217,6 +5217,18 @@
         "src/main/computer/ComputerService.ts",
         "mobile/src/components/LiveScreenOverlay.tsx"
       ]
+    },
+    "814": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webViewMount.test.ts",
+        "src/main/webbrowser/webTabLifecycle.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webViewMount.ts",
+        "src/main/webbrowser/webTabLifecycle.ts",
+        "src/main/webbrowser/WebBrowserService.ts"
+      ]
     }
   }
 }
