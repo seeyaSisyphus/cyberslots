@@ -58,11 +58,11 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
   it('命中清单 → certified，不含清单的版本 → uncertified', () => {
     // 现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('claude', '2.1.331')).toBe('certified');
-    // dsh 0.3.0-rc.1 已晋级观察期（certified=[]、probation=['0.3.0-rc.1']），与 omp/opencode/antigravity 口径一致。
-    expect(certifiedVersionList('dsh')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.dsh).toEqual(['0.3.0-rc.1']);
-    expect(certificationStatusFor('dsh', '0.3.0-rc.1')).toBe('probation');
-    expect(certifiedState('dsh', '0.3.0-rc.1')).toBe('uncertified');
+    // dsh 0.3.0-rc.1 已观察期转正（certified=['0.3.0-rc.1']、probation 不再含 dsh），与 pi 转正口径一致。
+    expect(certifiedVersionList('dsh')).toEqual(['0.3.0-rc.1']);
+    expect(ENGINE_PROBATION_VERSIONS.dsh).toBeUndefined();
+    expect(certificationStatusFor('dsh', '0.3.0-rc.1')).toBe('certified');
+    expect(certifiedState('dsh', '0.3.0-rc.1')).toBe('certified');
     // omp 19.4.4 已晋级观察期（certified=[]、probation=['19.4.4']），与 opencode/antigravity 口径一致。
     expect(certifiedVersionList('omp')).toEqual([]);
     expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.4.4']);
@@ -88,9 +88,10 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
   });
 
   it('版本串同源规范化：仅容忍前导 v 与首尾空白；主版本与预发布尾巴必须严格匹配', () => {
-    // `--version` 兜底已保留 `-rc.1` 等预发布尾巴（不再截断），`0.3.0` 与在测的 `0.3.0-rc.1` 属不同构建。
+    // `--version` 兜底已保留 `-rc.1` 等预发布尾巴（不再截断），`0.3.0` 与已认证的 `0.3.0-rc.1` 属不同构建。
     expect(certifiedState('dsh', '0.3.0')).toBe('uncertified');
-    expect(certificationStatusFor('dsh', '0.3.0-rc.1')).toBe('probation');
+    expect(certificationStatusFor('dsh', '0.3.0-rc.1')).toBe('certified');
+    expect(certifiedState('dsh', 'v0.3.0-rc.1')).toBe('certified');
     // 不同预发布是不同构建，不能被主版本号吞掉（0.2.2-rc.5 是上一代已归档构建）。
     expect(certificationStatusFor('dsh', '0.2.2-rc.5')).toBe('uncertified');
     expect(certificationStatusFor('dsh', '0.3.0-rc.2')).toBe('uncertified');

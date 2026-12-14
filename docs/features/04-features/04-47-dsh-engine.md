@@ -340,4 +340,11 @@
 
 > 行为口诀：**「目录端点迁了要认新名、旧名只在 404 时回退；内置档位加一个，Plan 闸口与文案就要跟着加；后台 run 的回执先到、回合先收，卡必须当场认领『后台在途』，终态再翻回前台」**。
 
+- **0.3.0-rc.1 观察期 → 正式转正（2026-12-14，认证状态收口）**：观察期台账 dsh@`0.3.0-rc.1 live(probation)`（`evidenceSha256=4e78030d…`）与清单 `dsh: []` + 观察期 `['0.3.0-rc.1']` 完好、无事故记录；用户提出「转正」后按 engine-upgrade S4b 走唯一写口 `--promote --graduate --write`，只做状态跃迁，不改适配器/方言、不重录 wire。
+  - **① 复用同一候选零重录** —— `--from` 取观察期晋级时的 17 场景真机录制（只含单轮候选目录，不含旧 `repeat-2`）：全部「结构差异 0 个 label」、`drive=ok` 17/17、帧普查新增/消失帧类型均无、未分类帧 0；`CS_SNAPSHOT=eval` 语义评估 PASS；`--promote --graduate` 预演 `blocking: []`、`evaluationVerdict: PASS`、S1b 级别 `none`。
+  - **② 原子写入与归档** —— 台账新增 dsh@`0.3.0-rc.1`（`live` + `certified`、`anomalies=[]`、`engineVersionSource=probe`、`evidenceSha256=4e78030d…`、保留 `capabilityAudit`），原观察期条目转 `superseded`；`ENGINE_CERTIFIED_VERSIONS.dsh = ['0.3.0-rc.1']`、`ENGINE_PROBATION_VERSIONS` 移除 dsh；17 场景观察期三件套归档 `test/snapshots/_archive/dsh/0.3.0-rc.1/`（live 重写后逐字节不变）；`rollbackCompatible=true` / `wireCompatible=false`。
+  - **③ 验证** —— `test/engineCertification.snapshots.test.ts` + `test/snapshot/dsh.replay.test.ts` + `test/engineDoctorStatus.test.ts` + `test/engineCapabilityEmitParity.test.ts` 4 文件 / 62 例全绿；`engine:doctor --status --engine dsh` 报 `CERTIFIED | CLEAN (eval=PASS)`；覆盖总表 `--check --fail-on-drift` 通过；`engineCertification.test.ts` 的 dsh 断言同步为 certified；按契约 417 未跑全量。
+
+> 行为口诀：**「转正复用同一候选：不重录、不手改 live、不动归档 wire；台账 certified + 清单进认证版本、观察期列表清空，才算收口」**。
+
 > [← 返回总览](../index.md)

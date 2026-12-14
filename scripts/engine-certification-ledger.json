@@ -2380,7 +2380,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-14T04:40:43.277Z",
@@ -2573,6 +2573,57 @@
           "waivedParityFaces": 8,
           "unrecordableScenarios": 0,
           "total": 27
+        }
+      }
+    },
+    {
+      "engine": "dsh",
+      "version": "0.3.0-rc.1",
+      "scenarios": [
+        "approval",
+        "assistant-stream-text",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "snapshot-projections",
+        "steer",
+        "subagent",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "4e78030d81732107e7ad4404e3d6a31044bf821b245449581e1e409fa6e8bbd9",
+      "recordedAt": "2026-12-14T04:17:03.290Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "3a48eb3bbd8b9997481156c6204d969e863d25a8",
+        "dirty": true,
+        "filesSha256": "9b770a864e1d3b8b61ee3fd086d3245660e638b03141804466d5674b82eafd5a"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-14T15:02:39.380Z",
+        "reason": "已对照 ../deepseek-harness dsh-v0.2.2-rc.5..dsh-v0.3.0-rc.1 完成 S1b-Delta 与 S1b-Reality 全量 25 项及 04-47 必查 6 项复查：针对新增触发信号 http:session/projections.body.result.value.values.subagentTiming.lastTurnEndedAt 核查 packages/subagent/subagent/src/projection-types.ts，其仅为可选最近回合结束时间戳，仍无子代理墙钟/执行总耗时，故 dsh.totalDurationMs 保持 client-not-connected deferred；同时 goalLiveEdit、swarm、tower、subagentRoles、builtinAgentSwitches、builtinAgentTakeovers、nativeSkillPrompt、nativeInject、nativeDocumentAttach、modelDocDetection、swarmState、towerState、thinkingTier、contextLostSignal、SUBAGENT_CARD_FIELDS.agentType、9 项 ENGINE_PARITY 及 04-47 必查 6 项均确认上游仍未原生提供",
+        "triggerLevel": "none",
+        "counts": {
+          "totalMembers": 3,
+          "proven": 0,
+          "unproven": 2,
+          "deferred": 1,
+          "unobserved": 0,
+          "notApplicable": 0,
+          "contradiction": 0
         }
       }
     }
