@@ -1,0 +1,61 @@
+[
+  {
+    "turnId": 1,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 5877
+  },
+  {
+    "apiDurationMs": 4475,
+    "durationMs": 0,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "byModel": [
+        {
+          "calls": 1,
+          "inputTokens": 5872,
+          "model": "wb/g:deepseek-flash",
+          "outputTokens": 5
+        }
+      ],
+      "contextMax": 200000,
+      "contextUsed": 5877,
+      "genMs": 4475,
+      "inputTokens": 5872,
+      "mainGenMs": 4475,
+      "outputTokens": 5,
+      "totalTokens": 5877
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "detail": "disposed",
+    "status": "closed",
+    "type": "session.status"
+  }
+]

@@ -8,33 +8,18 @@
     "type": "session.status"
   },
   {
-    "text": "<text:length=1>",
+    "text": "<text:length=7>",
     "turnId": 1,
     "type": "text.delta"
-  },
-  {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
-    "turnId": 1,
-    "type": "system.notice"
   },
   {
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 5853
+    "used": 5877
   },
   {
-    "apiDurationMs": 908,
+    "apiDurationMs": 4475,
     "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
@@ -43,21 +28,19 @@
       "apiCalls": 1,
       "byModel": [
         {
-          "cachedInputTokens": 384,
           "calls": 1,
-          "inputTokens": 5849,
+          "inputTokens": 5872,
           "model": "wb/g:deepseek-flash",
-          "outputTokens": 4
+          "outputTokens": 5
         }
       ],
-      "cachedInputTokens": 384,
       "contextMax": 200000,
-      "contextUsed": 5853,
-      "genMs": 908,
-      "inputTokens": 5849,
-      "mainGenMs": 908,
-      "outputTokens": 4,
-      "totalTokens": 5853
+      "contextUsed": 5877,
+      "genMs": 4475,
+      "inputTokens": 5872,
+      "mainGenMs": 4475,
+      "outputTokens": 5,
+      "totalTokens": 5877
     }
   },
   {

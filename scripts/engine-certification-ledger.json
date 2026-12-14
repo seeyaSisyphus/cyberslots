@@ -2093,7 +2093,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": true,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -2245,6 +2245,76 @@
       "rollbackCompatible": true,
       "wireCompatible": false,
       "evidenceStatus": "superseded",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "pi",
+      "version": "1.10.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "a3954f0b4fb8292c963337468386086c4af1572c35b36f2894ec626df409b959",
+      "recordedAt": "2026-12-14T04:08:26.357Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 pi 1.8.0→1.10.0 的 basic-turn、cancel、capability-probe、compact、edit、question、question-free-text、resume、shell、skill-prompt、steer：同版本两轮结构方差均为 0，全部稳定新增仅为 in:rpc:message_start 与 in:rpc:message_end 的 $.message.sections.model，以及 in:rpc:agent_end 的 $.messages[].sections.model；对应上游 1.9.1 系统提示 model 段，属纯加性元数据，无字段删除、改名、类型变化或未知帧，适配器不消费该段，卡片与回合状态机不受影响，接受结构变化。 (basic-turn:3, cancel:3, capability-probe:3, compact:3, edit:3, question:3, question-free-text:3, resume:3, shell:3, skill-prompt:3, steer:3)",
+        "accepted-review: Class-C 终审 11 场景 staging expected：compact CLEAN；basic-turn 与 capability-probe 的 system.notice 消失是新录制正文一致、不再触发修复提示，text.delta 分块与 _chunkCount 变化不影响正文和终态；shell 同样只是文本分块及不再误报修复提示，bash 开卡、completed 收卡与输出保留；edit 仍依次产生 write/read 工具卡、locations 与 content.diff，差异仅随机 toolCallId、模型文本长度、用量和 apiDurationMs；question 与 question-free-text 仅 requestId 随机值、分块、用量和耗时，permission.request/resolved 外观与作答链不变；resume 仅用量和耗时，第二段 resumeSessionId 与续接帧不变；skill-prompt 仅临时路径、随机 toolCallId、用量和耗时；steer 仅分块、用量和耗时，三条关键事件相对顺序与 turn_id 关联不变；cancel 仅 apiDurationMs 且 stopReason 仍 cancelled。接受 REVIEW。"
+      ],
+      "revision": {
+        "gitHead": "064e4dafa94e7595b5fb125e3ad4e623c6bc9789",
+        "dirty": true,
+        "filesSha256": "cad803cdb71647128d2a4e4cc1dac2a8b38cf0ef63f77e726ddae31964137527"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-14T04:19:43.830Z",
+        "reason": "S1b-Delta 已按 v1.8.0..v1.10.0 官方 Changelog 与源码 diff 核查：rpc-types.ts、rpc-mode.ts、rpc-client.ts、jsonl.ts 零变化，新增 sections.model 只是系统提示元数据；goal、goalLiveEdit、goalState、steerCancel、swarm、swarmState、tower、towerState、subagentRoles、subagentCards、subagentCardFields、builtinAgentSwitches、builtinAgentTakeovers、nativeInject、nativeDocumentAttach、modelDocDetection、planStream、backgroundLedger、contextLostSignal 共 19 项 unsupported 与 steerAck emulated 全部维持原判，Codemode/MCP pending namespace 和模型目录变化不解锁这些能力面。S1b-Reality：capability-probe 以显式 effort=low 两轮均 thinking=true，set_thinking_level 证据一致；subagent.stats 的 totalTokens、totalDurationMs、totalToolUseCount 仍 not-applicable，contradiction=0、regressions=0、sideChannelErrors=0，无需转 engine-onboard。",
+        "triggerLevel": "recommended",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 9,
+          "unsupportedSubagentStats": 3,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 4,
+          "total": 44
+        }
+      }
+    },
+    {
+      "engine": "pi",
+      "version": "1.10.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "a3954f0b4fb8292c963337468386086c4af1572c35b36f2894ec626df409b959",
+      "recordedAt": "2026-12-14T04:08:26.357Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "064e4dafa94e7595b5fb125e3ad4e623c6bc9789",
+        "dirty": true,
+        "filesSha256": "4d7b921c5426cca4f64241e5a64b3cc1c04ecb2ae336edb296c48c6852e5840a"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "live",
       "certificationState": "certified"
     },
     {

@@ -56,15 +56,15 @@
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 5943
+    "used": 5975
   },
   {
     "locations": [
-      "<tmp>/cs-wire-skill-zxqVC2/SKILL.md"
+      "<tmp>/cs-wire-skill-TpOMqB/SKILL.md"
     ],
     "status": "in_progress",
-    "title": "<tmp>/cs-wire-skill-zxqVC2/SKILL.md",
-    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "title": "<tmp>/cs-wire-skill-TpOMqB/SKILL.md",
+    "toolCallId": "call_00_ET_FFiZrOe1Le7md3c1Tsyf7115",
     "toolKind": "other",
     "toolName": "<text:length=4>",
     "turnId": 1,
@@ -72,11 +72,11 @@
   },
   {
     "locations": [
-      "<tmp>/cs-wire-skill-zxqVC2/SKILL.md"
+      "<tmp>/cs-wire-skill-TpOMqB/SKILL.md"
     ],
     "status": "in_progress",
-    "title": "<tmp>/cs-wire-skill-zxqVC2/SKILL.md",
-    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "title": "<tmp>/cs-wire-skill-TpOMqB/SKILL.md",
+    "toolCallId": "call_00_ET_FFiZrOe1Le7md3c1Tsyf7115",
     "toolKind": "read",
     "toolName": "read",
     "turnId": 1,
@@ -87,7 +87,7 @@
       "text": "<text:length=159>"
     },
     "status": "completed",
-    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "toolCallId": "call_00_ET_FFiZrOe1Le7md3c1Tsyf7115",
     "toolKind": "read",
     "toolName": "read",
     "turnId": 1,
@@ -98,7 +98,7 @@
       "text": "<text:length=159>"
     },
     "status": "completed",
-    "toolCallId": "call_00_ET_RF0H2ejjQTxr6cs9Mk1Q9160",
+    "toolCallId": "call_00_ET_FFiZrOe1Le7md3c1Tsyf7115",
     "toolKind": "read",
     "toolName": "read",
     "turnId": 1,
@@ -138,10 +138,10 @@
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 6000
+    "used": 6032
   },
   {
-    "apiDurationMs": 1218,
+    "apiDurationMs": 949,
     "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
@@ -150,21 +150,21 @@
       "apiCalls": 2,
       "byModel": [
         {
-          "cachedInputTokens": 10496,
+          "cachedInputTokens": 10624,
           "calls": 2,
-          "inputTokens": 11876,
+          "inputTokens": 11940,
           "model": "deepseek/deepseek-flash",
           "outputTokens": 67
         }
       ],
-      "cachedInputTokens": 10496,
+      "cachedInputTokens": 10624,
       "contextMax": 200000,
-      "contextUsed": 6000,
-      "genMs": 1218,
-      "inputTokens": 11876,
-      "mainGenMs": 1218,
+      "contextUsed": 6032,
+      "genMs": 949,
+      "inputTokens": 11940,
+      "mainGenMs": 949,
       "outputTokens": 67,
-      "totalTokens": 11943
+      "totalTokens": 12007
     }
   },
   {

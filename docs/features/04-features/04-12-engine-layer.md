@@ -1,5 +1,29 @@
 # 4.12 引擎层
 
+## pi `1.8.0` → `1.10.0` 对接与认证转正：RPC 四文件零差异 · 稳定新增仅系统提示 `sections.model` · 11 场景 probe 取证与同版本方差归零 · 观察期 → 转正（2026-12-14，引擎版本跃迁与认证状态更新）
+
+**背景与判据**：用户提出「/engine-upgrade pi引擎升级了做好适配」。`engine:doctor --status --engine pi` 报清单 `1.8.0`（`CERTIFIED`），本机 CLI 已升到 `pi 1.10.0`（npm 全局 `@earendil-works/pi-coding-agent@1.10.0`，minor 跃迁）。上游 `v1.8.0..v1.10.0` 的 `packages/coding-agent/src/modes/rpc/` 下 `rpc-types.ts` / `rpc-mode.ts` / `rpc-client.ts` / `jsonl.ts` **逐字节相同**；新增面集中在 codemode pending namespace、MCP exposure、模型目录 rank/label、llama.cpp thinking levels、Google AI Ultra 计划与渲染性能，未解锁 Goal / Plan / 子代理 / 后台账本 / 单条 steer 撤回。判定 **Class-A 零适配**：Pi 适配器、wire 解码器与方言层均未改。
+
+**真机取证与方差地板**：11 场景（6 个正式认证场景 + 5 个辅助探针）真机重录，`engineVersionSource=probe`。首轮两处录制口径问题被如实排除：`capability-probe` 未传 `--effort` 导致 `thinking=false` 且缺 `out:rpc:set_thinking_level`（按基线 `--effort low` 复录两轮后 `thinking=true`、帧一致）；`edit` 的 run1/run2 方差 21（模型自选 write/read/bash 序列不同）与 `resume` 的 repeat-2 首录缺 `thinking` 内容类型，均重录到方差 **0**。最终 11 场景结构方差全 0。
+
+**结构差异终审**：全部场景稳定新增仅 `sections.model` —— `message_start` / `message_end` 的 `$.message.sections.model` 与 `agent_end` 的 `$.messages[].sections.model`，对应上游 1.9.1「系统提示点名当前模型」的纯加性元数据；无字段删除、改名、类型变化或未知帧，适配器不消费该段，故未改任何解码映射。
+
+**staging expected 审阅**：`compact` **CLEAN**；其余 10 场景 `SEMANTIC_CHANGED`，差异为 `system.notice`「Pi 返回的正文与已显示内容不一致」修复提示消失（新录制正文一致、不再触发）、`text.delta` 分块与 `_chunkCount`、`requestId` / `toolCallId` 随机值、`usage` / `used` / `apiDurationMs`。`edit` 仍依次落 write/read 工具卡与 `content.diff`，`question` / `question-free-text` 的 `permission.request` / `resolved` 形态与作答链不变，`cancel` 终态仍 `cancelled`，`steer` 三条关键事件相对顺序与 `turn_id` 关联不变。
+
+**单写口晋级与转正**：首次 `--promote --write` 在落盘前被拒（`compact` / `resume` / `steer` 缺第二轮方差证据），补齐后以观察期写入 `1.10.0`（11 场景 live、6 个进正式集），旧 `1.8.0` 全量归档。转正复用同一候选：全量 11 场景 staging 在 15 分钟任务时限内未跑完（未落盘），收窄到 6 个正式场景复验 `CLEAN` 后执行 `--promote --graduate --write`，`--status` 报 **CERTIFIED**；`ENGINE_CERTIFIED_VERSIONS.pi = ['1.10.0']`、`ENGINE_PROBATION_VERSIONS` 无 pi，台账 live 条目 `certified` 且 `evidenceSha256=a3954f0b…`（独立重算一致），`1.8.0` 降 `superseded`；观察期 `1.10.0` 证据留档 `test/snapshots/_archive/pi/1.10.0/`。
+
+**归档与回滚记账**：`rollbackCompatible=false` 仅因 `1.5.2` 低于最低支持 `1.6.0`（如实记 false）；`1.6.0` / `1.7.0` / `1.8.0` / `1.10.0` 逐场景归档回放通过。`scripts/engine-scenario-coverage.json` 的 11 个 pi 行同步为 `1.10.0`。
+
+**S1b 能力面复查**：19 项 unsupported（goal / goalLiveEdit / goalState / steerCancel / swarm / swarmState / tower / towerState / subagentRoles / subagentCards / subagentCardFields / builtinAgentSwitches / builtinAgentTakeovers / nativeInject / nativeDocumentAttach / modelDocDetection / planStream / backgroundLedger / contextLostSignal）与 `steerAck` emulated 全部维持原判；`subagent.stats` 三键仍 `not-applicable`；`engine-capability-evidence --check --engine pi` 的 `contradiction` / `regressions` / `sideChannelErrors` 均为 0，无需转 `engine-onboard`。
+
+**关键文件**：`test/snapshots/pi/**`、`test/snapshots/_archive/pi/1.10.0/**`、`scripts/engine-certification-ledger.json`、`src/shared/engineCertification.ts`、`scripts/engine-scenario-coverage.json`、`test/piSnapshot.replay.test.ts`、`test/engineCertification.snapshots.test.ts`。
+
+**验证**：定向 `npx vitest run src/main/engine/pi/piWireDecoder.test.ts test/piSnapshot.replay.test.ts test/conformance/publicPipeline.pi.test.ts test/snapshot/productionComposition.smoke.test.ts -t 'pi|Pi'` **4 文件 / 26 例通过（30 例按筛选跳过）**；`test/engineCertification.snapshots.test.ts` **25/25**；`engine:compat:guard` / `engine:lifecycle:guard` / `verify:artifacts` 通过。`npm run typecheck` 被另一会话的 `src/main/engine/omp/ompTurnLifecycle.test.ts:557`（缺 `onUnderflow`）阻断，聚合 `run-gates engine-upgrade --engine pi` 被历史提交 `ff40290a` 的 G3 夹具缺口提前拦停，`scope:check` 检出的 300 个越界文件均为其它会话在途改动（未回退、未改写）——三项均非本轮 Pi 改动。按契约 417 **未跑全量**。
+
+**待用户实测**：① 设置 › 引擎 › Pi 显示 `1.10.0` 且无认证阻断徽标；② 新建 Pi 会话完成普通问答、文件编辑（write/read 工具卡与 diff）与会话恢复，确认正文、工具卡、用量与回合终态正常；③ 设置 › 诊断无新增 Pi 协议告警。
+
+> 行为口诀：**「上游只加系统提示元数据就不动适配器；慢场景也要有第二轮方差，缺证据就不许晋级」**。
+
 ## codex `0.175.0` → `0.177.4` 对接与观察期晋级：协议面零适配（Class B）· 新增可空 `clientTurnId` 不接线 · 13 场景 probe 取证 + 子代理第三遍方差归零（2026-12-14，引擎版本跃迁与认证状态收口）
 
 **背景与判据**：用户提出「/engine-upgrade codex引擎升级了做好适配」。现场 `codex-cli 0.177.4` 已装，认证清单与 live 台账停在 `0.175.0`（`CERTIFIED`）。按 engine-upgrade 走「上游协议产物对比 → `S1b` 能力面复查 → 13 场景真机录制与同版本方差 → 真实适配器回放 → staging expected 审阅 → 单写口观察期晋级」。
