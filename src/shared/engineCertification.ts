@@ -41,7 +41,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   omp: [],
   claude: ['2.1.331'],
   codex: ['0.177.4'],
-  antigravity: [],
+  antigravity: ['1.5.30'],
   // pi：T2 引擎 —— 1.6.0 在「1.5.2 → 1.6.0」跃迁里录得 11 个真机场景（probe 证据）并晋级
   // 观察期；正式台账只声明 6 个基础场景（basic-turn / cancel / edit / resume / shell / steer），
   // capability-probe / compact / question / question-free-text / skill-prompt 是辅助探针与
@@ -56,7 +56,6 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
 
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
 export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
-  antigravity: ['1.5.30'],
   opencode: ['2.4.4'],
   omp: ['19.6.0'],
 };

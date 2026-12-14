@@ -2430,7 +2430,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-14T04:35:32.638Z",
@@ -2654,6 +2654,38 @@
         "gitHead": "3a48eb3bbd8b9997481156c6204d969e863d25a8",
         "dirty": true,
         "filesSha256": "4587688d142353fd5bcd5db0720dab268a52f633130e24bb07b6c4720efbcc8d"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.30",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "b9883a5815c4c3729a476f89c4225fd6c3060bd915bdf8771cc3f04d9cc1b3ad",
+      "recordedAt": "2026-12-14T03:56:07.754Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "7812a6fb2196ba82798f73133ae9440b954f751f",
+        "dirty": true,
+        "filesSha256": "135a2658a37a10f3db73cc943643d0b9ab7d97df0c331359af1dc6d0e074e1b8"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

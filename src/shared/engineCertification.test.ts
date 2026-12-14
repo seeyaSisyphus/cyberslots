@@ -129,24 +129,30 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('antigravity：certified=[]、probation=[1.5.30] 时 range 含 1.5.30；升级闸不放行 probation', () => {
-    expect(certifiedVersionList('antigravity')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.30']);
+  it('antigravity：certified=[1.5.30] 时 range 含 1.5.30；观察期闸不再拦截已转正版本', () => {
+    expect(certifiedVersionList('antigravity')).toEqual(['1.5.30']);
+    expect(ENGINE_PROBATION_VERSIONS.antigravity ?? []).toEqual([]);
     const range = testedRange('antigravity');
     expect(range).toBeDefined();
     expect(range!.versions).toEqual(['1.5.30']);
     expect(range!.min).toBe('1.5.30');
     expect(range!.max).toBe('1.5.30');
-    // 「已测」不等于「已认证」：默认观察期开启时，probation 版本仍不得过一键升级闸。
-    expect(certificationStatusFor('antigravity', '1.5.30')).toBe('probation');
-    expect(isVersionCertified('antigravity', '1.5.30')).toBe(false);
-    // 关闭观察期是老语义（视为 certified），本改动不触碰。
+    expect(certificationStatusFor('antigravity', '1.5.30')).toBe('certified');
+    expect(isVersionCertified('antigravity', '1.5.30')).toBe(true);
+    // 已转正版本不受观察期开关影响。
     setProbationEnabledForTest(false);
     try {
       expect(isVersionCertified('antigravity', '1.5.30')).toBe(true);
     } finally {
       setProbationEnabledForTest(undefined);
     }
+  });
+
+  it('opencode：观察期版本仍不得过一键升级闸（probation 语义）', () => {
+    expect(certifiedVersionList('opencode')).toEqual([]);
+    expect(ENGINE_PROBATION_VERSIONS.opencode).toEqual(['2.4.4']);
+    expect(certificationStatusFor('opencode', '2.4.4')).toBe('probation');
+    expect(isVersionCertified('opencode', '2.4.4')).toBe(false);
   });
 
   it('只有 certified 与 probation 都 undefined 才是无体系 → undefined', () => {
@@ -247,8 +253,9 @@ describe('观察期开关与 semver 比较边界', () => {
     setProbationEnabledForTest(true);
     try {
       expect(probationVersions('claude')).toEqual([]);
-      expect(isVersionInProbation('antigravity', '1.5.30')).toBe(true);
-      expect(isVersionInProbation('antigravity', undefined)).toBe(true);
+      expect(isVersionInProbation('antigravity', '1.5.30')).toBe(false);
+      expect(isVersionInProbation('opencode', '2.4.4')).toBe(true);
+      expect(isVersionInProbation('opencode', undefined)).toBe(true);
       expect(isVersionInProbation('kimi', '2.10.0')).toBe(false);
       expect(isVersionInProbation('kimi', '2.9.0')).toBe(false);
       expect(isVersionInProbation('claude', '2.1.331')).toBe(false);
