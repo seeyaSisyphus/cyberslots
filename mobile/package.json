@@ -32,7 +32,7 @@
     "@types/node": "24.19.1",
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
-    "@vitejs/plugin-react": "5.2.0",
+    "@vitejs/plugin-react": "6.3.1",
     "autoprefixer": "^10.4.20",
     "jsdom": "29.1.1",
     "postcss": "^8.4.49",
