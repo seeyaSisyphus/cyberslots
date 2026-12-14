@@ -109,7 +109,7 @@
     "@nut-tree-fork/nut-js": "4.2.6",
     "@opencode-ai/sdk": "1.18.5",
     "@types/katex": "^0.16.8",
-    "@types/node": "24.19.1",
+    "@types/node": "26.6.12",
     "@types/qrcode": "^1.5.5",
     "@types/react": "18.3.17",
     "@types/react-dom": "18.3.5",
