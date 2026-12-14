@@ -6,9 +6,17 @@
  *     引擎把首轮当「带附加指令」，行为分叉；空白 systemPrompt 也不该写。
  *   · 附件里图片内联、非图片降级 `resource_link`；**空内容必须抛错**（空 prompt 会被引擎拒）。
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-import { buildPromptBlocks, buildSessionParams } from './antigravitySessionInput';
+import {
+  buildPromptBlocks,
+  buildSessionParams,
+  MAX_INLINE_ANTIGRAVITY_PDF_BYTES,
+  readInlinePdf,
+} from './antigravitySessionInput';
 
 describe('buildSessionParams', () => {
   it('基础参数：cwd + mcpServers 恒在；无附加目录/无 systemPrompt 时不写可选键', () => {
@@ -60,5 +68,44 @@ describe('buildPromptBlocks', () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toMatchObject({ type: 'image' });
     expect(readImage).toHaveBeenCalledWith('/tmp/a.png');
+  });
+
+  it('allowNativePdf=true 时内联 application/pdf resource；关闭或超限退回 resource_link', () => {
+    const nativeBlocks = buildPromptBlocks({
+      text: '读 PDF',
+      attachments: ['/tmp/report.pdf', '/tmp/huge.pdf'],
+      allowNativePdf: true,
+      readImage: () => undefined,
+      readPdf: (path) => (path.endsWith('report.pdf') ? { data: 'PDF_B64' } : undefined),
+    });
+    expect(nativeBlocks[1]).toMatchObject({
+      type: 'resource',
+      resource: { mimeType: 'application/pdf', blob: 'PDF_B64' },
+    });
+    expect(nativeBlocks[2]).toMatchObject({ type: 'resource_link', name: 'huge.pdf' });
+
+    const legacyBlocks = buildPromptBlocks({
+      text: '读 PDF',
+      attachments: ['/tmp/report.pdf'],
+      allowNativePdf: false,
+      readImage: () => undefined,
+      readPdf: () => ({ data: 'SHOULD_NOT_INLINE' }),
+    });
+    expect(legacyBlocks[1]).toMatchObject({ type: 'resource_link', name: 'report.pdf' });
+  });
+
+  it('readInlinePdf 按上限放行小文件并拒绝超限文件', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-pdf-input-'));
+    try {
+      const ok = join(dir, 'ok.pdf');
+      writeFileSync(ok, '%PDF-1.4\nhello', 'utf8');
+      expect(await readInlinePdf(ok, MAX_INLINE_ANTIGRAVITY_PDF_BYTES)).toEqual({
+        data: Buffer.from('%PDF-1.4\nhello', 'utf8').toString('base64'),
+      });
+      expect(await readInlinePdf(ok, 4)).toBeUndefined();
+      expect(await readInlinePdf(join(dir, 'missing.pdf'))).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

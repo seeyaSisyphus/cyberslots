@@ -1423,17 +1423,17 @@ export const ENGINE_CAPABILITIES = {
       'agy ACP 的 session/load 只能打开已有会话，不能向其中写入合成历史；跨引擎交接不能伪装成原生注入',
       '换引擎交接回落 historySeed 文本重放',
     ),
-    nativeDocumentAttach: U(
-      'agy ACP 的 promptCapabilities 只有 image/embeddedContext，没有可承诺的原生文档 part',
-      '全部文档扩展名走本地文本提取 + 注入，设置页覆盖开关不可达',
+    nativeDocumentAttach: N(
+      'test/conformance/capability.anchors.test.ts',
+      'antigravity.nativeDocumentAttach：agy >= 1.5.27 声明 .pdf 原生文档直发；旧版 CLI 未广告 audio 时返回空集',
     ),
     modelDocDetection: U(
       'agy ACP 的模型条目只有 modelId/name，没有文档模态元数据，无法自动识别',
-      '按信任原生发送的保守口径处理；文档实际走本地提取',
+      '按信任原生发送的保守口径处理（.pdf 在 agy >= 1.5.27 原生直发，设置页可按模型覆盖）；其余文档走本地提取',
     ),
-    inFlightUsage: U(
-      'agy ACP 只在 PromptResponse 给回合 token 总量，回合中途没有 token 桶帧；usage_update 只有上下文水位，不能当在途 token 账',
-      '中途检查点拿不到在途量（不实现快照方法），崩溃回合只保留已落账的结算行',
+    inFlightUsage: N(
+      'test/conformance/capability.anchors.test.ts',
+      'antigravity.inFlightUsage：usage_update._meta.antigravity.turnUsage 写入在途快照并与终账同口径',
     ),
     contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'antigravity.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'antigravity.askUserForm：ACP elicitation 逐问出 permission.request 卡'),

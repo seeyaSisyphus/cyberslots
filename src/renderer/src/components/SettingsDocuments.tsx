@@ -30,8 +30,8 @@ interface DocumentsSectionProps {
  * 依据在主进程决策链里（`engine/documentPolicy.ts` 的 `resolveNativeDocumentExtensions`）：
  * 它**遍历 `engineNativeExtensions`** —— 未声明该能力的引擎集合为空，循环体一次都不进，
  * 用户覆盖（决策链第 2 步）**永不被查询** → 对这类引擎加覆盖规则是死配置。
- * 当前声明者只有 kimi（5 种扩展名）与 opencode（仅 .pdf）；codex / omp / claude / dsh
- * 都未声明（codex 源码里也明写「原生文档 part（nativeDocumentExtensions 未声明）」）。
+ * 当前声明者为 kimi（5 种扩展名）、opencode（仅 .pdf）与 antigravity（仅 .pdf，agy >= 1.5.27）；
+ * codex / omp / claude / dsh / pi 都未声明（codex 源码里也明写「原生文档 part（nativeDocumentExtensions 未声明）」）。
  *
  * ⚠ 新引擎接入时若给适配器加了 `nativeDocumentExtensions`，**必须同时**把它的 id 加到这里，
  * 否则用户无法为该引擎新建覆盖规则（门禁的 `registry.docOverrideEngines` 面盯这条）。
@@ -40,7 +40,7 @@ interface DocumentsSectionProps {
  * （RPC 的 `prompt` 只有文本与图片 part，无原生文档 part —— 见 `@shared/engineCapabilities`
  * 里 omp 的原生文档扩展行）—— 文档一律本地提取后注入，加覆盖规则是死配置。
  */
-const OVERRIDE_ENGINES: EngineId[] = ['kimi', 'opencode'];
+const OVERRIDE_ENGINES: EngineId[] = ['kimi', 'opencode', 'antigravity'];
 
 const SELECT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none';
 const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';

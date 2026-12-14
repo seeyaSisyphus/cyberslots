@@ -78,4 +78,49 @@ describe('antigravity dialect catalogs and wire classification', () => {
     expect(snap.frames.agent_message_chunk?.classification).toBe('handled');
     expect(snap.frames.future_update?.classification).toBe('unknown');
   });
+
+  it('extracts _meta.antigravity.turnUsage breakdown on usage_update without altering canonical wire shape', () => {
+    const census = new DialectCensusTracker('antigravity');
+    const frame = {
+      sessionId: 's1',
+      update: {
+        sessionUpdate: 'usage_update',
+        used: 16219,
+        size: 1048576,
+        _meta: {
+          antigravity: {
+            turnUsage: {
+              inputTokens: 18194,
+              outputTokens: 407,
+              cachedReadTokens: 13740,
+              cachedWriteTokens: 0,
+              thoughtTokens: 287,
+              totalTokens: 32341,
+            },
+          },
+        },
+      },
+    };
+    const outcome = decodeAntigravityInboundUpdate(frame, census);
+    expect(outcome.decoded).toEqual({
+      kind: 'usage_update',
+      usage: {
+        used: 16219,
+        size: 1048576,
+        turnUsage: {
+          inputTokens: 31934,
+          cachedInputTokens: 13740,
+          outputTokens: 407,
+        },
+      },
+    });
+
+    const wireDecoded = decodeAntigravityWireResult(
+      { method: 'session/update', params: frame },
+      { turnId: 1 },
+    );
+    expect(wireDecoded.intents).toEqual([
+      { kind: 'usage.update', used: 16219, size: 1048576 },
+    ]);
+  });
 });

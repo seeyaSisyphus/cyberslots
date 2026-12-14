@@ -11,6 +11,7 @@ import { log } from '../../log/logger';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import type { AcpSessionCore } from '../acp/acpSessionCore';
 import { acpConfigValues as configValues } from '../acp/acpWire';
+import { estimateApiCalls, feedUsage, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
 import type { DialectCensusTracker, TurnLifecycleKernel, WireDecodeResult } from '../ir';
@@ -165,6 +166,8 @@ export interface AntigravityTurnFlowHost {
   armSelfResumedQuiet(initialDelayMs?: number): void;
   onAcpFrameForMonitor(): void;
   markTurnVisibleOutput(): void;
+  applyInFlightUsageUpdate(turnUsage: UsageBreakdown): void;
+  syncUsageContext(): void;
   applyTurnSummaryUsage(summary: { contextUsed?: number; usage?: UsageInfo }): void;
   settleSpontaneousTurnStop(
     tail: string,
@@ -184,6 +187,73 @@ export interface AntigravityTurnFlowHost {
   emitUsageUpdate(): void;
   markCommandsReady(): void;
   finishTurn(stopReason: string): void;
+}
+
+export function syncAntigravityUsageContext(
+  core: AcpSessionCore<PendingPermission, SessionConfigOption>,
+): void {
+  core.turnUsage.setContext({
+    used: core.contextUsed || undefined,
+    max: core.contextSize || undefined,
+  });
+}
+
+export function applyAntigravityInFlightUsage(input: {
+  core: AcpSessionCore<PendingPermission, SessionConfigOption>;
+  turnActive: boolean;
+  turnUsage: UsageBreakdown;
+  toolCallCount: number;
+  model: string;
+}): void {
+  if (!input.turnActive) return;
+  input.core.turnUsage.clearInFlight();
+  input.core.turnUsage.addInFlight(input.turnUsage, {
+    calls: estimateApiCalls(input.toolCallCount),
+    model: input.model || undefined,
+  });
+  syncAntigravityUsageContext(input.core);
+}
+
+export function applyAntigravitySummaryUsage(input: {
+  core: AcpSessionCore<PendingPermission, SessionConfigOption>;
+  model: string;
+  turnUsageUpdateSeen: boolean;
+  summary: { contextUsed?: number; usage?: UsageInfo };
+}): void {
+  if (!input.turnUsageUpdateSeen && input.summary.contextUsed !== undefined) {
+    input.core.contextUsed = input.summary.contextUsed;
+  }
+  if (!input.summary.usage) return;
+  input.core.turnUsage.clearInFlight();
+  feedUsage(input.core.turnUsage, input.summary.usage, {
+    model: input.model || undefined,
+    timing:
+      input.summary.usage.genMs && input.summary.usage.genMs > 0
+        ? { genMs: input.summary.usage.genMs }
+        : { untimed: 'engine-no-signal' },
+  });
+}
+
+/** 崩溃/取消时 PromptResponse 未抵达：把途中收到的 `_meta.antigravity.turnUsage` 落入 settled 账本。 */
+export function promoteAntigravityInFlightUsage(
+  core: AcpSessionCore<PendingPermission, SessionConfigOption>,
+  model: string,
+): void {
+  if (core.turnUsage.peek()) return;
+  const inFlight = core.turnUsage.peekInFlight();
+  if (!inFlight) return;
+  const promoted = usageFromBreakdown(inFlight.total, {
+    apiCalls: inFlight.calls,
+    apiCallsEstimated: true,
+    contextUsed: core.contextUsed || undefined,
+    contextMax: core.contextSize || undefined,
+  });
+  applyAntigravitySummaryUsage({
+    core,
+    model,
+    turnUsageUpdateSeen: true,
+    summary: { usage: promoted },
+  });
 }
 
 export async function resolveAntigravityTurnDecision(
@@ -400,6 +470,8 @@ export function dispatchAntigravitySessionUpdate(
     onUsage: (usage) => {
       if (host.turnActive && usage.used > 0) host.markTurnUsageUpdateSeen();
       host.core.applyUsageUpdate(usage);
+      host.syncUsageContext();
+      if (usage.turnUsage) host.applyInFlightUsageUpdate(usage.turnUsage);
       host.emitUsageUpdate();
     },
     onSessionInfo: (title) => host.kernel.applyIntent({ kind: 'session.meta', patch: { title } }),

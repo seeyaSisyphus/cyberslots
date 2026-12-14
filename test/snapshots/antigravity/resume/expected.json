@@ -6,8 +6,8 @@
     "modes.update",
     "usage.update",
     "turn.started",
-    "commands.update",
     "session.meta",
+    "commands.update",
     "thinking.delta",
     "text.delta",
     "turn.ended"
@@ -105,95 +105,95 @@
       "type": "session.status"
     },
     {
-      "available": [
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator",
-        "gemini-pro-orchestrator-argon",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5"
-      ],
-      "current": "gemini-4-hydrogen",
-      "type": "models.update"
-    },
-    {
-      "available": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ],
-      "current": "high",
-      "model": "gemini-4-hydrogen",
-      "type": "thinking.update"
-    },
-    {
-      "available": [
-        "default",
-        "auto",
-        "yolo"
-      ],
-      "current": "default",
-      "planMode": false,
-      "type": "modes.update"
-    },
-    {
-      "available": [
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator",
-        "gemini-pro-orchestrator-argon",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5"
-      ],
-      "current": "gemini-4-hydrogen",
-      "type": "models.update"
-    },
-    {
-      "available": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ],
-      "current": "high",
-      "model": "gemini-4-hydrogen",
-      "type": "thinking.update"
-    },
-    {
-      "available": [
-        "default",
-        "auto",
-        "yolo"
-      ],
-      "current": "default",
-      "planMode": false,
-      "type": "modes.update"
-    },
-    {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
       "patch": {
-        "title": "<text:length=33>"
+        "title": "<text:length=30>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=262><text:length=323>",
+      "available": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5"
+      ],
+      "current": "gemini-4-hydrogen",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "current": "high",
+      "model": "gemini-4-hydrogen",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "available": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5"
+      ],
+      "current": "gemini-4-hydrogen",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "current": "high",
+      "model": "gemini-4-hydrogen",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
+      "text": "<text:length=235><text:length=273>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -205,12 +205,12 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 17072
+      "used": 16909
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 17072
+      "used": 16909
     },
     {
       "backgroundPending": false,
@@ -223,18 +223,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 13707,
+            "cachedInputTokens": 13735,
             "calls": 1,
-            "inputTokens": 16053,
-            "outputTokens": 1019
+            "inputTokens": 16072,
+            "outputTokens": 837
           }
         ],
-        "cachedInputTokens": 13707,
+        "cachedInputTokens": 13735,
         "contextMax": 1048576,
-        "contextUsed": 17072,
-        "inputTokens": 16053,
-        "outputTokens": 1019,
-        "totalTokens": 17072
+        "contextUsed": 16909,
+        "inputTokens": 16072,
+        "outputTokens": 837,
+        "totalTokens": 16909
       }
     },
     {
@@ -246,7 +246,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=262><text:length=323>",
+      "text": "<text:length=235><text:length=273>",
       "turnId": 1
     },
     {
@@ -268,18 +268,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 13707,
+            "cachedInputTokens": 13735,
             "calls": 1,
-            "inputTokens": 16053,
-            "outputTokens": 1019
+            "inputTokens": 16072,
+            "outputTokens": 837
           }
         ],
-        "cachedInputTokens": 13707,
+        "cachedInputTokens": 13735,
         "contextMax": 1048576,
-        "contextUsed": 17072,
-        "inputTokens": 16053,
-        "outputTokens": 1019,
-        "totalTokens": 17072
+        "contextUsed": 16909,
+        "inputTokens": 16072,
+        "outputTokens": 837,
+        "totalTokens": 16909
       }
     }
   ],
@@ -287,7 +287,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=262><text:length=323>",
+      "text": "<text:length=235><text:length=273>",
       "turnId": 1
     },
     {

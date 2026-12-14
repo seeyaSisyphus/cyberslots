@@ -61,6 +61,9 @@ describe('antigravityProtocol', () => {
         },
         tier: true,
         systemPromptAppend: true,
+        mcpHttp: false,
+        autoReview: false,
+        turnUsage: false,
       },
     });
     expect(parsed.authMethods.map((method) => method.id)).toEqual([
@@ -69,6 +72,32 @@ describe('antigravityProtocol', () => {
       'gemini-api-key',
       'agent-platform',
     ]);
+  });
+
+  it('agy >= 1.5.25~1.5.30 initialize 识别 mcpCapabilities.http / autoReview / turnUsage', () => {
+    const parsed = parseAntigravityInitialize({
+      ...realInitialize,
+      agentCapabilities: {
+        ...realInitialize.agentCapabilities,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        mcpCapabilities: { http: true },
+        _meta: {
+          antigravity: {
+            tier: true,
+            systemPrompt: { append: true },
+            autoReview: true,
+            turnUsage: true,
+          },
+        },
+      },
+      agentInfo: { name: 'Antigravity ACP Server', version: '1.5.30' },
+    });
+    expect(parsed.capabilities).toMatchObject({
+      prompt: { image: true, audio: true, embeddedContext: true },
+      mcpHttp: true,
+      autoReview: true,
+      turnUsage: true,
+    });
   });
 
   it('agy >= 1.5.22 initialize 广告 sessionCapabilities.fork 时识别 native fork', () => {

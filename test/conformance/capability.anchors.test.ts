@@ -13,6 +13,9 @@
  * 改标题必须同步改 descriptor（否则 `NATIVE_ANCHOR_MISSING` 红）。
  */
 
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
@@ -2363,6 +2366,93 @@ describe('锚点 · antigravity（ACP）', () => {
     await h.adapter.prompt('hi');
     expect(of(h.events, 'steer.confirmed')).toEqual([]);
     expect(of(h.events, 'steer.cancelled')).toEqual([]);
+  });
+
+  it('antigravity.nativeDocumentAttach：agy >= 1.5.27 声明 .pdf 原生文档直发；旧版 CLI 未广告 audio 时返回空集', async () => {
+    const modern = agy({
+      promptAudio: true,
+      agentVersion: '1.5.30',
+      adapter: { probeVersion: () => '1.5.30' },
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    await modern.adapter.start();
+    expect(modern.adapter.nativeDocumentExtensions).toEqual(new Set(['.pdf']));
+
+    const pdfPath = join(modern.dir, 'sample.pdf');
+    writeFileSync(pdfPath, '%PDF-1.4\nhello', 'utf8');
+    await modern.adapter.prompt('看这份 PDF', [pdfPath]);
+
+    const promptReq = modern.requests().find((message) => message.method === 'session/prompt');
+    const blocks = (promptReq?.params as { prompt?: Array<Record<string, unknown>> } | undefined)?.prompt ?? [];
+    expect(blocks.some((b) => b.type === 'resource' && (b.resource as Record<string, unknown> | undefined)?.mimeType === 'application/pdf')).toBe(true);
+
+    const legacy = agy({
+      promptAudio: false,
+      agentVersion: '1.5.23',
+      adapter: { probeVersion: () => '1.5.23' },
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    await legacy.adapter.start();
+    expect(legacy.adapter.nativeDocumentExtensions).toEqual(new Set());
+  });
+
+  it('antigravity.inFlightUsage：usage_update._meta.antigravity.turnUsage 写入在途快照并与终账同口径', async () => {
+    const h = agy({
+      promptHandler: `
+        update({
+          sessionUpdate: 'usage_update',
+          used: 1200,
+          size: 1000000,
+          _meta: {
+            antigravity: {
+              turnUsage: {
+                inputTokens: 1000,
+                outputTokens: 80,
+                cachedReadTokens: 200,
+                cachedWriteTokens: 0,
+                thoughtTokens: 30,
+                totalTokens: 1280,
+              },
+            },
+          },
+        });
+        setTimeout(() => result(message.id, {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 1000,
+            outputTokens: 80,
+            cachedReadTokens: 200,
+            cachedWriteTokens: 0,
+            thoughtTokens: 30,
+            totalTokens: 1280,
+          },
+        }), 35);
+      `,
+    });
+    await h.adapter.start();
+    expect(h.adapter.snapshotInFlightUsage()).toBeNull();
+    const turn = h.adapter.prompt('hi');
+    let midSnap: ReturnType<typeof h.adapter.snapshotInFlightUsage> = null;
+    await waitFor(() => {
+      midSnap = h.adapter.snapshotInFlightUsage();
+      return midSnap !== null && midSnap.inputTokens > 0;
+    });
+    expect(midSnap).toMatchObject({
+      inputTokens: 1200,
+      cachedInputTokens: 200,
+      outputTokens: 80,
+      contextUsed: 1200,
+      apiCalls: 1,
+    });
+    expect(of(h.events, 'usage.update').at(-1)).toMatchObject({ used: 1200, size: 1000000 });
+    await turn;
+    expect(h.adapter.snapshotInFlightUsage()).toBeNull();
+    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({
+      inputTokens: 1200,
+      cachedInputTokens: 200,
+      outputTokens: 80,
+      totalTokens: 1280,
+    });
   });
 });
 

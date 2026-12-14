@@ -1632,7 +1632,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-03T08:24:57.709Z",
@@ -1647,6 +1647,55 @@
           "waivedParityFaces": 9,
           "unrecordableScenarios": 1,
           "total": 33
+        }
+      }
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.30",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "b9883a5815c4c3729a476f89c4225fd6c3060bd915bdf8771cc3f04d9cc1b3ad",
+      "recordedAt": "2026-12-14T03:56:07.754Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Reviewed all 12 scenarios (basic-turn, edit, question, question-multi, cancel, approval, shell, shell-error, subagent, plan, resume, background) for agy 1.5.23 to 1.5.30: only additive ACP fields with 0 deletions/type-changes (in:proc:? adds $.result.agentCapabilities.mcpCapabilities.http, $.result.agentCapabilities.mcp_capabilities.http, $.result.agentCapabilities._meta.antigravity.autoReview, $.result.agentCapabilities._meta.antigravity.turnUsage; in:proc:session/update adds $.params.update.messageId and $.params.update._meta.antigravity.turnUsage.*); antigravityProtocol and dialect/AntigravityAdapter updated cleanly. (basic-turn:16, edit:16, question:16, question-multi:16, cancel:16, approval:16, shell:16, shell-error:16, subagent:16, plan:16, resume:16, background:16)",
+        "accepted-review: Reviewed staging expected.json diffs across all 12 scenarios (approval, background, basic-turn, cancel, edit, plan, question, question-multi, resume, shell, shell-error, subagent): all differences are initialization notification ordering shifts (commands.update, usage.update, models.update, thinking.update, session.meta) plus live token used counts and messages/remoteMessages chunk length variance, with repeat-2 zero variance and 12/12 drive=ok."
+      ],
+      "revision": {
+        "gitHead": "064e4dafa94e7595b5fb125e3ad4e623c6bc9789",
+        "dirty": true,
+        "filesSha256": "c08ca6fb026c9dbee27cca5c970d353250044b17c70313dc9849598a8fbffa10"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-14T04:35:32.638Z",
+        "reason": "S1b-Delta and S1b-Reality audited for agy 1.5.23 to 1.5.30: nativeDocumentAttach (.pdf) and inFlightUsage (turnUsage) onboarded as native; subagent.stats unproven=3 and remaining unsupported faces unchanged.",
+        "triggerLevel": "none",
+        "counts": {
+          "totalMembers": 3,
+          "proven": 0,
+          "unproven": 3,
+          "deferred": 0,
+          "unobserved": 0,
+          "notApplicable": 0,
+          "contradiction": 0
         }
       }
     },

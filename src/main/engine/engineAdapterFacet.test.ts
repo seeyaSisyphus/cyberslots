@@ -141,7 +141,15 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
       {
         file: 'src/main/engine/antigravity/AntigravityAdapter.ts',
         cls: 'AntigravityAdapter',
-        expectedFacets: ['Forkable', 'CommandCatalogAware', 'ContextWindowAware', 'PromptPreparable', 'DialectCensusAware'],
+        expectedFacets: [
+          'Forkable',
+          'CommandCatalogAware',
+          'ContextWindowAware',
+          'PromptPreparable',
+          'DialectCensusAware',
+          'TelemetryReadable',
+          'DocumentCapable',
+        ],
       },
       {
         file: 'src/main/engine/claude/ClaudeAdapter.ts',

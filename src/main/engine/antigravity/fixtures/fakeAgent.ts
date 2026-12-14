@@ -73,6 +73,10 @@ export interface FakeAgentBehavior {
   fork?: false | { forkedSessionId?: string; error?: string };
   /** 模拟 agy 1.5.8 在模型或思考档变化后推送上下文水位与可选费用。 */
   usageOnConfigChange?: { used: number; size: number; cost?: { amount: number; currency: string } };
+  /** 覆盖 initialize 的 promptCapabilities.audio（agy 1.5.27+ 为 true，开启 PDF/audio 能力）。 */
+  promptAudio?: boolean;
+  /** 覆盖 initialize.agentInfo.version（默认 `1.5.3`）。 */
+  agentVersion?: string;
 }
 
 /** 生成 fake ACP agent 的脚本文本（每个请求追加到 `logPath` 供测试核对 wire 面）。 */
@@ -86,19 +90,26 @@ export function fakeAgentSource(logPath: string, behavior: FakeAgentBehavior): s
     },
     configOptions: behavior.omitMode ? configOptions.filter((option) => option.id !== 'mode') : configOptions,
   };
-  const initPayload =
-    behavior.fork === false
-      ? initialize
-      : {
-          ...initialize,
-          agentCapabilities: {
-            ...initialize.agentCapabilities,
+  const baseInit = {
+    ...initialize,
+    ...(behavior.agentVersion ? { agentInfo: { ...initialize.agentInfo, version: behavior.agentVersion } } : {}),
+    agentCapabilities: {
+      ...initialize.agentCapabilities,
+      promptCapabilities: {
+        ...initialize.agentCapabilities.promptCapabilities,
+        ...(behavior.promptAudio === undefined ? {} : { audio: behavior.promptAudio }),
+      },
+      ...(behavior.fork === false
+        ? {}
+        : {
             sessionCapabilities: {
               ...initialize.agentCapabilities.sessionCapabilities,
               fork: {},
             },
-          },
-        };
+          }),
+    },
+  };
+  const initPayload = baseInit;
   const forkConfig = behavior.fork && typeof behavior.fork === 'object' ? behavior.fork : {};
   const forkedSessionId = forkConfig.forkedSessionId ?? 'session-forked';
   return `

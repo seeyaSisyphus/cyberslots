@@ -31,6 +31,9 @@ export interface AntigravityInitializeInfo {
     };
     tier: boolean;
     systemPromptAppend: boolean;
+    mcpHttp: boolean;
+    autoReview: boolean;
+    turnUsage: boolean;
   };
 }
 
@@ -103,6 +106,12 @@ export function parseAntigravityInitialize(raw: InitializeResponse | unknown): A
     'session_capabilities',
     'initialize.agentCapabilities',
   );
+  const mcp = firstRecord(
+    capabilities,
+    'mcpCapabilities',
+    'mcp_capabilities',
+    'initialize.agentCapabilities',
+  );
   const meta = optionalRecord(capabilities._meta, 'initialize.agentCapabilities._meta');
   const antigravity = optionalRecord(meta.antigravity, 'initialize.agentCapabilities._meta.antigravity');
   const systemPrompt = optionalRecord(
@@ -156,6 +165,19 @@ export function parseAntigravityInitialize(raw: InitializeResponse | unknown): A
         systemPrompt.append,
         'initialize.agentCapabilities._meta.antigravity.systemPrompt.append',
       ),
+      mcpHttp: booleanValue(mcp.http, 'initialize.agentCapabilities.mcpCapabilities.http'),
+      autoReview: agyRecord(antigravity.autoReview)
+        ? true
+        : booleanValue(
+            antigravity.autoReview,
+            'initialize.agentCapabilities._meta.antigravity.autoReview',
+          ),
+      turnUsage: agyRecord(antigravity.turnUsage)
+        ? true
+        : booleanValue(
+            antigravity.turnUsage,
+            'initialize.agentCapabilities._meta.antigravity.turnUsage',
+          ),
     },
   };
 }

@@ -47,9 +47,12 @@ import type {
   CommandCatalogAware,
   ContextWindowAware,
   DialectCensusAware,
+  DocumentCapable,
   EngineAdapter,
   Forkable,
+  InFlightUsageSnapshot,
   PromptPreparable,
+  TelemetryReadable,
 } from '../EngineAdapter';
 import {
   DialectCensusTracker,
@@ -68,7 +71,7 @@ import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
 import { SettledTools, type buildToolContent } from '../toolCard';
-import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
+import { TurnUsageAccumulator, type UsageBreakdown } from '../turnUsage';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import {
   createAntigravityAcpProcess,
@@ -142,7 +145,14 @@ import { buildPromptTurnUsage } from './antigravityPromptUsage';
 import { SelfResumedQuiet } from './antigravitySelfResumedQuiet';
 import { AntigravityTurnSuppression, type AntigravitySuppressionTiming } from './antigravityTurnSuppression';
 import { resolveSessionState } from './antigravitySessionState';
-import { buildPromptBlocks, buildSessionParams, type AntigravitySessionParams } from './antigravitySessionInput';
+import {
+  buildPromptBlocks,
+  buildSessionParams,
+  hasAntigravityNativePdfAttachment,
+  preloadAntigravityNativePdfs,
+  reconcileAntigravityNativePdfDocs,
+  type AntigravitySessionParams,
+} from './antigravitySessionInput';
 import { subagentViewOf } from './antigravityToolViews';
 import {
   decodeAntigravityModelsFrame,
@@ -182,10 +192,14 @@ import {
   type PendingPermission,
 } from './antigravityAdapterInteractions';
 import {
+  applyAntigravityInFlightUsage,
+  applyAntigravitySummaryUsage,
   classifyAntigravityStartFailure,
   dispatchAntigravitySessionUpdate,
   finishAntigravityTranscriptTurn,
+  promoteAntigravityInFlightUsage,
   resolveAntigravityTurnDecision,
+  syncAntigravityUsageContext,
   type AntigravityTurnFlowHost,
 } from './antigravityAdapterTurnFlow';
 
@@ -245,15 +259,26 @@ export interface AntigravityAdapterOptions {
 export { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE };
 
 export class AntigravityAdapter
-  implements EngineAdapter, Forkable, CommandCatalogAware, ContextWindowAware, PromptPreparable, DialectCensusAware
+  implements
+    EngineAdapter,
+    Forkable,
+    CommandCatalogAware,
+    ContextWindowAware,
+    PromptPreparable,
+    DialectCensusAware,
+    TelemetryReadable,
+    DocumentCapable
 {
   readonly commandsReady: Promise<void>;
   readonly dialectCensus = new DialectCensusTracker('antigravity');
+  private readonly nativeDocsSet = new Set<string>(['.pdf']);
+  readonly nativeDocumentExtensions: ReadonlySet<string> = this.nativeDocsSet;
   private process: AntigravityAcpProcess | undefined;
   private sessionId: string;
   private started = false;
   private disposed = false;
   private initializeSystemPrompt = false;
+  private nativeAudioPrompt = false;
   private initializeAgentVersion: string | undefined;
   private detectedCliVersion: string | undefined;
   private nativeResumeSessions = false;
@@ -755,6 +780,8 @@ export class AntigravityAdapter
       markTurnVisibleOutput: () => {
         this.turnHasVisibleOutput = true;
       },
+      applyInFlightUsageUpdate: (turnUsage) => this.applyInFlightUsageUpdate(turnUsage),
+      syncUsageContext: () => this.syncUsageContext(),
       applyTurnSummaryUsage: (summary) => this.applyTurnSummaryUsage(summary),
       settleSpontaneousTurnStop: (tail, opts) => this.settleSpontaneousTurnStop(tail, opts),
       onTurnFinishedFromTranscript: () => this.subagents.onTurnFinished(true),
@@ -836,6 +863,11 @@ export class AntigravityAdapter
     }
     const version = (this.opts.probeVersion ?? probeAntigravityVersion)(this.opts.cliPath);
     this.detectedCliVersion = version;
+    reconcileAntigravityNativePdfDocs(this.nativeDocsSet, {
+      started: this.started,
+      nativeAudioPrompt: this.nativeAudioPrompt,
+      cliVersion: version,
+    });
     if (!antigravityVersionAtLeast(version, ANTIGRAVITY_ACP_VERIFIED_VERSION)) {
       const message = L(
         `Antigravity CLI 版本过低（${version ?? '未知'}），本适配器要求 >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}；请运行 agy update`,
@@ -928,9 +960,15 @@ export class AntigravityAdapter
     const capabilities = parsed.capabilities;
     this.initializeAgentVersion = parsed.agentVersion;
     this.initializeSystemPrompt = capabilities.systemPromptAppend;
+    this.nativeAudioPrompt = capabilities.prompt.audio;
     this.nativeResumeSessions = capabilities.sessions.resume;
     this.nativeCloseSessions = capabilities.sessions.close;
     this.nativeForkSessions = capabilities.sessions.fork;
+    reconcileAntigravityNativePdfDocs(this.nativeDocsSet, {
+      started: true,
+      nativeAudioPrompt: this.nativeAudioPrompt,
+      cliVersion: this.detectedCliVersion,
+    });
   }
 
   private suppressPostCancel(): void {
@@ -1245,12 +1283,16 @@ export class AntigravityAdapter
     const needSync = !needRespawn && this.shouldSyncSessionBeforePrompt();
     const needEffort = Boolean(effort && (!hadPreparedHold || effort !== this.preparedEffortApplied));
     const cancelGen = this.suppression.cancelGeneration;
+    let preloadedPdfs: ReadonlyMap<string, { data: string }> | undefined;
     try {
       if (needRespawn || needSync || needEffort || Boolean(this.droppedModelExpected)) {
         await this.prepareSessionBeforePrompt(effort, hadPreparedHold);
       }
       if (this.suppression.replay > 0) {
         await this.suppression.waitForReplaySettled();
+      }
+      if (hasAntigravityNativePdfAttachment(attachments, this.nativeDocsSet)) {
+        preloadedPdfs = await preloadAntigravityNativePdfs(attachments!);
       }
     } catch (error) {
       this.releaseAllPreparedPromptTokens();
@@ -1264,7 +1306,7 @@ export class AntigravityAdapter
     this.subagents.detachUnbound();
     this.transcriptWatcher.stop();
     this.releaseAllPreparedPromptTokens(false);
-    const blocks = this.promptBlocks(text, attachments);
+    const blocks = this.promptBlocks(text, attachments, preloadedPdfs);
     this.suppression.clearPostCancel();
     this.suppression.setIdleSuppressed(false);
     this.startTurn();
@@ -1274,9 +1316,15 @@ export class AntigravityAdapter
     await this.awaitTurn(response);
   }
 
-  private promptBlocks(text: string, attachments?: string[]): ContentBlock[] {
+  private promptBlocks(
+    text: string,
+    attachments?: string[],
+    preloadedPdfs?: ReadonlyMap<string, { data: string }>,
+  ): ContentBlock[] {
     return buildPromptBlocks({
       text,
+      allowNativePdf: this.nativeDocsSet.has('.pdf'),
+      ...(preloadedPdfs === undefined ? {} : { preloadedPdfs }),
       ...(attachments === undefined ? {} : { attachments }),
     });
   }
@@ -1483,8 +1531,16 @@ export class AntigravityAdapter
 
   setContextWindow(size: number): void {
     if (this.core.setContextWindow(size)) {
+      this.syncUsageContext();
       this.emitUsageUpdate();
     }
+  }
+
+  /** 在途回合用量快照（`_meta.antigravity.turnUsage` 推入 `inFlight` 槽，口径与 PromptResponse 一致）。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    if (!this.turnActive) return null;
+    this.syncUsageContext();
+    return this.core.turnUsage.snapshot();
   }
 
   hydrateSubagents(messages: readonly UnifiedMessage[]): void {
@@ -1629,16 +1685,27 @@ export class AntigravityAdapter
     this.armSelfResumedQuiet();
   }
 
+  private syncUsageContext(): void {
+    syncAntigravityUsageContext(this.core);
+  }
+
+  private applyInFlightUsageUpdate(turnUsage: UsageBreakdown): void {
+    applyAntigravityInFlightUsage({
+      core: this.core,
+      turnActive: this.turnActive,
+      turnUsage,
+      toolCallCount: this.turnToolCallIds.size,
+      model: this.model,
+    });
+  }
+
   private applyTurnSummaryUsage(summary: { contextUsed?: number; usage?: UsageInfo }): void {
-    if (!this.turnUsageUpdateSeen && summary.contextUsed !== undefined) {
-      this.core.contextUsed = summary.contextUsed;
-    }
-    if (summary.usage) {
-      feedUsage(this.core.turnUsage, summary.usage, {
-        model: this.model || undefined,
-        timing: summary.usage.genMs && summary.usage.genMs > 0 ? { genMs: summary.usage.genMs } : { untimed: 'engine-no-signal' },
-      });
-    }
+    applyAntigravitySummaryUsage({
+      core: this.core,
+      model: this.model,
+      turnUsageUpdateSeen: this.turnUsageUpdateSeen,
+      summary,
+    });
   }
 
   private settleSpontaneousTurnStop(
@@ -1721,6 +1788,8 @@ export class AntigravityAdapter
     if (stopReason !== 'cancelled' && projected) {
       this.applyTurnSummaryUsage(projected);
     }
+    // 崩溃/取消时 PromptResponse 可能未抵达：若途中已收到 _meta.antigravity.turnUsage，把最新在途快照落成终账。
+    promoteAntigravityInFlightUsage(this.core, this.model);
     if (stopReason === 'error' && this.turnError?.quotaExhausted === true) {
       this.settleBackgroundWork('failed', this.turnError.message);
     }

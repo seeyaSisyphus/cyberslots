@@ -202,7 +202,7 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15866
+      "used": 15848
     },
     {
       "command": "<text:length=21>",
@@ -261,26 +261,26 @@
       "command": "<text:length=21>",
       "exitCode": 0,
       "status": "completed",
-      "text": "<text:length=141>",
+      "text": "<text:length=63>",
       "toolKind": "execute",
       "toolName": "<text:length=21>",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=71><text:length=44>",
+      "text": "<text:length=58><text:length=47>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16020
+      "used": 15943
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16020
+      "used": 15943
     },
     {
       "backgroundPending": false,
@@ -293,18 +293,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 13724,
+            "cachedInputTokens": 13731,
             "calls": 2,
-            "inputTokens": 31738,
-            "outputTokens": 148
+            "inputTokens": 31667,
+            "outputTokens": 124
           }
         ],
-        "cachedInputTokens": 13724,
+        "cachedInputTokens": 13731,
         "contextMax": 1048576,
-        "contextUsed": 16020,
-        "inputTokens": 31738,
-        "outputTokens": 148,
-        "totalTokens": 31886
+        "contextUsed": 15943,
+        "inputTokens": 31667,
+        "outputTokens": 124,
+        "totalTokens": 31791
       }
     },
     {
@@ -318,7 +318,7 @@
       "exitCode": 0,
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=141>",
+      "text": "<text:length=63>",
       "toolKind": "execute",
       "toolName": "<text:length=21>",
       "turnId": 1
@@ -335,7 +335,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=71><text:length=44>",
+      "text": "<text:length=58><text:length=47>",
       "turnId": 1
     },
     {
@@ -351,25 +351,25 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 13724,
+            "cachedInputTokens": 13731,
             "calls": 2,
-            "inputTokens": 31738,
-            "outputTokens": 148
+            "inputTokens": 31667,
+            "outputTokens": 124
           }
         ],
-        "cachedInputTokens": 13724,
+        "cachedInputTokens": 13731,
         "contextMax": 1048576,
-        "contextUsed": 16020,
-        "inputTokens": 31738,
-        "outputTokens": 148,
-        "totalTokens": 31886
+        "contextUsed": 15943,
+        "inputTokens": 31667,
+        "outputTokens": 124,
+        "totalTokens": 31791
       }
     }
   ],
   "remoteMessages": [
     {
       "command": "<text:length=21>",
-      "detail": "<text:length=141>",
+      "detail": "<text:length=63>",
       "exitCode": 0,
       "kind": "tool_call",
       "status": "completed",
@@ -389,7 +389,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=71><text:length=44>",
+      "text": "<text:length=58><text:length=47>",
       "turnId": 1
     },
     {

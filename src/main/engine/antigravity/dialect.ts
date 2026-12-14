@@ -1,7 +1,9 @@
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 import type { PlanEntry, SlashCommandInfo } from '@shared/types';
 import { acpSessionUpdateKind, dispatchAcpSessionUpdate } from '../acp/acpSession';
-import { acpStr, isAcpRecord, sessionUpdateOf } from '../acp/acpWire';
+import { acpCumulativeBreakdown, acpStr, isAcpRecord, sessionUpdateOf } from '../acp/acpWire';
+import type { UsageBreakdown } from '../turnUsage';
+import { extractAntigravityTurnUsageRaw } from './dialect/wireParse';
 import {
   classifyInboundFrame,
   decodeResult,
@@ -84,7 +86,10 @@ export type AntigravityDecodedSessionUpdate =
   | { readonly kind: 'available_commands_update'; readonly commands: SlashCommandInfo[] }
   | { readonly kind: 'current_mode_update' }
   | { readonly kind: 'config_option_update'; readonly rawConfigOptions: unknown }
-  | { readonly kind: 'usage_update'; readonly usage?: { used: number; size: number; costUsd?: number } }
+  | {
+      readonly kind: 'usage_update';
+      readonly usage?: { used: number; size: number; costUsd?: number; turnUsage?: UsageBreakdown };
+    }
   | { readonly kind: 'session_info_update'; readonly title?: string }
   | { readonly kind: 'ignored'; readonly updateKind: string; readonly reason: string }
   | { readonly kind: 'unknown'; readonly updateKind?: string }
@@ -177,7 +182,9 @@ export function decodeAntigravityInboundUpdate(
       decoded = { kind: 'config_option_update', rawConfigOptions };
     },
     onUsage: (usage) => {
-      decoded = { kind: 'usage_update', usage };
+      const rawTurnUsage = updateKind === 'usage_update' ? extractAntigravityTurnUsageRaw(update) : undefined;
+      const turnUsage = rawTurnUsage ? acpCumulativeBreakdown({ usage: rawTurnUsage }) : undefined;
+      decoded = { kind: 'usage_update', usage: turnUsage ? { ...usage, turnUsage } : usage };
     },
     onSessionInfo: (title) => {
       decoded = { kind: 'session_info_update', title };
@@ -261,7 +268,7 @@ export interface AntigravityDecodedUpdateHandlers {
   onCommands: (commands: SlashCommandInfo[]) => void;
   onCurrentMode: () => void;
   onConfigOptions: (rawConfigOptions: unknown) => void;
-  onUsage: (usage: { used: number; size: number; costUsd?: number }) => void;
+  onUsage: (usage: { used: number; size: number; costUsd?: number; turnUsage?: UsageBreakdown }) => void;
   onSessionInfo: (title: string) => void;
 }
 

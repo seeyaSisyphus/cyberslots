@@ -1,10 +1,10 @@
 {
   "description": "antigravity cancel: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "1.5.23",
+  "engineVersion": "1.5.30",
   "protocolGen": "antigravity.acp.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-12-03T08:00:48.603Z",
+  "recordedAt": "2026-12-14T03:52:38.730Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "antigravity.acp",
   "driverType": "adapter",

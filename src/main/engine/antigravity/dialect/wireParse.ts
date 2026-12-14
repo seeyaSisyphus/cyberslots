@@ -14,6 +14,13 @@ export function agyRecord(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined;
 }
 
+/** 从 `usage_update._meta.antigravity.turnUsage` 提取累计回合用量载荷（agy 1.5.29+，边界收敛在 dialect/）。 */
+export function extractAntigravityTurnUsageRaw(update: unknown): Record<string, unknown> | undefined {
+  const meta = agyRecord(update)?.['_meta'];
+  const agy = agyRecord(meta)?.['antigravity'];
+  return agyRecord(agyRecord(agy)?.['turnUsage']);
+}
+
 export function parseAgyJsonUnknown(raw: string): unknown {
   return JSON.parse(raw) as unknown;
 }

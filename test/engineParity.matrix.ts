@@ -521,13 +521,13 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     // 只有声明了 `adapter.nativeDocumentExtensions` 的引擎才可能出现。依据是主进程决策链
     // `documentPolicy.resolveNativeDocumentExtensions` **遍历 `engineNativeExtensions`**：
     // 未声明者集合为空 → 循环体一次不进 → 用户覆盖（决策链第 2 步）永不被查询 → 死配置。
-    // 当前声明者只有 kimi（5 种）与 opencode（仅 .pdf），故名单 = 这两家，**不是缺项**。
+    // 当前声明者为 kimi（5 种）、opencode（仅 .pdf）与 antigravity（agy >= 1.5.27 原生 PDF）。
     codex: W('codex 未声明 nativeDocumentExtensions（其源码注释亦明写「原生文档 part 未声明」）→ 覆盖开关对它不可达，不入名单是正确态'),
     'omp': W('omp 未声明 nativeDocumentExtensions（prompt 只有文本与图片 part）→ 覆盖不可达（同 codex）'),
     claude: W('claude 未声明 nativeDocumentExtensions → 覆盖不可达（同 codex）'),
     dsh: W('dsh 未声明 nativeDocumentExtensions → 覆盖不可达（同 codex）'),
     pi: W('Pi 未声明 nativeDocumentExtensions（prompt 只收文本与图片块），文档覆盖开关对它不可达 —— 不入名单是正确态（与 codex 同判据）'),
-    antigravity: W('agy 未声明 nativeDocumentExtensions（ACP prompt 只有 text/image/resource_link）→ 文档覆盖开关对它不可达，不入名单是正确态'),
+    antigravity: R,
   },
   'registry.buildAdapter': {
     kimi: R,

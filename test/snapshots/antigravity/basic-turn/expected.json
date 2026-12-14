@@ -139,6 +139,15 @@
       "type": "modes.update"
     },
     {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
@@ -182,17 +191,8 @@
       "type": "commands.update"
     },
     {
-      "size": 1048576,
-      "type": "usage.update",
-      "used": 0
-    },
-    {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
       "patch": {
-        "title": "<text:length=30>"
+        "title": "<text:length=28>"
       },
       "type": "session.meta"
     },
@@ -204,12 +204,12 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15775
+      "used": 15800
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15775
+      "used": 15800
     },
     {
       "backgroundPending": false,
@@ -223,15 +223,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 15736,
-            "outputTokens": 39
+            "inputTokens": 15764,
+            "outputTokens": 36
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 15775,
-        "inputTokens": 15736,
-        "outputTokens": 39,
-        "totalTokens": 15775
+        "contextUsed": 15800,
+        "inputTokens": 15764,
+        "outputTokens": 36,
+        "totalTokens": 15800
       }
     },
     {
@@ -260,15 +260,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 15736,
-            "outputTokens": 39
+            "inputTokens": 15764,
+            "outputTokens": 36
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 15775,
-        "inputTokens": 15736,
-        "outputTokens": 39,
-        "totalTokens": 15775
+        "contextUsed": 15800,
+        "inputTokens": 15764,
+        "outputTokens": 36,
+        "totalTokens": 15800
       }
     }
   ],

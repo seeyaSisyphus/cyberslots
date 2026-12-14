@@ -15,7 +15,7 @@
 ## 2. 引擎接入与双端能力
 
 - 适配器：`src/main/engine/antigravity/AntigravityAdapter.ts`。负责 ACP 进程生命周期、帧归一、工具卡、权限/提问应答、steer、取消与进程树销毁、会话恢复、system prompt append、模型/档位/模式切换、逐回合用量；异步子代理由旁路 `antigravitySubagentLifecycle.ts` + `antigravitySubagentController.ts` 管理，原生转录由 `antigravityTranscriptWatch.ts` 增量尾随。
-- **能力面**：MCP 注入、Plan、多工作目录、原生图片、elicitation、steer、原生 fork（1.5.22+ 广告 `session/fork` 即原生、未广告或拒绝回落历史种子）、后台任务账本、子代理后台生命周期为支持；逐子代理实时过程流、逐子代理用量、compact、Goal 仍不支持。声明与 `src/shared/engineCapabilities.ts` 逐面一致。
+- **能力面**：MCP 注入、Plan、多工作目录、原生图片、原生 PDF 文档直发（1.5.27+ 嵌入式 `resource` 块，20 MB 上限）、elicitation、steer、原生 fork（1.5.22+ 广告 `session/fork` 即原生、未广告或拒绝回落历史种子）、在途回合用量快照（1.5.29+ `usage_update._meta.antigravity.turnUsage`）、后台任务账本、子代理后台生命周期为支持；逐子代理实时过程流、逐子代理用量、compact、Goal 仍不支持。声明与 `src/shared/engineCapabilities.ts` 逐面一致。
 - **双端**：桌面/手机模型选择器、权限卡、提问卡、设置页、用量页；引擎名与短名统一为 `Antigravity`，不再显示 `AGY`。子代理卡运行中显示金色星轨，只有真实完成或明确中断后才收敛为静态状态。
   - **移动端设置与账号池视觉收口（2026-11-10）**：
     - **契约 53 一体化卡片收口**：将孤立单挂的「额度耗尽自动切号（风险自担）」行并入引擎默认配置（默认模型、思考深度）同一 `SettingGroup` 内，通过半透明微细线自然分割，消除双层嵌套与多余孤立卡片；
@@ -751,6 +751,44 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 **关键文件**：`src/main/engine/antigravity/{AntigravityAdapter,antigravityAcp,antigravityAdapterInteractions,antigravityWireDecoder,antigravityHeadless,resolveAntigravity}.ts`、`src/main/engine/antigravity/dialect/wireParse.ts`、`src/main/engine/antigravity/fixtures/fakeAgent.ts`、`src/main/engine/session/sessionSwitchCoordinator.ts`、`src/main/providers/antigravity/{accountPool,antigravityQuota}.ts`、`src/shared/engineCapabilities.ts`、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/1.5.20/**`、`test/conformance/capability.anchors.test.ts`、`test/snapshot/antigravity.replay.test.ts`。
 
 **行为口诀**：**「能力位一解锁就别再守旧挂账 —— fork 走原生、失败才回落种子；同一次编辑的多段 hunk 是一张卡，别只留最后一段；额度有专用只读子命令就用它，版本未知才退回对话式」**。
+
+## 35. 2026-12-14：agy `1.5.23` → `1.5.30` 对接与观察期晋级（在途用量与原生 PDF 文档双解锁 · 握手三能力位纯加性）
+
+**背景**：用户提出「`/engine-upgrade` agy引擎升级了做好适配」。`engine:doctor --status --engine antigravity` 停在 `T1 | 1.5.23 | probe | PROMOTED_PROBATION`，本机 `agy --version` 已 `1.5.30`。本次判级 **Class C（能力面新增）+ 两处「只按旧形态规划」的功能设计遗漏**：`promptCapabilities` 仍只按 `image` / `embeddedContext` 规划（文档一律本地提取），`usage_update` 仍只当上下文水位读（在途 token 拿不到）。
+
+**判据：两处功能设计遗漏（非纯代码 bug）**
+
+1. **原生文档只按「图片 + 路径引用」规划**：1.5.27+ 的 ACP `session/prompt` 接受嵌入式 `resource` 块（`{ type: 'resource', resource: { uri, mimeType: 'application/pdf', blob } }`，真机硬上限 **20 MB**，超限 JSON-RPC 回 `-32602`），而 `buildPromptBlocks` 只产出 text / image / resource_link 三种块，PDF 全走本地文本提取 —— 扫描件与版式文档的提取质量与开销都白付。
+2. **在途用量只按「终账一次到账」规划**：1.5.29+ 的 `usage_update` 增 `_meta.antigravity.turnUsage`（**逐回合累计**的 input / output / cachedRead / cachedWrite / thought / total），而 `usage_update` 只写上下文水位，`snapshotInFlightUsage` 未实现 ⇒ 中途检查点、取消 / 错误收尾拿不到在途 token。
+
+**改法**
+
+- **握手解析（`antigravityProtocol.ts`）** —— `AntigravityInitializeInfo.capabilities` 增 `mcpHttp`（`mcpCapabilities.http` / `mcp_capabilities.http`）、`autoReview`、`turnUsage`（`_meta.antigravity.*`，布尔或对象形态都认、缺省 `false`，旧 CLI 不广告不抛错）。三者落进握手信息供能力审计，**本次不按位门控**：`turnUsage` 载荷自描述，解码侧不依赖标志位。
+- **在途用量（`dialect/wireParse.ts` → `dialect.ts` → `antigravityAdapterTurnFlow.ts` → `AntigravityAdapter.ts`）** —— `extractAntigravityTurnUsageRaw` 把 `_meta.antigravity.turnUsage` 的取数边界收进 `dialect/`；`decodeAntigravityInboundUpdate` 用 `acpCumulativeBreakdown` 折叠三桶（`input` 含缓存、`cachedInputTokens` 为其子集）后附在 `usage_update` 解码结果上（规范帧形状不变）。`applyAntigravityInFlightUsage` 每次**先 `clearInFlight` 再 `addInFlight`** —— 引擎报的是累计值，叠加会重复计数；`snapshotInFlightUsage()` 活跃回合返回快照、非活跃 `null`；`applyAntigravitySummaryUsage` 在 `PromptResponse` 到达时先清在途再 `feedUsage` 落 settled（防双计）；`promoteAntigravityInFlightUsage` 在取消 / 错误 / 崩溃未收到终账时把最新在途按 `usageFromBreakdown` 同口径晋升为终账。
+- **原生 PDF（`antigravitySessionInput.ts` / `AntigravityAdapter.ts`）** —— 新增 `MAX_INLINE_ANTIGRAVITY_PDF_BYTES`（20 MB）、异步 `readInlinePdf`、`preloadAntigravityNativePdfs`、`hasAntigravityNativePdfAttachment`；`prompt()` 在**分发前**异步预载（仅当附件含 `.pdf`；无 `.pdf` 时零额外微任务让渡，保住 `transcriptWatcher` 游标时序），`buildPromptBlocks` 保持同步只查预载映射，超限 / 不可读回落 `resource_link`（附件信息不丢）。`reconcileAntigravityNativePdfDocs` 按版本（`>= 1.5.27`）与握手 `promptCapabilities.audio` 在启动 / `initialize` 两处**原地协调**只读 `nativeDocumentExtensions`（旧版 CLI 退成空集 → 文档继续本地提取）。
+- **能力面与设置页** —— `ENGINE_CAPABILITIES.antigravity.inFlightUsage` / `nativeDocumentAttach` 由 `unsupported` 升 `native`（锚点 `antigravity.inFlightUsage`、`antigravity.nativeDocumentAttach`，含 `1.5.30` 正例与旧版负例）；`SettingsDocuments` 的 `OVERRIDE_ENGINES` 增 `antigravity`（模型级文档覆盖从「死配置」变为可达），`test/engineParity.matrix.ts` 的 `registry.docOverrideEngines.antigravity` 同步为 `R`。
+
+**取证与晋级（同一写口）**
+
+- **录制** —— 12 个正式场景（`approval` / `background` / `basic-turn` / `cancel` / `edit` / `plan` / `question` / `question-multi` / `resume` / `shell` / `shell-error` / `subagent`）+ `capability-probe` 在 `agy 1.5.30`（探针 `gemini-4-hydrogen`）真机双录：同版本方差 0、`candidate-eval` 12/12 `drive=ok`、未分类帧 0、无消失帧类型。
+- **结构差异（审阅后接受）** —— 每场景 16 处、全为纯加性：`$.result.agentCapabilities.mcpCapabilities(.http)` / `mcp_capabilities(.http)`、`_meta.antigravity.autoReview`、`_meta.antigravity.turnUsage`；`session/update` 增 `$.params.update.messageId`（`agent_message_chunk` / `agent_thought_chunk`）与 `$.params.update._meta.antigravity.turnUsage.*`。零删除 / 零类型变化。
+- **staging 审阅** —— 12/12 `SEMANTIC_CHANGED`：差异为初始化通知（`commands.update` / `usage.update` / `models.update` / `thinking.update` / `session.meta`）到达顺序与 `used` / 正文分块 / `messages` 长度波动，卡片种类与 `stopReason` 终态零退化。
+- **原子晋级** —— `--promote --write --accept-structural-change … --accept-review … --accept-capability-audit …`：12 场景三件套刷新为 `1.5.30`（`evidenceSha256=b9883a58…`）、`1.5.23` 全量归档 `test/snapshots/_archive/antigravity/1.5.23/`、台账 `1.5.23 → superseded` / `1.5.30 live(probation)`、`ENGINE_PROBATION_VERSIONS.antigravity = ['1.5.30']`（认证清单仍 `[]`）、覆盖总表同步；辅助探针 `capability-probe`（`1.5.12`）按纪律留 live。`rollbackCompatible: true` / `wireCompatible: false` 如实记账。
+
+**能力复测与 S1b**
+
+- 真机 `capability-probe`（`1.5.30`）实证 `nativeDocument: true`（`[".pdf"]`）、`forked: true`、`contextWindow: true`、`thinking: false`（探针未传 `--effort`，与基线同口径）、`errors: []`。
+- 复查结论：`inFlightUsage` / `nativeDocumentAttach` 升 `native`；`askUserFreeText` 仍缺 `question-free-text` 夹具（native 但缺口 1，属录制债）；其余 `unsupported`（`goal` / `goalLiveEdit` / `steer` / `steerCancel` / `compact` / `swarm` / `tower` / `subagentRoles` / `builtinAgentSwitches` / `builtinAgentTakeovers` / `nativeSlashCommand` / `nativeSkillPrompt` / `nativeInject` / `modelDocDetection` / `goalState` / `swarmState` / `towerState` / `steerAck` / `contextLostSignal`）与 `commandCatalog` emulated 维持原判；`subagent.stats` `proven=0` / `unproven=3`、`contradiction=0` / `regressions=0` / `sideChannelErrors=0`。
+
+**验证**
+
+- 定向 Vitest **51 文件 / 1070 例全绿**：`src/main/engine/antigravity/` 全目录、`src/shared/engineCertification.test.ts`、`src/main/engine/engineAdapterFacet.test.ts`（新增 `TelemetryReadable` / `DocumentCapable` 两 facet）、`test/engineCapabilities.test.ts`、`test/engineCapabilityScenarioProbe.test.ts`、`test/engineCertification.snapshots.test.ts`、`test/engineParity.test.ts`、`test/snapshot/antigravity.replay.test.ts`、`test/snapshot/productionComposition.smoke.test.ts`、`test/conformance/capability.{anchors,conformance,subagentCard}.test.ts`。新增锚点：`antigravityProtocol.test.ts`（`mcpCapabilities.http` / `autoReview` / `turnUsage` 识别）、`dialect.test.ts`（`turnUsage` 折叠且不改规范帧）、`antigravitySessionInput.test.ts`（PDF 原生块 / 超限回落 / 预载）、`antigravityUsage.test.ts`（在途快照 → 取消终账同口径不丢账）、`capability.anchors`（`antigravity.nativeDocumentAttach` 正例 + 旧版空集负例、`antigravity.inFlightUsage`）。
+- 静态：`hooks-guard` / `arch-budget-guard` / `ui-guard` / `check-reuse` / `baseline-ratchet-guard` / `usage-timing-guard` / `perf-hygiene-guard` / `verify:artifacts` / `engine:compat:guard` / `engine:lifecycle:guard` / `conformance-provenance` / `engine-coverage-truth` / `engine-scenario-coverage --check --fail-on-drift` / `engine-capability-evidence --check` / `lint-guard` 全通过；`typecheck` 四段对本轮改动零报错（红项为并行会话 `dsh/DshCatalog.test.ts` 与 `omp/ompTurnLifecycle.test.ts:557`），聚合 `run-gates engine-upgrade` 被历史提交 `ff40290a` 的 G3 夹具缺口拦停、`engine-wire-recorder --selftest` 的 `background` 提示词规则为并行会话在途。按契约 417 **未跑全量**。
+- **待用户实测**：① 设置 › 引擎显示 `antigravity 1.5.30` 且观察期非阻断；② 附一份文本型 PDF 提问 → 模型直接读到内容（不再先本地提取），超 20 MB 的 PDF 退回路径引用；③ 多步工具任务中途停止 → 已消耗 token 仍落账且不与 `turn_end` 双计；④ 设置 › 工具 › 文档附件的模型级覆盖里可选 `Antigravity` 并生效。
+
+**关键文件**：`src/main/engine/antigravity/{AntigravityAdapter,antigravityProtocol,antigravitySessionInput,antigravityAdapterTurnFlow,dialect}.ts`、`src/main/engine/antigravity/dialect/wireParse.ts`、`src/main/engine/antigravity/fixtures/fakeAgent.ts`、`src/renderer/src/components/SettingsDocuments.tsx`、`src/shared/engineCapabilities.ts`、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/1.5.23/**`、`test/conformance/capability.anchors.test.ts`、`test/engineParity.matrix.ts`。
+
+**行为口诀**：**「握手多广告一个能力位不等于要按位门控；中途用量帧报的是累计值，先清再写才不会双计；原生文档要有版本门与体积门，超了退回路径引用」**。
 
 ## 行为口诀
 

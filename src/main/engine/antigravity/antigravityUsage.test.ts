@@ -156,4 +156,61 @@ describe('Antigravity 用量口径（实测：PromptResponse.usage 是逐回合�
     await expect(adapter.start()).resolves.toEqual({ engineSessionId: 'session-usage' });
     expect(configCalls.filter((call) => call.configId === 'thought_level').map((call) => call.value)).toEqual(['medium']);
   });
+
+  it('取消回合前若已收到 usage_update._meta.antigravity.turnUsage，在途快照与取消终账一致不丢账', async () => {
+    const h = harness({
+      promptHandler: `
+        update({
+          sessionUpdate: 'usage_update',
+          used: 900,
+          size: 1000000,
+          _meta: {
+            antigravity: {
+              turnUsage: {
+                inputTokens: 700,
+                outputTokens: 50,
+                cachedReadTokens: 150,
+                cachedWriteTokens: 0,
+                thoughtTokens: 10,
+                totalTokens: 900,
+              },
+            },
+          },
+        });
+      `,
+      responseHandler: `
+        if (message.method === 'session/cancel') {
+          result(lastPromptId, { stopReason: 'cancelled' });
+        }
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('long task');
+    await new Promise<void>((resolve) => {
+      const id = setInterval(() => {
+        if ((h.adapter.snapshotInFlightUsage()?.inputTokens ?? 0) > 0) {
+          clearInterval(id);
+          resolve();
+        }
+      }, 10);
+    });
+    expect(h.adapter.snapshotInFlightUsage()).toMatchObject({
+      inputTokens: 850,
+      cachedInputTokens: 150,
+      outputTokens: 50,
+      apiCalls: 1,
+    });
+    await h.adapter.cancel();
+    await turn;
+    expect(h.adapter.snapshotInFlightUsage()).toBeNull();
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({
+      stopReason: 'cancelled',
+      usage: {
+        inputTokens: 850,
+        cachedInputTokens: 150,
+        outputTokens: 50,
+        totalTokens: 900,
+      },
+    });
+  });
 });

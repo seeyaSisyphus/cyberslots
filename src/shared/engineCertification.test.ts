@@ -121,21 +121,21 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('antigravity：certified=[]、probation=[1.5.23] 时 range 含 1.5.23；升级闸不放行 probation', () => {
+  it('antigravity：certified=[]、probation=[1.5.30] 时 range 含 1.5.30；升级闸不放行 probation', () => {
     expect(certifiedVersionList('antigravity')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.23']);
+    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.30']);
     const range = testedRange('antigravity');
     expect(range).toBeDefined();
-    expect(range!.versions).toEqual(['1.5.23']);
-    expect(range!.min).toBe('1.5.23');
-    expect(range!.max).toBe('1.5.23');
+    expect(range!.versions).toEqual(['1.5.30']);
+    expect(range!.min).toBe('1.5.30');
+    expect(range!.max).toBe('1.5.30');
     // 「已测」不等于「已认证」：默认观察期开启时，probation 版本仍不得过一键升级闸。
-    expect(certificationStatusFor('antigravity', '1.5.23')).toBe('probation');
-    expect(isVersionCertified('antigravity', '1.5.23')).toBe(false);
+    expect(certificationStatusFor('antigravity', '1.5.30')).toBe('probation');
+    expect(isVersionCertified('antigravity', '1.5.30')).toBe(false);
     // 关闭观察期是老语义（视为 certified），本改动不触碰。
     setProbationEnabledForTest(false);
     try {
-      expect(isVersionCertified('antigravity', '1.5.23')).toBe(true);
+      expect(isVersionCertified('antigravity', '1.5.30')).toBe(true);
     } finally {
       setProbationEnabledForTest(undefined);
     }
@@ -239,7 +239,7 @@ describe('观察期开关与 semver 比较边界', () => {
     setProbationEnabledForTest(true);
     try {
       expect(probationVersions('kimi')).toEqual([]);
-      expect(isVersionInProbation('antigravity', '1.5.23')).toBe(true);
+      expect(isVersionInProbation('antigravity', '1.5.30')).toBe(true);
       expect(isVersionInProbation('antigravity', undefined)).toBe(true);
       expect(isVersionInProbation('kimi', '2.9.0')).toBe(false);
     } finally {
