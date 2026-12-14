@@ -40,7 +40,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   kimi: [],
   omp: [],
   claude: ['2.1.331'],
-  codex: [],
+  codex: ['0.177.4'],
   antigravity: [],
   // pi：T2 引擎 —— 1.6.0 在「1.5.2 → 1.6.0」跃迁里录得 11 个真机场景（probe 证据）并晋级
   // 观察期；正式台账只声明 6 个基础场景（basic-turn / cancel / edit / resume / shell / steer），
@@ -60,7 +60,6 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   opencode: ['2.4.4'],
   omp: ['19.6.0'],
   kimi: ['2.10.0'],
-  codex: ['0.177.4'],
 };
 
 let probationEnabledOverride: boolean | undefined;

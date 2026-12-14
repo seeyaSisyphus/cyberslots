@@ -2558,7 +2558,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-14T05:31:10.922Z",
@@ -2626,6 +2626,39 @@
           "contradiction": 0
         }
       }
+    },
+    {
+      "engine": "codex",
+      "version": "0.177.4",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "87c4c9b8718b643f1c61178b8add059317e73afe1d92c1e79edf8d1743700097",
+      "recordedAt": "2026-12-14T04:00:32.361Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "3a48eb3bbd8b9997481156c6204d969e863d25a8",
+        "dirty": true,
+        "filesSha256": "4587688d142353fd5bcd5db0720dab268a52f633130e24bb07b6c4720efbcc8d"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }
