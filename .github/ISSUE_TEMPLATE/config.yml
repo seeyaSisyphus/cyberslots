@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & setup help
+    url: https://github.com/seeyaSisyphus/cyberslots/discussions
+    about: Ask usage questions, share your setup, or discuss ideas in Discussions.
+  - name: Security report
+    url: https://github.com/seeyaSisyphus/cyberslots/security/advisories/new
+    about: Report vulnerabilities privately. Do not open a public issue.
+  - name: Documentation
+    url: https://github.com/seeyaSisyphus/cyberslots#readme
+    about: Read the README, feature docs, and release notes before opening an issue.

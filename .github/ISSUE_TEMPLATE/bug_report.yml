@@ -1,0 +1,91 @@
+name: Bug report
+description: Report a reproducible problem in CyberSlots
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search existing issues first, and redact any API keys, tokens, private paths, or customer data from logs and screenshots.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Preflight
+      options:
+        - label: I searched existing issues and did not find the same problem.
+          required: true
+        - label: I am running the latest published release (or can reproduce on `main`).
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: CyberSlots version
+      placeholder: "1.1.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: engines
+    attributes:
+      label: Engine(s) involved
+      placeholder: "Claude Code / Codex / Kimi Code / opencode / Oh My Pi / Pi / DSH / Antigravity"
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal, deterministic steps are best.
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots
+      description: Redact secrets, tokens, and private paths. Main logs are under `userData/logs`.
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Install type (installer / portable / AppImage / deb / source), relevant settings, recent changes.
+    validations:
+      required: false
