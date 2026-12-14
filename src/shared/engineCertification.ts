@@ -37,7 +37,7 @@ import type { EngineId } from './types';
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   dsh: ['0.3.0-rc.1'],
-  kimi: [],
+  kimi: ['2.10.0'],
   omp: [],
   claude: ['2.1.331'],
   codex: ['0.177.4'],
@@ -59,7 +59,6 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   antigravity: ['1.5.30'],
   opencode: ['2.4.4'],
   omp: ['19.6.0'],
-  kimi: ['2.10.0'],
 };
 
 let probationEnabledOverride: boolean | undefined;

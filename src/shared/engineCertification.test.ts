@@ -30,9 +30,10 @@ describe('引擎版本认证清单', () => {
     expect(isVersionCertified('claude', undefined)).toBe(false);
     // 有清单（即使为空）≠ 未建立体系：闸门必须仍然生效。
     expect(certifiedVersionList('claude')).toEqual(['2.1.331']);
-    expect(certifiedVersionList('kimi')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.kimi).toEqual(['2.10.0']);
-    expect(certificationStatusFor('kimi', '2.10.0')).toBe('probation');
+    // kimi 2.10.0 已观察期转正（certified=['2.10.0']、probation 不再含 kimi）。
+    expect(certifiedVersionList('kimi')).toEqual(['2.10.0']);
+    expect(ENGINE_PROBATION_VERSIONS.kimi).toBeUndefined();
+    expect(certificationStatusFor('kimi', '2.10.0')).toBe('certified');
     expect(certifiedVersionList('omp')).toEqual([]);
     expect(certifiedVersionList('omp')).not.toBeUndefined();
     // 「未建立认证体系」的对照：**8 个引擎现在全部已建体系**（opencode / pi 已建体系），
@@ -248,7 +249,7 @@ describe('观察期开关与 semver 比较边界', () => {
       expect(probationVersions('claude')).toEqual([]);
       expect(isVersionInProbation('antigravity', '1.5.30')).toBe(true);
       expect(isVersionInProbation('antigravity', undefined)).toBe(true);
-      expect(isVersionInProbation('kimi', '2.10.0')).toBe(true);
+      expect(isVersionInProbation('kimi', '2.10.0')).toBe(false);
       expect(isVersionInProbation('kimi', '2.9.0')).toBe(false);
       expect(isVersionInProbation('claude', '2.1.331')).toBe(false);
     } finally {

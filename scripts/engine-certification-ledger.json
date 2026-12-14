@@ -2325,7 +2325,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-14T04:15:12.318Z",
@@ -2656,6 +2656,40 @@
         "filesSha256": "4587688d142353fd5bcd5db0720dab268a52f633130e24bb07b6c4720efbcc8d"
       },
       "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.10.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "270fc74c69137f4be6c0ad10d674224089a3e33336204b4923a2d981f395fce6",
+      "recordedAt": "2026-12-14T04:02:20.631Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "05431e192825c05887426dd3b758e98ccc0bd4e3",
+        "dirty": true,
+        "filesSha256": "a41b1af17f96a065838535688c0203728b00874202708a220e363a5c0329d4b8"
+      },
+      "rollbackCompatible": false,
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
