@@ -1054,13 +1054,25 @@ export async function runSelftest(options = {}) {
       for (const scenario of TOOL_SCENARIOS) {
         const definition = SCENARIO_DEFINITIONS[scenario];
         assert(definition !== undefined, `${scenario} 场景定义缺失`);
-        const prompts = [definition.prompt, ...Object.values(definition.promptByEngine ?? {})];
-        for (const prompt of prompts) {
+        const promptEntries = [
+          ['default', definition.prompt],
+          ...Object.entries(definition.promptByEngine ?? {}),
+        ];
+        for (const [promptEngine, prompt] of promptEntries) {
           assert(
             CONCRETE_TOOL.test(prompt),
             `${scenario} 提示词没有点名具体工具（引擎会走前台/不触发）：${String(prompt).slice(0, 80)}`,
           );
           if (scenario === 'background') {
+            if (promptEngine === 'omp') {
+              // omp 19.6.0 移除 bash.async 且 externalHost 下后台 shell 不 hold 回合，
+              // 改由非阻塞 task(sonic) 子代理触发自发 2-turn（明确禁止调用 wait）。
+              assert(
+                /\btask\b/i.test(prompt) && /do not (?:call `wait`|wait)/i.test(prompt),
+                `${scenario}(omp) 提示词必须点名 task 且禁止等待完成，否则不会触发自发 2-turn`,
+              );
+              continue;
+            }
             // 「后台标记」按引擎不同：claude/kimi/dsh 是 Bash 的 `run_in_background`，
             // opencode 是 task 工具的 `background: true`。两者都算点名（否则会把
             // 合法的引擎级提示词误判成「没写后台开关」）。

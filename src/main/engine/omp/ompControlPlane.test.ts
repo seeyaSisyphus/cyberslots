@@ -306,4 +306,41 @@ describe('OmpControlPlane', () => {
     cp.answerPermission('deck-cancel#0', undefined);
     expect(sent).toContainEqual({ type: 'extension_ui_response', id: 'deck-cancel', cancelled: true });
   });
+
+  it('select 带 approval:true 时即使选项非标准 Approve/Deny 也按审批卡建卡并支持自动批准回落', () => {
+    const interactive = setup(false);
+    interactive.cp.onExtensionUiRequest({
+      type: 'extension_ui_request',
+      id: 'sel-app-1',
+      method: 'select',
+      title: 'Allow extension action?',
+      options: ['Grant once', 'Reject'],
+      approval: true,
+    });
+    expect(cards(interactive.events)).toMatchObject([
+      { requestId: 'sel-app-1', isQuestion: false, title: '需要授权' },
+    ]);
+    interactive.cp.answerPermission('sel-app-1', 'Grant once');
+    expect(interactive.sent).toContainEqual({
+      type: 'extension_ui_response',
+      id: 'sel-app-1',
+      value: 'Grant once',
+    });
+
+    const unattended = setup(true);
+    unattended.cp.onExtensionUiRequest({
+      type: 'extension_ui_request',
+      id: 'sel-app-2',
+      method: 'select',
+      title: 'Allow extension action?',
+      options: ['Grant once', 'Reject'],
+      approval: true,
+    });
+    expect(cards(unattended.events)).toHaveLength(0);
+    expect(unattended.sent).toContainEqual({
+      type: 'extension_ui_response',
+      id: 'sel-app-2',
+      value: 'Grant once',
+    });
+  });
 });

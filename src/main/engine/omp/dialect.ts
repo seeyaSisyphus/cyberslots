@@ -55,6 +55,8 @@ export const OMP_FRAME_CATALOG = defineDialectCatalog({
     model_changed: 'model switch echo superseded by config_update and command response',
     advisor_cost_changed: 'advisor cost telemetry has no adapter card surface',
     advisor_yielded: 'advisor yield telemetry has no adapter card surface',
+    advisor_catchup_start: 'advisor catchup wait telemetry has no adapter card surface',
+    advisor_catchup_end: 'advisor catchup wait end telemetry has no adapter card surface',
     ttsr_triggered: 'internal TTSR trigger telemetry',
     irc_message: 'internal multi-agent IRC telemetry',
     cache_warming_start: 'prompt cache warmup start marker',

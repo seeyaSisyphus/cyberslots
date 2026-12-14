@@ -26,6 +26,7 @@ import { log } from '../../log/logger';
 import {
   RetryKernelController,
   TurnSettlementController,
+  reportProtocolIssue,
   type PromptTurnHandle,
   type RetryKernelProfile,
   type TurnLifecycleKernel,
@@ -63,7 +64,7 @@ import { buildToolContent } from '../toolCard';
 import { bucketsToBreakdown, type TurnUsageAccumulator } from '../turnUsage';
 import type { TurnWatchdog } from '../turnWatchdog';
 import type { OmpApprovalMode } from './approvalMode';
-import { ompAudit } from './identity';
+import { OMP_ENGINE_ID, ompAudit } from './identity';
 import type { OmpBackgroundJobs } from './ompBackgroundJobs';
 import type { OmpControlPlane } from './ompControlPlane';
 import type { OmpSubagentBatch } from './ompSubagentBatch';
@@ -223,6 +224,18 @@ export class OmpTurnLifecycle {
         this.host.bgLedger.alive > 0)
     ) {
       return false;
+    }
+    // 异步后台作业在 Turn 1 结算后、Turn 2 启动前仍会推送 tool_execution_update 进度：
+    // 仅拦截防误开幽灵回合，记 safe-ignore 而非 protocol-mismatch 误报。
+    if (type === 'tool_execution_update' && !this.sessionSettled && this.host.bgLedger.alive > 0) {
+      reportProtocolIssue({
+        engine: OMP_ENGINE_ID,
+        kind: 'safe-ignore',
+        detail: 'inter-turn-tool-update',
+        severity: 'info',
+        raw: { frameType: type },
+      });
+      return true;
     }
     ompAudit('protocol-mismatch', 'frame-after-settle', { frameType: type });
     return true;

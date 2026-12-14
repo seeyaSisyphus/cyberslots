@@ -194,6 +194,10 @@ export class OmpControlPlane {
         this.respondUi(id, { cancelled: true });
         return;
       }
+      if (frame.approval === true) {
+        this.onApprovalRequest(id, options, frame);
+        return;
+      }
       this.onSingleValueRequest(id, frame);
       return;
     }
@@ -538,7 +542,8 @@ export class OmpControlPlane {
         tool: descriptor?.toolName ?? 'unknown',
         reason: unattended ? 'unattended' : 'yolo',
       });
-      this.respondUi(id, { value: TOOL_APPROVAL_APPROVE });
+      const approveValue = options.includes(TOOL_APPROVAL_APPROVE) ? TOOL_APPROVAL_APPROVE : options[0];
+      this.respondUi(id, { value: approveValue });
       return;
     }
     this.pendingApprovals.set(id, { kind: 'approval', options, descriptor });

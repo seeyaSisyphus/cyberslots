@@ -31,5 +31,13 @@ describe('omp dialect catalog and wire classification', () => {
     const handled = decodeOmpWireResult({ type: 'agent_start' }, { turnId: 1 });
     expect(handled.issues).toEqual([]);
     expect(handled.intents.length).toBeGreaterThan(0);
+
+    for (const type of ['advisor_catchup_start', 'advisor_catchup_end'] as const) {
+      const catchup = decodeOmpWireResult({ type, advisors: ['default'] }, { turnId: 1 });
+      expect(catchup.intents).toEqual([]);
+      expect(catchup.issues).toMatchObject([
+        { kind: 'safe-ignore', engine: 'omp', detail: `frame:${type}`, severity: 'info' },
+      ]);
+    }
   });
 });

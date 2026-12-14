@@ -2,7 +2,7 @@
   "events": {
     "counts": {
       "error": 0,
-      "text.delta": 6,
+      "text.delta": 3,
       "thinking.delta": 0,
       "turn.ended": 1,
       "turn.started": 1
@@ -13,12 +13,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 1,
-          "cachedInputTokens": 16000,
+          "cachedInputTokens": 14720,
           "contextMax": 1000000,
-          "contextUsed": 16118,
-          "inputTokens": 16187,
-          "outputTokens": 7,
-          "totalTokens": 16194
+          "contextUsed": 16501,
+          "inputTokens": 16642,
+          "outputTokens": 9,
+          "totalTokens": 16651
         }
       }
     ]
@@ -29,14 +29,11 @@
       "streaming": false,
       "text": {
         "lengths": [
-          1,
+          11,
           3,
-          4,
-          3,
-          2,
           2
         ],
-        "placeholders": 6,
+        "placeholders": 3,
         "residualChars": 0
       },
       "turnId": 1
@@ -48,12 +45,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 16000,
+        "cachedInputTokens": 14720,
         "contextMax": 1000000,
-        "contextUsed": 16118,
-        "inputTokens": 16187,
-        "outputTokens": 7,
-        "totalTokens": 16194
+        "contextUsed": 16501,
+        "inputTokens": 16642,
+        "outputTokens": 9,
+        "totalTokens": 16651
       }
     }
   ],
@@ -63,14 +60,11 @@
       "streaming": false,
       "text": {
         "lengths": [
-          1,
+          11,
           3,
-          4,
-          3,
-          2,
           2
         ],
-        "placeholders": 6,
+        "placeholders": 3,
         "residualChars": 0
       },
       "turnId": 1

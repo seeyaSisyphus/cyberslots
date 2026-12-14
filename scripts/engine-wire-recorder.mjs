@@ -178,6 +178,11 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'Use the `task` tool with `background: true` to delegate this task to a subagent: ' +
         'run `sleep 5; echo WIRE_BG_DONE` and report done. Do not wait for it to finish. ' +
         'Then reply with exactly WIRE_BG_OK and finish. Do not call any other tools.',
+      omp:
+        'Use your `task` tool once (with agent `sonic`) to launch one background subagent whose task is: ' +
+        '"Use your bash tool to run `sleep 5; echo WIRE_BG_DONE` and then reply with exact text WIRE_BG_DONE." ' +
+        'Do not call `wait` and do not wait for the subagent to finish. ' +
+        'Reply immediately with WIRE_BG_OK and finish. Do not call any other tools.',
       dsh:
         'Use your `workflow` tool with `run_in_background: true` to start one background workflow ' +
         '(use `meta: { name: "wire-bg-probe", description: "Background workflow probe" }` and ' +

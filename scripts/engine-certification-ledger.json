@@ -2053,7 +2053,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-05T13:34:45.090Z",
@@ -2295,6 +2295,58 @@
           "waivedParityFaces": 8,
           "unrecordableScenarios": 0,
           "total": 27
+        }
+      }
+    },
+    {
+      "engine": "omp",
+      "version": "19.6.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "5c76f6f47bd6be154851c15c1267b777fcee1927e5f9ffffd99df188c5e2dae8",
+      "recordedAt": "2026-12-14T04:47:47.837Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.4.4→19.6.0 全 14 个正式场景（basic-turn, edit, question, question-multi, cancel, approval, shell, shell-error, subagent, background, compact, question-choice-free-text, resume, steer）wire 结构变化，unclassifiedFrames 为空，Census 无未知新帧：(1) 全场景 in:rpc:response（get_state/get_available_models）因上游 19.6.0（c1bd7059c0 等）变更工具与模型元数据：bash 删去 dumpTools[].parameters.properties.async；edit 在 deepseek-flash 下由 old_string/new_string/replace_all 切换为 patch input 参数；models 删去 cost.timeBased.effectiveRates；纯加性新增 continueShortcuts、model/models[].compat.{wrapToolResultJson,zaiPreservedThinking}、compatConfig.*、models[].identity.logicalId、models[].supportsTools，适配器未消费，无破坏；(2) extension_ui_request#select（approval/shell/shell-error/subagent/background/edit）新增 approval?: boolean（上游 0b29ce00eb），OmpControlPlane 已补显式 frame.approval===true 审批路由与自动放行回落；(3) basic-turn/compact/edit/question-choice-free-text/subagent/background 的 message_start/message_end/message_update/turn_end/agent_end/subagent_event 新增 content[].duration / block.duration 纯计时元数据，subagent_progress 新增 streaming{kind} 与 currentTool* 字段，subagent 的 wait tool_execution_update 新增 partialResult.details.{op,jobs[]}；(4) question 的 extension_ui_response data.probe→data.choice 为模型自选表单字段名，OmpControlPlane HTML 表单解析与应答正常；(5) background 场景因上游 19.6.0 删去 bash.async 且 externalHost 下后台 shell（observeOnly:true）不持有回合，改用 task(sonic) 非阻塞子代理触发自发 2-turn（对应 omp.replay.test.ts 契约），引入 subagent_event/subagent_progress/subagent_lifecycle/details.progress[] 与 tasks 入参，并在 OmpTurnLifecycle 拦截跨回合 tool_execution_update 记 safe-ignore；(6) dialect.ts 已将 19.6.0 新增 RpcAgentEvent advisor_catchup_start/advisor_catchup_end 纳入 OMP_FRAME_CATALOG.ignored。 (basic-turn:40, edit:31, question:32, question-multi:30, cancel:30, approval:31, shell:32, shell-error:37, subagent:63, background:802, compact:32, question-choice-free-text:42, resume:28, steer:28)",
+        "accepted-review: Class-C 终审 14 场景 staging 重算 expected.json（VALUE_ONLY=6 / SEMANTIC_CHANGED=8 / CLEAN=0），全场景 drive=ok、inconclusive=0、runtimeBlocking=false：(1) VALUE_ONLY 6 场景（cancel, question, question-multi, resume, shell, steer）仅文本/思考分片长度、token 计数值与时长波动，卡片与终态 stopReason 语义零退化；(2) approval（tool.upsert: 6→5）仅 bash 流式更新分片减少，审批请求/应答、执行与 completed 终态完整；(3) background（background.task.upsert: 1→8）因从 bash.async 转为 task(sonic) 子代理，流式子代理进度推亮后台台账，Turn 1 backgroundPending:true 与 Turn 2 stopReason:background / background.task.settled 完整收敛；(4) basic-turn（thinking.delta: 0→8）、compact（thinking.delta: 0→3）、edit（messages[3] text→thinking）、question-choice-free-text（thinking.delta: 0→256）均为同模型输出思考块导致后续消息索引顺移 +1，write 文件改动卡、compact 压缩与 ask_user 自由文本追问链路完好；(5) shell-error（messages[0] thinking→tool_call）与 subagent（messages[0] thinking→tool_call、messages 7→6、tool.upsert 20→26）均为模型直调工具及实时进度更新增多，错误退出态与子代理卡/回执/subagent.stats（proven=3/unproven=0）均完整一致。"
+      ],
+      "revision": {
+        "gitHead": "064e4dafa94e7595b5fb125e3ad4e623c6bc9789",
+        "dirty": true,
+        "filesSha256": "a68815396d6888b6d43b59185bd21c17c87d1aebdb776767730cd9845bc56807"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-14T05:10:09.565Z",
+        "reason": "S1b-Delta（oh-my-pi v19.4.4..v19.6.0 源码 diff 与 engine:protocol:diff）+ S1b-Reality（engine-capability-evidence --check 与 --capability-audit）全 24 项核查：(1) 上游新增 advisor_catchup_start/end（已登记 ignored）、SelectUiRequest.approval（已接入 ompControlPlane）、Usage.tokensMissing/SessionStats.tokensMissingCalls、Effort.Persistent、PublishedShellJob details.backgroundJobs（externalHost 下 observeOnly:true 不持有回合）及 auto-compaction spotlight/smolscan；未新增任何本端未接入的原生 RPC 能力面；(2) ENGINE_CAPABILITIES unsupported 14 项（goalLiveEdit, steerCancel, swarm, tower, builtinAgentSwitches, builtinAgentTakeovers, nativeSlashCommand, nativeSkillPrompt, nativeInject, nativeDocumentAttach, modelDocDetection, swarmState, towerState, contextLostSignal）及 emulated 3 项（fork, subagentRoles, steerAck）、SUBAGENT_CARD_FIELDS 2 项（bgTracking, name）、ENGINE_PARITY waived 4 项（registry.enginePseudoWsKeys, registry.engineBuiltinAgents, registry.contextSeedSysPrompt, registry.docOverrideEngines）、unrecordable 1 项（plan）共 24 项均维持原判，无需转 engine-onboard；(3) subagent.stats 对账（omp.totalDurationMs, omp.totalTokens, omp.totalToolUseCount）proven=3 / unproven=0 / deferred=0 / contradiction=0 / regressions=0 / sideChannelErrors=0。",
+        "triggerLevel": "recommended",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 3,
+          "unsupportedSubagentFields": 2,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 4,
+          "unrecordableScenarios": 1,
+          "total": 24
         }
       }
     }

@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { BackgroundLedger } from '../backgroundLedger';
+import { compatAudit } from '../compatAudit';
 import { QuestionKernelController, TurnLifecycleKernel } from '../ir';
+import { addProtocolIssueListener } from '../ir/protocolIssue';
 import { SettledTools } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
@@ -530,5 +532,40 @@ describe('OmpTurnLifecycle', () => {
       status: 429,
       transient: true,
     });
+  });
+
+  it('drops inter-turn tool_execution_update without protocol-mismatch while background ledger is alive', async () => {
+    const { tl, bgLedger } = setup();
+    const pending = tl.beginPrompt('p-inter-turn');
+    tl.onPromptResult({
+      type: 'prompt_result',
+      id: 'p-inter-turn',
+      agentInvoked: true,
+      status: 'completed',
+      sessionSettled: false,
+    });
+    await tl.waitPromptSettled(pending);
+
+    bgLedger.register('bg-1', { title: 'bg task', taskKind: 'task' });
+    const issues: Array<{ kind: string; detail: string }> = [];
+    const removeListener = addProtocolIssueListener((issue) => issues.push(issue));
+    const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      expect(tl.dropLateAfterSettle('tool_execution_update')).toBe(true);
+      expect(issues.at(-1)).toMatchObject({ kind: 'safe-ignore', detail: 'inter-turn-tool-update' });
+      expect(record).not.toHaveBeenCalled();
+      bgLedger.settle({ key: 'bg-1', onUnderflow: 'ignore' });
+      tl.onSessionSettled();
+      expect(tl.dropLateAfterSettle('tool_execution_update')).toBe(true);
+      expect(record).toHaveBeenLastCalledWith(
+        'omp',
+        'protocol-mismatch',
+        'frame-after-settle',
+        expect.anything(),
+      );
+    } finally {
+      removeListener();
+      record.mockRestore();
+    }
   });
 });
