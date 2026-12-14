@@ -2507,7 +2507,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-14T05:10:09.565Z",
@@ -2686,6 +2686,40 @@
         "gitHead": "7812a6fb2196ba82798f73133ae9440b954f751f",
         "dirty": true,
         "filesSha256": "135a2658a37a10f3db73cc943643d0b9ab7d97df0c331359af1dc6d0e074e1b8"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "omp",
+      "version": "19.6.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "5c76f6f47bd6be154851c15c1267b777fcee1927e5f9ffffd99df188c5e2dae8",
+      "recordedAt": "2026-12-14T04:47:47.837Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "05431e192825c05887426dd3b758e98ccc0bd4e3",
+        "dirty": true,
+        "filesSha256": "4a4e3d702cf590328cdd2dd99b93bfeafb3c6377043e414f67ec914734c75ee2"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

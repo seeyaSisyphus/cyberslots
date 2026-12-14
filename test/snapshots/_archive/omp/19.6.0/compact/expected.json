@@ -1,0 +1,150 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 0,
+      "permission.resolved": 0,
+      "text.delta": 2,
+      "thinking.delta": 3,
+      "tool.upsert": 2,
+      "turn.ended": 2,
+      "turn.started": 2
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 1,
+          "cachedInputTokens": 16384,
+          "contextMax": 1000000,
+          "contextUsed": 15508,
+          "inputTokens": 68713,
+          "outputTokens": 24,
+          "totalTokens": 68737
+        }
+      },
+      {
+        "stopReason": "background",
+        "turnId": 2,
+        "usage": null
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          55,
+          12
+        ],
+        "placeholders": 3,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          12,
+          2
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 16384,
+        "contextMax": 1000000,
+        "contextUsed": 15508,
+        "inputTokens": 68713,
+        "outputTokens": 24,
+        "totalTokens": 68737
+      }
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": null,
+      "title": {
+        "lengths": [],
+        "placeholders": 0,
+        "residualChars": 48
+      },
+      "toolKind": "compact",
+      "toolName": null,
+      "turnId": 2
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          55,
+          12
+        ],
+        "placeholders": 3,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          12,
+          2
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    },
+    {
+      "detail": null,
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [],
+        "placeholders": 0,
+        "residualChars": 48
+      },
+      "toolKind": "compact",
+      "toolName": null,
+      "turnId": 2
+    }
+  ],
+  "terminal": {
+    "ends": 2,
+    "openTurns": [],
+    "starts": 2
+  }
+}

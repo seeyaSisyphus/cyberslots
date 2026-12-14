@@ -34,7 +34,8 @@ describe('引擎版本认证清单', () => {
     expect(certifiedVersionList('kimi')).toEqual(['2.10.0']);
     expect(ENGINE_PROBATION_VERSIONS.kimi).toBeUndefined();
     expect(certificationStatusFor('kimi', '2.10.0')).toBe('certified');
-    expect(certifiedVersionList('omp')).toEqual([]);
+    // omp 19.6.0 已观察期转正（certified=['19.6.0']、probation 不再含 omp）。
+    expect(certifiedVersionList('omp')).toEqual(['19.6.0']);
     expect(certifiedVersionList('omp')).not.toBeUndefined();
     // 「未建立认证体系」的对照：**8 个引擎现在全部已建体系**（opencode / pi 已建体系），
     // 所以只能用未登记的 id 走同一张查表路径 —— 这不是造数据，而是守住「查表未命中原样返回
@@ -64,10 +65,12 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     expect(ENGINE_PROBATION_VERSIONS.dsh).toBeUndefined();
     expect(certificationStatusFor('dsh', '0.3.0-rc.1')).toBe('certified');
     expect(certifiedState('dsh', '0.3.0-rc.1')).toBe('certified');
-    // omp 19.4.4 已晋级观察期（certified=[]、probation=['19.4.4']），与 opencode/antigravity 口径一致。
-    expect(certifiedVersionList('omp')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.4.4']);
-    expect(certificationStatusFor('omp', '19.4.4')).toBe('probation');
+    // omp 19.6.0 已观察期转正（certified=['19.6.0']、probation 不再含 omp），与 dsh/pi 转正口径一致。
+    expect(certifiedVersionList('omp')).toEqual(['19.6.0']);
+    expect(ENGINE_PROBATION_VERSIONS.omp).toBeUndefined();
+    expect(certificationStatusFor('omp', '19.6.0')).toBe('certified');
+    expect(certifiedState('omp', '19.6.0')).toBe('certified');
+    // 上一代观察期版本 19.4.4 已按归档转 superseded：不在清单即未认证。
     expect(certifiedState('omp', '19.4.4')).toBe('uncertified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');

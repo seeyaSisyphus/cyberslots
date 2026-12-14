@@ -1,0 +1,231 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 2,
+      "permission.resolved": 2,
+      "text.delta": 2,
+      "thinking.delta": 25,
+      "tool.upsert": 2,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 32896,
+          "contextMax": 1000000,
+          "contextUsed": 16597,
+          "inputTokens": 33426,
+          "outputTokens": 249,
+          "totalTokens": 33675
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          17,
+          17,
+          26,
+          24,
+          10,
+          9,
+          12,
+          11,
+          4,
+          16,
+          15,
+          14,
+          13,
+          13,
+          8,
+          15,
+          10,
+          20,
+          11,
+          15,
+          9,
+          13,
+          10,
+          4
+        ],
+        "placeholders": 25,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "red",
+      "answeredOptionIds": null,
+      "isQuestion": true,
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "small",
+      "answeredOptionIds": null,
+      "isQuestion": true,
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "other",
+      "toolName": "ask",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          6,
+          8
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 32896,
+        "contextMax": 1000000,
+        "contextUsed": 16597,
+        "inputTokens": 33426,
+        "outputTokens": 249,
+        "totalTokens": 33675
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          17,
+          17,
+          26,
+          24,
+          10,
+          9,
+          12,
+          11,
+          4,
+          16,
+          15,
+          14,
+          13,
+          13,
+          8,
+          15,
+          10,
+          20,
+          11,
+          15,
+          9,
+          13,
+          10,
+          4
+        ],
+        "placeholders": 25,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "ask_user",
+      "turnId": 1
+    },
+    {
+      "kind": "ask_user",
+      "turnId": 1
+    },
+    {
+      "detail": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "other",
+      "toolName": "ask",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          6,
+          8
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    }
+  ],
+  "terminal": {
+    "ends": 1,
+    "openTurns": [],
+    "starts": 1
+  }
+}
