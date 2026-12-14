@@ -11,7 +11,7 @@ export const DSH_MANIFEST = {
   trustConsequenceKey: 'trustConsequenceDsh',
   mcpToolSupport: 'unsupported',
   planModeSupport: false,
-  planModeWithPreset: (agentPreset: string | undefined) => agentPreset !== 'minimal',
+  planModeWithPreset: (agentPreset: string | undefined) => agentPreset !== 'minimal' && agentPreset !== 'chat',
   supportsAgentPreset: true,
   planStreamsAsText: true,
   planReviewCarriesNote: true,

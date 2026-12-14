@@ -125,4 +125,19 @@ describe('dshNormalize', () => {
     expect(parseProjectionsResult({ kind: 'sequenced', values: { ok: 1 } })).toEqual({ kind: 'sequenced', values: { ok: 1 } });
     expect(parseContextPressure({ pressureTokens: 1200, contextWindow: 64000 })).toEqual({ used: 1200, size: 64000 });
   });
+
+  it('0.3.0-rc.1 新增的 action-cards/decision 与 workspace-root/change 在目录中归为 ignored（返回 null 而非 unknown）', () => {
+    expect(
+      normalizeFollowItem('sess-1', {
+        type: 'event',
+        event: { type: 'action-cards/decision', seq: 8, data: {} },
+      }),
+    ).toBeNull();
+    expect(
+      normalizeFollowItem('sess-1', {
+        type: 'event',
+        event: { type: 'workspace-root/change', seq: 9, data: {} },
+      }),
+    ).toBeNull();
+  });
 });

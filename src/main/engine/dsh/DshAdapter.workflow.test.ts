@@ -96,10 +96,13 @@ function upserts(events: EngineEvent[]): ToolUpsertEvent[] {
 }
 
 /** 指定 callId 的最后一帧卡内容（后发帧即最新态）。 */
-function lastWorkflow(events: EngineEvent[], callId: string): { status?: string; workflow?: WorkflowRunView } {
+function lastWorkflow(
+  events: EngineEvent[],
+  callId: string,
+): { status?: string; background?: boolean; workflow?: WorkflowRunView } {
   const frames = upserts(events).filter((e) => e.toolCallId === callId);
   const last = frames[frames.length - 1];
-  return { status: last?.status, workflow: last?.content?.workflow };
+  return { status: last?.status, background: last?.content?.background, workflow: last?.content?.workflow };
 }
 
 /** workflow 工具调用帧（arguments.meta.name 是认领键）。 */
@@ -177,12 +180,17 @@ describe('dsh 动态工作流生命周期', () => {
     h.feed(workflowCall(2, 'call-bg', 'bg'));
     h.feed(wire('tool-workflow/run-start', 3, { runId: 'R5', name: 'bg' }));
     h.feed(resultFrame(4, 'call-bg', 'started in the background as job workflow-1', false));
-    // run 仍在跑 —— 结果帧被吞，卡保持 in_progress（未被提前翻 completed）。
-    expect(lastWorkflow(h.events, 'call-bg').status).toBe('in_progress');
+    // run 仍在跑 —— 结果帧被吞，卡保持 in_progress（未被提前翻 completed），
+    // 且立即标上 background:true 以允许跨回合存活，直到 run-end 显式翻回 false。
+    const bgFrame = lastWorkflow(h.events, 'call-bg');
+    expect(bgFrame.status).toBe('in_progress');
+    expect(bgFrame.background).toBe(true);
     h.feed(wire('tool-workflow/agent-start', 5, { runId: 'R5', seq: 1, label: 'w', childId: 'cw' }));
     expect(lastWorkflow(h.events, 'call-bg').status).toBe('in_progress');
+    expect(lastWorkflow(h.events, 'call-bg').background).toBe(true);
     h.feed(wire('tool-workflow/run-end', 6, { runId: 'R5', stopReason: 'completed' }));
     expect(lastWorkflow(h.events, 'call-bg').status).toBe('completed');
+    expect(lastWorkflow(h.events, 'call-bg').background).toBe(false);
   });
 
   it('无 phase 的成员归入稳定分组（不产生空标题分组头）', () => {

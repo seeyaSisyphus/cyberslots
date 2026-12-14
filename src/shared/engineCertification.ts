@@ -36,7 +36,7 @@ import type { EngineId } from './types';
  * `test/engineCertification.snapshots.test.ts`。
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
-  dsh: ['0.2.2-rc.5'],
+  dsh: [],
   kimi: ['2.9.0'],
   omp: [],
   claude: ['2.1.331'],
@@ -59,6 +59,7 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   antigravity: ['1.5.30'],
   opencode: ['2.4.4'],
   omp: ['19.6.0'],
+  dsh: ['0.3.0-rc.1'],
   codex: ['0.177.4'],
 };
 

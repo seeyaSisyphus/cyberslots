@@ -1001,7 +1001,10 @@ export class DshAdapter
    *  不含 plan 模式 —— 与 /compact 同口径）。 */
   private async applyPlanMode(want: boolean): Promise<true> {
     await this.runSlashCommand(want ? '/plan' : '/plan off', '/plan', {
-      notFound: L('当前 dsh 模式未挂载 /plan（极简模式不含 plan 模式）', 'This dsh mode has no /plan (minimal does not include plan mode)'),
+      notFound: L(
+        '当前 dsh 模式未挂载 /plan（极简/聊天模式不含 plan 模式）',
+        'This dsh mode has no /plan (minimal/chat do not include plan mode)',
+      ),
     });
     return true;
   }

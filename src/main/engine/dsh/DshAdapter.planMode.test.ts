@@ -61,8 +61,9 @@ const plansOf = (events: EngineEvent[]): boolean[] =>
   events.filter((e) => e.type === 'modes.update').map((e) => (e as { planMode: boolean }).planMode);
 
 describe('dsh Plan 闸口（planModeSupported 按 preset 分档）', () => {
-  it('★ minimal 判不支持；standard/ptc/cordis 判支持', () => {
+  it('★ minimal/chat 判不支持；standard/ptc/cordis 判支持', () => {
     expect(planModeSupported('dsh', 'minimal')).toBe(false);
+    expect(planModeSupported('dsh', 'chat')).toBe(false);
     expect(planModeSupported('dsh', 'standard')).toBe(true);
     expect(planModeSupported('dsh', 'ptc')).toBe(true);
     expect(planModeSupported('dsh', 'cordis')).toBe(true);

@@ -2,15 +2,14 @@
   "eventTypes": [
     "session.status",
     "session.meta",
-    "models.update",
     "background.status",
+    "models.update",
     "modes.update",
     "commands.update",
     "turn.started",
     "goal.update",
     "text.delta",
     "usage.update",
-    "thinking.delta",
     "turn.ended"
   ],
   "events": [
@@ -25,20 +24,6 @@
       "type": "session.meta"
     },
     {
-      "available": [
-        "deepseek-official/deepseek-flash",
-        "deepseek-official/deepseek-v4-pro",
-        "deepseek-official/wb/g:deepseek-flash",
-        "deepseek-official/wb/deepseek-flash",
-        "trae/deepseek-v4.1-flash",
-        "trae/glm-5.3",
-        "trae/kimi-k3.1-pro",
-        "minimax/MiniMax-M3.1-Flash"
-      ],
-      "current": "",
-      "type": "models.update"
-    },
-    {
       "alive": 0,
       "change": "reset",
       "pending": 0,
@@ -51,11 +36,27 @@
         "deepseek-official/wb/g:deepseek-flash",
         "deepseek-official/wb/deepseek-flash",
         "trae/deepseek-v4.1-flash",
-        "trae/glm-5.3",
+        "trae/glm-5.4",
+        "trae/minimax-m4",
         "trae/kimi-k3.1-pro",
-        "minimax/MiniMax-M3.1-Flash"
+        "minimax/MiniMax-M4"
       ],
-      "current": "deepseek-official/deepseek-flash",
+      "current": "",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "deepseek-official/deepseek-flash",
+        "deepseek-official/deepseek-v4-pro",
+        "deepseek-official/wb/g:deepseek-flash",
+        "deepseek-official/wb/deepseek-flash",
+        "trae/deepseek-v4.1-flash",
+        "trae/glm-5.4",
+        "trae/minimax-m4",
+        "trae/kimi-k3.1-pro",
+        "minimax/MiniMax-M4"
+      ],
+      "current": "deepseek-official/wb/g:deepseek-flash",
       "type": "models.update"
     },
     {
@@ -99,29 +100,14 @@
       "type": "commands.update"
     },
     {
-      "text": "<text:length=1>",
-      "turnId": 1,
-      "type": "text.delta"
-    },
-    {
-      "text": "<text:length=3>",
-      "turnId": 1,
-      "type": "text.delta"
-    },
-    {
-      "text": "<text:length=3>",
+      "text": "<text:length=7>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1000000,
       "type": "usage.update",
-      "used": 15185
-    },
-    {
-      "text": "<text:length=0>",
-      "turnId": 1,
-      "type": "thinking.delta"
+      "used": 15758
     },
     {
       "backgroundPending": false,
@@ -130,13 +116,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 12928,
+        "cachedInputTokens": 9216,
         "contextMax": 1000000,
-        "contextUsed": 15185,
-        "inputTokens": 15181,
-        "outputTokens": 4,
-        "totalTokens": 15185,
-        "untimedOutputTokens": 4
+        "contextUsed": 15758,
+        "inputTokens": 15753,
+        "outputTokens": 5,
+        "totalTokens": 15758,
+        "untimedOutputTokens": 5
       }
     },
     {
@@ -146,7 +132,7 @@
   ],
   "httpEndpoints": [
     "session/create",
-    "session/modelCatalog",
+    "models/catalog",
     "agentPresets/list",
     "commands/execute",
     "commands/list",
@@ -158,13 +144,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=1><text:length=3><text:length=3>",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=0>",
+      "text": "<text:length=7>",
       "turnId": 1
     },
     {
@@ -202,6 +182,7 @@
               "kind": "sequenced",
               "values": {
                 "agentPreset": "<text:length=8>",
+                "agentPresetSelectable": true,
                 "agentTeam": {
                   "enabled": false,
                   "tasks": []
@@ -247,7 +228,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mwn3uql1",
+            "sessionId": "wire-mxmr301n",
             "updatedAt": "<ts>"
           }
         ],
@@ -271,6 +252,7 @@
               "kind": "sequenced",
               "values": {
                 "agentPreset": "<text:length=8>",
+                "agentPresetSelectable": true,
                 "agentTeam": {
                   "enabled": false,
                   "tasks": []
@@ -316,7 +298,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mwn3uql1",
+            "sessionId": "wire-mxmr301n",
             "updatedAt": "<ts>"
           }
         ],
@@ -394,7 +376,7 @@
       "raw": {
         "args": [
           "<text:length=13>",
-          1795065845272
+          1797221178977
         ],
         "event": "api-session/activity",
         "type": "emit"
@@ -417,7 +399,7 @@
       "seq": 11,
       "sessionId": "<sessionId>",
       "sourceKind": "agent-instructions",
-      "text": "<text:length=8538>",
+      "text": "<text:length=8585>",
       "time": "<ts>"
     },
     {
@@ -435,7 +417,7 @@
       "seq": 13,
       "sessionId": "<sessionId>",
       "sourceKind": "skill-catalog",
-      "text": "<text:length=4269>",
+      "text": "<text:length=5277>",
       "time": "<ts>"
     },
     {
@@ -444,71 +426,51 @@
       "seq": 14,
       "sessionId": "<sessionId>",
       "sourceKind": "time-context",
-      "text": "<text:length=261>",
+      "text": "<text:length=298>",
       "time": "<ts>"
     },
     {
       "contextWindow": 1000000,
       "kind": "requestContext",
-      "model": "deepseek-flash",
+      "model": "wb/g:deepseek-flash",
       "provider": "deepseek-official",
       "seq": 16,
       "sessionId": "<sessionId>",
       "time": "<ts>"
     },
     {
-      "attemptId": "wire-mwn3uql1:1",
+      "attemptId": "wire-mxmr301n:1",
       "kind": "textDelta",
       "sessionId": "<sessionId>",
-      "text": "<text:length=1>"
-    },
-    {
-      "attemptId": "wire-mwn3uql1:1",
-      "kind": "textDelta",
-      "sessionId": "<sessionId>",
-      "text": "<text:length=3>"
-    },
-    {
-      "attemptId": "wire-mwn3uql1:1",
-      "kind": "textDelta",
-      "sessionId": "<sessionId>",
-      "text": "<text:length=3>"
+      "text": "<text:length=7>"
     },
     {
       "kind": "usage",
       "sessionId": "<sessionId>",
       "usage": {
-        "cacheRead": 12928,
+        "cacheRead": 9216,
         "cacheWrite": 0,
-        "input": 2253,
-        "output": 4,
+        "input": 6537,
+        "output": 5,
         "reasoning": 0
       }
     },
     {
       "kind": "assistantSettled",
-      "seq": 21,
+      "seq": 19,
       "sessionId": "<sessionId>",
       "step": 1,
       "text": "<text:length=7>",
-      "thinking": "<text:length=0>",
+      "thinking": "",
       "time": "<ts>",
       "turn": 1,
       "usage": {
-        "cacheRead": 12928,
+        "cacheRead": 9216,
         "cacheWrite": 0,
-        "input": 2253,
-        "output": 4,
+        "input": 6537,
+        "output": 5,
         "reasoning": 0
       }
-    },
-    {
-      "kind": "turnEnd",
-      "reason": "completed",
-      "seq": 24,
-      "sessionId": "<sessionId>",
-      "time": "<ts>",
-      "turn": 1
     },
     {
       "frameType": "follow:emit",
@@ -522,19 +484,21 @@
         "type": "emit"
       },
       "sessionId": "<sessionId>"
+    },
+    {
+      "kind": "turnEnd",
+      "reason": "completed",
+      "seq": 21,
+      "sessionId": "<sessionId>",
+      "time": "<ts>",
+      "turn": 1
     }
   ],
   "remoteMessages": [
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=1><text:length=3><text:length=3>",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=0>",
+      "text": "<text:length=7>",
       "turnId": 1
     },
     {

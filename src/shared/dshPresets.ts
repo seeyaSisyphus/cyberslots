@@ -53,6 +53,12 @@ const BUILT_IN_COPY: Record<string, DshBuiltInPresetCopy> = {
     zhDesc: '处理代码、文件和资料，适合大多数任务：检索、编辑、终端、子代理等工具按需使用。',
     enDesc: 'Work with code, files and information. Suits most tasks: search, edit, terminal and subagent tools are used as needed.',
   },
+  chat: {
+    zh: '聊天模式',
+    en: 'Chat mode',
+    zhDesc: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
+    enDesc: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
+  },
   ptc: {
     zh: 'PTC 模式',
     en: 'PTC',

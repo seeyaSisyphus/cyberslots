@@ -496,7 +496,7 @@
         "filesSha256": "3a35e7160716f77b243291f509dee9eca97592ff5d66473bed55f4b25897294f"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -2466,6 +2466,61 @@
           "waivedParityFaces": 4,
           "unrecordableScenarios": 1,
           "total": 24
+        }
+      }
+    },
+    {
+      "engine": "dsh",
+      "version": "0.3.0-rc.1",
+      "scenarios": [
+        "approval",
+        "assistant-stream-text",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "snapshot-projections",
+        "steer",
+        "subagent",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "4e78030d81732107e7ad4404e3d6a31044bf821b245449581e1e409fa6e8bbd9",
+      "recordedAt": "2026-12-14T04:17:03.290Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已审阅全部 17 场景（approval, assistant-stream-text, background, basic-turn, cancel, compact, edit, plan, question, question-multi, resume, shell, shell-error, snapshot-projections, steer, subagent, tool-result-v4）相对于 0.2.2-rc.5 的 wire diff：新增 actionCards / agentPresetSelectable / workingDirectoryHost / subagentTiming.lastTurnEndedAt / message.source.sections / header.adapterDefaults.reasoningEffort 与 tool 参数结构调整均不破坏归一化，可选字段 cacheWriteTokens / replayState.signature 省略无阻断，未分类帧为 0 (approval:56, assistant-stream-text:50, background:60, basic-turn:55, cancel:45, compact:60, edit:50, plan:63, question:50, question-multi:50, resume:99, shell:50, shell-error:50, snapshot-projections:50, steer:50, subagent:69, tool-result-v4:50)",
+        "accepted-review: 已审阅全部 17 场景 Staging expectedDiff（SEMANTIC_CHANGED）：models.update 与 background.status 启动期相对顺序位移属非不变量；LLM 思考/文本分片差异属模型输出波动；background 场景已在 dshWorkflowRun 补齐后台态标记，17/17 场景 drive=ok"
+      ],
+      "revision": {
+        "gitHead": "064e4dafa94e7595b5fb125e3ad4e623c6bc9789",
+        "dirty": true,
+        "filesSha256": "85502e00c3acdc6e18a21b7c1a641c580e6810ef7079c734f1f4e5ef28a049b8"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-14T04:40:43.277Z",
+        "reason": "已对照 ../deepseek-harness dsh-v0.2.2-rc.5..dsh-v0.3.0-rc.1 完成 S1b-Delta 与 S1b-Reality 全量 25 项及 04-47 必查 6 项复查：针对新增触发信号 http:session/projections.body.result.value.values.subagentTiming.lastTurnEndedAt 核查 packages/subagent/subagent/src/projection-types.ts，其仅为可选最近回合结束时间戳，仍无子代理墙钟/执行总耗时，故 dsh.totalDurationMs 保持 client-not-connected deferred；同时 goalLiveEdit、swarm、tower、subagentRoles、builtinAgentSwitches、builtinAgentTakeovers、nativeSkillPrompt、nativeInject、nativeDocumentAttach、modelDocDetection、swarmState、towerState、thinkingTier、contextLostSignal、SUBAGENT_CARD_FIELDS.agentType、9 项 ENGINE_PARITY 及 04-47 必查 6 项均确认上游仍未原生提供",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 14,
+          "emulatedFaces": 0,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 1,
+          "deferredSubagentStats": 1,
+          "waivedParityFaces": 9,
+          "unrecordableScenarios": 0,
+          "total": 25
         }
       }
     }

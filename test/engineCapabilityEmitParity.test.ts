@@ -144,10 +144,8 @@ const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record
     steerAck: 'claude steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
   },
   dsh: {
+    // 0.3.0-rc.1 的 background 与 subagent 语料已真实产出 turnEnvelope / subagentCards / subagentCardFields，三条陈旧豁免已删除。
     planStream: 'dsh plan snapshot flips plan/mode without plan document/todo items; covered by executable anchor',
-    turnEnvelope: 'dsh wire corpus has no spontaneous background continuation turn; covered by executable anchor',
-    subagentCards: 'dsh wire sanitizer masks subagent toolName token; covered by executable anchor & subagent/catalog protocol test',
-    subagentCardFields: 'dsh wire sanitizer masks subagent toolName token; covered by subagentCard anchor',
   },
   pi: {
     // 1.6.0 的 11 场景语料已真实产出 askUserForm（question / question-free-text 的

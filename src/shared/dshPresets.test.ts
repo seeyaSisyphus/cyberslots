@@ -16,10 +16,11 @@ import { describe, expect, it } from 'vitest';
 
 import { dshPresetDisplay, dshPresetLabel, isBuiltInDshPreset, resolveEffectiveDshPreset } from './dshPresets';
 
-describe('dshPresetDisplay · 内置四档（roster 无 name）走本字典', () => {
-  it('四个内置 id 都有中文名与描述，且不是裸 id', () => {
+describe('dshPresetDisplay · 内置五档（roster 无 name）走本字典', () => {
+  it('五个内置 id 都有中文名与描述，且不是裸 id', () => {
     for (const [id, zhName] of [
       ['standard', '标准模式'],
+      ['chat', '聊天模式'],
       ['ptc', 'PTC 模式'],
       ['minimal', '极简模式'],
       ['cordis', '创造模式'],
@@ -31,14 +32,16 @@ describe('dshPresetDisplay · 内置四档（roster 无 name）走本字典', ()
     }
   });
 
-  it('英文名与 dsh 自家 locales 同词（Standard / PTC / Minimal / Creator）', () => {
+  it('英文名与 dsh 自家 locales 同词（Standard / Chat mode / PTC / Minimal / Creator）', () => {
     expect(dshPresetDisplay({ id: 'standard' }, 'en').label).toBe('Standard');
+    expect(dshPresetDisplay({ id: 'chat' }, 'en').label).toBe('Chat mode');
     expect(dshPresetDisplay({ id: 'ptc' }, 'en').label).toBe('PTC');
     expect(dshPresetDisplay({ id: 'minimal' }, 'en').label).toBe('Minimal');
     expect(dshPresetDisplay({ id: 'cordis' }, 'en').label).toBe('Creator');
   });
 
-  it('描述说清「与标准模式的差异」（不是空话）：ptc 提到批量，minimal 提到只有终端', () => {
+  it('描述说清「与标准模式的差异」（不是空话）：chat 不读写文件，ptc 提到批量，minimal 提到只有终端', () => {
+    expect(dshPresetDisplay({ id: 'chat' }, 'zh').description).toContain('不读写文件');
     expect(dshPresetDisplay({ id: 'ptc' }, 'zh').description).toContain('批量');
     expect(dshPresetDisplay({ id: 'minimal' }, 'zh').description).toContain('终端');
     expect(dshPresetDisplay({ id: 'cordis' }, 'zh').description).toContain('插件');
@@ -82,8 +85,8 @@ describe('dshPresetDisplay · 未知 id 回落（不编造）', () => {
 });
 
 describe('isBuiltInDshPreset', () => {
-  it('四个内置 id 为真；未知/原型链上的名字为假', () => {
-    for (const id of ['standard', 'ptc', 'minimal', 'cordis']) expect(isBuiltInDshPreset(id)).toBe(true);
+  it('五个内置 id 为真；未知/原型链上的名字为假', () => {
+    for (const id of ['standard', 'chat', 'ptc', 'minimal', 'cordis']) expect(isBuiltInDshPreset(id)).toBe(true);
     expect(isBuiltInDshPreset('ghost')).toBe(false);
     // 用 hasOwnProperty 而非 `in`：`in` 会把 'toString' 这类原型链属性判成内置。
     expect(isBuiltInDshPreset('toString')).toBe(false);

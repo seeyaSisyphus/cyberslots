@@ -443,6 +443,19 @@ function installFetchStub(
         agentPreset: 'standard',
       });
     }
+    if (endpoint === 'models/catalog') {
+      const recorded = nextRecordedValue(endpoint);
+      if (recorded !== undefined) {
+        return rpcResponse({
+          ...(isRecord(recorded) ? recorded : {}),
+          routableProviders: ['deepseek-official'],
+        });
+      }
+      if (parsed.rpcValues.has('session/modelCatalog')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return rpcResponse({ routableProviders: ['deepseek-official'] });
+    }
     if (endpoint === 'session/modelCatalog') {
       const recorded = nextRecordedValue(endpoint);
       if (isRecord(recorded)) {

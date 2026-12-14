@@ -71,7 +71,9 @@ export const DSH_SESSION_EVENT_CATALOG = defineDialectCatalog({
     'team/task': 'internal agent-team telemetry',
     'web/deepseek-search-llm-request': 'search sub-call telemetry',
     'working-directory/change': 'workspace change telemetry',
+    'workspace-root/change': 'workspace root change telemetry',
     'workspace/changes': 'workspace diff summary telemetry',
+    'action-cards/decision': 'client action-card dismissal telemetry',
   },
 });
 

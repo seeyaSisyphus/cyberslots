@@ -80,6 +80,9 @@ export class DshWorkflowCoordinator {
   readonly workflowTerminalErrors = new Map<string, WorkflowRunView>();
   /** callId → 出生 turnId（跨回合异步 agent-end / enrichWorkflowUsage 保真）。 */
   private readonly workflowTurnIds = new Map<string, number>();
+  /** 后台模式：工具结果（started in the background）先于 `run-end` 到达并放行回合继续；
+   *  未结卡片必须带 `background: true`，否则跨 `turn.ended` 会触发 `tool.in-progress-at-turn-end`。 */
+  private readonly backgroundCallIds = new Set<string>();
 
   constructor(private readonly host: DshWorkflowHost) {}
 
@@ -213,6 +216,10 @@ export class DshWorkflowCoordinator {
         this.emitWorkflowView(callId, terminalView);
       }
       this.workflowTerminalErrors.delete(callId);
+      if (this.workflowViews.has(callId)) {
+        this.backgroundCallIds.add(callId);
+        this.emitWorkflow(callId);
+      }
       return true;
     }
     if (pendingIdx >= 0) {
@@ -231,6 +238,7 @@ export class DshWorkflowCoordinator {
     this.workflowRunStartedAt.clear();
     this.workflowTerminalErrors.clear();
     this.workflowTurnIds.clear();
+    this.backgroundCallIds.clear();
   }
 
   clearGenerationUsage(): void {
@@ -277,6 +285,14 @@ export class DshWorkflowCoordinator {
 
   /** 同上，但视图由调用方给定（终态补读时原视图已随台账释放，手里只有快照）。 */
   private emitWorkflowView(callId: string, view: WorkflowRunView): void {
+    const background =
+      view.status === 'in_progress'
+        ? this.backgroundCallIds.has(callId)
+          ? true
+          : undefined
+        : this.backgroundCallIds.delete(callId)
+          ? false
+          : undefined;
     this.host.emitToolUpsert(
       {
         turnId: this.workflowTurnIds.get(callId) ?? this.host.getTurnId(),
@@ -285,7 +301,10 @@ export class DshWorkflowCoordinator {
         toolKind: 'workflow',
         toolName: 'workflow',
         status: view.status,
-        content: buildToolContent({ workflow: workflowViewClone(view) }),
+        content: buildToolContent({
+          workflow: workflowViewClone(view),
+          ...(background === undefined ? {} : { background }),
+        }),
       },
       { cleanTitle: 'execute-only' },
     );
