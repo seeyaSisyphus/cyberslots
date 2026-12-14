@@ -35,7 +35,7 @@
 - `signAndEditExecutable: false` + `forceCodeSigning: false`：当前不签名，规避 winCodeSign 相关联网/权限问题（但会导致 electron-builder 原生跳过 exe PE 元数据改写，由 `afterPack` 自主补齐）
 - `afterPack: scripts/after-pack.cjs`：用 resedit 与 pe-library 离线向 `CyberSlots.exe` 一次性注入品牌多尺寸图标与 PE 品牌版本资源（FileDescription / ProductName / CompanyName / 版权 / 数值版本号）
 - `asarUnpack: **/@lydell/node-pty*/**`：内嵌终端原生 `.node` 必须解包才能 dlopen
-- `extraResources`：computer-sidecar、notify-sidecar、icon、slotbot、notify-popup 等随包携带
+- `extraResources`：三端共用项（`icon.png` / `slotbot` / `notify-popup` / `relay-server` / `relay-server/mobile`）只在 `electron-builder-base.yml` 维护；平台专有侧车下沉到各自配置（Windows `computer-sidecar` 的 `.cs` / `sidecar.exe` / 指纹 + `notify-sidecar` + `icon.ico`，Linux 仅 `DesktopSidecar.py`，macOS 仅 `DesktopSidecar.js`，见下节）；`publish: null` 显式阻断 `app-update.yml` 死配置
 
 ## PE 品牌版本资源离线注入（2026-09-17）
 
@@ -117,6 +117,25 @@
 **验证**：`npx vitest run test/packTarget.test.ts` 覆盖真实 electron-builder 参数归一化矩阵（`--mac`、`--x64` / `--arm64`、`--target=zip|dmg`、`--dir`）、异架构 pty 阻断、传递 peer 与 AST 依赖守卫；详见 [4.373](04-373-macos-1-0-2-packaging-and-desktop-defect-closure.md)。
 
 **行为口诀**：**「一次构建只能说一个架构 —— builder 参数、产物校验、发布上传必须同源」**；**「运行期依赖不是 import 清单 —— 传递 peerDependencies 与共享模块消费面同样是产物的一部分」**。
+
+## macOS 降级发布 ad-hoc 重签与平台侧车分包（2026-12-14 · 契约 808）
+
+**背景（功能设计遗漏）**：GitHub 上的 mac 安装包逐项核验后发现三处打包链路从未规划到的面 —— ① 发布链路只有「配齐 5 项 Apple Secrets 的签名 + 公证」与「一项不配就整包未签名」两态，**降级态的自洽签名从未规划**：`CSC_IDENTITY_AUTO_DISCOVERY: 'false'` 下 x64 产物 Mach-O 全无 `LC_CODE_SIGNATURE`、arm64 只残留 Electron 上游 ad-hoc 签名，而 `electron-builder` 已改名二进制并改写 `Info.plist` ⇒ bundle 封条缺失 / 失配，带 quarantine 打开易报「已损坏」而非普通未公证提示；② 打包资源只按「侧车整目录随包」规划，`resources/computer-sidecar` 的三平台源码（`.cs` / `.py` / `.js`）与 Windows 专用 `notify-sidecar` 被一并打进 mac / linux 包；③ `publish` 从未显式关闭，`electron-builder` 会从 `package.json.repository` 推断 GitHub publisher 并写出无人读取的 `Resources/app-update.yml`（内置更新直连 GitHub Releases API，无 `electron-updater` 依赖）。
+
+- **降级态自洽签名（新增 `scripts/after-pack-mac.cjs`，挂在 `electron-builder-mac.yml` 的 `afterPack`）** —— 不能直接用 `mac.identity: "-"`：app-builder-lib@25.1.8 的 `macCodeSign.js` 会先跑 `security find-identity` 查钥匙串，`@electron/osx-sign` 默认附 `--timestamp`（要联网 Apple TSA）与 ad-hoc 冲突。钩子自己调 `/usr/bin/codesign`：
+  - **四条件门控 `shouldRunAdHocSign`**：`process.platform === 'darwin'` + `context.electronPlatformName === 'darwin'` + `CS_MAC_ADHOC_SIGN === '1'` + `CSC_LINK` 为空；正式签名构建与本地默认打包一律 no-op（绝不干扰 Developer ID 与公证链）。
+  - **由内向外四阶段排序 `collectAdHocSignTargets`**：`lstatSync` 遍历 `Contents/` 并**跳过所有符号链接**（防 `Versions/Current` 重复扫描与乱序），顺序固定为 **Mach-O 叶子（按深度降序）→ `.framework` / `.xpc` / `.appex` / `.plugin` / `.bundle` → 嵌套 Helper `.app` → 顶层 `.app`** —— `Contents/Frameworks/` 下 Framework 与 Helper 同深度，只按深度排会把 Helper 抢在 Framework 前签。
+  - **Mach-O 判定 `isMachOFile`**：只认文件头魔数（Thin 32/64 大小端 + Fat 32/64），Fat 用 `1 ≤ nfat ≤ 16` 与最小切片长度排除同为 `0xcafebabe` 的 Java `.class`；`.asar` / `.icns` / `.pak` / 脚本一律不签。
+  - **参数 `buildCodesignArgs`**：`--force --sign - --timestamp=none`，**禁 `--options runtime`**（无 Team ID 开 Hardened Runtime 的库校验会启动崩），仅 `kind === 'app'` 附 `resources/mac/entitlements.mac.plist`；签完立即 `codesign --verify --deep --strict --verbose=2` 硬校验，失败即阻断打包。
+- **平台侧车分包（四份 `electron-builder*.yml`）** —— `electron-builder-base.yml` 的 `extraResources` 只留三端共用项（`icon.png` / `slotbot` / `notify-popup` / `relay-server` / `relay-server/mobile`）；`win.extraResources` 收 `computer-sidecar`（`DesktopSidecar.cs` / `sidecar.manifest` / `sidecar.exe` / `sidecar.dist.json` —— **指纹文件不可漏**，否则 `ComputerHost` 校验不到预编译产物、退回用户机运行时 csc 编译）+ `notify-sidecar` + `icon.ico`；`linux.extraResources` 只留 `DesktopSidecar.py`；`mac.extraResources` 只留 `DesktopSidecar.js`。三处都用 `filter` 精确到文件名。
+- **死配置收口** —— `electron-builder-base.yml` 新增顶层 `publish: null`：`PublishManager.getPublishConfigs` 直接返回 `null`，既不推断 publisher、也不写 `Resources/app-update.yml` / `latest*.yml`。
+- **发布闸口（`.github/workflows/release.yml`）** —— 降级步骤更名 `Build & package (ad-hoc signed, unnotarized)` 并注入 `CS_MAC_ADHOC_SIGN: '1'`（`signed + notarized` 步骤严禁带）；`Verify artifacts & signatures` 把 `codesign --verify --deep --strict --verbose=2` 移出 `MAC_SIGNED` 分支、对两态**一律强制**，并核 `Identifier=com.cyberslots.desktop`（降级态另核 `Signature=adhoc`，正式态保留 `stapler validate`）；新增产物硬断言：ZIP（`ditto -xk`）与 DMG（挂载）内均不含 `Contents/Resources/app-update.yml`、不含 `notify-sidecar`、含非空 `computer-sidecar/DesktopSidecar.js`、不含 `DesktopSidecar.cs` / `DesktopSidecar.py` / `sidecar.manifest`。
+
+**验证**：`npx vitest run test/packTarget.test.ts test/lockGuard.test.ts test/platformArchitecture.contract.test.ts` **3 文件 / 85 例全绿**（`validateConfiguration` schema 校验三份配置；`PublishManager` 在 `publish: null` 下 `getPublishConfigs` / `getPublishConfigsForUpdateInfo` 均为 `null`；真实 `FileMatcher` 对三平台 `filter` 的命中集合互不串台；`after-pack-mac` 门控矩阵、Mach-O 魔数（含 Java `.class` / PNG / JS / 空文件反例）、四阶段签名序与 `--verify` 失败必须抛出）；`npm run test:platform` **60 文件 / 1157 例通过、2 例按平台跳过**；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；`npm run lint` 91 ≤ 基线 105；`lock-guard --selftest` / `verify:artifacts` / 5 份 YAML 解析 / `git diff --check` 全通过。按契约 417 **未跑全量**。
+
+**待实测**：macOS CI（`macos-latest`）在无 Apple Secrets 时重跑 Release —— 两架构 `.dmg` / `.zip` 内 `codesign --verify --deep --strict --verbose=2` 通过、`codesign -dv` 显示 `Signature=adhoc`；真机挂载 `.dmg` 拖入 `/Applications` 后不再报「已损坏」（仍有未公证提示，经系统设置放行或去 quarantine 后正常启动）。**能力边界**：ad-hoc 重签只解决 bundle 签名自洽，免 Gatekeeper 与跨版本覆盖升级保留 TCC 授权仍需配齐 5 项 Apple Secrets（`CSC_LINK` / `CSC_KEY_PASSWORD` / `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID`）。
+
+**行为口诀**：**「未签名不等于不签名 —— 降级态也要自洽封条」**；**「平台专有资源只进自己那个平台的包，`publish` 显式关掉才不会有死配置」**。
 
 ## Vite 构建工具链演进路线与升级补丁
 

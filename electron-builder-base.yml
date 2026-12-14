@@ -1,6 +1,7 @@
 # electron-builder 公共配置（Windows / Linux / macOS 共用）
 # 平台配置通过 extends 继承本文件，公共项只在这里维护一份；平台文件只保留各自专有的
-# win/nsis（Windows）、executableName/linux（Linux）与 executableName/mac/dmg（macOS）段。
+# win/nsis（Windows）、executableName/linux（Linux）、executableName/mac/dmg（macOS），
+# 以及平台专有的 sidecar extraResources 与 afterPack 钩子。
 # 解析逻辑与用法见 electron-builder 的 `extends`（app-builder-lib/out/util/config/config.js: doMergeConfigs）。
 appId: com.cyberslots.desktop
 productName: CyberSlots
@@ -33,12 +34,6 @@ files:
 asarUnpack:
   - "**/@lydell/node-pty*/**"
 extraResources:
-  # computer use 桌面侧车（Windows 用 C# 源，Linux 用 Python 源，整目录随包分发）
-  - from: resources/computer-sidecar
-    to: computer-sidecar
-  # toast 激活侧车源码（ToastRegistrar 启动时用系统 csc.exe 编译 + 注册快捷方式）
-  - from: resources/notify-sidecar
-    to: notify-sidecar
   # 品牌图标（scripts/gen-icon.mjs 生成）— 主进程运行时设为窗口/任务栏图标
   - from: resources/icon.png
     to: icon.png
@@ -55,3 +50,6 @@ extraResources:
   - from: mobile/dist
     to: relay-server/mobile
 npmRebuild: false
+# CyberSlots 内置更新直连 GitHub Releases API（src/shared/appUpdate.ts），不使用 electron-updater；
+# 显式置 null 阻止 electron-builder 从 package.json.repository 推断 publisher 生成死配置 Resources/app-update.yml 与无用的 latest*.yml。
+publish: null

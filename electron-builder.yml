@@ -13,9 +13,19 @@ win:
   artifactName: ${productName}-${version}-win-${arch}-portable.${ext}
   # exe 文件图标由 scripts/after-pack.cjs 写入（win.icon 供安装包/快捷方式使用）
   icon: resources/icon.ico
-  # 快捷方式/任务栏图标必须用 .ico（PNG 会被 Windows 解析成空白占位）；仅 Windows 需要，
+  # computer-sidecar（C# 源码 + 清单 + 预编译产物与指纹）、notify-sidecar（仅 Windows Toast）、
+  # 快捷方式/任务栏图标（.ico，PNG 会被 Windows 解析成空白占位）均属 Windows 专有，
   # 与 electron-builder-base.yml 的公共 extraResources 合并后随包分发。
   extraResources:
+    - from: resources/computer-sidecar
+      to: computer-sidecar
+      filter:
+        - DesktopSidecar.cs
+        - sidecar.manifest
+        - sidecar.exe
+        - sidecar.dist.json
+    - from: resources/notify-sidecar
+      to: notify-sidecar
     - from: resources/icon.ico
       to: icon.ico
   # 不签名也不跑 rcedit，避免联网下载 winCodeSign；图标由 afterPack 钩子写入

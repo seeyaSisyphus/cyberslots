@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -293,30 +293,59 @@ describe('pack-target：入口接线（不得回到裸 electron-builder）', () 
  * 关键面：公共项确实被继承、Windows 专有项（afterPack / win.extraResources）不串到 Linux。
  */
 describe('pack-target：electron-builder 真实解析后的有效配置', () => {
+  type ExtraResourceRule = { from?: string; to?: string; filter?: string[] };
   type EffectiveConfig = {
     extends?: string;
     appId?: string;
     productName?: string;
     executableName?: string;
+    publish?: unknown;
     directories?: { output?: string };
     files?: Array<{ filter?: string[] }>;
     asarUnpack?: string[];
-    extraResources?: Array<{ from?: string; to?: string }>;
+    extraResources?: ExtraResourceRule[];
     npmRebuild?: boolean;
     afterPack?: string;
-    win?: { target?: unknown; extraResources?: Array<{ from?: string; to?: string }> };
+    win?: { target?: unknown; extraResources?: ExtraResourceRule[] };
     nsis?: { oneClick?: boolean };
-    linux?: { target?: unknown };
+    linux?: { target?: unknown; extraResources?: ExtraResourceRule[] };
+    mac?: {
+      target?: unknown;
+      icon?: string;
+      hardenedRuntime?: boolean;
+      entitlements?: string;
+      entitlementsInherit?: string;
+      extendInfo?: Record<string, unknown>;
+      extraResources?: ExtraResourceRule[];
+    };
   };
   const requireFromHere = createRequire(import.meta.url);
-  const { getConfig } = requireFromHere('app-builder-lib/out/util/config/config.js') as {
+  const { getConfig, validateConfiguration } = requireFromHere('app-builder-lib/out/util/config/config.js') as {
     getConfig: (projectDir: string, configPath: string | null, configFromOptions: null) => Promise<EffectiveConfig>;
+    validateConfiguration: (config: EffectiveConfig, debugLogger: { isEnabled: boolean }) => Promise<void>;
+  };
+  const { getPublishConfigs, getPublishConfigsForUpdateInfo } = requireFromHere(
+    'app-builder-lib/out/publish/PublishManager.js',
+  ) as {
+    getPublishConfigs: (
+      packager: unknown,
+      targetOptions: unknown,
+      arch: number,
+      errorIfCannot: boolean,
+    ) => Promise<unknown>;
+    getPublishConfigsForUpdateInfo: (packager: unknown, publishConfigs: unknown, arch: number) => Promise<unknown>;
+  };
+  const { FileMatcher } = requireFromHere('app-builder-lib/out/fileMatcher.js') as {
+    FileMatcher: new (
+      from: string,
+      to: string,
+      macroExpander: (s: string) => string,
+      patterns?: string[],
+    ) => { createFilter: () => (file: string, stat: { isDirectory: () => boolean }) => boolean };
   };
   const extraTargets = (config: EffectiveConfig) => (config.extraResources ?? []).map((item) => item.to);
   const fileFilters = (config: EffectiveConfig) => (config.files ?? []).flatMap((item) => item.filter ?? []);
   const commonExtraTargets = [
-    'computer-sidecar',
-    'notify-sidecar',
     'icon.png',
     'slotbot',
     'notify-popup',
@@ -324,7 +353,7 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     'relay-server/mobile',
   ];
 
-  it('★ 三份平台配置都继承公共 base，且 Windows 专有项不泄漏到 Linux / macOS', async () => {
+  it('★ 三份平台配置都继承公共 base，按平台隔离 sidecar 且 publish: null 阻断 app-update.yml', async () => {
     const win = await getConfig(ROOT, 'electron-builder.yml', null);
     const linux = await getConfig(ROOT, 'electron-builder-linux.yml', null);
     const mac = await getConfig(ROOT, 'electron-builder-mac.yml', null);
@@ -333,9 +362,15 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     expect(linux.extends).toBe('electron-builder-base.yml');
     expect(mac.extends).toBe('electron-builder-base.yml');
 
-    for (const config of [win, linux, mac]) {
+    for (const [config, platformOptions] of [
+      [win, win.win],
+      [linux, linux.linux],
+      [mac, mac.mac],
+    ] as const) {
+      await expect(validateConfiguration(config, { isEnabled: false })).resolves.toBeUndefined();
       expect(config.appId).toBe('com.cyberslots.desktop');
       expect(config.productName).toBe('CyberSlots');
+      expect(config.publish).toBeNull();
       expect(config.directories?.output).toBe('dist');
       expect(config.npmRebuild).toBe(false);
       expect(config.asarUnpack).toEqual(['**/@lydell/node-pty*/**']);
@@ -343,10 +378,32 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
       expect(fileFilters(config)).toContain('!node_modules/@napi-rs/**');
       expect(fileFilters(config)).toContain('!node_modules/**/*.map');
       expect(extraTargets(config)).toEqual(commonExtraTargets);
+
+      // electron-builder 显式 publish: null 时，PublishManager 不会推断 GitHub publisher 也不会写出 app-update.yml。
+      const fakePackager = {
+        config,
+        platformSpecificBuildOptions: platformOptions,
+        info: {
+          repositoryInfo: Promise.resolve({ type: 'github', user: 'seeyaSisyphus', project: 'cyberslots' }),
+          config,
+          appInfo: { channel: null },
+        },
+      };
+      const resolvedPub = await getPublishConfigs(fakePackager, null, 1, false);
+      expect(resolvedPub).toBeNull();
+      expect(await getPublishConfigsForUpdateInfo(fakePackager, resolvedPub, 1)).toBeNull();
     }
 
-    // Windows 专有：.ico 资源 + NSIS 目标 + afterPack 品牌钩子。
-    expect(win.win?.extraResources).toEqual([{ from: 'resources/icon.ico', to: 'icon.ico' }]);
+    // Windows 专有：computer-sidecar C# + notify-sidecar + .ico 资源 + NSIS 目标 + afterPack 品牌钩子。
+    expect(win.win?.extraResources).toEqual([
+      {
+        from: 'resources/computer-sidecar',
+        to: 'computer-sidecar',
+        filter: ['DesktopSidecar.cs', 'sidecar.manifest', 'sidecar.exe', 'sidecar.dist.json'],
+      },
+      { from: 'resources/notify-sidecar', to: 'notify-sidecar' },
+      { from: 'resources/icon.ico', to: 'icon.ico' },
+    ]);
     expect(win.win?.target).toEqual([
       { target: 'nsis', arch: ['x64'] },
       { target: 'zip', arch: ['x64'] },
@@ -354,8 +411,15 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     expect(win.nsis?.oneClick).toBe(false);
     expect(win.afterPack).toBe('scripts/after-pack.cjs');
 
-    // Linux 专有：executableName + AppImage/deb/tar.gz；不得继承 Windows 的 afterPack / .ico。
+    // Linux 专有：executableName + AppImage/deb/tar.gz + Python sidecar；不得继承 Windows 的 afterPack / notify-sidecar / .ico。
     expect(linux.executableName).toBe('cyberslots');
+    expect(linux.linux?.extraResources).toEqual([
+      {
+        from: 'resources/computer-sidecar',
+        to: 'computer-sidecar',
+        filter: ['DesktopSidecar.py'],
+      },
+    ]);
     expect(linux.linux?.target).toEqual([
       { target: 'AppImage', arch: ['x64'] },
       { target: 'deb', arch: ['x64'] },
@@ -364,38 +428,63 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     expect(linux.afterPack).toBeUndefined();
     expect(linux.win).toBeUndefined();
     expect(extraTargets(linux)).not.toContain('icon.ico');
+    expect(extraTargets(linux)).not.toContain('notify-sidecar');
 
-    // macOS 专有：executableName + dmg/zip + arm64/x64 + hardenedRuntime + entitlements + icon + 截屏 TCC；不得继承 Windows 的 afterPack / .ico。
+    // macOS 专有：executableName + dmg/zip + arm64/x64 + hardenedRuntime + entitlements + icon + 截屏 TCC + JXA sidecar + ad-hoc 钩子；
+    // 不得继承 Windows 的 afterPack / notify-sidecar / .ico。
     expect(mac.executableName).toBe('CyberSlots');
-    expect(mac.afterPack).toBeUndefined();
+    expect(mac.afterPack).toBe('scripts/after-pack-mac.cjs');
     expect(mac.win).toBeUndefined();
     expect(extraTargets(mac)).not.toContain('icon.ico');
-    const macCfg = mac as EffectiveConfig & {
-      mac?: {
-        target?: unknown;
-        icon?: string;
-        hardenedRuntime?: boolean;
-        entitlements?: string;
-        entitlementsInherit?: string;
-        extendInfo?: Record<string, unknown>;
-      };
-    };
-    expect(macCfg.mac?.target).toEqual([
+    expect(extraTargets(mac)).not.toContain('notify-sidecar');
+    expect(mac.mac?.extraResources).toEqual([
+      {
+        from: 'resources/computer-sidecar',
+        to: 'computer-sidecar',
+        filter: ['DesktopSidecar.js'],
+      },
+    ]);
+    expect(mac.mac?.target).toEqual([
       { target: 'dmg', arch: ['arm64', 'x64'] },
       { target: 'zip', arch: ['arm64', 'x64'] },
     ]);
-    expect(macCfg.mac?.hardenedRuntime).toBe(true);
-    expect(macCfg.mac?.icon).toBe('resources/icon.icns');
-    expect(macCfg.mac?.entitlements).toBe('resources/mac/entitlements.mac.plist');
-    expect(macCfg.mac?.entitlementsInherit).toBe('resources/mac/entitlements.mac.plist');
-    expect(typeof macCfg.mac?.extendInfo?.NSScreenCaptureUsageDescription).toBe('string');
-    expect((macCfg.mac?.extendInfo?.NSScreenCaptureUsageDescription as string).length).toBeGreaterThan(10);
+    expect(mac.mac?.hardenedRuntime).toBe(true);
+    expect(mac.mac?.icon).toBe('resources/icon.icns');
+    expect(mac.mac?.entitlements).toBe('resources/mac/entitlements.mac.plist');
+    expect(mac.mac?.entitlementsInherit).toBe('resources/mac/entitlements.mac.plist');
+    expect(typeof mac.mac?.extendInfo?.NSScreenCaptureUsageDescription).toBe('string');
+    expect((mac.mac?.extendInfo?.NSScreenCaptureUsageDescription as string).length).toBeGreaterThan(10);
+
+    // 用 FileMatcher 验证真实 resources/computer-sidecar 过滤结果互不串台。
+    const sidecarDir = join(ROOT, 'resources', 'computer-sidecar');
+    const diskEntries = readdirSync(sidecarDir);
+    const allCandidates = [...new Set([...diskEntries, 'sidecar.exe', 'sidecar.dist.json'])];
+    const matchNames = (patterns: string[] | undefined): string[] => {
+      const matcher = new FileMatcher(sidecarDir, '/tmp/out/computer-sidecar', (s) => s, patterns);
+      const filter = matcher.createFilter();
+      return allCandidates
+        .filter((name) => {
+          const full = join(sidecarDir, name);
+          const stat = existsSync(full) ? statSync(full) : { isDirectory: () => false };
+          return filter(full, stat);
+        })
+        .sort();
+    };
+    expect(matchNames(win.win?.extraResources?.[0]?.filter)).toEqual([
+      'DesktopSidecar.cs',
+      'sidecar.dist.json',
+      'sidecar.exe',
+      'sidecar.manifest',
+    ]);
+    expect(matchNames(linux.linux?.extraResources?.[0]?.filter)).toEqual(['DesktopSidecar.py']);
+    expect(matchNames(mac.mac?.extraResources?.[0]?.filter)).toEqual(['DesktopSidecar.js']);
 
     // 关键 macOS 构建资产必须真实存在且未被 .gitignore 忽略。
     for (const rel of [
       'resources/mac/entitlements.mac.plist',
       'resources/icon.icns',
       'resources/computer-sidecar/DesktopSidecar.js',
+      'scripts/after-pack-mac.cjs',
     ]) {
       expect(existsSync(join(ROOT, rel)), `缺少 macOS 关键构建资产 ${rel}`).toBe(true);
       const ignored = spawnSync('git', ['check-ignore', '-q', rel], { cwd: ROOT });
@@ -833,11 +922,218 @@ describe('macOS 1.0.2 打包缺陷回归守卫（跨架构 pty 与运行期 peer
     expect(missingRuntimeImports).toEqual([]);
   });
 
-  it('★ release.yml macOS 校验与发布只认当前 matrix.arch 产物且核查 app.asar 含 zod', () => {
+  it('★ release.yml macOS 校验与发布只认当前 matrix.arch 产物、核查 app.asar 含 zod、验证 ad-hoc 开关与资源隔离', () => {
     const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
     expect(workflow).toContain('dist/CyberSlots-*-mac-"${ARCH}".dmg dist/CyberSlots-*-mac-"${ARCH}".zip');
     expect(workflow).toContain('node-pty-darwin-${other_arch}');
     expect(workflow).toContain('/node_modules/zod/index.js');
     expect(workflow).toContain('/node_modules/zod/v4/index.js');
+
+    // ad-hoc 开关只允许出现在 unnotarized 构建步骤，不得出现在 signed + notarized 步骤。
+    const signedMatch = /- name: Build & package \(signed \+ notarized\)[\s\S]*?run: node scripts\/dist\.mjs/u.exec(workflow);
+    const adhocMatch = /- name: Build & package \(ad-hoc signed, unnotarized\)[\s\S]*?run: node scripts\/dist\.mjs/u.exec(workflow);
+    expect(signedMatch).not.toBeNull();
+    expect(adhocMatch).not.toBeNull();
+    expect(signedMatch?.[0]).not.toContain('CS_MAC_ADHOC_SIGN');
+    expect(adhocMatch?.[0]).toContain("CS_MAC_ADHOC_SIGN: '1'");
+
+    // 校验段无条件核验 codesign 与死配置/异平台侧车隔离。
+    expect(workflow).toContain('app-update.yml');
+    expect(workflow).toContain('notify-sidecar');
+    expect(workflow).toContain('DesktopSidecar.js');
+    expect(workflow).toContain('for foreign_sidecar in DesktopSidecar.cs DesktopSidecar.py sidecar.manifest; do');
+    expect(workflow).toContain('codesign --verify --deep --strict --verbose=2 "$app_dir"');
+    expect(workflow).toContain('Identifier=com.cyberslots.desktop');
+    expect(workflow).toContain('Signature=adhoc');
+  });
+});
+
+describe('after-pack-mac：macOS ad-hoc 由内向外签名钩子', () => {
+  const req = createRequire(import.meta.url);
+  type SignTarget = { path: string; kind: 'macho' | 'bundle' | 'app'; depth: number };
+  const {
+    shouldRunAdHocSign,
+    isMachOFile,
+    collectAdHocSignTargets,
+    buildCodesignArgs,
+    adHocSignApp,
+  } = req('../scripts/after-pack-mac.cjs') as {
+    shouldRunAdHocSign: (context: unknown, env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform) => boolean;
+    isMachOFile: (filePath: string) => boolean;
+    collectAdHocSignTargets: (appPath: string) => SignTarget[];
+    buildCodesignArgs: (target: SignTarget, entitlementsPath?: string) => string[];
+    adHocSignApp: (
+      appPath: string,
+      opts?: { entitlementsPath?: string; execCodesign?: (args: string[]) => void },
+    ) => SignTarget[];
+  };
+
+  it('shouldRunAdHocSign 仅在 darwin + CS_MAC_ADHOC_SIGN=1 + 无 CSC_LINK 时触发', () => {
+    const darwinCtx = { electronPlatformName: 'darwin' };
+    expect(shouldRunAdHocSign(darwinCtx, { CS_MAC_ADHOC_SIGN: '1' }, 'darwin')).toBe(true);
+    expect(shouldRunAdHocSign(darwinCtx, { CS_MAC_ADHOC_SIGN: '1', CSC_LINK: '   ' }, 'darwin')).toBe(true);
+    expect(shouldRunAdHocSign(darwinCtx, { CS_MAC_ADHOC_SIGN: '1' }, 'linux')).toBe(false);
+    expect(shouldRunAdHocSign(darwinCtx, { CS_MAC_ADHOC_SIGN: '1' }, 'win32')).toBe(false);
+    expect(shouldRunAdHocSign({ electronPlatformName: 'linux' }, { CS_MAC_ADHOC_SIGN: '1' }, 'darwin')).toBe(false);
+    expect(shouldRunAdHocSign(null, { CS_MAC_ADHOC_SIGN: '1' }, 'darwin')).toBe(false);
+    expect(shouldRunAdHocSign(darwinCtx, {}, 'darwin')).toBe(false);
+    expect(shouldRunAdHocSign(darwinCtx, { CS_MAC_ADHOC_SIGN: '0' }, 'darwin')).toBe(false);
+    expect(shouldRunAdHocSign(darwinCtx, { CS_MAC_ADHOC_SIGN: '1', CSC_LINK: 'base64-cert' }, 'darwin')).toBe(false);
+  });
+
+  it('isMachOFile 精确识别 Thin 32/64 与 Fat 32/64，并排除 Java .class 与非 Mach-O 文件', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-macho-probe-'));
+    try {
+      const writeBuf = (name: string, buf: Buffer): string => {
+        const p = join(dir, name);
+        writeFileSync(p, buf);
+        return p;
+      };
+
+      const thin64Le = Buffer.alloc(32);
+      thin64Le.writeUInt32LE(0xfeedfacf, 0);
+      expect(isMachOFile(writeBuf('thin64-le', thin64Le))).toBe(true);
+
+      const thin64Be = Buffer.alloc(32);
+      thin64Be.writeUInt32BE(0xfeedfacf, 0);
+      expect(isMachOFile(writeBuf('thin64-be', thin64Be))).toBe(true);
+
+      const thin32Le = Buffer.alloc(28);
+      thin32Le.writeUInt32LE(0xfeedface, 0);
+      expect(isMachOFile(writeBuf('thin32-le', thin32Le))).toBe(true);
+
+      const thin32Be = Buffer.alloc(28);
+      thin32Be.writeUInt32BE(0xfeedface, 0);
+      expect(isMachOFile(writeBuf('thin32-be', thin32Be))).toBe(true);
+
+      const fat32 = Buffer.alloc(8 + 2 * 20);
+      fat32.writeUInt32BE(0xcafebabe, 0);
+      fat32.writeUInt32BE(2, 4);
+      expect(isMachOFile(writeBuf('fat32', fat32))).toBe(true);
+
+      const fat64 = Buffer.alloc(8 + 2 * 32);
+      fat64.writeUInt32BE(0xcafebabf, 0);
+      fat64.writeUInt32BE(2, 4);
+      expect(isMachOFile(writeBuf('fat64', fat64))).toBe(true);
+
+      // Java .class 魔数同为 0xcafebabe，但 4..7 字节主版本号 >= 45（远大于 MAX_FAT_ARCH_COUNT=16）。
+      const javaClass = Buffer.alloc(64);
+      javaClass.writeUInt32BE(0xcafebabe, 0);
+      javaClass.writeUInt16BE(0, 4);
+      javaClass.writeUInt16BE(55, 6);
+      expect(isMachOFile(writeBuf('Main.class', javaClass))).toBe(false);
+
+      const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
+      expect(isMachOFile(writeBuf('icon.png', png))).toBe(false);
+      expect(isMachOFile(writeBuf('DesktopSidecar.js', Buffer.from('#!/usr/bin/env osascript -l JavaScript\n')))).toBe(false);
+      expect(isMachOFile(writeBuf('empty', Buffer.alloc(0)))).toBe(false);
+      expect(isMachOFile(writeBuf('too-short', Buffer.alloc(16)))).toBe(false);
+      expect(isMachOFile(dir)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('★ adHocSignApp 严格按 Mach-O → .framework → 嵌套 .app → 顶层 .app 由内向外签名、跳过符号链接并在 verify 失败时抛错', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-adhoc-sign-'));
+    try {
+      const appPath = join(dir, 'CyberSlots.app');
+      const entitlementsPath = join(ROOT, 'resources/mac/entitlements.mac.plist');
+      const machO = Buffer.alloc(32);
+      machO.writeUInt32LE(0xfeedfacf, 0);
+
+      const machoFiles = [
+        'Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib',
+        'Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler',
+        'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework',
+        'Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt',
+        'Contents/Frameworks/CyberSlots Helper.app/Contents/MacOS/CyberSlots Helper',
+        'Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
+        'Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/spawn-helper',
+        'Contents/MacOS/CyberSlots',
+      ];
+      for (const rel of machoFiles) {
+        const full = join(appPath, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, machO);
+      }
+      for (const rel of ['Contents/Resources/app.asar', 'Contents/Resources/icon.icns']) {
+        const full = join(appPath, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, 'non-macho-payload');
+      }
+
+      // 真实 Electron Framework 内含 Versions/Current -> A 符号链接，遍历必须跳过防重复与乱序。
+      const versionsA = join(appPath, 'Contents/Frameworks/Electron Framework.framework/Versions/A');
+      const versionsCurrent = join(appPath, 'Contents/Frameworks/Electron Framework.framework/Versions/Current');
+      symlinkSync(versionsA, versionsCurrent, process.platform === 'win32' ? 'junction' : 'dir');
+
+      const targets = collectAdHocSignTargets(appPath);
+      const targetPaths = targets.map((t) => t.path);
+      expect(targetPaths).not.toContain(join(appPath, 'Contents/Resources/app.asar'));
+      expect(targetPaths).not.toContain(join(appPath, 'Contents/Resources/icon.icns'));
+      expect(targetPaths.some((p) => p.includes(`${join('Versions', 'Current')}`))).toBe(false);
+
+      const calls: string[][] = [];
+      adHocSignApp(appPath, {
+        entitlementsPath,
+        execCodesign: (args) => {
+          calls.push(args);
+        },
+      });
+
+      expect(calls.length).toBe(targets.length + 1);
+      const verifyCall = calls[calls.length - 1]!;
+      expect(verifyCall).toEqual(['--verify', '--deep', '--strict', '--verbose=2', appPath]);
+
+      const signCalls = calls.slice(0, -1);
+      const signedPaths = signCalls.map((args) => args[args.length - 1]!);
+      const idx = (rel: string): number => signedPaths.indexOf(rel ? join(appPath, rel) : appPath);
+
+      const electronFw = 'Contents/Frameworks/Electron Framework.framework';
+      const squirrelFw = 'Contents/Frameworks/Squirrel.framework';
+      const helperApp = 'Contents/Frameworks/CyberSlots Helper.app';
+
+      // Phase 1 Mach-O 叶子均在 Phase 2 .framework 之前
+      for (const leaf of machoFiles) {
+        expect(idx(leaf), leaf).toBeGreaterThanOrEqual(0);
+        expect(idx(leaf), leaf).toBeLessThan(idx(electronFw));
+        expect(idx(leaf), leaf).toBeLessThan(idx(squirrelFw));
+      }
+      // Phase 2 .framework 均在 Phase 3 嵌套 Helper .app 之前（即便同路径深度）
+      expect(idx(electronFw)).toBeLessThan(idx(helperApp));
+      expect(idx(squirrelFw)).toBeLessThan(idx(helperApp));
+      // Phase 3 嵌套 .app 在 Phase 4 顶层 .app 之前
+      expect(idx(helperApp)).toBeLessThan(idx(''));
+      expect(idx('')).toBe(signCalls.length - 1);
+
+      // 参数核对：严禁 --options runtime；仅 .app 附带 --entitlements
+      for (let i = 0; i < signCalls.length; i += 1) {
+        const args = signCalls[i]!;
+        const target = targets[i]!;
+        expect(args.slice(0, 4)).toEqual(['--force', '--sign', '-', '--timestamp=none']);
+        expect(args).not.toContain('--options');
+        expect(args).not.toContain('runtime');
+        expect(buildCodesignArgs(target, entitlementsPath)).toEqual(args);
+        if (target.kind === 'app') {
+          expect(args).toContain('--entitlements');
+          expect(args).toContain(entitlementsPath);
+        } else {
+          expect(args).not.toContain('--entitlements');
+        }
+      }
+
+      // 负向用例（契约 203）：--verify 失败时必须向外抛出，绝不静默吞错
+      expect(() =>
+        adHocSignApp(appPath, {
+          entitlementsPath,
+          execCodesign: (args) => {
+            if (args[0] === '--verify') throw new Error('codesign verify failed');
+          },
+        }),
+      ).toThrow(/codesign verify failed/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

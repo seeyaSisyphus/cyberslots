@@ -45,7 +45,7 @@
 #   · build-win / build-linux / build-mac 用 DIST_SKIP_CHECKS=1：类型与测试已由 verify
 #     在同一 commit 上跑过，不重复跑第二遍；打包只做各自平台的 electron-vite 构建 +
 #     占用探测 + 移动端新鲜度（含 mobile 的 tsc --noEmit）+ 中继依赖 + Electron
-#     运行时补齐 + 侧车预构建 + 产物完整性校验；配齐 Apple Secrets 时做 macOS 签名与公证，未配齐则告警并降级为未签名构建。
+#     运行时补齐 + 侧车预构建 + 产物完整性校验；配齐 Apple Secrets 时做 macOS 签名与公证，未配齐则告警并降级为 ad-hoc 自签名打包发布（无 Apple 公证，用户首次打开需在系统设置放行或去除 quarantine）。
 #   · 任一 job 失败，finalize 不运行，草稿 Release 不转正 —— 对外发布的制品必须来自
 #     过了闸口的 commit。
 #   · 紧急情况下可用 skip_checks=true 跳过 verify 的检查（默认不跳；跳过的产物视为
@@ -622,7 +622,7 @@ jobs:
             if [ -z "${!v:-}" ]; then has_sign=false; fi
           done
           if [ "$has_sign" != "true" ] && { [ "$EVENT_NAME" = "push" ] || [ "$PUBLISH" = "true" ]; }; then
-            echo "::warning::发布态 macOS 构建未配置完整签名/公证 Secrets（CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID），本次将降级为未签名打包发布"
+            echo "::warning::发布态 macOS 构建未配置完整签名/公证 Secrets（CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID），本次将降级为 ad-hoc 自签名打包发布（无 Apple 公证，用户首次打开需在系统设置放行或去除 quarantine）"
           fi
           echo "MAC_SIGNED=$has_sign" >> "$GITHUB_ENV"
 
@@ -645,13 +645,14 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: node scripts/dist.mjs --mac "--${{ matrix.arch }}"
 
-      - name: Build & package (unsigned)
+      - name: Build & package (ad-hoc signed, unnotarized)
         if: env.MAC_SIGNED != 'true'
         env:
           DIST_SKIP_CHECKS: '1'
           ELECTRON_MIRROR: ${{ env.ELECTRON_MIRROR_URL }}
           ELECTRON_BUILDER_BINARIES_MIRROR: ${{ env.EB_BINARIES_MIRROR_URL }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CS_MAC_ADHOC_SIGN: '1'
         run: node scripts/dist.mjs --mac "--${{ matrix.arch }}"
 
       - name: Verify artifacts & signatures
@@ -726,9 +727,31 @@ jobs:
                 }
               }
             " "$app_dir/Contents/Resources/app.asar"
+            res_dir="$app_dir/Contents/Resources"
+            if [ -e "$res_dir/app-update.yml" ]; then
+              echo "::error::macOS 产物不应包含死配置 app-update.yml：$res_dir/app-update.yml"
+              exit 1
+            fi
+            if [ -e "$res_dir/notify-sidecar" ]; then
+              echo "::error::macOS 产物不应包含 Windows 专属 notify-sidecar：$res_dir/notify-sidecar"
+              exit 1
+            fi
+            if [ ! -s "$res_dir/computer-sidecar/DesktopSidecar.js" ]; then
+              echo "::error::macOS 产物缺少 DesktopSidecar.js：$res_dir/computer-sidecar/DesktopSidecar.js"
+              exit 1
+            fi
+            for foreign_sidecar in DesktopSidecar.cs DesktopSidecar.py sidecar.manifest; do
+              if [ -e "$res_dir/computer-sidecar/$foreign_sidecar" ]; then
+                echo "::error::macOS 产物混入异平台侧车文件：$res_dir/computer-sidecar/$foreign_sidecar"
+                exit 1
+              fi
+            done
+            codesign --verify --deep --strict --verbose=2 "$app_dir"
+            codesign -dv "$app_dir" 2>&1 | grep -qx "Identifier=com.cyberslots.desktop"
             if [ "${MAC_SIGNED:-false}" = "true" ]; then
-              codesign --verify --deep --strict --verbose=2 "$app_dir"
               xcrun stapler validate "$app_dir"
+            else
+              codesign -dv "$app_dir" 2>&1 | grep -qx "Signature=adhoc"
             fi
           done
           hdiutil detach "$dmg_mount" -quiet

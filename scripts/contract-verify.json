@@ -5096,6 +5096,20 @@
         "src/main/engine/claude/claudeSystemRouter.ts",
         "src/main/engine/dsh/DshAdapter.ts"
       ]
+    },
+    "808": {
+      "kind": "process",
+      "verify": [
+        "test/packTarget.test.ts"
+      ],
+      "owner": [
+        "scripts/after-pack-mac.cjs",
+        "electron-builder-base.yml",
+        "electron-builder.yml",
+        "electron-builder-linux.yml",
+        "electron-builder-mac.yml",
+        ".github/workflows/release.yml"
+      ]
     }
   }
 }

@@ -2,7 +2,8 @@
 # 用法：node scripts/dist.mjs --mac（发布态，走完整打包闸口）
 #       node scripts/dist.mjs --mac --dir（仅 mac-arm64 / mac 解包目录，开发自测）
 # 公共 appId/productName/files/asarUnpack/extraResources/npmRebuild 继承 electron-builder-base.yml；
-# Windows 专有的 afterPack（exe 图标写入）不在公共配置里，macOS 包天然不会继承它。
+# Windows 专有的 afterPack（exe 图标写入，scripts/after-pack.cjs）与 notify-sidecar 不在公共配置里，
+# macOS 包使用独立的 scripts/after-pack-mac.cjs。
 extends: electron-builder-base.yml
 executableName: CyberSlots
 mac:
@@ -18,6 +19,11 @@ mac:
   entitlements: resources/mac/entitlements.mac.plist
   entitlementsInherit: resources/mac/entitlements.mac.plist
   artifactName: ${productName}-${version}-mac-${arch}.${ext}
+  extraResources:
+    - from: resources/computer-sidecar
+      to: computer-sidecar
+      filter:
+        - DesktopSidecar.js
   extendInfo:
     NSHighResolutionCapable: true
     LSMinimumSystemVersion: "13.0"
@@ -33,3 +39,6 @@ mac:
           - public.directory
 dmg:
   artifactName: ${productName}-${version}-mac-${arch}.${ext}
+# 无 Apple Secrets 降级发布（CS_MAC_ADHOC_SIGN=1 且无 CSC_LINK）时由内向外执行 ad-hoc 重签与严格校验；
+# 正式签名态（MAC_SIGNED=true）与本地未开启开关时自动 no-op，不干扰 Developer ID 签名与公证链。
+afterPack: scripts/after-pack-mac.cjs
