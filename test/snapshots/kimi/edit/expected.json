@@ -39,11 +39,6 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=712>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
       "locations": [
         "<cwd>/WIRE_EDIT.txt"
       ],
@@ -62,14 +57,19 @@
         "<cwd>/WIRE_EDIT.txt"
       ],
       "status": "completed",
-      "text": "<text:length=108>",
+      "text": "<text:length=31>",
       "toolKind": "edit",
       "toolName": "Write",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=84>",
+      "text": "<text:length=21>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=88>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -80,13 +80,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 20736,
+        "cachedInputTokens": 23296,
         "contextMax": 1048576,
-        "contextUsed": 19524,
-        "inputTokens": 38668,
-        "outputTokens": 283,
-        "totalTokens": 38951,
-        "untimedOutputTokens": 283
+        "contextUsed": 21810,
+        "inputTokens": 43457,
+        "outputTokens": 90,
+        "totalTokens": 43547,
+        "untimedOutputTokens": 90
       }
     },
     {
@@ -101,7 +101,7 @@
         "<cwd>/WIRE_EDIT.txt"
       ],
       "status": "completed",
-      "text": "<text:length=108>",
+      "text": "<text:length=31>",
       "toolKind": "edit",
       "toolName": "Write",
       "turnId": 1
@@ -109,7 +109,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=84>",
+      "text": "<text:length=88>",
       "turnId": 1
     },
     {
@@ -121,7 +121,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=108>",
+      "detail": "<text:length=31>",
       "kind": "tool_call",
       "locations": [
         "<cwd>/WIRE_EDIT.txt"
@@ -134,13 +134,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=712>",
+      "text": "<text:length=21>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=84>",
+      "text": "<text:length=88>",
       "turnId": 1
     },
     {
@@ -169,7 +169,7 @@
         "config": 1,
         "context": 4,
         "goal": 1,
-        "item.delta": 240,
+        "item.delta": 47,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 2,

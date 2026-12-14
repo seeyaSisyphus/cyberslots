@@ -10,7 +10,6 @@
     "turn.started",
     "usage.update",
     "plan.update",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -32,12 +31,7 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=506>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=15>",
+      "text": "<text:length=16>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -48,13 +42,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 18944,
+        "cachedInputTokens": 21504,
         "contextMax": 1048576,
-        "contextUsed": 19347,
-        "inputTokens": 19194,
-        "outputTokens": 153,
-        "totalTokens": 19347,
-        "untimedOutputTokens": 153
+        "contextUsed": 21706,
+        "inputTokens": 21698,
+        "outputTokens": 8,
+        "totalTokens": 21706,
+        "untimedOutputTokens": 8
       }
     },
     {
@@ -66,7 +60,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=15>",
+      "text": "<text:length=16>",
       "turnId": 1
     },
     {
@@ -78,15 +72,9 @@
   ],
   "remoteMessages": [
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=506>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=15>",
+      "text": "<text:length=16>",
       "turnId": 1
     },
     {
@@ -106,7 +94,7 @@
     "recorded": {
       "items": {
         "assistant_message": 3,
-        "reasoning": 3,
+        "reasoning": 2,
         "user_message": 2
       },
       "wsIn": {
@@ -114,9 +102,9 @@
         "config": 1,
         "context": 3,
         "goal": 1,
-        "item.delta": 150,
+        "item.delta": 6,
         "item.ended": 3,
-        "item.started": 2,
+        "item.started": 1,
         "session": 3,
         "task.list": 1,
         "todo": 1,
@@ -129,7 +117,7 @@
     "replayed": {
       "items": {
         "assistant_message": 3,
-        "reasoning": 3,
+        "reasoning": 2,
         "user_message": 2
       },
       "wsIn": {
@@ -138,7 +126,7 @@
         "context": 3,
         "goal": 1,
         "item.ended": 3,
-        "item.started": 2,
+        "item.started": 1,
         "session": 3,
         "task.list": 1,
         "todo": 1,

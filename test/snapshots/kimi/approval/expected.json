@@ -11,7 +11,6 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
     "permission.request",
     "permission.resolved",
     "text.delta",
@@ -39,11 +38,6 @@
       "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=176>",
-      "turnId": 1,
-      "type": "thinking.delta"
     },
     {
       "status": "awaiting",
@@ -94,13 +88,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 20608,
+        "cachedInputTokens": 23296,
         "contextMax": 1048576,
-        "contextUsed": 19411,
-        "inputTokens": 38652,
-        "outputTokens": 128,
-        "totalTokens": 38780,
-        "untimedOutputTokens": 128
+        "contextUsed": 21871,
+        "inputTokens": 43615,
+        "outputTokens": 85,
+        "totalTokens": 43700,
+        "untimedOutputTokens": 85
       }
     },
     {
@@ -151,12 +145,6 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=176>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
       "text": "<text:length=34>",
@@ -190,7 +178,7 @@
     "recorded": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -200,9 +188,9 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 95,
+        "item.delta": 53,
         "item.ended": 5,
-        "item.started": 3,
+        "item.started": 2,
         "item.updated": 6,
         "session": 5,
         "task": 4,
@@ -217,7 +205,7 @@
     "replayed": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -228,7 +216,7 @@
         "goal": 1,
         "interaction": 3,
         "item.ended": 5,
-        "item.started": 3,
+        "item.started": 2,
         "item.updated": 6,
         "session": 5,
         "task": 4,

@@ -73,7 +73,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=394>",
+      "text": "<text:length=387>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1,
@@ -91,13 +91,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 20608,
+        "cachedInputTokens": 23296,
         "contextMax": 1048576,
-        "contextUsed": 19387,
-        "inputTokens": 38568,
-        "outputTokens": 93,
-        "totalTokens": 38661,
-        "untimedOutputTokens": 93
+        "contextUsed": 21890,
+        "inputTokens": 43576,
+        "outputTokens": 91,
+        "totalTokens": 43667,
+        "untimedOutputTokens": 91
       }
     },
     {
@@ -109,12 +109,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=747>",
+      "text": "<text:length=945>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=10>",
+      "text": "<text:length=62>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -125,13 +125,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 19328,
+        "cachedInputTokens": 21888,
         "contextMax": 1048576,
-        "contextUsed": 19780,
-        "inputTokens": 19610,
-        "outputTokens": 170,
-        "totalTokens": 19780,
-        "untimedOutputTokens": 170
+        "contextUsed": 22356,
+        "inputTokens": 22125,
+        "outputTokens": 231,
+        "totalTokens": 22356,
+        "untimedOutputTokens": 231
       }
     },
     {
@@ -143,7 +143,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=394>",
+      "text": "<text:length=387>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1
@@ -174,7 +174,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=10>",
+      "text": "<text:length=62>",
       "turnId": 2
     },
     {
@@ -186,7 +186,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=394>",
+      "detail": "<text:length=387>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
@@ -207,13 +207,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=747>",
+      "text": "<text:length=945>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=10>",
+      "text": "<text:length=62>",
       "turnId": 2
     },
     {
@@ -244,7 +244,7 @@
         "context": 6,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 206,
+        "item.delta": 265,
         "item.ended": 8,
         "item.started": 4,
         "item.updated": 5,

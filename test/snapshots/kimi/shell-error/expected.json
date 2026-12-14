@@ -38,11 +38,6 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=42>",
-      "turnId": 1,
-      "type": "text.delta"
-    },
-    {
       "status": "in_progress",
       "toolKind": "execute",
       "toolName": "Bash",
@@ -51,14 +46,14 @@
     },
     {
       "status": "failed",
-      "text": "<text:length=106>",
+      "text": "<text:length=90>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=313>",
+      "text": "<text:length=257>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -69,13 +64,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 20480,
+        "cachedInputTokens": 23296,
         "contextMax": 1048576,
-        "contextUsed": 19388,
-        "inputTokens": 38501,
-        "outputTokens": 136,
-        "totalTokens": 38637,
-        "untimedOutputTokens": 136
+        "contextUsed": 21883,
+        "inputTokens": 43504,
+        "outputTokens": 125,
+        "totalTokens": 43629,
+        "untimedOutputTokens": 125
       }
     },
     {
@@ -87,7 +82,7 @@
     {
       "kind": "tool_call",
       "status": "failed",
-      "text": "<text:length=106>",
+      "text": "<text:length=90>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1
@@ -95,7 +90,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=42><text:length=313>",
+      "text": "<text:length=257>",
       "turnId": 1
     },
     {
@@ -107,7 +102,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=106>",
+      "detail": "<text:length=90>",
       "kind": "tool_call",
       "status": "failed",
       "toolKind": "execute",
@@ -117,7 +112,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=42><text:length=313>",
+      "text": "<text:length=257>",
       "turnId": 1
     },
     {
@@ -136,7 +131,7 @@
     },
     "recorded": {
       "items": {
-        "assistant_message": 4,
+        "assistant_message": 2,
         "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
@@ -146,9 +141,9 @@
         "config": 1,
         "context": 4,
         "goal": 1,
-        "item.delta": 104,
-        "item.ended": 6,
-        "item.started": 3,
+        "item.delta": 93,
+        "item.ended": 5,
+        "item.started": 2,
         "item.updated": 3,
         "session": 3,
         "task": 4,
@@ -162,7 +157,7 @@
     },
     "replayed": {
       "items": {
-        "assistant_message": 4,
+        "assistant_message": 2,
         "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
@@ -172,8 +167,8 @@
         "config": 1,
         "context": 4,
         "goal": 1,
-        "item.ended": 6,
-        "item.started": 3,
+        "item.ended": 5,
+        "item.started": 2,
         "item.updated": 3,
         "session": 3,
         "task": 4,
