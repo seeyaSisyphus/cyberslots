@@ -54,7 +54,7 @@ jobs:
       # Default off on push/PR: uploading ~150MB dist/ on every commit exhausts the 0.5 GB Actions storage quota.
       - name: Upload Desktop Artifact
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_artifact == true }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cyberslots-desktop
           path: dist/
