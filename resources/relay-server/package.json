@@ -2,5 +2,5 @@
   "name": "cyberslots-relay",
   "version": "1.0.0",
   "private": true,
-  "dependencies": { "ws": "^8.18.0" }
+  "dependencies": { "ws": "^8.23.0" }
 }
