@@ -94,7 +94,7 @@
     "@agentclientprotocol/sdk": "0.23.0",
     "@lydell/node-pty": "1.1.0",
     "diff": "^8.0.4",
-    "mammoth": "1.12.1",
+    "mammoth": "1.12.3",
     "pdfjs-dist": "5.4.296",
     "playwright-core": "1.62.1",
     "read-excel-file": "9.3.10",
