@@ -193,6 +193,8 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   /** 揭示条 id（`aria-controls` 指向它）。按消息 id 派生 —— 同会话内消息 id 唯一。 */
   const wfDescId = `wf-desc-${msg.id}`;
   const reasonText = failure.text || t(WORKFLOW_FAILURE_MISSING_KEY);
+  const hasDescRow = Boolean(descText && descOpen);
+  const hasContentAboveBody = hasMetaRow || hasDescRow || failure.show;
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -320,67 +322,15 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
         )}
       </div>
 
-      {/* 失败原因块：位于卡头与 meta/阶段列表之间，**在内容滚动容器之外**，也不随卡级
-          `open` 消失 —— 它回答的是「这张卡为什么失败」，属于卡头级信息而不是列表明细。
-          中性底衬、无红框、无扫描线（契约 81/300）：失败信号由卡头红 ∞ 与标题色承担。 */}
-      {failure.show && (
-        <div data-workflow-failure="1" className="border-t border-line/60 bg-bg-canvas/20 px-3.5 py-2">
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-err">
-              <CircleAlert size={10} aria-hidden />
-              {t('workflowFailureReason')}
-            </span>
-            <div className="flex shrink-0 items-center gap-1">
-              {failure.text && (
-                <button
-                  type="button"
-                  aria-expanded={cardState.reasonOpen}
-                  aria-controls={wfFailureId}
-                  onClick={() => toggleWorkflowCardHeader(cardKey, 'reason')}
-                  className="rounded px-1.5 py-0.5 text-[10.5px] text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
-                >
-                  {cardState.reasonOpen ? t('collapse') : t('expand')}
-                </button>
-              )}
-              {failure.text && (
-                <Tip content={isCopied('reason') ? t('copied') : t('workflowCopyReason')}>
-                  <button
-                    type="button"
-                    aria-label={t('workflowCopyReason')}
-                    onClick={() => void copy(failure.text, 'reason')}
-                    className="flex h-6 w-6 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
-                  >
-                    {isCopied('reason') ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
-                  </button>
-                </Tip>
-              )}
-            </div>
-          </div>
-          <div
-            id={wfFailureId}
-            data-workflow-failure-body="1"
-            className={`whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft ${
-              cardState.reasonOpen
-                ? `${inlineDetailEnabled ? 'max-h-[240px]' : 'max-h-[120px]'} overflow-y-auto scroll-quiet`
-                : 'line-clamp-2'
-            }`}
-          >
-            {reasonText}
-          </div>
-        </div>
-      )}
-
       {/* 卡级折叠**只收起 step 列表** —— 用量行、阶段摘要行（阶段标题 + 计数）与底部结论
-          摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
-          摘要照样在屏上）。这同时是「一次点击一个意图」的前提：阶段行在折叠态下可点，
-          否则「点阶段要点两下」根本无从发生。 */}
-      {/* 聚合用量行（**纯读数行**）：结构化指标分段呈现，有读数才渲染、零读数整行不渲染。
-          说明触发器不在这里（已在卡头，见卡头条注释）—— 它若挂本行，零读数时本行就只剩
-          一个右端图标、读成一条空条（用户 2026-10-12 报障）。 */}
+          摘要**恒在**。全卡单一底色，仅卡头下方首个可见块挂一条极淡 `border-t`（运行态有
+          `card-sweep` 时不叠线，公理 D1/D4）；其余块之间纯靠留白与字号层次区分。 */}
+      {/* 聚合用量行（**纯读数行**）：Tokens / 工具调用 / 总耗时始终并排在同一行、紧跟卡头下方，
+          有读数才渲染、零读数整行不渲染。说明触发器已在卡头。 */}
       {hasMetaRow && (
         <div
           data-meta-row
-          className={`flex flex-wrap items-center gap-x-4 gap-y-1 ${showSweep ? '' : 'border-t border-line/60 '}bg-bg-canvas/30 px-3.5 py-1.5 font-mono text-[11px] text-ink-faint`}
+          className={`flex flex-wrap items-center gap-x-4 gap-y-1 ${showSweep ? '' : 'border-t border-line/50 '}px-3.5 pt-2 pb-1 font-mono text-[11px] text-ink-faint`}
         >
           {usage && usage.totalTokens > 0 && (
             <span className="flex items-center gap-1.5">
@@ -407,14 +357,83 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
 
       {/* 说明揭示条：随 ⓘ 开合，紧贴统计行下方、内容区之外 —— 内容区有 `max-h-[440px]`
           滚动限高，说明放进去会被滚动裁掉。 */}
-      {descText && descOpen && (
+      {hasDescRow && (
         <div
           id={wfDescId}
-          className={`${showSweep && !hasMetaRow ? '' : 'border-t border-line/60 '}bg-bg-canvas/20 px-3.5 py-2 text-[11.5px] leading-relaxed text-ink-soft whitespace-pre-wrap ${
+          className={`${showSweep || hasMetaRow ? '' : 'border-t border-line/50 '}px-3.5 ${hasMetaRow ? 'pt-1.5 pb-1' : 'pt-2 pb-1'} text-[11.5px] leading-relaxed text-ink-soft whitespace-pre-wrap ${
             inlineDetailEnabled ? '' : 'max-h-[120px] overflow-y-auto scroll-quiet'
           }`.trim()}
         >
           {descText}
+        </div>
+      )}
+
+      {/* 失败原因块：位于读数行下方、内容滚动容器之外，也不随卡级 `open` 消失。
+          全卡同底、无红框（契约 81）；有真实正文时用内缩纯左细红线，无正文时收成单行安静提示。 */}
+      {failure.show && (
+        <div
+          data-workflow-failure="1"
+          className={`${showSweep || hasMetaRow || hasDescRow ? '' : 'border-t border-line/50 '}px-3.5 ${
+            failure.text
+              ? hasMetaRow || hasDescRow
+                ? 'pt-2 pb-1'
+                : 'pt-2.5 pb-1'
+              : hasMetaRow || hasDescRow
+                ? 'pt-1.5 pb-0.5'
+                : 'pt-2.5 pb-0.5'
+          }`}
+        >
+          {failure.text ? (
+            <div className="border-l-2 border-err/50 pl-2.5">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-err">
+                  <CircleAlert size={10} aria-hidden />
+                  {t('workflowFailureReason')}
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-expanded={cardState.reasonOpen}
+                    aria-controls={wfFailureId}
+                    onClick={() => toggleWorkflowCardHeader(cardKey, 'reason')}
+                    className="rounded px-1.5 py-0.5 text-[10.5px] text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                  >
+                    {cardState.reasonOpen ? t('collapse') : t('expand')}
+                  </button>
+                  <Tip content={isCopied('reason') ? t('copied') : t('workflowCopyReason')}>
+                    <button
+                      type="button"
+                      aria-label={t('workflowCopyReason')}
+                      onClick={() => void copy(failure.text, 'reason')}
+                      className="flex h-6 w-6 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                    >
+                      {isCopied('reason') ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                    </button>
+                  </Tip>
+                </div>
+              </div>
+              <div
+                id={wfFailureId}
+                data-workflow-failure-body="1"
+                className={`whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft ${
+                  cardState.reasonOpen
+                    ? `${inlineDetailEnabled ? 'max-h-[240px]' : 'max-h-[120px]'} overflow-y-auto scroll-quiet`
+                    : 'line-clamp-2'
+                }`}
+              >
+                {reasonText}
+              </div>
+            </div>
+          ) : (
+            <div
+              id={wfFailureId}
+              data-workflow-failure-body="1"
+              className="flex items-start gap-1.5 text-[11.5px] leading-[18px] text-ink-soft"
+            >
+              <CircleAlert size={12} aria-hidden className="mt-[3px] shrink-0 text-err/80" />
+              <span>{reasonText}</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -425,14 +444,22 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
           内容区滚动条走 `.scroll-quiet`。挂载 `scrollbarGutter: 'stable'` 常驻预留滚动条槽位，
           杜绝展开子代理列表生成垂直滚动条时可用宽度突变导致右侧指标横向左移抖动。 */}
       <div
-        className={`${inlineDetailEnabled ? 'max-h-[440px]' : 'max-h-[200px]'} overflow-y-auto ${showSweep && !hasMetaRow && !(descText && descOpen) ? '' : 'border-t border-line/60 '}bg-bg-panel/40 pl-3.5 pr-2.5 py-2.5 space-y-3 scroll-quiet [scrollbar-gutter:stable]`}
+        className={`${inlineDetailEnabled ? 'max-h-[440px]' : 'max-h-[200px]'} overflow-y-auto ${showSweep || hasContentAboveBody ? '' : 'border-t border-line/50 '}pl-3.5 pr-2.5 ${
+          hasContentAboveBody
+            ? failure.show && !failure.text && memberCount === 0
+              ? 'pt-0.5 pb-2.5'
+              : 'pt-2 pb-2.5'
+            : 'py-2.5'
+        } space-y-3 scroll-quiet [scrollbar-gutter:stable]`}
         style={{ scrollbarGutter: 'stable' }}
       >
         {/* 空态按生命周期分流（`workflowEmptyStateKey`）：终态零成员不再显示「等待子代理…」；
             判据看成员总数而不是阶段数 —— Claude 预建的 `agents: []` 空阶段曾让阶段行门禁为真，
             导致 0 成员卡既不显示空态句、又渲染一个「Phase 1」空阶段头。 */}
         {memberCount === 0 && (
-          <div className="py-2 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(msg.status))}</div>
+          <div className={`${failure.show && !failure.text ? 'py-0.5' : 'py-1'} text-[11.5px] text-ink-faint`}>
+            {t(workflowEmptyStateKey(msg.status))}
+          </div>
         )}
         {phaseCount > 0 && phases.map((phase, phaseIdx) => {
           const {

@@ -980,10 +980,10 @@ describe('桌面端动态工作流卡接线', () => {
     }
   });
 
-  it('★ 有读数时统计行仍是完整元信息行（分隔线 + 底衬），读数在左、触发器不在其中', async () => {
-    // 与上一条对偶：读数行只在**有读数**时出现，且说明触发器不再挂在行内（挂卡头），
-    // 故读数占满整行、不再被 `ml-auto` 的触发器挤出一段空位。
-    // 「能红」自检：把 `hasMetaRow` 改恒 `false` 必红。
+  it('★ 有读数时统计行单底色平铺（仅首个可见块挂头身细线），读数在左、触发器不在其中', async () => {
+    // 与上一条对偶：读数行只在**有读数**时出现，且紧跟卡头下方与卡面共用同一底色
+    // （去掉 bg-bg-canvas 暗底夹层与下方重复 border-t / bg-bg-panel 叠色）。
+    // 「能红」自检：把 `hasMetaRow` 改恒 `false` 或恢复暗底夹层必红。
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -1013,16 +1013,20 @@ describe('桌面端动态工作流卡接线', () => {
       await act(async () => root.render(<MessageItem msg={msg} sessionId="s-stats" />));
       const row = host.querySelector<HTMLElement>('[data-meta-row]');
       expect(row, '有读数 ⇒ 统计行必须在场').toBeTruthy();
-      expect(row!.className, '统计行必须保留分隔线').toContain('border-t');
-      expect(row!.className, '统计行必须保留底衬').toContain('bg-bg-canvas');
+      expect(row!.className, '终态卡头下方首个可见块必须保留头身细线').toContain('border-t');
+      expect(row!.className, '全卡单一底色：统计行不得再挂 bg-bg-canvas 暗底夹层').not.toContain('bg-bg-canvas');
       expect(row!.className, '统计行必须保留换行能力（窄屏读数折行）').toContain('flex-wrap');
       expect(row!.textContent, '读数必须在行内渲染').toContain('1.2k');
+      const body = row!.nextElementSibling as HTMLElement | null;
+      expect(body, '内容区紧随统计行').toBeTruthy();
+      expect(body!.className, '内容区不得再叠第二条 border-t').not.toContain('border-t');
+      expect(body!.className, '内容区不得再重复叠 bg-bg-panel').not.toContain('bg-bg-panel');
       expect(
         host.querySelector('[aria-label="工作流说明"]')?.closest('[data-meta-row]'),
         '说明触发器已上提卡头，不得再混进读数行',
       ).toBeNull();
 
-      // 运行态（showSweep === true）：紧邻 .card-sweep 的统计行 / 阶段区不得再挂 border-t 叠线（公理 D4）
+      // 运行态（showSweep === true）：紧邻 .card-sweep 的统计行与下方内容区均不得挂 border-t 叠线（公理 D4）
       const runningMsg: UnifiedMessage = {
         ...msg,
         id: 'm-wf-stats-running',
@@ -1039,7 +1043,10 @@ describe('桌面端动态工作流卡接线', () => {
       await act(async () => root.render(<MessageItem msg={runningMsg} sessionId="s-stats-run" />));
       const sweep = host.querySelector<HTMLElement>('.card-sweep');
       expect(sweep).toBeTruthy();
-      expect(sweep!.nextElementSibling?.className).not.toContain('border-t');
+      const runningNext = sweep!.nextElementSibling as HTMLElement | null;
+      expect(runningNext?.hasAttribute('data-meta-row')).toBe(true);
+      expect(runningNext!.className).not.toContain('border-t');
+      expect(runningNext!.nextElementSibling?.className).not.toContain('border-t');
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -1342,9 +1349,10 @@ describe('桌面端动态工作流失败卡', () => {
     phases?: WorkflowPhaseView[];
     agentsTotal?: number;
     agentsDone?: number;
+    usage?: { totalTokens: number; toolUses: number; durationMs: number };
   }
 
-  function makeWorkflowMsg(f: WfFixture): UnifiedMessage {
+  function makeWorkflowMsg(f: WfFixture): Extract<UnifiedMessage, { kind: 'tool_call' }> {
     return {
       id: f.id ?? 'm-wf-failure',
       turnId: 1,
@@ -1364,6 +1372,7 @@ describe('桌面端动态工作流失败卡', () => {
           agentsDone: f.agentsDone ?? 0,
           ...(f.error !== undefined ? { error: f.error } : {}),
           ...(f.summary !== undefined ? { summary: f.summary } : {}),
+          ...(f.usage !== undefined ? { usage: f.usage } : {}),
         },
       },
     };
@@ -1412,8 +1421,18 @@ describe('桌面端动态工作流失败卡', () => {
         header!.textContent,
         '0 成员时卡头不得出现「N 个阶段」（预建空阶段不渲染）',
       ).not.toContain('个阶段');
-      const failure = host.querySelector('[data-workflow-failure]');
+      const failure = host.querySelector<HTMLElement>('[data-workflow-failure]');
       expect(failure, '失败卡必须渲染失败原因块').toBeTruthy();
+      expect(failure!.className, '无 metaRow/descRow 时 failure 作为首个可见块挂头身细线').toContain('border-t');
+      expect(failure!.className, '失败原因块不得再挂 bg-bg-canvas 暗底夹层').not.toContain('bg-bg-canvas');
+      expect(failure!.className, '外层无四边红框（契约 81）').not.toContain('border-err');
+      expect(failure!.nextElementSibling?.className, '内容区紧随 failure，不得再叠 border-t').not.toContain('border-t');
+      expect(failure!.querySelector('.border-l-2')?.className, '有真实错误正文时使用纯左细红线').toContain('border-err/50');
+      expect(failure!.outerHTML, '纯左细红线不加淡红底衬').not.toContain('bg-err/');
+      expect(
+        [...card!.children].filter((el) => el.className.split(/\s+/).includes('border-t')),
+        '终态卡片直属区块严格只有 1 条头身 border-t',
+      ).toHaveLength(1);
       expect(failure!.textContent, '原因块要有小标题').toContain('失败原因');
       expect(failure!.textContent, '原因正文必须来自 error').toContain('派发被拒绝');
       expect(failure!.textContent, '清洗必须保留换行').toContain('第二行');
@@ -1464,24 +1483,46 @@ describe('桌面端动态工作流失败卡', () => {
         failure!.closest('.max-h-\\[440px\\]'),
         '原因块不得放进内容滚动容器（折叠/滚动都不得把它裁掉）',
       ).toBeNull();
+
+      const header = host.querySelector<HTMLButtonElement>('[data-workflow-header]');
+      await act(async () => {
+        header?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(host.querySelector('[data-workflow-failure]'), '折叠卡头只收 step 列表，原因块不消失').not.toBeNull();
     } finally {
       await cleanup();
     }
   });
 
-  it('★ 缺原因：显示「引擎未提供失败原因」，卡头禁用且不渲染复制/展开/箭头', async () => {
+  it('★ 缺原因：单行安静兜底无冗余标题与按钮，读数行在失败提示之前，卡头禁用', async () => {
     // 能红点：`headerIntent` 仍为 'reason'（或按 hasPhases 判）时，卡头可点、箭头在、
     // 空 text 仍渲染复制/展开按钮；不接共享兜底键时也不会有「引擎未提供失败原因」。
     const { host, cleanup } = await renderCard(makeWorkflowMsg({
       status: 'failed',
       phases: [{ title: 'Phase 1', agents: [] }],
       agentsTotal: 0,
+      usage: { totalTokens: 0, toolUses: 0, durationMs: 700 },
     }));
 
     try {
-      const failure = host.querySelector('[data-workflow-failure]');
+      const metaRow = host.querySelector('[data-meta-row]');
+      const failure = host.querySelector<HTMLElement>('[data-workflow-failure]');
+      expect(metaRow, '有耗时读数时仍保留单行统计行').toBeTruthy();
+      expect(metaRow!.textContent).toContain('0.7s');
+      expect(metaRow!.className).toContain('border-t');
+      expect(metaRow!.className).not.toContain('bg-bg-canvas');
       expect(failure).toBeTruthy();
+      expect(failure!.className, '失败提示不得再挂 bg-bg-canvas 暗底夹层').not.toContain('bg-bg-canvas');
+      expect(failure!.outerHTML, '无红底衬').not.toContain('bg-err/');
+      expect(failure!.querySelector('.border-l-2'), '无错误正文不画左细红线').toBeNull();
+      expect(
+        metaRow!.compareDocumentPosition(failure!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        '读数行必须排在失败提示之前，不夹在失败原因与空态之间',
+      ).toBeTruthy();
+      expect(failure!.className, '读数行已在上方，失败提示不再叠 border-t').not.toContain('border-t');
+      expect(failure!.nextElementSibling?.className, '内容区不再叠 border-t').not.toContain('border-t');
       expect(failure!.textContent).toContain('引擎未提供失败原因');
+      expect(failure!.querySelector('.uppercase'), '无错误原文时不渲染冗余大写标题栏').toBeNull();
       expect(failure!.querySelector('button'), '没有可复制/可展开的内容时不得渲染按钮').toBeNull();
 
       const header = host.querySelector<HTMLButtonElement>('[data-workflow-header]');
@@ -1491,6 +1532,94 @@ describe('桌面端动态工作流失败卡', () => {
       expect(host.querySelector('[data-workflow-header-arrow]'), '禁用卡头不渲染行尾箭头').toBeNull();
     } finally {
       await cleanup();
+    }
+  });
+
+  it('★ 缺原因且无读数：failure 作为首个可见块挂唯一 border-t，内容区不叠线', async () => {
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      id: 'm-wf-missing-bare',
+      status: 'failed',
+      phases: [{ title: 'Phase 1', agents: [] }],
+      agentsTotal: 0,
+    }));
+
+    try {
+      const card = host.querySelector<HTMLElement>('[data-workflow-card]')!;
+      expect(host.querySelector('[data-meta-row]')).toBeNull();
+      const failure = host.querySelector<HTMLElement>('[data-workflow-failure]');
+      expect(failure).toBeTruthy();
+      expect(failure!.className, '首个可见块挂头身细线').toContain('border-t');
+      expect(failure!.className).not.toContain('bg-bg-canvas');
+      expect(failure!.outerHTML).not.toContain('bg-err/');
+      expect(failure!.nextElementSibling?.className, '内容区不得再叠 border-t').not.toContain('border-t');
+      expect(
+        [...card.children].filter((el) => el.className.split(/\s+/).includes('border-t')),
+      ).toHaveLength(1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('★ 单底色边界矩阵：三读数同排、仅说明展开（终态/运行态）、说明+失败共存', async () => {
+    // 1. 完整三读数同排留在 [data-meta-row]
+    const allStats = await renderCard(makeWorkflowMsg({
+      id: 'm-wf-all-stats',
+      status: 'completed',
+      usage: { totalTokens: 2_270_000, toolUses: 42, durationMs: 1_190_000 },
+    }));
+    try {
+      const row = allStats.host.querySelector<HTMLElement>('[data-meta-row]');
+      expect(row).toBeTruthy();
+      expect(row!.textContent).toContain('2.27M');
+      expect(row!.textContent).toContain('42');
+      expect(row!.textContent).toContain('19m 50s');
+      expect(row!.className).not.toContain('bg-bg-canvas');
+    } finally {
+      await allStats.cleanup();
+    }
+
+    // 2. 无 metaRow 仅说明展开：终态只有 descRow 挂 border-t；运行态 showSweep 下全卡 0 条 border-t
+    const descMsg = (id: string, status: WfFixture['status']): UnifiedMessage => {
+      const base = makeWorkflowMsg({ id, status, error: status === 'failed' ? '出错了' : undefined });
+      return {
+        ...base,
+        content: {
+          workflow: {
+            ...base.content!.workflow!,
+            description: 'DESC_ONLY',
+            ...(status === 'in_progress'
+              ? { phases: [{ title: 'P1', agents: [{ id: 'a1', label: 'A1', state: 'running', toolCalls: 0 }] }], agentsTotal: 1 }
+              : {}),
+          },
+        },
+      };
+    };
+    const descFailed = await renderCard(descMsg('m-wf-desc-failed', 'failed'));
+    try {
+      const trigger = descFailed.host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]')!;
+      await act(async () => trigger.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const card = descFailed.host.querySelector<HTMLElement>('[data-workflow-card]')!;
+      const desc = descFailed.host.querySelector<HTMLElement>('#wf-desc-m-wf-desc-failed')!;
+      const failure = descFailed.host.querySelector<HTMLElement>('[data-workflow-failure]')!;
+      expect(desc.className).toContain('border-t');
+      expect(desc.className).not.toContain('bg-bg-canvas');
+      expect(desc.compareDocumentPosition(failure) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(failure.className).not.toContain('border-t');
+      expect(failure.nextElementSibling?.className).not.toContain('border-t');
+      expect([...card.children].filter((el) => el.className.split(/\s+/).includes('border-t'))).toHaveLength(1);
+    } finally {
+      await descFailed.cleanup();
+    }
+
+    const descRunning = await renderCard(descMsg('m-wf-desc-run', 'in_progress'));
+    try {
+      const trigger = descRunning.host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]')!;
+      await act(async () => trigger.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const card = descRunning.host.querySelector<HTMLElement>('[data-workflow-card]')!;
+      expect(card.querySelector('.card-sweep')).toBeTruthy();
+      expect([...card.children].filter((el) => el.className.split(/\s+/).includes('border-t'))).toHaveLength(0);
+    } finally {
+      await descRunning.cleanup();
     }
   });
 
