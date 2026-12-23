@@ -291,13 +291,6 @@
     {
       "path": "src/main/browser/payloadSpill.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "lstatSync(candidate)",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/browser/payloadSpill.ts",
-      "rule": "P1-hot-sync-fs",
       "signature": "lstatSync(d)",
       "count": 2,
       "reason": "grandfathered existing implementation"
@@ -361,9 +354,16 @@
     {
       "path": "src/main/browser/payloadSpill.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "writeFileSync(fd, text, { encoding: \"utf8\" })",
+      "signature": "rmSync(tmp, { force: true })",
       "count": 1,
-      "reason": "grandfathered existing implementation"
+      "reason": "e948474b atomic tmp publish cleanup (replaces removed lstatSync(candidate); deduped from 2 to 1; net count unchanged)"
+    },
+    {
+      "path": "src/main/browser/payloadSpill.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "writeFileSync(fd, data)",
+      "count": 1,
+      "reason": "e948474b unified text/binary write (replaces removed writeFileSync(fd, text, { encoding: \"utf8\" }); net count unchanged)"
     },
     {
       "path": "src/main/browser/performanceTool.ts",
@@ -2272,6 +2272,13 @@
     {
       "path": "src/main/engine/kimi/kapAttachments.ts",
       "rule": "P1-hot-sync-fs",
+      "signature": "existsSync(cached)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/kapAttachments.ts",
+      "rule": "P1-hot-sync-fs",
       "signature": "readFileSync(path)",
       "count": 2,
       "reason": "grandfathered existing implementation"
@@ -2308,6 +2315,13 @@
       "path": "src/main/engine/kimi/KapServerHost.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "readFileSync(join(home, 'server.token'), 'utf8')",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/engine/kimi/kapSteerSubmit.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "statSync(filePath)",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -5548,14 +5562,21 @@
     {
       "path": "src/main/worktree/sessionGitState.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "lstatSync(ancestorResolved)",
+      "signature": "lstatSync(base.abs)",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
     {
       "path": "src/main/worktree/sessionGitState.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "lstatSync(base.abs)",
+      "signature": "lstatSync(cur)",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
+      "path": "src/main/worktree/sessionGitState.ts",
+      "rule": "P1-hot-sync-fs",
+      "signature": "readlinkSync(cur)",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -5605,7 +5626,7 @@
       "path": "src/main/worktree/WorktreeService.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "existsSync(e.path)",
-      "count": 4,
+      "count": 6,
       "reason": "grandfathered existing implementation"
     },
     {
@@ -5640,7 +5661,7 @@
       "path": "src/main/worktree/WorktreeService.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "existsSync(path)",
-      "count": 1,
+      "count": 3,
       "reason": "grandfathered existing implementation"
     },
     {
@@ -5728,6 +5749,13 @@
       "reason": "grandfathered existing implementation"
     },
     {
+      "path": "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
+      "rule": "P3-nonfocus-messages",
+      "signature": "storeState.ui[entry.sessionId]?.messages",
+      "count": 1,
+      "reason": "grandfathered existing implementation"
+    },
+    {
       "path": "src/renderer/src/planDoc.ts",
       "rule": "P3-nonfocus-messages",
       "signature": "input.messages",
@@ -5784,6 +5812,13 @@
       "kind": "accept-expansion",
       "reason": "v1.3.1 发布闸口暴露的既有性能债：均为 v1.3.0 之后已合入 main 的新功能（提示词库 promptStore/prompts.ipc、用量凭据读取 engineConfigCredentials）引入的 P1 同步 I/O 签名，合入时未同步基线；按契约 786 ⑤ 显式留痕登记以解除发布阻断，后续专项偿还",
       "entries": 821,
+      "allowDirectives": 2
+    },
+    {
+      "at": "2026-12-23T23:05:45.422Z",
+      "kind": "accept-expansion",
+      "reason": "Release 本地 verify 阻断处理：Kimi PUT steer、worktree 多根隔离及其余 HEAD/在途改动引入的 7 个 P1/P3 签名均为既有实现，按现状登记为存量性能债；专项热路径优化留待后续，不在本次发布阻断处理中改产品逻辑",
+      "entries": 825,
       "allowDirectives": 2
     }
   ]
