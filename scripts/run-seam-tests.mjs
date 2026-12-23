@@ -254,6 +254,41 @@ function runSelftest() {
   if (codecPlan.matched.some((p) => p.id === 'usage-pricing-rollup')) {
     throw new Error('[check:seam --selftest] 修改 dshCodec.ts 不应双倍命中 usage-pricing-rollup');
   }
+  for (const trigger of [
+    'src/shared/engineCertification.ts',
+    'test/snapshots/pi/basic-turn/snapshot.json',
+    'scripts/engine-scenario-coverage.json',
+  ]) {
+    const covPlan = planSeamExecution([trigger], config);
+    if (
+      !covPlan.matched.some((p) => p.id === 'engine-scenario-coverage') ||
+      !covPlan.vitestTargets.includes('test/engineScenarioCoverageTable.test.ts')
+    ) {
+      throw new Error(`[check:seam --selftest] 修改 ${trigger} 未命中 engine-scenario-coverage 及其新鲜度测试`);
+    }
+  }
+  if (planSeamExecution(['src/main/usage/pricing.ts'], config).matched.some((p) => p.id === 'engine-scenario-coverage')) {
+    throw new Error('[check:seam --selftest] 无关文件 src/main/usage/pricing.ts 不应误命中 engine-scenario-coverage');
+  }
+  for (const trigger of [
+    'src/main/browser/screenshotTool.ts',
+    'src/main/browser/screenshotProvenance.ts',
+    'src/main/browser/payloadSpill.ts',
+    'src/main/browser/pageEnvironment.ts',
+  ]) {
+    const browserPlan = planSeamExecution([trigger], config);
+    if (
+      !browserPlan.matched.some((p) => p.id === 'browser-evidence-tools') ||
+      !browserPlan.vitestTargets.includes('src/main/browser/payloadSpill.test.ts') ||
+      !browserPlan.scriptTargets.includes('scripts/perf-hygiene-guard.mjs')
+    ) {
+      throw new Error(`[check:seam --selftest] 修改 ${trigger} 未命中 browser-evidence-tools 及其性能卫生守卫`);
+    }
+  }
+  if (planSeamExecution(['src/main/usage/pricing.ts'], config).matched.some((p) => p.id === 'browser-evidence-tools')) {
+    throw new Error('[check:seam --selftest] 无关文件 src/main/usage/pricing.ts 不应误命中 browser-evidence-tools');
+  }
+
   // 2) 反例（BP-PROC-005）：指向不存在的测试文件必须 fail-closed 报错
   let missingThrew = false;
   try {

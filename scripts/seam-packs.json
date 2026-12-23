@@ -680,6 +680,42 @@
         "test/e2e/scenarios/promptForms.scenario.ts",
         "test/e2e/scenarios/mobilePrompts.scenario.ts"
       ]
+    },
+    {
+      "id": "engine-scenario-coverage",
+      "description": "引擎认证版本、档位、矩阵或录制快照元数据变动时强制校验覆盖总表新鲜度（防 0cf012fd 类派生总表漂移）",
+      "patterns": [
+        "src/shared/engineCertification.ts",
+        "src/shared/engineTiers.ts",
+        "scripts/engine-scenario-extras.json",
+        "scripts/engine-scenario-gaps.json",
+        "scripts/engine-scenario-coverage.json",
+        "test/engineScenarioMatrix.test.ts",
+        "test/snapshots/*/*/snapshot.json"
+      ],
+      "vitest": [
+        "test/engineScenarioCoverageTable.test.ts"
+      ],
+      "scripts": []
+    },
+    {
+      "id": "browser-evidence-tools",
+      "description": "内置浏览器截图取证、大载荷落盘与可见签名改动触发对应单测与性能卫生守卫（防 e948474b 类漏字段与同步 fs 回归）",
+      "patterns": [
+        "src/main/browser/screenshotTool.ts",
+        "src/main/browser/screenshotProvenance.ts",
+        "src/main/browser/payloadSpill.ts",
+        "src/main/browser/pageEnvironment.ts"
+      ],
+      "vitest": [
+        "src/main/browser/screenshotTool.test.ts",
+        "src/main/browser/screenshotProvenance.test.ts",
+        "src/main/browser/payloadSpill.test.ts",
+        "src/main/browser/pageEnvironment.visualSignature.test.ts"
+      ],
+      "scripts": [
+        "scripts/perf-hygiene-guard.mjs"
+      ]
     }
   ]
 }
