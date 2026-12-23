@@ -166,6 +166,20 @@ export interface SwitchHost {
 }
 
 /** 分叉、切引擎预检与原生/文本历史交接、种子生成/升级与 cwd rehome 协调器。 */
+function isHandoverHistoryMessage(message: UnifiedMessage): boolean {
+  return message.kind !== 'plan' || (Array.isArray(message.entries) && message.entries.length > 0);
+}
+
+function hasHandoverHistory(messages: UnifiedMessage[]): boolean {
+  return messages.some(isHandoverHistoryMessage);
+}
+
+function stripLeadingEmptyPlanMessages(messages: UnifiedMessage[]): UnifiedMessage[] {
+  let firstHistoryIndex = 0;
+  while (firstHistoryIndex < messages.length && !isHandoverHistoryMessage(messages[firstHistoryIndex]!)) firstHistoryIndex += 1;
+  return firstHistoryIndex === 0 ? messages : messages.slice(firstHistoryIndex);
+}
+
 /** 判定序列化后的种子是否包含实质历史正文（排除仅有空 `<history>\n\n</history>` 信封的情况）。 */
 function hasHistorySeedBody(seed: string): boolean {
   const open = seed.indexOf('<history>');
@@ -297,7 +311,7 @@ export class SessionSwitchCoordinator {
     sessionId: string,
     fallbackModel: string,
   ): { raw: UnifiedMessage[]; recovered: UnifiedMessage[] } {
-    const raw = freezeTurnModelSnapshots(this.host.getMessages(sessionId), fallbackModel);
+    const raw = stripLeadingEmptyPlanMessages(freezeTurnModelSnapshots(this.host.getMessages(sessionId), fallbackModel));
     return { raw, recovered: recoverInterruptedMessages(raw, { mode: 'handover' }) };
   }
 
@@ -1002,7 +1016,7 @@ export class SessionSwitchCoordinator {
     plan: EngineSwitchPlan,
     target: ReturnType<SessionSwitchCoordinator['resolveSwitchTarget']>,
   ): Promise<SessionMeta> {
-    if (this.handoverSourceBusy(sessionId) || this.host.getMessages(sessionId).length > 0) {
+    if (this.handoverSourceBusy(sessionId) || hasHandoverHistory(this.host.getMessages(sessionId))) {
       throw new Error(
         L(
           '源会话刚刚开始执行或已有新消息，本次切换已取消；请等当前回合结束后重试。',

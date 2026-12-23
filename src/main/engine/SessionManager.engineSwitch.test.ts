@@ -1262,6 +1262,152 @@ describe('forkToEngine · 源会话进行中', () => {
   });
 });
 
+describe('forkToEngine · 空待办快照不算交接历史', () => {
+  const emptyPlan = (id: string): UnifiedMessage => ({ kind: 'plan', id, turnId: 0, entries: [], createdAt: 1 });
+
+  it('★ 只有一个或多个空 plan：预检零历史，原地切换且无交接产物', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex', { engineSessionId: 'codex-native' }));
+    seedMessages(sm, 's1', [emptyPlan('plan-empty-1'), emptyPlan('plan-empty-2')]);
+
+    const plan = await sm.planEngineSwitch('s1', 'kimi');
+    expect(plan).toMatchObject({ turns: 0, seedChars: 0, estTokens: 0 });
+    expect(plan.nativeCapable).not.toBe(true);
+
+    const same = await sm.forkToEngine('s1', 'kimi');
+    expect(same).toMatchObject({ id: 's1', engine: 'kimi', engineSessionId: undefined });
+    expect(same.parentId).toBeUndefined();
+    expect(same.contextSeed).toBeUndefined();
+    expect(same.contextSeedIsHandover).toBeUndefined();
+    expect(same.branchSeedTokens).toBeUndefined();
+    expect(liveSessions(sm).size).toBe(1);
+    expect(sm.handoverReceipt('s1')).toBeUndefined();
+    expect(sm.getMessages('s1')).toHaveLength(2);
+    expect(dividerOf(sm, 's1')).toEqual([]);
+  });
+
+  it('★ 空 plan + 原生 codec 目标：预检不伪报原生能力，原地切换且不写原生转录', async () => {
+    const previousClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(state.dir, '.claude');
+    try {
+      const sm = makeSM({ claude: { modelId: 'sonnet' } });
+      const cwd = join(state.dir, 'proj');
+      mkdirSync(cwd, { recursive: true });
+      injectSession(sm, metaOf('s1', 'codex', { cwd, engineSessionId: 'codex-native' }));
+      seedMessages(sm, 's1', [emptyPlan('plan-empty')]);
+
+      const plan = await sm.planEngineSwitch('s1', 'claude');
+      expect(plan).toMatchObject({ turns: 0, seedChars: 0, estTokens: 0 });
+      expect(plan.nativeCapable).not.toBe(true);
+
+      const same = await sm.forkToEngine('s1', 'claude');
+      expect(same).toMatchObject({ id: 's1', engine: 'claude', engineSessionId: undefined });
+      expect(same.contextSeed).toBeUndefined();
+      expect(liveSessions(sm).size).toBe(1);
+      expect(sm.handoverReceipt('s1')).toBeUndefined();
+      expect(dividerOf(sm, 's1')).toEqual([]);
+      expect(existsSync(join(state.dir, '.claude', 'projects', claudeProjectSlug(cwd)))).toBe(false);
+    } finally {
+      if (previousClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previousClaudeConfigDir;
+    }
+  });
+
+  it('★ 空 plan + 真实消息：仍创建交接分支，但不复制空 plan 或空计划种子', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', [emptyPlan('plan-empty'), ...history(1)]);
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.id).not.toBe('s1');
+    expect(created.parentId).toBe('s1');
+    expect(sm.getMessages(created.id).some((m) => m.kind === 'plan' && m.entries.length === 0)).toBe(false);
+    expect(seedOf(sm, created.id)).toContain('提问 1');
+    expect(seedOf(sm, created.id)).not.toContain('【计划】');
+    expect(dividerOf(sm, created.id).some((t) => t.startsWith('⇄ '))).toBe(true);
+  });
+
+  it('★ 非空 plan 仍是真实交接历史', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', [{
+      kind: 'plan',
+      id: 'plan-real',
+      turnId: 0,
+      entries: [{ content: '真实待办', status: 'pending' }],
+      createdAt: 1,
+    }]);
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.id).not.toBe('s1');
+    expect(created.parentId).toBe('s1');
+    expect(seedOf(sm, created.id)).toContain('真实待办');
+    expect(sm.getMessages(created.id).some((m) => m.kind === 'plan' && m.id === 'plan-real')).toBe(true);
+  });
+
+  it('★ 后续空 plan 是清空快照：不得复活已被清空的旧待办', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', [{
+      kind: 'plan',
+      id: 'plan-old',
+      turnId: 0,
+      entries: [{ content: '已清空的旧待办', status: 'completed' }],
+      createdAt: 1,
+    }, emptyPlan('plan-clear')]);
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.id).not.toBe('s1');
+    expect(created.parentId).toBe('s1');
+    expect(liveSessions(sm).size).toBe(2);
+    expect(dividerOf(sm, created.id).some((t) => t.startsWith('⇄ '))).toBe(true);
+    const plans = sm.getMessages(created.id).filter((m) => m.kind === 'plan');
+    expect(plans.map((m) => m.id)).toEqual(['plan-old', 'plan-clear']);
+    expect(seedOf(sm, created.id)).not.toContain('已清空的旧待办');
+  });
+
+  it('★ running + 只有空 plan：保留源会话并建忙源分支，但不交接空 plan', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    const live = injectSession(sm, metaOf('s1', 'codex', { status: 'running', engineSessionId: 'codex-native' }));
+    seedMessages(sm, 's1', [emptyPlan('plan-empty')]);
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.id).not.toBe('s1');
+    expect(created.parentId).toBe('s1');
+    expect(live.meta).toMatchObject({ engine: 'codex', status: 'running', engineSessionId: 'codex-native' });
+    expect(sm.getMessages(created.id).some((m) => m.kind === 'plan')).toBe(false);
+    expect(seedOf(sm, created.id)).not.toContain('【计划】');
+    expect(dividerOf(sm, created.id).some((t) => t.includes('切换时有任务执行'))).toBe(true);
+  });
+
+  it('★ 入口只有空 plan 但 close 前出现新消息：仍拒绝原地切换且源不变', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    const live = injectSession(sm, metaOf('s1', 'codex', { status: 'idle' }));
+    seedMessages(sm, 's1', [emptyPlan('plan-empty')]);
+    state.window = 10_000_000;
+    let calls = 0;
+    const spy = vi.spyOn(sm, 'getMessages').mockImplementation(() => {
+      calls += 1;
+      return calls === 1
+        ? [emptyPlan('plan-empty')]
+        : [emptyPlan('plan-empty'), { kind: 'user', id: 'u-new', turnId: 1, text: '刚发出的提问', createdAt: 2 }];
+    });
+    try {
+      await expect(sm.forkToEngine('s1', 'kimi')).rejects.toThrow(/请等当前回合结束后重试/);
+      expect(live.meta).toMatchObject({ engine: 'codex', status: 'idle' });
+      expect(liveSessions(sm).size).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sm.getMessages('s1')).toHaveLength(1);
+    expect(dividerOf(sm, 's1')).toEqual([]);
+  });
+});
+
 describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗门禁', () => {
   let fakeHome = '';
   let prevHome: string | undefined;
