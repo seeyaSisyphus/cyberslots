@@ -44,6 +44,8 @@ import { resolveComposerHostForSurface } from '../stream/conversationSurface';
 import { SessionStreamBody } from './SessionStreamBody';
 import { useSessionCardModel, type MissionCardColumn } from './useSessionCardModel';
 import { useCardLeaseHandlers } from './useCardLeaseHandlers';
+import type { CardDisambiguation } from './cardDisambiguation';
+import { CardDisambiguationMeta } from './CardDisambiguationMeta';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
 const CAPSULE_BTN_BASE =
@@ -70,6 +72,7 @@ export interface LiveSessionCardProps {
   quickZoomActive?: boolean;
   hydrationDeferred?: boolean;
   onForceLoad?: (sessionId: string) => void;
+  disambiguation?: CardDisambiguation;
 }
 
 /**
@@ -98,6 +101,7 @@ function LiveSessionCardInner({
   quickZoomActive = false,
   hydrationDeferred = false,
   onForceLoad,
+  disambiguation,
 }: LiveSessionCardProps): JSX.Element {
   const t = useT();
   const model = useSessionCardModel(meta, { viewMode: 'live', column });
@@ -349,6 +353,13 @@ function LiveSessionCardInner({
               </Tip>
             )}
           </div>
+        )}
+        {disambiguation && (
+          <CardDisambiguationMeta
+            info={disambiguation}
+            lang={model.lang}
+            clearTopCapsule={!(model.origin || meta.worktree?.branch || model.queueLen > 0)}
+          />
         )}
       </div>
 

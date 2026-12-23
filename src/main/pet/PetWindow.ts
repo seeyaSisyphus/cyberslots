@@ -21,7 +21,11 @@ import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import type { PetBubblePayload, PetMode, PetMood, PetTaskItem, ResolvedMode, SessionMeta } from '@shared/types';
-import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
+import {
+  boardSessionLane,
+  collapseChainedAncestors,
+  isBoardCandidateSession,
+} from '@shared/boardSessions';
 import {
   NO_HOST_RACE,
   indexRacesByHost,
@@ -189,15 +193,19 @@ export class PetWindow {
     }
   }
 
-  /** 组装看板会话的共享活跃快照：赛马投影只读 `includeBodies:false`，角色会话由
-   *  `selectBoardSessions` 排除；每次调用都取最新快照（不缓存旧赛马态）。 */
+  /** 组装看板会话的共享活跃快照：先按 `isBoardCandidateSession` 过滤再评估活性；
+   *  赛马投影只读 `includeBodies:false`，活跃态（投递中/后台运行中/宿主赛马活跃）传入以防折叠。
+   *  每次调用都取最新快照（不缓存旧赛马态）。 */
   private boardActivityRows(): BoardActivityRow[] {
     const models = this.raceSource?.viewModels({ includeBodies: false }) ?? [];
     const summaries = new Map<string, HostRaceSummary>();
     for (const [hostId, list] of indexRacesByHost(models)) {
       summaries.set(hostId, summarizeHostRaces(list));
     }
-    return selectBoardSessions(this.sessions?.list() ?? []).map((session) => {
+    const candidates = (this.sessions?.list() ?? []).filter(isBoardCandidateSession);
+    const snapshotById = new Map<string, { activity: SessionActivitySnapshot; hostRace: HostRaceSummary }>();
+    const activeIds = new Set<string>();
+    for (const session of candidates) {
       const hostRace = summaries.get(session.id) ?? NO_HOST_RACE;
       const activity = resolveSessionActivity({
         status: session.status,
@@ -207,6 +215,11 @@ export class PetWindow {
         interrupted: Boolean(session.interrupted),
         hostRace,
       });
+      snapshotById.set(session.id, { activity, hostRace });
+      if (activity.inFlight || activity.bgRunning || activity.raceActive) activeIds.add(session.id);
+    }
+    return collapseChainedAncestors(candidates, activeIds.size > 0 ? { activeIds } : undefined).map((session) => {
+      const { activity, hostRace } = snapshotById.get(session.id)!;
       return {
         session,
         lane: boardSessionLane(session, activity.inFlight, activity.bgRunning),

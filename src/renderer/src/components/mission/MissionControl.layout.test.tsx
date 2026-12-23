@@ -950,4 +950,275 @@ const tabLabel = (btn: Element): string =>
       HTMLElement.prototype.getBoundingClientRect = origRect;
     }
   });
+
+  it('切引擎父子同时运行时全部保留卡片，Active Tasks 与 全部停止(3) 一致且同名卡显示区分元信息', async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    const selectSession = vi.fn();
+    const t1 = new Date(2026, 11, 23, 14, 5).getTime();
+    const t2 = new Date(2026, 11, 23, 14, 18).getTime();
+    useChatStore.setState({
+      sessions: [
+        mockMeta('parent-api', {
+          engine: 'claude',
+          modelId: 'claude-sonnet-4-5',
+          title: 'API输入校验',
+          status: 'running',
+          createdAt: t1,
+          updatedAt: t1 + 1000,
+        }),
+        mockMeta('child-api', {
+          parentId: 'parent-api',
+          chained: true,
+          engine: 'codex',
+          modelId: 'gpt-5',
+          title: 'API输入校验',
+          status: 'running',
+          createdAt: t2,
+          updatedAt: t2 + 1000,
+        }),
+        mockMeta('other-task', {
+          engine: 'kimi',
+          modelId: 'kimi-k2',
+          title: '路由任务',
+          status: 'running',
+          createdAt: t1,
+          updatedAt: t1 + 500,
+        }),
+      ],
+      cancelSession: cancel,
+      selectSession,
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const board = container.querySelector('[data-mc-board]')!;
+    const activePane = board.children[0]!;
+    const activeHeader = activePane.firstElementChild!;
+
+    // 3 张独立运行卡（父子同名均未被折叠）
+    const cards = [...activePane.querySelectorAll<HTMLElement>('[data-mc-running-grid] [data-mc-card]')];
+    expect(cards.map((el) => el.getAttribute('data-mc-card')).sort()).toEqual([
+      'child-api',
+      'other-task',
+      'parent-api',
+    ]);
+
+    // 顶部计数与 Stop all (3) 与渲染卡片一致
+    const countBadge = activeHeader.querySelector('span.rounded-full.tabular-nums');
+    expect(countBadge?.textContent).toBe('3');
+    const stopAllBtn = [...activeHeader.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('全部停止 (3)'),
+    );
+    expect(stopAllBtn).toBeDefined();
+
+    // 同名卡出现区分元信息（原会话 / 切引擎分支 + 引擎/模型），唯一标题卡保持纯净
+    const parentCard = activePane.querySelector('[data-mc-card="parent-api"]')!;
+    const childCard = activePane.querySelector('[data-mc-card="child-api"]')!;
+    const otherCard = activePane.querySelector('[data-mc-card="other-task"]')!;
+    expect(parentCard.querySelector('[data-mc-disambig]')?.textContent).toContain('原会话');
+    expect(parentCard.querySelector('[data-mc-disambig]')?.textContent).toContain('claude-sonnet-4-5');
+    expect(childCard.querySelector('[data-mc-disambig]')?.textContent).toContain('切引擎分支');
+    expect(childCard.querySelector('[data-mc-disambig]')?.textContent).toContain('gpt-5');
+    expect(otherCard.querySelector('[data-mc-disambig]')).toBeNull();
+
+    // 每张同名卡可独立点击进入各自会话
+    await act(async () => {
+      parentCard.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      childCard.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(selectSession).toHaveBeenCalledWith('parent-api');
+    expect(selectSession).toHaveBeenCalledWith('child-api');
+
+    // 切换到实况视图后同名卡仍保留区分元信息
+    const viewGroup = container.querySelector('[aria-label="视图模式"]')!;
+    const liveBtn = Array.from(viewGroup.querySelectorAll('button'))[1]!;
+    await act(async () => {
+      liveBtn.click();
+    });
+    expect(
+      container.querySelector('[data-mc-card="parent-api"] [data-mc-disambig]')?.textContent,
+    ).toContain('原会话');
+    expect(
+      container.querySelector('[data-mc-card="child-api"] [data-mc-disambig]')?.textContent,
+    ).toContain('切引擎分支');
+    expect(container.querySelector('[data-mc-card="other-task"] [data-mc-disambig]')).toBeNull();
+
+    // Stop all (3) 确认后中止全部 3 个独立会话
+    await act(async () => {
+      stopAllBtn!.click();
+    });
+    const confirmBtn = [...document.body.querySelectorAll('button')].find((b) =>
+      b.textContent?.trim() === '全部停止',
+    );
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn!.click();
+    });
+    expect(cancel).toHaveBeenCalledTimes(3);
+    expect(cancel).toHaveBeenCalledWith('parent-api');
+    expect(cancel).toHaveBeenCalledWith('child-api');
+    expect(cancel).toHaveBeenCalledWith('other-task');
+  });
+
+  it('父会话投递中（dispatching）且切引擎子会话运行中时双方均保留卡片与 Stop all (2)', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('parent-d', {
+          engine: 'claude',
+          title: 'API输入校验',
+          status: 'idle',
+          completedAt: 1000,
+          updatedAt: 1000,
+        }),
+        mockMeta('child-r', {
+          parentId: 'parent-d',
+          chained: true,
+          engine: 'codex',
+          title: 'API输入校验',
+          status: 'running',
+          updatedAt: 2000,
+        }),
+      ],
+      dispatching: { 'parent-d': true },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const activePane = container.querySelector('[data-mc-board]')!.children[0]!;
+    const cards = [...activePane.querySelectorAll<HTMLElement>('[data-mc-running-grid] [data-mc-card]')];
+    expect(cards.map((el) => el.getAttribute('data-mc-card')).sort()).toEqual(['child-r', 'parent-d']);
+    expect(activePane.firstElementChild?.querySelector('span.rounded-full.tabular-nums')?.textContent).toBe('2');
+    expect(activePane.firstElementChild?.textContent).toContain('全部停止 (2)');
+  });
+
+  it('父会话后台运行中（bgRunning）且子会话运行中时均保留卡片；awaiting 父+running 子+他卡时计数为 3 且 Stop all (2)', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('bg-parent', { status: 'idle', completedAt: 100, updatedAt: 100, title: 'API输入校验' }),
+        mockMeta('bg-child', {
+          parentId: 'bg-parent',
+          chained: true,
+          status: 'running',
+          updatedAt: 200,
+          title: 'API输入校验',
+        }),
+      ],
+      ui: { 'bg-parent': uiWithBg({ alive: 1, pending: 0 }) },
+    });
+    const first = await mount(<MissionControl />);
+    const pane1 = first.container.querySelector('[data-mc-board]')!.children[0]!;
+    expect(
+      [...pane1.querySelectorAll('[data-mc-running-grid] [data-mc-card]')]
+        .map((el) => el.getAttribute('data-mc-card'))
+        .sort(),
+    ).toEqual(['bg-child', 'bg-parent']);
+    expect(pane1.firstElementChild?.querySelector('span.rounded-full.tabular-nums')?.textContent).toBe('2');
+    // 后台任务挂起不进 Stop all（仅 1 个真实运行回合）
+    expect(pane1.firstElementChild?.textContent).not.toContain('全部停止 (2)');
+
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          mockMeta('aw-parent', { status: 'awaiting', updatedAt: 100, title: 'API输入校验' }),
+          mockMeta('run-child', {
+            parentId: 'aw-parent',
+            chained: true,
+            status: 'running',
+            updatedAt: 200,
+            title: 'API输入校验',
+          }),
+          mockMeta('run-other', { status: 'running', updatedAt: 300, title: '路由任务' }),
+        ],
+        ui: {},
+      });
+    });
+    expect(pane1.firstElementChild?.querySelector('span.rounded-full.tabular-nums')?.textContent).toBe('3');
+    expect(pane1.firstElementChild?.textContent).toContain('全部停止 (2)');
+    expect(pane1.querySelector('[data-mc-inbox-grid] [data-mc-card="aw-parent"]')).not.toBeNull();
+  });
+
+  it('同链父子同时运行时打开父 QuickZoom 或悬停租约，父先结束不得被立即销毁，关闭/释放后才收敛', async () => {
+    vi.useFakeTimers();
+    const setZoom = (id: string | null): void => {
+      useChatStore.setState({ missionZoomSessionId: id });
+    };
+    const t1 = new Date(2026, 11, 23, 14, 5).getTime();
+    const t2 = new Date(2026, 11, 23, 14, 6).getTime();
+    useChatStore.setState({
+      sessions: [
+        mockMeta('p-zoom', {
+          status: 'running',
+          title: 'API输入校验',
+          chatMode: 'chat',
+          cwd: '',
+          createdAt: t1,
+          updatedAt: t1,
+        }),
+        mockMeta('c-run', {
+          parentId: 'p-zoom',
+          chained: true,
+          status: 'running',
+          title: 'API输入校验',
+          chatMode: 'chat',
+          cwd: '',
+          createdAt: t2,
+          updatedAt: t2,
+        }),
+      ],
+      missionZoomSessionId: 'p-zoom',
+      setMissionZoomSessionId: setZoom,
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const parentCard = container.querySelector<HTMLElement>('[data-mc-card="p-zoom"]')!;
+    expect(parentCard).not.toBeNull();
+    // 验证纯聊卡启用 clearTopCapsule（mt-2）避开右上操作胶囊，且含启动时间格式 HH:mm
+    const disambig = parentCard.querySelector('[data-mc-disambig]')!;
+    expect(disambig.className).toContain('mt-2');
+    expect(disambig.textContent).toContain('14:05');
+
+    // 悬停并让父会话先结束（子会话继续 running）
+    await act(async () => {
+      parentCard.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      useChatStore.setState({
+        sessions: [
+          mockMeta('p-zoom', {
+            status: 'idle',
+            completedAt: t2 + 1000,
+            title: 'API输入校验',
+            createdAt: t1,
+            updatedAt: t2 + 1000,
+          }),
+          mockMeta('c-run', {
+            parentId: 'p-zoom',
+            chained: true,
+            status: 'running',
+            title: 'API输入校验',
+            createdAt: t2,
+            updatedAt: t2,
+          }),
+        ],
+      });
+    });
+
+    // QuickZoom 与 hover 租约仍在：父会话不得从 visible 被强摘或关闭 QuickZoom
+    expect(useChatStore.getState().missionZoomSessionId).toBe('p-zoom');
+    expect(container.querySelector('[data-mc-card="p-zoom"]')).not.toBeNull();
+
+    // 关闭 QuickZoom 但仍 hover：700ms 宽限内仍保留；离开满 700ms 后收敛掉父卡
+    await act(async () => {
+      useChatStore.setState({ missionZoomSessionId: null });
+    });
+    expect(container.querySelector('[data-mc-card="p-zoom"]')).not.toBeNull();
+
+    await act(async () => {
+      parentCard.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+      vi.advanceTimersByTime(HOLD_GRACE_POINTER_MS - 1);
+    });
+    expect(container.querySelector('[data-mc-card="p-zoom"]')).not.toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(container.querySelector('[data-mc-card="p-zoom"]')).toBeNull();
+    expect(container.querySelector('[data-mc-card="c-run"]')).not.toBeNull();
+  });
 });

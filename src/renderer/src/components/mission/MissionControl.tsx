@@ -46,7 +46,14 @@ import DialogFrame from '../DialogFrame';
 import ExecTranscriptModalHost from '../ExecTranscriptModalHost';
 import { SlideTabs } from '../SlideTabs';
 import { SwarmBoardModalHost } from '../SwarmRail';
-import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
+import {
+  boardSessionLane,
+  collectBoardActiveSessionIds,
+  isBoardCandidateSession,
+  selectBoardSessions,
+} from '@shared/boardSessions';
+import { HOLD_GRACE_POINTER_MS } from '@shared/boardTransitions';
+import { buildDuplicateCardDisambiguations, type CardDisambiguation } from './cardDisambiguation';
 import { taskTargetIds } from '@shared/cronTargets';
 import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
 import { RunDetailModal } from '../cron/RunDetailModal';
@@ -227,6 +234,9 @@ export default function MissionControl(): JSX.Element {
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [composerOwner, setComposerOwner] = useState<ComposerOwnerState | null>(null);
   const [handoverState, setHandoverState] = useState<ComposerHandoverSnapshot | null>(null);
+  const [retainedLeaseIds, setRetainedLeaseIds] = useState<ReadonlySet<string>>(() => new Set());
+  const leaseSourcesRef = useRef<Map<string, Set<'pointer' | 'focus'>>>(new Map());
+  const leaseReleaseTimersRef = useRef<Map<string, { timer: ReturnType<typeof setTimeout>; gen: number }>>(new Map());
   const handoverRef = useRef<(() => ComposerHandoverState) | null>(null);
   const composerOwnerRef = useRef(composerOwner);
   composerOwnerRef.current = composerOwner;
@@ -236,12 +246,66 @@ export default function MissionControl(): JSX.Element {
   const rightScrollRef = useRef<HTMLDivElement | null>(null);
   // ------------------------------------------------------------ grouping
 
-  // 切引擎 chained 分支「接管」父会话：沿 parentId 链折叠，优先显示活动中成员，
-  // 否则父子同标题会在看板平铺两张卡。（updatedAt 冒泡已改为排序期家族推导，
-  // 见 computeFamilyTimestamps；折叠保留纯为去重展示。）
+  // 参与 chained 切引擎边的候选会话集合：仅对处于链内的成员维持交互暂留，
+  // 悬停/离开普通独立卡片时零额外 state 更新与零全量看板重算。
+  const chainedMemberIds = useMemo(() => {
+    const candidates = sessions.filter(isBoardCandidateSession);
+    const candidateIds = new Set(candidates.map((s) => s.id));
+    const members = new Set<string>();
+    for (const s of candidates) {
+      if (s.chained && s.parentId && candidateIds.has(s.parentId)) {
+        members.add(s.id);
+        members.add(s.parentId);
+      }
+    }
+    return members;
+  }, [sessions]);
+  const chainedMemberIdsRef = useRef<ReadonlySet<string>>(chainedMemberIds);
+  useLayoutEffect(() => {
+    chainedMemberIdsRef.current = chainedMemberIds;
+  }, [chainedMemberIds]);
+
+  // 切引擎 chained 分支折叠规则：仍有活跃成员（running / awaiting / 发送或投递在途 /
+  // 后台运行中）时按 sessionId 全部保留，确保 Active Tasks 与 Stop all 不漏掉任何运行中会话；
+  // 同链另一成员仍在跑时，持有 Composer / QuickZoom / 悬停焦点租约的链内成员也暂留 visible，
+  // 避免刚结束就被立刻拆掉输入框、弹窗或打断 hover 点击（归档/删除仍由候选谓词立即过滤）。
+  const activeSessionIds = useMemo(() => {
+    const base = collectBoardActiveSessionIds(sessions, sending, dispatching, bgRunning);
+    if (chainedMemberIds.size === 0) return base;
+    const composerChained = composerOwner?.sessionId && chainedMemberIds.has(composerOwner.sessionId)
+      ? composerOwner.sessionId
+      : null;
+    const zoomChained = missionZoomSessionId && chainedMemberIds.has(missionZoomSessionId)
+      ? missionZoomSessionId
+      : null;
+    let hasRetained = false;
+    for (const id of retainedLeaseIds) {
+      if (chainedMemberIds.has(id)) {
+        hasRetained = true;
+        break;
+      }
+    }
+    if (!composerChained && !zoomChained && !hasRetained) return base;
+    const ids = new Set<string>(base);
+    if (composerChained) ids.add(composerChained);
+    if (zoomChained) ids.add(zoomChained);
+    for (const id of retainedLeaseIds) {
+      if (chainedMemberIds.has(id)) ids.add(id);
+    }
+    return ids;
+  }, [
+    sessions,
+    sending,
+    dispatching,
+    bgRunning,
+    chainedMemberIds,
+    composerOwner?.sessionId,
+    missionZoomSessionId,
+    retainedLeaseIds,
+  ]);
   const visible = useMemo(
-    () => selectBoardSessions(sessions),
-    [sessions],
+    () => selectBoardSessions(sessions, activeSessionIds ? { activeIds: activeSessionIds } : undefined),
+    [sessions, activeSessionIds],
   );
   const visibleIdSet = useMemo(() => new Set(visible.map((s) => s.id)), [visible]);
 
@@ -323,6 +387,26 @@ export default function MissionControl(): JSX.Element {
         : transitions.done,
     [unreadOnly, visibleDoneAll, unreadDoneSet, transitions.done],
   );
+
+  // 同名卡片区分元信息（仅在当前展示卡片存在同标题时生成；字段未变的条目复用旧引用以保 React.memo）。
+  const prevDisambiguationsRef = useRef<ReadonlyMap<string, CardDisambiguation>>(new Map());
+  const fallbackTitle = t('sessionFallback');
+  const disambiguations = useMemo(
+    () =>
+      buildDuplicateCardDisambiguations(
+        [
+          ...transitions.inbox,
+          ...transitions.interrupted,
+          ...orderedRunning,
+          ...displayedDone,
+        ],
+        { fallbackTitle, prev: prevDisambiguationsRef.current },
+      ),
+    [transitions.inbox, transitions.interrupted, orderedRunning, displayedDone, fallbackTitle],
+  );
+  useLayoutEffect(() => {
+    prevDisambiguationsRef.current = disambiguations;
+  }, [disambiguations]);
 
   // 「全部停止」只认真实回合（running / 发送或主进程投递在途）：后台任务挂起的会话
   // 主回合已收尾，对它调 cancel 停不掉引擎侧后台工作，反而会留下 userStopPending /
@@ -424,6 +508,69 @@ export default function MissionControl(): JSX.Element {
     >
   >(new Map());
 
+  const retainCardLease = useCallback((sessionId: string, source: 'pointer' | 'focus'): void => {
+    if (!chainedMemberIdsRef.current.has(sessionId)) return;
+    const timerKey = `${sessionId}:${source}`;
+    const existing = leaseReleaseTimersRef.current.get(timerKey);
+    if (existing) {
+      clearTimeout(existing.timer);
+      leaseReleaseTimersRef.current.delete(timerKey);
+    }
+    let sources = leaseSourcesRef.current.get(sessionId);
+    if (!sources) {
+      sources = new Set();
+      leaseSourcesRef.current.set(sessionId, sources);
+    }
+    sources.add(source);
+    setRetainedLeaseIds((prev) => {
+      if (prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.add(sessionId);
+      return next;
+    });
+  }, []);
+
+  const unretainCardLease = useCallback((sessionId: string, source: 'pointer' | 'focus'): void => {
+    const timerKey = `${sessionId}:${source}`;
+    const existing = leaseReleaseTimersRef.current.get(timerKey);
+    const sources = leaseSourcesRef.current.get(sessionId);
+    const hadSource = Boolean(sources?.delete(source));
+    if (!hadSource && !existing) return;
+    if (sources && sources.size === 0) leaseSourcesRef.current.delete(sessionId);
+    if (existing) clearTimeout(existing.timer);
+    const finalize = (): void => {
+      if ((leaseSourcesRef.current.get(sessionId)?.size ?? 0) > 0) return;
+      for (const s of ['pointer', 'focus'] as const) {
+        if (leaseReleaseTimersRef.current.has(`${sessionId}:${s}`)) return;
+      }
+      setRetainedLeaseIds((prev) => {
+        if (!prev.has(sessionId)) return prev;
+        const next = new Set(prev);
+        next.delete(sessionId);
+        return next;
+      });
+    };
+    const graceMs = source === 'pointer' ? HOLD_GRACE_POINTER_MS : 0;
+    if (graceMs <= 0) {
+      leaseReleaseTimersRef.current.delete(timerKey);
+      finalize();
+      return;
+    }
+    const gen = (existing?.gen ?? 0) + 1;
+    const timer = setTimeout(() => {
+      const latest = leaseReleaseTimersRef.current.get(timerKey);
+      if (!latest || latest.gen !== gen) return;
+      leaseReleaseTimersRef.current.delete(timerKey);
+      finalize();
+    }, graceMs);
+    leaseReleaseTimersRef.current.set(timerKey, { timer, gen });
+  }, []);
+
+  const retainLeaseRef = useRef(retainCardLease);
+  retainLeaseRef.current = retainCardLease;
+  const unretainLeaseRef = useRef(unretainCardLease);
+  unretainLeaseRef.current = unretainCardLease;
+
   useEffect(() => {
     for (const key of cardCallbacksRef.current.keys()) {
       const sep = key.indexOf(':');
@@ -432,10 +579,39 @@ export default function MissionControl(): JSX.Element {
         cardCallbacksRef.current.delete(key);
       }
     }
-  }, [liveSessionIds]);
+    for (const sid of [...leaseSourcesRef.current.keys()]) {
+      if (!liveSessionIds.has(sid) || !chainedMemberIds.has(sid)) leaseSourcesRef.current.delete(sid);
+    }
+    for (const [key, entry] of [...leaseReleaseTimersRef.current.entries()]) {
+      const sep = key.indexOf(':');
+      const sid = sep >= 0 ? key.slice(0, sep) : key;
+      if (!liveSessionIds.has(sid) || !chainedMemberIds.has(sid)) {
+        clearTimeout(entry.timer);
+        leaseReleaseTimersRef.current.delete(key);
+      }
+    }
+    setRetainedLeaseIds((prev) => {
+      let changed = false;
+      for (const sid of prev) {
+        if (!liveSessionIds.has(sid) || !chainedMemberIds.has(sid)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const sid of prev) {
+        if (liveSessionIds.has(sid) && chainedMemberIds.has(sid)) next.add(sid);
+      }
+      return next;
+    });
+  }, [liveSessionIds, chainedMemberIds]);
 
   useEffect(() => () => {
     cardCallbacksRef.current.clear();
+    for (const entry of leaseReleaseTimersRef.current.values()) clearTimeout(entry.timer);
+    leaseReleaseTimersRef.current.clear();
+    leaseSourcesRef.current.clear();
   }, []);
 
   const getCardCallbacks = useCallback((sessionId: string, pane: 'left' | 'right') => {
@@ -444,8 +620,14 @@ export default function MissionControl(): JSX.Element {
     if (!entry) {
       entry = {
         registerElement: (el, removedEl) => registerCardElementRef.current(sessionId, pane, el, removedEl),
-        onLeaseAcquire: (source) => acquireLeaseRef.current(sessionId, source),
-        onLeaseRelease: (source) => releaseLeaseRef.current(sessionId, source),
+        onLeaseAcquire: (source) => {
+          retainLeaseRef.current(sessionId, source);
+          acquireLeaseRef.current(sessionId, source);
+        },
+        onLeaseRelease: (source) => {
+          releaseLeaseRef.current(sessionId, source);
+          unretainLeaseRef.current(sessionId, source);
+        },
       };
       cardCallbacksRef.current.set(cacheKey, entry);
     }
@@ -745,6 +927,7 @@ export default function MissionControl(): JSX.Element {
           quickZoomActive={missionZoomSessionId === s.id}
           hydrationDeferred={deferredIds.has(s.id)}
           onForceLoad={forceLoadCard}
+          disambiguation={disambiguations.get(s.id)}
         />
       );
     }
@@ -762,6 +945,7 @@ export default function MissionControl(): JSX.Element {
         onLeaseRelease={cb.onLeaseRelease}
         isHeld={column === 'running' && transitions.heldIds.has(s.id)}
         quickZoomActive={missionZoomSessionId === s.id}
+        disambiguation={disambiguations.get(s.id)}
       />
     );
   };

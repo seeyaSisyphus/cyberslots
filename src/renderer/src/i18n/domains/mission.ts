@@ -92,6 +92,10 @@ export const zh = {
   mcEmptyLiveStream: "暂无消息流",
   mcRatioGroupLabel: "工作区比例",
   mcViewGroupLabel: "视图模式",
+  mcBranchParent: "原会话",
+  mcBranchSwitched: "切引擎分支",
+  mcBranchFork: "分支",
+  mcCardStartedAt: "启动于 {time}",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -181,4 +185,8 @@ export const en: Record<keyof typeof zh, string> = {
   mcEmptyLiveStream: "No messages yet",
   mcRatioGroupLabel: "Pane split",
   mcViewGroupLabel: "View mode",
+  mcBranchParent: "Parent",
+  mcBranchSwitched: "Switched",
+  mcBranchFork: "Fork",
+  mcCardStartedAt: "Started {time}",
 };

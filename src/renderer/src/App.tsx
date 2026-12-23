@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
-import { countBoardInbox } from '@shared/boardSessions';
+import { useBoardInboxCount } from './hooks/useBoardInboxCount';
 import { useChatStore } from './store/chatStore';
 import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
@@ -122,10 +122,9 @@ function useResolvedMode(mode: ThemeMode | undefined): { mode: ResolvedMode; rea
 
 /** 任务栏角标：待处理数（awaiting/error 会话 + 等人工处理的赛马宿主）画成红圈白字 overlay。 */
 function useTaskbarBadge(): void {
-  const sessions = useChatStore((s) => s.sessions);
   const hostRaces = useHostRaceSummaries();
+  const count = useBoardInboxCount(hostRaces);
   useEffect(() => {
-    const count = countBoardInbox(sessions, hostRaces);
     if (count === 0) {
       void window.cyberslots.badgeSet(null, '');
       return;
@@ -145,7 +144,7 @@ function useTaskbarBadge(): void {
     ctx.textBaseline = 'middle';
     ctx.fillText(count > 99 ? '99' : String(count), 16, 17);
     void window.cyberslots.badgeSet(canvas.toDataURL('image/png'), `${count} pending`);
-  }, [sessions, hostRaces]);
+  }, [count]);
 }
 
 const PEEK_SIDEBAR_Z = Z_INDEX.shellOverlay;

@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
-import { boardSessionLane, collapseChainedAncestors, countBoardInbox, isBackgroundRunning, selectBoardSessions } from '@shared/boardSessions';
+import {
+  boardSessionLane,
+  collapseChainedAncestors,
+  collectBoardActiveSessionIds,
+  countBoardInbox,
+  isBackgroundRunning,
+  selectBoardSessions,
+} from '@shared/boardSessions';
 
 const meta = (id: string, parentId?: string, chained?: boolean): SessionMeta => ({
   id,
@@ -113,10 +120,29 @@ describe('任务面板共享展示集', () => {
     }
   });
 
-  it('deduplicates an active parent and child on the same terminal chain', () => {
+  it('keeps both active parent and child on the same chained lineage', () => {
     const parent = { ...meta('parent'), status: 'running' as const, createdAt: 1, updatedAt: 100 };
     const child = { ...meta('child', 'parent', true), status: 'running' as const, createdAt: 2, updatedAt: 200 };
-    expect(ids(selectBoardSessions([parent, child]))).toEqual(['child']);
+    expect(ids(selectBoardSessions([parent, child]))).toEqual(['parent', 'child']);
+  });
+
+  it('keeps every active member across multi-level chained lineages (running, awaiting, or activeIds)', () => {
+    const parent = { ...meta('parent'), status: 'running' as const, createdAt: 1, updatedAt: 100 };
+    const mid = { ...meta('mid', 'parent', true), status: 'idle' as const, createdAt: 2, updatedAt: 150, completedAt: 150 };
+    const leaf = { ...meta('leaf', 'mid', true), status: 'awaiting' as const, createdAt: 3, updatedAt: 200 };
+    expect(ids(selectBoardSessions([parent, mid, leaf]))).toEqual(['parent', 'leaf']);
+
+    const dispatchingParent = { ...meta('d-parent'), status: 'idle' as const, createdAt: 1, updatedAt: 100, completedAt: 100 };
+    const runningChild = { ...meta('r-child', 'd-parent', true), status: 'running' as const, createdAt: 2, updatedAt: 200 };
+    expect(ids(selectBoardSessions([dispatchingParent, runningChild], { activeIds: new Set(['d-parent']) }))).toEqual([
+      'd-parent',
+      'r-child',
+    ]);
+
+    const finishedChild = { ...meta('f-child', 'd-parent', true), status: 'idle' as const, createdAt: 2, updatedAt: 300, completedAt: 300 };
+    expect(ids(selectBoardSessions([dispatchingParent, finishedChild], { activeIds: new Set(['d-parent']) }))).toEqual([
+      'd-parent',
+    ]);
   });
 
   it('selects only the most recently active member when every chain member is finished', () => {
@@ -207,7 +233,7 @@ describe('collapseChainedAncestors', () => {
     expect(isBackgroundRunning('running', undefined, false, true)).toBe(false);
   });
 
-  it('countBoardInbox 与 selectBoardSessions 同源：折叠后的 error 父会话不计入角标，排除 xagent/sidechat/归档', () => {
+  it('countBoardInbox 与 selectBoardSessions 同源：折叠后的 error 父会话不计入角标，并行 awaiting 链均计入', () => {
     const sessions: SessionMeta[] = [
       { ...meta('parent'), status: 'error', updatedAt: 100 },
       { ...meta('child', 'parent', true), status: 'running', updatedAt: 200 },
@@ -223,5 +249,44 @@ describe('collapseChainedAncestors', () => {
     // 只有 active-awaiting 会话 + 非归档宿主 child 的赛马待处理计入角标
     expect(countBoardInbox(sessions, races)).toBe(2);
     expect(countBoardInbox([sessions[0]!, sessions[1]!])).toBe(0);
+
+    // 切引擎链上的父会话仍在 awaiting 时不得被 running 或 awaiting 子会话折叠掉
+    const awaitingParent = { ...meta('ap'), status: 'awaiting' as const, updatedAt: 100 };
+    const runningChild = { ...meta('rc', 'ap', true), status: 'running' as const, updatedAt: 200 };
+    const awaitingChild = { ...meta('ac', 'ap', true), status: 'awaiting' as const, updatedAt: 200 };
+    expect(countBoardInbox([awaitingParent, runningChild])).toBe(1);
+    expect(countBoardInbox([awaitingParent, awaitingChild])).toBe(2);
+
+    // 传入 activeIds 时与 MissionControl 同源（error + sending 不漏计；idle + dispatching 遮蔽过期 error 子会话）
+    const retryingParent = { ...meta('rp'), status: 'error' as const, updatedAt: 100 };
+    expect(countBoardInbox([retryingParent, runningChild], undefined, { activeIds: new Set(['rp']) })).toBe(1);
+    const dispatchingParent = { ...meta('dp'), status: 'idle' as const, updatedAt: 100 };
+    const erroredChild = { ...meta('ec', 'dp', true), status: 'error' as const, updatedAt: 200 };
+    expect(countBoardInbox([dispatchingParent, erroredChild], undefined, { activeIds: new Set(['dp']) })).toBe(0);
+  });
+
+  it('collectBoardActiveSessionIds 仅扫描看板候选会话，且覆盖 sending/dispatching/bgRunning', () => {
+    const archived = { ...meta('arch'), archived: true, status: 'idle' as const };
+    const idleSending = { ...meta('send'), status: 'idle' as const };
+    const idleBg = { ...meta('bg'), status: 'idle' as const };
+    const errorBg = { ...meta('err'), status: 'error' as const };
+    const active = collectBoardActiveSessionIds(
+      [archived, idleSending, idleBg, errorBg],
+      { arch: true, send: true },
+      {},
+      new Set(['bg', 'err']),
+    );
+    expect([...(active ?? [])].sort()).toEqual(['bg', 'send']);
+  });
+
+  it('中间节点被过滤（archived/sidechat/xagent）或出现 parentId 环时安全终止且不误吞活跃节点', () => {
+    const parent = { ...meta('p'), status: 'running' as const, updatedAt: 100 };
+    const archivedMid = { ...meta('m', 'p', true), archived: true, updatedAt: 150 };
+    const child = { ...meta('c', 'm', true), status: 'running' as const, updatedAt: 200 };
+    expect(ids(selectBoardSessions([parent, archivedMid, child]))).toEqual(['p', 'c']);
+
+    const cycA = { ...meta('a', 'b', true), status: 'idle' as const, updatedAt: 100 };
+    const cycB = { ...meta('b', 'a', true), status: 'idle' as const, updatedAt: 200 };
+    expect(ids(collapseChainedAncestors([cycA, cycB])).sort()).toEqual(['a', 'b']);
   });
 });

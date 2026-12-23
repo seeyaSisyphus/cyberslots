@@ -242,4 +242,86 @@ describe('PetWindow · 赛马宿主活跃态', () => {
     vi.advanceTimersByTime(1001);
     expect(internals.lastMood).toBe('running');
   });
+
+  it('切引擎父子同时活跃（含 dispatching 父会话）时萌宠保留全部活跃任务', () => {
+    const parent = meta('parent', { status: 'idle', title: 'API输入校验', completedAt: 100, updatedAt: 100 });
+    const child = meta('child', {
+      parentId: 'parent',
+      chained: true,
+      status: 'running',
+      title: 'API输入校验',
+      updatedAt: 200,
+    });
+    const customSessions = {
+      list: () => [parent, child],
+      onMetasChanged: () => () => undefined,
+      onLiveActivity: () => () => undefined,
+      isDispatching: (id: string) => id === 'parent',
+      backgroundCountsFor: () => undefined,
+      backgroundTasksSnapshot: () => null,
+      getLiveSnippet: () => undefined,
+    } as unknown as SessionManager;
+    const pet = new PetWindow(() => undefined, settings, customSessions);
+    const internals = pet as unknown as PetInternals;
+    expect(internals.getActiveTasks().map((t) => t.id).sort()).toEqual(['child', 'parent']);
+    internals.syncStatus();
+    expect(internals.lastMood).toBe('running');
+  });
+
+  it('切引擎父会话挂有活跃/待决策赛马且子会话运行中时萌宠不得折叠父赛马', () => {
+    const parent = meta('parent', { status: 'idle', title: 'API输入校验', completedAt: 100, updatedAt: 100 });
+    const child = meta('child', {
+      parentId: 'parent',
+      chained: true,
+      status: 'running',
+      title: 'API输入校验',
+      updatedAt: 200,
+    });
+    const archived = meta('archived', { archived: true, status: 'idle' });
+    const isDispatching = vi.fn(() => false);
+    const customSessions = {
+      list: () => [parent, child, archived],
+      onMetasChanged: () => () => undefined,
+      onLiveActivity: () => () => undefined,
+      isDispatching,
+      backgroundCountsFor: () => undefined,
+      backgroundTasksSnapshot: () => null,
+      getLiveSnippet: () => undefined,
+    } as unknown as SessionManager;
+    const pet = new PetWindow(() => undefined, settings, customSessions);
+    const bus = createDomainEventBus();
+    const vm = activityRace({
+      id: 'r1',
+      host: 'parent',
+      stage: 'judging',
+      awaitingDecision: true,
+      updatedAt: 300,
+    });
+    pet.bindRaces(raceSourceOf(vi.fn(() => [vm])), bus);
+    const internals = pet as unknown as PetInternals;
+    const tasks = internals.getActiveTasks();
+    expect(tasks.map((t) => t.id).sort()).toEqual(['child', 'parent']);
+    expect(tasks.find((t) => t.id === 'parent')?.kind).toBe('awaiting');
+    expect(internals.lastMood).toBe('awaiting');
+    // 已归档会话不得触发活性查询
+    expect(isDispatching).not.toHaveBeenCalledWith('archived');
+    internals.destroy();
+  });
+
+  it('切引擎父会话仅剩后台任务运行且子会话运行中时萌宠同时保留两者', () => {
+    const parent = meta('parent', { status: 'idle', completedAt: 100, updatedAt: 100 });
+    const child = meta('child', { parentId: 'parent', chained: true, status: 'running', updatedAt: 200 });
+    const customSessions = {
+      list: () => [parent, child],
+      onMetasChanged: () => () => undefined,
+      onLiveActivity: () => () => undefined,
+      isDispatching: () => false,
+      backgroundCountsFor: (id: string) => (id === 'parent' ? { alive: 1, pending: 0 } : undefined),
+      backgroundTasksSnapshot: () => null,
+      getLiveSnippet: () => undefined,
+    } as unknown as SessionManager;
+    const pet = new PetWindow(() => undefined, settings, customSessions);
+    const internals = pet as unknown as PetInternals;
+    expect(internals.getActiveTasks().map((t) => t.id).sort()).toEqual(['child', 'parent']);
+  });
 });

@@ -42,6 +42,8 @@ import { useMissionCardSessionLink } from '../sessionLink/useMissionCardSessionL
 import { WorkspaceFoldersTip } from '../Sidebar';
 import { useSessionCardModel } from './useSessionCardModel';
 import { useCardLeaseHandlers } from './useCardLeaseHandlers';
+import type { CardDisambiguation } from './cardDisambiguation';
+import { CardDisambiguationMeta } from './CardDisambiguationMeta';
 // ------------------------------------------------------------- helpers
 
 export { findPendingRequest, hasUnansweredUserTurn };
@@ -113,6 +115,7 @@ export interface SessionCardProps {
   onLeaseRelease?: (source: 'pointer' | 'focus') => void;
   isHeld?: boolean;
   quickZoomActive?: boolean;
+  disambiguation?: CardDisambiguation;
 }
 
 function SessionCard({
@@ -127,6 +130,7 @@ function SessionCard({
   onLeaseRelease,
   isHeld = false,
   quickZoomActive = false,
+  disambiguation,
 }: SessionCardProps): JSX.Element {
   const t = useT();
   const model = useSessionCardModel(meta, { viewMode: 'overview', column, isHeld });
@@ -441,6 +445,8 @@ function SessionCard({
           </Tip>
         </div>
       )}
+
+      {disambiguation && <CardDisambiguationMeta info={disambiguation} lang={lang} clearTopCapsule={!origin} />}
 
       {/* 「正在做什么」实时行（运行中 activity-text 双层流光——正文实色保 LCD 抗锯齿，
           ::after 高光层走 background-clip:text 遮罩；出错/完成列不显示避免噪音。
