@@ -125,9 +125,21 @@ let phantomCiReported = false;
 // （日志 "artifacts will be published if draft release exists"）并跳过写
 // dist/builder-effective-config.yaml，在 vitest 里会把内联快照更新锁成只读 ——
 // 都不是本机打包该有的语义。真 CI（自带 vendor 变量）不受影响。
-function buildEnv() {
+/**
+ * 打包子进程的 NODE_OPTIONS 堆上限：默认补 --max-old-space-size=4096，用户已显式指定时尊重用户值。
+ * 2026-12-23 实测 tsconfig.web.json 全量冷检查堆内存 ~2.37GB，超过本机 Node 默认堆（~2.24GB）会让
+ * `typecheck:web › tsc` OOM 崩溃（SIGABRT，无 error TS 行，packdir-typecheck-tier 按崩溃阻断）。
+ */
+export function withHeapNodeOptions(current) {
+  const raw = String(current ?? '').trim();
+  if (/--max[-_]old[-_]space[-_]size(?:=|\s)/u.test(raw)) return raw;
+  return raw ? `${raw} --max-old-space-size=4096` : '--max-old-space-size=4096';
+}
+
+export function buildEnv() {
   const { env, stripped } = applyCiPolicyForProcess({
     ...process.env,
+    NODE_OPTIONS: withHeapNodeOptions(process.env.NODE_OPTIONS),
     ...(CURRENT_PROFILE === 'desktop-only' ? { CS_BUILD_PROFILE: 'desktop-only' } : {}),
     NO_PROXY: process.env.NO_PROXY || '*',
     ELECTRON_MIRROR: process.env.ELECTRON_MIRROR || 'https://npmmirror.com/mirrors/electron/',

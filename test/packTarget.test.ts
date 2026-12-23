@@ -11,9 +11,11 @@ import { describe, expect, it } from 'vitest';
 import {
   DistUsageError,
   buildElectronBuilderArgs,
+  buildEnv,
   formatDoneLine,
   parseDistArgs,
   verifyArtifactAt,
+  withHeapNodeOptions,
 } from '../scripts/dist.mjs';
 import {
   DEFAULT_PACK_TARGET,
@@ -687,6 +689,37 @@ describe('dist.mjs：未知参数 fail-closed、--check 探测模式与告警 do
       '\n[dist] done（注意：1 项告警档未通过）',
     );
     expect(formatDoneLine(['a', 'b'])).toBe('\n[dist] done（注意：2 项告警档未通过）');
+  });
+});
+
+describe('dist.mjs：打包子进程堆上限（NODE_OPTIONS）防全量 tsc 冷检查 OOM', () => {
+  it('★ 默认补 4096MB；已有其他 NODE_OPTIONS 时追加；用户显式 max-old-space-size 不覆盖', () => {
+    expect(withHeapNodeOptions(undefined)).toBe('--max-old-space-size=4096');
+    expect(withHeapNodeOptions('')).toBe('--max-old-space-size=4096');
+    expect(withHeapNodeOptions('  ')).toBe('--max-old-space-size=4096');
+    expect(withHeapNodeOptions('--trace-warnings')).toBe('--trace-warnings --max-old-space-size=4096');
+    expect(withHeapNodeOptions('--max-old-space-size=6144')).toBe('--max-old-space-size=6144');
+    expect(withHeapNodeOptions('--trace-warnings --max_old_space_size=8192')).toBe(
+      '--trace-warnings --max_old_space_size=8192',
+    );
+  });
+
+  it('★ buildEnv 把堆上限接入子进程环境，且真实 Node 子进程 heap_size_limit 超 3.5GB', () => {
+    const prev = process.env.NODE_OPTIONS;
+    try {
+      delete process.env.NODE_OPTIONS;
+      const env = buildEnv();
+      expect(env.NODE_OPTIONS).toContain('--max-old-space-size=4096');
+      const out = execFileSync(
+        process.execPath,
+        ['-e', "process.stdout.write(String(require('v8').getHeapStatistics().heap_size_limit))"],
+        { encoding: 'utf8', env: { ...env, CI: '' } },
+      );
+      expect(Number(out) / 1024 / 1024).toBeGreaterThan(3.5 * 1024);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = prev;
+    }
   });
 });
 

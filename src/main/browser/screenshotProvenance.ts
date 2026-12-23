@@ -21,6 +21,8 @@ export interface ScreenshotProvenanceRecord {
   readonly targetKey: string;
   readonly md5: string;
   readonly domSignature?: string;
+  readonly domSignatureComplete?: boolean;
+  readonly domSignatureTruncated?: boolean;
   readonly screenshotMode?: ScreenshotMode;
   readonly format?: string;
   readonly url: string;
