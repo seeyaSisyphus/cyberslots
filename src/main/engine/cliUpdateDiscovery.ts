@@ -16,7 +16,7 @@ import type { SelfCheckResult } from './engineCliUpdateParsers';
 import { npmNodeModulesRoots } from './npmGlobal';
 import type { EngineCliSpec, ResolvedCliSpec as ResolvedSpec } from './plugins';
 import { spawnProbe } from './spawnProbe';
-import { resolveSystemNode } from './systemNode';
+import { resolveSystemNode, resolveSystemNodeAsync } from './systemNode';
 
 export interface NpmAnchor {
   prefix: string;
@@ -154,7 +154,7 @@ let npmCacheDirGeneration = 0;
 
 async function runNpmAsync(args: readonly string[], prefix?: string): Promise<{ status: number | null; stdout: string; timedOut?: boolean } | undefined> {
   try {
-    const launch = npmLaunch(args, prefix);
+    const launch = await npmLaunchAsync(args, prefix);
     const res = await spawnProbe(
       {
         command: launch.command,
@@ -392,17 +392,17 @@ export interface NpmLaunchSpec {
   viaNpmCli: boolean;
 }
 
-export function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSpec {
-  const resolution = resolveNpmCliJs({ platform: process.platform, prefix });
+function npmLaunchWithRuntime(
+  args: readonly string[],
+  resolution: ReturnType<typeof resolveNpmCliJs>,
+  systemNode: string | undefined,
+): NpmLaunchSpec {
   if (!resolution) {
     return { ...resolveNpmCommand({ platform: process.platform, args }), viaNpmCli: false };
   }
-
-  const systemNode = resolveSystemNode();
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (systemNode) delete env.ELECTRON_RUN_AS_NODE;
   else env.ELECTRON_RUN_AS_NODE = '1';
-
   return {
     ...resolveNpmCommand({
       platform: process.platform,
@@ -413,6 +413,17 @@ export function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSp
     env,
     viaNpmCli: true,
   };
+}
+
+export function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSpec {
+  const resolution = resolveNpmCliJs({ platform: process.platform, prefix });
+  return npmLaunchWithRuntime(args, resolution, resolution ? resolveSystemNode() : undefined);
+}
+
+async function npmLaunchAsync(args: readonly string[], prefix?: string): Promise<NpmLaunchSpec> {
+  const resolution = resolveNpmCliJs({ platform: process.platform, prefix });
+  const systemNode = resolution ? await resolveSystemNodeAsync() : undefined;
+  return npmLaunchWithRuntime(args, resolution, systemNode);
 }
 
 // --------------------------------------------------------- latest 版本查询
@@ -500,7 +511,7 @@ function npmViewFailure(res: { status: number | null; stdout: string; stderr: st
 async function queryLatest(packageName: string, tag: string, registry?: string): Promise<string> {
   const args = ['view', `${packageName}@${tag}`, 'version', '--json'];
   if (registry) args.push(`--registry=${registry}`);
-  const launch = npmLaunch(args);
+  const launch = await npmLaunchAsync(args);
   const res = await spawnProbe(
     {
       command: launch.command,

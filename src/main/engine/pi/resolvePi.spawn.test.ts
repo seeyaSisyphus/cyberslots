@@ -16,8 +16,24 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+const syncSpawnMocks = vi.hoisted(() => ({
+  override: undefined as ((...args: unknown[]) => unknown) | undefined,
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawnSync: (...args: unknown[]) =>
+      syncSpawnMocks.override
+        ? syncSpawnMocks.override(...args)
+        : (actual.spawnSync as (...a: unknown[]) => unknown)(...args),
+  };
+});
+
+import { clearSystemNodeCache } from '../systemNode';
 import {
   PI_MIN_VERSION,
   PI_NPM_PACKAGE,
@@ -25,6 +41,7 @@ import {
   findPiOnPath,
   nodeVersionSupported,
   parsePiShimEntry,
+  readPiSnapshotAsync,
   resolvePiCli,
   resolvePiEntry,
 } from './resolvePi';
@@ -46,7 +63,11 @@ function makeFakePi(): { dir: string; cliJs: string } {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cs-pi-shim-')));
   const cliJs = join(dir, 'node_modules', ...PI_NPM_PACKAGE.split('/'), 'dist', 'bundle', 'cli.js');
   mkdirSync(join(cliJs, '..'), { recursive: true });
-  writeFileSync(cliJs, "process.stdout.write(JSON.stringify(process.argv.slice(2)) + '\\n');\n", 'utf8');
+  writeFileSync(
+    cliJs,
+    "if (process.argv.includes('--version')) process.stdout.write('1.11.0\\n'); else process.stdout.write(JSON.stringify(process.argv.slice(2)) + '\\n');\n",
+    'utf8',
+  );
   return { dir, cliJs };
 }
 
@@ -232,6 +253,29 @@ describe('PiTransport · spawn 日志摘要（不落正文/路径）', () => {
   });
 });
 
+
+describe('resolvePi · 异步配置快照（issue #47）', () => {
+  it('Node 版本门与 Pi 版本查询均不调用 spawnSync', async () => {
+    const { dir, cliJs } = makeFakePi();
+    const shim = npmCmdShim(dir, join('node_modules', ...PI_NPM_PACKAGE.split('/'), 'dist', 'bundle', 'cli.js'));
+    clearSystemNodeCache();
+    syncSpawnMocks.override = () => {
+      throw new Error('async Pi snapshot must not use spawnSync');
+    };
+    try {
+      await expect(readPiSnapshotAsync(shim)).resolves.toMatchObject({
+        installed: true,
+        cliPath: shim,
+        version: '1.11.0',
+      });
+      expect(parsePiShimEntry(shim)).toBe(cliJs);
+    } finally {
+      syncSpawnMocks.override = undefined;
+      clearSystemNodeCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('resolvePi · Node 版本门与入口类型', () => {
   it('★ nodeVersionSupported：22.19 是下限（22.18 拒绝；带 v 前缀/更高版本放行）', () => {

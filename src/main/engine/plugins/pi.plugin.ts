@@ -15,7 +15,7 @@ import {
 } from '../ir';
 import { piEffortsForModel } from '../pi/piCatalog';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../pi/piCatalogProbe';
-import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
+import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli, resolvePiCliAsync } from '../pi/resolvePi';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
@@ -68,6 +68,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   cliSpec: {
     npmPackage: PI_NPM_PACKAGE,
     resolve: (settings) => resolvePiCli([], settings.piCliPath),
+    resolveAsync: (settings) => resolvePiCliAsync([], settings.piCliPath),
     selfUpdater: {
       updateArgs: ['update', 'self'],
       upToDatePattern: /already\s+up to date|is\s+up to date/i,

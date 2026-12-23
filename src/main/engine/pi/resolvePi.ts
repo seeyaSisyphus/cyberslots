@@ -39,7 +39,8 @@ import { isWindowsPath, pathOps } from '../../util/pathFlavor';
 import { compareVersions, newestNpmPackage } from '../npmGlobal';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import type { CliInstallType } from '../cliInstallType';
-import { resolveSystemNode } from '../systemNode';
+import { resolveSystemNode, resolveSystemNodeAsync } from '../systemNode';
+import { spawnProbe } from '../spawnProbe';
 import { getPiCatalog } from './piCatalog';
 import type { SpawnSpec } from '../cliSpawnSpec';
 
@@ -128,6 +129,24 @@ function assertNodeVersion(node: string, timeoutMs = 5_000): void {
   }
 }
 
+async function assertNodeVersionAsync(node: string, timeoutMs = 5_000): Promise<void> {
+  if (nodeVersionOk.has(node)) {
+    assertNodeVersion(node, timeoutMs);
+    return;
+  }
+  const timeout = Math.max(1, Math.floor(timeoutMs));
+  try {
+    const res = await spawnProbe({ command: node, args: ['--version'] }, timeout);
+    if (res.timedOut || res.aborted) throw new NodeVersionProbeTimeout();
+    const version = res.stdout.trim();
+    if (!version) return;
+    nodeVersionOk.set(node, nodeVersionSupported(version));
+    assertNodeVersion(node, timeout);
+  } catch (err) {
+    if (err instanceof NodeVersionProbeTimeout) throw err;
+  }
+}
+
 /**
  * 从 npm / bun 生成的 Windows shim（`.cmd` / `.bat` / `.ps1`）里解析**真实 JS 入口**。
  *
@@ -168,22 +187,33 @@ function findSiblingCliJs(
 }
 
 /** 系统 Node + JS 入口（Pi 1.4 要求 Node ≥22.19；Electron 内置 Node 不可用）。 */
+function missingPiNodeError(startedAt: number, timeoutMs?: number): Error {
+  if (timeoutMs !== undefined && Date.now() - startedAt >= timeoutMs) {
+    return new NodeVersionProbeTimeout();
+  }
+  return new Error(
+    L(
+      `Pi 需要 Node.js ≥ 22.19.0，但本机未找到系统 Node（可用环境变量 PI_NODE 指定）。请安装 Node 22+ 后重试。`,
+      `Pi requires Node.js ≥ 22.19.0, but no system Node was found (set PI_NODE to override). Install Node 22+ and retry.`,
+    ),
+  );
+}
+
 function nodeSpec(jsPath: string, entry: string, timeoutMs?: number): ResolvedEntry {
   const startedAt = Date.now();
   const node = resolveSystemNode('PI_NODE', timeoutMs);
-  if (!node) {
-    if (timeoutMs !== undefined && Date.now() - startedAt >= timeoutMs) {
-      throw new NodeVersionProbeTimeout();
-    }
-    throw new Error(
-      L(
-        `Pi 需要 Node.js ≥ 22.19.0，但本机未找到系统 Node（可用环境变量 PI_NODE 指定）。请安装 Node 22+ 后重试。`,
-        `Pi requires Node.js ≥ 22.19.0, but no system Node was found (set PI_NODE to override). Install Node 22+ and retry.`,
-      ),
-    );
-  }
+  if (!node) throw missingPiNodeError(startedAt, timeoutMs);
   const leftMs = timeoutMs !== undefined ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : undefined;
   assertNodeVersion(node, leftMs);
+  return { command: node, args: [jsPath], label: `node ${jsPath}`, installType: 'npm', entry };
+}
+
+async function nodeSpecAsync(jsPath: string, entry: string, timeoutMs?: number): Promise<ResolvedEntry> {
+  const startedAt = Date.now();
+  const node = await resolveSystemNodeAsync('PI_NODE', timeoutMs);
+  if (!node) throw missingPiNodeError(startedAt, timeoutMs);
+  const leftMs = timeoutMs !== undefined ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : undefined;
+  await assertNodeVersionAsync(node, leftMs);
   return { command: node, args: [jsPath], label: `node ${jsPath}`, installType: 'npm', entry };
 }
 
@@ -208,6 +238,32 @@ export function resolvePiEntry(
     },
   });
   if (!resolved) return undefined;
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    installType: isJsEntry(resolved.realPath) ? 'npm' : 'native',
+    entry: entryPath,
+  };
+}
+
+async function resolvePiEntryAsync(
+  entryPath: string,
+  timeoutMs?: number,
+  opts: CliResolveOptions = {},
+): Promise<ResolvedEntry | undefined> {
+  let jsPath: string | undefined;
+  const resolved = resolveCliEntry(entryPath, [], {
+    ...opts,
+    unwrappedShimPolicy: 'reject',
+    fallbackJsLookup: (dir) => findSiblingCliJs(dir, opts.platform ?? process.platform, opts.fileSystem),
+    buildJsSpec: (script, args) => {
+      jsPath = script;
+      return { command: process.execPath, args: [script, ...args], label: `node ${script}` };
+    },
+  });
+  if (!resolved) return undefined;
+  if (jsPath) return nodeSpecAsync(jsPath, entryPath, timeoutMs);
   return {
     command: resolved.command,
     args: resolved.args,
@@ -280,11 +336,66 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: 
   );
 }
 
+export async function resolvePiCliAsync(extraArgs: string[], explicitPath?: string, opts?: PiResolveOptions): Promise<PiSpawnSpec> {
+  const explicit = explicitPath ? stripSurroundingQuotes(explicitPath) : undefined;
+  if (explicit) {
+    if (!isRegularFile(explicit, opts?.fileSystem)) {
+      throw new Error(
+        L(`Pi CLI 路径不存在或不是可执行文件：${explicit}`, `Pi CLI path does not exist or is not an executable file: ${explicit}`),
+      );
+    }
+    const spec = await resolvePiEntryAsync(explicit, opts?.timeoutMs, opts);
+    if (!spec) {
+      throw new Error(
+        L(
+          `无法解析 Pi 启动入口：${explicit}（.cmd/.ps1 shim 里找不到 cli.js）。请把路径指向 dist/bundle/cli.js 或原生 pi 可执行文件。`,
+          `Cannot resolve the Pi launch entry: ${explicit} (no cli.js in the .cmd/.ps1 shim). Point it at dist/bundle/cli.js or the native pi executable.`,
+        ),
+      );
+    }
+    return { ...spec, args: [...spec.args, ...extraArgs] };
+  }
+  const onPath = findPiOnPath(opts?.env ?? process.env, opts);
+  if (onPath) {
+    const spec = await resolvePiEntryAsync(onPath, opts?.timeoutMs, opts);
+    if (spec) {
+      return {
+        ...spec,
+        installType: spec.installType === 'npm' ? 'npm' : 'path',
+        args: [...spec.args, ...extraArgs],
+      };
+    }
+  }
+  const hit = newestNpmPackage(PI_NPM_PACKAGE);
+  if (hit) {
+    const cliJs = join(hit.packageRoot, 'dist', 'bundle', 'cli.js');
+    if (isRegularFile(cliJs, opts?.fileSystem)) {
+      const spec = await nodeSpecAsync(cliJs, cliJs, opts?.timeoutMs);
+      return { ...spec, args: [...spec.args, ...extraArgs] };
+    }
+  }
+  throw new Error(
+    L(
+      `未找到可用的 Pi CLI（已查 PATH、npm 全局根）。请安装：npm i -g ${PI_NPM_PACKAGE}（Node ≥ 22.19），或在设置里指定 piCliPath。`,
+      `No usable Pi CLI found (checked PATH and npm global roots). Install with: npm i -g ${PI_NPM_PACKAGE} (Node ≥ 22.19), or set piCliPath in settings.`,
+    ),
+  );
+}
+
 /** 设置页快照用的可执行路径（找不到返回 undefined；不 spawn）。
  *  返回**实际入口**（npm 形态是 cli.js，原生形态是二进制），不是 node 运行时。 */
 export function findPiBinary(explicitPath?: string, opts?: { timeoutMs?: number }): string | undefined {
   try {
     return resolvePiCli([], explicitPath, opts).entry;
+  } catch (err) {
+    if (err instanceof NodeVersionProbeTimeout) throw err;
+    return undefined;
+  }
+}
+
+async function findPiBinaryAsync(explicitPath?: string, opts?: { timeoutMs?: number }): Promise<string | undefined> {
+  try {
+    return (await resolvePiCliAsync([], explicitPath, opts)).entry;
   } catch (err) {
     if (err instanceof NodeVersionProbeTimeout) throw err;
     return undefined;
@@ -311,6 +422,7 @@ export function piSpawnEnv(): NodeJS.ProcessEnv {
 /** 版本探测（共享状态机；缓存键 = 显式 CLI 路径）。 */
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => resolvePiCli(['--version'], explicitPath),
+  resolveAsync: (explicitPath) => resolvePiCliAsync(['--version'], explicitPath),
   timeoutMs: 10_000,
   // `pi --version` 输出裸版本号（`1.6.0`）；容忍前后空白与 `v` 前缀，强制完整段边界。
   parse: (out) => parseCliSemverToken(out, { anchorStart: true }),
@@ -363,7 +475,7 @@ export function readPiSnapshot(explicitPath?: string): PiConfigSnapshot {
 }
 
 export async function readPiSnapshotAsync(explicitPath?: string): Promise<PiConfigSnapshot> {
-  const cliPath = findPiBinary(explicitPath);
+  const cliPath = await findPiBinaryAsync(explicitPath);
   const version = await probePiVersionAsync(explicitPath);
   const identity = cliPath ?? explicitPath?.trim() ?? '';
   const catalog = getPiCatalog(identity);

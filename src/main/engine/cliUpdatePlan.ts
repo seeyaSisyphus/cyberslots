@@ -248,7 +248,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
 
   let resolved: ResolvedSpec;
   try {
-    resolved = spec.resolve(settings);
+    resolved = spec.resolveAsync ? await spec.resolveAsync(settings) : spec.resolve(settings);
   } catch {
     return { info: base };
   }

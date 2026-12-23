@@ -104,6 +104,7 @@ export interface EngineCliSpec {
   distTag?: string;
   allowScripts?: readonly string[];
   resolve: (settings: AppSettings) => ResolvedCliSpec;
+  resolveAsync?: (settings: AppSettings) => Promise<ResolvedCliSpec>;
   selfUpdater?: CliSelfUpdater;
   versionError?: () => string | undefined;
 }

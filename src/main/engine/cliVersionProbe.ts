@@ -167,6 +167,8 @@ export interface CliVersionSpawnSpec extends Pick<SpawnSpec, 'command' | 'args' 
 export interface CliVersionProbeSpec<Arg> {
   /** 解析本次要跑的启动命令 —— 引擎的协议知识（`resolveClaudeCli` / `resolveDshLaunch` …）。 */
   resolve: (arg: Arg) => CliVersionSpawnSpec;
+  /** UI 异步路径的命令解析；需要系统 Node 等异步前置探测时提供，缺省沿用 resolve。 */
+  resolveAsync?: (arg: Arg) => Promise<CliVersionSpawnSpec>;
   /** spawn 超时（ms）。 */
   timeoutMs: number;
   /** stdout → 版本串；`undefined` = 认不出（按**失败**缓存，5 分钟内不再探）。 */
@@ -383,7 +385,7 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
           try {
             const direct = spec.readDirect?.(arg);
             if (direct) return settleByKey(key, direct, gen, undefined, fingerprintOf(arg));
-            const s = spec.resolve(arg);
+            const s = spec.resolveAsync ? await spec.resolveAsync(arg) : spec.resolve(arg);
             lastResolvedSpec = s;
             const fp = fingerprintOf(arg, s);
             const res = await spawnProbe(

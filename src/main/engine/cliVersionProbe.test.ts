@@ -55,6 +55,24 @@ function fakeCli(stdout: string, opts?: { fail?: boolean }) {
 }
 
 describe('cliVersionProbe 状态机', () => {
+  it('异步路径可用 resolveAsync 避开同步命令解析（issue #47）', async () => {
+    const resolve = vi.fn(() => {
+      throw new Error('async probe must not use the synchronous resolver');
+    });
+    const probe = createCliVersionProbe<void>({
+      resolve,
+      resolveAsync: async () => ({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("pi 1.11.0")'],
+      }),
+      timeoutMs: 10_000,
+      parse: (out) => out.trim().match(/(\d+\.\d+\.\d+)/)?.[1],
+      fingerprint: () => 'fixed',
+    });
+    await expect(probe.versionAsync(undefined)).resolves.toBe('1.11.0');
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
   it('成功结果缓存一次：第二次不再 spawn（同步 / 异步共用同一份缓存）', async () => {
     const { spec, calls } = fakeCli('omp/17.1.8\n');
     const probe = createCliVersionProbe<void>(spec);
