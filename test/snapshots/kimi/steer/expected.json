@@ -137,7 +137,8 @@
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 2,
-      "POST /api/v1/sessions/<sessionId>/prompts:steer": 1
+      "POST /api/v1/sessions/<sessionId>/prompts:steer": 1,
+      "PUT /api/v1/sessions/<sessionId>/prompts/<promptId>": 1
     },
     "recorded": {
       "items": {

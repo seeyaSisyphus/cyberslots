@@ -1363,7 +1363,8 @@ function normalizeHttpPath(path: string, sessionId: string): string {
     .join('<sessionId>')
     .replace(/question_[A-Za-z0-9-]+/g, '<interactionId>')
     .replace(/approval_[A-Za-z0-9-]+/g, '<interactionId>')
-    .replace(/msg_[A-Za-z0-9]+/g, '<promptId>');
+    .replace(/msg_[A-Za-z0-9]+/g, '<promptId>')
+    .replace(/cs_steer_[A-Za-z0-9_-]+/g, '<promptId>');
 }
 
 function summarizeDiff(
