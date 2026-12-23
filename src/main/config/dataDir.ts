@@ -523,7 +523,7 @@ export function setDataDir(path: string): DataDirResult {
  *  可能承载渲染层持久化状态，照样复制（活库拷贝最坏是略旧，可接受）。
  *  data-path.json = 默认目录里的兜底指引：迁移后由 setDataDir 重写新值，
  *  复制旧值只会成为误导性残留（新目录的指引由权威指针推导）。 */
-const MIGRATE_SKIP = new Set([
+export const MIGRATE_SKIP = new Set([
   'Cache',
   'Code Cache',
   'GPUCache',
