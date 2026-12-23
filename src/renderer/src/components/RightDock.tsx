@@ -272,7 +272,7 @@ function RightDock({
   const baseNormalWidth = storedSessionWidth ?? settingsPanelWidth ?? PANEL_DEF;
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [resizing, setResizing] = useState(false);
-  const normalPanelWidth = clampNormalPanelWidth(dragWidth ?? baseNormalWidth, windowWidth);
+  const normalPanelWidth = clampNormalPanelWidth(dragWidth ?? baseNormalWidth, windowWidth, sidebarReserve);
   const [focusWidth, setFocusWidth] = useState<number | null>(() => {
     const saved = peekSessionMemory(sessionId)?.dock.focusWidth ?? null;
     if (saved === null) return null;
@@ -304,7 +304,7 @@ function RightDock({
     : normalPanelWidth;
   const resizerMax = dockFocus
     ? focusMaxPanelWidth(windowWidth, sidebarReserve)
-    : clampNormalPanelWidth(PANEL_MAX, windowWidth);
+    : clampNormalPanelWidth(PANEL_MAX, windowWidth, sidebarReserve);
   const widthTransition = dockWidthTransitionClass(resizing);
 
   const drag = useRef<{
@@ -379,6 +379,7 @@ function RightDock({
       finalW,
       false,
       liveInnerWidth,
+      sidebarReserve,
       d.baseW,
     );
     if (persisted === undefined) return;

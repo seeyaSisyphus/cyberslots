@@ -4,7 +4,7 @@
  *  1. 在对话 A 拖拽调宽只持久化对话 A，不修改全局 settings.panelDefaultWidth，不影响对话 B；
  *  2. 切换 A → B → A 与模拟重启后均保留各自持久化宽度；
  *  3. 仅点击/微颤（<3px）不写入会话覆盖；settings 缺失时兜底 PANEL_DEF（800）；双击复位后跟随设置更新；
- *  4. 小窗下拖拽不丢失宽屏设定（顶在窗口上限松手保留原宽屏设定，主动拖窄才落盘）；window resize 动态重钳制；
+ *  4. 小窗与展开侧栏下拖拽不丢失宽屏设定（顶在可用上限松手保留原宽屏设定，主动拖窄才落盘）；window resize 动态重钳制；
  *  5. pointercancel / lostpointercapture / 悬停失焦 / 右键 / 多指触控 / 删除后松手均不误持久化；
  *  6. dockFocus 放大模式不污染原会话宽度、window resize 保留用户放大拖拽宽、双击复位回放大满宽、窄窗退出重钳制；
  *  7. 网页面板在拖拽期间关闭 width 过渡动画（resizing=true）以 1:1 跟手；
@@ -313,11 +313,11 @@ describe('RightDock：右侧面板宽度按对话隔离与持久化', () => {
     const dockA = await mountDock('sA');
     expect(renderedPanelWidth(dockA.host)).toBe(1020);
 
-    // 窗口缩小到 1000px → 面板自动重钳制到 580px (1000 - 420)
+    // 窗口缩小到 1000px → 面板自动重钳制到 324px (1000 - 420 - 256)
     await resizeWindowTo(1000);
-    expect(renderedPanelWidth(dockA.host)).toBe(580);
+    expect(renderedPanelWidth(dockA.host)).toBe(324);
 
-    // 在小窗里向左拖拽试图拉宽（仍被夹在 580px），松手不得把 1020 覆写成 580
+    // 在小窗里向左拖拽试图拉宽（仍被夹在 324px），松手不得把 1020 覆写成 324
     const handleA = resizerOf(dockA.host);
     dispatchPointer(handleA, 'pointerdown', 420);
     dispatchPointer(handleA, 'pointermove', 340);
@@ -328,16 +328,39 @@ describe('RightDock：右侧面板宽度按对话隔离与持久化', () => {
     await resizeWindowTo(1920);
     expect(renderedPanelWidth(dockA.host)).toBe(1020);
 
-    // 再次缩窗并主动向右拖窄到 460px（低于窗口上限 580），此时才持久化 460
+    // 再次缩窗并主动向右拖窄到 260px（低于窗口上限 324），此时才持久化 260
     await resizeWindowTo(1000);
     dispatchPointer(handleA, 'pointerdown', 420);
-    dispatchPointer(handleA, 'pointermove', 540);
-    dispatchPointer(handleA, 'pointerup', 540);
-    expect(useRightDockLayoutStore.getState().sessionWidths.sA).toBe(460);
+    dispatchPointer(handleA, 'pointermove', 484);
+    dispatchPointer(handleA, 'pointerup', 484);
+    expect(useRightDockLayoutStore.getState().sessionWidths.sA).toBe(260);
 
     // 卸载时清理 window resize 监听（若未清理会在旧组件已卸载后引发异常）
     act(() => dockA.root.unmount());
     await resizeWindowTo(1400);
+  });
+
+  it('issue #48：普通模式扣除展开侧栏，侧栏加宽同步收窄且左缘把手可拖窄对话面板', async () => {
+    await resizeWindowTo(1056);
+    const dockA = await mountDock('sA', 'web');
+
+    expect(renderedPanelWidth(dockA.host)).toBe(380);
+    expect(resizerOf(dockA.host).getAttribute('aria-valuenow')).toBe('380');
+    expect(resizerOf(dockA.host).getAttribute('aria-valuemax')).toBe('380');
+
+    await act(async () => {
+      useSidebarLayoutStore.setState({ sidebarWidth: 356 });
+    });
+    expect(renderedPanelWidth(dockA.host)).toBe(280);
+    expect(resizerOf(dockA.host).getAttribute('aria-valuenow')).toBe('280');
+    expect(resizerOf(dockA.host).getAttribute('aria-valuemax')).toBe('280');
+
+    const handleA = resizerOf(dockA.host);
+    dispatchPointer(handleA, 'pointerdown', 700);
+    dispatchPointer(handleA, 'pointermove', 800);
+    dispatchPointer(handleA, 'pointerup', 800);
+    expect(renderedPanelWidth(dockA.host)).toBe(200);
+    expect(useRightDockLayoutStore.getState().sessionWidths.sA).toBe(200);
   });
 
   it('pointercancel / lostpointercapture / 失焦悬停 / 右键 / 多指 / 会话已删除均不误持久化', async () => {
@@ -453,12 +476,12 @@ describe('RightDock：右侧面板宽度按对话隔离与持久化', () => {
     expect(renderedPanelWidth(dockA.host)).toBe(1500);
     expect(useRightDockLayoutStore.getState().sessionWidths.sA).toBe(1020);
 
-    // 放大期间窗口缩窄到 1000 后退出放大模式：sA 按当前小窗重钳制到 580；回宽窗后仍是 1020
+    // 放大期间窗口缩窄到 1000 后退出放大模式：sA 按当前小窗与 256px 侧栏重钳制到 324；回宽窗后仍是 1020
     await resizeWindowTo(1000);
     await act(async () => {
       useChatStore.setState({ dockFocusBySession: {}, sidebarCollapsed: false });
     });
-    expect(renderedPanelWidth(dockA.host)).toBe(580);
+    expect(renderedPanelWidth(dockA.host)).toBe(324);
     await resizeWindowTo(1920);
     expect(renderedPanelWidth(dockA.host)).toBe(1020);
 
