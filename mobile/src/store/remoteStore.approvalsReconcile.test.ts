@@ -220,4 +220,32 @@ describe('refreshAll 并发竞态下待审批/提问卡不丢失（2026-12-03 �
     await first;
     expect(approvals().map((a) => a.requestId)).toEqual(['req-in-flight']);
   });
+
+  it('自动 refreshAll 在途单飞：auth-ok / foreground 不叠发，结束后可重新对账', async () => {
+    const archivedResolvers: Array<(v: unknown) => void> = [];
+    const call = vi.spyOn(client, 'call').mockImplementation(((method: string) => {
+      if (method === 'session.listArchived') {
+        return new Promise((resolve) => { archivedResolvers.push(resolve); });
+      }
+      if (method === 'session.list') return Promise.resolve([{ id: 's1', status: 'idle', updatedAt: 100 }]);
+      if (method === 'settings.getPublic') return Promise.resolve({ engineOrder: ['codex'] });
+      return Promise.resolve([]);
+    }) as unknown as typeof client.call);
+    const listCalls = () => call.mock.calls.filter((c) => c[0] === 'session.list').length;
+
+    const first = useRemoteStore.getState().refreshAll('auth-ok');
+    const second = useRemoteStore.getState().refreshAll('foreground');
+    const callsWhileInFlight = listCalls();
+    call.mockImplementation(((method: string) => {
+      if (method === 'session.list') return Promise.resolve([{ id: 's1', status: 'idle', updatedAt: 100 }]);
+      if (method === 'settings.getPublic') return Promise.resolve({ engineOrder: ['codex'] });
+      return Promise.resolve([]);
+    }) as unknown as typeof client.call);
+    for (const release of archivedResolvers) release([]);
+    await Promise.all([first, second]);
+
+    expect(callsWhileInFlight).toBe(1);
+    await useRemoteStore.getState().refreshAll('auth-ok');
+    expect(listCalls()).toBe(2);
+  });
 });
