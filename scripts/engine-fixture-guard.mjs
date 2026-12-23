@@ -186,17 +186,42 @@ export function enginesWithSourceChanges(changed, knownEngines = undefined) {
   return byEngine;
 }
 
+/** 允许按引擎 token 认作跨层证据的测试目录（排除了纯 UI 组件目录，防无关样式测试绕过 G3）。 */
+const ENGINE_CROSS_LAYER_TEST_DIR_RE =
+  /^(?:src\/main\/engine|src\/shared|src\/renderer\/src\/store|mobile\/src\/store)\//u;
+
+function tokenizeIdentifierSegment(segment) {
+  return segment
+    .replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/u)
+    .filter(Boolean);
+}
+
+function pathHasEngineToken(filePath, engine) {
+  const parts = filePath.split('/');
+  const targetTokens = engine.toLowerCase().split('-').filter(Boolean);
+  if (targetTokens.length === 0) return false;
+  if (parts.includes(engine)) return true;
+  const base = parts.at(-1) ?? '';
+  const tokens = tokenizeIdentifierSegment(base);
+  if (targetTokens.length === 1) return tokens.includes(targetTokens[0]);
+  for (let i = 0; i <= tokens.length - targetTokens.length; i += 1) {
+    if (targetTokens.every((t, idx) => tokens[i + idx] === t)) return true;
+  }
+  return false;
+}
+
 /** 同批变更里是否有该引擎的复现证据（夹具或测试）。 */
 export function hasFixtureOrTest(changed, engine) {
   return changed.some((path) => {
     if (path.startsWith(`test/snapshots/${engine}/`)) return true;
     if (!TEST_FILE_RE.test(path)) return false;
     if (path.startsWith(`src/main/engine/${engine}/`)) return true;
-    if (!path.startsWith('test/')) return false;
-    const parts = path.split('/');
-    if (parts.includes(engine)) return true;
-    const base = parts.at(-1) ?? '';
-    return base.split(/[._-]/).includes(engine);
+    if (path.startsWith('test/')) return pathHasEngineToken(path, engine);
+    if (ENGINE_CROSS_LAYER_TEST_DIR_RE.test(path)) return pathHasEngineToken(path, engine);
+    return false;
   });
 }
 
@@ -315,7 +340,7 @@ export function formatRangeReport({ checkedCommits, violations, waivedCommits })
       '',
       '补救（任选其一）：',
       '  1. 在同一提交内补录制夹具：test/snapshots/<engine>/<scenario>/（wire.jsonl + expected.json + snapshot.json）；',
-      '  2. 在同一提交内补该引擎测试（src/main/engine/<engine>/*.test.ts 或 test/**/<engine>*）；',
+      '  2. 在同一提交内补该引擎测试（src/main/engine/<engine>/*.test.ts、test/**/<engine>*，或 src/{main/engine,shared,renderer/src/store}/ 与 mobile/src/store/ 下含该引擎词元的测试）；',
       '  3. 确实无法复现（真人账号 / 纯上游变更）→ 提交信息加一行：',
       '     Engine-Fixture-Waiver: <机制级理由，不是「时间紧」>',
     );
@@ -337,7 +362,7 @@ export function formatReport({ violations, waived }, waiver) {
     '',
     '补救（任选其一）：',
     '  1. 把这次问题录成/补成夹具：test/snapshots/<engine>/<scenario>/（wire.jsonl + expected.json + snapshot.json）；',
-    '  2. 同批补该引擎的测试（src/main/engine/<engine>/*.test.ts 或 test/**/<engine>*）；',
+    '  2. 同批补该引擎的测试（src/main/engine/<engine>/*.test.ts、test/**/<engine>*，或 src/{main/engine,shared,renderer/src/store}/ 与 mobile/src/store/ 下含该引擎词元的测试）；',
     '  3. 确实无法复现（真人账号 / 纯上游变更）→ 提交信息加一行：',
     '     Engine-Fixture-Waiver: <机制级理由，不是「时间紧」>',
   ].join('\n');
@@ -395,7 +420,8 @@ export function runSelftest() {
     out = evaluate({ changed: collectChangedFiles({ root: dir, base: 'HEAD~1' }), knownEngines: known() });
     assert(out.violations.length === 0, '同批补测试必须放行');
 
-    // ③b test/snapshot/<engine>.replay.test.ts 形态也认作同批证据；但不把 'api' 误认成 'pi'。
+    // ③b test/snapshot/<engine>.replay.test.ts 与跨层 store/codec 测试的 camelCase 词元认作同批证据；
+    //     严禁子串误命中（'api' ≠ 'pi'、'prompt' ≠ 'omp'）或纯 UI 组件测试绕过 G3。
     assert(
       hasFixtureOrTest(['test/snapshot/kimi.replay.test.ts'], 'kimi'),
       'test/snapshot/<engine>.replay.test.ts 应匹配对应引擎',
@@ -403,6 +429,26 @@ export function runSelftest() {
     assert(
       !hasFixtureOrTest(['test/snapshot/api.replay.test.ts'], 'pi'),
       'api.replay.test.ts 不得按子串误放行 pi 引擎',
+    );
+    assert(
+      hasFixtureOrTest(['src/renderer/src/store/chatStore.opencodeCatalog.test.ts'], 'opencode'),
+      'store 跨层测试的 camelCase 词元 opencodeCatalog 应匹配 opencode',
+    );
+    assert(
+      hasFixtureOrTest(['src/main/engine/codec/dshCodec.test.ts'], 'dsh'),
+      'codec 测试 dshCodec.test.ts 应匹配 dsh',
+    );
+    assert(
+      !hasFixtureOrTest(['src/renderer/src/store/chatStore.apiCatalog.test.ts'], 'pi'),
+      'apiCatalog 不得按子串误放行 pi 引擎',
+    );
+    assert(
+      !hasFixtureOrTest(['src/renderer/src/store/chatStore.promptInfo.test.ts'], 'omp'),
+      'promptInfo 不得按子串误放行 omp 引擎',
+    );
+    assert(
+      !hasFixtureOrTest(['src/renderer/src/components/OpencodeBadge.test.tsx'], 'opencode'),
+      '纯 UI 组件测试不得绕过引擎适配器 G3 夹具要求',
     );
 
     // ④ 显式豁免（提交信息 trailer）→ 必须绿；且豁免理由要能读出来。
