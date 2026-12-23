@@ -187,7 +187,7 @@ export async function loadAntigravityCatalogAction({
   const isForce = !!force;
   const targetKey = antigravityCatalogTargetKey(slot);
   const dirty = isTargetDirty(slot, targetKey);
-  if (!isForce && !dirty && existingModelsFor(get(), slot).length > 0) return undefined;
+  if (!isForce && !dirty && existingModelsFor(get(), slot).length > 0 && !get().antigravityCatalogError) return undefined;
 
   const inflight = inflightByTarget.get(targetKey);
   if (inflight && (!isForce || inflight.force)) return inflight.promise;
@@ -212,7 +212,7 @@ export async function loadAntigravityCatalogAction({
       const snap = await fn(isForce, slot);
       // 带 error 的快照不得被当作就绪目录写回或清脏标，避免错误态旧快照钉死缓存。
       const accept = !snap.error && snap.models.length > 0 && Boolean(snap.cliIdentity);
-      if (seqByTarget.get(targetKey) === seq && slot === undefined && snap.error) {
+      if (seqByTarget.get(targetKey) === seq && slot === undefined) {
         set({ antigravityCatalogError: snap.error });
       }
       if (seqByTarget.get(targetKey) === seq && accept) {

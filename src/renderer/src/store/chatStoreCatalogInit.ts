@@ -34,6 +34,14 @@ import {
 import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatStoreTypes';
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
+import {
+  catalogFailure,
+  dshCatalogFailure,
+  opencodeCatalogFailure,
+  preserveCatalogModelsOnError,
+  preserveDshCatalogResult,
+  preserveOpencodeCatalogResult,
+} from './catalogResultFallback';
 import { isKimiCatalogWriteCurrent, kimiRuntimeCatalogRevision } from './kimiCatalogSync';
 import { hydrateBootstrapDisplayCache, refreshBootstrapDisplayCache } from './bootstrapDisplayClient';
 import { loadPiCatalogAction } from './piCatalogLoader';
@@ -341,13 +349,15 @@ export function createChatCatalogInitActions(
           try {
             const catalog = await fn(force);
             if (!isCurrent()) return;
-            set({ opencodeCatalog: catalog });
+            set({ opencodeCatalog: preserveOpencodeCatalogResult(catalog, get().opencodeCatalog) });
             if (!catalog.error && typeof get().loadOpencodeIntegrations === 'function') {
               void get().loadOpencodeIntegrations(Boolean(force));
             }
           } catch (err) {
             if (!isCurrent()) return;
-            set({ opencodeCatalog: { models: [], defaults: {}, error: err instanceof Error ? err.message : String(err) } });
+            set({
+              opencodeCatalog: opencodeCatalogFailure(err instanceof Error ? err.message : String(err), get().opencodeCatalog),
+            });
           }
         },
       );
@@ -413,10 +423,10 @@ export function createChatCatalogInitActions(
               handoff = run(true, false);
               return;
             }
-            set({ ompCatalog: catalog });
+            set({ ompCatalog: preserveCatalogModelsOnError(catalog, get().ompCatalog?.models ?? catalog.models) });
           } catch (err) {
             if (seq !== ompCatalogSeq) return;
-            set({ ompCatalog: { models: [], error: err instanceof Error ? err.message : String(err) } });
+            set({ ompCatalog: catalogFailure(err instanceof Error ? err.message : String(err), get().ompCatalog?.models ?? []) });
           }
         })();
         const wrapped = (async () => {
@@ -491,7 +501,7 @@ export function createChatCatalogInitActions(
             const catalog = await fn(force);
             if (!catalog) throw new Error('empty dsh catalog');
             if (!isCurrent()) return;
-            set({ dshCatalog: catalog });
+            set({ dshCatalog: preserveDshCatalogResult(catalog, get().dshCatalog) });
           } catch (err) {
             if (!isCurrent()) return;
             // dsh 宿主拉取失败（最常见成因：源码树形态未构建 —— dsh web 子进程启动即退出）。
@@ -500,16 +510,7 @@ export function createChatCatalogInitActions(
             // 「某个控件莫名其妙不见了」这种无从排查的症状。
             const message = err instanceof Error ? err.message : String(err);
             set({
-              dshCatalog: {
-                models: [],
-                presets: [
-                  // 不带 label：展示名走 @shared/dshPresets 按 id 解析，与动态清单同口径
-                  //（硬写 'Standard' 会让中文界面在兜底路径显示英文，见 DshCatalog 同处注释）。
-                  { id: 'standard' },
-                  { id: 'minimal' },
-                ],
-                error: message,
-              },
+              dshCatalog: dshCatalogFailure(message, get().dshCatalog),
             });
           }
         },

@@ -44,7 +44,7 @@ export async function loadPiCatalogAction({
   set,
   force,
 }: PiCatalogLoaderDeps): Promise<PiCatalogSnapshot | undefined> {
-  if (!force && get().piModels.length > 0) return undefined;
+  if (!force && get().piModels.length > 0 && !get().piCatalogError) return undefined;
   // 非 force 的重复请求 join 当前在途（同路径语义由主进程身份键保证）。
   if (!force && inflight) return inflight.promise;
   const fn = window.cyberslots?.piCatalogGet;
@@ -65,7 +65,7 @@ export async function loadPiCatalogAction({
           setPiCatalogRevision(snap.revision ?? 0);
         }
         if (snap.error) set({ piCatalogError: snap.error });
-        else if (accept) set({ piCatalogError: undefined });
+        else set({ piCatalogError: undefined });
       }
       return snap;
     } catch (err) {
