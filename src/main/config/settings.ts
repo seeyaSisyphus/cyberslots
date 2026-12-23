@@ -24,6 +24,7 @@ import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent'
 import { DEFAULT_SESSION_LINK_SETTINGS, sanitizeSessionLinkSettings } from '@shared/sessionLink';
 import { mergeComposerLayout, sanitizeComposerLayout } from '@shared/composerLayout';
 import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
+import { sanitizeChatContentWidth } from '@shared/chatWidth';
 import { WEB_TAB_LIMIT_DEFAULT, WEB_VIEW_LRU_LIMIT_DEFAULT } from '@shared/webBrowser';
 import type { SettingsWritePatch } from '@shared/remote';
 import { log } from '../log/logger';
@@ -486,6 +487,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         : DEFAULTS.treeMiniWidth,
     windowBounds: sanitizeWindowBounds(s.windowBounds),
     zoomFactor: sanitizeZoomFactor(s.zoomFactor),
+    chatContentWidth: sanitizeChatContentWidth(s.chatContentWidth),
     remote: sanitizeRemoteSettings(s.remote),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
     engineDefaults: sanitizeEngineDefaults(s.engineDefaults, ENGINE_IDS),
@@ -742,6 +744,12 @@ export class SettingsStore {
     if (patch.flightRecorder !== undefined) {
       clean.flightRecorder = typeof patch.flightRecorder === 'boolean' ? patch.flightRecorder : undefined;
     }
+    const hasChatContentWidth = Object.prototype.hasOwnProperty.call(patch, 'chatContentWidth');
+    if (hasChatContentWidth) {
+      const sanitizedWidth = sanitizeChatContentWidth(patch.chatContentWidth);
+      if (sanitizedWidth !== undefined) clean.chatContentWidth = sanitizedWidth;
+      else delete clean.chatContentWidth;
+    }
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills, DEFAULTS.skills);
       if (patch.subagentRoles !== undefined) {
         // 逐引擎合并（先合并再 sanitize：sanitize 会丢空数组键，之后就分不清
@@ -825,6 +833,9 @@ export class SettingsStore {
       }
     }
     const next = { ...before, ...clean };
+    if (hasChatContentWidth && clean.chatContentWidth === undefined) {
+      delete next.chatContentWidth;
+    }
     this.persist(next);
     this.cached = next;
     if (this.changeListeners.size > 0 && JSON.stringify(before) !== JSON.stringify(next)) {

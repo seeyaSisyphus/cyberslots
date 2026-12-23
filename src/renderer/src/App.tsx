@@ -52,6 +52,7 @@ import { useAirspaceAudit } from './hooks/useAirspaceAudit';
 import { useAirspaceIntersection } from './hooks/useAirspaceIntersection';
 import { registerTipAirspaceHook } from './components/Tip';
 import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
+import { applyChatContentWidthCss } from './lib/chatWidthCss';
 import { IconButton } from './components/IconButton';
 import ConfirmActionDialog from './components/ConfirmActionDialog';
 import LayerRoot from './layers/LayerRoot';
@@ -203,6 +204,8 @@ export default function App(): JSX.Element {
   const dashboardOpen = useChatStore((s) => s.dashboardOpen);
   const activeRaceId = useRaceStore((s) => s.activeRaceId);
   const themeMode = useChatStore((s) => s.settings?.themeMode);
+  const settingsLoaded = useChatStore((s) => s.settings !== null);
+  const chatContentWidth = useChatStore((s) => s.settings?.chatContentWidth);
   const { mode, ready: themeReady } = useResolvedMode(themeMode);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useChatStore((s) => s.toggleSidebar);
@@ -390,6 +393,12 @@ export default function App(): JSX.Element {
     if (!themeMode || !themeReady) return;
     document.documentElement.dataset.mode = mode;
   }, [themeMode, themeReady, mode]);
+
+  // 对话区正文外框宽度写入 :root CSS 变量（默认值 768px 零变化；>768px 挂载 data-chat-wide）。
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    applyChatContentWidthCss(chatContentWidth);
+  }, [settingsLoaded, chatContentWidth]);
 
   // 已解析外观推送主进程 → 原生标题栏/窗口底色同步（含 OS 明暗切换）；
   // 设置或 system 模式的权威主进程主题尚未对账前不推，避免陈旧 matchMedia 反向覆盖。

@@ -1,13 +1,13 @@
 /**
- * SettingsView — full-page settings with a category rail (通用 / 输入框 / 权限 / 存储 /
- * 引擎 / 工具 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
+ * SettingsView — full-page settings with a category rail (通用 / 外观 / 权限 / 引擎 /
+ * 工具 / 赛马 / 通知 / 快捷键 / 存储 / 费率 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
  * （~/.kimi-code、~/.codex）— 本程序
  * 不提供任何配置文件修改功能。
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Bookmark, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Plug, RefreshCw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Wand2, X } from 'lucide-react';
+import { ArrowLeft, Bell, Bookmark, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Palette, Plug, RefreshCw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
@@ -26,7 +26,6 @@ import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandSpinner } from './brand';
 import { effortLabel } from '@shared/format';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, DEVICE_THRESHOLD_MIN_PERCENT, DEVICE_THRESHOLD_MAX_PERCENT, DEVICE_DURATION_MIN_SEC, DEVICE_DURATION_MAX_SEC } from '@shared/deviceMetrics';
-import { PANEL_WIDTH_DEFAULT, PANEL_WIDTH_MAX, PANEL_WIDTH_MIN } from '@shared/panelWidth';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { useLayerEscape } from '../layers/useLayerEscape';
 import { ESCAPE_PRIORITY, Z_CLASS } from '../layers/zIndex';
@@ -36,6 +35,7 @@ import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { XAgentSection } from './SettingsXAgent';
 import { SessionLinkSection } from './SettingsSessionLink';
 import { SettingsPromptsSection } from './SettingsPrompts';
+import { AppearancePane } from './SettingsAppearance';
 import { SettingsComposer } from './SettingsComposer';
 import { VerboseTranscriptCard } from './SettingsVerboseTranscript';
 import { WorktreeManager } from './WorktreeManager';
@@ -61,7 +61,7 @@ import { DataDirCard, StorageUsageCard, FsGuardSection } from './SettingsStorage
 import { CodexConfigCard, KimiConfigCard, OpencodeConfigCard, OmpConfigCard, ClaudeConfigCard, DshConfigCard, CompatAuditCard, LogsCard } from './SettingsEngineCards';
 import { EngineModelVisibility } from './SettingsModelVisibility';
 
-type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
+type MainCategory = 'general' | 'appearance' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
 type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-prompts' | 'tool-mcp' | 'tool-skills' | 'tool-xagent' | 'tool-worktree' | 'tool-title' | 'tool-remote';
@@ -72,7 +72,9 @@ type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
 
 const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }> = [
   { id: 'general', key: 'settingsGeneral', icon: <Settings2 size={15} /> },
-  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在通用之后、引擎分组之前。
+  // 外观（对话区宽度 / 主题 / 界面缩放 / 面板默认宽度 / 代码折叠阈值）独立成页，减轻「通用」负担。
+  { id: 'appearance', key: 'settingsAppearance', icon: <Palette size={15} /> },
+  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在外观之后、引擎分组之前。
   { id: 'permissions', key: 'settingsPermissions', icon: <ShieldCheck size={15} /> },
   { id: 'race', key: 'settingsRace', icon: <RaceHorse size={16} /> },
   { id: 'notifications', key: 'settingsNotifications', icon: <Bell size={15} /> },
@@ -104,21 +106,20 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
  *  文本命中到具体配置行并高亮（见 applySettingsSearchHighlights）。 */
 const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   general: [
-    'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu', 'settingsZoom',
-    'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
-    'errorRetry', 'codeCollapseThreshold', 'htmlPreviewEnabled', 'htmlPreviewExternalResources',
+    'language', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu',
+    'sendKey', 'engineTurnTimeout',
+    'errorRetry', 'htmlPreviewEnabled', 'htmlPreviewExternalResources',
     'verboseTranscriptTitle', 'verboseTranscriptAllEngines', 'verboseTranscriptMasterCount', 'verboseTranscriptHint',
-    'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
+    'langZh', 'langEn',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
-    'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
+    'errorRetryAttempts', 'errorRetryMaxDelay',
     'errorRetryRateLimitPolicy', 'errorRetryRateLimitPolicyHint', 'errorRetryRateLimitDelay', 'errorRetryRateLimitNever',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
     'settingsOpenAtLoginHint', 'settingsOpenAtLoginQueryFailed', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
     'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
-    'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
-    'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
+    'errorRetryHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'composerFeatureSettingsTitle', 'composerFeatureSettingsHint', 'composerSettingsDevice',
     'composerSettingsDeviceHintUnified', 'composerSettingsDesktop', 'composerSettingsMobile',
     'composerSettingsResetDevice', 'composerSettingsReorderHint', 'composerSettingsPreview',
@@ -130,6 +131,14 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
     'composerSettingsActionPhotos', 'composerSettingsActionExpand', 'composerSettingsActionSessionLink',
     'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'browserControl', 'computerControl',
+  ],
+  appearance: [
+    'chatContentWidth', 'chatContentWidthHint', 'chatContentWidthReset',
+    'chatContentWidthPresetDefault', 'chatContentWidthPresetMedium', 'chatContentWidthPresetWide', 'chatContentWidthPresetMax',
+    'themeMode', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
+    'settingsZoom', 'settingsZoomHint', 'settingsZoomReset',
+    'settingsPanelWidth', 'settingsPanelWidthHint', 'settingsTreeMiniWidth', 'settingsTreeMiniWidthHint',
+    'settingsWidthReset', 'codeCollapseThreshold', 'codeCollapseThresholdHint',
   ],
   permissions: [
     'defaultPlanMode', 'defaultPlanModeHint', 'defaultPermMode', 'defaultPermModeHint',
@@ -456,9 +465,9 @@ export default function SettingsView(): JSX.Element | null {
     if (categoryLabel(c).toLocaleLowerCase().includes(query)) return true;
     return categorySearchTerms(c).some((key) => t(key).toLocaleLowerCase().includes(query));
   };
-  // 前两个固定页（通用 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
-  const fixedTop = CATEGORIES.slice(0, 2).filter((c) => categoryVisible(c.id));
-  const fixedBottom = CATEGORIES.slice(2).filter((c) => categoryVisible(c.id));
+  // 前三个固定页（通用 / 外观 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
+  const fixedTop = CATEGORIES.slice(0, 3).filter((c) => categoryVisible(c.id));
+  const fixedBottom = CATEGORIES.slice(3).filter((c) => categoryVisible(c.id));
   const engineMatches = engineOrder.filter((id) => categoryVisible(id));
   const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
   const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0;
@@ -631,6 +640,7 @@ export default function SettingsView(): JSX.Element | null {
             <h1 data-settings-title className="mb-6 text-xl font-semibold leading-7">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
+            {category === 'appearance' && <AppearancePane settings={settings} commit={commit} />}
             {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
             {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
             {category === 'pricing' && <PricingPane settings={settings} commit={commit} />}
@@ -685,7 +695,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
       alive = false;
     };
   }, []);
-  const zoom = settings.zoomFactor ?? 1;
   // 回合活性看门狗（分钟，全引擎）：连续无响应判僵死；0 = 关。非法/空输入回退默认 30。
   const timeoutMin = settings.engineTurnTimeoutMin ?? 30;
   const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutMin));
@@ -745,43 +754,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setRetryMaxDelayDraft(String(next));
     if (next !== retryMaxDelayMin) commit({ errorRetry: { ...retry, maxDelayMs: next * 60_000 } });
   };
-  // 代码折叠行数阈值：超过该行数的代码块自动折叠；0 = 不折叠。非法/空输入回退默认 20。
-  const collapseLines = settings.codeCollapseThreshold ?? 20;
-  const [collapseDraft, setCollapseDraft] = useState(String(collapseLines));
-  useEffect(() => setCollapseDraft(String(collapseLines)), [collapseLines]);
-  const saveCollapse = (): void => {
-    const raw = collapseDraft.trim();
-    const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(0, Math.min(200, n)) : 20;
-    setCollapseDraft(String(next));
-    if (next !== collapseLines) commit({ codeCollapseThreshold: next });
-  };
-  // 右侧面板全局默认宽度：为未单独拖拽调宽的对话提供初始宽度（对话内左缘拖拽仅持久化到该对话，
-  // 双击把手恢复此默认）；非法/空输入回退 PANEL_WIDTH_DEFAULT（800）。
-  const panelW = settings.panelDefaultWidth ?? PANEL_WIDTH_DEFAULT;
-  const [panelWDraft, setPanelWDraft] = useState(String(panelW));
-  useEffect(() => setPanelWDraft(String(panelW)), [panelW]);
-  const savePanelW = (): void => {
-    const raw = panelWDraft.trim();
-    const n = Math.round(Number(raw));
-    const next =
-      raw !== '' && Number.isFinite(n)
-        ? Math.max(PANEL_WIDTH_MIN, Math.min(PANEL_WIDTH_MAX, n))
-        : PANEL_WIDTH_DEFAULT;
-    setPanelWDraft(String(next));
-    if (next !== panelW) commit({ panelDefaultWidth: next });
-  };
-  // 文件树收起宽度：打开文件预览时文件树压缩到的宽度；非法/空输入回退默认 240。
-  const treeW = settings.treeMiniWidth ?? 240;
-  const [treeWDraft, setTreeWDraft] = useState(String(treeW));
-  useEffect(() => setTreeWDraft(String(treeW)), [treeW]);
-  const saveTreeW = (): void => {
-    const raw = treeWDraft.trim();
-    const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(180, Math.min(320, n)) : 240;
-    setTreeWDraft(String(next));
-    if (next !== treeW) commit({ treeMiniWidth: next });
-  };
   const contextMenuHint = !contextMenu?.supported
     ? undefined
     : contextMenu.platform === 'win32'
@@ -826,47 +798,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             ]}
             onChange={(language) => commit({ language: language as AppSettings['language'] })}
           />
-        </SettingRow>
-        <SettingRow label={t('themeMode')}>
-          <Segmented
-            value={settings.themeMode}
-            options={[
-              { id: 'light', label: t('modeLight') },
-              { id: 'white', label: t('modeWhite') },
-              { id: 'dark', label: t('modeDark') },
-              { id: 'system', label: t('modeSystem') },
-            ]}
-            onChange={(themeMode) => commit({ themeMode: themeMode as AppSettings['themeMode'] })}
-          />
-        </SettingRow>
-        <SettingRow label={t('settingsZoom')} hint={t('settingsZoomHint', { pct: Math.round(zoom * 100) })}>
-          <button
-            onClick={() => {
-              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom - 0.1) * 100) / 100));
-              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
-            }}
-            className="rounded-lg border border-line bg-bg-input px-2.5 py-1 text-ui transition hover:bg-bg-hover"
-          >
-            -
-          </button>
-          <span className="min-w-14 text-center font-mono text-ui tabular-nums">{Math.round(zoom * 100)}%</span>
-          <button
-            onClick={() => {
-              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom + 0.1) * 100) / 100));
-              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
-            }}
-            className="rounded-lg border border-line bg-bg-input px-2.5 py-1 text-ui transition hover:bg-bg-hover"
-          >
-            +
-          </button>
-          <button
-            onClick={() => {
-              void window.cyberslots.appZoomSet(1).then(() => useChatStore.getState().refreshSettings());
-            }}
-            className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsZoomReset')}
-          </button>
         </SettingRow>
         <SettingRow label={t('sendKey')}>
           <Segmented
@@ -1068,16 +999,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
       </SettingGroup>
 
       <SettingGroup>
-        <SettingRow label={t('codeCollapseThreshold')} hint={t('codeCollapseThresholdHint')}>
-          <input
-            value={collapseDraft}
-            inputMode="numeric"
-            onChange={(e) => setCollapseDraft(e.target.value)}
-            onBlur={saveCollapse}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
-          />
-        </SettingRow>
         <SettingRow label={t('htmlPreviewEnabled')} hint={t('htmlPreviewEnabledHint')}>
           <Toggle
             checked={settings.htmlPreviewEnabled !== false}
@@ -1089,38 +1010,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             checked={settings.htmlPreviewExternalResources === true}
             onChange={(htmlPreviewExternalResources) => commit({ htmlPreviewExternalResources })}
           />
-        </SettingRow>
-        <SettingRow label={t('settingsPanelWidth')} hint={t('settingsPanelWidthHint')}>
-          <input
-            value={panelWDraft}
-            inputMode="numeric"
-            onChange={(e) => setPanelWDraft(e.target.value)}
-            onBlur={savePanelW}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
-          />
-          <button
-            onClick={() => commit({ panelDefaultWidth: PANEL_WIDTH_DEFAULT })}
-            className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsWidthReset')}
-          </button>
-        </SettingRow>
-        <SettingRow label={t('settingsTreeMiniWidth')} hint={t('settingsTreeMiniWidthHint')}>
-          <input
-            value={treeWDraft}
-            inputMode="numeric"
-            onChange={(e) => setTreeWDraft(e.target.value)}
-            onBlur={saveTreeW}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
-          />
-          <button
-            onClick={() => commit({ treeMiniWidth: 240 })}
-            className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsWidthReset')}
-          </button>
         </SettingRow>
       </SettingGroup>
 

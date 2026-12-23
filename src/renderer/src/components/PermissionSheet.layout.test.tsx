@@ -8,8 +8,8 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import PermissionSheet from './PermissionSheet';
 
-describe('PermissionSheet 容器 736px 同宽同轴对齐契约（对齐契约 80）', () => {
-  it('模型提问卡展开时，内层容器必须携带 px-4，与 768px max-w-3xl 计算后收敛为 736px 与正文对齐', async () => {
+describe('PermissionSheet 容器同宽同轴对齐契约（对齐契约 80）', () => {
+  it('模型提问卡展开时，内层容器必须携带 px-4 与正文动态最大宽变量收敛至 16px 视觉切点', async () => {
     const sessionId = 'test-session-permission-sheet-layout';
     const askMsg: UnifiedMessage = {
       id: 'ask-1',
@@ -54,17 +54,18 @@ describe('PermissionSheet 容器 736px 同宽同轴对齐契约（对齐契约 8
       root.render(<PermissionSheet sessionId={sessionId} />);
     });
 
-    // 查找到包含卡片的内层容器（mx-auto max-w-3xl）
-    const innerContainer = host.querySelector('.max-w-3xl');
+    // 查找到包含卡片的内层容器（mx-auto w-full max-w-[var(--chat-col-max-w,768px)] px-4）
+    const innerContainer = host.querySelector('[data-permission-sheet] > .mx-auto');
     expect(innerContainer).not.toBeNull();
-    // 契约 80 同构：内层必须声明 px-4 将 768px 收敛为 736px 视觉切点
+    expect(innerContainer?.className).toContain('max-w-[var(--chat-col-max-w,768px)]');
+    // 契约 80 同构：内层必须声明 px-4 将外框收敛至 16px 视觉切点
     expect(innerContainer?.className).toContain('px-4');
 
     await act(async () => root.unmount());
     host.remove();
   });
 
-  it('收起状态只有待答横条 (pendingBar) 时，内层容器也必须携带 px-4 收敛为 736px', async () => {
+  it('收起状态只有待答横条 (pendingBar) 时，内层容器也必须携带 px-4 收敛至 16px 视觉切点', async () => {
     const sessionId = 'test-session-permission-sheet-snoozed-layout';
     const askMsg: UnifiedMessage = {
       id: 'ask-2',
@@ -112,8 +113,9 @@ describe('PermissionSheet 容器 736px 同宽同轴对齐契约（对齐契约 8
       root.render(<PermissionSheet sessionId={sessionId} />);
     });
 
-    const innerContainer = host.querySelector('.max-w-3xl');
+    const innerContainer = host.querySelector('[data-permission-sheet] > .mx-auto');
     expect(innerContainer).not.toBeNull();
+    expect(innerContainer?.className).toContain('max-w-[var(--chat-col-max-w,768px)]');
     expect(innerContainer?.className).toContain('px-4');
 
     await act(async () => root.unmount());
@@ -173,7 +175,8 @@ describe('PermissionSheet 容器 736px 同宽同轴对齐契约（对齐契约 8
     expect(sheet.className).toContain('pb-1.5');
     expect(sheet.className).toContain('max-h-[256px]');
     expect(sheet.className).toContain('overflow-y-auto');
-    expect(host.querySelector('.max-w-3xl')).toBeNull();
+    expect(host.querySelector('.max-w-\\[var\\(--chat-col-max-w\\,768px\\)\\]')).toBeNull();
+    expect(sheet.innerHTML).not.toContain('--chat-col-max-w');
     const cardBox = sheet.querySelector<HTMLElement>('.sheet-in')!;
     expect(cardBox).not.toBeNull();
     expect(cardBox.className).toContain('rounded-[10px]');
@@ -187,7 +190,8 @@ describe('PermissionSheet 容器 736px 同宽同轴对齐契约（对齐契约 8
     });
     const snoozedSheet = host.querySelector<HTMLElement>('[data-permission-sheet="mission-card"]')!;
     expect(snoozedSheet).not.toBeNull();
-    expect(host.querySelector('.max-w-3xl')).toBeNull();
+    expect(host.querySelector('.max-w-\\[var\\(--chat-col-max-w\\,768px\\)\\]')).toBeNull();
+    expect(snoozedSheet.innerHTML).not.toContain('--chat-col-max-w');
     expect(snoozedSheet.querySelector('.rounded-\\[10px\\].bg-bg-input')).not.toBeNull();
 
     await act(async () => root.unmount());

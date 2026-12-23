@@ -64,6 +64,15 @@ function parseMaxWidthToken(token: string): number | undefined {
   const val = token.slice('max-w-'.length);
   if (val === 'none' || val === 'full') return undefined;
   if (val === '3xl') return 768;
+  const cssVar = /^\[var\((--[a-z0-9-]+),(\d+(?:\.\d+)?)px\)\]$/i.exec(val);
+  if (cssVar) {
+    const raw =
+      typeof document !== 'undefined'
+        ? document.documentElement.style.getPropertyValue(cssVar[1]!).trim()
+        : '';
+    const match = /^(\d+(?:\.\d+)?)px$/.exec(raw);
+    return match ? Number(match[1]) : Number(cssVar[2]);
+  }
   const arb = /^\[(\d+(?:\.\d+)?)px\]$/.exec(val);
   if (arb) return Number(arb[1]);
   throw new Error(`Unhandled max-w token: ${token}`);
@@ -218,12 +227,14 @@ export function resolveElementBoxes(
 
     const isAbsolute = tokens.includes('absolute') || tokens.includes('fixed');
     let rightAnchored = false;
+    let absBothInsets = false;
     // absolute 浮层（如 QuestionPin 外壳 `left-0` + `style.right` 或 TurnRail `left-0`）相对于定位祖先 padding-box 结算
     if (isAbsolute) {
       const leftInset = el.style.left ? parseFloat(el.style.left) : absLeft;
       const rightInset = el.style.right ? parseFloat(el.style.right) : absRight;
       if (leftInset !== undefined && rightInset !== undefined) {
         avail = { left: posPadBox.left + leftInset, right: posPadBox.right - rightInset };
+        absBothInsets = true;
       } else if (leftInset !== undefined) {
         avail = { left: posPadBox.left + leftInset, right: posPadBox.right };
       } else if (rightInset !== undefined) {
@@ -238,7 +249,7 @@ export function resolveElementBoxes(
     const availW = marginBox.right - marginBox.left;
     const unconstrainedW = fixedW !== undefined ? fixedW : availW;
     const boxW = maxW !== undefined ? Math.min(unconstrainedW, maxW) : unconstrainedW;
-    const centered = !isAbsolute && (mxAuto || parentRowCenter);
+    const centered = (!isAbsolute && (mxAuto || parentRowCenter)) || (absBothInsets && mxAuto);
     const left = rightAnchored
       ? marginBox.right - boxW
       : centered

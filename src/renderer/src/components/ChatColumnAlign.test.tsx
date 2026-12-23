@@ -15,7 +15,7 @@
  *  ⑥ 模型提问/权限审批浮层（`PermissionSheet` 内容列）左右边界 === 输入框上部直线左右端点。
  */
 
-import { act } from 'react';
+import { createRef, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -23,7 +23,9 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { SCROLLBAR_W, resolveElementBoxes, type HBox } from '../test-utils/columnGeometry';
 import ChatView from './ChatView';
-import { COMPOSER_TOP_RAILS_EXTRA_INSET_PX, COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
+import { CHAT_CARD_FRAME, COMPOSER_TOP_RAILS_EXTRA_INSET_PX, COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
+import { ComposerExpandShell } from './ComposerExpandShell';
+import { applyChatContentWidthCss } from '../lib/chatWidthCss';
 
 const SID = 's-column-align';
 
@@ -50,6 +52,7 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 TopRails 绝�
   });
 
   afterEach(async () => {
+    applyChatContentWidthCss(undefined);
     for (const r of roots.splice(0)) {
       await act(async () => {
         r.unmount();
@@ -60,11 +63,15 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 TopRails 绝�
   });
 
   it.each([
-    { label: '宽屏长对话（出 4px 滚动条）', colWidth: 1100, hasOverflow: true },
-    { label: '宽屏短对话（未溢出）', colWidth: 1100, hasOverflow: false },
-    { label: '过渡宽度列（790px，处于 768~816px 之间）', colWidth: 790, hasOverflow: true },
-    { label: '展开右侧面板窄列（680px）', colWidth: 680, hasOverflow: true },
-  ])('$label：对话内容左右边界、placeholder 左右边界、首图标左缘与吸顶胶囊右缘均 0px 对齐输入框上部直线端点', async ({ colWidth, hasOverflow }) => {
+    { label: '宽屏长对话（默认 768px，出 4px 滚动条）', colWidth: 1100, chatWidth: 768, hasOverflow: true },
+    { label: '宽屏短对话（默认 768px，未溢出）', colWidth: 1100, chatWidth: 768, hasOverflow: false },
+    { label: '宽屏加宽档（896px，出 4px 滚动条）', colWidth: 1280, chatWidth: 896, hasOverflow: true },
+    { label: '宽屏最宽档（1152px，出 4px 滚动条）', colWidth: 1400, chatWidth: 1152, hasOverflow: true },
+    { label: '加宽档窗口收窄触底 24px（1152px 设定 / 1000px 主区）', colWidth: 1000, chatWidth: 1152, hasOverflow: true },
+    { label: '过渡宽度列（790px，处于 768~816px 之间）', colWidth: 790, chatWidth: 768, hasOverflow: true },
+    { label: '展开右侧面板窄列（680px）', colWidth: 680, chatWidth: 768, hasOverflow: true },
+  ])('$label：对话内容左右边界、placeholder 左右边界、首图标左缘与吸顶胶囊右缘均 0px 对齐输入框上部直线端点', async ({ colWidth, chatWidth, hasOverflow }) => {
+    applyChatContentWidthCss(chatWidth);
     const messages: UnifiedMessage[] = [
       { kind: 'user', id: 'u-1', turnId: 1, text: '测试提问气泡', createdAt: 1 },
       { kind: 'text', id: 'a-1', turnId: 1, text: '测试回答正文', streaming: false, createdAt: 2 },
@@ -266,5 +273,39 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 TopRails 绝�
     expect(ticks).toHaveLength(2);
     expect(ticks[0]!.className).toContain('w-9');
     expect(ticks[0]!.className).not.toContain('w-5');
+  });
+
+  it('ComposerExpandShell 展开浮层复用 CHAT_CARD_FRAME，与收起态及加宽档同轴', async () => {
+    applyChatContentWidthCss(1152);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    const slotRef = createRef<HTMLDivElement>();
+    const cardRef = createRef<HTMLDivElement>();
+
+    await act(async () => {
+      root.render(
+        <ComposerExpandShell
+          expanded
+          collapsedHeight={84}
+          slotRef={slotRef}
+          cardRef={cardRef}
+          topRails={null}
+          onDrop={() => {}}
+          onDragOver={() => {}}
+        >
+          <div>body</div>
+        </ComposerExpandShell>,
+      );
+    });
+
+    const card = host.querySelector<HTMLElement>('[data-composer-card]')!;
+    expect(card).not.toBeNull();
+    for (const cls of CHAT_CARD_FRAME.split(/\s+/)) {
+      expect(card.className).toContain(cls);
+    }
+    const geom = resolveElementBoxes(host, card, 1400, false);
+    expect(geom.borderBox).toEqual({ left: 124, right: 1276 });
   });
 });

@@ -497,6 +497,28 @@ describe('远程身份分离（remote-identity.json）', () => {
     new SettingsStore(dir).set({ language: 'en' });
     expect(readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
+
+  it('set() 写入 chatContentWidth 时按 16px 步进消毒并在默认 768 或非法值时删键', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+
+    store.set({ chatContentWidth: 9999 });
+    expect(store.get().chatContentWidth).toBe(1152);
+
+    store.set({ chatContentWidth: 888 });
+    expect(store.get().chatContentWidth).toBe(896);
+
+    store.set({ chatContentWidth: 768 });
+    expect('chatContentWidth' in store.get()).toBe(false);
+    expect(new SettingsStore(dir).get().chatContentWidth).toBeUndefined();
+
+    store.set({ chatContentWidth: 1024 });
+    expect(store.get().chatContentWidth).toBe(1024);
+
+    store.set({ chatContentWidth: Number.NaN });
+    expect('chatContentWidth' in store.get()).toBe(false);
+  });
 });
 
 describe('builtinAgentSwitches 消毒（引擎内置代理的进程级开关集）', () => {

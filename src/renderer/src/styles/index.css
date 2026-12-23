@@ -1642,6 +1642,67 @@ input[type='number']::-webkit-inner-spin-button {
   background-color: rgba(0, 0, 0, 0.45);
 }
 
+/* 会话列局部浮层轻雾化遮罩（方案 A）：
+   仅当用户调宽对话区（data-chat-wide='1'）且会话列宽到足以露出 780px 弹窗两侧正文（> 816px）时，
+   由 LayerSurface 挂 data-column-veil='1'，复用展开输入框同款同色轻雾化，不拉宽弹窗也不割裂三栏；
+   默认 768px 或窄列下保持 bg-transparent 纯透明零蒙层。 */
+[data-layer-scope='column'][data-column-veil='1'] {
+  background-color: color-mix(in srgb, var(--bg) 65%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+/* 已有宽列雾化浮层覆盖时，压掉下层展开输入框的同款雾化层，避免 65% + 65% = 88% 双层叠雾。 */
+[data-column-host]:has([data-layer-scope='column'][data-column-veil='1']:not(.overlay-fade-out)) [data-composer-backdrop] {
+  background-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 外观页「对话区宽度」滑块：统一主题色轨道与圆钮，零浏览器默认灰控件。 */
+.cs-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 20px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.cs-range:focus-visible {
+  outline: none;
+}
+
+.cs-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+.cs-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 9999px;
+  background: var(--bg-input);
+  border: 2px solid var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform 140ms var(--ease-spring), box-shadow 140ms ease;
+}
+
+.cs-range:hover::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+.cs-range:active::-webkit-slider-thumb {
+  transform: scale(1.14);
+}
+
+.cs-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 26%, transparent), 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+
 @keyframes modal-scale-in {
   from {
     opacity: 0;
@@ -2795,6 +2856,32 @@ input[type='number']::-webkit-inner-spin-button {
 
 .settings-search-hit[data-settings-row] {
   border-radius: 0.5rem;
+}
+
+/* 独立圆角卡片（如外观页「对话区宽度」）：保留 rounded-xl，用 border-color 指示命中，避免 D4 叠线。 */
+@keyframes search-flash-card {
+  0%, 100% { background-color: color-mix(in srgb, var(--accent-soft) 55%, transparent); }
+  25%, 75% { background-color: var(--accent-soft); }
+}
+@keyframes search-flash-card-white {
+  0%, 100% { background-color: color-mix(in srgb, var(--info) 6%, transparent); }
+  25%, 75% { background-color: color-mix(in srgb, var(--info) 12%, transparent); }
+}
+.settings-search-hit[data-chat-width-card] {
+  border-radius: 0.75rem;
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  box-shadow: none;
+}
+[data-mode='white'] .settings-search-hit[data-chat-width-card] {
+  border-color: color-mix(in srgb, var(--info) 45%, transparent);
+  box-shadow: none;
+}
+.search-flash[data-chat-width-card] {
+  animation-name: search-flash-card;
+  border-radius: 0.75rem;
+}
+[data-mode='white'] .search-flash[data-chat-width-card] {
+  animation-name: search-flash-card-white;
 }
 
 /* SettingGroup 内部命中的单行：承接外层 rounded-xl 同心圆角，避免直角或圆角嵌套打架。 */

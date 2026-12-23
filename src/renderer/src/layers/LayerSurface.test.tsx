@@ -221,5 +221,86 @@ describe('LayerRoot / LayerSurface', () => {
     const colSurface = container.querySelector('[data-layer-source="test.colBackdrop"]') as HTMLElement;
     expect(colSurface.className).toContain('bg-transparent');
     expect(colSurface.className).not.toContain('modal-backdrop');
+    expect(colSurface.hasAttribute('data-column-veil')).toBe(false);
+  });
+
+  it('方案 A 宽列轻雾化：支持已挂载节点响应 data-chat-wide 实时切换、816/817 边界及显式背景保护', async () => {
+    try {
+      delete document.documentElement.dataset.chatWide;
+      await mount(<LayerRoot scope="column" />);
+      const colRoot = container.querySelector('[data-layer-root="column"]') as HTMLDivElement;
+      expect(colRoot).not.toBeNull();
+      Object.defineProperty(colRoot, 'clientWidth', { value: 1100, configurable: true });
+
+      await act(async () => {
+        root.render(
+          <>
+            <LayerRoot scope="column" />
+            <LayerScopeProvider scope="column">
+              <LayerSurface mode="column" z="z-40" source="test.wideLive">
+                <div>col</div>
+              </LayerSurface>
+              <LayerSurface mode="column" z="z-40" className="bg-bg-panel" source="test.wideExplicitBg">
+                <div>explicit</div>
+              </LayerSurface>
+            </LayerScopeProvider>
+          </>,
+        );
+      });
+      const liveEl = colRoot.querySelector('[data-layer-source="test.wideLive"]') as HTMLElement;
+      const explicitEl = colRoot.querySelector('[data-layer-source="test.wideExplicitBg"]') as HTMLElement;
+      // 1) 默认 768px（无 data-chat-wide）：宽列保持零蒙层
+      expect(liveEl.hasAttribute('data-column-veil')).toBe(false);
+
+      // 2) 不重挂节点，直接变更 data-chat-wide='1'：MutationObserver 立即开启轻雾化，且不覆盖显式 bg-* 背景
+      await act(async () => {
+        document.documentElement.dataset.chatWide = '1';
+        await Promise.resolve();
+      });
+      expect(liveEl.getAttribute('data-column-veil')).toBe('1');
+      expect(liveEl.className).toContain('bg-transparent');
+      expect(explicitEl.hasAttribute('data-column-veil')).toBe(false);
+
+      // 3) 切回 default：MutationObserver 立即关闭轻雾化
+      await act(async () => {
+        delete document.documentElement.dataset.chatWide;
+        await Promise.resolve();
+      });
+      expect(liveEl.hasAttribute('data-column-veil')).toBe(false);
+
+      // 4) 精确边界：816px 关闭、817px 开启
+      Object.defineProperty(colRoot, 'clientWidth', { value: 816, configurable: true });
+      await act(async () => {
+        document.documentElement.dataset.chatWide = '1';
+        root.render(
+          <>
+            <LayerRoot scope="column" />
+            <LayerScopeProvider scope="column">
+              <LayerSurface key="b816" mode="column" z="z-40" source="test.b816">
+                <div>816</div>
+              </LayerSurface>
+            </LayerScopeProvider>
+          </>,
+        );
+      });
+      expect((colRoot.querySelector('[data-layer-source="test.b816"]') as HTMLElement).hasAttribute('data-column-veil')).toBe(false);
+
+      Object.defineProperty(colRoot, 'clientWidth', { value: 817, configurable: true });
+      await act(async () => {
+        root.render(
+          <>
+            <LayerRoot scope="column" />
+            <LayerScopeProvider scope="column">
+              <LayerSurface key="b817" mode="column" z="z-40" source="test.b817">
+                <div>817</div>
+              </LayerSurface>
+            </LayerScopeProvider>
+          </>,
+        );
+      });
+      expect((colRoot.querySelector('[data-layer-source="test.b817"]') as HTMLElement).getAttribute('data-column-veil')).toBe('1');
+    } finally {
+      delete document.documentElement.dataset.chatWide;
+    }
   });
 });

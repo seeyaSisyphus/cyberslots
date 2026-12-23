@@ -22,6 +22,7 @@ import { createPortal } from 'react-dom';
 import { EyeOff } from 'lucide-react';
 
 import { useT } from '../i18n';
+import { CHAT_WIDE_VEIL_HOST_MIN_PX } from '@shared/chatWidth';
 import {
   useAirspaceLayer,
   useAirspaceOverlayActive,
@@ -238,6 +239,38 @@ export default function LayerSurface({
     seq,
   });
 
+  const tokens = className.split(/\s+/).filter(Boolean);
+  const hasExplicitBackdrop = tokens.some((t) => t === 'modal-backdrop' || t.startsWith('bg-'));
+  const allowWideVeil = !hasExplicitBackdrop || tokens.includes('bg-transparent');
+
+  // 方案 A（宽列弹窗同色轻雾化）：仅当用户调宽对话区（data-chat-wide='1'）且会话列
+  // 实际宽 > 816px（足以露出 780px 弹窗两侧正文）时启用轻雾化，默认 768px 或窄列保持纯透明。
+  // 同步监听 data-chat-wide 属性变更，防止用户在弹窗保持挂载时进设置页调宽导致遮罩滞后。
+  const [columnWideVeil, setColumnWideVeil] = useState(false);
+  useLayoutEffect(() => {
+    if (!mounted || placement.scope !== 'column' || !allowWideVeil || typeof document === 'undefined') {
+      setColumnWideVeil(false);
+      return;
+    }
+    const target = placement.root ?? host;
+    const isChatWide = (): boolean => document.documentElement.dataset.chatWide === '1';
+    const measure = (): void => {
+      const w = target?.clientWidth ?? 0;
+      setColumnWideVeil(isChatWide() && w > CHAT_WIDE_VEIL_HOST_MIN_PX);
+    };
+    measure();
+    const ro =
+      target && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    if (ro && target) ro.observe(target);
+    const mo =
+      typeof MutationObserver !== 'undefined' ? new MutationObserver(measure) : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-chat-wide'] });
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [mounted, placement.scope, placement.root, host, allowWideVeil]);
+
   if (!mounted) return null;
 
   const rootPath = placement.root !== null;
@@ -247,21 +280,6 @@ export default function LayerSurface({
 
   const positionClass = rootPath || legacyColumnHost ? 'absolute inset-0' : 'fixed inset-0';
   const legacyZClass = rootPath ? '' : (effectiveZ ?? '');
-  const dataAttrs: Record<string, string> = {
-    'data-layer-scope': placement.scope,
-    'data-layer-seq': String(seq),
-    'data-layer-priority': String(priority),
-    'data-layer-source': source,
-    'data-layer-airspace-kind': resolvedAirspace,
-    ...(rootPath ? {} : { 'data-layer-legacy': '1' }),
-    ...(inline || legacyWindow ? { 'data-airspace-safe': 'layer-surface-legacy' } : {}),
-  };
-
-  // 离场首帧宿主仍会传 mounted=true（见 useLayerTransition），但此时遮罩必须
-  // 立刻停止命中：CSS 的 `.overlay-fade-out { pointer-events:none }` 会被内联
-  // style 覆盖，所以由这里显式裁决。`leaving` 未传时按离场 class 兜底，覆盖
-  // 尚未补 active/mounted 的 legacy 调用点。
-  const tokens = className.split(/\s+/).filter(Boolean);
   const leavingByClass = tokens.includes('overlay-fade-out');
   const isLeaving = leaving ?? leavingByClass;
   const interactive = mounted && active && !isLeaving;
@@ -269,12 +287,22 @@ export default function LayerSurface({
   // 遮罩底色单一真源（契约 289）：调用点未显式传入背景令牌（modal-backdrop / bg-*）时，
   // 由 LayerSurface 按生效作用域自动注入默认遮罩 —— column 会话列内一律零蒙层
   // （bg-transparent，防三栏局部黑块割裂），window 全屏模态一律自适应毛玻璃（modal-backdrop）。
-  const hasExplicitBackdrop = tokens.some((t) => t === 'modal-backdrop' || t.startsWith('bg-'));
   const defaultBackdropClass = hasExplicitBackdrop
     ? ''
     : placement.scope === 'column'
       ? 'bg-transparent'
       : 'modal-backdrop';
+
+  const dataAttrs: Record<string, string> = {
+    'data-layer-scope': placement.scope,
+    'data-layer-seq': String(seq),
+    'data-layer-priority': String(priority),
+    'data-layer-source': source,
+    'data-layer-airspace-kind': resolvedAirspace,
+    ...(placement.scope === 'column' && columnWideVeil && allowWideVeil ? { 'data-column-veil': '1' } : {}),
+    ...(rootPath ? {} : { 'data-layer-legacy': '1' }),
+    ...(inline || legacyWindow ? { 'data-airspace-safe': 'layer-surface-legacy' } : {}),
+  };
 
   const content = (
     <div

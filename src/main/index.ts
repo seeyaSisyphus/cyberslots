@@ -16,6 +16,7 @@ import { invalidateEngineConfigVersionCache, kimiHomeDir } from './config/engine
 import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
 
 import { SettingsStore } from './config/settings';
+import { clampChatContentWidth } from '@shared/chatWidth';
 import { L, setMainLang } from './i18n';
 import { SessionManager } from './engine/SessionManager';
 import { markInterruptedOnQuit } from './engine/sessionInterruptedOnQuit';
@@ -310,8 +311,12 @@ function relaunchApp(): void {
 function syncMainZoomCss(win: BrowserWindow | undefined, store: SettingsStore | undefined): void {
   if (!win || win.isDestroyed() || !store) return;
   const z = clampZoom(store.get().zoomFactor);
+  const w = clampChatContentWidth(store.get().chatContentWidth);
+  const wideAttr = w > 768 ? `el.dataset.chatWide = '1';` : `delete el.dataset.chatWide;`;
   void win.webContents
-    .executeJavaScript(`document.documentElement.style.setProperty('--cs-zoom', '${z}')`)
+    .executeJavaScript(
+      `(() => { const el = document.documentElement; el.style.setProperty('--cs-zoom', '${z}'); el.style.setProperty('--chat-col-max-w', '${w}px'); ${wideAttr} })()`,
+    )
     .catch(() => undefined);
 }
 
@@ -343,9 +348,13 @@ function createWindow(appSettings: AppSettings): void {
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
       // 首帧主题与缩放：把建窗时已解析的明暗与 zoom 传下去，preload 在页面脚本执行前
-      // 同步挂 <html data-mode> 与 `--cs-zoom`，避免首帧浅色闪烁与 macOS 红绿灯安全区跳变。
+      // 同步挂 <html data-mode>、`--cs-zoom` 与 `--chat-col-max-w`，避免首帧浅色闪烁、红绿灯安全区与正文列宽跳变。
       zoomFactor: clampZoom(appSettings.zoomFactor),
-      additionalArguments: [`--cs-theme=${appearance.mode}`, `--cs-zoom=${clampZoom(appSettings.zoomFactor)}`],
+      additionalArguments: [
+        `--cs-theme=${appearance.mode}`,
+        `--cs-zoom=${clampZoom(appSettings.zoomFactor)}`,
+        `--cs-chat-width=${clampChatContentWidth(appSettings.chatContentWidth)}`,
+      ],
       sandbox: false,
       contextIsolation: true,
       nodeIntegration: false,

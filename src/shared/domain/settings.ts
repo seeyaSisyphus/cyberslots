@@ -440,6 +440,8 @@ export interface AppSettings {
   windowBounds?: WindowBounds;
   /** 全局界面缩放（Ctrl/Cmd +/-/0 调整；undefined = 100%）。 */
   zoomFactor?: number;
+  /** 桌面端对话区正文外框最大宽度（px，步进 16，范围 768–1152；undefined = 默认 768）。 */
+  chatContentWidth?: number;
   /** 开机自启（仅打包后的 Windows/macOS/Linux 生效）。 */
   openAtLogin?: boolean;
   /** 系统右键菜单「通过 CyberSlots 打开」偏好状态（Windows 资源管理器 / Linux 文件管理器，

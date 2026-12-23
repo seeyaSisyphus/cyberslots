@@ -1013,7 +1013,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
         {/* 宿主容器（ColumnOverlay portal 目标）：位于 header 下方，弹窗遮罩从标题栏下方起跑，保留对话标题清晰 */}
         <ConversationColumnShell surface="main">
-          <div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">
+          <div ref={columnHostRef} data-column-host="" className="relative flex min-h-0 flex-1 flex-col">
             {/* 赛马角色会话不在侧栏，落进来后靠面包屑标明归属与回路 */}
             {meta?.raceId && <RaceCrumb raceId={meta.raceId} />}
 

@@ -72,7 +72,7 @@ export function ComposerExpandShell({
             floating
               ? // 顶缘零内缩：卡片上边线直接落在对话内容区上缘（标题栏下沿），顶部两角同步切平
                 // （`rounded-b-modal`）—— 圆角缺口同样会漏出下层对话内容；底部仍留 20px。
-                'group/composer absolute z-30 mx-auto flex min-h-0 max-w-3xl flex-col rounded-b-modal border border-line/70 bg-bg-input shadow-sm'
+                `group/composer absolute z-30 flex min-h-0 ${CHAT_CARD_FRAME} flex-col rounded-b-modal border border-line/70 bg-bg-input shadow-sm`
               : 'group/composer relative flex flex-col rounded-modal border border-line/70 bg-bg-input shadow-sm'
           }
           style={

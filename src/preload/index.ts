@@ -24,11 +24,35 @@ const csThemeArg = process.argv.find((a) => a.startsWith('--cs-theme='));
 const csTheme = csThemeArg?.slice('--cs-theme='.length);
 const csZoomArg = process.argv.find((a) => a.startsWith('--cs-zoom='));
 const csZoomRaw = Number(csZoomArg?.slice('--cs-zoom='.length));
+const csChatWidthArg = process.argv.find((a) => a.startsWith('--cs-chat-width='));
+const csChatWidthRaw = Number(csChatWidthArg?.slice('--cs-chat-width='.length));
 const navEntry = (
   globalThis as unknown as {
     performance?: { getEntriesByType?: (t: string) => ReadonlyArray<{ type?: string }> };
   }
 ).performance?.getEntriesByType?.('navigation')?.[0];
+const clampInitChatWidth = (raw: number): number => {
+  if (!Number.isFinite(raw)) return 768;
+  const clamped = Math.max(768, Math.min(1152, raw));
+  return Math.max(768, Math.min(1152, Math.round((clamped - 768) / 16) * 16 + 768));
+};
+const reloadChatWidthRaw = (() => {
+  if (navEntry?.type !== 'reload') return undefined;
+  try {
+    const saved = globalThis.sessionStorage?.getItem('cs.chatContentWidth');
+    if (saved === null || saved === undefined || saved.trim() === '') return undefined;
+    const n = Number(saved);
+    return Number.isFinite(n) ? n : undefined;
+  } catch {
+    return undefined;
+  }
+})();
+const csChatWidth =
+  reloadChatWidthRaw !== undefined
+    ? clampInitChatWidth(reloadChatWidthRaw)
+    : csChatWidthArg !== undefined
+      ? clampInitChatWidth(csChatWidthRaw)
+      : undefined;
 const liveZoom =
   navEntry?.type === 'reload' && typeof webFrame?.getZoomFactor === 'function'
     ? webFrame.getZoomFactor()
@@ -99,6 +123,11 @@ ipcRenderer.on(IPC.appSelectAll, () => {
     el.dataset.platform = process.platform;
     if (csZoom !== undefined) {
       el.style?.setProperty('--cs-zoom', String(csZoom));
+    }
+    if (csChatWidth !== undefined) {
+      el.style?.setProperty('--chat-col-max-w', `${csChatWidth}px`);
+      if (csChatWidth > 768) el.dataset.chatWide = '1';
+      else delete el.dataset.chatWide;
     }
     if (csTheme === 'dark' || csTheme === 'light' || csTheme === 'white') {
       el.dataset.mode = csTheme;

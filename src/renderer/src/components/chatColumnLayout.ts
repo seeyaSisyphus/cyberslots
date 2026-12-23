@@ -50,8 +50,8 @@ export const CHAT_OUTER_GUTTER = 'px-6';
 export const CHAT_SCROLLER_GUTTER = 'pl-6 pr-5 [scrollbar-gutter:stable]';
 export const CHAT_SCROLL_OVERLAY_GUTTER = 'pl-6 pr-5';
 
-export const CHAT_CARD_FRAME = 'mx-auto max-w-3xl';
-export const CHAT_CONTENT_COLUMN = 'mx-auto w-full max-w-3xl px-4';
+export const CHAT_CARD_FRAME = 'mx-auto max-w-[var(--chat-col-max-w,768px)]';
+export const CHAT_CONTENT_COLUMN = 'mx-auto w-full max-w-[var(--chat-col-max-w,768px)] px-4';
 
 export const MISSION_ZOOM_HOST_RADIUS_PX = 24;
 export const MISSION_ZOOM_OUTER_GUTTER_PX = 12;
