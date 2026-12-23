@@ -17,6 +17,8 @@ export interface BootstrapDisplayEntry {
   readonly revision: number;
   readonly updatedAt: number;
   readonly labels: Readonly<Record<string, string>>;
+  /** 每个模型 key 的最近标签来源：KAP 运行时目录优先于 config 别名映射。 */
+  readonly labelSources?: Readonly<Record<string, 'config' | 'runtime'>>;
 }
 
 export interface BootstrapCliPathHint {
