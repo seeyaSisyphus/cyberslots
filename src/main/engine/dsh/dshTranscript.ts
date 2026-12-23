@@ -32,9 +32,15 @@ export interface DshTranscriptReadResult {
 }
 
 /** 归一化事件 → 转录 IR。与「子代理干了什么」无关的事件一律忽略（各 case 注明了取舍理由）。 */
-export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTranscriptReadResult {
+export function buildDshTranscript(
+  events: readonly DshNormalizedEvent[],
+  opts?: { parentSessionId?: string; truncated?: boolean },
+): DshTranscriptReadResult {
   const entries: SubagentTranscriptEntry[] = [];
   let taskPrompt: string | undefined;
+  /** 本波是否已看到 turnEnd —— 只在跨回合续跑的后续用户消息上切波（产 kind:'user'），
+   *  回合内 steer 仍不拆回合（保持单波次语义与既有单测，契约 150）。 */
+  let sawTurnEnd = false;
   /** 已见过的工具调用 id：结果按它配对，孤儿结果据此剔除（见 toolResult 分支）。 */
   const seenCalls = new Set<string>();
   /** 事件无持久 seq 时的兜底计数（正常路径不会走到：服务端事件恒带 seq）。 */
@@ -44,16 +50,35 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
     // 用低位分槽 —— 逐条自增会让同一事件的两条落在不同基准上，既非单调也非稳定。
     const base = ('seq' in evt && typeof evt.seq === 'number' ? evt.seq : fallbackSeq++) * 2;
     switch (evt.kind) {
+      case 'turnEnd':
+        sawTurnEnd = true;
+        break;
       case 'userMessage': {
-        // 只认「人说的话」：sourceKind 缺省或 'user'。子会话里同样会落 goal 续跑轮次、
-        // 宿主注入的上下文块（agent-instructions / runtime-context / skill-catalog）与
-        // 子代理汇报 —— 认了它们，任务书会被顶掉、或换成一段系统提示当任务书。
-        if (evt.sourceKind !== undefined && evt.sourceKind !== 'user') break;
+        // 首条派发任务书：旧版/部分场景标 `sourceKind` 缺省或 `'user'`；实录 subagent 快照
+        // （归档 `0.2.2-rc.1` 与现行 `0.3.0-rc.4` 的 `test/snapshots/dsh/subagent/wire.jsonl`）
+        // 均以 `'agent-message'` 投递。传了 `parentSessionId` 时必须核对 `senderSessionId`，
+        // 防止把非父会话消息误认为任务书；快照截断（`truncated: true`）时原始派发消息可能
+        // 已滚出窗口，不得把窗口内首条父会话续跑/steer 冒充任务书（契约 189）。
+        // 其余归因（goal 续跑轮次、宿主注入上下文块 agent-instructions / runtime-context /
+        // skill-catalog / time-context 与子代理汇报）一律排除，避免顶掉或污染任务书。
+        if (evt.sourceKind === 'agent-message') {
+          if (opts?.parentSessionId !== undefined && evt.senderSessionId !== opts.parentSessionId) break;
+        } else if (evt.sourceKind !== undefined && evt.sourceKind !== 'user') {
+          break;
+        }
         const text = evt.text ?? '';
         if (!text) break;
-        // 首个即派发任务书：由卡面「任务」段承载，故**不产条目**（镜像 claude 侧口径）；
-        // 其余用户消息（steer 等）不进子代理过程流。
-        if (taskPrompt === undefined) taskPrompt = text;
+        if (taskPrompt === undefined && opts?.truncated !== true) {
+          // 首个即派发任务书：由卡面「任务」段承载，故**不产条目**（镜像 claude 侧口径）。
+          taskPrompt = text;
+          break;
+        }
+        // 跨回合续跑（已见 turnEnd）：产出 kind:'user' 作为波次边界（契约 150），
+        // 供 buildTranscriptMessages 切 turnId 及 extractStructuredOutputResult 隔离旧波次结果。
+        if (sawTurnEnd) {
+          entries.push({ seq: base, kind: 'user', text, ts: evt.time ?? 0 });
+          sawTurnEnd = false;
+        }
         break;
       }
       case 'assistantSettled': {

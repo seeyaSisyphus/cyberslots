@@ -12,8 +12,10 @@ import { describe, expect, it } from 'vitest';
 import {
   buildTranscriptMessages,
   captureTaskPrompt,
+  extractStructuredOutputResult,
   isReceiptRowRedundant,
   isSummaryRedundantByTranscript,
+  resolveSubagentResultSummary,
   shouldRenderSubagentResult,
   stripToolCallArgEcho,
   SUBAGENT_TRANSCRIPT_WINDOW,
@@ -884,5 +886,165 @@ describe('buildTranscriptMessages 多波次续跑（kind: user + 分回合 turn_
       status: 'completed',
       content: { text: 'orphan contents' },
     });
+  });
+
+  it('tool_result 覆盖 content.text 时保留开卡时的 content.input；extractStructuredOutputResult 只取当前波次最后一次成功的 structured_output', () => {
+    const badJson = JSON.stringify({ verdict: 'fail', findings: 'not-an-array' });
+    const firstOkJson = JSON.stringify({ verdict: 'revise', summary: 'FIRST_OK_STALE' });
+    const okJson = JSON.stringify({ verdict: 'pass', summary: 'looks good', findings: [] });
+    const entries = [
+      { seq: 1, kind: 'text' as const, text: '我先读取需要的上下文。', ts: 10 },
+      {
+        seq: 2,
+        kind: 'tool_call' as const,
+        toolCallId: 'so-1',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: badJson,
+        ts: 20,
+      },
+      { seq: 3, kind: 'tool_result' as const, toolCallId: 'so-1', ok: false, output: 'value.findings must be an array', ts: 21 },
+      {
+        seq: 4,
+        kind: 'tool_call' as const,
+        toolCallId: 'so-ok-1',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: firstOkJson,
+        ts: 25,
+      },
+      { seq: 5, kind: 'tool_result' as const, toolCallId: 'so-ok-1', ok: true, output: 'Structured output recorded.', ts: 26 },
+      {
+        seq: 6,
+        kind: 'tool_call' as const,
+        toolCallId: 'so-2',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: okJson,
+        ts: 30,
+      },
+      // 重复 tool_call 与 tool_result 携带空/空白 input 时均不得擦除前序 input。
+      {
+        seq: 7,
+        kind: 'tool_call' as const,
+        toolCallId: 'so-2',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: '   ',
+        ts: 31,
+      },
+      { seq: 8, kind: 'tool_result' as const, toolCallId: 'so-2', ok: true, input: '', output: 'Structured output recorded.', ts: 32 },
+      // 末次成功调用若 input 为空白，继续向前查找。
+      {
+        seq: 9,
+        kind: 'tool_call' as const,
+        toolCallId: 'so-empty',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: '   ',
+        ts: 35,
+      },
+      { seq: 10, kind: 'tool_result' as const, toolCallId: 'so-empty', ok: true, output: 'ok', ts: 36 },
+      {
+        seq: 11,
+        kind: 'tool_call' as const,
+        toolCallId: 'so-3',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ verdict: 'draft' }),
+        ts: 40,
+      },
+    ];
+    const msgs = buildTranscriptMessages(entries, { closed: false });
+    const so1 = msgs.find((m) => m.toolCallId === 'so-1');
+    const so2 = msgs.find((m) => m.toolCallId === 'so-2');
+    expect(so1?.content).toMatchObject({ text: 'value.findings must be an array', input: badJson });
+    expect(so2?.content).toMatchObject({ text: 'Structured output recorded.', input: okJson });
+
+    const extracted = extractStructuredOutputResult(entries);
+    expect(extracted).toMatch(/^```json\n/);
+    expect(extracted).toMatch(/\n```$/);
+    expect(extracted).toContain('"verdict": "pass"');
+    expect(extracted).toContain('"summary": "looks good"');
+    expect(extracted).not.toContain('FIRST_OK_STALE');
+    expect(extracted).not.toContain('not-an-array');
+    expect(extracted).not.toContain('"draft"');
+
+    // 显式 summary 优先（空白 summary 视为缺失回落）；只有失败调用时不返回结果。
+    expect(resolveSubagentResultSummary('EXPLICIT_SUMMARY', entries)).toBe('EXPLICIT_SUMMARY');
+    expect(resolveSubagentResultSummary('   ', entries)).toBe(extracted);
+    expect(resolveSubagentResultSummary(undefined, entries)).toBe(extracted);
+    expect(extractStructuredOutputResult(entries.slice(0, 3))).toBeUndefined();
+    expect(extractStructuredOutputResult([{ seq: 1, kind: 'text', text: '普通正文结论', ts: 1 }])).toBeUndefined();
+
+    // 已有普通正文时 structured_output JSON 与正文不重合 → 结果段仍会呈现。
+    expect(
+      shouldRenderSubagentResult({
+        summary: resolveSubagentResultSummary(undefined, entries),
+        taskPrompt: undefined,
+        entries,
+        receipt: undefined,
+      }),
+    ).toBe(true);
+
+    // 跨多波次续跑（kind: 'user'）：不得把第 1 波陈旧 structured_output 当成第 2 波结论。
+    const multiWave = [
+      ...entries,
+      { seq: 12, kind: 'user' as const, text: '进入第 2 波', ts: 50 },
+      { seq: 13, kind: 'text' as const, text: '第 2 波只返回普通正文', ts: 55 },
+    ];
+    expect(extractStructuredOutputResult(multiWave)).toBeUndefined();
+
+    // 缺失 toolName（仅 text === 'structured_output'）与非 JSON 原文保留。
+    const rawFallback = extractStructuredOutputResult([
+      {
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'so-raw',
+        text: 'structured_output',
+        input: 'plain structured text',
+        ok: true,
+        output: 'ok',
+        ts: 1,
+      },
+    ]);
+    expect(rawFallback).toBe('```\nplain structured text\n```');
+
+    // JSON 字符串内含三反引号时围栏自动加长，且内部 JSON 可无损还原。
+    const fencedPayload = { summary: '```js\nconst a = 1;\n```' };
+    const fencedJson = extractStructuredOutputResult([
+      {
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'so-fence',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify(fencedPayload),
+        ok: true,
+        output: 'Structured output recorded.',
+        ts: 1,
+      },
+    ]);
+    expect(fencedJson).toMatch(/^````json\n/);
+    expect(fencedJson).toMatch(/\n````$/);
+    expect(JSON.parse(fencedJson!.replace(/^````json\n|\n````$/g, ''))).toEqual(fencedPayload);
+
+    // 超大量反引号片段不得触发 Math.max(...spread) 栈溢出。
+    const manyTicks = { summary: Array.from({ length: 15_000 }, () => '`').join(' ') };
+    const safeFenced = extractStructuredOutputResult([
+      {
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'so-many-ticks',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify(manyTicks),
+        ok: true,
+        output: 'ok',
+        ts: 1,
+      },
+    ]);
+    expect(safeFenced).toMatch(/^```json\n/);
+    expect(safeFenced).toMatch(/\n```$/);
   });
 });

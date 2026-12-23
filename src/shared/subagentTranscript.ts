@@ -38,9 +38,9 @@ export const SUBAGENT_PROMPT_ID = 'st-prompt';
  *  刻意不引入二者任一类型：shared 不允许反向依赖端内消息类型，而两端消息
  *  形状也并非逐字段同构（远端多了 imageCount 等投影字段）。
  *
- *  `kind: 'user'` 只由端内渲染层在流首注入任务书气泡时使用（id:
- *  `SUBAGENT_PROMPT_ID`）—— `buildTranscriptMessages` 本体**永不产出** user
- *  （其返回类型是下面的 `TranscriptEntryMessage`）。 */
+ *  `kind: 'user'` 用于端内渲染层在流首注入任务书气泡（id: `SUBAGENT_PROMPT_ID`），
+ *  也用于 `buildTranscriptMessages` 遇到转录条目中的 `kind: 'user'` 跨波次续跑边界时
+ *  切分回合（`extractStructuredOutputResult` 据此阻断旧波次结果泄漏）。 */
 export interface TranscriptMessage {
   id: string;
   turnId: number;
@@ -57,6 +57,7 @@ export interface TranscriptMessage {
   locations?: string[];
   content?: {
     text?: string;
+    input?: string;
     diff?: { path: string; oldText?: string; newText?: string };
     patch?: string;
     changeKind?: 'add' | 'modify' | 'delete';
@@ -72,6 +73,7 @@ function mergeToolContent(
   text: string | undefined,
   meta: SubagentEditMetadata,
   keepTextBox = false,
+  input?: string,
 ): TranscriptMessage['content'] | undefined {
   const diff = meta.diff ?? prevContent?.diff;
   const patch = meta.patch ?? prevContent?.patch;
@@ -79,9 +81,11 @@ function mergeToolContent(
   const additions = meta.additions ?? prevContent?.additions;
   const deletions = meta.deletions ?? prevContent?.deletions;
   const nextText = text !== undefined ? text : prevContent?.text;
+  const nextInput = input !== undefined ? input : prevContent?.input;
   if (
     !keepTextBox &&
     nextText === undefined &&
+    nextInput === undefined &&
     diff === undefined &&
     patch === undefined &&
     changeKind === undefined &&
@@ -92,6 +96,7 @@ function mergeToolContent(
   }
   return {
     ...(keepTextBox ? { text: nextText } : nextText !== undefined ? { text: nextText } : {}),
+    ...(nextInput !== undefined ? { input: nextInput } : {}),
     ...(diff !== undefined ? { diff } : {}),
     ...(patch !== undefined ? { patch } : {}),
     ...(changeKind !== undefined ? { changeKind } : {}),
@@ -130,10 +135,8 @@ function normalizeEditTranscriptKind(
   return kind;
 }
 
-/** `buildTranscriptMessages` 的产物：「转录条目能还原出的 kind」子集（**不含 user**）。
- *  收窄返回类型的原因：`TranscriptMessage` 加入了 `'user'`（任务书气泡注入形态），
- *  但条目转换本身永远不产出 user —— 移动端 `toRemote` 的 else 分支按 tool_call
- *  构造，若返回类型放任 user 会给下游留下静默走错分支的雷。 */
+/** `buildTranscriptMessages` 的产物：转录条目还原出的消息形状（含跨波次续跑 `kind: 'user'` 边界，
+ *  `extractStructuredOutputResult` 据此隔离上一波次的结构化输出）。 */
 export type TranscriptEntryMessage = TranscriptMessage & {
   kind: 'user' | 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'notice';
 };
@@ -501,6 +504,68 @@ export function shouldRenderSubagentResult(input: {
   if (isReceiptRowRedundant(receipt, taskPrompt)) return false;
   if (receipt !== true && isSummaryRedundantByTranscript(summary, entries, { statsPresent })) return false;
   return true;
+}
+
+const STRUCTURED_OUTPUT_TOOL_NAME = 'structured_output';
+
+function formatStructuredOutputMarkdown(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  let lang = '';
+  let body = trimmed;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    body = JSON.stringify(parsed, null, 2);
+    lang = 'json';
+  } catch {
+    /* 非 JSON 时保留原文 */
+  }
+  let maxTicks = 2;
+  for (const m of body.matchAll(/`+/g)) {
+    if (m[0].length > maxTicks) maxTicks = m[0].length;
+  }
+  const fence = '`'.repeat(maxTicks + 1);
+  return `${fence}${lang}\n${body}\n${fence}`;
+}
+
+/**
+ * 从子代理转录条目中提取**当前（最后）波次**内最后一次**成功收口**的 `structured_output`
+ * 工具入参 JSON，供双端结果段（`SubagentSection` / `SubagentResultSummary`）在无显式
+ * `summary` 时兜底展示。失败（如 schema 校验报错）或未完成调用会被跳过，遇 `kind: 'user'`
+ * 续跑边界立即停止，避免把上一波的陈旧结果或错误草稿当成当前波次的最终结论。
+ */
+export function extractStructuredOutputResult(
+  entries: readonly SubagentTranscriptEntry[] | undefined,
+): string | undefined {
+  if (!entries?.length) return undefined;
+  const hasCandidate = entries.some(
+    (e) =>
+      e.toolName?.trim().toLowerCase() === STRUCTURED_OUTPUT_TOOL_NAME ||
+      (e.kind === 'tool_call' &&
+        e.toolName === undefined &&
+        e.text?.trim().toLowerCase() === STRUCTURED_OUTPUT_TOOL_NAME),
+  );
+  if (!hasCandidate) return undefined;
+  const msgs = buildTranscriptMessages(entries, { closed: false });
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i]!;
+    if (m.kind === 'user') break;
+    if (m.kind !== 'tool_call') continue;
+    if ((m.toolName ?? '').trim().toLowerCase() !== STRUCTURED_OUTPUT_TOOL_NAME) continue;
+    if (m.status !== 'completed') continue;
+    const rawInput = m.content?.input;
+    if (!rawInput?.trim()) continue;
+    return formatStructuredOutputMarkdown(rawInput);
+  }
+  return undefined;
+}
+
+/** 双端结果段正文真源：显式 `summary` 优先；缺省时回落最后一次成功的 `structured_output`。 */
+export function resolveSubagentResultSummary(
+  summary: string | undefined,
+  entries: readonly SubagentTranscriptEntry[] | undefined,
+): string | undefined {
+  if (summary?.trim()) return summary;
+  return extractStructuredOutputResult(entries);
 }
 
 /**
@@ -942,7 +1007,8 @@ export function buildTranscriptMessages(
             meta.patch ?? prev.content?.patch,
           );
           const mergedLocations = mergeEditLocations(e, meta, prev.locations);
-          const mergedContent = mergeToolContent(prev.content, mergedText, meta, prev.content !== undefined);
+          const nextInput = e.input?.trim() ? e.input : undefined;
+          const mergedContent = mergeToolContent(prev.content, mergedText, meta, prev.content !== undefined, nextInput);
           out[existingAt] = {
             ...prev,
             title: mergedTitle ?? prev.title,
@@ -975,7 +1041,7 @@ export function buildTranscriptMessages(
           // （kimi/claude 另发 tool_result）由下方配对分支回填。
           status,
           ...(meta.locations?.length ? { locations: meta.locations } : {}),
-          content: mergeToolContent(undefined, e.output ?? e.input, meta, true),
+          content: mergeToolContent(undefined, e.output ?? e.input, meta, true, e.input?.trim() ? e.input : undefined),
           createdAt: e.ts,
         });
         // 工具卡打断正文气泡的续写（后续 text 要另起一条）。
@@ -1021,8 +1087,14 @@ export function buildTranscriptMessages(
             toolKind: mergedKind,
             status: e.ok === false ? 'failed' : 'completed',
             ...(mergedLocations?.length ? { locations: mergedLocations } : {}),
-            // 入参若缺失（引擎只回结果）则由结果兜底，同时保留/合入结构化编辑载荷。
-            content: mergeToolContent(card.content, text || card.content?.text, meta, true),
+            // 入参若缺失（引擎只回结果）则由结果兜底，同时保留开卡时的 input 与结构化编辑载荷。
+            content: mergeToolContent(
+              card.content,
+              text || card.content?.text,
+              meta,
+              true,
+              e.input?.trim() ? e.input : undefined,
+            ),
           };
         } else {
           // 配对失败（引擎未回 id / 乱序）→ 单独成卡，不丢内容。
@@ -1030,7 +1102,13 @@ export function buildTranscriptMessages(
           const effectiveName = e.toolName ?? e.text;
           const meta = extractSubagentEditMeta({ ...e, toolName: effectiveName, toolKind: rawKind });
           const toolKind = normalizeEditTranscriptKind(rawKind, effectiveName, e.input, meta.diff, meta.patch);
-          const mergedContent = mergeToolContent(undefined, text || undefined, meta, false);
+          const mergedContent = mergeToolContent(
+            undefined,
+            text || undefined,
+            meta,
+            false,
+            e.input?.trim() ? e.input : undefined,
+          );
           out.push({
             id: `st-${e.seq}`,
             turnId,

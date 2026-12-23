@@ -13,7 +13,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SubagentTranscriptEntry } from '@shared/types';
-import { SubagentTranscriptBody, SubagentTranscriptModal } from './SubagentTranscript';
+import { SubagentTranscript, SubagentTranscriptBody, SubagentTranscriptModal } from './SubagentTranscript';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -240,5 +240,102 @@ describe('SubagentTranscript · EditCard 复用与回归', () => {
     // str_replace_editor view 归入只读组，不走 EditCard，也不误标 Edited
     expect(txt).toContain('Read 1 file');
     expect(txt).not.toContain('Edited');
+  });
+
+  it('SubagentTranscriptModal 无显式 summary 时于底部「结果」段展示最后一次成功的 structured_output JSON，展开工具行也能看到入参', async () => {
+    const entries: SubagentTranscriptEntry[] = [
+      { seq: 1, kind: 'text', text: 'I will start reading.', ts: 1 },
+      {
+        seq: 2,
+        kind: 'tool_call',
+        toolCallId: 'so-fail',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ verdict: 'bad' }),
+        ts: 2,
+      },
+      { seq: 3, kind: 'tool_result', toolCallId: 'so-fail', ok: false, output: 'schema error', ts: 3 },
+      {
+        seq: 4,
+        kind: 'tool_call',
+        toolCallId: 'so-ok',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ verdict: 'approve', summary: 'FINAL_STRUCTURED_VERDICT', findings: [] }),
+        ts: 4,
+      },
+      { seq: 5, kind: 'tool_result', toolCallId: 'so-ok', ok: true, output: 'Structured output recorded.', ts: 5 },
+    ];
+
+    await mountNode(
+      <SubagentTranscriptModal
+        open={true}
+        title="a6c7dca/compat"
+        status="done"
+        entries={entries}
+        closed={true}
+        sessionId="sess-structured"
+        onClose={() => undefined}
+      />,
+    );
+
+    // 不展开 Worked for，底部「结果」段即直接展示成功 structured_output JSON；失败调用不出现。
+    const textBefore = document.body.textContent ?? '';
+    expect(textBefore).toContain('FINAL_STRUCTURED_VERDICT');
+    expect(textBefore).not.toContain('"bad"');
+
+    // 展开 Worked for → 工具组 → structured_output 行，严格限定在该行容器内验证两个 <pre>（入参 + 结果）。
+    const workedBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('Worked'));
+    await act(async () => {
+      workedBtn!.click();
+    });
+    const groupBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('Used 2 tools'));
+    await act(async () => {
+      groupBtn!.click();
+    });
+    const soButtons = [...document.body.querySelectorAll('button')].filter((b) => b.textContent?.includes('structured_output'));
+    expect(soButtons).toHaveLength(2);
+    await act(async () => {
+      soButtons[1]!.click();
+    });
+    expect(soButtons[1]!.getAttribute('aria-expanded')).toBe('true');
+    const soPres = [...soButtons[1]!.parentElement!.querySelectorAll('pre')].map((el) => el.textContent ?? '');
+    expect(soPres).toHaveLength(2);
+    expect(soPres[0]).toContain('FINAL_STRUCTURED_VERDICT');
+    expect(soPres[1]).toContain('Structured output recorded.');
+  });
+
+  it('内嵌 SubagentTranscript 默认不回落 structured_output（避免与 TaskCard 兄弟结果段重复）；显式 summary 优先', async () => {
+    const entries: SubagentTranscriptEntry[] = [
+      {
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'so-ok',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ summary: 'INLINE_STRUCTURED' }),
+        ok: true,
+        output: 'Structured output recorded.',
+        ts: 1,
+      },
+    ];
+    const inlineHost = await mountNode(
+      <SubagentTranscript entries={entries} closed={true} sessionId="sess-inline" />,
+    );
+    expect(inlineHost.textContent).not.toContain('INLINE_STRUCTURED');
+
+    const modalExplicit = await mountNode(
+      <SubagentTranscriptModal
+        open={true}
+        title="explicit"
+        entries={entries}
+        closed={true}
+        summary="EXPLICIT_WINS"
+        sessionId="sess-explicit"
+        onClose={() => undefined}
+      />,
+    );
+    expect(modalExplicit.textContent).toContain('EXPLICIT_WINS');
+    expect(modalExplicit.textContent).not.toContain('INLINE_STRUCTURED');
   });
 });

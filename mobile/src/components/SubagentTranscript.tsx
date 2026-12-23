@@ -8,7 +8,13 @@
  *  （内层折叠段 WorkedForRow / ToolSummary 复用同一份，勿在此另立魔数）。 */
 import { useMemo, type CSSProperties } from 'react';
 import { Square } from 'lucide-react';
-import { SUBAGENT_PROMPT_ID, buildTranscriptMessages, shouldRenderSubagentResult, type TranscriptMessage } from '@shared/subagentTranscript';
+import {
+  SUBAGENT_PROMPT_ID,
+  buildTranscriptMessages,
+  resolveSubagentResultSummary,
+  shouldRenderSubagentResult,
+  type TranscriptMessage,
+} from '@shared/subagentTranscript';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { Md } from './MdBody';
@@ -86,6 +92,9 @@ type TranscriptProps = {
   taskId?: string;
   /** 降级/不可得说明（如 workflow 转录缺失/被清理/超限只给尾部）：流首如实告知（契约 225）。 */
   notice?: string;
+  /** 无显式 summary 时是否回落提取最后一次成功的 `structured_output`。
+   *  内嵌卡默认 false（父级 TurnParts 另行渲染兄弟结果段，避免双份）；大抽屉默认 true。 */
+  allowStructuredOutputFallback?: boolean;
 };
 
 /** 结果摘要段（卡片 / 放大弹窗共用）：标签 + markdown 正文 + 左缘强调条 ——
@@ -123,7 +132,7 @@ export function SubagentResultSummary({
   );
 }
 
-export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, statsPresent, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true, notice }:
+export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, statsPresent, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true, notice, allowStructuredOutputFallback = false }:
   TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean; notice?: string }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
@@ -144,7 +153,11 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
   // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）；
   // 已被转录正文覆盖时同样不重复（双端同源判据）—— 回执卡除外（回执文案不是结论）。
   // 回执行本身：卡上已有任务书时不再呈现（卡内 / 大窗 / 宿主三处同一判据）。
-  const showSummary = shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt, statsPresent });
+  const effectiveSummary = useMemo(
+    () => (allowStructuredOutputFallback ? resolveSubagentResultSummary(summary, entries) : summary),
+    [allowStructuredOutputFallback, summary, entries],
+  );
+  const showSummary = shouldRenderSubagentResult({ summary: effectiveSummary, taskPrompt, entries, receipt, statsPresent });
   const beforeNotice = taskPromptTruncated || (showMissing && !taskPrompt)
     ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div>
     : null;
@@ -174,7 +187,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
     after={
       showSummary ? (
         <div className="mt-2 border-t border-line/60 pt-2.5">
-          <SubagentResultSummary bare text={summary!} label={t('subagentResult')} />
+          <SubagentResultSummary bare text={effectiveSummary!} label={t('subagentResult')} />
         </div>
       ) : undefined
     }
@@ -255,7 +268,7 @@ export function SubagentTranscriptSheet({
           <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">{name}</div>
         )}
       </div>
-      <SubagentTranscriptBody {...props} showMissing />
+      <SubagentTranscriptBody {...props} allowStructuredOutputFallback={props.allowStructuredOutputFallback ?? true} showMissing />
     </Sheet>
   );
 }

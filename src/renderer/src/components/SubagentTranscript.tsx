@@ -21,11 +21,12 @@
  * 与 `./stream/TranscriptPane`；本文件保留公开 API 名、卡内分段块（任务书/结果摘要）
  * 与大窗壳，并在调用点把宿主叶子注入内核（内核不得 import MessageItem，设计 §3.5）。
  */
-import type { ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { Square, X } from 'lucide-react';
 
 import type { SubagentTranscriptEntry, WorkflowAgentState } from '@shared/types';
 import {
+  resolveSubagentResultSummary,
   shouldRenderSubagentResult,
   SUBAGENT_TRANSCRIPT_WINDOW,
 } from '@shared/subagentTranscript';
@@ -144,6 +145,7 @@ export function SubagentTranscript({
   taskPromptTruncated,
   summary,
   stats,
+  allowStructuredOutputFallback = false,
   sessionId,
 }: {
   entries: readonly SubagentTranscriptEntry[];
@@ -156,14 +158,22 @@ export function SubagentTranscript({
   summary?: string;
   /** 三维性能指标：**有转录时同样呈现**（AGENTS.md 契约 29），与转录同属「过程区」。 */
   stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+  /** 是否在无显式 summary 时回落提取最后一次成功的 `structured_output`。
+   *  默认 false：卡内宿主（TaskCard）会在兄弟位置单独渲染结果段，默认回落会造成双「结果」段。 */
+  allowStructuredOutputFallback?: boolean;
   /** 行内代码/链接的文件预览通道（与卡内摘要段同口径；必填以免漏传静默退化）。 */
   sessionId: string;
 }): JSX.Element | null {
   const t = useT();
+  const hasContent = Boolean(entries.length || taskPrompt || stats);
+  const effectiveSummary = useMemo(
+    () => (hasContent && allowStructuredOutputFallback ? resolveSubagentResultSummary(summary, entries) : summary),
+    [hasContent, allowStructuredOutputFallback, summary, entries],
+  );
   /* 调用方（MessageItem 的「有转录或仅有任务书」支）保证了转录或任务书至少其一非空；
      `stats` 单独在条件里只是防御性的（本件在无转录/无任务书时也接受只带 stats 的调用，
      不致 null 掉用量）。 */
-  if (!entries.length && !taskPrompt && !stats) return null;
+  if (!hasContent) return null;
   return (
     /* **过程区容器**：本区唯一的入口分隔线在此（`border-t`），stats 与转录同属
        「过程」，区内一律不画线（2026-09-27 分隔线收敛；旧实现 stats 与转录各画一条，
@@ -188,9 +198,9 @@ export function SubagentTranscript({
         after={
           /* 卡内没有回执信息（回执判断在 `TaskCard` 外层）→ 传 `receipt: undefined`，
              逐字保持既有行为；三处同源判据见 `@shared/subagentTranscript`。 */
-          shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt: undefined, statsPresent: Boolean(stats) }) ? (
+          shouldRenderSubagentResult({ summary: effectiveSummary, taskPrompt, entries, receipt: undefined, statsPresent: Boolean(stats) }) ? (
             <div className="border-t border-line pt-2">
-              <SubagentSection bare label={t('subagentResult')} text={summary!} sessionId={sessionId} />
+              <SubagentSection bare label={t('subagentResult')} text={effectiveSummary!} sessionId={sessionId} />
             </div>
           ) : undefined
         }
@@ -218,6 +228,7 @@ export function SubagentTranscriptModal({
   taskPrompt,
   taskPromptTruncated,
   summary,
+  allowStructuredOutputFallback = true,
   receipt,
   statsPresent,
   sessionId,
@@ -244,6 +255,9 @@ export function SubagentTranscriptModal({
   taskPrompt?: string;
   taskPromptTruncated?: boolean;
   summary?: string;
+  /** 无显式 summary 时是否回落提取最后一次成功的 `structured_output`（大窗默认 true；
+   *  宿主显式抑制 summary 或处于等待态时必须传 false，避免穿透或绕过等待门禁）。 */
+  allowStructuredOutputFallback?: boolean;
   /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
   receipt?: boolean;
   /** 卡上是否已带结构化用量统计（控制 `<usage>` 尾注去重剥离）。 */
@@ -267,6 +281,10 @@ export function SubagentTranscriptModal({
   const t = useT();
   const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
   const placement = useResolvedLayerScope('column', fallbackScope);
+  const effectiveSummary = useMemo(
+    () => (mounted && allowStructuredOutputFallback ? resolveSubagentResultSummary(summary, entries) : summary),
+    [mounted, allowStructuredOutputFallback, summary, entries],
+  );
   if (!mounted) return null;
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
@@ -343,9 +361,9 @@ export function SubagentTranscriptModal({
               sessionId={sessionId}
               notice={notice}
               after={
-                shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt, statsPresent }) ? (
+                shouldRenderSubagentResult({ summary: effectiveSummary, taskPrompt, entries, receipt, statsPresent }) ? (
                   <div className="border-t border-line pt-2">
-                    <SubagentSection bare label={t('subagentResult')} text={summary!} sessionId={sessionId} />
+                    <SubagentSection bare label={t('subagentResult')} text={effectiveSummary!} sessionId={sessionId} />
                   </div>
                 ) : undefined
               }

@@ -18,7 +18,18 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { foldDefaults } from '@shared/transcriptFold';
 import { SubagentTranscriptBody } from './SubagentTranscript';
+import { StreamFoldContext } from './stream/StreamFoldContext';
+import { Collapsible } from './stream/leaves/Collapsible';
+import { EditCard } from './stream/leaves/EditCard';
+import { ShellCard } from './stream/leaves/ShellCard';
+import { SnapshotRun } from './stream/leaves/SnapshotRun';
+import { ThinkingBlock } from './stream/leaves/ThinkingBlock';
+import { ToolLine } from './stream/leaves/ToolLine';
+import { UserBubble } from './stream/leaves/UserBubble';
+import { TranscriptPane } from './stream/TranscriptPane';
+import type { TranscriptLeaves } from './stream/TranscriptItem';
 import type { SubagentTranscriptEntry } from '@shared/types';
 
 const roots: Root[] = [];
@@ -105,5 +116,68 @@ describe('转录 Worked for 折叠行：分隔线与左缘三线同轴（2026-10
   it('进行中（未折叠）不出 Worked for 行 —— 分隔线口径不误伤实时过程流', async () => {
     const host = await renderBody(processEntries(4), false);
     expect(() => workedButton(host)).toThrow();
+  });
+
+  it('TranscriptPane 与 TranscriptItem 消费 StreamFoldContext 的 workedOpen / toolSummaryOpen 且允许用户覆盖', async () => {
+    const leaves: TranscriptLeaves = {
+      Collapsible,
+      EditCard,
+      ShellCard,
+      SnapshotRun,
+      ThinkingBlock,
+      ToolLine,
+      UserBubble,
+    };
+    const entries: SubagentTranscriptEntry[] = [
+      { seq: 1, kind: 'tool_call', text: 'Read', input: '{}', toolCallId: 'r1', toolKind: 'read', ts: 1 },
+      { seq: 2, kind: 'tool_result', output: 'file body', toolCallId: 'r1', ok: true, ts: 2 },
+      { seq: 3, kind: 'text', text: 'FINAL_BODY', ts: 3 },
+    ];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <StreamFoldContext.Provider value={foldDefaults('verbose', 'desktop')}>
+          <TranscriptPane entries={entries} closed sessionId="sess-1" leaves={leaves} />
+        </StreamFoldContext.Provider>,
+      );
+    });
+    const worked = workedButton(host);
+    expect(worked.getAttribute('aria-expanded')).toBe('true');
+    const summary = [...host.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('Read 1 file'));
+    expect(summary, 'verbose Provider 下工具组摘要应已展开可见').toBeTruthy();
+    // 严格限定到 ActivityGroupSummary 自己的容器，防止误命中外层 WorkedRow 的 Collapsible。
+    const summaryCollapsible = [...summary!.parentElement!.querySelectorAll<HTMLElement>('div')].find(
+      (el) => el.style.gridTemplateRows === '1fr' || el.style.gridTemplateRows === '0fr',
+    );
+    expect(summaryCollapsible, '找不到工具组自身的 Collapsible').toBeTruthy();
+    expect(summaryCollapsible!.style.gridTemplateRows).toBe('1fr');
+    // 用户点击收起工具组摘要应覆写默认值。
+    await act(async () => {
+      summary!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(summaryCollapsible!.style.gridTemplateRows).toBe('0fr');
+    // 用户显式点击收起 Worked for 后应覆写默认值。
+    await act(async () => {
+      worked.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(worked.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('SubagentTranscriptBody 在外层 verbose Provider 下仍保持标准档折叠（契约 670/746）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <StreamFoldContext.Provider value={foldDefaults('verbose', 'desktop')}>
+          <SubagentTranscriptBody entries={processEntries(4)} closed sessionId="sess-1" />
+        </StreamFoldContext.Provider>,
+      );
+    });
+    expect(workedButton(host).getAttribute('aria-expanded')).toBe('false');
   });
 });

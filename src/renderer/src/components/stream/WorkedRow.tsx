@@ -12,11 +12,11 @@
  *   （`MessageItem.tsx`），内核按设计 §3.5 不得 import 宿主模块，故由调用点注入。
  * - `children`：展开区内容（主对话是递归渲染项，转录是窗口化的内层条目）。
  *
- * 逐字保留的 DOM/行为：`mt-2 border-t border-line` 通宽分隔线（折叠行下方，
- * 把「过程折叠区」与回合结论正文分开）；`Worked` 文案；chevron 的 hover 行为
- * （收起态箭头默认透明、`group-hover` 才显形）。缩进只挂**按钮**、不挂外层容器，
- * 分隔线同理取通宽 —— 展开区里的过程行各自从 0 起排，跟着缩进会与顶层过程行
- * 错开一整格。
+ * DOM/行为：`mt-2 border-t border-line` 通宽分隔线（折叠行下方，把「过程折叠区」
+ * 与回合结论正文分开）；`Worked` 文案；收起态箭头默认轻显形、`group-hover` 提亮
+ * （刻意调整：此前 `opacity-0` 仅 hover 可见，易被误读为不可点击的纯文本）。缩进只挂
+ * **按钮**、不挂外层容器，分隔线同理取通宽 —— 展开区里的过程行各自从 0 起排，
+ * 跟着缩进会与顶层过程行错开一整格。
  */
 import type { ReactNode } from 'react';
 
@@ -48,6 +48,8 @@ export function WorkedRow({
   return (
     <div className="text-ui">
       <button
+        type="button"
+        aria-expanded={open}
         onClick={() => onOpenChange(!open)}
         className="group flex items-center gap-2"
       >
@@ -60,7 +62,7 @@ export function WorkedRow({
         {open ? (
           <ChevronDown size={12} className="shrink-0 text-ink-faint" />
         ) : (
-          <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
+          <ChevronRight size={12} className="shrink-0 text-ink-faint/60 transition group-hover:text-ink-soft" />
         )}
       </button>
       {/* codex 同款：折叠行下方的通宽分隔线，把「过程折叠区」与回合结论正文分开 */}

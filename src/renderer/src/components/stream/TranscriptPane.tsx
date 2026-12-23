@@ -25,6 +25,7 @@ import type { SubagentTranscriptEntry } from '@shared/types';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { useT } from '../../i18n';
 import { UserBubbleStatusContext } from './MessageContexts';
+import { useFoldDefaults } from './StreamFoldContext';
 import { TailWindowed } from './TailWindowed';
 import {
   TranscriptItem,
@@ -87,13 +88,15 @@ function WorkedRow({
   leaves: TranscriptLeaves;
 }): JSX.Element {
   const { Collapsible } = leaves;
-  const [open, setOpen] = useState(false);
+  const { workedOpen } = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? workedOpen;
   return (
     <StreamWorkedRow
       durationMs={item.durationMs}
       stageCount={item.stageCount}
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={setUserOpen}
       contentClassName="mt-2 flex flex-col gap-1.5"
       collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
     >

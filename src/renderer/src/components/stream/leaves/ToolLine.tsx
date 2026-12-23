@@ -13,7 +13,7 @@
  * 必须挂在本行的折叠区里 —— 默认收起时只有一行工具名，绝不再以正文兄弟块常驻
  * 露出。有图但无文本明细时本行同样可展开（否则图无入口）。
  */
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import { ChevronDown, ChevronRight, Image as ImageIcon } from 'lucide-react';
 
@@ -28,10 +28,17 @@ import { ACTIVITY_RAIL_AXIS_CLASS, RowIconSlot } from '../../RowIconSlot';
 import { Collapsible } from './Collapsible';
 import { ToolImages } from './ToolImages';
 
-function formatToolInputPreview(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
+const EMPTY_OBJECT_INPUT_RE = /^\{\s*\}$/;
+
+function hasToolInputPreview(raw: string | undefined): boolean {
+  if (!raw) return false;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === '{}') return undefined;
+  return !!trimmed && !EMPTY_OBJECT_INPUT_RE.test(trimmed);
+}
+
+function formatToolInputPreview(raw: string | undefined): string | undefined {
+  if (!hasToolInputPreview(raw)) return undefined;
+  const trimmed = raw!.trim();
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object') return JSON.stringify(parsed, null, 2);
@@ -44,23 +51,32 @@ function formatToolInputPreview(raw: string | undefined): string | undefined {
 export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; repeat?: number }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [everOpened, setEverOpened] = useState(false);
   const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
   const hasObject = !!object && object !== verb;
-  // 代理间消息类（SendMessage / ListAgents）：结果是一行 JSON，展开区给人话化的
-  // 「做了什么 + 对谁做」（同源见 @shared/turnFold 的 agentMessageView）；其余工具
-  // 照常展示引擎原文。解析不出时 agentMessageDetail 返回 undefined → 回退原文。
-  const detail = agentMessageDetail(msg) ?? msg.content?.text;
-  const inputPreview = formatToolInputPreview(msg.content?.input);
+  const rawInput = msg.content?.input;
+  const rawText = msg.content?.text;
+  // 未回结果（或返回空串）前转录暂将 input 存入 content.text 供旧消费端预览：
+  // 此时不得把入参 JSON 误喂给 agentMessageDetail 当作结果明细，也不重复渲染两遍。
+  const textIsInputEcho = Boolean(rawInput && rawText && rawText.trim() === rawInput.trim());
+  const detail = textIsInputEcho ? undefined : (agentMessageDetail(msg) ?? rawText);
+  const hasInputPreview = hasToolInputPreview(rawInput);
+  // 首次展开时才做 JSON 解析与缩进格式化，收起离场动画期间保留缓存避免高度跳变。
+  const inputPreview = useMemo(() => (everOpened ? formatToolInputPreview(rawInput) : undefined), [everOpened, rawInput]);
   const matches = msg.content?.matches;
   // 展开入口 = 文本明细 / 序列化入参 / 工具输出图片（带图或带入参行即使无文本也必须能点开）。
   const imageCount = msg.content?.images?.length ?? 0;
-  const expandable = !!detail || !!inputPreview || imageCount > 0 || msg.content?.bgFallbackSettled === true;
+  const expandable = !!detail || hasInputPreview || imageCount > 0 || msg.content?.bgFallbackSettled === true;
   return (
     <div className="text-ui">
       <button
-        onClick={() => expandable && setOpen(!open)}
+        onClick={() => {
+          if (!expandable) return;
+          if (!open && !everOpened) setEverOpened(true);
+          setOpen(!open);
+        }}
         aria-expanded={expandable ? open : undefined}
         className={`group flex w-full items-baseline gap-2 text-left ${expandable ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}

@@ -20,6 +20,7 @@ import { MdRender } from '../MdRender';
 import { ACTIVITY_RAIL_AXIS_CLASS } from '../RowIconSlot';
 import { ActivityGroupSummary } from './ActivityGroupSummary';
 import { ActivityWindow } from './ActivityWindow';
+import { useFoldDefaults } from './StreamFoldContext';
 import { ToolRow } from './ToolRow';
 
 export type TxMessage = TranscriptMessage;
@@ -96,7 +97,9 @@ export function NoticeLine({
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
 export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: TxStreamItem; sessionId?: string; leaves: TranscriptLeaves; live?: boolean }): JSX.Element {
   const { UserBubble, ThinkingBlock, Collapsible } = leaves;
-  const [open, setOpen] = useState(false);
+  const { toolSummaryOpen } = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? toolSummaryOpen;
   // 活动窗内思考展开态（与主对话同构：只有用户点击才展开，流式结束不自动合拢）。
   const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
   // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
@@ -148,7 +151,7 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
         windowed
         rows={rows}
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={setUserOpen}
         collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
         renderRow={(row) => <RowLine row={row} leaves={leaves} sessionId={sessionId} />}
       />

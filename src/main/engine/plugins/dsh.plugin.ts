@@ -101,7 +101,10 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
       .readSubagentSnapshot(parentEngineId, agentId, 'unknown', 15_000, DSH_TRANSCRIPT_MAX_MESSAGES)
       .catch(() => null);
     if (!snap) return { entries: [], unavailable: true };
-    const built = buildDshTranscript(snap.events);
+    const built = buildDshTranscript(snap.events, {
+      parentSessionId: parentEngineId,
+      truncated: snap.hasMore,
+    });
     const clipped = built.entries.length > DSH_TRANSCRIPT_TAIL_ENTRIES
       ? built.entries.slice(-DSH_TRANSCRIPT_TAIL_ENTRIES)
       : built.entries;

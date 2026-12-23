@@ -526,8 +526,23 @@ describe('SessionManager.workflowAgentTranscript（引擎分流 / 抬窗 / 截�
     expect(r.tooLarge).toBeUndefined();
   });
 
-  it('★ 服务端 hasMore=true → tooLarge 如实标注（截断声明不得在归一化时丢弃）', async () => {
-    const readSubagentSnapshot = vi.fn(async () => ({ cursor: 3, events: DSH_EVENTS, hasMore: true }));
+  it('★ 服务端 hasMore=true → tooLarge 如实标注且不把截断窗口内的消息冒充 taskPrompt', async () => {
+    const readSubagentSnapshot = vi.fn(async () => ({
+      cursor: 3,
+      events: [
+        {
+          kind: 'userMessage' as const,
+          sessionId: 'child-1',
+          messageId: 'm-follow',
+          sourceKind: 'agent-message',
+          senderSessionId: 'sess-1',
+          text: '后续续跑消息',
+          seq: 1,
+        },
+        ...DSH_EVENTS.slice(1),
+      ],
+      hasMore: true,
+    }));
     const sm = makeSM();
     withDshHost(sm, { readSubagentSnapshot });
     injectSession(sm, dshMeta());
@@ -535,6 +550,34 @@ describe('SessionManager.workflowAgentTranscript（引擎分流 / 抬窗 / 截�
     const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
 
     expect(r.tooLarge, '服务端声明还有更多时必须如实标注截断').toBe(true);
+    expect(r.taskPrompt, '截断快照不得将窗口内后续父会话消息冒充初始任务书').toBeUndefined();
+    expect(r.entries.length).toBeGreaterThan(0);
+  });
+
+  it('★ dsh 插件透传 parentSessionId：peer 发来的 agent-message 不得冒充任务书', async () => {
+    const readSubagentSnapshot = vi.fn(async () => ({
+      cursor: 3,
+      events: [
+        {
+          kind: 'userMessage' as const,
+          sessionId: 'child-1',
+          messageId: 'm-peer',
+          sourceKind: 'agent-message',
+          senderSessionId: 'other-peer',
+          text: '非父会话消息',
+          seq: 1,
+        },
+        ...DSH_EVENTS.slice(1),
+      ],
+      hasMore: false,
+    }));
+    const sm = makeSM();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, dshMeta());
+
+    const r = await sm.workflowAgentTranscript('s1', 'no-such-card', 'agent-1');
+
+    expect(r.taskPrompt).toBeUndefined();
     expect(r.entries.length).toBeGreaterThan(0);
   });
 

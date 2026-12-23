@@ -693,4 +693,52 @@ describe('子代理执行过程大窗：TaskCard 完整历史', () => {
     await flush();
     expect(transcriptSpy(), 'live-only 引擎首探后不得继续退避轮询').toHaveBeenCalledTimes(1);
   });
+
+  it('显式 summary 已被去重隐藏时，大窗不得穿透兜底展示 structured_output；无 summary 时正常兜底', async () => {
+    const structuredEntries: SubagentTranscriptEntry[] = [
+      { seq: 1, kind: 'text', text: 'FINAL_PROSE', ts: 1 },
+      {
+        seq: 2,
+        kind: 'tool_call',
+        toolCallId: 'so-ok',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ summary: 'LEAKED_STRUCTURED' }),
+        ok: true,
+        output: 'Structured output recorded.',
+        ts: 2,
+      },
+    ];
+    const suppressedTask: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'm-task-sup',
+      turnId: 1,
+      toolCallId: 'tc-task-sup',
+      toolKind: 'task',
+      toolName: 'task',
+      title: '审计任务',
+      status: 'completed',
+      createdAt: 1000,
+      content: {
+        text: 'FINAL_PROSE',
+        progress: { line: '', transcript: structuredEntries },
+      },
+    } as unknown as UnifiedMessage;
+
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), suppressedTask]} />);
+    await openTaskModal(container);
+    expect(modal(container)!.textContent).not.toContain('LEAKED_STRUCTURED');
+
+    const noSummaryTask: UnifiedMessage = {
+      ...suppressedTask,
+      content: {
+        progress: { line: '', transcript: structuredEntries },
+      },
+    } as unknown as UnifiedMessage;
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[user('u1', 1), noSummaryTask]} />);
+    });
+    await flush();
+    expect(modal(container)!.textContent).toContain('LEAKED_STRUCTURED');
+  });
 });

@@ -26,6 +26,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import { extractStructuredOutputResult } from '@shared/subagentTranscript';
 import type { DshNormalizedEvent } from './protocol';
 
 import { buildDshTranscript, mapDshToolKind } from './dshTranscript';
@@ -73,12 +74,74 @@ describe('buildDshTranscript · taskPrompt 抽取', () => {
     expect(entries).toEqual([]);
   });
 
-  it("sourceKind 缺省与 'user' 都认；其余归因一律不认", () => {
+  it("sourceKind 缺省、'user' 与 'agent-message' 都认；其余归因一律不认", () => {
     expect(buildDshTranscript([userMsg('缺省归因', undefined)]).taskPrompt).toBe('缺省归因');
     expect(buildDshTranscript([userMsg('显式 user', 'user')]).taskPrompt).toBe('显式 user');
+    // DSH subagent 实录（0.2.2-rc.1 归档与 0.3.0-rc.4 现行快照）：派发任务书以 agent-message 投递。
+    const agentMsg: Extract<DshNormalizedEvent, { kind: 'userMessage' }> = {
+      ...userMsg('父会话派发任务书', 'agent-message', 9),
+      senderSessionId: 'parent-1',
+    };
+    const rAgent = buildDshTranscript([agentMsg, userMsg('后续消息', 'agent-message', 10)], {
+      parentSessionId: 'parent-1',
+    });
+    expect(rAgent.taskPrompt).toBe('父会话派发任务书');
+    expect(rAgent.entries).toEqual([]);
+    // 传入 parentSessionId 时，非父会话或缺失 senderSessionId 的 agent-message 都不得冒充任务书。
+    const peerMsg: Extract<DshNormalizedEvent, { kind: 'userMessage' }> = {
+      ...userMsg('peer 消息', 'agent-message', 9),
+      senderSessionId: 'other-peer',
+    };
+    const noSenderMsg = userMsg('无 sender 消息', 'agent-message', 9);
+    expect(buildDshTranscript([peerMsg, agentMsg], { parentSessionId: 'parent-1' }).taskPrompt).toBe('父会话派发任务书');
+    expect(buildDshTranscript([peerMsg], { parentSessionId: 'parent-1' }).taskPrompt).toBeUndefined();
+    expect(buildDshTranscript([noSenderMsg], { parentSessionId: 'parent-1' }).taskPrompt).toBeUndefined();
+    // 未传 opts（缺省降级）：仍兼容合成/无 parentSessionId 上下文的 agent-message。
+    expect(buildDshTranscript([noSenderMsg]).taskPrompt).toBe('无 sender 消息');
+    // 快照被截断（truncated: true）时：即使同父会话发来 agent-message，也不得冒充初始任务书。
+    expect(
+      buildDshTranscript([agentMsg], { parentSessionId: 'parent-1', truncated: true }).taskPrompt,
+    ).toBeUndefined();
+    // 跨模块回归：Wave 1 structured_output → turnEnd → Wave 2 父会话续跑，不得把 Wave 1 旧结论泄漏到 Wave 2。
+    const multiWave = buildDshTranscript(
+      [
+        agentMsg,
+        call('so-w1', 'structured_output', JSON.stringify({ summary: 'WAVE1_OLD' }), 11),
+        result('so-w1', 'Structured output recorded.', false, 12),
+        { kind: 'turnEnd', sessionId: CHILD, turn: 1, reason: 'completed', seq: 13 },
+        { ...userMsg('继续第 2 波', 'agent-message', 14), senderSessionId: 'parent-1' },
+        settled('第 2 波正文回复', '', 15),
+      ],
+      { parentSessionId: 'parent-1' },
+    );
+    expect(multiWave.taskPrompt).toBe('父会话派发任务书');
+    expect(multiWave.entries.some((e) => e.kind === 'user' && e.text === '继续第 2 波')).toBe(true);
+    expect(extractStructuredOutputResult(multiWave.entries.slice(0, 2))).toContain('WAVE1_OLD');
+    expect(extractStructuredOutputResult(multiWave.entries)).toBeUndefined();
+    // 截断窗口中遇到 turnEnd 后的第 2 波续跑仍保留 kind:'user' 边界，但不冒充 taskPrompt。
+    const truncatedWave = buildDshTranscript(
+      [
+        { kind: 'turnEnd', sessionId: CHILD, turn: 1, reason: 'completed', seq: 13 },
+        { ...userMsg('继续第 2 波', 'agent-message', 14), senderSessionId: 'parent-1' },
+      ],
+      { parentSessionId: 'parent-1', truncated: true },
+    );
+    expect(truncatedWave.taskPrompt).toBeUndefined();
+    expect(truncatedWave.entries).toEqual([
+      { seq: 28, kind: 'user', text: '继续第 2 波', ts: 0 },
+    ]);
+    // 先到 user 不被后到 agent-message 覆盖；空正文 agent-message 跳过。
+    expect(buildDshTranscript([userMsg('先到 user', 'user', 1), agentMsg]).taskPrompt).toBe('先到 user');
+    expect(
+      buildDshTranscript([
+        userMsg(undefined, 'agent-message', 1),
+        userMsg('', 'agent-message', 2),
+        userMsg('真实派发', 'agent-message', 3),
+      ]).taskPrompt,
+    ).toBe('真实派发');
     // goal 续跑轮次 / plugin 追加 / 宿主注入的上下文块 / 子代理结算通知都不是「人说的话」：
     // 认了它们，任务书会被顶掉、或换成一段系统提示当任务书。
-    for (const kind of ['goal', 'plugin', 'agent-instructions', 'runtime-context', 'skill-catalog', 'subagent-settled']) {
+    for (const kind of ['goal', 'plugin', 'agent-instructions', 'runtime-context', 'skill-catalog', 'time-context', 'subagent-settled']) {
       const r = buildDshTranscript([userMsg(`${kind} 注入的文本`, kind)]);
       expect(r.taskPrompt, `${kind} 不得充当任务书`).toBeUndefined();
       expect(r.entries).toEqual([]);

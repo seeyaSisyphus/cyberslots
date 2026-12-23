@@ -343,6 +343,7 @@ export default function ExecTranscriptModalHost({
         taskPrompt: dataFor?.taskPrompt,
         summary: undefined,
         showSummary: false,
+        allowStructuredOutputFallback: true,
         receipt: undefined,
         statsPresent: false,
         notice: dataFor?.missing
@@ -366,6 +367,7 @@ export default function ExecTranscriptModalHost({
         taskPrompt: undefined,
         summary: undefined,
         showSummary: false,
+        allowStructuredOutputFallback: false,
         receipt: false,
         statsPresent: false,
         notice: undefined,
@@ -570,6 +572,9 @@ export default function ExecTranscriptModalHost({
         taskPrompt,
         summary: effectiveSummary,
         showSummary,
+        // 显式 summary 存在（即便被去重/回执行/同任务书规则抑制）或仍处等待门禁时，
+        // 禁止大窗兜底回落 structured_output，避免穿透或双端分叉。
+        allowStructuredOutputFallback: !deferredWaiting && !awaitingPrimary && !effectiveSummary?.trim(),
         receipt,
         statsPresent,
         notice,
@@ -585,6 +590,7 @@ export default function ExecTranscriptModalHost({
       taskPrompt: dataFor?.taskPrompt,
       summary: undefined,
       showSummary: false,
+      allowStructuredOutputFallback: true,
       receipt: undefined,
       statsPresent: false,
       notice: dataFor?.missing
@@ -652,6 +658,7 @@ export default function ExecTranscriptModalHost({
         taskPrompt: undefined,
         summary: undefined,
         showSummary: false,
+        allowStructuredOutputFallback: false,
         receipt: undefined,
         statsPresent: false,
         notice: t('loading'),
@@ -701,6 +708,7 @@ export default function ExecTranscriptModalHost({
       closed={view.closed}
       taskPrompt={view.taskPrompt}
       summary={view.showSummary ? view.summary : undefined}
+      allowStructuredOutputFallback={view.allowStructuredOutputFallback}
       receipt={view.receipt}
       statsPresent={view.statsPresent}
       sessionId={sessionId}

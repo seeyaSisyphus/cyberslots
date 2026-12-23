@@ -803,4 +803,48 @@ describe('手机端结果摘要对齐与全引擎信封去重', () => {
     expect(txt).toContain('+2');
     expect(txt).toContain('−2');
   });
+
+  it('无显式 summary 时，大抽屉底部结果段复用最后一次成功的 structured_output JSON；内嵌版默认不回落防双份', async () => {
+    const entries: RemoteTranscriptEntry[] = [
+      { seq: 1, kind: 'text', text: '我先读上下文。', ts: 1 },
+      {
+        seq: 2,
+        kind: 'tool_call',
+        toolCallId: 'so-bad',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ verdict: 'bad' }),
+        ts: 2,
+      },
+      { seq: 3, kind: 'tool_result', toolCallId: 'so-bad', ok: false, output: 'schema error', ts: 3 },
+      {
+        seq: 4,
+        kind: 'tool_call',
+        toolCallId: 'so-ok',
+        toolName: 'structured_output',
+        text: 'structured_output',
+        input: JSON.stringify({ verdict: 'approve', summary: 'MOBILE_STRUCTURED_OK' }),
+        ts: 4,
+      },
+      { seq: 5, kind: 'tool_result', toolCallId: 'so-ok', ok: true, output: 'Structured output recorded.', ts: 5 },
+    ];
+    await act(async () => {
+      root.render(<SubagentTranscript entries={entries} closed={true} taskId="so-inline" />);
+    });
+    expect(document.body.textContent ?? '').not.toContain('MOBILE_STRUCTURED_OK');
+
+    await act(async () => {
+      root.render(<SubagentTranscriptSheet open title="a6c7dca/compat" entries={entries} closed={true} taskId="so-sheet" onClose={() => undefined} />);
+    });
+    const pres = [...document.body.querySelectorAll('pre')].map((el) => el.textContent ?? '');
+    expect(pres.some((p) => p.includes('"verdict": "approve"') && p.includes('MOBILE_STRUCTURED_OK'))).toBe(true);
+    expect(document.body.textContent ?? '').not.toContain('"bad"');
+
+    // 显式 summary 优先于 structured_output。
+    await act(async () => {
+      root.render(<SubagentTranscriptSheet open title="a6c7dca/compat" entries={entries} summary="MOBILE_EXPLICIT_WINS" closed={true} taskId="so-sheet-explicit" onClose={() => undefined} />);
+    });
+    expect(document.body.textContent ?? '').toContain('MOBILE_EXPLICIT_WINS');
+    expect(document.body.textContent ?? '').not.toContain('MOBILE_STRUCTURED_OK');
+  });
 });
