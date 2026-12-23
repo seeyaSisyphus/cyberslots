@@ -469,7 +469,7 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     expect(agyRow.textContent).toContain('剩80%');
 
     // 对齐契约：Kimi 与 Antigravity 共享同一三列网格（含 gap-x-2 与 62px 尾列防两位数小时倒计时碰撞）且尾列右贴边缘，DeepSeek 余额行铺满右栏
-    expect(text).toContain('95%');
+    expect(text).toContain('剩5%');
     expect(text).toMatch(/18h1[56]m/);
     const channelRows = [...agyRow.querySelectorAll('[data-antigravity-channel]')];
     expect(channelRows.every((el) => el.className === FLYOUT_QUOTA_GRID_CLS)).toBe(true);
