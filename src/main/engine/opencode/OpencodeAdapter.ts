@@ -291,6 +291,7 @@ export class OpencodeAdapter
   private currentDirectory: string;
   private disposed = false;
   private modelId: string;
+  private selectedEffort: string | undefined;
   private mode: PermissionMode;
   private plan: boolean;
   private catalog: OpencodeCatalog = { models: [], defaults: {} };
@@ -851,21 +852,30 @@ export class OpencodeAdapter
    */
   private async syncSessionSelection(effort?: string): Promise<void> {
     if (!this.sessionID) return;
-    const { providerID, modelID } = this.parseModel();
-    if (providerID && modelID) {
-      const ref: Json = { id: modelID, providerID };
-      if (effort) ref.variant = effort;
-      const res = await this.api(ocV2SessionRoute(this.sessionID, 'model'), {
-        method: 'POST',
-        body: JSON.stringify({ model: ref }),
-      });
-      if (!res.ok) compatAudit.record('opencode', 'rejected-method', 'POST /api/session/:id/model', `HTTP ${res.status}`);
-    }
+    this.selectedEffort = effort;
+    await this.syncSessionModel(this.modelId, effort, false);
     const agentRes = await this.api(ocV2SessionRoute(this.sessionID, 'agent'), {
       method: 'POST',
       body: JSON.stringify({ agent: agentFor(this.plan) }),
     });
     if (!agentRes.ok) compatAudit.record('opencode', 'rejected-method', 'POST /api/session/:id/agent', `HTTP ${agentRes.status}`);
+  }
+
+  private async syncSessionModel(modelId: string, effort: string | undefined, throwOnFailure: boolean): Promise<void> {
+    const { providerID, modelID } = this.parseModel(modelId);
+    if (!providerID || !modelID) return;
+    const ref: Json = { id: modelID, providerID };
+    if (effort) ref.variant = effort;
+    const res = await this.api(ocV2SessionRoute(this.sessionID, 'model'), {
+      method: 'POST',
+      body: JSON.stringify({ model: ref }),
+    });
+    if (res.ok) return;
+    const detail = `HTTP ${res.status}`;
+    compatAudit.record('opencode', 'rejected-method', 'POST /api/session/:id/model', detail);
+    if (throwOnFailure) {
+      throw new Error(L(`切换模型失败：${detail}`, `Model switch failed: ${detail}`));
+    }
   }
 
   /**
@@ -1108,7 +1118,9 @@ export class OpencodeAdapter
   }
 
   async setModel(modelId: string): Promise<void> {
-    // 下一次 prompt 生效（会话级切换在 syncSessionSelection 统一做）。
+    // v2 的会话模型在每次 step 重新解析；已建会话时立即下发即可影响当前回合的后续模型调用。
+    // 先等引擎接收再翻本地态，失败由 SessionManager 回滚，保留最近一次实际使用的 thinking variant。
+    if (this.sessionID) await this.syncSessionModel(modelId, this.selectedEffort, true);
     this.modelId = modelId;
     this.emitModels();
   }
@@ -1852,10 +1864,10 @@ export class OpencodeAdapter
     return this.catalog.models.find((m) => m.slug === slug);
   }
 
-  private parseModel(): { providerID: string; modelID: string } {
-    const idx = this.modelId.indexOf('/');
+  private parseModel(modelId = this.modelId): { providerID: string; modelID: string } {
+    const idx = modelId.indexOf('/');
     if (idx <= 0) return { providerID: '', modelID: '' };
-    return { providerID: this.modelId.slice(0, idx), modelID: this.modelId.slice(idx + 1) };
+    return { providerID: modelId.slice(0, idx), modelID: modelId.slice(idx + 1) };
   }
 
   /**

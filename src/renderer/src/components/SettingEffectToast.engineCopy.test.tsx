@@ -141,16 +141,15 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     return container.textContent ?? '';
   }
 
-  it('★ 热切引擎（claude / omp / kimi / pi / antigravity）显示「已热切」文案', () => {
-    // pi 1.4.0 的 set_model 是会话级热切（不重启、下一回合即生效），与 claude/omp/kimi/antigravity 同组。
-    for (const engine of ['claude', 'omp', 'kimi', 'pi', 'antigravity'] as const) {
+  it('★ 热切引擎显示「已热切」文案', () => {
+    for (const engine of ['claude', 'omp', 'kimi', 'pi', 'antigravity', 'opencode', 'dsh'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
     }
   });
 
-  it('★ 无热切换引擎（codex / opencode / dsh）显示「下次提问生效」', () => {
-    for (const engine of ['codex', 'opencode', 'dsh'] as const) {
+  it('★ codex 默认配置显示「下次提问生效」', () => {
+    for (const engine of ['codex'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelNextTurn);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelHot);
     }

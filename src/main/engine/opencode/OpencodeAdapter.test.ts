@@ -2469,6 +2469,46 @@ describe('OpencodeAdapter v2 端点接线', () => {
     await a.adapter.dispose();
   });
 
+  it('★ setModel 已建会话时立即切换，不等下一条 prompt', async () => {
+    const a = await makeAdapter({ modelId: 'prov/m1' });
+
+    await a.adapter.setModel('prov/m2');
+
+    const model = a.calls.findLast((c) => c.path.endsWith('/model'));
+    expect(model?.path).toBe('/api/session/ses_1/model');
+    expect(model?.body).toEqual({ model: { id: 'm2', providerID: 'prov' } });
+    expect(a.calls.some((c) => c.path.endsWith('/prompt'))).toBe(false);
+    expect(of(a.events, 'models.update').at(-1)).toMatchObject({ current: 'prov/m2' });
+    await a.adapter.dispose();
+  });
+
+  it('★ setModel 保留当前回合实际使用的 thinking variant', async () => {
+    const a = await makeAdapter({ modelId: 'prov/m1' });
+    const { done } = await startTurn(a, 'x', undefined, 'high');
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await done;
+    a.session.calls.length = 0;
+
+    await a.adapter.setModel('prov/m2');
+
+    expect(a.calls.findLast((c) => c.path.endsWith('/model'))?.body).toEqual({
+      model: { id: 'm2', providerID: 'prov', variant: 'high' },
+    });
+    await a.adapter.dispose();
+  });
+
+  it('★ setModel 被引擎拒绝时上抛且不广播新模型', async () => {
+    const a = await makeAdapter({
+      modelId: 'prov/m1',
+      respond: (path) => (path.endsWith('/model') ? { ok: false, status: 500, body: '{}' } : undefined),
+    });
+
+    await expect(a.adapter.setModel('prov/m2')).rejects.toThrow(/500/);
+
+    expect(of(a.events, 'models.update').some((e) => e.current === 'prov/m2')).toBe(false);
+    await a.adapter.dispose();
+  });
+
   it('plan 模式 → 会话 agent = plan', async () => {
     const a = await makeAdapter({ planMode: true });
     const { done } = await startTurn(a, 'x');

@@ -18,7 +18,7 @@ export const OPENCODE_MANIFEST = {
   systemPromptInjection: 'context-seed',
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live',
-  modelSwitchEffect: 'next-turn',
+  modelSwitchEffect: 'hot',
   modelCatalogSource: 'opencode-catalog',
   effortStrategy: 'opencode-catalog',
   effortControl: 'pill-follow-default',

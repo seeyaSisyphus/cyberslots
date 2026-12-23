@@ -14,6 +14,7 @@
  * electron mock 由消费测试负责（`ChangeTracker` 构造时会读 `app.getPath`）。
  */
 import type { SessionChangeEntry } from '@shared/ipc';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { buildFoldCtx } from '@shared/foldContext';
 import { foldMessages, type FoldCtx } from '@shared/messageFold';
 import type { RemoteMessage } from '@shared/remote';
@@ -150,10 +151,10 @@ export class EngineTestDriver {
    * 公开模式/模型热切透传。
    *
    * 这里刻意只搬运调用、不登记「期望生效」——各引擎的真实语义不同
-   * （dsh/omp/qoder 失败回滚；claude/codex/opencode 乐观本地或下次 prompt 生效），
+   * （dsh/opencode 成功后才翻本地；claude/codex 乐观本地并由后续回合兜底），
    * 期望值必须由每个用例按 `modelSwitchEffect` 登记，不能在驱动层统一假设。
    */
-  async setModel(modelId: string): Promise<void> {
+  async setModel(modelId: string): Promise<ModelSwitchEffect | void> {
     return this.opts.adapter.setModel(modelId);
   }
 

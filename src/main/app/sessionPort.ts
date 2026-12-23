@@ -11,6 +11,7 @@ import type { CancelSessionResult, SessionCreateRequest, SessionRaceResultPatchR
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult, RaceGroup } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 import type {
   ChatSelection,
@@ -131,7 +132,7 @@ export interface SessionCommandPort {
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   rename(sessionId: string, title: string): void;
-  setModel(sessionId: string, modelId: string): Promise<void>;
+  setModel(sessionId: string, modelId: string): Promise<ModelSwitchEffect | undefined>;
   switchProvider?(
     req: import('@shared/codexProvider').SwitchProviderRequest,
   ): Promise<import('@shared/codexProvider').SwitchProviderResult>;

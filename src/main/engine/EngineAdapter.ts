@@ -15,6 +15,7 @@ import type { ReadOnlyEnforcement } from '@shared/engines/manifest';
 import type { DialectCensusSnapshot } from './ir/dialectCatalog';
 import type { UsageInFlightSnapshot } from './ir/usageKernel';
 import type { SteerTurnTopology } from '@shared/steerPolicy';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
  *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
@@ -41,7 +42,8 @@ export interface EngineAdapter {
   prompt(text: string, attachments?: string[], effort?: string): Promise<void>;
   /** Interrupt the active turn. */
   cancel(): Promise<void>;
-  setModel(modelId: string): Promise<void>;
+  /** 返回当次实际生效时机；未返回时由会话层按引擎默认能力解释。 */
+  setModel(modelId: string): Promise<ModelSwitchEffect | void>;
   setMode(mode: PermissionMode): Promise<void>;
   /** 计划模式独立开关（与 setMode 的权限轴正交）：实现方把两轴映射到引擎
    *  原生能力；原生单枚举的引擎（claude / kimi ACP）由适配器记住权限档、

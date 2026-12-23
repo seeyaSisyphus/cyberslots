@@ -49,6 +49,7 @@ import type {
 } from '@shared/types';
 import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SwitchProviderRequest, SwitchProviderResult } from '@shared/codexProvider';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
 import { assertSessionWriteControlAllowed, resolveAdapterMcpAccess } from './session/sessionAccessGuard';
@@ -2155,7 +2156,7 @@ export class SessionManager implements SessionPort {
     this.towerOps.drop(sessionId);
   }
 
-  async setModel(sessionId: string, modelId: string): Promise<void> {
+  async setModel(sessionId: string, modelId: string): Promise<ModelSwitchEffect | undefined> {
     return this.subagentCoordinator.setModel(sessionId, modelId);
   }
 

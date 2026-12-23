@@ -10,6 +10,7 @@
 import {
   isSettingEffectBusy,
   resolveSettingEffectDecision,
+  withActualModelSwitchEffect,
   type EffortSwitchEffect,
   type ModelSwitchEffect,
   type PermissionSwitchEffect,
@@ -160,17 +161,18 @@ export async function changeMobileModel(args: {
   }
 
   const runWrite = enqueueSessionWrite(modelWriteChains, sessionId, async () => {
-    if (seqByKey.get(key) !== seq) return;
-    await client.call('session.setModel', { sessionId, modelId }, 60_000);
+    if (seqByKey.get(key) !== seq) return undefined;
+    return client.call<{ effect?: ModelSwitchEffect }>('session.setModel', { sessionId, modelId }, 60_000);
   });
 
   try {
-    await runWrite;
+    const writeResult = await runWrite;
     if (seqByKey.get(key) !== seq) {
       return { ok: true, changed: true };
     }
     if (decision.shouldNotifyEffect && decision.effect.axis === 'model') {
-      emitToast(onToast, translate(MODEL_EFFECT_KEYS[decision.effect.timing]), {
+      const effect = withActualModelSwitchEffect(decision.effect, writeResult?.effect);
+      emitToast(onToast, translate(MODEL_EFFECT_KEYS[effect.timing]), {
         duration: SETTING_EFFECT_TOAST_MS,
       });
     } else {

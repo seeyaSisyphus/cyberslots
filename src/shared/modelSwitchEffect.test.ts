@@ -18,16 +18,14 @@ describe('modelSwitchEffect · 逐引擎生效方式', () => {
     expect(Object.keys(MODEL_SWITCH_EFFECT).sort()).toEqual([...ENGINES].sort());
   });
 
-  it('★ 热切引擎清单与适配器实现一致（claude / kimi / omp / pi）', () => {
-    // omp 的 `set_model` 是会话级 RPC 请求（有回执、立即刷新目录与上下文水位）
-    // → hot（见 MODEL_SWITCH_EFFECT 的同款注释）。pi 同理（1.4.0 默认 persist:false）。
+  it('★ 热切引擎清单与适配器实现一致', () => {
     const hot = ENGINES.filter((e) => MODEL_SWITCH_EFFECT[e] === 'hot');
-    expect(hot.sort()).toEqual(['antigravity', 'claude', 'kimi', 'omp', 'pi']);
+    expect(hot.sort()).toEqual(['antigravity', 'claude', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
   });
 
-  it('★ dsh 保守登记 next-turn（有 selectModel 端点，但生效条件受限、失败不阻断）', () => {
-    expect(MODEL_SWITCH_EFFECT.dsh).toBe('next-turn');
-    expect(modelSwitchIsHot('dsh')).toBe(false);
+  it('★ dsh / opencode 已建会话立即下发且失败上抛，登记 hot', () => {
+    expect(modelSwitchIsHot('dsh')).toBe(true);
+    expect(modelSwitchIsHot('opencode')).toBe(true);
   });
 
   it('★ 未知引擎 / 空值一律 next-turn（绝不谎报「已热切」）', () => {

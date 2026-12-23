@@ -198,6 +198,20 @@ describe('sessionSettingController — 桌面端设置切换单出口控制器',
     expect(useChatStore.getState().settingEffectNotice).toBeNull();
   });
 
+  it('Codex 以主进程返回的实际 hot 覆盖默认 next-turn 提示', async () => {
+    seedSession({ engine: 'codex', status: 'running' });
+    bridge.sessionSetModel.mockResolvedValueOnce('hot');
+
+    await expect(changeSessionModel(SID, 'm2')).resolves.toEqual({ ok: true, changed: true });
+
+    expect(useChatStore.getState().settingEffectNotice).toMatchObject({
+      engine: 'codex',
+      item: 'model',
+      sessionId: SID,
+      effect: { axis: 'model', timing: 'hot' },
+    });
+  });
+
   it('opencode / dsh 运行中切回 default 冻结 live-pending；主进程强裁回原档时不弹提示', async () => {
     for (const engine of ['opencode', 'dsh'] as const) {
       seedSession({ engine, status: 'running', permissionMode: 'auto' });

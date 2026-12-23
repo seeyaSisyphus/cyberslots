@@ -14,6 +14,7 @@ import { stripIpcError } from '@shared/ipcError';
 import {
   isSettingEffectBusy,
   resolveSettingEffectDecision,
+  withActualModelSwitchEffect,
 } from '@shared/settingSwitchEffect';
 import type { PermissionMode } from '@shared/types';
 import { resolvePickedModelEfforts } from '../effort';
@@ -221,7 +222,7 @@ export async function changeSessionModel(
   if (opts?.notify !== false && decision.shouldNotifyEffect) {
     useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model', {
       sessionId,
-      effect: decision.effect,
+      effect: withActualModelSwitchEffect(decision.effect, outcome.effect),
     });
   }
   return { ok: true, changed: true };

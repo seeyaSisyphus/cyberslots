@@ -116,8 +116,8 @@ describe('mobile/sessionSettingController', () => {
   });
 
   it('model：8 引擎运行中均命中对应生效文案，idle 与 starting 均落「操作成功」', async () => {
-    const hot = ['claude', 'omp', 'kimi', 'pi', 'antigravity'];
-    const nextTurn = ['codex', 'opencode', 'dsh'];
+    const hot = ['claude', 'omp', 'kimi', 'pi', 'antigravity', 'opencode', 'dsh'];
+    const nextTurn = ['codex'];
 
     for (const engine of hot) {
       const onToast = vi.fn();
@@ -139,6 +139,16 @@ describe('mobile/sessionSettingController', () => {
       await changeMobileModel({ sessionId: SID, engine: 'codex', modelId: 'm-2', currentModelId: 'm-1', onToast });
       expect(onToast, status).toHaveBeenCalledWith(zh.success, undefined);
     }
+  });
+
+  it('Codex 以 RPC 返回的实际 hot 覆盖默认 next-turn 提示', async () => {
+    const onToast = vi.fn();
+    seedState({ engine: 'codex', status: 'running', model: 'm-1' });
+    callSpy.mockResolvedValueOnce({ effect: 'hot' });
+
+    await changeMobileModel({ sessionId: SID, engine: 'codex', modelId: 'm-2', currentModelId: 'm-1', onToast });
+
+    expect(onToast).toHaveBeenCalledWith(zh.settingEffectModelHot, { duration: 4500 });
   });
 
   it('effort：全 8 引擎 running/awaiting 均弹 settingEffectEffortNextTurn（4500ms），兼容旧桌面 {} 返回并保护 stale seq 与 pushGen', async () => {

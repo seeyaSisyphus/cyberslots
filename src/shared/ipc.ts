@@ -5,6 +5,7 @@
  */
 
 import type { DerivedSessionKind } from './sessionPolicy';
+import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
 import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
@@ -2059,7 +2060,7 @@ export interface CyberSlotsApi {
     model: string,
   ): Promise<SessionSubagentModelResult>;
 
-  sessionSetModel(sessionId: string, modelId: string): Promise<void>;
+  sessionSetModel(sessionId: string, modelId: string): Promise<ModelSwitchEffect | undefined>;
   /** KAP 会话锁接管：仅在确认另一个 Kimi Code 进程已退出时调用。 */
   sessionTakeover(sessionId: string): Promise<void>;
   /** KAP 会话重载：重读 config/插件/技能/子代理目录；忙碌时引擎回 40901。 */

@@ -62,6 +62,22 @@ export function resolveStaticSettingEffect(request: StaticSettingRequest): Stati
   return { axis: 'permission', timing: permissionSwitchEffect(request.engine, request.to) };
 }
 
+/** 写操作已返回实际生效时机时覆盖模型静态默认值；其余轴与缺失回执保持原判定。 */
+export function withActualModelSwitchEffect(
+  effect: Extract<StaticSettingEffect, { axis: 'model' }>,
+  actual: ModelSwitchEffect | undefined,
+): Extract<StaticSettingEffect, { axis: 'model' }>;
+export function withActualModelSwitchEffect(
+  effect: StaticSettingEffect,
+  actual: ModelSwitchEffect | undefined,
+): StaticSettingEffect;
+export function withActualModelSwitchEffect(
+  effect: StaticSettingEffect,
+  actual: ModelSwitchEffect | undefined,
+): StaticSettingEffect {
+  return effect.axis === 'model' && actual ? { axis: 'model', timing: actual } : effect;
+}
+
 /** 计算单次静态设置变更的完整生效决策（是否发通知 + 冻结点击时刻的 `effect`）。 */
 export function resolveSettingEffectDecision(input: ResolveSettingEffectInput): SettingEffectDecision {
   const effect = resolveStaticSettingEffect(input.request);

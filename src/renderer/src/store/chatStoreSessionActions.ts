@@ -1,5 +1,6 @@
 import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionSubagentModelResult } from '@shared/ipc';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { isConfirmRebuildError } from '@shared/codexProvider';
 import { sidechatPromoteFingerprint } from '@shared/sidechatMessages';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
@@ -96,6 +97,8 @@ export interface ModelSwitchOutcome {
   readonly ok: boolean;
   /** 当并发/失败回滚经 sessionList 对账收敛到不同于前置权威值的新模型时返回，供调用方联动收拢思考深度。 */
   readonly reconciledModel?: string;
+  /** 主进程确认的当次实际生效时机；旧主进程未返回时由调用方走静态默认值。 */
+  readonly effect?: ModelSwitchEffect;
 }
 
 async function fetchAuthoritativeSessionMeta(
@@ -166,10 +169,10 @@ export async function applySessionModelSwitchDetailed(
     }));
   }
   try {
-    await window.cyberslots.sessionSetModel(sessionId, modelId);
+    const effect = await window.cyberslots.sessionSetModel(sessionId, modelId);
     if (finishModelSwitchSuccess(sessionId, seq, modelId)) {
       syncUsageContextWindow(get, set, sessionId, modelId);
-      return { ok: true };
+      return { ok: true, ...(effect ? { effect } : {}) };
     }
     // 队列被超越后若此时已无其他在途请求，按 sessionList 对账主进程最终落盘模型。
     const settledBeforeReconcile = get().ui[sessionId]?.models.current ?? '';

@@ -88,6 +88,18 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
     ).toBe(true);
   });
 
+  it('返回适配器确认的当次生效时机；无适配器结果时回落引擎默认值', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, metaOf('s-effect', 'codex'));
+    live.adapter = makeFakeEngineAdapter({ setModel: async () => 'hot' });
+
+    await expect(sm.setModel('s-effect', 'p/glm')).resolves.toBe('hot');
+
+    const fallback = injectSession(sm, metaOf('s-fallback', 'codex'));
+    fallback.adapter = makeFakeEngineAdapter();
+    await expect(sm.setModel('s-fallback', 'p/glm')).resolves.toBe('next-turn');
+  });
+
   it('失败：meta 回滚，快照与广播都不动', async () => {
     const sm = makeSM();
     const live = injectSession(sm, metaOf('s2', 'omp'));

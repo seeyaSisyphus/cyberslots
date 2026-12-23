@@ -8,8 +8,8 @@
  *       本程序自己 `-c features…` 打开的开发中功能回执过滤；`error` 的 `willRetry:true`
  *       是「引擎会重试、不打断回合」，绝不能当终态 error 发。
  *  P0-3 `serverRequest/resolved`：审批/提问被别的路径结算时收掉卡片并回包，防悬挂。
- *  P1-1 `thread/settings/updated` 是设置权威帧（模型被引擎改判要跟）；`setModel` 走
- *       `thread/settings/update` 即时落线程（goal 续跑不走 turn/start）。
+ *  P1-1 `thread/settings/updated` 是设置权威帧（模型被引擎改判要跟）；`setModel` 始终落
+ *       线程默认值，活跃回合另走 `turn/settings/update`，按 applied 回执报告实际热切。
  *  P1-2 `thread/resume` 默认 `excludeTurns:true`（弃用全量历史）；legacy 线程补一趟
  *       全量 resume 以保住 tokenUsage 补发帧（上下文环）。
  *  P1-3 `codexErrorInfo: modelNotFound` 透传为语言无关 code 且声明不可重试。
@@ -269,25 +269,90 @@ describe('P1-1 设置权威帧与模型即时生效', () => {
     await session.dispose();
   });
 
-  it('setModel 走 thread/settings/update 即时落线程（goal 续跑不吃旧模型）', async () => {
+  it('空闲 setModel 只落线程设置并报告 next-turn（goal 续跑不吃旧模型）', async () => {
     const { session, calls } = await makeAdapter();
     calls.length = 0;
-    await session.adapter.setModel('gpt-6.1-terra');
+    await expect(session.adapter.setModel('gpt-6.1-terra')).resolves.toBe('next-turn');
     const upd = calls.filter(([m]) => m === 'thread/settings/update');
     expect(upd).toHaveLength(1);
     expect(upd[0]![1].threadId).toBe('thread-parent');
     expect(upd[0]![1].model).toBe('gpt-6.1-terra');
+    expect(calls.some(([m]) => m === 'turn/settings/update')).toBe(false);
     await session.dispose();
   });
 
-  it('setModel 落线程失败不抛错（下一回合 turn/start 仍带 model）', async () => {
-    const { session } = await makeAdapter({
+  it('活跃回合 turn/settings/update=applied → hot，同时保留线程默认值', async () => {
+    const { session, calls } = await makeAdapter({
+      onRpcRequest: (m) => (m === 'turn/settings/update' ? { status: 'applied' } : undefined),
+    });
+    const { done } = await session.startTurn();
+    calls.length = 0;
+
+    await expect(session.adapter.setModel('gpt-6.1-terra')).resolves.toBe('hot');
+
+    expect(calls.map(([m]) => m)).toEqual(['thread/settings/update', 'turn/settings/update']);
+    expect(calls[1]![1]).toMatchObject({ threadId: 'thread-parent', turnId: 'turn-1', model: 'gpt-6.1-terra' });
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await done;
+    await session.dispose();
+  });
+
+  it('applied 迟到且原回合已结束 → 保守报告 next-turn', async () => {
+    let resolveTurn!: (value: { status: string }) => void;
+    const { session, calls } = await makeAdapter({
       onRpcRequest: (m) => {
-        if (m === 'thread/settings/update') throw new Error('-32601 method not found');
+        if (m !== 'turn/settings/update') return undefined;
+        return new Promise<{ status: string }>((resolve) => {
+          resolveTurn = resolve;
+        });
+      },
+    });
+    const { done } = await session.startTurn();
+    const switching = session.adapter.setModel('gpt-6.1-terra');
+    await vi.waitFor(() => expect(calls.some(([m]) => m === 'turn/settings/update')).toBe(true));
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await done;
+    resolveTurn({ status: 'applied' });
+
+    await expect(switching).resolves.toBe('next-turn');
+    await session.dispose();
+  });
+
+  it('turn/settings/update 返回未知状态 → next-turn 并记协议漂移', async () => {
+    const { session } = await makeAdapter({
+      onRpcRequest: (m) => (m === 'turn/settings/update' ? { status: 'future-status' } : undefined),
+    });
+    const { done } = await session.startTurn();
+    await expect(session.adapter.setModel('gpt-6.1-terra')).resolves.toBe('next-turn');
+    expect(audit.record).toHaveBeenCalledWith('codex', 'protocol-mismatch', 'turn/settings/update', 'unexpected status: future-status');
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await done;
+    await session.dispose();
+  });
+
+  it('turn/settings/update=targetUnavailable → next-turn', async () => {
+    const { session } = await makeAdapter({
+      onRpcRequest: (m) => (m === 'turn/settings/update' ? { status: 'targetUnavailable' } : undefined),
+    });
+    const { done } = await session.startTurn();
+    await expect(session.adapter.setModel('gpt-6.1-terra')).resolves.toBe('next-turn');
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await done;
+    await session.dispose();
+  });
+
+  it('turn/settings/update 特性拒绝或旧版不支持 → next-turn，线程失败也不抛错', async () => {
+    const { session, calls } = await makeAdapter({
+      onRpcRequest: (m) => {
+        if (m === 'turn/settings/update' || m === 'thread/settings/update') throw new Error('-32601 method not found');
         return undefined;
       },
     });
-    await expect(session.adapter.setModel('gpt-6.1-terra')).resolves.toBeUndefined();
+    const { done } = await session.startTurn();
+    await expect(session.adapter.setModel('gpt-6.1-terra')).resolves.toBe('next-turn');
+    expect(calls.map(([m]) => m)).toContain('turn/settings/update');
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await done;
     await session.dispose();
   });
 });

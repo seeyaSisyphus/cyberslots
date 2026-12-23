@@ -75,7 +75,7 @@ export interface QueueCoordinatorHost {
     commandId?: string,
     onAccepted?: () => void,
   ): Promise<PromptDeliveryResult>;
-  setModel?(sessionId: string, modelId: string): Promise<void>;
+  setModel?(sessionId: string, modelId: string): Promise<unknown>;
   rehomeAntigravitySlotForModel?(sessionId: string, modelId: string, effort?: string): Promise<boolean>;
   clampAntigravityEffortForSession?(sessionId: string, effort: string | undefined, modelIdOverride?: string): string | undefined;
   steer(

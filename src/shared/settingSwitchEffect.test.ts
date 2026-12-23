@@ -8,6 +8,7 @@ import {
   isSettingEffectBusy,
   resolveSettingEffectDecision,
   resolveStaticSettingEffect,
+  withActualModelSwitchEffect,
 } from './settingSwitchEffect';
 import type { SessionStatus } from './types';
 
@@ -37,6 +38,13 @@ describe('settingSwitchEffect 统一生效判定门面', () => {
       axis: 'model',
       timing: 'next-turn',
     });
+  });
+
+  it('模型写结果可双向覆盖静态默认；缺失回执与非模型轴保持原判定', () => {
+    expect(withActualModelSwitchEffect({ axis: 'model', timing: 'next-turn' }, 'hot')).toEqual({ axis: 'model', timing: 'hot' });
+    expect(withActualModelSwitchEffect({ axis: 'model', timing: 'hot' }, 'next-turn')).toEqual({ axis: 'model', timing: 'next-turn' });
+    expect(withActualModelSwitchEffect({ axis: 'model', timing: 'next-turn' }, undefined)).toEqual({ axis: 'model', timing: 'next-turn' });
+    expect(withActualModelSwitchEffect({ axis: 'effort', timing: 'next-turn' }, 'hot')).toEqual({ axis: 'effort', timing: 'next-turn' });
   });
 
   it('permission 与 permissionSwitchEffect(engine, to) 逐档一致（含 opencode/dsh 降 default 与 omp YOLO）', () => {

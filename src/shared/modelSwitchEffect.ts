@@ -11,21 +11,18 @@
  * 本表把这份判定收成一处：`EngineManifest` 编译期穷举（新引擎不填 = typecheck 红），
  * 双端只消费 `modelSwitchEffect`。
  *
- * ⚠ 这里判的是**提示文案口径**（我们敢不敢承诺「已生效」），不是「引擎有没有这个协议面」——
- * 故不进 `@shared/engineCapabilities` 的能力面表：dsh 有 `session/selectModel` 端点
- * （协议面 native），但本端只在「已建会话 ∧ `provider/model` 复合 slug」时真下发且失败仅
- * 记 compatAudit，不足以承诺「已热切」，文案上按 `next-turn` 保守处理。
+ * ⚠ 这里登记引擎的默认生效方式。Codex 另受 `step_model_switching` 特性与活跃回合状态影响，
+ * 双端以当次 `sessionSetModel` 返回的实际结果覆盖此默认值；旧主进程未返回值时才回落本表。
  *
  * ## 逐引擎判据（证据在各适配器 `setModel` 的实现注释里，不引用行号）
  *
  *   · `claude` —— 进程存活时发 `control_request{ subtype: 'set_model' }`（运行中热切；
  *     未起进程则下次 spawn 生效）。
  *   · `kimi`   —— `POST /sessions/{id}/profile` 写 `agent_config.model`（服务端会话级热切）。
- *   · `codex`  —— 适配器自陈「Applied on the next turn/start; codex has no hot-switch RPC」。
- *   · `opencode` —— 适配器自陈「下一次 prompt 生效（会话级切换在 syncSessionSelection 统一做）」。
- *   · `dsh`    —— 见上：有热切换端点，但 `setModel` 只在已建会话且 slug 为
- *     `provider/model` 时真下发；失败会**上抛**（渲染层回滚 + Toast，不再只记
- *     compatAudit）。生效仍受引擎会话状态约束，故文案上继续保守登记 `next-turn`。
+ *   · `codex`  —— 默认只保证线程设置与下一条 `turn/start`；`turn/settings/update` 的
+ *     `applied` 回执才把当次切换提升为 `hot`。
+ *   · `opencode` —— 已建会话时立即 `POST /api/session/:id/model`，成功后才翻本地态。
+ *   · `dsh`    —— 已建会话且 slug 为 `provider/model` 时立即 `session/selectModel`，失败上抛。
  *
  * ## 未知引擎
  *

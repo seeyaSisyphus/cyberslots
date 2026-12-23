@@ -19,7 +19,7 @@ export const DSH_MANIFEST = {
   systemPromptInjection: 'context-seed',
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live',
-  modelSwitchEffect: 'next-turn',
+  modelSwitchEffect: 'hot',
   modelCatalogSource: 'dsh-catalog',
   effortStrategy: 'dsh-catalog',
   effortControl: 'pill-follow-default',

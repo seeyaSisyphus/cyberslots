@@ -4,7 +4,7 @@
  *
  * 只实现公开管线需要的 JSON-RPC 面：
  *   · `initialize` / `initialized` / `thread/start` / `turn/start` / `turn/steer` /
- *     `thread/settings/update` / `turn/interrupt` 的最小成功回执；
+ *     `thread/settings/update` / `turn/settings/update` / `turn/interrupt` 的最小成功回执；
  *   · `thread/compact/start` → `turn/started` + `item/started{contextCompaction}`，
  *     终态由 `compactionEndPath` 的内容驱动：`completed`（item/completed +
  *     turn/completed）/ `failed`（无完成帧，turn failed）/ `omit`（缺 item/completed、
@@ -189,6 +189,9 @@ rl.on('line', (line) => {
       result(message.id, {});
       return;
     }
+    case 'turn/settings/update':
+      result(message.id, { status: 'applied' });
+      return;
     case 'turn/interrupt':
       result(message.id, {});
       return;

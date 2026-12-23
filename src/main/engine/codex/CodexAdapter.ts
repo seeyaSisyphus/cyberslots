@@ -69,6 +69,7 @@ import { CodexSubagents } from './codexSubagents';
 import { CodexInteractions } from './codexInteractions';
 import { decodeCodexServerRequest } from './dialect';
 import { CodexTurnStream } from './codexTurnStream';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 
 export type { CodexAdapterOptions, CodexInboundFrame } from './codexWire';
 
@@ -967,10 +968,11 @@ export class CodexAdapter
     this.kernel.applyIntent({ kind: 'subagents.update', applied: false, key });
   }
 
-  async setModel(modelId: string): Promise<void> {
+  async setModel(modelId: string): Promise<ModelSwitchEffect> {
     this.modelId = modelId;
     this.emitModels();
-    if (!this.threadId) return;
+    if (!this.threadId) return 'next-turn';
+    const turnId = this.activeCodexTurnId;
     const collaborationMode = collaborationModeParam(modelId, this.readOnly ? false : this.plan);
     try {
       await withTimeout(
@@ -983,11 +985,33 @@ export class CodexAdapter
         timeoutMsg('thread/settings/update', SETTINGS_TIMEOUT_MS),
       );
     } catch (err) {
-      log.debug('engine.codex', 'thread model hot-switch not applied (next turn will carry it)', {
+      log.debug('engine.codex', 'thread model switch not applied (next turn will carry it)', {
         modelId,
         reason: errorMessage(err),
       });
     }
+    if (!turnId) return 'next-turn';
+    try {
+      const res = await withTimeout(
+        this.requireRpc().request<Json>('turn/settings/update', {
+          threadId: this.threadId,
+          turnId,
+          model: modelId,
+        }),
+        SETTINGS_TIMEOUT_MS,
+        timeoutMsg('turn/settings/update', SETTINGS_TIMEOUT_MS),
+      );
+      if (res.status === 'applied' && this.activeCodexTurnId === turnId) return 'hot';
+      if (res.status !== 'applied' && res.status !== 'targetUnavailable') {
+        compatAudit.record('codex', 'protocol-mismatch', 'turn/settings/update', `unexpected status: ${String(res.status)}`);
+      }
+    } catch (err) {
+      log.debug('engine.codex', 'turn model hot-switch not applied (thread defaults and next turn will carry it)', {
+        modelId,
+        reason: errorMessage(err),
+      });
+    }
+    return 'next-turn';
   }
 
   async setMode(mode: PermissionMode): Promise<void> {

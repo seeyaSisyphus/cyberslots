@@ -73,7 +73,7 @@ export interface ProviderSwitchHost {
   runSerializedModelWrite: <T>(sessionId: string, task: () => Promise<T>) => Promise<T>;
   serializeProviderHandover: <T>(sessionId: string, s: LiveSession, task: () => Promise<T>) => Promise<T>;
   onProviderHandoverChange?: (sessionId: string, active: boolean) => void;
-  setModelDirect: (sessionId: string, modelId: string, expectedProviderEpoch?: number) => Promise<void>;
+  setModelDirect: (sessionId: string, modelId: string, expectedProviderEpoch?: number) => Promise<unknown>;
   setEffortDirect?: (sessionId: string, effort: string | null, expectedProviderEpoch?: number) => void;
 }
 

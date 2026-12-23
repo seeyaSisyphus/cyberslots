@@ -192,13 +192,13 @@ describe('codex 公开管线出站载荷', () => {
     expect(driver.finalize().violations).toEqual([]);
   });
 
-  it('setModel 引擎拒绝：错误被吞掉、本地模型不回滚（真实适配器语义）', async () => {
+  it('setModel 引擎拒绝：错误被吞掉、报告 next-turn 且本地模型不回滚（真实适配器语义）', async () => {
     // 真实 CodexAdapter.setModel 在 thread/settings/update 失败时只 log.debug，
     // 不抛错也不回滚本地 modelId（下一回合 turn/start 仍会带 model 兜底）。
     const { driver, fake } = makeHarness({ modelId: 'gpt-5.1-codex', failSettings: true });
     await driver.start();
 
-    await expect(driver.setModel('gpt-5.2-codex')).resolves.toBeUndefined();
+    await expect(driver.setModel('gpt-5.2-codex')).resolves.toBe('next-turn');
 
     const settingsFrames = frames(fake, 'thread/settings/update');
     expect(settingsFrames).toHaveLength(1);

@@ -9,6 +9,7 @@ import { ProviderSwitchConfirmRequiredError } from '../engine/session/sessionPro
 import { isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { hasDispatchSessionLinkItems, sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
 import { canCompactSession } from '@shared/sessionActivity';
+import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import { assertSessionModeMutable, assertSessionWriteControlAllowed } from '../engine/session/sessionAccessGuard';
@@ -346,17 +347,17 @@ export function sessionRename(host: RpcSessionControlHost, params: Record<string
   return toSessionSummary(meta);
 }
 
-export async function sessionSetModel(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<Record<string, never>> {
+export async function sessionSetModel(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ effect?: ModelSwitchEffect }> {
   const sessions = host.deps.sessions;
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
   const modelId = str(params.modelId, 'modelId', 256);
-  await sessions.setModel(meta.id, modelId);
+  const effect = await sessions.setModel(meta.id, modelId);
   // 切模型后思考档值域可能变化：先水合新模型目录再推 runtime，
   // 手机端选择器不会在 models.update 事件帧短暂消失。
   await host.hydrateEngineCatalog(meta);
   host.pushRuntime(meta.id);
-  return {};
+  return effect ? { effect } : {};
 }
 
 export function sessionSetEffort(host: RpcSessionControlHost, params: Record<string, unknown>): SessionRuntimeView {

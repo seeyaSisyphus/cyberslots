@@ -5,16 +5,17 @@
  * 生效时机以 `@shared/modelSwitchEffect` 的 `MODEL_SWITCH_EFFECT` 为唯一真源，
  * 逐引擎分档断言：
  *
- *   · dsh      — `next-turn`（文案口径）：`session/selectModel` 先下发、成功后才翻本地；
+ *   · dsh      — `hot`：`session/selectModel` 先下发、成功后才翻本地；
  *                失败上抛且不广播；model 走会话端点而非 prompt 载荷；
  *   · omp      — `hot`：`set_model` 会话级 RPC，有回执即刷目录/上下文水位；
- *   · opencode — `next-turn`：本地立刻翻，会话级 `POST …/model` 与 `…/agent` 推迟到下一条 prompt；
+ *   · opencode — `hot`：已建会话立即 `POST …/model`，成功后才翻本地，失败上抛；
  *   · kimi     — `hot`：profile 写 model / permission_mode / plan_mode；
  *   · pi       — `hot`：会话级 `set_model`；无权限/plan 面时显式失败（不伪造）；
  *   · antigravity — `hot`：`session/set_model` / `setSessionConfigOption`；失败回滚并广播旧档；
  *   · claude   — `hot`：运行中 `control_request{set_model|set_permission_mode}`；模式被拒回滚；
- *   · codex    — `next-turn`：session settings + 下一条 `turn/start` 携带新模型；
- *                `thread/settings/update` 被拒时保持乐观档（回合 turn/start 兜底）。
+ *   · codex    — 默认 `next-turn`：session settings + 下一条 `turn/start` 携带新模型；
+ *                活跃回合另发 `turn/settings/update`，applied 时当次提升为 hot；
+ *                特性关闭/目标消失/旧版拒绝均回退 next-turn。
  *
  * 模式轴：permission 轴与 plan 轴互不覆写（契约 494：切 auto/yolo 放行在途审批）；
  * 逐引擎按真实失败语义登记（回滚 vs 乐观兜底），不做统一断言。
@@ -226,7 +227,7 @@ describe('dsh 模型热切（公开管线）', () => {
     expect(driver.finalize().violations).toEqual([]);
   });
 
-  it('next-turn（顺序断言）：session/selectModel 先落会话，下一条 session/prompt 不带模型字段', async () => {
+  it('hot（顺序断言）：session/selectModel 先落会话，下一条 session/prompt 不带模型字段', async () => {
     const driver = makeDshDriver();
     await driver.start();
     await driver.setModel('provider-b/model-b');
@@ -311,20 +312,22 @@ describe('omp 模型热切（公开管线）', () => {
 });
 
 describe('opencode 模型热切（公开管线）', () => {
-  it('next-turn：本地立即翻，会话级 POST …/model 推迟到下一条 prompt', async () => {
+  it('hot：已建会话立即 POST …/model，agent 仍推迟到下一条 prompt', async () => {
     const driver = new OpencodeTestDriver({ cwd });
     opencodeDrivers.push(driver);
     vi.stubGlobal('fetch', driver.http.fetch);
     await driver.start();
 
-    expect(MODEL_SWITCH_EFFECT.opencode).toBe('next-turn');
+    expect(MODEL_SWITCH_EFFECT.opencode).toBe('hot');
     await driver.setModel('fake/model-b');
-    // 本地选择器立刻显示新模型……
     expect(eventsOf(driver.events, 'models.update').at(-1)?.current).toBe('fake/model-b');
-    // ……但引擎侧尚未收到会话级选择：next-turn 的公开证据。
-    expect(driver.http.calls.some((call) => call.path.endsWith('/model'))).toBe(false);
+    const immediateModelSync = driver.http.calls.findLast(
+      (call) => call.method === 'POST' && call.path === `/api/session/${OPENCODE_TEST_SESSION_ID}/model`,
+    );
+    expect(immediateModelSync?.body).toEqual({ model: { id: 'model-b', providerID: 'fake' } });
+    expect(driver.http.calls.some((call) => call.path.endsWith('/prompt'))).toBe(false);
 
-    // plan 轴同为 next-turn：agent 选择推迟到下一条 prompt（modes.update 立即回）。
+    // plan 轴仍为 next-turn：agent 选择推迟到下一条 prompt（modes.update 立即回）。
     await driver.setPlanMode(true);
     expect(eventsOf(driver.events, 'modes.update').at(-1)).toMatchObject({ planMode: true });
     expect(driver.http.calls.some((call) => call.path.endsWith('/agent'))).toBe(false);
@@ -334,10 +337,6 @@ describe('opencode 模型热切（公开管线）', () => {
       expect(driver.events.some((event) => event.type === 'turn.started')).toBe(true);
     }, { timeout: 15_000 });
 
-    const modelSync = driver.http.calls.findLast(
-      (call) => call.method === 'POST' && call.path === `/api/session/${OPENCODE_TEST_SESSION_ID}/model`,
-    );
-    expect(modelSync?.body).toEqual({ model: { id: 'model-b', providerID: 'fake' } });
     const agentSync = driver.http.calls.findLast(
       (call) => call.method === 'POST' && call.path === `/api/session/${OPENCODE_TEST_SESSION_ID}/agent`,
     );
@@ -1055,6 +1054,41 @@ describe('codex 模型/模式热切（真实 app-server 子进程）', () => {
     }
   });
 
+  it('hot：活跃回合同时下发 turn/settings/update，线程默认值继续保留', async () => {
+    const rig = makeCodexSwitchRig();
+    try {
+      await rig.driver.start();
+      const prompt = rig.driver.prompt('运行中切换');
+      await vi.waitFor(() => {
+        expect(readCodexInbound(rig.fake.inboundPath).some((frame) => frame.method === 'turn/start')).toBe(true);
+      }, { timeout: 15_000 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      await rig.driver.setModel('gpt-fake-b');
+
+      const frames = readCodexInbound(rig.fake.inboundPath);
+      expect(frames.find((frame) => frame.method === 'thread/settings/update')?.params).toMatchObject({
+        threadId: 'thread-fake-codex',
+        model: 'gpt-fake-b',
+      });
+      expect(frames.find((frame) => frame.method === 'turn/settings/update')?.params).toMatchObject({
+        threadId: 'thread-fake-codex',
+        turnId: 'turn-fake-1',
+        model: 'gpt-fake-b',
+      });
+      expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(0);
+
+      writeFileSync(rig.fake.finishPath, '1', 'utf8');
+      await prompt;
+      await rig.driver.settleChanges();
+      expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(1);
+      expect(rig.driver.finalize().violations).toEqual([]);
+    } finally {
+      await rig.driver.dispose().catch(() => undefined);
+      await rig.driver.settleChanges().catch(() => undefined);
+    }
+  });
+
   it('模式：thread/settings/update 同步 approvalPolicy/sandboxPolicy/collaborationMode，两轴正交', async () => {
     const rig = makeCodexSwitchRig();
     try {
@@ -1133,8 +1167,8 @@ describe('MODEL_SWITCH_EFFECT 8 引擎真源全量锁定', () => {
       pi: 'hot',
       antigravity: 'hot',
       codex: 'next-turn',
-      opencode: 'next-turn',
-      dsh: 'next-turn',
+      opencode: 'hot',
+      dsh: 'hot',
     };
     expect(Object.keys(MODEL_SWITCH_EFFECT).sort()).toEqual([...ENGINE_IDS].sort());
     expect(MODEL_SWITCH_EFFECT).toEqual(expected);

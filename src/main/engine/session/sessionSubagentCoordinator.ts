@@ -10,6 +10,7 @@ import type {
 } from '@shared/types';
 import { ENGINE_LABELS, planModeSupported } from '@shared/types';
 import { isPermissionModeSupported, permissionModesFor } from '@shared/permissionModes';
+import { modelSwitchEffect, type ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import {
   SUBAGENT_CAPABLE_ENGINES,
@@ -425,7 +426,7 @@ export class SessionSubagentCoordinator {
     });
   }
 
-  async setModel(sessionId: string, modelId: string): Promise<void> {
+  async setModel(sessionId: string, modelId: string): Promise<ModelSwitchEffect | undefined> {
     const s = this.host.require(sessionId);
     const entryProviderEpoch = this.providerSwitchEpochOf(sessionId);
     const token = ++this.desiredModelSeq;
@@ -448,6 +449,7 @@ export class SessionSubagentCoordinator {
       const prev = s.meta.modelId;
       let switched = false;
       let stillLatest = false;
+      let adapterEffect: ModelSwitchEffect | void = undefined;
       try {
         if (s.starting) {
           let startErr: unknown;
@@ -469,7 +471,7 @@ export class SessionSubagentCoordinator {
         }
         if (!isCurrentSession() || superseded()) return;
         if (s.adapter) {
-          await s.adapter.setModel(modelId);
+          adapterEffect = await s.adapter.setModel(modelId);
         }
         if (!isCurrentSession() || providerDrifted()) return;
         // adapter 已真实切换后，即使后续请求在 await 期间入队也必须落账；
@@ -522,6 +524,7 @@ export class SessionSubagentCoordinator {
       }
       this.host.persistMetas();
       this.host.syncContextWindowForModel(sessionId, modelId);
+      return adapterEffect ?? modelSwitchEffect(s.meta.engine);
     });
   }
 
