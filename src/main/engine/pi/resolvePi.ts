@@ -6,7 +6,7 @@
  *   · 最低支持版本（1.6.0；`agent_settled` / `prompt.disposition` /
  *     `get_available_thinking_levels` / delta-only `message_update` 等本适配器依赖的
  *     协议面自 1.4.0 定型后未变，1.5.2→1.6.0 的 `rpc-types.d.ts` 逐字节相同）；
- *   · 安装形态与升级目标（npm 全局包 / PATH 裸命令）。
+ *   · 安装形态与升级目标（npm 全局包 / 官方托管安装器 / PATH 裸命令）。
  * 状态机（成功缓存 / 失败 TTL / 入参变化作废 / 同键 in-flight 去重）一律走共享件
  * `../cliVersionProbe`，本文件不写第二份。
  *
@@ -148,31 +148,48 @@ async function assertNodeVersionAsync(node: string, timeoutMs = 5_000): Promise<
 }
 
 /**
- * 从 npm / bun 生成的 Windows shim（`.cmd` / `.bat` / `.ps1`）里解析**真实 JS 入口**。
+ * 从 npm / bun 与官方托管安装器生成的 shim 里解析**真实 JS 入口**。
  *
  * 为什么必须解析而不是交给 shell（契约 408）：`spawn(command, args, {shell:true})` 会把
  * args 拼成一条命令行字符串（Node DEP0190），路径里的空格、system prompt 里的换行与
- * shell 元字符都会被解释 —— 轻则起不来，重则执行注入片段。这里读出 shim 内容里的
- * `cli.js` 路径，改用「系统 node + cli.js + 原始 args 数组」启动，参数边界由
- * `spawn` 的 argv 传递保证（与 shell 无关）。
+ * shell 元字符都会被解释 —— 轻则起不来，重则执行注入片段。这里解析 shim 的
+ * `cli.js` / 官方 `pi-launcher.js`，改用「系统 node + JS 入口 + 原始 args 数组」启动，
+ * 参数边界由 `spawn` 的 argv 传递保证（与 shell 无关）。
  *
- * 识别的形态（npm/pnpm/bun 生成器）：
+ * 识别的形态：
  *   · `"%dp0%\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js" %*`
  *   · `"%~dp0\..\node_modules\...\cli.js"`（pnpm 布局）
  *   · `"$PSScriptRoot/node_modules/.../cli.js"` / `"$basedir/.../cli.js"`（.ps1）
+ *   · 官方托管安装器的 `node pi-launcher.js`（启动器自行解析 current-version，更新后路径不变）。
  * 返回绝对路径（存在才返回）；解析不出返回 undefined（调用方给可行动错误，**不回落 shell**）。
  */
 export function parsePiShimEntry(shimPath: string, opts: CliResolveOptions = {}): string | undefined {
   const target = unwrapPackageShim(shimPath, opts);
-  return target && isJsEntry(target) ? target : undefined;
+  if (target) return isJsEntry(target) ? target : undefined;
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' || isWindowsPath(shimPath) ? win32 : pathOps(shimPath);
+  return findSiblingCliJs(ops.dirname(shimPath), platform, opts.fileSystem);
 }
 
-/** shim 同目录/上级的 npm 包布局兜底（shim 内容被改写/压缩时仍能找到入口）。 */
+/** 官方托管安装器的稳定入口；它通过 install/current-version 选择当前 release。 */
+function findManagedLauncher(
+  dir: string,
+  platform: NodeJS.Platform,
+  fileSystem?: CliResolveFileSystem,
+): string | undefined {
+  const ops = platform === 'win32' || isWindowsPath(dir) ? win32 : pathOps(dir);
+  const launcher = ops.join(dir, 'pi-launcher.js');
+  return isRegularFile(launcher, fileSystem) ? launcher : undefined;
+}
+
+/** shim 同目录/上级的官方启动器或 npm 包布局兜底。 */
 function findSiblingCliJs(
   dir: string,
   platform: NodeJS.Platform,
   fileSystem?: CliResolveFileSystem,
 ): string | undefined {
+  const managed = findManagedLauncher(dir, platform, fileSystem);
+  if (managed) return managed;
   const ops = platform === 'win32' || isWindowsPath(dir) ? win32 : pathOps(dir);
   const pkgSegments = PI_NPM_PACKAGE.split('/');
   const candidates = [
@@ -220,7 +237,8 @@ async function nodeSpecAsync(jsPath: string, entry: string, timeoutMs?: number):
 /** 把一个候选入口解析成**不经 shell**的启动形态。
  *
  *  · `.js/.mjs/.cjs`（含 POSIX 符号链接的真实目标）→ 系统 node + 该文件；
- *  · `.cmd/.bat/.ps1` → 解析 shim 里的 cli.js（或同目录 npm 布局）→ node + cli.js；
+ *  · `.cmd/.bat/.ps1` → 解析 shim 里的 cli.js / 官方 pi-launcher.js（或同目录布局）；
+ *  · Windows 官方安装器的无扩展名 `pi` → 同目录 pi-launcher.js；
  *  · 原生可执行（`.exe` / 无扩展名的二进制）→ 直接执行（argv 原样传递）。
  *  解析不出返回 undefined（调用方报可行动错误，**绝不回落 `shell:true`**）。 */
 export function resolvePiEntry(
@@ -228,10 +246,21 @@ export function resolvePiEntry(
   timeoutMs?: number,
   opts: CliResolveOptions = {},
 ): ResolvedEntry | undefined {
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' || isWindowsPath(entryPath) ? win32 : pathOps(entryPath);
+  const base = ops.basename(entryPath).toLowerCase();
+  // 官方 shim 会选择 Node 并处理退出码，通用纯透传解析会有意拒绝；稳定 launcher 才是入口。
+  if (base === 'pi' || base === 'pi-launcher.js' || /^pi\.(?:cmd|bat|ps1)$/.test(base)) {
+    const launcher = findManagedLauncher(ops.dirname(entryPath), platform, opts.fileSystem);
+    if (launcher) {
+      const spec = nodeSpec(launcher, entryPath, timeoutMs);
+      return { ...spec, installType: 'native' };
+    }
+  }
   const resolved = resolveCliEntry(entryPath, [], {
     ...opts,
     unwrappedShimPolicy: 'reject',
-    fallbackJsLookup: (dir) => findSiblingCliJs(dir, opts.platform ?? process.platform, opts.fileSystem),
+    fallbackJsLookup: (dir) => findSiblingCliJs(dir, platform, opts.fileSystem),
     buildJsSpec: (jsPath, args) => {
       const spec = nodeSpec(jsPath, entryPath, timeoutMs);
       return { command: spec.command, args: [...spec.args, ...args], label: spec.label };
@@ -242,7 +271,7 @@ export function resolvePiEntry(
     command: resolved.command,
     args: resolved.args,
     label: resolved.label,
-    installType: isJsEntry(resolved.realPath) ? 'npm' : 'native',
+    installType: /[\\/]pi-launcher\.js$/i.test(resolved.realPath) ? 'native' : isJsEntry(resolved.realPath) ? 'npm' : 'native',
     entry: entryPath,
   };
 }
@@ -252,18 +281,32 @@ async function resolvePiEntryAsync(
   timeoutMs?: number,
   opts: CliResolveOptions = {},
 ): Promise<ResolvedEntry | undefined> {
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' || isWindowsPath(entryPath) ? win32 : pathOps(entryPath);
+  const base = ops.basename(entryPath).toLowerCase();
+  // 官方 shim 会选择 Node 并处理退出码，通用纯透传解析会有意拒绝；稳定 launcher 才是入口。
+  if (base === 'pi' || base === 'pi-launcher.js' || /^pi\.(?:cmd|bat|ps1)$/.test(base)) {
+    const launcher = findManagedLauncher(ops.dirname(entryPath), platform, opts.fileSystem);
+    if (launcher) {
+      const spec = await nodeSpecAsync(launcher, entryPath, timeoutMs);
+      return { ...spec, installType: 'native' };
+    }
+  }
   let jsPath: string | undefined;
   const resolved = resolveCliEntry(entryPath, [], {
     ...opts,
     unwrappedShimPolicy: 'reject',
-    fallbackJsLookup: (dir) => findSiblingCliJs(dir, opts.platform ?? process.platform, opts.fileSystem),
+    fallbackJsLookup: (dir) => findSiblingCliJs(dir, platform, opts.fileSystem),
     buildJsSpec: (script, args) => {
       jsPath = script;
       return { command: process.execPath, args: [script, ...args], label: `node ${script}` };
     },
   });
   if (!resolved) return undefined;
-  if (jsPath) return nodeSpecAsync(jsPath, entryPath, timeoutMs);
+  if (jsPath) {
+    const spec = await nodeSpecAsync(jsPath, entryPath, timeoutMs);
+    return { ...spec, installType: /[\\/]pi-launcher\.js$/i.test(jsPath) ? 'native' : 'npm' };
+  }
   return {
     command: resolved.command,
     args: resolved.args,
@@ -284,9 +327,9 @@ export function findPiOnPath(
 /** 定位 Pi CLI 并产出 spawn spec（不 spawn、**永不 shell**）。
  *
  *  顺序：显式设置路径 → npm 全局包（**取最高版本**，跨多根）→ PATH 入口。
- *  每条路径都先解析成「node + cli.js」或原生二进制；解析不出就抛可行动错误
+ *  每条路径都先解析成「node + cli.js / pi-launcher.js」或原生二进制；解析不出就抛可行动错误
  *  （指向 cli.js / 重装），**绝不**用 `shell:true` 兜底（契约 408：参数边界）。
- *  刻意**不**读 `~/.pi` 的任何文件：本程序只经官方 CLI 面与 Pi 交互。 */
+ *  官方安装器的 current-version 由启动器自己读取；本程序不直接读写用户的 `~/.pi` 配置。 */
 export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: PiResolveOptions): PiSpawnSpec {
   const explicit = explicitPath ? stripSurroundingQuotes(explicitPath) : undefined;
   if (explicit) {
@@ -299,8 +342,8 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: 
     if (!spec) {
       throw new Error(
         L(
-          `无法解析 Pi 启动入口：${explicit}（.cmd/.ps1 shim 里找不到 cli.js）。请把路径指向 dist/bundle/cli.js 或原生 pi 可执行文件。`,
-          `Cannot resolve the Pi launch entry: ${explicit} (no cli.js in the .cmd/.ps1 shim). Point it at dist/bundle/cli.js or the native pi executable.`,
+          `无法解析 Pi 启动入口：${explicit}（.cmd/.ps1 shim 里找不到 cli.js 或 pi-launcher.js）。请把路径指向 dist/bundle/cli.js、官方安装器 shim 或原生 pi 可执行文件。`,
+          `Cannot resolve the Pi launch entry: ${explicit} (no cli.js or pi-launcher.js in the .cmd/.ps1 shim). Point it at dist/bundle/cli.js, the official installer shim, or the native pi executable.`,
         ),
       );
     }
@@ -348,8 +391,8 @@ export async function resolvePiCliAsync(extraArgs: string[], explicitPath?: stri
     if (!spec) {
       throw new Error(
         L(
-          `无法解析 Pi 启动入口：${explicit}（.cmd/.ps1 shim 里找不到 cli.js）。请把路径指向 dist/bundle/cli.js 或原生 pi 可执行文件。`,
-          `Cannot resolve the Pi launch entry: ${explicit} (no cli.js in the .cmd/.ps1 shim). Point it at dist/bundle/cli.js or the native pi executable.`,
+          `无法解析 Pi 启动入口：${explicit}（.cmd/.ps1 shim 里找不到 cli.js 或 pi-launcher.js）。请把路径指向 dist/bundle/cli.js、官方安装器 shim 或原生 pi 可执行文件。`,
+          `Cannot resolve the Pi launch entry: ${explicit} (no cli.js or pi-launcher.js in the .cmd/.ps1 shim). Point it at dist/bundle/cli.js, the official installer shim, or the native pi executable.`,
         ),
       );
     }
