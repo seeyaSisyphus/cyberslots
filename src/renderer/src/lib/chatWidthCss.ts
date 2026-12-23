@@ -5,9 +5,10 @@
  *   决定是否启用同色轻雾化遮罩（方案 A），确保默认 `768px` 下零像素变化。
  */
 import { CHAT_CONTENT_WIDTH_DEFAULT, clampChatContentWidth } from '@shared/chatWidth';
+import { CHAT_CONTENT_WIDTH_KEY } from '@shared/uiPreferences';
 
 export const CHAT_COL_MAX_W_CSS_VAR = '--chat-col-max-w';
-export const CHAT_CONTENT_WIDTH_SESSION_KEY = 'cs.chatContentWidth';
+export const CHAT_CONTENT_WIDTH_SESSION_KEY = CHAT_CONTENT_WIDTH_KEY;
 
 export function applyChatContentWidthCss(widthPx: number | undefined): number {
   const next = clampChatContentWidth(widthPx);

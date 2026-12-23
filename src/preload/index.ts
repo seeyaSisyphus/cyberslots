@@ -17,6 +17,7 @@ import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
 import type { PromptChangedNotice, PromptImportMode, PromptSaveInput } from '@shared/prompts';
 import type { SessionLinkUiStateSnapshot } from '@shared/sessionLink';
+import { CHAT_CONTENT_WIDTH_KEY } from '@shared/uiPreferences';
 
 // 首帧主题、缩放与平台标识注入：必须在页面脚本执行前同步设置 <html data-mode> /
 // <html data-platform> / `--cs-zoom`，否则深色/白色主题闪烁且 macOS 无法在首帧按正确缩放预留红绿灯安全区。
@@ -39,7 +40,7 @@ const clampInitChatWidth = (raw: number): number => {
 const reloadChatWidthRaw = (() => {
   if (navEntry?.type !== 'reload') return undefined;
   try {
-    const saved = globalThis.sessionStorage?.getItem('cs.chatContentWidth');
+    const saved = globalThis.sessionStorage?.getItem(CHAT_CONTENT_WIDTH_KEY);
     if (saved === null || saved === undefined || saved.trim() === '') return undefined;
     const n = Number(saved);
     return Number.isFinite(n) ? n : undefined;

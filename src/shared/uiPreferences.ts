@@ -27,6 +27,8 @@ export const COLLAPSED_PROJECTS_KEY = 'cs.collapsedProjects';
 export const WS_COLLAPSED_KEY = 'cs.wsCollapsed';
 export const PROJ_COLLAPSED_KEY = 'cs.projCollapsed';
 export const SIDEBAR_HIDE_EMPTY_GROUPS_KEY = 'cs.sidebar.hideEmptyGroups';
+/** 对话正文宽度的 sessionStorage 首帧恢复键；不进入 localStorage 偏好表。 */
+export const CHAT_CONTENT_WIDTH_KEY = 'cs.chatContentWidth';
 
 /* ────────────────────────────── 移动设备级 key（编码不变） ────────────────────────────── */
 
