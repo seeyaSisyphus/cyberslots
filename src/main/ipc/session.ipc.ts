@@ -15,6 +15,8 @@ import { trustService } from '../trust/trustService';
 import { MAX_MARK_READ_BATCH } from '../app/sessionDispatch';
 import { projectMetaForBroadcast } from '../engine/session/sessionTypes';
 import { handleIpc as handle } from '../util/ipcHandle';
+import { AppCodedError } from '../app/appResult';
+import { L } from '../i18n';
 import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
 import type { IpcRegisterContext } from './types';
 
@@ -150,6 +152,16 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionFork, async (_e, sessionId: string, opts?: { sidechat?: boolean }) =>
     projectMetaForBroadcast(await apps.sessionDispatch.forkSession(sessionId, opts)),
   );
+  // Sidechat 转正独立通道（参数白名单仅 sidechatId 与可选 opId，严禁向 sessionFork 塞提权标志，契约 705）。
+  handle(IPC.sessionPromoteSidechat, async (_e, sidechatId: string, opId?: string) => {
+    if (typeof sidechatId !== 'string' || !sidechatId.trim() || sidechatId !== sidechatId.trim()) {
+      throw new AppCodedError('invalid-params', L('会话 ID 无效', 'Invalid session ID'));
+    }
+    if (opId !== undefined && (typeof opId !== 'string' || !opId.trim() || opId.length > 64)) {
+      throw new AppCodedError('invalid-params', L('操作 ID 无效或超过 64 字符', 'Invalid or too-long operation ID'));
+    }
+    return projectMetaForBroadcast(await apps.sessionDispatch.promoteSidechat(sidechatId, opId));
+  });
   // 切引擎预检：纯测量（不建会话/不建 worktree），双端据此决定是否弹决策框。
   handle(IPC.sessionEngineSwitchPlan, (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) =>
     sessions.planEngineSwitch(sessionId, engine, opts),

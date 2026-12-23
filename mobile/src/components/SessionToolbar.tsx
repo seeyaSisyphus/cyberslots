@@ -246,19 +246,25 @@ export function ContextRing({
   sessionId,
   runtime,
   busy = false,
+  disabled = false,
 }: {
   sessionId: string;
   runtime: SessionRuntimeView | undefined;
   /** 当前回合/投递在途：与桌面 ContextRing 同口径，busy 时不提供压缩按钮。 */
   busy?: boolean;
+  /** 显式禁用触发器并收起卡片（如 Sidechat 转正在途）。 */
+  disabled?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const compactSession = useRemoteStore((s) => s.compactSession);
   const [open, setOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
   const usage = runtime?.usage;
-  const card = useEnterLeave(open, 160);
-  useBackIntercept(open, () => setOpen(false), { modal: 'context-ring' });
+  const card = useEnterLeave(open && !disabled, 160);
+  useBackIntercept(open && !disabled, () => setOpen(false), { modal: 'context-ring' });
   if (!usage || usage.size <= 0) return null;
   const supportsCompact = runtime?.capabilities?.compact !== false;
   const pct = Math.min(1, usage.used / usage.size);
@@ -268,7 +274,7 @@ export function ContextRing({
   const barColor = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--accent)';
 
   const startCompact = (): void => {
-    if (compacting) return;
+    if (compacting || disabled) return;
     haptics.impact('light');
     setCompacting(true);
     // 成功后才收卡；失败保留卡面便于用户重试（store 内已 toast 原因）。
@@ -280,7 +286,17 @@ export function ContextRing({
 
   return (
     <div className="relative shrink-0 self-center">
-      <button onClick={() => setOpen(!open)} aria-label={t('contextUsage')} aria-busy={compacting} className="flex h-7 w-7 items-center justify-center">
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => {
+          if (disabled) return;
+          setOpen(!open);
+        }}
+        aria-label={t('contextUsage')}
+        aria-busy={compacting}
+        className="flex h-7 w-7 items-center justify-center disabled:pointer-events-none disabled:opacity-45"
+      >
         <svg width="17" height="17" viewBox="0 0 17 17">
           <circle cx="8.5" cy="8.5" r={R} fill="none" stroke="var(--line)" strokeWidth="2" />
           <circle
@@ -366,6 +382,7 @@ export function ModelEffortPicker({
   engine,
   onToast,
   busy,
+  disabled = false,
   hideEffort = false,
   hideModelProvider = false,
 }: {
@@ -376,6 +393,8 @@ export function ModelEffortPicker({
   /** 本会话是否真正在执行/等审批（可选覆盖：sidechat 分支不在会话列表里，
    *  由调用方传层内 running）。缺省按会话列表状态取，与桌面 effectBusy 同口径。 */
   busy?: boolean;
+  /** 显式禁用触发器与全部选择回调（如 Sidechat 转正在途）。 */
+  disabled?: boolean;
   /** 宽度退避：底栏胶囊不再显示思考深度后缀；抽屉内仍可调（能力不丢）。 */
   hideEffort?: boolean;
   /** 宽度退避：底栏胶囊不再显示 provider 前缀；抽屉内仪表盘仍完整显示。 */
@@ -403,6 +422,9 @@ export function ModelEffortPicker({
   const applyStatus = useRemoteStore((s) => (engine ? s.subagentApply[engine] : undefined));
   const applyNotice = hasSubagentApplyNotice(applyStatus);
   const [sheetOpen, setSheetOpen] = useState(false);
+  useEffect(() => {
+    if (disabled) setSheetOpen(false);
+  }, [disabled]);
   const [view, setView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [query, setQuery] = useState('');
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
@@ -424,8 +446,9 @@ export function ModelEffortPicker({
   useEffect(() => {
     if (pickerRequest === undefined || pickerRequest === consumedPickerRequest.current) return;
     consumedPickerRequest.current = pickerRequest;
+    if (disabled) return;
     setSheetOpen(true);
-  }, [pickerRequest]);
+  }, [pickerRequest, disabled]);
 
   useEffect(() => {
     setBrowsingProviderId(currentProviderId);
@@ -488,7 +511,7 @@ export function ModelEffortPicker({
   }, [hasRuntimeLabels, hostId, engine, slotKey, runtimeLabels]);
 
   useBackIntercept(
-    sheetOpen,
+    sheetOpen && !disabled,
     () => {
       if (view !== 'dashboard') setView('dashboard');
       else setSheetOpen(false);
@@ -646,6 +669,7 @@ export function ModelEffortPicker({
   };
 
   const handleSelectEffort = (i: number): void => {
+    if (disabled) return;
     const value = effortAvailable[Math.max(0, Math.min(effortAvailable.length - 1, i))]!;
     void changeMobileEffort({
       sessionId,
@@ -662,6 +686,7 @@ export function ModelEffortPicker({
     providerId: string,
     modelId: string,
   ): Promise<void> => {
+    if (disabled) return;
     setProviderSwitching(true);
     try {
       const outcome = await switchMobileSessionProvider({
@@ -681,6 +706,7 @@ export function ModelEffortPicker({
   };
 
   const handlePickModel = (id: string): void => {
+    if (disabled) return;
     const cleanId = id.trim();
     if (!cleanId) return;
     haptics.impact('light');
@@ -701,6 +727,7 @@ export function ModelEffortPicker({
   };
 
   const handlePickSubagent = (slug: string, model: string): void => {
+    if (disabled) return;
     haptics.impact('light');
     void changeMobileSubagentModel({ sessionId, slug, model, onToast });
   };
@@ -712,12 +739,15 @@ export function ModelEffortPicker({
     <>
       {/* 单一幽灵触发胶囊 (Ghost Capsule Pill)，无右侧箭头，单行防折行 */}
       <button
+        type="button"
+        disabled={disabled}
         onClick={() => {
+          if (disabled) return;
           haptics.impact('light');
           setSheetOpen(true);
         }}
         aria-label={`${t('model')}: ${showProviderInBar ? activeShortParts.combined : activeShortParts.model}`}
-        className={`flex h-7 min-w-0 shrink items-center gap-2 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${
+        className={`flex h-7 min-w-0 shrink items-center gap-2 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover disabled:pointer-events-none disabled:opacity-45 ${
           showProviderInBar ? 'max-w-[min(280px,68vw)]' : 'max-w-[50vw]'
         }`}
       >
@@ -734,7 +764,7 @@ export function ModelEffortPicker({
 
       {/* 贴底复合算力抽屉 (Sheet Dock，禁用下拉关闭，防手势误触) */}
       <Sheet
-        open={sheetOpen}
+        open={sheetOpen && !disabled}
         onClose={() => setSheetOpen(false)}
         dock
         portal
@@ -773,6 +803,7 @@ export function ModelEffortPicker({
                 <div
                   data-model-dashboard-row=""
                   onClick={() => {
+                    if (disabled) return;
                     haptics.impact('light');
                     setView('models');
                   }}
@@ -822,11 +853,12 @@ export function ModelEffortPicker({
                       {previewEffortName}
                     </span>
                   </div>
-                  <div className="py-1">
+                  <div className={disabled ? 'pointer-events-none py-1 opacity-50' : 'py-1'}>
                     <EffortSlider
                       index={effortIndex}
                       count={effortAvailable.length}
                       followDefault={followDefaultEffort}
+                      disabled={disabled}
                       valueText={previewEffortName}
                       onSelect={handleSelectEffort}
                       onPreviewChange={setPreviewIdx}
@@ -860,6 +892,7 @@ export function ModelEffortPicker({
               {hasSubagents && (
                 <div
                   onClick={() => {
+                    if (disabled) return;
                     haptics.impact('light');
                     setView('subagents');
                   }}
@@ -888,8 +921,13 @@ export function ModelEffortPicker({
               {/* 返回与搜索行 */}
               <div className="mb-2 flex items-center justify-between gap-2 px-2">
                 <button
-                  onClick={() => setView('dashboard')}
-                  className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75"
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    if (disabled) return;
+                    setView('dashboard');
+                  }}
+                  className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75 disabled:opacity-45"
                 >
                   <ChevronLeft size={16} />
                   <span>{t('back')}</span>
@@ -900,21 +938,31 @@ export function ModelEffortPicker({
                     <input
                       type="text"
                       value={query}
-                      onChange={(e) => setQuery(e.target.value)}
+                      disabled={disabled}
+                      onChange={(e) => {
+                        if (disabled) return;
+                        setQuery(e.target.value);
+                      }}
                       onKeyDown={(e) => {
+                        if (disabled) return;
                         if (e.key === 'Enter' && canUseCustomModel) {
                           e.preventDefault();
                           handlePickModel(trimmedQuery);
                         }
                       }}
                       placeholder={hasCodexMultiProvider ? t('codexProviderCustomModelPlaceholder') : t('modelSearchPlaceholder')}
-                      className="h-8 w-full rounded-full border border-line/60 bg-bg-panel pl-8 pr-3 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60"
+                      className="h-8 w-full rounded-full border border-line/60 bg-bg-panel pl-8 pr-3 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60 disabled:opacity-50"
                     />
                     <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
                     {query && (
                       <button
-                        onClick={() => setQuery('')}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint active:text-ink"
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          if (disabled) return;
+                          setQuery('');
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint active:text-ink disabled:opacity-45"
                       >
                         <X size={12} />
                       </button>
@@ -947,7 +995,7 @@ export function ModelEffortPicker({
                           aria-selected={active}
                           aria-current={isCurrent ? 'true' : undefined}
                           data-codex-provider-tab={p.id}
-                          disabled={providerSwitching}
+                          disabled={disabled || providerSwitching}
                           onClick={() => {
                             haptics.impact('light');
                             if (p.id !== effectiveBrowsingProviderId) {
@@ -1013,8 +1061,9 @@ export function ModelEffortPicker({
               {canUseCustomModel && (
                 <button
                   type="button"
+                  disabled={disabled}
                   onClick={() => handlePickModel(trimmedQuery)}
-                  className="mx-2 mb-1.5 flex items-center justify-between rounded-xl bg-accent/10 px-3 py-2 text-left text-[12px] font-medium text-accent active:bg-accent/15"
+                  className="mx-2 mb-1.5 flex items-center justify-between rounded-xl bg-accent/10 px-3 py-2 text-left text-[12px] font-medium text-accent active:bg-accent/15 disabled:pointer-events-none disabled:opacity-45"
                 >
                   <span className="min-w-0 truncate">
                     {t('codexProviderCustomModelUse', { model: trimmedQuery })}
@@ -1026,7 +1075,7 @@ export function ModelEffortPicker({
               ) : (
                 <ModelList
                   items={
-                    browsingBlocked || (!browsingDifferentProvider && modelLoading.disableChoices)
+                    disabled || browsingBlocked || (!browsingDifferentProvider && modelLoading.disableChoices)
                       ? filteredModels.map((item) => ({ ...item, disabled: true }))
                       : filteredModels
                   }
@@ -1050,8 +1099,13 @@ export function ModelEffortPicker({
               {/* 二级导航头（与模型视图同构：返回 + 标题） */}
               <div className="mb-2 flex items-center gap-2 px-2">
                 <button
-                  onClick={() => setView('dashboard')}
-                  className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75"
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    if (disabled) return;
+                    setView('dashboard');
+                  }}
+                  className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75 disabled:opacity-45"
                 >
                   <ChevronLeft size={16} />
                   <span>{t('back')}</span>
@@ -1090,13 +1144,14 @@ export function ModelEffortPicker({
               ) : (
                 <div className="divide-y divide-line/40">
                   {subagentRows.map((r) => (
-                    <div key={r.slug} className="px-2.5 py-2">
+                    <div key={r.slug} className={disabled ? 'pointer-events-none px-2.5 py-2 opacity-50' : 'px-2.5 py-2'}>
                       <div className="mb-1 text-[12.5px] text-ink">{r.displayName}</div>
                       <MobileSelect
                         title={r.displayName}
                         value={r.model ?? 'inherit'}
                         options={subagentOptionsFor(r)}
                         onChange={(m) => handlePickSubagent(r.slug, m)}
+                        disabled={disabled}
                         variant="ghost"
                         className="w-full"
                         listStyle="model"
@@ -1116,11 +1171,14 @@ export function ModelEffortPicker({
               )}
               {(subagentsGlobal || subagentsUnified) && engine && (
                 <button
+                  type="button"
+                  disabled={disabled}
                   onClick={() => {
+                    if (disabled) return;
                     haptics.impact('light');
                     location.hash = `#settings?engine=${encodeURIComponent(engine)}`;
                   }}
-                  className="mx-3 mt-2 self-start rounded-full bg-bg-active px-3 py-1.5 text-[11.5px] font-medium text-accent active:scale-95"
+                  className="mx-3 mt-2 self-start rounded-full bg-bg-active px-3 py-1.5 text-[11.5px] font-medium text-accent active:scale-95 disabled:pointer-events-none disabled:opacity-45"
                 >
                   {t('subagentGoEngineSettings')}
                 </button>

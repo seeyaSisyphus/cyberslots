@@ -47,7 +47,9 @@ describe('session.ipc contextSeed stripping', () => {
     handlers.clear();
     const seeded = makeMetaWithSeed('s1');
     const forked = makeMetaWithSeed('s2');
+    const promoted = makeMetaWithSeed('s2-promoted');
     const switched = makeMetaWithSeed('s3');
+    const promoteSidechat = vi.fn(async () => promoted);
     const ctx = {
       sessions: {
         list: () => [seeded],
@@ -57,6 +59,7 @@ describe('session.ipc contextSeed stripping', () => {
       apps: {
         sessionDispatch: {
           forkSession: async () => forked,
+          promoteSidechat,
           forkToEngine: async () => switched,
         },
         sessionLifecycle: {},
@@ -72,6 +75,16 @@ describe('session.ipc contextSeed stripping', () => {
 
     const forkRes = (await handlers.get(IPC.sessionFork)!({}, 's1')) as SessionMeta;
     expect(forkRes.contextSeed).toBeUndefined();
+
+    const promoteRes = (await handlers.get(IPC.sessionPromoteSidechat)!({}, 's1', 'op-1')) as SessionMeta;
+    expect(promoteRes.contextSeed).toBeUndefined();
+    expect(promoteSidechat).toHaveBeenCalledWith('s1', 'op-1');
+    await expect(handlers.get(IPC.sessionPromoteSidechat)!({}, '', 'op-1')).rejects.toMatchObject({ code: 'invalid-params' });
+    await expect(handlers.get(IPC.sessionPromoteSidechat)!({}, '  s1  ', 'op-1')).rejects.toMatchObject({ code: 'invalid-params' });
+    await expect(handlers.get(IPC.sessionPromoteSidechat)!({}, 's1', '   ')).rejects.toMatchObject({ code: 'invalid-params' });
+    await expect(handlers.get(IPC.sessionPromoteSidechat)!({}, 's1', '  ' + 'x'.repeat(64) + '  ')).rejects.toMatchObject({ code: 'invalid-params' });
+    await expect(handlers.get(IPC.sessionPromoteSidechat)!({}, 's1', 'x'.repeat(65))).rejects.toMatchObject({ code: 'invalid-params' });
+    await expect(handlers.get(IPC.sessionPromoteSidechat)!({}, 's1', 123)).rejects.toMatchObject({ code: 'invalid-params' });
 
     const forkEngineRes = (await handlers.get(IPC.sessionForkEngine)!({}, 's1', 'codex')) as SessionMeta;
     expect(forkEngineRes.contextSeed).toBeUndefined();

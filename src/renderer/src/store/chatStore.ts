@@ -255,6 +255,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   turnRetry: {},
   cancelling: {},
   undoing: {},
+  promotingSidechats: {},
   composerDrafts: {},
   draftXAgent: {},
   composerAppends: {},

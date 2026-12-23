@@ -24,17 +24,51 @@ import { Tip } from '../Tip';
 import { CodexProviderSwitcher } from './CodexProviderSwitcher';
 import { EffortSlider } from './ComposerBars';
 
+/** 计算 ModelPicker 触发胶囊的展示元信息并统一收敛 disabled 点击切换守卫（从 Composer 抽离守 arch-budget-guard）。 */
+export function resolveModelPickerTriggerState(input: {
+  disabled: boolean;
+  open: boolean;
+  pillShouldShowProvider: boolean;
+  hideModelProvider: boolean;
+  activeShortParts: ModelDisplayParts;
+  activeEndpointHost?: string;
+  activeEndpointBaseUrl?: string;
+  maybeRefreshEngineConfigs: () => Promise<unknown> | void;
+  setOpen: (next: boolean) => void;
+}): {
+  showProviderInPill: boolean;
+  providerHiddenByWidth: boolean;
+  pillTipContent: ReactNode;
+  toggle: () => void;
+} {
+  const showProviderInPill = input.pillShouldShowProvider && !input.hideModelProvider;
+  const providerHiddenByWidth = input.pillShouldShowProvider && input.hideModelProvider;
+  const pillTipLabel = input.pillShouldShowProvider ? input.activeShortParts.combined : input.activeShortParts.model;
+  return {
+    showProviderInPill,
+    providerHiddenByWidth,
+    pillTipContent: renderModelPillTip(pillTipLabel, input.activeEndpointHost, input.activeEndpointBaseUrl),
+    toggle: () => {
+      if (input.disabled) return;
+      if (!input.open) void input.maybeRefreshEngineConfigs();
+      input.setOpen(!input.open);
+    },
+  };
+}
+
 export function ModelPickerLoadingTrigger({
   btnRef,
   onClick,
   menu,
+  disabled = false,
 }: {
   btnRef: RefObject<HTMLButtonElement>;
   onClick: () => void;
   menu?: ReactNode;
+  disabled?: boolean;
 }): JSX.Element {
   const t = useT();
-  const expanded = Boolean(menu);
+  const expanded = !disabled && Boolean(menu);
   return (
     <div className="relative flex min-w-0 shrink-0">
       <Tip content={t('ocModelLoading')}>
@@ -46,8 +80,9 @@ export function ModelPickerLoadingTrigger({
           aria-expanded={expanded}
           aria-busy="true"
           aria-label={t('ocModelLoading')}
+          disabled={disabled}
           onClick={onClick}
-          className="flex h-8 cursor-pointer items-center rounded-full px-2.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          className="flex h-8 cursor-pointer items-center rounded-full px-2.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45"
         >
           <span className="shrink-0" aria-hidden="true">
             <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
@@ -59,7 +94,7 @@ export function ModelPickerLoadingTrigger({
           {t('ocModelLoading')}
         </span>
       )}
-      {menu}
+      {!disabled && menu}
     </div>
   );
 }

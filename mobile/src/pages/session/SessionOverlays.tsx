@@ -153,6 +153,7 @@ export interface SessionOverlaysProps {
   sidechatOpening: boolean;
   onRetrySidechat: () => void;
   onCloseSidechat: () => void;
+  onSidechatPromoted: (newSessionId: string) => void;
   showToast: (msg: string, opts?: { duration?: number }) => void;
   undoTarget: { msgId: string; text: string } | null;
   setUndoTarget: (v: { msgId: string; text: string } | null) => void;
@@ -295,6 +296,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     sidechatOpening,
     onRetrySidechat,
     onCloseSidechat,
+    onSidechatPromoted,
     showToast,
     undoTarget,
     setUndoTarget,
@@ -658,6 +660,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
           opening={sidechatOpening}
           onRetry={onRetrySidechat}
           onClose={onCloseSidechat}
+          onPromoted={onSidechatPromoted}
           onToast={showToast}
         />
       )}

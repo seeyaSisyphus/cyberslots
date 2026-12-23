@@ -16,6 +16,7 @@ let nextWorktreeDeleteRequestId = 0;
 
 import { translate, type MsgKey } from '../i18n';
 import { rlog } from '../log/logger';
+import { clearPromoteSidechatOpId } from './chatStoreSessionActions';
 import {
   CHANGES_DISMISS_KEY,
   PLAN_DISMISS_KEY,
@@ -441,6 +442,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       const snapshotBefore = { terminals: get().terminals, draftAttachments: get().draftAttachments };
       useRaceStore.getState().setRaceView(id, undefined);
       clearXAgentAskReturn(id);
+      clearPromoteSidechatOpId(id);
       useSessionLinkStore.getState().pruneTargetDraftLinks(id);
       set((s) => {
         const nextSessions = s.sessions.filter((m) => m.id !== id);

@@ -524,6 +524,11 @@ export interface MobileOnlyTranslations {
   sidechatEphemeral: string;
   sidechatDelete: string;
   sidechatDeleteConfirm: string;
+  sidechatPromote: string;
+  sidechatPromoteEmptyTip: string;
+  sidechatPromoteBusyTip: string;
+  sidechatPromoted: string;
+  sidechatPromoteFailed: string;
   sidechatOpenFailed: string;
   sidechatOpening: string;
   sidechatDeleted: string;

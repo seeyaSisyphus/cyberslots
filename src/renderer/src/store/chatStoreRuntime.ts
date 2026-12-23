@@ -677,8 +677,16 @@ export function applyEnvelopeBatch(set: ChatSetFn, get: ChatGetFn, envelopes: re
   applyDesktopEnvelopeBatch(set, get, PROJECTOR_HOST, envelopes);
 }
 
+export const promoteSidechatOpIds = new Map<string, { opId: string; fingerprint: string }>();
+
+/** 清理已删除/关闭 sidechat 的转正幂等键，避免模块级映射无限累积。 */
+export function clearPromoteSidechatOpId(sidechatId: string): void {
+  promoteSidechatOpIds.delete(sidechatId);
+}
+
 /** 清理已删除会话在模块级 Map/Set/Timer 中持有的瞬态状态，防止句柄泄漏。 */
 export function cleanupSessionRuntime(sessionId: string): void {
+  clearPromoteSidechatOpId(sessionId);
   forgetDesktopSessionEnvelopeState(sessionId);
   forgetPromptDispatchTrack(sessionId);
   historyTouchedAt.delete(sessionId);

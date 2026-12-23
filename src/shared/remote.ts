@@ -2581,6 +2581,9 @@ export interface ForkChatResult<TSession = RemoteSessionSummaryWire> {
   session: TSession;
 }
 
+/** sidechat.promote 响应：将只读 Sidechat 转正为挂在原父会话下的正式分支（保留原 Sidechat）。 */
+export type SidechatPromoteResult<TSession = RemoteSessionSummaryWire> = ForkChatResult<TSession>;
+
 /** session.forkToEngine 响应：返回新会话投影与是否原地换引擎。 */
 export interface SessionForkResult<TSession = RemoteSessionSummaryWire> {
   newSessionId: string;

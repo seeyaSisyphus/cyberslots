@@ -203,3 +203,16 @@ export function assertNotProviderHandovering(
     throw new Error(L('会话正在切换 Provider，请稍候再试', 'Session is switching provider — please wait'));
   }
 }
+
+/** Sidechat 转正专用源校验：只放行 sidechat === true，绝不放宽通用 forkSession 闸口（契约 705）。 */
+export function assertPromotableSidechat(
+  meta: Pick<SessionMeta, 'id' | 'sidechat' | 'raceId' | 'derivedKind' | 'archived'>,
+): void {
+  if (meta.sidechat !== true || meta.raceId || meta.derivedKind || meta.archived) {
+    throw new AppCodedError(
+      'invalid-params',
+      L('只有活跃的 Sidechat 分支可以转正为正式对话', 'Only an active Sidechat branch can be promoted to a conversation'),
+      { sessionId: meta.id },
+    );
+  }
+}

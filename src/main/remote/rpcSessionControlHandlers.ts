@@ -12,7 +12,7 @@ import { canCompactSession } from '@shared/sessionActivity';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import { assertSessionModeMutable, assertSessionWriteControlAllowed } from '../engine/session/sessionAccessGuard';
-import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedOutcome, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
+import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedOutcome, type RemoteSteerQueuedResult, type SidechatOpenResult, type SidechatPromoteResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
 import type { ApplicationServices } from '../composition/application';
 import {
   ASK_FREE_TEXT_UNSUPPORTED_CODE,
@@ -634,6 +634,36 @@ export async function sessionFork(host: RpcSessionControlHost, params: Record<st
   host.deps.sessions.notifyMetasChanged();
   host.deps.service.push('session.updated', session);
   log.info(SCOPE, 'session forked via remote', { sessionId: created.id, parentId: parent.id, engine: created.engine });
+  return { sessionId: created.id, session };
+}
+
+/** sidechat.promote — 将活跃只读 Sidechat 转正为挂在原父会话下的正式 fork（保留原 Sidechat、不挂 cronRail）。 */
+export async function sidechatPromote(
+  host: RpcSessionControlHost,
+  params: Record<string, unknown>,
+): Promise<SidechatPromoteResult<SessionSummary>> {
+  const sessions = host.deps.sessions;
+  const sidechat = requireRemoteSessionOrSidechat(sessions, params.sessionId);
+  if (!sidechat.sidechat) {
+    throw new RemoteError(4004, 'sidechat_not_found');
+  }
+  if (sessions.isUndoing(sidechat.id)) {
+    throw new RemoteError(4009, 'undoing', { reason: 'busy' });
+  }
+  const opId = params.opId === undefined ? undefined : str(params.opId, 'opId', 64);
+  if (opId !== undefined && !opId.trim()) {
+    throw new RemoteError(-32602, 'invalid_params: opId');
+  }
+  const created = await wrapAppRpc(() => host.apps.sessionDispatch.promoteSidechat(sidechat.id, opId));
+  const session = toSessionSummary(created);
+  host.deps.sessions.notifyMetasChanged();
+  host.deps.service.push('session.updated', session);
+  log.info(SCOPE, 'sidechat promoted via remote', {
+    sessionId: created.id,
+    sidechatId: sidechat.id,
+    parentId: created.parentId,
+    engine: created.engine,
+  });
   return { sessionId: created.id, session };
 }
 

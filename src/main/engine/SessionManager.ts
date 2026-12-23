@@ -785,6 +785,7 @@ export class SessionManager implements SessionPort {
       knownContextWindowFor: (engine, modelId, excludeSessionId) => this.knownContextWindowFor(engine, modelId, excludeSessionId),
       persistMetas: () => this.persistMetas(),
       persistMetasNow: () => this.persistMetasNow(),
+      persistMetasOrThrow: () => this.persistMetasOrThrow(),
       notifyMetasChanged: () => this.notifyMetasChanged(),
       persistUsageRowCacheNow: () => this.persistUsageRowCacheNow(),
       raceRoleSessionsOf: (sessionId) => this.raceRoleSessionsOf(sessionId),
@@ -1697,6 +1698,14 @@ export class SessionManager implements SessionPort {
     return this.persistenceCoordinator.contextSeedStore.withReady(
       () => this.switchCoordinator.fork(sessionId, opts),
       { sessionId, strict: true },
+    );
+  }
+
+  /** 将只读 sidechat 分支转正为挂在原父会话下的正式 fork（保留原 sidechat 不关闭）。 */
+  promoteSidechat(sidechatId: string, opId?: string): Promise<SessionMeta> {
+    return this.persistenceCoordinator.contextSeedStore.withReady(
+      () => this.switchCoordinator.promoteSidechat(sidechatId, opId),
+      { sessionId: sidechatId, strict: true },
     );
   }
 

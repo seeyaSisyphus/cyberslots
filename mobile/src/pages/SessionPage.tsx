@@ -738,6 +738,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     runSidechatOpen,
     openSidechat,
     closeSidechat,
+    onSidechatPromoted,
     resetSidechatOnSwitch,
     showCron,
     setShowCron,
@@ -2464,6 +2465,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         sidechatOpening={sidechatOpening}
         onRetrySidechat={() => void runSidechatOpen()}
         onCloseSidechat={closeSidechat}
+        onSidechatPromoted={onSidechatPromoted}
         showToast={showToast}
         undoTarget={undoTarget}
         setUndoTarget={setUndoTarget}

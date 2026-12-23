@@ -79,6 +79,7 @@ import type { RuntimeSnap } from './sessionEventRouter';
 import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
 import { prepareRaceHandover, raceSeedWithInitial } from './raceHandover';
 import { assertSessionWriteControlAllowed } from './sessionAccessGuard';
+import { promoteSidechatEntry, type SidechatPromoteInflightEntry } from './sidechatPromote';
 import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
 
 function isModelIdHidden(modelId: string | undefined, hiddenSlugs?: ReadonlySet<string>): boolean {
@@ -96,7 +97,7 @@ export interface SwitchHost {
   readonly settings: { get: () => AppSettings };
   readonly userDataDir?: string;
   readonly messageStore: MessageStore;
-  resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
+  resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
   resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly forkEngineInflight: Map<string, Promise<SessionMeta>>;
@@ -122,6 +123,16 @@ export interface SwitchHost {
   checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   require: (sessionId: string) => LiveSession;
   hasPendingWork: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
+  isUndoing?: (sessionId: string) => boolean;
+  isClosing?: (sessionId: string) => boolean;
+  isHandovering?: (sessionId: string) => boolean;
+  isProviderHandovering?: (sessionId: string) => boolean;
+  isWorktreeOpBlocking?: (sessionId: string) => boolean;
+  isSessionBusy?: (sessionId: string) => boolean;
+  getHydratedMessagesAsync?: (sessionId: string) => Promise<UnifiedMessage[]>;
+  dropUsageRowCacheEntry?: (sessionId: string) => void;
+  persistMetasOrThrow?: () => Promise<void>;
+  persistMetasNow?: () => Promise<void>;
   ensureRuntime: (s: LiveSession) => Promise<void>;
   usageSnapshotFor: (sessionId: string) => { used: number; size: number } | undefined;
   persistMetas: () => void;
@@ -199,6 +210,10 @@ function withResolveTimeout<T>(
 }
 
 export class SessionSwitchCoordinator {
+  private readonly promoteInflight = new Map<string, SidechatPromoteInflightEntry>();
+  private readonly promoteInflightOpIds = new Map<string, string>();
+  private readonly promoteOpResults = new Map<string, { sidechatId: string; sessionId: string }>();
+
   constructor(private readonly host: SwitchHost) {}
 
   resolveInheritedAntigravitySlot(
@@ -530,6 +545,26 @@ export class SessionSwitchCoordinator {
     return result;
   }
 
+  /**
+   * Sidechat 一键转正（保留原只读 sidechat 不关闭）：委托 `sidechatPromoteEntry`。
+   */
+  promoteSidechat(sidechatId: string, opId?: string): Promise<SessionMeta> {
+    return promoteSidechatEntry(
+      {
+        host: this.host,
+        resolveInheritedAntigravitySlot: (m, e, model) => this.resolveInheritedAntigravitySlot(m, e, model),
+        handoverHistorySnapshot: (sid, fallback) => this.handoverHistorySnapshot(sid, fallback),
+        forkWindowFor: (engine, modelId, persisted, provider) =>
+          this.forkWindowFor(engine, modelId, persisted, provider),
+        hydrateUnfinishedSubagents: (sid, msgs) => this.hydrateUnfinishedSubagents(sid, msgs),
+        inheritedBranchTitle: (m) => this.inheritedBranchTitle(m),
+      },
+      { inflight: this.promoteInflight, inflightOpIds: this.promoteInflightOpIds, opResults: this.promoteOpResults },
+      sidechatId,
+      opId,
+    );
+  }
+
   async forkToEngine(
     sessionId: string,
     engine: SessionMeta['engine'],
@@ -814,10 +849,15 @@ export class SessionSwitchCoordinator {
     return Math.min(replaySeedBudget(size), handoverSeedBudget(size, s.meta.engine));
   }
 
-  async forkWindowFor(engine: SessionMeta['engine'], modelId: string, persisted?: number): Promise<number | undefined> {
+  async forkWindowFor(
+    engine: SessionMeta['engine'],
+    modelId: string,
+    persisted?: number,
+    codexProviderId?: string,
+  ): Promise<number | undefined> {
     if (persisted && persisted > 0) return persisted;
     const size = await Promise.race([
-      this.host.resolveModelContextWindow(engine, modelId),
+      this.host.resolveModelContextWindow(engine, modelId, codexProviderId),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
     ]).catch(() => undefined);
     if (!size || size <= 0) {
@@ -951,7 +991,7 @@ export class SessionSwitchCoordinator {
       title = parent.meta.title;
       parentId = parent.meta.parentId;
     }
-    return title.replace(/^[⑂⇄] /, '');
+    return title.replace(/^(?:[⑂⇄] )+/, '');
   }
 
   private async switchEmptySessionInPlace(

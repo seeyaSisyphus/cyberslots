@@ -105,6 +105,7 @@ export type {
   CronRailActResult,
   SessionCreateResult,
   ForkChatResult,
+  SidechatPromoteResult,
   SessionForkResult,
   RemoteEngineSwitchHandover,
   RemoteEngineSwitchFit,

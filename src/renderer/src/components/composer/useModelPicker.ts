@@ -40,7 +40,7 @@ import { EFFORT_LABEL_KEYS } from './composerHelpers';
 import { resolveSessionModelPresentation } from './modelPickerHelpers';
 
 /** ModelPicker 的状态、目录水合、生效思考深度与切换操作封装，确保 hook 顺序恒定。 */
-export function useModelPickerState(sessionId: string) {
+export function useModelPickerState(sessionId: string, disabled = false) {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
@@ -237,8 +237,9 @@ export function useModelPickerState(sessionId: string) {
   useEffect(() => {
     if (pickerRequest === undefined || pickerRequest === consumedPickerRequest.current) return;
     consumedPickerRequest.current = pickerRequest;
+    if (disabled) return;
     setOpen(true);
-  }, [pickerRequest]);
+  }, [pickerRequest, disabled]);
 
   // 重置子视图；展开选择器时若单槽已标脏则立刻补拉（未标脏 O(1) 零 IPC 短路）。
   useEffect(() => {
@@ -342,7 +343,7 @@ export function useModelPickerState(sessionId: string) {
   });
 
   const handleEffortSelect = (i: number): void => {
-    if (!resolved) return;
+    if (disabled || !resolved) return;
     const value = resolved.options[Math.max(0, Math.min(resolved.options.length - 1, i))]!;
     void changeSessionEffort(sessionId, value, {
       currentEffective: resolved.value,
@@ -359,6 +360,7 @@ export function useModelPickerState(sessionId: string) {
     : '';
 
   const pick = (id: string): void => {
+    if (disabled) return;
     const { newOptions, defaultEffort, domainKnown } = resolvePickedModelEfforts({
       engine: meta?.engine,
       modelId: id,
@@ -495,6 +497,7 @@ export function useModelPickerState(sessionId: string) {
   };
 
   const handlePickModelOrProvider = async (modelId: string): Promise<boolean> => {
+    if (disabled) return false;
     const cleanModel = modelId.trim();
     if (!cleanModel) return false;
     if (!browsingDifferentProvider || !codexProviderScope) {
@@ -576,7 +579,8 @@ export function useModelPickerState(sessionId: string) {
     subagentOptions,
     effectBusy,
     saveSettings,
-    setSubagentModel: (sid: string, slug: string, model: string) => changeSessionSubagentModel(sid, slug, model),
+    setSubagentModel: (sid: string, slug: string, model: string) =>
+      disabled ? Promise.resolve() : changeSessionSubagentModel(sid, slug, model),
     pick,
     handlePickModelOrProvider,
     closeMenu,

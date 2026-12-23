@@ -27,3 +27,16 @@ export {
   type ReadOnlyToolMode,
   type SessionReadOnlyPolicyView,
 } from './engines/readOnlySpec';
+
+export {
+  hasSubstantiveSidechatMessages,
+  sidechatPromoteFingerprint,
+} from './sidechatMessages';
+
+/** 判定序列化后的种子是否包含实质历史正文（排除仅有空 `<history>\n\n</history>` 信封的情况）。 */
+export function hasHistorySeedBody(seed: string): boolean {
+  const open = seed.indexOf('<history>');
+  const close = open >= 0 ? seed.lastIndexOf('</history>') : -1;
+  if (open < 0 || close < open) return seed.trim().length > 0;
+  return seed.slice(open + '<history>'.length, close).trim().length > 0;
+}

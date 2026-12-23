@@ -209,6 +209,7 @@ export interface SessionCoordinatorAssemblyDeps {
   knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string) => number | undefined;
   persistMetas: () => void;
   persistMetasNow: () => Promise<void>;
+  persistMetasOrThrow: () => Promise<void>;
   notifyMetasChanged: () => void;
   persistUsageRowCacheNow: () => Promise<void>;
   raceRoleSessionsOf: (parentSessionId: string) => string[];
@@ -710,6 +711,17 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     seedInflight: state.seedInflight,
     require: deps.require,
     hasPendingWork: deps.hasPendingWork,
+    isUndoing: deps.isUndoing,
+    isClosing: (sessionId) => state.closingSessions.has(sessionId),
+    isHandovering: (sessionId) =>
+      deps.agyRecovery.isHandovering(sessionId) || runtimeLifecycle.isHandovering(sessionId),
+    isProviderHandovering: deps.isProviderHandovering,
+    isWorktreeOpBlocking: deps.worktreeOpBlocking,
+    isSessionBusy: deps.isSessionBusy,
+    getHydratedMessagesAsync: (sessionId) => deps.messageStore.getHydratedAsync(sessionId),
+    dropUsageRowCacheEntry: (sessionId) => usageLedgerCoordinator.dropCacheEntry(sessionId),
+    persistMetasOrThrow: deps.persistMetasOrThrow,
+    persistMetasNow: deps.persistMetasNow,
     ensureRuntime: deps.ensureRuntime,
     usageSnapshotFor: deps.usageSnapshotFor,
     persistMetas: deps.persistMetas,

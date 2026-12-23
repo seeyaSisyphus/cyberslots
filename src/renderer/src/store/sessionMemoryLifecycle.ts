@@ -143,6 +143,7 @@ export function buildStorePatchForRemovedSessions(
     lastActivity: omitKeys(state.lastActivity, removedSet),
     turnRetry: omitKeys(state.turnRetry, removedSet),
     undoing: omitKeys(state.undoing, removedSet),
+    ...(state.promotingSidechats ? { promotingSidechats: omitKeys(state.promotingSidechats, removedSet) } : {}),
     antigravityAccountSwitching: omitKeysOptional(state.antigravityAccountSwitching, removedSet),
     modelPickerRequests: omitKeysOptional(state.modelPickerRequests, removedSet),
     changesRefreshTick: omitKeys(state.changesRefreshTick, removedSet),

@@ -174,6 +174,7 @@ const api: CyberSlotsApi = {
   sessionExport: (sessionId) => ipcRenderer.invoke(IPC.sessionExport, sessionId),
   sessionExportLogs: (sessionId) => ipcRenderer.invoke(IPC.sessionExportLogs, sessionId),
   sessionFork: (sessionId, opts) => ipcRenderer.invoke(IPC.sessionFork, sessionId, opts),
+  sessionPromoteSidechat: (sidechatId, opId) => ipcRenderer.invoke(IPC.sessionPromoteSidechat, sidechatId, opId),
   sessionForkEngine: (sessionId, engine, opts) => ipcRenderer.invoke(IPC.sessionForkEngine, sessionId, engine, opts),
   sessionEngineSwitchPlan: (sessionId, engine, opts) => ipcRenderer.invoke(IPC.sessionEngineSwitchPlan, sessionId, engine, opts),
   sessionCompact: (sessionId) => ipcRenderer.invoke(IPC.sessionCompact, sessionId),

@@ -5,7 +5,7 @@
  * 统一采用 CyberSlots 极简通透毛玻璃抽屉、触觉反馈、分组与即时搜索能力。
  */
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 
 import {
@@ -59,6 +59,7 @@ export interface SelectSheetProps<T extends string = string> {
   emptyText?: string;
   portal?: boolean;
   dismissable?: boolean;
+  disabled?: boolean;
   /** 列表渲染风格：`model` = 模型目录专用（等宽 provider 组头 + 当前值强调色 ✓），
    *  与对话内「模型 & 思考深度」抽屉**共用** `ModelList`；缺省 = 通用选择器。 */
   listStyle?: 'default' | 'model';
@@ -79,6 +80,7 @@ export function SelectSheet<T extends string = string>({
   emptyText,
   portal = true,
   dismissable,
+  disabled = false,
   listStyle = 'default',
 }: SelectSheetProps<T>): JSX.Element | null {
   const [query, setQuery] = useState('');
@@ -88,11 +90,23 @@ export function SelectSheet<T extends string = string>({
     onClose();
   }, [onClose]);
 
-  useBackIntercept(open, handleClose, { modal: 'select-sheet' });
+  const handleChange = useCallback(
+    (next: T): void => {
+      if (disabled) return;
+      onChange(next);
+    },
+    [disabled, onChange],
+  );
+
+  useEffect(() => {
+    if (disabled && open) handleClose();
+  }, [disabled, open, handleClose]);
+
+  useBackIntercept(open && !disabled, handleClose, { modal: 'select-sheet' });
 
   return (
     <Sheet
-      open={open}
+      open={open && !disabled}
       onClose={handleClose}
       dock
       portal={portal}
@@ -100,14 +114,14 @@ export function SelectSheet<T extends string = string>({
       cardClassName="bg-bg text-ink max-h-[82vh]"
     >
       <SelectSheetBody
-        open={open}
+        open={open && !disabled}
         onClose={handleClose}
         title={title}
         headerExtra={headerExtra}
         banner={banner}
         value={value}
         options={options}
-        onChange={onChange}
+        onChange={handleChange}
         closeOnSelect={closeOnSelect}
         searchable={searchable}
         searchPlaceholder={searchPlaceholder}
@@ -435,7 +449,10 @@ export function MobileSelect<T extends string = string>({
 }: MobileSelectProps<T>): JSX.Element {
   const [internalOpen, setInternalOpen] = useState(false);
   const controlled = openProp !== undefined;
-  const effectiveOpen = controlled ? openProp : internalOpen;
+  useEffect(() => {
+    if (disabled && !controlled) setInternalOpen(false);
+  }, [disabled, controlled]);
+  const effectiveOpen = disabled ? false : (controlled ? openProp : internalOpen);
   const selected = useMemo(() => options.find((o) => o.value === value), [options, value]);
   const triggerText = useMemo(() => {
     if (listStyle !== 'model') return selected ? selected.label : placeholder || value || '—';
@@ -478,6 +495,7 @@ export function MobileSelect<T extends string = string>({
 
       <SelectSheet
         open={effectiveOpen}
+        disabled={disabled}
         onClose={() => {
           if (!controlled) setInternalOpen(false);
           onOpenChange?.(false);

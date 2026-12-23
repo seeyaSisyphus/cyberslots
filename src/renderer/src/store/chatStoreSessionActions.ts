@@ -1,6 +1,7 @@
-import type { EngineSwitchPlan, PermissionMode, UnifiedMessage } from '@shared/types';
+import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionSubagentModelResult } from '@shared/ipc';
 import { isConfirmRebuildError } from '@shared/codexProvider';
+import { sidechatPromoteFingerprint } from '@shared/sidechatMessages';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
@@ -21,12 +22,14 @@ import {
 import {
   beginHydrateRequest,
   beginModelSwitch,
+  clearPromoteSidechatOpId,
   currentModelSwitchSeq,
   finishHydrateRequest,
   finishModelSwitchError,
   finishModelSwitchSuccess,
   hasInFlightModelSwitch,
   isLatestHydrateRequest,
+  promoteSidechatOpIds,
   scheduleEvictSessionHistories,
   touchHistory,
 } from './chatStoreRuntime';
@@ -52,6 +55,16 @@ const codexCatalogInFlight = new Map<
   { seq: number; promise: Promise<import('@shared/codexProvider').CodexProviderCatalog | null> }
 >();
 
+const promoteSidechatInFlight = new Map<string, Promise<SessionMeta | null>>();
+
+export { clearPromoteSidechatOpId };
+
+/** 测试用：重置 sidechat 转正模块级状态。 */
+export function resetPromoteSidechatStateForTest(): void {
+  promoteSidechatInFlight.clear();
+  promoteSidechatOpIds.clear();
+}
+
 /** 测试用：重置 Codex Provider 目录加载器的模块级缓存与竞态状态。 */
 export function resetCodexProviderCatalogLoaderForTest(): void {
   codexCatalogSeq.clear();
@@ -67,6 +80,7 @@ export type ChatSessionActions = Pick<
   | 'forkSession'
   | 'adoptBranchedSession'
   | 'openSidechat'
+  | 'promoteSidechat'
   | 'beginEngineSwitch'
   | 'closeEngineSwitchOver'
   | 'confirmEngineSwitchKeepProse'
@@ -853,6 +867,100 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       } finally {
         set({ creating: false, creatingEngine: null });
       }
+    },
+
+    async promoteSidechat(sidechatId) {
+      const existing = promoteSidechatInFlight.get(sidechatId);
+      if (existing) return existing;
+      const srcMeta = get().sessions.find((m) => m.id === sidechatId);
+      const seed = srcMeta?.forkSeedCount ?? 0;
+      const rawMsgs = get().ui[sidechatId]?.messages ?? [];
+      const fingerprint = sidechatPromoteFingerprint(seed > 0 ? rawMsgs.slice(seed) : rawMsgs);
+      const cachedOp = promoteSidechatOpIds.get(sidechatId);
+      let opId: string;
+      if (cachedOp && cachedOp.fingerprint === fingerprint) {
+        opId = cachedOp.opId;
+      } else {
+        opId = crypto.randomUUID();
+        if (!promoteSidechatOpIds.has(sidechatId) && promoteSidechatOpIds.size >= 64) {
+          const oldest = promoteSidechatOpIds.keys().next().value;
+          if (oldest !== undefined) promoteSidechatOpIds.delete(oldest);
+        }
+        promoteSidechatOpIds.set(sidechatId, { opId, fingerprint });
+      }
+      const origin = {
+        activeSessionId: get().activeSessionId,
+        dashboardOpen: get().dashboardOpen,
+        missionZoomSessionId: get().missionZoomSessionId,
+        navigationEpoch: get().navigationEpoch,
+        activeRaceId: useRaceStore.getState().activeRaceId,
+      };
+      const isPromoteNavStale = (): boolean =>
+        get().activeSessionId !== origin.activeSessionId ||
+        get().dashboardOpen !== origin.dashboardOpen ||
+        get().missionZoomSessionId !== origin.missionZoomSessionId ||
+        get().navigationEpoch !== origin.navigationEpoch ||
+        useRaceStore.getState().activeRaceId !== origin.activeRaceId;
+      set((s) => ({ promotingSidechats: { ...s.promotingSidechats, [sidechatId]: true } }));
+      let task: Promise<SessionMeta | null>;
+      task = (async (): Promise<SessionMeta | null> => {
+        try {
+          const created = await withIpcTimeout(
+            window.cyberslots.sessionPromoteSidechat(sidechatId, opId),
+            translate('opPromoteSidechat'),
+          );
+          if (promoteSidechatOpIds.get(sidechatId)?.opId === opId) {
+            promoteSidechatOpIds.delete(sidechatId);
+          }
+          // 契约 812：标记新会话内存态存活。
+          markSessionMemoryLive(created.id, captureInteractionRequestTime());
+          // 继承来源必须是宿主父对话（而非 sidechat），且按产品决策强制收起新对话右侧面板。
+          const hostParent = created.parentId
+            ? get().sessions.find((m) => m.id === created.parentId)
+            : undefined;
+          const derived = hostParent
+            ? inheritDerivedSessionMemory({ kind: 'adopt-branch', sourceMeta: hostParent, targetMeta: created, state: get() })
+            : {};
+          const nextRightPanel = {
+            activeTab: derived.rightPanel?.activeTab ?? (created.chatMode === 'work' ? 'files' : 'web'),
+            open: false,
+          };
+          set((s) => ({
+            sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
+            ui: { ...s.ui, [created.id]: seedMetaMode(s.ui[created.id], created) },
+            efforts: created.effort ? { ...s.efforts, [created.id]: created.effort } : s.efforts,
+            rightPanels: { ...s.rightPanels, [created.id]: nextRightPanel },
+            ...(derived.workspaceView ? { workspaceViews: { ...s.workspaceViews, [created.id]: derived.workspaceView } } : {}),
+            ...(derived.filePreviewViews ? { filePreviewViews: { ...s.filePreviewViews, [created.id]: derived.filePreviewViews } } : {}),
+          }));
+          if (!isPromoteNavStale()) {
+            // 契约 159：导航前先收起设置/归档/搜索等覆盖层并显式关闭总控台（防 sessionSetActive(null)）。
+            get().closeNavigationOverlays();
+            set({ dashboardOpen: false });
+            // 直接选中新会话（严禁先选宿主，防 syncVisibleSidechatRead 误清 sidechat 未读，契约 788）。
+            get().selectSession(created.id);
+            get().requestSidebarReveal(created.id);
+          }
+          showToast(translate('sidechatPromoted'));
+          return created;
+        } catch (err) {
+          // 仅在成功后清理 opId：任何超时/传输断连/中止重试都必须复用同一 opId 保幂等（主进程仅成功后写入 opResults）。
+          showToast(translate('sidechatPromoteFailedDetail', { message: stripIpcError(err) }));
+          return null;
+        }
+      })().finally(() => {
+        if (promoteSidechatInFlight.get(sidechatId) === task) {
+          promoteSidechatInFlight.delete(sidechatId);
+          set((s) => {
+            if (!s.promotingSidechats[sidechatId]) return s;
+            const next = { ...s.promotingSidechats };
+            delete next[sidechatId];
+            return { promotingSidechats: next };
+          });
+        }
+      });
+      promoteSidechatInFlight.set(sidechatId, task);
+      return task;
     },
   };
 }

@@ -17,9 +17,19 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, CircleAlert, Image as ImageIcon, Lock, Mic, Paperclip, Square, Trash2 } from 'lucide-react';
+import { ArrowUpRight, GitFork, CircleAlert, Image as ImageIcon, Lock, Mic, Paperclip, Square, Trash2 } from 'lucide-react';
 
 import type { RemoteMessage, SidechatOpenResult } from '../rpc/protocol';
+import {
+  canPromoteMobileSidechat,
+  clearMobileSidechatPromoteOpId,
+  flushMobileSidechatPendingDeleted,
+  handleMobileSidechatPromoteFailed,
+  notifyMobileSidechatDeleted,
+  resolveMobileSidechatReadOnlyHeader,
+  runMobileSidechatPromote,
+  useMobileSidechatPromoting,
+} from './sideChatPromote';
 import { RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
@@ -57,7 +67,6 @@ import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useDocumentDrafts } from '../hooks/useDocumentDrafts';
 import { useT, useI18nStore, translate } from '../i18n';
-import { readOnlyDisclosureKeys, sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import { haptics } from '../services/haptics';
 import { copyText } from '../services/clipboard';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
@@ -108,6 +117,7 @@ export default function SideChatOverlay({
   opening,
   onRetry,
   onClose,
+  onPromoted,
   onToast,
 }: {
   /** 分支 meta 投影；null = sidechat.open 在途或失败（乐观挂载占位态）。 */
@@ -117,6 +127,8 @@ export default function SideChatOverlay({
   /** 失败态「重试」回调（父级重新发起 sidechat.open）。 */
   onRetry: () => void;
   onClose: () => void;
+  /** 转正成功回调（关层并切到新建正式会话，不调 sidechat.close）。 */
+  onPromoted?: (newSessionId: string) => void;
   onToast?: (msg: string) => void;
 }): JSX.Element | null {
   const t = useT();
@@ -162,7 +174,12 @@ export default function SideChatOverlay({
     ladderAbortsRef.current.clear();
     for (const abort of aborts) abort();
   }, []);
-  const requestClose = useCallback((): void => {
+  const promoting = useMobileSidechatPromoting(sessionId);
+  const promotingRef = useRef(promoting);
+  promotingRef.current = promoting;
+  const [backRearmKey, setBackRearmKey] = useState(0);
+  const requestClose = useCallback((force = false): void => {
+    if (promotingRef.current && !force) return;
     closingRef.current = true;
     metaReqSeqRef.current += 1;
     metaStateEpochRef.current += 1;
@@ -170,7 +187,14 @@ export default function SideChatOverlay({
     refs.cancelJumpRef.current('hidden');
     setOpen(false);
   }, [cancelRefetchLadder, refs]);
-  useBackIntercept(open, requestClose, { modal: 'sidechat' });
+  const handleBack = useCallback((): void => {
+    if (promotingRef.current) {
+      setBackRearmKey((k) => k + 1);
+      return;
+    }
+    requestClose();
+  }, [requestClose]);
+  useBackIntercept(open, handleBack, { modal: 'sidechat' }, false, backRearmKey);
 
   // ── 数据订阅（store 天然按 id 分键，分支 id 对列表外无副作用）──
   const connState = useRemoteStore((s) => s.connState);
@@ -226,6 +250,8 @@ export default function SideChatOverlay({
     pendingRef.current = pending;
   }, [pending]);
   const [sending, setSending] = useState(false);
+  const onPromotedRef = useRef(onPromoted);
+  onPromotedRef.current = onPromoted;
   /** 分支回合在跑：发送成功置位，session.turnEnded 复位；打开即进行中的回合
    *  取 sidechat.open 返回的 meta 状态兜底（乐观挂载时初始为 null，结果到达
    *  后由下方 [branch] 同步 effect 补判，见注释）。 */
@@ -239,6 +265,7 @@ export default function SideChatOverlay({
   const endedTurnIdsRef = useRef<Set<number>>(new Set());
   const mountedRef = useRef(true);
   const notFoundHandledRef = useRef(false);
+  const pendingDeletedRef = useRef(false);
   const activeSessionRef = useRef(sessionId);
   activeSessionRef.current = sessionId;
   useEffect(() => {
@@ -280,12 +307,24 @@ export default function SideChatOverlay({
   requestCloseRef.current = requestClose;
   const toastRef = useRef(toast);
   toastRef.current = toast;
+  const deleteGuardRefs = useMemo(
+    () => ({
+      notFoundHandledRef,
+      pendingDeletedRef,
+      promotingRef,
+      closingRef,
+      toastRef,
+      requestCloseRef,
+      deletedText: () => translate('sidechatDeleted'),
+    }),
+    [],
+  );
   const notifyBranchDeleted = useCallback((): void => {
-    if (notFoundHandledRef.current) return;
-    notFoundHandledRef.current = true;
-    toastRef.current(translate('sidechatDeleted'));
-    requestCloseRef.current();
-  }, []);
+    notifyMobileSidechatDeleted(deleteGuardRefs);
+  }, [deleteGuardRefs]);
+  useEffect(() => {
+    flushMobileSidechatPendingDeleted(deleteGuardRefs, promoting);
+  }, [deleteGuardRefs, promoting]);
   const pollMetaStatus = useCallback(
     (
       targetSessionId: string,
@@ -490,6 +529,7 @@ export default function SideChatOverlay({
     useRemoteStore.setState({ dispatching: d, streamBySession: s, thinkingBySession: th });
     let alive = true;
     notFoundHandledRef.current = false;
+    pendingDeletedRef.current = false;
     endedTurnIdsRef.current.clear();
     metaReqSeqRef.current += 1;
     metaStateEpochRef.current += 1;
@@ -945,7 +985,7 @@ export default function SideChatOverlay({
       // 录音中（含收尾冲刷窗口）点击发送：同步结算全部识别文本后投递
       text = completeVoiceFinish().trim();
     }
-    if (closingRef.current || !tailLoaded || (!text && images.length === 0 && docs.length === 0) || busy) return;
+    if (closingRef.current || !tailLoaded || (!text && images.length === 0 && docs.length === 0) || busy || promotingRef.current) return;
     // 发送前统一判据（张数/编码完成/体积）：超限保留草稿并阻止发送。
     const draftIssue = imageDraftIssue(images, branch?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
@@ -971,7 +1011,7 @@ export default function SideChatOverlay({
   };
 
   const stopTurn = async (): Promise<void> => {
-    if (closingRef.current || stopping || sending || !busy) return;
+    if (closingRef.current || stopping || sending || promotingRef.current || !busy) return;
     const targetSessionId = sessionId;
     const opGen = refs.sessionGenRef.current;
     setStopping(true);
@@ -989,12 +1029,12 @@ export default function SideChatOverlay({
 
   // ── 删除分支（阅后即焚；自定义应用内确认弹层，不用系统原生弹窗）──
   const onDelete = (): void => {
-    if (closingRef.current || deleting) return;
+    if (closingRef.current || deleting || promotingRef.current) return;
     setShowDeleteConfirm(true);
   };
 
   const confirmDelete = async (): Promise<void> => {
-    if (closingRef.current || deleting) return;
+    if (closingRef.current || deleting || promotingRef.current) return;
     const targetSessionId = sessionId;
     const opGen = refs.sessionGenRef.current;
     setShowDeleteConfirm(false);
@@ -1002,6 +1042,7 @@ export default function SideChatOverlay({
     setDeleting(true);
     try {
       await client.call('sidechat.close', { sessionId: targetSessionId }, 30_000);
+      clearMobileSidechatPromoteOpId(targetSessionId);
       if (!isOpAlive(targetSessionId, opGen)) return;
       toast(t('sidechatDeleted'));
       requestClose();
@@ -1011,6 +1052,27 @@ export default function SideChatOverlay({
       setDeleting(false);
     }
   };
+
+  // ── 转正分支（保留原只读 sidechat 不关闭，挂到父会话下并跳转新正式对话）──
+  const onPromote = (): Promise<void> =>
+    runMobileSidechatPromote({
+      sessionId,
+      opGen: refs.sessionGenRef.current,
+      closing: closingRef.current,
+      deleting,
+      visibleMessages: visibleBase,
+      promotingRef,
+      canPromote: canPromoteMobileSidechat({ effectiveTailLoaded, visibleMessages: visibleBase, busy, deleting, promoting, sttActive, voiceBusy: isVoiceBusy(), connState }),
+      isOpAlive,
+      toast,
+      t,
+      onPromoted: onPromotedRef.current,
+      onSucceeded: () => {
+        pendingDeletedRef.current = false;
+      },
+      onFailed: (err) => handleMobileSidechatPromoteFailed(deleteGuardRefs, err),
+      requestClose,
+    });
 
   const handleCopy = useCallback(
     (text: string): void => {
@@ -1292,39 +1354,12 @@ export default function SideChatOverlay({
     );
   }
 
-  const branchReadOnlyPolicy = branch.readOnlyPolicy ?? sessionReadOnlyPolicyView({ sidechat: true, engine: branch.engine });
-  const runtimeReadOnlyPolicy = runtime?.readOnlyPolicy;
-  const mergedToolMode = runtimeReadOnlyPolicy?.toolMode ?? branchReadOnlyPolicy.toolMode;
-  const readOnlyPolicy = runtimeReadOnlyPolicy
-    ? {
-        ...branchReadOnlyPolicy,
-        ...runtimeReadOnlyPolicy,
-        ...(mergedToolMode === undefined ? {} : { toolMode: mergedToolMode }),
-      }
-    : branchReadOnlyPolicy;
-  const readOnlyBadge = readOnlyPolicy && readOnlyPolicy.accessMode === 'read-only'
-    ? (() => {
-        const { tone, boundaries } = readOnlyDisclosureKeys(readOnlyPolicy);
-        const lines = [
-          t(
-            tone === 'tools-disabled'
-              ? 'sidechatReadOnlyTipToolsDisabled'
-              : tone === 'hard'
-                ? 'sidechatReadOnlyTipHard'
-                : 'sidechatReadOnlyTipBestEffort',
-          ),
-        ];
-        if (boundaries.includes('upstream-policy-prelock')) lines.push(t('sidechatReadOnlyBoundaryPrelock'));
-        if (boundaries.includes('acp-plan-artifacts')) lines.push(t('sidechatReadOnlyBoundaryAcpPlan'));
-        if (boundaries.includes('windows-partial')) lines.push(t('sidechatReadOnlyBoundaryWindows'));
-        return {
-          label: t(tone === 'tools-disabled' ? 'sidechatReadOnlyToolsDisabled' : 'sidechatReadOnly'),
-          tip: lines.join('\n'),
-          lines,
-        };
-      })()
-    : undefined;
-  const canMutateMode = readOnlyPolicy?.modeMutable === true;
+  const { canMutateMode, readOnlyBadge } = resolveMobileSidechatReadOnlyHeader({
+    branchPolicy: branch.readOnlyPolicy,
+    runtimePolicy: runtime?.readOnlyPolicy,
+    engine: branch.engine,
+    t,
+  });
 
   const workingRow = (
     <div className="flex items-center gap-2 text-[13px]">
@@ -1353,14 +1388,17 @@ export default function SideChatOverlay({
           WebkitBackdropFilter: 'blur(20px)',
         }}
       >
-        {/* 返回：仅关覆盖层，分支保留（下次打开幂等复用） */}
+        {/* 返回：仅关覆盖层，分支保留（下次打开幂等复用）；转正在途禁止关闭防丢反馈与跳转 */}
         <button
+          type="button"
+          disabled={promoting}
           onClick={() => {
+            if (promotingRef.current) return;
             haptics.impact('light');
             requestClose();
           }}
           aria-label={t('navBack')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-35"
         >
           <Ic name="chevL" size={18} />
         </button>
@@ -1403,12 +1441,22 @@ export default function SideChatOverlay({
             )}
           </div>
         )}
+        {/* 转正为正式对话（紧随只读胶囊后，保留当前 Sidechat 不关闭） */}
+        <button
+          type="button"
+          onClick={() => void onPromote()}
+          disabled={!canPromoteMobileSidechat({ effectiveTailLoaded, visibleMessages: visibleBase, busy, deleting, promoting, sttActive, voiceBusy: isVoiceBusy(), connState })}
+          aria-label={t('sidechatPromote')}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-35"
+        >
+          {promoting ? <BrandSpinner size={14} color="var(--accent)" /> : <ArrowUpRight size={16} />}
+        </button>
         {/* 删除分支（阅后即焚；主对话不受影响） */}
         <button
           onClick={() => void onDelete()}
-          disabled={deleting}
+          disabled={deleting || promoting}
           aria-label={t('sidechatDelete')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-err"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-err disabled:opacity-35"
         >
           {deleting ? <BrandSpinner size={14} color="var(--err)" /> : <Trash2 size={16} />}
         </button>
@@ -1550,13 +1598,13 @@ export default function SideChatOverlay({
         <HiddenAttachmentInput
           inputRef={fileInputRef}
           accept="image/*"
-          onFiles={(files) => addImageFiles(files, images, setImages, toast, { limit: imageLimit })}
+          onFiles={(files) => { if (!promotingRef.current) addImageFiles(files, images, setImages, toast, { limit: imageLimit }); }}
         />
         {/* 隐藏的文件选择入口（非图片附件）：与相册同一派发纪律，accept 由共享策略派生 */}
         <HiddenAttachmentInput
           inputRef={docInputRef}
           accept={DRAFT_DOCUMENT_ACCEPT}
-          onFiles={addFiles}
+          onFiles={(files) => { if (!promotingRef.current) addFiles(files); }}
         />
         <div
           ref={sideBarLayout.cardRef}
@@ -1571,22 +1619,25 @@ export default function SideChatOverlay({
             images={images}
             onOpen={(i) => setPreviewIndex(i)}
             onRemove={(url) => {
+              if (sending || promotingRef.current) return;
               if (url.startsWith('blob:')) {
                 try { URL.revokeObjectURL(url); } catch { /* ignore */ }
               }
               setImages((list) => list.filter((x) => x.previewUrl !== url));
             }}
           />
-          <DocumentDraftRow docs={docs} onRemove={sending ? undefined : removeDocument} />
+          <DocumentDraftRow docs={docs} onRemove={sending || promoting ? undefined : removeDocument} />
           <textarea
             ref={inputRef}
             value={input}
+            disabled={promoting}
             onChange={(e) => setInput(e.target.value)}
             onSelect={(e) => recordSelection(e.currentTarget)}
             onClick={(e) => recordSelection(e.currentTarget)}
             onKeyUp={(e) => recordSelection(e.currentTarget)}
             onFocus={(e) => recordSelection(e.currentTarget)}
             onPaste={(e) => {
+              if (promotingRef.current) { e.preventDefault(); return; }
               const items = Array.from(e.clipboardData?.items ?? []);
               const imageItems = items.filter((it) => it.type.startsWith('image/'));
               if (imageItems.length > 0) {
@@ -1616,12 +1667,12 @@ export default function SideChatOverlay({
                 targetRef={inputRef}
                 onChange={setInput}
                 onToast={toast}
-                disabled={sending || sttActive || isVoiceBusy()}
+                disabled={sending || promoting || sttActive || isVoiceBusy()}
               />
               <button
                 type="button"
                 onClick={() => triggerImagePicker(fileInputRef.current)}
-                disabled={sending}
+                disabled={sending || promoting}
                 aria-label={t('addImage')}
                 className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90 disabled:opacity-40"
               >
@@ -1630,7 +1681,7 @@ export default function SideChatOverlay({
               <button
                 type="button"
                 onClick={() => pickDocuments()}
-                disabled={sending}
+                disabled={sending || promoting}
                 aria-label={t('addFile')}
                 className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90 disabled:opacity-40"
               >
@@ -1661,11 +1712,12 @@ export default function SideChatOverlay({
                     engine={branch.engine}
                     onToast={toast}
                     busy={turnActive}
+                    disabled={promoting}
                     hideEffort={sideBarLayout.hideEffort}
                     hideModelProvider={sideBarLayout.hideModelProvider}
                   />
                   {!sideBarLayout.hideContextRing && (
-                    <ContextRing sessionId={sessionId} runtime={runtime} busy={busy} />
+                    <ContextRing sessionId={sessionId} runtime={runtime} busy={busy || promoting} disabled={promoting} />
                   )}
                 </>
               )}
@@ -1673,6 +1725,7 @@ export default function SideChatOverlay({
                 <button
                   type="button"
                   onClick={toggleVoiceInput}
+                  disabled={promoting}
                   aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
                   aria-pressed={sttActive}
                   className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
@@ -1698,7 +1751,7 @@ export default function SideChatOverlay({
             ) : busy ? (
               <button
                 onClick={() => void stopTurn()}
-                disabled={stopping}
+                disabled={stopping || promoting}
                 aria-label={t('stopTurn')}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                 style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
@@ -1708,12 +1761,12 @@ export default function SideChatOverlay({
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && docs.length === 0)}
+                disabled={promoting || !tailLoaded || (!input.trim() && !sttActive && images.length === 0 && docs.length === 0)}
                 aria-label={t('send')}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 style={{
                   background: 'var(--accent)',
-                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && docs.length === 0)) ? 0.3 : 1,
+                  opacity: (promoting || !tailLoaded || (!input.trim() && !sttActive && images.length === 0 && docs.length === 0)) ? 0.3 : 1,
                 }}
               >
                 <Ic name="send" size={15} />

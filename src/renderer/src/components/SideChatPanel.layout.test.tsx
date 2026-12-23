@@ -16,6 +16,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetPromoteSidechatStateForTest } from '../store/chatStoreSessionActions';
+import {
+  buildStorePatchForRemovedSessions,
+  disposeRemovedSessionsEffects,
+} from '../store/sessionMemoryLifecycle';
 import { SCROLLBAR_W, parseBoxTokens, resolveElementBoxes, type HBox } from '../test-utils/columnGeometry';
 import Composer from './Composer';
 import SideChatPanel from './SideChatPanel';
@@ -120,6 +125,8 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
   });
 
   afterEach(async () => {
+    resetPromoteSidechatStateForTest();
+    useChatStore.setState({ promotingSidechats: {}, sidechats: {}, rightPanels: {} });
     for (const r of roots.splice(0)) {
       await act(async () => {
         r.unmount();
@@ -208,18 +215,325 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
     expect(pinGeom.contentBox.right).toBe(outerStraight.right);
   });
 
-  it('SideChat 只读策略：隐藏 PermissionPicker 并展示只读徽标', async () => {
+  it('SideChat 只读策略：隐藏 PermissionPicker，按钮顺序为 只读 → 转正 → 图片 → 提示词，并守住禁用与在途态', async () => {
+    let resolvePromote!: (v: SessionMeta | null) => void;
+    const promoteSpy = vi.fn(
+      () => new Promise<SessionMeta | null>((resolve) => { resolvePromote = resolve; }),
+    );
+    const prevPromote = useChatStore.getState().promoteSidechat;
+    useChatStore.setState({
+      promoteSidechat: promoteSpy,
+      sessions: [
+        makeSession(MAIN_ID, { status: 'idle' }),
+        makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0, status: 'idle' }),
+      ],
+      ui: {
+        ...useChatStore.getState().ui,
+        [SIDE_ID]: {
+          messages: [],
+          hydrated: false,
+          models: { current: 'default', available: [] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+        },
+      } as never,
+    });
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
     roots.push(root);
+    try {
+      await act(async () => {
+        root.render(<SideChatPanel sessionId={SIDE_ID} width={800} />);
+      });
+      const aside = host.querySelector<HTMLElement>('aside')!;
+      expect(aside.textContent).toContain('只读分支');
+      expect(aside.querySelector('button[aria-label="手动审批"]')).toBeNull();
+      expect(aside.querySelector('button[aria-label="自动审批"]')).toBeNull();
+
+      const promoteBtn = aside.querySelector<HTMLButtonElement>('button[aria-label="转正"]')!;
+      expect(promoteBtn).toBeTruthy();
+      expect(promoteBtn.disabled).toBe(true); // 未水合禁用
+      expect(promoteBtn.parentElement?.tagName).toBe('SPAN'); // 包裹 span 让禁用态 Tip 可悬停
+      expect(promoteBtn.className).not.toMatch(/\bborder(?:-[^\s]+)?\b/);
+
+      const bar = promoteBtn.parentElement!.parentElement!;
+      const barChildren = Array.from(bar.children);
+      const badgeEl = barChildren.find((el) => el.textContent?.includes('只读分支'))!;
+      const promoteSlot = promoteBtn.parentElement!;
+      const imageBtn = barChildren.find((el) => el.tagName === 'BUTTON' && el.querySelector('svg.lucide-image')) as HTMLButtonElement;
+      const promptBtn = barChildren.find((el) => el.getAttribute('data-testid') === 'prompt-picker-trigger') as HTMLButtonElement;
+      expect(badgeEl).toBeTruthy();
+      expect(imageBtn).toBeTruthy();
+      expect(promptBtn).toBeTruthy();
+      expect(barChildren.indexOf(badgeEl)).toBeLessThan(barChildren.indexOf(promoteSlot));
+      expect(barChildren.indexOf(promoteSlot)).toBeLessThan(barChildren.indexOf(imageBtn));
+      expect(barChildren.indexOf(imageBtn)).toBeLessThan(barChildren.indexOf(promptBtn));
+
+      // 仅含 system 公告也算空 sidechat：禁用
+      await act(async () => {
+        useChatStore.setState({
+          ui: {
+            ...useChatStore.getState().ui,
+            [SIDE_ID]: {
+              messages: [{ kind: 'system', id: 'sys-1', turnId: -1, text: '公告', createdAt: 1 }],
+              hydrated: true,
+              models: { current: 'default', available: [] },
+              modes: { current: 'default', available: ['default'], planMode: false },
+              commands: [],
+            },
+          } as never,
+        });
+      });
+      expect(promoteBtn.disabled).toBe(true);
+
+      // 运行中禁用
+      await act(async () => {
+        useChatStore.setState({
+          sessions: [
+            makeSession(MAIN_ID, { status: 'idle' }),
+            makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0, status: 'running' }),
+          ],
+          ui: {
+            ...useChatStore.getState().ui,
+            [SIDE_ID]: {
+              messages: [{ kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 }],
+              hydrated: true,
+              models: { current: 'default', available: [] },
+              modes: { current: 'default', available: ['default'], planMode: false },
+              commands: [],
+            },
+          } as never,
+        });
+      });
+      expect(promoteBtn.disabled).toBe(true);
+
+      // 有实质消息且空闲时可点击转正，且在途期禁用输入/图片/提示词
+      await act(async () => {
+        useChatStore.setState({
+          sessions: [
+            makeSession(MAIN_ID, { status: 'idle' }),
+            makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0, status: 'idle' }),
+          ],
+        });
+      });
+      expect(promoteBtn.disabled).toBe(false);
+      await act(async () => {
+        promoteBtn.click();
+      });
+      expect(promoteSpy).toHaveBeenCalledWith(SIDE_ID);
+      // 模拟 store 持有在途态 + 切 tab 卸载重挂：UI 门禁（含 ModelPicker 原生 disabled）不得丢失
+      await act(async () => {
+        useChatStore.setState({ promotingSidechats: { [SIDE_ID]: true } });
+        root.render(<SideChatPanel key="remounted" sessionId={SIDE_ID} width={800} />);
+      });
+      const remountedAside = host.querySelector<HTMLElement>('aside')!;
+      expect(remountedAside.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(true);
+      expect(remountedAside.querySelector<HTMLButtonElement>('button[data-testid="prompt-picker-trigger"]')!.disabled).toBe(true);
+      const remountedImage = Array.from(remountedAside.querySelectorAll('button')).find((el) => el.querySelector('svg.lucide-image')) as HTMLButtonElement;
+      expect(remountedImage.disabled).toBe(true);
+      const remountedModelBtn = Array.from(remountedAside.querySelectorAll('button')).find((el) => el.textContent?.includes('Default（默认）')) as HTMLButtonElement | undefined;
+      expect(remountedModelBtn).toBeTruthy();
+      expect(remountedModelBtn!.disabled).toBe(true);
+      await act(async () => {
+        useChatStore.setState({ promotingSidechats: {} });
+        resolvePromote(null);
+      });
+      expect(remountedAside.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(false);
+    } finally {
+      useChatStore.setState({ promoteSidechat: prevPromote, promotingSidechats: {} });
+    }
+  });
+
+  it('ModelPickerLoadingTrigger disabled 时渲染原生 disabled、拦截点击与 menu', async () => {
+    const { ModelPickerLoadingTrigger } = await import('./composer/ModelPickerViews');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    const onClick = vi.fn();
     await act(async () => {
-      root.render(<SideChatPanel sessionId={SIDE_ID} width={800} />);
+      root.render(
+        <ModelPickerLoadingTrigger
+          btnRef={{ current: null }}
+          onClick={onClick}
+          menu={<div data-testid="loading-menu">menu</div>}
+          disabled
+        />,
+      );
     });
-    const aside = host.querySelector<HTMLElement>('aside')!;
-    expect(aside.textContent).toContain('只读分支');
-    expect(aside.querySelector('button[aria-label="手动审批"]')).toBeNull();
-    expect(aside.querySelector('button[aria-label="自动审批"]')).toBeNull();
+    const btn = host.querySelector<HTMLButtonElement>('button[data-model-loading-trigger]')!;
+    expect(btn).toBeTruthy();
+    expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute('aria-expanded')).toBe('false');
+    expect(btn.className).toContain('disabled:pointer-events-none');
+    expect(host.querySelector('[data-testid="loading-menu"]')).toBeNull();
+    await act(async () => { btn.click(); });
+    expect(onClick).not.toHaveBeenCalled();
+  });
+
+  it('chatStore.promoteSidechat：收起覆盖层与新对话右侧面板、保留 sidechat 与未读、守住指纹轮换与在途态', async () => {
+    resetPromoteSidechatStateForTest();
+    const promoted = makeSession('promoted-1', { parentId: MAIN_ID, title: '⑂ 测试会话', status: 'closed' });
+    let releaseFirst!: () => void;
+    const sessionPromoteSidechat = vi.fn()
+      .mockImplementationOnce(() => new Promise<SessionMeta>((_, reject) => {
+        releaseFirst = () => reject(new Error('ETIMEDOUT'));
+      }))
+      .mockRejectedValueOnce(new Error('AbortError'))
+      .mockRejectedValueOnce(new Error('AbortError'))
+      .mockResolvedValueOnce(promoted);
+    const closeNavigationOverlays = vi.fn();
+    const selectSession = vi.fn();
+    const requestSidebarReveal = vi.fn();
+    const prevBridge = window.cyberslots;
+    const prevCloseOverlays = useChatStore.getState().closeNavigationOverlays;
+    const prevSelect = useChatStore.getState().selectSession;
+    const prevReveal = useChatStore.getState().requestSidebarReveal;
+    window.cyberslots = { ...prevBridge, sessionPromoteSidechat } as never;
+    useChatStore.setState({
+      sessions: [
+        makeSession(MAIN_ID, { status: 'idle' }),
+        makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0, unread: true }),
+      ],
+      ui: {
+        ...useChatStore.getState().ui,
+        [SIDE_ID]: {
+          messages: [{ kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 }],
+          hydrated: true,
+          models: { current: 'default', available: [] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+        },
+      } as never,
+      sidechats: { [MAIN_ID]: [SIDE_ID] },
+      rightPanels: { [MAIN_ID]: { open: true, activeTab: `side:${SIDE_ID}` } },
+      closeNavigationOverlays,
+      selectSession,
+      requestSidebarReveal,
+    });
+    try {
+      const p1 = useChatStore.getState().promoteSidechat(SIDE_ID);
+      expect(useChatStore.getState().promotingSidechats[SIDE_ID]).toBe(true);
+      releaseFirst();
+      expect(await p1).toBeNull();
+      expect(useChatStore.getState().promotingSidechats[SIDE_ID]).toBeUndefined();
+      expect(selectSession).not.toHaveBeenCalled();
+      expect(requestSidebarReveal).not.toHaveBeenCalled();
+
+      // 内容未变：失败重试必须复用同一 opId
+      expect(await useChatStore.getState().promoteSidechat(SIDE_ID)).toBeNull();
+      // 内容变更（新增实质消息）：轮换新 opId，防止命中旧 opResults 跳回缺消息的旧会话
+      useChatStore.setState({
+        ui: {
+          ...useChatStore.getState().ui,
+          [SIDE_ID]: {
+            ...useChatStore.getState().ui[SIDE_ID]!,
+            messages: [
+              { kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 },
+              { kind: 'user', id: 'u2', turnId: 2, text: 'follow up', createdAt: 2 },
+            ],
+          },
+        } as never,
+      });
+      expect(await useChatStore.getState().promoteSidechat(SIDE_ID)).toBeNull();
+      const fourth = await useChatStore.getState().promoteSidechat(SIDE_ID);
+      expect(fourth?.id).toBe('promoted-1');
+      expect(useChatStore.getState().promotingSidechats[SIDE_ID]).toBeUndefined();
+      expect(sessionPromoteSidechat).toHaveBeenCalledTimes(4);
+      const opId0 = sessionPromoteSidechat.mock.calls[0]![1];
+      const opId1 = sessionPromoteSidechat.mock.calls[1]![1];
+      const opId2 = sessionPromoteSidechat.mock.calls[2]![1];
+      const opId3 = sessionPromoteSidechat.mock.calls[3]![1];
+      expect(opId0).toBeTruthy();
+      expect(opId1).toBe(opId0);
+      expect(opId2).not.toBe(opId0);
+      expect(opId3).toBe(opId2);
+      expect(closeNavigationOverlays).toHaveBeenCalledTimes(1);
+      expect(useChatStore.getState().rightPanels['promoted-1']?.open).toBe(false);
+      expect(useChatStore.getState().sidechats[MAIN_ID]).toEqual([SIDE_ID]);
+      expect(useChatStore.getState().sessions.find((s) => s.id === SIDE_ID)?.unread).toBe(true);
+      expect(useChatStore.getState().dashboardOpen).toBe(false);
+      expect(selectSession).toHaveBeenCalledWith('promoted-1');
+      expect(requestSidebarReveal).toHaveBeenCalledWith('promoted-1');
+    } finally {
+      window.cyberslots = prevBridge;
+      useChatStore.setState({
+        closeNavigationOverlays: prevCloseOverlays,
+        selectSession: prevSelect,
+        requestSidebarReveal: prevReveal,
+      });
+    }
+  });
+
+  it('Round-6：远端对账移除会话同步清理 promotingSidechats 与 opId；在途切到总控台完成后不劫持导航', async () => {
+    const prevBridge = window.cyberslots;
+    const prevCloseOverlays = useChatStore.getState().closeNavigationOverlays;
+    const prevSelect = useChatStore.getState().selectSession;
+    const prevReveal = useChatStore.getState().requestSidebarReveal;
+    const closeNavigationOverlays = vi.fn();
+    const selectSession = vi.fn();
+    const requestSidebarReveal = vi.fn();
+    let resolveInflight!: (m: SessionMeta) => void;
+    const sessionPromoteSidechat = vi.fn()
+      .mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      .mockImplementationOnce(() => new Promise<SessionMeta>((resolve) => { resolveInflight = resolve; }));
+    window.cyberslots = { ...prevBridge, sessionPromoteSidechat } as never;
+    const promoted = makeSession('promoted-r6', { parentId: MAIN_ID, sidechat: undefined, status: 'closed' });
+    useChatStore.setState({
+      dashboardOpen: false,
+      sessions: [
+        makeSession(MAIN_ID, { status: 'idle' }),
+        makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0 }),
+      ],
+      ui: {
+        ...useChatStore.getState().ui,
+        [SIDE_ID]: {
+          messages: [{ kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 }],
+          hydrated: true,
+          models: { current: 'default', available: [] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+        },
+      } as never,
+      promotingSidechats: { [SIDE_ID]: true },
+      closeNavigationOverlays,
+      selectSession,
+      requestSidebarReveal,
+    });
+    try {
+      // 1) 失败写入 opId 后，走远端全量对账移除路径，必须清除 promotingSidechats 且后续重试轮换新 opId
+      expect(await useChatStore.getState().promoteSidechat(SIDE_ID)).toBeNull();
+      const firstOpId = sessionPromoteSidechat.mock.calls[0]![1];
+      useChatStore.setState({ promotingSidechats: { [SIDE_ID]: true } });
+      const snap = useChatStore.getState();
+      const patch = buildStorePatchForRemovedSessions(snap, [SIDE_ID], [makeSession(MAIN_ID)]);
+      expect('promotingSidechats' in patch).toBe(true);
+      expect(patch.promotingSidechats).toEqual({});
+      disposeRemovedSessionsEffects([SIDE_ID], snap, [MAIN_ID]);
+
+      // 2) 重新发起在途请求（应生成全新 opId），期间用户打开总控台 -> 完成时不劫持导航，但会话正常入库
+      const p2 = useChatStore.getState().promoteSidechat(SIDE_ID);
+      const secondOpId = sessionPromoteSidechat.mock.calls[1]![1];
+      expect(secondOpId).not.toBe(firstOpId);
+      useChatStore.setState({ dashboardOpen: true });
+      resolveInflight(promoted);
+      const created = await p2;
+      expect(created?.id).toBe('promoted-r6');
+      expect(useChatStore.getState().sessions.some((s) => s.id === 'promoted-r6')).toBe(true);
+      expect(closeNavigationOverlays).not.toHaveBeenCalled();
+      expect(selectSession).not.toHaveBeenCalled();
+      expect(requestSidebarReveal).not.toHaveBeenCalled();
+      expect(useChatStore.getState().dashboardOpen).toBe(true);
+    } finally {
+      window.cyberslots = prevBridge;
+      useChatStore.setState({
+        dashboardOpen: false,
+        closeNavigationOverlays: prevCloseOverlays,
+        selectSession: prevSelect,
+        requestSidebarReveal: prevReveal,
+      });
+    }
   });
 
   it('SideChat 分支内 >= 2 轮自动挂载 TurnRail（w-9），严格跳过 forkSeedCount 前主会话历史', async () => {

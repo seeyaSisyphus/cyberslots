@@ -156,7 +156,7 @@ import {
   ModelPickerLoadingTrigger,
   ModelSubagentsView,
   OpenCodeDetailCard,
-  renderModelPillTip,
+  resolveModelPickerTriggerState,
 } from './composer/ModelPickerViews';
 import { useComposerMediaAndDrafts } from './composer/useComposerMediaAndDrafts';
 import { useComposerMenusAndHotkeys } from './composer/useComposerMenusAndHotkeys';
@@ -1979,6 +1979,7 @@ export function ModelPicker({
   portal = false,
   hideEffort = false,
   hideModelProvider = false,
+  disabled = false,
   compact: _compact = false,
 }: {
   sessionId: string;
@@ -1986,6 +1987,7 @@ export function ModelPicker({
   portal?: boolean;
   hideEffort?: boolean;
   hideModelProvider?: boolean;
+  disabled?: boolean;
   compact?: boolean;
 }): JSX.Element | null {
   const {
@@ -2046,19 +2048,33 @@ export function ModelPicker({
     handlePickModelOrProvider,
     closeMenu,
     modelChoices,
-  } = useModelPickerState(sessionId);
+  } = useModelPickerState(sessionId, disabled);
+
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled, setOpen]);
+
+  const trigger = resolveModelPickerTriggerState({
+    disabled,
+    open,
+    pillShouldShowProvider,
+    hideModelProvider,
+    activeShortParts,
+    activeEndpointHost,
+    activeEndpointBaseUrl,
+    maybeRefreshEngineConfigs,
+    setOpen,
+  });
 
   if (!current && !available.length) {
     if (!modelLoading) return null;
     return (
       <ModelPickerLoadingTrigger
         btnRef={btnRef}
-        onClick={() => {
-          if (!open) void maybeRefreshEngineConfigs();
-          setOpen(!open);
-        }}
+        disabled={disabled}
+        onClick={trigger.toggle}
         menu={
-          menuOpen ? (
+          menuOpen && !disabled ? (
             <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
               <div className="w-[240px] p-1.5 text-ui">
                 <ModelLoadingRow variant="list" />
@@ -2070,21 +2086,17 @@ export function ModelPicker({
     );
   }
 
-  const showProviderInPill = pillShouldShowProvider && !hideModelProvider;
-  const providerHiddenByWidth = pillShouldShowProvider && hideModelProvider;
-  const pillTipLabel = pillShouldShowProvider ? activeShortParts.combined : activeShortParts.model;
-  const pillTipContent = renderModelPillTip(pillTipLabel, activeEndpointHost, activeEndpointBaseUrl);
+  const { showProviderInPill, providerHiddenByWidth, pillTipContent } = trigger;
 
   return (
     <div className={`relative flex min-w-0 ${showProviderInPill ? 'max-w-[min(360px,56vw)]' : 'max-w-[min(280px,44vw)]'}`}>
       {/* 复合触发胶囊 (Compound Trigger Pill) */}
       <button
         ref={btnRef}
-        onClick={() => {
-          if (!open) void maybeRefreshEngineConfigs();
-          setOpen(!open);
-        }}
-        className="group flex h-8 w-full min-w-0 max-w-full cursor-pointer select-none items-center gap-2 overflow-hidden rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        type="button"
+        disabled={disabled}
+        onClick={trigger.toggle}
+        className="group flex h-8 w-full min-w-0 max-w-full cursor-pointer select-none items-center gap-2 overflow-hidden rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45"
       >
         <Tip
           content={pillTipContent}
@@ -2108,7 +2120,7 @@ export function ModelPicker({
             仪表盘的「子代理模型」行里如实呈现（N/M），入口本身也照旧保留。 */}
       </button>
 
-      {menuOpen && (
+      {menuOpen && !disabled && (
         <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
           <div className="relative w-[320px] overflow-visible text-ui">
             {/* opencode 浮动能力详情卡（鼠标悬停模型行时从侧边浮出，openchamber 同款硬指标呈现） */}

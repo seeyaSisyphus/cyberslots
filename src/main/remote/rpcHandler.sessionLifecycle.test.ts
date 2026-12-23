@@ -64,17 +64,24 @@ function harness(opts: {
       if (opts.deleteError) throw opts.deleteError;
     }),
   };
-  const application = { settings: {}, sessionLifecycle: lifecycle } as unknown as ApplicationServices;
+  const sessionDispatch = {
+    promoteSidechat: vi.fn(async (_sidechatId: string, _opId?: string) =>
+      meta({ id: 'promoted-1', parentId: 'host-1', title: '⑂ t', sidechat: undefined, status: 'closed' }),
+    ),
+  };
+  const application = { settings: {}, sessionLifecycle: lifecycle, sessionDispatch } as unknown as ApplicationServices;
   const sessions = {
     list: () => opts.sessions ?? [meta()],
     isDispatching: (id: string) => Boolean(opts.dispatching || opts.dispatchingFor?.includes(id)),
     isUndoing: (id: string) => Boolean(opts.undoing || opts.undoingFor?.includes(id)),
     isCompacting: (id: string) => Boolean(opts.compacting || opts.compactingFor?.includes(id)),
+    notifyMetasChanged: vi.fn(),
     // 这些是 fallback 路径（或旧实现）会直接调用的方法：注入生效时不得被触碰。
     setArchived: vi.fn(),
     delete: vi.fn(async () => undefined),
     setMode: vi.fn(async (_id: string, mode: string) => mode),
   };
+  const push = vi.fn();
   const viewModels = vi.fn(() => opts.raceModels ?? []);
   const pushRuntimeFor = vi.fn();
   const rpc = new RpcHandler({
@@ -84,7 +91,7 @@ function harness(opts: {
     cron: {},
     registry: {},
     tracker: {},
-    service: { push: vi.fn(), pushRuntimeFor },
+    service: { push, pushRuntimeFor },
     webPush: {},
     race: opts.raceModels ? { viewModels } : undefined,
     application,
@@ -96,7 +103,7 @@ function harness(opts: {
   for (const id of opts.remoteCompactingFor ?? []) {
     compactSet.add(id);
   }
-  return { rpc, lifecycle, sessions, viewModels, pushRuntimeFor };
+  return { rpc, lifecycle, sessionDispatch, sessions, push, viewModels, pushRuntimeFor };
 }
 
 const raceOf = (
@@ -247,6 +254,61 @@ describe('sidechat.close — 级联共用应用服务', () => {
   it('级联异常如实上抛，不冒报成功', async () => {
     const { rpc } = harness({ sessions: [meta({ sidechat: true })], deleteError: new Error('sidechat delete failed') });
     await expect(rpc.handle('sidechat.close', { sessionId: 's1' }, ctx)).rejects.toThrow('sidechat delete failed');
+  });
+});
+
+describe('sidechat.promote — 保留 sidechat 转正正式分支', () => {
+  it('放行 sidechat 并推送 session.updated + notifyMetasChanged', async () => {
+    const { rpc, sessionDispatch, sessions, push } = harness({
+      sessions: [meta({ id: 'host-1' }), meta({ id: 'sc-1', parentId: 'host-1', sidechat: true })],
+    });
+    const res = await rpc.handle('sidechat.promote', { sessionId: 'sc-1', opId: 'op-1' }, ctx);
+    expect(sessionDispatch.promoteSidechat).toHaveBeenCalledWith('sc-1', 'op-1');
+    expect(res).toMatchObject({ sessionId: 'promoted-1', session: { id: 'promoted-1', parentId: 'host-1' } });
+    expect(sessions.notifyMetasChanged).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith('session.updated', expect.objectContaining({ id: 'promoted-1' }));
+  });
+
+  it('守卫保持：普通会话 → 4004，归档 sidechat → 4004，undoing → 4009，非法/超长 opId → -32602', async () => {
+    const normal = harness({ sessions: [meta({ id: 's1' })] });
+    await expect(normal.rpc.handle('sidechat.promote', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4004 });
+    expect(normal.sessionDispatch.promoteSidechat).not.toHaveBeenCalled();
+
+    const archived = harness({ sessions: [meta({ id: 'sc-1', sidechat: true, archived: true })] });
+    await expect(archived.rpc.handle('sidechat.promote', { sessionId: 'sc-1' }, ctx)).rejects.toMatchObject({ code: 4004 });
+    expect(archived.sessionDispatch.promoteSidechat).not.toHaveBeenCalled();
+
+    const undoing = harness({ sessions: [meta({ id: 'sc-1', sidechat: true })], undoingFor: ['sc-1'] });
+    await expect(undoing.rpc.handle('sidechat.promote', { sessionId: 'sc-1' }, ctx)).rejects.toMatchObject({
+      code: 4009,
+      data: { reason: 'busy' },
+    });
+    expect(undoing.sessionDispatch.promoteSidechat).not.toHaveBeenCalled();
+
+    const badOp = harness({ sessions: [meta({ id: 'sc-1', sidechat: true })] });
+    await expect(badOp.rpc.handle('sidechat.promote', { sessionId: 'sc-1', opId: '   ' }, ctx)).rejects.toMatchObject({ code: -32602 });
+    await expect(badOp.rpc.handle('sidechat.promote', { sessionId: 'sc-1', opId: 'a'.repeat(65) }, ctx)).rejects.toMatchObject({ code: -32602 });
+    await expect(badOp.rpc.handle('sidechat.promote', { sessionId: 'sc-1', opId: 123 }, ctx)).rejects.toMatchObject({ code: -32602 });
+    expect(badOp.sessionDispatch.promoteSidechat).not.toHaveBeenCalled();
+
+    const { AppCodedError } = await import('../app/appResult');
+    const busyErr = harness({ sessions: [meta({ id: 'sc-1', sidechat: true })] });
+    busyErr.sessionDispatch.promoteSidechat.mockRejectedValueOnce(
+      new AppCodedError('busy', 'busy', { reason: 'busy' }),
+    );
+    await expect(busyErr.rpc.handle('sidechat.promote', { sessionId: 'sc-1', opId: 'op-b' }, ctx)).rejects.toMatchObject({
+      code: 4009,
+      data: { reason: 'busy' },
+    });
+
+    const emptyErr = harness({ sessions: [meta({ id: 'sc-1', sidechat: true })] });
+    emptyErr.sessionDispatch.promoteSidechat.mockRejectedValueOnce(
+      new AppCodedError('invalid-params', 'empty', { reason: 'empty-sidechat' }),
+    );
+    await expect(emptyErr.rpc.handle('sidechat.promote', { sessionId: 'sc-1', opId: 'op-e' }, ctx)).rejects.toMatchObject({
+      code: -32602,
+      data: { reason: 'empty-sidechat' },
+    });
   });
 });
 

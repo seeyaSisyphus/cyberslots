@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, GitFork, Image as ImageIcon, Lock, Square } from 'lucide-react';
+import { ArrowUp, ArrowUpRight, GitFork, Image as ImageIcon, Lock, Square } from 'lucide-react';
 
 import {
   DESKTOP_SIDECHAT_BAR_METRICS,
@@ -19,6 +19,7 @@ import {
   type ComposerBarLayoutResult as SharedComposerBarLayoutResult,
 } from '@shared/composerLayout';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { hasSubstantiveSidechatMessages } from '@shared/sidechatMessages';
 import { readOnlyDisclosureKeys, sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import { useLang, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -146,6 +147,20 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   const undoing = useChatStore((s) => !!s.undoing[sessionId]);
   const busy = isPromptInFlightFlags({ status: meta?.status, sending, dispatching, undoing });
+  const promoting = useChatStore((s) => Boolean(s.promotingSidechats[sessionId]));
+  const hasSubstantive = hasSubstantiveSidechatMessages(visible);
+  const canPromote = Boolean(ui?.hydrated) && hasSubstantive && !busy && !promoting;
+  const promoteTip = busy
+    ? t('sidechatPromoteBusyTip')
+    : !ui?.hydrated
+      ? t('sidechatPromoteLoadingTip')
+      : !hasSubstantive
+        ? t('sidechatPromoteEmptyTip')
+        : t('sidechatPromoteTip');
+  const onPromote = (): void => {
+    if (!canPromote) return;
+    void useChatStore.getState().promoteSidechat(sessionId);
+  };
   // 注：本面板 busy 时**恒显中止钮**（不随草稿切换为排队），无主 Composer
   // 「有草稿就摸不到中止」的死角，故不接右键翻面彩蛋。
 
@@ -171,7 +186,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
   const send = (): void => {
     const value = text.trim();
     // 启动中不拦 — 主进程 prompt 会等引擎就绪后投递（与主 Composer 一致）。
-    if ((!value && attachments.length === 0) || busy) return;
+    if ((!value && attachments.length === 0) || busy || promoting) return;
     const paths = attachments.length ? attachments.map((a) => a.path) : undefined;
     setText('');
     for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
@@ -321,7 +336,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
     ompThinking: ui?.thinking,
   });
   const readOnlyBadgeReservePx = readOnlyBadge
-    ? Math.min(120, estimateBarTextWidthPx(readOnlyBadge.label)) + 34
+    ? Math.min(120, estimateBarTextWidthPx(readOnlyBadge.label)) + 39
     : 0;
   const sideBarLayout = resolveSharedComposerBarLayout({
     platform: 'desktop',
@@ -336,6 +351,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
       ...DESKTOP_SIDECHAT_BAR_METRICS,
       baseFixedPx:
         DESKTOP_SIDECHAT_BAR_METRICS.baseFixedPx +
+        77 + // 转正幽灵按钮(38) + PromptTextInsertButton(39)，公理 A7 防窄栏挤爆 ModelPicker
         (policy.modeMutable ? 38 : 0) +
         readOnlyBadgeReservePx,
     },
@@ -377,7 +393,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
                       key={a.path}
                       att={a}
                       onOpen={() => setLightbox(i)}
-                      onRemove={() => removeAttachment(a.path)}
+                      onRemove={() => { if (!promoting) removeAttachment(a.path); }}
                     />
                   ))}
                 </div>
@@ -387,46 +403,13 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={onKeyDown}
-                onPaste={onPaste}
+                onPaste={(e) => { if (meta?.archived || promoting) { e.preventDefault(); return; } onPaste(e); }}
+                disabled={meta?.archived || promoting}
                 rows={Math.min(5, Math.max(1, text.split('\n').length))}
                 placeholder={t('sidechatPlaceholder')}
-                className={`no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent ${COMPOSER_INPUT_PX} pb-1 pt-3 text-body outline-none placeholder:text-ink-faint`}
+                className={`no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent ${COMPOSER_INPUT_PX} pb-1 pt-3 text-body outline-none placeholder:text-ink-faint disabled:opacity-60`}
               />
               <div className="flex items-center gap-1.5 px-2 pb-2">
-                <PromptTextInsertButton
-                  value={text}
-                  targetRef={textareaRef}
-                  onChange={setText}
-                  disabled={meta?.archived}
-                />
-                <Tip content={t('addImage')}>
-                  <button
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                  >
-                    <ImageIcon size={15} />
-                  </button>
-                </Tip>
-                {/* 隐藏的系统文件选择器（仅图片） */}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    const list = Array.from(e.target.files ?? []);
-                    if (list.length) addImageFiles(list);
-                    e.target.value = '';
-                  }}
-                />
-                {policy.modeMutable && (
-                  <PermissionPicker
-                    sessionId={sessionId}
-                    align="right"
-                    buttonClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                  />
-                )}
                 {readOnlyBadge && (
                   <Tip content={readOnlyBadge.tip}>
                     <span
@@ -438,18 +421,68 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
                     </span>
                   </Tip>
                 )}
+                <Tip content={promoteTip}>
+                  <span className="inline-flex shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void onPromote()}
+                      disabled={!canPromote}
+                      aria-label={t('sidechatPromote')}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      {promoting ? <BrandSpinner size={14} className="text-accent" /> : <ArrowUpRight size={15} />}
+                    </button>
+                  </span>
+                </Tip>
+                <Tip content={t('addImage')}>
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={meta?.archived || promoting}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ImageIcon size={15} />
+                  </button>
+                </Tip>
+                {/* 隐藏的系统文件选择器（仅图片） */}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  disabled={meta?.archived || promoting}
+                  className="hidden"
+                  onChange={(e) => {
+                    const list = Array.from(e.target.files ?? []);
+                    if (list.length && !meta?.archived && !promoting) addImageFiles(list);
+                    e.target.value = '';
+                  }}
+                />
+                <PromptTextInsertButton
+                  value={text}
+                  targetRef={textareaRef}
+                  onChange={setText}
+                  disabled={meta?.archived || promoting}
+                />
+                {meta && policy.modeMutable && (
+                  <PermissionPicker
+                    sessionId={sessionId}
+                    align="right"
+                    buttonClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  />
+                )}
                 <div className="flex-1" />
                 <ModelPicker
                   sessionId={sessionId}
                   hideEffort={sideBarLayout.hideEffort}
                   hideModelProvider={sideBarLayout.hideModelProvider}
+                  disabled={promoting}
                   portal
                 />
                 {busy ? (
                   <Tip content={cancelling ? t('stopping') : t('stop')}>
                     <button
                       onClick={() => void useChatStore.getState().cancelSession(sessionId)}
-                      disabled={cancelling}
+                      disabled={cancelling || promoting}
                       className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
                     >
                       {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
@@ -458,7 +491,7 @@ export default function SideChatPanel({ sessionId, width, resizing = false }: { 
                 ) : (
                   <button
                     onClick={send}
-                    disabled={!text.trim() && attachments.length === 0}
+                    disabled={promoting || (!text.trim() && attachments.length === 0)}
                     aria-label={t('send')}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
                   >

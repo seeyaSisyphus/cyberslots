@@ -22,6 +22,7 @@ import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
 import { describeTowerFailure } from '../../components/SessionToolbar';
 import type { SelectionViewTarget } from '../../components/SelectionViewSheet';
 import { focusInputAtEnd, makeUndoTimeoutMs, stopLossOnUndoTimeout } from '../../hooks/useDocumentDrafts';
+import { runAfterBackInterceptSettled } from '../../hooks/useBackIntercept';
 import { draftDocumentsFromPayload } from '../../services/attachments';
 import { translate, useT } from '../../i18n';
 import type {
@@ -139,6 +140,7 @@ export interface UseSessionActionsResult {
   runSidechatOpen: () => Promise<void>;
   openSidechat: () => void;
   closeSidechat: () => void;
+  onSidechatPromoted: (newSessionId: string) => void;
   resetSidechatOnSwitch: () => void;
   showCron: boolean;
   setShowCron: Dispatch<SetStateAction<boolean>>;
@@ -537,13 +539,46 @@ export function useSessionActions({
     void runSidechatOpen();
   };
 
+  const mountedRef = useRef(true);
+  const promoteRouteCancelRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      promoteRouteCancelRef.current?.();
+      promoteRouteCancelRef.current = null;
+    };
+  }, []);
+
   const closeSidechat = (): void => {
     sidechatVisibleRef.current = false;
     setSidechatVisible(false);
     setSidechat(null);
   };
 
+  const onSidechatPromoted = (newSessionId: string): void => {
+    const originId = sessionId;
+    promoteRouteCancelRef.current?.();
+    promoteRouteCancelRef.current = null;
+    closeSidechat();
+    // 等 SideChatOverlay 卸载触发的 useBackIntercept history.back() / popstate 落定后再换路由，
+    // 防止 replaceState 覆盖虚拟 modal 帧留下孤立父历史帧。
+    let settled = false;
+    const cancel = runAfterBackInterceptSettled(
+      () => {
+        settled = true;
+        promoteRouteCancelRef.current = null;
+        if (!mountedRef.current || activeSessionIdRef.current !== originId) return;
+        replaceSessionRoute(originId, newSessionId);
+      },
+      { expectClose: true },
+    );
+    if (!settled) promoteRouteCancelRef.current = cancel;
+  };
+
   const resetSidechatOnSwitch = (): void => {
+    promoteRouteCancelRef.current?.();
+    promoteRouteCancelRef.current = null;
     sidechatVisibleRef.current = false;
     setSidechatVisible(false);
     setSidechat(null);
@@ -1001,6 +1036,7 @@ export function useSessionActions({
     runSidechatOpen,
     openSidechat,
     closeSidechat,
+    onSidechatPromoted,
     resetSidechatOnSwitch,
     showCron,
     setShowCron,

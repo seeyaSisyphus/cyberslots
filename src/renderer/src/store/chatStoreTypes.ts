@@ -297,6 +297,8 @@ export interface ChatState {
   /** 提问回退事务进行中（按会话）：确认弹窗立即关闭，进度改为非阻塞角标；
    *  该会话在回退完成前禁止再次回退/直接投递，但允许切换到其他对话。 */
   undoing: Record<string, boolean>;
+  /** 正在转正为正式对话的 sidechat 会话 id 映射（跨 tab 卸载/重挂保持 UI 门禁）。 */
+  promotingSidechats: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
    *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
   composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[]; nonce: number } | undefined>;
@@ -668,6 +670,8 @@ export interface ChatState {
   adoptBranchedSession(meta: SessionMeta, opts?: { switchTo?: boolean }): void;
   /** 新建一个 sidechat 分支（总是 fork 新会话），返回分支会话 id。 */
   openSidechat(parentId: string): Promise<string>;
+  /** 将活跃只读 sidechat 转正为挂在原父会话下的正式 fork（保留原 sidechat 不关闭，新对话收起右侧面板并自动切换）。 */
+  promoteSidechat(sidechatId: string): Promise<SessionMeta | null>;
   /** 切换到宿主会话并展开右侧 dock 定位到指定（或优先级最高/首个）sidechat 分支。 */
   openSidechatBranch(parentId: string, branchId?: string): void;
   /** 关 sidechat tab = 彻底清理：删除分支会话（引擎/消息/侧栏一并移除）。 */

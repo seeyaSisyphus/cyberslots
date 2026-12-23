@@ -162,6 +162,7 @@ export const IPC = {
   sessionExport: 'session:export',
   sessionExportLogs: 'session:export-logs',
   sessionFork: 'session:fork',
+  sessionPromoteSidechat: 'session:promote-sidechat',
   sessionForkEngine: 'session:fork-engine',
   sessionEngineSwitchPlan: 'session:engine-switch-plan',
   sessionCompact: 'session:compact',
@@ -2141,6 +2142,8 @@ export interface CyberSlotsApi {
   /** 导出单会话诊断日志包（消息 + 相关程序日志 + 环境/脱敏设置，问题反馈用）。 */
   sessionExportLogs(sessionId: string): Promise<SessionExportResult>;
   sessionFork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
+  /** 将活跃只读 Sidechat 分支转正为挂在原父会话下的正式 fork（保留原 Sidechat）。 */
+  sessionPromoteSidechat(sidechatId: string, opId?: string): Promise<SessionMeta>;
   /** 切引擎预检（纯测量，无副作用）：先问一次，再决定是否弹决策框 / 换模型。 */
   sessionEngineSwitchPlan(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<EngineSwitchPlan>;
   /** 切引擎。opts.handover 缺省 = 全量交接；全量超出目标窗口时拒绝

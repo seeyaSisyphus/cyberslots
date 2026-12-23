@@ -121,6 +121,7 @@ export interface SessionDispatchPort {
   ): Promise<void>;
   controlGoal(sessionId: string, action: GoalControlAction): Promise<void>;
   fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
+  promoteSidechat?(sidechatId: string, opId?: string): Promise<SessionMeta>;
   forkToEngine?(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<SessionMeta>;
   warmUp(sessionId: string): Promise<void>;
   rename(sessionId: string, title: string): void;
@@ -631,6 +632,14 @@ export class SessionDispatchAppService {
     }
     const created = await this.deps.sessions.fork(sessionId, opts);
     return this.deps.cronAttachRail ? this.deps.cronAttachRail(created, sessionId) : created;
+  }
+
+  /** 将只读 sidechat 分支转正为挂在原父会话下的正式 fork（保留原 sidechat、不挂 cronRail）。 */
+  async promoteSidechat(sidechatId: string, opId?: string): Promise<SessionMeta> {
+    if (!this.deps.sessions.promoteSidechat) {
+      throw new AppCodedError('internal', 'promoteSidechat unavailable');
+    }
+    return this.deps.sessions.promoteSidechat(sidechatId, opId);
   }
 
   async forkToEngine(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<SessionMeta> {

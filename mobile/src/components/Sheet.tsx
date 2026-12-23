@@ -204,7 +204,7 @@ export function Sheet({
               : high
                 ? '88vh'
                 : undefined,
-            pointerEvents: 'auto',
+            pointerEvents: leaving ? 'none' : 'auto',
           }}
           onClick={(e) => e.stopPropagation()}
           onTouchStart={onTouchStart}

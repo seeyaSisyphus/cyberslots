@@ -775,6 +775,7 @@ export function createSessionRoutes(getHost: () => RpcSessionRouteHost): RpcRout
     'session.forkToEngine': (params) => sessionControlHandlers.sessionForkToEngine(getHost().sessionControlHost(), params),
     'session.engineSwitchPlan': (params) => sessionControlHandlers.sessionEngineSwitchPlan(getHost().sessionControlHost(), params),
     'sidechat.open': (params) => sessionControlHandlers.sidechatOpen(getHost().sessionControlHost(), params),
+    'sidechat.promote': (params) => sessionControlHandlers.sidechatPromote(getHost().sessionControlHost(), params),
     'sidechat.close': (params) => getHost().sidechatClose(params),
     'approval.respond': (params) => sessionControlHandlers.approvalRespond(getHost().sessionControlHost(), params),
     'xagent.tasks': dispatchXAgent('xagent.tasks'),
