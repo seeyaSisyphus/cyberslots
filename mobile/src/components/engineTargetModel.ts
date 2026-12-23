@@ -1,5 +1,5 @@
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { engineHasStaticModelCatalog } from '@shared/engineModelCatalog';
+import { canonicalizeEngineModelId, engineHasStaticModelCatalog, wireModelEffortMeta } from '@shared/engineModelCatalog';
 import {
   resolveEngineTargetDefaults,
   type EngineResolvedTargetFields,
@@ -66,6 +66,7 @@ export function xagentOverrideModelLabel(
 }
 
 /** 移动端基于 wire catalog 与 `settings.engineDefaults` 的统一目标派生门面。 */
+
 export function deriveEngineTargetModel({
   engine,
   target,
@@ -79,26 +80,37 @@ export function deriveEngineTargetModel({
 }: EngineTargetModelInput): EngineTargetModelState {
   const seg = engine ? catalog[engine] : undefined;
   const modelEntries = seg?.models ?? [];
+  const visibilityRows = seg?.visibility?.rows;
   const supportsPreset = Boolean(engine && engineSupportsAgentPreset(engine));
   const staticCatalog = engineHasStaticModelCatalog(engine);
   // 与桌面 engineModelCatalogKnown 对齐：除内置静态别名目录（claude）外，必须拿到非空模型列表才算目录就绪，
   // 防止 DSH 降级段（models: [] 但 presets 存活）或未拉到模型的空段被误判为已就绪并静默清空 effort。
-  const catalogKnown = Boolean(seg && (modelEntries.length > 0 || staticCatalog));
+  // 段存在且未降级时，模型非空或管理行键存在（哪怕 rows: []）都算目录就绪；
+  // 仅 presets 存活、无 visibility 的降级段不得误判为就绪。
+  const catalogKnown = Boolean(
+    seg && (staticCatalog || (seg.modelsDegraded !== true && (modelEntries.length > 0 || visibilityRows !== undefined))),
+  );
+  // 与桌面 `engineModelKnown` 同口径：隐藏模型虽从 `models` 被滤掉，但仍是「未知能力」，
+  // 以保留已存档位；元数据本身仍可从 `visibility.rows` 读取。
+  const canonicalModelIds = visibilityRows?.map((row) => row.slug) ?? modelEntries.map((model) => model.value);
+  const canonicalId = (id: string): string => canonicalizeEngineModelId(engine, id, canonicalModelIds);
   const isModelInCatalog = (id: string): boolean =>
-    Boolean(catalogKnown && id && (staticCatalog || modelEntries.some((m) => m.value === id)));
+    Boolean(catalogKnown && id && (staticCatalog || modelEntries.some((model) => model.value === canonicalId(id))));
 
   const resolved = resolveEngineTargetDefaults({
     target,
     engineDefaults: engine ? engineDefaults?.[engine] : undefined,
     catalogDefaultModelId: seg?.defaultModelId || modelEntries[0]?.value || '',
+    canonicalizeModelId: canonicalId,
     effortsForModel: (id) => {
-      const entry = id ? modelEntries.find((m) => m.value === id) : undefined;
-      if (entry) return entry.efforts ?? [];
+      const meta = wireModelEffortMeta(canonicalId(id), modelEntries, visibilityRows);
+      if (meta.known) return meta.efforts ?? [];
       return seg?.defaultEfforts?.length ? seg.defaultEfforts : undefined;
     },
     catalogDefaultEffortForModel: (id) => {
-      const entry = id ? modelEntries.find((m) => m.value === id) : undefined;
-      return entry?.defaultEffort ?? seg?.defaultEffort;
+      const meta = wireModelEffortMeta(canonicalId(id), modelEntries, visibilityRows);
+      if (meta.known) return meta.defaultEffort;
+      return seg?.defaultEffort;
     },
     dshPresets: showAgentPreset && supportsPreset && seg?.presets?.length ? seg.presets : undefined,
     catalogKnown,
@@ -113,8 +125,9 @@ export function deriveEngineTargetModel({
   const wireModels: WireModelOption[] = modelEntries.map((model) =>
     claudeLabels ? { ...model, label: claudeLabelOf(model.value) } : model,
   );
+  const canonicalEffectiveModel = resolved.effectiveModelId ? canonicalId(resolved.effectiveModelId) : '';
   const models = modelOptionsFromWire(wireModels, {
-    current: resolved.effectiveModelId,
+    current: canonicalEffectiveModel,
     visibilityRows: seg?.visibility?.rows,
     resolveGroup: (value) => resolveWireModelGroup(engine, value),
     labelFor: claudeLabels ? claudeLabelOf : undefined,
@@ -133,7 +146,7 @@ export function deriveEngineTargetModel({
   }
 
   const effectiveModel = resolved.effectiveModelId;
-  const selectedOpt = effectiveModel ? models.find((option) => option.value === effectiveModel) : undefined;
+  const selectedOpt = canonicalEffectiveModel ? models.find((option) => option.value === canonicalEffectiveModel) : undefined;
   const selectedModelParts = effectiveModel
     ? resolveModelDisplayParts(
         selectedOpt?.label ?? effectiveModel,
@@ -149,11 +162,11 @@ export function deriveEngineTargetModel({
     effortDisabled: efforts.length === 0,
     supportsPreset: Boolean(showAgentPreset && supportsPreset),
     modelShortText: effectiveModel
-      ? formatSelectedModelLabel(models, effectiveModel, isMultiProvider, effectiveModel)
+      ? formatSelectedModelLabel(models, canonicalEffectiveModel, isMultiProvider, effectiveModel)
       : '',
     ...(selectedModelParts ? { selectedModelParts } : {}),
     isMultiProvider,
     catalogKnown,
-    modelKnown: isModelInCatalog(effectiveModel),
+    modelKnown: isModelInCatalog(canonicalEffectiveModel),
   };
 }

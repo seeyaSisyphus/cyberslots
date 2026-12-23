@@ -37,7 +37,7 @@ import { isSwarmSnapshot } from '@shared/swarmRail';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
-import { engineModelDefault } from '@shared/engineModelCatalog';
+import { resolveSessionEffortCatalog } from './chatStoreEffortCatalog';
 import { resolveFoldProfile, type FoldProfile } from '@shared/transcriptFold';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
 import { appendPendingMessage } from './pendingMessages';
@@ -1175,28 +1175,16 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 持久状态（KAP 服务端/claude /effort/omp），重启后 override 清空，
     // 不显式下发会静默沿用残留档，界面与实际运行脱节。explicit=false（opencode
     // 目录无默认档字段且未显选）或 undefined（无档位面）→ 不下发，跟随引擎当前档。
-    const effortMeta = get().sessions.find((m) => m.id === sessionId);
-    const effortModels = get().ui[sessionId]?.models;
-    const defaultActiveModel =
-      !effortModels?.current && !effortMeta?.modelId && effortMeta
-        ? engineModelDefault(effortMeta.engine, {
-            snap: null,
-            settings: get().settings ?? undefined,
-            ompCatalog: get().ompCatalog ?? null,
-            ocCatalog: get().opencodeCatalog ?? null,
-            dshCatalog: get().dshCatalog ?? null,
-            piModels: get().piModels,
-            antigravityModels: antigravityModelsForSession(get(), effortMeta.antigravityAccountSlot),
-            lang: get().settings?.language ?? 'zh',
-          })
-        : '';
+    const { meta: effortMeta, models: effortModels, sessionCodex, defaultActiveModel } =
+      resolveSessionEffortCatalog(get(), sessionId);
     const effectiveEffort = resolveEffectiveEffort({
       engine: effortMeta?.engine,
       override: efforts[sessionId],
       activeModel: effortModels?.current || effortMeta?.modelId || defaultActiveModel || effortModels?.available[0] || '',
       kimiModels: get().kimiModels,
-      codexCatalog: get().codexCatalog,
-      codexDefaultEffort: get().codexDefaultEffort,
+      codexCatalog: sessionCodex.catalog,
+      codexDefaultEffort: sessionCodex.defaultEffort,
+      codexCatalogReady: sessionCodex.catalogReady,
       kimiCatalog: effortModels?.catalog,
       opencodeCatalog: get().opencodeCatalog,
       ompCatalog: get().ompCatalog,

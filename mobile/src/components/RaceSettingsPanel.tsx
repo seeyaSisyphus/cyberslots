@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, RACE_ROLES, sanitizeRaceMaxRepairRounds, type RaceMaxRepairRounds } from '@shared/race';
 import { RACE_ADOPT_STRATEGIES } from '@shared/raceSettings';
 import { BrandSpinner } from './BrandSpinner';
+import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { RaceRoleConfigList } from './race/RaceRoleConfigList';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
@@ -95,6 +96,14 @@ export function RaceSettingsPanel({
   }
 
   const currentMode = race.defaultPreJudgeMode ?? 'off';
+  const catalogEngineIds = [
+    ...RACE_ROLES.filter((role) => role !== 'racerC' || race.enableRacerC),
+    ...(currentMode === 'suggest' || currentMode === 'auto' ? ['preJudge' as const] : []),
+  ].map((role) => role === 'preJudge'
+    ? race.roles.preJudge?.engine ?? race.roles.judge?.engine
+    : race.roles[role]?.engine)
+    .filter((id): id is NonNullable<typeof id> => Boolean(id));
+  const catalogDegraded = catalogEngineIds.some((id) => catalog[id]?.modelsDegraded === true || !catalog[id]);
   const strategies = RACE_ADOPT_STRATEGIES.filter((strategy) => race.enableRacerC || !strategy.endsWith('C'));
   const strategyOptions: SelectOption<RemoteRaceAdoptStrategy>[] = strategies.map((strategy) => ({
     value: strategy,
@@ -118,7 +127,13 @@ export function RaceSettingsPanel({
 
   return (
     <>
-      {catalogError && (
+      <EngineCatalogDegradedNotice
+        catalog={catalog}
+        engineIds={catalogEngineIds}
+        onRetry={onRetry}
+        loading={catalogLoading}
+      />
+      {catalogError && !catalogLoading && !catalogDegraded && (
         <div className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-bg-panel px-3.5 py-2 text-[11.5px] text-ink-faint">
           <span>{t('engineCatalogStale')}</span>
           <button

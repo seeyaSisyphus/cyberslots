@@ -103,6 +103,24 @@ export interface SessionProviderScope {
 }
 
 /** 单个 Codex Provider 的目录发现结果（纯发现态，不改动会话状态）。 */
+export function mergeCodexCatalogModels(
+  primary: readonly CodexCatalogModel[],
+  fallback: readonly CodexCatalogModel[],
+): CodexCatalogModel[] {
+  const remaining = new Map(fallback.map((model) => [model.slug, model]));
+  const out: CodexCatalogModel[] = [];
+  for (const model of primary) {
+    if (!model.slug || remaining.has(model.slug) === false && out.some((entry) => entry.slug === model.slug)) continue;
+    const base = remaining.get(model.slug);
+    const merged = base ? { ...base, ...model } : model;
+    if (base?.isDefault || model.isDefault) merged.isDefault = true;
+    out.push(merged);
+    remaining.delete(model.slug);
+  }
+  for (const model of remaining.values()) out.push(model);
+  return out;
+}
+
 export interface CodexProviderCatalog {
   readonly providerId: string;
   readonly providerLabel: string;
@@ -111,6 +129,7 @@ export interface CodexProviderCatalog {
   readonly defaultEffort?: string;
   readonly source: 'catalog-json' | 'probe' | 'endpoint' | 'profiles' | 'fallback';
   readonly ready: boolean;
+  readonly catalogReady?: boolean;
   readonly error?: string;
 }
 
@@ -245,13 +264,14 @@ export function buildCodexSessionProviderScope(input: {
 }): SessionProviderScope | undefined {
   const snap = input.snapshot;
   if (!snap) return undefined;
+  const providers = snap.providers ?? [];
 
   const activeConfigProvider = snap.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
   const current = resolveCodexEffectiveProviderId(input.sessionProviderId, snap.activeProvider);
   const choices: SessionProviderChoice[] = [];
   const seen = new Set<string>();
 
-  const hasCustomOpenAiTable = snap.providers.some((p) => p.id === DEFAULT_CODEX_PROVIDER_ID);
+  const hasCustomOpenAiTable = providers.some((p) => p.id === DEFAULT_CODEX_PROVIDER_ID && p.invalidReason);
   const includeBuiltinOpenAi =
     !hasCustomOpenAiTable &&
     (activeConfigProvider === DEFAULT_CODEX_PROVIDER_ID ||
@@ -264,6 +284,8 @@ export function buildCodexSessionProviderScope(input: {
     const openAiReady =
       isCodexAuthed(snap.authMode) ||
       (activeConfigProvider === DEFAULT_CODEX_PROVIDER_ID && snap.requiresOpenaiAuth === false);
+    const openAiDefaultModel = providers.find((p) => p.id === DEFAULT_CODEX_PROVIDER_ID)?.profileModel
+      ?? (activeConfigProvider === DEFAULT_CODEX_PROVIDER_ID ? snap.model : undefined);
     choices.push({
       id: DEFAULT_CODEX_PROVIDER_ID,
       label: codexProviderDisplayLabel(DEFAULT_CODEX_PROVIDER_ID),
@@ -271,15 +293,32 @@ export function buildCodexSessionProviderScope(input: {
       authKind: 'openai-auth',
       isBuiltin: true,
       ...(activeConfigProvider === DEFAULT_CODEX_PROVIDER_ID ? { isDefault: true } : {}),
-      ...(activeConfigProvider === DEFAULT_CODEX_PROVIDER_ID && snap.model ? { defaultModel: snap.model } : {}),
+      ...(openAiDefaultModel ? { defaultModel: openAiDefaultModel } : {}),
       // 认证探针尚未确认时（unknown）不得谎报 openai-auth-missing，改透 authUnknown。
       ...(!openAiReady && authUnknown ? { authUnknown: true } : {}),
       ...(!openAiReady && !authUnknown ? { unavailableReason: 'openai-auth-missing' } : {}),
     });
   }
 
-  for (const p of snap.providers) {
+  for (const p of providers) {
     if (!p.id || seen.has(p.id)) continue;
+    if (p.isBuiltin) {
+      if (!CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(p.id)) continue;
+      seen.add(p.id);
+      const isDefault = p.id === activeConfigProvider;
+      const defaultModel = p.profileModel || (isDefault ? snap.model : undefined);
+      choices.push({
+        id: p.id,
+        label: codexProviderDisplayLabel(p.id, providers),
+        ready: p.ready ?? p.hasKey,
+        authKind: 'builtin-local',
+        isBuiltin: true,
+        ...(isDefault ? { isDefault: true } : {}),
+        ...(defaultModel ? { defaultModel } : {}),
+      });
+      continue;
+    }
+    if (p.id === DEFAULT_CODEX_PROVIDER_ID && !p.invalidReason) continue;
     seen.add(p.id);
     const isDefault = p.id === activeConfigProvider;
     const ready = p.invalidReason ? false : (p.ready ?? p.hasKey);
@@ -290,7 +329,7 @@ export function buildCodexSessionProviderScope(input: {
         : '';
     choices.push({
       id: p.id,
-      label: codexProviderDisplayLabel(p.id, snap.providers),
+      label: codexProviderDisplayLabel(p.id, providers),
       ready,
       ...(p.authKind ? { authKind: p.authKind } : {}),
       ...(isDefault ? { isDefault: true } : {}),
@@ -301,20 +340,38 @@ export function buildCodexSessionProviderScope(input: {
     });
   }
 
+  if (CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(activeConfigProvider) && !seen.has(activeConfigProvider)) {
+    seen.add(activeConfigProvider);
+    const activeProfile = providers.find((provider) => provider.id === activeConfigProvider);
+    const defaultModel = activeProfile?.profileModel || snap.model;
+    choices.unshift({
+      id: activeConfigProvider,
+      label: codexProviderDisplayLabel(activeConfigProvider, providers),
+      ready: true,
+      authKind: 'builtin-local',
+      isBuiltin: true,
+      isDefault: true,
+      ...(defaultModel ? { defaultModel } : {}),
+    });
+  }
+
   if (current && !seen.has(current)) {
     const isBuiltinNonOpenAi = CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(current);
+    const defaultModel = providers.find((provider) => provider.id === current)?.profileModel
+      || (current === activeConfigProvider ? snap.model : undefined);
     choices.unshift({
       id: current,
-      label: codexProviderDisplayLabel(current, snap.providers),
+      label: codexProviderDisplayLabel(current, providers),
       ready: isBuiltinNonOpenAi,
       ...(isBuiltinNonOpenAi ? { authKind: 'builtin-local' as const, isBuiltin: true } : {}),
       ...(current === activeConfigProvider ? { isDefault: true } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
       ...(!isBuiltinNonOpenAi ? { unavailableReason: 'provider-not-found' } : {}),
     });
   }
 
   const currentChoice = choices.find((c) => c.id === current);
-  const currentLabel = currentChoice?.label || codexProviderDisplayLabel(current, snap.providers);
+  const currentLabel = currentChoice?.label || codexProviderDisplayLabel(current, providers);
   const realChoiceCount = choices.filter(
     (c) => c.unavailableReason !== 'provider-not-found' && c.unavailableReason !== 'openai-auth-missing',
   ).length;
@@ -355,6 +412,48 @@ export function resolveSessionProviderDisplayParts(
   };
 }
 
+export function resolveCodexEffectiveProviderForSession(input: {
+  sessionProviderId?: string;
+  codexSnap: Pick<CodexConfigSnapshot, 'activeProvider' | 'providers' | 'authMode' | 'requiresOpenaiAuth' | 'model' | 'providerConfigIssue'> | null | undefined;
+}): string {
+  const activeProvider = input.codexSnap?.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
+  const scope = input.codexSnap
+    ? buildCodexSessionProviderScope({ snapshot: input.codexSnap, sessionProviderId: input.sessionProviderId })
+    : undefined;
+  const currentChoice = scope?.providers.find((choice) => choice.id === scope.current);
+  return currentChoice?.unavailableReason === 'provider-not-found' && scope?.effectiveMultiProvider !== true
+    ? activeProvider
+    : scope?.current ?? resolveCodexEffectiveProviderId(input.sessionProviderId, input.codexSnap?.activeProvider);
+}
+
+export function resolveCodexActiveProviderCatalog(input: {
+  profile?: Pick<CodexConfigProvider, 'profileModel' | 'profileModels' | 'profileCatalogRef' | 'profileEffort'>;
+  entry?: CodexProviderCatalog;
+  globalCatalog: readonly CodexCatalogModel[];
+  globalDefaultModel?: string;
+  globalDefaultEffort?: string;
+}): {
+  catalog: CodexCatalogModel[];
+  defaultModel?: string;
+  defaultEffort?: string;
+  catalogReady: boolean;
+} {
+  const profile = input.profile;
+  const trustedEntry = input.entry && !input.entry.error && input.entry.catalogReady !== false && input.entry.models.length > 0
+    ? input.entry
+    : undefined;
+  const profileModels = (profile?.profileModels ?? []).map((slug) => ({ slug }));
+  const base = profile?.profileCatalogRef ? [] : input.globalCatalog;
+  const models = mergeCodexCatalogModels(profileModels, mergeCodexCatalogModels(trustedEntry?.models ?? [], base));
+  const defaultModel = profile?.profileModel ?? trustedEntry?.defaultModel ?? input.globalDefaultModel;
+  return {
+    catalog: mergeCodexCatalogModels(defaultModel ? [{ slug: defaultModel }] : [], models),
+    defaultModel,
+    defaultEffort: profile?.profileEffort ?? trustedEntry?.defaultEffort ?? input.globalDefaultEffort,
+    catalogReady: !profile?.profileCatalogRef || trustedEntry !== undefined,
+  };
+}
+
 /** 按会话绑定的 Codex Provider 挑选有效目录与默认思考档/模型（无显式绑定或场景 A 才回退全局默认目录）。 */
 export function resolveCodexCatalogForSession(input: {
   engine: EngineId | string | undefined;
@@ -383,27 +482,33 @@ export function resolveCodexCatalogForSession(input: {
     };
   }
   const activeConfigProvider = input.codexSnap?.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
-  const effectiveProviderId = resolveCodexEffectiveProviderId(
-    input.sessionProviderId,
-    input.codexSnap?.activeProvider,
-  );
-  const scope = buildCodexSessionProviderScope({
-    snapshot: input.codexSnap,
+  const effectiveProviderId = resolveCodexEffectiveProviderForSession({
     sessionProviderId: input.sessionProviderId,
+    codexSnap: input.codexSnap,
   });
-  if (scope?.effectiveMultiProvider && effectiveProviderId !== activeConfigProvider) {
-    const entry = input.codexProviderCatalogs?.[effectiveProviderId];
+  const entry = input.codexProviderCatalogs?.[effectiveProviderId];
+  if (effectiveProviderId !== activeConfigProvider) {
+    if (entry) {
+      return {
+        catalog: mergeCodexCatalogModels(entry.defaultModel ? [{ slug: entry.defaultModel }] : [], entry.models),
+        defaultEffort: input.codexSnap?.providers?.find((provider) => provider.id === effectiveProviderId)?.profileEffort ?? entry.defaultEffort,
+        defaultModel: entry.defaultModel,
+        catalogReady: entry.error === undefined && entry.models.length > 0,
+      };
+    }
     return {
-      catalog: entry?.models ? [...entry.models] : [],
-      defaultEffort: entry?.defaultEffort,
-      defaultModel: entry?.defaultModel,
-      catalogReady: entry !== undefined,
+      catalog: [],
+      defaultEffort: undefined,
+      defaultModel: undefined,
+      catalogReady: false,
     };
   }
-  return {
-    catalog: input.globalCatalog,
-    defaultEffort: input.globalDefaultEffort,
-    defaultModel: input.globalDefaultModel,
-    catalogReady: true,
-  };
+  const activeProfile = input.codexSnap?.providers?.find((provider) => provider.id === activeConfigProvider);
+  return resolveCodexActiveProviderCatalog({
+    profile: activeProfile,
+    entry,
+    globalCatalog: input.globalCatalog,
+    globalDefaultModel: activeProfile?.profileCatalogRef ? input.codexSnap?.model : input.globalDefaultModel,
+    globalDefaultEffort: input.globalDefaultEffort,
+  });
 }

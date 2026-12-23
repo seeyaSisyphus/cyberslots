@@ -15,6 +15,7 @@ import { applyEnvelope, applyEnvelopeBatch, useChatStore } from './chatStore';
 import { hasPromptDispatchTrackForTest, sessionTurnBusy } from './chatStoreHelpers';
 import { cleanupSessionRuntime, resetQueueDispatchForTest } from './chatStoreRuntime';
 import { buildStorePatchForRemovedSessions } from './sessionMemoryLifecycle';
+import type { ChatSetFn } from './chatStoreTypes';
 import {
   applyDesktopEnvelope,
   applyDesktopEnvelopeBatch,
@@ -58,6 +59,44 @@ describe('desktopEventProjector', () => {
       dispatching: {},
       queues: {},
     });
+  });
+
+  it('models.update without explicit catalog does not roll back newer global KAP catalog', () => {
+    useChatStore.setState({ kimiCatalog: [{ model: 'new-kap' }] });
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: SID,
+      ts: Date.now(),
+      event: { type: 'models.update', current: 'm-old', available: ['m-old'] },
+    });
+    expect(useChatStore.getState().kimiCatalog).toEqual([{ model: 'new-kap' }]);
+  });
+
+  it.each(['single', 'batch'] as const)('%s path does not copy a retained runtimePatch catalog into the global cache', (path) => {
+    const set: ChatSetFn = (fn) => useChatStore.setState(fn);
+    applyEnvelope(set, useChatStore.getState, {
+      sessionId: SID,
+      ts: 100,
+      event: { type: 'models.update', current: 'old', available: ['old'], catalog: [{ model: 'old-kap' }] },
+    });
+    useChatStore.setState({ kimiCatalog: [{ model: 'new-kap' }] });
+    const envelope: EngineEventEnvelope = {
+      sessionId: SID,
+      ts: 101,
+      event: { type: 'usage.update', used: 1, size: 8000 },
+      runtimePatch: { models: { current: 'old', available: ['old'], catalog: [{ model: 'old-kap' }] } },
+    };
+    if (path === 'single') applyEnvelope(set, useChatStore.getState, envelope);
+    else applyEnvelopeBatch(set, useChatStore.getState, [
+      envelope,
+      {
+        sessionId: SID,
+        ts: 102,
+        event: { type: 'usage.update', used: 2, size: 8000 },
+        runtimePatch: { usage: { used: 2, size: 8000 } },
+      },
+    ]);
+    expect(useChatStore.getState().ui[SID]?.models.catalog).toEqual([{ model: 'old-kap' }]);
+    expect(useChatStore.getState().kimiCatalog).toEqual([{ model: 'new-kap' }]);
   });
 
   it('drops stale sequence numbers, isolates tool-approval lane, and accepts epoch bumps + unsequenced frames', () => {
@@ -124,6 +163,13 @@ describe('desktopEventProjector', () => {
       event: { type: 'models.update', current: 'm-reboot', available: ['m1', 'm-reboot'] },
     });
     expect(useChatStore.getState().ui[SID]?.models.current).toBe('m-reboot');
+
+    // 最新会话目录同步全局 KAP 缓存，防止设置页拿旧全局目录。
+    useChatStore.setState({ kimiCatalog: [{ model: 'old-kap' }] });
+    feed({
+      event: { type: 'models.update', current: 'm-kap', available: ['m-kap'], catalog: [{ model: 'new-kap', provider: 'kimi' }] },
+    });
+    expect(useChatStore.getState().kimiCatalog).toEqual([{ model: 'new-kap', provider: 'kimi' }]);
 
     // Unsequenced frames (tests / synthetic internal notes) bypass sequence cursor.
     feed({

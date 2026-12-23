@@ -28,6 +28,7 @@ import {
   planModeSupported,
   type EngineEvent,
   type EngineEventEnvelope,
+  type KimiCatalogModel,
   type PermissionMode,
   type SessionMeta,
   type TurnRetryViewState,
@@ -57,6 +58,7 @@ import {
   triggerFoldResyncIfNeeded,
 } from './pendingMessages';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
+import { kimiCatalogFromRuntimeUpdate, mergeKimiCatalogFromRuntimePatch, syncKimiRuntimeCatalog } from './kimiCatalogSync';
 import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
@@ -285,6 +287,7 @@ function processBatchableEnvelopes(
   const sessionsSnapshot = get().sessions;
   const missingAnchors: Array<{ sessionId: string; afterId: string }> = [];
   const updaters = new Map<string, (ui: SessionUiState) => SessionUiState>();
+  let latestKimiCatalog: readonly KimiCatalogModel[] | undefined;
 
   for (const [sessionId, plan] of perSession) {
     const sessionCtx =
@@ -304,6 +307,10 @@ function processBatchableEnvelopes(
       if (plan.runtimeSteps.length > 0 && sessionCtx) {
         for (const step of plan.runtimeSteps) {
           const patch = resolveRuntimePatch(next, step.event, step.runtimePatch, sessionCtx.planModeAllowed);
+          latestKimiCatalog = mergeKimiCatalogFromRuntimePatch(
+            latestKimiCatalog,
+            kimiCatalogFromRuntimeUpdate(step.event),
+          );
           if (patch) {
             next = applyRuntimePatchToUi(
               next,
@@ -325,6 +332,9 @@ function processBatchableEnvelopes(
   }
 
   host.mutateUiBatch!(set, updaters);
+  // KAP 目录是 server 级而非单会话私有：最新 models.update.catalog 同步全局缓存，
+  // 防止设置页仍拿旧全局目录覆盖刚更新的会话目录。
+  syncKimiRuntimeCatalog(set, latestKimiCatalog);
 
   for (const miss of missingAnchors) {
     projectorPerfTracker.noteRehydrate('missingAnchor');
@@ -1008,6 +1018,7 @@ function processDesktopEnvelope(
     metaPatch?.permissionMode ?? sessionMeta?.permissionMode ?? 'default';
 
   // 单次 mutateUi 原子合并 lastActivityAt + ops + runtimePatch + session.status 时间戳/待审批，消除每信封 2–4 次连续 set() 广播。
+  let latestKimiCatalog: readonly KimiCatalogModel[] | undefined;
   const now = Date.now();
   const isStatusEvent = event.type === 'session.status';
   const wasTurnBusy = isStatusEvent ? host.sessionTurnBusy(get, sessionId) : false;
@@ -1028,6 +1039,7 @@ function processDesktopEnvelope(
     }
     if (needsRuntimePatch) {
       const patch = resolveRuntimePatch(next, event, runtimePatch, planModeAllowed);
+      latestKimiCatalog = mergeKimiCatalogFromRuntimePatch(latestKimiCatalog, kimiCatalogFromRuntimeUpdate(event));
       if (patch) {
         next = applyRuntimePatchToUi(next, patch, planModeAllowed, fallbackPermissionMode);
         next.models = preserveCodexMetaModelCurrent(next.models, event);
@@ -1047,6 +1059,7 @@ function processDesktopEnvelope(
     return next;
   });
 
+  syncKimiRuntimeCatalog(set, latestKimiCatalog);
   const curUi = get().ui[sessionId];
   if (ops?.length) {
     applyLiveTailOps(sessionId, ops, Boolean(curUi?.hydrated));

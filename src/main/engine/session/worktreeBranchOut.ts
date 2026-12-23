@@ -87,7 +87,7 @@ export interface WorktreeBranchOutHost {
   currentModelFor: (sessionId: string) => string;
   usageSnapshotFor: (sessionId: string) => { used: number; size: number } | undefined;
   replaySeedBudgetFor: (sessionId: string) => Promise<number>;
-  forkWindowFor: (engine: EngineId, modelId: string, persisted?: number) => Promise<number | undefined>;
+  forkWindowFor: (engine: EngineId, modelId: string, persisted?: number, codexProviderId?: string) => Promise<number | undefined>;
   supportsRuntimeFork: (engine: EngineId) => boolean;
   ensureRuntime: (s: LiveSession) => Promise<void>;
   resolveInheritedAntigravitySlot: (
@@ -97,7 +97,7 @@ export interface WorktreeBranchOutHost {
   ) => { slot: SessionMeta['antigravityAccountSlot']; changed: boolean };
   inheritedBranchTitle: (meta: SessionMeta) => string;
   agyRecovery?: Partial<Pick<SessionAccountRecovery, 'isSlotModelUnavailable' | 'clampEffortForSlot'>>;
-  resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
+  resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
   persistMetas: () => void;
   notifyMetasChanged: () => void;
   prompt: (
@@ -174,8 +174,8 @@ function ineligibleErrorMessage(pre: WorktreeIsolatePrecheck): string {
       );
     case 'multi-root-unverifiable':
       return L(
-        '多根目录工作区暂不支持从会话中途派生隔离 Worktree（multi-root-unverifiable）',
-        'Multi-root workspaces are not eligible to branch into an isolated worktree mid-session (multi-root-unverifiable)',
+        '多目录工作区仅在确认所有目录均无未提交改动时可派生隔离 Worktree，请先提交或还原改动后重试（multi-root-unverifiable）',
+        'Multi-root workspaces can branch only when every folder is verified free of uncommitted changes; commit or revert changes and retry (multi-root-unverifiable)',
       );
     case 'not-git':
       return L(
@@ -246,9 +246,6 @@ export async function evaluateWorktreeIsolateEligibility(
   if (roots.length === 0) {
     return rejectPrecheck(sessionId, 'not-git');
   }
-  if (roots.length > 1) {
-    return rejectPrecheck(sessionId, 'multi-root-unverifiable');
-  }
 
   const chk = await host.inspectChangesForIsolate(s.meta.id, roots[0]!);
   if (
@@ -293,6 +290,18 @@ export async function evaluateWorktreeIsolateEligibility(
     });
   }
   const externalChangedCount = gitInfo.externalSessionChangedCount ?? 0;
+  if (
+    roots.length > 1 &&
+    (gitInfo.sourceDirtyCheckFailed || chk.changedCount > 0 || gitInfo.sourceDirtyCount > 0)
+  ) {
+    // 多根先只开放零改动通道：不做跨仓提交态归因；任一根脏或探测失败都 fail-closed。
+    return rejectPrecheck(sessionId, 'multi-root-unverifiable', {
+      changedCount: Math.max(chk.changedCount, gitInfo.sourceDirtyCount),
+      baseBranches: gitInfo.baseBranches,
+      sourceDirtyCount: gitInfo.sourceDirtyCount,
+      ...(externalChangedCount > 0 ? { externalChangedCount } : {}),
+    });
+  }
   if (chk.changedCount > 0) {
     if (gitInfo.sessionCommitCheckFailed) {
       return rejectPrecheck(sessionId, 'shadow-unavailable', {
@@ -451,7 +460,7 @@ async function prepareBranchHandover(
     const effectiveHistory = (
       await resolveCompactedHistory(src.meta, history, (sid) => host.sessions.get(sid)?.meta)
     ).messages;
-    forkWindow = await host.forkWindowFor(engine, branchModel, src.meta.contextWindow);
+    forkWindow = await host.forkWindowFor(engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId);
     const seedSource = host.hydrateUnfinishedSubagents
       ? host.hydrateUnfinishedSubagents(src.meta.id, effectiveHistory)
       : effectiveHistory;
@@ -466,7 +475,7 @@ async function prepareBranchHandover(
   }
 
   const contextWindow = branchFallback
-    ? ((await host.resolveModelContextWindow(engine, branchModel)) ?? forkWindow ?? src.meta.contextWindow)
+    ? ((await host.resolveModelContextWindow(engine, branchModel, src.meta.codexProviderId)) ?? forkWindow ?? src.meta.contextWindow)
     : (src.meta.contextWindow ?? forkWindow);
 
   return {
@@ -508,9 +517,8 @@ async function branchSessionToWorktreeLocked(
   }
 
   const roots = host.effectiveWorkspaceRoots(src.meta);
-  const sourceRoot = roots[0]!;
   const created = await host.worktree.create(
-    [sourceRoot],
+    roots,
     src.meta.engine,
     customBranch || undefined,
     customBranch
@@ -537,7 +545,7 @@ async function branchSessionToWorktreeLocked(
         );
       });
 
-    const isolateNote = worktreeIsolateNote(created.worktree.branch, newCwd, sourceRoot);
+    const isolateNote = worktreeIsolateNote(created.worktree.branch, newCwd, roots, newRoots);
     const handover = await prepareBranchHandover(host, src, newCwd, {
       forceSeedOnly: Boolean(req.exitPlanMode || req.forPlan),
       extraSeedText: isolateNote,

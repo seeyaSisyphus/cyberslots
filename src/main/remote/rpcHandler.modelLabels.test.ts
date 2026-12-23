@@ -112,7 +112,12 @@ const KIMI_META = {
   sidechat: false,
 } as unknown as SessionMeta;
 
-function makeHandler(extra: SessionMeta[] = [], opts: { opencodeModels?: Array<{ slug: string; providerID: string; providerName: string; modelID: string; displayName?: string }> } = {}): {
+function makeHandler(extra: SessionMeta[] = [], opts: {
+  opencodeModels?: Array<{ slug: string; providerID: string; providerName: string; modelID: string; displayName?: string }>;
+  kimiSnapshot?: () => Promise<{ models: KimiCatalogModel[]; revision: number }>;
+  kimiCatalog?: () => Promise<KimiCatalogModel[]>;
+  kimiRevision?: () => number;
+} = {}): {
   rpc: RpcHandler;
   labelCalls: Array<{ engine: string; labels: Record<string, string> }>;
   fallbackCalls: Array<{ engine: string; models: string[] }>;
@@ -139,7 +144,9 @@ function makeHandler(extra: SessionMeta[] = [], opts: { opencodeModels?: Array<{
         effortCalls.push(args);
         return { efforts: ['low', 'medium'], defaultEffort: 'low' };
       },
-      kimiCatalog: async () => kimiCatalog,
+      kimiCatalog: opts.kimiCatalog ?? (async () => kimiCatalog),
+      ...(opts.kimiSnapshot ? { kimiCatalogSnapshot: opts.kimiSnapshot } : {}),
+      ...(opts.kimiRevision ? { kimiCatalogRevision: opts.kimiRevision } : {}),
       isUndoing: () => false,
     } as never,
     ...(opts.opencodeModels
@@ -220,6 +227,46 @@ describe('session.warmUp — 目录模型展示名水合', () => {
     const h = makeHandler();
     await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
     expect(h.labelCalls).toEqual([]);
+  });
+});
+
+describe('session.warmUp — kimi 目录 revision 提交守卫', () => {
+  it('首次拉取推进 revision 后仍提交本次新目录', async () => {
+    let revision = 0;
+    const h = makeHandler([], {
+      kimiSnapshot: async () => {
+        revision = 1;
+        return { models: [{ model: 'kimi/k3', displayName: 'K3' }], revision: 1 };
+      },
+      kimiRevision: () => revision,
+    });
+    await h.rpc.handle('session.warmUp', { sessionId: 's2' }, ctx);
+    expect(h.labelCalls).toContainEqual({ engine: 'kimi', labels: { 'kimi/k3': 'K3' } });
+  });
+
+  it('目录返回后 revision 再变化则拒绝旧标签', async () => {
+    let revision = 1;
+    const h = makeHandler([], {
+      kimiSnapshot: async () => {
+        queueMicrotask(() => { revision = 2; });
+        return { models: [{ model: 'kimi/k3', displayName: 'Stale K3' }], revision: 1 };
+      },
+      kimiRevision: () => revision,
+    });
+    await h.rpc.handle('session.warmUp', { sessionId: 's2' }, ctx);
+    expect(h.labelCalls.filter((call) => call.engine === 'kimi')).toEqual([]);
+  });
+  it('无 snapshot 接口时 fallback 期间 revision 变化同样拒绝旧标签', async () => {
+    let revision = 0;
+    const h = makeHandler([], {
+      kimiCatalog: async () => {
+        queueMicrotask(() => { revision = 1; });
+        return [{ model: 'kimi/k3', displayName: 'Stale K3' }];
+      },
+      kimiRevision: () => revision,
+    });
+    await h.rpc.handle('session.warmUp', { sessionId: 's2' }, ctx);
+    expect(h.labelCalls.filter((call) => call.engine === 'kimi')).toEqual([]);
   });
 });
 

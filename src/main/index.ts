@@ -33,7 +33,7 @@ import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { OpencodeCatalogWatcher, pickRecentProjectDirectory } from './engine/opencode/OpencodeCatalogWatcher';
-import { invalidateAntigravityCatalogProbe, invalidateEngineSettingsCatalog } from './engine/engineCatalogFacade';
+import { invalidateAntigravityCatalogProbe, invalidateEngineSettingsCatalog, invalidateKimiCatalogCaches } from './engine/engineCatalogFacade';
 import { KapServerHost } from './engine/kimi/KapServerHost';
 import { DshServerHost } from './engine/dsh/DshServerHost';
 import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
@@ -1106,6 +1106,8 @@ function startApp(): void {
     });
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
+    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches());
+    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches());
     kapHost = new KapServerHost();
     // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
     // host / catalog / plugin 必须共用 dshResolveInput（含 presetPatchDir），否则 keyOf 抖动会重启宿主。
@@ -1411,6 +1413,7 @@ function startApp(): void {
     const antigravityWarmup = initAntigravityWarmupService({
       rootDir: agyRoot,
       getSettings: () => settings.get().antigravityWarmup ?? defaultAntigravityWarmupSettings(),
+      getHiddenSlugs: () => settings.get().antigravityHiddenModels,
       getCliPath: () => settings.get().antigravityCliPath,
       getPool: () => agyPool,
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
@@ -1513,7 +1516,9 @@ function startApp(): void {
       catalog: createXAgentCatalogPort(settings, {
         opencodeHost,
         dshCatalog,
-        kimiCatalog: () => sessions!.kimiCatalog(false, true),
+        kimiCatalog: (force = false) => sessions!.kimiCatalog(force, true, false),
+        kimiCatalogSnapshot: (force = false) => sessions!.kimiCatalogSnapshot(force, false),
+        kimiCatalogRevision: () => sessions!.kimiCatalogRevision(),
         warmAntigravity: warmAntigravityAccountCatalog,
       }),
       settings: xagentSettings,

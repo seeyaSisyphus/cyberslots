@@ -285,19 +285,24 @@ export function resolveWarmupChannelSelection(
   cfg: AntigravityWarmupChannelConfig | undefined,
   models: readonly AntigravityCatalogModelView[],
   channel: AntigravityQuotaChannel,
+  hiddenSlugs?: readonly string[],
 ): { modelId: string; effort?: string; efforts: string[]; explicitModel: boolean } | undefined {
-  const channelModels = antigravityModelsForChannel(models, channel);
-  const channelSlugs = channelModels.map((model) => model.slug);
+  const available = antigravityModelsForChannel(models, channel);
+  const availableSlugs = available.map((model) => model.slug);
   const configured = cfg?.modelId?.trim();
+  const canonical = configured ? antigravityCanonicalModelId(configured, availableSlugs) : '';
+  const hidden = new Set((hiddenSlugs ?? []).map((id) => antigravityCanonicalModelId(id, availableSlugs)));
+  const channelModels = hiddenSlugs
+    ? available.filter((model) => model.slug === canonical || !hidden.has(model.slug))
+    : available;
   if (configured && antigravityChannelForModel(configured) === channel) {
-    const canonical = antigravityCanonicalModelId(configured, channelSlugs);
     const entry = channelModels.find((model) => model.slug === canonical || model.slug === configured);
     const efforts = entry ? [...entry.efforts] : [];
     const configuredEffort = cfg?.effort?.trim();
     const effort = entry
       ? (configuredEffort && efforts.includes(configuredEffort) ? configuredEffort : entry.defaultEffort)
       : configuredEffort;
-    return { modelId: entry?.slug ?? configured, effort, efforts, explicitModel: true };
+    return { modelId: entry?.slug ?? canonical, effort, efforts, explicitModel: true };
   }
   const first = channelModels[0];
   if (!first) return undefined;

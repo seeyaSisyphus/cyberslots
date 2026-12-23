@@ -88,6 +88,8 @@ function seedStore(settings: Record<string, unknown>): void {
     loadOpencodeCatalog: vi.fn(async () => undefined) as never,
     loadOmpCatalog: vi.fn(async () => undefined) as never,
     loadDshCatalog: vi.fn(async () => undefined) as never,
+    loadKimiCatalog: vi.fn(async () => undefined) as never,
+    loadAntigravityCatalog: vi.fn(async () => undefined) as never,
   } as never);
 }
 
@@ -161,6 +163,108 @@ describe('useEngineCatalogs · 未知引擎不落别家目录', () => {
   });
 });
 
+describe('useEngineCatalogs · Codex Provider 目录主进程缓存补齐', () => {
+  it('主进程缓存的 Provider 目录进入模型面/管理面，且仍受 codexHiddenModels 过滤', async () => {
+    seedStore({ codexHiddenModels: ['other/hidden'] });
+    (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
+      {
+        codexProviderCatalogsGet: async () => [
+          {
+            providerId: 'other',
+            providerLabel: 'Other',
+            models: [
+              { slug: 'other/hidden', displayName: 'Hidden' },
+              { slug: 'other/visible', displayName: 'Visible' },
+            ],
+            source: 'probe',
+            ready: true,
+          },
+        ],
+      },
+      { get: (target, key) => (key in target ? (target as Record<PropertyKey, unknown>)[key] : () => Promise.resolve(undefined)) },
+    );
+    await mountHost();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(values('codex')).toContain('other/visible');
+    expect(values('codex')).not.toContain('other/hidden');
+    expect(holder.current!.visibilityRows('codex').map((row) => row.slug)).toEqual(['other/hidden', 'other/visible']);
+  });
+});
+
+describe('useEngineCatalogs · Codex 主缓存为空后新发现', () => {
+  it('主缓存先返回 [] 后，store 新发现 Provider 会触发重拉并出现在模型/管理面', async () => {
+    const discovered = {
+      providerId: 'other',
+      providerLabel: 'Other',
+      models: [{ slug: 'other/visible', displayName: 'Visible' }],
+      source: 'probe' as const,
+      ready: true,
+    };
+    const getCatalogs = vi.fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([discovered]);
+    (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
+      { codexProviderCatalogsGet: getCatalogs },
+      { get: (target, key) => (key in target ? (target as Record<PropertyKey, unknown>)[key] : () => Promise.resolve(undefined)) },
+    );
+    seedStore({ codexHiddenModels: [] });
+    useChatStore.setState({ codexProviderCatalogs: {} });
+    await mountHost();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(values('codex')).not.toContain('other/visible');
+
+    await act(async () => {
+      useChatStore.setState({ codexProviderCatalogs: { other: discovered } });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getCatalogs).toHaveBeenCalledTimes(2);
+    expect(values('codex')).toContain('other/visible');
+    expect(holder.current!.visibilityRows('codex').map((row) => row.slug)).toEqual(['other/visible']);
+    await act(async () => {
+      useChatStore.setState({ codexProviderCatalogs: {} });
+    });
+  });
+});
+
+describe('useEngineCatalogs · 主缓存过期/为空不遮蔽本地 Provider', () => {
+  it('store 已有目录时主缓存返回 [] 仍保留该目录，主缓存其它 Provider 可补齐', async () => {
+    const discovered = {
+      providerId: 'other',
+      providerLabel: 'Other',
+      models: [{ slug: 'other/visible', displayName: 'Visible' }],
+      source: 'probe' as const,
+      ready: true,
+    };
+    const remoteOnly = {
+      providerId: 'remote-only',
+      providerLabel: 'Remote Only',
+      models: [{ slug: 'remote/model', displayName: 'Remote Model' }],
+      source: 'probe' as const,
+      ready: true,
+    };
+    (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
+      { codexProviderCatalogsGet: async () => [remoteOnly] },
+      { get: (target, key) => (key in target ? (target as Record<PropertyKey, unknown>)[key] : () => Promise.resolve(undefined)) },
+    );
+    seedStore({ codexHiddenModels: [] });
+    useChatStore.setState({ codexProviderCatalogs: { other: discovered } });
+    await mountHost();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(values('codex')).toEqual(expect.arrayContaining(['other/visible', 'remote/model']));
+    useChatStore.setState({ codexProviderCatalogs: {} });
+  });
+});
+
 describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）', () => {
   it('挂载后胜出快照写入单槽 → 订阅触发重渲染，列表不退化成静态别名', async () => {
     const snap = {
@@ -181,6 +285,8 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
       loadOpencodeCatalog: vi.fn(async () => undefined) as never,
       loadOmpCatalog: vi.fn(async () => undefined) as never,
       loadDshCatalog: vi.fn(async () => undefined) as never,
+      loadKimiCatalog: vi.fn(async () => undefined) as never,
+      loadAntigravityCatalog: vi.fn(async () => undefined) as never,
     } as never);
 
     await mountHost();

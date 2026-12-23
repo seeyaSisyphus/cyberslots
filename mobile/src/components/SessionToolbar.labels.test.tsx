@@ -13,7 +13,8 @@ import React from 'react';
 
 import { ModelEffortPicker } from './SessionToolbar';
 import { useI18nStore } from '../i18n';
-import { useRemoteStore } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { clearMobileProviderCatalogCache } from '../services/sessionProviderController';
 import type { SessionRuntimeView } from '../rpc/protocol';
 
 declare global {
@@ -482,6 +483,87 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     });
     expect(document.querySelector('[data-codex-provider-switcher]')).toBeTruthy();
     expect(document.querySelector('[data-codex-provider-tab="deepseek"]')?.textContent).toContain('DeepSeek');
+  });
+
+  it('Codex 浏览其他 Provider 时应用 codexHiddenModels，隐藏模型不可选也不可手输', async () => {
+    clearMobileProviderCatalogCache();
+    useRemoteStore.setState({
+      settings: { language: 'zh', codexHiddenModels: ['ds/hidden'] } as never,
+    });
+    const spy = vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'session.getProviderCatalog') {
+        return {
+          providerId: 'ds',
+          providerLabel: 'DeepSeek',
+          models: [
+            { slug: 'ds/hidden', displayName: 'Hidden' },
+            { slug: 'ds/visible', displayName: 'Visible' },
+          ],
+          source: 'endpoint',
+          ready: true,
+        };
+      }
+      return undefined;
+    });
+    try {
+      act(() => {
+        root.render(
+          React.createElement(ModelEffortPicker, {
+            sessionId: 's-codex-hidden',
+            runtime: baseRuntime({
+              models: { current: 'custom/cur', available: ['custom/cur'] },
+              providerScope: {
+                kind: 'codex-provider',
+                current: 'custom',
+                currentLabel: 'Custom',
+                providers: [
+                  { id: 'custom', label: 'Custom', ready: true, isDefault: true },
+                  { id: 'ds', label: 'DeepSeek', ready: true },
+                ],
+                effectiveMultiProvider: true,
+              },
+            }),
+            engine: 'codex',
+            onToast: () => undefined,
+          }),
+        );
+      });
+      act(() => {
+        host.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      act(() => {
+        document.querySelector('[data-model-dashboard-row]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      await act(async () => {
+        document.querySelector('[data-codex-provider-tab="ds"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const values = [...document.querySelectorAll('[data-model-option]')].map((el) => el.getAttribute('data-value'));
+      expect(values).toContain('ds/visible');
+      expect(values).not.toContain('ds/hidden');
+
+      const input = document.querySelector<HTMLInputElement>('input[type="text"]');
+      expect(input).toBeTruthy();
+      const setQuery = async (value: string): Promise<void> => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        await act(async () => {
+          setter.call(input!, value);
+          input!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      };
+      await setQuery('ds/hidden');
+      expect(document.body.textContent ?? '').not.toContain('使用模型：ds/hidden');
+      await act(async () => {
+        input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      });
+      expect(spy.mock.calls.some((call) => call[0] === 'session.switchProvider' || call[0] === 'session.setModel')).toBe(false);
+      await setQuery('ds/custom-ok');
+      expect(document.body.textContent ?? '').toContain('使用模型：ds/custom-ok');
+    } finally {
+      spy.mockRestore();
+      clearMobileProviderCatalogCache();
+    }
   });
 
   it('★ 方案 Y：modelBaseUrls 模型级覆盖、always 仪表盘同步单 Provider、Claude 尾随点官方排除与 Host 显隐', () => {

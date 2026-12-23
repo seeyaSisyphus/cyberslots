@@ -381,6 +381,7 @@ const api: CyberSlotsApi = {
   piCatalogGet: (force) => ipcRenderer.invoke(IPC.piCatalogGet, force),
   codexProviderCatalog: (providerId, opts) =>
     ipcRenderer.invoke(IPC.codexProviderCatalog, providerId, opts),
+  codexProviderCatalogsGet: () => ipcRenderer.invoke(IPC.codexProviderCatalogsGet),
   antigravityCatalogGet: (force, slot) => ipcRenderer.invoke(IPC.antigravityCatalogGet, force, slot),
   antigravityAccountsGet: (refresh, prioritySlot) => ipcRenderer.invoke(IPC.antigravityAccountsGet, refresh, prioritySlot),
   antigravityAccountRefresh: (slot) => ipcRenderer.invoke(IPC.antigravityAccountRefresh, slot),

@@ -120,12 +120,6 @@ describe('RaceFireSheet 加载中状态隔离', () => {
         { id: 'codex', label: 'Codex', available: true },
         { id: 'dsh', label: 'DeepSeek Harness', available: true },
       ]);
-      resolvers.catalog.resolve({
-        codex: { models: [{ value: 'gpt-5', label: 'GPT-5' }] },
-        dsh: {
-          models: [{ value: 'deepseek-r1', label: 'DeepSeek R1', efforts: ['low', 'high', 'max'] }],
-        },
-      });
       resolvers.defaults.resolve({
         enableRacerC: false,
         defaultPreJudgeMode: 'off',
@@ -135,6 +129,16 @@ describe('RaceFireSheet 加载中状态隔离', () => {
           judge: { engine: 'codex', modelId: 'gpt-5' },
           builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'standard' },
           auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      });
+    });
+    expect(submitBtn?.disabled).toBe(true);
+    expect(submitBtn?.textContent).toContain('加载中…');
+    await act(async () => {
+      resolvers.catalog.resolve({
+        codex: { models: [{ value: 'gpt-5', label: 'GPT-5' }] },
+        dsh: {
+          models: [{ value: 'deepseek-r1', label: 'DeepSeek R1', efforts: ['low', 'high', 'max'] }],
         },
       });
     });

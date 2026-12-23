@@ -74,7 +74,7 @@ describe('engineCatalogFacade', () => {
     mockFetchOmpCatalogCached.mockResolvedValue({
       models: [{ slug: 'anthropic/claude-sonnet', provider: 'anthropic', modelID: 'claude-sonnet', displayName: 'Claude Sonnet' }],
     });
-    mockWarmPiCatalog.mockResolvedValue({ ok: false, models: 0, error: 'not probed in default fixture' });
+    mockWarmPiCatalog.mockResolvedValue({ ok: true, models: 0 });
     mockPiCatalogSnapshotFromProbe.mockImplementation((r: { ok?: boolean; error?: string }) => ({
       models: [],
       ...(r.ok ? {} : { error: r.error }),
@@ -211,12 +211,13 @@ describe('engineCatalogFacade', () => {
     const first = await p1;
     expect(first.dsh).toBeUndefined();
 
-    // Still cached before slow segment finishes
-    const hitBeforeResolve = await getEngineSettingsCatalog({
+    // 段超时属于降级，不写入 60s 缓存；下一次读取重新拉取，不被旧缺段结果卡住。
+    const retryBeforeResolve = await getEngineSettingsCatalog({
       settings,
       dshCatalog,
     });
-    expect(hitBeforeResolve).toBe(first);
+    expect(retryBeforeResolve).not.toBe(first);
+    expect(getSpy).toHaveBeenCalledTimes(2);
 
     // Late resolution with usable models invalidates cached partial catalog
     dshDeferred.resolve({
@@ -232,7 +233,7 @@ describe('engineCatalogFacade', () => {
     const second = await getEngineSettingsCatalog({
       settings,
       dshCatalog,
-    });
+    }, { force: true });
     expect(second.dsh?.models[0]?.value).toBe('openai/o4-mini');
 
     // Individual rejected segment degrades cleanly without failing the whole catalog
@@ -352,12 +353,16 @@ describe('engineCatalogFacade', () => {
         providerName: 'anthropic',
         label: 'Claude Sonnet 4',
         contextWindow: 200_000,
+        efforts: ['off', 'high'],
+        defaultEffort: 'high',
       },
       {
         slug: 'deepseek/deepseek-chat',
         providerID: 'deepseek',
         providerName: 'DeepSeek',
         label: 'DeepSeek Chat',
+        efforts: ['off'],
+        defaultEffort: 'off',
       },
     ]);
   });
@@ -384,13 +389,12 @@ describe('engineCatalogFacade', () => {
       kimiHiddenModels: ['alias-hidden'],
     });
 
-    const catalog = await getEngineSettingsCatalog({
-      settings,
-      kimiCatalog: async () => [
-        { model: 'alias-hidden', displayName: 'Runtime Alias', provider: 'runtime-provider', maxContextSize: 96_000 },
-        { model: 'kap-only', displayName: 'KAP Only', provider: 'kap-provider', efforts: ['off', 'max'], defaultEffort: 'max', maxContextSize: 128_000 },
-      ],
-    }, { force: true });
+    const kimiCatalog = vi.fn(async () => [
+      { model: 'alias-hidden', displayName: 'Runtime Alias', provider: 'runtime-provider', maxContextSize: 96_000 },
+      { model: 'kap-only', displayName: 'KAP Only', provider: 'kap-provider', efforts: ['off', 'max'], defaultEffort: 'max', maxContextSize: 128_000 },
+    ]);
+    const catalog = await getEngineSettingsCatalog({ settings, kimiCatalog }, { force: true });
+    expect(kimiCatalog).toHaveBeenCalledWith(true, false);
     expect(catalog.codex?.models.map((m) => m.value)).toEqual(['gpt-visible']);
     expect(catalog.codex?.visibility?.rows.map((r) => r.slug)).toEqual(['gpt-hidden', 'gpt-visible']);
     expect(catalog.codex?.visibility?.rows[0]?.contextWindow).toBe(128_000);
@@ -440,6 +444,7 @@ describe('engineCatalogFacade', () => {
     expect(catalog.kimi).toBeUndefined();
     expect(catalog.dsh?.presets).toEqual([{ id: 'standard', isDefault: true }]);
     expect(catalog.dsh?.visibility).toBeUndefined();
+    expect(catalog.dsh?.modelsDegraded).toBe(true);
 
     const parseFailed = makeSnapshot();
     parseFailed.codex.error = 'invalid config';
@@ -458,7 +463,38 @@ describe('engineCatalogFacade', () => {
     }, { force: true });
     expect(degraded.kimi?.models.map((m) => m.value)).toEqual(['kimi-k2']);
     expect(degraded.kimi?.visibility).toBeUndefined();
+    expect(degraded.kimi?.modelsDegraded).toBe(true);
     expect(degraded.codex?.visibility).toBeDefined();
+    expect(degraded.codex?.modelsDegraded).toBeUndefined();
+  });
+
+  it('仅普通 CLI version 不算 KAP 可用：不调用 kimiCatalog 且保留 config 模型', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const snap = makeSnapshot();
+    snap.kimi.version = '1.2.3';
+    delete snap.kimi.kap;
+    mockReadEngineConfigs.mockResolvedValueOnce(snap);
+    const kimiCatalog = vi.fn(async () => []);
+    const catalog = await getEngineSettingsCatalog({ settings: makeSettingsStore(), kimiCatalog }, { force: true });
+    expect(kimiCatalog).not.toHaveBeenCalled();
+    expect(catalog.kimi?.models.map((m) => m.value)).toEqual(['kimi-k2']);
+    expect(catalog.kimi?.modelsDegraded).toBeUndefined();
+  });
+
+  it('Pi 探针失败但保留旧模型时标记 modelsDegraded', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    mockReadEngineConfigs.mockResolvedValueOnce(
+      createFakeEngineConfigsSnapshot({ ...makeSnapshot(), pi: { installed: true } }),
+    );
+    mockWarmPiCatalog.mockResolvedValueOnce({ ok: true, models: 1 });
+    mockPiCatalogSnapshotFromProbe.mockReturnValueOnce({
+      models: [{ slug: 'pi/old', provider: 'pi', modelID: 'old', displayName: 'Old', efforts: ['low'] }],
+      error: 'probe failed',
+    });
+    const catalog = await getEngineSettingsCatalog({ settings: makeSettingsStore() }, { force: true });
+    expect(catalog.pi?.models.map((m) => m.value)).toEqual(['pi/old']);
+    expect(catalog.pi?.modelsDegraded).toBe(true);
+    expect(catalog.pi?.visibility).toBeUndefined();
   });
 
   it('marks KAP budget timeout as unavailable without hiding other engines visibility', async () => {
@@ -478,6 +514,7 @@ describe('engineCatalogFacade', () => {
     const catalog = await pending;
     expect(catalog.kimi?.models).toEqual([]);
     expect(catalog.kimi?.visibility).toBeUndefined();
+    expect(catalog.kimi?.modelsDegraded).toBe(true);
     expect(catalog.codex?.visibility).toBeDefined();
   });
 
@@ -809,5 +846,253 @@ describe('engineCatalogFacade', () => {
     await getEngineSettingsCatalog(deps, { engines: ['dsh'], onDiag: (d) => diagDsh.push(d) });
     expect(diagDsh[0]?.cache).toBe('segment-hit');
     expect(dshCatalog.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces ordinary and refresh requests into a force build and preserves its fresh cache', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const slow = Promise.withResolvers<{ models: Array<{ slug: string; provider: string; modelID: string }> }>();
+    mockFetchOmpCatalogCached.mockImplementationOnce(() => slow.promise);
+    const force = getEngineSettingsCatalog({ settings }, { force: true });
+    const ordinary = getEngineSettingsCatalog({ settings });
+    const refresh = getEngineSettingsCatalog({ settings }, { refresh: true });
+    slow.resolve({ models: [{ slug: 'fresh/model', provider: 'fresh', modelID: 'model' }] });
+    const [a, b, c] = await Promise.all([force, ordinary, refresh]);
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+    expect(mockFetchOmpCatalogCached).toHaveBeenCalledTimes(1);
+    expect(await getEngineSettingsCatalog({ settings })).toBe(a);
+  });
+
+  it('coalesces subset refresh requests without caching degraded omitted segments', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const dshCatalog = createFakeDshCatalogService();
+    const pending = Promise.withResolvers<DshCatalog>();
+    const getSpy = vi.spyOn(dshCatalog, 'get').mockImplementationOnce(() => pending.promise);
+    const diags: Array<Record<string, unknown>> = [];
+    const opts = { refresh: true, engines: ['dsh'] as const, onDiag: (d: Record<string, unknown>) => diags.push(d) };
+    const first = getEngineSettingsCatalog({ settings, dshCatalog }, opts);
+    const second = getEngineSettingsCatalog({ settings, dshCatalog }, opts);
+    pending.resolve({ models: [], presets: [] });
+    await Promise.all([first, second]);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(diags.some((d) => d.cache === 'segment-coalesced')).toBe(true);
+
+    mockFetchOmpCatalogCached.mockRejectedValueOnce(new Error('omp offline'));
+    const degraded = await getEngineSettingsCatalog({ settings });
+    expect(degraded.omp).toBeUndefined();
+    mockFetchOmpCatalogCached.mockResolvedValueOnce({ models: [{ slug: 'fresh/model', provider: 'fresh', modelID: 'model' }] });
+    const recovered = await getEngineSettingsCatalog({ settings });
+    expect(recovered.omp?.models[0]?.value).toBe('fresh/model');
+    expect(mockFetchOmpCatalogCached).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not cache a config-only Kimi result under a revision reached during the build', async () => {
+    const { getEngineSettingsCatalog, invalidateKimiCatalogCaches, engineConfigsGeneration } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: false, running: false };
+    const pending = Promise.withResolvers<EngineConfigsSnapshot>();
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockReadEngineConfigs.mockReturnValueOnce(pending.promise);
+    mockFetchOmpCatalogCached.mockReturnValueOnce(slowOmp.promise);
+    const snapshot = vi.fn(async () => ({
+      models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }],
+      revision: 1,
+    }));
+    let revision = 0;
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => revision };
+    const first = getEngineSettingsCatalog(deps);
+    const generation = engineConfigsGeneration();
+    pending.resolve(snap);
+    await vi.waitFor(() => expect(mockFetchOmpCatalogCached).toHaveBeenCalledTimes(1));
+    revision = 1;
+    invalidateKimiCatalogCaches();
+    slowOmp.resolve({ models: [], presets: [] });
+    expect(engineConfigsGeneration()).toBe(generation);
+    await first;
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    const fresh = await getEngineSettingsCatalog(deps);
+    expect(fresh.kimi?.models.some((model) => model.value === 'kimi/k3')).toBe(true);
+    expect(await getEngineSettingsCatalog(deps)).toBe(fresh);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cache a stale SWR snapshot when Kimi invalidation follows an epoch increment', async () => {
+    const { getEngineSettingsCatalog, invalidateKimiCatalogCaches, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: false, running: false };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    await loadEngineConfigsSnap(false, settings);
+    let revision = 1;
+    const snapshot = vi.fn(async () => ({
+      models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }],
+      revision: 1,
+    }));
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockFetchOmpCatalogCached.mockReturnValueOnce(slowOmp.promise);
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => revision };
+    const first = getEngineSettingsCatalog(deps);
+    await vi.waitFor(() => expect(mockFetchOmpCatalogCached).toHaveBeenCalledTimes(1));
+    invalidateKimiCatalogCaches();
+    slowOmp.resolve({ models: [], presets: [] });
+    await first;
+    snap.kimi.kap = { installed: true, running: true };
+    const fresh = await getEngineSettingsCatalog(deps);
+    expect(fresh.kimi?.models.some((model) => model.value === 'kimi/k3')).toBe(true);
+    expect(await getEngineSettingsCatalog(deps)).toBe(fresh);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not serve cached or in-flight catalogs after a force config snapshot refresh', async () => {
+    const { getEngineSettingsCatalog, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    const snapshot = vi.fn(async () => ({ models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }], revision: 0 }));
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => 0 };
+    const cached = await getEngineSettingsCatalog(deps);
+    await loadEngineConfigsSnap(true, settings);
+    expect(await getEngineSettingsCatalog(deps)).not.toBe(cached);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockFetchOmpCatalogCached.mockReturnValueOnce(slowOmp.promise);
+    const diags: Array<Record<string, unknown>> = [];
+    const first = getEngineSettingsCatalog(deps, { refresh: true, onDiag: (diag) => diags.push(diag) });
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(3));
+    await loadEngineConfigsSnap(true, settings);
+    const second = getEngineSettingsCatalog(deps, { onDiag: (diag) => diags.push(diag) });
+    slowOmp.resolve({ models: [], presets: [] });
+    await Promise.all([first, second]);
+    expect(diags.some((diag) => diag.cache === 'coalesced')).toBe(false);
+    expect(snapshot).toHaveBeenCalledTimes(4);
+  });
+
+  it('publishes a current Kimi revision for coalescing while another segment is still pending', async () => {
+    const { getEngineSettingsCatalog, invalidateKimiCatalogCaches } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockFetchOmpCatalogCached.mockReturnValueOnce(slowOmp.promise);
+    let revision = 0;
+    const snapshot = vi.fn(async () => {
+      revision = 1;
+      invalidateKimiCatalogCaches();
+      return { models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }], revision: 1 };
+    });
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => revision };
+    const first = getEngineSettingsCatalog(deps);
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(1));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const diags: Array<Record<string, unknown>> = [];
+    const second = getEngineSettingsCatalog(deps, { onDiag: (diag) => diags.push(diag) });
+    slowOmp.resolve({ models: [], presets: [] });
+    const [a, b] = await Promise.all([first, second]);
+    expect(b).toBe(a);
+    expect(diags.some((diag) => diag.cache === 'coalesced')).toBe(true);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not let an invalidated subset publish its revision into a reused request slot', async () => {
+    const { getEngineSettingsCatalog, invalidateEngineSettingsCatalog, invalidateKimiCatalogCaches } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    const firstSnapshot = Promise.withResolvers<{ models: []; revision: number }>();
+    const secondSnapshot = Promise.withResolvers<{ models: []; revision: number }>();
+    const thirdSnapshot = Promise.withResolvers<{ models: Array<{ model: string; provider: string; displayName: string; efforts: string[] }>; revision: number }>();
+    const snapshot = vi.fn()
+      .mockImplementationOnce(() => firstSnapshot.promise)
+      .mockImplementationOnce(() => secondSnapshot.promise)
+      .mockImplementationOnce(() => thirdSnapshot.promise);
+    let revision = 0;
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => revision };
+    const first = getEngineSettingsCatalog(deps, { engines: ['kimi'] });
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(1));
+    invalidateEngineSettingsCatalog();
+    const second = getEngineSettingsCatalog(deps, { engines: ['kimi'] });
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(2));
+    revision = 1;
+    invalidateKimiCatalogCaches();
+    firstSnapshot.resolve({ models: [], revision: 1 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const third = getEngineSettingsCatalog(deps, { engines: ['kimi'] });
+    secondSnapshot.resolve({ models: [], revision: 0 });
+    thirdSnapshot.resolve({ models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }], revision: 1 });
+    await Promise.all([first, second, third]);
+    expect(snapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not cache a subset build when a concurrent force snapshot refresh invalidates its config', async () => {
+    const { getEngineSettingsCatalog, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    const pending = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs.mockReturnValueOnce(pending.promise);
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    const snapshot = vi.fn(async () => ({ models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }], revision: 0 }));
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => 0 };
+    const first = getEngineSettingsCatalog(deps, { engines: ['kimi'] });
+    await loadEngineConfigsSnap(true, settings);
+    pending.resolve(snap);
+    await first;
+    await getEngineSettingsCatalog(deps, { engines: ['kimi'] });
+    expect(snapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches the build that fetched the current Kimi revision through its own invalidation notification', async () => {
+    const { getEngineSettingsCatalog, invalidateKimiCatalogCaches } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    let revision = 0;
+    const snapshot = vi.fn(async () => {
+      revision = 1;
+      invalidateKimiCatalogCaches();
+      return { models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }], revision: 1 };
+    });
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => revision };
+    const fresh = await getEngineSettingsCatalog(deps);
+    expect(fresh.kimi?.models.some((model) => model.value === 'kimi/k3')).toBe(true);
+    expect(await getEngineSettingsCatalog(deps)).toBe(fresh);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops stale Kimi builds by revision but caches the snapshot that fetched the current revision', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    let revision = 0;
+    const snapshot = vi.fn(async () => ({
+      models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['off', 'high'] }],
+      revision,
+    }));
+    const dshCatalog = createFakeDshCatalogService();
+    const slow = Promise.withResolvers<DshCatalog>();
+    vi.spyOn(dshCatalog, 'get').mockImplementationOnce(() => slow.promise);
+    const deps = { settings, dshCatalog, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => revision };
+    const firstPromise = getEngineSettingsCatalog(deps);
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(1));
+    revision = 1;
+    slow.resolve({ models: [], presets: [] });
+    const stale = await firstPromise;
+    expect(stale.kimi).toBeUndefined();
+
+    const fresh = await getEngineSettingsCatalog(deps);
+    expect(fresh.kimi?.models.some((model) => model.value === 'kimi/k3')).toBe(true);
+    expect(await getEngineSettingsCatalog(deps)).toBe(fresh);
+    expect(snapshot).toHaveBeenCalledTimes(2);
   });
 });

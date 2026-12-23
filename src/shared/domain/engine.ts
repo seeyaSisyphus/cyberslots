@@ -155,10 +155,8 @@ export const ENGINE_SHORT_LABELS: EngineMap<string> = mapEngineManifests((m) => 
 export const LEGACY_ENGINE_ID_OMP_RPC = 'omp-rpc';
 
 /** 退役的**持久化/协议键名**（JSON 字段，不是引擎 id —— 旧键是驼峰形态）：
- *  `omp-rpc` 时代的隐藏模型黑名单与其增量补丁键，仅用于兼容旧设置文件/旧手机端。 */
+ *  `omp-rpc` 时代的隐藏模型黑名单，仅用于兼容旧设置文件/旧手机端。 */
 export const LEGACY_OMP_RPC_HIDDEN_MODELS_KEY = 'ompRpcHiddenModels';
-
-export const LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY = 'ompRpcHiddenModelsDelta';
 
 /** 引擎 id 归一：退役 id → 当前 id；**其余原样返回**（不做白名单校验）。
  *  用于「后面还有校验/已知合法」的边界（如 RPC 入参的 `as EngineId` 位置），
@@ -465,6 +463,7 @@ export interface KapDetection {
 
 export interface CodexConfigProvider {
   id: string;
+  isBuiltin?: boolean;
   name?: string;
   baseUrl: string;
   /** codex wire_api：responses（chat 已从 codex 移除，旧配置可能仍有） */

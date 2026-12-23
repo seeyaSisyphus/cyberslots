@@ -2020,6 +2020,7 @@ export function ModelPicker({
     activeEndpointBaseUrl,
     showProviderHost,
     codexProviderScope,
+    codexHiddenModels,
     browsingProviderId,
     setBrowsingProviderId,
     browsingDifferentProvider,
@@ -2158,6 +2159,7 @@ export function ModelPicker({
                 activeId={activeId}
                 loading={modelLoading}
                 disableChoices={disableFallbackChoices && !browsingDifferentProvider}
+                hiddenChoiceIds={codexHiddenModels}
                 codexProvider={
                   codexProviderScope?.effectiveMultiProvider
                     ? {

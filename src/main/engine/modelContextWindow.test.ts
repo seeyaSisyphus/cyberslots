@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   readKimiConfigAsync: vi.fn(),
   readCodexConfigAsync: vi.fn(),
+  cachedCodexProviderCatalogs: vi.fn(() => []),
   fetchOmpCatalogCached: vi.fn(),
   getPiCatalog: vi.fn(),
   readClaudeAliasModelMap: vi.fn(),
@@ -27,6 +28,10 @@ vi.mock('../config/engineConfigs', async (importOriginal) => {
     readKimiConfigAsync: mocks.readKimiConfigAsync,
     readCodexConfigAsync: mocks.readCodexConfigAsync,
   };
+});
+vi.mock('../config/codexProviders', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/codexProviders')>();
+  return { ...actual, cachedCodexProviderCatalogs: mocks.cachedCodexProviderCatalogs };
 });
 vi.mock('./ompShared/resolveOmp', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./ompShared/resolveOmp')>();
@@ -50,6 +55,7 @@ vi.mock('./claude/modelWindows', async (importOriginal) => {
 
 import {
   catalogEntryBySlug,
+  codexEffectiveProviderForSession,
   resolveMaxEngineContextWindow,
   resolveModelContextWindow,
   windowByCatalogSlug,
@@ -195,7 +201,7 @@ describe('resolveMaxEngineContextWindow：目录最大可用窗口（排除隐�
     expect(await resolveMaxEngineContextWindow('kimi', {}, new Set(['kimi-huge']))).toBe(128_000);
 
     mocks.readCodexConfigAsync.mockResolvedValue({
-      catalogModels: [
+      providers: [], catalogModels: [
         { slug: 'codex-272k', contextWindow: 272_000 },
         { slug: 'codex-inf', contextWindow: Number.POSITIVE_INFINITY },
         { slug: 'codex-neg', contextWindow: -100 },
@@ -232,5 +238,117 @@ describe('resolveMaxEngineContextWindow：目录最大可用窗口（排除隐�
 
     mocks.readCodexConfigAsync.mockRejectedValue(new Error('disk boom'));
     expect(await resolveMaxEngineContextWindow('codex', {})).toBeUndefined();
+  });
+
+  it('Codex 单模型与最大窗口只读取会话 Provider，按 hidden 排除且不借用同尾目录', async () => {
+    mocks.readCodexConfigAsync.mockResolvedValue({
+      activeProvider: 'openai',
+      providers: [{ id: 'other', hasKey: true, ready: true, wireApi: 'responses' }], catalogModels: [
+        { slug: 'shared', contextWindow: 128_000 },
+        { slug: 'a:deepseek-flash', contextWindow: 64_000 },
+      ],
+    });
+    mocks.cachedCodexProviderCatalogs.mockReturnValue([
+      {
+        providerId: 'other',
+        providerLabel: 'Other',
+        source: 'probe',
+        ready: true,
+        models: [
+          { slug: 'shared', contextWindow: 1_000_000, displayName: 'Large' },
+          { slug: 'other/large', contextWindow: 800_000 },
+        ],
+      },
+    ]);
+    expect(await resolveModelContextWindow('codex', 'shared', {})).toBe(128_000);
+    expect(await resolveModelContextWindow('codex', 'shared', { codexProviderId: 'other' })).toBe(1_000_000);
+    expect(await resolveModelContextWindow('codex', 'deepseek-flash', { codexProviderId: 'missing' })).toBe(64_000);
+    mocks.readCodexConfigAsync.mockResolvedValue({
+      activeProvider: 'openai',
+      authMode: 'chatgpt',
+      providers: [{ id: 'other', hasKey: true, ready: true, wireApi: 'responses' }],
+      catalogModels: [
+        { slug: 'shared', contextWindow: 128_000 },
+        { slug: 'a:deepseek-flash', contextWindow: 64_000 },
+      ],
+    });
+    expect(await resolveModelContextWindow('codex', 'deepseek-flash', { codexProviderId: 'missing' })).toBeUndefined();
+    expect(await resolveMaxEngineContextWindow('codex', {})).toBe(128_000);
+    expect(await resolveMaxEngineContextWindow('codex', { codexProviderId: 'other' })).toBe(1_000_000);
+    expect(await resolveMaxEngineContextWindow('codex', { codexProviderId: 'other' }, new Set(['shared']))).toBe(800_000);
+  });
+});
+
+
+describe('Codex effective provider and profile catalogs', () => {
+  it('keeps top catalog windows when a failed active discovery is cached', async () => {
+    mocks.cachedCodexProviderCatalogs.mockReturnValue([{
+      providerId: 'custom', providerLabel: 'Custom', models: [], source: 'endpoint', ready: false, error: 'HTTP 500',
+    }]);
+    mocks.readCodexConfigAsync.mockResolvedValue({
+      activeProvider: 'custom',
+      model: 'top-model',
+      catalogModels: [{ slug: 'top-model', contextWindow: 128_000 }],
+      providers: [{ id: 'custom', hasKey: true, ready: true, wireApi: 'responses', baseUrl: '' }],
+    });
+    expect(await resolveModelContextWindow('codex', 'top-model', {})).toBe(128_000);
+    expect(await resolveMaxEngineContextWindow('codex', {})).toBe(128_000);
+    mocks.cachedCodexProviderCatalogs.mockReturnValue([{
+      providerId: 'custom', providerLabel: 'Custom', models: [{ slug: 'endpoint-model', contextWindow: 32_000 }], source: 'endpoint', ready: true,
+    }]);
+    expect(await resolveModelContextWindow('codex', 'endpoint-model', {})).toBe(32_000);
+  });
+
+  it('falls back to active only for a missing single provider and never borrows profile-global windows', async () => {
+    expect(codexEffectiveProviderForSession({
+      activeProvider: 'openai',
+      providers: [],
+    } as CodexConfigSnapshot, 'deleted')).toBe('openai');
+    expect(codexEffectiveProviderForSession({
+      activeProvider: 'openai',
+      providers: [
+        { id: 'one', hasKey: true, ready: true, wireApi: 'responses' },
+        { id: 'two', hasKey: true, ready: true, wireApi: 'responses' },
+      ],
+    } as CodexConfigSnapshot, 'deleted')).toBe('deleted');
+
+    mocks.cachedCodexProviderCatalogs.mockReturnValue([]);
+    mocks.readCodexConfigAsync.mockResolvedValue({
+      activeProvider: 'custom',
+      model: 'top-model',
+      reasoningEffort: 'high',
+      catalogModels: [{ slug: 'top-model', contextWindow: 128_000 }],
+      providers: [{ id: 'custom', profileModel: 'profile-model', profileCatalogRef: 'missing.json', profileModels: ['profile-model'] }],
+    });
+    expect(await resolveModelContextWindow('codex', 'profile-model', {})).toBeUndefined();
+
+    mocks.readCodexConfigAsync.mockResolvedValue({
+      activeProvider: 'openai',
+      providers: [],
+      catalogModels: [{ slug: 'active-model', contextWindow: 128_000 }],
+    });
+    expect(await resolveModelContextWindow('codex', 'active-model', { codexProviderId: 'deleted' })).toBe(128_000);
+  });
+});
+
+
+import { codexProviderScopeMatches } from './modelContextWindow';
+import type { CodexConfigSnapshot, SessionMeta } from '@shared/types';
+
+describe('codexProviderScopeMatches', () => {
+  const meta = (pin?: string): SessionMeta => ({ engine: 'codex', codexProviderId: pin } as SessionMeta);
+  it('compares effective providers rather than raw pin presence', () => {
+    expect(codexProviderScopeMatches(meta(), {
+      providerId: 'deepseek', activeProvider: 'custom', providerIds: ['deepseek'], effectiveMultiProvider: true,
+    })).toBe(false);
+    expect(codexProviderScopeMatches(meta(), {
+      providerId: 'custom', activeProvider: 'custom', providerIds: ['deepseek'], effectiveMultiProvider: true,
+    })).toBe(true);
+    expect(codexProviderScopeMatches(meta('deleted'), {
+      providerId: 'custom', activeProvider: 'custom', providerIds: [], effectiveMultiProvider: false,
+    })).toBe(true);
+    expect(codexProviderScopeMatches(meta('other'), {
+      providerId: 'deepseek', activeProvider: 'custom', providerIds: ['deepseek'], effectiveMultiProvider: true,
+    })).toBe(false);
   });
 });

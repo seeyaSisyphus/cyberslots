@@ -197,11 +197,14 @@ export function createXAgentCatalogPort(
   extras?: {
     opencodeHost?: OpencodeServerHost;
     dshCatalog?: DshCatalogService;
-    kimiCatalog?: () => Promise<readonly KimiCatalogModel[]>;
+    kimiCatalog?: (force?: boolean, allowStart?: boolean) => Promise<readonly KimiCatalogModel[]>;
+    kimiCatalogSnapshot?: (force?: boolean, allowStart?: boolean) => Promise<{ models: readonly KimiCatalogModel[]; revision: number }>;
+    kimiCatalogRevision?: () => number;
     warmAntigravity?: WarmAntigravityFn;
     onOcProviderNames?: (names: Record<string, string>) => void;
   },
 ): XAgentCatalogPort {
+  const kimiCatalog = extras?.kimiCatalog;
   return {
     async getCatalog(): Promise<readonly XAgentEngineSnapshot[]> {
       const [availList, modelCatalog] = await Promise.all([
@@ -210,7 +213,11 @@ export function createXAgentCatalogPort(
           settings,
           opencodeHost: extras?.opencodeHost,
           dshCatalog: extras?.dshCatalog,
-          kimiCatalog: extras?.kimiCatalog,
+          kimiCatalog: kimiCatalog ? (force) => kimiCatalog(force, false) : undefined,
+          kimiCatalogSnapshot: extras?.kimiCatalogSnapshot
+            ? (force) => extras.kimiCatalogSnapshot!(force, false)
+            : undefined,
+          kimiCatalogRevision: extras?.kimiCatalogRevision,
           warmAntigravity: extras?.warmAntigravity,
           onOcProviderNames: extras?.onOcProviderNames,
         }).catch(() => undefined),

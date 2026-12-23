@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -120,6 +120,92 @@ describe('EngineBootstrapDisplayStore & bootstrapDisplayLabel', () => {
     const finalSnap = s2.snapshot();
     expect(bootstrapDisplayLabel(finalSnap, { engine: 'codex', cliIdentity: 'default', modelId: 'gpt-5' })).toBe('GPT-5');
     expect(bootstrapDisplayLabel(finalSnap, { engine: 'pi', cliIdentity: '/opt/pi', modelId: 'p/m' })).toBe('Pi Model');
+  });
+
+  it('同一 key 的后续写入合并 labels，KAP 与 config 映射互不覆盖', async () => {
+    const store = new EngineBootstrapDisplayStore(mkDir());
+    await store.setEntry({
+      engine: 'kimi',
+      cliIdentity: 'default',
+      revision: 10,
+      updatedAt: 10,
+      labels: { alias: 'upstream-model', 'config-only': 'Config Only' },
+    });
+    await store.setEntry({
+      engine: 'kimi',
+      cliIdentity: 'default',
+      revision: 11,
+      updatedAt: 11,
+      labels: { 'kap-only': 'KAP Only', alias: 'KAP Display' },
+    });
+    const snap = store.snapshot();
+    expect(bootstrapDisplayLabel(snap, { engine: 'kimi', cliIdentity: 'default', modelId: 'kap-only' })).toBe('KAP Only');
+    expect(bootstrapDisplayLabel(snap, { engine: 'kimi', cliIdentity: 'default', modelId: 'alias' })).toBe('KAP Display');
+    // 第二次写入未出现的旧 key 必须仍保留（否则实现退化为整表替换，测试会变绿但数据丢失）。
+    expect(bootstrapDisplayLabel(snap, { engine: 'kimi', cliIdentity: 'default', modelId: 'config-only' })).toBe('Config Only');
+
+    // 旧 revision 整体拒绝（不得覆盖已有 labels）。
+    expect(
+      await store.setEntry({
+        engine: 'kimi',
+        cliIdentity: 'default',
+        revision: 9,
+        updatedAt: 9,
+        labels: { alias: 'STALE' },
+      }),
+    ).toBe(false);
+    expect(bootstrapDisplayLabel(store.snapshot(), { engine: 'kimi', cliIdentity: 'default', modelId: 'alias' })).toBe('KAP Display');
+  });
+
+  it('KAP 展示名优先于 config 别名映射，后到的 config 不得覆盖；超限按旧标签淘汰', async () => {
+    const dir = mkDir();
+    const store = new EngineBootstrapDisplayStore(dir);
+    await store.setEntry(
+      {
+        engine: 'kimi',
+        cliIdentity: 'default',
+        revision: 10,
+        updatedAt: 10,
+        labels: { alias: 'upstream-model', 'config-only': 'Config Only' },
+      },
+      { preserveExistingLabels: true },
+    );
+    await store.setEntry({
+      engine: 'kimi',
+      cliIdentity: 'default',
+      revision: 11,
+      updatedAt: 11,
+      labels: { alias: 'KAP Display', 'kap-only': 'KAP Only' },
+    });
+    await store.setEntry(
+      {
+        engine: 'kimi',
+        cliIdentity: 'default',
+        revision: 12,
+        updatedAt: 12,
+        labels: { alias: 'upstream-model', 'config-only': 'Config Only v2' },
+      },
+      { preserveExistingLabels: true },
+    );
+    const snap = store.snapshot();
+    expect(bootstrapDisplayLabel(snap, { engine: 'kimi', cliIdentity: 'default', modelId: 'alias' })).toBe('KAP Display');
+    expect(bootstrapDisplayLabel(snap, { engine: 'kimi', cliIdentity: 'default', modelId: 'config-only' })).toBe('Config Only v2');
+
+    const many = Object.fromEntries(
+      Array.from({ length: 2400 }, (_, i) => [`model-${i}`, `Model ${i} ${'x'.repeat(60)}`]),
+    );
+    expect(
+      await store.setEntry({
+        engine: 'kimi',
+        cliIdentity: 'default',
+        revision: 13,
+        updatedAt: 13,
+        labels: { ...many, newest: 'Newest Label' },
+      }),
+    ).toBe(true);
+    const payload = readFileSync(join(dir, 'cache', 'engine-bootstrap.v1.json'), 'utf8');
+    expect(Buffer.byteLength(payload, 'utf8')).toBeLessThanOrEqual(BOOTSTRAP_DISPLAY_MAX_BYTES);
+    expect(bootstrapDisplayLabel(store.snapshot(), { engine: 'kimi', cliIdentity: 'default', modelId: 'newest' })).toBe('Newest Label');
   });
 
   it('loadSettled() waits for in-flight fire-and-forget setEntry() before returning entries', async () => {

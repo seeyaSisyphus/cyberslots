@@ -4,10 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
-import {
-  DEFAULT_CODEX_PROVIDER_ID,
-  resolveCodexEffectiveProviderId,
-} from '@shared/codexProvider';
+import { codexProviderScopeForSession } from '../engine/modelContextWindow';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import {
   CLAUDE_EFFORTS,
@@ -24,7 +21,7 @@ import { type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@sha
 import { AppCodedError } from '../app/appResult';
 import type { ApplicationServices } from '../composition/application';
 import * as engineCatalogFacade from '../engine/engineCatalogFacade';
-import { discoverCodexProviderCatalog } from '../config/codexProviders';
+import { discoverCodexProviderCatalog, resolveCodexProviderLaunchPlan } from '../config/codexProviders';
 import { resolveRemoteCatalogScope } from './remoteCatalogFallbacks';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
@@ -274,6 +271,12 @@ function safeEngineConfigsGeneration(): number {
     : 0;
 }
 
+function safeKimiCatalogRevision(deps: RpcDeps): number | undefined {
+  return typeof deps.sessions.kimiCatalogRevision === 'function'
+    ? deps.sessions.kimiCatalogRevision()
+    : undefined;
+}
+
 function safeEngineConfigsRevision(): number {
   return Object.keys(engineCatalogFacade).includes('engineConfigsRevision') &&
     typeof engineCatalogFacade.engineConfigsRevision === 'function'
@@ -307,6 +310,8 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
     type HydratedCatalog = {
       efforts?: string[];
       defaultEffort?: string;
+      kimiRevision?: number;
+      kimiRevisionStale?: boolean;
       catalog?: ReadonlyArray<{
         slug: string;
         displayName?: string;
@@ -350,25 +355,38 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
     };
     const hydrators: Record<EngineModelCatalogSource, () => Promise<HydratedCatalog>> = {
       'codex-config': async () => {
-        const activeProvider = snap.codex.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
-        const effectiveProvider = resolveCodexEffectiveProviderId(meta.codexProviderId, snap.codex.activeProvider);
-        let models = effectiveProvider === activeProvider ? snap.codex.catalogModels : undefined;
-        let providerDefaultEffort = effectiveProvider === activeProvider ? snap.codex.reasoningEffort : undefined;
-        if (!models?.length) {
-          const discovered = await discoverCodexProviderCatalog(effectiveProvider, {
+        const scope = codexProviderScopeForSession(snap.codex, meta.codexProviderId);
+        const plan = resolveCodexProviderLaunchPlan({
+          codexCfg: snap.codex,
+          sessionProviderId: scope.providerId === scope.activeProvider ? undefined : meta.codexProviderId,
+        });
+        let models = plan.catalogModels;
+        let providerDefaultEffort = plan.profileEffort
+          ?? (scope.providerId === scope.activeProvider ? snap.codex.reasoningEffort : undefined);
+        if (!plan.hasCatalogModels) {
+          const discovered = await discoverCodexProviderCatalog(scope.providerId, {
             home: snap.codex.home,
             version: snap.codex.version,
           }).catch(() => undefined);
           if (discovered?.models.length) models = [...discovered.models];
           if (discovered?.defaultEffort) providerDefaultEffort = discovered.defaultEffort;
         }
-        const entry = models?.find((m) => m.slug === meta.modelId);
+        const entry = models.find((m) => m.slug === meta.modelId);
         const efforts = entry?.efforts ?? CODEX_FALLBACK_EFFORTS;
         const defaultEffort = [providerDefaultEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
-        return { efforts, defaultEffort, ...(models ? { catalog: models } : {}) };
+        return { efforts, defaultEffort, ...(models.length ? { catalog: models } : {}) };
       },
       'kimi-catalog': async () => {
-        const entries = await deps.sessions.kimiCatalog().catch(() => []);
+        const hasSnapshot = typeof deps.sessions.kimiCatalogSnapshot === 'function';
+        const snapshot = hasSnapshot
+          ? await deps.sessions.kimiCatalogSnapshot(false, false).catch(() => undefined)
+          : undefined;
+        const fallbackRevisionAtStart = snapshot || hasSnapshot ? undefined : safeKimiCatalogRevision(deps);
+        const entries = snapshot?.models ?? (hasSnapshot
+          ? []
+          : await deps.sessions.kimiCatalog(false, false, false).catch(() => []));
+        const kimiRevision = snapshot?.revision ?? safeKimiCatalogRevision(deps);
+        const kimiRevisionStale = fallbackRevisionAtStart !== undefined && fallbackRevisionAtStart !== kimiRevision;
         const entry = entries.find((m) => m.model === meta.modelId);
         const cfg = snap.kimi.providers
           .flatMap((p) => p.models)
@@ -423,6 +441,8 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
         return {
           efforts,
           defaultEffort,
+          kimiRevision,
+          kimiRevisionStale,
           catalog,
           kimiCommit: {
             providerRecord,
@@ -491,12 +511,15 @@ export async function remoteHydrateEngineCatalog(deps: RpcDeps, meta: SessionMet
       providerBucketScope !== undefined && typeof deps.service.codexCatalogEpoch === 'function'
         ? deps.service.codexCatalogEpoch(providerBucketScope)
         : undefined;
-    const { efforts, defaultEffort, catalog, kimiCommit } = await hydrators[source]();
+    const { efforts, defaultEffort, catalog, kimiCommit, kimiRevision, kimiRevisionStale } = await hydrators[source]();
     // 在途水合期间若有更新的水合发起、配置作废、账号池或 Codex 配置已失效，或会话已切引擎/切槽/切 Provider，严禁倒灌旧快照
     if (currentHydrateGeneration(deps.service, hydrateKey) !== hydrateGen) {
       return;
     }
     if (safeEngineConfigsGeneration() !== configGenAtStart) {
+      return;
+    }
+    if (kimiRevisionStale || (kimiRevision !== undefined && safeKimiCatalogRevision(deps) !== kimiRevision)) {
       return;
     }
     if (

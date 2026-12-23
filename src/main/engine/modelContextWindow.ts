@@ -12,9 +12,11 @@
  */
 
 import { readCodexConfigAsync, readKimiConfigAsync } from '../config/engineConfigs';
+import { cachedCodexProviderCatalogs, codexProviderCatalogsWithActiveProfile, resolveCodexProviderLaunchPlan } from '../config/codexProviders';
 import { log } from '../log/logger';
 import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
-import type { EngineId } from '@shared/types';
+import { buildCodexSessionProviderScope, CODEX_BUILTIN_NON_OPENAI_PROVIDERS, DEFAULT_CODEX_PROVIDER_ID, engineSupportsSessionProviderSwitch, mergeCodexCatalogModels, resolveCodexActiveProviderCatalog } from '@shared/codexProvider';
+import type { CodexCatalogModel, CodexConfigSnapshot, EngineId, SessionMeta } from '@shared/types';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import { getPiCatalog } from './pi/piCatalog';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
@@ -29,6 +31,73 @@ import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 export interface ModelContextWindowDeps {
   opencodeHost?: OpencodeServerHost;
   dshCatalog?: DshCatalogService;
+  codexProviderId?: string;
+}
+
+export interface CodexProviderSessionScope {
+  providerId: string;
+  activeProvider: string;
+  providerIds: readonly string[];
+  effectiveMultiProvider: boolean;
+}
+
+export function codexProviderScopeForSession(
+  snap: CodexConfigSnapshot,
+  sessionProviderId?: string,
+): CodexProviderSessionScope {
+  const raw = resolveCodexProviderLaunchPlan({ codexCfg: snap, sessionProviderId });
+  const scope = buildCodexSessionProviderScope({ snapshot: snap, sessionProviderId });
+  const activeProvider = snap.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
+  return {
+    providerId: raw.providerMissing && !scope?.effectiveMultiProvider ? activeProvider : raw.effectiveProviderId,
+    activeProvider,
+    providerIds: (snap.providers ?? []).map((provider) => provider.id),
+    effectiveMultiProvider: scope?.effectiveMultiProvider === true,
+  };
+}
+
+export function codexProviderScopeMatches(meta: SessionMeta, scope?: CodexProviderSessionScope): boolean {
+  if (!engineSupportsSessionProviderSwitch(meta.engine)) return true;
+  if (!scope) return !meta.codexProviderId?.trim();
+  const active = scope.activeProvider || DEFAULT_CODEX_PROVIDER_ID;
+  const expected = scope.providerId || active;
+  const bound = meta.codexProviderId?.trim();
+  if (!bound) return expected === active;
+  if (bound === expected) return true;
+  const missing = bound !== DEFAULT_CODEX_PROVIDER_ID
+    && !scope.providerIds.includes(bound)
+    && !CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(bound);
+  return missing && !scope.effectiveMultiProvider && expected === active;
+}
+
+function codexLaunchPlanForSession(snap: CodexConfigSnapshot, sessionProviderId?: string) {
+  const raw = resolveCodexProviderLaunchPlan({ codexCfg: snap, sessionProviderId });
+  const scope = codexProviderScopeForSession(snap, sessionProviderId);
+  return scope.providerId === raw.effectiveProviderId
+    ? raw
+    : resolveCodexProviderLaunchPlan({ codexCfg: snap });
+}
+
+export function codexEffectiveProviderForSession(snap: CodexConfigSnapshot, sessionProviderId?: string): string {
+  return codexProviderScopeForSession(snap, sessionProviderId).providerId;
+}
+
+function codexModelsForSession(
+  snap: CodexConfigSnapshot,
+  sessionProviderId?: string,
+): readonly CodexCatalogModel[] {
+  const plan = codexLaunchPlanForSession(snap, sessionProviderId);
+  const scoped = codexProviderCatalogsWithActiveProfile(snap, cachedCodexProviderCatalogs()).find((catalog) => catalog.providerId === plan.effectiveProviderId);
+  const activeProvider = snap.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
+  if (plan.effectiveProviderId === activeProvider) {
+    return resolveCodexActiveProviderCatalog({
+      profile: (snap.providers ?? []).find((provider) => provider.id === activeProvider),
+      entry: scoped,
+      globalCatalog: plan.catalogModels,
+      globalDefaultModel: plan.defaultModel,
+    }).catalog;
+  }
+  return mergeCodexCatalogModels(plan.catalogModels, scoped?.models ?? []);
 }
 
 /** 目录里按 slug 找窗口，**精确优先、唯一后缀兜底**。
@@ -159,9 +228,9 @@ const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
     logWindowMiss('kimi', modelId, { models: all }, all.some((m) => m.alias === modelId));
     return undefined;
   },
-  'codex-config': async (modelId) => {
+  'codex-config': async (modelId, deps) => {
     const snap = await readCodexConfigAsync();
-    const models = snap.catalogModels ?? [];
+    const models = codexModelsForSession(snap, deps.codexProviderId);
     // 目录 slug 与「用户实际选定的 model 值」未必逐字相同：cc-switch 生成的目录把
     // 供应商前缀写进 slug（实测本机 9 条全是 `wb:global:…` / `deepseek:…` 形态），
     // 而 settings.engineDefaults 里存的是不带前缀的短名（`deepseek-flash`）——
@@ -246,9 +315,10 @@ const MODEL_MAX_CONTEXT_WINDOW_RESOLVERS: Record<
     const all = snap.providers.flatMap((p) => p.models);
     return maxCatalogWindow(all, (m) => m.alias, (m) => m.maxContextSize, hidden);
   },
-  'codex-config': async (_deps, hidden) => {
+  'codex-config': async (deps, hidden) => {
     const snap = await readCodexConfigAsync();
-    return maxCatalogWindow(snap.catalogModels, (m) => m.slug, (m) => m.contextWindow, hidden);
+    const models = codexModelsForSession(snap, deps.codexProviderId);
+    return maxCatalogWindow(models, (m) => m.slug, (m) => m.contextWindow, hidden);
   },
   'omp-catalog': async (_deps, hidden) => {
     const catalog = await fetchOmpCatalogCached(false);

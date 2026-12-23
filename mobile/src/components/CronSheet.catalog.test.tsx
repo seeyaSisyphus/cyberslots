@@ -436,6 +436,28 @@ describe('CronSheet 引擎目录四态', () => {
     expect([...host.querySelectorAll('button')].some((b) => b.textContent?.trim() === '重试')).toBe(true);
   });
 
+  it('旧目录可用但隐藏刷新失败时，无档位分支也保留失败提示与重试', async () => {
+    let fail = false;
+    catalogResponse = async () => {
+      if (fail) throw new Error('refresh failed');
+      return {
+        omp: {
+          models: [{ value: 'workbuddy/global:deepseek-v4.1-flash', label: 'Flash', efforts: [] }],
+          defaultEfforts: [],
+        },
+      };
+    };
+    const host = await mount(headlessTask());
+    expect(host.textContent).toContain('该模型不支持自定义思考深度');
+    fail = true;
+    await act(async () => {
+      useRemoteStore.setState({ settings: { ompHiddenModels: ['other'] } as never });
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('模型目录加载失败');
+    expect([...host.querySelectorAll('button')].some((button) => button.textContent?.trim() === '重试')).toBe(true);
+  });
+
   it('refresh 是一次性的：重试过后重开面板，参数回到不带 refresh', async () => {
     catalogResponse = async () => ({});
     const { host, root } = await renderEditor(headlessTask());

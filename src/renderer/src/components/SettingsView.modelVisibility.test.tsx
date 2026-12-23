@@ -31,7 +31,7 @@ vi.mock('../store/chatStore', () => ({
     }),
 }));
 
-import { ModelVisibility } from './SettingsView';
+import { ModelVisibility } from './SettingsModelVisibility';
 
 const ROWS = [
   { slug: 'p/m', providerID: 'p', providerName: 'P', label: 'M' },

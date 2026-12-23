@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineConfigsSnapshot, KimiCatalogModel, KimiConfigModel } from './types';
 import {
+  CODEX_FALLBACK_EFFORTS,
   claudeModelOptions,
   createEngineModelGroupResolver,
   engineDefaultEfforts,
@@ -27,6 +28,7 @@ import {
   modelDisplayLabel,
   resolveWireModelGroup,
   wireActiveModelHeading,
+  wireModelEffortMeta,
   type EngineModelSource,
 } from './engineModelCatalog';
 
@@ -299,10 +301,161 @@ describe('Kimi Code / DSH / Codex / Antigravity 黑名单与完整管理目录',
     expect(engineModelDefault('codex', src)).toBe('gpt-visible');
     expect(engineModelKnown('codex', 'gpt-hidden', src)).toBe(false);
     expect(engineModelKnown('codex', 'gpt-visible', src)).toBe(true);
-    expect(enumerateEngineVisibilityRows('codex', src)).toEqual([
-      { slug: 'gpt-hidden', providerID: '', providerName: '', label: 'Hidden', contextWindow: 128_000 },
-      { slug: 'gpt-visible', providerID: '', providerName: '', label: 'Visible' },
+    expect(enumerateEngineVisibilityRows('codex', src)).toMatchObject([
+      {
+        slug: 'gpt-hidden',
+        providerID: '',
+        providerName: '',
+        label: 'Hidden',
+        contextWindow: 128_000,
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        defaultEffort: 'medium',
+      },
+      {
+        slug: 'gpt-visible',
+        providerID: '',
+        providerName: '',
+        label: 'Visible',
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        defaultEffort: 'medium',
+      },
     ]);
+  });
+
+  it('codex：合并已发现 Provider 目录到选择面与管理行并按 slug 去重', () => {
+    const src = source({
+      snap: {
+        codex: { catalogModels: [{ slug: 'gpt-5', displayName: 'GPT-5' }] },
+      } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [{
+        providerId: 'other',
+        providerLabel: 'Other',
+        models: [
+          { slug: 'gpt-5', displayName: 'Duplicate' },
+          { slug: 'other/model', displayName: 'Other Model', contextWindow: 64_000, efforts: ['low', 'max'], defaultEffort: 'max' },
+        ],
+        source: 'probe',
+        ready: true,
+      }],
+    });
+    expect(enumerateRawEngineModelOptions('codex', src)).toEqual([
+      { value: 'gpt-5', label: 'GPT-5' },
+      { value: 'other/model', label: 'Other Model' },
+    ]);
+    expect(enumerateEngineVisibilityRows('codex', src)).toMatchObject([
+      { slug: 'gpt-5', label: 'GPT-5' },
+      { slug: 'other/model', label: 'Other Model', contextWindow: 64_000, efforts: ['low', 'max'], defaultEffort: 'max' },
+    ]);
+    expect(engineModelKnown('codex', 'other/model', src)).toBe(true);
+  });
+
+  it('codex：管理行按 Provider 读取档位，非 active Provider 不继承全局默认档', () => {
+    const src = source({
+      snap: {
+        codex: {
+          activeProvider: 'active',
+          reasoningEffort: 'high',
+          catalogModels: [{ slug: 'active-model', efforts: ['low', 'high'], defaultEffort: 'high' }],
+        },
+      } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [{
+        providerId: 'other',
+        providerLabel: 'Other',
+        defaultEffort: 'max',
+        models: [
+          { slug: 'other-model', efforts: ['low', 'max'], defaultEffort: 'max' },
+          { slug: 'provider-default', efforts: ['low', 'max'] },
+        ],
+        source: 'probe',
+        ready: true,
+      }],
+    });
+    expect(enumerateEngineVisibilityRows('codex', src)).toMatchObject([
+      { slug: 'active-model', defaultEffort: 'high', efforts: ['low', 'high'] },
+      { slug: 'other-model', defaultEffort: 'max', efforts: ['low', 'max'] },
+      { slug: 'provider-default', defaultEffort: 'max', efforts: ['low', 'max'] },
+    ]);
+    expect(engineModelEfforts('codex', 'other-model', src, 'active')).toEqual(CODEX_FALLBACK_EFFORTS);
+  });
+
+  it('codex：active Provider 的 profile/catalog 覆盖顶层默认模型、目录与默认档', () => {
+    const src = source({
+      snap: {
+        codex: {
+          activeProvider: 'custom',
+          model: 'top-model',
+          reasoningEffort: 'high',
+          catalogModels: [{ slug: 'top-model', isDefault: true, efforts: ['low', 'high'] }],
+          providers: [{ id: 'custom', profileModel: 'custom-model', profileEffort: 'max', profileCatalogRef: 'custom.json', profileModels: ['custom-model'] }],
+        },
+      } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [{
+        providerId: 'custom',
+        providerLabel: 'Custom',
+        defaultModel: 'custom-model',
+        defaultEffort: 'max',
+        models: [{ slug: 'custom-model', efforts: ['low', 'max'], defaultEffort: 'max' }],
+        source: 'catalog-json',
+        ready: true,
+      }],
+    });
+    expect(engineModelDefault('codex', src)).toBe('custom-model');
+    expect(engineModelDefaultEffort('codex', 'custom-model', src)).toBe('max');
+    expect(engineModelEfforts('codex', 'custom-model', src)).toEqual(['low', 'max']);
+    expect(enumerateEngineVisibilityRows('codex', src).map((row) => row.slug)).toEqual(['custom-model']);
+  });
+
+  it('codex：profile 的默认模型与其他 profile 模型均进入可见性目录并保留目录元数据', () => {
+    const src = source({
+      snap: {
+        codex: {
+          activeProvider: 'custom',
+          model: 'top-model',
+          catalogModels: [{ slug: 'top-model', contextWindow: 64_000 }],
+          providers: [{ id: 'custom', profileModel: 'profile-default', profileModels: ['profile-default', 'profile-other'] }],
+        },
+      } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [{
+        providerId: 'custom',
+        providerLabel: 'Custom',
+        models: [{ slug: 'profile-other', contextWindow: 128_000 }],
+        source: 'catalog-json',
+        ready: true,
+      }],
+    });
+    expect(enumerateEngineVisibilityRows('codex', src).map((row) => row.slug)).toEqual([
+      'profile-default', 'profile-other', 'top-model',
+    ]);
+    expect(engineModelCatalogKnown('codex', src)).toBe(true);
+    expect(engineModelKnown('codex', 'profile-default', src)).toBe(true);
+    expect(enumerateEngineVisibilityRows('codex', src)[1]?.contextWindow).toBe(128_000);
+  });
+
+  it('codex：Provider 默认思考档优先于 catalog 模型默认档', () => {
+    const src = source({
+      snap: { codex: { activeProvider: 'active', providers: [{ id: 'active' }, { id: 'other', profileEffort: 'max' }], catalogModels: [] } } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [{ providerId: 'other', providerLabel: 'Other', defaultEffort: 'max', models: [{ slug: 'm', efforts: ['low', 'max'], defaultEffort: 'low' }], source: 'catalog-json', ready: true }],
+    });
+    expect(engineModelDefaultEffort('codex', 'm', src)).toBe('max');
+  });
+
+  it('codex：默认模型只在 active Provider 目录内选择，不用其它 Provider 的 isDefault', () => {
+    const src = source({
+      snap: {
+        codex: { activeProvider: 'custom', model: '', catalogModels: [] },
+      } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [
+        {
+          providerId: 'other',
+          providerLabel: 'Other',
+          models: [{ slug: 'other-default', isDefault: true, displayName: 'Other Default' }],
+          defaultModel: 'other-default',
+          source: 'probe',
+          ready: true,
+        },
+      ],
+    });
+    expect(engineModelDefault('codex', src)).toBe('');
   });
 
   it('kimi：隐藏 config 默认别名后落到下一可见别名，管理行保留 provider', () => {
@@ -365,6 +518,19 @@ describe('Kimi Code / DSH / Codex / Antigravity 黑名单与完整管理目录',
     });
     expect(engineModelEfforts('kimi', 'config-alias', src)).toEqual(['off', 'low']);
     expect(engineModelDefaultEffort('kimi', 'config-alias', src)).toBe('low');
+  });
+
+  it('antigravity：旧 variant 的隐藏与 friendly label 都按 canonical 处理', () => {
+    const src = source({
+      settings: { antigravityHiddenModels: ['gemini-4-argon-high'] } as never,
+      antigravityModels: [
+        { slug: 'gemini-4-argon', displayName: 'Gemini Argon', efforts: ['low', 'high'], defaultEffort: 'high' },
+        { slug: 'gemini-visible', displayName: 'Visible', efforts: [] },
+      ],
+    });
+    expect(enumerateEngineModelOptions('antigravity', src).map((option) => option.value)).toEqual(['gemini-visible']);
+    expect(engineModelKnown('antigravity', 'gemini-4-argon', src)).toBe(false);
+    expect(modelDisplayLabel('antigravity', 'gemini-4-argon-high', { antigravityModels: [...src.antigravityModels], lang: 'zh' })).toBe('Gemini Argon');
   });
 
   it('dsh：隐藏 defaultSelection 后落到下一可见项，管理行不被过滤', () => {
@@ -477,6 +643,10 @@ describe('engineModelCatalogKnown · 目录就绪判断', () => {
       antigravityModels: [{ slug: 'gemini', efforts: [] }],
     });
     expect(engineModelCatalogKnown('codex', populated)).toBe(true);
+    expect(engineModelCatalogKnown('codex', source({
+      snap: { codex: { activeProvider: 'openai', providers: [], catalogModels: [] } } as unknown as EngineConfigsSnapshot,
+      codexProviderCatalogs: [{ providerId: 'other', providerLabel: 'Other', models: [{ slug: 'other/m' }], source: 'probe', ready: true }],
+    }))).toBe(true);
     expect(engineModelCatalogKnown('kimi', populated)).toBe(true);
     expect(engineModelCatalogKnown('opencode', populated)).toBe(true);
     expect(engineModelCatalogKnown('omp', populated)).toBe(true);
@@ -680,5 +850,30 @@ describe('mergeKimiProviderMap / createEngineModelGroupResolver / enumerateRawEn
       { value: 'deepseek/r1', label: 'R1', group: 'deepseek', groupLabel: 'DeepSeek' },
     ]);
   });
+
+  it('wireModelEffortMeta：model 元数据优先、缺失回退 visibility row、空值返回未知', () => {
+    const rows = [{ slug: 'm1', efforts: ['off', 'high'], defaultEffort: 'high' }];
+    expect(wireModelEffortMeta('m1', [{ value: 'm1', efforts: [], defaultEffort: 'low' }], rows)).toEqual({
+      known: true,
+      efforts: [],
+      defaultEffort: 'low',
+    });
+    expect(wireModelEffortMeta('m1', [], rows)).toEqual({
+      known: true,
+      efforts: ['off', 'high'],
+      defaultEffort: 'high',
+    });
+    expect(wireModelEffortMeta('missing', [], rows)).toEqual({ known: false });
+    expect(wireModelEffortMeta('', [], rows)).toEqual({ known: false });
+  });
 });
 
+
+
+describe('wireModelEffortMeta legacy projection', () => {
+  it('treats a visibility row without efforts as unknown instead of explicitly unsupported', () => {
+    expect(wireModelEffortMeta('legacy', [], [
+      { slug: 'legacy' },
+    ])).toMatchObject({ known: false });
+  });
+});

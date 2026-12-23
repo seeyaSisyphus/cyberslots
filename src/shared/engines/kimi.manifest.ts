@@ -108,3 +108,9 @@ export function kimiSnapshotAuthed(k: KimiConfigSnapshot | undefined): boolean {
 function kimiInstalled(k: KimiConfigSnapshot | undefined): boolean {
   return (k?.version ?? k?.kap?.version) !== undefined || k?.kap?.installed === true;
 }
+
+/** KAP 目录通道是否可用（npm 全局 KAP 包已安装，或已有活的 `kimi web` 实例）。
+ *  单一真源：facade 与 IPC 都不得再把普通 PATH CLI 的 `version` 当作 KAP 可用。 */
+export function kimiKapCatalogAvailable(kap: KimiConfigSnapshot['kap'] | undefined): boolean {
+  return kap?.installed === true || kap?.running === true;
+}

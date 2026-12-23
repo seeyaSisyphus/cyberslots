@@ -1,4 +1,6 @@
 import { isActiveBackgroundTask, projectBackgroundActivity, type BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
+import type { CodexProviderSessionScope } from '../modelContextWindow';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import {
   type AppSettings,
@@ -199,7 +201,8 @@ export interface UsageRuntimeHost {
   readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping' | 'notifications'> };
   readonly usageRollbackLedger: Pick<UsageLedger, 'entries'>;
   readonly usageCheckpointLedger: Pick<UsageLedger, 'entries' | 'append' | 'removeTurns'>;
-  resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
+  resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
+  resolveCodexProviderForSession?: (sessionProviderId?: string) => Promise<CodexProviderSessionScope | undefined>;
   readonly turnOpen: Set<string>;
   readonly turnOutputDuration: Map<string, TurnOutputDurationTracker>;
   readonly turnIdBase: Map<string, number>;
@@ -213,7 +216,7 @@ export interface UsageRuntimeHost {
   policyOf: (meta: SessionMeta) => SessionPolicy;
   messageRevisionStamp: (sessionId: string) => string | undefined;
   getMessages: (sessionId: string) => UnifiedMessage[];
-  knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string) => number | undefined;
+  knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string, codexProvider?: CodexProviderSessionScope) => number | undefined;
   persistMetas: () => void;
   forward: (sessionId: string, event: EngineEvent) => void;
   raceRoleSessionsOf: (sessionId: string) => string[];
@@ -325,13 +328,25 @@ export class SessionUsageRuntimeCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
     const engine = s.meta.engine;
-    void this.host.resolveModelContextWindow(engine, modelId)
-      .then((resolved) => {
-        const size = resolved && resolved > 0 ? resolved : this.host.knownContextWindowFor(engine, modelId, sessionId);
+    const requestedProviderId = s.meta.codexProviderId;
+    void this.host.resolveModelContextWindow(engine, modelId, requestedProviderId)
+      .then(async (resolved) => {
+        let size = resolved && resolved > 0 ? resolved : undefined;
+        if (size === undefined) {
+          const providerScope = engineSupportsSessionProviderSwitch(engine)
+            ? await this.host.resolveCodexProviderForSession?.(requestedProviderId)
+            : undefined;
+          size = this.host.knownContextWindowFor(engine, modelId, sessionId, providerScope);
+        }
         if (!size || size <= 0) return;
-        asContextWindowAware(this.host.sessions.get(sessionId)?.adapter)?.setContextWindow(size);
         const live = this.host.sessions.get(sessionId);
-        if (!live || live.meta.modelId !== modelId) return;
+        if (
+          !live ||
+          live.meta.engine !== engine ||
+          live.meta.modelId !== modelId ||
+          live.meta.codexProviderId !== requestedProviderId
+        ) return;
+        asContextWindowAware(live.adapter)?.setContextWindow(size);
         const cur = this.host.lastUsageSnapshot.get(sessionId) ?? cached;
         if (live.meta.contextWindow !== size) {
           live.meta.contextWindow = size;

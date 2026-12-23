@@ -175,9 +175,11 @@ export interface RemoteEngineModelOption {
  *  **严禁切分 label**（展示名本身可能含 " / "，切了就把模型名劈成两半）。 */
 export type RemoteVisibilityRow = WireVisibilityRow;
 
-/** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = PartialEngineMap<{
+/** 单个引擎的设置页模型/思考深度目录条目（桌面与移动端字段单源）。 */
+export type RemoteEngineSettingsCatalogEntry = {
   models: RemoteEngineModelOption[];
+  /** 目录降级（如 KAP/DSH 拉取失败）：models 可能只含配置兜底，消费端须提示失败与重试。 */
+  modelsDegraded?: true;
   /** 引擎当前默认模型 ID（未在 settings.engineDefaults 配置时的目录/配置回退值）。 */
   defaultModelId?: string;
   /** 引擎当前默认思考档位（对应 defaultModelId 的默认档位）。 */
@@ -207,7 +209,10 @@ export type RemoteEngineSettingsCatalog = PartialEngineMap<{
    *  缺省（不下发该键）= 该引擎无展示管理面，或桌面版本较旧 —— 手机端据此
    *  隐藏入口而不是显示一个空列表。 */
   visibility?: { rows: RemoteVisibilityRow[] };
-}>;
+};
+
+/** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
+export type RemoteEngineSettingsCatalog = PartialEngineMap<RemoteEngineSettingsCatalogEntry>;
 
 export { type PairedDevicePublic, type RemoteDeviceRecord } from './types';
 export type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaTierInfo };
@@ -509,20 +514,39 @@ export function mergeHiddenModelsDelta(
   delta: HiddenModelsDelta,
   max = 2000,
 ): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const s of current ?? []) {
-    if (typeof s !== 'string' || s.length === 0 || seen.has(s)) continue;
-    seen.add(s);
-    out.push(s);
-  }
-  for (const s of delta.add ?? []) {
-    if (typeof s !== 'string' || s.length === 0 || seen.has(s)) continue;
-    seen.add(s);
-    out.push(s);
-  }
   const remove = new Set((delta.remove ?? []).filter((s): s is string => typeof s === 'string' && s.length > 0));
-  return out.filter((s) => !remove.has(s)).slice(0, max);
+  const currentList: string[] = [];
+  const currentSeen = new Set<string>();
+  for (const s of current ?? []) {
+    if (typeof s !== 'string' || s.length === 0 || currentSeen.has(s) || remove.has(s)) continue;
+    currentSeen.add(s);
+    currentList.push(s);
+  }
+  const addList: string[] = [];
+  const addSeen = new Set<string>();
+  for (const s of delta.add ?? []) {
+    if (typeof s !== 'string' || s.length === 0 || remove.has(s) || currentSeen.has(s) || addSeen.has(s)) continue;
+    addSeen.add(s);
+    addList.push(s);
+  }
+  // 到达上限时优先保留本次新增：旧实现从尾部 slice 会把刚加的 slug 静默丢弃。
+  const cappedAdd = addList.length > max ? addList.slice(0, max) : addList;
+  const currentRoom = Math.max(0, max - cappedAdd.length);
+  return [...currentList.slice(0, currentRoom), ...cappedAdd];
+}
+
+function assertHiddenModelsDeltaShape(value: unknown): asserts value is HiddenModelsDelta {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('Invalid hidden models delta');
+  }
+  const record = value as Record<string, unknown>;
+  for (const side of ['add', 'remove'] as const) {
+    const entries = record[side];
+    if (entries === undefined) continue;
+    if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== 'string')) {
+      throw new TypeError(`Invalid hidden models delta.${side}`);
+    }
+  }
 }
 
 /** 单个 slug 的开关 → 增量（双端 UI 共用，避免各自手写一份 delta 拼装）。 */
@@ -569,6 +593,7 @@ export function resolveHiddenModelsDeltaPatch<P extends object>(
   rawPatch: P & HiddenModelsDeltaPatch,
 ): Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier {
   const rest = { ...rawPatch };
+  delete (rest as { ompRpcHiddenModels?: unknown }).ompRpcHiddenModels;
   const out = rest as unknown as Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier;
   const commands = rest as HiddenModelsDeltaPatch;
   for (const spec of MODEL_VISIBILITY_SPEC_LIST) {
@@ -579,6 +604,7 @@ export function resolveHiddenModelsDeltaPatch<P extends object>(
     if (spec.legacyDeltaField) delete commands[spec.legacyDeltaField];
     delete (rest as HiddenModelsCarrier)[spec.field];
     if (delta !== undefined) {
+      assertHiddenModelsDeltaShape(delta);
       out[spec.field] = mergeHiddenModelsDelta(before[spec.field], delta);
     }
   }

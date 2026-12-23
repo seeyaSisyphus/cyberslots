@@ -117,6 +117,7 @@ function MessageList({
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const sessionEngine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
   const sessionModelId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.modelId);
+  const sessionCodexProviderId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.codexProviderId);
   const sessionAgySlot = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.antigravityAccountSlot);
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   const sessionModels = useChatStore((s) => s.ui[sessionId]?.models);
@@ -280,11 +281,12 @@ function MessageList({
       sessionId,
       engine: sessionEngine,
       modelId: sessionModelId,
+      codexProviderId: sessionCodexProviderId,
       antigravityAccountSlot: sessionAgySlot,
       models: sessionModels,
       agySlotModels,
     }),
-    [sessionId, sessionEngine, sessionModelId, sessionAgySlot, sessionModels, agySlotModels],
+    [sessionId, sessionEngine, sessionModelId, sessionCodexProviderId, sessionAgySlot, sessionModels, agySlotModels],
   );
   const cliPaths = useMemo(
     () => ({ claudeCliPath, dshCliPath, piCliPath, antigravityCliPath }),

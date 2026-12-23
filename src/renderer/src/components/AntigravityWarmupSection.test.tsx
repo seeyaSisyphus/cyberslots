@@ -348,16 +348,21 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     });
     await flush();
 
-    const optionsFor = async (channel: string): Promise<string[]> => {
+    const optionsFor = async (channel: string): Promise<Array<{ value: string; text: string }>> => {
       const trigger = container.querySelector(`[aria-label="${channel} · 模型"]`) as HTMLButtonElement;
       expect(trigger).toBeTruthy();
       await act(async () => trigger.click());
       const list = [...document.body.querySelectorAll('[data-model-list]')].at(-1);
       expect(list).toBeTruthy();
-      return [...list!.querySelectorAll('[data-model-option]')].map((node) => node.getAttribute('data-value') ?? '');
+      return [...list!.querySelectorAll('[data-model-option]')].map((node) => ({
+        value: node.getAttribute('data-value') ?? '',
+        text: node.textContent ?? '',
+      }));
     };
-    expect(await optionsFor('Claude / GPT')).toEqual(['', 'claude-sonnet-4-6', 'claude-opus-4-6']);
-    expect(await optionsFor('Gemini')).toEqual(['', 'gemini-4-argon']);
+    const claudeOptions = await optionsFor('Claude / GPT');
+    expect(claudeOptions.map((option) => option.value)).toEqual(['', 'claude-sonnet-4-6', 'claude-opus-4-6']);
+    expect(claudeOptions.find((option) => option.value === 'claude-sonnet-4-6')?.text).toContain('Claude Sonnet 4.6');
+    expect((await optionsFor('Gemini')).map((option) => option.value)).toEqual(['', 'gemini-4-argon']);
   });
 
   it('当前账号缺桶时不主动跨号补采备用槽目录，且对当前目录严格按桶过滤 <Select> 模型与思考深度', async () => {

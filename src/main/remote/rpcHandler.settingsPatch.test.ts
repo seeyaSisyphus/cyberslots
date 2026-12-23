@@ -564,7 +564,7 @@ describe('settings.update — 模型展示黑名单增量写', () => {
   });
 
   it('形状非法 → 整包拒绝（-32602）且不落库，不产生半截写入', async () => {
-    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
+    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, null, { add: [42] }, { remove: [null] }]) {
       const { rpc, current } = harness(settings({ opencodeHiddenModels: ['keep/me'] }));
       await expect(
         rpc.handle('settings.update', { opencodeHiddenModelsDelta: bad }, ctx),
@@ -652,7 +652,7 @@ describe('settings.update — 模型展示黑名单增量写', () => {
   });
 
   it('★ omp delta 形状非法 → 整包拒绝（-32602）且不落库', async () => {
-    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
+    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, null, { add: [42] }, { remove: [null] }]) {
       const { rpc, current } = harness(settings({ ompHiddenModels: ['keep/me'] }));
       await expect(
         rpc.handle('settings.update', { ompHiddenModelsDelta: bad }, ctx),
@@ -686,6 +686,32 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     expect((call![1] as { ompHiddenModels: string[] }).ompHiddenModels).toEqual(['a/x']);
   });
 
+  it('★ 退役 ompRpcHiddenModelsDelta 在 RPC 入口仍被承认并归一落当前键', async () => {
+    const { rpc, current } = harness(settings({ ompHiddenModels: ['a/x'] }));
+    const res = await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['legacy/z'] } }, ctx);
+    expect(current().ompHiddenModels).toEqual(['a/x', 'legacy/z']);
+    const out = res as Record<string, unknown>;
+    expect(out).not.toHaveProperty('ompRpcHiddenModelsDelta');
+    expect(out).not.toHaveProperty('ompHiddenModelsDelta');
+    expect(out.ompHiddenModels).toEqual(['a/x', 'legacy/z']);
+
+    // 非法形状整包拒绝，不落库。
+    const bad = harness(settings({ ompHiddenModels: ['keep/me'] }));
+    await expect(
+      bad.rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: 'oops' } }, ctx),
+    ).rejects.toMatchObject({ code: -32602 });
+    expect(bad.current().ompHiddenModels).toEqual(['keep/me']);
+
+    // 当前键与 legacy 键同到：当前键优先。
+    const both = harness(settings({ ompHiddenModels: [] }));
+    await both.rpc.handle(
+      'settings.update',
+      { ompHiddenModelsDelta: { add: ['current/x'] }, ompRpcHiddenModelsDelta: { add: ['legacy/x'] } },
+      ctx,
+    );
+    expect(both.current().ompHiddenModels).toEqual(['current/x']);
+  });
+
   // ── pi 黑名单 ───────────────────────────────────────────────────────────
 
   it('★ pi 增量合并、删空落 []、不串写 opencode/omp', async () => {
@@ -702,7 +728,7 @@ describe('settings.update — 模型展示黑名单增量写', () => {
   });
 
   it('★ pi delta 形状非法 → -32602 拒绝且不落库；整表 piHiddenModels 忽略', async () => {
-    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
+    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, null, { add: [42] }, { remove: [null] }]) {
       const { rpc, current } = harness(settings({ piHiddenModels: ['keep/me'] }));
       await expect(rpc.handle('settings.update', { piHiddenModelsDelta: bad }, ctx)).rejects.toMatchObject({ code: -32602 });
       expect(current().piHiddenModels).toEqual(['keep/me']);

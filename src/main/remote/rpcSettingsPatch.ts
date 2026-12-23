@@ -256,7 +256,9 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   for (const spec of MODEL_VISIBILITY_SPEC_LIST) {
     const key = spec.deltaField;
     // 退役 id 兼容键由同一 manifest 声明，归一后绝不落盘。
-    const raw = p[key] ?? (spec.legacyDeltaField ? p[spec.legacyDeltaField] : undefined);
+    const raw = p[key] !== undefined
+      ? p[key]
+      : (spec.legacyDeltaField ? p[spec.legacyDeltaField] : undefined);
     if (raw === undefined) continue;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const d = raw as Record<string, unknown>;

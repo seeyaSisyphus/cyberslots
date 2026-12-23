@@ -12,12 +12,14 @@ import { effortLabel, fmtDurationShort, fmtElapsed, fmtInt } from '@shared/forma
 import { isUserStoppedTurn } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
 import { ENGINE_LABELS, type TurnUsageCost, type UnifiedMessage } from '@shared/types';
+import { resolveCodexCatalogForSession } from '@shared/codexProvider';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { resolveEffectiveEffort } from '../../../effort';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT } from '../../../i18n';
 import { antigravityModelsForSession } from '../../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../../store/chatStore';
+import { useEngineConfigsSnapshot } from '../../../store/engineConfigsSnapshot';
 import { useBootstrapDisplayLabel } from '../../../store/bootstrapDisplayClient';
 import {
   EMPTY_ANTIGRAVITY_MODELS,
@@ -130,8 +132,21 @@ export function TurnStats({
   );
   const sessionModels = metaCtx.provided ? metaCtx.models : storeModels;
   const sessionEffort = effortCtx.provided ? effortCtx.effort : storeEffort;
-  const codexCatalog = (labelsCtx.provided ? labelsCtx.codexCatalog : storeCodexCatalog) ?? EMPTY_CODEX_CATALOG;
-  const codexDefaultEffort = labelsCtx.provided ? labelsCtx.codexDefaultEffort : storeCodexDefaultEffort;
+  const globalCodexCatalog = (labelsCtx.provided ? labelsCtx.codexCatalog : storeCodexCatalog) ?? EMPTY_CODEX_CATALOG;
+  const globalCodexDefaultEffort = labelsCtx.provided ? labelsCtx.codexDefaultEffort : storeCodexDefaultEffort;
+  const codexProviderCatalogs = useChatStore((s) => s.codexProviderCatalogs);
+  const codexSnap = useEngineConfigsSnapshot()?.codex;
+  const codexProviderId = metaCtx.provided ? metaCtx.codexProviderId : storeMeta?.codexProviderId;
+  const sessionCodex = resolveCodexCatalogForSession({
+    engine,
+    sessionProviderId: codexProviderId,
+    codexSnap,
+    codexProviderCatalogs,
+    globalCatalog: globalCodexCatalog,
+    globalDefaultEffort: globalCodexDefaultEffort,
+  });
+  const codexCatalog = sessionCodex.catalog;
+  const codexDefaultEffort = sessionCodex.defaultEffort;
   const opencodeCatalog = labelsCtx.provided ? labelsCtx.opencodeCatalog : storeOpencodeCatalog;
   const ompCatalog = labelsCtx.provided ? labelsCtx.ompCatalog : storeOmpCatalog;
   const dshCatalog = labelsCtx.provided ? labelsCtx.dshCatalog : storeDshCatalog;
@@ -325,6 +340,7 @@ export function TurnStats({
     kimiCatalog: sessionModels?.catalog,
     codexCatalog,
     codexDefaultEffort,
+    codexCatalogReady: sessionCodex.catalogReady,
     opencodeCatalog,
     ompCatalog,
     dshCatalog,

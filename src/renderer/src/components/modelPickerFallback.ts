@@ -8,7 +8,7 @@
  * 用 Record 表而非 engine 字面量比较（契约 311/450），新增引擎只登记一张表。
  */
 
-import type { AppSettings, DshCatalog, EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
+import type { AppSettings, CodexCatalogModel, DshCatalog, EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
 import { antigravityCanonicalModelId, type AntigravityCatalogModelView } from '@shared/antigravity';
 import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
 import { engineModelDefault, engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
@@ -24,6 +24,7 @@ export interface ModelPickerFallbackInput {
   current: string;
   runtimeAvailable: readonly string[];
   codexSlugs: readonly string[];
+  codexCatalog?: readonly CodexCatalogModel[];
   codexDefaultModel?: string;
   ompCatalog: OmpCatalog | null | undefined;
   opencodeCatalog: OpencodeCatalog | null | undefined;
@@ -49,7 +50,7 @@ const FALLBACK_BY_SOURCE: Record<
 > = {
   'codex-config': (input, current) =>
     input.codexSlugs.length
-      ? { available: [...input.codexSlugs], hasCatalogFallback: true }
+      ? { available: pinCurrent(input.codexSlugs, current), hasCatalogFallback: true }
       : { available: current ? [current] : [], hasCatalogFallback: false },
   // omp 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）。
   'omp-catalog': (_input, current) => ({ available: pinCurrent([], current), hasCatalogFallback: false }),
@@ -64,24 +65,34 @@ const FALLBACK_BY_SOURCE: Record<
   'pi-probe': (input, current) => {
     const slugs = input.piModels.map((m) => m.slug);
     return slugs.length
-      ? { available: slugs, hasCatalogFallback: true }
+      ? { available: pinCurrent(slugs, current), hasCatalogFallback: true }
       : { available: current ? [current] : [], hasCatalogFallback: false };
   },
   'antigravity-probe': (input, current) => {
     const slugs = input.antigravityModels.map((m) => m.slug);
     return slugs.length
-      ? { available: slugs, hasCatalogFallback: true }
+      ? { available: pinCurrent(slugs, current), hasCatalogFallback: true }
       : { available: current ? [current] : [], hasCatalogFallback: false };
   },
   'kimi-catalog': (_input, current) => ({ available: current ? [current] : [], hasCatalogFallback: false }),
   'claude-aliases': (_input, current) => ({ available: current ? [current] : [], hasCatalogFallback: false }),
 };
 
+export function codexVisibleDefaultModel(
+  input: Pick<ModelPickerFallbackInput, 'codexDefaultModel' | 'codexCatalog' | 'hidden'>,
+): string {
+  const hidden = new Set(input.hidden);
+  if (input.codexDefaultModel && !hidden.has(input.codexDefaultModel)) return input.codexDefaultModel;
+  return input.codexCatalog?.find((model) => model.isDefault && !hidden.has(model.slug))?.slug
+    ?? input.codexCatalog?.find((model) => !hidden.has(model.slug))?.slug
+    ?? '';
+}
+
 /** 仅当 `engineModelDefault` 在 `snap: null` 下取不到默认模型时由各数据源补齐（如 Codex 官方 `isDefault`）。 */
 const DEFAULT_FALLBACKS: Partial<
   Record<EngineModelCatalogSource, (input: ModelPickerFallbackInput) => string>
 > = {
-  'codex-config': (input) => input.codexDefaultModel ?? '',
+  'codex-config': codexVisibleDefaultModel,
 };
 
 export function modelPickerFallback(input: ModelPickerFallbackInput): {
@@ -122,7 +133,10 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
   if (agyEngine && agySlugs.length) {
     raw = [...new Set(raw.map((id) => antigravityCanonicalModelId(id, agySlugs)))];
   }
-  const available = filterHiddenSlugs(raw, input.hidden, current);
+  const hidden = agyEngine
+    ? input.hidden.map((id) => antigravityCanonicalModelId(id, agySlugs))
+    : input.hidden;
+  const available = filterHiddenSlugs(raw, hidden, current);
   const catalogDefault =
     (input.engine
       ? engineModelDefault(input.engine, {

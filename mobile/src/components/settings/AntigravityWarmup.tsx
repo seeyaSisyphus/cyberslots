@@ -35,12 +35,12 @@ import {
   type AntigravityWarmupStatus,
 } from '@shared/antigravityWarmup';
 import { effortLabel } from '@shared/format';
-import { applyHiddenModels, withCurrent } from '@shared/modelCatalog';
+import { applyHiddenModels, withCurrent, type WireVisibilityModelOption } from '@shared/modelCatalog';
 
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { useHaptic } from '../../hooks/useHaptic';
 import { useT } from '../../i18n';
-import type { PublicSettingsPatch, RemoteEngineModelOption } from '../../rpc/protocol';
+import type { PublicSettingsPatch } from '../../rpc/protocol';
 import { readRpcSync } from '../../rpc/client';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { remoteSyncGate } from '../../store/syncRequestGate';
@@ -51,7 +51,7 @@ import { Sheet } from '../Sheet';
 
 export interface AntigravityWarmupProps {
   pool: AntigravityAccountPoolSnapshot | undefined;
-  models: readonly RemoteEngineModelOption[];
+  models: readonly WireVisibilityModelOption[];
   hiddenSlugs?: readonly string[];
   commit: (patch: PublicSettingsPatch) => void;
 }
@@ -397,16 +397,21 @@ export function AntigravityWarmup({
         <div className="space-y-2.5">
           {ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
             const chCfg = warmup.channels[channel] ?? { enabled: true };
-            const bucketModels = applyHiddenModels(antigravityWarmupModelOptions(allModels, channel), hiddenSlugs);
+            const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel, hiddenSlugs);
+            const currentModelId = chCfg.modelId ? (resolved?.modelId ?? '') : '';
+            const bucketModels = applyHiddenModels(
+              antigravityWarmupModelOptions(allModels, channel),
+              hiddenSlugs,
+              currentModelId,
+            );
             const modelOptions = [
               ...withCurrent(
                 [{ value: '', label: t('antigravityWarmupModelAuto') }, ...bucketModels],
-                chCfg.modelId ?? '',
+                currentModelId,
                 (value) => ({ value, label: value }),
                 '',
               ),
             ];
-            const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel);
             const efforts = resolved?.efforts ?? [];
             const effortChoices =
               chCfg.effort && !efforts.includes(chCfg.effort)
@@ -444,9 +449,11 @@ export function AntigravityWarmup({
                         variant="ghost"
                         listStyle="model"
                         title={`${label} · ${t('antigravityWarmupModel')}`}
-                        value={chCfg.modelId ?? ''}
+                        value={currentModelId}
                         options={modelOptions}
                         onChange={(modelId) => {
+                          // 同值重选保持当前档位，避免隐藏当前模型被点回时把已配置 effort 清空。
+                          if (modelId === currentModelId) return;
                           commitWarmup({ channels: { [channel]: { modelId, effort: '' } } });
                         }}
                         placeholder={t('antigravityWarmupModelAuto')}

@@ -9,10 +9,13 @@
  * `models.update.catalog` 与设置页懒加载的 KAP 目录，config 别名展示语义优先。
  */
 
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import type { CodexProviderCatalog } from '@shared/codexProvider';
 import type { DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import {
+  canonicalizeEngineModelId,
+  canonicalizeEngineModelIds,
   createEngineModelGroupResolver,
   engineModelCatalogKnown,
   engineModelDefault,
@@ -64,12 +67,45 @@ export interface EngineCatalogs {
   modelKnown(engine: EngineId, modelId: string): boolean;
 }
 
+/** Codex Provider 目录并集真源：优先主进程缓存（桌面/手机发现都写入），旧宿主回落渲染 store。 */
+export function useCodexProviderCatalogs(): CodexProviderCatalog[] {
+  const snap = useEngineConfigsSnapshot();
+  const storeCatalogs = useChatStore((s) => s.codexProviderCatalogs);
+  const storeList = useMemo(() => Object.values(storeCatalogs ?? {}), [storeCatalogs]);
+  const [mainList, setMainList] = useState<CodexProviderCatalog[] | null>(null);
+  useEffect(() => {
+    const fn = window.cyberslots?.codexProviderCatalogsGet;
+    if (typeof fn !== 'function') return;
+    let cancelled = false;
+    void fn()
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setMainList(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [snap, storeCatalogs]);
+  return useMemo(() => {
+    const byProvider = new Map<string, CodexProviderCatalog>();
+    for (const catalog of mainList ?? []) byProvider.set(catalog.providerId, catalog);
+    // store 保存本端最新发现；主缓存补齐其它端/其它 Provider 的发现，空主缓存不得遮蔽 store。
+    for (const catalog of storeList) byProvider.set(catalog.providerId, catalog);
+    return [...byProvider.values()];
+  }, [mainList, storeList]);
+}
+
 export function useKimiRuntimeCatalog(): readonly KimiCatalogModel[] | undefined {
   return useChatStore((s) => {
-    for (const ui of Object.values(s.ui ?? {})) {
-      if (ui.models?.catalog?.length) return ui.models.catalog;
-    }
-    return s.kimiCatalog;
+    // 全局 KAP 缓存由设置页加载与 models.update.catalog 同步，优先返回；
+    // 无缓存时优先当前会话目录，避免任取归档会话的旧目录。
+    if (s.kimiCatalog?.length) return s.kimiCatalog;
+    const activeCatalog = s.activeSessionId ? s.ui[s.activeSessionId]?.models?.catalog : undefined;
+    if (activeCatalog?.length) return activeCatalog;
+    const latest = (s.sessions ?? [])
+      .filter((meta) => !meta.archived && !meta.raceId && !meta.sidechat && (s.ui[meta.id]?.models?.catalog?.length ?? 0) > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    return latest ? s.ui[latest.id]?.models?.catalog : undefined;
   });
 }
 
@@ -81,6 +117,7 @@ export function useEngineCatalogs(active: boolean, engines?: readonly EngineId[]
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
   const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const loaderCodexProviderCatalogs = useCodexProviderCatalogs();
   const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
@@ -92,8 +129,19 @@ export function useEngineCatalogs(active: boolean, engines?: readonly EngineId[]
   const lang = settings?.language ?? 'zh';
 
   const source: EngineModelSource = useMemo(
-    () => ({ snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, kimiCatalog, settings, lang }),
-    [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, kimiCatalog, settings, lang],
+    () => ({
+      snap,
+      ocCatalog,
+      ompCatalog,
+      dshCatalog,
+      piModels,
+      antigravityModels,
+      kimiCatalog,
+      codexProviderCatalogs: loaderCodexProviderCatalogs,
+      settings,
+      lang,
+    }),
+    [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, kimiCatalog, loaderCodexProviderCatalogs, settings, lang],
   );
   const modelOptions = useCallback((engine: EngineId): ModelOption[] => enumerateEngineModelOptions(engine, source), [source]);
   const rawModelOptions = useCallback((engine: EngineId): ModelOption[] => enumerateRawEngineModelOptions(engine, source), [source]);
@@ -114,17 +162,21 @@ export function useEngineCatalogs(active: boolean, engines?: readonly EngineId[]
         kimiCatalog,
         kimiProviders: snap?.kimi.providers,
       });
+      const catalogIds = raw.map((option) => option.value);
       return buildEffectiveModelOptions({
         fullOptions: filtered,
-        hidden: hiddenModelSlugs(settings, engine),
-        current: opts?.current,
+        hidden: canonicalizeEngineModelIds(engine, hiddenModelSlugs(settings, engine), catalogIds),
+        current: opts?.current === undefined ? undefined : canonicalizeEngineModelId(engine, opts.current, catalogIds),
         sentinel: opts?.sentinel,
         makeGhost: (value) => {
           const { group, groupLabel } = groupOf(value);
           return {
             value,
             label: modelDisplayLabel(engine, value, {
-              codexCatalog: snap?.codex.catalogModels ?? [],
+              codexCatalog: [
+                ...(snap?.codex.catalogModels ?? []),
+                ...(source.codexProviderCatalogs?.flatMap((catalog) => catalog.models) ?? []),
+              ],
               ompCatalog,
               opencodeCatalog: ocCatalog,
               dshCatalog,
@@ -202,6 +254,7 @@ export function useEngineSelectorModelLabel(): (engine: EngineId | undefined, mo
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
   const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const codexProviderCatalogs = useCodexProviderCatalogs();
   const kimiCatalog = useKimiRuntimeCatalog();
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const settings = useChatStore((s) => s.settings);
@@ -217,6 +270,7 @@ export function useEngineSelectorModelLabel(): (engine: EngineId | undefined, mo
         piModels,
         antigravityModels,
         kimiCatalog,
+        codexProviderCatalogs,
         settings,
         lang,
       });
@@ -229,27 +283,40 @@ export function useEngineSelectorModelLabel(): (engine: EngineId | undefined, mo
         kimiCatalog,
         kimiProviders: snap?.kimi.providers,
       });
+      const catalogIds = raw.map((option) => option.value);
+      const current = canonicalizeEngineModelId(engine, modelId, catalogIds);
+      const labelFor = (value: string): string => modelDisplayLabel(engine, value, {
+        codexCatalog: [
+          ...(snap?.codex.catalogModels ?? []),
+          ...(codexProviderCatalogs?.flatMap((catalog) => catalog.models) ?? []),
+        ],
+        ompCatalog,
+        opencodeCatalog: ocCatalog,
+        dshCatalog,
+        piModels,
+        antigravityModels,
+        kimiCatalog: kimiCatalog ? [...kimiCatalog] : undefined,
+        kimiModels: snap?.kimi.providers?.flatMap((provider) => provider.models),
+        claudeLabels,
+        lang,
+        short: true,
+      });
       const effective = buildEffectiveModelOptions({
         fullOptions: raw,
-        hidden: hiddenModelSlugs(settings, engine),
-        current: modelId,
+        hidden: canonicalizeEngineModelIds(engine, hiddenModelSlugs(settings, engine), catalogIds),
+        current,
         makeGhost: (value) => {
           const { group, groupLabel } = groupOf(value);
           return {
             value,
-            label: engineRoleModelLabel(engine, value, claudeLabels, lang, { short: true }),
+            label: labelFor(value),
             ...(group ? { group, groupLabel } : {}),
           };
         },
       });
       const multi = summarizeModelProviders(effective).isMultiProvider;
-      return formatSelectedModelLabel(
-        effective,
-        modelId,
-        multi,
-        engineRoleModelLabel(engine, modelId, claudeLabels, lang, { short: true }),
-      );
+      return formatSelectedModelLabel(effective, current, multi, labelFor(current));
     },
-    [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, kimiCatalog, claudeLabels, settings, lang],
+    [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, kimiCatalog, codexProviderCatalogs, claudeLabels, settings, lang],
   );
 }

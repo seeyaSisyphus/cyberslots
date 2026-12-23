@@ -157,6 +157,10 @@ export class KapServerHost {
   private watchdogRespawnTimer: NodeJS.Timeout | undefined;
   private generation = 0;
   private starting: Promise<KapServerInfo> | undefined;
+  private adopting: Promise<KapServerInfo | undefined> | undefined;
+  private adoptGen = -1;
+  private adoptAttempt = 0;
+  private adoptCommittedAttempt = 0;
   private lifecycleGen = 0;
   private readonly stderrTail: string[] = [];
   /** kimi 统一子代理模型配置（全局作用域）。 */
@@ -164,9 +168,13 @@ export class KapServerHost {
 
   /** `GET /models` 目录缓存（server 级、与会话无关；见 fetchModelCatalog）。 */
   private catalogCache: { at: number; entries: KimiCatalogModel[] } | undefined;
+  private catalogEpoch = 0;
+  private readonly catalogRevisionByEntries = new WeakMap<readonly KimiCatalogModel[], number>();
   /** 目录请求 single-flight：N 个适配器同时收到 __global__ 事件时只发一次 GET。 */
   private catalogInFlight: Promise<KimiCatalogModel[]> | undefined;
   private catalogForceInFlight: Promise<KimiCatalogModel[]> | undefined;
+  /** 目录请求启动序号：只允许最新启动的请求写缓存（reset 与换代都递增）。 */
+  private catalogFetchSeq = 0;
 
   /** `GET /api/v1/meta` 身份缓存（server 级；见 fetchServerMeta）。 */
   private serverMeta: KapServerMeta | undefined;
@@ -216,6 +224,23 @@ export class KapServerHost {
     return !!this.info;
   }
 
+  get catalogEntries(): readonly KimiCatalogModel[] | undefined {
+    return this.catalogCache?.entries;
+  }
+
+  get catalogRevision(): number {
+    return this.catalogEpoch;
+  }
+
+  async fetchModelCatalogSnapshot(
+    force = false,
+    throwOnError = false,
+    allowStart = true,
+  ): Promise<{ models: KimiCatalogModel[]; revision: number }> {
+    const models = await this.fetchModelCatalog(force, throwOnError, allowStart);
+    return { models, revision: this.catalogRevisionByEntries.get(models) ?? 0 };
+  }
+
   /** 当前 server 是否为复用用户自跑的实例（外部实例：不归我们杀，
    *  也写不了它的子代理配置 —— 调用方据此避免谎报「已生效」）。
    *
@@ -230,6 +255,22 @@ export class KapServerHost {
    *  子代理配置「能不能写进去」随归属翻转（用户可能先改设置、之后才开 kimi
    *  会话触发 adopt），调用方据此实时刷新展示，而不是只在改设置那一刻判一次。 */
   private readonly ownershipListeners = new Set<() => void>();
+  private readonly catalogListeners = new Set<() => void>();
+
+  onCatalogChanged(fn: () => void): () => void {
+    this.catalogListeners.add(fn);
+    return () => this.catalogListeners.delete(fn);
+  }
+
+  private notifyCatalogChanged(): void {
+    for (const fn of [...this.catalogListeners]) {
+      try {
+        fn();
+      } catch {
+        /* 目录观察者不得影响生命周期 */
+      }
+    }
+  }
 
   onServerOwnershipChange(fn: () => void): () => void {
     this.ownershipListeners.add(fn);
@@ -250,10 +291,12 @@ export class KapServerHost {
    *  只发现不拉起 — spawn 留到第一个 kimi KAP 会话按需进行。 */
   async detectAtStartup(): Promise<KapDetection> {
     const det = detectKap();
-    if (det.running) {
+    if (det.running && this.adoptExternal) {
       // 注册表说活着 ≠ 真能服务（心跳文件可能滞后）— healthz 双确认。
       const adopted = await this.tryAdopt(kimiHomeOf()).catch(() => undefined);
       det.running = !!adopted;
+    } else if (det.running) {
+      det.running = false;
     }
     this.detection = det;
     log.info('host.kap', 'startup detect', { installed: det.installed, version: det.version, running: det.running });
@@ -274,52 +317,119 @@ export class KapServerHost {
    *  失败返回上一次成功值（无则空表）：调用方按「引擎未声明」处理，绝不猜值。
    *  `throwOnError=true` 时改为上抛，供设置管理面进入失败重试而非误判真实空目录。
    *  force = true 绕过 60s TTL（全局目录变更/重连），并发请求 single-flight。 */
-  async fetchModelCatalog(force = false, throwOnError = false): Promise<KimiCatalogModel[]> {
+  async fetchModelCatalog(force = false, throwOnError = false, allowStart = true): Promise<KimiCatalogModel[]> {
+    const lifecycleAtRequest = this.lifecycleGen;
     // force = 全局目录变更/重连：绕过 60s TTL。并发 force 调用（N 个适配器收到
     // 同一 __global__ 帧）由 single-flight 合并成一次 GET。
     if (!force && this.catalogCache && Date.now() - this.catalogCache.at < CATALOG_TTL_MS) {
       return this.catalogCache.entries;
     }
     if (force) {
-      if (this.catalogForceInFlight) return this.catalogForceInFlight;
+      if (this.catalogForceInFlight) return this.settleCatalogRequest(this.catalogForceInFlight, throwOnError);
       // 更早的非 force TTL 刷新可能仍在途：先等它落地，再发一次真正的新请求，
-      // 否则 catalog-change 事件会拿回变更前的缓存。
-      if (this.catalogInFlight) await this.catalogInFlight.catch(() => undefined);
-      if (this.catalogForceInFlight) return this.catalogForceInFlight;
+      // 否则 catalog-change 事件会拿回变更前的缓存。等待期间可能发生 reset 并
+      // 启动新请求，故循环复查而非只查一次。
+      while (this.catalogInFlight) {
+        await this.catalogInFlight.catch(() => undefined);
+        if (this.catalogForceInFlight) return this.settleCatalogRequest(this.catalogForceInFlight, throwOnError);
+      }
     } else if (this.catalogInFlight) {
-      return this.catalogInFlight;
+      return this.settleCatalogRequest(this.catalogInFlight, throwOnError);
     }
-    const request = this.fetchModelCatalogInner();
+    if (lifecycleAtRequest !== this.lifecycleGen) {
+      if (throwOnError) throw new Error('Kimi model catalog request superseded by host reset');
+      return this.catalogCache?.entries ?? [];
+    }
+    const request = this.fetchModelCatalogInner(allowStart, lifecycleAtRequest);
     this.catalogInFlight = request;
     if (force) this.catalogForceInFlight = request;
     try {
-      return await request;
-    } catch (err) {
-      if (throwOnError) throw err;
-      return this.catalogCache?.entries ?? [];
+      return await this.settleCatalogRequest(request, throwOnError);
     } finally {
       if (this.catalogInFlight === request) this.catalogInFlight = undefined;
       if (this.catalogForceInFlight === request) this.catalogForceInFlight = undefined;
     }
   }
 
-  private async fetchModelCatalogInner(): Promise<KimiCatalogModel[]> {
+  private async settleCatalogRequest(
+    request: Promise<KimiCatalogModel[]>,
+    throwOnError: boolean,
+  ): Promise<KimiCatalogModel[]> {
     try {
-      const info = await this.ensure();
+      return await request;
+    } catch (err) {
+      if (throwOnError) throw err;
+      return this.catalogCache?.entries ?? [];
+    }
+  }
+
+  private async serverInfoForRead(lifecycleAtRequest: number): Promise<KapServerInfo | undefined> {
+    if (this.starting) {
+      const started = await this.starting.catch(() => undefined);
+      if (lifecycleAtRequest !== this.lifecycleGen) return this.info ?? this.starting;
+      if (started) return this.info === started ? started : this.info ?? this.starting;
+    }
+    if (lifecycleAtRequest !== this.lifecycleGen) return this.info ?? this.starting;
+    const seen = this.info;
+    if (seen) {
+      const alive = await this.confirmAlive().catch(() => false);
+      if (lifecycleAtRequest !== this.lifecycleGen) return this.info ?? this.starting;
+      if (alive && this.info === seen) return seen;
+      if (this.info !== seen) {
+        if (this.info) return this.info;
+        if (this.starting) return this.starting.catch(() => undefined);
+      }
+      if (this.info === seen) {
+        this.clearServerScopedState();
+        this.notifyOwnershipChange();
+      }
+    }
+    const adopted = await this.tryAdopt(kimiHomeOf(), this.lifecycleGen);
+    if (lifecycleAtRequest !== this.lifecycleGen) return this.info ?? this.starting;
+    return adopted ?? this.info;
+  }
+
+  private async fetchModelCatalogInner(allowStart: boolean, lifecycleAtRequest: number): Promise<KimiCatalogModel[]> {
+    try {
+      if (lifecycleAtRequest !== this.lifecycleGen) throw new Error('Kimi model catalog request superseded by host reset');
+      // 设置页/远端目录只读不允许拉起新 server；无活实例时按不可用处理，
+      // 真会话启动（adapter ensure）才走完整 ensure/spawn 路径。
+      const info = allowStart ? await this.ensure() : await this.serverInfoForRead(lifecycleAtRequest);
+      if (!info) throw new Error('Kimi KAP server unavailable');
+      const requestSeq = ++this.catalogFetchSeq;
       const res = await fetch(`${info.origin}/api/v1/models`, {
         headers: { Authorization: `Bearer ${info.token}` },
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) throw new Error(`Kimi model catalog request failed (${res.status})`);
-      // 裸数组回包（无信封）：直接交给解析（parseCatalogItems 两形态都收）。
-      const body = (await res.json()) as unknown[] | { code?: number; data?: unknown };
-      if (!Array.isArray(body) && body.code !== 0) {
-        throw new Error(`Kimi model catalog returned code ${String(body.code)}`);
+      const body = (await res.json()) as unknown;
+      if (!body || typeof body !== 'object') throw new Error('Kimi model catalog returned malformed payload');
+      const envelope = Array.isArray(body) ? null : (body as { code?: unknown; data?: unknown });
+      if (envelope && envelope.code !== 0) {
+        throw new Error(`Kimi model catalog returned code ${String(envelope.code)}`);
       }
-      const entries = Array.isArray(body) ? parseCatalogItems(body) : parseCatalogItems(body.data);
-      // 代次守卫：在途期间 host 换代后，旧 server 的目录不得写进新代次缓存。
-      if (info !== this.info) throw new Error('Kimi model catalog request superseded by host restart');
+      const payload = Array.isArray(body) ? body : envelope?.data;
+      const holder = kapRecord(payload);
+      const rawItems = Array.isArray(payload)
+        ? payload
+        : holder && Array.isArray(holder.items)
+          ? holder.items
+          : null;
+      if (!rawItems) throw new Error('Kimi model catalog returned malformed items payload');
+      const entries = parseCatalogItems(payload);
+      if (rawItems.length > 0 && entries.length === 0) {
+        throw new Error('Kimi model catalog returned no valid model entries');
+      }
+      // 代次守卫：在途期间 host 换代后，旧 server 的目录不得写进新代次缓存；
+      // 同代次内只允许最新启动的请求写缓存，防 reset 后并发旧响应覆盖新结果。
+      if (info !== this.info || requestSeq !== this.catalogFetchSeq) {
+        throw new Error('Kimi model catalog request superseded by host restart');
+      }
+      const changed = JSON.stringify(this.catalogCache?.entries) !== JSON.stringify(entries);
+      if (changed) this.catalogEpoch += 1;
+      this.catalogRevisionByEntries.set(entries, this.catalogEpoch);
       this.catalogCache = { at: Date.now(), entries };
+      if (changed) this.notifyCatalogChanged();
       return entries;
     } catch (err) {
       log.warn('host.kap', 'model catalog fetch failed', { detail: err instanceof Error ? err.message : String(err) });
@@ -327,9 +437,18 @@ export class KapServerHost {
     }
   }
 
-  /** 目录换代（引擎重启/CLI 升级）时作废缓存 —— 否则旧档位会一直挂在选择器上。 */
-  private invalidateCatalog(): void {
+  private clearServerScopedState(): void {
+    this.info = undefined;
+    this.homeKey = '';
+    this.external = false;
+    this.externalPid = undefined;
+    this.liveSecondary = undefined;
     this.catalogCache = undefined;
+    this.catalogEpoch += 1;
+    this.serverMeta = undefined;
+    this.serverMetaInFlight = undefined;
+    this.serverMetaForceInFlight = undefined;
+    this.notifyCatalogChanged();
   }
 
   /** `GET /api/v1/meta` 的 server 身份（版本 / 实例 id / 启动时刻 / 能力面）。
@@ -440,23 +559,36 @@ export class KapServerHost {
     // 清除靠「最小合法形态 + 回读对账」，无 env 通道（见下方 spawn env 注释）。
     const next = this.secondaryModelProvider ? this.secondaryModelProvider() : secondaryModel;
     this.secondaryModel = next;
+    // 启动在途时即使 info 已写入也必须合流，等待 PATCH/回读全部完成。
+    if (this.starting) return this.starting;
     if (this.info && this.homeKey === home) {
       if (this.external && this.secondaryModel) {
         log.warn('host.kap', 'external kimi web adopted — unified subagent model config NOT applied');
       }
       // 外来实例可能随时被用户 Ctrl+C — 轻量确认后返回。
+      const seen = this.info;
+      const seenLifecycle = this.lifecycleGen;
       return this.confirmAlive().then((ok) => {
-        if (ok && this.info) return this.info;
+        if (this.lifecycleGen !== seenLifecycle) {
+          // stop/reset 是显式终止语义：没有新代次在途时不得借回调重新 spawn。
+          if (this.starting) return this.starting;
+          if (this.info && this.info !== seen) return this.info;
+          throw new Error('kimi web start cancelled');
+        }
+        if (ok && this.info === seen) return seen;
+        // 并发 ensure 已换代/正在重启时，不得再次 reset 把新启动取消掉。
+        if (this.info !== seen) return this.ensure(explicitHome);
         this.reset();
         return this.ensure(explicitHome);
       });
     }
     if (this.info && this.homeKey !== home) this.stop();
     if (this.starting) return this.starting;
-    this.starting = this.start(home).finally(() => {
-      this.starting = undefined;
+    const request = this.start(home).finally(() => {
+      if (this.starting === request) this.starting = undefined;
     });
-    return this.starting;
+    this.starting = request;
+    return request;
   }
 
   private async confirmAlive(): Promise<boolean> {
@@ -480,6 +612,7 @@ export class KapServerHost {
     const adopted = await this.tryAdopt(home, startGen);
     assertCurrent();
     if (adopted) return adopted;
+    if (this.info && this.homeKey === home) return this.info;
 
     // 2) spawn `kimi web`：--no-open 免弹浏览器；--log-level error 让就绪
     //    输出退化为单行 "Kimi server: <url>#token=..."（比多行 banner 好解析）。
@@ -588,11 +721,18 @@ export class KapServerHost {
       await this.waitHealthy(origin);
       assertCurrent();
       this.generation++;
+      this.catalogEpoch += 1;
+      this.notifyCatalogChanged();
       ready = { origin, token, gen: this.generation };
       this.info = ready;
       this.homeKey = home;
+      this.external = false;
+      this.externalPid = undefined;
+      this.child = child;
+      assertCurrent();
       // 先回读现状（也是 hasResidualSecondary 的判据来源），再按形态自适应下发。
       await this.refreshLiveSecondary(ready);
+      assertCurrent();
       if (this.secondaryModel) await this.patchSecondaryModel(ready);
       assertCurrent();
     } catch (err) {
@@ -608,7 +748,23 @@ export class KapServerHost {
   /** 发现并验证一个已在跑的实例；成功则采纳（external，不归我们杀）。
    *  `adoptExternal:false` 时直接跳过 —— 录制器/隔离场景必须有自己的进程所有权。 */
   private async tryAdopt(home: string, startGen = this.lifecycleGen): Promise<KapServerInfo | undefined> {
+    if (this.adopting && this.adoptGen === startGen) {
+      return this.adopting;
+    }
+    const request = this.tryAdoptInner(home, startGen);
+    this.adopting = request;
+    this.adoptGen = startGen;
+    try {
+      return await request;
+    } finally {
+      if (this.adopting === request) this.adopting = undefined;
+    }
+  }
+
+  private async tryAdoptInner(home: string, startGen = this.lifecycleGen): Promise<KapServerInfo | undefined> {
     if (!this.adoptExternal) return undefined;
+    const attempt = this.adoptAttempt + 1;
+    this.adoptAttempt = attempt;
     const inst = scanLiveInstance(home);
     if (!inst) return undefined;
     // 自家 child 不得被采纳为 external：start() 在途（或历史失败残留）时注册表里
@@ -626,8 +782,18 @@ export class KapServerHost {
       return undefined;
     }
     if (startGen !== this.lifecycleGen) return undefined;
+    if (this.adoptCommittedAttempt > attempt && this.info) return this.info;
+    if (
+      this.info?.origin === origin &&
+      this.info.token === token &&
+      this.externalPid === inst.pid &&
+      alive(inst.pid)
+    ) return this.info;
+    if (this.child) return undefined;
+    this.clearServerScopedState();
     this.generation++;
     this.info = { origin, token, gen: this.generation };
+    this.adoptCommittedAttempt = attempt;
     this.homeKey = home;
     this.external = true;
     // 记录采纳时的 pid：ghost block 的判据（见 adoptedExternal）。
@@ -637,7 +803,6 @@ export class KapServerHost {
       log.warn('host.kap', 'adopted external kimi web — secondary model config NOT applied', { origin });
     }
 
-    this.child = undefined;
     // 外部实例也要回读：它可能带着残留的 [secondary_model]（用户此前自跑时设的），
     // 而本应用已改回「跟随引擎默认」—— 那种情况同样要如实上报（写不进 ≠ 无事发生）。
     await this.refreshLiveSecondary(this.info);
@@ -672,6 +837,7 @@ export class KapServerHost {
     try {
       // 先读现状：池子是否存在决定了唯一合法的 wire 形态（且池子删不掉，只能顺从）。
       const current = await this.readSecondaryModel(info);
+      if (info !== this.info) return;
       const pool = current?.models;
       const hasPool = !!pool && Object.keys(pool).length > 0;
       const body: Record<string, unknown> = hasPool
@@ -685,6 +851,7 @@ export class KapServerHost {
         });
       }
       const rejected = await this.postSecondaryModel(info, body);
+      if (info !== this.info) return;
       if (rejected) {
         log.warn('host.kap', 'secondary model PATCH rejected', { status: rejected.status, code: rejected.code, msg: rejected.msg });
       } else {
@@ -692,6 +859,7 @@ export class KapServerHost {
       }
       // 无论成败都回读：被拒时 liveSecondary 保留真实（旧的）状态，UI 才不会谎报已生效。
       let live = await this.refreshLiveSecondary(info);
+      if (info !== this.info) return;
       // **写后自愈**：读-改-写之间存在窗口 —— 引擎可能在此期间重载 config.toml
       //（用户手改文件 / 别处写入），于是刚 POST 的 force 落进了「此刻才出现」的池子，
       // 组成引擎明令禁止的 force+models（子代理派发时抛 CONFIG_INVALID）。
@@ -706,10 +874,12 @@ export class KapServerHost {
           force: false,
           models: { ...fixModels, [model]: fixModels[model] ?? '' },
         });
+        if (info !== this.info) return;
         if (corrected) {
           log.warn('host.kap', 'secondary model correction rejected', { code: corrected.code, msg: corrected.msg });
         }
         live = await this.refreshLiveSecondary(info);
+        if (info !== this.info) return;
       }
     } catch (err) {
       log.warn('host.kap', 'secondary model PATCH failed', { detail: err instanceof Error ? err.message : String(err) });
@@ -761,6 +931,8 @@ export class KapServerHost {
     const pool = sec.models;
     // 引擎的语义：defaultModel 单独存在即隐式单条目池（见 resolveSubagentModelPool）。
     const effective = sec.defaultModel ?? (sec as { model?: string }).model;
+    // 配置回读期间发生 reset/换代时，旧 server 的结果不得覆盖新代次，也不得触发旧 origin 自愈。
+    if (info !== this.info) return undefined;
     this.liveSecondary = {
       ...(effective ? { model: effective } : {}),
       hasPool: !!pool && Object.keys(pool).length > 0,
@@ -902,23 +1074,12 @@ export class KapServerHost {
 
   private reset(reason = 'reset'): void {
     this.child = undefined;
-    this.info = undefined;
-    this.homeKey = '';
-    this.external = false;
-    this.externalPid = undefined;
-    // server 已不在：liveSecondary 是「当前 server 的实际配置」，随之作废。
-    // 保留会让「停掉外部实例」后仍谎报残留（该残留只属于那个已消失的进程）。
-    this.liveSecondary = undefined;
-    // 目录同理：换 server 可能换了 CLI 版本/供应商，旧档位不能挂在新进程上。
-    this.invalidateCatalog();
-    // 旧代次的在途请求不再阻塞新代次的强制刷新（其响应由 info 代次守卫丢弃）。
+    this.clearServerScopedState();
+    this.catalogFetchSeq += 1;
     this.catalogInFlight = undefined;
     this.catalogForceInFlight = undefined;
-    // meta 同样属于「当前 server 的身份」：换代后必须重新探测，在途响应不得复活。
-    this.serverMeta = undefined;
-    this.serverMetaInFlight = undefined;
-    this.serverMetaForceInFlight = undefined;
-
+    // 启动在途被取消后，新 ensure 不得复用旧 starting；旧 finally 用身份守卫收口。
+    this.starting = undefined;
     this.generation++;
     this.lifecycleGen++;
     // 看门狗最后收尾（reset 也由 disposeChild 调用，那里已先派发 server 停止）。

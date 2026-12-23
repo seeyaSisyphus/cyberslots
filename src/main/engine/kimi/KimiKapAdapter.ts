@@ -180,7 +180,7 @@ function kapQuestionHost(questions: QuestionFlowController<QuestionFlow>): {
 export type KapServerHostLike = Pick<
   KapServerHost,
   'ensure' | 'fetchServerMeta' | 'fetchModelCatalog' | 'stop'
->;
+> & Partial<Pick<KapServerHost, 'catalogEntries'>>;
 
 export interface KimiKapAdapterOptions {
   host: KapServerHostLike;
@@ -2512,7 +2512,10 @@ export class KimiKapAdapter
   /** `models.update` 的唯一出口 —— `catalog` 必须与 `available` 同帧下发：
    *  三处调用点各自拼装的话，漏带目录的那条路径会让选择器退回裸技术 id。 */
   private emitModels(current: string): void {
-    this.kernel.applyIntent({ kind: 'models.update', current, available: this.modelCatalog, catalog: this.catalogEntries });
+    const hostCatalog = this.opts.host.catalogEntries;
+    const catalog = [...(hostCatalog ?? this.catalogEntries)];
+    const available = hostCatalog?.map((entry) => entry.model) ?? this.modelCatalog;
+    this.kernel.applyIntent({ kind: 'models.update', current, available, catalog });
   }
 
   /** skill 目录 → 斜杠菜单（commands.update，与 ACP available_commands 同位）

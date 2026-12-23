@@ -322,6 +322,7 @@ export function ModelCatalogView({
   onHover,
   title,
   codexProvider,
+  hiddenChoiceIds,
 }: {
   choices: ModelOption[];
   showGroups?: boolean;
@@ -338,6 +339,8 @@ export function ModelCatalogView({
   onHover?: (slug: string | null) => void;
   title?: string;
   codexProvider?: ModelCatalogCodexProviderProps;
+  /** 被隐藏的 Codex 模型 slug：自定义模型入口不得绕过展示黑名单。 */
+  hiddenChoiceIds?: ReadonlySet<string>;
 }): JSX.Element {
   const t = useT();
   const effectiveShowGroups = showGroups ?? summarizeModelProviders(choices).isMultiProvider;
@@ -352,7 +355,7 @@ export function ModelCatalogView({
   );
   const showSearch = Boolean(codexProvider) || shouldShowModelSearch(choices.length);
   const canUseCustomModel =
-    Boolean(codexProvider && trimmedQuery && !browsingBlocked) &&
+    Boolean(codexProvider && trimmedQuery && !browsingBlocked && !hiddenChoiceIds?.has(trimmedQuery)) &&
     !choices.some((c) => c.value === trimmedQuery);
   const listActiveId = codexProvider?.browsingDifferentProvider ? '' : activeId;
   const sessionLoading = loading && !codexProvider?.browsingDifferentProvider;

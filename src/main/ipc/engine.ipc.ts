@@ -9,8 +9,8 @@ import { ENGINE_IDS } from '@shared/engines';
 import { bootstrapCliIdentityOf } from '@shared/bootstrapDisplay';
 import { IPC } from '@shared/ipc';
 import type { EngineConfigsSnapshot, EngineId, TurnUsageCostRequest, UsageStatsQuery } from '@shared/types';
-import { readEngineConfigs } from '../config/engineConfigs';
-import { discoverCodexProviderCatalog } from '../config/codexProviders';
+import { readCodexConfigAsync, readEngineConfigs } from '../config/engineConfigs';
+import { codexProviderCatalogsWithActiveProfile, discoverCodexProviderCatalog } from '../config/codexProviders';
 import { getBootstrapDisplayStore } from '../engine/bootstrapDisplayStore';
 import { invalidateFailedCliVersionProbes } from '../engine/cliVersionProbe';
 import { emitMetadataInvalidated } from '../engine/metadataInvalidation';
@@ -95,6 +95,7 @@ function persistBootstrapDisplayEntry(
   opts: { claudeCliPath?: string; dshCliPath?: string; piCliPath?: string; antigravityCliPath?: string },
   labels: Record<string, string>,
   slot?: string,
+  preserveExistingLabels = false,
 ): void {
   const store = getBootstrapDisplayStore();
   if (!store || Object.keys(labels).length === 0) return;
@@ -108,7 +109,7 @@ function persistBootstrapDisplayEntry(
       revision: now,
       updatedAt: now,
       labels,
-    })
+    }, { preserveExistingLabels })
     .catch(() => undefined);
 }
 
@@ -132,6 +133,9 @@ function persistBootstrapDisplayFromSnapshot(
   clearIfConfirmedUninstalled('omp', snap.omp);
   clearIfConfirmedUninstalled('dsh', snap.dsh);
   clearIfConfirmedUninstalled('antigravity', snap.antigravity);
+  if (snap.kimi.exists === false && snap.kimi.kap?.installed === false && snap.kimi.probeState !== 'unknown') {
+    void store.clearEngine('kimi').catch(() => undefined);
+  }
 
   if (!isConfirmedUninstalled(snap.codex)) {
     const codexLabels: Record<string, string> = {};
@@ -150,7 +154,7 @@ function persistBootstrapDisplayFromSnapshot(
       if (m.alias && m.model && m.alias !== m.model) kimiLabels[m.alias] = m.model;
     }
   }
-  persistBootstrapDisplayEntry('kimi', opts, kimiLabels);
+  persistBootstrapDisplayEntry('kimi', opts, kimiLabels, undefined, true);
 
   if (!isConfirmedUninstalled(snap.pi)) {
     const piLabels: Record<string, string> = {};
@@ -440,7 +444,7 @@ export function registerEngineIpc({
   });
   // Kimi KAP 运行时目录：config 未声明的模型也由主进程补齐；失败交给渲染层保留重试态。
   handle(IPC.kimiCatalogGet, async (_e, force?: boolean) => {
-    const models = await sessions.kimiCatalog(!!force, true);
+    const models = await sessions.kimiCatalog(!!force, true, false);
     const labels: Record<string, string> = {};
     for (const m of models) {
       if (m.model && m.displayName) labels[m.model] = m.displayName;
@@ -493,6 +497,7 @@ export function registerEngineIpc({
       force: Boolean(opts?.force),
     });
   });
+  handle(IPC.codexProviderCatalogsGet, async () => codexProviderCatalogsWithActiveProfile(await readCodexConfigAsync({ skipRuntimeProbe: true })));
   const accountPool = () =>
     openPluginAccountPool('antigravity', {
       rootDir: join(app.getPath('userData'), 'antigravity'),

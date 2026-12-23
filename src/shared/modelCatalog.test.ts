@@ -29,11 +29,13 @@ import {
   formatSelectedModelLabel,
   groupModelOptions,
   hiddenModelSlugs,
+  mergeWireVisibilityModels,
   modelDisplayLabel,
   modelOptionsFromWire,
   modelProviderLabel,
   modelProviderOf,
   modelVisibilitySpec,
+  restoreHiddenVisibilityRows,
   resolveModelDisplayParts,
   sanitizePublicEndpointUrl,
   shouldShowModelSearch,
@@ -282,6 +284,34 @@ describe('modelOptionsFromWire', () => {
       labelFor: (v) => v,
     });
     expect(noSentinel.map((o) => o.value)).toEqual(['ghost', 'a/one']);
+  });
+  it('恢复隐藏行去重并忽略空 slug', () => {
+    expect(restoreHiddenVisibilityRows([], ['ghost', 'ghost', ''])).toEqual([
+      { slug: 'ghost', providerID: '', providerName: '', label: 'ghost' },
+    ]);
+  });
+
+  it('旧 wire 缺 efforts 时保留未知，不误写成显式空数组', () => {
+    const merged = mergeWireVisibilityModels([], [
+      { slug: 'legacy', providerID: '', providerName: '', label: 'Legacy' },
+    ]);
+    expect(merged[0]).not.toHaveProperty('efforts');
+  });
+
+  it('合并管理行时补齐 provider 元数据，并保留隐藏模型的长展示名', () => {
+    const merged = mergeWireVisibilityModels(
+      [{ value: 'known', label: 'Known', efforts: ['low'] }],
+      [{ slug: 'known', providerID: 'p', providerName: 'Provider', label: 'Known', efforts: ['high'] }],
+    );
+    expect(merged[0]).toMatchObject({ provider: 'p', providerLabel: 'Provider', efforts: ['low'] });
+    expect(modelOptionsFromWire(merged)[0]).toMatchObject({ group: 'p', groupLabel: 'Provider' });
+  });
+
+  it('已有 provider 但缺友好名时由引擎分组解析器补齐', () => {
+    expect(modelOptionsFromWire(
+      [{ value: 'p/model', label: 'Model', provider: 'p' }],
+      { resolveGroup: () => ({ group: 'p', groupLabel: 'Provider Friendly' }) },
+    )[0]).toMatchObject({ group: 'p', groupLabel: 'Provider Friendly', label: 'Model' });
   });
 });
 

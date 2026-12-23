@@ -84,6 +84,7 @@ export interface AntigravityWarmupExecuteOptions {
   channel: AntigravityQuotaChannel;
   requestedModelId?: string;
   requestedEffort?: string;
+  hiddenSlugs?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
   /** 只读账号错误分类端口（provider 层注入，解耦具体账号池实现）。 */
@@ -98,6 +99,7 @@ export interface AntigravityWarmupBatchExecuteOptions {
   cwd: string;
   prompt: string;
   channels: readonly AntigravityWarmupChannelRequest[];
+  hiddenSlugs?: readonly string[];
   timeoutMs?: number;
   interChannelDelayMs?: number | (() => number);
   signal?: AbortSignal;
@@ -144,12 +146,16 @@ function abortableSleep(ms: number, signal: AbortSignal | undefined): Promise<vo
   });
 }
 
-function resolveChannelWarmupModel(
+export function resolveChannelWarmupModel(
   req: AntigravityWarmupChannelRequest,
   sourceIds: readonly string[],
   advertised: ReadonlyArray<{ modelId: string }>,
+  hiddenSlugs?: readonly string[],
 ): { chosenModel?: string; skipReason?: string } {
-  const channelModels = sourceIds.filter((slug) => antigravityChannelForModel(slug) === req.channel);
+  const hidden = new Set((hiddenSlugs ?? []).map((id) => antigravityCanonicalModelId(id, sourceIds)));
+  const channelModels = sourceIds.filter((slug) =>
+    antigravityChannelForModel(slug) === req.channel && !hidden.has(antigravityCanonicalModelId(slug, sourceIds)),
+  );
   if (req.requestedModelId?.trim()) {
     const trimmedReq = req.requestedModelId.trim();
     const requested = antigravityCanonicalModelId(trimmedReq, sourceIds);
@@ -500,7 +506,7 @@ export async function runAntigravityWarmupBatch(
 
     for (const req of options.channels) {
       if (aborted || options.signal?.aborted || timedOut) break;
-      const { chosenModel, skipReason } = resolveChannelWarmupModel(req, sourceIds, advertised);
+      const { chosenModel, skipReason } = resolveChannelWarmupModel(req, sourceIds, advertised, options.hiddenSlugs);
       if (!chosenModel) {
         const skipped: AntigravityWarmupExecuteResult = { outcome: 'skipped-no-model', reason: skipReason };
         results[req.channel] = skipped;
@@ -735,6 +741,7 @@ export async function runAntigravityWarmupPrompt(
     ],
     timeoutMs: options.timeoutMs,
     signal: options.signal,
+    hiddenSlugs: options.hiddenSlugs,
     quota: options.quota,
     resolveSpawn: options.resolveSpawn,
     createProcess: options.createProcess,

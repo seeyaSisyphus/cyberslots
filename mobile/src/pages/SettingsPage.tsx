@@ -15,14 +15,14 @@ import {
 } from '@shared/subagentPresets';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { resolveWireModelGroup } from '@shared/engineModelCatalog';
+import { canonicalizeEngineModelId, canonicalizeEngineModelIds, resolveWireModelGroup } from '@shared/engineModelCatalog';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
 import { engineDisplayLabel, filterKnownEngineIds, type EngineId as SharedEngineId } from '@shared/types';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 // 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
 // 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
-import { hiddenModelSlugs, MODEL_VISIBILITY_SPEC_LIST, modelOptionsFromWire, modelVisibilitySpec, type ModelOption, type WireModelOption, type WireVisibilityRow } from '@shared/modelCatalog';
+import { hiddenModelSlugs, hiddenModelsSignature, MODEL_VISIBILITY_SPEC_LIST, mergeWireVisibilityModels, modelOptionsFromWire, modelVisibilitySpec, restoreHiddenVisibilityRows, type ModelOption, type WireModelOption, type WireVisibilityRow } from '@shared/modelCatalog';
 import {
   DEFAULT_DEVICE_MONITOR_CONFIG,
   DEVICE_DURATION_MAX_SEC,
@@ -333,7 +333,7 @@ function SubagentRolesSection({
       [{ value: 'inherit', label: t('engineDefaultFollow') }, ...subagentModelEntries],
       {
         current,
-        hidden: hiddenModelSlugs(settings, engine as SharedEngineId),
+        hidden: hiddenModelSlugs(settings, engine),
         sentinelValue: 'inherit',
         visibilityRows,
         resolveGroup: (value) => resolveWireModelGroup(engine, value),
@@ -673,6 +673,18 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 「引擎」分类都会绕开桌面聚合缓存，反而让某引擎挂掉的机器反复重付段预算。
   const catalogRefreshRef = useRef(false);
   const [catalogRetry, setCatalogRetry] = useState(0);
+  const hiddenModelsSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!settings) return;
+    const signature = hiddenModelsSignature(settings);
+    if (hiddenModelsSigRef.current === null) {
+      hiddenModelsSigRef.current = signature;
+      return;
+    }
+    if (hiddenModelsSigRef.current === signature) return;
+    hiddenModelsSigRef.current = signature;
+    if (category === 'engines' || category === 'race') setCatalogRetry((n) => n + 1);
+  }, [settings, category]);
   /** 模型展示管理抽屉（由引擎 manifest 声明能力）。 */
   const [visibilityOpen, setVisibilityOpen] = useState(false);
   const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() =>
@@ -717,8 +729,12 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     }
   }, [connState, category]);
   const commit = (patch: PublicSettingsPatch): void => {
-    if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
     const hiddenModelsWrite = MODEL_VISIBILITY_SPEC_LIST.some((spec) => patch[spec.deltaField] !== undefined);
+    const nextSettings = settings ? applyPublicSettingsPatch(settings, patch) : undefined;
+    if (nextSettings) {
+      if (hiddenModelsWrite) hiddenModelsSigRef.current = hiddenModelsSignature(nextSettings);
+      useRemoteStore.setState({ settings: nextSettings });
+    }
     if (hiddenModelsWrite) {
       void Promise.resolve(updateSettings(patch))
         .then(() => setCatalogRetry((n) => n + 1))
@@ -812,14 +828,26 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     commit({ engineOrder: order });
   };
 
+  // ── 模型展示管理（manifest 声明的全引擎）──
+  // `rows` 取**未过滤**的 `visibility.rows`（管理面），不是 `models`（选择面，已滤掉
+  // 黑名单）—— 用 `models` 渲染管理列表会让刚隐藏的模型当场消失、用户再也点不回来。
+  // 黑名单本体恒下发数组；`undefined` = 电脑端版本较旧没有该功能 → 只读态。
+  const visibilitySpec = modelVisibilitySpec(selectedEngine);
+  const visibilityEngine = visibilitySpec ? selectedEngine : null;
+  const visibilityRows = catalog?.[selectedEngine]?.visibility?.rows ?? [];
   const engineDef = settings.engineDefaults?.[selectedEngine] ?? {};
   const engineModels = catalog?.[selectedEngine]?.models ?? [];
-  const selectedModel = engineModels.find((m) => m.value === engineDef.modelId);
+  const wireModels = mergeWireVisibilityModels(engineModels, visibilityRows);
+  const canonicalModelIds = [...new Set([
+    ...visibilityRows.map((row) => row.slug),
+    ...engineModels.map((model) => model.value),
+  ])];
+  const selectedModelId = canonicalizeEngineModelId(selectedEngine, engineDef.modelId ?? '', canonicalModelIds);
+  const selectedModel = wireModels.find((m) => m.value === selectedModelId);
   // 未选具体模型（跟随引擎默认 / 模型不在目录里）时用引擎级兜底档位：
   //  codex/omp/claude 桌面端在同样场景下可选档位，手机端缺这层兜底会整行禁用。
-  const engineEfforts = selectedModel
-    ? selectedModel.efforts
-    : catalog?.[selectedEngine]?.defaultEfforts ?? [];
+  // 隐藏当前模型从管理行补回 efforts，已命中目录且无档位时不回落通用档位。
+  const engineEfforts = selectedModel?.efforts ?? catalog?.[selectedEngine]?.defaultEfforts ?? [];
   // 引擎级子代理配置面：能力表单一真源（per-role / unified / none）。
   // `none`（含 Pi）整块不渲染 —— 即使设置里残留了该引擎的角色行也不出入口。
   const subagentCap = subagentCapability(selectedEngine);
@@ -829,14 +857,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 故「跟随引擎默认」这一档要如实带上它的名字（用户要求看到实际值）。
   const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
   const defaultPreset = enginePresets.find((p) => p.isDefault) ?? enginePresets[0];
-
-  // ── 模型展示管理（manifest 声明的全引擎）──
-  // `rows` 取**未过滤**的 `visibility.rows`（管理面），不是 `models`（选择面，已滤掉
-  // 黑名单）—— 用 `models` 渲染管理列表会让刚隐藏的模型当场消失、用户再也点不回来。
-  // 黑名单本体恒下发数组；`undefined` = 电脑端版本较旧没有该功能 → 只读态。
-  const visibilitySpec = modelVisibilitySpec(selectedEngine);
-  const visibilityEngine = visibilitySpec ? selectedEngine : null;
-  const visibilityRows = catalog?.[selectedEngine]?.visibility?.rows ?? [];
   /** 黑名单字段缺失（旧桌面未投影）= 只读态：`hiddenModelSlugs` 对缺失字段返回空表，
    *  无法区分「没有该功能」与「一个都没隐藏」，故协议层的三态判定留在本处；
    *  引擎 → 字段的派生本身已收口到 `@shared/modelCatalog`（单一真源）。 */
@@ -845,8 +865,12 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 投影都结构满足），无需任何断言桥接。
   const visibilityHidden =
     visibilityEngine && hiddenFieldPresent
-      ? [...hiddenModelSlugs(settings, visibilityEngine as SharedEngineId)]
+      ? [...hiddenModelSlugs(settings, visibilityEngine)]
       : undefined;
+  const canonicalVisibilityHidden = visibilityHidden
+    ? canonicalizeEngineModelIds(selectedEngine, visibilityHidden, canonicalModelIds)
+    : undefined;
+  const managementRows = restoreHiddenVisibilityRows(visibilityRows, canonicalVisibilityHidden);
 
   return (
     <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
@@ -1216,7 +1240,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 </div>
               ) : (
                 <>
-                  {(catalogError || !catalog?.[selectedEngine]) && (
+                  {(catalogError || !catalog?.[selectedEngine] || catalog?.[selectedEngine]?.modelsDegraded) && (
                     /* 两种情形共用同一通知位：
                        - catalogError：本次刷新失败，下面展示的是上次结果；
                        - 本引擎段缺失：桌面按「段不可得 → 不下发该键」的载荷契约投影，
@@ -1243,20 +1267,23 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     <SettingRow label={t('engineDefaultModel')}>
                       <MobileSelect
                         title={t('engineDefaultModel')}
-                        value={engineDef.modelId ?? ''}
+                        value={selectedModelId}
                         options={modelOptionsFromWire(
                           // 「跟随引擎默认」= 空串，由本处自行注入并恒在首位；`current`
                           // 指向目录里已消失或被隐藏的 modelId 时优先从 visibility.rows 还原短名与 provider（3A）。
-                          [{ value: '', label: t('engineDefaultFollow') }, ...engineModels],
+                          [{ value: '', label: t('engineDefaultFollow') }, ...wireModels],
                           {
-                            current: engineDef.modelId,
-                            hidden: visibilityHidden ?? [],
+                            current: selectedModelId,
+                            hidden: canonicalVisibilityHidden ?? [],
                             sentinelValue: '',
                             visibilityRows: catalog?.[selectedEngine]?.visibility?.rows,
                             resolveGroup: (value) => resolveWireModelGroup(selectedEngine, value),
                           },
                         )}
                         onChange={(modelId) => {
+                          // 同值重选只保留现有配置：SelectSheet 会回调 onChange，若在这里
+                          // 无条件把 effort 置空，会把用户已配置的档位（含隐藏当前模型）清掉。
+                          if (canonicalizeEngineModelId(selectedEngine, modelId, canonicalModelIds) === selectedModelId) return;
                           // 只提交被改引擎的条目（服务端按引擎合并），不把本地整表写回，
                           //  避免覆盖另一端刚改的其它引擎默认值。
                           // 空串 = 显式清空（跟随引擎默认）：写成 undefined 会在 JSON 序列化时
@@ -1339,7 +1366,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
             {antigravityAccountPoolSupported(selectedEngine) && (
               <>
                 <AntigravityAccounts onPoolChange={setAntigravityPool} />
-                <AntigravityWarmup pool={antigravityPool} models={engineModels} hiddenSlugs={visibilityHidden ?? []} commit={commit} />
+                <AntigravityWarmup pool={antigravityPool} models={wireModels} hiddenSlugs={canonicalVisibilityHidden ?? []} commit={commit} />
               </>
             )}
 
@@ -1367,10 +1394,14 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                       <span className="mt-0.5 block text-[11.5px] leading-normal text-ink-faint">
                         {visibilityHidden === undefined
                           ? t('mvReadOnly')
-                          : t('mvShown', {
-                              a: visibilityRows.filter((r) => !visibilityHidden.includes(r.slug)).length,
-                              b: visibilityRows.length,
-                            })}
+                          : catalogLoading
+                            ? t('loading')
+                            : catalogError || !catalog?.[selectedEngine] || catalog?.[selectedEngine]?.modelsDegraded || !catalog?.[selectedEngine]?.visibility
+                              ? t('engineCatalogFailed')
+                              : t('mvShown', {
+                                  a: managementRows.filter((r) => !(canonicalVisibilityHidden ?? []).includes(r.slug)).length,
+                                  b: managementRows.length,
+                                })}
                       </span>
                     </span>
                     <ChevronRight size={16} className="shrink-0 text-ink-faint" />
@@ -1385,7 +1416,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 per-role 出角色列表，none（如 Pi）整块隐藏。 */}
             {subagentLevel === 'unified' && (
               <KimiSubagentSection
-                models={engineModels}
+                models={wireModels}
                 visibilityRows={catalog?.[selectedEngine]?.visibility?.rows}
               />
             )}
@@ -1393,7 +1424,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               <SubagentRolesSection
                 key={selectedEngine}
                 engine={selectedEngine}
-                models={engineModels}
+                models={wireModels}
                 visibilityRows={catalog?.[selectedEngine]?.visibility?.rows}
                 modelsAvailable={!subagentUsesStaticSlots || (!catalogLoading && !!catalog?.claude?.models.length)}
                 // 别名 → 展示名（claude；两端同源）：内置代理文案用它显示真实模型名。
@@ -1743,9 +1774,12 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           open={visibilityOpen}
           onClose={() => setVisibilityOpen(false)}
           engineLabel={engineDisplayLabel(visibilityEngine)}
-          rows={visibilityRows}
+          engineId={visibilityEngine}
+          rows={managementRows}
           hiddenList={visibilityHidden}
           loading={catalogLoading && !catalog}
+          catalogRows={visibilityRows}
+          canonicalModelIds={canonicalModelIds}
           // 「段不可得」也算失败：桌面按载荷契约「段不可得 → 不下发该键」投影，此时
           // `catalog[engine]` 缺席**不等于**该引擎没有模型。若不并进来，抽屉会显示
           // 「该引擎目录里没有可管理的模型」且**不给重试** —— 一句假话，还和身后页面上

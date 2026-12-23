@@ -553,6 +553,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       settings: { get: () => makeSettings() },
       messageStore: store,
       resolveModelContextWindow: async () => 128_000,
+      resolveCodexProviderForSession: vi.fn(async () => undefined),
       handoverReceipts: new Map(),
       forkEngineInflight: new Map(),
       compactingSessions: new Set(),
@@ -588,6 +589,13 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     expect(plan.targetModelId).toBe('kimi-k2');
     expect(plan.window).toBe(128_000);
     expect(plan.tier).toBe('ok');
+    session.meta.codexProviderId = 'previous-provider';
+    await coord.planEngineSwitch('s1', 'codex', { modelId: 'gpt-test' });
+    expect(host.resolveCodexProviderForSession).toHaveBeenLastCalledWith(undefined);
+    await coord.planEngineSwitch('s1', 'claude', { modelId: 'sonnet' });
+    session.meta.engine = 'codex';
+    await coord.planEngineSwitch('s1', 'codex', { modelId: 'gpt-test' });
+    expect(host.resolveCodexProviderForSession).toHaveBeenLastCalledWith('previous-provider');
   });
 
   it('6. SessionPromptCoordinator dispatching 计数与 pending dispatch abort 正常工作', () => {

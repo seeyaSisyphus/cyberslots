@@ -1,22 +1,19 @@
 /**
- * SettingsEngineCards — 设置页各引擎配置快照、模型可见性与审计/日志卡片。
+ * SettingsEngineCards — 设置页各引擎配置快照与审计/日志卡片。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Eye, EyeOff, RotateCcw, Search } from 'lucide-react';
-import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigProvider, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OpencodeIntegrationEntry, PartialEngineMap } from '@shared/types';
+import { RotateCcw } from 'lucide-react';
+import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigProvider, KimiConfigSnapshot, OmpConfigSnapshot, OpencodeConfigSnapshot, OpencodeIntegrationEntry, PartialEngineMap } from '@shared/types';
 import { isClaudeAuthed } from '@shared/engineAuth';
 import { engineUsesOpencodeCatalog, kimiProviderAuthKind } from '@shared/engines';
 import { codexActiveCustomProvider, codexSnapshotAuthed } from '@shared/engines/codex.manifest';
 import { isVersionAboveTestedBaseline, latestTestedVersion } from '@shared/engineCertification';
-import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { ClaudeSkillProposalsProbeResult } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { confirmAction } from '../store/confirmStore';
 import { useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
-import { fmtCtxWindow } from '@shared/format';
-import { filterModelOptions, groupModelOptions, type WireVisibilityRow } from '@shared/modelCatalog';
 import { IconButton } from './IconButton';
 import { SettingInfoTip } from './SettingRow';
 import { type PaneProps, Toggle } from './SettingsPrimitives';
@@ -75,8 +72,8 @@ export function CodexConfigCard({ snap }: { snap: CodexConfigSnapshot }): JSX.El
           <ReadonlyRow label={t('cfgActiveModel')} value={`${activeModel ?? '—'}${snap.reasoningEffort ? ` · ${snap.reasoningEffort}` : ''}`} />
           {authLabel && <ReadonlyRow label={t('cfgAuth')} value={authLabel} />}
           <ReadonlyRow label={t('cfgActiveProvider')} value={snap.activeProvider ?? t('setBuiltinOpenai')} />
-          {snap.providers.length > 0 ? (
-            snap.providers.map((p) => (
+          {snap.providers.filter((p) => !p.isBuiltin).length > 0 ? (
+            snap.providers.filter((p) => !p.isBuiltin).map((p) => (
               <div key={p.id} className="rounded-lg border border-line bg-bg-input px-3 py-2">
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{p.name ?? p.id}</span>
@@ -1066,173 +1063,6 @@ export function LogsCard({ settings, commit }: PaneProps): JSX.Element {
             {dir}
           </span>
         )}
-      </div>
-    </div>
-  );
-}
-
-/** 模型展示管理行，与 `@shared/engineModelCatalog` 的完整目录投影同形。 */
-export type VisibilityRow = WireVisibilityRow;
-
-/** 模型展示管理 — provider 可折叠分组，每行一个眼睛开关（隐藏行半透明
- *  保留在列表里可随时恢复），搭配 provider 级批量隐藏/显示与搜索过滤。
- *  黑名单经 onPersist 即时写回 settings（即时保存，不依赖底部保存按钮）。
- *
- *  `onPersist` 收的是**增量**（`{add,remove}`）而非整表：见 `persist()` 的注释
- *  —— 整表写入会替用户没看过的 slug 做断言，并把本地残缺目录的派生清理夹带出去。
- *
- *  导出以便单测直接钉住写入语义（`SettingsView.modelVisibility.test.tsx`）：
- *  该性质（不夹带派生元素）是**静默丢数据**级的，必须在组件层可测。 */
-export function ModelVisibility({
-  rows,
-  hiddenList,
-  hint,
-  groupFallbackLabel,
-  onPersist,
-}: {
-  rows: VisibilityRow[];
-  hiddenList: string[] | undefined;
-  hint: string;
-  groupFallbackLabel?: string;
-  onPersist: (delta: HiddenModelsDelta) => void;
-}): JSX.Element {
-  const t = useT();
-  const [query, setQuery] = useState('');
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-
-  const hidden = useMemo(() => new Set(hiddenList ?? []), [hiddenList]);
-  const q = query.trim().toLowerCase();
-  const optionRows = useMemo(
-    () => rows.map((m) => ({
-      ...m,
-      value: m.slug,
-      group: m.providerID,
-      groupLabel: m.providerName || groupFallbackLabel || m.providerID,
-    })),
-    [rows, groupFallbackLabel],
-  );
-  const matched = useMemo(() => filterModelOptions(optionRows, query), [optionRows, query]);
-  /** provider 分组（保持目录顺序）。 */
-  const groups = useMemo(() => groupModelOptions(matched), [matched]);
-
-  const persist = (delta: HiddenModelsDelta): void => {
-    // **只提交本次真正改动的那几个 slug**（增量），不再整表写回。
-    //
-    // 原先这里还带一步「只保留当前目录仍存在的 slug」的清理，然后整表下发 —— 那是一个
-    // 静默丢数据的通道：`rows` 来自本地目录，而本地目录**可以是残缺的**
-    //（`loadOpencodeCatalog` 把加载失败也缓存成 `{models: []}`），一旦目录缺项，用户
-    // 随手 toggle 另一个模型就会把对端隐藏的模型从全局数组里 GC 掉，且两端都一致地
-    // 显示错误结果（主进程权威），任何「比对两端快照」的验收都发现不了。
-    // 增量写不碰没被点过的 slug，这条通道从根上不存在。
-    onPersist(delta);
-  };
-  const toggleOne = (slug: string): void => {
-    persist(hiddenModelsDeltaForToggle(slug, hidden.has(slug)));
-  };
-  const setProvider = (models: VisibilityRow[], hide: boolean): void => {
-    // 批量也只报「本组这一批」：整组 hide = add 该组全部；整组 show = remove 该组全部。
-    const slugs = models.map((m) => m.slug);
-    if (!slugs.length) return;
-    persist(hide ? { add: slugs } : { remove: slugs });
-  };
-  const toggleExpand = (providerID: string): void => {
-    const next = new Set(expanded);
-    if (next.has(providerID)) next.delete(providerID);
-    else next.add(providerID);
-    setExpanded(next);
-  };
-
-  const visibleTotal = rows.filter((m) => !hidden.has(m.slug)).length;
-
-  return (
-    <div className="pt-2">
-      <div className="mb-2 flex items-center gap-2.5">
-        <span className="text-ui font-semibold text-ink">{t('mvTitle')}</span>
-        <span className="rounded-md bg-bg-panel px-2 py-0.5 text-[11px] text-ink-faint">
-          {t('mvShown', { a: visibleTotal, b: rows.length })}
-        </span>
-        <span className="flex-1" />
-        <div className="flex items-center gap-2 rounded-lg border border-line bg-bg-input px-2.5 py-1.5">
-          <Search size={13} className="shrink-0 text-ink-faint" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t('ocSearchModel')}
-            className="w-44 bg-transparent text-ui outline-none placeholder:text-ink-faint"
-          />
-        </div>
-      </div>
-      <div className="mb-2 text-[12px] leading-5 text-ink-faint">{hint}</div>
-      <div className="overflow-hidden rounded-lg border border-line bg-bg-input">
-        {groups.map((g, i) => {
-          const providerID = g.group;
-          const open = !!q || expanded.has(providerID);
-          const shown = g.items.filter((m) => !hidden.has(m.slug)).length;
-          return (
-            <div key={providerID} className={i > 0 ? 'border-t border-line' : ''}>
-              {/* 组头：折叠开关 + 可见计数 + 批量操作 */}
-              <div
-                className="group flex cursor-pointer select-none items-center gap-2 px-3 py-2.5 transition hover:bg-bg-hover"
-                onClick={() => toggleExpand(providerID)}
-              >
-                <ChevronRight size={14} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
-                <span className="min-w-0 truncate text-ui font-medium">{g.groupLabel}</span>
-                <span className={`text-[11.5px] ${shown === 0 ? 'text-warn' : 'text-ink-faint'}`}>
-                  {shown}/{g.items.length}
-                </span>
-                <span className="flex-1" />
-                <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setProvider(g.items, true);
-                    }}
-                    className="rounded-md px-2 py-1 text-[12px] text-ink-soft transition hover:bg-bg-active hover:text-ink"
-                  >
-                    {t('mvHideAll')}
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setProvider(g.items, false);
-                    }}
-                    className="rounded-md px-2 py-1 text-[12px] text-ink-soft transition hover:bg-bg-active hover:text-ink"
-                  >
-                    {t('mvShowAll')}
-                  </button>
-                </div>
-              </div>
-              {open && (
-                <div className="pb-1.5">
-                  {g.items.map((m) => {
-                    const off = hidden.has(m.slug);
-                    return (
-                      <div
-                        key={m.slug}
-                        className={`group flex cursor-pointer items-center gap-2.5 py-2 pl-9 pr-3 transition hover:bg-bg-hover ${off ? 'opacity-45' : ''}`}
-                        onClick={() => toggleOne(m.slug)}
-                        title={m.slug}
-                      >
-                        <span className="min-w-0 flex-1 truncate text-ui">{m.label}</span>
-                        {m.contextWindow ? (
-                          <span className="shrink-0 text-[11px] text-ink-faint">{fmtCtxWindow(m.contextWindow)}</span>
-                        ) : null}
-                        {/* 眼睛常驻可见 — 隐藏/显示的可操作性一目了然，hover 提亮 */}
-                        <span
-                          className={`shrink-0 rounded p-1 transition ${off ? 'text-ink-soft' : 'text-ink-faint/50 group-hover:text-ink-soft'}`}
-                          title={off ? t('mvShowModel') : t('mvHideModel')}
-                        >
-                          {off ? <EyeOff size={15} /> : <Eye size={15} />}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          );
-        })}
-        {groups.length === 0 && <div className="px-3 py-2.5 text-[12px] text-ink-faint">{t('ocNoMatch')}</div>}
       </div>
     </div>
   );

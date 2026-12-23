@@ -92,6 +92,7 @@ interface PersistedWarmupLedger {
 export interface AntigravityWarmupServiceDeps {
   rootDir: string;
   getSettings: () => AntigravityWarmupSettings;
+  getHiddenSlugs?: () => readonly string[];
   getCliPath: () => string | undefined;
   getPool: () => AntigravityAccountPool;
   now?: () => number;
@@ -1094,7 +1095,7 @@ export class AntigravityWarmupService {
     try {
       const cwd = this.warmupCwd(slot);
       let catalogModels = getAntigravityCatalog(accountEnv.catalogKey)?.models ?? [];
-      if (!useBatch && toRun.some((ch) => !resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch))) {
+      if (!useBatch && toRun.some((ch) => !resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch, this.deps.getHiddenSlugs?.()))) {
         await warmCatalogFn({ cliPath, account: accountEnv, cwd });
         catalogModels = getAntigravityCatalog(accountEnv.catalogKey)?.models ?? catalogModels;
       }
@@ -1104,7 +1105,7 @@ export class AntigravityWarmupService {
         { requestedModel?: string; requestedEffort?: string }
       >();
       for (const ch of toRun) {
-        const selection = resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch);
+        const selection = resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch, this.deps.getHiddenSlugs?.());
         const chCfg = settings.channels[ch];
         const compatibleModel =
           chCfg?.modelId && isWarmupModelCompatibleWithChannel(chCfg.modelId, ch) ? chCfg.modelId : undefined;
@@ -1154,6 +1155,7 @@ export class AntigravityWarmupService {
             cwd,
             prompt: promptText,
             channels: requests,
+            hiddenSlugs: this.deps.getHiddenSlugs?.() ?? [],
             interChannelDelayMs: () => this.rollInterChannelDelayMs(),
             signal: abortCtrl.signal,
             ...(this.deps.quota ? { quota: this.deps.quota } : {}),
@@ -1187,6 +1189,7 @@ export class AntigravityWarmupService {
               channel: ch,
               requestedModelId: resolved.requestedModel,
               requestedEffort: resolved.requestedEffort,
+              hiddenSlugs: this.deps.getHiddenSlugs?.() ?? [],
               signal: abortCtrl.signal,
               ...(this.deps.quota ? { quota: this.deps.quota } : {}),
             });

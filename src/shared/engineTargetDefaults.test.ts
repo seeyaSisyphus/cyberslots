@@ -31,6 +31,22 @@ describe('resolveEngineTargetDefaults', () => {
     });
   });
 
+  it('canonicalizes target and configured defaults before resolving effort metadata', () => {
+    const ids: string[] = [];
+    const resolved = resolveEngineTargetDefaults({
+      target: { modelId: 'legacy-high' },
+      engineDefaults: { modelId: 'legacy-low', effort: 'low' },
+      canonicalizeModelId: (id) => {
+        ids.push(id);
+        return id.startsWith('legacy-') ? 'canonical' : id;
+      },
+      catalogDefaultModelId: 'catalog',
+      effortsForModel: (id) => id === 'canonical' ? ['low', 'high'] : [],
+    });
+    expect(ids).toEqual(['legacy-low', 'legacy-high']);
+    expect(resolved).toMatchObject({ defaultModelId: 'canonical', effectiveModelId: 'canonical', efforts: ['low', 'high'] });
+  });
+
   it('falls back from engineDefaults to catalog defaults and last effort when target is unset', () => {
     const fromEngineDefaults = resolveEngineTargetDefaults({
       engineDefaults: { modelId: 'm-cfg', effort: 'xhigh', agentPreset: 'ptc' },

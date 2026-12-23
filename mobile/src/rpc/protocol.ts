@@ -18,8 +18,7 @@ import type {
   RemoteBackgroundTask,
   RemoteWorkspaceEntry,
   RemoteCronAttachment,
-  RemoteEngineModelOption,
-  RemoteVisibilityRow,
+  RemoteEngineSettingsCatalogEntry,
   HiddenModelsCarrier,
   PublicEngineDefaults,
   RemoteGoalView,
@@ -458,22 +457,8 @@ export interface RemoteNotificationItem {
   requestId?: string;
 }
 
-/** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = Partial<
-  Record<
-    string,
-    {
-      models: RemoteEngineModelOption[];
-      defaultModelId?: string;
-      defaultEffort?: string;
-      defaultEfforts?: string[];
-      modelLabels?: Record<string, string>;
-      presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
-      presetsDegraded?: string;
-      visibility?: { rows: RemoteVisibilityRow[] };
-    }
-  >
->;
+/** 引擎设置页模型/思考深度目录（settings 引擎分类用；条目字段直接复用桌面单源）。 */
+export type RemoteEngineSettingsCatalog = Partial<Record<string, RemoteEngineSettingsCatalogEntry>>;
 
 export interface PublicSettings extends HiddenModelsCarrier {
   perfLogEnabled?: boolean;

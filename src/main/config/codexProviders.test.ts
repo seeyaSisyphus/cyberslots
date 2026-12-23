@@ -1,12 +1,15 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  cachedCodexProviderCatalogs,
   discoverCodexProviderCatalog,
+  codexProviderCatalogsWithActiveProfile,
   invalidateCodexProviderCatalogCache,
   parseCodexProvidersFromDoc,
   parseRemoteModelsResponse,
+  readCodexProvidersSummary,
   resolveCodexProviderLaunchPlan,
   sanitizePublicBaseUrl,
   sanitizeTomlError,
@@ -170,6 +173,13 @@ describe('codexProviders config parser & discovery', () => {
     expect(activeCat.source).toBe('catalog-json');
     expect(activeCat.models.map((m) => m.slug)).toEqual(['wb/g:deepseek-flash']);
 
+    writeFileSync(
+      join(home, 'config.toml'),
+      `${readFileSync(join(home, 'config.toml'), 'utf8')}\n[profiles.extra]\nmodel = "profile-only"\n`,
+    );
+    const withProfiles = await discoverCodexProviderCatalog('custom', { home, force: true });
+    expect(withProfiles.models.map((m) => m.slug)).toEqual(['profile-only', 'wb/g:deepseek-flash']);
+
     const mockFetch = vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -186,6 +196,238 @@ describe('codexProviders config parser & discovery', () => {
         headers: expect.objectContaining({ Authorization: 'Bearer placeholder-ds' }),
       }),
     );
+  });
+
+  it('keeps configured builtin defaults in probe results and replaces partial active profile caches', async () => {
+    const home = makeTempHome();
+    writeFileSync(
+      join(home, 'config.toml'),
+      [
+        'model = "configured-default"',
+        'requires_openai_auth = false',
+        '[profiles.fast]',
+        'model = "configured-default"',
+        '[profiles.alt]',
+        'model = "profile-only"',
+      ].join('\n'),
+    );
+    const catalog = await discoverCodexProviderCatalog('openai', {
+      home,
+      probeRuntime: async () => ({ models: [{ slug: 'probe-model' }], authMode: 'none' }),
+    });
+    expect(catalog.models.map((model) => model.slug)).toEqual(['configured-default', 'profile-only', 'probe-model']);
+    const { parsed } = readCodexProvidersSummary(home);
+    expect(parsed.providers.find((provider) => provider.id === 'openai')).toMatchObject({
+      isBuiltin: true,
+      profileModel: 'configured-default', profileModels: ['configured-default', 'profile-only'],
+    });
+
+    const homeCustom = makeTempHome();
+    writeFileSync(join(homeCustom, 'profile.json'), JSON.stringify({ models: [{ slug: 'file-model' }] }));
+    writeFileSync(join(homeCustom, 'config.toml'), [
+      'model_provider = "custom"',
+      'model = "top-model"',
+      '[model_providers.custom]',
+      'name = "Custom"',
+      'base_url = "https://custom.example/v1"',
+      'experimental_bearer_token = "placeholder"',
+      '[profiles.work]',
+      'model_provider = "custom"',
+      'model = "profile-model"',
+    ].join('\n'));
+    const partial = await discoverCodexProviderCatalog('custom', { home: homeCustom, fetchImpl: vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '{"data":[{"id":"endpoint-model"}]}',
+    })) as unknown as typeof fetch });
+    expect(partial.models.map((model) => model.slug)).toEqual(['profile-model', 'endpoint-model']);
+    const merged = codexProviderCatalogsWithActiveProfile({
+      home: homeCustom,
+      configPath: join(homeCustom, 'config.toml'),
+      exists: true,
+      authMode: 'none',
+      activeProvider: 'custom',
+      model: 'top-model',
+      catalogModels: [{ slug: 'top-model' }],
+      providers: [{ id: 'custom', profileModel: 'profile-model', profileModels: ['profile-model'], profileCatalogRef: 'profile.json', hasKey: true, ready: true, wireApi: 'responses' }],
+    }, [partial]);
+    expect(merged.find((item) => item.providerId === 'custom')).toMatchObject({
+      source: 'endpoint',
+      models: [{ slug: 'profile-model' }, { slug: 'endpoint-model' }],
+    });
+  });
+
+  it('keeps builtin profile fallback ready only when real profile models exist', async () => {
+    const home = makeTempHome();
+    writeFileSync(join(home, 'config.toml'), [
+      'model = "gpt-test"',
+      '[profiles.fast]',
+      'model = "gpt-test"',
+      'model_catalog_json = "missing.json"',
+    ].join('\n'));
+    const probeRuntime = async () => ({ models: [], authMode: 'none' as const, error: 'probe timeout' });
+    const profiles = await discoverCodexProviderCatalog('openai', { home, probeRuntime });
+    expect(profiles).toMatchObject({ models: [{ slug: 'gpt-test' }], catalogReady: true });
+    expect(profiles.error).toBeUndefined();
+
+    writeFileSync(join(home, 'config.toml'), 'model = "gpt-test"\n');
+    const placeholder = await discoverCodexProviderCatalog('openai', { home, probeRuntime });
+    expect(placeholder).toMatchObject({
+      models: [{ slug: 'gpt-test' }], catalogReady: false, error: 'probe timeout',
+    });
+  });
+
+  it('merges all profile models into a dedicated profile catalog and its launch plan', async () => {
+    const home = makeTempHome();
+    writeFileSync(join(home, 'profile.json'), JSON.stringify({ models: [{ slug: 'file-model', context_window: 128_000 }] }));
+    writeFileSync(join(home, 'config.toml'), [
+      'model_provider = "custom"',
+      '[model_providers.custom]',
+      'name = "Custom"',
+      'base_url = "https://custom.example/v1"',
+      'experimental_bearer_token = "placeholder"',
+      '[profiles.first]',
+      'model_provider = "custom"',
+      'model = "profile-default"',
+      'model_catalog_json = "profile.json"',
+      '[profiles.second]',
+      'model_provider = "custom"',
+      'model = "profile-other"',
+    ].join('\n'));
+    const catalog = await discoverCodexProviderCatalog('custom', { home });
+    expect(catalog.models.map((model) => model.slug)).toEqual(['profile-default', 'profile-other', 'file-model']);
+    const { parsed } = readCodexProvidersSummary(home);
+    const plan = resolveCodexProviderLaunchPlan({ codexCfg: {
+      home, configPath: join(home, 'config.toml'), exists: true, authMode: 'none',
+      activeProvider: parsed.activeProvider, model: parsed.topModel, catalogModels: [], providers: parsed.providers,
+    } });
+    expect(plan.catalogModels.map((model) => model.slug)).toEqual(['profile-default', 'profile-other', 'file-model']);
+  });
+
+  it('distinguishes default placeholders from real catalog models and keeps discovered fallback entries', async () => {
+    const home = makeTempHome();
+    writeFileSync(join(home, 'config.toml'), [
+      'model_provider = "custom"',
+      'model = "top-model"',
+      '[model_providers.custom]',
+      'name = "Custom"',
+      'base_url = "https://custom.example/v1"',
+      'experimental_bearer_token = "placeholder"',
+      '[profiles.work]',
+      'model_provider = "custom"',
+      'model_catalog_json = "missing.json"',
+    ].join('\n'));
+    const { parsed } = readCodexProvidersSummary(home);
+    const codexCfg = {
+      home, configPath: join(home, 'config.toml'), exists: true, authMode: 'none' as const,
+      activeProvider: parsed.activeProvider, model: parsed.topModel, catalogModels: [], providers: parsed.providers,
+    };
+    const plan = resolveCodexProviderLaunchPlan({ codexCfg });
+    expect(plan.hasCatalogModels).toBe(false);
+    expect(plan.catalogModels).toEqual([{ slug: 'top-model' }]);
+    const discovered = await discoverCodexProviderCatalog('custom', { home, fetchImpl: vi.fn(async () => ({
+      ok: true, status: 200, text: async () => '{"data":[{"id":"endpoint-model"}]}',
+    })) as unknown as typeof fetch });
+    expect(codexProviderCatalogsWithActiveProfile(codexCfg, [discovered])).toEqual([discovered]);
+    expect(codexProviderCatalogsWithActiveProfile(codexCfg, [])[0]).toMatchObject({
+      catalogReady: false,
+      models: [{ slug: 'top-model' }],
+    });
+    const failed = await discoverCodexProviderCatalog('custom', { home, fetchImpl: vi.fn(async () => ({
+      ok: false, status: 500, text: async () => '',
+    })) as unknown as typeof fetch });
+    expect(failed).toMatchObject({ source: 'fallback', catalogReady: false, error: 'HTTP 500' });
+    expect(codexProviderCatalogsWithActiveProfile(codexCfg, [failed])[0]?.error).toBe('HTTP 500');
+    expect(parseCodexProvidersFromDoc({
+      profiles: { fast: { model: 'gpt-test', model_catalog_json: 'missing.json' } },
+    }, { home, authMode: 'none' }).providerConfigIssue).toContain('provider "openai" model_catalog_json not found');
+  });
+
+  it('cachedCodexProviderCatalogs 只返回当前配置版本 TTL 内的缓存，不触发探测', async () => {
+    const home = makeTempHome();
+    writeFileSync(
+      join(home, 'models.json'),
+      JSON.stringify({ models: [{ slug: 'wb/g:deepseek-flash', display_name: 'DeepSeek Flash' }] }),
+    );
+    writeFileSync(
+      join(home, 'config.toml'),
+      [
+        'model_provider = "custom"',
+        'model = "wb/g:deepseek-flash"',
+        'model_catalog_json = "models.json"',
+        '',
+        '[model_providers.custom]',
+        'name = "Custom"',
+        'base_url = "https://gw.example/v1"',
+        'wire_api = "responses"',
+        'experimental_bearer_token = "placeholder-custom"',
+      ].join('\n'),
+    );
+
+    expect(cachedCodexProviderCatalogs(home)).toEqual([]);
+    await discoverCodexProviderCatalog('custom', { home });
+    await Promise.resolve();
+    expect(cachedCodexProviderCatalogs(home).map((c) => c.providerId)).toEqual(['custom']);
+    expect(cachedCodexProviderCatalogs(home)[0]?.models.map((m) => m.slug)).toEqual(['wb/g:deepseek-flash']);
+
+    // 配置版本变化后旧缓存立即失效。
+    writeFileSync(join(home, 'config.toml'), `${'model_provider = "custom"\n'}# churn\n`);
+    expect(cachedCodexProviderCatalogs(home)).toEqual([]);
+
+    // 恢复原内容并重新发现，TTL 过期后返回空。
+    writeFileSync(
+      join(home, 'config.toml'),
+      [
+        'model_provider = "custom"',
+        'model = "wb/g:deepseek-flash"',
+        'model_catalog_json = "models.json"',
+        '',
+        '[model_providers.custom]',
+        'name = "Custom"',
+        'base_url = "https://gw.example/v1"',
+        'wire_api = "responses"',
+        'experimental_bearer_token = "placeholder-custom"',
+      ].join('\n'),
+    );
+    await discoverCodexProviderCatalog('custom', { home });
+    await Promise.resolve();
+    const after = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(after + 5 * 60_000 + 1);
+    try {
+      expect(cachedCodexProviderCatalogs(home)).toEqual([]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('profile 裸 slug 与 endpoint 同 slug 时保留 endpoint 的展示名与上下文窗口', async () => {
+    const home = makeTempHome();
+    writeFileSync(
+      join(home, 'config.toml'),
+      [
+        'model_provider = "custom"',
+        'model = "deepseek-chat"',
+        '',
+        '[model_providers.custom]',
+        'name = "Custom"',
+        'base_url = "https://gw.example/v1"',
+        'wire_api = "responses"',
+        'experimental_bearer_token = "placeholder-custom"',
+        '',
+        '[profiles.work]',
+        'model = "deepseek-chat"',
+      ].join('\n'),
+    );
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: [{ id: 'deepseek-chat', display_name: 'DeepSeek Chat', context_length: 65_536 }] }),
+    })) as unknown as typeof fetch;
+
+    const cat = await discoverCodexProviderCatalog('custom', { home, fetchImpl: mockFetch });
+    expect(cat.models).toEqual([
+      { slug: 'deepseek-chat', displayName: 'DeepSeek Chat', contextWindow: 65_536 },
+    ]);
   });
 
   it('parses both OpenAI data[] and Codex models[] remote payloads', () => {

@@ -44,9 +44,11 @@ import { effortLabel, fmtTokens } from '@shared/format';
 import {
   CLAUDE_OFFICIAL_HOSTS,
   CODEX_OFFICIAL_HOSTS,
+  applyHiddenModels,
   extractEndpointHost,
   filterModelOptions,
   formatSelectedModelLabel,
+  hiddenModelSlugs,
   modelDisplayLabel,
   resolveModelDisplayParts,
   sanitizePublicEndpointUrl,
@@ -404,6 +406,7 @@ export function ModelEffortPicker({
   const locale = useI18nStore((s) => s.locale);
   const sessionStatus = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const hostId = useRemoteStore((s) => s.hostId);
+  const settings = useRemoteStore((s) => s.settings);
   const agySlot = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.antigravityAccountSlot);
   const slotKey = agySlot !== undefined ? `#account-${agySlot}` : undefined;
   const showModelProvider = useRemoteStore((s) =>
@@ -650,17 +653,23 @@ export function ModelEffortPicker({
         providerSwitching),
   );
   /** 模型列表条目：浏览当前 Provider 复用 `resolveMobileSessionModelPresentation`，浏览其他 Provider 使用发现目录。 */
+  const hiddenCodexModels = new Set(hiddenModelSlugs(settings, 'codex'));
   const modelOptions: ModelOption[] = browsingDifferentProvider
-    ? (browsingCatalog?.models ?? []).map((m) => ({
-        value: m.slug,
-        label: m.displayName || m.slug,
-      }))
+    ? [
+        ...applyHiddenModels(
+          (browsingCatalog?.models ?? []).map((m) => ({
+            value: m.slug,
+            label: m.displayName || m.slug,
+          })),
+          [...hiddenCodexModels],
+        ),
+      ]
     : presentation.modelOptions;
   const filteredModels = filterModelOptions(modelOptions, query);
   const trimmedQuery = query.trim();
   const showModelSearch = hasCodexMultiProvider || shouldShowModelSearch(modelOptions.length);
   const canUseCustomModel =
-    Boolean(hasCodexMultiProvider && trimmedQuery && !browsingBlocked) &&
+    Boolean(hasCodexMultiProvider && trimmedQuery && !browsingBlocked && !hiddenCodexModels.has(trimmedQuery)) &&
     !modelOptions.some((o) => o.value === trimmedQuery);
   const formatSubagentModel = (slug: string, model: string | undefined): string => {
     if (!model) return inheritLabel(slug);
@@ -709,6 +718,13 @@ export function ModelEffortPicker({
     if (disabled) return;
     const cleanId = id.trim();
     if (!cleanId) return;
+    if (
+      hasCodexMultiProvider &&
+      hiddenCodexModels.has(cleanId) &&
+      !modelOptions.some((option) => option.value === cleanId)
+    ) {
+      return;
+    }
     haptics.impact('light');
     if (browsingDifferentProvider && browsingProviderChoice) {
       if (browsingBlocked) return;

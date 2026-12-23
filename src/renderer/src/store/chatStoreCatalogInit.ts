@@ -34,6 +34,7 @@ import {
 import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatStoreTypes';
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
+import { isKimiCatalogWriteCurrent, kimiRuntimeCatalogRevision } from './kimiCatalogSync';
 import { hydrateBootstrapDisplayCache, refreshBootstrapDisplayCache } from './bootstrapDisplayClient';
 import { loadPiCatalogAction } from './piCatalogLoader';
 import { bindOutboxSnapshotListener } from './outboxBridge';
@@ -442,6 +443,7 @@ export function createChatCatalogInitActions(
       if (!force && cached.length > 0 && !get().kimiCatalogError) return;
       const fn = window.cyberslots?.kimiCatalogGet;
       if (typeof fn !== 'function') return;
+      const runtimeRevision = kimiRuntimeCatalogRevision();
       await runCatalogSlot(
         kimiCatalogSlot,
         force,
@@ -451,9 +453,11 @@ export function createChatCatalogInitActions(
         async (isCurrent) => {
           try {
             const kimiCatalog = await fn(force);
-            if (isCurrent()) set({ kimiCatalog });
+            if (isKimiCatalogWriteCurrent(isCurrent, runtimeRevision)) set({ kimiCatalog });
           } catch (err) {
-            if (isCurrent()) set({ kimiCatalogError: err instanceof Error ? err.message : String(err) });
+            if (isKimiCatalogWriteCurrent(isCurrent, runtimeRevision)) {
+              set({ kimiCatalogError: err instanceof Error ? err.message : String(err) });
+            }
           }
         },
       );

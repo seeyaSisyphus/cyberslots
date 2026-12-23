@@ -3,6 +3,7 @@ import { Pencil, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
 import { ENGINE_LABELS, type CodexCatalogModel, type EngineConfigsSnapshot, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type SubagentRole } from '@shared/types';
 import { engineSubagentModelCatalog, type SubagentModelCatalogKind } from '@shared/engines';
+import type { CodexProviderCatalog } from '@shared/codexProvider';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import {
   BUILTIN_SUBAGENT_ROLES,
@@ -20,7 +21,7 @@ import {
   type ModelOption,
 } from '@shared/modelCatalog';
 import { useChatStore } from '../store/chatStore';
-import { useKimiRuntimeCatalog } from '../hooks/useEngineCatalogs';
+import { useCodexProviderCatalogs, useKimiRuntimeCatalog } from '../hooks/useEngineCatalogs';
 import OverlaySurface from './OverlaySurface';
 import { Tip } from './Tip';
 import { SettingInfoTip } from './SettingRow';
@@ -66,6 +67,7 @@ function buildSubagentEffectiveOptions(
     current: string;
     inheritLabel: string;
     kimiCatalog?: readonly KimiCatalogModel[];
+    codexProviderCatalogs?: readonly CodexProviderCatalog[];
     kimiProviders?: readonly { id: string; models: readonly KimiConfigModel[] }[];
   },
 ): ModelOption[] {
@@ -81,9 +83,13 @@ function buildSubagentEffectiveOptions(
     piModels: [],
     antigravityModels: [],
     kimiCatalog: ctx.kimiCatalog,
+    codexProviderCatalogs: ctx.codexProviderCatalogs,
     settings: undefined,
     lang: ctx.lang,
   }).filter((o) => o.value !== 'inherit' && isValidSubagentModel(engine, o.value));
+  const codexCatalogForLabels = ctx.codexCatalog || ctx.codexProviderCatalogs?.length
+    ? [...(ctx.codexCatalog ?? []), ...(ctx.codexProviderCatalogs ?? []).flatMap((c) => c.models)]
+    : undefined;
   const groupOf = createEngineModelGroupResolver({
     engine,
     ompCatalog: ctx.ompCatalog ?? null,
@@ -101,7 +107,7 @@ function buildSubagentEffectiveOptions(
       return {
         value,
         label: modelDisplayLabel(engine, value, {
-          codexCatalog: ctx.codexCatalog ?? undefined,
+          codexCatalog: codexCatalogForLabels,
           ompCatalog: ctx.ompCatalog,
           opencodeCatalog: ctx.ocCatalog,
           kimiCatalog: ctx.kimiCatalog ? [...ctx.kimiCatalog] : undefined,
@@ -124,6 +130,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const codexCatalog = useChatStore((s) => s.codexCatalog);
+  const codexProviderCatalogs = useCodexProviderCatalogs();
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
@@ -243,6 +250,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
                     : (() => {
                         const opts = buildSubagentEffectiveOptions(engine, {
                           codexCatalog,
+                          codexProviderCatalogs,
                           ocCatalog,
                           ompCatalog,
                           claudeLabels,
@@ -407,6 +415,7 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
   const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const codexCatalog = useChatStore((s) => s.codexCatalog);
+  const codexProviderCatalogs = useCodexProviderCatalogs();
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const builtinHint = engineSharesOmpRuntimeCatalog(engine)
@@ -462,6 +471,7 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
               onChange={(v) => setModel(r.slug, v)}
               items={buildSubagentEffectiveOptions(engine, {
                 codexCatalog,
+                codexProviderCatalogs,
                 ocCatalog,
                 ompCatalog,
                 claudeLabels,
@@ -508,6 +518,7 @@ function SubagentRoleEditor({ open, role, isNew, roles, engine, hidden, onClose,
   const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const codexCatalog = useChatStore((s) => s.codexCatalog);
+  const codexProviderCatalogs = useCodexProviderCatalogs();
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const [draft, setDraft] = useState<SubagentRole>(role);
   const [error, setError] = useState('');
@@ -538,6 +549,7 @@ function SubagentRoleEditor({ open, role, isNew, roles, engine, hidden, onClose,
   if (!mounted) return null;
   const editorItems = buildSubagentEffectiveOptions(engine, {
     codexCatalog,
+    codexProviderCatalogs,
     ocCatalog,
     ompCatalog,
     claudeLabels,

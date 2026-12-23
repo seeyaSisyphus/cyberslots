@@ -21,6 +21,7 @@ import {
 import { usesClaudeModelLabels } from './claudeModelLabels';
 import {
   canonicalizeEngineModelId,
+  canonicalizeEngineModelIds,
   engineHasModelProvider,
   engineModelProviderPrefixFallback,
   resolveEngineThinkingFallback,
@@ -214,7 +215,11 @@ export function selectRuntimeView(
 
   const models: SessionRuntimeView['models'] = {
     current: rawModels.current,
-    available: filterHiddenSlugs(rawModels.available, ctx.hiddenSlugs, currentModelId),
+    available: filterHiddenSlugs(
+      rawModels.available,
+      canonicalizeEngineModelIds(meta.engine, ctx.hiddenSlugs ?? [], rawModels.available),
+      currentModelId,
+    ),
   };
 
   const provisional =

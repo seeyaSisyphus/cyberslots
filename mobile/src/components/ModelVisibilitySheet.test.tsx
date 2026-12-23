@@ -95,6 +95,19 @@ describe('ModelVisibilitySheet', () => {
     expect(bulk).toHaveLength(0);
   });
 
+  it('目录未返回时不以 ghost 行折叠旧 variant，恢复仍移除原始别名', async () => {
+    const onPersist = vi.fn();
+    const hiddenList = ['gemini-4-argon-high', 'gemini-4-argon-low'];
+    await render({ engineId: 'antigravity', rows: [], hiddenList, canonicalModelIds: [], onPersist });
+    await expandAll();
+    const items = rows();
+    expect(items).toHaveLength(2);
+    expect(items.every((row) => row.getAttribute('aria-pressed') === 'true')).toBe(true);
+    expect(document.body.textContent).toContain('显示 0 / 2');
+    await act(async () => items[0]!.click());
+    expect(onPersist).toHaveBeenCalledWith({ remove: ['gemini-4-argon-high'] });
+  });
+
   it('隐藏行仍列出、标为已隐藏，且点击发 remove（点得回来）', async () => {
     const onPersist = vi.fn();
     await render({ hiddenList: ['p/a'], onPersist });
@@ -230,6 +243,20 @@ describe('ModelVisibilitySheet', () => {
     expect(onRetry).toHaveBeenCalled();
   });
 
+  it.each([
+    { rows: [], failed: false, name: '目录为空' },
+    { rows: [ROWS[0]!], failed: false, name: '目录缺少该模型' },
+    { rows: [], failed: true, name: '目录刷新失败' },
+  ])('$name时隐藏 slug 仍可恢复', async ({ rows: catalogRows, failed }) => {
+    const onPersist = vi.fn();
+    await render({ rows: catalogRows, failed, hiddenList: ['ghost-model'], onPersist });
+    await expandAll();
+    const ghost = rows().find((row) => row.getAttribute('aria-label')?.startsWith('ghost-model'));
+    expect(ghost).toBeTruthy();
+    await act(async () => ghost?.click());
+    expect(onPersist).toHaveBeenCalledWith({ remove: ['ghost-model'] });
+  });
+
   it('真实空目录给空态、**不给重试**（载荷权威，点了也还是空）', async () => {
     await render({ rows: [] });
     expect(document.body.textContent).toContain('该引擎目录里没有可管理的模型');
@@ -269,6 +296,12 @@ describe('ModelVisibilitySheet', () => {
     // 目录落地（仍是加载中→完成，单 provider）。
     await render({ rows: [ROWS[0]!], loading: false });
     expect(rows(), '目录落地后应自动展开那唯一一组').toHaveLength(1);
+  });
+
+  it('ghost 行在加载中不播种，真实目录到达后单 provider 自动展开', async () => {
+    await render({ rows: [], hiddenList: ['ghost-model'], loading: true, catalogRows: [] });
+    await render({ rows: [ROWS[0]!], hiddenList: ['ghost-model'], loading: false, catalogRows: [ROWS[0]!] });
+    expect(rows().some((row) => row.getAttribute('aria-label')?.startsWith('Alpha'))).toBe(true);
   });
 
   it('多 provider 目录落地后仍保持折叠（不擅自展开）', async () => {

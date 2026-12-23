@@ -137,6 +137,23 @@ describe('antigravityWarmup shared helpers', () => {
     expect(resolveWarmupChannelSelection({ enabled: true, modelId: 'claude-sonnet-4-6' }, [models[1]!], 'gemini')).toBeUndefined();
   });
 
+  it('自动预热跳过隐藏模型，显式旧 variant 当前模型仍保留 canonical 与档位', () => {
+    const models = [
+      { slug: 'gemini-hidden', efforts: ['low'], defaultEffort: 'low' },
+      { slug: 'gemini-visible', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { slug: 'gemini-4-argon', displayName: 'Gemini Argon', efforts: ['low', 'high'], defaultEffort: 'low' },
+    ];
+    expect(resolveWarmupChannelSelection({ enabled: true }, models, 'gemini', ['gemini-hidden'])).toMatchObject({
+      modelId: 'gemini-visible', effort: 'high', explicitModel: false,
+    });
+    expect(resolveWarmupChannelSelection(
+      { enabled: true, modelId: 'gemini-4-argon-high', effort: 'high' },
+      models,
+      'gemini',
+      ['gemini-4-argon'],
+    )).toMatchObject({ modelId: 'gemini-4-argon', effort: 'high', efforts: ['low', 'high'], explicitModel: true });
+  });
+
   it('周限额刷新判定：处理账号缺桶、5h 耗尽、已滚动及同周期幂等去重', () => {
     const freeQuota = {
       queriedAt: NOW,

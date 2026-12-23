@@ -20,6 +20,7 @@ import {
   DEFAULT_CODEX_PROVIDER_ID,
   buildCodexSessionProviderScope,
   codexProviderDisplayLabel,
+  mergeCodexCatalogModels,
   resolveCodexEffectiveProviderId,
   shouldDisableCodexWebSearch,
   type CodexProviderAuthKind,
@@ -99,6 +100,7 @@ export interface CodexProviderLaunchPlan {
   readonly baseUrl?: string;
   readonly catalogRef?: string;
   readonly catalogModels: CodexCatalogModel[];
+  readonly hasCatalogModels: boolean;
   readonly defaultModel?: string;
   readonly profileEffort?: string;
   readonly explicitWebSearch: boolean;
@@ -377,6 +379,29 @@ export function parseCodexProvidersFromDoc(
     }
   }
 
+  for (const [id, prof] of profileAgg) {
+    if (internal.has(id) || (id !== DEFAULT_CODEX_PROVIDER_ID && !CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(id))) continue;
+    if (prof.catalogRef && !existsSync(expandCodexPath(opts.home, prof.catalogRef))) {
+      issues.push(`provider "${id}" model_catalog_json not found: ${prof.catalogRef}`);
+    }
+    const ready = id === DEFAULT_CODEX_PROVIDER_ID ? isCodexAuthed(opts.authMode) : true;
+    const entry: CodexConfigProvider = {
+      id,
+      isBuiltin: true,
+      baseUrl: '',
+      wireApi: 'responses',
+      hasKey: ready,
+      ready,
+      authKind: id === DEFAULT_CODEX_PROVIDER_ID ? 'openai-auth' : 'builtin-local',
+      ...(prof.defaultModel ? { profileModel: prof.defaultModel } : {}),
+      ...(prof.defaultEffort ? { profileEffort: prof.defaultEffort } : {}),
+      ...(prof.catalogRef ? { profileCatalogRef: prof.catalogRef } : {}),
+      ...(prof.models.length ? { profileModels: prof.models } : {}),
+    };
+    providers.push(entry);
+    internal.set(id, { entry, rawBaseUrl: '' });
+  }
+
   return {
     activeProvider,
     topModel,
@@ -473,7 +498,7 @@ export function resolveCodexProviderLaunchPlan(input: {
   const activeConfigProvider = input.codexCfg.activeProvider?.trim() || DEFAULT_CODEX_PROVIDER_ID;
   const explicitPin = Boolean(input.sessionProviderId?.trim());
   const effectiveProviderId = resolveCodexEffectiveProviderId(input.sessionProviderId, input.codexCfg.activeProvider);
-  const providerEntry = input.codexCfg.providers.find((p) => p.id === effectiveProviderId);
+  const providerEntry = (input.codexCfg.providers ?? []).find((p) => p.id === effectiveProviderId);
   const providerMissing =
     explicitPin &&
     !providerEntry &&
@@ -489,8 +514,8 @@ export function resolveCodexProviderLaunchPlan(input: {
   } else if (isDefaultProvider) {
     catalogModels = input.codexCfg.catalogModels ?? [];
   }
-  if (!catalogModels.length && providerEntry?.profileModels?.length) {
-    catalogModels = providerEntry.profileModels.map((slug) => ({ slug }));
+  if (providerEntry?.profileModels?.length) {
+    catalogModels = mergeCodexCatalogModels(providerEntry.profileModels.map((slug) => ({ slug })), catalogModels);
   }
 
   const catalogDefault = catalogModels.find((m) => m.isDefault)?.slug;
@@ -500,6 +525,8 @@ export function resolveCodexProviderLaunchPlan(input: {
     catalogDefault ??
     catalogModels[0]?.slug;
 
+  const hasCatalogModels = catalogModels.length > 0;
+  catalogModels = mergeCodexCatalogModels(defaultModel ? [{ slug: defaultModel }] : [], catalogModels);
   const targetModel = input.modelId?.trim() || defaultModel;
   const explicitWebSearch = input.codexCfg.explicitWebSearch === true;
   const disableWebSearch =
@@ -514,6 +541,7 @@ export function resolveCodexProviderLaunchPlan(input: {
     baseUrl: providerEntry?.baseUrl || undefined,
     catalogRef,
     catalogModels,
+    hasCatalogModels,
     defaultModel,
     ...(providerEntry?.profileEffort ? { profileEffort: providerEntry.profileEffort } : {}),
     explicitWebSearch,
@@ -549,6 +577,45 @@ function configStamp(home: string): string {
     }
   };
   return `${home}|${tag(join(home, 'config.toml'))}|${tag(join(home, 'auth.json'))}`;
+}
+
+/** 当前 home 配置版本下、仍在有效期内的已发现 Provider 目录（只读，不触发探测）。 */
+export function cachedCodexProviderCatalogs(home = codexHomeDir()): CodexProviderCatalog[] {
+  const stamp = configStamp(home);
+  const now = Date.now();
+  const out: CodexProviderCatalog[] = [];
+  for (const hit of providerCatalogCache.values()) {
+    if (hit.stamp !== stamp) continue;
+    const ttl = hit.catalog.error || hit.catalog.models.length === 0 ? PROVIDER_CATALOG_FAIL_TTL_MS : PROVIDER_CATALOG_CACHE_TTL_MS;
+    if (now - hit.at < ttl) out.push(hit.catalog);
+  }
+  return out;
+}
+
+export function codexProviderCatalogsWithActiveProfile(
+  snap: CodexConfigSnapshot,
+  catalogs = cachedCodexProviderCatalogs(),
+): CodexProviderCatalog[] {
+  const plan = resolveCodexProviderLaunchPlan({ codexCfg: snap });
+  const providerId = plan.effectiveProviderId;
+  const profile = (snap.providers ?? []).find((provider) => provider.id === providerId);
+  const cachedActive = catalogs.find((catalog) => catalog.providerId === providerId);
+  if (
+    (!profile?.profileCatalogRef && !profile?.profileModel && !profile?.profileModels?.length)
+    || (cachedActive && !cachedActive.error && cachedActive.catalogReady !== false && cachedActive.models.length > 0)
+  ) return catalogs;
+  const active: CodexProviderCatalog = {
+    providerId,
+    providerLabel: codexProviderDisplayLabel(providerId, snap.providers),
+    models: mergeCodexCatalogModels(plan.defaultModel ? [{ slug: plan.defaultModel }] : [], plan.catalogModels),
+    defaultModel: plan.defaultModel,
+    defaultEffort: profile?.profileEffort ?? snap.reasoningEffort,
+    source: 'catalog-json',
+    ready: plan.hasCatalogModels,
+    catalogReady: plan.hasCatalogModels,
+    ...(cachedActive?.error && !plan.hasCatalogModels ? { error: cachedActive.error } : {}),
+  };
+  return [...catalogs.filter((catalog) => catalog.providerId !== providerId), active];
 }
 
 export function invalidateCodexProviderCatalogCache(home?: string): void {
@@ -783,7 +850,7 @@ export function discoverCodexProviderCatalog(
     const internal = parsed.internal.get(providerId);
     const entry = internal?.entry;
     const isDefaultProvider = providerId === parsed.activeProvider;
-    const isBuiltin = !entry && (providerId === DEFAULT_CODEX_PROVIDER_ID || CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(providerId));
+    const isBuiltin = providerId === DEFAULT_CODEX_PROVIDER_ID || CODEX_BUILTIN_NON_OPENAI_PROVIDERS.has(providerId);
 
     if (!entry && !isBuiltin) {
       return {
@@ -823,7 +890,10 @@ export function discoverCodexProviderCatalog(
         return {
           providerId,
           providerLabel,
-          models: catModels,
+          models: mergeCodexCatalogModels(
+            profileModels,
+            mergeCodexCatalogModels(defaultModel ? [{ slug: defaultModel }] : [], catModels),
+          ),
           defaultModel: defaultModel ?? catModels.find((m) => m.isDefault)?.slug ?? catModels[0]?.slug,
           defaultEffort,
           source: 'catalog-json',
@@ -833,13 +903,16 @@ export function discoverCodexProviderCatalog(
     }
 
     // 2) 当前活跃 Provider 复用顶层 model_catalog_json
-    if (isDefaultProvider && parsed.topCatalogRef) {
+    if (isDefaultProvider && !entry?.profileCatalogRef && parsed.topCatalogRef) {
       const catModels = parseCodexCatalogFile(home, parsed.topCatalogRef);
       if (catModels?.length) {
         return {
           providerId,
           providerLabel,
-          models: catModels,
+          models: mergeCodexCatalogModels(
+            profileModels,
+            mergeCodexCatalogModels(defaultModel ? [{ slug: defaultModel }] : [], catModels),
+          ),
           defaultModel: defaultModel ?? catModels.find((m) => m.isDefault)?.slug ?? catModels[0]?.slug,
           defaultEffort,
           source: 'catalog-json',
@@ -863,14 +936,18 @@ export function discoverCodexProviderCatalog(
         return {
           providerId,
           providerLabel,
-          models: runtime.models,
+          models: mergeCodexCatalogModels(
+            profileModels,
+            mergeCodexCatalogModels(defaultModel ? [{ slug: defaultModel }] : [], runtime.models),
+          ),
           defaultModel: defaultModel ?? runtime.models.find((m) => m.isDefault)?.slug ?? runtime.models[0]?.slug,
           defaultEffort,
           source: 'probe',
           ready: probeReady,
         };
       }
-      const fallbackModels = defaultModel ? [{ slug: defaultModel }] : [];
+      const fallbackModels = mergeCodexCatalogModels(profileModels, defaultModel ? [{ slug: defaultModel }] : []);
+      const hasRealModels = profileModels.length > 0;
       return {
         providerId,
         providerLabel,
@@ -879,17 +956,23 @@ export function discoverCodexProviderCatalog(
         defaultEffort,
         source: 'fallback',
         ready: probeReady,
-        ...(runtime.error ? { error: runtime.error } : {}),
+        catalogReady: hasRealModels,
+        ...(!hasRealModels && runtime.error ? { error: runtime.error } : {}),
       };
     }
 
     // 4) 第三方自定义 Provider（无独立 catalog_json）：合并 [profiles.*] 与 GET <base_url>/models
     const merged: CodexCatalogModel[] = [];
-    const seen = new Set<string>();
+    const bySlug = new Map<string, CodexCatalogModel>();
     const pushModel = (m: CodexCatalogModel): void => {
-      if (!m.slug || seen.has(m.slug)) return;
-      seen.add(m.slug);
-      merged.push(m);
+      if (!m.slug) return;
+      const existing = bySlug.get(m.slug);
+      if (!existing) {
+        bySlug.set(m.slug, m);
+        merged.push(m);
+        return;
+      }
+      Object.assign(existing, mergeCodexCatalogModels([existing], [m])[0]);
     };
     if (defaultModel) pushModel({ slug: defaultModel });
     for (const m of profileModels) pushModel(m);
@@ -922,15 +1005,17 @@ export function discoverCodexProviderCatalog(
       }
     }
 
+    const hasRealModels = profileModels.length > 0 || fromEndpoint;
     return {
       providerId,
       providerLabel,
       models: merged,
       defaultModel: defaultModel ?? merged[0]?.slug,
       defaultEffort,
-      source: fromEndpoint ? 'endpoint' : merged.length > 0 ? 'profiles' : 'fallback',
+      source: fromEndpoint ? 'endpoint' : profileModels.length > 0 ? 'profiles' : 'fallback',
       ready,
-      ...(merged.length === 0 && endpointError ? { error: endpointError } : {}),
+      catalogReady: hasRealModels,
+      ...(!hasRealModels && endpointError ? { error: endpointError } : {}),
     };
   })();
 

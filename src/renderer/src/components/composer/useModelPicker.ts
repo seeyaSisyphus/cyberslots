@@ -5,6 +5,7 @@ import {
   buildCodexSessionProviderScope,
   engineSupportsSessionProviderSwitch,
   resolveCodexCatalogForSession,
+  resolveCodexEffectiveProviderForSession,
   type CodexProviderCatalog,
   type SessionProviderScope,
 } from '@shared/codexProvider';
@@ -16,7 +17,7 @@ import {
 import { fmtCtxWindow } from '@shared/format';
 import { createEngineModelGroupResolver, enumerateRawEngineModelOptions, modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { engineUsesOmpCatalog, engineUsesOpencodeCatalog } from '@shared/engines';
-import { buildEffectiveModelOptions, type ModelOption } from '@shared/modelCatalog';
+import { applyHiddenModels, buildEffectiveModelOptions, type ModelOption } from '@shared/modelCatalog';
 import { resolveModelListLoading } from '@shared/modelLoading';
 import { isSettingEffectBusy } from '@shared/settingSwitchEffect';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
@@ -131,11 +132,14 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     [meta?.engine, meta?.codexProviderId, engineSnap?.codex],
   );
   const currentCodexProviderId = codexProviderScope?.current ?? '';
+  const effectiveCodexProviderId = engineSupportsSessionProviderSwitch(meta?.engine)
+    ? resolveCodexEffectiveProviderForSession({ sessionProviderId: meta?.codexProviderId, codexSnap: engineSnap?.codex })
+    : '';
   const sessionPinnedNonDefaultCodex =
     Boolean(
-      codexProviderScope?.effectiveMultiProvider &&
-        currentCodexProviderId &&
-        currentCodexProviderId !== (engineSnap?.codex.activeProvider?.trim() || 'openai'),
+      currentCodexProviderId &&
+        currentCodexProviderId !== (engineSnap?.codex.activeProvider?.trim() || 'openai') &&
+        codexProviderScope?.providers.find((provider) => provider.id === currentCodexProviderId)?.unavailableReason !== 'provider-not-found',
     );
   const sessionCodexCatalog = useMemo(
     () =>
@@ -151,10 +155,14 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     [meta?.engine, meta?.codexProviderId, engineSnap?.codex, codexProviderCatalogs, catalog, cfgDefault, codexDefaultModel],
   );
 
+  const activeProfileCatalogLoading = Boolean(
+    engineSnap?.codex.providers?.find((provider) => provider.id === effectiveCodexProviderId)?.profileCatalogRef
+    && !sessionCodexCatalog.catalogReady,
+  );
   const catalogLoading = useEngineCatalogLoading(meta?.engine, {
     scope: 'session',
     slot: agyAccountSlot,
-    providerId: sessionPinnedNonDefaultCodex ? currentCodexProviderId : undefined,
+    providerId: sessionPinnedNonDefaultCodex || activeProfileCatalogLoading ? effectiveCodexProviderId : undefined,
     treatUnloadedAsLoading: true,
   });
   const catalogSlugs = sessionCodexCatalog.catalog.map((c) => c.slug);
@@ -163,6 +171,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     current: uiModels?.current || meta?.modelId || '',
     runtimeAvailable: uiModels?.available ?? [],
     codexSlugs: catalogSlugs,
+    codexCatalog: sessionCodexCatalog.catalog,
     codexDefaultModel: sessionCodexCatalog.defaultModel || sessionCodexCatalog.catalog.find((c) => c.isDefault)?.slug,
     ompCatalog,
     opencodeCatalog: ocCatalog,
@@ -192,11 +201,20 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     ? codexProviderScope.providers.some((p) => p.id === browsingProviderId)
       ? browsingProviderId
       : currentCodexProviderId
-    : '';
+    : currentCodexProviderId;
+  const catalogProviderId = effectiveBrowsingProviderId === codexProviderScope?.current
+    ? effectiveCodexProviderId
+    : effectiveBrowsingProviderId;
+  const browsingCatalog = catalogProviderId
+    ? codexProviderCatalogs?.[catalogProviderId]
+    : undefined;
+  const browsingProfileNeedsCatalog = Boolean(
+    engineSnap?.codex.providers?.find((provider) => provider.id === catalogProviderId)?.profileCatalogRef
+    && (!browsingCatalog || browsingCatalog.error),
+  );
   const shouldLoadBrowsingCodexCatalog = Boolean(
-    codexProviderScope?.effectiveMultiProvider &&
-      effectiveBrowsingProviderId &&
-      (effectiveBrowsingProviderId !== codexProviderScope.current || sessionPinnedNonDefaultCodex),
+    effectiveBrowsingProviderId &&
+      (effectiveBrowsingProviderId !== codexProviderScope?.current || sessionPinnedNonDefaultCodex || browsingProfileNeedsCatalog),
   );
 
   useEffect(() => {
@@ -224,10 +242,10 @@ export function useModelPickerState(sessionId: string, disabled = false) {
   }, [effectiveBrowsingProviderId, browsingProviderId]);
 
   useEffect(() => {
-    if (open && cardView === 'models' && shouldLoadBrowsingCodexCatalog && effectiveBrowsingProviderId) {
-      void loadCodexProviderCatalog(effectiveBrowsingProviderId);
+    if (shouldLoadBrowsingCodexCatalog && effectiveBrowsingProviderId) {
+      void loadCodexProviderCatalog(catalogProviderId);
     }
-  }, [open, cardView, shouldLoadBrowsingCodexCatalog, effectiveBrowsingProviderId, loadCodexProviderCatalog]);
+  }, [open, shouldLoadBrowsingCodexCatalog, catalogProviderId, loadCodexProviderCatalog]);
 
   const btnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
@@ -334,6 +352,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     kimiCatalog: uiModels?.catalog,
     codexCatalog: sessionCodexCatalog.catalog,
     codexDefaultEffort: sessionCodexCatalog.defaultEffort,
+    codexCatalogReady: sessionCodexCatalog.catalogReady,
     opencodeCatalog: ocCatalog,
     ompCatalog,
     dshCatalog,
@@ -460,19 +479,21 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     piModels,
   ]);
 
-  const activeBrowsingCatalog: CodexProviderCatalog | undefined =
-    codexProviderScope?.effectiveMultiProvider && effectiveBrowsingProviderId
-      ? codexProviderCatalogs?.[effectiveBrowsingProviderId]
-      : undefined;
+  const activeBrowsingCatalog: CodexProviderCatalog | undefined = catalogProviderId
+    ? codexProviderCatalogs?.[catalogProviderId]
+    : undefined;
   const browsingDifferentProvider =
     Boolean(
       codexProviderScope?.effectiveMultiProvider &&
         effectiveBrowsingProviderId &&
-        effectiveBrowsingProviderId !== codexProviderScope.current,
+        effectiveBrowsingProviderId !== codexProviderScope?.current,
     );
 
+  const codexHiddenModels = useMemo(() => new Set(hiddenModelSlugs(settings, 'codex')), [settings]);
+
   const modelChoices = (): ModelOption[] => {
-    if (codexProviderScope?.effectiveMultiProvider && (browsingDifferentProvider || sessionPinnedNonDefaultCodex)) {
+    if (browsingDifferentProvider || sessionPinnedNonDefaultCodex) {
+      const keepCurrent = browsingDifferentProvider ? '' : activeId;
       const opts: ModelOption[] = (activeBrowsingCatalog?.models ?? []).map((entry) => {
         const image = entry.inputModalities?.includes('image') === true;
         const metaInfo =
@@ -488,10 +509,11 @@ export function useModelPickerState(sessionId: string, disabled = false) {
           ...(metaInfo ? { meta: metaInfo } : {}),
         };
       });
-      if (!browsingDifferentProvider && activeId && !opts.some((o) => o.value === activeId)) {
-        opts.unshift({ value: activeId, label: labelFor(activeId) });
+      const visible = [...applyHiddenModels(opts, [...codexHiddenModels], keepCurrent)];
+      if (!browsingDifferentProvider && activeId && !visible.some((o) => o.value === activeId)) {
+        visible.unshift({ value: activeId, label: labelFor(activeId) });
       }
-      return opts;
+      return visible;
     }
     return presentation.options;
   };
@@ -500,6 +522,13 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     if (disabled) return false;
     const cleanModel = modelId.trim();
     if (!cleanModel) return false;
+    if (
+      codexProviderScope?.effectiveMultiProvider &&
+      codexHiddenModels.has(cleanModel) &&
+      !modelChoices().some((option) => option.value === cleanModel)
+    ) {
+      return false;
+    }
     if (!browsingDifferentProvider || !codexProviderScope) {
       pick(cleanModel);
       return true;
@@ -546,6 +575,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
     showModelProvider,
     showProviderHost,
     codexProviderScope,
+    codexHiddenModels,
     browsingProviderId: effectiveBrowsingProviderId,
     setBrowsingProviderId: (pid: string) => {
       setBrowsingProviderId(pid);

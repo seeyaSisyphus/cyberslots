@@ -233,6 +233,18 @@ describe('resolveEffectiveEffort — ACP 引擎档位', () => {
   });
 });
 
+describe('resolveEffectiveEffort — Codex 当前 Provider 目录未就绪', () => {
+  it('不借用全局四档猜测目标 Provider 的档位', () => {
+    expect(resolveEffectiveEffort(ompCtx({
+      engine: 'codex',
+      activeModel: 'provider-only',
+      codexCatalog: [],
+      codexDefaultEffort: 'high',
+      codexCatalogReady: false,
+    }))).toBeUndefined();
+  });
+});
+
 describe('resolveEffectiveEffort — claude-static 官方订阅默认档位', () => {
   it('未显选时跟随 CLI 默认（explicit=false，预览展示 high），避免官方订阅默认强拉 max', () => {
     const r = resolveEffectiveEffort(ompCtx({ engine: 'claude', activeModel: 'default' }));
@@ -303,5 +315,22 @@ describe('DSH Effort 往返恢复与运行时展示', () => {
       restoreDefaultWhenEmpty: true,
       domainKnown: true,
     });
+  });
+
+  it('Codex 切模型默认档优先采用配置档，再回退目录默认档', () => {
+    const picked = resolvePickedModelEfforts({
+      engine: 'codex',
+      modelId: 'm2',
+      codexCatalog: [{ slug: 'm2', efforts: ['low', 'max'], defaultEffort: 'low' }],
+      codexDefaultEffort: 'max',
+      ompCatalog: null,
+      opencodeCatalog: null,
+      dshCatalog: null,
+      dshDefaultEffort: undefined,
+      piModels: [],
+      antigravityModels: [],
+      kimiModels: [],
+    });
+    expect(picked).toMatchObject({ newOptions: ['low', 'max'], defaultEffort: 'max', domainKnown: true });
   });
 });

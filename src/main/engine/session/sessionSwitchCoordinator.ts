@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { antigravityAccountPoolSupported, formatAntigravityAccountLabel } from '@shared/antigravity';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
+import { codexProviderScopeMatches, type CodexProviderSessionScope } from '../modelContextWindow';
 import type {
   AppSettings,
   EngineEvent,
@@ -98,7 +99,8 @@ export interface SwitchHost {
   readonly userDataDir?: string;
   readonly messageStore: MessageStore;
   resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
-  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
+  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>, codexProviderId?: string) => Promise<number | undefined>;
+  resolveCodexProviderForSession?: (sessionProviderId?: string) => Promise<CodexProviderSessionScope | undefined>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly forkEngineInflight: Map<string, Promise<SessionMeta>>;
   readonly compactingSessions: Set<string>;
@@ -358,7 +360,12 @@ export class SessionSwitchCoordinator {
       cwd,
       agentPreset,
       {
-        resolveWindow: (target, model) => this.forkWindowFor(target, model),
+        resolveWindow: (target, model) => this.forkWindowFor(
+          target,
+          model,
+          undefined,
+          engineSupportsSessionProviderSwitch(target) ? modelProvider : undefined,
+        ),
         encodeNative: (codec, dir, model, history, preset, mp) =>
           this.nativeHandover(codec, dir, model, history, preset, mp),
       },
@@ -453,7 +460,7 @@ export class SessionSwitchCoordinator {
     const effectiveHistory = useSeed
       ? (await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta)).messages
       : history;
-    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow) : undefined;
+    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId) : undefined;
     const forkSeedSource = useSeed ? this.hydrateUnfinishedSubagents(sessionId, effectiveHistory) : effectiveHistory;
     const forkSeedHistory = useSeed
       ? (await prepareHandoverDocuments(forkSeedSource, new Set())).messages
@@ -466,7 +473,7 @@ export class SessionSwitchCoordinator {
       | undefined;
 
     const contextWindow = branchFallback
-      ? ((await this.host.resolveModelContextWindow(src.meta.engine, branchModel)) ?? forkWindow ?? src.meta.contextWindow)
+      ? ((await this.host.resolveModelContextWindow(src.meta.engine, branchModel, src.meta.codexProviderId)) ?? forkWindow ?? src.meta.contextWindow)
       : (src.meta.contextWindow ?? forkWindow);
     const meta: SessionMeta = {
       id,
@@ -635,6 +642,10 @@ export class SessionSwitchCoordinator {
     };
   }
 
+  private async codexProviderForSession(sessionProviderId?: string): Promise<CodexProviderSessionScope | undefined> {
+    return this.host.resolveCodexProviderForSession?.(sessionProviderId);
+  }
+
   async planEngineSwitch(
     sessionId: string,
     engine: SessionMeta['engine'],
@@ -644,10 +655,16 @@ export class SessionSwitchCoordinator {
     const src = this.host.require(sessionId);
     const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
     const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
+    const codexProvider = engineSupportsSessionProviderSwitch(engine)
+      ? await this.codexProviderForSession(
+          engine === src.meta.engine ? src.meta.codexProviderId : undefined,
+        )
+      : undefined;
+    const codexProviderId = codexProvider?.providerId;
     const [resolvedWindow, targetModelIssue] = targetModel
       ? await Promise.all([
           withResolveTimeout<number | undefined>(
-            this.host.resolveModelContextWindow(engine, targetModel),
+            this.host.resolveModelContextWindow(engine, targetModel, codexProviderId),
             PLAN_SWITCH_WINDOW_TIMEOUT_MS,
             `contextWindow:${engine}`,
             undefined,
@@ -660,7 +677,7 @@ export class SessionSwitchCoordinator {
           ),
         ])
       : [undefined, undefined];
-    const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel);
+    const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel, undefined, codexProvider);
     const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
     const measurementHistory = this.hydrateUnfinishedSubagents(sessionId, history);
     const { plan, effectiveHistory } = planSwitchMeasurement({
@@ -675,7 +692,7 @@ export class SessionSwitchCoordinator {
     });
     if (!nativeCapable && !textSeedFits(window, plan.seedChars, engine, plan.estTokens)) plan.tier = 'over';
     if (nativeCapable && plan.tier === 'over' && plan.window && plan.window > 0 && plan.estTokens > plan.window) {
-      const maxWindow = await this.maxAvailableContextWindowFor(engine, plan.window);
+      const maxWindow = await this.maxAvailableContextWindowFor(engine, plan.window, codexProvider);
       if (maxWindow > 0) plan.maxModelWindow = maxWindow;
     }
     return needProseFit && plan.tier === 'over'
@@ -686,10 +703,11 @@ export class SessionSwitchCoordinator {
   private maxKnownContextWindowFor(
     engine: SessionMeta['engine'],
     hiddenSlugs?: ReadonlySet<string>,
+    codexProvider?: CodexProviderSessionScope,
   ): number | undefined {
     let max: number | undefined;
     for (const s of this.host.sessions.values()) {
-      if (s.meta.engine !== engine) continue;
+      if (s.meta.engine !== engine || !codexProviderScopeMatches(s.meta, codexProvider)) continue;
       if (isModelIdHidden(s.meta.modelId, hiddenSlugs)) continue;
       const win = s.meta.contextWindow;
       if (win && win > 0 && (max === undefined || win > max)) max = win;
@@ -697,11 +715,15 @@ export class SessionSwitchCoordinator {
     return max;
   }
 
-  private async maxAvailableContextWindowFor(engine: SessionMeta['engine'], currentWindow: number): Promise<number> {
+  private async maxAvailableContextWindowFor(
+    engine: SessionMeta['engine'],
+    currentWindow: number,
+    codexProvider?: CodexProviderSessionScope,
+  ): Promise<number> {
     const hidden = new Set(hiddenModelSlugs(this.host.settings.get(), engine));
     const catalogMax = this.host.resolveMaxEngineContextWindow
       ? await withResolveTimeout<number | undefined>(
-          this.host.resolveMaxEngineContextWindow(engine, hidden).catch(() => undefined),
+          this.host.resolveMaxEngineContextWindow(engine, hidden, codexProvider?.providerId).catch(() => undefined),
           PLAN_SWITCH_WINDOW_TIMEOUT_MS,
           `maxContextWindow:${engine}`,
           undefined,
@@ -710,7 +732,7 @@ export class SessionSwitchCoordinator {
     // 目录/别名表已声明有效窗口时直接采信（不拿历史会话残留值盖过当前目录，避免已移除模型或改配别名虚抬窗口）；
     // 仅目录不报窗口时（如 dsh / 目录未就绪）才回退同引擎已学最大窗口。
     if (catalogMax && catalogMax > 0) return Math.max(currentWindow, catalogMax);
-    const knownMax = this.maxKnownContextWindowFor(engine, hidden);
+    const knownMax = this.maxKnownContextWindowFor(engine, hidden, codexProvider);
     return Math.max(currentWindow, knownMax ?? 0);
   }
 
@@ -718,12 +740,13 @@ export class SessionSwitchCoordinator {
     engine: SessionMeta['engine'],
     modelId: string,
     excludeSessionId?: string,
+    codexProvider?: CodexProviderSessionScope,
   ): number | undefined {
     if (!modelId) return undefined;
     let best: { win: number; at: number } | undefined;
     for (const s of this.host.sessions.values()) {
       if (excludeSessionId && s.meta.id === excludeSessionId) continue;
-      if (s.meta.engine !== engine || s.meta.modelId !== modelId) continue;
+      if (s.meta.engine !== engine || s.meta.modelId !== modelId || !codexProviderScopeMatches(s.meta, codexProvider)) continue;
       const win = s.meta.contextWindow;
       if (!win || win <= 0) continue;
       const at = s.meta.updatedAt ?? 0;
@@ -853,7 +876,7 @@ export class SessionSwitchCoordinator {
     if (!s || (this.host.lastUsageSnapshot.get(sessionId)?.size ?? 0) > 0 || (s.meta.contextWindow ?? 0) > 0) return sync;
     const modelAtRequest = s.meta.modelId;
     const size = await Promise.race([
-      this.host.resolveModelContextWindow(s.meta.engine, s.meta.modelId),
+      this.host.resolveModelContextWindow(s.meta.engine, s.meta.modelId, s.meta.codexProviderId),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
     ]).catch(() => undefined);
     if (size && size > 0 && s.meta.modelId === modelAtRequest && s.meta.contextWindow !== size) {
@@ -1155,6 +1178,13 @@ export class SessionSwitchCoordinator {
       workspaceRoots = workspaceRoots?.map(translate);
     }
     const targetModelId = targetModel;
+    const inheritedCodexProviderId =
+      engine === src.meta.engine && engineSupportsSessionProviderSwitch(engine)
+        ? src.meta.codexProviderId?.trim() || undefined
+        : undefined;
+    const codexProvider = engineSupportsSessionProviderSwitch(engine)
+      ? await this.codexProviderForSession(inheritedCodexProviderId)
+      : undefined;
     const handoverWithProgress = pendingInject
       ? handoverHistory
       : this.hydrateUnfinishedSubagents(sessionId, handoverHistory);
@@ -1168,7 +1198,7 @@ export class SessionSwitchCoordinator {
       if (postDocTokens > Math.floor(plan.window * (1 - SEED_RESERVE_RATIO))) {
         const maxModelWindow =
           plan.maxModelWindow ??
-          (postDocTokens > plan.window ? await this.maxAvailableContextWindowFor(engine, plan.window) : undefined);
+          (postDocTokens > plan.window ? await this.maxAvailableContextWindowFor(engine, plan.window, codexProvider) : undefined);
         if (
           fullHandoverBlocked(
             {
@@ -1202,10 +1232,6 @@ export class SessionSwitchCoordinator {
         }
       }
     }
-    const inheritedCodexProviderId =
-      engine === src.meta.engine && engineSupportsSessionProviderSwitch(engine)
-        ? src.meta.codexProviderId?.trim() || undefined
-        : undefined;
     const native =
       nativeCodec?.encode
         ? this.nativeHandover(nativeCodec, cwd, targetModelId, handoverForEncoding, targetPreset, inheritedCodexProviderId)

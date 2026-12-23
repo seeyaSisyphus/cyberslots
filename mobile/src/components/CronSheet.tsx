@@ -9,6 +9,8 @@ import { CalendarClock, CalendarOff, Image as ImageIcon, ListChecks, MessageSqua
 import { effortLabel, timeAgo } from '@shared/format';
 import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, MOBILE_DOCUMENT_COUNT_DEFAULT, MOBILE_DOCUMENT_SINGLE_MAX_BYTES } from '@shared/mobileAttachmentPolicy';
 import { engineDisplayLabel } from '@shared/types';
+import { wireModelEffortMeta } from '@shared/engineModelCatalog';
+import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { translate, useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -113,20 +115,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [engines, setEngines] = useState<EngineInfo[]>([]);
-  const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
-  // 目录三态（对齐 SettingsPage 的既有范式）：在途 / 失败 / 重试计数。
-  // 缺这层时目录拿不到只会表现为「模型下拉只剩跟随默认 + 思考深度说该模型不支持」，
-  // 用户只看到「改了没反应」——失败必须可见且可重试（契约 173）。
-  const [catalogLoading, setCatalogLoading] = useState(false);
-  const [catalogFailed, setCatalogFailed] = useState(false);
-  // 「下一次目录请求是否由重试触发」的一次性意图 —— 用 ref 携带而不是 state：
-  // 若把它做成 effect 的依赖再在 effect 内复位，复位本身又会改变依赖 → effect 重跑
-  // → 白发一次请求。用非空计数驱动 effect、ref 只承载意图，两者正交。
-  // 缺这层时（例如用 `retry > 0` 恒真）本组件在 open=false 仍挂载、state 跨开关存活，
-  // 用户点过一次重试后**本会话内每次重开面板都绕开聚合缓存**，反而让 dsh 挂掉的机器
-  // 反复重付段预算 —— 正是本轮要消灭的那类延迟。
-  const catalogRefreshRef = useRef(false);
-  const [catalogNonce, setCatalogNonce] = useState(0);
+  const { catalog, loading: catalogLoading, error: catalogFailed } = useEngineSettingsCatalogState(open);
   const [workspacesRpc, setWorkspacesRpc] = useState<RemoteWorkspaceEntry[]>([]);
   const settingsWorkspaces = useRemoteStore((s) => s.settings?.workspaces);
   const workspaces = Array.isArray(settingsWorkspaces) ? settingsWorkspaces : workspacesRpc;
@@ -270,10 +259,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
             catalog={catalog}
             catalogLoading={catalogLoading}
             catalogFailed={catalogFailed}
-            onCatalogRetry={() => {
-              catalogRefreshRef.current = true;
-              setCatalogNonce((n) => n + 1);
-            }}
+            onCatalogRetry={refreshEngineSettingsCatalog}
             workspaces={workspaces}
             boundSession={sessions.find((s) => s.id === taskTargetIds(editing)[0])}
             onChange={setEditing}
@@ -962,7 +948,17 @@ function TaskForm({
   // 目录态通知（在途 / 失败 / 段缺失三态）—— 只在「段不可用」时出现，占位替代
   // 「该模型不支持自定义思考深度」：那句在没拿到目录时是**对用户撒谎**。
   const catalogNotice = useMemo(() => {
-    if (segReady || !effectiveEngine) return null;
+    if (!effectiveEngine) return null;
+    if (catalogFailed) {
+      return (
+        <div className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
+          <span>{t('engineCatalogFailed')}</span>
+          <button type="button" onClick={onCatalogRetry} className="shrink-0 font-medium text-accent transition active:scale-95">
+            {t('retry')}
+          </button>
+        </div>
+      );
+    }
     if (catalogLoading) {
       return (
         <div className="flex items-center gap-2 rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
@@ -971,6 +967,7 @@ function TaskForm({
         </div>
       );
     }
+    if (segReady) return null;
     // 失败与「RPC 成功但该段未下发」同款处置：都值得重试，都不该伪装成「不支持」。
     // 文案统一用 engineCatalogFailed（「模型目录加载失败」）而不是 engineCatalogStale
     // （「目录刷新失败，**以下为上次结果**」）：后者是给设置页那种「有旧目录兜底」的
@@ -984,7 +981,7 @@ function TaskForm({
         </button>
       </div>
     );
-  }, [segReady, effectiveEngine, catalogLoading, onCatalogRetry, t]);
+  }, [segReady, effectiveEngine, catalogLoading, catalogFailed, onCatalogRetry, t]);
   // 契约 173：异步启动期尚无可用目录且在途加载中，下拉首项必须展示「加载中…」
   // 并置灰禁用 —— 严禁静默暴露单选项误导用户（用户会以为「这引擎只有一个模型」）。
   const segPending = !segReady && catalogLoading;
@@ -992,7 +989,8 @@ function TaskForm({
 
   const pickModel = (id: string): void => {
     const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
-    const opts = seg?.models?.find((m) => m.value === id)?.efforts ?? seg?.defaultEfforts ?? [];
+    const meta = wireModelEffortMeta(id, seg?.models ?? [], seg?.visibility?.rows);
+    const opts = meta.known ? meta.efforts ?? [] : seg?.defaultEfforts ?? [];
     applyModelSelection(id, opts);
   };
 
@@ -1032,7 +1030,7 @@ function TaskForm({
         </div>
       );
     }
-    return catalogNotice;
+    return null;
   };
 
   // 绑定对话模式至少 1 个目标；「统一切换到」必填 switchEngine（禁保存 + 原因提示）。
@@ -1175,6 +1173,7 @@ function TaskForm({
                     )}
                   </div>
                 )}
+                {catalogNotice}
                 {task.switchEngine && (
                   <div className="mt-2 space-y-2 rounded-xl bg-bg-panel/50 p-2.5">
                     <div>
@@ -1251,6 +1250,7 @@ function TaskForm({
             />
           </Field>
 
+          {catalogNotice}
           <Field label={t('cronFieldModel')}>
             {renderModelSelect()}
           </Field>

@@ -318,6 +318,106 @@ describe('ModelPicker Codex 跨 Provider 启动加载态', () => {
     }
   });
 
+  it('浏览其他 Codex Provider 时应用 codexHiddenModels，隐藏模型不出现在候选', async () => {
+    setEngineConfigsSnapshot({
+      codex: {
+        installed: true,
+        home: '',
+        configPath: '',
+        exists: true,
+        activeProvider: 'openai',
+        authMode: 'apiKey',
+        requiresOpenaiAuth: false,
+        providers: [
+          { id: 'other', name: 'Other', baseUrl: 'https://other.example/v1', wireApi: 'responses', hasKey: true, ready: true },
+        ],
+        catalogModels: [],
+      },
+      kimi: { providers: [] },
+      claude: {},
+    } as never);
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'codex', modelId: 'gpt-current', status: 'idle' }],
+      ui: { [SID]: emptyUi() },
+      settings: { language: 'zh', codexHiddenModels: ['other/hidden'] } as never,
+      codexCatalog: [],
+      codexProviderCatalogs: {
+        other: {
+          providerId: 'other',
+          providerLabel: 'Other',
+          models: [
+            { slug: 'other/hidden', displayName: 'Hidden' },
+            { slug: 'other/visible', displayName: 'Visible' },
+          ],
+          source: 'probe',
+          ready: true,
+        },
+      } as never,
+      loadCodexProviderCatalog: vi.fn(async () => null),
+      maybeRefreshEngineConfigs: vi.fn(async () => undefined),
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      efforts: {},
+    });
+    const switchProvider = vi.fn(async () => ({
+      sessionId: SID,
+      providerId: 'other',
+      providerLabel: 'Other',
+      modelId: 'other/custom-ok',
+      rebuiltThread: false,
+      pinned: true,
+    }));
+    useChatStore.setState({ switchSessionProvider: switchProvider as never });
+    const { container, root } = mountPicker();
+    try {
+      await act(async () => root.render(<ModelPicker sessionId={SID} />));
+      await act(async () => container.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+      await act(async () => mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      await act(async () => {
+        document.querySelector('[data-codex-provider-tab="other"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      const values = [...document.querySelectorAll('[data-model-option]')].map((el) => el.getAttribute('data-value'));
+      expect(values).toContain('other/visible');
+      expect(values).not.toContain('other/hidden');
+
+      // 自定义模型输入同样不得绕过隐藏黑名单；未隐藏的自定义模型输入仍可用。
+      const input = document.querySelector<HTMLInputElement>('input[type="text"]');
+      expect(input).toBeTruthy();
+      const setQuery = async (value: string): Promise<void> => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        await act(async () => {
+          setter.call(input!, value);
+          input!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      };
+      await setQuery('other/hidden');
+      expect(document.body.textContent ?? '').not.toContain('使用模型：other/hidden');
+      await act(async () => {
+        input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      });
+      expect(switchProvider).not.toHaveBeenCalled();
+      await setQuery('other/custom-ok');
+      expect(document.body.textContent ?? '').toContain('使用模型：other/custom-ok');
+      const customButton = Array.from(document.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('使用模型：other/custom-ok'),
+      );
+      expect(customButton).toBeTruthy();
+      await act(async () => customButton!.click());
+      expect(switchProvider).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: SID,
+        providerId: 'other',
+        modelId: 'other/custom-ok',
+        confirmRebuild: true,
+      }));
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      useChatStore.setState({ codexProviderCatalogs: {}, settings: { language: 'zh' } as never });
+      resetEngineConfigsSnapshotForTest();
+    }
+  });
 });
 
 describe('ModelPicker 触发胶囊不挂子代理角标', () => {

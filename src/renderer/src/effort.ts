@@ -58,6 +58,8 @@ export interface EffortResolveContext {
   kimiCatalog?: KimiCatalogModel[];
   codexCatalog: CodexCatalogModel[];
   codexDefaultEffort: string | undefined;
+  /** 当前会话 Provider 目录是否已就绪；false 时不下发未经证实的档位。 */
+  codexCatalogReady?: boolean;
   opencodeCatalog: OpencodeCatalog | null | undefined;
   ompCatalog: OmpCatalog | null | undefined;
   dshCatalog: DshCatalog | null | undefined;
@@ -158,6 +160,7 @@ const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveConte
     return resolveCatalogVariantEffort(ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override);
   },
   'codex-config': (ctx) => {
+    if (ctx.codexCatalogReady === false) return undefined;
     // 与 codex 自身优先级一致：override → 配置 model_reasoning_effort → catalog 模型默认 → medium → 值域末档。
     const entry = ctx.codexCatalog.find((m) => m.slug === ctx.activeModel);
     const options = entry?.efforts ?? EFFORTS;
@@ -291,7 +294,9 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
     const newOptions = entry?.efforts ? [...entry.efforts] : [...EFFORTS];
     return {
       newOptions,
-      defaultEffort: entry?.defaultEffort ?? ctx.codexDefaultEffort ?? 'medium',
+      defaultEffort: [ctx.codexDefaultEffort, entry?.defaultEffort, 'medium'].find(
+        (effort): effort is string => typeof effort === 'string' && newOptions.includes(effort),
+      ) ?? newOptions[newOptions.length - 1],
       domainKnown: true,
     };
   },

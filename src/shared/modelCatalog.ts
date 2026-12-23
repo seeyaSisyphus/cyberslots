@@ -15,13 +15,25 @@
  * `aliasGuard` / `staticLabels` / `stripPrefix`）或查表（`HIDDEN_MODEL_FIELDS`）表达，
  * 引擎枚举在 `@shared/engineModelCatalog`（桌面与主进程共用，2026-11-05 从 race/ 迁出）。
  *
- * 依赖方向：`shared-ui → shared`；本文件只依赖 `./types` 与 `./claudeModelLabels`
- * 的纯函数，不引协议/设置模块（避免 shared 内部环）。
+ * 依赖方向：`shared-ui → shared`；本文件依赖 `./types`、`./claudeModelLabels` 与
+ * `./engines` 的纯数据表，不引协议/设置模块（避免 shared 内部环）。
  */
 
 import { claudeModelLabel } from './claudeModelLabels';
 import { mapPartialEngineManifests } from './engines';
-import type { AppSettings, EngineId, PartialEngineMap } from './types';
+import type {
+  HiddenModelField,
+  HiddenModelSettings,
+  ModelVisibilitySpec,
+} from './modelVisibilityTypes';
+import type { EngineId, PartialEngineMap } from './types';
+
+export type {
+  HiddenModelField,
+  HiddenModelSettings,
+  HiddenModelsDeltaField,
+  ModelVisibilitySpec,
+} from './modelVisibilityTypes';
 
 /** 选择器条目（两端同形、全仓唯一）。`value` 是下发真值；`label` 是**短展示名** ——
  *  provider 由分组头表达，禁止再把 `<provider> / ` 拼进 label（那正是图一「qoder /
@@ -456,35 +468,10 @@ export function withCurrent<T extends ModelOption>(
   return [...options.slice(0, at), ghost, ...options.slice(at)];
 }
 
-/** 隐藏黑名单字段（`AppSettings` 的键；手机 `PublicSettings` 投影同形同值域）。 */
-export type HiddenModelField = Extract<
-  keyof AppSettings,
-  | 'kimiHiddenModels'
-  | 'dshHiddenModels'
-  | 'codexHiddenModels'
-  | 'antigravityHiddenModels'
-  | 'opencodeHiddenModels'
-  | 'ompHiddenModels'
-  | 'piHiddenModels'
->;
-
-export type HiddenModelsDeltaField = `${HiddenModelField}Delta`;
-
-/** 黑名单的**可读字段面**：桌面 `AppSettings` 与手机 `PublicSettings` 都结构满足
- *  （两边各持有同名字段），无需任何断言桥接。 */
-export type HiddenModelSettings = Readonly<Partial<Record<HiddenModelField, readonly string[]>>>;
-
 /** 引擎 → `AppSettings` 隐藏黑名单字段（读写映射同一份 manifest 声明）。 */
 export const HIDDEN_MODEL_FIELDS: Readonly<PartialEngineMap<HiddenModelField>> = mapPartialEngineManifests(
   (m) => m.modelVisibilitySpec?.field,
 );
-
-/** 「模型展示管理」的引擎规格（读字段 / 增量写字段）。 */
-export interface ModelVisibilitySpec {
-  field: HiddenModelField;
-  deltaField: HiddenModelsDeltaField;
-  legacyDeltaField?: 'ompRpcHiddenModelsDelta';
-}
 
 export const MODEL_VISIBILITY_SPECS: Readonly<PartialEngineMap<ModelVisibilitySpec>> = mapPartialEngineManifests(
   (m) => m.modelVisibilitySpec,
@@ -503,13 +490,21 @@ export function modelVisibilitySpec(engine: string | undefined): ModelVisibility
 /** 该引擎的隐藏黑名单（未知引擎 / 无设置 → `[]`）。 */
 export function hiddenModelSlugs(
   settings: HiddenModelSettings | null | undefined,
-  engine: EngineId | undefined,
+  engine: EngineId | string | undefined,
 ): readonly string[] {
   if (!settings || !engine) return [];
-  const field = HIDDEN_MODEL_FIELDS[engine];
+  const field = (HIDDEN_MODEL_FIELDS as Readonly<Record<string, HiddenModelField | undefined>>)[engine];
   if (!field) return [];
   const value = settings[field];
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+}
+
+/** 全引擎隐藏集合的稳定签名（顺序无关）：跨端 `settings.updated` 到达时据此判断是否需要重拉目录。 */
+export function hiddenModelsSignature(settings: HiddenModelSettings | null | undefined): string {
+  if (!settings) return '';
+  return MODEL_VISIBILITY_SPEC_LIST
+    .map((spec) => [...(settings[spec.field] ?? [])].sort().join('\0'))
+    .join('\u0001');
 }
 
 /** 隐藏过滤（字符串出口，供主进程 `available: string[]` 用）：**当前值即使被隐藏也保留**
@@ -554,6 +549,76 @@ export interface WireVisibilityRow {
   providerName: string;
   label: string;
   contextWindow?: number;
+  efforts?: string[];
+  defaultEffort?: string;
+}
+
+/** wire 模型选项与展示管理行的共同投影字段（`RemoteEngineModelOption` 结构满足）。 */
+export interface WireVisibilityModelOption extends WireModelOption {
+  efforts?: string[];
+  defaultEffort?: string;
+}
+
+/** 合并选择面 `models` 与全量 `visibility.rows`：
+ *  - 管理行顺序为主，行内模型恢复隐藏当前模型缺失的元数据；
+ *  - 已有 model 条目优先保留其元数据（与 `wireModelEffortMeta` 同优先级）；
+ *  - rows 未列出的 models 追加保留，避免部分投影静默丢模型。 */
+export type WireVisibilityMergedModel = WireVisibilityModelOption;
+
+export function restoreHiddenVisibilityRows(
+  rows: readonly WireVisibilityRow[],
+  hidden: readonly string[] | undefined,
+): WireVisibilityRow[] {
+  const seen = new Set(rows.map((row) => row.slug));
+  const restored = [...rows];
+  for (const slug of hidden ?? []) {
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    restored.push({ slug, providerID: '', providerName: '', label: slug });
+  }
+  return restored;
+}
+
+export function mergeWireVisibilityModels(
+  models: readonly WireVisibilityMergedModel[],
+  rows?: readonly WireVisibilityRow[],
+): WireVisibilityMergedModel[] {
+  if (!rows?.length) return [...models];
+  const bySlug = new Map(models.map((model) => [model.value, model]));
+  const seen = new Set<string>();
+  const out: WireVisibilityMergedModel[] = [];
+  for (const row of rows) {
+    if (seen.has(row.slug)) continue;
+    seen.add(row.slug);
+    const existing = bySlug.get(row.slug);
+    if (existing) {
+      const efforts = existing.efforts ?? row.efforts;
+      const defaultEffort = existing.defaultEffort ?? row.defaultEffort;
+      out.push({
+        ...existing,
+        ...(efforts !== undefined ? { efforts } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+        ...(!existing.provider && row.providerID ? { provider: row.providerID } : {}),
+        ...(!existing.providerLabel && row.providerName ? { providerLabel: row.providerName } : {}),
+      });
+      continue;
+    }
+    // 行分支必须还原成 wire 长名：下游 `modelOptionsFromWire` 会再剥一次 provider 前缀。
+    // 若直接塞裸短名，展示名以 `<provider> / ` 开头时会被误截（row.label 本身允许含 ' / '）。
+    const longLabel = row.providerName ? `${row.providerName} / ${row.label}` : row.label;
+    out.push({
+      value: row.slug,
+      label: longLabel,
+      ...(row.efforts !== undefined ? { efforts: row.efforts } : {}),
+      ...(row.defaultEffort ? { defaultEffort: row.defaultEffort } : {}),
+      ...(row.providerID ? { provider: row.providerID } : {}),
+      ...(row.providerName ? { providerLabel: row.providerName } : {}),
+    });
+  }
+  for (const model of models) {
+    if (!seen.has(model.value)) out.push(model);
+  }
+  return out;
 }
 
 /** 手机侧唯一派生入口：wire 长名 → 短名 + group + groupLabel，再隐藏过滤 + 当前值兜底。
@@ -581,13 +646,13 @@ export function modelOptionsFromWire(
   const out: ModelOption[] = models.map((m) => {
     let group = m.provider ?? '';
     let resolvedLabel = '';
-    if (!group) {
+    if (src?.resolveGroup && (!group || !m.providerLabel)) {
+      const rg = src.resolveGroup(m.value);
+      if (!group) group = rg.group;
+      if (rg.group === group) resolvedLabel = rg.groupLabel;
+    } else if (!group) {
       if (src?.providers) {
         group = modelProviderOf(m.value, src.providers);
-      } else if (src?.resolveGroup) {
-        const rg = src.resolveGroup(m.value);
-        group = rg.group;
-        resolvedLabel = rg.groupLabel;
       } else if (!src?.resolveGhostGroup) {
         group = modelProviderOf(m.value);
       }

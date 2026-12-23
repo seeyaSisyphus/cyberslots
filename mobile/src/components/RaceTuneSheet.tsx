@@ -52,11 +52,12 @@ import {
 } from './race/RaceRoleConfigList';
 import { materializeRoleCatalogDefaults } from './race/raceRoleModel';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
+import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { Sheet } from './Sheet';
 import type {
   EngineId,
   EngineInfo,
-  RemoteEngineSettingsCatalog,
 } from '../rpc/protocol';
 
 type TuneRole = RaceRole;
@@ -105,7 +106,7 @@ export default function RaceTuneSheet({
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [saving, setSaving] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
-  const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
+  const { catalog, loading: catalogLoading, error: catalogError } = useEngineSettingsCatalogState(open);
   const [loading, setLoading] = useState(true);
   const [reopenRounds, setReopenRounds] = useState(DEFAULT_REOPEN_ADD_ROUNDS);
   const [handoverMode, setHandoverMode] = useState<BuilderHandoverMode>('keep');
@@ -193,6 +194,8 @@ export default function RaceTuneSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, race.id, race.stage, focusRole, overall, initialReopenRounds]);
 
+  const degradedEngineIds = useMemo(() => Object.values(drafts).map((draft) => draft?.engine), [drafts]);
+
   // 目录或引擎默认配置到达后把空模型/思考深度物化为具体快照；orig 同步回填，避免被误判成用户改动（幻影 dirty）。
   useEffect(() => {
     if (!open) return;
@@ -239,7 +242,7 @@ export default function RaceTuneSheet({
   const canSave = dirty || isReopenMode || preJudgeDirty || revertBuilderChanges;
 
   const save = async (forceConcurrentWrite = false): Promise<void> => {
-    if (saving || loading) return;
+    if (saving || loading || catalogLoading) return;
     if (!canSave) {
       onClose();
       return;
@@ -377,6 +380,13 @@ export default function RaceTuneSheet({
   return (
     <>
       <Sheet open={open} onClose={() => undefined} dock dismissable={false} cardClassName="flex flex-col">
+        <EngineCatalogDegradedNotice
+          catalog={catalog}
+          engineIds={degradedEngineIds}
+          onRetry={refreshEngineSettingsCatalog}
+          loading={catalogLoading}
+          failed={catalogError}
+        />
         <div
           data-race-tune-sheet
           className="flex shrink-0 select-none items-center justify-between px-4 pb-2.5 pt-3.5"
@@ -419,7 +429,7 @@ export default function RaceTuneSheet({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-2">
-          {loading ? (
+          {loading || catalogLoading ? (
             <div className="flex h-44 flex-col items-center justify-center gap-2">
               <BrandHero size={36} />
               <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('loading')}</span>
@@ -495,13 +505,13 @@ export default function RaceTuneSheet({
         <div className="shrink-0 px-4 pb-4 pt-1.5">
           <button
             type="button"
-            disabled={saving || loading || !canSave}
+            disabled={saving || loading || catalogLoading || !canSave}
             onClick={() => void save(false)}
             className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold transition active:scale-[0.99] ${
-              canSave && !loading ? 'text-white shadow-sm' : 'cursor-default'
+              canSave && !loading && !catalogLoading ? 'text-white shadow-sm' : 'cursor-default'
             }`}
             style={
-              canSave && !loading
+              canSave && !loading && !catalogLoading
                 ? { background: 'var(--accent)' }
                 : { background: 'var(--bg-panel)', color: 'var(--ink-faint)' }
             }

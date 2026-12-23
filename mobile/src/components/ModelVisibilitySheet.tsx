@@ -30,8 +30,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Eye, EyeOff, Search, X } from 'lucide-react';
 
 import { fmtCtxWindow } from '@shared/format';
-import { filterModelOptions, groupModelOptions, type ModelOption } from '@shared/modelCatalog';
-import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
+import { filterModelOptions, groupModelOptions, restoreHiddenVisibilityRows, type ModelOption } from '@shared/modelCatalog';
+import { canonicalizeEngineModelIds, canonicalModelAliases } from '@shared/engineModelCatalog';
+import type { HiddenModelsDelta } from '@shared/remote';
 
 import { BrandSpinner } from './BrandSpinner';
 import { Sheet } from './Sheet';
@@ -78,6 +79,7 @@ export function ModelVisibilitySheet({
   open,
   onClose,
   engineLabel,
+  engineId,
   rows,
   hiddenList,
   loading,
@@ -86,11 +88,14 @@ export function ModelVisibilitySheet({
   hint,
   onPersist,
   onRetry,
+  catalogRows,
+  canonicalModelIds,
 }: {
   open: boolean;
   onClose: () => void;
   /** 顶栏引擎徽标文案。 */
   engineLabel: string;
+  engineId?: string;
   /** **全量**目录行（未过滤黑名单）：隐藏项必须在列表里，否则用户点不回来。 */
   rows: RemoteVisibilityRow[];
   /** `undefined` = 桌面未投影该字段（版本较旧）→ 只读态。 */
@@ -102,6 +107,8 @@ export function ModelVisibilitySheet({
   hint: string;
   onPersist: (delta: HiddenModelsDelta) => void;
   onRetry: () => void;
+  catalogRows?: readonly RemoteVisibilityRow[];
+  canonicalModelIds?: readonly string[];
 }): JSX.Element | null {
   const t = useT();
   const [query, setQuery] = useState('');
@@ -119,13 +126,26 @@ export function ModelVisibilitySheet({
     }
   }, [open]);
 
-  const hidden = useMemo(() => new Set(hiddenList ?? []), [hiddenList]);
+  const canonicalIds = useMemo(
+    () => canonicalModelIds ?? (catalogRows ?? rows).map((row) => row.slug),
+    [canonicalModelIds, catalogRows, rows],
+  );
+  const canonicalHidden = useMemo(
+    () => canonicalizeEngineModelIds(engineId, hiddenList ?? [], canonicalIds),
+    [engineId, hiddenList, canonicalIds],
+  );
+  const hidden = useMemo(() => new Set(canonicalHidden), [canonicalHidden]);
+  const managementRows = useMemo(() => restoreHiddenVisibilityRows(rows, canonicalHidden), [rows, canonicalHidden]);
   const readOnly = hiddenList === undefined;
-  const matched = useMemo(() => filterVisibilityRows(rows, query, engineLabel), [rows, query, engineLabel]);
-  const groups = useMemo(() => buildVisibilityGroups(matched, engineLabel), [matched, engineLabel]);
+  const groups = useMemo(
+    () => buildVisibilityGroups(managementRows, engineLabel)
+      .map((group) => ({ ...group, allRows: group.rows, rows: filterVisibilityRows(group.rows, query, engineLabel) }))
+      .filter((group) => group.rows.length > 0),
+    [managementRows, query, engineLabel],
+  );
   const q = query.trim();
 
-  // 打开时若**只有一个分组**则默认展开它：此时折叠控件不携带任何信息，白白多一次点击。
+  // 真实目录只有一个 provider 时默认展开；ghost 恢复行不抢占首次播种。
   //
   // 两个约束（都踩过）：
   //  ① 不能在依赖里放 `groups.length` —— 用户每敲一个搜索字符都可能改变分组数，那样会把
@@ -140,26 +160,34 @@ export function ModelVisibilitySheet({
       seededRef.current = false;
       return;
     }
-    if (seededRef.current || groups.length === 0) return;
+    const realRows = catalogRows ?? rows;
+    const providerIds = new Set(realRows.map((row) => row.providerID));
+    if (seededRef.current || loading || providerIds.size === 0) return;
     seededRef.current = true;
-    setExpanded(groups.length === 1 ? new Set([groups[0]!.providerID]) : new Set());
+    setExpanded(providerIds.size === 1 ? new Set(providerIds) : new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, groups.length]);
+  }, [open, groups.length, loading, catalogRows]);
 
   const toggleRow = (slug: string): void => {
     if (readOnly || loading) return;
     haptics.impact('light');
-    onPersist(hiddenModelsDeltaForToggle(slug, hidden.has(slug)));
+    if (hidden.has(slug)) {
+      onPersist({ remove: canonicalModelAliases(engineId, slug, hiddenList ?? [], canonicalIds) });
+    } else {
+      onPersist({ add: [slug] });
+    }
   };
 
-  const toggleGroup = (g: VisibilityGroup, hide: boolean): void => {
-    if (readOnly || loading || !g.rows.length) return;
+  const toggleGroup = (g: VisibilityGroup & { allRows: RemoteVisibilityRow[] }, hide: boolean): void => {
+    if (readOnly || loading || !g.allRows.length) return;
     haptics.impact('medium');
-    const slugs = g.rows.map((r) => r.slug);
-    onPersist(hide ? { add: slugs } : { remove: slugs });
+    const slugs = g.allRows.map((r) => r.slug);
+    onPersist(hide ? { add: slugs } : {
+      remove: [...new Set(slugs.flatMap((slug) => canonicalModelAliases(engineId, slug, hiddenList ?? [], canonicalIds)))],
+    });
   };
 
-  const shownTotal = rows.filter((r) => !hidden.has(r.slug)).length;
+  const shownTotal = managementRows.filter((r) => !hidden.has(r.slug)).length;
 
   return (
     <Sheet
@@ -177,7 +205,7 @@ export function ModelVisibilitySheet({
           {engineLabel}
         </span>
         <span className="min-w-0 flex-1 truncate text-[11px] tabular-nums text-ink-faint">
-          {t('mvShown', { a: shownTotal, b: rows.length })}
+          {t('mvShown', { a: shownTotal, b: managementRows.length })}
         </span>
         <button
           type="button"
@@ -237,9 +265,9 @@ export function ModelVisibilitySheet({
           {t('mvReadOnly')}
         </div>
       )}
-      {stale && !loading && !failed && (
+      {((stale && !failed) || ((stale || failed) && managementRows.length > 0)) && !loading && (
         <div className="mx-4 mb-2 flex shrink-0 items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-[11.5px] text-ink-faint" style={{ background: 'var(--bg-panel)' }}>
-          <span>{t('engineCatalogStale')}</span>
+          <span>{t(failed ? 'engineCatalogFailed' : 'engineCatalogStale')}</span>
           <button type="button" onClick={onRetry} className="shrink-0 font-medium text-accent active:scale-95">
             {t('retry')}
           </button>
@@ -253,7 +281,7 @@ export function ModelVisibilitySheet({
             <BrandSpinner size={16} color="var(--accent)" />
             <span>{t('loading')}</span>
           </div>
-        ) : failed ? (
+        ) : failed && managementRows.length === 0 ? (
           <div className="flex items-center justify-between gap-3 rounded-2xl bg-bg-panel/75 px-4 py-3.5">
             <span className="text-[12.5px] text-ink-faint">{t('engineCatalogFailed')}</span>
             <button
@@ -265,7 +293,7 @@ export function ModelVisibilitySheet({
               {t('retry')}
             </button>
           </div>
-        ) : rows.length === 0 ? (
+        ) : managementRows.length === 0 ? (
           // 目录确实为空（非失败）：载荷权威，不给重试按钮（点了也还是空）。
           <div className="py-10 text-center text-[12.5px] text-ink-faint">{t('mvEmpty')}</div>
         ) : groups.length === 0 ? (
@@ -274,7 +302,7 @@ export function ModelVisibilitySheet({
           groups.map((g) => {
             // 搜索时全展开（否则命中项藏在折叠组里，用户以为没搜到）。
             const openGroup = !!q || expanded.has(g.providerID);
-            const shown = g.rows.filter((r) => !hidden.has(r.slug)).length;
+            const shown = g.allRows.filter((r) => !hidden.has(r.slug)).length;
             const allHidden = shown === 0;
             return (
               <section key={g.providerID} className="pb-1">
@@ -303,7 +331,7 @@ export function ModelVisibilitySheet({
                     />
                     <span className="min-w-0 truncate text-[13.5px] font-medium text-ink">{g.name}</span>
                     <span className={`shrink-0 text-[11.5px] tabular-nums ${allHidden ? 'text-warn' : 'text-ink-faint'}`}>
-                      {shown}/{g.rows.length}
+                      {shown}/{g.allRows.length}
                     </span>
                   </button>
                   {!readOnly && (

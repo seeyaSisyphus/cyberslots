@@ -129,8 +129,9 @@ export interface SessionCoordinatorAssemblyDeps {
   registry: SessionRegistryHooks;
   readWorkflowAgentTranscript: (dir: string, agentId: string) => Promise<WorkflowAgentTranscript>;
   refreshOmpCatalog: RuntimeLifecycleHost['refreshOmpCatalog'];
-  resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
-  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
+  resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
+  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>, codexProviderId?: string) => Promise<number | undefined>;
+  resolveCodexProviderForSession?: (sessionProviderId?: string) => Promise<import('../modelContextWindow').CodexProviderSessionScope | undefined>;
   supportsRuntimeFork?: (engine: EngineId) => boolean;
   resolveSubagentDefsForMeta: (meta: SessionMeta, settings: AppSettings) => ResolvedSubagentDef[];
   nowMs?: () => number;
@@ -206,7 +207,7 @@ export interface SessionCoordinatorAssemblyDeps {
   messageRevisionStamp: (sessionId: string) => string | undefined;
   getMessages: (sessionId: string) => UnifiedMessage[];
   saveMessages: (sessionId: string, messages: UnifiedMessage[], opts?: { copyTranscriptsFrom?: string }) => Promise<void>;
-  knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string) => number | undefined;
+  knownContextWindowFor: (engine: EngineId, modelId: string, excludeSessionId?: string, codexProvider?: import('../modelContextWindow').CodexProviderSessionScope) => number | undefined;
   persistMetas: () => void;
   persistMetasNow: () => Promise<void>;
   persistMetasOrThrow: () => Promise<void>;
@@ -526,6 +527,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     settings: deps.settings,
     tagsUsageRepairedOnWrite: deps.registry.tagsUsageRepairedOnWrite,
     resolveModelContextWindow: deps.resolveModelContextWindow,
+    resolveCodexProviderForSession: deps.resolveCodexProviderForSession,
     usageRollbackLedger,
     usageCheckpointLedger,
     turnOpen: state.turnOpen,
@@ -697,6 +699,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     userDataDir: deps.userDataDir,
     messageStore: deps.messageStore,
     resolveModelContextWindow: deps.resolveModelContextWindow,
+    resolveCodexProviderForSession: deps.resolveCodexProviderForSession,
     ...(deps.resolveMaxEngineContextWindow ? { resolveMaxEngineContextWindow: deps.resolveMaxEngineContextWindow } : {}),
     handoverReceipts: state.handoverReceipts,
     forkEngineInflight: state.forkEngineInflight,
@@ -1046,7 +1049,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       saveMessages: deps.saveMessages,
       deleteMessages: (sessionId) => deps.messageStore.delete(sessionId),
       usageSnapshotFor: deps.usageSnapshotFor,
-      forkWindowFor: (engine, modelId, persisted) => switchCoordinator.forkWindowFor(engine, modelId, persisted),
+      forkWindowFor: (engine, modelId, persisted, codexProviderId) => switchCoordinator.forkWindowFor(engine, modelId, persisted, codexProviderId),
       supportsRuntimeFork: (engine) => deps.supportsRuntimeFork?.(engine) ?? true,
       ensureRuntime: deps.ensureRuntime,
       resolveInheritedAntigravitySlot: (srcMeta, targetEngine, targetModel) =>

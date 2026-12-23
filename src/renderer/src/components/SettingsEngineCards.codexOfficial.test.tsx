@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CodexConfigSnapshot } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { codexSnapshotAuthed } from '@shared/engines/codex.manifest';
 import { CodexConfigCard } from './SettingsEngineCards';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -106,6 +107,27 @@ describe('CodexConfigCard — 官方订阅无 config.toml 展示', () => {
     expect(text).not.toContain('未登录');
     expect(text).toContain('My Proxy');
     expect(text).toContain('已配密钥');
+  });
+
+  it('内置 profile 合成条目不伪装成自定义 Provider，不误报鉴权也不重复渲染', async () => {
+    const snap: CodexConfigSnapshot = {
+      home: '/home/user/.codex',
+      configPath: '/home/user/.codex/config.toml',
+      exists: true,
+      version: '0.118.0',
+      authMode: 'none',
+      requiresOpenaiAuth: false,
+      activeProvider: 'openai',
+      providers: [{
+        id: 'openai', isBuiltin: true, baseUrl: '', wireApi: 'responses',
+        hasKey: false, ready: false, authKind: 'openai-auth', profileModel: 'gpt-test', profileModels: ['gpt-test'],
+      }],
+      catalogModels: [{ slug: 'gpt-test' }],
+    };
+    expect(codexSnapshotAuthed(snap)).toBe(true);
+    const text = await renderCodexCard(snap);
+    expect(text).not.toContain('未登录');
+    expect(text.match(/openai/g)).toHaveLength(1);
   });
 
   it('未安装 CLI、无 config.toml 且无登录态时仍诚实提示未找到配置文件', async () => {

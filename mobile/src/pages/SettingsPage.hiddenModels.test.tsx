@@ -390,6 +390,24 @@ describe('SettingsPage 模型展示管理', () => {
     expect(sheetButtonsIn('重试').length).toBeGreaterThan(0);
   });
 
+  it('★ 目录降级（modelsDegraded）在选择面显示失败横幅与重试', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'] }) });
+    callSpy.mockImplementation(async (method: string) =>
+      method === 'engine.settingsCatalog'
+        ? { dsh: { models: [], defaultEfforts: [], presets: [], modelsDegraded: true } }
+        : {},
+    );
+    await openEngines();
+    expect(host.textContent).toContain('模型目录加载失败');
+    const retry = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim() === '重试');
+    expect(retry).toBeTruthy();
+    const before = callSpy.mock.calls.filter((call) => call[0] === 'engine.settingsCatalog').length;
+    await click(retry);
+    const catalogCalls = callSpy.mock.calls.filter((call) => call[0] === 'engine.settingsCatalog');
+    expect(catalogCalls.length).toBeGreaterThan(before);
+    expect(catalogCalls.at(-1)?.[1]).toEqual({ refresh: true });
+  });
+
   it('★ 真实空目录（段在、models 为空）才走空态且不给重试', async () => {
     callSpy.mockImplementation(async (method: string) =>
       method === 'engine.settingsCatalog'
@@ -544,6 +562,54 @@ describe('SettingsPage 模型展示管理', () => {
     expect(after?.getAttribute('aria-pressed')).toBe('true');
   });
 
+  it('★ 跨端 settings.updated 取消隐藏后重拉目录并恢复非当前模型', async () => {
+    let serverHidden = ['prov/x'];
+    useRemoteStore.setState({
+      settings: baseSettings({
+        engineOrder: ['codex'],
+        codexHiddenModels: ['prov/x'],
+        engineDefaults: { codex: { modelId: 'outside/current' } },
+      }),
+    });
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'engine.settingsCatalog') {
+        return {
+          codex: {
+            models: OC_MODELS.filter((model) => !serverHidden.includes(model.value)),
+            defaultEfforts: [],
+            visibility: { rows: OC_ROWS },
+          },
+        };
+      }
+      return {};
+    });
+    await openEngines();
+    const initialCalls = callSpy.mock.calls.filter((call) => call[0] === 'engine.settingsCatalog').length;
+    serverHidden = [];
+    await act(async () => {
+      useRemoteStore.getState().handleEvent(
+        'settings.updated',
+        baseSettings({
+          engineOrder: ['codex'],
+          codexHiddenModels: [],
+          engineDefaults: { codex: { modelId: 'outside/current' } },
+        }),
+      );
+    });
+    await flush();
+    await vi.waitFor(() => {
+      const catalogCalls = callSpy.mock.calls.filter((call) => call[0] === 'engine.settingsCatalog').length;
+      expect(catalogCalls).toBeGreaterThan(initialCalls);
+    });
+    await flush();
+
+    const modelTrigger = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('outside/current'));
+    await click(modelTrigger);
+    const optionValues = Array.from(document.body.querySelectorAll('[data-model-option]'))
+      .map((element) => element.getAttribute('data-value'));
+    expect(optionValues).toEqual(['', 'outside/current', 'prov/x', 'prov/y']);
+  });
+
   const NEW_ENGINES = [
     { engine: 'kimi', group: 'Kimi Code', field: 'kimiHiddenModels', deltaField: 'kimiHiddenModelsDelta' },
     { engine: 'dsh', group: 'Prov', field: 'dshHiddenModels', deltaField: 'dshHiddenModelsDelta' },
@@ -604,6 +670,37 @@ describe('SettingsPage 模型展示管理', () => {
       .map((el) => el.getAttribute('data-value'));
     expect(optionValues).toEqual(['', 'outside/current', 'prov/x']);
     expect(optionValues).not.toContain('prov/y');
+  });
+
+  it('Antigravity 旧 variant 当前值不生成双行，同 canonical 重选保留配置', async () => {
+    updateSettings.mockClear();
+    useRemoteStore.setState({
+      settings: baseSettings({
+        engineOrder: ['antigravity'],
+        engineDefaults: { antigravity: { modelId: 'gemini-4-argon-high', effort: 'high' } },
+        antigravityHiddenModels: [],
+      }),
+    });
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'engine.settingsCatalog') {
+        return {
+          antigravity: {
+            models: [{ value: 'gemini-4-argon', label: 'Gemini Argon', efforts: ['low', 'high'], defaultEffort: 'low' }],
+            visibility: { rows: [{ slug: 'gemini-4-argon', providerID: '', providerName: '', label: 'Gemini Argon' }] },
+          },
+        };
+      }
+      if (method === 'antigravity.accounts') return { activeSlot: 1, accounts: [], queriedAt: Date.now() };
+      return {};
+    });
+    await openEngines();
+    const trigger = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('Gemini Argon'));
+    await click(trigger);
+    const options = Array.from(document.body.querySelectorAll('[data-model-option]'));
+    expect(options.map((option) => option.getAttribute('data-value'))).toEqual(['', 'gemini-4-argon']);
+    updateSettings.mockClear();
+    await click(options[1]);
+    expect(updateSettings).not.toHaveBeenCalled();
   });
 
 });

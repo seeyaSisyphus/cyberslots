@@ -41,6 +41,7 @@ beforeEach(() => {
     subagentApplyDegraded: {},
     opencodeCatalog: { models: [] } as never,
     codexCatalog: [] as never,
+    codexProviderCatalogs: {},
     ompCatalog: { models: [] } as never,
     claudeModelLabels: {},
     saveSettings: vi.fn(),
@@ -231,6 +232,51 @@ describe('子代理角色模型列表：跟随模型展示黑名单', () => {
     expect(subagentModelOptions(base, ['wb/b'], 'inherit')).toEqual(['inherit', 'wb/a', 'wb/c']);
     expect(subagentModelOptions(base, ['wb/b'], 'wb/b')).toEqual(['inherit', 'wb/a', 'wb/b', 'wb/c']);
     expect(subagentModelOptions(base, ['wb/b', 'wb/c'], 'wb/c')).toEqual(['inherit', 'wb/a', 'wb/c']);
+  });
+
+  it('Codex 内置角色卡消费已发现 Provider 目录并应用 codexHiddenModels', async () => {
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        subagentRoles: {},
+        codexHiddenModels: ['other/hidden'],
+        builtinAgentTakeovers: [],
+      } as never,
+      codexProviderCatalogs: {
+        other: {
+          providerId: 'other',
+          providerLabel: 'Other',
+          models: [
+            { slug: 'other/hidden', displayName: 'Hidden' },
+            { slug: 'other/provider-model', displayName: 'Provider Model' },
+          ],
+          source: 'probe',
+          ready: true,
+        },
+      },
+      subagentApply: {},
+      subagentApplyEvidence: {},
+      subagentApplyDegraded: {},
+      opencodeCatalog: { models: [] } as never,
+      codexCatalog: [] as never,
+      ompCatalog: { models: [] } as never,
+      claudeModelLabels: {},
+      saveSettings: vi.fn(),
+    });
+    renderCard(<SubagentRolesCard engine="codex" />);
+    const combo = container.querySelector<HTMLButtonElement>('button[role="combobox"]');
+    expect(combo).toBeTruthy();
+    await act(async () => {
+      combo!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      combo!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    const menu = document.body.querySelector<HTMLElement>('[role="listbox"]');
+    expect(menu).toBeTruthy();
+    const options = Array.from(menu!.querySelectorAll<HTMLElement>('[role="option"]')).map(
+      (option) => option.getAttribute('data-value') ?? '',
+    );
+    expect(options).toContain('other/provider-model');
+    expect(options).not.toContain('other/hidden');
   });
 
   it('★ omp 卡：隐藏项不进下拉；当前角色的隐藏模型仍可选', async () => {

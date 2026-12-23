@@ -25,6 +25,30 @@ describe('modelPickerFallback — Codex 默认模型回落', () => {
     expect(res.active).toBe('gpt-5.4');
   });
 
+  it('默认模型被隐藏时采用可见 isDefault，目录缺少当前模型时保留幽灵行', () => {
+    const res = modelPickerFallback({
+      engine: 'codex',
+      current: 'removed-model',
+      runtimeAvailable: [],
+      codexSlugs: ['pm1', 'pm2', 'top'],
+      codexCatalog: [{ slug: 'pm1' }, { slug: 'pm2' }, { slug: 'top', isDefault: true }],
+      codexDefaultModel: 'pm1',
+      ompCatalog: null,
+      opencodeCatalog: null,
+      piModels: [],
+      antigravityModels: [],
+      hidden: ['pm1'],
+    });
+    expect(res.available).toEqual(['removed-model', 'pm2', 'top']);
+    expect(res.active).toBe('removed-model');
+    const emptyCurrent = modelPickerFallback({
+      engine: 'codex', current: '', runtimeAvailable: [], codexSlugs: ['pm1', 'pm2', 'top'],
+      codexCatalog: [{ slug: 'pm1' }, { slug: 'pm2' }, { slug: 'top', isDefault: true }], codexDefaultModel: 'pm1',
+      ompCatalog: null, opencodeCatalog: null, piModels: [], antigravityModels: [], hidden: ['pm1'],
+    });
+    expect(emptyCurrent.active).toBe('top');
+  });
+
   it('已显式选定 current 时优先返回 current，不被 codexDefaultModel 覆盖', () => {
     const res = modelPickerFallback({
       engine: 'codex',

@@ -159,7 +159,13 @@ export class RpcHandler {
         opencodeHost: this.deps.opencodeHost,
         dshCatalog: this.deps.dshCatalog,
         ...(typeof this.deps.sessions.kimiCatalog === 'function'
-          ? { kimiCatalog: () => this.deps.sessions.kimiCatalog(false, true) }
+          ? { kimiCatalog: (force = false) => this.deps.sessions.kimiCatalog(force, true, false) }
+          : {}),
+        ...(typeof this.deps.sessions.kimiCatalogSnapshot === 'function'
+          ? {
+              kimiCatalogSnapshot: (force = false) => this.deps.sessions.kimiCatalogSnapshot(force, false),
+              kimiCatalogRevision: () => this.deps.sessions.kimiCatalogRevision(),
+            }
           : {}),
         warmAntigravity: warmAntigravityAccountCatalog,
         onOcProviderNames: (names) => this.deps.service.setModelProviderNames('opencode', names),

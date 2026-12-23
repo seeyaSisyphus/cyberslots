@@ -14,7 +14,7 @@ import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, N
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import type { SettingsWritePatch } from '@shared/remote';
 import { engineManifest, engineSystemPromptInjection, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
-import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
+import { canonicalizeEngineModelId, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
@@ -1568,7 +1568,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         <>
           {catalogSource ? SNAPSHOT_CONFIG_CARDS[catalogSource]?.(snap) : null}
           {catalogSource ? ENGINE_CONFIG_CARDS[catalogSource]?.(snap, () => undefined) : null}
-          <EngineModelVisibility engine={engine} />
+          <EngineModelVisibility key={engine} engine={engine} />
         </>
       )}
       <CompatAuditCard engine={engine} />
@@ -1610,7 +1610,6 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const { effectiveModelOptions, effortOptions, dshCatalog } = useEngineCatalogs(true, singleEngineScope);
   const dshCatalogLoading = useChatStore((s) => s.dshCatalogLoading);
   const def = settings?.engineDefaults?.[engine] ?? {};
-  const efforts = effortOptions(engine, def.modelId ?? '');
   // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
   const dshPending = engineUsesDshCatalog(engine) && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
   // 哨兵「跟随引擎默认」置顶；被隐藏的当前模型仍保留完整展示名与 group/groupLabel（3A）。
@@ -1618,6 +1617,8 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
     current: def.modelId,
     sentinel: { value: '', label: dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow') },
   });
+  const canonicalModelId = canonicalizeEngineModelId(engine, def.modelId ?? '', modelItems.map((item) => item.value));
+  const efforts = effortOptions(engine, canonicalModelId);
   // 未配置时的「实际会用什么」：取 dsh 清单里 isDefault 标记项（实测 = standard）。
   // 胶囊直接把它作为选中项，故不再需要「跟随默认」这种含糊文案。
   const dshDefaultPreset = dshCatalog?.presets.find((p) => p.isDefault) ?? dshCatalog?.presets[0];
@@ -1649,8 +1650,11 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('model')}</span>
           <Select
-            value={def.modelId ?? ''}
-            onChange={(v) => patch({ modelId: v, effort: '' })}
+            value={canonicalModelId}
+            onChange={(v) => {
+              if (v === canonicalModelId) return;
+              patch({ modelId: v, effort: '' });
+            }}
             disabled={dshPending}
             items={modelItems}
             searchPlaceholder={t('ocSearchModel')}
@@ -1875,4 +1879,4 @@ function ShortcutsPane(): JSX.Element {
 }
 
 export { Section, Segmented, Toggle, type PaneProps } from './SettingsPrimitives';
-export { ClaudeConfigCard, ModelVisibility, OmpConfigCard } from './SettingsEngineCards';
+export { ClaudeConfigCard, OmpConfigCard } from './SettingsEngineCards';

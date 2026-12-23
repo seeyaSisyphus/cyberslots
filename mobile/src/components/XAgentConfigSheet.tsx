@@ -14,7 +14,8 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import type { EngineInfo } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
 import { deriveEngineTargetModel, xagentOverrideModelLabel } from './engineTargetModel';
-import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
+import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
+import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { EnginePicker } from './EnginePicker';
 import { SelectSheet } from './SelectSheet';
 import { Sheet } from './Sheet';
@@ -33,7 +34,7 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
   const locale = useI18nStore((state) => state.locale);
   const [draft, setDraft] = useState<XAgentDispatchSpec | undefined>(() => sanitizeXAgentDispatch(spec));
   const [activeEngine, setActiveEngine] = useState<SharedEngineId | undefined>(() => sanitizeXAgentDispatch(spec)?.targets[0]?.engine);
-  const catalog = useEngineSettingsCatalog(open);
+  const { catalog, loading: catalogLoading, error: catalogError } = useEngineSettingsCatalogState(open);
   const [fallbackEngines, setFallbackEngines] = useState<EngineInfo[]>([]);
   const [selector, setSelector] = useState<'model' | 'effort' | 'preset' | null>(null);
   useBackIntercept(open, onClose, { modal: 'xagent-config' });
@@ -136,6 +137,13 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet px-4 pb-2">
+          <EngineCatalogDegradedNotice
+            catalog={catalog}
+            engineIds={[activeCatalog]}
+            onRetry={refreshEngineSettingsCatalog}
+            loading={catalogLoading}
+            failed={catalogError}
+          />
           <EnginePicker
             engines={effectiveEngines}
             engineId={activeEngine ?? ''}

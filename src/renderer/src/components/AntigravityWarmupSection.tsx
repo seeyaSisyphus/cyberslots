@@ -36,6 +36,7 @@ import {
 } from '@shared/antigravityWarmup';
 import { effortLabel } from '@shared/format';
 import { applyHiddenModels, withCurrent } from '@shared/modelCatalog';
+import { canonicalizeEngineModelIds } from '@shared/engineModelCatalog';
 
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -127,6 +128,10 @@ export function AntigravityWarmupSection({
   const multiAccount = antigravityMultiAccountSupported(pool);
   const configuredAccounts = useMemo(() => antigravityWarmupConfiguredAccounts(pool), [pool]);
   const allModels = activeModels;
+  const canonicalHiddenSlugs = useMemo(
+    () => canonicalizeEngineModelIds('antigravity', hiddenSlugs, allModels.map((model) => model.slug)),
+    [hiddenSlugs, allModels],
+  );
 
   const flushPrompt = useCallback((draft: string): void => {
     const nextPrompt = draft.trim().slice(0, ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN);
@@ -320,14 +325,19 @@ export function AntigravityWarmupSection({
           <div className="divide-y divide-line/40">
             {ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
               const chCfg = warmup.channels[channel] ?? { enabled: true };
-              const bucketModels = applyHiddenModels(antigravityWarmupModelOptions(allModels, channel), hiddenSlugs);
+              const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel, canonicalHiddenSlugs);
+              const currentModelId = chCfg.modelId ? (resolved?.modelId ?? '') : '';
+              const bucketModels = applyHiddenModels(
+                antigravityWarmupModelOptions(allModels, channel),
+                canonicalHiddenSlugs,
+                currentModelId,
+              );
               const modelItems = withCurrent(
                 [{ value: '', label: t('antigravityWarmupModelAuto') }, ...bucketModels],
-                chCfg.modelId ?? '',
+                currentModelId,
                 (value) => ({ value, label: value }),
                 '',
               );
-              const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel);
               const efforts = resolved?.efforts ?? [];
               const effortChoices =
                 chCfg.effort && !efforts.includes(chCfg.effort) ? [chCfg.effort, ...efforts] : efforts;
@@ -342,11 +352,12 @@ export function AntigravityWarmupSection({
                         <div className="min-w-0 flex-1">
                           <Select
                             aria-label={`${label} · ${t('antigravityWarmupModel')}`}
-                            value={chCfg.modelId ?? ''}
+                            value={currentModelId}
                             items={modelItems}
                             searchPlaceholder={t('ocSearchModel')}
                             emptyText={t('ocNoMatch')}
                             onChange={(modelId) => {
+                              if (modelId === currentModelId) return;
                               commit({ channels: { [channel]: { modelId, effort: '' } } });
                             }}
                             className="h-7 w-full rounded-lg border border-line bg-bg-input px-2.5 text-[11.5px] text-ink-soft outline-none transition hover:border-line-strong focus:border-accent"

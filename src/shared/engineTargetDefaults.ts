@@ -85,6 +85,7 @@ export interface EngineTargetDefaultsInput {
   target?: EngineTargetSelectionLike;
   engineDefaults?: Pick<EngineDefaults, 'modelId' | 'effort' | 'agentPreset'>;
   catalogDefaultModelId?: string;
+  canonicalizeModelId?: (modelId: string) => string;
   effortsForModel: (modelId: string) => readonly string[] | undefined;
   catalogDefaultEffortForModel?: (modelId: string) => string | undefined;
   dshPresets?: readonly DshPresetChoice[];
@@ -109,8 +110,9 @@ export interface EngineResolvedTargetFields {
 
 /** 解析目标引擎在「引擎设置默认 + 目录默认 + 显式覆盖」下的有效模型、思考深度与 DSH 模式（唯一纯真源）。 */
 export function resolveEngineTargetDefaults(input: EngineTargetDefaultsInput): EngineResolvedTargetFields {
-  const defaultModelId = input.engineDefaults?.modelId?.trim() || input.catalogDefaultModelId?.trim() || '';
-  const effectiveModelId = input.target?.modelId?.trim() || defaultModelId;
+  const canonicalize = input.canonicalizeModelId ?? ((id: string) => id);
+  const defaultModelId = canonicalize(input.engineDefaults?.modelId?.trim() || input.catalogDefaultModelId?.trim() || '');
+  const effectiveModelId = canonicalize(input.target?.modelId?.trim() || defaultModelId);
   const rawEfforts = input.effortsForModel(effectiveModelId);
   const efforts = [...(rawEfforts ?? [])];
   const modelKnown =

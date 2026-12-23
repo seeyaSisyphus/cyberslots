@@ -8,7 +8,7 @@
 import type { EngineCliPlanReading } from '../engineCliReadings';
 import type { EngineTier } from '../engineTiers';
 import type { ToolTerminalSemantics, SubagentTranscriptFileLayout } from '../engineCapabilities';
-import type { ModelVisibilitySpec } from '../modelCatalog';
+import type { ModelVisibilitySpec } from '../modelVisibilityTypes';
 import type { ModelSwitchEffect } from '../modelSwitchEffect';
 import type { PermissionSwitchEffect } from '../permissionSwitchEffect';
 import type { RaceRoleMode } from '../race';

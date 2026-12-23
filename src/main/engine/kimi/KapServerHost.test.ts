@@ -475,6 +475,116 @@ describe('KapServerHost 模型目录（/models）', () => {
     await expect(fallback).resolves.toEqual([]);
   });
 
+  it('严格请求先发起时，非严格合流调用仍回退为空表', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58648, 'tok-c8'));
+    let rejectFetch!: (error: Error) => void;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) {
+        return new Promise((_resolve, reject) => { rejectFetch = reject; });
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    const strict = host.fetchModelCatalog(false, true);
+    const fallback = host.fetchModelCatalog();
+    await vi.waitFor(() => expect(rejectFetch).toBeTypeOf('function'));
+    rejectFetch(new Error('kap strict-first boom'));
+
+    await expect(strict).rejects.toThrow('kap strict-first boom');
+    await expect(fallback).resolves.toEqual([]);
+  });
+
+  it('并发非严格 force 请求失败时两个调用都回退而不 reject', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58649, 'tok-c9'));
+    let rejectFetch!: (error: Error) => void;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) {
+        return new Promise((_resolve, reject) => { rejectFetch = reject; });
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    const first = host.fetchModelCatalog(true);
+    const second = host.fetchModelCatalog(true);
+    await vi.waitFor(() => expect(rejectFetch).toBeTypeOf('function'));
+    rejectFetch(new Error('force boom'));
+
+    await expect(Promise.all([first, second])).resolves.toEqual([[], []]);
+  });
+
+  it.each([
+    { code: 0, data: {} },
+    { code: 0, data: { items: 'invalid' } },
+    { code: 0, data: { items: [{ provider: 'kimi' }] } },
+  ])('畸形目录载荷严格上抛且不写入成功缓存: %j', async (payload) => {
+    state.spawn.mockImplementation(() => fakeChild(58650, 'tok-c10'));
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) return { ok: true, status: 200, json: async () => payload };
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+
+    await expect(host.fetchModelCatalog(false, true)).rejects.toThrow();
+    await expect(host.fetchModelCatalog(false, true)).rejects.toThrow();
+    // 失败请求不得永久占住 in-flight：两次都重新发起 HTTP；随后可恢复正常。
+    const calls = fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/models'));
+    expect(calls).toHaveLength(2);
+    withCatalog();
+    const recovered = await host.fetchModelCatalog(false, true);
+    expect(recovered.map((m) => m.model)).toContain('kimi/k3');
+  });
+
+  it('已有成功缓存时 force 失败：严格上抛、默认回退旧缓存且不清空', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58651, 'tok-c11'));
+    withCatalog();
+    const host = new KapServerHost();
+    const initial = await host.fetchModelCatalog(false, true);
+    expect(initial.map((m) => m.model)).toContain('kimi/k3');
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    await expect(host.fetchModelCatalog(true, true)).rejects.toThrow('503');
+    // 失败不得覆盖成功缓存；非严格 force 回退上一次成功目录。
+    await expect(host.fetchModelCatalog(true)).resolves.toEqual(initial);
+    await expect(host.fetchModelCatalog(false, true)).resolves.toEqual(initial);
+  });
+
+  it('reset 后同代次旧响应不得覆盖新请求目录', async () => {
+    state.spawn.mockImplementationOnce(() => fakeChild(58652, 'tok-c12a'));
+    const oldModels = Promise.withResolvers<{ ok: boolean; status: number; json: () => Promise<unknown> }>();
+    let modelsCall = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) {
+        modelsCall += 1;
+        if (modelsCall === 1) return oldModels.promise;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 0, data: { items: [{ provider: 'kimi', model: 'new/model' }] } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    const stale = host.fetchModelCatalog(true, true);
+    await vi.waitFor(() => expect(modelsCall).toBe(1));
+
+    host.stop();
+    state.spawn.mockImplementationOnce(() => fakeChild(58653, 'tok-c12b'));
+    const fresh = await host.fetchModelCatalog(true, true);
+    expect(fresh.map((m) => m.model)).toEqual(['new/model']);
+
+    oldModels.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ code: 0, data: { items: [{ provider: 'kimi', model: 'old/model' }] } }),
+    });
+    await expect(stale).rejects.toThrow('superseded');
+    await expect(host.fetchModelCatalog(false, true)).resolves.toEqual(fresh);
+  });
+
   it('force=true 绕过 60s 缓存；并发 force 合并为一次请求', async () => {
     state.spawn.mockImplementation(() => fakeChild(58644, 'tok-c4'));
     withCatalog();
@@ -994,6 +1104,62 @@ describe('KapServerHost 父死看门狗与自采纳守卫', () => {
     expect(host.running).toBe(false);
   });
 
+  it('stop() 后立即 ensure 使用新代次而不是复用旧 starting', async () => {
+    state.spawn
+      .mockImplementationOnce(() => fakeChild(58671, 'tok-old', 5150, { autoReady: false }))
+      .mockImplementationOnce(() => fakeChild(58672, 'tok-new'));
+    const host = new KapServerHost();
+    const first = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    host.stop();
+    const second = host.ensure();
+    const oldChild = state.spawn.mock.results[0]!.value as FakeChild;
+    oldChild.emit('exit', 1);
+
+    await expect(first).rejects.toThrow();
+    await expect(second).resolves.toMatchObject({ origin: 'http://127.0.0.1:58672' });
+    expect(state.spawn).toHaveBeenCalledTimes(2);
+  });
+
+  it('并发 confirmAlive 失败只 reset 一代，两个 ensure 共享新启动', async () => {
+    const home = process.env.KIMI_CODE_HOME!;
+    mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(home, 'server.token'), 'tok-ext-concurrent');
+    writeFileSync(
+      join(home, 'server', 'instances', 'probe-concurrent.json'),
+      JSON.stringify({ server_id: 'probe-concurrent', pid: process.pid, host: '127.0.0.1', port: 58673 }),
+    );
+    const host = new KapServerHost();
+    await host.ensure();
+    expect(state.spawn).not.toHaveBeenCalled();
+
+    fetchMock.mockImplementation(async (url: string) => {
+      const text = String(url);
+      if (text.includes(':58673') && text.endsWith('/healthz')) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    state.spawn.mockImplementation(() => fakeChild(58674, 'tok-restart'));
+
+    const [a, b] = await Promise.all([host.ensure(), host.ensure()]);
+    expect(a.origin).toBe('http://127.0.0.1:58674');
+    expect(b.origin).toBe('http://127.0.0.1:58674');
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop() 后 confirmAlive 回调不得重新拉起 server', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58675, 'tok-stop-confirm'));
+    const host = new KapServerHost();
+    await host.ensure();
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+
+    const pending = host.ensure();
+    host.stop();
+    await expect(pending).rejects.toThrow('start cancelled');
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+  });
+
   it('T8 看门狗在 server 存活期间意外退出 → 记录退出信息并按退避重建，stop() 取消待重拉计时器', async () => {
     state.spawn.mockImplementation(() => fakeChild(58670, 'tok-wd-respawn', 5151));
     const host = new KapServerHost();
@@ -1069,5 +1235,152 @@ describe('KapServerHost 父死看门狗与自采纳守卫', () => {
       vi.useRealTimers();
       host.stop();
     }
+  });
+
+  it('并发启动探测与只读目录采纳同一实例，不互相覆盖且只在目录变化时通知', async () => {
+    const home = process.env.KIMI_CODE_HOME!;
+    mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(home, 'server.token'), 'tok-concurrent');
+    writeFileSync(join(home, 'server', 'instances', 'probe.json'), JSON.stringify({
+      server_id: 'probe', pid: process.pid, host: '127.0.0.1', port: 58690,
+    }));
+    const health = Promise.withResolvers<void>();
+    const models = Promise.withResolvers<void>();
+    fetchMock.mockImplementation((url: string) => {
+      if (url.endsWith('/api/v1/healthz')) {
+        return health.promise.then(() => ({ ok: true, status: 200, json: async () => ({}) }));
+      }
+      if (url.endsWith('/api/v1/models')) {
+        return models.promise.then(() => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 0, data: { items: [{ provider: 'kimi', model: 'kimi/k3' }] } }),
+        }));
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ code: 0, data: {} }) });
+    });
+    const host = new KapServerHost();
+    let notifications = 0;
+    host.onCatalogChanged(() => { notifications += 1; });
+    const adopting = host.detectAtStartup();
+    const fetching = host.fetchModelCatalog(false, true, false);
+    await vi.waitFor(() => expect(fetchMock.mock.calls.filter((call) => String(call[0]).endsWith('/api/v1/healthz'))).toHaveLength(1));
+    health.resolve();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/api/v1/models'))).toBe(true));
+    models.resolve();
+    await expect(fetching).resolves.toEqual([{ model: 'kimi/k3', provider: 'kimi' }]);
+    await adopting;
+    expect(host.adoptedExternal).toBe(true);
+    expect(notifications).toBe(2);
+    await host.fetchModelCatalog(false, true, false);
+    expect(notifications).toBe(2);
+    host.stop();
+  });
+});
+
+
+describe('KapServerHost read-only lifecycle', () => {
+  it('drops a stale external reference and rediscovers the restarted instance', async () => {
+    const home = process.env.KIMI_CODE_HOME!;
+    mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+    const instance = (port: number) => writeFileSync(
+      join(home, 'server', 'instances', 'probe.json'),
+      JSON.stringify({ server_id: 'probe', pid: process.pid, host: '127.0.0.1', port }),
+    );
+    writeFileSync(join(home, 'server.token'), 'old-token');
+    instance(58691);
+    let oldAlive = true;
+    fetchMock.mockImplementation(async (url: string) => {
+      const old = url.includes('58691');
+      if (url.endsWith('/api/v1/healthz')) return { ok: old ? oldAlive : true, status: old && !oldAlive ? 503 : 200, json: async () => ({}) };
+      if (url.endsWith('/api/v1/models')) {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { items: [{ provider: 'kimi', model: old ? 'old-model' : 'new-model' }] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    await host.ensure();
+    expect((await host.fetchModelCatalog(false, true, false))[0]?.model).toBe('old-model');
+
+    oldAlive = false;
+    writeFileSync(join(home, 'server.token'), 'new-token');
+    instance(58692);
+    expect((await host.fetchModelCatalog(true, true, false))[0]?.model).toBe('new-model');
+    host.stop();
+  });
+
+  it('coalesces startup with an in-flight read-only adoption instead of spawning twice', async () => {
+    const home = process.env.KIMI_CODE_HOME!;
+    mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(home, 'server.token'), 'external-token');
+    writeFileSync(join(home, 'server', 'instances', 'external.json'), JSON.stringify({
+      server_id: 'external', pid: process.pid, host: '127.0.0.1', port: 58695,
+    }));
+    const health = Promise.withResolvers<void>();
+    let healthCalls = 0;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.endsWith('/api/v1/healthz')) {
+        healthCalls += 1;
+        return health.promise.then(() => ({ ok: true, status: 200 }));
+      }
+      if (url.endsWith('/api/v1/models')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ code: 0, data: { items: [{ provider: 'kimi', model: 'kimi/k3' }] } }) });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ code: 0, data: {} }) });
+    });
+    const host = new KapServerHost();
+    const fetching = host.fetchModelCatalog(false, true, false);
+    await vi.waitFor(() => expect(healthCalls).toBe(1));
+    const starting = host.ensure();
+    health.resolve();
+    await expect(fetching).resolves.toEqual([{ provider: 'kimi', model: 'kimi/k3' }]);
+    await expect(starting).resolves.toMatchObject({ origin: 'http://127.0.0.1:58695' });
+    expect(healthCalls).toBe(1);
+    expect(state.spawn).not.toHaveBeenCalled();
+    host.stop();
+  });
+
+  it('does not return an obsolete starting server after stop while a read is waiting', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58696, 'owned-token', 5150, { autoReady: false }));
+    const config = Promise.withResolvers<void>();
+    fetchMock.mockImplementation((url: string, init?: { method?: string }) => {
+      if (url.endsWith('/api/v1/config') && init?.method !== 'POST') {
+        return config.promise.then(() => ({ ok: true, status: 200, json: async () => ({ code: 0, data: {} }) }));
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ code: 0, data: {} }) });
+    });
+    const host = new KapServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    child.stdout.emit('data', 'Kimi server: http://127.0.0.1:58696/#token=owned-token\n');
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/api/v1/config'))).toBe(true));
+    const reading = host.fetchModelCatalog(false, true, false);
+    host.stop();
+    config.resolve();
+    await expect(starting).rejects.toThrow();
+    await expect(reading).rejects.toThrow('unavailable');
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/api/v1/models'))).toBe(false);
+  });
+
+  it('does not adopt another external instance while an owned child is starting', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58693, 'owned-token', 5150, { autoReady: false }));
+    const host = new KapServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const home = process.env.KIMI_CODE_HOME!;
+    mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(home, 'server.token'), 'external-token');
+    writeFileSync(join(home, 'server', 'instances', 'external.json'), JSON.stringify({
+      server_id: 'external', pid: process.pid, host: '127.0.0.1', port: 58694,
+    }));
+    const detecting = host.detectAtStartup();
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    child.stdout.emit('data', 'Kimi server: http://127.0.0.1:58693/#token=owned-token\n');
+    await starting;
+    expect((await detecting).running).toBe(false);
+    expect(host.adoptedExternal).toBe(false);
+    host.stop();
+    expect(killEngineTree).toHaveBeenCalledWith(child, { group: false });
   });
 });

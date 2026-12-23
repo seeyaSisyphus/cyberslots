@@ -40,6 +40,7 @@ export interface SessionMetaContextValue {
   readonly sessionId?: string;
   readonly engine?: EngineId;
   readonly modelId?: string;
+  readonly codexProviderId?: string;
   readonly antigravityAccountSlot?: number;
   readonly models?: SessionModelsView;
   readonly agySlotModels?: AntigravityCatalogModelView[];

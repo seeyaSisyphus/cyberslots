@@ -86,22 +86,58 @@ export class EngineBootstrapDisplayStore {
     return this.load();
   }
 
-  setEntry(entry: BootstrapDisplayEntry): Promise<boolean> {
+  setEntry(entry: BootstrapDisplayEntry, opts?: { preserveExistingLabels?: boolean }): Promise<boolean> {
     if (!entry.engine || !entry.cliIdentity) return Promise.resolve(false);
     return this.enqueueWrite(async () => {
       await this.load();
       const key = bootstrapDisplayKey(entry.engine, entry.cliIdentity, entry.slot);
       const prev = this.entries[key];
       if (prev && entry.revision < prev.revision) return false;
-      const nextEntries = { ...this.entries, [key]: entry };
+      const source = opts?.preserveExistingLabels ? 'config' : 'runtime';
+      const merged: BootstrapDisplayEntry = prev
+        ? (() => {
+            const labels = { ...prev.labels };
+            const labelSources = { ...(prev.labelSources ?? {}) };
+            for (const [modelId, label] of Object.entries(entry.labels)) {
+              if (source === 'runtime' || labelSources[modelId] !== 'runtime') {
+                labels[modelId] = label;
+                labelSources[modelId] = source;
+              }
+            }
+            return { ...entry, labels, labelSources };
+          })()
+        : { ...entry, labelSources: Object.fromEntries(Object.keys(entry.labels).map((modelId) => [modelId, source])) };
+      const nextEntries = this.pruneToBudget({ ...this.entries, [key]: merged });
+      if (!nextEntries) return false;
       const payload = JSON.stringify({ version: 1, entries: nextEntries });
-      if (Buffer.byteLength(payload, 'utf8') > BOOTSTRAP_DISPLAY_MAX_BYTES) return false;
       await mkdir(dirname(this.file), { recursive: true });
       await writeFileAtomic(this.file, payload);
       // 落盘成功后才更新内存表，杜绝写失败导致内存与磁盘分叉。
       this.entries = nextEntries;
       return true;
     });
+  }
+
+  /** 有界淘汰：先裁最旧条目的最旧标签，仍不够才删空条目，避免超过上限后永久拒绝后续写入。 */
+  private pruneToBudget(entries: Record<string, BootstrapDisplayEntry>): Record<string, BootstrapDisplayEntry> | null {
+    const fits = (candidate: Record<string, BootstrapDisplayEntry>): boolean =>
+      Buffer.byteLength(JSON.stringify({ version: 1, entries: candidate }), 'utf8') <= BOOTSTRAP_DISPLAY_MAX_BYTES;
+    if (fits(entries)) return entries;
+    const next = Object.fromEntries(
+      Object.entries(entries).map(([key, entry]) => [key, { ...entry, labels: { ...entry.labels } }]),
+    );
+    const oldestFirst = Object.entries(next).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    for (const [key, entry] of oldestFirst) {
+      const labels = Object.entries(entry.labels);
+      while (labels.length > 0) {
+        labels.shift();
+        entry.labels = Object.fromEntries(labels);
+        if (fits(next)) return next;
+      }
+      delete next[key];
+      if (fits(next)) return next;
+    }
+    return null;
   }
 
   clearEngine(engine: string): Promise<void> {

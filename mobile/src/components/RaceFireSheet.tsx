@@ -58,7 +58,6 @@ import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import type {
   EngineInfo,
-  RemoteEngineSettingsCatalog,
   RemoteRaceAdoptStrategy,
   RemoteRaceDefaults,
   RemoteRacePreJudgeMode,
@@ -68,6 +67,8 @@ import type {
 
 import { raceSeedHistory, type MessageWindow } from '../pages/messageWindow';
 import { buildRaceContextRecipe } from '@shared/raceContext';
+import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
+import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { PromptTextInsertButton } from './PromptTextInsertButton';
 
 
@@ -176,7 +177,7 @@ export default function RaceFireSheet({
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
-  const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
+  const { catalog, loading: catalogLoading, error: catalogError } = useEngineSettingsCatalogState(open);
   const [defaultsApplied, setDefaultsApplied] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -294,6 +295,15 @@ export default function RaceFireSheet({
     ]).finally(() => setLoading(false));
   }, [open, sessionId, cloneSource]);
 
+  const visibleRoles = useMemo(() => ROLE_ORDER.filter((role) => role !== 'racerC' || racerC), [racerC]);
+  const degradedEngineIds = useMemo(
+    () => [
+      ...visibleRoles,
+      ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? ['preJudge' as const] : []),
+    ].map((role) => roles[role]?.engine),
+    [roles, visibleRoles, preJudgeMode],
+  );
+
   // race.defaults 异步到达后的补种：面板已打开且尚未应用过真实默认时才回填，
   // 不会覆盖用户随后做的选择。
   useEffect(() => {
@@ -346,7 +356,7 @@ export default function RaceFireSheet({
   ];
   const raceImageLimit = raceImageLimitForEngines(raceReceivers);
   const submit = async (): Promise<void> => {
-    if (sending) return;
+    if (sending || loading || catalogLoading) return;
     let promptText = prompt.trim();
     if (isVoiceBusy()) {
       // 录音中（含收尾冲刷窗口）直接发令：同步结算全部识别文本后组装 payload
@@ -435,8 +445,6 @@ export default function RaceFireSheet({
   /** 本场实际收件人（选手 C / AI 初审按当场配置出现），摘录编辑器据此渲染说明。 */
   const seedRecipients = seedReceiverRoles({ racerC, preJudge: preJudgeMode === 'suggest' || preJudgeMode === 'auto' });
 
-  const visibleRoles = ROLE_ORDER.filter((r) => r !== 'racerC' || racerC);
-
   return (
     <>
       <Sheet
@@ -447,6 +455,13 @@ export default function RaceFireSheet({
         dismissable={!sending && !rolePickerOpen && !strategyOpen}
         cardClassName="h-[100dvh] flex flex-col"
       >
+        <EngineCatalogDegradedNotice
+          catalog={catalog}
+          engineIds={degradedEngineIds}
+          onRetry={refreshEngineSettingsCatalog}
+          loading={catalogLoading}
+          failed={catalogError}
+        />
         <div
           className="flex shrink-0 items-center justify-between px-4 py-3 select-none z-10"
           style={{
@@ -469,7 +484,7 @@ export default function RaceFireSheet({
           </button>
         </div>
           <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-3">
-          {loading ? (
+          {loading || catalogLoading ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center gap-2">
               <div className="hero-in">
                 <BrandHero size={56} />
@@ -790,12 +805,12 @@ export default function RaceFireSheet({
         >
           <button
             type="button"
-              disabled={sending || loading}
+              disabled={sending || loading || catalogLoading}
             onClick={() => void submit()}
             className="flex h-9 w-full items-center justify-center rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-50"
             style={{ background: 'var(--accent)' }}
           >
-            {loading ? t('loading') : sending ? t('raceFireFiring') : t('raceFireSubmit')}
+            {loading || catalogLoading ? t('loading') : sending ? t('raceFireFiring') : t('raceFireSubmit')}
           </button>
         </div>
       </Sheet>

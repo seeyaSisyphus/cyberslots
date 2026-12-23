@@ -50,9 +50,13 @@ describe('mergeHiddenModelsDelta — 逐 slug 增量合并', () => {
     expect(mergeHiddenModelsDelta(undefined, { remove: ['a'] })).toEqual([]);
   });
 
-  it('上限截断（防病态载荷把 settings.json 灌爆）', () => {
+  it('上限截断（防病态载荷把 settings.json 灌爆）且优先保留本次新增', () => {
     const many = Array.from({ length: 30 }, (_, i) => `m${i}`);
     expect(mergeHiddenModelsDelta([], { add: many }, 10)).toHaveLength(10);
+    const full = Array.from({ length: 10 }, (_, i) => `old${i}`);
+    const capped = mergeHiddenModelsDelta(full, { add: ['new/x'] }, 10);
+    expect(capped).toHaveLength(10);
+    expect(capped).toContain('new/x');
   });
 });
 
@@ -96,6 +100,17 @@ describe('hiddenModelsChanged — 副作用触发判定', () => {
  * `{...get(), ...clean}` 展开，残留的 `*Delta` 键会被当成设置项持久化。
  */
 describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
+  it('形状非法（null / 字符串 add / 非字符串元素）抛错且不合并', () => {
+    for (const bad of [null, 'x', [], { add: 'abc' }, { remove: [1] }, { add: [null] }]) {
+      expect(() =>
+        resolveHiddenModelsDeltaPatch(
+          { kimiHiddenModels: ['keep/x'] },
+          { kimiHiddenModelsDelta: bad as never },
+        ),
+      ).toThrow(/Invalid hidden models delta/);
+    }
+  });
+
   it('★ delta 键**必须被剥离**（否则会当设置项写进 settings.json）', () => {
     const out = resolveHiddenModelsDeltaPatch(
       { opencodeHiddenModels: ['keep/me'] },
@@ -147,6 +162,13 @@ describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
       { kimiHiddenModels: ['replace/all'], kimiHiddenModelsDelta: { add: ['new/y'] } },
     );
     expect(withDelta.kimiHiddenModels).toEqual(['keep/x', 'new/y']);
+
+    const legacyWhole = resolveHiddenModelsDeltaPatch(
+      { ompHiddenModels: ['keep/x'] },
+      { ompRpcHiddenModels: ['replace/all'] },
+    );
+    expect('ompRpcHiddenModels' in legacyWhole).toBe(false);
+    expect('ompHiddenModels' in legacyWhole).toBe(false);
   });
 
   it('删空如实落 []（不是 undefined），保证「全部显示」真的生效', () => {

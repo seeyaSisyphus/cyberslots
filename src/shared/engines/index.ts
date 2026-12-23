@@ -10,6 +10,7 @@ import { DSH_MANIFEST } from './dsh.manifest';
 import { KIMI_MANIFEST } from './kimi.manifest';
 
 export {
+  kimiKapCatalogAvailable,
   kimiProviderAuthed,
   kimiProviderAuthKind,
   kimiSnapshotAuthed,

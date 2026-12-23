@@ -484,3 +484,17 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
     ).toEqual({ current: '', available: [] });
   });
 });
+
+
+describe('selectRuntimeView canonical hidden models', () => {
+  it('filters a legacy Antigravity variant using the canonical catalog slug', () => {
+    const view = selectRuntimeView(
+      { models: { current: 'gemini-visible', available: ['gemini-4-argon', 'gemini-visible'] } },
+      makeSelectCtx({
+        meta: baseMeta({ engine: 'antigravity', modelId: 'gemini-visible' }),
+        hiddenSlugs: ['gemini-4-argon-high'],
+      }),
+    );
+    expect(view.models.available).toEqual(['gemini-visible']);
+  });
+});

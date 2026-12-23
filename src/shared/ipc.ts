@@ -329,6 +329,8 @@ export const IPC = {
   piCatalogGet: 'pi:catalog-get',
   /** 按指定 Codex Provider ID 发现可用模型目录（只读发现态，不改动会话状态）。 */
   codexProviderCatalog: 'codex:provider-catalog',
+  /** 读取主进程当前配置版本下已缓存的 Codex Provider 目录（只读，不触发探测）。 */
+  codexProviderCatalogsGet: 'codex:provider-catalogs-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
   antigravityAccountsGet: 'antigravity:accounts-get',
   antigravityAccountRefresh: 'antigravity:account-refresh',
@@ -2387,6 +2389,8 @@ export interface CyberSlotsApi {
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
   /** 按 Codex Provider ID 异步发现可用模型目录（纯发现态，不改动全局配置或会话）。 */
   codexProviderCatalog(providerId: string, opts?: { force?: boolean }): Promise<import('./codexProvider').CodexProviderCatalog>;
+  /** 读取主进程当前配置版本下已缓存的 Codex Provider 目录（不触发新探测）。 */
+  codexProviderCatalogsGet(): Promise<import('./codexProvider').CodexProviderCatalog[]>;
   /** Antigravity ACP 模型目录：不传 slot 返回跨账号池级总集（供跨引擎选型），传数字或 `'active'` 返回对应单槽目录（供对话内模型选择器）。 */
   antigravityCatalogGet(force?: boolean, slot?: number | 'active'): Promise<AntigravityCatalogSnapshot>;
   antigravityAccountsGet(refresh?: boolean, prioritySlot?: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;

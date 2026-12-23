@@ -144,7 +144,8 @@ import { fetchKimiCatalog, engineEffortsFor as resolveEngineEffortsFor, refreshO
 import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 import type { SettingsStore } from '../config/settings';
 import { trustService, UntrustedWorkspaceError } from '../trust/trustService';
-import { resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
+import { codexProviderScopeForSession, resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
+import { readCodexConfigAsync } from '../config/engineConfigs';
 import { notifyWithSession } from '../notify';
 import {
   mapRootToWorktree,
@@ -509,8 +510,16 @@ export class SessionManager implements SessionPort {
   /** kimi KAP 目录（server 级共享缓存，见 `KapServerHost.fetchModelCatalog`）。
    *  目录水合同时取展示名与思考档位；会话优先消费 `models.update.catalog`，
    *  双端设置页经本方法读取同一份 server 目录。`throwOnError=true` 用于管理面失败重试。 */
-  kimiCatalog(force = false, throwOnError = false): Promise<KimiCatalogModel[]> {
-    return fetchKimiCatalog(this.kapHost, force, throwOnError);
+  kimiCatalog(force = false, throwOnError = false, allowStart = true): Promise<KimiCatalogModel[]> {
+    return fetchKimiCatalog(this.kapHost, force, throwOnError, allowStart);
+  }
+
+  kimiCatalogSnapshot(force = false, allowStart = true): Promise<{ models: KimiCatalogModel[]; revision: number }> {
+    return this.kapHost.fetchModelCatalogSnapshot(force, true, allowStart);
+  }
+
+  kimiCatalogRevision(): number {
+    return this.kapHost.catalogRevision;
   }
 
   /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
@@ -725,12 +734,13 @@ export class SessionManager implements SessionPort {
       registry,
       readWorkflowAgentTranscript: readWorkflowSubagentTranscript,
       refreshOmpCatalog,
-      resolveModelContextWindow: (engine, modelId) =>
-        resolveModelContextWindow(engine, modelId, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog }),
-      resolveMaxEngineContextWindow: (engine, hiddenSlugs) =>
+      resolveCodexProviderForSession: async (sessionProviderId) => codexProviderScopeForSession(await readCodexConfigAsync(), sessionProviderId),
+      resolveModelContextWindow: (engine, modelId, codexProviderId) =>
+        resolveModelContextWindow(engine, modelId, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog, codexProviderId }),
+      resolveMaxEngineContextWindow: (engine, hiddenSlugs, codexProviderId) =>
         resolveMaxEngineContextWindow(
           engine,
-          { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog },
+          { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog, codexProviderId },
           hiddenSlugs,
         ),
       supportsRuntimeFork: (engine) =>
@@ -782,7 +792,7 @@ export class SessionManager implements SessionPort {
       messageRevisionStamp: (sessionId) => this.messageRevisionStamp(sessionId),
       getMessages: (sessionId) => this.getMessages(sessionId),
       saveMessages: (sessionId, messages, opts) => this.saveMessages(sessionId, messages, opts),
-      knownContextWindowFor: (engine, modelId, excludeSessionId) => this.knownContextWindowFor(engine, modelId, excludeSessionId),
+      knownContextWindowFor: (engine, modelId, excludeSessionId, codexProviderId) => this.knownContextWindowFor(engine, modelId, excludeSessionId, codexProviderId),
       persistMetas: () => this.persistMetas(),
       persistMetasNow: () => this.persistMetasNow(),
       persistMetasOrThrow: () => this.persistMetasOrThrow(),
@@ -1775,8 +1785,9 @@ export class SessionManager implements SessionPort {
      *  新模型，而 meta.contextWindow 还是旧模型的值 —— 不排除就会把旧窗口当成
      *  新模型的「已学窗口」返回，A3 行条不消失 / 切小窗漏报超窗）。 */
     excludeSessionId?: string,
+    codexProvider?: import('./modelContextWindow').CodexProviderSessionScope,
   ): number | undefined {
-    return this.switchCoordinator.knownContextWindowFor(engine, modelId, excludeSessionId);
+    return this.switchCoordinator.knownContextWindowFor(engine, modelId, excludeSessionId, codexProvider);
   }
 
   /** 目标引擎当前是否具备**可用**的原生交接 codec。 */

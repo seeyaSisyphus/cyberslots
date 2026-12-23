@@ -9,7 +9,7 @@
 import { useMemo } from 'react';
 
 import type { DshPresetChoice } from '@shared/dshPresets';
-import type { ModelOption } from '@shared/engineModelCatalog';
+import { canonicalizeEngineModelId, type ModelOption } from '@shared/engineModelCatalog';
 import {
   resolveEngineTargetDefaults,
   type EngineResolvedTargetFields,
@@ -23,6 +23,7 @@ import { useEngineCatalogs, type EngineCatalogs } from './useEngineCatalogs';
 /** 与 `useEngineCatalogs()` 返回体（含测试局部 mock）兼容的最小目录读取契约。 */
 export interface DesktopCatalogReader {
   modelOptions(engine: EngineId): readonly ModelOption[];
+  rawModelOptions?(engine: EngineId): readonly ModelOption[];
   defaultModel(engine: EngineId): string;
   effortOptions(engine: EngineId, modelId: string): readonly string[];
   defaultEffort?: (engine: EngineId, modelId: string) => string | undefined;
@@ -55,11 +56,13 @@ export function createDesktopTargetResolver(
 ): DesktopTargetResolver {
   return (engine, target, options) => {
     const mOpts = catalogs.modelOptions(engine);
+    const catalogIds = (catalogs.rawModelOptions?.(engine) ?? mOpts).map((model) => model.value);
     const catalogKnown = catalogs.catalogKnown ? catalogs.catalogKnown(engine) : mOpts.length > 0;
     return resolveEngineTargetDefaults({
       target,
       engineDefaults: engineDefaults?.[engine],
       catalogDefaultModelId: catalogs.defaultModel(engine) || mOpts[0]?.value,
+      canonicalizeModelId: (id) => canonicalizeEngineModelId(engine, id, catalogIds),
       effortsForModel: (id) => (id ? catalogs.effortOptions(engine, id) : []),
       catalogDefaultEffortForModel: (id) => (id ? catalogs.defaultEffort?.(engine, id) : undefined),
       dshPresets: options?.dshPresets,

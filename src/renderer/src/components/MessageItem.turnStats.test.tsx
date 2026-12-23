@@ -93,6 +93,51 @@ describe('TurnStats · 桌面端纯输出速率', () => {
   });
 });
 
+describe('TurnStats · Codex 会话 Provider 目录', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      sessions: [{ id: 's-provider', engine: 'codex', modelId: 'custom-model', codexProviderId: 'custom' }],
+      ui: {},
+      codexCatalog: [{ slug: 'custom-model', displayName: 'Global Friendly', efforts: ['low'], defaultEffort: 'low' }],
+      codexDefaultEffort: 'low',
+      codexProviderCatalogs: {
+        custom: {
+          providerId: 'custom',
+          providerLabel: 'Custom',
+          source: 'probe',
+          ready: true,
+          defaultEffort: 'max',
+          models: [{ slug: 'custom-model', displayName: 'Custom Friendly', efforts: ['low', 'max'], defaultEffort: 'max' }],
+        },
+      },
+    } as never);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it('旧回合缺快照时使用会话 Provider 的友好名与默认档，不读全局目录', async () => {
+    await act(async () => {
+      root.render(<MessageItem msg={turnEnd(4_000)} sessionId="s-provider" />);
+    });
+    const infoButton = host.querySelector<HTMLButtonElement>('button[aria-label]');
+    expect(infoButton).not.toBeNull();
+    await act(async () => infoButton?.focus());
+    expect(host.textContent).toContain('Custom Friendly');
+    expect(host.textContent).toContain('Max');
+    expect(host.textContent).not.toContain('Global Friendly');
+  });
+});
+
 describe('TurnStats · 桌面端窄宽自适应从上行 token 换行', () => {
   let host: HTMLDivElement;
   let root: Root;

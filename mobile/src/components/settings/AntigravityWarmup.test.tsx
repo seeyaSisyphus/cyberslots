@@ -358,7 +358,7 @@ describe('AntigravityWarmup (mobile)', () => {
       expect(list).toBeTruthy();
       return [...list!.querySelectorAll('[data-model-option]')].map((node) => node.getAttribute('data-value') ?? '');
     };
-    expect(await optionsFor('claude-sonnet-4-6')).toEqual(['', 'claude-sonnet-4-6', 'claude-opus-4-6']);
+    expect(await optionsFor('Claude Sonnet 4.6')).toEqual(['', 'claude-sonnet-4-6', 'claude-opus-4-6']);
     expect(await optionsFor('Gemini 4 Argon')).toEqual(['', 'gemini-4-argon']);
   });
 

@@ -10,8 +10,7 @@
  * 本文件钉死三件事：
  *  1. 任一段慢/挂只让自己缺席，整包在**预算内**返回且其余段完整；
  *  2. 段不可得 → **不下发该键**（手机端据此区分「确实没有」与「这次没拿到」）；
- *  3. 被放弃的段稍后拿到**可用**目录时作废聚合缓存（自愈）；但**错误值不作废**
- *     （否则 dsh 持续慢失败会让缓存反复作废、每次调用重付预算，比不加更糟）。
+ *  3. 被放弃的段稍后拿到结果时按代次作废旧缓存；错误值与省略段不写 60s 缓存。
  *
  * 用例间必须 `vi.resetModules()`：`engineCatalogCache` 是模块级状态，不重置会让
  * 后一个用例命中前一个留下的新鲜缓存而假绿。
@@ -176,7 +175,7 @@ describe('engine.settingsCatalog — 分段预算 / 载荷契约 / 自愈作废'
     expect('dsh' in second).toBe(true);
   });
 
-  it('错误值不作废：dsh 落地 {models:[],error} 时缓存保持，不产生反复重建', async () => {
+  it('错误值不写缓存：dsh 落地 {models:[],error} 后重新拉取，而不是命中旧缺段', async () => {
     const get = vi.fn(
       () =>
         new Promise((resolve) => {
@@ -191,14 +190,14 @@ describe('engine.settingsCatalog — 分段预算 / 载荷契约 / 自愈作废'
     const c1 = (await first) as Record<string, unknown>;
     expect('dsh' in c1).toBe(false);
 
-    // 错误值落地 → 不作废。
     await vi.advanceTimersByTimeAsync(2_000);
 
     const diag: Ctx = { connId: 'c1', deviceId: 'd1' };
-    await rpc.handle('engine.settingsCatalog', {}, diag);
-    // 命中缓存 = 未因错误值重建（若被作废，这里会再次 get 并重付预算）。
-    expect(diag.diag?.cache).toBe('hit');
-    expect(get).toHaveBeenCalledTimes(1);
+    const second = rpc.handle('engine.settingsCatalog', {}, diag);
+    await vi.advanceTimersByTimeAsync(DSH_CATALOG_BUDGET_MS + 1_000);
+    await second;
+    expect(diag.diag?.cache).toBe('miss');
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it('dsh 带 error 但含 presets → 仍下发该键（保住 preset 静态兜底），models 为空', async () => {
