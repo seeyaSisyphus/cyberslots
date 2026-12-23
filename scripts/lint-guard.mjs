@@ -23,11 +23,13 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const BASELINE_FILE = path.join(ROOT, 'scripts', 'oxlint-baseline.json');
+const OXLINTRC_FILE = path.join(ROOT, '.oxlintrc.json');
 const OXLINT_BIN = path.join(ROOT, 'node_modules', 'oxlint', 'bin', 'oxlint');
 
 /** 扫描面：产品代码 + 测试 + 脚本 + JS 桌面侧车。构建产物由 .oxlintrc.json 的 ignorePatterns 排除。 */
@@ -46,15 +48,19 @@ const TARGETS = ['src', 'mobile/src', 'test', 'scripts', 'resources/computer-sid
  * 两者是互斥的扫描面：若把显式文件追加在全量目标之前，钩子会连带报出全仓存量违规，
  * 于是每一次提交都被拦下 —— 开发者会永久改用 `--no-verify`，门禁反而彻底失效。
  */
-function runOxlint(files = []) {
+function runOxlint(files = [], { cwd = ROOT, typeAware = true, configFile = null } = {}) {
   const targets = files.length ? files : TARGETS;
+  const args = [OXLINT_BIN];
+  if (typeAware) args.push('--type-aware');
+  if (configFile) args.push('-c', configFile);
+  args.push('--format=json', ...targets);
   let stdout;
   try {
-    stdout = execFileSync(
-      process.execPath,
-      [OXLINT_BIN, '--type-aware', '--format=json', ...targets],
-      { cwd: ROOT, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 },
-    );
+    stdout = execFileSync(process.execPath, args, {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024 * 1024,
+    });
   } catch (err) {
     // 退出码 1 = 有违规，stdout 仍是完整 JSON；其它情况才视为执行失败。
     if (err.stdout) stdout = err.stdout;
@@ -72,10 +78,11 @@ function runOxlint(files = []) {
 }
 
 /** 归一化成稳定的违规标识：`相对路径|规则名`（行号不入键 —— 行号会随无关编辑漂移）。 */
-function toViolations(diagnostics) {
+function toViolations(diagnostics, baseDir = ROOT) {
   const seen = new Map();
   for (const d of diagnostics) {
-    const rel = path.relative(ROOT, d.filename).split(path.sep).join('/');
+    const abs = path.isAbsolute(d.filename) ? d.filename : path.resolve(baseDir, d.filename);
+    const rel = path.relative(baseDir, abs).split(path.sep).join('/');
     const rule = String(d.code ?? 'unknown');
     const key = `${rel}|${rule}`;
     if (!seen.has(key)) seen.set(key, { path: rel, rule, count: 0 });
@@ -187,53 +194,133 @@ function cmdCheck() {
   }
 }
 
-/**
- * pre-commit 用：只检查暂存文件。
- *
- * 与全量 check 共用同一份棘轮基线，但按 `路径|规则` 比较**当前计数**：
- * 存量额度内放行（否则碰一下带历史违规的文件就只能 `--no-verify`），
- * 同文件同规则多出或全新违规仍拦截。无暂存文件时直接放行（如纯文档提交）。
- */
-function cmdStaged() {
+function splitNulPaths(raw) {
+  return String(raw ?? '').split('\0').map((s) => s.trim()).filter(Boolean);
+}
+
+/** 找出暂存区与工作树内容不一致（或已在工作树删除）的源码路径，避免脏工作树造成假绿/假红。 */
+function listDivergedFromIndex(root, files) {
+  const diverged = new Set();
+  for (let i = 0; i < files.length; i += 200) {
+    const chunk = files.slice(i, i + 200);
+    const out = execFileSync('git', ['-c', 'diff.relative=false', 'diff', '--name-only', '-z', '--', ...chunk], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    for (const rel of splitNulPaths(out)) diverged.add(rel);
+  }
+  for (const rel of files) {
+    if (!fs.existsSync(path.join(root, rel))) diverged.add(rel);
+  }
+  return diverged;
+}
+
+/** 将暂存区 `:0` blob 物化到临时目录以检查真实将提交的内容。 */
+function lintStagedBlobs(root, files) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-lint-staged-'));
+  try {
+    if (!fs.existsSync(OXLINTRC_FILE)) {
+      throw new Error(`找不到 ${path.relative(ROOT, OXLINTRC_FILE)}（fail-closed）`);
+    }
+    const tmpConfig = path.join(tmpDir, '.oxlintrc.json');
+    fs.copyFileSync(OXLINTRC_FILE, tmpConfig);
+    for (const rel of files) {
+      const blob = execFileSync('git', ['-c', 'diff.relative=false', 'show', `:0:${rel}`], {
+        cwd: root,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      const dst = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, blob);
+    }
+    const diagnostics = runOxlint(files, { cwd: tmpDir, typeAware: false, configFile: tmpConfig });
+    return toViolations(diagnostics, tmpDir);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function runStagedLint({ root = ROOT, baselineCounts = readBaselineCounts(), typeAware = true } = {}) {
   let staged;
   try {
-    staged = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], {
-      cwd: ROOT,
+    staged = execFileSync('git', ['-c', 'diff.relative=false', 'diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z'], {
+      cwd: root,
       encoding: 'utf8',
     });
   } catch (err) {
     throw new Error(`无法读取暂存文件列表：${err.message}`);
   }
-  const files = staged
-    .split('\n')
-    .map((s) => s.trim())
-    .filter((s) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(s))
-    .filter((s) => fs.existsSync(path.join(ROOT, s)));
-
+  const files = splitNulPaths(staged).filter((s) => /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(s));
   if (!files.length) {
+    return { ok: true, files: [], violations: [], added: [], inherited: 0, divergedCount: 0 };
+  }
+
+  let divergedSet;
+  try {
+    divergedSet = listDivergedFromIndex(root, files);
+  } catch (err) {
+    throw new Error(`无法比对暂存区与工作树差异（fail-closed）：${err.message}`);
+  }
+  const syncedFiles = files.filter((f) => !divergedSet.has(f));
+  const divergedFiles = files.filter((f) => divergedSet.has(f));
+
+  const violations = [];
+  if (syncedFiles.length) {
+    try {
+      const diagnostics = runOxlint(syncedFiles, { cwd: root, typeAware });
+      violations.push(...toViolations(diagnostics, root));
+    } catch (err) {
+      throw new Error(`oxlint（staged）执行失败：${err.message}`);
+    }
+  }
+  if (divergedFiles.length) {
+    try {
+      violations.push(...lintStagedBlobs(root, divergedFiles));
+    } catch (err) {
+      throw new Error(`oxlint（staged index :0）执行失败：${err.message}`);
+    }
+  }
+
+  const added = evaluateStaged(violations, baselineCounts);
+  const inherited = violations.reduce((sum, v) => sum + v.count, 0);
+  return {
+    ok: added.length === 0,
+    files,
+    violations,
+    added,
+    inherited,
+    divergedCount: divergedFiles.length,
+  };
+}
+
+/**
+ * pre-commit 用：只检查暂存文件（始终以 index `:0` 内容为准）。
+ *
+ * - 与工作树一致的暂存文件：直接走完整 `oxlint --type-aware`（检查 `no-unused-vars` + `no-floating-promises`）；
+ * - 与工作树不一致（部分暂存或并行会话修改）或已在工作树删除的暂存文件：物化 index `:0` blob 检查
+ *   `no-unused-vars`（避免脏工作树假绿放行或误拦），`no-floating-promises` 由 CI 兜底。
+ */
+function cmdStaged() {
+  const res = runStagedLint();
+  if (!res.files.length) {
     console.log('[lint] staged：无待检查的源码文件，跳过。');
     return;
   }
-
-  let diagnostics;
-  try {
-    diagnostics = runOxlint(files);
-  } catch (err) {
-    throw new Error(`oxlint（staged）执行失败：${err.message}`);
+  if (res.divergedCount > 0) {
+    console.warn(
+      `[lint] staged 提示：${res.divergedCount} 个暂存文件与工作树不同，已按 index :0 快照检查 no-unused-vars；no-floating-promises 将由 CI 兜底。`,
+    );
   }
-  const violations = toViolations(diagnostics);
-  const added = evaluateStaged(violations, readBaselineCounts());
-  if (added.length) {
-    console.error(`[lint] staged 失败：${added.length} 项超出基线额度`);
-    for (const v of added) {
+  if (!res.ok) {
+    console.error(`[lint] staged 失败：${res.added.length} 项超出基线额度`);
+    for (const v of res.added) {
       console.error(`  ✗ ${v.path}  ← ${v.rule}（新增 ${v.addedCount} 处 / 当前 ${v.count} 处）`);
     }
     console.error('  提交被拦下。修掉新增违规后重新提交，或用 `git commit --no-verify` 显式跳过（不推荐）。');
     process.exit(1);
   }
-  const inherited = violations.reduce((sum, v) => sum + v.count, 0);
-  const suffix = inherited ? `（存量 ${inherited} 处在基线内）` : '';
-  console.log(`[lint] staged 通过：${files.length} 个暂存文件，无新增违规${suffix}。`);
+  const suffix = res.inherited ? `（存量 ${res.inherited} 处在基线内）` : '';
+  console.log(`[lint] staged 通过：${res.files.length} 个暂存文件，无新增违规${suffix}。`);
 }
 
 function cmdUpdateBaseline() {
@@ -317,12 +404,69 @@ function cmdSelftest() {
     problems.push(`[selftest] 暂存面未识别全新违规：${JSON.stringify(fresh)}`);
   }
 
+  // 6) 临时 git 仓验证 --staged 以 index :0 为准，不被工作树改写假绿或误拦。
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-lint-selftest-'));
+  try {
+    const emptyCfg = path.join(tmp, 'empty.gitconfig');
+    fs.writeFileSync(emptyCfg, '');
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: emptyCfg,
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const g = (args) =>
+      execFileSync('git', args, { cwd: tmp, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    g(['init', '-b', 'main']);
+    g(['config', 'user.name', 'Selftest']);
+    g(['config', 'user.email', 'selftest@example.com']);
+    g(['config', 'commit.gpgsign', 'false']);
+    g(['config', 'core.hooksPath', path.join(tmp, 'no-hooks')]);
+    fs.copyFileSync(OXLINTRC_FILE, path.join(tmp, '.oxlintrc.json'));
+    const targetRel = 'src/main/dirty.ts';
+    const targetAbs = path.join(tmp, targetRel);
+    fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+
+    // 6a) 暂存区有 unused var、工作树已改干净 → 必须仍拦截（防 73a27d30 类假绿）
+    fs.writeFileSync(targetAbs, 'export function f() { const unusedInIndex = 1; return 2; }\n');
+    g(['add', targetRel]);
+    fs.writeFileSync(targetAbs, 'export function f() { return 2; }\n');
+    const badIndex = runStagedLint({ root: tmp, baselineCounts: new Map(), typeAware: false });
+    if (badIndex.ok || badIndex.divergedCount !== 1 || !badIndex.added.some((v) => v.path === targetRel)) {
+      problems.push(`[selftest] 暂存区含违规但工作树已改干净时未拦截：${JSON.stringify(badIndex)}`);
+    }
+
+    // 6b) 暂存区干净、工作树有 unused var → 必须放行（不误拦并行在途修改）
+    fs.writeFileSync(targetAbs, 'export function f() { return 2; }\n');
+    g(['add', targetRel]);
+    fs.writeFileSync(targetAbs, 'export function f() { const unusedInWorktree = 1; return 2; }\n');
+    const cleanIndex = runStagedLint({ root: tmp, baselineCounts: new Map(), typeAware: false });
+    if (!cleanIndex.ok || cleanIndex.divergedCount !== 1) {
+      problems.push(`[selftest] 暂存区干净但工作树有违规时被误拦：${JSON.stringify(cleanIndex)}`);
+    }
+
+    // 6c) 暂存区与工作树一致且含 unused var → 必须拦截（divergedCount=0）
+    g(['add', targetRel]);
+    const badSynced = runStagedLint({ root: tmp, baselineCounts: new Map(), typeAware: false });
+    if (badSynced.ok || badSynced.divergedCount !== 0) {
+      problems.push(`[selftest] 同步暂存违规未被拦截：${JSON.stringify(badSynced)}`);
+    }
+
+    // 6d) 暂存区含 unused var 且工作树已删除该文件 → 必须仍拦截
+    fs.rmSync(targetAbs);
+    const badDeleted = runStagedLint({ root: tmp, baselineCounts: new Map(), typeAware: false });
+    if (badDeleted.ok || badDeleted.divergedCount !== 1 || !badDeleted.added.some((v) => v.path === targetRel)) {
+      problems.push(`[selftest] 暂存违规后删除工作树文件时未拦截：${JSON.stringify(badDeleted)}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
   if (problems.length) {
     console.error('[lint] selftest 失败：');
     for (const p of problems) console.error('  ✗ ' + p);
     process.exit(1);
   }
-  console.log('[lint] selftest 通过：去重键、计数、棘轮新增/消解与暂存面计数判定均符合预期。');
+  console.log('[lint] selftest 通过：去重键、计数、棘轮新增/消解、暂存面计数与 index :0 快照隔离判定均符合预期。');
 }
 
 // -------------------------------------------------------------------- main
