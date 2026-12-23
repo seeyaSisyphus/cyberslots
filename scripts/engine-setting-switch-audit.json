@@ -1,0 +1,58 @@
+{
+  "note": "运行期设置切换（model / effort / permission）非热切项的结构化降级原因与特性开关观测表（由 scripts/engine-scenario-coverage.mjs 读取并与 src/shared/engines/*.manifest.ts 及 src/shared/settingSwitchEffect.ts 做 AST 反垃圾对账）。只登记非热切项；引擎升格为热切（model/effort='hot'、permission='live'|'live-pending'）后必须移除过期条目，否则 --check 报红。",
+  "causes": [
+    "protocol-absent",
+    "experimental-disabled",
+    "client-not-connected",
+    "policy-conservative",
+    "not-applicable"
+  ],
+  "platformDefaults": {
+    "effort": {
+      "cause": "policy-conservative",
+      "reason": "编排层当前将思考深度切换统一约定为平台级 next-turn 不变量（EFFORT_SWITCH_EFFECT='next-turn'），执行中零线缆写帧、下条 prompt 与自动重试起生效；大版本复查须核对上游是否已稳定开放回合内热切通道。"
+    }
+  },
+  "entries": {
+    "codex": {
+      "model": {
+        "cause": "experimental-disabled",
+        "reason": "Codex app-server 已有回合内步级切换 RPC turn/settings/update（写入 next_step_settings），但标注 #[experimental] 且受默认关闭的 step_model_switching 特性门控；默认配置下仅 thread/settings/update 服务下一回合。",
+        "featureFlag": {
+          "key": "step_model_switching",
+          "cliCommand": "codex features list",
+          "expectedStage": "under-development",
+          "expectedEnabled": false,
+          "experimentalRpc": "turn/settings/update"
+        }
+      },
+      "effort": {
+        "cause": "experimental-disabled",
+        "reason": "Codex 常规 effort 随 turn/start 下发；回合内步级设置变更通道 turn/settings/update 受默认关闭的 step_model_switching 门控，且客户端编排层保持平台级 next-turn 约定。",
+        "featureFlag": {
+          "key": "step_model_switching",
+          "cliCommand": "codex features list",
+          "expectedStage": "under-development",
+          "expectedEnabled": false,
+          "experimentalRpc": "turn/settings/update"
+        }
+      },
+      "permission": {
+        "cause": "protocol-absent",
+        "reason": "Codex 审批策略随 turn/start 固定，thread/settings/update 仅服务后续回合；上游无默认启用的在途权限热切 RPC。"
+      }
+    },
+    "omp": {
+      "permission": {
+        "cause": "protocol-absent",
+        "reason": "OMP 权限档位由进程启动参数决定（除宿主侧 YOLO 自动放行外），常规切换须等当前回合结束后重启进程固化。"
+      }
+    },
+    "pi": {
+      "permission": {
+        "cause": "not-applicable",
+        "reason": "Pi 核心协议无权限审批面（setMode 对 auto/yolo 显式拒绝），不存在权限档运行期热切通道。"
+      }
+    }
+  }
+}

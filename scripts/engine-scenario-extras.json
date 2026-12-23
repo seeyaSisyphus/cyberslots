@@ -47,38 +47,46 @@
       "question-background",
       "steer-during-tool",
       "steer-with-background",
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "codex": [
       "steer-during-tool",
       "steer-with-background",
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "claude": [
       "steer-during-tool",
       "steer-with-background",
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "opencode": [
       "steer-during-tool",
       "steer-with-background",
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "omp": [
       "steer-during-tool",
       "steer-with-background",
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "dsh": [
       "steer-during-tool",
       "steer-with-background",
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "antigravity": [
-      "subagent-stats"
+      "subagent-stats",
+      "model-hot-switch"
     ],
     "pi": [
-      "steer-during-tool"
+      "steer-during-tool",
+      "model-hot-switch"
     ]
   }
 }

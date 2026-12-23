@@ -149,6 +149,9 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     forked: undefined,
     freeTextNotes: [],
     choiceQuestionCards: 0,
+    lastObservedModelId: undefined,
+    modelUpdates: [],
+    modelSwitchProbe: undefined,
     answerTiming,
   };
   const answered = new Set();
@@ -507,6 +510,13 @@ export function createScenarioObserver(scenario, engine, options = {}) {
         if (event.planMode === true) report.planModeAcks += 1;
         break;
       }
+      case 'models.update': {
+        if (typeof event.current === 'string' && event.current.trim() !== '') {
+          report.lastObservedModelId = event.current.trim();
+          if (report.modelUpdates.length < 32) report.modelUpdates.push(event.current.trim());
+        }
+        break;
+      }
       case 'text.delta':
         if (event.text.trim().length > 0) report.planOutput = true;
         markActivity();
@@ -618,6 +628,7 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       report.steerTurnOrderProblems.length = 0;
       report.steerToolSeen = false;
       report.steerBackgroundSeen = false;
+      report.modelSwitchProbe = undefined;
       report.lastStatus = undefined;
       openTurnIds.clear();
       endedTurnIdsForOrder.clear();
@@ -937,6 +948,28 @@ export async function runScenario(adapter, args, observer, options = {}) {
     typeof args.settleAfterTurnSec === 'number' ? args.settleAfterTurnSec * 1000 : undefined;
   const settleMs = cliSettleMs ?? options.settleMs ?? TRAILING_SETTLE_MS;
   const activityTimeoutMs = options.activityTimeoutMs ?? SCENARIO_ACTIVITY_TIMEOUT_MS;
+  if (args.scenario === 'model-hot-switch') {
+    if (typeof adapter.setModel !== 'function') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'model-hot-switch: 该适配器没有 setModel 通道',
+      );
+    }
+    const preTargetModelId = typeof args.switchModelId === 'string' ? args.switchModelId.trim() : '';
+    if (!preTargetModelId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        'model-hot-switch: 必须显式传入 --switch-model-id <目标模型>（且不同于初始模型）',
+      );
+    }
+    const preInitialModelId = typeof args.modelId === 'string' ? args.modelId.trim() : '';
+    if (preInitialModelId && preInitialModelId === preTargetModelId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        `model-hot-switch: --switch-model-id (${preTargetModelId}) 与初始模型相同，无法区分热切是否生效`,
+      );
+    }
+  }
   observer.beginPrompt();
   let skillDir;
   let promptCall;
@@ -1071,6 +1104,99 @@ export async function runScenario(adapter, args, observer, options = {}) {
         await observer.waitForEndTurns(2, Math.min(activityTimeoutMs, 180_000));
       }
     }
+  }
+  if (args.scenario === 'model-hot-switch') {
+    const first = await Promise.race([
+      observer.waitForToolInProgress(Math.min(activityTimeoutMs, 120_000)).then((seen) => (seen ? 'tool' : 'timeout')),
+      settled.then(() => 'settled'),
+    ]);
+    if (first === 'settled') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'model-hot-switch: 回合在前台工具开卡前就结束了，无法构造回合内热切窗口',
+      );
+    }
+    if (first !== 'tool') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'model-hot-switch: 未等到前台工具开卡，无法证明 setModel 发生在多步回合进行中',
+      );
+    }
+    if (typeof adapter.setModel !== 'function') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'model-hot-switch: 该适配器没有 setModel 通道',
+      );
+    }
+    const observedInitialModelId =
+      typeof observer.report.lastObservedModelId === 'string' && observer.report.lastObservedModelId.trim() !== ''
+        ? observer.report.lastObservedModelId.trim()
+        : undefined;
+    const requestedInitialModelId =
+      typeof args.modelId === 'string' && args.modelId.trim() !== '' ? args.modelId.trim() : undefined;
+    const initialModelId = requestedInitialModelId ?? observedInitialModelId;
+    const targetModelId = typeof args.switchModelId === 'string' ? args.switchModelId.trim() : '';
+    if (!targetModelId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        'model-hot-switch: 必须显式传入 --switch-model-id <目标模型>（且不同于初始模型）',
+      );
+    }
+    if (initialModelId && targetModelId === initialModelId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        `model-hot-switch: --switch-model-id (${targetModelId}) 与初始模型相同，无法区分热切是否生效`,
+      );
+    }
+    if (
+      observedInitialModelId &&
+      normalizeModelForCompare(observedInitialModelId) === normalizeModelForCompare(targetModelId)
+    ) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        `model-hot-switch: 实测初始模型 (${observedInitialModelId}) 与 --switch-model-id (${targetModelId}) 相同（引擎可能未应用 --model-id），无法区分热切是否生效`,
+      );
+    }
+    const getFrameCount = options.getFrameCount ?? args._getFrameCount;
+    const switchAtFrame = typeof getFrameCount === 'function' ? Number(getFrameCount()) : undefined;
+    const setModelTimeoutMs = Math.min(activityTimeoutMs, 30_000);
+    let setModelSettled = true;
+    let setModelError;
+    let setModelReturnedEffect;
+    let setModelTimer;
+    try {
+      const result = await Promise.race([
+        Promise.resolve(adapter.setModel(targetModelId)),
+        new Promise((_, reject) => {
+          setModelTimer = setTimeout(() => {
+            reject(Object.assign(new Error('setModel timeout'), { code: 'SET_MODEL_TIMEOUT' }));
+          }, setModelTimeoutMs);
+        }),
+      ]);
+      if (typeof result === 'string' && result.trim() !== '') {
+        setModelReturnedEffect = result.trim();
+      }
+    } catch (err) {
+      setModelSettled = false;
+      setModelError = errorDigest({
+        source: 'adapter.setModel',
+        code: typeof err?.code === 'string' ? err.code : 'SET_MODEL_FAILED',
+      });
+    } finally {
+      clearTimeout(setModelTimer);
+    }
+    const switchDoneAtFrame = typeof getFrameCount === 'function' ? Number(getFrameCount()) : undefined;
+    observer.report.modelSwitchProbe = {
+      ...(initialModelId ? { initialModelId } : {}),
+      ...(observedInitialModelId ? { observedInitialModelId } : {}),
+      targetModelId,
+      invokedDuringTool: true,
+      setModelSettled,
+      ...(setModelReturnedEffect ? { setModelReturnedEffect } : {}),
+      ...(setModelError ? { setModelError } : {}),
+      ...(Number.isFinite(switchAtFrame) ? { switchAtFrame } : {}),
+      ...(Number.isFinite(switchDoneAtFrame) ? { switchDoneAtFrame } : {}),
+    };
   }
   if (args.scenario === 'cancel') {
     const first = await Promise.race([
@@ -1501,6 +1627,22 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     }
     if ((report.endTurn ?? 0) < 1) {
       failed(`capability-probe: 探针回合未成功收尾（endTurn=${report.endTurn}）`);
+    }
+    return;
+  }
+  if (scenario === 'model-hot-switch') {
+    const probe = report.modelSwitchProbe;
+    if (!probe || probe.invokedDuringTool !== true) {
+      failed('model-hot-switch: 未在前台工具运行期间触发 adapter.setModel（回合内切换窗口缺失）');
+    }
+    if (typeof probe.targetModelId !== 'string' || probe.targetModelId.trim() === '') {
+      failed('model-hot-switch: 缺少目标模型标识 targetModelId');
+    }
+    if (probe.initialModelId && probe.targetModelId === probe.initialModelId) {
+      failed('model-hot-switch: 目标模型与初始模型相同，无法证明切模生效');
+    }
+    if (report.endTurn < 1) {
+      failed(`model-hot-switch: 回合未正常收尾（endTurn=${report.endTurn}, last=${String(report.lastStop)}）`);
     }
     return;
   }
@@ -1963,3 +2105,359 @@ export async function prepareScenario(adapter, args, observer) {
 
 /** 探针里「档位随 prompt 下发、无 setThinkingLevel facet」的引擎（与能力面 thinkingTier 声明同源）。 */
 const CAPABILITY_PROBE_THINKING_ENGINES = new Set(['omp', 'antigravity', 'dsh']);
+
+function normalizeModelForCompare(modelId) {
+  return String(modelId ?? '')
+    .trim()
+    .replace(/\[\d+[km]\]$/i, '')
+    .toLowerCase();
+}
+
+function stripLeadingProvider(normalizedModel) {
+  const idx = normalizedModel.indexOf('/');
+  return idx >= 0 ? normalizedModel.slice(idx + 1) : normalizedModel;
+}
+
+/**
+ * 严格比对入站步骤模型观测项 `{ model, hasProvider }` 与期望模型 ID：
+ *   · 去尾上下文窗口后缀（如 Claude result.modelUsage 的 `[1M]` / `[200k]`）后大小写不敏感精确匹配；
+ *   · 若观测项不带 provider（如 OpenCode `providerID` 脱敏成 `<text:length=N>` 仅留 `model.id`，
+ *     包括自带 `/` 的 `anthropic/claude-sonnet-4`，或 Kimi `set.debug.model`），仅允许剥离期望值首段
+ *     `<provider>/` 后精确比对，并标明 `exact: false`（供调用方做跨 provider 同裸名歧义拦截）；
+ *   · 若观测项带显式 provider 且期望值无 provider，允许剥离观测值首段 `<provider>/` 后精确比对；
+ *   · 两侧都带显式 provider 时要求全串精确一致（防止 `openai/foo` 与 `anthropic/foo` 跨 provider 误判）。
+ */
+function matchModelEntry(entry, expected) {
+  const obs = normalizeModelForCompare(entry?.model);
+  const exp = normalizeModelForCompare(expected);
+  if (!obs || !exp) return { matched: false, exact: false };
+  if (obs === exp) return { matched: true, exact: true };
+  const obsHasProvider = entry?.hasProvider === true;
+  const expHasSlash = exp.includes('/');
+  if (!obsHasProvider && expHasSlash) {
+    if (stripLeadingProvider(exp) === obs) return { matched: true, exact: false };
+  } else if (obsHasProvider) {
+    if (stripLeadingProvider(obs) === exp) return { matched: true, exact: false };
+  }
+  return { matched: false, exact: false };
+}
+
+/** 识别出站模型切换请求，并区分在途热切（`mid-turn`）与仅作用于下一回合（`next-turn`）通道。 */
+function detectOutboundModelSwitch(frame) {
+  if (!frame || frame.direction !== 'out') return undefined;
+  const p = frame.payload;
+  if (!p || typeof p !== 'object') return undefined;
+  const requestId = typeof p.id === 'string' || typeof p.id === 'number' ? p.id : undefined;
+  // Claude control_request{ subtype: 'set_model' }
+  if (p.type === 'control_request' && p.request?.subtype === 'set_model') {
+    return { label: 'proc:control_request:set_model', scope: 'mid-turn', requestId: p.request_id ?? requestId };
+  }
+  // OMP / Pi RPC set_model
+  if (p.type === 'set_model') {
+    return { label: `${frame.channel ?? 'rpc'}:set_model`, scope: 'mid-turn', requestId };
+  }
+  // Codex JSON-RPC：turn/settings/update 为在途热切通道；thread/settings/update 仅服务后续回合
+  if (p.method === 'turn/settings/update' && p.params?.model !== undefined) {
+    return { label: 'proc:turn/settings/update', scope: 'mid-turn', requestId };
+  }
+  if (p.method === 'thread/settings/update' && p.params?.model !== undefined) {
+    return { label: 'proc:thread/settings/update', scope: 'next-turn', requestId };
+  }
+  // Antigravity ACP
+  if (p.method === 'session/set_model') {
+    return { label: 'proc:session/set_model', scope: 'mid-turn', requestId };
+  }
+  if (p.method === 'session/set_config_option' && p.params?.configId === 'model') {
+    return { label: 'proc:session/set_config_option(model)', scope: 'mid-turn', requestId };
+  }
+  // HTTP endpoints: OpenCode / DSH / Kimi
+  if (frame.channel === 'http' && typeof p.url === 'string') {
+    const method = String(p.method ?? 'POST').toUpperCase();
+    if (method === 'POST' && /\/api\/session\/[^/?#]+\/model(?:[/?#]|$)/.test(p.url)) {
+      return { label: 'http:POST:/api/session/:id/model', scope: 'mid-turn', requestId };
+    }
+    if (/\/api\/session\/selectModel(?:[/?#]|$)/.test(p.url)) {
+      return { label: 'http:session/selectModel', scope: 'mid-turn', requestId };
+    }
+    if (/\/profile(?:[/?#]|$)/.test(p.url) && (p.body?.agent_config?.model !== undefined || p.body?.model !== undefined)) {
+      return { label: 'http:profile:model', scope: 'mid-turn', requestId };
+    }
+  }
+  return undefined;
+}
+
+/** 核查带 JSON-RPC `id` 的在途切模请求是否收到服务端显式拒绝或非 `applied` 回执。 */
+function findMidTurnRpcRejection(list, startIndex, req) {
+  if (req.requestId === undefined) return undefined;
+  for (let j = startIndex + 1; j < list.length; j += 1) {
+    const f = list[j];
+    if (!f || f.direction !== 'in') continue;
+    const p = f.payload;
+    if (!p || typeof p !== 'object') continue;
+    const respId = p.id ?? p.response?.request_id;
+    if (respId !== req.requestId) continue;
+    if (p.error !== undefined && p.error !== null) {
+      return { label: req.label, reason: 'rpc-error' };
+    }
+    if (p.type === 'control_response' && p.response?.subtype === 'error') {
+      return { label: req.label, reason: 'control-error' };
+    }
+    if (p.type === 'response' && p.success === false) {
+      return { label: req.label, reason: 'rpc-failed' };
+    }
+    if (req.label === 'proc:turn/settings/update') {
+      const status = p.result?.status;
+      if (typeof status === 'string' && status !== 'applied') {
+        return { label: req.label, reason: status };
+      }
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function extractInboundStepModelEntries(frame, options = {}) {
+  if (!frame || frame.direction !== 'in') return [];
+  const p = frame.payload;
+  if (!p || typeof p !== 'object') return [];
+  const skipTrailingToolStep = options.skipTrailingToolStep === true;
+  const entries = [];
+  const pushBare = (val) => {
+    if (typeof val === 'string' && val.trim() !== '' && !val.startsWith('<')) {
+      entries.push({ model: val.trim(), hasProvider: false });
+    }
+  };
+  const pushProviderModel = (provider, model) => {
+    if (typeof model !== 'string' || model.trim() === '' || model.startsWith('<')) return;
+    const cleanModel = model.trim();
+    const cleanProvider =
+      typeof provider === 'string' && provider.trim() !== '' && !provider.startsWith('<')
+        ? provider.trim()
+        : undefined;
+    if (cleanProvider && !cleanModel.startsWith(`${cleanProvider}/`)) {
+      entries.push({ model: `${cleanProvider}/${cleanModel}`, hasProvider: true });
+    } else if (cleanProvider) {
+      entries.push({ model: cleanModel, hasProvider: true });
+    } else {
+      entries.push({ model: cleanModel, hasProvider: false });
+    }
+  };
+  // Claude stream_event(message_start) / assistant / result.modelUsage
+  if (p.type === 'stream_event' && p.event?.type === 'message_start') {
+    pushBare(p.event?.message?.model);
+  }
+  if (p.type === 'assistant') {
+    if (!(skipTrailingToolStep && p.message?.stop_reason === 'tool_use')) {
+      pushBare(p.message?.model);
+    }
+  }
+  if (p.type === 'result') {
+    for (const bag of [p.model_usage_since_last_result, p.modelUsage]) {
+      if (bag && typeof bag === 'object') {
+        for (const k of Object.keys(bag)) pushBare(k);
+      }
+    }
+  }
+  // OMP / Pi assistant message_start / message_end / turn_end
+  // 注意：Step 1 的 turn_end(stopReason=toolUse) 会在工具结束后（switchDoneAtFrame 之后）到达，须在切后窗跳过。
+  if ((p.type === 'message_start' || p.type === 'message_end' || p.type === 'turn_end') && p.message?.role === 'assistant') {
+    const isTrailingToolEnd =
+      skipTrailingToolStep &&
+      (p.type === 'message_end' || p.type === 'turn_end') &&
+      (p.message?.stopReason === 'toolUse' || p.message?.stopReason === 'tool_use');
+    if (!isTrailingToolEnd) {
+      pushProviderModel(p.message?.provider, p.message?.model);
+    }
+  }
+  // OpenCode session.step.started / session.step.ended
+  if (p.type === 'session.step.started' || p.type === 'session.step.ended') {
+    const m = p.data?.model;
+    if (typeof m === 'string') pushBare(m);
+    else if (m && typeof m === 'object') pushProviderModel(m.providerID ?? m.provider, m.id ?? m.modelID ?? m.model);
+  }
+  // Kimi KAP item.updated(set.debug)：
+  //   · set.debug.provider 为底层 SDK 协议族（如 "openai"），并非 KAP 配置 provider slug（如 "deepseek"），
+  //     只取裸 model，避免误拼 "openai/<model>" 导致与 "deepseek/<model>" 恒失配；
+  //   · finish_reason="tool_use" 为 Step 1 滞后落盘帧，在切后窗跳过。
+  if (p.type === 'item.updated' && p.set?.debug && typeof p.set.debug === 'object') {
+    if (!(skipTrailingToolStep && p.set.debug.finish_reason === 'tool_use')) {
+      pushBare(p.set.debug.model);
+    }
+  }
+  if (p.type === 'turn.updated' || p.type === 'turn.ended') {
+    pushBare(p.model ?? p.step?.model ?? p.turn?.model);
+  }
+  // Codex turn/started, turn/completed, item/started, item/completed（排除子代理项避免把子代理模型当主步模型）
+  if (p.method === 'turn/started' || p.method === 'turn/completed') {
+    pushBare(p.params?.turn?.model);
+  }
+  if (p.method === 'item/started' || p.method === 'item/completed') {
+    const itemType = p.params?.item?.type;
+    if (itemType !== 'collabAgentToolCall' && itemType !== 'subAgentActivity') {
+      pushBare(p.params?.item?.model);
+    }
+  }
+  // DSH follow 事件：assistant/message（每步权威 source）、request/header（data.header.config）、request/context
+  const dshEvent = p.value?.type === 'event' ? p.value.event : undefined;
+  if (dshEvent?.type === 'assistant/message') {
+    const src = dshEvent.data?.message?.source;
+    if (src && typeof src === 'object') {
+      pushProviderModel(src.provider, src.model);
+    }
+  }
+  if (dshEvent?.type === 'request/header') {
+    const cfg = dshEvent.data?.header?.config ?? dshEvent.data?.header ?? dshEvent.data;
+    pushProviderModel(cfg?.provider, cfg?.model);
+  }
+  if (dshEvent?.type === 'request/context') {
+    pushProviderModel(dshEvent.data?.provider, dshEvent.data?.model);
+  }
+  // Antigravity session/update (if model reported on update)
+  if (p.method === 'session/update') {
+    pushBare(p.params?.update?.model);
+  }
+  return entries;
+}
+
+/**
+ * 纯 wire 级分析器：根据 `model-hot-switch` 探针录得的脱敏帧判定回合内切模是否真实生效。
+ *   · switch-failed        —— `adapter.setModel` 抛错/超时/被拒；
+ *   · hot-observed         —— 切换窗之后的入站模型执行步骤确已无歧义落到 `targetModelId`（且切前并非已在目标模型上）；
+ *   · next-turn-only       —— 适配器自报 `next-turn`、切换窗内未发出被接受的在途切模 RPC（含仅发 `thread/settings/update`
+ *                             或 `turn/settings/update` 返回错误/`targetUnavailable`），或切后新步骤仍跑 `initialModelId`；
+ *   · rpc-sent-unconfirmed —— 切换窗内已发出在途切模 RPC 且未被拒，但协议入站步骤帧未带模型标识，或因脱敏缺 provider
+ *                             无法区分同裸名跨 provider 切换（需人工/旁路复核）。
+ *
+ * 严格按 `switchAtFrame` / `switchDoneAtFrame` 切片：绝不把会话启动期（`i < switchAtFrame`）的
+ * 初始绑定帧误当成回合内热切 RPC，也跳过 Step 1 滞后的 `toolUse`/`tool_use` 结束帧。
+ */
+export function analyzeModelHotSwitchWire(frames, options = {}) {
+  const list = Array.isArray(frames) ? frames : [];
+  const initialModelId = options.initialModelId;
+  const targetModelId = options.targetModelId;
+  const setModelSettled = options.setModelSettled !== false;
+  const setModelReturnedEffect =
+    typeof options.setModelReturnedEffect === 'string' && options.setModelReturnedEffect.trim() !== ''
+      ? options.setModelReturnedEffect.trim()
+      : undefined;
+  const explicitSwitchAt =
+    typeof options.switchAtFrame === 'number' && Number.isFinite(options.switchAtFrame) && options.switchAtFrame >= 0
+      ? Math.floor(options.switchAtFrame)
+      : undefined;
+  const explicitSwitchDone =
+    typeof options.switchDoneAtFrame === 'number' &&
+    Number.isFinite(options.switchDoneAtFrame) &&
+    options.switchDoneAtFrame >= 0
+      ? Math.floor(options.switchDoneAtFrame)
+      : undefined;
+  const outboundScanStart = explicitSwitchAt ?? 0;
+
+  // 切前观测模型（用于排查引擎忽略 --model-id 导致 Step 1 本就跑在 targetModelId 上的假绿）
+  const preSwitchEntries = [];
+  const preSwitchStepModels = [];
+  for (let i = 0; i < Math.min(outboundScanStart, list.length); i += 1) {
+    for (const entry of extractInboundStepModelEntries(list[i], { skipTrailingToolStep: false })) {
+      preSwitchEntries.push(entry);
+      if (!preSwitchStepModels.includes(entry.model)) preSwitchStepModels.push(entry.model);
+    }
+  }
+
+  const outboundSwitchLabels = [];
+  const nextTurnOutboundLabels = [];
+  const rejectedMidTurnRpcs = [];
+  const acceptedMidTurnLabels = [];
+  let firstMidTurnOutboundIdx;
+  let firstAnyOutboundIdx;
+  for (let i = outboundScanStart; i < list.length; i += 1) {
+    const req = detectOutboundModelSwitch(list[i]);
+    if (!req) continue;
+    if (firstAnyOutboundIdx === undefined) firstAnyOutboundIdx = i;
+    if (req.scope === 'next-turn') {
+      if (!nextTurnOutboundLabels.includes(req.label)) nextTurnOutboundLabels.push(req.label);
+      continue;
+    }
+    if (firstMidTurnOutboundIdx === undefined) firstMidTurnOutboundIdx = i;
+    if (!outboundSwitchLabels.includes(req.label)) outboundSwitchLabels.push(req.label);
+    const rejection = findMidTurnRpcRejection(list, i, req);
+    if (rejection) {
+      rejectedMidTurnRpcs.push(rejection);
+    } else if (!acceptedMidTurnLabels.includes(req.label)) {
+      acceptedMidTurnLabels.push(req.label);
+    }
+  }
+
+  const firstOutboundIdx = firstMidTurnOutboundIdx ?? firstAnyOutboundIdx;
+  const switchStartIdx =
+    explicitSwitchDone !== undefined
+      ? Math.max(explicitSwitchDone, firstOutboundIdx !== undefined ? firstOutboundIdx + 1 : explicitSwitchDone)
+      : firstOutboundIdx !== undefined
+        ? firstOutboundIdx + 1
+        : outboundScanStart;
+
+  const postSwitchEntries = [];
+  const postSwitchStepModels = [];
+  for (let i = switchStartIdx; i < list.length; i += 1) {
+    for (const entry of extractInboundStepModelEntries(list[i], { skipTrailingToolStep: true })) {
+      postSwitchEntries.push(entry);
+      if (!postSwitchStepModels.includes(entry.model)) postSwitchStepModels.push(entry.model);
+    }
+  }
+
+  let targetObservedInStep = false;
+  let initialObservedAfterSwitch = false;
+  let ambiguousProviderSwitch = false;
+  for (const entry of postSwitchEntries) {
+    const tMatch = targetModelId ? matchModelEntry(entry, targetModelId) : { matched: false, exact: false };
+    const iMatch = initialModelId ? matchModelEntry(entry, initialModelId) : { matched: false, exact: false };
+    if (tMatch.matched && iMatch.matched && !tMatch.exact) {
+      // 观测帧缺 provider（如 OpenCode providerID 被脱敏），且首尾模型同裸名不同 provider：无法凭此帧证真
+      ambiguousProviderSwitch = true;
+      continue;
+    }
+    if (tMatch.matched) targetObservedInStep = true;
+    if (iMatch.matched) initialObservedAfterSwitch = true;
+  }
+
+  const initialAlreadyTarget =
+    Boolean(targetModelId) &&
+    preSwitchEntries.some((entry) => {
+      const tMatch = matchModelEntry(entry, targetModelId);
+      if (!tMatch.matched) return false;
+      if (initialModelId) {
+        const iMatch = matchModelEntry(entry, initialModelId);
+        if (iMatch.matched && !tMatch.exact) return false;
+      }
+      return true;
+    });
+
+  let verdict;
+  if (!setModelSettled) {
+    verdict = 'switch-failed';
+  } else if (initialAlreadyTarget) {
+    verdict = 'rpc-sent-unconfirmed';
+  } else if (targetObservedInStep) {
+    verdict = 'hot-observed';
+  } else if (setModelReturnedEffect === 'next-turn') {
+    verdict = 'next-turn-only';
+  } else if (acceptedMidTurnLabels.length === 0) {
+    verdict = 'next-turn-only';
+  } else if (initialObservedAfterSwitch) {
+    verdict = 'next-turn-only';
+  } else {
+    verdict = 'rpc-sent-unconfirmed';
+  }
+
+  return {
+    verdict,
+    outboundSwitchCount: outboundSwitchLabels.length,
+    outboundSwitchLabels,
+    ...(nextTurnOutboundLabels.length > 0 ? { nextTurnOutboundLabels } : {}),
+    ...(rejectedMidTurnRpcs.length > 0 ? { rejectedMidTurnRpcs } : {}),
+    ...(preSwitchStepModels.length > 0 ? { preSwitchStepModels } : {}),
+    postSwitchStepModels,
+    targetObservedInStep,
+    initialObservedAfterSwitch,
+    ...(ambiguousProviderSwitch ? { ambiguousProviderSwitch: true } : {}),
+    ...(initialAlreadyTarget ? { initialAlreadyTarget: true } : {}),
+  };
+}

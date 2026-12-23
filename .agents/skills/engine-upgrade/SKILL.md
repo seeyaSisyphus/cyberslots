@@ -52,17 +52,17 @@ npm run engine:doctor -- --status --engine <id>
 
 ### S1 只读侦察、未支持能力复查与分流定级（默认 `[Class-A]` 执行；探针与定级按 `[Class-B]` / `[Class-C]`）
 
-1. **`[Class-A]` 状态与协议因果**：执行 `npm run engine:doctor -- --status --engine <id>` 核对当前认证版本、缺口场景与下一步命令；对声明了上游生成协议产物的引擎（`kimi` / `omp` / `codex`）跑只读对比（含生命周期字段与 `$ref` 变化检测）：
+1. **`[Class-A]` 状态与协议因果**：执行 `npm run engine:doctor -- --status --engine <id>` 核对当前认证版本、缺口场景与下一步命令；对声明了上游生成协议产物的引擎（`kimi` / `omp` / `codex`）跑只读对比（含生命周期字段、`$ref` 变化，以及 `codex` 的 Rust `#[experimental("...")]` 实验性协议面与 `FeatureSpec` 特性开关阶段/默认值变更检测）：
    ```bash
    npm run engine:protocol:diff -- --engine <id> --from <old> --to <new>
    ```
 2. **`S1b` 未支持/降级能力复查（`S1b-Delta` + `S1b-Reality`：`[Class-A]` 盘点 → `[Class-B]` 探针 → `[Class-C]` 裁决）**：
-   - **触发口径**：① **必须复查（`required`）**：主版本跃迁（`major` 变化）、`0.x` 次版本跃迁，或 `protocol:diff` / `censusDiff` / `sideChannelDiff` / 能力证据出现新增协议或旁路信号；② **按需提示（`recommended`）**：普通 `minor` 版本跃迁。
-   - **`S1b-Delta`（版本增量复查）**：按 `oldTag..newTag` 源码 diff / 官方 Changelog / `protocol:diff` / `sideChannelDiff` 核对本次新解锁的能力。
-   - **`S1b-Reality`（存量真值抽查，离线零 token）**：每次升级可执行下列两命令，直查真机 `wire.jsonl`（默认合并 `subagent` + `subagent-stats`，可 `--scenario` 定向）、旁路信道与延迟未接子键（`client-not-connected`）；**严禁以 `oldTag..newTag` 无改动反推「上游协议不支持」**：
+   - **触发口径**：① **必须复查（`required`）**：主版本跃迁（`major` 变化）、`0.x` 次版本跃迁，或 `protocol:diff` / `censusDiff` / `sideChannelDiff` / 能力证据 / 实验性协议面 / 特性开关漂移 / 未归因非热切设置轴（`unclassified`）出现信号；② **按需提示（`recommended`）**：普通 `minor` 版本跃迁（建议同步检查 `actionable` 运行期设置切换与特性开关）。
+   - **`S1b-Delta`（版本增量复查）**：按 `oldTag..newTag` 源码 diff（覆盖协议、服务与核心步级执行器目录如 `opencode` 的 `packages/core/src/session`、`dsh` 的 `packages/core/agent{,-loop}`、`codex` 的 `protocol` 与 `features`）/ 官方 Changelog / `protocol:diff` / `sideChannelDiff` 核对本次新解锁的能力与特性开关转正。
+   - **`S1b-Reality`（存量真值抽查，离线零 token + 可选特性开关探针）**：每次升级可执行下列两命令，直查真机 `wire.jsonl`（默认合并 `subagent` + `subagent-stats`，可 `--scenario` 定向）、旁路信道、延迟未接子键（`client-not-connected`）以及**运行期设置切换非热切项**（`settingSwitchEffects`：`model` / `effort` / `permission` 的 manifest AST 声明 × `scripts/engine-setting-switch-audit.json` 结构化原因，防「本端已改写实现或上游早已支持但 manifest 仍保守」）；对登记了 CLI 特性观测的引擎（如 `codex` 的 `step_model_switching`）可加 `--probe-features` 现场核对；**严禁以 `oldTag..newTag` 无改动反推「上游协议不支持」**：
      ```bash
      node scripts/engine-capability-evidence.mjs --check --engine <id>
-     npm run engine:doctor -- --capability-audit --engine <id>
+     npm run engine:doctor -- --capability-audit --engine <id> --probe-features
      ```
    - **上游核查渠道与处置边界**：开源仓只读 `fetch` 按 tag diff，闭源引擎只看官方 Changelog 与 CLI/握手帧（来源总表见 [references/promotion-internals.md](references/promotion-internals.md)）。遇到 `contradiction`（`SOURCE_ABSENT_BUT_OBSERVED`）、`NATIVE_MAPPING_REGRESSION` / `SOURCE_DROPPED_REGRESSION` 或 `S1b required` 时，`Class-A` 立即停手转交（现网弱语料的 `unproven` / `unobserved` 不阻断常规晋级）；疑似解锁交 `[Class-B]` 做最小探针；暂缓接入须更新理由（禁留失实「上游无此能力」）。
    - **UI 升格联动规范**：当 UI 将某能力字段升格为主视图一等展示位前，必须先对全部已接入引擎跑通横向实证对账与真值补齐，避免 UI 空位放大隐蔽缺口（详规见 [references/promotion-internals.md](references/promotion-internals.md)）。
@@ -82,7 +82,7 @@ npm run engine:doctor -- --engine <id> --strict-auto --evaluate --fail-on-verdic
 
 - 大批量/易超时场景可调用录制器断点续录与瞬态重试：
   `node scripts/engine-wire-recorder.mjs --engine <id> --resume-dir <dir> [--scenarios s1,s2] --retry 2`
-- 涉及后台提问、并发引导或子代理统计/工具计数与旁路实证时，可按 `engine-scenario-extras.json#probes` 显式点名真机探针（如 `question-background` / `steer-during-tool` / `steer-with-background` / `subagent-stats`；不进正式认证集）。当新增或升格 `native` 子代理统计子键时，`[Class-C]` 须执行 `node scripts/engine-capability-evidence.mjs --check --engine <id> --require-proven subagent.stats` 验实。
+- 涉及后台提问、并发引导、子代理统计/工具计数与旁路实证，或**回合内模型热切验证**时，可按 `engine-scenario-extras.json#probes` 显式点名真机探针（如 `question-background` / `steer-during-tool` / `steer-with-background` / `subagent-stats` / `model-hot-switch`；均不进正式认证集）。运行 `model-hot-switch` 须传 `--switch-model-id <alt-model>`（与初始模型不同），录制器会在两步工具回合的运行窗内调用 `adapter.setModel()` 并由 wire 分析器产出 `hot-observed` / `next-turn-only` / `rpc-sent-unconfirmed` / `switch-failed` 结论。当新增或升格 `native` 子代理统计子键时，`[Class-C]` 须执行 `node scripts/engine-capability-evidence.mjs --check --engine <id> --require-proven subagent.stats` 验实。
 - 规则：认证仅接受 `engineVersionSource === 'probe'`；出现 diff/mismatch 时 doctor 自动触发按需方差测量，严禁绕过。
 
 ### S3 差异审阅与映射修复（`[Class-B]` 修复 / `[Class-C]` 语义终审）

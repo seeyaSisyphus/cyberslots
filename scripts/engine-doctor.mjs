@@ -59,6 +59,8 @@ import {
   buildUnsupportedCapabilityAudit,
   checkCapabilityGapRatchet,
   coverageSummary,
+  evaluateFeatureFlagWatches,
+  parseCodexFeaturesListOutput,
 } from './engine-scenario-coverage.mjs';
 import {
   SUBAGENT_STATS_SCENARIOS,
@@ -341,6 +343,8 @@ export function parseArgs(argv) {
     candidate: undefined,
     from: undefined,
     modelId: undefined,
+    switchModelId: undefined,
+    probeFeatures: false,
     keepWire: false,
     retry: 0,
     /** 是否包含慢场景（resume/compact：两段式录制，单次可到 5–10 分钟）。 */
@@ -376,6 +380,12 @@ export function parseArgs(argv) {
     selftest: false,
     help: false,
   };
+  const requireNonEmptyOpt = (optFlag, value) => {
+    if (value === undefined || value.startsWith('--') || value.trim() === '') {
+      throw new Error(`${optFlag} 需要非空值`);
+    }
+    return value.trim();
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--engine') args.engine = argv[++i];
@@ -392,7 +402,9 @@ export function parseArgs(argv) {
     } else if (flag === '--out') args.out = argv[++i];
     else if (flag === '--engine-version') args.engineVersion = argv[++i];
     // 引擎模型透传：opencode 等引擎的默认档会 401，T2 体检必须能指定已配置模型。
-    else if (flag === '--model-id') args.modelId = argv[++i];
+    else if (flag === '--model-id') args.modelId = requireNonEmptyOpt('--model-id', argv[++i]);
+    else if (flag === '--switch-model-id') args.switchModelId = requireNonEmptyOpt('--switch-model-id', argv[++i]);
+    else if (flag === '--probe-features') args.probeFeatures = true;
     // 失败现场保留：录制断言失败时默认不落 wire（避免把不完整录制伪装成证据），
     // 但体检恰恰需要知道「为什么录不到」—— 透传给 recorder 的 `--keep-wire`，
     // 失败时留下 wire.failed.jsonl 供诊断（成功路径不受影响）。
@@ -518,6 +530,25 @@ export function parseArgs(argv) {
   }
   if (args.includeSlow && args.excludeSlow) {
     throw new Error('--include-slow 与 --exclude-slow 互斥');
+  }
+  if (
+    args.switchModelId !== undefined &&
+    args.modelId !== undefined &&
+    args.switchModelId.trim() === args.modelId.trim()
+  ) {
+    throw new Error(`--switch-model-id 不能与 --model-id 相同（收到 ${args.switchModelId}）`);
+  }
+  if (
+    !args.capabilityAudit &&
+    !args.status &&
+    !args.selftest &&
+    !args.help &&
+    args.from === undefined &&
+    Array.isArray(args.scenarios) &&
+    args.scenarios.includes('model-hot-switch') &&
+    !args.switchModelId
+  ) {
+    throw new Error('model-hot-switch 场景必须显式传入 --switch-model-id <目标模型>（且不同于初始模型）');
   }
   if (args.from !== undefined && args.candidate !== undefined) {
     throw new Error('--from 与 --candidate 互斥（--from 只复验已录制目录，不重新启动候选 CLI）');
@@ -779,6 +810,7 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
       ...((args.modelId ?? baselineModelId(baseline)) === undefined
         ? []
         : ['--model-id', args.modelId ?? baselineModelId(baseline)]),
+      ...(args.switchModelId === undefined ? [] : ['--switch-model-id', args.switchModelId]),
       ...(configProfile === undefined ? [] : ['--config-profile', configProfile]),
       ...(args.keepWire === true ? ['--keep-wire'] : []),
       // 瞬态失败重试：上游 503/流断开按 E_RECORD_FAILED 抛，recorder 侧可重跑整场景（成功只写一份）。
@@ -1041,6 +1073,78 @@ export function buildSideChannelDiff({ scenarios }) {
   };
 }
 
+/** 只读特性开关现场探针白名单：严禁把外部字符串拼进 shell，仅放行已知无副作用命令。 */
+const FEATURE_PROBE_COMMAND_ALLOWLIST = Object.freeze({
+  'codex features list': Object.freeze({
+    command: 'codex',
+    args: Object.freeze(['features', 'list']),
+    parse: parseCodexFeaturesListOutput,
+  }),
+});
+
+/**
+ * 执行 S1b 登记的只读 CLI 特性开关探针，返回漂移/缺失/执行摘要（供 `--capability-audit --probe-features` 与单测使用）。
+ * @param {any} audit
+ * @param {{ spawnSyncImpl?: (command: string, args: string[], options?: any) => { status?: number | null; stdout?: string; stderr?: string; error?: unknown }; env?: NodeJS.ProcessEnv }} [options]
+ */
+export function probeWatchedFeatureFlags(audit, { spawnSyncImpl = spawnSync, env = process.env } = {}) {
+  const watches = Array.isArray(audit?.featureFlagWatches) ? audit.featureFlagWatches : [];
+  if (watches.length === 0) {
+    return { probed: false, checked: 0, drifts: [], missing: [], errors: [], commands: [] };
+  }
+  const byCommand = new Map();
+  for (const w of watches) {
+    const cmd = typeof w?.cliCommand === 'string' ? w.cliCommand.trim() : '';
+    if (!cmd) continue;
+    const list = byCommand.get(cmd) ?? [];
+    list.push(w);
+    byCommand.set(cmd, list);
+  }
+  let checked = 0;
+  const drifts = [];
+  const missing = [];
+  const errors = [];
+  const commands = [];
+  for (const [cmd, group] of byCommand.entries()) {
+    const spec = FEATURE_PROBE_COMMAND_ALLOWLIST[cmd];
+    if (!spec) {
+      errors.push(`未在只读白名单中的特性探针命令：${cmd}`);
+      continue;
+    }
+    commands.push(cmd);
+    const res = spawnSyncImpl(spec.command, [...spec.args], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      windowsHide: true,
+      ...(process.platform === 'win32' ? { shell: true } : {}),
+      env,
+    });
+    if (res?.error || res?.status !== 0) {
+      const reason = res?.error instanceof Error ? res.error.message : `exit=${String(res?.status)}`;
+      errors.push(`${cmd} 执行失败（${reason}）`);
+      continue;
+    }
+    const observed = spec.parse(res.stdout ?? '');
+    const evaluated = evaluateFeatureFlagWatches(group, observed);
+    checked += evaluated.checked;
+    drifts.push(...evaluated.drifts);
+    missing.push(...evaluated.missing);
+  }
+  return { probed: commands.length > 0, checked, drifts, missing, errors, commands };
+}
+
+function buildCandidateEnv(candidateDir) {
+  const env = { ...process.env };
+  if (candidateDir !== undefined) {
+    const candidate = resolve(candidateDir);
+    if (!existsSync(candidate) || !statSync(candidate).isDirectory()) {
+      throw new Error(`--candidate 必须是存在的 bin 目录：${candidateDir}`);
+    }
+    env.PATH = `${candidate}${delimiter}${env.PATH ?? ''}`;
+  }
+  return env;
+}
+
 function buildCapabilityAuditReasonContext(report) {
   const recheck = report?.unsupportedCapabilityRecheck;
   const audit = recheck?.audit;
@@ -1048,6 +1152,14 @@ function buildCapabilityAuditReasonContext(report) {
   const deferredKeys = (audit?.unsupportedSubagentStats ?? [])
     .filter((item) => item?.unsupportedCause === 'client-not-connected')
     .map((item) => `${engine}.${item.field}`);
+  const actionableSettingKeys = (audit?.nonHotSettingSwitches ?? [])
+    .filter((item) => item?.actionable === true)
+    .map((item) => `${engine}.${item.axis}SwitchEffect`);
+  const unclassifiedSettingTokens = (audit?.nonHotSettingSwitches ?? [])
+    .filter((item) => item?.cause === 'unclassified')
+    .map((item) => `${engine}.${item.axis}SwitchEffect`);
+  const settingFeatureTokens = (audit?.featureFlagWatches ?? [])
+    .flatMap((w) => [w?.key, w?.experimentalRpc].filter((s) => typeof s === 'string' && s.trim() !== ''));
   const fieldDiffHits = [];
   for (const [frameKey, diff] of Object.entries(report?.censusDiff?.fieldDiffs ?? {})) {
     for (const field of diff?.addedFields ?? []) {
@@ -1056,6 +1168,29 @@ function buildCapabilityAuditReasonContext(report) {
       }
     }
   }
+  const experimentalSignalTokens = (report?.experimentalDiff ?? recheck?.experimentalDiff ?? [])
+    .map((item) => (typeof item === 'string' ? item : item?.symbol))
+    .filter(Boolean);
+  const rawFeatureDrifts = Array.isArray(report?.featureFlagDiff?.drifts)
+    ? report.featureFlagDiff.drifts
+    : Array.isArray(report?.featureFlagDiff)
+      ? report.featureFlagDiff.filter(
+          (item) => typeof item === 'string' || item?.promoted === true || item?.observedEnabled !== undefined,
+        )
+      : [];
+  const rawFeatureMissing = Array.isArray(report?.featureFlagDiff?.missing)
+    ? report.featureFlagDiff.missing
+    : [];
+  const rawFeatureErrors = Array.isArray(report?.featureFlagDiff?.errors)
+    ? report.featureFlagDiff.errors.filter((e) => typeof e === 'string' && e.trim() !== '')
+    : [];
+  const featureErrorTokens = rawFeatureErrors.length > 0 ? ['featureFlagProbe'] : [];
+  const featureSignalTokens = [
+    ...[...rawFeatureDrifts, ...rawFeatureMissing]
+      .map((item) => (typeof item === 'string' ? item : item?.key))
+      .filter(Boolean),
+    ...featureErrorTokens,
+  ];
   const signalTokens = [
     ...(report?.censusDiff?.frameTypesAdded ?? []),
     ...(report?.censusDiff?.unclassifiedFrames ?? []),
@@ -1078,6 +1213,9 @@ function buildCapabilityAuditReasonContext(report) {
       })
       .filter(Boolean),
     ...(report?.protocolDiffAdded ?? recheck?.protocolDiffAdded ?? []),
+    ...experimentalSignalTokens,
+    ...featureSignalTokens,
+    ...unclassifiedSettingTokens,
   ];
   const requiredIds = [
     ...(audit?.unsupportedFaces ?? []).map((x) => x.face),
@@ -1085,11 +1223,17 @@ function buildCapabilityAuditReasonContext(report) {
     ...(audit?.unsupportedSubagentFields ?? []).map((x) => x.field),
     ...(audit?.unsupportedSubagentStats ?? []).map((x) => x.field),
     ...deferredKeys,
+    ...actionableSettingKeys,
+    ...settingFeatureTokens,
     ...signalTokens,
   ];
-  // 独立分组校验：requiredItems 仅放能力项（deferredKeys / unsupportedFaces），绝不与 signalTokens 混并。
+  // 独立分组校验：requiredItems 仅放能力项（deferredKeys / unsupportedFaces / actionableSettingKeys），绝不与 signalTokens 混并。
   const requiredItems = [
-    ...new Set([...deferredKeys, ...(audit?.unsupportedFaces ?? []).map((x) => x.face)]),
+    ...new Set([
+      ...deferredKeys,
+      ...(audit?.unsupportedFaces ?? []).map((x) => x.face),
+      ...actionableSettingKeys,
+    ]),
   ];
   return { requiredIds, requiredItems, requiredSignals: [...new Set(signalTokens)] };
 }
@@ -1774,14 +1918,7 @@ export function runDoctor(args, io = {}) {
   const codeRevision = io.codeRevision ?? computeCodeRevision(engine);
   const configSha = codeRevision?.filesSha256 ?? '';
 
-  const env = { ...process.env };
-  if (args.candidate !== undefined) {
-    const candidate = resolve(args.candidate);
-    if (!existsSync(candidate) || !statSync(candidate).isDirectory()) {
-      throw new Error(`--candidate 必须是存在的 bin 目录：${args.candidate}`);
-    }
-    env.PATH = `${candidate}${delimiter}${env.PATH ?? ''}`;
-  }
+  const env = buildCandidateEnv(args.candidate);
 
   const pushRecordedRun = (runs, run, output, recorded) => {
     runs.push({
@@ -1792,6 +1929,7 @@ export function runDoctor(args, io = {}) {
       engineVersionSource: recorded.meta?.engineVersionSource,
       protocolGen: recorded.meta?.protocolGen,
       modelId: recorded.meta?.modelId,
+      ...(recorded.meta?.modelSwitchProbe ? { modelSwitchProbe: recorded.meta.modelSwitchProbe } : {}),
       ...(recorded.diff === undefined ? {} : { diff: recorded.diff }),
       ...(recorded.sameVersion === true ? { sameVersion: true } : {}),
       ...(recorded.timedOut === true ? { timedOut: true } : {}),
@@ -1925,6 +2063,7 @@ export function runDoctor(args, io = {}) {
       ...(primary.modelMismatch === undefined ? {} : { modelMismatch: primary.modelMismatch }),
       ...(primary.probeModelId === undefined ? {} : { probeModelId: primary.probeModelId }),
       ...(primary.probeModelSource === undefined ? {} : { probeModelSource: primary.probeModelSource }),
+      ...(primary.modelSwitchProbe === undefined ? {} : { modelSwitchProbe: primary.modelSwitchProbe }),
       ...(variance === undefined ? {} : { variance }),
       inconclusive,
       ...(primary.stderr === undefined
@@ -2179,6 +2318,28 @@ export function runDoctor(args, io = {}) {
     if (Array.isArray(io.protocolDiffAdded) && io.protocolDiffAdded.length > 0) {
       report.protocolDiffAdded = io.protocolDiffAdded;
     }
+    if (Array.isArray(io.experimentalDiff) && io.experimentalDiff.length > 0) {
+      report.experimentalDiff = io.experimentalDiff;
+    }
+    let resolvedFeatureFlagDiff = io.featureFlagDiff;
+    if (resolvedFeatureFlagDiff === undefined && args.probeFeatures === true) {
+      const preAudit =
+        io.unsupportedCapabilityAudit ??
+        buildUnsupportedCapabilityAudit(engine, io.unsupportedCapabilityAuditOptions ?? {});
+      const liveProbe = probeWatchedFeatureFlags(preAudit, {
+        spawnSyncImpl: io.featureProbeSpawnSync ?? spawnSync,
+        env,
+      });
+      if (liveProbe.probed || liveProbe.errors.length > 0) {
+        report.featureFlagProbe = liveProbe;
+        if (liveProbe.drifts.length > 0 || liveProbe.missing.length > 0 || liveProbe.errors.length > 0) {
+          resolvedFeatureFlagDiff = liveProbe;
+        }
+      }
+    }
+    if (resolvedFeatureFlagDiff !== undefined) {
+      report.featureFlagDiff = resolvedFeatureFlagDiff;
+    }
     report.unsupportedCapabilityRecheck = assessUnsupportedCapabilityRecheck({
       engine,
       fromVersion: baselineVersionFromSnapshots,
@@ -2187,6 +2348,8 @@ export function runDoctor(args, io = {}) {
       sideChannelDiff: report.sideChannelDiff,
       ...(capabilityEvidenceDiff ? { capabilityEvidenceDiff } : {}),
       ...(io.protocolDiffAdded ? { protocolDiffAdded: io.protocolDiffAdded } : {}),
+      ...(io.experimentalDiff ? { experimentalDiff: io.experimentalDiff } : {}),
+      ...(resolvedFeatureFlagDiff ? { featureFlagDiff: resolvedFeatureFlagDiff } : {}),
       ...(io.unsupportedCapabilityAudit ? { audit: io.unsupportedCapabilityAudit } : {}),
       ...(io.unsupportedCapabilityAuditOptions ?? {}),
     });
@@ -2705,8 +2868,44 @@ export function formatDoctorMarkdown(report) {
       ...(ce.baselineErrors ?? []).map((item) => `  - [HARD] ${item.code} ${item.key ?? ''}: ${item.detail}`),
     );
   }
+  const switchProbes = (report.scenarios ?? []).filter((item) => item.modelSwitchProbe !== undefined);
+  if (switchProbes.length > 0) {
+    lines.push('', '## 回合内热切模型探针（`model-hot-switch`）');
+    for (const item of switchProbes) {
+      const p = item.modelSwitchProbe;
+      const wa = p?.wireAnalysis;
+      lines.push(
+        `- \`${item.scenario}\`：verdict=**${wa?.verdict ?? 'unknown'}**` +
+          `（initial=\`${p?.initialModelId ?? '-'}\` → target=\`${p?.targetModelId ?? '-'}\`` +
+          `${p?.setModelReturnedEffect ? ` · returned=${p.setModelReturnedEffect}` : ''}` +
+          ` · outbound=[${(wa?.outboundSwitchLabels ?? []).join(', ') || '无'}]` +
+          `${wa?.nextTurnOutboundLabels?.length ? ` · nextTurnOutbound=[${wa.nextTurnOutboundLabels.join(', ')}]` : ''}` +
+          ` · postModels=[${(wa?.postSwitchStepModels ?? []).join(', ') || '无'}]` +
+          `${wa?.ambiguousProviderSwitch ? ' · ambiguousProviderSwitch=true' : ''}` +
+          `${wa?.initialAlreadyTarget ? ' · initialAlreadyTarget=true' : ''}）`,
+      );
+    }
+  }
   if (report.unsupportedCapabilityRecheck !== undefined) {
-    lines.push(...formatUnsupportedCapabilityRecheckMarkdown(report.unsupportedCapabilityRecheck));
+    lines.push(
+      ...formatUnsupportedCapabilityRecheckMarkdown(report.unsupportedCapabilityRecheck, {
+        ...(report.featureFlagProbe ? { featureFlagProbe: report.featureFlagProbe } : {}),
+      }),
+    );
+  } else if (
+    report.featureFlagProbe &&
+    (report.featureFlagProbe.probed || (report.featureFlagProbe.errors?.length ?? 0) > 0)
+  ) {
+    const fp = report.featureFlagProbe;
+    lines.push(
+      '',
+      '## 特性开关现场探针结果（`--probe-features`）',
+      `- 已检查 ${fp.checked} 项，漂移 ${fp.drifts.length} 项，缺失 ${fp.missing.length} 项` +
+        `${fp.errors.length > 0 ? `，命令错误 ${fp.errors.length} 项` : ''}`,
+      ...fp.drifts.map((d) => `- ⚠️ **漂移** \`${d.key}\`：期望 \`${d.before}\` → 实测 \`${d.after}\``),
+      ...fp.missing.map((m) => `- ⚠️ 缺失 \`${m.key}\`（期望 \`${m.expectedStage}(${m.expectedEnabled})\`）`),
+      ...fp.errors.map((e) => `- ❌ ${e}`),
+    );
   }
   lines.push(
     '',
@@ -2733,6 +2932,7 @@ export function formatCapabilityAuditMarkdown(audit, options = {}) {
     `- 汇总：\`ENGINE_CAPABILITIES\` unsupported=${c.unsupportedFaces} / emulated=${c.emulatedFaces} · ` +
       `\`SUBAGENT_CARD_FIELDS\` unsupported=${c.unsupportedSubagentFields} · ` +
       `\`SUBAGENT_STATS_CAPABILITIES\` unsupported=${c.unsupportedSubagentStats ?? 0} (deferred=${c.deferredSubagentStats ?? 0}) · ` +
+      `\`settingSwitchEffects\` non-hot=${c.nonHotSettingSwitches ?? 0} (actionable=${c.actionableSettingSwitches ?? 0}) · ` +
       `\`ENGINE_PARITY\` waived=${c.waivedParityFaces} · ` +
       `\`unrecordable\` 场景=${c.unrecordableScenarios}（共 ${c.total} 项）`,
   );
@@ -2750,6 +2950,9 @@ export function formatCapabilityAuditMarkdown(audit, options = {}) {
         `- 建议拉取与比对（先 \`git status\` 确认干净，禁改动上游仓）：\`git -C ${rel} fetch --tags --prune\`（干净时可 \`git -C ${rel} pull --ff-only\`）→ \`git -C ${rel} log --oneline <oldTag>..<newTag>\` 与 \`git -C ${rel} diff --stat <oldTag>..<newTag> -- ${src.focusPaths.join(' ')}\``,
         ...(src.supportsProtocolDiff
           ? [`- 结构化协议产物对比：\`npm run engine:protocol:diff -- --engine ${audit.engine} --from <oldTag> --to <newTag>\``]
+          : []),
+        ...(Array.isArray(src.cliProbes) && src.cliProbes.length > 0
+          ? [`- 本机 CLI / 特性开关交叉核对：${src.cliProbes.map((p) => `\`${p}\``).join('；')}（可附 \`--probe-features\` 自动校验）`]
           : []),
       );
     } else {
@@ -2803,16 +3006,66 @@ export function formatCapabilityAuditMarkdown(audit, options = {}) {
       lines.push(`- \`${item.scenario}\`：${item.reason}`);
     }
   }
+  if (Array.isArray(audit.nonHotSettingSwitches) && audit.nonHotSettingSwitches.length > 0) {
+    lines.push('', '### 6. `settingSwitchEffects` — 运行期设置切换（非热切 / 待跟踪项）');
+    for (const item of audit.nonHotSettingSwitches) {
+      const scopeTag = item.inheritedPlatformDefault ? ' · platform' : '';
+      const actionTag = item.actionable ? '★ ' : '';
+      const watchText = item.featureFlag
+        ? `（观测开关：\`${item.featureFlag.key}\` 期望 \`${item.featureFlag.expectedStage}(${item.featureFlag.expectedEnabled})\`` +
+          `${item.featureFlag.experimentalRpc ? ` · 实验 RPC \`${item.featureFlag.experimentalRpc}\`` : ''} · 命令 \`${item.featureFlag.cliCommand}\`）`
+        : '';
+      lines.push(
+        `- ${actionTag}\`${item.axis}\`=\`${item.declared}\` [${item.cause}${scopeTag}]：${item.reason}${watchText}`,
+      );
+    }
+  }
+  if (
+    options.featureFlagProbe &&
+    (options.featureFlagProbe.probed || (options.featureFlagProbe.errors?.length ?? 0) > 0)
+  ) {
+    const fp = options.featureFlagProbe;
+    lines.push('', '### 6b. 特性开关现场探针结果（`--probe-features`）');
+    lines.push(
+      `- 已检查 ${fp.checked} 项，漂移 ${fp.drifts.length} 项，缺失 ${fp.missing.length} 项` +
+        `${fp.errors.length > 0 ? `，命令错误 ${fp.errors.length} 项` : ''}`,
+    );
+    for (const d of fp.drifts) {
+      lines.push(
+        `- ⚠️ **漂移** \`${d.key}\`（${d.engine}.${d.axis}）：期望 \`${d.before}\` → 实测 \`${d.after}\`` +
+          `${d.experimentalRpc ? `（关联实验 RPC \`${d.experimentalRpc}\`）` : ''}`,
+      );
+    }
+    for (const m of fp.missing) {
+      lines.push(`- ⚠️ 缺失 \`${m.key}\`（期望 \`${m.expectedStage}(${m.expectedEnabled})\`）`);
+    }
+    for (const e of fp.errors) {
+      lines.push(`- ❌ ${e}`);
+    }
+  }
   lines.push(
     '',
-    '- 复查处置：仍不支持 → 留证保现状；疑似解锁 → 升级 `Class-B`/`Class-C` 做最小原始帧探针；确认已原生支持 → 移交 `Class-C` 转 `engine-onboard`（若本期暂缓接入，须更新 `unsupported` 理由，禁止保留已失实的「上游无此能力」）。',
+    '- 复查处置：仍不支持 → 留证保现状；疑似解锁或本端适配器已改写但 manifest 仍保守 → 升级 `Class-B`/`Class-C` 做最小原始帧探针（如 `model-hot-switch --switch-model-id <alt>`）；确认已原生支持 → 移交 `Class-C` 转 `engine-onboard`（若本期暂缓接入，须更新理由，禁止保留已失实的「上游无此能力」）。',
   );
   return lines;
 }
 
-/** 渲染 `report.md` 中的 S1b 未支持/降级能力复查提示块（`level === 'none'` 时静默省略）。 */
-export function formatUnsupportedCapabilityRecheckMarkdown(recheck) {
-  if (!recheck || recheck.level === 'none') return [];
+/** 渲染 `report.md` 中的 S1b 未支持/降级能力复查提示块（`level === 'none'` 且无现场特性探针时静默省略）。 */
+export function formatUnsupportedCapabilityRecheckMarkdown(recheck, options = {}) {
+  const fp = options.featureFlagProbe;
+  const hasFeatureProbe = Boolean(fp && (fp.probed || (fp.errors?.length ?? 0) > 0));
+  if (!recheck || recheck.level === 'none') {
+    if (!hasFeatureProbe) return [];
+    return [
+      '',
+      '## 特性开关现场探针结果（`--probe-features`）',
+      `- 已检查 ${fp.checked} 项，漂移 ${fp.drifts.length} 项，缺失 ${fp.missing.length} 项` +
+        `${fp.errors.length > 0 ? `，命令错误 ${fp.errors.length} 项` : ''}`,
+      ...fp.drifts.map((d) => `- ⚠️ **漂移** \`${d.key}\`：期望 \`${d.before}\` → 实测 \`${d.after}\``),
+      ...fp.missing.map((m) => `- ⚠️ 缺失 \`${m.key}\`（期望 \`${m.expectedStage}(${m.expectedEnabled})\`）`),
+      ...fp.errors.map((e) => `- ❌ ${e}`),
+    ];
+  }
   const label =
     recheck.level === 'required'
       ? '**required（必须复查）**'
@@ -2829,13 +3082,29 @@ export function formatUnsupportedCapabilityRecheckMarkdown(recheck) {
     ...(recheck.reasons ?? []).map((r) => `- 触发依据：${r}`),
   ];
   if (recheck.level === 'required' && recheck.audit) {
-    lines.push(...formatCapabilityAuditMarkdown(recheck.audit, { standalone: false }));
+    lines.push(
+      ...formatCapabilityAuditMarkdown(recheck.audit, {
+        standalone: false,
+        ...(hasFeatureProbe ? { featureFlagProbe: fp } : {}),
+      }),
+    );
   } else if (recheck.audit) {
     const c = recheck.audit.counts;
     lines.push(
-      `- 待按需核对项：unsupported=${c.unsupportedFaces} / emulated=${c.emulatedFaces} / subagent=${c.unsupportedSubagentFields} / waived=${c.waivedParityFaces} / unrecordable=${c.unrecordableScenarios}`,
+      `- 待按需核对项：unsupported=${c.unsupportedFaces} / emulated=${c.emulatedFaces} / subagent=${c.unsupportedSubagentFields} / settingSwitch=${c.nonHotSettingSwitches ?? 0}(actionable=${c.actionableSettingSwitches ?? 0}) / waived=${c.waivedParityFaces} / unrecordable=${c.unrecordableScenarios}`,
       `- 查看完整清单：\`npm run engine:doctor -- --capability-audit --engine ${recheck.engine}\``,
     );
+    if (hasFeatureProbe) {
+      lines.push(
+        '',
+        '### 6b. 特性开关现场探针结果（`--probe-features`）',
+        `- 已检查 ${fp.checked} 项，漂移 ${fp.drifts.length} 项，缺失 ${fp.missing.length} 项` +
+          `${fp.errors.length > 0 ? `，命令错误 ${fp.errors.length} 项` : ''}`,
+        ...fp.drifts.map((d) => `- ⚠️ **漂移** \`${d.key}\`：期望 \`${d.before}\` → 实测 \`${d.after}\``),
+        ...fp.missing.map((m) => `- ⚠️ 缺失 \`${m.key}\`（期望 \`${m.expectedStage}(${m.expectedEnabled})\`）`),
+        ...fp.errors.map((e) => `- ❌ ${e}`),
+      );
+    }
   }
   return lines;
 }
@@ -6077,6 +6346,142 @@ function selftest() {
       `buildCapabilityAuditReasonContext 分组应严格隔离，实际 ${JSON.stringify(ctx)}`,
     );
 
+    // 11b) 运行期设置切换 S1b 渲染、featureFlag 现场探针漂移检测与参数解析
+    assert(
+      parseArgs(['--capability-audit', '--engine', 'codex', '--probe-features']).probeFeatures === true,
+      '--probe-features 应正确解析',
+    );
+    assert(
+      parseArgs(['--engine', 'opencode', '--scenarios', 'model-hot-switch', '--switch-model-id', 'p/alt']).switchModelId === 'p/alt',
+      '--switch-model-id 应正确解析',
+    );
+    const codexAuditForSwitch = buildUnsupportedCapabilityAudit('codex');
+    const codexAuditMd = formatCapabilityAuditMarkdown(codexAuditForSwitch, { standalone: true }).join('\n');
+    assert(
+      codexAuditMd.includes('settingSwitchEffects') &&
+        codexAuditMd.includes('step_model_switching') &&
+        codexAuditMd.includes('turn/settings/update'),
+      'codex S1b 清单 Markdown 必须列出 settingSwitchEffects、step_model_switching 与 turn/settings/update',
+    );
+    const driftedProbe = probeWatchedFeatureFlags(codexAuditForSwitch, {
+      spawnSyncImpl: () => ({
+        status: 0,
+        stdout: 'step_model_switching   stable   true\n',
+        stderr: '',
+      }),
+    });
+    assert(
+      driftedProbe.probed === true &&
+        driftedProbe.drifts.length > 0 &&
+        driftedProbe.drifts.some((d) => d.key === 'step_model_switching' && d.observedEnabled === true),
+      `step_model_switching 翻转成 stable(true) 时 probeWatchedFeatureFlags 必须检出漂移：${JSON.stringify(driftedProbe)}`,
+    );
+    const ctxWithSwitch = buildCapabilityAuditReasonContext({
+      engine: 'codex',
+      experimentalDiff: [{ symbol: 'turn/settings/update', status: 'removed' }],
+      featureFlagDiff: driftedProbe,
+      unsupportedCapabilityRecheck: { audit: codexAuditForSwitch },
+    });
+    assert(
+      ctxWithSwitch.requiredItems.includes('codex.modelSwitchEffect') &&
+        ctxWithSwitch.requiredSignals.includes('turn/settings/update') &&
+        ctxWithSwitch.requiredSignals.includes('step_model_switching'),
+      `buildCapabilityAuditReasonContext 必须纳入 actionable modelSwitchEffect 与 experimental/featureFlag 信号：${JSON.stringify(ctxWithSwitch)}`,
+    );
+    // 反例：unclassified 设置轴必须进 requiredSignals，且不得被裸 "model" 词绕过
+    const unclassifiedCtx = buildCapabilityAuditReasonContext({
+      engine: 'codex',
+      unsupportedCapabilityRecheck: {
+        audit: {
+          unsupportedFaces: [{ face: 'thinkingTier', reason: 'test' }],
+          nonHotSettingSwitches: [{ engine: 'codex', axis: 'model', declared: 'next-turn', cause: 'unclassified', actionable: true }],
+        },
+      },
+    });
+    assert(
+      unclassifiedCtx.requiredSignals.includes('codex.modelSwitchEffect'),
+      `unclassified 非热切轴必须进入 requiredSignals：${JSON.stringify(unclassifiedCtx)}`,
+    );
+    let bareModelBlocked = false;
+    try {
+      validateAcceptReason(
+        'capability-audit',
+        'S1b-Delta 与 S1b-Reality 已核查：thinkingTier 无变化，本轮 model 输出波动属正常',
+        unclassifiedCtx,
+      );
+    } catch {
+      bareModelBlocked = true;
+    }
+    assert(bareModelBlocked, '裸 "model" 不得绕过 unclassified codex.modelSwitchEffect 信号校验');
+
+    // 反例：featureFlagDiff.errors 必须进入 requiredSignals，且未转正的数组项不得用于绕过校验
+    const probeErrCtx = buildCapabilityAuditReasonContext({
+      engine: 'codex',
+      featureFlagDiff: { probed: false, checked: 0, drifts: [], missing: [], errors: ['codex features list 执行失败（ENOENT）'] },
+      unsupportedCapabilityRecheck: { audit: codexAuditForSwitch },
+    });
+    assert(
+      probeErrCtx.requiredSignals.includes('featureFlagProbe'),
+      `featureFlagDiff.errors 必须进入 requiredSignals：${JSON.stringify(probeErrCtx)}`,
+    );
+    let probeErrBypassed = true;
+    try {
+      validateAcceptReason(
+        'capability-audit',
+        'S1b-Delta 与 S1b-Reality 已核查：codex.modelSwitchEffect 无变化',
+        probeErrCtx,
+      );
+    } catch {
+      probeErrBypassed = false;
+    }
+    assert(!probeErrBypassed, 'featureFlagDiff.errors 触发时不得用旧例行理由绕过 validateAcceptReason');
+
+    const unpromotedArrayCtx = buildCapabilityAuditReasonContext({
+      engine: 'codex',
+      featureFlagDiff: [
+        { key: 'noise_unpromoted_flag', promoted: false },
+        { key: 'step_model_switching', promoted: true },
+      ],
+      unsupportedCapabilityRecheck: { audit: codexAuditForSwitch },
+    });
+    assert(
+      !unpromotedArrayCtx.requiredSignals.includes('noise_unpromoted_flag') &&
+        unpromotedArrayCtx.requiredSignals.includes('step_model_switching'),
+      `数组态 featureFlagDiff 必须过滤掉未转正项：${JSON.stringify(unpromotedArrayCtx)}`,
+    );
+
+    // computeDoctorExitCode：--probe-features --fail-on-verdict 在漂移/缺失/错误时必须退出 1
+    assert(
+      computeDoctorExitCode(
+        { ok: true, diffBlocking: false, featureFlagProbe: driftedProbe },
+        { probeFeatures: true, failOnVerdict: true },
+      ) === 1,
+      '--probe-features --fail-on-verdict 遇到特性开关漂移必须返回 1',
+    );
+    assert(
+      computeDoctorExitCode(
+        { ok: true, diffBlocking: false, featureFlagProbe: { probed: true, checked: 1, drifts: [], missing: [], errors: [] } },
+        { probeFeatures: true, failOnVerdict: true },
+      ) === 0,
+      '--probe-features --fail-on-verdict 零漂移零错误时必须返回 0',
+    );
+
+    // parseArgs 边界：--switch-model-id 缺值/吞 flag、model-hot-switch 缺 --switch-model-id 必须前置失败
+    let badDoctorSwitchArgs = false;
+    try {
+      parseArgs(['--engine', 'codex', '--switch-model-id', '--json']);
+    } catch {
+      badDoctorSwitchArgs = true;
+    }
+    assert(badDoctorSwitchArgs, '--switch-model-id 后紧跟 --json 必须报错');
+    let missingHotSwitchArg = false;
+    try {
+      parseArgs(['--engine', 'opencode', '--scenarios', 'model-hot-switch']);
+    } catch {
+      missingHotSwitchArg = true;
+    }
+    assert(missingHotSwitchArg, '--scenarios model-hot-switch 缺少 --switch-model-id 必须报错');
+
     // 12) T1 常规升级：live 含 subagent + subagent-stats，收紧 capBaselinePath 后，cand 仅录 subagent 不误报死锁
     const t1Live = join(s1bGateRoot, 't1-live');
     const t1TightBaseline = join(s1bGateRoot, 't1-tight-baseline.json');
@@ -6484,11 +6889,18 @@ function selftest() {
 /** 计算 `engine-doctor` CLI 进程退出码（纯函数，供 `main` 与单测共用）。 */
 export function computeDoctorExitCode(report, args = {}) {
   const failed = !report?.ok;
+  const featureProbeAnomaly =
+    Boolean(args?.probeFeatures) &&
+    Boolean(report?.featureFlagProbe) &&
+    ((report.featureFlagProbe.drifts?.length ?? 0) > 0 ||
+      (report.featureFlagProbe.missing?.length ?? 0) > 0 ||
+      (report.featureFlagProbe.errors?.length ?? 0) > 0);
   const blocked =
     (Boolean(args?.failOnVerdict) &&
       (Boolean(report?.diffBlocking) ||
         report?.inconclusive === true ||
         report?.capabilityEvidence?.hardBlocking === true ||
+        featureProbeAnomaly ||
         report?.evaluation?.verdict === 'BLOCKED' ||
         report?.evaluation?.verdict === 'ERROR')) ||
     report?.strictAuto?.ok === false;
@@ -6549,19 +6961,42 @@ function main() {
     }
     try {
       const audit = buildUnsupportedCapabilityAudit(args.engine);
+      const env = buildCandidateEnv(args.candidate);
+      const featureFlagProbe =
+        args.probeFeatures === true ? probeWatchedFeatureFlags(audit, { env }) : undefined;
       const ledger = existsSync(LEDGER_PATH) ? readLedger(LEDGER_PATH) : { entries: [] };
       const liveEntry = ledger.entries.find(
         (entry) => entry.engine === args.engine && (entry.evidenceStatus ?? 'live') === 'live',
       );
       if (args.json) {
-        console.log(JSON.stringify({ ...audit, baselineVersion: liveEntry?.version ?? null }, null, 2));
+        console.log(
+          JSON.stringify(
+            {
+              ...audit,
+              baselineVersion: liveEntry?.version ?? null,
+              ...(featureFlagProbe ? { featureFlagProbe } : {}),
+            },
+            null,
+            2,
+          ),
+        );
       } else {
         console.log(
           formatCapabilityAuditMarkdown(audit, {
             standalone: true,
             baselineVersion: liveEntry?.version,
+            ...(featureFlagProbe ? { featureFlagProbe } : {}),
           }).join('\n'),
         );
+      }
+      if (
+        args.failOnVerdict === true &&
+        featureFlagProbe &&
+        (featureFlagProbe.drifts.length > 0 ||
+          featureFlagProbe.missing.length > 0 ||
+          featureFlagProbe.errors.length > 0)
+      ) {
+        process.exitCode = 1;
       }
       return;
     } catch (err) {
@@ -6572,11 +7007,11 @@ function main() {
   if (args.help || args.engine === undefined) {
     console.log(
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录> | --from <已录制目录>] ` +
-        `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
+        `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] [--model-id <id>] [--switch-model-id <id>] [--probe-features] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--retry 0-${MAX_RETRY}] [--evaluate] [--stage-expected-diff] [--strict-auto] [--promote [--write]] ` +
         `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-new-baseline <理由>] [--accept-review <理由>] [--accept-capability-audit <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
-        `      node scripts/engine-doctor.mjs --capability-audit --engine <engine> [--json]\n` +
+        `      node scripts/engine-doctor.mjs --capability-audit --engine <engine> [--candidate <bin目录>] [--probe-features] [--fail-on-verdict] [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
         `  --from <目录> 复用既有录制目录（支持 <dir>/<scenario> 或 <dir>/<engine>/<scenario>）重跑评估/晋级，不重新 spawn CLI\n` +
         `  --repeat <n>  每个场景重复录制 n 次（1-${MAX_REPEAT}），用 run1 vs runN 算方差地板\n` +

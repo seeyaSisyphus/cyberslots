@@ -15,10 +15,15 @@ import {
   buildProtocolReport,
   classifyCausality,
   diffJsonSchema,
+  diffRustExperimental,
+  diffRustFeatureSpecs,
   diffTextBlob,
   diffTsLifecycle,
+  extractRustExperimentalAnnotations,
+  extractRustFeatureSpecs,
   isLifecycleField,
   parseArgs,
+  stripRustComments,
   stripSchemaText,
 } from './engine-protocol-diff.mjs';
 
@@ -711,5 +716,139 @@ describe('engine-protocol-diff CLI', () => {
     expect(stdout).toContain('"verdict": "REVIEW"');
     expect(stdout).toContain('"failClosed": true');
     expect(stderr).toContain('fail-closed');
+  });
+});
+
+describe('engine-protocol-diff Rust #[experimental] 与 FeatureSpec 提取（Codex）', () => {
+  it('stripRustComments 安全跳过生命周期与 raw 字符串并剥离嵌套块注释', () => {
+    const src = [
+      "fn f<'a>(x: &'a str) -> &'static str {",
+      "  let quote = '\"';",
+      '  /* outer /* nested #[experimental("nested/ignored")] */ still comment */',
+      '  // #[experimental("line/ignored")]',
+      '  let _raw = r#"/* keep me */ #[experimental("in_raw")]"#;',
+      '  let _str = "#[experimental(\\"in_str\\")]";',
+      '  "ok"',
+      '}',
+      '#[experimental("turn/settings/update",)]',
+      'enum ClientRequest {}',
+    ].join('\n');
+    const stripped = stripRustComments(src);
+    expect(stripped).not.toContain('nested/ignored');
+    expect(stripped).not.toContain('line/ignored');
+    expect(stripped).toContain('r#"/* keep me */ #[experimental("in_raw")]"#');
+    expect(extractRustExperimentalAnnotations(src)).toEqual(['turn/settings/update']);
+  });
+
+  it('diffRustExperimental 忽略宏参数并准确检出新增与转正/移除的实验性方法', () => {
+    const before = [
+      'macro_rules! m { (#[experimental($reason:expr)] => $w:literal) => {}; }',
+      '#[experimental("thread/settings/update")]',
+      '#[experimental("turn/settings/update")]',
+      'enum Req {}',
+    ].join('\n');
+    const after = [
+      'macro_rules! m { (#[experimental($reason:expr)] => $w:literal) => {}; }',
+      '#[experimental("thread/settings/update")]',
+      '#[experimental("thread/metadata/list")]',
+      'enum Req {}',
+    ].join('\n');
+    expect(diffRustExperimental(before, after)).toEqual({
+      added: ['thread/metadata/list'],
+      removed: ['turn/settings/update'],
+    });
+  });
+
+  it('extractRustFeatureSpecs 与 diffRustFeatureSpecs 支持多行 Stage::Experimental 并精准识别 promoted', () => {
+    const before = [
+      'const FEATURES: &[FeatureSpec] = &[',
+      '    FeatureSpec {',
+      '        id: Feature::StepModelSwitching,',
+      '        key: "step_model_switching",',
+      '        stage: Stage::UnderDevelopment,',
+      '        default_enabled: false,',
+      '    },',
+      '    FeatureSpec {',
+      '        id: Feature::Multi,',
+      '        key: "multi_exp",',
+      '        stage: Stage::Experimental {',
+      '            name: "Multi {brace}",',
+      '            menu_description: "fake default_enabled: true and key: \\"hijack\\"",',
+      '        },',
+      '        default_enabled: false,',
+      '    },',
+      '];',
+    ].join('\n');
+    const after = before
+      .replace(
+        'stage: Stage::UnderDevelopment,\n        default_enabled: false,',
+        'stage: Stage::Stable,\n        default_enabled: true,',
+      )
+      .replace(
+        'default_enabled: false,\n    },\n];',
+        'default_enabled: false,\n    },\n    FeatureSpec {\n        id: Feature::Wip,\n        key: "new_wip",\n        stage: Stage::UnderDevelopment,\n        default_enabled: false,\n    },\n];',
+      );
+    const parsedBefore = extractRustFeatureSpecs(before);
+    expect(parsedBefore.get('step_model_switching')).toEqual({
+      key: 'step_model_switching',
+      stage: 'under-development',
+      defaultEnabled: false,
+    });
+    expect(parsedBefore.get('multi_exp')).toEqual({
+      key: 'multi_exp',
+      stage: 'experimental',
+      defaultEnabled: false,
+    });
+
+    const diff = diffRustFeatureSpecs(before, after);
+    expect(diff).toEqual([
+      {
+        key: 'new_wip',
+        status: 'added',
+        before: '<absent>',
+        after: 'under-development(false)',
+        promoted: false,
+      },
+      {
+        key: 'step_model_switching',
+        status: 'changed',
+        before: 'under-development(false)',
+        after: 'stable(true)',
+        promoted: true,
+      },
+    ]);
+
+    const report = buildProtocolReport({
+      engine: 'codex',
+      from: 'rust-v0.177.4',
+      to: 'rust-v0.180.0',
+      files: [
+        {
+          path: 'codex-rs/features/src/lib.rs',
+          kind: 'rust',
+          status: 'changed',
+          oldContent: before,
+          newContent: after,
+        },
+      ],
+    });
+    expect(report.structural).toBe(true);
+    expect(report.lifecycleChanges).toEqual([]);
+    expect(report.featureFlagChanges).toHaveLength(2);
+    expect(report.featureFlagChanges.find((c: { key: string }) => c.key === 'step_model_switching')?.promoted).toBe(true);
+  });
+
+  it('Rust 文件即使包含 timeout 字段也不走 TS 生命周期误报', () => {
+    const before = 'pub struct Opts { pub timeout: Option<u64> }\n';
+    const after = 'pub struct Opts { pub timeout: Option<u128> }\n';
+    const report = buildProtocolReport({
+      engine: 'codex',
+      from: 'v1',
+      to: 'v2',
+      files: [{ path: 'codex-rs/app-server-protocol/src/protocol/v2.rs', kind: 'rust', status: 'changed', oldContent: before, newContent: after }],
+    });
+    expect(report.structural).toBe(false);
+    expect(report.lifecycleChanges).toEqual([]);
+    expect(report.review.verdict).toBe('CLEAR');
   });
 });

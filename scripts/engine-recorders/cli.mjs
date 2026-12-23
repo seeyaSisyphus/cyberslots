@@ -60,6 +60,7 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
       protocolGen: undefined,
       description: undefined,
       modelId: undefined,
+      switchModelId: undefined,
       effort: undefined,
       systemPrompt: undefined,
       antigravitySlot: undefined,
@@ -174,10 +175,24 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
           args.description = takeValue(argv, i, flag);
           i += 1;
           break;
-        case '--model-id':
-          args.modelId = takeValue(argv, i, flag);
+        case '--model-id': {
+          const modelId = takeValue(argv, i, flag).trim();
+          if (!modelId) {
+            throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, '--model-id 不能为空');
+          }
+          args.modelId = modelId;
           i += 1;
           break;
+        }
+        case '--switch-model-id': {
+          const switchModelId = takeValue(argv, i, flag).trim();
+          if (!switchModelId) {
+            throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, '--switch-model-id 不能为空');
+          }
+          args.switchModelId = switchModelId;
+          i += 1;
+          break;
+        }
         case '--effort':
           args.effort = takeValue(argv, i, flag);
           i += 1;
@@ -253,6 +268,16 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
         '--resume-dir 与 --output 互斥（--resume-dir 按 <dir>/<scenario> 组织输出）',
       );
     }
+    if (
+      args.switchModelId !== undefined &&
+      args.modelId !== undefined &&
+      args.switchModelId.trim() === args.modelId.trim()
+    ) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        `--switch-model-id 不能与 --model-id 相同（收到 ${args.switchModelId}），无法区分热切是否生效`,
+      );
+    }
     const validateScenario = (name) => {
       if (name === '.' || name === '..') {
         throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, `--scenario 不能是 '.' 或 '..'`);
@@ -269,6 +294,13 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
       for (const s of args.scenarios) validateScenario(s);
     } else if (args.resumeDir !== undefined) {
       args.scenarios = args.sawScenario ? [args.scenario] : [...DEFAULT_BATCH_SCENARIOS];
+    }
+    const effectiveScenarios = args.scenarios ?? [args.scenario];
+    if (effectiveScenarios.includes('model-hot-switch') && !args.switchModelId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        'model-hot-switch: 必须显式传入 --switch-model-id <目标模型>（且不同于初始模型）',
+      );
     }
     args.prompt = args.prompt ?? defaultScenarioPrompt(args.scenario, args.engine);
     if (args.output === undefined) {
@@ -294,7 +326,7 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
       '用法：',
       `  node scripts/engine-wire-recorder.mjs --engine ${ENGINE_NAMES.join('|')} --scenario ${scenarioNames.join('|')} \\`,
       '    [--output test/snapshots/<engine>/<scenario>] [--prompt <text>]',
-      '    [--engine-version <v>] [--protocol-gen <id>] [--description <text>] [--model-id <id>]',
+      '    [--engine-version <v>] [--protocol-gen <id>] [--description <text>] [--model-id <id>] [--switch-model-id <id>]',
       '    [--effort <档>] [--system-prompt <text>] [--antigravity-slot <n>] [--cwd <dir>] [--isolated-home] [--use-real-home] [--force] [--keep-wire]',
       '    [--idle-timeout <秒>] [--settle-after-turn <秒>] [--retry <n>] [--skip-preflight]',
       '  node scripts/engine-wire-recorder.mjs --engine <id> --preflight [--model-id <id>]',

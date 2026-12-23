@@ -38,6 +38,9 @@ const DEFAULT_PATHS = Object.freeze({
   gapsFile: join(ROOT, 'scripts', 'engine-scenario-gaps.json'),
   tiersFile: join(ROOT, 'src', 'shared', 'engineTiers.ts'),
   capabilitiesFile: join(ROOT, 'src', 'shared', 'engineCapabilities.ts'),
+  manifestsDir: join(ROOT, 'src', 'shared', 'engines'),
+  settingSwitchEffectFile: join(ROOT, 'src', 'shared', 'settingSwitchEffect.ts'),
+  settingSwitchAuditFile: join(ROOT, 'scripts', 'engine-setting-switch-audit.json'),
   observerFile: join(ROOT, 'scripts', 'engine-recorders', 'observer.mjs'),
   capabilityBaselineFile: join(ROOT, 'scripts', 'engine-capability-scenario-baseline.json'),
   output: join(ROOT, 'scripts', 'engine-scenario-coverage.json'),
@@ -796,9 +799,12 @@ export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
     focusPaths: Object.freeze([
       'codex-rs/app-server-protocol/schema/json',
       'codex-rs/app-server-protocol/schema/typescript',
+      'codex-rs/app-server-protocol/src/protocol',
+      'codex-rs/features/src',
       'codex-rs/app-server',
       'CHANGELOG.md',
     ]),
+    cliProbes: Object.freeze(['codex features list']),
     supportsProtocolDiff: true,
   }),
   omp: Object.freeze({
@@ -817,6 +823,7 @@ export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
     focusPaths: Object.freeze([
       'packages/protocol',
       'packages/server',
+      'packages/core/src/session',
       'packages/sdk',
       'packages/schema',
       'CHANGELOG.md',
@@ -846,6 +853,8 @@ export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
       'packages/api',
       'packages/acp',
       'packages/session',
+      'packages/core/agent',
+      'packages/core/agent-loop',
       'packages/interaction',
       'packages/subagent',
       'packages/plan',
@@ -895,8 +904,371 @@ export function resolveUpstreamAuditSource(engine, { repoRoot = ROOT } = {}) {
   return { ...spec };
 }
 
+export const SETTING_SWITCH_AXES = Object.freeze(['model', 'effort', 'permission']);
+export const SETTING_SWITCH_CAUSES = Object.freeze([
+  'protocol-absent',
+  'experimental-disabled',
+  'client-not-connected',
+  'policy-conservative',
+  'not-applicable',
+]);
+export const ACTIONABLE_SETTING_SWITCH_CAUSES = Object.freeze([
+  'experimental-disabled',
+  'client-not-connected',
+  'policy-conservative',
+  'unclassified',
+]);
+const SETTING_SWITCH_CAUSE_SET = new Set(SETTING_SWITCH_CAUSES);
+const VALID_FEATURE_STAGES = new Set([
+  'under-development',
+  'experimental',
+  'beta',
+  'stable',
+  'deprecated',
+  'removed',
+]);
+const SETTING_SWITCH_HOLLOW_REASON_RE = /^(?:todo|tbd|n\/a|none|暂不支持|不支持|待补|待定|暂无)\.?$/i;
+
+/** 判定某设置轴声明值是否属于「运行期热切 / 即时生效」。 */
+export function isSettingSwitchHot(axis, value) {
+  if (axis === 'model' || axis === 'effort') return value === 'hot';
+  if (axis === 'permission') return value === 'live' || value === 'live-pending';
+  return false;
+}
+
+/** 归一特性开关阶段名（兼容 Rust 枚举 Stage::UnderDevelopment 与 CLI 输出 under development）。 */
+export function normalizeFeatureStage(raw) {
+  if (typeof raw !== 'string') return 'unknown';
+  const cleaned = raw
+    .trim()
+    .replace(/^Stage::/i, '')
+    .replace(/\{[\s\S]*$/, '')
+    .trim()
+    .replace(/([a-z])([A-Z])/g, '$1-$2')
+    .replace(/[\s_]+/g, '-')
+    .toLowerCase();
+  return cleaned || 'unknown';
+}
+
+/** 从 `<engine>.manifest.ts` 的 TypeScript AST 提取 model/permission/(可选)effort 切换生效声明。 */
+export function parseManifestSettingSwitchEffects(manifestSource) {
+  const sf = ts.createSourceFile('manifest.ts', String(manifestSource ?? ''), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!decl.initializer) continue;
+      const obj = unwrapAstExpr(decl.initializer);
+      if (!obj || !ts.isObjectLiteralExpression(obj)) continue;
+      let model;
+      let permission;
+      let effort;
+      for (const prop of obj.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = astPropName(prop);
+        if (key === 'modelSwitchEffect') model = evalAstString(prop.initializer);
+        else if (key === 'permissionSwitchEffect') permission = evalAstString(prop.initializer);
+        else if (key === 'effortSwitchEffect') effort = evalAstString(prop.initializer);
+      }
+      if (model !== undefined || permission !== undefined || effort !== undefined) {
+        return { model, permission, effort };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 从 `src/shared/settingSwitchEffect.ts` 提取平台级 `EFFORT_SWITCH_EFFECT` 常量。 */
+export function parsePlatformEffortSwitchEffect(settingSwitchSource) {
+  const sf = ts.createSourceFile(
+    'settingSwitchEffect.ts',
+    String(settingSwitchSource ?? ''),
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || decl.name.text !== 'EFFORT_SWITCH_EFFECT' || !decl.initializer) {
+        continue;
+      }
+      return evalAstString(decl.initializer);
+    }
+  }
+  return undefined;
+}
+
+/** 读取指定引擎当前代码声明的三轴运行期设置切换生效方式（找不到 manifest 时返回 undefined）。 */
+export function parseEngineSettingSwitchEffects(engine, options = {}) {
+  let manifestSource = options.manifestSource;
+  if (manifestSource === undefined) {
+    const manifestsDir = options.manifestsDir ?? PATHS.manifestsDir;
+    const manifestPath = join(manifestsDir, `${engine}.manifest.ts`);
+    if (!existsSync(manifestPath)) return undefined;
+    manifestSource = readFileSync(manifestPath, 'utf8');
+  }
+  const parsed = parseManifestSettingSwitchEffects(manifestSource);
+  if (!parsed) return undefined;
+  let effort = parsed.effort;
+  if (effort === undefined) {
+    let settingSource = options.settingSwitchEffectSource;
+    if (settingSource === undefined) {
+      const settingPath = options.settingSwitchEffectFile ?? PATHS.settingSwitchEffectFile;
+      if (existsSync(settingPath)) settingSource = readFileSync(settingPath, 'utf8');
+    }
+    if (settingSource !== undefined) {
+      effort = parsePlatformEffortSwitchEffect(settingSource);
+    }
+  }
+  return {
+    ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(parsed.permission !== undefined ? { permission: parsed.permission } : {}),
+  };
+}
+
+function readSettingSwitchAuditData(options = {}) {
+  if (options.settingSwitchAudit !== undefined) return options.settingSwitchAudit;
+  const auditFile = options.settingSwitchAuditFile ?? PATHS.settingSwitchAuditFile;
+  if (!existsSync(auditFile)) return undefined;
+  return JSON.parse(readFileSync(auditFile, 'utf8'));
+}
+
+function resolveNonHotSettingSwitchesForEngine(engine, options = {}) {
+  const declared = options.settingSwitchEffects ?? parseEngineSettingSwitchEffects(engine, options);
+  if (!declared) return [];
+  const auditData = readSettingSwitchAuditData(options);
+  const engineEntries = auditData?.entries?.[engine] ?? {};
+  const platformDefaults = auditData?.platformDefaults ?? {};
+  const items = [];
+  for (const axis of SETTING_SWITCH_AXES) {
+    const value = declared[axis];
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    if (isSettingSwitchHot(axis, value)) continue;
+    const explicit = engineEntries?.[axis];
+    const inherited = explicit === undefined ? platformDefaults?.[axis] : undefined;
+    const meta = explicit ?? inherited;
+    const inheritedPlatformDefault = explicit === undefined && inherited !== undefined;
+    const cause = typeof meta?.cause === 'string' && SETTING_SWITCH_CAUSE_SET.has(meta.cause) ? meta.cause : 'unclassified';
+    const reason =
+      typeof meta?.reason === 'string' && meta.reason.trim() !== ''
+        ? meta.reason.trim()
+        : `引擎 manifest 将 ${axis} 切换声明为 ${value}，但 scripts/engine-setting-switch-audit.json 尚未登记结构化原因；须在 S1b 核对上游协议与本端适配器实现。`;
+    const featureFlag =
+      meta?.featureFlag && typeof meta.featureFlag === 'object'
+        ? {
+            key: String(meta.featureFlag.key ?? ''),
+            cliCommand: String(meta.featureFlag.cliCommand ?? ''),
+            expectedStage: normalizeFeatureStage(meta.featureFlag.expectedStage),
+            expectedEnabled: Boolean(meta.featureFlag.expectedEnabled),
+            ...(typeof meta.featureFlag.experimentalRpc === 'string' && meta.featureFlag.experimentalRpc.trim() !== ''
+              ? { experimentalRpc: meta.featureFlag.experimentalRpc.trim() }
+              : {}),
+          }
+        : undefined;
+    const actionable =
+      !inheritedPlatformDefault && ACTIONABLE_SETTING_SWITCH_CAUSES.includes(cause);
+    items.push({
+      engine,
+      axis,
+      declared: value,
+      cause,
+      reason,
+      actionable,
+      inheritedPlatformDefault,
+      ...(featureFlag ? { featureFlag } : {}),
+    });
+  }
+  return items;
+}
+
+/** 解析 `codex features list` 纯文本输出为 `Map<key, { key, stage, enabled }>`。 */
+export function parseCodexFeaturesListOutput(stdout) {
+  const map = new Map();
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^feature\b/i.test(line) || /^[-=]+$/.test(line)) continue;
+    const match = /^([a-z0-9_.-]+)\s+(.+?)\s+(true|false)$/i.exec(line);
+    if (!match) continue;
+    const key = match[1];
+    const stage = normalizeFeatureStage(match[2]);
+    const enabled = match[3].toLowerCase() === 'true';
+    map.set(key, { key, stage, enabled });
+  }
+  return map;
+}
+
+/** 对照 S1b 登记的 `featureFlagWatches` 与现场 CLI 输出，检测 stage / enabled 漂移。 */
+export function evaluateFeatureFlagWatches(watches, observedMap) {
+  const list = Array.isArray(watches) ? watches : [];
+  const map = observedMap instanceof Map ? observedMap : new Map();
+  const drifts = [];
+  const missing = [];
+  let checked = 0;
+  for (const watch of list) {
+    if (!watch || typeof watch.key !== 'string' || watch.key.trim() === '') continue;
+    const observed = map.get(watch.key);
+    if (!observed) {
+      missing.push({
+        engine: watch.engine,
+        axis: watch.axis,
+        key: watch.key,
+        expectedStage: normalizeFeatureStage(watch.expectedStage),
+        expectedEnabled: Boolean(watch.expectedEnabled),
+        ...(watch.experimentalRpc ? { experimentalRpc: watch.experimentalRpc } : {}),
+      });
+      continue;
+    }
+    checked += 1;
+    const expectedStage = normalizeFeatureStage(watch.expectedStage);
+    const expectedEnabled = Boolean(watch.expectedEnabled);
+    if (observed.stage !== expectedStage || observed.enabled !== expectedEnabled) {
+      drifts.push({
+        engine: watch.engine,
+        axis: watch.axis,
+        key: watch.key,
+        before: `${expectedStage}(${expectedEnabled})`,
+        after: `${observed.stage}(${observed.enabled})`,
+        expectedStage,
+        expectedEnabled,
+        observedStage: observed.stage,
+        observedEnabled: observed.enabled,
+        ...(watch.experimentalRpc ? { experimentalRpc: watch.experimentalRpc } : {}),
+      });
+    }
+  }
+  return { checked, drifts, missing };
+}
+
 /**
- * 汇总指定引擎的四张单一真源「未支持/降级/豁免/不可录」复查清单（纯只读）。
+ * 校验 `scripts/engine-setting-switch-audit.json` 与真实 `EngineManifest` / `EFFORT_SWITCH_EFFECT` 的一致性：
+ *   · 拒绝非法 cause、过短/空洞理由、未知引擎/轴、残缺 featureFlag；
+ *   · 反垃圾（契约 205 ②）：若引擎某轴已升格为热切（hot / live / live-pending），
+ *     仍残留旧非热切登记即报错；
+ *   · 同步列出 manifest 为非热切但尚未登记原因的 `unclassified` 项（供 S1b 显式提示）。
+ */
+export function checkSettingSwitchAuditConsistency(options = {}) {
+  const errors = [];
+  const unclassified = [];
+  const auditFile = options.settingSwitchAuditFile ?? PATHS.settingSwitchAuditFile;
+  const auditData = options.settingSwitchAudit ?? (existsSync(auditFile) ? JSON.parse(readFileSync(auditFile, 'utf8')) : undefined);
+  if (!auditData || typeof auditData !== 'object') {
+    return { ok: false, errors: [`缺少或无法解析 ${auditFile}`], unclassified };
+  }
+  const knownEngines = options.knownEngines ?? allEngines().map((item) => item.engine);
+  const knownEngineSet = new Set(knownEngines);
+  const entries = auditData.entries && typeof auditData.entries === 'object' ? auditData.entries : {};
+  const platformDefaults =
+    auditData.platformDefaults && typeof auditData.platformDefaults === 'object' ? auditData.platformDefaults : {};
+
+  const validateMeta = (label, meta) => {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+      errors.push(`${label}: 条目必须是对象`);
+      return;
+    }
+    if (!SETTING_SWITCH_CAUSE_SET.has(meta.cause)) {
+      errors.push(`${label}: 非法 cause=${String(meta.cause)}（允许 ${SETTING_SWITCH_CAUSES.join('|')}）`);
+    }
+    const reason = typeof meta.reason === 'string' ? meta.reason.trim() : '';
+    if (reason.length < 16 || SETTING_SWITCH_HOLLOW_REASON_RE.test(reason)) {
+      errors.push(`${label}: reason 过短或为空洞占位（至少 16 字且说明机制原因）`);
+    }
+    if (meta.featureFlag !== undefined) {
+      const ff = meta.featureFlag;
+      if (
+        !ff ||
+        typeof ff !== 'object' ||
+        typeof ff.key !== 'string' ||
+        ff.key.trim() === '' ||
+        typeof ff.cliCommand !== 'string' ||
+        ff.cliCommand.trim() === '' ||
+        typeof ff.expectedStage !== 'string' ||
+        !VALID_FEATURE_STAGES.has(normalizeFeatureStage(ff.expectedStage)) ||
+        typeof ff.expectedEnabled !== 'boolean'
+      ) {
+        errors.push(
+          `${label}: featureFlag 必须包含非空 key/cliCommand、合法 expectedStage（${[...VALID_FEATURE_STAGES].join('|')}）与布尔 expectedEnabled`,
+        );
+      }
+    }
+  };
+
+  for (const [axis, meta] of Object.entries(platformDefaults)) {
+    if (!SETTING_SWITCH_AXES.includes(axis)) {
+      errors.push(`platformDefaults.${axis}: 未知设置轴`);
+      continue;
+    }
+    validateMeta(`platformDefaults.${axis}`, meta);
+  }
+
+  let settingSource = options.settingSwitchEffectSource;
+  if (settingSource === undefined) {
+    const settingPath = options.settingSwitchEffectFile ?? PATHS.settingSwitchEffectFile;
+    if (existsSync(settingPath)) settingSource = readFileSync(settingPath, 'utf8');
+  }
+  const platformEffort = settingSource !== undefined ? parsePlatformEffortSwitchEffect(settingSource) : undefined;
+  if (settingSource !== undefined && platformEffort === undefined) {
+    errors.push('未能从 settingSwitchEffect.ts 解析 EFFORT_SWITCH_EFFECT（fail-closed）');
+  }
+  if (platformDefaults.effort !== undefined && isSettingSwitchHot('effort', platformEffort)) {
+    errors.push('platformDefaults.effort 已过期：EFFORT_SWITCH_EFFECT 已升格为 hot，必须移除旧条目');
+  }
+
+  for (const [engine, axesMap] of Object.entries(entries)) {
+    if (!knownEngineSet.has(engine)) {
+      errors.push(`entries.${engine}: 未知引擎（不在 ENGINE_TIER 中）`);
+      continue;
+    }
+    if (!axesMap || typeof axesMap !== 'object' || Array.isArray(axesMap)) {
+      errors.push(`entries.${engine}: 必须是对象`);
+      continue;
+    }
+    const declared =
+      options.declaredByEngine?.[engine] ?? parseEngineSettingSwitchEffects(engine, options);
+    for (const [axis, meta] of Object.entries(axesMap)) {
+      if (!SETTING_SWITCH_AXES.includes(axis)) {
+        errors.push(`entries.${engine}.${axis}: 未知设置轴`);
+        continue;
+      }
+      validateMeta(`entries.${engine}.${axis}`, meta);
+      const declaredVal = declared?.[axis];
+      if (declaredVal !== undefined && isSettingSwitchHot(axis, declaredVal)) {
+        errors.push(
+          `entries.${engine}.${axis} 已过期（反垃圾拦截）：当前 manifest 声明为 ${declaredVal}，必须删除陈旧非热切登记`,
+        );
+      }
+    }
+  }
+
+  for (const engine of knownEngines) {
+    const declared =
+      options.declaredByEngine?.[engine] ?? parseEngineSettingSwitchEffects(engine, options);
+    if (
+      !declared ||
+      typeof declared.model !== 'string' ||
+      declared.model.trim() === '' ||
+      typeof declared.permission !== 'string' ||
+      declared.permission.trim() === ''
+    ) {
+      errors.push(
+        `未能从 ${engine}.manifest.ts 解析 modelSwitchEffect / permissionSwitchEffect（fail-closed）`,
+      );
+      continue;
+    }
+    for (const axis of SETTING_SWITCH_AXES) {
+      const value = declared[axis];
+      if (typeof value !== 'string' || isSettingSwitchHot(axis, value)) continue;
+      if (entries?.[engine]?.[axis] === undefined && platformDefaults?.[axis] === undefined) {
+        unclassified.push({ engine, axis, declared: value });
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, errors, unclassified };
+}
+
+/**
+ * 汇总指定引擎的五张单一真源「未支持/降级/豁免/不可录/非热切设置切换」复查清单（纯只读）。
  * fail-closed：未知引擎或未能从 `ENGINE_CAPABILITIES` 解析到该引擎时抛错，绝不静默返回空清单。
  */
 export function buildUnsupportedCapabilityAudit(engine, options = {}) {
@@ -930,6 +1302,16 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
   const unrecordableScenarios = (gapsData.unrecordable ?? [])
     .filter((item) => item?.engine === engine)
     .map((item) => ({ scenario: String(item.scenario ?? ''), reason: String(item.reason ?? '') }));
+  const nonHotSettingSwitches = resolveNonHotSettingSwitchesForEngine(engine, options);
+  const actionableSettingSwitches = nonHotSettingSwitches.filter((item) => item.actionable).length;
+  const unclassifiedSettingSwitches = nonHotSettingSwitches.filter((item) => item.cause === 'unclassified').length;
+  const featureFlagWatches = nonHotSettingSwitches
+    .filter((item) => item.featureFlag !== undefined)
+    .map((item) => ({
+      engine,
+      axis: item.axis,
+      ...item.featureFlag,
+    }));
   const upstreamSource = resolveUpstreamAuditSource(engine, { repoRoot: options.repoRoot ?? ROOT });
   const sideChannels = Array.isArray(upstreamSource?.sideChannels) ? [...upstreamSource.sideChannels] : [];
 
@@ -940,6 +1322,8 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
     emulatedFaces,
     unsupportedSubagentFields,
     unsupportedSubagentStats,
+    nonHotSettingSwitches,
+    featureFlagWatches,
     sideChannels,
     waivedParityFaces,
     unrecordableScenarios,
@@ -949,6 +1333,9 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
       unsupportedSubagentFields: unsupportedSubagentFields.length,
       unsupportedSubagentStats: unsupportedSubagentStats.length,
       deferredSubagentStats,
+      nonHotSettingSwitches: nonHotSettingSwitches.length,
+      actionableSettingSwitches,
+      unclassifiedSettingSwitches,
       waivedParityFaces: waivedParityFaces.length,
       unrecordableScenarios: unrecordableScenarios.length,
       total:
@@ -956,6 +1343,7 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
         emulatedFaces.length +
         unsupportedSubagentFields.length +
         unsupportedSubagentStats.length +
+        nonHotSettingSwitches.length +
         waivedParityFaces.length +
         unrecordableScenarios.length,
     },
@@ -986,14 +1374,17 @@ export function classifyVersionJump(fromVersion, toVersion) {
 }
 
 export const CAPABILITY_SURFACE_FIELD_RE =
-  /(?:^|[._$/-])(?:capabilit(?:y|ies)?|promptCapabilit(?:y|ies)?|tools|commands|slash_commands|skills|methods|configOptions|agent_config|steer|plan|compact|fork|goal|swarm|tower|subagent|thinking|effort|modes|permissionMode|mcp|sessionStats|tokenUsage|totalTokens|totalToolUseCount|totalDurationMs|toolCalls|tool_use_result|subagent_progress|stepMetrics|subagentTiming)(?=$|[._$/-])/i;
+  /(?:^|[._$/-])(?:capabilit(?:y|ies)?|promptCapabilit(?:y|ies)?|tools|commands|slash_commands|skills|methods|configOptions|agent_config|steer|plan|compact|fork|goal|swarm|tower|subagent|thinking|effort|modes|permissionMode|mcp|sessionStats|tokenUsage|totalTokens|totalToolUseCount|totalDurationMs|toolCalls|tool_use_result|subagent_progress|stepMetrics|subagentTiming|switchModel|selectModel|setModel|set_model|modelSelection|modelSwitch|step_model_switching|next_step_settings|turn_settings|thread_settings|settings_update|featureFlags|experimentalApi)(?=$|[._$/-])/i;
 
-/** 从帧普查差异、旁路结构差、能力证据差与显式协议新增面中提取「可能解锁旧能力」的信号。 */
+/** 从帧普查差异、旁路结构差、能力证据差、实验性协议面、特性开关与显式协议新增面中提取「可能解锁旧能力」的信号。 */
 export function detectCapabilitySurfaceSignals({
   censusDiff,
   protocolDiffAdded = [],
   sideChannelDiff,
   capabilityEvidenceDiff,
+  experimentalDiff,
+  featureFlagDiff,
+  unclassifiedSettingSwitches = [],
 } = {}) {
   const signals = [];
   if (censusDiff && typeof censusDiff === 'object') {
@@ -1065,14 +1456,84 @@ export function detectCapabilitySurfaceSignals({
   if (Array.isArray(protocolDiffAdded) && protocolDiffAdded.length > 0) {
     signals.push(`protocol:diff 新增面：${protocolDiffAdded.slice(0, 8).join(', ')}`);
   }
+  const expSymbols = (Array.isArray(experimentalDiff) ? experimentalDiff : [])
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item.symbol === 'string') {
+        return item.status ? `${item.symbol}(${item.status})` : item.symbol;
+      }
+      return '';
+    })
+    .filter(Boolean);
+  if (expSymbols.length > 0) {
+    signals.push(`实验性协议面变化：${[...new Set(expSymbols)].slice(0, 8).join(', ')}`);
+  }
+  const rawFlagItems = Array.isArray(featureFlagDiff?.drifts)
+    ? featureFlagDiff.drifts
+    : Array.isArray(featureFlagDiff)
+      ? featureFlagDiff.filter((item) => typeof item === 'string' || item?.promoted === true || item?.observedEnabled !== undefined)
+      : [];
+  const flagTokens = rawFlagItems
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item.key === 'string') {
+        return item.after ? `${item.key}:${item.after}` : item.key;
+      }
+      return '';
+    })
+    .filter(Boolean);
+  if (flagTokens.length > 0) {
+    signals.push(`特性开关变化：${[...new Set(flagTokens)].slice(0, 8).join(', ')}`);
+  }
+  const missingFlagTokens = Array.isArray(featureFlagDiff?.missing)
+    ? featureFlagDiff.missing
+        .map((item) => (typeof item === 'string' ? item : item?.key))
+        .filter(Boolean)
+    : [];
+  if (missingFlagTokens.length > 0) {
+    signals.push(`特性开关缺失(可能已毕业/改名)：${[...new Set(missingFlagTokens)].slice(0, 8).join(', ')}`);
+  }
+  const flagErrors = Array.isArray(featureFlagDiff?.errors)
+    ? featureFlagDiff.errors.filter((item) => typeof item === 'string' && item.trim() !== '')
+    : [];
+  if (flagErrors.length > 0) {
+    signals.push(`特性开关探针失败：${[...new Set(flagErrors)].slice(0, 4).join(', ')}`);
+  }
+  const unclassifiedAxes = (Array.isArray(unclassifiedSettingSwitches) ? unclassifiedSettingSwitches : [])
+    .map((item) =>
+      typeof item === 'string'
+        ? item
+        : item?.axis
+          ? `${item.engine ?? ''}.${item.axis}SwitchEffect`.replace(/^\./, '')
+          : '',
+    )
+    .filter(Boolean);
+  if (unclassifiedAxes.length > 0) {
+    signals.push(`未归因非热切设置轴：${[...new Set(unclassifiedAxes)].slice(0, 8).join(', ')}`);
+  }
   return signals;
 }
 
 /**
  * 评估升级体检是否应触发 S1b「未支持/降级能力复查」：
- *   · required（强制复查）：主版本跃迁 / 0.x 次版本跃迁 / 协议或能力位出现新增面；
+ *   · required（强制复查）：主版本跃迁 / 0.x 次版本跃迁 / 协议或能力位出现新增面 /
+ *     实验性协议面或特性开关漂移或缺失 / 存在未归因非热切设置轴；
  *   · recommended（提示按需复查）：普通 minor 跃迁且无上述强信号；
  *   · none：同版本、patch 小版本或未知版本且无新增协议/能力面信号。
+ *
+ * @param {{
+ *   engine: string;
+ *   fromVersion?: string;
+ *   toVersion?: string;
+ *   censusDiff?: any;
+ *   protocolDiffAdded?: string[];
+ *   sideChannelDiff?: any;
+ *   capabilityEvidenceDiff?: any;
+ *   experimentalDiff?: any[];
+ *   featureFlagDiff?: any;
+ *   audit?: any;
+ *   [key: string]: any;
+ * }} params
  */
 export function assessUnsupportedCapabilityRecheck({
   engine,
@@ -1082,15 +1543,29 @@ export function assessUnsupportedCapabilityRecheck({
   protocolDiffAdded,
   sideChannelDiff,
   capabilityEvidenceDiff,
+  experimentalDiff,
+  featureFlagDiff,
   audit,
   ...auditOptions
 }) {
   const versionJump = classifyVersionJump(fromVersion, toVersion);
+  const preResolvedAudit =
+    audit ??
+    (versionJump.kind !== 'same' && versionJump.kind !== 'unknown'
+      ? buildUnsupportedCapabilityAudit(engine, auditOptions)
+      : undefined);
+  const unclassifiedSettingSwitches =
+    versionJump.kind === 'same'
+      ? []
+      : (preResolvedAudit?.nonHotSettingSwitches ?? []).filter((item) => item.cause === 'unclassified');
   const surfaceSignals = detectCapabilitySurfaceSignals({
     censusDiff,
     protocolDiffAdded,
     sideChannelDiff,
     capabilityEvidenceDiff,
+    experimentalDiff,
+    featureFlagDiff,
+    unclassifiedSettingSwitches,
   });
   const reasons = [];
   if (versionJump.kind === 'major') {
@@ -1109,7 +1584,7 @@ export function assessUnsupportedCapabilityRecheck({
     reasons.push(`普通次版本跃迁（${versionJump.from} → ${versionJump.to}），建议按需复查`);
   }
   const resolvedAudit =
-    level === 'none' ? undefined : (audit ?? buildUnsupportedCapabilityAudit(engine, auditOptions));
+    level === 'none' ? undefined : (preResolvedAudit ?? buildUnsupportedCapabilityAudit(engine, auditOptions));
   return {
     engine,
     level,
@@ -1139,6 +1614,9 @@ function selftest() {
       gapsFile: join(root, 'scripts', 'engine-scenario-gaps.json'),
       tiersFile: join(root, 'src', 'shared', 'engineTiers.ts'),
       capabilitiesFile: join(root, 'src', 'shared', 'engineCapabilities.ts'),
+      manifestsDir: join(root, 'src', 'shared', 'engines'),
+      settingSwitchEffectFile: join(root, 'src', 'shared', 'settingSwitchEffect.ts'),
+      settingSwitchAuditFile: join(root, 'scripts', 'engine-setting-switch-audit.json'),
       observerFile: join(root, 'scripts', 'engine-recorders', 'observer.mjs'),
       capabilityBaselineFile: join(root, 'scripts', 'engine-capability-scenario-baseline.json'),
       output: join(root, 'scripts', 'engine-scenario-coverage.json'),
@@ -1470,6 +1948,170 @@ function selftest() {
       sideChannelDiff: { addedKeys: [], removedKeys: ['antigravity.subagent.brain:input_tokens'] },
     });
     assertEq(removedSideSignals.length > 0, true, 'sideChannelDiff removedKeys 必须触发 S1b 退化信号');
+
+    // 运行期设置切换 S1b 审计 + 反垃圾 + featureFlag 观测正反例
+    const realSwitchConsistency = checkSettingSwitchAuditConsistency();
+    assertEq(
+      realSwitchConsistency.ok,
+      true,
+      `真实仓库 engine-setting-switch-audit.json 校验失败：${realSwitchConsistency.errors.join('；')}`,
+    );
+    const realCodexAudit = buildUnsupportedCapabilityAudit('codex');
+    assertEq(
+      realCodexAudit.nonHotSettingSwitches.some(
+        (item) => item.axis === 'model' && item.cause === 'experimental-disabled',
+      ),
+      true,
+      '真实仓库 codex S1b 清单必须包含 experimental-disabled 的 model 设置切换项',
+    );
+    assertEq(
+      realCodexAudit.featureFlagWatches.some(
+        (w) => w.key === 'step_model_switching' && w.experimentalRpc === 'turn/settings/update',
+      ),
+      true,
+      '真实仓库 codex S1b 清单必须登记 step_model_switching / turn/settings/update 观测项',
+    );
+    assertEq(
+      UPSTREAM_AUDIT_SOURCES.opencode.focusPaths.includes('packages/core/src/session'),
+      true,
+      'opencode 上游核查路径必须包含 packages/core/src/session',
+    );
+    assertEq(
+      UPSTREAM_AUDIT_SOURCES.codex.focusPaths.includes('codex-rs/app-server-protocol/src/protocol') &&
+        UPSTREAM_AUDIT_SOURCES.codex.focusPaths.includes('codex-rs/features/src'),
+      true,
+      'codex 上游核查路径必须包含 protocol 源码与 features 源码',
+    );
+    // 反例 1：引擎已升格为 hot，audit JSON 仍留旧登记 → 必须被反垃圾拦下
+    const staleCheck = checkSettingSwitchAuditConsistency({
+      knownEngines: ['codex'],
+      declaredByEngine: { codex: { model: 'hot', effort: 'next-turn', permission: 'next-turn' } },
+      settingSwitchEffectSource: "export const EFFORT_SWITCH_EFFECT = 'next-turn';",
+      settingSwitchAudit: {
+        entries: {
+          codex: {
+            model: {
+              cause: 'experimental-disabled',
+              reason: '旧的实验性特性开关未启用说明（已过时应被反垃圾拦截）',
+            },
+          },
+        },
+      },
+    });
+    assertEq(staleCheck.ok, false, 'manifest 已升格 hot 但 audit 残留旧项必须被反垃圾拦截');
+    assertEq(
+      staleCheck.errors.some((e) => e.includes('反垃圾')),
+      true,
+      '反垃圾错误须明示过期登记',
+    );
+    // 反例 2：manifest 无法解析 modelSwitchEffect / permissionSwitchEffect 时必须 fail-closed 报错
+    const unparseableManifestCheck = checkSettingSwitchAuditConsistency({
+      knownEngines: ['codex'],
+      manifestSource: 'export const CODEX_MANIFEST = buildManifest();',
+      settingSwitchEffectSource: "export const EFFORT_SWITCH_EFFECT = 'next-turn';",
+      settingSwitchAudit: { entries: {} },
+    });
+    assertEq(unparseableManifestCheck.ok, false, 'manifest 解析失败必须 fail-closed 报错');
+    assertEq(
+      unparseableManifestCheck.errors.some((e) => e.includes('fail-closed')),
+      true,
+      'manifest 解析失败错误须标明 fail-closed',
+    );
+    // 反例 3：manifest 声明 next-turn 但未在 audit 登记原因 → 标为 unclassified 并触发 S1b required
+    const unclassifiedAudit = buildUnsupportedCapabilityAudit('codex', {
+      settingSwitchEffects: { model: 'next-turn', effort: 'hot', permission: 'live' },
+      settingSwitchAudit: { entries: {} },
+    });
+    assertEq(unclassifiedAudit.counts.unclassifiedSettingSwitches, 1, '未登记非热切轴必须计为 unclassified');
+    assertEq(
+      assessUnsupportedCapabilityRecheck({
+        engine: 'codex',
+        fromVersion: '0.179.0',
+        toVersion: '0.179.1',
+        audit: unclassifiedAudit,
+      }).level,
+      'required',
+      '存在 unclassified 非热切设置轴时即便 patch 升级也必须触发 S1b required',
+    );
+    // 反例 3：codex features list 漂移检测与复合设置字段信号
+    const parsedFlags = parseCodexFeaturesListOutput(
+      'step_model_switching                     under development  false\n' +
+        'multi_agent_v2                           stable             true\n',
+    );
+    assertEq(parsedFlags.get('step_model_switching')?.stage, 'under-development', '解析 under development 阶段');
+    assertEq(parsedFlags.get('step_model_switching')?.enabled, false, '解析 false 开关值');
+    const noDrift = evaluateFeatureFlagWatches(realCodexAudit.featureFlagWatches, parsedFlags);
+    assertEq(noDrift.drifts.length, 0, '特性未变化时零漂移');
+    const flippedFlags = parseCodexFeaturesListOutput(
+      'step_model_switching                     stable             true\n',
+    );
+    const drifted = evaluateFeatureFlagWatches(realCodexAudit.featureFlagWatches, flippedFlags);
+    assertEq(drifted.drifts.length > 0, true, 'step_model_switching 翻转为 stable/true 必须检出漂移');
+    assertEq(
+      assessUnsupportedCapabilityRecheck({
+        engine: 'codex',
+        fromVersion: '0.179.0',
+        toVersion: '0.179.1',
+        audit: realCodexAudit,
+        featureFlagDiff: drifted,
+      }).level,
+      'required',
+      'featureFlagDiff 漂移必须触发 S1b required',
+    );
+    // 反例 4：特性开关毕业删除（missing）与非法 expectedStage 均须 fail-closed
+    const missingFlags = evaluateFeatureFlagWatches(realCodexAudit.featureFlagWatches, new Map());
+    assertEq(missingFlags.missing.length > 0, true, '缺失观测特性开关必须进入 missing');
+    assertEq(
+      assessUnsupportedCapabilityRecheck({
+        engine: 'codex',
+        fromVersion: '0.179.0',
+        toVersion: '0.179.1',
+        audit: realCodexAudit,
+        featureFlagDiff: missingFlags,
+      }).level,
+      'required',
+      '特性开关缺失（可能已毕业删除）必须触发 S1b required',
+    );
+    const badStageCheck = checkSettingSwitchAuditConsistency({
+      knownEngines: ['codex'],
+      declaredByEngine: { codex: { model: 'next-turn', effort: 'next-turn', permission: 'next-turn' } },
+      settingSwitchEffectSource: "export const EFFORT_SWITCH_EFFECT = 'next-turn';",
+      settingSwitchAudit: {
+        entries: {
+          codex: {
+            model: {
+              cause: 'experimental-disabled',
+              reason: 'Codex 回合内切换受实验特性开关门控，此处测试非法阶段名',
+              featureFlag: {
+                key: 'step_model_switching',
+                cliCommand: 'codex features list',
+                expectedStage: 'under-dev-typo',
+                expectedEnabled: false,
+              },
+            },
+          },
+        },
+      },
+    });
+    assertEq(badStageCheck.ok, false, '非法 expectedStage 必须被 checkSettingSwitchAuditConsistency 拒绝');
+    assertEq(
+      detectCapabilitySurfaceSignals({
+        censusDiff: {
+          frameTypesAdded: [],
+          unclassifiedFrames: [],
+          fieldDiffs: { 'in:rpc:turn': { addedFields: ['params.next_step_settings'] } },
+        },
+      }).length > 0,
+      true,
+      '高信噪比复合设置字段 next_step_settings 必须触发 S1b 信号',
+    );
+    assertEq(
+      detectCapabilitySurfaceSignals({
+        experimentalDiff: [{ symbol: 'turn/settings/update', status: 'removed' }],
+      }).length > 0,
+      true,
+      'experimentalDiff 协议面变化必须触发 S1b 信号',
+    );
     console.log('engine-scenario-coverage selftest：全部通过');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1519,6 +2161,13 @@ if (invokedDirectly && argv.includes('--selftest')) {
     console.error(`[engine-scenario-coverage] 严格档未通过：${strictFailures.join(' / ')}`);
     process.exit(1);
   }
+  const settingAuditCheck = checkSettingSwitchAuditConsistency();
+  if (!settingAuditCheck.ok) {
+    console.error(
+      `[engine-scenario-coverage] 运行期设置切换审计表校验未通过：\n  ${settingAuditCheck.errors.join('\n  ')}`,
+    );
+    process.exit(1);
+  }
   if (existsSync(PATHS.capabilityBaselineFile)) {
     const baseline = JSON.parse(readFileSync(PATHS.capabilityBaselineFile, 'utf8'));
     const capGaps = buildNativeCapabilityGaps();
@@ -1530,6 +2179,13 @@ if (invokedDirectly && argv.includes('--selftest')) {
   }
 } else if (argv.includes('--write-capability-baseline')) {
   const current = buildNativeCapabilityGaps();
+  const settingAuditCheck = checkSettingSwitchAuditConsistency();
+  if (!settingAuditCheck.ok) {
+    console.error(
+      `[engine-scenario-coverage] 运行期设置切换审计表校验未通过：\n  ${settingAuditCheck.errors.join('\n  ')}`,
+    );
+    process.exit(1);
+  }
   if (existsSync(PATHS.capabilityBaselineFile)) {
     const prev = JSON.parse(readFileSync(PATHS.capabilityBaselineFile, 'utf8'));
     if (current.totalGaps > prev.totalGaps) {

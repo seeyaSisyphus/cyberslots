@@ -349,6 +349,9 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     ...(meta.capabilityProbe && typeof meta.capabilityProbe === 'object'
       ? { capabilityProbe: meta.capabilityProbe }
       : {}),
+    ...(meta.modelSwitchProbe && typeof meta.modelSwitchProbe === 'object'
+      ? { modelSwitchProbe: meta.modelSwitchProbe }
+      : {}),
     ...(meta.sideChannelSchema && typeof meta.sideChannelSchema === 'object'
       ? { sideChannelSchema: meta.sideChannelSchema }
       : {}),

@@ -49,6 +49,7 @@ import {
   RecorderErrorCode,
   SCENARIO_DEFINITIONS,
   WireRecorder,
+  analyzeModelHotSwitchWire,
   assertOutputWritable,
   assertRequiredChannels,
   assertScenarioOutcome,
@@ -696,7 +697,13 @@ describe('CLI 参数与 selftest', () => {
     expect(engineDefaults('dsh').normalizer).toBe('dsh.normalizeFollowItem');
     expect(engineDefaults('omp').protocolGen).toBe('omp.rpc.v2');
     for (const scenario of Object.keys(SCENARIO_DEFINITIONS) as Array<keyof typeof SCENARIO_DEFINITIONS>) {
-      const parsed = parseArgs(['--engine', 'omp', '--scenario', scenario]);
+      const parsed = parseArgs([
+        '--engine',
+        'omp',
+        '--scenario',
+        scenario,
+        ...(scenario === 'model-hot-switch' ? ['--switch-model-id', 'alt/model'] : []),
+      ]);
       expect(parsed.prompt).toBe(defaultScenarioPrompt(scenario, 'omp'));
     }
     expect(parseArgs(['--engine', 'kimi', '--scenario', 'basic-turn']).output).toContain(
@@ -1207,5 +1214,398 @@ describe('subagent-stats 探针与脱敏 sideChannelSchema', () => {
     expect(schema.keyPaths).toContain('tool_calls[].name');
     expect(schema.keyPaths).toContain('tool_calls[].type');
     expect(schema.keyPaths.some((p: string) => p.includes('SecretCmd') || p.includes('private.txt') || p.includes('DynamicKey') || p.includes('tool_calls[].parameters'))).toBe(false);
+  });
+});
+
+describe('model-hot-switch 回合内切模探针与 wire 分析', () => {
+  it('CLI 接受 --switch-model-id 并拒绝与 --model-id 同值', () => {
+    const ok = parseArgs([
+      '--engine',
+      'opencode',
+      '--scenario',
+      'model-hot-switch',
+      '--model-id',
+      'p/model-a',
+      '--switch-model-id',
+      'p/model-b',
+    ]);
+    expect(ok.switchModelId).toBe('p/model-b');
+    expect(() =>
+      parseArgs([
+        '--engine',
+        'opencode',
+        '--scenario',
+        'model-hot-switch',
+        '--model-id',
+        'p/model-a',
+        '--switch-model-id',
+        'p/model-a',
+      ]),
+    ).toThrow(/不能与 --model-id 相同/);
+  });
+
+  it('runScenario 在前台工具执行窗口内调用 adapter.setModel；无工具窗或缺 --switch-model-id 均 fail-closed', async () => {
+    const switched: string[] = [];
+    const obs = createScenarioObserver('model-hot-switch', 'dsh');
+    const adapter = {
+      async prompt(): Promise<void> {
+        obs.emit({ type: 'models.update', current: 'p/model-a', available: [] });
+        obs.emit({ type: 'turn.started', turnId: 1 });
+        obs.emit({ type: 'tool.upsert', toolCallId: 'c1', toolName: 'bash', status: 'in_progress' });
+        await new Promise((done) => setTimeout(done, 10));
+        obs.emit({ type: 'tool.upsert', toolCallId: 'c1', toolName: 'bash', status: 'completed' });
+        obs.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      },
+      async setModel(m: string): Promise<void> {
+        switched.push(m);
+      },
+      answerPermission(): void {},
+    };
+    bindScenarioAnswerer(obs, adapter);
+    await runScenario(
+      adapter,
+      { scenario: 'model-hot-switch', prompt: 'x', switchModelId: 'p/model-b' },
+      obs,
+      { settleMs: 0, activityTimeoutMs: 500, getFrameCount: () => 1 },
+    );
+    expect(switched).toEqual(['p/model-b']);
+    expect(obs.report.modelSwitchProbe).toMatchObject({
+      initialModelId: 'p/model-a',
+      targetModelId: 'p/model-b',
+      invokedDuringTool: true,
+      setModelSettled: true,
+      switchAtFrame: 1,
+    });
+    expect(() => assertScenarioOutcome('model-hot-switch', obs.report, tempDir(), 'dsh')).not.toThrow();
+
+    // 缺少 --switch-model-id 时在调 adapter.prompt() 前即 fail-closed（零 token 浪费）
+    const obsMissing = createScenarioObserver('model-hot-switch', 'dsh');
+    let promptCalled = false;
+    const adapterMissing = {
+      async prompt(): Promise<void> {
+        promptCalled = true;
+      },
+      async setModel(): Promise<void> {},
+      answerPermission(): void {},
+    };
+    await expect(
+      runScenario(adapterMissing, { scenario: 'model-hot-switch', prompt: 'x' }, obsMissing, {
+        settleMs: 0,
+        activityTimeoutMs: 500,
+      }),
+    ).rejects.toThrow(/--switch-model-id/);
+    expect(promptCalled).toBe(false);
+
+    // parseArgs 阶段即拒绝 model-hot-switch 缺失 --switch-model-id
+    expect(() => parseArgs(['--engine', 'opencode', '--scenario', 'model-hot-switch'])).toThrow(/--switch-model-id/);
+
+    // 实测初始模型与目标模型相同（如引擎忽略 --model-id）→ 拒绝假绿
+    const obsSameActual = createScenarioObserver('model-hot-switch', 'dsh');
+    const adapterSameActual = {
+      async prompt(): Promise<void> {
+        obsSameActual.emit({ type: 'models.update', current: 'deepseek-official/wb/g:deepseek-flash' });
+        obsSameActual.emit({ type: 'tool.upsert', toolCallId: 'c1', toolName: 'bash', status: 'in_progress' });
+        await new Promise((done) => setTimeout(done, 10));
+        obsSameActual.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      },
+      async setModel(): Promise<void> {},
+      answerPermission(): void {},
+    };
+    await expect(
+      runScenario(
+        adapterSameActual,
+        {
+          scenario: 'model-hot-switch',
+          prompt: 'x',
+          modelId: 'deepseek-official/wb/g:deepseek-pro',
+          switchModelId: 'deepseek-official/wb/g:deepseek-flash',
+        },
+        obsSameActual,
+        { settleMs: 0, activityTimeoutMs: 500 },
+      ),
+    ).rejects.toThrow(/实测初始模型/);
+
+    // writeRecording 必须持久化 meta.modelSwitchProbe 至 snapshot.json
+    const persistDir = join(tempDir(), 'hot-switch-snap');
+    const rec = new WireRecorder();
+    rec.record('proc', 'out', { id: 1, method: 'turn/settings/update', params: { model: 'gpt-5-mini' } });
+    rec.record('proc', 'in', { id: 1, result: { status: 'targetUnavailable' } });
+    writeRecording(persistDir, rec, {
+      engine: 'codex',
+      scenario: 'model-hot-switch',
+      description: 'hot switch persist',
+      normalizer: 'codex.wire',
+      modelSwitchProbe: {
+        initialModelId: 'gpt-5',
+        targetModelId: 'gpt-5-mini',
+        invokedDuringTool: true,
+        setModelSettled: true,
+        setModelReturnedEffect: 'next-turn',
+        wireAnalysis: { verdict: 'next-turn-only', outboundSwitchCount: 1 },
+      },
+    });
+    const writtenSnap = JSON.parse(readFileSync(join(persistDir, 'snapshot.json'), 'utf8'));
+    expect(writtenSnap.modelSwitchProbe).toMatchObject({
+      initialModelId: 'gpt-5',
+      targetModelId: 'gpt-5-mini',
+      setModelReturnedEffect: 'next-turn',
+      wireAnalysis: { verdict: 'next-turn-only', outboundSwitchCount: 1 },
+    });
+
+    // 回合未触发前台工具就结束 → fail-closed
+    const obsNoTool = createScenarioObserver('model-hot-switch', 'dsh');
+    const adapterNoTool = {
+      async prompt(): Promise<void> {
+        obsNoTool.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      },
+      async setModel(): Promise<void> {},
+      answerPermission(): void {},
+    };
+    await expect(
+      runScenario(
+        adapterNoTool,
+        { scenario: 'model-hot-switch', prompt: 'x', switchModelId: 'p/model-b' },
+        obsNoTool,
+        { settleMs: 0, activityTimeoutMs: 500 },
+      ),
+    ).rejects.toThrow(/前台工具开卡前/);
+  });
+
+  it('analyzeModelHotSwitchWire 四态精准分流（含首启帧隔离、DSH/Claude 真实形状、跨 provider 同裸名防误判）', () => {
+    // 1. DSH 真实帧形态：assistant/message(source) 与 request/header(config)
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { url: 'http://127.0.0.1/api/session/selectModel', body: {} } },
+          {
+            channel: 'ws',
+            direction: 'in',
+            payload: {
+              value: {
+                type: 'event',
+                event: {
+                  type: 'assistant/message',
+                  data: { step: 2, message: { source: { provider: 'deepseek-official', model: 'wb/g:deepseek-pro' } } },
+                },
+              },
+            },
+          },
+        ],
+        {
+          initialModelId: 'deepseek-official/wb/g:deepseek-flash',
+          targetModelId: 'deepseek-official/wb/g:deepseek-pro',
+          switchAtFrame: 0,
+          setModelSettled: true,
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'hot-observed',
+      outboundSwitchLabels: ['http:session/selectModel'],
+      targetObservedInStep: true,
+    });
+
+    // 2. 启动期切模帧（i < switchAtFrame）绝不得冒充回合内热切 RPC
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://127.0.0.1/api/session/s1/model', body: {} } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=8>', id: 'model-a' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=8>', id: 'model-a' } } } },
+        ],
+        {
+          initialModelId: 'p/model-a',
+          targetModelId: 'p/model-b',
+          switchAtFrame: 2,
+          switchDoneAtFrame: 2,
+          setModelSettled: true,
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'next-turn-only',
+      outboundSwitchCount: 0,
+      targetObservedInStep: false,
+    });
+
+    // 3. Claude stream_event(message_start) 与 result.modelUsage 带 [1M] 上下文后缀
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'proc', direction: 'out', payload: { type: 'control_request', request: { subtype: 'set_model', model: 'k3.1-pro' } } },
+          { channel: 'proc', direction: 'in', payload: { type: 'result', modelUsage: { 'k3.1-pro[1M]': { inputTokens: 100 } } } },
+        ],
+        { initialModelId: 'sonnet', targetModelId: 'k3.1-pro', switchAtFrame: 0, setModelSettled: true },
+      ).verdict,
+    ).toBe('hot-observed');
+
+    // 4. 跨 provider 同裸名不得误判 hot-observed；OpenCode 脱敏缺 provider 下支持多段斜杠且防跨 provider 假绿
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'rpc', direction: 'out', payload: { type: 'set_model' } },
+          { channel: 'rpc', direction: 'in', payload: { type: 'message_start', message: { role: 'assistant', provider: 'openai', model: 'same-leaf' } } },
+        ],
+        { initialModelId: 'openai/same-leaf', targetModelId: 'anthropic/same-leaf', switchAtFrame: 0, setModelSettled: true },
+      ).verdict,
+    ).toBe('next-turn-only');
+
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://127.0.0.1/api/session/s1/model', body: {} } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=10>', id: 'anthropic/claude-opus-4' } } } },
+        ],
+        {
+          initialModelId: 'openrouter/anthropic/claude-sonnet-4',
+          targetModelId: 'openrouter/anthropic/claude-opus-4',
+          switchAtFrame: 0,
+          setModelSettled: true,
+        },
+      ).verdict,
+    ).toBe('hot-observed');
+
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://127.0.0.1/api/session/s1/model', body: {} } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=8>', id: 'deepseek-v3' } } } },
+        ],
+        {
+          initialModelId: 'providerA/deepseek-v3',
+          targetModelId: 'providerB/deepseek-v3',
+          switchAtFrame: 0,
+          setModelSettled: true,
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'rpc-sent-unconfirmed',
+      ambiguousProviderSwitch: true,
+      targetObservedInStep: false,
+    });
+
+    // 5. Kimi 真实 set.debug（provider="openai" 为 SDK 协议族，且跳过 finish_reason="tool_use" 的 Step 1 滞后帧）
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { method: 'PATCH', url: 'http://127.0.0.1/api/v1/sessions/s1/profile', body: { agent_config: { model: 'deepseek/deepseek-pro' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'item.updated', set: { debug: { provider: 'openai', model: 'deepseek-flash', finish_reason: 'tool_use' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'item.updated', set: { debug: { provider: 'openai', model: 'deepseek-pro', finish_reason: 'end_turn' } } } },
+        ],
+        {
+          initialModelId: 'deepseek/deepseek-flash',
+          targetModelId: 'deepseek/deepseek-pro',
+          switchAtFrame: 0,
+          setModelSettled: true,
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'hot-observed',
+      targetObservedInStep: true,
+      initialObservedAfterSwitch: false,
+    });
+
+    // 6. OMP/Pi 真实滞后 turn_end(stopReason="toolUse") 不污染切后判定
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'rpc', direction: 'out', payload: { type: 'set_model' } },
+          { channel: 'rpc', direction: 'in', payload: { type: 'turn_end', message: { role: 'assistant', provider: 'deepseek', model: 'deepseek-flash', stopReason: 'toolUse' } } },
+          { channel: 'rpc', direction: 'in', payload: { type: 'message_start', message: { role: 'assistant', provider: 'deepseek', model: 'deepseek-pro', stopReason: 'stop' } } },
+        ],
+        {
+          initialModelId: 'deepseek/deepseek-flash',
+          targetModelId: 'deepseek/deepseek-pro',
+          switchAtFrame: 0,
+          setModelSettled: true,
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'hot-observed',
+      initialObservedAfterSwitch: false,
+    });
+
+    // 7. Codex 真实协议：thread/settings/update 仅服务下回合，turn/settings/update 返 error / targetUnavailable 判 next-turn-only
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'proc', direction: 'out', payload: { id: 1, method: 'thread/settings/update', params: { threadId: 't1', model: 'gpt-5-mini' } } },
+          { channel: 'proc', direction: 'in', payload: { id: 1, result: {} } },
+          { channel: 'proc', direction: 'out', payload: { id: 2, method: 'turn/settings/update', params: { threadId: 't1', turnId: 'u1', model: 'gpt-5-mini' } } },
+          { channel: 'proc', direction: 'in', payload: { id: 2, error: { code: -32600, message: 'feature disabled' } } },
+        ],
+        {
+          initialModelId: 'gpt-5',
+          targetModelId: 'gpt-5-mini',
+          switchAtFrame: 0,
+          setModelSettled: true,
+          setModelReturnedEffect: 'next-turn',
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'next-turn-only',
+      nextTurnOutboundLabels: ['proc:thread/settings/update'],
+      rejectedMidTurnRpcs: [{ label: 'proc:turn/settings/update', reason: 'rpc-error' }],
+    });
+
+    // Codex 若 turn/settings/update 返回 applied 但入站不带模型字段 → rpc-sent-unconfirmed
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'proc', direction: 'out', payload: { id: 1, method: 'thread/settings/update', params: { threadId: 't1', model: 'gpt-5-mini' } } },
+          { channel: 'proc', direction: 'out', payload: { id: 2, method: 'turn/settings/update', params: { threadId: 't1', turnId: 'u1', model: 'gpt-5-mini' } } },
+          { channel: 'proc', direction: 'in', payload: { id: 2, result: { status: 'applied' } } },
+        ],
+        {
+          initialModelId: 'gpt-5',
+          targetModelId: 'gpt-5-mini',
+          switchAtFrame: 0,
+          setModelSettled: true,
+          setModelReturnedEffect: 'hot',
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'rpc-sent-unconfirmed',
+      outboundSwitchLabels: ['proc:turn/settings/update'],
+    });
+
+    // 8. 切前 Step 1 本就跑在目标模型上（initialAlreadyTarget）→ 拒绝假绿 hot-observed
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'ws', direction: 'in', payload: { value: { type: 'event', event: { type: 'assistant/message', data: { step: 1, message: { source: { provider: 'deepseek-official', model: 'wb/g:deepseek-flash' } } } } } } },
+          { channel: 'http', direction: 'out', payload: { url: 'http://127.0.0.1/api/session/selectModel', body: {} } },
+          { channel: 'ws', direction: 'in', payload: { value: { type: 'event', event: { type: 'assistant/message', data: { step: 2, message: { source: { provider: 'deepseek-official', model: 'wb/g:deepseek-flash' } } } } } } },
+        ],
+        {
+          initialModelId: 'deepseek-official/wb/g:deepseek-pro',
+          targetModelId: 'deepseek-official/wb/g:deepseek-flash',
+          switchAtFrame: 1,
+          setModelSettled: true,
+        },
+      ),
+    ).toMatchObject({
+      verdict: 'rpc-sent-unconfirmed',
+      initialAlreadyTarget: true,
+    });
+
+    expect(
+      analyzeModelHotSwitchWire(
+        [
+          { channel: 'proc', direction: 'out', payload: { method: 'session/set_model', params: { modelId: 'gemini-pro' } } },
+          { channel: 'proc', direction: 'in', payload: { method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk' } } } },
+        ],
+        { initialModelId: 'gemini-flash', targetModelId: 'gemini-pro', switchAtFrame: 0, setModelSettled: true },
+      ),
+    ).toMatchObject({
+      verdict: 'rpc-sent-unconfirmed',
+      outboundSwitchCount: 1,
+    });
+
+    expect(
+      analyzeModelHotSwitchWire([], {
+        initialModelId: 'a',
+        targetModelId: 'b',
+        setModelSettled: false,
+      }).verdict,
+    ).toBe('switch-failed');
   });
 });

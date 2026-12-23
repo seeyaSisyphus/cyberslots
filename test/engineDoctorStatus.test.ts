@@ -5,11 +5,22 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  computeDoctorExitCode,
   deriveStage,
+  formatCapabilityAuditMarkdown,
   formatStatusMarkdown,
+  formatUnsupportedCapabilityRecheckMarkdown,
   getUpgradeStatus,
   parseArgs,
+  probeWatchedFeatureFlags,
 } from '../scripts/engine-doctor.mjs';
+import {
+  assessUnsupportedCapabilityRecheck,
+  buildUnsupportedCapabilityAudit,
+  checkSettingSwitchAuditConsistency,
+  evaluateFeatureFlagWatches,
+  parseCodexFeaturesListOutput,
+} from '../scripts/engine-scenario-coverage.mjs';
 
 let tempDir: string;
 
@@ -334,5 +345,146 @@ describe('engine-doctor --status 台账真源状态机', () => {
         expect(() => parseArgs(tokens.slice(2))).not.toThrow();
       }
     }
+  });
+});
+
+describe('S1b 运行期设置切换审计与特性开关漂移检测', () => {
+  it('真实仓库 setting-switch 审计表通过反垃圾校验且 codex 清单展示实验开关观测项', () => {
+    const consistency = checkSettingSwitchAuditConsistency();
+    expect(consistency.ok, consistency.errors.join('；')).toBe(true);
+    expect(consistency.errors).toEqual([]);
+
+    const codexAudit = buildUnsupportedCapabilityAudit('codex');
+    expect(codexAudit.nonHotSettingSwitches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          axis: 'model',
+          declared: 'next-turn',
+          cause: 'experimental-disabled',
+          actionable: true,
+        }),
+      ]),
+    );
+    expect(codexAudit.featureFlagWatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          key: 'step_model_switching',
+          experimentalRpc: 'turn/settings/update',
+          expectedEnabled: false,
+        }),
+      ]),
+    );
+
+    const md = formatCapabilityAuditMarkdown(codexAudit, { standalone: true }).join('\n');
+    expect(md).toContain('### 6. `settingSwitchEffects`');
+    expect(md).toContain('step_model_switching');
+    expect(md).toContain('turn/settings/update');
+  });
+
+  it('反垃圾反例：manifest 已升格 hot 而审计表残留旧条目必须报错', () => {
+    const res = checkSettingSwitchAuditConsistency({
+      knownEngines: ['codex'],
+      declaredByEngine: { codex: { model: 'hot', effort: 'next-turn', permission: 'next-turn' } },
+      settingSwitchEffectSource: "export const EFFORT_SWITCH_EFFECT = 'next-turn';",
+      settingSwitchAudit: {
+        entries: {
+          codex: {
+            model: {
+              cause: 'experimental-disabled',
+              reason: '旧的非热切说明（manifest 已升格 hot 应被反垃圾拦截）',
+            },
+          },
+        },
+      },
+    });
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e: string) => e.includes('反垃圾'))).toBe(true);
+  });
+
+  it('probeWatchedFeatureFlags + parseCodexFeaturesListOutput 检出 step_model_switching 翻转并拉升 S1b 为 required', () => {
+    const parsed = parseCodexFeaturesListOutput(
+      'step_model_switching                     under development  false\n' +
+        'some_other_flag                          stable             true\n',
+    );
+    expect(parsed.get('step_model_switching')).toEqual({
+      key: 'step_model_switching',
+      stage: 'under-development',
+      enabled: false,
+    });
+
+    const codexAudit = buildUnsupportedCapabilityAudit('codex');
+    expect(evaluateFeatureFlagWatches(codexAudit.featureFlagWatches, parsed).drifts).toEqual([]);
+
+    const probe = probeWatchedFeatureFlags(codexAudit, {
+      spawnSyncImpl: () => ({
+        status: 0,
+        stdout: 'step_model_switching                     beta               true\n',
+        stderr: '',
+      }),
+    });
+    expect(probe.probed).toBe(true);
+    expect(probe.drifts.length).toBeGreaterThan(0);
+    expect(probe.drifts[0]).toMatchObject({
+      key: 'step_model_switching',
+      observedStage: 'beta',
+      observedEnabled: true,
+    });
+
+    const recheck = assessUnsupportedCapabilityRecheck({
+      engine: 'codex',
+      fromVersion: '0.179.0',
+      toVersion: '0.179.1',
+      audit: codexAudit,
+      featureFlagDiff: probe,
+    });
+    expect(recheck.level).toBe('required');
+    expect(recheck.surfaceSignals.some((s: string) => s.includes('step_model_switching'))).toBe(true);
+
+    // 特性开关从 CLI 消失（可能已毕业删除）也必须拉升 S1b 为 required
+    const missingProbe = probeWatchedFeatureFlags(codexAudit, {
+      spawnSyncImpl: () => ({ status: 0, stdout: 'other_flag  stable  true\n', stderr: '' }),
+    });
+    expect(missingProbe.missing.length).toBeGreaterThan(0);
+    const missingRecheck = assessUnsupportedCapabilityRecheck({
+      engine: 'codex',
+      fromVersion: '0.179.0',
+      toVersion: '0.179.1',
+      audit: codexAudit,
+      featureFlagDiff: missingProbe,
+    });
+    expect(missingRecheck.level).toBe('required');
+    expect(missingRecheck.surfaceSignals.some((s: string) => s.includes('缺失'))).toBe(true);
+
+    // 特性探针非白名单错误时（probed=false, errors 非空）也必须渲染 6b 并在 --fail-on-verdict 阻断
+    const nonAllowlistedErrProbe = {
+      probed: false,
+      checked: 0,
+      drifts: [],
+      missing: [],
+      errors: ['未在只读白名单中的特性探针命令：evil-cmd'],
+      commands: [],
+    };
+    const errMd = formatUnsupportedCapabilityRecheckMarkdown(recheck, {
+      featureFlagProbe: nonAllowlistedErrProbe,
+    }).join('\n');
+    expect(errMd).toContain('### 6b.');
+    expect(errMd).toContain('evil-cmd');
+    expect(
+      computeDoctorExitCode(
+        { ok: true, diffBlocking: false, featureFlagProbe: nonAllowlistedErrProbe },
+        { probeFeatures: true, failOnVerdict: true },
+      ),
+    ).toBe(1);
+  });
+
+  it('checkSettingSwitchAuditConsistency 对无法解析的 manifest 执行 fail-closed 拦截', () => {
+    const res = checkSettingSwitchAuditConsistency({
+      knownEngines: ['codex'],
+      manifestSource: 'export const CODEX_MANIFEST = makeDynamicManifest();',
+      settingSwitchEffectSource: "export const EFFORT_SWITCH_EFFECT = 'next-turn';",
+      settingSwitchAudit: { entries: {} },
+    });
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e: string) => e.includes('fail-closed'))).toBe(true);
   });
 });

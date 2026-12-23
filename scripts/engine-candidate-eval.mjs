@@ -387,6 +387,9 @@ const GENERIC_PATH_LEAVES = new Set([
   'result',
   'id',
   'args',
+  'model',
+  'effort',
+  'permission',
 ]);
 
 function extractContextMatchTokens({ scenarios = [], frames = [], paths = [] }) {
@@ -426,7 +429,7 @@ function textMatchesTokens(text, tokens) {
 }
 
 const CAPABILITY_AUDIT_ANCHOR_RE =
-  /(?:\b(?:S1b-Delta|S1b-Reality|subagent\.stats|totalTokens|totalDurationMs|totalToolUseCount|steerCancel|goalLiveEdit|contextWindowPush|askUserForm|thinkingTier|nativeInject|inFlightUsage|commandCatalog|subagentCardFields|protocol-absent|client-not-connected|sideChannelSchema|sideChannelDiff|sessionStats|tokenUsage|subagentTiming|tool_use_result|subagent_progress|tool_calls)\b|(?:[a-z0-9_-]+\.(?:totalTokens|totalDurationMs|totalToolUseCount|subagentCard|steer|goal|plan|fork|compact|askUser|thinking|usage))|(?:(?:frameTypesAdded|unclassifiedFrames|addedObservedUnsupported|sideChannelDiff):[^\s]+))/i;
+  /(?:\b(?:S1b-Delta|S1b-Reality|subagent\.stats|totalTokens|totalDurationMs|totalToolUseCount|steerCancel|goalLiveEdit|contextWindowPush|askUserForm|thinkingTier|nativeInject|inFlightUsage|commandCatalog|subagentCardFields|protocol-absent|client-not-connected|experimental-disabled|policy-conservative|sideChannelSchema|sideChannelDiff|sessionStats|tokenUsage|subagentTiming|tool_use_result|subagent_progress|tool_calls|modelSwitchEffect|effortSwitchEffect|permissionSwitchEffect|settingSwitch|step_model_switching|model-hot-switch|featureFlag|experimentalApi)\b|turn\/settings\/update|(?:[a-z0-9_-]+\.(?:totalTokens|totalDurationMs|totalToolUseCount|subagentCard|steer|goal|plan|fork|compact|askUser|thinking|usage|modelSwitchEffect|effortSwitchEffect|permissionSwitchEffect))|(?:(?:frameTypesAdded|unclassifiedFrames|addedObservedUnsupported|sideChannelDiff|featureFlag|experimental):[^\s]+))/i;
 
 /**
  * 严格校验 `--accept-structural-change`、`--accept-new-baseline`、`--accept-review` 与 `--accept-capability-audit` 的审阅理由：

@@ -37,6 +37,8 @@
   - 录制器额外提供双轨探针 `steer-during-tool`（要求前台工具在跑证据）与 `steer-with-background`（要求后台任务在跑证据），登记在 `engine-scenario-extras.json#probes`。
 - **后台非阻塞提问（`question-background`）**：
   - 遵循 `@shared/interactionPolicy` 二维存活模型（`background`/`blocking`/`persistence: 'turn' | 'session'`）；跨 `turn.ended` 存活的会话卡不得被正常收尾裸取消，取消哨兵统一用 `CANCELLED_INTERACTION_OPTION_ID`。
+- **回合内热切模型真机探针（`model-hot-switch`）**：
+  - 登记于 `engine-scenario-extras.json#probes`（`coverage: 'extra'`，不进正式认证集）。通过两步工具回合在第一步 shell 执行窗内调用 `adapter.setModel(--switch-model-id)`，随后由 `analyzeModelHotSwitchWire` 结合出站切模 RPC（区分在途热切与仅作用于下一回合的 `thread/settings/update`，并核查 `turn/settings/update` 等带 id 请求的 JSON-RPC 错误/`targetUnavailable` 回执与 `setModelReturnedEffect`）以及切换后新步骤入站帧（自动跳过 Step 1 滞后 `toolUse`/`tool_use` 结束帧）给出四态结论并持久化至 `snapshot.json.modelSwitchProbe`：`hot-observed`（后续步骤无歧义切至目标模型且切前并非已在目标模型上）、`next-turn-only`（适配器自报 `next-turn`、仅发 `thread/settings/update` 或在途 RPC 被拒/`targetUnavailable`、或后续步骤仍沿用初始模型）、`rpc-sent-unconfirmed`（已发在途 RPC 且未被拒但入站步骤帧不带模型标识，或脱敏缺 provider 下首尾模型同裸名存在歧义）与 `switch-failed`（`setModel` 抛错/超时）。运行须传与初始模型不同的 `--switch-model-id <alt-model>`（须为本机凭据可用模型；Claude 等带别名映射的引擎建议传底层完整模型名，否则别名与入站 canonical 模型名无法直接对齐）。
 - **脱敏结构键保真**：
   - 结构枚举键按引擎登记于 `ENGINE_DEFAULTS[engine].preserveKeys`；`jsonrpc`、`sessionUpdate` 等协议常量若误脱敏会导致 ACP SDK 拒收整条流；审批枚举按帧类型（如 `isOmpApprovalSelectFrame`）显式保真。
 - **回放断言只钉语义不变量（契约 598）**：

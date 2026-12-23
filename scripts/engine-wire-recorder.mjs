@@ -42,6 +42,7 @@ import {
   runPreflightProbe,
 } from './engine-recorders/engines.mjs';
 import {
+  analyzeModelHotSwitchWire,
   assertScenarioOutcome,
   bindScenarioAnswerer,
   clipJourneyStages,
@@ -84,6 +85,7 @@ export {
   WIRE_CHANNELS,
   WireRecorder,
   applyIsolationPlan,
+  analyzeModelHotSwitchWire,
   assertOutputWritable,
   assertRequiredChannels,
   assertScenarioOutcome,
@@ -410,6 +412,25 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
     steerPrompt: 'Also mention cache associativity briefly, then finish.',
     coverage: 'extra',
   }),
+  /**
+   * 回合内热切模型真机探针（coverage:extra，不进正式认证集）：
+   * 通过两步工具回合在第一步 shell 执行窗口内调用 `adapter.setModel(--switch-model-id)`，
+   * 随后由 `analyzeModelHotSwitchWire` 从真实 wire 帧判定后续模型步骤是否已切换到新模型
+   * （`hot-observed` / `next-turn-only` / `rpc-sent-unconfirmed` / `switch-failed`）。
+   */
+  'model-hot-switch': Object.freeze({
+    prompt:
+      'Use your native shell/Bash tool exactly once to run `sleep 6; echo WIRE_MODEL_SWITCH_STEP1` and wait ' +
+      'for it to finish. After the command completes, report its output and reply with exactly ' +
+      'WIRE_MODEL_SWITCH_OK. Do not call any other tool.',
+    promptByEngine: Object.freeze({
+      antigravity:
+        'Call run_command exactly once with CommandLine `sleep 6 && echo WIRE_MODEL_SWITCH_STEP1`, ' +
+        'WaitMsBeforeAsync set to 10000, and IsDaemon set to false. Wait for it to finish, then report ' +
+        'its output and reply with exactly WIRE_MODEL_SWITCH_OK. Do not call any other tool.',
+    }),
+    coverage: 'extra',
+  }),
   journey: Object.freeze({
     prompt:
       'Execute this multi-stage workflow cleanly: first write WIRE_EDIT.txt with WIRE_EDIT_OK, ' +
@@ -546,6 +567,7 @@ async function recordScenario(args, deps = {}) {
       pathTokens: plan.pathTokens,
       preserveKeys: defaults.preserveKeys,
     });
+    args._getFrameCount = () => recorder.lines.length;
     console.log(
       `[engine-wire-recorder] 真实会话提醒：将启动真实引擎并产生模型用量/费用 ` +
         `(home=${plan.homeMode}, cwd=${plan.cwdMode}, configProfile=${args.configProfile}, scenario=${args.scenario})`,
@@ -644,6 +666,12 @@ async function recordScenario(args, deps = {}) {
       }
       throw error;
     }
+    const modelSwitchProbe = report.modelSwitchProbe
+      ? {
+          ...report.modelSwitchProbe,
+          wireAnalysis: analyzeModelHotSwitchWire(recorder.lines, report.modelSwitchProbe),
+        }
+      : undefined;
     writeRecording(
       args.output,
       recorder,
@@ -683,6 +711,7 @@ async function recordScenario(args, deps = {}) {
               },
             }
           : {}),
+        ...(modelSwitchProbe ? { modelSwitchProbe } : {}),
       },
       { force: args.force },
     );
@@ -695,6 +724,7 @@ async function recordScenario(args, deps = {}) {
       scenario: args.scenario,
       configProfile: args.configProfile,
       isolation: { home: plan.homeMode, cwd: plan.cwdMode },
+      ...(modelSwitchProbe ? { modelSwitchProbe } : {}),
     };
   } finally {
     restoreFetch();
@@ -909,12 +939,14 @@ async function main() {
       );
     },
   });
+  const switchVerdict = result.modelSwitchProbe?.wireAnalysis?.verdict;
   console.log(
     `[engine-wire-recorder] wrote ${result.frames} frames → ${result.output} ` +
       `(engineVersion=${result.engineVersion} protocolGen=${result.protocolGen} ` +
       `scenario=${result.scenario} configProfile=${result.configProfile} ` +
       `home=${result.isolation?.home} cwd=${result.isolation?.cwd} ` +
-      `stopReason=${result.stopReason})`,
+      `stopReason=${result.stopReason}` +
+      `${switchVerdict ? ` modelSwitchVerdict=${switchVerdict}` : ''})`,
   );
   return 0;
 }

@@ -67,6 +67,10 @@ export const ENGINE_PROTOCOL_ROOTS = {
       'codex-rs/app-server-protocol/schema/json',
       // ts-rs 生成的 TypeScript schema（ToolRequestUserInputParams 等），与 JSON 同源。
       'codex-rs/app-server-protocol/schema/typescript',
+      // 上游默认以 experimental_api:false 导出 schema，#[experimental("...")] RPC 不会出现在 schema/ 中。
+      'codex-rs/app-server-protocol/src/protocol',
+      // 特性开关阶段与默认值（如 step_model_switching: UnderDevelopment(false) -> Stable(true)）。
+      'codex-rs/features/src',
     ],
   },
 };
@@ -1027,9 +1031,338 @@ export function diffTextBlob(oldText, newText) {
   return { identical: false, changedLines };
 }
 
+/** 识别 Rust 字符字面量 `'x'` / `'"'` / `'\n'` / `'\u{...}'`，避免把 `'a` 生命周期误判成引号。 */
+function rustCharLiteralLength(code, index) {
+  if (code[index] !== "'") return 0;
+  const charLit = /^'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'/.exec(code.slice(index));
+  return charLit ? charLit[0].length : 0;
+}
+
+/** 剥离 Rust 行注释、嵌套块注释，同时保留普通字符串、raw 字符串与字符字面量（不把生命周期 `'a` 误判成字符串）。 */
+export function stripRustComments(text) {
+  const value = String(text ?? '');
+  let out = '';
+  let index = 0;
+  let blockDepth = 0;
+  while (index < value.length) {
+    const ch = value[index];
+    const next = value[index + 1];
+    if (blockDepth > 0) {
+      if (ch === '/' && next === '*') {
+        blockDepth += 1;
+        out += '  ';
+        index += 2;
+      } else if (ch === '*' && next === '/') {
+        blockDepth -= 1;
+        out += '  ';
+        index += 2;
+      } else {
+        out += ch === '\n' ? '\n' : ' ';
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (index < value.length && value[index] !== '\n') {
+        out += ' ';
+        index += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      blockDepth = 1;
+      out += '  ';
+      index += 2;
+      continue;
+    }
+    const rawEnd = isRawStringStart(value, index);
+    if (rawEnd !== undefined) {
+      out += value.slice(index, rawEnd);
+      index = rawEnd;
+      continue;
+    }
+    if (ch === '"') {
+      const endIdx = skipRustStringEnd(value, index);
+      out += value.slice(index, endIdx);
+      index = endIdx;
+      continue;
+    }
+    const charLen = rustCharLiteralLength(value, index);
+    if (charLen > 0) {
+      out += value.slice(index, index + charLen);
+      index += charLen;
+      continue;
+    }
+    out += ch;
+    index += 1;
+  }
+  return out;
+}
+
+/** 跳过代码中的普通字符串、raw 字符串与字符字面量，把外层字符串体替换为空格，仅保留语法骨架与目标字面量。 */
+function isRawStringStart(code, index) {
+  const ch = code[index];
+  const next = code[index + 1];
+  if (ch !== 'r' && !(ch === 'b' && next === 'r')) return undefined;
+  if (index > 0 && /[A-Za-z0-9_]/.test(code[index - 1])) return undefined;
+  let cursor = ch === 'b' ? index + 2 : index + 1;
+  let hashes = 0;
+  while (code[cursor] === '#') {
+    hashes += 1;
+    cursor += 1;
+  }
+  if (code[cursor] !== '"') return undefined;
+  const closer = `"${'#'.repeat(hashes)}`;
+  const endIdx = code.indexOf(closer, cursor + 1);
+  return endIdx < 0 ? code.length : endIdx + closer.length;
+}
+
+function skipRustStringEnd(code, index) {
+  let cursor = index + 1;
+  let escaped = false;
+  while (cursor < code.length) {
+    const sc = code[cursor];
+    cursor += 1;
+    if (escaped) escaped = false;
+    else if (sc === '\\') escaped = true;
+    else if (sc === '"') return cursor;
+  }
+  return code.length;
+}
+
+/** 抽取 Rust 协议源中的 `#[experimental("...")]` 字符串字面量注解（跳过注释、字符串字面量与宏参数 `$reason:expr`）。 */
+export function extractRustExperimentalAnnotations(text) {
+  const code = stripRustComments(text);
+  const found = new Set();
+  let index = 0;
+  while (index < code.length) {
+    const rawEnd = isRawStringStart(code, index);
+    if (rawEnd !== undefined) {
+      index = rawEnd;
+      continue;
+    }
+    const charLen = rustCharLiteralLength(code, index);
+    if (charLen > 0) {
+      index += charLen;
+      continue;
+    }
+    if (code[index] === '"') {
+      index = skipRustStringEnd(code, index);
+      continue;
+    }
+    if (code[index] === '#') {
+      const m = /^#\s*\[\s*experimental\s*\(\s*"([^"]+)"\s*,?\s*\)\s*\]/.exec(code.slice(index));
+      if (m) {
+        const symbol = m[1].trim();
+        if (symbol) found.add(symbol);
+        index += m[0].length;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return [...found].sort();
+}
+
+/** 比对两版 Rust 协议源中的 `#[experimental("...")]` 增删（删除多为转正毕业或移除）。 */
+export function diffRustExperimental(oldText, newText) {
+  const before = new Set(extractRustExperimentalAnnotations(oldText));
+  const after = new Set(extractRustExperimentalAnnotations(newText));
+  const added = [...after].filter((symbol) => !before.has(symbol)).sort();
+  const removed = [...before].filter((symbol) => !after.has(symbol)).sort();
+  return { added, removed };
+}
+
+function normalizeRustFeatureStage(stageName) {
+  return String(stageName ?? '')
+    .trim()
+    .replace(/([a-z])([A-Z])/g, '$1-$2')
+    .replace(/[\s_]+/g, '-')
+    .toLowerCase();
+}
+
+const FEATURE_STAGE_RANK = Object.freeze({
+  'under-development': 1,
+  experimental: 2,
+  beta: 3,
+  stable: 4,
+  deprecated: 0,
+  removed: 0,
+});
+
+function isRustFeaturePromoted(before, after) {
+  if (!after) return false;
+  if (!before) {
+    return after.defaultEnabled === true || after.stage === 'stable' || after.stage === 'beta';
+  }
+  if (!before.defaultEnabled && after.defaultEnabled) return true;
+  if (
+    (before.stage === 'removed' || before.stage === 'deprecated') &&
+    (after.stage === 'beta' || after.stage === 'stable')
+  ) {
+    return true;
+  }
+  const prevRank = FEATURE_STAGE_RANK[before.stage] ?? 0;
+  const nextRank = FEATURE_STAGE_RANK[after.stage] ?? 0;
+  return prevRank > 0 && nextRank > prevRank;
+}
+
+/**
+ * 在 `FeatureSpec { ... }` 的顶层字段作用域内解析 `key` / `stage` / `default_enabled`，
+ * 跳过任意字符串字面量与嵌套 `{ ... }`（如 `Stage::Experimental { menu_description: "default_enabled: true" }`），
+ * 防止描述文本里的伪字段名造成误匹配。
+ */
+function parseRustFeatureSpecBody(body) {
+  let key;
+  let stage;
+  let defaultEnabled;
+  let depth = 0;
+  let i = 0;
+  while (i < body.length) {
+    const rawEnd = isRawStringStart(body, i);
+    if (rawEnd !== undefined) {
+      i = rawEnd;
+      continue;
+    }
+    const charLen = rustCharLiteralLength(body, i);
+    if (charLen > 0) {
+      i += charLen;
+      continue;
+    }
+    if (body[i] === '"') {
+      i = skipRustStringEnd(body, i);
+      continue;
+    }
+    if (body[i] === '{' || body[i] === '(' || body[i] === '[') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (body[i] === '}' || body[i] === ')' || body[i] === ']') {
+      depth = Math.max(0, depth - 1);
+      i += 1;
+      continue;
+    }
+    if (depth === 0 && (i === 0 || !/[A-Za-z0-9_]/.test(body[i - 1]))) {
+      const rest = body.slice(i);
+      const km = /^key\s*:\s*"([^"]+)"/.exec(rest);
+      if (km) {
+        key = km[1].trim();
+        i += km[0].length;
+        continue;
+      }
+      const sm = /^stage\s*:\s*Stage::([A-Za-z0-9_]+)/.exec(rest);
+      if (sm) {
+        stage = normalizeRustFeatureStage(sm[1]);
+        i += sm[0].length;
+        continue;
+      }
+      const em = /^default_enabled\s*:\s*(true|false)\b/.exec(rest);
+      if (em) {
+        defaultEnabled = em[1] === 'true';
+        i += em[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (key && stage && typeof defaultEnabled === 'boolean') {
+    return { key, stage, defaultEnabled };
+  }
+  return undefined;
+}
+
+/** 从 Rust 源抽取 `FeatureSpec { key, stage, default_enabled }`（跳过字符串字面量，支持多行 `Stage::Experimental { ... }` 嵌套花括号）。 */
+export function extractRustFeatureSpecs(text) {
+  const code = stripRustComments(text);
+  const specs = new Map();
+  let index = 0;
+  while (index < code.length) {
+    const rawEnd = isRawStringStart(code, index);
+    if (rawEnd !== undefined) {
+      index = rawEnd;
+      continue;
+    }
+    const charLen = rustCharLiteralLength(code, index);
+    if (charLen > 0) {
+      index += charLen;
+      continue;
+    }
+    if (code[index] === '"') {
+      index = skipRustStringEnd(code, index);
+      continue;
+    }
+    if (
+      code[index] === 'F' &&
+      (index === 0 || !/[A-Za-z0-9_]/.test(code[index - 1]))
+    ) {
+      const head = /^FeatureSpec\s*\{/.exec(code.slice(index));
+      if (head) {
+        const openIdx = index + head[0].length - 1;
+        let depth = 0;
+        let cursor = openIdx;
+        while (cursor < code.length) {
+          const innerRawEnd = isRawStringStart(code, cursor);
+          if (innerRawEnd !== undefined) {
+            cursor = innerRawEnd;
+            continue;
+          }
+          const innerCharLen = rustCharLiteralLength(code, cursor);
+          if (innerCharLen > 0) {
+            cursor += innerCharLen;
+            continue;
+          }
+          if (code[cursor] === '"') {
+            cursor = skipRustStringEnd(code, cursor);
+            continue;
+          }
+          if (code[cursor] === '{') depth += 1;
+          else if (code[cursor] === '}') {
+            depth -= 1;
+            if (depth === 0) break;
+          }
+          cursor += 1;
+        }
+        if (depth === 0) {
+          const body = code.slice(openIdx + 1, cursor);
+          const parsed = parseRustFeatureSpecBody(body);
+          if (parsed) specs.set(parsed.key, parsed);
+          index = cursor + 1;
+          continue;
+        }
+      }
+    }
+    index += 1;
+  }
+  return specs;
+}
+
+/** 比对两版 Rust `FeatureSpec` 表的增删与阶段/默认值变更。 */
+export function diffRustFeatureSpecs(oldText, newText) {
+  const beforeMap = extractRustFeatureSpecs(oldText);
+  const afterMap = extractRustFeatureSpecs(newText);
+  const keys = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort();
+  const changes = [];
+  for (const key of keys) {
+    const before = beforeMap.get(key);
+    const after = afterMap.get(key);
+    const beforeLabel = before ? `${before.stage}(${before.defaultEnabled})` : '<absent>';
+    const afterLabel = after ? `${after.stage}(${after.defaultEnabled})` : '<absent>';
+    if (beforeLabel === afterLabel) continue;
+    changes.push({
+      key,
+      status: !before ? 'added' : !after ? 'removed' : 'changed',
+      before: beforeLabel,
+      after: afterLabel,
+      promoted: isRustFeaturePromoted(before, after),
+    });
+  }
+  return changes;
+}
+
 /**
  * 汇总一次协议产物比对。`files` 的每项：
- * `{path, kind:'json'|'text'|'binary', status:'added'|'removed'|'changed'|'same',
+ * `{path, kind:'json'|'rust'|'text'|'binary', status:'added'|'removed'|'changed'|'same',
  *   oldContent?, newContent?}`。
  */
 export function buildProtocolReport({ engine, from, to, files, unsupported = undefined }) {
@@ -1045,6 +1378,8 @@ export function buildProtocolReport({ engine, from, to, files, unsupported = und
       blobs: [],
       files: { added: 0, removed: 0, changed: 0, same: 0 },
       lifecycleChanges: [],
+      experimentalChanges: [],
+      featureFlagChanges: [],
       reviewEvidence: [],
       review: {
         triggered: false,
@@ -1070,10 +1405,45 @@ export function buildProtocolReport({ engine, from, to, files, unsupported = und
   const blobs = [];
   const counts = { added: 0, removed: 0, changed: 0, same: 0 };
   const lifecycleChanges = [];
+  const experimentalChanges = [];
+  const featureFlagChanges = [];
   const evidenceCandidates = [];
   let structural = false;
   for (const file of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
     counts[file.status] += 1;
+    if (file.kind === 'rust') {
+      if (file.status === 'same') {
+        blobs.push({ path: file.path, status: 'same', kind: 'rust', identical: true, changedLines: 0 });
+        continue;
+      }
+      const oldText = file.status === 'added' ? '' : (file.oldContent ?? '');
+      const newText = file.status === 'removed' ? '' : (file.newContent ?? '');
+      const textDiff = diffTextBlob(oldText, newText);
+      const expDiff = diffRustExperimental(oldText, newText);
+      for (const symbol of expDiff.added) {
+        experimentalChanges.push({ file: file.path, symbol, status: 'added' });
+      }
+      for (const symbol of expDiff.removed) {
+        experimentalChanges.push({ file: file.path, symbol, status: 'removed' });
+      }
+      const featDiff = diffRustFeatureSpecs(oldText, newText);
+      for (const change of featDiff) {
+        featureFlagChanges.push({ file: file.path, ...change });
+      }
+      const expCount = expDiff.added.length + expDiff.removed.length;
+      const promotedCount = featDiff.filter((change) => change.promoted).length;
+      structural ||= expCount > 0 || promotedCount > 0;
+      blobs.push({
+        path: file.path,
+        status: file.status,
+        kind: 'rust',
+        identical: textDiff.identical,
+        changedLines: textDiff.changedLines,
+        experimentalChangeCount: expCount,
+        featureFlagChangeCount: featDiff.length,
+      });
+      continue;
+    }
     if (file.status === 'added' || file.status === 'removed') {
       structural = true;
       const added = file.status === 'added';
@@ -1234,6 +1604,8 @@ export function buildProtocolReport({ engine, from, to, files, unsupported = und
     blobs,
     files: counts,
     lifecycleChanges,
+    experimentalChanges,
+    featureFlagChanges,
     reviewEvidence,
     review: {
       triggered,
@@ -1292,8 +1664,10 @@ function readBlob(repo, ref, path) {
   return git(repo, ['show', `${ref}:${path}`]);
 }
 
-function isJsonPath(path) {
-  return path.endsWith('.json');
+function fileKindForPath(path) {
+  if (path.endsWith('.json')) return 'json';
+  if (path.endsWith('.rs')) return 'rust';
+  return 'text';
 }
 
 /** 采集一次 ref→ref 的协议产物比对（只读 git）。 */
@@ -1303,10 +1677,11 @@ export function collectProtocolFiles({ repo, from, to, roots }) {
   const files = [];
   const paths = new Set([...before, ...after]);
   for (const path of [...paths].sort()) {
+    const kind = fileKindForPath(path);
     if (!before.has(path)) {
       files.push({
         path,
-        kind: isJsonPath(path) ? 'json' : 'text',
+        kind,
         status: 'added',
         newContent: readBlob(repo, to, path),
       });
@@ -1315,7 +1690,7 @@ export function collectProtocolFiles({ repo, from, to, roots }) {
     if (!after.has(path)) {
       files.push({
         path,
-        kind: isJsonPath(path) ? 'json' : 'text',
+        kind,
         status: 'removed',
         oldContent: readBlob(repo, from, path),
       });
@@ -1325,7 +1700,7 @@ export function collectProtocolFiles({ repo, from, to, roots }) {
     const newContent = readBlob(repo, to, path);
     files.push({
       path,
-      kind: isJsonPath(path) ? 'json' : 'text',
+      kind,
       status: oldContent === newContent ? 'same' : 'changed',
       oldContent,
       newContent,
@@ -2110,8 +2485,105 @@ function runSelftest() {
     'omp 未纳入真实 tools 根',
   );
   assert(
-    ENGINE_PROTOCOL_ROOTS.codex.roots.includes('codex-rs/app-server-protocol/schema/typescript'),
-    'codex 未纳入 TypeScript schema 根',
+    ENGINE_PROTOCOL_ROOTS.codex.roots.includes('codex-rs/app-server-protocol/schema/typescript') &&
+      ENGINE_PROTOCOL_ROOTS.codex.roots.includes('codex-rs/app-server-protocol/src/protocol') &&
+      ENGINE_PROTOCOL_ROOTS.codex.roots.includes('codex-rs/features/src'),
+    'codex 未纳入 TypeScript schema、protocol 源码与 features 源码根',
+  );
+  // ---- Rust #[experimental("...")] 与 FeatureSpec 提取正反例 ----
+  const rustProtoBefore =
+    'macro_rules! exp { (#[experimental($reason:expr)] => $w:literal) => {}; }\n' +
+    "fn lifetime<'a>(s: &'a str) -> &'a str { s }\n" +
+    '// #[experimental("comment/ignored")]\n' +
+    '#[experimental("thread/settings/update")]\n' +
+    '#[experimental("turn/settings/update")]\n' +
+    'enum Req {}\n';
+  const rustProtoAfter = rustProtoBefore
+    .replace('#[experimental("turn/settings/update")]\n', '')
+    .concat('#[experimental("thread/queue/add")]\n');
+  const expDiff = diffRustExperimental(rustProtoBefore, rustProtoAfter);
+  assert(
+    expDiff.added.length === 1 &&
+      expDiff.added[0] === 'thread/queue/add' &&
+      expDiff.removed.length === 1 &&
+      expDiff.removed[0] === 'turn/settings/update',
+    `Rust #[experimental] 差异提取不符：${JSON.stringify(expDiff)}`,
+  );
+  const rustFeatBefore =
+    'const FEATURES: &[FeatureSpec] = &[\n' +
+    '    FeatureSpec {\n' +
+    '        id: Feature::StepModelSwitching,\n' +
+    '        key: "step_model_switching",\n' +
+    '        stage: Stage::UnderDevelopment,\n' +
+    '        default_enabled: false,\n' +
+    '    },\n' +
+    '    FeatureSpec {\n' +
+    '        id: Feature::MultiLine,\n' +
+    '        key: "multi_line_exp",\n' +
+    '        stage: Stage::Experimental {\n' +
+    '            name: "Multi line {brace}",\n' +
+    '        },\n' +
+    '        default_enabled: false,\n' +
+    '    },\n' +
+    '];\n';
+  const rustFeatAfter = rustFeatBefore
+    .replace('stage: Stage::UnderDevelopment,\n        default_enabled: false,', 'stage: Stage::Stable,\n        default_enabled: true,');
+  const featDiff = diffRustFeatureSpecs(rustFeatBefore, rustFeatAfter);
+  assert(
+    featDiff.length === 1 &&
+      featDiff[0].key === 'step_model_switching' &&
+      featDiff[0].before === 'under-development(false)' &&
+      featDiff[0].after === 'stable(true)' &&
+      featDiff[0].promoted === true,
+    `Rust FeatureSpec 差异提取不符：${JSON.stringify(featDiff)}`,
+  );
+  const rustReport = buildProtocolReport({
+    engine: 'codex',
+    from: 'rust-v0.177.4',
+    to: 'rust-v0.180.0',
+    files: [
+      {
+        path: 'codex-rs/app-server-protocol/src/protocol/common.rs',
+        kind: 'rust',
+        status: 'changed',
+        oldContent: rustProtoBefore,
+        newContent: rustProtoAfter,
+      },
+      {
+        path: 'codex-rs/features/src/lib.rs',
+        kind: 'rust',
+        status: 'changed',
+        oldContent: rustFeatBefore,
+        newContent: rustFeatAfter,
+      },
+    ],
+  });
+  assert(
+    rustReport.structural === true &&
+      rustReport.experimentalChanges.length === 2 &&
+      rustReport.featureFlagChanges.length === 1 &&
+      rustReport.lifecycleChanges.length === 0,
+    `Rust 协议报告聚合不符：${JSON.stringify({ s: rustReport.structural, e: rustReport.experimentalChanges, f: rustReport.featureFlagChanges, l: rustReport.lifecycleChanges })}`,
+  );
+  // 仅新增 UnderDevelopment(false) 特性开关且无 experimental 变更时，不得误标 structural=true。
+  const underDevOnlyReport = buildProtocolReport({
+    engine: 'codex',
+    from: 'v1',
+    to: 'v2',
+    files: [
+      {
+        path: 'codex-rs/features/src/lib.rs',
+        kind: 'rust',
+        status: 'changed',
+        oldContent: 'const F: &[FeatureSpec] = &[];\n',
+        newContent:
+          'const F: &[FeatureSpec] = &[FeatureSpec { id: Feature::X, key: "wip_flag", stage: Stage::UnderDevelopment, default_enabled: false }];\n',
+      },
+    ],
+  });
+  assert(
+    underDevOnlyReport.structural === false && underDevOnlyReport.featureFlagChanges.length === 1,
+    '仅新增 UnderDevelopment(false) 特性开关应记录在 featureFlagChanges 但不误报 structural=true',
   );
   for (const [engine, declaration] of Object.entries(ENGINE_PROTOCOL_ROOTS)) {
     for (const root of declaration.roots) {
@@ -2314,11 +2786,27 @@ function formatMarkdown(report) {
     `- required 删除：${report.schemaDelta.requiredRemoved.length}；属性删除：${report.schemaDelta.propertiesRemoved.length}`,
   ];
   const changes = report.lifecycleChanges ?? [];
+  const expChanges = report.experimentalChanges ?? [];
+  const featChanges = report.featureFlagChanges ?? [];
   const evidence = report.reviewEvidence ?? [];
   if (changes.length > 0) {
     lines.push('', `## 生命周期字段变化（${changes.length}）`);
     for (const change of changes) {
       lines.push(`- \`${change.file}:${change.path}\` ${change.before} → ${change.after}`);
+    }
+  }
+  if (expChanges.length > 0) {
+    lines.push('', `## 实验性协议面变化（#[experimental]，${expChanges.length}）`);
+    for (const change of expChanges) {
+      lines.push(`- \`${change.symbol}\`（${change.status}，${change.file}）`);
+    }
+  }
+  if (featChanges.length > 0) {
+    const sortedFeat = [...featChanges].sort((a, b) => Number(b.promoted) - Number(a.promoted));
+    lines.push('', `## 特性开关变化（FeatureSpec，${featChanges.length}）`);
+    for (const change of sortedFeat) {
+      const badge = change.promoted ? '★ [promoted] ' : '';
+      lines.push(`- ${badge}\`${change.key}\`：${change.before} → ${change.after}（${change.status}，${change.file}）`);
     }
   }
   if (evidence.length > 0) {

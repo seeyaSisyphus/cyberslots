@@ -40,6 +40,7 @@ import {
   installWsTap,
 } from './taps.mjs';
 import {
+  analyzeModelHotSwitchWire,
   assertScenarioOutcome,
   backgroundContinuationProblems,
   backgroundLifecycleProblems,
@@ -942,7 +943,13 @@ export async function runSelftest(options = {}) {
 
     await check('scenario 参数：七场景、默认 prompt、--prompt 覆盖/文件、互斥 home 开关', async () => {
       for (const scenario of SCENARIO_NAMES) {
-        const parsed = parseArgs(['--engine', 'omp', '--scenario', scenario]);
+        const parsed = parseArgs([
+          '--engine',
+          'omp',
+          '--scenario',
+          scenario,
+          ...(scenario === 'model-hot-switch' ? ['--switch-model-id', 'alt/model'] : []),
+        ]);
         assert(parsed.prompt === defaultScenarioPrompt(scenario, 'omp'), `${scenario} 默认 prompt 不符`);
       }
       assert(
@@ -2372,6 +2379,197 @@ export async function runSelftest(options = {}) {
         String(dshSpoof2.data.name).startsWith('<text:length='),
         `DSH 伪造 tool/call data.name 必须脱敏，实际 ${JSON.stringify(dshSpoof2)}`,
       );
+    });
+
+    await check('model-hot-switch 探针：工具窗口内调用 setModel + wire 分类正反例', async () => {
+      const switched = [];
+      const obs = createScenarioObserver('model-hot-switch', 'opencode');
+      const adapter = {
+        async prompt() {
+          obs.emit({ type: 'turn.started', turnId: 1 });
+          obs.emit({ type: 'tool.upsert', toolCallId: 't1', toolName: 'bash', status: 'in_progress' });
+          await new Promise((done) => setTimeout(done, 10));
+          obs.emit({ type: 'tool.upsert', toolCallId: 't1', toolName: 'bash', status: 'completed' });
+          obs.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+        },
+        async setModel(m) {
+          switched.push(m);
+        },
+        answerPermission() {},
+      };
+      bindScenarioAnswerer(obs, adapter);
+      await runScenario(
+        adapter,
+        {
+          scenario: 'model-hot-switch',
+          prompt: 'x',
+          modelId: 'provider/model-a',
+          switchModelId: 'provider/model-b',
+        },
+        obs,
+        { settleMs: 0, activityTimeoutMs: 500, getFrameCount: () => 2 },
+      );
+      assert(switched.length === 1 && switched[0] === 'provider/model-b', '必须在工具执行窗内调用 setModel');
+      assert(obs.report.modelSwitchProbe?.invokedDuringTool === true, '必须记录 invokedDuringTool=true');
+      assertScenarioOutcome('model-hot-switch', obs.report, tempRoot, 'opencode');
+
+      // writeRecording 必须持久化 meta.modelSwitchProbe 到 snapshot.json（P0-1 防静默丢弃）
+      const probePersistDir = join(tempRoot, 'model-hot-switch-persist');
+      const probeRec = new WireRecorder();
+      probeRec.record('proc', 'out', { method: 'turn/settings/update', params: { model: 'm2' } });
+      probeRec.record('proc', 'in', { result: { status: 'applied' } });
+      writeRecording(
+        probePersistDir,
+        probeRec,
+        {
+          engine: 'codex',
+          scenario: 'model-hot-switch',
+          description: 'persist probe test',
+          normalizer: 'codex.wire',
+          modelSwitchProbe: {
+            initialModelId: 'm1',
+            targetModelId: 'm2',
+            invokedDuringTool: true,
+            setModelSettled: true,
+            wireAnalysis: { verdict: 'rpc-sent-unconfirmed', outboundSwitchCount: 1 },
+          },
+        },
+      );
+      const persistedSnap = JSON.parse(readFileSync(join(probePersistDir, 'snapshot.json'), 'utf8'));
+      assert(
+        persistedSnap.modelSwitchProbe?.wireAnalysis?.verdict === 'rpc-sent-unconfirmed',
+        `writeRecording 必须持久化 modelSwitchProbe：${JSON.stringify(persistedSnap)}`,
+      );
+
+      // CLI parseArgs：model-hot-switch 缺 --switch-model-id 必须前置失败
+      let missingSwitchRejected = false;
+      try {
+        parseArgs(['--engine', 'opencode', '--scenario', 'model-hot-switch']);
+      } catch {
+        missingSwitchRejected = true;
+      }
+      assert(missingSwitchRejected, 'model-hot-switch 缺 --switch-model-id 必须在 parseArgs 阶段拒绝');
+
+      // Wire 分类：hot-observed / next-turn-only / rpc-sent-unconfirmed / switch-failed
+      const hotAnalysis = analyzeModelHotSwitchWire(
+        [
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=10>', id: 'anthropic/claude-sonnet-4' } } } },
+          { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://127.0.0.1/api/session/s1/model', body: { model: { id: 'anthropic/claude-opus-4' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=10>', id: 'anthropic/claude-opus-4' } } } },
+        ],
+        { initialModelId: 'openrouter/anthropic/claude-sonnet-4', targetModelId: 'openrouter/anthropic/claude-opus-4', switchAtFrame: 1, setModelSettled: true },
+      );
+      assert(hotAnalysis.verdict === 'hot-observed', `OpenCode 脱敏 providerID + 多段斜杠模型应判 hot-observed，实际 ${JSON.stringify(hotAnalysis)}`);
+
+      const opencodeAmbiguousCrossProvider = analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://127.0.0.1/api/session/s1/model', body: {} } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=8>', id: 'deepseek-v3' } } } },
+        ],
+        { initialModelId: 'providerA/deepseek-v3', targetModelId: 'providerB/deepseek-v3', switchAtFrame: 0, setModelSettled: true },
+      );
+      assert(
+        opencodeAmbiguousCrossProvider.verdict === 'rpc-sent-unconfirmed' &&
+          opencodeAmbiguousCrossProvider.ambiguousProviderSwitch === true,
+        `脱敏缺 provider 下同裸名跨 provider 切换不得假绿，实际 ${JSON.stringify(opencodeAmbiguousCrossProvider)}`,
+      );
+
+      const noRpcAnalysis = analyzeModelHotSwitchWire(
+        [
+          // 首启切模帧在 switchAtFrame=2 之前，绝不得冒充回合内热切 RPC！
+          { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://127.0.0.1/api/session/s1/model', body: { model: { id: 'model-a' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=8>', id: 'model-a' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'session.step.started', data: { model: { providerID: '<text:length=8>', id: 'model-a' } } } },
+        ],
+        { initialModelId: 'p/model-a', targetModelId: 'p/model-b', switchAtFrame: 2, switchDoneAtFrame: 2, setModelSettled: true },
+      );
+      assert(
+        noRpcAnalysis.verdict === 'next-turn-only' && noRpcAnalysis.outboundSwitchCount === 0,
+        `switchAtFrame 之前的首启切模帧不得冒充回合内 RPC，实际 ${JSON.stringify(noRpcAnalysis)}`,
+      );
+
+      // Kimi 真实帧形态：set.debug.provider="openai"（协议族）+ finish_reason="tool_use" 滞后 Step 1 帧过滤
+      const kimiRealAnalysis = analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { method: 'PATCH', url: 'http://127.0.0.1/api/v1/sessions/s1/profile', body: { agent_config: { model: 'deepseek/deepseek-pro' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'item.updated', set: { debug: { provider: 'openai', model: 'deepseek-flash', finish_reason: 'tool_use' } } } },
+          { channel: 'ws', direction: 'in', payload: { type: 'item.updated', set: { debug: { provider: 'openai', model: 'deepseek-pro', finish_reason: 'end_turn' } } } },
+        ],
+        { initialModelId: 'deepseek/deepseek-flash', targetModelId: 'deepseek/deepseek-pro', switchAtFrame: 0, setModelSettled: true },
+      );
+      assert(
+        kimiRealAnalysis.verdict === 'hot-observed' && !kimiRealAnalysis.initialObservedAfterSwitch,
+        `Kimi 真实 set.debug 帧应判 hot-observed 且跳过 tool_use 滞后帧，实际 ${JSON.stringify(kimiRealAnalysis)}`,
+      );
+
+      // DSH 真实帧形态：assistant/message(source.provider+model) & Claude result.modelUsage([1M])
+      const dshRealAnalysis = analyzeModelHotSwitchWire(
+        [
+          { channel: 'http', direction: 'out', payload: { url: 'http://127.0.0.1/api/session/selectModel', body: {} } },
+          { channel: 'ws', direction: 'in', payload: { value: { type: 'event', event: { type: 'assistant/message', data: { step: 2, message: { source: { provider: 'deepseek-official', model: 'wb/g:deepseek-pro' } } } } } } },
+        ],
+        { initialModelId: 'deepseek-official/wb/g:deepseek-flash', targetModelId: 'deepseek-official/wb/g:deepseek-pro', switchAtFrame: 0, setModelSettled: true },
+      );
+      assert(dshRealAnalysis.verdict === 'hot-observed', `DSH assistant/message 应判 hot-observed，实际 ${JSON.stringify(dshRealAnalysis)}`);
+
+      const claudeSuffixAnalysis = analyzeModelHotSwitchWire(
+        [
+          { channel: 'proc', direction: 'out', payload: { type: 'control_request', request: { subtype: 'set_model', model: 'k3.1-pro' } } },
+          { channel: 'proc', direction: 'in', payload: { type: 'result', modelUsage: { 'k3.1-pro[1M]': { inputTokens: 100 } } } },
+        ],
+        { initialModelId: 'sonnet', targetModelId: 'k3.1-pro', switchAtFrame: 0, setModelSettled: true },
+      );
+      assert(claudeSuffixAnalysis.verdict === 'hot-observed', `Claude [1M] 后缀模型名应判 hot-observed，实际 ${JSON.stringify(claudeSuffixAnalysis)}`);
+
+      // OMP/Pi：Step 1 滞后 turn_end(stopReason=toolUse) 不得污染切后模型
+      const ompTrailingFiltered = analyzeModelHotSwitchWire(
+        [
+          { channel: 'rpc', direction: 'out', payload: { type: 'set_model' } },
+          { channel: 'rpc', direction: 'in', payload: { type: 'turn_end', message: { role: 'assistant', provider: 'deepseek', model: 'deepseek-flash', stopReason: 'toolUse' } } },
+          { channel: 'rpc', direction: 'in', payload: { type: 'message_start', message: { role: 'assistant', provider: 'deepseek', model: 'deepseek-pro', stopReason: 'stop' } } },
+        ],
+        { initialModelId: 'deepseek/deepseek-flash', targetModelId: 'deepseek/deepseek-pro', switchAtFrame: 0, setModelSettled: true },
+      );
+      assert(
+        ompTrailingFiltered.verdict === 'hot-observed' && !ompTrailingFiltered.initialObservedAfterSwitch,
+        `OMP/Pi Step 1 滞后 toolUse turn_end 必须跳过，实际 ${JSON.stringify(ompTrailingFiltered)}`,
+      );
+
+      const crossProviderNoFalseHot = analyzeModelHotSwitchWire(
+        [
+          { channel: 'rpc', direction: 'out', payload: { type: 'set_model' } },
+          { channel: 'rpc', direction: 'in', payload: { type: 'message_start', message: { role: 'assistant', provider: 'openai', model: 'same-leaf' } } },
+        ],
+        { initialModelId: 'openai/same-leaf', targetModelId: 'anthropic/same-leaf', switchAtFrame: 0, setModelSettled: true },
+      );
+      assert(
+        crossProviderNoFalseHot.verdict === 'next-turn-only',
+        `跨 provider 同裸名不得误判 hot-observed，实际 ${JSON.stringify(crossProviderNoFalseHot)}`,
+      );
+
+      // Codex 真实协议：thread/settings/update 属 next-turn，turn/settings/update 返回 error/targetUnavailable 且入站无 item.model
+      const codexRealNextTurn = analyzeModelHotSwitchWire(
+        [
+          { channel: 'proc', direction: 'out', payload: { id: 10, method: 'thread/settings/update', params: { threadId: 't1', model: 'gpt-5-mini' } } },
+          { channel: 'proc', direction: 'in', payload: { id: 10, result: {} } },
+          { channel: 'proc', direction: 'out', payload: { id: 11, method: 'turn/settings/update', params: { threadId: 't1', turnId: 'u1', model: 'gpt-5-mini' } } },
+          { channel: 'proc', direction: 'in', payload: { id: 11, result: { status: 'targetUnavailable' } } },
+        ],
+        { initialModelId: 'gpt-5', targetModelId: 'gpt-5-mini', setModelSettled: true, setModelReturnedEffect: 'next-turn' },
+      );
+      assert(
+        codexRealNextTurn.verdict === 'next-turn-only' &&
+          codexRealNextTurn.nextTurnOutboundLabels?.includes('proc:thread/settings/update') &&
+          codexRealNextTurn.rejectedMidTurnRpcs?.some((r) => r.reason === 'targetUnavailable'),
+        `Codex 真实 thread/settings/update + targetUnavailable 必须判 next-turn-only，实际 ${JSON.stringify(codexRealNextTurn)}`,
+      );
+
+      const failedSwitch = analyzeModelHotSwitchWire([], {
+        initialModelId: 'a',
+        targetModelId: 'b',
+        setModelSettled: false,
+      });
+      assert(failedSwitch.verdict === 'switch-failed', `setModel 失败必须判 switch-failed，实际 ${failedSwitch.verdict}`);
     });
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });

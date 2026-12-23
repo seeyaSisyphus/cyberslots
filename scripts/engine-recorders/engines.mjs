@@ -668,6 +668,7 @@ const ENGINE_RUNNERS = {
           sessionId: `wire-${Date.now().toString(36)}`,
           permissionMode: 'default',
           turnTimeoutMin: 10,
+          ...(args.modelId ? { modelId: args.modelId } : {}),
           ...(args.effort ? { effort: args.effort } : {}),
           ...extra,
         },
