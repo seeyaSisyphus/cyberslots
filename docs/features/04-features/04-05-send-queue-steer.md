@@ -10,7 +10,7 @@
   - 删除
   - steer 能力矩阵（2026-08-12 源码核对 + 实测）：
     - codex：原生 `turn/steer` 注入运行中回合 —— 协议参数为 `expectedTurnId`（2026-08-12 修复此前误发 `turnId` 被服务端拒绝、原生引导从未生效的协议字段 bug），支持附件注入（图片 localImage / 其余路径附注）+ `client_user_message_id` 回显确认（`pendingSteerIds` 锚点防回显错过）
-    - kimi KAP：原生 `prompts:steer`（先 POST /prompts 排队、status=queued 再并入活跃回合；prompt_id 缺失保护不拼空串、失败 compatAudit + log 留痕）
+    - kimi KAP：原生 `PUT /prompts/{prompt_id}` + `delivery:"steer"`（KAP 2.7+，按 `accepted_as: "steer" | "queue" | "turn"` 区分受理去向；仅服务端明确不支持路由/字段时降级旧 `POST /prompts` + `prompts:steer`，详见 §4.26 2026-12-23 对接收口）
     - opencode：原生 steer（v2 把「排队 / 插话」做成 prompt 的投递方式 `delivery:"steer"`，见下方专节）
     - claude：原生 steer（2.1.275+ 起协议补齐「排队命令命运帧」，2026-10-03 接入，见下方专节）
     - kimi ACP / omp / antigravity：无原生 steer → 降级插队到队首、本轮结束后自动发送
@@ -204,5 +204,7 @@
   - **⑤ 回归锚点** —— `QueuePanel.test.tsx`：40 条时队尾跟随 / 阅读历史不抢位、跨屏拖拽 `moveQueued(SID,0,39)`、末条编辑 / 删除 / steer 原始条目断言、`queue-meta` 与 `queue-rail-shell` 结构；`Composer.queueAlign.test.tsx`：三宿主限高、稳定滚动槽 + 行 `pr-2` = R-12、键盘 region、真实 CSS 容器查询与滚动条宽度对账；`Composer.embedded.test.tsx`：chat / mission-card / mission-zoom 端到端限高与 flex 收缩类；`Composer.queueSteerNotice.test.tsx`：提示条在滚动区外；`MissionControl.live.test.tsx`：实况卡流区 `min-h-[72px]`。
   - **⑥ 验证与待实测** —— 定向 `npx vitest run` **9 文件 / 99 例全绿**；`npm run typecheck` 全链 exit 0、改动文件 `oxlint` 0 告警、`git diff --check` 干净。真实 Electron 离屏探针（真实 `Composer` / `QueuePanel` + 构建 Tailwind CSS）**17 项通过**：长短队列操作列右缘均 R-12、稳定 gutter 无横向溢出、650px 宽宿主次级徽标可见 / 430px 窄宿主隐藏、普通队列 184px 且下一条实际露出 16px、400px 卡 + 40 队列 + Goal + 错误条 + 96px 输入时 stream=72px、Composer / 输入卡 / 发送按钮均在卡内。按契约 417 **未跑全量**。**待用户实测**：① 40 条队列内把第 1 条拖到第 30 条的浏览器自动滚动与半行落点；② 真实总控台窄卡（约 350px）内次级徽标隐藏是否可接受；③ 极矮窗口下 `32vh / 24vh` 夹断后的观感。
   - **⑦ 行为口诀** —— **「队列只滚明细，标题和输入框不动；滚动槽算进右内边距，操作列永远贴 R-12；总控台先压队列，消息流至少留 72px」**。
+
+- **Kimi KAP 新版 PUT steer 投递迁移（2026-12-23，引擎协议升级适配 · 详见 [04-26](04-26-kimi-kap.md)）**：Kimi 2.10.1 将旧 `POST /prompts` 标为 deprecated，steer 改走 `PUT /sessions/{id}/prompts/{prompt_id}` + `delivery:"steer"`，按 `accepted_as: "steer" | "queue" | "turn"` 区分受理去向；仅在明确路由/字段不支持时降级旧两段式。`KapSteerAttemptTracker` 仅在结果未知（网络/超时含 408/5xx）的同回合重试复用 `prompt_id`，已落定终态（消费确认/`prompt.aborted`/取消/`turn.ended`/`blocked`/`failed`/`40927`/确定性 4xx/降级旧路由）释放重试键并铸造新 ID，防撞服务端 `promptAttempts` 256 条幂等缓存吞消息；`kapAttachments` 纳入附件 `size/mtimeMs` 指纹并复用 >900KB 文本落盘路径。定向 6 文件 **453/453** + 生产装配 Kimi **7/7** 通过，4 轮只读对抗审核终审零问题；**待用户实测**：Kimi 2.10.1 运行中 steer 只发一次带 `delivery:"steer"` 的 PUT、确认无重复气泡；中止后不改稿再次引导生成新 `prompt_id` 并真正注入本回合。
 
 > [← 返回总览](../index.md)

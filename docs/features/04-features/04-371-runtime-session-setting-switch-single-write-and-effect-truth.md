@@ -81,8 +81,17 @@
 - **审核闭环**：Kimi XAgent 对架构与实现做了 10 轮「审核 → 修复 → 复审」（累计收敛模型 / 权限写竞态、Sidechat 代次、子代理 `assumed/reverted`、移动端回包校验与 AST 守卫别名 / `var` / 解构 / 默认值 / 不可达分支等边界），第 10 轮 `Approve`；Claude Code XAgent 两轮独立只读审核，第 1 轮 4 项 P2 全部修复，第 2 轮 `Approve`（0 P0/P1/P2）。
 - **待用户实测**：① 执行中在桌面主抽屉 / 独立 Picker / `Ctrl+E` 分别改 Codex 思考档 → 三处同一句「当前回合（含引导）仍用旧档，下一条普通消息与自动重试起用新档」；② 手机执行中改思考档 → 不再只有「操作成功」，立即显示新档，失败弹提示并对账；③ 手机连旧桌面（`{}` 回包）仍可改档、提示与显示；④ `opencode` / `dsh` 从 `auto` / `yolo` 降回 `default` 不再宣称挂起卡自动放行；⑤ Sidechat `starting` 不弹「执行中等待生效」，真正 `running` / `awaiting` 才弹；⑥ 滑块拖动只发一次最终写，A→B→A 不写不提示；⑦ Claude 子代理改模型后，下条 prompt 重启完成前显示 pending，回合前改回不弹「已生效」。
 
-## 11. 行为口诀
+## 11. 模型热切收口：DSH / OpenCode 即时切换与 Codex 当前回合（2026-12-23，契约 874）
 
-**「生效时机只能由一条共享判据回答 —— 引擎差在 manifest，平台不变量写在门面，组件只许消费」**；**「写设置只有端内一个出口：先冻结 effect、再写、被接受才提示，失败按权威对账」**；**「忙碌只认 running / awaiting，Sidechat 的 starting 不是进行中」**；**「适配器说没应用就是没应用 —— pending / assumed / reverted 都不许播『已生效』」**。
+背景：引擎升级后静态 `modelSwitchEffect` 登记与实际协议面出现偏差 —— DSH 已先下发 `session/selectModel` 且失败上抛却仍登记 `next-turn`；OpenCode v2 每个 step 重读会话模型，适配器仍把 `POST /api/session/:id/model` 推迟到下一条 prompt；Codex 0.155+ 已有 `turn/settings/update`，但受 `step_model_switching` 默认关闭约束。判据为**功能设计遗漏补齐**（非纯代码 bug）。
+
+- **DSH / OpenCode 升格 `hot`**：`dsh.manifest.ts` / `opencode.manifest.ts` 的 `modelSwitchEffect` 改为 `hot`；`OpencodeAdapter.setModel` 在已建会话时立即 `POST /api/session/:id/model`（沿用最近一次 `syncSessionSelection` 记下的 `selectedEffort` 作为 `variant`，失败上抛由 `SessionManager` 回滚，成功后才翻本地 `modelId` 并广播 `models.update`），`parseModel` 支持按入参解析目标模型。
+- **Codex 当前回合双通道**：`CodexAdapter.setModel` 始终写 `thread/settings/update`（保留旧版失败静默与下回合 `turn/start` 兜底），并在存在活跃 `activeCodexTurnId` 时追加 `turn/settings/update`；仅当回执 `status === 'applied'` 且 `activeCodexTurnId` 仍为原 `turnId` 时返回 `hot`，`targetUnavailable`、特性关闭、`-32601`、超时或回合已结束一律返回 `next-turn`（未知状态记 `protocol-mismatch` 审计）。
+- **实际生效时机回传与双端覆盖**：`EngineAdapter.setModel` 返回 `ModelSwitchEffect | void`，经 `SessionSubagentCoordinator`（适配器未返回时回落 `modelSwitchEffect(engine)` 静态值）→ `SessionManager` / `sessionPort` → IPC `sessionSetModel` / 手机 RPC `session.setModel` 回传 `effect`；`@shared/settingSwitchEffect` 新增 `withActualModelSwitchEffect`，双端控制器以当次返回覆盖点击时刻冻结的静态判定（无回执 / 旧主进程回落静态表），Codex 因此只在真实 `applied` 时显示「已热切」。
+- **测试与验证**：`OpencodeAdapter.test.ts` 新增即时下发 / 保留 variant / 拒绝不广播 3 例；`CodexAdapter.notifications.test.ts` 覆盖空闲、`applied`、`targetUnavailable`、旧版 / 特性拒绝、回合切换后迟到 `applied`、未知状态 6 例；`engineCompatibilityModelSwitch.test.ts` 公开管线与 8 引擎表同步（`dsh` / `opencode` → `hot`，`codex` 默认 `next-turn`）；`SessionManager.setModel.test.ts` / `settingSwitchEffect.test.ts` / 双端 `sessionSettingController.test.ts` 覆盖回传与覆盖。四套 tsc 通过；隔离 Dev Harness 实测 OpenCode 执行中显示热切提示、Codex 默认显示下条消息提示（截图 `.dev/test-runs/hot-model-opencode.png` / `hot-model-codex.png`）。全量测试 2177 文件 / 25417 用例中本会话 11 个测试文件全绿，17 个失败文件与本会话声明面交集为 0。**待用户实测**：DSH 真实目录执行中切换、OpenCode 真机同回合多 step 切模、Codex 开启 `step_model_switching` 后真机热切、手机端真机 Toast。
+
+## 12. 行为口诀
+
+**「生效时机只能由一条共享判据回答 —— 引擎差在 manifest，平台不变量写在门面，组件只许消费」**；**「写设置只有端内一个出口：先冻结 effect、再写、被接受才提示，失败按权威对账」**；**「忙碌只认 running / awaiting，Sidechat 的 starting 不是进行中」**；**「适配器说没应用就是没应用 —— pending / assumed / reverted 都不许播『已生效』」**；**「模型切模的实际生效时机以适配器当次回执为准，静态 manifest 只是默认值，拿不到回执才回落」**。
 
 > [← 返回总览](../index.md)

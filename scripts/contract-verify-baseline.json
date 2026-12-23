@@ -137,7 +137,6 @@
     194,
     195,
     196,
-    197,
     208,
     211,
     214,
@@ -861,6 +860,14 @@
       "unbound": 257,
       "weakLegacy": 107,
       "newlyBound": 5,
+      "regressed": 0
+    },
+    {
+      "date": "2026-12-23",
+      "reason": "契约 197 已登记 downloadStore/downloadAgent/WebDownloadDrawer 强绑定与 owner，移除 weakLegacy 存量记录",
+      "unbound": 256,
+      "weakLegacy": 107,
+      "newlyBound": 1,
       "regressed": 0
     }
   ]

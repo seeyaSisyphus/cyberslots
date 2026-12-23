@@ -379,6 +379,8 @@
 
 - **接线（双端同构）** —— 桌面 `MessageItem.WorkflowCard` 与手机 `TurnParts.WorkflowCard` 的三份组件内 `useState` 换成 `useSyncExternalStore` 订阅共享快照（键 = `workflowCardKey(sessionId, msg.id)`）。卡片是**回合折叠的子树**：子代理终态后 `foldFinishedTurns` 把整条 `tool_call` 折进 `Worked for` 并**卸载**本卡，组件内 state 随卸载清零、展开偏好一折一展就没了 —— 提到组件之外才谈得上「跨折叠保留」。
 - **卡级折叠只收 step 列表** —— 内容区不再是整块 `Collapsible`：用量行、阶段摘要行（标题 + 计数）与底部结论摘要恒在，只有**阶段名下的 step 列表**受卡级折叠约束。这同时是「一次点击一个意图」的前提 —— 折叠态下阶段行可点，否则「点阶段要点两下」根本无从发生。
+
+> ⚠️ **2026-12-23 更正（以最新代码为准）**：底部结论摘要 `[data-workflow-summary]` 实际随卡级 `open` 收起（`open && failure.summaryText`），折叠态下恒在的是统计行（有读数时）、说明揭示条（点 ⓘ 展开时）、失败原因块与阶段标题行；2026-12-23 起统计行移至失败原因块上方，详见 §4.319.21。
 - **折叠态点阶段 = 开卡 + 展开该阶段** —— 交互语义下沉为共享唯一实现 `toggleWorkflowPhase`（卡已展开时保持纯翻转、绝不反向收起）；新增 `isWorkflowPhaseVisible` 供箭头与 `aria-expanded` 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠），而不是只看阶段自身偏好。
 - **底缘扫描线门禁同步（契约 300）** —— `hasBottomContent` 补 `hasPhases`：卡级折叠不再卸载内容区，故「卡头下方有没有分行」不再等价于 `open`；旧式 `open || 用量` 在折叠且无用量时会漏挂一条本该有的金线。
 
@@ -429,6 +431,8 @@
 - 说明（`wf.description`）**不常驻卡面**：统计行右端 ⓘ 触发器（`aria-label` 走 `workflowDescLabel`），点按在行下方就地展开说明条、再点收起；揭示条渲染在限高滚动内容区**之外**（`max-h-[440px]` / `max-h-[380px]` 滚动区内会被裁掉）。
 - 揭示态是「看一眼就关」的瞬态 UI ⇒ 组件本地 `useState`（不进跨卸载持久化的展开偏好 store，契约 306 精神）；触发器带 `aria-expanded` / `aria-controls`（指向揭示条 `wf-desc-<msgId>`）。
 - 统计行**兼任触发器宿主**：`hasMetaRow = hasUsageStats || !!descText`，任一在场即渲染该行、皆无时不空占一行；底缘扫描线门禁（契约 300）的 `hasBottomContent` 与之同源（`open || hasPhases || hasMetaRow`）。
+
+> ⚠️ **2026-12-23 更正（以最新代码为准）**：ⓘ 触发器已上提至卡头（折叠箭头左侧，与卡头折叠按钮互为兄弟节点，见 §4.319.10 与契约 387），不再挂在统计行内；统计行显隐改由 `hasWorkflowMetaRow`（纯真实读数：tokens / toolUses / durationMs / liveElapsedMs 任一 > 0）决定，零读数整行不渲染。2026-12-23 起统计行去掉 `bg-bg-canvas/30` 暗底夹层并上移至失败原因块上方，详见 §4.319.21。
 - 边界：空白串按缺席处理（`wf?.description?.trim() || undefined` —— 判空与显示共用同一 trim 结果）；无说明时触发器整块不渲染（不空占位）。手机端热区 28px（`h-7`，契约 296/346）并触发轻触感（契约 176）。
 - i18n `workflowDescLabel` 四处齐备（桌面 `misc.ts` 中英 + 手机 `zh` / `en` / `types`，契约 206）。
 
@@ -627,6 +631,8 @@ cd mobile && npm run dev
 ### 2.2 双端卡面（P0）
 
 - 失败原因块位于卡头与内容区之间、在内容滚动容器之外，0 成员与有成员共用；默认 `line-clamp-2`，可展开全文（限高滚动）、可复制清洗后全文（桌面 `useCopyFeedback`、移动同源 + 触觉）。
+
+> ⚠️ **2026-12-23 更正（以最新代码为准）**：失败原因块已下移至「统计行、说明揭示条」之后（仍在限高内容滚动容器之外、不随卡级 `open` 消失），并按 `failure.text` 分级：有真实正文时为内缩纯左细红线 `border-l-2 border-err/50`（无红底，保留微标/展开/复制与默认 `line-clamp-2`）；无正文（`failure.text === ''`）时改为单行小红 `CircleAlert` + 兜底句（无大写标题、无左细线、无按钮），下方紧邻中性空态句。另 `headerIntent` 精确分流为 `memberCount > 0 || summaryText !== ''` → `'card'`（翻 step 列表与底部摘要）、仅 0 成员且无独立摘要但有原因 → `'reason'`（翻原因全文）、皆无 → `'none'`（卡头禁用、无箭头）。详见 §4.319.21。
 - 空态按生命周期分流：运行态「等待子代理…」；失败 `workflowNoAgentsFailed`；取消/完成中性句「本次未产生任何子代理。」。
 - 0 成员且无任何原因文本时卡头禁用、不渲染折叠箭头；有原因时卡头翻原因全文。箭头方向跟随「生效展开态」（契约 385）。
 
@@ -1236,4 +1242,71 @@ const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAg
 1. **桌面**：终态 workflow 行条悬停右侧 EyeOff → 点击隐藏；再跑一场 workflow → 行条自动重现；进行中 workflow 右侧不出现 EyeOff。
 2. **手机**：终态行条左滑 → 点「隐藏」→ Toast 出现 → 点「撤销」恢复；进行中行条左滑无位移、无 Toast。
 3. **持久化**：刷新 / 重开会话后，已隐藏的终态行条仍隐藏，直到该会话有新的 workflow 真进展。
+
+---
+
+# 4.319.21 工作流卡单底色平铺与失败态信息层级收口（消除多层底色夹心「汉堡包」 · 统计行三读数同排不拆 · 失败原因纯左细红线/单行兜底分级 · 契约 871 新增 / 81 / 385 / 387）
+
+## 1. 背景与诉求
+
+用户实拍暗色主题工作流卡（0 成员失败折叠/展开态与运行中折叠态）反馈：「现在的 workflow 折叠态，尤其是失败的时候，一行一行背景色很不一样，看起来就像一个汉堡包，不好看」。核对桌面 `WorkflowCard.tsx` 与手机 `TurnParts.tsx` 发现内部横带各自叠底衬与硬线：
+
+- 外框终态 `bg-bg-panel/40`、卡头透明（透出 `#1e1d1b`）→ 失败原因 `border-t border-line/60 bg-bg-canvas/20`（`#1b1a19`）→ 统计行 `border-t` + `bg-bg-canvas/30`（`#191817` 最暗）→ 内容区又叠 `bg-bg-panel/40` + `border-t`（`#201f1d` 反比卡头亮），说明展开时再多一条 `bg-bg-canvas/20` 夹层。
+- 0 成员无错误原文时连出三条通栏横带（`FAILURE REASON` 大写标题 + 「引擎未提供失败原因」→ `TOTAL TIME 0.7s` → 「未启动任何子代理」），`TOTAL TIME` 被夹在失败提示与空态句中间当「肉饼」；运行中折叠态则因统计行 `bg-bg-canvas/30` 夹在两块亮色之间呈「奥利奥夹心」。
+
+用户拍板过程：选方案 A（全卡单一底色 + 卡头下最多 1 条细线）；有真实错误正文时选「纯左细红线」（更干净，不加 `bg-err/[0.04]` 红底）；`TOTAL TIME` **不挪到卡头第一行**、保留单行读数行 —— 因为该行还可能同时有 `Tokens` 和工具调用数量，拆开或塞进首行都不妥。
+
+## 2. 判据结论
+
+属**视觉信息架构与跨端呈现设计收口**（多入口双端同构的设计规范对齐，非逻辑 bug；遵循公理 D1「留白 → 轻底衬 → 线」、D4「禁叠线与单向归属」与契约 81「失败态去红框」）。既有「统计行有底衬 + 每段一条 `border-t` + 失败原因恒在卡头正下方」的设计在「多短信息块叠加」场景下产生斑马纹与三明治感，需将「分段靠底衬与线」改为「全卡同底、内部靠留白与字号阶梯」。新约束沉淀为契约 **871**（`docs/agents/ui.md`，`kind: visual` 强绑定双端 `*.workflowCard.test.tsx`）。
+
+## 3. 落地细节
+
+### 3.1 全卡单一底色与最多 1 条头身细线（双端同构）
+
+- 删除 `[data-meta-row]`、说明揭示条、失败原因块上的 `bg-bg-canvas/20`、`bg-bg-canvas/30`，删除内容区重复叠加的 `bg-bg-panel/40`；全卡所有横带区块直铺外卡同一底色（运行态 `bg-bg-panel`；桌面终态 `bg-bg-panel/40`、手机终态 `bg-bg-panel/60` 为外卡既有规格，本次不动外框）。
+- 卡头下方**只有首个可见块**挂 `border-t border-line/50`（`metaRow` → `descRow` → `failure` → `body` 依次判定前面块是否存在）；运行态 `showSweep`（`card-sweep` 1px 金线）下全卡 0 条 `border-t`，内部各块之间纯靠 `pt/pb` 留白与字号阶梯区分。
+- **静态守卫踩坑**：首轮把判定提前存成 `showMetaTopDivider` 等局部布尔变量再插值进 `className`，被 `ui-guard.mjs` U10'（`card-sweep-adjacent-border-t`）判为未受 `!showSweep` 保护；改为在 `className` 模板字符串里**内联** `${showSweep || hasMetaRow ? '' : 'border-t border-line/50 '}`（守卫正则可识别 `INACTIVE_GUARD_RE` 的 `!showSweep` / 三元条件）后 U10' 全绿。
+
+### 3.2 层序固定与统计行完整同排
+
+- 层序固定为：**卡头 → `[data-meta-row]`（`flex flex-wrap`）→ 说明揭示条 → 失败原因块（仍在 `max-h-[440px]` / `max-h-[380px]` 滚动容器之外、不随卡级 `open` 消失）→ 阶段列表 / 空态**。
+- `Tokens` / `Tool calls`（`TOOL CALLS`）/ `Total time`（`TOTAL TIME`）三个指标始终并排留在同一 `[data-meta-row]` 内（窄宽只允许同行内 `flex-wrap` 折行），不拆散、不塞进卡头第一行、也不再被失败原因块夹在中间。`hasMetaRow` 仍由 `hasWorkflowMetaRow` 按真实读数决定，零读数整行不渲染（契约 387 演进后 ⓘ 已在卡头）。
+- 卡级 `open=false` 只收起阶段内 step 列表与底部结论摘要（`open && failure.summaryText`）；统计行、展开中的说明、失败原因与阶段标题行保持可见（契约 385 `headerIntent` 与 `isWorkflowHeaderExpanded` 未改）。
+
+### 3.3 失败原因块按 `failure.text` 轻重分级与间距收口
+
+- **有真实错误正文（`failure.text` 非空）**：外层 `[data-workflow-failure]` 透明无红框无红底，内部包一层 `border-l-2 border-err/50 pl-2.5` 纯左细红线；保留红色 `FAILURE REASON` 微标（`CircleAlert` 10px + 大写 10px）、`展开/收起`（`reasonOpen`）与 `复制`（`useCopyFeedback`，桌面带 `Tip`，手机 28px `h-7` 热区与轻触感规则）及正文 `line-clamp-2` / 展开限高滚动（桌面 `inlineDetailEnabled` 240px、否则 120px；手机 200px）。`pt` 与 `pb` 拆开写（无上方块 `pt-2.5 pb-1`、有上方块 `pt-2 pb-1`），避免 `py-2.5` 与下方 `body` `pt-2` 叠加出 18–24px 跳变间距（审核 P2 修复）。
+- **无真实错误正文（`failure.text === ''`）**：省去大写 `FAILURE REASON` 标题行与复制/展开按钮、不挂 `.border-l-2`，收成单行 `flex items-start gap-1.5 text-[11.5px] leading-[18px] text-ink-soft`（小红 `CircleAlert` 12px `mt-[3px] text-err/80` 精确对齐 18px 首行盒中心，窄屏折行时图标锚定首行）；保留 `id={wfFailureId}` 与 `data-workflow-failure-body="1"`。下方 0 成员空态句用 `py-0.5`、滚动区 `pt-0.5` 紧凑衔接，不再出现三句各占一条色带的松散结构。
+
+### 3.4 既有契约兼容
+
+契约 81（终态失败外框仍中性 `border-line`，左细线属内缩语义条非四边红框）、契约 385（`headerIntent` 三态与箭头方向不变）、契约 387（说明按需揭示、揭示条在滚动区外、本地 `descOpen` 态、28px 触屏热区）、契约 300（`card-sweep` 与 `showSweep` 判据不变）、契约 851（`mission-card` 下 `inlineDetailEnabled=false` 的 120px 原因限高、200px 内容限高与行点击直开窗口级大窗 `openExecTranscript` 不变）均保持兼容。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `src/renderer/src/components/WorkflowCard.tsx` | 单底色去横带底衬、首个可见块单线归属（内联 `showSweep` 守卫）、层序重排（meta → desc → failure → body）、失败原因纯左细红线 / 单行兜底分级与紧凑留白 |
+| `mobile/src/components/TurnParts.tsx` | 同上双端同构（保留 `haptics.impact('light')`、28px 热区与 `max-h-[380px]` 滚动容器判据） |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | `WfFixture` / `makeWorkflowMsg` 支持 `usage`（返回类型收窄为 `Extract<UnifiedMessage, { kind: 'tool_call' }>`）；更新统计行单底色断言并补齐无读数缺原因、三读数同排、仅说明展开终态/运行态、说明+失败共存 `border-t` 计数矩阵（`=== 1` / `=== 0`）、`outerHTML` 与 `.border-l-2` 精确断言、桌面折叠后原因仍在 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 与桌面对偶更新/补齐断言；修正测试复用 `root` 导致本地 `descOpen` 串扰（运行态用例先 `unmount` 再新建 `createRoot`） |
+| `docs/agents/ui.md`、`scripts/contract-verify.json` | 新增契约 871 及 `kind: visual` 强绑定（文档攒批留工作区，未进代码 commit） |
+
+## 5. 验证
+
+- **只读子代理代码审核**：审核实现本体 **0 P0 / 0 P1**，报 4 条 P2（`py-2.5` 间距跳变、补 `usage` 后「缺原因 + 无读数」失测、`innerHTML` 漏检外层类名的假绿洞与边界缺口、双端断言不对等）与 Nit 标题/注释 —— 全部 P2 与过时测试标题已在原 4 文件内修完。
+- **定向单测（按契约 417 未跑全量）**：`npx vitest run src/renderer/src/components/MessageItem.workflowCard.test.tsx mobile/src/components/TurnParts.workflowCard.test.tsx src/renderer/src/components/WorkflowCard.execModal.test.tsx src/renderer/src/components/mission/LiveSessionCard.subagentModal.test.tsx` → 初跑 4 文件 **109/109 通过**；收窄 `makeWorkflowMsg` 返回类型后单独复跑 `MessageItem.workflowCard.test.tsx` **31/31 通过**。
+- **类型与静态守卫**：`tsc --noEmit -p tsconfig.web.json`（另带 `ui-guard` 前置 tsc 段）、`npm run typecheck:mobile`、`npm run typecheck:tests` 均 exit 0；`node scripts/ui-guard.mjs` U1–U13' 全绿（含 U10' `card-sweep 叠线 0 处`），`hooks-guard` / `check-reuse` 等通过；`node scripts/agents-md.mjs sync && node scripts/agents-md.mjs check` 通过（824 条契约）。整合工作树另有并发会话的 `typecheck:node`、`arch-budget-guard` 与契约 197 强绑定报错，均不属本改动面、未触碰。
+- **接缝包与改动面**：`node scripts/run-seam-tests.mjs --files src/renderer/src/components/WorkflowCard.tsx,mobile/src/components/TurnParts.tsx` 未命中接缝包（17 包已校验跳过）；本对话纯净代码 commit `cdd6a3b2` 仅含上述 4 个代码/测试文件（0 文档混入），其余并发会话在途改动未触碰。
+
+## 6. 待用户实测
+
+当前会话无运行中 Electron / 真机窗口，视觉**待用户实测**（未声称已验收）：
+
+1. **图 1 场景（暗色/浅色桌面 + 手机端）**：打开 0 成员失败、无错误原文、仅有耗时的卡（如 `mr248-api-validation-review`）——整卡上下底色一致、仅卡头下 1 条细线；依次为单行 `TOTAL TIME 0.7s` → 小红图标 + 「The engine did not report a failure reason / 引擎未提供失败原因」单行提示（无大写标题、无按钮）→ 紧邻「未启动任何子代理」空态句，无夹心黑带。
+2. **图 2 场景（运行中折叠卡）**：卡头下仅有金色 `card-sweep` 扫光线、无 `border-t` 叠线；`TOKENS` 与 `TOTAL TIME`（及有值时的 `TOOL CALLS`）同排在统计行与阶段行之间且同底色，点阶段行一次即开卡并展开该阶段。
+3. **有真实长错误正文的失败卡**：错误块为内缩纯左细红线（无红底、无四边红框），点「展开」或卡头（`headerIntent` 允许时）可展开全文、「复制」写入完整清洗文本；再点卡头 ⓘ 展开说明时，说明位于读数行与失败原因之间且全卡仍保持单一底色、全卡 `border-t` 不超过 1 条。
+
+> **行为口诀**：工作流卡卡头以下全卡一块底、最多首块一条细线（`card-sweep` 时零线）；读数永远三件套同排紧跟卡头、不拆不塞首行也不夹进失败里；有原文才配左细红线与小标题，无原文一行小红图标兜底到底。
 

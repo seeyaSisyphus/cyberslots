@@ -378,4 +378,14 @@
 - **宿主生命周期**：双 `--patch` 降级链、`hostGen` 健康握手与身份闸、候选会话台账、过期代次退役与空清单清理；真实 `@deepseek-ai/dsh@0.3.0-rc.4` + 真实共享网关探针已验证 `HOST_READY → HEALTH_CHECK → LIVE_SYNC → CLEAR`。
 - 完整架构、验证与待实测见 [04-396 会话级 MCP 网关与 OpenCode / DSH 完整闭环](04-396-session-mcp-gateway-opencode-dsh.md)，通用不变量见契约 854。
 
+## 0.3.0-rc.5 升级对接与认证转正（2026-12-23，Class C 认证收口）
+
+- **范围与判级**：`dsh-v0.3.0-rc.4..dsh-v0.3.0-rc.5` 仅包含 PowerShell 工具省略 `description` 的执行兼容与命令超时转后台后的终端卡片状态显示修正；重点协议目录只有包版本号变化，会话、提问、审批、子代理、Goal、Plan、MCP 协议实现零变更。判级为**版本兼容维护**：适配器、解码器与方言源码零改动，代码提交 `e6d422b4`。
+- **真机取证与结构审阅**：17 个正式场景（14 T1 常备 + `assistant-stream-text` / `snapshot-projections` / `tool-result-v4`）使用 `0.3.0-rc.5` probe 证据完成两轮真实 CLI 录制与回放，17/17 `drive=ok`、运行时不变量违例 0、未分类帧 0、新增帧类型 0。结构差异为 `in:ws:item` 的 `header.adapterDefaults.reasoningEffort` 形态往返、`basic-turn` 的 `cacheReadTokens` 与标题来源遥测、`approval` 的 `meta.diffs` / `locations` 文件归因增强，以及工具路径、命令生命周期与 ignored 遥测字段增减；`basic-turn` 基线差异 `8>5`、`edit` `7>6`，其余场景方差均小于基线差异。Staging `expected.json` 17/17 `SEMANTIC_CHANGED` 经逐条审阅：模型思考/正文与事件次序、工具调用数量、用量数值和提问自定义选项变化，卡片、审批闭环、后台任务与子代理终态语义未退化。
+- **能力复查**：`S1b` 级别为 `none`（patch 跃迁且无新增协议或旁路信号）；逐条核对升级挂账清单，既有未支持能力无解锁，`subagent.stats` 仍为 `proven=0 / unproven=2`（`totalTokens`、`totalToolUseCount`）/ `deferred=1`（`totalDurationMs`，`client-not-connected`），`contradiction=0 / regressions=0 / sideChannelErrors=0`，6 项挂账维持。
+- **唯一写口晋级与转正**：先以完整 17 场景候选走原子 `promote` 进入观察期，归档 `0.3.0-rc.4` 并转 `superseded`，保留 `capability-probe` 辅助证据；再复用同一候选 `--graduate` 转正，Staging `CLEAN`，台账 `0.3.0-rc.5 live(certified)`（`evidenceSha256=964ea8df…`，保留两条已签字审阅记录），`ENGINE_CERTIFIED_VERSIONS.dsh = ['0.3.0-rc.5']` 且移出观察期；`rollbackCompatible=true` / `wireCompatible=false` 如实记账。
+- **验证与待实测**：认证快照与生产组合冒烟 59/59；`engine-upgrade --engine dsh --no-fail-fast` 16/19（decoder / replay / smoke / invariants、lifecycle、privacy、contract-binding、parity、能力证据等通过，3 项红为其他会话在途改动）；接缝包 424/432（8 项红为其他引擎旧认证期望与覆盖总表漂移）；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 通过，完整 `typecheck` 被其他会话架构分支预算与 `worktreeIsolate` 类型错误阻断；`verify:artifacts` 与能力证据检查通过；按契约 417 **未跑全量**。**待用户实测**：设置页确认 dsh 显示已认证 `0.3.0-rc.5`，新建会话复核普通回复、工具卡、提问/审批、子代理与后台任务，全程无未知协议帧或兼容告警。
+
+> 行为口诀：**「上游只改执行兼容与客户端展示也要真机 17 场景取证；结构差异按方差地板与字段消费面逐条审阅；同候选先入观察期再走唯一写口转正，台账、清单、归档与测试锚点同批收口」**。
+
 > [← 返回总览](../index.md)

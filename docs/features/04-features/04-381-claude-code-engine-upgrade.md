@@ -1,6 +1,19 @@
-# 4.381 Claude Code 引擎升级适配与认证转正（`2.1.331` → `2.1.347` → `2.1.353`）
+# 4.381 Claude Code 引擎升级适配与认证转正（`2.1.331` → `2.1.347` → `2.1.353` → `2.1.357`）
 
-> 本页记录 Claude Code 引擎按 `engine-upgrade` 技能完成的版本跃迁与认证收口（`2.1.331` → `2.1.347` → `2.1.353`）。通用机制（三层真值、单写口 `promote()`、认证台账与三通道告警）见 [4.346](04-346-engine-upgrade-loop-evidence-and-certification.md) 与 [4.343](04-343-engine-upgrade-conformance-and-certification-gate.md)，引擎通用架构见 [4.355](04-355-engine-arch-v2-canonical-ir-and-coordinators.md)。上一代跃迁（`2.1.322` → `2.1.331`）记录在 [04-12-engine-layer.md](04-12-engine-layer.md)。
+> 本页记录 Claude Code 引擎按 `engine-upgrade` 技能完成的版本跃迁与认证收口（`2.1.331` → `2.1.347` → `2.1.353` → `2.1.357`）。通用机制（三层真值、单写口 `promote()`、认证台账与三通道告警）见 [4.346](04-346-engine-upgrade-loop-evidence-and-certification.md) 与 [4.343](04-343-engine-upgrade-conformance-and-certification-gate.md)，引擎通用架构见 [4.355](04-355-engine-arch-v2-canonical-ir-and-coordinators.md)。上一代跃迁（`2.1.322` → `2.1.331`）记录在 [04-12-engine-layer.md](04-12-engine-layer.md)。
+
+## 2026-12-23 收口（`2.1.353` → `2.1.357` —— 14 场景 probe 取证 · 协议结构零差异 · 语义波动审阅 · 观察期后正式转正）
+
+> 用户诉求：「claude code更新了做适配」，随后要求「转正」。现场 `claude --version` = `2.1.357`，认证清单与 live 台账停在 `2.1.353`。判据为版本兼容维护，解码器与适配器源码零改动，仅更新真实录制证据、认证台账与正式清单。
+
+- **① 判级与上游核查** —— `2.1.353` → `2.1.357` 为 patch 跃迁。S1b-Delta 复核官方 Changelog（`2.1.353`–`2.1.357`）：`2.1.354` 引入 Opus 5.6 / Sonnet 5.6、调整默认模型与 effort 初始档位并加入 `sandbox.filesystem.ask`，`2.1.355`–`2.1.357` 为可靠性与缺陷修复；既有未支持能力无解锁，不转 `engine-onboard`。
+- **② 真机取证与结构差异** —— 14 个正式场景真机 probe 录制（`2.1.357`，`engineVersionSource=probe`），真实适配器回放全部 `drive=ok`、`runtimeInvariantViolations` 为空、`unclassifiedFrames` 为空、无新增帧类型与字段；`censusDiff` 中 `tool_progress` 缺席仅因该帧来自保留在 live 的 `2.1.326` 辅助探针 `capability-probe`，不属本次正式集，`ClaudeAdapter.toolProgress` 回归 `12/12` 通过。
+- **③ Staging 语义审阅** —— 相对 `2.1.353` 的 staging 重算 `expected.json` 为 14/14 `SEMANTIC_CHANGED`，差异仅限模型自然文本 `messages/remoteMessages.text`、`events.used/costUsd`、`usage` 与 `subagent.stats.totalTokens|totalDurationMs` 的逐次录制波动；审批、提问、计划、工具、子代理卡片及双端投影结构未变，经 `--accept-review` 签字。
+- **④ S1b 能力复查（`none`）** —— `unsupportedCapabilityRecheck.level=none`；`engine-capability-evidence --check --engine claude` 为 `proven=3 / unproven=0 / contradiction=0 / regressions=0 / sideChannelErrors=0`。既有 `unsupported=12`、`emulated=2`（`fork` / `commandCatalog`）、子代理卡字段 `unsupported=2` 原判维持。
+- **⑤ 单写口晋级与转正** —— 先经 `--from <候选> --promote --write --accept-review` 将 `2.1.357` 写入观察期并归档 `2.1.353`；随后执行 `--promote --graduate --write`，同候选 staging 为 14/14 `CLEAN`、`eval=PASS`，最终台账 `2.1.357 live(certified)` 异常数为 0（`evidenceSha256=25464b739266c768e0c191f99ce1711ee9c4ca455bde60f8754484c2506ea920`），`ENGINE_CERTIFIED_VERSIONS.claude = ['2.1.357']`，观察期清单不含 claude；`rollbackCompatible=true` / `wireCompatible=false`（归档 `2.1.322` 的 `resume` 不兼容）如实记账。
+- **验证与待实测（按契约 417 未跑全量）** —— 认证一致性 `25/25`、Claude 回放 `28/28`、Claude 生产装配冒烟 `3/3`、工具进度回归 `12/12`、能力证据检查通过；`verify:artifacts` / `engine:compat:guard` / `engine:lifecycle:guard` 通过，晋级前分层门禁 `19/19` 通过；终态完整 `typecheck` 与聚合门禁被共享工作区其他会话的类型错误和覆盖总表漂移阻断，非本引擎改动。**待用户实测**：设置页确认 Claude 显示已认证 `2.1.357`，新建会话验证流式回复、审批 / 提问 / 计划 / 子代理 / 后台任务 / 压缩与恢复，全程无未知帧或兼容告警。
+
+> 行为口诀：**「非开源 patch 升级以真实 14 场景回放定因果；协议结构零差异也要逐项审阅模型文案与计量波动；源码零改动时先入观察期、同候选 CLEAN 后再走唯一写口正式转正」**。
 
 ## 2026-12-20 收口（`2.1.347` → `2.1.353` —— 14 场景 probe 取证 · 纯加性元数据 · 补登 6 个 init 能力位 · 台账 `live(certified)`）
 

@@ -7,14 +7,14 @@
   - 折叠后显示前 N 行作为预览（2026-08-18 早期为硬编码 4 行；2026-09-11 重构为展示阈值内前 N 行，超出阈值部分折叠），点击头部 chevron / 底部「展开剩余 N 行」按钮可展开/收起。
   - 阈值变更后**所有现有 AI 回答中的代码块立即生效**（`useChatStore` 订阅响应式重渲染），无需刷新或重新生成。
   - 覆盖面与 §4.31 一致：`MessageItem.tsx`（主聊天 + Plan 卡片预览 + 弹窗预览）+ `PlanDocPanel.tsx`（右侧 Plan 文档预览）+ `race/RaceView.tsx`（赛马审计失败报告）——侧边聊天复用 MessageItem 渲染链同步生效。
-- **设置 UI（设置 → 通用 → 代码折叠行数）**：
+- **设置 UI（现位于：设置 → 外观 → 代码折叠行数；2026-12-23 自「通用」页迁入新设「外观」页）**：
   - 数字输入框（`inputMode="numeric"`），与「回合看门狗」同款 `Section` + draft 模式（`collapseDraft`）：blur/Enter 触发 `saveCollapse`，clamp 到 0–200 取整，空值/非法值回退默认 20。
   - 提示文案明示 0 = 不折叠、避免误以为 0 是「无意义输入」。
   - i18n 新增 `codeCollapseThreshold`（代码折叠行数 / Code collapse lines）+ `codeCollapseThresholdHint`（AI 回答中代码块超过该行数时自动折叠；0 = 不折叠。/ Auto-collapse code blocks in AI responses when they exceed this many lines; 0 = never collapse.）
 - **实现**：
   - `src/shared/types.ts` `AppSettings` 接口新增 `codeCollapseThreshold: number` 字段，JSDoc 注释。
   - `src/main/config/settings.ts` `DEFAULTS` 新增 `codeCollapseThreshold: 20`；`migrate()` 新增消毒：`typeof number && isFinite` → clamp 到 0–200 取整，非法值回退默认。
-  - `src/renderer/src/components/SettingsView.tsx` `GeneralPane` 新增 `collapseDraft` 状态 + `saveCollapse` 提交逻辑（与 `engineTurnTimeout` 同款 draft 模式），新增 `<Section>` 块。
+  - 初版在 `src/renderer/src/components/SettingsView.tsx` `GeneralPane` 新增 `collapseDraft` 状态 + `saveCollapse` 提交逻辑（与 `engineTurnTimeout` 同款 draft 模式），2026-12-23 起随「外观」页拆分迁入 `src/renderer/src/components/SettingsAppearance.tsx` 的 `AppearancePane`（逻辑不变）。
   - `src/renderer/src/components/MdCodeBlock.tsx` 移除硬编码 `COLLAPSE_LINES`，改为 `useChatStore(s => s.settings?.codeCollapseThreshold ?? 20)` 读取；`canCollapse` 条件为 `threshold > 0 && lines.length > threshold`；折叠预览高度与阈值联动。
 - **设计权衡**：
   - **预览行数（4）写死 vs 阈值联动**——预览行数 4 行在 12.5px 字号下约 78px 高度（`4 × 1.55 × 12.5`），刚好覆盖「展示片段 + 不抢眼」的设计意图。把它与阈值联动会让阈值大时预览很长、阈值小时预览仍可能比阈值更长，行为不可预测，故解耦。

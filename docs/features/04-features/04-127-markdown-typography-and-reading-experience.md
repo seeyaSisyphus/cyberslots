@@ -373,6 +373,23 @@
 
 > 行为口诀：**「正文不给纯白脸，标题粗体亮半档；阶梯等距不粘连，长文久看不累眼」**。
 
+### 8. 英文界面撇号全宽度量收口与英文词典 ASCII 撇号契约（2026-12-22 专项收口 · 契约 864 新增）
+
+用户截图反馈英文会话 ⋯ 菜单中 `View this chat’s automations` 的 `’` 与 `s` 之间出现明显空隙。根因：字体栈首项 `Noto Sans CJK SC` 的 SC 子字体把 U+2019 作为全宽 1em 标点（13px 下实测 advance 13.02px，ASCII `'` 仅 3.63px），`’` 字形靠左、右侧留白，导致英文所有格被拆成 `chat’ s`。判据：**功能设计遗漏（字体栈升级未同步规范英文标点口径）**。
+
+#### 收口方案
+
+1. **英文词典撇号 ASCII 化**：桌面 `src/renderer/src/i18n/domains/{settings,usage,engine,race,scheduled,misc,antigravity}.ts`、共享 `src/shared/i18n/railsMisc.ts` 与移动端 `mobile/src/i18n/en.ts` 的英文词条 U+2018/U+2019 统一替换为 ASCII `'`（移动端单引号字符串内写 `\'`），共 34 个词条、38 处；中文字典、字体栈与 `…` / `“”` / `·` 等标点保持不变。
+2. **防回归门禁（`test/i18nEnglishPurity.test.ts`）**：新增 `findCurlySingleQuoteEntries`，在词典层断言 `sharedI18nEn`、`mobileEn` 与全部桌面 domain `en` 不含 U+2018/U+2019，并带反例 fixture；契约 864 绑定该守卫。
+
+#### 验证与结果
+
+- **生产构建 Electron/CDP 实测**：英文会话 ⋯ 菜单 `View this chat's automations` 撇号→`s` advance **3.33px**；同环境旧文案 `’` advance **13.00px**，整串宽 182.89px → 173.22px，视觉空隙复现并消失。
+- **定向测试与门禁（按契约 417 未跑全量）**：`i18nEnglishPurity` 12 / `i18nParity` 17 / `typography` 5 / `DotMenu` 3，共 **37/37** 通过；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 通过；10 个改动文件 `oxlint` 0 告警。全量因并行会话高负载与持续改源码未完成。
+- **待用户实测**：英文界面会话 ⋯ 菜单及设置、赛马、定时任务等含撇号文案无多余空隙。
+
+> 行为口诀：**「英文词典撇号只用 ASCII；CJK 全宽标点不拆词；中文词条与字体栈不动」**。
+
 ---
 
 ## 四、 验证与结果

@@ -119,6 +119,14 @@
 * **透明热区外扩**：`EditorTabItem` 的 `button[data-close-tab]` 保持 `h-4 w-4`（16×16）视觉槽位与脏点/关闭原地互换的定宽 16px 防抖槽位不变，新增 `relative` + `before:absolute before:-inset-1 before:content-['']` 将点击/悬停命中面积向四周各扩 4px（16×16 → 24×24）；标签 `h-8` 高度与宽度不变，hover 不引发标签抖动。
 * **回归与验证**：新增 `EditorTabBar.test.tsx` 锁定关闭按钮保留 `h-4 w-4` 视觉槽位与 `relative` / `before:absolute` / `before:-inset-1` / `before:content-['']` 热区类，并断言点击关闭调用 `onRequestClose([path])` 且不冒泡触发 `onSelectTab`；定向 Vitest 2 文件 **20 例全绿**（`EditorTabBar.test.tsx` 1 + `WorkspacePanel.multiTab.test.tsx` 19），`npm run typecheck` 四段（含 `ui-guard` / `hooks-guard` 等静态守卫链）与 `oxlint` 2 文件 0/0 通过，按契约 417 **未跑全量**。**待用户实测**：鼠标移到标签 `×` 图标外缘约 3–4px 处仍见 hover 高亮并可关闭该标签（未保存圆点标签悬停时同样命中）。
 
+### 16. 工作区外只读文件预览提示（2026-12-23 追加，`FilePreview.tsx` / `FilePreviewChrome.tsx` / `EditorTabBar.tsx` / i18n）
+
+* **背景与判据**：工作区外受管产物文档（如引擎产物目录下的计划/报告）打开后按契约 545 写隔离只能只读，但此前只静默隐藏编辑/保存入口，没有任何「只读」说明或原因提示，用户易误判为功能坏了。判据为**功能设计遗漏补齐**：限制继续保留，补齐可见性、原因说明与外部打开出路。
+* **只读判定单点**：`FilePreview.tsx` 派生 `showReadOnlyOutside = readOnly && text !== null && !imageUrl && !binary`（故意不排除 `error`：缓存命中后后台复核瞬时失败时正文仍显示缓存文本，只读提示不闪没；冷加载失败 `text === null` 仍不显示），并透传至顶栏、横幅、`···` 菜单与 `Ctrl+S` 拦截分支。
+* **桌面提示与出路**：顶栏加中性轻底衬「只读」徽标（`aria-hidden` + hover `<Tip>` 原因说明，窄宽收进 `···` 菜单），横幅加单行「工作区外文件，仅支持只读预览」与复用 `OpenInMenu` 的「外部打开」入口；`EditorTabBar` 的标签与「全部已开文件」下拉均补弱化锁图标 + `sr-only` 语义，`readOnly && dirty` 并存时 tooltip 同时保留「只读」与「未保存」；焦点在只读预览区按 `Ctrl+S` 拦截并弹轻提示，不误建 Sidechat。
+* **移动端提示与首帧守卫**：`FilePreviewView.tsx` 文件信息栏加纯装饰 `Lock`（`aria-hidden`），下方单行中性只读横幅承担读屏文案；`showReadOnlyHint` 要求 `readOnly && !loading && !error && !!data && dataKey === fileKey0 && !data.binary && !data.imageUrl`，新增 `dataKey` 与每次 `setData` 同步更新，避免切文件首帧用旧文本误闪只读提示，并覆盖加载中、错误态、二进制与图片态。
+* **验证与待实测（按契约 417 未跑全量）**：定向 Vitest 6 文件 **64/64** 通过（`FilePreview.toolbarAndDiffOverview.test.tsx` 17、`FilePreview.switchSave.test.tsx` 19、`EditorTabBar.test.tsx` 3、`FilePreviewView.deleted.test.tsx` 4、`FilePreviewView.readOnly.test.tsx` 4、`test/i18nParity.test.ts` 17）；`hooks-guard` / `ui-guard` / `oxlint` 通过，`tsconfig.web.json` 与 `typecheck:mobile` 本会话文件零错。Dev Harness 真实 Electron 实测：工作区外 `plan.md` 显示横幅/徽标/外部打开菜单、`Ctrl+S` 轻提示、标签与全部已开文件锁标识、compact 收进 `···` 菜单，`layout` 扫描 575 元素 0 违规，`fs:write` 调用为 0；截图见 `.dev/test-runs/readonly-hint-desktop.png`。**待用户实测**：移动端 PWA 真机核对只读锁图标与横幅、加载/报错/图片/二进制/切文件不闪现。
+
 ## 四、验证与待实测
 
 * **定向单测（按契约 417 未跑全量）**：15 个相关文件 / **170 例全绿**（`workspaceTabs` / `panelPaneWidths` / `fsEventPlan` / `fileSaveCoordinator` / `WorkspacePanel.multiTab` / `WorkspacePanel.committed` / `FilePreview.switchSave` / `FilePreview.toolbarAndDiffOverview` / `FilePreview.deleted` / `FilePreview.gitBase` / `WebBrowserPanel.popupFocus` / `sessionMemoryLifecycle` / i18n parity & purity / `packGate.smoke` 基建自检），零 unhandled error。

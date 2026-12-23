@@ -1,6 +1,6 @@
 # Bug Pattern Registry（历史归档）
 
-> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 111 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
+> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 119 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
 > 活跃模式见 [index.md](index.md)；维护规则见 [README.md](README.md)。
 > 单文件预算 ≤ 256 KB（超限后按年切分 `archive-YYYY.md`）。
 
@@ -8,6 +8,11 @@
 
 | ID | 症状 | 次数 | 域 | 修复模式 | 归档日期 | 备注 |
 |---|---|---:|---|---|---|---|
+| BP-ENG-046 | 共享宿主换代输入各调用点手拼，漏字段致启动窗口抖动重启 | 1 | engine | 换代输入收口唯一构造函数（全字段同源），调用点禁手拼；同输入不换代回归 | 2026-12-23 | 原状态：✅ 单测锚点（`DshServerHost.error.test.ts` / `dsh.plugin.test.ts`）；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-016 | 启动期只读一次进程归属元数据，Chromium 尚未迁入 app scope 即判「不适用」并静默跳过 | 1 | process | 归属元数据（`/proc/self/cgroup`）读取一律有界退避重试（累计 ~2.8s、unref 定时器）；终态必落结构化日志，禁首探未命中即静默返回 | 2026-12-23 | 原状态：✅ 单测锚点（`linuxSystemdOomPolicy.test.ts`）+ 真机探针；最后出现 2026-12-12；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-018 | 门禁自检判据放宽成全文匹配、跳过分支零断言，门禁静默变瞎（原重号 BP-PROC-013） | 2 | process | 只认 run 正文并按命令起始边界匹配 + 合成反例；跳过分支保留端到端断言 | 2026-12-22 | 原状态：✅ selftest（`run-gates` / `health-report`，相关 BP-PROC-001）；最后出现 2026-12-07；为守活跃表 ≤30 迁入归档 |
+| BP-UI-024 | 浮层锚点首帧为 null 或已拆离，弹窗落到右上角 / 整卡角落 | 2 | ui | 读锚点前判 `isConnected`；稳定 getter + `MutationObserver` 重绑 | 2026-12-22 | 原状态：✅ 单测锚点（`PopoverSurface.test.tsx` / `sessionLinkUi.test.tsx`）；最后出现 2026-12-09；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-014 | BSD `ps` 多列写成一个 `-o pid=,ppid=`，后续列被吞成首列表头而只输出一列 | 6 | process | 每列单独一个 `-o`（`-o pid= -o ppid= …`，长命令加 `-ww`）；解析前先核列数，少列即当枚举失败 | 2026-12-22 | 原状态：✅ 单测锚点（`parentWatchdog` / `processTree` / `orphanSweep` / `hostOrphanSweep`）；最后出现 2026-12-04；为守活跃表 ≤30 迁入归档 |
 | BP-BROWSER-010 | Playwright evaluate 收到字符串函数只求值不调用，脚本静默不执行 | 16 | browser | 统一 `invokePageFn` 编译自调用 IIFE + AST 静态守卫钉住字符串函数直传 | 2026-12-21 | 原状态：✅ 单测锚点（pageEval + AST）；最后出现 2026-12-03；为守活跃表 ≤30 迁入归档 |
 | BP-UI-023 | 手写 CSS 后置高特异性覆盖 Tailwind 工具类，可点性光标态反了 | 2 | ui | 工具类后显式补 pointer / default / not-allowed 反向规则 + CSS 文本正则断言 | 2026-12-21 | 原状态：✅ 单测锚点（`sessionLinkUi.test.tsx` 正则）；最后出现 2026-12-09；为守活跃表 ≤30 迁入归档 |
 | BP-COMPUTER-004 | Win32 后台投递按前台语义移植：漏调用、坐标系错、双击多发、修饰键提前抬起 | 4 | computer | 后台动作抽共用语义级真源并逐项对齐 Win32 契约（父客户区坐标 / 消息序列 / 修饰键 down-up 配对） | 2026-12-21 | 原状态：✅ 单测锚点（`DesktopSidecar.test.ts` / `ComputerService.test.ts`）；最后出现 2026-12-08；为守活跃表 ≤30 迁入归档 |
@@ -119,3 +124,7 @@
 | BP-ENG-041 | 目录/运行时缓存失效只置脏标不推进代次，在途旧响应回写并清掉新脏标 | 3 | engine | 失效 = 按目标递增代次 + 清在途 + 落地校验代次；错误/空快照不写回不清脏标，权威作废需穿透首帧与在途请求 | 2026-12-20 | 原状态：✅ 单测锚点（`antigravityCatalogLoader.test.ts` / `engineCatalogFacade.test.ts`）；最后出现 2026-12-06；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-040 | 内部命令回执单槽被前序空 `result` 抢槽；注入回合统计行只看布尔不看产出，计数跨回合泄漏 | 3 | engine | 回执按 `uuid` + `command_lifecycle` + `local_command` 签名认领，身份不符不兑现；统计行判据同源本回合可见产出，开号与终态双向归零 | 2026-12-20 | 原状态：✅ 契约 342 / 575 + 单测锚点（`claudeGoalRuntime` / `claudeResultRouter` / `ClaudeAdapter`）；最后出现 2026-12-06；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-043 | 加载期整理无幂等标记，每次冷加载再裁一次并永久标脏 | 1 | engine | 一次性整理必须写幂等自证字段并在重载时短路；整理后标脏必须可收敛 | 2026-12-21 | 原状态：✅ 契约 783 + 单测锚点（`transcriptSidecar.test.ts` / `SessionManager.messageStore.test.ts`）；最后出现 2026-12-07；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-015 | 早期注册的 SIGTERM 被 Chromium 覆盖，外部终止卡确认弹窗 90s 后 SIGKILL | 1 | process | `whenReady` 后 `removeListener`+`on` 重绑夺回 sigaction；持久监听吸收重复信号并置 `osSessionEnding` 走 `QuitFlow` | 2026-12-22 | 原状态：✅ 单测锚点 + 真机探针；最后出现 2026-12-07；为守活跃表 ≤30 迁入归档 |
+| BP-BROWSER-014 | 弹出态页面首屏失败，主窗面板被故障占位顶掉，「激活窗口」找回入口消失 | 1 | browser | 互斥状态占位按固定优先级排链（弹出态 → 故障 → 空态 → 内嵌），弹出态不镜像页面故障 | 2026-12-09 | 原状态：✅ 契约 794 + 单测锚点（`WebBrowserPanel.popupFocus.test.tsx`）；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-017 | 门禁失败注解多行未转义 / 写 stderr，匿名日志读不到失败门禁与上下文（原重号 BP-PROC-012） | 2 | process | 注解一律走 stdout + `%25`/`%0D`/`%0A` 转义；四条 lane 统一 tee + 末 60 行上下文 | 2026-12-22 | 原状态：✅ ci.yml + `coverage-guard`（契约 782）；最后出现 2026-12-07；为守活跃表 ≤30 迁入归档 |
+| BP-BROWSER-015 | 跨窗动作中继无就绪/回执/取消/生命周期绑定，发送挂死、取消后仍执行双发 | 1 | browser | `(sessionId,requestId)` 幂等台账 + 桥接就绪/ack/超时取消 + 双端崩溃重载 fail-fast | 2026-12-23 | 原状态：✅ 单测锚点（`webActionRelay.test.ts` / `chatStore.webRecordingDelivery.test.ts`）；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |

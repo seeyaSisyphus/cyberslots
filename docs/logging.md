@@ -37,8 +37,11 @@
 - `level`：`debug` / `info` / `warn` / `error`。
 - `scope`：分层域（见 §4）。
 - `data`：结构化上下文，**只放摘要**（id、耗时、计数、路径），
-  不放正文/payload（超 4KB 自动截断；敏感字段名 key/token/secret/
+  不放正文/payload（超 4KB 结构化降级；敏感字段名 key/token/secret/
   password/authorization/credential 递归打码 `<redacted>`）。
+- `runId` / `runGeneration`：Harness 当前运行与写租约代次（仅测试实例注入，供同分片多 run 精确切片）。
+- `dataTruncated` / `dataTruncatedChars`：data 超预算时保留合法 JSON 骨架并标记截断及降级后的实际字符数，绝不对 JSON 文本直接切片。
+- `logId`：移动端日志条目 ID；`device.logs` 回传 `logIds`（实际写入 ID 集合）与分类计数，未确认条目保留在客户端队列补发。
 - `err`：错误对象（仅 warn/error 需要时附）。
 
 ## 3. 级别约定

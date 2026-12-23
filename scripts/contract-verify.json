@@ -281,6 +281,23 @@
         "src/renderer/src/components/Composer.tsx"
       ]
     },
+    "197": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/downloadStore.test.ts",
+        "src/main/webbrowser/downloadAgent.test.ts",
+        "src/renderer/src/components/WebDownloadDrawer.test.tsx"
+      ],
+      "owner": [
+        "src/main/webbrowser/downloadStore.ts",
+        "src/main/webbrowser/webDownloadHost.ts",
+        "src/main/webbrowser/downloadAgent.ts",
+        "src/main/webbrowser/webBrowserIpc.ts",
+        "src/renderer/src/components/WebDownloadDrawer.tsx",
+        "src/renderer/src/components/WebBrowserPanel.tsx",
+        "src/renderer/src/popup/PopupBottomWorkbench.tsx"
+      ]
+    },
     "198": {
       "kind": "invariant",
       "verify": [
@@ -3817,10 +3834,14 @@
         "src/main/engine/session/worktreeBranchOut.test.ts",
         "src/main/engine/session/sessionWorktreeCoordinator.worktreeIsolate.test.ts",
         "src/main/engine/changeTracker.isolate.test.ts",
-        "src/main/worktree/WorktreeService.test.ts"
+        "src/main/worktree/WorktreeService.test.ts",
+        "src/main/worktree/sessionGitState.test.ts",
+        "src/shared/worktreeIsolate.test.ts"
       ],
       "owner": [
         "src/main/engine/session/worktreeBranchOut.ts",
+        "src/main/engine/session/worktreeIsolatePolicy.ts",
+        "src/main/worktree/worktreeIsolateProbe.ts",
         "src/main/worktree/WorktreeService.ts",
         "src/main/engine/changeTracker.ts",
         "src/shared/worktreeIsolate.ts",
@@ -4176,11 +4197,29 @@
       "kind": "invariant",
       "verify": [
         "src/main/slash/slashService.workspaceFacts.test.ts",
+        "src/main/slash/slashService.route.test.ts",
         "src/main/engine/SessionManager.workspaceFacts.test.ts",
-        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+        "src/main/engine/SessionManager.seedGate.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts",
+        "src/main/engine/claude/claudeSystemRouter.test.ts",
+        "src/main/engine/omp/ompWireDecoder.test.ts",
+        "src/main/engine/omp/OmpAdapter.subagent.test.ts",
+        "src/main/engine/opencode/OpencodeAdapter.workspaceFacts.test.ts",
+        "src/main/engine/pi/PiAdapter.test.ts",
+        "src/shared/sessionLinkChips.test.ts"
       ],
       "owner": [
         "src/main/slash/slashService.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/engine/claude/claudeSystemRouter.ts",
+        "src/main/engine/claude/dialectInbound.ts",
+        "src/main/engine/omp/dialect/wireParse.ts",
+        "src/main/engine/omp/ompWireDecoder.ts",
+        "src/main/engine/opencode/OpencodeAdapter.ts",
+        "src/main/engine/pi/PiAdapter.ts",
+        "src/main/engine/pi/piWireDecoder.ts",
+        "src/shared/domain/session.ts",
+        "src/shared/sessionLinkChips.ts",
         "src/shared/engines/manifest.ts",
         "src/shared/engines/antigravity.manifest.ts",
         "src/shared/engines/pi.manifest.ts",
@@ -6095,6 +6134,241 @@
         "src/main/config/engineConfigs.ts",
         "src/main/engine/bootstrapDisplayStore.ts",
         "src/shared/engineAuth.ts"
+      ]
+    },
+    "864": {
+      "kind": "invariant",
+      "verify": [
+        "test/i18nEnglishPurity.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/i18n/domains/*.ts",
+        "src/shared/i18n/*.ts",
+        "mobile/src/i18n/en.ts"
+      ]
+    },
+    "865": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/terminal/TerminalMcpProvider.test.ts",
+        "src/main/terminal/terminalText.test.ts",
+        "src/main/terminal/terminalMcp.integration.test.ts",
+        "src/main/terminal/TerminalService.test.ts",
+        "src/main/remote/remoteTerminalLifecycle.test.ts"
+      ],
+      "owner": [
+        "src/main/terminal/*.ts",
+        "src/main/remote/remoteTerminalLifecycle.ts",
+        "src/main/infra/mcpLoopback.ts"
+      ]
+    },
+    "866": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/BrowserServicePageId.test.ts",
+        "src/main/browser/BrowserServiceActionScope.test.ts",
+        "src/main/browser/fillTrusted.test.ts",
+        "src/main/browser/mockRouteSpec.test.ts",
+        "src/main/browser/mockTools.test.ts",
+        "src/main/browser/downloadTool.test.ts",
+        "src/main/webbrowser/downloadAgent.test.ts",
+        "src/main/webbrowser/agentCertificateTrust.test.ts",
+        "src/main/browser/policy.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/BrowserService.ts",
+        "src/main/browser/pageTools.ts",
+        "src/main/browser/browserDomTools.ts",
+        "src/main/browser/fillTrusted.ts",
+        "src/main/browser/mockRouteSpec.ts",
+        "src/main/browser/downloadTool.ts",
+        "src/main/webbrowser/downloadAgent.ts",
+        "src/main/webbrowser/agentCertificateTrust.ts"
+      ]
+    },
+    "867": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/screenshotTool.test.ts",
+        "src/main/browser/screenshotProvenance.test.ts",
+        "src/main/browser/pageEnvironment.visualSignature.test.ts",
+        "src/main/browser/pageEval.test.ts",
+        "src/main/browser/scrollPageTool.test.ts",
+        "src/main/browser/dataTools.test.ts",
+        "src/main/browser/consoleTool.test.ts",
+        "src/main/browser/networkTool.test.ts",
+        "src/main/engine/builtinMcpBudget.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/screenshotTool.ts",
+        "src/main/browser/screenshotProvenance.ts",
+        "src/main/browser/pageEnvironment.ts",
+        "src/main/browser/pageEval.ts",
+        "src/main/browser/scrollPageTool.ts",
+        "src/main/browser/dataTools.ts",
+        "src/main/webbrowser/agentCompositor.ts"
+      ]
+    },
+    "868": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/modelLoading.test.ts",
+        "src/shared-ui/components/ModelLoadingRow.test.tsx",
+        "src/renderer/src/hooks/useEngineCatalogLoading.test.tsx",
+        "src/renderer/src/store/chatStore.ompCatalog.test.ts",
+        "src/renderer/src/store/chatStore.opencodeCatalog.test.ts",
+        "src/renderer/src/store/chatStore.dshCatalog.test.ts",
+        "src/renderer/src/store/chatStore.codexCatalog.test.ts",
+        "src/renderer/src/store/piCatalogLoader.test.ts",
+        "src/renderer/src/store/antigravityCatalogLoader.test.ts",
+        "src/renderer/src/components/Composer.modelPicker.test.tsx",
+        "mobile/src/components/SessionToolbar.modelPending.test.tsx"
+      ],
+      "owner": [
+        "src/shared/modelLoading.ts",
+        "src/shared-ui/components/ModelLoadingRow.tsx",
+        "src/renderer/src/hooks/useEngineCatalogLoading.ts",
+        "src/renderer/src/store/chatStoreCatalogInit.ts",
+        "src/renderer/src/store/chatStoreSessionActions.ts",
+        "src/renderer/src/store/piCatalogLoader.ts",
+        "src/renderer/src/store/antigravityCatalogLoader.ts",
+        "src/renderer/src/components/composer/useModelPicker.ts",
+        "mobile/src/components/SessionToolbar.tsx"
+      ]
+    },
+    "869": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.promoteSidechat.test.ts",
+        "src/main/engine/SessionManager.sidechatReadOnly.test.ts",
+        "src/main/ipc/session.ipc.test.ts",
+        "src/main/remote/rpcHandler.sessionLifecycle.test.ts",
+        "src/renderer/src/components/SideChatPanel.layout.test.tsx",
+        "mobile/src/pages/SessionPage.sidechat.test.tsx"
+      ],
+      "owner": [
+        "src/main/engine/session/sidechatPromote.ts",
+        "src/main/engine/session/sessionSwitchCoordinator.ts",
+        "src/main/engine/session/sessionAccessGuard.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/app/sessionDispatch.ts",
+        "src/main/ipc/session.ipc.ts",
+        "src/main/remote/rpcSessionControlHandlers.ts",
+        "src/main/remote/rpcSessionRoutes.ts",
+        "src/shared/sidechatMessages.ts",
+        "mobile/src/components/sideChatPromote.ts"
+      ]
+    },
+    "870": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/subagentTranscript.test.ts",
+        "src/main/engine/dsh/dshTranscript.test.ts",
+        "src/main/engine/SessionManager.workflowTranscript.test.ts",
+        "src/renderer/src/components/SubagentTranscript.editCard.test.tsx",
+        "src/renderer/src/components/WorkflowCard.execModal.test.tsx",
+        "src/renderer/src/components/SubagentTranscript.workedRow.test.tsx",
+        "src/renderer/src/components/stream/leaves/ToolLine.test.tsx",
+        "mobile/src/components/SubagentTranscript.test.tsx"
+      ],
+      "owner": [
+        "src/shared/subagentTranscript.ts",
+        "src/main/engine/dsh/dshTranscript.ts",
+        "src/main/engine/plugins/dsh.plugin.ts",
+        "src/renderer/src/components/SubagentTranscript.tsx",
+        "src/renderer/src/components/ExecTranscriptModalHost.tsx",
+        "src/renderer/src/components/stream/leaves/ToolLine.tsx",
+        "src/renderer/src/components/stream/TranscriptPane.tsx",
+        "src/renderer/src/components/stream/TranscriptItem.tsx",
+        "mobile/src/components/SubagentTranscript.tsx"
+      ]
+    },
+    "871": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/MessageItem.workflowCard.test.tsx",
+        "mobile/src/components/TurnParts.workflowCard.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/WorkflowCard.tsx",
+        "mobile/src/components/TurnParts.tsx"
+      ]
+    },
+    "872": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/remote.hiddenModels.test.ts",
+        "src/shared/codexProvider.test.ts",
+        "src/main/engine/engineCatalogFacade.test.ts",
+        "src/main/engine/kimi/KapServerHost.test.ts",
+        "mobile/src/components/ModelVisibilitySheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/remote.ts",
+        "src/shared/engineModelCatalog.ts",
+        "src/shared/codexProvider.ts",
+        "src/main/engine/engineCatalogFacade.ts",
+        "src/main/engine/kimi/KapServerHost.ts"
+      ]
+    },
+    "873": {
+      "kind": "process",
+      "verify": [
+        "test/engineDoctorStatus.test.ts",
+        "scripts/engine-protocol-diff.test.ts",
+        "scripts/engine-wire-recorder.test.ts"
+      ],
+      "owner": [
+        "scripts/engine-scenario-coverage.mjs",
+        "scripts/engine-protocol-diff.mjs",
+        "scripts/engine-doctor.mjs",
+        "scripts/engine-wire-recorder.mjs",
+        "scripts/engine-setting-switch-audit.json"
+      ]
+    },
+    "874": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/settingSwitchEffect.test.ts",
+        "src/main/engine/SessionManager.setModel.test.ts",
+        "test/conformance/engineCompatibilityModelSwitch.test.ts",
+        "src/renderer/src/store/sessionSettingController.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/EngineAdapter.ts",
+        "src/main/engine/session/sessionSubagentCoordinator.ts",
+        "src/main/engine/codex/CodexAdapter.ts",
+        "src/main/engine/opencode/OpencodeAdapter.ts",
+        "src/shared/modelSwitchEffect.ts",
+        "src/shared/settingSwitchEffect.ts",
+        "src/renderer/src/store/sessionSettingController.ts",
+        "mobile/src/services/sessionSettingController.ts"
+      ]
+    },
+    "875": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/worktreeBranchOut.test.ts",
+        "src/main/engine/session/sessionWorktreeCoordinator.worktreeIsolate.test.ts",
+        "src/main/worktree/WorktreeService.test.ts",
+        "src/main/engine/changeTracker.isolate.test.ts",
+        "src/shared/worktreeIsolate.test.ts",
+        "src/shared-ui/hooks/useWorktreeIsolateController.test.tsx",
+        "src/renderer/src/hooks/usePlanWorktreeIsolate.test.tsx",
+        "mobile/src/pages/session/useWorktreeIsolateAction.test.tsx"
+      ],
+      "owner": [
+        "src/main/engine/session/worktreeIsolatePolicy.ts",
+        "src/main/engine/session/worktreeBranchOut.ts",
+        "src/main/engine/session/sessionCreateTransaction.ts",
+        "src/main/worktree/worktreeIsolateProbe.ts",
+        "src/main/worktree/WorktreeService.ts",
+        "src/main/engine/changeTrackerIsolate.ts",
+        "src/main/engine/workspaceFacts.ts",
+        "src/shared/worktreeIsolate.ts",
+        "src/shared-ui/hooks/useWorktreeIsolateController.ts",
+        "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
+        "mobile/src/pages/session/useWorktreeIsolateAction.ts"
       ]
     }
   }

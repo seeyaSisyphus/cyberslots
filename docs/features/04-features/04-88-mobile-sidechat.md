@@ -141,4 +141,17 @@
 
 ---
 
+## 手机端 Sidechat 转正为正式对话（2026-12-23 追加，详见 [§4.8 Sidechat 一键转正](04-08-sidechat.md) 与契约 869）
+
+**背景与判据**：只读 Sidechat 聊得好时可一键转为正式对话挂到宿主 `parentId` 下（标题 `⑂ <宿主当前标题>`），**保留原 Sidechat 不关闭、不调 `sidechat.close`**，代码提交 `1d89b67d`。判据为新功能补齐（移动端入口、跨端 RPC 幂等、返回栈与删除竞态收口）。
+
+**实现要点**：
+- **入口与 RPC**：`SideChatOverlay.tsx` 顶栏顺序为 **只读胶囊 → 转正（`ArrowUpRight`）→ 删除**；调 `sidechat.promote`（`{ sessionId, opId }`，超时 120s，`SidechatPromoteResult`）。主进程复用与桌面相同的 `sessionDispatch.promoteSidechat`（全 8 引擎 `seedOnly` 独立正式会话、`permissionMode: 'default'`、不挂 `cronRail`、忙态/空分支/父缺失拒止、`opId` 幂等与单飞）。`mobile/src/components/sideChatPromote.ts` 以模块级 `promotingSet` / `promoteInFlight` / `promoteOpIds`（绑定内容指纹 `sidechatPromoteFingerprint`）跨浮层卸载/重开保持在途与幂等键。
+- **禁用与在途冻结**：`canPromoteMobileSidechat` 要求 `effectiveTailLoaded`、实质分支消息、非 `busy`/`deleting`/`promoting`/`sttActive`/`voiceBusy` 且 `connState === 'ready'`；转正在途禁用返回（重装 `useBackIntercept`）、删除、`ModelEffortPicker`（`disabled` 自动收抽屉并拦截全部选择回调，`SelectSheet`/`Sheet` 同步支持禁用与离场指针守卫）、`ContextRing`、附件/输入/语音/发送。
+- **路由跳转与删除竞态**：成功后 `upsertSession(r.session)` + `refreshSessions()` + 成功 toast，`onSidechatPromoted` 先关覆盖层，经 `runAfterBackInterceptSettled({ expectClose: true })` 落定后再 `replaceSessionRoute(originId, newSessionId)`（`replaceState`：返回直接回列表、不留孤立帧；切走会话则取消跳转）。在途收到删除/`4004` 挂起 `pendingDeletedRef` 到收尾后只提示一次「Sidechat 已删除」并强关层；`isSidechatSelfNotFoundError` 排除 `parent-not-found` / 带 `parentId` 的 `4004`，父对话被删时只提示「转正失败」且浮层保持打开。
+
+**验证与待实测**：`SessionPage.sidechat.test.tsx` 6/6 通过（含空/system 禁用、`busy`/`empty-sidechat` 提示、`4004` 在途挂起收敛与 `showToast` 次数 `=== 1`、`parent-not-found` 不误关、重挂 `flush` 与成功清零）；隔离候选树移动端 `tsc` 本功能文件 0 错、`SelectSheet.test.tsx` 9/9 通过（未跑全量）。**待用户实测**：按 §4.8 移动端验收步骤核对按钮顺序、在途禁用、跳转后返回行为及两种跨端删除竞态。
+
+---
+
 > [← 返回总览](../index.md)

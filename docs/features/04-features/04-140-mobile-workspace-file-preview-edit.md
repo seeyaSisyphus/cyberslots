@@ -148,3 +148,9 @@
 - **③ 双语文案（`mobile/src/i18n/{zh,en,types}.ts`）**：中文提示「此文件不在当前对话的工作区内。为保护电脑文件，手机端仅支持打开工作区内的文件：{path}」，英文同构；手机端专有键在 zh / en / types 三处齐备。
 - **④ 验证**：定向 `mobile/src/rpc/errors.test.ts`、`mobile/src/components/workspace/FilePreviewView.deleted.test.tsx`、`test/i18nParity.test.ts` 共 **3 文件 / 17 例全绿**；新增用例在旧实现上 **5 条精准转红**（区外原因缺失、`data.path` 未消费、缺参数仍露占位符、英文原因缺失、完整预览仍显示 `{path}`）。`npm run typecheck`（node / web / mobile / tests）四段通过，`git diff --check` 通过；按契约 417 **未跑全量**。`scope:check` 受并发会话 13 个无关在途文件影响未通过，本对话 7 个文件均在允许面内。**待用户实测**：手机端更新后点击区外文件，应看到明确安全原因与真实绝对路径，且不再出现 `{path}` 或 `path_outside_workspace`。
 - **行为口诀**：区外文件继续拒绝；提示必须说明「工作区外」并点名真实路径；`{path}` 与机器码绝不外露。
+
+## 10. 工作区外只读文件预览提示（2026-12-23，功能设计遗漏补齐）
+
+- **背景与判据**：工作区外受管产物文档（如 `.claude/plans/*.md`）按契约 545 写隔离只能只读预览，但移动端此前只静默隐藏编辑铅笔，没有任何「只读」标识或原因说明。判据为**功能设计遗漏补齐**：边界不放宽，补齐提示。
+- **实现（`FilePreviewView.tsx` / `mobile/src/i18n/{types,zh,en}.ts`）**：加载完成且非二进制/非图片时，文件信息栏显示 12px 纯装饰 `Lock`（`aria-hidden`），下方单行中性横幅「工作区外文件，仅支持只读预览」承担读屏文案；`showReadOnlyHint` 需同时满足 `readOnly && !loading && !error && !!data && dataKey === fileKey0 && !data.binary && !data.imageUrl`，新增 `dataKey` 并在每次 `setData` 同步更新，防止切文件首帧用旧文本误闪只读提示。
+- **验证与待实测（按契约 417 未跑全量）**：`mobile/src/components/workspace/FilePreviewView.readOnly.test.tsx` 4 例与 `FilePreviewView.deleted.test.tsx` 4 例、`test/i18nParity.test.ts` 17 例通过，覆盖加载中/冷加载与重读失败错误态、切文件同步首帧旧 `dataKey`、可编辑/二进制/图片不误显、不调用 `fs.gitBase` / `fs.write`；`typecheck:mobile` 本会话文件零错。**待用户实测**：手机端打开区外文档确认锁图标与单行横幅出现，区外图片/二进制/加载报错时不出现。

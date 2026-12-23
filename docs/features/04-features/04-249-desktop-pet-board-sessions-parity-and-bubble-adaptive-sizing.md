@@ -83,3 +83,11 @@
      - `PetWindow` 过滤断言：输入包含赛马内部角色、归档、临时分支、冷启动、运行中、投递中的全集，提取任务仅包含运行中与投递中真实任务。
 3. **工程静态与构建安全**：
    - 执行 `npm run typecheck`（Node + Web 双配置 + hooks-guard 523 文件 + check-reuse 925 文件）：全部零警告零错误通过。
+
+---
+
+## 2026-12-23 补充：活跃 chained 父子不再折叠（契约 195 / 470 修订，代码提交 `17b3b841`）
+
+- **口径演进**：上文 §1 的「切引擎祖先一律隐去、只留最新叶子」及后续「同链父子去重留一名代表」均已收敛为**仅对全部结束的历史链生效**（详见 [04-18-mission-control.md](04-18-mission-control.md) 2026-12-23 条目）。只要切引擎家族内仍有活跃成员，父子各自按 `sessionId` 保留，萌宠与总控台都不得把仍在运行的父会话折叠掉。
+- **`PetWindow.boardActivityRows()` 实现**：先用 `isBoardCandidateSession`（排除 `archived` / `raceId` / `sidechat` / `derivedKind === 'xagent'`）过滤出候选会话（避免对已归档/内部会话调用 `isDispatching` 等活性查询），单次建立 `snapshotById` 与 `summaries` 索引；将 `activity.inFlight || activity.bgRunning || activity.raceActive` 的会话收入 `activeIds` 传给 `collapseChainedAncestors(candidates, { activeIds })`，再复用已算好的 `activity` / `hostRace` 快照经 `boardSessionLane` 分派任务与心境。
+- **回归锚点**：`src/main/pet/PetWindow.race.test.ts` 新增 3 例（`dispatching` 父 + `running` 子同时入 `getActiveTasks()` 且心境 `running`；父挂 `awaitingDecision` 赛马 + 子运行中时父任务 `awaiting` 保留且不对归档会话查活性；父仅剩后台任务 + 子运行中时两者同时保留）。
