@@ -194,7 +194,7 @@
           ]
         },
         {
-          "engineVersion": "19.8.8",
+          "engineVersion": "19.8.11",
           "scenarios": [
             "approval",
             "background",
@@ -683,7 +683,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -691,7 +691,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -699,7 +699,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -707,7 +707,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -723,7 +723,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -731,7 +731,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -739,7 +739,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -747,7 +747,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -755,7 +755,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -771,7 +771,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -779,7 +779,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -787,7 +787,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -795,7 +795,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -803,7 +803,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",
@@ -811,7 +811,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "19.8.8"
+      "engineVersion": "19.8.11"
     },
     {
       "engine": "omp",

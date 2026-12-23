@@ -3905,7 +3905,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4086,6 +4086,79 @@
           "contradiction": 0
         }
       }
+    },
+    {
+      "engine": "omp",
+      "version": "19.8.11",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "50e7dbb2988c12cedb76d31012b23879c943645ad31dc0a0f14ce66875cc3bb8",
+      "recordedAt": "2026-12-23T12:50:12.999Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: basic-turn/edit/cancel/approval/shell/compact/question-choice-free-text/resume/steer/question-multi 的 in:rpc:response $.data.models[].compat 三个新增键均为加性目录元数据；question 的 out:rpc:extension_ui_response data.choice/next_step 与模型生成 HTML 输入名及 value 一致；subagent/background 的 subagent_event、subagent_progress、jobs、wake 与工具参数变化为可选元数据或真实模型行为；plan/shell-error 的工具参数及结果字段差异已用同版本方差 170<286、1<9 校准，15 场景均 drive=ok，未发现适配器消费字段退化。 (basic-turn:3, edit:3, question:5, question-multi:3, cancel:3, approval:3, shell:3, shell-error:9, subagent:55, background:11, compact:3, plan:286, question-choice-free-text:3, resume:3, steer:3)",
+        "accepted-review: plan 的真实计划审批、工具序列与编辑结果已审阅，todo 在计划模式下的 failed 卡为实际只读约束回执；question 的 answeredOptionId=option_a 与 HTML value 一致；question-multi/shell-error 为实际思考、正文与 turn_end 折叠差异；shell 的 tool.upsert 计数来自真实工具调用；subagent 的 agentType、stats 与 transcript 来自实际子代理记录。全部场景 drive=ok，运行时不变量与 subagent.stats 能力证据无回归，用户可见变化可接受。"
+      ],
+      "revision": {
+        "gitHead": "c2bfd323fda0b9383935b4b2e11801749c4ca70c",
+        "dirty": true,
+        "filesSha256": "77b6ed6c12a16776318687e5bcf96e4cc21a124ffcc508758aa18c6fc16d554c"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.8.11",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "50e7dbb2988c12cedb76d31012b23879c943645ad31dc0a0f14ce66875cc3bb8",
+      "recordedAt": "2026-12-23T12:50:12.999Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "ba77853976df38a7d0b74f7a38773e140090045c",
+        "dirty": true,
+        "filesSha256": "c45a72589446f61ab017235395784bda2765af1c1d9c6a68d9a7f87dd98de35a"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }

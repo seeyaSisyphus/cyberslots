@@ -6,7 +6,7 @@
       "permission.request": 0,
       "permission.resolved": 0,
       "text.delta": 5,
-      "thinking.delta": 29,
+      "thinking.delta": 21,
       "tool.upsert": 2,
       "turn.ended": 2,
       "turn.started": 2
@@ -17,12 +17,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 1,
-          "cachedInputTokens": 18688,
+          "cachedInputTokens": 18944,
           "contextMax": 1000000,
-          "contextUsed": 17611,
-          "inputTokens": 71188,
-          "outputTokens": 35,
-          "totalTokens": 71223
+          "contextUsed": 17655,
+          "inputTokens": 71233,
+          "outputTokens": 27,
+          "totalTokens": 71260
         }
       },
       {
@@ -42,8 +42,7 @@
           5,
           5,
           1,
-          2,
-          5,
+          6,
           5,
           8,
           2,
@@ -57,18 +56,11 @@
           5,
           4,
           6,
-          4,
           1,
-          5,
-          3,
-          6,
-          5,
-          8,
-          5,
           7,
           1
         ],
-        "placeholders": 29,
+        "placeholders": 21,
         "residualChars": 0
       },
       "turnId": 1
@@ -96,12 +88,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 18688,
+        "cachedInputTokens": 18944,
         "contextMax": 1000000,
-        "contextUsed": 17611,
-        "inputTokens": 71188,
-        "outputTokens": 35,
-        "totalTokens": 71223
+        "contextUsed": 17655,
+        "inputTokens": 71233,
+        "outputTokens": 27,
+        "totalTokens": 71260
       }
     },
     {
@@ -134,8 +126,7 @@
           5,
           5,
           1,
-          2,
-          5,
+          6,
           5,
           8,
           2,
@@ -149,18 +140,11 @@
           5,
           4,
           6,
-          4,
           1,
-          5,
-          3,
-          6,
-          5,
-          8,
-          5,
           7,
           1
         ],
-        "placeholders": 29,
+        "placeholders": 21,
         "residualChars": 0
       },
       "turnId": 1

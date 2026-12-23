@@ -3,7 +3,7 @@
     "counts": {
       "error": 0,
       "text.delta": 3,
-      "thinking.delta": 20,
+      "thinking.delta": 16,
       "turn.ended": 1,
       "turn.started": 1
     },
@@ -13,12 +13,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 1,
-          "cachedInputTokens": 18688,
+          "cachedInputTokens": 2816,
           "contextMax": 1000000,
-          "contextUsed": 17611,
-          "inputTokens": 18970,
-          "outputTokens": 24,
-          "totalTokens": 18994
+          "contextUsed": 17655,
+          "inputTokens": 19014,
+          "outputTokens": 20,
+          "totalTokens": 19034
         }
       }
     ]
@@ -33,7 +33,6 @@
           5,
           5,
           3,
-          3,
           6,
           5,
           8,
@@ -45,12 +44,9 @@
           5,
           4,
           6,
-          1,
-          7,
-          10,
           1
         ],
-        "placeholders": 20,
+        "placeholders": 16,
         "residualChars": 0
       },
       "turnId": 1
@@ -76,12 +72,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 18688,
+        "cachedInputTokens": 2816,
         "contextMax": 1000000,
-        "contextUsed": 17611,
-        "inputTokens": 18970,
-        "outputTokens": 24,
-        "totalTokens": 18994
+        "contextUsed": 17655,
+        "inputTokens": 19014,
+        "outputTokens": 20,
+        "totalTokens": 19034
       }
     }
   ],
@@ -95,7 +91,6 @@
           5,
           5,
           3,
-          3,
           6,
           5,
           8,
@@ -107,12 +102,9 @@
           5,
           4,
           6,
-          1,
-          7,
-          10,
           1
         ],
-        "placeholders": 20,
+        "placeholders": 16,
         "residualChars": 0
       },
       "turnId": 1
