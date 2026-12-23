@@ -135,7 +135,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   appearance: [
     'chatContentWidth', 'chatContentWidthHint', 'chatContentWidthReset',
     'chatContentWidthPresetDefault', 'chatContentWidthPresetMedium', 'chatContentWidthPresetWide', 'chatContentWidthPresetMax',
-    'themeMode', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
+    'theme', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'settingsZoom', 'settingsZoomHint', 'settingsZoomReset',
     'settingsPanelWidth', 'settingsPanelWidthHint', 'settingsTreeMiniWidth', 'settingsTreeMiniWidthHint',
     'settingsWidthReset', 'codeCollapseThreshold', 'codeCollapseThresholdHint',

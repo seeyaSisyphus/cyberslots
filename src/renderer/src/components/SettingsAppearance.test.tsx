@@ -110,11 +110,17 @@ describe('SettingsAppearance 与外观页拆分', () => {
     expect(container.querySelector('h1')?.textContent).toBe('外观');
     const appearanceText = container.querySelector('.mx-auto')?.textContent ?? '';
     expect(appearanceText).toContain('对话区宽度');
-    expect(appearanceText).toContain('明暗模式');
+    expect(appearanceText).toContain('主题');
+    expect(appearanceText).not.toContain('明暗模式');
     expect(appearanceText).toContain('界面缩放');
     expect(appearanceText).toContain('右侧面板默认宽度');
     expect(appearanceText).toContain('文件树收起宽度');
     expect(appearanceText).toContain('代码折叠行数');
+    const rows = Array.from(container.querySelectorAll('[data-settings-row]')).map(
+      (el) => el.textContent ?? '',
+    );
+    expect(rows[0]).toContain('主题');
+    expect(rows[0]).not.toContain('明暗模式');
   });
 
   it('滑块拖拽即时更新 CSS 变量并在 pointerUp 提交；预设点直达；双击复位 default 768', async () => {

@@ -1,7 +1,8 @@
 /**
  * SettingsAppearance — 「外观」设置子页：
- * 1. 对话区宽度卡片（实时等比例微缩预览 + 16px 步进滑块 + 4 刻度预设 + 当前窗口留白上限提示）；
- * 2. 自「通用」页迁入的 5 项界面视觉/布局设置（主题模式 / 界面缩放 / 右侧面板默认宽度 / 文件树收起宽度 / 代码折叠行数阈值）。
+ * 1. 全局外观设置分组（主题 / 界面缩放，其中「主题」置于首项）；
+ * 2. 对话区宽度卡片（实时等比例微缩预览 + 16px 步进滑块 + 4 刻度预设 + 当前窗口留白上限提示）；
+ * 3. 面板与代码布局设置分组（右侧面板默认宽度 / 文件树收起宽度 / 代码折叠行数阈值）。
  */
 import { useEffect, useRef, useState } from 'react';
 
@@ -378,10 +379,8 @@ export function AppearancePane({ settings, commit }: PaneProps): JSX.Element {
 
   return (
     <div className="space-y-4">
-      <ChatWidthCard settings={settings} commit={commit} />
-
       <SettingGroup>
-        <SettingRow label={t('themeMode')}>
+        <SettingRow label={t('theme')}>
           <Segmented
             value={settings.themeMode}
             options={[
@@ -423,6 +422,8 @@ export function AppearancePane({ settings, commit }: PaneProps): JSX.Element {
           </button>
         </SettingRow>
       </SettingGroup>
+
+      <ChatWidthCard settings={settings} commit={commit} />
 
       <SettingGroup>
         <SettingRow label={t('settingsPanelWidth')} hint={t('settingsPanelWidthHint')}>
