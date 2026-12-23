@@ -908,7 +908,7 @@ export const ENGINE_CAPABILITIES = {
       '`{type:"steer", message, images?}` ack 1–8ms 受理即回（raw/24/s1、s6）；投递点在工具批边界，且在途可中断工具会被立刻切断（raw/23/control 实测）。',
     ),
     steerCancel: U(
-      'omp RPC 的 steer 帧受理即入队，协议没有撤回/取消帧，也无法按消息 id 定位已受理输入',
+      'omp RPC 19.8.11 虽有 remove_queued_message，但只按文本删除首个匹配项；steer 无 client id 回显，queue_update/get_state 仅给文本与 liveSteered 计数，消费期 messageId 也不能用于撤回，契约 446 下无法可靠按 messageId 撤回',
       '引导中行不显示撤回图标（只显示 spinner）；回合结束后可编辑/删除该排队项',
     ),
     fork: E(
