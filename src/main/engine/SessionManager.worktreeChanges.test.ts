@@ -202,7 +202,7 @@ describe('SessionManager worktree / 工作区切根 ShadowGit 同步', () => {
 
     // 显式切换 activeCwd 到 dirB
     await sm.sessionWorkspaceUpdate({ sessionId: 's1', members: [dirB, dirA], activeCwd: dirB });
-    expect(rebindSpy).toHaveBeenCalledWith('s1', dirB, false);
+    expect(rebindSpy).toHaveBeenCalledWith('s1', dirB, false, { preserveIsolateHistory: true });
     expect(seam.changes.keepHashes('s1')).toEqual([]);
     expect(existsSync(join(state.dir, 'changes', 's1.json'))).toBe(false);
   });

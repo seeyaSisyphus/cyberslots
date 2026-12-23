@@ -1844,10 +1844,8 @@ describe('messageStore', () => {
     const snap = join(dir, `${sid}.json`);
     expect(existsSync(snap)).toBe(true);
 
-    const internal = store as unknown as {
-      states: Map<string, { chain: Promise<void> }>;
-    };
-    const st = internal.states.get(sid);
+    const states = Reflect.get(store, 'states') as Map<string, { chain: Promise<void> }>;
+    const st = states.get(sid);
     expect(st).toBeDefined();
     const rejected = Promise.reject(new Error('PerfBudgetViolationError: synthetic'));
     rejected.catch(() => undefined);
@@ -1855,6 +1853,6 @@ describe('messageStore', () => {
 
     await expect(store.delete(sid)).resolves.toBeUndefined();
     expect(existsSync(snap)).toBe(false);
-    expect(internal.states.has(sid)).toBe(false);
+    expect(states.has(sid)).toBe(false);
   });
 });

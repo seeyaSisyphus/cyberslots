@@ -23,7 +23,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 目录解析不可用：本文件只考权限档，窗口恒 0（fork/切引擎走「诚实未知」分支）。
-vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 0 }));
+vi.mock('./modelContextWindow', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./modelContextWindow')>();
+  return { ...actual, resolveModelContextWindow: async () => 0 };
+});
 
 import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
 import {

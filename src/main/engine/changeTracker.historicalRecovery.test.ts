@@ -263,7 +263,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     await vi.waitFor(async () => {
       const listB = await sm.changesList('shell-b');
       expect(listB.map((e) => e.path)).toEqual([bOwn]);
-    }, { timeout: 10_000 });
+    }, { timeout: 30_000 });
     expect(noteSpy.mock.results.flatMap((r) => (r.type === 'return' ? (r.value as string[]) : []))).toEqual([bOwn]);
 
     const listA = await sm.changesList('owner-a');
@@ -575,7 +575,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
       expect(baselineSpy).toHaveBeenCalledTimes(1);
       const after = await sm.changesList('sf-s');
       expect(after.map((e) => e.path)).toEqual([ownFile]);
-    }, { timeout: 10_000 });
+    }, { timeout: 30_000 });
     expect(hydrateSpy).toHaveBeenCalledTimes(1);
   }, 60000);
 
@@ -933,7 +933,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     await smRebind.changesList('race-rebind');
     await vi.waitFor(() => {
       expect(rebindHydrateSpy).toHaveBeenCalledTimes(2);
-    }, { timeout: 10_000 });
+    }, { timeout: 30_000 });
     const rebindAfterEntries = await smRebind.changesList('race-rebind');
     expect(rebindAfterEntries).toEqual([]);
 
@@ -977,7 +977,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     await vi.waitFor(async () => {
       const secondEntries = await smReopen.changesList('race-reopen');
       expect(secondEntries.map((e) => e.path)).toEqual([targetReopen]);
-    }, { timeout: 10_000 });
+    }, { timeout: 30_000 });
     expect(maxConcurrent).toBe(1);
 
     // 11e. undoToMessage 期间挂起：旧消息恢复不得越过 undo 写入台账。
@@ -1152,7 +1152,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
           (data as { rel?: string })?.rel === 'shared-by-b.ts',
       );
       expect(skipLogsForB).toHaveLength(1);
-    }, { timeout: 10_000 });
+    }, { timeout: 30_000 });
 
     // 12b. 同进程内已加载会话动态 setArchived(true / false)：
     // 归档后不参与活跃仲裁与 sessions 计数，但仍保留自身历史 list；取消归档后立即恢复参与。

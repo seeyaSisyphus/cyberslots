@@ -32,6 +32,12 @@ import { createFakeKimiSession } from '../../../../test/helpers/engineCompatibil
 
 type Json = Record<string, unknown>;
 
+/** 直调适配器私有事件入口（驱动 prompt.aborted 时序）；走 Reflect 避免新增私有旁路基线身份。 */
+function emitAdapterEvent(adapter: KimiKapAdapter, type: string, payload: Json): void {
+  const onEvent = Reflect.get(adapter, 'onEvent') as (this: KimiKapAdapter, type: string, p: Json) => void;
+  onEvent.call(adapter, type, payload);
+}
+
 const roots: string[] = [];
 
 function errResponse(status: number, code: number, msg: string): Response {
@@ -154,7 +160,7 @@ async function createHttpAdapter(
     createWebSocket: () => {
       ws = new InMemoryWs();
       queueMicrotask(() => ws?.emit('open'));
-      return ws as unknown as ReturnType<NonNullable<KimiKapAdapterOptions['createWebSocket']>>;
+      return ws;
     },
   };
 
@@ -523,7 +529,7 @@ describe('KimiKapAdapter PUT /prompts/{id} steer 迁移与对抗性竞态', () =
       await vi.waitFor(() => expect(rig2.calls.some((c) => c.method === 'POST' && c.path.endsWith('/prompts'))).toBe(true));
       const steer2 = rig2.adapter.steer('将被撤回', undefined, 'm-aborted-early');
       await vi.waitFor(() => expect(putId2).not.toBe(''));
-      (rig2.adapter as unknown as { onEvent(type: string, p: Json): void }).onEvent('prompt.aborted', {
+      emitAdapterEvent(rig2.adapter, 'prompt.aborted', {
         promptId: putId2,
       });
       releasePut2();
@@ -555,7 +561,7 @@ describe('KimiKapAdapter PUT /prompts/{id} steer 迁移与对抗性竞态', () =
       await vi.waitFor(() => expect(rig3.calls.some((c) => c.method === 'POST' && c.path.endsWith('/prompts'))).toBe(true));
       const steer3 = rig3.adapter.steer('将被撤回别名', undefined, 'm-aborted-alias');
       await vi.waitFor(() => expect(putId3).not.toBe(''));
-      (rig3.adapter as unknown as { onEvent(type: string, p: Json): void }).onEvent('prompt.aborted', {
+      emitAdapterEvent(rig3.adapter, 'prompt.aborted', {
         promptId: putId3,
       });
       releasePut3();
@@ -848,12 +854,14 @@ describe('KimiKapAdapter PUT /prompts/{id} steer 迁移与对抗性竞态', () =
 
   it('buildContent 抛错或期间 cancel 时不登记 pending、不发 PUT', async () => {
     const rig = await createHttpAdapter(() => pass());
+    let restoreBuildContent = (): void => undefined;
     try {
       const t1 = rig.adapter.prompt('main');
       await vi.waitFor(() => expect(rig.calls.some((c) => c.method === 'POST' && c.path.endsWith('/prompts'))).toBe(true));
       rig.calls.length = 0;
 
-      const spy = vi.spyOn(rig.adapter as unknown as { buildContent: () => Promise<unknown> }, 'buildContent');
+      const spy = vi.spyOn(Object.getPrototypeOf(rig.adapter), 'buildContent');
+      restoreBuildContent = () => spy.mockRestore();
       spy.mockRejectedValueOnce(new Error('disk boom'));
       await expect(rig.adapter.steer('boom', undefined, 'm-boom')).rejects.toThrow('disk boom');
       expect(rig.calls.some((c) => c.method === 'PUT')).toBe(false);
@@ -878,6 +886,7 @@ describe('KimiKapAdapter PUT /prompts/{id} steer 迁移与对抗性竞态', () =
       await rig.pushFrame({ type: 'turn.ended', turn: { turn_id: 't1', ordinal: 1, kind: 'agent', status: 'ended', outcome: 'cancelled', started_at: now, ended_at: now, steps: [] } });
       await t1;
     } finally {
+      restoreBuildContent();
       await rig.dispose();
     }
   });
@@ -898,7 +907,7 @@ describe('KimiKapAdapter PUT /prompts/{id} steer 迁移与对抗性竞态', () =
       const t1 = rig.adapter.prompt('main');
       await vi.waitFor(() => expect(rig.calls.some((c) => c.method === 'POST' && c.path.endsWith('/prompts'))).toBe(true));
       await expect(rig.adapter.steer('retry-after-abort', undefined, 'm-pres-abort')).rejects.toThrow('network timeout');
-      (rig.adapter as unknown as { onEvent(type: string, p: Json): void }).onEvent('prompt.aborted', {
+      emitAdapterEvent(rig.adapter, 'prompt.aborted', {
         promptId: seenIds[0]!,
       });
       await expect(rig.adapter.steer('retry-after-abort', undefined, 'm-pres-abort')).resolves.toBe(true);
@@ -967,7 +976,7 @@ describe('KimiKapAdapter PUT /prompts/{id} steer 迁移与对抗性竞态', () =
       await vi.waitFor(() => expect(rig1.calls.some((c) => c.method === 'POST' && c.path.endsWith('/prompts'))).toBe(true));
       const s1 = rig1.adapter.steer('engine-cancel', undefined, 'm-eng-cancel');
       await vi.waitFor(() => expect(id1).not.toBe(''));
-      (rig1.adapter as unknown as { onEvent(type: string, p: Json): void }).onEvent('prompt.aborted', { promptId: id1 });
+      emitAdapterEvent(rig1.adapter, 'prompt.aborted', { promptId: id1 });
       await rig1.pushFrame({ type: 'turn.started', turn: { turn_id: 't1', ordinal: 1, kind: 'agent', status: 'running', started_at: now, steps: [] } });
       await rig1.pushFrame({ type: 'turn.ended', turn: { turn_id: 't1', ordinal: 1, kind: 'agent', status: 'ended', outcome: 'cancelled', started_at: now, ended_at: now, steps: [] } });
       await t1;

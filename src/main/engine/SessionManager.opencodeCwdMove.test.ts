@@ -60,7 +60,7 @@ describe('SessionManager opencode 会话目录漂移', () => {
     expect(meta.cwd).toBe('/tmp/new');
     expect(meta.engineSessionCwd).toBe('/tmp/new');
     // 回合已结束（idle）：只清账，不重建 pending。
-    expect(rebind).toHaveBeenCalledWith('s1', '/tmp/new', false);
+    expect(rebind).toHaveBeenCalledWith('s1', '/tmp/new', false, undefined);
     const notes = sm.getMessages('s1').filter((m) => m.kind === 'system');
     expect(notes.some((m) => String((m as { text?: string }).text ?? '').includes('/tmp/new'))).toBe(true);
   });
@@ -76,7 +76,7 @@ describe('SessionManager opencode 会话目录漂移', () => {
       patch: { cwd: '/tmp/new', engineSessionCwd: '/tmp/new' },
     });
 
-    expect(rebind).toHaveBeenCalledWith('s1', '/tmp/new', true);
+    expect(rebind).toHaveBeenCalledWith('s1', '/tmp/new', true, undefined);
   });
 
   it('★ 同目录（尾斜杠/./ 差异）不触发 rebind 与公告', () => {

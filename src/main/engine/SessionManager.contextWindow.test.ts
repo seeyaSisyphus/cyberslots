@@ -17,9 +17,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '', resolved: 0 }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 只被 SessionManager 单点 import，整模块替换最省事。
-vi.mock('./modelContextWindow', () => ({
-  resolveModelContextWindow: async () => state.resolved,
-}));
+vi.mock('./modelContextWindow', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./modelContextWindow')>();
+  return { ...actual, resolveModelContextWindow: async () => state.resolved };
+});
 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { FacetedEngineAdapter } from './EngineAdapter';

@@ -243,6 +243,9 @@ describe('SessionPage 流尾 Working：准入判据与尾行残影重绘保护',
     await mountWith([user(1), editTool(1)]);
     const el = scrollEl()!;
     const frames = captureAnimationFrames();
+    // 离场驻留由 useEnterLeave 的 50ms 定时器卸载；满载下真实计时器可能在断言前抢先触发，
+    // 用假时钟钉死「先隐藏驻留 → 再卸载」两个阶段，避免机器负载把断言变成偶发假红。
+    vi.useFakeTimers();
     try {
       await act(async () => {
         seedSession('idle');
@@ -260,11 +263,12 @@ describe('SessionPage 流尾 Working：准入判据与尾行残影重绘保护',
       expect(el.style.opacity).toBe('');
 
       await act(async () => {
-        await new Promise((r) => setTimeout(r, 70));
+        vi.advanceTimersByTime(70);
       });
       expect(el.querySelector('[data-tail-activity-exit]')).toBeNull();
       expect(el.style.opacity).toBe('');
     } finally {
+      vi.useRealTimers();
       frames.restore();
     }
   });

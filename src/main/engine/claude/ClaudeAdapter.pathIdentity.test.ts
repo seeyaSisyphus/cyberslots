@@ -17,6 +17,7 @@ vi.mock('../../log/logger', () => ({
 
 import { ClaudeAdapter } from './ClaudeAdapter';
 import { compatAudit } from '../compatAudit';
+import { pathVolumeCaseInsensitive } from '../../util/pathIdentity';
 
 type Internals = { handleLine(line: string): void };
 
@@ -105,7 +106,10 @@ describe('ClaudeAdapter init.cwd 路径身份', () => {
     expect(cwdDetails()).toEqual([]);
   });
 
-  it.skipIf(process.platform === 'win32')('POSIX：大小写不同的 cwd 仍记漂移', () => {
+  it.skipIf(process.platform === 'win32')('POSIX：大小写不同的 cwd 仍记漂移', (ctx) => {
+    if (pathVolumeCaseInsensitive('/work')) {
+      ctx.skip('当前 macOS 卷大小写不敏感（APFS 默认），/work 与 /Work 属同一路径身份');
+    }
     const as = makeAdapter('/work');
     as.handleLine(initLine('/Work'));
     expect(cwdDetails()).toEqual(['surface:init.cwd:outside-workspace']);
