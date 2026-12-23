@@ -26,7 +26,8 @@ import { join } from 'node:path';
 import { app } from 'electron';
 import selfsigned from 'selfsigned';
 
-import { isRemoteProviderEnabled, LAN_RELAY_PORT, type LanRelayEndpoint, type LanRelayView, type RemoteRelayProviderView } from '@shared/remote';
+import { isRemoteProviderEnabled, LAN_RELAY_PORT as DEFAULT_LAN_RELAY_PORT, type LanRelayEndpoint, type LanRelayView, type RemoteRelayProviderView } from '@shared/remote';
+import { harnessEnabled, resolveHarnessRemotePort } from '../devHarness';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { writeFileAtomicSync } from '../util/atomicFile';
@@ -36,6 +37,7 @@ import type { RelayLegSpec, RelayTransportContext, RelayTransportProvider } from
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 
 const SCOPE = 'remote.lanrelay';
+const LAN_RELAY_PORT = resolveHarnessRemotePort('lan', DEFAULT_LAN_RELAY_PORT);
 /** 自签证书有效期上限（iOS 对 825 天以上的服务器证书直接拒信）。 */
 const CERT_DAYS = 825;
 /** 子进程意外退出的重启上限/间隔（端口占用等持续错误不会无限锤）。 */
@@ -144,7 +146,15 @@ export class LanRelayService implements RelayTransportProvider {
       return;
     }
     if (this.starting) return;
-    const endpoints = lanEndpoints();
+    const detected = lanEndpoints();
+    const endpoints = detected.length === 0 && harnessEnabled()
+      ? [{
+          ip: '127.0.0.1',
+          iface: 'loopback',
+          url: `wss://127.0.0.1:${LAN_RELAY_PORT}`,
+          pwaUrl: `https://127.0.0.1:${LAN_RELAY_PORT}`,
+        }]
+      : detected;
     const ips = endpoints.map((e) => e.ip);
     if (this.proc.isRunning()) {
       let currentSecret: string;

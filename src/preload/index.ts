@@ -835,13 +835,9 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.remoteStatusChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.remoteStatusChanged, wrapped);
   },
-  // 日志：批量转发主进程落盘（send 不等待应答；失败静默，不能反过来影响业务）。
+  // 日志：批量转发主进程落盘（send 不等待应答；渲染 logger 捕获失败并保留缓冲）。
   logWrite: (entries) => {
-    try {
-      ipcRenderer.send(IPC.logWrite, entries);
-    } catch {
-      /* 日志通道故障静默 */
-    }
+    ipcRenderer.send(IPC.logWrite, entries);
   },
   // 队列快照推送：转发主进程广播手机（send 不等待应答；失败静默，下轮变更再推）。
   remoteQueueSync: (entries) => {

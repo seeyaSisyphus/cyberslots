@@ -46,8 +46,15 @@ export function SlideTabs({
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
   useLayoutEffect(() => {
-    const el = value ? btnRefs.current[value] : undefined;
-    if (!el) return;
+    if (!value) {
+      setPill(null);
+      return;
+    }
+    const el = btnRefs.current[value];
+    if (!el) {
+      setPill(null);
+      return;
+    }
     setPill((prev) => {
       const next = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
       return prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
@@ -58,6 +65,7 @@ export function SlideTabs({
 
   return (
     <div
+      data-surface-role="segmented"
       className={`seg-track relative items-center gap-0.5 rounded-lg border border-line bg-bg-panel ${small ? 'p-0.5' : 'p-1'} ${
         scrollable ? 'flex w-full overflow-x-auto scroll-quiet no-scrollbar' : 'inline-flex'
       } ${className}`}

@@ -40,6 +40,7 @@ import type { SessionPolicy } from '@shared/sessionPolicy';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { isAbsolutePath, isPathWithin, pathKeyOf } from '../../util/pathFlavor';
+import { isPathWithinPhysical } from '../../util/pathIdentity';
 import type { TrustService } from '../../trust/trustService';
 import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
@@ -581,7 +582,7 @@ export class SessionLifecycleOpsCoordinator {
   private changePathInsideSession(meta: SessionMeta, path: string): boolean {
     if (!path || !isAbsolutePath(path)) return false;
     const roots = this.host.effectiveWorkspaceRoots(meta);
-    return roots.some((root) => isPathWithin(path, root));
+    return roots.some((root) => isPathWithinPhysical(path, root));
   }
 
   private idleChangeSession(sessionId: string): LiveSession | undefined {

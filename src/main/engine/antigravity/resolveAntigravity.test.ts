@@ -326,3 +326,46 @@ describe('resolveAntigravity · 未安装（Windows spawn EINVAL 事故面）', 
     expect(spec.command).toBe('agy');
   });
 });
+
+describe('antigravitySpawnEnv harness isolation', () => {
+  it('isolates base env and strips inherited credentials without losing in-profile slot overlay', () => {
+    const profile = mkdtempSync(join(tmpdir(), 'cs-antigravity-harness-'));
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'defaultApp');
+    Object.defineProperty(process, 'defaultApp', { value: true, configurable: true, writable: true });
+    try {
+      vi.stubEnv('CS_TEST_HARNESS', '1');
+      vi.stubEnv('CS_HARNESS_PROFILE_DIR', profile);
+      vi.stubEnv('OPENAI_API_KEY', 'secret');
+      vi.stubEnv('HOME', join(profile, 'home'));
+      const env = antigravitySpawnEnv({ command: 'agy' }, process.env);
+      expect(env.HOME).toBe(join(profile, 'home'));
+      expect(env.GEMINI_HOME).toBe(join(profile, 'engine-homes', 'antigravity'));
+      expect(env.OPENAI_API_KEY).toBeUndefined();
+
+      const slotHome = join(profile, 'userdata', 'antigravity', 'accounts', 'slot-2', 'home');
+      const slotGemini = join(slotHome, '.gemini');
+      const slotEnv = antigravitySpawnEnv({ command: 'agy' }, {
+        HOME: slotHome,
+        USERPROFILE: slotHome,
+        GEMINI_HOME: slotGemini,
+        PATH: '/bin',
+      });
+      expect(slotEnv.HOME).toBe(slotHome);
+      expect(slotEnv.USERPROFILE).toBe(slotHome);
+      expect(slotEnv.GEMINI_HOME).toBe(slotGemini);
+      expect(slotEnv.PATH).toBe('/bin');
+
+      const escaped = antigravitySpawnEnv({ command: 'agy' }, {
+        HOME: '/tmp/someone-else',
+        GEMINI_HOME: '/tmp/someone-else/.gemini',
+      });
+      expect(escaped.HOME).toBe(join(profile, 'home'));
+      expect(escaped.GEMINI_HOME).toBe(join(profile, 'engine-homes', 'antigravity'));
+    } finally {
+      if (descriptor) Object.defineProperty(process, 'defaultApp', descriptor);
+      else Reflect.deleteProperty(process, 'defaultApp');
+      vi.unstubAllEnvs();
+      rmSync(profile, { recursive: true, force: true });
+    }
+  });
+});

@@ -133,8 +133,8 @@ export class ComputerHost {
     this.ready = false;
     this.crashed = false;
     this.consecutiveTimeouts = 0;
-    if (child.pid && process.platform === 'darwin') {
-      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+    if (child.pid) {
+      if (process.platform === 'darwin' && !getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
       registerDarwinManagedChild({ pid: child.pid, pathHint: DARWIN_SOURCE_FILE, kind: 'computer-sidecar' });
     }
     if (child.pid) {

@@ -23,6 +23,7 @@ export const VALID_EXEMPT_REASONS = Object.freeze([
   'sticky-boundary',
   'scroll-divider',
 ]);
+export const MAX_OPTICAL_OFFSET_PX = 3;
 
 export const OPTICAL_OFFSET_RE = /^([xy]):([+-]\d+(?:\.\d+)?)px:([a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
 export const LAYOUT_EXEMPT_RE = /^([a-z][a-z0-9-]*):([a-z][a-z0-9-]*)$/;
@@ -51,7 +52,16 @@ export function runLayoutLintInPage(rootEl, options) {
   const tol = typeof opts.tolerancePx === 'number' ? opts.tolerancePx : 0.5;
   const stackedGap = typeof opts.stackedGapPx === 'number' ? opts.stackedGapPx : 4;
   const edgeGap = typeof opts.edgeGapPx === 'number' ? opts.edgeGapPx : 1.5;
-  const validReasons = ['optical-ink', 'glyph-asymmetry', 'segmented-track', 'sticky-boundary', 'scroll-divider'];
+  const validReasons = [
+    'optical-ink',
+    'glyph-asymmetry',
+    'segmented-track',
+    'sticky-boundary',
+    'scroll-divider',
+    'chevron-glyph',
+    'brand-mark',
+  ];
+  const maxOpticalPx = 3;
   const opticalRe = /^([xy]):([+-]\d+(?:\.\d+)?)px:([a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
   const exemptRe = /^([a-z][a-z0-9-]*):([a-z][a-z0-9-]*)$/;
 
@@ -59,7 +69,7 @@ export function runLayoutLintInPage(rootEl, options) {
   const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
   const root = rootEl || (doc && doc.body);
   if (!root || !win) {
-    return { ok: true, violations: [], staleExemptions: [], stats: { elementsScanned: 0, linesFound: 0 } };
+    return { ok: false, blind: true, reason: 'root-unavailable', violations: [], staleExemptions: [], stats: { elementsScanned: 0, linesFound: 0 } };
   }
 
   const violations = [];
@@ -131,6 +141,9 @@ export function runLayoutLintInPage(rootEl, options) {
     const m = opticalRe.exec(raw.trim());
     if (!m) return { x: 0, y: 0, raw, valid: false };
     const val = Number(m[2]);
+    if (!Number.isFinite(val) || Math.abs(val) > maxOpticalPx || validReasons.indexOf(m[3]) < 0) {
+      return { x: 0, y: 0, raw, valid: false };
+    }
     return { x: m[1] === 'x' ? val : 0, y: m[1] === 'y' ? val : 0, raw, valid: true };
   }
 
@@ -162,14 +175,41 @@ export function runLayoutLintInPage(rootEl, options) {
 
   const hiddenSubtree = new WeakSet();
   const collapsedClipAncestors = new WeakSet();
-  // 若按 selector 扫描局部子树，先检查其外层祖先是否 display:none / opacity:0
+  // 若按 selector 扫描局部子树，先检查其外层祖先是否不可见、被裁剪或裁到零尺寸。
   let rootHidden = false;
   for (let anc = root.parentElement; anc && anc.nodeType === 1; anc = anc.parentElement) {
     const acs = win.getComputedStyle(anc);
-    if (acs && (acs.display === 'none' || parseFloat(acs.opacity || '1') === 0)) {
+    if (
+      acs &&
+      (acs.display === 'none' ||
+        parseFloat(acs.opacity || '1') === 0 ||
+        acs.contentVisibility === 'hidden')
+    ) {
       rootHidden = true;
       break;
     }
+    const ancestorOverflow = acs?.overflow || '';
+    const clipsOverflow = (axis) =>
+      axis === 'hidden' ||
+      axis === 'clip' ||
+      ancestorOverflow === 'hidden' ||
+      ancestorOverflow === 'clip';
+    if (acs && (clipsOverflow(acs.overflowX) || clipsOverflow(acs.overflowY))) {
+      const aRect = anc.getBoundingClientRect();
+      if (aRect.width <= 0 || aRect.height <= 0) {
+        rootHidden = true;
+        break;
+      }
+    }
+  }
+  if (typeof opts.zoomFactor === 'number' && opts.zoomFactor !== 1) {
+    return { ok: false, blind: true, reason: 'zoom-not-1', violations: [], staleExemptions: [], stats: { elementsScanned: 0, linesFound: 0 } };
+  }
+  if (doc.visibilityState && doc.visibilityState !== 'visible') {
+    return { ok: false, blind: true, reason: 'document-not-visible', violations: [], staleExemptions: [], stats: { elementsScanned: 0, linesFound: 0 } };
+  }
+  if (typeof win.devicePixelRatio === 'number' && win.devicePixelRatio !== 1) {
+    return { ok: false, blind: true, reason: 'dpr-not-1', violations: [], staleExemptions: [], stats: { elementsScanned: 0, linesFound: 0 } };
   }
 
   const allEls = rootHidden ? [] : [root, ...Array.from(root.querySelectorAll('*'))];
@@ -185,7 +225,7 @@ export function runLayoutLintInPage(rootEl, options) {
       continue;
     }
     const cs = win.getComputedStyle(el);
-    if (!cs || cs.display === 'none' || parseFloat(cs.opacity || '1') === 0) {
+    if (!cs || cs.display === 'none' || parseFloat(cs.opacity || '1') === 0 || cs.contentVisibility === 'hidden') {
       hiddenSubtree.add(el);
       continue;
     }
@@ -211,7 +251,7 @@ export function runLayoutLintInPage(rootEl, options) {
         axiom: 'A5',
         element: describeEl(el),
         rect: rectPayload(rect),
-        detail: `非法 data-optical-offset="${opt.raw}"（须为 "(x|y):[+-]<num>px:<reason>"）`,
+        detail: `非法 data-optical-offset="${opt.raw}"（须为 "(x|y):[+-]<num>px:<reason>"，|px| ≤ 3 且 reason 在受控枚举内）`,
       });
     }
 
@@ -229,6 +269,33 @@ export function runLayoutLintInPage(rootEl, options) {
         exemptDeclared.push({ el, rect, ex });
       }
     }
+  }
+
+  if (rootHidden || visibleEntries.length === 0) {
+    return {
+      ok: false,
+      blind: true,
+      reason: 'no-visible-elements',
+      violations,
+      staleExemptions,
+      stats: { elementsScanned: 0, linesFound: 0, tolerancePx: tol },
+    };
+  }
+  const vw = typeof win.innerWidth === 'number' && win.innerWidth > 0 ? win.innerWidth : 0;
+  const vh = typeof win.innerHeight === 'number' && win.innerHeight > 0 ? win.innerHeight : 0;
+  if (
+    vw > 0 &&
+    vh > 0 &&
+    visibleEntries.every(({ rect }) => rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh)
+  ) {
+    return {
+      ok: false,
+      blind: true,
+      reason: 'offscreen',
+      violations,
+      staleExemptions,
+      stats: { elementsScanned: 0, linesFound: 0, tolerancePx: tol },
+    };
   }
 
   // ── 1. 收集所有水平可见分割线（含 border、1–2px 实色块、::before/::after 伪线、inset box-shadow） ──
@@ -455,7 +522,64 @@ export function runLayoutLintInPage(rootEl, options) {
     }
   }
 
-  // ── 4. 同列对齐组检查（A1 / A4，DOM 盒几何 ≤ 0.5px） ──
+  // ── 4a. 同列壳内容轴与滚动条槽位（A1，显式锚点，DOM 盒几何 ≤ 0.5px） ──
+  const columnGroups = new Map();
+  const scrollPairs = new Map();
+  for (const { el } of visibleEntries) {
+    const column = el.getAttribute('data-column-shell');
+    if (column) {
+      if (!columnGroups.has(column)) columnGroups.set(column, []);
+      columnGroups.get(column).push(el);
+    }
+    const pair = el.getAttribute('data-scroll-pair');
+    if (pair) {
+      if (!scrollPairs.has(pair)) scrollPairs.set(pair, []);
+      scrollPairs.get(pair).push(el);
+    }
+  }
+  for (const [groupId, elements] of columnGroups.entries()) {
+    if (elements.length < 2) continue;
+    const items = elements.map((el) => {
+      const content = el.querySelector('[data-column-content]') || el;
+      const rect = content.getBoundingClientRect();
+      const opt = getOptical(content);
+      return { el: content, left: rect.left - opt.x, right: rect.right - opt.x };
+    });
+    const base = items[0];
+    for (const item of items.slice(1)) {
+      const delta = Math.max(Math.abs(item.left - base.left), Math.abs(item.right - base.right));
+      if (delta > tol && !checkExempt(item.el, 'column-shell-drift')) {
+        violations.push({
+          rule: 'column-shell-drift',
+          axiom: 'A1',
+          element: describeEl(item.el),
+          rect: rectPayload(item.el.getBoundingClientRect()),
+          deltaPx: round2(delta),
+          tolerancePx: tol,
+          detail: `同列壳 "${groupId}" 内容轴/右缘残差 ${round2(delta)}px > ${tol}px`,
+        });
+      }
+    }
+  }
+  for (const [groupId, elements] of scrollPairs.entries()) {
+    if (elements.length < 2) continue;
+    const hasNativeScrollbar = elements.some((el) => el.offsetWidth - el.clientWidth > 0.5);
+    if (!hasNativeScrollbar) continue;
+    for (const el of elements) {
+      const gutter = win.getComputedStyle(el).scrollbarGutter;
+      if (gutter !== 'stable' && gutter !== 'stable both-edges' && !checkExempt(el, 'scrollbar-slot-asymmetry')) {
+        violations.push({
+          rule: 'scrollbar-slot-asymmetry',
+          axiom: 'A1',
+          element: describeEl(el),
+          rect: rectPayload(el.getBoundingClientRect()),
+          detail: `滚动组 "${groupId}" 存在原生滚动条，但相邻面板未用 scrollbar-gutter: stable 对称预留槽位`,
+        });
+      }
+    }
+  }
+
+  // ── 4b. 同列对齐组检查（A4，DOM 盒几何 ≤ 0.5px） ──
   const alignGroups = new Map();
   for (let i = 0; i < visibleEntries.length; i++) {
     const { el, rect } = visibleEntries[i];
@@ -583,6 +707,8 @@ export function runLayoutLintInPage(rootEl, options) {
       elementsScanned: visibleEntries.length,
       linesFound: hLines.length,
       alignGroups: alignGroups.size,
+      columnGroups: columnGroups.size,
+      scrollPairs: scrollPairs.size,
       topbarGroups: topbarGroups.size,
       tolerancePx: tol,
     },

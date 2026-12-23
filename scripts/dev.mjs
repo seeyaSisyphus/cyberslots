@@ -19,6 +19,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isDirectExecution } from './module-main.mjs';
+import { resolveDevMainEntry, resolveDevOutputRoot } from './lib/devOutput.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -98,7 +99,13 @@ export function runDev({
     return { ...ensure, stage: 'ensure-electron' };
   }
 
-  const childEnv = frozen ? { ...env, HMR_OFF: '1' } : env;
+  const devOutputRoot = resolveDevOutputRoot('serve', env, root);
+  const childEnv = {
+    ...env,
+    ...(devOutputRoot ? { CS_DEV_OUT_DIR: devOutputRoot } : {}),
+    CS_DEV_APP_ROOT: root,
+    ...(frozen ? { HMR_OFF: '1' } : {}),
+  };
   const rawCdp = env?.CS_DEV_CDP_PORT;
   const cdpPort = resolveDevCdpPort(env, passThrough);
   if (
@@ -111,6 +118,8 @@ export function runDev({
     error(`[dev] 忽略无效 CS_DEV_CDP_PORT="${String(rawCdp).trim()}"（需 1024..65535 整数）`);
   }
   const viteArgs = [join(root, ELECTRON_VITE_ENTRY), 'dev', ...passThrough];
+  const devMainEntry = resolveDevMainEntry('serve', env, root);
+  if (devMainEntry) viteArgs.push('--entry', devMainEntry);
   if (cdpPort !== null) viteArgs.push('--remoteDebuggingPort', String(cdpPort));
   const suffix = passThrough.length > 0 ? ` ${passThrough.join(' ')}` : '';
   const cdpHint = cdpPort !== null ? `（CDP 127.0.0.1:${cdpPort}）` : '';

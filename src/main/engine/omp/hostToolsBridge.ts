@@ -246,7 +246,7 @@ class McpStdioClient implements McpClient {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    if (child.pid && process.platform === 'darwin') {
+    if (child.pid) {
       registerDarwinManagedChild({
         pid: child.pid,
         pathHint: managedChildPathHint(spec.command, spec.args, spec.name),

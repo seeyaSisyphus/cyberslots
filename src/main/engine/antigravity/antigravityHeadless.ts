@@ -106,7 +106,7 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
     windowsHide: true,
   });
   const childPid = child.pid;
-  if (childPid && process.platform === 'darwin') {
+  if (childPid) {
     registerDarwinManagedChild({
       pid: childPid,
       pathHint: managedChildPathHint(spec.command, spec.args, 'agy'),

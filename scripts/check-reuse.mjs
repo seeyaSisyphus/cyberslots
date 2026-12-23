@@ -4368,21 +4368,48 @@ function uiGuardRootsProblem(text, label) {
   return missing.length ? `${label} 扫描根 ${missing.join(' / ')} 未包含 '${SHARED_UI_DIR}'` : null;
 }
 
+function unwrapConfigExpression(node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function collectConfigBlockReturns(block) {
+  const returns = [];
+  const visit = (node) => {
+    if (node !== block && (ts.isFunctionLike(node) || ts.isClassLike(node))) return;
+    if (ts.isReturnStatement(node)) returns.push(node);
+    ts.forEachChild(node, visit);
+  };
+  for (const statement of block.statements) visit(statement);
+  return returns;
+}
+
 function findDefineConfigObject(sf) {
-  // 只认顶层 `export default defineConfig({...})`：递归全 AST 会被文件前部未调用
-  // 函数里的诱饵 `defineConfig({ renderer: { alias: { '@shared-ui': 正确路径 } } })`
-  // 满足，而真正生效的导出对象里没有接线（与 ROOTS 诱饵同类，评审阻断）。
+  // 只认顶层 `export default defineConfig({...})` 或函数式 `defineConfig((env) => ({...}))` /
+  // 块体唯一且位于函数顶层 return：递归全 AST 会被文件前部未调用的诱饵配置满足，而真正生效的导出对象里没有接线。
   for (const st of sf.statements) {
     if (!ts.isExportAssignment(st) || st.isExportEquals) continue;
     const expr = st.expression;
-    if (
-      ts.isCallExpression(expr) &&
-      ts.isIdentifier(expr.expression) &&
-      expr.expression.text === 'defineConfig' &&
-      expr.arguments.length &&
-      ts.isObjectLiteralExpression(expr.arguments[0])
-    ) {
-      return expr.arguments[0];
+    if (!ts.isCallExpression(expr) || !ts.isIdentifier(expr.expression) || expr.expression.text !== 'defineConfig' || !expr.arguments.length) continue;
+    const arg = expr.arguments[0];
+    if (ts.isObjectLiteralExpression(arg)) return arg;
+    if (ts.isArrowFunction(arg)) {
+      let body = unwrapConfigExpression(arg.body);
+      if (ts.isBlock(body)) {
+        const returns = collectConfigBlockReturns(body);
+        if (returns.length !== 1 || returns[0].parent !== body || !returns[0].expression) continue;
+        body = unwrapConfigExpression(returns[0].expression);
+      }
+      if (ts.isObjectLiteralExpression(body)) return body;
     }
   }
   return null;
@@ -4579,6 +4606,20 @@ function aliasEntryProblem(sf, root, scopeKeys, alias, label, baseDir) {
   }
   const dup = duplicateKeysProblem(node, `${label} 的 ${walked.join('.')}`);
   if (dup) return dup;
+  const aliasNode = node;
+  if (aliasNode && ts.isArrayLiteralExpression(aliasNode)) {
+    for (const entry of aliasNode.elements) {
+      if (!ts.isObjectLiteralExpression(entry)) continue;
+      const find = objectProperty(entry, 'find');
+      if (!find || !ts.isStringLiteral(find) || find.text !== alias) continue;
+      const replacement = objectProperty(entry, 'replacement');
+      if (!replacement) return `${label} 的 alias ${alias} 缺少 replacement`;
+      const targets = resolvePathExpression(replacement, sf, baseDir);
+      if (targets.includes(SHARED_UI_DIR)) return null;
+      return `${label} 的 alias ${alias} 未精确指向 ${SHARED_UI_DIR}（实际 ${targets.join(' / ') || '(无法静态求值)'}）`;
+    }
+    return `${label} 缺少 alias ${alias}`;
+  }
   const value = objectProperty(node, alias);
   if (!value) return `${label} 缺少 alias ${alias}`;
   // 组合求值（resolve/join/URL/常量回溯）后必须精确等于仓库根的 src/shared-ui：
@@ -6789,6 +6830,44 @@ function selftest() {
     r7cChecked += 1;
     r7cGoodChecked += 1;
     if (wiringGood.length) failures.push(`R7-C 合成正例不应报错：\n${wiringGood.join('\n')}`);
+    const functionalWiringGood = checkSharedUiWiring({
+      ...base,
+      'electron.vite.config.ts':
+        "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+        "export default defineConfig(({ command }) => ({\n  renderer: { resolve: { alias: [{ find: '@shared-ui', replacement: resolve('src/shared-ui') }] } },\n}));\n",
+    });
+    r7cChecked += 1;
+    r7cGoodChecked += 1;
+    if (functionalWiringGood.length) failures.push(`R7-C 函数式 defineConfig 正例不应报错：\n${functionalWiringGood.join('\n')}`);
+    const blockWiringGood = checkSharedUiWiring({
+      ...base,
+      'electron.vite.config.ts':
+        "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+        "export default defineConfig(({ command }) => {\n  return { renderer: { resolve: { alias: [{ find: '@shared-ui', replacement: resolve('src/shared-ui') }] } } };\n});\n",
+    });
+    r7cChecked += 1;
+    r7cGoodChecked += 1;
+    if (blockWiringGood.length) failures.push(`R7-C 块体唯一 return defineConfig 正例不应报错：\n${blockWiringGood.join('\n')}`);
+    expectC(
+      '块体无 return defineConfig',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig(({ command }) => {\n  const renderer = {};\n});\n",
+      }),
+      'electron.vite',
+    );
+    expectC(
+      '块体多 return defineConfig',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig(({ command }) => {\n  if (command === 'build') return {};\n  return { renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui') } } } };\n});\n",
+      }),
+      'electron.vite',
+    );
 
     // electron.vite：alias 缺失 / 指向近似路径 shared-ui-old
     expectC(

@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 
 import App from './App';
+import { installDevHarness } from './devHarness';
 import { installGlobalErrorHandlers, rlog } from './log/logger';
 import { startRendererPerfMonitoring } from './log/perfMonitor';
 import './styles/index.css';
@@ -31,3 +32,4 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     <App />
   </React.StrictMode>,
 );
+installDevHarness();

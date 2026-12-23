@@ -11,6 +11,7 @@ import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { exportSessionLogBundle } from '../engine/sessionLogExport';
 import { exportSessionToMarkdown } from '../engine/sessionExport';
 import type { OutboxMoveDirection } from '../outbox';
+import { assertHarnessIpcAllowed } from '../devHarness/isolationPolicy';
 import { trustService } from '../trust/trustService';
 import { MAX_MARK_READ_BATCH } from '../app/sessionDispatch';
 import { projectMetaForBroadcast } from '../engine/session/sessionTypes';
@@ -277,6 +278,11 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     xagent?.dispatchPendingReturn(parentSessionId) ?? Promise.resolve({ dispatched: false, count: 0, reason: 'unavailable' }),
   );
   ipcMain.on(IPC.xagentComposerPresence, (_e, sessionId: string, active: boolean) => {
+    try {
+      assertHarnessIpcAllowed(IPC.xagentComposerPresence, [sessionId, active]);
+    } catch {
+      return;
+    }
     xagent?.setComposerPresence(sessionId, !!active);
     apps.sessionLink.setComposerPresence(sessionId, !!active);
   });

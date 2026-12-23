@@ -23,6 +23,15 @@ import { PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
 import { PerfWindowRegistry, perfNow } from '@shared/perfWindow';
 import { log } from '../log/logger';
 import { registerManagedInterval, type ManagedIntervalHandle } from '../system/managedRuntime';
+import {
+  assertHarnessIpcAllowed,
+  beginHarnessIpc,
+  endHarnessIpc,
+  HarnessIsolationError,
+  harnessEnabled,
+  trackHarnessIpcResult,
+} from '../devHarness/isolationPolicy';
+import { recordHarnessBoundary } from '../devHarness/boundary';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type IpcHandler = (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown;
@@ -82,39 +91,104 @@ function locatorOrLen(value: unknown, depth: number): unknown {
   return asLocator(value) ?? lenOnly(value);
 }
 
-/** 顶层入参：裸串按宽松口径（多数是 id / 路径），对象逐字段判定。 */
-function summarizeArg(arg: unknown, depth = 0): unknown {
-  if (typeof arg === 'string') return locatorOrLen(arg, depth);
+/** 顶层入参：裸串默认只记长度；仅显式登记的通道 + 下标允许作为定位信息。 */
+function summarizeArg(arg: unknown, depth = 0, allowLocator = false): unknown {
+  if (typeof arg === 'string') return allowLocator ? locatorOrLen(arg, depth) : lenOnly(arg);
   return summarizeValue(arg, depth);
 }
 
+function allowPositionalLocator(channel: string, index: number): boolean {
+  if (channel === 'fs:write') return index === 0 || index === 2;
+  if (channel.startsWith('session:')) return index === 0 && channel !== 'session:create';
+  if (channel.startsWith('fs:') || channel.startsWith('data-dir:') || channel.startsWith('worktree:')) return index === 0;
+  return false;
+}
+
 /** 入参摘要（仅失败与已封顶的慢告警路径调用，不进正常热路径）。 */
-export function summarizeIpcArgs(args: unknown[]): unknown {
-  return args.map((arg) => summarizeArg(arg));
+export function summarizeIpcArgs(args: unknown[], channel = ''): unknown {
+  return args.map((arg, index) => summarizeArg(arg, 0, allowPositionalLocator(channel, index)));
 }
 
 function summarizePerfIpcArgs(args: unknown[]): unknown {
   return args.map((arg) => (typeof arg === 'string' ? lenOnly(arg) : summarizeArg(arg)));
 }
 
+export interface IpcRawPerformanceSummary {
+  channel: string;
+  count: number;
+  totalCount: number;
+  droppedSamples: number;
+  unit: 'handler-ms';
+  p50: number;
+  p95: number;
+  p99: number;
+  max: number;
+  totalMs: number;
+}
+
+function percentileOf(sorted: readonly number[], ratio: number): number {
+  if (sorted.length === 0) return 0;
+  return sorted[Math.max(0, Math.ceil(sorted.length * ratio) - 1)] ?? 0;
+}
+
 export class IpcPerformanceTracker {
   private readonly windows = new PerfWindowRegistry();
+  private readonly rawSamples = new Map<string, { values: number[]; totalCount: number; droppedSamples: number }>();
 
   constructor(
     private readonly logger: Pick<typeof log, 'info' | 'warn'> = log,
     private readonly now: () => number = perfNow,
+    private readonly rawEnabled = harnessEnabled(),
   ) {}
 
+  private noteRaw(channel: string, ms: number): void {
+    if (!this.rawEnabled) return;
+    const entry = this.rawSamples.get(channel) ?? { values: [], totalCount: 0, droppedSamples: 0 };
+    entry.totalCount += 1;
+    entry.values.push(ms);
+    if (entry.values.length > 512) {
+      entry.values.splice(0, entry.values.length - 512);
+      entry.droppedSamples += 1;
+    }
+    this.rawSamples.set(channel, entry);
+  }
+
+  snapshotAll(): IpcRawPerformanceSummary[] {
+    return [...this.rawSamples.entries()].map(([channel, entry]) => {
+      const sorted = [...entry.values].sort((a, b) => a - b);
+      return {
+        channel,
+        count: entry.values.length,
+        totalCount: entry.totalCount,
+        droppedSamples: entry.droppedSamples,
+        unit: 'handler-ms' as const,
+        p50: percentileOf(sorted, 0.5),
+        p95: percentileOf(sorted, 0.95),
+        p99: percentileOf(sorted, 0.99),
+        max: sorted.at(-1) ?? 0,
+        totalMs: entry.values.reduce((sum, value) => sum + value, 0),
+      };
+    });
+  }
+
   async measure<T>(channel: string, args: unknown[], fn: () => Promise<T>, summarize?: (args: unknown[]) => unknown): Promise<T> {
-    if (!perfLoggingEnabled()) return fn();
     const startedAt = this.now();
+    if (!perfLoggingEnabled()) {
+      try {
+        return await fn();
+      } finally {
+        this.noteRaw(channel, Math.max(0, this.now() - startedAt));
+      }
+    }
     try {
       return await fn();
     } finally {
       const ms = Math.max(0, this.now() - startedAt);
+      this.noteRaw(channel, ms);
       const { budgetMs } = ipcBudgetFor(channel);
       const observation = this.windows.observe(channel, ms, budgetMs, this.now());
       if (observation.reportSlow) {
+        recordHarnessBoundary({ kind: 'slow', channel, ms });
         const safeArgs = summarize ? summarize(args) : summarizePerfIpcArgs(args);
         this.logger.warn('perf.ipc', 'ipc slow', { channel, ms: Math.round(ms * 10) / 10, budgetMs, args: safeArgs });
       }
@@ -135,6 +209,11 @@ export class IpcPerformanceTracker {
 }
 
 const ipcPerformance = new IpcPerformanceTracker();
+
+export function snapshotIpcPerformance(): IpcRawPerformanceSummary[] {
+  return ipcPerformance.snapshotAll();
+}
+
 let ipcPerfTimer: ManagedIntervalHandle | undefined;
 const lastPayloadWarnAt = new Map<string, number>();
 
@@ -150,6 +229,7 @@ function guardResponsePayload(channel: string, value: unknown): void {
   const now = Date.now();
   if (now - (lastPayloadWarnAt.get(channel) ?? Number.NEGATIVE_INFINITY) < PERF_THROTTLE_MS.ipcDrain) return;
   lastPayloadWarnAt.set(channel, now);
+  recordHarnessBoundary({ kind: 'payload', channel, bytes: sample.bytes });
   log.warn('perf.ipc', 'payload bloat', {
     channel,
     estimatedBytes: sample.bytes,
@@ -168,12 +248,26 @@ export function handleIpc(
 ): void {
   ensureIpcPerfTimer();
   ipcMain.handle(channel, async (e, ...args) => {
+    beginHarnessIpc();
     try {
-      const result = await ipcPerformance.measure(channel, args, async () => fn(e, ...args), summarize === summarizeIpcArgs ? undefined : summarize);
+      assertHarnessIpcAllowed(channel, args);
+      const result = await ipcPerformance.measure(
+        channel,
+        args,
+        async () => fn(e, ...args),
+        summarize === summarizeIpcArgs ? undefined : summarize,
+      );
       guardResponsePayload(channel, result);
+      trackHarnessIpcResult(channel, result);
       return result;
     } catch (err) {
+      if (err instanceof HarnessIsolationError) {
+        recordHarnessBoundary({ kind: 'denied', channel });
+        log.warn('harness', 'ipc denied by isolation policy', { channel });
+        throw err;
+      }
       if (err instanceof PerfBudgetViolationError) {
+        recordHarnessBoundary({ kind: 'strict', channel, bytes: err.estimatedBytes });
         log.warn('perf.ipc', 'perf.strict', {
           channel,
           detail: err.detail,
@@ -185,8 +279,11 @@ export function handleIpc(
       // err 原样交给 logger（不筛 Error）：`throw 'string'` 这类非 Error 抛值
       // 也要能落进 err 字段 —— logger 的 serializeErr 接受任意值，此前的
       // `instanceof Error` 筛法会把它们静默丢成 undefined。
-      log.error(scope, 'handler failed', { channel, args: summarize(args) }, err);
+      recordHarnessBoundary({ kind: 'error', channel, errorName: err instanceof Error ? err.name : typeof err });
+      log.error(scope, 'handler failed', { channel, args: summarize === summarizeIpcArgs ? summarizeIpcArgs(args, channel) : summarize(args) }, err);
       throw err;
+    } finally {
+      endHarnessIpc();
     }
   });
 }

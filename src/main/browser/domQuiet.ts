@@ -9,6 +9,12 @@ import type { Page } from "playwright-core";
 /** 静默判定窗口（ms）。 */
 export const DOM_QUIET_MS = 80;
 
+export type DomQuietReason = 'quiet' | 'cap' | 'aborted' | 'eval-failed';
+export interface DomQuietResult {
+  settled: boolean;
+  reason: DomQuietReason;
+}
+
 let domQuietSeq = 0;
 
 /** 页内状态以唯一键暴露 done：Node 侧 cap/abort 后可主动断开 observer，
@@ -22,7 +28,7 @@ function domQuietScript(hardCapMs: number, key: string): string {
     let rafTimer;
     let observer;
     let finished = false;
-    const finishNow = () => {
+    const finishNow = (reason) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
@@ -30,69 +36,78 @@ function domQuietScript(hardCapMs: number, key: string): string {
       clearTimeout(rafTimer);
       if (observer) observer.disconnect();
       delete globalThis[key];
-      resolve(undefined);
+      resolve(reason);
     };
     const settlePaint = () => {
       if (finished) return;
       if (observer) observer.disconnect();
       if (typeof requestAnimationFrame !== 'function') {
-        finishNow();
+        finishNow('quiet');
         return;
       }
       // 双 rAF 等一帧合成稳定；后台节流标签页 rAF 可能暂停，用 34ms 兜底防卡死。
-      rafTimer = setTimeout(finishNow, 34);
+      rafTimer = setTimeout(() => finishNow('quiet'), 34);
       requestAnimationFrame(() => {
         if (finished) return;
         requestAnimationFrame(() => {
-          finishNow();
+          finishNow('quiet');
         });
       });
     };
     observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(settlePaint, ${DOM_QUIET_MS}); });
     globalThis[key] = { done: finishNow };
     timer = setTimeout(settlePaint, ${DOM_QUIET_MS});
-    hard = setTimeout(finishNow, ${hardCapMs});
+    hard = setTimeout(() => finishNow('cap'), ${hardCapMs});
     observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
   })`;
 }
 
 function domQuietCleanupScript(key: string): string {
-  return `(() => { const state = globalThis[${JSON.stringify(key)}]; if (state) state.done(); })()`;
+  return `(() => { const state = globalThis[${JSON.stringify(key)}]; if (state) state.done('aborted'); })()`;
 }
 
 /** 有上限 DOM 静默稳定等待；页内 hard cap 与 Node 侧 cap/abort 都会清理 observer。 */
-export async function settleDomQuiet(
+export async function settleDomQuietDetailed(
   page: Page,
   capMs = 600,
   signal?: AbortSignal,
-): Promise<void> {
-  if (signal?.aborted) return;
+): Promise<DomQuietResult> {
+  if (signal?.aborted) return { settled: false, reason: 'aborted' };
   const key = `__cyberslotsDomQuiet${++domQuietSeq}`;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let started = false;
   try {
     const aborted = signal
-      ? new Promise<void>((resolve) => {
-          onAbort = resolve;
+      ? new Promise<DomQuietReason>((resolve) => {
+          onAbort = () => resolve('aborted');
           signal.addEventListener("abort", onAbort, { once: true });
         })
       : undefined;
-    if (signal?.aborted) return;
+    if (signal?.aborted) return { settled: false, reason: 'aborted' };
     started = true;
-    const evaluated = page.evaluate(domQuietScript(capMs, key));
-    const capped = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, capMs);
+    const evaluated = page.evaluate(domQuietScript(capMs, key)) as Promise<DomQuietReason>;
+    const capped = new Promise<DomQuietReason>((resolve) => {
+      timer = setTimeout(() => resolve('cap'), capMs);
     });
-    await Promise.race(
+    const reason = await Promise.race(
       aborted ? [evaluated, capped, aborted] : [evaluated, capped],
     );
+    return { settled: reason === 'quiet', reason };
   } catch {
-    /* 导航中途 evaluate 失败等，不阻塞回执 */
+    return { settled: false, reason: 'eval-failed' };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     if (started)
       void page.evaluate(domQuietCleanupScript(key)).catch(() => undefined);
   }
+}
+
+export async function settleDomQuiet(
+  page: Page,
+  capMs = 600,
+  signal?: AbortSignal,
+): Promise<void> {
+  await settleDomQuietDetailed(page, capMs, signal);
 }

@@ -32,6 +32,8 @@ const BUFFER_LIMIT = 100;
 const isDev = window.location.protocol !== 'file:';
 let buffer: PendingEntry[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
+let droppedEntries = 0;
+let failedBatches = 0;
 
 function serializeErr(err: unknown): { name?: string; message: string; stack?: string } {
   if (err instanceof Error) return { name: err.name, message: err.message, stack: err.stack };
@@ -49,7 +51,7 @@ function mirror(level: RLogLevel, scope: string, msg: string, data?: RLogData, e
   else console.log(text, ...extra);
 }
 
-function flush(): void {
+function takeBuffer(): PendingEntry[] {
   if (flushTimer !== undefined) {
     // 用全局计时器 API，不读 `window`：jsdom 用例结束后环境已拆除，节流定时器仍可能
     // 在 node 环境里回调 —— `window.clearTimeout` 会抛 ReferenceError 并被 vitest 记成
@@ -58,14 +60,35 @@ function flush(): void {
     clearTimeout(flushTimer);
     flushTimer = undefined;
   }
-  if (buffer.length === 0) return;
   const batch = buffer;
   buffer = [];
+  return batch;
+}
+
+function sendBatch(batch: PendingEntry[]): boolean {
+  if (batch.length === 0) return true;
   try {
     window.cyberslots.logWrite(batch);
+    return true;
   } catch {
-    /* 日志通道故障静默 —— 不能反过来影响业务 */
+    failedBatches += 1;
+    const retained = batch.filter((entry) => entry.scope !== 'harness.ack');
+    droppedEntries += batch.length - retained.length;
+    const next = [...retained, ...buffer];
+    if (next.length > BUFFER_LIMIT) droppedEntries += next.length - BUFFER_LIMIT;
+    buffer = next.slice(-BUFFER_LIMIT);
+    return false;
   }
+}
+
+function flush(): void {
+  sendBatch(takeBuffer());
+}
+
+function flushAndAck(token: string): boolean {
+  const batch = takeBuffer();
+  batch.push({ ts: Date.now(), level: 'info', scope: 'harness.ack', msg: 'renderer flush', data: { token } });
+  return sendBatch(batch);
 }
 
 function scheduleFlush(): void {
@@ -83,7 +106,11 @@ function push(level: RLogLevel, scope: string, msg: string, data?: RLogData, err
     ...(data !== undefined ? { data } : {}),
     ...(err !== undefined ? { err: serializeErr(err) } : {}),
   });
-  if (buffer.length > BUFFER_LIMIT) buffer.splice(0, buffer.length - BUFFER_LIMIT);
+  if (buffer.length > BUFFER_LIMIT) {
+    const dropped = buffer.length - BUFFER_LIMIT;
+    buffer.splice(0, dropped);
+    droppedEntries += dropped;
+  }
   if (level === 'error') flush();
   else scheduleFlush();
 }
@@ -96,6 +123,12 @@ export const rlog = {
   error: (scope: string, msg: string, data?: RLogData, err?: unknown): void => push('error', scope, msg, data, err),
   /** 立即冲刷缓冲（页面隐藏/关闭前调用）。 */
   flush,
+  flushAndAck,
+  stats: (): { buffered: number; droppedEntries: number; failedBatches: number } => ({
+    buffered: buffer.length,
+    droppedEntries,
+    failedBatches,
+  }),
 };
 
 /** 安装全局未捕获异常钩子（ErrorBoundary 之外的最后一道网）。 */

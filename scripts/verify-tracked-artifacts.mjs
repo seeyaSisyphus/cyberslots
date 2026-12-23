@@ -178,6 +178,28 @@ function writeBaseline(paths) {
   fs.writeFileSync(BASELINE_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
 }
 
+const HARD_RULES = [
+  {
+    id: 'harness-runtime-zero-tolerance',
+    test: (file) =>
+      file.startsWith('.dev/harness') ||
+      file.startsWith('.dev/test-runs/') ||
+      file.startsWith('.dev/mobile-sim') ||
+      /(?:^|\/)mobile-sim\.json$/u.test(file) ||
+      /(?:^|\/)harness-current-[^/]+\.json$/u.test(file),
+    why: 'Harness instance/token/runtime 与测试产物只允许本机留存，强制 add 也绝不入库',
+  },
+];
+
+function collectHardViolations(root) {
+  const out = [];
+  for (const file of listTracked(root)) {
+    const rule = HARD_RULES.find((candidate) => candidate.test(file));
+    if (rule) out.push({ path: file, rule: rule.id, why: rule.why });
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ modes
 
 function cmdReport() {
@@ -210,6 +232,13 @@ function cmdCheck() {
     process.exit(1);
   }
 
+  const hardViolations = collectHardViolations(ROOT);
+  if (hardViolations.length) {
+    console.error(`[tracked-artifacts] 失败（零容忍）：${hardViolations.length} 个 Harness runtime/测试产物被强制加入索引`);
+    for (const violation of hardViolations) console.error(`  ✗ ${violation.path} ← ${violation.why}`);
+    process.exit(1);
+  }
+
   const violations = collectViolations(ROOT);
   const baseline = readBaseline();
   const { added, resolved } = evaluate(violations, baseline);
@@ -233,6 +262,11 @@ function cmdCheck() {
 }
 
 function cmdUpdateBaseline() {
+  const hardViolations = collectHardViolations(ROOT);
+  if (hardViolations.length) {
+    console.error(`[tracked-artifacts] 拒绝更新基线：${hardViolations.length} 个 Harness runtime 属于零容忍项，不可豁免`);
+    process.exit(1);
+  }
   const violations = collectViolations(ROOT);
   const current = violations.map((v) => v.path);
   const exists = fs.existsSync(BASELINE_FILE);
@@ -298,13 +332,25 @@ function cmdSelftest() {
       'index.js',
       '.dev/pii-denylist.local.txt',
     ];
+    const hardSynthetic = [
+      '.dev/harness/instance.json',
+      '.dev/test-runs/run-1/errors.ndjson',
+      '.dev/harness-current-repo-profile.json',
+      '.dev/harness-cache/bridge.mjs',
+      '.dev/mobile-sim-default.json',
+    ];
     const legit = 'src/main/index.ts';
-    for (const f of [...synthetic, legit]) {
+    for (const f of [...synthetic, ...hardSynthetic, legit]) {
       const abs = path.join(tmp, f);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, 'x\n', 'utf8');
     }
-    execFileSync('git', ['add', '-f', '--', ...synthetic, legit], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['add', '-f', '--', ...synthetic, ...hardSynthetic, legit], { cwd: tmp, stdio: 'ignore' });
+
+    const hardFound = collectHardViolations(tmp).map((v) => v.path);
+    for (const f of hardSynthetic) {
+      if (!hardFound.includes(f)) problems.push(`[selftest] 强制 add 的 Harness runtime 未被零容忍判据拦截：${f}`);
+    }
 
     const found = collectViolations(tmp).map((v) => v.path);
     for (const f of synthetic) {

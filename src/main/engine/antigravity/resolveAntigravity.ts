@@ -1,7 +1,9 @@
 import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 
+import { harnessControlEnv, harnessEnabled, harnessEngineEnv, harnessProfileDirOf } from '../../devHarness';
 import { L } from '../../i18n';
+import { isPathWithinPhysical } from '../../util/pathIdentity';
 import {
   isRegularFile,
   isShimScript,
@@ -121,7 +123,25 @@ export function antigravitySpawnEnv(
   spec: Pick<AntigravitySpawnSpec, 'command'>,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  let env: NodeJS.ProcessEnv;
+  if (harnessEnabled()) {
+    const isolated = harnessEngineEnv('antigravity', { ...baseEnv, ...harnessControlEnv() });
+    const profileDir = harnessProfileDirOf(isolated);
+    if (baseEnv !== process.env && profileDir) {
+      for (const key of [
+        'HOME', 'USERPROFILE', 'GEMINI_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+        'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'APPDATA', 'LOCALAPPDATA',
+      ]) {
+        const value = baseEnv[key];
+        if (typeof value === 'string' && value !== process.env[key] && isPathWithinPhysical(value, profileDir)) {
+          isolated[key] = value;
+        }
+      }
+    }
+    env = isolated;
+  } else {
+    env = { ...baseEnv };
+  }
   if (spec.command === process.execPath) {
     env.ELECTRON_RUN_AS_NODE = '1';
   } else {

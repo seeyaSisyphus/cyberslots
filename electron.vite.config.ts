@@ -1,8 +1,12 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import react from '@vitejs/plugin-react';
 import type { Plugin } from 'vite';
+
+import { resolveDevOutputRoot } from './scripts/lib/devOutput.mjs';
+
+export { resolveDevOutputRoot } from './scripts/lib/devOutput.mjs';
 
 const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as {
   version?: string;
@@ -21,6 +25,37 @@ const BUILD_AT = new Date().toISOString();
 // HMR_OFF=1 时冻结渲染进程热更新（配合 dev:frozen 使用）
 const hmrOff = process.env.HMR_OFF === '1';
 const desktopOnly = process.env.CS_BUILD_PROFILE === 'desktop-only';
+const devRendererPort = (() => {
+  const raw = process.env.CS_DEV_RENDERER_PORT?.trim();
+  if (!raw) return 7777;
+  const port = Number(raw);
+  if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) {
+    throw new Error(`CS_DEV_RENDERER_PORT must be an integer in 1024..65535, got ${raw}`);
+  }
+  return port;
+})();
+
+let useHarnessStub = process.env.CS_TEST_HARNESS !== '1';
+
+const devHarnessStubPlugin: Plugin = {
+  name: 'cs:dev-harness-stub',
+  resolveId(source, importer) {
+    if (!importer || !useHarnessStub) return null;
+    if (/(?:^|\/)devHarness(?:\/[^/]+)?$/.test(source)) return resolve('src/main/devHarness/stub.ts');
+    return null;
+  },
+};
+
+const devHarnessRendererStubPlugin: Plugin = {
+  name: 'cs:dev-harness-renderer-stub',
+  resolveId(source, importer) {
+    if (!useHarnessStub) return null;
+    if (importer?.replace(/\\/g, '/').endsWith('/src/renderer/src/main.tsx') && source === './devHarness') {
+      return resolve('src/renderer/src/devHarnessStub.ts');
+    }
+    return null;
+  },
+};
 
 const desktopOnlyRemoteStubPlugin: Plugin = {
   name: 'cs:desktop-only-remote-stub',
@@ -67,13 +102,25 @@ const watcherErrorGuard: Plugin = {
   },
 };
 
-export default defineConfig({
+export default defineConfig(({ command }) => {
+  useHarnessStub = command === 'build' || process.env.CS_TEST_HARNESS !== '1';
+  if (command === 'build' && process.env.CS_TEST_HARNESS === '1') {
+    throw new Error('CS_TEST_HARNESS must not be set during production builds');
+  }
+  const devOutputRoot = resolveDevOutputRoot(command);
+  const outputFor = (target: 'main' | 'preload' | 'renderer') =>
+    devOutputRoot ? { outDir: join(devOutputRoot, target) } : {};
+  return ({
   main: {
-    plugins: [externalizeDepsPlugin(), desktopOnlyRemoteStubPlugin],
+    plugins: [externalizeDepsPlugin(), desktopOnlyRemoteStubPlugin, devHarnessStubPlugin],
     resolve: {
-      alias: { '@shared': resolve('src/shared') },
+      alias: [
+        { find: '@shared', replacement: resolve('src/shared') },
+        ...(useHarnessStub ? [{ find: /.*devHarness(?:\/.*)?$/, replacement: resolve('src/main/devHarness/stub.ts') }] : []),
+      ],
     },
     build: {
+      ...outputFor('main'),
       ...(desktopOnly ? { minify: 'esbuild' as const } : {}),
       rollupOptions: {
         input: { index: resolve('src/main/index.ts') },
@@ -86,6 +133,7 @@ export default defineConfig({
       alias: { '@shared': resolve('src/shared') },
     },
     build: {
+      ...outputFor('preload'),
       rollupOptions: {
         input: {
           index: resolve('src/preload/index.ts'),
@@ -95,7 +143,7 @@ export default defineConfig({
         output: {
           // 沙箱渲染进程不支持 ESM preload——统一产 CJS（.cjs；主窗/popup 引用同步改）。
           // electron-vite 的 preload 构建不允许多 output，故不保留 .mjs 副本。
-          format: 'cjs',
+          format: 'cjs' as const,
           entryFileNames: '[name].cjs',
         },
       },
@@ -103,21 +151,21 @@ export default defineConfig({
   },
   renderer: {
     server: {
-      port: 7777,
+      port: devRendererPort,
       strictPort: true,
       hmr: !hmrOff,
       // 外部 agent 原子写的暂存物必须挡在 fs.watch 之前（见上方 atomicStagingIgnore）
       watch: { ignored: atomicStagingIgnore },
     },
     resolve: {
-      alias: {
-        '@': resolve('src/renderer/src'),
-        '@shared': resolve('src/shared'),
-        // 跨端共享表现层（与 src/shared 平级；仅渲染层接线，main/preload 不接）
-        '@shared-ui': resolve('src/shared-ui'),
-      },
+      alias: [
+        { find: '@', replacement: resolve('src/renderer/src') },
+        { find: '@shared', replacement: resolve('src/shared') },
+        { find: '@shared-ui', replacement: resolve('src/shared-ui') },
+        ...(useHarnessStub ? [{ find: /^\.\/devHarness$/, replacement: resolve('src/renderer/src/devHarnessStub.ts') }] : []),
+      ],
     },
-    plugins: [react(), watcherErrorGuard],
+    plugins: [react(), watcherErrorGuard, devHarnessRendererStubPlugin],
     define: {
       __APP_VERSION__: JSON.stringify(APP_VERSION),
       __BUILD_AT__: JSON.stringify(BUILD_AT),
@@ -126,6 +174,7 @@ export default defineConfig({
       __APP_REPO_URL__: JSON.stringify(APP_REPO_URL),
     },
     build: {
+      ...outputFor('renderer'),
       rollupOptions: {
         // 多入口：index = 主窗口；popup = 内置浏览器弹出窗的自绘工具条页面
         input: {
@@ -135,4 +184,5 @@ export default defineConfig({
       },
     },
   },
+  });
 });

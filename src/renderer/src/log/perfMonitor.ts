@@ -110,6 +110,31 @@ export class RendererPerfMonitor {
     }
   }
 
+  snapshotWindow(): {
+    visibilityState: string;
+    blind: boolean;
+    longtask: ReturnType<PerfWindow['snapshot']>;
+    sessionSwitch: ReturnType<PerfWindow['snapshot']>;
+    frames: number;
+    droppedFrames: number;
+    windowStartedAt: number;
+  } {
+    const now = this.now();
+    return {
+      visibilityState: document.visibilityState,
+      blind: document.visibilityState !== 'visible',
+      longtask: this.longTasks.snapshot(now),
+      sessionSwitch: this.sessionSwitches.snapshot(now),
+      frames: this.frames,
+      droppedFrames: this.droppedFrames,
+      windowStartedAt: this.windowStartedAt,
+    };
+  }
+
+  forceFlush(): void {
+    this.flushWindow(true);
+  }
+
   flushWindow(force = false): void {
     const now = this.now();
     if (!perfLoggingEnabled()) return;

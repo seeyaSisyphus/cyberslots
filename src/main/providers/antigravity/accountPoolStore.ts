@@ -16,6 +16,8 @@ import {
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { harnessEnabled } from '../../devHarness';
+
 import {
   ANTIGRAVITY_DEFAULT_SLOTS,
   antigravityQuotaHasProChannels,
@@ -213,7 +215,7 @@ export function discoverDiskSlots(rootDir: string): AntigravityAccountSlotId[] {
 }
 
 export function slotGeminiHome(rootDir: string, slot: AntigravityAccountSlotId): string {
-  return slot === 1
+  return slot === 1 && !harnessEnabled()
     ? join(homedir(), '.gemini')
     : join(rootDir, 'accounts', `slot-${slot}`, 'home', '.gemini');
 }
@@ -227,7 +229,7 @@ export function hasSlotStoredCredentials(
   slot: AntigravityAccountSlotId,
   credentialIsolated: boolean,
 ): boolean {
-  if (slot === 1) return true;
+  if (slot === 1) return !harnessEnabled();
   return credentialIsolated && existsSync(slotTokenPath(rootDir, slot));
 }
 
@@ -236,7 +238,7 @@ export function isSlotInitialized(
   slot: AntigravityAccountSlotId,
   credentialIsolated: boolean,
 ): boolean {
-  if (slot === 1) return true;
+  if (slot === 1) return !harnessEnabled();
   if (!credentialIsolated) return false;
   return existsSync(join(rootDir, 'accounts', `slot-${slot}`));
 }

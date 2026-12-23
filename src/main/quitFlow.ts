@@ -1,3 +1,5 @@
+import { harnessEnabled } from './devHarness/isolationPolicy';
+
 export interface BeforeQuitEvent {
   preventDefault(): void;
 }
@@ -100,7 +102,7 @@ export class QuitFlow {
     this.hooks.disposeConfirmation();
     this.hooks.setQuitting();
     const cleanup = this.hooks.cleanup();
-    if (this.hooks.isDev()) {
+    if (this.hooks.isDev() && !harnessEnabled()) {
       this.cleanedUp = true;
       void cleanup.detached();
       return;
@@ -109,6 +111,7 @@ export class QuitFlow {
     event.preventDefault();
     const timeoutMs = this.hooks.cleanupTimeoutMs ?? 15_000;
     const timer = setTimeout(() => {
+      if (harnessEnabled()) process.exitCode = 1;
       this.hooks.warn(`quit cleanup exceeded ${timeoutMs}ms; exiting with best-effort process cleanup`);
       this.finishCleanup();
     }, timeoutMs);
@@ -120,7 +123,10 @@ export class QuitFlow {
       awaited = Promise.reject(error);
     }
     void awaited
-      .catch((error: unknown) => this.hooks.error('quit cleanup failed', error))
+      .catch((error: unknown) => {
+        if (harnessEnabled()) process.exitCode = 1;
+        this.hooks.error('quit cleanup failed', error);
+      })
       .finally(() => {
         clearTimeout(timer);
         this.finishCleanup();

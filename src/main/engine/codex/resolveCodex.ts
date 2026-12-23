@@ -114,8 +114,10 @@ export function resolveCodexCli(
  *  本程序只做进程级环境准备，不写任何配置文件。
  *  直启 vendor exe（managedRoot 存在）时补回 codex.js 启动器原本会设的
  *  CODEX_MANAGED_* 变量，保持行为一致。 */
+import { harnessEngineEnv } from '../../devHarness';
+
 export function codexSpawnEnv(managedRoot?: string, command?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = harnessEngineEnv('codex', process.env);
   if (!managedRoot && (!command || command === process.execPath)) {
     env.ELECTRON_RUN_AS_NODE = '1';
   } else {

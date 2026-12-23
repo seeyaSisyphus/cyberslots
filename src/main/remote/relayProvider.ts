@@ -38,7 +38,9 @@ export interface RelayTransportProvider {
   /** 按当前配置对账启停（force=true 表示显式重试，可打断在途等待窗口）。 */
   sync(opts?: { force?: boolean }): void;
   /** 销毁回收（停用或主进程退出时调用）。 */
-  dispose(): void;
+  dispose(): void | Promise<void>;
+  /** 可选：优雅退出路径（如主进程退出时等待外部 serve off 完成）；缺省回退 dispose()。 */
+  disposeAsync?(): Promise<void>;
   /** 可选通用通道摘要（用于可扩展设置卡片渲染，无需改动 RemoteStatusView 顶层结构）。 */
   statusSummary?(): RemoteRelayProviderView;
   /** 可选专卡状态视图（供内建专属卡片如 lan / tailscale 读取）。 */

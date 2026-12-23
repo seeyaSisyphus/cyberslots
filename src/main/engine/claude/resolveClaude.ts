@@ -276,8 +276,10 @@ export function applyClaudeSkillProposalPassthrough(
 /** Env for spawned claude processes.
  *  用自带 Node 跑 cli.js 时需 ELECTRON_RUN_AS_NODE=1；PATH shim/native 模式
  *  跑的是独立进程（系统 Node / 原生二进制），不设该变量以免污染其子进程环境。 */
+import { harnessEngineEnv } from '../../devHarness';
+
 export function claudeSpawnEnv(spec: SpawnSpec, skillProposalsEnabled = false): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = harnessEngineEnv('claude', process.env);
   if (spec.command === process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
   else delete env.ELECTRON_RUN_AS_NODE;
   // ProposeSkills 受控透传（见上方常量注释）：用户显式 env 优先，应用设置兜底。

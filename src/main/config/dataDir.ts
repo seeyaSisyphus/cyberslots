@@ -43,6 +43,7 @@ import {
   rebaseSessionMetas,
 } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
+import { harnessEnabled, harnessProductionDataDirsEnv, harnessStrictIsolationEnv } from '../devHarness/isolationPolicy';
 
 function isSamePathIdentity(a: string, b: string): boolean {
   return samePhysicalPath(a, b);
@@ -336,9 +337,52 @@ function syncFallbackPointer(): void {
  * 启动早期解析并应用数据目录。必须在 app ready 之前调用一次
  * （此后 userData 会被 Chromium 锁定到已定路径）。
  */
+function strictIsolationOverride(fallback: string): { dir: string; source: 'env' } {
+  const raw = (process.env.CS_USER_DATA_DIR ?? '').trim();
+  if (!raw || !isAbsolute(raw)) {
+    throw new Error('Strict isolation requires an absolute CS_USER_DATA_DIR');
+  }
+  const target = canonicalPathOrAncestorOf(normalize(raw));
+  const production = new Set<string>([fallback]);
+  const declared = harnessProductionDataDirsEnv();
+  if (harnessEnabled() && !declared) {
+    throw new Error('Harness strict isolation requires the production data directory list');
+  }
+  if (declared) {
+    let entries: unknown;
+    try {
+      entries = JSON.parse(declared);
+    } catch (error) {
+      throw new Error(`Harness production data directory list must be valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== 'string' || !isAbsolute(entry))) {
+      throw new Error('Harness production data directory list must contain only absolute paths');
+    }
+    for (const entry of entries as string[]) production.add(entry);
+  }
+  const pointer = readPointerDetailed();
+  if (pointer.dir) production.add(pointer.dir);
+  for (const candidate of production) {
+    const physical = canonicalPathOrAncestorOf(candidate);
+    if (isPathWithinPhysical(target, physical) || isPathWithinPhysical(physical, target)) {
+      throw new Error(`Strict isolation target overlaps the production data directory: ${target}`);
+    }
+  }
+  const cli = (app.commandLine.getSwitchValue('user-data-dir') ?? '').trim();
+  if (cli && (!isAbsolute(cli) || canonicalPathOrAncestorOf(normalize(cli)) !== target)) {
+    throw new Error('--user-data-dir must match CS_USER_DATA_DIR in Harness strict isolation');
+  }
+  return { dir: target, source: 'env' };
+}
+
 export function resolveUserDataDir(): string {
   const fallback = defaultDataDir();
-  const forced = isolationOverride();
+  const strictFlag = harnessStrictIsolationEnv().trim().toLowerCase();
+  if (strictFlag && strictFlag !== '1' && strictFlag !== '0' && strictFlag !== 'false' && strictFlag !== 'off') {
+    throw new Error(`Unknown strict isolation flag value: ${strictFlag}`);
+  }
+  const strict = strictFlag === '1';
+  const forced = strict ? strictIsolationOverride(fallback) : isolationOverride();
   const pointer = forced ? undefined : readPointerDetailed();
   const override = forced?.dir ?? pointer?.dir;
   let effectiveSource: DataDirSource | 'env' | 'cli' = forced?.source ?? pointer?.source ?? 'default';
@@ -350,6 +394,7 @@ export function resolveUserDataDir(): string {
     mkdirSync(target, { recursive: true });
     app.setPath('userData', target);
   } catch (err) {
+    if (strict) throw err;
     requestedDir = target;
     fallbackError = err instanceof Error ? err.message : String(err);
     effectiveSource = 'default';

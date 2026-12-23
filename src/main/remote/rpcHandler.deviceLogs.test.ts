@@ -30,7 +30,25 @@ vi.mock('../log/logger', () => ({
     warn: (...args: unknown[]) => warnCalls.push(args),
     error: vi.fn(),
   },
-  writeMobileLogs: (entries: unknown[]) => mobileLogsWritten.push(entries),
+  logMainWithCounts: (...args: unknown[]) => {
+    warnCalls.push(args.slice(1));
+    return { accepted: 1, written: 1, filteredLevel: 0, filteredPerf: 0, filteredShape: 0, droppedOverLimit: 0, failedBuild: 0, failedWrite: 0, dataTruncated: 0 };
+  },
+  writeMobileLogs: (entries: Array<{ logId?: string }>) => {
+    mobileLogsWritten.push(entries);
+    return {
+      accepted: entries.length,
+      written: entries.length,
+      filteredLevel: 0,
+      filteredPerf: 0,
+      filteredShape: 0,
+      droppedOverLimit: 0,
+      failedBuild: 0,
+      failedWrite: 0,
+      dataTruncated: 0,
+      writtenLogIds: entries.map((entry) => entry.logId).filter((id): id is string => typeof id === 'string'),
+    };
+  },
   writeRendererLogs: vi.fn(),
 }));
 
@@ -70,17 +88,26 @@ describe('device.logs — 手机端日志回传', () => {
     expect(mobileLogsWritten[0]!.length).toBe(2);
   });
 
-  it('形状校验：坏帧被跳过而不是让整批失败', async () => {
+  it('logId ACK 只回实际写入的 ID 与分类计数', async () => {
+    const res = (await callLogs({
+      entries: [{ logId: 'mobile-log-1', ts: 1, level: 'warn', scope: 'mobile.conn', msg: 'reconnect' }],
+    })) as { logIds: string[]; counts: { accepted: number; written: number; failedWrite: number } };
+    expect(res.logIds).toEqual(['mobile-log-1']);
+    expect(res.counts).toMatchObject({ accepted: 1, written: 1, failedWrite: 0 });
+  });
+
+  it('形状校验：坏帧被跳过而不是让整批失败，预过滤 logId 回传 droppedLogIds', async () => {
     const res = (await callLogs({
       entries: [
         null,
-        { ts: 1, level: 'info', msg: '缺 scope' },
-        { ts: 1, level: 'nope', scope: 's', msg: '非法 level' },
-        { ts: 1, level: 'info', scope: 'mobile.ok', msg: '好帧' },
+        { ts: 1, level: 'info', msg: '缺 scope', logId: 'missing-scope' },
+        { ts: 1, level: 'nope', scope: 's', msg: '非法 level', logId: 'bad-level' },
+        { ts: 1, level: 'info', scope: 'mobile.ok', msg: '好帧', logId: 'good-id' },
       ],
-    })) as { n: number };
+    })) as { n: number; counts?: { droppedLogIds?: string[] } };
     expect(res.n).toBe(1);
     expect(mobileLogsWritten[0]!.length).toBe(1);
+    expect(res.counts?.droppedLogIds).toEqual(expect.arrayContaining(['missing-scope', 'bad-level']));
   });
 
   it('entries 非数组 / 缺省 → 不崩、n=0', async () => {

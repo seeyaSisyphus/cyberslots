@@ -24,8 +24,11 @@
  */
 
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { totalmem } from 'node:os';
+
+import { harnessEnabled, harnessProfileDirOf } from '../devHarness/isolationPolicy';
 
 import { log } from '../log/logger';
 
@@ -54,6 +57,7 @@ export interface MemoryCaps {
 export type IsolateLinuxChildResult =
   | { status: 'skipped'; reason: 'non-linux' | 'test-env' | 'invalid-pid' | 'systemd-unavailable' }
   | { status: 'isolated'; unitName: string; caps: MemoryCaps }
+  | { status: 'degraded'; unitName: string; caps: MemoryCaps; reason: 'slice-caps-failed' | 'systemd-unavailable' }
   | { status: 'failed'; unitName: string; reason: 'child-exited' | 'dbus-error' };
 
 export interface LinuxChildIsolationDeps {
@@ -67,6 +71,14 @@ export interface LinuxChildIsolationDeps {
 }
 
 export const ENGINE_SLICE_NAME = 'app-cyberslots-engines.slice';
+
+export function resolveEngineSliceName(env: NodeJS.ProcessEnv = process.env): string {
+  if (!harnessEnabled(env)) return ENGINE_SLICE_NAME;
+  const profile = harnessProfileDirOf(env);
+  const hash = createHash('sha1').update(profile || 'unconfigured').digest('hex').slice(0, 12);
+  return `app-cyberslots-dev-${hash}-${process.pid}.slice`;
+}
+
 const SYSTEMD_CALL_TIMEOUT_MS = 3_000;
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
@@ -186,10 +198,11 @@ export function buildStartTransientScopeArgs(
   pid: number,
   caps: MemoryCaps,
   tag: string,
+  sliceName = ENGINE_SLICE_NAME,
 ): string[] {
   const props: Array<[string, string, ...string[]]> = [
     ['PIDs', 'au', '1', String(pid)],
-    ['Slice', 's', ENGINE_SLICE_NAME],
+    ['Slice', 's', sliceName],
     ['OOMPolicy', 's', 'continue'],
     ['CollectMode', 's', 'inactive-or-failed'],
     ['MemoryAccounting', 'b', 'true'],
@@ -236,6 +249,7 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
   let systemdUnavailable = false;
   let unavailableLogged = false;
   let sliceCapsAppliedKey: string | undefined;
+  let sliceCapsFailedKey: string | undefined;
   let slicePending: Promise<boolean> | undefined;
 
   const deps: LinuxChildIsolationDeps = {
@@ -267,11 +281,14 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
     },
     ...overrides,
   };
+  const harness = harnessEnabled(deps.env);
+  const sliceName = resolveEngineSliceName(deps.env);
 
   async function ensureSliceCaps(caps: MemoryCaps): Promise<boolean> {
     if (caps.sliceMemoryMaxBytes === null) return true;
     const key = `${caps.sliceMemoryMaxBytes}:${caps.sliceMemorySwapMaxBytes ?? 'inf'}`;
     if (sliceCapsAppliedKey === key) return true;
+    if (sliceCapsFailedKey === key) return false;
     if (slicePending) return slicePending;
 
     const props = [`MemoryMax=${caps.sliceMemoryMaxBytes}`];
@@ -279,10 +296,11 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
       props.push(`MemorySwapMax=${caps.sliceMemorySwapMaxBytes}`);
     }
     const run = deps
-      .execCommand('systemctl', ['--user', 'set-property', '--runtime', ENGINE_SLICE_NAME, ...props], SYSTEMD_CALL_TIMEOUT_MS)
+      .execCommand('systemctl', ['--user', 'set-property', '--runtime', sliceName, ...props], SYSTEMD_CALL_TIMEOUT_MS)
       .then((res) => {
         if (res.ok) {
           sliceCapsAppliedKey = key;
+          sliceCapsFailedKey = undefined;
           return true;
         }
         if (isHardSystemdUnavailable(res.code, res.stderr)) {
@@ -294,6 +312,7 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
             });
           }
         }
+        sliceCapsFailedKey = key;
         return false;
       })
       .finally(() => {
@@ -318,14 +337,18 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
       return { status: 'skipped', reason: 'systemd-unavailable' };
     }
 
-    await ensureSliceCaps(caps);
+    const sliceReady = await ensureSliceCaps(caps);
+    if (!sliceReady && harness) {
+      log.warn('platform.isolation', 'harness cgroup slice setup degraded', { sliceName, pid });
+    }
     if (systemdUnavailable) {
+      if (harness) return { status: 'degraded', unitName: sliceName, caps, reason: 'systemd-unavailable' };
       return { status: 'skipped', reason: 'systemd-unavailable' };
     }
 
     const tag = sanitizeUnitTag(options.tag, options.kind);
     const unitName = buildChildScopeUnitName(options.kind, pid, deps.nextSeq(), tag);
-    const busctlArgs = buildStartTransientScopeArgs(unitName, pid, caps, tag);
+    const busctlArgs = buildStartTransientScopeArgs(unitName, pid, caps, tag, sliceName);
     const res = await deps.execCommand('busctl', busctlArgs, SYSTEMD_CALL_TIMEOUT_MS);
     if (res.ok) {
       log.debug('platform.isolation', 'child isolated into transient cgroup scope', {
@@ -335,6 +358,9 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
         memoryMaxMb: caps.memoryMaxBytes !== null ? Math.round(caps.memoryMaxBytes / MIB) : null,
         memorySwapMaxMb: caps.memorySwapMaxBytes !== null ? Math.round(caps.memorySwapMaxBytes / MIB) : null,
       });
+      if (!sliceReady && harness) {
+        return { status: 'degraded', unitName, caps, reason: 'slice-caps-failed' };
+      }
       return { status: 'isolated', unitName, caps };
     }
 

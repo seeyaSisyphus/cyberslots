@@ -195,7 +195,7 @@ export class PiProcessTransport implements PiChannel {
     });
     this.child = child;
     const childPid = child.pid;
-    if (childPid && process.platform === 'darwin') {
+    if (childPid) {
       registerDarwinManagedChild({
         pid: childPid,
         pathHint: managedChildPathHint(command, args, 'pi'),

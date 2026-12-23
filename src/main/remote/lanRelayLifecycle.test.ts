@@ -138,6 +138,25 @@ describe('LanRelayService 密钥生命周期', () => {
     svc.dispose();
   });
 
+  it('Harness 在无私有 IPv4 时只使用隔离 loopback 端点', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'defaultApp');
+    Object.defineProperty(process, 'defaultApp', { value: true, configurable: true, writable: true });
+    vi.stubEnv('CS_TEST_HARNESS', '1');
+    h.ips = [];
+    const svc = new LanRelayService({ settings: makeStore(), onStateChange: vi.fn() });
+    try {
+      svc.sync();
+      await flushAsync();
+      expect(svc.phoneUrls()).toEqual(['wss://127.0.0.1:9190']);
+      expect(svc.view()).toMatchObject({ running: true, url: 'wss://127.0.0.1:9190', pwaUrl: 'https://127.0.0.1:9190' });
+    } finally {
+      svc.dispose();
+      vi.unstubAllEnvs();
+      if (descriptor) Object.defineProperty(process, 'defaultApp', descriptor);
+      else Reflect.deleteProperty(process, 'defaultApp');
+    }
+  });
+
   it('虚拟网卡（docker0 / vEthernet WSL）降权排在物理局域网 IP 之后，并向 view 暴露 pwaUrl 与多端点清单', async () => {
     h.ifaces = {
       docker0: ['172.17.0.1'],

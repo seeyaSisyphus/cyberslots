@@ -138,6 +138,7 @@ export default defineConfig({
       // 无关，未登记时一次全量多出 22 个文件 / 48 个必然失败的假红（2026-11-10 实测：
       // 30 个失败文件里 22 个来自这里，把真失败淹没在校验输出里）。
       'opencode-antigravity-auth/**',
+      'test/e2e/**',
     ],
     // 关闭 console 拦截：日志由 worker 直接写 stdout，不再经 onUserConsoleLog RPC
     // 转发给主进程。主进程 logger 会镜像程序行为到 console，用例收尾时仍可能有

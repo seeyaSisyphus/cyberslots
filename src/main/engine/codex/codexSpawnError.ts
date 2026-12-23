@@ -27,7 +27,7 @@ export function spawnCodexProcess(
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     });
-    if (child.pid && process.platform === 'darwin') {
+    if (child.pid) {
       registerDarwinManagedChild({
         pid: child.pid,
         pathHint: managedChildPathHint(spec.command, spec.args, 'codex'),

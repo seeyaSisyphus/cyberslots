@@ -358,12 +358,13 @@ function splitChain(name, command) {
   return segments;
 }
 
-/** 执行 typecheck:web 的一段（只认 `tsc …` 与 `node <script> …`，不依赖 shell / PATH）。 */
+/** 执行 typecheck:web 的一段（只认 `tsc …`、`node <script> …` 与 `npm run <script>`，不依赖 shell / PATH）。 */
 function runChainSegment(segment) {
   const [head, ...args] = segment.split(/\s+/u);
   if (head === 'tsc') return run('typecheck:web › tsc', 'node_modules/typescript/bin/tsc', args);
   if (head === 'node' && args.length) return run(`typecheck:web › ${args[0]}`, args[0], args.slice(1));
-  throw new Error(`typecheck:web 段无法识别（只支持 tsc / node）：${segment}`);
+  if (head === 'npm' && args[0] === 'run' && args[1]) return runNpmScript(`typecheck:web › ${args[1]}`, args[1]);
+  throw new Error(`typecheck:web 段无法识别（只支持 tsc / node / npm run）：${segment}`);
 }
 
 /** 命令行摘要（日志用）：npm CLI 显示成 `npm run …`，其余 node 入口显示成 `node …`。 */
@@ -434,7 +435,7 @@ async function runTypecheckTiered(label, start) {
   throw new Error(`${label} failed (code=${result.code ?? 'null'}, signal=${result.signal ?? 'none'})`);
 }
 
-/** typecheck:web 的一段 + 分级：tsc 走分级；其余守卫（hooks-guard）原样阻断。 */
+/** typecheck:web 的一段 + 分级：tsc 走分级；其余守卫（hooks-guard / npm script）原样执行。 */
 async function runChainSegmentTiered(segment) {
   const [head, ...args] = segment.split(/\s+/u);
   if (head !== 'tsc') {
@@ -476,7 +477,9 @@ async function packDirTypecheck() {
           continue;
         }
         try {
-          await runChainSegment(segment);
+          if (await runChainSegmentTiered(segment)) {
+            advisoryFailures.push(`${script} › ${segment.split(/\s+/u)[0]}（仅测试文件类型错误）`);
+          }
         } catch {
           advisoryFailures.push(segment);
         }
@@ -842,6 +845,7 @@ async function main() {
     }
 
     await run('electron-vite build', ELECTRON_VITE_BIN, ['build']);
+    await run('Harness 生产残留扫描（out）', 'scripts/harness/artifact-guard.mjs', ['--out', join(ROOT, 'out')]);
     // Electron 42+ 取消了 electron 包的 postinstall（改为首次运行 bin 时惰性下载），
     // 故 `npm install` 后 dist/ 与 path.txt 都不存在：既让 electron-vite 报
     // "Electron uninstall"，也会让 electronDistArgs() 静默退回 115MB 镜像下载。
@@ -870,6 +874,15 @@ async function main() {
     }
     assertDarwinSourceNativePty(effectiveArchs);
     await run('electron-builder', ELECTRON_BUILDER_BIN, [...configArgs(), ...electronDistArgs(), ...builderArgs()]);
+    for (const arch of effectiveArchs) {
+      const appOutDir = appOutDirFrom(ROOT, { ...TARGET, arch });
+      const resourcesDir = join(appOutDir, TARGET.resourcesRelative ?? 'resources');
+      await run(`Harness 生产残留扫描（app.asar ${arch}）`, 'scripts/harness/artifact-guard.mjs', [
+        '--out', join(ROOT, 'out'),
+        '--asar', join(resourcesDir, 'app.asar'),
+        '--resources', resourcesDir,
+      ]);
+    }
     // electron-builder 已清空并重建 appOutDir：把 exe 旁数据目录权威指针补回来
     // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。仅 Windows 有这枚指针。
     restoreDataPathPointer();

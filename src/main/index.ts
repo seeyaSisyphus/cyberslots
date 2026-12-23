@@ -55,6 +55,8 @@ import { ensureContextMenuRegistration } from './platform/contextMenu';
 import {
   beginDarwinRegistryWatchdogShutdown,
   flushManagedChildRegistry,
+  getKnownManagedChildPids,
+  getKnownManagedChildren,
   initManagedChildrenRegistry,
   stopDarwinRegistryWatchdog,
   stopDarwinRegistryWatchdogAsync,
@@ -104,7 +106,7 @@ import { disposeAntigravityWarmupService, initAntigravityWarmupService } from '.
 import { getDeviceMonitor } from './system/deviceMonitor';
 import { createDiagnosisTrigger } from './system/diagnostics';
 import { createMemoryPressureRelief } from './system/memoryPressureRelief';
-import { MainPerfMonitor } from './system/perfMonitor';
+import { collectMainPerfSample, MainPerfMonitor } from './system/perfMonitor';
 import { disposeManagedRuntime } from './system/managedRuntime';
 import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
 import { redactErrorLine } from '@shared/errorDetail';
@@ -185,8 +187,24 @@ import { formatXAgentHostLabel } from '@shared/xagent';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
+import {
+  configureHarnessIsolation,
+  createScriptedHarnessAdapter,
+  harnessEnabled,
+  harnessOffline,
+  harnessProfileDirOf,
+  harnessSandboxDirOf,
+  harnessWithRemoteFlag,
+  startDevHarnessServer,
+  validateHarnessRuntimeLayout,
+  type DevHarnessServer,
+} from './devHarness';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
+const isHarness = harnessEnabled();
+const appWithPathOverride = app as typeof app & { setAppPath?: (path: string) => void };
+if (!app.isPackaged && process.env.CS_DEV_APP_ROOT) appWithPathOverride.setAppPath?.(process.env.CS_DEV_APP_ROOT);
+const PROCESS_STARTED_AT = Date.now();
 
 // dev 热重启时新旧实例短暂共用同一 userData，会争抢 GPUCache/Cache 目录
 // 导致“拒绝访问 0x5”刷屏（非致命，Chromium 退回内存缓存）。dev 不需
@@ -195,6 +213,7 @@ if (isDev) {
   app.commandLine.appendSwitch('disable-gpu-disk-cache');
   app.commandLine.appendSwitch('disable-http-cache');
 }
+if (isHarness) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
 // HTML 预览自定义协议必须在 app ready 前注册 scheme 权限（Electron 硬约束：
 // ready 后再调 registerSchemesAsPrivileged 无效）。协议本体在 ready 后安装。
@@ -204,7 +223,21 @@ applyDarwinStaticPathFallback();
 // 数据目录解析（自定义指针 → 默认）：dev 与打包版统一默认 %APPDATA%\CyberSlots。
 // 目标目录不存在会自动创建。必须在 app ready 之前设置（否则 userData
 // 已被锁定到默认 userData）。
-const resolvedUserDataDir = resolveUserDataDir();
+let resolvedUserDataDir: string;
+try {
+  resolvedUserDataDir = resolveUserDataDir();
+} catch (error) {
+  process.stderr.write(`[app.startup] strict data directory isolation failed: ${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(1);
+}
+if (isHarness) {
+  configureHarnessIsolation({
+    bootId: 'startup',
+    profileDir: harnessProfileDirOf(),
+    sandboxDir: harnessSandboxDirOf(),
+  });
+  validateHarnessRuntimeLayout();
+}
 initManagedChildrenRegistry(resolvedUserDataDir);
 // 持久化版本迁移：必须**先于**任何存储读取 —— 否则存储读到的是未迁移的旧结构，
 // 正是「旧数据被按新语义静默解读」这类无异常错误的成因（见 config/schemaVersion.ts）。
@@ -277,6 +310,7 @@ let osSessionEnding = false;
 let quitConfirmation: QuitConfirmation | undefined;
 let quitFlow: QuitFlow | undefined;
 let mainPerfMonitor: MainPerfMonitor | undefined;
+let devHarness: DevHarnessServer | undefined;
 let disposeMetadataInvalidators: Array<() => void> = [];
 let posixSignals: PosixTerminationSignalsHandle | undefined;
 let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
@@ -378,6 +412,7 @@ function createWindow(appSettings: AppSettings): void {
   };
   mainWindow.once('ready-to-show', () => revealMainWindow('ready-to-show'));
   mainWindow.webContents.once('did-finish-load', () => {
+    devHarness?.markStartup('didFinishLoadAt');
     setTimeout(() => revealMainWindow('did-finish-load-fallback'), 500);
   });
 
@@ -405,12 +440,14 @@ function createWindow(appSettings: AppSettings): void {
     attachZoomShortcuts(win, store);
   }
   log.info('app.window', 'main window created', { mode: appearance.mode, isDev, savedBounds });
+  devHarness?.markStartup('mainWindowCreatedAt');
 
   // 渲染进程崩溃/OOM 观测与有界自愈：防止窗口永久停在深色背景黑屏空壳且无任何日志。
   const winForHealth = mainWindow;
   let rendererRecoveryAttempts = 0;
   let lastRendererRecoveryAt = 0;
   winForHealth.webContents.on('render-process-gone', (_event, details) => {
+    devHarness?.record('renderer.gone', { reason: details.reason, exitCode: details.exitCode });
     log.error('app.window', 'main renderer process gone', {
       reason: details.reason,
       exitCode: details.exitCode,
@@ -537,6 +574,10 @@ function createWindow(appSettings: AppSettings): void {
 
   if (isDev) {
     const rendererUrl = new URL(process.env.ELECTRON_RENDERER_URL!);
+    if (isHarness) {
+      rendererUrl.searchParams.set('csHarness', '1');
+      rendererUrl.searchParams.set('csPerfLog', '1');
+    }
     if (!perfLoggingEnabled()) rendererUrl.searchParams.set('csPerfLog', 'off');
     void mainWindow.loadURL(rendererUrl.toString());
   } else {
@@ -547,6 +588,10 @@ function createWindow(appSettings: AppSettings): void {
 /** 系统托盘 / Dock 恢复主窗：若窗或应用处于隐藏态，一并拉回并聚焦。 */
 function showMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (isHarness) {
+    mainWindow.showInactive();
+    return;
+  }
   if (process.platform === 'darwin') app.show();
   if (!mainWindow.isVisible()) mainWindow.show();
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -878,7 +923,7 @@ if (process.platform === 'darwin') {
 
 // 启动时清一遍孤儿引擎进程（~0.5s）：dev 热重启强杀旧主进程、生产环境
 // 重启电脑（Fast Startup）都可能残留握着句柄的孤儿引擎，先清掉。
-const preSweep = sweepOrphanEngines();
+const preSweep = isHarness ? { ran: true, killed: 0 } : sweepOrphanEngines();
 if (preSweep.killed > 0) {
   log.info('app.startup', 'pre-sweep killed orphan engines', { count: preSweep.killed });
 } else if (!preSweep.ran) {
@@ -906,7 +951,7 @@ if (isDev) {
   if (!gotLock) {
     // 拿锁失败：可能是真实第二实例，也可能是残留锁/孤儿进程。
     // 清孤儿 + 删 lock 文件 + 重试一次。仍失败时的处置由纯函数判定（可单测）。
-    const swept = sweepOrphanEngines();
+    const swept = isHarness ? { ran: true, killed: 0 } : sweepOrphanEngines();
     cleanupStaleLockFiles();
     if (
       app.requestSingleInstanceLock(externalFolderLockPayload(SELF_SOURCE, SELF_LAUNCH_FOLDER))
@@ -990,6 +1035,7 @@ function startApp(): void {
   });
 
   void app.whenReady().then(async () => {
+    const appReadyAt = Date.now();
     initLogger();
     // Chromium 的 ShutdownDetector 会在 ready 期间以 C++ sigaction 覆盖早期注册的 SIGTERM/SIGINT；
     // 在此重绑以夺回控制权，保证外部终止信号能进入 JS 回调置位 osSessionEnding 绕过退出确认。
@@ -1032,7 +1078,7 @@ function startApp(): void {
     if (process.platform === 'win32') app.setAppUserModelId('com.cyberslots.desktop');
     // toast 点击激活靠开始菜单 AUMID 快捷方式路由回本应用；dev 模式历史上
     // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
-    void ensureToastShortcut();
+    if (!isHarness) void ensureToastShortcut();
     // 开机自启启动期自愈（唯一门面，由平台后端决定动作）：
     //  - Windows：AUMID 值名兜底 → 品牌值名迁移（已停用的不复活）；
     //  - Linux：AppImage 升级后文件名变化 / 被挪目录时把 Exec 重写为当前路径；
@@ -1066,7 +1112,7 @@ function startApp(): void {
     setMainLang(settings.get().language);
     // 右键菜单启动自愈：偏好开启但注册表键被清理软件误删/换机丢失（或路径漂移）时
     // 静默重注册对齐；查询失败/未开启不动注册表，失败只记日志不阻塞启动。
-    void ensureContextMenuRegistration(settings.get().contextMenuEnabled === true, settings.get().language);
+    if (!isHarness) void ensureContextMenuRegistration(settings.get().contextMenuEnabled === true, settings.get().language);
     initNotificationCenter(settings, () => mainWindow);
     // 落盘失败（典型 ENOSPC）一等告警出口：通知中心（2026-09-15 磁盘写满事故
     // 曾 45 分钟 304 次写入失败无人知晓，最终截断 settings.json）。
@@ -1100,15 +1146,15 @@ function startApp(): void {
     // helper 内部自带 4s 等待上限与日志：失败/超时都只 log、不抛错、不无限阻塞。
     await runStartupHostOrphanSweep({
       // 显式 KIMI_CODE_HOME 与默认目录都算：两个 home 都可能是上次运行的落点。
-      kimiHomes: [...new Set([kimiHomeDir(), join(homedir(), '.kimi-code')])],
+      kimiHomes: isHarness ? [kimiHomeDir()] : [...new Set([kimiHomeDir(), join(homedir(), '.kimi-code')])],
       // opencode 的 cwd 判据取数据目录真源（迁移过目录的存量属安全漏杀）。
       opencodeCwd: app.getPath('userData'),
     });
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
+    kapHost = new KapServerHost(isHarness ? { adoptExternal: false } : undefined);
     kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches());
     kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches());
-    kapHost = new KapServerHost();
     // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
     // host / catalog / plugin 必须共用 dshResolveInput（含 presetPatchDir），否则 keyOf 抖动会重启宿主。
     const currentDshInput = () => dshResolveInput(settings.get(), app.getPath('userData'));
@@ -1135,7 +1181,11 @@ function startApp(): void {
     terminalRead = new TerminalReadService(terminal);
     // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
-    sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
+    sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage, {
+      ...(isHarness && harnessOffline()
+        ? { adapterFactory: (_engine, _sessionId, ctx) => createScriptedHarnessAdapter(ctx) }
+        : {}),
+    });
     const sharedMcpHintStyle: Record<SharedMcpEngineId, McpHintNamingStyle> = {
       opencode: 'opencode_single_underscore',
       dsh: 'mcp_double_underscore',
@@ -1451,8 +1501,10 @@ function startApp(): void {
     browser = new BrowserService(settings, webBrowser);
     computer = new ComputerService(settings);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
-    pet = new PetWindow(() => mainWindow, settings, sessions);
-    pet.bindRaces(race, domainBus);
+    if (!isHarness) {
+      pet = new PetWindow(() => mainWindow, settings, sessions);
+      pet.bindRaces(race, domainBus);
+    }
     const skillService = getSharedSkillService(settings);
     // browser/computer use 工具服务接线：引擎 MCP 注册面 + 审批应答路由（requestId
     // 前缀 `browser:`/`computer:` 拦截出引擎通道）+ 审批卡外发知悉的会话信息解析。
@@ -1572,7 +1624,7 @@ function startApp(): void {
     computer.setLockResolver(() => screenLocked);
     // 预热 MCP loopback 出口（flag 开时）：不拉 Chrome，只保证引擎 tools/call
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
-    void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
+    if (!isHarness) void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteSafely
     // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
@@ -1602,6 +1654,35 @@ function startApp(): void {
     });
     mainPerfMonitor.start();
     memoryPressureRelief.startFallbackIfPerfLogOff();
+    const harnessProfileDir = harnessProfileDirOf();
+    const harnessCdpPort = Number(process.env.CS_DEV_CDP_PORT);
+    try {
+      devHarness = await startDevHarnessServer({
+        bootId: BOOT_ID,
+        processStartedAt: PROCESS_STARTED_AT,
+        appReadyAt,
+        packaged: app.isPackaged,
+        profileDir: harnessProfileDir,
+        sandboxDir: harnessSandboxDirOf(),
+        userDataDir: app.getPath('userData'),
+        cdpPort: Number.isSafeInteger(harnessCdpPort) && harnessCdpPort >= 1024 && harnessCdpPort <= 65535 ? harnessCdpPort : null,
+        sessions,
+        domainBus,
+        mainWindow: () => mainWindow,
+        mainPerfMonitor,
+        collectMainPerfSample: () => collectMainPerfSample(),
+        compatAuditSnapshot: () => compatAudit.snapshot(),
+        managedChildPids: getKnownManagedChildPids,
+        managedChildren: getKnownManagedChildren,
+        requestQuit: () => {
+          osSessionEnding = true;
+          app.quit();
+        },
+      });
+    } catch (error) {
+      log.error('app.startup', 'dev harness startup failed; refusing to continue', undefined, error);
+      process.exit(1);
+    }
     // 组合根装配 Display-Only 引导展示存储与元数据探针限流器（健康快照回调注入，零 electron 静态依赖）。
     const bootstrapDisplayStore = initBootstrapDisplayStore(app.getPath('userData'));
     void bootstrapDisplayStore.load().catch(() => undefined);
@@ -1909,8 +1990,10 @@ function startApp(): void {
       // 半注册残留只留痕不重试（重复 ipcMain.handle 会抛）；桌面启动链继续。
       log.error('remote.init', 'registerRemoteIpc failed; remote IPC may be partially registered', undefined, err);
     }
-    cron.start();
-    antigravityWarmup.start();
+    if (!isHarness) {
+      cron.start();
+      antigravityWarmup.start();
+    }
     // 非工作日日历（法定节假日 + 调休补班）— 计费口径的输入，必须在任何
     // 费用估算之前注入：先同步读缓存（零网络），网络刷新在下面 20s 批次里。
     setHolidayCalendar(loadHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json')));
@@ -1956,6 +2039,7 @@ function startApp(): void {
     });
 
     createWindow(settings.get());
+    devHarness?.markStartup('mainWindowCreatedAt');
     const focusQuitApp = (): void => {
       if (process.platform === 'darwin') app.focus({ steal: true });
       else if (process.platform === 'win32') app.focus();
@@ -1994,13 +2078,14 @@ function startApp(): void {
         : {}),
       onError: (phase, error) => log.warn('app.shutdown', `quit ${phase} failed`, undefined, error),
     });
-    ensureTray();
+    if (!isHarness) ensureTray();
     applyAppMenu(settings.get().language);
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
     // 远端 send 的 user.echo 不会落在加载窗口。
     mainWindow?.webContents.once('did-finish-load', () => {
+      devHarness?.markStartup('didFinishLoadAt');
       try {
-        remote?.start();
+        if (!isHarness || harnessWithRemoteFlag()) remote?.start();
       } catch (err) {
         // 远程启动失败不阻断渲染层加载与后续窗口逻辑（监听器本身已在加载后触发）。
         log.error('remote.init', 'remote start failed', undefined, err);
@@ -2009,6 +2094,7 @@ function startApp(): void {
     // shadow-git 启动维护（延迟 20s 避开启动竞争）：只清陈旧 tmp 垃圾，
     // 不删整个仓库；到期（>7 天）安全 gc，失败只留痕不阻断。
     setTimeout(() => {
+      if (isHarness) return;
       void sessions
         ?.shadowMaintenance('startup')
         .then((r) => {
@@ -2074,7 +2160,7 @@ function startApp(): void {
           if (count > 0) log.info('app.shutdown', 'interrupted sessions marked', { count });
         })
         .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
-      remote?.dispose();
+      const remoteDispose = remote?.disposeAsync() ?? Promise.resolve();
       remoteRacePushCoalescer?.dispose();
       race?.dispose();
       cron?.stop();
@@ -2097,6 +2183,8 @@ function startApp(): void {
       const sessionLinkStop = sessionLink?.stop();
       const gatewayStop = builtinMcpGateway?.close();
       webBrowser?.dispose();
+      const harnessStop = devHarness?.close();
+      devHarness = undefined;
       mainPerfMonitor?.stop();
       mainPerfMonitor = undefined;
       for (const dispose of disposeMetadataInvalidators) dispose();
@@ -2104,29 +2192,49 @@ function startApp(): void {
       setCliVersionProbeScheduler(null);
       getDeviceMonitor().dispose();
       disposeManagedRuntime();
+      const settleBatch = async (values: unknown[]): Promise<void> => {
+        const results = await Promise.allSettled(values);
+        if (!isHarness) return;
+        const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
+        if (errors.length > 0) throw new AggregateError(errors, 'Harness cleanup failed');
+      };
       return {
         detached: () =>
           Promise.allSettled([markInterrupted, sessions!.disposeAll()]).then(() =>
             Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]),
           ),
-        awaited: () => {
+        awaited: async () => {
           terminalRead?.dispose();
-          return Promise.allSettled([
-            markInterrupted,
-            agentsStop,
-            xagentDispose,
-            sessionsProviderStop,
-            terminalProviderStop,
-            sessionLinkStop,
-            gatewayStop,
-            sessions!.disposeAll(),
-            browser?.stop(),
-            computer?.stop(),
-          ]).then(() => Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]));
+          const failures: unknown[] = [];
+          for (const batch of [
+            [
+              markInterrupted,
+              remoteDispose,
+              agentsStop,
+              xagentDispose,
+              sessionsProviderStop,
+              terminalProviderStop,
+              sessionLinkStop,
+              gatewayStop,
+              harnessStop,
+              sessions!.disposeAll(),
+              browser?.stop(),
+              computer?.stop(),
+            ],
+            [flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()],
+          ]) {
+            try {
+              await settleBatch(batch);
+            } catch (error) {
+              failures.push(error);
+            }
+          }
+          if (failures.length > 0) throw new AggregateError(failures, 'Harness cleanup failed');
         },
       };
     },
     isDev: () => isDev,
+    cleanupTimeoutMs: isHarness ? 30_000 : undefined,
     osSessionEnding: () => osSessionEnding,
     requestQuit: () => app.quit(),
     restoreWindow: () => {

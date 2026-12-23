@@ -4,7 +4,7 @@
 import { type SessionUsageCost, type UsageStatsQuery, type UsageStatsResult, type TurnUsageCostRequest, coerceEngineId } from '@shared/types';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, RemoteVisibilityResult, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult, RemoteToolActivitySnapshot } from '@shared/remote';
-import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
+import { log, logMainWithCounts, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
 import { L } from '../i18n';
 import { RemoteError } from './deviceRegistry';
 import { issueTencentAsrSignedUrl, issueVertexLiveToken } from '../stt/credentials';
@@ -217,19 +217,39 @@ export function deviceSetVisibility(
  *
  *  契约与 device.report 一致：只落日志、不回存、不参与任何业务判定。
  *  设备/连接信息由桌面侧权威覆盖（手机自报不可信）。 */
-export function deviceLogs(host: RpcDeviceHost, params: Record<string, unknown>, ctx: RpcCtx): { ok: true; n: number; accepted: string[] } {
+export function deviceLogs(host: RpcDeviceHost, params: Record<string, unknown>, ctx: RpcCtx): {
+  ok: true;
+  n: number;
+  accepted: string[];
+  logIds: string[];
+  counts?: ReturnType<typeof writeMobileLogs>;
+} {
   // 运行期日志：形状校验后复用桌面落盘通道（自带脱敏与截断）。
   // **先过滤坏帧再截断** —— 反过来的话坏帧会占掉配额、把后面的好帧挤掉
   //（实测：12 条里 1 条坏帧时，先截后滤只得 7 条有效）。
   const rawEntries = Array.isArray(params.entries) ? params.entries : [];
   const entries: RendererLogEntry[] = [];
+  const droppedLogIds: string[] = [];
+  const dropEntry = (o: Record<string, unknown>): void => {
+    if (typeof o.logId === 'string' && o.logId) droppedLogIds.push(o.logId);
+  };
   for (const r of rawEntries) {
-    if (entries.length >= MAX_DEVICE_LOG_ENTRIES) break;
+    if (entries.length >= MAX_DEVICE_LOG_ENTRIES) {
+      if (r && typeof r === 'object') dropEntry(r as Record<string, unknown>);
+      continue;
+    }
     const o = (r ?? {}) as Record<string, unknown>;
-    if (typeof o.msg !== 'string' || typeof o.scope !== 'string') continue;
+    if (typeof o.msg !== 'string' || typeof o.scope !== 'string') {
+      if (r && typeof r === 'object') dropEntry(o);
+      continue;
+    }
     const level = o.level;
-    if (level !== 'debug' && level !== 'info' && level !== 'warn' && level !== 'error') continue;
+    if (level !== 'debug' && level !== 'info' && level !== 'warn' && level !== 'error') {
+      if (r && typeof r === 'object') dropEntry(o);
+      continue;
+    }
     entries.push({
+      ...(typeof o.logId === 'string' && o.logId ? { logId: o.logId.slice(0, 80) } : {}),
       ts: typeof o.ts === 'number' && Number.isFinite(o.ts) ? o.ts : Date.now(),
       level,
       scope: o.scope.slice(0, 64),
@@ -238,7 +258,21 @@ export function deviceLogs(host: RpcDeviceHost, params: Record<string, unknown>,
       ...(o.err && typeof o.err === 'object' ? { err: o.err as RendererLogEntry['err'] } : {}),
     });
   }
-  if (entries.length > 0) writeMobileLogs(entries);
+  let writeCounts = entries.length > 0 ? writeMobileLogs(entries) : undefined;
+  if (droppedLogIds.length > 0) {
+    writeCounts ??= {
+      accepted: 0,
+      written: 0,
+      filteredLevel: 0,
+      filteredPerf: 0,
+      filteredShape: 0,
+      droppedOverLimit: 0,
+      failedBuild: 0,
+      failedWrite: 0,
+      dataTruncated: 0,
+    };
+    writeCounts.droppedLogIds = [...(writeCounts.droppedLogIds ?? []), ...droppedLogIds];
+  }
 
   // 启动面包屑：逐条落成独立日志行（便于按 outcome 聚合统计闪退率）。
   // 同 entries：先过滤无结论的坏帧，再受上限约束。
@@ -253,10 +287,9 @@ export function deviceLogs(host: RpcDeviceHost, params: Record<string, unknown>,
     if (!outcome) continue;
     boots += 1;
     const bootId = typeof o.bootId === 'string' ? o.bootId.slice(0, 64) : '';
-    if (bootId) acceptedBootIds.push(bootId);
     const lastMarkAt = typeof o.lastMarkAt === 'number' && Number.isFinite(o.lastMarkAt) ? o.lastMarkAt : null;
     // 用 warn 级：闪退是需要主动关注的事件，不该淹没在 info 里。
-    log.warn(SCOPE, 'mobile boot verdict', {
+    const bootWrite = logMainWithCounts('warn', SCOPE, 'mobile boot verdict', {
       conn: ctx.connId,
       deviceId: ctx.deviceId,
       deviceName: ctx.deviceName,
@@ -301,6 +334,7 @@ export function deviceLogs(host: RpcDeviceHost, params: Record<string, unknown>,
           })
         : [],
     });
+    if (bootId && bootWrite.written > 0) acceptedBootIds.push(bootId);
   }
 
   // SW 侧导航取证：每条记「导航时还有几个同源 window client 存活」，
@@ -367,7 +401,13 @@ export function deviceLogs(host: RpcDeviceHost, params: Record<string, unknown>,
   // 回传**实际接收**的 bootId 列表（审核 M5）：手机端只能按它 ack ——
   // 若只回 `{ok:true}`，手机端会以为整批都被接受并清库，而坏帧/超限被丢弃的
   // 那几条就永久丢失了（「发了但没到」不得被当成已送达）。
-  return { ok: true, n: entries.length, accepted: acceptedBootIds };
+  return {
+    ok: true,
+    n: entries.length,
+    accepted: acceptedBootIds,
+    logIds: writeCounts?.writtenLogIds ?? [],
+    ...(writeCounts ? { counts: writeCounts } : {}),
+  };
 }
 
 /** stt.getTencentSignedUrl — 桌面只签名（HMAC-SHA1 纯计算，不访问网络）；

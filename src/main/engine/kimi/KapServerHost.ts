@@ -639,8 +639,8 @@ export class KapServerHost {
     this.external = false;
     this.externalPid = undefined;
     this.stderrTail.length = 0;
-    if (child.pid && process.platform === 'darwin') {
-      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+    if (child.pid) {
+      if (process.platform === 'darwin' && !getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
       registerDarwinManagedChild({
         pid: child.pid,
         pathHint: managedChildPathHint(spec.command, spec.args, 'kimi'),

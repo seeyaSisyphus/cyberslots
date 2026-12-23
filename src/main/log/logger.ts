@@ -23,15 +23,63 @@ import { app } from 'electron';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { redactErrorRaw } from '@shared/errorDetail';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
+import { cutText } from '@shared/text';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface LogWriteCounts {
+  accepted: number;
+  written: number;
+  filteredLevel: number;
+  filteredPerf: number;
+  filteredShape: number;
+  droppedOverLimit: number;
+  failedBuild: number;
+  failedWrite: number;
+  dataTruncated: number;
+  writtenLogIds?: string[];
+  droppedLogIds?: string[];
+  failedLogIds?: string[];
+}
+
+export interface LogWriteAck {
+  token: string;
+  stream: LogStream;
+  counts: LogWriteCounts;
+}
+
+const emptyWriteCounts = (): LogWriteCounts => ({
+  accepted: 0,
+  written: 0,
+  filteredLevel: 0,
+  filteredPerf: 0,
+  filteredShape: 0,
+  droppedOverLimit: 0,
+  failedBuild: 0,
+  failedWrite: 0,
+  dataTruncated: 0,
+});
+
+const ackListeners = new Set<(ack: LogWriteAck) => void>();
+let activeRunContext: { runId: string; generation: number } | undefined;
+
+export function subscribeLogWriteAck(listener: (ack: LogWriteAck) => void): () => void {
+  ackListeners.add(listener);
+  return () => ackListeners.delete(listener);
+}
+
+export function setLogRunContext(context?: { runId: string; generation: number }): void {
+  activeRunContext = context;
+}
 
 /** 结构化上下文（必须可 JSON 序列化；只放摘要，不放正文/payload）。 */
 export type LogData = Record<string, unknown>;
 
 /** 渲染进程经 IPC 转发的单条日志（ts 由渲染侧打，保证时序真实）。 */
 export interface RendererLogEntry {
+  logId?: string;
   ts: number;
   level: LogLevel;
   scope: string;
@@ -49,10 +97,18 @@ let retentionDays = 14;
 const DATA_MAX_CHARS = 4096;
 const LEVEL_ORDER: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 
-/** 文件落盘级别（debug 默认只进 console；CS_LOG_LEVEL=debug 全开）。 */
-const FILE_LEVEL: LogLevel = process.env.CS_LOG_LEVEL === 'debug' ? 'debug' : 'info';
+/** 文件落盘级别（debug 默认只进 console；CS_LOG_LEVEL 可显式设为 debug/info/warn/error）。 */
+const FILE_LEVEL: LogLevel = (() => {
+  const raw = process.env.CS_LOG_LEVEL?.trim().toLowerCase();
+  return raw === 'debug' || raw === 'warn' || raw === 'error' ? raw : 'info';
+})();
 
-const SENSITIVE_KEY = /key|token|secret|password|authorization|credential/i;
+const SENSITIVE_KEY = /key|token|secret|password|authorization|credential|cookie|jwt|passwd/i;
+const SENSITIVE_SHORT_KEY = /(?:^|[_-])(?:pwd|pin)(?:$|[_-])/i;
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY.test(key) || SENSITIVE_SHORT_KEY.test(key);
+}
 const REDACTED = '<redacted>';
 
 let dirReady = false;
@@ -147,62 +203,117 @@ function tsString(d: Date): string {
 }
 
 /** 递归脱敏：敏感字段名整体打码；字符串值保留（调用侧自律不放正文）。 */
-function sanitize(value: unknown, depth = 0): unknown {
+function sanitize(value: unknown, depth = 0, stringMax = 500, arrayMax = 50): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return value.length > 500 ? value.slice(0, 500) + '…' : value;
+  if (typeof value === 'string') {
+    const safe = redactLogText(value);
+    return safe.length > stringMax ? `${cutText(safe, Math.max(0, stringMax - 1))}…` : safe;
+  }
   if (typeof value !== 'object') return value;
   if (depth > 4) return '<deep>';
-  if (Array.isArray(value)) return value.slice(0, 50).map((v) => sanitize(v, depth + 1));
+  if (Array.isArray(value)) return value.slice(0, arrayMax).map((v) => sanitize(v, depth + 1, stringMax, arrayMax));
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = SENSITIVE_KEY.test(k) ? REDACTED : sanitize(v, depth + 1);
+    out[k] = isSensitiveKey(k) ? REDACTED : sanitize(v, depth + 1, stringMax, arrayMax);
   }
   return out;
+}
+
+function redactLogText(text: string): string {
+  return redactErrorRaw(text);
 }
 
 function serializeErr(err: unknown): { name?: string; message: string; stack?: string; code?: string } {
   if (err instanceof Error) {
     const code = (err as NodeJS.ErrnoException).code;
-    return { name: err.name, message: err.message, stack: err.stack, ...(code ? { code } : {}) };
+    return {
+      name: err.name,
+      message: redactLogText(err.message),
+      ...(err.stack ? { stack: redactLogText(err.stack) } : {}),
+      ...(code ? { code } : {}),
+    };
   }
-  return { message: typeof err === 'string' ? err : JSON.stringify(err) };
+  return { message: redactLogText(typeof err === 'string' ? err : JSON.stringify(err)) };
 }
 
-function writeLine(file: string, line: string): void {
+function writeLine(file: string, line: string): boolean {
   try {
     if (!dirReady) {
       mkdirSync(logDir(), { recursive: true });
       dirReady = true;
     }
     appendFileSync(file, line + '\n', 'utf8');
+    return true;
   } catch (err) {
     // 日志写失败绝不外抛（避免反过来弄崩业务链路），console 只报一次。
     if (!writeFailureReported) {
       writeFailureReported = true;
       safeConsole('error', '[log] write failed (further failures muted):', err);
     }
+    return false;
   }
 }
 
 function mirror(level: LogLevel, scope: string, msg: string, data?: LogData, err?: unknown): void {
-  const text = `[${scope}] ${msg}`;
+  const text = `[${scope}] ${redactLogText(msg)}`;
   const extra: unknown[] = [];
-  if (data !== undefined) extra.push(data);
-  if (err !== undefined) extra.push(err);
+  if (data !== undefined) extra.push(sanitize(data));
+  if (err !== undefined) extra.push(serializeErr(err));
   if (level === 'error') safeConsole('error', text, ...extra);
   else if (level === 'warn') safeConsole('warn', text, ...extra);
   else safeConsole('log', text, ...extra);
 }
 
-function buildLine(ts: Date, level: LogLevel, scope: string, msg: string, data?: LogData, err?: unknown): string {
-  const line: Record<string, unknown> = { ts: tsString(ts), level, scope, msg };
+function fitData(data: LogData): { value: unknown; truncated: boolean; chars: number } {
+  const variants: Array<[number, number]> = [
+    [500, 50],
+    [256, 20],
+    [128, 10],
+    [64, 5],
+    [32, 2],
+    [16, 1],
+  ];
+  const reference = JSON.stringify(sanitize(data, 0, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER));
+  let first = '';
+  for (const [stringMax, arrayMax] of variants) {
+    const value = sanitize(data, 0, stringMax, arrayMax);
+    const json = JSON.stringify(value);
+    if (first === '') first = json;
+    if (json.length <= DATA_MAX_CHARS) return { value, truncated: json !== reference, chars: json.length };
+  }
+  const value = {
+    keys: Object.keys(data).slice(0, 32),
+    keyCount: Object.keys(data).length,
+    summary: `${cutText(first, 1024)}…`,
+  };
+  return { value, truncated: true, chars: JSON.stringify(value).length };
+}
+
+function buildLine(
+  ts: Date,
+  level: LogLevel,
+  scope: string,
+  msg: string,
+  data?: LogData,
+  err?: unknown,
+): { line: string; dataTruncated: boolean } {
+  const line: Record<string, unknown> = { ts: tsString(ts), level, scope, msg: redactLogText(msg) };
+  if (activeRunContext) {
+    line.runId = activeRunContext.runId;
+    line.runGeneration = activeRunContext.generation;
+  }
+  let dataTruncated = false;
   if (data !== undefined) {
-    let json = JSON.stringify(sanitize(data));
-    if (json && json.length > DATA_MAX_CHARS) json = json.slice(0, DATA_MAX_CHARS) + '…';
-    line.data = JSON.parse(json) as unknown;
+    const fitted = fitData(data);
+    line.data = fitted.value;
+    dataTruncated = fitted.truncated;
+    if (fitted.truncated) {
+      line.dataTruncated = true;
+      line.dataTruncatedChars = fitted.chars;
+    }
   }
   if (err !== undefined) line.err = serializeErr(err);
-  return JSON.stringify(line);
+  return { line: JSON.stringify(line), dataTruncated };
 }
 
 function record(
@@ -213,61 +324,145 @@ function record(
   msg: string,
   data?: LogData,
   err?: unknown,
-): void {
+): LogWriteCounts {
+  const counts = emptyWriteCounts();
+  counts.accepted = 1;
   if (stream === 'main') mirror(level, scope, msg, data, err);
-  if (scope.startsWith('perf.') && !perfLoggingEnabled()) return;
-  if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) return;
-  // logDir() 在 app ready 前/非 electron 环境（单测）会抛 —— 「自身故障绝不
-  // 外抛」覆盖路径求值本身，不只 writeLine 内部。
-  try {
-    writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), buildLine(ts, level, scope, msg, data, err));
-  } catch (err) {
-    if (!writeFailureReported) {
-      writeFailureReported = true;
-      safeConsole('error', '[log] write failed (further failures muted):', err);
-    }
+  if (scope.startsWith('perf.') && !perfLoggingEnabled()) {
+    counts.filteredPerf = 1;
+    return counts;
   }
+  if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) {
+    counts.filteredLevel = 1;
+    return counts;
+  }
+  let built: ReturnType<typeof buildLine>;
+  try {
+    built = buildLine(ts, level, scope, msg, data, err);
+    counts.dataTruncated = built.dataTruncated ? 1 : 0;
+  } catch {
+    counts.failedBuild = 1;
+    return counts;
+  }
+  try {
+    if (writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), built.line)) counts.written = 1;
+    else counts.failedWrite = 1;
+  } catch {
+    counts.failedWrite = 1;
+  }
+  return counts;
 }
 
 /** 主进程日志入口。scope 建议分层：app.startup / session / engine.codex /
  *  race / cron / fs / settings / ipc / host.opencode … */
 export const log = {
-  debug: (scope: string, msg: string, data?: LogData): void => record('main', new Date(), 'debug', scope, msg, data),
-  info: (scope: string, msg: string, data?: LogData): void => record('main', new Date(), 'info', scope, msg, data),
-  warn: (scope: string, msg: string, data?: LogData, err?: unknown): void =>
-    record('main', new Date(), 'warn', scope, msg, data, err),
-  error: (scope: string, msg: string, data?: LogData, err?: unknown): void =>
-    record('main', new Date(), 'error', scope, msg, data, err),
+  debug: (scope: string, msg: string, data?: LogData): void => {
+    record('main', new Date(), 'debug', scope, msg, data);
+  },
+  info: (scope: string, msg: string, data?: LogData): void => {
+    record('main', new Date(), 'info', scope, msg, data);
+  },
+  warn: (scope: string, msg: string, data?: LogData, err?: unknown): void => {
+    record('main', new Date(), 'warn', scope, msg, data, err);
+  },
+  error: (scope: string, msg: string, data?: LogData, err?: unknown): void => {
+    record('main', new Date(), 'error', scope, msg, data, err);
+  },
 };
+
+export function logMainWithCounts(level: LogLevel, scope: string, msg: string, data?: LogData, err?: unknown): LogWriteCounts {
+  return record('main', new Date(), level, scope, msg, data, err);
+}
 
 /** 远端批量日志落盘的共享实现（渲染层 IPC / 手机端 RPC 同一套校验与落盘）。
  *  信任边界内的最基本字段校验：非对象 / 缺 scope·msg 一律跳过，不让坏帧炸链路。 */
-function writeEntries(stream: LogStream, entries: RendererLogEntry[]): void {
-  if (!Array.isArray(entries)) return;
-  for (const e of entries.slice(0, 200)) {
-    if (!e || typeof e.msg !== 'string' || typeof e.scope !== 'string') continue;
-    if (e.scope.startsWith('perf.') && !perfLoggingEnabled()) continue;
-    const level: LogLevel = e.level in LEVEL_ORDER ? e.level : 'info';
-    if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) continue;
-    const ts = typeof e.ts === 'number' ? new Date(e.ts) : new Date();
+function writeEntries(stream: LogStream, entries: RendererLogEntry[]): LogWriteCounts {
+  const counts = emptyWriteCounts();
+  if (!Array.isArray(entries)) {
+    counts.filteredShape = 1;
+    return counts;
+  }
+  const ackEntries: RendererLogEntry[] = [];
+  let businessIndex = 0;
+  for (const e of entries) {
+    if (stream === 'renderer' && e?.scope === 'harness.ack' && typeof e.data?.token === 'string' && e.data.token) {
+      ackEntries.push(e);
+      continue;
+    }
+    if (businessIndex >= 200) {
+      counts.droppedOverLimit += 1;
+      if (e?.logId) (counts.droppedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    businessIndex += 1;
+    if (!e || typeof e.msg !== 'string' || typeof e.scope !== 'string') {
+      counts.filteredShape += 1;
+      if (e?.logId) (counts.droppedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    counts.accepted += 1;
+    if (e.scope.startsWith('perf.') && !perfLoggingEnabled()) {
+      counts.filteredPerf += 1;
+      if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    if (typeof e.level !== 'string' || !Object.prototype.hasOwnProperty.call(LEVEL_ORDER, e.level)) {
+      counts.filteredShape += 1;
+      if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    const level: LogLevel = e.level;
+    if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) {
+      counts.filteredLevel += 1;
+      if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    const ts = typeof e.ts === 'number' && Number.isFinite(e.ts) ? new Date(e.ts) : new Date();
+    let built: ReturnType<typeof buildLine>;
     try {
-      writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), buildLine(ts, level, e.scope, e.msg, e.data, e.err));
+      built = buildLine(ts, level, e.scope, e.msg, e.data, e.err);
     } catch {
-      /* 同 record：路径求值失败不外抛 */
+      counts.failedBuild += 1;
+      if (e.logId) (counts.droppedLogIds ??= []).push(e.logId);
+      continue;
+    }
+    if (built.dataTruncated) counts.dataTruncated += 1;
+    try {
+      if (writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), built.line)) {
+        counts.written += 1;
+        if (e.logId) (counts.writtenLogIds ??= []).push(e.logId);
+      } else {
+        counts.failedWrite += 1;
+        if (e.logId) (counts.failedLogIds ??= []).push(e.logId);
+      }
+    } catch {
+      counts.failedWrite += 1;
+      if (e.logId) (counts.failedLogIds ??= []).push(e.logId);
     }
   }
+  for (const e of ackEntries) {
+    const ack: LogWriteAck = { token: e.data!.token as string, stream, counts: { ...counts } };
+    for (const listener of [...ackListeners]) {
+      try {
+        listener(ack);
+      } catch {
+        /* ACK 消费者不得反向影响日志链路 */
+      }
+    }
+  }
+  return counts;
 }
 
 /** 渲染进程批量日志落盘（IPC 转发入口）。 */
-export function writeRendererLogs(entries: RendererLogEntry[]): void {
-  writeEntries('renderer', entries);
+export function writeRendererLogs(entries: RendererLogEntry[]): LogWriteCounts {
+  return writeEntries('renderer', entries);
 }
 
 /** 手机端批量日志落盘（RPC `device.logs` 转发入口）。
  *  手机端 PWA 的现场只有它自己知道（启动闪退、白屏、未捕获异常），而它的实时上报
  *  受限于「必须先 auth 成功」—— 故手机端日志落独立分片，便于与桌面侧对照排查。 */
-export function writeMobileLogs(entries: RendererLogEntry[]): void {
-  writeEntries('mobile', entries);
+export function writeMobileLogs(entries: RendererLogEntry[]): LogWriteCounts {
+  return writeEntries('mobile', entries);
 }
 
 /** 注入日志保留天数（1–365 取整钳制）；来自 settings.logRetentionDays。 */

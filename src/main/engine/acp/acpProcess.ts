@@ -71,7 +71,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  if (child.pid && process.platform === 'darwin') {
+  if (child.pid) {
     registerDarwinManagedChild({
       pid: child.pid,
       pathHint: managedChildPathHint(options.command, options.args, 'acp'),

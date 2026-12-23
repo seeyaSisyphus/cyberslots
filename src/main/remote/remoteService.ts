@@ -93,6 +93,7 @@ import { xagentRuntimeFields, type XAgentRemotePort } from './xagentRpc';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 
 export { projectRemoteBackgroundTasks };
+import { harnessRemoteAllowed } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
@@ -474,7 +475,12 @@ export class RemoteService {
     this.syncLegs();
   }
 
+  private harnessRemoteBlocked(): boolean {
+    return !harnessRemoteAllowed();
+  }
+
   private enabled(): boolean {
+    if (this.harnessRemoteBlocked()) return false;
     const r = this.deps.settings.get().remote;
     return !this.disposed && !!r?.enabled && !!r.hostSecretEncrypted && isSecretStorageAvailable();
   }
@@ -614,11 +620,13 @@ export class RemoteService {
       this.primeActiveVisibleSessions();
       this.scheduleListChanged();
     }
-    for (const provider of this.orderedProviders()) {
-      try {
-        provider.sync(opts?.forceProviderId === provider.id ? { force: true } : undefined);
-      } catch (err) {
-        this.reportProviderError(provider, err);
+    if (!this.harnessRemoteBlocked()) {
+      for (const provider of this.orderedProviders()) {
+        try {
+          provider.sync(opts?.forceProviderId === provider.id ? { force: true } : undefined);
+        } catch (err) {
+          this.reportProviderError(provider, err);
+        }
       }
     }
     this.syncLegs();
@@ -633,7 +641,7 @@ export class RemoteService {
     this.providers.set(provider.id, provider);
     if (previous) {
       try {
-        previous.dispose();
+        void Promise.resolve(previous.dispose()).catch((err) => this.reportProviderError(previous, err));
       } catch (err) {
         this.reportProviderError(previous, err);
       }
@@ -649,6 +657,10 @@ export class RemoteService {
   }
 
   dispose(): void {
+    void this.disposeAsync();
+  }
+
+  async disposeAsync(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.hub.dispose();
@@ -665,13 +677,14 @@ export class RemoteService {
     this.offDeviceMetrics?.();
     this.offDeviceMetrics = undefined;
     this.attachedTerminals.clear();
-    for (const provider of this.orderedProviders()) {
+    const providerDisposals = this.orderedProviders().map(async (provider) => {
       try {
-        provider.dispose();
+        if (typeof provider.disposeAsync === 'function') await provider.disposeAsync();
+        else await provider.dispose();
       } catch (err) {
         this.reportProviderError(provider, err);
       }
-    }
+    });
     for (const leg of this.legs.values()) leg.dispose();
     this.legs.clear();
     powerMonitor.off('resume', this.onPowerWake);
@@ -691,6 +704,7 @@ export class RemoteService {
     this.turnEndedTimers.clear();
     this.eventQueue = [];
     log.info(SCOPE, 'disposed');
+    await Promise.allSettled(providerDisposals);
   }
 
   // ------------------------------------------------------------ conn state

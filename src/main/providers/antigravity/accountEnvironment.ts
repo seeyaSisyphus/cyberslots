@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
 
 import { antigravityCliIdentity } from '../../engine/antigravity/resolveAntigravity';
+import { harnessEnabled } from '../../devHarness';
 
 export interface AntigravityAccountEnvironment {
   slot: AntigravityAccountSlotId;
@@ -264,7 +265,10 @@ export function antigravityAccountEnvironment(
     isolatedCredentialsSupported: options.isolatedCredentialsSupported,
     platform,
   });
-  if (slot === 1) return { slot, isolated: false, credentialIsolated, acpArgs: ['acp'], catalogKey };
+  if (slot === 1) {
+    if (harnessEnabled()) throw new Error('Antigravity shared account slot 1 is forbidden in Harness mode');
+    return { slot, isolated: false, credentialIsolated, acpArgs: ['acp'], catalogKey };
+  }
   const home = join(options.rootDir, 'accounts', `slot-${slot}`, 'home');
   const geminiDir = join(home, '.gemini');
   const appDataDir = 'antigravity-cli';

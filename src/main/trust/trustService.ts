@@ -29,6 +29,7 @@ import { dirname, join } from 'node:path';
 import type { EngineId } from '@shared/types';
 
 import { enginePlugin } from '../engine/plugins';
+import { harnessOffline } from '../devHarness';
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { pathKeyOf } from '../util/pathFlavor';
@@ -114,6 +115,7 @@ export class TrustService {
     this.ensureLoaded();
     if (!cwd) return { trusted: true, source: 'exempt' };
     if (this.dirs.has(pathKeyOf(cwd))) return { trusted: true, source: 'store' };
+    if (harnessOffline()) return { trusted: false, source: 'engine' };
     const native = await this.engineTrusted(engine, cwd).catch((err) => {
       log.warn('trust', 'engine trust check failed', { engine, cwd }, err instanceof Error ? err : undefined);
       return undefined;
@@ -132,7 +134,7 @@ export class TrustService {
     this.dirs.add(pathKeyOf(cwd));
     this.save();
     try {
-      const propagated = await this.propagate(engine, cwd);
+      const propagated = harnessOffline() ? false : await this.propagate(engine, cwd);
       log.info('trust', 'workspace trusted', { engine, cwd, propagated });
       return { propagated };
     } catch (err) {

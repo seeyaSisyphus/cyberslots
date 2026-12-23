@@ -23,7 +23,7 @@ import { existsSync } from 'node:fs';
 import { win32 } from 'node:path';
 
 import {
-  TAILSCALE_RELAY_PORT,
+  TAILSCALE_RELAY_PORT as DEFAULT_TAILSCALE_RELAY_PORT,
   isRemoteProviderEnabled,
   type RemoteRelayProviderView,
   type TailscaleRelayState,
@@ -37,9 +37,10 @@ import { reclaimOrphanedRelay } from './lanRelayReclaim';
 import { ManagedRelayProcess, waitForTcpListen } from './managedRelayProcess';
 import type { RelayLegSpec, RelayTransportProvider } from './relayProvider';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
+import { resolveHarnessRemotePort } from '../devHarness';
 
 const SCOPE = 'remote.tailscale';
-export { TAILSCALE_RELAY_PORT };
+export const TAILSCALE_RELAY_PORT = resolveHarnessRemotePort('tailscale', DEFAULT_TAILSCALE_RELAY_PORT);
 export const TAILSCALE_LOCAL_HOST = '127.0.0.1';
 const TAILSCALE_ADMIN_DNS_URL = 'https://login.tailscale.com/admin/dns';
 const STATUS_TIMEOUT_MS = 10_000;
@@ -543,6 +544,13 @@ export class TailscaleRelayService implements RelayTransportProvider {
     this.disposed = true;
     this.syncGen += 1;
     this.stop(true);
+  }
+
+  async disposeAsync(): Promise<void> {
+    this.disposed = true;
+    this.syncGen += 1;
+    this.stop(false);
+    await this.serveOffPromise;
   }
 
   // ------------------------------------------------------------ internals

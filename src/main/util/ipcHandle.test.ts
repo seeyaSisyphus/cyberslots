@@ -70,12 +70,18 @@ describe('summarizeIpcArgs — 可定位但不记正文', () => {
     expect(JSON.stringify(out[1])).toContain('<deep>');
   });
 
-  it('裸字符串：ASCII 无空白短串原样，其余只记长度；null/undefined 保持原值', () => {
+  it('裸字符串默认只记长度；仅通道 + 下标白名单放行定位信息', () => {
     const out = summarizeIpcArgs(['web-3', '这是一段中文', null, undefined]) as unknown[];
-    expect(out[0]).toBe('web-3');
+    expect(out[0]).toEqual({ len: 5 });
     expect(out[1]).toEqual({ len: 6 });
     expect(out[2]).toBeNull();
     expect(out[3]).toBeUndefined();
+    expect(summarizeIpcArgs(['s-1'], 'session:delete')).toEqual(['s-1']);
+    expect(summarizeIpcArgs(['/sandbox/a.ts', 'ASCII-secret-body', '/sandbox'], 'fs:write')).toEqual([
+      '/sandbox/a.ts',
+      { len: 17 },
+      '/sandbox',
+    ]);
   });
 
   it('循环引用入参不得让摘要无限递归（标识名字段的深度不能被归零）', () => {
@@ -193,6 +199,40 @@ describe('IpcPerformanceTracker', () => {
       additionalChannels: 0,
       droppedChannels: 0,
     });
+  });
+
+  it('raw ring 区分保留样本与总调用量，并标注 handler-ms 口径', async () => {
+    const tracker = new IpcPerformanceTracker({ info: vi.fn(), warn: vi.fn() }, () => 0, true);
+    for (let index = 0; index < 600; index += 1) {
+      await tracker.measure('session:list', [], async () => 'ok');
+    }
+    expect(tracker.snapshotAll()).toEqual([
+      expect.objectContaining({ channel: 'session:list', count: 512, totalCount: 600, droppedSamples: 88, unit: 'handler-ms' }),
+    ]);
+  });
+
+  it('snapshotAll uses raw samples with exact p50/p95/p99 and works with perf logs off', async () => {
+    process.env.CS_PERF_LOG = '0';
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    let clock = 0;
+    const durations = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100];
+    const tracker = new IpcPerformanceTracker(logger, () => clock, true);
+    try {
+      for (const duration of durations) {
+        clock = 0;
+        await tracker.measure('session:list', [], async () => {
+          clock = duration;
+          return 'ok';
+        });
+      }
+      expect(tracker.snapshotAll()).toEqual([
+        expect.objectContaining({ channel: 'session:list', count: 11, p50: 6, p95: 100, p99: 100, max: 100, totalMs: 155 }),
+      ]);
+      expect(logger.info).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.CS_PERF_LOG;
+    }
   });
 
   it('turns all IPC probes off through CS_PERF_LOG', async () => {

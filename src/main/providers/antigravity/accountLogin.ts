@@ -142,7 +142,7 @@ export function startAntigravityLogin(options: {
     throw error;
   }
   const childPid = child.pid;
-  if (childPid && process.platform === 'darwin') {
+  if (childPid) {
     registerDarwinManagedChild({
       pid: childPid,
       pathHint: managedChildPathHint(spec.command, spec.args, 'agy'),

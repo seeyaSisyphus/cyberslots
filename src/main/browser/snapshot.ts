@@ -68,6 +68,38 @@ export class UidRegistry {
     return removed;
   }
 
+  /** 导出供跨连接持久化（CDP 页面全局）；不包含任何业务正文或敏感值。 */
+  exportEntries(): Array<{ uid: number; key: string; fingerprint: UidFingerprint }> {
+    const out: Array<{ uid: number; key: string; fingerprint: UidFingerprint }> = [];
+    for (const [uid, key] of this.uidToKey) {
+      const fingerprint = this.fingerprints.get(uid) ?? { role: 'unknown', name: '', inputType: undefined };
+      out.push({ uid, key, fingerprint });
+    }
+    return out;
+  }
+
+  /** 恢复先前页面的 uid 身份；保留单调递增 next，避免旧 uid 被复用给新节点。 */
+  restoreEntries(entries: readonly { uid: number; key: string; fingerprint: UidFingerprint }[]): void {
+    for (const entry of entries) {
+      if (!Number.isSafeInteger(entry.uid) || entry.uid <= 0 || typeof entry.key !== 'string' || !entry.key) continue;
+      if (this.keyToUid.has(entry.key) || this.uidToKey.has(entry.uid)) continue;
+      this.keyToUid.set(entry.key, entry.uid);
+      this.uidToKey.set(entry.uid, entry.key);
+      this.fingerprints.set(entry.uid, entry.fingerprint);
+      if (entry.uid >= this.next) this.next = entry.uid + 1;
+    }
+  }
+
+  /** 下一个待分配 uid（供跨连接 / 跨页面加载持久化单调水位）。 */
+  exportNext(): number {
+    return this.next;
+  }
+
+  /** 抬高单调水位，防止页面重载或新连接后从 1 重排撞上旧 uid。 */
+  reserveNext(next: number): void {
+    if (Number.isSafeInteger(next) && next > this.next) this.next = next;
+  }
+
   clear(): void {
     this.keyToUid.clear();
     this.uidToKey.clear();

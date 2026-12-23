@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { parseDshJsonUnknown } from './dialect/wireParse';
 
+import { harnessEngineEnv } from '../../devHarness';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -627,7 +628,7 @@ export class DshServerHost {
       if (this.generation + 1 !== attemptGen) {
         throw new Error('dsh host generation changed before spawn');
       }
-      const baseEnv = spec.env ?? process.env;
+      const baseEnv = harnessEngineEnv('dsh', spec.env ?? process.env);
       const childEnv = expectMcpBridge ? { ...baseEnv, CS_DSH_MCP_HOST_GEN: String(attemptGen) } : baseEnv;
       const spawnSpec = prepareCliSpawnSpec(spec);
       const spawned = spawn(spawnSpec.command, spawnSpec.args, {
@@ -641,7 +642,7 @@ export class DshServerHost {
       child = spawned;
       this.child = spawned;
       const childPid = spawned.pid;
-      if (childPid && process.platform === 'darwin') {
+      if (childPid) {
         registerDarwinManagedChild({
           pid: childPid,
           pathHint: managedChildPathHint(spec.command, spec.args, 'dsh'),

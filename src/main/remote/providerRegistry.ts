@@ -5,6 +5,7 @@
  * 与 initRemoteSafely 双份复制接线，也便于未来按需扩展新内建通道。
  */
 
+import { harnessEnabled, harnessRemoteAllowed } from '../devHarness/isolationPolicy';
 import { LanRelayService } from './lanRelay';
 import type { RelayTransportContext, RelayTransportProvider } from './relayProvider';
 import { TailscaleRelayService } from './tailscaleRelay';
@@ -20,13 +21,13 @@ export function registerDefaultRelayProviders(
 ): RelayTransportProvider[] {
   const factories: Array<(ctx: RelayTransportContext) => RelayTransportProvider> = [
     (ctx) => new LanRelayService(ctx),
-    (ctx) => new TailscaleRelayService(ctx),
+    ...(harnessEnabled() ? [] : [(ctx: RelayTransportContext) => new TailscaleRelayService(ctx)]),
   ];
   const created: RelayTransportProvider[] = [];
   for (const create of factories) {
     const provider = create(deps);
     service.registerProvider(provider);
-    provider.sync();
+    if (harnessRemoteAllowed()) provider.sync();
     created.push(provider);
   }
   return created;

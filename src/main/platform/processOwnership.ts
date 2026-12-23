@@ -48,21 +48,31 @@ let cachedSelfIdentity: { pid: number; value: string } | undefined;
 let writeQueue: Promise<void> = Promise.resolve();
 const activeRegistrations = new Set<number>();
 const pendingUnregisters = new Set<number>();
-const trackedAppChildPids = new Set<number>();
+const trackedAppChildren = new Map<number, { pid: number; identity?: string }>();
 
-/** 全平台内存态登记本进程派生的引擎子进程 PID，供 system.diag 归属断链/重挂进程。 */
-export function trackAppChildPid(pid: number): void {
-  if (Number.isInteger(pid) && pid > 1) trackedAppChildPids.add(pid);
+/** 全平台内存态登记本进程派生的引擎子进程（PID + 可选启动身份），供诊断与 Harness 退净核验。 */
+export function trackAppChildPid(pid: number, childIdentity?: string): void {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  const previous = trackedAppChildren.get(pid);
+  trackedAppChildren.set(pid, {
+    pid,
+    ...(childIdentity ?? previous?.identity ? { identity: childIdentity ?? previous?.identity } : {}),
+  });
 }
 
 /** 摘除已退出的引擎子进程 PID。 */
 export function untrackAppChildPid(pid: number): void {
-  trackedAppChildPids.delete(pid);
+  trackedAppChildren.delete(pid);
 }
 
 /** 返回当前主进程内存态登记的派生引擎子进程 PID 集合（跨平台；不盲读磁盘台账防 PID 复用误归因）。 */
 export function getKnownManagedChildPids(): number[] {
-  return [...trackedAppChildPids];
+  return [...trackedAppChildren.keys()];
+}
+
+/** 返回当前登记的 PID + 启动身份投影；身份异步补齐前可能缺 identity。 */
+export function getKnownManagedChildren(): Array<{ pid: number; identity?: string }> {
+  return [...trackedAppChildren.values()].map((item) => ({ ...item }));
 }
 
 const REGISTRY_WATCHDOG_BACKOFF_MS = [1_000, 3_000, 10_000] as const;
@@ -463,8 +473,17 @@ function enqueueWrite(task: () => Promise<void> | void): void {
 
 /** 异步登记一个已 spawn 的受管子进程（仅 darwin 生效，除非显式传 `filePath` 供单测使用）。 */
 export function registerDarwinManagedChild(input: RegisterManagedChildInput): void {
-  if (process.platform !== 'darwin' && !input.filePath) return;
+  trackAppChildPid(input.pid, input.childIdentity);
   if (!Number.isInteger(input.pid) || input.pid <= 1) return;
+  if (process.platform !== 'darwin' && !input.filePath) {
+    if (!input.childIdentity) {
+      enqueueWrite(async () => {
+        const identity = await readProcessIdentityAsync(input.pid);
+        if (identity && trackedAppChildren.has(input.pid)) trackAppChildPid(input.pid, identity);
+      });
+    }
+    return;
+  }
   const targetFile = input.filePath ?? getManagedChildrenRegistryPath();
   if (!targetFile) return;
 
@@ -494,6 +513,7 @@ export function registerDarwinManagedChild(input: RegisterManagedChildInput): vo
       }
       if (pendingUnregisters.has(input.pid)) return;
 
+      if (trackedAppChildren.has(input.pid)) trackAppChildPid(input.pid, childIdentity);
       updateManagedChildRecordsSync((prev) => {
         const next = prev.filter((r) => r.pid !== input.pid);
         next.push({
@@ -516,6 +536,7 @@ export function registerDarwinManagedChild(input: RegisterManagedChildInput): vo
 
 /** 异步从台账摘除已退出的受管子进程。 */
 export function unregisterDarwinManagedChild(pid: number, filePath?: string): void {
+  untrackAppChildPid(pid);
   if (process.platform !== 'darwin' && !filePath) return;
   if (!Number.isInteger(pid) || pid <= 1) return;
   const targetFile = filePath ?? getManagedChildrenRegistryPath();

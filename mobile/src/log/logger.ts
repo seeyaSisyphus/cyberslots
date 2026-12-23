@@ -31,6 +31,7 @@ export interface MobileLogData {
 
 /** 单条待上报日志（与桌面 `RendererLogEntry` 同形，桌面侧复用同一落盘通道）。 */
 export interface MobileLogEntry {
+  logId?: string;
   ts: number;
   level: MobileLogLevel;
   scope: string;
@@ -39,7 +40,38 @@ export interface MobileLogEntry {
   err?: { name?: string; message: string; stack?: string };
 }
 
-export type MobileLogSink = (entries: MobileLogEntry[]) => void;
+export interface MobileLogAck {
+  accepted: string[];
+  legacy?: boolean;
+  attemptedLogIds?: string[];
+  counts?: {
+    droppedLogIds?: string[];
+    failedLogIds?: string[];
+  };
+}
+
+export type MobileLogSink = (entries: MobileLogEntry[]) => unknown;
+
+export function normalizeMobileLogWireAck(raw: unknown, entries: MobileLogEntry[]): unknown {
+  if (!raw || typeof raw !== 'object') {
+    return { accepted: [], counts: { droppedLogIds: [], failedLogIds: entries.map((entry) => entry.logId ?? '').filter(Boolean) } };
+  }
+  const ack = raw as {
+    ok?: unknown;
+    logIds?: unknown;
+    counts?: unknown;
+  };
+  if (Array.isArray(ack.logIds)) {
+    return {
+      accepted: ack.logIds.filter((id): id is string => typeof id === 'string'),
+      ...(ack.counts && typeof ack.counts === 'object' ? { counts: ack.counts } : {}),
+    };
+  }
+  if (ack.ok === true) {
+    return { accepted: entries.map((entry) => entry.logId ?? '').filter(Boolean), legacy: true };
+  }
+  return { accepted: [], counts: { droppedLogIds: [], failedLogIds: entries.map((entry) => entry.logId ?? '').filter(Boolean) } };
+}
 
 const FLUSH_MS = 800;
 const BUFFER_LIMIT = 100;
@@ -53,10 +85,25 @@ let buffer: MobileLogEntry[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let lastFlushAt = 0;
 let handlersInstalled = false;
+let sending: Promise<MobileLogAck | undefined> | undefined;
+let deliveryGeneration = 0;
+let droppedEntries = 0;
+let failedBatches = 0;
+let failedEntries = 0;
+let retryDelayMs = ERROR_FLUSH_MIN_INTERVAL_MS;
+let retryAt = 0;
 
 /** 注册上报出口（由 remoteStore 在连接 ready 时调用）。 */
 export function setSink(fn: MobileLogSink | null): void {
   sink = fn;
+  deliveryGeneration += 1;
+  sending = undefined;
+  retryDelayMs = ERROR_FLUSH_MIN_INTERVAL_MS;
+  retryAt = 0;
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
   // 出口就绪即把积压的日志送出去（首屏日志在这里补发）。
   if (sink && buffer.some((e) => REPORT_LEVELS.has(e.level))) flush();
 }
@@ -82,33 +129,151 @@ function mirror(level: MobileLogLevel, scope: string, msg: string, data?: Mobile
   else console.log(text, ...extra);
 }
 
+function finishAck(raw: unknown, batch: MobileLogEntry[]): MobileLogAck {
+  const attemptedLogIds = batch.map((entry) => entry.logId ?? '').filter(Boolean);
+  const batchIds = new Set(attemptedLogIds);
+  const ack: MobileLogAck | undefined =
+    raw && typeof raw === 'object' && Array.isArray((raw as MobileLogAck).accepted) ? (raw as MobileLogAck) : undefined;
+  if (!ack) {
+    buffer = [...batch, ...buffer].slice(-BUFFER_LIMIT);
+    return { accepted: [], attemptedLogIds };
+  }
+  if (ack.legacy) {
+    return { accepted: attemptedLogIds, legacy: true, attemptedLogIds };
+  }
+  const acceptedList = ack.accepted.filter((id) => batchIds.has(id));
+  const droppedList = (ack.counts?.droppedLogIds ?? []).filter((id) => batchIds.has(id));
+  const failedList = (ack.counts?.failedLogIds ?? []).filter((id) => batchIds.has(id));
+  const accepted = new Set(acceptedList);
+  const dropped = new Set(droppedList);
+  const retry = batch.filter((entry) => {
+    const id = entry.logId ?? '';
+    return !accepted.has(id) && !dropped.has(id);
+  });
+  droppedEntries += droppedList.length;
+  failedEntries += failedList.length;
+  buffer = [...retry, ...buffer].slice(-BUFFER_LIMIT);
+  return {
+    ...ack,
+    accepted: acceptedList,
+    attemptedLogIds,
+    counts: {
+      ...(ack.counts ?? {}),
+      droppedLogIds: droppedList,
+      failedLogIds: failedList,
+    },
+  };
+}
+
+function deliver(): MobileLogAck | undefined | Promise<MobileLogAck | undefined> {
+  if (!sink) return undefined;
+  const batch = buffer.filter((e) => REPORT_LEVELS.has(e.level));
+  buffer = buffer.filter((e) => !REPORT_LEVELS.has(e.level));
+  if (batch.length === 0) return { accepted: [], attemptedLogIds: [] };
+  lastFlushAt = Date.now();
+  try {
+    const raw = sink(batch);
+    if (raw && typeof (raw as Promise<unknown>).then === 'function') {
+      return Promise.resolve(raw).then((value) => finishAck(value, batch)).catch((error: unknown) => {
+        failedBatches += 1;
+        buffer = [...batch, ...buffer].slice(-BUFFER_LIMIT);
+        throw error;
+      });
+    }
+    return finishAck(raw, batch);
+  } catch (error) {
+    failedBatches += 1;
+    buffer = [...batch, ...buffer].slice(-BUFFER_LIMIT);
+    throw error;
+  }
+}
+
+function scheduleNext(autoContinue: boolean, ack: MobileLogAck | undefined): void {
+  if (!autoContinue || !sink) return;
+  if (!buffer.some((entry) => REPORT_LEVELS.has(entry.level))) {
+    retryDelayMs = ERROR_FLUSH_MIN_INTERVAL_MS;
+    retryAt = 0;
+    return;
+  }
+  const madeProgress = (ack?.accepted.length ?? 0) > 0 || (ack?.counts?.droppedLogIds?.length ?? 0) > 0;
+  retryDelayMs = madeProgress ? ERROR_FLUSH_MIN_INTERVAL_MS : Math.min(30_000, retryDelayMs * 2);
+  retryAt = Date.now() + retryDelayMs;
+  scheduleFlush(retryDelayMs);
+}
+
+function startDelivery(autoContinue: boolean): Promise<MobileLogAck | undefined> {
+  if (sending) return sending;
+  const generation = ++deliveryGeneration;
+  let result: MobileLogAck | undefined | Promise<MobileLogAck | undefined>;
+  try {
+    result = deliver();
+  } catch (error) {
+    scheduleNext(autoContinue, undefined);
+    return Promise.reject(error);
+  }
+  if (!result || typeof (result as Promise<MobileLogAck | undefined>).then !== 'function') {
+    sending = undefined;
+    scheduleNext(autoContinue, result as MobileLogAck | undefined);
+    return Promise.resolve(result as MobileLogAck | undefined);
+  }
+  sending = Promise.resolve(result)
+    .then((ack) => {
+      scheduleNext(autoContinue, ack);
+      return ack;
+    }, (error: unknown) => {
+      scheduleNext(autoContinue, undefined);
+      throw error;
+    })
+    .finally(() => {
+      if (generation === deliveryGeneration) sending = undefined;
+    });
+  return sending;
+}
+
 /** 冲刷缓冲到 sink。**sink 未注册时保留缓冲不清空**（见文件头约束 1）。 */
 export function flush(): void {
+  if (!sink) return;
+  if (retryAt > Date.now()) {
+    scheduleFlush(Math.max(1, retryAt - Date.now()));
+    return;
+  }
   if (flushTimer !== undefined) {
     clearTimeout(flushTimer);
     flushTimer = undefined;
   }
-  if (!sink) return;
-  // 只上报 warn/error：纯 info/debug 不进网络（约束 3）。
-  const batch = buffer.filter((e) => REPORT_LEVELS.has(e.level));
-  buffer = [];
-  if (batch.length === 0) return;
-  lastFlushAt = Date.now();
-  try {
-    sink(batch);
-  } catch {
-    /* 日志通道故障静默 —— 不能反过来影响业务 */
+  void startDelivery(true).catch(() => undefined);
+}
+
+export async function flushAndAck(): Promise<MobileLogAck | undefined> {
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
+  retryAt = 0;
+  const attempted = new Set<string>();
+  let last: MobileLogAck | undefined;
+  for (;;) {
+    const progress = await startDelivery(false);
+    last = progress ?? last;
+    for (const id of progress?.attemptedLogIds ?? []) attempted.add(id);
+    if (!sink) return last;
+    const pending = buffer.filter(
+      (entry) => REPORT_LEVELS.has(entry.level) && entry.logId && !attempted.has(entry.logId),
+    );
+    if (pending.length === 0) return last;
   }
 }
 
-function scheduleFlush(): void {
+function scheduleFlush(delayMs = FLUSH_MS): void {
   if (flushTimer !== undefined) return;
-  flushTimer = setTimeout(flush, FLUSH_MS);
+  flushTimer = setTimeout(flush, delayMs);
 }
 
 function push(level: MobileLogLevel, scope: string, msg: string, data?: MobileLogData, err?: unknown): void {
   mirror(level, scope, msg, data, err);
+  if (!REPORT_LEVELS.has(level)) return;
   buffer.push({
+    logId: crypto.randomUUID(),
     ts: Date.now(),
     level,
     scope: scope.slice(0, 64),
@@ -116,7 +281,11 @@ function push(level: MobileLogLevel, scope: string, msg: string, data?: MobileLo
     ...(data !== undefined ? { data } : {}),
     ...(err !== undefined ? { err: serializeErr(err) } : {}),
   });
-  if (buffer.length > BUFFER_LIMIT) buffer.splice(0, buffer.length - BUFFER_LIMIT);
+  if (buffer.length > BUFFER_LIMIT) {
+    const dropped = buffer.length - BUFFER_LIMIT;
+    buffer.splice(0, dropped);
+    droppedEntries += dropped;
+  }
   if (level === 'error') {
     // 约束 2：门控，避免连发 error 打成风暴。
     if (Date.now() - lastFlushAt >= ERROR_FLUSH_MIN_INTERVAL_MS) flush();
@@ -133,6 +302,13 @@ export const mlog = {
   warn: (scope: string, msg: string, data?: MobileLogData): void => push('warn', scope, msg, data),
   error: (scope: string, msg: string, data?: MobileLogData, err?: unknown): void => push('error', scope, msg, data, err),
   flush,
+  flushAndAck,
+  stats: (): { buffered: number; droppedEntries: number; failedEntries: number; failedBatches: number } => ({
+    buffered: buffer.length,
+    droppedEntries,
+    failedEntries,
+    failedBatches,
+  }),
 };
 
 /**
@@ -185,6 +361,13 @@ export function __resetMlogForTest(): void {
   buffer = [];
   handlersInstalled = false;
   lastFlushAt = 0;
+  sending = undefined;
+  deliveryGeneration = 0;
+  droppedEntries = 0;
+  failedBatches = 0;
+  failedEntries = 0;
+  retryDelayMs = ERROR_FLUSH_MIN_INTERVAL_MS;
+  retryAt = 0;
   if (flushTimer !== undefined) {
     clearTimeout(flushTimer);
     flushTimer = undefined;

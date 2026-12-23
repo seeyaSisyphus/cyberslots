@@ -41,6 +41,7 @@ import {
   unregisterDarwinManagedChild,
 } from '../../platform/processOwnership';
 import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
+import { harnessEngineEnv } from '../../devHarness';
 import { findFreePort } from '../../util/net';
 import { pathKeyOf } from '../../util/pathFlavor';
 import {
@@ -372,7 +373,7 @@ export class OpencodeServerHost {
     // Windows 环境变量名大小写不敏感：父环境可能已有 `OpenCode_Password` 等变体，
     // 与显式大写键形成重复项（子进程环境块重复名解析未定义）。先按大写比较清掉
     // 三个名字的所有变体，再写入本次生成的凭据。
-    const env: NodeJS.ProcessEnv = { ...process.env, ...spec.env };
+    const env: NodeJS.ProcessEnv = harnessEngineEnv('opencode', { ...process.env, ...spec.env });
     if (spec.command === process.execPath) {
       env.ELECTRON_RUN_AS_NODE = '1';
     } else {
@@ -438,8 +439,8 @@ export class OpencodeServerHost {
     });
     this.child = child;
     this.stderrTail.length = 0;
-    if (child.pid && process.platform === 'darwin') {
-      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+    if (child.pid) {
+      if (process.platform === 'darwin' && !getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
       registerDarwinManagedChild({
         pid: child.pid,
         pathHint: managedChildPathHint(spec.command, spec.args, 'opencode'),
@@ -640,7 +641,7 @@ export class OpencodeServerHost {
 
   /** B 案的 content 来源：父 env + 本端角色 + （仅 depth>0 的）todo experimental + 本端 MCP 覆盖。 */
   private contentForSpawn(depth: number, mcpOverlay?: OpencodeMcpConfigOverlay): string | undefined {
-    const parent = process.env.OPENCODE_CONFIG_CONTENT;
+    const parent = harnessEngineEnv('opencode', process.env).OPENCODE_CONFIG_CONTENT;
     const experimental = depth > 0 ? this.todoExperimental : undefined;
     const merged = mergeOpencodeContent(parent, this.subagentConfig?.content, experimental, mcpOverlay);
     if (merged.error) {

@@ -350,11 +350,14 @@ function fetchOmpUserEnvWin32(gen: number): Promise<Record<string, string>> {
 }
 
 /** 异步取得 spawn omp 的最新 env（Win32 走缓存 + 单次异步 PowerShell 批量读，非 Win32 零开销直返）。 */
+import { harnessEngineEnv, harnessEnabled, harnessOffline } from '../../devHarness';
+
 export async function ompSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
-  if (process.platform !== 'win32') return { ...process.env };
+  if (harnessOffline()) return harnessEngineEnv('omp', process.env);
+  if (process.platform !== 'win32') return harnessEngineEnv('omp', process.env);
   if (ompUserEnvCache) {
     const ttl = ompUserEnvCache.ok ? OMP_USER_ENV_CACHE_TTL_MS : OMP_USER_ENV_FAIL_TTL_MS;
-    if (Date.now() - ompUserEnvCache.at < ttl) return overlayOmpUserEnv(ompUserEnvCache.values);
+    if (Date.now() - ompUserEnvCache.at < ttl) return harnessEngineEnv('omp', overlayOmpUserEnv(ompUserEnvCache.values));
   }
   if (!ompUserEnvInflight) {
     const gen = ompUserEnvGen;
@@ -364,11 +367,12 @@ export async function ompSpawnEnvAsync(): Promise<NodeJS.ProcessEnv> {
     });
     ompUserEnvInflight = tracked;
   }
-  return overlayOmpUserEnv(await ompUserEnvInflight);
+  return harnessEngineEnv('omp', overlayOmpUserEnv(await ompUserEnvInflight));
 }
 
 /** 同步读取已缓存的 omp env（绝不执行阻塞式 spawnSync；调用方在异步路径应优先使用 `ompSpawnEnvAsync`）。 */
 export function ompSpawnEnv(): NodeJS.ProcessEnv {
+  if (harnessEnabled()) return harnessEngineEnv('omp', process.env);
   return overlayOmpUserEnv(process.platform === 'win32' ? ompUserEnvCache?.values : undefined);
 }
 

@@ -12,6 +12,7 @@ import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS
 import { isSessionArchiveBlocked, indexRacesByHost, summarizeHostRaces } from '@shared/sessionActivity';
 import { log } from '../log/logger';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
+import { assertHarnessRpcAllowed, beginHarnessIpc, endHarnessIpc, trackHarnessRpcResult } from '../devHarness/isolationPolicy';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
 import { sanitizeCronAgentPreset } from '../cron/CronService';
 import { normalizeCronHandover } from '../cron/cronHandover';
@@ -180,9 +181,19 @@ export class RpcHandler {
   }
 
   async handle(method: string, params: Record<string, unknown>, ctx: RpcCtx): Promise<unknown> {
-    const route = this.routes[method];
-    if (!route) throw new RemoteError(-32601, 'method_not_found');
-    return route(params, ctx);
+    beginHarnessIpc();
+    try {
+      const sanitizedSettingsPatch =
+        method === 'settings.update' ? sanitizeRemotePublicPatch(params, this.deps.settings.get()) : undefined;
+      assertHarnessRpcAllowed(method, params, { sanitizedSettingsPatch });
+      const route = this.routes[method];
+      if (!route) throw new RemoteError(-32601, 'method_not_found');
+      const result = await route(params, ctx);
+      trackHarnessRpcResult(method, result);
+      return result;
+    } finally {
+      endHarnessIpc();
+    }
   }
 
   /** 摘要缓存：key = `${sessionId}`，值带消息签名 + status/interrupted + 预读 usedTokens（防二次命中重开同步 getMessages）。 */

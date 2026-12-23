@@ -157,7 +157,7 @@ import { isContextOverflow } from '@shared/contextWindowNotice';
 import { PERF_BUDGETS, PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
 import { perfNow } from '@shared/perfWindow';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
-import { mlog, setSink } from '../log/logger';
+import { mlog, normalizeMobileLogWireAck, setSink } from '../log/logger';
 import { translate } from '../i18n';
 import { reconcileActivePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
@@ -2553,10 +2553,11 @@ function ensureClientWiring(): void {
     // 水合是异步的，首屏日志会在门控打开前积压甚至丢上下文。
     // 挂上时顺带把上次异常启动的面包屑送出去（闪退发生在 auth 之前，只能下次启动回传）。
     client.onState((st) => {
-      if (st !== 'ready') return;
-      setSink((entries) => {
-        void client.call('device.logs', { entries }).catch(() => undefined);
-      });
+      if (st !== 'ready') {
+        setSink(null);
+        return;
+      }
+      setSink(async (entries) => normalizeMobileLogWireAck(await client.call('device.logs', { entries }), entries));
       // 顺便把上一次运行的 refreshAll 触发源分布汇出去（每次就绪最多一行）。
       emitRefreshReasons();
       void flushBootVerdicts();

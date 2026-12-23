@@ -96,6 +96,10 @@ export function validateSeamPackPaths(cwd = ROOT, config) {
       const abs = path.join(cwd, sc);
       if (!existsSync(abs)) missing.push(`${pack.id} -> script:${sc}`);
     }
+    for (const e2e of pack.e2e ?? []) {
+      const abs = path.join(cwd, e2e);
+      if (!existsSync(abs)) missing.push(`${pack.id} -> e2e:${e2e}`);
+    }
   }
   if (missing.length > 0) {
     throw new Error(`[check:seam] fail-closed：以下接缝测试或脚本在磁盘上不存在：\n  - ${missing.join('\n  - ')}`);
@@ -108,7 +112,8 @@ export function planSeamExecution(changedFiles, config, { all = false } = {}) {
     : matchSeamPacks(changedFiles, config);
   const vitestTargets = [...new Set(matched.flatMap((p) => p.vitest ?? []))];
   const scriptTargets = [...new Set(matched.flatMap((p) => p.scripts ?? []))];
-  return { matched, vitestTargets, scriptTargets };
+  const e2eTargets = [...new Set(matched.flatMap((p) => p.e2e ?? []))];
+  return { matched, vitestTargets, scriptTargets, e2eTargets };
 }
 
 function runSelftest() {
@@ -223,6 +228,11 @@ function runSelftest() {
       throw new Error(`[check:seam --selftest] 修改 ${trigger} 未命中 top-rails-composer 及其双端布局回归`);
     }
   }
+  const harnessPack = config.packs.find((pack) => pack.id === 'dev-harness-e2e');
+  const harnessPlan = planSeamExecution(['src/main/devHarness/server.ts'], config);
+  if (!harnessPack || harnessPack.e2e?.length === 0 || !harnessPlan.e2eTargets.includes('test/e2e/scenarios/session.scenario.ts')) {
+    throw new Error('[check:seam --selftest] dev-harness-e2e 必须暴露独立 e2e 目标且命中真实场景');
+  }
   const certPlan = planSeamExecution(['src/shared/engineCertification.ts'], config);
   if (
     !certPlan.matched.some((p) => p.id === 'engine-pipeline-conformance') ||
@@ -244,7 +254,6 @@ function runSelftest() {
   if (codecPlan.matched.some((p) => p.id === 'usage-pricing-rollup')) {
     throw new Error('[check:seam --selftest] 修改 dshCodec.ts 不应双倍命中 usage-pricing-rollup');
   }
-
   // 2) 反例（BP-PROC-005）：指向不存在的测试文件必须 fail-closed 报错
   let missingThrew = false;
   try {
@@ -256,6 +265,17 @@ function runSelftest() {
   }
   if (!missingThrew) {
     throw new Error('[check:seam --selftest] 配置指向不存在测试文件时未返回错误');
+  }
+  let missingE2eThrew = false;
+  try {
+    validateSeamPackPaths(ROOT, {
+      packs: [{ id: 'broken-e2e-pack', patterns: ['src/**'], vitest: [], scripts: [], e2e: ['test/e2e/__nonexistent__.scenario.ts'] }],
+    });
+  } catch (err) {
+    missingE2eThrew = String(err.message).includes('__nonexistent__.scenario.ts');
+  }
+  if (!missingE2eThrew) {
+    throw new Error('[check:seam --selftest] 配置指向不存在 E2E 文件时未返回错误');
   }
 
   // 3) 反例（BP-PROC-006）：临时 git 仓内删除未提交文件 + 修改已存在文件 → 删除文件必须被剔除
@@ -331,11 +351,23 @@ function main(argv = process.argv.slice(2)) {
     );
     if (res.status !== 0) process.exit(res.status ?? 1);
   }
+  if (plan.e2eTargets.length > 0) {
+    if (!argv.includes('--e2e')) {
+      console.log(`[check:seam] ${plan.e2eTargets.length} 个活体 E2E 目标已命中但未启动（默认不启动 Electron；显式加 --e2e 才执行）。`);
+    } else {
+      const res = spawnSync(
+        process.execPath,
+        [VITEST_BIN, 'run', '--config', 'vitest.e2e.config.ts', ...plan.e2eTargets],
+        { cwd: ROOT, stdio: 'inherit', windowsHide: true },
+      );
+      if (res.status !== 0) process.exit(res.status ?? 1);
+    }
+  }
   for (const scriptRel of plan.scriptTargets) {
     const res = spawnSync(process.execPath, [scriptRel], { cwd: ROOT, stdio: 'inherit', windowsHide: true });
     if (res.status !== 0) process.exit(res.status ?? 1);
   }
-  console.log(`[check:seam] OK（vitest ${plan.vitestTargets.length} 项 + scripts ${plan.scriptTargets.length} 项全绿）`);
+  console.log(`[check:seam] OK（vitest ${plan.vitestTargets.length} 项 + scripts ${plan.scriptTargets.length} 项全绿；e2e ${plan.e2eTargets.length} 个目标${argv.includes('--e2e') ? '已执行' : '未启动'}）`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

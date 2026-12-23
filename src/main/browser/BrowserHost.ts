@@ -113,8 +113,8 @@ export class BrowserHost implements BrowserHostLike {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     this.child = child;
-    if (child.pid && process.platform === 'darwin') {
-      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+    if (child.pid) {
+      if (process.platform === 'darwin' && !getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
       registerDarwinManagedChild({ pid: child.pid, pathHint: 'browser-profile', kind: 'browser-chrome' });
     }
     if (child.pid) {

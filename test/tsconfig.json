@@ -101,10 +101,14 @@
     "../scripts/engine-wire-recorder.test.ts",
     "../scripts/engine-compatibility-guard.test.ts",
     "../scripts/lib/layoutLintCore.test.ts",
+    "../scripts/harness/bridge-entry.ts",
+    "../scripts/harness/recorder.test.ts",
+    "../scripts/harness/settleSession.test.ts",
     "composerMultilineCopyPaste.chromium.test.ts",
     // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
     "../src/preload/index.d.ts",
     // 移动端构建期全局（__BUILD_AT__）与 vite/client 类型：同上，经 mobile 组件间接引用。
-    "../mobile/src/vite-env.d.ts"
+    "../mobile/src/vite-env.d.ts",
+    "e2e/**/*.ts"
   ]
 }

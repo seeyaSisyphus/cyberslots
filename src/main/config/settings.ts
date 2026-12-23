@@ -27,6 +27,7 @@ import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
 import { sanitizeChatContentWidth } from '@shared/chatWidth';
 import { WEB_TAB_LIMIT_DEFAULT, WEB_VIEW_LRU_LIMIT_DEFAULT } from '@shared/webBrowser';
 import type { SettingsWritePatch } from '@shared/remote';
+import { harnessEnabled } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { SCHEMA_VERSION } from './schemaVersion';
@@ -716,6 +717,9 @@ export class SettingsStore {
   }
 
   set(patch: SettingsWritePatch): AppSettings {
+    if (harnessEnabled() && patch.browserUse?.mode === 'everyday') {
+      throw new Error('everyday Chrome mode is forbidden in Harness mode');
+    }
     const before = this.get();
     // 退役引擎 id 归一必须**先于**任何 merge/sanitize：后者按 ENGINE_IDS 白名单
     // 丢弃未知引擎，归一晚了就是静默落空（见该函数的注释）。

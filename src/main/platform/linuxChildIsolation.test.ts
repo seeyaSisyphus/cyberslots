@@ -2,7 +2,7 @@
  * linuxChildIsolation.test.ts —— Linux 子进程独立 cgroup scope 隔离与内存封顶单测。
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../log/logger', () => ({
   log: {
@@ -20,11 +20,20 @@ import {
   buildStartTransientScopeArgs,
   computeChildMemoryCaps,
   createLinuxChildIsolator,
+  resolveEngineSliceName,
   type LinuxChildIsolationDeps,
 } from './linuxChildIsolation';
 
 const GIB = 1024 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+beforeEach(() => {
+  Object.defineProperty(process, 'defaultApp', { value: true, configurable: true, writable: true });
+});
+
+afterEach(() => {
+  Reflect.deleteProperty(process, 'defaultApp');
+});
 
 describe('computeChildMemoryCaps', () => {
   it('scales caps proportionally on a 16 GiB host and reserves headroom via parent slice', () => {
@@ -107,6 +116,19 @@ describe('buildChildScopeUnitName and buildStartTransientScopeArgs', () => {
     expect(args).toContain(String(caps.memoryMaxBytes));
     expect(args).toContain('MemorySwapMax');
     expect(args).toContain(String(caps.memorySwapMaxBytes));
+  });
+
+  it('Harness uses a per-profile, per-boot slice and never the production slice', () => {
+    const env = { CS_TEST_HARNESS: '1', CS_HARNESS_PROFILE_DIR: '/tmp/harness-profile' };
+    const slice = resolveEngineSliceName(env);
+    expect(slice).toMatch(/^app-cyberslots-dev-[0-9a-f]{12}-\d+\.slice$/);
+    expect(slice).not.toBe(ENGINE_SLICE_NAME);
+    expect(resolveEngineSliceName(env)).toBe(slice);
+    expect(resolveEngineSliceName({})).toBe(ENGINE_SLICE_NAME);
+    expect(resolveEngineSliceName({ CS_TEST_HARNESS: '1' })).toMatch(/^app-cyberslots-dev-[0-9a-f]{12}-\d+\.slice$/);
+    const caps = computeChildMemoryCaps('engine-session', 16 * GIB, {});
+    expect(buildStartTransientScopeArgs('unit.scope', 42, caps, 'kimi', slice)).toContain(slice);
+    expect(buildStartTransientScopeArgs('unit.scope', 42, caps, 'kimi', slice)).not.toContain(ENGINE_SLICE_NAME);
   });
 
   it('omits MemoryMax and MemorySwapMax when caps are null', () => {
@@ -220,6 +242,18 @@ describe('createLinuxChildIsolator', () => {
     const second = await isolator.isolate({ pid: 4444, kind: 'engine-session', tag: 'claude' });
     expect(second).toMatchObject({ status: 'isolated' });
     expect(execCommand.mock.calls.filter(([f]) => f === 'busctl')).toHaveLength(2);
+  });
+
+  it('Harness slice 上限配置失败必须 degraded，不能伪报 isolated', async () => {
+    const { isolator, execCommand } = makeIsolator({
+      env: { CS_TEST_HARNESS: '1', CS_HARNESS_PROFILE_DIR: '/tmp/harness-profile' },
+      execCommand: async (file) => file === 'systemctl' ? { ok: false, stderr: 'permission denied' } : { ok: true, stderr: '' },
+    });
+    const result = await isolator.isolate({ pid: 3333, kind: 'engine-session', tag: 'omp' });
+    expect(result).toMatchObject({ status: 'degraded', reason: 'slice-caps-failed' });
+    const busctl = execCommand.mock.calls.find(([file]) => file === 'busctl');
+    expect(busctl?.[1].join(' ')).toContain('app-cyberslots-dev-');
+    expect(busctl?.[1].join(' ')).not.toContain(ENGINE_SLICE_NAME);
   });
 
   it('latches systemdUnavailable once when busctl/user bus is missing so later spawns have zero overhead', async () => {

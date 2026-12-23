@@ -95,8 +95,10 @@ export function resolveKimiCli(
  *  若跑系统 Node 或 PATH shim，则清除此变量保持纯净环境。
  *  kimiHome 仅在内嵌宿主显式指定 home 时传入；不传则不设
  *  KIMI_CODE_HOME → kimi 用自己的 ~/.kimi-code（用户配置直连）。 */
+import { harnessEnabled, harnessEngineEnv } from '../../devHarness';
+
 export function kimiSpawnEnv(kimiHome?: string, command?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = harnessEngineEnv('kimi', process.env);
   const isElectron = Boolean(process.versions.electron);
   if (isElectron && (!command || command === process.execPath)) {
     env.ELECTRON_RUN_AS_NODE = '1';
@@ -104,6 +106,6 @@ export function kimiSpawnEnv(kimiHome?: string, command?: string): NodeJS.Proces
     delete env.ELECTRON_RUN_AS_NODE;
   }
   if (kimiHome) env.KIMI_CODE_HOME = kimiHome;
-  else delete env.KIMI_CODE_HOME;
+  else if (!harnessEnabled()) delete env.KIMI_CODE_HOME;
   return env;
 }

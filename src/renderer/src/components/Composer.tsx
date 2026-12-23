@@ -1939,6 +1939,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
         }>
         <button
           ref={btnRef}
+          data-testid="race-setup-trigger"
           onClick={() =>
             doneOnes.length
               ? setOpen(!open)

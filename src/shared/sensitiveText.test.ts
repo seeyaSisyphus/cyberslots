@@ -15,6 +15,8 @@ describe('maskSensitiveInlineText', () => {
       ['proxy-authorization: abcdefghij', 'proxy-authorization: abcd******'],
       ['{"ocp-apim-subscription-key":"abcdefghij"}', '{"ocp-apim-subscription-key":"abcd******"}'],
       ['{"my_api_key":"abcdefghij"}', '{"my_api_key":"abcd******"}'],
+      ['CODEBUDDY_AUTH_TOKEN=abcdefghij', 'CODEBUDDY_AUTH_TOKEN=abcd******'],
+      ['OPENAI_API_KEY: abcdefghij', 'OPENAI_API_KEY: abcd******'],
     ] as const;
     for (const [input, expected] of cases) {
       expect(maskSensitiveInlineText(input), input).toBe(expected);
@@ -70,9 +72,12 @@ describe('maskSensitiveInlineText', () => {
     expect(maskSensitiveInlineText(body)).toBe(body);
   });
 
-  it('Basic/Digest 的 base64 凭据也要遮（只遮 Bearer 会漏）', () => {
+  it('Basic/Digest 的 base64 凭据也要遮（含短 payload，不只长串）', () => {
     const out = maskSensitiveInlineText('Authorization: Basic dXNlcjpwYXNzd29yZA==');
     expect(out).not.toContain('dXNlcjpwYXNzd29yZA==');
+    const short = maskSensitiveInlineText('Authorization: Basic QTo=');
+    expect(short).not.toContain('QTo=');
+    expect(short).toContain('****');
   });
 
   it('中文键名与 session_id 命中', () => {

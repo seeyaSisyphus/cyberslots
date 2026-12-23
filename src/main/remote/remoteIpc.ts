@@ -18,6 +18,7 @@ import type { RemoteConfigureRequest, RemotePairingResult, RemoteScreencastInput
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings, RemoteScreencastInputSettings } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
+import { assertHarnessIpcAllowed } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { handleIpc, type IpcHandler } from '../util/ipcHandle';
 import { decryptSecret, encryptSecret, generateHostSecret, isSecretStorageAvailable } from './secretStore';
@@ -99,7 +100,7 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
     if (!req || typeof req.enabled !== 'boolean') throw new Error('invalid request');
     const cur = settings.get().remote;
     // safeStorage 不可用：拒绝启用（fail closed），绝不回退明文。
-    if (req.enabled && cur?.enabled !== true && !isSecretStorageAvailable()) {
+    if (req.enabled && !isSecretStorageAvailable()) {
       log.warn(SCOPE, 'enable rejected: safeStorage unavailable');
       throw new Error('safeStorage unavailable');
     }
@@ -274,11 +275,21 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
 
   // 渲染层队列快照推送（send/on 无应答）：转发手机 session.queued + 维护镜像。
   ipcMain.on(IPC.remoteQueueSync, (_e, entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>) => {
+    try {
+      assertHarnessIpcAllowed(IPC.remoteQueueSync, [entries]);
+    } catch {
+      return;
+    }
     service?.handleQueuesSync(entries);
   });
 
   // 渲染层队列项派发消费通知（send/on 无应答）：转发手机 session.queueConsumed。
   ipcMain.on(IPC.remoteQueueConsumed, (_e, entry: { sessionId: string; item: RemoteQueueConsumedItem }) => {
+    try {
+      assertHarnessIpcAllowed(IPC.remoteQueueConsumed, [entry]);
+    } catch {
+      return;
+    }
     service?.handleQueueConsumed(entry);
   });
 }

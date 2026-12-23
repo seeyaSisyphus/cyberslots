@@ -34,7 +34,7 @@
  * 这样门禁本身仍可单独运行与单独自检。
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -345,6 +345,19 @@ const GATES = {
     label: '仓库卫生门禁自检',
     cmd: process.execPath,
     args: ['scripts/verify-tracked-artifacts.mjs', '--selftest'],
+  },
+  'harness:e2e': {
+    label: 'Dev Harness 活体 Electron E2E（单 worker）',
+    cmd: 'npm',
+    args: ['run', 'test:e2e'],
+    shardOnlyIndex: 1,
+    isolatedDevHome: true,
+    runAfterIfPresent: ['test', 'perf:budget'],
+  },
+  'harness:selftest': {
+    label: 'Dev Harness 隔离/分析/产物门禁自检',
+    cmd: 'npm',
+    args: ['run', 'dev:test:selftest'],
   },
   'notes:selftest': {
     label: '决策记录门禁自检',
@@ -880,6 +893,7 @@ const AGGREGATES = {
     'engine-contract-binding:selftest',
     'artifacts',
     'artifacts:selftest',
+    'harness:selftest',
     'notes:selftest',
     'doc-budget',
     'doc-budget:selftest',
@@ -958,7 +972,7 @@ const AGGREGATES = {
     'release-notes:check',
     'release-notes:selftest',
   ],
-  'ci-behavior': ['test', 'perf:budget'],
+  'ci-behavior': ['test', 'perf:budget', 'harness:e2e'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
   // 跨平台定向：CI 的 platform job 在 windows-latest / ubuntu-latest 两个 runner 上
   // 调用本聚合（同一份清单、同一 SHA）。单独命名而不并进 ci-static，是因为它必须
@@ -1173,6 +1187,12 @@ function resolveGateEnv(gate, { baseEnv = process.env, engine } = {}) {
 /** 解析单条门禁的实际启动参数（cmd / args / env）：仅 allowShard 门禁追加 --shard CLI 参数。 */
 function resolveGateInvocation(gate, { baseEnv = process.env, engine, shard = null } = {}) {
   const env = resolveGateEnv(gate, { baseEnv, engine });
+  if (gate.isolatedDevHome) {
+    env.CS_DEV_HOME = join(
+      os.tmpdir(),
+      `cs-harness-gate-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+  }
   const args = [...(gate.args ?? [])];
   if (shard && gate.allowShard) {
     if (gate.cmd === 'npm') args.push('--', `--shard=${shard.spec}`);
@@ -1194,11 +1214,24 @@ function runGate(name, gate, { engine, shard = null, baseEnv = process.env } = {
       // Windows 上 npm 是 .cmd，spawn 不带 shell 找不到 —— 显式走 npm.cmd。
       ...(process.platform === 'win32' && cmd === 'npm' ? { shell: true } : {}),
     });
+    const cleanupIsolatedDevHome = () => {
+      if (!gate.isolatedDevHome || !env.CS_DEV_HOME) return;
+      if (!path.resolve(env.CS_DEV_HOME).startsWith(path.resolve(os.tmpdir()))) return;
+      try {
+        rmSync(env.CS_DEV_HOME, { recursive: true, force: true });
+      } catch {
+        /* cleanup is best-effort; next run uses a fresh path */
+      }
+    };
     child.on('error', (err) => {
       console.error(`[gates] ${name} 无法启动：${err.message}`);
+      cleanupIsolatedDevHome();
       resolve({ ok: false, code: -1, ms: Date.now() - started });
     });
-    child.on('close', (code) => resolve({ ok: code === 0, code, ms: Date.now() - started }));
+    child.on('close', (code) => {
+      cleanupIsolatedDevHome();
+      resolve({ ok: code === 0, code, ms: Date.now() - started });
+    });
   });
 }
 
@@ -1578,6 +1611,9 @@ async function cmdSelftest() {
     if (gate.allowShard !== undefined && typeof gate.allowShard !== 'boolean') {
       problems.push(`[selftest] 门禁 ${name} 的 allowShard 不是布尔值`);
     }
+    if (gate.isolatedDevHome !== undefined && typeof gate.isolatedDevHome !== 'boolean') {
+      problems.push(`[selftest] 门禁 ${name} 的 isolatedDevHome 不是布尔值`);
+    }
     if (
       gate.shardOnlyIndex !== undefined &&
       (typeof gate.shardOnlyIndex !== 'number' || !Number.isSafeInteger(gate.shardOnlyIndex) || gate.shardOnlyIndex < 1)
@@ -1599,6 +1635,27 @@ async function cmdSelftest() {
       if (GATES[dep]?.shardOnlyIndex !== undefined) {
         problems.push(`[selftest] 门禁 ${name} 的硬依赖 needs 指向了仅主分片门禁 ${dep}`);
       }
+    }
+  }
+  const harnessGate = GATES['harness:e2e'];
+  if (!harnessGate?.isolatedDevHome) {
+    problems.push('[selftest] harness:e2e 必须注入独立 CS_DEV_HOME');
+  } else {
+    const harnessInvocation = resolveGateInvocation(harnessGate, { baseEnv: { PATH: process.env.PATH } });
+    if (!harnessInvocation.env.CS_DEV_HOME || !path.isAbsolute(harnessInvocation.env.CS_DEV_HOME)) {
+      problems.push('[selftest] harness:e2e 未产生绝对路径 CS_DEV_HOME');
+    }
+    const harnessInvocationWithInherited = resolveGateInvocation(harnessGate, {
+      baseEnv: { PATH: process.env.PATH, CS_DEV_HOME: '/tmp/shared-harness-home' },
+    });
+    if (
+      harnessInvocationWithInherited.env.CS_DEV_HOME === '/tmp/shared-harness-home' ||
+      harnessInvocationWithInherited.env.CS_DEV_HOME === harnessInvocation.env.CS_DEV_HOME
+    ) {
+      problems.push('[selftest] harness:e2e 必须覆盖继承的 CS_DEV_HOME 并分配唯一临时目录');
+    }
+    if (!harnessGate.runAfterIfPresent?.includes('perf:budget')) {
+      problems.push('[selftest] harness:e2e 必须排在 perf:budget 之后');
     }
   }
 

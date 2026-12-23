@@ -20,6 +20,7 @@ export function maskSensitiveInlineText(text: string): string {
   //（对抗审核实测：这三条输入输出**完全相同**，凭据明文透出）。
   // 左边界放宽为「行首 / 非字母数字」；用非捕获组，避免多消耗一个字符。
   const keyBoundary = '(?:^|[^A-Za-z0-9])';
+  const keyName = `[A-Za-z0-9_.-]*?(?:${sensitiveName})`;
   const maskValue = (value: string): string => {
     if (!value) return value;
     // 方案词不是凭据：避免 `Authorization: Bearer …` 被二次规则打成 `Bear**`。
@@ -37,18 +38,18 @@ export function maskSensitiveInlineText(text: string): string {
       // ①b HTTP 认证方案（Basic/Digest/Negotiate）：只遮 `Bearer` 会让
       //    `Authorization: Basic dXNlcjpwYXNz` 的 base64 凭据原样透出（可逆）。
       .replace(
-        /(\b(?:Basic|Digest|Negotiate)\s+)([A-Za-z0-9+/=._~-]{6,})/gi,
+        /(\b(?:Basic|Digest|Negotiate)\s+)([A-Za-z0-9+/=._~-]{4,})/gi,
         (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
       )
       // ② 值带引号（`token: "ghp_…"` / `key='…'`）—— 必须先于③：③的值字符类
       //    排除了引号，遇到带引号的值会匹配零字符而整条漏网（本文件单测实测踩到）。
       .replace(
-        new RegExp(`(${keyBoundary}(?:${sensitiveName})\\s*[:=]\\s*)(["'])([^"']*)(["'])`, 'gi'),
+        new RegExp(`(${keyBoundary}${keyName}\\s*[:=]\\s*)(["'])([^"']*)(["'])`, 'gi'),
         (_m, p1: string, q1: string, p2: string, q2: string) => `${p1}${q1}${maskValue(p2)}${q2}`,
       )
-      // ③ 裸值（`api_key=sk-…` / `db_password=…`）
+      // ③ 裸值（`api_key=sk-…` / `db_password=…` / `CODEBUDDY_AUTH_TOKEN=…`）
       .replace(
-        new RegExp(`(${keyBoundary}(?:${sensitiveName})\\s*[:=]\\s*)([^\\s,;"'&]+)`, 'gi'),
+        new RegExp(`(${keyBoundary}${keyName}\\s*[:=]\\s*)([^\\s,;"'&]+)`, 'gi'),
         (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
       )
       // ④ JSON 形态（`"api_key": "sk-…"` / `"proxy-authorization": "…"`）——
@@ -63,7 +64,7 @@ export function maskSensitiveInlineText(text: string): string {
         (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
       )
       .replace(
-        new RegExp(`(${keyBoundary}(?:${sensitiveName})\\s*[:=]\\s*)(["'])([^"']*)$`, 'gi'),
+        new RegExp(`(${keyBoundary}${keyName}\\s*[:=]\\s*)(["'])([^"']*)$`, 'gi'),
         (_m, p1: string, q1: string, p2: string) => `${p1}${q1}${maskValue(p2)}`,
       )
       // ⑤ 裸 JWT（无 `Bearer ` 前缀）：`eyJ…` 是 `{"` 的 base64 开头，三段点分。

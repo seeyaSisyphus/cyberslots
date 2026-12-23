@@ -4,7 +4,7 @@ import type { Page } from 'playwright-core';
 
 import { describe, expect, it } from 'vitest';
 
-import { settleDomQuiet } from './domQuiet';
+import { settleDomQuiet, settleDomQuietDetailed } from './domQuiet';
 
 function continuousMutationPage(): {
   page: Page;
@@ -60,9 +60,12 @@ describe('settleDomQuiet 真实页内 observer 生命周期', () => {
     // 变异点：删页内 hard cap/Node 清理 → observer.disconnected=false，本用例红。
     const world = continuousMutationPage();
     try {
+      const result = await settleDomQuietDetailed(world.page, 30);
+      expect(result).toEqual({ settled: false, reason: 'cap' });
       await settleDomQuiet(world.page, 30);
-      expect(world.observers).toHaveLength(1);
+      expect(world.observers).toHaveLength(2);
       expect(world.observers[0]?.disconnected).toBe(true);
+      expect(world.observers[1]?.disconnected).toBe(true);
     } finally {
       world.stop();
     }
@@ -73,10 +76,10 @@ describe('settleDomQuiet 真实页内 observer 生命周期', () => {
     const world = continuousMutationPage();
     const ctl = new AbortController();
     try {
-      const pending = settleDomQuiet(world.page, 1_000, ctl.signal);
+      const pending = settleDomQuietDetailed(world.page, 1_000, ctl.signal);
       expect(world.observers).toHaveLength(1);
       ctl.abort();
-      await pending;
+      await expect(pending).resolves.toEqual({ settled: false, reason: 'aborted' });
       expect(world.observers[0]?.disconnected).toBe(true);
     } finally {
       world.stop();

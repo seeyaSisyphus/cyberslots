@@ -235,7 +235,7 @@ export class OmpTransport {
     this.child = child;
     const childPid = child.pid;
     if (childPid) trackAppChildPid(childPid);
-    if (childPid && process.platform === 'darwin') {
+    if (childPid) {
       registerDarwinManagedChild({
         pid: childPid,
         pathHint: managedChildPathHint(command, args, 'omp'),

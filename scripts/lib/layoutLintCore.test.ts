@@ -75,7 +75,7 @@ describe('layoutLintCore 几何扫描内核', () => {
     expect(res.ok).toBe(false);
     expect(res.violations).toHaveLength(1);
     expect(res.violations[0].rule).toBe('align-group-drift');
-    expect(res.violations[0].deltaPx).toBe(0.6);
+    expect((res.violations[0] as { deltaPx?: number }).deltaPx).toBe(0.6);
   });
 
   it('A3 并排顶栏中线 + data-optical-offset 显式扣除后再验 0.5px 残差', () => {
@@ -101,7 +101,7 @@ describe('layoutLintCore 几何扫描内核', () => {
     const badRes = runLayoutLintInPage(root);
     expect(badRes.ok).toBe(false);
     expect(badRes.violations[0].rule).toBe('topbar-axis-drift');
-    expect(badRes.violations[0].deltaPx).toBe(0.8);
+    expect((badRes.violations[0] as { deltaPx?: number }).deltaPx).toBe(0.8);
   });
 
   it('D4 叠线检测：捕获伪元素 ::after（如 card-sweep）与相邻 border-t 同位叠线', () => {
@@ -193,7 +193,7 @@ describe('layoutLintCore 几何扫描内核', () => {
     const bad = runLayoutLintInPage(host);
     expect(bad.ok).toBe(false);
     expect(bad.violations[0].rule).toBe('center-title-drift');
-    expect(bad.violations[0].deltaPx).toBe(8);
+    expect((bad.violations[0] as { deltaPx?: number }).deltaPx).toBe(8);
   });
 
   it('buildInjectableLintScript 生成语法合法的自包含注入脚本', () => {
@@ -250,6 +250,87 @@ describe('layoutLintCore 几何扫描内核', () => {
     expect(res.stats.linesFound).toBe(2);
   });
 
+  it('A1 同列壳内容轴与滚动条槽位均有可失败的反例', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const first = document.createElement('div');
+    first.setAttribute('data-column-shell', 'workspace');
+    const second = document.createElement('div');
+    second.setAttribute('data-column-shell', 'workspace');
+    root.append(first, second);
+    mockRect(first, { left: 0, top: 0, width: 200, height: 30 });
+    mockRect(second, { left: 0.6, top: 40, width: 200, height: 30 });
+    const columnResult = runLayoutLintInPage(root);
+    expect(columnResult.violations.some((v) => v.axiom === 'A1' && v.rule === 'column-shell-drift')).toBe(true);
+
+    document.body.innerHTML = '';
+    const scroll = document.createElement('div');
+    const sibling = document.createElement('div');
+    scroll.setAttribute('data-scroll-pair', 'editor');
+    sibling.setAttribute('data-scroll-pair', 'editor');
+    document.body.append(scroll, sibling);
+    mockRect(scroll, { left: 0, top: 0, width: 100, height: 100 });
+    mockRect(sibling, { left: 120, top: 0, width: 100, height: 100 });
+    Object.defineProperty(scroll, 'offsetWidth', { value: 100 });
+    Object.defineProperty(scroll, 'clientWidth', { value: 92 });
+    Object.defineProperty(sibling, 'offsetWidth', { value: 100 });
+    Object.defineProperty(sibling, 'clientWidth', { value: 100 });
+    let gutter = '';
+    vi.spyOn(window, 'getComputedStyle').mockImplementation(() => ({ scrollbarGutter: gutter }) as CSSStyleDeclaration);
+    const scrollResult = runLayoutLintInPage(document.body);
+    expect(scrollResult.violations.some((v) => v.axiom === 'A1' && v.rule === 'scrollbar-slot-asymmetry')).toBe(true);
+    gutter = 'stable both-edges';
+    const legalBothEdges = runLayoutLintInPage(document.body);
+    expect(legalBothEdges.violations.some((v) => v.rule === 'scrollbar-slot-asymmetry')).toBe(false);
+  });
+
+  it('visibility / dpr / zoom / 裁剪祖先 / content-visibility / offscreen 都判 blind', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    mockRect(root, { left: 10, top: 10, width: 200, height: 40 });
+    expect(runLayoutLintInPage(root, { zoomFactor: 1.25 })).toMatchObject({ ok: false, blind: true, reason: 'zoom-not-1' });
+
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    expect(runLayoutLintInPage(root)).toMatchObject({ ok: false, blind: true, reason: 'document-not-visible' });
+    visibility.mockRestore();
+
+    const dpr = vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(2);
+    expect(runLayoutLintInPage(root)).toMatchObject({ ok: false, blind: true, reason: 'dpr-not-1' });
+    dpr.mockRestore();
+
+    const clip = document.createElement('div');
+    clip.style.overflow = 'hidden';
+    document.body.appendChild(clip);
+    root.remove();
+    clip.appendChild(root);
+    vi.spyOn(clip, 'getBoundingClientRect').mockReturnValue({ width: 0, height: 0 } as DOMRect);
+    expect(runLayoutLintInPage(root)).toMatchObject({ ok: false, blind: true, reason: 'no-visible-elements' });
+    vi.restoreAllMocks();
+
+    clip.style.overflow = '';
+    root.style.contentVisibility = 'hidden';
+    expect(runLayoutLintInPage(root)).toMatchObject({ ok: false, blind: true, reason: 'no-visible-elements' });
+    root.style.contentVisibility = '';
+    mockRect(root, { left: 5000, top: 5000, width: 200, height: 40 });
+    expect(runLayoutLintInPage(root)).toMatchObject({ ok: false, blind: true, reason: 'offscreen' });
+  });
+
+  it('A1 列壳右缘不把原生滚动条加回几何宽度', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const first = document.createElement('div');
+    first.setAttribute('data-column-shell', 'shell');
+    const second = document.createElement('div');
+    second.setAttribute('data-column-shell', 'shell');
+    root.append(first, second);
+    mockRect(first, { left: 0, top: 0, width: 200, height: 30 });
+    mockRect(second, { left: 0, top: 40, width: 200, height: 30 });
+    Object.defineProperty(first, 'offsetWidth', { value: 200 });
+    Object.defineProperty(first, 'clientWidth', { value: 185 });
+    const result = runLayoutLintInPage(root);
+    expect(result.violations.some((v) => v.rule === 'column-shell-drift')).toBe(false);
+  });
+
   it('跳过祖先 opacity:0 或折叠 overflow:hidden(height:0) 子树；双端 stacked-divider 豁免不误报 stale', () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
@@ -295,5 +376,40 @@ describe('layoutLintCore 几何扫描内核', () => {
     expect(res.ok).toBe(true);
     expect(res.violations).toHaveLength(0);
     expect(res.staleExemptions).toHaveLength(0);
+  });
+
+  it('data-optical-offset 超出 ±3px 或 reason 不在受控枚举内必须判非法', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    mockRect(root, { left: 0, top: 0, width: 400, height: 200 });
+    const tooLarge = document.createElement('div');
+    tooLarge.setAttribute('data-optical-offset', 'y:+4px:chevron-glyph');
+    const unknownReason = document.createElement('div');
+    unknownReason.setAttribute('data-optical-offset', 'y:+1px:bypass');
+    const valid = document.createElement('div');
+    valid.setAttribute('data-optical-offset', 'y:+1px:chevron-glyph');
+    root.append(tooLarge, unknownReason, valid);
+    mockRect(tooLarge, { left: 10, top: 10, width: 80, height: 24 });
+    mockRect(unknownReason, { left: 110, top: 10, width: 80, height: 24 });
+    mockRect(valid, { left: 210, top: 10, width: 80, height: 24 });
+    const res = runLayoutLintInPage(root);
+    const invalid = res.violations.filter((v) => v.rule === 'invalid-optical-offset');
+    expect(invalid).toHaveLength(2);
+    expect(invalid.map((v) => v.detail).join(' ')).toContain('+4px');
+    expect(invalid.map((v) => v.detail).join(' ')).toContain('bypass');
+  });
+
+  it('隐藏选区或零可见元素必须 blind，不能假通过', () => {
+    const root = document.createElement('div');
+    root.style.display = 'none';
+    const child = document.createElement('button');
+    child.textContent = 'hidden';
+    root.appendChild(child);
+    document.body.appendChild(root);
+    mockRect(root, { left: 0, top: 0, width: 400, height: 200 });
+    mockRect(child, { left: 10, top: 10, width: 100, height: 30 });
+    const result = runLayoutLintInPage(root);
+    expect(result).toMatchObject({ ok: false, blind: true, reason: 'no-visible-elements' });
+    expect(result.stats.elementsScanned).toBe(0);
   });
 });

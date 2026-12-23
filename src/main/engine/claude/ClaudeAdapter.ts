@@ -686,7 +686,7 @@ export class ClaudeAdapter
           windowsHide: true,
         }) as ChildProcessWithoutNullStreams);
     this.child = child;
-    if (child.pid && !this.opts.createProcess && process.platform === 'darwin') {
+    if (child.pid && !this.opts.createProcess) {
       registerDarwinManagedChild({
         pid: child.pid,
         pathHint: managedChildPathHint(spec.command, spec.args, 'claude'),

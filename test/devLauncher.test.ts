@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ELECTRON_VITE_ENTRY, ENSURE_ELECTRON_ENTRY, parseDevArgs, resolveDevCdpPort, runDev } from '../scripts/dev.mjs';
 import { isDirectExecution } from '../scripts/module-main.mjs';
+import { resolveDevOutputRoot } from '../electron.vite.config';
 
 /**
  * dev 启动器契约：`npm run dev` / `dev:frozen` 必须在 Windows 与 Linux 上走同一条真实链路。
@@ -63,7 +64,13 @@ describe('dev 启动器：真实入口与参数', () => {
     expect(outcome).toMatchObject({ code: 0, signal: null, error: null, stage: 'electron-vite' });
     expect(calls).toHaveLength(2);
     expect(calls[0].args).toEqual([join(ROOT, ENSURE_ELECTRON_ENTRY), '--quiet']);
-    expect(calls[1].args).toEqual([join(ROOT, ELECTRON_VITE_ENTRY), 'dev', '--watch']);
+    expect(calls[1].args).toEqual([
+      join(ROOT, ELECTRON_VITE_ENTRY),
+      'dev',
+      '--watch',
+      '--entry',
+      join(ROOT, '.dev', 'electron-vite', 'main', 'index.js'),
+    ]);
     for (const call of calls) {
       expect(call.command).toBe(process.execPath);
       expect(call.options).toMatchObject({ cwd: ROOT, stdio: 'inherit', shell: false });
@@ -89,8 +96,22 @@ describe('dev 启动器：真实入口与参数', () => {
 
     runDev({ root: ROOT, argv: ['--watch'], env, spawn, ...quiet });
 
-    expect(calls[1].options.env).toBe(env);
+    expect(calls[1].options.env).not.toBe(env);
+    expect(calls[1].options.env?.PATH).toBe('/usr/bin');
+    expect(calls[1].options.env?.CS_DEV_OUT_DIR).toBe(join(ROOT, '.dev', 'electron-vite'));
+    expect(calls[1].options.env?.CS_DEV_APP_ROOT).toBe(ROOT);
     expect(calls[1].options.env?.HMR_OFF).toBeUndefined();
+  });
+
+  it('dev 与生产输出目录隔离，Harness 可指定仓外独立目录', () => {
+    expect(resolveDevOutputRoot('serve', {}, ROOT)).toBe(join(ROOT, '.dev', 'electron-vite'));
+    expect(resolveDevOutputRoot('serve', { CS_DEV_OUT_DIR: '/tmp/cs-harness-profile/out' }, ROOT)).toBe('/tmp/cs-harness-profile/out');
+    expect(resolveDevOutputRoot('build', {}, ROOT)).toBeUndefined();
+    expect(resolveDevOutputRoot('serve', {}, ROOT, ['preview'])).toBeUndefined();
+    expect(() => resolveDevOutputRoot('serve', { CS_DEV_OUT_DIR: 'out' }, ROOT)).toThrow('must be absolute');
+    const { spawn, calls } = fakeSpawn([{ status: 0 }, { status: 0 }]);
+    runDev({ root: ROOT, argv: ['--frozen'], env: { CS_DEV_OUT_DIR: '/tmp/cs-harness-profile/out' }, spawn, ...quiet });
+    expect(calls[1].args).toContain('/tmp/cs-harness-profile/out/main/index.js');
   });
 
   it('CS_DEV_CDP_PORT 合法端口时仅向 electron-vite dev 透传 --remoteDebuggingPort，非法/已手传则跳过并提示无效端口', () => {
@@ -103,7 +124,15 @@ describe('dev 启动器：真实入口与参数', () => {
     const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', CS_DEV_CDP_PORT: '9222' };
     const { spawn, calls } = fakeSpawn([{ status: 0 }, { status: 0 }]);
     runDev({ root: ROOT, argv: ['--watch'], env, spawn, ...quiet });
-    expect(calls[1].args).toEqual([join(ROOT, ELECTRON_VITE_ENTRY), 'dev', '--watch', '--remoteDebuggingPort', '9222']);
+    expect(calls[1].args).toEqual([
+      join(ROOT, ELECTRON_VITE_ENTRY),
+      'dev',
+      '--watch',
+      '--entry',
+      join(ROOT, '.dev', 'electron-vite', 'main', 'index.js'),
+      '--remoteDebuggingPort',
+      '9222',
+    ]);
 
     const errors: string[] = [];
     const bad = fakeSpawn([{ status: 0 }, { status: 0 }]);

@@ -32,6 +32,8 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+import { harnessEnabled, harnessProfileDirOf } from '../../devHarness/isolationPolicy';
+
 /** 会话存储布局（进日志/回执 extra，排障用：slug 规则与布局分支强相关）。 */
 export type OmpStorageLayout = 'default' | 'agentDirOverride' | 'profile';
 
@@ -69,6 +71,11 @@ function configDirName(env: NodeJS.ProcessEnv): string {
 
 /** 解析 omp 的会话存储位置（纯函数 + 一次 `existsSync`，见文件头第 5 条的 XDG 判定）。 */
 export function ompSessionStorage(env: NodeJS.ProcessEnv = process.env): OmpStorage {
+  const harnessProfile = harnessEnabled(env) ? harnessProfileDirOf(env) : '';
+  if (harnessProfile) {
+    const agentDir = join(harnessProfile, 'engine-homes', 'omp');
+    return { agentDir, sessionsRoot: join(agentDir, 'sessions'), layout: 'agentDirOverride', verified: true };
+  }
   const home = homedir();
   const base = join(home, configDirName(env));
   const agentDirEnv = env.PI_CODING_AGENT_DIR?.trim();

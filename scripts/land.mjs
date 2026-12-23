@@ -79,7 +79,11 @@ export function loadJson(filePath) {
   if (!existsSync(filePath)) {
     throw new Error(`缺少必需配置文件：${filePath}`);
   }
-  return JSON.parse(readFileSync(filePath, 'utf8'));
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    throw new Error(`${filePath} 不是合法 JSON（不可跳过）：${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export function matchSeamPacks(changedFiles, packsConfig) {
@@ -125,6 +129,11 @@ function validateConfigsExist(cwd, seamConfig, loadConfig) {
     for (const sc of pack.scripts ?? []) {
       if (!existsSync(path.join(cwd, sc))) {
         throw new Error(`seam-packs.json (${pack.id}) 指向不存在脚本：${sc}`);
+      }
+    }
+    for (const e2e of pack.e2e ?? []) {
+      if (!existsSync(path.join(cwd, e2e))) {
+        throw new Error(`seam-packs.json (${pack.id}) 指向不存在 E2E：${e2e}`);
       }
     }
   }
@@ -306,11 +315,17 @@ export function executeLand(options = {}) {
       packScripts.push(sc);
       seamScripts.push(sc);
     }
+    const e2eTargets = [...(pack.e2e ?? [])];
     seamPackReceipts.push({
       id: pack.id,
       hits: pack.hits,
       vitestCount: packVitest.length,
       scripts: packScripts,
+      e2e: {
+        targets: e2eTargets,
+        skipped: e2eTargets.length > 0,
+        ...(e2eTargets.length > 0 ? { reason: 'land 只执行内存级回归；活体 E2E 走 npm run test:e2e 或 check:seam --e2e' } : {}),
+      },
     });
   }
   const uniqueSeamVitest = [...new Set(seamVitestTargets)];
@@ -431,6 +446,8 @@ function selftest() {
     writeFileSync(path.join(mainDir, 'src', 'main', 'browser', 'performanceTool.test.ts'), '// test\n');
     writeFileSync(path.join(mainDir, 'test', 'snapshot', 'kimi.replay.test.ts'), '// replay\n');
     writeFileSync(path.join(mainDir, 'test', 'snapshots', 'kimi', 'basic-turn', 'expected.json'), '{"ok":true}\n');
+    mkdirSync(path.join(mainDir, 'test', 'e2e'), { recursive: true });
+    writeFileSync(path.join(mainDir, 'test', 'e2e', 'sample.scenario.ts'), 'export {};\n');
     writeFileSync(
       path.join(mainDir, 'scripts', 'seam-packs.json'),
       JSON.stringify({
@@ -441,6 +458,7 @@ function selftest() {
             patterns: ['src/shared/messageFold*'],
             vitest: ['test/snapshot'],
             scripts: ['scripts/check-message-fold.mjs'],
+            e2e: ['test/e2e/sample.scenario.ts'],
           },
         ],
       }),
@@ -522,6 +540,37 @@ function selftest() {
     const okRes = executeLand({ cwd: wtDir, skipMerge: true });
     assert(okRes.receipt.passed === true && existsSync(okRes.receiptPath), '独立 Behavior-Change + 独立 P2 flip 提交必须通过并写入回执');
     assert(okRes.receipt.seamPacks.some((p) => p.id === 'engine-ir-lifecycle-session-shared'), '回执应记录命中的接缝包');
+    const e2eReceipt = okRes.receipt.seamPacks.find((p) => p.id === 'engine-ir-lifecycle-session-shared')?.e2e;
+    assert(
+      e2eReceipt?.targets?.includes('test/e2e/sample.scenario.ts') && e2eReceipt?.skipped === true,
+      '回执必须记录接缝 E2E 目标与内存级跳过说明',
+    );
+    const seamConfigPath = path.join(wtDir, 'scripts', 'seam-packs.json');
+    const originalSeamConfig = readFileSync(seamConfigPath, 'utf8');
+    const brokenSeamConfig = JSON.parse(originalSeamConfig);
+    brokenSeamConfig.packs[0].e2e.push('test/e2e/missing.scenario.ts');
+    writeFileSync(seamConfigPath, JSON.stringify(brokenSeamConfig, null, 2));
+    git(wtDir, ['add', 'scripts/seam-packs.json']);
+    git(wtDir, ['commit', '-m', 'chore: point seam e2e target to missing file']);
+    let missingE2eRejected = false;
+    try {
+      executeLand({ cwd: wtDir, skipMerge: true });
+    } catch (err) {
+      missingE2eRejected = String(err.message).includes('不存在 E2E');
+    }
+    assert(missingE2eRejected, 'seam e2e 目标不存在时必须 fail-closed 报错');
+    writeFileSync(seamConfigPath, originalSeamConfig);
+    git(wtDir, ['add', 'scripts/seam-packs.json']);
+    git(wtDir, ['commit', '-m', 'chore: restore seam e2e target']);
+    writeFileSync(seamConfigPath, '{not-json');
+    let invalidJsonRejected = false;
+    try {
+      loadJson(seamConfigPath);
+    } catch (err) {
+      invalidJsonRejected = String(err.message).includes('不是合法 JSON') && String(err.message).includes('seam-packs.json');
+    }
+    assert(invalidJsonRejected, '非 JSON 配置不得静默跳过，错误必须点名文件');
+    writeFileSync(seamConfigPath, originalSeamConfig);
     assert(okRes.receipt.checks.some((c) => c.name === 'ci-static' && c.ok), '回执必须记录 ci-static');
     assert(okRes.receipt.checks.some((c) => c.name === 'vitest-related' && c.ok), '回执必须记录 vitest-related');
     assert(okRes.receipt.checks.some((c) => c.name === 'seam-packs-vitest' && c.ok), '回执必须记录 seam-packs-vitest');

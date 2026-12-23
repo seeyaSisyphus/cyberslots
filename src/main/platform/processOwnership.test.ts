@@ -23,6 +23,8 @@ import { log } from '../log/logger';
 import {
   beginDarwinRegistryWatchdogShutdown,
   flushManagedChildRegistryForTest,
+  getKnownManagedChildPids,
+  getKnownManagedChildren,
   initManagedChildrenRegistry,
   managedChildPathHint,
   readDarwinProcessIdentitySync,
@@ -30,6 +32,8 @@ import {
   registerDarwinManagedChild,
   resetDarwinRegistryWatchdogForTest,
   stopDarwinRegistryWatchdog,
+  trackAppChildPid,
+  untrackAppChildPid,
   stopDarwinRegistryWatchdogAsync,
   updateManagedChildRecordsSync,
 } from './processOwnership';
@@ -42,6 +46,7 @@ function tempDir(): string {
 }
 
 afterEach(() => {
+  for (const pid of getKnownManagedChildPids()) untrackAppChildPid(pid);
   identityMock.mockReset();
   spawnRegistryWatchdogMock.mockReset();
   initManagedChildrenRegistry(undefined);
@@ -121,6 +126,33 @@ describe('processOwnership registry locking and identity retry', () => {
     await flushManagedChildRegistryForTest();
     expect(identityMock).toHaveBeenCalledTimes(2);
     expect(readManagedChildRecords(file)[0]?.childIdentity).toBe('ps:child-after-retry');
+  });
+
+  it('内存态登记跨平台保留 PID + 启动身份，摘除时成对清理', async () => {
+    const file = join(tempDir(), 'children.json');
+    trackAppChildPid(7101, 'linux:12345');
+    trackAppChildPid(7102);
+    identityMock.mockResolvedValue('linux:67890');
+    registerDarwinManagedChild({
+      pid: 7103,
+      ppid: 1,
+      parentIdentity: 'ps:parent',
+      pathHint: 'opencode',
+      kind: 'opencode-serve',
+      filePath: file,
+    });
+    await flushManagedChildRegistryForTest();
+    expect(getKnownManagedChildren()).toEqual(
+      expect.arrayContaining([
+        { pid: 7101, identity: 'linux:12345' },
+        { pid: 7102 },
+        { pid: 7103, identity: 'linux:67890' },
+      ]),
+    );
+    untrackAppChildPid(7101);
+    expect(getKnownManagedChildren().some((item) => item.pid === 7101)).toBe(false);
+    for (const pid of [7102, 7103]) untrackAppChildPid(pid);
+    expect(getKnownManagedChildren()).toEqual([]);
   });
 
   it('managedChildPathHint 对解释器+脚本取入口文件基名，对直启二进制取自身基名', () => {

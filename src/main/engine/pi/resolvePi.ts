@@ -458,8 +458,10 @@ export function piCliIdentity(explicitPath?: string, opts?: { timeoutMs?: number
  *  settings.json）由 Pi 自己读写；本程序只经 RPC 的**会话级**通道改模型/档位
  *  （会话级生效、不写用户全局设置：1.6.0 的 RPC 面 `set_thinking_level` 直接调
  *  `session.setThinkingLevel()`，没有持久化开关，`modes/rpc/rpc-mode.js` 实证）。 */
+import { harnessEngineEnv } from '../../devHarness';
+
 export function piSpawnEnv(): NodeJS.ProcessEnv {
-  return { ...process.env };
+  return harnessEngineEnv('pi', process.env);
 }
 
 /** 版本探测（共享状态机；缓存键 = 显式 CLI 路径）。 */

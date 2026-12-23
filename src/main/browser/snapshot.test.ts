@@ -53,6 +53,35 @@ describe('UidRegistry', () => {
     expect(r.size).toBe(0);
     expect(r.resolve(1)).toBeUndefined();
   });
+
+  it('导出的 uid 身份可跨连接恢复，且 next 单调不复用旧号', () => {
+    const first = new UidRegistry();
+    const uid = first.getOrAssign('L1_10');
+    first.setFingerprint(uid, { role: 'button', name: 'Save', inputType: undefined });
+    const exported = first.exportEntries();
+    const second = new UidRegistry();
+    second.restoreEntries(exported);
+    expect(second.getOrAssign('L1_10')).toBe(uid);
+    expect(second.fingerprintOf(uid)).toMatchObject({ role: 'button', name: 'Save' });
+    expect(second.getOrAssign('L1_11')).toBeGreaterThan(uid);
+    second.restoreEntries([{ uid: 1, key: 'fake', fingerprint: { role: 'textbox', name: 'x', inputType: 'text' } }]);
+    expect(second.resolve(1)).toBe('L1_10');
+    expect(second.resolve(2)).toBe('L1_11');
+  });
+
+  it('页面重载后凭水位续号，旧 uid 绝不会分配给新节点', () => {
+    const first = new UidRegistry();
+    first.getOrAssign('L1_10');
+    first.getOrAssign('L1_11');
+    expect(first.exportNext()).toBe(3);
+    const reloaded = new UidRegistry();
+    reloaded.reserveNext(first.exportNext());
+    expect(reloaded.resolve(1)).toBeUndefined();
+    expect(reloaded.getOrAssign('L2_1')).toBe(3);
+    expect(reloaded.getOrAssign('L2_2')).toBe(4);
+    reloaded.reserveNext(2);
+    expect(reloaded.exportNext()).toBe(5);
+  });
 });
 
 describe('isPasswordField / isInteresting', () => {

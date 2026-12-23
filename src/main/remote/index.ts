@@ -76,7 +76,12 @@ export function initRemoteSafely(deps: RemoteInitDeps, onError: (err: unknown) =
   } catch (err) {
     if (service) {
       try {
-        service.dispose();
+        const disposal = typeof service!.disposeAsync === 'function' ? service!.disposeAsync() : service!.dispose();
+        if (disposal && typeof (disposal as Promise<void>).catch === 'function') {
+          void (disposal as Promise<void>).catch((disposeErr) => {
+            log.warn(SCOPE, 'dispose after failed remote init threw', undefined, disposeErr);
+          });
+        }
       } catch (disposeErr) {
         log.warn(SCOPE, 'dispose after failed remote init threw', undefined, disposeErr);
       }

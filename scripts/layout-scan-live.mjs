@@ -81,25 +81,21 @@ export function selectTargetPage(pages, urlFilter = null) {
     );
   });
   if (candidates.length === 0) return null;
+  const isAppPage = (u) =>
+    (u.startsWith('file://') || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//.test(u)) &&
+    !u.includes('popup.html') &&
+    !u.startsWith('devtools://') &&
+    !u.startsWith('chrome') &&
+    !u.startsWith('edge');
   if (urlFilter) {
     return (
       candidates.find((p) => {
         const u = typeof p.url === 'function' ? p.url() : String(p.url || '');
-        return u.includes(urlFilter);
+        return isAppPage(u) && u.includes(urlFilter);
       }) || null
     );
   }
-  const isAppPage = (u) =>
-    (u.startsWith('file://') || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//.test(u)) &&
-    !u.includes('popup.html');
-  return (
-    candidates.find((p) => isAppPage(typeof p.url === 'function' ? p.url() : String(p.url || ''))) ||
-    candidates.find((p) => {
-      const u = typeof p.url === 'function' ? p.url() : String(p.url || '');
-      return !u.includes('popup.html');
-    }) ||
-    candidates[0]
-  );
+  return candidates.find((p) => isAppPage(typeof p.url === 'function' ? p.url() : String(p.url || ''))) || null;
 }
 
 export function formatReportSummary(result, meta = {}) {
@@ -115,6 +111,10 @@ export function formatReportSummary(result, meta = {}) {
   );
   if (meta.url) lines.push(`  目标页：${meta.url}`);
   if (meta.screenshotPath) lines.push(`  标注截图：${meta.screenshotPath}`);
+  if (result.blind) {
+    lines.push(`  结果：BLIND（${result.reason ?? 'unknown'} — 未据此判定通过）`);
+    return lines.join('\n');
+  }
   if (result.ok) {
     lines.push('  结果：OK（0 几何违规，0 陈旧豁免）');
     return lines.join('\n');
@@ -162,6 +162,20 @@ function runSelftest() {
     console.error('layout-scan-live --selftest: FAIL (不应回落到 devtools 页面)');
     process.exit(1);
   }
+  if (
+    selectTargetPage([
+      { url: 'devtools://devtools/bundled/inspector.html' },
+      { url: 'https://example.com/' },
+      { url: 'http://localhost:7777/popup.html' },
+    ]) !== null
+  ) {
+    console.error('layout-scan-live --selftest: FAIL (非 CyberSlots 页面不得作为回退目标)');
+    process.exit(1);
+  }
+  if (selectTargetPage([{ url: 'https://example.com/' }], 'example.com') !== null) {
+    console.error('layout-scan-live --selftest: FAIL (urlFilter 不得放宽到非应用页)');
+    process.exit(1);
+  }
   const inj = buildInjectableLintScript();
   const ov = buildOverlayHighlightScript([
     { rule: 'topbar-axis-drift', axiom: 'A3', rect: { left: 10, top: 20, width: 50, height: 30 }, detail: 'd' },
@@ -180,6 +194,11 @@ function runSelftest() {
   });
   if (!summary.includes('公理 A3') || !summary.includes('topbar-axis-drift')) {
     console.error('layout-scan-live --selftest: FAIL (摘要分组格式异常)');
+    process.exit(1);
+  }
+  const blindSummary = formatReportSummary({ ok: false, blind: true, reason: 'document-not-visible', violations: [], staleExemptions: [], stats: {} });
+  if (!blindSummary.includes('BLIND') || blindSummary.includes('FAIL')) {
+    console.error('layout-scan-live --selftest: FAIL (blind 摘要口径异常)');
     process.exit(1);
   }
   console.log('layout-scan-live --selftest: OK（参数校验 + 目标页筛选 + 注入/叠加脚本 + 公理分组摘要正常）');
@@ -214,13 +233,27 @@ async function runLive(args) {
     }
 
     await target.evaluate(buildInjectableLintScript());
+    const zoomFactor = await target
+      .evaluate(async () => {
+        try {
+          const value = await globalThis.cyberslots?.appZoomGet?.();
+          return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+        } catch {
+          return null;
+        }
+      })
+      .catch(() => null);
+    if (zoomFactor === null) {
+      console.error('[layout-scan-live] 无法读取 appZoomGet，拒绝在未知缩放下判定布局（fail-closed）。');
+      return 2;
+    }
     const result = await target.evaluate(
-      ({ sel }) => {
+      ({ sel, zoom }) => {
         const root = sel ? document.querySelector(sel) : document.body;
         if (!root) return { ok: false, error: `selector not found: ${sel}`, violations: [], staleExemptions: [], stats: {} };
-        return window.__CS_LAYOUT_LINT__(root);
+        return window.__CS_LAYOUT_LINT__(root, { zoomFactor: zoom });
       },
-      { sel: args.selector },
+      { sel: args.selector, zoom: zoomFactor },
     );
     if (result.error) {
       console.error(`[layout-scan-live] ${result.error}`);
@@ -256,7 +289,7 @@ async function runLive(args) {
     } else {
       console.log(formatReportSummary(result, { url: target.url(), screenshotPath }));
     }
-    return result.ok ? 0 : 1;
+    return result.blind ? 3 : result.ok ? 0 : 1;
   } finally {
     await browser.close().catch(() => {});
   }

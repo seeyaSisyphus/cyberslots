@@ -9,3 +9,6 @@ export const warmAntigravityAccountCatalog = () => ({
   raw: Promise.resolve({ models: [] }),
   settled: Promise.resolve(null),
 });
+
+export const diffAntigravityPoolRemoteInvalidations = (): 'all' => 'all';
+export type RemoteService = import('./remote').RemoteService;
