@@ -319,7 +319,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     await act(async () => root.unmount());
     host.remove();
   });
-  it('正确渲染 Kimi 套餐余量并保证百分比与恢复时间网格结构对齐', async () => {
+  it('正确渲染 Kimi 5 小时、周与月套餐余量并保持网格对齐', async () => {
     const mockUsageStats: UsageStatsResult = {
       bucketMs: 86400000,
       buckets: [],
@@ -340,6 +340,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
             tiers: [
               { name: 'five_hour', utilization: 0, resetsAt: Date.now() + 17640000 }, // 4h54m
               { name: 'weekly', utilization: 23, resetsAt: Date.now() + 518400000 },  // 6d0h
+              { name: 'monthly', utilization: 88, resetsAt: Date.now() + 2592000000 }, // 30d0h
             ],
           },
         ];
@@ -359,21 +360,22 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     expect(host.textContent).toContain('Kimi');
     expect(host.textContent).toContain('5小时');
     expect(host.textContent).toContain('7天');
-    expect(host.textContent).toContain('0%');
-    expect(host.textContent).toContain('23%');
+    expect(host.textContent).toContain('月额度');
     expect(host.textContent).toContain('恢复');
 
     // 验证 Grid 布局与两列对齐类名
     const grid = host.querySelector('.grid-cols-\\[1fr_auto_auto\\]');
     expect(grid).toBeTruthy();
 
+    // 百分比单元格按剩余显示（已用 0/23/88 → 剩 100/77/12），并带「剩」标签。
     const percentSpans = grid?.querySelectorAll('.justify-self-end.text-right');
-    expect(percentSpans?.length).toBe(2);
+    expect(Array.from(percentSpans ?? []).map((n) => n.textContent)).toEqual(['剩100%', '剩77%', '剩12%']);
 
     const resetSpans = grid?.querySelectorAll('.justify-self-start.text-left');
-    expect(resetSpans?.length).toBe(2);
+    expect(resetSpans?.length).toBe(3);
     expect(resetSpans?.[0]?.textContent).toContain('恢复');
     expect(resetSpans?.[1]?.textContent).toContain('恢复');
+    expect(resetSpans?.[2]?.textContent).toContain('恢复');
 
     await act(async () => root.unmount());
     host.remove();

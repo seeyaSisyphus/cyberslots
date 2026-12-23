@@ -1097,6 +1097,8 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   usageQuotaBalance: 'Balance',
   usageQuota5h: '5h',
   usageQuota7d: '7d',
+  usageQuotaMonthly: 'Monthly',
+  usageQuotaLeft: 'left',
   usageQuotaResets: 'resets {cd}',
   usageQuotaChecking: 'Checking quota…',
   usageTrendShort: 'Trend',

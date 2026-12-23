@@ -1098,6 +1098,8 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   usageQuotaBalance: '余额',
   usageQuota5h: '5小时',
   usageQuota7d: '7天',
+  usageQuotaMonthly: '月额度',
+  usageQuotaLeft: '剩',
   usageQuotaResets: '恢复 {cd}',
   usageQuotaChecking: '额度查询中…',
   usageTrendShort: '使用趋势',

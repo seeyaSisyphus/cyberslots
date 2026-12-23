@@ -1103,6 +1103,8 @@ export interface MobileOnlyTranslations {
   usageQuotaBalance: string;
   usageQuota5h: string;
   usageQuota7d: string;
+  usageQuotaMonthly: string;
+  usageQuotaLeft: string;
   usageQuotaResets: string;
   usageQuotaChecking: string;
   usageTrendShort: string;

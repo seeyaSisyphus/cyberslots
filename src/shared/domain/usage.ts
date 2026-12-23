@@ -349,7 +349,7 @@ export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';
 
 /** Token Plan 单个时间窗（kimi / minimax coding plan）。 */
 export interface QuotaTierInfo {
-  name: 'five_hour' | 'weekly';
+  name: 'five_hour' | 'weekly' | 'monthly';
   /** 已用百分比 0–100。 */
   utilization: number;
   /** 窗口重置时刻（ms）；缺省 = 接口未给。 */

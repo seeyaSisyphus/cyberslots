@@ -54,13 +54,6 @@ export const FLYOUT_QUOTA_GRID_CLS = 'grid grid-cols-[1fr_48px_62px] gap-x-2 ite
 
 // -------------------------------------------------------------- helpers
 
-/** 已用百分比 → 颜色（离上限越近越警示）。 */
-function utilColor(u: number): string {
-  if (u >= 90) return 'text-err';
-  if (u >= 70) return 'text-warn';
-  return 'text-ok';
-}
-
 /** 剩余百分比 → 颜色（>30 绿 / 10–30 橙 / <10 红）。 */
 function remainColor(remain: number): string {
   if (remain > 30) return 'text-ok';
@@ -564,8 +557,9 @@ export function OmpAccountsGrid({
 
 // ------------------------------------------------------------ quota row
 
-/** 单个供应商余量行：kimi/minimax = 「5小时: X% ⏱4h7m · 7天: Y% ⏱1d2h」，
- *  deepseek = 「余额 ¥123.45」。roomy = 大窗宽松排版（字号/间距加大），
+/** 单个供应商余量行：kimi/minimax = 「5小时 剩X% ⏱4h7m · 7天 剩Y% ⏱1d2h · 月额度 剩Z%」，
+ *  deepseek = 「余额 ¥123.45」。时间窗统一展示剩余百分比（与 OMP / Antigravity 行同口径，
+ *  同一张卡里不混用「已用」与「剩余」）。roomy = 大窗宽松排版（字号/间距加大），
  *  缺省为悬浮小窗的紧凑排版。 */
 export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }): JSX.Element {
   const t = useT();
@@ -604,13 +598,17 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
         <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-1 flex-col gap-1'}`}>
           {(q.tiers ?? []).map((tier) => {
             const cd = countdown(tier.resetsAt);
+            const label = tier.name === 'five_hour' ? t('quota5h') : tier.name === 'monthly' ? t('quotaMonthly') : t('quota7d');
+            // 接口给的是已用百分比，展示统一换算为「剩 X%」。
+            const remain = Math.min(100, Math.max(0, Math.round(100 - tier.utilization)));
             return roomy ? (
               /* 宽松模式：各段定宽成列 — 多个供应商行的窗口标签/百分比/
                  倒计时纵向对齐（百分比列右对齐，% 号跨行对齐）。 */
               <span key={tier.name} className="flex w-52 items-center whitespace-nowrap">
-                <span className="w-14 text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
-                <span className={`w-12 text-right font-semibold tabular-nums ${utilColor(tier.utilization)}`}>
-                  {Math.round(tier.utilization)}%
+                <span className="w-14 text-ink-faint">{label}</span>
+                <span className={`w-12 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
+                  <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
+                  {remain}%
                 </span>
                 {cd && (
                   <span className="ml-2 flex items-center gap-0.5 text-ink-faint">
@@ -622,9 +620,10 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
             ) : (
               /* 紧凑模式（悬浮小窗）：与 Antigravity 共用三列同轴网格，尾列右贴卡片边缘 */
               <span key={tier.name} className={FLYOUT_QUOTA_GRID_CLS}>
-                <span className="truncate text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
-                <span className={`text-right font-semibold tabular-nums ${utilColor(tier.utilization)}`}>
-                  {Math.round(tier.utilization)}%
+                <span className="truncate text-ink-faint">{label}</span>
+                <span className={`text-right font-semibold tabular-nums ${remainColor(remain)}`}>
+                  <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
+                  {remain}%
                 </span>
                 <span className="flex items-center justify-end gap-0.5 tabular-nums text-ink-faint">
                   {cd && (

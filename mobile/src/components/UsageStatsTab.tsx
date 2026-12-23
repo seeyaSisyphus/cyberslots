@@ -793,16 +793,26 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
         <div className={`mt-1 grid ${hasAnyCd ? 'grid-cols-[1fr_auto_auto]' : 'grid-cols-[1fr_auto]'} items-center gap-x-2.5 gap-y-1 tabular-nums`}>
           {tiers.map((tier, idx) => {
             const cd = tierCds[idx];
+            const label = tier.name === 'five_hour'
+              ? translate('usageQuota5h', undefined, loc)
+              : tier.name === 'monthly'
+                ? translate('usageQuotaMonthly', undefined, loc)
+                : translate('usageQuota7d', undefined, loc);
+            // 接口给的是已用百分比，展示统一换算为「剩 X%」（与桌面同口径）。
+            const remain = Math.min(100, Math.max(0, Math.round(100 - tier.utilization)));
             return (
               <Fragment key={tier.name}>
                 <span style={{ color: 'var(--ink-faint)' }}>
-                  {tier.name === 'five_hour' ? translate('usageQuota5h', undefined, loc) : translate('usageQuota7d', undefined, loc)}
+                  {label}
                 </span>
                 <span
                   className="justify-self-end text-right font-medium"
-                  style={{ color: tier.utilization >= 90 ? 'var(--err)' : tier.utilization >= 70 ? 'var(--warn)' : 'var(--ok)' }}
+                  style={{ color: remain > 30 ? 'var(--ok)' : remain > 10 ? 'var(--warn)' : 'var(--err)' }}
                 >
-                  {Math.round(tier.utilization)}%
+                  <span className="mr-0.5 text-[0.85em] font-normal" style={{ color: 'var(--ink-faint)' }}>
+                    {translate('usageQuotaLeft', undefined, loc)}
+                  </span>
+                  {remain}%
                 </span>
                 {hasAnyCd && (
                   <span className="justify-self-start text-left" style={{ color: 'var(--ink-faint)' }}>

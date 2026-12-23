@@ -1,6 +1,6 @@
 /**
  * providerQuota — 供应商套餐余量/余额查询（对照 cc-switch 的接口口径）：
- * - Kimi For Coding：GET api.kimi.com/coding/v1/usages（5小时窗 + 周窗）
+ * - Kimi For Coding：GET api.kimi.com/coding/v1/usages（5小时窗 + 按 usages 下发的周/月窗）
  * - MiniMax Coding Plan：GET api.minimax{i.com,io}/v1/api/openplatform/coding_plan/remains
  * - DeepSeek：GET api.deepseek.com/user/balance（无 token plan，查余额）
  *
@@ -211,7 +211,26 @@ function tierFromLimit(name: QuotaTierInfo['name'], d: Json): QuotaTierInfo {
   };
 }
 
-/** Kimi For Coding：limits[].detail = 5小时窗，顶层 usage = 周窗。 */
+/** usages 新结构条目（used_ratio 0–1 + reset_time）→ 已用百分比 tier；
+ *  缺 ratio 即视为该窗口未下发（窗口不适用，不是「没消耗」）。 */
+function tierFromRatio(name: QuotaTierInfo['name'], d: unknown): QuotaTierInfo | undefined {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return undefined;
+  const entry = d as Json;
+  const ratio = parseF64(entry.used_ratio);
+  if (ratio === undefined) return undefined;
+  return {
+    name,
+    utilization: Math.min(100, Math.max(0, ratio * 100)),
+    resetsAt: toMs(entry.reset_time),
+  };
+}
+
+/**
+ * Kimi For Coding：limits[].detail = 5小时计数窗；usages 新结构是「窗口是否适用」的
+ * 权威来源 —— 周窗仅在 limit_7d 下发时存在，月窗取 limit_month_total；limit_month_code
+ * 是同一月池里 Kimi Code 的贡献，不单独成条（相加会双计）。顶层 usage 是旧版周窗，
+ * 仅在完全没有 usages 时兼容回退：新结构在场时它仍会返回，不能据此判定周额度还在。
+ */
 async function queryKimi(key: string): Promise<ProviderQuotaInfo> {
   const body = await fetchJson('https://api.kimi.com/coding/v1/usages', key);
   const tiers: QuotaTierInfo[] = [];
@@ -221,8 +240,22 @@ async function queryKimi(key: string): Promise<ProviderQuotaInfo> {
       if (detail) tiers.push(tierFromLimit('five_hour', detail));
     }
   }
-  const usage = body.usage as Json | undefined;
-  if (usage) tiers.push(tierFromLimit('weekly', usage));
+  const hasFiveHour = tiers.length > 0;
+  const usages = body.usages;
+  if (usages && typeof usages === 'object' && !Array.isArray(usages)) {
+    const u = usages as Json;
+    if (!hasFiveHour) {
+      const five = tierFromRatio('five_hour', u.limit_5h);
+      if (five) tiers.push(five);
+    }
+    const weekly = tierFromRatio('weekly', u.limit_7d);
+    if (weekly) tiers.push(weekly);
+    const monthly = tierFromRatio('monthly', u.limit_month_total);
+    if (monthly) tiers.push(monthly);
+  } else {
+    const usage = body.usage as Json | undefined;
+    if (usage) tiers.push(tierFromLimit('weekly', usage));
+  }
   return { provider: 'kimi', ok: true, tiers, queriedAt: Date.now() };
 }
 

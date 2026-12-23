@@ -55,6 +55,22 @@ function writeOpencode(apiKey: string): void {
   paths.opencodeExists = true;
 }
 
+function writeKimi(apiKey = 'sk-kimi-test'): void {
+  mkdirSync(paths.kimi, { recursive: true });
+  writeFileSync(
+    join(paths.kimi, 'config.toml'),
+    ['[providers.kimi]', 'base_url = "https://api.kimi.com/coding/v1"', `api_key = "${apiKey}"`].join('\n'),
+  );
+}
+
+function mockKimiFetch(body: unknown): ReturnType<typeof vi.fn> {
+  const fetchMock = vi.fn(async () =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  );
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
 function mockMinimaxFetch(): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async () =>
     new Response(
@@ -101,6 +117,89 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+describe('Kimi 配额窗口解析', () => {
+  it('新 usages 无 limit_7d 时忽略遗留 usage 周窗，并读取月总额度', async () => {
+    writeKimi();
+    mockKimiFetch({
+      limits: [{
+        window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
+        detail: { limit: '100', used: '76', remaining: '24', resetTime: '2027-01-01T00:00:00Z' },
+      }],
+      usage: { limit: '100', remaining: '100', resetTime: '2027-01-02T00:00:00Z' },
+      usages: {
+        limit_5h: { used_ratio: 0.7621, reset_time: '2027-01-01T00:00:00Z' },
+        limit_month_total: { used_ratio: 0.8801, reset_time: '2027-01-28T00:00:00Z' },
+        limit_month_code: { used_ratio: 0.8801, reset_time: '2027-01-28T00:00:00Z' },
+      },
+    });
+
+    const quotas = await getProviderQuotas(true);
+
+    expect(quotas).toHaveLength(1);
+    expect(quotas[0]).toMatchObject({
+      provider: 'kimi',
+      ok: true,
+      tiers: [
+        { name: 'five_hour', utilization: 76, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
+        { name: 'monthly', utilization: 88.01, resetsAt: Date.parse('2027-01-28T00:00:00Z') },
+      ],
+    });
+    expect(quotas[0]?.tiers?.some((tier) => tier.name === 'weekly')).toBe(false);
+  });
+
+  it('新 usages 下发 limit_7d 时保留周窗，limits 缺失时以 limit_5h 比例兜底', async () => {
+    writeKimi();
+    mockKimiFetch({
+      usage: { limit: '100', remaining: '100', resetTime: '2027-01-02T00:00:00Z' },
+      usages: {
+        limit_5h: { used_ratio: 0.25, reset_time: '2027-01-01T00:00:00Z' },
+        limit_7d: { used_ratio: 0.4, reset_time: '2027-01-07T00:00:00Z' },
+        limit_month_total: { used_ratio: 0.8, reset_time: '2027-01-28T00:00:00Z' },
+      },
+    });
+
+    const quotas = await getProviderQuotas(true);
+
+    expect(quotas[0]?.tiers).toEqual([
+      { name: 'five_hour', utilization: 25, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
+      { name: 'weekly', utilization: 40, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
+      { name: 'monthly', utilization: 80, resetsAt: Date.parse('2027-01-28T00:00:00Z') },
+    ]);
+  });
+
+  it('只有 monthCode 而没有 monthTotal 时不伪造月总额度，也不回退旧周窗', async () => {
+    writeKimi();
+    mockKimiFetch({
+      limits: [{ detail: { limit: '100', remaining: '75', resetTime: '2027-01-01T00:00:00Z' } }],
+      usage: { limit: '100', remaining: '50', resetTime: '2027-01-02T00:00:00Z' },
+      usages: {
+        limit_month_code: { used_ratio: 0.2, reset_time: '2027-01-28T00:00:00Z' },
+      },
+    });
+
+    const quotas = await getProviderQuotas(true);
+
+    expect(quotas[0]?.tiers).toEqual([
+      { name: 'five_hour', utilization: 25, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
+    ]);
+  });
+
+  it('完全没有 usages 的旧响应仍兼容顶层 usage 周窗', async () => {
+    writeKimi();
+    mockKimiFetch({
+      limits: [{ detail: { limit: '100', remaining: '75', resetTime: '2027-01-01T00:00:00Z' } }],
+      usage: { limit: '100', remaining: '50', resetTime: '2027-01-07T00:00:00Z' },
+    });
+
+    const quotas = await getProviderQuotas(true);
+
+    expect(quotas[0]?.tiers).toEqual([
+      { name: 'five_hour', utilization: 25, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
+      { name: 'weekly', utilization: 50, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
+    ]);
+  });
 });
 
 describe('getProviderQuotas 引擎配置凭据链', () => {
