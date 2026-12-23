@@ -5,14 +5,14 @@
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=116>",
+    "text": "<text:length=113>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
     "status": "in_progress",
     "title": "shell",
-    "toolCallId": "call-<uuid>",
+    "toolCallId": "call_a9e4c18caa6c4ef8b48cac40",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -24,7 +24,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=21>",
-    "toolCallId": "call-<uuid>",
+    "toolCallId": "call_a9e4c18caa6c4ef8b48cac40",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -50,7 +50,7 @@
         "optionId": "reject"
       }
     ],
-    "requestId": "per_291bd57f8001SW7IpVZVFv8rky",
+    "requestId": "per_2a2db823a001whC62cl2YCONaH",
     "title": "shell",
     "turnId": 1,
     "type": "permission.request"
@@ -65,7 +65,7 @@
     },
     "status": "completed",
     "title": "<text:length=21>",
-    "toolCallId": "call-<uuid>",
+    "toolCallId": "call_a9e4c18caa6c4ef8b48cac40",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -74,22 +74,22 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14608
+    "used": 15089
   },
   {
-    "text": "<text:length=51>",
+    "text": "<text:length=22>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=12>",
+    "text": "<text:length=4>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14646
+    "used": 15121
   },
   {
     "backgroundPending": false,
@@ -98,12 +98,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 17024,
-      "contextUsed": 14646,
-      "inputTokens": 29163,
-      "outputTokens": 91,
-      "totalTokens": 29254,
-      "untimedOutputTokens": 91
+      "cachedInputTokens": 17152,
+      "contextUsed": 15121,
+      "inputTokens": 30120,
+      "outputTokens": 90,
+      "totalTokens": 30210,
+      "untimedOutputTokens": 90
     }
   }
 ]

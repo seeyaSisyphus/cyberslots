@@ -5,7 +5,12 @@
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=68>",
+    "text": "<text:length=113>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=87>",
     "turnId": 1,
     "type": "thinking.delta"
   },
@@ -22,7 +27,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14598
+    "used": 14988
+  },
+  {
+    "costUsd": 0.000655224,
+    "size": 0,
+    "type": "usage.update",
+    "used": 14988
   },
   {
     "backgroundPending": false,
@@ -31,12 +42,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 2304,
-      "contextUsed": 14598,
-      "inputTokens": 14572,
-      "outputTokens": 26,
-      "totalTokens": 14598,
-      "untimedOutputTokens": 26
+      "cachedInputTokens": 11008,
+      "contextUsed": 14988,
+      "inputTokens": 14932,
+      "outputTokens": 56,
+      "totalTokens": 14988,
+      "untimedOutputTokens": 56
     }
   },
   {
@@ -48,14 +59,65 @@
     "type": "session.status"
   },
   {
-    "text": "<text:length=15>",
+    "text": "<text:length=3>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=44>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=172>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=80>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=71>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=91>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=28>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=126>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 2,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=14>",
     "turnId": 2,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14637
+    "used": 15212
+  },
+  {
+    "costUsd": 0.00018554400000000002,
+    "size": 0,
+    "type": "usage.update",
+    "used": 15212
   },
   {
     "backgroundKind": "task",
@@ -67,12 +129,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 14336,
-      "contextUsed": 14637,
-      "inputTokens": 14629,
-      "outputTokens": 8,
-      "totalTokens": 14637,
-      "untimedOutputTokens": 8
+      "cachedInputTokens": 14848,
+      "contextUsed": 15212,
+      "inputTokens": 15020,
+      "outputTokens": 192,
+      "totalTokens": 15212,
+      "untimedOutputTokens": 192
     }
   },
   {

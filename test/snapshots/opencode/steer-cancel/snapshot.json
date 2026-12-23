@@ -1,10 +1,10 @@
 {
   "description": "opencode steer-cancel: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.6.5",
+  "engineVersion": "2.6.7",
   "protocolGen": "opencode.sse.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-12-20T04:50:22.862Z",
+  "recordedAt": "2026-12-23T12:36:25.260Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "opencode.onSse",
   "driverType": "adapter",

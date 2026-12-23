@@ -1,0 +1,80 @@
+[
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=72>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "shell",
+    "toolCallId": "call_00_rpy4m0srys438twjofmqdapl",
+    "toolKind": "execute",
+    "toolName": "shell",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=18>"
+    },
+    "status": "in_progress",
+    "title": "<text:length=18>",
+    "toolCallId": "call_00_rpy4m0srys438twjofmqdapl",
+    "toolKind": "execute",
+    "toolName": "shell",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=14>"
+    },
+    "status": "completed",
+    "title": "<text:length=18>",
+    "toolCallId": "call_00_rpy4m0srys438twjofmqdapl",
+    "toolKind": "execute",
+    "toolName": "shell",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 15016
+  },
+  {
+    "text": "<text:length=21>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=10>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 15047
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 24916,
+      "contextUsed": 15047,
+      "inputTokens": 29987,
+      "outputTokens": 76,
+      "totalTokens": 30063,
+      "untimedOutputTokens": 76
+    }
+  }
+]

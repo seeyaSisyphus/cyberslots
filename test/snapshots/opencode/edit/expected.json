@@ -1,5 +1,40 @@
 [
   {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=180>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=58>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=33>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=215>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=40>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=18>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
     "status": "in_progress",
     "title": "write",
     "toolCallId": "call-<uuid>",
@@ -10,7 +45,7 @@
   },
   {
     "content": {
-      "text": "<text:length=13>"
+      "text": "<text:length=12>"
     },
     "locations": [
       "<cwd>/WIRE_EDIT.txt"
@@ -41,73 +76,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14623
-  },
-  {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=35>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=279>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=96>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=28>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "status": "in_progress",
-    "title": "read",
-    "toolCallId": "call-<uuid>",
-    "toolKind": "read",
-    "toolName": "read",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
-    "status": "in_progress",
-    "title": "<cwd>/WIRE_EDIT.txt",
-    "toolCallId": "call-<uuid>",
-    "toolKind": "read",
-    "toolName": "read",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "content": {
-      "text": "<text:length=127>"
-    },
-    "locations": [
-      "<cwd>/WIRE_EDIT.txt"
-    ],
-    "status": "completed",
-    "title": "<cwd>/WIRE_EDIT.txt",
-    "toolCallId": "call-<uuid>",
-    "toolKind": "read",
-    "toolName": "read",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "size": 0,
-    "type": "usage.update",
-    "used": 14819
+    "used": 15186
   },
   {
     "text": "<text:length=26>",
@@ -115,19 +84,19 @@
     "type": "text.delta"
   },
   {
-    "text": "<text:length=37>",
+    "text": "<text:length=63>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=145>",
+    "text": "<text:length=78>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14937
+    "used": 15252
   },
   {
     "backgroundPending": false,
@@ -135,13 +104,13 @@
     "turnId": 1,
     "type": "turn.ended",
     "usage": {
-      "apiCalls": 3,
-      "cachedInputTokens": 40064,
-      "contextUsed": 14937,
-      "inputTokens": 44054,
-      "outputTokens": 325,
-      "totalTokens": 44379,
-      "untimedOutputTokens": 325
+      "apiCalls": 2,
+      "cachedInputTokens": 17536,
+      "contextUsed": 15252,
+      "inputTokens": 30166,
+      "outputTokens": 272,
+      "totalTokens": 30438,
+      "untimedOutputTokens": 272
     }
   }
 ]

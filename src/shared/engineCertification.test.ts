@@ -47,12 +47,12 @@ describe('引擎版本认证清单', () => {
     expect(certifiedVersionList(unregistered)).toBeUndefined();
     expect(isVersionCertified(unregistered, undefined)).toBeUndefined();
     expect(isVersionCertified(unregistered, '9.9.9')).toBeUndefined();
-    // opencode 2.6.5 已观察期转正（certified=['2.6.5']、probation 不再含 opencode）；
+    // opencode 2.6.7 已观察期转正（certified=['2.6.7']、probation 不再含 opencode）；
     // 未登记版本一律 false（与「无体系」的 undefined 区分）。
-    expect(certifiedVersionList('opencode')).toEqual(['2.6.5']);
+    expect(certifiedVersionList('opencode')).toEqual(['2.6.7']);
     expect(ENGINE_PROBATION_VERSIONS.opencode).toBeUndefined();
-    expect(isVersionCertified('opencode', '2.6.5')).toBe(true);
-    expect(certificationStatusFor('opencode', '2.6.5')).toBe('certified');
+    expect(isVersionCertified('opencode', '2.6.7')).toBe(true);
+    expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
     expect(isVersionCertified('opencode', '9.9.9')).toBe(false);
   });
 });
@@ -157,11 +157,11 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('opencode：2.6.5 已观察期转正（certified 语义）', () => {
-    expect(certifiedVersionList('opencode')).toEqual(['2.6.5']);
+  it('opencode：2.6.7 已观察期转正（certified 语义）', () => {
+    expect(certifiedVersionList('opencode')).toEqual(['2.6.7']);
     expect(ENGINE_PROBATION_VERSIONS.opencode).toBeUndefined();
-    expect(certificationStatusFor('opencode', '2.6.5')).toBe('certified');
-    expect(isVersionCertified('opencode', '2.6.5')).toBe(true);
+    expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
+    expect(isVersionCertified('opencode', '2.6.7')).toBe(true);
     // 上一代版本 2.5.1 已按归档转 superseded：不在清单即未认证。
     expect(certifiedState('opencode', '2.5.1')).toBe('uncertified');
   });
@@ -237,8 +237,8 @@ describe('观察期开关与 semver 比较边界', () => {
       expect(isProbationEnabled()).toBe(false);
       expect(probationVersions('opencode')).toEqual([]);
       expect(hasEngineProbation('opencode')).toBe(false);
-      expect(isVersionInProbation('opencode', '2.6.5')).toBe(false);
-      expect(certificationStatusFor('opencode', '2.6.5')).toBe('certified');
+      expect(isVersionInProbation('opencode', '2.6.7')).toBe(false);
+      expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
       // 未登记观察期清单的引擎同样走「无观察期」分支
       expect(isVersionInProbation('claude', '2.1.353')).toBe(false);
     } finally {
@@ -265,7 +265,7 @@ describe('观察期开关与 semver 比较边界', () => {
     try {
       expect(probationVersions('claude')).toEqual([]);
       expect(isVersionInProbation('antigravity', '1.6.1')).toBe(false);
-      expect(isVersionInProbation('opencode', '2.6.5')).toBe(false);
+      expect(isVersionInProbation('opencode', '2.6.7')).toBe(false);
       // 观察期锚点动态取当前仍在观察期的引擎，避免每代转正都手改硬编码版本号；
       // 全部引擎都已转正时清单为空，此时只断言没有引擎被误留在观察期，未来出现新的观察期版本会自动恢复三态断言。
       const probationEngine = (Object.keys(ENGINE_PROBATION_VERSIONS) as Array<
@@ -302,7 +302,7 @@ describe('观察期开关与 semver 比较边界', () => {
     expect(testedRange(unregistered)).toBeUndefined();
     expect(latestTestedVersion(unregistered)).toBeUndefined();
     expect(latestTestedVersion('dsh')).toBe('0.3.0-rc.4');
-    expect(latestTestedVersion('opencode')).toBe('2.6.5');
+    expect(latestTestedVersion('opencode')).toBe('2.6.7');
     // 预发布 + build 元数据 / 前导 v 均按同版本命中
     expect(isVersionTested('dsh', '0.3.0-rc.4+build.7')).toBe(true);
     expect(isVersionTested('dsh', 'v0.3.0-rc.4')).toBe(true);

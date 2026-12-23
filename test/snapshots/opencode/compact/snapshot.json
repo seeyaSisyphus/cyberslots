@@ -1,10 +1,10 @@
 {
   "description": "opencode compact: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.6.5",
+  "engineVersion": "2.6.7",
   "protocolGen": "opencode.sse.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-12-20T05:05:07.569Z",
+  "recordedAt": "2026-12-23T12:39:34.103Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "opencode.onSse",
   "driverType": "adapter",
@@ -18,12 +18,11 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 50
+      "frames": 66
     },
     {
       "phase": 2,
-      "frames": 24
+      "frames": 125
     }
-  ],
-  "modelId": "opencode/deepseek-v4.1-flash-free"
+  ]
 }

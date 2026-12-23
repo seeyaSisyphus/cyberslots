@@ -3444,7 +3444,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -3796,6 +3796,88 @@
         "gitHead": "c5e17d4b6da339bd18e73de0b96a5ccee1c4e424",
         "dirty": true,
         "filesSha256": "afd19366e130e435e06247e9451aef618fc5457bc6b5de85cd4f677b71629c6b"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.6.7",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "a1c68498485fcf10e3ee82fb5cf4d3c0e5e0e81ba1a08afecde4918b20ef9339",
+      "recordedAt": "2026-12-23T12:42:06.027Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: background：in:ws:session.tool.progress 与 in:ws:session.tool.success 的 $.data.metadata.toolCalls[].input.limit 为数值型可选工具入参；run1/run5 方差仅 $.data.metadata.toolCalls[].input.namespace 1 处，小于基线 2 处。question-free-text：in:ws:form.created 的 $.data.form.fields[].options[] 与 in:ws:session.tool.called 的 $.data.input.questions[].options[] 为 custom:true 的加性候选，opencodeFormFlow 已映射 label/description/value；无删除、类型变化或未分类帧。 (background:2, question-free-text:7)",
+        "accepted-review: approval/background/basic-turn/cancel/capability-probe/compact/edit/plan/question/question-free-text/question-multi/resume/shell/shell-error/steer/steer-ack/steer-cancel/subagent/todowrite 共19场景 drive=ok 且 runtimeInvariantViolations=0；逐场景审阅 expected：toolCallId/requestId 为上游 Identifier 动态值，used/usage 为真实 token 波动，thinking.delta/text.delta 数量与位置为模型输出变化，question-free-text 的 options[0] 是 custom:true 的可选建议且自由文本回喂成功，工具/审批/提问/子代理卡与 turn.ended 均正常；cancel 仅 _mergedLength 值变化。"
+      ],
+      "revision": {
+        "gitHead": "c2bfd323fda0b9383935b4b2e11801749c4ca70c",
+        "dirty": true,
+        "filesSha256": "adaa5293bdf54440c80838121c663c9b0498fe80316ef0814bfd0282c61ef97f"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.6.7",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "a1c68498485fcf10e3ee82fb5cf4d3c0e5e0e81ba1a08afecde4918b20ef9339",
+      "recordedAt": "2026-12-23T12:42:06.027Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: background：in:ws:session.tool.progress 与 in:ws:session.tool.success 的 $.data.metadata.toolCalls[].input.limit 为数值型可选工具入参；run1/run5 方差仅 $.data.metadata.toolCalls[].input.namespace 1 处，小于基线 2 处。question-free-text：in:ws:form.created 的 $.data.form.fields[].options[] 与 in:ws:session.tool.called 的 $.data.input.questions[].options[] 为 custom:true 的加性候选，opencodeFormFlow 已映射 label/description/value；无删除、类型变化或未分类帧。",
+        "accepted-review: approval/background/basic-turn/cancel/capability-probe/compact/edit/plan/question/question-free-text/question-multi/resume/shell/shell-error/steer/steer-ack/steer-cancel/subagent/todowrite 共19场景 drive=ok 且 runtimeInvariantViolations=0；逐场景审阅 expected：toolCallId/requestId 为上游 Identifier 动态值，used/usage 为真实 token 波动，thinking.delta/text.delta 数量与位置为模型输出变化，question-free-text 的 options[0] 是 custom:true 的可选建议且自由文本回喂成功，工具/审批/提问/子代理卡与 turn.ended 均正常；cancel 仅 _mergedLength 值变化。"
+      ],
+      "revision": {
+        "gitHead": "5d6b872565183998cf7167c099a2820e31ede024",
+        "dirty": true,
+        "filesSha256": "05778555bf6ff12b67277063332cb3963d85a164d3ddb611041d73574cba9e6f"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

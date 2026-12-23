@@ -5,7 +5,32 @@
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=351>",
+    "text": "<text:length=230>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=19>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=296>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=25>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=297>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=9>",
     "turnId": 1,
     "type": "thinking.delta"
   },
@@ -15,59 +40,14 @@
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=114>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=54>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=56>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=94>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=215>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=50>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=39>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=174>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=53>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=2>",
+    "text": "<text:length=40>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
     "status": "in_progress",
     "title": "question",
-    "toolCallId": "call_1a254b2b9fda490daa5c61d6",
+    "toolCallId": "call_00_zu9wffnp3mj1zgotbwa5nsm1",
     "toolKind": "other",
     "toolName": "question",
     "turnId": 1,
@@ -76,7 +56,7 @@
   {
     "status": "in_progress",
     "title": "question",
-    "toolCallId": "call_1a254b2b9fda490daa5c61d6",
+    "toolCallId": "call_00_zu9wffnp3mj1zgotbwa5nsm1",
     "toolKind": "other",
     "toolName": "question",
     "turnId": 1,
@@ -84,18 +64,23 @@
   },
   {
     "allowFreeText": true,
-    "body": "<text:length=13>",
+    "body": "<text:length=13>\n• <text:length=20> — <text:length=18>",
     "canBack": false,
     "isQuestion": true,
     "options": [
+      {
+        "kind": "allow_once",
+        "name": "<text:length=20>",
+        "optionId": "<text:length=20>"
+      },
       {
         "kind": "reject_once",
         "name": "跳过",
         "optionId": "skip"
       }
     ],
-    "requestId": "frm_291c0d340001cWN07iKMXJWxIa#0",
-    "title": "<text:length=56>",
+    "requestId": "frm_2a2e157d80012VIicZ702aVyEQ#0",
+    "title": "<text:length=72>",
     "turnId": 1,
     "type": "permission.request"
   },
@@ -104,7 +89,7 @@
     "type": "session.status"
   },
   {
-    "requestId": "frm_291c0d340001cWN07iKMXJWxIa#0",
+    "requestId": "frm_2a2e157d80012VIicZ702aVyEQ#0",
     "type": "permission.resolved"
   },
   {
@@ -113,11 +98,11 @@
   },
   {
     "content": {
-      "text": "<text:length=171>"
+      "text": "<text:length=187>"
     },
     "status": "completed",
     "title": "question",
-    "toolCallId": "call_1a254b2b9fda490daa5c61d6",
+    "toolCallId": "call_00_zu9wffnp3mj1zgotbwa5nsm1",
     "toolKind": "other",
     "toolName": "question",
     "turnId": 1,
@@ -126,7 +111,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14937
+    "used": 15281
   },
   {
     "text": "<text:length=17>",
@@ -136,7 +121,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14997
+    "used": 15344
   },
   {
     "backgroundPending": false,
@@ -145,12 +130,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 16896,
-      "contextUsed": 14997,
-      "inputTokens": 29596,
-      "outputTokens": 338,
-      "totalTokens": 29934,
-      "untimedOutputTokens": 338
+      "cachedInputTokens": 26063,
+      "contextUsed": 15344,
+      "inputTokens": 30317,
+      "outputTokens": 308,
+      "totalTokens": 30625,
+      "untimedOutputTokens": 308
     }
   }
 ]

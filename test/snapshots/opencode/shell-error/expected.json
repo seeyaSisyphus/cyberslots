@@ -1,8 +1,18 @@
 [
   {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=173>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
     "status": "in_progress",
     "title": "shell",
-    "toolCallId": "call-<uuid>",
+    "toolCallId": "call_8999f5992d524a61a9536253",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -14,7 +24,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=44>",
-    "toolCallId": "call-<uuid>",
+    "toolCallId": "call_8999f5992d524a61a9536253",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -26,7 +36,7 @@
     },
     "status": "failed",
     "title": "<text:length=44>",
-    "toolCallId": "call-<uuid>",
+    "toolCallId": "call_8999f5992d524a61a9536253",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -35,32 +45,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14605
-  },
-  {
-    "text": "<text:length=6>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=41>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=73>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=66>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=42>",
-    "turnId": 1,
-    "type": "thinking.delta"
+    "used": 15071
   },
   {
     "text": "<text:length=18>",
@@ -68,24 +53,14 @@
     "type": "text.delta"
   },
   {
-    "text": "<text:length=31>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=20>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=184>",
+    "text": "<text:length=175>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 14828
+    "used": 15167
   },
   {
     "backgroundPending": false,
@@ -94,12 +69,12 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 13056,
-      "contextUsed": 14828,
-      "inputTokens": 29250,
-      "outputTokens": 183,
-      "totalTokens": 29433,
-      "untimedOutputTokens": 183
+      "cachedInputTokens": 4864,
+      "contextUsed": 15167,
+      "inputTokens": 30089,
+      "outputTokens": 149,
+      "totalTokens": 30238,
+      "untimedOutputTokens": 149
     }
   }
 ]
