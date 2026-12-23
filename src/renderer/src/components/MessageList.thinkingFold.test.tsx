@@ -16,6 +16,7 @@ import { foldDefaults } from '@shared/transcriptFold';
 import MessageList from './MessageList';
 import { StreamFoldContext } from './stream/StreamFoldContext';
 import { SubagentTranscriptBody } from './SubagentTranscript';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 
 const mockChat = vi.hoisted(() => ({
   // 默认 idle：这些用例钉的是**完成态**摘要/折叠呈现，不能让「流尾驻留」把
@@ -430,7 +431,7 @@ describe('activity tail hold', () => {
     const windowBox = (): HTMLElement | null => container.querySelector<HTMLElement>('[data-activity-scroll]');
     expect(windowBox()?.style.height).toBe('60px');
     expect(windowBox()?.className).toContain('overflow-y-auto');
-    expect(windowBox()?.className).toContain('overscroll-contain');
+    expect(windowBox()?.className).not.toContain('overscroll-contain');
     expect(windowBox()?.className).toContain('scroll-quiet');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第二段标题');
@@ -450,6 +451,57 @@ describe('activity tail hold', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
     expect(container.textContent).toContain('row-0');
     expect(windowBox()?.style.height).toBe('60px');
+  });
+
+  it('真实 MessageList 嵌套在外层 useStickToBottom 内：活动窗推到顶那一次不误断，再次上滚才透传打断', async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => readTool(`chain-${i}`, 1, 'completed', 1000 + i));
+    const msgs: UnifiedMessage[] = [user('u1', 1), ...rows, readTool('chain-live', 1, 'in_progress', 2000)];
+    let outer: ReturnType<typeof useStickToBottom> | null = null;
+    function OuterChat(): JSX.Element {
+      outer = useStickToBottom(msgs, 's1');
+      return (
+        <div ref={outer.scrollRef} onScroll={outer.onScroll} style={{ overflowY: 'auto' }}>
+          <div ref={outer.contentRef}>
+            <MessageList sessionId="s1" messages={msgs} />
+          </div>
+        </div>
+      );
+    }
+    const { container } = await mount(<OuterChat />);
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    const outerEl = outer!.scrollRef.current!;
+    const innerEl = container.querySelector<HTMLElement>('[data-activity-scroll]')!;
+    let outerTop = 800;
+    let innerTop = 50;
+    Object.defineProperties(outerEl, {
+      scrollHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, get: () => outerTop, set: (v: number) => { outerTop = v; } },
+    });
+    Object.defineProperties(innerEl, {
+      scrollHeight: { configurable: true, value: 140 },
+      clientHeight: { configurable: true, value: 60 },
+      scrollTop: { configurable: true, get: () => innerTop, set: (v: number) => { innerTop = v; } },
+    });
+    innerEl.style.overflowY = 'auto';
+
+    // 先由 scroll 记录内层 50px 基线；合成器先把内层推到 0 再派发 wheel(-120) → 外层保持贴底。
+    await act(async () => {
+      innerEl.dispatchEvent(new Event('scroll', { bubbles: false }));
+    });
+    innerTop = 0;
+    await act(async () => {
+      innerEl.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    });
+    expect(outer!.atBottom).toBe(true);
+
+    // 内层已在顶部 0，下一次上滚必须链式透传并打断外层。
+    await act(async () => {
+      innerEl.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    });
+    expect(outer!.atBottom).toBe(false);
   });
 
   it('活动窗默认跟随新工具；非滚轮上翻后保留位置且历史完整（issue #49）', async () => {
@@ -573,6 +625,7 @@ describe('activity tail hold', () => {
     });
     expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(container.querySelector('[data-msg-id="th-revealed"]:not([data-tool-group]) [data-thinking-body]')).toBeTruthy();
 
     // 能红：revealed 只渲染正文时，这里找不到 Thought 标题按钮，正文永远无法折叠。
     clickButtonWithText(container, 'Thought for 1s');

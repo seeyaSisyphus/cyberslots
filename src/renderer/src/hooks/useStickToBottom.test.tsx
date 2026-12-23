@@ -978,6 +978,7 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
 
     // 内层已在上边界且允许滚动链式传递：外层必须照常打断。
     innerEl.scrollTop = 0;
+    await fireScroll(innerEl);
     await wheel(innerEl, -100);
     expect(outer!.atBottom).toBe(false);
 
@@ -988,6 +989,190 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     expect(outer!.atBottom).toBe(true);
     innerEl.style.overscrollBehaviorY = 'contain';
     await wheel(innerEl, -100);
+    expect(outer!.atBottom).toBe(true);
+
+    // 合成器先推进内层到底/到顶再派发 passive wheel：
+    // 刚把内层推到顶的那一次滚轮不得误断外层；紧接着已在顶部的下一次滚轮才链式透传。
+    innerEl.style.overscrollBehaviorY = 'auto';
+    innerEl.scrollTop = 50;
+    await fireScroll(innerEl);
+    innerEl.scrollTop = 0; // 模拟合成器先改写 scrollTop，scroll 事件尚未投递
+    await wheel(innerEl, -120);
+    expect(outer!.atBottom).toBe(true);
+    await wheel(innerEl, -120);
+    expect(outer!.atBottom).toBe(false);
+
+    // 反向同理：内层从 200→240（底缘）的那一次下滚不得误置外层回底意图；
+    // 紧接着已在底缘的下一次下滚才置位并允许外层近底复挂。
+    outerEl.scrollTop = 960; // dist = 1200 - 960 - 200 = 40（near，非 atEdge）
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(false);
+    innerEl.scrollTop = 200;
+    await fireScroll(innerEl);
+    innerEl.scrollTop = 240; // 模拟合成器先推到底缘
+    await wheel(innerEl, 120);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(false);
+    await wheel(innerEl, 120);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(true);
+  });
+
+  it('冷启动补种与程序化写底同步：Thinking 风格冷容器首滚、3→4 行跳变、自动贴底不吞下滚、touchmove 与亚像素容差', async () => {
+    let outer: ReturnType<typeof useStickToBottom> | null = null;
+    let inner: ReturnType<typeof useStickToBottom> | null = null;
+    let innerHeight = 60;
+    let innerTop = 0;
+    let plainTop = 0;
+    let touchTop = 50;
+    function MatrixProbe(): JSX.Element {
+      outer = useStickToBottom([1], 'outer-matrix');
+      inner = useStickToBottom([1], 'inner-matrix');
+      return (
+        <div ref={outer.scrollRef} onScroll={outer.onScroll} style={{ overflowY: 'auto' }}>
+          <div ref={outer.contentRef}>
+            <div ref={inner.scrollRef} onScroll={inner.onScroll} style={{ overflowY: 'auto' }}>
+              <div ref={inner.contentRef} />
+            </div>
+            <div data-plain-scroll style={{ overflowY: 'auto' }} />
+            <div data-plain-touch style={{ overflowY: 'auto' }} />
+          </div>
+        </div>
+      );
+    }
+    await act(async () => {
+      root.render(<MatrixProbe />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    const outerEl = outer!.scrollRef.current!;
+    const innerEl = inner!.scrollRef.current!;
+    const plainEl = outerEl.querySelector<HTMLElement>('[data-plain-scroll]')!;
+    const touchEl = outerEl.querySelector<HTMLElement>('[data-plain-touch]')!;
+    let outerHeight = 1200;
+    let outerTop = 1000;
+    Object.defineProperties(outerEl, {
+      scrollHeight: { configurable: true, get: () => outerHeight },
+      clientHeight: { configurable: true, value: 200 },
+      scrollTop: {
+        configurable: true,
+        get: () => outerTop,
+        set: (v: number) => {
+          outerTop = Math.max(0, Math.min(v, outerHeight - 200));
+        },
+      },
+    });
+    Object.defineProperties(innerEl, {
+      scrollHeight: { configurable: true, get: () => innerHeight },
+      clientHeight: { configurable: true, value: 60 },
+      scrollTop: {
+        configurable: true,
+        get: () => innerTop,
+        set: (v: number) => {
+          innerTop = Math.max(0, Math.min(v, Math.max(0, innerHeight - 60)));
+        },
+      },
+    });
+    Object.defineProperties(plainEl, {
+      scrollHeight: { configurable: true, value: 100 },
+      clientHeight: { configurable: true, value: 60 },
+      scrollTop: {
+        configurable: true,
+        get: () => plainTop,
+        set: (v: number) => {
+          plainTop = Math.max(0, Math.min(v, 40));
+        },
+      },
+    });
+    Object.defineProperties(touchEl, {
+      scrollHeight: { configurable: true, value: 200 },
+      clientHeight: { configurable: true, value: 60 },
+      scrollTop: {
+        configurable: true,
+        get: () => touchTop,
+        set: (v: number) => {
+          touchTop = Math.max(0, Math.min(v, 140));
+        },
+      },
+    });
+
+    // 1. 3→4 行跳变：inner 从 60/60 不可滚长到 80/60 并由 writeBottom 写到 20（无 scroll 事件），
+    //    合成器立刻上推到 0 再派发 wheel(-120) → 外层不得误断；第二次上滚才透传打断。
+    await fireScroll(outerEl);
+    innerHeight = 80;
+    await fireResize();
+    expect(innerTop).toBe(20);
+    innerTop = 0; // 未派发 scroll，模拟合成器先改写
+    await wheel(innerEl, -120);
+    expect(outer!.atBottom).toBe(true);
+    await wheel(innerEl, -120);
+    expect(outer!.atBottom).toBe(false);
+
+    // 2. writeBottom 自动贴底不吞下滚：外层离底停在 near 带（dist=40），inner 从 100 长到 120（无 scroll），
+    //    用户立刻在已贴底的 inner 上下滚 → 外层不得吞掉 downwardIntent。
+    outerTop = 960;
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(false);
+    innerHeight = 160;
+    innerTop = 100;
+    await fireScroll(innerEl);
+    innerHeight = 180;
+    await fireResize();
+    expect(innerTop).toBe(120);
+    await wheel(innerEl, 120);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(true);
+
+    // 3. 普通可滚后代（如终态 ThinkingRevealWindow）从未触发 scroll，pointerenter 补种 0；
+    //    首滚直接推到 40（底缘）不得误置外层 downwardIntent，第二次下滚才透传。
+    outerTop = 800;
+    await fireScroll(outerEl);
+    outerTop = 960; // dist=40 near，但无 downwardIntent
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(false);
+    await act(async () => {
+      plainEl.dispatchEvent(new Event('pointerenter', { bubbles: false }));
+    });
+    plainTop = 40; // 模拟合成器先推到底缘
+    await wheel(plainEl, 120);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(false);
+    await wheel(plainEl, 120);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(true);
+
+    // 4. touchmove 走 justConsumed：使用全新从未触发 scroll/pointerenter/writeBottom 的容器，
+    //    确保只有 onTouchStart 补种 50，合成器先推到 0 再派发 touchmove(120) → 外层不误断；
+    //    紧接着再次 touchmove 才打断外层。
+    outerHeight = 1200;
+    outerTop = 1000;
+    await fireScroll(outerEl);
+    await touch(touchEl, 'touchstart', 100);
+    touchTop = 0; // 未派发 scroll
+    await touch(touchEl, 'touchmove', 120);
+    expect(outer!.atBottom).toBe(true);
+    await touch(touchEl, 'touchmove', 140);
+    expect(outer!.atBottom).toBe(false);
+
+    // 5. 亚像素 / HiDPI 容差：顶部残留 0.25px 允许上透传；底部差 1.2px 允许下透传。
+    outerTop = 1000;
+    await wheel(outerEl, 120);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(true);
+    innerHeight = 200;
+    innerTop = 0.25;
+    await fireScroll(innerEl);
+    await wheel(innerEl, -120);
+    expect(outer!.atBottom).toBe(false);
+
+    outerTop = 960;
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(false);
+    innerTop = 200 - 60 - 1.2; // dist=1.2 < NESTED_EDGE_PX(1.5)
+    await fireScroll(innerEl);
+    await wheel(innerEl, 120);
+    await fireScroll(outerEl);
     expect(outer!.atBottom).toBe(true);
   });
 });

@@ -213,11 +213,12 @@ export function ActivityPreview<T extends StreamMsg>({
       ) : (
         <div className="my-[3px] h-px bg-line" data-tool-divider />
       )}
+      {/* 不挂 overscroll-contain：嵌在正文流中，首尾到头后允许滚轮链式透传给外层对话（isNestedScrollEvent 按边界拦截）。 */}
       <div
         ref={stick.scrollRef}
         onScroll={stick.onScroll}
         data-activity-scroll={expandedView ? undefined : ''}
-        className={`${expandedView ? 'overflow-hidden' : 'overflow-y-auto overscroll-contain scroll-quiet'} transition-[height] duration-150 ease-out`}
+        className={`${expandedView ? 'overflow-hidden' : 'overflow-y-auto scroll-quiet'} transition-[height] duration-150 ease-out`}
         style={{
           // 行高 20px × N：1~2 行时视窗随之收窄，N=3 后定高不再增长。
           // 标准档完整历史都在此容器内滚动；顶部渐隐提示上方还有历史。

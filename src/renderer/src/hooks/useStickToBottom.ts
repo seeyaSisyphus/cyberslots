@@ -57,14 +57,57 @@ export const STICK_AT_EDGE_PX = 12;
 /** 向下累计位移达到该值才算「用户明确向下回滚」（慢拖单帧只有 0~1px，逐帧取阈值过不了）。 */
 const DOWNWARD_INTENT_PX = 4;
 
-function isNestedScrollEvent(target: EventTarget | null, boundary: HTMLDivElement, deltaY: number): boolean {
+/** 嵌套滚动容器边界容差：兼容 125%~175% DPR 下 scrollHeight/clientHeight 取整与小数 scrollTop 误差。 */
+const NESTED_TOP_EPS_PX = 0.5;
+const NESTED_EDGE_PX = 1.5;
+
+/** 外层 useStickToBottom 注册的「内层程序化写 scrollTop」通知回调，避免 3→4 行等未触发 scroll 的跳变导致冷启动漏判或写底被误吞。 */
+const baselineObservers = new WeakMap<HTMLElement, (node: HTMLElement, top: number) => void>();
+
+function notifyAncestorScrollBaselines(el: HTMLElement, top: number): void {
+  let parent = el.parentElement;
+  while (parent) {
+    baselineObservers.get(parent)?.(el, top);
+    parent = parent.parentElement;
+  }
+}
+
+function isNestedScrollEvent(
+  target: EventTarget | null,
+  boundary: HTMLDivElement,
+  deltaY: number,
+  knownScrollTop: WeakMap<HTMLElement, number>,
+): boolean {
   let node = target instanceof Element ? target : null;
   while (node && node !== boundary) {
     if (node instanceof HTMLElement) {
       const style = getComputedStyle(node);
-      if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 1) {
-        const canConsume = deltaY < 0 ? node.scrollTop > 0 : deltaY > 0 ? node.scrollTop + node.clientHeight < node.scrollHeight - 1 : false;
-        if (canConsume || style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none') return true;
+      if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight + NESTED_EDGE_PX) {
+        const prevTop = knownScrollTop.get(node);
+        const currentTop = node.scrollTop;
+        const canConsume =
+          deltaY < 0
+            ? currentTop > NESTED_TOP_EPS_PX
+            : deltaY > 0
+              ? currentTop + node.clientHeight < node.scrollHeight - NESTED_EDGE_PX
+              : false;
+        // Chromium passive wheel/touch 通常先在合成器改写内层 scrollTop 再派发主线程事件：
+        // 若本次刚把内层推到边界（如 50→0），currentTop 已到边界但并未链式透传到外层，
+        // 须对照上次已知基线识别「刚被内层消费」并同步基线，避免外层误断贴底或误置回底意图。
+        // 已知固有局限（不采用 non-passive 监听以保合成器流畅）：若延迟派发前 scroll 已先落盘，
+        // 或外部代码绕过 useStickToBottom 同步改写 inner.scrollTop 且未触发 scroll，单次事件仍可能误判，
+        // 并在下一次滚动时自愈。
+        const justConsumed =
+          prevTop != null &&
+          (deltaY < 0
+            ? prevTop > NESTED_TOP_EPS_PX && currentTop < prevTop
+            : deltaY > 0
+              ? prevTop + node.clientHeight < node.scrollHeight - NESTED_EDGE_PX && currentTop > prevTop
+              : false);
+        if (justConsumed || canConsume || style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none') {
+          knownScrollTop.set(node, currentTop);
+          return true;
+        }
       }
     }
     node = node.parentElement;
@@ -211,6 +254,9 @@ export function useStickToBottom<T>(
    *  高度回缩把 scrollTop 顶过 maxScroll、被浏览器钳到底的伪到底，不得复挂。 */
   const nearSettleHeight = useRef<number | null>(null);
   const switchGuardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 本滚动容器私有的后代滚动基线缓存：按 resetKey 复位，跨 inputInterrupt/hasItems 重挂保留。 */
+  const knownScrollTopRef = useRef<WeakMap<HTMLElement, number> | null>(null);
+  if (!knownScrollTopRef.current) knownScrollTopRef.current = new WeakMap<HTMLElement, number>();
   /** 与 stickToBottom 同源的 state 镜像 — 仅用于「回到底部」按钮显隐（ref 不触发重渲染）。 */
   const [atBottom, setAtBottom] = useState(options.initialPosition !== 'top');
 
@@ -238,6 +284,7 @@ export function useStickToBottom<T>(
     lastWritten.current = el.scrollTop;
     prevScrollTop.current = el.scrollTop;
     prevClientHeight.current = el.clientHeight;
+    notifyAncestorScrollBaselines(el, el.scrollTop);
   };
 
   /** 是否可以自动跟随（三道闸的总判定）。 */
@@ -286,6 +333,7 @@ export function useStickToBottom<T>(
     const target = targetRatio * maxScroll;
     if (Math.abs(el.scrollTop - target) > 1) {
       el.scrollTop = target;
+      notifyAncestorScrollBaselines(el, el.scrollTop);
     }
     lastWritten.current = el.scrollTop;
     prevScrollTop.current = el.scrollTop;
@@ -318,8 +366,35 @@ export function useStickToBottom<T>(
     let lastTouchY: number | null = null;
     let touchAccum = 0;
     let touchStartHeight = el.scrollHeight;
+    const knownScrollTop = knownScrollTopRef.current!;
+    const seedScrollBaseline = (node: HTMLElement): void => {
+      if (node === el || knownScrollTop.has(node)) return;
+      // 先判 overflowY 再读几何属性，避免光标扫过大量非可滚 inline/代码 token 时触发布局查询。
+      const style = getComputedStyle(node);
+      if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') return;
+      if (node.scrollHeight <= node.clientHeight + NESTED_EDGE_PX) return;
+      knownScrollTop.set(node, node.scrollTop);
+    };
+    const onDescendantScroll = (e: Event): void => {
+      const target = e.target;
+      if (target instanceof HTMLElement && target !== el) {
+        knownScrollTop.set(target, target.scrollTop);
+      }
+    };
+    // 冷启动补种：未触发过 scroll 的可滚后代（如终态 ThinkingRevealWindow 停在 0）
+    // 在指针移入或触摸开始时先记基线，避免首滚直达边界时 prevTop 缺失。
+    // （已知边界：指针已停在非溢出容器内、随后容器才长出溢出且未移出再移入时，
+    // 以及父子同拍首次挂载且异步 scroll 尚未抵达时，仍可能退回单次误判并随即自愈。）
+    const onDescendantPointerEnter = (e: Event): void => {
+      const target = e.target;
+      if (target instanceof HTMLElement) seedScrollBaseline(target);
+    };
+    const observerCallback = (node: HTMLElement, top: number): void => {
+      knownScrollTop.set(node, top);
+    };
+    baselineObservers.set(el, observerCallback);
     const onWheel = (e: WheelEvent): void => {
-      if (isNestedScrollEvent(e.target, el, e.deltaY)) return;
+      if (isNestedScrollEvent(e.target, el, e.deltaY, knownScrollTop)) return;
       // 内容不满一屏时无需打断贴底，避免鼠标在短卡内容区上滚外层容器时误挂回到底部钮与触发重渲染。
       if (el.scrollHeight <= el.clientHeight + 1) return;
       if (e.deltaY < 0) {
@@ -334,6 +409,11 @@ export function useStickToBottom<T>(
     const onTouchStart = (e: TouchEvent): void => {
       const t = e.touches[0];
       if (!t || !el.contains(e.target as Node)) return;
+      let node = e.target instanceof Element ? e.target : null;
+      while (node && node !== el) {
+        if (node instanceof HTMLElement) seedScrollBaseline(node);
+        node = node.parentElement;
+      }
       lastTouchY = t.clientY;
       touchAccum = 0;
       touchStartHeight = el.scrollHeight;
@@ -348,7 +428,7 @@ export function useStickToBottom<T>(
       if (!t) return;
       const frameDy = t.clientY - lastTouchY;
       lastTouchY = t.clientY;
-      if (isNestedScrollEvent(e.target, el, -frameDy)) return;
+      if (isNestedScrollEvent(e.target, el, -frameDy, knownScrollTop)) return;
       if (frameDy > 0) {
         // 手指下滑 = 内容上翻 = 向历史方向（判定用相对手势起点的累计位移：
         // 慢速拖动单帧只有 1~3px，逐帧取阈值永远过不了）。
@@ -376,12 +456,17 @@ export function useStickToBottom<T>(
       upwardGesture.current = false; // 手势结束；粘性打断保留
       if (el.scrollHeight > touchStartHeight + 1 && canFollow()) writeBottom(el);
     };
+    el.addEventListener('scroll', onDescendantScroll, { capture: true, passive: true });
+    el.addEventListener('pointerenter', onDescendantPointerEnter, { capture: true, passive: true });
     el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('touchstart', onTouchStart, { passive: true });
     el.addEventListener('touchmove', onTouchMove, { passive: true });
     el.addEventListener('touchend', onTouchEnd, { passive: true });
     el.addEventListener('touchcancel', onTouchEnd, { passive: true });
     return () => {
+      if (baselineObservers.get(el) === observerCallback) baselineObservers.delete(el);
+      el.removeEventListener('scroll', onDescendantScroll, { capture: true });
+      el.removeEventListener('pointerenter', onDescendantPointerEnter, { capture: true });
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('touchstart', onTouchStart);
       el.removeEventListener('touchmove', onTouchMove);
@@ -393,6 +478,8 @@ export function useStickToBottom<T>(
   }, [options.inputInterrupt, resetKey, hasItems]);
 
   // ── resetKey 变化：layout 同拍复位跟随态 / 恢复离底位置（契约 220 两段式第一步）──
+  // 不重建 knownScrollTopRef：WeakMap 自动回收卸载节点，同批子级 useLayoutEffect 的写位通知
+  // 早于父级执行，重建会误丢刚写入的子级基线。
   useLayoutEffect(() => {
     const el = scrollRef.current;
     interrupted.current = false;
@@ -421,6 +508,7 @@ export function useStickToBottom<T>(
         const maxScroll = el.scrollHeight - el.clientHeight;
         if (maxScroll > 0) {
           el.scrollTop = ratio * maxScroll;
+          notifyAncestorScrollBaselines(el, el.scrollTop);
           lastWritten.current = el.scrollTop;
           prevScrollTop.current = el.scrollTop;
           prevScrollHeight.current = el.scrollHeight;
@@ -438,6 +526,7 @@ export function useStickToBottom<T>(
       setAtBottom(false);
       if (el) {
         el.scrollTop = 0;
+        notifyAncestorScrollBaselines(el, 0);
         lastWritten.current = 0;
         prevScrollTop.current = 0;
         prevScrollHeight.current = el.scrollHeight;
@@ -733,6 +822,7 @@ export function useStickToBottom<T>(
     prevScrollTop.current = el.scrollTop;
     prevScrollHeight.current = el.scrollHeight;
     prevClientHeight.current = el.clientHeight;
+    notifyAncestorScrollBaselines(el, el.scrollTop);
     downwardAccum.current = 0;
     downwardIntent.current = false;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -763,6 +853,7 @@ export function useStickToBottom<T>(
     } else {
       el.scrollTop = clampedTop;
       lastWritten.current = el.scrollTop;
+      notifyAncestorScrollBaselines(el, el.scrollTop);
     }
     prevScrollTop.current = el.scrollTop;
     opts.current.onPersist?.(el, false);

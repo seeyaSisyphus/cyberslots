@@ -89,6 +89,7 @@ describe('桌面子代理转录运行中活动窗', () => {
     const scroller = host.querySelector<HTMLElement>('[data-activity-scroll]');
     expect(scroller?.style.height).toBe('60px');
     expect(scroller?.className).toContain('overflow-y-auto');
+    expect(scroller?.className).not.toContain('overscroll-contain');
     expect(host.textContent).toContain('f5.ts');
     expect(host.textContent).toContain('f0.ts');
     expect(host.textContent).toContain('f2.ts');
