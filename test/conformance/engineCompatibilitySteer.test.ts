@@ -86,7 +86,8 @@ import {
 import { writeClaudeControlFakeCli, readClaudeControlInbound, readClaudeControlSent, type ClaudeControlInboundFrame } from '../helpers/engineCompatibility/claudeControlFakeCli';
 import { writeCodexFakeAppServer, readCodexInbound, readCodexOutbound, type CodexInboundFrame } from '../helpers/engineCompatibility/codexFakeAppServer';
 import { DshTestDriver } from '../helpers/engineCompatibility/dshDriver';
-import { startKimiPublicPipeline, type KimiPublicPipeline } from '../helpers/engineCompatibility/kimiDriver';
+import { FakeKapServer, startKimiPublicPipeline, type KimiPublicPipeline } from '../helpers/engineCompatibility/kimiDriver';
+import { KAP_PROMPT_ID_PATTERN } from '../../src/main/engine/kimi/kapSteerSubmit';
 import {
   OPENCODE_TEST_SESSION_ID,
   OpencodeTestDriver,
@@ -956,6 +957,130 @@ describe('kimi steer 生命周期（公开管线）', () => {
 
     expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(1);
     expect(rig.driver.finalize().violations).toEqual([]);
+  });
+
+  it('KAP 2.7+ PUT /prompts/{id} 返回 accepted_as=steer 时不重发 POST /prompts 且正常确认', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cs-steer-kimi-put-'));
+    roots.push(root);
+    const kimiCwd = join(root, 'work');
+    state.userData = join(root, 'userData');
+    mkdirSync(kimiCwd, { recursive: true });
+    mkdirSync(join(state.userData, 'logs'), { recursive: true });
+    initLogger();
+
+    const sessionId = 'kimi-put-session';
+    const putCalls: Array<{ method: string; path: string; body: unknown }> = [];
+    let capturedPromptId = '';
+    const realFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const match = /^\/api\/v1\/sessions\/kimi-put-session\/prompts\/([^/]+)$/.exec(url.pathname);
+      if (method === 'PUT' && match) {
+        capturedPromptId = match[1]!;
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        putCalls.push({ method, path: url.pathname, body });
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            msg: 'ok',
+            data: {
+              prompt_id: capturedPromptId,
+              user_message_id: capturedPromptId,
+              status: 'running',
+              accepted_as: 'steer',
+              content: [{ type: 'text', text: '新版插话' }],
+              created_at: new Date().toISOString(),
+            },
+            request_id: 'fake-put-1',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return realFetch(input, init);
+    });
+    const server = await FakeKapServer.start({ sessionId });
+    const rig = await startKimiPublicPipeline({ cwd: kimiCwd, server });
+    kimiRigs.push(rig);
+    try {
+      await rig.start();
+      await rig.server.waitForSubscription();
+
+      const prompt = rig.driver.prompt('开始');
+      await rig.server.waitForPrompt();
+      const promptId = rig.server.promptId;
+      const turnId = 'kimi-put-turn-1';
+      const startedAt = new Date().toISOString();
+
+      rig.server.sendTurnStarted({
+        turn_id: turnId,
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: startedAt,
+        steps: [],
+      });
+      rig.server.sendItemStarted(turnId, {
+        type: 'user_message',
+        item_id: `${turnId}.um`,
+        status: 'ended',
+        created_at: startedAt,
+        prompt_ids: [promptId],
+        placement: 'opener',
+        origin: { kind: 'user' },
+        text: '开始',
+      });
+
+      const beforeCount = rig.server.requests.length;
+      expect(await rig.driver.steer('新版插话', undefined, 'kimi-put-steer-1')).toBe(true);
+      expect(capturedPromptId).toMatch(KAP_PROMPT_ID_PATTERN);
+      expect(putCalls).toEqual([
+        {
+          method: 'PUT',
+          path: `/api/v1/sessions/${sessionId}/prompts/${capturedPromptId}`,
+          body: {
+            content: [{ type: 'text', text: '新版插话' }],
+            delivery: 'steer',
+          },
+        },
+      ]);
+      expect(rig.server.requests.slice(beforeCount)).toEqual([]);
+
+      rig.server.sendItemEnded(turnId, {
+        type: 'user_message',
+        item_id: `${turnId}.steer`,
+        status: 'ended',
+        outcome: 'completed',
+        created_at: startedAt,
+        prompt_ids: [capturedPromptId],
+        placement: 'steer',
+        origin: { kind: 'user' },
+        text: '新版插话',
+      });
+      await vi.waitFor(() => {
+        expect(eventsOf(rig.driver.events, 'steer.confirmed')).toEqual([
+          { type: 'steer.confirmed', turnId: 1, messageId: 'kimi-put-steer-1' },
+        ]);
+      });
+
+      rig.server.sendTurnEnded({
+        turn_id: turnId,
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: startedAt,
+        ended_at: new Date().toISOString(),
+        steps: [],
+      });
+      await prompt;
+      await rig.driver.settleChanges();
+
+      expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(1);
+      expect(rig.driver.finalize().violations).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 

@@ -1386,6 +1386,12 @@ export function createFakeKimiSession(
         data = { skills: [] };
       } else if (method === 'GET' && path.startsWith(`/sessions/${sessionId}/agents/`) && path.endsWith('/turns')) {
         data = { turns: [], has_more: false };
+      } else if (method === 'PUT' && path.startsWith(`/sessions/${sessionId}/prompts/`)) {
+        // 默认模拟 KAP 2.7.2 旧服务端无 PUT /prompts/{id} 路由（Fastify 原生 404 形状）。
+        return new Response(
+          JSON.stringify({ statusCode: 404, error: 'Not Found', message: `Route PUT:/api/v1${path} not found` }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
       } else if (method === 'POST' && path === `/sessions/${sessionId}/prompts`) {
         data = { prompt_id: `prompt-${++promptCounter}` };
       } else {

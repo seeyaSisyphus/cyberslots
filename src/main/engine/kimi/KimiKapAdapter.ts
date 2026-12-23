@@ -78,6 +78,7 @@ import {
   abortKapPendingSteersOnCancel,
   abortKapSteerPromptBestEffort,
 } from './kapSteerCancel';
+import { KapSteerAttemptTracker, submitKapSteer } from './kapSteerSubmit';
 import {
   describeSessionLockError,
   errorMessage,
@@ -243,6 +244,8 @@ export class KimiKapAdapter
   private steerBoundaryListener: (() => void) | undefined;
   private readonly userSteerPromptIds = new Set<string>();
   private readonly steerCancelState = new KapSteerCancelState();
+  private readonly steerAttempts = new KapSteerAttemptTracker();
+  private putSteerUnsupported = false;
   private sessionId = '';
   private readonly turnSettlement: TurnSettlementController;
   private disposed = false;
@@ -843,6 +846,8 @@ export class KimiKapAdapter
     this.disposed = true;
     this.userSteerPromptIds.clear();
     this.steerCancelState.clearAll();
+    this.steerAttempts.clearAll();
+    this.attachments.clearSpillCache();
     this.answeredInteractions.clear();
     this.reconcileTriggered.clear();
     this.reconcileNeeded.clear();
@@ -1096,6 +1101,8 @@ export class KimiKapAdapter
     // 只做本地裸收卡（local-cancel）+ 既有 turn abort/cancel。
     this.cancelAllInteractions();
     this.steerCancelState.noteCancel(this.active?.localTurn ?? this.bgTurn?.localTurn);
+    this.steerAttempts.clearRetries();
+    this.attachments.clearSpillCache();
     const activePromptId =
       this.active?.promptId && !this.active.promptId.startsWith('skill:') ? this.active.promptId : undefined;
     await abortKapPendingSteersOnCancel({
@@ -1404,70 +1411,132 @@ export class KimiKapAdapter
     return this.towerBackground.counts().running;
   }
 
-  /** Native mid-turn steer：排队 prompt + prompts:steer 并入活跃回合。 */
+  /** Native mid-turn steer：优先走 KAP 2.7+ PUT /prompts/{id}（delivery:'steer' + accepted_as），
+   *  仅在明确路由/字段不受支持时降级旧 POST /prompts + prompts:steer。 */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
     const acceptedTurnId = this.active?.localTurn ?? this.bgTurn?.localTurn ?? 0;
-    if ((!this.active && !this.bgTurn) || this.disposed || this.steerCancelState.isTurnCancelled(acceptedTurnId)) return false;
-    const cancelSeqBefore = this.steerCancelState.currentSeq();
-    const submitted = await this.api<Json>('POST', `/sessions/${this.sessionId}/prompts`, {
-      // 与 prompt 共用附件装配：图片 base64 内联、文件上传拿 file_id，
-      // 失败退化路径附注——steer 注入不丢附件。
-      content: await this.buildContent(text, attachments),
-    });
-    const promptId = String(submitted.prompt_id ?? '');
-    if (this.disposed || this.steerCancelState.wasCancelledSince(cancelSeqBefore, acceptedTurnId)) {
-      if (promptId) void this.abortSteerPromptBestEffort(promptId);
-      return false;
-    }
-    if (promptId) this.registerPendingSteer(promptId, messageId, acceptedTurnId);
-    // promptId 缺失属于异常响应：prompt 已入队、会自成一回合，消息不丢，
-    // 不能再拼 [''] 调 steer（服务端必 400）。
-    if (String(submitted.status ?? '') === 'queued') {
-      // 回合刚结束的竞态：steer 失败时排队项会自成一回合 — 消息未丢，仍算送达。
-      if (promptId) {
-        await this.api('POST', `/sessions/${this.sessionId}/prompts:steer`, { prompt_ids: [promptId] }).catch((err) => {
-          const detail = errorMessage(err);
-          log.warn('engine.kimi', 'kap prompts:steer failed', { sessionId: this.sessionId, promptId, detail });
-          compatAudit.record('kimi', 'rejected-method', 'kap prompts:steer', detail);
-        });
-        if (this.disposed || this.steerCancelState.wasCancelledSince(cancelSeqBefore, acceptedTurnId)) {
-          void this.abortSteerPromptBestEffort(promptId);
-          this.cancelPendingSteer(promptId);
-        }
-      }
-    }
-    return true;
+    return submitKapSteer(
+      {
+        sessionId: this.sessionId,
+        acceptedTurnId,
+        canSteer: (turnId) =>
+          Boolean(this.active || this.bgTurn) && !this.disposed && !this.steerCancelState.isTurnCancelled(turnId),
+        currentCancelSeq: () => this.steerCancelState.currentSeq(),
+        wasCancelled: (seqBefore, turnId) =>
+          this.disposed || this.steerCancelState.wasCancelledSince(seqBefore, turnId),
+        wasPromptAborted: (promptId) => this.steerAttempts.wasAborted(promptId),
+        wasPromptTurnErrorCancelled: (promptId) => this.steerAttempts.wasTurnErrorCancelled(promptId),
+        restoreContinuationPrompt: (clientPromptId, serverPromptId) => {
+          this.addUserSteerPromptId(clientPromptId);
+          this.steerAttempts.trackPrompt(clientPromptId);
+          if (serverPromptId !== clientPromptId) {
+            this.steerAttempts.linkAlias(clientPromptId, serverPromptId);
+            this.addUserSteerPromptId(serverPromptId);
+          }
+        },
+        isPutSteerUnsupported: () => this.putSteerUnsupported,
+        markPutSteerUnsupported: () => {
+          this.putSteerUnsupported = true;
+        },
+        beginAttempt: (msgId, contentKey) => this.steerAttempts.beginAttempt(msgId, contentKey),
+        releaseRetryKey: (retryKey) => this.steerAttempts.releaseRetryKey(retryKey),
+        releasePrompt: (promptId) => {
+          this.steerAttempts.releasePrompt(promptId);
+        },
+        buildContent: (t, a, spillCacheKey) => this.buildContent(t, a, spillCacheKey),
+        api: (method, path, body) => this.api(method, path, body),
+        registerPending: (promptId, msgId, turnId, retryKey) =>
+          this.registerPendingSteer(promptId, msgId, turnId, retryKey),
+        aliasPending: (clientPromptId, msgId, serverPromptId) =>
+          this.aliasPendingSteer(clientPromptId, msgId, serverPromptId),
+        dropUserSteerId: (promptId) => {
+          this.userSteerPromptIds.delete(promptId);
+        },
+        cancelPending: (promptId) => this.cancelPendingSteer(promptId),
+        cancelPendingNoLateConfirm: (promptId, options) =>
+          this.cancelPendingSteerNoLateConfirm(promptId, options),
+        abortPromptBestEffort: (promptId) => this.abortSteerPromptBestEffort(promptId),
+        logInfo: (msg, data) => log.info('engine.kimi', msg, data),
+        logWarn: (msg, data) => log.warn('engine.kimi', msg, data),
+        audit: (kind, subject, detail) => compatAudit.record('kimi', kind, subject, detail),
+      },
+      text,
+      attachments,
+      messageId,
+    );
   }
 
-  private registerPendingSteer(promptId: string, messageId: string | undefined, acceptedTurnId: number): void {
+  private addUserSteerPromptId(promptId: string): void {
+    if (this.userSteerPromptIds.has(promptId)) return;
     if (this.userSteerPromptIds.size >= 64) {
       const oldest = this.userSteerPromptIds.values().next().value as string | undefined;
       if (oldest) this.userSteerPromptIds.delete(oldest);
     }
     this.userSteerPromptIds.add(promptId);
+  }
+
+  private registerPendingSteer(
+    promptId: string,
+    messageId: string | undefined,
+    acceptedTurnId: number,
+    retryKey?: string,
+  ): void {
+    this.addUserSteerPromptId(promptId);
+    this.steerAttempts.trackPrompt(promptId, retryKey);
     if (messageId) this.pipeline.steer.registerPending({ messageId, turnId: acceptedTurnId, externalKey: promptId });
   }
 
+  private aliasPendingSteer(clientPromptId: string, messageId: string | undefined, serverPromptId: string): void {
+    // 保留 clientPromptId 与 serverPromptId 双别名：opener/abort 若带旧键仍能识别 userDriven 与续跑归属。
+    const stillTracked = this.userSteerPromptIds.has(clientPromptId);
+    this.steerAttempts.linkAlias(clientPromptId, serverPromptId);
+    if (stillTracked) this.addUserSteerPromptId(serverPromptId);
+    if (messageId) this.pipeline.steer.bindExternalKey(messageId, serverPromptId);
+  }
+
   private cancelPendingSteer(promptId: string): void {
-    this.userSteerPromptIds.delete(promptId);
+    for (const id of this.steerAttempts.releasePrompt(promptId)) {
+      this.userSteerPromptIds.delete(id);
+    }
     this.pipeline.steer.cancelByEngine(promptId, { allowLateConfirm: true });
+  }
+
+  private cancelPendingSteerNoLateConfirm(
+    promptId: string,
+    options: { readonly preserveRetry?: boolean } = {},
+  ): void {
+    for (const id of this.steerAttempts.releasePrompt(promptId, options)) {
+      this.userSteerPromptIds.delete(id);
+    }
+    this.pipeline.steer.cancelByEngine(promptId, { allowLateConfirm: false });
   }
 
   private cancelAllPendingSteers(): void {
     this.userSteerPromptIds.clear();
+    this.steerAttempts.clearActive();
+    this.attachments.clearSpillCache();
     this.pipeline.steer.cancelAllByEngine({ allowLateConfirm: true });
   }
 
   private cancelPendingSteersOnTurnEnd(localTurn: number, stopReason: string): void {
+    // 任何回合结束都终结「同回合结果未知重试」窗口，避免下一回合重发撞陈旧 promptAttempts。
+    this.steerAttempts.clearRetries();
+    this.attachments.clearSpillCache();
     const mode = this.steerCancelState.resolveTurnEndCancelMode(localTurn, stopReason, this.cancelRequested);
     if (mode === 'none') return;
     if (mode === 'all') {
+      // 引擎侧取消（未经过本地 cancel()）也须记录该回合已取消，供在途 PUT 返回时感知并返回 false。
+      this.steerCancelState.recordCancelledTurn(localTurn);
       this.cancelAllPendingSteers();
       return;
     }
     for (const pending of this.pipeline.steer.pendingViews()) {
       if (pending.turnId === localTurn || pending.turnId === undefined) {
-        this.cancelPendingSteer(pending.externalKey ?? pending.messageId);
+        const ref = pending.externalKey ?? pending.messageId;
+        for (const id of this.steerAttempts.markTurnErrorCancelled(ref)) {
+          this.userSteerPromptIds.delete(id);
+        }
+        this.pipeline.steer.cancelByEngine(ref, { allowLateConfirm: true });
       }
     }
   }
@@ -1480,13 +1549,30 @@ export class KimiKapAdapter
   ): void {
     if (agentId !== KAP_MAIN_AGENT_ID) return;
     for (const promptId of promptIds) {
-      const userDriven = this.userSteerPromptIds.delete(promptId);
+      const siblings = this.steerAttempts.siblingsOf(promptId);
+      let userDriven = this.userSteerPromptIds.delete(promptId);
+      for (const sibling of siblings) {
+        if (this.userSteerPromptIds.delete(sibling)) userDriven = true;
+      }
       if (placement === 'opener' && userDriven) {
         const continuation = this.bgTurns.get(localTurn) ??
           [...this.bgTurns.values()].find((turn) => turn.localTurn === localTurn);
         if (continuation) continuation.steerContinuation = true;
       }
-      const outcome = this.pipeline.steer.confirm(promptId, localTurn);
+      let outcome = this.pipeline.steer.confirm(promptId, localTurn);
+      if (outcome.status === 'ignored') {
+        // turn.ended(error) 后 PUT 返回不同 serverPromptId 时，内核 cancelled 墓碑仅记 clientPromptId。
+        for (const sibling of siblings) {
+          if (sibling === promptId) continue;
+          const fallback = this.pipeline.steer.confirm(sibling, localTurn);
+          if (fallback.status !== 'ignored') {
+            outcome = fallback;
+            break;
+          }
+        }
+      }
+      // 即使 outcome 为 withdrawn（如超时 allowLateConfirm=false 后迟到到达），仍必须释放 preservedRetryKeys / retries。
+      this.steerAttempts.releasePrompt(promptId);
       if (outcome.status === 'confirmed' || outcome.status === 'late-confirmed') {
         log.info('engine.kimi', 'steer consumption confirmed', {
           sessionId: this.sessionId,
@@ -2473,7 +2559,13 @@ export class KimiKapAdapter
   private onEvent(type: string, p: Json): void {
     if (type === 'prompt.aborted') {
       const promptId = String(p.promptId ?? '');
-      if (promptId) this.cancelPendingSteer(promptId);
+      if (promptId) {
+        const recordIfUntracked = this.userSteerPromptIds.has(promptId);
+        for (const id of this.steerAttempts.markAborted(promptId, { recordIfUntracked })) {
+          this.userSteerPromptIds.delete(id);
+        }
+        this.pipeline.steer.cancelByEngine(promptId, { allowLateConfirm: true });
+      }
     }
     this.eventStream.onEvent(type, p);
   }
@@ -2587,8 +2679,8 @@ export class KimiKapAdapter
   }
 
   /** 附件装配委托（私有 shim：测试仍可覆写 this.uploadFile，旧 6 例注入点继续生效）。 */
-  private buildContent(text: string, attachments?: string[]): Promise<Json[]> {
-    return this.attachments.build(text, attachments, (path) => this.uploadFile(path));
+  private buildContent(text: string, attachments?: string[], spillCacheKey?: string): Promise<Json[]> {
+    return this.attachments.build(text, attachments, (path) => this.uploadFile(path), spillCacheKey);
   }
 
   /** multipart 上传（委托 KapAttachmentAssembler；保留私有面供旧测试覆写）。 */

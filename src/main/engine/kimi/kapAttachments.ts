@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -51,21 +51,28 @@ function guessMime(path: string): string {
 
 export class KapAttachmentAssembler {
   private payloadSwept = false;
+  private readonly spilledFiles = new Map<string, string>();
 
   constructor(private readonly host: KapAttachmentHost) {}
+
+  clearSpillCache(): void {
+    this.spilledFiles.clear();
+  }
 
   /**
    * 装配 KAP content 块。`uploadOverride` 优先于 host.upload 与内置上传
    *（adapter 的旧 `this.uploadFile` 覆写经 shim 从这里穿透，保持旧测试注入点）。
+   * 可选 `spillCacheKey` 用于 steer 超长文本在同回合结果未知重试时复用落盘路径，保证请求体指纹稳定。
    */
   async build(
     text: string,
     attachments?: string[],
     uploadOverride?: (path: string) => Promise<FileMeta>,
+    spillCacheKey?: string,
   ): Promise<Json[]> {
     const blocks: Json[] = [];
     const notes: string[] = [];
-    const bodyText = await this.spillOversizedText(text);
+    const bodyText = await this.spillOversizedText(text, spillCacheKey);
     let remaining = KAP_INLINE_BUDGET - Buffer.byteLength(bodyText, 'utf8') - BLOCK_OVERHEAD;
     for (const path of attachments ?? []) {
       const mime = inlineImageMime(path);
@@ -126,17 +133,29 @@ export class KapAttachmentAssembler {
 
   /** 正文超配额：整体落盘临时文件、正文换读取指引（kimi 读文件工具支持分页，
    *  信息零损失）；写盘失败按原文发，让服务端错误如实暴露。 */
-  private async spillOversizedText(text: string): Promise<string> {
+  private async spillOversizedText(text: string, spillCacheKey?: string): Promise<string> {
     const bytes = Buffer.byteLength(text, 'utf8');
     if (bytes <= KAP_INLINE_BUDGET - BLOCK_OVERHEAD) return text;
     let file: string;
-    try {
-      await mkdir(PAYLOAD_DIR, { recursive: true });
-      this.sweepPayloadDir();
-      file = join(PAYLOAD_DIR, `prompt-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
-      await writeFile(file, text, 'utf8');
-    } catch {
-      return text;
+    const cached = spillCacheKey ? this.spilledFiles.get(spillCacheKey) : undefined;
+    if (cached && existsSync(cached)) {
+      file = cached;
+    } else {
+      try {
+        await mkdir(PAYLOAD_DIR, { recursive: true });
+        this.sweepPayloadDir();
+        file = join(PAYLOAD_DIR, `prompt-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
+        await writeFile(file, text, 'utf8');
+        if (spillCacheKey) {
+          if (!this.spilledFiles.has(spillCacheKey) && this.spilledFiles.size >= 64) {
+            const oldest = this.spilledFiles.keys().next().value as string | undefined;
+            if (oldest) this.spilledFiles.delete(oldest);
+          }
+          this.spilledFiles.set(spillCacheKey, file);
+        }
+      } catch {
+        return text;
+      }
     }
     const kb = Math.ceil(bytes / 1024);
     this.host.log.info('prompt text over KAP inline budget — spilled to file', { bytes });
