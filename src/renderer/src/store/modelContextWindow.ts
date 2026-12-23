@@ -40,9 +40,9 @@ export function contextWindowForModel(
   );
   const readers: Record<EngineModelCatalogSource, () => number | undefined> = {
     'kimi-catalog': () => kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ?? snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize,
-    'omp-catalog': () => snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
-    'opencode-catalog': () => snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
-    'dsh-catalog': () => snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'omp-catalog': () => snap.ompCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
+    'opencode-catalog': () => snap.opencodeCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
+    'dsh-catalog': () => snap.dshCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
     'pi-probe': () => snap.piModels.find((m) => m.slug === modelId)?.contextWindow,
     'antigravity-probe': () =>
       agyModels.find((m) => m.slug === modelId)?.contextWindow ??

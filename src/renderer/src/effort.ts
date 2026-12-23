@@ -123,7 +123,7 @@ const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveConte
       return finalize(ctx.override, options, ctx.ompThinking.current || options[0]!);
     }
     if (!ctx.ompCatalog) return undefined;
-    const entry = ctx.ompCatalog.models.find((m) => m.slug === ctx.activeModel);
+    const entry = ctx.ompCatalog.models?.find((m) => m.slug === ctx.activeModel);
     if (entry && entry.reasoning === false) return undefined; // 非思考模型无档位面
     const options = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
     return finalize(ctx.override, options, options[options.length - 1]!);
@@ -137,7 +137,7 @@ const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveConte
       : finalize(undefined, CLAUDE_EFFORTS, 'high', false),
   'opencode-catalog': (ctx) =>
     // 目录没有默认档字段：未显选时展示首个 variant 仅作预览，explicit=false。
-    resolveCatalogVariantEffort(ctx.opencodeCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override),
+    resolveCatalogVariantEffort(ctx.opencodeCatalog?.models?.find((m) => m.slug === ctx.activeModel), ctx.override),
   'pi-runtime-or-catalog': (ctx) => {
     // 运行时 `thinking.update`（带 model 归属）优先。
     if (
@@ -157,7 +157,7 @@ const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveConte
     if (ctx.activeModel && thinking?.model === ctx.activeModel && thinking.available.length) {
       return finalize(ctx.override, thinking.available, thinking.current || thinking.available[thinking.available.length - 1]!);
     }
-    return resolveCatalogVariantEffort(ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel), ctx.override);
+    return resolveCatalogVariantEffort(ctx.dshCatalog?.models?.find((m) => m.slug === ctx.activeModel), ctx.override);
   },
   'codex-config': (ctx) => {
     if (ctx.codexCatalogReady === false) return undefined;
@@ -207,7 +207,7 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
   (ctx: PickedModelEffortContext) => PickedModelEffortResult
 > = {
   'omp-runtime-or-catalog': (ctx) => {
-    const oEntry = ctx.ompCatalog?.models.find((c) => c.slug === ctx.modelId);
+    const oEntry = ctx.ompCatalog?.models?.find((c) => c.slug === ctx.modelId);
     const rtOptions =
       ctx.ompThinking?.model === ctx.modelId && ctx.ompThinking.available.length
         ? ctx.ompThinking.available
@@ -225,7 +225,7 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
     return { newOptions: [], domainKnown: false };
   },
   'opencode-catalog': (ctx) => {
-    const ocEntry = ctx.opencodeCatalog?.models.find((c) => c.slug === ctx.modelId);
+    const ocEntry = ctx.opencodeCatalog?.models?.find((c) => c.slug === ctx.modelId);
     const newOptions = ocEntry?.efforts ? [...ocEntry.efforts] : [];
     return {
       newOptions,
@@ -234,7 +234,7 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
     };
   },
   'dsh-catalog': (ctx) => {
-    const dEntry = ctx.dshCatalog?.models.find((m) => m.slug === ctx.modelId);
+    const dEntry = ctx.dshCatalog?.models?.find((m) => m.slug === ctx.modelId);
     const resolved = resolveEngineTargetDefaults({
       target: { modelId: ctx.modelId },
       engineDefaults: { effort: ctx.dshDefaultEffort },

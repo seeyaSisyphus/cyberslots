@@ -536,7 +536,7 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
     return {
       models: dshCatalog.error ? [] : buildWireModels('dsh', ctx),
       defaultEfforts: engineDefaultEfforts('dsh'),
-      presets: dshCatalog.presets.map((p) => ({
+      presets: (dshCatalog.presets ?? []).map((p) => ({
         id: p.id,
         ...(p.label ? { label: p.label } : {}),
         ...(p.description ? { description: p.description } : {}),

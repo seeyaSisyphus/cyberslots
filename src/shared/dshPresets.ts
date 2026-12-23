@@ -170,3 +170,15 @@ export function resolveEffectiveDshPreset(
   if (configured && presets.some((p) => p.id === configured)) return configured;
   return presets.find((p) => p.isDefault)?.id ?? presets[0]?.id;
 }
+
+/**
+ * `agentPresets/list` 不可得时的静态兜底清单单一真源。
+ *
+ * 选 `standard` / `minimal` 是因为这两档为 dsh 内置且 web bundle 必带；仅用于防止新建页/设置页下拉空置，
+ * 若用户环境实际不可用，适配器 `agent-preset/not-found` 会降级为不带 preset 重建（不会卡住建会话）。
+ * **不带 `label`**：展示名与描述统一由本文件字典按 id 解析，避免中文界面兜底路径显示英文。
+ * 每次返回新数组，避免调用方误改共享实例。
+ */
+export function createDshStaticPresetFallback(): Array<{ id: string }> {
+  return [{ id: 'standard' }, { id: 'minimal' }];
+}

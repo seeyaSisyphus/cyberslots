@@ -37,6 +37,7 @@ import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
 import {
   catalogFailure,
   dshCatalogFailure,
+  mergeDshCatalogUpdate,
   opencodeCatalogFailure,
   preserveCatalogModelsOnError,
   preserveDshCatalogResult,
@@ -801,7 +802,7 @@ export function createChatCatalogInitActions(
           ? window.cyberslots.onDshCatalogUpdated((catalog) => {
               if (!catalog || catalog.error || !catalog.models?.length || !catalog.presets?.length) return;
               supersedeCatalogSlot(dshCatalogSlot);
-              set({ dshCatalog: catalog, dshCatalogLoading: false });
+              set({ dshCatalog: mergeDshCatalogUpdate(catalog, get().dshCatalog), dshCatalogLoading: false });
             })
           : undefined;
       // 兼容性审计：启动时拉一次存量（主进程内存态），后续增量走推送并触发即时非阻塞提示。

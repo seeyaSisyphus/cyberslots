@@ -98,9 +98,9 @@ export function buildModelChoices(input: BuildModelChoicesInput): ModelOption[] 
 
   return available.map((slug) => {
     const entry = codexCatalog.find((c) => c.slug === slug);
-    const oEntry = usesOmpCatalog ? ompCatalog?.models.find((c) => c.slug === slug) : undefined;
-    const ocEntry = usesOpencodeCatalog ? opencodeCatalog?.models.find((c) => c.slug === slug) : undefined;
-    const dEntry = usesDshCatalog ? dshCatalog?.models.find((c) => c.slug === slug) : undefined;
+    const oEntry = usesOmpCatalog ? ompCatalog?.models?.find((c) => c.slug === slug) : undefined;
+    const ocEntry = usesOpencodeCatalog ? opencodeCatalog?.models?.find((c) => c.slug === slug) : undefined;
+    const dEntry = usesDshCatalog ? dshCatalog?.models?.find((c) => c.slug === slug) : undefined;
     const pEntry = piCatalogEngine ? piModels.find((m) => m.slug === slug) : undefined;
 
     const { group, groupLabel } = groupOf(slug);

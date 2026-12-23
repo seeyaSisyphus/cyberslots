@@ -677,6 +677,8 @@ export interface DshCatalog {
   /** agent preset 清单（`agentPresets/list`）。与模型目录**各自降级**：preset
    *  拉不到时为空数组 + `presetsDegraded` 说明，模型目录照常可用。 */
   presets: DshAgentPresetEntry[];
+  /** preset 清单来源：`live` 表示来自 `agentPresets/list`，`fallback` 表示静态兜底（供失败合并区分真伪，避免弱态挡住新健康清单或兜底冲掉旧清单）。 */
+  presetsSource?: 'live' | 'fallback';
   /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
   presetsDegraded?: string;
   /** 引擎侧默认路由（ModelCatalog.default）—— 会话无显式选择时的兜底盘。 */

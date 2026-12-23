@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { EngineStartError } from '../engineError';
 import { DshCatalogService, type DshCatalogHostLike } from './DshCatalog';
 
 function makeHost(): DshCatalogHostLike {
@@ -26,6 +27,7 @@ function rpcOk(value: unknown): Response {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -79,6 +81,7 @@ describe('DshCatalogService（models/catalog 主通道与 HTTP 404 回退）', (
       },
     ]);
     expect(catalog.presets.map((p) => p.id)).toEqual(['standard', 'chat', 'minimal']);
+    expect(catalog.presetsSource).toBe('live');
     expect(catalog.defaultSelection).toEqual({
       provider: 'deepseek-official',
       model: 'deepseek-chat',
@@ -140,6 +143,7 @@ describe('DshCatalogService（models/catalog 主通道与 HTTP 404 回退）', (
     expect(methods).toEqual(['models/catalog', 'agentPresets/list']);
     expect(catalog.models).toEqual([]);
     expect(catalog.presets.map((p) => p.id)).toEqual(['standard']);
+    expect(catalog.presetsSource).toBe('live');
     expect(catalog.error).toBe('HTTP 500');
   });
 
@@ -170,10 +174,12 @@ describe('DshCatalogService（models/catalog 主通道与 HTTP 404 回退）', (
     const service = new DshCatalogService(makeHost());
     const degraded = await service.get();
     expect(degraded.presetsDegraded).toBeTruthy();
+    expect(degraded.presetsSource).toBe('fallback');
     expect(calls).toBe(1);
 
     const healthy = await service.get();
     expect(healthy.presetsDegraded).toBeUndefined();
+    expect(healthy.presetsSource).toBe('live');
     expect(calls).toBe(2);
 
     // 健康完整目录命中 gen 缓存
@@ -214,5 +220,72 @@ describe('DshCatalogService（models/catalog 主通道与 HTTP 404 回退）', (
 
     const cached = await service.get(false);
     expect(cached.models.map((m) => m.model)).toEqual(['fresh']);
+  });
+
+  it('server 未连接时返回静态兜底并标记 presetsSource 为 fallback', async () => {
+    const service = new DshCatalogService({
+      ...makeHost(),
+      conn: () => undefined,
+    });
+    const catalog = await service.get();
+    expect(catalog.models).toEqual([]);
+    expect(catalog.presets.map((p) => p.id)).toEqual(['standard', 'minimal']);
+    expect(catalog.presetsSource).toBe('fallback');
+    expect(catalog.error).toBe('dsh server not ready');
+  });
+
+  it('cli.not-found 时返回静态兜底并标记 presetsSource 为 fallback', async () => {
+    const service = new DshCatalogService({
+      ...makeHost(),
+      ensure: async () => {
+        throw new EngineStartError(
+          { source: 'client', cause: 'environment', phase: 'spawn', code: 'cli.not-found' },
+          'dsh cli missing',
+        );
+      },
+    });
+    const catalog = await service.get();
+    expect(catalog.models).toEqual([]);
+    expect(catalog.presets.map((p) => p.id)).toEqual(['standard', 'minimal']);
+    expect(catalog.presetsSource).toBe('fallback');
+    expect(catalog.error).toBe('dsh cli missing');
+  });
+
+  it('信号重拉遇到降级/fallback presets（无 error）时不广播覆盖旧视图', async () => {
+    vi.useFakeTimers();
+    let emitSignal: ((event: string) => void) | undefined;
+    let presetFail = false;
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      const endpoint = endpointOf(url);
+      if (endpoint === 'models/catalog') {
+        return rpcOk({
+          groups: [{ id: 'p', name: 'P', models: [{ id: 'm1', name: 'M1' }] }],
+        });
+      }
+      if (presetFail) return new Response('boom', { status: 500 });
+      return rpcOk({ presets: [{ id: 'standard', isDefault: true }, { id: 'ptc' }] });
+    });
+
+    const service = new DshCatalogService({
+      ...makeHost(),
+      onCatalogSignal: (fn) => {
+        emitSignal = fn;
+        return () => undefined;
+      },
+    });
+    const updates: Array<{ presetsSource?: string; presets: Array<{ id: string }> }> = [];
+    service.onUpdated((c) => updates.push(c));
+
+    presetFail = true;
+    emitSignal?.('llm/adapters-updated');
+    await vi.runAllTimersAsync();
+    expect(updates).toEqual([]);
+
+    presetFail = false;
+    emitSignal?.('llm/adapters-updated');
+    await vi.runAllTimersAsync();
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.presetsSource).toBe('live');
+    expect(updates[0]?.presets.map((p) => p.id)).toEqual(['standard', 'ptc']);
   });
 });

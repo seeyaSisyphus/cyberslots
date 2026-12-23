@@ -1611,7 +1611,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const dshCatalogLoading = useChatStore((s) => s.dshCatalogLoading);
   const def = settings?.engineDefaults?.[engine] ?? {};
   // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
-  const dshPending = engineUsesDshCatalog(engine) && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
+  const dshPending = engineUsesDshCatalog(engine) && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && (dshCatalog.models?.length ?? 0) > 0);
   // 哨兵「跟随引擎默认」置顶；被隐藏的当前模型仍保留完整展示名与 group/groupLabel（3A）。
   const modelItems = effectiveModelOptions(engine, {
     current: def.modelId,
@@ -1621,7 +1621,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const efforts = effortOptions(engine, canonicalModelId);
   // 未配置时的「实际会用什么」：取 dsh 清单里 isDefault 标记项（实测 = standard）。
   // 胶囊直接把它作为选中项，故不再需要「跟随默认」这种含糊文案。
-  const dshDefaultPreset = dshCatalog?.presets.find((p) => p.isDefault) ?? dshCatalog?.presets[0];
+  const dshDefaultPreset = dshCatalog?.presets?.find((p) => p.isDefault) ?? dshCatalog?.presets?.[0];
   const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string; agentPreset: string }>): void => {
     // 只提交本引擎条目（SettingsStore.set 按引擎合并）：避免用本地快照的整表
     // 覆盖另一端（手机端 RPC settings.update）刚改的其它引擎默认值。

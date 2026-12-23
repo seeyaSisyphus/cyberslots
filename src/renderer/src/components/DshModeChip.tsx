@@ -49,7 +49,7 @@ export default function DshModeChip({
   // 展示名走 @shared/dshPresets：dsh 内置四档在 roster 里**没有 name**，只靠
   // `p.label ?? p.id` 会显示裸 id（用户看不出 ptc / cordis 是什么）。清单里查不到
   // 该项（自建 preset 被删、清单未到）时该函数自身回落 id，不空白不瞎猜。
-  const entry = catalog?.presets.find((p) => p.id === preset);
+  const entry = catalog?.presets?.find((p) => p.id === preset);
   const label = dshPresetLabel(entry ?? { id: preset }, lang);
 
   return (

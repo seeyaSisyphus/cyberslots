@@ -69,7 +69,7 @@ export default function NewSessionView(): JSX.Element {
   // dsh 模式：会话级临时覆盖（'' = 跟随设置默认 → dsh 侧默认）。仅 engine==='dsh' 时呈现。
   const [agentPreset, setAgentPreset] = useState<string>('');
   // 未配置时的「实际会用什么」：dsh 清单的 isDefault 项（拿不到则回落通用文案）。
-  const dshDefaultPreset = dshCatalog?.presets.find((p) => p.isDefault) ?? dshCatalog?.presets[0];
+  const dshDefaultPreset = dshCatalog?.presets?.find((p) => p.isDefault) ?? dshCatalog?.presets?.[0];
   // 清单到达且用户尚未显式选过 → 落到引擎默认项（用户要求「默认选中默认的选项」）。
   // 用 ref 记住「用户是否手动选过」：手动选过就不再被清单回流覆盖。
   const presetTouched = useRef(false);
@@ -243,7 +243,7 @@ export default function NewSessionView(): JSX.Element {
     // 已有**成功**目录则不再拉；error 态允许**再试一次**（catch 路径会塞静态兜底，
     // 只看 presets.length 会因兜底非空而永不重试）。用一次性标记封顶：
     // loadDshCatalog 失败时会 set dshCatalog → 本 effect 重跑 → 不封顶就无限循环。
-    if (dshCatalog && !dshCatalog.error && dshCatalog.presets.length > 0) return;
+    if (dshCatalog && !dshCatalog.error && (dshCatalog.presets?.length ?? 0) > 0) return;
     if (dshRetried.current) return;
     dshRetried.current = true;
     void loadDshCatalog();

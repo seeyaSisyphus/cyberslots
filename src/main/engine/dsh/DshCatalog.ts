@@ -20,25 +20,14 @@
  * 会在落位前的平稳窗口假收敛。
  */
 
-import type { DshAgentPresetEntry, DshCatalog, DshModelEntry } from '@shared/types';
+import { createDshStaticPresetFallback } from '@shared/dshPresets';
+import type { DshCatalog, DshModelEntry } from '@shared/types';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { EngineStartError } from '../engineError';
 import { agentPresetFallbackReason, dshRpc, parseAgentPresets, parseModelCatalog, type DshConnection } from './protocol';
 import type { DshServerHost } from './DshServerHost';
 import type { DshResolveInput } from './resolveDsh';
-
-/** preset 清单完全拉不到时的静态兜底：dsh 内置且 web bundle 必带的两个。
- *  仅用于「新建页/设置页的下拉不至于空」—— 若用户实际用不了其中一个，适配器的
- *  `agent-preset/not-found` 兜底会降级为不带 preset 重建（不会卡住建会话）。
- *
- *  **不带 `label`**（2026-10-03）：这两档的展示名/描述由 `@shared/dshPresets` 按
- *  id 解析（与动态清单同一条口径）。若此处硬写 `label: 'Standard'`，中文界面下
- *  静态兜底会显示英文、动态清单却显示「标准模式」—— 同一条清单两种叫法。 */
-const STATIC_PRESET_FALLBACK: DshAgentPresetEntry[] = [
-  { id: 'standard' },
-  { id: 'minimal' },
-];
 
 const CATALOG_TIMEOUT_MS = 12_000;
 
@@ -99,7 +88,7 @@ export class DshCatalogService {
       await this.host.ensure(this.input?.());
     } catch (err) {
       if (err instanceof EngineStartError && err.detail.code === 'cli.not-found') {
-        return { models: [], presets: STATIC_PRESET_FALLBACK, error: err.message };
+        return { models: [], presets: createDshStaticPresetFallback(), presetsSource: 'fallback', error: err.message };
       }
       throw err;
     }
@@ -125,7 +114,13 @@ export class DshCatalogService {
       void this.get(true)
         .then((catalog) => {
           if (refreshSeq !== this.refreshSeq || this.latestCatalog !== catalog) return;
-          if (catalog.error || !catalog.models.length || !catalog.presets.length) return; // 重拉失败/空目录保留旧视图
+          if (
+            catalog.error
+            || !catalog.models.length
+            || !catalog.presets.length
+            || catalog.presetsSource === 'fallback'
+            || catalog.presetsDegraded
+          ) return; // 重拉失败/空目录/降级 presets 保留旧视图
           for (const fn of [...this.updateListeners]) fn(catalog);
         })
         .catch(() => undefined);
@@ -136,7 +131,7 @@ export class DshCatalogService {
   private async fetch(gen: number): Promise<DshCatalog> {
     const seq = ++this.fetchSeq;
     const conn = this.host.conn();
-    if (!conn) return { models: [], presets: STATIC_PRESET_FALLBACK, error: 'dsh server not ready' };
+    if (!conn) return { models: [], presets: createDshStaticPresetFallback(), presetsSource: 'fallback', error: 'dsh server not ready' };
     // preset 清单与模型目录并行拉：两者都是设置页/新建页要渲染的下拉数据源。
     // preset 失败**不阻断**模型目录（各自降级），故用 allSettled 而非 all。
     const [modelResult, presetCall] = await Promise.all([
@@ -145,7 +140,8 @@ export class DshCatalogService {
     ]);
     const modelCall = modelResult.call;
     const parsedPresets = parseAgentPresets(presetCall.ok ? presetCall.value : undefined);
-    const presets = parsedPresets.length ? parsedPresets : STATIC_PRESET_FALLBACK;
+    const presets = parsedPresets.length ? parsedPresets : createDshStaticPresetFallback();
+    const presetsSource: DshCatalog['presetsSource'] = parsedPresets.length ? 'live' : 'fallback';
     const presetFallback = presetCall.ok
       ? (parsedPresets.length ? undefined : 'agentPresets/list returned no usable preset')
       : agentPresetFallbackReason(presetCall);
@@ -154,7 +150,7 @@ export class DshCatalogService {
       log.warn('dsh', `${modelResult.endpoint} fetch failed`, { message });
       compatAudit.record('dsh', 'rejected-method', modelResult.endpoint, message);
       // preset 拉到了也一并返回：新建页/设置页的模式下拉不因模型目录失败而空。
-      return { models: [], presets, ...(presetFallback ? { presetsDegraded: presetFallback } : {}), error: message };
+      return { models: [], presets, presetsSource, ...(presetFallback ? { presetsDegraded: presetFallback } : {}), error: message };
     }
     const { groups, defaultSelection } = parseModelCatalog(modelCall.value);
     const models: DshModelEntry[] = [];
@@ -173,6 +169,7 @@ export class DshCatalogService {
     const catalog: DshCatalog = {
       models,
       presets,
+      presetsSource,
       ...(presetFallback ? { presetsDegraded: presetFallback } : {}),
       ...(defaultSelection ? { defaultSelection } : {}),
     };

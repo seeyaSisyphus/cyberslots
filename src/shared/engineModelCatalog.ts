@@ -252,12 +252,12 @@ function modelContextWindow(engine: EngineId, modelId: string, src: EngineModelS
     'codex-config': () => codexCatalogEntry(src, modelId)?.contextWindow,
     'kimi-catalog': () => src.kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize
       ?? src.snap?.kimi.providers.flatMap((p) => p.models).find((m) => m.alias === modelId)?.maxContextSize,
-    'omp-catalog': () => src.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'omp-catalog': () => src.ompCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
     'claude-aliases': () => undefined,
-    'dsh-catalog': () => src.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'dsh-catalog': () => src.dshCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
     'pi-probe': () => src.piModels.find((m) => m.slug === modelId)?.contextWindow,
     'antigravity-probe': () => src.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
-    'opencode-catalog': () => src.ocCatalog?.models.find((m) => m.slug === modelId)?.contextWindow,
+    'opencode-catalog': () => src.ocCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
   };
   return readers[source]();
 }
@@ -373,7 +373,7 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
     'opencode-catalog': () => {
       if (!ocCatalog) return '';
       const hidden = new Set(hiddenModelSlugs(src.settings, engine));
-      const visible = ocCatalog.models.filter((m) => !hidden.has(m.slug));
+      const visible = (ocCatalog.models ?? []).filter((m) => !hidden.has(m.slug));
       const explicit = ocCatalog.defaultModel ? visible.find((m) => m.slug === ocCatalog.defaultModel) : undefined;
       const defaultsMap = ocCatalog.defaults;
       const def =
@@ -400,15 +400,15 @@ export function engineModelEfforts(engine: EngineId, modelId: string, src: Engin
       const config = (snap?.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === modelId);
       return config?.efforts?.length && config.efforts.length >= 2 ? config.efforts : [];
     },
-    'opencode-catalog': () => ocCatalog?.models.find((m) => m.slug === modelId)?.efforts,
-    'dsh-catalog': () => dshCatalog?.models.find((m) => m.slug === modelId)?.efforts,
+    'opencode-catalog': () => ocCatalog?.models?.find((m) => m.slug === modelId)?.efforts,
+    'dsh-catalog': () => dshCatalog?.models?.find((m) => m.slug === modelId)?.efforts,
     'pi-probe': () => piModels.find((m) => m.slug === modelId)?.efforts,
     'antigravity-probe': () => {
       const canonical = antigravityCanonicalModelId(modelId, antigravityModels.map((m) => m.slug));
       return antigravityModels.find((m) => m.slug === canonical)?.efforts;
     },
     'omp-catalog': () => {
-      const entry = ompCatalog?.models.find((m) => m.slug === modelId);
+      const entry = ompCatalog?.models?.find((m) => m.slug === modelId);
       if (entry && entry.reasoning === false) return [];
       return entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
     },
@@ -456,19 +456,19 @@ export function engineModelDefaultEffort(engine: EngineId, modelId: string, src:
       return defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : efforts[efforts.length - 1];
     },
     'omp-catalog': () => {
-      const entry = ompCatalog?.models.find((m) => m.slug === modelId);
+      const entry = ompCatalog?.models?.find((m) => m.slug === modelId);
       if (entry && entry.reasoning === false) return undefined;
       const efforts = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
       return efforts[efforts.length - 1];
     },
     'opencode-catalog': () => {
-      const entry = ocCatalog?.models.find((m) => m.slug === modelId);
+      const entry = ocCatalog?.models?.find((m) => m.slug === modelId);
       const efforts = entry?.efforts ?? [];
       if (!efforts.length) return undefined;
       return entry?.defaultEffort && efforts.includes(entry.defaultEffort) ? entry.defaultEffort : efforts[0];
     },
     'dsh-catalog': () => {
-      const entry = dshCatalog?.models.find((m) => m.slug === modelId);
+      const entry = dshCatalog?.models?.find((m) => m.slug === modelId);
       const efforts = entry?.efforts ?? [];
       if (!efforts.length) return undefined;
       const dshDef = dshCatalog?.defaultSelection;
@@ -812,9 +812,9 @@ export function engineModelCatalogKnown(engine: EngineId, src: EngineModelSource
     'claude-aliases': () => true,
     'codex-config': () => codexCatalogEntries(src).length > 0,
     'kimi-catalog': () => Boolean((src.kimiCatalog?.length ?? 0) > 0 || src.snap?.kimi.providers?.some((p) => p.models.length > 0)),
-    'opencode-catalog': () => (src.ocCatalog?.models.length ?? 0) > 0,
-    'omp-catalog': () => (src.ompCatalog?.models.length ?? 0) > 0,
-    'dsh-catalog': () => (src.dshCatalog?.models.length ?? 0) > 0,
+    'opencode-catalog': () => (src.ocCatalog?.models?.length ?? 0) > 0,
+    'omp-catalog': () => (src.ompCatalog?.models?.length ?? 0) > 0,
+    'dsh-catalog': () => (src.dshCatalog?.models?.length ?? 0) > 0,
     'pi-probe': () => src.piModels.length > 0,
     'antigravity-probe': () => src.antigravityModels.length > 0,
   };
@@ -839,9 +839,9 @@ export function engineModelKnown(engine: EngineId, modelId: string, src: EngineM
       src.kimiCatalog?.some((m) => m.model === trimmed)
       || (snap?.kimi.providers ?? []).some((p) => p.models.some((m) => m.alias === trimmed)),
     ),
-    'opencode-catalog': () => Boolean(ocCatalog?.models.some((m) => m.slug === trimmed)),
-    'omp-catalog': () => Boolean(ompCatalog?.models.some((m) => m.slug === trimmed)),
-    'dsh-catalog': () => Boolean(dshCatalog?.models.some((m) => m.slug === trimmed)),
+    'opencode-catalog': () => Boolean(ocCatalog?.models?.some((m) => m.slug === trimmed)),
+    'omp-catalog': () => Boolean(ompCatalog?.models?.some((m) => m.slug === trimmed)),
+    'dsh-catalog': () => Boolean(dshCatalog?.models?.some((m) => m.slug === trimmed)),
     'pi-probe': () => piModels.some((m) => m.slug === trimmed),
     'antigravity-probe': () => antigravityModels.some((m) => m.slug === canonical),
   };

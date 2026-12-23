@@ -197,4 +197,50 @@ describe('loadDshCatalog & onDshCatalogUpdated', () => {
     expect(useChatStore.getState().dshCatalog).toEqual(pushed);
     expect(useChatStore.getState().dshCatalogLoading).toBe(false);
   });
+
+  it('onDshCatalogUpdated 收到 fallback/降级推送时保留既有健康 live presets 并剔除 presetsDegraded', async () => {
+    let onDshUpdated: ((c: DshCatalog) => void) | undefined;
+    const explicit: Record<string, unknown> = {
+      dshCatalogGet: vi.fn(),
+      onDshCatalogUpdated: (cb: (c: DshCatalog) => void) => {
+        onDshUpdated = cb;
+        return () => undefined;
+      },
+      sessionList: async () => [],
+      settingsGet: async () => ({ browserUse: { enabled: false }, computerUse: false }),
+      outboxLoad: async () => ({}),
+      worktreePendingList: async () => [],
+      engineConfigsGet: async () => ({}),
+      compatAuditGet: async () => ({ entries: [] }),
+    };
+    (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(explicit, {
+      get(target, prop: string | symbol) {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        if (typeof prop === 'string' && prop.startsWith('on')) return () => () => undefined;
+        return async () => undefined;
+      },
+    });
+
+    await useChatStore.getState().init();
+    const healthyLive: DshCatalog = {
+      models: COMPLETE.models,
+      presets: [{ id: 'standard', isDefault: true }, { id: 'ptc' }],
+      presetsSource: 'live',
+    };
+    useChatStore.setState({ dshCatalog: healthyLive });
+
+    const newModels = [{ slug: 'deepseek/v4', provider: 'deepseek', model: 'v4' }];
+    onDshUpdated?.({
+      models: newModels,
+      presets: [{ id: 'standard' }, { id: 'minimal' }],
+      presetsSource: 'fallback',
+      presetsDegraded: 'HTTP 500',
+    });
+
+    expect(useChatStore.getState().dshCatalog).toEqual({
+      models: newModels,
+      presets: healthyLive.presets,
+      presetsSource: 'live',
+    });
+  });
 });

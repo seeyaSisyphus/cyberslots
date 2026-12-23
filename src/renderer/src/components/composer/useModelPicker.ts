@@ -272,7 +272,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
   }, [open, agyCatalogEngine, agyAccountSlot, loadAntigravityCatalog]);
 
   const activeId = current || fallbackActive || available[0] || '';
-  const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
+  const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models?.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
     modelDisplayLabel(meta?.engine, id, { codexCatalog: sessionCodexCatalog.catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, antigravityModels: antigravityLabelModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
 
