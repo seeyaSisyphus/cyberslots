@@ -235,6 +235,13 @@ npm run scope:check         # Change-scope boundary check
 - `test/` — Automated tests
 - `docs/` — Architecture, conventions, and feature documentation
 
+## Troubleshooting
+
+- **No engine detected** — Confirm at least one supported CLI is installed, authenticated, and on your `PATH` (`claude`, `codex`, `kimi`, `opencode`, `omp`, `pi`, `dsh`, or `agy`).
+- **Build or startup fails** — Use Node.js `>= 22.19` (or `>= 24`), reinstall dependencies with `npm ci` and `npm ci --prefix mobile`, then run `npm run typecheck` to surface the error.
+- **Need diagnostics** — App logs are written to `userData/logs/` (`main-*.jsonl`, `renderer-*.jsonl`). Redact secrets and private paths before sharing; see [docs/logging.md](docs/logging.md).
+- **Mobile remote cannot connect** — In desktop **Settings → Remote**, confirm remote is enabled and the phone and desktop share a LAN; for cross-network access, self-host the relay in [`resources/relay-server/`](resources/relay-server/).
+
 ## Configuration
 
 Runtime configuration is managed in the in-app **Settings** and persisted to Electron `userData/settings.json`; logs are written to `userData/logs/`. CyberSlots reuses each local engine CLI's configuration and authentication and does not store secrets in the repository.

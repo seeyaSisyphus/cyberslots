@@ -246,6 +246,13 @@ npm run scope:check         # 改动面边界检查
 - `test/` — 自动化测试
 - `docs/` — 架构、规范与功能文档
 
+## 常见问题排查
+
+- **未检测到引擎** — 确认至少一款受支持的 CLI 已安装、完成登录并位于 `PATH` 中（`claude`、`codex`、`kimi`、`opencode`、`omp`、`pi`、`dsh` 或 `agy`）。
+- **构建或启动失败** — 确认使用 Node.js `>= 22.19`（或 `>= 24`），重新安装依赖（`npm ci`，手机端运行 `npm ci --prefix mobile`），再运行 `npm run typecheck` 定位错误。
+- **需要诊断日志** — 应用日志写入 `userData/logs/`（`main-*.jsonl`、`renderer-*.jsonl`）；分享前请先脱敏密钥与私有路径，详见 [docs/logging.md](docs/logging.md)。
+- **手机远控无法连接** — 在桌面端「设置 → 远程连接」确认已开启，且手机与桌面位于同一局域网；跨网访问请按 [`resources/relay-server/`](resources/relay-server/) 自托管中继。
+
 ## 配置
 
 运行配置通过应用内「设置」完成，持久化到 Electron `userData/settings.json`；日志写入 `userData/logs/`。CyberSlots 直接复用本机引擎 CLI 的配置与登录态，不在仓库中保存密钥。
