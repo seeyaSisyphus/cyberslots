@@ -8,10 +8,10 @@
     "turn.started",
     "commands.update",
     "session.meta",
-    "thinking.delta",
     "tool.upsert",
     "background.status",
     "background.task.upsert",
+    "thinking.delta",
     "text.delta",
     "turn.ended",
     "background.task.reset"
@@ -183,6 +183,10 @@
       "type": "commands.update"
     },
     {
+      "count": 30,
+      "type": "commands.update"
+    },
+    {
       "size": 1048576,
       "type": "usage.update",
       "used": 0
@@ -192,34 +196,25 @@
       "type": "commands.update"
     },
     {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
       "patch": {
-        "title": "<text:length=37>"
+        "title": "<text:length=25>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=294>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
       "size": 1048576,
       "type": "usage.update",
-      "used": 19968
+      "used": 20490
     },
     {
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=18>",
+        "agentType": "<text:length=16>",
         "idCount": 0,
         "model": "gemini-4-hydrogen",
         "modelSource": "inherited"
       },
-      "taskPrompt": "<text:length=30>",
+      "taskPrompt": "<text:length=91>",
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1,
@@ -230,12 +225,12 @@
       "bgTracking": "live",
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=18>",
+        "agentType": "<text:length=16>",
         "idCount": 0,
         "model": "gemini-4-hydrogen",
         "modelSource": "inherited"
       },
-      "taskPrompt": "<text:length=30>",
+      "taskPrompt": "<text:length=91>",
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1,
@@ -248,34 +243,34 @@
       "type": "background.task.upsert"
     },
     {
-      "text": "<text:length=174>",
+      "text": "<text:length=245><text:length=366><text:length=490>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=82><text:length=39><text:length=8>",
+      "text": "<text:length=30><text:length=35><text:length=22>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20497
+      "used": 21767
     },
     {
-      "text": "<text:length=51><text:length=26><text:length=36>",
+      "text": "<text:length=31><text:length=41><text:length=4>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20743
+      "used": 21991
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20743
+      "used": 21991
     },
     {
       "backgroundPending": true,
@@ -288,18 +283,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 53733,
+            "cachedInputTokens": 55715,
             "calls": 2,
-            "inputTokens": 60516,
-            "outputTokens": 692
+            "inputTokens": 62864,
+            "outputTokens": 1384
           }
         ],
-        "cachedInputTokens": 53733,
+        "cachedInputTokens": 55715,
         "contextMax": 1048576,
-        "contextUsed": 20743,
-        "inputTokens": 60516,
-        "outputTokens": 692,
-        "totalTokens": 61208
+        "contextUsed": 21991,
+        "inputTokens": 62864,
+        "outputTokens": 1384,
+        "totalTokens": 64248
       }
     },
     {
@@ -315,23 +310,17 @@
   ],
   "messages": [
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=294>",
-      "turnId": 1
-    },
-    {
       "background": true,
       "bgTracking": "live",
       "kind": "tool_call",
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=18>",
+        "agentType": "<text:length=16>",
         "idCount": 0,
         "model": "gemini-4-hydrogen",
         "modelSource": "inherited"
       },
-      "taskPrompt": "<text:length=30>",
+      "taskPrompt": "<text:length=91>",
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1
@@ -339,13 +328,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=174>",
+      "text": "<text:length=245><text:length=366><text:length=490>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=82><text:length=39><text:length=8><text:length=51><text:length=26><text:length=36>",
+      "text": "<text:length=30><text:length=35><text:length=22><text:length=31><text:length=41><text:length=4>",
       "turnId": 1
     },
     {
@@ -361,37 +350,31 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 53733,
+            "cachedInputTokens": 55715,
             "calls": 2,
-            "inputTokens": 60516,
-            "outputTokens": 692
+            "inputTokens": 62864,
+            "outputTokens": 1384
           }
         ],
-        "cachedInputTokens": 53733,
+        "cachedInputTokens": 55715,
         "contextMax": 1048576,
-        "contextUsed": 20743,
-        "inputTokens": 60516,
-        "outputTokens": 692,
-        "totalTokens": 61208
+        "contextUsed": 21991,
+        "inputTokens": 62864,
+        "outputTokens": 1384,
+        "totalTokens": 64248
       }
     }
   ],
   "remoteMessages": [
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=294>",
-      "turnId": 1
-    },
-    {
       "kind": "tool_call",
       "status": "in_progress",
       "task": {
         "subagent": {
-          "agentType": "<text:length=18>",
+          "agentType": "<text:length=16>",
           "model": "gemini-4-hydrogen"
         },
-        "taskPrompt": "<text:length=30>"
+        "taskPrompt": "<text:length=91>"
       },
       "toolKind": "task",
       "toolName": "<text:length=19>",
@@ -400,13 +383,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=174>",
+      "text": "<text:length=245><text:length=366><text:length=490>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=82><text:length=39><text:length=8><text:length=51><text:length=26><text:length=36>",
+      "text": "<text:length=30><text:length=35><text:length=22><text:length=31><text:length=41><text:length=4>",
       "turnId": 1
     },
     {
@@ -493,12 +476,12 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 26,
+        "proc:in": 27,
         "proc:out": 6
       },
       "in": {
         "result": 6,
-        "session/update": 20
+        "session/update": 21
       },
       "out": {
         "initialize": 1,
@@ -508,10 +491,10 @@
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 32
+      "total": 33
     },
     "replayed": {
-      "frames": 26,
+      "frames": 27,
       "inbound": 6,
       "unmatched": []
     }

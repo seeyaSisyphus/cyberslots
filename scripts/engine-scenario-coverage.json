@@ -226,7 +226,7 @@
           ]
         },
         {
-          "engineVersion": "1.6.1",
+          "engineVersion": "1.6.3",
           "scenarios": [
             "approval",
             "background",
@@ -971,7 +971,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -979,7 +979,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -987,7 +987,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -995,7 +995,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1017,7 +1017,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1025,7 +1025,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1033,7 +1033,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1041,7 +1041,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1049,7 +1049,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1057,7 +1057,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1065,7 +1065,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "antigravity",
@@ -1073,7 +1073,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.6.1"
+      "engineVersion": "1.6.3"
     },
     {
       "engine": "opencode",

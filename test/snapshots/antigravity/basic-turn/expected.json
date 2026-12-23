@@ -178,21 +178,21 @@
       "type": "commands.update"
     },
     {
+      "count": 30,
+      "type": "commands.update"
+    },
+    {
+      "count": 30,
+      "type": "commands.update"
+    },
+    {
       "size": 1048576,
       "type": "usage.update",
       "used": 0
     },
     {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
       "patch": {
-        "title": "<text:length=32>"
+        "title": "<text:length=18>"
       },
       "type": "session.meta"
     },
@@ -204,12 +204,12 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 19720
+      "used": 20256
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 19720
+      "used": 20256
     },
     {
       "backgroundPending": false,
@@ -223,15 +223,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 19679,
-            "outputTokens": 41
+            "inputTokens": 20218,
+            "outputTokens": 38
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 19720,
-        "inputTokens": 19679,
-        "outputTokens": 41,
-        "totalTokens": 19720
+        "contextUsed": 20256,
+        "inputTokens": 20218,
+        "outputTokens": 38,
+        "totalTokens": 20256
       }
     },
     {
@@ -260,15 +260,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 19679,
-            "outputTokens": 41
+            "inputTokens": 20218,
+            "outputTokens": 38
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 19720,
-        "inputTokens": 19679,
-        "outputTokens": 41,
-        "totalTokens": 19720
+        "contextUsed": 20256,
+        "inputTokens": 20218,
+        "outputTokens": 38,
+        "totalTokens": 20256
       }
     }
   ],

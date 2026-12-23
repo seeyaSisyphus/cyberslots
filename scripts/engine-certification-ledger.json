@@ -3402,7 +3402,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified",
       "capabilityAudit": {
         "auditedAt": "2026-12-20T05:14:11.504Z",
@@ -3989,6 +3989,103 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.6.3",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "013cfa848c7b0d6472e94c67e6bb4e3c1a90db5cd45f288f426b9c972e019f56",
+      "recordedAt": "2026-12-23T12:48:18.544Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: antigravity 1.6.1→1.6.3 的 SEMANTIC_CHANGED 已逐条终审 12 场景 basic-turn/edit/question/question-multi/cancel/approval/shell/shell-error/subagent/plan/resume/background：ACP wire 结构差异=0、unclassifiedFrames=0，旧 1.6.1 wire 以当前代码重算 12 场景全部 CLEAN；events 的 models.update/thinking.update/modes.update/commands.update/usage.update 顺序变化仅初始化与通知时序。question/question-multi/shell 的 tool.upsert 4→3、shell-error 3→4 与 subagent thinking.delta 2→1 是模型行为差异，messages/remoteMessages 仍保留对应工具卡、提问/审批作答、思考、text/turn_end；approval/edit/shell/shell-error 工具均 completed，cancel 为 cancelled，subagent/background 的 in_progress + backgroundPending=true 是既定派发待终态语义；plan 仅 usage.used 变化。无用户可见能力丢失。"
+      ],
+      "revision": {
+        "gitHead": "c2bfd323fda0b9383935b4b2e11801749c4ca70c",
+        "dirty": true,
+        "filesSha256": "c070fd69142066e9724411342028fdbbacbd797cccabd79c2ed1918366127b6a"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-23T13:10:53.869Z",
+        "reason": "S1b-Delta 已核对官方 1.6.2/1.6.3 CLI/ACP 条目、agy --help/acp --help 与 initialize/session/new 握手；S1b-Reality 已复核 subagent 真实 wire 和 sideChannelSchema。新增 antigravity.subagent.brain:thinking 是既有 PLANNER_RESPONSE.thinking 语料首次进入基线，parseAntigravityTranscriptStep→reduceAntigravitySubagentStep→pushThink 已消费并投影子代理思考，不需新增能力面；goal/goalLiveEdit/steer/steerCancel/compact/swarm/tower/subagentRoles/nativeInject/modelDocDetection 等 unsupported 无新 ACP 方法或配置证据，维持原结论。subagent.stats 的 totalDurationMs/totalTokens/totalToolUseCount 仍 unproven，candidate regressions=0、contradiction=0、sideChannelErrors=0，无 NATIVE_MAPPING_REGRESSION 或 SOURCE_DROPPED_REGRESSION。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 1,
+          "total": 30
+        }
+      }
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.6.3",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "013cfa848c7b0d6472e94c67e6bb4e3c1a90db5cd45f288f426b9c972e019f56",
+      "recordedAt": "2026-12-23T12:48:18.544Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: antigravity 1.6.1→1.6.3 的 SEMANTIC_CHANGED 已逐条终审 12 场景 basic-turn/edit/question/question-multi/cancel/approval/shell/shell-error/subagent/plan/resume/background：ACP wire 结构差异=0、unclassifiedFrames=0，旧 1.6.1 wire 以当前代码重算 12 场景全部 CLEAN；events 的 models.update/thinking.update/modes.update/commands.update/usage.update 顺序变化仅初始化与通知时序。question/question-multi/shell 的 tool.upsert 4→3、shell-error 3→4 与 subagent thinking.delta 2→1 是模型行为差异，messages/remoteMessages 仍保留对应工具卡、提问/审批作答、思考、text/turn_end；approval/edit/shell/shell-error 工具均 completed，cancel 为 cancelled，subagent/background 的 in_progress + backgroundPending=true 是既定派发待终态语义；plan 仅 usage.used 变化。无用户可见能力丢失。 用户已完成确认并要求转正。"
+      ],
+      "revision": {
+        "gitHead": "892803e817d938bf69cb8af5ce30bebb5e4fe64a",
+        "dirty": true,
+        "filesSha256": "d77049838fc66f2259b1ff23f4bb589b8fd7d7eebd8f4a0cbce4cb3bbe8d0741"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-23T14:14:16.859Z",
+        "reason": "S1b-Delta 已核对官方 1.6.2/1.6.3 CLI/ACP 条目、agy --help/acp --help 与 initialize/session/new 握手；S1b-Reality 已复核 subagent 真实 wire 和 sideChannelSchema。新增 antigravity.subagent.brain:thinking 是既有 PLANNER_RESPONSE.thinking 语料首次进入基线，parseAntigravityTranscriptStep→reduceAntigravitySubagentStep→pushThink 已消费并投影子代理思考，不需新增能力面；goal/goalLiveEdit/steer/steerCancel/compact/swarm/tower/subagentRoles/nativeInject/modelDocDetection 等 unsupported 无新 ACP 方法或配置证据，维持原结论。subagent.stats 的 totalDurationMs/totalTokens/totalToolUseCount 仍 unproven，candidate regressions=0、contradiction=0、sideChannelErrors=0，无 NATIVE_MAPPING_REGRESSION 或 SOURCE_DROPPED_REGRESSION。",
+        "triggerLevel": "none",
+        "counts": {
+          "totalMembers": 3,
+          "proven": 0,
+          "unproven": 3,
+          "deferred": 0,
+          "unobserved": 0,
+          "notApplicable": 0,
+          "contradiction": 0
+        }
+      }
     }
   ]
 }

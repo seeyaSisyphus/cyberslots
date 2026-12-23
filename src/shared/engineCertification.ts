@@ -41,7 +41,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   omp: ['19.8.8'],
   claude: ['2.1.357'],
   codex: ['0.177.4'],
-  antigravity: ['1.6.1'],
+  antigravity: ['1.6.3'],
   // pi：T2 引擎 —— 1.6.0 在「1.5.2 → 1.6.0」跃迁里录得 11 个真机场景（probe 证据）并晋级
   // 观察期；正式台账只声明 6 个基础场景（basic-turn / cancel / edit / resume / shell / steer），
   // capability-probe / compact / question / question-free-text / skill-prompt 是辅助探针与
