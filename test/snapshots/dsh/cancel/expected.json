@@ -50,7 +50,7 @@
         "high",
         "max"
       ],
-      "current": "<text:length=3>",
+      "current": "<text:length=4>",
       "model": "deepseek-official/wb/g:deepseek-flash",
       "type": "thinking.update"
     },
@@ -228,7 +228,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mxvcujt1",
+            "sessionId": "wire-my03ny0z",
             "updatedAt": "<ts>"
           }
         ],
@@ -298,7 +298,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mxvcujt1",
+            "sessionId": "wire-my03ny0z",
             "updatedAt": "<ts>"
           }
         ],
@@ -397,7 +397,7 @@
       "raw": {
         "args": [
           "<text:length=13>",
-          1797741470145
+          1798028384133
         ],
         "event": "api-session/activity",
         "type": "emit"
@@ -420,7 +420,7 @@
       "seq": 11,
       "sessionId": "<sessionId>",
       "sourceKind": "agent-instructions",
-      "text": "<text:length=10272>",
+      "text": "<text:length=10724>",
       "time": "<ts>"
     },
     {
@@ -438,7 +438,7 @@
       "seq": 13,
       "sessionId": "<sessionId>",
       "sourceKind": "skill-catalog",
-      "text": "<text:length=6129>",
+      "text": "<text:length=6444>",
       "time": "<ts>"
     },
     {
@@ -455,7 +455,7 @@
       "selection": {
         "model": "wb/g:deepseek-flash",
         "provider": "deepseek-official",
-        "reasoningEffort": "<text:length=3>"
+        "reasoningEffort": "<text:length=4>"
       },
       "seq": 15,
       "sessionId": "<sessionId>",
@@ -472,16 +472,10 @@
       "time": "<ts>"
     },
     {
-      "attemptId": "wire-mxvcujt1:1",
+      "attemptId": "wire-my03ny0z:1",
       "kind": "thinkingDelta",
       "sessionId": "<sessionId>",
-      "text": "<text:length=2>"
-    },
-    {
-      "attemptId": "wire-mxvcujt1:1",
-      "kind": "thinkingDelta",
-      "sessionId": "<sessionId>",
-      "text": "<text:length=5>"
+      "text": "<text:length=3>"
     },
     {
       "kind": "assistantSettled",
@@ -489,7 +483,7 @@
       "sessionId": "<sessionId>",
       "step": 1,
       "text": "",
-      "thinking": "<text:length=7>",
+      "thinking": "<text:length=3>",
       "time": "<ts>",
       "turn": 1
     },

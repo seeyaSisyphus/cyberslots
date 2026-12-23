@@ -1,0 +1,30 @@
+{
+  "description": "dsh capability-probe: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "0.3.0-rc.4",
+  "protocolGen": "dsh.follow.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-12-20T06:01:15.952Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "dsh.normalizeFollowItem",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "capabilityProbe": {
+    "contextWindow": true,
+    "goal": true,
+    "swarm": false,
+    "tower": false,
+    "thinking": true,
+    "errors": [],
+    "slashCommand": true,
+    "forked": true,
+    "inFlightUsage": true
+  },
+  "modelId": "deepseek-official/wb/g:deepseek-flash"
+}

@@ -1,0 +1,18 @@
+{
+  "description": "dsh basic-turn: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "0.3.0-rc.4",
+  "protocolGen": "dsh.follow.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-12-20T04:36:19.672Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "dsh.normalizeFollowItem",
+  "driverType": "production-composition",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  }
+}
