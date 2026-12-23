@@ -680,6 +680,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
     diskBinary,
     truncated,
   });
+  const showReadOnlyOutside = readOnly && text !== null && !imageUrl && !binary;
 
   /** 保存；无改动或不可写（只读/未加载/二进制/截断大文件）时 fail-closed 拒绝写盘。
    *  通过 fileSaveCoordinator 按路径串行化写盘，保存后保持当前视图态。 */
@@ -1016,6 +1017,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
   // 捕获阶段优先拦截工作区预览区（含标签栏/预览正文/非编辑器按钮）的 Ctrl/Cmd+S：
   // 必须先于 ChatView 的冒泡阶段 Ctrl+S（新建 Sidechat），防止在 Markdown 实时预览或
   // 刚切标签未点进 CodeMirror 时误建 Sidechat；主 Composer 与其他输入区仍正常放行。
+  const tRef = useRef(t);
+  tRef.current = t;
   useEffect(() => {
     if (hidden) return;
     const onCaptureSave = (e: KeyboardEvent): void => {
@@ -1030,10 +1033,13 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       e.preventDefault();
       e.stopImmediatePropagation();
       if (action === 'save') void saveRef.current();
+      else if (showReadOnlyOutside) {
+        showToast({ message: tRef.current('fpReadOnlySaveBlocked'), kind: 'info' });
+      }
     };
     window.addEventListener('keydown', onCaptureSave, { capture: true });
     return () => window.removeEventListener('keydown', onCaptureSave, { capture: true });
-  }, [hidden, writable, dirty]);
+  }, [hidden, writable, dirty, showReadOnlyOutside]);
 
   // 文件预览打开期间接管工作区面板内的 Ctrl+F / F3 / Esc：
   // 焦点在文件树行上（没有点进文件）也能打开/导航文件内搜索，而不是误开侧栏会话搜索。
@@ -1654,6 +1660,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
         imageUrl={imageUrl}
         binary={binary}
         readOnly={readOnly}
+        readOnlyOutside={showReadOnlyOutside}
         archived={archived}
         deleted={deleted}
         loadingFull={loadingFull}
@@ -1679,6 +1686,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       />
 
       <FilePreviewBanners
+        readOnlyOutside={showReadOnlyOutside}
+        path={path}
+        linkSessionId={effectiveLinkSessionId}
+        hidden={hidden}
         showDraftPreviewBanner={canPreview && mode === 'preview' && dirty && writable && !imageUrl && !binary}
         truncated={truncated}
         error={error}

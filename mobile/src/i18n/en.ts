@@ -1583,6 +1583,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   fpDeletedClean: 'This file was deleted from disk.',
   fpDeletedSave: 'Save & recreate',
   fpDeletedDiscard: 'Discard & close',
+  fpReadOnlyOutsideBanner: 'File outside workspace — read-only preview',
 
   fileOpenNotFound: 'File not found in workspace: {path}',
   fileOpenOutsideWorkspace: 'This file is outside the current conversation\'s workspace. To protect host files, mobile can only open files inside the workspace: {path}',

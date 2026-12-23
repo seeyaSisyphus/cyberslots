@@ -12,6 +12,8 @@ import { EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
 import type { SessionChangeDiff } from '@shared/ipc';
 import type { DiffComment, SessionMeta } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
+import { useToastStore } from '../../store/toastStore';
+import { setI18nLang } from '../../i18nLang';
 import {
   peekFilePreviewMemory,
   resetAllRightPanelMemoryForTest,
@@ -103,6 +105,12 @@ async function settle(): Promise<void> {
   });
 }
 
+async function flushAsync(): Promise<void> {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+}
+
 async function setHeaderWidth(container: HTMLElement, selector: string, width: number): Promise<void> {
   const header = container.querySelector<HTMLElement>(selector);
   expect(header).toBeTruthy();
@@ -129,7 +137,9 @@ beforeEach(() => {
     workspaceViews: {},
     pendingComposerFiles: {},
   });
+  setI18nLang('zh');
   resetAllRightPanelMemoryForTest();
+  useToastStore.setState({ active: null });
   stubCyberslots();
 });
 
@@ -141,6 +151,7 @@ afterEach(async () => {
     });
   }
   resetAllRightPanelMemoryForTest();
+  useToastStore.setState({ active: null });
   document.body.innerHTML = '';
   vi.restoreAllMocks();
 });
@@ -723,5 +734,138 @@ describe('FilePreview / DiffView 窄宽顶栏收纳与浮层逃逸', () => {
     });
     await settle();
     expect(container.querySelector('[data-html-empty-notice="scripts-blocked"]')).toBeTruthy();
+  });
+
+  it('工作区外 readOnly 文件展示顶栏只读徽标、单行提示条（含外部打开入口）与 Ctrl+S 轻提示，窄宽收进 ··· 菜单', async () => {
+    const outsidePath = '/home/u/.claude/plans/plan.md';
+    const cyberslots = (window as unknown as {
+      cyberslots: {
+        openIn: ReturnType<typeof vi.fn>;
+        fsWrite: ReturnType<typeof vi.fn>;
+        fsRead: ReturnType<typeof vi.fn>;
+        gitBaseContent: ReturnType<typeof vi.fn>;
+      };
+    }).cyberslots;
+    const { container } = await mount(
+      <FilePreview path={outsidePath} root={ROOT} sessionId={SID} readOnly onClose={vi.fn()} />,
+    );
+    await settle();
+
+    const badge = container.querySelector<HTMLElement>('[data-readonly-badge="outside-workspace"]');
+    const banner = container.querySelector<HTMLElement>('[data-readonly-banner="outside-workspace"]');
+    expect(badge).toBeTruthy();
+    expect(badge!.hasAttribute('tabindex')).toBe(false);
+    expect(badge!.getAttribute('aria-hidden')).toBe('true');
+    expect(banner).toBeTruthy();
+    expect(banner!.textContent).toContain('工作区外文件');
+    expect(banner!.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect(container.querySelector('button[data-action="edit"]')).toBeNull();
+    expect(container.querySelector('button[data-action="save"]')).toBeNull();
+    expect(cyberslots.gitBaseContent).not.toHaveBeenCalled();
+    expect(cyberslots.fsRead.mock.calls.some(([, full]) => full === true)).toBe(false);
+
+    // 提示条内「外部打开」复用 OpenInMenu 弹窗，展开态显式切换 text-accent（不与 text-ink 冲突）。
+    const bannerOpenIn = banner!.querySelector<HTMLButtonElement>('button[data-action="readonly-open-in"]');
+    expect(bannerOpenIn).toBeTruthy();
+    expect(bannerOpenIn!.className).toContain('text-ink');
+    expect(bannerOpenIn!.className).not.toContain('text-accent');
+    expect(container.querySelectorAll('button[data-action="open-in"]')).toHaveLength(1);
+    await act(async () => bannerOpenIn!.click());
+    expect(bannerOpenIn!.className).toContain('text-accent');
+    expect(bannerOpenIn!.className).not.toContain('text-ink');
+    const openMenu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-open-in"]');
+    expect(openMenu).toBeTruthy();
+    await act(async () => openMenu!.querySelector<HTMLButtonElement>('[data-action="open-in-vscode"]')!.click());
+    expect(cyberslots.openIn).toHaveBeenCalledWith('vscode', outsidePath);
+
+    // 焦点落在只读预览区按 Ctrl+S：拦截（不误建 Sidechat）并弹出只读轻提示，且不触发 fsWrite。
+    const previewRoot = container.querySelector<HTMLElement>('[data-file-preview-ready]')!;
+    expect(previewRoot).toBeTruthy();
+    const ev = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => {
+      previewRoot.dispatchEvent(ev);
+    });
+    expect(ev.defaultPrevented).toBe(true);
+    expect(useToastStore.getState().active?.message).toBe('工作区外只读文件，无法保存');
+    expect(cyberslots.fsWrite).not.toHaveBeenCalled();
+
+    // 窄宽收进 ··· 菜单顶部状态行，且装饰 Lock 标 aria-hidden。
+    await setHeaderWidth(container, '[data-file-preview-header]', 220);
+    const more = container.querySelector<HTMLButtonElement>('button[data-action="more-menu"]');
+    await act(async () => more!.click());
+    const moreMenu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-more"]');
+    const moreBadge = moreMenu!.querySelector('[data-readonly-badge="outside-workspace"]');
+    expect(moreBadge).toBeTruthy();
+    expect(moreBadge!.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('缓存命中的工作区外只读文件在后台复核瞬时失败时仍保留只读提示', async () => {
+    const outsidePath = '/home/u/.claude/plans/cached.md';
+    setCachedFilePreviewData(
+      SID,
+      outsidePath,
+      { kind: 'text', text: '# Cached Plan\n', truncated: false, ext: 'md', full: false },
+      { root: ROOT, sessionId: SID },
+    );
+    const cyberslots = (window as unknown as {
+      cyberslots: { fsRead: ReturnType<typeof vi.fn>; fsExists: ReturnType<typeof vi.fn> };
+    }).cyberslots;
+    cyberslots.fsRead.mockRejectedValueOnce(new Error('EBUSY'));
+    cyberslots.fsExists.mockResolvedValue(true);
+
+    const { container } = await mount(
+      <FilePreview path={outsidePath} root={ROOT} sessionId={SID} readOnly onClose={vi.fn()} />,
+    );
+    await flushAsync();
+
+    expect(container.textContent).toContain('EBUSY');
+    expect(container.querySelector('[data-readonly-badge="outside-workspace"]')).toBeTruthy();
+    expect(container.querySelector('[data-readonly-banner="outside-workspace"]')).toBeTruthy();
+  });
+
+  it('可编辑干净文件、二进制只读文件与错误态不误显只读徽标或误弹 Ctrl+S 提示', async () => {
+    const cyberslots = (window as unknown as {
+      cyberslots: {
+        fsRead: ReturnType<typeof vi.fn>;
+        fsExists: ReturnType<typeof vi.fn>;
+      };
+    }).cyberslots;
+
+    const { container: rwContainer } = await mount(
+      <FilePreview path={PATH} root={ROOT} sessionId={SID} onClose={vi.fn()} />,
+    );
+    await settle();
+    expect(rwContainer.querySelector('[data-readonly-badge="outside-workspace"]')).toBeNull();
+    expect(rwContainer.querySelector('[data-readonly-banner="outside-workspace"]')).toBeNull();
+    const rwRoot = rwContainer.querySelector<HTMLElement>('[data-file-preview-ready]')!;
+    const rwSaveEv = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => {
+      rwRoot.dispatchEvent(rwSaveEv);
+    });
+    expect(rwSaveEv.defaultPrevented).toBe(true);
+    expect(useToastStore.getState().active).toBeNull();
+
+    cyberslots.fsRead.mockResolvedValueOnce({ path: '/home/u/.claude/plans/bin.dat', text: 'abc\0def', truncated: false, ext: 'dat' });
+    const { container: binContainer } = await mount(
+      <FilePreview path="/home/u/.claude/plans/bin.dat" root={ROOT} sessionId={SID} readOnly onClose={vi.fn()} />,
+    );
+    await settle();
+    expect(binContainer.querySelector('[data-readonly-badge="outside-workspace"]')).toBeNull();
+    expect(binContainer.querySelector('[data-readonly-banner="outside-workspace"]')).toBeNull();
+
+    cyberslots.fsRead.mockRejectedValueOnce(new Error('permission denied'));
+    cyberslots.fsExists.mockResolvedValue(true);
+    const { container: errContainer } = await mount(
+      <FilePreview path="/home/u/.claude/plans/denied.md" root={ROOT} sessionId={SID} readOnly onClose={vi.fn()} />,
+    );
+    await flushAsync();
+    expect(errContainer.textContent).toContain('permission denied');
+    expect(errContainer.querySelector('[data-readonly-badge="outside-workspace"]')).toBeNull();
+    expect(errContainer.querySelector('[data-readonly-banner="outside-workspace"]')).toBeNull();
+    const errEv = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => {
+      errContainer.querySelector<HTMLElement>('[data-file-preview-ready]')!.dispatchEvent(errEv);
+    });
+    expect(useToastStore.getState().active).toBeNull();
   });
 });

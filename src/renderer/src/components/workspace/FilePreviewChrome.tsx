@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { ArrowLeft, Code2, Eye, ExternalLink, MessageSquarePlus, MoreHorizontal, Pencil, Save, TriangleAlert, WrapText, X } from 'lucide-react';
+import { ArrowLeft, Code2, Eye, ExternalLink, Lock, MessageSquarePlus, MoreHorizontal, Pencil, Save, TriangleAlert, WrapText, X } from 'lucide-react';
 
 import {
   fileUrlFromPath,
@@ -55,6 +55,7 @@ export interface FilePreviewHeaderProps {
   imageUrl: string | null;
   binary: boolean;
   readOnly: boolean;
+  readOnlyOutside?: boolean;
   archived: boolean;
   deleted: boolean;
   loadingFull: boolean;
@@ -90,6 +91,7 @@ export function FilePreviewHeader({
   imageUrl,
   binary,
   readOnly,
+  readOnlyOutside = false,
   archived,
   deleted,
   loadingFull,
@@ -148,6 +150,7 @@ export function FilePreviewHeader({
             imageUrl={imageUrl}
             binary={binary}
             readOnly={readOnly}
+            readOnlyOutside={readOnlyOutside}
             archived={archived}
             deleted={deleted}
             loadingFull={loadingFull}
@@ -174,6 +177,18 @@ export function FilePreviewHeader({
             <span className={`shrink-0 rounded px-1.5 py-[1px] font-mono text-[10px] font-bold ${GIT_BADGE_CLS[gitStatus] ?? 'text-ink-faint'}`}>
               {gitStatus}
             </span>
+          )}
+          {readOnlyOutside && (
+            <Tip content={t('fpReadOnlyOutsideTip')}>
+              <span
+                aria-hidden="true"
+                data-readonly-badge="outside-workspace"
+                className="inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded bg-bg-hover/80 px-1.5 text-[10.5px] font-medium text-ink-soft"
+              >
+                <Lock size={10} className="shrink-0" />
+                {t('fpReadOnlyBadge')}
+              </span>
+            </Tip>
           )}
           {/* 只读 Markdown/HTML：保留只读预览⇄源码切换，不暴露编辑入口（契约 545）。 */}
           {isTextPreviewable && readOnly && (
@@ -277,6 +292,10 @@ export function FilePreviewHeader({
 }
 
 export function FilePreviewBanners({
+  readOnlyOutside = false,
+  path,
+  linkSessionId,
+  hidden = false,
   showDraftPreviewBanner,
   truncated,
   error,
@@ -289,6 +308,10 @@ export function FilePreviewBanners({
   onKeepMine,
   onDiscardDeleted,
 }: {
+  readOnlyOutside?: boolean;
+  path?: string;
+  linkSessionId?: string;
+  hidden?: boolean;
   showDraftPreviewBanner: boolean;
   truncated: boolean;
   error: string | null;
@@ -304,6 +327,27 @@ export function FilePreviewBanners({
   const t = useT();
   return (
     <>
+      {readOnlyOutside && (
+        <div
+          data-readonly-banner="outside-workspace"
+          className="flex shrink-0 items-center justify-between gap-2 bg-bg-hover/55 px-3 py-1 text-[11px] text-ink-soft"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Lock size={11} aria-hidden="true" className="shrink-0 text-ink-faint" />
+            <span className="truncate">{t('fpReadOnlyOutsideBanner')}</span>
+          </span>
+          {path && linkSessionId && (
+            <OpenInMenu
+              path={path}
+              sessionId={linkSessionId}
+              hidden={hidden}
+              label={t('fpReadOnlyOpenExternal')}
+              dataAction="readonly-open-in"
+              buttonClassName="inline-flex h-5 shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 text-[10.5px] font-medium transition"
+            />
+          )}
+        </div>
+      )}
       {showDraftPreviewBanner && (
         <div
           data-md-draft-banner=""
@@ -379,6 +423,7 @@ function FilePreviewMoreMenu({
   imageUrl,
   binary,
   readOnly,
+  readOnlyOutside = false,
   archived,
   deleted,
   loadingFull,
@@ -403,6 +448,7 @@ function FilePreviewMoreMenu({
   imageUrl: string | null;
   binary: boolean;
   readOnly: boolean;
+  readOnlyOutside?: boolean;
   archived: boolean;
   deleted: boolean;
   loadingFull: boolean;
@@ -498,6 +544,15 @@ function FilePreviewMoreMenu({
               <span className="rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[10px] font-bold text-ink-soft">{gitStatus}</span>
             </div>
           )}
+          {readOnlyOutside && (
+            <div
+              data-readonly-badge="outside-workspace"
+              className="mb-1 flex items-start gap-1.5 rounded-md bg-bg-hover/70 px-2 py-1.5 text-[11px] leading-snug text-ink-soft"
+            >
+              <Lock size={11} aria-hidden="true" className="mt-0.5 shrink-0 text-ink-faint" />
+              <span>{t('fpReadOnlyOutsideTip')}</span>
+            </div>
+          )}
           {canPreview && !imageUrl && !binary && htmlScriptBlocked && (
             <div
               data-html-script-indicator={htmlLikelyEmpty ? 'empty' : 'blocked'}
@@ -573,7 +628,21 @@ function FilePreviewMoreMenu({
   );
 }
 
-function OpenInMenu({ path, sessionId, hidden }: { path: string; sessionId: string; hidden: boolean }): JSX.Element {
+function OpenInMenu({
+  path,
+  sessionId,
+  hidden,
+  label,
+  dataAction = 'open-in',
+  buttonClassName,
+}: {
+  path: string;
+  sessionId: string;
+  hidden: boolean;
+  label?: string;
+  dataAction?: string;
+  buttonClassName?: string;
+}): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -592,18 +661,23 @@ function OpenInMenu({ path, sessionId, hidden }: { path: string; sessionId: stri
   };
   return (
     <>
-      <Tip content={t('railOpenIn')}>
+      <Tip content={label ?? t('railOpenIn')}>
         <button
           ref={triggerRef}
           type="button"
-          data-action="open-in"
-          aria-label={t('railOpenIn')}
+          data-action={dataAction}
+          aria-label={label ?? t('railOpenIn')}
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className={`shrink-0 rounded-md p-1 transition hover:bg-bg-hover hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`}
+          className={
+            buttonClassName
+              ? `${buttonClassName} ${open ? 'bg-bg-active text-accent' : 'text-ink hover:bg-bg-active'}`
+              : `shrink-0 rounded-md p-1 transition hover:bg-bg-hover hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`
+          }
         >
-          <ExternalLink size={13} />
+          <ExternalLink size={label ? 11 : 13} className={label ? 'shrink-0' : undefined} />
+          {label && <span>{label}</span>}
         </button>
       </Tip>
       <PopoverSurface

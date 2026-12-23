@@ -1615,6 +1615,7 @@ export interface MobileOnlyTranslations {
   fpDeletedClean: string;
   fpDeletedSave: string;
   fpDeletedDiscard: string;
+  fpReadOnlyOutsideBanner: string;
   // 文件引用打开（相对路径解析与工作区边界拒绝的可读反馈；手机端专有，
   // 桌面端同一场景由 fileLinkNotFound / fileLinkOutsideWorkspace / fileLinkResolveFailed 承担）
   fileOpenNotFound: string;

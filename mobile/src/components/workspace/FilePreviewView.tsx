@@ -34,7 +34,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Components } from 'react-markdown';
 import { MdFileBody } from '../MdBody';
-import { MessageSquarePlus, Pencil, Save } from 'lucide-react';
+import { Lock, MessageSquarePlus, Pencil, Save } from 'lucide-react';
 
 import type { RemoteFileContent, RemoteFsExistsResult, RemoteGitBaseContent } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
@@ -111,14 +111,15 @@ export function FilePreviewView({
 }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
+  const fileKey0 = `${sessionId}|${path}`;
   const [data, setData] = useState<RemoteFileContent | null>(null);
+  const [dataKey, setDataKey] = useState(fileKey0);
   const [gitBase, setGitBase] = useState<RemoteGitBaseContent | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
 
   // -------------------------------------------------------------- 编辑态
-  const fileKey0 = `${sessionId}|${path}`;
   // 挂载时若该文件留有未保存快照，直接恢复编辑态（桌面 restoreDirty 同款语义）。
   const [editing, setEditing] = useState<boolean>(() => !readOnly && draftSnapshots.has(fileKey0));
   const [draft, setDraft] = useState<string | null>(() => (readOnly ? null : draftSnapshots.get(fileKey0)?.draft ?? null));
@@ -262,12 +263,14 @@ export function FilePreviewView({
             if (content.text !== baselineRef.current) setConflictText(content.text);
           } else {
             setData(content);
+            setDataKey(key);
             setBaseline(content.text);
             setDraft(content.text);
           }
           return;
         }
         setData(content);
+        setDataKey(key);
         setGitBase(base);
         if (!content.binary && !content.imageUrl) setBaseline(content.text);
       })
@@ -329,6 +332,7 @@ export function FilePreviewView({
         const full = await client.call<RemoteFileContent>('fs.read', { sessionId, path, full: true }, 60_000);
         if (full.binary || full.imageUrl) return;
         setData(full);
+        setDataKey(fileKeyRef.current);
         setBaseline(full.text);
         setDraft(full.text);
         setEditing(true);
@@ -356,6 +360,7 @@ export function FilePreviewView({
       await client.call('fs.write', { sessionId, path, text: draft }, 60_000);
       const size = new TextEncoder().encode(draft).length;
       setData((d) => (d ? { ...d, text: draft, truncated: false, size } : d));
+      setDataKey(fileKeyRef.current);
       setBaseline(draft);
       // 保存到已删除路径 = 重新创建文件（主进程 writeFileChecked 无 ENOENT 分支，
       // 静默重建）→ 退出 orphan 态。桌面 doSave 同款。
@@ -437,6 +442,7 @@ export function FilePreviewView({
   const takeDiskVersion = (): void => {
     if (conflictText === null) return;
     setData((d) => (d ? { ...d, text: conflictText, truncated: false } : d));
+    setDataKey(fileKeyRef.current);
     setBaseline(conflictText);
     setDraft(conflictText);
     setConflictText(null);
@@ -447,6 +453,8 @@ export function FilePreviewView({
   useBackIntercept(unsavedAsk, () => { if (!saving) setUnsavedAsk(false); }, { modal: 'file-unsaved' });
 
   const canEdit = !readOnly && !!data && !data.binary && !data.imageUrl;
+  const showReadOnlyHint =
+    readOnly && !loading && !error && !!data && dataKey === fileKey0 && !data.binary && !data.imageUrl;
   const mdComponents = useMemo<Components>(
     () => ({
       a: (props) => (
@@ -475,6 +483,14 @@ export function FilePreviewView({
         <FileIcon name={fileName} size={14} className="shrink-0" />
         {/* orphan（磁盘已删）→ 划线 + 降透明（桌面 FilePreview 同款语义）。 */}
         <span className={`min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink${deleted ? ' line-through opacity-60' : ''}`}>{fileName}</span>
+        {showReadOnlyHint && (
+          <Lock
+            size={12}
+            data-readonly-badge="outside-workspace"
+            aria-hidden="true"
+            className="shrink-0 text-ink-faint"
+          />
+        )}
         {gitBase?.status ? (
           <span
             className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold"
@@ -540,6 +556,15 @@ export function FilePreviewView({
         )}
       </div>
 
+      {showReadOnlyHint && (
+        <div
+          data-readonly-banner="outside-workspace"
+          className="flex shrink-0 items-center gap-1.5 bg-bg-panel/70 px-4 py-1.5 text-[11px] text-ink-soft"
+        >
+          <Lock size={11} aria-hidden="true" className="shrink-0 text-ink-faint" />
+          <span className="min-w-0 flex-1">{t('fpReadOnlyOutsideBanner')}</span>
+        </div>
+      )}
       {!editing && data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           {t('fileTooLargePreview')}

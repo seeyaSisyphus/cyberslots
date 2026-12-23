@@ -8,7 +8,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Copy, FolderTree, PanelLeftOpen, X } from 'lucide-react';
+import { ChevronDown, Copy, FolderTree, Lock, PanelLeftOpen, X } from 'lucide-react';
 
 import { pathBaseName } from '@shared/remote';
 import type { WorkspaceFileView } from '../../store/chatStoreTypes';
@@ -162,8 +162,7 @@ export default function EditorTabBar({
     ? isPathSameOrUnder(ctxMenu.path, findOwnerRoot(ctxMenu.path, roots, sessionId), pathOptsOf(ctxMenu.path))
     : false;
 
-  const isDirtyPath = (p: string): boolean => {
-    const opts = pathOptsOf(p);
+  const isDirtyPath = (p: string, opts = pathOptsOf(p)): boolean => {
     for (const dp of dirtyPaths) {
       if (panelPathEq(dp, p, opts)) return true;
     }
@@ -209,8 +208,10 @@ export default function EditorTabBar({
           className="no-scrollbar flex h-full min-w-0 flex-1 items-end gap-1 overflow-x-auto pt-1.5"
         >
           {tabs.map((tab, idx) => {
-            const active = activePath !== null && panelPathEq(tab.path, activePath, pathOptsOf(tab.path));
-            const dirty = isDirtyPath(tab.path);
+            const opts = pathOptsOf(tab.path);
+            const active = activePath !== null && panelPathEq(tab.path, activePath, opts);
+            const dirty = isDirtyPath(tab.path, opts);
+            const inWorkspace = isPathSameOrUnder(tab.path, opts.root, opts);
             const name = pathBaseName(tab.path) || tab.path;
             const hint = disambig[tab.path];
             return (
@@ -221,6 +222,7 @@ export default function EditorTabBar({
                 dirHint={hint}
                 active={active}
                 dirty={dirty}
+                readOnly={!inWorkspace}
                 onSelect={() => onSelectTab(tab.path)}
                 onClose={() => onRequestClose([tab.path])}
                 onContextMenu={(e) => openContextMenu(e, tab.path)}
@@ -269,8 +271,10 @@ export default function EditorTabBar({
         >
           <div data-menu="all-open-files" role="menu">
             {tabs.map((tab) => {
-              const active = activePath !== null && panelPathEq(tab.path, activePath, pathOptsOf(tab.path));
-              const dirty = isDirtyPath(tab.path);
+              const opts = pathOptsOf(tab.path);
+              const active = activePath !== null && panelPathEq(tab.path, activePath, opts);
+              const dirty = isDirtyPath(tab.path, opts);
+              const inWorkspace = isPathSameOrUnder(tab.path, opts.root, opts);
               const name = pathBaseName(tab.path) || tab.path;
               const hint = disambig[tab.path] || parentFolderHint(tab.path);
               return (
@@ -289,6 +293,17 @@ export default function EditorTabBar({
                   >
                     <FileIcon name={name} size={13} className="shrink-0" />
                     <span className={`min-w-0 truncate ${active ? 'font-medium' : ''}`}>{name}</span>
+                    {!inWorkspace && (
+                      <>
+                        <Lock
+                          size={10}
+                          data-menu-readonly=""
+                          aria-hidden="true"
+                          className="shrink-0 text-ink-faint"
+                        />
+                        <span className="sr-only">{t('fpReadOnlyBadge')}</span>
+                      </>
+                    )}
                     {dirty && <span aria-label={t('fpUnsavedBadge')} className="h-[5px] w-[5px] shrink-0 rounded-full bg-accent" />}
                     {hint && <span className="ml-auto shrink-0 text-[10.5px] text-ink-faint">{hint}</span>}
                   </button>
@@ -461,6 +476,7 @@ function EditorTabItem({
   dirHint,
   active,
   dirty,
+  readOnly = false,
   onSelect,
   onClose,
   onContextMenu,
@@ -471,6 +487,7 @@ function EditorTabItem({
   dirHint?: string;
   active: boolean;
   dirty: boolean;
+  readOnly?: boolean;
   onSelect: () => void;
   onClose: () => void;
   onContextMenu: (e: React.MouseEvent<HTMLDivElement>) => void;
@@ -492,7 +509,10 @@ function EditorTabItem({
     else if (tr.right > right) strip.scrollLeft += tr.right - right;
   }, [active]);
 
-  const tipText = dirty ? `${path} · ${t('fpUnsavedBadge')}` : path;
+  const tipParts = [path];
+  if (readOnly) tipParts.push(t('fpReadOnlyBadge'));
+  if (dirty) tipParts.push(t('fpUnsavedBadge'));
+  const tipText = tipParts.join(' · ');
 
   return (
     <Tip content={tipText} delay={450}>
@@ -504,6 +524,7 @@ function EditorTabItem({
         data-editor-tab={path}
         data-active={active ? 'true' : undefined}
         data-dirty={dirty ? 'true' : undefined}
+        data-readonly={readOnly ? 'true' : undefined}
         onClick={onSelect}
         onKeyDown={(e) => {
           if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
@@ -541,6 +562,17 @@ function EditorTabItem({
       >
         <FileIcon name={name} size={13} className="shrink-0" />
         <span className="max-w-[140px] truncate leading-4">{name}</span>
+        {readOnly && (
+          <>
+            <Lock
+              size={10}
+              data-tab-readonly=""
+              aria-hidden="true"
+              className="shrink-0 text-ink-faint"
+            />
+            <span className="sr-only">{t('fpReadOnlyBadge')}</span>
+          </>
+        )}
         {dirHint && (
           <span data-tab-disambig="" className="max-w-[84px] truncate font-normal text-[10.5px] text-ink-faint">
             {dirHint}
