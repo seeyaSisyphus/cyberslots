@@ -2,6 +2,7 @@
  * 内置浏览器 IPC 通道注册（从 WebBrowserService 拆出，契约：主进程 IPC 薄入口）。
  */
 import { BrowserWindow, ipcMain } from 'electron';
+import { assertHarnessIpcAllowed } from '../devHarness/isolationPolicy';
 import { IPC } from '../../shared/ipc';
 import type { ResolvedMode } from '../../shared/types';
 import {
@@ -404,6 +405,11 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   // 密码管理器（V2）。capture/fill 是 web view preload 专用通道：校验上报方 frame
   // 的 origin 与声明一致——防页面脚本伪造他站捕获、或套取他站凭据（fill 回传明文）。
   ipcMain.on(IPC.webPasswordCapture, (e, a: WebPasswordCapture) => {
+    try {
+      assertHarnessIpcAllowed(IPC.webPasswordCapture, [a]);
+    } catch {
+      return;
+    }
     if (!a || frameOriginOf(e) !== a.origin) return;
     const sid = service.sessionIdForWebContents(e.sender);
     if (!sid) return;

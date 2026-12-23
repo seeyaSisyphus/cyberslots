@@ -30,6 +30,7 @@ import { BrowserWindow, desktopCapturer, ipcMain, nativeImage, screen } from 'el
 import { IPC } from '@shared/ipc';
 import type { WebExternalCapture, WebExternalWindow } from '@shared/webBrowser';
 import { saveTempAttachment } from '../fs/fsService';
+import { assertHarnessIpcAllowed } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 
 /** 选择浮层缩略图上限（desktopCapturer 枚举阶段只取小图，省内存/IPC 流量）。 */
@@ -316,6 +317,11 @@ export function registerExternalCaptureIpc(
     return Boolean(guard && sender && guard(sender));
   };
   ipcMain.handle(IPC.webExternalList, async (e) => {
+    try {
+      assertHarnessIpcAllowed(IPC.webExternalList, []);
+    } catch {
+      return [];
+    }
     if (!allowed(e.sender)) {
       log.warn('web.ext', 'rejected non-main webExternalList', {});
       return [];
@@ -328,6 +334,11 @@ export function registerExternalCaptureIpc(
     }
   });
   ipcMain.handle(IPC.webExternalCapture, async (e, a: { id?: string } | null | undefined) => {
+    try {
+      assertHarnessIpcAllowed(IPC.webExternalCapture, [a]);
+    } catch {
+      return null;
+    }
     if (!allowed(e.sender)) {
       log.warn('web.ext', 'rejected non-main webExternalCapture', {});
       return null;
