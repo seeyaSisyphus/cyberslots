@@ -8,7 +8,7 @@ export function codexActiveCustomProvider(
 ): CodexConfigProvider | undefined {
   if (!c) return undefined;
   const effectiveId = c.activeProvider ?? 'openai';
-  return c.providers.find((p) => p.id === effectiveId);
+  return c.providers.find((p) => p.id === effectiveId && !p.isBuiltin);
 }
 
 /** Codex 当前生效 provider 是否满足认证就绪条件（单源，供 onboarding / engineConfigs / 设置卡共用）：
