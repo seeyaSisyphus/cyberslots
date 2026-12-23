@@ -23,13 +23,13 @@ import {
 describe('引擎版本认证清单', () => {
   it('只有 probe 证据版本可认证：未登记版本/未知版本一律 false，认证体系始终生效', () => {
     // 清单只收有 recorded + engineVersionSource=probe 台账条目的版本（见台账）。
-    expect(isVersionCertified('claude', '2.1.353')).toBe(true);
+    expect(isVersionCertified('claude', '2.1.357')).toBe(true);
     expect(isVersionCertified('claude', '2.1.0')).toBe(false);
     expect(isVersionCertified('kimi', '2.5.0')).toBe(false);
     // 有清单但目标版本未知 = 无法证明已认证，必须 false（不能与「未建立清单」混同）。
     expect(isVersionCertified('claude', undefined)).toBe(false);
     // 有清单（即使为空）≠ 未建立体系：闸门必须仍然生效。
-    expect(certifiedVersionList('claude')).toEqual(['2.1.353']);
+    expect(certifiedVersionList('claude')).toEqual(['2.1.357']);
     // kimi 2.10.1 已晋级观察期（certified=[]、probation=['2.10.1']）。
     expect(certifiedVersionList('kimi')).toEqual([]);
     expect(ENGINE_PROBATION_VERSIONS.kimi).toEqual(['2.10.1']);
@@ -63,7 +63,7 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     // codex 0.177.4 已观察期转正（certified=['0.177.4']）；上一代 0.175.0 已随转正归档为 superseded：不在清单即未认证。
     expect(certifiedState('codex', '0.177.4')).toBe('certified');
     expect(certifiedState('codex', '0.175.0')).toBe('uncertified');
-    expect(certifiedState('claude', '2.1.353')).toBe('certified');
+    expect(certifiedState('claude', '2.1.357')).toBe('certified');
     // dsh 0.3.0-rc.5 已观察期转正（certified=['0.3.0-rc.5']、probation 不再含 dsh）。
     expect(certifiedVersionList('dsh')).toEqual(['0.3.0-rc.5']);
     expect(ENGINE_PROBATION_VERSIONS.dsh).toBeUndefined();
@@ -108,15 +108,15 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     expect(certifiedState('dsh', '0.2.2-rc.5')).toBe('uncertified');
     expect(certifiedState('codex', 'v0.177.4')).toBe('certified');
     // 稳定版清单条目不被预发布串冒认。
-    expect(certifiedState('claude', '2.1.353-rc.1')).toBe('uncertified');
+    expect(certifiedState('claude', '2.1.357-rc.1')).toBe('uncertified');
     // 四段版本不能被截成三段后与清单假匹配（解析必须整串锚定）。
-    expect(certifiedState('claude', '2.1.353.1')).toBe('uncertified');
+    expect(certifiedState('claude', '2.1.357.1')).toBe('uncertified');
     // checkCurrent 会剥掉 v 前缀；两种形态都按同版处理。
-    expect(certifiedState('claude', 'v2.1.353')).toBe('certified');
+    expect(certifiedState('claude', 'v2.1.357')).toBe('certified');
   });
 
   it('前后空格 trim 后比较', () => {
-    expect(certifiedState('claude', ' 2.1.353 ')).toBe('certified');
+    expect(certifiedState('claude', ' 2.1.357 ')).toBe('certified');
     expect(certifiedState('claude', '  2.1.0  ')).toBe('uncertified');
   });
 });
@@ -241,7 +241,7 @@ describe('观察期开关与 semver 比较边界', () => {
       expect(isVersionInProbation('opencode', '2.6.7')).toBe(false);
       expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
       // 未登记观察期清单的引擎同样走「无观察期」分支
-      expect(isVersionInProbation('claude', '2.1.353')).toBe(false);
+      expect(isVersionInProbation('claude', '2.1.357')).toBe(false);
     } finally {
       setProbationEnabledForTest(undefined);
     }
@@ -284,7 +284,7 @@ describe('观察期开关与 semver 比较边界', () => {
       }
       expect(isVersionInProbation('kimi', '2.10.0')).toBe(false);
       expect(isVersionInProbation('kimi', '2.9.0')).toBe(false);
-      expect(isVersionInProbation('claude', '2.1.353')).toBe(false);
+      expect(isVersionInProbation('claude', '2.1.357')).toBe(false);
     } finally {
       setProbationEnabledForTest(undefined);
     }
@@ -294,7 +294,7 @@ describe('观察期开关与 semver 比较边界', () => {
     const unregistered = 'unregistered-engine' as EngineId;
     expect(certificationStatusFor(unregistered, '1.0.0')).toBe('no-system');
     expect(certificationStatusFor('claude', undefined)).toBe('uncertified');
-    expect(certificationStatusFor('claude', ' 2.1.353 ')).toBe('certified');
+    expect(certificationStatusFor('claude', ' 2.1.357 ')).toBe('certified');
     expect(certificationStatusFor('claude', '2.0.0')).toBe('uncertified');
   });
 
