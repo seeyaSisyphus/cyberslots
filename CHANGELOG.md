@@ -3,6 +3,31 @@
 All notable changes to CyberSlots are documented in this file.
 Full commit logs and downloadable installers are published on [GitHub Releases](https://github.com/seeyaSisyphus/cyberslots/releases).
 
+## [1.3.2] - 2026-12-24
+
+### New in this release
+
+- **Promote Sidechat into a regular conversation** — promote any Sidechat branch into a full conversation with one click while keeping the original Sidechat intact across all 8 engines (with independent worktree branching when applicable) on desktop and mobile.
+- **Mid-session worktree isolation for multi-root workspaces** — allow multi-root workspaces with no recorded repo edits and clean source checkouts to switch into an isolated worktree mid-conversation while preserving history (including linked child sessions), with preflight checks and rollback reporting on desktop and mobile.
+- **Custom chat reading width & Appearance settings** — adjust conversation column width (768–1152 px in 16 px steps with 4 presets and live preview) with aligned cards, composer, top rails, overlays, and gentle wide-column tinting; add an **Appearance** settings category consolidating theme, zoom, default panel width, file-tree collapse width, and code collapse threshold, and widen the Archived manager dialog to match Global Search.
+- **Prompt library everywhere** — add `Ctrl/Cmd+;` to open the prompt picker in chat inputs without losing selection/caret, desktop drag-reordering for pinned prompts, mobile Settings management (details, duplicate, reorder, JSON merge/overwrite import & export), and prompt insertion in Scheduled Tasks, SideChat, and Model Racing composers on both desktop and mobile.
+- **All-engine model visibility & unified loading states** — extend model show/hide management across all 8 engines (adding Kimi Code, DSH, Codex, and Antigravity) on desktop and mobile, and replace blank startup states and stuck spinners with a unified loading row tied to true catalog readiness.
+- **Read-only Terminal MCP for agents** — let agents in root sessions inspect live terminal output via `terminal_list` and `terminal_read` with incremental cursor reads, ANSI cleanup, bounded history, exit/recreation state, and session-scoped access guards.
+- **Live mid-turn model switching & Kimi `PUT` steer** — surface actual switching timing (hot vs. next turn) across DSH, OpenCode, and Codex on desktop and mobile; adopt Kimi's newer `PUT /prompts/{id}` steer delivery with automatic fallback and safer retry keys.
+- **Engine upgrades & certifications** — certified DSH `0.3.0-rc.5`, Oh My Pi `19.8.11` (including `19.8.8` protocol updates: `cs__` host tools, `todo_updated` sync, native live Goal editing), Antigravity CLI `1.6.3`, Claude Code `2.1.357`, OpenCode `2.6.7`, and Pi `1.11.0`.
+- **Read-only indicators for external files** — show read-only badges, a single-line banner, and an open-externally shortcut for files opened outside the workspace on desktop and mobile, with a toast notice when pressing `Ctrl+S`.
+
+### Bug fixes
+
+- **Activity window scrolling & jump-to-question** — keep full scrollable history inside running activity windows (expandable on desktop and mobile), chain wheel scrolling smoothly into the outer conversation at boundaries without breaking auto-scroll state, and stop jump-to-question from snapping back to the bottom when composer rails resize.
+- **Built-in browser MCP reliability & evidence** — bind target tabs before approval checks, recover from error pages, tighten `iframe`/dropdown/UID failure handling, mark truncated or frozen screenshot/network/console captures, and add read-only download verification plus temporary session-scoped trust for self-signed certificates.
+- **Handover slash commands & blank session forks** — deliver the handover seed together with the first expanded file-based slash command across all 8 engines after switching engines, accounts, or worktrees; stop hidden empty todo snapshots from causing accidental forks on blank sessions.
+- **Kimi quota windows & remaining percentages** — parse Kimi quotas from the authoritative `usages` structure, remove obsolete 7-day rows, add **Monthly quota**, and align desktop and mobile cards on remaining percentages ("X% left").
+- **Windows official Pi launcher support** — detect and invoke the official managed Pi installer launcher directly without a shell, fixing auto-detection and explicit path startup on Windows (#45).
+- **Claude Code, DSH, Codex & OMP fixes** — fix Claude background tasks getting stuck pending forever or emitting untitled notices, register 2.1.354/355 init events, and allow subdirectory `cwd` switching inside the session root; restore DSH workflow subagent task prompts and final structured outputs, persist tool arguments, preserve Max thinking depth across single-level round-trips, and fix Windows launches from paths with spaces; correct built-in Codex profile auth classification, update OMP steer-withdrawal capability notes, and make engine config/version probing asynchronous under `fnm`.
+- **Mission Control active chains & card polish** — keep active parent/child engine-switch chains visible in Mission Control, counts, and Stop all until completion, with role/engine/time labels separating same-name cards; unify workflow cards on a single surface, single top divider, and left red error bar on desktop and mobile.
+- **Layout, Markdown preview, Storage details & English typography** — subtract the expanded sidebar width from right-hand panels so narrow windows stop clipping resize handles (#48), map Markdown preview selection lines from AST positions with content-aware deduplication, expand shadow snapshot per-repo details inline within their section, and replace curly apostrophes in English UI copy with ASCII `'`.
+
 ## [1.3.1] - 2026-12-22
 
 ### New in this release
@@ -107,6 +132,7 @@ Full commit logs and downloadable installers are published on [GitHub Releases](
 - **Stale context after compaction** — context usage from before a compaction is now cleared on both desktop and mobile.
 - **Oh My Pi progress frames** — oversized tool-progress frames no longer stall the stream; envelope diagnostics and wire capture are bounded.
 
+[1.3.2]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.2.0...v1.2.1

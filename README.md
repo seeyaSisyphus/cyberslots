@@ -196,9 +196,12 @@
 **Prerequisites**: Node.js `>= 22.19` (or `>= 24`) and at least one supported CLI installed locally (`claude` / `codex` / `kimi` / `opencode` / `omp` / `pi` / `dsh` / `agy`, auto-detected on launch).
 
 ```bash
-# Install dependencies and start in dev mode
+# Install dependencies and start in dev mode (HMR)
 npm install
 npm run dev
+
+# Start in frozen mode (HMR disabled)
+npm run dev:frozen
 
 # Build distributable packages
 npm run dist                    # Windows (NSIS installer + Portable zip)
@@ -214,12 +217,14 @@ node scripts/dist.mjs --linux   # Linux (AppImage + deb + tar.gz)
 npm run build               # Build (runs typecheck first)
 npm run typecheck           # Full typecheck
 npx vitest run <file...>    # Targeted unit tests
+npm run test:full           # Full test suite (CI/release; avoid routine local runs)
 npm run scope:check         # Change-scope boundary check
 ```
 
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 - Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Architecture & modules: [docs/agents/architecture.md](docs/agents/architecture.md)
+- Agent subsystem guides: [docs/agents/INDEX.md](docs/agents/INDEX.md)
 - Logging spec: [docs/logging.md](docs/logging.md)
 - Repo conventions: [AGENTS.md](AGENTS.md)
 
