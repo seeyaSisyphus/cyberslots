@@ -56,15 +56,15 @@
       "type": "commands.update"
     },
     {
-      "text": "<text:length=1><text:length=5><text:length=8>",
+      "text": "<text:length=1><text:length=84>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "costUsd": 0.025126999999999997,
+      "costUsd": 0.02574,
       "size": 1000000,
       "type": "usage.update",
-      "used": 19746
+      "used": 19984
     },
     {
       "backgroundPending": false,
@@ -76,16 +76,16 @@
         "apiCalls": 2,
         "byModel": [
           {
-            "cachedInputTokens": 16384,
+            "cachedInputTokens": 16640,
             "calls": 2,
-            "inputTokens": 19746,
-            "outputTokens": 5
+            "inputTokens": 19984,
+            "outputTokens": 28
           }
         ],
-        "cachedInputTokens": 16384,
-        "inputTokens": 19746,
-        "outputTokens": 5,
-        "totalTokens": 19751
+        "cachedInputTokens": 16640,
+        "inputTokens": 19984,
+        "outputTokens": 28,
+        "totalTokens": 20012
       }
     },
     {
@@ -97,7 +97,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=1><text:length=5><text:length=8>",
+      "text": "<text:length=1><text:length=84>",
       "turnId": 1
     },
     {
@@ -111,16 +111,16 @@
         "apiCalls": 2,
         "byModel": [
           {
-            "cachedInputTokens": 16384,
+            "cachedInputTokens": 16640,
             "calls": 2,
-            "inputTokens": 19746,
-            "outputTokens": 5
+            "inputTokens": 19984,
+            "outputTokens": 28
           }
         ],
-        "cachedInputTokens": 16384,
-        "inputTokens": 19746,
-        "outputTokens": 5,
-        "totalTokens": 19751
+        "cachedInputTokens": 16640,
+        "inputTokens": 19984,
+        "outputTokens": 28,
+        "totalTokens": 20012
       }
     }
   ],
@@ -128,7 +128,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=1><text:length=5><text:length=8>",
+      "text": "<text:length=1><text:length=84>",
       "turnId": 1
     },
     {
@@ -162,13 +162,13 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 16,
+        "proc:in": 14,
         "proc:out": 2
       },
       "in": {
         "control_response": 1,
         "result:error_during_execution": 1,
-        "stream_event:content_block_delta": 3,
+        "stream_event:content_block_delta": 2,
         "stream_event:content_block_start": 1,
         "stream_event:content_block_stop": 1,
         "stream_event:message_delta": 1,
@@ -176,21 +176,21 @@
         "stream_event:message_stop": 1,
         "system:init": 1,
         "system:status": 1,
-        "system:thinking_tokens": 3,
+        "system:thinking_tokens": 2,
         "user": 1
       },
       "out": {
         "control_request": 1,
         "user": 1
       },
-      "total": 18
+      "total": 16
     },
     "replayed": {
-      "frames": 16,
+      "frames": 14,
       "in": {
         "control_response": 1,
         "result:error_during_execution": 1,
-        "stream_event:content_block_delta": 3,
+        "stream_event:content_block_delta": 2,
         "stream_event:content_block_start": 1,
         "stream_event:content_block_stop": 1,
         "stream_event:message_delta": 1,
@@ -198,7 +198,7 @@
         "stream_event:message_stop": 1,
         "system:init": 1,
         "system:status": 1,
-        "system:thinking_tokens": 3,
+        "system:thinking_tokens": 2,
         "user": 1
       }
     }

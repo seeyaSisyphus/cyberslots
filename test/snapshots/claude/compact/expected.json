@@ -70,13 +70,13 @@
     {
       "size": 0,
       "type": "usage.update",
-      "used": 4051
+      "used": 4355
     },
     {
-      "costUsd": 0.074776,
+      "costUsd": 0.082431,
       "size": 1000000,
       "type": "usage.update",
-      "used": 4051
+      "used": 4355
     },
     {
       "backgroundPending": false,
@@ -87,15 +87,15 @@
       "usage": {
         "byModel": [
           {
-            "cachedInputTokens": 19738,
-            "inputTokens": 20927,
-            "outputTokens": 1316
+            "cachedInputTokens": 19982,
+            "inputTokens": 21214,
+            "outputTokens": 1563
           }
         ],
-        "cachedInputTokens": 19738,
-        "inputTokens": 20927,
-        "outputTokens": 1316,
-        "totalTokens": 22243
+        "cachedInputTokens": 19982,
+        "inputTokens": 21214,
+        "outputTokens": 1563,
+        "totalTokens": 22777
       }
     },
     {
