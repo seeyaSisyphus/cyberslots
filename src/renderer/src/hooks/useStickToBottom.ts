@@ -56,6 +56,21 @@ export const STICK_NEAR_BOTTOM_PX = 80;
 export const STICK_AT_EDGE_PX = 12;
 /** 向下累计位移达到该值才算「用户明确向下回滚」（慢拖单帧只有 0~1px，逐帧取阈值过不了）。 */
 const DOWNWARD_INTENT_PX = 4;
+
+function isNestedScrollEvent(target: EventTarget | null, boundary: HTMLDivElement, deltaY: number): boolean {
+  let node = target instanceof Element ? target : null;
+  while (node && node !== boundary) {
+    if (node instanceof HTMLElement) {
+      const style = getComputedStyle(node);
+      if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 1) {
+        const canConsume = deltaY < 0 ? node.scrollTop > 0 : deltaY > 0 ? node.scrollTop + node.clientHeight < node.scrollHeight - 1 : false;
+        if (canConsume || style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none') return true;
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
 /** 输入层打断的单次累计位移阈值（移动端同款 8px）。 */
 const GESTURE_PX = 8;
 /** resetKey 变化后的守卫窗口：列表重渲染期间 scrollHeight 分帧变化，程序化设
@@ -81,6 +96,8 @@ export interface StickToBottomOptions {
   initialPosition?: 'top' | 'bottom';
   /** 是否启用滚轮/触摸输入层打断（默认 true）。 */
   inputInterrupt?: boolean;
+  /** 距底多少像素内视为跟随区；默认 80px，小视口可收紧避免整个滚动范围都被判作贴底。 */
+  nearBottomPx?: number;
 }
 
 export interface StickToBottomApi {
@@ -200,6 +217,14 @@ export function useStickToBottom<T>(
   // options 每次渲染都可能是新对象/新闭包：放进 ref，effect 依赖保持稳定。
   const opts = useRef(options);
   opts.current = options;
+  const nearLimit = (el?: HTMLDivElement): number => {
+    const configured = opts.current.nearBottomPx;
+    const limit = Math.max(0, configured ?? STICK_NEAR_BOTTOM_PX);
+    if (configured == null || !el || limit === 0) return limit;
+    const scrollRange = Math.max(0, el.scrollHeight - el.clientHeight);
+    return Math.max(1, Math.min(limit, scrollRange / 2));
+  };
+  const edgeLimit = (el?: HTMLDivElement): number => Math.min(STICK_AT_EDGE_PX, nearLimit(el));
 
   /** 写底部 —— **所有**自动贴底的唯一出口（第 2 道闸在此收口）。 */
   const writeBottom = (el: HTMLDivElement, force = false): void => {
@@ -271,7 +296,7 @@ export function useStickToBottom<T>(
 
   /** 用户真实回到底缘：清除粘性打断、恢复跟随，并把位置基准交还给用户当前所在。 */
   const markAtBottom = (el: HTMLDivElement): void => {
-    if (el.scrollHeight - el.scrollTop - el.clientHeight >= STICK_AT_EDGE_PX) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight >= edgeLimit(el)) return;
     interrupted.current = false;
     downwardIntent.current = false;
     upwardGesture.current = false;
@@ -292,7 +317,9 @@ export function useStickToBottom<T>(
     if (!el) return;
     let lastTouchY: number | null = null;
     let touchAccum = 0;
+    let touchStartHeight = el.scrollHeight;
     const onWheel = (e: WheelEvent): void => {
+      if (isNestedScrollEvent(e.target, el, e.deltaY)) return;
       // 内容不满一屏时无需打断贴底，避免鼠标在短卡内容区上滚外层容器时误挂回到底部钮与触发重渲染。
       if (el.scrollHeight <= el.clientHeight + 1) return;
       if (e.deltaY < 0) {
@@ -309,6 +336,7 @@ export function useStickToBottom<T>(
       if (!t || !el.contains(e.target as Node)) return;
       lastTouchY = t.clientY;
       touchAccum = 0;
+      touchStartHeight = el.scrollHeight;
       touchActive.current = true;
       switchGuard.current = false;
       upwardGesture.current = false;
@@ -320,6 +348,7 @@ export function useStickToBottom<T>(
       if (!t) return;
       const frameDy = t.clientY - lastTouchY;
       lastTouchY = t.clientY;
+      if (isNestedScrollEvent(e.target, el, -frameDy)) return;
       if (frameDy > 0) {
         // 手指下滑 = 内容上翻 = 向历史方向（判定用相对手势起点的累计位移：
         // 慢速拖动单帧只有 1~3px，逐帧取阈值永远过不了）。
@@ -345,6 +374,7 @@ export function useStickToBottom<T>(
       touchAccum = 0;
       touchActive.current = false;
       upwardGesture.current = false; // 手势结束；粘性打断保留
+      if (el.scrollHeight > touchStartHeight + 1 && canFollow()) writeBottom(el);
     };
     el.addEventListener('wheel', onWheel, { passive: true });
     el.addEventListener('touchstart', onTouchStart, { passive: true });
@@ -538,8 +568,8 @@ export function useStickToBottom<T>(
     // 高度收缩会把 scrollTop 钳下来（折叠动画 / 图片回包收口）—— 那不是用户上滑。
     const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = dist < STICK_NEAR_BOTTOM_PX;
-    const atEdge = dist < STICK_AT_EDGE_PX;
+    const near = dist < nearLimit(el);
+    const atEdge = dist < edgeLimit(el);
     // 「收缩钳位」签名：内容变矮 → scrollTop 顶过新的 maxScroll → 浏览器把 scrollTop
     // 钳到内容末尾并派发本次 scroll。这不是用户滚动，复挂贴底的判据一律不得采信
     //（跳转到内容尾部附近的目标时必现：落点被钳到底缘，随后被重新武装拽回底部）。
@@ -603,7 +633,7 @@ export function useStickToBottom<T>(
             // 高度判据：调度与开火之间内容收缩过 ⇒ 这次「仍在底缘」是回缩把 scrollTop
             // 钳到底的结果，不是用户停在了底部。
             const heightHeld = nearSettleHeight.current == null || el2.scrollHeight >= nearSettleHeight.current - 1;
-            const edge = el2.scrollHeight - el2.scrollTop - el2.clientHeight < STICK_AT_EDGE_PX;
+            const edge = el2.scrollHeight - el2.scrollTop - el2.clientHeight < edgeLimit(el2);
             nearSettleHeight.current = null;
             if (heightHeld && edge && el2.scrollTop >= settleTop - 2) markAtBottom(el2);
           }, 120);
@@ -706,7 +736,7 @@ export function useStickToBottom<T>(
     downwardAccum.current = 0;
     downwardIntent.current = false;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (ackOpts?.wasNotScrollable && dist < STICK_AT_EDGE_PX) {
+    if (ackOpts?.wasNotScrollable && dist < edgeLimit(el)) {
       interrupted.current = false;
       upwardGesture.current = false;
       stickToBottom.current = true;

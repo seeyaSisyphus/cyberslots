@@ -423,21 +423,21 @@ describe('activity tail hold', () => {
     expect(container.textContent).not.toContain('Working…');
   });
 
-  it('流式思考只挂当前三行窗口：旧行不回挂，且窗口高度在思考开始/结束均恒定', async () => {
+  it('标准活动窗固定三行高且保留完整历史，展开思考也不丢弃旧行（issue #49）', async () => {
     const rows = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 1, 'completed', 1000 + i));
     const live = thinking('th-live', 1, true, '**第一段标题**\n内文\n\n**第二段标题**\nLIVE REASONING', 2000);
     const { container, root } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), ...rows, live]} />);
-    const windowBox = (): HTMLElement | null => container.querySelector<HTMLElement>('[class*="transition-[height]"]');
-    // 流式中：正文不自动展开，窗口严格 3 行（row-4 / row-5 / 思考行）定高 60px。
-    // 能红：恢复「思考展开时解除定高」→ height 变为 ''，断言红。
+    const windowBox = (): HTMLElement | null => container.querySelector<HTMLElement>('[data-activity-scroll]');
     expect(windowBox()?.style.height).toBe('60px');
+    expect(windowBox()?.className).toContain('overflow-y-auto');
+    expect(windowBox()?.className).toContain('overscroll-contain');
+    expect(windowBox()?.className).toContain('scroll-quiet');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第二段标题');
     expect(container.textContent).toContain('row-5');
-    expect(container.textContent).not.toContain('row-0');
-    expect(container.textContent).not.toContain('row-3');
+    expect(container.textContent).toContain('row-0');
+    expect(container.textContent).toContain('row-3');
 
-    // 思考结束：行外预览收拢不再外露，高度纹丝不动。
     const finished = thinking('th-live', 1, false, '**第一段标题**\n内文\n\n**第二段标题**\nLIVE REASONING', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), ...rows, finished]} />);
@@ -445,6 +445,108 @@ describe('activity tail hold', () => {
     expect(windowBox()?.style.height).toBe('60px');
     expect(container.querySelector('[data-thinking-preview]')).toBeNull();
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(container.textContent).toContain('row-0');
+    expect(windowBox()?.style.height).toBe('60px');
+  });
+
+  it('活动窗默认跟随新工具；非滚轮上翻后保留位置且历史完整（issue #49）', async () => {
+    const initial = Array.from({ length: 6 }, (_, i) => readTool(`scroll-${i}`, 1, 'completed', 1000 + i));
+    const { container, root } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), ...initial, readTool('scroll-live', 1, 'in_progress', 2000)]} />,
+    );
+    const scroller = container.querySelector<HTMLElement>('[data-activity-scroll]')!;
+    expect(scroller).toBeTruthy();
+    let height = 160;
+    let top = 0;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, get: () => height },
+      clientHeight: { configurable: true, value: 60 },
+      scrollTop: {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => {
+          top = Math.max(0, Math.min(value, height - 60));
+        },
+      },
+    });
+    scroller.scrollTop = 100;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+
+    height = 180;
+    await act(async () => {
+      root.render(
+        <MessageList
+          sessionId="s1"
+          messages={[
+            user('u1', 1),
+            ...initial,
+            readTool('scroll-live', 1, 'completed', 2000),
+            readTool('scroll-follow', 1, 'in_progress', 2050),
+          ]}
+        />,
+      );
+    });
+    expect(scroller.scrollTop).toBe(120);
+
+    // 不经过 wheel：模拟滚动条/键盘改变位置，覆盖小视口 near 阈值与位置打断。
+    scroller.scrollTop = 20;
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+    height = 200;
+    await act(async () => {
+      root.render(
+        <MessageList
+          sessionId="s1"
+          messages={[
+            user('u1', 1),
+            ...initial,
+            readTool('scroll-live', 1, 'completed', 2000),
+            readTool('scroll-follow', 1, 'completed', 2050),
+            readTool('scroll-new', 1, 'in_progress', 2100),
+          ]}
+        />,
+      );
+    });
+    expect(scroller.scrollTop).toBe(20);
+    expect(scroller.textContent).toContain('scroll-0');
+    expect(scroller.textContent).toContain('scroll-new');
+  });
+
+  it('顶栏箭头可在三行滚动与全部展开之间往返，两种历史入口并存', async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => readTool(`click-${i}`, 1, 'completed', 1000 + i));
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), ...rows, readTool('click-live', 1, 'in_progress', 2000)]} />,
+    );
+    const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+    const viewport = (): HTMLElement | null => container.querySelector<HTMLElement>('div[class*="transition-[height]"]');
+    expect(showAll.closest('[data-activity-mode]')).toBeTruthy();
+    expect(showAll.textContent).toContain('7 steps');
+    expect(showAll.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-activity-scroll]')).toBeTruthy();
+    expect(viewport()?.style.height).toBe('60px');
+
+    await act(async () => {
+      showAll.click();
+    });
+    expect(showAll.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-activity-scroll]')).toBeNull();
+    expect(viewport()?.style.height).toBe('');
+    expect(viewport()?.style.maskImage || (viewport()?.style as (CSSStyleDeclaration & { webkitMaskImage?: string }) | undefined)?.webkitMaskImage).toBeFalsy();
+    expect(container.textContent).toContain('click-0');
+    expect(container.textContent).toContain('click-live');
+
+    await act(async () => {
+      showAll.click();
+    });
+    expect(showAll.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-activity-scroll]')).toBeTruthy();
+    expect(viewport()?.style.height).toBe('60px');
   });
 
   it('独立思考：流式单行预览 → 点击展开正文 → 流式结束不收起用户阅读现场', async () => {
@@ -1236,6 +1338,7 @@ describe('verbose transcript（CLI 风格）· 桌面默认展开', () => {
       expect(viewport).toBeTruthy();
       // 5 行全部挂载（标准档这里只有 3 行）。
       expect(viewport.querySelectorAll('[data-msg-id]')).toHaveLength(5);
+      expect(verbose.container.querySelector('[data-activity-show-all]')).toBeNull();
       expect(viewport.style.height).toBe('');
       expect(
         viewport.style.maskImage ||

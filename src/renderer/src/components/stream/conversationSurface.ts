@@ -201,6 +201,7 @@ export const STICK_TO_BOTTOM_REGISTERED_CALLERS: Record<string, string> = {
   'src/renderer/src/components/SideChatPanel.tsx': 'unified-surface:sidechat（经 ConversationColumnShell + StreamViewport 托管）',
   'src/renderer/src/components/mission/SessionStreamBody.tsx': 'unified-surface:mission-zoom|mission-card 共享数据与历史预加载包装器（经 StreamViewport 托管）',
   'src/renderer/src/components/stream/TranscriptPane.tsx': 'exempt:subagent-inline|subagent-modal',
+  'src/renderer/src/components/stream/ActivityWindow.tsx': 'nested:activity-window（3 行高活动历史内层视口）',
   'src/renderer/src/components/race/RaceLane.tsx': 'exempt:race-lane',
 };
 

@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolGroupItemOf } from '@shared/turnFold';
 import { foldDefaults } from '@shared/transcriptFold';
 import type { RemoteMessage } from '../rpc/protocol';
+import { setJumpTarget } from '../services/jumpLockSignal';
 
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 import { ActivityGroup } from './ActivityGroup';
@@ -38,6 +39,7 @@ afterEach(async () => {
     });
   }
   document.body.innerHTML = '';
+  setJumpTarget(null);
   vi.useRealTimers();
 });
 
@@ -158,6 +160,18 @@ describe('mobile activity tail hold', () => {
     expect(container.textContent?.split('Read 1 file').length).toBe(2);
     expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
+  });
+
+  it('超过三行的收拢过渡不显示查看全部入口，避免动画中反向展开', async () => {
+    const entries = Array.from({ length: 5 }, (_, i) => readTool(`collapse-${i}`, 'completed', 1000 + i));
+    const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    expect(container.querySelector('[data-activity-show-all]')).toBeTruthy();
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group(entries)} holdOpen={false} />);
+    });
+    expect(container.querySelector('[data-damped-collapse]')).toBeTruthy();
+    expect(container.querySelector('[data-damped-collapse] [data-activity-show-all]')).toBeNull();
   });
 
   it('历史 / 冷启动（holdOpen 缺省且无在途条目）：首帧即静态摘要，不播活动窗', async () => {
@@ -296,17 +310,254 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
   });
 
-  it('活动窗展开思考仍只保留 3 行窗口：不回挂更早的行（手机端不扩容到 6 条）', async () => {
+  it('活动窗三行锁高，查看全部步骤后完整历史可达且可恢复（issue #49）', async () => {
     const tools = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
     const entries = [...tools, thinking('th1', true, '标题\n正文', 2000)];
     const { container } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    const windowBox = (): HTMLElement | null => container.querySelector<HTMLElement>('[class*="transition-[height]"]');
     clickButtonWithText(container, 'Thinking');
     expect(container.textContent).toContain('正文');
-    // 视窗固定最后 3 行：row-4 / row-5 / 思考行；row-0..row-3 不得回挂。
-    // 能红：恢复 `tail = rows.slice(-8)` + `openInTail ? tail : …` → row-3 出现。
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(windowBox()?.style.height).toBe('60px');
+    expect(windowBox()?.querySelectorAll('[data-msg-id]')).toHaveLength(3);
+    expect(windowBox()?.style.maskImage || (windowBox()?.style as (CSSStyleDeclaration & { webkitMaskImage?: string }) | undefined)?.webkitMaskImage).toBeTruthy();
     expect(container.textContent).toContain('row-5');
     expect(container.textContent).not.toContain('row-3');
     expect(container.textContent).not.toContain('row-0');
+
+    const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+    expect(showAll.closest('[data-activity-mode]')).toBeTruthy();
+    expect(showAll.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      showAll.click();
+    });
+    expect(showAll.getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('row-0');
+    expect(container.textContent).toContain('row-3');
+    expect(windowBox()?.style.height).toBe('');
+    expect(windowBox()?.style.maskImage || (windowBox()?.style as (CSSStyleDeclaration & { webkitMaskImage?: string }) | undefined)?.webkitMaskImage).toBeFalsy();
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(windowBox()?.querySelector('[data-msg-id="th1"] [data-thinking-body]')).toBeTruthy();
+
+    await act(async () => {
+      showAll.click();
+    });
+    expect(showAll.getAttribute('aria-expanded')).toBe('false');
+    expect(windowBox()?.style.height).toBe('60px');
+    expect(container.textContent).not.toContain('row-0');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+  });
+
+  it('查看全部步骤冻结当前窗口起点，直播新增条目不顶掉正在阅读的首行', async () => {
+    const initial = Array.from({ length: 121 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    const { container, root } = await mount(<ActivityGroup group={group(initial)} holdOpen />);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    expect(container.querySelector('[data-msg-id="row-1"]')).toBeTruthy();
+    expect(container.querySelector('[data-msg-id="row-0"]')).toBeNull();
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group([...initial, readTool('row-121', 'in_progress', 2000)])} holdOpen />);
+    });
+    expect(container.querySelector('[data-msg-id="row-1"]')).toBeTruthy();
+    expect(container.querySelector('[data-msg-id="row-121"]')).toBeTruthy();
+  });
+
+  it('定位运行中活动组尾部之外的目标：自动展开全部步骤并保留精确节点', async () => {
+    const tools = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    setJumpTarget('row-0');
+    const { container } = await mount(<ActivityGroup group={group(tools)} holdOpen />);
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-msg-id="row-0"]')).toBeTruthy();
+    expect(container.textContent).toContain('row-5');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-msg-id="row-0"]')).toBeNull();
+  });
+
+  it('定位最近 120 行内的目标也冻结实际窗口起点，新增条目不顶走首行', async () => {
+    const initial = Array.from({ length: 200 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    setJumpTarget('row-190');
+    const { container, root } = await mount(<ActivityGroup group={group(initial)} holdOpen />);
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('[data-msg-id="row-80"]')).toBeTruthy();
+    expect(container.querySelector('[data-msg-id="row-190"]')).toBeTruthy();
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group([...initial, readTool('row-200', 'in_progress', 3000)])} holdOpen />);
+    });
+    expect(container.querySelector('[data-msg-id="row-80"]')).toBeTruthy();
+    expect(container.querySelector('[data-msg-id="row-200"]')).toBeTruthy();
+  });
+
+  it('展开全部步骤保留窗口外已展开思考的标题与正文', async () => {
+    const oldThought = thinking('th-early', false, 'EARLY THINKING BODY', 1000);
+    const tools = Array.from({ length: 120 }, (_, i) => readTool(`row-${i}`, 'completed', 1100 + i));
+    const { container, root } = await mount(
+      <ActivityGroup group={group([oldThought, readTool('seed', 'in_progress', 1050)])} holdOpen />,
+    );
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    await act(async () => {
+      root.render(<ActivityGroup group={group([oldThought, ...tools])} holdOpen />);
+    });
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    expect(container.querySelector('[data-msg-id="th-early"] [data-thinking-body]')).toBeTruthy();
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(container.textContent).toContain('EARLY THINKING BODY');
+  });
+
+  it('多条展开思考按窗口内正文、窗口外标题正文的顺序排列', async () => {
+    const oldThought = thinking('th-old', false, 'OLD BODY', 1000);
+    const newThought = thinking('th-new', true, 'NEW BODY', 1100);
+    const initial = [oldThought, readTool('t0', 'in_progress', 1050), newThought];
+    const { container, root } = await mount(<ActivityGroup group={group(initial)} holdOpen />);
+    clickButtonWithText(container, 'Thought for 1s');
+    clickButtonWithText(container, 'Thinking');
+
+    await act(async () => {
+      root.render(
+        <ActivityGroup
+          group={group([
+            oldThought,
+            readTool('t0', 'completed', 1050),
+            newThought,
+            readTool('t1', 'completed', 1200),
+            readTool('t2', 'in_progress', 1300),
+          ])}
+          holdOpen
+        />,
+      );
+    });
+    const bodies = [...container.querySelectorAll('[data-thinking-body]')].map((el) => el.textContent);
+    expect(bodies).toEqual(['NEW BODY', 'OLD BODY']);
+  });
+
+  it('三行预览与全部展开往返切换时恢复正文内部滚动位置', async () => {
+    const thought = thinking('th-switch', false, 'SWITCH BODY', 2000);
+    const tools = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    const { container } = await mount(<ActivityGroup group={group([...tools, thought])} holdOpen />);
+    clickButtonWithText(container, 'Thought for 1s');
+    const initialBody = container.querySelector<HTMLElement>('[data-thinking-body] > div')!;
+    initialBody.scrollTop = 60;
+    await act(async () => {
+      initialBody.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    const inlineBody = container.querySelector<HTMLElement>('[data-msg-id="th-switch"] [data-thinking-body] > div')!;
+    expect(inlineBody.scrollTop).toBe(60);
+    expect(inlineBody.style.maskImage || (inlineBody.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage).toBeTruthy();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    const previewBody = container.querySelector<HTMLElement>('[data-thinking-body] > div')!;
+    expect(previewBody.scrollTop).toBe(60);
+  });
+
+  it('流式思考切换全部展开时恢复阅读位置且不被重新拉底', async () => {
+    const thought = thinking('th-stream-switch', true, 'STREAM SWITCH BODY', 2000);
+    const tools = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    const { container } = await mount(<ActivityGroup group={group([...tools, thought])} holdOpen />);
+    clickButtonWithText(container, 'Thinking');
+    const initialBody = container.querySelector<HTMLElement>('[data-thinking-body] > div')!;
+    initialBody.scrollTop = 60;
+    await act(async () => {
+      initialBody.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    const inlineBody = container.querySelector<HTMLElement>('[data-msg-id="th-stream-switch"] [data-thinking-body] > div')!;
+    expect(inlineBody.scrollTop).toBe(60);
+    expect(inlineBody.style.maskImage || (inlineBody.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage).toBeTruthy();
+  });
+
+  it('展开思考从尾部滚出时恢复正文内部滚动位置', async () => {
+    const oldThought = thinking('th-stable', false, 'STABLE THINKING BODY', 1000);
+    const initial = [oldThought, readTool('t0', 'in_progress', 1100)];
+    const { container, root } = await mount(<ActivityGroup group={group(initial)} holdOpen />);
+    clickButtonWithText(container, 'Thought for 1s');
+    const body = container.querySelector<HTMLElement>('[data-thinking-body] > div')!;
+    body.scrollTop = 50;
+    await act(async () => {
+      body.dispatchEvent(new Event('scroll', { bubbles: true }));
+    });
+
+    await act(async () => {
+      root.render(
+        <ActivityGroup
+          group={group([
+            oldThought,
+            readTool('t0', 'completed', 1100),
+            readTool('t1', 'completed', 1200),
+            readTool('t2', 'completed', 1300),
+            readTool('t3', 'in_progress', 1400),
+          ])}
+          holdOpen
+        />,
+      );
+    });
+    const revealedBody = container.querySelector<HTMLElement>('[data-msg-id="th-stable"] [data-thinking-body] > div')!;
+    expect(revealedBody.scrollTop).toBe(50);
+  });
+
+  it('手动展开全部后到达定位信号，同次定位仍允许第一次点击就收起', async () => {
+    const tools = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    const { container } = await mount(<ActivityGroup group={group(tools)} holdOpen />);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('true');
+
+    await act(async () => {
+      setJumpTarget('row-0');
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('[data-msg-id="row-0"]')).toBeNull();
+  });
+
+  it('已展开思考滚出三行视窗后仍显示标题、定位属性并可折叠（issue #46）', async () => {
+    const oldThought = thinking('th-revealed', false, 'REVEALED REASONING BODY', 1100);
+    const initial = [oldThought, readTool('t0', 'in_progress', 1200)];
+    const { container, root } = await mount(<ActivityGroup group={group(initial)} holdOpen />);
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+
+    await act(async () => {
+      root.render(
+        <ActivityGroup
+          group={group([
+            oldThought,
+            readTool('t0', 'completed', 1200),
+            readTool('t1', 'completed', 1300),
+            readTool('t2', 'completed', 1400),
+            readTool('t3', 'in_progress', 1500),
+          ])}
+          holdOpen
+        />,
+      );
+    });
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(container.querySelector('[data-msg-id="th-revealed"] [data-thinking-body]')).toBeTruthy();
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    expect(container.textContent).not.toContain('REVEALED REASONING BODY');
   });
 
   it('活动窗内手动展开流式思考：流式结束 + 推进离场动画后正文仍不收起', async () => {
@@ -314,6 +565,9 @@ describe('mobile thinking expand survives activity collapse', () => {
     const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
     clickButtonWithText(container, 'Thinking');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    const windowBox = container.querySelector<HTMLElement>('[class*="transition-[height]"]');
+    expect(windowBox?.style.height).toBe('40px');
+    expect(windowBox?.querySelectorAll('[data-msg-id]')).toHaveLength(2);
 
     const finished = [readTool('t1', 'completed', 1000), thinking('th1', false, '**排查思路**\n正文细节', 1200)];
     await act(async () => {
@@ -592,6 +846,7 @@ describe('verbose transcript（CLI 风格）· 手机端默认展开', () => {
     const { container } = await mount(withVerbose(<ActivityGroup group={group(entries)} holdOpen />));
     const viewport = container.querySelector('div[class*="transition-[height]"]') as HTMLDivElement;
     expect(viewport.querySelectorAll('[data-msg-id]')).toHaveLength(5);
+    expect(container.querySelector('[data-activity-show-all]')).toBeNull();
     expect(viewport.style.height).toBe('');
     expect(
       viewport.style.maskImage ||

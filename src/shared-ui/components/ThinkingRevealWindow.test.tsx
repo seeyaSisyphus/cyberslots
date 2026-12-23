@@ -12,7 +12,7 @@
  *
  * 任一类名/遮罩判据/贴底行为被「顺手重写」，本文件即红 —— 防止四端消费点各自漂移。
  */
-import { act, type ReactNode } from 'react';
+import { act, StrictMode, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 
@@ -117,6 +117,41 @@ describe('shared-ui ThinkingRevealWindow DOM 契约', () => {
     expect(body.scrollTop).toBe(480);
     expect(maskOf(body)).toEqual({ standard: normalizedCss(BODY_TOP_FADE_MASK), webkit: normalizedCss(BODY_TOP_FADE_MASK) });
 
+    await unmount(mounted);
+  });
+
+  it('StrictMode 重挂载恢复：流式不覆盖保存位置，遮罩同步恢复，后续新正文仍自动贴底', async () => {
+    const positions: number[] = [];
+    const mounted = await mount(
+      <StrictMode>
+        <ThinkingRevealWindow
+          text="HEAD"
+          streaming
+          restoreScrollTop={60}
+          onScrollPositionChange={(top) => positions.push(top)}
+        />
+      </StrictMode>,
+    );
+    const { body } = parts(mounted);
+    expect(body.scrollTop).toBe(60);
+    expect(maskOf(body)).toEqual({ standard: normalizedCss(BODY_TOP_FADE_MASK), webkit: normalizedCss(BODY_TOP_FADE_MASK) });
+    expect(positions).toContain(60);
+
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: 480 });
+    await act(async () => {
+      mounted.root.render(
+        <StrictMode>
+          <ThinkingRevealWindow text="HEAD TAIL" streaming restoreScrollTop={60} onScrollPositionChange={(top) => positions.push(top)} />
+        </StrictMode>,
+      );
+    });
+    expect(body.scrollTop).toBe(480);
+
+    body.scrollTop = 40;
+    await act(async () => {
+      body.dispatchEvent(new Event('scroll'));
+    });
+    expect(positions).toContain(40);
     await unmount(mounted);
   });
 

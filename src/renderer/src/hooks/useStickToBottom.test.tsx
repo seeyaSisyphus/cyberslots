@@ -34,6 +34,7 @@ let roCallbacks: Array<() => void> = [];
 let probeItems: number[] = [1, 2, 3];
 let probeKey = 'k';
 let probeInitial: 'top' | 'bottom' = 'bottom';
+let probeNearBottom: number | undefined;
 /** jsdom 无布局引擎：用一个可变的 scrollTop 模拟真实滚动位置（钉底会改写它）。 */
 let scrollTop = 0;
 let scrollHeight = 1000;
@@ -50,7 +51,7 @@ class ResizeObserverStub {
 }
 
 function Probe(): JSX.Element {
-  api = useStickToBottom([1, 2, 3], 'k');
+  api = useStickToBottom([1, 2, 3], 'k', { nearBottomPx: probeNearBottom });
   return (
     <div ref={api.scrollRef} onScroll={api.onScroll}>
       <div ref={api.contentRef} />
@@ -137,6 +138,7 @@ async function render(): Promise<void> {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  probeNearBottom = undefined;
   roCallbacks = [];
   scrollTop = 0;
   scrollHeight = 1000;
@@ -863,6 +865,130 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     await fireResize();
     expect(scrollTop).toBe(400);
     expect(api!.atBottom).toBe(false);
+  });
+
+  it('小视口使用可配 near 阈值：短列表拖滚动条到顶部后不被追加内容拽回', async () => {
+    probeNearBottom = 20;
+    await render();
+    const el = scroller();
+    geo(el, 120, 60, 60);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(true);
+
+    geo(el, 120, 60, 0);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+
+    geo(el, 140, 60, 0);
+    await fireResize();
+    expect(scrollTop).toBe(0);
+    expect(api!.atBottom).toBe(false);
+  });
+
+  it.each([
+    { height: 80, readTop: 10 },
+    { height: 100, readTop: 20 },
+  ])('超短活动窗按可滚范围收紧 near，中段阅读不被追加打断', async ({ height, readTop }) => {
+    probeNearBottom = 20;
+    await render();
+    const el = scroller();
+    geo(el, height, 60, height - 60);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(true);
+
+    geo(el, height, 60, readTop);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+
+    geo(el, height + 20, 60, readTop);
+    await fireResize();
+    expect(scrollTop).toBe(readTop);
+    expect(api!.atBottom).toBe(false);
+  });
+
+  it('无内容增长时 touchend 不把 near 区的阅读位置吸到底部', async () => {
+    await render();
+    const el = scroller();
+    geo(el, 1000, 200, 800);
+    await fireScroll(el);
+    await wheel(el, -100);
+    geo(el, 1000, 200, 400);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+
+    await touch(el, 'touchstart', 100);
+    el.scrollTop = 750;
+    await touch(el, 'touchmove', 50);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(true);
+    await touch(el, 'touchend');
+    expect(scrollTop).toBe(750);
+  });
+
+  it('嵌套滚动容器的 wheel/touch 只打断内层，不误伤外层跟随态', async () => {
+    let outer: ReturnType<typeof useStickToBottom> | null = null;
+    let inner: ReturnType<typeof useStickToBottom> | null = null;
+    function NestedProbe(): JSX.Element {
+      outer = useStickToBottom([1], 'outer');
+      inner = useStickToBottom([1], 'inner');
+      return (
+        <div ref={outer.scrollRef} onScroll={outer.onScroll} style={{ overflowY: 'auto' }}>
+          <div ref={outer.contentRef}>
+            <div ref={inner.scrollRef} onScroll={inner.onScroll} style={{ overflowY: 'auto' }}>
+              <div ref={inner.contentRef} />
+            </div>
+          </div>
+        </div>
+      );
+    }
+    await act(async () => {
+      root.render(<NestedProbe />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    const outerEl = outer!.scrollRef.current!;
+    const innerEl = inner!.scrollRef.current!;
+    const measure = (el: HTMLElement, height: number, viewport: number, initialTop: number): void => {
+      let top = initialTop;
+      Object.defineProperties(el, {
+        scrollHeight: { configurable: true, value: height },
+        clientHeight: { configurable: true, value: viewport },
+        scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = value; } },
+      });
+    };
+    measure(outerEl, 1000, 200, 800);
+    measure(innerEl, 300, 60, 240);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(true);
+    expect(inner!.atBottom).toBe(true);
+
+    await wheel(innerEl, -100);
+    expect(inner!.atBottom).toBe(false);
+    expect(outer!.atBottom).toBe(true);
+
+    await touch(innerEl, 'touchstart', 100);
+    await touch(innerEl, 'touchmove', 120);
+    expect(outer!.atBottom).toBe(true);
+    Object.defineProperty(outerEl, 'scrollHeight', { configurable: true, value: 1200 });
+    await fireResize();
+    await touch(innerEl, 'touchend');
+    expect(outerEl.scrollTop).toBe(1200);
+    expect(outer!.atBottom).toBe(true);
+
+    // 内层已在上边界且允许滚动链式传递：外层必须照常打断。
+    innerEl.scrollTop = 0;
+    await wheel(innerEl, -100);
+    expect(outer!.atBottom).toBe(false);
+
+    // 内层显式 overscroll-contain 时不链式传递，外层保持跟随。
+    outerEl.scrollTop = 1000;
+    await wheel(outerEl, 100);
+    await fireScroll(outerEl);
+    expect(outer!.atBottom).toBe(true);
+    innerEl.style.overscrollBehaviorY = 'contain';
+    await wheel(innerEl, -100);
+    expect(outer!.atBottom).toBe(true);
   });
 });
 

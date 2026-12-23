@@ -2,8 +2,8 @@
  * ActivityWindow — 进行中的工具活动窗（状态行 + 扫描线 + 3 行历史视窗）。
  *
  * 从 `MessageList.tsx` 逐字搬出（契约 202/452）：主对话与桌面子代理转录共用同一份
- * 活动窗实现，交互完全同构 —— 视窗**固定**取最后 3 行，展开思考只解除定高让正文
- * 落地，**不回挂更早的行**；思考行默认单行预览（`@shared/thinkingPreview`）。
+ * 活动窗实现，交互完全同构 —— 标准档视窗固定 3 行高、完整历史内部滚动并自动贴底；
+ * 展开的思考移到视窗下方保留折叠入口；思考行默认单行预览（`@shared/thinkingPreview`）。
  *
  * 宿主差异只经 props 注入：
  * - `renderImages`：带图工具缩略图（主对话注入 `ToolImages`；转录不传即不渲染）；
@@ -26,6 +26,7 @@ import {
   toolPresentationOf,
   type ActivityCounts,
   type ActivityEntryView,
+  type ActivityWindowHeaderState,
 } from '@shared/toolPresentation';
 import { toolLabel, type CollapsedRow, type StreamMsg, type ToolCallView } from '@shared/turnFold';
 
@@ -33,6 +34,7 @@ import { ACTIVITY_TEXT_AXIS_PL, RowIconSlot } from '../RowIconSlot';
 import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
 import { ThinkingRevealWindow } from '../ThinkingRevealWindow';
+import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { useFoldDefaults } from './StreamFoldContext';
 
 /** 活动窗工具行用到的主对话扩展字段（UnifiedMessage 工具卡上可选存在）。 */
@@ -149,16 +151,16 @@ function CompactRow({
   );
 }
 
-/** 活动窗预览主体：扫描线 + 三行历史视窗 + 窗口外已展开思考 + 带图工具缩略图。
+/** 活动窗预览主体：扫描线 + 三行高历史滚动视窗 + 窗口外已展开思考 + 带图工具缩略图。
  *
- *  视窗**固定**取最后 3 行，不因「有思考展开」回挂更早的行 —— 流式思考每次开始
- *  都把已滚出的旧行重新挂回，会造成活动窗高度抽动（2026-11 真机观感）。
- *  最新思考仍在当前 3 行窗口内展开（手风琴）；已滚出窗口的思考正文由 revealed
- *  槽位渲染，行本身不再复挂。 */
+ *  标准档保留全部历史行，首帧与推流期间自动贴底；用户上翻后由共享贴底状态机
+ *  保留阅读位置。展开的思考统一移到视窗下方，标题与正文一起渲染，既保留折叠
+ *  入口，也避免正文改变三行高视窗或重复占一行。详细档仍全量内联展开。 */
 export function ActivityPreview<T extends StreamMsg>({
   rows,
   entries,
   scanning = true,
+  showAll = false,
   thinkOverrides,
   onThinkOverride,
   renderImages,
@@ -166,37 +168,38 @@ export function ActivityPreview<T extends StreamMsg>({
   rows: Array<CollapsedRow<T>>;
   entries: T[];
   scanning?: boolean;
+  showAll?: boolean;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
   renderImages?: (entry: WindowTool) => ReactNode;
 }): JSX.Element {
-  // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
-  // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
   // 双端与 deepseek-harness 同构：思考默认**单行锁高（含流式）**，同行展示实时预览 /
   // 首行微摘要，不再自动展开再自动收起（那是活动窗 ±126px 风箱式抽动的根因）。
   // 只有用户点击才展开（thinkOverrides），且流式结束不自动合拢用户展开的正文；
   // 多条手动展开可同时存在。展开状态由宿主持有，避免窗口开合卸载丢失。
   //
   // 「详细过程（CLI 风格）」只改**默认值**（`userOpen ?? defaults`）：标准档仍 3 行
-  // 封顶（契约 560）；详细档 `activityWindowRows = Infinity` → 全量逐行、去遮罩去定高，
-  // 顶栏四态 / 扫描线 / 走表照旧。
+  // 高（契约 560），完整历史在内部滚动，也可经顶栏箭头展开为普通文档流；
+  // 详细档 `activityWindowRows = Infinity` → 全量逐行、去遮罩去定高，顶栏四态 / 扫描线 / 走表照旧。
   const fold = useFoldDefaults();
   const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? fold.thinkingOpen;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  // 视窗行数封顶（标准 3 行）；底部行严格 = 最新条目。展开的思考行若在窗口内，
-  // 解除定高让正文落地；**标准档窗口本身不回挂更早的行**。
   const fullWindow = !Number.isFinite(fold.activityWindowRows);
-  const windowRows = fullWindow ? rows.length : Math.min(rows.length, fold.activityWindowRows);
-  const visibleTail = fullWindow ? rows : rows.slice(-windowRows);
-  const visibleIds = new Set(visibleTail.flatMap((row) => row.entries.map((e) => e.id)));
-  const expandedInWindow = visibleTail.some((row) => {
-    const head = row.entries[0] as unknown as EntryLike;
-    return head.kind === 'thinking' && isThinkOpen(head.id);
-  });
-  // 被展开的思考行已滚出当前窗口时，正文仍渲染到视窗下方（行本身不再复挂）。
-  const revealed = (entries as unknown as EntryLike[]).filter(
-    (e): e is ThinkLike => e.kind === 'thinking' && isThinkOpen(e.id) && !visibleIds.has(e.id),
+  const expandedView = fullWindow || showAll;
+  const revealed = useMemo(
+    () =>
+      expandedView
+        ? []
+        : (entries as unknown as EntryLike[]).filter((e): e is ThinkLike => e.kind === 'thinking' && isThinkOpen(e.id)),
+    [entries, expandedView, fold.thinkingOpen, thinkOverrides],
   );
+  const renderedRows = useMemo(() => {
+    if (expandedView) return rows;
+    const revealedIds = new Set(revealed.map((entry) => entry.id));
+    return rows.filter((row) => !revealedIds.has((row.entries[0] as unknown as EntryLike).id));
+  }, [expandedView, revealed, rows]);
+  const windowRows = expandedView ? renderedRows.length : Math.min(renderedRows.length, fold.activityWindowRows);
+  const stick = useStickToBottom(renderedRows, entries[0]?.id ?? '', { nearBottomPx: 20 });
   /** 带图工具（`read_image` / `generate_image` / MCP 截图）：活动组尚未收口期间，
    *  缩略图仍就地可见；组一收口就随摘要/行级折叠收起。图片挂在 3 行定高活动窗
    *  **下方**，不参与开窗高度。 */
@@ -211,20 +214,21 @@ export function ActivityPreview<T extends StreamMsg>({
         <div className="my-[3px] h-px bg-line" data-tool-divider />
       )}
       <div
-        className="overflow-hidden transition-[height] duration-150 ease-out"
+        ref={stick.scrollRef}
+        onScroll={stick.onScroll}
+        data-activity-scroll={expandedView ? undefined : ''}
+        className={`${expandedView ? 'overflow-hidden' : 'overflow-y-auto overscroll-contain scroll-quiet'} transition-[height] duration-150 ease-out`}
         style={{
-          // 行高 20px × N：1~2 行时视窗随之收窄，消除状态行与明细行之间的空档；
-          // N=3 后定高不再增长。窗口内思考展开（手风琴）期间解除定高让正文落地。
-          // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早行时启用，提示用户
-          // 上方还有历史（见 ToolSummary 展开入口）。
-          // 详细档不封顶：高度自适应、无顶部渐隐（没有「被裁掉」的更早行）。
-          height: expandedInWindow || fullWindow ? undefined : visibleTail.length * 20,
-          WebkitMaskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
-          maskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          // 行高 20px × N：1~2 行时视窗随之收窄，N=3 后定高不再增长。
+          // 标准档完整历史都在此容器内滚动；顶部渐隐提示上方还有历史。
+          // 详细档不封顶：高度自适应、无顶部渐隐。
+          height: expandedView ? undefined : windowRows * 20,
+          WebkitMaskImage: !expandedView && renderedRows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !expandedView && renderedRows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
-        <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
-          {visibleTail.map((row) => {
+        <div ref={stick.contentRef} className="flex min-h-full flex-col justify-end">
+          {renderedRows.map((row) => {
             const head = row.entries[0] as unknown as EntryLike;
             const think = head.kind === 'thinking' ? head : undefined;
             return (
@@ -239,7 +243,7 @@ export function ActivityPreview<T extends StreamMsg>({
                   expanded={think ? isThinkOpen(think.id) : undefined}
                   onToggle={think ? () => toggleThink(think.id) : undefined}
                 />
-                {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
+                {/* 点击展开全部与详细档的思考正文内联；三行滚动态由下方 revealed 槽位承载。 */}
                 {think && isThinkOpen(think.id) && (
                   <ThinkingRevealWindow
                     text={think.text ?? ''}
@@ -254,16 +258,18 @@ export function ActivityPreview<T extends StreamMsg>({
           })}
         </div>
       </div>
-      {/* 兜底：被展开的思考行已滚出当前视窗时，正文仍渲染到视窗下方。 */}
+      {/* 标准档展开的思考统一在滚动视窗下方渲染标题与正文，始终保留折叠入口。 */}
       {revealed.map((r) => (
-        <ThinkingRevealWindow
-          key={r.id}
-          text={r.text ?? ''}
-          streaming={r.streaming === true}
-          tone="ink-faint"
-          textClassName="text-[12.5px]"
-          maxLines={fold.thinkingMaxLines}
-        />
+        <div key={r.id} data-msg-id={r.id}>
+          <CompactRow entry={r} expanded onToggle={() => toggleThink(r.id)} />
+          <ThinkingRevealWindow
+            text={r.text ?? ''}
+            streaming={r.streaming === true}
+            tone="ink-faint"
+            textClassName="text-[12.5px]"
+            maxLines={fold.thinkingMaxLines}
+          />
+        </div>
       ))}
       {/* 带图工具缩略图：组仍在活动态 → 图片就地可见；组收口后由摘要/行级折叠接管。 */}
       {renderImages &&
@@ -273,6 +279,70 @@ export function ActivityPreview<T extends StreamMsg>({
           </div>
         ))}
     </>
+  );
+}
+
+function ActivityStatusHeader({
+  header,
+  createdAt,
+  steps,
+  showAll = false,
+  showAllAvailable = false,
+  onToggleShowAll,
+}: {
+  header: ActivityWindowHeaderState;
+  createdAt?: number;
+  steps: number;
+  showAll?: boolean;
+  showAllAvailable?: boolean;
+  onToggleShowAll?: () => void;
+}): JSX.Element {
+  // 转录侧消息 createdAt 可能为 0（无墙钟锚点）：回落到首次挂载时刻，避免出现 2990 万分钟或每帧漂移。
+  const [fallbackStart] = useState(() => Date.now());
+  const start = createdAt || fallbackStart;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!header.tickElapsed) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [header.tickElapsed]);
+  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start));
+  return (
+    <div className="flex items-baseline gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>
+      <RowIconSlot className="self-center">
+        {header.spinning ? (
+          <BrandSpinner size={14} className="shrink-0 text-accent" />
+        ) : (
+          <span className="h-2 w-2 rounded-full bg-warn" aria-hidden="true" data-activity-awaiting-dot />
+        )}
+      </RowIconSlot>
+      {header.shimmer ? (
+        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={header.label}>
+          {header.label}
+        </span>
+      ) : (
+        <span className="text-[12.5px] font-medium leading-[22px] text-ink-soft">
+          {header.label}
+        </span>
+      )}
+      {meta && showAllAvailable ? (
+        <button
+          type="button"
+          data-activity-show-all
+          aria-expanded={showAll}
+          onClick={onToggleShowAll}
+          className="ml-auto flex shrink-0 items-center gap-1 self-center font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint transition-colors hover:text-ink-soft"
+        >
+          <span>{meta}</span>
+          {showAll ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+        </button>
+      ) : meta ? (
+        <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
+          {meta}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -302,48 +372,26 @@ export function ActivityWindow<T extends StreamMsg>({
   /** 带图工具缩略图渲染（宿主叶子插槽；不传则不渲染图片区）。 */
   renderImages?: (entry: WindowTool) => ReactNode;
 }): JSX.Element {
+  const [showAll, setShowAll] = useState(false);
+  const fold = useFoldDefaults();
   const header = resolveActivityWindowHeader(entries as unknown as readonly ActivityEntryView[], {
     awaiting,
     bgActive,
   });
-  // 转录侧消息 createdAt 可能为 0（无墙钟锚点）：回落到首次挂载时刻，避免出现 2990 万分钟或每帧漂移。
-  const [fallbackStart] = useState(() => Date.now());
-  const start = entries[0]?.createdAt || fallbackStart;
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!header.tickElapsed) return;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [header.tickElapsed]);
-  // steps 按工具条目总数计（不是行数）——折叠后的 ×N 仍是 N 次调用。
+  const fullWindow = !Number.isFinite(fold.activityWindowRows);
+  const showAllAvailable = !fullWindow && rows.length > Math.min(rows.length, fold.activityWindowRows);
+  // 走表隔离在顶栏子组件内，每秒 tick 不再重渲染完整历史行。
   const steps = counts.total;
-  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start));
   return (
     <div className="text-ui">
-      <div className="flex items-baseline gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>
-        <RowIconSlot className="self-center">
-          {header.spinning ? (
-            <BrandSpinner size={14} className="shrink-0 text-accent" />
-          ) : (
-            <span className="h-2 w-2 rounded-full bg-warn" aria-hidden="true" data-activity-awaiting-dot />
-          )}
-        </RowIconSlot>
-        {header.shimmer ? (
-          <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={header.label}>
-            {header.label}
-          </span>
-        ) : (
-          <span className="text-[12.5px] font-medium leading-[22px] text-ink-soft">
-            {header.label}
-          </span>
-        )}
-        {meta && (
-          <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
-            {meta}
-          </span>
-        )}
-      </div>
+      <ActivityStatusHeader
+        header={header}
+        createdAt={entries[0]?.createdAt}
+        steps={steps}
+        showAll={showAll}
+        showAllAvailable={showAllAvailable}
+        onToggleShowAll={() => setShowAll((current) => !current)}
+      />
       {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击（细节看展开）。 */}
       {groupSummary && (
         <div className={`truncate ${ACTIVITY_TEXT_AXIS_PL} text-[11.5px] leading-[16px] text-ink-soft/90`} data-tool-group-summary>
@@ -354,6 +402,7 @@ export function ActivityWindow<T extends StreamMsg>({
         rows={rows}
         entries={entries}
         scanning={header.scanning}
+        showAll={showAll}
         thinkOverrides={thinkOverrides}
         onThinkOverride={onThinkOverride}
         renderImages={renderImages}

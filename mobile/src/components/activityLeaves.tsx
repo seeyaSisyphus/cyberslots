@@ -811,7 +811,19 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 }
 
 /** 活动窗内的思考紧凑行（20px）：可点击展开推理正文手风琴。 */
-export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { kind: 'thinking' }>; expanded: boolean; onToggle: () => void }): JSX.Element {
+export function ThinkRow({
+  msg,
+  expanded,
+  onToggle,
+  bodyVisible = true,
+  renderBody,
+}: {
+  msg: Extract<RemoteMessage, { kind: 'thinking' }>;
+  expanded: boolean;
+  onToggle: () => void;
+  bodyVisible?: boolean;
+  renderBody?: () => ReactNode;
+}): JSX.Element {
   const fold = useFoldDefaults();
   const running = msg.streaming;
   const hasText = !!msg.text;
@@ -853,7 +865,7 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
           </span>
         )}
       </button>
-      {expanded && !!msg.text && (
+      {expanded && bodyVisible && !!msg.text && (renderBody ? renderBody() : (
         <ThinkingRevealWindow
           text={msg.text}
           streaming={running}
@@ -861,7 +873,7 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
           textClassName="text-[12.5px]"
           maxLines={fold.thinkingMaxLines}
         />
-      )}
+      ))}
     </>
   );
 }

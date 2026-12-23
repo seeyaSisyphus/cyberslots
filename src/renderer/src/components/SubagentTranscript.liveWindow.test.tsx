@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 /**
  * 桌面子代理转录「运行中尾组 = 活动窗」回归（交互与主对话/移动端同构）：
- *  · 运行中的工具组不再只是摘要行，而是 Exploring/Running + 3 行视窗；
- *  · 展开思考只解除定高让正文落地，**不回挂更早的行**（仍是最多 3 行）。
+ *  · 运行中的工具组不再只是摘要行，而是 Exploring/Running + 3 行高滚动视窗；
+ *  · 视窗保留完整历史，展开思考不丢弃更早的行。
  *
  * 能红：删掉 TranscriptPane 的 `liveToolsKey` 传递（或 TranscriptItem 的 live 分支）
- * → 页面只剩摘要行、无 `Exploring`；把 ActivityPreview 的 3 行窗口改回 tail 全量
- * → `f0.ts` 重新出现。
+ * → 页面只剩摘要行、无 `Exploring`；把 ActivityPreview 改回只渲染 tail 3 行
+ * → `f0.ts` 消失。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -69,7 +69,7 @@ describe('桌面子代理转录运行中活动窗', () => {
     expect(host.textContent).toContain('1 step ·');
   });
 
-  it('工具全完的运行中尾组显示 Working 停表保留时间且静线 + 3 行视窗；展开思考后仍只保留 3 行', async () => {
+  it('工具全完的运行中尾组显示 Working 停表保留时间且静线 + 3 行高视窗；展开思考后完整历史仍可滚动回看', async () => {
     const entries = [
       ...Array.from({ length: 6 }, (_, i) => pair(i * 2, `f${i}.ts`)).flat(),
       { seq: 100, kind: 'think', text: '**排查思路**\n正文细节', ts: 100 } as SubagentTranscriptEntry,
@@ -85,16 +85,21 @@ describe('桌面子代理转录运行中活动窗', () => {
     expect(host.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(host.textContent).not.toContain('Exploring');
     expect(host.textContent).not.toContain('Read 6 files');
-    // 3 行视窗：只挂最后 3 行（f3/f4/f5 + 思考行中取最后 3 个渲染行）。
+    // 视窗仍高 3 行，但完整历史已挂载，可由内部滚动回看（issue #49）。
+    const scroller = host.querySelector<HTMLElement>('[data-activity-scroll]');
+    expect(scroller?.style.height).toBe('60px');
+    expect(scroller?.className).toContain('overflow-y-auto');
     expect(host.textContent).toContain('f5.ts');
-    expect(host.textContent).not.toContain('f0.ts');
-    expect(host.textContent).not.toContain('f2.ts');
+    expect(host.textContent).toContain('f0.ts');
+    expect(host.textContent).toContain('f2.ts');
 
-    // 展开思考：正文落地，但窗口仍只保留 3 行，不回挂更早的行。
+    // 展开思考：正文与折叠入口落地，完整工具历史仍留在滚动视窗内。
     clickText(host, 'Thought');
     expect(host.textContent).toContain('正文细节');
+    expect(host.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    expect(scroller?.style.height).toBe('60px');
     expect(host.textContent).toContain('f5.ts');
-    expect(host.textContent).not.toContain('f0.ts');
-    expect(host.textContent).not.toContain('f2.ts');
+    expect(host.textContent).toContain('f0.ts');
+    expect(host.textContent).toContain('f2.ts');
   });
 });

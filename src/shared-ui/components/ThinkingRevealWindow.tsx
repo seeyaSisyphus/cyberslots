@@ -24,7 +24,7 @@
  * `tone`（ink-soft 思考块 / ink-faint 推理正文）、`textClassName`（13px / 12.5px）、
  * `className`（外层附加类名）。
  */
-import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 
 import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { stripThinkTagResidue } from '@shared/thinkTagResidue';
@@ -51,6 +51,10 @@ export interface ThinkingRevealWindowProps {
    *  超出在块内滚动、流式照旧自动贴底（契约 64 的 `1lh` 口径）。
    *  不传时保持既有 `max-h-[120px]`（流式）/ `max-h-72`（终态），一个像素都不变。 */
   maxLines?: number;
+  /** 视图切换重挂载时恢复阅读位置；仅首次挂载消费，后续流式正文变化仍自动贴底。 */
+  restoreScrollTop?: number;
+  /** 滚动位置外部快照，供折叠/窗口切换后恢复。 */
+  onScrollPositionChange?: (scrollTop: number) => void;
 }
 
 export function ThinkingRevealWindow({
@@ -60,27 +64,47 @@ export function ThinkingRevealWindow({
   className = '',
   textClassName = '',
   maxLines,
+  restoreScrollTop,
+  onScrollPositionChange,
 }: ThinkingRevealWindowProps): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
   const [hasScrolledTop, setHasScrolledTop] = useState(false);
+  const initialRestore = useRef(restoreScrollTop);
+  const restoredSnapshot = useRef<{ body: string; streaming: boolean } | null>(null);
+  const positionCallback = useRef(onScrollPositionChange);
+  positionCallback.current = onScrollPositionChange;
 
   // 引擎分流残片（整行只有 `<think>` / `</think>`）先摘掉再渲染；
   // 无残片时 `stripThinkTagResidue` 返回入参引用，memo 命中不重算。
   const body = useMemo(() => stripThinkTagResidue(text).trimEnd(), [text]);
 
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const saved = initialRestore.current;
+    if (!el || saved == null) return;
+    restoredSnapshot.current = { body, streaming };
+    el.scrollTop = saved;
+    setHasScrolledTop(el.scrollTop > 2);
+    positionCallback.current?.(el.scrollTop);
+  }, []);
+
   // 流式中新增内容自动贴底（no-scrollbar 隐藏滚动条，仍可正常滚动）；顶部遮罩仅在
   // 顶部确有被卷入的行时启用，避免首行未溢出时被提前淡化。
   useEffect(() => {
     const el = ref.current;
-    if (el) {
-      if (streaming) el.scrollTop = el.scrollHeight;
-      setHasScrolledTop(el.scrollTop > 2);
-    }
+    if (!el) return;
+    const restored = restoredSnapshot.current;
+    if (restored && restored.body === body && restored.streaming === streaming) return;
+    restoredSnapshot.current = null;
+    if (streaming) el.scrollTop = el.scrollHeight;
+    setHasScrolledTop(el.scrollTop > 2);
+    positionCallback.current?.(el.scrollTop);
   }, [body, streaming]);
 
   const handleScroll = (e: UIEvent<HTMLDivElement>): void => {
     const scrolled = e.currentTarget.scrollTop > 2;
     if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
+    positionCallback.current?.(e.currentTarget.scrollTop);
   };
 
   return (

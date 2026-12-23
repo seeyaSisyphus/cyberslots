@@ -182,6 +182,7 @@ export function ActivityGroup({
         groupSummary={groupSummary}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
+        jumpTarget={jumpTarget}
       />
     );
   }
@@ -262,7 +263,7 @@ export function ActivityGroup({
       />
       {collapsing && (
         <DampedCollapse>
-          <ActivityPreview rows={rows} scanning={false} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />
+          <ActivityPreview rows={rows} scanning={false} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} allowShowAll={false} />
         </DampedCollapse>
       )}
     </>
@@ -279,6 +280,7 @@ function ActivityWindow({
   groupSummary,
   thinkOverrides,
   onThinkOverride,
+  jumpTarget,
 }: {
   group: ToolGroupItem;
   rows: Array<CollapsedRow<GroupEntry>>;
@@ -286,8 +288,11 @@ function ActivityWindow({
   groupSummary?: string;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
+  jumpTarget?: JumpTarget | null;
 }): JSX.Element {
   const [fallbackStart] = useState(() => Date.now());
+  const [showAll, setShowAll] = useState(false);
+  const fold = useFoldDefaults();
   const start = group.entries[0]?.createdAt || fallbackStart;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -299,6 +304,8 @@ function ActivityWindow({
   // 步数按**工具条目**计（不是折叠行数）：`Listed ×N` 仍代表 N 次调用。
   const steps = rows.reduce((n, row) => n + row.entries.filter((e) => e.kind === 'tool_call').length, 0);
   const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start));
+  const fullWindow = !Number.isFinite(fold.activityWindowRows);
+  const hasHiddenRows = !fullWindow && rows.length > Math.min(rows.length, fold.activityWindowRows);
 
   return (
     <div className="text-[13px]">
@@ -324,11 +331,26 @@ function ActivityWindow({
             {header.label}
           </span>
         )}
-        {meta && (
+        {meta && hasHiddenRows ? (
+          <button
+            type="button"
+            data-activity-show-all
+            aria-expanded={showAll}
+            onClick={() => {
+              haptics.impact('light');
+              setShowAll(!showAll);
+            }}
+            className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11px] leading-none tabular-nums active:opacity-70"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            <span>{meta}</span>
+            <Ic name={showAll ? 'chevD' : 'chevR'} size={11} />
+          </button>
+        ) : meta ? (
           <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
             {meta}
           </span>
-        )}
+        ) : null}
       </div>
       {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击。 */}
       {groupSummary && (
@@ -336,7 +358,53 @@ function ActivityWindow({
           {groupSummary}
         </div>
       )}
-      <ActivityPreview rows={rows} scanning={header.scanning} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
+      <ActivityPreview
+        rows={rows}
+        scanning={header.scanning}
+        thinkOverrides={thinkOverrides}
+        onThinkOverride={onThinkOverride}
+        jumpTarget={jumpTarget}
+        showAll={showAll}
+        onShowAllChange={setShowAll}
+      />
+    </div>
+  );
+}
+
+function PreservedThinkingRevealWindow({
+  id,
+  text,
+  streaming,
+  maxLines,
+  positions,
+}: {
+  id: string;
+  text: string;
+  streaming: boolean;
+  maxLines?: number;
+  positions: { current: Map<string, number> };
+}): JSX.Element {
+  const hostRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const body = hostRef.current?.querySelector<HTMLElement>('[data-thinking-body] > div');
+    if (!body) return;
+    return () => {
+      positions.current.set(id, body.scrollTop);
+    };
+  }, [id, positions]);
+  return (
+    <div ref={hostRef}>
+      <ThinkingRevealWindow
+        text={text}
+        streaming={streaming}
+        tone="ink-faint"
+        textClassName="text-[12.5px]"
+        maxLines={maxLines}
+        restoreScrollTop={positions.current.get(id)}
+        onScrollPositionChange={(scrollTop) => {
+          positions.current.set(id, scrollTop);
+        }}
+      />
     </div>
   );
 }
@@ -348,34 +416,62 @@ function ActivityPreview({
   scanning = true,
   thinkOverrides,
   onThinkOverride,
+  jumpTarget,
+  allowShowAll = true,
+  showAll = false,
+  onShowAllChange,
 }: {
   rows: Array<CollapsedRow<GroupEntry>>;
   scanning?: boolean;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
+  jumpTarget?: JumpTarget | null;
+  allowShowAll?: boolean;
+  showAll?: boolean;
+  onShowAllChange?: (showAll: boolean) => void;
 }): JSX.Element {
   // 标准档默认全部折叠；详细过程档默认展开（`userOpen ?? defaults`）。选择由
   // ActivityGroup 持有，避免窗口开合卸载本组件时丢失。
   const fold = useFoldDefaults();
   const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? fold.thinkingOpen;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  // 与桌面 ActivityPreview 同构：标准档视窗**固定**取最后 3 行，不因展开思考回挂更早的行
-  // （手机端旧实现展开时回挂到 8 行，长工具链一展开就从 3 条变 6 条可见）。
-  // 详细过程档 `activityWindowRows = Infinity` → 全量逐行、去遮罩去定高。
+  const wasShowAll = useRef(showAll);
+  const autoExpandedNonce = useRef<number | null>(null);
+  const bodyScrollPositions = useRef(new Map<string, number>());
   const fullWindow = !Number.isFinite(fold.activityWindowRows);
+  const expandedView = fullWindow || (allowShowAll && showAll);
   const windowRows = fullWindow ? rows.length : Math.min(rows.length, fold.activityWindowRows);
-  const visibleTail = fullWindow ? rows : rows.slice(-windowRows);
-  const visibleIds = new Set(visibleTail.flatMap((row) => row.entries).map((e) => e.id));
-  const expandedInWindow = visibleTail.some((row) => {
-    const head = row.entries[0]!;
-    return head.kind === 'thinking' && isThinkOpen(head.id);
-  });
-  // 被展开的思考行已滚出当前视窗时，正文仍渲染到视窗下方（行本身不再复挂）。
-  const revealed = rows
-    .flatMap((row) => row.entries)
-    .filter(
-      (e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking' && isThinkOpen(e.id) && !visibleIds.has(e.id),
-    );
+  const tailStart = Math.max(0, rows.length - windowRows);
+  const targetIndex = jumpTarget ? rows.findIndex((row) => row.entries.some((entry) => entry.id === jumpTarget.messageId)) : -1;
+  const { start, showEarlier, revealIndex } = useTailWindow(rows.length);
+  useLayoutEffect(() => {
+    if (showAll && !wasShowAll.current) revealIndex(start);
+    wasShowAll.current = showAll;
+  }, [revealIndex, showAll, start]);
+  useLayoutEffect(() => {
+    if (!allowShowAll || fullWindow || targetIndex < 0) return;
+    if (targetIndex < tailStart && autoExpandedNonce.current !== jumpTarget?.nonce) {
+      autoExpandedNonce.current = jumpTarget?.nonce ?? null;
+      if (!showAll) onShowAllChange?.(true);
+    }
+    if (targetIndex < tailStart || (showAll && targetIndex < start)) revealIndex(Math.min(start, targetIndex));
+  }, [allowShowAll, fullWindow, jumpTarget?.nonce, onShowAllChange, revealIndex, showAll, start, tailStart, targetIndex]);
+
+  // 三行预览的展开正文挂在下方稳定 keyed 列表，窗口内正文排在窗口外标题之前；
+  // 查看全部步骤与详细档在原行内联展开，仅窗口外的展开思考保留在下方列表。
+  const visibleTail = expandedView ? rows : rows.slice(-windowRows);
+  const visibleRows = allowShowAll && showAll && !fullWindow ? visibleTail.slice(start) : visibleTail;
+  const visibleIds = new Set(visibleRows.flatMap((row) => row.entries).map((entry) => entry.id));
+  const expandedThoughts = fullWindow
+    ? []
+    : rows
+        .flatMap((row) => row.entries)
+        .filter(
+          (e): e is Extract<GroupEntry, { kind: 'thinking' }> =>
+            e.kind === 'thinking' && isThinkOpen(e.id) && (!expandedView || !visibleIds.has(e.id)),
+        );
+  const windowThoughts = expandedThoughts.filter((entry) => visibleIds.has(entry.id));
+  const outsideThoughts = expandedThoughts.filter((entry) => !visibleIds.has(entry.id));
 
   return (
     <>
@@ -387,14 +483,15 @@ function ActivityPreview({
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
-          // 详细档不封顶：高度自适应、无顶部渐隐（没有「被裁掉」的更早行）。
-          height: expandedInWindow || fullWindow ? undefined : visibleTail.length * 20,
-          WebkitMaskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
-          maskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          // 标准档恒为三行高；查看全部步骤与详细档在普通文档流中自适应高度。
+          height: expandedView ? undefined : windowRows * 20,
+          WebkitMaskImage: !expandedView && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !expandedView && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
-        <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
-          {visibleTail.map((row) => {
+        <div className={`flex flex-col ${expandedView ? '' : 'min-h-full justify-end'}`}>
+          {allowShowAll && showAll && !fullWindow && <ShowEarlierButton start={start} onClick={showEarlier} testId="activity-show-earlier-tools" />}
+          {visibleRows.map((row) => {
             const first = row.entries[0]!;
             return (
               <div
@@ -403,7 +500,21 @@ function ActivityPreview({
                 data-message-ids={row.repeat > 1 ? row.entries.map((e) => e.id).join(' ') : undefined}
               >
                 {first.kind === 'thinking' ? (
-                  <ThinkRow msg={first} expanded={isThinkOpen(first.id)} onToggle={() => toggleThink(first.id)} />
+                  <ThinkRow
+                    msg={first}
+                    expanded={isThinkOpen(first.id)}
+                    onToggle={() => toggleThink(first.id)}
+                    bodyVisible={expandedView}
+                    renderBody={() => (
+                      <PreservedThinkingRevealWindow
+                        id={first.id}
+                        text={first.text}
+                        streaming={first.streaming}
+                        maxLines={fold.thinkingMaxLines}
+                        positions={bodyScrollPositions}
+                      />
+                    )}
+                  />
                 ) : (
                   <ToolRow msg={first} inWindow repeat={row.repeat} />
                 )}
@@ -412,9 +523,28 @@ function ActivityPreview({
           })}
         </div>
       </div>
-      {/* 兜底：被展开的思考行滚出尾部视窗时，正文渲染到视窗下方 */}
-      {revealed.map((r) => (
-        <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
+      {windowThoughts.map((r) => (
+        <PreservedThinkingRevealWindow
+          key={r.id}
+          id={r.id}
+          text={r.text}
+          streaming={r.streaming}
+          maxLines={fold.thinkingMaxLines}
+          positions={bodyScrollPositions}
+        />
+      ))}
+      {outsideThoughts.map((r) => (
+        <div key={r.id} data-msg-id={r.id}>
+          <ThinkRow key="title" msg={r} expanded onToggle={() => toggleThink(r.id)} bodyVisible={false} />
+          <PreservedThinkingRevealWindow
+            key="body"
+            id={r.id}
+            text={r.text}
+            streaming={r.streaming}
+            maxLines={fold.thinkingMaxLines}
+            positions={bodyScrollPositions}
+          />
+        </div>
       ))}
     </>
   );
