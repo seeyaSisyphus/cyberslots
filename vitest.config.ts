@@ -138,6 +138,10 @@ export default defineConfig({
       // 无关，未登记时一次全量多出 22 个文件 / 48 个必然失败的假红（2026-11-10 实测：
       // 30 个失败文件里 22 个来自这里，把真失败淹没在校验输出里）。
       'opencode-antigravity-auth/**',
+      // 自动化测试/可视化验收的运行产物目录（截图、日志、临时复制进去的 guest 测试）。
+      // 其中的 *.test.ts 是跨机调试副本，相对 import 以副本目录为基准必然加载失败；
+      // 它们不是本仓正式测试，正式位置的同名用例仍在跑。
+      '.dev/test-runs/**',
       'test/e2e/**',
     ],
     // 关闭 console 拦截：日志由 worker 直接写 stdout，不再经 onUserConsoleLog RPC
